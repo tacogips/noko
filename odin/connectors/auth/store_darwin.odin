@@ -57,13 +57,34 @@ same_dir :: proc(s: ^Store, service: string, fd: i32) -> bool {
 	       held.st_dev == named.st_dev && held.st_ino == named.st_ino
 }
 
+// An open record file. While it is open no other file can take its identity,
+// and the store only replaces a record by another file. The zero value holds
+// nothing.
 @(private)
-load :: proc(dir: i32, service, account: string, allocator: mem.Allocator) -> (r: Record, st: Status) {
+Pinned :: struct {
+	held: bool,
+	fd:   i32,
+	dev:  posix.dev_t,
+	ino:  posix.ino_t,
+}
+
+// Safe on an empty value and twice.
+@(private)
+unpin :: proc(p: ^Pinned) {
+	if p.held {posix.close(posix.FD(p.fd))}
+	p^ = {}
+}
+
+// pin, when set, must be empty; a record read with .Ok leaves its file there,
+// open, for the caller to unpin.
+@(private)
+load :: proc(dir: i32, service, account: string, allocator: mem.Allocator, pin: ^Pinned = nil) -> (r: Record, st: Status) {
 	name: Name
 	if !name_of(&name, account, ".cred") {return {}, .Invalid}
 	fd := i32(posix.openat(posix.FD(dir), cstr(&name), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return {}, open_status()}
-	defer posix.close(posix.FD(fd))
+	kept := false
+	defer if !kept {posix.close(posix.FD(fd))}
 	info, ok := private_file(fd)
 	if !ok {return {}, .Unsafe}
 	if info.st_size > MAX_RECORD {return {}, .Too_Large}
@@ -83,7 +104,12 @@ load :: proc(dir: i32, service, account: string, allocator: mem.Allocator) -> (r
 		n += int(got)
 	}
 	if n > MAX_RECORD {return {}, .Too_Large}
-	return decode(buf[:n], service, account, allocator)
+	r, st = decode(buf[:n], service, account, allocator)
+	if pin != nil && st == .Ok {
+		pin^ = {held = true, fd = fd, dev = info.st_dev, ino = info.st_ino}
+		kept = true
+	}
+	return
 }
 
 // Removes `.<account>.*.tmp` left by a writer that died. Caller holds the lock.
@@ -104,7 +130,23 @@ sweep :: proc(dir: i32, account: string) -> bool {
 	return true
 }
 
-// The names live in temporary memory.
+// The directory calls that a test can replace; nil calls the system.
+@(private)
+Dir_Calls :: struct {
+	read:  proc "c" (stream: posix.DIR) -> ^posix.dirent,
+	close: proc "c" (stream: posix.DIR) -> posix.result,
+}
+
+@(private, thread_local)
+dir_calls: Dir_Calls
+
+// The close of a new record file, which a test can replace; nil calls the
+// system.
+@(private, thread_local)
+record_close: proc "c" (fd: posix.FD) -> posix.result
+
+// The names live in temporary memory. A scan that did not reach its end, or
+// could not be closed, gives no names: nobody acts on a part of a directory.
 @(private)
 entries :: proc(dir: i32) -> ([]string, Status) {
 	again := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
@@ -114,11 +156,24 @@ entries :: proc(dir: i32) -> ([]string, Status) {
 		posix.close(again)
 		return nil, .IO
 	}
-	defer posix.closedir(stream)
+	names, st := read_names(stream)
+	closed := dir_calls.close != nil ? dir_calls.close(stream) : posix.closedir(stream)
+	if st == .Ok && closed != .OK {st = .IO}
+	if st != .Ok {return nil, st}
+	return names, .Ok
+}
+
+@(private = "file")
+read_names :: proc(stream: posix.DIR) -> ([]string, Status) {
 	out := make([dynamic]string, context.temp_allocator)
 	for {
-		entry := posix.readdir(stream)
-		if entry == nil {break}
+		// readdir answers nil both at the end and on an error: only errno tells.
+		posix.set_errno(.NONE)
+		entry := dir_calls.read != nil ? dir_calls.read(stream) : posix.readdir(stream)
+		if entry == nil {
+			if posix.errno() != .NONE {return nil, .IO}
+			break
+		}
 		text := string(cstring(&entry.d_name[0]))
 		if text == "." || text == ".." {continue}
 		copied, err := strings.clone(text, context.temp_allocator)
@@ -130,14 +185,14 @@ entries :: proc(dir: i32) -> ([]string, Status) {
 
 // Replaces the record. Caller holds the lock (except under the seeded defect).
 @(private)
-store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: u64, state: State, g: ^Grant) -> Status {
+store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: u64, state: State, login: Login, g: ^Grant) -> Status {
 	buf, err := make([]u8, MAX_RECORD)
 	if err != nil {return .Memory}
 	defer {
 		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf)
 	}
-	data, fits := encode(buf, service, account, generation, state, g)
+	data, fits := encode(buf, service, account, generation, state, login, g)
 	if !fits {return .Too_Large}
 	if !sweep(dir, account) {return .IO}
 	random: [8]u8
@@ -156,8 +211,10 @@ store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: 
 	renamed := false
 	defer if !renamed {posix.unlinkat(posix.FD(dir), cstr(&temporary), {})}
 	ok := posix.fchmod(posix.FD(fd), {.IRUSR, .IWUSR}) == .OK && write_all(fd, data) && full_sync(fd)
-	posix.close(posix.FD(fd))
-	if !ok {return .IO}
+	// Once, also after a failure: the descriptor is gone whatever close says. A
+	// write that it reports late means that the file is not the record.
+	closed := record_close != nil ? record_close(posix.FD(fd)) : posix.close(posix.FD(fd))
+	if !ok || closed != .OK {return .IO}
 	if !same_dir(s, service, dir) {return .Unsafe}
 	if auth_renameat(dir, cstr(&temporary), dir, cstr(&final)) != 0 {return .IO}
 	renamed = true
@@ -247,9 +304,11 @@ release :: proc(h: ^Held) {
 	h^ = {-1, -1}
 }
 
-// Creates or replaces a record. expect, when set, must equal the current
-// generation (0 when there is no record).
-put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil) -> (generation: u64, st: Status) {
+// Creates or replaces a record with a fresh login. expect, when set, must equal
+// the current generation (0 when there is no record). observed, when set, must be
+// same_sign_in as the record and equal its state and generation. Both are checked
+// under the lock.
+put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil, observed: Maybe(Observed) = nil) -> (generation: u64, st: Status) {
 	grant := g
 	if !valid_name(service) || !valid_name(account) || !grant_ok(&grant) || grant.access == nil {return 0, .Invalid}
 	h := hold(s, service, account, true) or_return
@@ -258,9 +317,19 @@ put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = 
 	defer record_destroy(&current)
 	if lst != .Ok && lst != .Absent {return 0, lst}
 	if want, has := expect.?; has && want != current.generation {return current.generation, .Conflict}
-	if current.generation >= u64(max(i64)) {return 0, .Too_Large}
+	// A missing record is left as the zero record: .Absent, 0, no login.
+	if want, has := observed.?; has {
+		now := Observed{current.state, current.generation, current.login}
+		if !same_sign_in(want, now) || want.state != now.state || want.generation != now.generation {
+			return current.generation, .Conflict
+		}
+	}
+	if current.generation >= MAX_GENERATION {return 0, .Too_Large}
 	generation = current.generation + 1
-	st = store_record(s, h.dir, service, account, generation, .Active, &grant)
+	login: Login
+	// The zero login means unknown, so a new sign-in never has it.
+	for login == {} {crypto.rand_bytes(login[:])}
+	st = store_record(s, h.dir, service, account, generation, .Active, login, &grant)
 	return
 }
 
@@ -273,6 +342,12 @@ inspect :: proc(s: ^Store, service, account: string, allocator := context.alloca
 	r, lst := load(dir, service, account, context.allocator)
 	defer record_destroy(&r)
 	if lst != .Ok {return {}, lst}
+	return describe(&r, allocator)
+}
+
+// The summary of one record, its strings owned by the caller. Whole or empty.
+@(private)
+describe :: proc(r: ^Record, allocator: mem.Allocator) -> (Summary, Status) {
 	subject, serr := strings.clone(r.grant.subject, allocator)
 	scopes, cerr := strings.clone(r.grant.scopes, allocator)
 	if serr != nil || cerr != nil {
@@ -280,7 +355,7 @@ inspect :: proc(s: ^Store, service, account: string, allocator := context.alloca
 		delete(scopes, allocator)
 		return {}, .Memory
 	}
-	return {state = r.state, generation = r.generation, expires_at = r.grant.expires_at, subject = subject, scopes = scopes}, .Ok
+	return {state = r.state, generation = r.generation, login = r.login, expires_at = r.grant.expires_at, subject = subject, scopes = scopes}, .Ok
 }
 
 summary_destroy :: proc(s: ^Summary, allocator := context.allocator) {
@@ -340,11 +415,18 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 	return posix.fsync(posix.FD(h.dir)) == .OK ? .Ok : .Ambiguous
 }
 
+// A record at MAX_GENERATION is .Too_Large and untouched, without a call of
+// remote or rejected_notice: nothing could record what happened.
 // Calls remote with the tokens first, so that a crash between the two steps
 // cannot leave a live token that nobody can revoke, then writes the revoked
 // state without any secret. With keep_on_failure a failed remote call leaves
-// the record unchanged, so that the revoke can be tried again.
-revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false) -> Status {
+// the record unchanged, so that the revoke can be tried again. observed, when
+// set, is what the caller decided from: a record that is not same_sign_in, or is
+// in another state, is .Conflict and untouched, without a call of remote or
+// rejected_notice. The generation may differ: a refresh of the same sign-in moves
+// it. rejected_notice, when set, is called with ctx, under the lock and before
+// the write, when the record to be revoked is .Rejected.
+revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil) -> Status {
 	// The seeded defect revokes beside a running refresh, which then writes
 	// its tokens over the revoked record.
 	h, st := hold(s, service, account, false, MUTANT != "revoke_lost")
@@ -353,14 +435,19 @@ revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: ra
 	r, lst := load(h.dir, service, account, context.allocator)
 	defer record_destroy(&r)
 	if lst != .Ok {return lst}
+	if want, has := observed.?; has {
+		if !same_sign_in(want, {r.state, r.generation, r.login}) || want.state != r.state {return .Conflict}
+	}
+	if r.generation >= MAX_GENERATION {return .Too_Large}
 	failed := false
 	if remote != nil && (r.grant.access != nil || r.grant.refresh_key != nil) {
 		view := r.grant
 		failed = !remote(ctx, &view)
 	}
 	if failed && keep_on_failure {return .Remote_Revoke_Failed}
+	if r.state == .Rejected && rejected_notice != nil {rejected_notice(ctx)}
 	kept := Grant{subject = r.grant.subject, scopes = r.grant.scopes, client_id = r.grant.client_id}
-	store_record(s, h.dir, service, account, r.generation + 1, .Revoked, &kept) or_return
+	store_record(s, h.dir, service, account, r.generation + 1, .Revoked, r.login, &kept) or_return
 	return failed ? .Remote_Revoke_Failed : .Ok
 }
 
@@ -372,6 +459,13 @@ Attempt :: struct {
 	held:   Held,
 	locked: bool,
 	before: Record, // what begin read
+	// The file of before, held only for a forced refresh of a record without a
+	// login. Owned by the attempt and released by attempt_abandon.
+	seen:   Pinned,
+	// Where the description of the record that supplies the lease goes, or nil.
+	// lifetime: owned by the caller of attempt_begin; outlives the attempt.
+	summary:   ^Summary,
+	allocator: mem.Allocator, // of its strings
 }
 
 @(private)
@@ -383,7 +477,34 @@ view_of :: proc(r: ^Record) -> View {
 lease_of :: proc(r: ^Record) -> (Lease, Status) {
 	access, ok := secret.make_secret(secret.expose(r.grant.access))
 	if !ok {return {}, .Memory}
-	return {access = access, generation = r.generation, expires_at = r.grant.expires_at}, .Ok
+	return {access = access, generation = r.generation, expires_at = r.grant.expires_at, login = r.login}, .Ok
+}
+
+// The lease of r and, when the caller asked for it, the description of that
+// same record: both or neither.
+@(private)
+supply :: proc(t: ^Attempt, r: ^Record) -> (Lease, Status) {
+	summary: Summary
+	if t.summary != nil {
+		st: Status
+		if summary, st = describe(r, t.allocator); st != .Ok {return {}, st}
+	}
+	lease, st := lease_of(r)
+	if st != .Ok {
+		summary_destroy(&summary, t.allocator)
+		return {}, st
+	}
+	if t.summary != nil {t.summary^ = summary}
+	return lease, .Ok
+}
+
+// Whether the record that is about to be used or refreshed is one the caller
+// asked for.
+@(private)
+admit :: proc(a: Acquire, r: ^Record) -> Status {
+	if bound, has := a.bound.?; has && !same_login(bound, r.login) {return .Conflict}
+	if a.allows != nil && !a.allows(a.allows_ctx, r.grant.scopes) {return .Conflict}
+	return .Ok
 }
 
 // The status for a decision that needs neither the lock nor a refresh.
@@ -398,20 +519,34 @@ terminal :: proc(n: Next) -> Status {
 }
 
 // next is .Lock when the caller has to go on with attempt_lock; otherwise the
-// returned lease or status is final.
-attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire) -> (next: Next, lease: Lease, st: Status) {
-	t^ = {store = s, a = a, held = {-1, -1}}
+// returned lease or status is final. summary, when set, must be zero and is
+// filled together with a returned lease; its strings come from allocator.
+attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = nil, allocator := context.allocator) -> (next: Next, lease: Lease, st: Status) {
+	t^ = {store = s, a = a, held = {-1, -1}, summary = summary, allocator = allocator}
 	if !valid_name(a.service) || !valid_name(a.account) || a.now == nil || a.refresh == nil {
 		return .Absent, {}, .Invalid
 	}
 	t.held.dir, st = service_dir(s, a.service, false)
 	if st != .Ok {return .Absent, {}, st}
-	t.before, st = load(t.held.dir, a.service, a.account, context.allocator)
+	t.before, st = load(t.held.dir, a.service, a.account, context.allocator, a.force ? &t.seen : nil)
 	if st != .Ok {return .Absent, {}, st}
-	next = decide(view_of(&t.before), a.now(a.ctx), a.rejected, false)
+	if a.force {
+		// From one read, so that nothing can come between what is refused and
+		// what is bound.
+		t.a.rejected = t.before.generation
+		if t.before.login != {} {
+			// The login names the sign-in; the file is not needed.
+			unpin(&t.seen)
+			if _, has := a.bound.?; !has {t.a.bound = t.before.login}
+		}
+	}
+	next = decide(view_of(&t.before), t.a.now(t.a.ctx), t.a.rejected, false)
+	if next == .Use || next == .Lock {
+		if st = admit(t.a, &t.before); st != .Ok {return next, {}, st}
+	}
 	switch next {
 	case .Use:
-		lease, st = lease_of(&t.before)
+		lease, st = supply(t, &t.before)
 	case .Lock:
 		t.held.lock, st = open_lock(t.held.dir, a.account)
 	case .Refresh, .Absent, .Login_Required, .Revoked:
@@ -438,12 +573,29 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	when MUTANT == "no_reread" {
 		current, t.before = t.before, current
 	} else {
-		current, st = load(t.held.dir, a.service, a.account, context.allocator)
+		now_file: Pinned
+		defer unpin(&now_file)
+		current, st = load(t.held.dir, a.service, a.account, context.allocator, t.seen.held ? &now_file : nil)
 		if st != .Ok {return {}, st}
+		// Without a login only the file itself says that nothing took its place.
+		if t.seen.held && (now_file.dev != t.seen.dev || now_file.ino != t.seen.ino) {return {}, .Conflict}
 	}
 	next := decide(view_of(&current), a.now(a.ctx), a.rejected, true)
-	if next == .Use {return lease_of(&current)}
+	if next == .Use || next == .Refresh {
+		if ast := admit(a, &current); ast != .Ok {return {}, ast}
+	}
+	if next == .Use {return supply(t, &current)}
 	if next != .Refresh {return {}, terminal(next)}
+	// Before the service is asked: its answer could not be stored.
+	if current.generation >= MAX_GENERATION {return {}, .Too_Large}
+
+	// Copied before the service is asked: a refresh keeps subject and scopes.
+	summary: Summary
+	handed := false
+	defer if !handed {summary_destroy(&summary, t.allocator)}
+	if t.summary != nil {
+		if summary, st = describe(&current, t.allocator); st != .Ok {return {}, st}
+	}
 
 	view := current.grant
 	out: Refreshed
@@ -465,7 +617,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 			client_id      = current.grant.client_id,
 			client_private = current.grant.client_private,
 		}
-		st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Rejected, &kept)
+		st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Rejected, current.login, &kept)
 		return {}, st == .Ok ? .Login_Required : st
 	case .Ok:
 	}
@@ -474,25 +626,47 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	if out.refresh_key != nil {fresh.refresh_key = out.refresh_key}
 	fresh.expires_at = out.expires_at
 	if fresh.access == nil || !grant_ok(&fresh) {return {}, .Refresh_Failed}
-	st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Active, &fresh)
+	st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Active, current.login, &fresh)
 	if st != .Ok {return {}, st}
 	access, ok := secret.make_secret(secret.expose(fresh.access))
 	if !ok {return {}, .Memory}
-	return {access = access, generation = current.generation + 1, expires_at = fresh.expires_at}, .Ok
+	if t.summary != nil {
+		summary.generation, summary.expires_at = current.generation + 1, fresh.expires_at
+		t.summary^ = summary
+		handed = true
+	}
+	return {access = access, generation = current.generation + 1, expires_at = fresh.expires_at, login = current.login}, .Ok
 }
 
 // Releases everything the attempt holds. Safe at any step and twice.
 attempt_abandon :: proc(t: ^Attempt) {
 	record_destroy(&t.before)
+	unpin(&t.seen)
 	release(&t.held)
 	t.locked = false
 }
 
 // A usable access token, refreshed by one process at a time.
 acquire :: proc(s: ^Store, a: Acquire) -> (Lease, Status) {
+	return acquire_into(s, a, nil, {})
+}
+
+// acquire that also describes the record that supplied the token: subject,
+// scopes, login, generation and expiry belong to that token, also after a wait
+// for the lock or a refresh. No second read can pair them with another record.
+// The caller owns both (lease_destroy, and summary_destroy with allocator).
+// Both are empty on every status but Ok.
+acquire_with_summary :: proc(s: ^Store, a: Acquire, allocator := context.allocator) -> (Lease, Summary, Status) {
+	summary: Summary
+	lease, st := acquire_into(s, a, &summary, allocator)
+	return lease, summary, st
+}
+
+@(private)
+acquire_into :: proc(s: ^Store, a: Acquire, summary: ^Summary, allocator: mem.Allocator) -> (Lease, Status) {
 	t: Attempt
 	defer attempt_abandon(&t)
-	next, lease, st := attempt_begin(&t, s, a)
+	next, lease, st := attempt_begin(&t, s, a, summary, allocator)
 	if st != .Ok || next != .Lock {return lease, st}
 	wait := a.wait > 0 ? time.Duration(a.wait) : DEFAULT_WAIT
 	if st = wait_lock(t.held.lock, wait, a.cancelled, a.ctx); st != .Ok {return {}, st}

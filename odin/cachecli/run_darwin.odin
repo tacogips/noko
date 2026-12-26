@@ -28,6 +28,9 @@ Failure :: struct {
 }
 
 @(private)
+EXHAUSTED :: Failure{1, "cache ran out of memory"}
+
+@(private)
 usage :: proc(message: string) -> Failure {
 	return Failure{2, message}
 }
@@ -65,12 +68,20 @@ write_all :: proc(fd: i32, data: string) -> bool {
 	return true
 }
 
+// The system read, replaced by tests that interrupt or shorten it.
 @(private)
-read_all :: proc(fd: posix.FD) -> (string, bool) {
+Read :: proc "c" (fd: posix.FD, buffer: [^]byte, count: c.size_t) -> c.ssize_t
+
+@(private)
+read_all :: proc(fd: posix.FD, read: Read = posix.read) -> (string, bool) {
 	b := strings.builder_make()
 	buffer := make([]u8, 65536)
+	// A read into no buffer would look like the end of the input.
+	if len(buffer) != 65536 {
+		return "", false
+	}
 	for {
-		n := int(posix.read(fd, raw_data(buffer), c.size_t(len(buffer))))
+		n := int(read(fd, raw_data(buffer), c.size_t(len(buffer))))
 		if n < 0 {
 			if posix.errno() == .EINTR {
 				continue
@@ -98,8 +109,8 @@ document :: proc(path: string, streams: Streams) -> (value: policy.Value, failur
 		}
 	}
 	text, ok := read_all(fd)
-	if path != "-" {
-		posix.close(fd)
+	if path != "-" && posix.close(fd) != .OK {
+		ok = false
 	}
 	if !ok {
 		return value, runtime_failure("cache input file is unreadable")
@@ -138,7 +149,7 @@ now_ms :: proc() -> i64 {
 }
 
 @(private)
-maintain :: proc(store: cache.Store, command: Command, streams: Streams) -> (string, Failure) {
+maintain :: proc(store: cache.Store, command: Command, streams: Streams, memory: ^policy.Latch) -> (string, Failure) {
 	seconds, ok := option_number(command, "max-duration-seconds", 120)
 	if !ok || seconds < 1 || seconds > 3600 {
 		return "", usage("invalid --max-duration-seconds")
@@ -151,6 +162,9 @@ maintain :: proc(store: cache.Store, command: Command, streams: Streams) -> (str
 	if !ids_ok {
 		return "", usage("cache ids must be an array of strings")
 	}
+	if memory.failed {
+		return "", EXHAUSTED
+	}
 	report, err := cache.maintain(store, ids, now_ms(), seconds * 1_000_000_000)
 	if err != .None {
 		return "", cache_failure(err)
@@ -159,8 +173,10 @@ maintain :: proc(store: cache.Store, command: Command, streams: Streams) -> (str
 	return cache.encode_maintenance(report), {}
 }
 
+// memory latches every allocation of the invocation. Nothing reaches the store
+// after one failed: a root, an option or a parsed document may be incomplete.
 @(private)
-dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (string, Failure) {
+dispatch :: proc(command: Command, streams: Streams, app_root: string, memory: ^policy.Latch, reconciles: ^int) -> (string, Failure) {
 	root, explicit := command.options["cache-root"]
 	if !explicit {
 		if app_root == "" {
@@ -168,9 +184,12 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 		}
 		root = strings.concatenate({app_root, "/cache"})
 	}
+	if memory.failed {
+		return "", EXHAUSTED
+	}
 	store := cache.Store{root = root}
 	if command.operation == .Maintain {
-		return maintain(store, command, streams)
+		return maintain(store, command, streams, memory)
 	}
 	id := command.id
 	scope := command.options["scope"]
@@ -186,6 +205,7 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 		return finish(&result, err, true)
 	case .Put:
 		entries: []cache.Put
+		single: [1]cache.Put
 		if path, ok := command.options["entries-file"]; ok {
 			value, failure := document(path, streams)
 			if failure.status != 0 {
@@ -201,8 +221,8 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 			if failure.status != 0 {
 				return "", failure
 			}
-			entries = make([]cache.Put, 1)
-			entries[0] = {key = command.options["key"], fetched_at = command.options["fetched-at"], payload = policy.canonical(value)}
+			single[0] = {key = command.options["key"], fetched_at = command.options["fetched-at"], payload = policy.canonical(value)}
+			entries = single[:]
 		}
 		references: Maybe(string)
 		if path, ok := command.options["references-file"]; ok {
@@ -212,10 +232,14 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 			}
 			references = policy.canonical(value)
 		}
+		if memory.failed {
+			return "", EXHAUSTED
+		}
 		result, err := cache.put(store, id, scope, entries, now_ms(), references)
 		return finish(&result, err, false)
 	case .Get:
 		wanted: []string
+		single: [1]string
 		if path, ok := command.options["keys-file"]; ok {
 			value, failure := document(path, streams)
 			if failure.status != 0 {
@@ -227,12 +251,15 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 			}
 			wanted = decoded
 		} else {
-			wanted = make([]string, 1)
-			wanted[0] = command.options["key"]
+			single[0] = command.options["key"]
+			wanted = single[:]
 		}
 		limit, limit_ok := option_number(command, "max-output-bytes", cache.MAXIMUM_FRAME_BYTES)
 		if !limit_ok {
 			return "", usage("invalid --max-output-bytes")
+		}
+		if memory.failed {
+			return "", EXHAUSTED
 		}
 		result, err := cache.get(store, id, scope, wanted, now_ms(), limit)
 		return finish(&result, err, false)
@@ -245,6 +272,7 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 		return cache.encode_keys(listed), {}
 	case .Delete:
 		entries: []cache.Reference
+		single: [1]cache.Reference
 		if path, ok := command.options["entries-file"]; ok {
 			value, failure := document(path, streams)
 			if failure.status != 0 {
@@ -256,13 +284,17 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 			}
 			entries = decoded
 		} else {
-			entries = make([]cache.Reference, 1)
-			entries[0] = {command.options["key"], command.options["expected-revision"]}
+			single[0] = {command.options["key"], command.options["expected-revision"]}
+			entries = single[:]
+		}
+		if memory.failed {
+			return "", EXHAUSTED
 		}
 		result, err := cache.delete_entries(store, id, scope, entries, now_ms())
 		return finish(&result, err, false)
 	case .Protect:
 		entries: []cache.Protection
+		single: [1]cache.Protection
 		if path, ok := command.options["entries-file"]; ok {
 			value, failure := document(path, streams)
 			if failure.status != 0 {
@@ -274,8 +306,11 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 			}
 			entries = decoded
 		} else {
-			entries = make([]cache.Protection, 1)
-			entries[0] = {command.options["key"], command.options["expected-revision"], true}
+			single[0] = {command.options["key"], command.options["expected-revision"], true}
+			entries = single[:]
+		}
+		if memory.failed {
+			return "", EXHAUSTED
 		}
 		result, err := cache.protect(store, id, scope, entries, now_ms())
 		return finish(&result, err, false)
@@ -284,7 +319,14 @@ dispatch :: proc(command: Command, streams: Streams, app_root: string) -> (strin
 		if failure.status != 0 {
 			return "", failure
 		}
-		result, err := cache.reconcile(store, id, scope, policy.canonical(value), now_ms())
+		snapshot := policy.canonical(value)
+		if memory.failed {
+			return "", EXHAUSTED
+		}
+		if reconciles != nil {
+			reconciles^ += 1
+		}
+		result, err := cache.reconcile(store, id, scope, snapshot, now_ms())
 		return finish(&result, err, false)
 	case .Prune:
 		result, err := cache.prune(store, id, now_ms())
@@ -299,12 +341,25 @@ run :: proc(args: []string, streams: Streams, app_root: string, allocator := con
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&arena)
-	context.allocator = mem.dynamic_arena_allocator(&arena)
+	return run_in(args, streams, app_root, mem.dynamic_arena_allocator(&arena))
+}
+
+// run over the allocator of one invocation, which releases everything at once.
+// reconciles, nil outside tests, counts the calls of cache.reconcile, which takes
+// no sequence, so a repeated one would leave no other trace. The caller owns it
+// until the call returns.
+@(private)
+run_in :: proc(args: []string, streams: Streams, app_root: string, allocator: mem.Allocator, reconciles: ^int = nil) -> int {
+	// lifetime: the latch outlives every use of context.allocator below.
+	memory := policy.Latch{backing = allocator}
+	context.allocator = policy.latch_allocator(&memory)
 
 	command, message := parse(args)
 	output: string
 	failure: Failure
 	switch {
+	case memory.failed:
+		failure = EXHAUSTED
 	case message != "":
 		failure = usage(message)
 	case command.help:
@@ -315,13 +370,19 @@ run :: proc(args: []string, streams: Streams, app_root: string, allocator := con
 		}
 	case:
 		line: string
-		line, failure = dispatch(command, streams, app_root)
+		line, failure = dispatch(command, streams, app_root, &memory, reconciles)
 		if failure.status == 0 {
 			output = strings.concatenate({line, "\n"})
 		}
 	}
+	// Also decides over a diagnosis drawn from a shortened document, and over a
+	// result that could not be encoded in full after its mutation committed.
+	if memory.failed {
+		failure = EXHAUSTED
+	}
 	if failure.status != 0 {
-		_ = write_all(streams.err_fd, strings.concatenate({"noko: error: ", failure.message, "\n"}))
+		// Three writes: the diagnosis needs no allocation.
+		_ = write_all(streams.err_fd, "noko: error: ") && write_all(streams.err_fd, failure.message) && write_all(streams.err_fd, "\n")
 		return failure.status
 	}
 	if !write_all(streams.out_fd, output) {

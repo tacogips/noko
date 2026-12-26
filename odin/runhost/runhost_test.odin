@@ -11,6 +11,7 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import fr "../flowrun"
+import lg "../launchgate"
 import rs "../runstate"
 import st "../runstore"
 
@@ -928,6 +929,18 @@ Receipt_Failure_Ctx :: struct {
  bar: Bar_Ctx,
  root: string,
  obstructed: bool,
+ refused: bool, // the obstruction's path did not fit; nothing was made
+ mkdir: proc(path: cstring) -> bool, // nil is posix.mkdir
+}
+
+// The receipt's name under root, NUL terminated. false when it does not fit.
+receipt_obstruction_path :: proc(path: ^[posix.PATH_MAX + 1]u8, root: string) -> bool {
+ LEAF :: "/h-000000000000004d/receipt"
+ if len(root) > len(path) - len(LEAF) - 1 {return false}
+ n := copy(path[:], root)
+ n += copy(path[n:], LEAF)
+ path[n] = 0
+ return true
 }
 
 receipt_failure_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
@@ -935,11 +948,62 @@ receipt_failure_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
  bar_hit(&c.bar, point)
  if point == .Before_Initial_Receipt {
   path: [posix.PATH_MAX + 1]u8
-  n := copy(path[:], c.root)
-  n += copy(path[n:], "/h-000000000000004d/receipt")
-  path[n] = 0
-  c.obstructed = posix.mkdir(cast(cstring)raw_data(path[:]), transmute(posix.mode_t)u16(0o700)) == .OK
+  if !receipt_obstruction_path(&path, c.root) {
+   c.refused = true
+   return
+  }
+  name := cstring(raw_data(path[:]))
+  c.obstructed = c.mkdir(name) if c.mkdir != nil else posix.mkdir(name, transmute(posix.mode_t)u16(0o700)) == .OK
  }
+}
+
+// The fixture's verdict on its interrupted run. A refused path obstructed
+// nothing, so no receipt is removed and the fixture must not be used; the
+// caller reports the refusal.
+receipt_obstruction_result :: proc(c: ^Receipt_Failure_Ctx, receipt: cstring, remove: proc(path: cstring) -> bool) -> (ok, refused: bool) {
+ if c.refused {return false, true}
+ return c.obstructed && remove(receipt), false
+}
+
+@(private = "file")
+counted_mkdirs, counted_removes: int
+
+@(private = "file")
+counted_remove :: proc(path: cstring) -> bool {
+ counted_removes += 1
+ return true
+}
+
+@(private = "file")
+counted_mkdir :: proc(path: cstring) -> bool {
+ counted_mkdirs += 1
+ return true
+}
+
+// 997 bytes of root and the 27 of the receipt leave one for the terminator.
+@(test)
+a_receipt_obstruction_fits_its_buffer_or_is_refused :: proc(t: ^testing.T) {
+ long: [998]u8
+ for &b in long {b = 'r'}
+ path: [posix.PATH_MAX + 1]u8
+ testing.expect_value(t, len(path), 1025)
+ testing.expect(t, receipt_obstruction_path(&path, string(long[:997])))
+ testing.expect(t, path[1023] == 't' && path[1024] == 0)
+ testing.expect(t, !receipt_obstruction_path(&path, string(long[:998])))
+
+ counted_mkdirs, counted_removes = 0, 0
+ c := Receipt_Failure_Ctx{root = string(long[:998]), mkdir = counted_mkdir}
+ receipt_failure_barrier(&c, .Before_Initial_Receipt)
+ testing.expect(t, c.refused && !c.obstructed && counted_mkdirs == 0)
+ // The fixture's own decision: it fails, and removes nothing. Its callers
+ // cancel only a fixture that succeeded.
+ done, refused := receipt_obstruction_result(&c, "unused", counted_remove)
+ testing.expect(t, !done && refused && counted_removes == 0)
+ c = {root = string(long[:997]), mkdir = counted_mkdir}
+ receipt_failure_barrier(&c, .Before_Initial_Receipt)
+ testing.expect(t, !c.refused && c.obstructed && counted_mkdirs == 1)
+ done, refused = receipt_obstruction_result(&c, "unused", counted_remove)
+ testing.expect(t, done && !refused && counted_removes == 1)
 }
 
 @(test)
@@ -957,6 +1021,7 @@ initial_receipt_failure_preserves_committed_state :: proc(t: ^testing.T) {
  a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
  out: Report
  code := execute(req, platform, a, &out)
+ testing.expect(t, !c.refused, "obstruction path did not fit")
  testing.expect(t, c.obstructed && code == 1 && fa.live == 0)
  testing.expect(t, out.kind == .Error && report_code(&out) == "io_acknowledge")
  testing.expect(t, render_report(&out, platform, a) == 1 && fa.live == 0)
@@ -983,4 +1048,204 @@ initial_receipt_failure_preserves_committed_state :: proc(t: ^testing.T) {
  }
  _, reason := session_read(root, 77)
  testing.expect(t, reason != .None)
+}
+
+// One invocation's inputs: a private source file in its own store directory.
+@(private = "file")
+Invocation :: struct {
+	intent: Launch_Intent,
+	gate:   lg.Gate,
+	alive:  bool,
+	path:   [posix.PATH_MAX + 16]u8,
+	facts:  Standalone_Facts,
+	asked:  int,
+	root_n: int, // the fixture directory in path, 0 when there is none
+	walks:  int,
+}
+
+@(private = "file")
+invocation_live :: proc(ctx: rawptr) -> bool {return (^Invocation)(ctx).alive}
+
+@(private = "file")
+invocation_admit :: proc(ctx: rawptr, facts: Standalone_Facts) -> bool {
+	v := (^Invocation)(ctx)
+	v.facts = facts
+	v.asked += 1
+	return facts.bytes_unchanged && facts.root_unchanged && v.alive
+}
+
+// The source write and its close. A test refuses either one.
+@(private = "file")
+Setup_Io :: struct {
+	write: proc(fd: posix.FD, text: string) -> int,
+	close: proc(fd: posix.FD) -> bool,
+}
+
+@(private = "file")
+setup_write :: proc(fd: posix.FD, text: string) -> int {return int(posix.write(fd, raw_data(text), len(text)))}
+
+@(private = "file")
+setup_close :: proc(fd: posix.FD) -> bool {return posix.close(fd) == .OK}
+
+// Both results of the source file are checked, with the descriptor already
+// released, before the root is walked. Nothing is admitted on a refusal.
+// lifetime: v.intent borrows `root` (the test's buffer) and v.path.
+@(private = "file")
+invocation_set :: proc(v: ^Invocation, root, text: string, io := Setup_Io{setup_write, setup_close}) -> bool {
+	n := copy(v.path[:], root)
+	n += copy(v.path[n:], "/wf.json")
+	path := string(v.path[:n])
+	// The directory is the fixture's from here, admitted or not.
+	v.root_n = len(root)
+	fd := posix.open(cstring(&v.path[0]), {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	if fd < 0 {return false}
+	wrote := io.write(fd, text)
+	closed := io.close(fd)
+	if wrote != len(text) || !closed {return false}
+	v.walks += 1
+	root_fd, device, inode, reason := walk_root(root)
+	if reason != .None {return false}
+	close_fd(root_fd)
+	fdev, finode, _, fsize, _, _, found := launch_file_meta(path)
+	commit, committed := launch_grant_commit({})
+	if !found || !committed {return false}
+	v.intent = {
+		req = {root = root, file = path, run_id = 1}, device = device, inode = inode,
+		file_device = fdev, file_inode = finode, file_size = fsize,
+		digest = sha256(transmute([]u8)text), grant_fp = commit,
+	}
+	v.alive = true
+	lg.lg_init(&v.gate)
+	return lg.lg_prepare(&v.gate, true) && lg.lg_publish(&v.gate, true) &&
+		lg.lg_begin(&v.gate) && lg.lg_identify(&v.gate, true) && lg.lg_admit(&v.gate, true)
+}
+
+@(private = "file")
+invocation_open :: proc(t: ^testing.T, v: ^Invocation, buf: ^[posix.PATH_MAX + 1]u8, suffix, text: string) -> bool {
+	root := fixture_store(t, buf, suffix)
+	return testing.expect(t, invocation_set(v, root, text), "invocation setup")
+}
+
+@(private = "file")
+invocation_remove :: proc(v: ^Invocation) {
+	if v.root_n == 0 {return}
+	posix.unlink(cstring(&v.path[0]))
+	v.path[v.root_n] = 0
+	posix.rmdir(cstring(&v.path[0]))
+}
+
+@(private = "file")
+refused_short_write :: proc(fd: posix.FD, text: string) -> int {return int(posix.write(fd, raw_data(text), len(text) - 1))}
+
+// Closes all the same, so the refusal leaks no descriptor.
+@(private = "file")
+refused_close :: proc(fd: posix.FD) -> bool {
+	posix.close(fd)
+	return false
+}
+
+// The closes a setup made: every opened source is closed exactly once.
+@(private = "file")
+setup_closes: int
+
+@(private = "file")
+counted_close :: proc(fd: posix.FD) -> bool {
+	setup_closes += 1
+	return setup_close(fd)
+}
+
+@(private = "file")
+counted_refused_close :: proc(fd: posix.FD) -> bool {
+	setup_closes += 1
+	return refused_close(fd)
+}
+
+@(test)
+a_refused_invocation_setup_walks_no_root :: proc(t: ^testing.T) {
+	Row :: struct {io: Setup_Io, ok: bool, walks: int}
+	for row, index in ([?]Row{
+		{{refused_short_write, counted_close}, false, 0},
+		{{setup_write, counted_refused_close}, false, 0},
+		{{setup_write, counted_close}, true, 1},
+	}) {
+		buf: [posix.PATH_MAX + 1]u8
+		v: Invocation
+		defer invocation_remove(&v)
+		root := fixture_store(t, &buf, "/rh-setup-XXXXXX")
+		setup_closes = 0
+		ok := invocation_set(&v, root, "text", row.io)
+		testing.expectf(t, ok == row.ok && v.walks == row.walks, "row %d: %v after %d walks", index, ok, v.walks)
+		testing.expectf(t, setup_closes == 1, "row %d: %d closes", index, setup_closes)
+		if !row.ok {
+			testing.expectf(t, v.gate == (lg.Gate{}) && v.intent.req.file == "" && !v.alive, "row %d: something was admitted", index)
+		}
+	}
+}
+
+@(private = "file")
+reads :: proc(t: ^testing.T, p: Platform, path: string, want: string) {
+	snap := p.snapshot(p.ctx, path, context.allocator)
+	testing.expectf(t, snap.status == .Ok && string(snap.bytes) == want, "snapshot %s: %v", path, snap.status)
+	launch_snapshot_free(snap, context.allocator)
+}
+
+// Callbacks of two invocations in any order, as a nested call produces them.
+// Nothing installs a signal handler.
+@(test)
+two_launch_contexts_never_share_state :: proc(t: ^testing.T) {
+	OUTER :: "outer source"
+	INNER :: "inner source!"
+	a_buf, b_buf: [posix.PATH_MAX + 1]u8
+	a, b: Invocation
+	defer invocation_remove(&a)
+	defer invocation_remove(&b)
+	if !invocation_open(t, &a, &a_buf, "/rh-launch-a-XXXXXX", OUTER) {return}
+	if !invocation_open(t, &b, &b_buf, "/rh-launch-b-XXXXXX", INNER) {return}
+	outer_run := Launch_Run{intent = &a.intent, gate = &a.gate, live = invocation_live, live_ctx = &a, a = context.allocator}
+	outer := launch_platform(&outer_run)
+	reads(t, outer, a.intent.req.file, OUTER)
+	{
+		inner_run := Launch_Run{intent = &b.intent, gate = &b.gate, live = invocation_live, live_ctx = &b, a = context.allocator}
+		inner := launch_platform(&inner_run)
+		reads(t, inner, b.intent.req.file, INNER)
+		// Each context reads only its own source.
+		crossed := inner.snapshot(inner.ctx, a.intent.req.file, context.allocator)
+		testing.expect_value(t, crossed.status, fr.Snapshot_Status.Io)
+		b.alive = false
+		testing.expect(t, inner.signalled(inner.ctx))
+		testing.expect(t, !inner.before_create(inner.ctx, b.intent.device, b.intent.inode))
+		inner.after_create(inner.ctx)
+		testing.expect(t, b.gate.starts == 0 && !b.gate.ever_committed)
+	}
+	// The inner failure and return left the outer invocation as it was.
+	reads(t, outer, a.intent.req.file, OUTER)
+	testing.expect(t, !outer.signalled(outer.ctx))
+	testing.expect(t, outer.before_create(outer.ctx, a.intent.device, a.intent.inode))
+	outer.after_create(outer.ctx)
+	testing.expect(t, a.gate.ever_committed && a.gate.starts == 1 && b.gate.starts == 0)
+}
+
+@(test)
+two_standalone_contexts_never_share_state :: proc(t: ^testing.T) {
+	a_buf, b_buf: [posix.PATH_MAX + 1]u8
+	a, b: Invocation
+	defer invocation_remove(&a)
+	defer invocation_remove(&b)
+	if !invocation_open(t, &a, &a_buf, "/rh-alone-a-XXXXXX", "first") {return}
+	if !invocation_open(t, &b, &b_buf, "/rh-alone-b-XXXXXX", "second") {return}
+	a_own := Standalone_Run{admit = invocation_admit, ctx = &a}
+	b_own := Standalone_Run{admit = invocation_admit, ctx = &b}
+	a_run := Launch_Run{intent = &a.intent, a = context.allocator, standalone = &a_own}
+	b_run := Launch_Run{intent = &b.intent, a = context.allocator, standalone = &b_own}
+	outer := standalone_platform(&a_run)
+	inner := standalone_platform(&b_run)
+	b.alive = false
+	testing.expect(t, !inner.before_create(inner.ctx, b.intent.device, b.intent.inode))
+	testing.expect(t, a.asked == 0 && b.asked == 1 && b.facts.bytes_unchanged && !b_own.started)
+	testing.expect(t, outer.before_create(outer.ctx, a.intent.device, a.intent.inode))
+	outer.after_create(outer.ctx)
+	testing.expect(t, a.asked == 1 && a.facts.bytes_unchanged && a.facts.root_unchanged && a_own.started && !b_own.started)
+	// The other store's identity is not this one's.
+	testing.expect(t, !outer.before_create(outer.ctx, b.intent.device, b.intent.inode))
+	testing.expect(t, !a.facts.root_unchanged && b.asked == 1)
 }

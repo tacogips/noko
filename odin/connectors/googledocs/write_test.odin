@@ -491,6 +491,54 @@ batch_requests :: proc(t: ^testing.T) {
 	}
 }
 
+// Scan and shape come from one walk of the document, up to the largest one.
+@(test)
+a_document_is_walked_once :: proc(t: ^testing.T) {
+	dir := files_folder(t)
+	defer os.remove_all(dir)
+	batch :: proc(t: ^testing.T, dir, text: string) -> (Status, string) {
+		path := input_path(t, dir, text)
+		walks = 0
+		st, body := body_of(t, {"spreadsheet", "batch-update", "--spreadsheet-id", "s1", "--confirm-spreadsheet-id", "s1", "--input-file", path})
+		testing.expect_value(t, walks, 1)
+		return st, body
+	}
+	HEAD :: `{"requests":[{"addSheet":{"title":"`
+	TAIL :: `"}}]}`
+	filler := strings.repeat("a", INPUT_LIMIT - len(HEAD) - len(TAIL), context.allocator) or_else ""
+	defer delete(filler)
+	large := strings.concatenate({HEAD, filler, TAIL}, context.allocator) or_else ""
+	defer delete(large)
+	testing.expect_value(t, len(large), INPUT_LIMIT)
+	st, body := batch(t, dir, large)
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect(t, body == large, "the body is the document as written")
+
+	// The object, "requests", "x" and its items: 16 384 values, then one more.
+	for row in ([]struct {
+		items: int,
+		want:  Status,
+	}{{16_381, .Ok}, {16_382, .Invalid_Argument}}) {
+		ones := strings.repeat(",1", row.items - 1, context.temp_allocator) or_else ""
+		st, _ = batch(t, dir, strings.concatenate({`{"requests":[],"x":[1`, ones, `]}`}, context.temp_allocator))
+		testing.expect_value(t, st, row.want)
+	}
+	for text in ([]string {
+		`{"requests":[{"insertText":{}}]}`,
+		`{"reque\u0073ts":[]}`,
+		`{"requests":[],"valueInputOption":"RAW","valueInputOption":"RAW"}`,
+		`{"requests":[],"requests":[]}`,
+		`{"requests":[1]}`,
+	}) {
+		st, _ = batch(t, dir, text)
+		testing.expectf(t, st == .Invalid_Argument, "%s: %v", text, st)
+	}
+	walks = 0
+	st, _ = body_of(t, {"values", "update", "--spreadsheet-id", "s1", "--range", "A1", "--value-input-option", "RAW", "--values", "[[1],2]"})
+	testing.expect_value(t, st, Status.Invalid_Argument)
+	testing.expect_value(t, walks, 1)
+}
+
 @(private = "file")
 Answer :: struct {
 	end:           u64,

@@ -22,9 +22,13 @@ import sys
 import tempfile
 import time
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[1]))
 import check_modes  # noqa: E402
+import owned  # noqa: E402
+import verdicts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+verdicts.refuse_optimized()
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
 os.chdir(ROOT)
@@ -156,60 +160,82 @@ def cli_cases(label, binary):
     # Refusals before any store exists write nothing.
     for args in (("status",), ("status", "a", "b"), ("smoke", "a"), ("status", "a", "--workflow", "w"),
                  ("reconcile", "--event-id", "e"), ("cancel", "a", "--state-root", "x", "--state-root", "x")):
-        assert f.call(*args, code=2) == b"specialist: invalid specialist arguments\n"
-    assert f.call("status", "a", code=1) == b"specialist: not found\n"
-    assert f.call("cancel", "a", code=1) == b"specialist: not found\n"
-    assert f.call("reconcile") == line({"fenced": 0, "runningDispatchesRequireRecovery": 0})
+        got = f.call(*args, code=2)
+        assert got == b"specialist: invalid specialist arguments\n"
+    got = f.call("status", "a", code=1)
+    assert got == b"specialist: not found\n"
+    got = f.call("cancel", "a", code=1)
+    assert got == b"specialist: not found\n"
+    got = f.call("reconcile")
+    assert got == line({"fenced": 0, "runningDispatchesRequireRecovery": 0})
     f.call("submit", "a", code=1)
     f.submit("a", "--variables", "{", code=1)
     f.call("submit", "a", "--workflow", "missing", "--specialist-config", "specialist.json", code=1)
     for overlapping in ("state", "state/jobs", ".noko/config", "."):
-        assert b"overlaps" in f.submit("a", "--state-root", overlapping, code=1), overlapping
+        got = f.submit("a", "--state-root", overlapping, code=1)
+        assert b"overlaps" in got, overlapping
     assert not (f.home / ".noko").exists() and not (f.job / "ignored").exists()
 
     # Two independent jobs, idempotent retry and conflicting retry.
     variables = '{"z":{"b":1,"a":2}}'
-    assert f.submit("a", "--variables", variables) == line({"created": True, "state": "queued", "taskId": "a"})
-    assert f.submit("b") == line({"created": True, "state": "queued", "taskId": "b"})
+    got = f.submit("a", "--variables", variables)
+    assert got == line({"created": True, "state": "queued", "taskId": "a"})
+    got = f.submit("b")
+    assert got == line({"created": True, "state": "queued", "taskId": "b"})
     before = f.dump()
-    assert f.submit("a", '--variables={"z":{"a":2,"b":1}}') == line({"created": False, "state": "queued", "taskId": "a"})
-    assert b"conflicts" in f.submit("a", "--variables", "{}", code=1)
+    got = f.submit("a", '--variables={"z":{"a":2,"b":1}}')
+    assert got == line({"created": False, "state": "queued", "taskId": "a"})
+    got = f.submit("a", "--variables", "{}", code=1)
+    assert b"conflicts" in got
     assert f.dump() == before
-    assert f.sql("SELECT payload FROM specialist_continuations WHERE id='a'") == [
+    got = f.sql("SELECT payload FROM specialist_continuations WHERE id='a'")
+    assert got == [
         ('{"specialistConfig":"{\\"name\\":\\"synthetic\\"}","variables":{"z":{"a":2,"b":1}},"workflow":"flow"}',)]
-    assert f.sql("SELECT task_id,workflow_id,snapshot_sequence>0 FROM specialist_task_catalog_bindings ORDER BY 1") == [
+    got = f.sql("SELECT task_id,workflow_id,snapshot_sequence>0 FROM specialist_task_catalog_bindings ORDER BY 1")
+    assert got == [
         ("a", "flow", 1), ("b", "flow", 1)]
 
     # Fresh processes read and cancel one job without touching the other.
     queued = {"owner": None, "state": "queued", "taskId": "a", "version": 0}
-    assert f.call("status", "a") == line(queued)
+    got = f.call("status", "a")
+    assert got == line(queued)
     cancelled = dict(queued, state="cancel_requested", version=1)
-    assert f.call("cancel", "a") == line(cancelled)
+    got = f.call("cancel", "a")
+    assert got == line(cancelled)
     before = f.dump()
-    assert f.call("cancel", "a", code=1) == b"specialist: invalid state transition\n"
-    assert f.call("status", "a") == line(cancelled)
-    assert f.call("status", "b") == line(dict(queued, taskId="b"))
+    got = f.call("cancel", "a", code=1)
+    assert got == b"specialist: invalid state transition\n"
+    got = f.call("status", "a")
+    assert got == line(cancelled)
+    got = f.call("status", "b")
+    assert got == line(dict(queued, taskId="b"))
     assert f.dump() == before
 
     # Smoke leaves no rows.
-    assert f.call("smoke") == line({"state": "running", "store": "ok", "version": 2})
-    assert f.sql("SELECT count(*) FROM specialist_tasks")[0][0] == 2
-    assert f.sql("SELECT count(*) FROM specialist_outbox WHERE destination='smoke'")[0][0] == 0
+    got = f.call("smoke")
+    assert got == line({"state": "running", "store": "ok", "version": 2})
+    got = f.sql("SELECT count(*) FROM specialist_tasks")
+    assert got[0][0] == 2
+    got = f.sql("SELECT count(*) FROM specialist_outbox WHERE destination='smoke'")
+    assert got[0][0] == 0
 
     # Synthetic interrupted run and interrupted delivery, then reconciliation.
     f.sql("UPDATE specialist_tasks SET state='running',owner='specialist-runner',version=2 WHERE task_id='b'")
     f.sql("INSERT INTO specialist_dispatches VALUES('b','b','specialist-child','recovery_required',3)")
     f.sql("UPDATE specialist_outbox SET state='delivering',generation=4,event_id='event-b',"
           "stale_after='2000-01-01T00:00:00Z' WHERE task_id='b' AND seq=(SELECT max(seq) FROM specialist_outbox WHERE task_id='b')")
-    assert f.call("reconcile") == line({"fenced": 1, "runningDispatchesRequireRecovery": 0})
+    got = f.call("reconcile")
+    assert got == line({"fenced": 1, "runningDispatchesRequireRecovery": 0})
     delivery = ("reconcile", "--event-id", "event-b", "--expected-generation", "4", "--remote-receipt-id", "receipt")
     before = f.dump()
     f.call("reconcile", "--event-id", "event-b", "--expected-generation", "3", "--remote-receipt-id", "receipt", code=1)
     f.call("reconcile", "--event-id", "event-b", "--expected-generation", "x", "--remote-receipt-id", "receipt", code=1)
     assert f.dump() == before
-    assert f.call(*delivery) == line({"eventId": "event-b", "reconciled": True})
+    got = f.call(*delivery)
+    assert got == line({"eventId": "event-b", "reconciled": True})
     before = f.dump()
-    assert f.call(*delivery, code=1) == b"specialist: delivery fence refused\n"
+    got = f.call(*delivery, code=1)
+    assert got == b"specialist: delivery fence refused\n"
     assert f.dump() == before
 
     def dispatch(version="2", outcome="confirmed_no_effect", evidence="checked", code=0):
@@ -222,12 +248,16 @@ def cli_cases(label, binary):
     dispatch(evidence=" ", code=1)
     assert f.dump() == before
     settled = line({"reconciled": True, "taskId": "b"})
-    assert dispatch() == settled
+    got = dispatch()
+    assert got == settled
     after = f.dump()
-    assert dispatch() == settled
-    assert b"conflicts" in dispatch(evidence="different", code=1)
+    got = dispatch()
+    assert got == settled
+    got = dispatch(evidence="different", code=1)
+    assert b"conflicts" in got
     assert f.dump() == after
-    assert f.call("status", "b") == line({"owner": "specialist-runner", "state": "failed", "taskId": "b", "version": 3})
+    got = f.call("status", "b")
+    assert got == line({"owner": "specialist-runner", "state": "failed", "taskId": "b", "version": 3})
 
     # Unsafe and foreign stores are refused unchanged.
     foreign = f.job / "foreign"
@@ -240,11 +270,13 @@ def cli_cases(label, binary):
     os.chmod(other, 0o600)
     saved = other.read_bytes()
     for leaf in (("smoke",), ("status", "a"), ("cancel", "a"), ("reconcile",)):
-        assert b"foreign" in f.call(*leaf, "--state-root", str(foreign), code=1), leaf
+        got = f.call(*leaf, "--state-root", str(foreign), code=1)
+        assert b"foreign" in got, leaf
     assert other.read_bytes() == saved
     link = f.job / "link"
     link.symlink_to(foreign)
-    assert b"unsafe" in f.call("smoke", "--state-root", str(link), code=1)
+    got = f.call("smoke", "--state-root", str(link), code=1)
+    assert b"unsafe" in got
     print(f"ok   CLI cases {label}", flush=True)
 
 
@@ -258,27 +290,32 @@ def execution_cases(label, binary):
         f.call(*args, code=2)
     assert not (f.home / ".noko").exists()
     for leaf in ("execute", "serve"):
-        assert f.call(leaf, "--help"), leaf
+        got = f.call(leaf, "--help")
+        assert got, leaf
 
     # A workflow without agent nodes needs no grant and runs exactly once.
     f.submit("a")
     f.submit("b")
     done = {"dispatchId": "a", "state": "completed", "taskId": "a", "workingDir": str(f.wd)}
-    assert f.call("execute", "a") == line(done)
+    got = f.call("execute", "a")
+    assert got == line(done)
     completed = line({"owner": "specialist-runner", "state": "completed", "taskId": "a", "version": 3})
-    assert f.call("status", "a") == completed
+    got = f.call("status", "a")
+    assert got == completed
     f.call("cancel", "b")
     before = f.dump()
     f.call("execute", "a", code=1)
     f.call("execute", "b", code=1)
     assert f.dump() == before
-    assert f.sql("SELECT count(*) FROM specialist_dispatches")[0][0] == 1
+    got = f.sql("SELECT count(*) FROM specialist_dispatches")
+    assert got[0][0] == 1
 
     # One pass over an empty store.
     s = Fixture(f"{label}-serve", binary)
     empty = {"acceptedInbound": [], "continuations": [], "deliveries": [], "executed": [],
              "mode": "durable_supervised_lanes"}
-    assert s.call("serve", "--once") == line(empty)
+    got = s.call("serve", "--once")
+    assert got == line(empty)
 
     # Mock events page by limit, resume by cursor and do not run twice.
     events = [{"id": f"e{n}", "taskId": f"task{n}", "principal": "mock", "payload": {}, "cursor": str(n)}
@@ -287,28 +324,36 @@ def execution_cases(label, binary):
     mock = ("serve", "--mock-scenario", "two.json", "--mock-workflow", "flow")
     refused = subprocess.run([s.binary, "specialist", *mock], cwd=s.wd, env=s.env, capture_output=True, timeout=60)
     assert refused.returncode != 0 and refused.stdout == b"" and b"--once" in refused.stderr, refused
-    assert b"cursor" in s.call(*mock, "--once", "--cursor", "unknown", code=1)
+    got = s.call(*mock, "--once", "--cursor", "unknown", code=1)
+    assert b"cursor" in got
     before = s.dump()
-    assert b"requires workflow" in s.call("serve", "--once", "--mock-scenario", "two.json", code=1)
+    got = s.call("serve", "--once", "--mock-scenario", "two.json", code=1)
+    assert b"requires workflow" in got
     assert s.dump() == before
     for limit in ("0", "201", "x"):
-        assert b"invalid --limit" in s.call(*mock, "--once", "--limit", limit, code=1), limit
+        got = s.call(*mock, "--once", "--limit", limit, code=1)
+        assert b"invalid --limit" in got, limit
     # The whole slice is checked first, so a bad later event leaves the earlier one out too.
     late = [events[0], dict(events[1], payload={"workflow": "missing"})]
     (s.wd / "late.json").write_text(json.dumps({"provider": "mock", "events": late}))
-    assert b"workflow selection failed" in s.call("serve", "--once", "--mock-scenario", "late.json",
+    got = s.call("serve", "--once", "--mock-scenario", "late.json",
                                                   "--mock-workflow", "flow", code=1)
+    assert b"workflow selection failed" in got
     assert s.dump() == before
     for accepted in (["e1"], ["e2"], []):
         reply = json.loads(s.call(*mock, "--once", "--limit", "1"))
         assert reply["mode"] == "durable_supervised_lanes" and reply["continuations"] == [], reply
         assert reply["acceptedInbound"] == accepted and len(reply["executed"]) == len(accepted), reply
         if accepted == ["e1"]:
-            assert json.loads(s.call("status", "task1"))["state"] == "completed"
+            got = s.call("status", "task1")
+            assert json.loads(got)["state"] == "completed"
             s.call("status", "task2", code=1)
-    assert json.loads(s.call("status", "task2"))["state"] == "completed"
-    assert s.sql("SELECT count(*) FROM specialist_dispatches")[0][0] == 2
-    assert s.sql("SELECT count(*) FROM specialist_outbox WHERE state!='delivered'")[0][0] == 0
+    got = s.call("status", "task2")
+    assert json.loads(got)["state"] == "completed"
+    got = s.sql("SELECT count(*) FROM specialist_dispatches")
+    assert got[0][0] == 2
+    got = s.sql("SELECT count(*) FROM specialist_outbox WHERE state!='delivered'")
+    assert got[0][0] == 0
     print(f"ok   execute and serve cases {label}", flush=True)
 
 
@@ -316,7 +361,8 @@ PROMPT = "ask the offline fixture"
 
 
 class Agent:
-    """One agent workflow and the scripted claude that serves it."""
+    """One agent workflow and the scripted claude that serves it. Leaving the
+    context ends every command it started and every fixture of its home."""
 
     def __init__(self, fixture):
         self.fixture = fixture
@@ -329,11 +375,19 @@ class Agent:
         os.chmod(path, 0o600)
         fixture.catalog("import", "agent", "agent.json", "--request", f"{2:032x}", "--reason", "gate")
         self.claude = fixture.job / "claude"
-        self.claude.write_text(f"#!{sys.executable}\n" + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text())
+        self.claude.write_text(f"#!{sys.executable}\n" + owned.FIXTURE_PRELUDE
+                               + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text())
         os.chmod(self.claude, 0o700)
         self.home = fixture.job / "agent-home"
         self.home.mkdir(mode=0o700)
         self.grant = ("--authorize-launch", "--claude", str(self.claude), "--home", str(self.home))
+        self.owner = owned.Launches(self.home)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        self.owner.__exit__(*exception)
 
     def script(self, action, key):
         rule = {"prompt": PROMPT, "action": action, "key": key, "text": "green"}
@@ -344,20 +398,11 @@ class Agent:
         return [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
 
     def start(self, *args):
-        return subprocess.Popen([self.fixture.binary, "specialist", *args, *self.grant], cwd=self.fixture.wd,
-                                env=self.fixture.env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return self.owner.start([self.fixture.binary, "specialist", *args, *self.grant], cwd=self.fixture.wd,
+                                env=self.fixture.env)
 
     def launched(self, key, process):
-        marker = self.home / f"launch-{key}"
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if marker.exists() and marker.read_text():
-                return int(marker.read_text())
-            assert process.poll() is None, process.communicate()
-            time.sleep(0.02)
-        process.kill()
-        raise AssertionError(f"no launch marker {key}")
+        return int(self.owner.launched(key, process))
 
 
 def finish(process, code=0):
@@ -394,30 +439,40 @@ def state_of(fixture, ident):
 
 def agent_cases(label, binary):
     f = Fixture(f"{label}-agent", binary)
-    agent = Agent(f)
+    with Agent(f) as agent:
+        agent_scenarios(f, agent)
+    print(f"ok   agent grant, cancel, timeout, lease and termination cases {label}", flush=True)
 
+
+def agent_scenarios(f, agent):
     # An agent workflow without a safe grant writes nothing and starts nothing.
     f.submit("g", workflow="agent")
     before = f.dump()
-    assert b"--authorize-launch" in f.call("execute", "g", code=1)
-    assert b"--authorize-launch" in f.call("serve", "--once", code=1)
+    got = f.call("execute", "g", code=1)
+    assert b"--authorize-launch" in got
+    got = f.call("serve", "--once", code=1)
+    assert b"--authorize-launch" in got
     os.chmod(agent.home, 0o755)
-    assert b"unsafe launch grant path" in f.call("execute", "g", *agent.grant, code=1)
+    got = f.call("execute", "g", *agent.grant, code=1)
+    assert b"unsafe launch grant path" in got
     os.chmod(agent.home, 0o700)
     inner = f.wd / "inner-home"
     inner.mkdir(mode=0o700)
-    assert b"unsafe launch grant path" in f.call("execute", "g", "--authorize-launch", "--claude",
+    got = f.call("execute", "g", "--authorize-launch", "--claude",
                                                  str(agent.claude), "--home", str(inner), code=1)
+    assert b"unsafe launch grant path" in got
     # Other routes parse, but the host refuses a wrong driver name or an unknown profile.
     home, driver = str(agent.home), str(agent.claude)
     for grant in (("--antigravity", driver, "--scratch-root", home, "--model", "m", "--node", "work"),
                   ("--protocol", "unknown", "--grant-launcher", "unknown", "--executable", driver,
                    "--scratch-root", home, "--model", "m", "--grant-model", "m", "--node", "work")):
-        assert b"launch grant refused" in f.call("execute", "g", "--authorize-launch", *grant, code=1), grant
+        got = f.call("execute", "g", "--authorize-launch", *grant, code=1)
+        assert b"launch grant refused" in got, grant
     assert f.dump() == before and agent.launches() == []
 
     agent.script("reply", "g")
-    assert f.call("execute", "g", *agent.grant) == done_line(f, "g")
+    got = f.call("execute", "g", *agent.grant)
+    assert got == done_line(f, "g")
     assert [row["prompt"] for row in agent.launches()] == [PROMPT]
     assert state_of(f, "g") == "completed" and dispatch_state(f, "g") == [("completed", 3)]
 
@@ -427,19 +482,24 @@ def agent_cases(label, binary):
     running = agent.start("execute", "c")
     child = agent.launched("c", running)
     assert state_of(f, "c") == "running"
-    assert b"already running" in f.call("execute", "c", *agent.grant, code=1)
+    got = f.call("execute", "c", *agent.grant, code=1)
+    assert b"already running" in got
     cancelled = line({"owner": "specialist-runner", "state": "cancel_requested", "taskId": "c", "version": 3})
-    assert f.call("cancel", "c") == cancelled
-    assert b"task cancelled" in finish(running, 1)
+    got = f.call("cancel", "c")
+    assert got == cancelled
+    got = finish(running, 1)
+    assert b"task cancelled" in got
     assert gone(child), child
-    assert f.call("status", "c") == cancelled and dispatch_state(f, "c") == [("recovery_required", 3)]
+    got = f.call("status", "c")
+    assert got == cancelled and dispatch_state(f, "c") == [("recovery_required", 3)]
 
     # A short deadline ends a hung turn and reaps the child.
     f.submit("t", workflow="agent")
     agent.script("stall", "t")
     hung = agent.start("execute", "t", "--deadline-ms", "5000")
     child = agent.launched("t", hung)
-    assert b"timeout" in finish(hung, 1)
+    got = finish(hung, 1)
+    assert b"timeout" in got
     assert gone(child), child
     assert state_of(f, "t") == "failed" and dispatch_state(f, "t") == [("recovery_required", 3)]
 
@@ -447,34 +507,31 @@ def agent_cases(label, binary):
     f.submit("o", workflow="agent")
     agent.script("stall", "o")
     orphaned = agent.start("execute", "o")
-    child = agent.launched("o", orphaned)
-    try:
-        f.call("serve", "--once")
-        assert dispatch_state(f, "o") == [("running", 3)]
-        orphaned.kill()
-        orphaned.communicate(timeout=30)
-        f.call("serve", "--once")
-        assert dispatch_state(f, "o") == [("recovery_required", 3)] and state_of(f, "o") == "running"
-    finally:
-        if orphaned.poll() is None:
-            orphaned.kill()
-        try:
-            os.kill(child, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    agent.launched("o", orphaned)
+    f.call("serve", "--once")
+    assert dispatch_state(f, "o") == [("running", 3)]
+    orphaned.kill()
+    orphaned.communicate(timeout=30)
+    f.call("serve", "--once")
+    assert dispatch_state(f, "o") == [("recovery_required", 3)] and state_of(f, "o") == "running"
+    owned.end_fixtures(agent.home)
 
     # The lease stays exclusive past its five second term while a turn runs.
     f.submit("q", workflow="agent")
     agent.script("gate", "q")
     serving = agent.start("serve", "--once")
     agent.launched("q", serving)
-    assert b"lease is held" in f.call("serve", "--once", code=1)
+    got = f.call("serve", "--once", code=1)
+    assert b"lease is held" in got
     time.sleep(6.5)
-    assert b"lease is held" in f.call("serve", "--once", code=1)
+    got = f.call("serve", "--once", code=1)
+    assert b"lease is held" in got
     (agent.home / "release-q").write_text("")
-    assert json.loads(finish(serving))["executed"] == ["q"]
+    got = finish(serving)
+    assert json.loads(got)["executed"] == ["q"]
     assert state_of(f, "q") == "completed"
-    assert f.sql("SELECT holder FROM specialist_service_leases") == [(None,)]
+    got = f.sql("SELECT holder FROM specialist_service_leases")
+    assert got == [(None,)]
 
     # A termination signal ends the pass, reaps the child, releases the lease
     # and leaves the next queued task unstarted.
@@ -485,13 +542,14 @@ def agent_cases(label, binary):
     terminated = agent.start("serve", "--once")
     child = agent.launched("u", terminated)
     terminated.send_signal(signal.SIGTERM)
-    assert b"cancelled" in finish(terminated, 1)
+    got = finish(terminated, 1)
+    assert b"cancelled" in got
     assert gone(child), child
     assert state_of(f, "u") == "failed" and dispatch_state(f, "u") == [("recovery_required", 3)]
     assert state_of(f, "v") == "queued" and dispatch_state(f, "v") == []
     assert len(agent.launches()) == launched_before + 1
-    assert f.sql("SELECT holder FROM specialist_service_leases") == [(None,)]
-    print(f"ok   agent grant, cancel, timeout, lease and termination cases {label}", flush=True)
+    got = f.sql("SELECT holder FROM specialist_service_leases")
+    assert got == [(None,)]
 
 
 def store_cases(label, binary):
@@ -507,9 +565,12 @@ def store_cases(label, binary):
     f.sql("DROP TABLE specialist_service_leases")
     before = f.dump()
     assert state_of(f, "a") == "queued"
-    assert f.dump() == before and f.sql(tables) == [(6,)]
-    assert f.call("execute", "a") == done_line(f, "a")
-    assert f.sql(tables) == [(10,)]
+    got = f.sql(tables)
+    assert f.dump() == before and got == [(6,)]
+    got = f.call("execute", "a")
+    assert got == done_line(f, "a")
+    got = f.sql(tables)
+    assert got == [(10,)]
 
     # The submitted catalog revision is required, and it is found from another working directory.
     f.submit("b")
@@ -517,22 +578,26 @@ def store_cases(label, binary):
     change = "UPDATE specialist_task_catalog_bindings SET revision_digest=? WHERE task_id='b'"
     f.sql(change, "0" * len(bound))
     before = f.dump()
-    assert b"workflow selection failed" in f.call("execute", "b", code=1)
+    got = f.call("execute", "b", code=1)
+    assert b"workflow selection failed" in got
     assert f.dump() == before
     f.sql(change, bound)
     other = f.job / "other"
     other.mkdir(mode=0o700)
-    assert f.call("execute", "b", "--working-dir", str(other)) == line(
+    got = f.call("execute", "b", "--working-dir", str(other))
+    assert got == line(
         {"dispatchId": "b", "state": "completed", "taskId": "b", "workingDir": str(other)})
 
     # A live lease refuses the pass without writes and an expired one is taken.
     f.sql("INSERT INTO specialist_service_leases VALUES('noko-specialist','other',7,'2999-01-01T00:00:00Z')")
     before = f.dump()
-    assert b"lease is held" in f.call("serve", "--once", code=1)
+    got = f.call("serve", "--once", code=1)
+    assert b"lease is held" in got
     assert f.dump() == before
     f.sql("UPDATE specialist_service_leases SET stale_after='2000-01-01T00:00:00Z'")
     f.call("serve", "--once")
-    assert f.sql("SELECT holder,generation FROM specialist_service_leases") == [(None, 8)]
+    got = f.sql("SELECT holder,generation FROM specialist_service_leases")
+    assert got == [(None, 8)]
 
 
 def transport_cases(label, binary):
@@ -556,7 +621,8 @@ def transport_cases(label, binary):
         reason = f.call("serve", "--once", "--transport-config", "transport.json", code=1)
         assert b"must be an HTTPS URL" in reason and token.encode() not in reason, reason
     # A bare serve keeps running, so only the mock form still refuses without --once.
-    assert b"--once" in f.call("serve", "--mock-scenario", "x.json", code=1)
+    got = f.call("serve", "--mock-scenario", "x.json", code=1)
+    assert b"--once" in got
     assert not (f.home / ".noko").exists()
 
 

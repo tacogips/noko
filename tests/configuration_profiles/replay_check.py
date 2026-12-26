@@ -15,13 +15,14 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "localconfig" / "profiles.qnt"
 TRACES = {"rulesTest", "staleRevisionTest", "staleProfileTest", "sameNameTest", "activeRemovalTest",
-          "competingWritesTest", "capacityTest", "exhaustionTest"}
+          "competingWritesTest", "capacityTest", "exhaustionTest", "staleSelectionTest"}
 MUTANTS = {
     "drop_revision_fence": ("staleRevisionTest", "status"),
     "drop_profile_fence": ("staleProfileTest", "status"),
     "skip_same_name_increment": ("sameNameTest", "rev"),
     "accept_active_removal": ("activeRemovalTest", "status"),
     "exceed_capacity": ("capacityTest", "status"),
+    "drop_generation_fence": ("staleSelectionTest", "status"),
 }
 
 

@@ -1,14 +1,18 @@
 """Mutation controls for `noko apple`: each seeded defect builds and makes
 exactly its named case fail; a clean run comes before and after.
 
-usage: mutants.py <dir>
+usage: mutants.py <dir> [<clean driver>]
 """
-from concurrent.futures import ThreadPoolExecutor
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import traceback
 
 import check
+import mutation
 
 MUTANTS = {
     "denied_as_empty": "calendar_denied",
@@ -21,33 +25,73 @@ MUTANTS = {
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "shipped"]
 
 
-def build(directory, name):
-    out = directory / f"driver-{name or 'clean'}"
-    define = [f"-define:APPLE_MUTANT={name}"] if name else []
-    subprocess.run(["odin", "build", str(check.HERE / "driver"), "-vet", "-o:none", f"-out:{out}", *define],
-                   cwd=check.ROOT, check=True, timeout=check.PROCESS_LIMIT)
-    return out
+# No process has this number: macOS numbers stay below 100000.
+DEAD = 99_999_999
+
+
+def deadline_controls():
+    """Scripted starts, completions and answers through the real deadline case:
+    only the finished sleep of the one child it started counts for the mutant.
+    The directory is left for the operator to clean up."""
+    scratch = Path(tempfile.mkdtemp(prefix="apple-deadline-"))
+
+    def outcome(label, starts=(DEAD,), completed=None, code=6, name="NATIVE_FAILURE", stale=None):
+        directory = scratch / label
+        directory.mkdir()
+
+        def complete(pid):
+            (directory / "slept.json").write_text(json.dumps({"pid": pid}))
+
+        if stale is not None:
+            complete(stale)
+
+        class Scripted:
+            dir = directory
+            made = []
+
+            def records(self):
+                return list(self.made)
+
+            def apple(self, *_, **__):
+                self.made = [{"pid": pid} for pid in starts]
+                if completed is not None:
+                    complete(completed)
+                said = {"ok": True, "data": []} if name is None else {"ok": False, "code": name, "message": "m"}
+                done = subprocess.CompletedProcess([], code, json.dumps(said).encode(), b"")
+                return check.Result(done, "")
+
+        try:
+            check.deadline(Scripted())
+        except AssertionError:
+            return traceback.format_exc()
+        return None
+
+    def counts(failure):
+        return failure is not None and mutation.shows(failure, "deadline_ignored")
+
+    check.require(outcome("clean", name="TIMEOUT") is None, "deadline control: a clean timeout failed")
+    check.require(counts(outcome("finished", completed=DEAD)), "deadline control: the finished sleep did not count")
+    for label, how in (("no-start", {"starts": ()}),
+                       ("start-alone", {}),
+                       ("two-starts", {"starts": (DEAD, DEAD), "completed": DEAD}),
+                       ("stale", {"stale": DEAD}),
+                       ("another-pid", {"completed": DEAD - 1}),
+                       ("alive", {"starts": (os.getpid(),), "completed": os.getpid()}),
+                       ("timeout-after-finish", {"completed": DEAD, "name": "TIMEOUT"}),
+                       ("another-exit", {"completed": DEAD, "code": 5}),
+                       ("success", {"completed": DEAD, "code": 0, "name": None})):
+        failure = outcome(label, **how)
+        check.require(failure is not None and not counts(failure), f"deadline control: {label} passed or counted")
 
 
 def main():
-    directory = Path(sys.argv[1]).resolve()
-    directory.mkdir(parents=True, mode=0o700)
-    names = ["", *MUTANTS]
-    with ThreadPoolExecutor(2) as pool:
-        drivers = dict(zip(names, pool.map(lambda n: build(directory, n), names)))
-
-    def run(name, label):
-        print(f"== {label}", flush=True)
-        return check.run_cases(drivers[name], drivers[name], directory / label, CASES)
-
-    failed = run("", "clean-before")
-    check.require(not failed, f"clean run failed: {failed}")
-    for name, case in MUTANTS.items():
-        failed = run(name, name)
-        check.require(sorted(failed) == [case], f"mutant {name} failed {sorted(failed)}, expected only {case}: {failed}")
-        print(f"mutant {name} failed {case} only", flush=True)
-    failed = run("", "clean-after")
-    check.require(not failed, f"clean run failed: {failed}")
+    mutation.self_test()
+    deadline_controls()
+    mutation.controls(
+        sys.argv[1:], MUTANTS,
+        lambda directory, name: mutation.build_driver(directory, name, check.HERE / "driver", check.ROOT,
+                                                      check.PROCESS_LIMIT),
+        lambda driver, directory: check.run_cases(driver, driver, directory, CASES))
 
 
 if __name__ == "__main__":

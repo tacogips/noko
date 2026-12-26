@@ -19,12 +19,13 @@ module feed {
   var nextTicket: int
   var accepted: bool          // the answer to the last post
   var stopped: bool
+  var dropped: List[int]      // tickets the stop settled without running them
   var lastAction: str
 
   action init = all {
     draft' = 0, pending' = 0, current' = 0, previous' = 0, queue' = [], running' = 0,
     outcomes' = [], delivered' = [], nextRevision' = 1, nextTicket' = 1, accepted' = false,
-    stopped' = false, lastAction' = "init",
+    stopped' = false, dropped' = [], lastAction' = "init",
   }
 
   action keepSnapshots = all { draft' = draft, pending' = pending, current' = current, nextRevision' = nextRevision }
@@ -33,33 +34,36 @@ module feed {
     nextTicket' = nextTicket, accepted' = accepted,
   }
 
+  // Nothing but a stop changes what was dropped.
+  action keepDropped = dropped' = dropped
+
   action build = all {
     draft == 0, not(stopped),
     draft' = nextRevision, nextRevision' = nextRevision + 1, pending' = pending, current' = current,
-    previous' = current, stopped' = stopped, keepActions, lastAction' = "build",
+    previous' = current, stopped' = stopped, keepActions, keepDropped, lastAction' = "build",
   }
 
   // A pending snapshot that was not taken is replaced and freed.
   action publish = all {
     draft != 0,
     pending' = draft, draft' = 0, current' = current, nextRevision' = nextRevision,
-    previous' = current, stopped' = stopped, keepActions, lastAction' = "publish",
+    previous' = current, stopped' = stopped, keepActions, keepDropped, lastAction' = "publish",
   }
 
   action take = all {
     pending != 0,
     current' = pending, pending' = 0, draft' = draft, nextRevision' = nextRevision,
-    previous' = current, stopped' = stopped, keepActions, lastAction' = "take",
+    previous' = current, stopped' = stopped, keepActions, keepDropped, lastAction' = "take",
   }
 
   action post = {
-    val room = length(queue) + (if (running == 0) 0 else 1) + length(outcomes) < ROOM
+    val room = not(stopped) and length(queue) + (if (running == 0) 0 else 1) + length(outcomes) < ROOM
     all {
       queue' = if (room) queue.append(nextTicket) else queue,
       nextTicket' = if (room) nextTicket + 1 else nextTicket,
       accepted' = room,
       running' = running, outcomes' = outcomes, delivered' = delivered,
-      keepSnapshots, previous' = current, stopped' = stopped, lastAction' = "post",
+      keepSnapshots, previous' = current, stopped' = stopped, keepDropped, lastAction' = "post",
     }
   }
 
@@ -67,29 +71,40 @@ module feed {
     not(stopped), running == 0, length(queue) > 0,
     running' = head(queue), queue' = tail(queue),
     outcomes' = outcomes, delivered' = delivered, nextTicket' = nextTicket, accepted' = accepted,
-    keepSnapshots, previous' = current, stopped' = stopped, lastAction' = "start",
+    keepSnapshots, previous' = current, stopped' = stopped, keepDropped, lastAction' = "start",
   }
 
   action finish = all {
     running != 0,
     outcomes' = outcomes.append(running), running' = 0,
     queue' = queue, delivered' = delivered, nextTicket' = nextTicket, accepted' = accepted,
-    keepSnapshots, previous' = current, stopped' = stopped, lastAction' = "finish",
+    keepSnapshots, previous' = current, stopped' = stopped, keepDropped, lastAction' = "finish",
   }
 
   action deliver = all {
     length(outcomes) > 0,
     delivered' = delivered.append(head(outcomes)), outcomes' = tail(outcomes),
     queue' = queue, running' = running, nextTicket' = nextTicket, accepted' = accepted,
-    keepSnapshots, previous' = current, stopped' = stopped, lastAction' = "deliver",
+    keepSnapshots, previous' = current, stopped' = stopped, keepDropped, lastAction' = "deliver",
   }
 
+  // Settles the queue once. A later stop finds it empty and changes nothing.
   action stop = all {
-    not(stopped),
-    stopped' = true, keepSnapshots, keepActions, previous' = current, lastAction' = "stop",
+    stopped' = true,
+    queue' = [],
+    outcomes' = queue.foldl(outcomes, (l, t) => l.append(t)),
+    dropped' = queue.foldl(dropped, (l, t) => l.append(t)),
+    running' = running, delivered' = delivered, nextTicket' = nextTicket, accepted' = accepted,
+    keepSnapshots, previous' = current, lastAction' = "stop",
   }
 
-  action step = any { build, publish, take, post, start, finish, deliver, stop }
+  // Seldom, so that random traces do real work before the stop refuses it.
+  action seldomStop = {
+    nondet n = 1.to(6).oneOf()
+    all { n == 1, stop }
+  }
+
+  action step = any { build, publish, take, post, start, finish, deliver, seldomStop }
 
   def times(l: List[int], t: int): int = l.indices().filter(i => l[i] == t).size()
 
@@ -98,6 +113,11 @@ module feed {
     pending == 0 or pending != current,
     current >= previous,
     length(queue) + (if (running == 0) 0 else 1) + length(outcomes) <= ROOM,
+    stopped implies length(queue) == 0,
+    dropped.indices().forall(i => {
+      val t = dropped[i]
+      t != running and times(dropped, t) == 1 and times(outcomes, t) + times(delivered, t) == 1
+    }),
     1.to(nextTicket - 1).forall(t =>
       times(queue, t) + (if (running == t) 1 else 0) + times(outcomes, t) + times(delivered, t) == 1),
   }
@@ -113,5 +133,15 @@ module feed {
 
   run stop_with_work_run =
     init.then(post).then(start).then(build).then(stop).then(finish).then(deliver)
-      .expect(delivered == [1] and running == 0)
+      .expect(delivered == [1] and running == 0 and dropped == [])
+
+  run queued_stop_run =
+    init.then(post).then(post).then(stop)
+      .expect(length(queue) == 0 and outcomes == [1, 2] and dropped == [1, 2])
+      .then(stop).expect(outcomes == [1, 2] and dropped == [1, 2])
+      .then(deliver).then(deliver).expect(delivered == [1, 2])
+
+  // Refused with both places free: only the stop refuses it.
+  run late_post_run =
+    init.then(stop).then(post).expect(not(accepted) and nextTicket == 1 and length(queue) == 0)
 }

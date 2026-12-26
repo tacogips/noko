@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Committed window image (docs/migration/noko-window-durable.md).
 // A window image has its own header and frame version. It reuses the fixed
@@ -57,9 +57,9 @@ window_pin_start :: proc "contextless" (mode: Image_Mode) -> Window_Pin {
 // independent of the item count. Replay checks every index against the pinned
 // count, so the join is told apart from worker zero by its step.
 @(private)
-window_route_ok :: proc "contextless" (r: fr.Route) -> bool {
-	return r.kind == .Fanout && r.next == 0 && r.worker < fr.MAX_STEPS && r.join < fr.MAX_STEPS &&
-	       r.worker != r.join && r.n <= fr.WINDOW_MAX_ITEMS && r.c >= 1 && r.c <= fr.MAX_CONCURRENCY
+window_route_ok :: proc "contextless" (r: fc.Route) -> bool {
+	return r.kind == .Fanout && r.next == 0 && r.worker < fc.MAX_STEPS && r.join < fc.MAX_STEPS &&
+	       r.worker != r.join && r.n <= fc.WINDOW_MAX_ITEMS && r.c >= 1 && r.c <= fc.MAX_CONCURRENCY
 }
 
 // The pin that applies to this record. The source record that carries the
@@ -90,7 +90,7 @@ window_key_ok :: proc "contextless" (key: rs.Key, pin: Window_Pin) -> bool {
 		return !(pin.pinned && (t.step == pin.worker || t.step == pin.join))
 	}
 	if !pin.pinned || t.wave != pin.wave || t.wave >= t.serial {return false}
-	if t.step == pin.worker {return t.item < pin.n && t.item < fr.WINDOW_MAX_ITEMS}
+	if t.step == pin.worker {return t.item < pin.n && t.item < fc.WINDOW_MAX_ITEMS}
 	return t.step == pin.join && t.item == 0
 }
 
@@ -100,21 +100,33 @@ window_key_ok :: proc "contextless" (key: rs.Key, pin: Window_Pin) -> bool {
 @(private)
 scan_frame :: proc(frame: []u8, previous: Digest, header: rs.Header, revision: u64, contract: Contract, mode: Image_Mode, pin: ^Window_Pin) -> (next: Digest, record: rs.Record, ok: bool) {
 	if !format_valid(contract, mode, header.monitored, header.commands) {return {}, {}, false}
-	digest: Digest
-	good: bool
-	if mode == .Window {
-		digest, good = verify_frame_version(frame, previous, IMAGE_VERSION_WINDOW)
-	} else {
-		digest, good = verify_frame_envelope(frame, previous, contract)
-	}
+	digest, good := verify_mode_frame(frame, previous, contract, mode)
 	if !good {return {}, {}, false}
-	body, decoded := read_record_body(frame[14:1056], contract)
-	if !decoded || body.identity != header.identity || body.expected != revision-1 || body.revision != revision {return {}, {}, false}
-	moved, advanced := window_pin_advance(pin^, body)
-	if !advanced || !canonical_record_slots(body, header, revision, moved, contract) {return {}, {}, false}
-	if body.terminal.cause != .None && !canonical_terminal(body.terminal, header, revision, moved) {return {}, {}, false}
-	pin^ = moved
+	body, accepted := scan_body(frame, header, revision, contract, pin)
+	if !accepted {return {}, {}, false}
 	return digest, body, true
+}
+
+// The record rules of a frame whose envelope and chain the caller has already
+// verified. The pin only advances when the record is accepted.
+@(private)
+scan_body :: proc(frame: []u8, header: rs.Header, revision: u64, contract: Contract, pin: ^Window_Pin) -> (record: rs.Record, ok: bool) {
+	if len(frame) != FRAME_BYTES {return {}, false}
+	body, decoded := read_record_body(frame[14:1056], contract)
+	if !decoded || body.identity != header.identity || body.expected != revision-1 || body.revision != revision {return {}, false}
+	moved, advanced := window_pin_advance(pin^, body)
+	if !advanced || !canonical_record_slots(body, header, revision, moved, contract) {return {}, false}
+	if body.terminal.cause != .None && !canonical_terminal(body.terminal, header, revision, moved) {return {}, false}
+	pin^ = moved
+	return body, true
+}
+
+// The envelope and chain digest of one frame of an image of this mode.
+@(private)
+verify_mode_frame :: proc(frame: []u8, previous: Digest, contract: Contract, mode: Image_Mode, chained: []u8 = nil) -> (digest: Digest, ok: bool) {
+	if mode == .Window {return verify_frame_wire(frame, previous, frame_magic(.V1), u64(IMAGE_VERSION_WINDOW), chained)}
+	if !contract_known(contract) {return {}, false}
+	return verify_frame_wire(frame, previous, frame_magic(contract), wire_version(contract), chained)
 }
 
 // The decisive closure of a canonical window overflow, or false. A successful
@@ -137,7 +149,7 @@ window_overflow_closure :: proc "contextless" (record: rs.Record, header: rs.Hea
 		r := record.closed[i]
 		if r.ticket != t || r.attempt != e.key.attempt {continue}
 		if r.revision != revision || r.disposition != .Failure || r.failure != .Failed ||
-		   r.output.size == 0 || r.output.size > fr.MAX_TEXT_BYTES || r.output.hash == ([32]u8{}) {return 0, false}
+		   r.output.size == 0 || r.output.size > fc.MAX_TEXT_BYTES || r.output.hash == ([32]u8{}) {return 0, false}
 		index = i
 		found += 1
 	}

@@ -1,7 +1,7 @@
 package main
 
 import rs ".."
-import fr "../../flowrun"
+import fc "../../flowcore"
 
 WAVE_START :: `{"format":"noko-local-v1","id":"waves","entryStepId":"start",
 "nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"worker","kind":"agent"},{"id":"join","kind":"pass"}],
@@ -21,13 +21,13 @@ wave_case :: proc(spaces: []rs.Workspace, limit: u32, repeated: bool) {
 	short :: WAVE_START + FIRST_WAVE + "]}"
 	long :: WAVE_START + WAVE_MORE + FIRST_WAVE + SECOND_WAVE + "]}"
 	json := string(long) if repeated else string(short)
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	assert(code == .None)
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	s, scratch := &spaces[0], &spaces[1]
 	h := rs.Header{identity={run_id=3, definition={0=1}, policy={0=2}}, limit=limit, deadline_ms=30}
 	assert(rs.create(s, plan, h))
-	direct, ok := fr.sched_init(plan, 3, limit)
+	direct, ok := fc.sched_init(plan, 3, limit)
 	assert(ok)
 	joined, settled := 0, 0
 	for {
@@ -35,7 +35,7 @@ wave_case :: proc(spaces: []rs.Workspace, limit: u32, repeated: bool) {
 		if terminal {break}
 		rev := rs.head_revision(s)
 		assert(rev < 30)
-		ticket, issued := fr.sched_issue(&direct)
+		ticket, issued := fc.sched_issue(&direct)
 		d := rs.prepare(s, plan, h.identity, rev, {}, {event={op=.Reserve}}, scratch)
 		if issued {
 			assert(d.status == .Prepared && d.record.issued_count == 1 && d.record.issued[0].ticket == ticket)
@@ -59,7 +59,7 @@ wave_case :: proc(spaces: []rs.Workspace, limit: u32, repeated: bool) {
 				}
 			} else {
 				c.op, c.outcome = .Complete, .Success
-				route: fr.Route
+				route: fc.Route
 				if t.wave != 0 {
 					// Reverse completion for width two. The next wave is serial.
 					order := [4]u32{1,0,0,1}
@@ -71,9 +71,9 @@ wave_case :: proc(spaces: []rs.Workspace, limit: u32, repeated: bool) {
 					output := string("go")
 					if joined == 1 {output = FIRST_JOIN}
 					if joined == 2 {output = SECOND_JOIN}
-					route = fr.plan_route(plan, t.step, transmute([]u8)output)
+					route = fc.plan_route(plan, t.step, transmute([]u8)output)
 				}
-				assert(fr.sched_settle_success(&direct, t, route))
+				assert(fc.sched_settle_success(&direct, t, route))
 			}
 			d = rs.prepare(s, plan, h.identity, rev, {}, c, scratch)
 			assert(d.status == .Prepared)

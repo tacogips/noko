@@ -13,6 +13,7 @@ import "core:crypto/sha2"
 import "core:mem"
 import "core:sys/posix"
 import "core:thread"
+import "core:time"
 import fp "../flowplan"
 import fpl "../flowplan/local"
 import fr "../flowrun"
@@ -61,13 +62,44 @@ Entry :: struct {
 	session:  ^Session,
 }
 
+// The boundary of making and opening one instance directory.
+@(private)
+Dir_Ops :: struct {
+	user:  rawptr,
+	// .NONE when this call made the directory.
+	make:  proc(user: rawptr, root_fd: i32, name: cstring) -> posix.Errno,
+	open:  proc(user: rawptr, root_fd: i32, name: cstring) -> i32,
+	close: proc(user: rawptr, fd: i32),
+}
+
+@(private)
+disk_dir_ops :: proc() -> Dir_Ops {
+	return {
+		make = proc(user: rawptr, root_fd: i32, name: cstring) -> posix.Errno {
+			if posix.mkdirat(posix.FD(root_fd), name, transmute(posix.mode_t)u16(0o700)) == .OK {return .NONE}
+			return posix.errno()
+		},
+		open = proc(user: rawptr, root_fd: i32, name: cstring) -> i32 {
+			return i32(posix.openat(posix.FD(root_fd), name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
+		},
+		close = proc(user: rawptr, fd: i32) {close_fd(fd)},
+	}
+}
+
 @(private)
 Writer :: struct {
 	at:           Locations,
 	allocator:    mem.Allocator,
 	definition:   Id, // the pinned parent directory of the definition
+	// The store directory selected at startup. A create is refused elsewhere.
+	root_pin:     ins.Root_Pin,
 	runs:         Id,
 	runs_fd:      i32,
+	probe:        Probe_Ops, // the run root check before a run directory is made
+	dirs:         Dir_Ops,
+	io:           Definition_Io,
+	output:       Output_Ops, // where a fixed diagnostic for the operator goes
+	output_since: time.Tick, // borrowed by output
 	entries:      [MAX_TARGETS]Entry,
 	used:         int,
 }
@@ -96,18 +128,58 @@ writer_open :: proc(at: Locations, allocator: mem.Allocator) -> ^Writer {
 	if _, owned := private_dir(runs_fd); !owned {return nil}
 	// runstore owns the ACL and local volume rules. This probe creates nothing.
 	probe: store.Owner
-	token, status := store.acquire_existing(&probe, runs_fd, runs.device, runs.inode)
-	if status.reason == .None {_ = store.close(&probe, token)}
-	if status.reason != .None && status.reason != .Missing && status.reason != .Busy {return nil}
-	source, readable := read_definition(at.definition, chain_last(&definition_chain), allocator)
+	if !probe_runs(&probe, runs_fd, runs, store.acquire_existing, store.close) {return nil}
+	source, readable := read_definition(at.definition, chain_last(&definition_chain), disk_definition_io(), allocator)
 	if !readable {return nil}
 	delete(source, allocator)
 	w, err := new(Writer, allocator)
 	if err != nil {return nil}
 	w.at, w.allocator = at, allocator
+	w.probe, w.io = {store.acquire_existing, store.close}, disk_definition_io()
+	w.dirs = disk_dir_ops()
+	// lifetime: output borrows output_since of the same heap writer.
+	w.output = fd_output_ops(&w.output_since)
 	w.definition, w.runs, w.runs_fd = chain_last(&definition_chain), runs, runs_fd
+	selected := chain_last(&store_chain)
+	w.root_pin = {selected.device, selected.inode}
 	keep = true
 	return w
+}
+
+@(private)
+Probe_Acquire :: #type proc(out: ^store.Owner, root_fd: i32, device, inode: u64) -> (u64, store.Status)
+@(private)
+Probe_Close :: #type proc(owner: ^store.Owner, token: u64) -> store.Status
+@(private)
+Probe_Ops :: struct {
+	acquire: Probe_Acquire,
+	release: Probe_Close,
+}
+
+@(private)
+RELEASE_WARNING :: "noko serve: warning: a run lock could not be released\n"
+
+// Best effort: one attempt on standard error with no wait, so that a full pipe
+// cannot hold up the joins that follow.
+@(private)
+warn_release :: proc(output: Output_Ops) {
+	line := RELEASE_WARNING
+	_ = write_now(output, 2, transmute([]u8)line)
+}
+
+// Whether writes may be enabled over the run root. A missing lock or a busy
+// one is admissible and leaves nothing to close. An acquired owner is closed
+// once, and a release that fails refuses the root.
+@(private)
+probe_runs :: proc(
+	probe: ^store.Owner, root_fd: i32, id: Id, acquire: Probe_Acquire, release: Probe_Close,
+) -> bool {
+	token, status := acquire(probe, root_fd, id.device, id.inode)
+	#partial switch status.reason {
+	case .None: return release(probe, token).reason == .None
+	case .Missing, .Busy: return true
+	}
+	return false
 }
 
 @(private)
@@ -137,24 +209,26 @@ drain :: proc(w: ^Writer) {
 		if entry.session != nil {intrinsics.atomic_store(&entry.session.cancel, 1)}
 	}
 	for &entry in w.entries[:w.used] {
-		if entry.session != nil {finish(&entry)}
+		if entry.session != nil {finish(w, &entry)}
 	}
 }
 
 // Join one session and apply its completion to the reservation it belongs to.
 @(private)
-finish :: proc(entry: ^Entry) {
+finish :: proc(w: ^Writer, entry: ^Entry) {
 	s := entry.session
 	thread.join(s.worker)
 	entry.target, _ = wa.settle(entry.target, s.header.identity.run_id, s.uncertain)
+	release_failed := s.release_failed
 	session_destroy(s)
 	entry.session = nil
+	if release_failed {warn_release(w.output)}
 }
 
 @(private)
 reap :: proc(w: ^Writer) {
 	for &entry in w.entries[:w.used] {
-		if entry.session != nil && intrinsics.atomic_load(&entry.session.done) != 0 {finish(&entry)}
+		if entry.session != nil && intrinsics.atomic_load(&entry.session.done) != 0 {finish(w, &entry)}
 	}
 }
 
@@ -191,7 +265,7 @@ Load_Error :: enum u8 {
 // question. On success the caller owns source.
 @(private)
 load_candidate :: proc(w: ^Writer) -> (candidate: Live_Plan, why: Load_Error) {
-	source, readable := read_definition(w.at.definition, w.definition, w.allocator)
+	source, readable := read_definition(w.at.definition, w.definition, w.io, w.allocator)
 	if !readable {return {}, .Unavailable}
 	defer if why != .None {delete(source, w.allocator)}
 	plan, diagnostic := fp.compile(source, nil, w.allocator)
@@ -289,6 +363,7 @@ create :: proc(w: ^Writer, request: ^wa.Request, out: []u8) -> (status: int, bod
 		workflow = workflow,
 		display_name = identity,
 		definition = w.at.definition,
+		pin = &w.root_pin, // read by execute before it returns
 	}, w.allocator)
 	defer ins.result_release(&result)
 	pin: Pin
@@ -404,6 +479,10 @@ run_directory :: proc(w: ^Writer, identity: string) -> (fd: i32, id: Id, ok: boo
 	close_fd(root)
 	if chain_last(&chain) != w.runs {return -1, {}, false}
 	if _, owned := private_dir(w.runs_fd); !owned {return -1, {}, false}
+	// The mode and owner say nothing of an ACL granted since startup. runstore
+	// refuses one on the pinned descriptor. This probe creates nothing.
+	probe: store.Owner
+	if !probe_runs(&probe, w.runs_fd, w.runs, w.probe.acquire, w.probe.release) {return -1, {}, false}
 
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
@@ -424,17 +503,15 @@ run_directory :: proc(w: ^Writer, identity: string) -> (fd: i32, id: Id, ok: boo
 		name[3 + 2 * i] = digits[value & 15]
 	}
 	path := cstring(&name[0])
-	made := posix.mkdirat(posix.FD(w.runs_fd), path, transmute(posix.mode_t)u16(0o700)) == .OK
-	if !made && posix.errno() != .EEXIST {return -1, {}, false}
-	fd = i32(posix.openat(posix.FD(w.runs_fd), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
+	// The mode is asked for at creation and never changed afterwards: what is
+	// opened may not be what was made, so it is only accepted or refused.
+	made := w.dirs.make(w.dirs.user, w.runs_fd, path)
+	if made != .NONE && made != .EEXIST {return -1, {}, false}
+	fd = w.dirs.open(w.dirs.user, w.runs_fd, path)
 	if fd < 0 {return -1, {}, false}
-	if made && posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o700)) != .OK {
-		close_fd(fd)
-		return -1, {}, false
-	}
 	id, ok = private_dir(fd)
 	if !ok {
-		close_fd(fd)
+		w.dirs.close(w.dirs.user, fd)
 		return -1, {}, false
 	}
 	return fd, id, true

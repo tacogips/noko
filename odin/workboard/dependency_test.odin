@@ -2,6 +2,7 @@
 package workboard
 
 import "core:crypto/ed25519"
+import "core:mem"
 import "core:testing"
 
 // Regression cases of the R5 hierarchy and prerequisite contract. They run the
@@ -347,6 +348,98 @@ prerequisite_table_is_bounded_and_cloned :: proc(t: ^testing.T) {
 	ordered_remove(&c.deps, 0)
 	testing.expect(t, state_digest(&c) != state_digest(&s))
 	state_release(&c)
+
+	handover_clone_is_whole_or_empty(t)
+}
+
+// Denies one allocation or growth, counted from one, or with sticky that one and
+// every later one.
+// lifetime: the test owns it and backing for the whole clone and its release.
+@(private = "file")
+Denied :: struct {
+	backing:        mem.Allocator,
+	calls, fail_at: int,
+	sticky:         bool,
+}
+
+@(private = "file")
+denied_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	d := (^Denied)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		d.calls += 1
+		if d.calls == d.fail_at || (d.sticky && d.calls > d.fail_at) {return nil, .Out_Of_Memory}
+	}
+	return d.backing.procedure(d.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Every reserve and entry allocation is denied: three arrays, a payload and a
+// finding for each of two entries and a reason for each of two sessions.
+@(private = "file")
+handover_clone_is_whole_or_empty :: proc(t: ^testing.T) {
+	ALLOCATIONS :: 9
+	src: Handover
+	defer handover_release(&src, context.allocator)
+	src.bound, src.next_attempt, src.last_at = true, 7, 11
+	// Room first: a refused append would strand a payload, finding or reason
+	// outside the arrays that the release walks.
+	room := reserve(&src.log, 2) == nil && reserve(&src.tasks, 2) == nil && reserve(&src.sessions, 2) == nil
+	if !testing.expect(t, room) {return}
+	for i in 0 ..< 2 {
+		req := Request{action = .Assign, topic = T(DEMO), task = Task_ID(i + 1), payload = transmute([]u8)string("payload"), finding = "finding"}
+		entry, made := entry_make(req, Signature{0 = u8(i + 1)}, context.allocator)
+		if !testing.expect(t, made) {return}
+		append(&src.log, entry)
+		append(&src.tasks, Managed{task = Task_ID(i + 1), generation = u64(i + 3)})
+		session, noted := session_entry_make(Session_Intent{task = Task_ID(i + 1), reason = "reason"}, Signature{0 = u8(i + 5)}, u64(i + 9), context.allocator)
+		if !testing.expect(t, noted) {return}
+		append(&src.sessions, session)
+	}
+	if !testing.expect(t, len(src.log) == 2 && len(src.tasks) == 2 && len(src.sessions) == 2) {return}
+
+	for sticky in ([2]bool{false, true}) {
+		for fail_at in 1 ..= ALLOCATIONS + 1 {
+			tracking: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&tracking, context.allocator)
+			defer mem.tracking_allocator_destroy(&tracking)
+			tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+			denied := Denied{backing = mem.tracking_allocator(&tracking), fail_at = fail_at, sticky = sticky}
+			allocator := mem.Allocator{denied_proc, &denied}
+			dst: Handover
+			cloned := handover_clone(&src, &dst, allocator)
+			testing.expect_value(t, cloned, fail_at > ALLOCATIONS)
+			if !cloned {
+				testing.expect(t, dst.log == nil && dst.tasks == nil && dst.sessions == nil && !dst.bound)
+			} else {
+				testing.expect_value(t, denied.calls, ALLOCATIONS)
+				testing.expect(t, dst.bound && dst.next_attempt == 7 && dst.last_at == 11)
+				if testing.expect(t, len(dst.log) == 2 && len(dst.tasks) == 2 && len(dst.sessions) == 2) &&
+				   testing.expect(t, len(src.log) == 2 && len(src.tasks) == 2 && len(src.sessions) == 2) {
+					for i in 0 ..< 2 {
+						testing.expect_value(t, dst.log[i].id, src.log[i].id)
+						testing.expect_value(t, dst.log[i].sig, src.log[i].sig)
+						testing.expect_value(t, string(dst.log[i].req.payload), "payload")
+						testing.expect_value(t, dst.log[i].req.finding, "finding")
+						testing.expect(t, raw_data(dst.log[i].req.payload) != raw_data(src.log[i].req.payload))
+						testing.expect(t, raw_data(dst.log[i].req.finding) != raw_data(src.log[i].req.finding))
+						testing.expect_value(t, dst.tasks[i].task, src.tasks[i].task)
+						testing.expect_value(t, dst.tasks[i].generation, src.tasks[i].generation)
+						testing.expect_value(t, dst.sessions[i].id, src.sessions[i].id)
+						testing.expect_value(t, dst.sessions[i].at, src.sessions[i].at)
+						testing.expect_value(t, dst.sessions[i].intent.reason, "reason")
+						testing.expect(t, raw_data(dst.sessions[i].intent.reason) != raw_data(src.sessions[i].intent.reason))
+					}
+				}
+				handover_release(&dst, allocator)
+			}
+			testing.expect_value(t, len(tracking.allocation_map), 0)
+			testing.expect_value(t, len(tracking.bad_free_array), 0)
+			// The source is untouched.
+			if !testing.expect(t, len(src.log) == 2 && len(src.tasks) == 2 && len(src.sessions) == 2) {return}
+			testing.expect_value(t, string(src.log[1].req.payload), "payload")
+			testing.expect_value(t, src.sessions[1].intent.reason, "reason")
+		}
+	}
 }
 
 // ---- signed actions use the same predicate ---------------------------------

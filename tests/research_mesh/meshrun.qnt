@@ -13,6 +13,8 @@ module meshrun {
   var drone: str
   var mine: bool
   var up: bool
+  // The server saw a stop signal: it claims and hands over nothing more.
+  var stopping: bool
   var launches: int
   var results: int
   // The first terminal cause and the latest one.
@@ -32,6 +34,7 @@ module meshrun {
     drone' = "absent",
     mine' = false,
     up' = true,
+    stopping' = false,
     launches' = 0,
     results' = 0,
     ended' = "",
@@ -44,6 +47,7 @@ module meshrun {
   }
 
   action admit = all {
+    stopping' = stopping,
     up, phase == "none",
     inp' = { op: "admit", ev: "" },
     phase' = "pending",
@@ -52,7 +56,8 @@ module meshrun {
   }
 
   action claim = all {
-    up, phase == "pending",
+    stopping' = stopping,
+    up, not(stopping), phase == "pending",
     inp' = { op: "event", ev: "claim" },
     phase' = "running",
     mine' = true,
@@ -60,15 +65,20 @@ module meshrun {
     keepRecords,
   }
 
-  action insertDrone = all {
-    up, mine, phase == "running", drone == "absent",
-    inp' = { op: "insert", ev: "" },
+  // The handoff: the server looks at the stop signal a last time and gives the
+  // claimed task to the runner, which writes the drone row first.
+  action handOff = all {
+    stopping' = stopping,
+    up, not(stopping), mine, phase == "running", drone == "absent",
+    inp' = { op: "handoff", ev: "" },
     drone' = "live",
     phase' = phase, mine' = mine, up' = up,
     keepRecords,
   }
 
+  // Completes work already handed off, so a later signal does not undo it.
   action launch = all {
+    stopping' = stopping,
     up, mine, drone == "live", launches == 0,
     inp' = { op: "launch", ev: "" },
     launches' = launches + 1,
@@ -77,6 +87,7 @@ module meshrun {
   }
 
   action finishDrone = all {
+    stopping' = stopping,
     up, mine, drone == "live", launches == 1,
     inp' = { op: "finish", ev: "" },
     drone' = "settled",
@@ -85,6 +96,7 @@ module meshrun {
   }
 
   action cancelTask = all {
+    stopping' = stopping,
     up, phase == "pending" or phase == "running" or phase == "cancelling",
     inp' = { op: "event", ev: "cancel" },
     phase' = if (phase == "pending") "terminal" else "cancelling",
@@ -94,6 +106,7 @@ module meshrun {
   }
 
   action endTask(ev: str, why: str): bool = all {
+    stopping' = stopping,
     inp' = { op: "event", ev: ev },
     phase' = "terminal",
     results' = results + 1,
@@ -113,7 +126,7 @@ module meshrun {
         if (phase == "running") all {
           inp' = { op: "event", ev: "notLaunched" },
           phase' = "pending",
-          mine' = false, up' = up, drone' = drone,
+          mine' = false, up' = up, drone' = drone, stopping' = stopping,
           keepRecords,
         } else all {
           drone' = drone,
@@ -129,7 +142,7 @@ module meshrun {
       all {
         drone == "live", mine,
         inp' = { op: "look", ev: "" },
-        phase' = phase, drone' = drone, mine' = mine, up' = up,
+        phase' = phase, drone' = drone, mine' = mine, up' = up, stopping' = stopping,
         keepRecords,
       },
       all {
@@ -141,6 +154,7 @@ module meshrun {
   }
 
   action kill = all {
+    stopping' = stopping,
     up,
     inp' = { op: "kill", ev: "" },
     up' = false, mine' = false,
@@ -149,6 +163,7 @@ module meshrun {
   }
 
   action restart = all {
+    stopping' = false,
     not(up),
     inp' = { op: "restart", ev: "" },
     up' = true,
@@ -157,6 +172,7 @@ module meshrun {
   }
 
   action refused(ev: str): bool = all {
+    stopping' = stopping,
     phase != "none",
     not(accepts(phase, ev)),
     inp' = { op: "refused", ev: ev },
@@ -165,8 +181,41 @@ module meshrun {
     ended' = ended, cause' = cause,
   }
 
+  action signalStop = all {
+    up, not(stopping),
+    inp' = { op: "stop", ev: "" },
+    stopping' = true,
+    phase' = phase, drone' = drone, mine' = mine, up' = up,
+    keepRecords,
+  }
+
+  // A pending task that a stopping server must not claim.
+  action held = all {
+    up, stopping, phase == "pending",
+    inp' = { op: "held", ev: "" },
+    stopping' = stopping,
+    phase' = phase, drone' = drone, mine' = mine, up' = up,
+    keepRecords,
+  }
+
+  // The signal overtook the start: the claim is given back or, when it was
+  // cancelled meanwhile, ended.
+  action releaseClaim = all {
+    up, stopping, mine, drone == "absent", phase == "running" or phase == "cancelling",
+    if (phase == "running") all {
+      inp' = { op: "event", ev: "notLaunched" },
+      phase' = "pending",
+      mine' = false, up' = up, drone' = drone, stopping' = stopping,
+      keepRecords,
+    } else all {
+      drone' = drone,
+      endTask("notLaunched", "cancelled"),
+    },
+  }
+
   action step = any {
-    admit, claim, insertDrone, launch, finishDrone, cancelTask, reconcile, kill, restart,
+    admit, claim, handOff, launch, finishDrone, cancelTask, reconcile, kill, restart,
+    signalStop, held, releaseClaim,
     { nondet e = Events.oneOf() refused(e) },
   }
 
@@ -178,7 +227,7 @@ module meshrun {
   val safe = atMostOneLaunch and rowBeforeLaunch and oneResult and terminalStays and launchedNeverPending
 
   run completedTest =
-    init.then(admit).then(claim).then(insertDrone).then(launch).then(finishDrone).then(reconcile)
+    init.then(admit).then(claim).then(handOff).then(launch).then(finishDrone).then(reconcile)
       .expect(phase == "terminal" and results == 1 and launches == 1 and ended == "completed")
       .then(refused("settle"))
       .expect(safe)
@@ -186,19 +235,42 @@ module meshrun {
   run killedBeforeRowTest =
     init.then(admit).then(claim).then(kill).then(restart).then(reconcile)
       .expect(phase == "pending" and launches == 0)
-      .then(claim).then(insertDrone).then(launch).then(finishDrone).then(reconcile)
+      .then(claim).then(handOff).then(launch).then(finishDrone).then(reconcile)
       .expect(phase == "terminal" and launches == 1 and safe)
 
   run killedWhileLiveTest =
-    init.then(admit).then(claim).then(insertDrone).then(launch).then(kill).then(restart).then(reconcile)
+    init.then(admit).then(claim).then(handOff).then(launch).then(kill).then(restart).then(reconcile)
       .expect(phase == "terminal" and launches == 1 and results == 1 and ended == "unknown")
       .then(refused("claim"))
       .expect(safe)
 
   run killedAfterSettleTest =
-    init.then(admit).then(claim).then(insertDrone).then(launch).then(finishDrone).then(kill).then(restart)
+    init.then(admit).then(claim).then(handOff).then(launch).then(finishDrone).then(kill).then(restart)
       .then(reconcile)
       .expect(phase == "terminal" and launches == 1 and results == 1 and ended == "completed" and safe)
+
+  run stoppedTest =
+    init.then(admit).then(claim).then(signalStop).then(releaseClaim)
+      .expect(phase == "pending" and launches == 0)
+      .then(held)
+      .expect(phase == "pending" and launches == 0)
+      .then(kill).then(restart).then(claim).then(handOff).then(launch).then(finishDrone).then(reconcile)
+      .expect(phase == "terminal" and launches == 1 and results == 1 and safe)
+
+  // Work handed off before the signal completes.
+  run stoppedAfterHandoffTest =
+    init.then(admit).then(claim).then(handOff).then(signalStop)
+      .expect(phase == "running" and drone == "live" and stopping)
+      .then(launch).then(finishDrone).then(reconcile)
+      .expect(phase == "terminal" and launches == 1 and results == 1 and stopping and safe)
+
+  // A recorded drone is never given back.
+  run stoppedKeepsHandoffTest =
+    init.then(admit).then(claim).then(handOff).then(signalStop).then(releaseClaim).fail()
+
+  // Nothing is handed off after the signal.
+  run stoppedBeforeHandoffTest =
+    init.then(admit).then(claim).then(signalStop).then(handOff).fail()
 
   run cancelPendingTest =
     init.then(admit).then(cancelTask)
@@ -207,6 +279,6 @@ module meshrun {
       .expect(safe)
 
   run cancelRunningTest =
-    init.then(admit).then(claim).then(insertDrone).then(launch).then(cancelTask).then(finishDrone).then(reconcile)
+    init.then(admit).then(claim).then(handOff).then(launch).then(cancelTask).then(finishDrone).then(reconcile)
       .expect(phase == "terminal" and results == 1 and ended == "cancelled" and safe)
 }

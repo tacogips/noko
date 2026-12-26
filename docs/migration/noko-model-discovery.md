@@ -357,10 +357,26 @@ update :: proc(home: string, change: Change, ctx: rawptr, a: mem.Allocator) -> (
 `update` opens the App area, takes an exclusive `flock` on `.models.lock`
 (0600, up to 2 seconds in 20 ms steps, then `Busy`), reads the current file,
 applies the change, renders, parses the rendered bytes again, writes a private
-sibling, calls `fsync` and `F_FULLFSYNC`, checks directory and stage identity,
-renames and syncs the directory. Follow `localconfig/fs_darwin.odin:408`.
-A failure before the rename removes the stage and leaves the old bytes. A
-failed directory sync after it is `Uncertain`. The network fetch happens before
+sibling, calls `fsync` and `F_FULLFSYNC`, closes it, checks directory identity,
+opens the stage again read-only without following a link and admits it only as
+the written file (identity, mode, owner, one link, no ACL, size), then checks
+what its name shows once more, renames and syncs the directory. An ACL can be
+read only from a descriptor, so this second open is the last look at it. The
+config, stage, reopened directory and inspected stage must close cleanly before
+the rename, else `IO`. A read releases its directory too: a `Ready` read that
+cannot is `IO` with no config. The lock and the directory are released once
+after the directory sync; a failed release after publication is `Uncertain`,
+and a refusal keeps its own status. An ACL lookup admits a file or directory
+only when it reports `ENOENT`. Follow `localconfig/fs_darwin.odin:408`.
+Only a lock file that the call itself creates has its mode set; an existing one
+is admitted unchanged or refused. After `flock` and again just before the rename
+the held lock must still be the file its name holds, otherwise the update is
+`Unsafe` and is not retried. A failure before the rename removes the stage, but
+only while its name still holds that file as its single link, and leaves the
+old bytes. A write
+that makes no progress is `IO`. These name checks cover substitutions visible
+when they run; they do not make a later rename or unlink conditional. A
+failed directory sync after the rename is `Uncertain`. The network fetch happens before
 the lock. A user value set during the fetch is therefore read again and kept.
 A `when #config(MODELCONFIG_FAULTS, false)` hook covers create, write, file
 sync, rename and directory sync.

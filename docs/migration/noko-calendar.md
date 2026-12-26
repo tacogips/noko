@@ -175,6 +175,7 @@ Private: `json.odin` (section 5), `query.odin` (`root_field`, a port of `core/sr
 | 500 and above, or below 200 | Done, Unknown |
 | 401, not renewed | `renewed = true`, Renew |
 | 401 | Done, Unauthorized |
+| 429 whose answer did not arrive whole (its delay is not known) | Done, Rate_Limited |
 | 429, or 403 with `rate_limited`: `retry_after > 60` or `retries == 3` | Done, Rate_Limited |
 | the same otherwise | `retries += 1`, Wait `retry_after * 1000`, or the step above when absent |
 | any other status | Done, Refused |
@@ -187,11 +188,11 @@ The bound `retry_after <= 60` is tested before the multiplication.
 
 **Headers.** `Accept: application/json`, and `Content-Type: application/json` when there is a body. `limits.attempts = 1`, `redirects = 0`, `error_body` 65,536, `body` 4 MiB for a read and 65,536 for a change.
 
-**JSON.** `Value{kind, text, members: [dynamic]Member}` with `Member{key, value}`; an array leaves `key` empty. The parser is strict RFC 8259 over valid UTF-8, depth 128. Strings without an escape borrow from the input. A number is its source text. Members are sorted by key bytes when an object closes; two equal neighbours are a duplicate and refuse. Every `append` is checked: count and error. The error is `Syntax` or `Memory`. The writer is compact, escapes `"`, `\` and bytes below 0x20 as serde_json does, and appends to a checked `[dynamic]u8`.
+**JSON.** `Value{kind, text, members: [dynamic]Member}` with `Member{key, value}`; an array leaves `key` empty. The parser is strict RFC 8259 over valid UTF-8, depth 128. Strings without an escape borrow from the input. A number is its source text. Members are sorted by key bytes when an object closes; two equal neighbours are a duplicate and refuse. Every `append` is checked: count and error. The error is `Syntax`, `Memory` or `Limit`. An answer of Google may hold 262,144 members and elements in all its containers together; one more is `Too_Large` for a read and `Applied_Unread` for a change, and no change is sent again. Container capacity doubles from one, so a tree takes at most `4 * size_of(Member)` bytes for each. Arguments are bounded by argv alone. The writer is compact, escapes `"`, `\` and bytes below 0x20 as serde_json does, and appends to a checked `[dynamic]u8`.
 
 Three things were looked at before writing a parser. `core:encoding/json` narrows integers to 64 bits. `odin/taskcommand/json.odin` ignores failed appends, which can drop a member of a change. `odin/eventhistory/json.odin` is private. Section 13 names the duplication.
 
-**Token in an answer.** `writer(token)` replaces each occurrence of the token in a decoded string value with `[REDACTED]`. An occurrence may have any byte written as `%XX`, as in Rust. Then the finished line is searched once more. A hit (a key, a number, a short token, a token that is part of the marker) clears `out` and gives `Unsafe_Response` for a read and `Applied_Unread` for a change.
+**Token in an answer.** `writer(token)` replaces each occurrence of the token in a decoded string value with `[REDACTED]`. An occurrence may have any byte written as `%XX`, as in Rust. A literal `%` of the token may stand for itself or be written `%25`, and both readings are followed (`redact.odin`): Knuth-Morris-Pratt up to the first `%`, then one bit per token prefix, at most `ceil(T / 64)` word steps per byte. The occurrence with the earliest start is replaced, up to the furthest end a reading from that start reaches, so no digit of a written `%25` is left behind. Finding those two bounds after a `%` costs at most `8 T + 1` positions of `ceil(T / 64)` word steps for each occurrence. The search tables are made once per line and overwritten after it; without them nothing is printed. Then the finished line is searched once more. A hit (a key, a number, a short token, a token that is part of the marker) clears `out` and gives `Unsafe_Response` for a read and `Applied_Unread` for a change.
 
 **free-busy.** `parse_time` gives seconds and nanoseconds. It takes the date and time by fixed positions (`T`, `t` or a space), at most second 60, an optional fraction of one or more digits of which nine count, and `Z`, `z` or `+hh:mm` with hours to 23 and minutes to 59; nothing may follow. Days come from `datetime.components_to_ordinal`. `core:time` is not used for the whole text because it takes exactly two fraction digits and accepts a missing zone. The span compares pairs: `max > min`, and `max - min <= 366 * 86400` s with a nanosecond borrow. `groupExpansionMax` and `calendarExpansionMax` must be plain digits, at most 3, within the range. Unknown members pass through.
 
@@ -361,6 +362,7 @@ module change {
 | `error_done`, `error_not` | Answered 503 |
 | `lost_done`, `lost_not` | Lost |
 | `limited` | Answered 429, `retry_after` -1 |
+| `limited_unread` | Answered 429, not `readable` |
 | `limited_long` | Answered 403, `rate_limited`, `retry_after` 61 |
 | `unauthorized` / `refused` | Answered 401 / Answered 404 |
 
@@ -393,7 +395,7 @@ The structure is that of `tests/google_auth/check.py`: `Pki` and `Server` from `
 | `raw` | GET with a query, POST and DELETE with `write`; the path and query on the wire |
 | `invalid_sends_nothing` | five invalid commands: exit 2, no connection to either server |
 | `reader_never_writes` | an account with the reader scopes: create, update, delete and raw POST give exit 4 and name `calendar:writer`; no connection |
-| `rate_limits` | 429, then 200: two equal bodies, pause 500. 403 with `userRateLimitExceeded`: same. `Retry-After: 2`: pause 2000. `61` and `soon`: one request, exit 5. Always 429: 4 requests, pauses 500, 1000, 2000. 403 with a mixed reason list: one request, exit 1 |
+| `rate_limits` | 429, then 200: two equal bodies, pause 500. 403 with `userRateLimitExceeded`: same. `Retry-After: 2`: pause 2000. `61` and `soon`: one request, exit 5. A 429 cut off in its body: one request, exit 5, no pause, no refresh. Always 429: 4 requests, pauses 500, 1000, 2000. 403 with a mixed reason list: one request, exit 1 |
 | `lost_answer` | close without an answer, and cancel while Google waits: one request, exit 7, `OUTCOME_UNKNOWN` |
 | `server_error` | 500 and 503 to create: one request, exit 7 |
 | `answer_unread` | 200 cut after 5 bytes, 65,537 bytes, and `not json`: one request, exit 7, `CHANGED`. 65,536 bytes print |

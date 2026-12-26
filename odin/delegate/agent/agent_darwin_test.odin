@@ -4,6 +4,7 @@ package delegateagent
 import delegate "../"
 import "../../adapter"
 import miko "../../../vendor/miko/agent"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -98,4 +99,48 @@ test_usage_unavailable_keeps_the_answer :: proc(t: ^testing.T) {
 	testing.expect_value(t, turn.result.answer, "kept")
 	testing.expect_value(t, turn.result.usage, "")
 	testing.expect(t, turn.result.facts.succeeded && turn.result.facts.full_evidence)
+}
+
+// Every allocation fails; frees reach the allocator that made the block.
+@(private = "file")
+refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	backing := (^mem.Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		return nil, .Out_Of_Memory
+	}
+	return backing.procedure(backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(test)
+test_a_failing_allocator_never_loses_a_successful_answer :: proc(t: ^testing.T) {
+	Row :: struct {
+		bytes: int,
+		state: delegate.State,
+	}
+	rows := []Row{{5, .Completed}, {delegate.MAX_ANSWER_BYTES + 1, .Truncated}}
+	for row in rows {
+		text, err := make([]u8, row.bytes)
+		if !testing.expect(t, err == nil) {return}
+		for &c, i in text {c = 'a' + u8(i % 26)}
+		backing := context.allocator
+		refusing := mem.Allocator{refusing_proc, &backing}
+		turn := Turn{agent = .Claude_Code}
+		outcome := adapter.Step_Outcome{reason = .None, result_text = string(text), evidence = adapter.ALL_EVIDENCE}
+		// The usage line cannot be built either; only it may be missing.
+		outcome.usage.present = {.Input}
+		settle_outcome(&turn, &outcome, refusing)
+		testing.expect_value(t, delegate.result_of(turn.result.facts), row.state)
+		testing.expect_value(t, turn.result.facts.answer_bytes, row.bytes)
+		testing.expect_value(t, len(turn.result.answer), row.bytes)
+		testing.expect(t, raw_data(turn.result.answer) == raw_data(text), "the answer was copied")
+		if len(turn.result.answer) == row.bytes {
+			testing.expect_value(t, turn.result.answer[0], u8('a'))
+			testing.expect_value(t, turn.result.answer[row.bytes - 1], u8('a' + (row.bytes - 1) % 26))
+		}
+		testing.expect_value(t, turn.result.usage, "")
+		testing.expect_value(t, outcome.result_text, "")
+		// One release for the one allocation.
+		release(&turn.result, backing)
+	}
 }

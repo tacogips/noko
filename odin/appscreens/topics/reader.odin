@@ -186,6 +186,7 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 	if !assemble(data, r.topics, r.tasks, r.agents, r.more, draft.allocator, scratch) {return false}
 	for part in Part {
 		k := &r.parts[part]
+		if k.loaded {data.known += {part}}
 		if !k.loaded && k.problem.n == 0 {data.loading = true}
 		if k.problem.n == 0 {continue}
 		text, err := strings.concatenate({problem_prefix(part), appmodel.problem_text(&k.problem)}, draft.allocator)

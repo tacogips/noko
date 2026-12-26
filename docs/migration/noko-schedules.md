@@ -398,11 +398,13 @@ ees_schedules_close :: proc(s: ^Ees_Schedules)
 
 **Locks.** `flock(fd, LOCK_EX | LOCK_NB)` on the open descriptor of the event folder (`config.root_fd`) and on `store_fd`. No file is created. The kernel releases them when the process ends, and children do not inherit them because they are spawned with CLOEXEC_DEFAULT. While a lock is not held its rows do not tick; try again every `EES_REFRESH`. Once it is taken, call `init` with the current time minus one for those rows. Print once: `noko: events serve: another server fires these schedules`. A read-only server takes no lock and writes nothing, and its rows tick.
 
+**Replaced store.** Routine rows, their link and the store lock belong to one directory identity (device and inode). Every read compares the path with it before and after listing, and the page itself names the directory it read (`Page.bound_device`, `Page.bound_inode`), because the path can change and change back between those samples. A missing store gives an empty result with no identity, which only removes rows. On a change, on a page of another directory, or when the identity cannot be told, the routine rows are removed, the lock is released and nothing fires until a later read matches, from that second on; running agents are left alone, and new rows get new tags. A newly taken lock reads the store again before anything fires, from the current time on.
+
 **Pass**, at most one hand-over:
 
 1. Return if stopped or if there are no rows and no store. Retry a missing lock when 5 s have passed.
 2. Read the time in seconds once.
-3. Routines, when the store is held (or read-only) and either 5 s have passed since `refreshed`, or a *copy* of some routine's state answers `.Fire` to `tick`: refresh (5.5). `tick` changes only the state it is given, so the copy is a free look ahead.
+3. Routines, when the store is held (or read-only) and either 5 s have passed since `refreshed`, or a *copy* of some routine's state answers `.Fire` to `tick`, or `.Cancel` while a run of it was not yet asked to stop: refresh (5.5), so that no effect rests on a replaced store. `tick` changes only the state it is given, so the copy is a free look ahead.
 4. Starting at `cursor`, call `tick` for each row that may tick, with `ees_agents_tagged` and `ees_agents_free(...) >= 0`. Skip routine rows while `readable` is false.
 5. `.Cancel`: `ees_agents_cancel(tag)`, go on. `.Fire`: hand over, then stop the pass.
 6. Move `cursor` behind the row that fired, else leave it.
@@ -418,6 +420,7 @@ ees_schedules_close :: proc(s: ^Ees_Schedules)
 |---|---|
 | `Ok` | `settle(busy = false)`. If any item is not a duplicate: `fired += 1` and `evs.limit_step` |
 | `Busy` | `settle(busy = true)`. The same event id is offered again when a slot is free; settled rules answer as duplicates |
+| `Contended` | no `settle`: another writer held the receipt log. The occurrence stays current, without waiting for a slot, and a later pass offers it again under the overlap rule. `fired` and `--limit` are unchanged |
 | `Stopped` | leave the state; the loop ends. No receipt was written |
 | `Log_Failed` | `settle(busy = false)` and one line with source and event id. It is not repeated, because an agentless run may already have finished |
 

@@ -1,14 +1,31 @@
 package runstore
 
-// Darwin statfs layout (sys/mount.h): f_flags is the 64-bit field at byte offset 64
-// (after the legacy shorts, six longs, fsid_t, uid and spare/type shorts).
+// Darwin statfs layout (sys/mount.h, 64-bit inodes): f_flags is the 32-bit field
+// at byte offset 64, after bsize, iosize, five 64-bit counts, fsid and owner,
+// type. The struct carries 1KiB path fields; never undersize it.
 // MNT_LOCAL (0x00001000) marks a local volume; network and pseudo volumes
 // without it cannot honor the durability barriers this package requires.
 @(private)
-statfs_local :: proc (fd: i32) -> (local: bool, ok: bool) {
+Statfs :: struct #align(8) {
+ head:  [64]u8,
+ flags: u32,
+ rest:  [4096-68]u8,
+}
+#assert(offset_of(Statfs, flags) == 64)
+
+@(private)
+MNT_LOCAL :: 0x00001000
+
+// fstatfs, or a test's answer.
+@(private)
+Statfs_Query :: #type proc "c" (fd: i32, buf: rawptr) -> i32
+
+// The descriptor stays the caller's. ok is false when nothing was learned,
+// which is not the same as a volume that is not local.
+@(private)
+statfs_local :: proc (fd: i32, query: Statfs_Query = io_fstatfs) -> (local: bool, ok: bool) {
  if fd < 0 {return false, false}
- buf: [4096]u8 // struct statfs carries 1KiB path fields; never undersize it
- if io_fstatfs(fd, &buf[0]) != 0 {return false, false}
- flags := u32(buf[64]) | u32(buf[65])<<8 | u32(buf[66])<<16 | u32(buf[67])<<24
- return flags & 0x1000 != 0, true
+ info: Statfs
+ if query(fd, &info) != 0 {return false, false}
+ return info.flags & MNT_LOCAL != 0, true
 }

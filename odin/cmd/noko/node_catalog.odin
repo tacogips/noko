@@ -5,6 +5,8 @@ import flowrun "../../flowrun"
 import nc "../../nodecatalog"
 import nl "../../nodecatalog/local"
 import pdfcli "../../pdfcli"
+import policy "../../cachepolicy"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:unicode/utf8"
@@ -90,39 +92,38 @@ node_parse :: proc(action: nc.Action, tail: []string) -> (parsed: Node_Args, ok:
 	return parsed, true
 }
 
-// The whole report in one buffer. Row and ID bounds keep it under 4 MiB.
-node_render :: proc(rows: []nc.Row, output: Node_Output, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
+// Writes the whole report into b. Row and ID bounds keep it under 4 MiB. The
+// writes drop a failed growth, so only b's allocator knows whether it is whole.
+node_render :: proc(b: ^strings.Builder, rows: []nc.Row, output: Node_Output) {
 	switch output {
 	case .Text:
 		for row in rows {
-			strings.write_string(&b, row.id)
-			strings.write_byte(&b, '\n')
+			strings.write_string(b, row.id)
+			strings.write_byte(b, '\n')
 		}
 	case .Table:
-		node_table_row(&b, "ACTION ID", "TYPE")
+		node_table_row(b, "ACTION ID", "TYPE")
 		for row in rows {
-			node_table_row(&b, row.id, "action")
+			node_table_row(b, row.id, "action")
 		}
 	case .Json:
-		strings.write_string(&b, `{"nodes":[`)
+		strings.write_string(b, `{"nodes":[`)
 		for row, i in rows {
 			if i > 0 {
-				strings.write_byte(&b, ',')
+				strings.write_byte(b, ',')
 			}
 			// Valid IDs hold no control characters.
-			strings.write_byte(&b, '"')
+			strings.write_byte(b, '"')
 			for j in 0 ..< len(row.id) {
 				if row.id[j] == '"' || row.id[j] == '\\' {
-					strings.write_byte(&b, '\\')
+					strings.write_byte(b, '\\')
 				}
-				strings.write_byte(&b, row.id[j])
+				strings.write_byte(b, row.id[j])
 			}
-			strings.write_byte(&b, '"')
+			strings.write_byte(b, '"')
 		}
-		strings.write_string(&b, "]}\n")
+		strings.write_string(b, "]}\n")
 	}
-	return strings.to_string(b)
 }
 
 node_table_row :: proc(b: ^strings.Builder, id, kind: string) {
@@ -158,6 +159,33 @@ node_message :: proc(err: nc.Error) -> string {
 	return "noko node: failed\n"
 }
 
+// Where a report is built and where it goes. The zero value is the context
+// allocator and stdout; the tests fault the one and record the other.
+Node_IO :: struct {
+	builder: mem.Allocator, // lifetime: the caller's, for the whole call
+	sink:    proc(stream: pdfcli.Stream, data: string) -> bool,
+}
+
+// Renders into one buffer and sends it once, or nothing of a report that could
+// not be built. An empty report is a success that sends nothing.
+node_emit :: proc(rows: []nc.Row, output: Node_Output, io: Node_IO) -> int {
+	// The latch outlives the builder, which allocates through it.
+	latch := policy.Latch{backing = io.builder if io.builder.procedure != nil else context.allocator}
+	b := strings.builder_make(policy.latch_allocator(&latch))
+	defer strings.builder_destroy(&b)
+	node_render(&b, rows, output)
+	if latch.failed {
+		_ = pdfcli.write_all(.Err, node_message(.Out_Of_Memory))
+		return 1
+	}
+	report := strings.to_string(b)
+	sink := io.sink if io.sink != nil else pdfcli.write_all
+	if len(report) > 0 && !sink(.Out, report) {
+		return node_write_failed()
+	}
+	return 0
+}
+
 node_write_failed :: proc() -> int {
 	_ = pdfcli.write_all(.Err, "noko node: writing the result failed\n")
 	return 1
@@ -173,27 +201,27 @@ node_catalog_main :: proc(action: string, tail: []string) -> int {
 			return pdfcli.write_all(.Out, help) ? 0 : node_write_failed()
 		}
 	}
-	parsed, ok := node_parse(action == "list" ? nc.Action.List : nc.Action.Search, tail)
-	if !ok {
-		_ = pdfcli.write_all(.Err, NODE_USAGE)
-		return 2
-	}
 	cwd_buf: [4096]u8
 	roots: nl.Roots
 	if cwd := posix.getcwd(raw_data(cwd_buf[:]), len(cwd_buf)); cwd != nil {
 		roots.cwd = string(cwd)
 	}
 	roots.home = string(posix.getenv("HOME"))
+	return node_catalog_at(action, tail, roots)
+}
+
+// Everything after help: parse, load below `roots`, report.
+node_catalog_at :: proc(action: string, tail: []string, roots: nl.Roots, io := Node_IO{}) -> int {
+	parsed, ok := node_parse(action == "list" ? nc.Action.List : nc.Action.Search, tail)
+	if !ok {
+		_ = pdfcli.write_all(.Err, NODE_USAGE)
+		return 2
+	}
 	collector: nc.Collector
 	defer nc.destroy(&collector)
 	if !nl.load(&collector, parsed.request, roots) {
 		_ = pdfcli.write_all(.Err, node_message(collector.error))
 		return 1
 	}
-	report := node_render(collector.rows[:], parsed.output)
-	defer delete(report)
-	if len(report) > 0 && !pdfcli.write_all(.Out, report) {
-		return node_write_failed()
-	}
-	return 0
+	return node_emit(collector.rows[:], parsed.output, io)
 }

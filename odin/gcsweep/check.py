@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import noko_children  # noqa: E402
 
 os.chdir(ROOT)
 RUN = run_dir(ROOT) / "gcsweep-check"
@@ -34,20 +34,23 @@ SEED = "12345"
 COUNTER = [0]
 
 
-def run(label, cmd, expect=0, cwd=ROOT, contains=()):
+def run(label, cmd, expect=0, cwd=ROOT, contains=(), limit=noko_children.CHILD_LIMIT, env=None):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
-    cmd = [str(c) for c in cmd]
-    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       stdin=subprocess.DEVNULL, timeout=1800)
-    out = p.stdout.decode("utf-8", "replace")
-    log.write_text("$ " + " ".join(cmd) + "\n" + out + f"\n[exit {p.returncode}]\n")
-    ok = p.returncode == expect and all(needle in out for needle in contains)
-    print(f"{'ok  ' if ok else 'FAIL'} {label}: exit {p.returncode} log: {log}", flush=True)
+    status, out, problem = noko_children.supervise(cmd, log, cwd=cwd, env=env, limit=limit)
+    ok = not problem and status == expect and all(needle in out for needle in contains)
+    print(f"{'ok  ' if ok else 'FAIL'} {label}: exit {status} log: {log}", flush=True)
     if not ok:
         print(out[-6000:])
         sys.exit(f"{label} failed, complete log {log}")
     return out
+
+
+# The controls of the supervision, once per gate: one of them starts a child in
+# its own session, which only an unsupervised owner can always stop.
+CONTROLS_RUN = RUN / "supervision"
+CONTROLS_RUN.mkdir()
+noko_children.check(CONTROLS_RUN)
 
 
 # Boundaries. The pure package never reaches storage, the command or a provider.
@@ -147,5 +150,7 @@ for mode, extra in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:spe
     run(f"cli-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                               "-vet-packages:main,gcsweep,gcsweep_local", *extra, f"-out:{binary}"])
     binaries.append(binary)
-run("cli", ["python", "-B", "tests/gcsweep/check.py", RUN / "cli", *binaries])
+run("cli", ["python", "-B", "tests/gcsweep/check.py", RUN / "cli", *binaries],
+    limit=noko_children.CLI_PARENT_LIMIT,
+    env={**os.environ, noko_children.BUDGET_VARIABLE: str(noko_children.CLI_BUDGET)})
 print(f"\ngcsweep gate ok: {COUNTER[0]} commands, logs in {RUN}", flush=True)

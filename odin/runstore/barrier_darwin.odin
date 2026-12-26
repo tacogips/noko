@@ -28,6 +28,15 @@ fullsync_reason :: proc "contextless" (errno_value: i32) -> Reason {
 
 @(private)
 fullsync :: proc "contextless" (fd: i32) -> Reason {
- if posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(51)) == 0 {return .None}
- return fullsync_reason(io_errno()^)
+ when ODIN_TEST {
+  full_flushes += 1
+  start := cost_start()
+ }
+ result := posix.fcntl(posix.FD(fd), transmute(posix.FCNTL_Cmd)i32(51))
+ // Read errno before anything else can write it.
+ failure: i32
+ if result != 0 {failure = io_errno()^}
+ when ODIN_TEST {cost_add(&full_flush_ns, start)}
+ if result == 0 {return .None}
+ return fullsync_reason(failure)
 }

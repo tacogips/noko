@@ -7,8 +7,8 @@
 // (docs/migration/noko-gmail-read.md).
 package connector_gmailcli
 
-import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 import auth "../auth"
 import gmail "../gmail"
@@ -52,8 +52,8 @@ Host :: struct {
 	google:     ^google.Env,
 	// lifetime: owned by the caller of run; reaches gmail.googleapis.com
 	client:     ^transport.Client,
-	// The private folder of gmail.db. path must outlive run and must not come
-	// from the temporary allocator, which a request frees.
+	// The private folder of gmail.db. path must outlive run. A request
+	// uses temporary memory of its own and leaves the caller's as it was.
 	folder:     proc(ctx: rawptr, create: bool) -> (path: string, found, ok: bool),
 	ctx:        rawptr,
 	invocation: time.Duration, // 10 min in the shipped host
@@ -87,7 +87,7 @@ status_of :: proc(st: google.Status) -> gmail.Status {
 	#partial switch st {
 	case .Ok:
 		return .Ok
-	case .Not_Signed_In, .Sign_In_Again, .Revoked, .Scope_Missing:
+	case .Not_Signed_In, .Sign_In_Again, .Revoked, .Scope_Missing, .Replaced:
 		return .Denied
 	case .Network, .Service_Failed, .Bad_Response, .Busy, .Timed_Out:
 		return .Transport
@@ -106,12 +106,14 @@ Session :: struct {
 	lease:   auth.Lease, // owned; destroyed at the end of run
 	signin:  google.Status, // last failure
 	need:    google.Need,
-	// A send: the stored scopes are checked before every new lease.
-	send_scope: bool,
+	// A scope that the stored sign-in must name itself, or "": a send must.
+	literal: string,
 }
 
 // gmail.Env.renew. env.bearer borrows from the lease of the session, so it is
-// replaced in the same step that releases the old lease.
+// replaced in the same step that releases the old lease. A renewal must find the
+// sign-in of the first lease: another one, even with the same scopes, gives no
+// token, and the old lease stays until run ends.
 @(private)
 renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
 	s := (^Session)(env.user)
@@ -121,13 +123,9 @@ renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
 		if expires == 0 || expires - auth.EXPIRY_MARGIN > g.now(g.ctx) {return .Ok}
 	}
 	held := rejected ? s.lease.generation : 0
-	if s.send_scope && gmailwrite.MUTANT != "wide_scope" {
-		if st := send_allowed(g, s.account); st != .Ok {
-			s.signin = st
-			return status_of(st)
-		}
-	}
-	lease, st := google.lease(g, s.account, s.need, held)
+	bound: Maybe(auth.Login)
+	if s.lease.access != nil {bound = s.lease.login}
+	lease, st := google.lease(g, s.account, s.need, held, bound, s.literal)
 	if st != .Ok {
 		auth.lease_destroy(&lease)
 		s.signin = st
@@ -140,18 +138,16 @@ renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
 	return .Ok
 }
 
-// The grants of one request: the operation and, for a collection, the reads it
-// nests. The expiry of the token is handled by renew, so none expires here.
+// The grants of one request, by the policy of gmail.required_grants. The expiry
+// of the token is handled by renew, so none expires here.
 @(private)
 grants_of :: proc(req: gmail.Request, out: ^[3]gmail.Grant) -> []gmail.Grant {
-	grant :: proc(account: string, op: gmail.Operation) -> gmail.Grant {
-		return {account = account, op = op, readonly = true, expires = max(i64), store_read = op == .Digest, store_write = gmail.writes_store(op)}
+	storage: [3]gmail.Operation
+	needed := gmail.required_grants(req.op, &storage)
+	for op, i in needed {
+		out[i] = {account = req.account, op = op, readonly = true, expires = max(i64), store_read = op == .Digest, store_write = gmail.writes_store(op)}
 	}
-	out[0] = grant(req.account, req.op)
-	if !gmail.writes_store(req.op) {return out[:1]}
-	out[1] = grant(req.account, .Messages_List)
-	out[2] = grant(req.account, .Message_Get)
-	return out[:]
+	return out[:len(needed)]
 }
 
 // Runs one parsed request. out receives one JSON line, also for a failure, and
@@ -196,25 +192,53 @@ run :: proc(h: ^Host, req: gmail.Request, out, err: ^strings.Builder) -> int {
 			}
 		}
 	}
-	data := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&data)
-	if st == .Ok {st = gmail.execute(&env, req, &data)}
+	line: gmail.Output
+	made := gmail.output_init(&line)
+	defer gmail.output_destroy(&line)
+	if st == .Ok && !made {st = .Storage}
+	if st == .Ok {st = gmail.execute(&env, req, &line.text)}
+	return finish_line(&line, st, req, session.signin, env.http, env.reason, folder_failed, out, err)
+}
+
+// The line of a command and its newline, whole in out or not there.
+@(private)
+publish_line :: proc(line: ^gmail.Output, out: ^strings.Builder) -> bool {
+	strings.write_byte(&line.text, '\n')
+	return gmail.output_commit(line, out)
+}
+
+// Ends a read command whose status is st: the line reaches out whole, or out
+// gets the failure and err its explanation.
+@(private)
+finish_line :: proc(line: ^gmail.Output, st: gmail.Status, req: gmail.Request, signin: google.Status, http: int, reason: gmail.Reason, folder_failed: bool, out, err: ^strings.Builder) -> int {
+	st, reason := st, reason
 	if st == .Ok {
-		strings.write_string(out, strings.to_string(data))
-		strings.write_byte(out, '\n')
-		return 0
+		if publish_line(line, out) {return 0}
+		st, reason = .Storage, .Answer_Lost
 	}
 	code := gmail.write_failure(out, st)
 	if folder_failed {
 		strings.write_string(err, "noko gmail: The private folder nokoapp/gmail under HOME is not usable.\n")
 	} else {
-		explain(err, st, session.signin, req, env.http, env.reason)
+		explain(err, st, signin, req, http, reason)
 	}
 	return code
 }
 
-// The standard streams of the shipped command.
-print :: proc(out, err: ^strings.Builder) {
-	os.write_string(os.stdout, strings.to_string(out^))
-	os.write_string(os.stderr, strings.to_string(err^))
+// Writes both streams of a command and returns its exit code: code, or a
+// nonzero one when output was lost. accepted says that Gmail took a change,
+// which the user then must not repeat for want of a receipt.
+emit :: proc(out, err: string, code: int, accepted: bool, stdout, stderr: gmail.Sink) -> int {
+	printed := gmail.deliver(stdout, out)
+	explained := gmail.deliver(stderr, err)
+	if printed && explained {return code}
+	if !printed && accepted {
+		gmail.deliver(stderr, "noko gmail: Gmail accepted the request, but its receipt could not be written. Do not repeat it.\n")
+	}
+	return code != 0 ? code : gmail.exit_code(.Storage)
+}
+
+// emit on the standard streams of the shipped command.
+print :: proc(out, err: ^strings.Builder, code: int, accepted := false) -> int {
+	return emit(strings.to_string(out^), strings.to_string(err^), code, accepted, gmail.fd_sink(posix.STDOUT_FILENO), gmail.fd_sink(posix.STDERR_FILENO))
 }

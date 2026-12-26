@@ -13,11 +13,15 @@ import json
 import os
 from pathlib import Path
 import re
-import select
-import socket
 import subprocess
 import sys
 import tempfile
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import one_shot  # noqa: E402
+
+# The deadline of one exchange. The host is drained for 30 seconds more.
+EXCHANGE_SECONDS = 15.0
 
 if not os.environ.get("TMPDIR"):
     sys.exit("TMPDIR must name a private run directory")
@@ -73,33 +77,20 @@ class World:
         rest += ["--definition", self.definitions[definition]] if definition else []
         rest += ["--historical"] if historical else []
         token = hashlib.sha256(os.urandom(32)).hexdigest()
-        proc = subprocess.Popen(self.argv("serve", rest, scope), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=ENV, cwd=self.base)
+        # Owned from its launch, with the announcement and both pipes bounded.
+        host = one_shot.Host(self.argv("serve", rest, scope), ENV, self.base, token=token)
         try:
-            proc.stdin.write(token.encode() + b"\n")
-            proc.stdin.close()
-            require(select.select([proc.stdout], [], [], 20)[0], "no announced URL")
-            match = re.fullmatch(rb"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", proc.stdout.readline())
-            require(match, "bad announced URL")
-            port = int(match.group(1))
+            require(host.port is not None, f"no announced URL: {host.failure}")
             body = json.dumps({"query": document, **({"variables": variables} if variables else {})}).encode()
-            head = (f"POST /graphql HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+            head = (f"POST /graphql HTTP/1.1\r\nHost: 127.0.0.1:{host.port}\r\nContent-Type: application/json\r\n"
                     f"Content-Length: {len(body)}\r\nAuthorization: Bearer {bearer or token}\r\n\r\n").encode()
-            chunks = []
-            with socket.create_connection(("127.0.0.1", port), timeout=15) as s:
-                s.sendall(head + body)
-                while chunk := s.recv(65536):
-                    chunks.append(chunk)
-            proc.wait(timeout=30)
+            reply, failure = host.request(head + body, seconds=EXCHANGE_SECONDS)
+            _, rest_out, err = host.finish()
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            rest_out, err = proc.stdout.read(), proc.stderr.read()
-            proc.stdout.close()
-            proc.stderr.close()
-        reply = b"".join(chunks)
-        require(SECRET.encode() not in reply + rest_out + err, "a private value left the server")
+            host.close()
+        require(not host.echoed, "a bearer left the server")
+        require(failure is None, f"the exchange failed: {failure}")
+        require(SECRET not in reply.decode("utf-8", "replace") + rest_out + err, "a private value left the server")
         status = re.match(rb"HTTP/1\.[01] ([0-9]{3}) ", reply)
         require(status, "no HTTP status")
         self.status = int(status.group(1))
@@ -273,8 +264,13 @@ def journey(w):
     require(code == 2 and out == "" and err.startswith("usage: noko instance"), f"bad order {code} {err!r}")
 
 
-require(len(sys.argv) > 1, "usage: check.py BINARY [BINARY ...]")
-for index, binary in enumerate(sys.argv[1:]):
-    require(os.access(binary, os.X_OK), f"missing executable {binary}")
-    journey(World(Path(binary).resolve(), str(index)))
-    print(f"ok journey {index}", flush=True)
+def main():
+    require(len(sys.argv) > 1, "usage: check.py BINARY [BINARY ...]")
+    for index, binary in enumerate(sys.argv[1:]):
+        require(os.access(binary, os.X_OK), f"missing executable {binary}")
+        journey(World(Path(binary).resolve(), str(index)))
+        print(f"ok journey {index}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -92,6 +92,8 @@ explain_write :: proc(b: ^strings.Builder, r: gmailwrite.Result, signin: google.
 		w(&text, "The message has no plain text that can be quoted. Use --as-attachment.")
 	case problem == .Original_Raw:
 		w(&text, "The original message could not be read.")
+	case reason == .Answer_Lost:
+		w(&text, "The answer could not be put together. Nothing was changed.")
 	case reason == .Rate:
 		w(&text, "Gmail limits the requests right now. Nothing was changed. Try again later.")
 	case reason == .Scope:

@@ -6,56 +6,12 @@ package specialisthost
 // open_store refuses such a root; the gate supplies a private one.
 
 import sp "../specialist"
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
-
-@(private = "file")
-open_directory_fixture :: proc(path: string) -> i32 {
-	name := strings.clone_to_cstring(path, context.temp_allocator)
-	return i32(posix.open(name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-}
-
-@(private = "file")
-Fixture :: struct {
-	root:  string, // temporary allocator
-	store: Store,
-}
-
-@(private = "file")
-fixture_open :: proc(t: ^testing.T) -> (f: Fixture, ok: bool) {
-	base := string(posix.getenv("TMPDIR"))
-	if base == "" {base = "/tmp"}
-	resolved: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(base, context.temp_allocator), raw_data(resolved[:])) == nil {
-		testing.fail_now(t, "cannot resolve TMPDIR")
-	}
-	template := strings.concatenate({string(cstring(raw_data(resolved[:]))), "/specialist-store.XXXXXX", "\x00"}, context.temp_allocator)
-	made := posix.mkdtemp(raw_data(template))
-	if !testing.expect(t, made != nil) {return {}, false}
-	f.root = string(made)
-	store, status := open_store(f.root, .Create, open_directory_fixture)
-	if !testing.expect_value(t, status, Status.Ok) {
-		fixture_remove(f.root)
-		return {}, false
-	}
-	f.store = store
-	return f, true
-}
-
-@(private = "file")
-fixture_remove :: proc(root: string) {
-	for leaf in ([2]string{"/" + DATABASE_NAME, "/" + DATABASE_NAME + "-journal"}) {
-		_ = posix.unlink(strings.clone_to_cstring(strings.concatenate({root, leaf}, context.temp_allocator), context.temp_allocator))
-	}
-	_ = posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator))
-}
-
-@(private = "file")
-fixture_close :: proc(f: ^Fixture) {
-	close_store(&f.store)
-	fixture_remove(f.root)
-}
 
 @(private = "file")
 add :: proc(t: ^testing.T, store: ^Store, id: string) {
@@ -101,8 +57,87 @@ outbox_count :: proc(t: ^testing.T, store: ^Store) -> i64 {
 	return row.integers[0]
 }
 
+// An equal request reuses its rows and another one conflicts. The payload was
+// picked, and its digest computed, with Python's hashlib: the first byte has a
+// leading zero and the digest has letters from A to F.
+@(private = "file")
+equal_requests_reuse_their_rows :: proc(t: ^testing.T) {
+	PAYLOAD :: `{"n":1,"workflow":"flow"}`
+	HEX :: "0387FC2435C6DF69FE92A09837CF62915F4C43423E6D61584C8550AFF970278D"
+
+	// The comparison needs no memory.
+	digest := request_hash("cli", PAYLOAD)
+	lower :: "0387fc2435c6df69fe92a09837cf62915f4c43423e6d61584c8550aff970278d"
+	matched: [5]bool
+	{
+		context.allocator = mem.panic_allocator()
+		context.temp_allocator = mem.panic_allocator()
+		matched = {
+			same_request(HEX, digest),
+			same_request(lower, digest),
+			same_request(HEX[:len(HEX) - 1], digest),
+			same_request("0387FC2435C6DF69FE92A09837CF62915F4C43423E6D61584C8550AFF9702780", digest),
+			same_request("", digest),
+		}
+	}
+	testing.expect_value(t, matched, [5]bool{true, false, false, false, false})
+
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	binding := Binding{"/synthetic/config", "/synthetic/store", "00", "flow", 1, "01", "02"}
+	counted :: proc(t: ^testing.T, store: ^Store) -> [3]i64 {
+		out: [3]i64
+		for statement, i in ([3]cstring {
+			"SELECT count(*) FROM specialist_tasks",
+			"SELECT count(*) FROM specialist_continuations",
+			"SELECT count(*) FROM specialist_task_catalog_bindings",
+		}) {
+			row, read := query(store.db, statement, 1)
+			testing.expect(t, read && row.found)
+			out[i] = row.integers[0]
+		}
+		return out
+	}
+	created, status := submit(store, "s", "cli", PAYLOAD, binding)
+	testing.expect(t, created)
+	testing.expect_value(t, status, Status.Ok)
+	row, read := query(store.db, "SELECT hex(request_hash) FROM specialist_tasks WHERE task_id='s'", 1)
+	testing.expect(t, read && row.found)
+	testing.expect_value(t, row.texts[0], HEX)
+	_, cancelled := cancel(store, "s")
+	testing.expect_value(t, cancelled, Status.Ok)
+	before, _ := task_read(store, "s")
+	again, repeated := submit(store, "s", "cli", PAYLOAD, binding)
+	testing.expect(t, !again)
+	testing.expect_value(t, repeated, Status.Ok)
+	after, _ := task_read(store, "s")
+	testing.expect_value(t, after.version, before.version)
+	testing.expect_value(t, after.state, before.state)
+	testing.expect_value(t, counted(t, store), [3]i64{1, 1, 1})
+	_, changed := submit(store, "s", "cli", `{"workflow":"other"}`, binding)
+	testing.expect_value(t, changed, Status.Conflict)
+	testing.expect_value(t, counted(t, store), [3]i64{1, 1, 1})
+
+	fresh, first := ingest_mock_event(store, "m", "cli", "e1", PAYLOAD, "key", "c1")
+	testing.expect(t, fresh)
+	testing.expect_value(t, first, Status.Ok)
+	fresh, first = ingest_mock_event(store, "m", "cli", "e1", PAYLOAD, "key", "c1")
+	testing.expect(t, !fresh)
+	testing.expect_value(t, first, Status.Ok)
+	testing.expect_value(t, counted(t, store), [3]i64{2, 2, 1})
+	_, conflicted := ingest_mock_event(store, "m", "cli", "e2", `{"workflow":"other"}`, "key", "c2")
+	testing.expect_value(t, conflicted, Status.Conflict)
+	testing.expect_value(t, counted(t, store), [3]i64{2, 2, 1})
+	cursor, found, got := get_cursor(store, "key")
+	testing.expect(t, found && got == .Ok)
+	testing.expect_value(t, cursor, "c1")
+}
+
 @(test)
 unstarted_cancels_settle_once :: proc(t: ^testing.T) {
+	equal_requests_reuse_their_rows(t)
 	f, ok := fixture_open(t)
 	if !ok {return}
 	defer fixture_close(&f)
@@ -271,4 +306,680 @@ new_job_is_visible_without_reopening :: proc(t: ^testing.T) {
 	expect_next(t, &f.store, "", "", "")
 	add(t, &other, "a")
 	expect_next(t, &f.store, "", "a", "a")
+}
+
+// Fails one allocation of the wrapped allocator, counted from one. Zero fails
+// none, so that a dry run gives the number of positions.
+@(private)
+Failing_Allocator :: struct {
+	backing:        mem.Allocator,
+	calls, fail_at: int,
+}
+
+@(private)
+failing_allocator :: proc(f: ^Failing_Allocator) -> mem.Allocator {
+	return {failing_proc, f}
+}
+
+@(private = "file")
+failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Failing_Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		f.calls += 1
+		if f.calls == f.fail_at {return nil, .Out_Of_Memory}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+a_short_list_is_never_returned :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	empty, read := query_texts(store.db, "SELECT ''")
+	testing.expect(t, read && len(empty) == 1 && empty[0] == "")
+	null, converted := query_texts(store.db, "SELECT NULL")
+	testing.expect(t, !converted && len(null) == 0)
+	none, found := query_texts(store.db, "SELECT task_id FROM specialist_tasks")
+	testing.expect(t, found && len(none) == 0)
+}
+
+@(test)
+a_failed_row_copy_settles_nothing :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	// More than one growth of the list, and a copy for every id.
+	CANCELS :: 64
+	for i in 0 ..< CANCELS {
+		id := fmt.tprintf("job-%02d", i)
+		add(t, store, id)
+		_, status := cancel(store, id)
+		testing.expect_value(t, status, Status.Ok)
+	}
+	saved := context.temp_allocator
+	dry := Failing_Allocator{backing = saved}
+	context.temp_allocator = failing_allocator(&dry)
+	ids, listed := query_texts(store.db, "SELECT task_id FROM specialist_tasks ORDER BY task_id")
+	context.temp_allocator = saved
+	testing.expect(t, listed && len(ids) == CANCELS)
+	testing.expect(t, dry.calls > CANCELS)
+
+	before := outbox_count(t, store)
+	for position in 1 ..= dry.calls {
+		failing := Failing_Allocator{backing = saved, fail_at = position}
+		context.temp_allocator = failing_allocator(&failing)
+		settled, status := settle_cancelled(store, CANCELS)
+		context.temp_allocator = saved
+		testing.expect_value(t, status, Status.Store_Failed)
+		testing.expect_value(t, settled, i64(0))
+	}
+	testing.expect_value(t, outbox_count(t, store), before)
+	settled, status := settle_cancelled(store, CANCELS)
+	testing.expect_value(t, status, Status.Ok)
+	testing.expect_value(t, settled, i64(CANCELS))
+}
+
+@(test)
+a_superseded_service_claims_nothing :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	other, opened := open_store(f.root, .Write, open_directory_fixture)
+	if !testing.expect_value(t, opened, Status.Ok) {return}
+	defer close_store(&other)
+	add(t, store, "a")
+	old, first := acquire_lease(store, "service", "old", 5)
+	testing.expect_value(t, first, Status.Ok)
+	testing.expect_value(t, renew_lease(store, "service", "old", old.generation, 5), Status.Ok)
+	// The old coordinator is paused here. Its lease runs out and another takes it.
+	change(t, &other, "UPDATE specialist_service_leases SET stale_after='2000-01-01T00:00:00Z'")
+	new_lease, second := acquire_lease(&other, "service", "new", 5)
+	testing.expect_value(t, second, Status.Ok)
+
+	before := outbox_count(t, store)
+	for claim in ([2]Lease_Claim{{"service", "old", old.generation}, {"service", "new", old.generation}}) {
+		_, status := start_dispatch(store, "a", claim)
+		testing.expect_value(t, status, Status.Lease_Held)
+	}
+	expect_task(t, store, "a", .Queued, 0, false)
+	testing.expect_value(t, outbox_count(t, store), before)
+	rows, counted := query(store.db, "SELECT count(*) FROM specialist_dispatches", 1)
+	testing.expect(t, counted && rows.integers[0] == 0)
+
+	_, claimed := start_dispatch(&other, "a", Lease_Claim{"service", "new", new_lease.generation})
+	testing.expect_value(t, claimed, Status.Ok)
+	_, again := start_dispatch(&other, "a", Lease_Claim{"service", "new", new_lease.generation})
+	testing.expect_value(t, again, Status.Invalid_Transition)
+	// An explicit execute needs no lease.
+	add(t, store, "b")
+	_, explicit := start_dispatch(store, "b")
+	testing.expect_value(t, explicit, Status.Ok)
+}
+
+@(private = "file", thread_local)
+cancel_reads: int
+
+// The cancel state cannot be read from the given read on.
+@(private = "file")
+unreadable :: proc(store: ^Store, task_id: string) -> (bool, Status) {
+	return false, .Store_Failed
+}
+
+@(private = "file")
+unreadable_after_one :: proc(store: ^Store, task_id: string) -> (bool, Status) {
+	cancel_reads += 1
+	if cancel_reads > 1 {return false, .Store_Failed}
+	return is_cancel_requested(store, task_id)
+}
+
+@(private = "file")
+started_run :: proc(t: ^testing.T, store: ^Store, id: string) -> Run_Result {
+	add(t, store, id)
+	start, status := start_dispatch(store, id)
+	testing.expect_value(t, status, Status.Ok)
+	return {dispatch_id = id, task_id = id, running_version = start.running_version, succeeded = true}
+}
+
+@(test)
+an_unreadable_state_records_no_failure :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	run := started_run(t, store, "a")
+	before := outbox_count(t, store)
+
+	end, status := settle_run(store, run, unreadable)
+	testing.expect_value(t, end, Run_End.Broken)
+	testing.expect_value(t, status, Status.Store_Failed)
+
+	// The finish is refused and the recheck cannot be read.
+	cancel_reads = 0
+	stale := run
+	stale.running_version -= 1
+	end, status = settle_run(store, stale, unreadable_after_one)
+	testing.expect_value(t, end, Run_End.Broken)
+	testing.expect_value(t, status, Status.Store_Failed)
+
+	lost := run
+	lost.store_lost = true
+	end, _ = settle_run(store, lost)
+	testing.expect_value(t, end, Run_End.Broken)
+
+	expect_task(t, store, "a", .Running, run.running_version, true)
+	dispatch_is(t, store, "a", .Running)
+	testing.expect_value(t, outbox_count(t, store), before)
+	// The effect is not claimed a second time.
+	_, again := start_dispatch(store, "a")
+	testing.expect_value(t, again, Status.Invalid_Transition)
+}
+
+@(test)
+a_cancel_wins_over_the_finish :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	run := started_run(t, store, "a")
+	_, cancelled := cancel(store, "a")
+	testing.expect_value(t, cancelled, Status.Ok)
+	end, status := settle_run(store, run)
+	testing.expect_value(t, end, Run_End.Cancelled)
+	testing.expect_value(t, status, Status.Ok)
+	expect_task(t, store, "a", .Cancel_Requested, run.running_version + 1, true)
+	dispatch_is(t, store, "a", .Recovery_Required)
+
+	plain := started_run(t, store, "b")
+	end, status = settle_run(store, plain)
+	testing.expect_value(t, end, Run_End.Completed)
+	failed := started_run(t, store, "c")
+	failed.succeeded = false
+	end, status = settle_run(store, failed)
+	testing.expect_value(t, end, Run_End.Failed)
+	testing.expect_value(t, status, Status.Ok)
+	expect_task(t, store, "c", .Failed, failed.running_version + 1, true)
+}
+
+@(private = "file")
+lock_file :: proc(f: ^Fixture, id: string) -> cstring {
+	path, ok := run_lock_path(f.root, id)
+	assert(ok)
+	return path
+}
+
+@(test)
+a_fifo_run_lock_is_refused :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	run := started_run(t, store, "a")
+	path := lock_file(&f, "a")
+	defer _ = posix.unlink(path)
+	if !testing.expect(t, posix.mkfifo(path, {.IRUSR, .IWUSR}) == .OK) {return}
+
+	// No reader: a blocking open would never return.
+	_, held := hold_run(f.root, "a")
+	testing.expect_value(t, held, Run_Hold.Unusable)
+	recovered, status := recover_orphans(store, f.root)
+	testing.expect_value(t, status, Status.Unsafe_Path)
+	testing.expect_value(t, recovered, i64(0))
+	dispatch_is(t, store, "a", .Running)
+	expect_task(t, store, "a", .Running, run.running_version, true)
+	left: posix.stat_t
+	testing.expect(t, posix.lstat(path, &left) == .OK && posix.S_ISFIFO(left.st_mode))
+}
+
+@(test)
+a_run_lock_proves_a_live_owner :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	started_run(t, store, "a")
+	lock, first := hold_run(f.root, "a")
+	testing.expect_value(t, first, Run_Hold.Held)
+	_, second := hold_run(f.root, "a")
+	testing.expect_value(t, second, Run_Hold.Live)
+	recovered, status := recover_orphans(store, f.root)
+	testing.expect_value(t, status, Status.Ok)
+	testing.expect_value(t, recovered, i64(0))
+	dispatch_is(t, store, "a", .Running)
+
+	// Abandoned: the file stays and nobody holds it.
+	_ = posix.close(lock.fd)
+	recovered, status = recover_orphans(store, f.root)
+	testing.expect_value(t, status, Status.Ok)
+	testing.expect_value(t, recovered, i64(1))
+	dispatch_is(t, store, "a", .Recovery_Required)
+	left: posix.stat_t
+	testing.expect(t, posix.lstat(lock.path, &left) != .OK)
+
+	// A release leaves a leaf that another file replaced.
+	mine, held := hold_run(f.root, "b")
+	testing.expect_value(t, held, Run_Hold.Held)
+	path := lock_file(&f, "b")
+	testing.expect(t, posix.unlink(path) == .OK)
+	other := posix.open(path, {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	testing.expect(t, other >= 0)
+	_ = posix.close(other)
+	release_run(&mine)
+	testing.expect(t, posix.lstat(path, &left) == .OK)
+	testing.expect(t, posix.unlink(path) == .OK)
+}
+
+// Where the seam keeps the file that hold_run locked, under another name.
+@(private = "file", thread_local)
+locked_aside: cstring
+
+// Removes the leaf between the lock and the identity check.
+@(private = "file")
+remove_leaf :: proc(path: cstring) {
+	assert(posix.link(path, locked_aside) == .OK)
+	assert(posix.unlink(path) == .OK)
+}
+
+// The same, and another file takes the name.
+@(private = "file")
+replace_leaf :: proc(path: cstring) {
+	remove_leaf(path)
+	other := posix.open(path, {.WRONLY, .CREAT, .EXCL}, {.IRUSR, .IWUSR})
+	assert(other >= 0)
+	_ = posix.close(other)
+}
+
+@(test)
+a_lock_on_a_lost_leaf_is_unusable :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	run := started_run(t, store, "a")
+	path := lock_file(&f, "a")
+	aside, unjoined := strings.concatenate({f.root, "/aside"}, context.temp_allocator)
+	if !testing.expect(t, unjoined == nil) {return}
+	uncloned: runtime.Allocator_Error
+	locked_aside, uncloned = strings.clone_to_cstring(aside, context.temp_allocator)
+	if !testing.expect(t, uncloned == nil) {return}
+	defer _ = posix.unlink(path)
+	defer _ = posix.unlink(locked_aside)
+	for seam, index in ([2]Lock_Seam{replace_leaf, remove_leaf}) {
+		_ = posix.unlink(path)
+		_ = posix.unlink(locked_aside)
+		_, held := hold_run(f.root, "a", seam)
+		testing.expect_value(t, held, Run_Hold.Unusable)
+		// The descriptor was closed: its lock is free on the file that it named.
+		again := posix.open(locked_aside, {.WRONLY, .CLOEXEC}, {})
+		if testing.expect(t, again >= 0) {
+			testing.expect_value(t, run_flock(i32(again), LOCK_EX | LOCK_NB), i32(0))
+			_ = posix.close(again)
+		}
+		left: posix.stat_t
+		// The replacement stays; a missing leaf was created by no one else.
+		testing.expect_value(t, posix.lstat(path, &left) == .OK, index == 0)
+
+		_ = posix.unlink(path)
+		_ = posix.unlink(locked_aside)
+		recovered, status := recover_orphans(store, f.root, seam)
+		testing.expect_value(t, status, Status.Unsafe_Path)
+		testing.expect_value(t, recovered, i64(0))
+		testing.expect_value(t, posix.lstat(path, &left) == .OK, index == 0)
+		dispatch_is(t, store, "a", .Running)
+		expect_task(t, store, "a", .Running, run.running_version, true)
+	}
+}
+
+@(private = "file")
+count_of :: proc(t: ^testing.T, store: ^Store, statement: cstring, args: ..Value) -> i64 {
+	row, ok := query(store.db, statement, 1, ..args)
+	testing.expect(t, ok && row.found)
+	return row.integers[0]
+}
+
+// "job", computed with Python's hashlib over the length prefixed id.
+@(private = "file")
+JOB_CHILD :: "specialist-0eeb93ed7c752c974389e72f04c823bd30a2963c54b65fa000a925e7712793ee"
+
+// Every allocation of a preview and of a locked start is refused in turn. A
+// refused one shows no start and changes nothing, so no empty child is bound.
+@(test)
+an_incomplete_child_id_claims_nothing :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	store := &f.store
+	add(t, store, "job")
+	before := outbox_count(t, store)
+	saved := context.temp_allocator
+	for locked in ([2]bool{false, true}) {
+		refused := 0
+		for position in 1 ..= 200 {
+			failing := Failing_Allocator{backing = saved, fail_at = position}
+			context.temp_allocator = failing_allocator(&failing)
+			start: Dispatch_Start
+			status: Status
+			if locked {
+				start, status = start_dispatch(store, "job")
+			} else {
+				start, status = dispatch_preview(store, "job")
+			}
+			context.temp_allocator = saved
+			if status == .Ok {
+				// Success only when no refusal fired: none is swallowed.
+				testing.expect(t, failing.calls < position)
+				testing.expect_value(t, start.child_session, JOB_CHILD)
+				break
+			}
+			refused += 1
+			testing.expect_value(t, status, Status.Store_Failed)
+			testing.expect_value(t, start.child_session, "")
+			expect_task(t, store, "job", .Queued, 0, false)
+			testing.expect_value(t, outbox_count(t, store), before)
+			testing.expect_value(t, count_of(t, store, "SELECT count(*) FROM specialist_dispatches"), i64(0))
+		}
+		testing.expect(t, refused > 0)
+	}
+	// One claim, with the exact child.
+	expect_task(t, store, "job", .Running, 2, true)
+	testing.expect_value(t, count_of(t, store, "SELECT count(*) FROM specialist_dispatches WHERE child_session_id=?1", JOB_CHILD), i64(1))
+	_, again := start_dispatch(store, "job")
+	testing.expect_value(t, again, Status.Invalid_Transition)
+}
+
+// Ended jobs, each with its continuation and dispatch. Their ids sort before
+// every live one.
+@(private = "file")
+seed_history :: proc(t: ^testing.T, store: ^Store, rows: i64) {
+	change(t, store, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO specialist_tasks(task_id,principal,request_hash,state,created_at,event_at) SELECT printf('h%06d',i),'cli',x'00','completed','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z' FROM n", rows)
+	change(t, store, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO specialist_continuations(id,task_id,payload) SELECT printf('h%06d',i),printf('h%06d',i),'{\"workflow\":\"w\"}' FROM n", rows)
+	change(t, store, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO specialist_dispatches(dispatch_id,task_id,child_session_id,state,launch_phase) SELECT printf('h%06d',i),printf('h%06d',i),printf('c%06d',i),'completed',0 FROM n", rows)
+}
+
+// Whether the plan of a statement searches the table of that alias through that
+// index. Every row of the plan must be read; a partial plan proves nothing.
+@(private = "file")
+expect_search :: proc(t: ^testing.T, store: ^Store, explain: cstring, alias, index: string, want: bool, loc := #caller_location) {
+	stmt, ok := prepare(store.db, explain, {})
+	if !testing.expect(t, ok, loc = loc) {return}
+	prefix, prefixed := strings.concatenate({"SEARCH ", alias, " USING "}, context.temp_allocator)
+	named, naming := strings.concatenate({"INDEX ", index, " ("}, context.temp_allocator)
+	complete := prefixed == nil && naming == nil
+	found, rows := false, 0
+	rc := sqlite3_step(stmt)
+	for rc == SQLITE_ROW {
+		detail, copied := column_copy(stmt, 3)
+		if !copied {
+			complete = false
+			break
+		}
+		rows += 1
+		if strings.has_prefix(detail, prefix) && strings.contains(detail, named) {found = true}
+		rc = sqlite3_step(stmt)
+	}
+	complete = complete && rc == SQLITE_DONE
+	complete = finalize(stmt) == SQLITE_OK && complete
+	testing.expect(t, complete && rows > 0, "the plan was not read whole", loc = loc)
+	testing.expectf(t, found == want, "%s through %s: %v", alias, index, found, loc = loc)
+}
+
+// With the same live jobs, twice the history costs an empty look, a late match,
+// its first payload and a settlement the same steps.
+@(test)
+job_looks_visit_no_ended_history :: proc(t: ^testing.T) {
+	steps: [2][4]int
+	unindexed: [2]int
+	for rows, round in ([]i64{200, 400}) {
+		f, ok := fixture_open(t)
+		if !ok {return}
+		defer fixture_close(&f)
+		store := &f.store
+		change(t, store, "PRAGMA automatic_index=OFF")
+		seed_history(t, store, rows)
+
+		vm_steps = 0
+		_, found, looked := next_dispatchable(store, "")
+		steps[round][0] = vm_steps
+		testing.expect(t, looked == .Ok && !found)
+
+		add(t, store, "z-late")
+		vm_steps = 0
+		expect_next(t, store, "", "z-late", "z-late")
+		steps[round][1] = vm_steps
+
+		vm_steps = 0
+		start, previewed := dispatch_preview(store, "z-late")
+		steps[round][2] = vm_steps
+		testing.expect_value(t, previewed, Status.Ok)
+		testing.expect_value(t, start.payload, `{"workflow":"flow"}`)
+
+		// The negative control: without its index the first payload is found by
+		// walking the history.
+		change(t, store, "DROP INDEX specialist_continuations_task")
+		vm_steps = 0
+		_, previewed = dispatch_preview(store, "z-late")
+		unindexed[round] = vm_steps
+		testing.expect_value(t, previewed, Status.Ok)
+		change(t, store, "CREATE INDEX specialist_continuations_task ON specialist_continuations(task_id,id)")
+
+		_, cancelled := cancel(store, "z-late")
+		testing.expect_value(t, cancelled, Status.Ok)
+		vm_steps = 0
+		settled, status := settle_cancelled(store, 10)
+		steps[round][3] = vm_steps
+		testing.expect(t, status == .Ok && settled == 1)
+
+		// Every child lookup of the listings and the first payload is a search of
+		// its index. Without the dispatch index neither listing finds one by task.
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "t", "specialist_tasks_state", true)
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "d", "specialist_dispatches_task", true)
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "c", "specialist_continuations_task", true)
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + SETTLE_CANDIDATES, "t", "specialist_tasks_state", true)
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + SETTLE_CANDIDATES, "d", "specialist_dispatches_task", true)
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + FIRST_PAYLOAD, "specialist_continuations", "specialist_continuations_task", true)
+		change(t, store, "DROP INDEX specialist_dispatches_task")
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + NEXT_JOB, "d", "specialist_dispatches_task", false)
+		expect_search(t, store, "EXPLAIN QUERY PLAN " + SETTLE_CANDIDATES, "d", "specialist_dispatches_task", false)
+		change(t, store, "CREATE INDEX specialist_dispatches_task ON specialist_dispatches(task_id,state)")
+
+		// Without the index the two listings do not run at all.
+		change(t, store, "DROP INDEX specialist_tasks_state")
+		_, _, unlooked := next_dispatchable(store, "")
+		testing.expect_value(t, unlooked, Status.Store_Failed)
+		_, unsettled := settle_cancelled(store, 10)
+		testing.expect_value(t, unsettled, Status.Store_Failed)
+	}
+	for count in steps[0] {testing.expect(t, count > 0)}
+	testing.expect_value(t, steps[1], steps[0])
+	testing.expectf(t, unindexed[1] > unindexed[0] + 100, "%v", unindexed)
+}
+
+@(private = "file")
+OWNED_OBJECTS :: "SELECT count(*) FROM sqlite_master WHERE name IN ('specialist_provider_cursors','specialist_service_leases','specialist_intake_metadata','specialist_matrix_sends','specialist_outbox_recipient','specialist_outbox_matrix_room','specialist_outbox_matrix_task','specialist_tasks_state','specialist_continuations_task','specialist_dispatches_task')"
+
+@(private = "file")
+NEW_INDEXES :: "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('specialist_tasks_state','specialist_continuations_task','specialist_dispatches_task')"
+
+// lifetime: the test sets these, owns what they name and clears them before its
+// fixture closes.
+@(private = "file", thread_local)
+rival_root: string
+@(private = "file", thread_local)
+rival_db: rawptr
+@(private = "file", thread_local)
+rival_statement: cstring
+// What the rival did and, for an upgrade, what another connection then saw.
+@(private = "file", thread_local)
+rival_runs: int
+@(private = "file", thread_local)
+rival_done: bool
+@(private = "file", thread_local)
+rival_objects: i64
+
+// Another writer upgrades between the look and the writer of the first. The hook
+// is cleared first, so the rival's own open does not run it.
+@(private = "file")
+upgrade_first :: proc() {
+	before_upgrade = nil
+	rival_runs += 1
+	other, status := open_store(rival_root, .Write, open_directory_fixture)
+	if status != .Ok {return}
+	close_store(&other)
+	rival_done = true
+	seen, read := open_store(rival_root, .Read, open_directory_fixture)
+	if read != .Ok {return}
+	if row, ok := query(seen.db, OWNED_OBJECTS, 1); ok && row.found {rival_objects = row.integers[0]}
+	close_store(&seen)
+}
+
+// Another writer commits one statement between the look and the writer.
+@(private = "file")
+change_first :: proc() {
+	before_upgrade = nil
+	rival_runs += 1
+	_, rival_done = execute(rival_db, rival_statement)
+}
+
+// An older store, core only or with the seven earlier extensions, gains every
+// index or nothing. A current one is not written.
+@(test)
+the_job_indexes_are_added_whole_or_not_at_all :: proc(t: ^testing.T) {
+	f, ok := fixture_open(t)
+	if !ok {return}
+	defer fixture_close(&f)
+	add(t, &f.store, "kept")
+
+	indexes := []cstring{"DROP INDEX specialist_tasks_state", "DROP INDEX specialist_continuations_task", "DROP INDEX specialist_dispatches_task"}
+	earlier := []cstring{
+		"DROP TRIGGER specialist_outbox_recipient", "DROP INDEX specialist_outbox_matrix_room",
+		"DROP INDEX specialist_outbox_matrix_task", "DROP TABLE specialist_intake_metadata",
+		"DROP TABLE specialist_matrix_sends", "DROP TABLE specialist_provider_cursors",
+		"DROP TABLE specialist_service_leases",
+	}
+	for core in ([2]bool{false, true}) {
+		for statement in indexes {change(t, &f.store, statement)}
+		if core {
+			for statement in earlier {change(t, &f.store, statement)}
+		}
+		left := i64(0 if core else 7)
+		testing.expect_value(t, count_of(t, &f.store, OWNED_OBJECTS), left)
+		close_store(&f.store)
+
+		reader, read := open_store(f.root, .Read, open_directory_fixture)
+		if !testing.expect_value(t, read, Status.Ok) {return}
+		_, previewed := dispatch_preview(&reader, "kept")
+		testing.expect_value(t, previewed, Status.Ok)
+		testing.expect_value(t, count_of(t, &reader, OWNED_OBJECTS), left)
+		close_store(&reader)
+
+		// A failure after the first new object rolls it back.
+		fail_upgrade_after = 1
+		_, failed := open_store(f.root, .Write, open_directory_fixture)
+		fail_upgrade_after = 0
+		testing.expect_value(t, failed, Status.Store_Failed)
+		reader, read = open_store(f.root, .Read, open_directory_fixture)
+		if !testing.expect_value(t, read, Status.Ok) {return}
+		testing.expect_value(t, count_of(t, &reader, OWNED_OBJECTS), left)
+		close_store(&reader)
+
+		writer, written := open_store(f.root, .Write, open_directory_fixture)
+		if !testing.expect_value(t, written, Status.Ok) {return}
+		f.store = writer
+		testing.expect_value(t, count_of(t, &f.store, OWNED_OBJECTS), i64(10))
+		expect_task(t, &f.store, "kept", .Queued, 0, false)
+	}
+
+	// An unrelated object stays, and a current store is opened while another
+	// connection holds the writer.
+	change(t, &f.store, "CREATE TABLE unrelated (x INTEGER)")
+	testing.expect(t, begin(f.store.db))
+	current, opened := open_store(f.root, .Write, open_directory_fixture)
+	testing.expect_value(t, opened, Status.Ok)
+	close_store(&current)
+	testing.expect_value(t, finish(f.store.db, .Ok), Status.Ok)
+
+	// Another object under an owned name refuses the store and nothing is added.
+	change(t, &f.store, "DROP INDEX specialist_dispatches_task")
+	Collision :: struct {
+		make, remove: cstring,
+	}
+	for collision in ([2]Collision{
+		{"CREATE INDEX specialist_tasks_state ON specialist_tasks(state)", "DROP INDEX specialist_tasks_state"},
+		{"CREATE TABLE specialist_tasks_state (x INTEGER)", "DROP TABLE specialist_tasks_state"},
+	}) {
+		change(t, &f.store, "DROP INDEX IF EXISTS specialist_tasks_state")
+		change(t, &f.store, collision.make)
+		_, refused := open_store(f.root, .Write, open_directory_fixture)
+		testing.expect_value(t, refused, Status.Foreign_Store)
+		testing.expect_value(t, count_of(t, &f.store, OWNED_OBJECTS), i64(9))
+		change(t, &f.store, collision.remove)
+	}
+
+	// A trigger may share the name of a genuine index. The store is refused
+	// whether it is current or old, in any letter case, and also when the trigger
+	// is committed after the look that found nothing wrong.
+	current, opened = open_store(f.root, .Write, open_directory_fixture)
+	testing.expect_value(t, opened, Status.Ok)
+	close_store(&current)
+	testing.expect_value(t, count_of(t, &f.store, OWNED_OBJECTS), i64(10))
+	change(t, &f.store, "INSERT INTO specialist_provider_cursors VALUES('kept','7')")
+	change(t, &f.store, "INSERT INTO unrelated VALUES(7)")
+	Shadow :: struct {
+		make, remove: cstring,
+		name:         string,
+		old, late:    bool, // seven extensions; committed after the look
+	}
+	ROOM :: "CREATE TRIGGER specialist_outbox_matrix_room AFTER INSERT ON specialist_outbox BEGIN SELECT 1; END"
+	for shadow in ([4]Shadow{
+		{"CREATE TRIGGER specialist_tasks_state AFTER INSERT ON specialist_tasks BEGIN SELECT 1; END", "DROP TRIGGER specialist_tasks_state", "specialist_tasks_state", false, false},
+		{ROOM, "DROP TRIGGER specialist_outbox_matrix_room", "specialist_outbox_matrix_room", true, false},
+		{"CREATE TRIGGER SPECIALIST_OUTBOX_MATRIX_ROOM AFTER INSERT ON specialist_outbox BEGIN SELECT 1; END", "DROP TRIGGER specialist_outbox_matrix_room", "specialist_outbox_matrix_room", true, false},
+		{ROOM, "DROP TRIGGER specialist_outbox_matrix_room", "specialist_outbox_matrix_room", true, true},
+	}) {
+		if shadow.old {for statement in indexes {change(t, &f.store, statement)}}
+		rival_runs, rival_done = 0, false
+		if shadow.late {
+			rival_db, rival_statement, before_upgrade = f.store.db, shadow.make, change_first
+		} else {
+			change(t, &f.store, shadow.make)
+		}
+		refused_store, refused := open_store(f.root, .Write, open_directory_fixture)
+		before_upgrade, rival_db = nil, nil
+		testing.expect_value(t, refused, Status.Foreign_Store)
+		testing.expect(t, refused_store.db == nil)
+		close_store(&refused_store)
+		if shadow.late {testing.expect(t, rival_runs == 1 && rival_done, "the rival did not commit")}
+		for kind in ([2]string{"index", "trigger"}) {
+			testing.expect_value(t, count_of(t, &f.store, "SELECT count(*) FROM sqlite_master WHERE type=?1 AND name=?2 COLLATE NOCASE", kind, shadow.name), i64(1))
+		}
+		testing.expect_value(t, count_of(t, &f.store, NEW_INDEXES), i64(0 if shadow.old else 3))
+		expect_task(t, &f.store, "kept", .Queued, 0, false)
+		testing.expect_value(t, count_of(t, &f.store, "SELECT count(*) FROM specialist_provider_cursors WHERE provider='kept' AND cursor='7'"), i64(1))
+		testing.expect_value(t, count_of(t, &f.store, "SELECT count(*) FROM unrelated WHERE x=7"), i64(1))
+
+		change(t, &f.store, shadow.remove)
+		retried, again := open_store(f.root, .Write, open_directory_fixture)
+		testing.expect_value(t, again, Status.Ok)
+		close_store(&retried)
+		testing.expect_value(t, count_of(t, &f.store, OWNED_OBJECTS), i64(10))
+	}
+
+	// A rival upgrade between the look and the writer is accepted, and it has
+	// committed before the first writer goes on.
+	for statement in indexes {change(t, &f.store, statement)}
+	rival_root, rival_runs, rival_done, rival_objects = f.root, 0, false, 0
+	before_upgrade = upgrade_first
+	second, after := open_store(f.root, .Write, open_directory_fixture)
+	before_upgrade, rival_root = nil, ""
+	testing.expect_value(t, after, Status.Ok)
+	testing.expect_value(t, rival_runs, 1)
+	testing.expect(t, rival_done, "the rival did not upgrade")
+	testing.expect_value(t, rival_objects, i64(10))
+	close_store(&second)
+	testing.expect_value(t, count_of(t, &f.store, OWNED_OBJECTS), i64(10))
+	testing.expect_value(t, count_of(t, &f.store, "SELECT count(*) FROM sqlite_master WHERE name='unrelated'"), i64(1))
 }

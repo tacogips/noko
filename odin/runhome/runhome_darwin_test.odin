@@ -4,6 +4,7 @@ package runhome
 
 import approot "../approot"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -70,6 +71,92 @@ write_file :: proc(t: ^testing.T, path: string, mode: u16) {
 	posix.close(fd)
 }
 
+// A heap that knows the size of what it gave out. A release or a growth that
+// states another size is counted, and request number fail_at is refused.
+@(private = "file")
+Sized :: struct {
+	ptr:             [16]rawptr,
+	size:            [16]int,
+	asked, fail_at:  int,
+	live, wrong:     int,
+	backing:         mem.Allocator,
+}
+
+@(private = "file")
+sized :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	s := (^Sized)(data)
+	at := -1
+	for p, i in s.ptr {
+		if old_memory != nil && p == old_memory {at = i}
+	}
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		s.asked += 1
+		if s.asked == s.fail_at {return nil, .Out_Of_Memory}
+		if old_memory != nil && (at < 0 || s.size[at] != old_size) {s.wrong += 1}
+	case .Free:
+		if old_memory == nil {break}
+		if at < 0 || s.size[at] != old_size {s.wrong += 1}
+		if at >= 0 {
+			s.ptr[at] = nil
+			s.live -= 1
+		}
+	}
+	out, err := s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if err != nil || mode == .Free || len(out) == 0 {return out, err}
+	if at < 0 {
+		for p, i in s.ptr {
+			if p == nil {
+				at = i
+				s.live += 1
+				break
+			}
+		}
+	}
+	if at < 0 {
+		s.wrong += 1
+		return out, err
+	}
+	s.ptr[at], s.size[at] = raw_data(out), size
+	return out, err
+}
+
+// numbers gives storage of exactly its length, whatever was grown on the way,
+// and keeps nothing when any request is refused.
+@(private = "file")
+exact_lists :: proc(t: ^testing.T) {
+	for count in ([?]int{0, 1, 3, 33}) {
+		home := fixture(t, "exact")
+		defer erase(home)
+		for i in 0 ..< count {
+			n, failure := reserve(home)
+			if !testing.expect(t, failure.reason == .None && n == u64(i + 1)) {return}
+		}
+		for fail_at := 1; fail_at <= 32; fail_at += 1 {
+			s := Sized{fail_at = fail_at, backing = context.allocator}
+			a := mem.Allocator{sized, &s}
+			list, failure := numbers(home, a)
+			if s.asked >= fail_at {
+				testing.expectf(t, failure.reason == .IO && list == nil, "%d names, request %d: %v", count, fail_at, failure.reason)
+				testing.expectf(t, s.live == 0 && s.wrong == 0, "%d names, request %d: live %d wrong %d", count, fail_at, s.live, s.wrong)
+				continue
+			}
+			testing.expect_value(t, failure.reason, Reason.None)
+			testing.expect_value(t, len(list), count)
+			for v, i in list {testing.expect_value(t, v, u64(count - i))}
+			testing.expectf(t, s.live == min(count, 1), "%d names: %d blocks held", count, s.live)
+			delete(list, a)
+			testing.expectf(t, s.live == 0 && s.wrong == 0, "%d names: live %d wrong %d", count, s.live, s.wrong)
+			// The growths and the copy were each refused above.
+			testing.expectf(t, count == 0 || fail_at > 2, "%d names: only %d requests", count, s.asked)
+			break
+		}
+	}
+}
+
 @(test)
 reservation_takes_unused_numbers :: proc(t: ^testing.T) {
 	home := fixture(t, "reserve")
@@ -122,6 +209,7 @@ empty_and_absent_stores_read_as_nothing :: proc(t: ^testing.T) {
 	list, failure := numbers(home, context.temp_allocator)
 	testing.expect_value(t, failure.reason, Reason.None)
 	testing.expect_value(t, len(list), 0)
+	exact_lists(t)
 	facts, fail := inspect(home, 1)
 	testing.expect_value(t, fail.reason, Reason.None)
 	testing.expect(t, !facts.present)

@@ -3,7 +3,7 @@ package connector_gmailcli
 
 // The one line on stderr that helps after a failure. It names the account and
 // the command, and never a token or anything the provider sent. A path is
-// written as a JSON string so control bytes cannot reach the terminal.
+// written with write_quoted, so that no control of it reaches the terminal.
 
 import "core:strings"
 import gmail "../gmail"
@@ -44,12 +44,22 @@ explain :: proc(b: ^strings.Builder, st: gmail.Status, signin: google.Status, re
 		strings.write_string(&text, "This search was collected before. Use resume or digest, or change --q, for example with after:2026/12/01.")
 	case reason == .Not_Collected:
 		strings.write_string(&text, "This search was not collected yet. Use collect.")
+	case reason == .Answer_Lost && req.save != "":
+		write_quoted(&text, req.save)
+		strings.write_string(&text, " was written, but the answer could not be put together.")
+	case reason == .Answer_Lost && collecting:
+		strings.write_string(&text, "The collection finished and is kept, but its report was lost. Use digest.")
+	case reason == .Answer_Lost:
+		strings.write_string(&text, "The answer could not be put together. Nothing was changed.")
 	case reason == .File_Exists:
-		gmail.write_json_string(&text, req.save)
+		write_quoted(&text, req.save)
 		strings.write_string(&text, " exists already. Nothing was changed.")
 	case reason == .File_Failed:
-		gmail.write_json_string(&text, req.save)
+		write_quoted(&text, req.save)
 		strings.write_string(&text, " could not be written.")
+	case reason == .File_Unsynced:
+		write_quoted(&text, req.save)
+		strings.write_string(&text, " was written, but its folder could not be synced to disk.")
 	case st == .Auth && http == 401:
 		strings.write_string(&text, "Gmail refused the sign-in of ")
 		quoted(&text, req.account)

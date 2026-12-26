@@ -113,6 +113,8 @@ unified_directory :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> string
 
 @(test)
 config_unified_administration_uses_the_same_counter :: proc(t: ^testing.T) {
+	home := test_model_home_open(t)
+	defer test_model_home_close(t, home)
 	store: Unified_Store
 	unified_open(t, &store)
 	added_buf, storage_buf: [posix.PATH_MAX + 1]u8
@@ -124,9 +126,16 @@ config_unified_administration_uses_the_same_counter :: proc(t: ^testing.T) {
 	}
 
 	body, _ := unified_run(t, &store, "updateAssistantConfiguration",
-		`mutation { updateAssistantConfiguration(input: {expectedRevision: 1, expectedProfile: "default", vendor: "openai", model: "gpt-6.3-astra"}) { revision assistant { vendor model } } }`,
+		`mutation { updateAssistantConfiguration(input: {expectedRevision: 1, expectedProfile: "default", vendor: "openai", model: "fake-codex-default"}) { revision assistant { vendor model } } }`,
 		{kind = .Assistant})
-	testing.expect_value(t, body, `{"data":{"updateAssistantConfiguration":{"revision":2,"assistant":{"vendor":"openai","model":"gpt-6.3-astra"}}}}`)
+	testing.expect(t, strings.contains(body, "INVALID_CONFIGURATION"))
+	body, _ = unified_run(t, &store, "configuration", `{ configuration { revision } }`)
+	testing.expect_value(t, body, `{"data":{"configuration":{"revision":1}}}`)
+	test_model_seed(t, home.path, .Codex, "fake-codex-default")
+	body, _ = unified_run(t, &store, "updateAssistantConfiguration",
+		`mutation { updateAssistantConfiguration(input: {expectedRevision: 1, expectedProfile: "default", vendor: "openai", model: "fake-codex-default"}) { revision assistant { vendor model } } }`,
+		{kind = .Assistant})
+	testing.expect_value(t, body, `{"data":{"updateAssistantConfiguration":{"revision":2,"assistant":{"vendor":"openai","model":"fake-codex-default"}}}}`)
 
 	document := strings.concatenate({`mutation { addWorkflowDirectoryConfiguration(input: {expectedRevision: 2, expectedProfile: "default", path: "`, added, `"}) { revision } }`}, context.temp_allocator)
 	body, _ = unified_run(t, &store, "addWorkflowDirectoryConfiguration", document, {kind = .Add_Directory, directory = added})
@@ -148,7 +157,9 @@ config_unified_administration_uses_the_same_counter :: proc(t: ^testing.T) {
 		bound, `{"i":{"expectedRevision":5,"expectedProfile":"default","identity":"i1","source":{"id":"src","kind":"cron","schedule":"0 * * * *","enabled":true},"binding":{"id":"b","sourceId":"src","workflowName":"w","enabled":true,"inputMapping":{"mode":"event-input","mirrorToHumanInput":true}}}}`)
 	testing.expect_value(t, body, `{"data":{"registerEventSourceConfiguration":{"revision":6}}}`)
 
-	_, outcome := unified_run(t, &store, "createProfileConfiguration", `mutation { createProfileConfiguration(input: {expectedRevision: 6, expectedProfile: "default", name: "other"}) { revision } }`)
+	outcome: gql.Outcome
+	body, outcome = unified_run(t, &store, "createProfileConfiguration", `mutation { createProfileConfiguration(input: {expectedRevision: 6, expectedProfile: "default", name: "other"}) { revision } }`)
+	testing.expect_value(t, body, `{"data":{"createProfileConfiguration":{"revision":7}}}`)
 	testing.expect_value(t, outcome, gql.Outcome.Data)
 	body, _ = unified_run(t, &store, "removeProfileConfiguration", `mutation { removeProfileConfiguration(input: {expectedRevision: 7, expectedProfile: "default", name: "other"}) { revision profiles } }`)
 	testing.expect_value(t, body, `{"data":{"removeProfileConfiguration":{"revision":8,"profiles":["default"]}}}`)

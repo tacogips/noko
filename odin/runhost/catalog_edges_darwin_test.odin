@@ -13,7 +13,6 @@ import "core:mem"
 import "core:strconv"
 import "core:sys/posix"
 import "core:testing"
-import ph "../planhost"
 
 @(private="file")
 EDGE_LITERAL :: `{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"go"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
@@ -116,7 +115,7 @@ edge_platform :: proc(bp: ^Bar_Ctx) -> Platform {
 // Builds an adapter whose digests come from real admission of the source. The
 // source is copied so a scribbling adapter cannot touch the constant.
 @(private="file")
-edge_fake :: proc(t: ^testing.T, source: string, id: string, seq: i64, in_: ph.Inputs) -> (f: Edge_Cat, ok: bool) {
+edge_fake :: proc(t: ^testing.T, source: string, id: string, seq: i64, in_: Inputs) -> (f: Edge_Cat, ok: bool) {
 	src := transmute([]u8)source
 	ad, code := admit_source_inputs(src, in_, false, context.allocator)
 	if !testing.expect_value(t, code, "") {return}
@@ -221,9 +220,9 @@ edge_replace :: proc(t: ^testing.T, d: Edge_Host_Dir, name: string, data: []u8) 
 
 @(test)
 catalog_edges_wrong_grants_refuse_before_any_staging :: proc(t: ^testing.T) {
-	set: ph.Input_Set
-	testing.expect_value(t, ph.input_add_binding(&set, "p", "v"), ph.Input_Error.None)
-	testing.expect_value(t, ph.input_add_dependency(&set, "db"), ph.Input_Error.None)
+	set: Input_Set
+	testing.expect_value(t, input_add_binding(&set, "p", "v"), Input_Error.None)
+	testing.expect_value(t, input_add_dependency(&set, "db"), Input_Error.None)
 	good_args := [?]string{"--param", "p=v", "--allow-dependency", "db"}
 	wrong := [?][]string{
 		{},
@@ -236,7 +235,7 @@ catalog_edges_wrong_grants_refuse_before_any_staging :: proc(t: ^testing.T) {
 	}
 	tmpl: [posix.PATH_MAX + 1]u8
 	root := fixture_store(t, &tmpl, EDGE_STORE_SUFFIX)
-	f, ok := edge_fake(t, EDGE_PARAMETERIZED, "w", EDGE_SEQUENCE_W, ph.input_view(&set))
+	f, ok := edge_fake(t, EDGE_PARAMETERIZED, "w", EDGE_SEQUENCE_W, input_view(&set))
 	if !ok {return}
 	for grant, i in wrong {
 		bp: Bar_Ctx
@@ -291,12 +290,12 @@ catalog_edges_wrong_grants_refuse_before_any_staging :: proc(t: ^testing.T) {
 
 @(test)
 catalog_edges_resume_grants_must_match_exactly_without_catalog :: proc(t: ^testing.T) {
-	set: ph.Input_Set
-	testing.expect_value(t, ph.input_add_binding(&set, "p", "v"), ph.Input_Error.None)
-	testing.expect_value(t, ph.input_add_dependency(&set, "db"), ph.Input_Error.None)
+	set: Input_Set
+	testing.expect_value(t, input_add_binding(&set, "p", "v"), Input_Error.None)
+	testing.expect_value(t, input_add_dependency(&set, "db"), Input_Error.None)
 	tmpl: [posix.PATH_MAX + 1]u8
 	root := fixture_store(t, &tmpl, EDGE_STORE_SUFFIX)
-	f, ok := edge_fake(t, EDGE_PARAMETERIZED, "w", EDGE_SEQUENCE_W, ph.input_view(&set))
+	f, ok := edge_fake(t, EDGE_PARAMETERIZED, "w", EDGE_SEQUENCE_W, input_view(&set))
 	if !ok {return}
 	bp: Bar_Ctx
 	started, code := edge_start(t, &bp, root, "2100", EDGE_TOKEN_W, &f, {"--param", "p=v", "--allow-dependency", "db"}, context.allocator)

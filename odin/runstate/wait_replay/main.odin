@@ -12,7 +12,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import q "../../../vendor/raven/quint-odin"
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 PLAN :: `{"format":"noko-local-v1","id":"wait","entryStepId":"start",
@@ -31,7 +31,7 @@ Snapshot :: struct {
 }
 Expected :: struct {cur, prev: Snapshot, status: string}
 State :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	current, scratch: ^rs.Workspace,
 	prev, cur: Snapshot,
 	status: string,
@@ -106,7 +106,7 @@ apply_init :: proc(s: ^State, a: Action) -> bool {
 	if a.op != "init" || a.cancel || a.rev != 0 || a.attempt != 0 || (count > 0 && steps == 0) {return false}
 	count += 1
 	steps = 0
-	plan, code := fr.plan_compile_durable(transmute([]u8)string(PLAN), context.allocator)
+	plan, code := fc.plan_compile_durable(transmute([]u8)string(PLAN), context.allocator)
 	if code != .None {return false}
 	s.plan = plan
 	s.current, s.scratch = new(rs.Workspace), new(rs.Workspace)
@@ -244,7 +244,7 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 action_name :: proc(a: Action) -> string {return a.op}
 
 cleanup :: proc(s: ^State) {
-	if s.plan != nil {fr.plan_release(&s.plan)}
+	if s.plan != nil {fc.plan_release(&s.plan)}
 	if s.current != nil {free(s.current)}
 	if s.scratch != nil {free(s.scratch)}
 }

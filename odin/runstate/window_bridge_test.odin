@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Tests of the window transition bridge. The plan is the ordinary three step
 // plan. Its source row is rewritten to a tagged window source with zero legacy
@@ -26,16 +26,16 @@ WB_PASS :: `{"format":"noko-local-v1","id":"test","entryStepId":"start",
 
 @(private = "file")
 Fixture :: struct {
-	plan:  ^fr.Plan,
-	set:   fr.Window_Set,
-	spans: [fr.WINDOW_MAX_ITEMS]fr.Span,
-	pool:  [fr.WINDOW_MAX_ITEMS * 4]u8,
+	plan:  ^fc.Plan,
+	set:   fc.Window_Set,
+	spans: [fc.WINDOW_MAX_ITEMS]fc.Span,
+	pool:  [fc.WINDOW_MAX_ITEMS * 4]u8,
 	env:   Window_Env,
 }
 
 @(private = "file")
 wb_fixture :: proc(json: string, n, c: u32) -> ^Fixture {
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if code != .None || plan == nil {return nil}
 	fx := new(Fixture)
 	fx.plan = plan
@@ -53,9 +53,9 @@ wb_fixture :: proc(json: string, n, c: u32) -> ^Fixture {
 	fx.set.rows[plan.entry] = {present = true, worker = st.a, join = st.b, first = 0, n = n, c = c}
 	fx.set.items = fx.spans[:n]
 	fx.set.pool = fx.pool[:]
-	view, ok := fr.window_view_make(plan, &fx.set)
+	view, ok := fc.window_view_make(plan, &fx.set)
 	if !ok {
-		fr.plan_release(&fx.plan)
+		fc.plan_release(&fx.plan)
 		free(fx)
 		return nil
 	}
@@ -66,7 +66,7 @@ wb_fixture :: proc(json: string, n, c: u32) -> ^Fixture {
 @(private = "file")
 wb_free_fixture :: proc(fx: ^Fixture) {
 	if fx == nil {return}
-	fr.plan_release(&fx.plan)
+	fc.plan_release(&fx.plan)
 	free(fx)
 }
 
@@ -159,8 +159,8 @@ wb_fill :: proc(kind: Kind, k: u32, out: []u8) -> int {
 			return 1
 		}
 		fill := u8('x') if kind == .Big else u8(1)
-		for j in 0 ..< fr.MAX_TEXT_BYTES {out[j] = fill}
-		return fr.MAX_TEXT_BYTES
+		for j in 0 ..< fc.MAX_TEXT_BYTES {out[j] = fill}
+		return fc.MAX_TEXT_BYTES
 	}
 	return 0
 }
@@ -178,7 +178,7 @@ wb_payload :: proc(g: ^Rig, kind: Kind, k: u32) -> []u8 {
 wb_oracle :: proc(kind: Kind, n: u32) -> [dynamic]u8 {
 	out: [dynamic]u8
 	append(&out, '[')
-	buf: [fr.MAX_TEXT_BYTES]u8
+	buf: [fc.MAX_TEXT_BYTES]u8
 	hex := "0123456789abcdef"
 	for k in 0 ..< n {
 		if k > 0 {append(&out, ',')}
@@ -327,7 +327,7 @@ wb_continue :: proc(rp: ^Replayer, g: ^Rig, head: ^Workspace, cache: ^Window_Cac
 @(private = "file")
 wb_same :: proc(a: ^Workspace, ac: ^Window_Cache, b: ^Workspace, bc: ^Window_Cache) -> bool {
 	if a^ != b^ || ac.cursor != bc.cursor || ac.refs != bc.refs || ac.opened != bc.opened || ac.source_step != bc.source_step {return false}
-	for i in 0 ..< u32(fr.WINDOW_MAX_ITEMS) {
+	for i in 0 ..< u32(fc.WINDOW_MAX_ITEMS) {
 		if string(window_cache_item(ac, i)) != string(window_cache_item(bc, i)) {return false}
 	}
 	return true
@@ -362,7 +362,7 @@ window_bridge_runs_zero_nine_and_over_eight_with_capacity_two :: proc(t: ^testin
 					testing.expect_value(t, term.sink, result_ref(oracle[:]))
 					testing.expect(t, window_cache_verify(g.cur, g.cc), "cache matches the receipts")
 					// One dispatch per index and per source and join.
-					seen: [fr.WINDOW_MAX_ITEMS]u8
+					seen: [fc.WINDOW_MAX_ITEMS]u8
 					starts := 0
 					worker := g.fx.set.rows[g.fx.plan.entry].worker
 					for r in g.records[:g.count] {
@@ -701,7 +701,7 @@ window_bridge_exact_sink_ceiling_and_budget :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	term, has := terminal_view(g.cur)
 	testing.expect(t, has && term.cause == .Succeeded)
-	testing.expect_value(t, term.sink.size, u32(fr.MAX_JOINED_BYTES))
+	testing.expect_value(t, term.sink.size, u32(fc.MAX_JOINED_BYTES))
 	testing.expect_value(t, g.cc.cursor.window.bytes, u32(0)) // the closed wave is cleared
 	oracle := wb_oracle(.Control, 8)
 	testing.expect(t, string(input_view(g.cur)) == string(oracle[:]), "exact ceiling sink")
@@ -719,7 +719,7 @@ window_bridge_exact_sink_ceiling_and_budget :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	term, has = terminal_view(g.cur)
 	testing.expect(t, has && term.cause == .Failed && term.sink == (Ref{}), "limit fails the wave")
-	testing.expect_value(t, g.cc.cursor.window.stop, fr.Window_Stop.Limit)
+	testing.expect_value(t, g.cc.cursor.window.stop, fc.Window_Stop.Limit)
 	testing.expect_value(t, g.cc.cursor.window.done, u32(8))
 	testing.expect_value(t, g.cur.scheduler.used, u32(10))
 	testing.expect_value(t, term.decisive.ticket.item, u32(8))
@@ -729,7 +729,7 @@ window_bridge_exact_sink_ceiling_and_budget :: proc(t: ^testing.T) {
 	decisive := g.cur.receipts[term.decisive.ticket.serial - 1]
 	testing.expect(t, decisive.disposition == .Failure && decisive.failure == .Failed, "decisive failure")
 	testing.expect(t, decisive.output.size != 0 && decisive.output.hash != ([32]u8{}), "overflow keeps the evidence ref")
-	testing.expect(t, g.cc.cursor.window.done == 8 && !fr.window_committed(&g.cc.cursor.window, term.decisive.ticket.item), "dropped index is never committed")
+	testing.expect(t, g.cc.cursor.window.done == 8 && !fc.window_committed(&g.cc.cursor.window, term.decisive.ticket.item), "dropped index is never committed")
 	_, cache, lok := wb_replay(rp, g, g.count)
 	testing.expect(t, lok && cache != nil && cache.cursor == g.cc.cursor, "limit replays")
 	wb_rig_free(g)

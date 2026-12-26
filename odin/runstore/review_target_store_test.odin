@@ -6,7 +6,7 @@ import "base:builtin"
 import "base:runtime"
 import "core:sys/posix"
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 import rs "../runstate"
 
@@ -36,7 +36,7 @@ Store :: struct {
 	root: posix.FD,
 	owner: Owner,
 	token: u64,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	header: rs.Review_Header,
 	head, spare: ^rs.Review_Workspace,
 	stamp: Stamp,
@@ -98,7 +98,7 @@ store_free :: proc(s: ^Store) {
 	delete(s.blobs)
 	free(s.head)
 	free(s.spare)
-	if s.plan != nil {fr.plan_release(&s.plan)}
+	if s.plan != nil {fc.plan_release(&s.plan)}
 	free(s)
 }
 
@@ -112,7 +112,7 @@ store_new :: proc(t: ^testing.T) -> (s: ^Store, ok: bool) {
 		return nil, false
 	}
 	s.root = posix.open(cstring(&s.path[0]), {.DIRECTORY})
-	plan, code := fr.plan_compile(transmute([]u8)string(PLAN), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(PLAN), context.allocator)
 	s.plan = plan
 	s.head, s.spare = new(rs.Review_Workspace), new(rs.Review_Workspace)
 	s.header = {
@@ -177,7 +177,7 @@ start :: proc(t: ^testing.T, s: ^Store) -> (key: rs.Key, ok: bool) {
 
 // Store the payload of one successful reply and build its completion.
 @(private = "file")
-reply :: proc(s: ^Store, key: rs.Key, verdict: fr.Review_Verdict, e: rs.Review_Evidence) -> rs.Review_Command {
+reply :: proc(s: ^Store, key: rs.Key, verdict: fc.Review_Verdict, e: rs.Review_Evidence) -> rs.Review_Command {
 	claim, content := s.head.conv.claim, s.head.gate.revision
 	payload := encode_review_payload(s.head.gate.pending, verdict, key, claim, content, e)
 	return {

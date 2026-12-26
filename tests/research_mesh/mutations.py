@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Mutation controls of docs/migration/noko-research-mesh.md section 11.
 
-usage: mutations.py SCRATCH SEED
+usage: mutations.py SCRATCH SEED [SUITE]
+
+SUITE holds the test binaries that the task kept; the clean controls run
+them and compile nothing. Without it each package is compiled once.
 
 For each mutant odin/ is copied to SCRATCH, vendor/ is linked and
 each anchor, which must occur exactly once, is replaced. A mutant must still
-compile and must fail with its label. The checkout is never edited. At most two
-mutants run at once.
+compile; the named test selected alone from its binary must be recorded as
+Failed, and a CLI case must fail with its label. The checkout is never edited.
+At most two mutants run at once.
 """
 import os
 import shutil
@@ -17,9 +21,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import clean_tests  # noqa: E402
+import mutant_tests  # noqa: E402
+import verdicts  # noqa: E402
+verdicts.refuse_optimized()
 WORK = Path(sys.argv[1]).resolve()
 SEED = Path(sys.argv[2]).resolve()
+SUITE = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
 CHECK = ROOT / "tests" / "research_mesh" / "check.py"
 
 
@@ -70,11 +80,6 @@ def run(argv, cwd, env=None):
     return done.returncode, done.stdout + done.stderr
 
 
-def test_argv(package, test, out):
-    return ["odin", "test", f"odin/{package}", *check_modes.plain(), f"-define:ODIN_TEST_NAMES={PACKAGES[package]}.{test}",
-            "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{out}"]
-
-
 def one(mutant):
     name, edits, controls = mutant
     base = WORK / name.split()[0]
@@ -83,39 +88,43 @@ def one(mutant):
     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
     (tree / "vendor").symlink_to(ROOT / "vendor")
     for file, anchor, replacement in edits:
-        path = tree / file
-        text = path.read_text()
-        assert text.count(anchor) == 1, f"{name}: anchor occurs {text.count(anchor)} times in {file}"
-        path.write_text(text.replace(anchor, replacement))
+        verdicts.replace_once(tree / file, anchor, replacement, name)
     binary = None
+    mutants = mutant_tests.Mutants(run)
     for i, control in enumerate(controls):
         if control[0] == "unit":
-            code, output = run(test_argv(control[1], control[2], base / f"test-{i}"), tree)
-            # "Finished" proves that the mutant compiled and the test ran.
-            assert code != 0 and "Finished 1 test" in output and control[2] in output, \
-                f"{name} survived or did not compile ({code}):\n{output[-3000:]}"
+            mutants.kill(name, tree, control[1], f"{PACKAGES[control[1]]}.{control[2]}", base / f"test-{i}")
         else:
             if binary is None:
                 binary = base / "noko"
                 code, output = run(["odin", "build", "odin/cmd/noko", *check_modes.plain(), f"-out:{binary}"], tree)
-                assert code == 0, f"{name} does not compile:\n{output[-3000:]}"
+                verdicts.succeeded(f"{name} build", code, output)
             code, output = run([sys.executable, "-B", str(CHECK), str(base / f"cli-{i}"), str(SEED), str(binary)],
                                ROOT, {"NOKO_RESEARCH_MESH_CASES": control[1]})
-            assert code != 0 and f"FAIL: {control[1]}" in output, f"{name} survived ({code}):\n{output[-3000:]}"
+            verdicts.killed(name, code, output, f"FAIL: {control[1]}")
     print(f"killed {name}", flush=True)
 
 
 def main():
+    broken = mutant_tests.controls()
+    if broken:
+        sys.exit(f"mutant verdict controls: {broken}")
     WORK.mkdir(parents=True, exist_ok=True)
-    assert not any(WORK.iterdir()), f"scratch is not empty: {WORK}"
+    if any(WORK.iterdir()):
+        sys.exit(f"scratch is not empty: {WORK}")
     # The unmutated tests pass first; the unmutated CLI cases ran in check.py.
+    clean = clean_tests.CleanTests(ROOT, WORK / "control", run, SUITE)
     for _, _, controls in MUTANTS:
         for control in controls:
-            if control[0] != "unit":
-                continue
-            code, output = run(test_argv(control[1], control[2], WORK / "control"), ROOT)
-            assert code == 0 and "Finished 1 test" in output, f"unmutated {control[2]} fails:\n{output[-3000:]}"
-    (WORK / "control").unlink(missing_ok=True)
+            if control[0] == "unit":
+                clean.single(control[1], f"{PACKAGES[control[1]]}.{control[2]}")
+    clean.expect({
+        "research": ["research.rounds_stop_at_three_turns_and_two_drones"],
+        "researchcli": ["researchcli.drone_output_is_redacted_before_it_is_cut"],
+        "meshserve": ["meshserve.a_crash_between_the_stores_never_launches_twice",
+                      "meshserve.bearer_is_required_once_and_exact",
+                      "meshserve.capacity_refuses_without_a_row"],
+    })
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(one, MUTANTS))
     print(f"research_mesh mutations: {len(MUTANTS)} killed")

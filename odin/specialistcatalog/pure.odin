@@ -98,32 +98,48 @@ encode_reply :: proc(cards: []Card, a: mem.Allocator) -> ([]u8, Status) {
  return out, .Ok
 }
 
+// Why a path was not resolved. The zero value is a refusal, so that a result that
+// was never set does not pass.
+Path_Result :: enum u8 { Refused, Ok, Out_Of_Memory }
+
 // Join path to an absolute base without touching the filesystem. Dot parts and
 // repeated separators are dropped. Parent traversal and NUL are refused. The
 // result is owned by a.
 resolve_path :: proc(base, path: string, a: mem.Allocator) -> (string, bool) {
- if len(path) == 0 || len(base) == 0 || base[0] != '/' { return "", false }
+ resolved, result := resolve_path_checked(base, path, a)
+ return resolved, result == .Ok
+}
+
+// resolve_path that tells a lack of memory from a refused path. The result is
+// owned by a and empty unless Ok.
+resolve_path_checked :: proc(base, path: string, a: mem.Allocator) -> (string, Path_Result) {
+ if len(path) == 0 || len(base) == 0 || base[0] != '/' { return "", .Refused }
  joined := path
- if path[0] != '/' { joined = strings.concatenate({base, "/", path}, a) }
+ if path[0] != '/' {
+  text, failed := strings.concatenate({base, "/", path}, a)
+  if failed != nil { return "", .Out_Of_Memory }
+  joined = text
+ }
  defer if path[0] != '/' { delete(joined, a) }
  out, err := make([]u8, len(joined) + 1, a)
- if err != nil { return "", false }
+ if err != nil { return "", .Out_Of_Memory }
+ defer delete(out, a)
  used, start := 0, 0
  for i in 0..=len(joined) {
   if i < len(joined) && joined[i] != '/' {
-   if joined[i] == 0 { delete(out, a); return "", false }
+   if joined[i] == 0 { return "", .Refused }
    continue
   }
   part := joined[start:i]
   start = i + 1
   if part == "" || part == "." { continue }
-  if part == ".." { delete(out, a); return "", false }
+  if part == ".." { return "", .Refused }
   out[used] = '/'
   used += 1
   used += copy(out[used:], part)
  }
- if used == 0 { delete(out, a); return "", false }
- result := strings.clone(string(out[:used]), a)
- delete(out, a)
- return result, true
+ if used == 0 { return "", .Refused }
+ result, failed := strings.clone(string(out[:used]), a)
+ if failed != nil { return "", .Out_Of_Memory }
+ return result, .Ok
 }

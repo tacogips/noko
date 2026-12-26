@@ -403,10 +403,12 @@ receive_bound :: proc(h: ^Handle, req: Receive_Request, env: policy.Envelope, al
 	); e != .None {
 		return {}, e
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
+	if e := commit(h, "commit-receive"); e != .None {
 		// An ambiguous outcome is inspected before anything is reported.
-		rollback(h)
 		finished = true
+		if !commit_ended(h) {
+			return {}, e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_bound_row(h, req.source, req.event, &check, scratch[:]) != .None || !check.found || check.position != req.position || check.sink != bind.sink || string(scratch[:check.payload_len]) != string(env.payload) {
@@ -605,6 +607,11 @@ inspect_sink :: proc(dir: i32, token: string, frame: []u8, repair: bool) -> Insp
 		if repairable {
 			remove_stage(dir, stage)
 			out.stage = probe_leaf(dir, stage) != .Absent
+			// The removal and the single remaining link are confirmed.
+			left: posix.stat_t
+			if out.stage || posix.fstat(posix.FD(fd), &left) != .OK || left.st_nlink != 1 {
+				return out
+			}
 		}
 		if !sync_fd(fd) || !sync_fd(dir) {
 			return out
@@ -681,9 +688,11 @@ mark_uncertain :: proc(h: ^Handle, ident: Ident, row: ^Row, cause: Error) -> Err
 	); e != .None {
 		return e
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-uncertain"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_bound_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Uncertain || check.revision != next {
@@ -704,6 +713,9 @@ mark_uncertain :: proc(h: ^Handle, ident: Ident, row: ^Row, cause: Error) -> Err
 @(private)
 settle_uncertain :: proc(h: ^Handle, ident: Ident, row: ^Row, payload: []u8, cause: Error, allocator: runtime.Allocator) -> (snap: Snapshot, err: Error) {
 	_ = mark_uncertain(h, ident, row, cause)
+	if transaction_open(h) {
+		return {}, .Uncertain
+	}
 	fill_keep(h, &snap, ident, row, payload, allocator)
 	return snap, .Uncertain
 }
@@ -862,9 +874,11 @@ issue_bound :: proc(h: ^Handle, ident: Ident, row: ^Row, payload: []u8, allocato
 	if fault("issue-write") {
 		return {}, .Full
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-issue"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return {}, e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_bound_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Issued || check.generation != generation || check.revision != next {
@@ -899,6 +913,11 @@ issue_bound :: proc(h: ^Handle, ident: Ident, row: ^Row, payload: []u8, allocato
 
 	// Arm in a separate checked commit. Nothing links before it is durable.
 	if aerr := arm_commit(h, ident, row); aerr != .None {
+		if transaction_open(h) {
+			// The arm is certainly not durable and nothing was linked.
+			remove_stage(dir, stage)
+			return {}, aerr
+		}
 		armed, known := attempt_armed(h, row)
 		if !known || armed {
 			// The outcome is unreadable or armed. Stop without further effects.
@@ -980,9 +999,11 @@ arm_commit :: proc(h: ^Handle, ident: Ident, row: ^Row) -> Error {
 	if fault("arm-write") {
 		return .Full
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-arm"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_bound_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.revision != next {
@@ -1027,9 +1048,11 @@ mark_published :: proc(h: ^Handle, ident: Ident, row: ^Row) -> Error {
 	); e != .None {
 		return e
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-mark"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_bound_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || !check.published || check.revision != next {
@@ -1197,9 +1220,11 @@ confirm_bound :: proc(h: ^Handle, ident: Ident, row: ^Row, cursor: i64, payload:
 	if fault("ack-write") {
 		return {}, .Full
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-ack"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return {}, e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_bound_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Confirmed {
@@ -1401,9 +1426,11 @@ commit_reconciliation :: proc(h: ^Handle, ident: Ident, row: ^Row, req: Reconcil
 	if fault("reconcile-write") {
 		return .Full
 	}
-	if e := sql_execute(h.db, "COMMIT"); e != .None {
-		rollback(h)
+	if e := commit(h, "commit-reconcile"); e != .None {
 		finished = true
+		if !commit_ended(h) {
+			return e
+		}
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
 		if load_bound_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.revision != next {

@@ -30,12 +30,12 @@ sockets. No provider, account, network, user folder or desktop is used. The chec
 The zero-read and at-most-one-read counts are asserted by the Odin tests in
 odin/cmd/noko. Logs and scratch stay under .raven. Standard library only.
 """
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import signal
 import socket
@@ -47,6 +47,9 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 USAGE = "usage: noko workflow serve --session-diff LEFT RIGHT --store ROOT --once\n"
 # Independent byte oracle of `noko workflow serve --session-diff --help`.
@@ -95,7 +98,8 @@ FAILURES = []
 CHECKED = [0]
 LEAKS = []   # (secret, text) pairs scanned at the end
 STREAMS = []  # every raw host reply and stream, scanned for sentinels
-PROCS = []
+# How long a gated writer and its fixture have to end once they are told to.
+WRITER_SECONDS = 30.0
 
 
 def check(cond, what):
@@ -237,77 +241,35 @@ def view(out):
 
 
 # ---------------------------------------------------------------- host driver
-class Host:
-    """One `workflow serve --session-diff` process with its announced URL."""
+class Host(one_shot.Host):
+    """One `workflow serve --session-diff` process, owned from its launch."""
 
-    def __init__(self, binary, store, left, right, token, tail=None, stdin=None):
+    def __init__(self, binary, store, left, right, token, tail=None):
         args = tail if tail is not None else ["workflow", "serve", "--session-diff", str(left), str(right), "--store", str(store), "--once"]
-        self.token = token
-        self.proc = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        PROCS.append(self.proc)
-        self.proc.stdin.write(stdin if stdin is not None else token.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
+        super().__init__([str(binary), *args], ENV, RUN, token=token)
 
-    def request(self, raw, timeout=20, read=True, pause=0.0):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass  # the host may refuse and close before the whole body is sent
-            if not read:
-                return None
-            if pause:
-                time.sleep(pause)
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+    def request(self, raw, seconds=20.0, read=True, pause=0.0):
+        """One request of these bytes. Returns the reply. A failed transport is
+        a failed check, never an answer without data."""
+        reply, failure = super().request(raw, seconds, read, pause)
+        check(failure is None, f"the exchange failed: {failure}")
+        return reply
+
+    def bytes_of(self, body, token=None, host=None, auth=True, extra=(), path="/graphql"):
+        return one_shot.request_bytes(self.port, body, (token or self.token) if auth else None, host, extra, path)
 
     def post(self, body, token=None, host=None, auth=True, extra=(), pause=0.0, path="/graphql"):
-        body = body if isinstance(body, bytes) else body.encode()
-        lines = [f"POST {path} HTTP/1.1".encode(), f"Host: {host or '127.0.0.1:%d' % self.port}".encode(),
-                 b"Content-Type: application/json", f"Content-Length: {len(body)}".encode()]
-        if auth:
-            lines.append(f"Authorization: Bearer {token or self.token}".encode())
-        lines.extend(x.encode() for x in extra)
-        return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body, pause=pause)
+        return self.request(self.bytes_of(body, token, host, auth, extra, path), pause=pause)
 
-    def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        LEAKS.append((self.token, self.line + rest + err))
-        STREAMS.append(self.line + rest + err)
-        return code, rest, err
+    def finish(self, seconds=30.0):
+        code, out, err = super().finish(seconds)
+        check(not self.echoed, one_shot.ECHOED)
+        LEAKS.append((self.token, self.line + out + err))
+        STREAMS.append(self.line + out + err)
+        return code, out, err
 
 
-def parse(response):
-    head, _, body = (response or b"").partition(b"\r\n\r\n")
-    m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-    return (int(m.group(1)) if m else None), body.decode("utf-8", "replace")
+parse = one_shot.parse
 
 
 def gbody(document, **extra):
@@ -320,12 +282,12 @@ def token():
 
 def serve_once(binary, store, left, right, send):
     """Start a host, let `send(host)` talk to it, reap it, return (reply, exit, stdout, stderr)."""
-    host = Host(binary, store, left, right, token())
-    if not check(host.port is not None, f"no announced URL for {Path(store).name} {left} {right}: {host.line!r}"):
-        host.finish(5)
-        return None, None, "", ""
-    reply = send(host)
-    code, out, err = host.finish()
+    with Host(binary, store, left, right, token()) as host:
+        if not check(host.port is not None, f"no announced URL for {Path(store).name} {left} {right}: {host.failure}"):
+            host.finish(5)
+            return None, None, "", ""
+        reply = send(host)
+        code, out, err = host.finish()
     gone = False
     try:
         socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
@@ -403,17 +365,7 @@ def discovery(binary):
              ["--session-diff", "--runtime", "1", "--store", "/x", "--once"]]
     for tail in [["--session-diff", *bad] for bad in bad_forms] + mixed:
         # stdin stays open and empty. Only an exit before any read returns in time.
-        p = subprocess.Popen([str(binary), "workflow", "serve", *tail], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        try:
-            code = p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            code = None
-        stdout, stderr = p.stdout.read(), p.stderr.read()
-        for stream in (p.stdin, p.stdout, p.stderr):
-            stream.close()
+        code, stdout, stderr = one_shot.misuse([str(binary), "workflow", "serve", *tail], ENV, RUN)
         STREAMS.append(stdout.decode("utf-8", "replace") + stderr.decode("utf-8", "replace"))
         check(code == 2 and stdout == b"", f"invalid form {tail}: exit {code} {stdout!r} {stderr!r}")
         if tail[0] == "--session-diff" and tail not in mixed:
@@ -431,9 +383,14 @@ def token_framing(binary, store):
         "non hex": (good[:-1] + "g").encode() + b"\n", "two lines": good.encode() + b"\n" + good.encode() + b"\n",
     }
     for name, data in frames.items():
-        host = Host(binary, store, 1, 2, good, stdin=data)
-        code, out, err = host.finish(30)
-        check(host.port is None and code == 1 and out == "" and good not in err, f"token framing {name}: exit {code} {err!r}")
+        # The exact bytes, then EOF. A host that does not refuse in time is killed.
+        try:
+            code, out, err = cli(binary, ["workflow", "serve", "--session-diff", "1", "2", "--store", store, "--once"],
+                                 stdin=data, timeout=30)
+        except subprocess.TimeoutExpired:
+            code, out, err = None, "", ""
+        STREAMS.append(out + err)
+        check(code == 1 and out == "" and good not in out + err, f"token framing {name}: exit {code} {err!r}")
 
 
 def parity_suite(binary, suite):
@@ -582,30 +539,55 @@ def failure_suite(binary, suite, base):
     expect_unavailable(binary, shared, "1", "2", "world readable store")
 
 
+def end_writer(writer, home):
+    """Kills the group of a gated writer, reaps it and waits for its fixtures.
+    Returns what went wrong."""
+    errors = []
+    # Its own HOME: the fixtures see this file and exit.
+    owned.guarded(errors, "stop fixtures", (home / "closed").touch)
+    if writer.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(writer.pid, signal.SIGKILL)
+    ended = owned.settle(writer, WRITER_SECONDS)
+    errors.extend(ended.errors)
+    if ended.timed_out:
+        errors.append("the killed writer did not end")
+    owned.guarded(errors, "release", (home / "release-K").touch)
+    owned.guarded(errors, "fixtures", lambda: owned.wait_unlocked(home, WRITER_SECONDS))
+    return errors
+
+
+@contextlib.contextmanager
+def gated_writer(argv, home):
+    """One writer in its own group. It and its fixtures are gone on every path."""
+    writer = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV,
+                              cwd=RUN, start_new_session=True)
+    try:
+        yield writer
+    finally:
+        errors = end_writer(writer, home)
+        check(not errors, f"the gated writer was not cleaned up: {errors}")
+
+
 def contention_suite(binary, suite):
     c = Case(suite)
     check(c.run(binary, 1, LINEAR)[0] == 0, "contention base run")
     c.script([{"prompt": "ask", "action": "gate", "key": "K", "text": "green"}])
+    c.claude.write_text(f"#!{sys.executable}\n" + owned.FIXTURE_PRELUDE
+                        + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text())
     p = c.dir / "busy.json"
     p.write_text(json.dumps(CHAIN))
-    writer = subprocess.Popen([str(binary), "workflow", "run", "--store", str(c.store), "--run-id", "2", *c.grant(), str(p)],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=RUN, start_new_session=True)
-    PROCS.append(writer)
-    gate = c.home / "launch-K"
-    end = time.monotonic() + 25
-    while not gate.exists() and time.monotonic() < end:
-        time.sleep(0.02)
-    if check(gate.exists(), "the writer reaches its gate"):
-        before = tree(c.store)
-        expect_unavailable(binary, c.store, "1", "2", "live writer holds the owner lock")
-        expect_unavailable(binary, c.store, "1", "1", "live writer, self comparison")
-        check(tree(c.store) == before, "the busy refusal changed the store")
-    try:
-        os.killpg(writer.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    writer.wait(timeout=10)
-    (c.home / "release-K").touch()
+    argv = [str(binary), "workflow", "run", "--store", str(c.store), "--run-id", "2", *c.grant(), str(p)]
+    with gated_writer(argv, c.home) as writer:
+        gate = c.home / "launch-K"
+        end = time.monotonic() + 25
+        while not gate.exists() and time.monotonic() < end and writer.poll() is None:
+            time.sleep(0.02)
+        if check(gate.exists(), "the writer reaches its gate"):
+            before = tree(c.store)
+            expect_unavailable(binary, c.store, "1", "2", "live writer holds the owner lock")
+            expect_unavailable(binary, c.store, "1", "1", "live writer, self comparison")
+            check(tree(c.store) == before, "the busy refusal changed the store")
 
 
 def hostile_suite(binary, c):
@@ -666,31 +648,40 @@ def hostile_suite(binary, c):
     check(tree(c.store) == before, "a hostile request changed the store")
 
 
+def spent_attempt(binary, store):
+    """A first failed authentication spends the one attempt. The good request is
+    tried on its own second connection while the host is still owned."""
+    with Host(binary, store, 1, 2, token()) as host:
+        if not check(host.port is not None, "spent-attempt host starts"):
+            host.finish(5)
+            return
+        made, failure = host.each([host.bytes_of(gbody(FULL), token="f" * 64), host.bytes_of(gbody(FULL))])
+        host.finish()
+        check(failure is None, f"the spent attempt: {failure}")
+        if not check(len(made) == 2, f"both connections were tried: {made}"):
+            return
+        (first, first_failure), (second, _) = made
+        check(first_failure is None and parse(first)[0] == 401 and "sessionDiff" not in parse(first)[1],
+              f"the first bad bearer is refused with 401: {first_failure} {first[:200]!r}")
+        check(parse(second)[0] != 200 and b"sessionId" not in second,
+              f"a good request after the spent attempt gets no data: {second[:200]!r}")
+        text = (first + second).decode("utf-8", "replace")
+        LEAKS.append((host.token, text))
+        STREAMS.append(text)
+
+
 def lifetime_suite(binary, c, deadline):
     # A slow reader still gets the whole answer, and a second connection is refused after it.
     reply, code, out, err = serve_once(binary, c.store, "1", "2", lambda h: h.post(gbody(FULL), pause=1.5))
     status, body = parse(reply)
     check(status == 200 and code == 0 and json.loads(body)["data"]["sessionDiff"]["left"]["sessionId"] == "1", "a slow reader receives the answer")
-    # A first failed authentication spends the one attempt, so a good request after it is refused.
-    host = Host(binary, c.store, 1, 2, token())
-    if check(host.port is not None, "spent-attempt host starts"):
-        first = host.post(gbody(FULL), token="f" * 64)
-        second = None
-        try:
-            second = host.post(gbody(FULL))
-        except OSError:
-            pass
-        code, out, err = host.finish()
-        check(parse(first)[0] == 401 and "sessionDiff" not in parse(first)[1], "the first bad bearer is refused with 401")
-        check(second in (None, b"") or "sessionId" not in parse(second)[1], "a good request after the spent attempt gets no data")
-        LEAKS.append((host.token, (first or b"").decode("utf-8", "replace") + (second or b"").decode("utf-8", "replace")))
-        STREAMS.append((first or b"").decode("utf-8", "replace"))
+    spent_attempt(binary, c.store)
     if deadline:
         # No connection at all. The host stops after its 60 second lifetime with the timeout status.
-        host = Host(binary, c.store, 1, 2, token())
-        if check(host.port is not None, "deadline host starts"):
-            code, out, err = host.finish(90)
-            check(code == 124 and out == "", f"the idle host exits 124 at its deadline: {code} {out!r} {err!r}")
+        with Host(binary, c.store, 1, 2, token()) as host:
+            if check(host.port is not None, "deadline host starts"):
+                code, out, err = host.finish(90)
+                check(code == 124 and out == "", f"the idle host exits 124 at its deadline: {code} {out!r} {err!r}")
 
 
 def suite(binary, deadline):
@@ -706,13 +697,6 @@ def suite(binary, deadline):
     contention_suite(binary, suite_dir)
     hostile_suite(binary, base)
     lifetime_suite(binary, base, deadline)
-    # Denied hosts never leave a descriptor or a child behind.
-    for p in PROCS:
-        if p.poll() is None:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                p.kill()
 
 
 def scan_streams():
@@ -731,8 +715,11 @@ def main():
     for binary in binaries:
         if not os.access(binary, os.X_OK):
             sys.exit(f"missing executable {binary}")
-    for i, binary in enumerate(binaries):
-        suite(binary, deadline=(i == 0))
+    try:
+        for i, binary in enumerate(binaries):
+            suite(binary, deadline=(i == 0))
+    finally:
+        one_shot.close_all()
     for secret, text in LEAKS:
         check(secret not in text, "a launch bearer appeared in host output or a reply")
     scan_streams()
@@ -743,4 +730,5 @@ def main():
     shutil.rmtree(RUN, ignore_errors=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

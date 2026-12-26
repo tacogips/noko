@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private="file")
 PARENT_JSON :: `{"format":"noko-local-v1","id":"parent","entryStepId":"a","nodes":[{"id":"lit","kind":"literal","text":"seed"},{"id":"p","kind":"pass"}],"steps":[{"id":"a","nodeId":"lit"},{"id":"b","nodeId":"p"},{"id":"c","nodeId":"p"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}},{"fromStepId":"b","target":{"kind":"local","toStepId":"c"}}]}`
@@ -19,7 +19,7 @@ CHILD_TWO :: `{"format":"noko-local-v1","id":"child","entryStepId":"a","nodes":[
 
 @(private="file")
 Rig :: struct {
-	pp, cp: ^fr.Plan,
+	pp, cp: ^fc.Plan,
 	cur, next: ^Family_Workspace,
 	records: [64]Family_Record,
 	n: int,
@@ -28,10 +28,10 @@ Rig :: struct {
 
 @(private="file")
 rig_make :: proc(t: ^testing.T, child_json: string, limit: u32) -> (r: Rig, ok: bool) {
-	code: fr.Code
-	r.pp, code = fr.plan_compile(transmute([]u8)string(PARENT_JSON), context.allocator)
+	code: fc.Code
+	r.pp, code = fc.plan_compile(transmute([]u8)string(PARENT_JSON), context.allocator)
 	if code != .None {return}
-	r.cp, code = fr.plan_compile_seeded(transmute([]u8)child_json, context.allocator)
+	r.cp, code = fc.plan_compile_seeded(transmute([]u8)child_json, context.allocator)
 	if code != .None {return}
 	r.cur, r.next = new(Family_Workspace), new(Family_Workspace)
 	h := Family_Header{
@@ -51,8 +51,8 @@ rig_make :: proc(t: ^testing.T, child_json: string, limit: u32) -> (r: Rig, ok: 
 @(private="file")
 rig_free :: proc(r: ^Rig) {
 	free(r.cur); free(r.next)
-	fr.plan_release(&r.pp)
-	fr.plan_release(&r.cp)
+	fc.plan_release(&r.pp)
+	fc.plan_release(&r.cp)
 }
 
 @(private="file")
@@ -284,15 +284,15 @@ test_family_different_child_changes_sink_and_shape_rejections :: proc(t: ^testin
 	testing.expect(t, sinks[0] != sinks[1] && sinks[0].size != 0)
 	// A single step child and a parent used as its own child are refused.
 	single := `{"format":"noko-local-v1","id":"child","entryStepId":"a","nodes":[{"id":"p","kind":"pass"}],"steps":[{"id":"a","nodeId":"p"}],"transitions":[]}`
-	pp, _ := fr.plan_compile(transmute([]u8)string(PARENT_JSON), context.allocator)
-	cp, _ := fr.plan_compile_seeded(transmute([]u8)string(single), context.allocator)
+	pp, _ := fc.plan_compile(transmute([]u8)string(PARENT_JSON), context.allocator)
+	cp, _ := fc.plan_compile_seeded(transmute([]u8)string(single), context.allocator)
 	_, shaped := family_shape(pp, cp)
 	testing.expect(t, !shaped)
 	// The ordinary compiler still rejects a pass entry.
-	plain, code := fr.plan_compile(transmute([]u8)string(CHILD_Z), context.allocator)
+	plain, code := fc.plan_compile(transmute([]u8)string(CHILD_Z), context.allocator)
 	testing.expect(t, plain == nil && code == .Invalid_Plan)
 	_, shaped = family_shape(pp, pp)
 	testing.expect(t, !shaped)
-	fr.plan_release(&pp)
-	fr.plan_release(&cp)
+	fc.plan_release(&pp)
+	fc.plan_release(&cp)
 }

@@ -10,9 +10,6 @@ import "core:slice"
 import "core:strings"
 
 @(private)
-MAXIMUM_TIME_MS :: 253_402_300_799_999
-
-@(private)
 Row :: struct {
 	exists:      bool,
 	scope:       string, // stored spelling
@@ -49,7 +46,7 @@ read_row :: proc(db: rawptr, scope, key: string) -> (row: Row, err: Error) {
 	flag := column_int(stmt, 5) or_return
 	row.protect = flag != 0
 	row.payload_len = column_int(stmt, 6) or_return
-	if row.fetched < 0 || row.fetched > MAXIMUM_TIME_MS || row.bytes < 0 {
+	if row.fetched < 0 || row.fetched > policy.MAXIMUM_TIME_MS || row.bytes < 0 {
 		return row, .Foreign_Database
 	}
 	return
@@ -72,16 +69,21 @@ read_payload :: proc(db: rawptr, scope, key: string) -> (payload: string, err: E
 }
 
 @(private)
-entry_of :: proc(scope, key: string, row: Row, limits: Policy) -> Entry {
+entry_of :: proc(scope, key: string, row: Row, limits: Policy) -> (entry: Entry, err: Error) {
+	// A stored row whose expiry has no four digit year is refused, never wrapped.
+	expires, writable := policy.expiry_ms(row.fetched, limits.ttl_seconds)
+	if !writable {
+		return {}, .Foreign_Database
+	}
 	return Entry {
 		key = strings.clone(key),
 		scope = strings.clone(scope),
 		revision = row.revision,
 		fetched_at = policy.format_ms(row.fetched),
-		expires_at = policy.format_ms(row.fetched + limits.ttl_seconds * 1000),
+		expires_at = policy.format_ms(expires),
 		byte_count = row.bytes,
 		protect = row.protect,
-	}
+	}, .None
 }
 
 @(private)
@@ -97,49 +99,6 @@ read_policy :: proc(db: rawptr) -> (limits: Policy, err: Error) {
 @(private)
 expire :: proc(db: rawptr, limits: Policy, now_ms: i64) -> (count: i64, err: Error) {
 	return execute(db, "DELETE FROM cache_entries WHERE fetched_ms<=?1", policy.expiry_cutoff(now_ms, limits.ttl_seconds))
-}
-
-@(private)
-evict :: proc(db: rawptr, limits: Policy) -> (count: i64, err: Error) {
-	rows: [dynamic]policy.Row_Rank
-	total: i64
-	{
-		stmt := prepare(db, "SELECT access_seq,scope,key,byte_count,protected FROM cache_entries") or_return
-		defer finalize(stmt)
-		for {
-			found := step(stmt) or_return
-			if !found {
-				break
-			}
-			row: policy.Row_Rank
-			row.seq = column_int(stmt, 0) or_return
-			row.scope = column_string(stmt, 1) or_return
-			row.key = column_string(stmt, 2) or_return
-			row.bytes = column_int(stmt, 3) or_return
-			flag := column_int(stmt, 4) or_return
-			row.protected = flag != 0
-			if row.bytes < 0 || row.bytes > max(i64) - total {
-				return 0, .Foreign_Database
-			}
-			total += row.bytes
-			append(&rows, row)
-		}
-	}
-	for {
-		index, decision := policy.next_victim(rows[:], total, limits.max_bytes)
-		switch decision {
-		case .Within:
-			return count, .None
-		case .Protected_Full:
-			return count, .Protected_Capacity
-		case .Evict:
-		}
-		victim := rows[index]
-		_ = execute(db, "DELETE FROM cache_entries WHERE scope=?1 AND key=?2", victim.scope, victim.key) or_return
-		total -= victim.bytes
-		unordered_remove(&rows, index)
-		count += 1
-	}
 }
 
 @(private)
@@ -171,31 +130,70 @@ bounded :: proc(result: Result, limit: i64) -> Error {
 
 // Nonempty unless allowed, at most 1024 and unique after composition.
 @(private)
-valid_batch :: proc(scope: string, keys: []string, allow_empty: bool) -> bool {
+check_batch :: proc(scope: string, keys: []string, allow_empty: bool) -> Error {
 	if !policy.valid_name(scope, 512) || len(keys) > policy.MAX_BATCH || (!allow_empty && len(keys) == 0) {
-		return false
+		return .Invalid
 	}
 	seen: map[string]bool
 	for key in keys {
 		if !policy.valid_name(key, 1024) {
-			return false
+			return .Invalid
 		}
-		composed := nfc(key)
+		composed, converted := nfc(key)
+		if !converted {
+			return .Io
+		}
 		if composed in seen {
-			return false
+			return .Invalid
 		}
 		seen[composed] = true
 	}
-	return true
+	return .None
 }
 
+// The arena of one operation and the latched allocator that fills it.
 @(private)
-start :: proc(allocator: mem.Allocator) -> (^Arena, mem.Allocator) {
+start :: proc(store: Store, allocator: mem.Allocator) -> (^Arena, mem.Allocator) {
 	arena := arena_make(allocator)
 	if arena == nil {
 		return nil, mem.nil_allocator()
 	}
-	return arena, arena_allocator(arena)
+	backing := arena_allocator(arena)
+	when CACHE_FAULTS {
+		if store.probe != nil {
+			store.probe.inner = backing
+			backing = {probe_proc, store.probe}
+		}
+	}
+	// lifetime: the latch lives in the arena, so it outlives every allocation.
+	arena.latch = {backing = backing}
+	when CACHE_FAULTS {
+		arena.probe = store.probe
+	}
+	return arena, policy.latch_allocator(&arena.latch)
+}
+
+// Any failed allocation may have shortened a parsed document, a key or a result,
+// so it decides over whatever the operation concluded from them.
+@(private)
+settled :: proc(arena: ^Arena, err: Error) -> Error {
+	return .Io if arena.latch.failed else err
+}
+
+// One per-operation scratch array, checked before it is indexed. The arrays share
+// arena blocks, so fault builds name the array to refuse.
+@(private)
+scratch_array :: proc(store: Store, $T: typeid, count: int, point: Fault) -> (out: []T, ok: bool) {
+	when CACHE_FAULTS {
+		if store.fault == point {
+			return nil, false
+		}
+	}
+	made, err := make([]T, count)
+	if err != nil || len(made) != count {
+		return nil, false
+	}
+	return made, true
 }
 
 // ---- reference snapshots
@@ -218,7 +216,10 @@ collect_references :: proc(text, scope: string) -> (refs: References, err: Error
 	if !ok || (snapshot.kind != .Object && snapshot.kind != .Array) {
 		return refs, .Invalid
 	}
-	wanted := nfc(scope)
+	wanted, wanted_ok := nfc(scope)
+	if !wanted_ok {
+		return refs, .Io
+	}
 	stack: [dynamic]Node
 	append(&stack, Node{snapshot, 0})
 	order: [dynamic]string
@@ -241,13 +242,22 @@ collect_references :: proc(text, scope: string) -> (refs: References, err: Error
 				continue
 			}
 			other, has_scope := policy.member(value, "scope")
-			if has_scope && other.kind == .String && nfc(other.text) != wanted {
-				continue
+			if has_scope && other.kind == .String {
+				theirs, converted := nfc(other.text)
+				if !converted {
+					return refs, .Io
+				}
+				if theirs != wanted {
+					continue
+				}
 			}
 			if key.kind != .String || revision.kind != .String || !policy.valid_name(key.text, 1024) || !policy.valid_revision(revision.text) {
 				return refs, .Invalid
 			}
-			composed := nfc(key.text)
+			composed, converted := nfc(key.text)
+			if !converted {
+				return refs, .Io
+			}
 			if old, found := refs.revision[composed]; found {
 				if old != revision.text {
 					return refs, .Revision_Conflict
@@ -297,7 +307,11 @@ reconcile_rows :: proc(db: rawptr, scope: string, refs: References, out: ^[dynam
 		}
 	}
 	for row in rows {
-		desired := nfc(row.key) in refs.revision
+		composed, converted := nfc(row.key)
+		if !converted {
+			return .Io
+		}
+		desired := composed in refs.revision
 		if desired != row.protect {
 			_ = execute(db, "UPDATE cache_entries SET protected=?3" + MATCH, scope, row.key, flag_value(desired)) or_return
 			append(out, Lookup{key = row.key, status = "protected" if desired else "released"})
@@ -315,16 +329,23 @@ reconcile_rows :: proc(db: rawptr, scope: string, refs: References, out: ^[dynam
 // ---- configure and prune
 
 @(private)
-apply_policy :: proc(db: rawptr, change: Maybe(Policy), now_ms: i64, out: ^Result) -> Error {
+apply_policy :: proc(db: rawptr, change: Maybe(Policy), now_ms: i64, arena: ^Arena, out: ^Result) -> Error {
 	limits := read_policy(db) or_return
 	expired_count := expire(db, limits, now_ms) or_return
 	if next, ok := change.?; ok {
+		// A longer ttl must leave every row with an expiry that can be written.
+		if next.ttl_seconds > limits.ttl_seconds {
+			late := query_int(db, "SELECT count(*) FROM cache_entries WHERE fetched_ms>?1", policy.MAXIMUM_TIME_MS - next.ttl_seconds * 1000) or_return
+			if late != 0 {
+				return .Invalid
+			}
+		}
 		_ = execute(db, "UPDATE cache_policy SET ttl_seconds=?1,max_bytes=?2 WHERE id=1", next.ttl_seconds, next.max_bytes) or_return
 		limits = next
 		more := expire(db, limits, now_ms) or_return
 		expired_count += more
 	}
-	evicted := evict(db, limits) or_return
+	evicted := evict(db, limits, arena) or_return
 	out.stats = read_stats(db, limits, expired_count, evicted) or_return
 	return bounded(out^, MAXIMUM_FRAME_BYTES)
 }
@@ -333,17 +354,21 @@ apply_policy :: proc(db: rawptr, change: Maybe(Policy), now_ms: i64, out: ^Resul
 run_policy :: proc(store: Store, id: string, change: Maybe(Policy), now_ms: i64, out: ^Result) -> Error {
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_policy(conn.db, change, now_ms, out))
+	return publish(store, &conn, out.arena, apply_policy(conn.db, change, now_ms, out.arena, out))
 }
 
 configure :: proc(store: Store, id: string, limits: Policy, now_ms: i64, allocator := context.allocator) -> (result: Result, err: Error) {
 	if !policy.policy_valid(limits) || !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_policy(store, id, limits, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -354,10 +379,14 @@ prune :: proc(store: Store, id: string, now_ms: i64, allocator := context.alloca
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_policy(store, id, nil, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -368,11 +397,10 @@ prune :: proc(store: Store, id: string, now_ms: i64, allocator := context.alloca
 
 @(private)
 Prepared :: struct {
-	source:   Put,
-	fetched:  i64,
-	payload:  string,
-	bytes:    i64,
-	revision: policy.Revision,
+	source:  Put,
+	fetched: i64,
+	payload: string,
+	bytes:   i64,
 }
 
 @(private)
@@ -411,6 +439,19 @@ write_row :: proc(db: rawptr, scope: string, p: Prepared, revision: string, seq:
 	return .None
 }
 
+// The two lists a batch grows, each appended in one procedure so that a fault
+// build can refuse the growth of one. A lost element latches the arena, so
+// nothing of the batch is committed.
+@(private)
+accept_row :: proc(accepted: ^[dynamic]Prepared, p: Prepared) {
+	append(accepted, p)
+}
+
+@(private)
+report_stored :: proc(results: ^[dynamic]Lookup, row: Lookup) {
+	append(results, row)
+}
+
 @(private)
 apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, refs: Maybe(References), skip_newer: bool, out: ^Result) -> Error {
 	limits := read_policy(db) or_return
@@ -435,16 +476,7 @@ apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, 
 		if total > min(limits.max_bytes, MAXIMUM_FRAME_BYTES) {
 			return .Oversized
 		}
-		b := strings.builder_make()
-		strings.write_string(&b, `{"fetchedAt":`)
-		policy.write_string(&b, policy.format_ms(p.fetched))
-		strings.write_string(&b, `,"key":`)
-		policy.write_string(&b, p.source.key)
-		strings.write_string(&b, `,"payload":`)
-		strings.write_string(&b, p.payload)
-		strings.write_byte(&b, '}')
-		p.revision = policy.content_revision(scope, strings.to_string(b))
-		append(&accepted, p)
+		accept_row(&accepted, p)
 	}
 	expired_count := expire(db, limits, now_ms) or_return
 	if retained, ok := refs.?; ok {
@@ -455,18 +487,20 @@ apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, 
 	for item in accepted {
 		p := item
 		seq := next_sequence(db) or_return
-		write_row(db, scope, p, string(p.revision[:]), seq) or_return
+		revision := policy.put_revision(scope, p.source.key, p.fetched, p.payload, seq)
+		write_row(db, scope, p, string(revision[:]), seq) or_return
 		row := read_row(db, scope, p.source.key) or_return
 		if row.protect {
 			protected_batch += row.bytes
 		}
-		append(&results, Lookup{key = strings.clone(p.source.key), status = "stored", has_entry = true, entry = entry_of(scope, p.source.key, row, limits)})
+		entry := entry_of(scope, p.source.key, row, limits) or_return
+		report_stored(&results, Lookup{key = strings.clone(p.source.key), status = "stored", has_entry = true, entry = entry})
 	}
 	protected_total := query_int(db, "SELECT coalesce(sum(byte_count),0) FROM cache_entries WHERE protected=1") or_return
 	if !policy.protected_fits(protected_total, protected_batch, total, limits.max_bytes) {
 		return .Protected_Capacity
 	}
-	evicted := evict(db, limits) or_return
+	evicted := evict(db, limits, out.arena) or_return
 	out.results = results[:]
 	out.stats = read_stats(db, limits, expired_count, evicted) or_return
 	return bounded(out^, MAXIMUM_FRAME_BYTES)
@@ -474,24 +508,32 @@ apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, 
 
 @(private)
 run_put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, references: Maybe(string), skip_newer: bool, out: ^Result) -> Error {
-	names := make([]string, len(entries))
+	names, named := scratch_array(store, string, len(entries), .Refuse_First_Array)
+	if !named {
+		return .Io
+	}
 	for entry, i in entries {
 		names[i] = entry.key
 	}
-	if !valid_batch(scope, names, false) {
-		return .Invalid
-	}
+	check_batch(scope, names, false) or_return
 	refs: Maybe(References)
 	if text, ok := references.?; ok {
 		refs = collect_references(text, scope) or_return
 	}
-	prepared := make([]Prepared, len(entries))
+	prepared, held := scratch_array(store, Prepared, len(entries), .Refuse_Second_Array)
+	if !held {
+		return .Io
+	}
 	for entry, i in entries {
 		prepared[i] = prepare_put(entry) or_return
 	}
+	// An incomplete snapshot or payload never reaches the store.
+	if out.arena.latch.failed {
+		return .Io
+	}
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_put(conn.db, scope, prepared, now_ms, refs, skip_newer, out))
+	return publish(store, &conn, out.arena, apply_put(conn.db, scope, prepared, now_ms, refs, skip_newer, out))
 }
 
 // Insert a batch atomically. references is an optional snapshot document.
@@ -499,10 +541,14 @@ put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, refere
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_put(store, id, scope, entries, now_ms, references, skip_newer, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -534,7 +580,7 @@ apply_keys :: proc(db: rawptr, scope: string, limit: int, out: ^Keys) -> Error {
 run_keys :: proc(store: Store, id, scope: string, limit: int, out: ^Keys) -> Error {
 	conn := open_conn(store, id, policy.reserved_name(id), nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_keys(conn.db, scope, limit, out))
+	return publish(store, &conn, out.arena, apply_keys(conn.db, scope, limit, out))
 }
 
 // Enumerate keys without changing access order or expiring rows.
@@ -542,10 +588,14 @@ keys :: proc(store: Store, id, scope: string, limit := 1000, allocator := contex
 	if !policy.valid_id(id, true) || !policy.valid_name(scope, 512) || limit < 1 || limit > 1000 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_keys(store, id, scope, limit, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_keys(&result)
 	}
@@ -573,7 +623,7 @@ apply_get :: proc(db: rawptr, scope: string, wanted: []string, now_ms, max_bytes
 			used += size
 			item.status = "hit"
 			item.has_entry = true
-			item.entry = entry_of(scope, key, row, limits)
+			item.entry = entry_of(scope, key, row, limits) or_return
 			item.entry.payload = read_payload(db, scope, key) or_return
 			if touch {
 				seq := next_sequence(db) or_return
@@ -590,12 +640,10 @@ apply_get :: proc(db: rawptr, scope: string, wanted: []string, now_ms, max_bytes
 
 @(private)
 run_get :: proc(store: Store, id, scope: string, wanted: []string, now_ms, max_bytes: i64, touch: bool, out: ^Result) -> Error {
-	if !valid_batch(scope, wanted, true) {
-		return .Invalid
-	}
+	check_batch(scope, wanted, true) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_get(conn.db, scope, wanted, now_ms, max_bytes, touch, out))
+	return publish(store, &conn, out.arena, apply_get(conn.db, scope, wanted, now_ms, max_bytes, touch, out))
 }
 
 // Read a batch in request order. touch updates eviction order, never TTL.
@@ -603,10 +651,14 @@ get :: proc(store: Store, id, scope: string, wanted: []string, now_ms: i64, max_
 	if !policy.valid_id(id, false) || now_ms < 0 || max_bytes < 1 || max_bytes > MAXIMUM_FRAME_BYTES {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_get(store, id, scope, wanted, now_ms, max_bytes, touch, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -635,32 +687,31 @@ apply_delete :: proc(db: rawptr, scope: string, entries: []Reference, now_ms: i6
 }
 
 @(private)
-valid_revisions :: proc(scope: string, names, revisions: []string) -> bool {
-	if !valid_batch(scope, names, false) {
-		return false
-	}
+check_revisions :: proc(scope: string, names, revisions: []string) -> Error {
+	check_batch(scope, names, false) or_return
 	for revision in revisions {
 		if !policy.valid_revision(revision) {
-			return false
+			return .Invalid
 		}
 	}
-	return true
+	return .None
 }
 
 @(private)
 run_delete :: proc(store: Store, id, scope: string, entries: []Reference, now_ms: i64, out: ^Result) -> Error {
-	names := make([]string, len(entries))
-	revisions := make([]string, len(entries))
+	names, named := scratch_array(store, string, len(entries), .Refuse_First_Array)
+	revisions, held := scratch_array(store, string, len(entries), .Refuse_Second_Array)
+	if !named || !held {
+		return .Io
+	}
 	for entry, i in entries {
 		names[i] = entry.key
 		revisions[i] = entry.revision
 	}
-	if !valid_revisions(scope, names, revisions) {
-		return .Invalid
-	}
+	check_revisions(scope, names, revisions) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_delete(conn.db, scope, entries, now_ms, out))
+	return publish(store, &conn, out.arena, apply_delete(conn.db, scope, entries, now_ms, out))
 }
 
 // Delete existing rows only if every live revision matches.
@@ -668,10 +719,14 @@ delete_entries :: proc(store: Store, id, scope: string, entries: []Reference, no
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_delete(store, id, scope, entries, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -690,11 +745,12 @@ apply_protect :: proc(db: rawptr, scope: string, entries: []Protection, now_ms: 
 		}
 		_ = execute(db, "UPDATE cache_entries SET protected=?3" + MATCH, scope, entry.key, flag_value(entry.protect)) or_return
 		row.protect = entry.protect
+		written := entry_of(scope, entry.key, row, limits) or_return
 		append(&results, Lookup {
 			key = strings.clone(entry.key),
 			status = "protected" if entry.protect else "released",
 			has_entry = true,
-			entry = entry_of(scope, entry.key, row, limits),
+			entry = written,
 		})
 	}
 	out.results = results[:]
@@ -704,28 +760,33 @@ apply_protect :: proc(db: rawptr, scope: string, entries: []Protection, now_ms: 
 
 @(private)
 run_protect :: proc(store: Store, id, scope: string, entries: []Protection, now_ms: i64, out: ^Result) -> Error {
-	names := make([]string, len(entries))
-	revisions := make([]string, len(entries))
+	names, named := scratch_array(store, string, len(entries), .Refuse_First_Array)
+	revisions, held := scratch_array(store, string, len(entries), .Refuse_Second_Array)
+	if !named || !held {
+		return .Io
+	}
 	for entry, i in entries {
 		names[i] = entry.key
 		revisions[i] = entry.revision
 	}
-	if !valid_revisions(scope, names, revisions) {
-		return .Invalid
-	}
+	check_revisions(scope, names, revisions) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_protect(conn.db, scope, entries, now_ms, out))
+	return publish(store, &conn, out.arena, apply_protect(conn.db, scope, entries, now_ms, out))
 }
 
 protect :: proc(store: Store, id, scope: string, entries: []Protection, now_ms: i64, allocator := context.allocator) -> (result: Result, err: Error) {
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_protect(store, id, scope, entries, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -749,9 +810,12 @@ run_reconcile :: proc(store: Store, id, scope, snapshot: string, now_ms: i64, ou
 		return .Invalid
 	}
 	refs := collect_references(snapshot, scope) or_return
+	if out.arena.latch.failed {
+		return .Io
+	}
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_reconcile(conn.db, scope, refs, now_ms, out))
+	return publish(store, &conn, out.arena, apply_reconcile(conn.db, scope, refs, now_ms, out))
 }
 
 // Protect exactly the rows a committed snapshot document retains.
@@ -759,10 +823,14 @@ reconcile :: proc(store: Store, id, scope, snapshot: string, now_ms: i64, alloca
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_reconcile(store, id, scope, snapshot, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -772,7 +840,7 @@ reconcile :: proc(store: Store, id, scope, snapshot: string, now_ms: i64, alloca
 // ---- exchange
 
 @(private)
-apply_exchange :: proc(db: rawptr, scope: string, item: Prepared, expected: Maybe(string), now_ms, max_output: i64, out: ^policy.Revision) -> Error {
+apply_exchange :: proc(db: rawptr, scope: string, item: Prepared, expected: Maybe(string), now_ms, max_output: i64, arena: ^Arena, out: ^policy.Revision) -> Error {
 	p := item
 	limits := read_policy(db) or_return
 	if !policy.fetched_admissible(p.fetched, now_ms, limits.ttl_seconds) {
@@ -801,24 +869,22 @@ apply_exchange :: proc(db: rawptr, scope: string, item: Prepared, expected: Mayb
 		return .Protected_Capacity
 	}
 	write_row(db, scope, p, string(revision[:]), seq) or_return
-	_ = evict(db, limits) or_return
+	_ = evict(db, limits, arena) or_return
 	out^ = revision
 	return .None
 }
 
 @(private)
-run_exchange :: proc(store: Store, id, scope: string, entry: Put, expected: Maybe(string), now_ms, max_output: i64, out: ^policy.Revision) -> Error {
+run_exchange :: proc(store: Store, id, scope: string, entry: Put, expected: Maybe(string), now_ms, max_output: i64, arena: ^Arena, out: ^policy.Revision) -> Error {
 	keys := [1]string{entry.key}
-	if !valid_batch(scope, keys[:], false) {
-		return .Invalid
-	}
+	check_batch(scope, keys[:], false) or_return
 	if want, ok := expected.?; ok && !policy.valid_revision(want) {
 		return .Invalid
 	}
 	item := prepare_put(entry) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_exchange(conn.db, scope, item, expected, now_ms, max_output, out))
+	return publish(store, &conn, arena, apply_exchange(conn.db, scope, item, expected, now_ms, max_output, arena, out))
 }
 
 // Replace one live row only when its revision matches. No expected revision
@@ -827,10 +893,14 @@ exchange :: proc(store: Store, id, scope: string, entry: Put, expected: Maybe(st
 	if !policy.valid_id(id, false) || now_ms < 0 || max_output < 1 || max_output > MAXIMUM_FRAME_BYTES {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	defer arena_destroy(arena)
 	context.allocator = scratch
-	err = run_exchange(store, id, scope, entry, expected, now_ms, max_output, &revision)
+	err = run_exchange(store, id, scope, entry, expected, now_ms, max_output, arena, &revision)
+	err = settled(arena, err)
 	if err != .None {
 		revision = {}
 	}

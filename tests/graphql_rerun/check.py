@@ -32,7 +32,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -45,6 +44,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FIX = ROOT / "tests" / "rerun_evidence" / "fixtures"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -59,6 +60,7 @@ HOME = RUN / "no-home"
 HOME.mkdir()
 ENV = {"PATH": "/usr/bin:/bin", "HOME": str(HOME), "TMPDIR": str(RUN), "TMP": str(RUN), "TEMP": str(RUN)}
 FAST = 90
+ANNOUNCE_SECONDS = 30.0
 FAILURES = []
 CHECKED = [0]
 LEAKS = []
@@ -239,60 +241,24 @@ class Case:
         return view
 
 
-class Host:
-    """One serve process with its announced URL."""
+class Host(one_shot.Host):
+    """One serve process, owned from its launch."""
 
-    def __init__(self, binary, tail, env=None, stdin_token=True):
-        self.token = hashlib.sha256(os.urandom(32)).hexdigest()
-        self.proc = subprocess.Popen([str(binary), *map(str, tail)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env={**ENV, **(env or {})}, cwd=RUN)
-        PROCS.append(self.proc)
-        self.proc.stdin.write(self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 30)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(m.group(1)) if m else None
+    def __init__(self, binary, tail, env=None):
+        super().__init__([str(binary), *map(str, tail)], {**ENV, **(env or {})}, RUN, seconds=ANNOUNCE_SECONDS)
 
-    def request(self, raw, timeout=FAST):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+    def bytes_of(self, body, token=None, host=None, auth=True):
+        return one_shot.request_bytes(self.port, body, (token or self.token) if auth else None, host)
 
-    def post(self, body, token=None, host=None, auth=True):
-        body = body if isinstance(body, bytes) else body.encode()
-        lines = [b"POST /graphql HTTP/1.1", f"Host: {host or '127.0.0.1:%d' % self.port}".encode(),
-                 b"Content-Type: application/json", f"Content-Length: {len(body)}".encode()]
-        if auth:
-            lines.append(f"Authorization: Bearer {token or self.token}".encode())
-        return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
+    def post(self, body, **kw):
+        """One request. Returns the reply. A failed transport is a failed check."""
+        reply, failure = self.request(self.bytes_of(body, **kw), FAST)
+        check(failure is None, f"the exchange failed: {failure}")
+        return reply
 
-    def finish(self, timeout=FAST):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        out = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+    def finish(self, seconds=FAST):
+        code, out, err = super().finish(seconds)
+        check(not self.echoed, one_shot.ECHOED)
         LEAKS.append((self.token, self.line + out + err))
         return code, out, err
 
@@ -314,25 +280,30 @@ def lineage_doc(child):
     return json.dumps({"query": f'query {{ sessionLineage(childId: "{child}") }}'})
 
 
-def parse(raw):
-    head, _, body = (raw or b"").partition(b"\r\n\r\n")
-    m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-    return (int(m.group(1)) if m else None), body.decode("utf-8", "replace")
+parse = one_shot.parse
 
 
-def exchange(srv, body, **kw):
-    """Send one request, reap the host and prove the listener is gone."""
-    if not check(srv.port is not None, f"no announced URL: {srv.line!r}"):
-        srv.finish(5)
-        return None, "", None
-    raw = srv.post(body, **kw)
-    code, out, err = srv.finish()
-    check(code is not None, "the one-shot host never exited")
+def check_listener_closed(port):
+    """A collected host no longer accepts a connection."""
     try:
-        socket.create_connection(("127.0.0.1", srv.port), timeout=2).close()
-        check(False, "the listener is still open after exit")
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        check(False, f"the listener on port {port} is still open after exit")
     except OSError:
         pass
+
+
+def exchange(srv, body, exits=(0, 1), **kw):
+    """Send one request, reap the host and prove the listener is gone. exits
+    are the statuses the host may end with: a signal, a timeout and, unless it
+    is asked for, the injected crash status are failures."""
+    with srv:
+        if not check(srv.port is not None, f"no announced URL: {srv.failure}"):
+            srv.finish(5)
+            return None, "", None
+        raw = srv.post(body, **kw)
+        code, out, err = srv.finish()
+    check(code in exits, f"the one-shot host ended {code}, wanted one of {exits}: {err[:200]!r}")
+    check_listener_closed(srv.port)
     status, text = parse(raw)
     LEAKS.append((srv.token, text))
     return status, text, code
@@ -428,19 +399,7 @@ def case_usage():
 
 def held_usage(c, tail):
     """Stdin stays open and silent, so only an exit before reading it can pass."""
-    p = subprocess.Popen([str(c.binary), "workflow", "serve", *map(str, tail)], stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-    PROCS.append(p)
-    try:
-        code = p.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.wait()
-        code = None
-    out, err = p.stdout.read(), p.stderr.read()
-    p.stdin.close()
-    p.stdout.close()
-    p.stderr.close()
+    code, out, err = one_shot.misuse([str(c.binary), "workflow", "serve", *map(str, tail)], ENV, RUN, seconds=30.0)
     check((code, out, err) == (2, b"", USAGE), f"exit 2 with usage {tail}: {code} {out!r} {err[:80]!r}")
 
 
@@ -570,9 +529,9 @@ def case_refusals():
         status, text, code = exchange(srv, rerun_doc(*ok), **kw)
         check(rerun_result(text) is None, f"{label}: no success")
         unchanged(c, before, n, label)
-    srv = Host(c.binary, serve_rerun_tail(c, *ok))
-    p = srv.post(b"")
-    code, out, err = srv.finish()
+    with Host(c.binary, serve_rerun_tail(c, *ok)) as srv:
+        p = srv.post(b"")
+        code, out, err = srv.finish()
     check(rerun_result(parse(p)[1]) is None, "empty body: no success")
     unchanged(c, before, n, "empty body")
     # Operand refusals at the owner. Nothing is created and nothing is launched.
@@ -618,13 +577,12 @@ def case_refusals():
         check(lineage_result(text) is None and rerun_result(text) is None, "a lineage server mounts only sessionLineage")
     unchanged(c, before, n, "lineage server other roots")
     # A second request on one attempt is never served.
-    srv = Host(c.binary, serve_rerun_tail(c, *ok))
-    first = srv.post(rerun_doc(*ok))
-    try:
-        late = srv.post(rerun_doc(*ok))
-    except OSError:
-        late = b""
-    code, out, err = srv.finish()
+    with Host(c.binary, serve_rerun_tail(c, *ok)) as srv:
+        # Both go out on their own connection, the second while the host is owned.
+        made, failure = srv.each([srv.bytes_of(rerun_doc(*ok))] * 2, FAST)
+        code, out, err = srv.finish()
+    check(failure is None and len(made) == 2, f"both connections were tried: {failure} {made}")
+    first, late = (made[0][0], made[1][0]) if len(made) == 2 else (b"", b"")
     check(rerun_result(parse(late)[1]) is None, "the second request is never served")
     check(rerun_result(parse(first)[1]) == "2" and len(c.launches()) == n + 1, "the one attempt derived one child with one launch")
     # An existing child is never recreated.
@@ -738,25 +696,60 @@ def case_damage():
     check(got is None and '"data"' not in text, "lineage of a damaged plain run is unavailable")
 
 
+def contend(launchers, body, thread_factory=threading.Thread):
+    """The contenders of one race: every request is in flight before any reply
+    is waited for, over the two workers of one_shot.race(). Every host is owned
+    until it is collected, then no announced port may accept a connection.
+    Returns a Trip per contender; an error of a worker is raised."""
+    hosts = []
+    try:
+        for launch in launchers:
+            hosts.append(launch())
+        return one_shot.race(hosts, body, seconds=FAST, thread_factory=thread_factory)
+    finally:
+        for host in hosts:
+            host.close()
+        for host in hosts:
+            if host.port is not None:
+                check_listener_closed(host.port)
+
+
+def one_winner(trips, child):
+    """Whether three complete exchanges gave one derived child and two times the
+    fixed refusal. A contender without a clean reply is no loser."""
+    if len(trips) != 3 or any(t is None or t.failure is not None or t.status != 200 or t.code != 0 for t in trips):
+        return False
+    return (sum(rerun_result(t.body) == child for t in trips) == 1
+            and sum(t.body == REFUSAL for t in trips) == 2)
+
+
 def case_race():
     c = chain_parent()
     rev = c.revision("1")
     n = len(c.launches())
-    results = []
-
-    def attempt():
-        results.append(gql_rerun(c, "1", "2", "start", rev))
-
-    threads = [threading.Thread(target=attempt) for _ in range(3)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=FAST * 2)
-    wins = [r for r in results if r[0] == "2"]
-    check(len(results) == 3 and len(wins) == 1, f"one winner for one child id: {[r[0] for r in results]}")
+    tail = serve_rerun_tail(c, "1", "2", "start", rev)
+    trips = contend([lambda: Host(c.binary, tail)] * 3, rerun_doc("1", "2", "start", rev))
+    check(one_winner(trips, "2"), f"one winner for one child id: {trips}")
     check(len(c.launches()) - n == 1, "the race launched exactly one provider call")
     raw, lin, proc = c.lineage_raw("2")
     check(lin is not None and lin["parent"] == "1", "the winner is a confirmed child")
+
+
+def disconnect_after_commit(srv, body, journal):
+    """One request on a connection that stays open until journal exists and then
+    leaves without reading. Returns (whether it appeared, the failure of the
+    host, its exit status); an error while waiting is raised."""
+    committed = []
+
+    def disconnect(port):
+        with socket.create_connection(("127.0.0.1", port), timeout=FAST) as client:
+            client.sendall(srv.bytes_of(body))
+            committed.append(wait_for(journal))
+        return []
+
+    _, failure = srv.converse(disconnect, FAST)
+    code, _, _ = srv.finish()
+    return committed, failure, code
 
 
 def case_injected():
@@ -788,7 +781,7 @@ def case_injected():
     rev = c.revision("1")
     n = len(c.launches())
     srv = Host(DRIVER, serve_rerun_tail(c, "1", "2", "start", rev), env={"RH_CRASH_POINT": "rerun_after_reserve"})
-    status, text, code = exchange(srv, rerun_doc("1", "2", "start", rev))
+    status, text, code = exchange(srv, rerun_doc("1", "2", "start", rev), exits=(42,))
     check(rerun_result(text) is None, "a crash after reservation: no success")
     check(host_dir(c.store, 2).is_dir() and not journal_dir(c.store, 2).exists(), "a crash after reservation keeps the reservation")
     got, status, text, code = gql_rerun(c, "1", "2", "start", rev)
@@ -804,15 +797,11 @@ def case_injected():
     c = chain_parent(DRIVER)
     rev = c.revision("1")
     n = len(c.launches())
-    srv = Host(DRIVER, serve_rerun_tail(c, "1", "2", "start", rev))
-    s = socket.create_connection(("127.0.0.1", srv.port), timeout=FAST)
-    body = rerun_doc("1", "2", "start", rev).encode()
-    s.sendall(b"\r\n".join([b"POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{srv.port}".encode(), b"Content-Type: application/json",
-                            f"Content-Length: {len(body)}".encode(), f"Authorization: Bearer {srv.token}".encode()]) + b"\r\n\r\n" + body)
-    check(wait_for(journal_dir(c.store, 2)), "the disconnected request commits its child")
-    s.close()
-    code, out, err = srv.finish()
-    check(code is not None, "the host exits after a disconnect")
+    with Host(DRIVER, serve_rerun_tail(c, "1", "2", "start", rev)) as srv:
+        committed, failure, code = disconnect_after_commit(srv, rerun_doc("1", "2", "start", rev),
+                                                           journal_dir(c.store, 2))
+    check(committed == [True], "the disconnected request commits its child")
+    check(failure is None and code in (0, 1), f"the host exits after a disconnect: {code} {failure}")
     check(host_dir(c.store, 2).exists(), "the disconnected request was still committed")
     after = tree(c.store)
     got, status, text, code = gql_rerun(c, "1", "2", "start", rev)
@@ -845,6 +834,7 @@ def main():
             fn()
             print(f"{'ok  ' if len(FAILURES) == before else 'FAIL'} {name} ({Path(BIN).parent.name})", flush=True)
     finally:
+        one_shot.close_all()
         cleanup()
     # No launch secret appears in anything a process printed.
     for token, text in LEAKS:
@@ -857,4 +847,5 @@ def main():
     print("graphql rerun acceptance ok")
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -61,16 +61,19 @@ Folder :: enum u8 {
 }
 
 Data :: struct {
-	stamp:   u64, // changes exactly when rows or profile change; from 1
+	stamp:   u64, // changes exactly when rows, profile or store folder change; from 1
 	profile: instances.Text,
 	folder:  Folder,
 	rows:    []Row, // user then project, each in identity order
 	detail:  Detail,
+	// The one key that stops the newest run of detail, 0 when none is offered.
+	// No key is issued twice.
+	stop:    u64,
 }
 
 VERB_SHOW :: u8(1) // key: screenfence key of a row
 VERB_REMOVE :: u8(2) // key: screenfence key of a row
-VERB_STOP :: u8(3) // key: session
+VERB_STOP :: u8(3) // key: Data.stop
 
 Code :: enum u8 {
 	Done,
@@ -95,11 +98,14 @@ Stamp :: struct {
 	seconds, nanoseconds: i64,
 }
 
-// The strings are borrowed for one call.
+// The strings are borrowed for one call. root is the device and inode of the
+// store folder whose rows were published: another folder under the same path is
+// refused, and so is a zero pin.
 Who :: struct {
 	profile:  string,
 	scope:    instances.Scope,
 	identity: string,
+	root:     instances.Root_Pin,
 }
 
 // The effects of the reader. Production binds screenprofiles, instances and
@@ -107,8 +113,9 @@ Who :: struct {
 Store :: struct {
 	user:    rawptr,
 	profile: proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
-	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp),
-	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, a: mem.Allocator) -> instances.Result,
+	// The image, and the pin of the folder that holds it; both zero when absent.
+	place:   proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp, instances.Root_Pin),
+	list:    proc(user: rawptr, home, profile: string, scope: instances.Scope, root: instances.Root_Pin, a: mem.Allocator) -> instances.Result,
 	show:    proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> instances.Result,
 	runs:    proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error,
 	remove:  proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.Allocator) -> instances.Error,

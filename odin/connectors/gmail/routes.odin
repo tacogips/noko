@@ -11,87 +11,55 @@ import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 
-// Fields are printed in mask order.
+// The targets are written out with their field masks already encoded, so a
+// target without an id needs no memory and one with an id is one checked
+// allocation: it is whole or absent. Fields are printed in mask order.
+PROFILE_TARGET :: API_PREFIX + "profile?fields=emailAddress%2CmessagesTotal%2CthreadsTotal%2ChistoryId"
+LABELS_TARGET :: API_PREFIX + "labels?fields=labels%28id%2Cname%2Ctype%2CmessageListVisibility%2ClabelListVisibility%2Ccolor%28textColor%2CbackgroundColor%29%29"
 @(private)
-PROFILE_MASK :: "emailAddress,messagesTotal,threadsTotal,historyId"
+THREAD_QUERY :: "?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29"
 @(private)
-LABELS_MASK :: "labels(id,name,type,messageListVisibility,labelListVisibility,color(textColor,backgroundColor))"
-@(private)
-THREAD_MASK :: "id,historyId,snippet,messages(id,threadId,snippet)"
+ATTACHMENT_QUERY :: "?fields=size%2Cdata"
 @(private)
 THREADS_MASK :: "threads(id,snippet,historyId),nextPageToken,resultSizeEstimate"
 
+// The parts as one target. Storage, with no target, without memory.
 @(private)
-mask_target :: proc(b: ^strings.Builder, mask: string) {
-	strings.write_string(b, "fields=")
-	encode_query_value(b, mask)
+join_target :: proc(parts: []string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	made, err := strings.concatenate(parts, allocator)
+	if err != nil {return "", .Storage}
+	return made, .Ok
 }
 
-profile_target :: proc(allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "profile?")
-	mask_target(&b, PROFILE_MASK)
-	return strings.to_string(b)
+// Invalid for an id that may not enter a path.
+thread_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	if !valid_id(id) {return "", .Invalid}
+	return join_target({API_PREFIX, "threads/", id, THREAD_QUERY}, allocator)
 }
 
-labels_target :: proc(allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "labels?")
-	mask_target(&b, LABELS_MASK)
-	return strings.to_string(b)
+threads_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, st: Status) {
+	return list_page_target("threads", first, after, q, has_q, THREADS_MASK, allocator)
 }
 
-thread_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if !valid_id(id) {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "threads/")
-	strings.write_string(&b, id)
-	strings.write_string(&b, "?format=minimal&")
-	mask_target(&b, THREAD_MASK)
-	return strings.to_string(b), true
-}
-
-threads_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if first < 1 || first > MAX_FIRST || len(after) > MAX_TEXT || len(q) > MAX_TEXT {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "threads?maxResults=")
-	strings.write_int(&b, first)
-	if len(after) > 0 {
-		strings.write_string(&b, "&pageToken=")
-		encode_query_value(&b, after)
-	}
-	if has_q {
-		strings.write_string(&b, "&q=")
-		encode_query_value(&b, q)
-	}
-	strings.write_byte(&b, '&')
-	mask_target(&b, THREADS_MASK)
-	return strings.to_string(b), true
-}
-
-attachment_target :: proc(message, id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
+attachment_target :: proc(message, id: string, allocator: mem.Allocator) -> (target: string, st: Status) {
 	// id is a provider attachment id, or "p." and a part id in a collection.
-	if !valid_id(message) || !valid_attachment_id(id) {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "messages/")
-	strings.write_string(&b, message)
-	strings.write_string(&b, "/attachments/")
-	strings.write_string(&b, id)
-	strings.write_byte(&b, '?')
-	mask_target(&b, "size,data")
-	return strings.to_string(b), true
+	if !valid_id(message) || !valid_attachment_id(id) {return "", .Invalid}
+	return join_target({API_PREFIX, "messages/", message, "/attachments/", id, ATTACHMENT_QUERY}, allocator)
 }
 
-// keys_unique rejects any object that repeats a key. The scan is bounded by the
-// body and the nesting limit. A key with an escape is refused because two
-// spellings could name one key. Strings are skipped with escapes honored.
+// Preflight runs made by this thread. Tests read it.
+@(private, thread_local)
+preflights: int
+
+// keys_unique is the one preflight of parse_object. It rejects nesting beyond
+// MAX_JSON_DEPTH, a delimiter that does not close its own opener and any object
+// that repeats a key. The scan is bounded by the body and the nesting limit. A
+// key with an escape is refused because two spellings could name one key.
+// Strings are skipped with escapes honored. A key that cannot be recorded for
+// lack of memory refuses the body.
 @(private)
 keys_unique :: proc(body: []u8) -> bool {
+	when ODIN_TEST {preflights += 1}
 	Frame :: struct {
 		is_obj:   bool,
 		want_key: bool,
@@ -118,7 +86,7 @@ keys_unique :: proc(body: []u8) -> bool {
 				k := transmute(string)key
 				if seen[n - 1] == nil {seen[n - 1] = make(map[string]struct {}, context.temp_allocator)}
 				if k in seen[n - 1] {return false}
-				seen[n - 1][k] = {}
+				if _, err := map_insert(&seen[n - 1], k, struct {}{}); err != nil {return false}
 				frames[n - 1].want_key = false
 			}
 		case '{', '[':
@@ -128,7 +96,7 @@ keys_unique :: proc(body: []u8) -> bool {
 			if obj && seen[n] != nil {clear(&seen[n])}
 			n += 1
 		case '}', ']':
-			if n == 0 {return false}
+			if n == 0 || frames[n - 1].is_obj != (body[i] == '}') {return false}
 			n -= 1
 		case ',':
 			if n > 0 && frames[n - 1].is_obj {frames[n - 1].want_key = true}
@@ -147,12 +115,13 @@ int_field :: proc(o: json.Object, name: string, max: int) -> (n: int, ok: bool) 
 }
 
 // next_token reads an optional continuation. It borrows from the parsed value.
-// A present but empty or oversized token is invalid.
+// Absent is the end. A present value must be one that --after accepts, so that
+// a published or stored token can always be given back.
 next_token :: proc(o: json.Object) -> (next: string, ok: bool) {
 	token, has := o["nextPageToken"]
 	if !has {return "", true}
 	t, is_str := token.(json.String)
-	if !is_str || len(t) == 0 || len(t) > MAX_TEXT {return "", false}
+	if !is_str || !valid_text(string(t)) {return "", false}
 	return string(t), true
 }
 
@@ -338,6 +307,15 @@ write_label :: proc(out: ^strings.Builder, l: Label) {
 	strings.write_byte(out, '}')
 }
 
+// Records one id of an answer in its set of ids. Bad_Response when it is there
+// already, Storage when the set cannot keep it: a forgotten id would let a
+// repeat through.
+add_id :: proc(seen: ^map[string]struct {}, id: string) -> Status {
+	if id in seen^ {return .Bad_Response}
+	if _, err := map_insert(seen, id, struct {}{}); err != nil {return .Storage}
+	return .Ok
+}
+
 // project_labels keeps the selected label fields. An absent list means no
 // labels. Ids must be unique. The whole list is checked before any is written.
 project_labels :: proc(body: []u8, out: ^strings.Builder) -> Status {
@@ -357,8 +335,8 @@ project_labels :: proc(body: []u8, out: ^strings.Builder) -> Status {
 		lo, is_obj := item.(json.Object)
 		if !is_obj {return .Bad_Response}
 		l, valid := label_fields(lo)
-		if !valid || l.id in seen {return .Bad_Response}
-		seen[l.id] = {}
+		if !valid {return .Bad_Response}
+		if st := add_id(&seen, l.id); st != .Ok {return st}
 	}
 	strings.write_string(out, "{\"labels\":[")
 	for item, i in arr {
@@ -413,8 +391,7 @@ project_thread :: proc(body: []u8, want_id: string, out: ^strings.Builder) -> St
 		parent, ok_parent := string_field(mo, "threadId")
 		if !ok_mid || !ok_parent || !valid_id(mid) || parent != id {return .Bad_Response}
 		if _, fine := extra_fields(mo, false); !fine {return .Bad_Response}
-		if mid in seen {return .Bad_Response}
-		seen[mid] = {}
+		if st := add_id(&seen, mid); st != .Ok {return st}
 	}
 	strings.write_string(out, "{\"id\":")
 	write_json_string(out, id)
@@ -463,9 +440,9 @@ project_threads :: proc(body: []u8, max_items: int, out: ^strings.Builder) -> St
 		to, is_obj := item.(json.Object)
 		if !is_obj {return .Bad_Response}
 		id, ok_id := string_field(to, "id")
-		if !ok_id || !valid_id(id) || id in seen {return .Bad_Response}
+		if !ok_id || !valid_id(id) {return .Bad_Response}
 		if _, fine := extra_fields(to, true); !fine {return .Bad_Response}
-		seen[id] = {}
+		if st := add_id(&seen, id); st != .Ok {return st}
 	}
 	strings.write_string(out, "{\"threads\":[")
 	for item, i in arr {
@@ -489,19 +466,36 @@ project_threads :: proc(body: []u8, max_items: int, out: ^strings.Builder) -> St
 	return .Ok
 }
 
-// reason_of_body names why the provider refused. It searches for fixed words;
-// the body is never printed or kept.
+// reason_of_body names why the provider refused. Only the exact reason words of
+// error.errors[] and error.details[] count, so prose that quotes a word does
+// not. A body that is over the cap or not sound JSON names no reason. The body
+// is never printed or kept.
 reason_of_body :: proc(status: int, body: []u8) -> Reason {
 	if status == 429 {return .Rate}
-	text := string(body)
-	for word in ([]string{"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"}) {
-		if strings.contains(text, word) {return .Rate}
+	value, o, ok := parse_object(body, MAX_ERROR_BODY, context.temp_allocator)
+	if !ok {return .None}
+	defer json.destroy_value(value, context.temp_allocator)
+	error, is_obj := o["error"].(json.Object)
+	if !is_obj {return .None}
+	found: bit_set[Reason]
+	for name in ([]string{"errors", "details"}) {
+		list, _ := error[name].(json.Array)
+		for item in list {
+			entry, _ := item.(json.Object)
+			word, _ := string_field(entry, "reason")
+			switch word {
+			case "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded":
+				found += {.Rate}
+			case "accessNotConfigured", "SERVICE_DISABLED":
+				found += {.Api_Disabled}
+			case "insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT":
+				found += {.Scope}
+			}
+		}
 	}
-	for word in ([]string{"accessNotConfigured", "SERVICE_DISABLED"}) {
-		if strings.contains(text, word) {return .Api_Disabled}
-	}
-	for word in ([]string{"insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}) {
-		if strings.contains(text, word) {return .Scope}
+	// A limit is named before a disabled API, and that before a missing scope.
+	for reason in ([]Reason{.Rate, .Api_Disabled, .Scope}) {
+		if reason in found {return reason}
 	}
 	return .None
 }
@@ -516,8 +510,16 @@ base64url_decoded_len :: proc(s: string) -> (n: int, ok: bool) {
 		l -= 1
 		pad += 1
 	}
-	if pad > 0 && (l + pad) % 4 != 0 {return 0, false}
-	for c in transmute([]u8)s[:l] {
+	return base64url_length(s[:l], pad)
+}
+
+// The one length rule of base64url: text followed by pad "=" signs. Padding is
+// optional; where there is any it completes the last group of four.
+@(private)
+base64url_length :: proc(text: string, pad: int) -> (n: int, ok: bool) {
+	l := len(text)
+	if pad < 0 || pad > 2 || (pad > 0 && (l + pad) % 4 != 0) {return 0, false}
+	for c in transmute([]u8)text {
 		ok_c := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 		if !ok_c {return 0, false}
 	}

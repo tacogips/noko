@@ -93,6 +93,11 @@ sqlite_bound_head_roundtrip :: proc(t: ^testing.T) {
  testing.expect(t, sqlite3_open(":memory:", &db) == 0)
  defer _ = sql_close(db)
  testing.expect(t, sql_execute(db, catalog_schema[1]) == .None)
+ missing_owner := Owner{db = db}
+ _, _, missing_err := query_head(&missing_owner, "workflow.test")
+ testing.expect_value(t, missing_err, Error.Corrupt)
+ for sql, i in catalog_schema { if i != 1 { testing.expect(t, sql_execute(db, sql) == .None) } }
+ testing.expect(t, sql_execute(db, "INSERT INTO meta VALUES(1, X'2A000000000000000000000000000000', 1, 7)") == .None)
  stmt, err := sql_prepare(db, "INSERT INTO heads VALUES(?1, 7, 2, 1, 1, 0)")
  testing.expect(t, err == .None)
  if err != .None { return }
@@ -103,7 +108,7 @@ sqlite_bound_head_roundtrip :: proc(t: ^testing.T) {
  owner := Owner{db = db}
  owner.root.authority[0] = 42
  head, exists, query_err := query_head(&owner, id)
- testing.expect(t, query_err == .None && exists && head.key.id == id && head.key.authority[0] == 42 && head.key.sequence == 7 && head.ordinal == 2 && head.live && head.user_owned && !head.claimed)
+ testing.expect(t, query_err == .None && exists && head.key.id == id && head.key.authority[0] == 42 && head.key.sequence == 7 && head.ordinal == 2 && head.live && head.user_owned && !head.claimed && !head.inactive)
  _, exists, query_err = query_head(&owner, "missing")
  testing.expect(t, query_err == .None && !exists)
 }

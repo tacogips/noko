@@ -10,8 +10,10 @@ import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import catalog "../catalog"
 
 BASE_TIME :: u64(1_800_000_000)
@@ -21,6 +23,8 @@ Fake :: struct {
 	clock_ok:  bool,
 	cancelled: bool,
 	ticks:     u64, // added to now after every read of the clock
+	script:    []u64, // borrowed; when set, the answers in order, the last repeating
+	read:      int,
 }
 
 fake_env :: proc(f: ^Fake, a: runtime.Allocator) -> Env {
@@ -28,6 +32,11 @@ fake_env :: proc(f: ^Fake, a: runtime.Allocator) -> Env {
 		ctx = f,
 		now = proc(ctx: rawptr) -> (u64, bool) {
 			x := (^Fake)(ctx)
+			if len(x.script) > 0 {
+				v := x.script[min(x.read, len(x.script) - 1)]
+				x.read += 1
+				return v, x.clock_ok
+			}
 			v := x.now
 			x.now += x.ticks
 			return v, x.clock_ok
@@ -41,7 +50,6 @@ new_fake :: proc() -> Fake {
 	return Fake{now = BASE_TIME, clock_ok = true}
 }
 
-@(private = "file")
 fixture :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8, suffix: string) -> string {
 	parent := posix.realpath(".raven", raw_data(buf[:]))
 	if parent == nil {testing.fail_now(t, "cannot resolve .raven")}
@@ -52,7 +60,6 @@ fixture :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8, suffix: string) -> 
 	return string(buf[:n + len(suffix)])
 }
 
-@(private = "file")
 write_file :: proc(dir, name: string, data: []u8, mode: u16) -> bool {
 	path := fmt.ctprintf("%s/%s", dir, name)
 	fd := posix.open(path, {.CREAT, .EXCL, .WRONLY}, transmute(posix.mode_t)mode)
@@ -71,7 +78,6 @@ overwrite_file :: proc(dir, name: string, data: []u8) -> bool {
 	return int(posix.write(fd, raw_data(data), uint(len(data)))) == len(data)
 }
 
-@(private = "file")
 two_page_pdf :: proc(a: runtime.Allocator) -> []u8 {
 	objects := [5]string {
 		"<< /Type /Catalog /Pages 2 0 R >>",
@@ -97,10 +103,16 @@ two_page_pdf :: proc(a: runtime.Allocator) -> []u8 {
 	return out
 }
 
-@(private = "file")
 hex_of :: proc(d: Digest) -> string {
 	buf := make([]u8, 2 * DIGEST_BYTES, context.temp_allocator)
 	return hex_encode(d, buf)
+}
+
+// Installs p as this thread's handler observation and returns the one it replaces.
+observe :: proc(p: ^Handler_Probe) -> ^Handler_Probe {
+	previous := handler_probe
+	handler_probe = p
+	return previous
 }
 
 @(test)
@@ -117,6 +129,35 @@ pins_match_the_immutable_table :: proc(t: ^testing.T) {
 		testing.expectf(t, lok && l == c, "pins.lock line must read: pin %s %d %s", r.id, r.release, hex_of(c))
 	}
 	testing.expect_value(t, len(locked_vendor()), 40)
+}
+
+@(test)
+one_listing_hashes_each_shared_source_once :: proc(t: ^testing.T) {
+	// The first route's first release gets an expected digest with one changed hex digit.
+	victim, _ := catalog.registration_at(0)
+	expected, found := locked_pin(victim.id, victim.release)
+	if !testing.expect(t, found, "no locked pin") {return}
+	right := hex_of(expected)
+	wrong := fmt.tprintf("%s%s", "1" if right[:1] == "0" else "0", right[1:])
+	lock, _ := strings.replace(PINS_LOCK, right, wrong, 1, context.temp_allocator)
+	testing.expect(t, lock != PINS_LOCK)
+
+	cache: Pin_Cache
+	bad: Pin_Cache
+	for i in 0 ..< catalog.REG_COUNT {
+		r, _ := catalog.registration_at(i)
+		// The uncached public path is the oracle.
+		computed, ok := computed_pin(r.id, r.release)
+		testing.expect(t, ok)
+		_, why := verified_pin(r.id, r.release)
+		pin, verified := listed_pin(r, PINS_LOCK, &cache)
+		testing.expectf(t, pin == computed && verified == (why == .None), "row %d differs", i)
+		pin, verified = listed_pin(r, lock, &bad)
+		testing.expectf(t, pin == computed, "row %d: the expected digest changed the computed pin", i)
+		testing.expectf(t, verified == (why == .None && i != 0), "row %d: verified %v", i, verified)
+	}
+	testing.expect_value(t, cache.adapter_hashes, 2)
+	testing.expect_value(t, cache.impl_hashes, 2)
 }
 
 @(test)
@@ -140,8 +181,71 @@ registrations_are_closed :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+PUBLICATIONS :: 16
+
+// One worker's store and counter. The test owns everything pointed to and joins
+// every worker before it returns.
+@(private = "file")
+Publisher :: struct {
+	store:        ^Store,
+	ready, start: ^sync.Sema,
+	published:    ^int, // written by one worker, read after its join
+}
+
+@(private = "file")
+publisher :: proc(job: Publisher) {
+	sync.sema_post(job.ready)
+	sync.sema_wait(job.start)
+	for _ in 0 ..< PUBLICATIONS {
+		if p, why := publish(job.store, job.store.img, false); p == .Done && why == .None {
+			job.published^ += 1
+		}
+	}
+}
+
+// Two stores have their own locks and share only the stage numbering. Run it
+// under the thread sanitizer to see an unsynchronised counter.
+@(private = "file")
+stores_publish_side_by_side :: proc(t: ^testing.T) {
+	stores: [2]Store
+	defer for &s in stores {store_close(&s)}
+	for &s in stores {
+		buf: [posix.PATH_MAX + 1]u8
+		dir := fixture(t, &buf, "/connector-pair.XXXXXXXX")
+		_, why := op_create(dir)
+		testing.expect_value(t, why, Reason.None)
+		if !testing.expect_value(t, store_open(&s, dir, false), Reason.None) {return}
+	}
+	ready, start: sync.Sema
+	published: [2]int
+	workers: [2]^thread.Thread
+	before := sync.atomic_load(&staging_seq)
+	started := 0
+	for i in 0 ..< len(workers) {
+		// lifetime: the stores, semaphores and counters are this frame's; both
+		// workers are joined below.
+		worker := thread.create_and_start_with_poly_data(Publisher{&stores[i], &ready, &start, &published[i]}, publisher)
+		if !testing.expect(t, worker != nil, "no thread") {break}
+		workers[i] = worker
+		started += 1
+	}
+	for _ in 0 ..< started {sync.sema_wait(&ready)}
+	sync.sema_post(&start, started)
+	for worker in workers[:started] {thread.destroy(worker)}
+	testing.expect_value(t, published, [2]int{PUBLICATIONS, PUBLICATIONS})
+	testing.expect(t, sync.atomic_load(&staging_seq) - before >= 2 * PUBLICATIONS, "a stage number was taken twice")
+	for &s in stores {
+		path_buf: [MAX_PATH_BYTES + 1]u8
+		path := string(path_buf[:copy(path_buf[:], store_path(&s))])
+		store_close(&s)
+		testing.expect_value(t, store_open(&s, path, false), Reason.None)
+	}
+}
+
 @(test)
 store_create_reopen_contention_and_unsafe_heads :: proc(t: ^testing.T) {
+	stores_publish_side_by_side(t)
 	buf: [posix.PATH_MAX + 1]u8
 	dir := fixture(t, &buf, "/connector-store.XXXXXXXX")
 	s: Store
@@ -227,7 +331,6 @@ inspect :: proc(t: ^testing.T, l: ^Lab, route: int, env: Env) -> Inspection {
 	return ins
 }
 
-@(private = "file")
 invoke_in :: proc(l: ^Lab, route: int, args: Args, env: Env) -> (string, Reason) {
 	s: Store
 	if why := store_open(&s, l.store, false); why != .None {return "", why}
@@ -235,12 +338,11 @@ invoke_in :: proc(l: ^Lab, route: int, args: Args, env: Env) -> (string, Reason)
 	a := args
 	a.store_id = l.id
 	inv, why := op_invoke(&s, route, a, env)
-	defer invocation_release(&inv, env.allocator)
+	defer invocation_release(&inv)
 	if why != .None {return "", why}
 	return strings.clone(string(inv.envelope), context.temp_allocator), .None
 }
 
-@(private = "file")
 resolve_in :: proc(l: ^Lab, route: int, args: Args, env: Env) -> Reason {
 	s: Store
 	if why := store_open(&s, l.store, false); why != .None {return why}
@@ -252,7 +354,6 @@ resolve_in :: proc(l: ^Lab, route: int, args: Args, env: Env) -> Reason {
 }
 
 // Install, activate and return the generation and pin after activation.
-@(private = "file")
 bring_up :: proc(t: ^testing.T, l: ^Lab, route: int, release: u32, file: string, content: []u8, expires: u64, env: Env) -> Args {
 	pin, pw := verified_pin(route_id(route), release)
 	testing.expect_value(t, pw, Reason.None)
@@ -285,10 +386,27 @@ every_route_and_release_end_to_end :: proc(t: ^testing.T) {
 			testing.expect(t, ins.live && ins.verified)
 			testing.expect_value(t, ins.slot.release, release)
 			testing.expect_value(t, resolve_in(&lab, route, a, env), Reason.None)
-			handler_calls_reset()
+			// Two observations, interleaved: each counts only the dispatches made while
+			// it is installed, one per invocation.
+			tag := catalog.Handler(route + 1)
+			first, second: Handler_Probe
+			outer := observe(&first)
+			defer observe(outer)
 			out, why := invoke_in(&lab, route, a, env)
 			testing.expect_value(t, why, Reason.None)
-			testing.expect_value(t, handler_call_count(catalog.Handler(route + 1)), u32(1))
+			testing.expect_value(t, first.calls[tag], u32(1))
+			observe(&second)
+			_, why = invoke_in(&lab, route, a, env)
+			testing.expect_value(t, why, Reason.None)
+			testing.expect_value(t, second.calls[tag], u32(1))
+			testing.expect_value(t, first.calls[tag], u32(1))
+			second = {}
+			testing.expect_value(t, first.calls[tag], u32(1))
+			observe(&first)
+			_, why = invoke_in(&lab, route, a, env)
+			testing.expect_value(t, why, Reason.None)
+			testing.expect_value(t, first.calls[tag], u32(2))
+			testing.expect_value(t, second.calls[tag], u32(0))
 			start := strings.index(out, `"result":`) + len(`"result":`)
 			end := strings.index(out, `,"receipt":`)
 			testing.expect(t, start > 0 && end > start)
@@ -308,10 +426,10 @@ every_route_and_release_end_to_end :: proc(t: ^testing.T) {
 			changed := "name,value\nalpha,43\n"
 			if route != 2 {
 				testing.expect(t, overwrite_file(lab.input, file, transmute([]u8)changed))
-				handler_calls_reset()
+				first = {}
 				_, why = invoke_in(&lab, route, a, env)
 				testing.expect_value(t, why, Reason.Target_Changed)
-				testing.expect_value(t, handler_call_count(catalog.Handler(route + 1)), u32(0))
+				testing.expect_value(t, first.calls[tag], u32(0))
 			}
 		}
 	}
@@ -401,9 +519,19 @@ refusals_run_zero_handlers :: proc(t: ^testing.T) {
 	a := bring_up(t, &lab, route, 2, "a.csv", content, BASE_TIME + 3600, env)
 	zero :: proc(t: ^testing.T, what: string, why, want: Reason) {
 		testing.expectf(t, why == want, "%s: %v want %v", what, why, want)
-		testing.expectf(t, handler_call_count(.Anydoc_Convert) == 0, "%s dispatched", what)
+		testing.expectf(t, handler_probe != nil && handler_probe.calls[.Anydoc_Convert] == 0, "%s dispatched", what)
 	}
-	handler_calls_reset()
+	probe, control: Handler_Probe
+	outer := observe(&probe)
+	defer observe(outer)
+	// The route does dispatch, so a zero below is a refusal and not a lost count.
+	observe(&control)
+	_, admitted := invoke_in(&lab, route, a, env)
+	testing.expect_value(t, admitted, Reason.None)
+	testing.expect_value(t, control.calls[.Anydoc_Convert], u32(1))
+	testing.expect_value(t, probe.calls[.Anydoc_Convert], u32(0))
+	control = {}
+	observe(&probe)
 	bad := a
 	bad.pin[0] ~= 1
 	_, why := invoke_in(&lab, route, bad, env)
@@ -452,7 +580,7 @@ refusals_run_zero_handlers :: proc(t: ^testing.T) {
 	_ = posix.unlink(fmt.ctprintf("%s/a.csv", lab.input))
 	_ = posix.rename(fmt.ctprintf("%s/moved.csv", lab.input), fmt.ctprintf("%s/a.csv", lab.input))
 	// The renames moved the change time, so the old grant names another target.
-	handler_calls_reset()
+	probe = {}
 	_, why = invoke_in(&lab, route, a, env)
 	zero(t, "renamed", why, .Target_Changed)
 	// Grant the restored file again and show that it is admitted.
@@ -462,9 +590,11 @@ refusals_run_zero_handlers :: proc(t: ^testing.T) {
 		slot, why = change(t, l, .Activate, route, Args{generation = slot.generation, pin = old.pin, dir = old.dir, leaf = old.leaf, content = sha256(content), expires = BASE_TIME + 3600}, env)
 		testing.expect_value(t, why, Reason.None)
 		next := Args{generation = slot.generation, pin = old.pin, dir = old.dir, leaf = old.leaf}
+		handler_probe^ = {}
 		_, why = invoke_in(l, route, next, env)
 		testing.expect_value(t, why, Reason.None)
-		handler_calls_reset()
+		testing.expect_value(t, handler_probe.calls[.Anydoc_Convert], u32(1))
+		handler_probe^ = {}
 		return next
 	}
 	a = rebind(t, &lab, route, a, content, env)
@@ -552,10 +682,12 @@ limits_have_exact_boundaries_per_release :: proc(t: ^testing.T) {
 	slot, why := change(t, &lab, .Install, route, Args{pin = pin1, release = 1}, env)
 	testing.expect_value(t, why, Reason.None)
 	// Release 1 refuses to approve it, before any handler.
-	handler_calls_reset()
+	probe: Handler_Probe
+	outer := observe(&probe)
+	defer observe(outer)
 	_, why = change(t, &lab, .Activate, route, Args{generation = slot.generation, pin = pin1, dir = lab.input, leaf = "big.txt", content = sha256(data), expires = BASE_TIME + 60}, env)
 	testing.expect_value(t, why, Reason.Limit)
-	testing.expect_value(t, handler_call_count(.Anydoc_Convert), u32(0))
+	testing.expect_value(t, probe.calls[.Anydoc_Convert], u32(0))
 	// Cap and cap minus one are accepted, cap plus one is not.
 	exact := make([]u8, int(catalog.RELEASE_1_INPUT_BYTES))
 	defer delete(exact)
@@ -594,10 +726,12 @@ malformed_inputs_fail_without_confirmation :: proc(t: ^testing.T) {
 	content := transmute([]u8)bad_pdf
 	testing.expect(t, write_file(lab.input, "bad.pdf", content, 0o600))
 	a := bring_up(t, &lab, 2, 2, "bad.pdf", content, BASE_TIME + 60, env)
-	handler_calls_reset()
+	probe: Handler_Probe
+	outer := observe(&probe)
+	defer observe(outer)
 	_, why := invoke_in(&lab, 2, a, env)
 	testing.expect_value(t, why, Reason.Handler)
-	testing.expect_value(t, handler_call_count(.Pdf_Info), u32(1))
+	testing.expect_value(t, probe.calls[.Pdf_Info], u32(1))
 	// A file whose suffix is outside the host's textual formats is refused by the handler.
 	lab2: Lab
 	lab_make(t, &lab2)
@@ -618,6 +752,86 @@ malformed_inputs_fail_without_confirmation :: proc(t: ^testing.T) {
 	testing.expect_value(t, why, Reason.Handler)
 }
 
+// A grant issued at 100, a watermark of 150 and an expiry at 200, all after
+// BASE_TIME. No read of one operation may go back, below the watermark or below
+// the read before it.
+@(test)
+a_clock_that_goes_back_is_refused_at_every_read :: proc(t: ^testing.T) {
+	lab: Lab
+	lab_make(t, &lab)
+	f := new_fake()
+	env := fake_env(&f, context.allocator)
+	csv := "name,value\nalpha,42\n"
+	content := transmute([]u8)csv
+	testing.expect(t, write_file(lab.input, "a.csv", content, 0o600))
+	route := 1
+	f.now = BASE_TIME + 100
+	a := bring_up(t, &lab, route, 2, "a.csv", content, BASE_TIME + 200, env)
+	f.now = BASE_TIME + 150
+	pin0, _ := verified_pin(route_id(0), 1)
+	_, installed := change(t, &lab, .Install, 0, Args{pin = pin0, release = 1}, env)
+	testing.expect_value(t, installed, Reason.None)
+
+	Row :: struct {
+		name:  string,
+		reads: []u64,
+		want:  Reason,
+		calls: u32,
+	}
+	observed: [3]Handler_Probe
+	outer := observe(nil)
+	defer observe(outer)
+	rows := []Row {
+		{"below the watermark after the first read", {BASE_TIME + 160, BASE_TIME + 140}, .Clock, 0},
+		{"back but above the watermark", {BASE_TIME + 170, BASE_TIME + 160}, .Clock, 0},
+		{"equal samples", {BASE_TIME + 160}, .None, 1},
+	}
+	for row, i in rows {
+		f.script, f.read = row.reads, 0
+		testing.expectf(t, resolve_in(&lab, route, a, env) == row.want, "resolve: %s", row.name)
+		f.read = 0
+		s: Store
+		testing.expect_value(t, store_open(&s, lab.store, false), Reason.None)
+		args := a
+		args.store_id = lab.id
+		observe(&observed[i])
+		inv, why := op_invoke(&s, route, args, env)
+		testing.expectf(t, why == row.want, "invoke: %s: %v", row.name, why)
+		testing.expectf(t, inv.outcome.calls == row.calls && observed[i].calls[.Anydoc_Convert] == row.calls, "calls: %s", row.name)
+		testing.expectf(t, (inv.envelope != nil) == (row.want == .None) && inv.outcome.confirmed == (row.want == .None), "envelope: %s", row.name)
+		invocation_release(&inv)
+		store_close(&s)
+	}
+	observe(nil)
+	// Later observations changed none of the earlier ones.
+	for row, i in rows {testing.expectf(t, observed[i].calls[.Anydoc_Convert] == row.calls, "kept: %s", row.name)}
+	// The clock goes back only after the handler ran: nothing is confirmed.
+	{
+		f.script, f.read = {BASE_TIME + 160, BASE_TIME + 160, BASE_TIME + 160, BASE_TIME + 155}, 0
+		s: Store
+		testing.expect_value(t, store_open(&s, lab.store, false), Reason.None)
+		args := a
+		args.store_id = lab.id
+		inv, why := op_invoke(&s, route, args, env)
+		testing.expect_value(t, why, Reason.Clock)
+		testing.expect(t, inv.outcome.calls == 1 && !inv.outcome.confirmed && inv.envelope == nil)
+		invocation_release(&inv)
+		store_close(&s)
+	}
+	for row in ([]struct {
+		now:  u64,
+		want: Reason,
+	}{{BASE_TIME + 140, .Clock}, {BASE_TIME + 150, .None}}) {
+		f.script, f.read, f.now = nil, 0, row.now
+		s: Store
+		testing.expect_value(t, store_open(&s, lab.store, false), Reason.None)
+		ins, why := op_inspect(&s, route, lab.id, env)
+		testing.expect_value(t, why, row.want)
+		testing.expect_value(t, ins.live, row.want == .None)
+		store_close(&s)
+	}
+}
+
 // Fails the n-th allocation and everything after it.
 Failing :: struct {
 	inner: runtime.Allocator,
@@ -625,7 +839,6 @@ Failing :: struct {
 	limit: int,
 }
 
-@(private = "file")
 failing_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
 	f := (^Failing)(data)
 	#partial switch mode {
@@ -661,7 +874,7 @@ allocation_failures_leak_nothing_and_never_confirm :: proc(t: ^testing.T) {
 		} else {
 			testing.expectf(t, inv.outcome.confirmed && inv.envelope != nil, "limit %d", limit)
 		}
-		invocation_release(&inv, env.allocator)
+		invocation_release(&inv)
 		store_close(&s)
 		testing.expectf(t, len(track.allocation_map) == 0, "limit %d leaked %d", limit, len(track.allocation_map))
 		mem.tracking_allocator_destroy(&track)

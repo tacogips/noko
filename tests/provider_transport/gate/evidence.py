@@ -18,6 +18,10 @@ SEEDS = (12345, 5162887)
 TRACES = 120
 STEPS = 40
 WITNESSES = 44
+# Every trace starts with its initial state, and a witness takes a transition.
+CORPUS = WITNESSES + len(SEEDS) * TRACES
+MIN_STEPS = CORPUS + WITNESSES
+PARTS = ("baseline", "adapter_control", "restored")
 REQUIRED_WITNESSES = ("early_seal_family_failedTest", "stalled_dial_write_reentryTest", "successTest")
 MUTANTS = (
     "mixed-set-accepted", "peer-ignored", "trust-result-ignored", "expiry-after-equality",
@@ -60,26 +64,36 @@ def replay_report(report):
     for name in REQUIRED_WITNESSES:
         if name not in names:
             bad.append(f"witness {name} missing")
+    if len(set(names)) != len(names):
+        bad.append("duplicate witness")
     modes = report.get("modes") or {}
     if tuple(sorted(modes)) != tuple(sorted(MODES)):
         bad.append(f"modes {sorted(modes)}")
-    expected_traces = WITNESSES + len(SEEDS) * TRACES
+    totals = set()  # every part replays the one corpus
     for mode in MODES:
         entry = modes.get(mode) or {}
-        for part in ("baseline", "restored"):
+        for part in PARTS:
             s = entry.get(part)
             if not s:
                 bad.append(f"{mode} {part} missing")
-            elif s.get("unexplained") != 0 or s.get("traces") != expected_traces or not s.get("steps"):
+                continue
+            if s.get("unexplained") != 0 or s.get("traces") != CORPUS:
                 bad.append(f"{mode} {part} traces {s.get('traces')} unexplained {s.get('unexplained')}")
-        base, restored = entry.get("baseline") or {}, entry.get("restored") or {}
-        if base.get("failing") != restored.get("failing"):
-            bad.append(f"{mode} restored verdict differs from the first baseline")
+            steps, rows = s.get("steps"), s.get("rows")
+            totals.add(steps)
+            if not isinstance(steps, int) or steps < MIN_STEPS:
+                bad.append(f"{mode} {part} steps below {MIN_STEPS}: {steps}")
+            if rows != steps:
+                bad.append(f"{mode} {part} rows {rows} of {steps} steps")
+            if s.get("failing") != []:
+                bad.append(f"{mode} {part} failing {s.get('failing')}")
         mutants = entry.get("mutants") or {}
         for name in MUTANTS:
             status = (mutants.get(name) or {}).get("status")
             if status != "DETECTED":
                 bad.append(f"{mode} mutant {name} is {status}")
+    if len(totals) > 1:
+        bad.append(f"step totals differ {sorted(map(str, totals))}")
     return bad
 
 
@@ -110,26 +124,74 @@ def damaged_reports(report):
     cut = copy.deepcopy(report)
     cut["modes"][check_modes.last()]["baseline"]["traces"] -= 1
     out.append((cut, "baseline traces"))
+    uncontrolled = copy.deepcopy(report)
+    del uncontrolled["modes"][check_modes.last()]["adapter_control"]
+    out.append((uncontrolled, "adapter_control missing"))
+    unanswered = copy.deepcopy(report)
+    unanswered["modes"][check_modes.last()]["baseline"]["rows"] -= 1
+    out.append((unanswered, "baseline rows"))
+    stub = copy.deepcopy(report)
+    for entry in stub["modes"].values():
+        for part in PARTS:
+            entry[part].update(steps=1, rows=1)
+    out.append((stub, "steps below"))
+    twice = copy.deepcopy(report)
+    spare = [i for i, n in enumerate(twice["witnesses"]) if n not in REQUIRED_WITNESSES]
+    twice["witnesses"][spare[0]] = twice["witnesses"][spare[1]]
+    out.append((twice, "duplicate witness"))
+    agreed = copy.deepcopy(report)
+    for entry in agreed["modes"].values():
+        for part in PARTS:
+            entry[part]["failing"] = ["successTest"]
+    out.append((agreed, "failing"))
     return out
 
 
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-THEOREM_COUNT = 8  # the #print axioms lines at the end of Session.lean
+# The #print axioms lines at the end of Session.lean, in namespace ProviderTransport.
+THEOREMS = (
+    "session_safety",
+    "write_transition_guards",
+    "write_equality_expires",
+    "attempts_spend_once",
+    "frozen_run",
+    "pin_stable",
+    "run_released",
+    "effective_end_strict",
+    "write_fault_clause_redundant_on_reachable",
+)
+# A report is complete only when nothing but blanks follows it on its line.
+AXIOM_REPORT = re.compile(r"'([^'\n]+)' (?:depends on axioms: \[([^\]]*)\]|does not depend on any axioms)"
+                          r"(?=[^\S\n]*(?:\n|\Z))")
 
 
 def lean_problems(text):
-    """Placeholders or axioms beyond the standard ones in a prove log."""
+    """Problems of a prove log: it holds exactly one axiom report per pinned
+    theorem, with no placeholder and no axiom beyond the standard ones."""
     bad = []
     if re.search(r"\b(sorry|admit)\b", text):
         bad.append("proof log mentions a placeholder")
-    found = re.findall(r"depends on axioms: \[([^\]]*)\]", text)
-    reports = len(found) + text.count("does not depend on any axioms")
-    if reports < THEOREM_COUNT:
-        bad.append(f"{reports} axiom reports, expected at least {THEOREM_COUNT}")
-    for group in found:
-        extra = {a.strip() for a in group.split(",") if a.strip()} - STANDARD_AXIOMS
+    reports = list(AXIOM_REPORT.finditer(text))
+    if len(reports) != text.count("depends on axioms") + text.count("does not depend on any axioms"):
+        bad.append("malformed axiom report")
+    wanted = {f"ProviderTransport.{name}" for name in THEOREMS}
+    seen = set()
+    for report in reports:
+        name, group = report.group(1), report.group(2)
+        if name not in wanted:
+            bad.append(f"unexpected axiom report for {name}")
+        elif name in seen:
+            bad.append(f"duplicate axiom report for {name}")
+        seen.add(name)
+        if group is None:  # the explicit axiom free form
+            continue
+        axioms = [a.strip() for a in group.split(",")]
+        if "" in axioms:
+            bad.append(f"empty axiom entry for {name}")
+        extra = {a for a in axioms if a} - STANDARD_AXIOMS
         if extra:
             bad.append("added axioms " + ",".join(sorted(extra)))
+    bad += [f"no axiom report for {name}" for name in sorted(wanted - seen)]
     return bad
 
 

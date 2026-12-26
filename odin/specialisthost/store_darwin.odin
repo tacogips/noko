@@ -7,6 +7,7 @@ import sp "../specialist"
 import "core:crypto/sha2"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
 
@@ -54,7 +55,9 @@ walk :: proc(path: string, create: bool) -> Status {
 	rest := path[1:]
 	for part in strings.split_iterator(&rest, "/") {
 		if part == "" || part == "." || part == ".." || strings.index_byte(part, 0) >= 0 {return .Unsafe_Path}
-		name := strings.clone_to_cstring(part, context.temp_allocator)
+		// A nil name must not reach openat or mkdirat.
+		name, unnamed := strings.clone_to_cstring(part, context.temp_allocator)
+		if unnamed != nil {return .Store_Failed}
 		next := posix.openat(fd, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
 		if next < 0 {
 			if posix.errno() != .ENOENT {return .Unsafe_Path}
@@ -75,9 +78,27 @@ walk :: proc(path: string, create: bool) -> Status {
 	return .Ok
 }
 
+// A process holds one set of POSIX record locks per inode, and closing any
+// descriptor of that inode drops them all. So one opener creates and closes a
+// missing leaf while every other admission of this process waits: none of them
+// can lock the database before the creator's close. SQLite runs outside it.
+@(private)
+leaf_gate: sync.Mutex
+
+when ODIN_TEST {
+	// A test pauses the creator before its close, or reports the close as failed
+	// after it really closed. No product build has these.
+	@(private, thread_local)
+	before_leaf_close: proc()
+	@(private, thread_local)
+	fail_leaf_close: bool
+}
+
 // The database leaf must be a private regular file with one link.
 @(private)
 check_leaf :: proc(directory: i32, create: bool) -> Status {
+	sync.mutex_lock(&leaf_gate)
+	defer sync.mutex_unlock(&leaf_gate)
 	name := cstring(DATABASE_NAME)
 	st: posix.stat_t
 	if posix.fstatat(posix.FD(directory), name, &st, {.SYMLINK_NOFOLLOW}) != {} {
@@ -85,7 +106,16 @@ check_leaf :: proc(directory: i32, create: bool) -> Status {
 		if !create {return .Absent}
 		fd := posix.openat(posix.FD(directory), name, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 		if fd >= 0 {
-			_ = posix.close(fd)
+			when ODIN_TEST {if before_leaf_close != nil {before_leaf_close()}}
+			closed := posix.close(fd) == .OK
+			when ODIN_TEST {
+				if fail_leaf_close {
+					fail_leaf_close = false
+					closed = false
+				}
+			}
+			// Never retried: the descriptor is gone whatever close reports.
+			if !closed {return .Store_Failed}
 		} else if posix.errno() != .EEXIST {
 			return .Unsafe_Path
 		}
@@ -112,38 +142,93 @@ SCHEMA := [?]cstring {
 
 // Added after the six core tables, so older stores are upgraded on first write.
 // The trigger copies the recipient of a Matrix task into every outbox row. The
-// partial indexes keep the head query small. See docs/migration/noko-matrix.md.
+// partial indexes keep the head query small, and the last three keep the job
+// looks away from ended tasks. See docs/migration/noko-matrix.md.
 @(private)
-EXTENSIONS := [?]cstring {
-	"CREATE TABLE IF NOT EXISTS specialist_provider_cursors (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL)",
-	"CREATE TABLE IF NOT EXISTS specialist_service_leases (name TEXT PRIMARY KEY, holder TEXT, generation INTEGER NOT NULL, stale_after TEXT NOT NULL)",
-	"CREATE TABLE IF NOT EXISTS specialist_intake_metadata (task_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, actor_id TEXT NOT NULL, room_id TEXT NOT NULL, thread_id TEXT NOT NULL, route TEXT NOT NULL, source_event_id TEXT NOT NULL)",
-	"CREATE TABLE IF NOT EXISTS specialist_matrix_sends (seq INTEGER PRIMARY KEY, first_sent_at TEXT NOT NULL, latched INTEGER NOT NULL DEFAULT 0)",
-	"CREATE TRIGGER IF NOT EXISTS specialist_outbox_recipient AFTER INSERT ON specialist_outbox WHEN EXISTS(SELECT 1 FROM specialist_intake_metadata WHERE task_id=NEW.task_id) BEGIN UPDATE specialist_outbox SET (account_id,actor_id,room_id,thread_id)=(SELECT account_id,actor_id,room_id,thread_id FROM specialist_intake_metadata WHERE task_id=NEW.task_id) WHERE seq=NEW.seq; END",
-	"CREATE INDEX IF NOT EXISTS specialist_outbox_matrix_room ON specialist_outbox(room_id,account_id) WHERE room_id IS NOT NULL AND state NOT IN ('delivered','permanent_failure')",
-	"CREATE INDEX IF NOT EXISTS specialist_outbox_matrix_task ON specialist_outbox(task_id) WHERE room_id IS NOT NULL AND state NOT IN ('delivered','permanent_failure')",
+Extension :: struct {
+	name, kind: string,
+	// SQLite stores an index or a trigger as exactly this text.
+	ddl:        cstring,
+}
+
+@(private)
+EXTENSIONS := [?]Extension {
+	{"specialist_provider_cursors", "table", "CREATE TABLE specialist_provider_cursors (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL)"},
+	{"specialist_service_leases", "table", "CREATE TABLE specialist_service_leases (name TEXT PRIMARY KEY, holder TEXT, generation INTEGER NOT NULL, stale_after TEXT NOT NULL)"},
+	{"specialist_intake_metadata", "table", "CREATE TABLE specialist_intake_metadata (task_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, actor_id TEXT NOT NULL, room_id TEXT NOT NULL, thread_id TEXT NOT NULL, route TEXT NOT NULL, source_event_id TEXT NOT NULL)"},
+	{"specialist_matrix_sends", "table", "CREATE TABLE specialist_matrix_sends (seq INTEGER PRIMARY KEY, first_sent_at TEXT NOT NULL, latched INTEGER NOT NULL DEFAULT 0)"},
+	{"specialist_outbox_recipient", "trigger", "CREATE TRIGGER specialist_outbox_recipient AFTER INSERT ON specialist_outbox WHEN EXISTS(SELECT 1 FROM specialist_intake_metadata WHERE task_id=NEW.task_id) BEGIN UPDATE specialist_outbox SET (account_id,actor_id,room_id,thread_id)=(SELECT account_id,actor_id,room_id,thread_id FROM specialist_intake_metadata WHERE task_id=NEW.task_id) WHERE seq=NEW.seq; END"},
+	{"specialist_outbox_matrix_room", "index", "CREATE INDEX specialist_outbox_matrix_room ON specialist_outbox(room_id,account_id) WHERE room_id IS NOT NULL AND state NOT IN ('delivered','permanent_failure')"},
+	{"specialist_outbox_matrix_task", "index", "CREATE INDEX specialist_outbox_matrix_task ON specialist_outbox(task_id) WHERE room_id IS NOT NULL AND state NOT IN ('delivered','permanent_failure')"},
+	{"specialist_tasks_state", "index", "CREATE INDEX specialist_tasks_state ON specialist_tasks(state,task_id)"},
+	{"specialist_continuations_task", "index", "CREATE INDEX specialist_continuations_task ON specialist_continuations(task_id,id)"},
+	{"specialist_dispatches_task", "index", "CREATE INDEX specialist_dispatches_task ON specialist_dispatches(task_id,state)"},
+}
+
+@(private)
+Missing :: bit_set[0 ..< len(EXTENSIONS)]
+
+when ODIN_TEST {
+	// A test lets a rival act before the upgrade takes the writer, or fails the
+	// upgrade after that many objects. No product build has these.
+	@(private, thread_local)
+	before_upgrade: proc()
+	@(private, thread_local)
+	fail_upgrade_after: int
+}
+
+// Which extensions the store lacks. An index or trigger of an owned name with
+// another definition, any owned name that is another kind of object, or a name
+// that more than one object holds, refuses the store. SQLite keeps triggers
+// apart from tables and indexes and matches names without regard to ASCII case,
+// so every object of a name is counted. Tables of older writers are admitted by
+// name.
+@(private)
+extensions_missing :: proc(db: rawptr) -> (missing: Missing, status: Status) {
+	for extension, i in EXTENSIONS {
+		// One row, also for a name that nothing holds.
+		row, ok := query(db, "SELECT count(*),min(type),min(sql) FROM sqlite_master WHERE name=?1 COLLATE NOCASE", 3, extension.name)
+		if !ok || !row.found {return {}, .Store_Failed}
+		if row.integers[0] == 0 {
+			missing += {i}
+			continue
+		}
+		if row.integers[0] != 1 || row.texts[1] != extension.kind {return {}, .Foreign_Store}
+		if extension.kind != "table" && row.texts[2] != string(extension.ddl) {return {}, .Foreign_Store}
+	}
+	return missing, .Ok
 }
 
 @(private)
 extensions_present :: proc(db: rawptr) -> (present: bool, ok: bool) {
-	objects := query(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('table','trigger','index') AND name IN ('specialist_provider_cursors','specialist_service_leases','specialist_intake_metadata','specialist_matrix_sends','specialist_outbox_recipient','specialist_outbox_matrix_room','specialist_outbox_matrix_task')", 1) or_return
-	return objects.integers[0] == len(EXTENSIONS), true
+	missing, status := extensions_missing(db)
+	return status == .Ok && missing == {}, status == .Ok
 }
 
 // The cursor table alone, so that an older store opened read only still shows
-// its position.
+// its position. The name ignores ASCII case, as SQLite and the writer do.
 @(private)
 cursors_present :: proc(db: rawptr) -> (present: bool, ok: bool) {
-	row := query(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='specialist_provider_cursors'", 1) or_return
+	row := query(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='specialist_provider_cursors' COLLATE NOCASE", 1) or_return
 	return row.integers[0] == 1, true
 }
 
 @(private)
-create_extensions :: proc(db: rawptr) -> bool {
-	for statement in EXTENSIONS {
-		if _, done := execute(db, statement); !done {return false}
+// Inside the caller's writer transaction, which makes the look current: only
+// what a rival did not add meanwhile is created.
+create_extensions :: proc(db: rawptr) -> Status {
+	missing, status := extensions_missing(db)
+	if status != .Ok {return status}
+	made := 0
+	for extension, i in EXTENSIONS {
+		if i not_in missing {continue}
+		if _, done := execute(db, extension.ddl); !done {return .Store_Failed}
+		made += 1
+		when ODIN_TEST {if made == fail_upgrade_after {return .Store_Failed}}
 	}
-	return true
+	missing, status = extensions_missing(db)
+	if status != .Ok {return status}
+	return .Ok if missing == {} else .Store_Failed
 }
 
 @(private)
@@ -185,7 +270,7 @@ admit_schema :: proc(db: rawptr, access: Access) -> Status {
 			for statement in SCHEMA {
 				if _, done := execute(db, statement); !done {return finish(db, .Store_Failed)}
 			}
-			if !create_extensions(db) {return finish(db, .Store_Failed)}
+			if made := create_extensions(db); made != .Ok {return finish(db, made)}
 			// APPLICATION_ID as SQL text. PRAGMA takes no bound values.
 			if _, done := execute(db, "PRAGMA application_id=1313756243"); !done {return finish(db, .Store_Failed)}
 		}
@@ -198,13 +283,13 @@ admit_schema :: proc(db: rawptr, access: Access) -> Status {
 	tables, read := query(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('specialist_tasks','specialist_dispatches','specialist_outbox','specialist_continuations','specialist_dispatch_reconciliations','specialist_task_catalog_bindings')", 1)
 	if !read || tables.integers[0] != CORE_TABLE_COUNT {return .Foreign_Store}
 	if access == .Read {return .Ok}
-	present, known := extensions_present(db)
-	if !known {return .Store_Failed}
-	if present {return .Ok}
+	// A current store is only read.
+	missing, status := extensions_missing(db)
+	if status != .Ok {return status}
+	if missing == {} {return .Ok}
+	when ODIN_TEST {if before_upgrade != nil {before_upgrade()}}
 	if !begin(db) {return .Store_Failed}
-	if !create_extensions(db) {return finish(db, .Store_Failed)}
-	present, known = extensions_present(db)
-	return finish(db, .Ok if known && present else .Store_Failed)
+	return finish(db, create_extensions(db))
 }
 
 // root is an absolute clean directory path. Only .Create may add files.
@@ -215,7 +300,12 @@ open_store :: proc(root: string, access: Access, open_directory: proc(path: stri
 	if directory < 0 {return {}, .Unsafe_Path}
 	defer _ = posix.close(posix.FD(directory))
 	if status := check_leaf(directory, create); status != .Ok {return {}, status}
-	path := strings.clone_to_cstring(strings.concatenate({root, "/", DATABASE_NAME}, context.temp_allocator), context.temp_allocator)
+	// SQLite would open a private temporary database for a nil or empty name, so
+	// both allocations are checked before it is called.
+	full, unjoined := strings.concatenate({root, "/", DATABASE_NAME}, context.temp_allocator)
+	if unjoined != nil {return {}, .Store_Failed}
+	path, uncloned := strings.clone_to_cstring(full, context.temp_allocator)
+	if uncloned != nil {return {}, .Store_Failed}
 	flags := (OPEN_READONLY if access == .Read else OPEN_READWRITE) | OPEN_NOFOLLOW
 	db: rawptr
 	if sqlite3_open_v2(path, &db, flags, nil) != SQLITE_OK {
@@ -239,10 +329,11 @@ close_store :: proc(store: ^Store) {
 }
 
 @(private)
-stamp :: proc(at: time.Time) -> string {
+stamp :: proc(at: time.Time) -> (out: Stamp) {
 	year, month, day := time.date(at)
 	hour, minute, second := time.clock_from_time(at)
-	return fmt.tprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", year, int(month), day, hour, minute, second)
+	_ = fmt.bprintf(out[:], "%04d-%02d-%02dT%02d:%02d:%02dZ", year, int(month), day, hour, minute, second)
+	return
 }
 
 // SHA-256 over each part prefixed by its big-endian length.
@@ -262,6 +353,18 @@ request_hash :: proc(principal, payload: string) -> (digest: [32]u8) {
 	return
 }
 
+// Whether stored is the SQL hex() of digest: two uppercase digits for every
+// byte. It allocates nothing, so a lack of memory is never taken for a conflict.
+@(private)
+same_request :: proc(stored: string, digest: [32]u8) -> bool {
+	if len(stored) != 2 * len(digest) {return false}
+	digits := "0123456789ABCDEF"
+	for value, i in digest {
+		if stored[2 * i] != digits[value >> 4] || stored[2 * i + 1] != digits[value & 0xf] {return false}
+	}
+	return true
+}
+
 // The admitted catalog identity of one submitted workflow.
 Binding :: struct {
 	config_root, store_root, authority, workflow: string,
@@ -276,11 +379,7 @@ submit :: proc(store: ^Store, task, principal, payload: string, binding: Binding
 	digest := request_hash(principal, payload)
 	row, ok := query(db, "SELECT hex(request_hash) FROM specialist_tasks WHERE task_id=?1", 1, task)
 	if !ok {return false, finish(db, .Store_Failed)}
-	expected := strings.builder_make(context.temp_allocator)
-	for byte_value in digest {
-		fmt.sbprintf(&expected, "%02X", byte_value)
-	}
-	switch sp.intake_decide(row.found, row.texts[0] == strings.to_string(expected)) {
+	switch sp.intake_decide(row.found, same_request(row.texts[0], digest)) {
 	case .Reuse:
 		return false, finish(db, .Ok)
 	case .Conflict:
@@ -367,13 +466,21 @@ smoke :: proc(store: ^Store) -> Status {
 	return finish(db, .Ok)
 }
 
+// The retry times of one send end with it. Non-Matrix sends have none.
+@(private)
+forget_send :: proc(db: rawptr, seq: i64) -> (removed: int, ok: bool) {
+	return execute(db, "DELETE FROM specialist_matrix_sends WHERE seq=?1", seq)
+}
+
 // Fences expired deliveries and counts dispatches that still need recovery.
 fence :: proc(store: ^Store) -> (fenced, running: i64, status: Status) {
 	db := store.db
 	if !begin(db) {return 0, 0, .Store_Failed}
-	changed, ok := execute(db, "UPDATE specialist_outbox SET state='uncertain' WHERE state='delivering' AND stale_after<?1", stamp(time.now()))
+	now := stamp(time.now())
+	_, forgotten := execute(db, "DELETE FROM specialist_matrix_sends WHERE seq IN (SELECT seq FROM specialist_outbox WHERE state='delivering' AND stale_after<?1)", now)
+	changed, ok := execute(db, "UPDATE specialist_outbox SET state='uncertain' WHERE state='delivering' AND stale_after<?1", now)
 	row, read := query(db, "SELECT count(*) FROM specialist_dispatches WHERE state='running'", 1)
-	if !ok || !read {return 0, 0, finish(db, .Store_Failed)}
+	if !forgotten || !ok || !read {return 0, 0, finish(db, .Store_Failed)}
 	status = finish(db, .Ok)
 	if status != .Ok {return 0, 0, status}
 	return i64(changed), row.integers[0], .Ok
@@ -387,6 +494,10 @@ reconcile_delivery :: proc(store: ^Store, event: string, generation: i64, receip
 	// The count joins state and generation, so one row carries both facts.
 	exact := row.integers[0] == 1
 	if !sp.delivery_admit(exact, exact, len(receipt) > 0) {return finish(db, .Delivery_Fence)}
+	// A row that was fenced before the times were removed with it still has them.
+	_, forgotten := execute(db, "DELETE FROM specialist_matrix_sends WHERE seq IN (SELECT seq FROM specialist_outbox WHERE event_id=?1 AND generation=?2 AND state='uncertain')",
+		event, generation)
+	if !forgotten {return finish(db, .Store_Failed)}
 	changed, done := execute(db, "UPDATE specialist_outbox SET state='delivered',remote_receipt_id=?3 WHERE event_id=?1 AND generation=?2 AND state='uncertain'",
 		event, generation, receipt)
 	if !done || changed != 1 {return finish(db, .Store_Failed)}

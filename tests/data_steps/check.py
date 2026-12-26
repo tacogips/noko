@@ -19,13 +19,13 @@ import io
 import json
 from pathlib import Path
 import random
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -141,9 +141,8 @@ def pure(consumer, scratch):
         expect(got.returncode == 0 and got.stdout == canonical(want),
                "%s %d: rc=%d got %r want %r" % (op, index, got.returncode, got.stdout[:200], canonical(want)[:200]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one_split, enumerate(splits)))
-        list(pool.map(one_case, enumerate(cases)))
+    cs.collected_jobs(one_split, enumerate(splits))
+    cs.collected_jobs(one_case, enumerate(cases))
 
 
 # ---------------------------------------------------------------- plans
@@ -260,19 +259,8 @@ def case_sleep(binary, scratch):
     expect(b"{}" in cs.results(h), "a sleep stores an empty object")
 
 
-def dispatched(h, child):
-    """Waits until the sleep has been dispatched: the journal stops growing."""
-    journal = h.store / "h-0000000000000007" / "journal"
-    deadline = time.monotonic() + 600
-    size, since = -1, time.monotonic()
-    while time.monotonic() < deadline and child.poll() is None:
-        now = journal.stat().st_size if journal.exists() else -1
-        if now != size:
-            size, since = now, time.monotonic()
-        elif size > 0 and time.monotonic() - since > 2:
-            return True
-        time.sleep(0.05)
-    return False
+# The one sleep of the two cases below: serial 2, step 1, outside a wave.
+SLEEPING = {(7, 2, 1, 0, 0)}
 
 
 def started(h, plan, *flags):
@@ -284,13 +272,14 @@ def case_cancel(binary, scratch):
     h = cs.Home(binary, scratch, "cancel")
     child = started(h, write_plan(h, [literal("s", "x"), sleep("wait", 60000)]))
     try:
-        expect(dispatched(h, child), "the sleep is dispatched")
+        if not cs.observe_dispatched(h, child, SLEEPING):
+            expect(False, "the sleep is dispatched")
+            return
         start = time.monotonic()
         expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
         out, err = child.communicate(timeout=TIMEOUT)
     finally:
-        if child.poll() is None:
-            child.kill()
+        expect(cs.reap(child), "the cancelled driver is reaped")
     done = subprocess.CompletedProcess([], child.returncode, out, err)
     expect(cause(done) == "cancelled" and time.monotonic() - start < 30, "cancel ends a sleep " + describe(done))
 
@@ -306,10 +295,16 @@ def case_killed(binary, scratch):
     h = cs.Home(binary, scratch, "killed")
     child = started(h, write_plan(h, [literal("s", "x"), sleep("wait", 15000)]))
     try:
-        expect(dispatched(h, child), "the sleep is dispatched")
-    finally:
+        if not cs.observe_dispatched(h, child, SLEEPING):
+            expect(False, "the sleep is dispatched")
+            return
         child.kill()
-        child.communicate(timeout=TIMEOUT)
+        child.wait(timeout=TIMEOUT)
+    finally:
+        expect(cs.reap(child), "the killed driver is reaped")
+    if child.returncode != -signal.SIGKILL:
+        expect(False, "the driver is killed by SIGKILL: %r" % child.returncode)
+        return
     done = h.call("resume")
     expect(cause(done) == "succeeded" and view(done).get("highest_attempt") == "3",
            "the sleep runs again " + describe(done))
@@ -333,7 +328,7 @@ def case_refusals(binary, scratch):
 def case_crash(driver, scratch, point):
     h = cs.Home(driver, scratch, "crash_" + point.replace(":", "_"))
     plan = write_plan(h, [literal("s", '{"x":1}'), data("c", "noko/json-compose", {"payload": {"a": "{{x}}"}})])
-    cs.crashed(h, point, plan)
+    cs.crashed(h, point, plan, grant=[], result=b'{"a":1}')
     done = h.call("resume")
     expect(cause(done) == "succeeded" and b'{"a":1}' in cs.results(h), point + " resumes without options " + describe(done))
 
@@ -344,7 +339,7 @@ def case_agent_and_data(driver, scratch):
     agent = ["--authorize-launch", "--claude", "/usr/bin/true", "--workdir", str(h.work), "--home", str(h.work / "agent"),
              "--model", "fixture-model"]
     nodes = [literal("s", "{}"), data("c", "noko/json-compose", {"payload": {}}), {"id": "a", "kind": "agent"}]
-    cs.crashed(h, "after_dispatch:2", write_plan(h, nodes), *agent)
+    cs.crashed(h, "after_dispatch:2", write_plan(h, nodes), *agent, grant=[])
     stored = h.snapshot()
     done = h.call("resume")
     expect(done.returncode == 1 and "denied" in done.stderr and h.snapshot() == stored,
@@ -363,10 +358,9 @@ def process(binary, scratch):
         try:
             case[0](binary, scratch, *case[1:])
         except Exception:
-            expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
+            cs.expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    cs.collected_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- records
@@ -393,7 +387,7 @@ def records(driver, scratch):
     base, old = build_driver(scratch, BASE_COMMIT), build_driver(scratch, OLD_COMMIT)
     h = cs.Home(driver, scratch, "store")
     plan = write_plan(h, [literal("s", "{}"), data("c", "noko/json-compose", {"payload": {}})])
-    cs.crashed(h, "after_dispatch:2", plan)
+    cs.crashed(h, "after_dispatch:2", plan, grant=[])
     binding = h.snapshot()["h-0000000000000007/binding"]
     expect(binding.startswith(b"NOKOPLN1"), "a data run writes the plan magic %r" % binding[:8])
     before = h.snapshot()

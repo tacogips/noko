@@ -72,6 +72,7 @@ Status :: enum u8 {
 	Write_Not_Allowed,
 	File_Refused,
 	Files_Not_Allowed, // only inside failedUploads
+	Store_Uncertain, // a sign-in or removal that may or may not be saved
 }
 
 // What a failed write left behind. None: a read, or a refusal before the store.
@@ -243,6 +244,7 @@ exit_of :: proc(st: Status) -> (code: int, name: string) {
 	case .Write_Not_Allowed: return 4, "WRITE_NOT_ALLOWED"
 	case .File_Refused:     return 2, "FILE_REFUSED"
 	case .Files_Not_Allowed: return 2, "FILES_NOT_ALLOWED"
+	case .Store_Uncertain:  return 1, "STORE_UNKNOWN"
 	}
 	return 1, "STORE"
 }
@@ -274,6 +276,8 @@ status_message :: proc(s: ^Sink, f: ^Fault, account: string) {
 		}
 	case .Token_Form:
 		put(s, "That is not a Notion integration token.")
+	case .Store_Uncertain:
+		put(s, "The change to the account \"", account, "\" may or may not be saved. Check with: noko notion auth accounts, before you try again.")
 	case .Not_Signed_In:
 		put(s, "The account \"", account, "\" is not signed in. Run: noko notion auth login --account ", account)
 	case .Token_Refused:

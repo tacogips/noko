@@ -22,7 +22,7 @@ Where the code differs from the sections below:
 | --- | --- |
 | The Odin schema accepts only `noko-local-v1` and `noko-plan-1`, and refuses any unknown root key. | `odin/flowplan/schema.odin`, `schema_check` |
 | No Odin source reads `nodeFile`, `nodeRegistry` or `promptTemplateFile`. | search of `odin/` |
-| `noko workflow import` refuses a folder with anything beside `workflow.json`: "the catalog cannot store 'NAME'". | `odin/cmd/noko/workflow_transfer_darwin.odin`, `check_bundle` |
+| `noko workflow import` refuses a folder with anything beside `workflow.json`: "the catalog cannot store 'NAME'". | `odin/cmd/noko/workflow_transfer_darwin.odin`, `bundle_refusal` |
 | It also refuses YAML and TOML: "only JSON workflow definitions are supported". | same file, `NOT_JSON`; `odin/workflowcli/transfer.odin:73` |
 | `noko workflow convert` is unknown. It reaches `flowgraph.process_main`, which prints usage and exits 2. | `odin/cmd/noko/main.odin`, last `workflow` route (about line 621) |
 | Rust stored such folders in its database, including assets, YAML, TOML and parents. | `src/commands/workflow/import.rs`, `src/composition/execution/build/db_stage.rs:397` |

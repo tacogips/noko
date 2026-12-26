@@ -62,6 +62,12 @@ phase_parse :: proc "contextless" (text: string) -> (Phase, bool) {
 	return .Pending, false
 }
 
+// Whether one more drone may be claimed or started. Nothing starts once a stop
+// signal was seen.
+may_start :: proc "contextless" (stopping: bool, live, max_drones: int) -> bool {
+	return !stopping && live < max_drones
+}
+
 // Whether one more task may be accepted.
 has_room :: proc "contextless" (not_terminal: i64, max_drones: int) -> bool {
 	return not_terminal < i64(max_drones)

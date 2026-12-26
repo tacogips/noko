@@ -369,13 +369,18 @@ Data :: struct {
 }
 
 Which :: enum u8 {Current, Rotated}
+Log_Folder :: struct {fd: i32, device: u64}
 Store :: struct {
-	user:  rawptr,
-	stamp: proc(user: rawptr, home: string, which: Which) -> (Stamp, File_State),
-	// The last len(buf) bytes. whole: the file starts at buf[0].
-	tail:  proc(user: rawptr, home: string, which: Which, buf: []u8) -> (n: int, whole: bool, state: File_State),
+	user:   rawptr,
+	folder: proc(user: rawptr, home: string) -> (Log_Folder, File_State),
+	open:   proc(user: rawptr, folder: Log_Folder, which: Which) -> (fd: i32, stamp: Stamp, state: File_State),
+	// The last len(buf) bytes of a file of size bytes. whole: it starts at buf[0].
+	tail:   proc(user: rawptr, fd: i32, size: u64, buf: []u8) -> (n: int, whole: bool, state: File_State),
+	close:  proc(user: rawptr, fd: i32),
 }
-// Stamp and File_State as in 5.3, declared again: neither screen imports the other.
+// Stamp as in 5.3, declared again: neither screen imports the other. File_State
+// also has .Replaced: a regular private file without a link, rotated away
+// between its open and its check.
 
 // {"detail":null|"x","event":"x","name":"x"} exactly as appservice writes it.
 parse_line :: proc "contextless" (line: string) -> (Entry, bool)
@@ -413,8 +418,9 @@ hub itself answers `CODE_UNSUPPORTED`, so a caller waits for the first snapshot 
    trace and events, in the scratch slot, not in the kept one. The result counts
    only if the reason is `.None`. Then swap the slots.
    * `.Ownership_Lost`, `.Stale` and `.Busy` are races with the writer: return
-     `.Unchanged` and count them. From the fifth in a row, `.Failed` with "Run N
-     changes too fast to read." Any success resets the count.
+     `.Unchanged` and count them. From the fifth in a row on one run, `.Failed`
+     with "Run N changes too fast to read." Another run, a pause or any result
+     that is not a race resets the count. A changed stamp alone does not.
    * `.Missing`: as in step 2.
    * Every other reason: `.Failed`, "The journal of run N is damaged." for
      `.Corrupt`, `.Identity_Mismatch` and `.Incomplete`, else "Run N cannot be read."
@@ -431,7 +437,8 @@ below `start` (the machine started again since) gives `last`.
 Cost: an image is at most 144 + 4095 * 1088 bytes, about 4.5 MB, plus the seal.
 It is read at most once a second and only while the run writes. Memory of the
 reader: two traces, two arrays of 4096 `Event_Line`, one 1 MiB source buffer
-allocated only while names are read, and one buffer of 4097 bytes.
+allocated only while names are read, and one buffer of 65537 bytes. A snapshot
+copies only the output it shows, at its validated size.
 
 If the journal of one run is refused while the screen still holds another run, the
 problem line names the refused run. The header and the list always use `Data.run`
@@ -460,11 +467,15 @@ For the selected attempt:
 
 * not ended: `.Pending`;
 * `output.size == 0`, or a known node kind of Literal, Pass or Fail: `.Not_Stored`;
-* else read `runhost.result_name(rs.Key{header.identity, ticket, attempt}, output)`:
+* else take the bound of the engine: `flowrun.result_limit(kind, ticket.wave)`,
+  or for an unknown kind 4096 bytes in a wave and `MAX_RESULT_BYTES` (65536)
+  outside one. A receipt above it gives `.Damaged` without a read.
+* read `runhost.result_name(rs.Key{header.identity, ticket, attempt}, output)`:
   `.Missing` gives `.Not_Stored` if the kind is unknown, else `.Damaged`.
   `.Refused` gives `.Damaged`, `.Failed` gives `.Unreadable`.
 * The number of bytes must equal `output.size`, the SHA-256 must equal
-  `output.hash`, and `flowrun.text_valid` must accept it. Otherwise `.Damaged`,
+  `output.hash`, and `flowrun.text_ok` with that bound must accept it (UTF-8,
+  not blank, no NUL). Otherwise `.Damaged`,
   and no byte of it is shown.
 
 `wrap` splits at `\n` (a `\r` before it is dropped) and then at 80 columns. A rune
@@ -531,6 +542,7 @@ Texts:
 | --- | --- |
 | No runs | No runs yet. Start one with: noko run <workflow> |
 | A run is selected and there is no Timeline data yet, or `run` differs from `Data.run` | Loading run 12… |
+| The selected number is above `MAX_RUN` | Run 8796093022208 has a number too large to show its steps. |
 | Not recorded | This run has not written its first event yet. |
 | No step selected | Select a step to see its output. |
 | The selected step differs from `Data.attempt` | Loading output… |
@@ -548,8 +560,10 @@ the shown duration.
 Input:
 
 * A click on a run, step or tab selects it and moves the focus there. Run rows use
-  target kind 1 with the run number, step rows kind 2 with the attempt, tabs kinds
-  3 and 4. Numbers above `MAX_RUN` are drawn without a target.
+  target kind 1 with the run number, step rows kind 2 with `show_key(run, attempt)`,
+  tabs kinds 3 and 4. A step click counts only for the run that is selected and in
+  `Data`. Numbers above `MAX_RUN` are drawn without a target; selecting one by key,
+  at first display or from the menu shows why it has no steps and asks nothing.
 * Up and Down move in the focused list and reveal the row. Left and Right change
   the focus. Tab is left to the shell.
 * Another run clears the step, the row lists and the output offset.
@@ -593,10 +607,22 @@ Top to bottom, 24 points in from the left:
 A private `tally(data: ^runs_screen.Data) -> Tally` makes the four counts and a fixed
 `[runs_screen.MAX_RUNS]u16` of indices for part 3 in one pass. `build` and the scroll
 event call it. Nothing is kept between calls, because the shell sends `Data` only to
-the section that changed and a borrowed row must not outlive a model update. The pass
-is limited to 256 rows, and the shell builds only when something changed.
+the section that changed and a borrowed row must not outlive a model update.
+Timeline and Operations name `runs` in `Screen.uses`, so a change of its data or
+health rebuilds them while they are shown. The pass
+is limited to 256 rows, and runs once for each publication of the Runs data: the
+screen keeps the counts and row indices with that publication's number.
 
-Reader: stamps of both files first. Unchanged and not `full`: `.Unchanged`. Read the
+The health of the Runs source is read by name (`runs_screen.problem_of`), apart
+from the log's own. A failed read keeps the rows, which Operations and Timeline
+then mark as possibly out of date; before the first rows they say the failure
+instead of loading or empty.
+
+Reader: one attempt opens the logs folder once and each file at most once; the
+marks and the bytes of a file come from one descriptor, and all are closed with
+the attempt. A replaced file, or one file under both names, repeats the attempt,
+at most `MAX_ATTEMPTS` (3) times, after which what is shown stays. Unchanged marks
+and not `full`: `.Unchanged`. Read the
 last 64 KiB of the current file. If it is `whole` and has fewer than 512 entries,
 read the tail of the rotated file for the rest. Drop the first piece of a tail that
 is not whole, up to its first `\n`, and a last line without `\n` (it is still being
@@ -605,7 +631,7 @@ events yet." `.Refused` and `.Failed` give the problem "The service log cannot b
 read." `native_store` opens `approot.open_explained(home, .App, false)`, then `logs`
 and the file by `openat`, with the file rules of 6.5 except that the size may be
 larger than the buffer. It never takes `supervisor.lock`. A rotation between the two
-reads can show a line twice or not at all until the next read two seconds later.
+opens shows one file under both names, which is read again.
 
 ## 9. Ownership and failure
 
@@ -907,13 +933,22 @@ not copied from output.
 For `replaced_bound`: 301 attempts, 300 of them replaced, 256 kept, so 44 omitted and
 256 + 1 entries.
 
-`appscreens/timeline`, 13 tests with a fake `Store`:
+`appscreens/timeline`, 24 tests with a fake `Store`:
 
 | Test | Expectation |
 | --- | --- |
 | `keys` | parts of `show_key(12, 8190)` are 12 and 8190; run above `MAX_RUN` and attempt 8192 are refused |
 | `reads_on_change` | 10 reads with one stamp: 1 journal call. New stamp: 2. `full`: 3. A new reader with key 0: the first read is `.Published` with `run` 0, the next ones `.Unchanged`, also when `full`; no call of `stamp`, `journal` or `file`. Key 0 after a run was published: `.Unchanged` |
-| `races_are_quiet` | four `.Ownership_Lost` are `.Unchanged`, the fifth `.Failed`, then a success publishes |
+| `races_are_quiet` | four races are `.Unchanged`, the fifth `.Failed`, then a success publishes; another run, a missing or refused journal, a success or a pause in between starts again |
+| `open_fails_cleanly` | every failing allocation of `reader_open` leaves no reader |
+| `output_limits` | the engine's bound of each kind and wave, shown whole or not at all |
+| `runs_failure_is_flagged` | a failed Runs read is neither loading nor empty; old rows are flagged and kept with the selection |
+| `runs_notice_clears_the_tabs` | with the detail kept and no run rows, the notice stays in the run column |
+| `failed_view_reads` | a failed first and later read keep health and rows as the worker does |
+| `stale_step_hits` | a press on a step of one run selects nothing after another run is chosen |
+| `unsupported_run_numbers` | `MAX_RUN` is followed, `MAX_RUN + 1` is explained and asks nothing |
+| `index_follows_rows` | cached places follow reordered, missing and replaced runs and attempts |
+| `work_follows_view` | rows visited per frame, scroll and arrow are the same for 40 and for thousands |
 | `failed_read_keeps_data` | an observer that reported 3 records and then `.Corrupt`: `.Failed`, and the next good read has only the good records |
 | `events_match_cli` | `event_row_names` of a hand-written history give the spellings in `noko session events` |
 | `names` | a plan with two required parameters gives the ids `a`, `q`; one changed source byte gives no names |
@@ -925,12 +960,18 @@ For `replaced_bound`: 301 attempts, 300 of them replaced, 256 kept, so 44 omitte
 | `texts` | every text of section 7 |
 | `keyboard` | Up, Down, Left, Right and the revealed row |
 
-`appscreens/operations`, 8 tests: `parse_valid` (null and text detail), `parse_refused`
+`appscreens/operations`, 16 tests: `parse_valid` (null and text detail), `parse_refused`
 (changed key order, space, upper case, 65 bytes, empty value, trailing byte),
 `tail_edges` (cut first line, torn last line), `rotated` (rest comes from `.1`, never
 above 512), `services` (last event and restarts by name), `reads_on_change`, `counts`
 (one run of each state gives active 2, waiting 1, failed 1, completed 1 and attention
-4), `texts`.
+4), `texts`, `handles_per_poll` (one folder and two descriptors, no tail when
+unchanged, all closed), `rotation_retries`, `native_log_checks` (real files),
+`failed_reads_are_told`, `runs_failure_is_flagged`, `counts_once_per_publication`,
+`open_fails_cleanly`, `close_failures_are_told`. The file changes of `native_log_checks`
+are in `tests/app_runs/logfixture`, which only the tests import. The home, journal and
+host file of the Timeline native store tests are made by
+`tests/app_runs/timelinefixture` for the same reason.
 
 ### 12.2 `tests/app_runs/check.py`
 
@@ -941,7 +982,14 @@ above 512), `services` (last event and restarts by name), `reads_on_change`, `co
 
 * `model`: the five witnesses, 20 random traces, the replay, and two model mutants that
   must each violate `safe`: `r and t == 0 and not(h)` -> `r and not(h)` (a second
-  request) and `r and t == 0` -> `t == 0` (a request before the source is open).
+  request: the trace ends with two outstanding, the open one and then the next ticket,
+  no key 0 while ticket 1 is open) and `r and t == 0` -> `t == 0` (a
+  request before the source is open: the trace ends with the post of ticket 1 with a
+  nonzero key and no answer). In both, the
+  screen's ticket, next ticket, asked and wanted are those of the queued tail, what
+  is wanted is not known to be sent, and before the first delivery `known` is true
+  and `sent` 0. The verdict
+  is read strictly (`noko-app-shell.md`, section 10).
 * `source`: in the new packages no `flock`, `O_CREAT`, `.CREAT`, `.WRONLY`, `.RDWR`,
   `unlink`, `rename`, `mkdir`, `status_snapshot`, `pinned_cancel` or `vendor:`. In
   `view.odin` no `posix`, `core:time`, `native_now_ms`, `core:os`.
@@ -956,23 +1004,31 @@ above 512), `services` (last event and restarts by name), `reads_on_change`, `co
   `daily`, run 2 `ask` finished with the output `answer`, run 3 `ask` held. The driver
   starts the hub with the sources of Runs, Timeline and Operations, waits (with a
   limit) for the first Timeline snapshot, which must have `run` 0, then posts keys and
-  prints JSON. Every outcome of `VERB_SHOW` must be 0. Expected:
+  prints JSON with the published run and attempt: run 1, output (1,1), run 2, outputs
+  (2,1) and (2,2), run 3, output (3,2). Every outcome of `VERB_SHOW` must be 0.
+  Expected:
   * run 1: step `a` Done; events reserve, dispatch, complete success with cause
     succeeded on the last one;
   * run 2: steps `a`, `q`, both Done; output of `a` not stored, of `q` the line
     `answer`;
   * run 3: `a` Done, `q` Running, open; events reserve, dispatch, complete, reserve,
-    dispatch, then only progress;
-  * the files of runs 1 and 2 are byte for byte the same afterwards. While the driver
+    dispatch, then only progress. In every run progress comes only while a dispatch
+    is open, any number of times;
+  * the files of runs 1 and 2, their `owner.lock` among them, are byte for byte the
+    same afterwards, with the same types and modes. While the driver
     reads run 3, `noko session list` still says running and the process goes on.
 
-  Stop the held run with SIGINT at the end, and with `kill` in a `finally`.
+  Stop the held run with SIGINT at the end; `tests/app_shell/held.py` ends it after a
+  failure.
 * `run`, part `damaged`: a copy of run 2 with one changed byte in its result file: the
   output is `Damaged`. With one changed byte in the journal: the problem text, no data.
 * `run`, part `log`: a log of 3 good lines and 1 bad one, and an absent log.
 
-No part shows a window. The driver refuses a HOME that is not below its scratch folder,
-as `tests/app_shell/driver/main.odin:38-40` does.
+* `run`, parts `session` and `records`: the shared controls of
+  `noko-app-shell.md`, section 10.
+
+No part shows a window. The driver refuses a HOME that is no private child of its
+scratch folder (`tests/app_shell/kit`).
 
 ### 12.3 Mutation controls
 
@@ -984,8 +1040,9 @@ Each value must fail exactly the named tests. A clean run comes before and after
 | `RUNDECIDE_MUTANT` | `post_unopened` | `follow_due` ignores `ready` | `follow_opening`, and the replay of `opening_run` |
 | `RUNDECIDE_MUTANT` | `bar_overflow` | `left` is not limited to `track - MIN_BAR` | `bar_values`, `bar_scan`, `bar_limits` |
 | `RUNTRACE_MUTANT` | `keep_old_open` | a replaced attempt is not ended | `repeated_command`, `replaced_bound` |
-| `TIMELINE_SCREEN_MUTANT` | `reread` | the stamp is ignored | `reads_on_change`, `live_clock` |
-| `TIMELINE_SCREEN_MUTANT` | `trust_output` | the digest is not compared | `output_checked` |
+| `TIMELINE_SCREEN_MUTANT` | `reread` | the stamp is ignored | `reads_on_change`, `live_clock`, `failed_view_reads`, `refresh_rereads_damage` |
+| `TIMELINE_SCREEN_MUTANT` | `trust_output` | the digest is not compared | `output_checked`, `output_limits`, `texts` |
+| `TIMELINE_SCREEN_MUTANT` | `prefix_scan` | no place is kept: every lookup searches from the start | `work_follows_view` |
 
 If a control fails other tests than these, find out why before changing the list.
 
@@ -1020,18 +1077,16 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:14 appscreens/operations:9; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:29 appscreens/operations:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_runs/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_runs/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_runs/mutants.py "$d/mutants"
+python -B tests/app_runs/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

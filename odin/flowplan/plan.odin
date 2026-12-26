@@ -44,6 +44,10 @@ Backing :: struct {
 	sleeps: [128]u32, // sleep nodes: durationMs
 	datas: [128]Data_Record, // data nodes only
 	containers: [128]Container_Record, // container nodes only
+	records: [128]Records_Record, // records nodes only
+	gits: [128]Git_Record, // git nodes only
+	plugins: [128]Plugin_Record, // plugin nodes only
+	workflows: [128]Workflow_Record, // workflow nodes only
 }
 
 #assert(size_of(Backing) <= 2*1024*1024)
@@ -134,6 +138,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 		return d
 	}
 	if d := check_data(p,b); d.code != .None {return d}
+	if d := check_git(p,b); d.code != .None {return d}
 	return check_dynamic(b)
 }
 

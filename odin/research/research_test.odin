@@ -144,3 +144,59 @@ batches_of_one_to_four_turns_keep_the_exact_bound :: proc(t: ^testing.T) {
 		testing.expectf(t, admit_append(facts, a) == .Overflow, "width %d is refused", width)
 	}
 }
+
+@(test)
+intent_writers_compare_before_they_write :: proc(t: ^testing.T) {
+	testing.expect_value(t, claim_intent(false, true), Intent_Step.Write)
+	testing.expect_value(t, claim_intent(false, false), Intent_Step.Stale)
+	testing.expect_value(t, claim_intent(true, true), Intent_Step.Finished)
+	testing.expect_value(t, claim_intent(true, false), Intent_Step.Finished)
+	// recorded, intent, target, same
+	rows := [?]struct {
+		recorded, intent, target: u64,
+		same:                     bool,
+		want:                     Intent_Step,
+	}{
+		{0, 7, 7, true, .Write},
+		{0, 7, 7, false, .Stale}, // another intent under the same target
+		{0, 8, 7, false, .Stale},
+		{0, 8, 7, true, .Stale},
+		{0, 0, 7, false, .Stale},
+		{7, 0, 7, false, .Finished},
+		{8, 0, 7, false, .Stale},
+		{8, 7, 7, true, .Stale},
+		{0, 0, 0, true, .Stale},
+	}
+	for row in rows {
+		testing.expect_value(t, complete_intent(row.recorded, row.intent, row.target, row.same), row.want)
+	}
+}
+
+@(test)
+the_transcript_is_sized_by_the_pieces_it_renders :: proc(t: ^testing.T) {
+	REF :: "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b"
+	want := "# Research conversation " + REF + "\n\nTopic: topic:ops\n\nUser: why\n\nDroneRef: d1\n\nBot: ok\n\nArtifact: d1\n"
+	buf: [256]u8
+	out := Transcript{out = buf[:]}
+	transcript_header(&out, REF, "topic:ops")
+	transcript_turn(&out, .User, "why")
+	transcript_turn(&out, .DroneRef, "d1")
+	transcript_turn(&out, .Bot, "ok")
+	transcript_artifact(&out, "d1")
+	testing.expect_value(t, string(buf[:out.n]), want)
+	sized := transcript_header_bytes(len("topic:ops")) + transcript_turn_bytes(.User, 3) +
+		transcript_turn_bytes(.DroneRef, 2) + transcript_turn_bytes(.Bot, 2)
+	testing.expect_value(t, sized, u64(len(want)))
+
+	// Counting fills nothing, and a short buffer is never overrun.
+	short: [8]u8
+	cut := Transcript{out = short[:4]}
+	transcript_header(&cut, REF, "topic:ops")
+	testing.expect_value(t, u64(cut.n), transcript_header_bytes(len("topic:ops")))
+	testing.expect_value(t, short, [8]u8{'#', ' ', 'R', 'e', 0, 0, 0, 0})
+
+	testing.expect(t, transcript_fits(TRANSCRIPT_MAX - 10, 10))
+	testing.expect(t, !transcript_fits(TRANSCRIPT_MAX - 10, 11))
+	testing.expect(t, !transcript_fits(0, max(u64)))
+	testing.expect(t, !transcript_fits(max(u64), 1))
+}

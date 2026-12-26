@@ -15,7 +15,7 @@ import "core:mem"
 //   exact older local question            older durable compiler, no pin
 //   Plan_1 with that older source         strict admission, which refuses it
 @(private)
-admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator, version := Policy_Version.Invalid, command := false) -> (ad: Admitted, qplan: ^fr.Plan, code: string) {
+admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator, version := Policy_Version.Invalid, command := false, workflow := false) -> (ad: Admitted, qplan: ^fr.Plan, code: string) {
 	form := fpl.source_form(source, a)
 	switch form {
 	case .Out_Of_Memory:
@@ -27,7 +27,7 @@ admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator, version :
 		}
 	case .Other:
 	}
-	ad, code = admit_source(source, agent, a, command)
+	ad, code = admit_source(source, agent, a, command, workflow)
 	if len(code) != 0 {
 		return {}, nil, code
 	}

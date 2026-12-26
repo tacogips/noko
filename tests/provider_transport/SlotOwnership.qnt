@@ -224,6 +224,11 @@ module SlotOwnership {
   run retained_pid_reap_run = init.then(drain_detect).then(drain_retained).then(try_free)
     .then(supervise_reap_live).then(supervise_reap_reaped).then(finish_worker)
     .then(owner_release).then(try_free)
+  // The owner misses its bound, the retained PID is then lost, and the worker
+  // finishes late: one supervisor claim releases the job and the slot stays held.
+  run lost_job_claim_run = init.then(drain_detect).then(drain_retained).then(owner_miss)
+    .then(supervise_reap_lost).then(supervise_release).then(finish_worker)
+    .then(supervise_release).then(supervise_release).then(try_free)
   // A retained PID that is lost poisons the slot.
   run retained_pid_lost_run = init.then(drain_detect).then(drain_retained).then(supervise_reap_lost)
     .then(finish_worker).then(owner_release).then(try_free)

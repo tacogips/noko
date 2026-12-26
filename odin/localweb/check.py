@@ -55,7 +55,7 @@ TESTS = {
                 "combined_framing_is_bounded_and_recovers",
                 "reported_capabilities_follow_the_live_mounts",
                 "workers_client_requests", "workers_client_bootstrap", "workers_client_snapshot",
-                "workers_client_faults"],
+                "workers_client_faults", "workers_client_bound_send"],
     "webcli": ["host_options_take_separate_or_attached_values", "bad_arguments_are_usage_errors",
                "probes_and_help_are_exact",
                "store_selectors_are_paired", "session_allocation_failures_release_everything",

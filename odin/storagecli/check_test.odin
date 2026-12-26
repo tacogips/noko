@@ -121,6 +121,9 @@ check_list_pages_follow_cursor_prefix_order_and_final_marker :: proc(t: ^testing
 
 @(test)
 check_replies_must_agree_with_the_request :: proc(t: ^testing.T) {
+	check_success_needs_the_whole_start(t)
+	frames_are_owned_at_their_exact_size(t)
+
 	gf := ct_grant()
 	body := [?]u8{1, 2, 3}
 	put := storage.Request_Frame {
@@ -176,6 +179,18 @@ check_replies_must_agree_with_the_request :: proc(t: ^testing.T) {
 	testing.expect(t, !reply_ok(gf, lreq, storage.Reply{entries = rows[:]}))
 }
 
+@(private = "file")
+check_success_needs_the_whole_start :: proc(t: ^testing.T) {
+	testing.expect(t, success_ok(9, 9, true, true, true))
+	for written in ([?]int{0, 1, 8}) {
+		testing.expectf(t, !success_ok(written, 9, true, true, true), "%d of 9 bytes", written)
+	}
+	testing.expect(t, !success_ok(0, 0, true, true, true), "no start frame")
+	testing.expect(t, !success_ok(9, 9, false, true, true), "exit")
+	testing.expect(t, !success_ok(9, 9, true, false, true), "stderr")
+	testing.expect(t, !success_ok(9, 9, true, true, false), "reply")
+}
+
 @(test)
 check_lost_replies_report_unknown_only_for_started_mutations :: proc(t: ^testing.T) {
 	for v in storage.Verb {
@@ -198,6 +213,9 @@ check_lost_replies_report_unknown_only_for_started_mutations :: proc(t: ^testing
 	testing.expect(t, !mutates(.Get))
 	testing.expect(t, !mutates(.Head))
 	testing.expect(t, !mutates(.List))
+	when ODIN_OS == .Darwin {
+		unconfirmed_silence_closes_authority(t)
+	}
 }
 
 @(test)
@@ -238,6 +256,9 @@ check_slugs_are_exact_known_failures :: proc(t: ^testing.T) {
 
 @(test)
 check_child_exit_codes_are_exact :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin {
+		a_failed_spawn_leaves_nothing(t)
+	}
 	testing.expect(t, exited_with(0, 0))
 	testing.expect(t, exited_with(1 << 8, 1))
 	testing.expect(t, exited_with(2 << 8, 2))

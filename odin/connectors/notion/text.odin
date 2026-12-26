@@ -33,6 +33,34 @@ sink_destroy :: proc(s: ^Sink) {
 	s^ = {}
 }
 
+// For a text that may hold a secret. Blocks left behind by growth are not
+// covered: reserve first where that matters.
+@(private)
+sink_wipe :: proc(s: ^Sink) {
+	mem.zero_explicit(raw_data(s.b.buf), cap(s.b.buf))
+	sink_destroy(s)
+}
+
+// Room left after a compacted answer for what a caller writes behind it, as the
+// command's envelope does.
+@(private)
+ENVELOPE_ROOM :: 1024
+
+// A capacity that holds `held` bytes, compact's output for body and
+// ENVELOPE_ROOM. compact writes only a byte of 0x7f or above longer than it is,
+// by at most 5. False if the sum does not fit an int.
+@(private)
+compact_capacity :: proc "contextless" (held: int, body: []u8) -> (int, bool) {
+	widened := 0
+	for c in body {
+		if c >= 0x7f {widened += 1}
+	}
+	if held > max(int) - ENVELOPE_ROOM || len(body) > max(int) - ENVELOPE_ROOM - held {return 0, false}
+	need := held + ENVELOPE_ROOM + len(body)
+	if widened > (max(int) - need) / 5 {return 0, false}
+	return need + 5 * widened, true
+}
+
 @(private)
 HEX_LOWER := "0123456789abcdef"
 @(private)

@@ -56,6 +56,8 @@ Error :: enum u8 {
 	Not_Head,
 	Owner_Lost,
 	Bad_Mutation,
+	// The caller's time budget ran out before an effect.
+	Expired,
 }
 
 // Stable bounded slug. It never contains payload bytes.
@@ -125,6 +127,8 @@ error_slug :: proc "contextless" (e: Error) -> string {
 		return "not_head"
 	case .Owner_Lost:
 		return "owner_lost"
+	case .Expired:
+		return "timeout"
 	case .Bad_Mutation:
 		return "bad_mutation"
 	}

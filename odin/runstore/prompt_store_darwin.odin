@@ -5,7 +5,7 @@ package runstore
 // pending, sync, revalidate, select by rename and complete both barriers. Only
 // an exact acknowledgement installs a cursor. Nothing here grants a launch.
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 import "core:mem"
 import "core:sys/posix"
@@ -20,7 +20,7 @@ Prompt_Observer :: #type proc(ctx: rawptr, prior, next: ^rs.Workspace, record: ^
 // receipt history are checked.
 @(private)
 Prompt_Replay :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	a, b: ^rs.Workspace,
 	reader: Result_Reader,
 	rctx: rawptr,
@@ -39,12 +39,10 @@ Prompt_Walk :: struct {
 // descriptor binding around this call.
 @(private)
 prompt_walk :: proc(fd: i32, size: u64, expected: rs.Header, anchor: Prompt_Anchor, replay: ^Prompt_Replay = nil) -> (out: Prompt_Walk, reason: Reason) {
-	defer if reason != .None {
-		out = {}
-		if replay != nil {
-			mem.zero_explicit(replay.a, size_of(rs.Workspace))
-			mem.zero_explicit(replay.b, size_of(rs.Workspace))
-		}
+	// out is assigned only when the whole walk passed.
+	defer if reason != .None && replay != nil {
+		mem.zero_explicit(replay.a, size_of(rs.Workspace))
+		mem.zero_explicit(replay.b, size_of(rs.Workspace))
 	}
 	if size < HEADER_BYTES + SEAL_BYTES || size > MAX_IMAGE_BYTES {return out, .Corrupt}
 	hbytes: [HEADER_BYTES]u8
@@ -64,7 +62,7 @@ prompt_walk :: proc(fd: i32, size: u64, expected: rs.Header, anchor: Prompt_Anch
 		if !rs.create(current, replay.plan, header) {return out, .Invalid}
 	}
 	frame: [PROMPT_FRAME_BYTES]u8
-	text: [fr.MAX_TEXT_BYTES]u8
+	text: [fc.MAX_TEXT_BYTES]u8
 	defer mem.zero_explicit(raw_data(text[:]), len(text))
 	terminal: rs.Terminal
 	for rev in u64(2) ..= revision {
@@ -86,7 +84,7 @@ prompt_walk :: proc(fd: i32, size: u64, expected: rs.Header, anchor: Prompt_Anch
 		if replay == nil {continue}
 		payload: []u8
 		if record.event.op == .Complete && record.event.outcome == .Success &&
-		   fr.plan_node_kind(replay.plan, record.event.key.ticket.step) == .Agent {
+		   fc.plan_node_kind(replay.plan, record.event.key.ticket.step) == .Agent {
 			if record.closed_count != 1 || record.closed[0].ticket != record.event.key.ticket ||
 			   record.closed[0].attempt != record.event.key.attempt || record.closed[0].disposition != .Success ||
 			   record.closed[0].output.size > len(text) {return out, .Corrupt}
@@ -96,7 +94,7 @@ prompt_walk :: proc(fd: i32, size: u64, expected: rs.Header, anchor: Prompt_Anch
 			if status != .None {return out, status}
 			if n < 0 || n > len(text) || n != int(record.closed[0].output.size) {return out, .Bad_Result}
 			payload = text[:n]
-			if !fr.text_valid(payload) || hash_bytes(payload) != record.closed[0].output.hash {return out, .Bad_Result}
+			if !fc.text_valid(payload) || hash_bytes(payload) != record.closed[0].output.hash {return out, .Bad_Result}
 		}
 		if !rs.apply_record(current, replay.plan, record, payload, scratch) {return out, .Corrupt}
 		if replay.observe != nil {
@@ -132,36 +130,61 @@ prompt_sync_pending :: proc(dir, fd: i32, device: u64, uid: u32, header: rs.Head
 	return .None
 }
 
-// Validate, sync and rename the pending image. A failure after rename is
-// indeterminate: the owner is poisoned and the caller must reopen.
+// Losing a confirmed binding revokes the owner and its cursor.
 @(private)
-prompt_select :: proc(owner: ^Owner, token, id: u64, dir, fd: i32, select_fn: Select_Fn, cancel: Cancel_Check, cancel_ctx: rawptr) -> (phase: Phase, reason: Reason) {
-	phase = .Select
+prompt_revoke :: proc "contextless" (owner: ^Owner) {
+	owner.poisoned = true
+	invalidate_cursor(owner)
+}
+
+// Close the writer of a validated candidate, exactly once, and keep the metadata
+// the selection compares the reopened file with. A close that reports failure is
+// never retried and nothing is selected.
+@(private)
+prompt_close_writer :: proc(fd: i32, writer_open: ^bool, release: Release, release_ctx: rawptr) -> (written: Metadata, reason: Reason) {
+	meta, ok := fd_metadata(fd)
+	if !ok {return {}, .IO}
+	writer_open^ = false
+	if !release(fd, release_ctx) {return {}, .IO}
+	return meta, .None
+}
+
+// Reopen the closed candidate read only, match it, its source or the absent
+// journal and the owner, then rename it. source is negative for the first image.
+// A failure after rename is indeterminate: the owner is poisoned and the caller
+// must reopen.
+@(private)
+prompt_select :: proc(owner: ^Owner, token, id: u64, dir, source: i32, written: Metadata, select_fn: Select_Fn, cancel: Cancel_Check, cancel_ctx: rawptr) -> (phase: Phase, reason: Reason) {
 	pinned, pin_reason := reopen_pending(dir)
-	if pin_reason != .None {return .Sync, pin_reason}
+	if pin_reason != .None {
+		if pin_reason == .Ownership_Lost {prompt_revoke(owner)}
+		return .Sync, pin_reason
+	}
 	defer posix.close(posix.FD(pinned))
-	written, ok := fd_metadata(fd)
 	current, found := fd_metadata(pinned)
 	name, _ := run_name(id)
 	raw: [17]u8
 	copy(raw[:16], name[:])
 	if r := validate_owner_binding(owner, token); r != .None {
-		owner.poisoned = true
-		invalidate_cursor(owner)
+		prompt_revoke(owner)
 		return .Sync, r
 	}
-	if !ok || !found || !same_inode(written, current) || written.size != current.size ||
+	if !found || !same_inode(written, current) || written.size != current.size ||
 	   !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) ||
+	   (source >= 0 && !private_named_binding(dir, source, "journal", .Image, owner.root_device, owner.root_uid)) ||
 	   !private_named_binding(dir, pinned, "pending", .Image, owner.root_device, owner.root_uid) {
-		owner.poisoned = true
-		invalidate_cursor(owner)
+		prompt_revoke(owner)
 		return .Sync, .Ownership_Lost
+	}
+	if source < 0 {
+		existing: posix.stat_t
+		if posix.fstatat(posix.FD(dir), "journal", &existing, {.SYMLINK_NOFOLLOW}) == .OK {return .Sync, .Stale}
+		if io_errno()^ != 2 {return .Sync, .IO}
 	}
 	if cancel != nil && cancel(cancel_ctx) {return .Select, .Cancelled}
 	selected := select_fn != nil ? select_fn(dir, pinned) : native_select(dir, pinned)
 	if selected != .None {
-		owner.poisoned = true
-		invalidate_cursor(owner)
+		prompt_revoke(owner)
 		return .Select, .Unknown_Commit
 	}
 	return .Acknowledge, .None
@@ -174,14 +197,11 @@ create_prompt :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Bin
 }
 
 @(private)
-create_prompt_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, anchor: Prompt_Anchor, out: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, select_fn: Select_Fn, sync_fn: Sync_Fn) -> (result: Commit_Result, stamp: Stamp) {
+create_prompt_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, anchor: Prompt_Anchor, out: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, select_fn: Select_Fn, sync_fn: Sync_Fn, writer_close: Release = native_release, writer_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Workspace
 	if owner != nil {active = owner.workspace}
-	defer if result.status.reason != .None && out != nil && out != active {
-		mem.zero_explicit(out, size_of(rs.Workspace))
-		stamp = {}
-	}
+	defer if result.status.reason != .None && out != nil && out != active {mem.zero_explicit(out, size_of(rs.Workspace))}
 	if r := validate_owner_binding(owner, token); r != .None {result.status.reason = r; return}
 	if out != nil && out == active {result.status.reason = .Invalid; return}
 	invalidate_cursor(owner)
@@ -199,7 +219,8 @@ create_prompt_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, bin
 	result.status.phase = .Stage
 	fd, created := create_pending(dir, owner.root_device, owner.root_uid)
 	if created != .None {result.status.reason = created; return}
-	defer posix.close(posix.FD(fd))
+	writer_open := true
+	defer if writer_open {posix.close(posix.FD(fd))}
 	summary := Summary{identity = header.identity, revision = 1}
 	copy(summary.digest[:], encoded[112:144])
 	seal, sealed := encode_seal(1, summary.digest)
@@ -209,14 +230,13 @@ create_prompt_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, bin
 	result.revision, result.digest = summary.revision, summary.digest
 	result.status.phase = .Sync
 	if r := prompt_sync_pending(dir, fd, owner.root_device, owner.root_uid, header, anchor, summary, sync_fn); r != .None {
-		if r == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+		if r == .Ownership_Lost {prompt_revoke(owner)}
 		result.status.reason = r
 		return
 	}
-	existing: posix.stat_t
-	if posix.fstatat(posix.FD(dir), "journal", &existing, {.SYMLINK_NOFOLLOW}) == .OK {result.status.reason = .Stale; return}
-	if io_errno()^ != 2 {result.status.reason = .IO; return}
-	phase, reason := prompt_select(owner, token, header.identity.run_id, dir, fd, select_fn, cancel, cancel_ctx)
+	written, closed := prompt_close_writer(fd, &writer_open, writer_close, writer_ctx)
+	if closed != .None {result.status.reason = closed; return}
+	phase, reason := prompt_select(owner, token, header.identity.run_id, dir, -1, written, select_fn, cancel, cancel_ctx)
 	result.status.phase = phase
 	if reason != .None {result.status.reason = reason; return}
 	installed, install_reason := install_cursor(owner, token, i32(posix.getpid()), out, summary)
@@ -247,13 +267,12 @@ append_prompt :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Work
 }
 
 @(private)
-append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, anchor: Prompt_Anchor, sample: rs.Sample, command: rs.Command, record: rs.Record, receipt: Prompt_Receipt, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, select_fn: Select_Fn, sync_fn: Sync_Fn) -> (result: Commit_Result, successor: Stamp) {
+append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, anchor: Prompt_Anchor, sample: rs.Sample, command: rs.Command, record: rs.Record, receipt: Prompt_Receipt, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, cancel: Cancel_Check, cancel_ctx: rawptr, select_fn: Select_Fn, sync_fn: Sync_Fn, writer_close: Release = native_release, writer_ctx: rawptr = nil, before_cleanup: proc(ctx: rawptr) = nil, before_cleanup_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Workspace
 	if owner != nil {active = owner.workspace}
-	defer if result.status.reason != .None {
-		successor = {}
-		if scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Workspace))}
+	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {
+		mem.zero_explicit(scratch, size_of(rs.Workspace))
 	}
 	if r := validate_owner_binding(owner, token); r != .None {result.status.reason = r; return}
 	if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
@@ -268,6 +287,9 @@ append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	id := stamp.identity.run_id
 	dir, opened := open_run_directory(owner, token, id)
 	if opened.reason != .None {result.status = opened; return}
+	// A binding lost anywhere below revokes the live owner. The directory helper
+	// revokes its own confirmed losses.
+	defer if result.status.reason == .Ownership_Lost {prompt_revoke(owner)}
 	defer posix.close(posix.FD(dir))
 	source, image_reason := open_selected_image(dir, owner.root_device, owner.root_uid)
 	if image_reason != .None {result.status.reason = image_reason; return}
@@ -295,6 +317,7 @@ append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	next := walked.chain
 	if linked.scheduler_used != (linked.kind == .Repair ? u64(current.scheduler.used) : 0) ||
 	   prompt_chain_accept(&next, record, linked, digest) != .None {result.status.reason = .Invalid; return}
+	if before_cleanup != nil {before_cleanup(before_cleanup_ctx)}
 	if r := cleanup_pending(dir, source, owner.root_device, owner.root_uid, owner, token, id, true); r != .None {
 		result.status.reason = r
 		return
@@ -302,7 +325,8 @@ append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	result.status.phase = .Stage
 	fd, created := create_pending(dir, owner.root_device, owner.root_uid)
 	if created != .None {result.status.reason = created; return}
-	defer posix.close(posix.FD(fd))
+	writer_open := true
+	defer if writer_open {posix.close(posix.FD(fd))}
 	// Copy the verified header and prefix, then the new frame and seal.
 	prefix := u64(HEADER_BYTES) + (walked.summary.revision - 1) * PROMPT_FRAME_BYTES
 	chunk: [PROMPT_FRAME_BYTES]u8
@@ -328,18 +352,18 @@ append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	result.revision, result.digest = summary.revision, summary.digest
 	result.status.phase = .Sync
 	if r := prompt_sync_pending(dir, fd, owner.root_device, owner.root_uid, current.header, anchor, summary, sync_fn); r != .None {
-		if r == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+		if r == .Ownership_Lost {prompt_revoke(owner)}
 		result.status.reason = r
 		return
 	}
-	if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) ||
-	   !private_named_binding(dir, source, "journal", .Image, owner.root_device, owner.root_uid) {
-		owner.poisoned = true
-		invalidate_cursor(owner)
+	written, closed := prompt_close_writer(fd, &writer_open, writer_close, writer_ctx)
+	if closed != .None {result.status.reason = closed; return}
+	if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {
+		prompt_revoke(owner)
 		result.status.reason = .Ownership_Lost
 		return
 	}
-	phase, reason := prompt_select(owner, token, id, dir, fd, select_fn, cancel, cancel_ctx)
+	phase, reason := prompt_select(owner, token, id, dir, source, written, select_fn, cancel, cancel_ctx)
 	result.status.phase = phase
 	if reason != .None {result.status.reason = reason; return}
 	// The process that acknowledges a reservation may dispatch it.
@@ -359,33 +383,90 @@ append_prompt_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 }
 
 // The live owner still holds the selected history that stamp names. The whole
-// frame chain is walked again. Nothing is written.
+// frame chain is walked again, and the owner, cursor, directory, image name and
+// size are confirmed after it, so a journal that was replaced during the walk is
+// never approved. Nothing is written.
 check_prompt_owner :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, anchor: Prompt_Anchor) -> Reason {
+	return check_prompt_owner_through(owner, token, stamp, current, anchor, nil, nil, native_release, nil)
+}
+
+@(private)
+check_prompt_owner_through :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, anchor: Prompt_Anchor, after_walk: proc(ctx: rawptr), after_ctx: rawptr, release: Release, release_ctx: rawptr) -> Reason {
+	// A wrong token is not evidence about the live owner and must not revoke it.
+	if !owner_valid(owner, token, i32(posix.getpid())) {return .Ownership_Lost}
 	if r := validate_owner_binding(owner, token); r != .None {return r}
 	if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {return .Stale}
 	dir, opened := open_run_directory(owner, token, stamp.identity.run_id)
 	if opened.reason != .None {return opened.reason}
-	defer posix.close(posix.FD(dir))
+	image: i32 = -1
+	reason := check_prompt_opened(owner, token, stamp, current, anchor, dir, &image, after_walk, after_ctx)
+	released := image < 0 || release(image, release_ctx)
+	if !release(dir, release_ctx) {released = false}
+	if reason == .None && !released {return .IO}
+	if reason == .Ownership_Lost {prompt_revoke(owner)}
+	return reason
+}
+
+// The check below the opened run directory. It opens the image into image^,
+// which the caller closes, and closes neither descriptor itself.
+@(private = "file")
+check_prompt_opened :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, anchor: Prompt_Anchor, dir: i32, image: ^i32, after_walk: proc(ctx: rawptr), after_ctx: rawptr) -> Reason {
 	source, image_reason := open_selected_image(dir, owner.root_device, owner.root_uid)
 	if image_reason != .None {return image_reason}
-	defer posix.close(posix.FD(source))
+	image^ = source
 	meta, ok := fd_metadata(source)
 	if !ok {return .IO}
 	walked, walk_reason := prompt_walk(source, meta.size, current.header, anchor)
 	if walk_reason != .None {return walk_reason}
-	return compare_head(stamp, walked.summary)
+	if r := compare_head(stamp, walked.summary); r != .None {return r}
+	if after_walk != nil {after_walk(after_ctx)}
+	if r := validate_owner_binding(owner, token); r != .None {return r}
+	if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {return .Stale}
+	name, valid := run_name(stamp.identity.run_id)
+	if !valid {return .Invalid}
+	raw: [17]u8
+	copy(raw[:16], name[:])
+	if !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) ||
+	   !private_named_binding_size(dir, source, "journal", .Image, owner.root_device, owner.root_uid, meta.size) {
+		return .Ownership_Lost
+	}
+	return .None
 }
 
-// Lock-free replay of one stable committed snapshot. It never writes. On any
-// failure both workspaces are wiped and no head is returned.
-committed_prompt :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, anchor: Prompt_Anchor, reader: Result_Reader, rctx: rawptr, observe: Prompt_Observer, octx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, chain: Prompt_Chain, summary: Summary, status: Status) {
+// Replay the pinned image into both workspaces and confirm that the directory
+// and journal names still denote it. The caller closes both descriptors.
+@(private = "file")
+prompt_replay_pinned :: proc(root, dir, fd: i32, device: u64, uid: u32, expected: rs.Header, anchor: Prompt_Anchor, replay: ^Prompt_Replay) -> (walked: Prompt_Walk, reason: Reason) {
+	before, found := fd_metadata(fd)
+	if !found {return {}, .IO}
+	result, walk_reason := prompt_walk(fd, before.size, expected, anchor, replay)
+	if walk_reason != .None {return {}, walk_reason}
+	name, valid := run_name(expected.identity.run_id)
+	if !valid {return {}, .Invalid}
+	raw: [17]u8
+	copy(raw[:16], name[:])
+	// The snapshot must still be the selected image after replay.
+	if !private_named_binding(root, dir, cstring(&raw[0]), .Directory, device, uid) ||
+	   !private_named_binding_size(dir, fd, "journal", .Image, device, uid, before.size) {
+		return {}, .Ownership_Lost
+	}
+	return result, .None
+}
+
+// Lock-free replay of one stable committed snapshot. It never writes and never
+// closes the borrowed root. Both descriptors it opens are closed, the image
+// first, before anything is published. On any failure both workspaces are wiped
+// and no head is returned.
+committed_prompt :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan, anchor: Prompt_Anchor, reader: Result_Reader, rctx: rawptr, observe: Prompt_Observer, octx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, chain: Prompt_Chain, summary: Summary, status: Status) {
+	return committed_prompt_through(root, expected, plan, anchor, reader, rctx, observe, octx, a, b, native_release, nil)
+}
+
+@(private)
+committed_prompt_through :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan, anchor: Prompt_Anchor, reader: Result_Reader, rctx: rawptr, observe: Prompt_Observer, octx: rawptr, a, b: ^rs.Workspace, release: Release, release_ctx: rawptr) -> (head: ^rs.Workspace, chain: Prompt_Chain, summary: Summary, status: Status) {
 	status.phase = .Read
 	name, valid := run_name(expected.identity.run_id)
 	if root < 0 || !valid || plan == nil || a == nil || b == nil || a == b {status.reason = .Invalid; return}
 	defer if status.reason != .None {
-		head = nil
-		chain = {}
-		summary = {}
 		mem.zero_explicit(a, size_of(rs.Workspace))
 		mem.zero_explicit(b, size_of(rs.Workspace))
 	}
@@ -404,55 +485,80 @@ committed_prompt :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, anchor:
 		status.reason = io_errno()^ == 2 ? .Missing : .IO
 		return
 	}
-	defer posix.close(dir)
-	if r := named_binding_reason(root, i32(dir), path, .Directory, meta.device, uid); r != .None {status.reason = r; return}
-	fd, image_reason := open_selected_image(i32(dir), meta.device, uid)
-	if image_reason != .None {status.reason = image_reason; return}
-	defer posix.close(posix.FD(fd))
-	before, found := fd_metadata(fd)
-	if !found {status.reason = .IO; return}
-	status.phase = .Validate
-	replay := Prompt_Replay{plan = plan, a = a, b = b, reader = reader, rctx = rctx, observe = observe, octx = octx}
-	walked, reason := prompt_walk(fd, before.size, expected, anchor, &replay)
-	if reason != .None {status.reason = reason; return}
-	// The snapshot must still be the selected image after replay.
-	if !private_named_binding(root, i32(dir), path, .Directory, meta.device, uid) ||
-	   !private_named_binding_size(i32(dir), fd, "journal", .Image, meta.device, uid, before.size) {
-		status.reason = .Ownership_Lost
-		return
+	image: i32 = -1
+	walked: Prompt_Walk
+	reason := named_binding_reason(root, i32(dir), path, .Directory, meta.device, uid)
+	if reason == .None {
+		fd, image_reason := open_selected_image(i32(dir), meta.device, uid)
+		reason = image_reason
+		if image_reason == .None {
+			image = fd
+			status.phase = .Validate
+			replay := Prompt_Replay{plan = plan, a = a, b = b, reader = reader, rctx = rctx, observe = observe, octx = octx}
+			walked, reason = prompt_replay_pinned(root, i32(dir), fd, meta.device, uid, expected, anchor, &replay)
+		}
 	}
+	released := image < 0 || release(image, release_ctx)
+	if !release(i32(dir), release_ctx) {released = false}
+	if reason == .None && !released {reason = .IO}
+	if reason != .None {status.reason = reason; return}
 	head, chain, summary = walked.head, walked.chain, walked.summary
 	status.revision = summary.revision
 	return
 }
 
-// Verified reopen under the owner. The cursor is fenced: it admits only a
-// safety record that closes the run or the one repair of a parked ticket. A
-// committed reservation stays spent and blocked.
+// Verified reopen under the owner. One pinned directory and image serve the
+// sync, the replay and the final checks, so the cursor names the journal that
+// was made durable. The cursor is fenced: it admits only a safety record that
+// closes the run or the one repair of a parked ticket. A committed reservation
+// stays spent and blocked.
 reopen_prompt :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, anchor: Prompt_Anchor, reader: Result_Reader, rctx: rawptr, observe: Prompt_Observer, octx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, chain: Prompt_Chain, summary: Summary, stamp: Stamp, status: Status) {
+	return reopen_prompt_through(owner, token, expected, binding, anchor, reader, rctx, observe, octx, a, b, sync_selected, native_release, nil)
+}
+
+@(private)
+reopen_prompt_through :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Binding, anchor: Prompt_Anchor, reader: Result_Reader, rctx: rawptr, observe: Prompt_Observer, octx: rawptr, a, b: ^rs.Workspace, barrier: Barrier, release: Release, release_ctx: rawptr) -> (head: ^rs.Workspace, chain: Prompt_Chain, summary: Summary, stamp: Stamp, status: Status) {
 	status.phase = .Read
 	if r := validate_owner_binding(owner, token); r != .None {status.reason = r; return}
 	invalidate_cursor(owner)
-	if binding.plan == nil || binding.identity != expected.identity {status.reason = .Invalid; return}
+	if binding.plan == nil || binding.identity != expected.identity || a == nil || b == nil || a == b {status.reason = .Invalid; return}
+	// The cursor above is gone, so neither workspace is live any more.
+	defer if status.reason != .None {
+		mem.zero_explicit(a, size_of(rs.Workspace))
+		mem.zero_explicit(b, size_of(rs.Workspace))
+	}
 	dir, opened := open_run_directory(owner, token, expected.identity.run_id)
 	if opened.reason != .None {status = opened; return}
-	defer posix.close(posix.FD(dir))
-	fd, image_reason := open_selected_image(dir, owner.root_device, owner.root_uid)
-	if image_reason != .None {status.reason = image_reason; return}
-	defer posix.close(posix.FD(fd))
-	// The selected image and its directory entry must be durable before use.
-	if r := sync_selected(fd, dir); r != .None {status.phase = .Sync; status.reason = r; return}
-	head, chain, summary, status = committed_prompt(owner.root_fd, expected, binding.plan, anchor, reader, rctx, observe, octx, a, b)
-	if status.reason != .None {return}
-	installed, install_reason := install_cursor(owner, token, i32(posix.getpid()), head, summary)
-	if install_reason != .None {
-		head, chain, summary = nil, {}, {}
-		status.reason = install_reason
+	image: i32 = -1
+	walked: Prompt_Walk
+	phase := Phase.Read
+	replay := Prompt_Replay{plan = binding.plan, a = a, b = b, reader = reader, rctx = rctx, observe = observe, octx = octx}
+	fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
+	if reason == .None {
+		image = fd
+		// The selected image and its directory entry must be durable before use.
+		phase = .Sync
+		reason = barrier(fd, dir)
+		if reason == .None {
+			phase = .Validate
+			walked, reason = prompt_replay_pinned(owner.root_fd, dir, fd, owner.root_device, owner.root_uid, expected, anchor, &replay)
+			// The lock may have been replaced while the observer ran.
+			if reason == .None {reason = validate_owner_binding(owner, token)}
+		}
+	}
+	released := image < 0 || release(image, release_ctx)
+	if !release(dir, release_ctx) {released = false}
+	if reason == .None && !released {reason = .IO}
+	if reason != .None {
+		if reason == .Ownership_Lost {prompt_revoke(owner)}
+		status.phase, status.reason = phase, reason
 		return
 	}
-	stamp = installed
+	installed, install_reason := install_cursor(owner, token, i32(posix.getpid()), walked.head, walked.summary)
+	if install_reason != .None {status.phase, status.reason = .Validate, install_reason; return}
+	head, chain, summary, stamp = walked.head, walked.chain, walked.summary, installed
 	owner.plan = binding.plan
 	owner.recovery_required = true
-	status.phase = .Acknowledge
+	status = {phase = .Acknowledge, revision = summary.revision}
 	return
 }

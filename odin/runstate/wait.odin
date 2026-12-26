@@ -10,7 +10,7 @@ package runstate
 // the same reservation. Dispatch of the questioned ticket is refused until
 // the answer is committed, so no pending state has a launch right.
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 Wait_Phase :: enum u8 {None, Pending, Answered}
 
@@ -32,13 +32,13 @@ Question :: struct {
 }
 
 @(private)
-wait_applies :: proc(s: ^Workspace, plan: ^fr.Plan, t: fr.Ticket) -> bool {
-	return fr.plan_question_applies(plan, s.source_step, t.step, t.wave, t.item)
+wait_applies :: proc(s: ^Workspace, plan: ^fc.Plan, t: fc.Ticket) -> bool {
+	return fc.plan_question_applies(plan, s.source_step, t.step, t.wave, t.item)
 }
 
 // Only the sole active Reserved entry may park, and only once per ticket.
 @(private)
-wait_may_park :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> bool {
+wait_may_park :: proc(s: ^Workspace, plan: ^fc.Plan, key: Key) -> bool {
 	return s.wait.phase == .None && s.active_n == 1 && s.active[0].key == key &&
 	       s.active[0].phase == .Reserved && wait_applies(s, plan, key.ticket)
 }
@@ -51,24 +51,24 @@ wait_may_answer :: proc(s: ^Workspace, key: Key) -> bool {
 
 // A questioned ticket needs a committed answer for its own park key.
 @(private)
-wait_blocks_dispatch :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> bool {
+wait_blocks_dispatch :: proc(s: ^Workspace, plan: ^fc.Plan, key: Key) -> bool {
 	if !wait_applies(s, plan, key.ticket) {return false}
 	return s.wait.phase != .Answered || s.wait.park.ticket != key.ticket
 }
 
 // Reports the live pending question, if any. A pending head is never
 // recovered, polled or dispatched. The prompt comes from the pinned plan.
-pending_question :: proc(s: ^Workspace, plan: ^fr.Plan) -> (q: Question, ok: bool) {
+pending_question :: proc(s: ^Workspace, plan: ^fc.Plan) -> (q: Question, ok: bool) {
 	if s == nil || plan == nil || !plan.admitted || s.revision == 0 || s.terminal.cause != .None ||
 	   s.wait.phase != .Pending {return {}, false}
-	_, prompt, found := fr.plan_question(plan, s.source_step)
+	_, prompt, found := fc.plan_question(plan, s.source_step)
 	if !found {return {}, false}
 	return {key = s.wait.park, revision = s.wait.revision, prompt = prompt}, true
 }
 
 // True when the reservation must be parked before any Dispatch. The host
 // still has to commit Park through prepare, which rechecks every condition.
-park_due :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> bool {
+park_due :: proc(s: ^Workspace, plan: ^fc.Plan, key: Key) -> bool {
 	return s != nil && plan != nil && plan.admitted && s.revision != 0 && s.terminal.cause == .None &&
 	       wait_may_park(s, plan, key)
 }
@@ -83,7 +83,7 @@ wait_view :: proc(s: ^Workspace) -> (w: Wait, ok: bool) {
 }
 
 // The typed answer carried by an answered reservation, if the ticket matches.
-answer_for :: proc(s: ^Workspace, t: fr.Ticket) -> (answer: bool, ok: bool) {
+answer_for :: proc(s: ^Workspace, t: fc.Ticket) -> (answer: bool, ok: bool) {
 	if s == nil || s.revision == 0 || s.wait.phase != .Answered || s.wait.park.ticket != t {return false, false}
 	return s.wait.answer, true
 }

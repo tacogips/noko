@@ -14,6 +14,10 @@ import appshell "../../appshell"
 
 USAGE :: "usage: noko-app [--help]"
 STOP_MS :: 3000
+@(private)
+LOG_UNCLOSED :: "a log folder could not be closed"
+@(private)
+NOT_STOPPED :: "a service did not stop"
 
 main :: proc() {
 	os.exit(run(os.args[1:]))
@@ -34,16 +38,18 @@ run :: proc(args: []string) -> int {
 		fmt.eprintln("noko-app: not enough memory")
 		return 1
 	}
-	logs, why := open_logs(home)
+	logs, why, unreleased := open_logs(home)
 	if logs < 0 {
 		// The app still runs; every log event then counts as a failure.
 		fmt.eprintfln("noko-app: no service log: %s", why)
 	}
+	if unreleased {fmt.eprintfln("noko-app: %s", LOG_UNCLOSED)}
 	// Owns logs from here on, also on failure.
-	supervisor, opened := appservice.open(logs, appservice.DEFAULT_TIMING, context.allocator)
+	supervisor, opened, released := appservice.open_reported(logs, appservice.DEFAULT_TIMING, context.allocator)
 	if !opened {
 		delete(home)
 		fmt.eprintln("noko-app: not enough memory")
+		if !released {fmt.eprintfln("noko-app: %s", LOG_UNCLOSED)}
 		return 1
 	}
 	sources: [appshell.MAX_SCREENS]appmodel.Source
@@ -62,27 +68,44 @@ run :: proc(args: []string) -> int {
 		return undo(supervisor, shell, hub, home, "the reader could not start")
 	}
 	result := appshell.shell_run(shell)
-	if !appservice.shutdown(supervisor, STOP_MS) {
-		// The worker may still use the hub and HOME: free nothing.
-		fmt.eprintln("noko-app: a service did not stop")
-		return 1
+	// Nothing queued starts from here on; a running action may still finish.
+	abandoned := appmodel.hub_stop(hub)
+	if abandoned > 0 {
+		fmt.eprintfln("noko-app: %d requested actions were not run", abandoned)
 	}
-	appshell.shell_destroy(shell)
-	appmodel.hub_destroy(hub)
-	delete(home)
 	if result.failure != .None {
 		fmt.eprintfln("noko-app: the window stopped: %v", result.failure)
-		return 1
+		if result.diag_len > 0 {fmt.eprintfln("noko-app: %s", string(result.diag[:result.diag_len]))}
 	}
-	return 0
+	status := 1 if result.failure != .None || abandoned > 0 else 0
+	status, _ = leave(supervisor, shell, hub, home, status, STOP_MS)
+	return status
 }
 
 // Creation stopped half way. No worker runs, so there is nothing to join.
 undo :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, why: string) -> int {
 	fmt.eprintfln("noko-app: %s", why)
-	_ = appservice.shutdown(supervisor, STOP_MS)
+	status, _ := leave(supervisor, shell, hub, home, 1, STOP_MS)
+	return status
+}
+
+// Joins the services, then frees their owners once: supervisor, shell, hub and
+// home, which the caller must not use after a status that is not from
+// NOT_STOPPED. said is the cleanup failure that was printed, "" for none; it
+// makes the exit fail and is not the answer of the join.
+leave :: proc(supervisor: ^appservice.Supervisor, shell: ^appshell.Shell, hub: ^appmodel.Hub, home: string, status, grace_ms: int) -> (exit: int, said: string) {
+	joined, released := appservice.shutdown_reported(supervisor, grace_ms)
+	if !joined {
+		// The worker may still use the hub and HOME: free nothing.
+		fmt.eprintfln("noko-app: %s", NOT_STOPPED)
+		return 1, NOT_STOPPED
+	}
 	appshell.shell_destroy(shell)
 	appmodel.hub_destroy(hub)
 	delete(home)
-	return 1
+	if !released {
+		fmt.eprintfln("noko-app: %s", LOG_UNCLOSED)
+		return 1, LOG_UNCLOSED
+	}
+	return status, ""
 }

@@ -16,7 +16,7 @@ MUTANT :: #config(EVENTS_AGENTS_MUTANT, "")
 
 #assert(
 	MUTANT == "" || MUTANT == "ignore_grant" || MUTANT == "ignore_limit" || MUTANT == "spawn_unrecorded" ||
-	MUTANT == "first_receipt",
+	MUTANT == "first_receipt" || MUTANT == "ignore_stop",
 )
 
 // Unstated: a receipt written before this field existed, or a level that cannot
@@ -152,6 +152,17 @@ Launch_Event :: enum u8 {
 	Confirmed,
 	Absent,
 	Uncertain,
+}
+
+// Asked after the slot and the run number are taken and immediately before the
+// first receipt line. A stop that arrived meanwhile leaves no line, so the
+// event is delivered again.
+launch_may_record :: proc "contextless" (phase: Launch_Phase, stopped: bool) -> bool {
+	when MUTANT == "ignore_stop" {
+		return phase == .Idle
+	} else {
+		return phase == .Idle && !stopped
+	}
 }
 
 // False leaves the phase unchanged and forbids the effect.

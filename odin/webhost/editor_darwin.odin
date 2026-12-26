@@ -297,7 +297,8 @@ fill_copy :: proc(e: ^Editor, project: i32, source: string, c: ^Copy) -> we.Stat
 	return status
 }
 
-// Remove an abandoned stage of this source, only when it is our private file.
+// Remove an abandoned stage, only when it is our private file. The caller holds
+// the lock of the folder.
 @(private)
 recover_stage :: proc(copies: i32, stage: cstring) -> bool {
 	fd := i32(posix.openat(posix.FD(copies), stage, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
@@ -329,13 +330,13 @@ publish_copy :: proc(e: ^Editor, project: i32, record: we.Record, create: bool) 
 	fd := i32(posix.openat(posix.FD(copies), stage, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {return .Unavailable}
 	written := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) == .OK && write_fd(fd, data) && posix.fsync(posix.FD(fd)) == .OK
-	close_fd(fd)
+	closed := close_stage(fd)
 	outcome := we.Publication.Staging_Failed
 	if e.fault == .Stop_Staged {
 		status, _ := we.publication_status(outcome)
 		return status
 	}
-	if written && e.fault != .Fail_Staged && posix.renameat(posix.FD(copies), stage, posix.FD(copies), final) == .OK {
+	if written && closed && e.fault != .Fail_Staged && posix.renameat(posix.FD(copies), stage, posix.FD(copies), final) == .OK {
 		outcome = .Unsynced
 		if e.fault != .Stop_Published && posix.fsync(posix.FD(copies)) == .OK {outcome = .Durable}
 	}

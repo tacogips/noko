@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 
 // Read-only observation of each validated family frame. Revision one reports
@@ -19,7 +19,7 @@ Family_Head :: struct {
 // Two unpublished workspaces for replay through the public family decisions.
 @(private)
 Family_Replay :: struct {
-	parent, child: ^fr.Plan,
+	parent, child: ^fc.Plan,
 	cur, scratch: ^rs.Family_Workspace,
 }
 

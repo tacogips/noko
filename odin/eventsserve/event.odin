@@ -92,7 +92,7 @@ envelope_for_intake :: proc(d: ^Doc, fallback_id: string, now: i64) -> (e: Envel
 	return e, true
 }
 
-put_integer :: proc(out: ^[dynamic]u8, value: i64) {
+put_integer :: proc(out: ^Writer, value: i64) {
 	buf: [24]u8
 	i := len(buf)
 	x := u64(value) if value >= 0 else u64(-(value + 1)) + 1
@@ -111,7 +111,7 @@ put_integer :: proc(out: ^[dynamic]u8, value: i64) {
 	put(out, string(buf[i:]))
 }
 
-render_envelope :: proc(d: ^Doc, e: Envelope, out: ^[dynamic]u8) {
+render_envelope :: proc(d: ^Doc, e: Envelope, out: ^Writer) {
 	put(out, `{"event_id":`)
 	put_quoted(out, e.event_id)
 	put(out, `,"occurred_at":`)
@@ -251,7 +251,7 @@ receipt_key :: proc(r: Receipt) -> Key {
 }
 
 // duplicate is written only for command output, never for the log.
-render_receipt :: proc(out: ^[dynamic]u8, r: Receipt, duplicate: Maybe(bool) = nil) {
+render_receipt :: proc(out: ^Writer, r: Receipt, duplicate: Maybe(bool) = nil) {
 	put(out, "{")
 	// Keys stay sorted. A receipt from before this member renders unchanged.
 	if r.agent_access != .Unstated {
@@ -278,10 +278,46 @@ render_receipt :: proc(out: ^[dynamic]u8, r: Receipt, duplicate: Maybe(bool) = n
 	put(out, "}")
 }
 
-// One log record under the same required members as noko events list. The
-// strings of the result belong to allocator.
+// The size up to which a log is read again, and therefore written.
+MAX_LOG_BYTES :: 64 * 1024 * 1024
+
+// True when length more bytes keep a log of size bytes readable. Proved in
+// proofs/EventsAgents.lean as fits.
+log_fits :: proc "contextless" (size, length: int, limit := MAX_LOG_BYTES) -> bool {
+	return size >= 0 && length >= 0 && size <= limit && length <= limit - size
+}
+
+// The longest detail of a receipt: a static reason, a session number or
+// "local-" and 32 digits. None of them needs an escape.
+MAX_DETAIL_BYTES :: 64
+
+// Bytes that the log line of r takes at most, whatever its outcome, detail and
+// access become, with a line feed before and after it.
+receipt_line_bound :: proc(r: Receipt, allocator: runtime.Allocator) -> (bytes: int, ok: bool) {
+	probe := r
+	probe.envelope, probe.detail = "", ""
+	probe.outcome, probe.agent_access = .Dispatched, .Danger_Full_Access
+	out := writer(allocator)
+	defer delete(out.bytes)
+	render_receipt(&out, probe)
+	if out.failed {
+		return 0, false
+	}
+	return len(out.bytes) + len(r.envelope) + MAX_DETAIL_BYTES + 2, true
+}
+
+// What a log line holds besides the payload: the envelope object and its three
+// scalars, then the record, its four strings, the outcome with its two, and the
+// optional access. Proved in proofs/EventsAgents.lean as admitted_line_readable.
+ENVELOPE_NODES :: 4
+RECEIPT_NODES :: 8
+MAX_RECEIPT_NODES :: MAX_NODES + ENVELOPE_NODES + RECEIPT_NODES
+
+// One log record under the same required members as noko events list. Every
+// string of the result is a copy that receipt_destroy releases. A failed copy
+// fails the record.
 parse_receipt :: proc(line: []u8, allocator: runtime.Allocator) -> (r: Receipt, ok: bool) {
-	d := parse(line, allocator, MAX_CONFIG_DEPTH) or_return
+	d := parse(line, allocator, MAX_CONFIG_DEPTH, MAX_RECEIPT_NODES) or_return
 	defer destroy(&d)
 	id := member_of_kind(&d, 0, "receipt_id", .String) or_return
 	event := member_of_kind(&d, 0, "event_id", .String) or_return
@@ -294,37 +330,63 @@ parse_receipt :: proc(line: []u8, allocator: runtime.Allocator) -> (r: Receipt, 
 	_ = parse_integer(d.nodes[time].text) or_return
 	_ = member(&d, envelope, "payload") or_return
 	tag := member_of_kind(&d, outcome, "kind", .String) or_return
+	built: Receipt
 	known := false
 	for name, each in OUTCOME_NAMES {
 		if name == d.nodes[tag].text {
-			r.outcome, known = each, true
+			built.outcome, known = each, true
 		}
 	}
 	if !known {
 		return {}, false
 	}
-	detail := member_of_kind(&d, outcome, "session_id" if r.outcome == .Dispatched else "reason", .String) or_return
+	detail := member_of_kind(&d, outcome, "session_id" if built.outcome == .Dispatched else "reason", .String) or_return
 	if level, present := member(&d, 0, "agent_access"); present {
 		if d.nodes[level].kind != .String {
 			return {}, false
 		}
-		r.agent_access = agent_access_parse(d.nodes[level].text) or_return
+		built.agent_access = agent_access_parse(d.nodes[level].text) or_return
 	}
-	rendered := make([dynamic]u8, allocator)
+	rendered := writer(allocator)
+	defer delete(rendered.bytes)
 	render(&d, envelope, &rendered)
-	r.envelope = string(rendered[:])
-	r.receipt_id = strings.clone(d.nodes[id].text, allocator)
-	r.event_id = strings.clone(d.nodes[event].text, allocator)
-	r.rule_id = strings.clone(d.nodes[rule].text, allocator)
-	r.source_id = strings.clone(d.nodes[source].text, allocator)
-	r.detail = strings.clone(d.nodes[detail].text, allocator)
-	return r, true
+	if rendered.failed {
+		return {}, false
+	}
+	copied := true
+	copy_of :: proc(text: string, allocator: runtime.Allocator, copied: ^bool) -> string {
+		out, err := strings.clone(text, allocator)
+		if err != nil {
+			copied^ = false
+		}
+		return out
+	}
+	built.envelope = copy_of(string(rendered.bytes[:]), allocator, &copied)
+	built.receipt_id = copy_of(d.nodes[id].text, allocator, &copied)
+	built.event_id = copy_of(d.nodes[event].text, allocator, &copied)
+	built.rule_id = copy_of(d.nodes[rule].text, allocator, &copied)
+	built.source_id = copy_of(d.nodes[source].text, allocator, &copied)
+	built.detail = copy_of(d.nodes[detail].text, allocator, &copied)
+	if !copied {
+		receipt_destroy(&built, allocator)
+		return {}, false
+	}
+	return built, true
 }
 
-// Every non-empty line must be a valid record. The entries belong to
-// allocator, which is expected to be an arena.
+log_destroy :: proc(list: ^[dynamic]Receipt, allocator: runtime.Allocator) {
+	for &r in list {
+		receipt_destroy(&r, allocator)
+	}
+	delete(list^)
+	list^ = nil
+}
+
+// Every non-empty line must be a valid record. All of them are returned or
+// none. The list and the strings belong to allocator, and log_destroy releases
+// them.
 parse_log :: proc(data: []u8, allocator: runtime.Allocator) -> (out: [dynamic]Receipt, ok: bool) {
-	out = make([dynamic]Receipt, allocator)
+	list := make([dynamic]Receipt, allocator)
 	rest := data
 	for len(rest) > 0 {
 		end := 0
@@ -336,8 +398,16 @@ parse_log :: proc(data: []u8, allocator: runtime.Allocator) -> (out: [dynamic]Re
 		if len(line) == 0 {
 			continue
 		}
-		r := parse_receipt(line, allocator) or_return
-		append(&out, r)
+		r, parsed := parse_receipt(line, allocator)
+		if !parsed {
+			log_destroy(&list, allocator)
+			return nil, false
+		}
+		if _, err := append(&list, r); err != nil {
+			receipt_destroy(&r, allocator)
+			log_destroy(&list, allocator)
+			return nil, false
+		}
 	}
-	return out, true
+	return list, true
 }

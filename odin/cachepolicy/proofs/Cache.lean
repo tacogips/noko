@@ -26,6 +26,44 @@ theorem live_before_equality (fetched ttl : Int) :
   unfold cutoff
   omega
 
+/-! ## The last writable year -/
+
+/-- 9999-12-31T23:59:59.999Z in milliseconds. -/
+def maxTime : Int := 253402300799999
+
+/-- The accepted expiry. The bound is tested before the addition. -/
+def expiry (fetched ttl : Int) : Option Int :=
+  if 0 ≤ fetched ∧ fetched ≤ maxTime - ttl * 1000 then some (fetched + ttl * 1000) else none
+
+/-- An accepted sum has a four digit year and is not before the row. -/
+theorem expiry_in_range (fetched ttl e : Int) (positive : 0 ≤ ttl) (accepted : expiry fetched ttl = some e) :
+    fetched ≤ e ∧ 0 ≤ e ∧ e ≤ maxTime := by
+  unfold expiry at accepted
+  split at accepted
+  · rename_i bound
+    obtain ⟨early, late⟩ := bound
+    injection accepted with sum
+    unfold maxTime at late ⊢
+    omega
+  · cases accepted
+
+/-- Every sum with a four digit year is accepted. -/
+theorem expiry_accepts (fetched ttl : Int) (early : 0 ≤ fetched) (fits : fetched + ttl * 1000 ≤ maxTime) :
+    expiry fetched ttl = some (fetched + ttl * 1000) := by
+  have room : fetched ≤ maxTime - ttl * 1000 := by omega
+  simp [expiry, early, room]
+
+example : expiry 253402300798999 1 = some 253402300799999 := by decide
+example : expiry 253402300799000 1 = none := by decide
+
+/-- The written form keeps the day, the clock and three fraction digits, and
+those give back the same millisecond. The civil calendar of the day is checked
+by unit vectors. -/
+theorem millisecond_round_trip (ms : Int) :
+    (ms / 1000 / 86400 * 86400 + ms / 1000 % 86400 / 3600 * 3600 + ms / 1000 % 86400 / 60 % 60 * 60
+      + ms / 1000 % 86400 % 60) * 1000 + ms % 1000 = ms := by
+  omega
+
 /-! ## Victim selection -/
 
 structure Row where

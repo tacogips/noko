@@ -17,13 +17,21 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/notion_read"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(ROOT / "tests"))
+import case_selection  # noqa: E402
 import check as base  # noqa: E402
-from check import API, ID, NOTICE, TOKEN, NEWER, PNG, PROCESS_LIMIT, VERSION, answer, arguments, equal, require  # noqa: E402
+import mutation_reasons  # noqa: E402
+from mutation_reasons import intended, refuse  # noqa: E402
+from check import API, ID, NOTICE, OTHER_ID, TOKEN, NEWER, PNG, PROCESS_LIMIT, REAP_LIMIT, VERSION  # noqa: E402
+from check import answer, arguments, equal, feed, owned, require  # noqa: E402
+from check import answered, causes_of, in_order, rejected, request_lines  # noqa: E402
 from fake_notion import Fake  # noqa: E402
 from server import reply  # noqa: E402
 
@@ -36,8 +44,9 @@ DISABLED_TEXT = "local file attachments are disabled"
 class Case(base.Case):
     def put(self, account="default", token=TOKEN, write=True):
         words = ["put", account] + (["write"] if write else [])
+        self.canaries.add(token.encode())
         done = self.process([str(self.run.driver), str(self.config({})), *words], token.encode())
-        require(done.returncode == 0, f"put: {done.stderr!r}")
+        require(done.returncode == 0, f"put: exit {done.returncode}")
 
     def publish(self, fake, values, *options):
         with self.server(script=fake) as server:
@@ -45,15 +54,83 @@ class Case(base.Case):
                             stdin=json.dumps(values).encode())
         return r, server
 
+    def interrupted(self, script, values, reached, label):
+        """The publish with SIGINT sent while the server holds a reply."""
+        with self.server(script=script) as server:
+            argv = [str(self.run.driver), str(self.config({API: server})), "cli", "publishPage", "-"]
+            with owned(lambda: subprocess.Popen(argv, cwd=self.dir, env=self.environment(self.dir),
+                                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                stderr=subprocess.PIPE)) as process:
+                feed(process.stdin, json.dumps(values).encode(), REAP_LIMIT)
+                process.stdin = None
+                require(reached.wait(PROCESS_LIMIT), label + ": not reached")
+                process.send_signal(signal.SIGINT)
+                out, err = process.communicate(timeout=PROCESS_LIMIT)
+            self.seen += [out, err]
+            self.clean(out, err)
+        return base.Result(process.returncode, out, err), server
+
 
 def envelope(name, value):
     return {"data": {name: value}, "errors": [], "notice": NOTICE, "ok": True, "untrusted": True}
 
 
-def failed(r, code, exit_code, outcome, retryable):
+def failed(r, code, exit_code, outcome, retryable, hidden=None):
+    """hidden labels a change that the answer does not admit: the case changed
+    something and the answer names another outcome and nothing left incomplete."""
     found = r.error(code, exit_code)
+    refuse(hidden, outcome == "partial" and found.get("outcome") in ("not_sent", "refused", "unknown")
+           and "incomplete" not in found, f"{code}: a change is hidden")
     equal((found.get("outcome"), found.get("retryable")), (outcome, retryable), f"{code}: outcome and retryable")
     return found
+
+
+def repeated(sent, expected):
+    """True when sent is expected followed only by further copies of its last
+    request, a write. A missing or another request is no such observation."""
+    return (len(sent) > len(expected) and sent[:len(expected)] == expected and expected[-1][0] != "GET"
+            and set(sent[len(expected):]) == {expected[-1]})
+
+
+def page_below(fake, parent, *titles):
+    """The page reached from parent through titles, or None."""
+    for title in titles:
+        parent = parent and fake.child_page(parent, title)
+    return parent
+
+
+def initial_only(fake, sent, page, before, initial, chunks):
+    """The observation of blocks left out: after the requests of before, page got
+    its roots in appends of `chunks` blocks, each accepted, nothing else was
+    sent and it holds exactly initial, which is written out by hand."""
+    return (page is not None and not fake.problems and fake.appends == chunks
+            and sent == before + [("PATCH", f"/v1/blocks/{page}/children")] * len(chunks)
+            and fake.tree(page) == normalize(initial))
+
+
+def committed(fake, writes):
+    """True when exactly that many writes, at least one, were accepted: pages
+    made and appends stored."""
+    return writes > 0 and not fake.problems and len(fake.created) + len(fake.appends) == writes
+
+
+def sent_to_notion(server, fake, filename, data):
+    """True when a whole upload of the file reached the fake: created, sent with
+    exactly its bytes and marked uploaded."""
+    for identifier, made in fake.uploads.items():
+        if made["filename"] == filename and made["status"] == "uploaded":
+            return any(q["method"] == "POST" and q["path"] == f"/v1/file_uploads/{identifier}/send"
+                       and b"\r\n\r\n" + data + b"\r\n--" in q["body"] for q in server.requests)
+    return False
+
+
+def no_long_list(fake, target):
+    """The label of the longer list: the one thing Notion refused was an append of
+    101 first-level blocks to target. Any other refused list fails unlabelled."""
+    wanted = {"method": "PATCH", "path": f"/v1/blocks/{target}/children", "level": 1, "type": "list", "length": 101}
+    refuse("list_above_limit", target is not None and len(fake.problems) == 1 and fake.list_faults == [wanted],
+           f"a long list {fake.problems}")
+    require(not fake.list_faults, f"a refused list {fake.list_faults}")
 
 
 def split_text(text):
@@ -154,6 +231,9 @@ def permission(c):
     for name, values in (("createPage", {}), ("publishPage", {"pageId": ID, "children": [paragraph()]}),
                          ("uploadLocalFile", {"path": "a.txt"})):
         r, server = c.serve([answer({})], name, arguments(**values))
+        wrote = (name == "createPage" and request_lines(server) == [("POST", "/v1/pages")] and r.code == 0
+                 and r.json == envelope(name, {}))
+        refuse("write_without_grant", wrote, "an account without the grant wrote")
         e = failed(r, "WRITE_NOT_ALLOWED", 4, "not_sent", False)
         require("noko notion auth login --account default --allow-write" in e["message"], e["message"])
         equal(server.requests, [], f"{name}: no request")
@@ -173,6 +253,32 @@ def permission(c):
         else:
             failed(r, "WRITE_NOT_ALLOWED", 4, "not_sent", False)
             equal(server.requests, [], "no request")
+
+    # A publish with nothing to send still needs a known account that may write.
+    empty = arguments(pageId=ID, children=[])
+    c.put()
+    path = c.record()
+    stored = path.read_bytes()
+    states = [("missing", None, "AUTH_REQUIRED"),
+              ("revoked", stored.replace(b"\nstate active\n", b"\nstate revoked\n"), "AUTH_REQUIRED"),
+              ("rejected", stored.replace(b"\nstate active\n", b"\nstate rejected\n"), "AUTH_REQUIRED"),
+              ("damaged", b"junk\n", "STORE"),
+              ("read-only", stored.replace(b"\nscopes read write\n", b"\nscopes read\n"), "WRITE_NOT_ALLOWED")]
+    for name, content, code in states:
+        require(content != stored, name + ": the record was not changed")
+        if content is None:
+            path.unlink()
+        else:
+            path.write_bytes(content)
+            path.chmod(0o600)
+        r, server = c.serve([answer({})], "publishPage", empty)
+        failed(r, code, 1 if code == "STORE" else 4, "not_sent", False)
+        equal(server.requests, [], f"{name}: no request")
+    path.write_bytes(stored)
+    path.chmod(0o600)
+    r, server = c.serve([answer({})], "publishPage", empty)
+    equal(r.data, {"publishPage": value(0, ID, None, requests=0)}, "an account that may write")
+    equal(server.requests, [], "nothing to send")
 
     c.put()
 
@@ -206,8 +312,9 @@ def outcomes(c):
     ]
     for label, action, code, exit_code, outcome, retryable in rows:
         r, server = c.serve([action], "createPage", arguments(properties={}))
-        e = failed(r, code, exit_code, outcome, retryable)
+        refuse("write_sent_again", repeated(request_lines(server), [("POST", "/v1/pages")]), f"{label}: sent again")
         equal(len(server.requests), 1, f"{label}: sent once")
+        e = failed(r, code, exit_code, outcome, retryable)
         require("retryAfterSeconds" not in e, label)
         equal(e["message"].endswith(UNKNOWN_HINT), outcome == "unknown", f"{label}: {e['message']}")
     server = c.server()
@@ -230,9 +337,10 @@ def limited(c):
     e = failed(r, "RATE_LIMITED", 5, "refused", True)
     equal((e["retryAfterSeconds"], len(server.requests), r.waits), (3600, 1, []), "a long wait")
     r, server = c.serve([slow(1), reply(close=True)], "createPage")
+    refuse("write_sent_again", repeated(request_lines(server), [("POST", "/v1/pages")] * 2), "sent after a closed line")
+    equal((len(server.requests), r.waits), (2, [1000]), "two requests")
     e = failed(r, "NETWORK", 5, "unknown", False)
     require("httpStatus" not in e, "the earlier 429 does not speak for the second attempt")
-    equal((len(server.requests), r.waits), (2, [1000]), "two requests")
 
 
 def paths(c):
@@ -262,15 +370,71 @@ def paths(c):
           "both")
     equal(sent, [listing(root), ("POST", "/v1/pages"), ("POST", "/v1/pages")], "no search below a new page")
 
+    before = len(fake.created)
+    unanswered = []  # the body of each create that got a page without an id
+
     def no_id(request):
         if request["method"] == "POST" and fake.child_page(root, "p") is not None:
+            unanswered.append(request["body"])
             return answer({"object": "page"})
         return fake(request)
 
     r, sent = ensure(["p", "q"], no_id)
-    e = failed(r, "BAD_RESPONSE", 6, "partial", False)
+    # p is there and the create of q below it was answered: only then is a change hidden.
+    p = fake.child_page(root, "p")
+    proven = (p is not None and fake.created[before:] == [(p, "p")]
+              and sent == [listing(root), ("POST", "/v1/pages"), ("POST", "/v1/pages")]
+              and [asked_page(body) for body in unanswered] == [(p, ["q"])])
+    e = failed(r, "BAD_RESPONSE", 6, "partial", False, "partial_hidden" if proven else None)
     equal(e["incomplete"], {"createdPages": [{"id": fake.child_page(root, "p"), "title": "p"}]}, "what is there")
     equal(fake.problems, [], "no limit broken")
+
+
+def asked_page(body):
+    """The parent and the title texts that the body of a create names."""
+    value = json.loads(body)
+    return value["parent"]["page_id"], [part["text"]["content"] for part in value["properties"]["title"]["title"]]
+
+
+def unreadable_children(c):
+    """A listing that could hide the wanted page must not authorize a create."""
+    c.put()
+    page = lambda **extra: {"object": "block", "id": OTHER_ID, "type": "child_page", **extra}
+    named = lambda title: page(child_page={"title": title})
+    unclear = [page(), page(child_page={}), page(child_page={"title": 7}), page(child_page="a"),
+               page(child_page={"title": "x"}, archived="no"), page(child_page={"title": "x"}, in_trash=None),
+               {"object": "block", "id": OTHER_ID}, {"object": "block", "type": 5}, 5]
+    skipped = [page(in_trash=True), page(archived=True, child_page={"title": "a"}),
+               {"object": "block", "type": "paragraph", "archived": "x"}, named("b")]
+
+    def ensure(last):
+        def script(request):
+            if request["method"] == "POST":
+                return answer({"object": "page", "id": ID})
+            if "start_cursor" not in request["path"]:
+                return answer({"results": [], "has_more": True, "next_cursor": "c1"})
+            return answer({"results": last, "has_more": False})
+
+        with c.server(script=script) as server:
+            r = c.notion("ensurePagePath", arguments(parentId=ID, path=["a"]), servers={API: server})
+        return r, [q["method"] for q in server.requests]
+
+    for entry in unclear:
+        r, sent = ensure([named("b"), entry])
+        failed(r, "BAD_RESPONSE", 6, "not_sent", False)
+        equal(sent, ["GET", "GET"], f"no create for {entry!r}")
+    r, sent = ensure(skipped)
+    equal(r.data, {"ensurePagePath": {"createdPages": [{"id": ID, "title": "a"}], "id": ID}}, "a proven miss")
+    equal(sent, ["GET", "GET", "POST"], "one create")
+    r, sent = ensure([page(child_page={}), named("a")])
+    equal(r.data, {"ensurePagePath": {"createdPages": [], "id": OTHER_ID}}, "a match")
+    equal(sent, ["GET", "GET"], "nothing created")
+    # A continuation longer than 2,000 bytes is not followed and nothing is made.
+    with c.server(script=lambda request: answer({"results": [], "has_more": True,
+                                                 "next_cursor": "c" * 2001})) as server:
+        r = c.notion("ensurePagePath", arguments(parentId=ID, path=["a"]), servers={API: server})
+    failed(r, "BAD_RESPONSE", 6, "not_sent", False)
+    equal([q["method"] for q in server.requests], ["GET"], "one listing and no create")
 
 
 SMALL = [
@@ -316,6 +480,7 @@ def large(c):
     def run(name, blocks, count, requests):
         r, _ = c.publish(fake, {"parentId": root, "title": name, "children": blocks})
         page = fake.child_page(root, name)
+        no_long_list(fake, page)
         equal(r.data, {"publishPage": value(count, page, root, [(page, name)], fake.url(page), requests)}, name)
         equal(fake.tree(page), normalize(blocks), name + " tree")
 
@@ -329,25 +494,56 @@ def large(c):
     equal(fake.problems, [], "no limit broken")
 
 
+def table_of(rows):
+    row = lambda n: {"table_row": {"cells": [[{"text": {"content": str(n)}}]]}}
+    return {"table": {"table_width": 1, "children": [row(n) for n in rows]}}
+
+
+def bullet(content, *children):
+    return {"bulleted_list_item": {"rich_text": text(content), "children": list(children)}}
+
+
+def nested_blocks():
+    deep = paragraph("5")
+    for level in "4321":
+        deep = bullet(level, deep)
+    wide = {"toggle": {"rich_text": text("wide"), "children": [paragraph(str(n)) for n in range(150)]}}
+    inside = {"bulleted_list_item": {"rich_text": [], "children": [
+        {"toggle": {"rich_text": [], "children": [paragraph("p"), table_of(range(250)), paragraph("q")]}}]}}
+    column = {"column": {"children": [paragraph("left")]}}
+    columns = {"toggle": {"rich_text": [], "children": [holding("column_list", [column, column])]}}
+    return [deep, wide, table_of(range(250)), inside, columns]
+
+
+def nested_initial():
+    """What the first append of nested_blocks holds, written by hand: three levels,
+    100 children a block, no table or column list below the second level."""
+    wide = {"toggle": {"rich_text": text("wide"), "children": [paragraph(str(n)) for n in range(100)]}}
+    inside = {"bulleted_list_item": {"rich_text": [], "children": [
+        {"toggle": {"rich_text": [], "children": [paragraph("p")]}}]}}
+    return [bullet("1", bullet("2", bullet("3"))), wide, table_of(range(100)), inside,
+            {"toggle": {"rich_text": []}}]
+
+
+def first_table(fake, page):
+    children = fake.nodes[page]["children"] if page else []
+    return next((child for child in children if fake.nodes[child]["type"] == "table"), None)
+
+
 def nesting(c):
     c.put()
     fake = Fake(page_size=40)
     root = fake.root()
-    deep = paragraph("5")
-    for level in "4321":
-        deep = {"bulleted_list_item": {"rich_text": text(level), "children": [deep]}}
-    row = lambda n: {"table_row": {"cells": [[{"text": {"content": str(n)}}]]}}
-    table = {"table": {"table_width": 1, "children": [row(n) for n in range(250)]}}
-    wide = {"toggle": {"rich_text": text("wide"), "children": [paragraph(str(n)) for n in range(150)]}}
-    inside = {"bulleted_list_item": {"rich_text": [], "children": [
-        {"toggle": {"rich_text": [], "children": [paragraph("p"), table, paragraph("q")]}}]}}
-    column = {"column": {"children": [paragraph("left")]}}
-    columns = {"toggle": {"rich_text": [], "children": [holding("column_list", [column, column])]}}
-    blocks = [deep, wide, table, inside, columns]
+    blocks = nested_blocks()
 
     r, server = c.publish(fake, {"parentId": root, "title": "T", "children": blocks})
-    equal(r.code, 0, f"publish: {r.out[:600]!r} {fake.problems}")
     page = fake.child_page(root, "T")
+    # The first rows that do not fit the first append go to the root table.
+    no_long_list(fake, first_table(fake, page))
+    equal(r.code, 0, f"publish: {r.out[:600]!r} {fake.problems}")
+    refuse("deferred_children_lost",
+           initial_only(fake, request_lines(server), page, [("POST", "/v1/pages")], nested_initial(), [5]),
+           "deferred blocks are missing")
     equal(fake.tree(page), normalize(blocks), "tree")
     data = r.data["publishPage"]
     equal((data["blocks"], data["appendRequests"]), (sum(fake.appends), len(fake.appends)), "counts")
@@ -356,9 +552,161 @@ def nesting(c):
     equal(len(listed), len(set(listed)), "children of one parent are listed once")
 
 
+def toggle(*children):
+    return {"toggle": {"rich_text": [], "children": list(children)}}
+
+
+def deferred_paragraph():
+    return {"paragraph": {"rich_text": [], "children": [paragraph("deep")]}}
+
+
+def empty_paragraph():
+    return {"paragraph": {"rich_text": []}}
+
+
+SIBLINGS = [toggle(toggle(deferred_paragraph()), toggle(deferred_paragraph()))]
+# As the first append holds them: the paragraphs of the third level, bare.
+SIBLINGS_SENT = [toggle(toggle(empty_paragraph()), toggle(empty_paragraph()))]
+
+
+STRANGER = "00000000-0000-4000-9000-ffffffffffff"
+
+
+def listed_after_append(fake, root, sent, further):
+    """True when sent is the create of T below root, its accepted first append to
+    T and the listing of the toggle that append made, followed once to its
+    second page when further."""
+    page = fake.child_page(root, "T")
+    if not (fake.created == [(page, "T")]
+            and initial_only(fake, sent[:2], page, [("POST", "/v1/pages")], SIBLINGS_SENT, [1])):
+        return False
+    listing = f"/v1/blocks/{fake.nodes[page]['children'][0]}/children?page_size=100"
+    return sent[2:] == [("GET", listing)] + [("GET", listing + "&start_cursor=c1")] * further
+
+
+def changed_siblings(c):
+    """The list that names the blocks sent with their parent must be exactly
+    ours, or a deferred append lands under a stranger."""
+    c.put()
+
+    def listing_of(change, page_size):
+        fake = Fake(page_size=page_size)
+        root = fake.root()
+        listings = []
+
+        def script(request):
+            made = fake(request)
+            if request["method"] != "GET":
+                return made
+            listings.append(request["path"])
+            data = json.loads(made["body"])
+            change(data, len(listings))
+            return answer(data)
+
+        with c.server(script=script) as server:
+            r = c.notion("publishPage", "-", servers={API: server}, stdin=json.dumps(
+                {"parentId": root, "title": "T", "children": SIBLINGS}).encode())
+        return r, server, fake, root
+
+    stranger = {"object": "block", "id": STRANGER, "type": "toggle", "toggle": {"rich_text": []}}
+
+    def prepend(data, number):
+        if number == 1:
+            data["results"] = [stranger] + data["results"]
+
+    def untyped(data, number):
+        if number == 1:
+            del data["results"][0]["type"]
+
+    def mistyped(data, number):
+        if number == 1:
+            data["results"][0]["type"] = 5
+
+    def other_kind(data, number):
+        if number == 1:
+            data["results"][0]["type"] = "divider"
+
+    def twice(data, number):
+        if number == 1:
+            data["results"][1]["id"] = data["results"][0]["id"]
+
+    def short(data, number):
+        if number == 1:
+            del data["results"][1]
+
+    def further_page(data, number):  # one block a page: the second listing is the last
+        if number == 2:
+            data["has_more"], data["next_cursor"] = True, "c2"
+
+    def long_cursor(data, number):  # one block a page: the first listing must go on
+        if number == 1:
+            data["next_cursor"] = "c" * 2001
+
+    for change, page_size in ((prepend, 100), (untyped, 100), (mistyped, 100), (other_kind, 100), (twice, 100),
+                              (short, 100), (further_page, 1), (long_cursor, 1)):
+        r, server, fake, root = listing_of(change, page_size)
+        sent = request_lines(server)
+        page = fake.child_page(root, "T")
+        # A publish that dropped the deferred blocks never lists and succeeds.
+        refuse("deferred_children_lost",
+               r.code == 0 and initial_only(fake, sent, page, [("POST", "/v1/pages")], SIBLINGS_SENT, [1]),
+               "the changed list was never read")
+        r.error("BAD_RESPONSE", 6)
+        proven = listed_after_append(fake, root, sent, change is further_page)
+        failed(r, "BAD_RESPONSE", 6, "partial", False, "partial_hidden" if proven else None)
+        patches = [q["path"] for q in server.requests if q["method"] == "PATCH"]
+        equal(len(patches), 1, f"{change.__name__}: only the first append")
+        if change is long_cursor:
+            equal(len([q for q in server.requests if q["method"] == "GET"]), 1, "no second listing")
+
+    # A listing that names no block yet and goes on: the ids stay outstanding, so
+    # the cursor is followed. A repeated cursor and the page cap both end it.
+    def never_ending(cursors, code):
+        fake = Fake()
+        root = fake.root()
+        listings = []
+
+        def script(request):
+            made = fake(request)
+            if request["method"] != "GET":
+                return made
+            listings.append(request["path"])
+            if len(listings) > len(cursors):  # a runaway listing is stopped, then fails below
+                return answer({"code": "validation_error", "message": "one too many"}, 400)
+            return answer({"object": "list", "results": [], "has_more": True,
+                           "next_cursor": cursors[len(listings) - 1]})
+
+        with c.server(script=script) as server:
+            r = c.notion("publishPage", "-", servers={API: server}, stdin=json.dumps(
+                {"parentId": root, "title": "T", "children": SIBLINGS}).encode())
+        e = failed(r, code, 6, "partial", False)
+        equal(e["incomplete"], expected_incomplete(fake, root), f"{code}: incomplete")
+        require("retryAfterSeconds" not in e, code)
+        asked = [q["path"] for q in server.requests if q["method"] == "GET"]
+        followed = [parse_qs(urlsplit(path).query).get("start_cursor", [None])[0] for path in asked]
+        equal(followed, [None] + cursors[:-1], f"{code}: the cursors followed")
+        equal(len([q for q in server.requests if q["method"] == "PATCH"]), 1, f"{code}: only the first append")
+
+    never_ending(["c1", "c1"], "BAD_RESPONSE")
+    never_ending([f"c{number}" for number in range(1, 101)], "SCAN_LIMIT")
+
+    # A clean run whose parent both keeps a block with a deferred child and
+    # gets blocks appended later: the list is read before it grows.
+    fake = Fake(page_size=40)
+    root = fake.root()
+    blocks = [toggle(toggle(deferred_paragraph()), *[paragraph(str(n)) for n in range(100)])]
+    r, _ = c.publish(fake, {"parentId": root, "title": "T", "children": blocks})
+    equal(r.code, 0, f"self extended: {r.out[:600]!r} {fake.problems}")
+    equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), "tree")
+    equal(fake.problems, [], "no limit broken")
+
+
 DEFERRED = {"bulleted_list_item": {"rich_text": [], "children": [
     {"toggle": {"rich_text": [], "children": [{"paragraph": {"rich_text": [], "children": [paragraph("deep")]}}]}}]}}
 STOPPED = [DEFERRED] + [paragraph(str(n)) for n in range(100)]
+# As the first two appends hold them.
+STOPPED_SENT = ([{"bulleted_list_item": {"rich_text": [], "children": [toggle(empty_paragraph())]}}]
+                + [paragraph(str(n)) for n in range(100)])
 
 
 def stops_setup():
@@ -377,10 +725,17 @@ def stops(c):
     c.put()
     fake, values = stops_setup()
     r, server = c.publish(fake, values)
+    root = values["parentId"]
+    page = page_below(fake, root, "a", "b", "T")
+    no_long_list(fake, page)
     equal(r.code, 0, f"clean run: {r.out[:600]!r} {fake.problems}")
-    page = next(i for i, t in fake.created if t == "T")
+    clean = request_lines(server)
+    a, b = page_below(fake, root, "a"), page_below(fake, root, "a", "b")
+    listing = lambda block: ("GET", f"/v1/blocks/{block}/children?page_size=100")
+    before = [listing(root), listing(a), ("POST", "/v1/pages"), ("POST", "/v1/pages")]
+    refuse("deferred_children_lost", initial_only(fake, clean, page, before, STOPPED_SENT, [100, 1]) and b is not None,
+           "deferred blocks are missing")
     equal(fake.tree(page), normalize(STOPPED), "clean tree")
-    clean = [(q["method"], q["path"]) for q in server.requests]
 
     modes = {"400": ("REFUSED", 6, answer({"code": "validation_error", "message": "m"}, 400)),
              "503": ("UNAVAILABLE", 5, reply(503, b"busy")),
@@ -403,27 +758,13 @@ def stops(c):
             if mode != "signal":
                 r, server = c.publish(script, values)
             else:
-                with c.server(script=script) as server:
-                    process = subprocess.Popen(
-                        [str(c.run.driver), str(c.config({API: server})), "cli", "publishPage", "-"], cwd=c.dir,
-                        env=c.environment(c.dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    try:
-                        process.stdin.write(json.dumps(values).encode())
-                        process.stdin.close()
-                        process.stdin = None
-                        require(reached.wait(PROCESS_LIMIT), label + ": not reached")
-                        process.send_signal(signal.SIGINT)
-                        out, err = process.communicate(timeout=PROCESS_LIMIT)
-                    finally:
-                        if process.poll() is None:
-                            process.kill()
-                            process.wait()
-                    c.seen += [out, err]
-                    r = base.Result(process.returncode, out, err)
+                r, server = c.interrupted(script, values, reached, label)
             sent = [(q["method"], q["path"]) for q in server.requests]
             method = clean[number - 1][0]
             tries = 3 if method == "GET" and mode in ("503", "closed") else 1
-            equal(sent, clean[:number - 1] + [clean[number - 1]] * tries, label + ": nothing after the failure")
+            expected = clean[:number - 1] + [clean[number - 1]] * tries
+            refuse("write_sent_again", repeated(sent, expected), label + ": sent again")
+            equal(sent, expected, label + ": nothing after the failure")
             changed = any(m != "GET" for m, _ in clean[:number - 1])
             read = method == "GET"
             if changed:
@@ -432,7 +773,9 @@ def stops(c):
                 outcome, retryable = "not_sent", mode in ("503", "closed")
             else:
                 outcome, retryable = ("refused" if mode == "400" else "unknown"), False
-            e = failed(r, code, exit_code, outcome, retryable)
+            # The writes before the failed request were accepted.
+            proven = outcome == "partial" and committed(fake, sum(m != "GET" for m, _ in clean[:number - 1]))
+            e = failed(r, code, exit_code, outcome, retryable, "partial_hidden" if proven else None)
             if outcome == "partial":
                 equal(e["incomplete"], expected_incomplete(fake, values["parentId"]), label + ": incomplete")
                 require("retryAfterSeconds" not in e, label)
@@ -488,6 +831,8 @@ def attachments(c):
         r, server, fake, root = run(name, children, script, options)
         equal(r.code, 0, f"{name}: {r.out[:600]!r} {fake.problems}")
         data = r.data["publishPage"]
+        refuse("outside_file_read", name == "outside" and sent_to_notion(server, fake, "outside.bin", b"outside"),
+               "the file outside the folder was uploaded")
         equal(data["failedUploads"], [{"code": k, "error": e, "path": p} for p, k, e in failures], name)
         files = {u["path"]: u["id"] for u in data["uploadedFiles"]}
         files.update({p: e for p, _, e in failures})
@@ -552,8 +897,10 @@ def upload(c):
             ("sent pending", [created("pending"), created("pending")], "BAD_RESPONSE", 6, 2),
             ("send 503", [created("pending"), reply(503, b"busy")], "UNAVAILABLE", 5, 2)):
         r, server = c.serve(actions, "uploadLocalFile", arguments(path="all.bin"))
-        failed(r, code, exit_code, "unknown", False)
+        steps = [("POST", "/v1/file_uploads"), ("POST", f"/v1/file_uploads/{ID}/send")][:count]
+        refuse("write_sent_again", repeated(request_lines(server), steps), f"{label}: sent again")
         equal(len(server.requests), count, label)
+        failed(r, code, exit_code, "unknown", False)
 
 
 def files(c):
@@ -570,7 +917,6 @@ def files(c):
     os.mkfifo(c.dir / "fifo")
     (c.dir / "empty").write_bytes(b"")
     (c.dir / "locked").write_bytes(b"l")
-    (c.dir / "locked").chmod(0)
     (c.dir / "big").write_bytes(bytes(20 * MIB + 1))
     (c.dir / "full").write_bytes(bytes(20 * MIB))
 
@@ -581,16 +927,28 @@ def files(c):
         equal(r.code, 0, f"{path}: {r.out[:400]!r}")
         equal(r.data["uploadLocalFile"]["sizeBytes"], size, path)
 
-    for path in (f"../outside-{c.name}/x", str(outside / "x"), "out-link", "out-dir/x", "sub", "fifo", "empty",
-                 "locked", "big", "absent"):
-        r, server, _ = upload_once(c, {"path": path})
+    for number, path in enumerate((f"../outside-{c.name}/x", str(outside / "x"), "out-link", "out-dir/x", "sub",
+                                   "fifo", "empty", "locked", "big", "absent")):
+        # Unreadable for its own probe only: files_are_clean reads every file
+        # of the case, whichever way the case ends.
+        if path == "locked":
+            (c.dir / path).chmod(0)
+        try:
+            r, server, fake = upload_once(c, {"path": path})
+        finally:
+            if path == "locked":
+                (c.dir / path).chmod(0o600)
+        refuse("outside_file_read", number == 0 and sent_to_notion(server, fake, "x", b"outside"),
+               "the file outside the folder was uploaded")
         failed(r, "FILE_REFUSED", 2, "not_sent", False)
         equal(server.requests, [], path)
-    # no_token reads every file of the case.
-    (c.dir / "locked").chmod(0o600)
     r, server, _ = upload_once(c, {"path": "a.txt"}, options=("--allow-files", "nowhere"))
     failed(r, "INVALID_ARGUMENT", 2, "not_sent", False)
     equal(server.requests, [], "a folder that cannot be opened")
+
+
+# A publish below the page ID that fails at its first append.
+CREATE_THEN_APPEND = [("POST", "/v1/pages"), ("PATCH", f"/v1/blocks/{ID}/children")]
 
 
 def echo(c):
@@ -608,9 +966,43 @@ def echo(c):
     with c.server(script=script) as server:
         r = c.notion("publishPage", arguments(parentId=ID, title="T", children=[paragraph("a")]),
                      servers={API: server})
-    e = failed(r, "REFUSED", 6, "partial", False)
+    proven = request_lines(server) == CREATE_THEN_APPEND
+    e = failed(r, "REFUSED", 6, "partial", False, "partial_hidden" if proven else None)
     equal(e["incomplete"]["url"], "https://www.notion.so/[redacted]", "address")
     require(TOKEN.encode() not in r.out + r.err, "not printed")
+
+
+def two_tokens(c):
+    """A sign-in between two requests of one publish: the address that the first
+    answer echoed must not survive into the output of the second token."""
+    for refused in (False, True):
+        c.put()
+
+        def script(request):
+            if request["method"] == "POST":
+                c.put(token=NEWER)  # after this request went out with TOKEN
+                return answer({"object": "page", "id": ID, "url": "https://www.notion.so/" + TOKEN})
+            if refused:
+                return answer({"code": "validation_error", "message": f"{TOKEN} and {NEWER}"}, 400)
+            return answer({})
+
+        with c.server(script=script) as server:
+            r = c.notion("publishPage", arguments(parentId=ID, title="T", children=[paragraph("a")]),
+                         servers={API: server})
+            sent = server.header_values("authorization")
+            proven = request_lines(server) == CREATE_THEN_APPEND
+        # Before anything reads or formats the streams. Every check here has a
+        # fixed text, so a failure never prints a token.
+        for secret in (TOKEN, NEWER):
+            require(secret.encode() not in r.out and secret.encode() not in r.err, "a token was printed")
+        require(sent == [[f"Bearer {TOKEN}"], [f"Bearer {NEWER}"]], "not one request with each token")
+        if refused:
+            e = failed(r, "REFUSED", 6, "partial", False, "partial_hidden" if proven else None)
+            url = e["incomplete"]["url"]
+            require(e["providerMessage"] == "[redacted] and [redacted]", "the message is not clean")
+        else:
+            url = r.data["publishPage"]["url"]
+        require(url == "https://www.notion.so/[redacted]", "the address is not clean")
 
 
 def shipped(c):
@@ -633,8 +1025,162 @@ def shipped(c):
     equal(sorted(os.listdir(home)), [], "HOME stays empty")
 
 
-CASES = [direct, permission, outcomes, limited, paths, publish, large, nesting, stops, attachments, upload, files, echo,
-         shipped]
+CASES = [direct, permission, outcomes, limited, paths, unreadable_children, publish, large, nesting, changed_siblings,
+         stops, attachments, upload, files, echo, two_tokens, shipped]
+
+
+THEOREMS = ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order", "guard_agrees")
+STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+# Each theorem applied to everything it is about, against the statement that is
+# relied on. A missing or weakened one does not type check.
+APPLICATIONS = """
+open NotionPublish in
+example (input : List B) (out : List (List B)) (h : chunks input = some out) : out.flatten = input :=
+  chunks_keep_everything input out h
+
+open NotionPublish in
+example (input : List B) (out : List (List B)) (h : chunks input = some out) :
+    ∀ c ∈ out, c ≠ [] ∧ c.length ≤ 100 ∧ sumNested c ≤ 900 ∧ 2 + sumBytes c + (c.length - 1) ≤ 399488 :=
+  chunks_within_limits input out h
+
+open NotionPublish in
+example {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l := cut_keeps_order k l
+
+open NotionPublish in
+example (room fixed p : Nat) (rest : List Nat) :
+    guardGo room fixed 0 (p :: rest) =
+      if fixed + joinedLen (p :: rest) ≤ room then some (fixed + joinedLen (p :: rest)) else none :=
+  guard_agrees room fixed p rest
+
+"""
+
+
+def proof_refusal(source, directory, label):
+    """None when the four theorems say what is relied on and rest on Lean's
+    standard axioms only, else "missing", "weakened", "dependency" or "other"."""
+    probe = directory / f"probe-{label}.lean"
+    probe.write_text(source + APPLICATIONS + "".join(f"#print axioms NotionPublish.{name}\n" for name in THEOREMS))
+    done = subprocess.run(["lean", str(probe)], capture_output=True, timeout=PROCESS_LIMIT)
+    out = (done.stdout + done.stderr).decode("utf-8", "replace")
+    if done.returncode != 0:
+        if done.returncode == 1 and re.search(r"(?i)unknown (identifier|constant)", out):
+            return "missing"
+        return "weakened" if done.returncode == 1 and re.search(r"(?i)type mismatch", out) else "other"
+    return axiom_refusal(out)
+
+
+# One whole report of #print axioms. A long list wraps over several lines.
+REPORT = re.compile(r"'([^'\n]+)' (?:does not depend on any axioms|depends on axioms: \[([^\[\]]*)\])[ \t]*(?=\n|$)")
+NAMES = re.compile(r"\s*[\w.']+(?:\s*,\s*[\w.']+)*\s*")
+
+
+def axiom_refusal(out):
+    """None when out ends in exactly one whole report for each theorem, in order,
+    and they name standard axioms only; "dependency" for another axiom and
+    "other" for text that is not wholly understood."""
+    reports = list(REPORT.finditer(out))
+    if [found[1] for found in reports] != [f"NotionPublish.{name}" for name in THEOREMS]:
+        return "other"
+    # Every phrase about dependencies belongs to a report, and nothing but
+    # reports follows the first one.
+    if len(re.findall(r"depends?\s+on\s+(?:any\s+)?axioms", out)) != len(reports):
+        return "other"
+    if REPORT.sub("", out[reports[0].start():]).strip():
+        return "other"
+    used = set()
+    for found in reports:
+        if found[2] is None:
+            continue
+        if not NAMES.fullmatch(found[2]):
+            return "other"
+        used |= {name.strip() for name in found[2].split(",")}
+    return None if used <= STANDARD_AXIOMS else "dependency"
+
+
+def axiom_controls():
+    """Saved reports: wrapped lists and axiom-free ones are read, and each
+    damaged or foreign one is refused."""
+    free = "'NotionPublish.{}' does not depend on any axioms\n"
+    listed = "'NotionPublish.{}' depends on axioms: [{}]\n"
+    first, second, third, fourth = THEOREMS
+    head = free.format(first) + listed.format(second, "propext,\n Classical.choice,\n Quot.sound")
+    tail = free.format(fourth)
+    good = head + listed.format(third, "propext") + tail
+    equal(axiom_refusal(good), None, "the reports")
+    equal(axiom_refusal("probe.lean:1:0: warning: unused\n" + good), None, "a warning before the reports")
+    third_as = lambda names: head + listed.format(third, names) + tail
+    rows = [
+        (good + "'NotionPublish.extra' depends on axioms: [propext,\n", "other"),
+        (good + "'NotionPublish.extra' depends on axioms:", "other"),
+        (good + "junk\n", "other"),
+        (good.rstrip("\n") + " junk", "other"),
+        (good + tail, "other"),
+        (head + tail, "other"),
+        (third_as(""), "other"),
+        (third_as("propext,, Quot.sound"), "other"),
+        (third_as("propext,"), "other"),
+        (third_as(", propext"), "other"),
+        (third_as("sorryAx"), "dependency"),
+        (third_as("propext, NotionPublish.planted_dependency"), "dependency"),
+    ]
+    for number, (out, want) in enumerate(rows):
+        equal(axiom_refusal(out), want, f"axiom control {number}")
+
+
+def proof_controls(source, directory):
+    """Private copies with a declaration left as a comment, weakened to True and
+    resting on one more axiom are each refused for that reason."""
+    comment = "/-- A list sent in two pieces, the first with its parent, keeps its order. -/\n"
+    statement = "theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l :="
+    declaration = comment + statement + "\n  List.take_append_drop k l"
+    equal(source.count(declaration), 1, "the declaration the controls edit")
+    # A dangling doc comment would be a syntax error, so it goes with its theorem.
+    edits = (("missing", "-- " + statement),
+             ("weakened", "theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : True := trivial"),
+             ("dependency", "axiom planted_dependency {p : Prop} : p → p\n\n" + statement
+              + "\n  planted_dependency (List.take_append_drop k l)"))
+    equal(proof_refusal(source, directory, "original"), None, "the proofs")
+    for want, edited in edits:
+        equal(proof_refusal(source.replace(declaration, edited), directory, want), want, f"control {want}")
+
+
+def expected_table():
+    """The 4 x 3 x 4 x 2 x 2 decisions in order, worked out here: a further block
+    fits when the list has room for it, and one byte of comma after the first."""
+    rows = []
+    for count in (0, 1, 99, 100):
+        for nested in (0, 899, 900):
+            for size in (2, 399486, 399487, 399488):
+                for n in (0, 1):
+                    for b in (0, 1):
+                        fits = count < 100 and nested + n <= 900 and size + (1 if count > 0 else 0) + b <= 399488
+                        rows.append(f"fits {count} {nested} {size} {n} {b} {int(fits)}\n".encode())
+    return rows
+
+
+def table_problems(model, real):
+    expected = b"".join(expected_table())
+    return [name for name, table in (("Lean", model), ("Odin", real)) if table != expected]
+
+
+def table_controls():
+    """Two tables that agree and are both wrong are refused."""
+    rows = expected_table()
+    equal(len(rows), 192, "rows")
+    good = b"".join(rows)
+    equal(table_problems(good, good), [], "the expected table")
+    comma = rows.index(b"fits 1 0 399487 0 0 1\n")
+    wrong = {
+        "duplicate": rows[:1] + rows[:1] + rows[2:],
+        "axis": [row.replace(b" 899 ", b" 898 ") for row in rows],
+        "comma bit": rows[:comma] + [rows[comma][:-2] + b"0\n"] + rows[comma + 1:],
+        "extra": rows + [b"\n"],
+        "truncated": rows[:-1],
+    }
+    for label, table in wrong.items():
+        both = b"".join(table)
+        require(both != good, f"control {label} changed nothing")
+        equal(table_problems(both, both), ["Lean", "Odin"], f"control {label}")
 
 
 def proofs(vectors):
@@ -644,13 +1190,454 @@ def proofs(vectors):
     code = re.sub(r"/-.*?-/", "", code, flags=re.S)
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "partial"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
-    for theorem in ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order"):
-        require("theorem " + theorem in source, "missing theorem " + theorem)
+    axiom_controls()
+    with tempfile.TemporaryDirectory() as folder:
+        proof_controls(source, Path(folder))
+    table_controls()
     model = subprocess.run(["lean", "--run", str(lean)], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
     real = subprocess.run([vectors], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
-    equal(real.count(b"\n"), 192, "rows")
-    require(model == real, "the Lean and Odin decision tables differ")
+    equal(table_problems(model, real), [], "the tables differ from the expected 192 rows")
     print("tables equal: 192 rows", flush=True)
+
+
+class Double(base.Double, Case):
+    """A write case whose driver is scripted."""
+
+    def interrupted(self, script, values, reached, label):
+        # No signal: the script sees the held reply and reports the interrupt.
+        return self.publish(script, values)
+
+
+def multipart(name, data):
+    return (b'--b\r\nContent-Disposition: form-data; name="file"; filename="' + name.encode()
+            + b'"\r\n\r\n' + data + b"\r\n--b--\r\n")
+
+
+def send_upload(server, name, data):
+    """A create and a send of one file, as a driver makes them. Returns the two
+    replies; the second is None when the first refused."""
+    made = server.ask("POST", "/v1/file_uploads", arguments(filename=name, mode="single_part").encode())
+    if made["status"] != 200:
+        return made, None
+    identifier = json.loads(made["body"])["id"]
+    return made, server.ask("POST", f"/v1/file_uploads/{identifier}/send", multipart(name, data))
+
+
+def file_driver(wrong=(), deliver=True, seen=None):
+    """A driver for the files case. wrong names the paths it accepts although
+    they must be refused, deliver whether it then sends them."""
+    def play(case, servers, words, stdin):
+        path = json.loads(stdin)["path"]
+        options = words[:words.index("uploadLocalFile")]
+        outside = case.run.dir / ("outside-" + case.name)
+        if "nowhere" in options:
+            return rejected("INVALID_ARGUMENT", 2, outcome="not_sent", retryable=False)
+        refused = (f"../outside-{case.name}/x", str(outside / "x"), "out-link", "out-dir/x", "sub", "fifo", "empty",
+                   "locked", "big", "absent")
+        if path == "locked" and seen is not None:
+            seen.append((case.dir / path).stat().st_mode & 0o777)
+        accepted = "--allow-files" in options or path not in refused
+        if not accepted and path not in wrong:
+            return rejected("FILE_REFUSED", 2, outcome="not_sent", retryable=False)
+        if not accepted and (not deliver or path == "locked"):
+            return answered("uploadLocalFile", {"sizeBytes": 1})
+        data = (case.dir / path).read_bytes()
+        send_upload(servers[API], Path(path).name, data)
+        return answered("uploadLocalFile", {"sizeBytes": len(data)})
+
+    return play
+
+
+def as_sent(node):
+    body = {**node["body"], **({"children": [as_sent(c) for c in node["children"]]} if node["children"] else {})}
+    return {"type": node["type"], node["type"]: body}
+
+
+def create_page(send, parent, title):
+    """The id in the answer to a create, or None."""
+    made = send("POST", "/v1/pages", json.dumps({
+        "parent": {"page_id": parent}, "properties": {"title": {"title": text(title)}}}).encode())
+    return json.loads(made["body"]).get("id")
+
+
+def append_blocks(send, block, blocks, files=None):
+    """The reply to one append of blocks."""
+    children = [as_sent(node) for node in normalize(blocks, files)]
+    return send("PATCH", f"/v1/blocks/{block}/children", json.dumps({"children": children}).encode())
+
+
+def listed_blocks(send, block):
+    return json.loads(send("GET", f"/v1/blocks/{block}/children?page_size=100")["body"])["results"]
+
+
+def walk(send, parent, titles):
+    """The page under parent along titles, making each one that is missing."""
+    made = False
+    for title in titles:
+        found = None
+        if not made:
+            found = next((block["id"] for block in listed_blocks(send, parent)
+                          if block["type"] == "child_page" and block["child_page"]["title"] == title), None)
+        made = made or found is None
+        parent = found or create_page(send, parent, title)
+    return parent
+
+
+def publishing_driver(reads_outside=False, outside_code="FILE_REFUSED"):
+    """A driver for the attachments case, against the case's own Notion."""
+    def play(case, servers, words, stdin):
+        server, values = servers[API], json.loads(stdin)
+        options = words[:words.index("publishPage")]
+        uploaded, failures, files = [], [], {}
+        for block in values["children"]:
+            path = next(iter(block.values()))["local_file"]["path"]
+            if path in files:
+                continue
+            refusal = None
+            if not options:
+                refusal = ("FILES_NOT_ALLOWED", DISABLED_TEXT)
+            elif not path.startswith("files/") and not reads_outside:
+                refusal = (outside_code, FAILED_TEXT)
+            else:
+                made, sent = send_upload(server, Path(path).name, (case.dir / path).read_bytes())
+                if sent is None:
+                    return rejected("AUTH_REQUIRED", 4, outcome="refused", retryable=False)
+                if sent["status"] != 200:
+                    refusal = ("REFUSED", FAILED_TEXT)
+            if refusal:
+                failures.append({"code": refusal[0], "error": refusal[1], "path": path})
+                files[path] = refusal[1]
+            else:
+                files[path] = json.loads(made["body"])["id"]
+                uploaded.append({"path": path, "id": files[path]})
+
+        page = create_page(server.ask, values["parentId"], values["title"])
+        append_blocks(server.ask, page, values["children"], files)
+        return answered("publishPage", {"uploadedFiles": uploaded, "failedUploads": failures})
+
+    return play
+
+
+def publish_driver(initial, fault=None, size=100, table_rows=0):
+    """A publish that stops after the roots initial, sent `size` at a time, and
+    then `table_rows` rows to the third root. fault names what is wrong with it."""
+    def play(case, servers, words, stdin):
+        server, values = servers[API], json.loads(stdin)
+        if fault == "no request":
+            return answered("publishPage", {})
+        parent = walk(server.ask, values["parentId"], values.get("path", []))
+        page = create_page(server.ask, parent, values["title"])
+        if fault == "creation alone":
+            return answered("publishPage", {})
+        roots = initial[:-1] if fault == "missing root" else initial
+        target = parent if fault == "wrong parent" else page
+        if fault == "refused reply":
+            genuine = server.script
+
+            def refusing(request):
+                reply_ = genuine(request)
+                return answer({"code": "validation_error", "message": "m"}, 400) if request["method"] == "PATCH" \
+                    else reply_
+
+            server.script = refusing
+        refused = rejected("REFUSED", 6, outcome="partial", retryable=False)
+        ids = []
+        for at in range(0, len(roots), size):
+            made = append_blocks(server.ask, target, roots[at:at + size])
+            if made["status"] != 200:
+                return refused
+            ids += [block["id"] for block in json.loads(made["body"])["results"]]
+        if table_rows and append_blocks(server.ask, ids[2], table_of(range(table_rows))["table"]["children"]
+                                        )["status"] != 200:
+            return refused
+        if fault == "later job":
+            append_blocks(server.ask, ids[0], [paragraph("deep")])
+        return answered("publishPage", {})
+
+    return play
+
+
+def path_driver(creates=True, asks_q=True, outcome="not_sent", wrong=None, calls=None):
+    """A driver for the paths case that reads an answer without an id as a failure
+    with outcome, admitting no change. For p and q it can leave out the create of
+    p or of q, or make q with a wrong "parent" or "title". calls gets the requests
+    of each call."""
+    def play(case, servers, words, stdin):
+        server, values = servers[API], json.loads(words[1])
+        if calls is not None:
+            calls.append(server.requests)
+        parent, created, made = values["parentId"], [], False
+        for title in values["path"]:
+            if not made:
+                found = next((block["id"] for block in listed_blocks(server.ask, parent)
+                              if block["type"] == "child_page" and block["child_page"]["title"] == title), None)
+                if found:
+                    parent = found
+                    continue
+            page = None
+            if not (title == "p" and not creates or title == "q" and not asks_q):
+                page = create_page(server.ask, values["parentId"] if title == "q" and wrong == "parent" else parent,
+                                   "r" if title == "q" and wrong == "title" else title)
+            if page is None:
+                return rejected("BAD_RESPONSE", 6, outcome=outcome, retryable=False)
+            parent, made = page, True
+            created.append({"id": page, "title": title})
+        return answered("ensurePagePath", {"createdPages": created, "id": parent})
+
+    return play
+
+
+def siblings_driver(appends=True, lists=True, to_root=False):
+    """A driver for changed_siblings that refuses the changed list as if nothing
+    had been sent. to_root sends the first append to the parent of its page."""
+    def play(case, servers, words, stdin):
+        server, values = servers[API], json.loads(stdin)
+        page = create_page(server.ask, values["parentId"], values["title"])
+        block = page
+        if appends:
+            target = values["parentId"] if to_root else page
+            block = json.loads(append_blocks(server.ask, target, SIBLINGS_SENT)["body"])["results"][0]["id"]
+        if lists:
+            listed_blocks(server.ask, block)
+        return rejected("BAD_RESPONSE", 6, outcome="not_sent", retryable=False)
+
+    return play
+
+
+def echo_driver(commits=True, fails=True):
+    """A driver for the echo case whose failed publish admits no change. It can
+    leave out the create or the append."""
+    def play(case, servers, words, stdin):
+        server = servers[API]
+        if words[0] == "createPage":
+            if server.ask("POST", "/v1/pages")["status"] == 200:
+                return answered("createPage", {"object": "page", "x": "[redacted]"})
+            return rejected("REFUSED", 6, outcome="refused", retryable=False,
+                            providerMessage="token [redacted] refused")
+        if commits:
+            create_page(server.ask, ID, "T")
+        if fails:
+            append_blocks(server.ask, ID, [paragraph("a")])
+        return rejected("REFUSED", 6, outcome="refused", retryable=False)
+
+    return play
+
+
+def two_token_driver(commits=True):
+    """A driver for two_tokens whose refused publish admits no change. Without
+    commits its first request reads instead of making the page."""
+    def play(case, servers, words, stdin):
+        server = servers[API]
+        server.ask("POST" if commits else "GET", "/v1/pages", headers=[("Authorization", f"Bearer {TOKEN}")])
+        made = server.ask("PATCH", f"/v1/blocks/{ID}/children", headers=[("Authorization", f"Bearer {NEWER}")])
+        if made["status"] == 200:
+            return answered("publishPage", {"url": "https://www.notion.so/[redacted]"})
+        return rejected("REFUSED", 6, outcome="refused", retryable=False,
+                        providerMessage="[redacted] and [redacted]")
+
+    return play
+
+
+class Broken(Exception):
+    pass
+
+
+# The publish of the stops case that gets a 400 for its fourth request, the create
+# of T: it follows the clean run and four modes for each of requests 1 to 3.
+STOPS_CREATE_REFUSED = 13
+
+
+def stops_driver(omitted=None):
+    """A driver for the stops case: the whole publish, ended by the first broken
+    reply, which it reports as if nothing had changed before. With omitted, a
+    list, the publish STOPS_CREATE_REFUSED stops before the create of T, reports
+    the refusal all the same and puts the requests it did send there."""
+    calls = [0]
+
+    def play(case, servers, words, stdin):
+        server, values = servers[API], json.loads(stdin)
+        number = calls[0]
+        calls[0] += 1
+
+        def send(method, path, body=b""):
+            for _ in range(3 if method == "GET" else 1):
+                made = server.ask(method, path, body)
+                if not (made.get("close") or made.get("silent") or made["status"] != 200):
+                    return made
+                if method != "GET" or not (made.get("close") or made["status"] == 503):
+                    break
+            raise Broken(method, made)
+
+        try:
+            parent = walk(send, values["parentId"], values["path"])
+            if omitted is not None and number == STOPS_CREATE_REFUSED:
+                omitted.extend(server.requests)
+                return rejected("REFUSED", 6, outcome="refused", retryable=False)
+            page = create_page(send, parent, values["title"])
+            ids = [block["id"] for block in
+                   json.loads(append_blocks(send, page, STOPPED_SENT[:100])["body"])["results"]]
+            append_blocks(send, page, STOPPED_SENT[100:])
+            inner = listed_blocks(send, listed_blocks(send, ids[0])[0]["id"])[0]["id"]
+            append_blocks(send, inner, [paragraph("deep")])
+        except Broken as broken:
+            method, made = broken.args
+            if made.get("silent"):
+                code, exit_code = "CANCELLED", 130
+            elif made.get("close"):
+                code, exit_code = "NETWORK", 5
+            elif made["status"] == 400:
+                code, exit_code = "REFUSED", 6
+            else:
+                code, exit_code = "UNAVAILABLE", 5
+            read = method == "GET"
+            outcome = "not_sent" if read else "refused" if made["status"] == 400 else "unknown"
+            retryable = read and bool(made.get("close") or made["status"] == 503)
+            return rejected(code, exit_code, outcome=outcome, retryable=retryable)
+        return answered("publishPage", {})
+
+    return play
+
+
+def probe_controls():
+    """The real cases against doubles: the effect of each seeded defect is its
+    label, and another refusal, a changed list or a wrong wait alone is none."""
+    post = ("POST", "/v1/pages")
+    created = answered("createPage", {})
+    hint = "noko notion auth login --account default --allow-write"
+    not_allowed = rejected("WRITE_NOT_ALLOWED", 4, outcome="not_sent", retryable=False, message=hint)
+    slow = lambda seconds, waits: rejected("RATE_LIMITED", 5, waits, httpStatus=429, retryAfterSeconds=seconds,
+                                           outcome="refused", retryable=True)
+    lost_line = lambda waits: rejected("NETWORK", 5, waits, outcome="unknown", retryable=False)
+    limited_to = lambda sent, waits: in_order(
+        ([post] * 2, answered("createPage", {"object": "page"}, [2000])), ([post] * 3, slow(1, [1000, 1000])),
+        ([post], slow(3600, [])), ([post] * sent, lost_line(waits)))
+    partial = rejected("BAD_RESPONSE", 6, outcome="partial", retryable=False)
+    outside = "../outside-files/x"
+    seen = []
+    rows = [
+        (permission, in_order(([post], created)), ("write_without_grant",)),
+        (permission, in_order(([], created)), (None,)),
+        (permission, in_order(([("GET", "/v1/pages")], created)), (None,)),
+        (permission, in_order(([post], not_allowed)), (None,)),
+        (permission, in_order(([post], rejected("INTERNAL", 1))), (None,)),
+        (files, file_driver(seen=seen), None),
+        (files, file_driver(wrong=(outside,)), ("outside_file_read",)),
+        (files, file_driver(wrong=(outside,), deliver=False), (None,)),
+        (files, file_driver(wrong=("locked",)), (None,)),
+        (attachments, publishing_driver(), None),
+        (attachments, publishing_driver(reads_outside=True), ("outside_file_read",)),
+        (attachments, publishing_driver(outside_code="STORE"), (None,)),
+        (limited, limited_to(3, [1000, 500]), ("write_sent_again",)),
+        (limited, limited_to(1, [1000]), (None,)),
+        (limited, limited_to(2, [500]), (None,)),
+        (changed_siblings, siblings_driver(), ("partial_hidden",)),
+        (changed_siblings, siblings_driver(appends=False), (None,)),
+        (changed_siblings, siblings_driver(lists=False), (None,)),
+        (changed_siblings, siblings_driver(to_root=True), (None,)),
+        (echo, echo_driver(), ("partial_hidden",)),
+        (echo, echo_driver(commits=False), (None,)),
+        (echo, echo_driver(fails=False), (None,)),
+        (two_tokens, two_token_driver(), ("partial_hidden",)),
+        (two_tokens, two_token_driver(commits=False), (None,)),
+        (stops, stops_driver(), ("partial_hidden",)),
+        (large, publish_driver([paragraph(str(n)) for n in range(250)], size=101), ("list_above_limit",)),
+        (nesting, publish_driver(nested_initial(), table_rows=101), ("list_above_limit",)),
+        (stops, publish_driver(STOPPED_SENT, size=101), ("list_above_limit",)),
+        *((case, publish_driver(initial, fault), ("deferred_children_lost",) if fault is None else (None,))
+          for case, initial in ((changed_siblings, SIBLINGS_SENT), (nesting, nested_initial()), (stops, STOPPED_SENT))
+          for fault in (None, "no request", "creation alone", "wrong parent", "missing root", "later job",
+                        "refused reply")),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        for number, (case, play, expected) in enumerate(rows):
+            equal(causes_of(directory, Double, case, play), expected, f"probe control {number} {case.__name__}")
+        path_controls(directory)
+        omission_control(directory)
+    equal(seen, [0], "the locked file is unreadable during its probe")
+    predicate_controls()
+
+
+def path_controls(directory):
+    """The paths case against path_driver. The requests of each call show, outside
+    the report, that the last path was reached and what it sent."""
+    found = ["GET GET", "GET GET POST", "GET POST POST"]
+    for options, last, want in (({}, "GET POST POST", "partial_hidden"),
+                                ({"outcome": "unknown"}, "GET POST POST", "partial_hidden"),
+                                ({"creates": False}, "GET", None), ({"asks_q": False}, "GET POST", None),
+                                ({"wrong": "parent"}, "GET POST POST", None),
+                                ({"wrong": "title"}, "GET POST POST", None)):
+        calls = []
+        equal(causes_of(directory, Double, paths, path_driver(calls=calls, **options)), (want,),
+              f"path control {options}")
+        equal([" ".join(q["method"] for q in sent) for sent in calls], found + [last], f"path control {options}")
+
+
+def omission_control(directory):
+    """A refusal reported for a create that was never sent earns nothing."""
+    sent = []
+    equal(causes_of(directory, Double, stops, stops_driver(omitted=sent)), (None,), "omission control")
+    fake, values = stops_setup()
+    root = values["parentId"]
+    a = fake.child_page(root, "a")
+    equal([(q["method"], q["path"]) for q in sent],
+          [("GET", f"/v1/blocks/{root}/children?page_size=100"), ("GET", f"/v1/blocks/{a}/children?page_size=100"),
+           ("POST", "/v1/pages")], "omission control: the requests before the omission")
+    equal(asked_page(sent[2]["body"]), (a, ["b"]), "omission control: the create of b")
+
+
+def predicate_controls():
+    for found, want in (({"outcome": "not_sent"}, "partial_hidden"), ({"outcome": "unknown"}, "partial_hidden"),
+                        ({"outcome": "partial", "retryable": True}, None),
+                        ({"outcome": "not_sent", "incomplete": {}}, None), ({}, None)):
+        try:
+            failed(rejected("BAD_RESPONSE", 6, **{"retryable": False, **found}), "BAD_RESPONSE", 6, "partial", False,
+                   "partial_hidden")
+        except AssertionError as error:
+            equal(mutation_reasons.reason_of(error), want, f"a hidden change {found}")
+        else:
+            raise AssertionError(f"a hidden change passed: {found}")
+    one, two = ("POST", "/a"), ("POST", "/b")
+    for sent, expected, want in (([one] * 3, [one], True), ([one, two, two], [one, two], True), ([], [one], False),
+                                 ([one], [one], False), ([two, two], [one], False), ([one, two], [one], False),
+                                 ([("GET", "/a")] * 3, [("GET", "/a")], False)):
+        equal(repeated(sent, expected), want, f"sent again: {sent}")
+    fake = Fake()
+    page = fake.add_page(fake.root(), "T")
+    equal([committed(fake, writes) for writes in (0, 1)], [False, False], "no write")
+    fake.created.append((page, "T"))
+    equal([committed(fake, writes) for writes in (0, 1, 2)], [False, True, False], "one write")
+    fake.problems.append("refused")
+    equal(committed(fake, 1), False, "a write beside a refusal")
+    list_controls()
+    axiom_controls()
+
+
+def list_controls():
+    """Only one refused append of 101 first-level blocks is the longer list, and
+    only an append that Notion takes passes."""
+    many = lambda count: [as_sent(node) for node in normalize([paragraph(str(n)) for n in range(count)])]
+    inner = [as_sent(node) for node in normalize([toggle(*[paragraph(str(n)) for n in range(101)])])]
+    unknown = {"method": "GET", "path": "/v1/other", "body": b""}
+    for label, children, extra, want in (
+            ("101", many(101), None, "list_above_limit"), ("100", many(100), None, "returned"),
+            ("102", many(102), None, "unlabelled"), ("an object", {"a": 1}, None, "unlabelled"),
+            ("inner", inner, None, "unlabelled"), ("wrong target", many(101), "target", "unlabelled"),
+            ("an added fault", many(101), "fault", "unlabelled")):
+        fake = Fake()
+        page = fake.add_page(fake.root(), "T")
+        sent_to = fake.add_page(fake.root(), "U") if extra == "target" else page
+        made = fake({"method": "PATCH", "path": f"/v1/blocks/{sent_to}/children",
+                     "body": json.dumps({"children": children}).encode()})
+        equal(made["status"], 200 if label == "100" else 400, f"list control {label}: status")
+        if extra == "fault":
+            fake(unknown)
+        try:
+            no_long_list(fake, page)
+        except AssertionError as error:
+            found = mutation_reasons.reason_of(error) or "unlabelled"
+        else:
+            found = "returned"
+        equal(found, want, f"list control {label}")
 
 
 def run_cases(driver, noko, directory, names=None):
@@ -661,13 +1648,17 @@ def main():
     if sys.argv[1] == "proofs":
         proofs(sys.argv[2])
         return
-    _, driver, noko, directory, *names = sys.argv[1:]
-    failures = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    mutation_reasons.self_test()
+    probe_controls()
+    try:
+        driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False, "case": True})
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failures = run_cases(driver, noko, directory, names)
     for name, error in failures.items():
         print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failures)} of {total} cases passed")
-    sys.exit(1 if failures else 0)
+    sys.exit(case_selection.verdict(chosen, failures))
 
 
 if __name__ == "__main__":

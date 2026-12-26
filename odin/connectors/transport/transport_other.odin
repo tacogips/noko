@@ -19,7 +19,7 @@ dialer_for :: proc(ctx: ^Hop_Ctx) -> http.Dialer {
 }
 
 @(private)
-part_create :: proc(p: ^Part, path: string, replace := false) -> bool {
+part_create :: proc(p: ^Part, path: string, replace := false, probe: Save_Probe = {}) -> bool {
 	return false
 }
 
@@ -29,8 +29,8 @@ part_reset :: proc(fd: i32) -> bool {
 }
 
 @(private)
-part_commit :: proc(p: ^Part) -> bool {
-	return false
+part_commit :: proc(p: ^Part, probe: Save_Probe = {}) -> Save_Result {
+	return .Failed
 }
 
 @(private)

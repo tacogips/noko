@@ -5,7 +5,6 @@ package connector_notion
 import "core:strconv"
 import "core:strings"
 import auth "../auth"
-import secret "../secret"
 
 USAGE :: `usage:
   noko notion [--account NAME] [--allow-files DIR]... OPERATION [JSON | -]
@@ -310,20 +309,27 @@ write_answer :: proc(s: ^Session, r: ^Request, body: ^Sink) -> Fault {
 	return fault_of(.Ok)
 }
 
-// Appends text to out with the token replaced. False without memory.
+// For a sign-in or removal whose answer cannot be built any more.
 @(private)
-redacted :: proc(out: ^Sink, text, token: string) -> bool {
-	when MUTANT != "echo_kept" {
-		if token != "" && strings.contains(text, token) {
-			replaced, allocated := strings.replace_all(text, token, REDACTED)
-			if !allocated {return false}
-			defer delete(replaced)
-			put(out, replaced)
-			return !out.failed
-		}
-	}
-	put(out, text)
-	return !out.failed
+STORE_UNCERTAIN_FAILURE :: `{"data":null,"errors":[{"code":"STORE_UNKNOWN","message":"The account may or may not have been changed. Check with: noko notion auth accounts."}],"ok":false}` + "\n"
+
+// The last step before a sign-in or removal changes the store.
+@(private = "file")
+Final :: struct {
+	out, body: ^Sink, // lifetime: cli_run's
+	held:      []string, // lifetime: cli_run's
+	done:      bool, // out holds the whole success text
+}
+
+@(private = "file")
+final_output :: proc(ctx: rawptr) -> bool {
+	x := (^Final)(ctx) // lifetime: cli_run's, which outlives the call that runs this
+	put(x.body, "\n")
+	if x.body.failed || !redacted(x.out, sink_text(x.body), x.held) {return false}
+	// Room for the uncertain answer, which must be sayable without memory.
+	if reserve(&x.out.b.buf, max(len(x.out.b.buf), len(STORE_UNCERTAIN_FAILURE))) != nil {return false}
+	x.done = true
+	return true
 }
 
 // Runs a request that cli_check let pass. Returns the exit code.
@@ -336,14 +342,29 @@ cli_run :: proc(env: ^Env, r: ^Request, token: string, out: ^Sink) -> int {
 	defer session_destroy(&session)
 	body: Sink
 	defer sink_destroy(&body)
+	// The token of a sign-in is the only one it holds.
+	login_held := [1]string{token}
+	final := Final{out = out, body = &body}
+	if r.verb == .Login {final.held = login_held[:]}
+	when MUTANT == "echo_kept" {
+		final.held = nil
+	}
+	ready := Ready{ctx = &final, final = final_output}
 	f: Fault
 	switch r.verb {
 	case .Read:     f = read_answer(&session, r, &body)
 	case .Write:    f = write_answer(&session, r, &body)
-	case .Login:    f = sign_in(env, r.account, token, r.write, &body)
+	case .Login:    f = sign_in_ready(env, r.account, token, r.write, &body, ready)
 	case .Accounts: f = accounts(env, &body)
-	case .Logout:   f = logout(env, r.account, &body)
+	case .Logout:   f = logout_ready(env, r.account, &body, ready)
 	case .Help:
+	}
+	if r.verb == .Login || r.verb == .Logout {
+		// The store changed with the success text already complete.
+		if final.done && f.status == .Ok {return 0}
+		// A failure replaces whatever of that text was made.
+		clear(&out.b.buf)
+		out.failed = false
 	}
 	code := 0
 	if f.status == .Ok {
@@ -354,11 +375,21 @@ cli_run :: proc(env: ^Env, r: ^Request, token: string, out: ^Sink) -> int {
 		incomplete := session.partial.failed ? "" : sink_text(&session.partial)
 		code = write_failure(&body, f, r.account, incomplete)
 	}
-	held := r.verb == .Login ? token : secret.expose(session.token)
+	list: [MAX_TOKENS]string
+	held := held_tokens(&session, &list)
+	if r.verb == .Login {
+		list[0] = token
+		held = list[:1]
+	}
+	when MUTANT == "echo_kept" {
+		held = nil
+	}
 	if body.failed || !redacted(out, sink_text(&body), held) {
 		clear(&out.b.buf)
 		out.failed = false
-		put(out, r.verb == .Write ? WRITE_MEMORY_FAILURE : MEMORY_FAILURE)
+		fixed := r.verb == .Write ? WRITE_MEMORY_FAILURE : MEMORY_FAILURE
+		if f.status == .Store_Uncertain {fixed = STORE_UNCERTAIN_FAILURE}
+		put(out, fixed)
 		return 1
 	}
 	return code

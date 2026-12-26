@@ -95,6 +95,12 @@ DUPLICATES = Counter([
     f"odin test odin/flowplan/local -vet -o:none {SAFE} -out:{{work}}/local-none",
     f"odin test odin/flowplan/local -vet -o:speed {SAFE} -out:{{work}}/local-speed",
 ])
+# The counted packages of the quick unit script, fixed here and not read from the
+# runner: with the focused names they are the total the task describes.
+PACKAGES = (("runstate", "runstate", 14), ("runhost", "runhost", 49),
+            ("runstore", "runstore", 11), ("flowplan/local", "local", 10))
+UNITS = tuple(f"unit_check ok odin/{package} none {count} tests" for package, _, count in PACKAGES)
+QUICK_TOTAL = sum(count for _, _, count in PACKAGES) + len(NAMES.split(","))
 AUDIT = "axiom audit ok: x (3 declarations, 2 theorems, only propext/Classical.choice/Quot.sound)\n"
 
 
@@ -167,9 +173,10 @@ def scratch():
 class Recorder:
     """Stands in for every child process. `fail` is the index of a failing call."""
 
-    def __init__(self, fail=None, audit=AUDIT, finished=(11,), units=runner.QUICK_UNIT):
+    def __init__(self, fail=None, audit=AUDIT, finished=(11,), units=UNITS, transcript=None):
         self.calls, self.fail, self.audit = [], fail, audit
         self.finished, self.units = finished, units
+        self.transcript = transcript  # the focused output verbatim, when set
 
     def __call__(self, argv, cwd, capture):
         if Path(cwd) != ROOT:
@@ -184,8 +191,14 @@ class Recorder:
         elif "--debug-only" in argv:
             out = "".join(line + "\n" for line in self.units)
         elif capture:
-            out = "".join(f"Finished {n} tests in 1s.\n" for n in self.finished)
+            out = "".join(map(success, self.finished)) if self.transcript is None else self.transcript
         return (1 if len(self.calls) - 1 == self.fail else 0), out
+
+
+def success(count):
+    """The runner line of a passing run, as core:testing writes it."""
+    verdict = "The test was" if count == 1 else "All tests were"
+    return f"Finished {count} test{'' if count == 1 else 's'} in 1s. {verdict} successful.\n"
 
 
 def execute(steps, record, snapshot=lambda root: "same"):
@@ -332,13 +345,37 @@ class Plans(unittest.TestCase):
 
     def test_quick_results(self):
         execute(planner.plan("quick", BOTH), Recorder())
-        units = runner.QUICK_UNIT
+        units = UNITS
+        extra = "unit_check ok odin/flowplan none 1 tests"
         for record in (Recorder(finished=()), Recorder(finished=(10,)), Recorder(finished=(12,)),
                        Recorder(finished=(11, 11)), Recorder(units=units[:-1]),
                        Recorder(units=units + units[:1]), Recorder(units=units[:-1] + units[:1]),
+                       Recorder(units=units + (extra,)),
                        Recorder(fail=0), Recorder(fail=1)):
             with self.assertRaises(runner.Failure):
                 execute(planner.plan("quick", BOTH), record)
+        # A runner that expects one runhost test more or less refuses the true results.
+        for step in (-1, 1):
+            stale = tuple(line.replace("49 tests", f"{49 + step} tests") for line in runner.QUICK_UNIT)
+            self.assertNotEqual(stale, runner.QUICK_UNIT)
+            with mock.patch.object(runner, "QUICK_UNIT", stale), self.assertRaises(runner.Failure):
+                execute(planner.plan("quick", BOTH), Recorder())
+
+    def test_quick_focused_transcripts(self):
+        whole = success(11)
+        color = whole.replace("successful.", "\x1b[32msuccessful.\x1b[0m")
+        execute(planner.plan("quick", BOTH), Recorder(transcript=f"diagnostic\n{color}trailing note\n"))
+        for transcript in (
+            f'note: "{whole.strip()}"\n', "Finished 11 tests in 1s.\n", "Finished 11 tests\n", whole + whole,
+            whole + " 1 test failed.\n", "Finished 11 tests in 1s. 1 test failed.\n",
+            "Finished 11 tests in 1s. 1 test was left undone. All tests were successful.\n",
+            "Finished 11 tests in 1s. The test was successful.\n",
+            "Finished 11 test in 1s. All tests were successful.\n",
+            "Finished 11 test in 1s. The test was successful.\n",
+            success(10), success(12), "",
+        ):
+            with self.assertRaisesRegex(runner.Failure, "expected 11 tests once", msg=transcript):
+                execute(planner.plan("quick", BOTH), Recorder(transcript=transcript))
 
     def test_input_digest(self):
         with scratch() as directory:
@@ -390,9 +427,6 @@ class Plans(unittest.TestCase):
 class UnitCheck(unittest.TestCase):
     """The counted unit script, run on a private fake tree with a fake Odin."""
 
-    PACKAGES = (("runstate", "runstate", 14), ("runhost", "runhost", 49),
-                ("runstore", "runstore", 11), ("flowplan/local", "local", 10))
-
     def run_check(self, *extra, status=0, delta=0, duplicate=False, scanned=0):
         calls = []
 
@@ -402,14 +436,18 @@ class UnitCheck(unittest.TestCase):
                           list((cwd / ".raven").iterdir())))
             names = next(a for a in cmd if "ODIN_TEST_NAMES=" in a).partition("=")[2]
             count = len(names.split(",")) + delta
-            return subprocess.CompletedProcess(cmd, status, f"Finished {count} tests in 1s.\n", "")
+            return subprocess.CompletedProcess(cmd, status, success(count), "")
 
         with scratch() as directory:
             tree = Path(directory).resolve()
+            # The script imports these from the tree it lives in.
+            (tree / "scripts").mkdir()
+            for helper in ("check_modes.py", "test_completion.py"):
+                shutil.copyfile(ROOT / "scripts" / helper, tree / "scripts" / helper)
             script = tree / "tests/durable_window/unit_check.py"
             script.parent.mkdir(parents=True)
             shutil.copyfile(ROOT / "tests/durable_window/unit_check.py", script)
-            for package, _, count in self.PACKAGES:
+            for package, _, count in PACKAGES:
                 (tree / "odin" / package).mkdir(parents=True)
                 size = count + (scanned if package == "runhost" else 0)
                 numbers = [0 if duplicate and i == 1 else i for i in range(size)]
@@ -427,7 +465,7 @@ class UnitCheck(unittest.TestCase):
             with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release}):
                 tree, calls = self.run_check(*extra)
             wanted = []
-            for package, name, count in self.PACKAGES:
+            for package, name, count in PACKAGES:
                 names = ",".join(f"{name}.t{i}" for i in range(count))
                 wanted += [["odin", "test", str(tree / "odin" / package), "-vet", mode,
                             *SAFE.split(), f"-define:ODIN_TEST_NAMES={names}",
@@ -457,6 +495,11 @@ class Tasks(unittest.TestCase):
             self.assertEqual(lines[:-1], ["python -B tests/window_verification/check.py"]
                              if selector == "windows" else [], name)
         depends = [d for task in tasks.values() for d in task.get("depends", [])]
+        described = f"Quick edit check: {QUICK_TOTAL} counted window tests "
+        self.assertEqual(QUICK_TOTAL, 95)
+        self.assertTrue(tasks["test:window-quick"]["description"].startswith(described))
+        stale = tasks["test:window-quick"]["description"].replace(str(QUICK_TOTAL), str(QUICK_TOTAL - 1), 1)
+        self.assertFalse(stale.startswith(described))
         self.assertNotIn("test:window-quick", depends)
         self.assertEqual(tasks["test"]["depends"].count("verify:windows"), 1)
         self.assertNotIn("verify:durable-window", depends)

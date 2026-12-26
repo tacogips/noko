@@ -46,31 +46,54 @@ give_back :: proc(ctx: rawptr) -> bool {
 	return true
 }
 
+// One input parameter: the binding and its --param argument.
 @(private)
-read_inputs :: proc(w: ^Work, path: string) -> ([]string, string) {
-	if path == "" {return nil, ""}
-	data, result := read_path(lexical(w.env.cwd, path))
-	if result != .Found {return nil, "cannot read the input file"}
-	o, ok := parse_document(data)
-	if !ok {return nil, "input file must be a JSON object of strings"}
-	out := make([dynamic]string)
-	for key in sorted_keys(o) {
-		value, is_text := o[key].(json.String)
-		if !is_text || strings.contains(key, "=") {return nil, "input file must be a JSON object of strings"}
-		append(&out, fmt.aprintf("%s=%s", key, value))
-	}
-	return out[:], ""
+Param :: struct {
+	name, value, argument: string,
 }
 
-// Run the definition and let runhost write its report. The exit code is its.
+// Every member of the input file in key order, or a refusal. Nothing partial.
 @(private)
-start :: proc(w: ^Work, o: Options, paths: Paths, source: []u8, lock_digest: string) -> (code: int, err: string) {
+read_inputs :: proc(w: ^Work, path: string) -> ([]Param, string) {
+	if path == "" {return nil, ""}
+	full := lexical(w.env.cwd, path)
+	if full == "" {return nil, OUT_OF_MEMORY}
+	data, result := read_path(full)
+	if result != .Found {return nil, "cannot read the input file"}
+	bad := "input file must be a JSON object of strings"
+	o, ok := parse_document(data)
+	if !ok {return nil, bad}
+	keys := sorted_keys(o)
+	if len(keys) != len(o) {return nil, OUT_OF_MEMORY}
+	out, failed := make([]Param, len(keys))
+	if failed != nil {return nil, OUT_OF_MEMORY}
+	for key, i in keys {
+		value, is_text := o[key].(json.String)
+		if !is_text || strings.contains(key, "=") {return nil, bad}
+		argument, err := strings.concatenate({key, "=", value})
+		if err != nil {return nil, OUT_OF_MEMORY}
+		out[i] = {key, value, argument}
+	}
+	if !complete(w) {return nil, OUT_OF_MEMORY}
+	return out, ""
+}
+
+// An admitted run that has had no effect yet.
+@(private)
+Prepared :: struct {
+	selected: Selected,
+	root:     string, // the run store, not yet created
+	request:  runhost.Request,
+}
+
+// Bind the inputs, admit the plan and build the request. Writes nothing.
+@(private)
+prepare_run :: proc(w: ^Work, o: Options, paths: Paths, source: []u8, lock_digest: string, out: ^Prepared) -> (code: int, err: string) {
 	params, input_problem := read_inputs(w, o.input)
 	if input_problem != "" {return 1, input_problem}
 	set: ph.Input_Set
 	for param in params {
-		eq := strings.index_byte(param, '=')
-		if ph.input_add_binding(&set, param[:eq], param[eq + 1:]) != .None {return 1, "unsupported input"}
+		if ph.input_add_binding(&set, param.name, param.value) != .None {return 1, "unsupported input"}
 	}
 	plan, diagnostic := ph.open_inputs(source, ph.input_view(&set), ph.local_caps(len(o.grant) > 0), context.allocator)
 	if diagnostic.code != .None {return 1, "workflow definition is not admitted for execution"}
@@ -79,14 +102,14 @@ start :: proc(w: ^Work, o: Options, paths: Paths, source: []u8, lock_digest: str
 		fpl.release(&plan)
 		return 1, "workflow definition is not admitted for execution"
 	}
-	selected := Selected{paths = paths, source = source, revision = summary.revision, instance = summary.instance, lock_digest = lock_digest}
+	out.selected = Selected{paths = paths, source = source, revision = summary.revision, instance = summary.instance, lock_digest = lock_digest}
 	id := strings.clone(summary.id)
 	fpl.release(&plan)
 
 	authority := view.sha256_raw(transmute([]u8)paths.store_root)
-	copy(selected.coord.authority[:], authority[:16])
-	selected.coord.id = id
-	selected.coord.sequence = 1
+	copy(out.selected.coord.authority[:], authority[:16])
+	out.selected.coord.id = id
+	out.selected.coord.sequence = 1
 
 	root := o.run_store
 	if root != "" {
@@ -96,20 +119,37 @@ start :: proc(w: ^Work, o: Options, paths: Paths, source: []u8, lock_digest: str
 	} else {
 		root = join(paths.lock_root, RUN_STORE_DIRECTORY)
 	}
-	fd, found := open_dir(root, true)
-	if found != .Found {return 1, "unsafe run store"}
-	close_fd(fd)
+	out.root = root
 
 	args := make([dynamic]string)
-	token := fmt.aprintf("%s/%s/%d", view.hex_text(selected.coord.authority[:], ""), id, selected.coord.sequence)
+	token := fmt.aprintf("%s/%s/%d", view.hex_text(out.selected.coord.authority[:], ""), id, out.selected.coord.sequence)
 	run_id := fmt.aprintf("%d", time.time_to_unix_nano(time.now()))
 	append(&args, "--store", root, "--run-id", run_id, runhost.CATALOG_OPTION, token)
-	for param in params {append(&args, "--param", param)}
+	for param in params {append(&args, "--param", param.argument)}
 	append(&args, ..o.grant)
+	// A lost argument must not reach the parser as a shorter request.
+	if !complete(w) {return 1, OUT_OF_MEMORY}
 	request, kind := runhost.parse_request("run", args[:])
 	if kind != .Ok {return 2, "unsupported run options"}
-	host := runhost.Catalog_Host{ctx = &selected, begin = lend, revalidate = recheck, release = give_back}
-	return runhost.catalog_main(request, &host), ""
+	out.request = request
+	if !complete(w) {return 1, OUT_OF_MEMORY}
+	return 0, ""
+}
+
+// Run the definition and let runhost write its report. The exit code is its.
+@(private)
+start :: proc(w: ^Work, o: Options, paths: Paths, source: []u8, lock_digest: string) -> (code: int, err: string) {
+	prepared: Prepared
+	if status, problem := prepare_run(w, o, paths, source, lock_digest, &prepared); problem != "" {return status, problem}
+	fd, found := open_dir(prepared.root, true)
+	if found != .Found {return 1, "unsafe run store"}
+	close_fd(fd)
+	// lifetime: prepared outlives catalog_main, which borrows the host.
+	host := runhost.Catalog_Host{ctx = &prepared.selected, begin = lend, revalidate = recheck, release = give_back}
+	// The run may share its allocator with other threads; the latch is not for them.
+	context.allocator = w.strict.backing
+	context.temp_allocator = context.allocator
+	return runhost.catalog_main(prepared.request, &host), ""
 }
 
 @(private)
@@ -121,6 +161,7 @@ installed_definition :: proc(w: ^Work, paths: Paths, name: string) -> (source: [
 	pending := journal_pending(paths)
 	lock, lock_problem := read_lockfile(paths.lock_root)
 	entry, installed := find_entry(lock, name)
+	if !complete(w) {return nil, "", OUT_OF_MEMORY}
 
 	db: rawptr
 	_, database := path_kind(w.env.db_path)
@@ -157,12 +198,14 @@ installed_definition :: proc(w: ^Work, paths: Paths, name: string) -> (source: [
 	rows, ok := query(db, "SELECT workflow_id, definition_json, content_digest FROM package_workflows WHERE store_scope=?1 AND store_root=?2 AND package_name=?3 AND active=1 ORDER BY workflow_id", {paths.scope, paths.store_root, entry.name})
 	if !ok {return nil, "", "corrupt package database"}
 	if len(rows) == 0 {return nil, "", UNSYNCED_HINT}
+	if !complete(w) {return nil, "", OUT_OF_MEMORY}
 	return choose(rows, entry.name, lock.digest)
 }
 
 @(private)
 choose :: proc(rows: [][]Cell, name, lock_digest: string) -> ([]u8, string, string) {
-	ids := make([]string, len(rows))
+	ids, failed := make([]string, len(rows))
+	if failed != nil {return nil, "", OUT_OF_MEMORY}
 	for row, i in rows {
 		id, ok := text_cell(row, 0)
 		if !ok {return nil, "", "corrupt package database"}
@@ -197,6 +240,8 @@ ephemeral_definition :: proc(w: ^Work, path: string) -> (source: []u8, err: stri
 	}
 	rows, ok := query(db, "SELECT workflow_id, definition_json, content_digest FROM temp_package_workflows ORDER BY workflow_id")
 	if !ok || len(rows) == 0 {return nil, failed}
+	// A lost workflow must not leave another one as the only choice.
+	if !complete(w) {return nil, OUT_OF_MEMORY}
 	definition, _, problem := choose(rows, candidate.name, "")
 	return definition, problem
 }

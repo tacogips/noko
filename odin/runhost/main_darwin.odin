@@ -5,6 +5,7 @@ package runhost
 // first; help and usage touch no store. Production binds the native Darwin
 // operations from flowrun; reporting never reruns work.
 
+import statestephost "../statestep/host"
 import fr "../flowrun"
 import "core:mem"
 
@@ -43,9 +44,7 @@ native_now :: proc(ctx: rawptr) -> (u64, bool) {
 	when RUNHOST_DRIVER {
 		return driver_now_ms(ctx)
 	} else {
-		uuid, ok := fr.native_boot_uuid()
-		_ = uuid
-		return fr.native_now_ms(), ok
+		return cli_sample({}, fr.native_boot_uuid)
 	}
 }
 
@@ -97,7 +96,7 @@ review_write_error :: proc(out: ^Report, platform: Platform) -> bool {
 }
 
 // verb is one of run/status/cancel/resume; tail is argv after the verb.
-process_main :: proc(verb: string, tail: []string) -> int {
+process_main :: proc(verb: string, tail: []string, links := statestephost.Route_Link{}) -> int {
 	fr.native_ignore_sigpipe()
 	req, kind := parse_request(verb, tail)
 	platform := native_platform()
@@ -117,6 +116,7 @@ process_main :: proc(verb: string, tail: []string) -> int {
 		return 2
 	case .Ok:
 	}
+	req.links = links
 	trace: Trace
 	trace_open(&trace, req, &platform)
 	out: Report

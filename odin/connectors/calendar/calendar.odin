@@ -210,7 +210,7 @@ raw_url :: proc(given: string, allocator: mem.Allocator) -> (string, Status) {
 argument :: proc(text: string, allocator: mem.Allocator) -> (Value, Status) {
 	v, e := json_parse(transmute([]u8)text, allocator)
 	switch e {
-	case .Syntax: return {}, .Invalid_Request
+	case .Syntax, .Limit: return {}, .Invalid_Request // arguments are not limited
 	case .Memory: return {}, .Memory
 	case .None:
 	}
@@ -221,7 +221,7 @@ argument :: proc(text: string, allocator: mem.Allocator) -> (Value, Status) {
 @(private)
 encode :: proc(v: Value, allocator: mem.Allocator) -> ([]u8, Status) {
 	out := make([dynamic]u8, allocator)
-	if json_write(&out, v, "") != .None {return nil, .Memory}
+	if json_write(&out, v, nil) != .None {return nil, .Memory}
 	// safety: the arena of the Plan owns the buffer; nothing deletes it by itself.
 	return out[:], .Ok
 }

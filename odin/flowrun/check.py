@@ -40,6 +40,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "flowrun"
+# The pure plan and scheduler the runner drives. Its tests run with these checks.
+CORE = ROOT / "odin" / "flowcore"
 SPEC = PKG / "flowrun.qnt"
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
@@ -229,7 +231,7 @@ class Check:
 
     def stage_replay_build(self):
         binary = self.work / "replay"
-        self.cmd("replay-build", "odin", ["odin", "build", PKG / "replay", "-vet", "-debug", "-vet-packages:main,flowrun",
+        self.cmd("replay-build", "odin", ["odin", "build", PKG / "replay", "-vet", "-debug", "-vet-packages:main,flowrun,flowcore",
                                           f"-out:{binary}"])
         self.state["replay"] = binary
 
@@ -278,7 +280,7 @@ class Check:
         if check_modes.release():
             optimized = self.work / "replay-speed"
             self.cmd("replay", "build-speed", ["odin", "build", PKG / "replay", "-vet",
-                                              "-vet-packages:main,flowrun", "-o:speed", f"-out:{optimized}"])
+                                              "-vet-packages:main,flowrun,flowcore", "-o:speed", f"-out:{optimized}"])
         for mode, exe in check_modes.select((("debug", binary), ("speed", optimized))):
             for kind, traces in (("directed", directed), ("random", random)):
                 status, output = self.cmd("replay", f"{kind}-{mode}", [exe, *traces])
@@ -418,35 +420,44 @@ class Check:
 
     def stage_odin_check(self):
         self.cmd("odin-check", "package", ["odin", "check", PKG, "-no-entry-point", "-vet", "-vet-packages:flowrun"])
+        self.cmd("odin-check", "core", ["odin", "check", CORE, "-no-entry-point", "-vet", "-vet-packages:flowcore"])
 
     def stage_deps(self):
         deps = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
         self.cmd("deps", "flowrun", [sys.executable, deps, "odin/flowrun", "--require", "odin/flowgraph",
                                      "--require", "odin/adapter", "--require", "vendor/miko/agent",
-                                     "--require", "odin/httpgrant",
+                                     "--require", "odin/httpgrant", "--require", "odin/flowcore",
                                      "--forbid", "odin/cmd", "--forbid", "odin/flowapi", "--forbid", "odin/aicli",
                                      "--forbid", "odin/pdfcli", "--forbid", "odin/cliargs"])
+        self.cmd("deps", "flowcore", [sys.executable, deps, "odin/flowcore", "--require", "odin/flowgraph",
+                                      "--forbid", "odin/flowrun", "--forbid", "odin/adapter",
+                                      "--forbid", "odin/httpgrant", "--forbid", "odin/httpturns",
+                                      "--forbid", "odin/agentpolicy", "--forbid", "vendor/miko",
+                                      "--forbid", "vendor/odin-http-client"])
         self.cmd("deps", "noko", [sys.executable, deps, "odin/cmd/noko", "--require", "odin/flowrun",
                                   "--require", "odin/flowgraph", "--require", "odin/pdfcli", "--require", "odin/aicli"])
 
     def native(self, mode):
-        out = self.work / f"native-{mode}"
-        status, output = self.cmd(f"native-{mode}", "odin-test", [
-            "odin", "test", PKG, "-vet", "-debug" if mode == "debug" else check_modes.tool(),
-            "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-            "-custom-attribute:raven_checked,raven_wrap", f"-out:{out}"])
+        # Each package runs its own suite. The minimum is what it holds today, so a
+        # test cannot drop out of either one unnoticed.
+        for name, package, minimum in (("core", CORE, 45), ("odin-test", PKG, 39)):
+            out = self.work / f"native-{mode}-{name}"
+            status, output = self.cmd(f"native-{mode}", name, [
+                "odin", "test", package, "-vet", "-debug" if mode == "debug" else check_modes.tool(),
+                "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                "-custom-attribute:raven_checked,raven_wrap", f"-out:{out}"])
 
-        count = re.search(r"Finished (\d+) tests in .*?All tests were successful", output)
-        if count:
-            self.state[f"native-{mode}-tests"] = int(count[1])
-        if status == 0 and (not count or int(count[1]) < 39):
-            self.fail(f"native-{mode}", "missing completed native test suite (minimum 39)")
+            count = re.search(r"Finished (\d+) tests in .*?All tests were successful", output)
+            if count and package == PKG:
+                self.state[f"native-{mode}-tests"] = int(count[1])
+            if status == 0 and (not count or int(count[1]) < minimum):
+                self.fail(f"native-{mode}", f"missing completed native {name} suite (minimum {minimum})")
 
     def build(self, mode):
         binary = self.work / f"noko-{mode}"
         self.cmd(f"build-{mode}", "odin-build", [
             "odin", "build", ROOT / "odin" / "cmd" / "noko", "-vet",
-            "-vet-packages:main,flowrun,flowgraph,aicli,pdfcli,flowapi",
+            "-vet-packages:main,flowrun,flowcore,flowgraph,aicli,pdfcli,flowapi",
             "-debug" if mode == "debug" else check_modes.tool(), f"-out:{binary}"])
         self.state[f"noko-{mode}"] = binary
 

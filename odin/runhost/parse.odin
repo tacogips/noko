@@ -203,6 +203,17 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	// Before the catalog options, whose buffer is smaller than the longest
+	// command with every state allowance.
+	state_buf: [STATE_TOKENS]string
+	if op == .Run || op == .Resume {
+		stripped, grant, found, sok := strip_state(rest, &state_buf)
+		if !sok {
+			return {}, .Usage
+		}
+		rest = stripped
+		req.state, req.state_grant = found, grant
+	}
 	cat_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, cok := catalog_options(&req, rest, &cat_buf)
@@ -220,6 +231,34 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	// The order is fixed (docs/migration/noko-step-union.md section 5.5): each
+	// selector decides whether --authorize-launch stays for a later one.
+	workflow_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, dir, found, wok := strip_workflows(rest, &workflow_buf)
+		// Resume never reads definitions: they are frozen with the run.
+		if !wok || found && op != .Run {
+			return {}, .Usage
+		}
+		if found {
+			if !selector_modes_ok(&req, stripped) {return {}, .Usage}
+			req.workflows, req.workflow_dir = true, dir
+		}
+		rest = stripped
+	}
+	// Git options go first: the later selectors count the tokens that remain.
+	git_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, g, gok := strip_git(rest, &git_buf)
+		if !gok {
+			return {}, .Usage
+		}
+		if g.on {
+			if !selector_modes_ok(&req, stripped) {return {}, .Usage}
+			req.git = g
+		}
+		rest = stripped
+	}
 	container_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, found, cok := strip_containers(rest, &container_buf)
@@ -227,15 +266,21 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 		if found {
-			// Containers run only in the ordinary durable run.
-			if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
-			   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(stripped) {
-				return {}, .Usage
-			}
-			for token in stripped {
-				if token == "--allow-model" {return {}, .Usage}
-			}
+			if !selector_modes_ok(&req, stripped) {return {}, .Usage}
 			req.containers = true
+		}
+		rest = stripped
+	}
+	// Before the command selector: it decides who keeps --authorize-launch.
+	plugin_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, dir, found, pok := strip_plugins(rest, &plugin_buf)
+		if !pok {
+			return {}, .Usage
+		}
+		if found {
+			if !selector_modes_ok(&req, stripped) {return {}, .Usage}
+			req.plugins, req.plugin_dir = true, dir
 		}
 		rest = stripped
 	}
@@ -246,17 +291,13 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 		if found {
-			// Commands run only in the ordinary durable run.
-			if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
-			   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(stripped) {
-				return {}, .Usage
-			}
-			for token in stripped {
-				if token == "--allow-model" {return {}, .Usage}
-			}
+			if !selector_modes_ok(&req, stripped) {return {}, .Usage}
 			req.commands, req.command_dir = true, dir
 		}
 		rest = stripped
+	}
+	if req.state && !selector_modes_ok(&req, rest) {
+		return {}, .Usage
 	}
 	if op == .Reconcile {
 		used, prefix_ok := parse_reconcile_prefix(rest, &req.reconcile)
@@ -543,4 +584,18 @@ parse_model_request :: proc(sub: string, tail: []string) -> (Request, Parse_Kind
 		return {}, .Usage
 	}
 	return req, .Ok
+}
+
+// false for a run mode that no step selector combines with. rest is what remains
+// after the selector took its own tokens.
+@(private)
+selector_modes_ok :: proc(req: ^Request, rest: []string) -> bool {
+	if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
+	   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(rest) {
+		return false
+	}
+	for token in rest {
+		if token == "--allow-model" {return false}
+	}
+	return true
 }

@@ -39,8 +39,17 @@ receipt_json :: proc(buf: []u8, receipt: catalog.Receipt) -> (string, bool) {
 catalog_exit :: proc(err: catalog.Error) -> int {
  if err != .None {
   buf: [128]u8
-  _ = pdfcli.write_all(.Err, fmt.bprintf(buf[:], "%v\n", err))
+  _ = pdfcli.write_all(.Err, catalog_error_line(buf[:], err))
  }
+ return catalog_exit_status(err)
+}
+
+// The diagnostic line of a catalog error, in buf.
+catalog_error_line :: proc(buf: []u8, err: catalog.Error) -> string {
+ return fmt.bprintf(buf, "%v\n", err)
+}
+
+catalog_exit_status :: proc(err: catalog.Error) -> int {
  #partial switch err { case .None: return 0; case .Cancelled: return 130; case .Deadline: return 124; case: return 1 }
 }
 

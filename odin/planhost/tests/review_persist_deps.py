@@ -19,12 +19,12 @@ DEPS = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
 
 PRODUCTION_FORBID = ["--forbid", "odin/cmd", "--forbid", "vendor/raven"]
 POSITIVE = [
-    # State uses flowrun and the pure kernel and nothing above it.
-    ["odin/runstate", "--require", "odin/flowrun", "--require", "odin/reviewpersist",
+    # State uses the pure plan and the pure kernel and nothing above them.
+    ["odin/runstate", "--require", "odin/flowcore", "--require", "odin/reviewpersist",
      "--forbid", "odin/runstore", "--forbid", "odin/runhost", "--forbid", "odin/planhost",
      "--forbid", "odin/planhost/cli", *PRODUCTION_FORBID],
     # The store reaches state and the kernel and never the host or the CLI.
-    ["odin/runstore", "--require", "odin/runstate", "--require", "odin/reviewpersist",
+    ["odin/runstore", "--require", "odin/runstate", "--require", "odin/flowcore", "--require", "odin/reviewpersist",
      "--forbid", "odin/runhost", "--forbid", "odin/planhost", *PRODUCTION_FORBID],
     # The host reaches the store and never the CLI that borrows it.
     ["odin/runhost", "--require", "odin/runstore", "--require", "odin/runstate",
@@ -48,6 +48,9 @@ NEGATIVE = [
     (["odin/runhost", "--require", "odin/planhost/cli"], "missing odin/planhost/cli"),
     (["odin/runstate", "--require", "odin/runhost"], "missing odin/runhost"),
     (["odin/reviewpersist", "--require", "odin/runstate"], "missing odin/runstate"),
+    (["odin/runstate", "--require", "odin/flowrun"], "missing odin/flowrun"),
+    (["odin/runstore", "--require", "odin/flowrun"], "missing odin/flowrun"),
+    (["odin/runstate", "--forbid", "odin/flowcore"], "forbidden odin/flowcore"),
     (["odin/cmd/noko", "--require", "odin/planhost/tests/persist"], "missing odin/planhost/tests/persist"),
 ]
 
@@ -89,16 +92,33 @@ def planhost_leaks(dirs, allow_pure):
     return found
 
 
-# Vendored packages that the legacy flowrun plan view already reaches through
-# pure planhost. The list is exact. Any other vendored directory is refused.
-LEGACY_VENDOR = {"vendor/miko/acp", "vendor/miko/agent", "vendor/miko/claude", "vendor/miko/codex",
-                 "vendor/miko/cursor", "vendor/miko/pi_rpc", "vendor/miko/process", "vendor/miko/wire"}
+# Vendored packages that the runner under runhost reaches. The list is exact. Any
+# other vendored directory is refused. The last two are the HTTP client of the
+# granted HTTP turns.
+RUNHOST_VENDOR = {"vendor/miko/acp", "vendor/miko/agent", "vendor/miko/claude", "vendor/miko/codex",
+                  "vendor/miko/cursor", "vendor/miko/pi_rpc", "vendor/miko/process", "vendor/miko/wire",
+                  "vendor/miko/httpturn", "vendor/odin-http-client/odin/http"}
+# Runner, adapter, HTTP, agent and process packages that state and store must
+# never reach. Neither of them may reach any vendored directory.
+HOST_PACKAGES = ("odin/flowrun", "odin/adapter", "odin/httpgrant", "odin/httpturns", "odin/agentpolicy",
+                 "odin/agentusage", "odin/commandrun", "odin/containerrun", "odin/pluginrun")
 
 
-def unrecognized(dirs):
+def host_leaks(package, dirs):
+    """Runner or host packages in the closure of a package that must stay below them."""
+    if package == "odin/runhost":
+        return []
+    return [d for d in dirs if any(d == h or d.startswith(h + "/") for h in HOST_PACKAGES)]
+
+
+def allowed_vendor(package):
+    return RUNHOST_VENDOR if package == "odin/runhost" else set()
+
+
+def unrecognized(dirs, vendor):
     """Closure directories that are harness, CLI, binary or unlisted vendored code."""
     return [d for d in dirs
-            if (d.startswith("vendor/") and d not in LEGACY_VENDOR) or d.startswith("odin/cmd")
+            if (d.startswith("vendor/") and d not in vendor) or d.startswith("odin/cmd")
             or (d.startswith("odin/") and LEAKS & set(Path(d).parts[1:]))]
 
 
@@ -124,8 +144,8 @@ def unreviewed_planhost(package, items):
             if not (package == "odin/runhost" and item == ADMISSION)]
 
 
-# The three lower packages reach pure planhost transitively through the legacy
-# flowrun plan view. Only that pure package is allowed. Direct imports of any
+# The three lower packages reach pure planhost transitively through flowgraph,
+# which flowcore scans with. Only that pure package is allowed. Direct imports of any
 # planhost path are refused for each package on its own.
 LOWER = ["odin/runstate", "odin/runstore", "odin/runhost"]
 
@@ -135,7 +155,8 @@ def lower_closure(package, done):
     dirs = closure(done)
     assert package in dirs, (package, dirs)
     assert planhost_leaks(dirs, True) == [], (package, planhost_leaks(dirs, True))
-    assert unrecognized(dirs) == [], (package, unrecognized(dirs))
+    assert unrecognized(dirs, allowed_vendor(package)) == [], (package, unrecognized(dirs, allowed_vendor(package)))
+    assert host_leaks(package, dirs) == [], (package, host_leaks(package, dirs))
     return dirs
 
 
@@ -165,16 +186,27 @@ def positive():
 
 def controls():
     """Deleting a guard must fail. Each control feeds the guard a broken input."""
-    pure = ["odin/flowrun", PURE_PLANHOST, "odin/runhost"]
+    pure = ["odin/flowcore", PURE_PLANHOST, "odin/runhost"]
     assert planhost_leaks(pure, True) == []
     assert planhost_leaks(pure, False) == [PURE_PLANHOST]
     assert planhost_leaks(pure + ["odin/planhost/cli"], True) == ["odin/planhost/cli"]
     assert planhost_leaks(pure + ["odin/planhost/tests/persist"], True) == ["odin/planhost/tests/persist"]
     assert planhost_leaks(pure + ["odin/planhost/replay"], True) == ["odin/planhost/replay"]
-    assert unrecognized(pure) == []
-    assert unrecognized(pure + sorted(LEGACY_VENDOR)) == []
+    assert unrecognized(pure, RUNHOST_VENDOR) == []
+    assert unrecognized(pure + sorted(RUNHOST_VENDOR), RUNHOST_VENDOR) == []
     for bad in ("odin/cmd/noko", "vendor/raven/cli", "vendor/miko/other", "vendor/other/x", "odin/runstate/tests", "odin/planhost/cli", "odin/runstate/replay"):
-        assert unrecognized(pure + [bad]) == [bad], bad
+        assert unrecognized(pure + [bad], RUNHOST_VENDOR) == [bad], bad
+    # Every injected host or vendored dependency is refused below each lower
+    # package. Only runhost may carry the runner and the listed vendored code.
+    for package in ("odin/runstate", "odin/runstore"):
+        clean = subprocess.CompletedProcess([], 0, f"{package}\nodin/flowcore\n", "")
+        lower_closure(package, clean)
+        for bad in (*HOST_PACKAGES, *sorted(RUNHOST_VENDOR)):
+            injected = subprocess.CompletedProcess([], 0, f"{package}\nodin/flowcore\n{bad}\n", "")
+            refused_closure(package, injected, bad)
+        refused_closure(package, subprocess.CompletedProcess([], 1, f"{package}\n", ""), "a failed helper")
+    refused_closure("odin/runhost", subprocess.CompletedProcess([], 0, "odin/runhost\nvendor/miko/other\n", ""),
+                    "vendor/miko/other")
     # A direct import scan sees a planhost import in a planted source.
     with tempfile.TemporaryDirectory(dir=ROOT / ".raven", prefix="review-persist-ctl.") as td:
         plant = Path(td)
@@ -189,20 +221,17 @@ def controls():
     for package in ("odin/runstate", "odin/runstore"):
         assert unreviewed_planhost(package, [ADMISSION]) == [ADMISSION], package
     # The closure parser refuses a failed helper run.
-    broken = subprocess.CompletedProcess([], 1, "odin/runhost\n", "")
+    refused_closure("odin/runhost", subprocess.CompletedProcess([], 1, "odin/runhost\n", ""), "a failed helper")
+    refused_closure("odin/runhost", subprocess.CompletedProcess(
+        [], 0, "odin/runhost\nodin/planhost\nodin/planhost/cli\n", ""), "a transitive cli")
+
+
+def refused_closure(package, done, what):
     try:
-        lower_closure("odin/runhost", broken)
+        lower_closure(package, done)
     except AssertionError:
-        pass
-    else:
-        raise AssertionError("failed helper run accepted")
-    leaky = subprocess.CompletedProcess([], 0, "odin/runhost\nodin/planhost\nodin/planhost/cli\n", "")
-    try:
-        lower_closure("odin/runhost", leaky)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("transitive cli accepted")
+        return
+    raise AssertionError(f"{package} accepted {what}")
 
 
 def negative():

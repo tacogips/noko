@@ -133,6 +133,51 @@ set_appearance :: proc(loc: ^Locator, expected_profile: string, change: Appearan
 	return next, .None
 }
 
+// set_observed_appearance publishes one color only while ROOT still selects what the
+// client saw. The selection and the settings revision are checked under the ROOT lock
+// and then the active member's writer lock, or inside one transaction on an adopted
+// ROOT. A stale selection is .Stale. A result other than .None and .Uncertain left
+// every settings file unchanged.
+set_observed_appearance :: proc(root: string, seen: Observed_Selection, color: Color) -> (s: Settings, r: Reason) {
+	if color == .Unset {return {}, .Bad_Value}
+	if seen.settings_revision == 0 {return {}, .Bad_Revision}
+	if !valid_name(seen.active) {return {}, .Bad_Profile}
+	loc: Locator
+	if loc, r = resolve(root, seen.active); r != .None {return {}, r}
+	if owner_bypass(&loc) {return {}, .Unsafe}
+	if root_adopted(root) {return owner_observed_appearance(root, seen, color)}
+	store: Root_Store
+	#partial switch root_open(root, &store) {
+	case .None:
+	case .Busy: return {}, .Busy
+	case: return {}, .IO
+	}
+	defer root_close(&store)
+	// A conversion may have finished while this writer waited.
+	if root_adopted(root) {return {}, .Busy}
+	catalog: Catalog
+	if catalog_read_index(&store, &catalog) != .None {return {}, .IO}
+	if !selection_current(&catalog, seen) {return {}, .Stale}
+	index, _ := catalog_find(&catalog, seen.active)
+	p: Profile
+	#partial switch member_open_locked(&store, &catalog.members[index], &p) {
+	case .None:
+	case .Busy: return {}, .Busy
+	case: return {}, .IO
+	}
+	defer profile_close(&p)
+	cur: Settings
+	if cur, r = read_settings(&p); r != .None {return {}, r}
+	change := Appearance_Change{color = color, expected = seen.settings_revision}
+	next, dr := decide_appearance(cur, seen.active, seen.active, change)
+	if dr != .None {return {}, dr}
+	if r = publish(&p, &next, false); r != .None {
+		if r == .Uncertain {return next, r}
+		return {}, r
+	}
+	return next, .None
+}
+
 // open_state binds an empty State to one locator. Nothing is read.
 open_state :: proc(loc: Locator) -> State {
 	return State{locator = loc}

@@ -208,7 +208,7 @@ Success is one JSON line on standard output:
 {"accounts":[{"account":"work","state":"ready","services":["gmail:reader"],"expiresAt":1766700000}]}
 ```
 
-`services` lists every pair that `allows` accepts, sorted. Account states: `ready`, `expired`, `sign_in_again`, `revoked`, `unreadable`. One unreadable record does not hide the others.
+`services` lists every pair that `allows` accepts, sorted. Account states: `ready`, `expired`, `sign_in_again`, `revoked`, `unreadable`. One unreadable record does not hide the others. A record with `expiresAt` 0 never expires and is `ready`.
 
 Failure is one JSON line on standard error, as in Rust: `{"error":{"code":"AUTH_REQUIRED","message":"..."}}`. `Env.say` lines also go to standard error.
 
@@ -270,7 +270,7 @@ The host opens it with `O_NOFOLLOW`. It must be an absolute path to a regular fi
 6. `signin_exchange` compares the granted scopes with all requested scopes, held ones included, and not only with `o.needs`. A requested scope counts as granted when it is present or one of its supersets from the table is.
    - None granted, also when `scope` is empty: `Nothing_Granted`. Nothing is stored and the old record stays.
    - At least one granted: `Ok`, and the store step follows. This holds even when none of the new needs was granted. The tokens are valid for the scopes that Google named, and the record then holds exactly those (G5).
-7. `signin_store` calls `auth.put` with the seen generation. On `.Conflict` it reads the record again. When `may_replace(seen, now)` holds, it tries again with the new generation, at most 8 times. Otherwise `Changed`. Any other store failure is `Unsaved`.
+7. `signin_store` calls `auth.put` with the seen generation. On `.Conflict` it reads the record again. When `may_replace(seen, now)` holds, it tries again with the new generation, at most 8 times. Otherwise `Changed`. Any other store failure is `Unsaved`. A record without a login (of the first format, or a refresh of one) matches no observation, so a sign-in and a revoke always refuse it. `noko google auth` then does not suggest another try: it says to check the account, to run `logout` and `login` again, and that `logout` leaves Google's grant in place. Nothing is removed automatically.
 8. After a successful store, `missing` is every expected need that `allows` refuses for the granted scopes. `Partial` when there is one, otherwise `Ok`. A need is left out when another missing need covers it, that is, when `allows` accepts it for the other need's scopes. At most six remain, so the command in the message stays within the limit of 8 services.
 
 | Record before | Command asks for | Google grants | Result | Record after |
@@ -309,7 +309,7 @@ Limits: body 64 KiB, total 30 s, redirects 0. Headers `Content-Type: application
 | 200 with missing or bad fields, or no JSON | `Bad_Response` | `.Failed` | `Bad_Response` |
 | No answer | | `.Failed`, or `.Cancelled` | `Network`, or `Cancelled` |
 
-Valid fields: `access_token` visible ASCII, `expires_in` from 1 to 31,536,000, and `token_type` absent or `Bearer` in any case. A sign-in also needs `refresh_token` and `scope`. An empty `scope` is valid here and ends in `Nothing_Granted`; a missing one is `Bad_Response`. On a refresh a missing `refresh_token` keeps the old one. `expires_at` is `now + expires_in`, with `now` read before the request.
+Valid fields: `access_token` visible ASCII, `expires_in` from 1 to 31,536,000, and `token_type` absent or `Bearer` in any case. A sign-in also needs `refresh_token` and `scope`. An empty `scope` is valid here and ends in `Nothing_Granted`; a missing one is `Bad_Response`. On a refresh a missing `refresh_token` keeps the old one. `expires_at` is `now + expires_in`, with `now` read before the request. It has to be in 1 .. 9223372036854775807, because 0 means that a record never expires: otherwise no token is published and nothing is stored (a sign-in is `Unsaved`, a refresh `Bad_Response`).
 
 JSON is parsed into an arena over one buffer that is zeroed afterwards. Values that stay are copied into secrets. An arena that is too small is `Bad_Response`.
 

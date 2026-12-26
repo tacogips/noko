@@ -3,6 +3,19 @@ package cachepolicy
 
 import "core:strings"
 
+// 9999-12-31T23:59:59.999Z, the last time the four digit year form can carry.
+MAXIMUM_TIME_MS :: 253_402_300_799_999
+
+// The expiry time of a row, refused when the row or its expiry has no four
+// digit year. The bound is tested before the addition. ttl_seconds is a valid
+// policy value, so the subtraction cannot overflow.
+expiry_ms :: proc(fetched_ms, ttl_seconds: i64) -> (ms: i64, ok: bool) {
+	if fetched_ms < 0 || fetched_ms > MAXIMUM_TIME_MS - ttl_seconds * 1000 {
+		return 0, false
+	}
+	return fetched_ms + ttl_seconds * 1000, true
+}
+
 @(private)
 days_from_civil :: proc(year, month, day: i64) -> i64 {
 	y := year - 1 if month <= 2 else year
@@ -124,25 +137,31 @@ pad :: proc(b: ^strings.Builder, v: i64, width: int) {
 	}
 }
 
-// UTC with exactly three fractional digits. Times here are nonnegative.
+// UTC with exactly three fractional digits. The caller owns the result, whose
+// builder capacity is not part of it: release it with the allocator's arena.
 format_ms :: proc(ms: i64, allocator := context.allocator) -> string {
 	b := strings.builder_make(allocator)
+	write_ms(&b, ms)
+	return strings.to_string(b)
+}
+
+// ms is from 0 to MAXIMUM_TIME_MS: a later year would be cut to four digits.
+write_ms :: proc(b: ^strings.Builder, ms: i64) {
 	seconds := ms / 1000
 	year, month, day := civil_from_days(seconds / 86400)
 	rest := seconds % 86400
-	pad(&b, year, 4)
-	strings.write_byte(&b, '-')
-	pad(&b, month, 2)
-	strings.write_byte(&b, '-')
-	pad(&b, day, 2)
-	strings.write_byte(&b, 'T')
-	pad(&b, rest / 3600, 2)
-	strings.write_byte(&b, ':')
-	pad(&b, rest / 60 % 60, 2)
-	strings.write_byte(&b, ':')
-	pad(&b, rest % 60, 2)
-	strings.write_byte(&b, '.')
-	pad(&b, ms % 1000, 3)
-	strings.write_byte(&b, 'Z')
-	return strings.to_string(b)
+	pad(b, year, 4)
+	strings.write_byte(b, '-')
+	pad(b, month, 2)
+	strings.write_byte(b, '-')
+	pad(b, day, 2)
+	strings.write_byte(b, 'T')
+	pad(b, rest / 3600, 2)
+	strings.write_byte(b, ':')
+	pad(b, rest / 60 % 60, 2)
+	strings.write_byte(b, ':')
+	pad(b, rest % 60, 2)
+	strings.write_byte(b, '.')
+	pad(b, ms % 1000, 3)
+	strings.write_byte(b, 'Z')
 }

@@ -1,9 +1,9 @@
 package runstate
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 
-// Pure durable review decisions. They reuse the flowrun review gate and one
+// Pure durable review decisions. They reuse the flowcore review gate and one
 // scheduler, and the reviewpersist convergence and claim kernels. Nothing here
 // touches files, clocks or processes. A host commits each prepared record
 // through the review journal and swaps only on a definite commit. A Workspace
@@ -34,7 +34,7 @@ Review_Event :: struct {
 	claim, content: u64,
 	outcome: Outcome,
 	reason: Stop_Reason,
-	verdict: fr.Review_Verdict,
+	verdict: fc.Review_Verdict,
 }
 
 // The output reference is the stored bounded payload of a successful role.
@@ -86,7 +86,7 @@ Review_Record :: struct {
 	closed_claim: u64,
 	// The fields below are observables that replay recomputes and compares.
 	claim, content: u64,
-	pending: fr.Review_Role,
+	pending: fc.Review_Role,
 	visits, streak: u32,
 	verified, approved: bool,
 	stop: Review_Stop,
@@ -103,13 +103,13 @@ Review_Decision :: struct {
 Review_Workspace :: struct {
 	header: Review_Header,
 	revision, last_ms, highest_attempt: u64,
-	scheduler: fr.Sched,
-	gate: fr.Review_Gate,
+	scheduler: fc.Sched,
+	gate: fc.Review_Gate,
 	conv: rp.Conv,
 	active: [1]Active,
 	active_n: int,
 	active_claim: u64,
-	receipts: [fr.MAX_BUDGET]Review_Receipt,
+	receipts: [fc.MAX_BUDGET]Review_Receipt,
 	verify: Review_Proof,
 	approval: Review_Approval,
 	tree: [32]u8,
@@ -135,7 +135,7 @@ Review_Set :: struct {
 
 // Small summary for host reports. It borrows nothing.
 Review_View :: struct {
-	pending: fr.Review_Role,
+	pending: fc.Review_Role,
 	content, claim: u64,
 	visits, streak: u32,
 	verified, approved, accepted: bool,
@@ -157,7 +157,7 @@ review_header_valid :: proc "contextless" (h: Review_Header) -> bool {
 	if !header_valid(h.base) || h.base.prompt_retry || h.contract == ([32]u8{}) || h.inode == 0 {return false}
 	if h.max_visits != rp.MAX_VISITS || h.max_equal != rp.MAX_EQUAL || h.initial > .Implementation {return false}
 	for step, i in h.steps {
-		if step >= fr.MAX_STEPS {return false}
+		if step >= fc.MAX_STEPS {return false}
 		for prior in 0..<i {
 			if step == h.steps[prior] {return false}
 		}
@@ -167,15 +167,15 @@ review_header_valid :: proc "contextless" (h: Review_Header) -> bool {
 
 // Admit the four distinct agent steps, seed Verify directly and start the
 // durable claim at one. The plan must be the immutable admitted plan.
-review_create :: proc(out: ^Review_Workspace, plan: ^fr.Plan, header: Review_Header) -> bool {
+review_create :: proc(out: ^Review_Workspace, plan: ^fc.Plan, header: Review_Header) -> bool {
 	if out == nil || plan == nil || !plan.admitted || !review_header_valid(header) {return false}
 	for step in header.steps {
-		if int(step) >= plan.n_steps || fr.plan_node_kind(plan, step) != .Agent {return false}
+		if int(step) >= plan.n_steps || fc.plan_node_kind(plan, step) != .Agent {return false}
 	}
-	scheduler, ok := fr.sched_init(plan, header.base.identity.run_id, header.base.limit)
+	scheduler, ok := fc.sched_init(plan, header.base.identity.run_id, header.base.limit)
 	if !ok {return false}
-	gate: fr.Review_Gate
-	if !fr.review_bind(&gate, header.steps) {return false}
+	gate: fc.Review_Gate
+	if !fc.review_bind(&gate, header.steps) {return false}
 	scheduler.ready = header.steps[int(gate.pending)]
 	out^ = {
 		header = header, revision = 1, last_ms = header.base.start_ms,
@@ -240,7 +240,7 @@ review_close :: proc(s: ^Review_Workspace, r: ^Review_Record, disposition: Dispo
 
 @(private)
 review_freeze :: proc(s: ^Review_Workspace, r: ^Review_Record, cause: Cause, decisive := Key{}, sink := Ref{}) {
-	fr.sched_stop(&s.scheduler, scheduler_cause(cause))
+	fc.sched_stop(&s.scheduler, scheduler_cause(cause))
 	end := Terminal{
 		identity = s.header.base.identity, revision = r.revision, cause = cause,
 		decisive = decisive, used = s.scheduler.used, highest_attempt = s.highest_attempt,
@@ -273,7 +273,7 @@ review_set_range :: proc "contextless" (ref: Ref, limit: u32) -> bool {
 // Validate the role evidence before the gate sees the reply. A false answer
 // means the host must retire the work as a failure, never approve it.
 @(private)
-review_evidence_ok :: proc(s: ^Review_Workspace, role: fr.Review_Role, verdict: fr.Review_Verdict, e: Review_Evidence) -> bool {
+review_evidence_ok :: proc(s: ^Review_Workspace, role: fc.Review_Role, verdict: fc.Review_Verdict, e: Review_Evidence) -> bool {
 	if review_zero_digest(e.input) || e.gate != s.target {return false}
 	redirect := s.target != .Invalid && role == .Review && verdict == .Rejected
 	if redirect != (e.destination != .Invalid) || e.destination > .Implementation {return false}
@@ -320,14 +320,14 @@ review_settle :: proc(s: ^Review_Workspace, r: ^Review_Record, c: Review_Command
 		case .Lost, .Success, .None: return false
 		}
 		joined := c.outcome == .Failed
-		if !fr.review_fail(&s.gate, &s.scheduler, t, scheduler_cause(cause), joined) {return false}
+		if !fc.review_fail(&s.gate, &s.scheduler, t, scheduler_cause(cause), joined) {return false}
 		review_clear_proofs(s)
 		review_close(s, r, .Failure, {}, cause)
 		review_freeze(s, r, cause, key)
 		return true
 	}
 	e := c.evidence
-	if !review_set_range(c.output, fr.REVIEW_REPLY_BYTES) || !review_evidence_ok(s, role, c.verdict, e) {return false}
+	if !review_set_range(c.output, fc.REVIEW_REPLY_BYTES) || !review_evidence_ok(s, role, c.verdict, e) {return false}
 	next := rp.Next.Rejected_State
 	switch role {
 	case .Verify, .Repair, .Accept:
@@ -340,7 +340,7 @@ review_settle :: proc(s: ^Review_Workspace, r: ^Review_Record, c: Review_Command
 			if next == .Rejected_State {return false}
 		}
 	}
-	if !fr.review_settle(&s.gate, &s.scheduler, t, role, c.content, c.verdict) {return false}
+	if !fc.review_settle(&s.gate, &s.scheduler, t, role, c.content, c.verdict) {return false}
 	switch role {
 	case .Verify:
 		s.verify = {present = true, gate = s.target, serial = t.serial, content = s.gate.revision, proof = e.proof, tree = e.tree}
@@ -383,13 +383,13 @@ review_skip_eligible :: proc "contextless" (s: ^Review_Workspace) -> bool {
 	sc := &s.scheduler
 	if !g.bound || g.live || g.accepted || g.approved || !g.verified || g.pending != .Review {return false}
 	if !sc.admitted || sc.phase != .Running || sc.has_wave || sc.live_n != 0 || s.active_n != 0 ||
-	   !sc.has_ready || sc.ready != g.steps[int(fr.Review_Role.Review)] {return false}
+	   !sc.has_ready || sc.ready != g.steps[int(fc.Review_Role.Review)] {return false}
 	v := s.verify
 	if !v.present || v.content != g.revision || v.tree != s.tree || v.serial == 0 || v.serial > sc.used ||
 	   int(v.serial) > len(s.receipts) {return false}
 	receipt := s.receipts[v.serial-1]
 	if receipt.disposition != .Success || receipt.ticket.serial != v.serial ||
-	   receipt.ticket.step != g.steps[int(fr.Review_Role.Verify)] {return false}
+	   receipt.ticket.step != g.steps[int(fc.Review_Role.Verify)] {return false}
 	if s.approval.present || s.stop != .None {return false}
 	// The limits are those of the active gate. A legacy run has one history.
 	history := review_history(s, s.target)
@@ -406,7 +406,7 @@ review_skip_cap :: proc(s: ^Review_Workspace, r: ^Review_Record) {
 @(private)
 review_check :: proc(s: ^Review_Workspace, c: Review_Command, replay: bool) -> (index: int, status: Status) {
 	if u8(c.op) > u8(Review_Op.Skip) ||u8(c.outcome) > u8(Outcome.Lost) ||
-	   u8(c.reason) > u8(Stop_Reason.Exhausted) || u8(c.verdict) > u8(fr.Review_Verdict.Accepted) {return 0, .Invalid}
+	   u8(c.reason) > u8(Stop_Reason.Exhausted) || u8(c.verdict) > u8(fc.Review_Verdict.Accepted) {return 0, .Invalid}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
 	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION-1)) {return 0, .Invalid}
 	keyed := c.op == .Dispatch || c.op == .Progress || c.op == .Complete
@@ -451,7 +451,7 @@ review_seal :: proc(s: ^Review_Workspace, r: ^Review_Record) {
 // The caller keeps the workspace and scratch disjoint and the plan immutable.
 // Only a definite matching durable commit permits swapping.
 review_prepare :: proc(
-	current: ^Review_Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	current: ^Review_Workspace, plan: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, command: Review_Command, scratch: ^Review_Workspace,
 ) -> Review_Decision {
 	return review_propose(current, plan, expected, revision, sample, command, scratch, false)
@@ -459,7 +459,7 @@ review_prepare :: proc(
 
 @(private)
 review_propose :: proc(
-	current: ^Review_Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	current: ^Review_Workspace, plan: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, command: Review_Command, scratch: ^Review_Workspace, replay: bool,
 ) -> Review_Decision {
 	if current == nil || scratch == nil || scratch == current || plan == nil || !plan.admitted ||
@@ -508,7 +508,7 @@ review_propose :: proc(
 		case .Claim:
 			if _, ok := rp.claim_reopen(&s.conv, false); !ok {return {}}
 		case .Reserve:
-			t, issued := fr.review_issue(&s.gate, &s.scheduler, s.gate.pending)
+			t, issued := fc.review_issue(&s.gate, &s.scheduler, s.gate.pending)
 			if !s.gate.verified {s.verify = {}}
 			if !s.gate.approved {s.approval = {}}
 			if issued {
@@ -583,7 +583,7 @@ review_propose :: proc(
 
 // Rebuild one successor without gaining launch authority. A mismatch revokes
 // the scratch candidate and leaves current untouched.
-review_apply_record :: proc(current: ^Review_Workspace, plan: ^fr.Plan, record: Review_Record, scratch: ^Review_Workspace) -> bool {
+review_apply_record :: proc(current: ^Review_Workspace, plan: ^fc.Plan, record: Review_Record, scratch: ^Review_Workspace) -> bool {
 	output: Ref
 	if record.has_closed && record.event.outcome == .Success {output = record.closed.output}
 	c := Review_Command{event = record.event, evidence = record.evidence, output = output}
@@ -598,7 +598,7 @@ review_apply_record :: proc(current: ^Review_Workspace, plan: ^fr.Plan, record: 
 Review_Read :: #type proc(ctx: rawptr, current: ^Review_Workspace) -> (record: Review_Record, status: Read_Status)
 
 review_rebuild :: proc(
-	a, b: ^Review_Workspace, plan: ^fr.Plan, header: Review_Header, expected: Identity,
+	a, b: ^Review_Workspace, plan: ^fc.Plan, header: Review_Header, expected: Identity,
 	expected_revision: u64, read: Review_Read, ctx: rawptr,
 ) -> (head: ^Review_Workspace, ok: bool) {
 	if a == nil || b == nil || a == b {return nil, false}
@@ -621,7 +621,7 @@ review_rebuild :: proc(
 }
 
 // A receipt exists only for a closed ticket of this run.
-review_receipt :: proc(s: ^Review_Workspace, ticket: fr.Ticket) -> (Review_Receipt, bool) {
+review_receipt :: proc(s: ^Review_Workspace, ticket: fc.Ticket) -> (Review_Receipt, bool) {
 	if s == nil || s.revision == 0 || ticket.serial == 0 || ticket.serial > s.scheduler.used || ticket.serial > len(s.receipts) {return {}, false}
 	r := s.receipts[ticket.serial-1]
 	if r.ticket != ticket || r.disposition == .Absent {return {}, false}
@@ -660,7 +660,7 @@ review_view :: proc(s: ^Review_Workspace) -> (Review_View, bool) {
 
 // The role of a live reservation, so a host can build a strict request frame.
 // The returned claim and content revision must travel with the dispatch key.
-review_reservation :: proc(s: ^Review_Workspace, key: Key) -> (role: fr.Review_Role, claim, content: u64, ok: bool) {
+review_reservation :: proc(s: ^Review_Workspace, key: Key) -> (role: fc.Review_Role, claim, content: u64, ok: bool) {
 	if s == nil || s.revision == 0 || s.terminal.cause != .None || !review_valid(s) {return {}, 0, 0, false}
 	_, live := worker_slot(s.header.base, &s.scheduler, s.active[:s.active_n], key, .Reserved)
 	if !live || s.active_claim != s.conv.claim {return {}, 0, 0, false}

@@ -112,7 +112,9 @@ edited. `appshell`, `appmodel` and `appservice` need no change.
   calls. Package hashing never runs on a timer.
 * **I3 What was shown is what is installed.** Install works only for a row with
   state `Offered`. The worker searches again first and refuses if the name is
-  not offered exactly once or its version or directory changed.
+  not offered exactly once or its version or directory changed. It installs the
+  registry, root, directory, kind, name and version that were listed, and never
+  looks a new identity up for a click.
 * **I4 The registry decides.** The name of a package is never taken as a path.
 * **I5 One request of each kind.** The screen has at most one unanswered install
   and one unanswered "show" request.
@@ -210,7 +212,7 @@ Package_State :: enum u8 {
 	Offered,       // can be installed
 	Installed,     // same version offered, or not offered
 	Other_Version, // installed, and another version is offered
-	Ambiguous,     // offered more than once
+	Ambiguous,     // offered more than once, or its source is not one identity
 	Unsupported,   // not a workflow package
 }
 Package :: struct {
@@ -218,6 +220,8 @@ Package :: struct {
 	name, title, description:                string,
 	offered, installed:                      string, // versions, "" when none
 	directory, kind, workflows, needs, tags: string, // lists are joined with ", "
+	registry, root:                          string, // source of the offer, "" without typed
+	typed:                                   bool,   // the row is exactly one offer
 	state:                                   Package_State,
 }
 
@@ -250,7 +254,7 @@ Data  :: struct {
 
 VERB_SHOW    :: u8(1)
 VERB_INSTALL :: u8(2)
-Act_Code :: enum u8 {Done, Gone, Changed, Failed}
+Act_Code :: enum u8 {Done, Gone, Changed, Failed, Unknown}
 
 SCREEN :: appshell.Screen{...} // title "Workflows", id "flows", 1000 ms visible, 30000 ms hidden, no menu
 
@@ -266,7 +270,8 @@ Store :: struct {
 	workflows:  proc(user: rawptr, a: mem.Allocator) -> ([]Found, string),
 	definition: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string),
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
-	install:    proc(user: rawptr, name: string, a: mem.Allocator) -> (json, warning, problem: string),
+	offers:     proc(user: rawptr, a: mem.Allocator) -> (offers: []pkgcli.Offer, problem: string),
+	install:    proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (json, warning, problem: string, unknown: bool),
 }
 
 reader_open  :: proc(store: Store, a: mem.Allocator) -> (^Reader, bool)
@@ -319,14 +324,37 @@ workflow leaves the list, drop the wanted key and the graph.
 2. Read `packages(.Offered)` again and count the rows with this name. Unless there
    is exactly one, of kind `workflow`, with the same version and directory:
    `Changed`, "The registry changed. Look at it again before you install."
-3. `install(name)`. On a problem `Failed` with that text. Otherwise `Done` with
+3. `install(offer)` with the registry, root, directory, kind, name and version
+   of the row. `offers` is not called for a click. On a problem `Failed` with that text. Otherwise `Done` with
    "Installed NAME VERSION.", taking the version from the entry with this name in
    the report. With N more entries: "Installed NAME VERSION and N packages it
-   needs." (1: "1 package"). A warning is added after a space.
+   needs." (1: "1 package"). A warning is added after a space. After a commit
+   nothing is refused for memory: the report is moved, not copied, and a warning
+   that cannot be copied is "store committed; database not synced". A result
+   that does not fit its 800 bytes is not cut: it is "Installed." and the
+   warning. The pane shows the result under the selected name also after its row
+   left the list. `result.warning_at` says where the warning starts in the text,
+   0 without one, and the pane draws it on a line of its own, so that a long
+   sentence cannot push it behind the ellipsis.
+   A command that fails with neither output nor error text is `Unknown`, "It is
+   not known whether the package was installed. Check the installed packages
+   before you try again.": pkgstore_local answers so when it cannot copy its
+   reply, which also happens after the commit. It is never asked again by itself.
 4. In every case mark Installed and Offered stale and publish `result`.
+   `result.relisted` becomes true once both listings were tried again, whether
+   they changed, stayed the same or failed, and that is published even when no
+   row changed. Changed Installed rows are still published before Offered is
+   read.
 
 A small window remains between steps 2 and 3. The text then names the version that
 was really installed.
+
+**Offered identities.** A read of the Offered part calls `offers` right after
+`packages`. A problem fails the part and keeps the old rows. A listed row takes
+the registry and root of the one offer with its name, version, directory and
+kind, compared in full; with none or two it is not typed, and an offered
+workflow that is not typed is `Ambiguous`. A change of registry or root gives the
+row a new offer serial, so an older click is `Changed`.
 
 **Definition to graph** (`graph.odin`): `planhost.open_inputs(bytes, {},
 planhost.definition_caps(), scratch)`, `defer flowplan.release`, then
@@ -376,14 +404,21 @@ a search row gives no names of dependencies.
 * **`packages`**: `pkgcli.run({"list", "--scope", "user", "--output", "json"},
   real, real, a)`, or `search` with `"--limit", "2049"`. Exit 1 with "no local
   registry roots found" is no problem and gives an empty list.
-* **`install`**: `pkgstore_local.run` with `{verb = .Install, target = name, scope
-  = "user", json = true}` and `Env{cwd = "/dev/null/noko-app", home = real,
+* **`offers`**: `pkgcli.find_offers({user_scope = true}, real, real, a)`: the
+  roots of the search, read twice. `.Missing` is an empty list, `.Unreadable`
+  "The package list cannot be read.".
+* **`install`**: `pkgstore_local.install_observed` with the listed offer, `{verb =
+  .Install, target = offer.name, scope = "user", json = true}` and `Env{cwd = "/dev/null/noko-app", home = real,
   db_path = db}`. **The working folder must not exist**: `root_candidate` looks
   for `cwd/NAME` before the registries, so with HOME as `cwd` a folder `~/app`
   would be installed instead of the offer. `/dev/null` is never a folder, so
   nothing can appear there. Other `Env.cwd` uses concern the project scope or
   options that are not set.
-* **Services**: `validate` runs `pkgcli.run({"validate", path, "--output",
+  A root that no longer gives that identity is refused with "package offer
+  changed since it was shown" and nothing changes.
+* **Services**: `snapshot` is `pkgcli.snapshot` with the version check of
+  `validate`, so admission uses one sample; `verified` is `pkgcli.verified_scope`.
+  `validate` runs `pkgcli.run({"validate", path, "--output",
   "json"}, real, real)` and parses `name`, `version`, `digest`, as
   `package_validate_service` does. `verify_scope` runs `pkgcli.run({"list",
   "--scope", scope}, real, real)`, as `package_verify_service` does
@@ -432,7 +467,9 @@ window draws less and never fails.
 | Foot | baseline 831: how to run it |
 
 * Subtitles: "N workflows"; "N installed, M offered. Cmd-R looks for new
-  packages." With `more_packages`: "Showing the first 2048 packages."
+  packages." With `more_packages`: "Showing N packages. The list is incomplete."
+  and, with no row, "The list is incomplete: a registry offers more than one
+  search returns."
 * Facts: "Version 3, 7 steps". Foot: "Run it with: noko run ID", or for an
   inactive one "Switched off. Switch it on with: noko workflow activate ID".
 * Empty lists: "No workflows yet. Add one with: noko workflow register FILE" and
@@ -458,8 +495,14 @@ window draws less and never fails.
   `Other_Version`: "Update it with: noko package update NAME --scope user";
   `Ambiguous`: "More than one entry has this name. Use: noko package install NAME
   --registry ID --scope user"; `Unsupported`: "This package holds no workflow."
+  **Install** is drawn only whole: a window that cuts the button or its title
+  has no target. While an install is unanswered no other row has the button and
+  says "Wait for the current install to finish."
   Under it stands `data.result.text` when its key is this package; `coral` unless
-  `Done`.
+  `Done`, and the warning line always `coral`. The result of the package being
+  installed is not shown while its serial is not newer than the one at the post.
+* The last line of the pane is "Registry: ID, ROOT" of the listed offer, below the
+  result, so that it moves no button.
 
 Target kinds: 1 workflow row, 2 package row, 3 tab, 4 control, 5 map, 6 install.
 A row with key 0 is drawn without a target. The key of 6 is the package key; a
@@ -475,8 +518,10 @@ map is shown, the key the viewport belongs to, `show {ticket, key}`,
   the ticket, so a failing workflow is not asked for in a loop. Fast arrow keys
   therefore leave one request running and then ask for the last selection. A
   click on the selected row clears `show.key` first, which is a retry.
-* **Install**: post on click when none is unanswered. Outcome with that ticket
-  ends it. A refused post says "Too many requests are waiting. Try again."
+* **Install**: post on click when none is unanswered, the Packages tab is chosen
+  and what was built is on screen: the target of an earlier frame posts nothing.
+  Outcome with that ticket ends it. A refused post says "Too many requests are
+  waiting. Try again." and keeps the result shown before.
 * **Data**: a graph with a new key sets the viewport to 100 % and centres the
   entry step. The same key with a new world only limits it again.
 * **Keys**: Up and Down step the list of the tab. Return never installs.
@@ -496,12 +541,19 @@ nothing, replaces nothing, and `noko package remove` undoes it.
 | `Bundle` | the reader; heap allocated because its arena must not move | when replaced, `reader_close` |
 | `Native.real`, `Native.db` | source state | `source_close` |
 | Catalog owner, two descriptors | one store call | before it returns |
+| Catalog that refused to close, and what its failed read was told | `Native` | when the owner closes or becomes terminal |
 | `Data` | the draft arena | by the hub |
 | `pkgcli` and `pkgstore` outcomes | the store call | cloned to scratch, then `outcome_destroy` |
 
 * A failed bundle is destroyed and the old one stays (I7).
 * `catalog.close` can fail and then keeps its descriptors. Report the part as
-  failed.
+  failed. When the read had failed too, both sentences are told, the first cut so
+  that the second stays whole within the 310 bytes of a problem; without memory
+  for that, the one about closing. While the owner is held as busy, a retry of
+  the same read (list, steps or switch, and the same workflow) is told the same
+  two sentences; any other read is told the one about closing. `Native` keeps a
+  copy in fixed buffers, so it survives the reader's scratch reset, and forgets
+  it when the owner closes or cannot be tried again.
 * Quitting during an install: `shutdown` waits 3 seconds, then the process ends.
   The long part, copying and checking, only touches staging folders. The step
   that changes the store is short, but if the process ends inside it the store
@@ -657,7 +709,9 @@ literal JSON and literal definitions
   number of commands with 100 workflows. The middle of the bar of step 1 at 100 %
   has the colour `sky`. No ink of a step name inside the map strip (y 682 to 812)
   apart from x 1168 to 1364 and its text. The Packages tab with 2048 packages
-  draws 18 rows.
+  draws 18 rows. Each capture says how many workflows its model held, 100 or
+  4096, before the two costs are compared, and the Packages capture that its model
+  held all 2048 packages.
 * `real`: a private HOME, the real `noko`, no window.
   1. Without `~/.noko` the driver reports empty lists and creates nothing.
   2. `noko workflow register` adds `daily` (one step) and `wave` (a fan-out).
@@ -665,15 +719,18 @@ literal JSON and literal definitions
      `lib`; build both with `package()` of `tests/package_store/cli.py`.
      `HOME/app` is a decoy package `app` 9.9.9.
   3. The driver, with the real store, hub and supervisor, prints the workflows,
-     shows `wave` and prints its layers, prints the packages, installs `app` and
-     prints result and packages.
+     shows `wave` and prints its layers, prints the packages, installs `app`,
+     waits until both listings were tried again and prints result and packages.
   4. Expected: `daily`, `wave`; layers 0, 1, 2; `app` and `lib` offered; "Installed
      app 1.0.0 and 1 package it needs."; both installed.
   5. A separate `noko package list --scope user` prints `app 1.0.0` and
      `lib 1.0.0`, and `noko package run app --scope user` exits 0, without a
      `noko package sync` before it: the install itself updated `noko.db`. In a
      second HOME
-     `noko package install app --scope user` gives the same lock entries.
+     `noko package install app --scope user` gives the same lock entries. Each of
+     the two holds exactly `app` and `lib` with the version, registry, folder,
+     digest and dependencies of the fixture, kind `workflow`, no plugins and the
+     digest algorithm and format.
   6. The catalog files, including their times, are unchanged by the driver.
   7. With `lib` removed from the registry of a third HOME that already has another
      package: "missing dependency: lib", and store and lockfile are byte for byte
@@ -681,11 +738,17 @@ literal JSON and literal definitions
   8. In a fourth HOME another package is installed and one of its files changed
      afterwards. Installing `app` gives `Done` with "Installed app 1.0.0 and 1
      package it needs. store committed; database not synced: package digest
-     mismatch", and `noko package run app --scope user` refuses. The Installed part
+     mismatch", and `noko package run app --scope user` refuses with exit 1, no
+     output and exactly the `noko package sync` hint. The Installed part
      then reports "package digest mismatch" too. So the check of
      the scope is not a stub that always accepts.
 * `busy`: Python holds `flock` on `catalog.lock`; the driver reports the busy text
   and shows the rows after the lock is gone.
+* The driver reports the graph of `wave` only when the shown graph has the key and
+  the version of the `wave` row. `records` feeds it another workflow's graph with
+  the same layers, a stale version and the asked one.
+* `session`, and the HOME rule that replaces "below its scratch folder": the shared
+  controls of `noko-app-shell.md`, section 10.
 
 **Mutation controls** (`mutants.py`): each fails exactly the named tests, with a
 clean run before and after.
@@ -694,7 +757,7 @@ clean run before and after.
 | --- | --- | --- |
 | `FLOWCANVAS_MUTANT=first_layer` | the first input decides the layer | `longest_path`, `layers_match_scan`, `loops_go_back` |
 | `FLOWCANVAS_MUTANT=frame_free` | the map frame is not moved left | `map_frame_values` |
-| `FLOWS_SCREEN_MUTANT=reread` | stamps are ignored, every part is read again | `first_read_in_parts`, `unchanged_costs_nothing`, `stamp_reads_one_part`, `failure_keeps_rows` |
+| `FLOWS_SCREEN_MUTANT=reread` | stamps are ignored, every part is read again | `first_read_in_parts`, `unchanged_costs_nothing`, `stamp_reads_one_part`, `failure_keeps_rows`, `probe_errors_keep_rows` |
 | `FLOWS_SCREEN_MUTANT=blind_install` | no second search | `install_checks_offer` |
 
 Trace each mutant by hand while writing. If it must fail another test too, correct
@@ -725,18 +788,16 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:15; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:30; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B tests/app_shell/harness.py first-run "$package" "$count" "$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable
   done
   odin build tests/app_workflows/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,flows_screen,flowcanvas -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_workflows/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_workflows/mutants.py "$d/mutants"
+python -B tests/app_workflows/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

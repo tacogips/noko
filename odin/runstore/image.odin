@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Validate the bounded envelope and revision chain of an immutable image.
 // This is deliberately private: record semantics and result blobs must still
@@ -40,7 +40,7 @@ validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint
 canonical_key :: proc "contextless" (key: rs.Key, header: rs.Header, revision: u64, pin: Window_Pin = {}) -> bool {
 	t := key.ticket
 	common := key.identity == header.identity && t.run_id == header.identity.run_id &&
-	          t.serial > 0 && t.serial <= header.limit && t.step < fr.MAX_STEPS &&
+	          t.serial > 0 && t.serial <= header.limit && t.step < fc.MAX_STEPS &&
 	          key.attempt > 0 && key.attempt <= 2*(revision-1)
 	if pin.window {return common && window_key_ok(key, pin)}
 	return common && ((t.wave == 0 && t.item == 0) || (t.wave > 0 && t.wave < t.serial && t.item < rs.item_limit(header)))
@@ -50,7 +50,7 @@ canonical_key :: proc "contextless" (key: rs.Key, header: rs.Header, revision: u
 canonical_terminal :: proc "contextless" (terminal: rs.Terminal, header: rs.Header, revision: u64, pin: Window_Pin = {}) -> bool {
 	if terminal.identity != header.identity || terminal.revision != revision ||
 	   terminal.used > header.limit || terminal.highest_attempt > 2*(revision-1) {return false}
-	if terminal.sink.size > fr.MAX_JOINED_BYTES ||
+	if terminal.sink.size > fc.MAX_JOINED_BYTES ||
 	   (terminal.sink.size == 0 && terminal.sink.hash != ([32]u8{})) {return false}
 	if terminal.cause != .Succeeded && terminal.sink != (rs.Ref{}) {return false}
 	if terminal.cause == .Succeeded && (terminal.sink.size == 0 || terminal.sink.hash == ([32]u8{})) {return false}
@@ -91,7 +91,7 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		r := record.closed[i]
 		key := rs.Key{identity = header.identity, ticket = r.ticket, attempt = r.attempt}
 		if !canonical_key(key, header, revision, pin) || r.revision != revision || r.disposition == .Absent {return false}
-		if r.output.size > fr.MAX_JOINED_BYTES || (r.output.size == 0 && r.output.hash != ([32]u8{})) {return false}
+		if r.output.size > fc.MAX_JOINED_BYTES || (r.output.size == 0 && r.output.hash != ([32]u8{})) {return false}
 		if r.disposition == .Success {
 			if r.output.size == 0 || r.output.hash == ([32]u8{}) {return false}
 		} else if r.output != (rs.Ref{}) {
@@ -138,11 +138,11 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		case .Sink:
 			if r.next != 0 || r.worker != 0 || r.join != 0 || r.n != 0 || r.c != 0 {return false}
 		case .Local:
-			if r.next >= fr.MAX_STEPS || r.worker != 0 || r.join != 0 || r.n != 0 || r.c != 0 {return false}
+			if r.next >= fc.MAX_STEPS || r.worker != 0 || r.join != 0 || r.n != 0 || r.c != 0 {return false}
 		case .Fanout:
 			if pin.window {
 				if !pin.pinned || !window_route_ok(r) {return false}
-			} else if r.next != 0 || r.worker >= fr.MAX_STEPS || r.join >= fr.MAX_STEPS || r.n > rs.item_limit(header) || r.c == 0 || r.c > fr.MAX_CONCURRENCY ||
+			} else if r.next != 0 || r.worker >= fc.MAX_STEPS || r.join >= fc.MAX_STEPS || r.n > rs.item_limit(header) || r.c == 0 || r.c > fc.MAX_CONCURRENCY ||
 			          // A static wave has at least one item and no more workers than
 			          // items. A dynamic wave may be empty.
 			          !header.dynamic_items && (r.n == 0 || r.c > r.n) {return false}

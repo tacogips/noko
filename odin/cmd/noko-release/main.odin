@@ -42,9 +42,10 @@ Flag :: enum u8 {
 Flags :: bit_set[Flag;u8]
 
 Args :: struct {
-	command: Command,
-	values:  [Flag]string, // borrowed from argv
-	pinned:  bool,
+	command:   Command,
+	values:    [Flag]string, // borrowed from argv
+	pinned:    bool,
+	workspace: string, // the private parent of the archive stage, from TMPDIR
 }
 
 flag_name :: proc(f: Flag) -> string {
@@ -183,7 +184,7 @@ publish_reported :: proc(dir, name: string, data: []u8, replace: bool, allocator
 }
 
 @(private)
-run_archive :: proc(args: Args, allocator: mem.Allocator) -> int {
+run_archive :: proc(args: Args, allocator: mem.Allocator, captured := Capture_Hook{}, budget := packaging.MAX_ARCHIVE_BYTES) -> int {
 	c, code := load_catalog(args.values[.Catalog], allocator)
 	if code != EXIT_OK {
 		return code
@@ -207,34 +208,64 @@ run_archive :: proc(args: Args, allocator: mem.Allocator) -> int {
 	}
 
 	members := make([dynamic]packaging.Member, allocator)
+	// What the programs still to be read may hold together. A program over it is
+	// refused before it is allocated.
+	remaining := budget
 	for list in ([2][]string{u.binaries, u.companions}) {
 		for program in list {
 			path, path_err := join_path({args.values[.Bin_Dir], "/", program}, allocator)
 			if path_err != .None {
 				return fail(fault_name(path_err), program)
 			}
-			data, fault := read_bounded(path, packaging.MAX_IMAGE_BYTES, true, allocator)
+			data, fault := read_bounded(path, min(remaining, packaging.MAX_IMAGE_BYTES), true, allocator)
 			if fault != .None {
 				return fail(fault_name(fault), program)
 			}
 			if _, image_err := packaging.inspect_image(data, target); image_err != .None {
 				return refuse(image_err, program)
 			}
+			remaining -= len(data)
 			if _, append_err := append(&members, packaging.Member{name = program, data = data}); append_err != nil {
 				return refuse(.Out_Of_Memory, program)
 			}
 		}
 	}
-	// Every program passed the image check before any of them is started.
+	if captured.call != nil {
+		captured.call(captured.data)
+	}
+
+	// Every program passed the image check before any of them is started. What is
+	// started and what is archived are the captured bytes, so the input directory
+	// is not read again. The stage is private to this user and apart from both.
+	guarded := [2]string{args.values[.Bin_Dir], args.values[.Out_Dir]}
+	stage, stage_fault := stage_open(args.workspace, guarded[:], members[:], allocator, captured)
+	if stage_fault != .None {
+		return fail(fault_name(stage_fault), args.workspace if args.workspace != "" else "TMPDIR")
+	}
+	if captured.staged != nil {
+		captured.staged(captured.data, stage.path)
+	}
+	probe_fault := Fault.None
+	probed := ""
 	for program in u.binaries {
-		path, path_err := join_path({args.values[.Bin_Dir], "/", program}, allocator)
+		launched, path_err := join_path({"./", program}, allocator)
 		if path_err != .None {
-			return fail(fault_name(path_err), program)
+			probe_fault, probed = path_err, program
+			break
 		}
-		fault := run_version(path, u.version_command, expected, args.values[.Out_Dir], allocator)
+		fault := run_version(&stage, launched, u.version_command, expected, allocator, captured)
 		if fault != .None {
-			return fail(fault_name(fault), program)
+			probe_fault, probed = fault, program
+			break
 		}
+	}
+	// The stage is gone before anything is published, and the first failure wins.
+	clean := stage_close(&stage)
+	if probe_fault != .None {
+		return fail(fault_name(probe_fault), probed)
+	}
+	if !clean {
+		return fail(fault_name(.Cleanup), args.workspace)
 	}
 
 	data, archive_err := packaging.write_archive(u, target, members[:], allocator)
@@ -333,6 +364,9 @@ run :: proc(argv: []string, allocator: mem.Allocator) -> int {
 	if !ok {
 		fmt.eprintf("noko-release: error: usage: %s\n%s", subject, USAGE)
 		return EXIT_USAGE
+	}
+	if args.command == .Archive {
+		args.workspace = os.get_env("TMPDIR", allocator)
 	}
 	switch args.command {
 	case .Check: return run_check(args, allocator)

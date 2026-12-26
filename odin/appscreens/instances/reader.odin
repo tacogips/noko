@@ -1,8 +1,10 @@
 #+build darwin
 // The reader behind the screen. It runs on the worker thread only.
 //
-// The list is read when the store image, the folder or the active profile
-// changed, or a change or refresh asks for it. A list becomes the kept one only
+// The list is read when the store image, the folder, its device and inode or the
+// active profile changed, or a change or refresh asks for it. The image is looked at again
+// after the store was read: what moved meanwhile is not mixed into one
+// publication. A list becomes the kept one only
 // together with a publication, so a key of the screen never goes stale because
 // a later step of a read failed.
 package instances_screen
@@ -13,6 +15,7 @@ import "core:slice"
 
 import appmodel "../../appmodel"
 import appservice "../../appservice"
+import appshell "../../appshell"
 import execution "../../instanceexecution"
 import instances "../../instances"
 import screenfence "../fence"
@@ -23,7 +26,25 @@ Want :: struct {
 	set:      bool,
 	scope:    instances.Scope,
 	identity: instances.Text,
+	// Where rows of that stamp have it, -1 not listed. Committed with a read
+	// that completes; before that, only a hint.
+	index:    int,
+	stamp:    u64,
 }
+
+// What a stop key stands for: one active run of one instance in one folder.
+@(private)
+Stop_Of :: struct {
+	root:              instances.Root_Pin,
+	profile:           instances.Text,
+	scope:             instances.Scope,
+	identity:          instances.Text,
+	session, revision: u64,
+}
+
+// A stop key shares a target key with the shell, and a session with its limit.
+@(private)
+MAX_STOP_KEY :: appshell.MAX_TARGET_KEY
 
 Reader :: struct {
 	store:       Store,
@@ -37,11 +58,16 @@ Reader :: struct {
 	folder:      Folder,
 	stamp:       u64, // of rows
 	image:       Stamp,
+	root:        instances.Root_Pin, // of rows, the folder every change is pinned to
 	valid:       bool, // the last read was complete
 	published:   bool,
 	want:        Want,
+	visits:      int, // rows compared to find want, counted in tests
 	detail:      Detail, // of the last publication
 	detail_done: bool,
+	stop_of:     Stop_Of, // of the last publication, zero when it offers no stop
+	stop:        u64, // its key, 0 none
+	stops:       u64, // the last key issued
 	scratch:     virtual.Arena, // for the stop path, reset after each stop
 }
 
@@ -72,7 +98,8 @@ reader_close :: proc(r: ^Reader) {
 @(private)
 error_text :: proc(why: instances.Error) -> string {
 	#partial switch why {
-	case .Unsafe: return "The instances folder must be private (mode 0700)."
+	// Also a folder replaced under the pin, so no cause is named.
+	case .Unsafe: return "The instances folder changed or is not safe to use."
 	case .Corrupt, .Unsupported: return "The instance store cannot be read by this version."
 	case .Busy: return "The instance store is in use by another command."
 	case .Resource: return "Not enough memory."
@@ -158,25 +185,38 @@ key_names :: proc(out: ^Names, names: ^instances.Key_Names) {
 	}
 }
 
-// The details of the wanted instance among rows. Empty when nothing is wanted,
-// the instance is not listed or it is gone.
 @(private)
-read_detail :: proc(r: ^Reader, rows: []Row, profile: ^instances.Text, out: ^Detail, problem: ^appmodel.Problem) -> bool {
-	out^ = {}
-	if !r.want.set {return true}
-	listed := false
-	for &row in rows {
-		if row.scope == r.want.scope && row.identity == r.want.identity {
-			listed = true
-			break
-		}
+is_wanted :: proc(r: ^Reader, row: ^Row) -> bool {
+	when ODIN_TEST {r.visits += 1}
+	return row.scope == r.want.scope && row.identity == r.want.identity
+}
+
+// The place of the wanted instance in rows, -1 when not listed. kept says that
+// rows are those of the current stamp, where the last answer still holds.
+@(private)
+find_wanted :: proc(r: ^Reader, rows: []Row, kept: bool) -> int {
+	if !r.want.set {return -1}
+	if kept && r.want.stamp == r.stamp {return r.want.index}
+	at := r.want.index
+	if at >= 0 && at < len(rows) && is_wanted(r, &rows[at]) {return at}
+	for &row, i in rows {
+		if is_wanted(r, &row) {return i}
 	}
+	return -1
+}
+
+// The details of the wanted instance. Empty when nothing is wanted, the instance
+// is not listed or it is gone.
+@(private)
+read_detail :: proc(r: ^Reader, listed: bool, profile: ^instances.Text, root: instances.Root_Pin, out: ^Detail, problem: ^appmodel.Problem) -> bool {
+	out^ = {}
 	if !listed {return true}
 	want := r.want
 	who := Who{
 		profile  = instances.text_string(profile),
 		scope    = want.scope,
 		identity = instances.text_string(&want.identity),
+		root     = root,
 	}
 	result := r.store.show(r.store.user, r.home, who, r.allocator)
 	defer release(&result)
@@ -206,6 +246,15 @@ read_detail :: proc(r: ^Reader, rows: []Row, profile: ^instances.Text, out: ^Det
 	return true
 }
 
+// The stop this publication offers: the newest run of the detail, while active.
+@(private)
+stop_offered :: proc(root: instances.Root_Pin, profile: instances.Text, detail: ^Detail) -> Stop_Of {
+	if !detail.present || detail.run_count == 0 {return {}}
+	run := detail.runs[0]
+	if !execution.active(run.phase) || run.session > appshell.MAX_TARGET_KEY {return {}}
+	return {root, profile, detail.scope, detail.identity, run.session, run.revision}
+}
+
 reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
 	r.store.profile(r.store.user, r.home, r.observed)
 	profile := r.profile
@@ -229,13 +278,13 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		profile = text
 	}
 	// Before any read, so that a change during it is seen next time.
-	place, image := r.store.place(r.store.user, r.home, problem)
+	place, image, root := r.store.place(r.store.user, r.home, problem)
 	if place == .Refused {
 		r.valid = false
 		return .Failed
 	}
 	folder := Folder.Absent if place == .Absent else Folder.Ready
-	stale := !r.valid || full || !r.has_profile || profile != r.profile || folder != r.folder || image != r.image
+	stale := !r.valid || full || !r.has_profile || profile != r.profile || folder != r.folder || image != r.image || root != r.root
 	when MUTANT == "read_always" {
 		stale = true
 	}
@@ -247,7 +296,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		clear(&r.next)
 		if folder == .Ready {
 			for scope in ([2]instances.Scope{.User, .Project}) {
-				result := r.store.list(r.store.user, r.home, instances.text_string(&profile), scope, r.allocator)
+				result := r.store.list(r.store.user, r.home, instances.text_string(&profile), scope, root, r.allocator)
 				added := append_rows(r, &result, problem)
 				release(&result)
 				if !added {return .Failed}
@@ -256,12 +305,25 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		}
 	}
 	rows := r.next[:] if stale else r.rows[:]
-	changed := stale && (!r.published || profile != r.profile || !slice.equal(rows, r.rows[:]))
+	// Equal rows of another folder are other rows: their keys must not carry over.
+	changed := stale && (!r.published || profile != r.profile || root != r.root || !slice.equal(rows, r.rows[:]))
+	wanted := find_wanted(r, rows, !changed)
 	detail: Detail
-	if !read_detail(r, rows, &profile, &detail, problem) {return .Failed}
+	if !read_detail(r, wanted >= 0, &profile, root, &detail, problem) {return .Failed}
+	// Rows and detail are of one image of one folder: nothing is kept when either
+	// moved while the store was read. r.valid stays false, so the next poll reads again.
+	if stale || wanted >= 0 {
+		after, moved, moved_root := r.store.place(r.store.user, r.home, problem)
+		if after == .Refused {return .Failed}
+		if after != place || moved != image || moved_root != root {
+			appmodel.problem_set(problem, "The instances changed while they were read.")
+			return .Failed
+		}
+	}
 
 	if r.published && !changed && folder == r.folder && detail == r.detail {
 		r.image = image
+		r.want.index, r.want.stamp = wanted, r.stamp
 		r.valid, r.detail_done = true, true
 		return .Unchanged
 	}
@@ -280,11 +342,21 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		r.stamp += 1
 		r.rows, r.next = r.next, r.rows
 		r.profile = profile
+		r.root = root
 		r.has_profile = true
 	}
+	offered := stop_offered(root, profile, &detail)
+	if offered != r.stop_of {
+		r.stop_of, r.stop = offered, 0
+		if offered != (Stop_Of{}) && r.stops < MAX_STOP_KEY {
+			r.stops += 1
+			r.stop = r.stops
+		}
+	}
 	r.folder, r.image, r.detail = folder, image, detail
+	r.want.index, r.want.stamp = wanted, r.stamp
 	r.published, r.valid, r.detail_done = true, true, true
-	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail}
+	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail, stop = r.stop}
 	return .Published
 }
 
@@ -300,7 +372,9 @@ remove_instance :: proc(r: ^Reader, key: u64) -> Code {
 		profile  = instances.text_string(&profile),
 		scope    = row.scope,
 		identity = instances.text_string(&row.identity),
+		root     = r.root,
 	}
+	if who.root.inode == 0 {return .Stale}
 	// An instance with an active run is not removed. An error says nothing
 	// about runs, so nothing is removed then either.
 	history: Detail
@@ -324,24 +398,23 @@ remove_instance :: proc(r: ^Reader, key: u64) -> Code {
 	return .Failed
 }
 
+// key: Data.stop of the publication the person answered.
 @(private)
-stop_run :: proc(r: ^Reader, session: u64) -> Code {
-	if !r.detail.present {return .Stale}
-	for run in r.detail.runs[:r.detail.run_count] {
-		if run.session != session {continue}
-		if !execution.active(run.phase) {return .Stale}
-		identity, profile := r.detail.identity, r.profile
-		who := Who{
-			profile  = instances.text_string(&profile),
-			scope    = r.detail.scope,
-			identity = instances.text_string(&identity),
-		}
-		code := r.store.stop(r.store.user, r.home, who, run, virtual.arena_allocator(&r.scratch))
-		free_all(virtual.arena_allocator(&r.scratch))
-		r.valid = false
-		return code
+stop_run :: proc(r: ^Reader, key: u64) -> Code {
+	if key == 0 || key != r.stop || !r.detail.present || r.detail.run_count == 0 {return .Stale}
+	run := r.detail.runs[0]
+	if !execution.active(run.phase) {return .Stale}
+	of := r.stop_of
+	who := Who{
+		profile  = instances.text_string(&of.profile),
+		scope    = of.scope,
+		identity = instances.text_string(&of.identity),
+		root     = of.root,
 	}
-	return .Stale
+	code := r.store.stop(r.store.user, r.home, who, run, virtual.arena_allocator(&r.scratch))
+	free_all(virtual.arena_allocator(&r.scratch))
+	r.valid = false
+	return code
 }
 
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
@@ -350,7 +423,7 @@ reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 		index, ok := screenfence.key_open(action.key, r.stamp, len(r.rows))
 		if !ok {return u8(Code.Stale)}
 		row := &r.rows[index]
-		r.want = {set = true, scope = row.scope, identity = row.identity}
+		r.want = {set = true, scope = row.scope, identity = row.identity, index = index, stamp = r.stamp}
 		r.detail_done = false
 		return u8(Code.Done)
 	case VERB_REMOVE:

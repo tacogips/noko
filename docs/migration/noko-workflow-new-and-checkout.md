@@ -68,3 +68,9 @@ Resolve the build root with `python3 -B scripts/odin_paths.py` before changing H
 The verification node owns `git diff --check HEAD` and `mise run --jobs 1 verify:workflow-copy`. Record final exit status and complete log path for each. The coordinator owns integrated `mise run test`. Keep unsupported durable states open in the handoff. The implementation step ran no checks.
 
 Failed rename and failed sync calls are not injected directly. The consumer injects failures at the publisher boundaries around them.
+
+Selection, catalog owner and catalog folders are released before success is
+reported. When a release fails after publication, the destination stays, stderr
+says that the catalog cleanup failed, stdout is empty and the status is 1.
+Nothing is retried. An owner that SQLite cannot close keeps its folders until
+the process ends.

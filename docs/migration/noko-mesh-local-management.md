@@ -77,7 +77,8 @@ root supplied by the caller. Append only `mesh/mesh.sqlite`. No implicit
 home or cwd lookup. Superseded for an unset variable only by
 `noko-default-root.md`: the CLI then uses `HOME/.noko/nokoapp`, and only
 `init` creates it. Reject an empty or relative value, traversal, links, wrong owner,
-public access, nonregular or multiply linked files and unsafe sidecars.
+public access, nonregular or multiply linked files and unsafe sidecars, including
+a sidecar whose inspection fails for another reason than its absence.
 Walk without following links. Pin directory identity through open and
 check the opened file. Refuse unsupported platforms or unsafe replacement.
 Create private directories at 0700 and files at 0600. Never repair permissions.
@@ -114,6 +115,10 @@ uncertain commit errors explicitly and reopen to establish durable state.
   `--reset`. That flag alone confirms deletion even for unchanged identity.
   Clear exactly addresses, bindings, peers, cache, policy, outbox and dead
   letters. Never delete the database.
+* A reset is refused beside a running server of the same directory and while a
+  task is active. `serve` holds a shared lock on the directory and a reset takes
+  it exclusively. A reset retires the task and run history into numbered
+  `sub_tasks_reset_N` and `sub_runs_reset_N` tables.
 * Add requires initialization, a different environment and opposite role.
   Main needs a sub address. Reject conflicting identities for one environment,
   reused peer IDs and conflicting bindings. Repeat enrollment preserves

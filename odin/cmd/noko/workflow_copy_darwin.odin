@@ -23,17 +23,38 @@ Copy_Source :: struct {
 	id, result: string,
 	authority:  [16]u8,
 	allocator:  mem.Allocator,
+	host:       ^Copy_Host, // lifetime: the local of workflow_copy_run, outlives publish
+}
+
+// All of text to one standard stream, or false.
+@(private = "file")
+copy_write :: proc(host: Copy_Host, stream: pdfcli.Stream, text: string) -> bool {
+	if host.say != nil {return host.say(host.data, stream, text)}
+	return pdfcli.write_all(stream, text)
 }
 
 @(private = "file")
-copy_say :: proc(message: string) {
-	_ = pdfcli.write_all(.Err, message)
-	_ = pdfcli.write_all(.Err, "\n")
+copy_say :: proc(host: Copy_Host, message: string) {
+	_ = copy_write(host, .Err, message)
+	_ = copy_write(host, .Err, "\n")
+}
+
+@(private = "file")
+copy_catalog_failure :: proc(host: Copy_Host, err: catalog.Error) -> int {
+	buf: [128]u8
+	_ = copy_write(host, .Err, catalog_error_line(buf[:], err))
+	return catalog_exit_status(err)
 }
 
 @(private = "file")
 copy_evidence :: proc(d: ^catalog.Detail, id: string) -> wc.Evidence {
 	return {authority = d.authority, id = id, sequence = d.sequence, commit = d.commit, revision = d.revision, instance = d.instance}
+}
+
+@(private = "file")
+copy_observe :: proc(data: rawptr, point: publisher.Point) -> bool {
+	s := (^Copy_Source)(data)
+	return s.host.observe(s.host.data, point)
 }
 
 // The current head. A failed read gives zero evidence, which matches nothing.
@@ -85,6 +106,20 @@ copy_owned :: proc(data: rawptr, tree: []wc.Entry) -> bool {
 	}
 }
 
+// The operations of one copy that a test may replace. A nil procedure is the real
+// one. A replaced release may report an error after it has released.
+@(private)
+Copy_Host :: struct {
+	data:    rawptr, // lifetime: owned by the caller of workflow_copy_run, outlives it
+	root:    proc(data: rawptr) -> (catalog.Verified_Root, bool),
+	finish:  proc(data: rawptr, selection: ^catalog.Selection) -> catalog.Error,
+	close:   proc(data: rawptr, owner: ^catalog.Owner) -> catalog.Close_State,
+	release: proc(fd: i32, data: rawptr) -> bool,
+	observe: proc(data: rawptr, point: publisher.Point) -> bool,
+	// Every byte the command prints goes here.
+	say:     proc(data: rawptr, stream: pdfcli.Stream, text: string) -> bool,
+}
+
 // How the work under the catalog owner ended. None is not a result and fails.
 @(private)
 Copy_End :: enum u8 {
@@ -105,16 +140,8 @@ Copy_Outcome :: struct {
 	message: string,
 	failed:  catalog.Error,
 	report:  publisher.Report,
-	// Cleanup that was attempted and did not succeed.
-	unfinished, unclosed, unreleased: bool,
-}
-
-// How closing the catalog owner ended. Only Retained still needs its folders.
-@(private)
-Copy_Close :: enum u8 {
-	Retained, // the owner is still open and keeps its descriptors
-	Cleanup_Failed, // the owner was consumed, a release failed
-	Closed,
+	// A release that was attempted, once, and reported an error.
+	unclean: bool,
 }
 
 // The steps of one copy, replaceable in package tests. The steps up to
@@ -131,8 +158,8 @@ Copy_Steps :: struct {
 	work:       proc(ctx: rawptr) -> Copy_Outcome,
 	finish:     proc(ctx: rawptr) -> bool,
 	release:    proc(ctx: rawptr),
-	close:      proc(ctx: rawptr) -> Copy_Close,
-	// False when a folder could not be released.
+	close:      proc(ctx: rawptr) -> catalog.Close_State,
+	// Every folder is released once, whatever is reported.
 	close_root: proc(ctx: rawptr) -> bool,
 	write:      proc(ctx: rawptr, stream: pdfcli.Stream, data: string) -> bool,
 	// Writes a catalog error and returns its exit status.
@@ -144,7 +171,7 @@ Copy_Steps :: struct {
 copy_selected :: proc(steps: Copy_Steps) -> Copy_Outcome {
 	if err := steps.select(steps.ctx); err != .None {return {end = .Catalog_Error, failed = err}}
 	outcome := steps.work(steps.ctx)
-	outcome.unfinished = !steps.finish(steps.ctx)
+	outcome.unclean = !steps.finish(steps.ctx)
 	return outcome
 }
 
@@ -159,10 +186,9 @@ copy_detailed :: proc(steps: Copy_Steps) -> Copy_Outcome {
 	return outcome
 }
 
-// The owner holds the writer lock of the catalog from open to close. A close
-// that retains it keeps its folders in this process too: it is reported and not
-// retried, and process exit drops them. Otherwise, also after a failed open,
-// the folders are released once.
+// The owner holds the writer lock of the catalog from open to close. A retained
+// owner keeps its database and both folders fenced until the process ends, so
+// the folders stay open too. Nothing is retried.
 @(private = "file")
 copy_held :: proc(steps: Copy_Steps) -> Copy_Outcome {
 	outcome: Copy_Outcome
@@ -170,25 +196,26 @@ copy_held :: proc(steps: Copy_Steps) -> Copy_Outcome {
 		outcome = {end = .Catalog_Error, failed = err}
 	} else {
 		outcome = copy_detailed(steps)
-		closed := steps.close(steps.ctx)
-		outcome.unclosed = closed != .Closed
-		if closed == .Retained {return outcome}
+		state := steps.close(steps.ctx)
+		if state != .Closed {outcome.unclean = true}
+		if state == .Retained {return outcome}
 	}
-	outcome.unreleased = !steps.close_root(steps.ctx)
+	if !steps.close_root(steps.ctx) {outcome.unclean = true}
 	return outcome
 }
 
 // A stalled stream may take long to fail, so neither stream is written before
-// copy_held has closed the owner. A failed cleanup is told after the result,
-// which is never rolled back or hidden, and the command does not succeed.
+// copy_held has released the catalog. A published destination stays when a
+// release failed: it is reported as such, without a retry and without the
+// success line. Any other result keeps its own diagnosis and gains one for the
+// cleanup.
 @(private)
 copy_complete :: proc(steps: Copy_Steps, source, destination: string) -> int {
 	outcome := copy_held(steps)
 	status := copy_report(steps, &outcome, source, destination)
-	if outcome.unfinished {copy_tell(steps, "catalog selection did not close cleanly")}
-	if outcome.unclosed {copy_tell(steps, "catalog did not close cleanly")}
-	if outcome.unreleased {copy_tell(steps, "catalog folders did not close cleanly")}
-	if status == 0 && (outcome.unfinished || outcome.unclosed || outcome.unreleased) {status = 1}
+	if outcome.unclean && !(outcome.end == .Reported && outcome.report.status == .Published) {
+		copy_tell(steps, "catalog cleanup failed")
+	}
 	return status
 }
 
@@ -217,6 +244,10 @@ copy_report :: proc(steps: Copy_Steps, outcome: ^Copy_Outcome, source, destinati
 	report := &outcome.report
 	switch report.status {
 	case .Published:
+		if outcome.unclean {
+			copy_tell(steps, fmt.tprintf("published %s but catalog cleanup failed", destination))
+			return 1
+		}
 		if steps.write(steps.ctx, .Out, destination) && steps.write(steps.ctx, .Out, "\n") {return 0}
 		copy_tell(steps, fmt.tprintf("published %s but reporting failed", destination))
 	case .Exists:
@@ -246,10 +277,11 @@ copy_report :: proc(steps: Copy_Steps, outcome: ^Copy_Outcome, source, destinati
 }
 
 // What the steps acquire and read, borrowed from the frame of
-// workflow_copy_main. owner, detail and selection are filled and released by
+// workflow_copy_run. owner, detail and selection are filled and released by
 // the steps.
 @(private = "file")
 Copy_Run :: struct {
+	host:                   ^Copy_Host,
 	root:                   ^catalog.Verified_Root,
 	owner:                  catalog.Owner,
 	caller:                 catalog.Caller,
@@ -322,7 +354,7 @@ copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
 
 	// lifetime: source_state and everything request borrows outlive the
 	// synchronous publish call, which runs before the selection is finished.
-	source_state := Copy_Source{owner = &run.owner, caller = run.caller, id = run.source, result = run.result_id, authority = run.detail.authority, allocator = context.allocator}
+	source_state := Copy_Source{owner = &run.owner, caller = run.caller, id = run.source, result = run.result_id, authority = run.detail.authority, allocator = context.allocator, host = run.host}
 	tree := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = bytes}}
 	forbidden := [2]publisher.Identity{{run.root.device, run.root.inode}, {run.root.config_device, run.root.config_inode}}
 	request := publisher.Request {
@@ -333,12 +365,15 @@ copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
 		forbidden = forbidden[:],
 		host = {data = &source_state, head = copy_head, owned = copy_owned},
 	}
+	if run.host.observe != nil {request.host.observe = copy_observe}
 	return {end = .Reported, report = publisher.publish(&request, context.allocator)}
 }
 
 @(private = "file")
 copy_finish :: proc(ctx: rawptr) -> bool {
-	return catalog.finish(&(^Copy_Run)(ctx).selection) == .None
+	run := (^Copy_Run)(ctx)
+	if run.host.finish != nil {return run.host.finish(run.host.data, &run.selection) == .None}
+	return catalog.finish(&run.selection) == .None
 }
 
 @(private = "file")
@@ -346,41 +381,29 @@ copy_release :: proc(ctx: rawptr) {
 	catalog.release_detail(&(^Copy_Run)(ctx).detail)
 }
 
-// catalog.close returns an error only while it still holds every descriptor.
 @(private = "file")
-copy_close :: proc(ctx: rawptr) -> Copy_Close {
-	return .Closed if catalog.close(&(^Copy_Run)(ctx).owner) == .None else .Retained
-}
-
-// Releases each distinct folder descriptor of root once, also when the first
-// release fails. false when one did. Nothing is retried.
-@(private)
-copy_release_folders :: proc(root: catalog.Verified_Root, ctx: rawptr, release: proc(ctx: rawptr, fd: i32) -> bool) -> bool {
-	released := release(ctx, root.store_fd)
-	if root.config_fd != root.store_fd && !release(ctx, root.config_fd) {
-		released = false
-	}
-	return released
-}
-
-@(private = "file")
-copy_release_folder :: proc(ctx: rawptr, fd: i32) -> bool {
-	return posix.close(posix.FD(fd)) == .OK
+copy_close :: proc(ctx: rawptr) -> catalog.Close_State {
+	run := (^Copy_Run)(ctx)
+	if run.host.close != nil {return run.host.close(run.host.data, &run.owner)}
+	state, _ := catalog.close_checked(&run.owner)
+	return state
 }
 
 @(private = "file")
 copy_close_root :: proc(ctx: rawptr) -> bool {
-	return copy_release_folders((^Copy_Run)(ctx).root^, nil, copy_release_folder)
+	run := (^Copy_Run)(ctx)
+	release := run.host.release if run.host.release != nil else catalog_release_folder
+	return catalog_close_root_with(run.root^, release, run.host.data)
 }
 
 @(private = "file")
-copy_write :: proc(ctx: rawptr, stream: pdfcli.Stream, data: string) -> bool {
-	return pdfcli.write_all(stream, data)
+copy_print :: proc(ctx: rawptr, stream: pdfcli.Stream, data: string) -> bool {
+	return copy_write((^Copy_Run)(ctx).host^, stream, data)
 }
 
 @(private = "file")
 copy_exit :: proc(ctx: rawptr, err: catalog.Error) -> int {
-	return catalog_exit(err)
+	return copy_catalog_failure((^Copy_Run)(ctx).host^, err)
 }
 
 // The resolved absolute destination. The result borrows the temporary allocator.
@@ -397,36 +420,43 @@ copy_destination :: proc(value: string) -> (string, bool) {
 }
 
 workflow_copy_main :: proc(word: string, args: []string) -> int {
+	// Process wide, so it stays out of workflow_copy_run.
 	fr.native_ignore_sigpipe()
+	return workflow_copy_run(word, args, {})
+}
+
+// One whole command. Everything it acquires is released before it reports.
+@(private)
+workflow_copy_run :: proc(word: string, args: []string, host: Copy_Host) -> int {
 	scratch: [512]u8
 	parsed, message := workflow_copy_parse(args, scratch[:])
 	if message != "" {
-		copy_say(message)
+		copy_say(host, message)
 		return 2
 	}
 	name := parsed.name
 	if name == "" || name == "." || name == ".." || strings.index_byte(name, '/') >= 0 {
-		copy_say("invalid workflow name")
+		copy_say(host, "invalid workflow name")
 		return 1
 	}
 	source := name
 	if parsed.has_source {source = parsed.source}
 	if !catalog.valid_id(source) {
-		copy_say(fmt.tprintf("unknown workflow '%s'", source))
+		copy_say(host, fmt.tprintf("unknown workflow '%s'", source))
 		return 1
 	}
 	verb := wc.Verb.Checkout
 	if word == "create" {verb = .Create}
 	result_id := wc.output_id(verb, source, name)
 	if result_id != source && !catalog.valid_id(result_id) {
-		copy_say("invalid workflow name")
+		copy_say(host, "invalid workflow name")
 		return 1
 	}
 	requested := name
 	if parsed.has_destination {requested = parsed.destination}
 	destination, resolved := copy_destination(requested)
 	if !resolved || requested == "" || !wc.valid_destination(destination) {
-		copy_say("invalid destination")
+		copy_say(host, "invalid destination")
 		return 1
 	}
 	bound := false
@@ -439,28 +469,37 @@ workflow_copy_main :: proc(word: string, args: []string) -> int {
 	}
 	switch wc.admit_scope(parsed.scope, bound) {
 	case .Unsupported_User:
-		copy_say("unsupported scope 'user': the catalog has no durable user visibility")
+		copy_say(host, "unsupported scope 'user': the catalog has no durable user visibility")
 		return 1
 	case .Unbound_Project:
-		copy_say("scope 'project' requires a catalog project binding")
+		copy_say(host, "scope 'project' requires a catalog project binding")
 		return 1
 	case .Ok:
 	}
 
-	root, valid_root := catalog_read_root()
+	// The seams of the steps point at this copy.
+	host := host
+	root: catalog.Verified_Root
+	valid_root: bool
+	if host.root != nil {
+		root, valid_root = host.root(host.data)
+	} else {
+		root, valid_root = catalog_read_root()
+	}
 	if !valid_root {
-		copy_say("catalog configuration is unavailable")
+		copy_say(host, "catalog configuration is unavailable")
 		return 1
 	}
 	// lifetime: everything run borrows lives in this frame, and copy_complete
-	// is synchronous. copy_complete releases root unless the owner is retained.
+	// is synchronous. copy_complete releases root, or leaves it with a retained
+	// owner until the process ends.
 	run := Copy_Run{
-		root = &root, caller = {principal = "local", read = true, source = true},
+		host = &host, root = &root, caller = {principal = "local", read = true, source = true},
 		source = source, result_id = result_id, destination = destination, overwrite = parsed.overwrite,
 	}
 	return copy_complete({
 		ctx = &run, open = copy_open, detail = copy_read, evidence = copy_checked, select = copy_select,
 		work = copy_fenced, finish = copy_finish, release = copy_release, close = copy_close,
-		close_root = copy_close_root, write = copy_write, exit = copy_exit,
+		close_root = copy_close_root, write = copy_print, exit = copy_exit,
 	}, source, destination)
 }

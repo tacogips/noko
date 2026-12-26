@@ -42,6 +42,8 @@ All 8 verbs accept both `noko package <verb>` and `noko workflow package <verb>`
 
 Project scope uses `storeRoot = cwd/.noko/packages` and `lockRoot = cwd`. User scope uses `storeRoot = HOME/.noko/packages` and `lockRoot = HOME/.noko`. Never walk ancestor directories to guess a store root. Resolve `--working-dir` against canonical `cwd` when supplied. Resolve typed paths without following symlinks on the final suffix, matching `pkgcli` rules.
 
+The reply of a command carries what became of the store apart from its text: committed, database not synced and recovery required. Recovery required is set by an unconfirmed journal or lockfile publication, an unresolved move, a failed rollback or cleanup and a checkout whose previous destination is not confirmed back. A durable journal keeps it set until a verified cleanup. If the diagnosis cannot be copied to the caller, a fixed text is printed instead. Recovery required comes first, exits 1 and claims no commit.
+
 The filesystem key for any package name is upper-case percent encoding via `pkgview.installed_key`. Lockfile precedence selects `noko-lock.json` before `riela-lock.json` at `lockRoot`. Never fall through a malformed winner.
 
 ### `install`
@@ -78,6 +80,7 @@ noko package update NAME [--scope project|user] [--dry-run] [--local-path DIR] [
 * Require one package name already present in the scope lockfile. Refuse absent packages with `package <name> is not installed`.
 * Re-acquire the package from its locked local source (`Source`, `Archive` or local `Registry`). Refuse `GitHub` or remote sources offline as unsupported.
 * Verify manifest, digest and installed dependencies in the same scope.
+* Refuse, also in a preview, a replacement that closes a cycle through installed packages. A leaf replacement does no cycle work.
 * With `--dry-run`, compute the upsert plan and print planned changes without modifying the store, lockfile, receipts or SQLite.
 * Without `--dry-run`, atomically replace the installed tree, admission receipt and lockfile entry under exclusive `.packages.lock` and reconcile Hako SQLite.
 

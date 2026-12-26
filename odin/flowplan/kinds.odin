@@ -20,6 +20,10 @@ kind_rules :: proc "contextless" (k: Node_Kind) -> Kind_Rules {
 	case .Sleep:          return {join = true, gated = true, bound = 2}
 	case .Data:           return {input = true, join = true, gated = true, bound = 65536}
 	case .Container:      return {input = true, join = true, gated = true, bound = 4096}
+	case .Records:        return {input = true, join = true, gated = true, bound = 65536}
+	case .Git:            return {input = true, join = true, gated = true, bound = 65536}
+	case .Plugin:         return {input = true, join = true, gated = true, bound = 65536}
+	case .Workflow:       return {input = true, join = true, gated = true, bound = 65536}
 	}
 	return {}
 }
@@ -39,6 +43,10 @@ KIND_NAMES := [?]string{
 	"sleep",
 	"data",
 	"container",
+	"records",
+	"git",
+	"plugin",
+	"workflow",
 }
 
 @(private)
@@ -48,6 +56,10 @@ schema_kind_member :: proc(s: ^Schema, name: string, value: u32) -> bool {
 	case "sleep": return schema_sleep(s, value)
 	case "data": return schema_data(s, value)
 	case "container": return schema_container(s, value)
+	case "records": return schema_records(s, value)
+	case "git": return schema_git(s, value)
+	case "plugin": return schema_plugin(s, value)
+	case "workflow": return schema_workflow(s, value)
 	}
 	return false
 }
@@ -59,6 +71,10 @@ lower_kind :: proc(p: ^Preparation, b: ^Backing, node: int, obj: u32) -> Diagnos
 	case .Sleep: lower_sleep(p, b, node, obj)
 	case .Data: return lower_data(p, b, node, obj)
 	case .Container: return lower_container(p, b, node, obj)
+	case .Records: return lower_records(p, b, node, obj)
+	case .Git: return lower_git(p, b, node, obj)
+	case .Plugin: lower_plugin(p, b, node, obj)
+	case .Workflow: lower_workflow(p, b, node, obj)
 	}
 	return {}
 }

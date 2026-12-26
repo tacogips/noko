@@ -44,7 +44,10 @@ worker_run :: proc() -> int {
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
 
-	c: Ctx
+	c := Ctx {
+		out_fd = OUT_FD,
+		err_fd = ERR_FD,
+	}
 	c.dir = objectfs.Trusted_Dir {
 		fd = DIR_FD,
 	}
@@ -114,8 +117,13 @@ worker_run :: proc() -> int {
 		return fail(&c, .Cancelled)
 	}
 	attempt: storage.Attempt
-	if d := storage.start(&attempt, c.grant, c.frame.req); d != .Allow {
-		return fail(&c, storage.status_for(d))
+	return start_effect(&c, &attempt)
+}
+
+// The single start decision of the storage rules, then the effect it admitted.
+start_effect :: proc(c: ^Ctx, attempt: ^storage.Attempt) -> int {
+	if d := storage.start(attempt, c.grant, c.frame.req); d != .Allow {
+		return fail(c, storage.status_for(d))
 	}
-	return run_effect(&c)
+	return run_effect(c)
 }

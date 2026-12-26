@@ -3,10 +3,24 @@ package runstore
 import rs "../runstate"
 import "core:sys/posix"
 
+// Closes one descriptor of a read and says whether that succeeded. A test
+// replaces it to fail a close.
+@(private)
+Release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool
+
+@(private)
+native_release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool {return posix.close(posix.FD(fd)) == .OK}
+
 // Read a selected journal without taking the writer lock or issuing a sync.
 // The borrowed root remains the caller's responsibility. final_check runs while
 // all store descriptors are pinned, immediately before the journal name check.
+// A read whose descriptors do not close is an I/O failure and publishes nothing.
 committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil, durable := false) -> (header: rs.Header, summary: Summary, status: Status) {
+ return committed_releasing(root, id, final_check, ctx, observe, observe_ctx, durable, native_release, nil)
+}
+
+@(private)
+committed_releasing :: proc(root: i32, id: u64, final_check: Cancel_Check, ctx: rawptr, observe: Observer, observe_ctx: rawptr, durable: bool, release: Release, release_ctx: rawptr) -> (header: rs.Header, summary: Summary, status: Status) {
  status.phase = .Read
  name, valid := run_name(id)
  if root < 0 || !valid {status.reason = .Invalid; return}
@@ -37,22 +51,39 @@ committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawp
  if !private_metadata(before_name, .Directory, meta.device, uid, true) {status.reason = .Policy; return}
  dir := sys_openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if dir < 0 {status.reason = checked_open_error(io_errno()^, true); return}
- defer posix.close(dir)
- opened, opened_ok := fd_metadata(i32(dir))
+ image: i32 = -1
+ h, s, read := committed_selected(root, id, i32(dir), path, meta, before_name, uid, &image, final_check, ctx, observe, observe_ctx, durable)
+ // The image and then the directory, each once, before anything is published.
+ released := image < 0 || release(image, release_ctx)
+ if !release(i32(dir), release_ctx) {released = false}
+ status = read
+ if status.reason == .None && !released {status.reason = .IO}
+ if status.reason != .None {return}
+ header, summary = h, s
+ status.revision = s.revision
+ return
+}
+
+// The read below the opened run directory. It opens the image into image^,
+// which the caller closes, and closes neither descriptor itself.
+@(private)
+committed_selected :: proc(root: i32, id: u64, dir: i32, path: cstring, meta, before_name: Metadata, uid: u32, image: ^i32, final_check: Cancel_Check, ctx: rawptr, observe: Observer, observe_ctx: rawptr, durable: bool) -> (header: rs.Header, summary: Summary, status: Status) {
+ status.phase = .Read
+ opened, opened_ok := fd_metadata(dir)
  if !opened_ok {status.reason = .IO; return}
  if !same_inode(before_name, opened) {status.reason = .Ownership_Lost; return}
- reason := named_binding_reason(root, i32(dir), path, .Directory, meta.device, uid)
+ reason := named_binding_reason(root, dir, path, .Directory, meta.device, uid)
  if reason != .None {status.reason = reason; return}
- fd, image_reason := open_selected_image(i32(dir), meta.device, uid)
+ fd, image_reason := open_selected_image(dir, meta.device, uid)
  if image_reason != .None {status.reason = image_reason; return}
- defer posix.close(posix.FD(fd))
+ image^ = fd
  before, found := fd_metadata(fd)
  if !found {status.reason = .IO; return}
  if durable {
   // Anchoring callers publish durable state that names this revision, so
   // the selected image and its directory entry must be durable first.
   status.phase = .Sync
-  if r := sync_selected(fd, i32(dir)); r != .None {status.reason = r; return}
+  if r := sync_selected(fd, dir); r != .None {status.reason = r; return}
  }
  status.phase = .Validate
  h, s, read_reason := validate_stream_prefixes_checked(fd, before.size, 0, {}, 0, nil, 0, nil, native_transfer, nil, nil, observe, observe_ctx)
@@ -60,14 +91,13 @@ committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawp
  if h.identity.run_id != id {status.reason = .Identity_Mismatch; return}
  after, still_found := fd_metadata(fd)
  root_after, root_found := fd_metadata(root)
- if !still_found || !same_inode(before, after) || before.size != after.size || !root_found || !same_inode(meta, root_after) || !private_metadata(root_after, .Directory, meta.device, uid, fd_acl_private(root)) || !private_named_binding(root, i32(dir), path, .Directory, meta.device, uid) {status.reason = .Ownership_Lost; return}
+ if !still_found || !same_inode(before, after) || before.size != after.size || !root_found || !same_inode(meta, root_after) || !private_metadata(root_after, .Directory, meta.device, uid, fd_acl_private(root)) || !private_named_binding(root, dir, path, .Directory, meta.device, uid) {status.reason = .Ownership_Lost; return}
  if final_check != nil && !final_check(ctx) {status.reason = .Ownership_Lost; return}
  root_final, root_final_found := fd_metadata(root)
  if !root_final_found || !same_inode(meta, root_final) || !private_metadata(root_final, .Directory, meta.device, uid, fd_acl_private(root)) {status.reason = .Ownership_Lost; return}
  final_meta, final_found := fd_metadata(fd)
- if !final_found || !same_inode(before, final_meta) || final_meta.size != before.size || !private_named_binding(root, i32(dir), path, .Directory, meta.device, uid) {status.reason = .Ownership_Lost; return}
- if !private_named_binding_size(i32(dir), fd, "journal", .Image, meta.device, uid, before.size) {status.reason = .Ownership_Lost; return}
+ if !final_found || !same_inode(before, final_meta) || final_meta.size != before.size || !private_named_binding(root, dir, path, .Directory, meta.device, uid) {status.reason = .Ownership_Lost; return}
+ if !private_named_binding_size(dir, fd, "journal", .Image, meta.device, uid, before.size) {status.reason = .Ownership_Lost; return}
  header, summary = h, s
- status.revision = s.revision
  return
 }

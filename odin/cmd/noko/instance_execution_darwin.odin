@@ -181,7 +181,8 @@ Call :: struct {
 	source:    []u8, // owned copy (Run) or borrowed candidate (Reload)
 	applied:   []u8, // Reload: the patched source, freed by reload_instance
 	launch_model: string, // Run: owned copy of the chosen model, freed by run_instance
-	rows:      [INSTANCE_EXECUTION_LIMIT]ins.Execution,
+	// One more than a listing shows: a reservation without a journal is skipped.
+	rows:      [INSTANCE_EXECUTION_LIMIT + 1]ins.Execution,
 	count:     int,
 	requested: bool,
 	status:    x.Phase,
@@ -321,7 +322,7 @@ visit_cancel :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	if !ok { return {} }
 	change := ins.Change{effect = decision.effect, record = decision.record, set_reason = decision.first}
 	change.reason, _ = ins.text_make(call.req.reason)
-	switch rh.pinned_cancel(root, call.req.session, context.allocator) {
+	switch rh.pinned_cancel_checked(root, call.req.session, c.target.selected.revision, c.target.selected.instance, context.allocator) {
 	case .Requested:
 		call.requested, call.status = true, decision.record.phase
 		return change
@@ -350,7 +351,7 @@ visit_list :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 		return {}
 	}
 	#reverse for &item in p.history {
-		if call.count == call.req.limit { break }
+		if call.count == call.req.limit + 1 { break }
 		if item.retired { continue }
 		call.rows[call.count] = item
 		call.count += 1
@@ -452,24 +453,60 @@ run_instance :: proc(call: ^Call, hooks: Instance_Hooks, b: ^strings.Builder) ->
 	return 0 if phase == .Completed else 1
 }
 
+when ODIN_TEST {
+	// The journal reads of this thread's listings, by path: confirmed reads of
+	// an active row and observations. No product build has these.
+	@(private, thread_local)
+	listing_reads, listing_observes: int
+}
+
+@(private = "file")
+observe_row :: proc(root: string, record: x.Record) -> rh.Pinned_End {
+	when ODIN_TEST { listing_observes += 1 }
+	return rh.pinned_observe(root, record.session, record.selected.revision, record.selected.instance)
+}
+
+// What the saved run of a listed row says, read without the image lock. A
+// settled row must be confirmed by its run. An active row is confirmed by one
+// read of its journal against Plan_1, the revision and the instance. When that
+// read fails, a starting or running reservation whose journal certainly does
+// not exist yet is not listed. A cancellation needs that journal, so a
+// cancelling row without one is missing evidence. Anything else is ok = false.
+@(private = "file")
+run_evidence :: proc(root: string, record: x.Record) -> (shown, ok: bool) {
+	if !x.active(record.phase) {
+		phase, confirmed := end_phase(observe_row(root, record))
+		return true, confirmed && phase == record.phase
+	}
+	when ODIN_TEST { listing_reads += 1 }
+	receipt, reason := rh.session_read(root, record.session)
+	if reason != .None {
+		// Only a definite absence hides it. An uncertain journal is not absent.
+		unstarted := observe_row(root, record) == .Unstarted
+		return false, unstarted && (record.phase == .Starting || record.phase == .Running)
+	}
+	info, decoded := rh.decode_binding_info(receipt.binding[:])
+	return true, decoded && info.version == .Plan_1 && info.header.identity.definition == record.selected.revision &&
+		rh.binding_policy_ok(info, record.selected.instance)
+}
+
 @(private = "file")
 list_instance :: proc(call: ^Call, b: ^strings.Builder) -> int {
 	pin: ins.Root_Pin
 	if !transact(call, &pin, false, visit_list) { return 1 }
 	strings.write_byte(b, '[')
-	for &item, i in call.rows[:call.count] {
+	listed := 0
+	for &item in call.rows[:call.count] {
+		if listed == call.req.limit { break }
 		record := item.record
-		// A settled row is shown only while its saved run still confirms it.
-		if !x.active(record.phase) {
-			end := rh.pinned_observe(session_root(call.target, record.session), record.session,
-				record.selected.revision, record.selected.instance)
-			phase, confirmed := end_phase(end)
-			if !confirmed || phase != record.phase {
-				call.refusal = ins.error_names[.Corrupt]
-				return 1
-			}
+		shown, ok := run_evidence(session_root(call.target, record.session), record)
+		if !ok {
+			call.refusal = ins.error_names[.Corrupt]
+			return 1
 		}
-		if i > 0 { strings.write_byte(b, ',') }
+		if !shown { continue }
+		if listed > 0 { strings.write_byte(b, ',') }
+		listed += 1
 		strings.write_string(b, `{"sessionId":"`)
 		write_uint(b, record.session)
 		strings.write_string(b, `","status":"`)

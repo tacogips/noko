@@ -284,7 +284,8 @@ window_journal_owner_ok :: proc(j: ^Window_Journal) -> bool {
 		return false
 	}
 	s := j.s
-	summary, ist := st.inspect(&s.owner, s.token, s.identity, s.stamp.revision, s.stamp.digest)
+	// Between appends the head is the one the last append verified.
+	summary, ist := st.inspect_live(&s.owner, s.token, s.identity, s.stamp, s.head)
 	return ist.reason == .None && summary.mode == .Window && st.compare_head(s.stamp, summary) == .None &&
 		summary.revision == s.head.revision && receipt_recheck_binding(s)
 }
@@ -382,14 +383,20 @@ window_journal_repair_receipt :: proc(j: ^Window_Journal) -> bool {
 // head and scratch swap, and the caches follow by address. The normal confirmed
 // receipt is published before the caller may produce an effect. A receipt error
 // stops the journal. The head is already the committed one.
+//
+// `predecessor` is the stamp a live append replaced, so a receipt that still
+// names it costs one head inspection. Recovery passes nothing and keeps the
+// full ancestry query. For r earlier frames a live append visits 2r in the
+// append, r+1 in its candidate and 2(r+1) here, where only the last frame is
+// decoded.
 @(private)
-journal_install :: proc(j: ^Window_Journal, successor: st.Stamp, op: rs.Operation) -> Adv {
+journal_install :: proc(j: ^Window_Journal, successor: st.Stamp, op: rs.Operation, predecessor: st.Stamp = {}) -> Adv {
 	s := j.s
 	old := s.head
 	s.head = s.scratch
 	s.scratch = old
 	s.stamp = successor
-	if reason := publish_receipt(s); reason != .None {
+	if reason := publish_receipt(s, predecessor); reason != .None {
 		journal_stop(j, reason, .Acknowledge)
 		return .Error
 	}
@@ -416,7 +423,7 @@ window_journal_append :: proc(j: ^Window_Journal, record: rs.Record) -> Adv {
 	result, successor := st.window_append(&s.owner, s.token, s.stamp, s.head, s.binding, record.event, record, journal_validate, j, s.scratch)
 	if result.status.reason == .None {
 		trace_record(s, record)
-		return journal_install(j, successor, record.event.op)
+		return journal_install(j, successor, record.event.op, prev)
 	}
 	rs.window_cache_clear(sc)
 	if result.status.reason == .Unknown_Commit {

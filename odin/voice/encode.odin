@@ -5,6 +5,7 @@ package voice
 
 import "core:fmt"
 import "core:math"
+import "core:mem"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -14,36 +15,110 @@ MAX_INVENTORY_BYTES :: 1048576
 WAV_HEADER_BYTES :: 44
 MAX_WAV_SAMPLES :: (int(max(u32)) - 36) / 2
 
+// A byte buffer that remembers a write it could not keep. Decoded values and
+// every output are built in one, so a lost byte never passes for success.
+@(private)
+Text :: struct {
+	bytes:  [dynamic]u8,
+	failed: bool,
+}
+
+@(private)
+text_make :: proc(allocator: mem.Allocator) -> Text {
+	bytes, err := make([dynamic]u8, allocator)
+	return Text{bytes = bytes, failed = err != nil}
+}
+
+// A buffer over fixed storage that never grows. Not to be destroyed.
+@(private)
+text_fixed :: proc(store: []u8) -> Text {
+	return Text{bytes = mem.buffer_from_slice(store)}
+}
+
+@(private)
+text_put :: proc(t: ^Text, s: string) {
+	if t.failed {return}
+	n, err := append(&t.bytes, ..transmute([]u8)s)
+	if err != nil || n != len(s) {t.failed = true}
+}
+
+@(private)
+text_byte :: proc(t: ^Text, c: u8) {
+	store := [1]u8{c}
+	text_put(t, string(store[:]))
+}
+
+@(private)
+text_rune :: proc(t: ^Text, r: rune) {
+	store, width := utf8.encode_rune(r)
+	text_put(t, string(store[:width]))
+}
+
+@(private)
+text_string :: proc(t: ^Text) -> string {
+	return string(t.bytes[:])
+}
+
+@(private)
+text_reset :: proc(t: ^Text) {
+	clear(&t.bytes)
+	t.failed = false
+}
+
+@(private)
+text_destroy :: proc(t: ^Text) {
+	delete(t.bytes)
+}
+
+// An exact copy that the caller owns, only of a buffer that kept every byte.
+@(private)
+text_copy :: proc(t: ^Text, allocator: mem.Allocator) -> (string, bool) {
+	if t.failed {return "", false}
+	out, err := make([]u8, len(t.bytes), allocator)
+	if err != nil {return "", false}
+	copy(out, t.bytes[:])
+	return string(out), true
+}
+
 @(private)
 Device :: struct {
-	uid, name:        strings.Builder,
+	uid, name:        Text,
 	has_uid, has_name, has_default, is_default: bool,
 }
 
+// Appends s as a JSON string to the caller's builder, which keeps ownership.
 json_quote :: proc(b: ^strings.Builder, s: string) {
-	strings.write_byte(b, '"')
+	// The buffer is borrowed for the call and handed back, grown or not.
+	t := Text{bytes = b.buf}
+	quote_into(&t, s)
+	b.buf = t.bytes
+}
+
+@(private)
+quote_into :: proc(t: ^Text, s: string) {
+	text_byte(t, '"')
 	for i in 0 ..< len(s) {
 		c := s[i]
 		switch c {
-		case '"': strings.write_string(b, `\"`)
-		case '\\': strings.write_string(b, `\\`)
-		case 8: strings.write_string(b, `\b`)
-		case 12: strings.write_string(b, `\f`)
-		case '\n': strings.write_string(b, `\n`)
-		case '\r': strings.write_string(b, `\r`)
-		case '\t': strings.write_string(b, `\t`)
+		case '"': text_put(t, `\"`)
+		case '\\': text_put(t, `\\`)
+		case 8: text_put(t, `\b`)
+		case 12: text_put(t, `\f`)
+		case '\n': text_put(t, `\n`)
+		case '\r': text_put(t, `\r`)
+		case '\t': text_put(t, `\t`)
 		case:
 			if c < 0x20 {
 				hex := "0123456789abcdef"
-				strings.write_string(b, `\u00`)
-				strings.write_byte(b, hex[c >> 4])
-				strings.write_byte(b, hex[c & 15])
+				text_put(t, `\u00`)
+				text_byte(t, hex[c >> 4])
+				text_byte(t, hex[c & 15])
 			} else {
-				strings.write_byte(b, c)
+				text_byte(t, c)
 			}
 		}
 	}
-	strings.write_byte(b, '"')
+	text_byte(t, '"')
 }
 
 @(private)
@@ -55,18 +130,19 @@ read_device :: proc(j: ^Json, d: ^Device) -> bool {
 		// Long unknown keys are truncated in the fixed store, so compare the source span.
 		json_space(j)
 		start := j.pos
-		key := strings.builder_from_bytes(key_store[:])
+		key := text_fixed(key_store[:])
 		json_string(j, &key) or_return
-		name := strings.to_string(key)
+		name := text_string(&key)
 		if j.pos - start > len(key_store) {name = ""}
 		json_take(j, ':') or_return
 		switch name {
 		case "uid", "name":
 			target := name == "uid" ? &d.uid : &d.name
 			found := name == "uid" ? &d.has_uid : &d.has_name
-			strings.builder_reset(target)
+			text_reset(target)
 			if json_peek(j) == '"' {
 				json_string(j, target) or_return
+				if target.failed {return false}
 				found^ = true
 			} else {
 				json_skip(j, 2) or_return
@@ -94,15 +170,15 @@ read_device :: proc(j: ^Json, d: ^Device) -> bool {
 
 // Validates the whole inventory before returning any output. The result is one
 // compact line per device in input order and ends with a newline even when
-// the array is empty. The caller deletes the result.
+// the array is empty. It is returned only when every byte was kept; the caller
+// deletes it.
 render_inventory :: proc(data: []u8, allocator := context.allocator) -> (string, bool) {
 	if len(data) > MAX_INVENTORY_BYTES || !utf8.valid_string(string(data)) {return "", false}
-	out := strings.builder_make(allocator)
-	d := Device{uid = strings.builder_make(allocator), name = strings.builder_make(allocator)}
-	defer strings.builder_destroy(&d.uid)
-	defer strings.builder_destroy(&d.name)
-	ok := false
-	defer if !ok {strings.builder_destroy(&out)}
+	out := text_make(allocator)
+	defer text_destroy(&out)
+	d := Device{uid = text_make(allocator), name = text_make(allocator)}
+	defer text_destroy(&d.uid)
+	defer text_destroy(&d.name)
 	j := Json{text = string(data)}
 	if !json_take(&j, '[') {return "", false}
 	count := 0
@@ -110,20 +186,19 @@ render_inventory :: proc(data: []u8, allocator := context.allocator) -> (string,
 		for {
 			d.has_uid, d.has_name, d.has_default = false, false, false
 			if !read_device(&j, &d) || !d.has_uid || !d.has_name || !d.has_default {return "", false}
-			strings.write_string(&out, d.is_default ? `{"isDefault":true,"name":` : `{"isDefault":false,"name":`)
-			json_quote(&out, strings.to_string(d.name))
-			strings.write_string(&out, `,"uid":`)
-			json_quote(&out, strings.to_string(d.uid))
-			strings.write_string(&out, "}\n")
+			text_put(&out, d.is_default ? `{"isDefault":true,"name":` : `{"isDefault":false,"name":`)
+			quote_into(&out, text_string(&d.name))
+			text_put(&out, `,"uid":`)
+			quote_into(&out, text_string(&d.uid))
+			text_put(&out, "}\n")
 			count += 1
 			if json_take(&j, ']') {break}
 			if !json_take(&j, ',') {return "", false}
 		}
 	}
 	if !json_end(&j) {return "", false}
-	if count == 0 {strings.write_byte(&out, '\n')}
-	ok = true
-	return strings.to_string(out), true
+	if count == 0 {text_byte(&out, '\n')}
+	return text_copy(&out, allocator)
 }
 
 // The canonical 44 byte header of mono 16000 Hz signed 16 bit PCM.
@@ -177,31 +252,43 @@ peak_db :: proc(pcm: []i16) -> f64 {
 }
 
 // The shortest fixed decimal that reads back as the same value, always with
-// a fraction part.
+// a fraction part. False when no precision reads back.
 @(private)
-write_decimal :: proc(b: ^strings.Builder, v: f64) {
+write_decimal :: proc(t: ^Text, v: f64) -> bool {
 	store: [64]u8
-	text := ""
 	for precision in 1 ..= 24 {
-		text = fmt.bprintf(store[:], "%.*f", precision, v)
+		text := fmt.bprintf(store[:], "%.*f", precision, v)
 		back, ok := strconv.parse_f64(text)
-		if ok && back == v {break}
+		if ok && back == v {
+			text_put(t, text)
+			return true
+		}
 	}
-	strings.write_string(b, text)
+	return false
 }
 
-// One announcement with sorted keys and a final newline. The caller deletes it.
+// One announcement with sorted keys and a final newline, or an empty string when
+// it cannot be completed. The caller deletes it.
 render_line :: proc(samples: int, path: string, peak: f64, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, `{"durationMs":`)
-	strings.write_int(&b, samples / SAMPLES_PER_MS)
-	strings.write_string(&b, `,"path":`)
-	json_quote(&b, path)
-	strings.write_string(&b, `,"peakDb":`)
+	line, _ := render_line_checked(samples, path, peak, allocator)
+	return line
+}
+
+// The same announcement, telling a failure apart. Nothing is owned on false.
+@(private)
+render_line_checked :: proc(samples: int, path: string, peak: f64, allocator: mem.Allocator) -> (string, bool) {
+	t := text_make(allocator)
+	defer text_destroy(&t)
+	duration: [32]u8
+	text_put(&t, `{"durationMs":`)
+	text_put(&t, fmt.bprintf(duration[:], "%d", samples / SAMPLES_PER_MS))
+	text_put(&t, `,"path":`)
+	quote_into(&t, path)
+	text_put(&t, `,"peakDb":`)
 	// Adding zero turns a negative zero into zero.
-	write_decimal(&b, peak + 0)
-	strings.write_string(&b, "}\n")
-	return strings.to_string(b)
+	if !write_decimal(&t, peak + 0) {return "", false}
+	text_put(&t, "}\n")
+	return text_copy(&t, allocator)
 }
 
 MAX_INBOX_FILES :: 1000

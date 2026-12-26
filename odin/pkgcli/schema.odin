@@ -199,8 +199,8 @@ normalize_object :: proc(v: Value, fields: []Field) -> (Value, bool) {
 		}
 		n, ok := normalize(x, f.type)
 		if !ok {return {}, false}
-		append(&keys, f.name)
-		append(&items, n)
+		if _, failed := append(&keys, f.name); failed != nil {return {}, false}
+		if _, failed := append(&items, n); failed != nil {return {}, false}
 	}
 	if used != len(v.keys) {return {}, false}
 	return Value{kind = .Object, keys = keys[:], items = items[:]}, true
@@ -209,7 +209,8 @@ normalize_object :: proc(v: Value, fields: []Field) -> (Value, bool) {
 @(private)
 normalize_list :: proc(v: Value, element: proc(x: Value) -> (Value, bool)) -> (Value, bool) {
 	if v.kind != .Array {return {}, false}
-	items := make([]Value, len(v.items))
+	items, failed := make([]Value, len(v.items))
+	if failed != nil {return {}, false}
 	for x, i in v.items {
 		n, ok := element(x)
 		if !ok {return {}, false}
@@ -219,15 +220,16 @@ normalize_list :: proc(v: Value, element: proc(x: Value) -> (Value, bool)) -> (V
 }
 
 @(private)
-with_default :: proc(v: Value, key: string, value: Value) -> Value {
-	if _, ok := get(v, key); ok {return v}
-	keys := make([]string, len(v.keys) + 1)
-	items := make([]Value, len(v.keys) + 1)
+with_default :: proc(v: Value, key: string, value: Value) -> (Value, bool) {
+	if _, ok := get(v, key); ok {return v, true}
+	keys, keys_failed := make([]string, len(v.keys) + 1)
+	items, items_failed := make([]Value, len(v.keys) + 1)
+	if keys_failed != nil || items_failed != nil {return {}, false}
 	copy(keys, v.keys)
 	copy(items, v.items)
 	keys[len(v.keys)] = key
 	items[len(v.keys)] = value
-	return Value{kind = .Object, keys = keys, items = items}
+	return Value{kind = .Object, keys = keys, items = items}, true
 }
 
 @(private)
@@ -270,7 +272,7 @@ normalize :: proc(v: Value, type: Type) -> (Value, bool) {
 		return normalize_list(v, proc(x: Value) -> (Value, bool) {
 			n, ok := normalize_object(x, SIGNATURE_FIELDS)
 			if !ok {return {}, false}
-			return with_default(n, "algorithm", str("ed25519")), true
+			return with_default(n, "algorithm", str("ed25519"))
 		})
 	case .Workflow_One: return normalize_selection(v)
 	case .Workflow_Many: return normalize_list(v, normalize_selection)
@@ -290,7 +292,8 @@ normalize :: proc(v: Value, type: Type) -> (Value, bool) {
 		return normalize_list(v, proc(x: Value) -> (Value, bool) {return normalize_object(x, PIN_FIELDS)})
 	case .Grants:
 		if v.kind != .Object {return {}, false}
-		items := make([]Value, len(v.items))
+		items, failed := make([]Value, len(v.items))
+		if failed != nil {return {}, false}
 		for x, i in v.items {
 			n, ok := normalize_object(x, GRANT_FIELDS)
 			if !ok {return {}, false}
@@ -302,8 +305,9 @@ normalize :: proc(v: Value, type: Type) -> (Value, bool) {
 			if x.kind == .String {return x, true}
 			n, ok := normalize_object(x, ENVIRONMENT_FIELDS)
 			if !ok {return {}, false}
-			n = with_default(n, "required", Value{kind = .Bool, b = true})
-			return with_default(n, "secret", Value{kind = .Bool}), true
+			n, ok = with_default(n, "required", Value{kind = .Bool, b = true})
+			if !ok {return {}, false}
+			return with_default(n, "secret", Value{kind = .Bool})
 		})
 	case .Loop: return normalize_object(v, LOOP_FIELDS)
 	}

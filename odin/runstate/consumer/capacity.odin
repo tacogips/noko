@@ -2,7 +2,7 @@ package main
 
 import "core:fmt"
 import "core:strings"
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 // Acyclic plans can consume the entire issue budget without synthetic
@@ -30,16 +30,16 @@ capacity_case :: proc(spaces: []rs.Workspace, over: bool) {
 		}
 	}
 	fmt.sbprint(&b, "]}")
-	plan, code := fr.plan_compile(transmute([]u8)strings.to_string(b), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)strings.to_string(b), context.allocator)
 	assert(code == .None)
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	s, scratch := &spaces[0], &spaces[1]
 	h := rs.Header{identity={run_id=7, definition={0=1}, policy={0=2}}, limit=256, deadline_ms=30}
 	assert(rs.create(s, plan, h))
-	direct, ok := fr.sched_init(plan, 7, 256)
+	direct, ok := fc.sched_init(plan, 7, 256)
 	assert(ok)
 	for serial in 1..=256 {
-		t, issued := fr.sched_issue(&direct)
+		t, issued := fc.sched_issue(&direct)
 		assert(issued && t.serial == u32(serial))
 		if serial == 256 {assert(t.step == (126 if over else 127))}
 		r := rs.prepare(s, plan, h.identity, rs.head_revision(s), {}, {event={op=.Reserve}}, scratch)
@@ -49,14 +49,14 @@ capacity_case :: proc(spaces: []rs.Workspace, over: bool) {
 		dispatch := rs.prepare(s, plan, h.identity, rs.head_revision(s), {}, {event={op=.Dispatch, key=key}}, scratch)
 		assert(dispatch.status == .Prepared)
 		s, scratch = scratch, s
-		route: fr.Route
-		if t.wave == 0 {route = fr.plan_route(plan, t.step, transmute([]u8)string("ok"))}
-		assert(fr.sched_settle_success(&direct, t, route))
+		route: fc.Route
+		if t.wave == 0 {route = fc.plan_route(plan, t.step, transmute([]u8)string("ok"))}
+		assert(fc.sched_settle_success(&direct, t, route))
 		finish := rs.prepare(s, plan, h.identity, rs.head_revision(s), {}, {event={op=.Complete, key=key, outcome=.Success}}, scratch)
 		assert(finish.status == .Prepared)
 		s, scratch = scratch, s
 	}
-	_, extra := fr.sched_issue(&direct)
+	_, extra := fc.sched_issue(&direct)
 	assert(!extra && direct.used == 256)
 	refused := rs.prepare(s, plan, h.identity, rs.head_revision(s), {}, {event={op=.Reserve}}, scratch)
 	if over {

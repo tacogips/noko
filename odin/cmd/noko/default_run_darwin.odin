@@ -57,6 +57,7 @@ default_runs_failure :: proc(prefix: string, failure: runhome.Failure) -> int {
 named_unknown :: proc(owner: ^catalog.Owner, caller: catalog.Caller, name: string) -> int {
 	heads, err := catalog.registry_heads(owner, caller, context.allocator)
 	if err != .None {return catalog_exit(err)}
+	defer catalog.release_registry_heads(heads, context.allocator)
 	b := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&b)
 	strings.write_string(&b, "there is no workflow \"")
@@ -99,7 +100,8 @@ named_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Cata
 // is released before the number is reserved, so no catalog lock is held.
 named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 	name := o.positional[0]
-	variables := new(Direct_Variables)
+	variables, variables_err := new(Direct_Variables)
+	if variables_err != nil {return direct_memory_failure()}
 	defer free(variables)
 	defer direct_release_variables(variables)
 	if code := direct_load_variables(o, variables); code != 0 {return code}

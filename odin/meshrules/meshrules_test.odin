@@ -124,15 +124,18 @@ socket_addresses_and_tailnet_ranges :: proc(t: ^testing.T) {
 
 @(test)
 init_decision_table :: proc(t: ^testing.T) {
-	for bits in 0 ..< 16 {
+	for bits in 0 ..< 32 {
 		f := Init_Facts {
 			exists    = bits & 1 != 0,
 			same_role = bits & 2 != 0,
 			same_env  = bits & 4 != 0,
 			reset     = bits & 8 != 0,
+			active    = bits & 16 != 0,
 		}
 		want := Refusal.None
-		if f.exists && !f.reset && !f.same_role {
+		if f.reset && f.active {
+			want = .Active_Work
+		} else if f.exists && !f.reset && !f.same_role {
 			want = .Role_Change
 		} else if f.exists && !f.reset && !f.same_env {
 			want = .Env_Change

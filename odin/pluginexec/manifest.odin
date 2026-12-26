@@ -34,6 +34,7 @@ Action :: struct {
 	args:         []string,
 	workflow_ids: []string,
 	host_scopes:  []string,
+	confine:      Confine, // read by plugin steps only
 }
 
 // Strings and slices are owned by arena. Release with destroy_manifest.
@@ -114,6 +115,29 @@ tables_of :: proc(t: ^Table, key: string) -> (out: []Value, ok: bool) {
 	return list.items[:], true
 }
 
+// "sandbox" and "timeout_seconds". A wrong value does not fail the manifest.
+@(private)
+read_confine :: proc(t: ^Table) -> (c: Confine) {
+	if value, found := lookup(t, "sandbox"); found {
+		word, is_text := value.(string)
+		if !is_text {return {}}
+		switch word {
+		case "auto": c.backend = .Auto
+		case "seatbelt": c.backend = .Seatbelt
+		case "bubblewrap": c.backend = .Bubblewrap
+		case "container": c.backend = .Container
+		case: return {}
+		}
+	}
+	if value, found := lookup(t, "timeout_seconds"); found {
+		seconds, is_number := value.(i64)
+		if !is_number || seconds < 1 || seconds > MAX_STEP_SECONDS {return {}}
+		c.timeout_seconds = int(seconds)
+	}
+	c.valid = true
+	return c
+}
+
 // name, executable, args and host_scopes shared by every entry point.
 @(private)
 entry :: proc(t: ^Table) -> (name, executable: string, args, scopes: []string, ok: bool) {
@@ -186,6 +210,7 @@ decode_manifest :: proc(root: ^Table, m: ^Manifest) -> bool {
 		a := &m.actions[i]
 		a.name, a.executable, a.args, a.host_scopes = entry(t) or_return
 		a.workflow_ids = strings_of(t, "workflow_ids") or_return
+		a.confine = read_confine(t)
 		for other in m.actions[:i] {
 			if other.name == a.name {return false}
 		}

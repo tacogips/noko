@@ -42,6 +42,7 @@ Doc :: struct {
 	src:       []u8,
 	at:        int,
 	max_depth: int,
+	max_nodes: int,
 	allocator: runtime.Allocator,
 }
 
@@ -208,7 +209,7 @@ literal :: proc(d: ^Doc, word: string) -> bool {
 @(private)
 parse_value :: proc(d: ^Doc, depth: int) -> (index: int, ok: bool) {
 	skip_space(d)
-	if len(d.nodes) >= MAX_NODES {
+	if len(d.nodes) >= d.max_nodes {
 		return 0, false
 	}
 	index = len(d.nodes)
@@ -280,12 +281,13 @@ parse_value :: proc(d: ^Doc, depth: int) -> (index: int, ok: bool) {
 }
 
 // The caller releases a successful document with destroy. A failed parse
-// releases everything itself.
-parse :: proc(data: []u8, allocator: runtime.Allocator, max_depth := MAX_DEPTH) -> (d: Doc, ok: bool) {
+// releases everything itself. Every document from outside takes MAX_NODES; only
+// the receipt log reader, whose lines wrap an admitted payload, raises it.
+parse :: proc(data: []u8, allocator: runtime.Allocator, max_depth := MAX_DEPTH, max_nodes := MAX_NODES) -> (d: Doc, ok: bool) {
 	if !utf8.valid_string(string(data)) {
 		return {}, false
 	}
-	d.src, d.max_depth, d.allocator = data, max_depth, allocator
+	d.src, d.max_depth, d.max_nodes, d.allocator = data, max_depth, max_nodes, allocator
 	nodes, nodes_err := make([dynamic]Node, 0, 32, allocator)
 	d.nodes = nodes
 	text, text_err := make([]u8, len(data), allocator)
@@ -332,15 +334,45 @@ element :: proc(d: ^Doc, array, ordinal: int) -> (int, bool) {
 	return 0, false
 }
 
-put :: proc(out: ^[dynamic]u8, text: string) {
-	append(out, text)
+// An output that remembers a failed or refused growth. After the first one
+// every put does nothing, so a partial text is never taken for a whole one.
+Writer :: struct {
+	bytes:  [dynamic]u8,
+	limit:  int, // bytes accepted at most
+	failed: bool,
 }
 
-put_quoted :: proc(out: ^[dynamic]u8, text: string) {
+// The bytes belong to allocator.
+writer :: proc(allocator: runtime.Allocator, limit := max(int)) -> Writer {
+	return {bytes = make([dynamic]u8, allocator), limit = limit}
+}
+
+put :: proc(out: ^Writer, text: string) {
+	if out.failed {
+		return
+	}
+	// The budget is charged before the buffer grows.
+	if len(text) > out.limit - len(out.bytes) {
+		out.failed = true
+		return
+	}
+	if _, err := append(&out.bytes, text); err != nil {
+		out.failed = true
+	}
+}
+
+put_quoted :: proc(out: ^Writer, text: string) {
 	hex := "0123456789abcdef"
 	put(out, `"`)
+	// The bytes between two escapes are appended together.
+	start := 0
 	for i in 0 ..< len(text) {
 		b := text[i]
+		if b >= 0x20 && b != '"' && b != '\\' {
+			continue
+		}
+		put(out, text[start:i])
+		start = i + 1
 		switch b {
 		case '"':
 			put(out, `\"`)
@@ -357,14 +389,12 @@ put_quoted :: proc(out: ^[dynamic]u8, text: string) {
 		case '\f':
 			put(out, `\f`)
 		case:
-			if b < 0x20 {
-				put(out, `\u00`)
-				append(out, hex[b >> 4], hex[b & 15])
-			} else {
-				append(out, b)
-			}
+			code := [2]u8{hex[b >> 4], hex[b & 15]}
+			put(out, `\u00`)
+			put(out, string(code[:]))
 		}
 	}
+	put(out, text[start:])
 	put(out, `"`)
 }
 
@@ -374,7 +404,10 @@ key_less :: proc(a, b: int, user: rawptr) -> bool {
 	return d.nodes[a].key < d.nodes[b].key
 }
 
-render :: proc(d: ^Doc, n: int, out: ^[dynamic]u8) {
+render :: proc(d: ^Doc, n: int, out: ^Writer) {
+	if out.failed {
+		return
+	}
 	node := d.nodes[n]
 	switch node.kind {
 	case .Null:
@@ -397,7 +430,12 @@ render :: proc(d: ^Doc, n: int, out: ^[dynamic]u8) {
 		}
 		put(out, "]")
 	case .Object:
-		ids := make([dynamic]int, 0, node.count, d.allocator)
+		// The capacity is the member count, so no append below grows.
+		ids, err := make([dynamic]int, 0, node.count, d.allocator)
+		if err != nil {
+			out.failed = true
+			return
+		}
 		defer delete(ids)
 		for i := node.first; i != 0; i = d.nodes[i].sibling {
 			append(&ids, i)

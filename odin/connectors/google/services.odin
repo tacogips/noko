@@ -179,23 +179,53 @@ has_scope :: proc(granted, scope: string) -> bool {
 	return false
 }
 
+// word is the scope or one of its supersets.
+@(private)
+satisfies :: proc(word, scope: string) -> bool {
+	if word == scope {return true}
+	switch scope {
+	case S_GMAIL_READ, S_GMAIL_COMPOSE, S_GMAIL_SEND, S_GMAIL_INSERT:
+		return word == S_GMAIL_MODIFY || word == MAIL_ALL
+	case S_GMAIL_MODIFY:
+		return word == MAIL_ALL
+	case S_DOCS_READ:
+		return word == S_DOCS
+	case S_SHEETS_READ:
+		return word == S_SHEETS
+	case S_EVENTS_READ:
+		return word == S_EVENTS
+	}
+	return false
+}
+
 // The requested scope is present or one of its supersets is.
 @(private)
 scope_held :: proc(granted, scope: string) -> bool {
-	if has_scope(granted, scope) {return true}
-	switch scope {
-	case S_GMAIL_READ, S_GMAIL_COMPOSE, S_GMAIL_SEND, S_GMAIL_INSERT:
-		return has_scope(granted, S_GMAIL_MODIFY) || has_scope(granted, MAIL_ALL)
-	case S_GMAIL_MODIFY:
-		return has_scope(granted, MAIL_ALL)
-	case S_DOCS_READ:
-		return has_scope(granted, S_DOCS)
-	case S_SHEETS_READ:
-		return has_scope(granted, S_SHEETS)
-	case S_EVENTS_READ:
-		return has_scope(granted, S_EVENTS)
+	rest := granted
+	for rest != "" {
+		end := strings.index_byte(rest, ' ')
+		word := rest if end < 0 else rest[:end]
+		if word != "" && satisfies(word, scope) {return true}
+		if end < 0 {break}
+		rest = rest[end + 1:]
 	}
 	return false
+}
+
+// scope_held for every wanted scope, against a list instead of a text.
+@(private)
+all_held :: proc(held, wanted: []string) -> bool {
+	for scope in wanted {
+		found := false
+		for word in held {
+			if satisfies(word, scope) {
+				found = true
+				break
+			}
+		}
+		if !found {return false}
+	}
+	return true
 }
 
 // What a token with these scopes can do. Permission to write stays the
@@ -210,7 +240,8 @@ allows :: proc(granted: string, n: Need) -> bool {
 }
 
 // The held scopes and those of the needs: sorted, without repeats, separated by
-// spaces. The result is owned by the caller.
+// spaces. The result is owned by the caller and has exactly its own size; false
+// without memory, and never a shortened list.
 union_scopes :: proc(held: string, needs: []Need, allocator := context.allocator) -> (string, bool) {
 	words: [dynamic]string
 	words.allocator = allocator
@@ -233,14 +264,24 @@ union_scopes :: proc(held: string, needs: []Need, allocator := context.allocator
 		}
 	}
 	slice.sort(words[:])
-	b, berr := strings.builder_make(allocator)
-	if berr != nil {return "", false}
+	size := 0
 	for word, i in words {
 		if i > 0 && word == words[i - 1] {continue}
-		if strings.builder_len(b) > 0 {strings.write_byte(&b, ' ')}
-		strings.write_string(&b, word)
+		size += len(word) + (size > 0 ? 1 : 0)
 	}
-	return strings.to_string(b), true
+	if size == 0 {return "", true}
+	out, oerr := make([]u8, size, allocator)
+	if oerr != nil {return "", false}
+	at := 0
+	for word, i in words {
+		if i > 0 && word == words[i - 1] {continue}
+		if at > 0 {
+			out[at] = ' '
+			at += 1
+		}
+		at += copy(out[at:], word)
+	}
+	return string(out), true
 }
 
 // Every pair, in the order of their texts.

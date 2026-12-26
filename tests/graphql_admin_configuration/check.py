@@ -9,37 +9,46 @@ by an independent decoder here and by ordinary `noko config` commands. No
 network, provider, credential, user data or UI. Stdlib only.
 """
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import select
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from noko_simulation import run_dir  # noqa: E402
+import one_shot  # noqa: E402
+import race  # noqa: E402
+from settings_record import record  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
 if len(sys.argv) < 2 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: check.py ABSOLUTE_PATH_TO_NOKO [...]")
 RUN = Path(tempfile.mkdtemp(prefix="admin-config.", dir=run_dir(ROOT))).resolve()
-(RUN / "no-home").mkdir(mode=0o700)
 # No model name is built in: these are the user's own defaults for the scenarios.
-(RUN / "no-home" / ".noko").mkdir(mode=0o700)
-(RUN / "no-home" / ".noko" / "nokoapp").mkdir(mode=0o700)
-(RUN / "no-home" / ".noko" / "nokoapp" / "models.conf").write_text(
-    "format=noko-models-1\nrevision=1\nroute=claude-code\nuser=claude-sonnet-5-6\n"
-    "route=codex\nuser=gpt-6.3-astra\nroute=antigravity\nuser=gemini-4-neon\n")
-(RUN / "no-home" / ".noko" / "nokoapp" / "models.conf").chmod(0o600)
-ENV = {"PATH": "/usr/bin:/bin", "HOME": str(RUN / "no-home"), "XDG_CONFIG_HOME": str(RUN / "no-home"),
-       "TMPDIR": str(RUN), "TMP": str(RUN), "TEMP": str(RUN)}
+# The names are synthetic and differ for each route.
+CLAUDE, CODEX, AGY = "synthetic-claude-a", "synthetic-codex-b", "synthetic-agy-c"
+
+
+def private_home(name, codex=CODEX):
+    """A private HOME whose models file configures one default per route."""
+    home = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=RUN))
+    for directory in (home / ".noko", home / ".noko" / "nokoapp"):
+        directory.mkdir(mode=0o700)
+    models = home / ".noko" / "nokoapp" / "models.conf"
+    models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={CLAUDE}\n"
+                      f"route=codex\nuser={codex}\nroute=antigravity\nuser={AGY}\n")
+    models.chmod(0o600)
+    return {"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_CONFIG_HOME": str(home),
+            "TMPDIR": str(RUN), "TMP": str(RUN), "TEMP": str(RUN)}
+
+
+ENV = private_home("no-home")
 SENTINEL = "private-variable-sentinel-94a"
 FAILURES = []
 CHECKED = [0]
@@ -54,38 +63,12 @@ def check(cond, what):
     return cond
 
 
-def netstrings(text):
-    data, pos, out = text.encode(), 0, []
-    while pos < len(data):
-        colon = data.index(b":", pos)
-        end = colon + 1 + int(data[pos:colon])
-        out.append(data[colon + 1:end].decode())
-        pos = end
-    return out
-
-
-def record(text):
-    """Independent decoder of the extension record."""
-    it = iter(netstrings(text))
-    assert next(it) == "1"
-    r = {k: next(it) for k in ("assistance", "vendor", "model", "port", "enabled", "storage")}
-    r["directories"] = [next(it) for _ in range(int(next(it)))]
-    r["instances"] = []
-    for _ in range(int(next(it))):
-        inst = {k: next(it) for k in ("identity", "workflow", "source", "workdir", "variables")}
-        inst["events"] = [{k: next(it) for k in ("binding", "sourceId", "kind", "schedule", "sourceEnabled",
-                                                 "bindingEnabled", "mapped", "mirror")}
-                          for _ in range(int(next(it)))]
-        r["instances"].append(inst)
-    return r
-
-
 class Case:
     count = 0
 
-    def __init__(self, binary):
+    def __init__(self, binary, env=ENV):
         Case.count += 1
-        self.binary = binary
+        self.binary, self.env = binary, env
         self.dir = Path(tempfile.mkdtemp(prefix=f"case{Case.count}.", dir=RUN))
         self.root = self.mkdir("profiles")
         check(self.cli("config", "init")[0] == 0, "profile init")
@@ -98,12 +81,17 @@ class Case:
         path.chmod(0o700)
         return path
 
-    def cli(self, group, *args):
+    def command(self, group, *args):
+        """Returns (exit status, stdout, stderr) of one ordinary command."""
         tail = ["--profile-dir", str(self.root), "--profile", "p", "--output", "json"]
-        p = subprocess.run([self.binary, group, *args, *tail], capture_output=True, env=ENV, cwd=RUN, timeout=60)
-        out = p.stdout.decode()
-        OUTPUT.append(out + p.stderr.decode())
-        return p.returncode, json.loads(out) if out.startswith("{") else {}
+        p = subprocess.run([self.binary, group, *args, *tail], capture_output=True, env=self.env, cwd=RUN, timeout=60)
+        out, err = p.stdout.decode(), p.stderr.decode()
+        OUTPUT.append(out + err)
+        return p.returncode, out, err
+
+    def cli(self, group, *args):
+        code, out, _ = self.command(group, *args)
+        return code, json.loads(out) if out.startswith("{") else {}
 
     def disk(self):
         lines = dict(line.split("=", 1) for line in self.settings.read_text().splitlines())
@@ -120,47 +108,21 @@ class Case:
 
 class Host:
     def __init__(self, case, field, grants):
-        self.token = hashlib.sha256(os.urandom(32)).hexdigest()
-        self.proc = subprocess.Popen([case.binary, *case.args(field, grants)], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(m.group(1)) if m else None
+        self.child = one_shot.Host([case.binary, *case.args(field, grants)], case.env, RUN)
+        self.token = self.child.token
 
     def send(self, body, token=None, host=None):
         """One request. Returns (status, body text). Always reaps the process."""
-        reply = b""
-        if check(self.port is not None, f"no announced URL: {self.line!r}"):
-            raw = body.encode()
-            head = ["POST /graphql HTTP/1.1", f"Host: {host or '127.0.0.1:%d' % self.port}",
-                    "Content-Type: application/json", f"Content-Length: {len(raw)}",
-                    f"Authorization: Bearer {token or self.token}"]
-            with socket.create_connection(("127.0.0.1", self.port), timeout=60) as s:
-                try:
-                    s.sendall("\r\n".join(head).encode() + b"\r\n\r\n" + raw)
-                    while chunk := s.recv(65536):
-                        reply += chunk
-                except OSError:
-                    pass
-        try:
-            out, err = self.proc.stdout.read(), self.proc.stderr.read()
-            self.proc.wait(timeout=70)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            out, err = b"", b""
-            check(False, "the one-shot host never exited")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        head, _, payload = reply.partition(b"\r\n\r\n")
-        m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-        text = payload.decode("utf-8", "replace")
-        OUTPUT.append(text + out.decode() + err.decode())
-        check(self.token not in OUTPUT[-1], "the bearer is never echoed")
-        return (int(m.group(1)) if m else None), text
+        return noted(self.child.send(body, token, host))
+
+
+def noted(answer):
+    """Checks one answer of a host and returns (status, body text). An answer
+    that echoed a bearer holds nothing of what the child wrote."""
+    check(not answer.echoed, "the bearer is never echoed")
+    check(answer.failure is None, f"host: {answer.failure} {answer.output!r}")
+    OUTPUT.append(answer.text + answer.output)
+    return answer.status, answer.text
 
 
 def request(query, variables=None):
@@ -227,15 +189,15 @@ def lifecycle(binary):
 
     # Literal document with an alias and a fragment.
     query = ('mutation { done: %s(input: {expectedRevision: 10, expectedProfile: "p", assistance: "helper", '
-             'vendor: "openai", model: "gpt-6.3-astra"}) { ...F } } fragment F on Configuration '
+             'vendor: "openai", model: "%s"}) { ...F } } fragment F on Configuration '
              '{ revision assistant { a: assistance vendor model modelCatalogs { vendor models } } '
-             'appearance { colorScheme options } profiles workflowDirectories }' % ASSIST)
+             'appearance { colorScheme options } profiles workflowDirectories }' % (ASSIST, CODEX))
     _, body = call(c, ASSIST, [], query)
     view = body.get("data", {}).get("done", {})
     check(view.get("revision") == 11 and view.get("profiles") == ["p"], f"assistant view: {body}")
-    check(view.get("assistant", {}).get("a") == "helper" and view["assistant"]["model"] == "gpt-6.3-astra", "assistant")
-    check({"vendor": "anthropic", "models": ["claude-sonnet-5-6"]} in view.get("assistant", {}).get("modelCatalogs", []),
-          "catalog retains Sonnet")
+    check(view.get("assistant", {}).get("a") == "helper" and view["assistant"]["model"] == CODEX, "assistant")
+    check({"vendor": "anthropic", "models": [CLAUDE]} in view.get("assistant", {}).get("modelCatalogs", []),
+          "catalog retains the configured Claude default")
     check(view.get("workflowDirectories") == [str(a), str(z)], "projected directories")
     check(c.disk()[2]["assistance"] == "helper", "assistance on disk")
 
@@ -435,22 +397,32 @@ def races(binary):
     c = Case(binary)
     for round_ in range(6):
         revision = c.disk()[0]
+        port, store = 1000 + round_, f"r{round_}"
         host = Host(c, HTTP, [])
-        result = {}
-        writer = threading.Thread(target=lambda: result.update(code=c.cli(
-            "config", "set", "run_store", f"r{round_}", "--expected-revision", str(revision))[0]))
-        writer.start()
-        _, text = host.send(request(
-            f"mutation {{ {HTTP}(input: {{expectedRevision: {revision}, configuredPort: {1000 + round_}}}) {{ revision }} }}"))
-        writer.join()
-        won = '"data":{"' in text
-        final, lines, rec = c.disk()
-        check(final == revision + 1, f"race {round_}: exactly one increment ({final})")
-        check(won != (result.get("code") == 0), f"race {round_}: exactly one winner")
-        if won:
-            check(rec["port"] == str(1000 + round_), "winner is durable")
-        else:
-            check(lines["run_store"] == f"r{round_}", "ordinary winner is durable")
+        document = request(f"mutation {{ {HTTP}(input: {{expectedRevision: {revision}, configuredPort: {port}}}) "
+                           "{ revision } }")
+        answer, written = race.collect(
+            lambda: host.child.send(document),
+            lambda: c.command("config", "set", "run_store", store, "--expected-revision", str(revision)),
+            unblock=[host.child.proc.kill])
+        http = noted(answer)
+        problems = race.judge(revision, port, store, http, written[:2], c.disk())
+        check(not problems, f"race {round_}: {problems} stderr {written[2]!r}")
+
+
+def chosen_default(binary):
+    """Another configured default, in a fresh profile and HOME."""
+    other = "synthetic-codex-z"
+    c = Case(binary, private_home("other-home", codex=other))
+    refused(c, "INVALID_CONFIGURATION", ASSIST, [], fenced(c, vendor="openai", model=CODEX), "another HOME's default")
+    select = "revision assistant { vendor model modelCatalogs { vendor models } }"
+    _, body = mutate(c, ASSIST, [], fenced(c, vendor="openai", model=other), select)
+    view = body.get("data", {}).get(ASSIST, {}).get("assistant", {})
+    check((view.get("vendor"), view.get("model")) == ("openai", other), f"chosen default: {body}")
+    catalogs = {group["vendor"]: group["models"] for group in view.get("modelCatalogs", [])}
+    check(catalogs == {"anthropic": [CLAUDE], "openai": [other], "google": [AGY]}, f"chosen catalog: {catalogs}")
+    record = c.disk()[2]
+    check(record is not None and (record["vendor"], record["model"]) == ("openai", other), f"chosen on disk: {record}")
 
 
 def literals(binary):
@@ -533,22 +505,17 @@ def arguments(binary):
     ]
     for argv in cases:
         # stdin stays open and unwritten, so reading it would time out.
-        proc = subprocess.Popen([binary, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        try:
-            code = proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            code = None
-        out, err = proc.communicate()
+        code, out, err = one_shot.misuse([binary, *argv], ENV, RUN)
         check(code == 2 and out == b"", f"misuse {argv[2:]}: exit {code} {err!r}")
     p = subprocess.run([binary, "workflow", "serve", "--configuration-admin", "--help"], capture_output=True, env=ENV, cwd=RUN, timeout=20)
     check(p.returncode == 0 and b"registerEventSourceConfiguration" in p.stdout, "help")
 
 
+broken = race.controls()
+check(not broken, f"race verdict controls: {broken}")
 for binary in sys.argv[1:]:
     for scenario in (lifecycle, literals, refusals, bearers_and_lock, overflow_and_capacity, races,
-                     arguments):
+                     chosen_default, arguments):
         scenario(binary)
         print(f"{scenario.__name__} finished for {binary}", flush=True)
 check(not any(SENTINEL in text for text in OUTPUT), "private variables never appear in any output")

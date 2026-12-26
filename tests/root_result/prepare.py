@@ -4,7 +4,8 @@ Usage: python prepare.py ABSOLUTE_NOKO_BINARY ABSOLUTE_NEW_DIR
 
 The production writer (`noko workflow run --store`) seeds every store, using
 the offline scripted Claude fixture. No network, provider or credential is
-used. Writes DIR/manifest.txt for the native tests. Expected bytes are
+used. Writes DIR/manifest.txt for the native tests, with paths relative to DIR so
+that DIR may contain spaces. Expected bytes are
 authored here from the workflow text, never read back from a store.
 Standard library only. Also imported by check.py.
 """
@@ -17,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ENV = {"PATH": "/usr/bin:/bin"}
 AGENT_REPLY = "green ☃"
+SECOND_REPLY = "second ☃ reply"
 LITERAL_TEXT = "héllo ☃ \"q\" \\ end\n\ttab"
 JOIN_ITEMS = ["a" * 2000 + "é", "b\"c\\d☃\n" + "z" * 1500, "q" * 2400]
 
@@ -65,6 +67,11 @@ def workflows():
                      [{"id": "start", "nodeId": "ask"}, {"id": "a", "nodeId": "ag"}], [local("start", "a")]),
                   AGENT_REPLY.encode()),
         "join": (join, join_oracle(JOIN_ITEMS)),
+        # Two result files: the second agent's prompt is the first one's reply.
+        "agents": (wf([lit("ask", "ask"), {"id": "ag", "kind": "agent"}],
+                      [{"id": "start", "nodeId": "ask"}, {"id": "a", "nodeId": "ag"}, {"id": "b", "nodeId": "ag"}],
+                      [local("start", "a"), local("a", "b")]),
+                   SECOND_REPLY.encode()),
         "failed": (wf([lit("seed", "go"), {"id": "bad", "kind": "fail"}],
                       [{"id": "start", "nodeId": "seed"}, {"id": "end", "nodeId": "bad"}], [local("start", "end")]),
                    None),
@@ -75,7 +82,8 @@ def workflows():
 CASES = [("literal", "literal", 11), ("pass", "pass", 12), ("agent", "agent", 13), ("join", "join", 14),
          ("failed", "failed", 15), ("swap_receipt", "literal", 21), ("swap_source", "literal", 22),
          ("swap_blob", "agent", 23), ("swap_binding", "literal", 24),
-         ("swap_journal", "literal", 25)]
+         ("swap_journal", "literal", 25), ("swap_source_same", "literal", 26), ("agents", "agents", 16),
+         ("swap_result_same", "agent", 27)]
 
 
 class Fixture:
@@ -92,12 +100,16 @@ class Fixture:
         claude.chmod(0o755)
         self.claude = claude
         (self.home / "script.json").write_text(json.dumps({
-            "rules": [{"prompt": "ask", "action": "reply", "text": AGENT_REPLY}],
+            "rules": [{"prompt": "ask", "action": "reply", "text": AGENT_REPLY},
+                      {"prompt": AGENT_REPLY, "action": "reply", "text": SECOND_REPLY}],
             "default": {"action": "exit", "code": 93}}))
         self.stores = {}
         self.expected = {}
         self.ids = {}
         self.flows = {}
+
+    def relative(self, path):
+        return path.relative_to(self.out).as_posix()
 
     def grant(self):
         return ["--authorize-launch", "--claude", str(self.claude), "--workdir", str(self.wd), "--home", str(self.home)]
@@ -130,10 +142,13 @@ class Fixture:
             expected = self.out / "expected" / name
             expected.parent.mkdir(exist_ok=True)
             expected.write_bytes(self.expected[name] or b"")
-            manifest.append(f"case {name} {self.ids[name]} {self.stores[name]} {expected}")
+            # Fields are split at spaces, so paths are relative to the fixture directory.
+            manifest.append(f"case {name} {self.ids[name]} {self.relative(self.stores[name])} {self.relative(expected)}")
         for name, target, flip in (("swap_receipt", "receipt", None), ("swap_binding", "binding", None), ("swap_journal", "journal", None),
                                    ("swap_source", "source", (b"start", b"stars")),
-                                   ("swap_blob", None, (b"green", b"hreen"))):
+                                   ("swap_source_same", "source", None),
+                                   ("swap_blob", None, (b"green", b"hreen")),
+                                   ("swap_result_same", None, None)):
             if name == "swap_journal":
                 run_dir = self.stores[name] / f"{self.ids[name]:016x}"
                 data = bytearray((run_dir / "journal").read_bytes())
@@ -141,7 +156,7 @@ class Fixture:
                 nxt = run_dir / "journal.next"
                 nxt.write_bytes(bytes(data))
                 nxt.chmod(0o600)
-                manifest.append(f"swap {name} {nxt} {run_dir / 'journal'}")
+                manifest.append(f"swap {name} {self.relative(nxt)} {self.relative(run_dir / 'journal')}")
                 continue
             host = self.host(name)
             if target is None:
@@ -153,7 +168,7 @@ class Fixture:
             nxt = host / (target + ".next")
             nxt.write_bytes(data)
             nxt.chmod(0o600)
-            manifest.append(f"swap {name} {nxt} {host / target}")
+            manifest.append(f"swap {name} {self.relative(nxt)} {self.relative(host / target)}")
         (self.out / "manifest.txt").write_text("\n".join(manifest) + "\n")
 
 

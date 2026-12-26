@@ -1828,18 +1828,15 @@ discovery_refuses_in_byte_order :: proc(t: ^testing.T) {
 // The steps of one copy, with every acquisition and release recorded.
 @(private = "file")
 Copy_Fake :: struct {
-	open_err, detail_err, select_err:    catalog.Error,
-	close_result:                        Copy_Close,
-	evidence_bad, finish_bad, write_bad: bool,
-	// The folders, and which of their releases, numbered from bit 0, fail.
-	folders:                             catalog.Verified_Root,
-	release_faults:                      u8,
-	folder_calls:                        int,
+	open_err, detail_err, select_err, close_err: catalog.Error,
+	evidence_bad, finish_bad, write_bad:         bool,
+	// The owner is consumed, and the folders are released, with an error.
+	close_bad, root_bad:                         bool,
 	outcome:                                     Copy_Outcome,
 	events:                                      [dynamic]string,
 	// Held until the matching release succeeds.
 	owner, detail, selection, root:              bool,
-	finishes, releases, closes, root_closes: int,
+	finishes, releases, closes, root_closes:     int,
 	// Writes made while the owner, detail, selection or root was held.
 	held_writes:                                 int,
 	out, err:                                    strings.Builder,
@@ -1903,30 +1900,22 @@ fake_release :: proc(ctx: rawptr) {
 }
 
 @(private = "file")
-fake_close :: proc(ctx: rawptr) -> Copy_Close {
+fake_close :: proc(ctx: rawptr) -> catalog.Close_State {
 	f := (^Copy_Fake)(ctx)
 	append(&f.events, "close")
 	f.closes += 1
-	f.owner = f.close_result == .Retained
-	return f.close_result
-}
-
-@(private = "file")
-fake_release_folder :: proc(ctx: rawptr, fd: i32) -> bool {
-	f := (^Copy_Fake)(ctx)
-	append(&f.events, fmt.tprintf("root:%d", fd))
-	bit := u8(1) << u8(f.folder_calls)
-	f.folder_calls += 1
-	return f.release_faults & bit == 0
+	f.owner = f.close_err != .None
+	if f.owner {return .Retained}
+	return .Cleanup_Failed if f.close_bad else .Closed
 }
 
 @(private = "file")
 fake_close_root :: proc(ctx: rawptr) -> bool {
 	f := (^Copy_Fake)(ctx)
+	append(&f.events, "root")
 	f.root_closes += 1
-	released := copy_release_folders(f.folders, f, fake_release_folder)
 	f.root = false
-	return released
+	return !f.root_bad
 }
 
 @(private = "file")
@@ -1961,10 +1950,12 @@ fake_prepare :: proc(f: ^Copy_Fake) {
 
 @(private = "file")
 Copy_Case :: struct {
-	fake:                             Copy_Fake,
-	status:                           int,
-	order, out, err:                  string,
-	finishes, releases, closes, held: int,
+	fake:                              Copy_Fake,
+	status:                            int,
+	order, out, err:                   string,
+	finishes, releases, closes, held:  int,
+	// A retained owner keeps the folders.
+	root_kept:                         bool,
 }
 
 @(test)
@@ -1972,45 +1963,34 @@ documents_copy_closes_the_owner_before_output :: proc(t: ^testing.T) {
 	published := Copy_Outcome{end = .Reported, report = {status = .Published}}
 	retained := Copy_Outcome{end = .Reported, report = {status = .Recovery_Required}}
 	retained.report.path_len = copy(retained.report.path[:], "/dest/.noko-copy-kept")
-	unconfined := Copy_Outcome{end = .Refused, message = "workflow definition identity cannot be proven"}
-	full :: "open,detail,select,callbacks,publish,finish,release,close,root:40,root:41,output"
-	kept :: "open,detail,select,callbacks,publish,finish,release,close,output"
-	folders :: "catalog folders did not close cleanly\n"
-	// Store is 40 and config 41, unless a case says otherwise.
+	unclean :: "published /dest/bundle but catalog cleanup failed\n"
+	full :: "open,detail,select,callbacks,publish,finish,release,close,root,output"
 	cases := []Copy_Case{
-		{fake = {close_result = .Closed, outcome = published}, status = 0, order = full, out = "/dest/bundle\n", finishes = 1, releases = 1, closes = 1},
-		{fake = {open_err = .Busy}, status = 1, order = "open,root:40,root:41,output", err = "catalog\n"},
-		{fake = {open_err = .Busy, release_faults = 1}, status = 1, order = "open,root:40,root:41,output", err = "catalog\n" + folders},
-		{fake = {close_result = .Closed, detail_err = .Missing}, status = 1, order = "open,detail,close,root:40,root:41,output", err = "unknown workflow 'one'\n", closes = 1},
-		// A cancellation keeps its status over a failed release.
-		{fake = {close_result = .Closed, detail_err = .Cancelled, release_faults = 3}, status = 130, order = "open,detail,close,root:40,root:41,output", err = "catalog\n" + folders, closes = 1},
-		{fake = {close_result = .Closed, evidence_bad = true, release_faults = 2}, status = 1, order = "open,detail,release,close,root:40,root:41,output", err = "catalog evidence does not match the source\n" + folders, releases = 1, closes = 1},
-		{fake = {close_result = .Closed, select_err = .Conflict}, status = 1, order = "open,detail,select,release,close,root:40,root:41,output", err = "catalog\n", releases = 1, closes = 1},
-		{fake = {close_result = .Closed, outcome = unconfined}, status = 1, order = "open,detail,select,callbacks,finish,release,close,root:40,root:41,output", err = "workflow definition identity cannot be proven\n", finishes = 1, releases = 1, closes = 1},
-		{fake = {close_result = .Closed, outcome = {end = .Reported, report = {status = .Exists}}}, status = 1, order = full, err = "destination already exists; use --overwrite\n", finishes = 1, releases = 1, closes = 1},
-		{fake = {close_result = .Closed, outcome = retained, release_faults = 3}, status = 1, order = full, err = "recovery required: inspect /dest/.noko-copy-kept\n" + folders, finishes = 1, releases = 1, closes = 1},
-		// The committed result is told first, then the failed cleanup.
-		{fake = {close_result = .Closed, outcome = published, finish_bad = true}, status = 1, order = full, out = "/dest/bundle\n", err = "catalog selection did not close cleanly\n", finishes = 1, releases = 1, closes = 1},
-		// Each release fault alone and both: every folder is tried once, the
-		// published result stays and nothing is retried.
-		{fake = {close_result = .Closed, outcome = published, release_faults = 1}, status = 1, order = full, out = "/dest/bundle\n", err = folders, finishes = 1, releases = 1, closes = 1},
-		{fake = {close_result = .Closed, outcome = published, release_faults = 2}, status = 1, order = full, out = "/dest/bundle\n", err = folders, finishes = 1, releases = 1, closes = 1},
-		{fake = {close_result = .Closed, outcome = published, release_faults = 3}, status = 1, order = full, out = "/dest/bundle\n", err = folders, finishes = 1, releases = 1, closes = 1},
-		// A consumed owner releases the folders although its own cleanup failed.
-		{fake = {close_result = .Cleanup_Failed, outcome = published}, status = 1, order = full, out = "/dest/bundle\n", err = "catalog did not close cleanly\n", finishes = 1, releases = 1, closes = 1},
-		{fake = {close_result = .Cleanup_Failed, outcome = published, release_faults = 1}, status = 1, order = full, out = "/dest/bundle\n", err = "catalog did not close cleanly\n" + folders, finishes = 1, releases = 1, closes = 1},
-		// A retained owner keeps both folders, and every write (path, newline,
-		// diagnostic, newline) sees them held.
-		{fake = {close_result = .Retained, outcome = published}, status = 1, order = kept, out = "/dest/bundle\n", err = "catalog did not close cleanly\n", finishes = 1, releases = 1, closes = 1, held = 4},
-		// One descriptor for both folders is released once.
-		{fake = {close_result = .Closed, outcome = published, folders = {store_fd = 40, config_fd = 40}}, status = 0, order = "open,detail,select,callbacks,publish,finish,release,close,root:40,output", out = "/dest/bundle\n", finishes = 1, releases = 1, closes = 1},
-		{fake = {close_result = .Closed, outcome = published, folders = {store_fd = 40, config_fd = 40}, release_faults = 1}, status = 1, order = "open,detail,select,callbacks,publish,finish,release,close,root:40,output", out = "/dest/bundle\n", err = folders, finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = published}, status = 0, order = full, out = "/dest/bundle\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {open_err = .Busy}, status = 1, order = "open,root,output", err = "catalog\n"},
+		{fake = {detail_err = .Missing}, status = 1, order = "open,detail,close,root,output", err = "unknown workflow 'one'\n", closes = 1},
+		{fake = {detail_err = .Cancelled}, status = 130, order = "open,detail,close,root,output", err = "catalog\n", closes = 1},
+		{fake = {evidence_bad = true}, status = 1, order = "open,detail,release,close,root,output", err = "catalog evidence does not match the source\n", releases = 1, closes = 1},
+		{fake = {select_err = .Conflict}, status = 1, order = "open,detail,select,release,close,root,output", err = "catalog\n", releases = 1, closes = 1},
+		{fake = {outcome = {end = .Refused, message = "workflow definition identity cannot be proven"}}, status = 1, order = "open,detail,select,callbacks,finish,release,close,root,output", err = "workflow definition identity cannot be proven\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = {end = .Reported, report = {status = .Exists}}}, status = 1, order = full, err = "destination already exists; use --overwrite\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = retained}, status = 1, order = full, err = "recovery required: inspect /dest/.noko-copy-kept\n", finishes = 1, releases = 1, closes = 1},
+		// The publication is told together with the failed cleanup, and stdout
+		// stays empty: the command did not succeed.
+		{fake = {outcome = published, finish_bad = true}, status = 1, order = full, err = unclean, finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = published, close_bad = true}, status = 1, order = full, err = unclean, finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = published, root_bad = true}, status = 1, order = full, err = unclean, finishes = 1, releases = 1, closes = 1},
+		// A failed close was attempted once and the owner stays held with its
+		// folders: both writes (diagnostic, newline) see it.
+		{fake = {outcome = published, close_err = .Write_Failed}, status = 1, order = "open,detail,select,callbacks,publish,finish,release,close,output", err = unclean, finishes = 1, releases = 1, closes = 1, held = 2, root_kept = true},
+		// Any other result keeps its own diagnosis.
+		{fake = {outcome = {end = .Reported, report = {status = .Exists}}, root_bad = true}, status = 1, order = full, err = "destination already exists; use --overwrite\ncatalog cleanup failed\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {open_err = .Busy, root_bad = true}, status = 1, order = "open,root,output", err = "catalog\ncatalog cleanup failed\n"},
 		// A failed stream reports the publication; nothing is undone.
-		{fake = {close_result = .Closed, outcome = published, write_bad = true}, status = 1, order = full, out = "/dest/bundle", err = "published /dest/bundle but reporting failed\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = published, write_bad = true}, status = 1, order = full, out = "/dest/bundle", err = "published /dest/bundle but reporting failed\n", finishes = 1, releases = 1, closes = 1},
 	}
 	for c, i in cases {
 		f := c.fake
-		if f.folders == {} {f.folders = {store_fd = 40, config_fd = 41}}
 		fake_prepare(&f)
 		status := copy_complete({
 			ctx = &f, open = fake_open, detail = fake_detail, evidence = fake_evidence, select = fake_select,
@@ -2028,8 +2008,7 @@ documents_copy_closes_the_owner_before_output :: proc(t: ^testing.T) {
 		testing.expectf(t, order == c.order, "case %d: %s", i, order)
 		testing.expectf(t, strings.to_string(f.out) == c.out, "case %d: out %q", i, strings.to_string(f.out))
 		testing.expectf(t, strings.to_string(f.err) == c.err, "case %d: err %q", i, strings.to_string(f.err))
-		roots := 0 if f.close_result == .Retained && f.open_err == .None else 1
-		testing.expectf(t, f.finishes == c.finishes && f.releases == c.releases && f.closes == c.closes && f.root_closes == roots,
+		testing.expectf(t, f.finishes == c.finishes && f.releases == c.releases && f.closes == c.closes && f.root_closes == (0 if c.root_kept else 1),
 			"case %d: finish %d, release %d, close %d, root %d", i, f.finishes, f.releases, f.closes, f.root_closes)
 		testing.expectf(t, f.held_writes == c.held, "case %d: %d writes while held", i, f.held_writes)
 	}

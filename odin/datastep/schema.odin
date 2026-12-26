@@ -163,21 +163,27 @@ type_accepts :: proc(name: string, v: ^Value) -> bool {
 	case "number": return v.kind == .Number
 	case "boolean": return v.kind == .True || v.kind == .False
 	case "null": return v.kind == .Null
-	case "integer":
-		if v.kind != .Number {return false}
-		d, ok := decimal_of(v.text)
-		return ok && (d.count == 0 || d.exp >= 0)
 	}
 	return false
 }
 
+// type_accepts and "integer". A type list may name a type more than once, and
+// every visit of a number asks again, so each reading of the spelling is paid.
 @(private)
-matches_type :: proc(kind, v: ^Value) -> bool {
-	if kind.kind == .String {return type_accepts(kind.text, v)}
+charged_accepts :: proc(w: ^Work, name: string, v: ^Value) -> (ok: bool, r: Reason) {
+	if name != "integer" {return type_accepts(name, v), .None}
+	if v.kind != .Number {return false, .None}
+	d, good := decimal_scan(w, v.text) or_return
+	return good && (d.count == 0 || d.exp >= 0), .None
+}
+
+@(private)
+matches_type :: proc(w: ^Work, kind, v: ^Value) -> (ok: bool, r: Reason) {
+	if kind.kind == .String {return charged_accepts(w, kind.text, v)}
 	for item in kind.items {
-		if type_accepts(item.text, v) {return true}
+		if charged_accepts(w, item.text, v) or_return {return true, .None}
 	}
-	return false
+	return false, .None
 }
 
 @(private)
@@ -242,7 +248,10 @@ validate_array :: proc(w: ^Work, schema, v: ^Value) -> (ok: bool, r: Reason) {
 @(private)
 validate_schema :: proc(w: ^Work, schema, v: ^Value) -> (ok: bool, r: Reason) {
 	tick(w) or_return
-	if kind, has := member(schema, "type"); has && !matches_type(kind, v) {return false, .None}
+	if kind, has := member(schema, "type"); has {
+		matched := matches_type(w, kind, v) or_return
+		if !matched {return false, .None}
+	}
 	if expected, has := member(schema, "const"); has {
 		same := json_equal(w, expected, v, false) or_return
 		if !same {return false, .None}
@@ -270,15 +279,21 @@ validate_schema :: proc(w: ^Work, schema, v: ^Value) -> (ok: bool, r: Reason) {
 			if !within(schema, "minLength", "maxLength", graphemes) {return false, .None}
 		}
 	case .Number:
-		x, good := decimal_of(v.text)
+		// Each visit reads both spellings again, however the parser charged them
+		// once, so every scan and the digit comparison are charged as they run.
+		x, good := decimal_scan(w, v.text) or_return
 		if !good {return false, .Input}
 		if low, has := member(schema, "minimum"); has {
-			y, ok2 := decimal_of(low.text)
-			if !ok2 || decimal_cmp(x, y) < 0 {return false, .None}
+			y, ok2 := decimal_scan(w, low.text) or_return
+			if !ok2 {return false, .None}
+			order := decimal_compare(w, x, y) or_return
+			if order < 0 {return false, .None}
 		}
 		if high, has := member(schema, "maximum"); has {
-			y, ok2 := decimal_of(high.text)
-			if !ok2 || decimal_cmp(x, y) > 0 {return false, .None}
+			y, ok2 := decimal_scan(w, high.text) or_return
+			if !ok2 {return false, .None}
+			order := decimal_compare(w, x, y) or_return
+			if order > 0 {return false, .None}
 		}
 	}
 	for name in ([?]string{"anyOf", "oneOf", "allOf"}) {

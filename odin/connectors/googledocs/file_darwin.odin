@@ -3,6 +3,7 @@ package connector_googledocs
 
 import "core:strings"
 import "core:sys/posix"
+import transport "../transport"
 
 @(private)
 Target :: enum u8 {
@@ -12,50 +13,40 @@ Target :: enum u8 {
 }
 
 // The whole input file, owned by the caller (delete). It must be a regular file
-// of at most limit bytes; a link or a pipe is refused without blocking. It is in
-// memory once: the buffer has the size of the file.
+// of at most limit bytes; a link or a pipe is refused without blocking. A file
+// that shrank or grew since its size was read is refused. It is in memory once:
+// the buffer has the size of the file. source is for tests.
 @(private)
-read_input :: proc(path: string, limit: u64, allocator := context.allocator) -> (data: []u8, st: Status) {
+read_input :: proc(path: string, limit: u64, allocator := context.allocator, source: transport.Source = {}) -> (data: []u8, st: Status) {
 	name, nerr := strings.clone_to_cstring(path, allocator)
 	if nerr != nil {return nil, .Memory}
 	fd := posix.open(name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	delete(name, allocator)
 	if fd < 0 {return nil, .Invalid_Argument}
-	defer posix.close(fd)
+	buffer: []u8
 	info: posix.stat_t
-	if posix.fstat(fd, &info) != .OK || !posix.S_ISREG(info.st_mode) || info.st_size < 0 {return nil, .Invalid_Argument}
-	if u64(info.st_size) > limit {return nil, .Input_Too_Large}
-	buffer, berr := make([]u8, int(info.st_size), allocator)
-	if berr != nil {return nil, .Memory}
-	published := false
-	defer if !published {delete(buffer, allocator)}
-	n := 0
-	for n < len(buffer) {
-		room := len(buffer) - n
-		got := posix.read(fd, raw_data(buffer[n:]), uint(room))
-		if got < 0 && posix.errno() == .EINTR {continue}
-		if got < 0 {return nil, .Invalid_Argument}
-		if got == 0 {break}
-		n += int(got)
-	}
-	// One more byte shows that the file grew.
-	if n == len(buffer) {
-		extra: [1]u8
-		for {
-			got := posix.read(fd, raw_data(extra[:]), 1)
-			if got < 0 && posix.errno() == .EINTR {continue}
-			if got < 0 {return nil, .Invalid_Argument}
-			if got > 0 {return nil, u64(n) >= limit ? .Input_Too_Large : .Invalid_Argument}
-			break
+	st = .Invalid_Argument
+	if posix.fstat(fd, &info) == .OK && posix.S_ISREG(info.st_mode) && info.st_size >= 0 {
+		if u64(info.st_size) > limit {
+			st = .Input_Too_Large
+		} else if made, berr := make([]u8, int(info.st_size), allocator); berr != nil {
+			st = .Memory
+		} else {
+			buffer = made
+			switch transport.read_exact(i32(fd), buffer, source) {
+			case .Ok:    st = .Ok
+			case .Grown: st = u64(len(buffer)) >= limit ? .Input_Too_Large : .Invalid_Argument
+			case .Short, .Failed:
+			}
 		}
-		published = true
-		return buffer, .Ok
 	}
-	// The file got shorter: copy, so that the caller can delete what it gets.
-	exact, eerr := make([]u8, n, allocator)
-	if eerr != nil {return nil, .Memory}
-	copy(exact, buffer[:n])
-	return exact, .Ok
+	// A failed close leaves the read in doubt.
+	if posix.close(fd) != .OK && st == .Ok {st = .Invalid_Argument}
+	if st != .Ok {
+		delete(buffer, allocator)
+		return nil, st
+	}
+	return buffer, .Ok
 }
 
 // What is at path, without following a final link.

@@ -13,8 +13,74 @@ import transport "../transport"
 @(private)
 MAX_RESULTS :: 100
 
+// What one listed child says about the title that is looked for.
+@(private)
+Child :: enum u8 {
+	Other,   // certainly not that page: another type, another title, or gone
+	Wanted,
+	Unclear, // it could be that page, so the listing cannot prove a miss
+}
+
+@(private = "file")
+child_of :: proc(item: json.Value, title: string) -> (block: json.Object, is: Child) {
+	object, is_block := item.(json.Object)
+	if !is_block {return nil, .Unclear}
+	kind, has_kind := object["type"].(json.String)
+	if !has_kind {return nil, .Unclear}
+	if kind != "child_page" {return nil, .Other}
+	gone := false
+	for key in ([?]string{"archived", "in_trash"}) {
+		raw, present := object[key]
+		if !present {continue}
+		flag, is_flag := raw.(json.Boolean)
+		if !is_flag {return nil, .Unclear}
+		gone = gone || bool(flag)
+	}
+	if gone {return nil, .Other}
+	child, _ := object["child_page"].(json.Object)
+	text, titled := child["title"].(json.String)
+	if !titled {return nil, .Unclear}
+	return object, text == title ? .Wanted : .Other
+}
+
+// The continuation of a listing that will be followed, copied out of the page's
+// arena: 1 to MAX_CURSOR bytes, so that neither the copy nor the next address
+// grows with what an answer says. The caller owns next.
+@(private)
+followed_cursor :: proc(page: json.Object, allocator := context.allocator) -> (next: string, st: Status) {
+	cursor, has_cursor := page["next_cursor"].(json.String)
+	if !has_cursor || len(cursor) == 0 || len(cursor) > MAX_CURSOR {return "", .Bad_Response}
+	copied, err := strings.clone(cursor, allocator)
+	if err != nil {return "", .Memory}
+	return copied, .Ok
+}
+
+// The address of one page of the children of id. cursor "" is the first page.
+@(private)
+put_children_path :: proc(path: ^Sink, id, cursor: string) {
+	put(path, "blocks/", id, "/children?page_size=100")
+	if cursor != "" {
+		put(path, "&start_cursor=")
+		encode_query(path, cursor)
+	}
+}
+
+// What follows one read page: another request, or why there is none.
+@(private)
+listing_advance :: proc(pager: ^transport.Pager, cursor: string, bytes: int) -> Fault {
+	switch transport.pager_advance(pager, cursor, u64(bytes)) {
+	case .More:
+	case .Limit:  return fault_of(.Scan_Limit)
+	case .Memory: return fault_of(.Memory)
+	case .Cycle, .Done:
+		return fault_of(.Bad_Response)
+	}
+	return fault_of(.Ok)
+}
+
 // The next cursor of one page of children. id is set, and done, when the page
-// holds a child page with that title.
+// holds a child page with that title. A page without it that has an unreadable
+// entry is Bad_Response: a write must not take it for a miss.
 @(private)
 scan_children :: proc(title: string, body: []u8, id: ^Id) -> (next: string, done: bool, st: Status) {
 	arena: mem.Dynamic_Arena
@@ -25,26 +91,24 @@ scan_children :: proc(title: string, body: []u8, id: ^Id) -> (next: string, done
 	results, is_array := page["results"].(json.Array)
 	more, is_bool := page["has_more"].(json.Boolean)
 	if !is_array || !is_bool || len(results) > MAX_RESULTS {return "", false, .Bad_Response}
+	unclear := false
 	for item in results {
-		block, is_block := item.(json.Object)
-		if !is_block {continue}
-		kind, _ := block["type"].(json.String)
-		archived, _ := block["archived"].(json.Boolean)
-		trashed, _ := block["in_trash"].(json.Boolean)
-		child, _ := block["child_page"].(json.Object)
-		text, titled := child["title"].(json.String)
-		if kind != "child_page" || bool(archived) || bool(trashed) || !titled || text != title {continue}
-		found, has_id := block["id"].(json.String)
-		if !has_id || !id_set(id, found) {return "", false, .Bad_Response}
-		return "", true, .Ok
+		block, is := child_of(item, title)
+		switch is {
+		case .Other:
+		case .Unclear:
+			unclear = true
+		case .Wanted:
+			found, has_id := block["id"].(json.String)
+			if !has_id || !id_set(id, found) {return "", false, .Bad_Response}
+			return "", true, .Ok
+		}
 	}
+	if unclear {return "", false, .Bad_Response}
 	if !bool(more) {return "", true, .Ok}
-	cursor, has_cursor := page["next_cursor"].(json.String)
-	if !has_cursor || cursor == "" {return "", false, .Bad_Response}
 	// The arena ends with this procedure.
-	copied, err := strings.clone(cursor)
-	if err != nil {return "", false, .Memory}
-	return copied, false, .Ok
+	next, st = followed_cursor(page)
+	return next, false, st
 }
 
 // The child page of parent with exactly that title.
@@ -59,13 +123,11 @@ look_for_child :: proc(s: ^Session, parent, title: string) -> (id: Id, found: bo
 		if stopped(s.env) {return {}, false, fault_of(.Cancelled)}
 		path: Sink
 		defer sink_destroy(&path)
-		put(&path, "blocks/", parent, "/children?page_size=100")
-		when MUTANT != "cursor_dropped" {
-			if cursor != "" {
-				put(&path, "&start_cursor=")
-				encode_query(&path, cursor)
-			}
+		follow := cursor
+		when MUTANT == "cursor_dropped" {
+			follow = ""
 		}
+		put_children_path(&path, parent, follow)
 		if path.failed {return {}, false, fault_of(.Memory)}
 		resp, cf := call(s, {http = .Get, path = sink_text(&path)})
 		defer transport.response_destroy(&resp)
@@ -75,13 +137,7 @@ look_for_child :: proc(s: ^Session, parent, title: string) -> (id: Id, found: bo
 		if done {return id, id.n > 0, fault_of(.Ok)}
 		delete(cursor)
 		cursor = next
-		switch transport.pager_advance(&pager, cursor, u64(len(resp.body))) {
-		case .More:
-		case .Limit:  return {}, false, fault_of(.Scan_Limit)
-		case .Memory: return {}, false, fault_of(.Memory)
-		case .Cycle, .Done:
-			return {}, false, fault_of(.Bad_Response)
-		}
+		if a := listing_advance(&pager, cursor, len(resp.body)); a.status != .Ok {return {}, false, a}
 	}
 }
 
@@ -175,7 +231,7 @@ fetch_file :: proc(env: ^Env, url: string) -> (transport.Response, Fault) {
 	})
 	f := fault_of(.Ok)
 	if failure.code != .None {
-		f = classify(failure.code, failure.status, failure.retry_after, "", nil, "", 0)
+		f = classify(failure.code, failure.status, failure.retry_after, "", nil, nil, 0)
 		// The address came from Notion, so a refused one is no mistake of the user.
 		if f.status == .Invalid_Argument {f = fault_of(.Download_Failed)}
 		// An answer that was not a 2xx is a failed download, whatever it was.
