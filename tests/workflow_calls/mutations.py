@@ -5,6 +5,7 @@ copy must pass every one of those checks first. The checkout is never edited.
 The runner, its verdicts and the logs are those of
 tests/command_steps/mutations.py."""
 import importlib.util
+from contextlib import nullcontext
 from pathlib import Path
 import shutil
 import sys
@@ -14,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cm)
+
+_trace_spec = importlib.util.spec_from_file_location("call_cancel_trace", Path(__file__).with_name("cancel_trace.py"))
+_trace = importlib.util.module_from_spec(_trace_spec)
+_trace_spec.loader.exec_module(_trace)
 
 
 def stage(work, name):
@@ -26,16 +31,22 @@ def stage(work, name):
     return copy
 
 
-def case(name):
+def case(name, traced=False):
     """One group of check.py against a driver built from the staged sources."""
     def run(copy):
         out = copy / "driver-bin"
-        code, text = cm.sh(["odin", "build", "odin/runhost/tests/driver", *cm.check_modes.plain(),
-                            "-define:RUNHOST_DRIVER=true", "-out:" + str(out)], copy)
+        with _trace.instrument(copy) if traced else nullcontext():
+            code, text = cm.sh(["odin", "build", "odin/runhost/tests/driver", *cm.check_modes.plain(),
+                                "-define:RUNHOST_DRIVER=true", "-out:" + str(out)], copy)
         if code != 0:
             return code, "BUILD FAILED " + text
-        return cm.sh([sys.executable, "-B", "tests/workflow_calls/check.py", "case", name, str(out),
-                      str(copy / "scratch")], copy)
+        code, text = cm.sh([sys.executable, "-B", "tests/workflow_calls/check.py", "case", name, str(out),
+                            str(copy / "scratch")], copy)
+        if traced and code == 1:
+            failures = [line for line in text.splitlines() if line.startswith("FAIL ")]
+            if len(failures) != 1 or not failures[0].startswith("FAIL the child row is cancelled "):
+                return 2, text
+        return code, text
     return cm.judged_by_case(run, "workflow_calls", name)
 
 
@@ -57,9 +68,9 @@ CONTROLS = [
      "bits = s.calls.tree.callees.needs\n",
      "return plan_needs(s.plan)\n",
      case("refusals"), "the tree needs the commands grant"),
-    ("M6 the report does not wait for children", "odin/runhost/call_view_darwin.odin",
-     "if terminal {drain_slots(s)}", "if terminal {}",
-     case("cancel"), "the child row is cancelled"),
+    *((f"M6 trial {trial}: the report does not wait for children", "odin/runhost/call_view_darwin.odin",
+        "if terminal {drain_slots(s)}", "if terminal {}",
+        case("traced-cancel", traced=True), "the child row is cancelled") for trial in (1, 2, 3)),
     ("M7 the frozen file is not compared", "odin/runhost/call_tree_darwin.odin",
      "if reason != .None || sha256(buf[:n]) != s.binding_fp {", "if reason != .None {",
      case("tampered"), "a tampered callees file is refused"),

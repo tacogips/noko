@@ -150,7 +150,7 @@ session_row :: proc(home: string, n: u64, report: ^runhost.Report) -> (row: Sess
 		path, ok := runhome.root(home, n, path_buf[:])
 		if ok {
 			report^ = {}
-			_ = runhost.status_snapshot({"--store", path, "--run-id", runhome.number_text(n, &digits)}, report)
+			_ = runhost.status_summary({"--store", path, "--run-id", runhome.number_text(n, &digits)}, report)
 			code := string(report.code[:report.code_len])
 			evidence.busy = strings.has_prefix(code, "busy")
 			if report.kind == .View_Report {

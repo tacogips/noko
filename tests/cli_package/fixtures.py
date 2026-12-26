@@ -35,7 +35,7 @@ def build(out, name):
     flags = [f"-define:FIXTURE_MODE={mode}"]
     if version:
         flags.append(f"-define:FIXTURE_VERSION={version}")
-    subprocess.run(["odin", "build", "tests/cli_package/fixture", "-vet", check_modes.tool(), *flags,
+    subprocess.run(["odin", "build", "tests/cli_package/fixture", "-vet", check_modes.tool(), "-minimum-os-version:26.0", *flags,
                     f"-out:{program}"], cwd=ROOT, check=True, timeout=TIMEOUT)
     shutil.copy2(program, directory / "noko-storage")
 

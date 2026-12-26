@@ -26,6 +26,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
 CATALOG = ROOT / "packaging" / "homebrew" / "units.toml"
 BREW = HERE / "brew.rb"
 TIMEOUT = 1800
@@ -600,6 +602,10 @@ def main():
     if any(WORK.iterdir()):
         print(f"cli_package: {WORK} is not empty", file=sys.stderr)
         return 1
+    WORK = private_scratch(WORK, plain=True)
+    if not args.only:
+        from scratch_check import controls
+        controls(private_scratch(WORK, plain=True))
     failures = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         for name, error in pool.map(run_case, names):

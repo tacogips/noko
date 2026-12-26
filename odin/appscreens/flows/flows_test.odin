@@ -1976,7 +1976,8 @@ native_install_refuses_a_swapped_source :: proc(t: ^testing.T) {
 	}
 	for root, i in ([]string{"a", "b"}) {
 		index := `{"packages":[{"name":"app","directory":"app","version":"1.0.0"}]}`
-		manifest := `{"name":"app","version":"1.0.0","workflowDirectory":".","dependencies":[]}`
+		digest := "sha256:0561a0d3cf45a3c30639a70ea12e09b7554a5d462c560a3a65a42f34ed672143" if i == 0 else "sha256:c1815ce8ffdf41e49fd1f23d346f5a3698bdd39b09fba7f76766eae04d71a98d"
+		manifest := fmt.tprintf(`{{"name":"app","version":"1.0.0","workflowDirectory":".","dependencies":[],"integrity":{{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":"%s"}}}}`, digest)
 		definition := `{"id":"app","nodes":[]}` if i == 0 else `{"id":"app","nodes":[],"description":"other"}`
 		if !put_file(t, fmt.tprintf("%s/%s/registry-index.json", home, root), index) {return}
 		if !put_file(t, fmt.tprintf("%s/%s/app/noko-package.json", home, root), manifest) {return}

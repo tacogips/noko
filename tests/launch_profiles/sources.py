@@ -30,9 +30,9 @@ IMPORTED_PACKAGES = ("tests/web_auth_accounts/authenticator", "tests/graphql_loo
 PROFILE_FILE = "odin/runhost/profile.odin"
 # The production digest of the earlier model, and the scratch substitution that
 # makes a reader treat EARLIER as that model. Writers never take this edit.
-PIN_LINE = 'HISTORICAL_CLAUDE_MODEL_SHA256 :: "c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949"\n'
+PIN_LINE = 'HISTORICAL_V1_MODEL_SHA256 :: "c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949"\n'
 READER_EDIT = (PROFILE_FILE, PIN_LINE,
-               f'HISTORICAL_CLAUDE_MODEL_SHA256 :: "{hashlib.sha256(EARLIER.encode()).hexdigest()}"\n')
+               f'HISTORICAL_V1_MODEL_SHA256 :: "{hashlib.sha256(EARLIER.encode()).hexdigest()}"\n')
 # The one production line that picks the version of a new manifest.
 VERSION_LINE = "\tm.version = PROFILE_MANIFEST_VERSION\n"
 # The one decoder rule that treats an earlier version 1 model as history.

@@ -55,14 +55,14 @@ stamp :: proc(user: rawptr, home: string, n: u64) -> Stamp {
 	}
 }
 
-// status_snapshot sets SIGPIPE to ignore for the process, which the app wants.
+// status_summary sets SIGPIPE to ignore for the process, which the app wants.
 @(private = "file")
 status :: proc(user: rawptr, home: string, n: u64, report: ^runhost.Report) {
 	root_buf: [approot.MAX_PATH]u8
 	path, ok := runhome.root(home, n, root_buf[:])
 	if !ok {return}
 	digits: [runhome.MAX_NAME]u8
-	_ = runhost.status_snapshot({"--store", path, "--run-id", runhome.number_text(n, &digits)}, report)
+	_ = runhost.status_summary({"--store", path, "--run-id", runhome.number_text(n, &digits)}, report)
 }
 
 // Waits about a second for a live run. A run without an owner gets signal

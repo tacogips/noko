@@ -84,6 +84,10 @@ CONTROLS = [
     ("M11 a comparison is not charged", "odin/datastep/number.odin",
      "scan_charge(&meter, 2*(limit-i)) or_return", "_ = meter",
      cm.unit("datastep", "a_long_comparison_is_charged_and_polled"), "a_long_comparison_is_charged_and_polled"),
+    ("M12 gather reverses validated results", "odin/datastep/gather.odin",
+     "items_value := mk_array(w, out[:]) or_return",
+     "for i in 0 ..< len(out) / 2 {out[i], out[len(out)-1-i] = out[len(out)-1-i], out[i]}\n\titems_value := mk_array(w, out[:]) or_return",
+     case("gather"), "gather returns the items in batch order"),
 ]
 
 

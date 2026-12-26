@@ -261,14 +261,14 @@ load_output :: proc(r: ^Reader, run: u64, header: rs.Header, entry: runtrace.Att
 	case .Read:
 	}
 	if n < 0 || n > limit || n != int(entry.output.size) {return .Damaged}
-	when MUTANT != "trust_output" {
-		digest: [32]u8
-		hash: sha2.Context_256
-		sha2.init_256(&hash)
-		sha2.update(&hash, r.output[:n])
-		sha2.final(&hash, digest[:])
-		if digest != entry.output.hash {return .Damaged}
-	}
+	digest: [32]u8
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	sha2.update(&hash, r.output[:n])
+	sha2.final(&hash, digest[:])
+	trusted := digest == entry.output.hash
+	when MUTANT == "trust_output" {trusted = true}
+	if !trusted {return .Damaged}
 	if !fr.text_ok(r.output[:n], limit) {return .Damaged}
 	r.output_n = n
 	return .Shown

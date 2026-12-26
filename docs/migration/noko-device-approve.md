@@ -308,7 +308,7 @@ Lean is not needed: both new decisions are finite tables, and the native tests l
 2. Refuse a waiting device by code; poll 410. Approve it again: exit 1.
 3. Unknown user, disabled user, unknown device, wrong length, missing and relative device root, missing origin: exact stderr and exit, and the device still polls `pending`.
 4. Restart on the same port: a signed-in device stays signed in. Restart without the device root: signed out. Restart with it: signed in again.
-5. While one thread polls a waiting device 200 times, run `noko auth devices` 20 times. Every poll is 200. This covers invariant 7. It is a stress test, not a proof of the race.
+5. While one thread polls a waiting device 200 times, run `noko auth devices` 20 times. Require a pending reply or an exact service-unavailable response backed by a matching listener SQLITE_BUSY step, restored timeout and an overlapping command. A held writer must produce that refusal and polling must recover after release. Separately run 20 commands followed by 10 idle polls each on the stock executable and require all 200 pending replies.
 6. Neither output nor any file below the two stores contains a secret or token.
 
 ### Mutation controls

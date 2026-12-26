@@ -62,7 +62,8 @@ scan :: proc(c: ^Commit_Run, mode: Mode) -> (found: Scan, p: Problem) {
 	message, ok := concat(c, "noko-git-step:", c.at.token)
 	grep, ok2 := concat(c, "--grep-reflog=", message)
 	if !ok || !ok2 {return {}, refuse(.Memory)}
-	end := git_run(r, {"log", "--walk-reflogs", "--fixed-strings", grep, "--format=%H%x00%gD%x00%gs", "--branches"},
+	// Use fully qualified ref selection so %gD can be compared with symbolic-ref.
+	end := git_run(r, {"log", "--walk-reflogs", "--fixed-strings", grep, "--format=%H%x00%gD%x00%gs", "--glob=refs/heads/*"},
 		nil, nil, mode)
 	#partial switch end.status {
 	case .Ok:

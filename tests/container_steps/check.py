@@ -32,6 +32,8 @@ import traceback
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
 
 # The harness of the command checks: private HOME, store and binary.
 _spec = importlib.util.spec_from_file_location("command_checks", ROOT / "tests" / "command_steps" / "check.py")
@@ -41,7 +43,11 @@ expect, view, cause, describe = cs.expect, cs.view, cs.cause, cs.describe
 TIMEOUT = cs.TIMEOUT
 
 BASE_COMMIT = "9b6f091c003b09ae7ef76bc98b7a0dd85127aa21"
-PYTHON = os.path.realpath(sys.executable)
+PYTHON = sys.executable
+if any(c.isspace() for c in PYTHON):
+    interpreter = private_scratch(ROOT, plain=True) / "python"
+    interpreter.symlink_to(PYTHON)
+    PYTHON = str(interpreter)
 ENDPOINT = "unix:///private/fake.sock"
 IMAGE_ID = "sha256:" + "a" * 64
 INFO_FORMAT = "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}\n{{.DockerRootDir}}"
@@ -63,9 +69,9 @@ STOP_SECONDS = 90
 class Box(cs.Home):
     """A command Home with a private directory holding the fake engine."""
 
-    def __init__(self, binary, scratch, name):
+    def __init__(self, binary, scratch, name, engine_dir="bin"):
         super().__init__(binary, scratch, name)
-        self.bin = self.root / "bin"
+        self.bin = self.root / engine_dir
         for part in (self.bin, self.bin / "boxes", self.bin / "marks"):
             part.mkdir(mode=0o700)
         self.engine = self.bin / "docker"
@@ -139,10 +145,14 @@ class Box(cs.Home):
     def stop(self, what, left=None):
         """Asks every guest of the case to end, by the file the stubborn ones
         look for, and waits for the listed ones."""
-        left = self.guests() if left is None else left
+        left = sorted(set(self.guests()) | (self.released_ids() - self.retired)) if left is None else left
         (self.bin / "stop").write_text("")
         expect(not cs.left_alive(left, STOP_SECONDS), "%s: guests survive the stop %r" % (what, left))
         self.retired.update(left)
+
+    def released_ids(self):
+        return {int(mark.name.removeprefix("released."))
+                for mark in (self.bin / "marks").glob("released.*")}
 
     def released(self):
         """The listed guests that run their actions. A guest that is only listed
@@ -162,8 +172,11 @@ class Box(cs.Home):
     def close(self, what, leftover=False):
         """Stops what is still listed. A guest nobody expected is a failure."""
         left = self.guests()
-        expect(bool(left) == leftover, "%s: guests left %r" % (what, left))
-        self.stop(what, left)
+        released = self.released_ids() - self.retired
+        try:
+            expect(bool(left) == leftover, "%s: guests left %r" % (what, left))
+        finally:
+            self.stop(what, sorted(set(left) | released))
 
     def empty_store(self):
         return not any(p.name != "owner.lock" for p in self.store.iterdir())
@@ -278,7 +291,7 @@ def case_values(binary, scratch):
 
 
 def case_arguments(binary, scratch):
-    h = Box(binary, scratch, "arguments")
+    h = Box(binary, scratch, "arguments", engine_dir="engine bin")
     plan = h.plan(box("say", "ok", "ignore", "a b", "$HOME", "", "*", cwd="/srv/work",
                       workspace={"mode": "ephemeral"}, resources={"cpuMax": 2, "memoryMaxMb": 64, "pidsMax": 16},
                       env=[{"name": "A", "value": "1 $HOME"}]))
@@ -447,11 +460,17 @@ def removals(h, since=0):
 
 def case_timeout(binary, scratch):
     h = Box(binary, scratch, "timeout")
-    done = h.run(h.plan(box("stubborn", timeoutMs=15000)))
-    result = failure(done) or {}
-    expect(cause(done) == "failed" and result.get("status") == "timed_out", "a timeout " + describe(done))
-    expect(removals(h) == [r["name"] for r in h.runs()] and len(h.runs()) == 1, "one rm of that name %r" % h.verbs())
-    h.close("timeout")
+    try:
+        done = h.run(h.plan(box("stubborn", timeoutMs=15000)))
+        result = failure(done) or {}
+        expect(cause(done) == "failed" and result.get("status") == "timed_out", "a timeout " + describe(done))
+        expect(removals(h) == [r["name"] for r in h.runs()] and len(h.runs()) == 1,
+               "one rm of that name %r" % h.verbs())
+        released = h.released_ids()
+        expect(len(released) == 1, "timeout released exactly one guest")
+        expect(all(h.gone(pid) for pid in sorted(released)), "the timed out guest survived removal")
+    finally:
+        h.close("timeout")
 
 
 def case_stopping(binary, scratch, how):
@@ -470,6 +489,7 @@ def case_stopping(binary, scratch, how):
         done = subprocess.CompletedProcess([], child.returncode, out, err)
         want = "timeout" if how == "run_deadline" else "cancelled"
         expect(cause(done) == want, how + " " + describe(done))
+        expect(h.released_ids() == {guest}, how + " released exactly the observed guest")
         expect(h.gone(guest), how + " removes the container")
         expect(removals(h) == [r["name"] for r in h.runs()] and len(h.runs()) == 1, how + " one rm %r" % h.verbs())
     finally:
@@ -560,7 +580,9 @@ def case_sweep_fails(binary, scratch):
 
 def case_other_engine(binary, scratch):
     h = Box(binary, scratch, "other_engine")
-    killed(h, h.plan(box("stubborn", repeatable=True)))
+    # If a faulty resume restarts the guest, it must reach the refusal
+    # assertions without waiting for another stubborn process to expire.
+    killed(h, h.plan(box("first", "unexpected restart", repeatable=True)), mark="first")
     try:
         stored, before = h.snapshot(), len(h.calls())
         done = h.call("resume", *h.grant(), env={"DOCKER_HOST": "unix:///private/other.sock"})
@@ -791,7 +813,7 @@ def one_case(name, binary, scratch):
         case_stopping(binary, scratch, name)
         return
     table = {"values": case_values, "other_engine": case_other_engine, "killed_repeat": case_killed_repeat,
-             "settle_only": case_settle_only}
+             "settle_only": case_settle_only, "timeout": case_timeout}
     table[name](binary, scratch)
 
 
@@ -806,7 +828,7 @@ def main():
         mode, binary, scratch = sys.argv[1], str(Path(sys.argv[2]).resolve()), Path(sys.argv[3]).resolve()
     else:
         sys.exit(__doc__)
-    if " " in PYTHON:
+    if any(c.isspace() for c in PYTHON):
         sys.exit("container_steps: the fake engine needs a Python path without spaces, got " + PYTHON)
     scratch.mkdir(parents=True, exist_ok=True)
     if mode.startswith("case "):

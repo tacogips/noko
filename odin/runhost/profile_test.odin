@@ -297,7 +297,7 @@ legacy_inspect :: proc(data: []u8) -> (Profile_Inspection, bool) {
 test_historical_claude_digest_is_pinned :: proc(t: ^testing.T) {
 	testing.expect_value(
 		t,
-		string(HISTORICAL_CLAUDE_MODEL_SHA256),
+		string(HISTORICAL_V1_MODEL_SHA256),
 		"c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949",
 	)
 	// The synthetic name is not the pinned model: without the test digest its

@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests"))
 import owned  # noqa: E402
 import verdicts  # noqa: E402
+from private_scratch import private_scratch  # noqa: E402
 RUN = Path(sys.argv[1]).resolve()
 SEED = Path(sys.argv[2]).resolve()
 BINARIES = [Path(p).resolve() for p in sys.argv[3:] if p]  # the optimized build is empty outside a release check
@@ -201,13 +202,14 @@ def r2(module, binary, label):
 
 
 def r3(module, binary, label):
-    r = Research(module, binary, "r3")
-    r.script([{"prompt": PLAN, "action": "exit", "code": 7}], {"action": "reply", "text": drone_request()})
-    result = r.run("research", "evidence")
-    check(result.returncode == 1 and "research drone failed: FailedError" in result.stderr, f"R3 message {label}",
-          result.stderr)
-    check(len(drone_rows(r.store)) == 1, f"R3 one drone row {label}", drone_rows(r.store))
-    check(r.threads() == [], f"R3 no thread {label}")
+    for action, message in (("error_result", "FailedError: "), ("exit", "Unknown: outcome_unknown")):
+        r = Research(module, binary, f"r3-{action}")
+        r.script([{"prompt": PLAN, "action": action, "code": 7}], {"action": "reply", "text": drone_request()})
+        result = r.run("research", "evidence")
+        check(result.returncode == 1 and f"research drone failed: {message}" in result.stderr,
+              f"R3 message {action} {label}", result.stderr)
+        check(len(drone_rows(r.store)) == 1, f"R3 one drone row {action} {label}", drone_rows(r.store))
+        check(r.threads() == [], f"R3 no thread {action} {label}")
 
 
 def r4(module, binary, label):
@@ -505,6 +507,7 @@ def guarded(label, function, *args):
 
 
 def main():
+    global RUN
     try:
         names = verdicts.selection(ONLY, [*RESEARCH, *MESH], "NOKO_RESEARCH_MESH_CASES")
     except verdicts.Rejected as error:
@@ -514,6 +517,7 @@ def main():
     os.umask(0o077)
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
     assert not any(RUN.iterdir()), f"scratch is not empty: {RUN}"
+    RUN = private_scratch(RUN)
     for index, binary in enumerate(BINARIES):
         label = f"b{index}"
         research = selected(RESEARCH, names)

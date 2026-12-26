@@ -95,7 +95,7 @@ Work :: struct {
 @(private)
 work_open :: proc(work: ^Work, allocator: mem.Allocator) -> bool {
 	buffer, err := make([]u8, ARENA_BYTES, allocator)
-	if err != nil {return false}
+	if err != nil || len(buffer) != ARENA_BYTES {return false}
 	work.buffer = buffer
 	// The allocator points at work.arena, which work_reset rewinds in place.
 	work.allocator = mem.arena_allocator(&work.arena)

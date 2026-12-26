@@ -1203,15 +1203,18 @@ def build_driver(scratch, commit):
 
 
 def records(driver, scratch):
-    """Plans without git steps keep their stored form: each binary reads the
-    other's store to the same bytes, the same files have the same sizes and the
-    results are equal."""
+    """Each binary reads the other's store identically and produces the same
+    storage layout and result bytes for the same plan."""
     base = build_driver(scratch, BASE_COMMIT)
     literal = {"id": "s", "kind": "literal", "text": "x"}
     command = {"id": "c", "kind": "command", "command": {"argv": ["/bin/cat"], "output": "stdout"}}
     compose = {"id": "d", "kind": "data", "data": {"op": "noko/json-compose", "config": {"payload": {}}}}
-    for name, nodes, granted in (("literal", [literal], False), ("data", [literal, compose], False),
-                                 ("command", [literal, command], True)):
+    journal = cs.journal_decoder()
+    for name, nodes, granted, result in (
+        ("literal", [literal], False, None),
+        ("data", [dict(literal, text="{}"), compose], False, b"{}"),
+        ("command", [literal, command], True, b"x"),
+    ):
         shapes = []
         for label, maker, reader in (("old", base, driver), ("new", driver, base)):
             h = cs.Home(maker, scratch, "%s_%s" % (name, label))
@@ -1224,8 +1227,19 @@ def records(driver, scratch):
             expect((theirs.returncode, theirs.stdout) == (mine.returncode, mine.stdout),
                    "records %s: both binaries read the %s store alike %s" % (name, label, describe(theirs)))
             files = h.snapshot()
-            shapes.append((sorted((path, len(data)) for path, data in files.items()), sorted(cs.results(h))))
-        expect(shapes[0] == shapes[1], "records %s: the same files, sizes and results %r" % (name, shapes))
+            blobs = {path: data for path, data in files.items() if Path(path).name.startswith("r-")}
+            expected = {}
+            if result is not None and cause(done) == "succeeded":
+                records, _ = cs.stored(journal, files[cs.RUN_JOURNAL])
+                key = [record["key"].raw for record in records if record["op"] == "complete"][-1]
+                expected[f"{cs.HOST_DIR}/{cs.result_name(key, result)}"] = result
+            expect(blobs == expected, f"records {name} by {label}: exact result name and bytes {blobs!r}")
+            # The result name includes the run policy, which binds each run's
+            # start time. Compare its slot only after checking the full name.
+            sizes = sorted((path if path not in expected else f"{cs.HOST_DIR}/result", len(data))
+                           for path, data in files.items())
+            shapes.append((sizes, sorted(blobs.values())))
+        expect(shapes[0] == shapes[1], "records %s: the same layout, sizes and results %r" % (name, shapes))
     h = cs.Home(base, scratch, "old_refuses")
     done = h.run(write_plan(h, [literal, commit_node(message="m", files=["a"])]), grant=[])
     expect(done.returncode == 1 and "invalid_plan" in done.stderr, "the base binary refuses a git plan " + describe(done))
@@ -1250,15 +1264,23 @@ def noko_cases(noko, scratch):
         expect(nothing_stored(h) and repo.state() == before and remote_tip(repo, bare) == remote,
                what + " changes nothing")
 
-    done = call(["workflow", "validate", "--check-agent", "--file", plan])
-    expect(done.returncode == 0 and view(done).get("stepKinds") ==
-           [{"node": "save", "kind": "git", "op": COMMIT_OP}, {"node": "send", "kind": "git", "op": PUSH_OP}],
-           "validate lists the git steps " + describe(done))
-    refused(call(["workflow", "validate", "--file", plan]), "Admission Denied", "validate without the check")
+    expected = [{"node": "save", "kind": "git", "op": COMMIT_OP}, {"node": "send", "kind": "git", "op": PUSH_OP}]
+    for flags in ([], ["--check-agent"]):
+        done = call(["workflow", "validate", *flags, "--file", plan])
+        expect(done.returncode == 0 and view(done).get("stepKinds") == expected,
+               "validate lists the git steps " + describe(done))
+    mixed = write_plan(h, [{"id": "s", "kind": "literal", "text": "{}"}, commit_node(), push_node(),
+                           {"id": "a", "kind": "agent", "role": "assistant"}], "mixed.json")
+    done = call(["workflow", "validate", "--check-agent", "--file", mixed])
+    expect(done.returncode == 0 and view(done).get("stepKinds") == expected,
+           "validate admits the mixed plan with the agent check " + describe(done))
+    refused(call(["workflow", "validate", "--file", mixed]), "Admission Denied", "validate without the agent check")
     refused(call(["workflow", "run", plan]), "", "a run without a store")
     refused(call(["workflow", "run", "--file", plan]), "Admission Denied Kind", "a run --file")
     store = ["--store", str(h.store), "--run-id", "9"]
     flags = grant(repo, push=True)
+    configured = call(["model", "default", "set", "--route", "claude-code", repo.path.name])
+    expect(configured.returncode == 0, "set a private model default for profile parsing " + describe(configured))
     for name, extra in (("monitored", ["--stall-seconds", "60", "--max-replacements", "1"]),
                         ("prompt", ["--stall-seconds", "60", "--max-replacements", "1", "--prompt-limit", "2",
                                     "--retry-step-ceiling", "4", "--max-steps", "4", "--deadline-ms", "600000"]),

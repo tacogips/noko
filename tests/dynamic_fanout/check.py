@@ -183,7 +183,7 @@ def case_order(binary, scratch):
 def case_gather(binary, scratch):
     h = cs.Home(binary, scratch, "gather")
     rows = [{"id": i} for i in "abcde"]
-    nodes = [literal("s", "x"),
+    nodes = [literal("s", "{}"),
              data("batch", "noko/array-batch", {"items": rows, "size": 2, "bindItems": True, "uniqueBy": "id"}),
              passing("each"), data("join", "noko/array-gather", {"groupId": "batch"})]
     plan = write_plan(h, nodes, [local("s", "batch"), fanout("batch", "each", "join", itemsFrom="/items", concurrency=2)])
@@ -404,7 +404,7 @@ def old_stores(driver, scratch, base):
                           [fanout("s", "w", "j", items=["a", "b"], concurrency=2)])
 
     def gather(h):
-        nodes = [literal("s", "x"),
+        nodes = [literal("s", "{}"),
                  data("batch", "noko/array-batch", {"items": [{"id": "a"}, {"id": "b"}], "size": 2, "bindItems": True, "uniqueBy": "id"}),
                  passing("w"), data("j", "noko/array-gather", {"groupId": "batch"})]
         return write_plan(h, nodes, [local("s", "batch"),

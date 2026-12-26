@@ -4,6 +4,7 @@ and must make its named check fail for the stated reason. The unedited copy must
 that check first. The checkout is never edited. The runner, its verdicts and the logs
 are those of tests/command_steps/mutations.py."""
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -23,6 +24,9 @@ def stage(work, name):
     # The staged check.py files import the check modes from scripts/.
     (copy / "scripts").mkdir()
     shutil.copy(ROOT / "scripts" / "check_modes.py", copy / "scripts" / "check_modes.py")
+    shutil.copy(ROOT / "tests/private_scratch.py", copy / "tests/private_scratch.py")
+    if not (copy / "scripts/odin_paths.py").exists():
+        shutil.copy(ROOT / "scripts/odin_paths.py", copy / "scripts/odin_paths.py")
     return copy
 
 
@@ -45,8 +49,22 @@ def stop_traces(copy, directory):
             "--match", "^stop_run$", "--seed=12345", "--out-itf", str(directory / "{test}.itf.json")]
 
 
+def stop_transitions(directory):
+    # Quint exports the final assertion as a second copy of the settled state
+    # with the same input. Replay the stop transition once and retain its state.
+    path = directory / "stop_run.itf.json"
+    trace = json.loads(path.read_text())
+    states = trace["states"]
+    if ([state["inp"]["op"] for state in states] != ["init", "run", "crash", "resume", "resume"]
+            or states[-1] != {**states[-2], "#meta": {"index": 4}}):
+        raise ValueError("stop_run must end with one duplicate assertion state")
+    path.rename(directory.with_name(directory.name + "-raw-stop.itf.json"))
+    trace["states"] = states[:-1]
+    path.write_text(json.dumps(trace))
+
+
 # The model's stop run, replayed by a runner of the staged sources.
-stopped_replay = cm.traced_replay("odin/stepgrant/replay", "step-grants", stop_traces)
+stopped_replay = cm.traced_replay("odin/stepgrant/replay", "step-grants", stop_traces, prepare=stop_transitions)
 
 
 GATE = "odin/runhost/step_grant.odin"

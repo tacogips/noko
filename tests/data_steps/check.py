@@ -209,8 +209,8 @@ def case_branch(binary, scratch):
 BATCH = {"items": [{"id": "a"}, {"id": "b"}, {"id": "c"}], "size": 2, "bindItems": True, "uniqueBy": "id"}
 
 
-def gather_plan(h, second):
-    nodes = [literal("s", "x"), data("batch", "noko/array-batch", BATCH), {"id": "each", "kind": "pass"},
+def gather_plan(h, second, seed="{}"):
+    nodes = [literal("s", seed), data("batch", "noko/array-batch", BATCH), {"id": "each", "kind": "pass"},
              data("join", "noko/array-gather", {"groupId": "batch"})]
     transitions = [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "batch"}},
                    {"fromStepId": "batch", "target": {"kind": "fanout", "targetStepId": "each", "joinStepId": "join",
@@ -222,6 +222,9 @@ def gather_plan(h, second):
 def case_gather(binary, scratch):
     h = cs.Home(binary, scratch, "gather")
     done = run_plan(h, gather_plan(h, '[{"id":"c"}]'))
+    results = [json.loads(value) for value in cs.results(h) if value.startswith(b'{"batchCount":')]
+    expect(len(results) == 1 and results[0]["batchCount"] == 2 and results[0]["itemCount"] == 3,
+           "array-batch produced two groups with three items " + describe(done))
     want = '{"context":null,"itemCount":3,"items":[{"id":"a"},{"id":"b"},{"id":"c"}],"selectedCount":3}'
     expect(cause(done) == "succeeded" and want.encode() in cs.results(h),
            "gather returns the items in batch order " + describe(done) + repr(cs.results(h)))
@@ -230,6 +233,12 @@ def case_gather(binary, scratch):
     result = (view(done).get("stepFailures") or [{}])[0].get("result")
     expect(cause(done) == "failed" and result == {"status": "failed", "op": "noko/array-gather", "reason": "receipt"},
            "a changed item fails the receipt " + describe(done))
+
+    invalid = cs.Home(binary, scratch, "non-json-seed")
+    done = run_plan(invalid, gather_plan(invalid, '[{"id":"c"}]', seed="x"))
+    failed = (view(done).get("stepFailures") or [{}])[0].get("result")
+    expect(cause(done) == "failed" and failed == {"status": "failed", "op": "noko/array-batch", "reason": "input"},
+           "the non-JSON seed fails before batch or gather output " + describe(done))
 
 
 MARKER = "canary-4be2-input"

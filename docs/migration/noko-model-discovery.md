@@ -712,7 +712,7 @@ Work in this order. Build after each step.
    stores the model of every slot. `encode` writes the magic of the version.
    `parse` accepts both, stores the model of every slot and applies the
    historical digest rule to version 1 Claude slots only. Replace the constant
-   by `HISTORICAL_CLAUDE_MODEL_SHA256`. `profile_view_model` returns the stored
+   by `HISTORICAL_V1_MODEL_SHA256`. `profile_view_model` returns the stored
    bytes. In `profile_manifest_authorizes` compare the model for all slots.
 6. In `profile_resume_authorizes` copy the request and fill each empty fixed
    model from `profile_manifest_model(m, slot)` before `profile_preflight`.

@@ -162,6 +162,7 @@ Request :: struct {
 	has_snapshot:  bool,
 	snapshot:      Catalog_Coord,
 	inputs:        Input_Set,
+	summary:       bool, // Status only: allow the reduced view of a catalog run.
 }
 
 // The operator's inspected coordinates. None of them is trusted on its own.

@@ -2066,9 +2066,7 @@ quint test odin/workflowcopy/report.qnt --match '_run$' --backend rust --seed=12
 quint run odin/workflowcopy/report.qnt --invariant=safe --max-samples=1000 --max-steps=6 --seed=12345 --backend rust --verbosity=1
 # The release order and output order of the command itself.
 for mode in $check_modes; do
-  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.workflow_copy_cleanup_failures_are_diagnosed_once -out:"$RAVEN_RUN_DIR/copy-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 1 test"
+  python -B scripts/private_fixture.py --log "$RAVEN_RUN_DIR/copy-cmd-$mode.log" --tests 1 -- odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.workflow_copy_cleanup_failures_are_diagnosed_once -out:"$RAVEN_RUN_DIR/copy-cmd-$mode"
 done
 '''
 
@@ -6150,7 +6148,7 @@ for mode in $check_modes; do
   # exact selections of mutations.py (tests/clean_tests.py).
   for row in delegate:delegate:8 delegate/store:delegatestore:11 delegate/agent:delegateagent:4; do
     package="${row%%:*}"; rest="${row#*:}"; name="${rest%:*}"; count="${rest#*:}"
-    out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(odin test "odin/$package" -keep-executable -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -6261,8 +6259,8 @@ odin build odin/cmd/noko -vet -vet-packages:main,modelargs,modelconfig,profilemo
 if [ -n "$check_release" ]; then
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,modelargs,modelconfig,profilemodels -o:speed -out:"$d/noko-speed"
 fi
-python -B tests/custom_models/check.py "$d/cli" "$d/noko-debug" "${check_release:+$d/noko-speed}"
-python -B tests/custom_models/mutations.py "$d/mutations"
+PYTHONPATH=tests/model_discovery python -B tests/custom_models/check.py "$d/cli" "$d/noko-debug" "${check_release:+$d/noko-speed}"
+PYTHONPATH=tests/model_discovery python -B tests/custom_models/mutations.py "$d/mutations"
 '''
 
 [tasks."verify:run-defaults"]
@@ -6406,8 +6404,9 @@ here="$(pwd -P)"
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/flowplan --require odin/datastep --forbid odin/flowrun --forbid odin/runhost --forbid vendor
-python -B "$deps" odin/flowrun --require odin/flowgraph --forbid odin/flowplan --forbid odin/runstate --forbid odin/runhost --forbid odin/cmd
-python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowplan --forbid odin/runhost --forbid odin/cmd
+python -B "$deps" odin/flowrun --require odin/flowgraph --require odin/flowplan --require odin/planhost --forbid odin/runstate --forbid odin/runhost --forbid odin/cmd
+python -B tests/dynamic_fanout/boundary.py
+python -B "$deps" odin/runstate --require odin/flowcore --require odin/flowgraph --require odin/flowplan --require odin/planhost --forbid odin/flowrun --forbid odin/adapter --forbid odin/runhost --forbid odin/cmd
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
@@ -6845,10 +6844,11 @@ for mode in $check_modes; do
   odin test odin/cmd/noko-release $opts -o:"$mode" -define:RELEASE_FIXTURES="$(cd "$fixtures" && pwd -P)" -out:"$work/$mode/release-tests"
 done
 odin build odin/cmd/noko-release -vet -o:"$check_tool" -out:"$work/noko-release"
-odin build odin/cmd/noko-storage -o:"$check_tool" -out:"$product/0.1.0/noko-storage"
+# Exercise formula generation for a deployment target in the supported macOS table.
+odin build odin/cmd/noko-storage -o:"$check_tool" -minimum-os-version:26.0 -out:"$product/0.1.0/noko-storage"
 cp "$product/0.1.0/noko-storage" "$product/0.2.0/noko-storage"
 for version in 0.1.0 0.2.0; do
-  odin build odin/cmd/noko -o:"$check_tool" -define:NOKO_VERSION="$version" -out:"$product/$version/noko"
+  odin build odin/cmd/noko -o:"$check_tool" -minimum-os-version:26.0 -define:NOKO_VERSION="$version" -out:"$product/$version/noko"
 done
 python -B tests/cli_package/check.py "$work/noko-release" "$fixtures" "$product" "$scratch/cases"
 python -B tests/cli_package/mutations.py "$scratch/mutations"
@@ -7127,7 +7127,8 @@ work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/workflowcall --forbid vendor --forbid odin/flowplan --forbid odin/flowrun --forbid odin/runstate --forbid odin/runhost --forbid odin/cmd
 python -B "$deps" odin/flowplan --require odin/datastep --forbid odin/workflowcall --forbid odin/flowrun --forbid odin/runhost --forbid vendor
-python -B "$deps" odin/flowrun --require odin/flowgraph --forbid odin/workflowcall --forbid odin/flowplan --forbid odin/runstate --forbid odin/runhost --forbid odin/cmd
+python -B "$deps" odin/flowrun --require odin/flowgraph --require odin/flowplan --require odin/planhost --forbid odin/workflowcall --forbid odin/runstate --forbid odin/runhost --forbid odin/cmd
+python -B tests/dynamic_fanout/boundary.py
 python -B "$deps" odin/runhost --require odin/stepgrant --require odin/workflowcall --forbid odin/cmd --forbid vendor/raven
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do

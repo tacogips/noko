@@ -233,6 +233,23 @@ count_reap :: proc(data: rawptr, _: posix.pid_t) -> bool {
 	return false
 }
 
+@(private = "file")
+Timed_Probe :: struct {
+	path: string,
+	leader: posix.pid_t,
+}
+
+@(private = "file")
+kill_after_record :: proc(data: rawptr, pid: posix.pid_t) {
+	probe := (^Timed_Probe)(data)
+	probe.leader = pid
+	waiting := time.tick_now()
+	for number_of(probe.path) <= 1 && time.tick_since(waiting) < 30 * time.Second {
+		time.sleep(2 * time.Millisecond)
+	}
+	OS_PROBE.kill(nil, pid)
+}
+
 @(test)
 a_failed_probe_leaves_no_member_of_its_group :: proc(t: ^testing.T) {
 	root := folder(t)
@@ -253,8 +270,20 @@ a_failed_probe_leaves_no_member_of_its_group :: proc(t: ^testing.T) {
 	testing.expect(t, !probe({signalled}))
 	slow := fmt.tprintf("%s/slow", root)
 	stuck := runner(t, root, "stuck", fmt.tprintf("echo $$ > '%s'\nexec >/dev/null 2>&1\nexec /bin/sleep 30\n", slow))
-	testing.expect(t, !probe({stuck}, deadline = 500 * time.Millisecond))
-	testing.expect(t, number_of(slow) > 1 && posix.kill(number_of(slow), .NONE) != .OK, "the timed out leader stayed")
+	watch := Timed_Probe{path = slow}
+	ops := OS_PROBE
+	// lifetime: probe borrows the stack watch through its synchronous kill callback.
+	ops.data, ops.kill = &watch, kill_after_record
+	testing.expect(t, !probe({stuck}, ops, deadline = 500 * time.Millisecond))
+	pid := number_of(slow)
+	testing.expect(t, pid > 1, "the timed out leader did not record its PID")
+	testing.expect_value(t, pid, watch.leader)
+	if pid > 1 && pid == watch.leader {
+		if !testing.expect(t, posix.kill(pid, .NONE) == .FAIL && posix.errno() == .ESRCH, "the timed out leader stayed") {
+			// The staged missing-reap control leaves exactly this child waitable.
+			_ = OS_PROBE.reap(nil, pid)
+		}
+	}
 
 	// A leader that someone else reaped names nothing: nothing is signalled.
 	lost: Lost

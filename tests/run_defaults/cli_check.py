@@ -11,10 +11,12 @@ output, modes and paths are literals from the design. The first failure prints
 "FAIL case X: ...".
 """
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -27,6 +29,7 @@ NOKO = sys.argv[1]
 DRIVER = sys.argv[2]
 SCRATCH = Path(sys.argv[3]).resolve()
 ONLY = sys.argv[5] if len(sys.argv) > 4 and sys.argv[4] == "--only" else None
+SUMMARY_TESTS = os.environ.get("RUN_DEFAULTS_SUMMARY_TESTS")
 
 # The fixture echoes this name. It is test data, never a product default.
 MODEL = "fixture-default-a"
@@ -43,9 +46,11 @@ AGENT = {"format": "noko-plan-1", "id": "ask", "entryStepId": "a",
          "steps": [{"id": "a", "nodeId": "seed"},
                    {"id": "q", "nodeId": "ask", "input": {"kind": "prefix", "value": "ASK:"}}],
          "transitions": [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "q"}}]}
-PARAM = {"format": "noko-plan-1", "id": "param", "entryStepId": "a", "parameters": [{"name": "p", "type": "text"}],
-         "nodes": [{"id": "n", "kind": "literal", "text": {"param": "p"}}], "steps": [{"id": "a", "nodeId": "n"}],
-         "transitions": []}
+PARAM = {"format": "noko-plan-1", "id": "param", "entryStepId": "seed", "parameters": [{"name": "p", "type": "text"}],
+         "nodes": [{"id": "seed", "kind": "literal", "text": "anchor"},
+                   {"id": "n", "kind": "literal", "text": {"param": "p"}}],
+         "steps": [{"id": "seed", "nodeId": "seed"}, {"id": "a", "nodeId": "n"}],
+         "transitions": [{"fromStepId": "seed", "target": {"kind": "local", "toStepId": "a"}}]}
 
 
 def check(ok, *detail):
@@ -66,16 +71,20 @@ def document(source, ident=None):
     return json.dumps(doc, separators=(",", ":"))
 
 
-def tree(root):
+def tree(root, metadata=False):
     """path -> (type, mode, link target, content) of everything below root."""
     out = {}
+    if metadata:
+        st = root.lstat()
+        out["."] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), None, None, st.st_size, st.st_mtime_ns)
     for directory, dirs, files in os.walk(root, followlinks=False):
         for name in dirs + files:
             path = Path(directory) / name
             st = path.lstat()
             link = os.readlink(path) if stat.S_ISLNK(st.st_mode) else None
             data = path.read_bytes() if stat.S_ISREG(st.st_mode) else None
-            out[str(path.relative_to(root))] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), link, data)
+            entry = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), link, data)
+            out[str(path.relative_to(root))] = entry + (st.st_size, st.st_mtime_ns) if metadata else entry
     return out
 
 
@@ -465,8 +474,7 @@ def case_m():
     box = Box("m")
     box.ok("workflow", "catalog", "init")
     box.write("param.json", document(PARAM))
-    box.ok("workflow", "catalog", "import", "param", "param.json", "--param", "p=x",
-           "--request", "%032x" % 1, "--reason", "case")
+    version = import_summary_plan(box, PARAM, "--param", "p=x")
     box.run_named(1, "param", "--var", "p=x")
     box.write("vars.json", '{"p":"x"}')
     box.run_named(2, "param", "--variables-file", "vars.json")
@@ -475,6 +483,182 @@ def case_m():
     box.exits(1, b'noko: run: a variable differs from the value stored with version 1 of "param"\n',
               "run", "param", "--var", "p=y")
     check(box.runs() == ["1", "2"], box.runs())
+
+    expect_summary(box, 2, "param", version, "completed", newest=True)
+    expect_summary(box, 1, "param", version, "completed")
+    check(read_only(box, box.listing) == [row(n, "param", "completed") for n in (2, 1)],
+          "both required-parameter runs completed")
+    store = str(journal(box, 1).parent.parent)
+    status_args = ("--store", store, "--run-id", "1")
+    refused = read_only(box, box.run, "workflow", "status", *status_args)
+    check(refused.returncode == 1 and b"invalid_input" in refused.stderr, refused)
+    native_summary(box, store, "required", "p=x")
+    damaged_summaries(box, version)
+
+    for name, source, inputs, expected in (
+            ("override", dict(PARAM, parameters=[{"name": "p", "type": "text", "default": "d"}]), ["p=x"], "reduced"),
+            ("default", dict(PARAM, parameters=[{"name": "p", "type": "text", "default": "d"}]), [], "full"),
+            ("plain", DAILY, [], "full")):
+        other = Box("m-" + name)
+        other.ok("workflow", "catalog", "init")
+        version = import_summary_plan(other, source, *(("--param", inputs[0]) if inputs else ()))
+        ident = source["id"]
+        other.run_named(1, ident, *(("--var", inputs[0]) if inputs else ()))
+        reason = "overridden-default summary expected completed" if name == "override" else None
+        expect_summary(other, 1, ident, version, "completed", newest=True, reason=reason)
+        native_summary(other, str(journal(other, 1).parent.parent), expected, *inputs)
+
+    cancelled_summary()
+    parked_summary()
+
+
+def import_summary_plan(box, source, *args):
+    ident = source["id"]
+    box.write(ident + ".json", document(source))
+    receipt = json.loads(box.ok("workflow", "catalog", "import", ident, ident + ".json", *args,
+                                "--request", "%032x" % 1, "--reason", "case"))
+    _, imported, version = receipt["snapshots"][0].rsplit("/", 2)
+    check(imported == ident and version == "1", receipt)
+    return version
+
+
+def read_only(box, read, *args):
+    runs = box.home / RUNS
+    before = tree(runs, metadata=True)
+    try:
+        return read(*args)
+    finally:
+        check(tree(runs, metadata=True) == before, "read changed the run tree", args)
+
+
+def expect_summary(box, number, ident, version, status, newest=False, reason=None):
+    expected = row(number, ident, status)
+    shown = json.loads(read_only(box, box.ok, "session", "show", str(number), "--output", "json"))
+    store = str(journal(box, number).parent.parent)
+    check(shown == dict(expected, version=version, store=store),
+          reason or f"session show expected {status}", shown)
+    rows = read_only(box, box.listing)
+    check(expected in rows, "session list disagrees with show", rows)
+    if newest:
+        latest = json.loads(read_only(box, box.ok, "session", "latest", "--output", "json"))
+        check(latest == expected, "session latest disagrees with show", latest)
+
+
+def native_summary(box, store, kind, binding=""):
+    if SUMMARY_TESTS is None:
+        return
+    def run_test():
+        env = box.env(SUMMARY_STORE=store, SUMMARY_KIND=kind, SUMMARY_BINDING=binding)
+        r = subprocess.run([SUMMARY_TESTS], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           cwd=box.cwd, env=env, timeout=TIMEOUT)
+        print(f"native summary {kind} exit {r.returncode}", flush=True)
+        sys.stdout.buffer.write(r.stdout)
+        sys.stdout.buffer.flush()
+        check(r.returncode == 0 and b"Finished 1 test" in r.stdout, "native summary regression", kind)
+    read_only(box, run_test)
+
+
+def damaged_summaries(original, version):
+    for name in ("binding", "snapshot", "instance", "source", "journal", "missing-lock", "held-lock"):
+        box = Box("m-" + name)
+        private(box.home / ".noko")
+        private(box.home / APP)
+        runs = private(box.home / RUNS)
+        shutil.copytree(original.home / RUNS / "1", runs / "1")
+        expect_summary(box, 1, "param", version, "completed")
+        path = journal(box, 1)
+        store = path.parent.parent
+        lock = store / "owner.lock"
+        if name == "held-lock":
+            with lock.open("rb") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                expect_summary(box, 1, "param", version, "running")
+            continue
+        if name == "missing-lock":
+            lock.unlink()
+        else:
+            if name != "journal":
+                path = store / "h-0000000000000001" / name
+            data = path.read_bytes()
+            if name == "source":
+                # Change one byte in a JSON string literal, keeping the schema valid.
+                changed = data.replace(b'"anchor"', b'"Anchor"', 1)
+                check(changed != data and json.loads(changed)["nodes"][0]["text"] == "Anchor", "source damage fixture")
+            else:
+                changed = bytes([data[0] ^ 1]) + data[1:]
+            path.write_bytes(changed)
+        # A damaged snapshot may also remove the display ID and version.
+        shown = json.loads(read_only(box, box.ok, "session", "show", "1", "--output", "json"))
+        reason = f"damaged {name} must stay unreadable"
+        check(shown["status"] == "unreadable", reason, shown)
+        entry = row(1, shown["workflowId"], "unreadable")
+        check(entry in read_only(box, box.listing), reason)
+        latest = json.loads(read_only(box, box.ok, "session", "latest", "--output", "json"))
+        check(latest == entry, reason, latest)
+
+
+def cancelled_summary():
+    box = Box("m-cancelled")
+    box.ok("workflow", "catalog", "init")
+    source = dict(AGENT, parameters=PARAM["parameters"],
+                  nodes=[dict(AGENT["nodes"][0], text={"param": "p"}), AGENT["nodes"][1]])
+    version = import_summary_plan(box, source, "--param", "p=q")
+    agent = Agent(box)
+    (agent.record / "mode").write_text("hold")
+    held = box.spawn(["run", "ask", "--var", "p=q", *agent.grant])
+    try:
+        deadline = time.monotonic() + 30
+        while not (agent.starts() and box.listing() == [row(1, "ask", "running")]):
+            check(held.poll() is None and time.monotonic() < deadline, "parameterized agent never ran")
+            time.sleep(0.05)
+        held.send_signal(signal.SIGINT)
+        stdout, stderr = held.communicate(timeout=TIMEOUT)
+        check(held.returncode == 130 and json.loads(stdout)["terminal"]["cause"] == "cancelled", stderr, stdout)
+    finally:
+        if held.poll() is None:
+            held.kill()
+            held.wait()
+    expect_summary(box, 1, "ask", version, "cancelled", newest=True)
+
+
+def parked_summary():
+    source = {
+        "format": "noko-local-v1", "id": "wait", "entryStepId": "start",
+        "nodes": [{"id": "seed", "kind": "literal", "text": "go"}, {"id": "ag", "kind": "agent"},
+                  {"id": "cp", "kind": "pass"}],
+        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "each", "nodeId": "ag"}, {"id": "end", "nodeId": "cp"}],
+        "transitions": [{"fromStepId": "start", "target": {
+            "kind": "fanout", "targetStepId": "each", "joinStepId": "end",
+            "fanoutDecl": {"items": ["left", "right"], "concurrency": 1,
+                           "question": {"item": 1, "prompt": "Publish result?", "response": "boolean"}}}}],
+    }
+    typed = json.loads(document(source))
+    typed["format"] = "noko-plan-1"
+    typed["transitions"][0]["target"]["fanoutDecl"]["question"].update(id="publish", required=True)
+    for answer in ("true", "false", "cancel"):
+        box = Box("m-park-" + answer)
+        box.ok("workflow", "catalog", "init")
+        box.write("typed-wait.json", document(typed))
+        box.exits(1, b"Unsupported\n", "workflow", "catalog", "import", "wait", "typed-wait.json",
+                  "--request", "%032x" % 1, "--reason", "case")
+        box.write("wait.json", document(source))
+        store = private(private(box.home / RUNS) / "1")
+        args = ("--store", str(store), "--run-id", "1")
+        agent = Agent(box)
+        grant = [*agent.grant, "--model", MODEL]
+        run = json.loads(box.ok("workflow", "run", *args, *grant, "wait.json"))
+        q = run["pending_question"]
+        check(q["prompt"] == "Publish result?", q)
+        expect_summary(box, 1, None, None, "waiting", newest=True)
+        native_summary(box, str(store), "park")
+        if answer == "cancel":
+            box.ok("workflow", "cancel", *args)
+            expect_summary(box, 1, None, None, "cancelled", newest=True)
+        else:
+            advanced = json.loads(box.ok("workflow", "continue", *args, *grant, "--question-id", q["id"],
+                                         "--if-revision", q["revision"], "--answer", answer))
+            check(not advanced.get("pending_question"), advanced)
+        native_summary(box, str(store), "settled")
 
 
 def model_line(number, model):

@@ -29,6 +29,8 @@ sys.path.insert(0, str(ROOT / "tests" / "graphql_work_control"))
 from noko_simulation import run_dir  # noqa: E402
 import check_modes  # noqa: E402
 import refusal  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+import transcripts  # noqa: E402
 
 WORKERS = 3
 LIMIT = 1800
@@ -117,18 +119,18 @@ def odin_test(label, package, names, *flags, control=False):
 def passes(label, want, package, names, *flags):
     """Exactly `want` finished tests, all successful, and no memory complaint."""
     code, text = odin_test(label, package, names, *flags)
-    m = re.search(r"Finished (\d+) tests? in .*?All tests were successful", text, flags=re.S)
-    require(code == 0 and m is not None and int(m.group(1)) == want,
-            f"{label}: expected exactly {want} successful tests, found {m.group(1) if m else 'none'}")
+    require(transcripts.unit_verdict(code, text, want), f"{label}: expected exactly {want} successful tests")
     for word in ("leaked", "bad free", "Memory Leak"):
         require(word not in text, f"{label}: output reports {word!r}")
 
 
-def rejects(label, package, names, needles, *flags):
+def rejects(label, package, names, failed, needles, *flags):
     """A mutant build compiles, runs and fails in the named tests."""
     code, text = odin_test(label, package, names, check_modes.tool(), *flags, control=True)
-    require(code not in (None, 0), f"{label}: the mutant passed")
-    require(re.search(r"Finished \d+ tests? in ", text) is not None, f"{label}: no test run, the mutant did not compile")
+    require(transcripts.unit_verdict(code, text, len(names), failed),
+            f"{label}: expected exactly these test failures: {failed}")
+    for word in ("leaked", "bad free", "Memory Leak"):
+        require(word not in text, f"{label}: output reports {word!r}")
     for needle in needles:
         require(needle in text, f"{label}: the output does not name {needle!r}")
 
@@ -178,14 +180,14 @@ def eventstore():
     store = PRIVATE / "store-control"
     store.mkdir(mode=0o700)
     os.chmod(store, 0o700)
-    rejects("eventstore-control", "odin/eventstore", [f"eventstore.{N1}"], [N1, "1 test failed"],
+    rejects("eventstore-control", "odin/eventstore", [f"eventstore.{N1}"], [N1], [N1],
             f"-define:EVENTSTORE_TEST_ROOT={store}", "-define:EVENTSTORE_HOOK_MUTANT=relay_any_source")
 
 
 def hookintake():
     for mode in check_modes.select(("none", "speed")):
         passes(f"hookintake-{mode}", HOOKINTAKE_TESTS, "odin/hookintake", None, f"-o:{mode}")
-    rejects("hookintake-control", "odin/hookintake", [f"hookintake.{N2}"], [N2, N3_TEXT],
+    rejects("hookintake-control", "odin/hookintake", [f"hookintake.{N2}"], [N2], [N2, N3_TEXT],
             "-define:HOOKINTAKE_MUTANT=keep_listener")
 
 
@@ -193,7 +195,7 @@ def topiccli():
     names = [f"topiccli.{n}" for n in N4]
     for mode in check_modes.select(("none", "speed")):
         passes(f"topiccli-{mode}", len(names), "odin/topiccli", names, f"-o:{mode}")
-    rejects("topiccli-control", "odin/topiccli", names, N4, "-define:TOPICCLI_MUTANT=local_list_unbound")
+    rejects("topiccli-control", "odin/topiccli", names, N4, N4, "-define:TOPICCLI_MUTANT=local_list_unbound")
 
 
 def connector_faults():
@@ -269,6 +271,7 @@ def guarded(step):
 
 
 def main():
+    transcripts.unit_controls(require)
     check_modes.release()  # refuses a bad ODIN_CHECK_RELEASE before anything runs
     require(check_modes.noko().is_file(), f"missing {check_modes.noko()}")
     steps = [oracle, eventstore, hookintake, topiccli, connector_faults, work_control_native, work_control,

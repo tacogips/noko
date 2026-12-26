@@ -20,6 +20,9 @@ def stage(work, name):
     copy = cm.stage(work, name)
     shutil.copytree(ROOT / "tests" / "container_steps", copy / "tests" / "container_steps")
     shutil.copytree(ROOT / "scripts", copy / "scripts")
+    shutil.copy(ROOT / "tests/private_scratch.py", copy / "tests/private_scratch.py")
+    if not (copy / "scripts/odin_paths.py").exists():
+        shutil.copy(ROOT / "scripts/odin_paths.py", copy / "scripts/odin_paths.py")
     return copy
 
 
@@ -80,6 +83,12 @@ CONTROLS = [
      "if !container_pin_runner(s, out, i, target.runner) {return false}",
      "if images {if !container_pin_runner(s, out, i, target.runner) {return false}}",
      case("settle_only"), "settled without what a start needs"),
+    ("M12 timeout leaves its leader unreaped", "odin/containercli/engine_darwin.odin",
+     "ops.kill(ops.data, pid)\n\t_ = ops.reap(ops.data, pid)",
+     "ops.kill(ops.data, pid)\n\tif ops.data == nil || deadline != 500 * time.Millisecond {_ = ops.reap(ops.data, pid)}",
+     unit("containercli", "a_failed_probe_leaves_no_member_of_its_group"), "the timed out leader stayed"),
+    ("M13 unlink without ending the guest", "tests/container_steps/fake_engine.py",
+     "if pid > 0:\n", "if False:\n", case("timeout"), "the timed out guest survived removal"),
 ]
 
 

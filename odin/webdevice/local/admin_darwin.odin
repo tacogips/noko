@@ -57,7 +57,7 @@ LIST_DEVICES :: "SELECT device_id, code, status, expires_at_sec, user_name FROM 
 devices :: proc(s: ^Store, now: i64, limit := DEVICE_ROWS_MAX, allocator := context.allocator) -> (list: Device_List, err: wd.Error) {
 	if limit < 1 || limit > DEVICE_ROWS_MAX {return {}, .Invalid_Request}
 	buffer, alloc_err := make([]Device_Row, limit, allocator)
-	if alloc_err != nil {return {}, .Store_Unavailable}
+	if alloc_err != nil || len(buffer) != limit {return {}, .Store_Unavailable}
 	out := Device_List{buffer = buffer, allocator = allocator}
 	delivered := false
 	defer if !delivered {release_devices(&out)}
