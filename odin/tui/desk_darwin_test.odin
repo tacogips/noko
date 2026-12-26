@@ -35,6 +35,171 @@ answer_command :: proc(user: rawptr, _: tc.Act, id: string, stamp: u64, _: strin
 	return list, true
 }
 
+@(private = "file")
+Answer_Wait :: enum {Invalid, Pending, Ready, Interrupted, Lost, Error, Expired}
+
+@(private = "file")
+Answer_Probe :: struct {
+	waits, signals, interrupts, clock_reads: int,
+	clock_probes: int, // zero selects the monotonic clock
+	clock_start: time.Tick,
+	forbidden_signal: posix.pid_t,
+}
+
+@(private = "file")
+answer_owned :: proc(child: ^Child, owned: posix.pid_t) -> bool {
+	return child.live && owned > 0 && child.pid == owned
+}
+
+// Only the synchronous fixture and the adapter can wait for these children.
+@(private = "file")
+answer_probe :: proc(child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe, observe: bool) -> Answer_Wait {
+	probe.waits += 1
+	if !answer_owned(child, owned^) {return .Invalid}
+	if probe.interrupts > 0 {
+		probe.interrupts -= 1
+		return .Interrupted
+	}
+	pid := owned^
+	if observe {
+		info: posix.siginfo_t
+		if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOWAIT, .NOHANG}) == 0 {
+			if info.si_pid == pid {return .Ready}
+			if info.si_pid == 0 {return .Pending}
+			return .Error
+		}
+	} else {
+		status: i32
+		waited := posix.waitpid(pid, &status, {.NOHANG})
+		if waited == pid {
+			owned^ = 0
+			return .Ready
+		}
+		if waited == 0 {return .Pending}
+		if waited > 0 {return .Error}
+	}
+	err := posix.errno()
+	if err == .EINTR {return .Interrupted}
+	if err == .ECHILD {
+		owned^ = 0
+		return .Lost
+	}
+	return .Error
+}
+
+@(private = "file")
+answer_elapsed :: proc(start: time.Tick, budget: time.Duration, probe: ^Answer_Probe) -> time.Duration {
+	if probe.clock_probes == 0 {return time.tick_since(start)}
+	probe.clock_reads += 1
+	now := probe.clock_start
+	if probe.clock_reads > probe.clock_probes {now = time.tick_add(now, budget)}
+	return time.tick_diff(start, now)
+}
+
+@(private = "file")
+answer_wait :: proc(child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe, start: time.Tick, budget: time.Duration, observe: bool) -> Answer_Wait {
+	if !answer_owned(child, owned^) {return .Invalid}
+	for answer_elapsed(start, budget, probe) < budget {
+		result := answer_probe(child, owned, probe, observe)
+		if result == .Interrupted {continue}
+		if result != .Pending {return result}
+		time.sleep(time.Millisecond)
+	}
+	return .Expired
+}
+
+@(private = "file")
+answer_signal :: proc(child: ^Child, owned: posix.pid_t, probe: ^Answer_Probe) -> posix.Errno {
+	probe.signals += 1
+	if !answer_owned(child, owned) || owned == probe.forbidden_signal {return .EINVAL}
+	if posix.kill(owned, .SIGKILL) == .OK {return .NONE}
+	return posix.errno()
+}
+
+@(private = "file")
+answer_cleanup :: proc(t: ^testing.T, child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe) {
+	defer child_leave(child)
+	if owned^ == 0 {return}
+	start := time.tick_now()
+	signaled := false
+	for time.tick_since(start) < 2 * time.Second {
+		result := answer_probe(child, owned, probe, false)
+		#partial switch result {
+		case .Ready: return
+		case .Interrupted: continue
+		case .Pending:
+			if !signaled {
+				err := answer_signal(child, owned^, probe)
+				if err == .EINTR {continue}
+				if !testing.expect(t, err == .NONE || err == .ESRCH) {return}
+				signaled = true
+			}
+			time.sleep(time.Millisecond)
+		case:
+			testing.expectf(t, false, "answer cleanup failed: %v", result)
+			return
+		}
+	}
+	testing.expect(t, false, "answer cleanup deadline expired")
+}
+
+// Repeated interruptions consume the original budget.
+@(private = "file")
+answer_interruption_expires :: proc(t: ^testing.T, child: ^Child, owned: ^posix.pid_t, start: time.Tick, observe: bool) -> bool {
+	probe := Answer_Probe{interrupts = 3, clock_probes = 2, clock_start = start}
+	result := answer_wait(child, owned, &probe, start, time.Second, observe)
+	return testing.expect(t, result == .Expired && probe.waits == 2 && probe.interrupts == 1 && probe.clock_reads == 3)
+}
+
+// Run the same steal, observer and cleanup against controlled refusal and hang.
+@(private = "file")
+answer_wait_controls :: proc(t: ^testing.T) {
+	for refused in ([2]bool{true, false}) {
+		child: Child
+		owned: posix.pid_t
+		probe: Answer_Probe
+		defer answer_cleanup(t, &child, &owned, &probe)
+		program: cstring = "/nonexistent/noko-answer" if refused else "/bin/sleep"
+		started := child_start({"30"}, &child, program)
+		if started {owned = child.pid}
+		if !testing.expect_value(t, started, !refused) {return}
+		start := time.tick_now()
+		if refused {
+			testing.expect_value(t, answer_wait(&child, &owned, &probe, start, time.Second, false), Answer_Wait.Invalid)
+			answer_cleanup(t, &child, &owned, &probe)
+			testing.expect(t, probe.waits == 0 && probe.signals == 0)
+			continue
+		}
+		if !testing.expect(t, answer_probe(&child, &owned, &probe, false) == .Pending) {return}
+		if !testing.expect_value(t, answer_wait(&child, &owned, &probe, start, 0, false), Answer_Wait.Expired) {return}
+		pid := owned
+		answer_cleanup(t, &child, &owned, &probe)
+		testing.expect(t, probe.signals == 1 && owned == 0 && !child.live && child.err == -1)
+		if testing.expect(t, pid > 0) {
+			status: i32
+			waited := posix.waitpid(pid, &status, {.NOHANG})
+			err := posix.errno()
+			testing.expect(t, waited < 0 && err == .ECHILD)
+		}
+	}
+	child: Child
+	owned: posix.pid_t
+	probe: Answer_Probe
+	defer answer_cleanup(t, &child, &owned, &probe)
+	if !testing.expect(t, child_start({"-c", "exit 0"}, &child, "/bin/sh")) {return}
+	owned = child.pid
+	external := owned
+	start := time.tick_now()
+	if !testing.expect_value(t, answer_wait(&child, &external, &probe, start, 10 * time.Second, false), Answer_Wait.Ready) {return}
+	// Simulate the adapter not yet knowing that the external waiter reaped it.
+	probe.forbidden_signal = owned
+	testing.expect(t, child.live && external == 0)
+	testing.expect_value(t, answer_wait(&child, &owned, &probe, start, 10 * time.Second, true), Answer_Wait.Lost)
+	testing.expect_value(t, owned, posix.pid_t(0))
+	answer_cleanup(t, &child, &owned, &probe)
+	testing.expect(t, probe.signals == 0 && !child.live && child.err == -1)
+}
+
 // Two answers that have ended are reaped by one poll, in both orders, while a
 // third still runs. A later success must not replace the failure.
 @(private = "file")
@@ -52,16 +217,13 @@ a_failure_is_kept_over_a_later_success :: proc(t: ^testing.T) {
 	}
 	ids := [3]string{"7", "8", "9"}
 	for order in orders {
-		v := new(Desk_View)
+		v, alloc_err := new(Desk_View)
+		if !testing.expect(t, alloc_err == nil && v != nil) {return}
 		defer free(v)
-		// Ends the peer and reaps whatever a failed assertion left.
-		defer for &child in v.children {
-			if !child.live {continue}
-			posix.kill(child.pid, .SIGKILL)
-			status: i32
-			for posix.waitpid(child.pid, &status, {}) < 0 && posix.errno() == .EINTR {}
-			child_leave(&child)
-		}
+		owned: [tc.DESK_CHILDREN]posix.pid_t
+		probe: Answer_Probe
+		defer for &child, i in v.children {answer_cleanup(t, &child, &owned[i], &probe)}
+		start := time.tick_now()
 		asked: Answering
 		v.source = {user = &asked, command = answer_command}
 		v.program = "/bin/sh"
@@ -72,19 +234,26 @@ a_failure_is_kept_over_a_later_success :: proc(t: ^testing.T) {
 			testing.expect(t, tc.desk_arm(&v.core, .Answer_Yes, subject, true, true))
 			tc.desk_drawn(&v.core, true)
 			desk_commit(v, true)
-			if !testing.expect(t, v.children[i].live, script) {return}
-		}
-		// Both have exited and neither is reaped yet.
-		for i in 0 ..< 2 {
-			info: posix.siginfo_t
-			waited: i32
-			for {
-				waited = i32(posix.waitid(.P_PID, posix.id_t(v.children[i].pid), &info, {.EXITED, .NOWAIT}))
-				if waited == 0 || posix.errno() != .EINTR {break}
+			for child, slot in v.children {
+				if child.live && owned[slot] == 0 {owned[slot] = child.pid}
 			}
-			if !testing.expect_value(t, waited, i32(0)) {return}
+			if !testing.expect(t, answer_owned(&v.children[i], owned[i]), script) {return}
+		}
+		// The peer remains pending after one real nonconsuming observation.
+		peer := &v.children[2]
+		pending := Answer_Probe{clock_probes = 1, clock_start = start}
+		if !testing.expect_value(t, answer_wait(peer, &owned[2], &pending, start, time.Second, true), Answer_Wait.Expired) {return}
+		if !testing.expect(t, pending.waits == 1 && pending.clock_reads == 2) {return}
+		if !answer_interruption_expires(t, peer, &owned[2], start, true) {return}
+		// Both have exited and neither is reaped yet.
+		probe.interrupts = 1
+		for i in 0 ..< 2 {
+			if !testing.expect_value(t, answer_wait(&v.children[i], &owned[i], &probe, start, 10 * time.Second, true), Answer_Wait.Ready) {return}
 		}
 		testing.expect(t, desk_children(v))
+		for child, i in v.children {
+			if !child.live {owned[i] = 0}
+		}
 		testing.expect(t, !v.children[0].live)
 		testing.expect(t, !v.children[1].live)
 		testing.expect(t, v.children[2].live)
@@ -93,12 +262,16 @@ a_failure_is_kept_over_a_later_success :: proc(t: ^testing.T) {
 		testing.expect_value(t, v.core.children[2].act, tc.Act.Answer_Yes)
 		testing.expect_value(t, desk_status(v), order.says)
 		testing.expect_value(t, asked.asked, 3)
+		testing.expect_value(t, answer_probe(peer, &owned[2], &probe, true), Answer_Wait.Pending)
+		answer_cleanup(t, peer, &owned[2], &probe)
+		testing.expect(t, probe.signals == 1 && owned[2] == 0 && !peer.live && peer.err == -1)
 	}
 }
 
 @(test)
 an_answer_is_sent_only_when_its_child_ends_well :: proc(t: ^testing.T) {
 	a_failure_is_kept_over_a_later_success(t)
+	answer_wait_controls(t)
 	Row :: struct {
 		script:  string,
 		program: cstring,
@@ -115,8 +288,14 @@ an_answer_is_sent_only_when_its_child_ends_well :: proc(t: ^testing.T) {
 		{"exit 0", "/nonexistent/noko-answer", false, ""},
 	}
 	for row in rows {
-		v := new(Desk_View)
+		v, alloc_err := new(Desk_View)
+		if !testing.expect(t, alloc_err == nil && v != nil) {return}
 		defer free(v)
+		owned: [tc.DESK_CHILDREN]posix.pid_t
+		probe: Answer_Probe
+		defer for &child, i in v.children {answer_cleanup(t, &child, &owned[i], &probe)}
+		start := time.tick_now()
+		child := &v.children[0]
 		asked := Answering{script = row.script}
 		v.source = {user = &asked, command = answer_command}
 		v.program = row.program
@@ -126,6 +305,9 @@ an_answer_is_sent_only_when_its_child_ends_well :: proc(t: ^testing.T) {
 		testing.expect(t, tc.desk_arm(&v.core, .Answer_Yes, subject, true, true))
 		tc.desk_drawn(&v.core, true)
 		desk_commit(v, true)
+		for slot, i in v.children {
+			if slot.live {owned[i] = slot.pid}
+		}
 		testing.expect_value(t, asked.asked, 1)
 		testing.expect_value(t, string(asked.id[:asked.id_n]), "7")
 		testing.expect_value(t, asked.stamp, u64(42))
@@ -138,22 +320,33 @@ an_answer_is_sent_only_when_its_child_ends_well :: proc(t: ^testing.T) {
 			testing.expect_value(t, desk_status(v), "")
 			continue
 		}
-		testing.expect(t, v.children[0].live)
+		if !testing.expect(t, answer_owned(child, owned[0])) {return}
 		testing.expect_value(t, desk_status(v), ANSWER_PENDING)
 		// Moving on does not end the pending state.
 		desk_quiet(v)
 		testing.expect_value(t, desk_status(v), ANSWER_PENDING)
 		if row.stolen {
-			status: i32
-			for posix.waitpid(v.children[0].pid, &status, {}) < 0 && posix.errno() == .EINTR {}
+			if !answer_interruption_expires(t, child, &owned[0], start, false) {return}
+			probe.interrupts = 1
+			pid := owned[0]
+			if !testing.expect_value(t, answer_wait(child, &owned[0], &probe, start, 30 * time.Second, false), Answer_Wait.Ready) {return}
+			probe.forbidden_signal = pid
 		}
 		v.stale = false
-		started := time.tick_now()
-		for v.children[0].live && time.tick_since(started) < 30 * time.Second {
+		for child.live && time.tick_since(start) < 30 * time.Second {
 			desk_children(v)
+			for slot, i in v.children {
+				if !slot.live {owned[i] = 0}
+			}
+			if !child.live {break}
 			time.sleep(time.Millisecond)
 		}
-		if !testing.expect(t, !v.children[0].live, row.script) {return}
+		if !testing.expect(t, !child.live, row.script) {return}
+		testing.expect_value(t, child.err, posix.FD(-1))
+		if row.stolen {
+			answer_cleanup(t, child, &owned[0], &probe)
+			testing.expect_value(t, probe.signals, 0)
+		}
 		testing.expect_value(t, desk_status(v), row.says)
 		testing.expect(t, strings.contains(row.says, "answer sent") == (row.says == ANSWER_SENT))
 		testing.expect_value(t, v.core.children[0].act, tc.Act.None)
