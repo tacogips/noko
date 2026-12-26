@@ -615,7 +615,8 @@ Changes in `specialist_exec_darwin.odin`:
 * `specialist_serve`: with `--mock-scenario`, `spec_transport_reason` stays as it is. Without it, use
   `spec_matrix_config`. The check runs before the store is created.
 * `--once` with Matrix skips `spec_queued_work` in the preflight, because new jobs arrive later. After the lease,
-  orphans and signals: settle cancels, intake lane, `spec_queued_work`, `spec_queued_pass`, settle cancels, delivery lane. Delivery
+  orphans and signals: settle cancels, intake lane, `spec_queued_work`, `spec_queued_pass`, settle cancels, delivery lane. A
+  fatal preflight starts and sends nothing, and a broken run ends the pass. Delivery
   runs also when a job failed, so that the room hears of it; the first reason is reported and the exit code is 1. After an intake failure nothing else runs.
 * Fill `continuations`, `acceptedInbound` and `deliveries` from the lanes. Without Matrix the reply is unchanged.
 * Continuous: open and start both lanes before `spec_service`, close them after it and **before** `release_lease`.

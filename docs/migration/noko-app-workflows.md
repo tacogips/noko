@@ -112,7 +112,9 @@ edited. `appshell`, `appmodel` and `appservice` need no change.
   calls. Package hashing never runs on a timer.
 * **I3 What was shown is what is installed.** Install works only for a row with
   state `Offered`. The worker searches again first and refuses if the name is
-  not offered exactly once or its version or directory changed.
+  not offered exactly once or its version or directory changed. It installs the
+  registry, root, directory, kind, name and version that were listed, and never
+  looks a new identity up for a click.
 * **I4 The registry decides.** The name of a package is never taken as a path.
 * **I5 One request of each kind.** The screen has at most one unanswered install
   and one unanswered "show" request.
@@ -210,7 +212,7 @@ Package_State :: enum u8 {
 	Offered,       // can be installed
 	Installed,     // same version offered, or not offered
 	Other_Version, // installed, and another version is offered
-	Ambiguous,     // offered more than once
+	Ambiguous,     // offered more than once, or its source is not one identity
 	Unsupported,   // not a workflow package
 }
 Package :: struct {
@@ -218,6 +220,8 @@ Package :: struct {
 	name, title, description:                string,
 	offered, installed:                      string, // versions, "" when none
 	directory, kind, workflows, needs, tags: string, // lists are joined with ", "
+	registry, root:                          string, // source of the offer, "" without typed
+	typed:                                   bool,   // the row is exactly one offer
 	state:                                   Package_State,
 }
 
@@ -266,7 +270,8 @@ Store :: struct {
 	workflows:  proc(user: rawptr, a: mem.Allocator) -> ([]Found, string),
 	definition: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string),
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
-	install:    proc(user: rawptr, name: string, a: mem.Allocator) -> (json, warning, problem: string),
+	offers:     proc(user: rawptr, a: mem.Allocator) -> (offers: []pkgcli.Offer, problem: string),
+	install:    proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (json, warning, problem: string, unknown: bool),
 }
 
 reader_open  :: proc(store: Store, a: mem.Allocator) -> (^Reader, bool)
@@ -319,7 +324,8 @@ workflow leaves the list, drop the wanted key and the graph.
 2. Read `packages(.Offered)` again and count the rows with this name. Unless there
    is exactly one, of kind `workflow`, with the same version and directory:
    `Changed`, "The registry changed. Look at it again before you install."
-3. `install(name)`. On a problem `Failed` with that text. Otherwise `Done` with
+3. `install(offer)` with the registry, root, directory, kind, name and version
+   of the row. `offers` is not called for a click. On a problem `Failed` with that text. Otherwise `Done` with
    "Installed NAME VERSION.", taking the version from the entry with this name in
    the report. With N more entries: "Installed NAME VERSION and N packages it
    needs." (1: "1 package"). A warning is added after a space. After a commit
@@ -342,6 +348,13 @@ workflow leaves the list, drop the wanted key and the graph.
 
 A small window remains between steps 2 and 3. The text then names the version that
 was really installed.
+
+**Offered identities.** A read of the Offered part calls `offers` right after
+`packages`. A problem fails the part and keeps the old rows. A listed row takes
+the registry and root of the one offer with its name, version, directory and
+kind, compared in full; with none or two it is not typed, and an offered
+workflow that is not typed is `Ambiguous`. A change of registry or root gives the
+row a new offer serial, so an older click is `Changed`.
 
 **Definition to graph** (`graph.odin`): `planhost.open_inputs(bytes, {},
 planhost.definition_caps(), scratch)`, `defer flowplan.release`, then
@@ -391,14 +404,21 @@ a search row gives no names of dependencies.
 * **`packages`**: `pkgcli.run({"list", "--scope", "user", "--output", "json"},
   real, real, a)`, or `search` with `"--limit", "2049"`. Exit 1 with "no local
   registry roots found" is no problem and gives an empty list.
-* **`install`**: `pkgstore_local.run` with `{verb = .Install, target = name, scope
-  = "user", json = true}` and `Env{cwd = "/dev/null/noko-app", home = real,
+* **`offers`**: `pkgcli.find_offers({user_scope = true}, real, real, a)`: the
+  roots of the search, read twice. `.Missing` is an empty list, `.Unreadable`
+  "The package list cannot be read.".
+* **`install`**: `pkgstore_local.install_observed` with the listed offer, `{verb =
+  .Install, target = offer.name, scope = "user", json = true}` and `Env{cwd = "/dev/null/noko-app", home = real,
   db_path = db}`. **The working folder must not exist**: `root_candidate` looks
   for `cwd/NAME` before the registries, so with HOME as `cwd` a folder `~/app`
   would be installed instead of the offer. `/dev/null` is never a folder, so
   nothing can appear there. Other `Env.cwd` uses concern the project scope or
   options that are not set.
-* **Services**: `validate` runs `pkgcli.run({"validate", path, "--output",
+  A root that no longer gives that identity is refused with "package offer
+  changed since it was shown" and nothing changes.
+* **Services**: `snapshot` is `pkgcli.snapshot` with the version check of
+  `validate`, so admission uses one sample; `verified` is `pkgcli.verified_scope`.
+  `validate` runs `pkgcli.run({"validate", path, "--output",
   "json"}, real, real)` and parses `name`, `version`, `digest`, as
   `package_validate_service` does. `verify_scope` runs `pkgcli.run({"list",
   "--scope", scope}, real, real)`, as `package_verify_service` does
@@ -481,6 +501,8 @@ window draws less and never fails.
   Under it stands `data.result.text` when its key is this package; `coral` unless
   `Done`, and the warning line always `coral`. The result of the package being
   installed is not shown while its serial is not newer than the one at the post.
+* The last line of the pane is "Registry: ID, ROOT" of the listed offer, below the
+  result, so that it moves no button.
 
 Target kinds: 1 workflow row, 2 package row, 3 tab, 4 control, 5 map, 6 install.
 A row with key 0 is drawn without a target. The key of 6 is the package key; a

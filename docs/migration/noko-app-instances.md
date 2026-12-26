@@ -589,9 +589,9 @@ Store :: struct {
 	diagnose: proc(user: rawptr, home, profile: string) -> (localconfig.Diagnosis, bool),
 	legacy:   proc(user: rawptr, home: string) -> bool,
 	change:   proc(user: rawptr, home: string, input: localconfig.Catalog_Input) -> localconfig.Catalog_Reason,
-	color:    proc(user: rawptr, home, profile: string, change: localconfig.Appearance_Change) -> localconfig.Reason,
+	color:    proc(user: rawptr, home: string, seen: localconfig.Observed_Selection, color: localconfig.Color) -> localconfig.Reason,
 	workers:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (webworkers.Snapshot, webhost.Workers_Fault),
-	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault,
+	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command, seen: webhost.Workers_Observation) -> webhost.Workers_Fault,
 }
 native_store, reader_open, reader_read, reader_act, reader_close // as in 6.4
 SCREEN :: appshell.Screen{...} // id "settings", 2000 ms visible, 3600000 ms hidden, no menu
@@ -624,18 +624,22 @@ gives the same `webworkers.Snapshot` every time, so it publishes nothing.
   catalog revision and the kept active name. `.None` Done, `.Conflict` Stale,
   `.Busy` Busy, `.Uncertain` Uncertain, `.Invalid_Operation` and `.Exhausted`
   Refused, `.IO` Failed.
-* `VERB_COLOR`: `key_open(key, stamp, 4)`, index 1 to 3, `has_settings`. The
-  change has the kept settings revision and the active name. `.Stale`,
+* `VERB_COLOR`: `key_open(key, stamp, 4)`, index 1 to 3, `has_settings`, and a
+  fresh `observe` that agrees. The store is told the kept catalog revision, active
+  name, profile generation and settings revision, and writes only while the root
+  still selects them. `.Stale`,
   `.Bad_Profile` and `.Missing` are Stale; `.Busy`, `.Uncertain` alike; others
   Failed.
 * `VERB_WORKERS`: refuse a key above 12 or a count outside 1 to 4 with Failed.
-  It, `VERB_START` and `VERB_STOP` call `command`. None Done, Not_Running the same,
-  Not_Enabled, Read_Only and Refused Not_Allowed, Conflict the same, Timeout and
-  Invalid_Reply Uncertain, Unavailable Failed. They carry no stamp: their values
-  are absolute and the host refuses a wrong phase with 409.
+  It, `VERB_START` and `VERB_STOP` call `command` with the observation of the host
+  that was on screen. None Done, Not_Running the same, Refused Stale (the host is
+  another one; nothing is repeated), Not_Enabled and Read_Only Not_Allowed, Conflict the same, Timeout and
+  Invalid_Reply Uncertain, Unavailable Failed. Their keys carry the host stamp
+  (below).
 
-`store_darwin.odin`: `diagnose` and `color` take the locator from
-`lc.catalog_locator(root, profile)`. `change` is `lc.catalog_change` with a local
+`store_darwin.odin`: `diagnose` takes the locator from
+`lc.catalog_locator(root, profile)`; `color` is `lc.set_observed_appearance`;
+`command` is `webhost.workers_send_bound`. `change` is `lc.catalog_change` with a local
 result. `legacy` is `stat` of `home/.riela` and tests for a folder. Another
 process can make a profile active between `observe` and `diagnose`; the next read
 corrects the picture, and S3 protects changes.
@@ -674,7 +678,7 @@ that ran after it (`view_acted` at least the ticket, no problem), since the
 buttons on screen are still those of before. Any other code ends it at once.
 
 The worker keys carry a host stamp of their own. It changes with the port,
-profile and write grant of the session and with the observed `enabled`, `count`,
+profile, write grant and observation of the session and with the observed `enabled`, `count`,
 phase, pool generation and fault, also when the read cannot publish. So a click
 on an older button cannot come to mean another command. Only observed changes
 count.
