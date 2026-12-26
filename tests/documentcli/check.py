@@ -63,6 +63,9 @@ UNIT_CONTROLS = {
         "failure_exit_zero": seeded.Expect(
             "exact_json_and_exit_codes", None, "testing.expect_value(t, code, 1)",
             r"expected code to be 1, got 0[ \t]*$", "expected code to be 1, got 0"),
+        "bypass_mount": seeded.Expect(
+            "nonlocal_before_open", None, 'testing.expectf(t, refused_before_open, "nonlocal root reached open")',
+            r"nonlocal root reached open[ \t]*$", "nonlocal root reached open"),
     }),
 }
 REPLAY_CONTROLS = {
@@ -432,7 +435,8 @@ def check_diagnostic_delimits(require):
     longer = {"grant_bypass": (("got None", "got Scope_Mismatch"), ("got None", "got NoneExtra")),
               "kib_off_by_one": (("as Rejected", "as RejectedExtra"),),
               "touch_on_refusal": (("1 0 0 1", "1 0 0 10"),),
-              "failure_exit_zero": (("got 0", "got 01"),)}
+              "failure_exit_zero": (("got 0", "got 01"),),
+              "bypass_mount": (("reached open", "reached open again"),)}
     seen = set()
     for package, prefix, table in UNIT_CONTROLS.values():
         for mutant, expect in table.items():

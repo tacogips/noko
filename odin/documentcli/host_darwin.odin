@@ -1,7 +1,8 @@
 #+build darwin
 // Darwin host of `noko document`. The only code that touches paths, signals or stdio.
 //
-// Authority walk: from "/" by read-only directory descriptors, each opened without
+// Authority walk: screen cached mountpoints before opening any descriptor. Walk
+// from "/" by read-only directory descriptors, each opened without
 // following links and close-on-exec. The final descriptor must spell exactly as the
 // kernel spells it (F_GETPATH), sit on a local volume (MNT_LOCAL) and carry no extended
 // ACL; any failed or indeterminate check refuses. Existing children are checked by their
@@ -136,10 +137,11 @@ open_dir_at :: proc(parent: i32, name: string) -> (fd: i32, f: Root_Failure) {
 // owns. `fds` supplies `dup_above` and `close`. `user` is borrowed for the walk.
 @(private)
 Walk_Calls :: struct {
-	fds:      Guard_Calls,
-	open_top: proc(user: rawptr) -> (c.int, Root_Failure),
-	open_at:  proc(user: rawptr, parent: c.int, name: string) -> (c.int, Root_Failure),
-	verify:   proc(user: rawptr, fd: c.int, root: string) -> Root_Failure,
+	fds:       Guard_Calls,
+	preflight: proc(user: rawptr, root: string) -> Root_Failure,
+	open_top:  proc(user: rawptr) -> (c.int, Root_Failure),
+	open_at:   proc(user: rawptr, parent: c.int, name: string) -> (c.int, Root_Failure),
+	verify:    proc(user: rawptr, fd: c.int, root: string) -> Root_Failure,
 }
 
 // Opens `root` component by component. The result is one owned descriptor above the
@@ -149,6 +151,11 @@ Walk_Calls :: struct {
 walk_root :: proc(calls: Walk_Calls, root: string) -> (c.int, Root_Failure) {
 	// The caller validated the spelling (root_ok); this walk never expands or normalizes.
 	user := calls.fds.user
+	screen := calls.preflight(user, root)
+	when MUTANT == "bypass_mount" {
+		if screen == .Not_Local {screen = .None}
+	}
+	if screen != .None {return -1, screen}
 	cur, tf := calls.open_top(user)
 	if tf != .None {return -1, tf}
 	start := 1
@@ -188,7 +195,7 @@ real_walk_calls :: proc() -> Walk_Calls {
 	verify :: proc(user: rawptr, fd: c.int, root: string) -> Root_Failure {
 		return verify_root(i32(fd), root)
 	}
-	return Walk_Calls{fds = real_guard_calls(), open_top = open_top, open_at = open_at, verify = verify}
+	return Walk_Calls{fds = real_guard_calls(), preflight = mount_preflight, open_top = open_top, open_at = open_at, verify = verify}
 }
 
 @(private)
