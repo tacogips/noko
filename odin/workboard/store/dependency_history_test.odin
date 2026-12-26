@@ -715,6 +715,7 @@ dependency_history_refuses_a_foreign_directory :: proc(t: ^testing.T) {
 @(private = "file")
 Dh_Budget :: struct {
 	left:    int,
+	asked:   int, // every allocation and resize request, refused or granted
 	backing: mem.Allocator,
 }
 
@@ -723,6 +724,7 @@ dh_budget_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: 
 	b := (^Dh_Budget)(data)
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		b.asked += 1
 		if b.left == 0 {return nil, .Out_Of_Memory}
 		b.left -= 1
 	}
@@ -773,5 +775,80 @@ dependency_history_releases_partial_results :: proc(t: ^testing.T) {
 		break
 	}
 	testing.expect_value(t, done, 3)
+	testing.expect_value(t, wb.state_digest(&b.s), digest)
+}
+
+// Sizing, writing and comparing signed records use no storage of their own. A
+// refused allocation is a resource failure: never a trap, a corrupt verdict or a
+// partial image.
+@(test)
+dependency_history_codec_needs_no_temporary_growth :: proc(t: ^testing.T) {
+	// An attempt is serialized through temporary storage of its own package, so
+	// the signed histories are measured on a board without one.
+	signed := dh_build(t, {.Managed, .Delegated, .Session})
+	defer wb.state_release(&signed.s)
+	dh_edit(t, &signed.s, wb.Add_Dependency{dh_topic(), signed.claimed, signed.other})
+	signed_digest := wb.state_digest(&signed.s)
+	signed_image := dh_image(t, &signed.s)
+	defer delete(signed_image)
+	denied := Dh_Budget{backing = context.allocator}
+	refusing := mem.Allocator{dh_budget_proc, &denied}
+	scratch := context.temp_allocator
+
+	context.temp_allocator = refusing
+	encoded, encode_why := encode_image(&signed.s, context.allocator)
+	context.temp_allocator = scratch
+	testing.expect_value(t, denied.asked, 0)
+	testing.expect_value(t, encode_why, wb.Reason.None)
+	testing.expect_value(t, string(encoded), string(signed_image))
+	delete(encoded)
+
+	context.temp_allocator = refusing
+	decoded, decode_why := decode_image(signed_image, context.allocator, true)
+	context.temp_allocator = scratch
+	testing.expect_value(t, denied.asked, 0)
+	if testing.expect_value(t, decode_why, wb.Reason.None) {
+		testing.expect_value(t, wb.state_digest(&decoded), signed_digest)
+		wb.state_release(&decoded)
+	}
+	testing.expect_value(t, wb.state_digest(&signed.s), signed_digest)
+
+	// Every schema at once, under refused destination storage.
+	b := dh_build(t, DH_ALL)
+	defer wb.state_release(&b.s)
+	dh_edit(t, &b.s, wb.Add_Dependency{dh_topic(), b.claimed, b.other})
+	digest := wb.state_digest(&b.s)
+	good := dh_image(t, &b.s)
+	defer delete(good)
+	LIMIT :: 1000
+	done := 0
+	budget := Dh_Budget{backing = context.allocator}
+	failing := mem.Allocator{dh_budget_proc, &budget}
+	for n in 0 ..< LIMIT {
+		budget.left = n
+		image, why := encode_image(&b.s, failing)
+		if why != .None {
+			testing.expect_value(t, why, wb.Reason.Out_Of_Memory)
+			testing.expect(t, image == nil)
+			continue
+		}
+		testing.expect_value(t, string(image), string(good))
+		delete(image, failing)
+		done += 1
+		break
+	}
+	for n in 0 ..< LIMIT {
+		budget.left = n
+		s, why := decode_image(good, failing, true)
+		if why != .None {
+			testing.expect_value(t, why, wb.Reason.Out_Of_Memory)
+			continue
+		}
+		testing.expect_value(t, wb.state_digest(&s), digest)
+		wb.state_release(&s)
+		done += 1
+		break
+	}
+	testing.expect_value(t, done, 2)
 	testing.expect_value(t, wb.state_digest(&b.s), digest)
 }

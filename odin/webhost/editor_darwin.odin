@@ -191,14 +191,21 @@ load_source :: proc(e: ^Editor, project: i32, source: string) -> ([]u8, we.Statu
 	return read_bounded(one, "workflow.json", we.SOURCE_MAX, e.allocator)
 }
 
-// Compile with the shared grammar and narrow it to the local operations.
-// graph borrows the returned plan.
+when ODIN_TEST {
+	// Compilations made by this thread.
+	@(private, thread_local)
+	test_compiles: int
+}
+
 @(private)
-compile_graph :: proc(e: ^Editor, data: []u8, source: string, graph: ^we.Graph) -> (^fr.Plan, we.Status) {
-	plan, code := fr.plan_compile(data, e.allocator)
-	if code != .None {
-		return nil, .Unavailable if code == .Out_Of_Memory else .Unsupported
-	}
+editor_compile :: proc(data: []u8, allocator: mem.Allocator) -> (^fr.Plan, fr.Code) {
+	when ODIN_TEST {test_compiles += 1}
+	return fr.plan_compile(data, allocator)
+}
+
+// Narrow a compiled plan to the local operations. graph borrows plan and source.
+@(private)
+project_graph :: proc(plan: ^fr.Plan, data: []u8, source: string, graph: ^we.Graph) -> we.Status {
 	ok := we.root_id_is(data, source) && plan.n_steps <= we.STEPS_MAX
 	graph^ = {}
 	graph.workflow = source
@@ -226,11 +233,23 @@ compile_graph :: proc(e: ^Editor, data: []u8, source: string, graph: ^we.Graph) 
 		}
 		graph.count += 1
 	}
-	if !ok {
-		fr.plan_release(&plan)
-		return nil, .Unsupported
-	}
+	if !ok {return .Unsupported}
 	graph.entry = int(plan.entry)
+	return .Ok
+}
+
+// Compile with the shared grammar and narrow it to the local operations.
+// graph borrows the returned plan.
+@(private)
+compile_graph :: proc(e: ^Editor, data: []u8, source: string, graph: ^we.Graph) -> (^fr.Plan, we.Status) {
+	plan, code := editor_compile(data, e.allocator)
+	if code != .None {
+		return nil, .Unavailable if code == .Out_Of_Memory else .Unsupported
+	}
+	if status := project_graph(plan, data, source, graph); status != .Ok {
+		fr.plan_release(&plan)
+		return nil, status
+	}
 	return plan, .Ok
 }
 

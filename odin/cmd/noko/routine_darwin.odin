@@ -9,6 +9,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 import catalog "../../catalog"
 import evs "../../eventsserve"
@@ -450,11 +451,62 @@ routine_admit :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, w
 	}
 }
 
-routine_admission_close :: proc(a: ^Routine_Admission) {
-	if a.has_selection { _ = catalog.finish(&a.selection) }
-	if a.has_owner { _ = catalog.close(&a.owner) }
-	if a.has_root { catalog_close_root(a.root) }
+// Tries to close an owner before the admission gives up on it.
+ROUTINE_CLOSE_ATTEMPTS :: 3
+
+// The release boundary that a ROUTINE_FAULTS build is asked to fail. A faulted
+// release also prints every release it makes.
+@(private = "file")
+routine_release_fault :: proc() -> string {
+	if routinestore.FAULTS {
+		switch string(posix.getenv("NOKO_ROUTINE_FAULT")) {
+		case "fail-finish": return "fail-finish"
+		case "fail-close": return "fail-close"
+		case "stuck-close": return "stuck-close"
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+routine_release_trace :: proc(fault, what: string) {
+	if fault == "" { return }
+	_ = pdfcli.write_all(.Err, "routine release ")
+	_ = pdfcli.write_all(.Err, what)
+	_ = pdfcli.write_all(.Err, "\n")
+}
+
+// Release the selection, the owner and the roots, each once. The selection is
+// consumed whatever finish answers. An owner that stays open after
+// ROUTINE_CLOSE_ATTEMPTS keeps both roots in a, so a later call can try again;
+// every command here handles one operation, and its exit releases them. False
+// means that some release failed.
+routine_admission_close :: proc(a: ^Routine_Admission) -> (released: bool) {
+	fault := routine_release_fault()
+	released = true
+	if a.has_selection {
+		a.has_selection = false
+		routine_release_trace(fault, "selection")
+		if catalog.finish(&a.selection) != .None || fault == "fail-finish" { released = false }
+	}
+	if a.has_owner {
+		for attempt in 0 ..< ROUTINE_CLOSE_ATTEMPTS {
+			routine_release_trace(fault, "owner")
+			refused := fault == "stuck-close" || (fault == "fail-close" && attempt == 0)
+			if !refused && catalog.close(&a.owner) == .None {
+				a.has_owner = false
+				break
+			}
+			released = false
+		}
+		if a.has_owner { return false }
+	}
+	if a.has_root {
+		routine_release_trace(fault, "roots")
+		catalog_close_root(a.root)
+	}
 	a^ = {}
+	return
 }
 
 // ---------------------------------------------------------------------------
@@ -465,14 +517,23 @@ routine_now :: proc() -> i64 {
 	return time.to_unix_nanoseconds(time.now()) / 1_000_000
 }
 
+// What one write did. A commit whose catalog admission could not be released is
+// neither a success nor a refusal. The same request replays its receipt. The
+// zero value is Refused.
+Routine_Written :: enum u8 {
+	Refused, // err tells why, nothing was committed by this call
+	Unreleased,
+	Committed, // the only answer that returns a snapshot
+}
+
 // Receipt first, then catalog, then the writer. The receipt is checked again
-// inside the transaction.
-routine_write :: proc(root, actor, request: string, command: routine.Command, allocator := context.allocator, admin := false) -> (routinestore.Snapshot, routine.Error) {
+// inside the transaction. The admission is released before this returns.
+routine_write :: proc(root, actor, request: string, command: routine.Command, allocator := context.allocator, admin := false) -> (routinestore.Snapshot, Routine_Written, routine.Error) {
 	replayed, found, rerr := routinestore.replay(root, actor, request, command, allocator, admin)
-	if found || rerr != .None { return replayed, rerr }
+	if rerr != .None { return replayed, .Refused, rerr }
+	if found { return replayed, .Committed, .None }
 
 	admission: Routine_Admission
-	defer routine_admission_close(&admission)
 	#partial switch command.action {
 	case .Create:
 		routine_admit(&admission, actor, command.authority, command.workflow, command.sequence,
@@ -489,20 +550,28 @@ routine_write :: proc(root, actor, request: string, command: routine.Command, al
 	}
 	link: ^routine.Link
 	if admission.admitted { link = &admission.link }
-	return routinestore.apply(root, actor, request, command, routine_now(), link, allocator, admin)
+	snap, err := routinestore.apply(root, actor, request, command, routine_now(), link, allocator, admin)
+	released := routine_admission_close(&admission)
+	if err != .None { return snap, .Refused, err }
+	if !released {
+		routinestore.destroy(&snap)
+		return {}, .Unreleased, .None
+	}
+	return snap, .Committed, .None
 }
 
 // Read-only simulation at one host sample. The catalog is consulted only when
-// the record would otherwise be due, and any failure makes it ineligible.
+// the record would otherwise be due, and any failure, also of its release,
+// makes it ineligible.
 routine_simulate :: proc(r: routine.Record, counts: routine.Counts, actor := ROUTINE_PRINCIPAL) -> (routine.Verdict, routine.Counts) {
 	now := routine_now()
 	verdict, next := routine.project(r, now, true, counts)
 	if verdict == .Ineligible { return verdict, next }
 	admission: Routine_Admission
-	defer routine_admission_close(&admission)
 	routine_admit(&admission, actor, r.link.authority, r.workflow, r.link.sequence, routine_offer(r.criteria, r.instruction))
 	approved := admission.admitted && admission.link == r.link
-	return routine.project(r, now, approved, counts)
+	released := routine_admission_close(&admission)
+	return routine.project(r, now, approved && released, counts)
 }
 
 // ---------------------------------------------------------------------------
@@ -662,8 +731,14 @@ routine_main :: proc(tail: []string) -> int {
 		}
 		strings.write_string(&b, "]}")
 	case:
-		snap, err := routine_write(args.root, ROUTINE_PRINCIPAL, args.request, args.command)
-		if err != .None { return routine_fail(err) }
+		snap, written, err := routine_write(args.root, ROUTINE_PRINCIPAL, args.request, args.command)
+		switch written {
+		case .Refused: return routine_fail(err)
+		case .Unreleased:
+			_ = pdfcli.write_all(.Err, "noko: routine: committed-unreleased\n")
+			return 1
+		case .Committed:
+		}
 		defer routinestore.destroy(&snap)
 		routine_json_open(&b, routine_view(snap.record))
 		strings.write_byte(&b, '}')
