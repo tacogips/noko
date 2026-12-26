@@ -73,25 +73,44 @@ draft_cleanup_say :: proc(id: string) {
 	draft_say("draft folder ", id, " under ~/.noko/nokoapp/drafts could not be removed")
 }
 
-// HOME/.noko/nokoapp/drafts, created private. The path is owned.
+// Releases one descriptor of draft_base. False is a failed close; the descriptor
+// is gone either way and is never closed again.
+@(private)
+draft_release :: proc(data: rawptr, fd: posix.FD) -> bool {
+	return posix.close(fd) == .OK
+}
+
+// DRAFTS below root, made when missing and checked to be private. The caller
+// releases fd whenever it is not negative, also when ok is false.
 @(private = "file")
-draft_base :: proc(home: string, a: mem.Allocator) -> (path: string, ok: bool) {
+draft_dir :: proc(root: posix.FD) -> (fd: posix.FD, ok: bool) {
+	if posix.mkdirat(root, DRAFTS, {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {return -1, false}
+	fd = posix.openat(root, DRAFTS, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return -1, false}
+	st: posix.stat_t
+	ok = posix.fstat(fd, &st) == .OK &&
+	     approot.component_private({mode = u32(transmute(posix._mode_t)st.st_mode), uid = u32(st.st_uid), euid = u32(posix.geteuid())})
+	return fd, ok
+}
+
+// HOME/.noko/nokoapp/drafts, created private. The path is owned and published
+// only when both folders were also released. release and its data are used
+// before the return only.
+@(private)
+draft_base :: proc(home: string, a: mem.Allocator, release := draft_release, data: rawptr = nil) -> (path: string, ok: bool) {
 	root, status := approot.open(home, .App, true)
 	if status != .Ready {return "", false}
-	defer posix.close(posix.FD(root))
-	if posix.mkdirat(posix.FD(root), DRAFTS, {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {return "", false}
-	fd := posix.openat(posix.FD(root), DRAFTS, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if fd < 0 {return "", false}
-	defer posix.close(fd)
-	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK ||
-	   !approot.component_private({mode = u32(transmute(posix._mode_t)st.st_mode), uid = u32(st.st_uid), euid = u32(posix.geteuid())}) {
-		return "", false
-	}
+	fd, private := draft_dir(posix.FD(root))
+	released := true
+	if fd >= 0 {released = release(data, fd)}
+	// Also after a failed release of the child.
+	if !release(data, posix.FD(root)) {released = false}
+	if !private || !released {return "", false}
 	buf: [approot.MAX_PATH]u8
 	app := approot.locate(home, .App, buf[:]) or_return
 	out, err := strings.concatenate({app, "/", DRAFTS}, a)
-	return out, err == nil
+	if err != nil {return "", false}
+	return out, true
 }
 
 @(private)

@@ -23,10 +23,12 @@ import time
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 sys.path.append(str(Path(__file__).resolve().parents[1] / "local_web"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "web_editor"))
 from owned_server import Owned, check_release  # noqa: E402
 from owner import announced_port, decode_reply, read_reply  # noqa: E402
 from workflow_process import PROCESS_LIMIT  # noqa: E402
 import draft_controls  # noqa: E402
+from judgments import admitted, bound, is_token, refused, route_label  # noqa: E402
 import scripted  # noqa: E402
 
 # Makes a tree deeper than the server removes, in the turn's working folder,
@@ -39,6 +41,15 @@ FAKE = (Path(__file__).resolve().parents[1] / "delegate_agents" / "fake.py").rea
 BASE = "/api/v1/"
 DRAFTS = "workflow-editor/drafts"
 DESCRIPTION = "Summarize the changelog for the team."
+# The routes that this journey asks for, with the label of each. None keeps the
+# path: its one variable part is a source name that the test chose.
+ROUTES = (
+    (r"workflow-editor/(drafts|definition|launches|generations)", None),
+    (r"workflows/sources/[a-z0-9_-]+/editable-copy", None),
+    (r"workflow-editor/drafts/[^/]+", "workflow-editor/drafts/{draft}"),
+    (r"workflow-editor/drafts/[^/]+/(edit|save|discard)", r"workflow-editor/drafts/{draft}/\1"),
+    (r"workflow-editor/launches/[^/]+", "workflow-editor/launches/{launch}"),
+)
 # The bound on one socket operation and on one wait for the product.
 LIMIT = 180
 # No reply of the draft routes comes near this.
@@ -270,20 +281,25 @@ class Server:
         return headers
 
     def post(self, path, value, status=200, headers=None):
+        label = route_label(ROUTES, path)
         got, body = self.raw("POST", BASE + path, headers or self.headers(), json.dumps(value).encode())
-        check(got == status, f"POST {operation(path)}: status {got}, wanted {status}")
+        check(got == status, f"POST {label}: status {got}, wanted {status}")
         return decode_reply(body)
 
     def get(self, path, status=200, profile="team"):
+        label = route_label(ROUTES, path)
         got, body = self.raw("GET", BASE + path, {"X-Noko-Profile": profile})
-        check(got == status, f"GET {operation(path)}: status {got}, wanted {status}")
+        check(got == status, f"GET {label}: status {got}, wanted {status}")
         return decode_reply(body)
 
     def start(self, source, status=202, **more):
-        return self.post(DRAFTS, {"sourceId": source, "description": DESCRIPTION, **more}, status)
+        value = self.post(DRAFTS, {"sourceId": source, "description": DESCRIPTION, **more}, status)
+        if status == 202:
+            draft_id(value)
+        return value
 
     def draft(self, ident):
-        return self.get(f"{DRAFTS}/{ident}")
+        return same_draft(self.get(f"{DRAFTS}/{ident}"), ident)
 
     def settled(self, ident):
         def done():
@@ -292,23 +308,39 @@ class Server:
         return wait(done, "a settled draft")
 
     def act(self, ident, verb, value, status=200):
-        return self.post(f"{DRAFTS}/{ident}/{verb}", value, status)
+        reply = self.post(f"{DRAFTS}/{ident}/{verb}", value, status)
+        return same_draft(reply, ident) if status == 200 else reply
 
     def stop(self):
         self.process.send_signal(signal.SIGINT)
         out, err = self.process.communicate(timeout=PROCESS_LIMIT)
-        check(self.process.returncode == 0 and out == b"", "clean shutdown", (self.process.returncode, out, err))
+        check(self.process.returncode == 0 and out == b"", "clean shutdown", self.process.returncode)
         return err
 
 
-def operation(path):
-    """The fixed label of a request path: ids that a reply gave are left out."""
-    parts = path.split("/")
-    if parts[:2] == ["workflow-editor", "drafts"] and len(parts) > 2:
-        parts[2] = "{draft}"
-    if parts[:2] == ["workflow-editor", "launches"] and len(parts) > 2:
-        parts[2] = "{launch}"
-    return "/".join(parts)
+def draft_id(value):
+    """The id of an admitted draft, checked before any request uses it."""
+    ident = value.get("draftId") if isinstance(value, dict) else None
+    check(is_token(ident), "draft id")
+    return ident
+
+
+def same_draft(value, ident):
+    """A successful reply about the draft `ident` and no other."""
+    check(isinstance(value, dict) and value.get("draftId") == ident, "another draft id")
+    return value
+
+
+def launched(server, source, revision):
+    """Launch the copy of `source` at `revision` and wait for its end state.
+    Every read names the launch that was admitted."""
+    launch = admitted(server.post("workflow-editor/launches", {"sourceId": source, "expectedRevision": revision}, 202),
+                      source, revision)
+
+    def finished():
+        value = bound(server.get(f"workflow-editor/launches/{launch['launchId']}"), launch, "stable launch binding")
+        return value if value["state"] not in ("accepted", "running") else None
+    return wait(finished, "the launch")["state"]
 
 
 def success(value, source, state):
@@ -348,12 +380,7 @@ def describe_and_launch(f, server):
     check(saved["revision"] == changed["revision"], "saved revision")
     server.post("workflows/sources/report/editable-copy", {"expectedRevision": saved["revision"]})
     copy = server.post("workflow-editor/definition", {"sourceId": "report", "view": "copy"})
-    run = server.post("workflow-editor/launches", {"sourceId": "report", "expectedRevision": copy["revision"]}, 202)
-
-    def finished():
-        value = server.get(f"workflow-editor/launches/{run['launchId']}")
-        return value if value["state"] not in ("accepted", "running") else None
-    check(wait(finished, "the launch")["state"] == "succeeded", "the saved workflow runs")
+    check(launched(server, "report", copy["revision"]) == "succeeded", "the saved workflow runs")
 
     # The source now exists, so no agent starts.
     count = len(f.agent.launches())
@@ -397,12 +424,17 @@ def answers(f, server):
     server.post("workflows/sources/agentic/editable-copy", {"expectedRevision": saved["revision"]}, 400)
 
 
+def header_refusals(server, body):
+    """Another profile, origin or token is refused as exactly that."""
+    refused(server.post(DRAFTS, body, 409, server.headers(X_Noko_Profile="else")), "conflict")
+    refused(server.post(DRAFTS, body, 403, server.headers(Origin="http://127.0.0.1:1")), "invalid_origin")
+    refused(server.post(DRAFTS, body, 403, server.headers(X_Noko_CSRF="0" * 64)), "invalid_csrf")
+
+
 def refusals(f, server):
     count = len(f.agent.launches())
     body = {"sourceId": "other", "description": DESCRIPTION}
-    check(server.post(DRAFTS, body, 409, server.headers(X_Noko_Profile="else")) == {"error": "conflict"}, "profile")
-    server.post(DRAFTS, body, 403, server.headers(Origin="http://127.0.0.1:1"))
-    server.post(DRAFTS, body, 403, server.headers(X_Noko_CSRF="0" * 64))
+    header_refusals(server, body)
     server.get(f"{DRAFTS}/{'0' * 32}", 404)
     server.get(f"{DRAFTS}/{'0' * 32}", 409, profile="else")
     server.post("workflow-editor/generations", body, 404)
@@ -433,14 +465,14 @@ def stalled(f, server, source):
     seen = len(f.agent.launches())
     before = sum(1 for r in f.agent.records() if "child" in r)
 
-    def admitted():
+    def admission():
         # A discarded turn holds its slot until the listener has joined it.
         body = json.dumps({"sourceId": source, "description": DESCRIPTION}).encode()
         status, reply = server.raw("POST", BASE + DRAFTS, server.headers(), body)
         check(status in (202, 503), f"start of a stalled turn: status {status}")
         value = decode_reply(reply)
-        return value["draftId"] if status == 202 else None
-    ident = wait(admitted, "a free turn")
+        return draft_id(value) if status == 202 else None
+    ident = wait(admission, "a free turn")
 
     def child():
         records = [r for r in f.agent.records() if "child" in r]
@@ -651,6 +683,13 @@ def abandoned(work, binary):
     check(not f.turn_folders(), "turn folders survived the failure", f.turn_folders())
 
 
+def cleanup_line(err, ident):
+    """The whole standard error of a server that kept the folder of `ident`:
+    the one warning, which names no private path. `err` is not quoted."""
+    wanted = f"noko serve: error: draft folder {ident} under ~/.noko/nokoapp/drafts could not be removed\n"
+    check(err == wanted.encode(), "the cleanup line")
+
+
 def retained(work, binary):
     """A turn whose folder cannot be removed never answers, and says so."""
     f = Fixture(work, binary)
@@ -661,8 +700,7 @@ def retained(work, binary):
         value = success(server.settled(ident), "deep", "failed")
         check(value["reason"] == "cleanup_failed", "retained folder reason")
         check(f.turn_folders() == [ident], "the retained folder")
-        err = server.stop()
-        check(ident.encode() in err and str(f.root).encode() not in err, "the cleanup line")
+        cleanup_line(server.stop(), ident)
 
 
 def deadline(work, binary):

@@ -14,6 +14,11 @@ from workflow_process import PROCESS_LIMIT
 QUIET = SimpleNamespace(records=lambda: [])
 NOWHERE = SimpleNamespace(binary="noko", env={}, root=".", agent=QUIET)
 REPEATED = "configuration reply repeats a field"
+# Scripted draft ids and the values of one scripted launch.
+DRAFT, OTHER_DRAFT = "0" * 32, "b" * 32
+ADMITTED = b'{"draftId":"%s"}' % DRAFT.encode()
+REVISION, FOREIGN = "a" * 64, "c" * 64
+LAUNCH, SESSION = "1" * 32, "2" * 32
 
 
 class Connection:
@@ -156,13 +161,16 @@ def contradictions(journey):
     def repeated(error):
         return isinstance(error, AssertionError) and str(error) == REPEATED
 
+    path = "workflow-editor/definition"
     server = server_answering(200, scripted.CLEAN_DOCUMENT)
-    for read in (lambda: server.post("path", {}), lambda: server.get("path"), lambda: server.settled("draft")):
+    for read in (lambda: server.post(path, {}), lambda: server.get(path)):
         check(read() == scripted.CLEAN_VALUE, "control: a clean document")
+    own = {**scripted.CLEAN_VALUE, "draftId": DRAFT}
+    check(server_answering(200, json.dumps(own).encode()).settled(DRAFT) == own, "control: a clean draft")
     for body in scripted.REPEATED_FIELDS:
         server = server_answering(200, body)
-        for read in (lambda: server.post("path", {}), lambda: server.get("path"),
-                     lambda: server.settled("draft")):
+        for read in (lambda: server.post(path, {}), lambda: server.get(path),
+                     lambda: server.settled(DRAFT)):
             check(repeated(raised(read)), "control: a repeated field")
 
     refusal = b'{"error":"invalid_request"}'
@@ -171,7 +179,7 @@ def contradictions(journey):
         server_answering(400, b'{"error":"conflict",' + refusal[1:]), "_name"))), "control: a contradictory refusal")
 
     fixture = SimpleNamespace(agent=Turns())
-    check(journey.stalled(fixture, server_answering(202, b'{"draftId":"d"}'), "source") == ("d", 1, 2),
+    check(journey.stalled(fixture, server_answering(202, ADMITTED), "source") == (DRAFT, 1, 2),
           "control: an admitted turn")
     fixture = SimpleNamespace(agent=Turns())
     admitted = server_answering(202, b'{"draftId":"first","draftId":"second"}')
@@ -195,12 +203,115 @@ def admissions(journey):
         error = raised(lambda: got.append(journey.stalled(SimpleNamespace(agent=Turns()), server, "source")))
         return (got[0] if got else None), error, len(calls), queue
 
-    accepted = (202, b'{"draftId":"d"}')
+    accepted = (202, ADMITTED)
     _, error, calls, queue = turn((503, b'{"error":"conflict","error":"unavailable"}'), accepted)
     check(isinstance(error, AssertionError) and str(error) == REPEATED and calls == 1 and queue == [accepted],
           "control: a contradictory refusal of an admission")
     got, error, calls, _ = turn((503, b'{"error":"unavailable"}'), accepted)
-    check(error is None and got == ("d", 1, 2) and calls == 2, "control: a turn admitted at the second attempt")
+    check(error is None and got == (DRAFT, 1, 2) and calls == 2, "control: a turn admitted at the second attempt")
+
+
+def queued(journey, answers):
+    """A server whose next requests get `answers`, (status, body) in order."""
+    server, _ = scripted_server(journey)
+    queue = list(answers)
+    server.raw = lambda *_args, **_options: queue.pop(0)
+    return server, queue
+
+
+def draft_bindings(journey):
+    """Start, a running and a settled poll, edit, save and discard of one draft,
+    with one id changed at a time."""
+    check = journey.check
+    states = ((202, "running"), (200, "running"), (200, "ready"), (200, "ready"), (200, "saved"),
+              (200, "discarded"))
+
+    def walked(ids):
+        answers = [(status, json.dumps({"draftId": ident, "state": state}).encode())
+                   for (status, state), ident in zip(states, ids)]
+        server, queue = queued(journey, answers)
+
+        def walk():
+            ident = server.start("source")["draftId"]
+            server.settled(ident)
+            for verb in ("edit", "save", "discard"):
+                server.act(ident, verb, {})
+
+        error = raised(walk)
+        return error, len(answers) - len(queue)
+
+    error, calls = walked([DRAFT] * len(states))
+    check(error is None and calls == len(states), "control: a stable draft", error)
+    for at in range(len(states)):
+        ids = [DRAFT] * len(states)
+        ids[at] = OTHER_DRAFT
+        error, calls = walked(ids)
+        # A foreign admission is found by the first poll.
+        check(scripted.silent(error, "another draft id") and calls == max(at + 1, 2),
+              f"control: another draft id at step {at}", (error, calls))
+    for bad in ("A" * 32, "b" * 31, "x/" + scripted.SENTINEL, 7, None):
+        error, calls = walked([bad] + [DRAFT] * (len(states) - 1))
+        check(scripted.silent(error, "draft id") and calls == 1, "control: a malformed admission", (error, calls))
+        server, queue = queued(journey, [(202, json.dumps({"draftId": bad}).encode())])
+        error = raised(lambda: journey.stalled(SimpleNamespace(agent=Turns()), server, "source"))
+        check(scripted.silent(error, "draft id") and queue == [], "control: a malformed stalled admission", error)
+
+
+def launch_bindings(journey):
+    check = journey.check
+    admitted = {"launchId": LAUNCH, "sessionId": SESSION, "sourceId": "report", "workflowId": "report",
+                "revision": REVISION, "state": "accepted"}
+
+    def followed(launch, poll):
+        server, queue = queued(journey, [(202, json.dumps(launch).encode()), (200, json.dumps(poll).encode())])
+        got = []
+        error = raised(lambda: got.append(journey.launched(server, "report", REVISION)))
+        return (got[0] if got else None), error, len(queue)
+
+    done = {**admitted, "state": "succeeded"}
+    got, error, left = followed(admitted, done)
+    check(error is None and got == "succeeded" and left == 0, "control: a bound launch", error)
+    got, error, left = followed({**admitted, "revision": FOREIGN}, {**done, "revision": FOREIGN})
+    check(scripted.silent(error, "launch binding") and left == 1, "control: a foreign revision", error)
+    for key, value in (("launchId", "3" * 32), ("sessionId", "3" * 32), ("sourceId", "other"),
+                       ("workflowId", "other"), ("revision", FOREIGN)):
+        _, error, _ = followed(admitted, {**done, key: value})
+        check(scripted.silent(error, "stable launch binding"), f"control: another {key} on a poll", error)
+
+
+def refusal_bodies(journey):
+    """The header refusals, with one reply wrong at a time."""
+    check = journey.check
+    wanted = ((409, "conflict"), (403, "invalid_origin"), (403, "invalid_csrf"))
+    real = [(status, json.dumps({"error": code}).encode()) for status, code in wanted]
+    server, queue = queued(journey, real)
+    journey.header_refusals(server, {})
+    check(queue == [], "control: the header refusals")
+    for at, (status, code) in enumerate(wanted):
+        other = "invalid_csrf" if code == "invalid_origin" else "invalid_origin"
+        repeated = b'{"error":"%s","error":"%s"}' % (code.encode(), code.encode())
+        for body, message in ((json.dumps({"error": other}).encode(), f"not the {code} refusal"),
+                              (json.dumps({"error": code, "x": 1}).encode(), f"not the {code} refusal"),
+                              (repeated, REPEATED),
+                              (repeated.replace(b'","error', b'","\\u0065rror'), REPEATED)):
+            answers = list(real)
+            answers[at] = (status, body)
+            server, queue = queued(journey, answers)
+            error = raised(lambda: journey.header_refusals(server, {}))
+            check(scripted.silent(error, message) and len(queue) == len(wanted) - 1 - at,
+                  f"control: a wrong {code} refusal", error)
+
+
+def cleanup_lines(journey):
+    check = journey.check
+    line = f"noko serve: error: draft folder {DRAFT} under ~/.noko/nokoapp/drafts could not be removed\n"
+    check(raised(lambda: journey.cleanup_line(line.encode(), DRAFT)) is None, "control: the cleanup line")
+    for what, said in (("nothing", ""), ("the id alone", DRAFT), ("another id", line.replace(DRAFT, OTHER_DRAFT)),
+                       ("an extra line", line + "warning\n"), ("a line before", "warning\n" + line),
+                       ("a duplicate", line * 2), ("no line feed", line[:-1]),
+                       ("a private suffix", line[:-1] + " /private/" + scripted.SENTINEL + "\n")):
+        error = raised(lambda: journey.cleanup_line(said.encode(), DRAFT))
+        check(scripted.silent(error, "the cleanup line"), f"control: {what} as the cleanup line", error)
 
 
 def diagnostics(journey):
@@ -225,6 +336,19 @@ def diagnostics(journey):
             (lambda: journey.stalled(SimpleNamespace(agent=Turns()), answering(500), "source"),
              "start of a stalled turn: status 500")):
         check(scripted.silent(raised(read), message), f"control: {message}")
+
+    for path, shown in (("workflow-editor/drafts", "workflow-editor/drafts"),
+                        (f"{draft}/discard", f"{label}/discard"),
+                        ("workflows/sources/report/editable-copy", "workflows/sources/report/editable-copy")):
+        check(scripted.silent(raised(lambda: answering(500).post(path, {})), f"POST {shown}: status 500, wanted 200"),
+              "control: an ordinary label")
+    server, queue = queued(journey, [])
+    extra = "x/" + scripted.SENTINEL
+    for path in (f"workflow-editor/drafts/{extra}", f"workflow-editor/drafts/{extra}/save",
+                 f"workflow-editor/launches/{extra}", f"workflows/sources/{extra}/editable-copy"):
+        for read in (lambda: server.get(path), lambda: server.post(path, {})):
+            # A request that was sent would fail on the empty queue instead.
+            check(scripted.silent(raised(read), "unknown editor operation"), "control: an unknown operation")
 
     members = ("draftId", "sourceId", "state", "revision", "document", "issue", "reason", "editable")
     value = {**dict.fromkeys(members, scripted.SENTINEL), "draftId": "0" * 32}
@@ -259,4 +383,8 @@ def check_drafts(journey):
     contradictions(journey)
     admissions(journey)
     diagnostics(journey)
+    draft_bindings(journey)
+    launch_bindings(journey)
+    refusal_bodies(journey)
+    cleanup_lines(journey)
     budgets(journey)

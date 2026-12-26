@@ -70,6 +70,59 @@ MUTANTS = {
 }
 
 
+PRIVATE_PROBE = "tests/web_editor/probe_private/main.odin"
+# line of the probe -> the private declaration it names, its package and the
+# name by which the probe imports it
+PRIVATE_SITES = {
+    9: ("digest", "webeditor", "we"), 10: ("splice", "webeditor", "we"), 11: ("token_used", "webeditor", "we"),
+    12: ("editor_open", "webhost", "webhost"), 13: ("editor_cancel", "webhost", "webhost"),
+    14: ("publish_copy", "webhost", "webhost"),
+}
+# The compiler prints each error as PATH(LINE:COLUMN) Error: TEXT with an
+# absolute path. Source excerpts below it are indented.
+DIAGNOSTIC = re.compile(r"(?m)^(\S[^\n]*\.odin)\((\d+):\d+\) ([^\n]*)$")
+
+
+def private_refusal(code, text, path):
+    """Exit 1 and exactly one private-name error for each site of the probe: no
+    other file, line, name or error, and none twice."""
+    found = [(match[1], int(match[2]), match[3].rstrip()) for match in DIAGNOSTIC.finditer(text)]
+    if code != 1 or len(found) != len(PRIVATE_SITES) or text.count("Error:") != len(PRIVATE_SITES):
+        return False
+    for file, line, said in found:
+        if file != path or line not in PRIVATE_SITES:
+            return False
+        name, package, alias = PRIVATE_SITES[line]
+        if said not in {f"Error: '{name}' is not exported by '{by}'" for by in (package, alias)}:
+            return False
+    return len({line for _, line, _ in found}) == len(PRIVATE_SITES)
+
+
+def check_private_refusal():
+    """The probe judgment on literal transcripts."""
+    path = "/r/tests/web_editor/probe_private/main.odin"
+    for named in (1, 2):
+        errors = [f"{path}({line}:6) Error: '{site[0]}' is not exported by '{site[named]}'\n"
+                  f"\t_ = {site[2]}.{site[0]}\n\t    ^~~^\n" for line, site in PRIVATE_SITES.items()]
+        valid = "".join(errors)
+        if not (private_refusal(1, valid, path) and private_refusal(1, "".join(reversed(errors)), path)):
+            sys.exit("the gate refused a valid private probe transcript")
+        refused = [(code, valid) for code in (0, 2, -9, -11)]
+        refused += [(1, text) for text in (
+            valid.replace(path, "/r/other/main.odin"),
+            valid.replace("(9:6)", "(8:6)"),
+            valid.replace("(9:6)", "(0:6)").replace("(10:6)", "(9:6)").replace("(0:6)", "(10:6)"),
+            "".join(f"echo: {error}" for error in errors),
+            " ".join(f"'{site[0]}' is not exported by '{site[named]}'" for site in PRIVATE_SITES.values()),
+            "".join(errors[1:]),
+            "".join([*errors[1:], errors[1]]),
+            valid + errors[0],
+            valid + f"{path}(1:1) Error: Undeclared name: x\n",
+            valid + "Error: out of memory\n")]
+        if any(private_refusal(code, text, path) for code, text in refused):
+            sys.exit("the gate accepted a wrong private probe transcript")
+
+
 def mismatch_line(trace, row, field, want, got):
     return f"MISMATCH {trace} row {row} field {field} want {want} got {got}"
 
@@ -130,6 +183,7 @@ def check_transcripts(work):
 
 def check_judgments():
     """Both judgments on literal outputs, before anything is compiled."""
+    check_private_refusal()
     trace = Path("/t/evidence_run.itf.json")
     good = mismatch_line(trace, 3, "ctx0.job0.step0", "s0", "n0")
     accepted = [diverged(1, f"noise\n{good}\n", good)]
@@ -177,14 +231,16 @@ def main():
     check_transcripts(work)
     counter = [0]
 
-    def run(label, command, expect=0, record=None, divergence=None, timeout=1800):
+    def run(label, command, expect=0, record=None, divergence=None, timeout=1800, judged=None):
         counter[0] += 1
         log = logs / f"{counter[0]:02d}-{label}.log"
         with log.open("x") as output:
             result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
         text = read_log(log)
-        if divergence is not None:
+        if judged is not None:
+            good = judged(result.returncode, text)
+        elif divergence is not None:
             good = diverged(result.returncode, text, divergence)
         elif record is not None:
             good = completed(result.returncode, text, record)
@@ -213,14 +269,9 @@ def main():
     deps("consumer", "tests/web_editor/consumer", require=["odin/webeditor"], forbid=outer)
     deps("replay", "tests/web_editor/replay", require=["odin/webeditor"], forbid=outer)
 
-    refused = run("private-probe", ["odin", "build", "tests/web_editor/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                    f"-out:{work}/probe-private"], expect=1)
-    for name, package in (("digest", "webeditor"), ("splice", "webeditor"), ("token_used", "webeditor"),
-                          ("editor_open", "webhost"), ("editor_cancel", "webhost"), ("publish_copy", "webhost")):
-        alias = "we" if package == "webeditor" else package
-        if (f"'{name}' is not exported by '{package}'" not in refused
-                and f"'{name}' is not exported by '{alias}'" not in refused):
-            sys.exit(f"private probe failed for another reason: {name}")
+    run("private-probe", ["odin", "build", str(Path(PRIVATE_PROBE).parent), *check_modes.plain(), "-vet",
+                          "-max-error-count:20", f"-out:{work}/probe-private"],
+        judged=lambda code, text: private_refusal(code, text, str(ROOT / PRIVATE_PROBE)))
 
     run("lean", [".raven/raven", "lean", "prove", PROOF])
     proof = re.sub(r"--[^\n]*", "", (ROOT / PROOF).read_text())

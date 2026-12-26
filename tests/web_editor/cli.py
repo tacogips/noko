@@ -25,6 +25,7 @@ from owner import announced_port, decode_reply  # noqa: E402
 from wire import parse, read_all  # noqa: E402
 from workflow_process import PROCESS_LIMIT  # noqa: E402
 import editor_controls  # noqa: E402
+from judgments import admitted, bound, is_token, refused, route_label  # noqa: E402
 import scripted  # noqa: E402
 
 CANARY = "CANARY-editor-91ab"
@@ -40,14 +41,66 @@ def check(condition, what):
         raise AssertionError(what)
 
 
-def operation(path):
-    """The fixed label of a request path: ids that a reply gave are left out."""
-    parts = path.split("/")
-    if parts[:2] in (["workflow-editor", "launches"], ["workflow-editor", "runs"]) and len(parts) > 2:
-        parts[2] = "{id}"
-        if len(parts) > 4:
-            parts[4] = "{execution}"
-    return "/".join(parts)
+# The routes that this journey asks for, with the label of each. None keeps the
+# path: its one variable part is a source name that the test chose.
+ROUTES = (
+    (r"workflow-editor/(definition|node-settings|launches)", None),
+    (r"workflows/sources/[a-z0-9_-]+/editable-copy", None),
+    (r"workflow-editor/launches/[^/]+", "workflow-editor/launches/{id}"),
+    (r"workflow-editor/runs/[^/]+", "workflow-editor/runs/{id}"),
+    (r"workflow-editor/runs/[^/]+/steps/[^/]+", "workflow-editor/runs/{id}/steps/{execution}"),
+)
+# The node that the fixture of `workflow` gives each step.
+NODES = {"choose": "pick", "one": "keep", "two": "other", "tail": "note"}
+
+
+def holds(value, needle):
+    """Whether a decoded string, key or value, contains `needle`."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if needle in item:
+                return True
+        elif isinstance(item, dict):
+            pending.extend(item)
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
+def decoded(reply):
+    """The one decoding of a reply that carries no instruction text, neither as
+    bytes nor inside an escaped string. The reply is never quoted."""
+    check(CANARY.encode() not in reply, "instruction text leaked")
+    value = decode_reply(reply)
+    check(not holds(value, CANARY), "instruction text leaked")
+    return value
+
+
+def choice_is(value, wanted):
+    """The integer `wanted`: a Boolean or a float that compares equal is not."""
+    return type(value) is int and value == wanted
+
+
+def choices_are(value):
+    """The two integer choices, in order."""
+    return (isinstance(value, list) and len(value) == 2
+            and choice_is(value[0], 0) and choice_is(value[1], 1))
+
+
+def settings_checked(definition):
+    """An editable node of a definition or a settings reply names its choice and
+    both choices as integers, and `editable` as a Boolean."""
+    nodes = definition.get("nodes", [definition]) if isinstance(definition, dict) else []
+    for node in nodes:
+        if "editable" in node:
+            check(type(node["editable"]) is bool, "editable is not a Boolean")
+        if node.get("editable") is True or "choice" in node:
+            check(type(node.get("choice")) is int and node["choice"] in (0, 1), "choice is not an integer choice")
+            check(choices_are(node.get("choices")), "choices are not the integers 0 and 1")
+    return definition
 
 
 def editor_reply(data, head_only):
@@ -171,7 +224,8 @@ class Server:
                 time.sleep(0.01)
             status, _, body = self.reply(sock)
         check(status == 200, f"split body: status {status}, wanted 200")
-        check(definition["workflowId"] == "demo" and decode_reply(body) == definition, "split body: another reply")
+        value = settings_checked(decoded(body))
+        check(definition["workflowId"] == "demo" and value == definition, "split body: another reply")
 
     def raw(self, method, path, headers, body=None, host=None):
         lines = [f"{method} {path} HTTP/1.1", f"Host: {host or f'127.0.0.1:{self.port}'}", *headers]
@@ -184,20 +238,21 @@ class Server:
                 "Content-Type: application/json", "X-Noko-Profile: team"]
 
     def post(self, path, body, status=200, headers=None):
+        label = route_label(ROUTES, path)
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         got, _, reply = self.raw("POST", BASE + path, self.headers() if headers is None else headers, data)
-        check(got == status, f"POST {operation(path)}: status {got}, wanted {status}")
-        check(CANARY.encode() not in reply, "instruction text leaked")
-        return decode_reply(reply)
+        check(got == status, f"POST {label}: status {got}, wanted {status}")
+        return decoded(reply)
 
     def get(self, path, status=200):
+        label = route_label(ROUTES, path)
         got, _, reply = self.raw("GET", BASE + path, ["X-Noko-Profile: team"])
-        check(got == status, f"GET {operation(path)}: status {got}, wanted {status}")
-        check(CANARY.encode() not in reply, "instruction text leaked")
-        return decode_reply(reply)
+        check(got == status, f"GET {label}: status {got}, wanted {status}")
+        return decoded(reply)
 
     def definition(self, source, view, status=200):
-        return self.post("workflow-editor/definition", {"sourceId": source, "view": view}, status)
+        value = self.post("workflow-editor/definition", {"sourceId": source, "view": view}, status)
+        return settings_checked(value) if status == 200 else value
 
     def create(self, source, status=200):
         revision = self.definition(source, "source")["revision"]
@@ -208,17 +263,18 @@ class Server:
         node = next(n for n in definition["nodes"] if n["nodeId"] == "pick")
         body = {"sourceId": source, "nodeId": "pick", "expectedRevision": definition["revision"],
                 "expectedAssetRevision": node["assetRevision"], **change}
-        return self.post("workflow-editor/node-settings", body, status)
+        value = self.post("workflow-editor/node-settings", body, status)
+        return settings_checked(value) if status == 200 else value
 
     def launch(self, source, status=202):
         revision = self.definition(source, "copy")["revision"]
-        return self.post("workflow-editor/launches", {"sourceId": source, "expectedRevision": revision}, status)
+        value = self.post("workflow-editor/launches", {"sourceId": source, "expectedRevision": revision}, status)
+        return admitted(value, source, revision) if status == 202 else value
 
     def finish(self, launch):
         for _ in range(600):
             state = self.get(f"workflow-editor/launches/{launch['launchId']}")
-            for key in ("sessionId", "revision"):
-                check(state[key] == launch[key], "stable launch binding")
+            bound(state, launch, "stable launch binding")
             if state["state"] not in ("accepted", "running"):
                 return state["state"]
             time.sleep(0.05)
@@ -226,11 +282,18 @@ class Server:
 
     def evidence(self, launch):
         run = self.get(f"workflow-editor/runs/{launch['sessionId']}")
-        check(run["launchId"] == launch["launchId"] and run["revision"] == launch["revision"], "run binding")
+        bound(run, launch, "run binding")
+        seen = set()
         for ordinal, entry in enumerate(run["executions"], 1):
-            step = self.get(f"workflow-editor/runs/{launch['sessionId']}/steps/{entry['executionId']}")
-            check(step["ordinal"] == ordinal and step["sessionId"] == launch["sessionId"], "execution join")
-            check(step["stepId"] == entry["stepId"] and step["outcome"] == entry["outcome"], "execution facts")
+            ident = entry.get("executionId")
+            check(is_token(ident) and ident not in seen, "execution id")
+            seen.add(ident)
+            step = self.get(f"workflow-editor/runs/{launch['sessionId']}/steps/{ident}")
+            check(step.get("executionId") == ident and step.get("sessionId") == launch["sessionId"]
+                  and type(step.get("ordinal")) is int and step["ordinal"] == ordinal, "execution join")
+            check(entry.get("stepId") in NODES and step.get("nodeId") == NODES[entry["stepId"]], "execution node")
+            check(step.get("stepId") == entry["stepId"] and step.get("outcome") == entry.get("outcome"),
+                  "execution facts")
         return [(e["stepId"], e["outcome"]) for e in run["executions"]], run
 
 
@@ -253,7 +316,8 @@ def journey(work, binary):
         server.create("demo", 409)
         check(record.read_bytes() == first_record, "conflicting copy left bytes")
         read = server.settings("demo")
-        check(read["choice"] == 0 and read["choices"] == [0, 1] and read["revision"] == made["revision"], "read")
+        check(choice_is(read["choice"], 0) and choices_are(read["choices"])
+              and read["revision"] == made["revision"], "read")
 
         # Original choice takes the otherwise arm, so the tail is skipped.
         launch = server.launch("demo")
@@ -265,7 +329,7 @@ def journey(work, binary):
         stale = {"sourceId": "demo", "nodeId": "pick", "expectedRevision": read["revision"],
                  "expectedAssetRevision": read["assetRevision"], "choice": 1}
         edited = server.settings("demo", choice=1)
-        check(edited["choice"] == 1 and edited["revision"] != read["revision"], "edit")
+        check(choice_is(edited["choice"], 1) and edited["revision"] != read["revision"], "edit")
         server.post("workflow-editor/node-settings", stale, 409)
         server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": read["revision"]}, 409)
         server.settings("demo", 400, choice=1)
@@ -290,7 +354,7 @@ def journey(work, binary):
         server.get("workflow-editor/launches/missing", 404)
 
         restored = server.settings("demo", restore=True)
-        check(restored["choice"] == 0 and restored["assetRevision"] == read["assetRevision"], "restore")
+        check(choice_is(restored["choice"], 0) and restored["assetRevision"] == read["assetRevision"], "restore")
         check(restored["revision"] not in (made["revision"], edited["revision"]), "restore advances")
         check(record.read_bytes().count(originals[0]) == 2, "restore is byte exact")
         launch = server.launch("demo")
@@ -316,12 +380,38 @@ def read_only_and_default(work, binary):
         server.stop()
     with Server(f, "--profile", "team", "--editor-root", str(f.projects)) as server:
         revision = server.definition("demo", "source")["revision"]
-        server.post("workflows/sources/demo/editable-copy", {"expectedRevision": revision}, 403)
-        server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": revision}, 403)
-        server.post("workflow-editor/node-settings", {"sourceId": "demo", "nodeId": "pick",
-                    "expectedRevision": revision, "expectedAssetRevision": revision, "choice": 1}, 403)
+        denied_writes(server, revision)
         server.stop()
     check(f.snapshot() == before, "read-only host wrote")
+
+
+def denied_writes(server, revision):
+    """Copy, launch and settings are each refused for the grant alone."""
+    refused(server.post("workflows/sources/demo/editable-copy", {"expectedRevision": revision}, 403),
+            "write_denied")
+    refused(server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": revision}, 403),
+            "write_denied")
+    refused(server.post("workflow-editor/node-settings", {"sourceId": "demo", "nodeId": "pick",
+                        "expectedRevision": revision, "expectedAssetRevision": revision, "choice": 1}, 403),
+            "write_denied")
+
+
+def header_refusals(server, path, body):
+    """A mutation whose headers are missing, repeated or wrong gets the refusal
+    of exactly that header. A legacy profile header is still accepted."""
+    headers = server.headers()
+    for index, status, code in ((0, 403, "invalid_origin"), (1, 403, "invalid_csrf"),
+                                (2, 415, "json_content_type_required"), (3, 409, "conflict")):
+        refused(server.post(path, body, status, headers[:index] + headers[index + 1:]), code)
+    refused(server.post(path, body, 409, headers[:3] + ["X-Noko-Profile: other"]), "conflict")
+    refused(server.post(path, body, 403, headers[:3] + ["X-Noko-Profile: team", "X-Noko-Profile: team"]),
+            "invalid_profile")
+    refused(server.post(path, body, 403, [headers[0], "X-Noko-CSRF: " + "0" * 64, *headers[2:]]), "invalid_csrf")
+    server.post(path, body, 200, headers[:3] + ["X-Riela-Profile: team"])
+    data = json.dumps(body).encode()
+    status, _, reply = server.raw("POST", BASE + path, headers, data, host="example.test")
+    check(status == 403, "bad host")
+    refused(decoded(reply), "invalid_host")
 
 
 def refusals(work, binary):
@@ -359,17 +449,8 @@ def refusals(work, binary):
                     b'{"sourceId":null,"view":"source"}', b'{"sourceId":"../x","view":"source"}',
                     json.dumps(body).encode() + b"{}", b'{"sourceId":"demo","view":"other"}'):
             server.post(path, bad, 400)
-        headers = server.headers()
-        for index, status, code in ((0, 403, "invalid_origin"), (1, 403, "invalid_csrf"),
-                                    (2, 415, "json_content_type_required"), (3, 409, "conflict")):
-            reply = server.post(path, body, status, headers[:index] + headers[index + 1:])
-            check(reply["error"] == code, code)
-        server.post(path, body, 409, headers[:3] + ["X-Noko-Profile: other"])
-        server.post(path, body, 403, headers[:3] + ["X-Noko-Profile: team", "X-Noko-Profile: team"])
-        server.post(path, body, 403, [headers[0], "X-Noko-CSRF: " + "0" * 64, *headers[2:]])
-        server.post(path, body, 200, headers[:3] + ["X-Riela-Profile: team"])
-        data = json.dumps(body).encode()
-        check(server.raw("POST", BASE + path, headers, data, host="example.test")[0] == 403, "bad host")
+        header_refusals(server, path, body)
+        headers, data = server.headers(), json.dumps(body).encode()
         for near in (path + "?x=1", path + "/x", "workflow-editor/%64efinition"):
             check(server.raw("POST", BASE + near, headers, data)[0] == 404, near)
         check(server.raw("GET", BASE + "workflow-editor/runs/x", ["X-Noko-Profile: team"], b"x")[0] == 400, "GET body")
@@ -379,7 +460,9 @@ def refusals(work, binary):
         head = "\r\n".join([f"POST {BASE}{path} HTTP/1.1", f"Host: 127.0.0.1:{server.port}", *headers])
         chunked = (head + "\r\nTransfer-Encoding: chunked\r\n\r\n").encode()
         pieces = b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 7]), data[i:i + 7]) for i in range(0, len(data), 7))
-        check(server.exchange(chunked + pieces + b"0\r\n\r\n")[0] == 200, "chunked body")
+        status, _, reply = server.exchange(chunked + pieces + b"0\r\n\r\n")
+        check(status == 200, "chunked body")
+        check(settings_checked(decoded(reply)) == definition, "chunked body: another reply")
         check(server.exchange(chunked + pieces + b"0\r\n\r\nx")[0] == 400, "chunked surplus")
         check(server.exchange(chunked + b"zz\r\n")[0] == 400, "malformed chunk")
         check(server.exchange(chunked + b"200001\r\n")[0] == 413, "chunk over cap")
@@ -443,11 +526,20 @@ def refusals(work, binary):
         server.definition("demo", "source")
         server.stop()
 
-    for bad in (["--profile", "team", "--editor-root", str(f.projects / "absent")],
-                ["--profile", "absent", "--editor-root", str(f.projects)]):
-        result = refused_start(f, bad)
-        check(result.returncode == 1 and not result.stdout, f"startup {bad}")
-        check(str(f.root).encode() not in result.stderr, "path leaked")
+    for label, bad in (("an absent root", ["--profile", "team", "--editor-root", str(f.projects / "absent")]),
+                       ("an absent profile", ["--profile", "absent", "--editor-root", str(f.projects)])):
+        startup_refused(f, label, refused_start(f, bad))
+
+
+# The whole standard error of a mount that cannot be opened.
+STARTUP_REFUSAL = b"noko serve: error: private server state is unavailable\n"
+
+
+def startup_refused(f, label, result):
+    """Exit 1, nothing on stdout and exactly the one refusal line."""
+    check(result.returncode == 1 and result.stdout == b"", f"startup with {label}: exit or output")
+    check(str(f.root).encode() not in result.stderr, "path leaked")
+    check(result.stderr == STARTUP_REFUSAL, f"startup with {label}: another refusal")
 
 
 def refused_start(f, args, run=subprocess.run):

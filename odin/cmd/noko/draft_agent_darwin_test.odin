@@ -370,3 +370,103 @@ draft_turn_that_keeps_its_folder_never_answers :: proc(t: ^testing.T) {
 		testing.expect_value(t, why, "cleanup_failed")
 	}
 }
+
+// Every release is made for real and counted; `fail` reports the first or the
+// second as failed.
+@(private = "file")
+Draft_Releases :: struct {
+	fail:   [2]bool,
+	calls:  int,
+	seen:   [2]u64, // the inode behind each released descriptor
+	unmade: bool, // a real close failed, so a descriptor was not open
+}
+
+@(private = "file")
+draft_inode :: proc(path: string) -> u64 {
+	buf: [posix.PATH_MAX]u8
+	if path == "" || len(path) >= len(buf) {return 0}
+	copy(buf[:], path)
+	st: posix.stat_t
+	if posix.lstat(cstring(raw_data(buf[:])), &st) != .OK {return 0}
+	return u64(st.st_ino)
+}
+
+@(private = "file")
+draft_faulted_release :: proc(data: rawptr, fd: posix.FD) -> bool {
+	r := (^Draft_Releases)(data)
+	st: posix.stat_t
+	known := posix.fstat(fd, &st) == .OK
+	if posix.close(fd) != .OK {r.unmade = true}
+	at := r.calls
+	r.calls += 1
+	if at >= len(r.seen) {return false}
+	if known {r.seen[at] = u64(st.st_ino)}
+	return !r.fail[at]
+}
+
+@(test)
+draft_base_publishes_only_after_both_releases :: proc(t: ^testing.T) {
+	root_buf, app_buf, want_buf: [posix.PATH_MAX]u8
+	home, scratch := draft_scratch(t, root_buf[:])
+	if !scratch {return}
+	defer testing.expect(t, flowrun.remove_child(home), "the fixture is left")
+	app, app_fits := draft_path(app_buf[:], home, ".noko/nokoapp")
+	if !testing.expect(t, app_fits) {return}
+	want, want_fits := draft_path(want_buf[:], app, "drafts")
+	if !testing.expect(t, want_fits) {return}
+
+	// Made on the first call and reused by the later ones.
+	for fail in ([][2]bool{{false, false}, {true, false}, {false, true}, {true, true}, {false, false}}) {
+		releases := Draft_Releases{fail = fail}
+		path, ok := draft_base(home, context.allocator, draft_faulted_release, &releases)
+		clean := !fail[0] && !fail[1]
+		testing.expectf(t, ok == clean, "ok %v with %v", ok, fail)
+		testing.expect_value(t, path, want if clean else "")
+		delete(path)
+		testing.expect_value(t, releases.calls, 2)
+		// The child goes first and each descriptor once.
+		testing.expect_value(t, releases.seen[0], draft_inode(want))
+		testing.expect_value(t, releases.seen[1], draft_inode(app))
+		testing.expect(t, releases.seen[0] != 0 && releases.seen[0] != releases.seen[1])
+		testing.expect(t, !releases.unmade)
+		testing.expect_value(t, draft_presence(want), Presence.Present)
+	}
+}
+
+@(test)
+draft_base_releases_what_it_opened :: proc(t: ^testing.T) {
+	root_buf, app_buf, drafts_buf: [posix.PATH_MAX]u8
+	home, scratch := draft_scratch(t, root_buf[:])
+	if !scratch {return}
+	defer testing.expect(t, flowrun.remove_child(home), "the fixture is left")
+	app, app_fits := draft_path(app_buf[:], home, ".noko/nokoapp")
+	if !testing.expect(t, app_fits) {return}
+	drafts, drafts_fits := draft_path(drafts_buf[:], app, "drafts")
+	if !testing.expect(t, drafts_fits) {return}
+	noko_buf: [posix.PATH_MAX]u8
+	noko, noko_fits := draft_path(noko_buf[:], home, ".noko")
+	if !testing.expect(t, noko_fits && flowrun.create_child(noko) && flowrun.create_child(app)) {return}
+
+	// A file in the way: only the root was acquired.
+	if !testing.expect(t, os.write_entire_file(drafts, "in the way") == nil) {return}
+	for fail in ([]bool{false, true}) {
+		releases := Draft_Releases{fail = {fail, false}}
+		path, ok := draft_base(home, context.allocator, draft_faulted_release, &releases)
+		testing.expect(t, !ok && path == "")
+		delete(path)
+		testing.expect_value(t, releases.calls, 1)
+		testing.expect(t, !releases.unmade)
+	}
+	if !testing.expect(t, os.remove(drafts) == nil) {return}
+
+	// A folder that others may read: both were acquired and both are released.
+	if !testing.expect(t, flowrun.create_child(drafts)) {return}
+	// lifetime: draft_path terminated drafts inside drafts_buf.
+	if !testing.expect(t, posix.chmod(cstring(raw_data(drafts_buf[:])), {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP}) == .OK) {return}
+	releases := Draft_Releases{}
+	path, ok := draft_base(home, context.allocator, draft_faulted_release, &releases)
+	testing.expect(t, !ok && path == "")
+	delete(path)
+	testing.expect_value(t, releases.calls, 2)
+	testing.expect(t, !releases.unmade)
+}

@@ -58,7 +58,8 @@ LISTED = {
     "odin/webhost": ["editor_publication_failures_keep_source_and_recover"],
     "odin/webcli": ["editor_options_need_an_explicit_root_and_profile"],
     "odin/cmd/noko": ["draft_folders_keep_what_they_did_not_make", "draft_folders_report_a_failed_removal",
-                      "draft_probe_reports_a_retained_folder", "draft_turn_that_keeps_its_folder_never_answers"],
+                      "draft_probe_reports_a_retained_folder", "draft_turn_that_keeps_its_folder_never_answers",
+                      "draft_base_publishes_only_after_both_releases", "draft_base_releases_what_it_opened"],
 }
 # name -> (file, production text, mutated text, witness, row and field of its first divergence)
 REPLAY_MUTANTS = {
