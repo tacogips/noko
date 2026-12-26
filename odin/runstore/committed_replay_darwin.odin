@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 import "core:sys/posix"
 
@@ -14,17 +14,17 @@ import "core:sys/posix"
 committed_replay :: proc{committed_replay_seeded, committed_replay_window}
 
 // A normal image, derived when a seed is given.
-committed_replay_seeded :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check = nil, ctx: rawptr = nil, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
+committed_replay_seeded :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check = nil, ctx: rawptr = nil, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
  return committed_replay_core(root, expected, plan, checkpoint_revision, checkpoint, reader, rctx, a, b, final_check, ctx, seed, nil, nil)
 }
 
 // A window image, folded by the caller's window replay. It never takes a seed.
-committed_replay_window :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check, ctx: rawptr, window: Window_Replay, window_ctx: rawptr) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
+committed_replay_window :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check, ctx: rawptr, window: Window_Replay, window_ctx: rawptr) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
  return committed_replay_core(root, expected, plan, checkpoint_revision, checkpoint, reader, rctx, a, b, final_check, ctx, nil, window, window_ctx)
 }
 
 @(private)
-committed_replay_core :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check, ctx: rawptr, seed: ^rs.Seed, window: Window_Replay, window_ctx: rawptr) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
+committed_replay_core :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan, checkpoint_revision: u64, checkpoint: Digest, reader: Result_Reader, rctx: rawptr, a, b: ^rs.Workspace, final_check: Cancel_Check, ctx: rawptr, seed: ^rs.Seed, window: Window_Replay, window_ctx: rawptr) -> (head: ^rs.Workspace, summary: Summary, status: Status) {
  status.phase = .Read
  defer if status.reason != .None {
   head = nil

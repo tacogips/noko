@@ -2,12 +2,25 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
 Committed_Check_Fixture :: struct { root: posix.FD, replaced: bool }
 committed_reject_check :: proc "contextless" (ctx: rawptr) -> bool {return false}
+// Closes every descriptor for real and reports the failures of `fail`, one bit
+// per call. `kinds` names what each call closed.
+Release_Fixture :: struct { calls: int, fail: u8, kinds: [4]bool }
+release_fixture :: proc "contextless" (fd: i32, ctx: rawptr) -> bool {
+ fixture := cast(^Release_Fixture)ctx
+ info: posix.stat_t
+ directory := posix.fstat(posix.FD(fd), &info) == .OK && posix.S_ISDIR(info.st_mode)
+ call := fixture.calls
+ fixture.calls += 1
+ if call < len(fixture.kinds) {fixture.kinds[call] = directory}
+ closed := posix.close(posix.FD(fd)) == .OK
+ return closed && (call >= 8 || fixture.fail & (1 << u8(call)) == 0)
+}
 committed_replace_check :: proc "contextless" (ctx: rawptr) -> bool {
  fixture := cast(^Committed_Check_Fixture)ctx
  if posix.renameat(fixture.root, "0000000000000007/journal", fixture.root, "0000000000000007/held") != .OK {return false}
@@ -49,9 +62,9 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  if !testing.expect(t, status.reason == .None) {return}
  defer close(&owner, token)
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
  reserved_dir, reserved_status := reserve_directory(&owner, token, 9)
  if !testing.expect(t, reserved_status.reason == .None) {return}
@@ -114,6 +127,21 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  testing.expect(t, policy_status.reason == .Policy && policy_status.revision == 0 && policy_header == (rs.Header{}) && policy_summary == (Summary{}))
  read_header, read_summary, read_status = committed(i32(root), 7)
  testing.expect(t, read_status.reason == .None && read_status.revision == 1 && read_header == h && read_summary.revision == 1 && read_summary.digest == result.digest && read_summary.terminal == (rs.Terminal{}))
+ // A close that fails publishes nothing: the image's, the directory's or both.
+ // The image is closed first and each descriptor once.
+ for fail in u8(1)..=3 {
+  release := Release_Fixture{fail = fail}
+  unreleased_header, unreleased_summary, unreleased := committed_releasing(i32(root), 7, nil, nil, nil, nil, false, release_fixture, &release)
+  testing.expect(t, unreleased.reason == .IO && unreleased.revision == 0 && unreleased_header == (rs.Header{}) && unreleased_summary == (Summary{}))
+  testing.expect(t, release.calls == 2 && !release.kinds[0] && release.kinds[1])
+ }
+ // An earlier failure stays, and both are still closed.
+ both := Release_Fixture{fail = 3}
+ _, _, earlier := committed_releasing(i32(root), 7, committed_reject_check, nil, nil, nil, false, release_fixture, &both)
+ testing.expect(t, earlier.reason == .Ownership_Lost && earlier.revision == 0 && both.calls == 2)
+ clean := Release_Fixture{}
+ read_header, read_summary, read_status = committed_releasing(i32(root), 7, nil, nil, nil, nil, false, release_fixture, &clean)
+ testing.expect(t, read_status.reason == .None && read_status.revision == 1 && read_header == h && read_summary.digest == result.digest && clean.calls == 2)
  rejected_header, rejected_summary, rejected_status := committed(i32(root), 7, committed_reject_check)
  testing.expect(t, rejected_status.reason == .Ownership_Lost && rejected_status.revision == 0 && rejected_header == (rs.Header{}) && rejected_summary == (Summary{}))
  fixture := Committed_Check_Fixture{root = root}
@@ -169,9 +197,9 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
   testing.expect(t, cancelled_head == nil && cancelled_stamp == (Stamp{}) && owner.workspace == nil && !owner.poisoned)
   testing.expect(t, a.revision == 0 && b.revision == 0)
  }
- other_plan, other_code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ other_plan, other_code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, other_code == .None && other_plan != nil) {return}
- defer fr.plan_release(&other_plan)
+ defer fc.plan_release(&other_plan)
  idle_head, idle_stamp, idle_rebuild := rebuild(&owner, token, h, binding, 1, result.digest, nil, nil, a, b)
  if !testing.expect(t, idle_rebuild.reason == .None && idle_head != nil && owner.recovery_required) {return}
  idle_scratch := a

@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 derived_json :: `{"format":"noko-local-v1","id":"test","entryStepId":"start",
 "nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],
@@ -11,9 +11,9 @@ derived_json :: `{"format":"noko-local-v1","id":"test","entryStepId":"start",
 "joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
 
 @(private)
-derived_step :: proc(p: ^fr.Plan, id: string) -> u32 {
+derived_step :: proc(p: ^fc.Plan, id: string) -> u32 {
 	for i in 0..<p.n_steps {
-		if fr.plan_step_id(p, u32(i)) == id {return u32(i)}
+		if fc.plan_step_id(p, u32(i)) == id {return u32(i)}
 	}
 	return 0
 }
@@ -28,7 +28,7 @@ derived_header :: proc(limit: u32, seed: Seed) -> Header {
 
 @(private)
 Drive :: struct {
-	p: ^fr.Plan,
+	p: ^fc.Plan,
 	h: Header,
 	cur, scr: ^Workspace,
 	j: Journal,
@@ -50,10 +50,10 @@ drive :: proc(d: ^Drive, c: Command, bytes: string = "") -> bool {
 
 @(test)
 test_derived_wave_seed_reserves_context_and_replays :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(derived_json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(derived_json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	a, b, x, y := new(Workspace), new(Workspace), new(Workspace), new(Workspace)
 	defer {free(a); free(b); free(x); free(y)}
 	seed := Seed{kind = .Wave, step = derived_step(p, "start"), manifest = {0 = 7}, grant = {0 = 8}}
@@ -85,7 +85,7 @@ test_derived_wave_seed_reserves_context_and_replays :: proc(t: ^testing.T) {
 	testing.expect(t, frozen && end.cause == .Succeeded && end.used == 4)
 	testing.expect_value(t, output, `["a","b"]`)
 	// The reserved context has no receipt and no key.
-	_, has := receipt(d.cur, fr.Ticket{run_id = h.identity.run_id, serial = 1})
+	_, has := receipt(d.cur, fc.Ticket{run_id = h.identity.run_id, serial = 1})
 	testing.expect(t, !has)
 	r, found := receipt(d.cur, k0.ticket)
 	testing.expect(t, found && r.disposition == .Success)
@@ -117,10 +117,10 @@ test_derived_wave_seed_reserves_context_and_replays :: proc(t: ^testing.T) {
 
 @(test)
 test_derived_wave_charges_reserved_slot_against_limit :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(derived_json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(derived_json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	a, b := new(Workspace), new(Workspace)
 	defer {free(a); free(b)}
 	seed := Seed{kind = .Wave, step = derived_step(p, "start"), manifest = {0 = 7}, grant = {0 = 8}}
@@ -140,10 +140,10 @@ test_derived_wave_charges_reserved_slot_against_limit :: proc(t: ^testing.T) {
 
 @(test)
 test_derived_ready_seed_carries_verified_input :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(derived_json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(derived_json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	a, b, x, y := new(Workspace), new(Workspace), new(Workspace), new(Workspace)
 	defer {free(a); free(b); free(x); free(y)}
 	input := "carried \"text\""
@@ -177,10 +177,10 @@ test_derived_ready_seed_carries_verified_input :: proc(t: ^testing.T) {
 
 @(test)
 test_derived_ready_with_entry_matches_plain_create :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(derived_json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(derived_json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	a, b := new(Workspace), new(Workspace)
 	defer {free(a); free(b)}
 	seed := Seed{kind = .Ready, step = p.entry, manifest = {0 = 3}, grant = {0 = 4}}
@@ -192,16 +192,16 @@ test_derived_ready_with_entry_matches_plain_create :: proc(t: ^testing.T) {
 
 @(test)
 test_derived_seed_refusals_leave_output_untouched :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(derived_json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(derived_json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	out := new(Workspace)
 	defer free(out)
 	good := Seed{kind = .Ready, step = derived_step(p, "end"), manifest = {0 = 3}, grant = {0 = 4}}
 	h := derived_header(4, good)
 	testing.expect(t, seed_valid(p, h, good))
-	big := make([]u8, fr.MAX_JOINED_BYTES+1)
+	big := make([]u8, fc.MAX_JOINED_BYTES+1)
 	defer delete(big)
 	for i in 0..<len(big) {big[i] = 'a'}
 	cases: [8]Seed

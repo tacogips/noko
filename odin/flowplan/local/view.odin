@@ -5,6 +5,7 @@ package local
 import "core:mem"
 import fp ".."
 import fr "../../flowrun"
+import statestep "../../statestep"
 
 #assert(fr.MAX_NODES == 128 && fr.MAX_STEPS == 128 && fr.MAX_ITEMS == 8 &&
 	fr.MAX_CONCURRENCY == 2 && fr.MAX_BUDGET == 256 &&
@@ -60,6 +61,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	p.pool = pool
 	p.n_nodes, p.n_steps, p.entry, p.agents = int(s.nodes), int(s.steps), u32(s.entry), int(s.agents)
 	p.commands = int(s.commands)
+	p.plugins = int(s.plugins)
 	if p.entry >= s.steps {release_view(&v); return v, .Internal}
 	for i in 0 ..< s.nodes {
 		n, found := fp.node(source, fp.Node_Index(i))
@@ -91,6 +93,18 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			c, known := fp.container(source, fp.Node_Index(i))
 			if !known {release_view(&v); return v, .Internal}
 			p.nodes[i].repeatable = c.repeatable
+		case .Records:
+			p.nodes[i].kind = .Records
+			r, known := fp.records(source, fp.Node_Index(i))
+			if !known {release_view(&v); return v, .Internal}
+			p.nodes[i].repeatable = r.repeatable || statestep.effect_of(r.op, r.load) != .Write
+		case .Git: p.nodes[i].kind, p.nodes[i].repeatable = .Git, true
+		case .Plugin:
+			p.nodes[i].kind = .Plugin
+			g, known := fp.plugin(source, fp.Node_Index(i))
+			if !known {release_view(&v); return v, .Internal}
+			p.nodes[i].repeatable = g.repeatable
+		case .Workflow: p.nodes[i].kind = .Workflow
 		}
 	}
 	for i in 0 ..< s.steps {
@@ -170,6 +184,12 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	for row in p.steps[:p.n_steps] {
 		if fr.kind_traits(p.nodes[row.node].kind).versioned {p.versioned += 1}
 		if p.nodes[row.node].kind == .Container {p.containers += 1}
+		if p.nodes[row.node].kind == .Records {p.records += 1}
+		if p.nodes[row.node].kind == .Git {
+			p.gits += 1
+			if g, known := fp.git(source, fp.Node_Index(row.node)); known && g.op == .Push {p.pushes += 1}
+		}
+		if p.nodes[row.node].kind == .Workflow {p.calls += 1}
 	}
 	// A dynamic fan-out needs versioned records even over old kinds only.
 	p.versioned += p.dynamics

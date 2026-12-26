@@ -631,11 +631,61 @@ execute_model :: proc(req: Request, a: mem.Allocator, out: ^Report) -> int {
 	return exit_for_report(out)
 }
 
+// Replaces the durable history; publish_history outside the tests.
+@(private)
+History_Publish :: #type proc(dir: i32, device: u64, data: []u8) -> st.Reason
+
+// An admitted proposal that is not yet durable.
+@(private)
+Model_Change :: struct {
+	host:    i32,
+	device:  u64,
+	next:    ms.History,
+	encoded: []u8, // lifetime: the caller's, over the call
+	publish: History_Publish,
+}
+
+@(private)
+MODEL_REPLY_BYTES :: 1 << 21
+
+// The reply of one model operation. It is allocated and rendered against the
+// proposed history before that history is published, so no ordinary failure can
+// follow a durable change. out owns the buffer only on success.
+@(private)
+model_answer :: proc(
+	ctx: ^Model_Ctx, plan: ^fr.Plan, pm: ms.Mask, run_id, revision: u64, digest: [32]u8, terminal: bool,
+	change: Maybe(Model_Change), a: mem.Allocator, out: ^Report,
+) {
+	buf, berr := make([]u8, MODEL_REPLY_BYTES, a)
+	if berr != nil {
+		report_error(out, "out_of_memory")
+		return
+	}
+	proposed, appends := change.?
+	if appends {ctx.hist = proposed.next}
+	b := Builder{buf = buf, ok = true}
+	render_model_json(&b, ctx, plan, pm, run_id, revision, digest, terminal)
+	if !b.ok {
+		delete(buf, a)
+		report_error(out, "limit")
+		return
+	}
+	if appends && proposed.publish(proposed.host, proposed.device, proposed.encoded) != .None {
+		// Unknown selection: the caller inspects and retries identically.
+		delete(buf, a)
+		report_error(out, "unknown_model_request")
+		return
+	}
+	out.model_json = buf
+	out.model_len = b.n
+	out.kind = .Model_Report
+}
+
 // With a sink, an inspect request hands the validated snapshot to the sink
 // while the plan, history and short lock are held. The sink must copy what it
 // keeps. No JSON is rendered and the sink path never publishes.
 @(private)
-model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Inspect_Sink = nil, sink_ctx: rawptr = nil) {
+model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Inspect_Sink = nil, sink_ctx: rawptr = nil, publish: History_Publish = publish_history) {
 	if !root_spelling_ok(req.root) || req.run_id == 0 || (req.op != .Model_Inspect && req.op != .Model_Set) {
 		report_error(out, "usage")
 		return
@@ -913,6 +963,8 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 		out.kind = .Model_Report
 		return
 	}
+	change: Maybe(Model_Change)
+	enc: [HISTORY_MAX]u8
 	if req.op == .Model_Set {
 		next: ms.History
 		res: ms.Result
@@ -929,7 +981,6 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 			return
 		}
 		if res.outcome == .Appended {
-			enc: [HISTORY_MAX]u8
 			en: int
 			if ctx.profile {
 				en = profile_history_encode(header.identity, ctx.pmanifest.catalog, next, enc[:])
@@ -940,29 +991,10 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 				report_error(out, "internal")
 				return
 			}
-			if r := publish_history(host_fd, device, enc[:en]); r != .None {
-				// Unknown selection: the caller inspects and retries identically.
-				report_error(out, "unknown_model_request")
-				return
-			}
-			ctx.hist = next
+			change = Model_Change{host = host_fd, device = device, next = next, encoded = enc[:en], publish = publish}
 		}
 		ctx.has_result = true
 		ctx.result = res
 	}
-	buf, berr := make([]u8, 1 << 21, a)
-	if berr != nil {
-		report_error(out, "out_of_memory")
-		return
-	}
-	b := Builder{buf = buf, ok = true}
-	render_model_json(&b, ctx, plan, pm, req.run_id, summary.revision, summary.digest, terminal)
-	if !b.ok {
-		delete(buf, a)
-		report_error(out, "limit")
-		return
-	}
-	out.model_json = buf
-	out.model_len = b.n
-	out.kind = .Model_Report
+	model_answer(ctx, plan, pm, req.run_id, summary.revision, summary.digest, terminal, change, a, out)
 }

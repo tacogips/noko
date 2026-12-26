@@ -377,6 +377,13 @@ real_monitored_v1_store_reads_through_the_committed_reader :: proc(t: ^testing.T
 	receipt, reason := session_read(root, 93)
 	testing.expect_value(t, reason, st.Reason.None)
 	testing.expect_value(t, receipt.revision, out.view.revision)
+	// A monitored read builds no fold, so refusing that allocation changes nothing.
+	refuse: Fold_Refusal
+	previous := context.allocator
+	context.allocator = fold_refusing_allocator(&refuse)
+	bare, bare_reason := session_read(root, 93)
+	context.allocator = previous
+	testing.expect(t, bare_reason == .None && bare == receipt && refuse.refused == 0)
 	_, n, ok := rt_events_kinds(t, root, 93)
 	testing.expect(t, ok && n > 0)
 	header, _, _, contract, dok := decode_binding_contract(receipt.binding[:])

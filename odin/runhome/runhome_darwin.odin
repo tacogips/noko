@@ -136,14 +136,18 @@ Listing :: struct {
 	failed:   bool,
 }
 
-// Every run number, newest first. An absent runs folder is an empty list. The
-// caller deletes list.
+// Every run number, newest first, in storage of exactly that length. An absent
+// runs folder is an empty list. The caller deletes list with a. Without memory
+// there is no list and the reason is IO.
 numbers :: proc(home: string, a: mem.Allocator) -> (list: []u64, failure: Failure) {
 	runs, present, opened := open_runs(home, false)
 	if !present {return nil, opened}
 	defer posix.close(runs)
-	out := Listing{list = make([dynamic]u64, a)}
-	context.allocator = a
+	found, made := make([dynamic]u64, a)
+	if made != nil {return nil, {reason = .IO}}
+	out := Listing{list = found}
+	// The array grows while it is collected; only the exact copy leaves.
+	defer delete(out.list)
 	ok := each_name(runs, &out, proc(data: rawptr, name: string) -> bool {
 		out := (^Listing)(data)
 		n, is_number := number_of(name)
@@ -158,10 +162,7 @@ numbers :: proc(home: string, a: mem.Allocator) -> (list: []u64, failure: Failur
 		}
 		return true
 	})
-	if !ok {
-		delete(out.list)
-		return nil, {reason = out.too_many ? .Too_Many : .IO}
-	}
+	if !ok {return nil, {reason = out.too_many ? .Too_Many : .IO}}
 	slice.reverse_sort(out.list[:])
 	when MUTANT == "hide_unrecorded" {
 		kept := 0
@@ -174,7 +175,11 @@ numbers :: proc(home: string, a: mem.Allocator) -> (list: []u64, failure: Failur
 		}
 		resize(&out.list, kept)
 	}
-	return out.list[:], {}
+	if len(out.list) == 0 {return nil, {}}
+	exact, err := make([]u64, len(out.list), a)
+	if err != nil {return nil, {reason = .IO}}
+	copy(exact, out.list[:])
+	return exact, {}
 }
 
 // The path of one run root, borrowed from buf. Text only.

@@ -7,7 +7,7 @@ package runstore
 import "base:builtin"
 import "core:sys/posix"
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 import rs "../runstate"
 
@@ -24,7 +24,7 @@ SKS_PLAN :: `{"format":"noko-local-v1","id":"rv","entryStepId":"start",
 
 @(private = "file")
 Sks :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	header: rs.Review_Header,
 	path: [18]u8,
 	root: posix.FD,
@@ -63,8 +63,8 @@ sks_new :: proc(t: ^testing.T) -> (d: ^Sks, ok: bool) {
 		return nil, false
 	}
 	d.root = posix.open(cstring(&d.path[0]), {.DIRECTORY})
-	code: fr.Code
-	d.plan, code = fr.plan_compile(transmute([]u8)string(SKS_PLAN), context.allocator)
+	code: fc.Code
+	d.plan, code = fc.plan_compile(transmute([]u8)string(SKS_PLAN), context.allocator)
 	d.head, d.spare = new(rs.Review_Workspace), new(rs.Review_Workspace)
 	d.header = {
 		base = {identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 16, deadline_ms = 1000},
@@ -90,7 +90,7 @@ sks_free :: proc(d: ^Sks) {
 	free(d.head)
 	free(d.spare)
 	delete(d.records)
-	if d.plan != nil {fr.plan_release(&d.plan)}
+	if d.plan != nil {fc.plan_release(&d.plan)}
 	free(d)
 }
 

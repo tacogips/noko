@@ -5,7 +5,7 @@ package runstore
 // Version 3 codec, the charge rule, chain refusals and interrupted
 // publication of creation. Append cuts are driven through the private seams.
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 import "core:sys/posix"
 import "core:testing"
@@ -165,9 +165,9 @@ prompt_cut_dir_synced :: proc "contextless" (dir, fd: i32) -> Reason {
 prompt_append_cuts_select_one_whole_prefix :: proc(t: ^testing.T) {
 	Cut :: enum {None, Cancel, Sync, Select, Renamed, Dir_Synced, Lost_Ack}
 	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	for cut in Cut {
 		path := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'a', 'c', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
 		if !testing.expect(t, posix.mkdtemp(&path[0]) != nil) {return}
@@ -242,9 +242,9 @@ prompt_append_cuts_select_one_whole_prefix :: proc(t: ^testing.T) {
 @(test)
 prompt_create_cuts_never_acknowledge :: proc(t: ^testing.T) {
 	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	Cut :: enum {Sync, Cancel, Select, Renamed, Dir_Synced, Lost_Ack}
 	for cut in Cut {
 		path := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'c', 't', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}

@@ -5,10 +5,12 @@ package main
 // (docs/migration/noko-run-defaults.md, section 6.3). Reads create nothing.
 
 import approot "../../approot"
+import policy "../../cachepolicy"
 import pdfcli "../../pdfcli"
 import runhome "../../runhome"
 import runhost "../../runhost"
 import sd "../../sessiondirectory"
+import "core:mem"
 import "core:strings"
 
 @(private = "file")
@@ -23,6 +25,14 @@ Session_Options :: struct {
 	limit:       int,
 	after:       u64,
 	json, table: bool,
+	io:          Session_IO,
+}
+
+// Where a report is built and where it goes. The zero value is the context
+// allocator and stdout; the tests fault the one and record the other.
+Session_IO :: struct {
+	builder: mem.Allocator, // lifetime: the caller's, for the whole call
+	sink:    proc(stream: pdfcli.Stream, data: string) -> bool,
 }
 
 Session_Row :: struct {
@@ -58,6 +68,12 @@ default_session_routed :: proc(args: []string) -> bool {
 session_usage :: proc() -> int {
 	default_say(SESSION_PREFIX, "error: usage")
 	return 2
+}
+
+@(private = "file")
+session_memory :: proc() -> int {
+	default_say(SESSION_PREFIX, "error: out of memory")
+	return 1
 }
 
 @(private = "file")
@@ -209,9 +225,19 @@ row_table :: proc(b: ^strings.Builder, row: ^Session_Row) {
 	strings.write_byte(b, '\n')
 }
 
+// The latch of one report. The builder helpers drop a failed growth, so only a
+// report whose latch never failed is whole.
 @(private = "file")
-session_emit :: proc(b: ^strings.Builder) -> int {
-	if !pdfcli.write_all(.Out, strings.to_string(b^)) {
+session_latch :: proc(io: Session_IO) -> policy.Latch {
+	return {backing = io.builder if io.builder.procedure != nil else context.allocator}
+}
+
+@(private = "file")
+session_emit :: proc(b: ^strings.Builder, latch: ^policy.Latch, io: Session_IO) -> int {
+	// Nothing is sent of a report that could not be built.
+	if latch.failed {return session_memory()}
+	sink := io.sink if io.sink != nil else pdfcli.write_all
+	if !sink(.Out, strings.to_string(b^)) {
 		default_say(SESSION_PREFIX, "error: write failed")
 		return 1
 	}
@@ -225,9 +251,11 @@ session_listing :: proc(home, verb: string, o: ^Session_Options) -> int {
 	if failure.reason != .None {return default_runs_failure(SESSION_PREFIX, failure)}
 	latest := verb == "latest"
 	limit := 1 if latest else o.limit
-	report := new(runhost.Report)
+	report, report_err := new(runhost.Report)
+	if report_err != nil {return session_memory()}
 	defer free(report)
-	b := strings.builder_make(context.allocator)
+	latch := session_latch(o.io)
+	b := strings.builder_make(policy.latch_allocator(&latch))
 	defer strings.builder_destroy(&b)
 	if o.table {
 		strings.write_string(&b, "SESSION\tWORKFLOW\tSTATUS\n")
@@ -259,7 +287,7 @@ session_listing :: proc(home, verb: string, o: ^Session_Options) -> int {
 			strings.write_byte(&b, '\n')
 		}
 	}
-	return session_emit(&b)
+	return session_emit(&b, &latch, o.io)
 }
 
 // show and resume refuse an entry that is not private with its reason.
@@ -283,7 +311,8 @@ session_entry :: proc(home: string, n: u64, text: string) -> (facts: runhome.Fac
 session_show :: proc(home: string, n: u64, text: string, o: ^Session_Options) -> int {
 	_, code := session_entry(home, n, text)
 	if code != 0 {return code}
-	report := new(runhost.Report)
+	report, report_err := new(runhost.Report)
+	if report_err != nil {return session_memory()}
 	defer free(report)
 	row, present := session_row(home, n, report)
 	if !present {
@@ -296,7 +325,8 @@ session_show :: proc(home: string, n: u64, text: string, o: ^Session_Options) ->
 		default_say(SESSION_PREFIX, "the run folder path is too long")
 		return 1
 	}
-	b := strings.builder_make(context.allocator)
+	latch := session_latch(o.io)
+	b := strings.builder_make(policy.latch_allocator(&latch))
 	defer strings.builder_destroy(&b)
 	version: [runhome.MAX_NAME]u8
 	if o.json {
@@ -310,7 +340,7 @@ session_show :: proc(home: string, n: u64, text: string, o: ^Session_Options) ->
 		strings.write_string(&b, `,"store":`)
 		session_json_string(&b, path)
 		strings.write_string(&b, "}\n")
-		return session_emit(&b)
+		return session_emit(&b, &latch, o.io)
 	}
 	strings.write_string(&b, "run: ")
 	strings.write_string(&b, text)
@@ -331,7 +361,7 @@ session_show :: proc(home: string, n: u64, text: string, o: ^Session_Options) ->
 		strings.write_string(&b, text)
 		strings.write_byte(&b, '\n')
 	}
-	return session_emit(&b)
+	return session_emit(&b, &latch, o.io)
 }
 
 @(private = "file")
@@ -348,7 +378,8 @@ session_resume :: proc(home: string, n: u64, args: []string) -> int {
 		default_say(SESSION_PREFIX, "the run folder path is too long")
 		return 1
 	}
-	request := make([]string, len(args) + 2, context.allocator)
+	request, request_err := make([]string, len(args) + 2, context.allocator)
+	if request_err != nil {return session_memory()}
 	defer delete(request)
 	request[0], request[1], request[2], request[3] = "--store", path, "--run-id", args[1]
 	copy(request[4:], args[2:])
@@ -362,6 +393,11 @@ default_session_main :: proc(args: []string) -> int {
 		default_no_home_say(SESSION_PREFIX)
 		return 2
 	}
+	return default_session_at(home, args)
+}
+
+// The same over a named home folder, which the tests make private.
+default_session_at :: proc(home: string, args: []string, io := Session_IO{}) -> int {
 	verb := args[0]
 	if verb == "resume" {
 		n, ok := runhome.number_of(args[1])
@@ -374,9 +410,11 @@ default_session_main :: proc(args: []string) -> int {
 		if !ok {return session_usage()}
 		o, parsed := session_options(verb, args[2:])
 		if !parsed {return session_usage()}
+		o.io = io
 		return session_show(home, n, args[1], &o)
 	}
 	o, parsed := session_options(verb, args[1:])
 	if !parsed {return session_usage()}
+	o.io = io
 	return session_listing(home, verb, &o)
 }

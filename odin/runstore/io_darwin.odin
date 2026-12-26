@@ -19,7 +19,19 @@ foreign libc {
  @(link_name="pread") io_pread :: proc "c" (fd: i32, buf: rawptr, count: int, offset: i64) -> int ---
  @(link_name="pwrite") io_pwrite :: proc "c" (fd: i32, buf: rawptr, count: int, offset: i64) -> int ---
  @(link_name="__error") io_errno :: proc "c" () -> ^i32 ---
- @(link_name="fstatfs") io_fstatfs :: proc "c" (fd: i32, buf: rawptr) -> i32 ---
+}
+
+// The statfs of the 64-bit inode layout, which statfs_local decodes. arm64 has
+// it under the plain name; elsewhere the plain name fills the legacy layout,
+// whose flags lie elsewhere. The same choice as odin/flowrun/host_darwin.odin.
+when ODIN_ARCH == .arm64 {
+ foreign libc {
+  @(link_name="fstatfs") io_fstatfs :: proc "c" (fd: i32, buf: rawptr) -> i32 ---
+ }
+} else {
+ foreign libc {
+  @(link_name="fstatfs$INODE64") io_fstatfs :: proc "c" (fd: i32, buf: rawptr) -> i32 ---
+ }
 }
 
 @(private)

@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
@@ -169,9 +169,9 @@ matrix_header_magic_and_version_pairs_are_exact :: proc(t: ^testing.T) {
 
 @(test)
 matrix_images_reject_foreign_frames_seals_and_damage :: proc(t: ^testing.T) {
-	plan, code := fr.plan_compile(transmute([]u8)string(V2_SINGLE), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(V2_SINGLE), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	normal, ok := v2_records(t, plan, v2_header())
 	if !ok {return}
 
@@ -229,7 +229,7 @@ matrix_start :: proc(t: ^testing.T, r: ^V2_Rig, row: Row) -> bool {
 	root, meta, ok := coverage_root(t, &r.owner, &r.token, "mtx")
 	if !ok {return false}
 	r.root, r.meta = root, meta
-	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return false}
 	r.plan = plan
 	r.h = matrix_header(row)
@@ -267,9 +267,9 @@ matrix_unsupported_bindings_reserve_nothing :: proc(t: ^testing.T) {
 		{"monitored window", .V1, .Window, true},
 		{"monitored version two", .V2, .Normal, true},
 	}
-	plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
 	if !testing.expect(t, code == .None && plan != nil) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	for c in cases {
 		r: V2_Rig
 		root, _, ok := coverage_root(t, &r.owner, &r.token, "mtu")

@@ -6,12 +6,16 @@ package runhost
 // one live store owner, and a physical start happens only by consuming a
 // one-use Right minted from that owner's acknowledged Dispatch commit.
 
+import cli "../containercli"
+import crun "../containerrun"
+import statestephost "../statestep/host"
 import fr "../flowrun"
 import ms "../modelswitch"
-import ph "../planhost"
 import rs "../runstate"
 import st "../runstore"
 import tm "../telemetry"
+import pxl "../pluginexec/local"
+import px "../pluginexec"
 import "core:mem"
 
 Operation :: enum u8 {
@@ -132,16 +136,32 @@ Request :: struct {
 	command_dir:   string, // borrows argv
 	// Run and resume only. The consent of container steps.
 	containers:    bool,
+	// Run and resume only. The grant of records steps and the catalog route
+	// that a routine step uses.
+	state:         bool,
+	state_grant:   State_Grant,
+	links:         statestephost.Route_Link,
+	// Run and resume only. The permission of git steps.
+	git:           Git_Request,
+	// Cancel only, set by pinned_cancel_checked: the plan the caller selected.
+	// Nothing is written unless the saved binding is exactly that plan.
+	selected:      Maybe(Plan_Pin),
+	// Run and resume only. The route selector of plugin steps: the project directory.
+	plugins:       bool,
+	plugin_dir:    string, // borrows argv
 	// Run only: select the version two contract at creation. Never read on reopen.
 	pause_uncertain: bool,
 	// Reconcile only. Every field is parsed from canonical argv text.
 	reconcile:     Reconcile_Args,
+	// Run only. The directory of callee definitions (call_tree_darwin.odin).
+	workflows:     bool,
+	workflow_dir:  string, // borrows argv
 	// Catalog selection. Run starts from has_snapshot instead of file. Resume
 	// may resupply inputs for a catalog binding. The ID and the values borrow
 	// argv or the typed caller for the whole call.
 	has_snapshot:  bool,
 	snapshot:      Catalog_Coord,
-	inputs:        ph.Input_Set,
+	inputs:        Input_Set,
 }
 
 // The operator's inspected coordinates. None of them is trusted on its own.
@@ -259,6 +279,9 @@ View :: struct {
 	pending_revision: u64,
 	pending_prompt:  [fr.MAX_QUESTION_PROMPT_BYTES]u8,
 	pending_prompt_len: int,
+	// The "calls" member of a run with workflow calls (call_view_darwin.odin).
+	calls:           [CALLS_JSON_MAX]u8,
+	calls_n:         int,
 	// Version two only. Version one views never carry these fields.
 	// "agentAccess" of the applied plan, empty for a plan without agents.
 	agent_access:    [ACCESS_JSON_MAX]u8,
@@ -280,6 +303,13 @@ Command_Failure :: struct {
 	text: [COMMAND_METADATA_BYTES + 1]u8, // room for the closing brace
 	n:    int,
 	fanout: bool, // a fan-out refusal; listed under stepFailures for every kind
+}
+
+// The workflow named by a call refusal. A validated identifier.
+Call_Detail :: struct {
+	set:    bool,
+	id:     [128]u8,
+	id_len: int,
 }
 
 // The node and variable NAME behind a secret refusal. Never a value.
@@ -342,6 +372,8 @@ Report :: struct {
 	command:    Command_Detail,
 	// Set with code container_unavailable.
 	container:  Container_Detail,
+	// Set with the call_* codes and a callee refusal.
+	call:       Call_Detail,
 }
 
 // Named coordinator boundaries a test-only barrier may observe (or, in
@@ -360,6 +392,18 @@ Barrier_Point :: enum u8 {
 	Before_Answer,
 }
 
+// Test seam of the container preflight: what the machine answers. A nil member
+// asks the machine itself. The strings are allocated from a, as the machine's
+// own answers are, and the Session releases them.
+Container_Machine :: struct {
+	endpoint: proc(ctx: rawptr, a: mem.Allocator) -> (string, cli.Step_Reason),
+	target:   proc(ctx: rawptr, want: cli.Step_Select, a: mem.Allocator) -> (cli.Step_Target, cli.Step_Reason),
+	// The engine commands of the admission probes and of the removal of leftover
+	// containers. Both are handed the platform's ctx, borrowed until the command
+	// returns. A probe may also be told to watch the stop; a removal never is.
+	command:  crun.Command,
+}
+
 // Borrowed effect context. Production binds the native Darwin operations;
 // tests inject deterministic clocks, writes and snapshots without selecting
 // outcomes at any barrier.
@@ -372,6 +416,9 @@ Platform :: struct {
 	signalled:  proc(ctx: rawptr) -> bool,
 	wait_ms:    proc(ctx: rawptr, ms: u64),
 	now_ms:     proc(ctx: rawptr) -> (ms: u64, ok: bool),
+	// The raw monotonic reading behind a nil now_ms and behind the CLI sample,
+	// zero when it failed. Nil reads the native clock; a test scripts it.
+	raw_now:    proc(ctx: rawptr) -> u64,
 	boot_uuid:  proc(ctx: rawptr) -> (uuid: [16]u8, ok: bool),
 	barrier:    proc(ctx: rawptr, point: Barrier_Point),
 	// Launch-only final decision (nil for every CLI path). Called once under the
@@ -381,6 +428,13 @@ Platform :: struct {
 	before_create: proc(ctx: rawptr, device, inode: u64) -> bool,
 	// Launch-only: called once right after the host directory was created.
 	after_create:  proc(ctx: rawptr),
+	// Test seam of plugin_resolve, on the coordinator thread of a session. Nil
+	// resolves from the plugin stores.
+	resolve_plugin: proc(ctx: rawptr, env: pxl.Env, want: px.Step_Want, target: ^pxl.Step_Target, a: mem.Allocator) -> px.Step_Refusal,
+	// Test seam of plugin_prepare, on the coordinator thread. Nil takes the path
+	// of the running program; "" is the failure to find it.
+	plugin_guard: proc(ctx: rawptr, buf: ^[1100]u8) -> string,
+	containers:   Container_Machine,
 	// Coordinator thread only; the clock callback's copy of this struct never
 	// touches it. lifetime: owned by the CLI entry's Trace, which outlives execute; nil when off.
 	trace: ^tm.Recorder,

@@ -8,7 +8,7 @@ import "base:runtime"
 import "core:sys/posix"
 import store ".."
 import rs "../../runstate"
-import fr "../../flowrun"
+import fc "../../flowcore"
 
 Fail_State :: struct { backing: mem.Allocator, limit: int, count: int }
 
@@ -34,9 +34,9 @@ run_allocfail :: proc(src: string) {
 		state.limit = limit
 		state.count = 0
 		context.allocator = failing
-		plan, err := fr.plan_compile(transmute([]u8)string(src), failing)
+		plan, err := fc.plan_compile(transmute([]u8)string(src), failing)
 		succeeded := err == .None && plan != nil
-		if plan != nil { fr.plan_release(&plan) }
+		if plan != nil { fc.plan_release(&plan) }
 		context.allocator = mem.tracking_allocator(&tracking)
 		if succeeded { first_ok = limit; break }
 	}
@@ -95,9 +95,9 @@ main :: proc() {
 	info: posix.stat_t
 	check(posix.fstat(fd,&info) == .OK,"stat")
 	src := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	plan, err := fr.plan_compile(transmute([]u8)src,context.allocator)
+	plan, err := fc.plan_compile(transmute([]u8)src,context.allocator)
 	check(err == .None && plan != nil,"plan")
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity={run_id=7,definition={0=1},policy={0=2}},limit=1,deadline_ms=10}
 	bind := store.Binding{plan=plan,identity=h.identity}
 	a,b := new(rs.Workspace),new(rs.Workspace)
@@ -151,9 +151,9 @@ main :: proc() {
 	if mode == "loop" || mode == "verify" {
 		// Many-append driver for interruption cuts: one ack line per commit.
 		fsrc := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["i0","i1","i2","i3","i4","i5","i6","i7"],"concurrency":1}}}]}`
-		plan2, err2 := fr.plan_compile(transmute([]u8)string(fsrc),context.allocator)
+		plan2, err2 := fc.plan_compile(transmute([]u8)string(fsrc),context.allocator)
 		if err2 != .None || plan2 == nil {fmt.println("loop-plan err",err2); os.exit(1)}
-		defer fr.plan_release(&plan2)
+		defer fc.plan_release(&plan2)
 		h2 := rs.Header{identity={run_id=7,definition={0=1},policy={0=2}},limit=200,deadline_ms=1000000}
 		bind2 := store.Binding{plan=plan2,identity=h2.identity}
 		if mode == "verify" {
@@ -175,7 +175,7 @@ main :: proc() {
 				cmd.key = current.active[0].key
 				if current.active[0].phase == .Reserved {cmd.op = .Dispatch} else {cmd.op, cmd.outcome = .Complete, .Success}
 			}
-			if cmd.op == .Complete && fr.plan_node_kind(plan2,cmd.key.ticket.step) == .Agent {cmd.payload = transmute([]u8)string("x")}
+			if cmd.op == .Complete && fc.plan_node_kind(plan2,cmd.key.ticket.step) == .Agent {cmd.payload = transmute([]u8)string("x")}
 			d := rs.prepare(current,plan2,h2.identity,current.revision,{now_ms=1},cmd,scratch)
 			check(d.status == .Prepared,"loop-prepare")
 			saved, next := store.append(&owner,token,stamp,current,bind2,{now_ms=1},cmd,d.record,loop_reader,nil,scratch)
@@ -183,6 +183,7 @@ main :: proc() {
 			stamp = next
 			current, scratch = scratch, current
 			fmt.println("rev",stamp.revision)
+			when store.RUNSTORE_CUT_PAUSE {store.cut_pause("acked", stamp.revision)}
 		}
 		fmt.println("terminal rev",stamp.revision)
 		return

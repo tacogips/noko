@@ -93,7 +93,8 @@ stat_name :: proc(dir: posix.FD, name: string) -> (st: posix.stat_t, present: bo
 	return st, true, .None
 }
 
-// Sorted entry names, without the two dot entries.
+// Sorted entry names, without the two dot entries. A name or list that cannot
+// be stored is Out_Of_Memory, never a shorter list.
 @(private)
 list_dir :: proc(dir: posix.FD) -> (names: []string, err: nc.Error) {
 	copy_fd := posix.openat(dir, ".", {.DIRECTORY, .CLOEXEC})
@@ -123,7 +124,13 @@ list_dir :: proc(dir: posix.FD) -> (names: []string, err: nc.Error) {
 		if len(out) >= MAX_ENTRIES {
 			return nil, .Limit
 		}
-		append(&out, strings.clone(name))
+		owned, clone_error := strings.clone(name)
+		if clone_error != nil {
+			return nil, .Out_Of_Memory
+		}
+		if _, append_error := append(&out, owned); append_error != nil {
+			return nil, .Out_Of_Memory
+		}
 	}
 	slice.sort(out[:])
 	return out[:], .None

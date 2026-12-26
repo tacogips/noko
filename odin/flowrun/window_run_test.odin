@@ -5,6 +5,7 @@ package flowrun
 // runner is checked without the compiler. Fake host records are independent
 // of the code under test.
 
+import "../flowcore"
 import "core:testing"
 
 @(private = "file")
@@ -288,6 +289,6 @@ window_escaped_matches_the_encoder :: proc(t: ^testing.T) {
 	text := [?]u8{'a', '"', '\\', 0x1f, 0xc3, 0xa9}
 	dst: [64]u8
 	pos := 0
-	testing.expect(t, emit_string(dst[:], &pos, text[:]), "fits")
+	testing.expect(t, flowcore.emit_string(dst[:], &pos, text[:]), "fits")
 	testing.expect_value(t, u32(pos), window_escaped(text[:]))
 }

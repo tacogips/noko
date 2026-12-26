@@ -1,6 +1,6 @@
 package runstate
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Executable committed transition of a durable window
 // (docs/migration/noko-window-durable.md, One committed cursor and Transition
@@ -19,8 +19,8 @@ import fr "../flowrun"
 // only after an acknowledged commit. This file imports neither runstore nor IO.
 
 Window_Env :: struct {
-	plan: ^fr.Plan,
-	view: fr.Window_View, // borrowed from the checked owner until it is released
+	plan: ^fc.Plan,
+	view: fc.Window_View, // borrowed from the checked owner until it is released
 }
 
 // Why a stored or proposed record was not accepted. The host maps these onto its
@@ -39,12 +39,12 @@ Window_Verdict :: enum u8 {
 // The single supported source of the plan, checked against the view. The view
 // must be built from this plan and describe exactly one source, the entry step.
 @(private)
-window_shape :: proc(env: Window_Env) -> (shape: fr.Window_Shape, ok: bool) {
+window_shape :: proc(env: Window_Env) -> (shape: fc.Window_Shape, ok: bool) {
 	p := env.plan
-	if p == nil || !p.admitted || p.n_steps != 3 || env.view.plan != p || fr.window_view_sources(env.view) != 1 {return {}, false}
-	s, r := fr.window_view_source(env.view, 0)
-	if r != .Ok || s.step != p.entry || s.count > fr.WINDOW_MAX_ITEMS || s.capacity < 1 || s.capacity > fr.MAX_CONCURRENCY ||
-	   s.worker == s.join || s.worker >= fr.MAX_STEPS || s.join >= fr.MAX_STEPS {return {}, false}
+	if p == nil || !p.admitted || p.n_steps != 3 || env.view.plan != p || fc.window_view_sources(env.view) != 1 {return {}, false}
+	s, r := fc.window_view_source(env.view, 0)
+	if r != .Ok || s.step != p.entry || s.count > fc.WINDOW_MAX_ITEMS || s.capacity < 1 || s.capacity > fc.MAX_CONCURRENCY ||
+	   s.worker == s.join || s.worker >= fc.MAX_STEPS || s.join >= fc.MAX_STEPS {return {}, false}
 	return s, true
 }
 
@@ -56,11 +56,11 @@ window_slot :: proc(s: ^Workspace, key: Key, phase: Active_Phase) -> (index: int
 	h := s.header
 	sc := &s.scheduler
 	if !sc.admitted || sc.phase != .Running || sc.run_id != h.identity.run_id || sc.limit != h.limit ||
-	   sc.live_n > fr.MAX_CONCURRENCY || int(sc.live_n) != s.active_n || s.active_n < 0 || s.active_n > len(s.active) ||
+	   sc.live_n > fc.MAX_CONCURRENCY || int(sc.live_n) != s.active_n || s.active_n < 0 || s.active_n > len(s.active) ||
 	   key.identity != h.identity || t.run_id != h.identity.run_id || key.attempt == 0 ||
-	   t.serial == 0 || t.serial > h.limit || t.serial > sc.used || t.step >= fr.MAX_STEPS ||
-	   t.wave >= t.serial || (t.wave == 0 && t.item != 0) || t.item >= fr.WINDOW_MAX_ITEMS ||
-	   !fr.sched_is_live(sc, t) {
+	   t.serial == 0 || t.serial > h.limit || t.serial > sc.used || t.step >= fc.MAX_STEPS ||
+	   t.wave >= t.serial || (t.wave == 0 && t.item != 0) || t.item >= fc.WINDOW_MAX_ITEMS ||
+	   !fc.sched_is_live(sc, t) {
 		return 0, false
 	}
 	for i in 0 ..< s.active_n {
@@ -72,8 +72,8 @@ window_slot :: proc(s: ^Workspace, key: Key, phase: Active_Phase) -> (index: int
 
 // The cache slot that holds this ticket, if any.
 @(private)
-window_cursor_slot :: proc(w: ^fr.Window, t: fr.Ticket) -> (slot: u32, ok: bool) {
-	for i in 0 ..< fr.MAX_CONCURRENCY {
+window_cursor_slot :: proc(w: ^fc.Window, t: fc.Ticket) -> (slot: u32, ok: bool) {
+	for i in 0 ..< fc.MAX_CONCURRENCY {
 		if w.slots[i].busy && w.slots[i].ticket == t {return u32(i), true}
 	}
 	return 0, false
@@ -85,12 +85,12 @@ window_cursor_slot :: proc(w: ^fr.Window, t: fr.Ticket) -> (slot: u32, ok: bool)
 @(private)
 window_sync_ok :: proc(s: ^Workspace, c: ^Window_Cache) -> bool {
 	if s.active_n < 0 || s.active_n > len(s.active) || int(s.scheduler.live_n) != s.active_n {return false}
-	if !c.opened {return c.cursor == Window_Cursor{} && c.refs == [fr.WINDOW_MAX_ITEMS]Ref{}}
+	if !c.opened {return c.cursor == Window_Cursor{} && c.refs == [fc.WINDOW_MAX_ITEMS]Ref{}}
 	w := &c.cursor.window
 	if w.phase != .Running || c.cursor.used != s.scheduler.used || c.cursor.limit != s.header.limit ||
-	   w.run_id != s.header.identity.run_id || !fr.window_invariant(w) {return false}
+	   w.run_id != s.header.identity.run_id || !fc.window_invariant(w) {return false}
 	busy := 0
-	for i in 0 ..< fr.MAX_CONCURRENCY {
+	for i in 0 ..< fc.MAX_CONCURRENCY {
 		slot := w.slots[i]
 		if !slot.busy {continue}
 		busy += 1
@@ -121,7 +121,7 @@ window_sync_live :: proc(s: ^Workspace) {
 }
 
 @(private)
-window_stop_of :: proc(c: Cause) -> fr.Window_Stop {
+window_stop_of :: proc(c: Cause) -> fc.Window_Stop {
 	switch c {
 	case .Failed: return .Failed
 	case .Cancelled: return .Cancelled
@@ -151,12 +151,12 @@ window_escaped_len :: proc(b: []u8) -> u32 {
 @(private)
 window_join_array :: proc(s: ^Workspace, c: ^Window_Cache, n: u32) -> bool {
 	hex := "0123456789abcdef"
-	if n > fr.WINDOW_MAX_ITEMS || c.cursor.window.done != n {return false}
+	if n > fc.WINDOW_MAX_ITEMS || c.cursor.window.done != n {return false}
 	s.text[0] = '['
 	pos := 1
 	for i in 0 ..< n {
 		item := window_cache_item(c, i)
-		if len(item) == 0 || !fr.window_committed(&c.cursor.window, i) {return false}
+		if len(item) == 0 || !fc.window_committed(&c.cursor.window, i) {return false}
 		need := int(window_escaped_len(item)) + int(i > 0) + 1 // item, separator and closing bracket
 		if need > len(s.text) - pos {return false}
 		if i > 0 {
@@ -196,11 +196,11 @@ window_freeze :: proc(s: ^Workspace, c: ^Window_Cache, r: ^Record, cause: Cause,
 	if c.opened {
 		w := &c.cursor.window
 		if w.phase == .Running {
-			if stop := window_stop_of(cause); stop != .None {fr.window_stop(w, stop)}
+			if stop := window_stop_of(cause); stop != .None {fc.window_stop(w, stop)}
 		}
 		if w.phase == .Stopped {
-			for i in 0 ..< fr.MAX_CONCURRENCY {
-				if w.slots[i].busy {fr.window_start_refused(w, u32(i), w.slots[i].ticket, w.stop)}
+			for i in 0 ..< fc.MAX_CONCURRENCY {
+				if w.slots[i].busy {fc.window_start_refused(w, u32(i), w.slots[i].ticket, w.stop)}
 			}
 		}
 	}
@@ -212,20 +212,20 @@ Window_Reserve :: enum u8 {Issued, Idle, Step_Limit, Invalid}
 
 // Source, worker or join. Every debit raises used by one and only here.
 @(private)
-window_reserve :: proc(s: ^Workspace, c: ^Window_Cache, shape: fr.Window_Shape, r: ^Record, identity: Identity) -> Window_Reserve {
-	t: fr.Ticket
+window_reserve :: proc(s: ^Workspace, c: ^Window_Cache, shape: fc.Window_Shape, r: ^Record, identity: Identity) -> Window_Reserve {
+	t: fc.Ticket
 	if !c.opened {
 		if !s.scheduler.has_ready || s.scheduler.live_n != 0 || s.scheduler.has_wave {return .Idle}
-		if !fr.window_room(s.scheduler.used, s.header.limit, shape.count) {return .Step_Limit}
+		if !fc.window_room(s.scheduler.used, s.header.limit, shape.count) {return .Step_Limit}
 		issued: bool
-		t, issued = fr.sched_issue(&s.scheduler)
+		t, issued = fc.sched_issue(&s.scheduler)
 		if !issued {return .Invalid}
 	} else {
 		w := &c.cursor.window
 		if w.phase != .Running {return .Invalid}
 		if w.joined {return .Idle}
-		if fr.window_join_ready(w) {
-			t = fr.Ticket{run_id = w.run_id, serial = c.cursor.used + 1, step = w.join, wave = w.id}
+		if fc.window_join_ready(w) {
+			t = fc.Ticket{run_id = w.run_id, serial = c.cursor.used + 1, step = w.join, wave = w.id}
 			if window_apply(&c.cursor, w.run_id, Window_Event{op = .Claim, ticket = t}) != .Applied {return .Invalid}
 			s.scheduler.used = c.cursor.used
 			if !window_join_array(s, c, w.n) {return .Invalid}
@@ -234,7 +234,7 @@ window_reserve :: proc(s: ^Workspace, c: ^Window_Cache, shape: fr.Window_Shape, 
 			slot: u32
 			for slot < w.c && w.slots[slot].busy {slot += 1}
 			if slot >= w.c {return .Idle}
-			t = fr.Ticket{run_id = w.run_id, serial = c.cursor.used + 1, step = w.worker, wave = w.id, item = w.next}
+			t = fc.Ticket{run_id = w.run_id, serial = c.cursor.used + 1, step = w.worker, wave = w.id, item = w.next}
 			if window_apply(&c.cursor, w.run_id, Window_Event{op = .Issue, ticket = t, slot = slot}) != .Applied {return .Invalid}
 			s.scheduler.used = c.cursor.used
 		}
@@ -250,7 +250,7 @@ window_reserve :: proc(s: ^Workspace, c: ^Window_Cache, shape: fr.Window_Shape, 
 }
 
 @(private)
-window_check :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
+window_check :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
 	// Windows admit tags 0 to 6 only. The operation bound and the wait refusal
 	// below reject waits, Reconcile, Loss, monitored replacement and prompt
 	// repair before any priority decision and before scratch or cache is touched.
@@ -264,7 +264,7 @@ window_check :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) ->
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := window_slot(s, c.key, want)
 		if !ok {return 0, .Stale}
-		kind := fr.plan_node_kind(plan, c.key.ticket.step)
+		kind := fc.plan_node_kind(plan, c.key.ticket.step)
 		if c.op == .Complete && c.outcome == .Success && kind == .Fail {return 0, .Invalid}
 		if len(c.payload) != 0 && (c.outcome != .Success || kind != .Agent) {return 0, .Invalid}
 		return i, .Prepared
@@ -276,7 +276,7 @@ window_check :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) ->
 // One completion. Worker success goes through window_settle with the actual
 // escaped length. Excess bytes fail the wave without partial output.
 @(private)
-window_complete :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, shape: fr.Window_Shape, r: ^Record, index: int, data: []u8) -> bool {
+window_complete :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, shape: fc.Window_Shape, r: ^Record, index: int, data: []u8) -> bool {
 	plan := env.plan
 	key := r.event.key
 	t := key.ticket
@@ -290,16 +290,16 @@ window_complete :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, shape:
 
 	text: string
 	if outcome == .Success {
-		#partial switch fr.plan_node_kind(plan, t.step) {
+		#partial switch fc.plan_node_kind(plan, t.step) {
 		case .Agent:
-			if fr.text_valid(data) {text = string(data)}
+			if fc.text_valid(data) {text = string(data)}
 			else {outcome = .Failed}
 		case: return false // no window run holds a command or gated step
 		case .Fail: outcome = .Failed
-		case .Literal: text = fr.plan_literal(plan, t.step)
+		case .Literal: text = fc.plan_literal(plan, t.step)
 		case .Pass:
 			if worker {
-				item, read := fr.window_view_item(env.view, shape.step, t.item)
+				item, read := fc.window_view_item(env.view, shape.step, t.item)
 				if read != .Ok {return false}
 				text = item
 			} else {
@@ -334,28 +334,28 @@ window_complete :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, shape:
 			if window_apply(&c.cursor, t.run_id, Window_Event{op = .Stop, cause = window_stop_of(cause)}) != .Applied {return false}
 			if window_apply(&c.cursor, t.run_id, Window_Event{op = .Settle, ticket = t, slot = slot}) != .Applied {return false}
 		}
-		if !fr.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
+		if !fc.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
 		close_entry(s, r, index, .Failure, {}, cause)
 		window_freeze(s, c, r, cause, key)
 		return true
 	}
 
 	bytes := transmute([]u8)text
-	if len(bytes) == 0 || len(bytes) > fr.MAX_JOINED_BYTES {return false}
+	if len(bytes) == 0 || len(bytes) > fc.MAX_JOINED_BYTES {return false}
 	ref := result_ref(bytes)
 	if ref.hash == ([32]u8{}) {return false}
 	switch {
 	case worker:
-		if len(bytes) > fr.MAX_TEXT_BYTES || t.item >= shape.count {return false}
+		if len(bytes) > fc.MAX_TEXT_BYTES || t.item >= shape.count {return false}
 		commit := Window_Event{op = .Settle, ticket = t, slot = slot, ok = true, escaped = window_escaped_len(bytes)}
 		if window_apply(&c.cursor, t.run_id, commit) != .Applied {return false}
 		if c.cursor.window.phase != .Running {
 			// The escaped array would pass the ceiling. The wave fails whole.
-			if !fr.sched_settle_fail(&s.scheduler, t, .Failed) {return false}
+			if !fc.sched_settle_fail(&s.scheduler, t, .Failed) {return false}
 			// The event stays Complete/Success so replay must validate the reply.
 			// Only an agent reply keeps its ref, as input evidence of the size
 			// decision. It is never a consumable result.
-			evidence := ref if fr.plan_node_kind(plan, t.step) == .Agent else Ref{}
+			evidence := ref if fc.plan_node_kind(plan, t.step) == .Agent else Ref{}
 			close_entry(s, r, index, .Failure, evidence, .Failed)
 			window_freeze(s, c, r, .Failed, key)
 			return true
@@ -365,16 +365,16 @@ window_complete :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, shape:
 	case join:
 		if !c.cursor.window.joined {return false}
 		r.has_route = true
-		r.route = fr.plan_route(plan, t.step, bytes)
-		if r.route.kind != .Sink || !fr.sched_settle_success(&s.scheduler, t, r.route) {return false}
+		r.route = fc.plan_route(plan, t.step, bytes)
+		if r.route.kind != .Sink || !fc.sched_settle_success(&s.scheduler, t, r.route) {return false}
 		close_entry(s, r, index, .Success, ref)
 		copy(s.text[:], bytes)
 		s.input = ref
-		if !fr.window_close(&c.cursor.window) {return false}
+		if !fc.window_close(&c.cursor.window) {return false}
 		freeze(s, r, .Succeeded, key)
 		return true
 	case:
-		route := fr.plan_route(plan, t.step, bytes)
+		route := fc.plan_route(plan, t.step, bytes)
 		if route.kind != .Fanout || route.worker != shape.worker || route.join != shape.join || route.c != shape.capacity {return false}
 		// The count comes from the view. The plan route carries none.
 		route.n = shape.count
@@ -569,15 +569,15 @@ window_replay_prefix :: proc(
 
 // The input of a reserved attempt for the driver, a worker operand from the view
 // or the retained text. It borrows the head or the view and conveys no right.
-window_reservation_input :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, key: Key) -> (kind: fr.Node_Kind, input: string, ok: bool) {
+window_reservation_input :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, key: Key) -> (kind: fc.Node_Kind, input: string, ok: bool) {
 	if s == nil || c == nil || s.revision == 0 || s.terminal.cause != .None || s.input.size > len(s.text) {return {}, "", false}
 	shape, shaped := window_shape(env)
 	if !shaped || len(c.data) != WINDOW_CACHE_BYTES || !window_sync_ok(s, c) {return {}, "", false}
 	if _, live := window_slot(s, key, .Reserved); !live {return {}, "", false}
 	t := key.ticket
-	kind = fr.plan_node_kind(env.plan, t.step)
+	kind = fc.plan_node_kind(env.plan, t.step)
 	if c.opened && t.wave != 0 && t.step == shape.worker {
-		text, read := fr.window_view_item(env.view, shape.step, t.item)
+		text, read := fc.window_view_item(env.view, shape.step, t.item)
 		if read != .Ok || t.wave != c.cursor.window.id {return {}, "", false}
 		return kind, text, true
 	}

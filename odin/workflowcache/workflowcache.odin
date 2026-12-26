@@ -21,6 +21,19 @@ Host :: struct {
 	now_data:        rawptr,
 	now_ms:          proc(data: rawptr) -> i64,
 	monotonic:       cache.Clock,
+	// nil in production. The allocation fault tests make memory run out here.
+	probe:           Probe,
+	probe_data:      rawptr, // lifetime: the caller's, for one execute
+}
+
+// Where a call stands after its store operation: before the response is
+// encoded, and before it is copied to the caller.
+Stage :: enum u8 {Encoding, Cloning}
+Probe :: #type proc(data: rawptr, stage: Stage, latch: ^policy.Latch)
+
+@(private)
+reach :: proc(host: Host, stage: Stage, latch: ^policy.Latch) {
+	if host.probe != nil {host.probe(host.probe_data, stage, latch)}
 }
 
 // input and config are JSON documents. An empty config means none.
@@ -43,7 +56,9 @@ is_cache_builtin :: proc(id: string) -> bool {
 }
 
 // handled false leaves an unrelated call for the caller to delegate. The
-// output belongs to allocator and is released with delete.
+// output belongs to allocator and is released with delete. A response that ran
+// out of memory is .Io with no output; a write may then have committed, and it
+// is never repeated here.
 execute :: proc(host: Host, request: Request, allocator := context.allocator) -> (output: string, handled: bool, err: cache.Error) {
 	if !is_cache_builtin(request.builtin) {
 		return "", false, .None
@@ -51,12 +66,20 @@ execute :: proc(host: Host, request: Request, allocator := context.allocator) ->
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&arena)
-	context.allocator = mem.dynamic_arena_allocator(&arena)
-	text, run_err := run(host, request)
+	// A parse or a template that ran out of memory is silently short, so the
+	// latch is tested before every call that stores what they built.
+	latch := policy.Latch{backing = mem.dynamic_arena_allocator(&arena)}
+	context.allocator = policy.latch_allocator(&latch)
+	text, run_err := run(host, request, &latch)
 	if run_err != .None {
 		return "", true, run_err
 	}
-	return strings.clone(text, allocator), true, .None
+	// An encoding that ran out of memory is silently short.
+	if latch.failed {return "", true, .Io}
+	reach(host, .Cloning, &latch)
+	out, clone_err := strings.clone(text, allocator)
+	if clone_err != nil {return "", true, .Io}
+	return out, true, .None
 }
 
 @(private)
@@ -93,122 +116,6 @@ integer :: proc(call: Call, key: string, fallback: i64) -> (i64, bool) {
 }
 
 @(private)
-spend :: proc(budget: ^int, n: int) -> bool {
-	if n > budget^ {
-		return false
-	}
-	budget^ -= n
-	return true
-}
-
-@(private)
-resolve :: proc(path: string, input: policy.Value) -> (value: policy.Value, ok: bool) {
-	if len(path) == 0 {
-		return
-	}
-	for i in 0 ..< len(path) {
-		c := path[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
-			return
-		}
-	}
-	rest := path
-	value = input
-	first := true
-	for {
-		dot := strings.index_byte(rest, '.')
-		part := rest if dot < 0 else rest[:dot]
-		if len(part) == 0 {
-			return value, false
-		}
-		if !(first && part == "input") {
-			value = policy.member(value, part) or_return
-		}
-		first = false
-		if dot < 0 {
-			return value, true
-		}
-		rest = rest[dot + 1:]
-	}
-}
-
-@(private)
-render_string :: proc(source: string, input: policy.Value) -> (result: policy.Value, ok: bool) {
-	trimmed := strings.trim_space(source)
-	if len(trimmed) >= 4 && strings.has_prefix(trimmed, "{{") && strings.has_suffix(trimmed, "}}") {
-		path := trimmed[2:len(trimmed) - 2]
-		if !strings.contains(path, "{{") && !strings.contains(path, "}}") {
-			return resolve(strings.trim_space(path), input)
-		}
-	}
-	b := strings.builder_make()
-	rest := source
-	for {
-		at := strings.index(rest, "{{")
-		if at < 0 {
-			break
-		}
-		if strings.contains(rest[:at], "}}") {
-			return
-		}
-		strings.write_string(&b, rest[:at])
-		rest = rest[at + 2:]
-		end := strings.index(rest, "}}")
-		if end < 0 {
-			return
-		}
-		found := resolve(strings.trim_space(rest[:end]), input) or_return
-		#partial switch found.kind {
-		case .Null:
-		case .String:
-			strings.write_string(&b, found.text)
-		case:
-			policy.write_canonical(&b, found)
-		}
-		if strings.builder_len(b) > INPUT_LIMIT {
-			return
-		}
-		rest = rest[end + 2:]
-	}
-	if strings.contains(rest, "}}") {
-		return
-	}
-	strings.write_string(&b, rest)
-	return policy.Value{kind = .String, text = strings.to_string(b)}, true
-}
-
-@(private)
-render :: proc(value, input: policy.Value, budget: ^int, depth: int) -> (result: policy.Value, ok: bool) {
-	if depth > 64 {
-		return
-	}
-	#partial switch value.kind {
-	case .String:
-		if strings.contains(value.text, "{{") || strings.contains(value.text, "}}") {
-			result = render_string(value.text, input) or_return
-			return result, spend(budget, len(policy.canonical(result)))
-		}
-	case .Array:
-		items := make([]policy.Value, len(value.items))
-		for item, i in value.items {
-			items[i] = render(item, input, budget, depth + 1) or_return
-		}
-		return policy.Value{kind = .Array, items = items}, true
-	case .Object:
-		members := make([]policy.Member, len(value.members))
-		for m, i in value.members {
-			if !spend(budget, len(m.key) + 2) {
-				return
-			}
-			members[i].key = m.key
-			members[i].value = render(m.value, input, budget, depth + 1) or_return
-		}
-		return policy.Value{kind = .Object, members = members}, true
-	}
-	return value, spend(budget, len(policy.canonical(value)))
-}
-
-@(private)
 contains :: proc(list: []string, wanted: string) -> bool {
 	for item in list {
 		if item == wanted {
@@ -237,7 +144,7 @@ authored :: proc(source: string) -> (value: policy.Value, ok: bool) {
 }
 
 @(private)
-run :: proc(host: Host, request: Request) -> (string, cache.Error) {
+run :: proc(host: Host, request: Request, latch: ^policy.Latch) -> (string, cache.Error) {
 	version, has_version := request.version.?
 	if host.workflow_id == "" || request.workflow_id != host.workflow_id || request.cancelled || (has_version && version != "1") {
 		return "", .Invalid
@@ -248,7 +155,7 @@ run :: proc(host: Host, request: Request) -> (string, cache.Error) {
 		return "", .Invalid
 	}
 	budget := INPUT_LIMIT
-	rendered, rendered_ok := render(config, input, &budget, 0)
+	rendered, rendered_ok := policy.render(config, input, &budget, 0, INPUT_LIMIT)
 	if !rendered_ok {
 		return "", .Invalid
 	}
@@ -260,7 +167,7 @@ run :: proc(host: Host, request: Request) -> (string, cache.Error) {
 		now = time.to_unix_nanoseconds(time.now()) / 1_000_000
 	}
 	if request.builtin == "noko/cache-maintain" {
-		return maintain(host, call, now)
+		return maintain(host, call, now, latch)
 	}
 	cache_id, has_id := text(call, "cacheId")
 	if !has_id {
@@ -274,13 +181,13 @@ run :: proc(host: Host, request: Request) -> (string, cache.Error) {
 		return "", .Invalid
 	}
 	if request.builtin == "noko/cache-exchange" {
-		return exchange(host, call, cache_id, scope, now)
+		return exchange(host, call, cache_id, scope, now, latch)
 	}
-	return mutate(host, call, request.builtin, cache_id, scope, now)
+	return mutate(host, call, request.builtin, cache_id, scope, now, latch)
 }
 
 @(private)
-maintain :: proc(host: Host, call: Call, now: i64) -> (string, cache.Error) {
+maintain :: proc(host: Host, call: Call, now: i64, latch: ^policy.Latch) -> (string, cache.Error) {
 	value, has_ids := field(call, "cacheIds")
 	ids, ids_ok := cache.decode_keys(value)
 	if !has_ids || !ids_ok {
@@ -310,6 +217,7 @@ maintain :: proc(host: Host, call: Call, now: i64) -> (string, cache.Error) {
 		return "", .Invalid
 	}
 	nanoseconds := max(i64(seconds * 1e9), 1)
+	if latch.failed {return "", .Io}
 	report, err := cache.maintain(host.store, ids, now, nanoseconds, host.monotonic)
 	if err != .None {
 		return "", err
@@ -318,11 +226,12 @@ maintain :: proc(host: Host, call: Call, now: i64) -> (string, cache.Error) {
 	if report.status == "failed" {
 		return "", .Io
 	}
+	reach(host, .Encoding, latch)
 	return cache.encode_maintenance(report), .None
 }
 
 @(private)
-exchange :: proc(host: Host, call: Call, cache_id, scope: string, now: i64) -> (string, cache.Error) {
+exchange :: proc(host: Host, call: Call, cache_id, scope: string, now: i64, latch: ^policy.Latch) -> (string, cache.Error) {
 	expected_value, has_expected := field(call, "expectedRevision")
 	if !has_expected || (expected_value.kind != .Null && expected_value.kind != .String) {
 		return "", .Invalid
@@ -339,17 +248,23 @@ exchange :: proc(host: Host, call: Call, cache_id, scope: string, now: i64) -> (
 		return "", .Invalid
 	}
 	entry := cache.Put{key = key, fetched_at = fetched, payload = policy.canonical(payload)}
+	if latch.failed {return "", .Io}
 	revision, err := cache.exchange(host.store, cache_id, scope, entry, expected, now, max_output)
 	if err != .None {
 		return "", err
 	}
+	reach(host, .Encoding, latch)
 	return strings.concatenate({`{"revision":"`, string(revision[:]), `"}`}), .None
 }
 
 @(private)
-mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i64) -> (string, cache.Error) {
+mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i64, latch: ^policy.Latch) -> (string, cache.Error) {
 	result: cache.Result
 	err: cache.Error
+	// A single key needs no allocation. These outlive the synchronous cache call.
+	one_put: [1]cache.Put
+	one_key: [1]string
+	one_reference: [1]cache.Reference
 	switch builtin {
 	case "noko/cache-configure":
 		ttl, ttl_ok := integer(call, "ttlSeconds", policy.DEFAULT_TTL_SECONDS)
@@ -357,8 +272,10 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 		if !ttl_ok || !capacity_ok {
 			return "", .Invalid
 		}
+		if latch.failed {return "", .Io}
 		result, err = cache.configure(host.store, cache_id, {ttl, capacity}, now)
 	case "noko/cache-prune":
+		if latch.failed {return "", .Io}
 		result, err = cache.prune(host.store, cache_id, now)
 	case "noko/cache-put":
 		entries: []cache.Put
@@ -375,13 +292,14 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 			if !has_key || !has_fetched || !has_payload {
 				return "", .Invalid
 			}
-			entries = make([]cache.Put, 1)
-			entries[0] = {key = key, fetched_at = fetched, payload = policy.canonical(payload)}
+			one_put[0] = {key = key, fetched_at = fetched, payload = policy.canonical(payload)}
+			entries = one_put[:]
 		}
 		references: Maybe(string)
 		if value, ok := field(call, "retainedReferences"); ok {
 			references = policy.canonical(value)
 		}
+		if latch.failed {return "", .Io}
 		result, err = cache.put(host.store, cache_id, scope, entries, now, references)
 	case "noko/cache-get":
 		wanted: []string
@@ -396,13 +314,14 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 			if !has_key {
 				return "", .Invalid
 			}
-			wanted = make([]string, 1)
-			wanted[0] = key
+			one_key[0] = key
+			wanted = one_key[:]
 		}
 		max_output, max_ok := integer(call, "maxOutputBytes", cache.MAXIMUM_FRAME_BYTES)
 		if !max_ok {
 			return "", .Invalid
 		}
+		if latch.failed {return "", .Io}
 		result, err = cache.get(host.store, cache_id, scope, wanted, now, max_output)
 	case "noko/cache-delete":
 		entries: []cache.Reference
@@ -418,9 +337,10 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 			if !has_key || !has_revision {
 				return "", .Invalid
 			}
-			entries = make([]cache.Reference, 1)
-			entries[0] = {key, revision}
+			one_reference[0] = {key, revision}
+			entries = one_reference[:]
 		}
+		if latch.failed {return "", .Io}
 		result, err = cache.delete_entries(host.store, cache_id, scope, entries, now)
 	case "noko/cache-protect":
 		value, has_entries := field(call, "entries")
@@ -428,13 +348,16 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 		if !has_entries || !entries_ok {
 			return "", .Invalid
 		}
+		if latch.failed {return "", .Io}
 		result, err = cache.protect(host.store, cache_id, scope, entries, now)
 	case "noko/cache-reconcile":
 		value, has_references := field(call, "references")
 		if !has_references {
 			return "", .Invalid
 		}
-		result, err = cache.reconcile(host.store, cache_id, scope, policy.canonical(value), now)
+		snapshot := policy.canonical(value)
+		if latch.failed {return "", .Io}
+		result, err = cache.reconcile(host.store, cache_id, scope, snapshot, now)
 	case:
 		return "", .Invalid
 	}
@@ -442,5 +365,6 @@ mutate :: proc(host: Host, call: Call, builtin, cache_id, scope: string, now: i6
 		return "", err
 	}
 	defer cache.destroy_result(&result)
+	reach(host, .Encoding, latch)
 	return cache.encode_result(result), .None
 }

@@ -16,6 +16,7 @@ import approot "../../approot"
 import catalog "../../catalog"
 import pkgcli "../../pkgcli"
 import pkglocal "../../pkgstore/local"
+import fp "../../flowplan"
 import flowcanvas "canvas"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
@@ -3717,4 +3718,14 @@ probe_errors_keep_rows :: proc(t: ^testing.T) {
 	if !testing.expect(t, shown != nil) {return}
 	testing.expect_value(t, shown.notes[.Workflows].problem, "")
 	testing.expect_value(t, len(shown.workflows), 1)
+}
+
+// Every stored kind has a title, and only a literal is shown as text.
+@(test)
+each_stored_kind_has_a_title :: proc(t: ^testing.T) {
+	for kind in fp.Node_Kind {
+		shown := step_kind({kind = kind})
+		testing.expectf(t, kind_title(shown) != "", "%v has no title", kind)
+		testing.expectf(t, (kind_title(shown) == "Text") == (kind == .Literal), "%v is shown as %s", kind, kind_title(shown))
+	}
 }

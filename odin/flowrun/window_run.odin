@@ -6,22 +6,8 @@ package flowrun
 // come from a borrowed Window_Set and its results go to one owned buffer.
 // Legacy `run` passes no set, so none of this code is reachable from it.
 
+import "../flowcore"
 import "core:mem"
-
-// One tagged source step. Operands are [first, first+n) of Window_Set.items.
-Window_Row :: struct {
-	present:      bool,
-	worker, join: u32,
-	first, n, c:  u32,
-}
-
-// Borrowed by the caller until run_windows returns. Operand spans point into
-// `pool`. Rows are keyed by source step.
-Window_Set :: struct {
-	rows:  [MAX_STEPS]Window_Row,
-	items: []Span,
-	pool:  []u8,
-}
 
 // Run an admitted plan whose tagged sources are described by `set`. The set is
 // checked against the plan before any effect. A nil set is an internal error.
@@ -30,51 +16,6 @@ run_windows :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, 
 		return Run_Result{code = .Internal, a = a}
 	}
 	return run_with(plan, set, cfg, host, a)
-}
-
-// Roles, capacity, exact counts, contiguous ranges and operand bounds.
-@(private)
-window_set_valid :: proc(plan: ^Plan, set: ^Window_Set) -> bool {
-	if plan == nil || set == nil {
-		return false
-	}
-	total: u64
-	for i in 0 ..< MAX_STEPS {
-		row := set.rows[i]
-		if i >= plan.n_steps {
-			if row.present {
-				return false
-			}
-			continue
-		}
-		st := &plan.steps[i]
-		if row.present != (st.succ == .Fanout && st.n_items == 0) {
-			return false
-		}
-		if !row.present {
-			continue
-		}
-		if row.n > WINDOW_MAX_ITEMS || row.c < 1 || row.c > MAX_CONCURRENCY ||
-		   row.worker != st.a || row.join != st.b || row.c != st.conc ||
-		   int(row.worker) >= plan.n_steps || int(row.join) >= plan.n_steps {
-			return false
-		}
-		worker, join := &plan.steps[row.worker], &plan.steps[row.join]
-		if worker.role != .Worker || join.role != .Join || worker.follow != row.join {
-			return false
-		}
-		if u64(row.first) != total || u64(row.first) + u64(row.n) > u64(len(set.items)) {
-			return false
-		}
-		for k in 0 ..< row.n {
-			span := set.items[row.first + k]
-			if span.len > MAX_TEXT_BYTES || u64(span.off) + u64(span.len) > u64(len(set.pool)) {
-				return false
-			}
-		}
-		total += u64(row.n)
-	}
-	return total == u64(len(set.items)) && total <= WINDOW_MAX_ITEMS
 }
 
 // Result storage for the largest window, taken before any dispatch.
@@ -162,18 +103,18 @@ window_settle_source :: proc(rn: ^Runner, c: Completion, row: Window_Row) -> boo
 	switch window_open(&rn.win, rn.run_id, t.serial, row.worker, row.join, row.n, row.c, s.used, s.limit) {
 	case .Opened:
 	case .Invalid:
-		finish(s, .Internal)
+		sched_stop(s, .Internal)
 		signal_stop(rn)
 		return true
 	case .Step_Limit:
-		finish(s, .Step_Limit)
+		sched_stop(s, .Step_Limit)
 		signal_stop(rn)
 		return true
 	}
 	if plan_node_kind(rn.plan, t.step) == .Agent {
 		usage_collect(rn.collector, rn.run_id, t, c.usage, c.recovery)
 	}
-	clear_live(s)
+	flowcore.sched_clear_live(s)
 	s.has_ready = false
 	rn.wave_src = t.step
 	rn.win_len = {}
@@ -190,7 +131,7 @@ window_settle_worker :: proc(rn: ^Runner, c: Completion) -> bool {
 	}
 	switch window_settle(&rn.win, slot, t, true, window_escaped(c.data)) {
 	case .Committed:
-		remove_live(&rn.sched, t)
+		flowcore.sched_remove_live(&rn.sched, t)
 		copy(rn.win_res[int(t.item) * MAX_TEXT_BYTES:], c.data)
 		rn.win_len[t.item] = u32(len(c.data))
 		if plan_node_kind(rn.plan, t.step) == .Agent {
@@ -199,9 +140,9 @@ window_settle_worker :: proc(rn: ^Runner, c: Completion) -> bool {
 		return true
 	case .Limit:
 		rn.win_limit = true
-		finish(&rn.sched, .Failed)
+		sched_stop(&rn.sched, .Failed)
 	case .Failed, .Drained, .Ignored:
-		finish(&rn.sched, .Internal)
+		sched_stop(&rn.sched, .Internal)
 	}
 	signal_stop(rn)
 	return true
@@ -247,14 +188,14 @@ window_next :: proc(rn: ^Runner) -> (Ticket, bool) {
 	switch r {
 	case .Issued:
 		if window_start(w, slot, t) != .Authorized {
-			finish(s, .Internal)
+			sched_stop(s, .Internal)
 			return {}, false
 		}
-		add_live(s, t)
+		flowcore.sched_add_live(s, t)
 		return t, true
 	case .No_Credit:
 		window_stop(w, .Step_Limit)
-		finish(s, .Step_Limit)
+		sched_stop(s, .Step_Limit)
 	case .Full, .Exhausted, .Stopped, .Not_Running:
 	}
 	return {}, false
@@ -268,20 +209,20 @@ window_join :: proc(rn: ^Runner) -> (Ticket, bool) {
 	size, encoded := window_encode(rn, rn.cur[next][:])
 	if !encoded {
 		window_stop(w, .Internal)
-		finish(s, .Internal)
+		sched_stop(s, .Internal)
 		return {}, false
 	}
 	t, r := window_claim_join(w, &s.used, s.limit)
 	if r != .Claimed {
 		window_stop(w, .Step_Limit)
-		finish(s, .Step_Limit)
+		sched_stop(s, .Step_Limit)
 		return {}, false
 	}
 	// The join is ordinary work from here on. Clear the wave first.
 	t.wave, t.item = 0, 0
 	rn.cur_idx, rn.cur_len = next, size
 	s.joins += 1
-	add_live(s, t)
+	flowcore.sched_add_live(s, t)
 	window_close(w)
 	return t, true
 }
@@ -291,14 +232,14 @@ window_join :: proc(rn: ^Runner) -> (Ticket, bool) {
 window_encode :: proc(rn: ^Runner, dst: []u8) -> (size: int, ok: bool) {
 	row := rn.wset.rows[rn.wave_src]
 	pos := 0
-	emit(dst, &pos, '[') or_return
+	flowcore.emit(dst, &pos, '[') or_return
 	for i in 0 ..< int(row.n) {
 		if i > 0 {
-			emit(dst, &pos, ',') or_return
+			flowcore.emit(dst, &pos, ',') or_return
 		}
 		text := rn.win_res[i * MAX_TEXT_BYTES:][:rn.win_len[i]]
-		emit_string(dst, &pos, text) or_return
+		flowcore.emit_string(dst, &pos, text) or_return
 	}
-	emit(dst, &pos, ']') or_return
+	flowcore.emit(dst, &pos, ']') or_return
 	return pos, true
 }

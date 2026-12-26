@@ -3,7 +3,7 @@ package runstore
 
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private = "file")
 rep_record :: proc(h: rs.Header, revision: u64, old, fresh: rs.Key) -> rs.Record {
@@ -254,10 +254,10 @@ sealed_record_rejects_single_byte_time_corruption :: proc(t: ^testing.T) {
 @(test)
 sealed_image_rejects_time_corruption_without_applying :: proc(t: ^testing.T) {
 	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if plan == nil {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 100000, stall_ms = 10, monitored = true}
 	a, b := new(rs.Workspace), new(rs.Workspace)
 	defer free(a); defer free(b)

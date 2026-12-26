@@ -2,11 +2,11 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private = "file")
-two_steps :: proc(first_repeats, second_repeats: bool) -> ^fr.Plan {
-	p := new(fr.Plan)
+two_steps :: proc(first_repeats, second_repeats: bool) -> ^fc.Plan {
+	p := new(fc.Plan)
 	p.nodes[0] = {kind = .Command, repeatable = first_repeats}
 	p.nodes[1] = {kind = .Command, repeatable = second_repeats}
 	p.nodes[2] = {kind = .Agent}

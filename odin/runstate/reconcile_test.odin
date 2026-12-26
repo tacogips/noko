@@ -2,21 +2,21 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 DIGEST :: [32]u8{0 = 0xab, 31 = 1}
 
 @(private)
 Rig :: struct {
 	t: ^testing.T,
-	p: ^fr.Plan,
+	p: ^fc.Plan,
 	h: Header,
 	s, scratch: ^Workspace,
 	j: Journal,
 }
 
 @(private)
-rig_start :: proc(t: ^testing.T, p: ^fr.Plan, limit: u32, v2: bool) -> (r: Rig) {
+rig_start :: proc(t: ^testing.T, p: ^fc.Plan, limit: u32, v2: bool) -> (r: Rig) {
 	r = {t = t, p = p, s = new(Workspace), scratch = new(Workspace)}
 	r.h = Header{identity = {run_id = 77, definition = {0 = 5}, policy = {0 = 6}}, limit = limit, deadline_ms = 1000}
 	ok := create_v2(r.s, p, r.h) if v2 else create(r.s, p, r.h)
@@ -101,10 +101,10 @@ test_operation_id_binds_digest_and_every_key_field :: proc(t: ^testing.T) {
 
 @(test)
 test_takeover_pauses_and_reconcile_settles_once :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	r := rig_start(t, p, 1, true)
 	defer rig_free(&r)
 	testing.expect(t, rig_step(&r, {event = {op = .Reserve}}))
@@ -187,10 +187,10 @@ test_takeover_pauses_and_reconcile_settles_once :: proc(t: ^testing.T) {
 
 @(test)
 test_reconcile_not_allowed_in_version_one_or_without_dispatch :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	for v2 in 0..<2 {
 		r := rig_start(t, p, 1, v2 == 1)
 		defer rig_free(&r)
@@ -223,10 +223,10 @@ test_reconcile_not_allowed_in_version_one_or_without_dispatch :: proc(t: ^testin
 
 @(test)
 test_cancel_and_clock_loss_win_over_reconcile :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	for variant in 0..<3 {
 		r := rig_start(t, p, 1, true)
 		defer rig_free(&r)
@@ -250,10 +250,10 @@ test_cancel_and_clock_loss_win_over_reconcile :: proc(t: ^testing.T) {
 
 @(test)
 test_several_pending_fail_closed_and_siblings_preserved :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(FANOUT), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(FANOUT), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	r := rig_start(t, p, 4, true)
 	defer rig_free(&r)
 	testing.expect(t, rig_step(&r, {event = {op = .Reserve}}))
@@ -309,10 +309,10 @@ test_several_pending_fail_closed_and_siblings_preserved :: proc(t: ^testing.T) {
 
 @(test)
 test_live_loss_is_explicit_once_and_replays :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	r := rig_start(t, p, 1, true)
 	defer rig_free(&r)
 	testing.expect(t, rig_step(&r, {event = {op = .Reserve}}))
@@ -371,10 +371,10 @@ test_live_loss_is_explicit_once_and_replays :: proc(t: ^testing.T) {
 
 @(test)
 test_loss_rejects_invalid_caller_evidence :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	for v2 in 0..<2 {
 		r := rig_start(t, p, 1, v2 == 1)
 		defer rig_free(&r)
@@ -423,10 +423,10 @@ test_loss_rejects_invalid_caller_evidence :: proc(t: ^testing.T) {
 
 @(test)
 test_cancel_and_timeout_win_over_loss :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	for variant in 0..<2 {
 		r := rig_start(t, p, 1, true)
 		defer rig_free(&r)
@@ -447,10 +447,10 @@ test_cancel_and_timeout_win_over_loss :: proc(t: ^testing.T) {
 
 @(test)
 test_loss_preserves_verified_sibling_and_pending_order :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(FANOUT), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(FANOUT), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	r := rig_start(t, p, 4, true)
 	defer rig_free(&r)
 	testing.expect(t, rig_step(&r, {event = {op = .Reserve}}))
@@ -499,10 +499,10 @@ test_loss_preserves_verified_sibling_and_pending_order :: proc(t: ^testing.T) {
 
 @(test)
 create_v2_refuses_monitored_header :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	h := Header{identity = {run_id = 78, definition = {0 = 5}, policy = {0 = 6}}, limit = 1, deadline_ms = 1000}
 	a, b, c, d := new(Workspace), new(Workspace), new(Workspace), new(Workspace)
 	defer {free(a); free(b); free(c); free(d)}
@@ -522,10 +522,10 @@ create_v2_refuses_monitored_header :: proc(t: ^testing.T) {
 // Tag 12 and the version two tags 10 and 11 are all refused, nothing changes.
 @(test)
 test_mixed_monitored_and_v2_workspace_refuses_tags :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(SINGLE), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	r := Rig{t = t, p = p, s = new(Workspace), scratch = new(Workspace)}
 	defer rig_free(&r)
 	r.h = Header{identity = {run_id = 79, definition = {0 = 5}, policy = {0 = 6}}, limit = 1, deadline_ms = 1000, monitored = true, stall_ms = 500}

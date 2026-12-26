@@ -7,7 +7,7 @@ import "core:sys/posix"
 import q "../../../vendor/raven/quint-odin"
 import store ".."
 import rs "../../runstate"
-import fr "../../flowrun"
+import fc "../../flowcore"
 
 View :: struct {
 	owner, head: int,
@@ -62,7 +62,7 @@ State :: struct {
 	created: bool,
 	device, inode, token: u64,
 	owner: store.Owner,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	header: rs.Header,
 	a, b: ^rs.Workspace,
 	stamp, predecessor, proposed_stamp: store.Stamp,
@@ -88,7 +88,7 @@ apply_init :: proc(s: ^State, x: Input) -> bool {
 	if s.root < 0 || posix.fstat(s.root,&meta) != .OK { return false }
 	s.device, s.inode = u64(u32(meta.st_dev)), u64(meta.st_ino)
 	source := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	plan, err := fr.plan_compile(transmute([]u8)source,context.allocator)
+	plan, err := fc.plan_compile(transmute([]u8)source,context.allocator)
 	if err != .None || plan == nil { return false }
 	s.plan = plan
 	s.a, s.b = new(rs.Workspace), new(rs.Workspace)
@@ -106,7 +106,7 @@ release :: proc(s: ^State) -> bool {
 
 cleanup :: proc(s: ^State) {
 	if s.token != 0 { assert(release(s)) }
-	if s.plan != nil { fr.plan_release(&s.plan) }
+	if s.plan != nil { fc.plan_release(&s.plan) }
 	if s.a != nil { free(s.a) }
 	if s.b != nil { free(s.b) }
 	if !s.created { return }

@@ -1,9 +1,9 @@
 package runstate
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private)
-scheduler_cause :: proc(c: Cause) -> fr.Term {
+scheduler_cause :: proc(c: Cause) -> fc.Term {
 	switch c {
 	case .Timeout, .Stalled: return .Timeout
 	case .Cancelled: return .Cancelled
@@ -38,7 +38,7 @@ close_entry :: proc(s: ^Workspace, r: ^Record, i: int, disposition: Disposition,
 
 @(private)
 freeze :: proc(s: ^Workspace, r: ^Record, cause: Cause, decisive := Key{}) {
-	fr.sched_stop(&s.scheduler, scheduler_cause(cause))
+	fc.sched_stop(&s.scheduler, scheduler_cause(cause))
 	end := Terminal{
 		identity = s.header.identity, revision = r.revision, cause = cause,
 		decisive = decisive, used = s.scheduler.used, highest_attempt = s.highest_attempt,
@@ -64,21 +64,21 @@ freeze :: proc(s: ^Workspace, r: ^Record, cause: Cause, decisive := Key{}) {
 }
 
 @(private)
-settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8) -> bool {
+settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8) -> bool {
 	key := r.event.key
 	t := key.ticket
 	outcome := r.event.outcome
 	text: string
-	refused: fr.Items_Refusal // a success that broke a dynamic fan-out rule
+	refused: fc.Items_Refusal // a success that broke a dynamic fan-out rule
 	if outcome == .Success {
-		kind := fr.plan_node_kind(plan, t.step)
-		if fr.kind_traits(kind).recorded {
-			if fr.result_valid(kind, t.wave, data) {text = string(data)}
+		kind := fc.plan_node_kind(plan, t.step)
+		if fc.kind_traits(kind).recorded {
+			if fc.result_valid(kind, t.wave, data) {text = string(data)}
 			else {outcome = .Failed}
 		} else {
 			#partial switch kind {
 			case .Fail: outcome = .Failed
-			case .Literal: text = fr.plan_literal(plan, t.step)
+			case .Literal: text = fc.plan_literal(plan, t.step)
 			case .Pass: text = input_for(s, plan, t)
 			}
 		}
@@ -102,12 +102,12 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 		case .Cancelled: cause = .Cancelled
 		case .Lost, .Success, .None: return false
 		}
-		if !fr.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
+		if !fc.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
 		// A failed command or data step keeps its report as evidence. It is neither
 		// an input nor a sink. A refused success keeps none: data is then the result
 		// itself, and the host proposes the failure again with a constant report.
 		evidence: Ref
-		if refused == .None && r.event.outcome == .Failed && keeps_evidence(plan, s.header, t.step) && len(data) > 0 && fr.text_valid(data) {
+		if refused == .None && r.event.outcome == .Failed && keeps_evidence(plan, s.header, t.step) && len(data) > 0 && fc.text_valid(data) {
 			evidence = result_ref(data)
 			if evidence.hash == ([32]u8{}) {return false}
 		}
@@ -118,20 +118,20 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 	}
 
 	bytes := transmute([]u8)text
-	if len(bytes) == 0 || len(bytes) > fr.MAX_JOINED_BYTES {return false}
+	if len(bytes) == 0 || len(bytes) > fc.MAX_JOINED_BYTES {return false}
 	ref := result_ref(bytes)
 	if ref.hash == ([32]u8{}) {return false}
 	joins := s.scheduler.joins
 	n := s.scheduler.wave.n
 	if t.wave == 0 {
 		r.has_route = true
-		r.route = fr.plan_route(plan, t.step, bytes)
-	} else if len(bytes) > fr.MAX_TEXT_BYTES || t.item >= n {return false}
-	dynamic_source := s.header.dynamic_items && t.wave == 0 && fr.plan_dynamic_source(plan, t.step)
+		r.route = fc.plan_route(plan, t.step, bytes)
+	} else if len(bytes) > fc.MAX_TEXT_BYTES || t.item >= n {return false}
+	dynamic_source := s.header.dynamic_items && t.wave == 0 && fc.plan_dynamic_source(plan, t.step)
 	if dynamic_source {
 		r.route.n = s.dyn.n
-		if !fr.sched_open_dynamic(&s.scheduler, t, r.route) {return false}
-	} else if !fr.sched_settle_success(&s.scheduler, t, r.route) {return false}
+		if !fc.sched_open_dynamic(&s.scheduler, t, r.route) {return false}
+	} else if !fc.sched_settle_success(&s.scheduler, t, r.route) {return false}
 	close_entry(s, r, index, .Success, ref)
 	if dynamic_source {
 		dynamic_open(s, t.step, bytes)
@@ -171,7 +171,7 @@ operation_known :: proc "contextless" (op: Operation) -> bool {
 }
 
 @(private)
-check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
+check_command :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
 	if !operation_known(c.op) || u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
 	// Monitored (tag 12) and version two (tags 10, 11) never mix.
@@ -204,11 +204,11 @@ check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -
 		// A lost effect supplies no output and no progress.
 		if !ok || (want == .Dispatched && s.active[i].lost) {return 0, .Stale}
 		if c.op == .Dispatch && wait_blocks_dispatch(s, plan, c.key) {return 0, .Stale}
-		if c.op == .Complete && c.outcome == .Success && fr.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
+		if c.op == .Complete && c.outcome == .Success && fc.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
 		if len(c.payload) != 0 {
-			kind := fr.plan_node_kind(plan, c.key.ticket.step)
-			traits := fr.kind_traits(kind)
-			evidence := c.outcome == .Failed && keeps_evidence(plan, s.header, c.key.ticket.step) && fr.text_valid(c.payload)
+			kind := fc.plan_node_kind(plan, c.key.ticket.step)
+			traits := fc.kind_traits(kind)
+			evidence := c.outcome == .Failed && keeps_evidence(plan, s.header, c.key.ticket.step) && fc.text_valid(c.payload)
 			if !evidence && (c.outcome != .Success || !traits.recorded) {return 0, .Invalid}
 		}
 		return i, .Prepared
@@ -220,7 +220,7 @@ check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -
 // The caller must keep the current workspace and scratch disjoint and the
 // plan immutable. Only a definite matching durable commit permits swapping.
 prepare :: proc(
-	current: ^Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	current: ^Workspace, plan: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, command: Command, scratch: ^Workspace,
 ) -> Decision {
 	return propose(current, plan, expected, revision, sample, command, scratch, false)
@@ -228,7 +228,7 @@ prepare :: proc(
 
 @(private)
 propose :: proc(
-	current: ^Workspace, plan: ^fr.Plan, expected: Identity, revision: u64,
+	current: ^Workspace, plan: ^fc.Plan, expected: Identity, revision: u64,
 	sample: Sample, command: Command, scratch: ^Workspace, replay: bool,
 ) -> Decision {
 	if current == nil || scratch == nil || scratch == current || plan == nil || !plan.admitted ||
@@ -278,7 +278,7 @@ propose :: proc(
 	case .Proceed:
 		switch command.op {
 		case .Reserve:
-			t, issued := fr.sched_issue(&s.scheduler)
+			t, issued := fc.sched_issue(&s.scheduler)
 			if issued {
 				s.highest_attempt += 1
 				key := Key{expected, t, s.highest_attempt}
@@ -291,7 +291,7 @@ propose :: proc(
 			} else {return {status = .Idle}}
 		case .Recover:
 			if revision < MAX_REVISION-1 {
-				wave: [fr.MAX_CONCURRENCY]Active
+				wave: [fc.MAX_CONCURRENCY]Active
 				copy(wave[:], entries)
 				if repeat {
 					for &e in wave[:len(entries)] {
@@ -360,7 +360,7 @@ propose :: proc(
 
 // Reconstruct without acquiring launch authority. A malformed record leaves
 // current untouched and the candidate unusable, even on a matching prefix.
-apply_record :: proc(current: ^Workspace, plan: ^fr.Plan, record: Record, payload: []u8, scratch: ^Workspace) -> bool {
+apply_record :: proc(current: ^Workspace, plan: ^fc.Plan, record: Record, payload: []u8, scratch: ^Workspace) -> bool {
 	c := Command{event = record.event, payload = payload}
 	d := propose(current, plan, record.identity, record.expected, {now_ms = record.now_ms}, c, scratch, true)
 	if d.status == .Prepared && d.record == record {return true}

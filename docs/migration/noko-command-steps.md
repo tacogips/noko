@@ -225,7 +225,20 @@ a payload.
 | Direction | Frame |
 |---|---|
 | guard to noko | `H` + `NOKOGRD1`, once, first. `O` + 1 to 4096 stdout bytes. `X` + kind u8, stage u8, code i32, once, last |
-| noko to guard | `R` + request, once. `T` with length 0: stop the command politely |
+| noko to guard | `R` + request, once, or `P` + probe request, once: a nonzero deadline (u64 little-endian, guard monotonic ms) and then the request. `T` with length 0: stop the command politely |
+
+A probe guard that reads a whole `P` but will not start the program (its deadline passed, or its
+clock was lost or went back) sends `X` with exactly `03 00 00 00 00 00`: `Timed_Out`, stage `None`,
+code 0. `run` admits that payload only after it wrote the complete `P`, and ends as `Timed_Out` once
+the guard is reaped. Anywhere else, and with any other stage or code, it is a bad frame.
+
+`run` holds the guard to this order. Any byte after `H` that is read before the last write of the
+request succeeded breaks the link: a failed write is no such success. A byte after `X` in the same
+read, a whole frame or a part of one, breaks it too; `run` does not wait for the end of the stream.
+A broken link gives no natural result. Immediately before each write of `R` or `P`, `run` looks again
+for a cancellation, the command timeout and the budget; a stop seen there writes nothing more and no
+`T`. A launched guard that is not reaped ends the attempt as `Lost`, also when no request byte was
+sent.
 
 ```odin
 MAX_REQUEST :: 1 << 20
@@ -262,7 +275,9 @@ guard_step   :: proc "contextless" (p: Guard_Phase, e: Guard_Event) -> (Guard_Ph
 
 ```odin
 Run_Status :: enum u8 {Not_Launched, Ended, Cancelled, Lost}
-Limits     :: struct {timeout_ms, grace_ms, hello_ms: u64}
+// budget.left answers the milliseconds left, at least one, or false for good.
+Budget     :: struct {left: proc(ctx: rawptr) -> (ms: u64, ok: bool), ctx: rawptr}
+Limits     :: struct {timeout_ms, grace_ms, hello_ms: u64, budget: Budget}
 DEFAULT_GRACE_MS :: 2000
 DEFAULT_HELLO_MS :: 10000
 Cancel_Check :: #type proc(ctx: rawptr) -> bool
@@ -610,7 +625,10 @@ It must print `invalid_plan` and `unsupported_validate`, exit 1 and leave every 
 build takes seconds. If the commit is not available the check fails; it never skips.
 
 **Mutation controls.** `tests/command_steps/mutations.py` applies one edit to a staged copy, requires
-the unmodified copy to pass, and requires the named test to fail for the stated reason:
+the unmodified copy to pass, and requires the named test to fail for the stated reason. Unit controls
+go through `scripts/mutation_unit.py`: one test binary per package, source state and mode, tests chosen
+with `-tests:`, fatal memory diagnostics, and only the exact green run or the one named failing test
+counts. `tests/command_steps/controls_check.py` checks the adapter and the stage without a compiler:
 
 | Mutant | Must be caught by |
 |---|---|
@@ -683,7 +701,10 @@ python -B tests/command_steps/mutations.py "$work/mutations"
 
 `names.py PACKAGE COUNT` prints the comma-separated `package.test` names from a literal table and
 fails unless the table has `COUNT` rows. `check.py` prints `command_steps MODE: N checks, 0 failures`
-and exits 1 on any failure. In `process` mode it accepts both command shapes: the driver takes the
+and exits 1 on any failure. The counted test runs of this task and of the single-node,
+container, state, workflow-call and step-combination tasks pass their whole log to
+`names.py finished COUNT`, which accepts exactly one completion record of `COUNT` successful
+tests; this replaces the `grep` shown above. In `process` mode it accepts both command shapes: the driver takes the
 verb first, noko takes `workflow` first; the cut cases run only with the driver.
 
 ## 12. Files
@@ -876,9 +897,13 @@ production replay, stored fixtures, the base-binary check, mutation controls and
 `verify:command-steps`.
 
 Audit row N02 (a workflow step can run a command) is **met for the durable run only**. The
-`noko-workflow`, `noko-runner` row stays PARTIAL: container, plugin, projection, dynamic and
-external fan-out (N26 to N30) are not built. Sleep and data steps (N25) are written but not yet
-built or tested, see [the N25 status](noko-data-steps.md#implementation-status-2026-12-26).
+`noko-workflow`, `noko-runner` row stays PARTIAL: projection and external fan-out are not built.
+The durable run now has these step kinds: agent, command, sleep, data, records (key-value, page state,
+cache, memory and routines), plugin, container, git and workflow call, plus fan-out over the items of a
+step result. All but agent and command are written and not yet built or tested as one set, see
+[the combined slice](noko-step-union.md), [N25](noko-data-steps.md#implementation-status-2026-12-26),
+[N26](noko-state-steps.md#implementation-status-2026-12-26) and
+[N30](noko-workflow-calls.md#implementation-status-2026-12-26).
 
 Differences from the design above:
 

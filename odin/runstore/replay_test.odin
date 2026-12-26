@@ -3,15 +3,15 @@ package runstore
 
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 replay_rejects_rehashed_invalid_record :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -42,10 +42,10 @@ replay_rejects_rehashed_invalid_record :: proc(t: ^testing.T) {
 @(test)
 replay_rejects_binding_and_corruption_without_publishing :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  header, ok := encode_header(h)
  testing.expect(t, ok)
@@ -87,10 +87,10 @@ replay_rejects_binding_and_corruption_without_publishing :: proc(t: ^testing.T) 
 @(test)
 replay_rejects_invalid_second_transition_without_partial_head :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -144,10 +144,10 @@ replay_result_fixture :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) 
 @(test)
 replay_agent_result_failures_do_not_publish :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left"],"concurrency":1}}}]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 8, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -192,4 +192,154 @@ replay_agent_result_failures_do_not_publish :: proc(t: ^testing.T) {
  }
  head, _, reason := replay_image(image[:], h, plan, 0, {}, nil, nil, a, b)
  testing.expect(t, head == nil && reason == .Missing_Result && a.revision == 0 && b.revision == 0)
+}
+
+// A reader sees the reference's size, all zero, however large the result before.
+
+@(private = "file")
+Exposed_Fault :: enum {Healthy, Partial, Over_Report, Bad_Hash}
+
+@(private = "file")
+Exposed :: struct {
+ fault: Exposed_Fault,
+ at: int, // the call that fails
+ long: int, // the size of the odd calls; the even ones hold two bytes
+ calls, exposed: int,
+ dirty: bool, // a nonzero byte or another size was shown
+}
+
+@(private = "file")
+exposed_read :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, Reason) {
+ e := cast(^Exposed)ctx
+ e.calls += 1
+ e.exposed += len(dst)
+ want := e.long if e.calls % 2 == 1 else 2
+ if len(dst) != want || int(ref.size) != want {e.dirty = true}
+ for b in dst {if b != 0 {e.dirty = true; break}}
+ byte := u8('x') if len(dst) == e.long else u8('o')
+ if e.calls == e.at && e.fault == .Partial {
+  if len(dst) > 0 {dst[0] = byte}
+  return 1, .IO
+ }
+ for &b in dst {b = byte}
+ if e.calls == e.at {
+  #partial switch e.fault {
+  case .Over_Report: return len(dst)+1, .None
+  case .Bad_Hash: dst[0] = 'z'
+  }
+ }
+ return len(dst), .None
+}
+
+@(private = "file", thread_local) exposed_image: []u8
+
+@(private = "file")
+exposed_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
+ if write || offset < 0 || offset > i64(len(exposed_image)) {return -1, false}
+ return copy(data, exposed_image[offset:]), false
+}
+
+// A literal entry and four recorded steps: fifteen records, the results of the
+// recorded steps alternating between `long` bytes and two. Agent replies are
+// bounded by the text limit; a data step may store the full result limit and
+// needs the version four header.
+@(private = "file")
+expose_replay :: proc(t: ^testing.T, data: bool) {
+ AGENTS :: `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"ag","kind":"agent"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"one","nodeId":"ag"},{"id":"two","nodeId":"ag"},{"id":"three","nodeId":"ag"},{"id":"four","nodeId":"ag"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"one"}},{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}},{"fromStepId":"two","target":{"kind":"local","toStepId":"three"}},{"fromStepId":"three","target":{"kind":"local","toStepId":"four"}}]}`
+ PASSES :: `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"p","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"one","nodeId":"p"},{"id":"two","nodeId":"p"},{"id":"three","nodeId":"p"},{"id":"four","nodeId":"p"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"one"}},{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}},{"fromStepId":"two","target":{"kind":"local","toStepId":"three"}},{"fromStepId":"three","target":{"kind":"local","toStepId":"four"}}]}`
+ json := string(PASSES) if data else string(AGENTS)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ if !testing.expect(t, code == .None && plan != nil) {return}
+ defer fc.plan_release(&plan)
+ if data {
+  // What flowplan/local does for a data step.
+  for step in 1..<5 {plan.nodes[plan.steps[step].node].kind = .Data}
+  plan.versioned = 4
+ }
+ h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 8, deadline_ms = 100, commands = data}
+ RECORDS :: 15
+ long_size := fc.MAX_RESULT_BYTES if data else fc.MAX_TEXT_BYTES
+ a := new(rs.Workspace)
+ if !testing.expect(t, a != nil) {return}
+ defer free(a)
+ b := new(rs.Workspace)
+ if !testing.expect(t, b != nil) {return}
+ defer free(b)
+ long, long_error := make([]u8, long_size)
+ if !testing.expect(t, long_error == nil) {return}
+ defer delete(long)
+ for &c in long {c = 'x'}
+ image, image_error := make([]u8, HEADER_BYTES+RECORDS*FRAME_BYTES+SEAL_BYTES)
+ if !testing.expect(t, image_error == nil) {return}
+ defer delete(image)
+ if !testing.expect(t, rs.create(a, plan, h)) {return}
+ header, header_ok := encode_header(h)
+ if !testing.expect(t, header_ok) {return}
+ copy(image, header[:])
+ prior: Digest
+ copy(prior[:], header[112:])
+ current, scratch := a, b
+ for i in 0..<RECORDS {
+  cmd := rs.Command{event = {op = .Reserve}}
+  if i % 3 != 0 {
+   cmd.key = current.active[0].key
+   if i % 3 == 1 {cmd.op = .Dispatch} else {
+    cmd.op, cmd.outcome = .Complete, .Success
+    // The literal entry stores nothing.
+    if i > 2 {cmd.payload = long if (i/3) % 2 == 1 else transmute([]u8)string("oo")}
+   }
+  }
+  d := rs.prepare(current, plan, h.identity, current.revision, {}, cmd, scratch)
+  if !testing.expectf(t, d.status == rs.Status.Prepared, "record %d: %v", i, d.status) {return}
+  body := write_record_body(d.record)
+  frame, digest, ok := encode_frame_envelope(body[:], prior)
+  if !testing.expect(t, ok) {return}
+  copy(image[HEADER_BYTES+i*FRAME_BYTES:], frame[:])
+  prior = digest
+  current, scratch = scratch, current
+ }
+ seal, seal_ok := encode_seal(RECORDS+1, prior)
+ if !testing.expect(t, seal_ok) {return}
+ copy(image[HEADER_BYTES+RECORDS*FRAME_BYTES:], seal[:])
+ exposed_image = image
+ // Runs before the image is freed.
+ defer exposed_image = nil
+
+ total := 2*long_size+4
+ for stream in ([2]bool{false, true}) {
+  for fault in Exposed_Fault {
+   // The second read follows the longest result.
+   e := Exposed{fault = fault, at = 2, long = long_size}
+   replay_bytes_cleared, replay_bytes_final = 0, 0
+   head: ^rs.Workspace
+   reason: Reason
+   if stream {
+    head, _, reason = replay_stream(0, u64(len(image)), h, plan, 0, {}, exposed_transfer, exposed_read, &e, a, b)
+   } else {
+    head, _, reason = replay_image(image, h, plan, 0, {}, exposed_read, &e, a, b)
+   }
+   testing.expectf(t, !e.dirty, "data %v stream %v %v: stale or extra bytes", data, stream, fault)
+   testing.expectf(t, replay_bytes_final == fc.MAX_RESULT_BYTES, "data %v stream %v %v: final wipe %d", data, stream, fault, replay_bytes_final)
+   if fault == .Healthy {
+    testing.expectf(t, reason == .None && head != nil && head.revision == RECORDS+1, "data %v stream %v: %v", data, stream, reason)
+    testing.expect(t, e.calls == 4 && e.exposed == total && replay_bytes_cleared == total)
+    continue
+   }
+   want := Reason.IO if fault == .Partial else Reason.Bad_Result
+   testing.expectf(t, reason == want && head == nil && a.revision == 0 && b.revision == 0, "data %v stream %v %v: %v", data, stream, fault, reason)
+   testing.expect(t, e.calls == 2 && e.exposed == long_size+2 && replay_bytes_cleared == long_size+2)
+  }
+ }
+}
+
+@(test)
+replay_readers_see_only_the_referenced_size :: proc(t: ^testing.T) {
+ expose_replay(t, false)
+}
+
+// The same at the full result limit, which only a wave-zero step of a recorded
+// kind other than an agent or command reaches.
+@(test)
+replay_data_readers_see_only_the_referenced_size :: proc(t: ^testing.T) {
+ expose_replay(t, true)
 }

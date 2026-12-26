@@ -1,6 +1,6 @@
 package runstore
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 import "core:mem"
 import "core:sys/posix"
@@ -238,12 +238,12 @@ review_publish :: proc(owner: ^Owner, token: u64, dir, source: i32, run_id: u64,
 // Create the review journal. The ID is reserved permanently before the first
 // sealed image is selected. A failure after the rename is indeterminate and
 // revokes the owner, and the caller resolves it after reopening.
-review_create :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fr.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
+review_create :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fc.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, stamp: Stamp) {
 	return review_create_internal(owner, token, header, plan, out, cancel, cancel_ctx)
 }
 
 @(private)
-review_create_internal :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fr.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, stamp: Stamp) {
+review_create_internal :: proc(owner: ^Owner, token: u64, header: rs.Review_Header, plan: ^fc.Plan, out: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, stamp: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
@@ -287,7 +287,7 @@ review_create_internal :: proc(owner: ^Owner, token: u64, header: rs.Review_Head
 // match, every chained record is replayed again and every stored payload and
 // finding set is read back by reference. A non terminal head requires recovery
 // before further work, and a terminal head is observational.
-review_open :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan: ^fr.Plan, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Review_Workspace, stamp: Stamp, status: Status) {
+review_open :: proc(owner: ^Owner, token: u64, expected: rs.Review_Header, plan: ^fc.Plan, reader: Result_Reader, ctx: rawptr, a, b: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (head: ^rs.Review_Workspace, stamp: Stamp, status: Status) {
 	status.phase = .Read
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
@@ -378,7 +378,7 @@ classify_run :: proc(owner: ^Owner, token, run_id: u64) -> (kind: Journal_Kind, 
 // Publish only the exact transition recomputed from the live cursor. Claim and
 // recovery records are committed through review_claim and review_recover, and
 // the stop for an exhausted journal is produced by the pure decision itself.
-review_append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
+review_append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
 	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Review_Workspace))}
@@ -387,7 +387,7 @@ review_append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Revi
 }
 
 @(private)
-review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, successor: Stamp) {
+review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, command: rs.Review_Command, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Review_Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil) -> (result: Commit_Result, successor: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
@@ -449,7 +449,7 @@ review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 // Commit the durable claim of a non terminal reopen. It must come first, once
 // per acquisition, and nothing else may be committed before it. A terminal
 // reopen never claims.
-review_claim :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
+review_claim :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}
 	defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Review_Workspace))}
@@ -463,7 +463,7 @@ review_claim :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Revie
 // is accepted only after the selected head is checked again. A prepared
 // decision opens the gate only after its record passes every publication
 // barrier. A live dispatched reservation is frozen as uncertain.
-review_recover :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fr.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Recovery_Result, successor: Stamp) {
+review_recover :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Review_Workspace, plan: ^fc.Plan, sample: rs.Sample, scratch: ^rs.Review_Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (result: Recovery_Result, successor: Stamp) {
 	result.status.phase = .Validate
 	active: ^rs.Review_Workspace
 	if owner != nil {active = owner.review}

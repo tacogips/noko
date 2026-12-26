@@ -4,7 +4,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import q "../../../vendor/raven/quint-odin"
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rp "../../reviewpersist"
 import rs ".."
 
@@ -57,7 +57,7 @@ Expected :: struct {
 }
 
 State :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	cur, scratch: ^rs.Review_Workspace,
 	header: rs.Review_Header,
 	records: [dynamic]rs.Review_Record,
@@ -190,7 +190,7 @@ apply_init :: proc(s: ^State, a: Action) -> bool {
 	}
 	count += 1
 	ran = 0
-	plan, code := fr.plan_compile(transmute([]u8)string(PLAN), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(PLAN), context.allocator)
 	if code != .None {return false}
 	s.plan = plan
 	s.cur, s.scratch = new(rs.Review_Workspace), new(rs.Review_Workspace)
@@ -310,7 +310,7 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 action_name :: proc(a: Action) -> string {return a.op}
 
 cleanup :: proc(s: ^State) {
-	if s.plan != nil {fr.plan_release(&s.plan)}
+	if s.plan != nil {fc.plan_release(&s.plan)}
 	if s.cur != nil {free(s.cur)}
 	if s.scratch != nil {free(s.scratch)}
 	delete(s.records)

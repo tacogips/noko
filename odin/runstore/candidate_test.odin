@@ -3,15 +3,15 @@ package runstore
 
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 candidate_requires_exact_prepared_and_replayable_record :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -33,10 +33,10 @@ candidate_requires_exact_prepared_and_replayable_record :: proc(t: ^testing.T) {
 @(test)
 candidate_rejects_changed_inputs_and_record_fields :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  current, scratch := new(rs.Workspace), new(rs.Workspace)
  defer free(current); defer free(scratch)
@@ -69,10 +69,10 @@ candidate_rejects_changed_inputs_and_record_fields :: proc(t: ^testing.T) {
 @(test)
 candidate_rejects_missing_dependencies_without_mutation :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  current, scratch := new(rs.Workspace), new(rs.Workspace)
  defer free(current); defer free(scratch)

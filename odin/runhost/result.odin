@@ -1,10 +1,14 @@
 package runhost
 
-// Agent result blobs live only under h-IDHEX as r-<sha256(canonical key,ref)>.
-// A blob is written only for a canonical agent Complete/Success after
-// proposal and before append; orphans never authorize acceptance and a
-// collision fails closed. The reader validates key identity, bounds, name,
-// bytes, hash and EOF into the borrowed destination.
+// Result blobs live only under h-IDHEX as r-<sha256(canonical key,ref)>. They
+// hold the bytes of a recorded success (an agent's in every journal, another
+// recorded kind's only under header.commands, which command version 4 and
+// dynamic version 5 set), of a failed step that keeps evidence, and of the
+// canonical window overflow closure. rs.record_payload names the reference of
+// the first two; replay_stream_read picks the overflow one. A blob is written before its append, orphans never authorize acceptance
+// and a collision fails closed. The reader checks key identity, bounds, name,
+// bytes, hash and EOF into the borrowed destination, which must hold ref.size
+// bytes: replay passes exactly that size, an append may pass a larger buffer.
 
 import fr "../flowrun"
 import rs "../runstate"
@@ -21,43 +25,52 @@ Result_Ctx :: struct {
 
 @(private)
 result_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, st.Reason) {
-	c := cast(^Result_Ctx)ctx
-	fail := proc(dst: []u8, reason: st.Reason) -> (int, st.Reason) {
+	fd, n, reason := result_open(cast(^Result_Ctx)ctx, key, ref, dst)
+	close_fd(fd)
+	return n, reason
+}
+
+// result_reader, leaving the verified descriptor with the caller, who closes it
+// with close_fd. Every refusal wipes dst and returns -1.
+@(private)
+result_open :: proc(c: ^Result_Ctx, key: rs.Key, ref: rs.Ref, dst: []u8) -> (i32, int, st.Reason) {
+	fail := proc(fd: i32, dst: []u8, reason: st.Reason) -> (i32, int, st.Reason) {
+		close_fd(fd)
 		if len(dst) > 0 {
 			mem.zero_explicit(raw_data(dst), len(dst))
 		}
-		return 0, reason
+		return -1, 0, reason
 	}
 	if c == nil || c.host_fd < 0 {
-		return fail(dst, .Missing_Result)
+		return fail(-1, dst, .Missing_Result)
 	}
 	if key.identity != c.identity || ref.size == 0 || ref.size > fr.MAX_RESULT_BYTES ||
 	   int(ref.size) > len(dst) || ref.hash == ([32]u8{}) {
-		return fail(dst, .Bad_Result)
+		return fail(-1, dst, .Bad_Result)
 	}
 	name_arr := result_name(key, ref)
 	name := string(name_arr[:])
-	n, reason := read_private_file(c.host_fd, name, dst, int(ref.size), c.device)
+	fd, n, reason := open_private_file(c.host_fd, name, dst, int(ref.size), c.device)
 	#partial switch reason {
 	case .None:
 	case .Missing:
-		return fail(dst, .Missing_Result)
+		return fail(fd, dst, .Missing_Result)
 	case .Policy:
-		return fail(dst, .Policy)
+		return fail(fd, dst, .Policy)
 	case .Bad_Result:
-		return fail(dst, .Bad_Result)
+		return fail(fd, dst, .Bad_Result)
 	case .IO:
-		return fail(dst, .IO)
+		return fail(fd, dst, .IO)
 	case:
-		return fail(dst, .Bad_Result)
+		return fail(fd, dst, .Bad_Result)
 	}
 	if n != int(ref.size) || sha256(dst[:n]) != ref.hash || !fr.text_ok(dst[:n], fr.MAX_RESULT_BYTES) {
-		return fail(dst, .Bad_Result)
+		return fail(fd, dst, .Bad_Result)
 	}
-	return n, .None
+	return fd, n, .None
 }
 
-// Stage one verified agent success before append. Idempotent only for the
+// Stage one verified result before append. Idempotent only for the
 // identical bytes already staged by this run (the resample-and-repropose
 // path); any different content under the same name fails closed.
 @(private)
@@ -96,30 +109,16 @@ stage_result :: proc(ctx: ^Result_Ctx, key: rs.Key, ref: rs.Ref, data: []u8) -> 
 // Monotonic busy-cancel marker: one empty exclusive 0600 file named cancel
 // under h-IDHEX. An existing identical valid marker is accepted; an invalid
 // marker blocks launches (sampled as cancellation).
+// One sample is one lookup. Only a name observed absent lets a launch go on:
+// any entry counts, a valid marker being a cancellation request and an invalid
+// one blocking launches, and so does a lookup that cannot answer. Metadata
+// validity is judged at placement time, not here.
 @(private)
-marker_present :: proc(host_fd: i32, device: u64) -> bool {
+marker_present :: proc(host_fd: i32, device: u64, probe: Name_Probe = nil, ctx: rawptr = nil) -> bool {
 	if host_fd < 0 {
 		return false
 	}
-	nbuf, ok := name_buffer("cancel")
-	cname := cname_of(&nbuf)
-	if !ok {
-		return true
-	}
-	_, _, _, _, _, _, _, found := named_meta(host_fd, cname)
-	if !found {
-		// Absent is the common case; distinguish it from uncertainty.
-		exists, uncertain := entry_exists(host_fd, "cancel")
-		if !exists && !uncertain {
-			return false
-		}
-		return exists || uncertain
-	}
-	// Any existing cancel entry counts: a valid marker is a cancellation
-	// request, and an invalid one blocks launches. Metadata validity is
-	// judged at placement time, not here.
-	_ = device
-	return true
+	return observe_name(host_fd, "cancel", probe, ctx) != .Absent
 }
 
 // Place the cancel marker under a verified h-IDHEX. Idempotent for an

@@ -1,6 +1,6 @@
 -- Sliding fanout window proofs (docs/migration/noko-fanout-window.md).
 --
--- The transitions mirror odin/flowrun/window.odin one for one. Odin names are
+-- The transitions mirror odin/flowcore/window.odin one for one. Odin names are
 -- in the comments. Each Step constructor carries the guards of its Odin
 -- procedure and the result state is the Odin mutation. Every obligation is an
 -- induction over Reach. There is no sorry, admit or axiom.

@@ -43,6 +43,21 @@ code_of :: proc(c: ^transport.Client, url: string, credential: Maybe(transport.C
 	return failure.code
 }
 
+// A test's own object. ok is false, and nothing is owned, when it is refused.
+@(private = "file")
+made :: proc($T: typeid, a := context.allocator) -> (^T, bool) {
+	p, err := new(T, a)
+	return p, err == nil && p != nil
+}
+
+@(private = "file")
+refuse_setup :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
 @(test)
 addresses_become_one_trace_url :: proc(t: ^testing.T) {
 	Row :: struct {
@@ -54,7 +69,11 @@ addresses_become_one_trace_url :: proc(t: ^testing.T) {
 		{"http://[::1]:4318/", "http://[::1]:4318/v1/traces"},
 		{"https://c.example/otlp//", "https://c.example/otlp/v1/traces"},
 	}
-	e := new(Exporter)
+	_, exporter_made := made(Exporter, mem.Allocator{refuse_setup, nil})
+	_, recorder_made := made(telemetry.Recorder, mem.Allocator{refuse_setup, nil})
+	testing.expect(t, !exporter_made && !recorder_made, "a refused setup was taken for an object")
+	e, ok := made(Exporter)
+	if !testing.expect(t, ok) {return}
 	defer free(e)
 	for row in good {
 		testing.expectf(t, open(e, row.address) == .Ok, "%s", row.address)
@@ -129,7 +148,8 @@ losses_are_counted_and_named :: proc(t: ^testing.T) {
 	testing.expect_value(t, render_loss(dst[:], {sent = 3, lost = 2}), "noko: traces: 2 of 5 spans were not delivered: buffer full\n")
 	testing.expect_value(t, render_loss(dst[:], {sent = 3}), "")
 
-	recorder := new(telemetry.Recorder)
+	recorder, recorder_ok := made(telemetry.Recorder)
+	if !testing.expect(t, recorder_ok) {return}
 	defer free(recorder)
 	if !testing.expect(t, telemetry.recorder_open(recorder, 8, "run", 1, context.allocator)) {return}
 	defer telemetry.recorder_destroy(recorder)
@@ -138,7 +158,8 @@ losses_are_counted_and_named :: proc(t: ^testing.T) {
 	telemetry.step_end(recorder, key, "success", "")
 	telemetry.run_end(recorder, "succeeded", "")
 
-	exporter := new(Exporter)
+	exporter, exporter_ok := made(Exporter)
+	if !testing.expect(t, exporter_ok) {return}
 	defer free(exporter)
 	if !testing.expect_value(t, open(exporter, "http://127.0.0.1:1"), Open_Status.Ok) {return}
 	// A failure of any allocation loses both spans and leaks nothing.
@@ -153,4 +174,77 @@ losses_are_counted_and_named :: proc(t: ^testing.T) {
 	exporter.total = 0
 	result = flush(exporter, recorder, "noko-cli", context.allocator)
 	testing.expect(t, result.lost == 2 && result.code == .Timeout)
+}
+
+// A scripted clock, one reading per question, and a POST that only records.
+@(private = "file")
+Timed :: struct {
+	readings: []time.Duration,
+	asked:    int,
+	posts:    int,
+	budgets:  [2]time.Duration,
+}
+
+@(private = "file")
+timed_elapsed :: proc(ctx: rawptr) -> time.Duration {
+	s := (^Timed)(ctx)
+	at := s.readings[min(s.asked, len(s.readings) - 1)]
+	s.asked += 1
+	return at
+}
+
+@(private = "file")
+timed_post :: proc(ctx: rawptr, request: transport.Request) -> (int, transport.Code) {
+	s := (^Timed)(ctx)
+	if s.posts < len(s.budgets) {s.budgets[s.posts] = request.limits.total}
+	s.posts += 1
+	return 200, .None
+}
+
+// The budget starts with the call and is read again before each POST. 513 steps
+// and the run are two batches of at most BATCH_SPANS.
+@(test)
+the_budget_covers_setup_and_encoding :: proc(t: ^testing.T) {
+	STEPS :: BATCH_SPANS + 1
+	SPANS :: u64(STEPS + 1)
+	recorder, recorder_ok := made(telemetry.Recorder)
+	if !testing.expect(t, recorder_ok) {return}
+	defer free(recorder)
+	if !testing.expect(t, telemetry.recorder_open(recorder, STEPS + 8, "run", 1, context.allocator)) {return}
+	defer telemetry.recorder_destroy(recorder)
+	for i in 0 ..< STEPS {
+		key := telemetry.Key{serial = u32(i + 1), attempt = 1}
+		telemetry.step_begin(recorder, key, "s", "literal")
+		telemetry.step_end(recorder, key, "success", "")
+	}
+	telemetry.run_end(recorder, "succeeded", "")
+	exporter, exporter_ok := made(Exporter)
+	if !testing.expect(t, exporter_ok) {return}
+	defer free(exporter)
+	if !testing.expect_value(t, open(exporter, "http://127.0.0.1:1"), Open_Status.Ok) {return}
+	testing.expect_value(t, exporter.total, 5 * time.Second)
+
+	S :: time.Second
+	Row :: struct {
+		name:     string,
+		readings: []time.Duration, // before and after the encoding of each batch
+		posts:    int,
+		sent:     u64,
+		budgets:  [2]time.Duration,
+	}
+	rows := [?]Row{
+		{"used up by setup", {6 * S}, 0, 0, {}},
+		{"used up by the first encoding", {0, 5 * S}, 0, 0, {}},
+		{"used up by the second encoding", {0, 1 * S, 2 * S, 6 * S}, 1, u64(BATCH_SPANS), {4 * S, 0}},
+		{"timely", {0, 1 * S, 2 * S, 3 * S}, 2, SPANS, {4 * S, 2 * S}},
+	}
+	for row in rows {
+		timed := Timed{readings = row.readings}
+		exporter.seam = {ctx = &timed, elapsed = timed_elapsed, post = timed_post}
+		result := flush(exporter, recorder, "noko-cli", context.allocator)
+		testing.expectf(t, timed.posts == row.posts, "%s: %d posts", row.name, timed.posts)
+		testing.expectf(t, result.sent == row.sent && result.lost == SPANS - row.sent, "%s: %v", row.name, result)
+		testing.expectf(t, result.code == (transport.Code.None if row.sent == SPANS else .Timeout), "%s: %v", row.name, result.code)
+		testing.expectf(t, timed.budgets == row.budgets, "%s: budgets %v", row.name, timed.budgets)
+	}
 }

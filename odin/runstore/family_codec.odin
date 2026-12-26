@@ -7,7 +7,7 @@ package runstore
 
 import "core:crypto/sha2"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 FAMILY_VERSION :: 2
 FAMILY_POLICY_VERSION :: 1
@@ -41,7 +41,7 @@ Family_Image_Header :: struct {
 
 // Both plans are compiled once by the host and stay immutable for the cursor.
 Family_Plans :: struct {
-	parent, child: ^fr.Plan,
+	parent, child: ^fc.Plan,
 }
 
 @(private)

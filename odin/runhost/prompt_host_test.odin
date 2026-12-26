@@ -9,6 +9,7 @@ import fr "../flowrun"
 import rs "../runstate"
 import st "../runstore"
 import "core:fmt"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
@@ -113,6 +114,8 @@ PE_Change :: struct {
 	root: string,
 	damage, fired: bool,
 	damaged_tree: string, // every file as the owner left it, owned by the test
+	snapped: bool, // damaged_tree is complete
+	a: mem.Allocator, // of damaged_tree
 }
 
 @(private = "file")
@@ -120,7 +123,7 @@ pe_change :: proc(ctx: rawptr, ms: u64) {
 	c := cast(^PE_Change)ctx
 	if c.fired {return}
 	c.fired = true
-	testing.expect(c.t, marker_present(c.h.host_fd, c.h.device), "waiting without a marker")
+	testing.expect(c.t, pe_lookup(posix.FD(c.h.host_fd), "cancel") == .Present, "waiting without a marker")
 	testing.expect(c.t, posix.unlinkat(posix.FD(c.h.host_fd), "cancel", {}) == .OK)
 	now, _ := now_of({})
 	key := c.h.head.active[0].key
@@ -130,7 +133,7 @@ pe_change :: proc(ctx: rawptr, ms: u64) {
 	c.h = nil
 	if c.damage {
 		pe_damage(c.t, c.root)
-		c.damaged_tree = strings.clone(pe_tree(c.root))
+		c.damaged_tree, c.snapped = pe_tree(c.root, c.a)
 	}
 }
 
@@ -139,9 +142,9 @@ pe_busy_change :: proc(t: ^testing.T, damage: bool) {
 	path: [1100]u8
 	h, root, _, ok := pe_create(t, path[:])
 	if !ok {return}
-	change := PE_Change{t = t, h = h, root = root, damage = damage}
+	change := PE_Change{t = t, h = h, root = root, damage = damage, a = context.allocator}
 	defer if change.h != nil {prompt_host_close(change.h)}
-	defer delete(change.damaged_tree)
+	defer delete(change.damaged_tree, change.a)
 
 	out := new(Report)
 	defer free(out)
@@ -150,7 +153,7 @@ pe_busy_change :: proc(t: ^testing.T, damage: bool) {
 	if damage {
 		testing.expect_value(t, out.kind, Report_Kind.Error)
 		// The refusing canceller wrote nothing.
-		testing.expect_value(t, pe_tree(root), change.damaged_tree)
+		if testing.expect(t, change.snapped, "no snapshot of the damaged tree") {pe_expect_tree(t, change.damaged_tree, root)}
 		return
 	}
 	testing.expect_value(t, out.kind, Report_Kind.View_Report)
@@ -221,45 +224,306 @@ prompt_snapshot_refuses_a_history_that_moves_during_the_walk :: proc(t: ^testing
 	testing.expect_value(t, prompt_snapshot_verify(h.root_fd, h.host_fd, h.device, 7, context.allocator), st.Reason.None)
 }
 
-// One sorted line per file below path with its content digest.
-@(private = "file")
-pe_tree_lines :: proc(path: string, lines: ^[dynamic]string) {
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	dir := posix.opendir(cpath)
-	if dir == nil {
-		fd := posix.open(cpath, {})
-		if fd < 0 {
-			append(lines, fmt.tprintf("%s unreadable", path))
-			return
-		}
-		defer posix.close(fd)
-		size := int(posix.lseek(fd, 0, .END))
-		data := make([]u8, max(size, 0), context.temp_allocator)
-		if size > 0 && posix.pread(fd, raw_data(data), uint(size), 0) != size {
-			append(lines, fmt.tprintf("%s short", path))
-			return
-		}
-		append(lines, fmt.tprintf("%s %d %v", path, size, sha256(data)))
-		return
+// The names a fixture hands to system calls and callbacks. Every step is
+// checked: after one refusal no name is usable and nothing more is allocated.
+@(private)
+Pe_Names :: struct {
+	a:     mem.Allocator,
+	held:  [32]rawptr, // every name, released once by pe_names_release
+	count: int,
+	ok:    bool,
+}
+
+@(private)
+pe_names :: proc(a := context.allocator) -> Pe_Names {return {a = a, ok = true}}
+
+// The joined parts, "" after a refusal. Borrowed until pe_names_release.
+@(private)
+pe_name :: proc(n: ^Pe_Names, parts: ..string) -> string {
+	n.ok = n.ok && n.count < len(n.held)
+	if !n.ok {return ""}
+	out, err := strings.concatenate(parts, n.a)
+	if err != nil {
+		n.ok = false
+		return ""
 	}
-	defer posix.closedir(dir)
-	append(lines, fmt.tprintf("%s directory", path))
-	for {
-		entry := posix.readdir(dir)
-		if entry == nil {break}
-		name := string(cstring(raw_data(entry.d_name[:])))
-		if name == "." || name == ".." {continue}
-		pe_tree_lines(fmt.tprintf("%s/%s", path, name), lines)
+	n.held[n.count] = raw_data(out)
+	n.count += 1
+	return out
+}
+
+// A NUL-terminated copy, nil after a refusal. Borrowed until pe_names_release.
+@(private)
+pe_cname :: proc(n: ^Pe_Names, path: string) -> cstring {
+	n.ok = n.ok && n.count < len(n.held)
+	if !n.ok {return nil}
+	out, err := strings.clone_to_cstring(path, n.a)
+	if err != nil {
+		n.ok = false
+		return nil
 	}
+	n.held[n.count] = rawptr(out)
+	n.count += 1
+	return out
+}
+
+@(private)
+pe_names_release :: proc(n: ^Pe_Names) {
+	for held in n.held[:n.count] {mem.free(held, n.a)}
+	n.count = 0
+}
+
+@(private)
+Pe_Lookup :: enum u8 {Unknown, Absent, Present}
+
+// A lookup that follows no link. Only ENOENT proves absence; another error
+// proves neither.
+@(private)
+pe_lookup :: proc(dir: posix.FD, path: cstring) -> Pe_Lookup {
+	info: posix.stat_t
+	if posix.fstatat(dir, path, &info, {.SYMLINK_NOFOLLOW}) == .OK {return .Present}
+	return .Absent if posix.errno() == .ENOENT else .Unknown
 }
 
 @(private = "file")
-pe_tree :: proc(root: string) -> string {
-	lines := make([dynamic]string, context.temp_allocator)
-	pe_tree_lines(root, &lines)
-	slice.sort(lines[:])
-	joined := strings.join(lines[:], "\n", context.temp_allocator)
-	return joined
+Pe_Tree_Names :: struct {sub, outer, inner: cstring}
+
+@(private = "file")
+pe_tree_names :: proc(n: ^Pe_Names, root: string) -> (Pe_Tree_Names, bool) {
+	out := Pe_Tree_Names{
+		sub = pe_cname(n, pe_name(n, root, "/sub")),
+		outer = pe_cname(n, pe_name(n, root, "/outer")),
+		inner = pe_cname(n, pe_name(n, root, "/sub/inner")),
+	}
+	return out if n.ok else Pe_Tree_Names{}, n.ok
+}
+
+@(private = "file")
+Pe_Bound_Names :: struct {binding, receipt: cstring}
+
+@(private = "file")
+pe_bound_names :: proc(n: ^Pe_Names, root: string) -> (Pe_Bound_Names, bool) {
+	out := Pe_Bound_Names{
+		binding = pe_cname(n, pe_name(n, root, "/h-0000000000000007/binding")),
+		receipt = pe_cname(n, pe_name(n, root, "/h-0000000000000007/receipt")),
+	}
+	return out if n.ok else Pe_Bound_Names{}, n.ok
+}
+
+// A setup refused at each of its allocations in turn gives nothing and keeps
+// nothing; unrefused it gives every name.
+@(private)
+pe_expect_all_or_nothing :: proc(t: ^testing.T, setup: proc(n: ^Pe_Names) -> ($T, bool), loc := #caller_location) {
+	for at in 1 ..= 64 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		n := pe_names(mem.Allocator{procedure = fail_alloc_rh, data = &fa})
+		got, ok := setup(&n)
+		reached := fa.count >= at
+		// Compared before the release: the names are borrowed from n.
+		zero: T
+		empty := got == zero
+		pe_names_release(&n)
+		testing.expectf(t, fa.live == 0, "allocation %d: %d live", at, fa.live, loc = loc)
+		if !reached {
+			testing.expect(t, at > 1 && ok && !empty, "the unrefused setup failed", loc = loc)
+			return
+		}
+		testing.expectf(t, !ok && empty, "allocation %d: a partial setup", at, loc = loc)
+	}
+	testing.expect(t, false, "the setup never completed", loc = loc)
+}
+
+// The tree read below from, as it would read below to, against want.
+@(private)
+pe_compare_rebased :: proc(want, now, from, to: string, a: mem.Allocator) -> Pe_Compare {
+	moved, ok := pe_rebased(now, from, to, a)
+	if !ok {return .Failed}
+	defer delete(moved, a)
+	return .Same if moved == want else .Differs
+}
+
+// One sorted line per entry below a root: a directory by name, a file with its
+// size and content digest. Every step is checked, so a tree that could not be
+// read completely has no snapshot and is never compared.
+@(private = "file")
+Pe_Scan :: struct {
+	a:                mem.Allocator,
+	lines:            [dynamic]string, // owned, each line too
+	reads, fail_read: int, // the file read to refuse, counted from one
+}
+
+@(private = "file")
+pe_line :: proc(s: ^Pe_Scan, parts: []string) -> bool {
+	line, err := strings.concatenate(parts, s.a)
+	if err != nil {return false}
+	if _, grown := append(&s.lines, line); grown != nil {
+		delete(line, s.a)
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+pe_file :: proc(s: ^Pe_Scan, path: string, cpath: cstring) -> bool {
+	fd := posix.open(cpath, {})
+	if fd < 0 {return false}
+	defer posix.close(fd)
+	end := int(posix.lseek(fd, 0, .END))
+	if end < 0 {return false}
+	data, err := make([]u8, end, s.a)
+	if err != nil {return false}
+	defer delete(data, s.a)
+	s.reads += 1
+	if s.reads == s.fail_read {return false}
+	if end > 0 && posix.pread(fd, raw_data(data), uint(end), 0) != end {return false}
+	digest := sha256(data)
+	hex: [64]u8
+	_ = hex_lower(hex[:], digest[:])
+	size: [32]u8
+	return pe_line(s, {path, fmt.bprintf(size[:], " %d ", end), string(hex[:])})
+}
+
+@(private = "file")
+pe_scan :: proc(s: ^Pe_Scan, path: string) -> bool {
+	cpath, err := strings.clone_to_cstring(path, s.a)
+	if err != nil {return false}
+	defer delete(cpath, s.a)
+	dir := posix.opendir(cpath)
+	if dir == nil {return pe_file(s, path, cpath)}
+	defer posix.closedir(dir)
+	if !pe_line(s, {path, " directory"}) {return false}
+	for {
+		posix.set_errno(.NONE)
+		entry := posix.readdir(dir)
+		if entry == nil {return posix.errno() == .NONE}
+		name := string(cstring(raw_data(entry.d_name[:])))
+		if name == "." || name == ".." {continue}
+		child, joined := strings.concatenate({path, "/", name}, s.a)
+		if joined != nil {return false}
+		scanned := pe_scan(s, child)
+		delete(child, s.a)
+		if !scanned {return false}
+	}
+}
+
+// The snapshot is allocated by a, which also holds the walk's own storage.
+@(private)
+pe_tree :: proc(root: string, a := context.temp_allocator, fail_read := 0) -> (tree: string, ok: bool) {
+	s := Pe_Scan{a = a, lines = make([dynamic]string, a), fail_read = fail_read}
+	defer {
+		for line in s.lines {delete(line, a)}
+		delete(s.lines)
+	}
+	if !pe_scan(&s, root) {return "", false}
+	slice.sort(s.lines[:])
+	joined, err := strings.join(s.lines[:], "\n", a)
+	if err != nil {return "", false}
+	return joined, true
+}
+
+// Failed means there was nothing to compare.
+@(private)
+Pe_Compare :: enum u8 {Failed, Same, Differs}
+
+@(private = "file")
+pe_compare :: proc(want, root: string, a: mem.Allocator, fail_read := 0) -> Pe_Compare {
+	now, ok := pe_tree(root, a, fail_read)
+	if !ok {return .Failed}
+	defer delete(now, a)
+	return .Same if now == want else .Differs
+}
+
+@(private)
+pe_expect_tree :: proc(t: ^testing.T, want, root: string, loc := #caller_location) {
+	testing.expect_value(t, pe_compare(want, root, context.temp_allocator), Pe_Compare.Same, loc = loc)
+}
+
+// The tree with one path prefix replaced by another.
+@(private)
+pe_rebased :: proc(tree, from, to: string, a := context.temp_allocator) -> (out: string, ok: bool) {
+	if len(from) == 0 || len(to) == 0 {return "", false}
+	size := len(tree) + strings.count(tree, from) * (len(to) - len(from))
+	bytes, err := make([]u8, size, a)
+	if err != nil {return "", false}
+	at, rest := 0, tree
+	for {
+		found := strings.index(rest, from)
+		if found < 0 {break}
+		at += copy(bytes[at:], rest[:found])
+		at += copy(bytes[at:], to)
+		rest = rest[found + len(from):]
+	}
+	copy(bytes[at:], rest)
+	return string(bytes), true
+}
+
+@(test)
+a_tree_snapshot_is_complete_or_absent :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-tree-XXXXXX")
+	defer posix.rmdir(cstring(&tmpl[0]))
+	held := pe_names()
+	defer pe_names_release(&held)
+	names, named := pe_tree_names(&held, root)
+	if !testing.expect(t, named) {return}
+	sub_path, outer, inner := names.sub, names.outer, names.inner
+	defer {
+		posix.unlink(inner)
+		posix.unlink(outer)
+		posix.rmdir(sub_path)
+	}
+	pe_expect_all_or_nothing(t, proc(n: ^Pe_Names) -> (Pe_Tree_Names, bool) {return pe_tree_names(n, "/r")})
+	pe_expect_all_or_nothing(t, proc(n: ^Pe_Names) -> (Pe_Bound_Names, bool) {return pe_bound_names(n, "/r")})
+	// An empty tree is a valid one.
+	empty, bare := pe_tree(root)
+	if !testing.expect(t, bare) {return}
+	pe_expect_tree(t, empty, root)
+
+	if !testing.expect(t, posix.mkdir(sub_path, transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	for name in ([2]cstring{outer, inner}) {
+		fd := posix.open(name, {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
+		if !testing.expect(t, fd >= 0) {return}
+		word := "bytes"
+		testing.expect(t, posix.write(fd, raw_data(word), len(word)) == len(word))
+		posix.close(fd)
+	}
+	want, whole := pe_tree(root)
+	if !testing.expect(t, whole) {return}
+	pe_expect_tree(t, want, root)
+
+	// Each allocation of the walk refused in turn: no comparison and no leak.
+	for at in 1 ..= 1000 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		got := pe_compare(want, root, mem.Allocator{procedure = fail_alloc_rh, data = &fa})
+		testing.expectf(t, fa.live == 0, "allocation %d: %d live", at, fa.live)
+		if fa.count < at {
+			testing.expect_value(t, got, Pe_Compare.Same)
+			break
+		}
+		testing.expectf(t, got == .Failed, "allocation %d: %v", at, got)
+		testing.expectf(t, at < 1000, "the walk never completed")
+	}
+	// The second file read fails in the middle of the walk.
+	testing.expect_value(t, pe_compare(want, root, context.temp_allocator, 2), Pe_Compare.Failed)
+	testing.expect_value(t, pe_compare(want, "/nonexistent-noko-tree", context.temp_allocator), Pe_Compare.Failed)
+
+	fd := posix.open(inner, {.WRONLY})
+	if !testing.expect(t, fd >= 0) {return}
+	changed := "B"
+	testing.expect(t, posix.write(fd, raw_data(changed), 1) == 1)
+	posix.close(fd)
+	testing.expect_value(t, pe_compare(want, root, context.temp_allocator), Pe_Compare.Differs)
+
+	moved, rebased := pe_rebased("/a/x 1\n/a/y 2", "/a", "/bb")
+	testing.expect(t, rebased && moved == "/bb/x 1\n/bb/y 2")
+	// A refused rebase compares nothing.
+	for at in 1 ..= 2 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		got := pe_compare_rebased("/bb/x 1", "/a/x 1", "/a", "/bb", mem.Allocator{procedure = fail_alloc_rh, data = &fa})
+		testing.expectf(t, fa.live == 0, "allocation %d: %d live", at, fa.live)
+		testing.expect_value(t, got, Pe_Compare.Failed if fa.count >= at else Pe_Compare.Same)
+		testing.expect(t, fa.count == 1, "the rebase allocation was not reached")
+	}
 }
 
 // A nonterminal receipt in the shared layout around binding. It is written by
@@ -286,8 +550,12 @@ prompt_other_readers_refuse_without_effects :: proc(t: ^testing.T) {
 	if !ok {return}
 	prompt_host_close(h)
 
+	held := pe_names()
+	defer pe_names_release(&held)
+	names, named := pe_bound_names(&held, root)
+	if !testing.expect(t, named) {return}
 	binding: [BINDING_BYTES]u8
-	bfd := posix.open(fmt.ctprintf("%s/h-0000000000000007/binding", root), {})
+	bfd := posix.open(names.binding, {})
 	if !testing.expect(t, bfd >= 0) {return}
 	testing.expect(t, posix.pread(bfd, &binding[0], BINDING_BYTES, 0) == BINDING_BYTES)
 	posix.close(bfd)
@@ -302,8 +570,7 @@ prompt_other_readers_refuse_without_effects :: proc(t: ^testing.T) {
 	planted := pe_receipt(binding, 1)
 	_, loose := decode_receipt(planted[:])
 	testing.expect(t, !loose, "the shared receipt reader accepted version 5")
-	name := fmt.ctprintf("%s/h-0000000000000007/receipt", root)
-	fd := posix.open(name, {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
+	fd := posix.open(names.receipt, {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
 	if !testing.expect(t, fd >= 0) {return}
 	testing.expect(t, posix.pwrite(fd, &planted[0], len(planted), 0) == len(planted))
 	posix.close(fd)
@@ -315,7 +582,8 @@ prompt_other_readers_refuse_without_effects :: proc(t: ^testing.T) {
 	_, hooked := derived_binding_check(binding[:], nil, {}, {})
 	testing.expect(t, !hooked, "the derived hook accepted version 5")
 
-	before := pe_tree(root)
+	before, snapped := pe_tree(root)
+	if !testing.expect(t, snapped) {return}
 	_, read := session_read(root, 7)
 	testing.expect_value(t, read, st.Reason.Bad_Result)
 	_, events := session_events(root, 7, 0, 10)
@@ -338,7 +606,7 @@ prompt_other_readers_refuse_without_effects :: proc(t: ^testing.T) {
 	testing.expect(t, code != 0 && !result.published, "rerun")
 	testing.expect_value(t, result.select.reason, Select_Reason.Store)
 	testing.expect_value(t, result.select.store, st.Reason.Bad_Result)
-	testing.expect_value(t, pe_tree(root), before)
+	pe_expect_tree(t, before, root)
 }
 
 @(private = "file")
@@ -417,12 +685,13 @@ prompt_busy_cancel_marks_nothing_on_invalid_history :: proc(t: ^testing.T) {
 	testing.expect(t, posix.pwrite(fd, &flip[0], 1, 144 + 40) == 1)
 	posix.close(fd)
 
-	before := pe_tree(root)
+	before, snapped := pe_tree(root)
+	if !testing.expect(t, snapped) {return}
 	cancel := pe_run(t, .Cancel, "cancel", root)
 	defer free(cancel)
 	testing.expect_value(t, cancel.kind, Report_Kind.Error)
-	testing.expect(t, !marker_present(h.host_fd, h.device), "marker placed on invalid history")
-	testing.expect_value(t, pe_tree(root), before)
+	testing.expect(t, pe_lookup(posix.FD(h.host_fd), "cancel") == .Absent, "marker placed on invalid history")
+	pe_expect_tree(t, before, root)
 }
 
 // The positive control of the test above. A live owner keeps the lock, so a
@@ -436,7 +705,7 @@ prompt_busy_cancel_marks_a_verified_history :: proc(t: ^testing.T) {
 	busy := pe_run(t, .Cancel, "cancel", root)
 	defer free(busy)
 	testing.expect_value(t, busy.kind, Report_Kind.Pending_Cancel)
-	testing.expect(t, marker_present(h.host_fd, h.device), "no marker on a valid history")
+	testing.expect(t, pe_lookup(posix.FD(h.host_fd), "cancel") == .Present, "no marker on a valid history")
 	prompt_host_close(h)
 
 	cancel := pe_run(t, .Cancel, "cancel", root)

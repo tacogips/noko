@@ -62,6 +62,10 @@ Step_Kind :: enum u8 {
 	Wait,
 	Data,
 	Container,
+	Records,
+	Plugin,
+	Workflow,
+	Git,
 }
 
 Step_Part :: enum u8 {

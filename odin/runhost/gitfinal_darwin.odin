@@ -54,6 +54,7 @@ Gf_Args :: struct {
 	digest:   [32]u8,
 	repo:     string,
 	req:      gf.Request, // w is filled after the repository is pinned
+	child_seams: Gf_Seams, // tests only; the zero value is the real calls
 }
 
 @(private)
@@ -371,13 +372,10 @@ gf_publish :: proc(s: ^Session, f: ^Gf_Final) -> (reason: gf.Reason, sent: bool)
 	if !gf_argv_base(&argv, f.args.repo) || !gf_argv_push(&argv, "update-ref") || !gf_argv_push(&argv, "--no-deref") || !gf_argv_push(&argv, "--stdin") {
 		return .Unknown, false
 	}
-	child := new(Gf_Child, s.a)
-	if child == nil {return .Unknown, false}
-	defer {
-		if child.live {_ = gf_kill_wait(child)}
-		mem.zero_explicit(child, size_of(Gf_Child))
-		free(child, s.a)
-	}
+	child, cerr := new(Gf_Child, s.a)
+	if cerr != nil {return .Unknown, false}
+	defer gf_child_free(&child, s.a)
+	child.seams = f.args.child_seams
 	if !gf_spawn(child, &argv, true) {return .Unknown, false}
 	if !gf_send(child, "start\n") || !gf_expect(child, "start: ok\n") {return .Unknown, false}
 	// Consume the acknowledgement and keep only later bytes.
@@ -401,22 +399,27 @@ gf_publish :: proc(s: ^Session, f: ^Gf_Final) -> (reason: gf.Reason, sent: bool)
 		_ = gf_child_finish(child)
 		return denied, false
 	}
+	reason, sent = gf_commit(child)
+	if reason == .None {gf_cut("cas")}
+	return reason, sent
+}
+
+// Sends the commit line once. From here the ref may have moved, so every
+// failure is Unknown with sent set.
+@(private)
+gf_commit :: proc(child: ^Gf_Child) -> (reason: gf.Reason, sent: bool) {
 	if !gf_send(child, "commit\n") {return .Unknown, true}
-	sent = true
-	if !gf_expect(child, "commit: ok\n") {return .Unknown, sent}
-	if !gf_child_finish(child) {return .Unknown, sent}
-	gf_cut("cas")
-	return .None, sent
+	if !gf_expect(child, "commit: ok\n") {return .Unknown, true}
+	if !gf_child_finish(child) {return .Unknown, true}
+	return .None, true
 }
 
 @(private)
 gf_git_lineage :: proc(a: ^Gf_Args) -> gf.Reason {
-	child := new(Gf_Child)
-	if child == nil {return .Unknown}
-	defer {
-		mem.zero_explicit(child, size_of(Gf_Child))
-		free(child)
-	}
+	child, cerr := new(Gf_Child)
+	if cerr != nil {return .Unknown}
+	defer gf_child_free(&child, context.allocator)
+	child.seams = a.child_seams
 	p_ok, c_ok := false, false
 	oids := [2]gf.Oid{a.req.p, a.req.c}
 	for i in 0 ..< 2 {

@@ -1,0 +1,173 @@
+#+build darwin
+#+test
+package cli
+
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import fr "../../flowrun"
+
+// `validate --help` over a full nonblocking pipe, through the production write
+// loop. Every wait here is bounded, so a write that never gives up is a failed
+// test and not a hung one.
+
+@(private = "file")
+Peer :: struct {
+	fd:      posix.FD, // the write end
+	idle_ms: u64,
+	err:     [256]u8,
+	err_n:   int,
+}
+
+@(private = "file")
+peer_write :: proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool {
+	p := (^Peer)(ctx)
+	if stream == .Err {
+		p.err_n += copy(p.err[p.err_n:], data)
+		return true
+	}
+	return fr.darwin_write_fd(i32(p.fd), data, p.idle_ms)
+}
+
+// Fills the pipe until it refuses a byte and returns how many it took.
+@(private = "file")
+fill :: proc(fd: posix.FD) -> (filled: int, ok: bool) {
+	if posix.fcntl(fd, .SETFL, posix.O_Flags{.NONBLOCK}) < 0 {return}
+	chunk: [4096]u8
+	for size := len(chunk); size > 0; {
+		n := posix.write(fd, raw_data(chunk[:]), uint(size))
+		if n > 0 {
+			filled += int(n)
+			continue
+		}
+		if posix.errno() == .EINTR {continue}
+		if posix.errno() != .EAGAIN {return}
+		size /= 2
+	}
+	return filled, true
+}
+
+// Closes the read end when the writer is still busy after five seconds, which
+// ends a write that waits for ever. It owns the read end.
+@(private = "file")
+Watchdog :: struct {
+	fd:    posix.FD,
+	done:  ^i32, // lifetime: the test's local, joined before it ends
+	drain: bool, // read what arrives after a pause, as a resumed reader
+	out:   ^[dynamic]u8, // lifetime: the test's, read after the join
+}
+
+@(private = "file")
+watch :: proc(w: Watchdog) {
+	defer posix.close(w.fd)
+	start := time.tick_now()
+	if w.drain {
+		time.sleep(100 * time.Millisecond)
+		chunk: [4096]u8
+		for time.tick_since(start) < 5 * time.Second {
+			fds := [1]posix.pollfd{{fd = w.fd, events = {.IN}}}
+			if posix.poll(raw_data(fds[:]), 1, 100) <= 0 {continue}
+			n := posix.read(w.fd, raw_data(chunk[:]), len(chunk))
+			if n == 0 {return} // the writer closed its end
+			if n > 0 {
+				if _, err := append(w.out, ..chunk[:n]); err != nil {return}
+			}
+		}
+		return
+	}
+	for sync.atomic_load(w.done) == 0 && time.tick_since(start) < 5 * time.Second {
+		time.sleep(10 * time.Millisecond)
+	}
+}
+
+@(private = "file")
+Outcome :: struct {
+	code:    int,
+	elapsed: time.Duration,
+	line:    bool, // the write_failed line went to standard error
+}
+
+@(private = "file")
+help :: proc(peer: ^Peer) -> Outcome {
+	host := Host{ctx = peer, write = peer_write}
+	start := time.tick_now()
+	code := execute_validate_windows(host, {"--help"}, context.allocator)
+	return {code, time.tick_since(start), strings.contains(string(peer.err[:peer.err_n]), "write_failed")}
+}
+
+@(test)
+help_over_a_full_pipe_with_an_idle_reader_fails :: proc(t: ^testing.T) {
+	ignore_sigpipe()
+	fds: [2]posix.FD
+	if !testing.expect_value(t, posix.pipe(&fds), posix.result.OK) {return}
+	defer posix.close(fds[1])
+	if _, ok := fill(fds[1]); !testing.expect(t, ok) {
+		posix.close(fds[0])
+		return
+	}
+	done: i32
+	// lifetime: done is the local above; thread.destroy joins before the test returns.
+	reader := thread.create_and_start_with_poly_data(Watchdog{fd = fds[0], done = &done}, watch)
+	if !testing.expect(t, reader != nil) {
+		posix.close(fds[0])
+		return
+	}
+	peer := Peer{fd = fds[1], idle_ms = 200}
+	got := help(&peer)
+	sync.atomic_store(&done, 1)
+	thread.destroy(reader)
+	testing.expect_value(t, got.code, 1)
+	testing.expect(t, got.line)
+	testing.expectf(t, got.elapsed < 4 * time.Second, "gave up only after %v", got.elapsed)
+}
+
+@(test)
+help_over_a_closed_pipe_fails :: proc(t: ^testing.T) {
+	ignore_sigpipe()
+	fds: [2]posix.FD
+	if !testing.expect_value(t, posix.pipe(&fds), posix.result.OK) {return}
+	defer posix.close(fds[1])
+	_, ok := fill(fds[1])
+	posix.close(fds[0])
+	if !testing.expect(t, ok) {return}
+	peer := Peer{fd = fds[1], idle_ms = 2000}
+	got := help(&peer)
+	testing.expect_value(t, got.code, 1)
+	testing.expect(t, got.line)
+	testing.expectf(t, got.elapsed < time.Second, "a closed reader was waited for: %v", got.elapsed)
+}
+
+@(test)
+help_over_a_resumed_pipe_is_written_once :: proc(t: ^testing.T) {
+	ignore_sigpipe()
+	fds: [2]posix.FD
+	if !testing.expect_value(t, posix.pipe(&fds), posix.result.OK) {return}
+	filled, ok := fill(fds[1])
+	out, err := make([dynamic]u8, 0, filled + len(VALIDATE_HELP_TEXT))
+	defer delete(out)
+	if !testing.expect(t, ok && err == nil) {
+		posix.close(fds[0])
+		posix.close(fds[1])
+		return
+	}
+	done: i32
+	// lifetime: done and out are locals above; thread.destroy joins before they are read or released.
+	reader := thread.create_and_start_with_poly_data(Watchdog{fd = fds[0], done = &done, drain = true, out = &out}, watch)
+	if !testing.expect(t, reader != nil) {
+		posix.close(fds[0])
+		posix.close(fds[1])
+		return
+	}
+	peer := Peer{fd = fds[1], idle_ms = 3000}
+	got := help(&peer)
+	posix.close(fds[1]) // the reader ends at the end of the stream
+	thread.destroy(reader)
+	testing.expect_value(t, got.code, 0)
+	testing.expect_value(t, peer.err_n, 0)
+	if testing.expect_value(t, len(out), filled + len(VALIDATE_HELP_TEXT)) {
+		testing.expect_value(t, string(out[filled:]), VALIDATE_HELP_TEXT)
+	}
+}

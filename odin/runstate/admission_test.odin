@@ -2,7 +2,7 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 test_replacement_preserves_live_wave :: proc(t: ^testing.T) {
@@ -11,20 +11,20 @@ test_replacement_preserves_live_wave :: proc(t: ^testing.T) {
 	"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"copy"},{"id":"end","nodeId":"copy"}],
 	"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each",
 	"joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
-	p, code := fr.plan_compile(transmute([]u8)string(plan_text), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(plan_text), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	h := Header{identity = {run_id = 8, definition = {0 = 2}, policy = {0 = 3}}, limit = 4, deadline_ms = 50}
 	testing.expect(t, header_valid(h))
-	s, ok := fr.sched_init(p, h.identity.run_id, h.limit)
+	s, ok := fc.sched_init(p, h.identity.run_id, h.limit)
 	testing.expect(t, ok)
-	start, issued := fr.sched_issue(&s)
+	start, issued := fc.sched_issue(&s)
 	testing.expect(t, issued)
-	route := fr.plan_route(p, start.step, transmute([]u8)string("go"))
-	testing.expect(t, fr.sched_settle_success(&s, start, route))
-	first, left := fr.sched_issue(&s)
-	second, right := fr.sched_issue(&s)
+	route := fc.plan_route(p, start.step, transmute([]u8)string("go"))
+	testing.expect(t, fc.sched_settle_success(&s, start, route))
+	first, left := fc.sched_issue(&s)
+	second, right := fc.sched_issue(&s)
 	testing.expect(t, left && right && first.item == 0 && second.item == 1)
 	entries := [2]Active{
 		{key = {h.identity, second, 3}, reservation_revision = 6},
@@ -91,10 +91,10 @@ test_priority_dispatched_deadlines :: proc(t: ^testing.T) {
 @(test)
 test_create_rejects_invalid_headers :: proc(t: ^testing.T) {
 	json :: `{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
-	plan, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)string(json), context.allocator)
 	testing.expect(t, code == .None && plan != nil)
 	if plan == nil {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	valid := Header{identity = {run_id = 1, definition = {0 = 1}, policy = {0 = 1}}, limit = 1, deadline_ms = 1}
 	testing.expect(t, header_valid(valid))
 	testing.expect(t, !create(nil, plan, valid))
@@ -108,10 +108,10 @@ test_create_rejects_invalid_headers :: proc(t: ^testing.T) {
 		case 1: h.identity.definition = {}
 		case 2: h.identity.policy = {}
 		case 3: h.limit = 0
-		case 4: h.limit = fr.MAX_BUDGET + 1
+		case 4: h.limit = fc.MAX_BUDGET + 1
 		case 5: h.deadline_ms = 0
-		case 6: h.deadline_ms = fr.MAX_DEADLINE_MS + 1
-		case 7: h.stall_ms = fr.MAX_DEADLINE_MS + 1
+		case 6: h.deadline_ms = fc.MAX_DEADLINE_MS + 1
+		case 7: h.stall_ms = fc.MAX_DEADLINE_MS + 1
 		}
 		out^ = {}
 		testing.expectf(t, !header_valid(h) && !create(out, plan, h) && head_revision(out) == 0, "invalid header %d", variant)

@@ -6,7 +6,7 @@ package runstate
 // rebuild. Pure and offline. Launch counts here are Dispatch decisions only.
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 WAIT_PLAN :: `{"format":"noko-local-v1","id":"wait","entryStepId":"start",
 "nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"ag","kind":"agent"},{"id":"cp","kind":"pass"}],
@@ -16,7 +16,7 @@ WAIT_PLAN :: `{"format":"noko-local-v1","id":"wait","entryStepId":"start",
 "question":{"item":1,"prompt":"Publish result?","response":"boolean"}}}}]}`
 
 @(private)
-wstep :: proc(cur, scratch: ^^Workspace, j: ^Journal, p: ^fr.Plan, h: Header, cmd: Command) -> Decision {
+wstep :: proc(cur, scratch: ^^Workspace, j: ^Journal, p: ^fc.Plan, h: Header, cmd: Command) -> Decision {
 	d := prepare(cur^, p, h.identity, cur^.revision, {now_ms = 5}, cmd, scratch^)
 	if d.status == .Prepared {
 		j.records[j.n] = d.record
@@ -29,10 +29,10 @@ wstep :: proc(cur, scratch: ^^Workspace, j: ^Journal, p: ^fr.Plan, h: Header, cm
 
 @(test)
 test_question_park_answer_dispatch_and_replay :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile_durable(transmute([]u8)string(WAIT_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile_durable(transmute([]u8)string(WAIT_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	h := Header{identity = {run_id = 21, definition = {0 = 7}, policy = {0 = 3}}, limit = 8, deadline_ms = 1000}
 	cur, scratch := new(Workspace), new(Workspace)
 	defer free(cur)
@@ -144,10 +144,10 @@ test_question_park_answer_dispatch_and_replay :: proc(t: ^testing.T) {
 
 @(test)
 test_question_cancel_clears_pending_and_blocks_answer :: proc(t: ^testing.T) {
-	p, code := fr.plan_compile_durable(transmute([]u8)string(WAIT_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile_durable(transmute([]u8)string(WAIT_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	h := Header{identity = {run_id = 22, definition = {0 = 7}, policy = {0 = 3}}, limit = 8, deadline_ms = 1000}
 	cur, scratch := new(Workspace), new(Workspace)
 	defer free(cur)
@@ -186,10 +186,10 @@ test_unquestioned_plan_never_parks :: proc(t: ^testing.T) {
 "steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"ag"},{"id":"end","nodeId":"cp"}],
 "transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end",
 "fanoutDecl":{"items":["left","right"],"concurrency":1}}}]}`
-	p, code := fr.plan_compile_durable(transmute([]u8)string(plain), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile_durable(transmute([]u8)string(plain), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	h := Header{identity = {run_id = 23, definition = {0 = 7}, policy = {0 = 3}}, limit = 8, deadline_ms = 1000}
 	cur, scratch := new(Workspace), new(Workspace)
 	defer free(cur)

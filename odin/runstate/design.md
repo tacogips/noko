@@ -35,12 +35,12 @@ delivery. Store corruption, missing history and loss of ownership fail closed.
 
 ## Boundary and value contract
 
-One package in odin/runstate with private helpers. Use base/core and ../flowrun.
-This retains flowrun's transitive Darwin and adapter imports but calls only plan and
-scheduler operations. No CLI, process, provider, storage, clock or allocator calls
-in transitions. Neither flowrun nor runstate imports runstore or runhost. Runhost
-composes them. No edits to flowrun. Use its public scheduler as in run.odin,
-never its self-driving run loop. The kernel owns no second queue, graph walker,
+One package in odin/runstate with private helpers. Use base/core and ../flowcore,
+the pure plan and scheduler split out of flowrun. Nothing below this package
+reaches a process, HTTP, agent or adapter package. No CLI, process, provider,
+storage, clock or allocator calls in transitions. Neither flowcore nor runstate
+imports runstore or runhost. Runhost composes them. Use the public scheduler as
+flowrun's run.odin does, never its self-driving run loop. The kernel owns no second queue, graph walker,
 batch cursor or budget.
 
 The following names specify roles and field semantics. Use fixed-width unsigned
@@ -210,7 +210,7 @@ and capture wave size before settlement. Only a sched.joins increment publishes
 the complete array as current input, once. The scheduler issues the ordinary
 join ticket separately. Its budget may fail even after all children succeeded.
 
-Match flowrun's private join_array byte for byte. In input order quote each
+Match flowcore.join_array byte for byte. In input order quote each
 UTF-8 string, escape quote and backslash with backslash, encode control bytes
 as lowercase six-byte Unicode escapes, leave slash and other bytes unchanged,
 separate with commas inside brackets with no spaces. Check capacity before

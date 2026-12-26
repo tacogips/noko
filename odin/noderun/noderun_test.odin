@@ -300,7 +300,8 @@ sleep_and_data_operations_become_a_two_step_plan :: proc(t: ^testing.T) {
 	}
 	kind, ok := builtin_of("sleep")
 	testing.expect(t, ok && kind == .Sleep)
-	for id in ([?]string{"noko/array-gather", "data", "command", "agent", "noko/json-route"}) {
+	for id in ([?]string{"noko/array-gather", "data", "command", "agent", "noko/json-route",
+	    "git", "noko/git-commit", "noko/git-push"}) {
 		_, known := builtin_of(id)
 		testing.expectf(t, !known, "accepted: %s", id)
 	}

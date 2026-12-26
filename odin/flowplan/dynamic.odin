@@ -5,6 +5,7 @@ package flowplan
 // `items`. Its closed schema, lowering, writer rule, admission and accessor.
 
 import "core:strings"
+import ss "../statestep"
 
 MAX_ITEMS_POINTER :: 1024
 MAX_POINTER_SEGMENTS :: 64
@@ -71,9 +72,12 @@ dynamic_edge :: proc(s: ^Schema, edge: ^Graph_Edge, decl: u32) {
 	}
 }
 
-// A worker that can write (a command, or an agent above read-only) must not be
-// declared read-only, and two of them need an explicit shared workspace. Static
-// waves are not touched. Checked after inheritance with the effective level.
+// A worker that can write (a command, a call, a plugin, or an agent above
+// read-only) must not be declared read-only, and two of them need an explicit
+// shared workspace. A records step that writes is refused under a read-only
+// declaration, but two may run at once: its host locks per collection. A
+// container mounts no host directory and a git step is never a worker.
+// Static waves are not touched. Checked after inheritance with the effective level.
 @(private)
 check_dynamic :: proc(b: ^Backing) -> Diagnostic {
 	g := &b.graph
@@ -81,7 +85,14 @@ check_dynamic :: proc(b: ^Backing) -> Diagnostic {
 		if !e.dynamic_items {continue}
 		node := g.steps[e.destination].node
 		kind := g.nodes[node].kind
-		writes := kind == .Command || kind == .Agent && b.access[node].level > .Read_Only
+		writes := kind == .Command || kind == .Workflow || kind == .Plugin ||
+			kind == .Agent && b.access[node].level > .Read_Only
+		if kind == .Records && e.ownership == .Read_Only {
+			r := b.records[node]
+			if ss.effect_of(ss.Op(r.op), r.load) != .Read {
+				return {code = .Invalid_Policy, phase = .Graph, at = b.steps[e.source].at}
+			}
+		}
 		if writes && (e.ownership == .Read_Only || e.concurrency > 1 && e.ownership == .Unstated) {
 			return {code = .Invalid_Policy, phase = .Graph, at = b.steps[e.source].at}
 		}

@@ -20,7 +20,9 @@ TABLE = {
         "versioned_runs_refuse_other_run_modes",
         "http_typed_entry_refuses_a_data_step",
         "the_join_source_is_the_latest_success_of_the_fanout_step",
+        "a_dynamic_gather_slot_is_reused_across_a_compose",
         "step_failures_hold_no_input",
+        "a_step_fixture_is_whole_or_absent",
     ],
 }
 

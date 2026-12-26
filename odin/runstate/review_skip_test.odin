@@ -5,7 +5,7 @@ package runstate
 // priority, refused commands and replay equality through the public decisions.
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 
 @(private = "file")
@@ -21,7 +21,7 @@ SKIP_PLAN :: `{"format":"noko-local-v1","id":"rv","entryStepId":"start",
 
 @(private = "file")
 Skip_Rig :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	cur, scratch: ^Review_Workspace,
 	header: Review_Header,
 	clock: u64,
@@ -36,8 +36,8 @@ sk_digest :: proc(n: u8) -> (d: [32]u8) {
 
 @(private = "file")
 sk_new :: proc(t: ^testing.T, limit: u32 = 16) -> (r: Skip_Rig, ok: bool) {
-	plan, code := fr.plan_compile(transmute([]u8)string(SKIP_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	plan, code := fc.plan_compile(transmute([]u8)string(SKIP_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if code != .None || plan == nil {return {}, false}
 	r.plan = plan
 	r.cur, r.scratch = new(Review_Workspace), new(Review_Workspace)
@@ -55,7 +55,7 @@ sk_new :: proc(t: ^testing.T, limit: u32 = 16) -> (r: Skip_Rig, ok: bool) {
 sk_free :: proc(r: ^Skip_Rig) {
 	free(r.cur)
 	free(r.scratch)
-	fr.plan_release(&r.plan)
+	fc.plan_release(&r.plan)
 	delete(r.records)
 }
 
@@ -73,7 +73,7 @@ sk_step :: proc(r: ^Skip_Rig, c: Review_Command, cancel := false, at: u64 = 0) -
 
 // One whole role with the evidence that the role needs.
 @(private = "file")
-sk_play :: proc(t: ^testing.T, r: ^Skip_Rig, verdict: fr.Review_Verdict, tree: u8, set: u8 = 0) -> bool {
+sk_play :: proc(t: ^testing.T, r: ^Skip_Rig, verdict: fc.Review_Verdict, tree: u8, set: u8 = 0) -> bool {
 	d := sk_step(r, {event = {op = .Reserve}})
 	if !testing.expect(t, d.status == .Prepared && d.record.has_issued) {return false}
 	key := d.record.issued

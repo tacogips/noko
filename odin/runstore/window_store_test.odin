@@ -4,7 +4,7 @@ package runstore
 import "core:sys/posix"
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Store level tests of a window image. The two callbacks stand in for the
 // runstate window fold. They only keep the revision chain, because the store
@@ -25,7 +25,7 @@ window_probe_validate :: proc(ctx: rawptr, current: ^rs.Workspace, record: rs.Re
 }
 
 @(private)
-window_probe_fold :: proc(ctx: rawptr, a, b: ^rs.Workspace, plan: ^fr.Plan, header: rs.Header, expected: rs.Identity, revision: u64, read: rs.Read_Record, read_ctx: rawptr) -> (^rs.Workspace, bool) {
+window_probe_fold :: proc(ctx: rawptr, a, b: ^rs.Workspace, plan: ^fc.Plan, header: rs.Header, expected: rs.Identity, revision: u64, read: rs.Read_Record, read_ctx: rawptr) -> (^rs.Workspace, bool) {
  probe := cast(^Window_Probe)ctx
  a^ = {}
  a.header, a.revision = header, 1
@@ -69,9 +69,9 @@ window_image_publishes_selects_and_reopens :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 32, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity, mode = .Window}
  normal := Binding{plan = plan, identity = h.identity}
@@ -153,7 +153,7 @@ window_image_publishes_selects_and_reopens :: proc(t: ^testing.T) {
 // Reads the replay entry of the grant-free export for a window image and
 // reports the reason only.
 @(private)
-committed_replay_status :: proc(root: posix.FD, h: rs.Header, plan: ^fr.Plan, summary: Summary, a, b: ^rs.Workspace, window: Window_Replay, window_ctx: rawptr) -> (^rs.Workspace, Reason) {
+committed_replay_status :: proc(root: posix.FD, h: rs.Header, plan: ^fc.Plan, summary: Summary, a, b: ^rs.Workspace, window: Window_Replay, window_ctx: rawptr) -> (^rs.Workspace, Reason) {
  head, _, status := committed_replay(i32(root), h, plan, summary.revision, summary.digest, nil, nil, a, b, nil, nil, window, window_ctx)
  return head, status.reason
 }
@@ -168,9 +168,9 @@ window_image_crash_cuts_resolve_and_reopen :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 32, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity, mode = .Window}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -222,9 +222,9 @@ window_binding_must_match_the_selected_version :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 32, deadline_ms = 100}
  normal := Binding{plan = plan, identity = h.identity}
  window := Binding{plan = plan, identity = h.identity, mode = .Window}
