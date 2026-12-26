@@ -262,7 +262,9 @@ def sent_before_display(states):
     confirmation and counts it and its send once, never more sends than
     confirmations. A ticket stays outstanding only while its send is Sent, so
     none is open on either side of this step: with one, safe was at its limit
-    or past it before."""
+    or past it before. Only posted issues a ticket and only outcome answers one,
+    so this step keeps nextTicket and answered, and with none open every ticket
+    below nextTicket is answered. Each took a send of its own."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     record, event = last["c"], last["ev"]
     run = number(record["run"])
@@ -273,6 +275,7 @@ def sent_before_display(states):
         return False
     armed = before["c"]
     live = members(last["live"])
+    issued, answered = number(before["nextTicket"]), members(before["answered"])
     prior_sends, prior_confirms = number(before["sends"]), number(before["confirms"])
     return (run in live and live <= {1, 2} and live == members(before["live"])
             and number(record["ticket"]) == 0 and number(event["run"]) == 0
@@ -280,6 +283,10 @@ def sent_before_display(states):
             and armed["phase"] == "Armed" and number(armed["run"]) == run and number(armed["ticket"]) == 0
             and number(before["shown"]) == 0 and before["bad"] is False
             and members(before["outstanding"]) == set() and members(last["outstanding"]) == set()
+            and number(last["nextTicket"]) == issued and members(last["answered"]) == answered
+            # Distinct integers, so their count and range say which they are.
+            and 1 <= issued <= prior_sends + 1 and len(answered) == issued - 1
+            and all(1 <= ticket < issued for ticket in answered)
             and 0 <= prior_sends <= prior_confirms and number(last["sends"]) == prior_sends + 1
             and number(last["confirms"]) == prior_confirms + 1)
 
@@ -388,12 +395,6 @@ def status(driver, directory):
                 "detach": "Ok"}, "the status item")
 
 
-def content(root):
-    """path -> (type, mode, bytes or link target) below root, without owner.lock."""
-    return {name: (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), data)
-            for name, (st, data) in harness.snapshot(root, skip=("owner.lock",)).items()}
-
-
 def listing(box, noko):
     out = box.run(noko, "session", "list", "--output", "json", "--limit", "64").stdout
     return strict_value(out, list)
@@ -446,7 +447,8 @@ def runs(driver, noko, directory):
                 time.sleep(0.05)
             run.ready = True
             finished = box.home / APP / "runs" / "1"
-            before = content(finished)
+            # The one exception: the lock file at the root of the run folder.
+            before = harness.content(finished, skip=("owner.lock",))
             require(len(before) > 0, "run 1 has no files")
             # The screen cancels the held run, which ends the noko that holds it.
             got = box.driver(driver, "runs")
@@ -458,7 +460,7 @@ def runs(driver, noko, directory):
     require(any(harness.same(got[2], {"code": code}) for code in (0, 1)), f"cancel code: {got[2]}")  # Requested or Settled
     equal(got[3:], [ended, {"run": 2, "workflow": "ask", "state": "cancelled"}], "after the cancel")
     equal(listing(box, noko), [row(2, "ask", "cancelled"), row(1, "daily", "completed")], "noko session list")
-    equal(content(finished), before, "the files of the finished run")
+    equal(harness.content(finished, skip=("owner.lock",)), before, "the files of the finished run")
 
 
 # What the driver's records mode prints: quoted text in a synthetic row, then

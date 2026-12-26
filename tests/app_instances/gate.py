@@ -72,6 +72,11 @@ def reposts_answered_key(states):
     (ask.qnt safe: posts <= moves + refusals). The state before it (quiet_before) had that key and no
     request open already.
 
+    A request is refused when the list moved past its stamp, and answer then
+    shows the newer list, so every refusal is its own advance of seen.stamp from
+    1: there are at most seen.stamp - 1. Each advance counted a move, as did the
+    first selection.
+
     The reader loads only the identity it was asked for, and only a success
     changes that. With a single success it has asked for the selection alone, so
     it has published no detail or that one, and the screen, which does not show
@@ -86,7 +91,7 @@ def reposts_answered_key(states):
     read = number(last["read"])
     loaded = read in (0, 1, 2) and (posts - refusals != 1 or (read in (0, selected) and shown == 0))
     answered = (want == selected and last["flight"] == {"#set": []} and 0 <= refusals < posts
-                and 0 <= moves and posts <= moves + refusals
+                and refusals <= stamp - 1 and refusals + 1 <= moves and posts <= moves + refusals
                 and number(last["nextTicket"]) == posts + 1)
     return (quiet_before(before, last) and answered and loaded and selected in (1, 2)
             and stamp in (1, 2, 3) and stamp <= listed <= 3 and key == stamp * 10 + selected
@@ -252,7 +257,10 @@ def holds_marker(value):
 
 def require_updated(status, raw):
     """The one reply to the update: nightly of the user scope at revision 2 with
-    the one variable it now names. The body never goes into a message: it may
+    the one variable it now names, and the fields the update left alone: its
+    workflow, the workflow scope user that the CLI's create gave it
+    (odin/instances/service_darwin.odin, no selector) and its display name.
+    errors is absent or an empty list. The body never goes into a message: it may
     hold the value that must not be shown."""
     require(status == 200, f"update: status {status}")
     require(MARKER.encode() not in raw, "update: the reply shows the value of the variable")
@@ -263,14 +271,15 @@ def require_updated(status, raw):
     # Outside the handler: its error keeps the whole reply.
     require(reply is not None, "update: the reply is not one strict JSON object")
     require(not holds_marker(reply), "update: the reply shows the value of the variable")
-    require(not reply.get("errors"), "update: the reply has errors")
+    require(harness.same(reply.get("errors", []), []), "update: the reply has errors")
     row = reply.get("data")
     row = row.get("updateWorkflowInstance") if type(row) is dict else None
     require(type(row) is dict, "update: no data.updateWorkflowInstance")
     config = row.get("configuration")
-    got = [row.get("identity"), row.get("scope"), row.get("workflowId"), row.get("revision"),
+    got = [row.get("identity"), row.get("scope"), row.get("workflowId"), row.get("workflowScope"),
+           row.get("displayName"), row.get("revision"),
            config.get("environmentVariables") if type(config) is dict else None]
-    require(harness.same(got, ["nightly", "user", "daily", "2", ["GATE_NAME"]]),
+    require(harness.same(got, ["nightly", "user", "daily", "user", "Nightly", "2", ["GATE_NAME"]]),
             "update: the reply is not the updated instance")
 
 

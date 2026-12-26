@@ -254,8 +254,7 @@ class Snapshots(unittest.TestCase):
         (self.root / "owner.lock").write_bytes(b"")
 
     def view(self):
-        return {name: (st.st_mode, data) for name, (st, data) in
-                harness.snapshot(self.root, skip=("owner.lock",)).items()}
+        return harness.content(self.root, skip=("owner.lock",))
 
     def test_unchanged_and_changed(self):
         before = self.view()
@@ -263,6 +262,22 @@ class Snapshots(unittest.TestCase):
         self.assertEqual(self.view(), before)
         (self.root / "nested" / "file").write_bytes(b"twx")
         self.assertNotEqual(self.view(), before)
+
+    def test_only_the_named_lock_is_left_out(self):
+        namesake = self.root / "nested" / "owner.lock"
+        namesake.write_bytes(b"")
+        whole, without = harness.content(self.root), self.view()
+        self.assertEqual((harness.content(self.root), self.view()), (whole, without))
+        self.assertEqual(sorted(set(whole) - set(without)), ["owner.lock"])
+        # The lock at the root: every file of a run is seen, the shell's one is not.
+        (self.root / "owner.lock").write_bytes(b"held")
+        self.assertNotEqual(harness.content(self.root), whole)
+        self.assertEqual(self.view(), without)
+        # A file of that name deeper in the tree counts for both.
+        (self.root / "owner.lock").write_bytes(b"")
+        namesake.write_bytes(b"held")
+        self.assertNotEqual(harness.content(self.root), whole)
+        self.assertNotEqual(self.view(), without)
 
     def test_link_targets_differ(self):
         before = self.view()

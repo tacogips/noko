@@ -415,9 +415,9 @@ def forced_exit(package, directory, binary, run=subprocess.run):
 
 def snapshot(root, skip=()):
     """relative path -> (lstat result, bytes of a file or target of a link, else
-    None) below the directory root, without the names in skip. A listing or read
-    that fails raises, so no partial tree is ever compared. Links are not
-    followed."""
+    None) below the directory root, without the entries whose relative path is in
+    skip: a namesake deeper in the tree is kept. A listing or read that fails
+    raises, so no partial tree is ever compared. Links are not followed."""
     root = Path(root)
     require(stat.S_ISDIR(root.lstat().st_mode), f"{root} is not a directory")
     out = {}
@@ -429,15 +429,22 @@ def snapshot(root, skip=()):
                 st = path.lstat()
                 if stat.S_ISDIR(st.st_mode):
                     folders.append(path)
-                if entry.name in skip:
+                relative = str(path.relative_to(root))
+                if relative in skip:
                     continue
                 data = None
                 if stat.S_ISREG(st.st_mode):
                     data = path.read_bytes()
                 elif stat.S_ISLNK(st.st_mode):
                     data = os.readlink(path)
-                out[str(path.relative_to(root))] = (st, data)
+                out[relative] = (st, data)
     return out
+
+
+def content(root, skip=()):
+    """snapshot as values that two moments can be compared by: relative path ->
+    (type and mode, bytes or link target)."""
+    return {name: (st.st_mode, data) for name, (st, data) in snapshot(root, skip).items()}
 
 
 def close_to(got, want, what):
@@ -493,8 +500,11 @@ def require_sessions(lines, configs):
 
 
 def home_cases(base):
-    """(what, HOME) for every HOME a driver refuses, over fixtures below base;
-    also the scratch folder and the folder a link escapes to."""
+    """(what, HOME, why) for every HOME a driver refuses, over fixtures below
+    base; also the scratch folder and the folder a link escapes to. why is what
+    tests/app_shell/kit/home.odin check_home says of it: Not_Child for the
+    spelling, Missing for an absent folder, Not_Private for a link, a mode or a
+    file."""
     def folder(path, mode=0o700):
         path.mkdir(mode=mode)
         os.chmod(path, mode)
@@ -510,23 +520,25 @@ def home_cases(base):
     outside = folder(base / "outside")
     (scratch / "link").symlink_to(outside)
     (scratch / "file").write_bytes(b"")
-    cases = [("a sibling with the same prefix", f"{base}/scratch-sibling/home"),
-             ("parent parts", f"{scratch}/home/../../outside"),
-             ("the parent", f"{scratch}/.."),
-             ("empty", ""),
-             ("the scratch folder", str(scratch)),
-             ("a trailing slash", f"{scratch}/"),
-             ("missing", f"{scratch}/none"),
-             ("an escaping link", f"{scratch}/link"),
-             ("open to others", f"{scratch}/open"),
-             ("a file", f"{scratch}/file"),
-             ("not a direct child", f"{scratch}/home/deeper")]
+    cases = [("a sibling with the same prefix", f"{base}/scratch-sibling/home", "Not_Child"),
+             ("parent parts", f"{scratch}/home/../../outside", "Not_Child"),
+             ("the parent", f"{scratch}/..", "Not_Child"),
+             ("empty", "", "Not_Child"),
+             ("the scratch folder", str(scratch), "Not_Child"),
+             ("a trailing slash", f"{scratch}/", "Not_Child"),
+             ("missing", f"{scratch}/none", "Missing"),
+             ("an escaping link", f"{scratch}/link", "Not_Private"),
+             ("open to others", f"{scratch}/open", "Not_Private"),
+             ("a file", f"{scratch}/file", "Not_Private"),
+             ("not a direct child", f"{scratch}/home/deeper", "Not_Child")]
     return cases, scratch, outside
 
 
 def require_contained(driver, mode, directory, run=subprocess.run):
     """The driver refuses every HOME that is no private child of its scratch
-    folder, before it does anything, and runs its controls in one that is."""
+    folder, before it does anything, and runs its controls in one that is. After
+    each refusal the whole fixture tree, which holds every such HOME, is as it
+    was: no entry, type, mode, link or byte differs."""
     base = Path(directory) / "contain"
     cases, scratch, outside = home_cases(base)
 
@@ -534,11 +546,15 @@ def require_contained(driver, mode, directory, run=subprocess.run):
         return run([str(driver), mode, str(scratch)], env={"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": str(base)},
                    cwd=base, stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
 
-    for what, home in cases:
+    def tree():
+        return base.lstat().st_mode, content(base)
+
+    before = tree()
+    for what, home, why in cases:
         r = start(mode, home)
-        require(r.returncode == 1 and r.stdout == b"" and r.stderr.startswith(b"driver: HOME refused: "),
+        require(r.returncode == 1 and r.stdout == b"" and r.stderr == f"driver: HOME refused: {why}\n".encode(),
                 f"HOME {what}: exit {r.returncode} {(r.stdout + r.stderr)[-2000:]!r}")
-    equal(list(outside.iterdir()), [], "the folder outside the scratch folder")
+        require(tree() == before, f"HOME {what}: the refused driver changed the fixtures")
     r = start("session", f"{scratch}/home")
     require(r.returncode == 0, f"a private HOME: exit {r.returncode} {(r.stdout + r.stderr)[-2000:]!r}")
     return read_objects(r.stdout)

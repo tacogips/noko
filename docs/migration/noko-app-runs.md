@@ -1012,8 +1012,10 @@ host file of the Timeline native store tests are made by
   * run 2: steps `a`, `q`, both Done; output of `a` not stored, of `q` the line
     `answer`;
   * run 3: `a` Done, `q` Running, open; events reserve, dispatch, complete, reserve,
-    dispatch, then only progress;
-  * the files of runs 1 and 2 are byte for byte the same afterwards. While the driver
+    dispatch, then only progress. In every run progress comes only while a dispatch
+    is open, any number of times;
+  * the files of runs 1 and 2, their `owner.lock` among them, are byte for byte the
+    same afterwards, with the same types and modes. While the driver
     reads run 3, `noko session list` still says running and the process goes on.
 
   Stop the held run with SIGINT at the end; `tests/app_shell/held.py` ends it after a

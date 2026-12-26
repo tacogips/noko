@@ -909,7 +909,7 @@ clicks at the place of Cancel run: 0 calls, prompt closed); `problems`;
   posts the cancel and prints the code and the final `cancelled`. Then
   `noko session list`, a separate program, must say `cancelled` for 2 and
   `completed` for 1. The files of run 1 are byte for byte the same before and
-  after, apart from `owner.lock`.
+  after, apart from the `owner.lock` at the root of its folder.
 * `entry`: `noko-app --help` exits 0 and `noko-app x` exits 2, both without
   creating anything below a private HOME. `noko-app` is never started without
   arguments in a check.

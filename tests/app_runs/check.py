@@ -123,6 +123,18 @@ def appended(before, last):
             and shell.number(last["nextTicket"]) == issued + 1)
 
 
+def older_was_due(before, older):
+    """follow.qnt isDue, of the post of the open ticket `older`. Only deliver
+    changes known and sent, and `older` is not delivered, so `before` has what
+    that post saw: it asked for a key not known to be sent. Before ticket 2 the
+    one delivery was that of ticket 1, whose key is never 0: a success left known
+    true with that key sent, a failure known false with nothing sent."""
+    known, sent = before["known"], shell.number(before["sent"])
+    if known is True and shell.number(before["asked"]) == sent:
+        return False
+    return older != 2 or known is (sent != 0)
+
+
 def second_request(states):
     """follow.qnt: a post while a request is open, queued or already answered."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
@@ -137,6 +149,7 @@ def second_request(states):
     # so no post had key 0.
     return (appended(before, last) and shell.number(before["ticket"]) == older
             and followed(before, older, shell.sequence(before["answers"]))
+            and older_was_due(before, older)
             and queued[-1] == older + 1 and (older > 1 or (nothing_delivered(last) and 0 not in queued_keys(last)))
             # The source was open: the other broken rule is the one that posts before.
             and last["ready"] is True and last["opened"] is True and posted(last, queued[-1]))
@@ -223,8 +236,19 @@ def pixels(driver, directory):
           "40 and 4095 events cost the same")
 
 
-def without_progress(events):
-    return [e for e in events if e != "progress||"]
+def require_events(events, want, what):
+    """The events are want, in this order, with any number of progress records
+    while a dispatch is open and none elsewhere: runstate takes Progress only for
+    a dispatched step (odin/runstate/transition.odin) and these workflows run one
+    step at a time."""
+    dispatched, rest = False, []
+    for event in events:
+        if event == "progress||":
+            require(dispatched, f"{what}: progress outside a dispatch: {events!r}")
+            continue
+        dispatched = event == "dispatch||"
+        rest.append(event)
+    equal(rest, want, what)
 
 
 def damaged(driver, directory, finished):
@@ -347,7 +371,7 @@ def runs(driver, noko, directory):
                 time.sleep(0.05)
             run.ready = True
             folders = [box.home / shell.APP / "runs" / n for n in ("1", "2")]
-            before = [shell.content(f) for f in folders]
+            before = [harness.content(f) for f in folders]
             require(all(before), "a finished run has no files")
             got = box.driver(driver, "runs")
             equal(shell.listing(box, noko)[0], shell.row(3, "ask", "running"), "the held run while it is read")
@@ -356,7 +380,7 @@ def runs(driver, noko, directory):
             held.wait(REAP_LIMIT)
 
     shell.require_cancelled_run(held.returncode, shell.listing(box, noko)[0], 3)
-    equal([shell.content(f) for f in folders], before, "the files of the finished runs")
+    equal([harness.content(f) for f in folders], before, "the files of the finished runs")
     equal(len(got), 8, f"driver lines {got}")
     equal(got[0], {"first": 0}, "the first snapshot")
     require_asked(got[1:])
@@ -367,18 +391,18 @@ def runs(driver, noko, directory):
 
     one, one_a = got[1:3]
     equal((one["names"], one["phases"], one["open"]), (["a"], ["Done"], False), "run 1")
-    equal(without_progress(one["events"]), [step, ask, last], "events of run 1")
+    require_events(one["events"], [step, ask, last], "events of run 1")
     equal((one_a["output"], one_a["lines"]), ("Not_Stored", []), "output of a in run 1")
 
     two, two_a, two_q = got[3:6]
     equal((two["names"], two["phases"], two["open"]), (["a", "q"], ["Done", "Done"], False), "run 2")
-    equal(without_progress(two["events"]), [step, ask, done, step, ask, last], "events of run 2")
+    require_events(two["events"], [step, ask, done, step, ask, last], "events of run 2")
     equal((two_a["output"], two_a["lines"]), ("Not_Stored", []), "output of a in run 2")
     equal((two_q["output"], two_q["lines"]), ("Shown", ["answer"]), "output of q in run 2")
 
     three, three_q = got[6:8]
     equal((three["names"], three["phases"], three["open"]), (["a", "q"], ["Done", "Running"], True), "run 3")
-    equal(without_progress(three["events"]), [step, ask, done, step, ask], "events of run 3")
+    require_events(three["events"], [step, ask, done, step, ask], "events of run 3")
     equal((three_q["output"], three_q["lines"]), ("Pending", []), "output of q in run 3")
 
     damaged(driver, directory, box.home)

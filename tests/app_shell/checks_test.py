@@ -90,9 +90,9 @@ def confirmed(kind="confirm", run=0, ticket=0, live=True):
 
 def armed(run=1, live=(1, 2), sends=0):
     """confirm.qnt: the state before an undrawn send of this run, after `sends`
-    confirmations that each sent."""
+    confirmations that each sent and were refused, so no ticket was issued."""
     return {"c": sent(run, "Armed"), "shown": big(0), "bad": False, "live": members(*live), "sends": big(sends),
-            "confirms": big(sends), "outstanding": members()}
+            "confirms": big(sends), "outstanding": members(), "answered": members(), "nextTicket": big(1)}
 
 
 def quiet(state):
@@ -140,7 +140,8 @@ DEFECTS = {
     "confirm": (
         shell.sent_before_display,
         {"bad": True, "sent": True, "ev": confirmed(), "shown": big(0), "c": sent(), "live": members(1, 2),
-         "sends": big(1), "confirms": big(1), "outstanding": members()},
+         "sends": big(1), "confirms": big(1), "outstanding": members(), "answered": members(),
+         "nextTicket": big(1)},
         [{"outstanding": members(1)}, {"outstanding": members(1, 2)}, {"sends": big(0)}, {"sends": big(2)}, {"sends": True},
          {"bad": False}, {"sent": False}, {"ev": confirmed("arm")}, {"ev": confirmed(live=False)},
          {"ev": confirmed(run=1)}, {"ev": confirmed(ticket=1)}, {"live": members(2)},
@@ -313,6 +314,39 @@ class Verdict(unittest.TestCase):
         before = {**armed(sends=1), "answered": members(1), "nextTicket": big(2)}
         shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, state, before=before), model, shows)
 
+    def test_the_ticket_history_is_kept(self):
+        shows, good, _ = DEFECTS["confirm"]
+
+        def pair(sends, issued, answered, changed={}):
+            """The accepted step after `sends` sends and tickets below `issued`."""
+            history = {"nextTicket": big(issued), "answered": members(*answered)}
+            return ({**good, **history, "sends": big(sends + 1), "confirms": big(sends + 1), **changed},
+                    {**armed(sends=sends), **history})
+
+        for what, (state, before), accepted in (
+                ("the first send", pair(0, 1, ()), True),
+                ("after a refused send", pair(1, 1, ()), True),
+                ("after two answered tickets", pair(2, 3, (2, 1)), True),
+                ("after one ticket and one refusal", pair(2, 2, (1,)), True),
+                ("a ticket issued by the confirmation", pair(0, 1, (), {"nextTicket": big(2)}), False),
+                ("a ticket answered by it", pair(0, 1, (), {"answered": members(1)}), False),
+                ("an answer lost by it", pair(1, 2, (1,), {"answered": members()}), False),
+                ("a ticket without an answer", pair(2, 3, (1,)), False),
+                ("an answer that was never issued", pair(2, 3, (1, 3)), False),
+                ("an answer for ticket zero", pair(1, 2, (0,)), False),
+                ("a ticket before any send", pair(0, 2, (1,)), False),
+                ("more tickets than sends", pair(1, 3, (1, 2)), False),
+                ("no ticket number at all", pair(0, 0, ()), False),
+                ("a huge ticket number", pair(1, 1 << 62, (1,)), False)):
+            model = self.model()
+            with self.subTest(what):
+                path = self.trace(model, state, before=before)
+                if accepted:
+                    shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "seeded defect"):
+                        shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+
     def test_each_step_of_a_confirmation(self):
         shows, good, _ = DEFECTS["confirm"]
         # A send after a drawn one, with the set in another order, for both runs.
@@ -424,6 +458,33 @@ class Verdict(unittest.TestCase):
                 path = self.trace(model, state, before=quiet(state))
                 shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
 
+    def test_each_refusal_advanced_the_screen(self):
+        shows, good, _ = DEFECTS["ask"]
+
+        def at(stamp, refusals, moves):
+            """The mutant's repeat of a request that succeeded after `refusals`."""
+            key = stamp * 10 + 1
+            return {**good, "seen": screen(stamp, 0), "list": big(stamp), "ev": need(key), "a": pending(key),
+                    "refusals": big(refusals), "posts": big(refusals + 1), "nextTicket": big(refusals + 2),
+                    "moves": big(moves)}
+
+        for what, stamp, refusals, moves, accepted in (
+                ("a retry at the next stamp", 2, 1, 2, True),
+                ("one stale answer past two lists", 3, 1, 2, True),
+                ("two stale answers, one for each list", 3, 2, 3, True),
+                ("a refusal with the first list on screen", 1, 1, 2, False),
+                ("two refusals for one advance", 2, 2, 3, False),
+                ("a refusal that moved nothing", 2, 1, 1, False)):
+            model = self.model()
+            with self.subTest(what):
+                state = at(stamp, refusals, moves)
+                path = self.trace(model, state, before=quiet(state))
+                if accepted:
+                    shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "seeded defect"):
+                        shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+
     def test_the_list_is_not_older_than_the_screen(self):
         shows, good, _ = DEFECTS["ask"]
         other = {**good, **OTHER_DETAIL}
@@ -491,6 +552,36 @@ class Verdict(unittest.TestCase):
             with self.subTest(what), self.assertRaises(AssertionError):
                 path = self.trace(model, state, before=before_post(state, 0))
                 shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+
+    def test_the_open_request_was_due(self):
+        shows, good, _ = DEFECTS["second request"]
+
+        def state(older_key, key, sent_key, known, ok=None):
+            """Ticket 2 open, queued or with its answer pending, and ticket 3."""
+            open_ = ({"queue": [request(2, older_key), request(3, key)], "answers": []} if ok is None else
+                     {"queue": [request(3, key)], "answers": [{"ticket": big(2), "ok": ok}]})
+            return {**good, **open_, **screened(3, key), "sent": big(sent_key), "known": known,
+                    "target": big(older_key if ok else sent_key)}
+
+        for what, shown, accepted in (
+                ("queued for the key known to be sent", state(1, 2, 1, True), False),
+                ("its success pending for that key", state(1, 2, 1, True, ok=True), False),
+                ("its failure pending for that key", state(1, 2, 1, True, ok=False), False),
+                ("a success of ticket 1 that sent nothing", state(2, 1, 0, True), False),
+                ("a failure of ticket 1 that sent a key", state(2, 1, 1, False), False),
+                ("the same key again after a failure", state(1, 1, 0, False), True),
+                ("a pause after a failure", state(0, 2, 0, False), True),
+                ("a pause after sending key 1", state(2, 0, 1, True), True),
+                ("a new request that repeats the known sent key", state(2, 1, 1, True), False)):
+            model = self.model()
+            with self.subTest(what):
+                # An answer pending is that of the older key; before_post is told it.
+                path = self.trace(model, shown, before=before_post(shown, 1))
+                if accepted:
+                    shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+                else:
+                    with self.assertRaisesRegex(AssertionError, "seeded defect"):
+                        shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
 
     def test_every_other_end_is_refused(self):
         shows, good, _ = DEFECTS["post before open"]
@@ -832,19 +923,52 @@ class Asked(unittest.TestCase):
                         runs.require_asked(lines)
 
 
+# What kit/home.odin check_home says of a HOME, by what follows the scratch
+# folder; Not_Child for every other one.
+REASONS = {"/none": b"Missing", "/link": b"Not_Private", "/open": b"Not_Private", "/file": b"Not_Private"}
+
+
+class Progress(unittest.TestCase):
+    STEP, ASK, DONE, LAST = "reserve||", "dispatch||", "complete|success|", "complete|success|succeeded"
+    MORE = "progress||"
+
+    def test_progress_only_while_dispatched(self):
+        step, ask, done_, last, more = self.STEP, self.ASK, self.DONE, self.LAST, self.MORE
+        two = [step, ask, done_, step, ask, last]
+        held_run = two[:-1]
+        for what, events, want in (
+                ("none", two, two),
+                ("a burst before each completion", [step, ask, more, more, done_, step, ask, more, last], two),
+                ("a trailing burst while held", [*held_run, more, more, more], held_run)):
+            with self.subTest(what):
+                runs.require_events(events, want, what)
+        for what, at in (("before the first reserve", 0), ("before the dispatch", 1), ("between steps", 3),
+                         ("after a reserve", 4), ("after the end", 6)):
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, "outside a dispatch"):
+                runs.require_events([*two[:at], more, *two[at:]], two, what)
+        with self.assertRaises(AssertionError):
+            runs.require_events([step, ask, more, last], two, "a step missing")
+
+
 class Homes(unittest.TestCase):
-    def check(self, accepted=()):
+    def check(self, accepted=(), writes=None, says=None):
         """require_contained against a driver that refuses every HOME but the
-        private child and those named in accepted."""
+        private child and those named in accepted. writes: (suffix, what the
+        driver does to that HOME before it refuses it). says: suffix -> the
+        stderr of that refusal."""
         base = Path(tempfile.mkdtemp()).resolve()
         homes = []
 
         def run(command, env=None, **_):
             mode, scratch, home = command[1], command[2], env["HOME"]
             homes.append((mode, home))
-            if home == f"{scratch}/home" or home.removeprefix(scratch) in accepted:
+            suffix = home.removeprefix(scratch)
+            if home == f"{scratch}/home" or suffix in accepted:
                 return done(0, b'{"ran":true}\n')
-            return done(1, b"", b"driver: HOME refused: Not_Child\n")
+            if writes is not None and suffix == writes[0]:
+                writes[1](Path(home))
+            refusal = b"driver: HOME refused: " + REASONS.get(suffix, b"Not_Child") + b"\n"
+            return done(1, b"", (says or {}).get(suffix, refusal))
 
         return harness.require_contained("driver", "runs", base, run), homes
 
@@ -858,6 +982,30 @@ class Homes(unittest.TestCase):
         for suffix in ("/link", "/open", "/home/deeper", "/none"):
             with self.subTest(suffix), self.assertRaises(AssertionError):
                 self.check(accepted=(suffix,))
+
+    def test_a_refusal_changes_no_fixture(self):
+        def repoint(home):
+            home.unlink()
+            home.symlink_to("home")
+
+        for what, writes in (
+                ("a sentinel below the sibling", ("-sibling/home", lambda home: (home / "sentinel").write_bytes(b"x"))),
+                ("another mode", ("/open", lambda home: home.chmod(0o700))),
+                ("the missing child made", ("/none", lambda home: home.mkdir(mode=0o700))),
+                ("other bytes", ("/file", lambda home: home.write_bytes(b"x"))),
+                ("another link target", ("/link", repoint))):
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, "changed the fixtures"):
+                self.check(writes=writes)
+
+    def test_each_refusal_is_the_whole_one(self):
+        for what, suffix, said in (
+                ("a cut reason", "/open", b"driver: HOME refused: Not_Priv"),
+                ("no LF", "/open", b"driver: HOME refused: Not_Private"),
+                ("memory for privacy", "/open", b"driver: HOME refused: Memory\n"),
+                ("another reason", "/none", b"driver: HOME refused: Not_Child\n"),
+                ("more after it", "/file", b"driver: HOME refused: Not_Private\nmore\n")):
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, "HOME "):
+                self.check(says={suffix: said})
 
     def test_the_link_leaves_the_scratch_folder(self):
         _, scratch, outside = harness.home_cases(Path(tempfile.mkdtemp()).resolve() / "cases")
@@ -942,6 +1090,16 @@ class Held(unittest.TestCase):
         self.assertEqual(child.sent, [])
         # The finished launch before this one is never looked at.
         self.assertEqual(self.probed, [200])
+
+    def test_one_held_agent_is_one_new_launch(self):
+        records = launch(100) + launch(200) + launch(300)
+        for passed, ready in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(passed=passed, ready=ready):
+                self.probed = []
+                [problem] = self.settle(Child(), passed, ready=ready, records=records)
+                self.assertEqual(problem, "2 complete launch records for one held agent")
+                # Both are observed, gone or not; the earlier one never.
+                self.assertEqual(self.probed, [200, 300])
 
     def test_a_failure_before_readiness_interrupts_first(self):
         child = Child("on SIGINT")
@@ -1593,7 +1751,7 @@ def reply_wire(case, body, status=b"200 OK"):
     return Piped(case), Faked
 
 
-UPDATED = {"identity": "nightly", "workflowId": "daily", "scope": "user", "workflowScope": "auto",
+UPDATED = {"identity": "nightly", "workflowId": "daily", "scope": "user", "workflowScope": "user",
            "revision": "2", "displayName": "Nightly", "configuration": {"environmentVariables": ["GATE_NAME"]}}
 
 
@@ -1614,6 +1772,29 @@ class Updates(unittest.TestCase):
 
     def test_the_updated_instance(self):
         self.update(self.body(UPDATED))
+        self.update(b'{"errors":[],' + self.body(UPDATED)[1:])
+
+    def test_the_fields_the_update_left_alone(self):
+        def without(name, renamed=None):
+            row = dict(UPDATED)
+            value = row.pop(name)
+            if renamed:
+                row[renamed] = value
+            return self.body(row)
+
+        for what, body in (
+                ("the auto workflow scope", self.body({**UPDATED, "workflowScope": "auto"})),
+                ("the project workflow scope", self.body({**UPDATED, "workflowScope": "project"})),
+                ("no workflow scope", without("workflowScope")),
+                ("a renamed workflow scope", without("workflowScope", "workflow_scope")),
+                ("another display name", self.body({**UPDATED, "displayName": "Team"})),
+                ("no display name", without("displayName")),
+                ("a renamed display name", without("displayName", "name"))):
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, "not the updated instance"):
+                self.update(body)
+        for errors in (b"false", b"{}", b"null", b"0", b'""'):
+            with self.subTest(errors=errors), self.assertRaisesRegex(AssertionError, "has errors"):
+                self.update(b'{"errors":' + errors + b"," + self.body(UPDATED)[1:])
 
     def test_every_other_reply(self):
         errors = b'{"errors":[{"message":"x"}],"errors":[],' + self.body(UPDATED)[1:]

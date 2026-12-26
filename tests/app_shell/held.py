@@ -195,11 +195,14 @@ def reap(held, passed, limit=REAP_LIMIT):
 def settle_launch(ledger, held, before, passed, ready, probe=alive, clock=time.monotonic, sleep=time.sleep):
     """Ends one held run and returns what could not be shown to have ended.
     before: the ledger lines of earlier, finished launches, which are left
-    alone."""
+    alone. The held run has one agent: after readiness or a passed body exactly
+    one new record, and never more than one. Every new number is observed."""
     problems = reap(held, passed)
     pids, complete, faults = new_launches(ledger, before)
     problems += faults
-    if (passed or ready) and not complete:
+    if complete > 1:
+        problems.append(f"{complete} complete launch records for one held agent")
+    elif (passed or ready) and not complete:
         problems.append("no complete launch record of the held agent")
     left = gone_within(GONE_LIMIT, pids, probe, clock, sleep)
     if left:
