@@ -698,10 +698,18 @@ def task_row(store):
 
 
 def check_session(store, session, status, outputs):
+    return check_session_rows(*session_rows(store, session), status, outputs)
+
+
+def session_rows(store, session):
     header = json.loads(store.sql("SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?", (session,))[0][0])
     rows = store.sql("SELECT e.ordinal,e.payload_sha256,p.payload FROM workflow_runtime_executions e JOIN "
                      "workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 "
                      "WHERE e.session_id=? ORDER BY e.ordinal", (session,))
+    return header, rows
+
+
+def check_session_rows(header, rows, status, outputs):
     texts = [bytes(row[2]).decode() for row in rows]
     need([row[0] for row in rows] == list(range(len(rows))), "ordinals")
     need(all(hashlib.sha256(t.encode()).hexdigest() == row[1] for t, row in zip(texts, rows)), "payload digest")
@@ -716,6 +724,7 @@ def check_session(store, session, status, outputs):
 ECHO = compose("echo", {"greeting": "{{seed}}", "task": "{{taskId}}"})
 AGAIN = compose("again", {"greeting": "{{seed}}"})
 SEEDED = {"input": {"seed": 1}}
+ECHO_OUTPUT = {"greeting": 1, "task": "task-1"}
 
 
 def outputs_of(*sources):
@@ -732,6 +741,7 @@ def check_nested(binary):
     need(store.sql("SELECT parent_session_id,root_session_id FROM workflow_runtime_snapshots WHERE session_id=?", (child,))
          == [(root, root)], "child link")
     need(store.sql("SELECT invocation_key,role FROM workflow_nested_invocation_refs") == [(child, "caller")], "nested ref")
+    check_committed_run(store, "completed", "succeeded", got=got)
 
     home, store = run_store("exec-deep", binary, deep_caller())
     got = receipt(home, 0)
@@ -817,6 +827,13 @@ def check_loops(binary):
         need(got["taskState"] == state and task_row(store)[0] == state, f"loop {got}")
         header = check_session(store, got["sessionId"], "failed" if code else "completed", [{"v": "done"}] * count)
         need(header["failureKind"] == ("loopNotConverging" if code else None), f"loop header {header}")
+        if code:
+            _, rows = session_rows(store, got["sessionId"])
+            final_execution = json.loads(bytes(rows[-1][2]))
+            need((final_execution["status"], final_execution["failureKind"]) == ("failed", "loopNotConverging"),
+                 f"final execution {final_execution}")
+        check_committed_run(store, "failed" if code else "completed", state,
+                            "loopNotConverging" if code else None, got)
 
     # A guarded back edge in the step transitions is the same bounded loop.
     back = workflow("a", [compose("one", {"v": "one"}), compose("two", {"v": "two"})],
@@ -835,6 +852,7 @@ def check_loops(binary):
     header = check_session(store, root, "failed", outputs_of("first", "caller"))
     need(header["failureKind"] == "loopNotConverging", f"nested loop header {header}")
     check_session(store, root + ".call", "failed", [{"v": "x"}] * 2)
+    check_committed_run(store, "failed", "failed", "loopNotConverging", got)
 
 
 def decide_rerun(home, version):
@@ -955,17 +973,19 @@ def finished(child):
     return child.returncode, out.decode(), err.decode()
 
 
+def expire_run(home, store):
+    session = store.sql("SELECT session_id FROM work_leases")[0][0]
+    store.sql("UPDATE work_leases SET expires_at='2000-01-01T00:00:00Z'")
+    return session, home.run("reconcile", "--expired-leases")
+
+
 def orphaned_run(name, binary):
     """A killed owner whose expired lease reconciliation has fenced."""
     home, store, child = start_long_run(name, binary)
     child.kill()
     finished(child)
-    session = store.sql("SELECT session_id FROM work_leases")[0][0]
-    store.sql("UPDATE work_leases SET expires_at='2000-01-01T00:00:00Z'")
-    reconciled = subprocess.run([str(binary), "task", "reconcile", "--expired-leases"], stdin=subprocess.DEVNULL,
-                                capture_output=True, env=home.env, timeout=60)
-    need((reconciled.returncode, reconciled.stdout.decode()) == (0, compact([session]) + "\n"),
-         f"reconcile {reconciled}")
+    session, reconciled = expire_run(home, store)
+    need(reconciled == (0, compact([session]) + "\n", ""), f"reconcile {reconciled}")
     need(task_row(store) == ("running", 3, 2), "orphaned task")
     return home, store
 
@@ -1072,6 +1092,133 @@ def check_projection(binary):
     need(code == 0 and '"definition":{"a":2,"z":1}' in out, f"temporary {out}")
 
 
+def run_rows(store):
+    tables = ("work_leases", "workflow_session_claims", "workflow_runtime_snapshots", "workflow_runtime_executions",
+              "workflow_runtime_payloads", "workflow_nested_invocation_refs")
+    return store.dump() | {table: store.sql(f"SELECT * FROM {table} ORDER BY rowid") for table in tables}
+
+
+def run_attempt(store, state, phase, superseded):
+    rows = store.sql("SELECT attempt_id,session_id,generation,state,launch_phase,superseded_by_fence,payload_json "
+                     "FROM work_attempts")
+    need(len(rows) == 1, f"attempt count {rows}")
+    attempt, session, generation, actual_state, actual_phase, fence, payload = rows[0]
+    record = json.loads(payload)
+    expected = (1, state, phase, superseded)
+    need((generation, actual_state, actual_phase, fence) == expected, f"attempt {rows}")
+    need((record["generation"], record["state"], record["launch"]["phase"], record["supersededByFence"]) == expected
+         and (record["id"], record["taskId"], record["sessionId"]) == (attempt, "task-1", session),
+         f"attempt payload {record}")
+    return record
+
+
+def run_evidence(store, attempt, *kinds):
+    evidence = [json.loads(text) for text, in store.sql("SELECT payload_json FROM work_evidence")]
+    need(sorted(row["kind"] for row in evidence) == sorted(kinds)
+         and all(row["attemptId"] == attempt for row in evidence), f"evidence {evidence}")
+    return {row["kind"]: row for row in evidence}
+
+
+def check_committed_run(store, status, state, failure=None, got=None):
+    attempt = run_attempt(store, "reconciled", "settled", 2)
+    root = attempt["sessionId"]
+    if got is not None:
+        expected = dict(taskId="task-1", attemptId=attempt["id"], sessionId=root, status=status, taskState=state)
+        need(list(got.items()) == list(expected.items()), f"receipt {got}")
+    need(task_row(store) == (state, 3, 2), "settled task")
+    header, rows = session_rows(store, root)
+    need((header["status"], header["failureKind"]) == (status, failure), f"terminal header {header}")
+    costs = [{"stepExecutionId": json.loads(bytes(payload))["executionId"], "backend": "local", "diagnostics": []}
+             for _, _, payload in rows]
+    need(attempt["outcome"] == {"sessionStatus": status, "failureKind": failure, "gateResults": [], "costs": costs},
+         f"outcome {attempt['outcome']}")
+    evidence = run_evidence(store, attempt["id"], "placement", "workflow", "sessionOutcome")
+    need(evidence["sessionOutcome"]["sessionStatus"] == status, f"outcome evidence {evidence}")
+    need(store.sql("SELECT session_id,fence,state,credential_digest FROM work_leases") == [(root, 1, "released", None)],
+         "settled lease")
+    need(store.sql("SELECT session_id,phase FROM workflow_session_claims") == [(root, "released")], "settled claim")
+    return root
+
+
+def abort_settlement(store, state):
+    store.sql(f"CREATE TRIGGER reject BEFORE UPDATE ON work_tasks WHEN NEW.state='{state}' "
+              "BEGIN SELECT RAISE(ABORT,'no'); END")
+
+
+def check_settlement_rollback(home, store, outputs, *, child_status=None, child_outputs=(), rerun=False):
+    need(task_row(store) == ("running", 2, 1), "rollback task")
+    attempt = run_attempt(store, "running", "started", None)
+    root = attempt["sessionId"]
+    before = session_rows(store, root)
+    child = root + ".call"
+    child_before = session_rows(store, child) if child_status else None
+    refs = store.sql("SELECT invocation_key,root_session_id,role FROM workflow_nested_invocation_refs")
+    stored = run_rows(store)
+    evidence = run_evidence(store, attempt["id"], "placement", "workflow")
+    need(attempt["outcome"] is None and evidence["placement"]["placement"] == "local", f"admission {attempt}")
+    need(store.sql("SELECT session_id,fence,state,length(credential_digest) FROM work_leases")
+         == [(root, 1, "active", 64)], "rollback lease")
+    need(store.sql("SELECT session_id,phase FROM workflow_session_claims") == [(root, "active")], "rollback claim")
+    need(store.sql("SELECT json_extract(payload_json,'$.kind.kind') FROM work_decisions") == [("start",)],
+         "rollback decision")
+
+    store.sql("DROP TRIGGER reject")
+    session, reconciled = expire_run(home, store)
+    if reconciled[0] != 0:
+        reject = home.run("decide", "task-1", "--reject", "--expected-version", "2")
+        header = check_session_rows(*before, before[0]["status"], outputs)
+        need(False, f"rollback left verified root {header}, reconcile {reconciled}, reject {reject}")
+    need((session, reconciled) == (root, (0, compact([root]) + "\n", "")), f"reconcile {reconciled}")
+    header = check_session_rows(*before, "running", outputs)
+    need(header["failureKind"] is None, f"rollback header {header}")
+    for _, _, payload in before[1]:
+        execution = json.loads(bytes(payload))
+        need(execution["status"] == "completed" and execution["failureKind"] is None, f"rollback execution {execution}")
+    need(len(stored["workflow_runtime_payloads"]) == len({row[1] for row in before[1] + (child_before[1] if child_status else [])}),
+         "rollback left a payload outside the committed prefix")
+    need(task_row(store) == ("running", 3, 2), "fenced task")
+    fenced = check_session(store, root, "failed", outputs)
+    need(fenced["failureKind"] == {"unknown": "leaseLost"}, f"fenced header {fenced}")
+    after = run_rows(store)
+    for table in ("workflow_runtime_executions", "workflow_runtime_payloads", "workflow_nested_invocation_refs", "work_decisions"):
+        need(after[table] == stored[table], f"expiry changed {table}")
+    if child_status:
+        check_session_rows(*child_before, child_status, child_outputs)
+        need(session_rows(store, child) == child_before and refs == [(child, root, "caller")], "child or ref lost")
+        need(store.sql("SELECT parent_session_id,root_session_id FROM workflow_runtime_snapshots WHERE session_id=?", (child,))
+             == [(root, root)], "child identity")
+    fenced_attempt = run_attempt(store, "terminal", "fenced", 2)
+    need(fenced_attempt["outcome"]["failureKind"] == fenced["failureKind"], "fenced outcome")
+    owner_loss = run_evidence(store, attempt["id"], "placement", "workflow", "ownerLoss")["ownerLoss"]
+    need((owner_loss["previousFence"], owner_loss["fence"]) == (1, 2), f"owner loss {owner_loss}")
+    need(store.sql("SELECT session_id,state,credential_digest FROM work_leases") == [(root, "fenced", None)], "fenced lease")
+    need(store.sql("SELECT session_id,phase FROM workflow_session_claims") == [(root, "released")], "fenced claim")
+
+    ok(home, ("reconcile", "--expired-leases"), "[]\n")
+    refused(home, store, ("run", "task-1"), "task is not runnable")
+    refused(home, store, ("decide", "task-1", "--accept", "--expected-version", "3"), "task does not need a decision")
+    reject = ("decide", "task-1", "--reject", "--expected-version")
+    refused(home, store, (*reject, "2"), "task version conflict")
+    need(run_rows(store) == after, "repeat expiry or a refused recovery wrote")
+    if rerun:
+        check_recovered_rerun(home, store, 3)
+        need(task_row(store) == ("succeeded", 6, 4), "rerun settlement")
+        reran = run_rows(store)
+        refused(home, store, ("decide", "task-1", "--rerun", "--expected-version", "6"), "task does not need a decision")
+        need(run_rows(store) == reran, "repeat rerun wrote")
+        need(store.sql("SELECT count(*) FROM work_decisions WHERE json_extract(payload_json,'$.producer')='human'")
+             == [(1,)], "more than one recovery decision")
+    else:
+        ok(home, (*reject, "3"), '{"decision":"reject","taskId":"task-1"}\n')
+        need(task_row(store) == ("failed", 4, 2), "rejected task")
+        run_attempt(store, "reconciled", "fenced", 2)
+        need(store.sql("SELECT json_extract(payload_json,'$.kind.kind') FROM work_decisions ORDER BY rowid")
+             == [("start",), ("reject",)], "recovery decision")
+        decided = run_rows(store)
+        refused(home, store, (*reject, "4"), "task does not need a decision")
+        need(run_rows(store) == decided, "repeat recovery wrote")
+
+
 def check_execution(binary):
     for index, seed in enumerate(("first", {"nested": [1, 2]})):
         home, store = run_store(f"exec-ok-{index}", binary, [chain("alpha", ECHO)], plan={"input": {"seed": seed}})
@@ -1085,6 +1232,7 @@ def check_execution(binary):
         need(store.sql("SELECT state,credential_digest FROM work_leases") == [("released", None)], "lease")
         need(store.sql("SELECT phase FROM workflow_session_claims") == [("released",)], "claim")
         need(store.sql("SELECT count(*) FROM workflow_runtime_snapshots") == [(1,)], "one settled session")
+        check_committed_run(store, "completed", "succeeded", got=got)
         refused(home, store, ("run", "task-1"), "task is not runnable")
 
     # A live attempt or a pending cancellation blocks admission.
@@ -1116,6 +1264,7 @@ def check_execution(binary):
                             completion={"gates": [], "verification": [], "acceptance": [], "requiresHumanAccept": True})
     first = receipt(home, 0)
     need(first["taskState"] == "needsDecision", f"acceptance {first}")
+    check_committed_run(store, "completed", "needsDecision", got=first)
     refused(home, store, ("run", "task-1"), "task is not runnable")
     ok(home, ("decide", "task-1", "--rerun", "--expected-version", "3"), '{"decision":"rerun","taskId":"task-1"}\n')
     second = receipt(home, 0)
@@ -1131,6 +1280,50 @@ def check_execution(binary):
     fails(home, ("run", "task-1"), "report failed")
     need(task_row(store) == ("running", 2, 1), "partial settlement")
     need(store.sql("SELECT state FROM work_leases") == [("active",)], "settlement did not roll back")
+
+
+    check_settlement_rollback(home, store, [ECHO_OUTPUT])
+
+    home, store = run_store("exec-unsettled-loop", binary, [looping("a", "never")])
+    abort_settlement(store, "failed")
+    fails(home, ("run", "task-1"), "report failed")
+    need(task_row(store) == ("running", 2, 1), "partial failed settlement")
+    check_settlement_rollback(home, store, [{"v": "done"}] * 2, rerun=True)
+
+    inner = workflow("callee", [compose("work", {"v": "x"})], [step("work")],
+                     loops=[{"fromStepId": "work", "maxIterations": 2, "until": {"variable": "v", "equals": "never"}}])
+    home, store = run_store("exec-unsettled-child-failure", binary, [caller()[0], inner])
+    abort_settlement(store, "failed")
+    fails(home, ("run", "task-1"), "report failed")
+    check_settlement_rollback(home, store, outputs_of("first", "caller"), child_status="failed",
+                              child_outputs=[{"v": "x"}] * 2)
+
+    home, store = run_store("exec-unsettled-child-completion", binary, caller())
+    abort_settlement(store, "succeeded")
+    fails(home, ("run", "task-1"), "report failed")
+    check_settlement_rollback(home, store, outputs_of("first", "caller", "resumed"), child_status="completed",
+                              child_outputs=outputs_of("callee"))
+
+    home, store = run_store("exec-gated", binary, [chain("a", ECHO)], plan=SEEDED, completion={
+        "gates": [{"id": "g", "stepId": "echo", "required": True}],
+        "verification": [], "acceptance": [], "requiresHumanAccept": False,
+    })
+    got = receipt(home, 0)
+    root = check_committed_run(store, "completed", "needsDecision", got=got)
+    check_session(store, root, "completed", [ECHO_OUTPUT])
+    refused(home, store, ("decide", "task-1", "--accept", "--expected-version", "3"), "completion is not satisfied")
+
+    home, store = run_store("exec-output-lost", binary, [chain("a", ECHO)], plan=SEEDED)
+    with store.path.open("rb") as readonly:
+        done = subprocess.run([str(binary), "task", "run", "task-1"], stdin=subprocess.DEVNULL,
+                              stdout=readonly, stderr=subprocess.PIPE, env=home.env, timeout=60)
+    need((done.returncode, done.stderr) == (1, b""), f"lost output {done}")
+    root = check_committed_run(store, "completed", "succeeded")
+    check_session(store, root, "completed", [ECHO_OUTPUT])
+    committed = run_rows(store)
+    ok(home, ("reconcile", "--expired-leases"), "[]\n")
+    refused(home, store, ("run", "task-1"), "task is not runnable")
+    need(run_rows(store) == committed, "lost receipt led to repeat settlement")
 
     home, store = run_store("exec-projection", binary, [chain("a", ECHO)])
     stored = json.loads(store.sql("SELECT payload_json FROM work_tasks")[0][0])

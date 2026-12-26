@@ -149,13 +149,38 @@ task_run_main :: proc(database, id: string, task: tc.Json, arena: mem.Allocator)
 		if run.stop == .Lease_Lost || !ended {return task_run_abandoned(&run)}
 	}
 
+	final_record: ^trl.Run_Record
+	switch end {
+	case .Completed, .Not_Converging:
+		if !run.has_final_record || run.final_record.session != run.owner.session {return command_fail(REPORT_FAILED)}
+		if end == .Completed &&
+		   (run.final_record.status != .Completed || run.final_record.failure != "") {return command_fail(REPORT_FAILED)}
+		if end == .Not_Converging &&
+		   (run.final_record.status != .Failed || run.final_record.failure != tc.LOOP_NOT_CONVERGING) {return command_fail(REPORT_FAILED)}
+		final_record = &run.final_record
+	case .Suspended, .Broken:
+		if run.has_final_record {return command_fail(REPORT_FAILED)}
+	}
+
 	receipt: trl.Run_Receipt
 	since, delay = time.tick_now(), TASK_RUN_BUSY_BACKOFF
+	window := TASK_RUN_BUSY_WINDOW
+	if final_record != nil {
+		window = min(window, task_run_lease_window(&run) - time.tick_since(run.renewed))
+	}
 	for {
+		if final_record != nil && !task_run_check_signal(&run) {return task_run_abandoned(&run)}
 		unsettled: string
-		receipt, unsettled = trl.run_settle(database, run.owner, task_run_now(), arena)
-		if task_run_retry(unsettled, since, TASK_RUN_BUSY_WINDOW, &delay, false) {continue}
+		pre_record_stop: tc.Run_Refusal
+		receipt, unsettled, pre_record_stop = trl.run_settle(database, run.owner, task_run_now(), arena, final_record)
+		if task_run_retry(unsettled, since, window, &delay, final_record != nil) {
+			if final_record == nil || time.tick_since(since) < window {continue}
+		}
 		if unsettled == tc.run_refusal_message(.Cancellation_Pending) {return task_run_cancelled(&run)}
+		if final_record != nil && (pre_record_stop == .Lease_Lost || unsettled == trl.OWNER_BUSY) {
+			_ = task_run_held(&run, unsettled)
+			if run.stop == .Lease_Lost || run.stop == .Interrupted {return task_run_abandoned(&run)}
+		}
 		if unsettled != "" {return command_fail(REPORT_FAILED)}
 		break
 	}
