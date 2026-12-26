@@ -121,8 +121,8 @@ a_failed_mesh_setup_keeps_nothing :: proc(t: ^testing.T) {
 	defer _ = posix.rmdir(name)
 
 	f: Mesh_Fixture
-	before, listed := testfds.take(t)
-	if !listed {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed, "the open descriptors were not listed") {return}
 	defer testfds.destroy(&before)
 	// The two paths of the setup, then the owned root.
 	for fail_at in 1 ..= 2 {
@@ -149,7 +149,7 @@ a_failed_mesh_setup_keeps_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(tracker.allocation_map), 0)
 	testing.expect_value(t, len(tracker.bad_free_array), 0)
 	testing.expect_value(t, f.root, "")
-	testing.expect(t, testfds.same(t, before), "a failed setup kept a descriptor")
+	testing.expect(t, testfds.same(before), "a failed setup kept a descriptor")
 	// rmdir takes only an empty directory.
 	testing.expect_value(t, posix.rmdir(name), posix.result.OK)
 	testing.expect_value(t, posix.mkdir(name, {.IRUSR, .IWUSR, .IXUSR}), posix.result.OK)
@@ -162,7 +162,7 @@ a_failed_mesh_setup_keeps_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(tracker.allocation_map), 0)
 	testing.expect_value(t, len(tracker.bad_free_array), 0)
 	testing.expect_value(t, f.root, "")
-	testing.expect(t, testfds.same(t, before))
+	testing.expect(t, testfds.same(before))
 	testing.expect_value(t, posix.rmdir(name), posix.result.OK)
 }
 
@@ -185,6 +185,10 @@ Fake :: struct {
 	stop_on_start, stop_on_inspect: bool,
 	// A stop signal arrives inside this many topic checks from now, zero never.
 	stop_on_topic: int,
+	// The witness, when a test wires it: unproven names one drone it does not prove.
+	proves:        bool,
+	unproven:      string, // borrowed from the test
+	witnesses:     int,
 }
 
 @(private)
@@ -246,6 +250,13 @@ fake_inspect :: proc(ctx: rawptr, drone_id: string, out: ^Run_Result) -> Drone_V
 }
 
 @(private)
+fake_witness :: proc(ctx: rawptr, drone_id: string) -> bool {
+	f := cast(^Fake)ctx
+	f.witnesses += 1
+	return f.proves && drone_id != f.unproven
+}
+
+@(private)
 fake_server :: proc(f: ^Mesh_Fixture, fake: ^Fake, max_drones: int) -> Server {
 	return Server {
 		root = f.root, config = &f.config, has_runner = true, work_due = true,
@@ -256,18 +267,40 @@ fake_server :: proc(f: ^Mesh_Fixture, fake: ^Fake, max_drones: int) -> Server {
 	}
 }
 
-// The outbox payload of one key, or "" when there is none. Temporary.
+// The first column of the row that sql, with key as ?1, gives. present is false
+// only when the query ran to its end without a row, so a failed open, step or
+// copy is never read as absence. The text is temporary.
 @(private)
-outbox_row :: proc(t: ^testing.T, root, key: string) -> string {
-	db, err := open_db(root)
-	testing.expect_value(t, err, store.Error.None)
+read_value :: proc(root: string, sql: cstring, key: string) -> (text: string, present: bool, err: store.Error) {
+	db := open_db(root) or_return
 	defer close_db(db)
-	stmt, perr := prepare(db, "SELECT CAST(payload AS TEXT) FROM outbox WHERE message_key = ?1", {key})
-	testing.expect_value(t, perr, store.Error.None)
+	stmt := prepare(db, sql, {key}) or_return
 	defer sqlite3_finalize(stmt)
-	if sqlite3_step(stmt) != 100 {return ""}
-	text, _ := column(stmt, 0)
-	return text
+	rc := sqlite3_step(stmt)
+	if rc == 101 {return "", false, .None}
+	if rc != 100 {return "", false, rc_error(rc)}
+	copied_text, copied := column(stmt, 0)
+	if !copied {return "", true, .Out_Of_Memory}
+	return copied_text, true, .None
+}
+
+@(private)
+OUTBOX_PAYLOAD :: "SELECT CAST(payload AS TEXT) FROM outbox WHERE message_key = ?1"
+
+// The outbox payload of one key and whether its row is there. A read that fails
+// fails the calling test. Temporary.
+@(private)
+outbox_row :: proc(t: ^testing.T, root, key: string, loc := #caller_location) -> (text: string, present: bool) #optional_ok {
+	err: store.Error
+	text, present, err = read_value(root, OUTBOX_PAYLOAD, key)
+	testing.expect_value(t, err, store.Error.None, loc = loc)
+	return
+}
+
+@(private)
+expect_no_row :: proc(t: ^testing.T, root, key: string, loc := #caller_location) {
+	_, present := outbox_row(t, root, key, loc)
+	testing.expectf(t, !present, "the outbox holds %s", key, loc = loc)
 }
 
 @(private)

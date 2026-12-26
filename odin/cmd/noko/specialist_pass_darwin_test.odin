@@ -693,6 +693,295 @@ specialist_binding_refuses_a_failed_encoding :: proc(t: ^testing.T) {
 	testing.expect_value(t, start.binding.instance, instance)
 }
 
+// The path whose stat fails with EIO.
+// lifetime: the test that sets it owns the text and clears it before it ends.
+@(private = "file", thread_local)
+broken_path: string
+
+@(private = "file")
+broken_stat :: proc(path: cstring, st: ^posix.stat_t) -> posix.Errno {
+	if string(path) == broken_path {return .EIO}
+	return job_stat(path, st)
+}
+
+@(private = "file", thread_local)
+broken_resolve_code: posix.Errno
+
+@(private = "file")
+broken_resolve :: proc(path: cstring, resolved: ^[posix.PATH_MAX]u8) -> posix.Errno {
+	if string(path) == broken_path {return broken_resolve_code}
+	return job_resolve(path, resolved)
+}
+
+// The service stops on a job whose preflight proved nothing, and holds one that
+// is refused. Neither starts it.
+@(private = "file")
+expect_service_job :: proc(t: ^testing.T, f: ^Pass_Fixture, held, stop: string, loc := #caller_location) {
+	ids, listed := host.list_dispatchable(&f.other)
+	if !testing.expect_value(t, listed, host.Status.Ok, loc = loc) || !testing.expect_value(t, len(ids), 2, loc = loc) {return}
+	waits, stops := spec_service_job(&f.ctx, &f.store, &f.lease, ids[0])
+	testing.expect_value(t, waits, held, loc = loc)
+	testing.expect_value(t, stops, stop, loc = loc)
+	expect_jobs_waiting(t, f, loc = loc)
+}
+
+// An explicit offline grant for two plain jobs: no node of them asks an agent,
+// and its files are apart from every work tree. A refused copy of a grant path
+// or a failed look at one ends the preflight; a proven bad one refuses the job.
+@(test)
+specialist_preflight_stops_on_an_unproven_grant :: proc(t: ^testing.T) {
+	UNSAFE :: "unsafe launch grant path"
+	f: Pass_Fixture
+	defer pass_close(&f)
+	if !pass_open(t, &f, {{"a", RUN_PLAIN}, {"b", RUN_PLAIN}}) {return}
+	granted, granted_ok := joined(f.base, "/grant")
+	executable, executable_ok := joined(f.base, "/grant/agent")
+	home, home_ok := joined(f.base, "/grant/home")
+	if !testing.expect(t, granted_ok && executable_ok && home_ok) {return}
+	if !testing.expect(t, directory(granted, context.temp_allocator) && directory(home, context.temp_allocator)) {return}
+	if !testing.expect(t, os.write_entire_file(executable, transmute([]u8)string("never run")) == nil) {return}
+	agent_name, named := strings.clone_to_cstring(executable, context.temp_allocator)
+	home_name, homed := strings.clone_to_cstring(home, context.temp_allocator)
+	if !testing.expect(t, named == nil && homed == nil) {return}
+	if !testing.expect(t, posix.chmod(agent_name, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed, "the open descriptors were not listed") {return}
+	defer testfds.destroy(&before)
+	defer job_probe_seam = {}
+	defer broken_path = ""
+	plans: Plan_Memory
+	mem.tracking_allocator_init(&plans.tracking, context.allocator)
+	plans.tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&plans.tracking)
+	// Before the allocator ends; the plans are released by then.
+	defer f.faults.plans = {}
+	before_end := false
+	// Runs after the release below and before the two defers above. It looks at
+	// what the last preflight left when the test ends with a plan still held.
+	defer if before_end {
+		testing.expect_value(t, len(plans.tracking.allocation_map), 0)
+		testing.expect_value(t, len(plans.tracking.bad_free_array), 0)
+		expect_jobs_waiting(t, &f)
+		testing.expect(t, testfds.same(before), "a grant check kept a descriptor")
+	}
+	f.faults.plans = {plan_proc, &plans}
+	// This test owns the tracker until the last plan is released, so every
+	// return releases them before the hook is cleared and the tracker ends.
+	// pass_close, which runs later, then finds no work.
+	defer pass_release_work(&f)
+
+	// The allocations of a preflight without a grant, to tell the grant's apart.
+	memory: Digit_Memory
+	job_probe_seam = {scratch = {digit_proc, &memory}}
+	reason, fatal := spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, "")
+	pass_release_work(&f)
+	plain := memory.calls
+
+	f.command.route = .Claude
+	f.command.values[.Claude] = executable
+	f.command.values[.Home] = home
+	f.command.values[.Model] = "synthetic-model"
+	memory = {}
+	reason, fatal = spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, "")
+	testing.expect(t, !fatal)
+	if !testing.expect_value(t, len(f.work), 2) {return}
+	pass_release_work(&f)
+	total := memory.calls
+	// Two equal jobs; the grant is checked after the catalog of each.
+	if !testing.expect(t, plain > 0 && total > plain && plain % 2 == 0 && total % 2 == 0) {return}
+	for job in 0 ..< 2 {
+		for fail_at in job * total / 2 + plain / 2 + 1 ..= (job + 1) * total / 2 {
+			for skip in ([2]bool{false, true}) {
+				memory = {fail_at = fail_at}
+				reason, fatal = spec_queued_work(&f.ctx, &f.work, skip)
+				testing.expect_value(t, reason, OUT_OF_MEMORY)
+				testing.expect(t, fatal)
+				testing.expect_value(t, len(f.work), job)
+				pass_release_work(&f)
+				testing.expect_value(t, len(plans.tracking.allocation_map), 0)
+				testing.expect_value(t, len(plans.tracking.bad_free_array), 0)
+			}
+		}
+		memory = {fail_at = job * total / 2 + plain / 2 + 1}
+		testing.expect_value(t, pass(&f), OUT_OF_MEMORY)
+		pass_release_work(&f)
+		expect_jobs_waiting(t, &f)
+	}
+	memory = {fail_at = plain / 2 + 1}
+	expect_service_job(t, &f, "", OUT_OF_MEMORY)
+	job_probe_seam = {}
+
+	// A look at either grant path that fails for no proven reason.
+	Failure :: struct {
+		seam:   Job_Probe,
+		code:   posix.Errno,
+		reason: string,
+	}
+	for c in ([4]Failure {
+		{{stat = broken_stat}, .EIO, GRANT_UNKNOWN},
+		{{resolve = broken_resolve}, .EIO, GRANT_UNKNOWN},
+		{{resolve = broken_resolve}, .EACCES, GRANT_UNKNOWN},
+		{{resolve = broken_resolve}, .ENOMEM, OUT_OF_MEMORY},
+	}) {
+		for broken in ([2]string{executable, home}) {
+			job_probe_seam, broken_path, broken_resolve_code = c.seam, broken, c.code
+			for skip in ([2]bool{false, true}) {
+				reason, fatal = spec_queued_work(&f.ctx, &f.work, skip)
+				testing.expect_value(t, reason, c.reason)
+				testing.expect(t, fatal)
+				expect_jobs_waiting(t, &f)
+			}
+			testing.expect_value(t, pass(&f), c.reason)
+			expect_jobs_waiting(t, &f)
+			expect_service_job(t, &f, "", c.reason)
+		}
+	}
+
+	// A missing file and a home that others may read are proven refusals.
+	job_probe_seam, broken_path, broken_resolve_code = {resolve = broken_resolve}, executable, .ENOENT
+	reason, fatal = spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, UNSAFE)
+	testing.expect(t, !fatal)
+	job_probe_seam, broken_path = {}, ""
+	if !testing.expect(t, posix.chmod(home_name, {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP}) == .OK) {return}
+	reason, fatal = spec_queued_work(&f.ctx, &f.work, true)
+	testing.expect_value(t, reason, UNSAFE)
+	testing.expect(t, !fatal)
+	expect_jobs_waiting(t, &f)
+	expect_service_job(t, &f, UNSAFE, "")
+	testing.expect(t, posix.chmod(home_name, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+
+	reason, fatal = spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, "")
+	testing.expect(t, !fatal)
+	testing.expect_value(t, len(f.work), 2)
+	pass_release_work(&f)
+	testing.expect_value(t, len(plans.tracking.allocation_map), 0)
+	testing.expect_value(t, len(plans.tracking.bad_free_array), 0)
+	testing.expect(t, testfds.same(before), "a grant check kept a descriptor")
+
+	// The first grant allocation of job b fails: the plan of job a stays held,
+	// and the deferred release is all that frees it.
+	memory = {fail_at = total / 2 + plain / 2 + 1}
+	job_probe_seam = {scratch = {digit_proc, &memory}}
+	reason, fatal = spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, OUT_OF_MEMORY)
+	testing.expect(t, fatal)
+	testing.expect_value(t, len(f.work), 1)
+	testing.expect(t, len(plans.tracking.allocation_map) > 0, "no plan was held")
+	before_end = true
+}
+
+@(private = "file")
+expect_jobs_waiting :: proc(t: ^testing.T, f: ^Pass_Fixture, loc := #caller_location) {
+	testing.expect_value(t, len(f.work), 0, loc = loc)
+	testing.expect_value(t, f.deliveries, 0, loc = loc)
+	testing.expect_value(t, len(f.report.executed), 0, loc = loc)
+	expect_job(t, f, "a", "queued", 0, loc = loc)
+	expect_job(t, f, "b", "queued", 0, loc = loc)
+}
+
+// A catalog root that reaches the job root only through a link overlaps it. When
+// the stat of that one component fails, or any allocation of the path checks
+// fails, nothing is submitted, run or skipped. A missing component is no doubt.
+@(test)
+specialist_preflight_stops_on_an_unproven_path :: proc(t: ^testing.T) {
+	f: Pass_Fixture
+	defer pass_close(&f)
+	if !pass_open(t, &f, {{"a", RUN_PLAIN}, {"b", RUN_PLAIN}}) {return}
+	alias, alias_ok := joined(f.base, "/alias")
+	aliased, aliased_ok := joined(f.base, "/alias/missing")
+	absent, absent_ok := joined(f.base, "/absent/missing")
+	config_file, named := joined(f.wd, "/specialist.json")
+	if !testing.expect(t, alias_ok && aliased_ok && absent_ok && named) {return}
+	link, cloned := strings.clone_to_cstring(alias, context.temp_allocator)
+	target, retargeted := strings.clone_to_cstring(f.jobs, context.temp_allocator)
+	if !testing.expect(t, cloned == nil && retargeted == nil && posix.symlink(target, link) == .OK) {return}
+	defer _ = posix.unlink(link)
+	if !testing.expect(t, os.write_entire_file(config_file, transmute([]u8)string("{}")) == nil) {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed, "the open descriptors were not listed") {return}
+	defer testfds.destroy(&before)
+	defer job_probe_seam = {}
+	defer broken_path = ""
+
+	testing.expect_value(t, job_roots_apart(absent, f.jobs), Job_Apart.Apart)
+	testing.expect_value(t, job_roots_apart(aliased, f.jobs), Job_Apart.Overlaps)
+	job_probe_seam.stat = broken_stat
+	for broken in ([2]string{alias, f.jobs}) {
+		broken_path = broken
+		testing.expect_value(t, job_roots_apart(aliased, f.jobs), Job_Apart.Unknown)
+	}
+
+	submission := cli.Command{leaf = .Submit, id = "s", present = {.Workflow, .Specialist_Config, .Catalog_Root}}
+	submission.values[.Workflow] = "plain"
+	submission.values[.Specialist_Config] = "specialist.json"
+	submission.values[.Catalog_Root] = aliased
+	f.command.present = {.Catalog_Root}
+	f.command.values[.Catalog_Root] = aliased
+	broken_path = alias
+	for skip in ([2]bool{false, true}) {
+		reason, fatal := spec_queued_work(&f.ctx, &f.work, skip)
+		testing.expect_value(t, reason, ROOTS_UNKNOWN)
+		testing.expect(t, fatal)
+		expect_jobs_waiting(t, &f)
+	}
+	testing.expect_value(t, pass(&f), ROOTS_UNKNOWN)
+	testing.expect_value(t, job_submit(&submission, f.wd, f.jobs), 1)
+	// Without the failure the overlap is a plain refusal of the job.
+	broken_path = ""
+	reason, fatal := spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, "state root overlaps the workflow catalog")
+	testing.expect(t, !fatal)
+	testing.expect_value(t, job_submit(&submission, f.wd, f.jobs), 1)
+	expect_jobs_waiting(t, &f)
+	_, unsubmitted := host.task_read(&f.other, "s")
+	testing.expect_value(t, unsubmitted, host.Status.Not_Found)
+
+	// Disjoint roots again. Every allocation of the preflight is refused once; two
+	// equal jobs take the same number.
+	f.command.present = {}
+	submission.present -= {.Catalog_Root}
+	memory: Digit_Memory
+	job_probe_seam = {scratch = {digit_proc, &memory}}
+	reason, fatal = spec_queued_work(&f.ctx, &f.work)
+	testing.expect_value(t, reason, "")
+	testing.expect_value(t, len(f.work), 2)
+	pass_release_work(&f)
+	total := memory.calls
+	if !testing.expect(t, total > 0 && total % 2 == 0) {return}
+	for fail_at in 1 ..= total {
+		memory = {fail_at = fail_at}
+		reason, fatal = spec_queued_work(&f.ctx, &f.work, true)
+		testing.expect_value(t, reason, OUT_OF_MEMORY)
+		testing.expect(t, fatal)
+		testing.expect_value(t, len(f.work), 0 if fail_at <= total / 2 else 1)
+		pass_release_work(&f)
+		expect_jobs_waiting(t, &f)
+	}
+	// The same for a submission: it writes its row only when nothing was refused.
+	refused := 0
+	for fail_at in 1 ..= 256 {
+		memory = {fail_at = fail_at}
+		code := job_submit(&submission, f.wd, f.jobs)
+		if memory.calls < fail_at {
+			testing.expect_value(t, code, 0)
+			break
+		}
+		refused += 1
+		testing.expect_value(t, code, 1)
+		_, status := host.task_read(&f.other, "s")
+		testing.expect_value(t, status, host.Status.Not_Found)
+	}
+	// Three of each of the three paths and two of the config file at least.
+	testing.expectf(t, refused >= 11, "%d refusals", refused)
+	_, submitted := host.task_read(&f.other, "s")
+	testing.expect_value(t, submitted, host.Status.Ok)
+	testing.expect(t, testfds.same(before), "a path check kept a descriptor")
+}
+
 @(private = "file")
 refuse_jobs :: proc(path: string) -> i32 {
 	return -1
@@ -711,8 +1000,8 @@ specialist_pass_setup_unwinds_every_boundary :: proc(t: ^testing.T) {
 	if !testing.expect(t, named) {return}
 	name, cloned := strings.clone_to_cstring(base, context.temp_allocator)
 	if !testing.expect(t, cloned == nil && directory(base, context.temp_allocator)) {return}
-	before, listed := testfds.take(t)
-	if !listed {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed, "the open descriptors were not listed") {return}
 	defer testfds.destroy(&before)
 	f: Pass_Fixture
 	good := Pass_Setup{base, open_directory, nil, catalog_directory}
@@ -751,7 +1040,7 @@ specialist_pass_setup_unwinds_every_boundary :: proc(t: ^testing.T) {
 	testing.expect(t, !pass_setup(t, &f, {}, bad))
 	testing.expect_value(t, f.base, "")
 	testing.expect(t, f.store.db == nil && f.other.db == nil)
-	testing.expect(t, testfds.same(t, before), "a failed setup kept a descriptor")
+	testing.expect(t, testfds.same(before), "a failed setup kept a descriptor")
 	// rmdir takes only an empty directory.
 	testing.expect_value(t, posix.rmdir(name), posix.result.OK)
 }

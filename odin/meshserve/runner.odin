@@ -49,6 +49,9 @@ Runner :: struct {
 	tick:       proc(ctx: rawptr, stop: bool) -> (live: int, finished: bool),
 	cancel:     proc(ctx: rawptr, drone_id: string),
 	inspect:    proc(ctx: rawptr, drone_id: string, out: ^Run_Result) -> Drone_View,
+	// Optional. true proves that this runner drives the drone and that its store
+	// says it runs. It reads only; false proves nothing and nil knows nothing.
+	witness:    proc(ctx: rawptr, drone_id: string) -> bool,
 }
 
 // Opens the runner for an admitted store. open reports its own failure and

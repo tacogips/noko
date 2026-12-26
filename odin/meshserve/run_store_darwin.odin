@@ -38,11 +38,25 @@ Cancel_Outcome :: enum u8 {
 	Already_Terminal,
 }
 
+when ODIN_TEST {
+	// A column that holds this text reads as missing, as after a failed
+	// conversion. No product build has it.
+	@(private, thread_local)
+	column_lost: string
+}
+
+// A copy of the text of a column. SQLite returns no pointer for NULL and when it
+// is out of memory, so neither is taken for "": a query that allows NULL says
+// what stands for it.
 @(private)
 column :: proc(stmt: rawptr, col: i32, allocator := context.temp_allocator) -> (string, bool) {
 	data := ([^]u8)(sqlite3_column_text(stmt, col))
 	size := int(sqlite3_column_bytes(stmt, col))
-	if data == nil || size <= 0 {return "", true}
+	when ODIN_TEST {
+		if column_lost != "" && data != nil && size == len(column_lost) && string(data[:size]) == column_lost {data = nil}
+	}
+	if data == nil || size < 0 {return "", false}
+	if size == 0 {return "", true}
 	out, err := strings.clone(string(data[:size]), allocator)
 	return out, err == nil
 }
@@ -162,7 +176,7 @@ claim_oldest :: proc(root, drone_id: string, now: i64) -> (task: Sub_Task, found
 		task = {id, topic, payload}
 	}
 	claim_row(db, task.task_id, drone_id, now) or_return
-	run(db, "COMMIT") or_return
+	commit_task(db) or_return
 	return task, true, .None
 }
 
@@ -174,7 +188,7 @@ claim_task :: proc(root, task_id, drone_id: string, now: i64) -> (claimed: bool,
 	phase, found := read_phase(db, task_id) or_return
 	if !found || phase != .Pending {return false, .None}
 	claim_row(db, task_id, drone_id, now) or_return
-	run(db, "COMMIT") or_return
+	commit_task(db) or_return
 	return true, .None
 }
 
@@ -256,7 +270,7 @@ cancel_task :: proc(root, task_id: string, now: i64) -> (outcome: Cancel_Outcome
 	if next == .Terminal {
 		digest := answer_digest("")
 		put_run(db, task_id, "", "Cancelled", "cancelled", string(digest[:]), 0, 0, now) or_return
-		run(db, "COMMIT") or_return
+		commit_task(db) or_return
 		return .Ack, "", .None
 	}
 	stmt := prepare(db, "SELECT drone_id FROM sub_runs WHERE task_id = ?1", {task_id}) or_return
@@ -266,7 +280,7 @@ cancel_task :: proc(root, task_id: string, now: i64) -> (outcome: Cancel_Outcome
 	sqlite3_finalize(stmt)
 	if rc != 100 && rc != 101 {return .Not_Found, "", rc_error(rc)}
 	if !copied {return .Not_Found, "", .Out_Of_Memory}
-	run(db, "COMMIT") or_return
+	commit_task(db) or_return
 	return .Pending, drone, .None
 }
 
@@ -287,7 +301,7 @@ not_launched :: proc(root, task_id, target: string, now: i64) -> store.Error {
 	} else {
 		run(db, "DELETE FROM sub_runs WHERE task_id = ?1", task_id) or_return
 	}
-	return run(db, "COMMIT")
+	return commit_task(db)
 }
 
 // End a claimed task with what its drone says and queue its result, once. The
@@ -303,5 +317,5 @@ settle_task :: proc(root, task_id, target, drone_id: string, result: Run_Result,
 	digest := answer_digest(result.answer)
 	put_run(db, task_id, drone_id, result.state, result.reason, string(digest[:]), i64(len(result.answer)), result.total, now) or_return
 	queue_result(db, task_id, target, result.state, string(digest[:]), len(result.answer)) or_return
-	return run(db, "COMMIT")
+	return commit_task(db)
 }

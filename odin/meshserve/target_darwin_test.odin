@@ -7,6 +7,7 @@ package meshserve
 
 import store "../meshstore"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 
 @(private = "file")
@@ -146,7 +147,7 @@ a_target_that_does_not_fit_changes_nothing :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(track.allocation_map), 0)
 		_, found := phase_of(t, f.root, "t-1")
 		testing.expect(t, !found)
-		testing.expect_value(t, outbox_row(t, f.root, "sub-task:t-1"), "")
+		expect_no_row(t, f.root, "sub-task:t-1")
 		testing.expect_value(t, fake.starts, 0)
 
 		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
@@ -167,10 +168,106 @@ a_target_that_does_not_fit_changes_nothing :: proc(t: ^testing.T) {
 		testing.expect_value(t, fake.starts, 1)
 		running, _ := phase_of(t, f.root, "t-1")
 		testing.expect_value(t, running, Phase.Running)
-		testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+		expect_no_row(t, f.root, "sub-result:t-1")
 
 		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
 		testing.expect_value(t, target_of(t, f.root, "sub-result:t-1"), "m-one")
 		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+}
+
+// One due pass that was neither forced nor asked to stop.
+@(private = "file")
+look :: proc(t: ^testing.T, s: ^Server, loc := #caller_location) {
+	s.work_due = true
+	testing.expect_value(t, agent_pass(s, false).err, store.Error.None, loc = loc)
+}
+
+// What one look asked: target lookups and drones inspected.
+@(private = "file")
+expect_look :: proc(t: ^testing.T, s: ^Server, fake: ^Fake, lookups, inspects: int, loc := #caller_location) {
+	before := fake.inspects
+	target_calls = 0
+	look(t, s, loc)
+	testing.expect_value(t, target_calls, lookups, loc = loc)
+	testing.expect_value(t, fake.inspects - before, inspects, loc = loc)
+}
+
+// A look whose claimed tasks are all proven live has no effect, so it reads no
+// target, however long the history is. Every other look reads it again.
+@(test)
+a_proven_live_look_reads_no_target :: proc(t: ^testing.T) {
+	PASSES :: 5
+	for history in ([2]int{64, 128}) {
+		f: Mesh_Fixture
+		if !mesh_fixture(t, &f) {return}
+		defer mesh_done(&f)
+		fake := Fake{accept = true, view = .Live, proves = true}
+		defer fake_release(&fake)
+		s := fake_server(&f, &fake, 4)
+		s.runner.witness = fake_witness
+		refusal, perr := store.peer_add(f.root, "m-one", "nodekey:one", .Main, false, "")
+		testing.expect(t, perr == .None && refusal == .None)
+		db, err := open_db(f.root)
+		if !testing.expect_value(t, err, store.Error.None) {return}
+		seeded := run(db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO sub_tasks(task_id, topic, payload, status, created_at) SELECT printf('old-%d',i), 'topic:a', 'go', 'terminal', 1 FROM n", i64(history))
+		testing.expect_value(t, seeded, store.Error.None)
+		testing.expect_value(t, run(db, "COMMIT"), store.Error.None)
+		close_db(db)
+		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+		testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		testing.expect_value(t, fake.starts, 2)
+
+		for _ in 0 ..< PASSES {expect_look(t, &s, &fake, 0, 0)}
+		testing.expect_value(t, fake.witnesses, 2 * PASSES)
+
+		// A forced pass and a stopping pass recover in full.
+		for stop in ([2]bool{false, true}) {
+			target_calls = 0
+			s.work_due = true
+			testing.expect_value(t, agent_pass(&s, stop, !stop).err, store.Error.None)
+			testing.expect_value(t, target_calls, 1)
+		}
+		// Without a witness, with one drone unproven, or with none: each looks fully.
+		s.runner.witness = nil
+		expect_look(t, &s, &fake, 1, 2)
+		s.runner.witness = fake_witness
+		unproven, uncloned := strings.clone(fake.drone_id, context.temp_allocator)
+		if !testing.expect(t, uncloned == nil && unproven != "") {return}
+		fake.unproven = unproven
+		expect_look(t, &s, &fake, 1, 2)
+		fake.unproven = ""
+		fake.proves = false
+		expect_look(t, &s, &fake, 1, 2)
+		fake.proves = true
+		expect_look(t, &s, &fake, 0, 0)
+
+		// Other work is claimed: the third task is pending.
+		testing.expect_value(t, post(&s, "/sub/task", `{"task_id":"t-3","topic":"topic:a","payload":"go"}`).status, 201)
+		target_calls = 0
+		look(t, &s)
+		testing.expect(t, target_calls > 0)
+		testing.expect_value(t, fake.starts, 3)
+		expect_look(t, &s, &fake, 0, 0)
+
+		// A cancel is delivered.
+		testing.expect_value(t, post(&s, "/sub/cancel", `{"task_id":"t-2"}`).status, 200)
+		delete(fake.cancelled)
+		fake.cancelled = ""
+		expect_look(t, &s, &fake, 1, 3)
+		testing.expect(t, fake.cancelled != "", "the cancel did not reach the drone")
+
+		// The peer changed during quiet looks: the settlement addresses the new one.
+		testing.expect_value(t, store.peer_remove(f.root, "m-one"), store.Error.None)
+		refusal, perr = store.peer_add(f.root, "m-two", "nodekey:two", .Main, false, "")
+		testing.expect(t, perr == .None && refusal == .None)
+		fake.view, fake.state, fake.answer, fake.proves, fake.finished = .Settled, "Completed", "done", false, true
+		fake.live = 0
+		target_calls = 0
+		look(t, &s)
+		testing.expect_value(t, target_calls, 1)
+		testing.expect_value(t, target_of(t, f.root, "sub-result:t-1"), "m-two")
+		free_all(context.temp_allocator)
 	}
 }

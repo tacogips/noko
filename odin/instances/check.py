@@ -18,7 +18,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import mutant_tests  # noqa: E402
+import native_tests  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -109,18 +112,32 @@ require(re.search(r"\b(sorry|admit|native_decide)\b|^\s*axiom\b", proof, re.M) i
 run("lean", [".raven/raven", "lean", "prove", "odin/instances/proofs/Instances.lean"])
 
 # 3. Native tests in both modes with exact names and counts, then the binaries.
+
+
+def checked(label, cmd):
+    ok, out = run(label, cmd)
+    if not ok:
+        raise native_tests.Rejected(f"{label} failed")
+    return out
+
+
+broken = mutant_tests.selection_controls()
+require(not broken, f"selection controls: {broken}")
+suites = native_tests.Binaries(RUN, checked)
 binaries = []
 for mode in check_modes.select(("none", "speed")):
     for label, package, prefix, names, vet in (
             ("decision", "odin/instances/decision", "instancedecision", DECISION_TESTS, "instancedecision"),
             ("service", "odin/instances", "instances", SERVICE_TESTS, "instances,instancedecision"),
             ("host", "odin/cmd/noko", "main", HOST_TESTS, "main")):
-        ok, out = run(f"unit-{label}-{mode}", [
-            "odin", "test", package, "-vet", f"-vet-packages:{vet}", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1",
-            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-            "-define:ODIN_TEST_NAMES=" + ",".join(f"{prefix}.{n}" for n in names), f"-out:{RUN}/unit-{label}-{mode}"])
-        require(ok and re.search(rf"Finished {len(names)} tests", out) is not None,
-                f"unit-{label}-{mode} did not run exactly {len(names)} tests")
+        flags = ["-vet", f"-vet-packages:{vet}", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1",
+                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+        # One binary for each package, mode and flags; the names are selected
+        # when it runs and each must be recorded as run and successful.
+        try:
+            suites.select(f"unit-{label}-{mode}", package, flags, [f"{prefix}.{n}" for n in names])
+        except native_tests.Rejected as error:
+            require(False, f"unit-{label}-{mode}: {str(error).splitlines()[0]}")
     binary = RUN / f"noko-{mode}"
     ok, _ = run(f"build-noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                                        "-vet-packages:main,instances,instancedecision", f"-o:{mode}", f"-out:{binary}"])

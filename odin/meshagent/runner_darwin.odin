@@ -99,7 +99,7 @@ open_runner :: proc(ctx: rawptr, root: string, err_fd: i32) -> (runner: meshserv
 	}
 	return {
 		ctx = s, max_drones = s.req.max_drones, topic_ok = topic_ok, start = start_task,
-		tick = tick_drones, cancel = cancel_drone, inspect = inspect_drone,
+		tick = tick_drones, cancel = cancel_drone, inspect = inspect_drone, witness = witness_drone,
 	}, 0
 }
 
@@ -178,6 +178,17 @@ cancel_drone :: proc(ctx: rawptr, drone_id: string) {
 	for &slot, i in s.slots {
 		if slot.used && delegatehost.slot_id(&slot) == drone_id {s.stops[i] = true}
 	}
+}
+
+// Only a drone that one of our slots drives, whose row is active and whose run
+// lock is held.
+@(private)
+witness_drone :: proc(ctx: rawptr, drone_id: string) -> bool {
+	s := cast(^State)ctx
+	for &slot in s.slots {
+		if slot.used && delegatehost.slot_id(&slot) == drone_id {return delegatehost.running(&s.host, drone_id)}
+	}
+	return false
 }
 
 // A store failure proves nothing.

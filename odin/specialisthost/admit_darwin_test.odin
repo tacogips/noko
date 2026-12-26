@@ -194,8 +194,8 @@ a_refused_path_allocation_opens_no_store :: proc(t: ^testing.T) {
 	defer fixture_remove(root)
 	// One name for each component, then the joined path and its C string.
 	parts := strings.count(root, "/")
-	before, listed := testfds.take(t)
-	if !listed {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed, "the open descriptors were not listed") {return}
 	defer testfds.destroy(&before)
 	for fail_at in 1 ..= parts + 2 {
 		store, status, calls := refusing_open(root, .Create, fail_at)
@@ -205,7 +205,7 @@ a_refused_path_allocation_opens_no_store :: proc(t: ^testing.T) {
 		// The new directory exists only once its own name was built.
 		made: posix.stat_t
 		testing.expect_value(t, posix.lstat(name, &made) == .OK, fail_at > parts)
-		testing.expect(t, testfds.same(t, before), "a refused open kept a descriptor")
+		testing.expect(t, testfds.same(before), "a refused open kept a descriptor")
 		// The leaf, too, so that the next round starts as this one did.
 		fixture_remove(root)
 	}
@@ -217,7 +217,7 @@ a_refused_path_allocation_opens_no_store :: proc(t: ^testing.T) {
 		refused, failed, _ := refusing_open(root, .Write, fail_at)
 		testing.expect_value(t, failed, Status.Store_Failed)
 		testing.expect(t, refused.db == nil)
-		testing.expect(t, testfds.same(t, before))
+		testing.expect(t, testfds.same(before))
 	}
 	again, reopened, _ := refusing_open(root, .Write, 0)
 	testing.expect_value(t, reopened, Status.Ok)

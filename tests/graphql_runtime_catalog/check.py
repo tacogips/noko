@@ -9,39 +9,45 @@ RAVEN_RUN_DIR and a real ephemeral loopback socket. Expected catalogs are
 derived from the ordinary `noko provider list` command. No network, provider,
 credential, user data or UI. Stdlib only.
 """
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import select
-import socket
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
 from noko_simulation import run_dir  # noqa: E402
+import one_shot  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
 if len(sys.argv) < 2 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: check.py ABSOLUTE_PATH_TO_NOKO [...]")
 RUN = Path(tempfile.mkdtemp(prefix="runtime-catalog.", dir=run_dir(ROOT))).resolve()
-(RUN / "no-home").mkdir(mode=0o700)
-# No model name is built in: these are the user's own defaults for the scenarios.
-(RUN / "no-home" / ".noko").mkdir(mode=0o700)
-(RUN / "no-home" / ".noko" / "nokoapp").mkdir(mode=0o700)
-(RUN / "no-home" / ".noko" / "nokoapp" / "models.conf").write_text(
-    "format=noko-models-1\nrevision=1\nroute=claude-code\nuser=claude-sonnet-5-6\n"
-    "route=codex\nuser=gpt-6.3-astra\nroute=antigravity\nuser=gemini-4-neon\n")
-(RUN / "no-home" / ".noko" / "nokoapp" / "models.conf").chmod(0o600)
 KEY_NAME = "NOKO_SYNTHETIC_API_KEY"
 KEY_VALUE = "synthetic-credential-canary-57c"
-ENV = {"PATH": "/usr/bin:/bin", "HOME": str(RUN / "no-home"), "XDG_CONFIG_HOME": str(RUN / "no-home"),
-       "TMPDIR": str(RUN), "TMP": str(RUN), "TEMP": str(RUN), KEY_NAME: KEY_VALUE}
-SONNET = "claude-sonnet-5-6"
+# No model name is built in: these are the user's own defaults for the scenarios.
+# The names are synthetic and differ for each route.
+CLAUDE, CODEX, AGY = "synthetic-claude-a", "synthetic-codex-b", "synthetic-agy-c"
+
+
+def private_home(name, codex=CODEX):
+    """A private HOME whose models file configures one default per route."""
+    home = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=RUN))
+    for directory in (home / ".noko", home / ".noko" / "nokoapp"):
+        directory.mkdir(mode=0o700)
+    models = home / ".noko" / "nokoapp" / "models.conf"
+    models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={CLAUDE}\n"
+                      f"route=codex\nuser={codex}\nroute=antigravity\nuser={AGY}\n")
+    models.chmod(0o600)
+    return {"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_CONFIG_HOME": str(home),
+            "TMPDIR": str(RUN), "TMP": str(RUN), "TEMP": str(RUN), KEY_NAME: KEY_VALUE}
+
+
+ENV = private_home("no-home")
 VENDORS = {"claude-code": "anthropic", "codex": "openai", "antigravity": "google"}
 FAILURES = []
 CHECKED = [0]
@@ -67,9 +73,9 @@ def codes(body):
 class Case:
     count = 0
 
-    def __init__(self, binary):
+    def __init__(self, binary, env=ENV):
         Case.count += 1
-        self.binary = binary
+        self.binary, self.env = binary, env
         self.dir = Path(tempfile.mkdtemp(prefix=f"case{Case.count}.", dir=RUN))
         self.root = self.dir / "profiles"
         self.root.mkdir(mode=0o700)
@@ -77,7 +83,7 @@ class Case:
         self.init("default")
 
     def run(self, *args):
-        p = subprocess.run([self.binary, *args], capture_output=True, env=ENV, cwd=RUN, timeout=60)
+        p = subprocess.run([self.binary, *args], capture_output=True, env=self.env, cwd=RUN, timeout=60)
         out = p.stdout.decode()
         OUTPUT.append(out + p.stderr.decode())
         return p.returncode, out
@@ -124,48 +130,17 @@ class Case:
 
     def serve(self, argv, document, token=None):
         """One host and one request. Returns (status, parsed body)."""
-        bearer = hashlib.sha256(os.urandom(32)).hexdigest()
-        proc = subprocess.Popen([self.binary, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        proc.stdin.write(bearer.encode() + b"\n")
-        proc.stdin.close()
-        ready = select.select([proc.stdout], [], [], 20)[0]
-        line = proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", line)
-        reply = b""
-        if check(m is not None, f"no announced URL for {argv[1:]}: {line!r}"):
-            port = int(m.group(1))
-            raw = json.dumps({"query": document}).encode()
-            head = ["POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{port}", "Content-Type: application/json",
-                    f"Content-Length: {len(raw)}", f"Authorization: Bearer {token or bearer}"]
-            with socket.create_connection(("127.0.0.1", port), timeout=60) as s:
-                try:
-                    s.sendall("\r\n".join(head).encode() + b"\r\n\r\n" + raw)
-                    while chunk := s.recv(65536):
-                        reply += chunk
-                except OSError:
-                    pass
-        else:
-            proc.kill()
+        host = one_shot.Host([self.binary, *argv], self.env, RUN)
+        answer = host.send(json.dumps({"query": document}), token)
+        # An answer that echoed a bearer holds nothing of what the child wrote.
+        check(not answer.echoed, "the bearer is never echoed")
+        check(answer.failure is None, f"host {argv[1:]}: {answer.failure} {answer.output!r}")
+        OUTPUT.append(answer.text + answer.output)
         try:
-            proc.wait(timeout=70)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            check(False, "the one-shot host never exited")
-        rest = proc.stdout.read() + proc.stderr.read()
-        proc.stdout.close()
-        proc.stderr.close()
-        head, _, payload = reply.partition(b"\r\n\r\n")
-        status = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-        text = payload.decode("utf-8", "replace")
-        OUTPUT.append(text + rest.decode("utf-8", "replace"))
-        check(bearer not in OUTPUT[-1], "the bearer is never echoed")
-        try:
-            body = json.loads(text)
+            body = json.loads(answer.text)
         except ValueError:
             body = {}
-        return (int(status.group(1)) if status else None), body
+        return answer.status, body
 
     def unified(self, field, document):
         argv = ["workflow", "serve", "--configuration", "--profiles", "--profile-dir", str(self.root),
@@ -330,7 +305,7 @@ def shapes(binary):
     view = agreement(c, "empty registry")
     check([g["vendor"] for g in view["assistant"]["modelCatalogs"]] == ["anthropic", "openai", "google"],
           "an empty registry offers the built-in defaults only")
-    check((view["assistant"]["vendor"], view["assistant"]["model"]) == ("anthropic", SONNET), "default selection")
+    check((view["assistant"]["vendor"], view["assistant"]["model"]) == ("anthropic", CLAUDE), "default selection")
     c.fence = {"profile": view["profile"], "revision": view["revision"]}
 
     c.add("a", "claude-code", "shared")
@@ -365,8 +340,8 @@ def shapes(binary):
 
     c.refused(lambda: c.choose("instance/a", "only-b"), "INVALID_CONFIGURATION", "sibling model")
     c.refused(lambda: c.choose("instance/absent", "shared"), "INVALID_CONFIGURATION", "absent instance")
-    c.refused(lambda: c.choose("instance/empty", SONNET), "INVALID_CONFIGURATION", "empty instance")
-    c.refused(lambda: c.choose("openai", SONNET), "INVALID_CONFIGURATION", "vendor without that model")
+    c.refused(lambda: c.choose("instance/empty", CLAUDE), "INVALID_CONFIGURATION", "empty instance")
+    c.refused(lambda: c.choose("openai", CLAUDE), "INVALID_CONFIGURATION", "vendor without that model")
 
     before = c.revision()
     body = c.serve_provider("add", 'mutation { saveProviderInstance(input: {instanceId: "acct", driver: "codex", '
@@ -385,7 +360,7 @@ def shapes(binary):
              'vendor: "anthropic", model: "%s"}) { revision } }')
     for revision, profile, label in ((here["revision"] - 1, here["profile"], "stale revision"),
                                      (here["revision"], "elsewhere", "foreign profile")):
-        document = stale % (revision, json.dumps(profile), SONNET)
+        document = stale % (revision, json.dumps(profile), CLAUDE)
         c.refused(lambda: c.unified("updateAssistantConfiguration", document), "CONFIGURATION_CONFLICT", label)
 
     body = c.change_http()
@@ -453,7 +428,7 @@ def profiles(binary):
     c.chosen("instance/a", "shared", "custom selection before create")
     c.refused(lambda: c.change("createProfileConfiguration", name="other"), "CONFIGURATION_UNAVAILABLE",
               "a custom selection is not copied into a new member")
-    c.chosen("anthropic", SONNET, "built-in selection before create")
+    c.chosen("anthropic", CLAUDE, "built-in selection before create")
     c.refused(lambda: c.change("updateAppearanceConfiguration", colorScheme="DARK"), "INVALID_CONFIGURATION",
               "unified appearance options are exact")
     body = c.change("updateAppearanceConfiguration", colorScheme="dark")
@@ -505,6 +480,21 @@ def named_admin(binary):
           and view["assistant"]["modelCatalogs"] == c.expected_catalogs("p"), f"named catalog: {body}")
 
 
+def chosen_default(binary):
+    """Another configured default, in a fresh profile and HOME."""
+    other = "synthetic-codex-z"
+    c = Case(binary, private_home("other-home", codex=other))
+    view = agreement(c, "chosen default")
+    catalogs = {group["vendor"]: group["models"] for group in view["assistant"]["modelCatalogs"]}
+    check(catalogs == {"anthropic": [CLAUDE], "openai": [other], "google": [AGY]}, f"chosen catalog: {catalogs}")
+    c.fence = {"profile": view["profile"], "revision": view["revision"]}
+    c.refused(lambda: c.choose("openai", CODEX), "INVALID_CONFIGURATION", "another HOME's default")
+    c.chosen("openai", other, "select the chosen default")
+    view = c.view()
+    check(view and (view["assistant"]["vendor"], view["assistant"]["model"]) == ("openai", other),
+          "the chosen default survives a new process")
+
+
 def broken_store(binary):
     c = Case(binary)
     c.add("a", "claude-code", "shared")
@@ -513,12 +503,12 @@ def broken_store(binary):
     database.write_bytes(broken)
     check(c.view_code() == ["CONFIGURATION_IO_FAILURE"], "a broken store is not an empty registry")
     c.fence = {"profile": "default", "revision": 1}
-    c.refused(lambda: c.choose("anthropic", SONNET), "CONFIGURATION_IO_FAILURE", "mutation over a broken store")
+    c.refused(lambda: c.choose("anthropic", CLAUDE), "CONFIGURATION_IO_FAILURE", "mutation over a broken store")
     check(database.read_bytes() == broken, "the broken store is not repaired")
 
 
 for binary in sys.argv[1:]:
-    for scenario in (shapes, availability, profiles, named_admin, broken_store):
+    for scenario in (shapes, availability, profiles, named_admin, chosen_default, broken_store):
         scenario(binary)
         print(f"{scenario.__name__} finished for {binary}", flush=True)
 check(not any(KEY_VALUE in text or KEY_NAME in text for text in OUTPUT), "no credential reference is ever shown")

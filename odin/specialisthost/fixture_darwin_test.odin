@@ -121,8 +121,8 @@ a_failed_fixture_setup_keeps_nothing :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
 	base := string(posix.getenv("TMPDIR"))
 	if base == "" {base = "/tmp"}
-	before, listed := testfds.take(t)
-	if !listed {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed, "the open descriptors were not listed") {return}
 	defer testfds.destroy(&before)
 	refused_setup :: proc(t: ^testing.T, base: string, open: proc(path: string) -> i32, allocator: runtime.Allocator, loc := #caller_location) {
 		f, ok := fixture_setup(base, "specialist-boundary", open, allocator)
@@ -142,10 +142,10 @@ a_failed_fixture_setup_keeps_nothing :: proc(t: ^testing.T) {
 	left: posix.stat_t
 	testing.expect(t, refused_root[0] == '/', "no root was made before the refusal")
 	testing.expect(t, posix.lstat(cstring(&refused_root[0]), &left) != .OK && posix.errno() == .ENOENT)
-	testing.expect(t, testfds.same(t, before), "a failed setup kept a descriptor")
+	testing.expect(t, testfds.same(before), "a failed setup kept a descriptor")
 
 	f, ok := fixture_open(t, "specialist-boundary")
 	if !ok {return}
 	fixture_close(&f)
-	testing.expect(t, testfds.same(t, before))
+	testing.expect(t, testfds.same(before))
 }

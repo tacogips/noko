@@ -19,8 +19,6 @@ foreign serve_sqlite {
 	@(private)
 	sqlite3_close :: proc(db: rawptr) -> i32 ---
 	@(private)
-	sqlite3_busy_timeout :: proc(db: rawptr, ms: i32) -> i32 ---
-	@(private)
 	sqlite3_prepare_v2 :: proc(db: rawptr, sql: cstring, n: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---
 	@(private)
 	sqlite3_step :: proc(stmt: rawptr) -> i32 ---
@@ -44,9 +42,6 @@ foreign serve_sqlite {
 
 @(private)
 OPEN_FLAGS :: 0x2 | 0x01000000 // read and write, no link following
-@(private)
-BUSY_MS :: 5000
-
 @(private)
 SUB_TASKS :: "CREATE TABLE IF NOT EXISTS sub_tasks (task_id TEXT PRIMARY KEY, topic TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL)"
 
@@ -150,6 +145,46 @@ close_db :: proc(db: rawptr) {
 }
 
 when ODIN_TEST {
+	// How the next commit of this thread fails: with the transaction still
+	// open, rolled back, or committed all the same. No product build has these.
+	@(private)
+	Commit_Fault :: enum u8 {
+		None,
+		Refused,
+		Rolled_Back,
+		Committed,
+	}
+	@(private, thread_local)
+	commit_fault: Commit_Fault
+}
+
+// The one commit of a task transaction. As in meshstore: a failed commit that
+// ended the transaction cannot be classified, so it is never a success and
+// never a plain failure. Otherwise close_db rolls back and the error stands.
+@(private)
+commit_task :: proc(db: rawptr) -> store.Error {
+	err: store.Error
+	when ODIN_TEST {
+		fault := commit_fault
+		commit_fault = .None
+		switch fault {
+		case .None: err = run(db, "COMMIT")
+		case .Refused: err = .IO
+		case .Rolled_Back:
+			_ = run(db, "ROLLBACK")
+			err = .IO
+		case .Committed:
+			_ = run(db, "COMMIT")
+			err = .IO
+		}
+	} else {
+		err = run(db, "COMMIT")
+	}
+	if err == .None {return .None}
+	return .Indeterminate if sqlite3_get_autocommit(db) != 0 else err
+}
+
+when ODIN_TEST {
 	@(default_calling_convention = "c")
 	foreign serve_sqlite {
 		@(private)
@@ -206,6 +241,8 @@ connect :: proc(root: string) -> (db: rawptr, err: store.Error) {
 	if !admitted {
 		return nil, .Unsafe
 	}
+	// As meshstore does, before SQLite can follow or replay one.
+	store.check_sidecars(held) or_return
 	when ODIN_TEST {
 		db_opens += 1
 		if before_open != nil {before_open()}
@@ -224,22 +261,11 @@ connect :: proc(root: string) -> (db: rawptr, err: store.Error) {
 		sqlite3_close(opened)
 		return nil, .Unsafe
 	}
-	if err = connection_policy(opened); err != .None {
+	if err = store.configure_connection(opened); err != .None {
 		sqlite3_close(opened)
 		return nil, err
 	}
 	return opened, .None
-}
-
-// What every connection sets before its transaction, readers and writers alike.
-@(private)
-connection_policy :: proc(db: rawptr) -> store.Error {
-	if sqlite3_busy_timeout(db, BUSY_MS) != 0 {
-		return .IO
-	}
-	run(db, "PRAGMA foreign_keys=ON") or_return
-	run(db, "PRAGMA trusted_schema=OFF") or_return
-	return run(db, "PRAGMA synchronous=FULL")
 }
 
 // An immediate transaction on the existing private database.
@@ -299,7 +325,7 @@ prepare_sub_tasks :: proc(root: string) -> store.Error {
 	if (number(db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1 AND tbl_name = 'sub_tasks' AND sql = ?2", store.SUB_TASKS_LIVE_INDEX, store.SUB_TASKS_LIVE_DDL) or_return) != 1 {
 		return .Unsupported
 	}
-	return run(db, "COMMIT")
+	return commit_task(db)
 }
 
 // The zero value admits nothing.
@@ -331,7 +357,7 @@ admit_task :: proc(root: string, task: Sub_Task, target: string, now_sec: i64, m
 		return .Duplicate, .Out_Of_Memory
 	}
 	run(db, "INSERT INTO outbox(message_key, target_env, payload) VALUES(?1, ?2, CAST(?3 AS BLOB))", key, target, task.payload) or_return
-	run(db, "COMMIT") or_return
+	commit_task(db) or_return
 	return .Created, .None
 }
 

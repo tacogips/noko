@@ -192,7 +192,9 @@ check_file :: proc(dir: posix.FD, create: bool) -> (id: Identity, present: bool,
 	return {}, false, .IO
 }
 
-@(private)
+// The sidecars of the database in the checked mesh directory dir, before SQLite
+// opens it: a journal must be private, and write ahead log files are refused.
+// The task connections of odin/meshserve ask the same.
 check_sidecars :: proc(dir: posix.FD) -> Error {
 	st: posix.stat_t
 	journal := sidecar_stat(dir, DB_NAME + "-journal", &st) or_return
@@ -213,6 +215,12 @@ when ODIN_TEST {
 	// this.
 	@(private, thread_local)
 	failing_sidecar: string
+
+	// For the tests of another package that shares check_sidecars. "" ends it.
+	// name is borrowed until then.
+	fail_sidecar_for_test :: proc(name: string) {
+		failing_sidecar = name
+	}
 }
 
 // Only ENOENT is absence. A stat that failed otherwise says nothing about the
@@ -294,6 +302,30 @@ when ODIN_TEST {
 	before_open, after_open: proc()
 }
 
+when ODIN_TEST {
+	// The length cap in effect on a live connection, borrowed for the call and
+	// read without a change. For the tests of a package that shares
+	// configure_connection.
+	length_limit_for_test :: proc(db: rawptr) -> int {
+		return int(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1))
+	}
+}
+
+// What every connection to the mesh database sets before its transaction: the
+// busy wait, the length cap, the pragmas and proof that foreign keys are
+// enforced. db is a handle of the pinned SQLite archive, borrowed for the call.
+configure_connection :: proc(db: rawptr) -> Error {
+	if sqlite3_busy_timeout(db, BUSY_MS) != SQLITE_OK || sqlite3_limit(db, SQLITE_LIMIT_LENGTH, LENGTH_LIMIT) < 0 {
+		return .IO
+	}
+	exec(db, "PRAGMA foreign_keys=ON") or_return
+	exec(db, "PRAGMA trusted_schema=OFF") or_return
+	exec(db, "PRAGMA synchronous=FULL") or_return
+	exec(db, "PRAGMA fullfsync=ON") or_return
+	enforced := scalar(db, "PRAGMA foreign_keys") or_return
+	return .None if enforced == 1 else .Unsupported
+}
+
 // One checked connection inside its transaction. When present is false or err
 // is set, everything is already closed and c is inert: no handle, dir -1.
 @(private)
@@ -341,17 +373,7 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Err
 	if !sqlitefile.opened_file_is(own.db, u64(file.device), file.inode) || !same_identity(root, own.dir, file) {
 		return c, false, .Unsafe
 	}
-	if sqlite3_busy_timeout(own.db, BUSY_MS) != SQLITE_OK || sqlite3_limit(own.db, SQLITE_LIMIT_LENGTH, LENGTH_LIMIT) < 0 {
-		return c, false, .IO
-	}
-	exec(own.db, "PRAGMA foreign_keys=ON") or_return
-	exec(own.db, "PRAGMA trusted_schema=OFF") or_return
-	exec(own.db, "PRAGMA synchronous=FULL") or_return
-	exec(own.db, "PRAGMA fullfsync=ON") or_return
-	enforced := scalar(own.db, "PRAGMA foreign_keys") or_return
-	if enforced != 1 {
-		return c, false, .Unsupported
-	}
+	configure_connection(own.db) or_return
 	begin: cstring = "BEGIN IMMEDIATE"
 	if mode == .Read {
 		begin = "BEGIN"

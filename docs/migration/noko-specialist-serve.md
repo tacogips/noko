@@ -309,11 +309,14 @@ and delivers. It ends at once, with no later claim, settlement, renewal, deliver
 * the lease could not be renewed, or a claim found another holder;
 * a run ended `.Broken`: the store or the cancel state could not be read, even if a later renewal would succeed;
 * the preflight ran out of memory, so that no job starts;
+* the preflight could not check the state root or a launch grant path (`cannot check the launch grant path`): a
+  call failed for a reason that proves nothing about the path. A missing, looping or too long grant path, a wrong
+  owner or mode and an overlap with a work tree are proven, and refuse the job like any other refusal;
 * the settlement after the jobs failed. The first job's reason is still the one reported.
 
 A job that ran and failed is not broken: the pass settles, delivers once and returns the job's reason. A job that
-the preflight refuses is left out and the others run. Lack of memory is never treated as such a refusal, and the
-continuous service stops with `out of memory`.
+the preflight refuses is left out and the others run. Lack of memory and an unchecked path are never treated as such
+a refusal, and the continuous service stops with their reason.
 
 ### 8.2 New file `specialist_service_darwin.odin`
 

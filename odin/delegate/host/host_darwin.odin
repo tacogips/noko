@@ -355,6 +355,18 @@ active :: proc(s: delegate.State) -> bool {
 	return s == .Starting || s == .Running
 }
 
+// Whether the drone still runs: an active stored row whose run lock is held. It
+// reads only and settles nothing, so false proves nothing.
+running :: proc(h: ^Host, id: string) -> bool {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	if !h.ready {return false}
+	r, status := dstore.get(&h.store, id)
+	if status != .Ok || !active(r.state) {return false}
+	buffer: [64]u8
+	name, named := dstore.run_lock_name(&buffer, id)
+	return named && dstore.lock_probe(h.fd, name) == .Held
+}
+
 // An active row whose owner no longer holds its lock is settled as lost first.
 // A held lock is a live drone. "Cannot tell" is a failure with an empty view,
 // never a live or an ended drone. A missing row is .Ok with found false.

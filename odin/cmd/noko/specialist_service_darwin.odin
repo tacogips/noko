@@ -91,13 +91,13 @@ spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease,
 
 // Preflights and runs one job. held means that it was not started. A non-empty
 // stop ends the service and is static text.
-@(private = "file")
+@(private)
 spec_service_job :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dispatch_id: string) -> (held, stop: string) {
 	preview, read := host.dispatch_preview(store, dispatch_id)
 	if read == .Store_Failed {return "", BROKEN_REASON}
 	if read != .Ok {return job_status_text(read), ""}
 	prepared, reason, fatal := spec_prepare(ctx, &preview, "")
-	if fatal {return "", OUT_OF_MEMORY}
+	if fatal {return "", reason}
 	if reason != "" {return reason, ""}
 	defer flowrun.plan_release(&prepared.plan)
 	// A signal during the preflight leaves the job queued.

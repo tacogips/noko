@@ -46,6 +46,10 @@ ANSWER_BYTES :: 8192
 MESSAGE_REFUSED :: "the message is blank, or longer than 4096 bytes"
 @(private)
 OUT_OF_MEMORY :: "out of memory"
+@(private)
+ROOTS_UNKNOWN :: "cannot check the state root against the workflow catalog"
+@(private)
+GRANT_UNKNOWN :: "cannot check the launch grant path"
 
 @(private)
 Spec_Context :: struct {
@@ -154,11 +158,34 @@ spec_directory :: proc(path: string) -> bool {
 	return posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK && posix.S_ISDIR(st.st_mode)
 }
 
+// What a path check proved. The zero value proves nothing and is no refusal
+// of the path either.
 @(private = "file")
-spec_real_path :: proc(path: string) -> (string, bool) {
+Spec_Path :: enum u8 {
+	Uncertain,
+	Real,
+	Invalid,
+	Out_Of_Memory,
+}
+
+// Whether a failed path call says that the path is bad. Any other failure says
+// nothing about it.
+@(private = "file")
+spec_path_failure :: proc(code: posix.Errno) -> Spec_Path {
+	if job_missing(code) || code == .ELOOP || code == .ENAMETOOLONG {return .Invalid}
+	return .Out_Of_Memory if code == .ENOMEM else .Uncertain
+}
+
+// The real path, from the scratch allocator of the probe. Empty unless Real.
+@(private = "file")
+spec_real_path :: proc(path: string, probe: Job_Probe) -> (string, Spec_Path) {
+	name, unnamed := strings.clone_to_cstring(path, probe.scratch)
+	if unnamed != nil {return "", .Out_Of_Memory}
 	resolved: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(path, context.temp_allocator), raw_data(resolved[:])) == nil {return "", false}
-	return strings.clone(string(cstring(raw_data(resolved[:]))), context.temp_allocator), true
+	if code := probe.resolve(name, &resolved); code != .NONE {return "", spec_path_failure(code)}
+	real, failed := strings.clone(string(cstring(raw_data(resolved[:]))), probe.scratch)
+	if failed != nil {return "", .Out_Of_Memory}
+	return real, .Real
 }
 
 @(private)
@@ -168,22 +195,41 @@ spec_joined :: proc(base, path: string) -> string {
 }
 
 // Grant paths are real, caller owned, private and apart from every work tree.
+// fatal means that this could not be decided. Reasons are static.
 @(private = "file")
-spec_private_path :: proc(path: string, directory: bool, apart: []string) -> bool {
-	real, resolved := spec_real_path(path)
-	if !resolved || real != path {return false}
+spec_private_path :: proc(path: string, directory: bool, apart: []string) -> (reason: string, fatal: bool) {
+	UNSAFE :: "unsafe launch grant path"
+	probe := job_probe()
+	real, found := spec_real_path(path, probe)
 	st: posix.stat_t
-	if posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) != .OK || st.st_uid != posix.geteuid() {return false}
+	if found == .Real {
+		if real != path {return UNSAFE, false}
+		name, unnamed := strings.clone_to_cstring(path, probe.scratch)
+		if unnamed != nil {return OUT_OF_MEMORY, true}
+		if code := probe.stat(name, &st); code != .NONE {found = spec_path_failure(code)}
+	}
+	switch found {
+	case .Real:
+	case .Invalid: return UNSAFE, false
+	case .Uncertain: return GRANT_UNKNOWN, true
+	case .Out_Of_Memory: return OUT_OF_MEMORY, true
+	}
+	if st.st_uid != posix.geteuid() {return UNSAFE, false}
 	mode := transmute(u16)st.st_mode
 	if directory {
-		if !posix.S_ISDIR(st.st_mode) || mode & 0o777 != 0o700 {return false}
+		if !posix.S_ISDIR(st.st_mode) || mode & 0o777 != 0o700 {return UNSAFE, false}
 	} else if !posix.S_ISREG(st.st_mode) || mode & 0o022 != 0 {
-		return false
+		return UNSAFE, false
 	}
 	for tree in apart {
-		if !job_roots_apart(path, tree) {return false}
+		switch job_roots_apart(path, tree) {
+		case .Apart:
+		case .Overlaps: return UNSAFE, false
+		case .Unknown: return ROOTS_UNKNOWN, true
+		case .Out_Of_Memory: return OUT_OF_MEMORY, true
+		}
 	}
-	return true
+	return "", false
 }
 
 // The grant comes from the command line alone.
@@ -232,8 +278,8 @@ spec_payload_workflow :: proc(payload, fallback: string) -> (workflow: string, r
 }
 
 // Everything a launch needs is checked here, before the first write. The
-// caller releases the plan. fatal means that memory ran out, which says nothing
-// about the job.
+// caller releases the plan. fatal means that memory ran out or a path could not
+// be checked, which says nothing about the job. The reason is then static.
 @(private)
 spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
 	config_root, store_root, workflow: string
@@ -247,14 +293,14 @@ spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: 
 		workflow, reason = spec_payload_workflow(start.payload, fallback)
 		if reason != "" {return {}, reason, false}
 		catalog_value := ctx.command.values[.Catalog_Root] if .Catalog_Root in ctx.command.present else "state"
-		store_ok, config_ok: bool
-		store_root, store_ok = sc.resolve_path(ctx.cwd, catalog_value, context.temp_allocator)
-		config_root, config_ok = sc.resolve_path(ctx.cwd, ".noko/config", context.temp_allocator)
-		if !store_ok || !config_ok {return {}, "unsafe catalog path", false}
+		scratch := job_probe().scratch
+		store_found, config_found: sc.Path_Result
+		store_root, store_found = sc.resolve_path_checked(ctx.cwd, catalog_value, scratch)
+		config_root, config_found = sc.resolve_path_checked(ctx.cwd, ".noko/config", scratch)
+		if store_found == .Out_Of_Memory || config_found == .Out_Of_Memory {return {}, OUT_OF_MEMORY, true}
+		if store_found != .Ok || config_found != .Ok {return {}, "unsafe catalog path", false}
 	}
-	if !job_roots_apart(ctx.job_root, store_root) || !job_roots_apart(ctx.job_root, config_root) {
-		return {}, "state root overlaps the workflow catalog", false
-	}
+	if why, broken := job_roots_reason(ctx.job_root, {store_root, config_root}); why != "" {return {}, why, broken}
 	// An unbound job may carry the message of a transport. A literal node that is
 	// exactly {{message}} receives it.
 	message: Job_Message
@@ -293,9 +339,8 @@ spec_authorize :: proc(ctx: ^Spec_Context, out: ^Spec_Prepared, config_root, sto
 	grant, built := spec_grant(ctx)
 	if !built {return "launch grant refused", false}
 	apart := [4]string{ctx.cwd, config_root, store_root, ctx.job_root}
-	if !spec_private_path(grant.executable, false, apart[:]) || !spec_private_path(grant.home, true, apart[:]) {
-		return "unsafe launch grant path", false
-	}
+	if reason, fatal = spec_private_path(grant.executable, false, apart[:]); reason != "" {return}
+	if reason, fatal = spec_private_path(grant.home, true, apart[:]); reason != "" {return}
 	if !flowrun.grant_valid(&grant) {return "launch grant refused", false}
 	if grant.standalone.active && out.plan.agents > 0 {
 		nodes := make([dynamic]string, context.temp_allocator)
@@ -561,8 +606,8 @@ spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
 		if !numeric || limit < 1 || limit > SERVE_LIMIT_MAX {return "invalid --limit"}
 		out.limit = int(limit)
 	}
-	path, resolved := spec_real_path(spec_joined(ctx.cwd, command.values[.Mock_Scenario]))
-	if !resolved {return "cannot read mock scenario"}
+	path, found := spec_real_path(spec_joined(ctx.cwd, command.values[.Mock_Scenario]), job_probe())
+	if found != .Real {return "cannot read mock scenario"}
 	document, ok := spec_document(path)
 	if !ok {return "cannot read mock scenario"}
 	provider, has_provider := spec_optional_text(document, "provider", DEFAULT_MOCK_NAME)

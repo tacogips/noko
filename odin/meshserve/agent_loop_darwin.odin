@@ -51,6 +51,9 @@ when ODIN_TEST {
 	// and the paths. No product build has these.
 	@(private, thread_local)
 	target_rows, target_copy: mem.Allocator
+	// The target lookups of this thread.
+	@(private, thread_local)
+	target_calls: int
 }
 
 // The enrolled main peer, or "" when there is none, in temporary storage. The
@@ -61,6 +64,7 @@ result_target :: proc(root: string) -> (string, store.Error) {
 	rows: mem.Allocator = context.allocator
 	arena: mem.Allocator = context.temp_allocator
 	when ODIN_TEST {
+		target_calls += 1
 		if target_rows.procedure != nil {rows = target_rows}
 		if target_copy.procedure != nil {arena = target_copy}
 	}
@@ -113,12 +117,29 @@ launch_claimed :: proc(s: ^Server, task: Sub_Task, drone_id: string) -> (launch:
 	return .Not_Recorded, settle_task(s.root, task.task_id, target, drone_id, refused, now_seconds())
 }
 
+// Whether every task is running under a drone that the runner proves live, so
+// that looking at them has no effect (meshrun.qnt, reconcile with mine and a
+// live drone). It asks only the witness, which settles nothing.
+@(private = "file")
+all_live :: proc(s: ^Server, tasks: []Unsettled) -> bool {
+	if s.runner.witness == nil || len(tasks) == 0 {return false}
+	for task in tasks {
+		if task.cancelling || task.drone_id == "" || !s.runner.witness(s.runner.ctx, task.drone_id) {return false}
+	}
+	return true
+}
+
 // Ask the drone of every claimed task what happened and record what is proven.
-// One failing task does not stop the others.
+// One failing task does not stop the others. quiet is true, with no target
+// lookup and no drone inspected, when look is given, the claimed tasks are all
+// of the open ones and each is proven live: nothing is then left to claim.
 @(private)
-reconcile :: proc(s: ^Server) -> store.Error {
+reconcile :: proc(s: ^Server, look: bool, open: i64) -> (quiet: bool, err: store.Error) {
+	// The read is over before any callback.
 	tasks := unsettled(s.root) or_return
-	if len(tasks) == 0 {return .None}
+	if len(tasks) == 0 {return false, .None}
+	if look && i64(len(tasks)) == open && all_live(s, tasks) {return true, .None}
+	// Read again for every look that may have an effect, never kept.
 	target := result_target(s.root) or_return
 	first := store.Error.None
 	for task in tasks {
@@ -141,7 +162,7 @@ reconcile :: proc(s: ^Server) -> store.Error {
 		}
 		if first == .None {first = failed}
 	}
-	return first
+	return false, first
 }
 
 // Claim pending tasks, oldest first, while a drone is free. The stop signal is
@@ -173,7 +194,10 @@ agent_pass :: proc(s: ^Server, stop: bool, force := false) -> (pass: Pass) {
 	// read ends before any callback or write.
 	pass.open, pass.err = open_count(s.root)
 	if pass.err != .None || pass.open == 0 {return}
-	pass.err = reconcile(s)
+	// A stop and a forced pass recover in full.
+	quiet: bool
+	quiet, pass.err = reconcile(s, !stop && !force, pass.open)
+	if quiet {return}
 	if !stop && pass.err == .None {
 		pass.err = claim_pending(s)
 	}
@@ -333,4 +357,48 @@ respond_agent :: proc(s: ^Server, method, path: string, body: []u8) -> (reply: R
 		return cancel_route(s, body), true
 	}
 	return {}, false
+}
+
+// Entries for the tests of a runner adapter, which cannot reach the private
+// steps of the server. No product build has them.
+when ODIN_TEST {
+	// A new sub node store in root with the task t-1 claimed for drone_id.
+	claim_for_test :: proc(root, drone_id: string) -> store.Error {
+		refusal, err := store.initialize(root, {env_id = "sub-1", role = .Sub, has_listen = true, listen = "100.64.0.1:4000", socket = "/tmp/ts.sock"}, false)
+		if refusal != .None {return .Unsafe}
+		if err != .None {return err}
+		prepare_sub_tasks(root) or_return
+		outcome := admit_task(root, {task_id = "t-1", topic = "topic:a", payload = "go"}, "", 1) or_return
+		if outcome != .Created {return .Corrupt}
+		claimed := claim_task(root, "t-1", drone_id, 1) or_return
+		return .None if claimed else .Corrupt
+	}
+
+	// The reconciliation of one full look of a server with runner over root.
+	reconcile_for_test :: proc(root: string, runner: Runner) -> store.Error {
+		s := Server{root = root, has_runner = true, runner = runner}
+		_, err := reconcile(&s, false, 0)
+		return err
+	}
+
+	// The phase of t-1 and its queued result, "" without one. The text is
+	// temporary.
+	result_for_test :: proc(root: string) -> (phase: Phase, record: string, err: store.Error) {
+		row, found := task_get(root, "t-1") or_return
+		if !found {return .Pending, "", .Corrupt}
+		db := open_read(root) or_return
+		defer close_db(db)
+		stmt := prepare(db, "SELECT CAST(payload AS TEXT) FROM outbox WHERE message_key = 'sub-result:t-1'", nil) or_return
+		defer sqlite3_finalize(stmt)
+		switch rc := sqlite3_step(stmt); rc {
+		case 100:
+			text, copied := column(stmt, 0)
+			if !copied {return .Pending, "", .Out_Of_Memory}
+			record = text
+		case 101:
+		case:
+			return .Pending, "", rc_error(rc)
+		}
+		return row.phase, record, .None
+	}
 }

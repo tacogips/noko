@@ -52,39 +52,145 @@ job_reply :: proc(text: string) -> int {
 	return 0
 }
 
-// The job root and both catalog directories must be separate trees. Inodes are
-// compared for every existing prefix, so case aliases are caught too.
+// Whether the job root and a catalog directory are separate trees. The zero value
+// is not an acceptance.
+@(private)
+Job_Apart :: enum u8 {
+	Unknown, // a stat failed, so nothing is proven
+	Apart,
+	Overlaps,
+	Out_Of_Memory,
+}
+
+// Follows links like stat(2) and returns .NONE or the reason it failed.
+// lifetime: path and st are borrowed for this call only.
+@(private)
+Job_Stat :: proc(path: cstring, st: ^posix.stat_t) -> posix.Errno
+
+// Follows links like realpath(3) and returns .NONE or the reason it failed.
+// lifetime: path and resolved are borrowed for this call only.
+@(private)
+Job_Resolve :: proc(path: cstring, resolved: ^[posix.PATH_MAX]u8) -> posix.Errno
+
+// What the path checks and the config read allocate from and ask.
+@(private)
+Job_Probe :: struct {
+	scratch: mem.Allocator,
+	stat:    Job_Stat,
+	resolve: Job_Resolve,
+}
+
+// Test seam: a set member replaces the temporary allocator, stat(2) or realpath(3).
+// lifetime: a test owns the data of the allocator and clears the seam before it
+// ends. The seam belongs to the thread that set it.
+when ODIN_TEST {
+	@(private, thread_local)
+	job_probe_seam: Job_Probe
+}
+
+@(private)
+job_stat :: proc(path: cstring, st: ^posix.stat_t) -> posix.Errno {
+	if posix.stat(path, st) == .OK {return .NONE}
+	return posix.errno()
+}
+
+@(private)
+job_resolve :: proc(path: cstring, resolved: ^[posix.PATH_MAX]u8) -> posix.Errno {
+	if posix.realpath(path, raw_data(resolved[:])) != nil {return .NONE}
+	return posix.errno()
+}
+
+@(private)
+job_probe :: proc() -> Job_Probe {
+	probe := Job_Probe{context.temp_allocator, job_stat, job_resolve}
+	when ODIN_TEST {
+		if job_probe_seam.scratch.procedure != nil {probe.scratch = job_probe_seam.scratch}
+		if job_probe_seam.stat != nil {probe.stat = job_probe_seam.stat}
+		if job_probe_seam.resolve != nil {probe.resolve = job_probe_seam.resolve}
+	}
+	return probe
+}
+
+// A component that is not there cannot be any directory.
+@(private)
+job_missing :: proc(code: posix.Errno) -> bool {
+	return code == .ENOENT || code == .ENOTDIR
+}
+
+// Inodes are compared for every existing prefix of path, so case aliases and
+// links are caught too.
 @(private = "file")
-job_prefix_matches :: proc(path, directory: string) -> bool {
-	target: posix.stat_t
-	if posix.stat(strings.clone_to_cstring(directory, context.temp_allocator), &target) != .OK {return false}
+job_prefix_relation :: proc(path, directory: string, probe: Job_Probe) -> Job_Apart {
+	target, st: posix.stat_t
+	name, failed := strings.clone_to_cstring(directory, probe.scratch)
+	if failed != nil {return .Out_Of_Memory}
+	if code := probe.stat(name, &target); code != .NONE {
+		return .Apart if job_missing(code) else .Unknown
+	}
 	for i in 1 ..= len(path) {
 		if i < len(path) && path[i] != '/' {continue}
-		st: posix.stat_t
-		if posix.stat(strings.clone_to_cstring(path[:i], context.temp_allocator), &st) != .OK {continue}
-		if st.st_dev == target.st_dev && st.st_ino == target.st_ino {return true}
+		name, failed = strings.clone_to_cstring(path[:i], probe.scratch)
+		if failed != nil {return .Out_Of_Memory}
+		if code := probe.stat(name, &st); code != .NONE {
+			if job_missing(code) {continue}
+			return .Unknown
+		}
+		if st.st_dev == target.st_dev && st.st_ino == target.st_ino {return .Overlaps}
 	}
-	return false
+	return .Apart
 }
 
 @(private)
-job_roots_apart :: proc(job, directory: string) -> bool {
-	return !catalog_run_nested(job, directory) && !job_prefix_matches(job, directory) && !job_prefix_matches(directory, job)
+job_roots_apart :: proc(job, directory: string) -> Job_Apart {
+	if catalog_run_nested(job, directory) {return .Overlaps}
+	probe := job_probe()
+	if found := job_prefix_relation(job, directory, probe); found != .Apart {return found}
+	return job_prefix_relation(directory, job, probe)
 }
 
-// The exact file text. Anything but a bounded regular UTF-8 file is refused.
+// An empty reason means that job is apart from every tree. fatal means that this
+// could not be decided, which says nothing about the job. Reasons are static.
+@(private)
+job_roots_reason :: proc(job: string, trees: []string) -> (reason: string, fatal: bool) {
+	for tree in trees {
+		switch job_roots_apart(job, tree) {
+		case .Apart:
+		case .Overlaps: return "state root overlaps the workflow catalog", false
+		case .Unknown: return ROOTS_UNKNOWN, true
+		case .Out_Of_Memory: return OUT_OF_MEMORY, true
+		}
+	}
+	return "", false
+}
+
+// The exact file text, from the scratch allocator of the probe. Anything but a
+// bounded regular UTF-8 file that was read and closed without error is refused.
 @(private)
 job_read_config :: proc(path: string) -> (string, bool) {
-	fd := posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.NONBLOCK, .CLOEXEC}, {})
+	scratch := job_probe().scratch
+	name, unnamed := strings.clone_to_cstring(path, scratch)
+	if unnamed != nil {return "", false}
+	fd := posix.open(name, {.NONBLOCK, .CLOEXEC}, {})
 	if fd < 0 {return "", false}
-	defer _ = posix.close(fd)
+	text, read := job_read_open(fd, scratch)
+	// The one close. It is not repeated after an error.
+	if posix.close(fd) != .OK || !read {return "", false}
+	return text, true
+}
+
+@(private = "file")
+job_read_open :: proc(fd: posix.FD, scratch: mem.Allocator) -> (string, bool) {
 	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) || st.st_size > CONFIG_LIMIT {return "", false}
-	data := make([]u8, int(st.st_size) + 1, context.temp_allocator)
+	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > CONFIG_LIMIT {return "", false}
+	data, failed := make([]u8, int(st.st_size) + 1, scratch)
+	if failed != nil {return "", false}
 	used := 0
 	for used < len(data) {
 		n := posix.read(fd, raw_data(data[used:]), uint(int(len(data)) - used))
-		if n < 0 {return "", false}
+		if n < 0 {
+			if posix.errno() == .EINTR {continue}
+			return "", false
+		}
 		if n == 0 {break}
 		used += int(n)
 	}
@@ -265,14 +371,15 @@ job_submit :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	if .Specialist_Config not_in command.present {return job_error("--specialist-config is required")}
 	if command.id == "" || !utf8.valid_string(command.id) {return job_error("invalid request id")}
 	catalog_value := command.values[.Catalog_Root] if .Catalog_Root in command.present else "state"
-	store_root, store_ok := sc.resolve_path(cwd, catalog_value, context.temp_allocator)
-	config_root, config_ok := sc.resolve_path(cwd, ".noko/config", context.temp_allocator)
-	if !store_ok || !config_ok {return job_error("unsafe catalog path")}
-	if !job_roots_apart(job_root, store_root) || !job_roots_apart(job_root, config_root) {
-		return job_error("state root overlaps the workflow catalog")
-	}
-	config_path, path_ok := sc.resolve_path(cwd, command.values[.Specialist_Config], context.temp_allocator)
-	if !path_ok {return job_error("unsafe specialist config path")}
+	scratch := job_probe().scratch
+	store_root, store_found := sc.resolve_path_checked(cwd, catalog_value, scratch)
+	config_root, config_found := sc.resolve_path_checked(cwd, ".noko/config", scratch)
+	if store_found == .Out_Of_Memory || config_found == .Out_Of_Memory {return job_error(OUT_OF_MEMORY)}
+	if store_found != .Ok || config_found != .Ok {return job_error("unsafe catalog path")}
+	if reason, _ := job_roots_reason(job_root, {store_root, config_root}); reason != "" {return job_error(reason)}
+	config_path, path_found := sc.resolve_path_checked(cwd, command.values[.Specialist_Config], scratch)
+	if path_found == .Out_Of_Memory {return job_error(OUT_OF_MEMORY)}
+	if path_found != .Ok {return job_error("unsafe specialist config path")}
 	config, read := job_read_config(config_path)
 	if !read {return job_error("cannot read specialist config")}
 	variables := strings.builder_make(context.temp_allocator)

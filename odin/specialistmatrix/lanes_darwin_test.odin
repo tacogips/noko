@@ -226,10 +226,12 @@ higher_handle_control :: proc(t: ^testing.T, before: testfds.Snapshot, second: p
 	low_held = false
 	expect_closed(t, low)
 	testing.expect_value(t, next_descriptor(t), next)
-	testing.expect(t, !testfds.same(t, before), "a leaked higher handle passed")
+	leaked, relisted := testfds.take()
+	testing.expect(t, relisted && !testfds.equal(before, leaked), "a leaked higher handle passed")
+	testfds.destroy(&leaked)
 	high_held = false
 	expect_closed(t, high)
-	testing.expect(t, testfds.same(t, before))
+	testing.expect(t, testfds.same(before))
 	return true
 }
 
@@ -238,6 +240,7 @@ expect_released :: proc(t: ^testing.T, f: ^Fixture, loc := #caller_location) {
 	testing.expect_value(t, f.root, "", loc = loc)
 	testing.expect(t, f.other.db == nil && f.lanes.lanes[.Intake].store.db == nil, loc = loc)
 	testing.expect(t, f.lanes.settings.config == nil && f.lanes.settings.root == "" && f.lanes.settings.open_directory == nil, loc = loc)
+	testing.expect(t, after_route_batch == nil, "the batch hook outlived the fixture", loc = loc)
 	testing.expect(t, test_poll == nil && test_send == nil && rival.store == nil && rival.key == "" && sends.calls == 0, loc = loc)
 	info: posix.stat_t
 	gone := posix.lstat(cstring(&f.saved[0]), &info) != .OK && posix.errno() == .ENOENT
@@ -252,17 +255,17 @@ a_failed_setup_keeps_nothing :: proc(t: ^testing.T) {
 	warm: Fixture
 	if !fixture(t, &warm) {return}
 	discard(&warm)
-	before, listed := testfds.take(t)
-	if !listed {return}
+	before, listed := testfds.take()
+	if !testing.expect(t, listed, "the open descriptors were not listed") {return}
 	defer testfds.destroy(&before)
 	// A second handle that cannot be had leaves the first one closed.
 	testing.expect(t, !higher_handle_control(t, before, proc(low: posix.FD) -> posix.FD {return -1}))
-	testing.expect(t, testfds.same(t, before), "the first handle stayed open")
+	testing.expect(t, testfds.same(before), "the first handle stayed open")
 	testing.expect(t, higher_handle_control(t, before, open_high))
 	// Under a low limit no real handle passes the old cutoff, so a number above
 	// it is added to a list.
-	above, copied := testfds.take(t)
-	if !copied {return}
+	above, copied := testfds.take()
+	if !testing.expect(t, copied, "the open descriptors were not listed") {return}
 	defer testfds.destroy(&above)
 	testing.expect(t, testfds.equal(before, above))
 	_, unadded := append(&above.numbers, 4096)
@@ -272,11 +275,13 @@ a_failed_setup_keeps_nothing :: proc(t: ^testing.T) {
 		testing.expect(t, !fixture_build(&f, stop))
 		testing.expect_value(t, f.reached, stop)
 		expect_released(t, &f)
-		testing.expect(t, testfds.same(t, before))
+		testing.expect(t, testfds.same(before))
 		if !fixture(t, &f) {return}
+		after_route_batch = watch_batch
 		discard(&f)
 		discard(&f)
 		expect_released(t, &f)
+		testing.expect(t, testfds.same(before), "the retry kept a descriptor")
 	}
 	// A directory callback that cannot copy its path opens nothing.
 	defer paths = {}
@@ -288,10 +293,13 @@ a_failed_setup_keeps_nothing :: proc(t: ^testing.T) {
 		testing.expect_value(t, paths.opens, refused - 1)
 		testing.expect_value(t, f.reached, refused == 1 ? Stop.Rooted : Stop.First_Store)
 		expect_released(t, &f)
-		testing.expect(t, testfds.same(t, before))
+		testing.expect(t, testfds.same(before))
 		paths = {}
 		if !fixture(t, &f) {return}
+		after_route_batch = watch_batch
 		discard(&f)
+		expect_released(t, &f)
+		testing.expect(t, testfds.same(before), "the retry kept a descriptor")
 	}
 }
 

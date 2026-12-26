@@ -8,8 +8,9 @@ them and compile nothing. Without it each package is compiled once.
 
 For each mutant odin/ is copied to SCRATCH, vendor/ is linked and
 each anchor, which must occur exactly once, is replaced. A mutant must still
-compile and must fail with its label. The checkout is never edited. At most two
-mutants run at once.
+compile; the named test selected alone from its binary must be recorded as
+Failed, and a CLI case must fail with its label. The checkout is never edited.
+At most two mutants run at once.
 """
 import os
 import shutil
@@ -23,6 +24,7 @@ sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
 import clean_tests  # noqa: E402
+import mutant_tests  # noqa: E402
 import verdicts  # noqa: E402
 verdicts.refuse_optimized()
 WORK = Path(sys.argv[1]).resolve()
@@ -78,11 +80,6 @@ def run(argv, cwd, env=None):
     return done.returncode, done.stdout + done.stderr
 
 
-def test_argv(package, test, out):
-    return ["odin", "test", f"odin/{package}", *check_modes.plain(), f"-define:ODIN_TEST_NAMES={PACKAGES[package]}.{test}",
-            "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{out}"]
-
-
 def one(mutant):
     name, edits, controls = mutant
     base = WORK / name.split()[0]
@@ -93,11 +90,10 @@ def one(mutant):
     for file, anchor, replacement in edits:
         verdicts.replace_once(tree / file, anchor, replacement, name)
     binary = None
+    mutants = mutant_tests.Mutants(run)
     for i, control in enumerate(controls):
         if control[0] == "unit":
-            code, output = run(test_argv(control[1], control[2], base / f"test-{i}"), tree)
-            # "Finished" proves that the mutant compiled and the test ran.
-            verdicts.killed(name, code, output, "Finished 1 test", control[2])
+            mutants.kill(name, tree, control[1], f"{PACKAGES[control[1]]}.{control[2]}", base / f"test-{i}")
         else:
             if binary is None:
                 binary = base / "noko"
@@ -110,6 +106,9 @@ def one(mutant):
 
 
 def main():
+    broken = mutant_tests.controls()
+    if broken:
+        sys.exit(f"mutant verdict controls: {broken}")
     WORK.mkdir(parents=True, exist_ok=True)
     if any(WORK.iterdir()):
         sys.exit(f"scratch is not empty: {WORK}")

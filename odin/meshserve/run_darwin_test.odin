@@ -4,6 +4,7 @@ package meshserve
 
 import store "../meshstore"
 import "../specialistcli"
+import "../sqlitefile"
 import "base:intrinsics"
 import "core:fmt"
 import "core:mem"
@@ -245,7 +246,7 @@ stopped_inside_the_topic_check :: proc(t: ^testing.T, direct: bool) {
 	phase, found := phase_of(t, f.root, "t-1")
 	testing.expect(t, found)
 	testing.expect_value(t, phase, Phase.Pending)
-	testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+	expect_no_row(t, f.root, "sub-result:t-1")
 
 	intrinsics.atomic_store(&stop_flag, false)
 	next := Fake{accept = true, view = .Live}
@@ -276,7 +277,7 @@ a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure :: proc(t: ^testing
 	testing.expect_value(t, fake.starts, 0)
 	first, _ := phase_of(t, f.root, "t-1")
 	testing.expect_value(t, first, Phase.Running)
-	testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+	expect_no_row(t, f.root, "sub-result:t-1")
 	second, _ := phase_of(t, f.root, "t-2")
 	testing.expect_value(t, second, Phase.Pending)
 	free_all(context.temp_allocator)
@@ -295,7 +296,7 @@ cancel_follows_the_phase :: proc(t: ^testing.T) {
 	pending := post(&s, "/sub/cancel", `{"task_id":"t-1"}`)
 	testing.expect_value(t, pending.status, 200)
 	testing.expect(t, strings.has_prefix(pending.body, `{"task_id":"t-1","result":"cancel_ack","stopped_at_ms":`))
-	testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+	expect_no_row(t, f.root, "sub-result:t-1")
 	phase, _ := phase_of(t, f.root, "t-1")
 	testing.expect_value(t, phase, Phase.Terminal)
 	testing.expect_value(t, post(&s, "/sub/cancel", `{"task_id":"t-1"}`).body, `{"task_id":"t-1","result":"already_terminal"}`)
@@ -728,7 +729,7 @@ a_recorded_launch_failure_is_final_and_never_relaunched :: proc(t: ^testing.T) {
 		testing.expect_value(t, blind.live, 0)
 		running, _ := phase_of(t, f.root, "t-1")
 		testing.expect_value(t, running, Phase.Running)
-		testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+		expect_no_row(t, f.root, "sub-result:t-1")
 		// The lost owner is settled once.
 		fake.view, fake.state = .Settled, "Unknown"
 		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
@@ -811,7 +812,7 @@ a_result_that_does_not_fit_in_memory_is_not_recorded :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, store.Error.Out_Of_Memory)
 		phase, _ := phase_of(t, f.root, "t-1")
 		testing.expect_value(t, phase, Phase.Running)
-		testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+		expect_no_row(t, f.root, "sub-result:t-1")
 	}
 	testing.expect(t, failures >= 3, "too few allocations were failed")
 	testing.expect_value(t, digests_taken, 1)
@@ -923,4 +924,292 @@ a_swapped_database_is_refused_before_any_task_write :: proc(t: ^testing.T) {
 	_, found, err := claim_oldest(own.root, "drone-one", 1)
 	testing.expect(t, found && err == .None)
 	free_all(context.temp_allocator)
+}
+
+// NULL and a text that SQLite could not give are not the empty text: the probe
+// fails, and the pending task whose payload is lost is not claimed. The retry
+// launches it once.
+@(test)
+a_missing_column_is_not_an_empty_one :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
+	f: Mesh_Fixture
+	if !mesh_fixture(t, &f) {return}
+	defer mesh_done(&f)
+	db, err := open_db(f.root)
+	if !testing.expect_value(t, err, store.Error.None) || !testing.expect(t, db != nil) {return}
+	rows, steps, ok := visit(db, "SELECT NULL", 0)
+	testing.expect(t, !ok && rows == "" && steps == 0, "NULL was read as text")
+	rows, steps, ok = visit(db, "SELECT ''", 0)
+	testing.expect(t, ok && rows == "" && steps > 0, "the empty text was refused")
+	close_db(db)
+
+	fake := Fake{accept = true, view = .Live}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 1)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+	queued := outbox_row(t, f.root, "sub-task:t-1")
+	testing.expect_value(t, queued, "go")
+	defer column_lost = ""
+	column_lost = "go"
+	{
+		// A failed open would look like the failed probe that is wanted, and
+		// close_db takes no nil. The reader closes before the pass.
+		probe, perr := open_db(f.root)
+		if !testing.expect_value(t, perr, store.Error.None) || !testing.expect(t, probe != nil) {return}
+		defer close_db(probe)
+		rows, steps, ok = visit(probe, "SELECT payload FROM sub_tasks", 0)
+		testing.expect(t, !ok && rows == "" && steps == 0, "a lost text was measured")
+	}
+	// A row whose text is lost, or whose step fails, is not an absent row.
+	_, present, lost := read_value(f.root, OUTBOX_PAYLOAD, "sub-task:t-1")
+	testing.expect(t, present, "a refused copy read as absence")
+	testing.expect_value(t, lost, store.Error.Out_Of_Memory)
+	_, _, stepped := read_value(f.root, "SELECT abs(-9223372036854775808) WHERE ?1 <> ''", "sub-task:t-1")
+	testing.expect(t, stepped != .None, "a failed step read as absence")
+	text, there, read := read_value(f.root, "SELECT '' WHERE ?1 <> ''", "sub-task:t-1")
+	testing.expect(t, there && text == "" && read == .None, "an empty value was not found")
+	_, there, read = read_value(f.root, OUTBOX_PAYLOAD, "sub-task:none")
+	testing.expect(t, !there && read == .None, "a missing row was found")
+	testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.Out_Of_Memory)
+	column_lost = ""
+	testing.expect_value(t, fake.starts, 0)
+	phase, _ := phase_of(t, f.root, "t-1")
+	testing.expect_value(t, phase, Phase.Pending)
+	testing.expect_value(t, outbox_row(t, f.root, "sub-task:t-1"), "go")
+	expect_no_row(t, f.root, "sub-result:t-1")
+
+	testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+	testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+	testing.expect_value(t, fake.starts, 1)
+	testing.expect(t, fake.seen)
+}
+
+// Admission, cancel, claim and settlement under each way a commit can fail.
+// What is read back is the old state or the committed one, a commit that ended
+// the transaction is indeterminate, nothing starts on an uncertain claim, and
+// one launch and one result remain.
+@(test)
+an_uncertain_commit_is_never_a_success :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the roots
+	defer commit_fault = .None
+	UNCERTAIN :: `{"error":"the change may be committed, inspect the mesh state before another change"}`
+	PLAIN :: `{"error":"mesh store io failed"}`
+	for fault in ([3]Commit_Fault{.Refused, .Rolled_Back, .Committed}) {
+		f: Mesh_Fixture
+		if !mesh_fixture(t, &f) {return}
+		defer mesh_done(&f)
+		fake := Fake{accept = true, view = .Live}
+		defer fake_release(&fake)
+		s := fake_server(&f, &fake, 4)
+		stored := fault == .Committed
+		failed := store.Error.IO if fault == .Refused else store.Error.Indeterminate
+		body := PLAIN if fault == .Refused else UNCERTAIN
+
+		commit_fault = fault
+		admitted := post(&s, "/sub/task", TASK_ONE)
+		testing.expect_value(t, admitted.status, 500)
+		testing.expect_value(t, admitted.body, body)
+		_, found := phase_of(t, f.root, "t-1")
+		testing.expect_value(t, found, stored)
+		_, present_sub_task_1 := outbox_row(t, f.root, "sub-task:t-1")
+		testing.expect_value(t, present_sub_task_1, stored)
+		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, stored ? 409 : 201)
+
+		// A pending task that is cancelled: the second one, so that the first
+		// goes on.
+		testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+		commit_fault = fault
+		cancelled := post(&s, "/sub/cancel", `{"task_id":"t-2"}`)
+		testing.expect_value(t, cancelled.status, 500)
+		testing.expect_value(t, cancelled.body, body)
+		second, _ := phase_of(t, f.root, "t-2")
+		testing.expect_value(t, second, stored ? Phase.Terminal : Phase.Pending)
+		again := post(&s, "/sub/cancel", `{"task_id":"t-2"}`)
+		testing.expect_value(t, again.status, 200)
+		testing.expect(t, strings.contains(again.body, stored ? "already_terminal" : "cancel_ack"), again.body)
+
+		// The claim: nothing starts, and the next passes recover and start once.
+		commit_fault = fault
+		testing.expect_value(t, agent_pass(&s, false, true).err, failed)
+		testing.expect_value(t, fake.starts, 0)
+		claimed, _ := phase_of(t, f.root, "t-1")
+		testing.expect_value(t, claimed, stored ? Phase.Running : Phase.Pending)
+		fake.view = .Absent
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		fake.view = .Live
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		testing.expect_value(t, fake.starts, 1)
+
+		// The named claim alone. The other three commits are below.
+		{
+			g: Mesh_Fixture
+			if !mesh_fixture(t, &g) {return}
+			defer mesh_done(&g)
+			other := Fake{accept = true, view = .Live}
+			defer fake_release(&other)
+			gs := fake_server(&g, &other, 4)
+			if !testing.expect_value(t, post(&gs, "/sub/task", TASK_ONE).status, 201) {return}
+			commit_fault = fault
+			taken, terr := claim_task(g.root, "t-1", "drone-1", 1)
+			testing.expect_value(t, commit_fault, Commit_Fault.None)
+			testing.expect(t, !taken, "an uncertain claim was taken")
+			testing.expect_value(t, terr, failed)
+			testing.expect_value(t, other.starts, 0)
+			expect_no_row(t, g.root, "sub-result:t-1")
+			kept, listed := phase_of(t, g.root, "t-1")
+			testing.expect(t, listed)
+			testing.expect_value(t, kept, stored ? Phase.Running : Phase.Pending)
+			{
+				reader, rerr := open_db(g.root)
+				if !testing.expect_value(t, rerr, store.Error.None) {return}
+				defer close_db(reader)
+				runs, aerr := number(reader, "SELECT count(*) FROM sub_runs WHERE task_id = 't-1'")
+				intended, berr := number(reader, "SELECT count(*) FROM sub_runs WHERE task_id = 't-1' AND drone_id = 'drone-1' AND attempt_id = 1")
+				testing.expect(t, aerr == .None && berr == .None)
+				testing.expect_value(t, runs, i64(stored ? 1 : 0))
+				testing.expect_value(t, intended, runs)
+			}
+			// A stored claim names a drone that was never launched.
+			other.view = .Absent
+			testing.expect_value(t, agent_pass(&gs, false, true).err, store.Error.None)
+			other.view = .Live
+			testing.expect_value(t, agent_pass(&gs, false, true).err, store.Error.None)
+			testing.expect_value(t, agent_pass(&gs, false, true).err, store.Error.None)
+			testing.expect_value(t, other.starts, 1)
+			kept, _ = phase_of(t, g.root, "t-1")
+			testing.expect_value(t, kept, Phase.Running)
+		}
+
+		// The settlement: the whole task and its result, or neither.
+		fake.view, fake.state, fake.answer, fake.live, fake.finished = .Settled, "Completed", "done", 0, true
+		commit_fault = fault
+		testing.expect_value(t, agent_pass(&s, false, true).err, failed)
+		settled, _ := phase_of(t, f.root, "t-1")
+		testing.expect_value(t, settled, stored ? Phase.Terminal : Phase.Running)
+		_, present_sub_result_1 := outbox_row(t, f.root, "sub-result:t-1")
+		testing.expect_value(t, present_sub_result_1, stored)
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		record, recorded := outbox_row(t, f.root, "sub-result:t-1")
+		testing.expect(t, recorded)
+		testing.expect(t, strings.contains(record, `"status":"Completed"`), record)
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		repeated, still_recorded := outbox_row(t, f.root, "sub-result:t-1")
+		testing.expect(t, still_recorded)
+		testing.expect_value(t, repeated, record)
+		testing.expect_value(t, fake.starts, 1)
+
+		// The other three commits: the setup of the tables, the cancel of a
+		// claimed task and the end of one that was never launched.
+		commit_fault = fault
+		testing.expect_value(t, prepare_sub_tasks(f.root), failed)
+		testing.expect_value(t, prepare_sub_tasks(f.root), store.Error.None)
+		testing.expect_value(t, post(&s, "/sub/task", `{"task_id":"t-3","topic":"topic:a","payload":"go"}`).status, 201)
+		taken, terr := claim_task(f.root, "t-3", "drone-3", 1)
+		testing.expect_value(t, terr, store.Error.None)
+		testing.expect(t, taken)
+		commit_fault = fault
+		_, _, cerr := cancel_task(f.root, "t-3", 1)
+		testing.expect_value(t, cerr, failed)
+		third, _ := phase_of(t, f.root, "t-3")
+		testing.expect_value(t, third, stored ? Phase.Cancelling : Phase.Running)
+		commit_fault = fault
+		testing.expect_value(t, not_launched(f.root, "t-3", "", 1), failed)
+		third, _ = phase_of(t, f.root, "t-3")
+		testing.expect_value(t, third, stored ? Phase.Terminal : Phase.Running)
+		_, present_sub_result_3 := outbox_row(t, f.root, "sub-result:t-3")
+		testing.expect_value(t, present_sub_result_3, stored)
+	}
+}
+
+// Task readers and writers refuse what the store refuses beside the database,
+// before SQLite opens it, and set what the store sets. The largest legal payload
+// passes and a longer row is never delivered.
+@(test)
+task_connections_check_sidecars_and_settings :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the roots
+	defer store.fail_sidecar_for_test("")
+	f: Mesh_Fixture
+	if !mesh_fixture(t, &f) {return}
+	defer mesh_done(&f)
+	fake := Fake{accept = true, view = .Live}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 4)
+
+	Sidecar :: struct {
+		name: string,
+		want: store.Error,
+	}
+	for c in ([3]Sidecar{{"mesh.sqlite-journal", .Unsafe}, {"mesh.sqlite-wal", .Unsupported}, {"mesh.sqlite-shm", .Unsupported}}) {
+		full, unjoined := strings.concatenate({f.root, "/mesh/", c.name}, context.temp_allocator)
+		if !testing.expect(t, unjoined == nil) {return}
+		path, unnamed := strings.clone_to_cstring(full, context.temp_allocator)
+		if !testing.expect(t, unnamed == nil) {return}
+		target, untargeted := strings.clone_to_cstring(f.root, context.temp_allocator)
+		if !testing.expect(t, untargeted == nil) {return}
+		if !testing.expect_value(t, posix.symlink(target, path), posix.result.OK) {return}
+		db_opens = 0
+		_, reader := open_count(f.root)
+		testing.expect_value(t, reader, c.want)
+		_, writer := admit_task(f.root, {task_id = "t-1", topic = "topic:a", payload = "go"}, "", 1)
+		testing.expect_value(t, writer, c.want)
+		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 500)
+		testing.expect_value(t, db_opens, 0)
+		testing.expect_value(t, posix.unlink(path), posix.result.OK)
+
+		store.fail_sidecar_for_test(c.name)
+		_, uncertain := open_count(f.root)
+		testing.expect_value(t, uncertain, store.Error.IO)
+		testing.expect_value(t, db_opens, 0)
+		store.fail_sidecar_for_test("")
+		_, retried := open_count(f.root)
+		testing.expect_value(t, retried, store.Error.None)
+		testing.expect_value(t, db_opens, 1)
+	}
+
+	{
+		db, err := open_read(f.root)
+		if !testing.expect_value(t, err, store.Error.None) {return}
+		defer close_db(db)
+		Setting :: struct {
+			sql:  cstring,
+			want: i64,
+		}
+		for c in ([5]Setting{{"PRAGMA foreign_keys", 1}, {"PRAGMA trusted_schema", 0}, {"PRAGMA synchronous", 2}, {"PRAGMA fullfsync", 1}, {"PRAGMA busy_timeout", 5000}}) {
+			value, verr := number(db, c.sql)
+			testing.expect_value(t, verr, store.Error.None)
+			testing.expectf(t, value == c.want, "%s is %d", c.sql, value)
+		}
+		testing.expect_value(t, store.length_limit_for_test(db), 1 << 20)
+	}
+
+	longest, unrepeated := strings.repeat("x", MAX_PAYLOAD, context.temp_allocator)
+	if !testing.expect(t, unrepeated == nil && len(longest) == MAX_PAYLOAD) {return}
+	admitted, aerr := admit_task(f.root, {task_id = "t-1", topic = "topic:a", payload = longest}, "", 4)
+	testing.expect_value(t, aerr, store.Error.None)
+	testing.expect_value(t, admitted, Admit_Outcome.Created)
+	task, found, cerr := claim_oldest(f.root, "drone-1", 1)
+	testing.expect_value(t, cerr, store.Error.None)
+	testing.expect(t, found)
+	testing.expect_value(t, len(task.payload), MAX_PAYLOAD)
+
+	// Only a writer without the cap can make a longer row.
+	full, unjoined := strings.concatenate({f.root, "/mesh/mesh.sqlite"}, context.temp_allocator)
+	if !testing.expect(t, unjoined == nil) {return}
+	file, unnamed := strings.clone_to_cstring(full, context.temp_allocator)
+	if !testing.expect(t, unnamed == nil) {return}
+	{
+		raw: rawptr
+		opened := sqlite3_open_v2(file, &raw, OPEN_FLAGS, sqlitefile.VFS)
+		// A failed open may still give a handle, which is closed here once.
+		defer if raw != nil {sqlite3_close(raw)}
+		if !testing.expect_value(t, opened, 0) || !testing.expect(t, raw != nil) {return}
+		if !testing.expect_value(t, run(raw, "INSERT INTO sub_tasks(task_id, topic, payload, status, created_at) VALUES('big', 'topic:a', printf('%.*c', 2097152, 'x'), 'pending', 2)"), store.Error.None) {return}
+		length, lerr := number(raw, "SELECT length(payload) FROM sub_tasks WHERE task_id = 'big'")
+		if !testing.expect(t, lerr == .None && length == 2097152, "the long row was not stored") {return}
+	}
+	_, oversized, oerr := claim_oldest(f.root, "drone-2", 3)
+	testing.expect_value(t, oerr, store.Error.IO)
+	testing.expect(t, !oversized)
+	kept, _ := phase_of(t, f.root, "big")
+	testing.expect_value(t, kept, Phase.Pending)
 }
