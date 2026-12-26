@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import selectors
 import shutil
 import signal
 import struct
@@ -29,22 +30,65 @@ import check_modes  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/voice"
 TESTS = ROOT / "tests/voice"
-UNIT_TESTS = 17
-WITNESSES = 13
+UNIT_TESTS = 31
+WITNESSES = 16
 SEEDS = 20
-# mutant: replay field that must differ
-MUTANTS = {"comparator": "active", "odd_length": "status", "cap": "status", "reorder": "seg",
-           "double_flush": "emitted", "missing_reap": "reaped"}
+# mutant: the named witness that must fail, and the replay field that differs
+MUTANTS = {"comparator": ("full_scale_run", "active"), "odd_length": ("fragmented_frame_run", "status"),
+           "cap": ("split_run", "status"), "reorder": ("pre_roll_order_run", "seg"),
+           "double_flush": ("single_flush_run", "emitted"), "missing_reap": ("reap_run", "reaped"),
+           "missing_stderr_close": ("reap_run", "errOpen"), "drop_pending": ("split_window_run", "pend"),
+           "ignore_sink": ("failed_sink_run", "status"), "lost_frame": ("fragmented_frame_run", "frames"),
+           "short_frame": ("fragmented_frame_run", "delivered")}
 HELP = ("Usage: noko voice <listen|devices>\n\n  listen  Capture speech to an inbox\n  devices  List input devices\n\n"
         "Listen options: --inbox <dir> --device <uid> --threshold-db --min-speech-ms --silence-ms "
         "--max-utterance-ms --pre-roll-ms --retain-seconds --voice-processing <true|false> (default: true)\n").encode()
 HEADER = b'{"protocol":1,"sampleRate":16000,"channels":1,"format":"s16le"}\n'
 SHORT = ["--min-speech-ms", "10", "--silence-ms", "10", "--pre-roll-ms", "0"]
+# One protocol step of a launched noko, and the wait for processes that a failed
+# case left behind. The latter outlasts the fixture's own 120 second lifetime.
+PROTOCOL_S = 30
+FALLBACK_S = 150
 
 
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
+
+
+def mismatch(status, text, trace, field, at=None, values=None):
+    """True only for a replay that failed on this field of this trace.
+
+    at is (step, action) and values is (expected, actual), when they are fixed."""
+    step, action = (str(at[0]), re.escape(at[1])) if at else (r"\d+", r"\S+")
+    expected, actual = map(re.escape, values) if values else (r".+?", r".+")
+    header = rf"^{re.escape(str(trace))} step {step} action {action} kind STATE_MISMATCH$"
+    line = rf"^  field {re.escape(field)}: expected {expected} actual {actual}$"
+    found = re.search(header, text, re.M)
+    # The field must belong to this failure, so it is sought after its header.
+    return status == 1 and found is not None and re.search(line, text[found.end():], re.M) is not None
+
+
+def matcher_controls():
+    head = "/e/t.itf.json step 3 action release kind STATE_MISMATCH\n  detail: d\n"
+    good = head + "  field errOpen: expected true actual false\n  replay: r /e/t.itf.json\n"
+    fixed = ((3, "release"), ("true", "false"))
+    require(mismatch(1, good, "/e/t.itf.json", "errOpen", *fixed), "a scalar difference was refused")
+    lists = head + "  field emittedLengths: expected [2] actual []\n  field emitted: expected [200, 200] actual []\n"
+    require(mismatch(1, lists, "/e/t.itf.json", "emitted"), "a list difference was refused")
+    for status, text, field in (
+            (1, "/e/t.itf.json\n", "errOpen"),
+            (1, "  replay: /w/replay-drop_pending /e/t.itf.json\n", "pend"),
+            (1, "/e/t.itf.json step 3 action ? kind DECODE\n  detail: errOpen\n", "errOpen"),
+            (1, good, "reaped"),
+            (1, head + "  field emittedLengths: expected [2] actual []\n", "emitted"),
+            (0, good, "errOpen"),
+            (2, good, "errOpen"),
+            (3, good, "errOpen")):
+        require(not mismatch(status, text, "/e/t.itf.json", field), f"accepted {status} {field} {text!r}")
+    require(not mismatch(1, good, "/e/t.itf.json", "errOpen", (4, "release")), "accepted the wrong step")
+    require(not mismatch(1, good, "/e/t.itf.json", "errOpen", (3, "release"), ("false", "true")),
+            "accepted inverted values")
 
 
 def samples(*runs):
@@ -93,6 +137,252 @@ def alive(pid):
     return True
 
 
+def zombie(pid):
+    """True once the process has exited and is not yet reaped."""
+    done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=PROTOCOL_S)
+    return done.stdout.strip().startswith(b"Z")
+
+
+class Owned:
+    """Owns one launch from spawn until it is collected. Every wait is bounded.
+
+    Signals go only to the direct child, never to an id read from a log."""
+
+    # Replaced only by owned_controls, which starts no process.
+    popen = staticmethod(subprocess.Popen)
+    selector_type = staticmethod(selectors.DefaultSelector)
+    read = staticmethod(os.read)
+    grace = 15
+
+    def __init__(self, case, argv, stdout=subprocess.PIPE, preexec_fn=None):
+        self.case, self.argv, self.stdout, self.preexec_fn = case, argv, stdout, preexec_fn
+        self.process, self.selector, self.data = None, None, {}
+
+    def __enter__(self):
+        # Owned from here: whatever fails next goes through abandon.
+        self.process = self.popen(self.argv, stdin=subprocess.DEVNULL, stdout=self.stdout,
+                                  stderr=subprocess.PIPE, env=self.case.env, cwd=self.case.cwd,
+                                  preexec_fn=self.preexec_fn)
+        try:
+            self.selector = self.selector_type()
+            for name in ("stdout", "stderr"):
+                stream = getattr(self.process, name)
+                if stream is not None:
+                    self.data[name] = bytearray()
+                    self.selector.register(stream, selectors.EVENT_READ, name)
+        except BaseException:
+            self.abandon()
+            raise
+        return self
+
+    def __exit__(self, kind, error, trace):
+        if kind is not None:
+            self.abandon()
+            return False
+        try:
+            self.release()
+            # The strict check comes first: waiting longer would let the
+            # fixture's own lifetime hide a member that noko never killed.
+            self.case.settled()
+        except BaseException:
+            try:
+                self.case.account()
+            except Exception as extra:
+                print("cleanup:", extra, flush=True)
+            raise
+        return False
+
+    def abandon(self):
+        """Cleanup after a failure. The triggering error is the one that is
+        reported, so secondary errors are only printed."""
+        for step in (self.release, self.case.account):
+            try:
+                step()
+            except Exception as extra:
+                print("cleanup:", extra, flush=True)
+
+    def pump(self, seconds):
+        """Drains both pipes, keeping every byte."""
+        if self.selector is None or not self.selector.get_map():
+            time.sleep(min(seconds, 0.01))
+            return
+        for key, _ in self.selector.select(seconds):
+            chunk = self.read(key.fileobj.fileno(), 65536)
+            if chunk:
+                self.data[key.data] += chunk
+            else:
+                self.selector.unregister(key.fileobj)
+
+    def until(self, done, seconds, what):
+        deadline = time.monotonic() + seconds
+        while not done():
+            left = deadline - time.monotonic()
+            require(left > 0, f"{self.case.root.name} {self.argv[1:]}: no {what} within {seconds}s: "
+                              f"{bytes(self.data.get('stderr', b''))[:300]!r}")
+            self.pump(min(left, 0.05))
+
+    def ready(self):
+        marker = self.case.libexec / "ready"
+        self.until(lambda: marker.exists() or self.process.poll() is not None, PROTOCOL_S, "helper readiness")
+        require(marker.exists() and self.process.poll() is None, "helper never became ready")
+
+    def first_line(self, seconds=PROTOCOL_S):
+        """The whole first line. What follows it stays for finish."""
+        self.until(lambda: b"\n" in self.data["stdout"] or not self.selector.get_map(), seconds, "first line")
+        line, newline, rest = bytes(self.data["stdout"]).partition(b"\n")
+        require(newline, f"{self.case.root.name}: ended without a first line: {line[:200]!r}")
+        self.data["stdout"] = bytearray(rest)
+        return line + newline
+
+    def finish(self, seconds=PROTOCOL_S):
+        self.until(lambda: not self.selector.get_map() and self.process.poll() is not None, seconds, "exit")
+        stdout = self.data.get("stdout")
+        return subprocess.CompletedProcess(self.argv[1:], self.process.returncode,
+                                           None if stdout is None else bytes(stdout), bytes(self.data["stderr"]))
+
+    def cancel(self):
+        """Asks a running child to cancel and drains it for a bounded time."""
+        if self.process.poll() is not None:
+            return
+        self.process.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + self.grace
+        while self.process.poll() is None and time.monotonic() < deadline:
+            self.pump(0.05)
+
+    def collect(self):
+        """Kills a child that is still running and waits for it."""
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=PROTOCOL_S)
+
+    def release(self):
+        """Collects the child and closes every handle. No failed step skips a
+        later one. The first error is raised and the others are printed."""
+        handles = (self.selector, self.process.stdout, self.process.stderr)
+        errors = []
+        for step in (self.cancel, self.collect, *(h.close for h in handles if h is not None)):
+            try:
+                step()
+            except BaseException as error:
+                errors.append(error)
+        for extra in errors[1:]:
+            print("cleanup:", extra, flush=True)
+        if errors:
+            raise errors[0]
+
+
+class FakeStream:
+    def __init__(self, number):
+        self.number, self.closed = number, False
+
+    def fileno(self):
+        return self.number
+
+    def close(self):
+        self.closed = True
+
+
+class FakeProcess:
+    """A child that ignores SIGINT and ends only when killed."""
+
+    def __init__(self, returncode=None):
+        self.returncode, self.signals, self.kills, self.waits = returncode, [], 0, 0
+        self.stdout, self.stderr = FakeStream(1), FakeStream(2)
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, number):
+        self.signals.append(number)
+
+    def kill(self):
+        self.kills += 1
+        self.returncode = -signal.SIGKILL
+
+    def wait(self, timeout):
+        self.waits += 1
+        require(self.returncode is not None, "waited for a child that was not killed")
+        return self.returncode
+
+
+class FakeSelector:
+    def __init__(self, fail):
+        self.fail, self.streams, self.closed = fail, {}, False
+
+    def register(self, stream, events, name):
+        if self.fail == "register" and self.streams:
+            raise OSError("injected register")
+        self.streams[stream] = selectors.SelectorKey(stream, stream.fileno(), events, name)
+
+    def unregister(self, stream):
+        del self.streams[stream]
+
+    def get_map(self):
+        return self.streams
+
+    def select(self, seconds):
+        if self.fail == "select":
+            raise OSError("injected select")
+        return [(key, selectors.EVENT_READ) for key in self.streams.values()]
+
+    def close(self):
+        self.closed = True
+
+
+class FakeCase:
+    env, cwd = {}, None
+
+    def __init__(self):
+        self.accounted, self.checked = 0, 0
+
+    def account(self):
+        self.accounted += 1
+
+    def settled(self):
+        self.checked += 1
+
+
+def owned_controls():
+    """Forced failures of setup and cleanup, without any process: the child is
+    killed and collected, every handle closed and the first error reported."""
+
+    def read_fails(number, size):
+        raise OSError("injected read")
+
+    # fault, body error, expected error, returncode before release
+    rows = (("register", None, "injected register", None),
+            ("select", ValueError("body failed"), "body failed", None),
+            ("read", ValueError("body failed"), "body failed", None),
+            ("select", None, "injected select", None),
+            ("read", None, "injected read", None),
+            (None, None, None, 0))
+    for fault, body, expected, returncode in rows:
+        case, process, selector = FakeCase(), FakeProcess(returncode), FakeSelector(fault)
+        owned = Owned(case, ["fake"])
+        owned.popen = lambda argv, **kw: process
+        owned.selector_type = lambda: selector
+        owned.read = read_fails if fault == "read" else lambda number, size: b""
+        owned.grace = 0.05
+        raised = None
+        try:
+            with owned:
+                if body is not None:
+                    raise body
+        except (OSError, ValueError) as error:
+            raised = str(error)
+        name = f"owned control {fault} {body!r}"
+        require(raised == expected, f"{name}: raised {raised!r}")
+        if returncode is None:
+            require(process.signals == [signal.SIGINT] and process.kills == 1, f"{name}: no bounded kill")
+        else:
+            require(process.signals == [] and process.kills == 0, f"{name}: signalled a collected child")
+        require(process.waits == 1, f"{name}: not collected")
+        require(selector.closed and process.stdout.closed and process.stderr.closed, f"{name}: a handle stayed open")
+        require((case.accounted, case.checked) == ((0, 1) if expected is None else (1, 0)),
+                f"{name}: accounted {case.accounted}, checked {case.checked}")
+
+
 class Case:
     """One private layout: bin/noko, both helper slots, home, cwd and inbox."""
 
@@ -138,19 +428,25 @@ class Case:
     def listen(self, *extra, inbox=None):
         return ["voice", "listen", "--inbox", str(inbox or self.inbox), *SHORT, *extra]
 
-    def run(self, args, timeout=60, **kw):
-        kw.setdefault("stdout", subprocess.PIPE)
-        done = subprocess.run([str(self.noko), *args], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                              env=self.env, cwd=self.cwd, timeout=timeout, **kw)
-        self.settled()
-        return done
+    def launch(self, args, **kw):
+        return Owned(self, [str(self.noko), *args], **kw)
 
-    def start(self, args):
-        return subprocess.Popen([str(self.noko), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=self.env, cwd=self.cwd)
+    def run(self, args, timeout=60, **kw):
+        with self.launch(args, **kw) as owned:
+            return owned.finish(timeout)
+
+    def members(self):
+        log = self.libexec / "members"
+        return [int(line) for line in log.read_text().split()] if log.exists() else []
 
     def settled(self):
-        """No helper survives noko and the PATH decoy never ran."""
+        """No helper or group member survives noko and the PATH decoy never ran."""
+        # A killed member is reaped by the system, not by noko: allow it a moment.
+        deadline = time.monotonic() + 10
+        for pid in self.members():
+            while alive(pid):
+                require(time.monotonic() < deadline, f"{self.root.name}: group member {pid} survived")
+                time.sleep(0.01)
         for directory in (self.libexec, self.bin):
             for pid, env, _ in self.calls(directory):
                 require(not alive(pid), f"{self.root.name}: helper {pid} survived")
@@ -158,11 +454,15 @@ class Case:
         require(self.calls(self.path) == [], f"{self.root.name}: a PATH helper ran")
         require(os.listdir(self.home) == [], f"{self.root.name}: wrote into HOME")
 
-    def wait_ready(self, process):
-        deadline = time.monotonic() + 30
-        while not (self.libexec / "ready").exists():
-            require(process.poll() is None and time.monotonic() < deadline, "helper never became ready")
-            time.sleep(0.01)
+    def account(self):
+        """After a failure: waits for every recorded helper and member to be
+        gone. It signals nothing, since a logged id may have been reused."""
+        deadline = time.monotonic() + FALLBACK_S
+        pids = self.members() + [row[0] for place in (self.libexec, self.bin) for row in self.calls(place)]
+        for pid in pids:
+            while alive(pid):
+                require(time.monotonic() < deadline, f"{self.root.name}: process {pid} outlived its lifetime")
+                time.sleep(0.1)
 
     def files(self):
         return sorted(os.listdir(self.inbox)) if self.inbox.exists() else []
@@ -265,7 +565,12 @@ class Suite:
                                 ([out(b'[{"uid":"u","name":"n"}]')], "invalid voice device list"),
                                 ([out(inventory + b"x")], "invalid voice device list"),
                                 ([out(inventory), "X 3"], "voice helper failed"),
-                                ([out(b"[" + b" " * 1048575 + b"]")], "too large")):
+                                ([out(b"[" + b" " * 1048575 + b"]")], "too large"),
+                                # One budget covers silence, a partial list and a
+                                # child that inherited the writer of a whole one.
+                                (["B"], "timed out"),
+                                ([out(b"["), "B"], "timed out"),
+                                (["G", out(b"[]"), "X 0"], "timed out")):
             case = self.case()
             case.install(case.libexec, devices=script)
             self.refused(case, ["voice", "devices"], 1, message)
@@ -373,29 +678,142 @@ class Suite:
             for args, message in ((case.listen(), b"cancelled before capture started"),
                                   (["voice", "devices"], b"cancelled")):
                 (case.libexec / "ready").unlink(missing_ok=True)
-                process = case.start(args)
-                case.wait_ready(process)
-                process.send_signal(sig)
-                stdout, stderr = process.communicate(timeout=30)
-                require(process.returncode == 1 and stdout == b"" and message in stderr, f"{args}: {stderr!r}")
-                case.settled()
+                with case.launch(args) as owned:
+                    owned.ready()
+                    owned.process.send_signal(sig)
+                    done = owned.finish()
+                require(done.returncode == 1 and done.stdout == b"" and message in done.stderr, f"{args}: {done.stderr!r}")
             require(not case.inbox.exists(), "startup cancellation published")
         both = samples((1000, 160), (0, 160), (3000, 160))
         for script in ([out(HEADER + frame(both)), "B"], ["I", out(HEADER + frame(both)), "B"]):
             case = self.case()
             case.install(case.libexec, script)
-            process = case.start(case.listen())
-            first = process.stdout.readline()
-            self.check_line(case, first, both[:320], 1)
-            started = time.monotonic()
-            process.send_signal(signal.SIGINT)
-            stdout, stderr = process.communicate(timeout=30)
-            require(process.returncode == 0 and stderr == b"", f"cancel: {process.returncode} {stderr!r}")
+            with case.launch(case.listen()) as owned:
+                self.check_line(case, owned.first_line(), both[:320], 1)
+                started = time.monotonic()
+                owned.process.send_signal(signal.SIGINT)
+                done = owned.finish()
+            require(done.returncode == 0 and done.stderr == b"", f"cancel: {done.returncode} {done.stderr!r}")
             require(time.monotonic() - started < 15, "cancellation was not bounded")
-            lines = stdout.splitlines()
-            require(len(lines) == 1, f"one flush after cancel: {stdout!r}")
+            lines = done.stdout.splitlines()
+            require(len(lines) == 1, f"one flush after cancel: {done.stdout!r}")
             self.check_line(case, lines[0], both[320:], 2)
+
+    def group_teardown(self):
+        both = samples((1000, 160), (0, 160), (3000, 160))
+        # The leader exits before cleanup begins, or on TERM. Either way a
+        # member that ignores TERM holds the pipes and must die with the group.
+        for script, gone_first in ((["G", out(HEADER + frame(both)), "X 0"], True),
+                                   (["G", out(HEADER + frame(both)), "B"], False)):
+            case = self.case()
+            case.install(case.libexec, script)
+            with case.launch(case.listen()) as owned:
+                self.check_line(case, owned.first_line(), both[:320], 1)
+                require(len(case.members()) == 1, "the member was not recorded")
+                if gone_first:
+                    leader = case.calls()[0][0]
+                    owned.until(lambda: zombie(leader), PROTOCOL_S, "leader exit")
+                started = time.monotonic()
+                owned.process.send_signal(signal.SIGINT)
+                done = owned.finish()
+            require(done.returncode == 0 and done.stderr == b"", f"group: {done.returncode} {done.stderr!r}")
+            require(time.monotonic() - started < 15, "group teardown was not bounded")
+            lines = done.stdout.splitlines()
+            require(len(lines) == 1, f"one flush after cancel: {done.stdout!r}")
+            self.check_line(case, lines[0], both[320:], 2)
+
+    def harness_controls(self):
+        """Each forced failure of a case must end bounded, with its launch
+        collected, no fixture process left and the first error reported."""
+        both = samples((1000, 160), (0, 160), (3000, 160))
+        # A member that dies before it is ready, or answers wrongly.
+        for fault in ("exit", "wrong"):
+            case = self.case()
+            case.install(case.libexec, devices=["G " + fault, out(b"[]")])
+            self.refused(case, ["voice", "devices"], 1, "voice helper failed")
+            require(case.members() == [], f"a member that was never ready was recorded: {fault}")
+
+        def fails(script, message, action, argv=None):
+            case = self.case()
+            case.install(case.libexec, script, script)
+            owned = Owned(case, argv) if argv else case.launch(case.listen())
+            try:
+                with owned:
+                    action(case, owned)
+            except ValueError as error:
+                require(message in str(error), f"control {message!r} raised {error}")
+            else:
+                require(False, f"control {message!r} passed")
+            require(owned.process.returncode is not None, f"control {message!r} left its launch")
             case.settled()
+
+        # No complete first line: none at all, and a prefix without a newline.
+        fails([out(HEADER), "G", "B"], "no first line", lambda case, owned: owned.first_line(2))
+        fails([], "no first line", lambda case, owned: owned.first_line(2),
+              ["/bin/sh", "-c", "printf partial; exec /bin/sleep 60"])
+        # The first WAV check fails while the helper still runs.
+        fails(["G", out(HEADER + frame(both)), "B"], "duration",
+              lambda case, owned: self.check_line(case, owned.first_line(), both, 1))
+        fails([out(HEADER + frame(both)), "B"], "not recorded",
+              lambda case, owned: (owned.first_line(), require(len(case.members()) == 1, "the member was not recorded")))
+        # A device listing that the gate gives up on before noko does.
+        case = self.case()
+        case.install(case.libexec, devices=["G", "B"])
+        try:
+            with case.launch(["voice", "devices"]) as owned:
+                owned.finish(2)
+        except ValueError as error:
+            require("no exit" in str(error), f"device timeout raised {error}")
+        else:
+            require(False, "the device timeout passed")
+        require(owned.process.returncode is not None, "the device control left its launch")
+        case.settled()
+
+    def script_control(self):
+        """The fixture interprets nothing unless it retained its whole script,
+        and its control never forks."""
+        case = self.case()
+        helper = case.install(case.libexec)
+        script = case.libexec / "script-control"
+
+        def joined(*lines):
+            return ("\n".join(lines) + "\n").encode()
+
+        def control(fault, data):
+            if data is None:
+                script.unlink(missing_ok=True)
+            else:
+                script.write_bytes(data)
+            return subprocess.run([str(helper), "control", fault], stdin=subprocess.DEVNULL, capture_output=True,
+                                  env=case.env, cwd=case.cwd, timeout=PROTOCOL_S)
+
+        def quiet():
+            return (not (case.libexec / "ready").exists() and not (case.libexec / "attempt").exists()
+                    and case.members() == [])
+
+        # Every fault strikes after the first command is already in memory. The
+        # padding makes the script outgrow both capacities of the growth faults.
+        hello = joined(out(b"hello"))
+        faulted = joined(out(b"hello"), "M", out(b"padding"), "G", "X 7")
+        require(len(faulted) > 24 and len(hello) <= 16 and faulted.startswith(hello),
+                f"the fault script cannot force both growths: {faulted!r}")
+        for fault in ("read-error", "refused-growth", "short-growth", "close-error"):
+            done = control(fault, faulted)
+            require((done.returncode, done.stdout, done.stderr) == (91, b"", b""), f"script {fault}: {done}")
+            require(quiet(), f"script {fault}: dispatched")
+        # A fault that did not strike is not an accepted one: no file, then a
+        # script that fits the first allocation.
+        for fault, data in (("read-error", None), ("refused-growth", hello), ("short-growth", hello)):
+            done = control(fault, data)
+            require((done.returncode, done.stdout, done.stderr) == (99, b"", b""), f"uninjected {fault}: {done}")
+            require(quiet(), f"uninjected {fault}: dispatched")
+        done = control("interrupted", joined(out(b"hello"), "M", "X 7"))
+        require((done.returncode, done.stdout) == (7, b"hello") and (case.libexec / "ready").exists()
+                and case.members() == [], f"script interrupted: {done}")
+        # The dispatch guard itself: a whole script that asks for a member.
+        done = control("interrupted", joined(out(b"hello"), "G"))
+        require((done.returncode, done.stdout) == (96, b"hello") and (case.libexec / "attempt").exists()
+                and case.members() == [], f"script member attempt: {done}")
 
     def inbox(self):
         script = [out(HEADER + frame(SPEECH))]
@@ -474,6 +892,9 @@ class Suite:
         self.capture()
         self.corrupt()
         self.cancellation()
+        self.group_teardown()
+        self.harness_controls()
+        self.script_control()
         self.inbox()
 
 
@@ -489,16 +910,27 @@ def main():
     print("evidence", evidence.relative_to(ROOT), flush=True)
     env = dict(os.environ, TMPDIR=str(work), TMP=str(work), TEMP=str(work))
 
-    def run(name, argv, expect_fail=False):
+    def logged(name, argv, note=""):
         log = evidence / (name + ".log")
         with log.open("x") as output:
             result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
                                     timeout=1800, env=env, cwd=ROOT)
-        print(name, "exit", result.returncode, "(expected failure)" if expect_fail else "", flush=True)
-        text = log.read_text(errors="replace")
-        if (result.returncode != 0) != expect_fail:
-            raise RuntimeError(f"{name} failed, log {log.relative_to(ROOT)}:\n{text[-3000:]}")
+        print(name, "exit", result.returncode, note, flush=True)
+        return result.returncode, log.read_text(errors="replace"), log.relative_to(ROOT)
+
+    def run(name, argv, expect_fail=False):
+        status, text, log = logged(name, argv, "(expected failure)" if expect_fail else "")
+        if (status != 0) != expect_fail:
+            raise RuntimeError(f"{name} failed, log {log}:\n{text[-3000:]}")
         return text
+
+    def diverges(name, binary, trace, field, at=None, values=None):
+        status, text, log = logged(name, [binary, trace], "(expected divergence)")
+        if not mismatch(status, text, trace, field, at, values):
+            raise RuntimeError(f"{name} did not diverge on {field}, exit {status}, log {log}:\n{text[-3000:]}")
+
+    matcher_controls()
+    owned_controls()
 
     deps = [sys.executable, "-B", ROOT / ".agents/skills/odin-package-design/scripts/deps.py"]
     apart = ["--forbid", "odin/adapter", "--forbid", "odin/aicli", "--forbid", "odin/flowrun",
@@ -520,7 +952,7 @@ def main():
     code = "\n".join(line for line in code.splitlines() if not line.lstrip().startswith("--"))
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by", "extern"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
-    require(code.count("theorem") >= 11 and code.count("example") >= 14, "proof file lost theorems or witnesses")
+    require(code.count("theorem") >= 15 and code.count("example") >= 18, "proof file lost theorems or witnesses")
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
     run("lean-baseline", [ROOT / ".raven/raven", "lean", "prove", TESTS / "negative/Baseline.lean"])
     text = run("lean-control", [ROOT / ".raven/raven", "lean", "prove", TESTS / "negative/Control.lean"],
@@ -548,11 +980,29 @@ def main():
     clean = work / "replay"
     run("replay-build", ["odin", "build", PKG / "replay", *check_modes.plain(), "-vet", "-vet-packages:main,voice", f"-out:{clean}"])
     run("replay", [clean, *traces])
-    for mutant, field in MUTANTS.items():
+    text = run("replay-frame-control", [clean, "--frame-control"])
+    require("frame control passed" in text, "the replay frame control did not run")
+    text = run("replay-ring-control", [clean, "--ring-control"])
+    require("ring control passed" in text, "the replay ring control did not run")
+    # The comparison must see the stderr state: flip only the last expectation.
+    states = json.loads((evidence / "reap_run.itf.json").read_text())
+    own = states["states"][-1]["cur"]["own"]
+    require(own["errOpen"] is False, "reap_run does not end with stderr closed")
+    own["errOpen"] = True
+    target = evidence / "flipped-errOpen.itf.json"
+    target.write_text(json.dumps(states))
+    diverges("replay-flipped-errOpen", clean, target, "errOpen", (len(states["states"]) - 1, "release"),
+             ("true", "false"))
+    for mutant, (witness, field) in MUTANTS.items():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", *check_modes.plain(), f"-define:VOICE_MUTANT={mutant}", f"-out:{binary}"])
-        text = run("replay-" + mutant, [binary, *traces[:WITNESSES]], expect_fail=True)
-        require(field in text, f"mutant {mutant} never diverged on {field}")
+        trace = evidence / (witness + ".itf.json")
+        if mutant == "missing_stderr_close":
+            # The first release is where the stream should have been closed.
+            actions = [row["inp"]["op"] for row in json.loads(trace.read_text())["states"]]
+            diverges("replay-" + mutant, binary, trace, field, (actions.index("release"), "release"), ("false", "true"))
+        else:
+            diverges("replay-" + mutant, binary, trace, field)
 
     fixture = work / "fixture"
     run("fixture-build", ["odin", "build", TESTS / "fixture", "-vet", "-vet-packages:main", check_modes.tool(), f"-out:{fixture}"])

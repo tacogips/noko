@@ -573,6 +573,48 @@ failed_closes_are_never_ready :: proc(t: ^testing.T) {
 		testing.expect(t, loaded == .Ready && int(after.revision) == c.revision + 1 && after.routes[.Codex].user == "fake-c")
 	}
 	failed_read_closes_are_never_ready(t)
+	swapped_area_with_a_failed_close_is_unsafe(t)
+}
+
+@(private = "file")
+Area_Swap :: struct {
+	t:    ^testing.T, // lifetime: the running test
+	home: string, // lifetime: the temporary allocator of the running test
+	hits: int,
+}
+
+// Moves the pinned area away and puts another private one under its name.
+@(private = "file")
+swap_area :: proc(data: rawptr, step: Update_Step, _: cstring) {
+	s := cast(^Area_Swap)data
+	if step != .Synced {return}
+	s.hits += 1
+	area := area_path(s.home, "")
+	moved := strings.clone_to_cstring(strings.concatenate({s.home, "/.noko/moved-area"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(s.t, i32(posix.rename(area, moved)) == 0)
+	testing.expect(s.t, posix.mkdir(area, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	testing.expect(s.t, posix.chmod(area, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+}
+
+// A substituted area whose reopened descriptor also fails to close is Unsafe,
+// never IO, and nothing is published in either area.
+@(private = "file")
+swapped_area_with_a_failed_close_is_unsafe :: proc(t: ^testing.T) {
+	home, made := fixture(t)
+	if !made {return}
+	defer remove_tree(home)
+	status, _ := put(home, "fake-a")
+	testing.expect_value(t, status, Status.Ready)
+	swap := Area_Swap{t = t, home = home}
+	script := Closes{fail = Handle.Area}
+	hook := Update_Hook{data = &swap, call = swap_area, host = {data = &script, close = scripted_close}}
+	_, got, _ := update_hooked(home, counted_change, &script, hook, context.temp_allocator)
+	testing.expect_value(t, swap.hits, 1)
+	testing.expect_value(t, got, Status.Unsafe)
+	testing.expectf(t, script.counts == {.Area = 1, .Input = 1, .Lock = 1, .Stage = 1, .Inspect = 0, .Directory = 1}, "closes %v", script.counts)
+	old := strings.concatenate({home, "/.noko/moved-area/models.conf"}, context.temp_allocator)
+	testing.expect_value(t, expect_bytes(t, old), FIRST_BYTES)
+	testing.expect(t, !os.exists(file_path(home)), "published in the substituted area")
 }
 
 // A read releases its input and its area once. Losing either turns a Ready

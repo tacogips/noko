@@ -118,21 +118,102 @@ pre_roll_suffix_is_clamped_below_maximum :: proc(t: ^testing.T) {
 	testing.expect_value(t, got.all[319], i16(200))
 }
 
-// Grants `left` allocations from the tracked backing allocator, then fails.
-@(private = "file")
+// Grants `left` allocations and growths from the tracked backing allocator,
+// then fails. It also checks that every release names the size it was given.
+@(private)
 Limited :: struct {
-	backing: mem.Allocator,
-	left:    int,
+	backing:          mem.Allocator,
+	left:             int,
+	live, mismatched: int,
+	blocks:           [64]struct {
+		ptr:  rawptr,
+		size: int,
+	},
 }
 
 @(private = "file")
+limited_note :: proc(l: ^Limited, ptr: rawptr, size: int) {
+	if ptr == nil {return}
+	for &b in l.blocks {
+		if b.ptr == nil {
+			b.ptr, b.size = ptr, size
+			l.live += 1
+			return
+		}
+	}
+	l.mismatched += 1
+}
+
+@(private = "file")
+limited_forget :: proc(l: ^Limited, ptr: rawptr, size: int) {
+	if ptr == nil {return}
+	for &b in l.blocks {
+		if b.ptr == ptr {
+			if b.size != size {l.mismatched += 1}
+			b = {}
+			l.live -= 1
+			return
+		}
+	}
+	l.mismatched += 1
+}
+
+@(private)
 limited_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
 	l := (^Limited)(data)
-	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+	grows := mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed
+	if grows {
 		if l.left == 0 {return nil, .Out_Of_Memory}
 		l.left -= 1
 	}
-	return l.backing.procedure(l.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	out, err := l.backing.procedure(l.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if mode == .Free {
+		limited_forget(l, old_memory, old_size)
+	} else if grows && err == nil {
+		limited_forget(l, old_memory, old_size)
+		limited_note(l, raw_data(out), size)
+	}
+	return out, err
+}
+
+@(private = "file")
+LONG_NAME :: "a-long-device-name-that-makes-every-buffer-grow-more-than-once-0123456789"
+
+// Every input growth, decoded field, output growth and the final copy can fail.
+// None of them may hand out a partial or empty inventory.
+@(test)
+inventory_allocation_faults_refuse :: proc(t: ^testing.T) {
+	Source :: struct {
+		input, want: string,
+	}
+	for source in ([]Source{
+		{"[]", "\n"},
+		{
+			`[{"uid":"a\"b\\c","default":false,"name":"` + LONG_NAME + `\n\u00e9"},{"name":"m","uid":"u\t2","default":true}]`,
+			`{"isDefault":false,"name":"` + LONG_NAME + `\né","uid":"a\"b\\c"}` + "\n" + `{"isDefault":true,"name":"m","uid":"u\t2"}` + "\n",
+		},
+	}) {
+		succeeded := false
+		for granted in 0 ..< 200 {
+			l := Limited{backing = context.allocator, left = granted}
+			a := mem.Allocator{limited_proc, &l}
+			text, ok := render_inventory(transmute([]u8)source.input, a)
+			if ok {
+				testing.expect_value(t, text, source.want)
+				delete(text, a)
+			} else {
+				testing.expect_value(t, text, "")
+			}
+			testing.expect_value(t, l.live, 0)
+			testing.expect_value(t, l.mismatched, 0)
+			if ok {
+				testing.expect(t, granted > 0, "succeeded without memory")
+				succeeded = true
+				break
+			}
+		}
+		testing.expect(t, succeeded)
+	}
 }
 
 // The test runner reports any buffer that a failed construction leaves behind.
@@ -316,9 +397,23 @@ wav_and_announcement_bytes :: proc(t: ^testing.T) {
 	testing.expect(t, !over)
 	testing.expect_value(t, peak_db({0, 0}), f64(-120))
 	testing.expect_value(t, peak_db({min(i16)}), f64(0))
+	WANT :: "{\"durationMs\":30,\"path\":\"/a\\nb\",\"peakDb\":-120.0}\n"
 	line := render_line(480, "/a\nb", -120)
 	defer delete(line)
-	testing.expect_value(t, line, "{\"durationMs\":30,\"path\":\"/a\\nb\",\"peakDb\":-120.0}\n")
+	testing.expect_value(t, line, WANT)
+	checked, checked_ok := render_line_checked(480, "/a\nb", -120, context.allocator)
+	testing.expect(t, checked_ok)
+	defer delete(checked)
+	testing.expect_value(t, checked, WANT)
+
+	// Without memory the checked path says so and the public one is empty.
+	denied := Limited{backing = context.allocator}
+	a := mem.Allocator{limited_proc, &denied}
+	refused, refused_ok := render_line_checked(480, "/a\nb", -120, a)
+	testing.expect(t, !refused_ok)
+	testing.expect_value(t, refused, "")
+	testing.expect_value(t, render_line(480, "/a\nb", -120, a), "")
+	testing.expect_value(t, denied.live, 0)
 }
 
 @(test)
@@ -349,5 +444,7 @@ teardown_and_flush_decisions :: proc(t: ^testing.T) {
 	live := Ownership{spawned = true, stdout_open = true, stderr_open = true}
 	testing.expect(t, release_plan(live) == bit_set[Release]{.Close_Stdout, .Close_Stderr, .Reap})
 	testing.expect(t, release_plan(Ownership{spawned = true, reaped = true}) == bit_set[Release]{})
+	// Partly closed: only what is still owed.
+	testing.expect(t, release_plan(Ownership{spawned = true, stderr_open = true}) == bit_set[Release]{.Close_Stderr, .Reap})
 	for stop in Stop {testing.expect_value(t, stop_flushes(stop), stop == .Clean_End || stop == .Cancelled)}
 }

@@ -31,11 +31,29 @@ Fault :: enum u8 {
 	Directory_Sync,
 }
 
+// The points where tests watch, or fail, a system call of one commit.
+@(private)
+Inbox_Step :: enum u8 {
+	Writer_Close, // after the staged writer is closed; name is the stage
+	Listing_Open, // before retention lists the inbox
+	Entry_Read, // after each readdir; name is nil at the end of the stream
+	Entry_Stat, // before the metadata lookup of a matching entry
+	Listing_Close, // after the listing stream is closed
+}
+
 @(private)
 Inbox :: struct {
 	path:      string,
 	retention: Retention,
 	fault:     Fault,
+	// Nil outside tests. A result other than NONE fails that step.
+	probe:     proc(data: rawptr, step: Inbox_Step, dir: i32, name: cstring) -> posix.Errno,
+	data:      rawptr, // lifetime: the test's frame, which outlives the inbox
+}
+
+@(private = "file")
+probed :: proc(box: ^Inbox, step: Inbox_Step, dir: i32, name: cstring = nil) -> posix.Errno {
+	return box.probe != nil ? box.probe(box.data, step, dir, name) : .NONE
 }
 
 @(private)
@@ -131,27 +149,22 @@ stage_segment :: proc(box: ^Inbox, fd: i32, pcm: []i16) -> bool {
 	return box.fault != .Sync && c_fsync(fd) == 0
 }
 
-@(private)
-prune_inbox :: proc(dir: i32, r: Retention, now_ns: i128) -> bool {
-	copy_fd := posix.dup(posix.FD(dir))
-	if i32(copy_fd) < 0 {return false}
-	stream := posix.fdopendir(copy_fd)
-	if stream == nil {
-		_ = c_close(i32(copy_fd))
-		return false
-	}
-	defer posix.closedir(stream)
-	posix.rewinddir(stream)
-	entries := make([dynamic]Entry)
-	defer {
-		for e in entries {delete(e.name)}
-		delete(entries)
-	}
+// Collects every matching regular file. False unless the stream was read to its
+// clean end. The caller owns the names, complete or not.
+@(private = "file")
+list_segments :: proc(box: ^Inbox, dir: i32, stream: posix.DIR, entries: ^[dynamic]Entry) -> bool {
 	for {
+		// readdir reports both the end and a failure as nil.
+		posix.errno(posix.Errno.NONE)
 		item := posix.readdir(stream)
-		if item == nil {break}
-		raw := cstring(&item.d_name[0])
+		failure := posix.errno()
+		raw := item != nil ? cstring(&item.d_name[0]) : nil
+		if injected := probed(box, .Entry_Read, dir, raw); injected != .NONE {
+			item, failure = nil, injected
+		}
+		if item == nil {return failure == .NONE}
 		if !segment_name_ok(string(raw)) {continue}
+		_ = probed(box, .Entry_Stat, dir, raw)
 		st: posix.stat_t
 		if posix.fstatat(posix.FD(dir), raw, &st, {.SYMLINK_NOFOLLOW}) != .OK {
 			if posix.errno() == .ENOENT {continue}
@@ -159,9 +172,38 @@ prune_inbox :: proc(dir: i32, r: Retention, now_ns: i128) -> bool {
 		}
 		if !posix.S_ISREG(st.st_mode) {continue}
 		mtime := i128(st.st_mtim.tv_sec) * 1_000_000_000 + i128(st.st_mtim.tv_nsec)
-		append(&entries, Entry{name = strings.clone(string(raw)), mtime_ns = mtime})
+		name, name_err := strings.clone(string(raw))
+		if name_err != nil {return false}
+		if _, err := append(entries, Entry{name = name, mtime_ns = mtime}); err != nil {
+			delete(name)
+			return false
+		}
 	}
-	prune_select(entries[:], now_ns, r)
+}
+
+// Removes what the retention selects, only from a listing that is known to be
+// complete and whose stream closed cleanly.
+@(private)
+prune_inbox :: proc(box: ^Inbox, dir: i32, now_ns: i128) -> bool {
+	_ = probed(box, .Listing_Open, dir)
+	copy_fd := posix.dup(posix.FD(dir))
+	if i32(copy_fd) < 0 {return false}
+	stream := posix.fdopendir(copy_fd)
+	if stream == nil {
+		_ = c_close(i32(copy_fd))
+		return false
+	}
+	posix.rewinddir(stream)
+	entries := make([dynamic]Entry)
+	defer {
+		for e in entries {delete(e.name)}
+		delete(entries)
+	}
+	listed := list_segments(box, dir, stream, &entries)
+	closed := posix.closedir(stream) == .OK
+	if probed(box, .Listing_Close, dir) != .NONE {closed = false}
+	if !listed || !closed {return false}
+	prune_select(entries[:], now_ns, box.retention)
 	for e in entries {
 		if !e.remove {continue}
 		name: Path
@@ -195,12 +237,21 @@ inbox_commit :: proc(box: ^Inbox, name: string, pcm: []i16, final: ^Path) -> Inb
 		walk_release(&walk, false)
 	}
 	if result != .None {return result}
-	if !prune_inbox(dir, box.retention, i128(epoch_ns())) {return .Published}
+	// Unlimited retention removes nothing, so it lists nothing.
+	if !box.retention.unlimited && !prune_inbox(box, dir, i128(epoch_ns())) {return .Published}
 	full: Path
 	if !path_set(&full, box.path, "/", name) || !path_resolve(path_c(&full), final) {
 		return .Published
 	}
 	return .None
+}
+
+// Whether the name still holds the file behind the held metadata.
+@(private = "file")
+names_stage :: proc(dir: i32, name: ^Path, held: ^posix.stat_t) -> bool {
+	now: posix.stat_t
+	return posix.fstatat(posix.FD(dir), path_c(name), &now, {.SYMLINK_NOFOLLOW}) == .OK &&
+	       now.st_dev == held.st_dev && now.st_ino == held.st_ino
 }
 
 @(private)
@@ -216,15 +267,21 @@ publish_segment :: proc(box: ^Inbox, dir: i32, leaf: ^Path, pcm: []i16) -> Inbox
 	if !path_set(&temp, ".voice-tmp-", string(suffix[:])) {return .Invalid}
 	fd := i32(posix.openat(posix.FD(dir), path_c(&temp), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {return .Write_Failed}
-	ok := c_fchmod(fd, 0o600) == 0 && stage_segment(box, fd, pcm)
-	_ = c_close(fd)
-	if !ok || box.fault == .Publish {
-		_ = c_unlinkat(dir, path_c(&temp), 0)
+	held: posix.stat_t
+	identified := posix.fstat(posix.FD(fd), &held) == .OK
+	ok := identified && c_fchmod(fd, 0o600) == 0 && stage_segment(box, fd, pcm)
+	// Closed once, whatever happened. A failed close may have lost bytes.
+	closed := c_close(fd) == 0
+	if probed(box, .Writer_Close, dir, path_c(&temp)) != .NONE {closed = false}
+	// Only the file this call created is published or removed.
+	owned := identified && names_stage(dir, &temp, &held)
+	if !ok || !closed || !owned || box.fault == .Publish {
+		if owned {_ = c_unlinkat(dir, path_c(&temp), 0)}
 		return .Write_Failed
 	}
 	if c_renameatx(dir, path_c(&temp), dir, path_c(leaf), RENAME_EXCL) != 0 {
 		collision := posix.errno() == .EEXIST
-		_ = c_unlinkat(dir, path_c(&temp), 0)
+		if names_stage(dir, &temp, &held) {_ = c_unlinkat(dir, path_c(&temp), 0)}
 		return collision ? .Collision : .Write_Failed
 	}
 	if box.fault == .Directory_Sync || c_fsync(dir) != 0 {return .Published}

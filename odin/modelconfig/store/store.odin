@@ -574,11 +574,13 @@ publish :: proc(home: string, dir, lock: i32, data: []u8, hook := Update_Hook{})
 	}
 	pinned, now: posix.stat_t
 	same_area := posix.fstat(posix.FD(dir), &pinned) == .OK && posix.fstat(posix.FD(again), &now) == .OK && same_inode(pinned, now)
-	if !close_fd(hook.host, again, .Area) {
-		return .IO
-	}
+	// The identity verdict outranks a failed close: a substituted area is Unsafe.
+	closed := close_fd(hook.host, again, .Area)
 	if !same_area {
 		return .Unsafe
+	}
+	if !closed {
+		return .IO
 	}
 	// Privacy is judged after the writer is closed and the area proven, so that
 	// nothing done before this look can reach the rename unseen.

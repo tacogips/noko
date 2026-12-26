@@ -102,6 +102,11 @@ stream_feed :: proc(s: ^Stream, chunk: []u8) -> (used: int, event: Stream_Event)
 			used += n
 			if s.have == s.want {
 				s.phase = .Prefix
+				// The delivery mutants act on the maximum frame only, so that
+				// they prove the maximum is delivered and not just admitted.
+				when VOICE_MUTANT == "lost_frame" {
+					if s.want == MAX_FRAME_BYTES {return used, .More}
+				}
 				return used, .Frame
 			}
 		case .Failed:
@@ -118,7 +123,11 @@ stream_at_boundary :: proc(s: ^Stream) -> bool {
 
 // Copies samples of the current frame starting at sample `from`.
 stream_samples :: proc(s: ^Stream, from: int, out: []i16) -> int {
-	n := max(min(len(out), s.want / 2 - from), 0)
+	total := s.want / 2
+	when VOICE_MUTANT == "short_frame" {
+		if s.want == MAX_FRAME_BYTES {total -= 1}
+	}
+	n := max(min(len(out), total - from), 0)
 	for k in 0 ..< n {
 		at := (from + k) * 2
 		out[k] = i16(u16(s.payload[at]) | u16(s.payload[at + 1]) << 8)
@@ -155,7 +164,9 @@ Release :: enum u8 {
 // The releases still owed. The adapter performs exactly these.
 release_plan :: proc(o: Ownership) -> (plan: bit_set[Release]) {
 	if o.stdout_open {plan += {.Close_Stdout}}
-	if o.stderr_open {plan += {.Close_Stderr}}
+	when VOICE_MUTANT != "missing_stderr_close" {
+		if o.stderr_open {plan += {.Close_Stderr}}
+	}
 	when VOICE_MUTANT != "missing_reap" {
 		if o.spawned && !o.reaped {plan += {.Reap}}
 	}
