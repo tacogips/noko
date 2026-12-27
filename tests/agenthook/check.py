@@ -468,11 +468,36 @@ def broken_output(case):
     require(journal(root) == line("codex"), "broken output must not repeat the capture")
 
 
+def gemini_receipt(case):
+    root = case.root()
+    untouched(root)
+    required = case.env(root, NOKO_HOOK_RECORDING="required")
+    data = payload("pre-tool-use")
+    want = line("gemini", "PreToolUse")
+
+    case.expect(["gemini"], required, data, result("gemini", "ok", "PreToolUse"))
+    require(journal(root) == want, "Gemini receipt must append one redacted PreToolUse line")
+    modes(root)
+
+    case.refuse(["gemini"], required, payload("pre-tool-use", session_id=""), "InvalidPayload")
+    require(journal(root) == want, "malformed Gemini payload changed the journal")
+    modes(root)
+
+    case.refuse(["gemini", "--dry-run", "--dry-run"], required, None, "invalid hook arguments", code=2)
+    require(journal(root) == want, "duplicate Gemini dry-run changed the journal")
+    modes(root)
+
+    case.expect(["gemini"], case.env(root, NOKO_HOOK_RECORDING="off"), data, result("gemini", "skipped"))
+    require(journal(root) == want, "disabled Gemini capture changed the journal")
+    modes(root)
+
+
 def main():
     scratch = os.path.realpath(os.environ["RAVEN_RUN_DIR"])
     require(len(sys.argv) > 1, "usage: check.py NOKO [NOKO...]")
     for noko in sys.argv[1:]:
-        for check in (sources, arguments, previews, controls, inputs, short_reads, privacy, unsafe, locking, broken_output):
+        for check in (sources, arguments, previews, controls, inputs, short_reads, privacy, unsafe, locking,
+                      broken_output, gemini_receipt):
             check(Case(str(Path(noko).resolve()), scratch))
             print("ok", Path(noko).name, check.__name__, flush=True)
 
