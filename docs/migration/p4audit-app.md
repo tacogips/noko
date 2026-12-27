@@ -304,3 +304,19 @@ After the final Odin edits,
 completed with runner and task exit 0. The complete build and check logs are
 `.raven/checks.cxbibn0o/builds.log` and
 `.raven/checks.cxbibn0o/verify-safety.log`.
+
+### Sealed verification and external dependency
+
+On `586a24af41968cbf4cf76c4f59de0cdda0fc9d29`, 12 of the 13 slice
+checks passed. The shared `verify:packages` prerequisite also passed. The
+authoritative result is `.raven/completion/checks.json`. The complete
+`.raven/checks._qkp2eos/verify-app-shell.log` records task exit 1 after the
+33 harness tests, the 104 Python checks and the shell model replay passed.
+
+The failure was in `odin/appservice/appservice_test.odin:1203–1216`,
+`appservice.two_writers`, with Odin test seed `61882068369834`. The run
+recorded one log failure and found 63 of the expected 64 records both before
+and after the contention step. The slice coordinator assigned this
+intermittent failure to `repair-log-writers` in `.raven/completion/slice.json`.
+The sealed commit has no changes under `odin/appservice`. Final integration
+still depends on that repair and a passing `verify:app-shell`.
