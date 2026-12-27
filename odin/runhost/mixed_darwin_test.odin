@@ -3,7 +3,6 @@
 package runhost
 
 import "core:testing"
-import "core:mem"
 import fp "../flowplan"
 import rs "../runstate"
 import wc "../workflowcall"
