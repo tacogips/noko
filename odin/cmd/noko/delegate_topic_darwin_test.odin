@@ -110,7 +110,8 @@ delegate_topic_guards_real_claim_copy_and_path_refusals :: proc(t: ^testing.T) {
 	testing.expect(t, record.state == .Cancelled && record.reason == "launch_grant_invalid")
 }
 
-when .Address in ODIN_SANITIZER_FLAGS {
+// The staged delegate CLI gets the version-check symbol from webcollect.
+when .Address in ODIN_SANITIZER_FLAGS && !#config(NOKO_DELEGATE_TOPIC_WEB_ASAN, false) {
 	// Apple's sanitizer runtime is missing the compiler's version-check symbol.
 	@(export, link_name = "__asan_version_mismatch_check_v8")
 	asan_delegate_topic_version :: proc "c" () {}

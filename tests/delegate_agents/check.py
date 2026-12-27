@@ -22,6 +22,7 @@ import collections
 import itertools
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -977,7 +978,21 @@ def topic_gate(environ):
             with TemporaryDirectory(prefix=f"topic-{label}-", dir=RUN) as isolated:
                 isolated_env = dict(env, HOME=isolated, TMPDIR=isolated, TMP=isolated, TEMP=isolated,
                                     ASAN_OPTIONS="detect_stack_use_after_return=1")
-                checked(["odin", "test", "odin/cmd/noko", "-debug", *check_modes.plain(), *sanitizer,
+                package = Path("odin/cmd/noko")
+                extra_flags = []
+                if label == "address":
+                    # The production webcollect marker supplies the Darwin ASan symbol.
+                    checkout = Path(__file__).resolve().parents[2]
+                    source = Path(isolated).resolve() / "source"
+                    shutil.copytree(checkout / "odin", source / "odin", symlinks=True,
+                                    ignore=shutil.ignore_patterns(".raven", "*.bin", "proofs", "*_test.odin"))
+                    for shared in ("vendor", "examples", "tests"):
+                        (source / shared).symlink_to(checkout / shared)
+                    for fixture in ("delegate_topic_darwin_test.odin", "records_owner_darwin_test.odin"):
+                        shutil.copy2(checkout / package / fixture, source / package / fixture)
+                    package = source / package
+                    extra_flags = ["-define:NOKO_DELEGATE_TOPIC_WEB_ASAN=true"]
+                checked(["odin", "test", package, "-debug", *check_modes.plain(), *sanitizer, *extra_flags,
                          "-vet", "-vet-packages:main,delegatestore,topicstore",
                          "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                          f"-define:ODIN_TEST_NAMES={name}", f"-out:{root / f'topic-{label}-test'}"],
