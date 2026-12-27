@@ -158,8 +158,8 @@ def main():
         binary = tree(work, name, (original, replacement))
         found = mismatch(binary, failing, evidence / f"{name}-{failing.stem}.log", work, action, field)
         minimized = evidence / f"minimized-{name}.itf.json"
-        subprocess.run([sys.executable, "-B", str(ROOT / "vendor/raven/quint-odin/shrink.py"),
-                        str(failing), str(minimized)], check=True, timeout=900,
+        subprocess.run([str(ROOT / ".raven" / "raven"), "quint", "shrink",
+                        str(failing), str(minimized), "--runner", str(binary)], check=True, timeout=900,
                        env=dict(os.environ, RAVEN_RUNNER_BIN=str(binary), RAVEN_RUN_DIR=str(work)))
         if mismatch(binary, minimized, evidence / f"{name}-minimized.log", work, action, field) != found:
             raise SystemExit(f"minimized trace of {name} fails differently")

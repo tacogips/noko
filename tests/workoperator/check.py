@@ -166,7 +166,7 @@ def static_stages(g):
                 break
         require(failing is not None, f"control {mutant} never failed the {field} comparison")
         minimized = g.evidence / f"minimized-{mutant}.itf.json"
-        g.run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        g.run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
               env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(g.work)})
         g.run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(g.work)})
         g.run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(g.work)})

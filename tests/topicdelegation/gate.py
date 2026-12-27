@@ -158,7 +158,7 @@ def main():
         text = run("control-" + mutant, [binary, failing], env=replay_env, expect_fail=True)
         require("status" in text, f"mutant {mutant} did not diverge in status")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
         run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
         run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)

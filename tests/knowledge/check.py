@@ -227,7 +227,7 @@ def main():
         failing = witness(binary, traces, field, evidence, mutant, {"RAVEN_RUN_DIR": str(work)})
         require(failing is not None, f"control {mutant} never failed the {field} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
         # The minimized trace still fails the mutant and passes the clean build.
         run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})

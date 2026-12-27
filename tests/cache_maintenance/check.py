@@ -200,7 +200,7 @@ def main():
         failing = found[0]
         differs("control-" + mutant, failing)
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), **env})
         # The shrunk trace must still fail for the same cause.
         differs("minimized-" + mutant + "-fails", minimized)

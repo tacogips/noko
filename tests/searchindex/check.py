@@ -418,7 +418,7 @@ def gate(pool):
                 break
         require(failing is not None, f"control {mutant} never failed the {FIELD[mutant]} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
         mismatch = run("minimized-" + mutant + "-fails", [binary, minimized],
                        expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
@@ -574,8 +574,8 @@ def replay_tuple_controls(run, exit_of_last, require, evidence, work):
         require(not transcripts.MEMORY.search(output) and f"  replay: {binary} {original}" in output,
                 f"incomplete or unrelated {label} failure: {output}")
         minimized = evidence / f"minimized-{label}.itf.json"
-        run("shrink-" + label, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py",
-                                original, minimized],
+        run("shrink-" + label, [ROOT / ".raven" / "raven", "quint", "shrink",
+                                original, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
         output = run("minimized-" + label + "-fails", [binary, minimized], expect_fail=True)
         require(transcripts.mismatch(exit_of_last(), output, minimized, field, (None, action), values),

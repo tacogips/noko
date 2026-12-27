@@ -33,7 +33,7 @@ def run() -> None:
         h.expect_failure("step 3 action add", [replay, bad])
 
         short = h.path("short.json")
-        h.run(["python", "quint-odin/shrink.py", bad, short], env=runner_env)
+        h.run([raven("raven-quint"), "shrink", bad, short, "--runner", replay], env=runner_env)
         if len(load_states(short)) != 4:
             raise TestFailure("shrunk trace does not have exactly 4 states")
         h.expect_failure("step 3 action add", [replay, short])

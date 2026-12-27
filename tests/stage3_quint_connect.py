@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -23,6 +24,12 @@ import check_modes  # noqa: E402
 
 ADAPTER = "examples/kv_lease/kv_lease_adapter.gen.odin"
 QUINT = raven("raven-quint")
+
+
+def mismatch(log: str, trace: str) -> list[str]:
+    prefix = f"{trace} step "
+    return [line.removeprefix(trace) for line in log.splitlines()
+            if line.startswith((prefix, "  field "))]
 
 
 def run() -> None:
@@ -110,20 +117,48 @@ def run() -> None:
             if failing is None:
                 raise TestFailure(f"{name}: no trace killed the mutant")
             h.expect_failure(pattern, [bad, failing])
+            full_mismatch = mismatch(h.log_text(), failing)
             print(h.log_text(), end="", flush=True)
             short = h.path(f"{name}.short.json")
-            h.run(["python", "quint-odin/shrink.py", failing, short, "--runner", bad])
+            raven_dir = Path(".raven").resolve(strict=True)
+            build_root = os.environ.get("RAVEN_BUILD_ROOT")
+            if build_root:
+                root = Path(build_root)
+                if not root.is_absolute() or raven_dir.parent != root.resolve(strict=True):
+                    raise TestFailure(f"{name}: {raven_dir} is outside RAVEN_BUILD_ROOT {root}")
+            home_output = Path.home() / ".builds/raven" / raven_dir.name
+            had_home_output = os.path.lexists(home_output)
+            h.run([QUINT, "shrink", failing, short, "--runner", bad])
+            if Path(".raven").resolve(strict=True) != raven_dir:
+                raise TestFailure(f"{name}: shrinking changed the physical .raven target")
+            if os.path.lexists(home_output) != had_home_output:
+                raise TestFailure(f"{name}: shrinking changed output placement under HOME")
+            if Path(short).resolve(strict=True).parent != raven_dir / Path(d).name:
+                raise TestFailure(f"{name}: the witness escaped the harness directory")
+            print(f"{name}: shrink output stayed under {raven_dir} with HOME={Path.home()}", flush=True)
             # shrunk trace: fails identically on the mutant, passes on the clean build
             h.expect_failure(pattern, [bad, short])
+            if not any(line.startswith(" step ") for line in full_mismatch) or mismatch(h.log_text(), short) != full_mismatch:
+                raise TestFailure(f"{name}: shrinking changed the replay mismatch")
             h.run([clean, short])
-            # the checked-in minimal regression trace keeps failing / passing
-            h.expect_failure(pattern, [bad, regression])
-            h.run([clean, regression])
-            orig = len(load_states(failing))
-            shrunk = len(load_states(short))
+            original = json.loads(read_text(failing))
+            short_states = load_states(short)
+            orig, shrunk = len(original["states"]), len(short_states)
             print(f"{name}: shrunk {orig} -> {shrunk} states", flush=True)
             if not shrunk <= orig:
                 raise TestFailure(f"{name}: shrinking grew the trace")
+            if short_states != original["states"][:shrunk]:
+                raise TestFailure(f"{name}: shrinking changed the original prefix")
+            if shrunk > 1:
+                prefix = h.path(f"{name}.previous.json")
+                original["states"] = short_states[:-1]
+                if "loop" in original and original["loop"] >= len(original["states"]):
+                    del original["loop"]
+                Path(prefix).write_text(json.dumps(original) + "\n", encoding="utf-8")
+                h.run([bad, prefix])
+            # the checked-in minimal regression trace keeps failing / passing
+            h.expect_failure(pattern, [bad, regression])
+            h.run([clean, regression])
 
         mutant("counter_cap", counter, counter_mutant, "kind STATE_MISMATCH",
                "tests/regression/counter_cap_mutant.itf.json", counter_traces)  # fmt: skip
@@ -150,17 +185,23 @@ def run() -> None:
         h.expect_failure("kind PARSE", [kv, h.path("dup.json")])
 
         print("== shrink fails closed on a passing trace and on a bad runner ==", flush=True)
+        passing_output = h.path("never.json")
         h.expect_failure(
             "Trace passes replay",
-            ["python", "quint-odin/shrink.py", base, h.path("never.json"), "--runner", kv],
+            [QUINT, "shrink", base, passing_output, "--runner", kv],
         )
+        if os.path.lexists(passing_output):
+            raise TestFailure("shrink left output for a passing trace")
         crash = Path(h.path("crash.py"))
         crash.write_text(f"#!{sys.executable}\nraise SystemExit(7)\n", encoding="utf-8")
         crash.chmod(crash.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        crash_output = h.path("never2.json")
         h.expect_failure(
             "crashed or failed without a step diagnostic",
-            ["python", "quint-odin/shrink.py", base, h.path("never2.json"), "--runner", str(crash)],
+            [QUINT, "shrink", base, crash_output, "--runner", str(crash)],
         )
+        if os.path.lexists(crash_output):
+            raise TestFailure("shrink left output for a crashing runner")
 
 
 if __name__ == "__main__":

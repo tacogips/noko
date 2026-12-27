@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -159,11 +160,31 @@ def gmail_runners(noko, scratch):
     sh([clean], env=env, expect=2)
     print("ok: A13 no argument is a usage fault", flush=True)
 
+    def denial_mismatch(witness):
+        done = subprocess.run([str(bypass), str(witness)], cwd=ROOT, capture_output=True, text=True,
+                              errors="replace", timeout=TIMEOUT, env={**os.environ, **env})
+        text = done.stdout + done.stderr
+        lines = text.splitlines()
+        header = re.compile(re.escape(str(witness)) + r" step [0-9]+ action \S+ kind \S+")
+        headers = [line for line in lines if header.fullmatch(line)]
+        fields = [line for line in lines if line.startswith("  field ")]
+        require(done.returncode == 1 and "gmail replay ownership ok" in lines
+                and headers == [f"{witness} step 1 action page kind STATE_MISMATCH"]
+                and any(line.startswith("  field status: expected ") for line in fields),
+                f"A14 {witness} did not show the denied page mismatch (exit {done.returncode}):\n{text}")
+        return fields
+
+    full_mismatch = denial_mismatch(trace)
     minimized = work / "minimized.itf.json"
-    sh([sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", trace, minimized],
+    sh([ROOT / ".raven" / "raven", "quint", "shrink", trace, minimized, "--runner", bypass],
        env={**env, "RAVEN_RUNNER_BIN": str(bypass)})
-    left = len(json.loads(minimized.read_text())["states"])
+    states = json.loads(minimized.read_text())["states"]
+    left = len(states)
     require(left == 2, f"A14 {left} states left")
+    require(states == data["states"][:left], "A14 the minimized trace changed the original prefix")
+    out = sh([clean, minimized], env=env)
+    require("gmail replay runs=1 steps=1" in out.splitlines(), f"A14 {out!r}")
+    require(denial_mismatch(minimized) == full_mismatch, "A14 shrinking changed the mismatch")
     print("ok: A14 the shrinker stops at the first denied action", flush=True)
 
 

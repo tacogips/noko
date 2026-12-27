@@ -543,7 +543,7 @@ def replay_controls(run, probe, traces, work, evidence, base_env, summary, launc
         if failing is None:
             raise ValueError(f"control {mutant} never failed the {field} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), **env})
         code, text = probe(f"minimized-{mutant}-fails", [binary, minimized], True, env)
         if not divergence(code, text, minimized, field):

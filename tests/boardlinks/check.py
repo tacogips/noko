@@ -221,7 +221,7 @@ def model(g):
                 break
         require(failing is not None, f"control {mutant} never failed the {field} comparison")
         minimized = g.evidence / f"minimized-{mutant}.itf.json"
-        g.run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        g.run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
               env={"RAVEN_RUNNER_BIN": str(binary), **prefix_env})
         shrunk = g.run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=scratch)
         failure = re.search(r"step \d+ (action .+ kind \w+)", diagnostic)
