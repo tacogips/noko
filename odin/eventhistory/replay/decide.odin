@@ -9,6 +9,8 @@ package main
 //   early_publish           rows are visible while scanning
 //   reversed_tie            equal creation times order by the older rowid
 //   wrong_no_effect         no_effect is reported as dispatch_started
+//   first_window             exact selection never sees records past the first
+//   partial_publication      exact selection publishes a candidate mid-scan
 //   off_by_one              one row more than the limit is kept
 
 import policy "../policy"
@@ -36,9 +38,9 @@ capacity :: proc(limit: int) -> int {
 	return rows
 }
 
-request :: proc(s: ^State, op, status: string, limit: int) {
+request :: proc(s: ^State, op, status: string, limit: int, wanted: string) {
 	s.obs = initial()
-	s.obs.phase, s.obs.op, s.obs.status, s.obs.limit = "admitted", op, status, limit
+	s.obs.phase, s.obs.op, s.obs.status, s.obs.limit, s.obs.wanted = "admitted", op, status, limit, wanted
 	s.win = {}
 	if !policy.limit_ok(limit) {
 		refuse(s, "limit")
@@ -55,12 +57,13 @@ begin :: proc(s: ^State) {
 	switch {
 	case s.data.present: s.obs.phase = "scanning"
 	case s.obs.op == "list": s.obs.phase = "complete"
+	case s.obs.op == "exact": refuse(s, "not_found")
 	case: refuse(s, "missing")
 	}
 }
 
 total :: proc(s: ^State) -> int {
-	return s.obs.op == "list" ? s.data.nrec : s.data.nrep
+	return s.obs.op == "replies" ? s.data.nrep : s.data.nrec
 }
 
 // The retained matches, oldest first.
@@ -103,6 +106,57 @@ scan_entry :: proc(s: ^State, e: Entry) {
 	when MUTANT == "early_publish" {
 		s.obs.vis = s.obs.window
 	}
+}
+
+receipt_key :: proc(e: Entry) -> policy.Receipt_Key {
+	return {e.source, e.event, e.rule}
+}
+
+scan_exact :: proc(s: ^State, e: Entry) {
+	if !e.sound {
+		refuse(s, "invalid")
+		return
+	}
+	o := &s.obs
+	prior: policy.Receipt_Key
+	has_prior := o.window.n != 0
+	if has_prior {
+		prior = receipt_key(s.data.records[o.window.v[0] - 1])
+	}
+	when MUTANT == "first_window" {
+		if o.cursor >= 1 {
+			o.cursor += 1
+			return
+		}
+	}
+	switch policy.exact_select(o.wanted, e.rid, receipt_key(e), e.envelope_event, prior, has_prior) {
+	case .Invalid:
+		refuse(s, "invalid")
+		return
+	case .Conflict:
+		refuse(s, "conflict")
+		return
+	case .Ignore:
+	case .Retain:
+		slot := policy.window_push(&s.win.window)
+		s.win.ring[slot], s.win.match[slot] = e.id, true
+	}
+	o.cursor += 1
+	o.window = retained(s)
+	// Use the actual phase at the release boundary. The mutant lies about
+	// completion while scanning so the private candidate becomes visible.
+	if exact_decision(s) == .Release {
+		o.vis = o.window
+	}
+}
+
+exact_decision :: proc(s: ^State) -> policy.Exact_Finish {
+	complete := s.obs.phase == "complete"
+	when MUTANT == "partial_publication" {
+		complete = complete || s.obs.phase == "scanning"
+	}
+	ready := policy.publishable(complete, s.obs.stable, s.obs.err != "none")
+	return policy.exact_finish(ready, s.obs.window.n != 0)
 }
 
 key_of :: proc(r: Reply) -> policy.Key {
@@ -166,6 +220,16 @@ finish :: proc(s: ^State) {
 }
 
 publish :: proc(s: ^State) {
+	if s.obs.op == "exact" {
+		switch exact_decision(s) {
+		case .Refuse: refuse(s, "changed")
+		case .Miss: refuse(s, "not_found")
+		case .Release:
+			s.obs.phase = "published"
+			s.obs.vis = s.obs.out
+		}
+		return
+	}
 	if !policy.publishable(true, s.obs.stable, false) {
 		refuse(s, "changed")
 		return

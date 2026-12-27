@@ -42,14 +42,14 @@ FAILURES = []
 COUNTER = [0]
 
 
-def run(label, cmd, expect=(0,), timeout=1800):
+def run(label, cmd, expect=(0,), timeout=1800, env=CHILD_ENV):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
     cmd = [str(c) for c in cmd]
     started = time.monotonic()
     try:
         p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                           timeout=timeout, env=CHILD_ENV)
+                           timeout=timeout, env=env)
         code, out = p.returncode, p.stdout
     except subprocess.TimeoutExpired as e:
         code, out = -9, (e.stdout or b"") + b"\nTIMEOUT\n"
@@ -101,7 +101,7 @@ probe.mkdir()
 HEAD = f'package main\nimport history "{os.path.relpath(PKG, probe / "x")}"\n'
 (probe / "good").mkdir()
 (probe / "good" / "main.odin").write_text(
-    HEAD + "main :: proc() {\n\t_ = history.list\n\t_ = history.replies\n\t_ = history.destroy\n\t_ = history.error_message\n}\n")
+    HEAD + "main :: proc() {\n\t_ = history.list\n\t_ = history.lookup\n\t_ = history.replies\n\t_ = history.destroy\n\t_ = history.error_message\n}\n")
 run("probe-public", ["odin", "check", probe / "good", "-vet", "-no-entry-point"])
 for name in ("doc_parse", "admit_receipt", "open_leaf", "dirs_open", "read_rows", "read_image", "sqlite3_step", "scan_log"):
     d = probe / f"bad_{name}"
@@ -117,7 +117,11 @@ lean = (PKG / "proofs" / "EventHistory.lean").read_text()
 for banned in ("sorry", "axiom", "native_decide", "admit"):
     require(re.search(rf"\b{banned}\b", lean) is None, f"EventHistory.lean uses {banned}")
 
-# 4. Native tests in both optimization modes over private directories.
+# 4. Vet without linking, then exercise native ownership under checked modes.
+READER_VETS = ["-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access", ATTR]
+run("vet-reader", ["odin", "check", "odin/eventhistory", "-no-entry-point",
+                   "-vet-packages:eventhistory,eventpolicy", *READER_VETS])
+run("vet-host", ["odin", "check", "odin/cmd/noko", "-vet-packages:main,eventhistory,eventpolicy", *READER_VETS])
 for mode in check_modes.select(("none", "speed")):
     run(f"unit-policy-{mode}", ["odin", "test", "odin/eventhistory/policy", "-vet", f"-o:{mode}", ATTR,
                                 "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
@@ -128,6 +132,18 @@ for mode in check_modes.select(("none", "speed")):
                                 "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                 "-define:EVENTHISTORY_FAULTS=true", f"-define:EVENTHISTORY_TEST_ROOT={test_root}",
                                 f"-out:{RUN}/unit-reader-{mode}"])
+
+# Each sanitizer has its own scratch because the native tests create fixed names.
+for sanitizer in ("address", "thread"):
+    test_root = PRIVATE / f"unit-{sanitizer}"
+    test_root.mkdir(mode=0o700)
+    env = dict(CHILD_ENV, ASAN_OPTIONS="detect_stack_use_after_return=1") if sanitizer == "address" else CHILD_ENV
+    run(f"unit-reader-{sanitizer}", ["odin", "test", "odin/eventhistory", *check_modes.plain(), "-debug",
+                                     f"-sanitize:{sanitizer}", *READER_VETS,
+                                     "-vet-packages:eventhistory,eventpolicy", "-define:ODIN_TEST_THREADS=1",
+                                     "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:EVENTHISTORY_FAULTS=true",
+                                     f"-define:EVENTHISTORY_TEST_ROOT={test_root}", f"-out:{RUN}/unit-reader-{sanitizer}"],
+        env=env)
 
 # 5. Model.
 spec = "odin/eventhistory/model.qnt"
@@ -148,23 +164,34 @@ if ok:
 
 # 6. Production replay, targeted mutants and restoration.
 NAMED = ["missing_log", "invalid_args", "filtered_window", "eviction", "late_corruption", "replacement",
-         "missing_schema", "ties", "newer_time", "restored_success"]
+         "missing_schema", "ties", "newer_time", "restored_success", "exact_missing", "exact_older",
+         "exact_later", "exact_correction", "exact_conflict", "exact_late_invalid", "exact_replacement"]
 MUTANTS = ["truncate_before_filter", "first_match", "forward_order", "early_publish", "reversed_tie",
            "wrong_no_effect", "off_by_one"]
+EXACT_MUTANTS = {"first_window": (4, "window"), "partial_publication": (3, "vis")}
 VET = ["-vet", "-vet-packages:main,eventpolicy", ATTR]
 exe = RUN / "replay"
 built, _ = run("replay-build", ["odin", "build", "odin/eventhistory/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
-    if require(all(p.is_file() for p in named), "a named trace is missing"):
-        run("replay-named", [exe, *named])
-        for m in MUTANTS:
+    minimized = {name: ROOT / "tests" / "event_reply_reads" / f"{name}.itf.json" for name in EXACT_MUTANTS}
+    if require(all(p.is_file() for p in [*named, *minimized.values()]), "a replay trace is missing"):
+        run("replay-named", [exe, *named, *minimized.values()])
+        for m in [*MUTANTS, *EXACT_MUTANTS]:
             mexe = RUN / f"replay-{m}"
             mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventhistory/replay", *check_modes.plain(), *VET,
                                               f"-define:EVENTHISTORY_MUTANT={m}", f"-out:{mexe}"])
-            if mb:
+            if mb and m in EXACT_MUTANTS:
+                witness = minimized[m]
+                step, field = EXACT_MUTANTS[m]
+                rejected, details = run(f"mutant-rejected-{m}", [mexe, witness], expect=(1,))
+                if rejected:
+                    require(f"{witness} step {step} action scan kind STATE_MISMATCH" in details
+                            and f"  field {field}:" in details,
+                            f"{m} did not diverge on {field} at scan step {step}")
+            elif mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
-        run("replay-restored", [exe, *named])
+        run("replay-restored", [exe, *named, *minimized.values()])
     if simulated:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")

@@ -61,6 +61,131 @@ theorem window_selects {α : Type} (p : α → Bool) (cap : Nat) (records : List
   rw [List.reverse_nil, List.append_nil] at h
   exact h
 
+-- The strings are decoded values. The remaining fields of a row travel
+-- together in its token and do not enter the identity comparison.
+structure ReceiptKey where
+  source : String
+  event : String
+  rule : String
+  deriving DecidableEq
+
+structure ReceiptRow where
+  id : String
+  key : ReceiptKey
+  envelopeEvent : String
+  token : Nat
+
+def matchesId (wanted : String) (row : ReceiptRow) : Bool := row.id == wanted
+
+def consistent (row : ReceiptRow) : Bool := decide (row.envelopeEvent = row.key.event)
+
+def sameIdentity (anchor row : ReceiptRow) : Bool :=
+  consistent row && decide (row.key = anchor.key)
+
+/-- Check the first match and compare all later matches with its identity. -/
+def oneIdentity : List ReceiptRow → Bool
+  | [] => true
+  | first :: rest => consistent first && rest.all (sameIdentity first)
+
+/-- Failure is sticky. A match replaces the entire previous candidate. -/
+def checkedStep (wanted : String) : Option (List ReceiptRow) → ReceiptRow → Option (List ReceiptRow)
+  | none, _ => none
+  | some candidate, row =>
+    if matchesId wanted row then
+      if candidate.head?.elim (consistent row) (fun prior => sameIdentity prior row) then
+        some [row]
+      else none
+    else some candidate
+
+def checkedFold (wanted : String) (records : List ReceiptRow) :=
+  records.foldl (checkedStep wanted) (some [])
+
+theorem sticky (wanted : String) (records : List ReceiptRow) :
+    records.foldl (checkedStep wanted) none = none := by
+  induction records with
+  | nil => rfl
+  | cons row rest ih => exact ih
+
+theorem compatible {a b : ReceiptRow} (eq : b.key = a.key) :
+    sameIdentity b = sameIdentity a := by
+  funext row
+  simp [sameIdentity, eq]
+
+theorem checked_seeded (wanted : String) (records : List ReceiptRow) (prior : ReceiptRow) :
+    records.foldl (checkedStep wanted) (some [prior]) =
+      if (records.filter (matchesId wanted)).all (sameIdentity prior) then
+        some ((scan (matchesId wanted) 1 [prior] records).reverse)
+      else none := by
+  induction records generalizing prior with
+  | nil => rfl
+  | cons row rest ih =>
+    cases hit : matchesId wanted row with
+    | false => simpa [checkedStep, scan, step, hit] using ih prior
+    | true =>
+      cases valid : sameIdentity prior row with
+      | false => simp [checkedStep, hit, valid, sticky]
+      | true =>
+        have eq : row.key = prior.key := by simp [sameIdentity] at valid; exact valid.2
+        simp [checkedStep, scan, step, hit, valid, ih row, compatible eq]
+
+theorem checked_unseeded (wanted : String) (records : List ReceiptRow) :
+    checkedFold wanted records =
+      if oneIdentity (records.filter (matchesId wanted)) then
+        some ((scan (matchesId wanted) 1 [] records).reverse)
+      else none := by
+  induction records with
+  | nil => rfl
+  | cons row rest ih =>
+    cases hit : matchesId wanted row with
+    | false => simpa [checkedFold, checkedStep, scan, step, hit] using ih
+    | true =>
+      cases valid : consistent row with
+      | false => simp [checkedFold, checkedStep, hit, oneIdentity, valid, sticky]
+      | true =>
+        simp [checkedFold, checkedStep, scan, step, hit, oneIdentity, valid, checked_seeded]
+
+theorem exact_selects (wanted : String) (records : List ReceiptRow) :
+    checkedFold wanted records =
+      if oneIdentity (records.filter (matchesId wanted)) then
+        some ((records.filter (matchesId wanted)).reverse.take 1)
+      else none := by
+  rw [checked_unseeded, window_selects]
+
+inductive Finish where
+  | refuse | miss | release (rows : List ReceiptRow)
+
+def finishExact (complete stable failed : Bool) (candidate : Option (List ReceiptRow)) : Finish :=
+  if complete && stable && !failed then
+    match candidate with
+    | none => .refuse
+    | some [] => .miss
+    | some rows => .release rows
+  else .refuse
+
+theorem no_release (complete stable failed : Bool) (candidate : Option (List ReceiptRow))
+    (blocked : complete = false ∨ stable = false ∨ failed = true ∨ candidate = none) :
+    finishExact complete stable failed candidate = .refuse := by
+  rcases blocked with h | h | h | h
+  · simp [finishExact, h]
+  · simp [finishExact, h]
+  · simp [finishExact, h]
+  · cases complete <;> cases stable <;> cases failed <;> simp [finishExact, h]
+
+theorem exact_miss_iff (wanted : String) (records : List ReceiptRow)
+    (valid : oneIdentity (records.filter (matchesId wanted)) = true) :
+    finishExact true true false (checkedFold wanted records) = .miss ↔
+      records.filter (matchesId wanted) = [] := by
+  rw [exact_selects, ite_eq_left valid]
+  generalize h : (records.filter (matchesId wanted)).reverse = matched
+  constructor
+  · intro missed
+    cases matched with
+    | nil => simpa using h
+    | cons row rest => simp [finishExact] at missed
+  · intro empty
+    simp [empty] at h
+    simp [h, finishExact]
+
 def precedes (a b : Int × Int) : Bool :=
   decide (b.1 < a.1) || (decide (a.1 = b.1) && decide (b.2 < a.2))
 

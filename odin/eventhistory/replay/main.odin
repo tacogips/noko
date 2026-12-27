@@ -17,24 +17,29 @@ import q "../../../vendor/raven/quint-odin"
 CAP :: 8
 
 STATE_VARS := [?]string{"inp", "data", "st"}
-INP_FIELDS := [?]string{"act", "op", "status", "limit"}
+INP_FIELDS := [?]string{"act", "op", "status", "limit", "wanted"}
 DATA_FIELDS := [?]string{"present", "records", "replies"}
-ENTRY_FIELDS := [?]string{"id", "kind", "sound"}
+ENTRY_FIELDS := [?]string{"id", "rid", "source", "event", "rule", "envelopeEvent", "kind", "sound"}
 REPLY_FIELDS := [?]string{"id", "created", "rowid", "outcome", "sound"}
-ST_FIELDS := [?]string{"phase", "op", "status", "limit", "cursor", "window", "out", "replyIds", "replyStates", "stable", "err", "vis"}
+ST_FIELDS := [?]string{"phase", "op", "status", "limit", "wanted", "cursor", "window", "out", "replyIds", "replyStates", "stable", "err", "vis"}
 
 ACTS := [?]string{"init", "request", "begin", "scan", "finish", "replace", "publish", "reset"}
-OPS := [?]string{"none", "list", "replies"}
+OPS := [?]string{"none", "list", "replies", "exact"}
 STATUSES := [?]string{"any", "dispatched", "skipped", "failed", "bogus"}
+IDS := [?]string{"target", "other"}
+WANTED := [?]string{"", "target", "missing"}
+SOURCES := [?]string{"source", "different"}
+EVENTS := [?]string{"event", "different"}
+RULES := [?]string{"rule"}
 KINDS := [?]string{"dispatched", "skipped", "failed"}
 OUTCOMES := [?]string{"pending", "delivered", "rejected", "no_effect", "uncertain", "mystery"}
 PHASES := [?]string{"idle", "admitted", "scanning", "complete", "published", "refused"}
-ERRORS := [?]string{"none", "limit", "status", "missing", "invalid", "changed"}
+ERRORS := [?]string{"none", "limit", "status", "missing", "invalid", "changed", "not_found", "conflict"}
 STATES := [?]string{"claimed", "delivered", "rejected", "dispatch_started"}
 
 Entry :: struct {
 	id:    int,
-	kind:  string,
+	rid, source, event, rule, envelope_event, kind: string,
 	sound: bool,
 }
 
@@ -52,7 +57,7 @@ Data :: struct {
 }
 
 Action :: struct {
-	act, op, status: string,
+	act, op, status, wanted: string,
 	limit:           int,
 	data:            Data,
 }
@@ -63,7 +68,7 @@ Ids :: struct {
 }
 
 Obs :: struct {
-	phase, op, status, err:    string,
+	phase, op, status, wanted, err:    string,
 	limit, cursor:             int,
 	stable:                    bool,
 	window, out, ids, vis:     Ids,
@@ -115,7 +120,12 @@ decode_data :: proc(v: q.Value) -> (d: Data, err: q.Decode_Error) {
 	d.nrec = len(records)
 	for item_value, i in records {
 		e := record(item_value, ENTRY_FIELDS[:]) or_return
-		d.records[i].id = number(q.field_value(e, "id"), 1, CAP) or_return
+		d.records[i].id = number(q.field_value(e, "id"), i + 1, i + 1) or_return
+		d.records[i].rid = word(q.field_value(e, "rid"), IDS[:]) or_return
+		d.records[i].source = word(q.field_value(e, "source"), SOURCES[:]) or_return
+		d.records[i].event = word(q.field_value(e, "event"), EVENTS[:]) or_return
+		d.records[i].rule = word(q.field_value(e, "rule"), RULES[:]) or_return
+		d.records[i].envelope_event = word(q.field_value(e, "envelopeEvent"), EVENTS[:]) or_return
 		d.records[i].kind = word(q.field_value(e, "kind"), KINDS[:]) or_return
 		d.records[i].sound = q.expect_bool(q.field_value(e, "sound")) or_return
 	}
@@ -140,6 +150,14 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (r: Action, err: q.Dec
 	r.status = word(q.field_value(inp, "status"), STATUSES[:]) or_return
 	r.limit = number(q.field_value(inp, "limit"), 0, 1001) or_return
 	if r.limit > 3 && r.limit <= 1000 {return r, fault("limit outside the model alphabet")}
+	r.wanted = word(q.field_value(inp, "wanted"), WANTED[:]) or_return
+	if r.act == "request" {
+		if r.op == "none" || (r.op == "exact" ? r.wanted == "" || r.limit != 1 || r.status != "any" : r.wanted != "") {
+			return r, fault("invalid request input")
+		}
+	} else if r.op != "none" || r.status != "any" || r.limit != 0 || r.wanted != "" {
+		return r, fault("unexpected action input")
+	}
 	r.data = decode_data(q.field_value(row, "data")) or_return
 	return r, nil
 }
@@ -159,6 +177,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (o: Obs, err: q.Deco
 	o.phase = word(q.field_value(st, "phase"), PHASES[:]) or_return
 	o.op = word(q.field_value(st, "op"), OPS[:]) or_return
 	o.status = word(q.field_value(st, "status"), STATUSES[:]) or_return
+	o.wanted = word(q.field_value(st, "wanted"), WANTED[:]) or_return
 	o.err = word(q.field_value(st, "err"), ERRORS[:]) or_return
 	o.limit = number(q.field_value(st, "limit"), 0, 1001) or_return
 	o.cursor = number(q.field_value(st, "cursor"), 0, CAP) or_return
@@ -180,24 +199,27 @@ initial :: proc() -> Obs {
 }
 
 apply_init :: proc(s: ^State, a: Action) -> bool {
-	if a.act != "init" {return false}
+	if a.act != "init" || a.data != (Data{}) {return false}
 	s^ = {}
 	s.obs = initial()
 	return true
 }
 
 apply_step :: proc(s: ^State, a: Action) -> bool {
+	if a.act != "request" && a.data != (a.act == "reset" ? Data{} : s.data) {return false}
 	switch a.act {
 	case "request":
 		if s.obs.phase != "idle" {return false}
 		s.data = a.data
-		request(s, a.op, a.status, a.limit)
+		request(s, a.op, a.status, a.limit, a.wanted)
 	case "begin":
 		if s.obs.phase != "admitted" {return false}
 		begin(s)
 	case "scan":
 		if s.obs.phase != "scanning" || s.obs.cursor >= total(s) {return false}
-		if s.obs.op == "list" {
+		if s.obs.op == "exact" {
+			scan_exact(s, s.data.records[s.obs.cursor])
+		} else if s.obs.op == "list" {
 			scan_entry(s, s.data.records[s.obs.cursor])
 		} else {
 			scan_reply(s, s.data.replies[s.obs.cursor])
@@ -231,6 +253,7 @@ compare :: proc(s: ^State, expected: Obs, diffs: ^[dynamic]q.Field_Diff) -> bool
 	ok := q.check_field(diffs, "phase", e.phase, a.phase)
 	ok = q.check_field(diffs, "op", e.op, a.op) && ok
 	ok = q.check_field(diffs, "status", e.status, a.status) && ok
+	ok = q.check_field(diffs, "wanted", e.wanted, a.wanted) && ok
 	ok = q.check_field(diffs, "err", e.err, a.err) && ok
 	ok = q.check_field(diffs, "limit", e.limit, a.limit) && ok
 	ok = q.check_field(diffs, "cursor", e.cursor, a.cursor) && ok

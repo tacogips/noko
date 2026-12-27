@@ -7,12 +7,14 @@
 // state from the inputs through production policy decisions. `safe` is written
 // from the design text, not from the transitions.
 module model {
-  type Entry = { id: int, kind: str, sound: bool }
+  type Entry = {
+    id: int, rid: str, source: str, event: str, rule: str, envelopeEvent: str, kind: str, sound: bool
+  }
   type Reply = { id: int, created: int, rowid: int, outcome: str, sound: bool }
   type Data = { present: bool, records: List[Entry], replies: List[Reply] }
-  type Inp = { act: str, op: str, status: str, limit: int }
+  type Inp = { act: str, op: str, status: str, limit: int, wanted: str }
   type St = {
-    phase: str, op: str, status: str, limit: int, cursor: int,
+    phase: str, op: str, status: str, limit: int, wanted: str, cursor: int,
     window: List[int], out: List[int], replyIds: List[int], replyStates: List[str],
     stable: bool, err: str, vis: List[int]
   }
@@ -23,12 +25,12 @@ module model {
 
   pure val noData: Data = { present: false, records: List(), replies: List() }
   pure val idle: St = {
-    phase: "idle", op: "none", status: "any", limit: 0, cursor: 0,
+    phase: "idle", op: "none", status: "any", limit: 0, wanted: "", cursor: 0,
     window: List(), out: List(), replyIds: List(), replyStates: List(),
     stable: true, err: "none", vis: List()
   }
 
-  pure def plain(act: str): Inp = { act: act, op: "none", status: "any", limit: 0 }
+  pure def plain(act: str): Inp = { act: act, op: "none", status: "any", limit: 0, wanted: "" }
 
   pure def refused(s: St, why: str): St =
     { ...s, phase: "refused", err: why, window: List(), out: List(), replyIds: List(), replyStates: List(), vis: List() }
@@ -62,8 +64,8 @@ module model {
   pure def statesOf(d: Data, ids: List[int]): List[str] =
     ids.foldl(List(), (acc, i) => acc.append(stateOf(d.replies[i - 1].outcome)))
 
-  pure def admit(op: str, status: str, limit: int): St = {
-    val asked = { ...idle, phase: "admitted", op: op, status: status, limit: limit }
+  pure def admit(op: str, status: str, limit: int, wanted: str): St = {
+    val asked = { ...idle, phase: "admitted", op: op, status: status, limit: limit, wanted: wanted }
     if (limit < 1 or limit > 1000) refused(asked, "limit")
     else if (not(statusOk(status))) refused(asked, "status")
     else asked
@@ -72,15 +74,26 @@ module model {
   pure def started(s: St, d: Data): St =
     if (d.present) { ...s, phase: "scanning" }
     else if (s.op == "list") { ...s, phase: "complete" }
+    else if (s.op == "exact") refused(s, "not_found")
     else refused(s, "missing")
 
-  pure def total(s: St, d: Data): int = if (s.op == "list") length(d.records) else length(d.replies)
+  pure def total(s: St, d: Data): int = if (s.op == "replies") length(d.replies) else length(d.records)
 
   pure def scanEntry(s: St, e: Entry): St =
     if (not(e.sound)) refused(s, "invalid")
     else if (matching(s.status, e.kind))
       { ...s, cursor: s.cursor + 1, window: lastN(s.window.append(e.id), s.limit) }
     else { ...s, cursor: s.cursor + 1 }
+
+  pure def oneKey(a: Entry, b: Entry): bool =
+    a.source == b.source and a.event == b.event and a.rule == b.rule
+
+  pure def scanExact(s: St, d: Data, e: Entry): St =
+    if (not(e.sound)) refused(s, "invalid")
+    else if (e.rid != s.wanted) { ...s, cursor: s.cursor + 1 }
+    else if (e.event != e.envelopeEvent) refused(s, "conflict")
+    else if (if (length(s.window) > 0) not(oneKey(d.records[s.window[0] - 1], e)) else false) refused(s, "conflict")
+    else { ...s, cursor: s.cursor + 1, window: List(e.id) }
 
   pure def scanReply(s: St, d: Data, r: Reply): St =
     if (not(r.sound)) refused(s, "invalid")
@@ -91,7 +104,8 @@ module model {
 
   pure def published(s: St): St =
     if (not(s.stable)) refused(s, "changed")
-    else { ...s, phase: "published", vis: if (s.op == "list") s.out else s.replyIds }
+    else if (s.op == "exact" and s.window == List()) refused(s, "not_found")
+    else { ...s, phase: "published", vis: if (s.op == "replies") s.replyIds else s.out }
 
   action init: bool = all {
     inp' = plain("init"),
@@ -99,12 +113,18 @@ module model {
     st' = idle,
   }
 
-  action request(op: str, status: str, limit: int, source: Data): bool = all {
+  action requested(op: str, status: str, limit: int, wanted: str, source: Data): bool = all {
     st.phase == "idle",
-    inp' = { act: "request", op: op, status: status, limit: limit },
+    inp' = { act: "request", op: op, status: status, limit: limit, wanted: wanted },
     data' = source,
-    st' = admit(op, status, limit),
+    st' = admit(op, status, limit, wanted),
   }
+
+  action request(op: str, status: str, limit: int, source: Data): bool =
+    requested(op, status, limit, "", source)
+
+  action exact(wanted: str, source: Data): bool =
+    requested("exact", "any", 1, wanted, source)
 
   action move(act: str, after: St): bool = all {
     inp' = plain(act),
@@ -120,7 +140,7 @@ module model {
   action scanOne: bool = all {
     st.phase == "scanning",
     st.cursor < total(st, data),
-    move("scan", if (st.op == "list") scanEntry(st, data.records[st.cursor]) else scanReply(st, data, data.replies[st.cursor])),
+    move("scan", if (st.op == "list") scanEntry(st, data.records[st.cursor]) else if (st.op == "exact") scanExact(st, data, data.records[st.cursor]) else scanReply(st, data, data.replies[st.cursor])),
   }
 
   action finish: bool = all {
@@ -149,7 +169,7 @@ module model {
   // ---------------------------------------------------------------------
   // Inputs
   // ---------------------------------------------------------------------
-  pure def entry(id: int, kind: str): Entry = { id: id, kind: kind, sound: true }
+  pure def entry(id: int, kind: str): Entry = { id: id, rid: "other", source: "source", event: "event", rule: "rule", envelopeEvent: "event", kind: kind, sound: true }
   pure def reply(id: int, created: int, rowid: int, outcome: str): Reply =
     { id: id, created: created, rowid: rowid, outcome: outcome, sound: true }
 
@@ -159,7 +179,7 @@ module model {
     replies: List()
   }
   pure val corrupt: Data = {
-    ...mixed, records: mixed.records.append({ id: 5, kind: "skipped", sound: false })
+    ...mixed, records: mixed.records.append({ ...entry(5, "skipped"), sound: false })
   }
   pure val tied: Data = {
     present: true, records: List(),
@@ -170,6 +190,15 @@ module model {
     replies: List(reply(1, 20, 1, "uncertain"), reply(2, 10, 2, "rejected"), reply(3, 15, 3, "mystery"))
   }
 
+  pure def history(records: List[Entry]): Data = { ...noData, present: true, records: records }
+  pure def target(id: int, kind: str): Entry = { ...entry(id, kind), rid: "target" }
+  pure val olderHit = history(List(target(1, "dispatched"), entry(2, "dispatched"), entry(3, "failed")))
+  pure val laterHit = history(List(entry(1, "dispatched"), target(2, "dispatched")))
+  pure val correction = history(olderHit.records.append(target(4, "failed")))
+  pure val conflict = history(List(target(1, "dispatched"), { ...target(2, "failed"), source: "different" }))
+  pure val inconsistent = history(List({ ...target(1, "dispatched"), envelopeEvent: "different" }))
+  pure val lateInvalid = history(List(target(1, "dispatched"), { ...entry(2, "failed"), sound: false }))
+
   action step: bool = any {
     all {
       nondet op = oneOf(Set("list", "replies"))
@@ -177,6 +206,11 @@ module model {
       nondet limit = oneOf(Set(0, 1, 2, 2, 3, 3, 1001))
       nondet source = oneOf(Set(noData, mixed, corrupt, tied, newer))
       request(op, status, limit, source)
+    },
+    all {
+      nondet wanted = oneOf(Set("target", "missing"))
+      nondet source = oneOf(Set(noData, olderHit, laterHit, correction, conflict, inconsistent, lateInvalid))
+      exact(wanted, source)
     },
     begin,
     scanOne,
@@ -194,7 +228,34 @@ module model {
     firstN(ids, limit)
   }
 
+  pure def exactPrefix(d: Data, wanted: str, count: int): List[Entry] =
+    d.records.slice(0, count).select(e => e.rid == wanted)
+
+  pure def lastToken(matches: List[Entry]): List[int] =
+    if (matches == List()) List() else List(matches[length(matches) - 1].id)
+
+  pure def compatible(matches: List[Entry]): bool =
+    if (matches == List()) true
+    else matches.foldl(true, (ok, e) => ok and e.event == e.envelopeEvent and oneKey(matches[0], e))
+
+  val exactSafe = {
+    val prefix = exactPrefix(data, st.wanted, st.cursor)
+    val full = exactPrefix(data, st.wanted, length(data.records))
+    val validPrefix = data.records.slice(0, st.cursor).foldl(true, (ok, e) => ok and e.sound)
+    and {
+      (Set("scanning", "complete", "published").contains(st.phase)) implies (
+        st.window == lastToken(prefix) and compatible(prefix) and validPrefix),
+      (st.phase == "published") implies (
+        st.cursor == length(data.records) and length(full) > 0 and st.vis == lastToken(full)),
+      (st.err == "not_found") implies (not(data.present) or
+        (st.stable and st.cursor == length(data.records) and full == List() and validPrefix)),
+      if (st.err == "invalid") not(data.records[st.cursor].sound) else true,
+      if (st.err == "conflict") not(compatible(exactPrefix(data, st.wanted, st.cursor + 1))) else true,
+    }
+  }
+
   val safe = and {
+    if (st.op == "exact") exactSafe else true,
     // Rows are visible only after publication.
     (st.phase != "published") implies (st.vis == List()),
     // Refusal keeps nothing.
@@ -307,4 +368,42 @@ module model {
     .then(scanOne)
     .then(finish)
     .then(publish).expect(st.phase == "published" and st.vis == List(1) and safe)
+
+  run exact_missing_run = init
+    .then(exact("target", noData)).then(begin).expect(st.err == "not_found" and safe)
+    .then(reset).then(exact("missing", laterHit)).then(begin)
+    .then(scanOne).then(scanOne).then(finish).then(publish)
+    .expect(st.err == "not_found" and st.vis == List() and safe)
+
+  run exact_older_run = init
+    .then(exact("target", olderHit)).then(begin)
+    .then(scanOne).then(scanOne).then(scanOne).then(finish).then(publish)
+    .expect(st.vis == List(1) and safe)
+
+  run exact_later_run = init
+    .then(exact("target", laterHit)).then(begin)
+    .then(scanOne).expect(st.window == List() and safe)
+    .then(scanOne).expect(st.window == List(2) and safe)
+    .then(finish).then(publish).expect(st.vis == List(2) and safe)
+
+  run exact_correction_run = init
+    .then(exact("target", correction)).then(begin)
+    .then(scanOne).then(scanOne).then(scanOne).then(scanOne).then(finish).then(publish)
+    .expect(st.vis == List(4) and safe)
+
+  run exact_conflict_run = init
+    .then(exact("target", conflict)).then(begin).then(scanOne).then(scanOne)
+    .expect(st.err == "conflict" and safe)
+    .then(reset).then(exact("target", inconsistent)).then(begin).then(scanOne)
+    .expect(st.err == "conflict" and safe)
+
+  run exact_late_invalid_run = init
+    .then(exact("target", lateInvalid)).then(begin)
+    .then(scanOne).expect(st.vis == List() and safe)
+    .then(scanOne).expect(st.err == "invalid" and safe)
+
+  run exact_replacement_run = init
+    .then(exact("target", laterHit)).then(begin)
+    .then(scanOne).then(scanOne).then(finish).then(replaced).then(publish)
+    .expect(st.err == "changed" and st.vis == List() and safe)
 }
