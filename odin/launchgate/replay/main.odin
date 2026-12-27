@@ -22,7 +22,7 @@ import q "../../../vendor/raven/quint-odin"
 import lg ".."
 
 STATE_VARS := [?]string {
-	"op", "inOk", "inFacts", "accepted", "phase", "rights", "published", "borrow", "authenticated",
+	"op", "inOk", "inFacts", "inCatalog", "accepted", "phase", "rights", "published", "borrow", "authenticated",
 	"admitted", "attempts", "stop", "claimed", "starts", "rivalStarts", "releases", "everCommitted",
 	"everInvalidated",
 }
@@ -37,6 +37,7 @@ Op :: enum u8 {
 	Identify,
 	Admit,
 	Commit,
+	Catalog_Commit,
 	Create,
 	Rival,
 	Invalidate,
@@ -56,7 +57,7 @@ Action :: struct {
 	op:    Op,
 	ok:    bool,
 	facts: lg.Facts,
-	mask:  int,
+	catalog: lg.Catalog_Facts,
 }
 
 Expected :: struct {
@@ -96,6 +97,7 @@ decode_op :: proc(name: string) -> (Op, bool) {
 	case "identify":   return .Identify, true
 	case "admit":      return .Admit, true
 	case "commit":     return .Commit, true
+	case "catalogCommit": return .Catalog_Commit, true
 	case "create":     return .Create, true
 	case "rival":      return .Rival, true
 	case "invalidate": return .Invalidate, true
@@ -118,16 +120,24 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (Action, q.Decode_Erro
 	if e_ok != nil { return {}, q.in_field(e_ok, "inOk") }
 	mask, e_mask := ranged(q.field_value(row, "inFacts"), 0, 15, "fact mask outside the model alphabet")
 	if e_mask != nil { return {}, q.in_field(e_mask, "inFacts") }
+	cat, e_cat := ranged(q.field_value(row, "inCatalog"), 0, 511, "catalog fact mask outside the model alphabet")
+	if e_cat != nil { return {}, q.in_field(e_cat, "inCatalog") }
+	if op != .Catalog_Commit && cat != 0 { return {}, fault("action carries catalog facts it does not take") }
 	switch op {
 	case .Prepare, .Publish, .Identify, .Admit:
 		if mask != 0 { return {}, fault("action carries facts it does not take") }
-	case .Commit:
+	case .Commit, .Catalog_Commit:
 		if ok { return {}, fault("action carries an input it does not take") }
 	case .Init, .Begin, .Create, .Rival, .Invalidate, .Stop, .Finish, .Settle, .Release, .Hard_Exit:
 		if ok || mask != 0 { return {}, fault("action carries an input it does not take") }
 	}
 	facts := lg.Facts{intent = mask & 1 != 0, owner = mask & 2 != 0, unused = mask & 4 != 0, live = mask & 8 != 0}
-	return Action{op = op, ok = ok, facts = facts, mask = mask}, nil
+	catalog := lg.Catalog_Facts{
+		read = cat & 1 != 0, source = cat & 2 != 0, launch = cat & 4 != 0,
+		owner_pair = cat & 8 != 0, current_key = cat & 16 != 0, active = cat & 32 != 0,
+		revision = cat & 64 != 0, instance = cat & 128 != 0, request = cat & 256 != 0,
+	}
+	return Action{op = op, ok = ok, facts = facts, catalog = catalog}, nil
 }
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (r: Expected, err: q.Decode_Error) {
@@ -170,6 +180,12 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 	case .Identify:   s.accepted = lg.lg_identify(g, action.ok)
 	case .Admit:      s.accepted = lg.lg_admit(g, action.ok)
 	case .Commit:     s.accepted = commit(g, action.facts)
+	case .Catalog_Commit:
+		when MUTANT == 5 {
+			s.accepted = mutant_catalog_commit(g, action.facts, action.catalog)
+		} else {
+			s.accepted = lg.lg_catalog_commit(g, action.facts, action.catalog)
+		}
 	case .Create:     s.accepted = lg.lg_create(g)
 	case .Rival:      s.accepted = lg.lg_rival(g)
 	case .Invalidate: s.accepted = lg.lg_invalidate(g)
@@ -219,6 +235,7 @@ action_name :: proc(action: Action) -> string {
 	case .Identify:   return "identify"
 	case .Admit:      return "admit"
 	case .Commit:     return "commit"
+	case .Catalog_Commit: return "catalogCommit"
 	case .Create:     return "create"
 	case .Rival:      return "rival"
 	case .Invalidate: return "invalidate"

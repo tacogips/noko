@@ -30,3 +30,10 @@ mutant_commit :: proc(g: ^lg.Gate, f: lg.Facts, kind: int) -> bool {
 	}
 	return lg.lg_commit(g, facts)
 }
+
+// 5 ignores deactivation at the same key.
+mutant_catalog_commit :: proc(g: ^lg.Gate, f: lg.Facts, catalog: lg.Catalog_Facts) -> bool {
+	facts := catalog
+	facts.active = true
+	return lg.lg_catalog_commit(g, f, facts)
+}

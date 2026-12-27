@@ -140,6 +140,87 @@ theorem any_missing_fact_refuses (valid stop claimed i o u l : Bool)
     commitAllowed valid stop claimed i o u l = false := by
   rcases h with h | h | h | h | h | h | h <;> subst h <;> simp [commitAllowed]
 
+structure CatalogFacts where
+  read : Bool
+  source : Bool
+  launch : Bool
+  ownerPair : Bool
+  currentKey : Bool
+  active : Bool
+  revision : Bool
+  instanceInputs : Bool
+  request : Bool
+
+def CatalogFacts.present (c : CatalogFacts) : Bool :=
+  c.read && c.source && c.launch && c.ownerPair && c.currentKey && c.active &&
+    c.revision && c.instanceInputs && c.request
+
+def CatalogFacts.All (c : CatalogFacts) : Prop :=
+  c.read = true ∧ c.source = true ∧ c.launch = true ∧ c.ownerPair = true ∧
+    c.currentKey = true ∧ c.active = true ∧ c.revision = true ∧
+    c.instanceInputs = true ∧ c.request = true
+
+theorem catalog_present_iff (c : CatalogFacts) : c.present = true ↔ c.All := by
+  simp [CatalogFacts.present, CatalogFacts.All, Bool.and_eq_true, and_assoc]
+
+def catalogAllowed (valid stop claimed i o u l : Bool) (c : CatalogFacts) : Bool :=
+  commitAllowed valid stop claimed (i && c.present) o u l
+
+theorem catalog_needs_every_fact (valid stop claimed i o u l : Bool) (c : CatalogFacts)
+    (h : catalogAllowed valid stop claimed i o u l c = true) :
+    (valid = true ∧ stop = false ∧ claimed = false ∧ i = true ∧
+      o = true ∧ u = true ∧ l = true) ∧ c.All := by
+  obtain ⟨hv, hs, hc, hi, ho, hu, hl⟩ :=
+    commit_needs_every_fact valid stop claimed (i && c.present) o u l h
+  have both : i = true ∧ c.present = true := by simpa using hi
+  exact ⟨⟨hv, hs, hc, both.1, ho, hu, hl⟩, (catalog_present_iff c).mp both.2⟩
+
+theorem catalog_present_reduces (valid stop claimed i o u l : Bool) (c : CatalogFacts)
+    (h : c.All) : catalogAllowed valid stop claimed i o u l c = commitAllowed valid stop claimed i o u l := by
+  simp [catalogAllowed, (catalog_present_iff c).mpr h]
+
+theorem catalog_missing_fact_refuses (valid stop claimed i o u l : Bool) (c : CatalogFacts)
+    (h : c.read = false ∨ c.source = false ∨ c.launch = false ∨ c.ownerPair = false ∨
+      c.currentKey = false ∨ c.active = false ∨ c.revision = false ∨
+      c.instanceInputs = false ∨ c.request = false) :
+    catalogAllowed valid stop claimed i o u l c = false := by
+  have missing : c.present = false := by
+    rcases h with h | h | h | h | h | h | h | h | h <;> simp [CatalogFacts.present, h]
+  exact any_missing_fact_refuses valid stop claimed (i && c.present) o u l
+    (Or.inr (Or.inr (Or.inr (Or.inl (by simp [missing])))))
+
+-- Borrow authentication is a premise. Reach supplies the published state,
+-- and the rank of the claim is governed by the existing transition relation.
+theorem catalog_commit_reachable (s : S) (r : Reach s)
+    (phase : s.phase = 2) (right : s.rights = 1) (free : s.claimed = 0)
+    (stop i o u l : Bool) (c : CatalogFacts)
+    (h : catalogAllowed true stop false i o u l c = true) :
+    let t := { s with phase := 3, rights := 0, everCommitted := 1 }
+    c.All ∧ Reach t ∧ t.starts + t.rival ≤ 1 := by
+  dsimp only
+  have reach := Reach.next _ _ r (Step.commit s phase right free)
+  exact ⟨(catalog_needs_every_fact true stop false i o u l c h).2,
+    reach, at_most_one_start { s with phase := 3, rights := 0, everCommitted := 1 } reach⟩
+
+theorem catalog_refusal_invalidates (s : S) (r : Reach s) (phase : s.phase = 2)
+    (stop claimed i o u l : Bool) (c : CatalogFacts)
+    (_ : catalogAllowed true stop claimed i o u l c = false) :
+    let t := { s with phase := 4, rights := 0, everInvalidated := 1 }
+    Reach t ∧ t.everCommitted = 0 ∧ t.starts = 0 := by
+  dsimp only
+  have reach := Reach.next _ _ r (Step.invalidate s phase)
+  exact ⟨reach, invalidated_excludes_commit { s with phase := 4, rights := 0, everInvalidated := 1 } reach rfl, invalidated_never_starts { s with phase := 4, rights := 0, everInvalidated := 1 } reach rfl⟩
+
+def catalogWitness : CatalogFacts := ⟨true, true, true, true, true, true, true, true, true⟩
+
+example : catalogAllowed true false false true true true true catalogWitness = true := by decide
+example :
+    Reach { init with phase := 3, published := 1, everCommitted := 1, claimed := 1, starts := 1 } := by
+  have p := Reach.next _ _ Reach.start (Step.prepare init rfl)
+  have q := Reach.next _ _ p (Step.publish { init with phase := 1 } rfl)
+  have c := (catalog_commit_reachable _ q rfl rfl rfl false true true true true catalogWitness (by decide)).2.1
+  exact Reach.next _ _ c (Step.create { init with phase := 3, published := 1, everCommitted := 1 } rfl rfl rfl)
+
 -- Executable vectors, shared with the native tests.
 example : commitAllowed true false false true true true true = true := by decide
 example : commitAllowed true false false false true true true = false := by decide

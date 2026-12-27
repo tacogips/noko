@@ -115,7 +115,10 @@ VET = ["-vet", "-vet-packages:main,launchgate", ATTR]
 built, _ = run("replay-build", ["odin", "build", "odin/launchgate/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 NAMED = ["success", "denied", "stale_grant", "owner_lost", "id_taken", "expired", "stop_before", "stop_after",
          "two_contenders", "contender_first", "failed_claim", "crash_before_create", "crash_after_create",
-         "release_borrowed", "expiry", "failed_publish", "failed_prepare"]
+         "release_borrowed", "expiry", "failed_publish", "failed_prepare",
+         "catalog_success", "catalog_read", "catalog_source", "catalog_launch", "catalog_foreign_owner",
+         "catalog_replaced_key", "catalog_inactive", "catalog_changed_source", "catalog_changed_inputs",
+         "catalog_changed_request", "catalog_stop", "catalog_rival"]
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     require(all(p.is_file() for p in named), "a named trace is missing")
@@ -150,10 +153,14 @@ if built:
     reject(mutate("success_run.itf.json", "m-op.json", lambda s: s[1].__setitem__("op", MARKER)), "DECODE")
     reject(mutate("success_run.itf.json", "m-phase-marker.json", lambda s: s[2].__setitem__("phase", MARKER)), "DECODE")
     reject(mutate("success_run.itf.json", "m-facts.json", lambda s: s[2].__setitem__("inFacts", big(99))), "DECODE")
+    reject(mutate("catalog_success_run.itf.json", "m-catalog-facts.json",
+                  lambda s: s[6].__setitem__("inCatalog", big(512))), "DECODE")
+    reject(mutate("success_run.itf.json", "m-unexpected-catalog-facts.json",
+                  lambda s: s[2].__setitem__("inCatalog", big(1))), "DECODE")
     run("replay-restored", [exe, traces / "success_run.itf.json"])
 
     # 6a. Replay mutants: each seeded defect of the production decision must diverge on its own trace.
-    MUTANTS = [(1, "stale_grant"), (2, "owner_lost"), (3, "stale_grant"), (4, "success")]
+    MUTANTS = [(1, "stale_grant"), (2, "owner_lost"), (3, "stale_grant"), (4, "success"), (5, "catalog_inactive")]
     for kind, trace in MUTANTS:
         mutant_exe = RUN / f"replay-mutant-{kind}"
         mb, _ = run(f"replay-mutant-{kind}-build", ["odin", "build", "odin/launchgate/replay", *check_modes.plain(), *VET,
@@ -161,6 +168,11 @@ if built:
         if mb:
             ok, out = run(f"replay-mutant-{kind}-diverges", [mutant_exe, traces / f"{trace}_run.itf.json"], expect=(1,))
             require("STATE_MISMATCH" in out, f"replay mutant {kind} did not report a state mismatch")
+
+            if kind == 5:
+                first = next((line for line in out.splitlines() if "STATE_MISMATCH" in line), "")
+                require("catalogCommit" in first, "the first catalog replay divergence must be the inactive commit")
+                run("replay-inactive-restored", [exe, traces / "catalog_inactive_run.itf.json"])
 
 # 6b. Model mutants: each exact guard text is replaced and must break `safe`.
 text = (PKG / "launchgate.qnt").read_text()

@@ -84,13 +84,16 @@ session_main :: proc(args: []string) -> int {
 		return 2
 	}
 	id, _ := canonical_run_id(args[1])
-	receipt, reason := session_read(args[3], id)
+	receipt, reason := session_read_observed(args[3], id, nil, nil, allow_catalog = true)
 	if reason != .None {
 		_ = fr.native_write(.Err, "noko session: error: confirmed receipt unavailable\n")
 		return 1
 	}
 	status := session_status(receipt)
 	header, _, _, _ := decode_binding(receipt.binding[:])
+	if catalog_binding_kind(receipt.binding[:]) != .Invalid {
+		header, _, _, _ = decode_binding_catalog(receipt.binding[:])
+	}
 	storage: [1 << 17]u8
 	b := Builder{buf = storage[:], ok = true}
 	if len(args) == 6 {bput(&b, "{\"session\":{\"sessionId\":\"")} else {bput(&b, "sessionId: ")}

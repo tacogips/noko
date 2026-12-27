@@ -6,6 +6,7 @@ import ph "../../planhost"
 import runhost "../../runhost"
 import pdfcli "../../pdfcli"
 import "core:sys/posix"
+import "core:mem"
 
 // The durable catalog start adapter. It implements the three runhost host
 // callbacks over the catalog owner. The state lives on the caller's stack and
@@ -17,6 +18,8 @@ Catalog_Run_State :: struct {
  owner: catalog.Owner,
  selection: catalog.Durable_Selection,
  opened: bool,
+ caller: catalog.Caller,
+ retained, cleanup_failed: bool,
 }
 
 CATALOG_PATH_BUF :: 1024
@@ -38,56 +41,96 @@ catalog_run_status :: proc(err: catalog.Error) -> runhost.Catalog_Status {
  return .Io
 }
 
-catalog_run_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status {
- st := (^Catalog_Run_State)(ctx)
- if st == nil || out == nil || st.opened { return .Usage }
- // Read and Source are both needed because the bytes leave the catalog. The
- // rights are the explicit export mapping, never wider than the caller's.
- export := clispec.rights_of(.Export)
- if !export.read || !export.source { return .Unauthorized }
- owner, oe := catalog.open(st.root, .Existing, context.allocator)
- if oe != .None { return catalog_run_status(oe) }
- st.owner = owner
- st.opened = true
- catalog_run_count("owner_open")
- caller := catalog.Caller{principal = "local", read = true, source = true}
- selection, se := catalog.select_durable(&st.owner, caller, st.expected, nil, st.inputs, context.allocator)
- if se != .None {
-  // Nothing was selected, so only the owner is left to close.
-  _ = catalog.close(&st.owner)
-  st.opened = false
-  return catalog_run_status(se)
- }
- st.selection = selection
- catalog_run_count("snapshot_read")
- catalog_run_pause(CATALOG_RUN_BEGIN_SELECTED)
- key := catalog.durable_key(&st.selection)
- out^ = runhost.Catalog_Selected{
-  coord = runhost.Catalog_Coord{authority = key.authority, id = key.id, sequence = key.sequence},
-  source = st.selection.bytes,
-  revision = st.selection.revision,
-  instance = st.selection.instance,
- }
+// Shared current-head check. A live key can be made inactive in place.
+catalog_run_current_head :: proc(o: ^catalog.Owner, caller: catalog.Caller, key: catalog.Snapshot, a: mem.Allocator) -> runhost.Catalog_Status {
+ if !caller.read || !caller.source { return .Unauthorized }
+ if key.authority != o.root.authority || !catalog.valid_id(key.id) || key.sequence <= 0 { return .Usage }
+ detail, err := catalog.registry_detail(o, caller, key.id, false, a)
+ if err != .None { return catalog_run_status(err) }
+ defer catalog.release_registry_detail(&detail, a)
+ if detail.head.id != key.id || detail.head.sequence != key.sequence { return .Conflict }
+ if !detail.head.active { return .Denied }
  return .Ok
 }
 
-catalog_run_revalidate :: proc(ctx: rawptr) -> runhost.Catalog_Status {
- st := (^Catalog_Run_State)(ctx)
+catalog_run_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status {
+ export := clispec.rights_of(.Export)
+ caller := catalog.Caller{principal = "local", read = export.read, source = export.source}
+ return catalog_run_begin_as((^Catalog_Run_State)(ctx), out, caller, nil, nil, nil, context.allocator)
+}
+
+catalog_run_begin_as :: proc(
+ st: ^Catalog_Run_State, out: ^runhost.Catalog_Selected, caller: catalog.Caller,
+ pair: Maybe(catalog.Digest_Pair), bound: proc(ctx: rawptr) -> bool, ctx: rawptr, a: mem.Allocator,
+) -> runhost.Catalog_Status {
+ if st == nil || out == nil || st.opened || st.retained { return .Usage }
+ if !caller.read || !caller.source || caller.principal == "" { return .Unauthorized }
+ owner, oe := catalog.open(st.root, .Existing, a)
+ if oe != .None { return catalog_run_status(oe) }
+ st.owner = owner
+ owner = {}
+ st.caller = caller
+ catalog_run_count("owner_open")
+ status := runhost.Catalog_Status.Conflict
+ if bound == nil || bound(ctx) {
+  status = catalog_run_current_head(&st.owner, caller, st.expected, a)
+ }
+ if status == .Ok {
+  selection, se := catalog.select_durable(&st.owner, caller, st.expected, pair, st.inputs, a)
+  status = catalog_run_status(se)
+  if status == .Ok {
+   st.selection = selection
+   selection = {}
+   st.opened = true
+   catalog_run_count("snapshot_read")
+   catalog_run_pause(CATALOG_RUN_BEGIN_SELECTED)
+   key := catalog.durable_key(&st.selection)
+   out^ = runhost.Catalog_Selected{
+    coord = runhost.Catalog_Coord{authority = key.authority, id = key.id, sequence = key.sequence},
+    source = st.selection.bytes,
+    revision = st.selection.revision,
+    instance = st.selection.instance,
+   }
+   return .Ok
+  }
+ }
+ if !catalog_run_close_owner(st) { return .Io }
+ return status
+}
+
+catalog_run_close_owner :: proc(
+ st: ^Catalog_Run_State, close: proc(o: ^catalog.Owner) -> (catalog.Close_State, catalog.Error) = catalog.close_checked,
+) -> bool {
+ state, err := close(&st.owner)
+ st.retained = state == .Retained
+ if st.retained { st.owner.quarantined = true }
+ st.cleanup_failed = st.cleanup_failed || err != .None
+ return err == .None
+}
+
+catalog_run_validate_held :: proc(st: ^Catalog_Run_State, a: mem.Allocator) -> runhost.Catalog_Status {
  if st == nil || !st.opened { return .Usage }
- status := catalog_run_status(catalog.durable_check(&st.selection))
+ if err := catalog.durable_check(&st.selection); err != .None { return catalog_run_status(err) }
+ return catalog_run_current_head(&st.owner, st.caller, st.expected, a)
+}
+
+catalog_run_revalidate :: proc(ctx: rawptr) -> runhost.Catalog_Status {
+ status := catalog_run_validate_held((^Catalog_Run_State)(ctx), context.allocator)
  if status == .Ok && catalog_run_probe(CATALOG_RUN_REVALIDATE_FAIL) { return .Conflict }
  return status
 }
 
-// Reports false when closing failed. A second call changes nothing.
+// Consumes the selection once. A retained SQLite owner still needs its roots.
 catalog_run_release :: proc(ctx: rawptr) -> bool {
  st := (^Catalog_Run_State)(ctx)
  if st == nil || !st.opened { return true }
  st.opened = false
  catalog_run_count("release")
- // The real release always runs first, so the probe only changes the report.
- released := catalog.durable_release(&st.selection) == .None
- return released && !catalog_run_probe(CATALOG_RUN_RELEASE_FAIL)
+ state, err := catalog.durable_release_checked(&st.selection)
+ st.retained = state == .Retained
+ released := err == .None && !catalog_run_probe(CATALOG_RUN_RELEASE_FAIL)
+ st.cleanup_failed = st.cleanup_failed || !released
+ return released
 }
 
 // Reads the kernel path of an open directory. False on any failure.
@@ -138,8 +181,8 @@ catalog_workflow_run :: proc(tail: []string) -> int {
  if kind != .Ok || !req.has_snapshot { return 2 }
  root, valid := catalog_read_root()
  if !valid { _ = pdfcli.write_all(.Err, "noko: catalog root unavailable\n"); return 1 }
- defer catalog_close_root(root)
  if !catalog_run_roots_apart(root, req.root) {
+  catalog_close_root(root)
   _ = pdfcli.write_all(.Err, "noko: store root overlaps the catalog or is unavailable\n")
   return 1
  }
@@ -151,6 +194,9 @@ catalog_workflow_run :: proc(tail: []string) -> int {
  host := runhost.Catalog_Host{ctx = &state, begin = catalog_run_begin, revalidate = catalog_run_revalidate, release = catalog_run_release}
  code := runhost.catalog_main(req, &host)
  // The host releases after publication. An early return leaves the abort here.
- if state.opened && !catalog_run_release(&state) && code == 0 { code = 1 }
+ if state.opened { _ = catalog_run_release(&state) }
+ if state.retained { _ = catalog_run_close_owner(&state) }
+ if !state.retained && !catalog_close_root_checked(root) { state.cleanup_failed = true }
+ if state.cleanup_failed && code == 0 { code = 1 }
  return code
 }

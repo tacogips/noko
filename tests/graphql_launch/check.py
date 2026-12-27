@@ -439,6 +439,8 @@ def main(binary, suite):
 
 
 if __name__ == "__main__":
+    import catalog_cases
+
     if len(sys.argv) < 2:
         sys.exit("usage: check.py BINARY [BINARY ...]")
     suite = RUN
@@ -447,6 +449,9 @@ if __name__ == "__main__":
             sub = suite / f"binary{index}"
             sub.mkdir()
             main(binary, sub)
+            catalog_cases.run(sys.modules[__name__], sub, binary)
+        catalog_cases.native_tests(sys.modules[__name__])
+        catalog_cases.controls(sys.modules[__name__], sys.argv[1])
     finally:
         one_shot.close_all()
     for secret, text in LEAKS:
