@@ -2,8 +2,9 @@
 
 Design for independent review on ab1602a0fd3c20bf2386545979d1af264b4a4f30.
 The managed-key-inventory dependency is present, including list at index
-151. No earlier slice design, pending review report or early design was
-present in .raven/completion. Keep vendor/raven at
+151. This revision answers both P1 findings in .raven/completion/design-review.json
+at 4d26e676910a4f4eb2542e9edd8ec19ea9e48ca7. Only this design changed
+since the reproduction, so its inputs still match. Keep vendor/raven at
 15dfed5a8bc4a1f932357a1de2b3c5ca445a7133. No dependency repair.
 
 ## Reproduction and verdict
@@ -336,6 +337,39 @@ Apply operator/proofs/Operator.lean:155–215 fresh append lemmas seven
 times for unique IDs, stable indices and preserved misses. Retain
 key_list_at_151 and all old proofs. These prove registry properties only.
 The native process tests carry the storage, attribution and timing claims.
+
+### Required guide and registry updates from design review
+
+Include the following three additional implementation paths in the slice
+scope. The initial scope list omits them. Both findings concern omissions
+in the proposed change. The existing checks are correct. These are expected
+failures if the seven operations are appended alone, not baseline test results.
+
+1. **Serve guide.** Every registered command and action must be discoverable
+   in its embedded guide. odin/cmd/noko/help_main_test.odin:50–71 extracts
+   `serve` and `client` from each new syntax. With odin/guides/text/serve.md:1–27
+   unchanged, main.guides_name_every_registered_operation would report
+   `guide serve lacks client`. Document `noko serve client`, its seven verbs,
+   explicit profile, direct and saved status forms, loopback limits and
+   `noko serve client --help` there. Retain every existing probe. In
+   tests/help_guides/check.py:79 extend WORDS["serve"] to
+   `status health overview graphql client`. Require verify:help-guides
+   to pass the source word check (:135–137), native registration check
+   (mise.toml:379–388) and byte equality of the updated built
+   `noko help serve` and `noko serve --skill` outputs (:207–214).
+2. **Production registry join.** Every ordinal from JOIN_FIRST through
+   the end must have one independently written ID/group pair in order.
+   In odin/cmd/noko/production_registry_join_test.odin:26–47 keep
+   JOIN_FIRST = 119 and all 33 rows through key list. Append seven literal
+   `{"noko.serve.client.<verb>", .Managed}` rows with verbs enroll, save,
+   list, show, use, remove, status respectively at 152–158. Without them
+   main.production_join_places_every_added_operation (:50–65) compares
+   159 to 152 and scripts/migration/audit_ledger.py:686–695 rejects
+   `registry join test omits an added ordinal`. Require 119 + 40 = 159,
+   exact at/lookup round trips, past-end refusal and root buffer fit.
+   Require verify:migration-ledger to pass the structural join before
+   diagnosing any report differences. A missing or swapped row must
+   still fail. Keep the auditor and central report unchanged.
 
 ## Verification
 
