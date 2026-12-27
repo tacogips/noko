@@ -46,7 +46,7 @@ fake_models :: proc(ctx: rawptr, root: string, id: u64, arena: mem.Allocator) ->
 	fake := cast(^Fake_Models)ctx
 	fake.calls += 1
 	fake.root, fake.run_id = root, id
-	if !fake.ok { return {}, false }
+	if !fake.ok { return gql.v_str(ROOT_SENTINEL), false }
 	journal := "5" if fake.calls == 1 else "99"
 	fields := make([]gql.Field_Value, 8, arena)
 	choices := make([]gql.Value, 2, arena)
@@ -183,6 +183,19 @@ failed_read_is_a_resolver_error_with_null_data :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(text, ROOT_SENTINEL) && !strings.contains(text, "claude_code"), text)
 	testing.expect_value(t, fake.calls, 1)
 	testing.expect_value(t, server.session.read, rs.Read_State.Unavailable)
+
+	// Exercise the mounted resolver directly with the failed reader's sentinel.
+	direct_fake: Fake_Models
+	direct: Models_Server
+	models_request_server(t, &direct, &direct_fake)
+	resolve := direct.schema.schema.queries[0].resolve
+	testing.expect(t, rs.rs_check(&direct.session, true))
+	value, error := resolve(&direct, models_principal(&direct), .Query, "sessionModels", gql.v_obj(nil), context.allocator)
+	testing.expect_value(t, error, gql.Resolver_Error.Failed)
+	testing.expect(t, value.kind == .Absent && value.s == "" && value.items == nil && value.fields == nil)
+	testing.expect_value(t, direct_fake.calls, 1)
+	testing.expect_value(t, direct.reads, 1)
+	testing.expect_value(t, direct.session.read, rs.Read_State.Unavailable)
 }
 
 // One agent step between a literal and a pass.

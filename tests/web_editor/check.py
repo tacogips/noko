@@ -32,6 +32,7 @@ REPLAY_DIR = "tests/web_editor/replay"
 REPLAY_TESTS = ("step_reads_keep_no_storage", "a_refused_runner_is_no_divergence",
                 "the_first_difference_names_one_field")
 # package path -> (package name, tests run here)
+DRAFT_RECOVERY = ("webhost.editor_draft_launch_recovery", "webhost.editor_draft_save_recovery")
 TESTS = {
     "odin/webeditor": ("webeditor", [
         "routes_match_only_the_exact_method_and_path", "requests_are_strict_flat_objects",
@@ -39,6 +40,7 @@ TESTS = {
         "records_round_trip_and_reject_damage", "jobs_are_bounded_owned_and_frozen"]),
     "odin/webhost": ("webhost", [
         "editor_publication_failures_keep_source_and_recover",
+        "editor_draft_launch_recovery", "editor_draft_save_recovery",
         "editor_jobs_interleave_and_cancel_only_their_target"]),
 }
 RUNS = ["create", "change", "stale", "staleAsset", "profile", "denied", "interrupt", "capacity",
@@ -206,6 +208,11 @@ def host_tests(run, work, modes):
             text, _ = test_run(run, f"test-{package}-{mode}", binary, selected, len(names))
             if not one_summary(text, len(names)):
                 sys.exit(f"{package} {mode} did not finish {len(names)} tests")
+            if package == "webhost":
+                for single in DRAFT_RECOVERY:
+                    text, _ = test_run(run, f"test-{single}-{mode}", binary, [single], 1)
+                    if not one_summary(text, 1):
+                        sys.exit(f"{single} {mode} did not finish successfully")
 
 
 def replay_inventory(folder):
@@ -284,9 +291,13 @@ def check_host_tests():
     host_tests(good, work, modes)
     expected = {(path, f"-o:{mode}"): [tuple(f"{package}.{name}" for name in names)]
                 for path, (package, names) in TESTS.items() for mode in modes}
+    for mode in modes:
+        expected[("odin/webhost", f"-o:{mode}")] += [
+            ("webhost.editor_draft_launch_recovery",), ("webhost.editor_draft_save_recovery",)]
+        expected[("odin/webhost", f"-o:{mode}")].sort()
     launched = test_launches(good.test_commands())
-    sizes = sorted(len(selected[0]) for selected in launched.values())
-    if launched != expected or sizes != [2] * len(modes) + [6] * len(modes):
+    sizes = sorted(len(selection) for selections in launched.values() for selection in selections)
+    if launched != expected or sizes != [1] * (2 * len(modes)) + [4] * len(modes) + [6] * len(modes):
         sys.exit(f"editor test launches {launched}")
     for fault in ("build-test-webhost-none", "selection"):
         if not stopped(lambda fault=fault: host_tests(scripted(fault=fault), work, modes)):
@@ -302,6 +313,14 @@ def check_host_tests():
                for command in good.test_commands()]
     if test_launches(dropped) == expected:
         sys.exit("a dropped test name was not noticed")
+    launch = "-tests:webhost.editor_draft_launch_recovery"
+    save = "-tests:webhost.editor_draft_save_recovery"
+    commands = good.test_commands()
+    for altered in ([cmd for cmd in commands if launch not in cmd and save not in cmd],
+                    [cmd for cmd in commands if launch not in cmd],
+                    [[save if arg == launch else arg for arg in cmd] for cmd in commands]):
+        if test_launches(altered) == expected:
+            sys.exit("a missing or duplicate draft recovery selection passed")
 
 
 def check_replay_tests(work):

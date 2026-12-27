@@ -307,3 +307,225 @@ outcomes, final child and runner exits and complete log paths. Keep all Lean
 proofs, Quint runs, inventory checks, runtime cases and mutations. Missing
 evidence, timeouts, unrelated failures, already caught faults and uncertain
 results stay open. No self-acceptance.
+
+## Implementation evidence before sealing
+
+The implementation began at approved design commit
+`07fc0f08a2ee3deea48e1839ca0e95c86a83d8f3`. The changes below are in the
+working tree. The verification gate owns the sealed commit and its checks.
+There were no prior implementation-review or checks reports. The approved
+production and proof invariants are unchanged.
+
+### REQ-services-02 (row 47)
+
+The three host harnesses now run the updated combined selection and one run
+for each recovery test on the same build per mode. The entry points are
+`tests/workflow_draft/check.py:198` (`listed`),
+`tests/web_editor/check.py:200` (`host_tests`) and
+`odin/localweb/check.py:222` (`run_suite`). The recorder requires
+the two literal names and their exact selection multiset. It rejects an
+omitted selection, a duplicate sibling, a substituted combined selection
+and a target swap. Existing suite counts, declaration checks, and worker
+bounds still apply.
+
+`mise exec -- python -B .raven/services-implementation/schedule-probe.py`
+loaded the historical script at the approved commit and the updated script.
+The old recording accepted a single combined selection. The new inventory
+required the combined selection and both singleton runs. The complete
+transcript is `.raven/services-implementation/schedule-probe-retry.log`
+(exit 0). The web editor gate logged exits 0 for the combined run and both
+singletons in `.raven/web-editor-logs._yzshb7l/12-test-webhost-none.log`,
+`13-test-webhost.editor_draft_launch_recovery-none.log`, and
+`14-test-webhost.editor_draft_save_recovery-none.log` in that directory.
+
+### REQ-services-05 (row 48)
+
+`Agent.lock_busy` and `Server.finish` in `tests/workflow_draft/journey.py:157`
+and `:278` enforce custody. The real subcases start in `forced_abandon` at
+`:865` and the scripted holder control is in
+`tests/workflow_draft/draft_controls.py:726`. The fixture creates its lock inode before launch. It records the device and
+inode, probes with a separately opened descriptor, and rejects a replacement.
+The closed marker is published before release can drain again, and final
+cleanup independently checks exclusive acquisition, known processes, host
+status, pipes and applicable turn folders. Graceful cleanup remains an
+assertion. Before the host-death injection, the descendant must hold the
+inherited lock and a private FIFO writer. In the `die_before_note` subcase a
+bounded barrier orders the host kill ahead of the fake parent's exit, then
+the harness witnesses the parent gone while the child still holds the lock.
+The first probe found that exiting the fake parent immediately could let the
+live host remove the child before the handshake.
+
+`mise exec -- python -B .raven/services-implementation/custody-probe.py`
+used the actual host, both instrumented scenarios and the historical
+`Server.__exit__` from the approved commit. In each case the historical
+cleanup returned without an observed child PID while the lock was still held.
+The independent rescue then acquired the lock. The updated cleanup reaped
+the killed host once, proved lock release and process exit, and observed
+EOF on the FIFO, with both host streams closed. See
+`.raven/services-implementation/custody-probe-final.log`. Scripted drain,
+interrupted release, unreadable observation, refusing marker, held lock and
+replaced inode controls ran in the Python controls probe (exit 0,
+`.raven/services-implementation/python-controls-passed.log`).
+The first workflow-draft run used the immediate-exit variant and failed
+specifically at the `die_before_note` handshake. Its complete log is
+`.raven/workflow-draft-logs.d0qn8dxr/09-journey.log` (exit 1).
+
+### A2-025 (row 70)
+
+`mise exec -- python -B .raven/services-implementation/replay-probe.py`
+built scratch runners from the approved commit and the working tree using
+`scripts/check_modes.py`. `quint test` emitted the original and new directed
+sets at seed 12345. The historical runners rejected the first terminal repeat
+on the skipped, published and failed paths (exit 1, `ACTION_REJECTED`).
+The corrected runners accepted the same traces (exit 0) and refused each
+changed repeated output, noncanonical finish input and trailing check or
+dispatch at the expected row. A comparator that accepted an altered
+`finished` field after finish passed the original sets and accepted the
+edited repeat (exit 0). The corrected comparator rejected the same repeat
+on `finished` (exit 1, `STATE_MISMATCH`). Inputs, binaries and exact commands
+are in `.raven/services-implementation/{events,models}/` and
+`.raven/services-implementation/replay-probe-retry.log` (wrapper exit 0).
+The models' new repeat runs start at `odin/eventquery/graphql_events.qnt:146`
+and `odin/modelquery/graphql_models.qnt:164`. Both `apply_step` procedures
+(`odin/eventquery/replay/main.odin:152`,
+`odin/modelquery/replay/main.odin:164`) leave terminal state unchanged after
+checking the entire finish literal. The original transition relation,
+invariants and wrapper state comparisons remain in use.
+
+### A2-026 (row 71)
+
+`reachableFailedReadTest` starts at `odin/eventquery/graphql_events.qnt:143`
+and `odin/modelquery/graphql_models.qnt:161`. The same replay probe retained the synthetic cases and drove the reachable
+`settle(false, false)`. A scratch runner with only that case forced to publish
+accepted all original directed traces (exit 0) and was rejected at settle by
+the new witness (event step 3, model step 4, exit 1,
+`STATE_MISMATCH`, `published: expected false actual true`). The old first-bit
+mutant accepted the new witness (exit 0). The extended existing mutants fail
+on the same new counterexample and the clean runners accept it.
+
+`mise exec -- python -B .raven/services-implementation/resolver-probe.py`
+mutated the two failed resolver returns in scratch to return a string along
+with `.Failed`. The original pair of transport tests both passed on that
+build (exit 0). Each updated selected test failed independently at its empty
+resolver value assertion (exit 1), with its transport assertions still in
+place. The mutation diff, command lines and output are in
+`.raven/services-implementation/resolver-probe-retry.log` (wrapper exit 0).
+A preliminary extra-vet probe exited 1 on two pre-existing plain atomic
+reads in `specialist_matrix_darwin_test.odin:402–403`
+(`.raven/services-implementation/resolver-probe.log`). The paired runtime
+probe used the same test flags as the slice gates after that diagnostic.
+The existing Lean failed-confirmation, failed-projection and failed-read
+obligations were retained.
+
+### REQ-documents-05 (row 81)
+
+The combined test retains copy recovery and `check_drafts`. Independent
+entry points are `odin/webhost/drafts_test.odin:169` and `:174`, and the
+mutant matrix runs in `tests/workflow_draft/check.py:231`. The launch
+singleton also checks the original source bytes and starts, discards and
+drains a fresh source after refusal. The save singleton retains the existing
+staged, uncertain, exclusive publication and retry assertions.
+
+The real matrix in `.raven/workflow-draft-logs.d0qn8dxr/` was clean
+`(0, 0)` (logs `37-*` and `38-*`), `source_replaced` `(0, 1)`
+(`45-*` and `46-*`), and `launch_before_check` `(1, 0)` (`49-*` and
+`50-*`). The original combined mutant executions also failed independently
+(44 and 48, exits 1). The failures named the dynamically anchored route
+assertions and the actual 200 or 202 response instead of 409. Neither a
+build failure nor a memory failure counted. The outer workflow-draft check
+failed later in the separate custody journey on this run.
+
+### SVC-D183 (row 83)
+
+`tests/routine/check.py:804` defines `replay_refusal`. The committed replay
+loop at `:863` binds the exact requested ID, accepted boolean and
+successful envelope to the revision-3 active routine. It compares both
+routines and receipts across replay. The same predicate checks deep copies
+of the reply with only the identity changed or deleted. The old assertion
+accepts those samples, the new assertion refuses them on identity, and the
+untouched reply is checked again. Additional synthetic refusals cover
+malformed routine objects, non-true acceptance, errors, status and rows.
+
+### Package vetting and gate logs
+
+The replay runners passed `odin check` with
+`-vet-nil-deref -vet-uninitialized -vet-atomic-access`
+(`.raven/services-implementation/odin-check-final.log`). The package-scoped
+checks for `webhost` and `main` both exited 0 with those flags
+(`.raven/services-implementation/odin-check-scoped.log`). Applying the
+extra vet flags across all dependencies produced unrelated diagnostics in
+flowrun, runhost and the HTTP client submodule. The named slice gates use
+their existing vet settings.
+
+The foreground pre-gate command was:
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
+  verify:safety verify:check-modes verify:workflow-draft verify:web-editor \
+  verify:web-bootstrap verify:graphql-events verify:graphql-models verify:routines
+```
+
+The runner transcript is `.raven/services-implementation/pre-gate.log`.
+The task logs are in `.raven/checks.cibwom3o/`, one
+`verify-<task>.log` per task. `verify:graphql-events` and
+`verify:graphql-models` passed the retained Lean, native nine-test,
+Quint, replay, mutation, consumer and loopback stages. The web bootstrap
+combined host run and both singleton runs also exited 0, in
+`.raven/web-bootstrap-logs.e7t169mq/` (logs numbered 17, 18 and 19).
+The sealed gate retains `verify:graphql-web-host`, `verify:definition-edits`
+and `verify:definition-history` together with every pre-gate task above.
+
+The initial pre-gate runner exited 1. Its routines log shows all three release
+faults reaching the strengthened replay assertion and rejecting the altered
+identity. Later in the same script a new local result name shadowed the global
+`refusal` helper and caused a `TypeError`. The result is now named
+`refusal_reason`. The workflow-draft failure came from the custody handshake
+described above. The retry command is:
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
+  --report .raven/services-implementation/retry.json \
+  verify:safety verify:workflow-draft verify:routines
+```
+
+The retry reruns safety and the launch recovery test after removing an
+unnecessary temporary clone of the draft ID. The scripts continue to run
+both selected draft cases on each mutant and the clean build.
+
+The retry's complete journey log
+`.raven/workflow-draft-logs.nhoy8kok/09-journey.log` records process exit 0
+and both successful forced-death cases. The outer draft gate still exited 1
+because its exact transcript expected only the original records. The
+transcript now requires the original ordered records, the custody control
+record and both custody case records per build. Its own controls reject a
+missing custody record. The saved real journey matches the new exact
+transcript (comparison exit 0,
+`.raven/services-implementation/real-transcript.log`). The updated scripted
+harness controls also exited 0
+(`.raven/services-implementation/python-controls-transcript.log`).
+
+The retry runner exited 1 because of the draft transcript check.
+`verify:routines` exited 0, including the Lean and Quint stages, native
+inventories and the complete acceptance journey. Its complete log at
+`.raven/checks.dx2bdl0p/verify-routines.log` includes a successful control
+after the altered reply for each of fail-close, fail-cleanup and fail-roots.
+Safety and the discovery prerequisite both exited 0 on the same run. The
+finished result and exit records are in
+`.raven/services-implementation/retry.json`.
+
+The final draft-only retry used:
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
+  --report .raven/services-implementation/workflow-draft-final.json \
+  verify:workflow-draft
+```
+
+The final draft-only runner exited 0. The complete task log is
+`.raven/checks.1ua4vtne/verify-workflow-draft.log`, the complete live journey
+log is `.raven/workflow-draft-logs.3sufe00c/09-journey.log`, and the finished
+exit records are in `.raven/services-implementation/workflow-draft-final.json`.
+The exact transcript passed with the original scenario order and both
+custody cases. The launch and save singleton matrix passed on the same
+clean and mutant builds. All eight selected pre-gate tasks passed across
+these runs. The 11-check acceptance run belongs to the sealed commit.

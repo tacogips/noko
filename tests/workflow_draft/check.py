@@ -64,8 +64,10 @@ SCENARIOS = ("describe_and_launch", "answers", "refusals", "discard_and_shutdown
              "deadline", "without_grants", "bad_options")
 # package -> the tests of this slice that run by name, some also listed by the
 # older gates
+DRAFT_RECOVERY = ("webhost.editor_draft_launch_recovery", "webhost.editor_draft_save_recovery")
 LISTED = {
-    "odin/webhost": ["editor_publication_failures_keep_source_and_recover"],
+    "odin/webhost": ["editor_publication_failures_keep_source_and_recover",
+                     "editor_draft_launch_recovery", "editor_draft_save_recovery"],
     "odin/webcli": ["editor_options_need_an_explicit_root_and_profile"],
     "odin/cmd/noko": ["draft_folders_keep_what_they_did_not_make", "draft_folders_report_a_failed_removal",
                       "draft_probe_reports_a_retained_folder", "draft_turn_that_keeps_its_folder_never_answers",
@@ -199,6 +201,9 @@ def listed(gate, path, mode):
     flags = ["-vet-packages:main"] if path == "odin/cmd/noko" else []
     binary = gate.build_tests(f"{package}-{mode}", path, [f"-o:{mode}", *flags])
     gate.selected(f"{package}-{mode}", binary, names, len(names))
+    if package == "webhost":
+        for selected in DRAFT_RECOVERY:
+            gate.selected(f"{selected}-{mode}", binary, [selected], 1)
 
 
 def host_tree(work, name):
@@ -216,16 +221,25 @@ def diagnosed(name, text):
         for file, at, said in failures_of(text))
 
 
+MUTANT_TARGET = {
+    "launch_before_check": "webhost.editor_draft_launch_recovery",
+    "source_replaced": "webhost.editor_draft_save_recovery",
+}
+COMBINED = "webhost.editor_publication_failures_keep_source_and_recover"
+
+
 def test_mutant(gate, name, tree_of=host_tree):
-    test = LISTED["odin/webhost"][0]
     tree = tree_of(gate.work, name)
     # A build failure is fatal here, never a rejection of the mutant.
     binary = gate.build_tests(name, tree / "odin/webhost", check_modes.plain())
-    text = gate.selected(f"mutant-{name}", binary, qualified("odin/webhost", [test]), 1, expect=(1,))
-    if not failed_row(text, qualified("odin/webhost", [test])[0]):
-        raise Failed(f"mutant {name} did not fail in {test}")
-    if not diagnosed(name, text):
-        raise Failed(f"mutant {name} did not fail its own assertion")
+    target = MUTANT_TARGET[name]
+    for select in (COMBINED, *DRAFT_RECOVERY):
+        fails = select in (COMBINED, target)
+        text = gate.selected(f"mutant-{name}-{select}", binary, [select], 1, expect=(1 if fails else 0,))
+        if fails and (not failed_row(text, select) or not diagnosed(name, text)):
+            raise Failed(f"mutant {name} did not fail its own assertion in {select}")
+        if memory_fault(text):
+            raise Failed(f"mutant {name}: bad memory in {select}")
 
 
 def replay_sources():
@@ -420,11 +434,20 @@ def model(gate):
         replay_mutant(gate, f"mutant-refused-slot-{witness}", binary, traces / f"{witness}_run.itf.json", row, "slot")
 
 
+CUSTODY_CONTROLS = "fixture custody controls rejected missing closure, a held lock and a replaced lock"
+CUSTODY_CASES = ("fixture custody: stall_with_child host reaped and unobserved holder released",
+                 "fixture custody: die_before_note host reaped and unobserved holder released")
+
+
 def journey_record(binaries):
     """The whole output of journey.py over `binaries` executables."""
-    lines = ["ok journey controls",
-             *(f"ok binary {index} {name}" for index in range(binaries) for name in SCENARIOS),
-             f"workflow draft journey ok with {binaries} noko build(s)"]
+    lines = [CUSTODY_CONTROLS, "ok journey controls"]
+    for index in range(binaries):
+        for name in SCENARIOS:
+            if name == "abandoned":
+                lines.extend(CUSTODY_CASES)
+            lines.append(f"ok binary {index} {name}")
+    lines.append(f"workflow draft journey ok with {binaries} noko build(s)")
     return "".join(f"{line}\n" for line in lines)
 
 
@@ -561,9 +584,13 @@ def check_transcripts(gate):
             "silence": "",
             "the summary alone": lines[-1],
             "a skipped scenario": "".join(lines[:2] + lines[3:]),
-            "a repeated scenario": "".join(lines[:2] + lines[1:]),
-            "swapped scenarios": "".join([lines[0], lines[2], lines[1], *lines[3:]]),
-            "a missing build": "".join([*lines[:1 + len(SCENARIOS) * (binaries - 1)], lines[-1]]),
+            "a repeated scenario": "".join(lines[:3] + lines[2:]),
+            "swapped scenarios": "".join([*lines[:2], lines[3], lines[2], *lines[4:]]),
+            "a missing build": "".join([*lines[:2 + (len(SCENARIOS) + len(CUSTODY_CASES)) * (binaries - 1)],
+                                         lines[-1]]),
+            "an omitted custody control": "".join(lines[1:]),
+            "an omitted forced death": clean.replace(f"{CUSTODY_CASES[0]}\n", "", 1),
+            "an omitted early parent death": clean.replace(f"{CUSTODY_CASES[1]}\n", "", 1),
             "CRLF endings": clean.replace("\n", "\r\n"),
             "a CR ending": clean.replace("\n", "\r", 1),
         }
@@ -750,6 +777,11 @@ def check_mutant_rows(work, logs):
             def answer(command, name=name, row=row, quoted=quoted):
                 if command[0] == "odin":
                     return 0, b""
+                selected = command[-1].removeprefix("-tests:")
+                if selected not in (test, MUTANT_TARGET[name]):
+                    return 0, b"Finished 1 test in 1ms. The test was successful.\n"
+                if selected != test:
+                    return scripted_tests(command)
                 note = f"[INFO ] --- selected {test}\n" + (f" - {row}\n" if quoted else "")
                 listed = "" if quoted else f" - {row}\n"
                 return 1, (f"{note}{record(name)}"
@@ -783,7 +815,7 @@ def scripted_tests(command, fault=None):
             count = 0
     plural = "" if count == 1 else "s"
     for name in TEST_MUTANTS:
-        if command[0].endswith(f"/tests-{name}"):
+        if command[0].endswith(f"/tests-{name}") and names[0][0] in (COMBINED, MUTANT_TARGET[name]):
             return 1, f"{record(name)}Finished {count} test{plural} in 1ms. The test failed.\n - {names[0][0]}\n".encode()
     verdict = "The test was successful." if count == 1 else "All tests were successful."
     return 0, f"Finished {count} test{plural} in 1ms. {verdict}\n".encode()
@@ -861,11 +893,40 @@ def check_launches(work, logs):
         expected[(SUITE, f"-o:{mode}")] = [tuple(suite_selection())]
         for path, names in LISTED.items():
             expected[(path, f"-o:{mode}")] = [tuple(qualified(path, names))]
-    host = tuple(qualified("odin/webhost", LISTED["odin/webhost"]))
+        expected[("odin/webhost", f"-o:{mode}")] += [
+            ("webhost.editor_draft_launch_recovery",), ("webhost.editor_draft_save_recovery",)]
+        expected[("odin/webhost", f"-o:{mode}")].sort()
+    host = sorted([(COMBINED,), ("webhost.editor_draft_launch_recovery",), ("webhost.editor_draft_save_recovery",)])
     for name in TEST_MUTANTS:
-        expected[(str(gate.work / f"tree-{name}" / "odin/webhost"), "".join(check_modes.plain()))] = [host]
+        expected[(str(gate.work / f"tree-{name}" / "odin/webhost"), "".join(check_modes.plain()))] = host
     found = test_launches(recorder.commands)
     check(found == expected, f"test launches {found}")
+    clean_host = ("odin/webhost", f"-o:{next(iter(modes))}")
+    recovery_launch = ("webhost.editor_draft_launch_recovery",)
+    recovery_save = ("webhost.editor_draft_save_recovery",)
+    for bad in ([item for item in found[clean_host] if item not in (recovery_launch, recovery_save)],
+                [item for item in found[clean_host] if item != recovery_launch],
+                sorted(recovery_save if item == recovery_launch else item for item in found[clean_host]),
+                sorted((COMBINED,) if item == recovery_launch else item for item in found[clean_host])):
+        check({**found, clean_host: bad} != expected, "a substituted or omitted recovery selection passed")
+
+    for name in TEST_MUTANTS:
+        target = MUTANT_TARGET[name]
+        wrong = next(select for select in DRAFT_RECOVERY if select != target)
+
+        def cross_failure(command):
+            return scripted_tests([part.replace("-tests:" + target, "-tests:" + wrong)
+                                    if part == "-tests:" + target else part
+                                    for part in map(str, command)])
+
+        (logs / f"cross-{name}").mkdir(mode=0o700)
+        gate = Gate(work / f"cross-{name}", logs / f"cross-{name}", popen=Recorder(cross_failure))
+        try:
+            test_mutant(gate, name, trees)
+        except Failed:
+            pass
+        else:
+            check(False, f"{name}: a swapped mutant target passed")
     for fault in ("build", "selection"):
         recorder = Recorder(lambda command: scripted_tests(command, fault), delay=0.01)
         gate = Gate(work / fault, logs / fault, popen=recorder)

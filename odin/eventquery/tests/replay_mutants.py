@@ -9,6 +9,7 @@ a state mismatch on the named field. A trace whose expected value is changed
 must be rejected by the clean replay, so an expected value is never used as
 the actual answer.
 """
+import copy
 import json
 import subprocess
 import sys
@@ -57,3 +58,103 @@ code, output = replay("events-replay", mutated)
 if code != 1 or "STATE_MISMATCH" not in output or "published" not in output:
     sys.exit(f"The clean replay must reject a changed expected value (exit {code})\n{output}")
 print("Changed expected value rejected")
+
+
+# The old directed traces remain in the gate. Generate a disjoint set here so
+# the exact terminal action and the reachable failure also reach native replay.
+prefix = ["init"]
+read = prefix + ["check", "dispatch", "settle"]
+paths = {
+    "reachableFailedReadTest": read,
+    "skippedTerminalRepeatTest": prefix + ["finish"] * 3,
+    "publishedTerminalRepeatTest": read + ["finish"] * 3,
+    "failedTerminalRepeatTest": read + ["finish"] * 3,
+}
+files = {name: work / f"{name}.itf.json" for name in paths}
+for path in files.values():
+    path.unlink(missing_ok=True)
+module = "graphql_events"
+subprocess.run(
+    ["quint", "test", f"odin/eventquery/{module}.qnt", f"--main={module}",
+     "--match=^(" + "|".join(paths) + ")$", "--backend", "rust", "--seed=12345",
+     "--out-itf", str(work / "{test}.itf.json")],
+    check=True, timeout=60,
+)
+clean = "events-replay"
+changed = work / "mutated-terminal.itf.json"
+
+
+def flip(value):
+    if type(value) is bool:
+        return not value
+    return {"#bigint": "1" if value == {"#bigint": "0"} else "0"}
+
+
+def rejection(binary, path, step, op, kind, field=None):
+    code, output = replay(binary, path)
+    lines = output.splitlines()
+    expected = f"{path} step {step} action {op} kind {kind}"
+    if code != 1 or not lines or lines[0] != expected or (field is not None and field not in lines):
+        sys.exit(f"Expected {expected}, {field} (exit {code})\n{output}")
+
+
+def write_control(trace):
+    changed.write_text(json.dumps(trace))
+    return changed
+
+
+for name, actions in paths.items():
+    path = files[name]
+    if not path.is_file() or not path.stat().st_size:
+        sys.exit(f"Missing new trace {path}")
+    trace = json.loads(path.read_text())
+    states = trace["states"]
+    if [row["inp"]["op"] for row in states] != actions:
+        sys.exit(f"Unexpected action path in {path}")
+    code, output = replay(clean, path)
+    if code != 0:
+        sys.exit(f"New clean trace {path} was refused (exit {code})\n{output}")
+    if name == "reachableFailedReadTest":
+        row = states[-1]
+        if (row["inp"]["confirmed"] is not False or row["inp"]["projected"] is not False
+                or row["granted"] or row["published"] or not row["failed"]
+                or row["reads"] != {"#bigint": "1"}):
+            sys.exit(f"Unexpected failed-read settlement in {path}")
+        rejection("events-replay-confirm", path, len(states) - 1, "settle", "STATE_MISMATCH",
+                  "  field published: expected false actual true")
+        continue
+
+    first = len(states) - 3
+    values = lambda row: {k: v for k, v in row.items() if k != "#meta"}
+    if any(values(row) != values(states[first]) for row in states[first + 1:]):
+        sys.exit(f"Terminal state changed in {path}")
+    for index in range(first + 1, len(states)):
+        for field in trace["vars"]:
+            if field == "inp":
+                continue
+            wrong = copy.deepcopy(trace)
+            before = states[index][field]
+            after = flip(before)
+            wrong["states"][index][field] = after
+            render = lambda value: str(value).lower() if type(value) is bool else value["#bigint"]
+            rejection(clean, write_control(wrong), index, "finish", "STATE_MISMATCH",
+                      f"  field {field}: expected {render(after)} actual {render(before)}")
+    for field, value in states[first]["inp"].items():
+        if field == "op":
+            continue
+        for indexes in ([first + 1], range(first, len(states))):
+            wrong = copy.deepcopy(trace)
+            for index in indexes:
+                wrong["states"][index]["inp"][field] = flip(value)
+            rejection(clean, write_control(wrong), indexes[0], "finish", "ACTION_REJECTED")
+    for op in ("dispatch", "check"):
+        wrong = copy.deepcopy(trace)
+        valid = json.loads((work / "successTest.itf.json").read_text())
+        inp = next(row["inp"] for row in valid["states"] if row["inp"]["op"] == op)
+        wrong["states"].append({**states[-1], "#meta": {"index": len(states)}, "inp": inp})
+        rejection(clean, write_control(wrong), len(states), op, "ACTION_REJECTED")
+    code, output = replay(clean, path)
+    if code != 0:
+        sys.exit(f"Restored clean trace {path} was refused (exit {code})\n{output}")
+    print(f"{name} accepted unchanged repeats and refused changed fields and illegal actions")
+print("Reachable failed-read publication mutant rejected at settle")

@@ -22,7 +22,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "tests"))
 sys.path.append(str(Path(__file__).resolve().parents[2] / "tests" / "web_editor"))
 import check_modes  # noqa: E402
 from judgments import one_summary  # noqa: E402
-from workflow_process import test_build, test_run  # noqa: E402
+from workflow_process import test_build, test_launches, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -32,6 +32,7 @@ BOOTSTRAP_MODEL = "odin/localweb/bootstrap.qnt"
 BOOTSTRAP_PROOF = "odin/localweb/proofs/Bootstrap.lean"
 BOOTSTRAP_REPLAY = "tests/local_web/bootstrap_replay"
 MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
+DRAFT_RECOVERY = ("webhost.editor_draft_launch_recovery", "webhost.editor_draft_save_recovery")
 TESTS = {
     "localweb": ["size_decisions_cover_the_boundaries", "authority_must_name_the_bound_port",
                  "paths_are_decoded_once_and_classified", "browser_mutation_needs_origin_token_and_json",
@@ -50,6 +51,7 @@ TESTS = {
                 "probe_releases_its_buffer_without_state",
                 "control_requests_need_an_exact_frame", "control_replies_round_trip_names_only",
                 "editor_publication_failures_keep_source_and_recover",
+                "editor_draft_launch_recovery", "editor_draft_save_recovery",
                 "editor_jobs_interleave_and_cancel_only_their_target",
                 "combined_routes_select_one_operation", "combined_admission_refusals_reach_no_operation",
                 "combined_framing_is_bounded_and_recovers",
@@ -226,6 +228,11 @@ def run_suite(run, work, label, directory, names):
         text, _ = test_run(run, f"test-{label}-{mode}", binary, names, len(names))
         if not one_summary(text, len(names)):
             sys.exit(f"{label} {mode} did not finish {len(names)} tests")
+        if directory == "odin/webhost":
+            for single in DRAFT_RECOVERY:
+                text, _ = test_run(run, f"test-{single}-{mode}", binary, [single], 1)
+                if not one_summary(text, 1):
+                    sys.exit(f"{single} {mode} did not finish successfully")
 
 
 def check_suite_counts():
@@ -246,6 +253,32 @@ def check_suite_counts():
             passed = True
         if passed != good:
             sys.exit(f"the gate's suite count control failed on {said!r}")
+
+
+    commands = []
+    names = [f"webhost.{name}" for name in TESTS["webhost"]]
+
+    def record(_label, command, expect=(0,)):
+        commands.append(command)
+        if command[0] == "odin":
+            return ""
+        if "," not in command[-1]:
+            return "Finished 1 test in 1ms. The test was successful.\n"
+        return f"Finished {len(names)} tests in 1ms. All tests were successful.\n"
+
+    run_suite(record, Path("/t"), "webhost", "odin/webhost", names)
+    expected = {("odin/webhost", option): sorted([
+        tuple(names), ("webhost.editor_draft_launch_recovery",), ("webhost.editor_draft_save_recovery",),
+    ]) for option in MODES.values()}
+    launch = "-tests:webhost.editor_draft_launch_recovery"
+    save = "-tests:webhost.editor_draft_save_recovery"
+    if test_launches(commands) != expected:
+        sys.exit("the draft recovery schedule must run both singletons")
+    for altered in ([cmd for cmd in commands if launch not in cmd and save not in cmd],
+                    [cmd for cmd in commands if launch not in cmd],
+                    [[save if arg == launch else arg for arg in cmd] for cmd in commands]):
+        if test_launches(altered) == expected:
+            sys.exit("a missing or duplicate draft recovery selection passed")
 
 
 def check_judgments():
