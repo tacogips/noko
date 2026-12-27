@@ -2,6 +2,7 @@
 #+build darwin
 package main
 
+import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
 import "core:testing"
@@ -9,11 +10,36 @@ import host "../../runhost"
 import tui "../../tui"
 import tc "../../tuicontrol"
 
-// The gate provides two parked runs and one unsafe entry under a private HOME.
 @(test)
 desk_questions_leave_the_owner_to_a_local_answer :: proc(t: ^testing.T) {
+	first, first_ok := tc.subject_make("1", max(u64))
+	revised, revised_ok := tc.subject_make("1", max(u64) - 1)
+	if !testing.expect(t, first_ok && revised_ok) {return}
+
+	answers: tui.Desk_Answers
+	testing.expect(t, !tui.desk_answer_pending(answers, "1"))
+	testing.expect(t, !tui.desk_answer_pending(answers, "2"))
+	for answer in ([2]tc.Subject{first, revised}) {
+		answers[0] = answer
+		testing.expect(t, tui.desk_answer_pending(answers, "1"))
+		testing.expect(t, !tui.desk_answer_pending(answers, "2"))
+		testing.expect(t, !tui.desk_answer_pending(answers, "10"))
+	}
+	answers[0] = {}
+	testing.expect(t, !tui.desk_answer_pending(answers, "1"))
+	testing.expect(t, !tui.desk_answer_pending(answers, "2"))
+
+	when #config(NOKO_TUI_OWNER_TEST, false) {
+		desk_owner_fixture_assertions(t)
+	}
+}
+
+// The gate provides two parked runs and one unsafe entry under a private HOME.
+@(private="file")
+desk_owner_fixture_assertions :: proc(t: ^testing.T) {
 	home := os.get_env("NOKO_TUI_OWNER_FIXTURE", context.temp_allocator)
-	if !testing.expect(t, home != "" && home == os.get_env("HOME", context.temp_allocator)) {return}
+	if !testing.expect(t, home != "" && home == os.get_env("HOME", context.temp_allocator),
+	                   "desk owner fixture must match private HOME") {return}
 	report, report_err := new(host.Report)
 	if !testing.expect(t, report_err == nil) {return}
 	defer free(report)
@@ -52,4 +78,5 @@ desk_questions_leave_the_owner_to_a_local_answer :: proc(t: ^testing.T) {
 	report.kind = .View_Report
 	_, present = desk_run(&cli, 4, true)
 	testing.expect(t, !present && report.kind == .None)
+	fmt.eprintln("desk owner fixture assertions completed")
 }

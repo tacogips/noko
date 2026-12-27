@@ -37,6 +37,8 @@ SEEDS = range(8)
 PTY_CASES = 11
 DESK_TESTS = ("tui.desk_refresh_fences_live_answers", "tui.an_answer_is_sent_only_when_its_child_ends_well")
 OWNER_TESTS = ("main.desk_questions_leave_the_owner_to_a_local_answer",)
+OWNER_FIXTURE_GUARD = "desk owner fixture must match private HOME"
+OWNER_FIXTURE_COMPLETE = "desk owner fixture assertions completed"
 LIMIT = 900  # seconds for one build or tool
 TEST_LIMIT = 120  # seconds for one built test binary, which takes well below one
 PRINT = threading.Lock()
@@ -202,10 +204,22 @@ def main():
         run("desk-test-build", ["odin", "build", "odin/tui", "-vet", "-vet-packages:tui",
                                 *native_flags, f"-out:{desk_test}"])
         run("owner-test-build", ["odin", "build", "odin/cmd/noko", "-vet", vet,
-                                 *native_flags, f"-out:{owner_test}"])
+                                 *native_flags, "-define:NOKO_TUI_OWNER_TEST=true", f"-out:{owner_test}"])
         home = private / "desk-home"
         home.mkdir(mode=0o700)
         env = {"HOME": str(home), "TMPDIR": str(private), "PATH": "/usr/bin:/bin"}
+        native_tests.failed_controls(OWNER_TESTS[0])
+        wrong_home = private / "wrong-owner-home"
+        wrong_home.mkdir(mode=0o700)
+        for name, fixture_env in (
+            ("owner-fixture-missing", env),
+            ("owner-fixture-mismatch", dict(env, NOKO_TUI_OWNER_FIXTURE=str(wrong_home))),
+        ):
+            code, text = execute(name, [owner_test, f"-tests:{OWNER_TESTS[0]}"], ROOT, TEST_LIMIT, env=fixture_env)
+            judged(name, native_tests.failed_only, OWNER_TESTS[0], code, text)
+            require(OWNER_FIXTURE_GUARD in text and OWNER_FIXTURE_COMPLETE not in text.splitlines(),
+                    f"{name}: expected the fixture guard refusal before completion")
+
         code, text = execute("desk-test", [desk_test, "-tests:" + ",".join(DESK_TESTS)], ROOT, TEST_LIMIT, env=env)
         judged("desk-test", native_tests.clean, DESK_TESTS, code, text)
         for mode in check_modes.select(("-debug", "-o:speed")):
@@ -222,6 +236,8 @@ def main():
                 code, text = execute("cli-owner", [sys.executable, "-B", HERE / "pty_check.py", binary,
                                                    owner_directory, seed, "--owner-check", owner_test], ROOT)
                 judged("cli-owner", native_tests.clean, OWNER_TESTS, code, text)
+                require(text.splitlines().count(OWNER_FIXTURE_COMPLETE) == 1,
+                        "cli-owner: expected exactly one fixture completion line")
             directory = private / ("pty" + label)
             directory.mkdir(mode=0o700)
             text = run("cli-pty" + label, [sys.executable, "-B", HERE / "pty_check.py", binary, directory, seed])
