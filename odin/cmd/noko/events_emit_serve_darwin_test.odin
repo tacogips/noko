@@ -718,3 +718,59 @@ events_serve_refuses_to_start_without_its_server_record :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+
+@(test)
+events_redispatch_receipt_capacity :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
+	defer virtual.arena_destroy(&arena)
+	guard: Ees_Guard
+	allocator := ees_guard_init(&guard, virtual.arena_allocator(&arena))
+	request := evs.digest_fields({"capacity"})
+	id, name := evs.redispatch_id(&request), evs.digest_text(request)
+	session := ees_local_session(string(id[:]), allocator)
+	row := evs.Receipt{
+		receipt_id = string(id[:]), original_receipt_id = "parent\"escaped", request_digest = string(name[:]),
+		source_id = "hook", event_id = "e", rule_id = "r",
+		envelope = `{"event_id":"e","occurred_at":1,"payload":{},"source_id":"hook"}`,
+		outcome = .Dispatched, detail = session, agent_access = .None,
+	}
+	line := evs.writer(allocator)
+	evs.render_receipt(&line, row)
+	testing.expect(t, !line.failed)
+	required := len(line.bytes) + 2 // absent old LF, then new receipt and LF
+	log := Ees_Log{fd = -1, needs_lf = true, size = evs.MAX_LOG_BYTES - required, line = evs.writer(allocator)}
+	frame := Rd_Frame{access = .None}
+	testing.expect(t, rd_room(&log, &guard, row, frame, session))
+	log.size += 1
+	testing.expect(t, !rd_room(&log, &guard, row, frame, session))
+}
+
+
+@(test)
+events_redispatch_preflight_allocation_refusals :: proc(t: ^testing.T) {
+	request := evs.digest_fields({"allocation-control"})
+	id, hash := evs.redispatch_id(&request), evs.digest_text(request)
+	receipt := evs.Receipt{
+		receipt_id = string(id[:]), original_receipt_id = "receipt", request_digest = string(hash[:]),
+		envelope = `{"event_id":"e","occurred_at":1,"payload":{},"source_id":"hook"}`,
+		source_id = "hook", event_id = "e", rule_id = "r", agent_access = .None,
+	}
+	for at in 1 ..= 1000 {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
+		defer virtual.arena_destroy(&arena)
+		refusing := Ees_Refusing{backing = virtual.arena_allocator(&arena), fail_at = at}
+		guard: Ees_Guard
+		allocator := ees_guard_init(&guard, ees_refusing_allocator(&refusing))
+		log := Ees_Log{fd = -1, line = evs.writer(allocator)}
+		admitted := rd_room(&log, &guard, receipt, Rd_Frame{access = .None}, "local-01234567890123456789012345678901")
+		if !refusing.refused {
+			testing.expect(t, admitted)
+			return
+		}
+		if !testing.expectf(t, !admitted, "redispatch accepted refused allocation %d", at) do return
+	}
+	testing.fail_now(t, "redispatch never finished preflight")
+}

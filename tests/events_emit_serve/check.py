@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,8 @@ def private_run_dir():
     return path
 
 
-RUN = run_dir(ROOT) / "events-emit-serve-check"
+PROBE = len(sys.argv) == 4 and sys.argv[1] == "--redispatch-probe"
+RUN = run_dir(ROOT) / (f"redispatch-{Path(sys.argv[2]).name}-{sys.argv[3]}" if PROBE else "events-emit-serve-check")
 RUN.mkdir()
 PRIVATE = private_run_dir()
 CHILD_ENV = dict(os.environ, TMPDIR=str(PRIVATE), TMP=str(PRIVATE), TEMP=str(PRIVATE))
@@ -164,6 +166,8 @@ class Fixture:
     def command(self, *args):
         done = subprocess.run([self.binary, *args], cwd=self.project, env=self.env, capture_output=True,
                               stdin=subprocess.DEVNULL, timeout=120)
+        if PROBE:
+            print(f"{args!r} -> {done.returncode} {done.stdout!r} {done.stderr!r}", flush=True)
         return done.returncode, done.stdout, done.stderr
 
     def catalog(self, *args):
@@ -445,6 +449,334 @@ def regression_probes(binary):
         assert code == 0 and out.startswith(usage), (tail, code, out, err)
 
 
+def redispatch_box(binary, label):
+    fx = Fixture(binary, label, [Fixture.rule("r1", "local-demo"), Fixture.rule("r2", "local-demo")])
+    event = fx.payload("retained.json", {"eventId": "e1", "n": 1, "reply": {"persona": "ignored"}})
+    ordinary = ("--scope", "project", "--event-file", event)
+    code, out, err = fx.emit(*ordinary)
+    assert code == 0 and not err, (code, out, err)
+    originals = json.loads(out)
+    assert [row["rule_id"] for row in originals] == ["r1", "r2"], originals
+    request = ("--scope", "project", "--redispatch", originals[0]["receipt_id"])
+    return fx, ordinary, originals, request
+
+
+def redispatch_discriminator(binary, *, probe=False):
+    fx, ordinary, originals, request = redispatch_box(binary, "redispatch-reopen")
+    before = fx.log.read_bytes()
+    replies = mkdir(fx.base / "sessions") / "runtime-message-log.sqlite"
+    with sqlite3.connect(replies) as db:
+        db.execute("CREATE TABLE workflow_inbound_receipt_state (origin TEXT NOT NULL, workflow TEXT NOT NULL,"
+                   " receipt TEXT NOT NULL, session_id TEXT, created_at INTEGER NOT NULL, delivered_at INTEGER,"
+                   " outcome TEXT NOT NULL DEFAULT 'uncertain', terminal_at INTEGER,"
+                   " PRIMARY KEY (origin, workflow, receipt))")
+    db.close()
+    replies.chmod(0o600)
+    message_state = tree(fx.base / "sessions")
+    code, out, err = fx.emit(*request, "--retry-key", "first")
+    assert code == 0 and not err, ("redispatch discriminator", code, out, err)
+    child, = json.loads(out)
+    assert child["rule_id"] == "r1" and child["duplicate"] is False, child
+    assert child["agent_access"] == "none" and child["outcome"]["kind"] == "dispatched", child
+    assert child["original_receipt_id"] == originals[0]["receipt_id"], child
+    assert child["receipt_id"].startswith("rdy-") and child["receipt_id"] != originals[0]["receipt_id"], child
+    assert child["envelope"] == originals[0]["envelope"], child
+    after = fx.log.read_bytes()
+    assert after.startswith(before) and len(after.splitlines()) == 3, after
+    assert json.loads(after.splitlines()[-1])["request_digest"] == child["request_digest"], child
+    if probe:
+        assert (fx.events / "redispatch.starts").read_text() == "r1\n", "duplicate-count at execution boundary"
+    code, out, err = fx.emit(*request, "--retry-key", "first", "--output=jsonl")
+    assert code == 0 and not err and json.loads(out) == dict(child, duplicate=True), (code, out, err)
+    assert fx.log.read_bytes() == after, "retry wrote a receipt"
+    code, out, err = fx.emit(*ordinary)
+    assert code == 0 and not err and json.loads(out) == [dict(row, duplicate=True) for row in originals], (code, out, err)
+    assert fx.log.read_bytes() == after, "ordinary emit wrote duplicate receipts"
+    for row in (*originals, child):
+        code, out, err = fx.command("events", "list", "--local-root", str(fx.base), "--receipt-id", row["receipt_id"], "--output", "json")
+        assert code == 0 and not err, (code, out, err)
+        found, = json.loads(out)["events"]
+        assert found["replayed"] is False and found["envelope"] == row["envelope"], found
+        assert found["receipt_id"] == row["receipt_id"] and found["outcome"] == row["outcome"], found
+    code, out, _ = fx.emit(*request, "--retry-key", "second")
+    assert code == 0 and json.loads(out)[0]["receipt_id"] != child["receipt_id"], (code, out)
+    keep = fx.log.read_bytes()
+    for bad in (
+            request + ("--retry-key", "second", "--file", ordinary[-1]),
+            ("--dry-run",) + request + ("--retry-key", "second"),
+            request + ("--retry-key", "second", "--read-only"),
+            request + ("--retry-key", "bad/key"),
+            request + ("--retry-key", "second", "--retry-key=second"),
+            request + ("--retry-key", "new", "--claude", "/missing")):
+        code, out, err = fx.emit(*bad)
+        assert code == 2 and not out and err, (bad, code, out, err)
+    for rid, key in ((originals[1]["receipt_id"], "first"), (child["receipt_id"], "child")):
+        code, out, err = fx.emit("--scope", "project", "--redispatch", rid, "--retry-key", key)
+        assert code == 1 and not out and err, (code, out, err)
+    assert fx.log.read_bytes() == keep
+    code, out, err = fx.command("events", "replies", "--local-root", str(fx.base), "--output", "json")
+    assert code == 0 and not err and json.loads(out)["replies"] == [], (code, out, err)
+    assert tree(fx.base / "sessions") == message_state
+    runs = fx.base / "runs"
+    assert not runs.exists() or not list(runs.iterdir()), list(fx.base.iterdir())
+
+
+def redispatch_denied_scope(binary):
+    fx, _, originals, _ = redispatch_box(binary, "redispatch-denied")
+    code, out, err = fx.emit("--scope", "user", "--redispatch", originals[0]["receipt_id"], "--retry-key", "wrong")
+    starts = fx.events / "redispatch.starts"
+    assert code == 1 and not out and err and not starts.exists(), (
+        "denied-start at execution boundary", code, out, err, starts.read_text() if starts.exists() else "")
+
+
+def redispatch_contention(binary):
+    import fcntl
+
+    fx, _, _, request = redispatch_box(binary, "redispatch-contention")
+    args = ("events", "emit", "hook", *request, "--retry-key", "contended")
+    with fx.log.open("rb") as barrier:
+        fcntl.flock(barrier, fcntl.LOCK_EX)
+        with subprocess.Popen([binary, *args], cwd=fx.project, env=fx.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
+            with subprocess.Popen([binary, *args], cwd=fx.project, env=fx.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as second:
+                fcntl.flock(barrier, fcntl.LOCK_UN)
+                first_out, first_err = first.communicate(timeout=120)
+                second_out, second_err = second.communicate(timeout=120)
+                assert first.returncode == second.returncode == 0, (first_err, second_err)
+    one, = json.loads(first_out)
+    two, = json.loads(second_out)
+    assert one["receipt_id"] == two["receipt_id"] and one["duplicate"] != two["duplicate"], (one, two)
+    assert (fx.events / "redispatch.starts").read_text() == "r1\n"
+    code, out, err = fx.command(*args)
+    assert code == 0 and not err and json.loads(out) == [dict(one, duplicate=True)], (code, out, err)
+
+
+def redispatch_cuts(binary):
+    cuts = (
+        ("before-bound", 0, True, False),
+        ("bound-written", 0, False, False),
+        ("bound", 0, False, False),
+        ("issued-written", 0, False, False),
+        ("before-start", 0, False, False),
+        ("after-start", 1, False, False),
+        ("confirmed-written", 1, True, True),
+        ("confirmed", 1, True, True),
+        ("receipt-synced", 1, True, True),
+        ("published-written", 1, True, True),
+        ("published", 1, True, True),
+    )
+    for point, starts, recovers, duplicate in cuts:
+        fx, _, _, request = redispatch_box(binary, point)
+        request += ("--retry-key", "interrupted")
+        fx.env["NOKO_REDISPATCH_TEST_CUT"] = point
+        code, out, err = fx.emit(*request)
+        assert code == 86 and not out and not err, (point, code, out, err)
+        marker = fx.events / "redispatch.starts"
+        assert (marker.read_bytes() if marker.exists() else b"") == b"r1\n" * starts, point
+        del fx.env["NOKO_REDISPATCH_TEST_CUT"]
+        code, out, err = fx.emit(*request)
+        if recovers:
+            assert code == 0 and not err and json.loads(out)[0]["duplicate"] is duplicate, (point, code, out, err)
+            assert len(fx.log.read_bytes().splitlines()) == 3, point
+        else:
+            assert code == 1 and not out and b"uncertain" in err, (point, code, out, err)
+            assert len(fx.log.read_bytes().splitlines()) == 2, point
+        assert (marker.read_bytes() if marker.exists() else b"") == b"r1\n" * (1 if recovers else starts), point
+
+
+def redispatch_append_and_output(binary):
+    for fault in ("sync", "short", "torn"):
+        fx, _, _, request = redispatch_box(binary, f"redispatch-{fault}")
+        prior = fx.log.read_bytes()
+        request += ("--retry-key", "recover")
+        fx.env["NOKO_REDISPATCH_TEST_APPEND"] = fault
+        code, out, err = fx.emit(*request)
+        assert code == 1 and not out and b"result confirmed" in err, (fault, code, out, err)
+        state = fx.log.read_bytes()
+        assert state.startswith(prior) and (fault != "short" or state == prior), (fault, state)
+        del fx.env["NOKO_REDISPATCH_TEST_APPEND"]
+        code, out, err = fx.emit(*request)
+        if fault == "torn":
+            assert code == 1 and not out and err and fx.log.read_bytes() == state, (fault, code, out, err)
+        else:
+            assert code == 0 and not err and json.loads(out)[0]["duplicate"], (fault, code, out, err)
+            assert len(fx.log.read_bytes().splitlines()) == 3
+            if fault == "sync":
+                assert fx.log.read_bytes() == state
+        assert (fx.events / "redispatch.starts").read_bytes() == b"r1\n"
+
+    fx, _, _, request = redispatch_box(binary, "redispatch-broken-output")
+    request += ("--retry-key", "output")
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    try:
+        done = subprocess.run([binary, "events", "emit", "hook", *request], cwd=fx.project, env=fx.env,
+                              stdin=subprocess.DEVNULL, stdout=write_fd, stderr=subprocess.PIPE, timeout=120)
+    finally:
+        os.close(write_fd)
+    assert done.returncode == 1 and b"result committed" in done.stderr, (done.returncode, done.stderr)
+    code, out, err = fx.emit(*request)
+    assert code == 0 and not err and json.loads(out)[0]["duplicate"], (code, out, err)
+    assert len(fx.log.read_bytes().splitlines()) == 3
+    assert (fx.events / "redispatch.starts").read_bytes() == b"r1\n"
+
+
+def redispatch_changed_definition(binary):
+    fx, ordinary, originals, request = redispatch_box(binary, "redispatch-change")
+    request += ("--retry-key", "bound")
+    code, out, err = fx.emit(*request)
+    assert code == 0 and not err, (code, out, err)
+    later = fx.payload("after-lineage.json", {"eventId": "later"})
+    code, out, err = fx.emit("--scope", "project", "--event-file", later)
+    assert code == 0 and not err, (code, out, err)
+    later_rows = json.loads(out)
+    code, out, err = fx.emit("--scope", "project", "--event-file", later)
+    assert code == 0 and not err and json.loads(out) == [dict(row, duplicate=True) for row in later_rows], (code, out, err)
+    code, out, err = fx.emit(*ordinary)
+    assert code == 0 and not err and json.loads(out) == [dict(row, duplicate=True) for row in originals], (code, out, err)
+    before = fx.log.read_bytes()
+    config = fx.events / "events.json"
+    altered = json.loads(config.read_bytes())
+    altered["rules"][0]["input_template"] = {"optional": "changed"}
+    put(config, compact(altered))
+    code, out, err = fx.emit(*request)
+    assert code == 1 and not out and err and fx.log.read_bytes() == before, (code, out, err)
+    assert (fx.events / "redispatch.starts").read_bytes() == b"r1\n"
+
+
+def redispatch_node_bound(binary):
+    fx = Fixture(binary, "redispatch-node-bound")
+    for count, expected in ((65_534, 1), (65_533, 0)):
+        payload = "[" + ",".join("0" for _ in range(count)) + "]"
+        file = fx.payload(f"node-bound-{count}.json", payload)
+        # Store large fixture output on the pipe and inspect it without logging
+        # the whole envelope for each attempt.
+        original = subprocess.run([binary, "events", "emit", "hook", "--scope", "project",
+                                   "--read-only", "--event-file", file], cwd=fx.project, env=fx.env,
+                                  capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        assert original.returncode == 0 and not original.stderr, (count, original.returncode, original.stderr)
+        parent, = json.loads(original.stdout)
+        prior = fx.log.read_bytes()
+        done = subprocess.run([binary, "events", "emit", "hook", "--scope", "project", "--redispatch",
+                               parent["receipt_id"], "--retry-key", f"nodes-{count}"],
+                              cwd=fx.project, env=fx.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        assert done.returncode == expected, (count, done.returncode, done.stderr)
+        if expected:
+            assert not done.stdout and fx.log.read_bytes() == prior and not (fx.events / "redispatch.v1").exists()
+        else:
+            child, = json.loads(done.stdout)
+            assert child["envelope"] == parent["envelope"] and fx.log.read_bytes().startswith(prior)
+    assert (fx.events / "redispatch.starts").read_bytes() == b"r1\n"
+
+
+def redispatch_agent(binary):
+    import services_agent
+
+    fx = Fixture(binary, "redispatch-agent", [
+        Fixture.rule("r1", "triage", {"text": "{{ event.payload.text }}", "meta": "fixed"}),
+        Fixture.rule("r2", "local-demo"),
+    ])
+    workflow = {
+        "format": "noko-plan-1", "id": "triage", "entryStepId": "s",
+        "parameters": [{"name": "text", "type": "text"}, {"name": "meta", "type": "text"}],
+        "nodes": [{"id": "n", "kind": "literal", "text": "context"},
+                  {"id": "a", "kind": "agent", "agentSandbox": "read-only"}],
+        "steps": [{"id": "s", "nodeId": "n"},
+                  {"id": "a", "nodeId": "a", "input": {"kind": "prefix", "value": {"param": "text"}}}],
+        "transitions": [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "a"}}],
+    }
+    put(fx.project / "triage.json", compact(workflow))
+    fx.catalog("import", "triage", "triage.json", "--request", secrets.token_hex(16), "--reason",
+               "fixture", "--param", "text=seed", "--param", "meta=fixed")
+    put(fx.base / "models.conf", services_agent.settings())
+    record = mkdir(fx.job / "record")
+    agent = services_agent.install(fx.job, record)
+    grant = ("--authorize-launch", "--claude", str(agent), "--workdir", str(mkdir(fx.job / "work")),
+             "--home", str(mkdir(fx.job / "agent-home")), "--max-agent-sandbox", "read-only")
+    file = fx.payload("agent-event.json", {"eventId": "agent-event", "text": "private synthetic input"})
+    try:
+        # The retained row comes from ordinary read-only emit, so it supplies no
+        # launch grant. The independently counted fake provider sees one start.
+        code, out, err = fx.emit("--scope", "project", "--event-file", file, "--read-only")
+        assert code == 0 and not err, (code, out, err)
+        original = json.loads(out)[0]
+        request = ("--scope", "project", "--redispatch", original["receipt_id"], "--retry-key", "agent")
+        code, out, err = fx.emit(*request)
+        assert code == 1 and not out and err and not (record / "ledger").exists(), (code, out, err)
+        code, out, err = fx.emit(*request, *grant)
+        assert code == 0, (code, out, err)
+        row, = json.loads(out)
+        assert row["agent_access"] == "read-only" and row["outcome"]["kind"] == "dispatched", row
+        ledger = record / "ledger"
+        calls = ledger.read_bytes().splitlines()
+        assert len(calls) == 1 and b"private synthetic input" in calls[0], calls
+        args = json.loads(calls[0])["argv"]
+        assert args[args.index("--model") + 1] == services_agent.MODEL, args
+        config_file = fx.events / "events.json"
+        config = json.loads(config_file.read_bytes())
+        template = config["rules"][0]["input_template"]
+        config["rules"][0]["input_template"] = dict(reversed(list(template.items())))
+        put(config_file, json.dumps(config, indent=2))
+        code, out, err = fx.emit(*request, *grant)
+        assert code == 0 and json.loads(out) == [dict(row, duplicate=True)], (code, out, err)
+        assert ledger.read_bytes().splitlines() == calls
+        code, out, err = fx.emit(*request)
+        assert code == 1 and not out and err, (code, out, err)
+        os.chmod(agent, 0o777)
+        code, out, err = fx.emit(*request, *grant)
+        assert code == 1 and not out and err and ledger.read_bytes().splitlines() == calls, (code, out, err)
+    finally:
+        services_agent.close(record)
+
+
+def redispatch_corruption(binary):
+    fx, _, _, request = redispatch_box(binary, "redispatch-corrupt")
+    original = fx.log.read_bytes()
+    put(fx.log, original + b'{"event_id":"unreadable suffix"}')
+    code, out, err = fx.emit(*request, "--retry-key", "test")
+    assert code == 1 and not out and err and not (fx.events / "redispatch.v1").exists(), (code, out, err)
+    put(fx.log, original)
+    code, out, err = fx.emit(*request, "--retry-key", "test")
+    assert code == 0 and not err, (code, out, err)
+    journal = fx.events / "redispatch.v1"
+    old_log = fx.events / "original-inode"
+    fx.log.rename(old_log)
+    put(fx.log, old_log.read_bytes())
+    code, out, err = fx.emit(*request, "--retry-key", "other")
+    assert code == 1 and not out and err, (code, out, err)
+    old_log.replace(fx.log)
+    with journal.open("ab") as handle:
+        handle.write(b"torn")
+    code, out, err = fx.emit(*request, "--retry-key", "other")
+    assert code == 1 and not out and err, (code, out, err)
+    journal.rename(fx.job / "lost-journal")
+    code, out, err = fx.emit(*request, "--retry-key", "test")
+    assert code == 1 and not out and err and not journal.exists(), (code, out, err)
+    assert (fx.events / "redispatch.starts").read_bytes() == b"r1\n"
+
+
+if PROBE:
+    binary, case = sys.argv[2:]
+    if case == "discriminator":
+        redispatch_discriminator(binary)
+    elif case == "count":
+        redispatch_discriminator(binary, probe=True)
+    elif case == "scope":
+        redispatch_denied_scope(binary)
+    elif case == "cuts":
+        redispatch_cuts(binary)
+        redispatch_contention(binary)
+        redispatch_corruption(binary)
+        redispatch_append_and_output(binary)
+        redispatch_changed_definition(binary)
+        redispatch_node_bound(binary)
+        redispatch_agent(binary)
+    else:
+        raise ValueError(case)
+    sys.exit(0)
+
+
 # ---------------------------------------------------------------------------
 # Gate stages
 # ---------------------------------------------------------------------------
@@ -484,6 +816,14 @@ broken = RUN / "Broken.lean"
 broken.write_text(text.replace(kept, "then ⟨log ++ [k], true⟩"))
 ok, out = run("lean-failure-control", [".raven/raven", "lean", "prove", broken], expect=(1,))
 require(not ok or "error" in out, "the failure control failed for another reason")
+
+target = "starts := s.starts + 1"
+require(text.count(target) == 1, "redispatch proof failure control lost its target")
+rd_broken = RUN / "RedispatchBroken.lean"
+rd_broken.write_text(text.replace(target, "starts := s.starts + 2"))
+broken_ok, broken_out = run("redispatch-lean-failure-control", [".raven/raven", "lean", "prove", rd_broken],
+                            expect=(1,))
+require(broken_ok and "case start" in broken_out, "redispatch proof failure control missed its start invariant")
 
 # 3. Native tests in both builds with exact counts.
 TESTS = re.compile(r"^@\(test\)\n(\w+) :: proc", re.M)
@@ -547,6 +887,51 @@ if built:
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")
         run("replay-simulated", [exe, *files])
 
+# Redispatch decisions are modeled separately from the ordinary emit tracker.
+rd_spec = "odin/eventsserve/redispatch.qnt"
+rd_traces = mkdir(RUN / "redispatch-traces")
+rd_sources = [PKG / "redispatch.odin", PKG / "redispatch.qnt", PKG / "redispatch_replay/main.odin",
+              ROOT / "odin/cmd/noko/events_dispatch_darwin.odin",
+              ROOT / "odin/cmd/noko/events_redispatch_darwin.odin"]
+rd_hashes = [hashlib.sha256(path.read_bytes()).digest() for path in rd_sources]
+run("redispatch-quint-check", [".raven/raven", "quint", "check", rd_spec])
+run("redispatch-quint-named", ["quint", "test", rd_spec, "--match", "_run$", "--backend", "rust",
+                              "--seed=12345", "--out-itf", f"{rd_traces}/{{test}}.itf.json"])
+run("redispatch-quint-invariant", ["quint", "run", rd_spec, "--invariant=safe", "--max-samples=2000",
+                                  "--max-steps=20", "--seed=12345", "--backend", "rust", "--verbosity=1"])
+rd_sim_ok, rd_sim_log = run("redispatch-simulate", [".raven/raven", "quint", "simulate", rd_spec, "safe",
+                                                 "100", "20", "12345"])
+rd_named = [rd_traces / f"{name}_run.itf.json" for name in ("denied", "issued", "cuts", "recovery", "correction")]
+rd_replay = RUN / "redispatch-replay"
+rd_build = ["odin", "build", "odin/eventsserve/redispatch_replay", *check_modes.plain(), "-vet", ATTR]
+rd_built, _ = run("redispatch-replay-build", [*rd_build, f"-out:{rd_replay}"])
+if rd_built and require(all(path.is_file() for path in rd_named), "redispatch named witness missing"):
+    run("redispatch-replay-named", [rd_replay, *rd_named])
+    for mutant, path, field in (("skip_authorization", rd_named[0], "starts[0]"), ("reissue", rd_named[1], "starts[0]")):
+        bad = RUN / f"redispatch-replay-{mutant}"
+        built, _ = run(f"redispatch-mutant-build-{mutant}", [*rd_build,
+                       f"-define:EVENTSSERVE_REDISPATCH_MUTANT={mutant}", f"-out:{bad}"])
+        if built:
+            killed, log = run(f"redispatch-mutant-rejected-{mutant}", [bad, path], expect=(1,))
+            require(killed and field in log, f"redispatch mutant {mutant} missed its count failure")
+    run("redispatch-replay-restored", [rd_replay, *rd_named])
+    if rd_sim_ok:
+        try:
+            rd_simulated = simulation_dir(ROOT, rd_sim_log)
+        except (ValueError, OSError) as exc:
+            require(False, f"redispatch simulation validation: {exc}")
+        else:
+            run("redispatch-replay-simulated", [rd_replay, *sorted(rd_simulated.glob("*.itf.json"))])
+
+rd_agent_proof = PKG / "proofs" / "EventsAgents.lean"
+_, rd_proof_out = run("redispatch-agent-lean", [".raven/raven", "lean", "prove", rd_agent_proof.relative_to(ROOT)])
+require("warning:" not in rd_proof_out.lower() and "sorryAx" not in rd_proof_out, "redispatch agent Lean audit")
+for axioms in re.findall(r"depends on axioms: \[([^\]]*)\]", rd_proof_out):
+    require(not ({a.strip() for a in axioms.split(",")} - {"propext", "Classical.choice", "Quot.sound"}),
+            f"unexpected redispatch proof axioms {axioms}")
+for banned in ("sorry", "axiom", "native_decide", "admit"):
+    require(re.search(rf"^\s*{banned}\b", rd_agent_proof.read_text(), re.M) is None, f"EventsAgents.lean uses {banned}")
+
 # 6. Real executables.
 for mode in check_modes.select(("none", "speed")):
     (RUN / mode).mkdir()
@@ -556,13 +941,38 @@ for mode in check_modes.select(("none", "speed")):
         continue
     for name, fixtures in (("emit", emit_fixtures), ("binding", binding_fixtures), ("scope", scope_fixtures),
                            ("serve", serve_fixtures), ("channel", channel_fixtures),
-                           ("regression", regression_probes)):
+                           ("regression", regression_probes), ("redispatch", redispatch_discriminator)):
         try:
             fixtures(str(out_path))
             print(f"ok   {name}-{mode}", flush=True)
         except (AssertionError, OSError, ValueError, KeyError, subprocess.TimeoutExpired,
                 http.client.HTTPException) as exc:
             require(False, f"{name}-{mode}: {type(exc).__name__}: {exc}")
+
+# 7. Owned redispatch interruption fixtures and host failure controls.
+for variant, case, failure in (
+        ("probe", "", ""),
+        ("skip_scope", "scope", "denied-start at execution boundary"),
+        ("double_start", "count", "duplicate-count at execution boundary")):
+    binary = RUN / f"redispatch-{variant}"
+    flags = ["-define:NOKO_REDISPATCH_PROBE=true"]
+    if variant != "probe":
+        flags.append(f"-define:NOKO_REDISPATCH_HOST_MUTANT={variant}")
+    ok, _ = run(f"redispatch-build-{variant}", ["odin", "build", "odin/cmd/noko", *check_modes.plain(),
+                                               "-vet", ATTR, *flags, f"-out:{binary}"])
+    if not ok:
+        continue
+    cases = (("scope", 0), ("count", 0), ("cuts", 0)) if not case else ((case, 1),)
+    for selected, code in cases:
+        cmd = ["python", "-B", __file__, "--redispatch-probe", binary, selected]
+        ok, log = run(f"redispatch-{variant}-{selected}", cmd, expect=(code,))
+        if failure:
+            require(ok and any(line.startswith("AssertionError:") and failure in line for line in log.splitlines()),
+                    f"{variant} did not fail its control")
+
+
+require(rd_hashes == [hashlib.sha256(path.read_bytes()).digest() for path in rd_sources],
+        "redispatch verification changed production or model sources")
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

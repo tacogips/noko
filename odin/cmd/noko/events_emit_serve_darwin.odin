@@ -37,7 +37,9 @@ EES_USAGE_GRANT :: "  [--authorize-launch --claude PATH --workdir DIR --home DIR
 	"an agent that runs commands as you.\n"
 @(private = "file")
 EES_USAGE_EMIT :: "Usage: noko events emit <source_id> --event-file PATH [--file PATH] [--mock-scenario PATH]\n" +
-	"  [--scope project|user|all|auto] [--output json|jsonl|text|table] [--dry-run|--read-only]\n" + EES_USAGE_GRANT
+	"  [--scope project|user|all|auto] [--output json|jsonl|text|table] [--dry-run|--read-only]\n" +
+	"       noko events emit <source_id> --scope project|user --redispatch RECEIPT_ID --retry-key KEY\n" +
+	"  [--output json|jsonl|text|table]\n" + EES_USAGE_GRANT
 @(private = "file")
 EES_USAGE_SERVE :: "Usage: noko events serve [--limit N] [--dry-run|--read-only] [--mock-scenario PATH]\n" +
 	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n" +
@@ -72,6 +74,7 @@ Ees_Config :: struct {
 	root:      string,
 	directory: string, // the personal configuration directory
 	root_fd:   i32,
+	config_digest: evs.Digest,
 	doc:       evs.Doc,
 	sources:   [dynamic]Ees_Source,
 	rules:     [dynamic]Ees_Rule,
@@ -94,7 +97,6 @@ ees_write :: proc(stream: pdfcli.Stream, text: string) -> bool {
 	return pdfcli.write_all(stream, text)
 }
 
-@(private = "file")
 ees_fail :: proc(verb: evs.Verb, reason: string, code := 1) -> int {
 	_ = ees_write(.Err, "noko: error: events ")
 	_ = ees_write(.Err, evs.VERB_NAMES[verb])
@@ -233,8 +235,7 @@ ees_read_argument :: proc(path: string, private_only: bool, allocator: mem.Alloc
 }
 
 // The same locator and config.toml rules as noko events validate.
-@(private = "file")
-ees_locate :: proc(config: ^Ees_Config, allocator: mem.Allocator) -> bool {
+ees_locate :: proc(config: ^Ees_Config, allocator: mem.Allocator, stable := false) -> bool {
 	home := ees_env("HOME")
 	xdg := ees_env("XDG_CONFIG_HOME")
 	if xdg != "" {
@@ -256,7 +257,12 @@ ees_locate :: proc(config: ^Ees_Config, allocator: mem.Allocator) -> bool {
 		file := i32(posix.openat(posix.FD(fd), "config.toml", {.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}, {}))
 		why := posix.errno()
 		if file >= 0 {
-			data := ees_read_fd(file, EES_MAX_CONFIG, true, allocator) or_return
+			data: []u8
+			if stable {
+				data = ees_read_stable_config(fd, file, "config.toml", EES_MAX_CONFIG, allocator) or_return
+			} else {
+				data = ees_read_fd(file, EES_MAX_CONFIG, true, allocator) or_return
+			}
 			configured = eventvalidationcli.parse_config(string(data), allocator) or_return
 		} else if why != .ENOENT {
 			return false
@@ -276,11 +282,10 @@ ees_locate :: proc(config: ^Ees_Config, allocator: mem.Allocator) -> bool {
 }
 
 // Loads and validates events.json. The reason is static and empty on success.
-@(private = "file")
-ees_load :: proc(config: ^Ees_Config, guard: ^Ees_Guard) -> string {
+ees_load :: proc(config: ^Ees_Config, guard: ^Ees_Guard, stable := false) -> string {
 	allocator := ees_guard_allocator(guard)
 	config.root_fd = -1
-	if !ees_locate(config, allocator) {
+	if !ees_locate(config, allocator, stable) {
 		return "configuration refused"
 	}
 	fd, found := ees_open_directory(config.root)
@@ -293,10 +298,17 @@ ees_load :: proc(config: ^Ees_Config, guard: ^Ees_Guard) -> string {
 		return "cannot read event configuration"
 	}
 	file := i32(posix.openat(posix.FD(fd), "events.json", {.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}, {}))
-	data, read := ees_read_fd(file, EES_MAX_CONFIG, true, allocator)
+	data: []u8
+	read: bool
+	if stable {
+		data, read = ees_read_stable_config(fd, file, "events.json", EES_MAX_CONFIG, allocator)
+	} else {
+		data, read = ees_read_fd(file, EES_MAX_CONFIG, true, allocator)
+	}
 	if !read {
 		return "cannot read event configuration"
 	}
+	config.config_digest = evs.digest_bytes(data)
 	return ees_bind_config(config, data, guard)
 }
 
@@ -743,7 +755,6 @@ ees_read_stdin :: proc(input: ^Ees_Stdin, allocator: mem.Allocator) -> bool {
 	return input.filled <= evs.MAX_ENV_FRAME_BYTES
 }
 
-@(private = "file")
 ees_on_signal :: proc "c" (_: posix.Signal) {
 	hookintake.stop_request()
 }
@@ -943,6 +954,7 @@ events_emit_serve_main :: proc(args: []string) -> int {
 	defer virtual.arena_destroy(&arena)
 	allocator := virtual.arena_allocator(&arena)
 	if opts.verb == .Emit {
+		if opts.redispatch != "" do return ees_redispatch(opts, allocator)
 		return ees_emit(opts, allocator)
 	}
 	return ees_serve(opts, allocator)

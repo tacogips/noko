@@ -132,4 +132,121 @@ theorem invalid_event_no_effect (s : State) (wellFormed : Bool)
 #print axioms limit_exact_termination
 #print axioms invalid_event_no_effect
 
+namespace Redispatch
+
+inductive Phase where
+  | absent | bound | issued | confirmed | published
+deriving DecidableEq
+
+structure Ticket where
+  phase : Phase := .absent
+  binding : Nat := 0
+  creator : Option Nat := none
+  right : Option Nat := none
+  issued : Nat := 0
+  consumed : Nat := 0
+  starts : Nat := 0
+  rows : Nat := 0
+
+/-- One root-local key. Two contenders have distinct caller numbers. Missing
+durability preserves no volatile right when a process is lost. -/
+inductive Transition : Ticket → Ticket → Prop where
+  | bind (s : Ticket) (caller binding : Nat)
+      (absent : s.phase = .absent) (authorized room : Bool)
+      (allowed : (authorized && room) = true) :
+      Transition s { s with phase := .bound, binding, creator := some caller }
+  | issue (s : Ticket) (caller binding : Nat)
+      (phase : s.phase = .bound) (owner : s.creator = some caller)
+      (agrees : s.binding = binding) (authorized synced : Bool)
+      (allowed : (authorized && synced) = true) :
+      Transition s { s with phase := .issued, right := some caller, issued := s.issued + 1 }
+  | start (s : Ticket) (caller : Nat) (phase : s.phase = .issued)
+      (right : s.right = some caller) :
+      Transition s { s with right := none, consumed := s.consumed + 1, starts := s.starts + 1 }
+  | lose (s : Ticket) :
+      Transition s { s with creator := none, right := none }
+  | confirm (s : Ticket) (phase : s.phase = .issued) (right : s.right = none)
+      (started : s.starts = 1) :
+      Transition s { s with phase := .confirmed }
+  | append (s : Ticket) (phase : s.phase = .confirmed) (absent : s.rows = 0) :
+      Transition s { s with rows := 1 }
+  | publish (s : Ticket) (phase : s.phase = .confirmed) (present : s.rows = 1)
+      (receiptSynced journalSynced : Bool) (durable : (receiptSynced && journalSynced) = true) :
+      Transition s { s with phase := .published }
+  | unchanged (s : Ticket) :
+      Transition s s -- denial, conflict, failed append or sync with no durable transition
+
+def Safe (s : Ticket) : Prop :=
+  s.starts ≤ s.consumed ∧ s.consumed ≤ s.issued ∧ s.issued ≤ 1 ∧ s.rows ≤ 1 ∧
+  ((s.phase = .absent ∨ s.phase = .bound) → s.issued = 0) ∧
+  (s.right ≠ none → s.consumed = 0 ∧ s.issued = 1)
+
+theorem transition_preserves (h : Transition s t) (inv : Safe s) : Safe t := by
+  rcases inv with ⟨hs, hc, hi, hr, hp, hn⟩
+  cases h with
+  | bind caller binding absent authorized room allowed =>
+    have hz := hp (Or.inl absent)
+    have hnone : s.right = none := by
+      by_cases h : s.right = none
+      · exact h
+      · have := (hn h).2
+        omega
+    have hc0 : s.consumed = 0 := by omega
+    have hs0 : s.starts = 0 := by omega
+    simp [Safe, hz, hc0, hs0, hr, hnone]
+  | issue caller binding phase owner agrees authorized synced allowed =>
+    have hz := hp (Or.inr phase)
+    have hc0 : s.consumed = 0 := by omega
+    have hs0 : s.starts = 0 := by omega
+    simp [Safe, hz, hc0, hs0, hr]
+  | start caller phase right =>
+    have ⟨hz, hi1⟩ := hn (by simp [right])
+    have hs0 : s.starts = 0 := by omega
+    simp [Safe, hs0, hz, hi1, hr, phase]
+  | lose => exact ⟨hs, hc, hi, hr, hp, by simp⟩
+  | confirm phase right started =>
+    exact ⟨hs, hc, hi, hr, by simp, by simp [right]⟩
+  | append phase absent => exact ⟨hs, hc, hi, Nat.le_refl 1, hp, hn⟩
+  | publish phase present receiptSynced journalSynced durable =>
+    exact ⟨hs, hc, hi, hr, by simp, hn⟩
+  | unchanged => exact ⟨hs, hc, hi, hr, hp, hn⟩
+
+inductive History : Ticket → Prop where
+  | init : History {}
+  | next (past : History s) (step : Transition s t) : History t
+
+theorem redispatch_prefix (h : History s) : Safe s := by
+  induction h with
+  | init => simp [Safe]
+  | next _ step inv => exact transition_preserves step inv
+
+theorem redispatch_unique_publication (h : History s) : s.rows ≤ 1 :=
+  (redispatch_prefix h).2.2.2.1
+
+theorem redispatch_binding_immutable (h : Transition s t) (retained : s.phase ≠ .absent) :
+    s.binding = t.binding := by
+  cases h <;> simp_all
+
+theorem redispatch_reopen_revokes_start (s : Ticket) (caller : Nat) :
+    ({ s with creator := none, right := none } : Ticket).right ≠ some caller := by simp
+
+theorem redispatch_no_issue_on_retry (s : Ticket) (caller : Nat) :
+    ({ s with creator := none, right := none } : Ticket).creator ≠ some caller := by simp
+
+def ordinary (rows : List (Key × Bool)) : List Key :=
+  (rows.filter (fun row => !row.2)).map Prod.fst
+
+theorem redispatch_erasure (rows : List (Key × Bool)) (child incoming : Key) :
+    emit (ordinary (rows ++ [(child, true)])) incoming = emit (ordinary rows) incoming := by
+  simp [ordinary, List.filter_append]
+
+#print axioms redispatch_prefix
+#print axioms redispatch_unique_publication
+#print axioms redispatch_binding_immutable
+#print axioms redispatch_reopen_revokes_start
+#print axioms redispatch_no_issue_on_retry
+#print axioms redispatch_erasure
+
+end Redispatch
+
 end EventsServe

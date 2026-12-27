@@ -5,6 +5,7 @@
 package eventsserve
 
 import "core:strings"
+import "core:unicode/utf8"
 
 MIN_LIMIT :: 1
 MAX_LIMIT :: 1000
@@ -49,6 +50,7 @@ Options :: struct {
 	limit:         int, // zero when absent
 	source:        string, // emit operand
 	routine_store: string, // serve only, borrowed from argv
+	redispatch, retry_key: string, // exact borrowed argv values
 	grant:         Grant_Options,
 }
 
@@ -76,6 +78,8 @@ Value_Option :: enum u8 {
 	Max_Steps,
 	Deadline_Ms,
 	Routine_Store,
+	Redispatch,
+	Retry_Key,
 }
 
 @(private)
@@ -99,6 +103,8 @@ VALUE_NAMES := [Value_Option]string {
 	.Max_Steps         = "max-steps",
 	.Deadline_Ms       = "deadline-ms",
 	.Routine_Store     = "routine-store",
+	.Redispatch        = "redispatch",
+	.Retry_Key         = "retry-key",
 }
 
 @(private)
@@ -232,6 +238,10 @@ apply_value :: proc(out: ^Options, option: Value_Option, value: string) -> strin
 			return "--deadline-ms must be between 1 and 86399000"
 		}
 		out.grant.deadline_ms = n
+	case .Redispatch:
+		out.redispatch = value
+	case .Retry_Key:
+		out.retry_key = value
 	case .Routine_Store:
 		// The serve host checks that the path is absolute.
 		out.routine_store = value
@@ -321,6 +331,15 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 	}
 	if out.verb == .Emit {
 		out.source = operands[1]
+	}
+	redispatch := bit_set[Value_Option]{.Redispatch, .Retry_Key}
+	if seen & redispatch != {} {
+		allowed := redispatch | {.Scope, .Output} | GRANT_VALUES
+		if seen & redispatch != redispatch || seen & ~allowed != {} || out.verb != .Emit ||
+		   out.read_only || out.scope == .Auto || out.source == "" || !utf8.valid_string(out.redispatch) ||
+		   !retry_key_valid(out.retry_key) {
+			return out, {reason = "invalid redispatch arguments"}
+		}
 	}
 	// A grant is whole or absent. Part of one never runs anything.
 	needed := bit_set[Value_Option]{.Claude, .Workdir, .Home}

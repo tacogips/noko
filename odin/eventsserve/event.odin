@@ -4,7 +4,6 @@ package eventsserve
 // Follows noko-events contract.rs and events_dispatch.rs at a5e62e1a.
 
 import "base:runtime"
-import "core:crypto/sha2"
 import "core:strings"
 
 MAX_ENVELOPE_BYTES :: 1 << 20
@@ -153,18 +152,7 @@ admit_envelope :: proc(e: Envelope, expected_source: string, rendered_bytes: int
 // SHA-256 over each part behind its 8 byte big endian length. The first 16
 // digest bytes are the identifier.
 receipt_id :: proc(source, event, rule: string) -> (out: [RECEIPT_ID_BYTES]u8) {
-	ctx: sha2.Context_256
-	sha2.init_256(&ctx)
-	for part in ([3]string{source, event, rule}) {
-		length: [8]u8
-		for i in 0 ..< 8 {
-			length[i] = u8(u64(len(part)) >> uint(56 - 8 * i))
-		}
-		sha2.update(&ctx, length[:])
-		sha2.update(&ctx, transmute([]u8)part)
-	}
-	digest: [32]u8
-	sha2.final(&ctx, digest[:])
+	digest := digest_fields({source, event, rule})
 	hex := "0123456789abcdef"
 	copy(out[:], RECEIPT_PREFIX)
 	for i in 0 ..< 16 {
@@ -234,6 +222,9 @@ Receipt :: struct {
 	outcome:                                  Outcome,
 	detail:                                   string,
 	agent_access:                             Agent_Access,
+	original_receipt_id, request_digest:      string,
+	envelope_matches:                         bool,
+	line_digest:                              Digest, // exact stored bytes, excluding the separator
 }
 
 receipt_destroy :: proc(r: ^Receipt, allocator: runtime.Allocator) {
@@ -243,6 +234,8 @@ receipt_destroy :: proc(r: ^Receipt, allocator: runtime.Allocator) {
 	delete(r.source_id, allocator)
 	delete(r.envelope, allocator)
 	delete(r.detail, allocator)
+	delete(r.original_receipt_id, allocator)
+	delete(r.request_digest, allocator)
 	r^ = {}
 }
 
@@ -267,12 +260,20 @@ render_receipt :: proc(out: ^Writer, r: Receipt, duplicate: Maybe(bool) = nil) {
 	put(out, r.envelope)
 	put(out, `,"event_id":`)
 	put_quoted(out, r.event_id)
+	if r.original_receipt_id != "" {
+		put(out, `,"original_receipt_id":`)
+		put_quoted(out, r.original_receipt_id)
+	}
 	put(out, `,"outcome":{"kind":`)
 	put_quoted(out, OUTCOME_NAMES[r.outcome])
 	put(out, `,"session_id":` if r.outcome == .Dispatched else `,"reason":`)
 	put_quoted(out, r.detail)
 	put(out, `},"receipt_id":`)
 	put_quoted(out, r.receipt_id)
+	if r.original_receipt_id != "" {
+		put(out, `,"request_digest":`)
+		put_quoted(out, r.request_digest)
+	}
 	put(out, `,"rule_id":`)
 	put_quoted(out, r.rule_id)
 	put(out, "}")
@@ -325,12 +326,30 @@ parse_receipt :: proc(line: []u8, allocator: runtime.Allocator) -> (r: Receipt, 
 	envelope := member_of_kind(&d, 0, "envelope", .Object) or_return
 	outcome := member_of_kind(&d, 0, "outcome", .Object) or_return
 	source := member_of_kind(&d, envelope, "source_id", .String) or_return
-	_ = member_of_kind(&d, envelope, "event_id", .String) or_return
+	inner_event := member_of_kind(&d, envelope, "event_id", .String) or_return
 	time := member_of_kind(&d, envelope, "occurred_at", .Number) or_return
 	_ = parse_integer(d.nodes[time].text) or_return
 	_ = member(&d, envelope, "payload") or_return
 	tag := member_of_kind(&d, outcome, "kind", .String) or_return
-	built: Receipt
+	built := Receipt{envelope_matches = d.nodes[event].text == d.nodes[inner_event].text}
+	parent, has_parent := member(&d, 0, "original_receipt_id")
+	request, has_request := member(&d, 0, "request_digest")
+	if has_parent != has_request {
+		return {}, false
+	}
+	if has_parent {
+		if d.nodes[parent].kind != .String || d.nodes[request].kind != .String ||
+		   d.nodes[parent].text == "" || d.nodes[parent].text == d.nodes[id].text ||
+		   !digest_text_valid(d.nodes[request].text) || !built.envelope_matches {
+			return {}, false
+		}
+		digest := digest_from_text(d.nodes[request].text)
+		child := redispatch_id(&digest)
+		if d.nodes[id].text != string(child[:]) {
+			return {}, false
+		}
+		built.line_digest = digest_bytes(line)
+	}
 	known := false
 	for name, each in OUTCOME_NAMES {
 		if name == d.nodes[tag].text {
@@ -367,6 +386,10 @@ parse_receipt :: proc(line: []u8, allocator: runtime.Allocator) -> (r: Receipt, 
 	built.rule_id = copy_of(d.nodes[rule].text, allocator, &copied)
 	built.source_id = copy_of(d.nodes[source].text, allocator, &copied)
 	built.detail = copy_of(d.nodes[detail].text, allocator, &copied)
+	if has_parent {
+		built.original_receipt_id = copy_of(d.nodes[parent].text, allocator, &copied)
+		built.request_digest = copy_of(d.nodes[request].text, allocator, &copied)
+	}
 	if !copied {
 		receipt_destroy(&built, allocator)
 		return {}, false
@@ -408,6 +431,10 @@ parse_log :: proc(data: []u8, allocator: runtime.Allocator) -> (out: [dynamic]Re
 			log_destroy(&list, allocator)
 			return nil, false
 		}
+	}
+	if !lineage_valid(list[:], allocator) {
+		log_destroy(&list, allocator)
+		return nil, false
 	}
 	return list, true
 }
