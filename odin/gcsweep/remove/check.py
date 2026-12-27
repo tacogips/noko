@@ -666,6 +666,8 @@ PURE = "odin/gcsweep"
 if len(names_pure) != PURE_TESTS or len(names_native) != NATIVE_TESTS:
     sys.exit("deletion test inventories changed")
 for mode in check_modes.select(("none", "speed")):
+    if mode == "none":
+        build_suite("unit-native-default", PACKAGE, mode, [])
     pure = build_suite(f"unit-pure-{mode}", PURE, mode, [])
     native = build_suite(f"unit-native-{mode}", PACKAGE, mode, FAULTS)
     suite(f"unit-pure-{mode}", pure, names_pure)

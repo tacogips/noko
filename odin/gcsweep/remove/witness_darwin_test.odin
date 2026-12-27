@@ -19,6 +19,19 @@ foreign witness_sqlite {
 	sqlite3_txn_state :: proc "c" (db: rawptr, schema: cstring) -> i32 ---
 }
 
+when !FAULTS {
+	// Keep the imports used when the fault witnesses are disabled.
+	@(private = "file")
+	witness_import_anchor :: proc() {
+		_ = runtime.Assertion_Failure_Proc(nil)
+		_ = fmt.sbprintf
+		_ = os.open
+		_ = strings.Builder{}
+		_ = posix.close
+		_ = testing.expect
+	}
+}
+
 when FAULTS {
 	@(private = "file")
 	Witness :: struct {
