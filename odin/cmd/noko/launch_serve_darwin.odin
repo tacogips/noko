@@ -53,14 +53,27 @@ null data. After any doubt do not retry. Inspect with noko workflow status and
 noko session status --output json.
 `
 
-// Parse the borrowed tail `--launch N --store ROOT --once ...` into the exact
-// request noko workflow run --store ROOT --run-id N ... would build. The run
-// grammar, grants, bounds and exclusions are runhost's own.
+Launch_Options :: struct {
+	req: runhost.Request,
+	catalog_mode, read, source: bool,
+}
+
+// FILE-only compatibility boundary for executeWorkflow.
 launch_serve_parse :: proc(tail: []string) -> (req: runhost.Request, help: bool, ok: bool) {
+	options, show_help, parsed := launch_options_parse(tail)
+	if !parsed || options.catalog_mode || options.req.has_snapshot || options.read || options.source { return {}, false, false }
+	if show_help { return {}, true, true }
+	if options.req.file == "" { return {}, false, false }
+	return options.req, false, true
+}
+
+launch_options_parse :: proc(tail: []string) -> (options: Launch_Options, help: bool, ok: bool) {
 	if len(tail) == 2 && tail[0] == "--launch" && tail[1] == "--help" { return {}, true, true }
 	if len(tail) < 6 || tail[0] != "--launch" || tail[2] != "--store" || tail[4] != "--once" { return {}, false, false }
 	rest := tail[5:]
 	if len(rest) > 32 { return {}, false, false }
+	catalog_mode := len(rest) >= 4 && rest[0] == "--read" && rest[1] == "--source" && rest[2] == "--catalog-snapshot"
+	if catalog_mode { rest = rest[2:] }
 	argv: [36]string
 	argv[0], argv[1], argv[2], argv[3] = "--store", tail[3], "--run-id", tail[1]
 	for tok, i in rest {
@@ -71,7 +84,13 @@ launch_serve_parse :: proc(tail: []string) -> (req: runhost.Request, help: bool,
 	}
 	parsed, kind := runhost.parse_request("run", argv[:4 + len(rest)])
 	if kind != .Ok || parsed.op != .Run { return {}, false, false }
-	return parsed, false, true
+	if catalog_mode != parsed.has_snapshot { return {}, false, false }
+	if catalog_mode {
+		if !runhost.catalog_launch_request_valid(parsed) { return {}, false, false }
+	} else if parsed.file == "" {
+		return {}, false, false
+	}
+	return {req = parsed, catalog_mode = catalog_mode, read = catalog_mode && tail[5] == "--read", source = catalog_mode && tail[6] == "--source"}, false, true
 }
 
 Launch_Schema :: struct {
@@ -91,6 +110,8 @@ Launch_Server :: struct {
 	principal: u8, // its address is the one launch principal of this host
 	req:       runhost.Request,
 	intent:    runhost.Launch_Intent,
+	catalog_mode: bool,
+	catalog:   Catalog_Launch_Server,
 	entries:   int, // resolver entries for the launch root
 	launches:  int, // calls into runhost.launch_execute
 	start:     time.Tick, // host start, for the 60 second lifetime
@@ -153,7 +174,7 @@ launch_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: stri
 	server := cast(^Launch_Server)host
 	if server == nil { return .Deny }
 	allowed := principal != nil && principal == launch_principal(server) && kind == .Mutation && field == LAUNCH_ROOT_FIELD
-	if !allowed {
+	if !allowed || (server.catalog_mode && !launch_catalog_rights(&server.catalog, principal)) {
 		_ = rs.rs_check(&server.session, false)
 		return .Deny
 	}
@@ -189,16 +210,24 @@ launch_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string
 	if server == nil || principal == nil || principal != launch_principal(server) || kind != .Mutation || field != LAUNCH_ROOT_FIELD {
 		return {}, .Failed
 	}
+	if server.catalog_mode && !launch_catalog_rights(&server.catalog, principal) { return {}, .Failed }
 	if !rs.rs_dispatch(&server.session) { return {}, .Failed }
 	server.entries += 1
-	want, want_ok := runtime_decimal(server.req.run_id, arena)
+	if server.catalog_mode { catalog_run_count("resolver") }
+	id := server.catalog.intent.req.run_id if server.catalog_mode else server.req.run_id
+	want, want_ok := runtime_decimal(id, arena)
 	got, got_ok := gql.value_get(args, "runId")
 	if !want_ok || !got_ok || got.kind != .String || got.s != want {
 		_ = rs.rs_settle(&server.session, false)
 		return {}, .Failed
 	}
 	server.launches += 1
-	report := runhost.launch_execute(&server.intent, &server.gate, launch_live, rawptr(server), context.allocator)
+	report: runhost.Launch_Report
+	if server.catalog_mode {
+		report = launch_catalog_execute(server, principal)
+	} else {
+		report = runhost.launch_execute(&server.intent, &server.gate, launch_live, rawptr(server), context.allocator)
+	}
 	value: gql.Value
 	projected := false
 	if report.ok { value, projected = launch_project(report, arena) }
@@ -256,12 +285,13 @@ launch_gate_close :: proc(gate: ^lg.Gate) {
 launch_serve_close :: proc(serve: ^Launch_Serve) {
 	launch_gate_close(&serve.server.gate)
 	oneshot_close(&serve.shot, &serve.server.session)
+	_ = launch_catalog_close(&serve.server.catalog)
 	serve.server.schema = {}
 }
 
 // Entry for argv after `workflow serve` when it begins with --launch.
 launch_serve_main :: proc(tail: []string) -> int {
-	req, help, ok := launch_serve_parse(tail)
+	options, help, ok := launch_options_parse(tail)
 	if !ok {
 		_ = pdfcli.write_all(.Err, LAUNCH_SERVE_USAGE)
 		return 2
@@ -270,26 +300,33 @@ launch_serve_main :: proc(tail: []string) -> int {
 	start := time.tick_now()
 	if !catalog_serve_signals() { return catalog_serve_fail("signal", 1) }
 	catalog_serve_arm_backstop()
-	return launch_serve_run(req, start)
+	return launch_serve_run(options, start)
 }
 
 @(private = "file")
-launch_serve_run :: proc(req: runhost.Request, start: time.Tick) -> int {
+launch_serve_run :: proc(options: Launch_Options, start: time.Tick) -> int {
 	serve: Launch_Serve
 	defer mem.zero_explicit(&serve, size_of(serve))
-	serve.server.req = req
+	serve.server.req = options.req
+	serve.server.catalog_mode = options.catalog_mode
 	serve.server.start = start
 	lg.lg_init(&serve.server.gate)
 	rs.rs_init(&serve.server.session)
 	launch_schema_init(&serve.server.schema)
 	defer launch_serve_close(&serve)
 	// The read-only intent comes first. A refusal exits with no endpoint.
-	intent, code := runhost.launch_prepare(req, context.allocator)
-	if len(code) != 0 {
+	prepared := false
+	if options.catalog_mode {
+		prepared = launch_catalog_prepare(&serve.server, options)
+	} else {
+		intent, code := runhost.launch_prepare(options.req, context.allocator)
+		serve.server.intent = intent
+		prepared = code == ""
+	}
+	if !prepared {
 		_ = lg.lg_prepare(&serve.server.gate, false)
 		return catalog_serve_fail("operands", 1)
 	}
-	serve.server.intent = intent
 	_ = lg.lg_prepare(&serve.server.gate, true)
 	serve.session = &serve.server.session
 	serve.principal = launch_principal(&serve.server)

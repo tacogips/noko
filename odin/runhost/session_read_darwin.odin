@@ -7,6 +7,8 @@ import sd "../sessiondiff"
 import ss "../sessionstatus"
 import "base:runtime"
 import "core:sys/posix"
+import "core:mem"
+import fr "../flowrun"
 
 Session_Read_Check :: struct {
  root, host, binding, receipt: i32,
@@ -20,6 +22,11 @@ Session_Read_Check :: struct {
  has_pin: bool,
  pin_fd: i32,
  pin_bytes: [32]u8,
+ // Kept only by the CLI status and launch receipt read. The ordinary
+ // session reader still refuses catalog bindings.
+ catalog_snapshot: [CATALOG_SNAPSHOT_MAX]u8,
+ catalog_n: int,
+ catalog_revision: [32]u8,
  // Derived children carry the pinned lineage manifest, absent otherwise. The
  // two are exclusive: a plan binding has a pin and no manifest, a derived
  // binding has a manifest and no pin.
@@ -42,6 +49,27 @@ instance_pin_final_ok :: proc(host, pin_fd: i32, device: u64, want: [32]u8) -> b
 }
 
 @(private)
+session_catalog_material_unchanged :: proc(c: ^Session_Read_Check) -> bool {
+ if c.catalog_n == 0 {return true}
+ snapshot: [CATALOG_SNAPSHOT_MAX]u8
+ sfd, n, reason := open_private_file(c.host, SNAPSHOT_FILE_NAME, snapshot[:], c.catalog_n, c.device)
+ if reason != .None {return false}
+ snapshot_closed := posix.close(posix.FD(sfd)) == .OK
+ if !snapshot_closed || n != c.catalog_n || snapshot != c.catalog_snapshot {return false}
+ a := context.allocator
+ source, err := make([]u8, fr.MAX_INPUT_BYTES, a)
+ if err != nil {return false}
+ defer {
+  mem.zero_slice(source)
+  delete(source, a)
+ }
+ fd, used, source_reason := open_private_file(c.host, "source", source, 0, c.device)
+ if source_reason != .None {return false}
+ source_closed := posix.close(posix.FD(fd)) == .OK
+ return source_closed && used > 0 && sha256(source[:used]) == c.catalog_revision
+}
+
+@(private)
 session_read_final_check :: proc "contextless" (ctx: rawptr) -> bool {
  context = runtime.default_context()
  c := (^Session_Read_Check)(ctx)
@@ -55,7 +83,7 @@ session_read_final_check :: proc "contextless" (ctx: rawptr) -> bool {
  rfd, rr := session_open_file(c.host, "receipt", c.device, receipt[:])
  if rfd >= 0 {close_fd(rfd)}
  pin_ok := !c.has_pin || instance_pin_final_ok(c.host, c.pin_fd, c.device, c.pin_bytes)
- return pin_ok && bok && rok && bs == c.binding_size && rs == c.receipt_size &&
+ return pin_ok && session_catalog_material_unchanged(c) && bok && rok && bs == c.binding_size && rs == c.receipt_size &&
   br == .None && rr == .None &&
   binding == c.binding_bytes && receipt == c.receipt_bytes &&
   getpath_equals(c.root, c.root_path) && host_dir_ok(c.root, c.host, c.host_name, c.device) &&
@@ -115,7 +143,7 @@ session_status :: proc(receipt: Receipt_Data) -> Session_Status {
 //    Legacy bindings never touch the pin and never have a manifest.
 // Callers release both with session_check_release.
 @(private)
-session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check, id: u64) -> (receipt: Receipt_Data, info: Binding_Info, reason: st.Reason) {
+session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check, id: u64, allow_catalog := false) -> (receipt: Receipt_Data, info: Binding_Info, reason: st.Reason) {
  if binding_is_derived(check.binding_bytes[:]) {
   if mr := derived_manifest_open(host, device, &check.binding_bytes, &check.manifest); mr != .None {return {}, {}, mr}
   decoded, header, boot, fingerprint, value, ok := session_pair_valid(&check.binding_bytes, &check.receipt_bytes, derived_manifest_slice(&check.manifest), id)
@@ -128,14 +156,24 @@ session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check
  }
  decoded, valid := decode_receipt(check.receipt_bytes[:])
  if !valid {return {}, {}, .Bad_Result}
- binfo, pin, vr := verify_binding(host, device, check.binding_bytes[:])
- if vr != .None {return {}, {}, vr}
+ binfo: Binding_Info
+ pin: Maybe([32]u8)
+ if allow_catalog && catalog_binding_kind(check.binding_bytes[:]) != .Invalid {
+  bound, instance, n, vr := read_catalog_binding(host, device, check.binding_bytes[:], &check.catalog_snapshot)
+  if vr != .None {return {}, {}, vr}
+  binfo, pin = bound, instance
+  check.catalog_n, check.catalog_revision = n, bound.header.identity.definition
+  check.contract = .V1
+ } else {
+  vr: st.Reason
+  binfo, pin, vr = verify_binding(host, device, check.binding_bytes[:])
+  if vr != .None {return {}, {}, vr}
+  // Only the plain legacy binding carries the version two contract.
+  _, _, _, contract, contract_ok := decode_binding_contract(check.binding_bytes[:])
+  if !contract_ok || (contract == .V2 && !contract_v2_binding_ok(binfo)) {return {}, {}, .Bad_Result}
+  check.contract = contract
+ }
  if decoded.binding != check.binding_bytes || decoded.run_id != id || binfo.header.identity.run_id != id {return {}, {}, .Bad_Result}
- // The contract comes from the hashed header. Version two only pairs with the
- // plain legacy binding, never a plan, model, profile or monitored one.
- _, _, _, contract, contract_ok := decode_binding_contract(check.binding_bytes[:])
- if !contract_ok || (contract == .V2 && !contract_v2_binding_ok(binfo)) {return {}, {}, .Bad_Result}
- check.contract = contract
  if binfo.version == .Plan_1 {
   want, has := pin.?
   if !has {return {}, {}, .Corrupt}
@@ -245,7 +283,7 @@ when ODIN_TEST {
 // The one confirmed read. The optional observer is private and synchronous. It
 // sees each validated frame and its data counts only when this returns None.
 @(private)
-session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr, typed := false) -> (projection: Receipt_Data, reason: st.Reason) {
+session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr, typed := false, allow_catalog := false) -> (projection: Receipt_Data, reason: st.Reason) {
  if id == 0 {return {}, .Invalid}
  root_fd, device, _, rr := walk_root(root)
  if rr != .None {return {}, rr}
@@ -267,7 +305,7 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  if er != .None {return {}, er}
  defer close_fd(rfd)
  check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes, pin_fd = -1}
- receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
+ receipt, info, pair_reason := session_pair_verified(host, device, &check, id, allow_catalog)
  if pair_reason != .None {return {}, pair_reason}
  defer session_check_release(&check)
  header := info.header
@@ -288,7 +326,8 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  tracker, tracker_err := new(Read_Fold)
  if tracker_err != nil {return {}, .IO}
  defer free(tracker)
- policy := sd.Policy{kind = binding_kind(&binding), fingerprint = fingerprint, limit = header.limit, deadline_ms = header.deadline_ms, stall_ms = header.stall_ms}
+ kind := u8(info.kind) if check.catalog_n != 0 else binding_kind(&binding)
+ policy := sd.Policy{kind = kind, fingerprint = fingerprint, limit = header.limit, deadline_ms = header.deadline_ms, stall_ms = header.stall_ms}
  if !sd.fold_init_contract(&tracker.fold, header, policy, contract == .V2, check.value.base_used) {return {}, .Bad_Result}
  tracker.next, tracker.ctx = observe, observe_ctx
  when ODIN_TEST {session_stream_walks += 1}

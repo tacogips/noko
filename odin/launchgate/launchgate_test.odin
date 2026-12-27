@@ -53,6 +53,32 @@ each_failed_fact_invalidates_forever :: proc(t: ^testing.T) {
 		testing.expect_value(t, g.starts, 0)
 		testing.expect(t, lg_invariant(&g))
 	}
+	all_catalog := Catalog_Facts{true, true, true, true, true, true, true, true, true}
+	for i in 0 ..< 9 {
+		g := ready()
+		f := all_catalog
+		switch i {
+		case 0: f.read = false
+		case 1: f.source = false
+		case 2: f.launch = false
+		case 3: f.owner_pair = false
+		case 4: f.current_key = false
+		case 5: f.active = false
+		case 6: f.revision = false
+		case 7: f.instance = false
+		case 8: f.request = false
+		}
+		testing.expect(t, !lg_catalog_commit(&g, all_facts, f))
+		testing.expect_value(t, g.phase, Phase.Invalidated)
+		testing.expect(t, !lg_catalog_commit(&g, all_facts, all_catalog))
+		testing.expect(t, !lg_create(&g))
+		testing.expect(t, lg_invariant(&g))
+	}
+	g := ready()
+	testing.expect(t, lg_catalog_commit(&g, all_facts, all_catalog))
+	testing.expect(t, lg_create(&g))
+	testing.expect(t, !lg_create(&g))
+	testing.expect(t, lg_invariant(&g))
 }
 
 @(test)

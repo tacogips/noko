@@ -97,13 +97,14 @@ Launch_Report :: struct {
 	cause:      string, // static CLI cause name, empty unless terminal
 	committed:  bool, // the gate allowed the create attempt
 	started:    bool, // this launch created the run entry
+	dispatches, joined_results: int, // catalog driver evidence only
 }
 
 // Live-ness supplied by the host: false after a stop, expiry or lost authority.
 Launch_Live_Proc :: #type proc(ctx: rawptr) -> bool
 
 // One invocation, and the Platform.ctx of its callbacks. lifetime: the frame of
-// launch_execute or standalone_execute, which outlives its execute() call:
+// launch_execute, catalog_launch_execute or standalone_execute. Its frame outlives execute():
 // workers are drained and joined before that returns. Nothing is process wide,
 // so one invocation never sees or clears another's. A child session gets its own
 // platform and context (child_platform).
@@ -114,6 +115,10 @@ Launch_Run :: struct {
 	live:       Launch_Live_Proc,
 	live_ctx:   rawptr,
 	a:          mem.Allocator,
+	catalog:    ^Catalog_Launch_Intent,
+	observe:    Catalog_Launch_Observe,
+	observe_ctx: rawptr,
+	dispatches, joined_results: int,
 	standalone: ^Standalone_Run, // set by standalone_execute only, same frame
 }
 
@@ -302,7 +307,7 @@ launch_signalled :: proc(ctx: rawptr) -> bool {
 launch_after_create :: proc(ctx: rawptr) {
 	l := (^Launch_Run)(ctx)
 	if l == nil || !lg.lg_create(l.gate) { return }
-	if l.intent.identified { launch_identity_persist(l) }
+	if l.intent != nil && l.intent.identified { launch_identity_persist(l) }
 }
 
 @(private)
@@ -324,11 +329,17 @@ launch_execute :: proc(
 ) -> (report: Launch_Report) {
 	run := Launch_Run{intent = intent, gate = gate, live = live, live_ctx = live_ctx, a = a}
 	out: Report
-	report.exit_code = execute(intent.req, launch_platform(&run), a, &out)
+	code := execute(intent.req, launch_platform(&run), a, &out)
+	return launch_confirm(intent.req, gate, &out, code)
+}
+
+@(private)
+launch_confirm :: proc(req: Request, gate: ^lg.Gate, out: ^Report, exit_code: int, catalog: ^Catalog_Launch_Intent = nil) -> (report: Launch_Report) {
+	report.exit_code = exit_code
 	report.committed = gate.ever_committed
 	report.started = gate.starts == 1
-	if out.kind != .View_Report || !report.started {
-		code := report_code(&out)
+	if out.kind != .View_Report || out.cleanup_failed || !report.started {
+		code := report_code(out)
 		for i in 0 ..< min(len(code), len(report.code)) {
 			report.code[i] = code[i]
 			report.code_len += 1
@@ -336,12 +347,20 @@ launch_execute :: proc(
 		return
 	}
 	// A terminal or waiting answer needs the saved state back, not the report alone.
-	receipt, reason := session_read(intent.req.root, intent.req.run_id)
+	receipt, reason := session_read_observed(req.root, req.run_id, nil, nil, allow_catalog = req.has_snapshot)
 	if reason != .None { return }
+	if catalog != nil {
+		header, _, _, decoded := decode_binding_catalog(receipt.binding[:])
+		key, key_ok := catalog_snapshot_decode(out.view.snapshot[:out.view.snapshot_n])
+		if !decoded || !out.view.has_snapshot || !key_ok || key != req.snapshot ||
+		   header.limit != catalog.effective || out.view.plan_revision != catalog.revision ||
+		   out.view.plan_instance != catalog.instance { return }
+	}
 	status := session_status(receipt)
-	if status.session_id != intent.req.run_id { return }
+	if status.session_id != req.run_id || status.revision != out.view.revision { return }
 	waiting := out.view.has_pending
-	if waiting == status.terminal { return }
+	if waiting == status.terminal || status.terminal != out.view.has_terminal ||
+	   receipt.chain != out.view.digest || receipt.terminal != out.view.terminal { return }
 	report.ok = true
 	report.session_id, report.revision = status.session_id, status.revision
 	report.waiting, report.terminal, report.cause = waiting, status.terminal, status.cause

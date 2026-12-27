@@ -18,6 +18,7 @@ module launchgate {
   var op: str
   var inOk: bool
   var inFacts: int
+  var inCatalog: int
   var accepted: bool
   var phase: str
   var rights: int
@@ -34,12 +35,13 @@ module launchgate {
   var everCommitted: bool
   var everInvalidated: bool
 
-  action commit(o: str, ok: bool, fa: int, acc: bool, ph: str, ri: int, pub: bool, bw: bool,
+  action record(o: str, ok: bool, fa: int, cat: int, acc: bool, ph: str, ri: int, pub: bool, bw: bool,
                 au: bool, ad: bool, at: int, sp: bool, cl: bool, st: int, rv: int, rl: int,
                 ec: bool, ei: bool): bool = all {
     op' = o,
     inOk' = ok,
     inFacts' = fa,
+    inCatalog' = cat,
     accepted' = acc,
     phase' = ph,
     rights' = ri,
@@ -56,6 +58,11 @@ module launchgate {
     everCommitted' = ec,
     everInvalidated' = ei,
   }
+
+  action commit(o: str, ok: bool, fa: int, acc: bool, ph: str, ri: int, pub: bool, bw: bool,
+                au: bool, ad: bool, at: int, sp: bool, cl: bool, st: int, rv: int, rl: int,
+                ec: bool, ei: bool): bool =
+    record(o, ok, fa, 0, acc, ph, ri, pub, bw, au, ad, at, sp, cl, st, rv, rl, ec, ei)
 
   // A refused action: only the record of the attempt changes.
   action rej(o: str, ok: bool, fa: int): bool =
@@ -111,6 +118,20 @@ module launchgate {
         commit("commit", false, fa, false, "Invalidated", 0, published, borrow, authenticated, admitted,
                attempts, stop, claimed, starts, rivalStarts, releases, everCommitted, true)
     else rej("commit", false, fa)
+
+  // Catalog bits in order: Read, Source, launch, owner pair, current key,
+  // active head, revision, instance, frozen request and grants (one fact).
+  action catalogCommit(fa: int, cat: int): bool =
+    if (phase == "Published" and rights == 1 and borrow and authenticated and admitted) {
+      if (not(stop) and not(claimed) and fa == 15 and cat == 511)
+        record("catalogCommit", false, fa, cat, true, "Committed", 0, published, borrow, authenticated,
+               admitted, attempts, stop, claimed, starts, rivalStarts, releases, true, everInvalidated)
+      else
+        record("catalogCommit", false, fa, cat, false, "Invalidated", 0, published, borrow, authenticated,
+               admitted, attempts, stop, claimed, starts, rivalStarts, releases, everCommitted, true)
+    } else
+      record("catalogCommit", false, fa, cat, false, phase, rights, published, borrow, authenticated,
+             admitted, attempts, stop, claimed, starts, rivalStarts, releases, everCommitted, everInvalidated)
 
   // The durable create under the claim. Accepted means this listener started.
   action create: bool =
@@ -174,6 +195,11 @@ module launchgate {
     nondet fa = Set(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15).oneOf()
     commitA(fa)
   }
+  action stepCatalogCommit: bool = {
+    nondet fa = 0.to(15).oneOf()
+    nondet cat = Set(511, 510, 509, 507, 503, 495, 479, 447, 383, 255, 0).oneOf()
+    catalogCommit(fa, cat)
+  }
   action stepPrepare: bool = {
     nondet ok = Set(true, false).oneOf()
     prepare(ok)
@@ -198,6 +224,7 @@ module launchgate {
     stepIdentify,
     stepAdmit,
     stepCommit,
+    stepCatalogCommit,
     create,
     rival,
     invalidate,
@@ -228,6 +255,12 @@ module launchgate {
     (op == "commit" and accepted) implies
       (inFacts == 15 and everCommitted and rights == 0 and phase == "Committed" and not(stop) and authenticated and admitted),
     (op == "commit" and not(accepted) and phase == "Invalidated") implies (rights == 0 and not(everCommitted)),
+    (op == "catalogCommit" and accepted) implies
+      (inFacts == 15 and inCatalog == 511 and everCommitted and rights == 0 and
+       phase == "Committed" and not(stop) and not(claimed) and authenticated and admitted),
+    (op == "catalogCommit" and not(accepted) and phase == "Invalidated") implies
+      (rights == 0 and not(everCommitted)),
+    op != "catalogCommit" implies inCatalog == 0,
     (op == "create" and accepted) implies (starts == 1 and claimed and everCommitted),
     (op == "release" and accepted) implies not(borrow),
     (op == "begin" and accepted) implies (not(stop) and borrow and attempts == 1),
@@ -329,6 +362,34 @@ module launchgate {
     .then(prepare(false)).expect(phase == "Settled" and rights == 0)
     .then(publish(true)).expect(not(accepted))
     .then(release).expect(releases == 1 and safe)
+
+  run catalog_success_run = up.then(catalogCommit(15, 511))
+    .expect(accepted and safe)
+    .then(create).expect(accepted and starts == 1 and safe)
+    .then(finish).then(settle).then(release).expect(releases == 1 and safe)
+
+  action refuseCatalog(mask: int): bool = up.then(catalogCommit(15, mask))
+    .expect(not(accepted) and phase == "Invalidated" and safe)
+    .then(catalogCommit(15, 511)).then(create).expect(not(accepted) and starts == 0)
+    .then(finish).then(settle).then(release).expect(releases == 1 and safe)
+
+  run catalog_read_run = refuseCatalog(510)
+  run catalog_source_run = refuseCatalog(509)
+  run catalog_launch_run = refuseCatalog(507)
+  run catalog_foreign_owner_run = refuseCatalog(503)
+  run catalog_replaced_key_run = refuseCatalog(495)
+  run catalog_inactive_run = refuseCatalog(479)
+  run catalog_changed_source_run = refuseCatalog(447)
+  run catalog_changed_inputs_run = refuseCatalog(383)
+  run catalog_changed_request_run = refuseCatalog(255)
+
+  run catalog_stop_run = up.then(stopA).then(catalogCommit(15, 511))
+    .expect(not(accepted) and phase == "Invalidated" and starts == 0 and safe)
+    .then(finish).then(settle).then(release).expect(releases == 1 and safe)
+
+  run catalog_rival_run = up.then(rival).then(catalogCommit(15, 511))
+    .expect(not(accepted) and phase == "Invalidated" and starts == 0 and rivalStarts == 1 and safe)
+    .then(finish).then(settle).then(release).expect(releases == 1 and safe)
 
   // Seeded start for the mutant controls: an authenticated, admitted borrow.
   action mutantInit: bool = up

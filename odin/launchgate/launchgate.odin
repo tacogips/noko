@@ -113,6 +113,21 @@ lg_commit :: proc "contextless" (g: ^Gate, f: Facts) -> bool {
 	return true
 }
 
+// Independent facts specific to a launcher-selected catalog head.
+Catalog_Facts :: struct {
+	read, source, launch: bool,
+	owner_pair, current_key, active: bool,
+	revision, instance, request: bool,
+}
+
+lg_catalog_commit :: proc "contextless" (g: ^Gate, base: Facts, catalog: Catalog_Facts) -> bool {
+	f := base
+	f.intent = f.intent && catalog.read && catalog.source && catalog.launch &&
+		catalog.owner_pair && catalog.current_key && catalog.active &&
+		catalog.revision && catalog.instance && catalog.request
+	return lg_commit(g, f)
+}
+
 // The durable create under the runhost claim. Accepted means this listener
 // started the run. A lost claim settles without a start and never restores the
 // right.

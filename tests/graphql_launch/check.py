@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import one_shot  # noqa: E402
+import catalog_cases  # noqa: E402
 
 USAGE = "usage: noko workflow serve --launch N --store ROOT --once [--max-steps K] [--deadline-ms D] [GRANT] FILE\n"
 # Independent byte oracle of `noko workflow serve --launch --help`.
@@ -447,6 +448,9 @@ if __name__ == "__main__":
             sub = suite / f"binary{index}"
             sub.mkdir()
             main(binary, sub)
+            catalog_cases.run(sys.modules[__name__], sub, binary)
+        catalog_cases.native_tests(sys.modules[__name__])
+        catalog_cases.controls(sys.modules[__name__], sys.argv[1])
     finally:
         one_shot.close_all()
     for secret, text in LEAKS:
