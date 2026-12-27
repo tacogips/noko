@@ -22,7 +22,8 @@ ROOT_VARIABLE :: cstring("NOKO_EVENTS_OFFLINE_ROOT")
 
 @(private = "file")
 SCH_HELP :: "Usage: noko events schedules {list|inspect ID|cancel ID} [--output json|jsonl|text|table]\n" +
-	"  Also accepted without effect: --scope --event-file --file --mock-scenario --dry-run --status --limit --read-only --runtime-environment-channel\n" +
+	"  Also accepted without effect: --scope --event-file --file --mock-scenario --status --limit --runtime-environment-channel\n" +
+	"  --dry-run and --read-only have no effect on list or inspect and are unsupported for cancel.\n" +
 	"  Set NOKO_EVENTS_OFFLINE_ROOT to the absolute private directory holding events.json.\n"
 
 @(private = "file")
@@ -104,6 +105,7 @@ sch_value_ok :: proc(option: Sch_Option, value: string) -> (message: string, ok:
 @(private = "file")
 sch_parse :: proc(args: []string, cmd: ^Sch_Command) -> int {
 	seen: bit_set[Sch_Option]
+	preview := false
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if len(arg) < 2 || arg[0] != '-' {
@@ -130,6 +132,7 @@ sch_parse :: proc(args: []string, cmd: ^Sch_Command) -> int {
 				cmd.help = true
 				continue
 			case "read-only", "dry-run":
+				preview = true
 				continue
 			}
 			if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "--") {
@@ -175,6 +178,9 @@ sch_parse :: proc(args: []string, cmd: ^Sch_Command) -> int {
 	}
 	if cmd.count != (1 if cmd.op == .List else 2) {
 		return sch_error(2, "invalid event command arguments")
+	}
+	if cmd.op == .Cancel && preview {
+		return sch_error(2, "events schedules cancel does not support --dry-run or --read-only")
 	}
 	cmd.id = cmd.positional[1]
 	return 0

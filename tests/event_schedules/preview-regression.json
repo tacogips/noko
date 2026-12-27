@@ -1,0 +1,4 @@
+[
+  ["cancel", "a", "--dry-run"],
+  ["--read-only", "cancel", "a"]
+]

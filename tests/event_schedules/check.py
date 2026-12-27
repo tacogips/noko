@@ -15,6 +15,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import preview
+
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -114,7 +117,17 @@ def year_after(second):
     return iso(calendar.timegm((time.gmtime(second).tm_year + 1, 1, 1, 0, 0, 0)))
 
 
+preview.ordering(check)
+preview_traces = preview.formal(WORK.with_name(WORK.name + "-preview"), check)
 for exe in check_modes.given((DEBUG, SPEED)):
+    preview.regression(exe, fixture, schedules, check)
+    preview.cli(exe, WORK, fixture, schedules, timed, row, minute_after, check)
+    for trace, length in preview_traces:
+        try:
+            preview.replay(exe, trace, length, fixture, schedules, timed, row, minute_after, check)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            check(False, f"preview replay {trace}: {exc}")
+    print(f"preview production replay: {len(preview_traces)} traces in {WORK.with_name(WORK.name + '-preview')}", flush=True)
     root = fixture(MIXED)
     original = (root / "events.json").read_bytes()
     zulu = row("zulu", YEARLY, True, "cancel-running")
@@ -303,6 +316,9 @@ for exe in check_modes.given((DEBUG, SPEED)):
     os.close(write_end)
     check(p.returncode == 1 and b"committed" in p.stderr, f"broken pipe: {p.returncode} {p.stderr!r}")
     check(json.loads((pipe / "events.json").read_bytes())["sources"][0]["paused"] is True, "committed pause is missing")
+    check(p.stderr == b"schedule cancel committed but writing the result failed\n", "committed write diagnostic changed")
+    check(schedules(exe, pipe, "inspect", "a") == (0, (row("a", MINUTE, True) + "\n").encode(), b""),
+          "committed pause after broken pipe could not be reopened")
 
 check(list(HOME.iterdir()) == [], "a command wrote below HOME")
 print(f"event schedules CLI: {checked} checks, {len(failures)} failures")
