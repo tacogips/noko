@@ -336,18 +336,11 @@ slug_walk :: proc(title: string, s: ^Slug_Sink) {
 slug_of :: proc(title: string, a: mem.Allocator) -> (string, bool) {
 	buf, err := mem.alloc_bytes(len(title) * 2 + 4, 1, a)
 	if err != .None {return "", false}
+	defer delete(buf, a)
 	s := Slug_Sink{buf = buf}
 	slug_walk(title, &s)
-	if !s.ok {
-		delete(buf, a)
-		return "", false
-	}
-	if s.at == 0 {
-		// An empty slug owns nothing: drop() never frees zero-length text.
-		delete(buf, a)
-		return "", true
-	}
-	return string(buf[:s.at]), true
+	if !s.ok {return "", false}
+	return dup(string(buf[:s.at]), a)
 }
 
 // Compare the slug of title against an already computed slug without

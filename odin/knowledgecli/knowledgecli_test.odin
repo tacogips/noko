@@ -349,7 +349,7 @@ slurp :: proc(fd: i32) -> string {
 }
 
 @(private)
-exec :: proc(t: ^testing.T, dir: string, argv: []string, stdin := "", a := context.allocator) -> Run {
+exec :: proc(t: ^testing.T, dir: string, argv: []string, stdin := "", a := context.allocator, hook: ^Source_Hook = nil) -> Run {
 	counter += 1
 	// Streams live beside the store, never inside it.
 	in_fd := open_new(fmt.tprintf("%s.in.%d", dir, counter), stdin)
@@ -357,7 +357,8 @@ exec :: proc(t: ^testing.T, dir: string, argv: []string, stdin := "", a := conte
 	err_fd := open_new(fmt.tprintf("%s.err.%d", dir, counter), "")
 	testing.expect(t, in_fd >= 0 && out_fd >= 0 && err_fd >= 0)
 	r: Run
-	r.code = run(argv, Streams{in_fd, out_fd, err_fd}, a)
+	streams := Streams{in_fd, out_fd, err_fd}
+	r.code = run_with_source_hook(argv, streams, a, hook) if hook != nil else run(argv, streams, a)
 	r.in_off = i64(posix.lseek(posix.FD(in_fd), 0, .CUR))
 	r.out = slurp(out_fd)
 	r.err = slurp(err_fd)

@@ -15,6 +15,7 @@ test_cut: int
 Ctx :: struct {
 	req:         ^Request,
 	st:          ^store.Store,
+	source_read: ^Source_Read,
 	a:           mem.Allocator,
 	streams:     Streams,
 	scopes:      [1]kn.Scope,
@@ -81,11 +82,17 @@ output_failed :: proc(c: ^Ctx) -> int {
 // Publish a rendered view to stdout, whole or not at all.
 @(private)
 emit_view :: proc(c: ^Ctx, v: ^View) -> int {
+	return emit_labeled_view(c, v, verb_name(v.verb))
+}
+
+@(private)
+emit_labeled_view :: proc(c: ^Ctx, v: ^View, label: string) -> int {
 	if v.failed {return fail_store(c, .Out_Of_Memory)}
 	o := out_make(c.a)
 	defer out_free(&o)
-	render_view(&o, v, c.req.output)
+	render_operation(&o, v, c.req.output, label)
 	if o.failed {return fail_store(c, .Out_Of_Memory)}
+	if c.source_read != nil {return source_disclose(c, o.buf[:])}
 	if !write_all(c.streams.out_fd, o.buf[:]) {return output_failed(c)}
 	return EXIT_OK
 }
@@ -212,6 +219,11 @@ scan_free :: proc(s: ^Scan, a: mem.Allocator) {
 @(private)
 scan :: proc(c: ^Ctx, s: ^Scan, want: int, slug: string) -> kn.Reason {
 	req := c.req
+	pages, pe := make([dynamic]kn.Page, c.a)
+	s.pages = pages
+	visible, ve := make([dynamic]^kn.Summary, c.a)
+	s.visible = visible
+	if pe != .None || ve != .None {return .Out_Of_Memory}
 	// The category filter applies before pagination. Without it, and for
 	// knowledge, only notes this user may change are listed.
 	category := req.category.? or_else .Knowledge
@@ -225,10 +237,13 @@ scan :: proc(c: ^Ctx, s: ^Scan, want: int, slug: string) -> kn.Reason {
 	for {
 		page, why := store.list(c.st, grant_for(c, {.List}), filter, after, kn.MAX_PAGE, c.a)
 		if why != .None {return why}
-		if _, err := append(&s.pages, page); err != nil {
+		if err := reserve(&s.pages, len(s.pages) + 1); err != nil {
 			kn.page_release(&page, c.a)
 			return .Out_Of_Memory
 		}
+		// The reserved capacity makes this append allocation-free.
+		_, _ = append(&s.pages, page)
+		page = {}
 		stored := &s.pages[len(s.pages) - 1]
 		for &row in stored.rows {
 			if category == .Knowledge && !eligible(&row) {continue}
@@ -247,7 +262,9 @@ do_list :: proc(c: ^Ctx) -> int {
 	s: Scan
 	defer scan_free(&s, c.a)
 	if why := scan(c, &s, req.limit + 1, ""); why != .None {return fail_store(c, why)}
-	if why := steady(c, c.facts.version); why != .None {return fail_store(c, why)}
+	if c.source_read == nil {
+		if why := steady(c, c.facts.version); why != .None {return fail_store(c, why)}
+	}
 	v := view_make(.List, c.a)
 	defer view_free(&v)
 	v.rows_key = "notes"
@@ -276,8 +293,13 @@ do_find :: proc(c: ^Ctx) -> int {
 	s: Scan
 	defer scan_free(&s, c.a)
 	if why := scan(c, &s, 1, slug); why != .None {return fail_store(c, why)}
-	if why := steady(c, c.facts.version); why != .None {return fail_store(c, why)}
-	if len(s.visible) == 0 {return fail_why(c, .Not_Found)}
+	if c.source_read == nil {
+		if why := steady(c, c.facts.version); why != .None {return fail_store(c, why)}
+	}
+	if len(s.visible) == 0 {
+		if c.source_read != nil {return source_disclose(c, nil, true)}
+		return fail_why(c, .Not_Found)
+	}
 	m := s.visible[0]
 	v := view_make(.Find, c.a)
 	defer view_free(&v)
@@ -519,11 +541,23 @@ execute :: proc(req: ^Request, streams: Streams, a: mem.Allocator) -> int {
 // The only entry a process needs. argv is the arguments after the word
 // "knowledge"; the streams are borrowed and never closed. Returns 0, 1 or 2.
 run :: proc(argv: []string, streams: Streams, a: mem.Allocator) -> int {
+	return run_impl(argv, streams, a, nil)
+}
+
+@(private)
+run_impl :: proc(argv: []string, streams: Streams, a: mem.Allocator, hook: ^Source_Hook) -> int {
+	if len(argv) > 0 && argv[0] == "source" {
+		cmd, usage := parse_source(argv)
+		if usage == .None {return execute_source(&cmd.req, &cmd, streams, a, hook)}
+		return emit_usage(streams, a, usage, source_usage_output(argv))
+	}
 	// One grammar is chosen before anything is opened; a refusal never retries.
 	if legacy_routed(argv) {return run_legacy(argv, streams, a)}
 	req, usage := parse(argv)
 	switch usage {
-	case .None: return execute(&req, streams, a)
+	case .None:
+		if .Source in req.seen {return execute_source(&req, nil, streams, a, hook)}
+		return execute(&req, streams, a)
 	case .Help:
 		if !write_all(streams.out_fd, bytes_of(HELP)) {
 			_ = write_all(streams.err_fd, bytes_of("noko knowledge: error: output-failed\n"))
@@ -534,9 +568,14 @@ run :: proc(argv: []string, streams: Streams, a: mem.Allocator) -> int {
 	}
 	// Usage errors are rendered as JSON only when a well-formed --output json
 	// is a real flag of the command line (see usage_output).
+	return emit_usage(streams, a, usage, usage_output(argv))
+}
+
+@(private)
+emit_usage :: proc(streams: Streams, a: mem.Allocator, usage: Usage, output: Output) -> int {
 	o := out_make(a)
 	defer out_free(&o)
-	render_error(&o, usage_outcome(usage), usage_output(argv))
+	render_error(&o, usage_outcome(usage), output)
 	if o.failed {
 		_ = write_all(streams.err_fd, bytes_of("noko knowledge: error: out-of-memory\n"))
 	} else {

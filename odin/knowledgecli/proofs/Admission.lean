@@ -198,4 +198,145 @@ example : admit good 5 goodConfirm goodFacts = false := by decide
 example : accumulate 10 5 20 = some 15 := by decide
 example : accumulate 10 11 20 = none := by decide
 
+/-! ## 5. Named local source transitions and disclosure -/
+
+namespace Sources
+
+structure Key where
+  uid : Nat
+  device : Nat
+  inode : Nat
+  name : String
+  deriving DecidableEq
+
+structure Scope where
+  library : String
+  notebook : String
+  topic : Option String
+  deriving DecidableEq
+
+inductive Operation where
+  | create | rotate | revoke
+  deriving DecidableEq
+
+structure Consent where
+  actor : String
+  op : Operation
+  key : Key
+  generation : Nat
+  scope : Option Scope
+  deriving DecidableEq
+
+structure Entry where
+  generation : Nat
+  scope : Option Scope -- none is a durable tombstone
+  deriving DecidableEq
+
+abbrev Catalogue := Key → Option Entry
+
+def maxGeneration : Nat := 18446744073709551615
+
+def predecessor (entry : Option Entry) : Nat :=
+  (entry.map Entry.generation).getD 0
+
+def applicable (request : Consent) (entry : Option Entry) : Bool :=
+  match request.op, entry, request.scope with
+  | .create, none, some _ => true
+  | .rotate, some ⟨_, some _⟩, some _ => true
+  | .revoke, some ⟨_, some _⟩, none => true
+  | _, _, _ => false
+
+def accept (request confirmation : Consent) (old : Option Entry) : Prop :=
+  request.actor = "user" ∧ request = confirmation ∧
+    request.generation = predecessor old ∧ request.generation < maxGeneration ∧
+    applicable request old = true
+
+instance (request confirmation : Consent) (old : Option Entry) :
+    Decidable (accept request confirmation old) := by
+  unfold accept
+  infer_instance
+
+def transition (cat : Catalogue) (request confirmation : Consent) : Option Entry :=
+  if accept request confirmation (cat request.key) then
+    some ⟨request.generation + 1, request.scope⟩
+  else none
+
+def replace (cat : Catalogue) (key : Key) (entry : Entry) : Catalogue :=
+  fun k => if k = key then some entry else cat k
+
+def apply (cat : Catalogue) (request confirmation : Consent) : Catalogue :=
+  match transition cat request confirmation with
+  | some entry => replace cat request.key entry
+  | none => cat
+
+theorem accepted_write {cat : Catalogue} {r c : Consent} {entry : Entry}
+    (h : transition cat r c = some entry) :
+    r.actor = "user" ∧ r = c ∧ r.generation = predecessor (cat r.key) ∧
+    entry.generation = predecessor (cat r.key) + 1 ∧ entry.generation ≤ maxGeneration := by
+  unfold transition at h
+  split at h
+  · rename_i accepted
+    obtain ⟨ha, hc, hp, hb, _⟩ := accepted
+    cases h
+    exact ⟨ha, hc, hp, by rw [hp], by exact Nat.succ_le_of_lt hb⟩
+  · contradiction
+
+theorem other_keys {cat : Catalogue} {r c : Consent} {key : Key}
+    (other : key ≠ r.key) : apply cat r c key = cat key := by
+  unfold apply
+  cases transition cat r c <;> simp_all [replace]
+
+theorem refusal_preserves {cat : Catalogue} {r c : Consent}
+    (h : transition cat r c = none) : apply cat r c = cat := by
+  simp [apply, h]
+
+theorem tombstone_permanent {cat : Catalogue} {r c : Consent} {gen : Nat}
+    (h : cat r.key = some ⟨gen, none⟩) : apply cat r c = cat := by
+  apply refusal_preserves
+  cases op : r.op <;> cases scope : r.scope <;>
+    simp [transition, accept, applicable, h, op, scope]
+
+structure Pin where
+  key : Key
+  generation : Nat
+  scope : Option Scope
+  version : Nat
+  deriving DecidableEq
+
+def deliver (first last : Pin) (row : Scope) : Prop :=
+  first.key = last.key ∧ first.generation = last.generation ∧
+    first.scope = last.scope ∧ first.version = last.version ∧ last.scope = some row
+
+theorem disclosure {first last : Pin} {row : Scope}
+    (h : deliver first last row) : first = last ∧ last.scope = some row := by
+  obtain ⟨key, gen, scope, version, live⟩ := h
+  cases first
+  cases last
+  simp_all
+
+theorem revoke_forbids {first last : Pin} {row : Scope}
+    (h : last.scope = none) : ¬ deliver first last row := by
+  intro emits
+  have live := (disclosure emits).2
+  simp [h] at live
+
+theorem rotate_forbids {first last : Pin} {row : Scope}
+    (h : last.generation = first.generation + 1) : ¬ deliver first last row := by
+  intro emits
+  have same := emits.2.1
+  omega
+
+def exampleKey : Key := ⟨501, 1, 2, "alpha"⟩
+def east : Scope := ⟨"lib", "book", some "east"⟩
+def creation : Consent := ⟨"user", .create, exampleKey, 0, some east⟩
+def empty : Catalogue := fun _ => none
+
+example : transition empty creation creation = some ⟨1, some east⟩ := by decide
+example : transition empty creation { creation with generation := 1 } = none := by decide
+example : transition (fun _ => some ⟨2, none⟩) creation creation = none := by decide
+example : deliver ⟨exampleKey, 1, some east, 2⟩ ⟨exampleKey, 1, some east, 2⟩ east := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+end Sources
+
 end Admission

@@ -107,3 +107,27 @@ transfer_outcome :: proc(t: Transfer) -> Outcome {
 	}
 	return Outcome{name, "nothing was changed; fix the input and repeat", EXIT_FAIL}
 }
+
+@(private)
+source_outcome :: proc(e: Source_Error) -> Outcome {
+	name: string
+	retry := RETRY_NONE
+	switch e {
+	case .None: return Outcome{"ok", "", EXIT_OK}
+	case .Missing: name = "source-missing"
+	case .Revoked: name = "source-revoked"
+	case .Stale: name, retry = "source-stale", "inspect the source and confirm the current generation"
+	case .Exists: name = "source-exists"
+	case .Exhausted: name = "source-exhausted"
+	case .Capacity: name = "source-capacity"
+	case .Consent: name, retry = "source-consent-mismatch", "repeat the exact source command in --confirm"
+	case .Corrupt: name = "source-corrupt"
+	case .Unsafe: name = "source-unsafe"
+	case .Foreign: name = "source-foreign"
+	case .Busy: name, retry = "source-busy", "retry after the store lock is released"
+	case .Indeterminate: name, retry = "source-indeterminate", "reopen with source inspect before repeating a write"
+	case .IO: name = "source-io"
+	case .Memory: return store_outcome(.Out_Of_Memory)
+	}
+	return Outcome{name, retry, EXIT_FAIL}
+}

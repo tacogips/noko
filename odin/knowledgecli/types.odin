@@ -102,6 +102,8 @@ Flag :: enum u8 {
 	Category,
 	Class, // ordinary search only
 	Expected_Revision, // ordinary update only
+	Source,
+	Generation,
 }
 Flags :: bit_set[Flag;u32]
 
@@ -131,6 +133,8 @@ FLAG_NAMES := [Flag]string {
 	.Category      = "--category",
 	.Class         = "--class",
 	.Expected_Revision = "--expected-revision",
+	.Source = "--source",
+	.Generation = "--generation",
 }
 
 Output :: enum u8 {
@@ -163,6 +167,10 @@ Usage :: enum u8 {
 	Bad_Utf8,
 }
 
+// Allow all repeatable tag pairs plus the operands, flags and confirmation.
+@(private)
+MAX_KNOWLEDGE_ARGS :: 2 * kn.MAX_TAGS + 64
+
 MAX_ARG :: 4096
 MAX_TITLE_QUERY :: 1024
 MAX_PATH :: 1024
@@ -188,6 +196,8 @@ Request :: struct {
 	verb:          Verb,
 	seen:          Flags,
 	store:         string,
+	source:        string,
+	generation:    u64,
 	library:       string,
 	notebook:      string,
 	topic:         Maybe(string), // nil exactly when --topicless

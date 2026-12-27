@@ -103,6 +103,81 @@ consent :: proc(verb, id: string, version, revision: int, peer := "") -> []strin
 	return args(base, []string{"PEER", peer})
 }
 
+source_expect :: proc(argv: []string, status: int, output: string, reason := "") {
+	result := exec(argv)
+	defer release(&result)
+	check(result.code == status, "named source status %v: %s", argv, result.stderr)
+	if status == 0 {
+		check(result.stderr == "" && strings.contains(result.stdout, output), "named source output: %s", result.stdout)
+	} else {
+		check(result.stdout == "" && strings.contains(result.stderr, reason), "named source refusal: %s", result.stderr)
+	}
+}
+
+named_source_rotation :: proc() {
+	dir := store_dir("named")
+	defer delete(dir)
+	root_args := []string{"--store", dir}
+	base := args(root_args, []string{"--library", "lib", "--notebook", "book"})
+	topicless := args(base, []string{"--topicless"})
+	east := args(base, []string{"--topic", "east"})
+	json := []string{"--output", "json"}
+	title := []string{"--title", "東京検索"}
+	for literal, i in ([][]string{topicless, east}) {
+		id := fmt.tprintf("%d", 7 + i)
+		v := fmt.tprintf("%d", i)
+		token := []string{"topicless"}
+		if i == 1 {token = []string{"topic", "east"}}
+		setup := exec(args([]string{"create", id}, literal, []string{"--stdin", "--actor", "user", "--version", v,
+			"--revision", "0", "--confirm", "create", "user", id, "lib", "book"}, token, []string{v, "0"}),
+			"# 東京検索\nprivate note body\n")
+		check(setup.code == 0, "named source fixture: %s", setup.stderr)
+		release(&setup)
+		source_expect(args([]string{"find"}, literal, title, json), 0, fmt.tprintf(`"id":"%s"`, id))
+	}
+	frozen := image(dir)
+	defer delete(frozen)
+	for name, i in ([]string{"alpha", "beta"}) {
+		token := []string{"topicless"}
+		literal := topicless
+		if i == 1 {token = []string{"topic", "east"}; literal = east}
+		source_expect(args([]string{"source", "create", name}, literal, json,
+			[]string{"--generation", "0", "--actor", "user", "--confirm", "create", "user", name, "0", "lib", "book"}, token),
+			0, `"generation":"1"`)
+		source_expect(args([]string{"source", "list"}, root_args, json), 0, fmt.tprintf(`"name":"%s"`, name))
+		source_expect(args([]string{"source", "inspect", name}, root_args, json), 0, `"library":"lib","notebook":"book"`)
+		source_expect(args([]string{"source", "test", name}, root_args, json, []string{"--generation", "1"}), 0, `"generation":"1"`)
+		for verb in ([]string{"list", "find"}) {
+			extra: []string
+			if verb == "find" {extra = title}
+			left := exec(args([]string{verb}, literal, extra, json))
+			right := exec(args([]string{verb}, root_args, []string{"--source", name, "--generation", "1"}, extra, json))
+			expected := fmt.tprintf(`"id":"%d"`, 7 + i)
+			check(left.code == 0 && right.code == 0 && left.stdout == right.stdout &&
+				strings.contains(right.stdout, expected), "named %s %s must equal literal: %s", verb, name, right.stderr)
+			release(&left)
+			release(&right)
+		}
+	}
+	source_expect(args([]string{"source", "rotate", "alpha"}, east, json,
+		[]string{"--generation", "1", "--actor", "user", "--confirm", "rotate", "user", "alpha", "1", "lib", "book", "topic", "east"}),
+		0, `"generation":"2"`)
+	source_expect(args([]string{"list"}, root_args, []string{"--source", "alpha", "--generation", "1"}), 1, "", "source-stale")
+	source_expect(args([]string{"find"}, root_args, []string{"--source", "alpha", "--generation", "2"}, title, json), 0, `"id":"8"`)
+	source_expect(args([]string{"source", "revoke", "alpha"}, root_args, json,
+		[]string{"--generation", "2", "--actor", "user", "--confirm", "revoke", "user", "alpha", "2"}), 0, `"generation":"3"`)
+	source_expect(args([]string{"source", "inspect", "alpha"}, root_args, json), 0, `"generation":"3","state":"revoked"`)
+	for gen in ([]string{"1", "2"}) {
+		source_expect(args([]string{"list"}, root_args, []string{"--source", "alpha", "--generation", gen}), 1, "", "source-revoked")
+	}
+	source_expect(args([]string{"list"}, root_args, []string{"--source", "beta", "--generation", "1"}, json), 0, `"id":"8"`)
+	source_expect(args([]string{"list", "--source", "beta", "--generation", "1"}), 2, "", "usage-missing-option")
+	source_expect(args([]string{"list", "--source", "beta", "--generation", "1"}, east), 2, "", "usage-conflicting-option")
+	after := image(dir)
+	check(frozen == after, "named operations changed the note image")
+	delete(after)
+}
+
 main :: proc() {
 	if len(os.args) != 2 {
 		fmt.eprintln("usage: consumer SCRATCH")
@@ -125,6 +200,7 @@ main :: proc() {
 		check(ops != {} && .Read_Content not_in ops || v == .Export || v == .Read_Attachment, "operations for %v", v)
 	}
 
+	named_source_rotation()
 	dir := store_dir("a")
 	scope := []string{"--store", dir, "--library", "lib", "--notebook", "book", "--topicless"}
 

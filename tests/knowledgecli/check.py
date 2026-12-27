@@ -44,6 +44,22 @@ FORBIDDEN_SOURCE = [
 ]
 
 
+SOURCE_WITNESSES = (
+    "topicless_source_run", "east_source_run", "stale_rotation_source_run",
+    "revoke_read_source_run", "isolated_read_source_run", "lost_reply_source_run",
+)
+SOURCE_CONTROLS = {
+    "source_generation_skip": (
+        "source_requested_generation_is_checked", "expected source-stale in",
+        "stale_rotation_source_run", "field status: expected source-stale actual ok",
+    ),
+    "source_topic_skip": (
+        "source_east_selection_has_exact_ids", "wrong IDs:",
+        "east_source_run", "field ids: expected [8] actual [7]",
+    ),
+}
+
+
 def main():
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -72,6 +88,7 @@ def main():
         ok = (result.returncode != 0) if expect_fail else (result.returncode == 0)
         summary["steps"].append({"name": name, "exit": result.returncode,
                                  "expected_failure": expect_fail, "log": str(log.relative_to(ROOT))})
+        (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
         print(name, "exit", result.returncode, "(expected failure)" if expect_fail else "", flush=True)
         if not ok:
             raise RuntimeError(name + " failed:\n" + text[-2000:])
@@ -184,6 +201,9 @@ def main():
     run("replay-clean-final", [clean, *traces], env=env)
     summary["coverage"] = {"witnesses": len(traces) - SEEDS, "seeds": SEEDS, "steps_per_seed": STEPS}
 
+    source_clean = source_checks(run, require, private, evidence, deps, shared)
+    summary["source_coverage"] = {"witnesses": list(SOURCE_WITNESSES), "seeds": SEEDS, "steps_per_seed": STEPS}
+
     # Real CLI children against debug and speed builds of the composed executable.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli"
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
@@ -191,11 +211,82 @@ def main():
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{binary}"])
         cli_scratch = private("cli-" + mode)
-        out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, cli_scratch])
+        out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, cli_scratch, source_clean])
         require("knowledge CLI checks ok" in out, "CLI checks did not finish")
 
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("knowledge operator check passed", (evidence / "summary.json").relative_to(ROOT))
+
+
+def source_checks(run, require, private, evidence, deps, shared):
+    replay = TESTS / "source_replay"
+    define = "-define:KNOWLEDGECLI_SOURCE_REPLAY=true"
+    replay_exclusions = shared[:-2]  # The replay alone imports the existing Raven ITF reader.
+    run("deps-source-replay", [sys.executable, "-B", deps, replay, "--define", define.split(":", 1)[1],
+                               "--require", PKG, "--require", "vendor/raven/quint-odin", *replay_exclusions])
+
+    tests = [f"knowledgecli.{test}" for test in (
+        "source_parser_and_exact_consent", "source_transition_limits_and_tombstones",
+        "source_codec_rejects_corrupt_and_noncanonical_images", "source_requested_generation_is_checked",
+        "source_east_selection_has_exact_ids", "source_disclosure_rechecks_after_real_mutations",
+        "source_publication_cuts_reconcile_distinct_whole_images", "source_unsafe_leaves_and_replacement_fail_closed",
+        "source_abandoned_stage_is_never_promoted", "source_operations_fail_each_allocation",
+    )]
+    unit = ["odin", "test", PKG, "-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access",
+            check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
+    for sanitizer in ("address", "thread"):
+        scratch = str(private("source-" + sanitizer))
+        env = dict(TMPDIR=scratch, TMP=scratch, TEMP=scratch,
+                   ASAN_OPTIONS="detect_stack_use_after_return=1")
+        run("source-" + sanitizer, [*unit, "-debug", f"-sanitize:{sanitizer}",
+                                    "-define:ODIN_TEST_NAMES=" + ",".join(tests),
+                                    f"-out:{evidence}/source-{sanitizer}"], env=env)
+
+    model = PKG / "sources.qnt"
+    run("source-quint-check", [ROOT / ".raven/raven", "quint", "check", model])
+    text = run("source-quint-witnesses", ["quint", "test", model, "--backend", "rust",
+                                        "--match", "_source_run$", "--out-itf", str(evidence / "{test}.itf.json")])
+    require("failing" not in text and all(f"{w} passed" in text for w in SOURCE_WITNESSES),
+            "source model did not reach all named witnesses")
+    witnesses = {w: evidence / f"{w}.itf.json" for w in SOURCE_WITNESSES}
+    traces = list(witnesses.values())
+    for seed in range(1, SEEDS + 1):
+        target = evidence / f"source-seed-{seed}.itf.json"
+        run(f"source-quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+                                        "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
+                                        "--out-itf", str(target)])
+        require(len(json.loads(target.read_text())["states"]) >= STEPS,
+                f"source seed {seed} did not complete {STEPS} steps")
+        traces.append(target)
+    build = ["odin", "build", replay, "-vet", check_modes.tool(), define]
+    scratch = str(private("source-replay"))
+    env = dict(RAVEN_RUN_DIR=scratch, TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+    clean = evidence / "source-replay-clean"
+    run("source-replay-build", [*build, f"-out:{clean}"])
+    run("source-replay-clean", [clean, *traces], env=env)
+    for mutant, (test, assertion, witness, difference) in SOURCE_CONTROLS.items():
+        switch = f"-define:KNOWLEDGECLI_MUTANT={mutant}"
+        unit_text = run(f"unit-control-{mutant}", [*unit, switch, f"-define:ODIN_TEST_NAMES=knowledgecli.{test}",
+                        f"-out:{evidence}/unit-{mutant}"], env=env, expect_fail=True)
+        selected_failure = re.search(rf"^ - knowledgecli\.{re.escape(test)}\s", unit_text, re.M)
+        single_test_failed = re.search(r"^Finished 1 test in [^\n]+\. The test failed\.$", unit_text, re.M)
+        require(selected_failure and single_test_failed and assertion in unit_text,
+                f"{mutant} did not fail the selected unit assertion")
+        binary = evidence / f"replay-{mutant}"
+        run(f"replay-build-{mutant}", [*build, switch, f"-out:{binary}"])
+        observed = run(f"replay-control-{mutant}", [binary, witnesses[witness]], env=env, expect_fail=True)
+        require(difference in observed and "kind STATE_MISMATCH" in observed, f"{mutant} failed for the wrong reason")
+        minimized = evidence / f"minimized-{mutant}.itf.json"
+        run(f"shrink-{mutant}", [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py",
+                                 witnesses[witness], minimized], env=dict(env, RAVEN_RUNNER_BIN=str(binary)))
+        regression = TESTS / "regressions" / f"{mutant}.itf.json"
+        for case, trace in (("minimized", minimized), ("regression", regression)):
+            observed = run(f"{case}-{mutant}-fails", [binary, trace], env=env, expect_fail=True)
+            require(difference in observed and "kind STATE_MISMATCH" in observed, f"{case} {mutant} changed the divergence")
+            run(f"{case}-{mutant}-clean", [clean, trace], env=env)
+        traces.append(regression)
+    run("source-replay-clean-final", [clean, *traces], env=env)
+    return clean
 
 
 def git(*args):
