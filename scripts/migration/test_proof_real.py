@@ -36,9 +36,6 @@ class RealProofVerifierTest(unittest.TestCase):
         (self.work / 'scripts/migration').mkdir(parents=True)
         shutil.copy2(ROOT / 'scripts/verify-design.sh', self.work / 'scripts/verify-design.sh')
         shutil.copy2(ROOT / 'scripts/migration/proof_gate.py', self.work / 'scripts/migration/proof_gate.py')
-        # Raven resolves its audit helper relative to the checkout running it.
-        # Use the pinned real helper, not a simulated audit.
-        (self.work / 'lean-odin').symlink_to(ROOT / 'vendor/raven/lean-odin', target_is_directory=True)
         self.session = base.name
         # The fixture is outside the mise project, so a python3 shim cannot
         # discover the checkout's selected version there. Reuse the actual

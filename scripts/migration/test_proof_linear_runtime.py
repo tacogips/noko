@@ -56,8 +56,13 @@ class LinearCoordinatorTest(unittest.TestCase):
              'status': 'completed', 'exitCode': 0,
              'rootOutput': {'accepted': True, 'verdict': 'REJECTED'}}},
         ]
-        def offline_run(command, stdout, **kwargs):
-            self.assertEqual(command[:3], ['riela', 'workflow', 'run'])
+        real_run = subprocess.run
+
+        def offline_run(command, stdout=None, **kwargs):
+            if command[:3] != ['riela', 'workflow', 'run']:
+                if stdout is not None:
+                    kwargs['stdout'] = stdout
+                return real_run(command, **kwargs)
             stdout.write(''.join(json.dumps(event) + '\n' for event in events))
             return subprocess.CompletedProcess(command, 0)
 
@@ -65,6 +70,7 @@ class LinearCoordinatorTest(unittest.TestCase):
         try:
             os.chdir(fixture.work)
             with mock.patch.object(sys, 'argv', ['run_workflow.py', 'noko-adapter']), \
+                 mock.patch.dict(os.environ, fixture.env), \
                  mock.patch.object(coordinator.subprocess, 'run', side_effect=offline_run):
                 self.assertEqual(coordinator.main(), 1)
         finally:

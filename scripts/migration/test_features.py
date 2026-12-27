@@ -718,9 +718,7 @@ class RunTests(Base):
         self.addCleanup(shutil.rmtree, base, True)
         (base / "real build").mkdir()
         (base / "link").symlink_to(base / "real build")
-        (base / "raven target").mkdir()
         shutil.rmtree(self.root / ".raven", ignore_errors=True)
-        (self.root / ".raven").symlink_to(base / "raven target")
         home = base / "home"
         home.mkdir()
         seen = []
@@ -732,8 +730,12 @@ class RunTests(Base):
             (scratch / "probe").write_text("x")
             return self.fake(calls=[])(command, **kwargs)
 
-        env = {"HOME": str(home), "ODIN_BUILD_ROOT": str(base / "link")}
+        env = {"HOME": str(home), "ODIN_BUILD_ROOT": str(base / "link"),
+               "RAVEN_BUILD_ROOT": str(base / "raven target")}
         with mock.patch.dict(os.environ, env):
+            rw.prepare_raven(features.ROOT, project=self.root)
+            self.assertTrue((self.root / ".raven").is_symlink())
+            self.assertTrue((self.root / ".raven").resolve().is_relative_to((base / "raven target").resolve()))
             parent = features.scratch_parent(self.root)
             sibling = parent / "sibling"
             sibling.mkdir()

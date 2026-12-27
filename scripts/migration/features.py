@@ -237,19 +237,19 @@ def features_dir(root):
 
 
 def raven_home(root):
-    return rw.raven_path(rw.raven_executable(ROOT), root, 'home')
+    exe = rw.raven_executable(ROOT)
+    setup = rw.raven_setup(ROOT)
+    if setup is not None:
+        return setup["placement"](exe, Path(root).resolve(), local=True)
+    return rw.raven_path(exe, root, 'home')
 
 
 def prepare_output(root):
     """Create .raven through the trusted CLI and prove it belongs to this checkout."""
-    root = Path(root)
-    previous = os.getcwd()
-    os.chdir(root)
-    try:
-        rw.prepare_raven(ROOT)
-    finally:
-        os.chdir(previous)
+    root = Path(root).resolve(strict=True)
     raven = root / ".raven"
+    if not raven.is_symlink():
+        rw.prepare_raven(ROOT, project=root)
     if raven.is_symlink():
         home = raven_home(root)
         if not home or not os.path.exists(home) or not os.path.samestat(os.stat(raven), os.stat(home)):

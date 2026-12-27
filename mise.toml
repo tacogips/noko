@@ -51,7 +51,7 @@ depends = ["build:cli"]
 run = "bin/raven verify"
 
 [tasks.test]
-depends = ["verify:safety", "verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation", "verify:worker-placement", "verify:rerun-blocker", "verify:graphql-rerun", "verify:graphql-launch", "verify:graphql-operations", "verify:doctor-storage", "verify:instruction-inbox", "verify:memory-records", "verify:agent-hook-events", "verify:research-threads", "verify:auth-users", "verify:record-versions", "verify:plugin-owner-policy", "verify:cache-maintenance", "verify:local-package-contracts", "verify:workflow-copy", "verify:container-registry", "verify:workflow-manifest", "verify:single-step", "verify:node-catalog", "verify:connector-host", "verify:mail-collection", "verify:pdf-inspection", "verify:graphql-work-control", "verify:terminal-input", "verify:derived-finalize", "verify:partial-budget", "verify:graphql-loop-views", "verify:loop-baseline", "verify:loop-cli", "verify:review-targets", "verify:review-skip", "verify:review-joint", "verify:local-plugin-lifecycle", "verify:voice-input-lifecycle", "verify:single-node-execution", "verify:terminal-control", "verify:storage-soko", "verify:event-reconcile", "verify:hook-intake", "verify:search-index", "verify:routines", "verify:prompt-park", "verify:prompt-admission", "verify:prompt-receipt", "verify:prompt-turns", "verify:prompt-route", "verify:prompt-stress", "verify:workflow-http", "verify:graphql-document", "verify:run-reconcile", "verify:run-identity", "verify:catalog-durable", "verify:provider-transport", "verify:progress-cuts", "verify:web-bootstrap", "verify:console-observation", "verify:workflow-instances", "verify:instance-console", "verify:environment-live", "verify:graphql-configuration", "verify:configuration-profiles", "verify:configuration-admin", "verify:configuration-owner", "verify:providers", "verify:model-list", "verify:graphql-session-snapshot", "verify:session-directory", "verify:session-activity", "verify:manager-control", "verify:session-activity-delivery", "verify:serve-selection", "verify:event-schedules", "verify:event-validation", "verify:event-reply-reads", "verify:session-reports", "verify:mesh-local", "verify:default-root", "verify:board-links", "verify:session-handover", "verify:task-handover-packets", "verify:task-attempts", "verify:task-transfer", "verify:claim-transfer", "verify:native-journeys", "verify:workflow-activation", "verify:workflow-consolidation", "verify:definition-edits", "verify:catalog-lifecycle", "verify:workflow-description", "verify:workflow-library", "verify:specialist-catalog", "verify:service-records", "verify:memory-snapshots", "verify:memory-retention", "verify:monitor-usage", "verify:web-console-reads", "verify:web-instance-actions", "verify:web-editor", "verify:worker-settings", "verify:work-deliverables", "verify:work-tree", "verify:gc-sweep", "verify:session-maintenance", "verify:storage-compact", "verify:graphql-session-mutations", "verify:graphql-web-host", "verify:graphql-answer-task", "verify:graphql-catalog-roots", "verify:graphql-definition-contracts", "verify:graphql-runtime-catalog", "verify:graphql-manager", "verify:graphql-console-inventory", "verify:graphql-public-dispatch", "verify:package-lifecycle", "verify:task-reconcile", "verify:topic-repository-policy", "verify:graphql-public-config", "verify:instance-graphql-legacy", "verify:definition-history", "verify:task-command-parity", "verify:board-operations", "verify:knowledge-operations", "verify:noko-build-reuse", "verify:workflow-definition-cli", "verify:graphql-session-manager-cli", "verify:specialist-lifecycle", "verify:session-command-parity", "verify:loop-ops", "verify:events-emit-serve", "verify:mesh-drone-ops", "verify:package-store-sync", "verify:plugin-exec-acquire", "verify:package-publish", "verify:direct-run", "verify:workflow-register", "verify:container-ops", "verify:web-auth-accounts", "verify:web-settings", "verify:web-auth-device", "verify:legacy-workflowcli", "verify:legacy-memory", "verify:legacy-sessioncli", "verify:legacy-profile", "verify:graphql-public-sessions", "verify:graphql-public-catalog", "verify:graphql-public-console", "verify:operator-gaps", "verify:full-access", "verify:model-discovery", "verify:custom-models", "verify:check-modes", "verify:native-raven-paths", "verify:parallel-checks", "verify:packages", "verify:delegate-agents", "verify:connector-base", "verify:run-defaults", "verify:google-auth", "verify:web-fetch", "verify:command-steps", "verify:gmail-read", "verify:gmail-write", "verify:gdocs-read", "verify:gdocs-write", "verify:calendar", "verify:notion-read", "verify:notion-write", "verify:apple-read", "verify:apple-write", "verify:events-agents", "verify:schedules", "verify:specialist-serve", "verify:instance-agents", "verify:sandbox-run", "verify:plugin-catalog", "verify:gc-delete", "verify:device-approve", "verify:workflow-draft", "verify:tui-list", "verify:s3-live", "verify:pdf-write", "verify:office-read", "verify:package-github", "verify:http-models", "verify:workflow-convert", "verify:research-mesh", "verify:help-guides", "verify:cli-package", "verify:matrix", "verify:known-faults-runtime", "verify:known-faults-tools", "verify:tui-topics", "verify:data-steps", "verify:otlp-traces", "verify:app-shell", "verify:container-steps", "verify:dynamic-fanout", "verify:app-runs", "verify:app-instances", "verify:app-workflows", "verify:app-topics", "verify:state-steps", "verify:git-steps", "verify:plugin-steps", "verify:workflow-calls", "verify:step-combinations", "verify:operation-check", "verify:migration-ledger"]
+depends = ["verify:safety", "verify:document-operator", "verify:anydoc", "verify:protocol-routes", "verify:recovery", "verify:topics", "build:cli", "test:miko", "test:design-gate", "test:cliargs", "test:adapter", "test:adapter-consumer", "test:codex-route", "test:aicli", "test:pdfcli", "test:flowgraph", "test:flowapi", "test:flowrun", "test:flowplan", "test:planhost", "test:review-gate", "test:runstate", "test:runstore", "test:runhost", "verify:cli-matrix", "test:agentquota", "test:agentpolicy", "test:agentusage", "test:usage-route", "test:tui", "verify:knowledge", "verify:knowledge-operator", "verify:search-operator", "verify:retrieval", "test:catalog", "verify:pdf-outline", "verify:discovery", "verify:graphql-runtime", "verify:localconfig", "verify:workboard", "verify:work-operator", "verify:workflow-usage", "verify:graphql-work", "verify:quota-operator", "verify:standalone-profiles", "verify:root-result", "verify:session-events", "verify:session-diff", "verify:local-cursor", "verify:graphql-events", "verify:git-finalize", "verify:windows", "verify:memory-history", "verify:catalog-admission", "verify:graphql-diff", "verify:run-family", "verify:work-handover", "verify:http-turns", "verify:event-delivery", "verify:graphql-control", "verify:rerun-evidence", "verify:graphql-models", "verify:review-persist", "verify:service-manifest", "verify:topic-control", "verify:service-generation", "verify:answer-cross", "verify:graphql-work-detail", "verify:event-occurrence", "verify:graphql-session-views", "verify:service-keys", "verify:topic-delegation", "verify:worker-placement", "verify:rerun-blocker", "verify:graphql-rerun", "verify:graphql-launch", "verify:graphql-operations", "verify:doctor-storage", "verify:instruction-inbox", "verify:memory-records", "verify:agent-hook-events", "verify:research-threads", "verify:auth-users", "verify:record-versions", "verify:plugin-owner-policy", "verify:cache-maintenance", "verify:local-package-contracts", "verify:workflow-copy", "verify:container-registry", "verify:workflow-manifest", "verify:single-step", "verify:node-catalog", "verify:connector-host", "verify:mail-collection", "verify:pdf-inspection", "verify:graphql-work-control", "verify:terminal-input", "verify:derived-finalize", "verify:partial-budget", "verify:graphql-loop-views", "verify:loop-baseline", "verify:loop-cli", "verify:review-targets", "verify:review-skip", "verify:review-joint", "verify:local-plugin-lifecycle", "verify:voice-input-lifecycle", "verify:single-node-execution", "verify:terminal-control", "verify:storage-soko", "verify:event-reconcile", "verify:hook-intake", "verify:search-index", "verify:routines", "verify:prompt-park", "verify:prompt-admission", "verify:prompt-receipt", "verify:prompt-turns", "verify:prompt-route", "verify:prompt-stress", "verify:workflow-http", "verify:graphql-document", "verify:run-reconcile", "verify:run-identity", "verify:catalog-durable", "verify:provider-transport", "verify:progress-cuts", "verify:web-bootstrap", "verify:console-observation", "verify:workflow-instances", "verify:instance-console", "verify:environment-live", "verify:graphql-configuration", "verify:configuration-profiles", "verify:configuration-admin", "verify:configuration-owner", "verify:providers", "verify:model-list", "verify:graphql-session-snapshot", "verify:session-directory", "verify:session-activity", "verify:manager-control", "verify:session-activity-delivery", "verify:serve-selection", "verify:event-schedules", "verify:event-validation", "verify:event-reply-reads", "verify:session-reports", "verify:mesh-local", "verify:default-root", "verify:board-links", "verify:session-handover", "verify:task-handover-packets", "verify:task-attempts", "verify:task-transfer", "verify:claim-transfer", "verify:native-journeys", "verify:workflow-activation", "verify:workflow-consolidation", "verify:definition-edits", "verify:catalog-lifecycle", "verify:workflow-description", "verify:workflow-library", "verify:specialist-catalog", "verify:service-records", "verify:memory-snapshots", "verify:memory-retention", "verify:monitor-usage", "verify:web-console-reads", "verify:web-instance-actions", "verify:web-editor", "verify:worker-settings", "verify:work-deliverables", "verify:work-tree", "verify:gc-sweep", "verify:session-maintenance", "verify:storage-compact", "verify:graphql-session-mutations", "verify:graphql-web-host", "verify:graphql-answer-task", "verify:graphql-catalog-roots", "verify:graphql-definition-contracts", "verify:graphql-runtime-catalog", "verify:graphql-manager", "verify:graphql-console-inventory", "verify:graphql-public-dispatch", "verify:package-lifecycle", "verify:task-reconcile", "verify:topic-repository-policy", "verify:graphql-public-config", "verify:instance-graphql-legacy", "verify:definition-history", "verify:task-command-parity", "verify:board-operations", "verify:knowledge-operations", "verify:noko-build-reuse", "verify:workflow-definition-cli", "verify:graphql-session-manager-cli", "verify:specialist-lifecycle", "verify:session-command-parity", "verify:loop-ops", "verify:events-emit-serve", "verify:mesh-drone-ops", "verify:package-store-sync", "verify:plugin-exec-acquire", "verify:package-publish", "verify:direct-run", "verify:workflow-register", "verify:container-ops", "verify:web-auth-accounts", "verify:web-settings", "verify:web-auth-device", "verify:legacy-workflowcli", "verify:legacy-memory", "verify:legacy-sessioncli", "verify:legacy-profile", "verify:graphql-public-sessions", "verify:graphql-public-catalog", "verify:graphql-public-console", "verify:operator-gaps", "verify:full-access", "verify:model-discovery", "verify:custom-models", "verify:check-modes", "verify:native-raven-paths", "verify:native-raven-bootstrap", "verify:native-raven-dependency", "verify:parallel-checks", "verify:packages", "verify:delegate-agents", "verify:connector-base", "verify:run-defaults", "verify:google-auth", "verify:web-fetch", "verify:command-steps", "verify:gmail-read", "verify:gmail-write", "verify:gdocs-read", "verify:gdocs-write", "verify:calendar", "verify:notion-read", "verify:notion-write", "verify:apple-read", "verify:apple-write", "verify:events-agents", "verify:schedules", "verify:specialist-serve", "verify:instance-agents", "verify:sandbox-run", "verify:plugin-catalog", "verify:gc-delete", "verify:device-approve", "verify:workflow-draft", "verify:tui-list", "verify:s3-live", "verify:pdf-write", "verify:office-read", "verify:package-github", "verify:http-models", "verify:workflow-convert", "verify:research-mesh", "verify:help-guides", "verify:cli-package", "verify:matrix", "verify:known-faults-runtime", "verify:known-faults-tools", "verify:tui-topics", "verify:data-steps", "verify:otlp-traces", "verify:app-shell", "verify:container-steps", "verify:dynamic-fanout", "verify:app-runs", "verify:app-instances", "verify:app-workflows", "verify:app-topics", "verify:state-steps", "verify:git-steps", "verify:plugin-steps", "verify:workflow-calls", "verify:step-combinations", "verify:operation-check", "verify:migration-ledger"]
 run = [
   "bin/raven verify",
   "python tests/build_paths.py",
@@ -98,41 +98,38 @@ run = 'bin/raven-lean prove "$usage_file"'
 description = "Initialize the pinned Raven Git submodule and link the paths its tools expect"
 run = "python -B scripts/raven-setup.py"
 
-[tasks."builds:prepare"]
+[tasks."build:raven"]
 depends = ["raven:checkout"]
-description = "Link Raven and Apalache scratch directories to per-checkout storage"
-run = "python -IB vendor/raven/cli/build_paths.py --project ."
-
-[tasks."builds:migrate"]
-depends = ["raven:checkout"]
-description = "Move existing local scratch directories to per-checkout storage while idle"
-run = "python -IB vendor/raven/cli/build_paths.py --project . --migrate"
-
-[tasks."build:cli"]
-depends = ["builds:prepare"]
-description = "Build bin/raven and its alias links from the pinned submodule"
+description = "Build and validate the pinned native Raven and aliases"
 sources = [
   "vendor/raven/cli/*.odin",
   "vendor/raven/ir/args/*.odin",
-  "vendor/raven/cli/run_dir.py",
   "vendor/raven/cli/raven-builds.md",
-  "vendor/raven/cli/build_paths.py",
   "vendor/raven/support/*.odin",
   "vendor/raven/ir/*.odin",
   "vendor/raven/ir/cmd/*.odin",
   "vendor/raven/ir/kernel/*.odin",
   "vendor/raven/quint-odin/*.odin",
-  "vendor/raven/quint-odin/*.py",
-  "vendor/raven/lean-odin/*.py",
   "vendor/raven/lean-odin/Audit.lean",
   "vendor/raven/lean-odin/runtime.c",
   "vendor/raven/tests/parity_native/spec/*.odin",
 ]
-outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
-run = [
-  "odin build vendor/raven/cli -out:.raven/raven-boot",
-  ".raven/raven-boot install bin",
-]
+# Always validate content, including when binaries have newer timestamps.
+run = "python -B scripts/raven-setup.py build"
+
+[tasks."builds:prepare"]
+depends = ["build:raven"]
+description = "Link Raven and Apalache scratch directories to per-checkout storage"
+run = "python -B scripts/raven-setup.py prepare"
+
+[tasks."builds:migrate"]
+depends = ["build:raven"]
+description = "Move existing local scratch directories to per-checkout storage while idle"
+run = "python -B scripts/raven-setup.py migrate"
+
+[tasks."build:cli"]
+depends = ["builds:prepare"]
+description = "Build bin/raven, install its aliases and prepare checkout output"
 
 [tasks."build:ir"]
 description = "Build the IR worker .raven/raven-ir when ir/ changed (content fingerprint)"
@@ -152,15 +149,7 @@ depends = ["noko:raven-bootstrap", "build:hako-sqlite", "build:http-tls"]
 
 [tasks."noko:raven-bootstrap"]
 depends = ["builds:prepare"]
-run = '''
-set -eu
-mkdir -p .raven
-work=$(mktemp -d .raven/noko-bootstrap.XXXXXXXX)
-odin build "${NOKO_RAVEN_DIR:-vendor/raven}/cli" -out:"$work/raven"
-mv -f "$work/raven" .raven/raven
-rmdir "$work"
-.raven/raven self-link .raven
-'''
+run = "python -B scripts/raven-setup.py verifier"
 
 [tasks."test:agentusage"]
 depends = ["noko:raven", "verify:packages"]
@@ -854,6 +843,20 @@ do
   python -B -m unittest discover -v -s scripts/migration -p "$module.py"
 done
 '''
+
+[tasks."verify:native-raven-bootstrap"]
+description = "Check pinned native Raven bootstrap, output placement and tool dispatch"
+depends = ["verify:native-raven-paths", "build:cli", "noko:raven-bootstrap", "verify:safety"]
+run = [
+  "python -B tests/native_raven/bootstrap.py",
+  "python -B tests/build_paths.py",
+  "python -B tests/negative.py",
+]
+
+[tasks."verify:native-raven-dependency"]
+description = "Run the pinned Raven parity, migration and fault controls in an independent checkout"
+depends = ["raven:checkout"]
+run = "python -B tests/native_raven/dependency.py"
 
 [tasks."verify:parallel-checks"]
 description = "Verify the bounded parallel runner of the slow gates: worker limit, first failure, interrupt without survivors, whole output per task, sealed masters, unchanged command plans and mutation controls (see docs/migration/noko-parallel-checks.md)"

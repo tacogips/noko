@@ -16,7 +16,6 @@ test -L .raven
 test "$(cd .raven && pwd -P)" = "$(cd "$home" && pwd -P)"
 case "$home/" in "$RAVEN_BUILD_ROOT"/*) ;; *) exit 1 ;; esac
 ln -s "$raven" .raven/raven
-ln -s "$root/vendor/raven/lean-odin" lean-odin
 mkdir -p Fixture
 printf 'def fixtureIdentity (n : Nat) : Nat := n\n' > Fixture/Identity.lean
 reject() {

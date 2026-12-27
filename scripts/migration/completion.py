@@ -61,11 +61,17 @@ def save(path, value):
 def riela(workflow, cwd, log, attempts=3):
     """Run a workflow, and resume its session after a failure of the infrastructure."""
     session = load(log.with_suffix(".session.json"), {}).get("id")
+    env = os.environ.copy()
+    if cwd != ROOT and rw.raven_setup(ROOT) is not None:
+        # copy_checkout already validated the reservation, branch and marker.
+        trust = env.get("MISE_TRUSTED_CONFIG_PATHS")
+        manifest = str(cwd / "mise.toml")
+        env["MISE_TRUSTED_CONFIG_PATHS"] = os.pathsep.join([trust, manifest]) if trust else manifest
     for attempt in range(attempts):
         cancelled = None
         if session:
             listing = subprocess.run(["riela", "session", "list", "--scope", "project", "--output", "json"],
-                                     cwd=cwd, capture_output=True, text=True, check=True)
+                                     cwd=cwd, env=env, capture_output=True, text=True, check=True)
             cancelled = next((row["currentStepId"] for row in json.loads(listing.stdout)
                               if row["sessionId"] == session and row["status"] == "cancelled"), None)
         if cancelled:
@@ -79,8 +85,8 @@ def riela(workflow, cwd, log, attempts=3):
                        "--output", "jsonl"]
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a") as out:
-            process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                       stderr=out, text=True)
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=out, text=True)
             for line in process.stdout:
                 out.write(line)
                 out.flush()
@@ -102,7 +108,12 @@ def root_mutation():
     with ROOT_MUTATION:
         git_dir = Path(git("rev-parse", "--absolute-git-dir")).resolve(strict=True)
         # Keep this inode for waiters that already opened it.
-        with (git_dir / "noko-completion.lock").open("ab") as lock:
+        fd = os.open(git_dir / "noko-completion.lock",
+                     os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "ab") as lock:
+            info = os.fstat(lock.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("completion lock must be a private regular file")
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
@@ -149,6 +160,18 @@ def detach_build_links(target):
 
 def strip_session_data(staged):
     detach_build_links(staged)
+    setup = rw.raven_setup(staged)
+    if setup is not None:
+        for slot in output_slots(staged):
+            if physical_dir(slot):
+                shutil.rmtree(slot)
+            elif entry(slot) is not None:
+                raise RuntimeError(f"unsafe copied output: {slot}")
+    bin_dir = staged / "bin"
+    if setup is not None and entry(bin_dir) is not None:
+        with setup["directory"](bin_dir) as fd:
+            for name in setup["output_entries"](fd, receipt=True):
+                os.unlink(name, dir_fd=fd)
     for parent, child in ((".raven", "completion"), (".riela", "sessions")):
         folder = staged / parent
         if physical_dir(folder):
@@ -229,18 +252,40 @@ def require_branch(target, branch):
         raise RuntimeError(f"{target} must be on {branch}")
 
 
+def snapshot_ownership(target, output):
+    checkout_info = target.stat()
+    output_info = output.stat()
+    return {"checkout": str(target), "checkoutIdentity": [checkout_info.st_dev, checkout_info.st_ino],
+            "output": str(output), "outputIdentity": [output_info.st_dev, output_info.st_ino]}
+
+
 def resume_checkout(target, branch, piece):
     independent_git(target)
     require_branch(target, branch)
-    marker = isolated_output(target)
+    ownership = None
+    if rw.raven_setup(ROOT) is not None:
+        configured = configured_output(target)
+        for name, expected in ((".raven", configured), ("_apalache-out", configured / "_apalache-out")):
+            slot = target / name
+            if not slot.is_symlink() or not physical_dir(expected) or not slot.samefile(expected):
+                raise RuntimeError(f"{slot} does not point to this checkout's output at {expected}")
+        ownership = snapshot_ownership(target, configured)
+        marker = isolated_output(target, configured)
+    else:
+        marker = isolated_output(target)
     info = entry(marker)
-    if info is None or not stat.S_ISREG(info.st_mode):
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise RuntimeError(f"{target} has no regular slice marker")
     try:
         saved = json.loads(marker.read_text())
         base = saved.get("base") if isinstance(saved, dict) else None
-        if not isinstance(base, str) or saved != dict(piece, base=base):
-            raise ValueError("marker does not match the planned slice")
+        if not isinstance(base, str) or piece.get("base", base) != base:
+            raise ValueError("marker does not match the assigned base")
+        expected = dict(piece, base=base)
+        if ownership is not None:
+            expected["snapshot"] = ownership
+        if saved != expected:
+            raise ValueError("marker does not match the planned slice and its checkout")
         if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base)
                 or git("rev-parse", "--verify", f"{base}^{{commit}}") != base
                 or git("merge-base", "--is-ancestor", base, "HEAD", cwd=target, check=False).returncode):
@@ -267,7 +312,7 @@ def configured_output(target):
         path = rw.raven_path(rw.raven_executable(ROOT), target, "builds", "path")
     except (ValueError, OSError) as exc:
         raise RuntimeError(str(exc)) from exc
-    if path.is_symlink() or (entry(path) is not None and not path.is_dir()):
+    if path.resolve() != path or (entry(path) is not None and not physical_dir(path)):
         raise RuntimeError(f"{path} is not a physical build destination")
     return path.resolve()
 
@@ -277,7 +322,7 @@ def check_build_destination(target):
     # completion state before setup can make it visible in the reservation.
     path = configured_output(target)
     if (overlaps(path, target) or any(overlaps(path, source) for source in source_outputs())
-            or entry(path / "completion") is not None):
+            or entry(path) is not None):
         raise RuntimeError(f"{path} is occupied or overlaps a checkout's output")
     return path
 
@@ -326,12 +371,21 @@ def copy_checkout(name, piece):
             staged.rmdir()
             isolated_output(target)
             require_clean(target, head)
+            # A contender may inspect the reservation as soon as the lock is released.
+            require_reservation()
+            git("checkout", "-q", "-B", branch, head, cwd=target)
 
         require_reservation()
-        git("checkout", "-q", "-B", branch, head, cwd=target)
         configured = check_build_destination(target)
-        for command in (["mise", "trust"], ["mise", "run", "build:cli"]):
-            subprocess.run(command, cwd=target, check=True, capture_output=True)
+        require_reservation()
+        setup = rw.raven_setup(target)
+        if setup is None:
+            for command in (["mise", "trust"], ["mise", "run", "build:cli"]):
+                subprocess.run(command, cwd=target, check=True, capture_output=True)
+        else:
+            exe = setup["bootstrap"](target)
+            if setup["placement"](exe, target, prepare=True) != configured:
+                raise RuntimeError("target Raven placement changed during snapshot setup")
 
         with root_mutation():
             require_reservation()
@@ -342,8 +396,14 @@ def copy_checkout(name, piece):
                 raise RuntimeError(f"unexpected marker at {marker}")
             require_clean(target, head)
             require_clean(ROOT, head)
-            publish_marker(marker, dict(piece, base=head))
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            if setup is not None and (configured_output(target) != configured
+                                      or not (target / ".raven").samefile(configured)):
+                raise RuntimeError("target Raven placement changed before publishing the marker")
+            value = dict(piece, base=head)
+            if setup is not None:
+                value["snapshot"] = snapshot_ownership(target, configured)
+            publish_marker(marker, value)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         if reservation is not None:
             raise RuntimeError(f"snapshot preparation failed at {target}: {error}") from error
         raise
@@ -516,8 +576,23 @@ def main():
     parser.add_argument("--width", type=int, default=3, help="slices at the same time")
     parser.add_argument("--rounds", type=int, default=12)
     args = parser.parse_args()
-    rw.raven_executable(ROOT, bootstrap=True)
-    WORK.mkdir(parents=True, exist_ok=True)
+    from run_checks import checkout_owner, pool
+
+    with pool.Control() as control, checkout_owner(control):
+        setup = rw.raven_setup(ROOT)
+        exe = rw.raven_executable(ROOT, bootstrap=True)
+        if setup is not None:
+            home = setup["placement"](exe, ROOT, prepare=True, local=True)
+            if WORK.parent.resolve(strict=True) != home:
+                raise RuntimeError("completion directory is outside the validated Raven output")
+        if entry(WORK) is not None and not physical_dir(WORK):
+            raise RuntimeError(f"{WORK} must be a physical directory")
+        if physical_dir(WORK):
+            for path in WORK.rglob("*"):
+                info = path.lstat()
+                if not (stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+                    raise RuntimeError(f"unsafe completion state: {path}")
+        WORK.mkdir(parents=True, exist_ok=True)
     path = WORK / "state.json"
     state = load(path, {"round": 1, "history": []})
     while state["round"] <= args.rounds:

@@ -4,9 +4,53 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
+
+
+def standalone_raven_home(root):
+    exe = root / "bin/raven"
+    if exe.resolve() != exe or not exe.is_file() or not os.access(exe, os.X_OK):
+        raise ValueError(f"expected a physical executable at {exe}")
+
+    def query(*action):
+        reply = subprocess.check_output([exe, *action, "--project", root], cwd=root,
+                                        text=True).removesuffix("\n")
+        path = Path(reply)
+        if not path.is_absolute() or any(c in reply for c in "\n\r\0") or ".." in path.parts:
+            raise ValueError(f"Raven returned an invalid path: {reply!r}")
+        return path
+
+    expected = query("builds", "path")
+    if (expected.resolve() != expected or expected.is_relative_to(root) or root.is_relative_to(expected)
+            or any(p.exists() and (not p.is_dir() or p.samefile(root))
+                   for p in (expected, *expected.parents))):
+        raise ValueError(f"invalid Raven build destination: {expected}")
+    slots = ((root / ".raven", expected), (root / "_apalache-out", expected / "_apalache-out"))
+    before = {}
+    for slot, destination in slots:
+        if os.path.lexists(destination) and (destination.is_symlink() or not destination.is_dir()):
+            raise ValueError(f"expected a physical Raven output directory at {destination}")
+        if os.path.lexists(slot):
+            if not slot.is_symlink() or not destination.is_dir() or not slot.samefile(destination):
+                raise ValueError(f"{slot} conflicts with expected output {destination}")
+            before[destination] = destination.stat()
+        elif os.path.lexists(destination):
+            raise ValueError(f"occupied Raven destination without a matching checkout link: {destination}")
+
+    subprocess.run([exe, "builds", "prepare", "--project", root], cwd=root, check=True)
+    home = query("home")
+    if home != expected or query("builds", "path") != expected:
+        raise ValueError(f"prepared Raven home does not match configured placement: {home}")
+    for slot, destination in slots:
+        if (destination.resolve() != destination or not destination.is_dir()
+                or not slot.is_symlink() or not slot.samefile(destination)):
+            raise ValueError(f"{slot} conflicts with expected output {destination}")
+        if destination in before and not os.path.samestat(destination.stat(), before[destination]):
+            raise ValueError(f"Raven output directory was replaced: {destination}")
+    return home
 
 
 def main():
@@ -52,9 +96,10 @@ def main():
         defined.add(match[1])
         defines.append("-define:" + item)
     active = root / ".raven"
-    candidates = (root / "vendor/raven/cli/build_paths.py", root / "cli/build_paths.py")
+    tools = root / "scripts"
+    candidates = (root / "vendor/raven/cli/main.odin", root / "cli/main.odin")
     metadata = root / ".gitmodules"
-    declared_resolvers = []
+    declared_sources = []
     if metadata.is_file():
         try:
             result = subprocess.run(
@@ -76,41 +121,25 @@ def main():
                 repository = url.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
                 if (path == "vendor/raven" or section == "submodule.raven"
                         or repository in ("raven", "raven.git")):
-                    if not path or not (root / path / "cli/build_paths.py").is_file():
+                    if (not path or Path(path).is_absolute() or ".." in Path(path).parts
+                            or not (root / path / "cli/main.odin").is_file()):
                         print(f"Raven submodule is not initialized; initialize {path or section} before continuing", file=sys.stderr)
                         return 1
-                    declared_resolvers.append(root / path / "cli/build_paths.py")
+                    declared_sources.append(root / path / "cli/main.odin")
         except (OSError, subprocess.CalledProcessError, ValueError) as error:
             print(f"Cannot read submodule declarations: {error}", file=sys.stderr)
             return 1
-    resolver = next((p for p in (candidates[0], *declared_resolvers, candidates[1]) if p.is_file()), None)
-    if resolver:
-        command = [sys.executable, "-I", "-B", str(resolver), "--project", str(root)]
-
-        def query(flag):
-            result = subprocess.run([*command, flag], stdout=subprocess.PIPE)
-            if result.returncode:
-                raise RuntimeError("Raven path lookup failed")
-            value = os.fsdecode(result.stdout.removesuffix(b"\n"))
-            if not value or not Path(value).is_absolute():
-                raise RuntimeError("Raven returned an invalid absolute path")
-            return Path(value)
-
+    if any(p.is_file() for p in (candidates[0], *declared_sources, candidates[1])):
         try:
-            expected = query("--print-path")
-            if expected.is_symlink():
-                raise RuntimeError("configured Raven destination is a symlink")
-            if os.path.lexists(active):
-                if not active.is_symlink() or not active.is_dir() or active.resolve(strict=True) != expected:
-                    raise RuntimeError("active Raven home does not match configured placement")
-            result = subprocess.run(command)
-            if result.returncode:
-                return result.returncode
-            work = query("--print-home")
-            if (expected.is_symlink() or not active.is_symlink() or not active.is_dir()
-                    or work != expected or active.resolve(strict=True) != expected):
-                raise RuntimeError("prepared Raven home does not match configured placement")
-        except (OSError, RuntimeError) as error:
+            setup_script = tools / "raven-setup.py"
+            if setup_script.is_file() and candidates[0].is_file():
+                sys.path.insert(0, str(tools))
+                setup = runpy.run_path(str(setup_script))
+                exe = setup["bootstrap"](root, build=False)
+                work = setup["placement"](exe, root, prepare=True)
+            else:
+                work = standalone_raven_home(root)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Invalid Raven home: {error}", file=sys.stderr)
             return 1
     else:
@@ -119,10 +148,19 @@ def main():
             print("Invalid local Raven scratch directory", file=sys.stderr)
             return 1
         work.mkdir(exist_ok=True)
+    if (tools / "check_modes.py").is_file():
+        sys.path.insert(0, str(tools))
+        import check_modes
+
+        mode = check_modes.tool()
+    else:
+        # The single-file standalone adapter has no release mode.
+        mode = "-o:none"
+
     with tempfile.TemporaryDirectory(dir=work, prefix="deps.") as tmp:
         report = Path(tmp) / "files.json"
         status = subprocess.run([
-            "odin", "build", str(entry), *collections, *attributes, *defines,
+            "odin", "build", str(entry), mode, *collections, *attributes, *defines,
             "-build-mode:obj", "-no-entry-point",
             f"-out:{tmp}/entry.o", "-export-dependencies:json",
             f"-export-dependencies-file:{report}",

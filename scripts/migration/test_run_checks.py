@@ -695,6 +695,15 @@ def snapshot_process(pipe, root, copies, topic, mode):
             if item.read_bytes() != old:
                 item.write_bytes(old)
             return done
+        if command[:4] == ["git", "checkout", "-q", "-B"] and mode == "pause copy":
+            # The branch must be assigned before a waiting contender can resume inspection.
+            with (root / ".git/noko-completion.lock").open("rb") as observer:
+                try:
+                    flock(observer, completion.fcntl.LOCK_EX | completion.fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("snapshot branch assigned after releasing the reservation lock")
         if command[:3] == ["git", "submodule", "update"] and mode == "pause merge":
             barrier("submodule update")
         return snapshot_shell(command, setup=setup, **kwargs)
@@ -1056,10 +1065,9 @@ class SnapshotTests(unittest.TestCase):
 
     def test_resume_preserves_dirty_draft_commit_and_isolated_output_link(self):
         raven = self.copies / "builds" / SNAPSHOT_NAME
-        raven.mkdir(parents=True)
-
         def setup(command, target):
             if command == ["mise", "run", "build:cli"]:
+                raven.mkdir(parents=True)
                 (target / ".raven").rmdir()
                 (target / ".raven").symlink_to(raven, target_is_directory=True)
 

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import stat
 import subprocess
@@ -50,9 +51,27 @@ def read_jsonl(path):
     return records
 
 
+def raven_setup(source):
+    """Load the shared bootstrap only in checkouts with its pinned source layout."""
+    source = source.resolve()
+    script = source / "scripts/raven-setup.py"
+    if not os.path.lexists(script) or not (source / ".gitmodules").is_file():
+        return None
+    if script.resolve() != script or not script.is_file():
+        raise ValueError(f"untrusted Raven setup script: {script}")
+    sys.path.insert(0, str(script.parent))
+    try:
+        return runpy.run_path(str(script))
+    finally:
+        sys.path.pop(0)
+
+
 def raven_executable(source, *, bootstrap=False):
     """Select Raven from the trusted checkout, never from a target's output."""
     source = source.resolve()
+    setup = raven_setup(source)
+    if setup is not None:
+        return setup['bootstrap'](source, build=bootstrap)
     directory = source / 'bin'
     exe = directory / 'raven'
     if os.path.lexists(directory) and (directory.is_symlink() or not directory.is_dir()):
@@ -97,16 +116,26 @@ def raven_path(exe, target, *action, env=None):
     return path
 
 
-def prepare_raven(source=None):
+def prepare_raven(source=None, *, project=None):
     """Prepare missing output with the trusted CLI and verify its active home."""
-    project = Path.cwd()
+    project = Path.cwd() if project is None else Path(project).resolve(strict=True)
     raven = project / '.raven'
+    paired = project / '_apalache-out'
+    if (not (project / '.gitmodules').exists() and raven.is_dir() and not raven.is_symlink()
+            and (not os.path.lexists(paired) or (paired.is_dir() and not paired.is_symlink()))):
+        # Copied standalone tooling can use established local physical output.
+        return
+    if source is None:
+        source = Path(__file__).resolve().parents[2]
+    setup = raven_setup(source)
+    if setup is not None:
+        exe = setup["bootstrap"](source, build=True)
+        setup["placement"](exe, project, prepare=True, local=True)
+        return
     if os.path.lexists(raven):
         if not raven.is_dir():
             raise ValueError('.raven is not a directory')
         return
-    if source is None:
-        source = Path(__file__).resolve().parents[2]
     exe = raven_executable(source, bootstrap=True)
     raven_command([str(exe), 'builds', 'prepare'], project)
     if not raven.is_dir():
@@ -340,7 +369,7 @@ def main():
         prepare_raven()
         base = Path('.raven') / 'workflow-runs'
         base.mkdir(parents=True, exist_ok=True)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f'cannot prepare .raven: {exc}', file=sys.stderr)
         return 1
     previous = args.previous_log

@@ -55,8 +55,6 @@ EXEMPTIONS = [
     *exempt("build:noko-storage", "R1 R4", "the product build that users start"),
     *exempt("release:cli", "R1 R4", "the release build that users install"),
     *exempt("build:noko-app", "R1 R4", "the product build that users start"),
-    *exempt("build:cli", "R3", "builds the Raven tool, not a check"),
-    *exempt("noko:raven-bootstrap", "R3", "builds the Raven tool, not a check"),
     *exempt("scripts/check-modes.sh", "R1 R2 R4", "the shell helper itself decides the modes"),
     *exempt("scripts/check_modes.py", "R1 R2 R4", "the helper itself decides the modes"),
     *exempt("scripts/verify_check_modes.py", "R1 R2 R4", "the checker names what it forbids, and its bad controls"),
