@@ -72,7 +72,7 @@ run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples
 
 NAMED = ["topic", "generation", "occurrence", "diff", "events", "models", "cancel", "resume", "continue_host", "local_continue", "status", "lineage",
          "worker", "storage", "reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy",
-         "workflow_reconcile", "service", "key_list", "key_list_miss", "near_miss", "near_miss_added", "invalid_index"]
+         "workflow_reconcile", "service", "key_list", "key_list_miss", "client", "near_miss", "near_miss_added", "invalid_index"]
 FIELDS = ["op", "key", "idx", "hit", "id", "ordinal", "group", "grant", "effects", "result", "bound"]
 
 
@@ -120,7 +120,7 @@ for name in NAMED:
 # 2. Witness requirements: reject a trace set that no longer covers each case.
 CONTROL_FX = "Reads_Store,Writes_Store,Launches,Listens"
 # Named table boundaries, authored apart from the model and production.
-COUNT = 152
+COUNT = 159
 READS = "Reads_Store"
 EDITS = "Reads_Store,Writes_Store"
 SERVES = "Reads_Store,Writes_Store,Listens"
@@ -192,6 +192,15 @@ ROWS = [
     ("noko.service.serve", 150, "Service", "Loopback", "Reads_Local,Listens", "Stream",
      "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response"),
     ("noko.service.key.list", 151, "Managed", "Store_Write", EDITS, "Json", "4096 grants"),
+    ("noko.serve.client.enroll", 152, "Managed", "Profile_Write", "Reads_Profile,Writes_Profile,Network", "Json",
+     "32 bindings, 88-byte frame, 5 seconds per exchange, 64 KiB response"),
+    ("noko.serve.client.save", 153, "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "32 bindings, 63-byte name"),
+    ("noko.serve.client.list", 154, "Managed", "None", "Reads_Profile", "Json", "32 bindings"),
+    ("noko.serve.client.show", 155, "Managed", "None", "Reads_Profile", "Json", "one binding"),
+    ("noko.serve.client.use", 156, "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "one selected name"),
+    ("noko.serve.client.remove", 157, "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "one binding"),
+    ("noko.serve.client.status", 158, "Managed", "Loopback", "Reads_Profile,Network", "Json",
+     "four exchanges, 5 seconds per exchange, 64 KiB response"),
 ]
 for row in ROWS:
     full = dict(zip(FIELDS[4:], row))
@@ -214,7 +223,8 @@ for key in ("noko.events.reconcil", "noko.events.reconcile.retry", "noko.hook", 
             "noko.routine.serve ", "NOKO.ROUTINE.SERVE"):
     require(any(s["op"] == "lookup" and not s["hit"] and s["key"] == key for s in seen), f"no near-miss witness {key!r}")
 for key in ("noko.service", "noko.service.", "noko.service.discover ", "noko.service.serve ", "NOKO.SERVICE.DISCOVER",
-            "NOKO.SERVICE.SERVE", "noko.service.key.list ", "NOKO.SERVICE.KEY.LIST"):
+            "NOKO.SERVICE.SERVE", "noko.service.key.list ", "NOKO.SERVICE.KEY.LIST",
+            "noko.serve.client", "noko.serve.client.status ", "NOKO.SERVE.CLIENT.STATUS"):
     require(any(s["op"] == "lookup" and not s["hit"] and s["key"] == key for s in seen), f"no near-miss witness {key!r}")
 for bad in (-1, COUNT, COUNT + 1):
     require(any(s["op"] == "select" and not s["hit"] and s["idx"] == bad for s in seen), f"no invalid index witness {bad}")
@@ -290,6 +300,7 @@ MUTANTS = {
     "service_serve_grant": "service",
     "weak_service_bound": "service",
     "dropped_key_list_write": "key_list",
+    "dropped_client_network": "client",
 }
 for mutant, trace in MUTANTS.items():
     mexe = RUN / f"replay-mutant-{mutant}"
@@ -304,7 +315,7 @@ for mutant, trace in MUTANTS.items():
 if "none" in exes:
     run("replay-restored-worker", [exes["none"], tsv / "worker.tsv"])
     run("replay-restored-storage", [exes["none"], tsv / "storage.tsv"])
-    run("replay-restored-additions", [exes["none"], *[tsv / f"{n}.tsv" for n in ("reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy", "workflow_reconcile", "service", "key_list")]])
+    run("replay-restored-additions", [exes["none"], *[tsv / f"{n}.tsv" for n in ("reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy", "workflow_reconcile", "service", "key_list", "client")]])
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

@@ -44,6 +44,13 @@ JOIN_ROWS := [?]Join_Row {
 	{"noko.workflow.reconcile", .Durable},
 	{"noko.service.discover", .Service}, {"noko.service.serve", .Service},
 	{"noko.service.key.list", .Managed},
+	{"noko.serve.client.enroll", .Managed},
+	{"noko.serve.client.save", .Managed},
+	{"noko.serve.client.list", .Managed},
+	{"noko.serve.client.show", .Managed},
+	{"noko.serve.client.use", .Managed},
+	{"noko.serve.client.remove", .Managed},
+	{"noko.serve.client.status", .Managed},
 }
 
 @(test)

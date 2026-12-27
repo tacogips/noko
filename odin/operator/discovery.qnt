@@ -63,9 +63,11 @@ module discovery {
     // Manual reconcile, appended at 148 with every observable pinned.
     "noko.workflow.reconcile",
     // Service catalog commands at 149 and 150, followed by managed key inventory.
-    "noko.service.discover", "noko.service.serve", "noko.service.key.list"
+    "noko.service.discover", "noko.service.serve", "noko.service.key.list",
+    "noko.serve.client.enroll", "noko.serve.client.save", "noko.serve.client.list", "noko.serve.client.show",
+    "noko.serve.client.use", "noko.serve.client.remove", "noko.serve.client.status"
   ]
-  pure val COUNT = 152
+  pure val COUNT = 159
   // Named segment starts. Each segment ends where the next begins.
   pure val STORAGE_FIRST = 119
   pure val RECONCILE_AT = 124
@@ -107,6 +109,9 @@ module discovery {
     else if (i == 149) "None"
     else if (i == 150) "Loopback"
     else if (i == KEY_LIST_AT) "Store_Write"
+    else if (i == 152 or i == 153 or i == 156 or i == 157) "Profile_Write"
+    else if (i == 154 or i == 155) "None"
+    else if (i == 158) "Loopback"
     else "*"
 
   pure def effectsAt(i: int): str =
@@ -132,6 +137,10 @@ module discovery {
     else if (i == 149) "Reads_Local"
     else if (i == 150) "Reads_Local,Listens"
     else if (i == KEY_LIST_AT) "Reads_Store,Writes_Store"
+    else if (i == 152) "Reads_Profile,Writes_Profile,Network"
+    else if (i == 153 or i == 156 or i == 157) "Reads_Profile,Writes_Profile"
+    else if (i == 154 or i == 155) "Reads_Profile"
+    else if (i == 158) "Reads_Profile,Network"
     else "*"
 
   pure def resultAt(i: int): str =
@@ -148,7 +157,7 @@ module discovery {
     else if (i >= 139 and i <= 147) "Report"
     else if (i == 149) "Json"
     else if (i == 150) "Stream"
-    else if (i == KEY_LIST_AT) "Json"
+    else if (i >= KEY_LIST_AT and i < COUNT) "Json"
     else "*"
 
   // A substring that the visible limit or condition must contain. The storage,
@@ -198,12 +207,18 @@ module discovery {
     else if (i == 149) "root path up to 1024 bytes, up to 16 --scope operands, 128 operations, 32 sources, 4 MiB total"
     else if (i == 150) "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response"
     else if (i == KEY_LIST_AT) "4096 grants"
+    else if (i == 152) "32 bindings, 88-byte frame, 5 seconds per exchange, 64 KiB response"
+    else if (i == 153) "32 bindings, 63-byte name"
+    else if (i == 154) "32 bindings"
+    else if (i == 155 or i == 157) "one binding"
+    else if (i == 156) "one selected name"
+    else if (i == 158) "four exchanges, 5 seconds per exchange, 64 KiB response"
     else "*"
 
   // The scope tag: which host or command family the entry belongs to.
   pure def groupAt(i: int): str =
     if (i == 149 or i == 150) "Service"
-    else if (i == KEY_LIST_AT) "Managed"
+    else if (i >= KEY_LIST_AT and i < COUNT) "Managed"
     else if (i == 98) "Topic"
     else if (i == 99) "Generation"
     else if (i == 100) "Events"
@@ -395,6 +410,16 @@ module discovery {
     (hit and ordinal == KEY_LIST_AT) implies and {
       id == "noko.service.key.list", group == "Managed", grant == "Store_Write",
       effects == "Reads_Store,Writes_Store", result == "Json", bound == "4096 grants",
+    },
+    find("noko.serve.client.enroll") == 152,
+    find("noko.serve.client.status") == 158,
+    (hit and ordinal >= 152) implies and {
+      group == "Managed", result == "Json", bound != "*",
+      effects == (if (ordinal == 152) "Reads_Profile,Writes_Profile,Network"
+        else if (ordinal == 154 or ordinal == 155) "Reads_Profile"
+        else if (ordinal == 158) "Reads_Profile,Network" else "Reads_Profile,Writes_Profile"),
+      grant == (if (ordinal == 154 or ordinal == 155) "None"
+        else if (ordinal == 158) "Loopback" else "Profile_Write"),
     },
   }
 
@@ -648,6 +673,26 @@ module discovery {
     .then(lookupKey("noko.service.key.list")).expect(row(151, "noko.service.key.list", "Managed", "Store_Write", "Reads_Store,Writes_Store", "Json", "4096 grants"))
     .then(selectIdx(151)).expect(row(151, "noko.service.key.list", "Managed", "Store_Write", "Reads_Store,Writes_Store", "Json", "4096 grants"))
 
+  run client_run = init
+    .then(lookupKey("noko.serve.client.enroll")).expect(row(152, "noko.serve.client.enroll", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile,Network", "Json", "32 bindings, 88-byte frame, 5 seconds per exchange, 64 KiB response"))
+    .then(selectIdx(152)).expect(row(152, "noko.serve.client.enroll", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile,Network", "Json", "32 bindings, 88-byte frame, 5 seconds per exchange, 64 KiB response"))
+    .then(lookupKey("noko.serve.client.save")).expect(row(153, "noko.serve.client.save", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "32 bindings, 63-byte name"))
+    .then(selectIdx(153)).expect(row(153, "noko.serve.client.save", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "32 bindings, 63-byte name"))
+    .then(lookupKey("noko.serve.client.list")).expect(row(154, "noko.serve.client.list", "Managed", "None", "Reads_Profile", "Json", "32 bindings"))
+    .then(selectIdx(154)).expect(row(154, "noko.serve.client.list", "Managed", "None", "Reads_Profile", "Json", "32 bindings"))
+    .then(lookupKey("noko.serve.client.show")).expect(row(155, "noko.serve.client.show", "Managed", "None", "Reads_Profile", "Json", "one binding"))
+    .then(selectIdx(155)).expect(row(155, "noko.serve.client.show", "Managed", "None", "Reads_Profile", "Json", "one binding"))
+    .then(lookupKey("noko.serve.client.use")).expect(row(156, "noko.serve.client.use", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "one selected name"))
+    .then(selectIdx(156)).expect(row(156, "noko.serve.client.use", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "one selected name"))
+    .then(lookupKey("noko.serve.client.remove")).expect(row(157, "noko.serve.client.remove", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "one binding"))
+    .then(selectIdx(157)).expect(row(157, "noko.serve.client.remove", "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "one binding"))
+    .then(lookupKey("noko.serve.client.status")).expect(row(158, "noko.serve.client.status", "Managed", "Loopback", "Reads_Profile,Network", "Json", "four exchanges, 5 seconds per exchange, 64 KiB response"))
+    .then(selectIdx(158)).expect(row(158, "noko.serve.client.status", "Managed", "Loopback", "Reads_Profile,Network", "Json", "four exchanges, 5 seconds per exchange, 64 KiB response"))
+    .then(lookupKey("noko.serve.client")).expect(not(hit) and safe)
+    .then(lookupKey("noko.serve.client.status ")).expect(not(hit) and safe)
+    .then(lookupKey("NOKO.SERVE.CLIENT.STATUS")).expect(not(hit) and safe)
+    .then(selectIdx(159)).expect(not(hit) and safe)
+
   run near_miss_run = init
     .then(lookupKey("noko.workflow.serve.session")).expect(not(hit) and ordinal == -1 and safe)
     .then(lookupKey("noko.workflow.serve.runtime.event")).expect(not(hit) and safe)
@@ -699,7 +744,7 @@ module discovery {
     .then(selectIdx(-1)).expect(not(hit) and ordinal == -1 and safe)
     .then(selectIdx(COUNT)).expect(not(hit) and ordinal == -1 and safe)
     .then(selectIdx(COUNT + 1)).expect(not(hit) and ordinal == -1 and safe)
-    .then(selectIdx(COUNT - 1)).expect(row(151, "noko.service.key.list", "Managed", "Store_Write", "Reads_Store,Writes_Store", "Json", "4096 grants"))
+    .then(selectIdx(151)).expect(row(151, "noko.service.key.list", "Managed", "Store_Write", "Reads_Store,Writes_Store", "Json", "4096 grants"))
     .then(selectIdx(150)).expect(hit and ordinal == 150 and id == "noko.service.serve" and safe)
     .then(selectIdx(147)).expect(hit and ordinal == 147 and id == "noko.work.unblock" and safe)
     .then(selectIdx(140)).expect(hit and ordinal == 140 and id == "noko.work.deliverable-list" and safe)

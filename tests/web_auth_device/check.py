@@ -6,6 +6,7 @@ approval seam. Every HOME, store and record is synthetic and lives below WORK.
 Only loopback is used. Each child is owned, bounded and reaped. Secrets are
 compared, never printed.
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import http.client
 import json
@@ -19,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 PREFIX = "/api/v1/auth/device/"
@@ -29,6 +31,21 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 CODE = re.compile(r"[A-Z0-9_-]{8}")
 DATABASE = "device_auth.sqlite"
 STARTS_PER_MINUTE = 60
+
+
+def poll_once_across_two_clients(server, pair):
+    barrier = threading.Barrier(2, timeout=10)
+
+    def poll():
+        barrier.wait()
+        return server.device("poll", pair)
+
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        futures = [clients.submit(poll) for _ in range(2)]
+        winner, replay = sorted((future.result(timeout=20) for future in futures), key=lambda reply: reply[0])
+    check(winner[0] == 200, "exactly one concurrent authorized poll")
+    expect(replay, 410, "expired", "concurrent replay")
+    return winner
 
 
 def check(condition, what):
@@ -286,7 +303,7 @@ def exchange(work, approve, binary):
 
         grant(first, "kim")
         expect(server.device("info", identity, browser), 410, "expired")
-        status, body = server.device("poll", bound(first))
+        status, body = poll_once_across_two_clients(server, bound(first))
         check(status == 200, "authorized poll")
         granted = json.loads(body)
         check(list(granted) == ["status", "token", "user"], "authorized members")
@@ -341,7 +358,7 @@ def exchange(work, approve, binary):
         check(accepted.args[2] == control_id and approval_outcome(accepted, 0, b"None\n"), "control approval")
         state, _, _ = read_device(control_id, "after control approval")
         check(state == (1, control_user, 0), "durable authorized control state")
-        answer = server.device("poll", control_pair)
+        answer = poll_once_across_two_clients(server, control_pair)
         check(answer[0] == 200, "authorized control poll")
         collected = json.loads(answer[1])
         check(list(collected) == ["status", "token", "user"], "authorized control members")

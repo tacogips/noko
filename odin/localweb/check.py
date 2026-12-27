@@ -58,6 +58,8 @@ TESTS = {
                 "reported_capabilities_follow_the_live_mounts",
                 "workers_client_requests", "workers_client_bootstrap", "workers_client_snapshot",
                 "workers_client_faults", "workers_client_bound_send"],
+    "serviceclient": ["accepted_descriptor_matches_only_its_process", "decodes_exact_responses", "poll_request_is_exact",
+                      "ticket_compares_revision_incarnation_and_binding", "index_rename_decides_pending_session_recovery"],
     "webcli": ["host_options_take_separate_or_attached_values", "bad_arguments_are_usage_errors",
                "probes_and_help_are_exact",
                "store_selectors_are_paired", "session_allocation_failures_release_everything",
@@ -416,7 +418,11 @@ def main():
          forbid=["odin/webhost", "odin/webcli", "odin/cmd", "vendor"])
     deps("webhost", "odin/webhost", require=["odin/localweb", "odin/webconfig"],
          forbid=["odin/webcli", "odin/cmd", "odin/flowapi", "odin/runhost"])
-    deps("webcli", "odin/webcli", require=["odin/webhost", "odin/localweb"], forbid=["odin/cmd", "odin/flowapi"])
+    deps("serviceclient", "odin/serviceclient", require=["odin/cliargs"],
+         forbid=["odin/localconfig", "odin/operator", "odin/webhost", "odin/webcli",
+                 "odin/runhost", "odin/flowapi", "odin/cmd", "vendor"])
+    deps("webcli", "odin/webcli", require=["odin/webhost", "odin/localweb", "odin/serviceclient"],
+         forbid=["odin/cmd", "odin/flowapi"])
     deps("cmd", "odin/cmd/noko", require=["odin/webcli", "odin/webhost", "odin/localweb", "odin/webconfig"])
     deps("bootstrap-replay", BOOTSTRAP_REPLAY, require=["odin/localweb"],
          forbid=["odin/webhost", "odin/webconfig", "vendor"])

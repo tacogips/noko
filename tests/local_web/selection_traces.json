@@ -1,0 +1,19 @@
+{
+  "held_no_change": {
+    "managedHttp": [200, 200],
+    "stdout": "A",
+    "exit": 0
+  },
+  "held_service_revoke": {
+    "managedHttp": [200, 401],
+    "stdout": "",
+    "exit": 1,
+    "reason": "service read denied"
+  },
+  "held_switch_and_service_revoke": {
+    "managedHttp": [200],
+    "stdout": "",
+    "exit": 1,
+    "reason": "stale service selection"
+  }
+}

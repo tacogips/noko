@@ -202,6 +202,13 @@ Operation :: enum u8 {
 	Service_Discover,
 	Service_Serve,
 	Service_Key_List,
+	Serve_Client_Enroll,
+	Serve_Client_Save,
+	Serve_Client_List,
+	Serve_Client_Show,
+	Serve_Client_Use,
+	Serve_Client_Remove,
+	Serve_Client_Status,
 }
 
 Group :: enum u8 {
@@ -253,7 +260,7 @@ Effect :: enum u8 {
 	Listens,
 	Reads_Profile,
 	Writes_Profile,
-	Network, // sends one request to an explicitly granted HTTP endpoint
+	Network, // sends bounded HTTP exchanges to explicitly granted endpoints
 }
 Effects :: bit_set[Effect;u8]
 
@@ -1353,6 +1360,62 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads all grants and records the observed time", grant = .Store_Write,
 		condition = "private initialized DIR",
 		offline = "noko service key list --help", limit = "4096 grants", result = .Json,
+	},
+	.Serve_Client_Enroll = {
+		op = .Serve_Client_Enroll, id = "noko.serve.client.enroll", group = .Managed, label = "enroll one managed loopback service binding",
+		syntax = "noko serve client enroll --profile-dir P --endpoint U --instance I --generation G --ref R --run-id N --pid PID --auth-origin A --auth-pid APID --user USER",
+		example = `noko serve client enroll --profile-dir "$P" --endpoint "$U" --instance "$I" --generation "$G" --ref "$R" --run-id "$N" --pid "$PID_RUNTIME" --auth-origin "$A" --auth-pid "$PID_AUTH" --user "$USER_NAME" < "$PAIR"`,
+		effect = {.Reads_Profile, .Writes_Profile, .Network}, effect_in = "collects one approved device pair, checks both pinned loopback processes and saves the binding",
+		grant = .Profile_Write, condition = "private P, explicit listener PIDs, fresh delivered session.status key R and approved device pair on stdin",
+		offline = "noko serve client enroll --help", limit = "32 bindings, 88-byte frame, 5 seconds per exchange, 64 KiB response", result = .Json,
+	},
+	.Serve_Client_Save = {
+		op = .Serve_Client_Save, id = "noko.serve.client.save", group = .Managed, label = "name an enrolled managed service",
+		syntax = "noko serve client save --profile-dir P NAME --endpoint U --instance I --generation G --ref R --run-id N",
+		example = `noko serve client save --profile-dir "$P" demo --endpoint "$U" --instance "$I" --generation "$G" --ref "$R" --run-id "$N"`,
+		effect = {.Reads_Profile, .Writes_Profile}, effect_in = "names an existing enrolled binding in P",
+		grant = .Profile_Write, condition = "private P, exact unnamed binding and a fresh name",
+		offline = "noko serve client save --help", limit = "32 bindings, 63-byte name", result = .Json,
+	},
+	.Serve_Client_List = {
+		op = .Serve_Client_List, id = "noko.serve.client.list", group = .Managed, label = "list saved managed services",
+		syntax = "noko serve client list --profile-dir P",
+		example = `noko serve client list --profile-dir "$P"`,
+		effect = {.Reads_Profile}, effect_in = "reads public saved binding metadata from P in name order",
+		grant = .None, condition = "private P",
+		offline = "noko serve client list --help", limit = "32 bindings", result = .Json,
+	},
+	.Serve_Client_Show = {
+		op = .Serve_Client_Show, id = "noko.serve.client.show", group = .Managed, label = "inspect one saved managed service",
+		syntax = "noko serve client show --profile-dir P NAME",
+		example = `noko serve client show --profile-dir "$P" demo`,
+		effect = {.Reads_Profile}, effect_in = "reads public metadata for one name from P",
+		grant = .None, condition = "private P and an existing name",
+		offline = "noko serve client show --help", limit = "one binding", result = .Json,
+	},
+	.Serve_Client_Use = {
+		op = .Serve_Client_Use, id = "noko.serve.client.use", group = .Managed, label = "select a saved managed service",
+		syntax = "noko serve client use --profile-dir P NAME",
+		example = `noko serve client use --profile-dir "$P" demo`,
+		effect = {.Reads_Profile, .Writes_Profile}, effect_in = "sets the selected name in P",
+		grant = .Profile_Write, condition = "private P and an existing name",
+		offline = "noko serve client use --help", limit = "one selected name", result = .Json,
+	},
+	.Serve_Client_Remove = {
+		op = .Serve_Client_Remove, id = "noko.serve.client.remove", group = .Managed, label = "remove a saved managed service binding",
+		syntax = "noko serve client remove --profile-dir P NAME",
+		example = `noko serve client remove --profile-dir "$P" demo`,
+		effect = {.Reads_Profile, .Writes_Profile}, effect_in = "invalidates one saved binding and retires its private session",
+		grant = .Profile_Write, condition = "private P and an existing name",
+		offline = "noko serve client remove --help", limit = "one binding", result = .Json,
+	},
+	.Serve_Client_Status = {
+		op = .Serve_Client_Status, id = "noko.serve.client.status", group = .Managed, label = "read one authorized managed session status",
+		syntax = "noko serve client status --profile-dir P (--endpoint U --instance I --generation G --ref R --run-id N | --remote NAME | --selected)",
+		example = `noko serve client status --profile-dir "$P" --selected`,
+		effect = {.Reads_Profile, .Network}, effect_in = "reads P and confirms fixed sessionStatus data and authorization on both pinned loopback processes",
+		grant = .Loopback, condition = "private P, current enrolled binding, unchanged credentials and valid human and session.status grants",
+		offline = "noko serve client status --help", limit = "four exchanges, 5 seconds per exchange, 64 KiB response", result = .Json,
 	},
 }
 
