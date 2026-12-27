@@ -2477,8 +2477,9 @@ class Transports(Adapter):
     def test_the_operations_entry_point_reaps_a_pending_host(self):
         module = load("operations_entry", "graphql_operations/check.py")
         h = module.h
-        cases = ("empty_objects", "other_identity", "failed_child", "disconnected_rerun", "object_refusals",
-                 "public_boundary", "replay_model")
+        cases = ("verified_prefix_regression", "prefix_history_oracle", "empty_objects", "other_identity",
+                 "failed_child", "disconnected_rerun", "object_refusals", "public_boundary", "replay_model",
+                 "prefix_product_controls")
         for interrupted, leaked in ((False, False), (True, False), (False, True)):
             self.mode("ok")
             self.launched = len(one_shot.HOSTS)
@@ -2497,22 +2498,46 @@ class Transports(Adapter):
             with self.subTest(interrupted=interrupted, leaked=leaked), \
                     mock.patch.object(h, "RUN", Path(tempfile.mkdtemp(dir=SCRATCH))), \
                     contextlib.redirect_stdout(out), contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(module, "main", pending))
+                calls = mock.Mock()
+                main = stack.enter_context(mock.patch.object(module, "main", side_effect=pending))
+                calls.attach_mock(main, "main")
                 for name in cases:
-                    stack.enter_context(mock.patch.object(module, name))
+                    stage = stack.enter_context(mock.patch.object(module, name))
+                    calls.attach_mock(stage, name)
+                binary = self.binary
+                sub = h.RUN / "binary0"
+                name = Path(binary).parent.name
                 if interrupted:
                     with self.assertRaisesRegex(RuntimeError, "synthetic operations failure"):
-                        module.run([self.binary])
+                        module.run([binary])
+                    self.assertEqual(h.FAILURES, [])
                 elif leaked:
                     with self.assertRaises(SystemExit) as ended:
-                        module.run([self.binary])
+                        module.run([binary])
                     self.assertEqual(ended.exception.code, 1)
                     self.assertEqual(h.FAILURES, ["a token appeared on a host stream"])
                 else:
-                    module.run([self.binary])
+                    module.run([binary])
                     self.assertIn("graphql operations acceptance ok", out.getvalue())
                     self.assertEqual(h.FAILURES, [])
                 self.assert_collected(1)
+                actual_calls = list(calls.mock_calls)
+                if interrupted:
+                    self.assertEqual(actual_calls, [mock.call.main(binary, sub)])
+                else:
+                    self.assertEqual(actual_calls, [
+                        mock.call.main(binary, sub),
+                        mock.call.verified_prefix_regression(binary, sub, name),
+                        mock.call.prefix_history_oracle(binary, sub, name),
+                        mock.call.empty_objects(binary, sub, name),
+                        mock.call.other_identity(binary, sub, name),
+                        mock.call.failed_child(binary, sub, name),
+                        mock.call.disconnected_rerun(binary, sub, name),
+                        mock.call.object_refusals(binary, sub, name),
+                        mock.call.public_boundary(),
+                        mock.call.replay_model(),
+                        mock.call.prefix_product_controls(binary),
+                    ])
 
     def test_the_launch_contenders_are_both_owned(self):
         module = load("launch_contenders", "graphql_launch/check.py")
