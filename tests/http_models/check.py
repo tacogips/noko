@@ -165,8 +165,11 @@ def patch_loopback(tree):
     shutil.copyfile(LOOPBACK / "templates" / "harness_anchor.odin", pkg / "harness_anchor.odin")
 
 
-def build_noko(tree, out):
-    argv = ["odin", "build", "odin/cmd/noko", "-vet", NOKO_VET, *check_modes.plain(), f"-out:{out}"]
+def build_noko(tree, out, *, staged=False):
+    # The threaded compiler can crash intermittently while parsing the staged CLI.
+    thread_flags = ["-thread-count:1"] if staged else []
+    argv = ["odin", "build", "odin/cmd/noko", *thread_flags, "-vet", NOKO_VET,
+            *check_modes.plain(), f"-out:{out}"]
     must(argv, cwd=tree, timeout=BUILD_TIMEOUT, log=str(out) + ".build.log")
     return out
 
@@ -177,7 +180,7 @@ def staged_noko(work, mutate=None):
     patch_loopback(tree)
     if mutate:
         mutate(tree)
-    binary = build_noko(tree, work / "noko-loopback")
+    binary = build_noko(tree, work / "noko-loopback", staged=True)
     if MARKER not in binary.read_bytes():
         raise SystemExit("the staged binary lacks the loopback marker, so it could reach the network")
     return binary
