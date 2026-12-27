@@ -467,3 +467,17 @@ nothing_follows_the_end_frame :: proc(t: ^testing.T) {
 		testing.expectf(t, w.releases == 1, "%s: %d releases", row.what, w.releases)
 	}
 }
+
+@(test)
+pinned_refusal_is_a_definite_nonlaunch_only_after_reap :: proc(t: ^testing.T) {
+	for reap in ([?]bool{true,false}) {
+		w := Wire{now = 1, hello_at = 1, writable_at = 2, end_at = 48, chunk = 256, reaps = reap}
+		encode_end(&w.payload,PIN_REFUSED)
+		capture: Capture
+		request := Request{argv = {"/bin/true"},cwd = "/w",pin = {"/w",{1,2},{1,2}}}
+		_, status := run_with(wire_port(&w),"/bin/noko",request,
+			{timeout_ms = 100,grace_ms = 5,hello_ms = 10},nil,nil,&capture,context.allocator)
+		testing.expect_value(t,status,Run_Status.Not_Launched if reap else Run_Status.Lost)
+		testing.expect(t,w.n > 0 && w.sent[0] == 'C' && w.launches == 1 && w.releases == 1)
+	}
+}

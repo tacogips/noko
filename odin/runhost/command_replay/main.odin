@@ -26,9 +26,10 @@ State_View :: struct {
 	repeatable: bool,
 	rev, phase, attempt, high, cause, owner, right, guard, alive, reply, result, evidence, was, stopped, accepted: u64,
 	starts: [ATTEMPTS]u64,
+	observation: Observation,
 }
 
-Action :: struct {op: string, ok, cancel, repeatable: bool}
+Action :: struct {op: string, ok, cancel, repeatable: bool, change: Change_Input}
 
 Expected :: struct {cur: State_View, status: string}
 
@@ -61,18 +62,19 @@ number :: proc(r: q.Record, field: string) -> (u64, q.Decode_Error) {
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Decode_Error) {
 	q.require_exact_fields(row, {"cur", "inp", "status"}) or_return
 	r := q.expect_record(q.field_value(row, "inp")) or_return
-	q.require_exact_fields(r, {"op", "ok", "cancel", "repeatable"}) or_return
+	q.require_exact_fields(r, {"op", "ok", "cancel", "repeatable", "change"}) or_return
 	v.op = q.expect_string(q.field_value(r, "op")) or_return
 	v.ok = q.expect_bool(q.field_value(r, "ok")) or_return
 	v.cancel = q.expect_bool(q.field_value(r, "cancel")) or_return
 	v.repeatable = q.expect_bool(q.field_value(r, "repeatable")) or_return
+	v.change = decode_change(q.field_value(r,"change")) or_return
 	return v, nil
 }
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
 	r := q.expect_record(q.field_value(row, "cur")) or_return
 	q.require_exact_fields(r, {"repeatable", "rev", "phase", "attempt", "high", "cause", "owner", "right", "guard",
-	                           "alive", "starts", "reply", "result", "evidence", "was", "stopped", "accepted"}) or_return
+	                           "alive", "starts", "reply", "result", "evidence", "was", "stopped", "accepted", "observation"}) or_return
 	e.cur.repeatable = q.expect_bool(q.field_value(r, "repeatable")) or_return
 	e.cur.rev = number(r, "rev") or_return
 	e.cur.phase = number(r, "phase") or_return
@@ -92,6 +94,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	starts := q.expect_list(q.field_value(r, "starts")) or_return
 	if len(starts) != ATTEMPTS {return {}, bad("expected eight attempts")}
 	for x, i in starts {e.cur.starts[i] = q.expect_int(x, u64) or_return}
+	e.cur.observation = decode_observation(q.field_value(r,"observation")) or_return
 	e.status = q.expect_string(q.field_value(row, "status")) or_return
 	return e, nil
 }
@@ -204,6 +207,9 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 	was := s.cur.phase
 	o := &s.cur
 	switch a.op {
+	case "observe_change":
+		if !change_trial(a,&o.observation) {return false}
+		s.status = "Observation"
 	case "reserve":
 		propose(s, {event = {op = .Reserve}}, sample(10))
 	case "dispatch":
@@ -326,7 +332,7 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "was", w.was, g.was) && ok
 	ok = q.check_field(diffs, "stopped", w.stopped, g.stopped) && ok
 	ok = q.check_field(diffs, "accepted", w.accepted, g.accepted) && ok
-	return ok
+	return compare_observation(w.observation,g.observation,diffs) && ok
 }
 
 action_name :: proc(a: Action) -> string {return a.op}

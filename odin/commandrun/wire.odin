@@ -1,6 +1,7 @@
 package commandrun
 
 import "core:mem"
+import "core:unicode/utf8"
 
 // The guard protocol. Every frame is a tag byte, a u32 little-endian length and
 // a payload.
@@ -8,7 +9,7 @@ import "core:mem"
 //   guard to noko: 'H' HELLO once; 'O' 1 to 4096 stdout bytes; 'X' kind u8,
 //                  stage u8, code i32, once, last. A probe guard may also send
 //                  Timed_Out, None, 0 when it declines to start the program.
-//   noko to guard: 'R' request or 'P' probe request, once; 'T' with length 0,
+//   noko to guard: 'R' request, 'P' probe or 'C' directory-pinned request, once; 'T' with length 0,
 //                  stop politely.
 
 MAX_REQUEST :: 1 << 20
@@ -23,6 +24,10 @@ END_SIZE    :: 6
 HELLO       :: "NOKOGRD1"
 // The bytes a probe request puts before the ordinary payload.
 PROBE_HEAD  :: 8
+// A pinned request refused before fork uses Chdir with zero in the errno
+// field. A system chdir failure carries its actual nonzero errno.
+@(private)
+PIN_REFUSED :: End{kind = .Spawn_Failed,stage = .Chdir}
 
 // Request payload: u32 argc, argc strings, cwd, u32 envc, envc (name, value),
 // stdin. Every string is a u32 length and its bytes.
@@ -160,6 +165,74 @@ decode_probe :: proc(src: []u8, a: mem.Allocator) -> (r: Request, deadline: u64,
 	if deadline == 0 {return {}, 0, false}
 	r, ok = decode_request(src[PROBE_HEAD:], a)
 	return
+}
+
+// The tracked payload starts with the root spelling and the two descriptor
+// identities, then uses the original request encoding.
+@(private)
+PIN_IDENTITIES_BYTES :: 32
+
+@(private)
+pin_prefix_size :: proc(r: Request) -> (int, bool) {
+	p := r.pin
+	if !text_fits(p.root, 2, MAX_PATH) || !pinned_path_spelling(p.root,MAX_PATH/2+1) ||
+		p.root_identity.inode == 0 || p.cwd_identity.inode == 0 ||
+		p.root_identity.device != p.cwd_identity.device {
+		return 0, false
+	}
+	if r.cwd != p.root && (len(r.cwd) <= len(p.root)+1 || r.cwd[:len(p.root)] != p.root ||
+		r.cwd[len(p.root)] != '/' || !pinned_path_spelling(r.cwd[len(p.root):],16)) {return 0, false}
+	return 4 + len(p.root) + PIN_IDENTITIES_BYTES, true
+}
+
+@(private)
+pinned_path_spelling :: proc(path: string, limit: int) -> bool {
+	if len(path) < 2 || path[0] != '/' || !utf8.valid_string(path) {return false}
+	start, count := 1,0
+	for i in 1 ..= len(path) {
+		if i < len(path) && path[i] != '/' {
+			if path[i] == 0 || path[i] == '\\' {return false}
+			continue
+		}
+		part := path[start:i]
+		count += 1
+		if part == "" || part == "." || part == ".." || count > limit {return false}
+		start = i+1
+	}
+	return true
+}
+
+@(private)
+write_pin :: proc(dst: []u8, p: Directory_Pin) {
+	at := 0
+	store_field(dst,&at,p.root)
+	for v in ([?]u64{p.root_identity.device,p.root_identity.inode,p.cwd_identity.device,p.cwd_identity.inode}) {
+		store_u32(dst[at:],u32(v))
+		store_u32(dst[at+4:],u32(v >> 32))
+		at += 8
+	}
+}
+
+@(private)
+decode_pinned :: proc(src: []u8, a: mem.Allocator) -> (Request, bool) {
+	if len(src) > MAX_REQUEST {return {}, false}
+	at := 0
+	root, ok := take_field(src,&at,MAX_PATH)
+	if !ok || len(src)-at <= PIN_IDENTITIES_BYTES {return {}, false}
+	words: [4]u64
+	for &v in words {
+		v = u64(load_u32(src[at:])) | u64(load_u32(src[at+4:])) << 32
+		at += 8
+	}
+	r, decoded := decode_request(src[at:],a)
+	if !decoded {return {}, false}
+	r.pin = {root, {words[0],words[1]}, {words[2],words[3]}}
+	if _, valid := pin_prefix_size(r); !valid {
+		delete(r.argv,a)
+		delete(r.env,a)
+		return {}, false
+	}
+	return r,true
 }
 
 Frame :: struct {tag: u8, data: []u8}

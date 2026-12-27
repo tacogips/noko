@@ -4,6 +4,7 @@ package runhost
 // `--authorize-launch` (docs/migration/noko-command-steps.md section 6.5). Pure.
 
 import fr "../flowrun"
+import fpl "../flowplan"
 
 // Removes the pair `--commands DIR`. If no --claude remains, exactly one
 // --authorize-launch must remain and is removed too. ok is false for a
@@ -48,4 +49,12 @@ command_access_check :: proc(plan: ^fr.Plan) -> fr.Access_Refusal {
 		}
 	}
 	return {}
+}
+
+@(private)
+command_change_grant :: proc(plan: ^fpl.Plan, index: fpl.Node_Index, req: Request) -> (fpl.Change_Binding, bool) {
+	if !req.commands || !root_spelling_ok(req.command_dir) || req.command_dir == "/" {return {},false}
+	node, ok := fpl.node(plan,index)
+	if !ok || node.access.level != .Danger_Full_Access {return {},false}
+	return fpl.command_change_binding(plan,index)
 }

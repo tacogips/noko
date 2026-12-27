@@ -33,6 +33,10 @@ Command_Record :: struct {
 	timeout_ms: u32,
 	output: Command_Output,
 	accept_any, repeatable: bool,
+	tracking: bool,
+	paths_from: Span,
+	root_identity: Workspace_Identity,
+	observation_inline_limit: u32,
 }
 
 // Nonempty, "." and ".." free components, no NUL. The caller checks the root.
@@ -144,7 +148,7 @@ schema_boolean :: proc(s: ^Schema, i: u32) -> bool {
 @(private)
 schema_command :: proc(s: ^Schema, i: u32) -> bool {
 	f: Fields
-	if !fields(s,i,{"argv","output","cwd","env","timeoutMs","accept","repeatable"},2,&f) {return false}
+	if !fields(s,i,{"argv","output","cwd","env","timeoutMs","accept","repeatable","changeTracking"},2,&f) {return false}
 	argv, output, cwd, env := f.values[0], f.values[1], f.values[2], f.values[3]
 	timeout, accept, repeatable := f.values[4], f.values[5], f.values[6]
 	if !schema_command_argv(s,argv) || !choice(s,output,{"stdout","status","report"}) {return false}
@@ -159,7 +163,8 @@ schema_command :: proc(s: ^Schema, i: u32) -> bool {
 		if !choice(s,accept,{"success","any"}) {return false}
 		if decoded(s,accept) == "any" && decoded(s,output) == "stdout" {return reject(s,accept,.Invalid_Value)}
 	}
-	return repeatable == 0 || schema_boolean(s,repeatable)
+	if repeatable != 0 && !schema_boolean(s,repeatable) {return false}
+	return f.values[7] == 0 || schema_change_tracking(s,f.values[7])
 }
 
 // Copies the final record of one command node into the flat plan-owned tables.
@@ -187,6 +192,9 @@ lower_command :: proc(p: ^Preparation, b: ^Backing, node: int, obj: u32) -> Diag
 		b.args[b.n_args] = resolved_text(p,j)
 		b.n_args += 1
 		record.n_args += 1
+	}
+	if tracking := lookup_member(s,command,"changeTracking"); tracking != 0 {
+		lower_change_tracking(s,record,tracking)
 	}
 	env := lookup_member(s,command,"env")
 	record.first_env = b.n_env

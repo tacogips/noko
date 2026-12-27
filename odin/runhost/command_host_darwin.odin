@@ -35,11 +35,14 @@ Command_Slot :: struct {
 	form:     cr.Form,
 	accept:   bool,
 	capture:  cr.Capture,
+	change:   ^Change_Slot,
+	tracked:  bool,
 }
 
 @(private)
 Command_Session :: struct {
 	secrets: [dynamic]Secret,
+	table:   ^Change_Table,
 	slots:   [fr.MAX_CONCURRENCY]^Command_Slot,
 }
 
@@ -54,8 +57,17 @@ command_release :: proc(s: ^Session) {
 	}
 	delete(s.command.secrets)
 	s.command.secrets = nil
+	if s.command.table != nil {
+		mem.zero_explicit(s.command.table,size_of(Change_Table))
+		free(s.command.table,s.a)
+		s.command.table = nil
+	}
 	for slot in s.command.slots {
 		if slot != nil {
+			if slot.change != nil {
+				mem.zero_explicit(slot.change,size_of(Change_Slot))
+				free(slot.change,s.a)
+			}
 			mem.zero_explicit(slot, size_of(Command_Slot))
 			free(slot, s.a)
 		}
@@ -140,6 +152,12 @@ command_secrets :: proc(s: ^Session, out: ^Report) -> bool {
 		index := fpl.Node_Index(i)
 		view, is_command := fpl.command(handle, index)
 		if !is_command {continue}
+		if _, tracked := fpl.command_change_tracking(handle,index); tracked {
+			if _, allowed := command_change_grant(handle,index,s.req); !allowed {
+				report_error(out,"command_change_binding")
+				return false
+			}
+		}
 		for k in 0 ..< view.env {
 			entry, known := fpl.command_env(handle, index, k)
 			if !known {
@@ -211,6 +229,19 @@ command_prepare :: proc(s: ^Session, slot_idx: int, step: u32) -> bool {
 	case .Report: slot.form = .Report
 	}
 	slot.accept = view.accept_any
+	tracking, tracked := fpl.command_change_tracking(handle,sv.node)
+	slot.tracked = tracked
+	if tracked {
+		if slot.change == nil {
+			change, err := new(Change_Slot,s.a)
+			if err != nil {return false}
+			slot.change = change
+		}
+		mem.zero_explicit(slot.change,size_of(Change_Slot))
+		if binding, allowed := command_change_grant(handle,sv.node,s.req); allowed && u32(binding.worker) == step {
+			slot.change.ready = change_prepare(s,binding,tracking,view.cwd,slot.change)
+		}
+	}
 	return true
 }
 
@@ -218,6 +249,10 @@ command_prepare :: proc(s: ^Session, slot_idx: int, step: u32) -> bool {
 @(private)
 command_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	slot := (^Command_Slot)(ctx)
+	if slot.tracked {
+		change_work(slot,job)
+		return
+	}
 	request := slot.request
 	request.stdin = transmute([]u8)job.eff.input
 	end, status := cr.run(string(slot.guard[:slot.guard_n]), request, slot.limits, fr.job_cancelled, job, &slot.capture, slot.a)

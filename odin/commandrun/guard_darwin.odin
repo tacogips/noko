@@ -6,6 +6,7 @@ package commandrun
 
 import "core:c"
 import "core:mem"
+import "core:sys/posix"
 
 foreign import libc "system:c"
 
@@ -98,6 +99,8 @@ foreign libc {
 	g_fcntl :: proc(fd: c.int, cmd: c.int, #c_vararg args: ..any) -> c.int ---
 	@(private, link_name = "chdir")
 	g_chdir :: proc(path: cstring) -> c.int ---
+	@(private, link_name = "fchdir")
+	g_fchdir :: proc(fd: c.int) -> c.int ---
 	@(private, link_name = "read")
 	g_read :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
 	@(private, link_name = "write")
@@ -193,7 +196,7 @@ Status_Note :: struct #packed {
 
 // Between fork and execve: async-signal-safe calls only, no allocation.
 @(private)
-exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, argv, envp: [^]cstring) -> ! {
+exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, cwd_fd: c.int, argv, envp: [^]cstring) -> ! {
 	for sig in ([?]c.int{SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGTERM}) {
 		g_signal(sig, transmute(Handler)SIG_DFL)
 	}
@@ -201,7 +204,8 @@ exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, argv, envp: [^]c
 	g_sigprocmask(SIG_SETMASK, &none, nil)
 	note := Status_Note{stage = u8(Spawn_Stage.Exec)}
 	if g_dup2(fds.stdin, 0) >= 0 && g_dup2(fds.stdout, 1) >= 0 && g_dup2(fds.null, 2) >= 0 {
-		if g_chdir(cwd) != 0 {
+		changed := g_fchdir(cwd_fd) if cwd_fd >= 0 else g_chdir(cwd)
+		if changed != 0 {
 			note.stage = u8(Spawn_Stage.Chdir)
 		} else {
 			g_execve(argv[0], argv, envp)
@@ -304,7 +308,7 @@ act :: proc(g: ^Guard, event: Guard_Event) -> bool {
 // Every descriptor is prepared before the fork, so a failure starts nothing and
 // leaves nothing open. The child ends stay blocking.
 @(private)
-spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool) -> bool {
+spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool, pin := Directory_Pin{}, absolute_cwd := "") -> bool {
 	Fds :: struct {
 		stdin, stdout, status: [2]c.int,
 		null:                  c.int,
@@ -341,10 +345,20 @@ spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool) 
 			return false
 		}
 	}
+	cwd_fd: c.int = -1
+	if pin.root != "" {
+		cwd_fd = c.int(open_pinned_cwd(pin,absolute_cwd))
+		if cwd_fd < 0 {
+			release_fds(&fds)
+			g.end = PIN_REFUSED
+			return false
+		}
+	}
+	defer close_fd(&cwd_fd)
 	pid := g.calls.fork(g.calls.ctx) if g.calls != nil else g_fork()
 	if pid < 0 {return fail(g, &fds, .Fork)}
 	if pid == 0 {
-		exec_child({stdin = fds.stdin[0], stdout = fds.stdout[1], status = fds.status[1], null = fds.null}, cwd, argv, envp)
+		exec_child({stdin = fds.stdin[0], stdout = fds.stdout[1], status = fds.status[1], null = fds.null}, cwd, cwd_fd, argv, envp)
 	}
 	g.pid = pid
 	g.child_in, g.child_out, g.status_rd = fds.stdin[1], fds.stdout[0], fds.status[0]
@@ -526,7 +540,7 @@ read_request :: proc(a: mem.Allocator) -> (r: Request, deadline: u64, event: Gua
 	if head[0] == 'T' && size == 0 {return {}, 0, .Stop}
 	probe := head[0] == 'P'
 	extra := PROBE_HEAD if probe else 0
-	if head[0] != 'R' && !probe || size <= extra || size > MAX_REQUEST + extra {return {}, 0, .Request_Bad}
+	if head[0] != 'R' && head[0] != 'C' && !probe || size <= extra || size > MAX_REQUEST + extra {return {}, 0, .Request_Bad}
 	body, err := make([]u8, size, a)
 	if err != nil {return {}, 0, .Request_Bad}
 	if !read_exact(0, body) {return {}, 0, .Owner_Gone}
@@ -534,6 +548,8 @@ read_request :: proc(a: mem.Allocator) -> (r: Request, deadline: u64, event: Gua
 	ok: bool
 	if probe {
 		request, deadline, ok = decode_probe(body, a)
+	} else if head[0] == 'C' {
+		request, ok = decode_pinned(body,a)
 	} else {
 		request, ok = decode_request(body, a)
 	}
@@ -573,10 +589,79 @@ guard_main :: proc() -> int {
 	}
 	cwd, ok := cstring_of(request.cwd, a)
 	if !ok {return 1}
-	if !spawn(&g, cwd, raw_data(argv), raw_data(envp), len(request.stdin) > 0) {
+	if !spawn(&g, cwd, raw_data(argv), raw_data(envp), len(request.stdin) > 0, request.pin, request.cwd) {
 		_ = act(&g, .Spawn_Failed)
 		return 0
 	}
 	supervise(&g, request.stdin)
 	return 0
+}
+
+@(private)
+pinned_identity :: proc(info: posix.stat_t) -> Directory_Identity {
+	return {u64(u32(info.st_dev)),u64(info.st_ino)}
+}
+
+@(private)
+guard_exact_path :: proc(fd: posix.FD, path: string) -> bool {
+	buf: [MAX_ARG+1]u8
+	if posix.fcntl(fd,transmute(posix.FCNTL_Cmd)i32(50),&buf[0]) < 0 {return false}
+	return string(cstring(&buf[0])) == path
+}
+
+@(private)
+guard_pinned_paths :: proc(root_fd, cwd_fd: posix.FD, root, cwd: string) -> bool {
+	return cwd_fd > 2 && guard_exact_path(cwd_fd,cwd) &&
+		(root_fd == cwd_fd || guard_exact_path(root_fd,root))
+}
+
+// Independent of the coordinator's snapshot descriptors. The child inherits
+// only the checked cwd until exec closes it.
+@(private)
+open_pinned_cwd :: proc(pin: Directory_Pin, cwd: string) -> posix.FD {
+	cur := posix.open("/",{.DIRECTORY,.NOFOLLOW,.CLOEXEC,.NONBLOCK})
+	if cur < 0 {return -1}
+	keep := false
+	root_fd: posix.FD = -1
+	defer {
+		if root_fd >= 0 && root_fd != cur {_ = posix.close(root_fd)}
+		if !keep {_ = posix.close(cur)}
+	}
+	start := 1
+	for start < len(cwd) {
+		end := start
+		for end < len(cwd) && cwd[end] != '/' {end += 1}
+		part := cwd[start:end]
+		if len(part) == 0 || len(part) > MAX_PATH || part == "." || part == ".." {return -1}
+		name: [MAX_PATH+1]u8
+		copy(name[:],part)
+		next := posix.openat(cur,cstring(&name[0]),{.DIRECTORY,.NOFOLLOW,.CLOEXEC,.NONBLOCK})
+		if next < 0 {return -1}
+		info,named: posix.stat_t
+		valid := posix.fstat(next,&info) == .OK &&
+			posix.fstatat(cur,cstring(&name[0]),&named,{.SYMLINK_NOFOLLOW}) == .OK &&
+			pinned_identity(info) == pinned_identity(named) &&
+			guard_exact_path(next,cwd[:end])
+		closed := cur == root_fd || posix.close(cur) == .OK
+		cur = next
+		if !valid || !closed {return -1}
+		id := pinned_identity(info)
+		if end == len(pin.root) {
+			if id != pin.root_identity || u32(transmute(posix._mode_t)info.st_mode) != 0o040700 ||
+				info.st_uid != posix.geteuid() {return -1}
+			root_fd = cur
+		}
+		if root_fd >= 0 && id.device != pin.root_identity.device {return -1}
+		if end == len(cwd) && id != pin.cwd_identity {return -1}
+		if end+1 == len(cwd) {return -1}
+		start = end+1
+	}
+	if root_fd < 0 || !guard_pinned_paths(root_fd,cur,pin.root,cwd) {return -1}
+	if root_fd != cur {
+		closed := posix.close(root_fd) == .OK
+		root_fd = -1
+		if !closed {return -1}
+	}
+	keep = true
+	return cur
 }

@@ -247,3 +247,82 @@ the_sink_sees_every_byte :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.n, CAPTURE_BYTES)
 	testing.expect_value(t, c.total, u64(9000))
 }
+
+@(test)
+change_merge_digest_and_metadata :: proc(t: ^testing.T) {
+	before := [?]Observed_File{{"b",{size=1}},{"c",{size=1}},{"equal",{size=9}}}
+	after := [?]Observed_File{{"a",{size=2}},{"b",{size=2}},{"equal",{size=9}}}
+	changes: Changes
+	if !testing.expect(t,merge_observations(before[:],after[:],&changes)) {return}
+	testing.expect_value(t,changes.total,3)
+	testing.expect_value(t,changes.counts[.Added],u32(1))
+	testing.expect_value(t,changes.counts[.Modified],u32(1))
+	testing.expect_value(t,changes.counts[.Removed],u32(1))
+	testing.expect_value(t,changes.records[0].path,"a")
+	testing.expect_value(t,changes.records[1].path,"b")
+	testing.expect_value(t,changes.records[2].path,"c")
+	buf: [64]u8
+	w := Writer{dst = buf[:],ok = true}
+	put_digest(&w,changes.digest)
+	testing.expect_value(t,string(buf[:]),"751b85b59b8f169429091761322ae4fa6a7418b6b862ef6e35c7bbd81a87d6b6")
+	for end in ([?]End{{kind = .Exited},{kind = .Exited,code = 7},{kind = .Signalled,code = 9},
+		{kind = .Timed_Out,timeout_ms = 21},{kind = .Spawn_Failed,stage = .Exec,code = 2}}) {
+		capture: Capture
+		capture_of(&capture,`{"status":"spawn_failed","stage":"exec","errno":9}`)
+		for accept in ([?]bool{false,true}) {
+			for form in Form {
+				old,dst: [RESULT_BYTES]u8
+				_,want_failed,normal := render_result(old[:],form,accept,end,&capture)
+				testing.expect(t,normal)
+				n,failed,ok := render_change_result(dst[:],form,accept,end,&capture,{},.Complete,&changes,0,{})
+				testing.expect(t,ok && failed == want_failed)
+				meta, known := report_metadata(dst[:n])
+				m, _ := render_report(old[:],end,&capture)
+				original, _ := report_metadata(old[:m])
+				testing.expect(t,known && meta == original)
+				testing.expect(t,strings.contains(string(dst[:n]),`\"omitted\":3`))
+			}
+		}
+	}
+}
+
+@(test)
+change_result_withholds_secret_suffix_and_refuses_mandatory_overflow :: proc(t: ^testing.T) {
+	after := [?]Observed_File{{"a",{}},{"private-token",{}},{"z",{}}}
+	changes: Changes
+	if !testing.expect(t,merge_observations({},after[:],&changes)) {return}
+	capture: Capture
+	capture_of(&capture,"something")
+	dst: [RESULT_BYTES]u8
+	n, _, ok := render_change_result(dst[:],.Status,false,{},&capture,{},.Complete,&changes,10000,{"private-token"})
+	testing.expect(t,ok && strings.contains(string(dst[:n]),`\"omitted\":2`) &&
+		!strings.contains(string(dst[:n]),"private-token") && !strings.contains(string(dst[:n]),`\"path\":\"z\"`))
+	n, _, ok = render_change_result(dst[:],.Status,false,{},&capture,{},.IO,nil,10000,{})
+	testing.expect(t,ok && strings.contains(string(dst[:n]),`\"capture\":\"incomplete\"`) &&
+		!strings.contains(string(dst[:n]),`\"digest\"`))
+	for i in 0 ..< RESULT_BYTES {capture.data[i] = 'x'}
+	capture.n,capture.total = RESULT_BYTES,RESULT_BYTES
+	n, _, ok = render_change_result(dst[:],.Stdout,false,{},&capture,{},.Complete,&changes,0,{})
+	testing.expect(t,n == 0 && !ok)
+}
+
+@(test)
+tracked_wire_keeps_the_ordinary_tail :: proc(t: ^testing.T) {
+	r := Request{argv = {"/bin/true"},cwd = "/root/sub",pin = {"/root",{1,2},{1,3}}}
+	prefix,ok := pin_prefix_size(r)
+	if !testing.expect(t,ok) {return}
+	bytes: [512]u8
+	write_pin(bytes[:prefix],r.pin)
+	n,wrote := encode_request(bytes[prefix:],r)
+	if !testing.expect(t,wrote) {return}
+	got,decoded := decode_pinned(bytes[:prefix+n],context.allocator)
+	if !testing.expect(t,decoded) {return}
+	defer delete(got.argv)
+	defer delete(got.env)
+	testing.expect(t,got.pin == r.pin && got.cwd == r.cwd && got.argv[0] == r.argv[0])
+	_, trailing := decode_pinned(bytes[:prefix+n+1],context.allocator)
+	testing.expect(t,!trailing)
+	bytes[4] = 'x'
+	_, bad := decode_pinned(bytes[:prefix+n],context.allocator)
+	testing.expect(t,!bad)
+}

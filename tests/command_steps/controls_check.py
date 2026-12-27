@@ -481,7 +481,7 @@ def command_verdicts(scratch):
         expect(not (work / "logs" / "m1-edited.log").exists(), "baseline with %s: the edit still ran" % what)
 
     names = [c[0] for c in command.CONTROLS]
-    expect([n.split()[0] for n in names] == ["M%d" % i for i in range(1, 13)], "M1 to M12 once each: %r" % names)
+    expect([n.split()[0] for n in names] == ["M%d" % i for i in range(1, 15)], "M1 to M14 once each: %r" % names)
     survivors = [(n, "f", "old", "new", judged("unit", (0, "")), "r") for n in names]
     with contextlib.redirect_stdout(io.StringIO()):
         got = command.run_controls(scratch / "all", survivors, stage)
@@ -758,7 +758,7 @@ def suite_adapters(scratch):
                 selected = case if case is not None else "^%s$" % run
                 expect(len(answer[1]) == 1 and selected in answer[1][0],
                        "%s %s: the check ran %r" % (suite, name, answer[1]))
-    expect(total == 115, "115 controls across the ten suites, not %d" % total)
+    expect(total == 118, "118 controls across the ten suites, not %d" % total)
 
 
 def case_transcripts(suite, case, reason):
@@ -2597,14 +2597,16 @@ def ordered(harness, what, run, total):
     return got
 
 
-def pooled_cases(scratch, name, relative, count, first, second, third):
+def pooled_cases(scratch, name, relative, count, first, second, third, extra=()):
     """process() of one check, with every case replaced. `first`, `second` and
     `third` are its first three cases."""
     module = load(name, relative)
     meter, later = Meter(), threading.Event()
 
     def replace(failing):
-        for attribute in [a for a in vars(module) if a.startswith("case_")]:
+        cases = [a for a in vars(module) if a.startswith("case_")]
+        for attribute in [*cases, *extra]:
+            expect(callable(getattr(module, attribute, None)), relative + ": missing " + attribute)
             def fake(binary, where, *args, attribute=attribute):
                 if not failing:
                     meter.run((attribute, args))
@@ -2744,11 +2746,12 @@ def pooled_sites(scratch):
     pooled_pure(scratch / "pure")
     for name, part, count, first, second, third in (
             ("data_jobs", "data_steps", 13, "case_values", "case_branch", "case_gather"),
-            ("dynamic_jobs", "dynamic_fanout", 32, "case_values", "case_forms", "case_empty"),
+            ("dynamic_jobs", "dynamic_fanout", 36, "case_values", "case_forms", "case_empty"),
             ("call_jobs", "workflow_calls", 25, "case_values", "case_object", "case_wave"),
             ("container_jobs", "container_steps", 30, "case_values", "case_arguments", "case_fanout"),
             ("plugin_jobs", "plugin_steps", 17, "case_value", "case_limits", "case_failures")):
-        pooled_cases(scratch, name, "tests/%s/check.py" % part, count, first, second, third)
+        extra = ("dependency_wave_reopen",) if part == "dynamic_fanout" else ()
+        pooled_cases(scratch, name, "tests/%s/check.py" % part, count, first, second, third, extra)
         pooled_controls(scratch / part, part)
     pooled_combinations(scratch / "combinations")
 

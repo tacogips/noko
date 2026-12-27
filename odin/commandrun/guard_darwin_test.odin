@@ -3,6 +3,7 @@
 package commandrun
 
 import "core:c"
+import "core:sys/posix"
 import "core:testing"
 
 @(private = "file")
@@ -194,4 +195,93 @@ output_loss_is_never_an_end :: proc(t: ^testing.T) {
 		testing.expectf(t, string(script.got[:script.n]) == row.got, "%s: before the exit %q", row.name, script.got[:script.n])
 		close_fd(&g.child_out)
 	}
+}
+
+@(test)
+tracked_guard_rejects_a_symlink_back_inside_before_fork :: proc(t: ^testing.T) {
+	root_buf: [posix.PATH_MAX+1]u8
+	base := posix.realpath(".raven",&root_buf[0])
+	if !testing.expect(t,base != nil) {return}
+	at := len(string(base))
+	leaf :: "/tracked-guard-XXXXXX"
+	if !testing.expect(t,at+len(leaf) < len(root_buf)) {return}
+	copy(root_buf[at:],leaf)
+	root := posix.mkdtemp(&root_buf[0])
+	if !testing.expect(t,root != nil) {return}
+	defer _ = posix.rmdir(root)
+	fd := posix.open(root,{.DIRECTORY,.NOFOLLOW,.CLOEXEC})
+	if !testing.expect(t,fd >= 0) {return}
+	defer _ = posix.close(fd)
+	if !testing.expect(t,posix.mkdirat(fd,"launch",transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	defer _ = posix.unlinkat(fd,"launch",{.REMOVEDIR})
+	root_info,cwd_info: posix.stat_t
+	if !testing.expect(t,posix.fstat(fd,&root_info) == .OK &&
+		posix.fstatat(fd,"launch",&cwd_info,{.SYMLINK_NOFOLLOW}) == .OK) {return}
+	pin := Directory_Pin{string(root),pinned_identity(root_info),pinned_identity(cwd_info)}
+	cwd_buf: [posix.PATH_MAX+1]u8
+	n := copy(cwd_buf[:],string(root))
+	n += copy(cwd_buf[n:],"/launch")
+	cwd := string(cwd_buf[:n])
+	good := open_pinned_cwd(pin,cwd)
+	if testing.expect(t,good >= 0) {_ = posix.close(good)}
+	if !testing.expect(t,posix.renameat(fd,"launch",fd,"inside") == .OK) {return}
+	defer _ = posix.unlinkat(fd,"inside",{.REMOVEDIR})
+	if !testing.expect(t,posix.symlinkat("inside",fd,"launch") == .OK) {return}
+	defer _ = posix.unlinkat(fd,"launch",{})
+	faults: Faults
+	calls := Guard_Calls{ctx = &faults,fcntl = fault_fcntl,fork = fault_fork}
+	g := Guard{child_in = -1,child_out = -1,status_rd = -1,calls = &calls}
+	argv := [2]cstring{"/bin/true",nil}
+	envp := [1]cstring{nil}
+	descriptors := open_descriptors()
+	testing.expect(t,!spawn(&g,cstring(&cwd_buf[0]),raw_data(argv[:]),raw_data(envp[:]),false,pin,cwd))
+	testing.expect_value(t,g.end.stage,Spawn_Stage.Chdir)
+	testing.expect_value(t,faults.forks,0)
+	testing.expect_value(t,open_descriptors(),descriptors)
+}
+
+@(test)
+tracked_guard_rechecks_root_after_resolving_cwd :: proc(t: ^testing.T) {
+	base_buf: [posix.PATH_MAX+1]u8
+	base := posix.realpath(".raven",&base_buf[0])
+	if !testing.expect(t,base != nil) {return}
+	at := len(string(base))
+	suffix :: "/tracked-root-XXXXXX"
+	if !testing.expect(t,at+len(suffix) < len(base_buf)) {return}
+	copy(base_buf[at:],suffix)
+	fixture := posix.mkdtemp(&base_buf[0])
+	if !testing.expect(t,fixture != nil) {return}
+	defer _ = posix.rmdir(fixture)
+	parent := posix.open(fixture,{.DIRECTORY,.NOFOLLOW,.CLOEXEC})
+	if !testing.expect(t,parent >= 0) {return}
+	defer _ = posix.close(parent)
+	mode := transmute(posix.mode_t)u16(0o700)
+	if !testing.expect(t,posix.mkdirat(parent,"root",mode) == .OK) {return}
+	defer _ = posix.unlinkat(parent,"root",{.REMOVEDIR})
+	root := posix.openat(parent,"root",{.DIRECTORY,.NOFOLLOW,.CLOEXEC})
+	if !testing.expect(t,root >= 0) {return}
+	defer _ = posix.close(root)
+	defer _ = posix.unlinkat(parent,"old",{.REMOVEDIR})
+	if !testing.expect(t,posix.mkdirat(root,"launch",mode) == .OK) {return}
+	defer _ = posix.unlinkat(root,"launch",{.REMOVEDIR})
+	cwd := posix.openat(root,"launch",{.DIRECTORY,.NOFOLLOW,.CLOEXEC})
+	if !testing.expect(t,cwd >= 0) {return}
+	defer _ = posix.close(cwd)
+
+	root_buf, cwd_buf: [posix.PATH_MAX+1]u8
+	n := copy(root_buf[:], string(fixture))
+	n += copy(root_buf[n:],"/root")
+	m := copy(cwd_buf[:],root_buf[:n])
+	m += copy(cwd_buf[m:],"/launch")
+	root_path, cwd_path := string(root_buf[:n]), string(cwd_buf[:m])
+	if !testing.expect(t,guard_pinned_paths(root,cwd,root_path,cwd_path)) {return}
+	if !testing.expect(t,posix.renameat(parent,"root",parent,"old") == .OK) {return}
+	if !testing.expect(t,posix.mkdirat(parent,"root",mode) == .OK) {return}
+	replacement := posix.openat(parent,"root",{.DIRECTORY,.NOFOLLOW,.CLOEXEC})
+	if !testing.expect(t,replacement >= 0) {return}
+	defer _ = posix.close(replacement)
+	if !testing.expect(t,posix.renameat(root,"launch",replacement,"launch") == .OK) {return}
+	defer _ = posix.unlinkat(replacement,"launch",{.REMOVEDIR})
+	testing.expect(t,guard_exact_path(cwd,cwd_path))
+	testing.expect(t,!guard_pinned_paths(root,cwd,root_path,cwd_path))
 }

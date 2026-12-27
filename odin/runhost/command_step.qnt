@@ -13,20 +13,30 @@
 // The model assumes the guard sees the closed pipe before a new owner recovers:
 // the kernel closes it when the owner dies.
 module command_step {
+  type Observation = {
+    admitted:bool, bound:bool, started:bool, capture:int, total:int,
+    modified:int, inline:int, omitted:int, digest:str, failed:bool, receipt:int
+  }
+  type ChangeInput = {tracked:bool, grant:bool, shared:bool, beforeOk:bool,
+    afterOk:bool, changed:bool, late:bool, limit:int}
+  pure val noChange = {tracked:false,grant:false,shared:false,beforeOk:false,
+    afterOk:false,changed:false,late:false,limit:0}
+  pure val noObservation = {admitted:false,bound:false,started:false,capture:0,total:0,
+    modified:0,inline:0,omitted:0,digest:"",failed:false,receipt:0}
   type State = {
     repeatable:bool, rev:int, phase:int, attempt:int, high:int, cause:int,
     owner:int, right:int, guard:int, alive:int, starts:List[int], reply:int,
-    result:int, evidence:int, was:int, stopped:int, accepted:int
+    result:int, evidence:int, was:int, stopped:int, accepted:int, observation:Observation
   }
-  type Input = { op:str, ok:bool, cancel:bool, repeatable:bool }
+  type Input = { op:str, ok:bool, cancel:bool, repeatable:bool, change:ChangeInput }
   pure val none = List(0,0,0,0,0,0,0,0)
   pure val blank = {repeatable:false,rev:0,phase:0,attempt:0,high:0,cause:0,owner:0,right:0,
-    guard:0,alive:0,starts:none,reply:0,result:0,evidence:0,was:0,stopped:0,accepted:0}
+    guard:0,alive:0,starts:none,reply:0,result:0,evidence:0,was:0,stopped:0,accepted:0,observation:noObservation}
   var cur: State
   var status: str
   var inp: Input
 
-  pure def input(op) = {op:op, ok:false, cancel:false, repeatable:false}
+  pure def input(op) = {op:op, ok:false, cancel:false, repeatable:false, change:noChange}
   // A committed record: one revision, and the phase it came from.
   pure def commit(s:State, t:State): State = { ...t, rev:s.rev+1, was:s.phase }
   pure def stop(s:State, cause:int): State = commit(s, { ...s, cause:cause, stopped:s.high,
@@ -41,7 +51,7 @@ module command_step {
   action init_with(rep:bool): bool = all {
     cur' = { ...blank, repeatable:rep, rev:4, high:1, owner:1 },
     status' = "Created",
-    inp' = {op:"init", ok:false, cancel:false, repeatable:rep}
+    inp' = {op:"init", ok:false, cancel:false, repeatable:rep, change:noChange}
   }
   action init = { nondet rep = oneOf(Set(false,true)) init_with(rep) }
 
@@ -63,7 +73,7 @@ module command_step {
   action child_end(ok:bool): bool = all {
     cur.alive != 0, cur.guard == 2 or cur.guard == 3,
     emit({ ...cur, was:cur.phase, guard:4, alive:0, result:if (ok) 1 else 2 }, "Env",
-      {op:"child_end", ok:ok, cancel:false, repeatable:false})
+      {op:"child_end", ok:ok, cancel:false, repeatable:false, change:noChange})
   }
   // The guard dies with its group: the job reports lost.
   action guard_lost = all {
@@ -98,7 +108,7 @@ module command_step {
   action recover_with(sampled:bool): bool = all {
     cur.owner == 0, cur.guard == 0 or cur.guard == 4, cur.high < 6,
     val up = { ...cur, owner:1, guard:0, result:0 }
-    val i = {op:"recover", ok:false, cancel:sampled, repeatable:false}
+    val i = {op:"recover", ok:false, cancel:sampled, repeatable:false, change:noChange}
     if (cur.cause != 0) emit({...up, was:cur.phase}, "Frozen", i)
     // Stops are decided before anything is repeated.
     else if (sampled) emit(stop(up, 5), "Prepared", i)
@@ -111,10 +121,43 @@ module command_step {
   // A reply of a job that lost its run changes nothing.
   action late_reply = all { cur.cause != 0, complete }
 
+  // A separate one-item fixture exercises the tracked command path without
+  // changing the existing ordinary-command lifecycle.
+  action observe_change(c:ChangeInput, ok:bool): bool = {
+    val admitted = not(c.tracked) or (c.limit >= 0 and c.limit <= 10000)
+    val bound = admitted and c.tracked and c.shared
+    val started = admitted and c.grant and (not(c.tracked) or (bound and c.beforeOk))
+    val capture = if (started and c.tracked) { if (c.afterOk) 2 else 1 } else 0
+    val total = if (capture == 2 and c.changed) 1 else 0
+    val inline = if (c.limit > 0) total else 0
+    val digest = if (capture != 2) ""
+      else if (total == 0) "a78f2b3ed6c2d42c17463241ab60798acc7c2a22aa5194033d36ba9dca70b1c5"
+      else "7cb17be0300e8d93d9c994063fc6e0c3236327d2e62629a8e7eb7aa6dbc72717"
+    val obs = {admitted:admitted,bound:bound,started:started,capture:capture,total:total,
+      modified:total,inline:inline,omitted:total-inline,digest:digest,failed:started and not(ok),
+      receipt:if (started and not(c.late)) 2 else 0}
+    emit({ ...cur, was:cur.phase, observation:obs }, "Observation",
+      {op:"observe_change",ok:ok,cancel:false,repeatable:false,change:c})
+  }
+
+  action change_trial = {
+    nondet tracked = oneOf(Set(false,true))
+    nondet grant = oneOf(Set(false,true))
+    nondet shared = oneOf(Set(false,true))
+    nondet beforeOk = oneOf(Set(false,true))
+    nondet afterOk = oneOf(Set(false,true))
+    nondet changed = oneOf(Set(false,true))
+    nondet late = oneOf(Set(false,true))
+    nondet limit = oneOf(Set(-1,0,1,10000,10001))
+    nondet ok = oneOf(Set(false,true))
+    observe_change({tracked:tracked,grant:grant,shared:shared,beforeOk:beforeOk,
+      afterOk:afterOk,changed:changed,late:late,limit:limit},ok)
+  }
+
   action step = any {
     reserve, dispatch, start,
     { nondet ok = oneOf(Set(false,true)) child_end(ok) },
-    complete, guard_lost, cancel, deadline, crash, owner_gone, recover, late_reply
+    complete, guard_lost, cancel, deadline, crash, owner_gone, recover, late_reply, change_trial
   }
 
   val oncePerAttempt = cur.starts.indices().forall(a => cur.starts[a] <= 1)
@@ -130,7 +173,12 @@ module command_step {
       implies cur.cause == 7
   val stopsAreFinal = (cur.cause == 4 or cur.cause == 5) implies cur.high == cur.stopped
   val successIsTheLastAttempt = cur.cause == 1 implies (cur.accepted == cur.high and cur.attempt == cur.high)
-  val safe = oncePerAttempt and onceUnlessRepeatable and startedWasDispatched and nothingOutlivesOwner and
+  val observationSafe = inp.op == "observe_change" implies (
+    (not(inp.change.grant) implies not(cur.observation.started)) and
+    (cur.observation.receipt != 0 implies (cur.observation.started and not(inp.change.late))) and
+    (cur.observation.capture != 2 implies cur.observation.digest == "") and
+    (cur.observation.inline + cur.observation.omitted == cur.observation.total))
+  val safe = observationSafe and oncePerAttempt and onceUnlessRepeatable and startedWasDispatched and nothingOutlivesOwner and
     joinedMeansDead and unrepeatableRecoveryIsAmbiguous and stopsAreFinal and successIsTheLastAttempt
 
   run success_run = init_with(false).then(reserve).then(dispatch).then(start).then(child_end(true))
@@ -161,4 +209,13 @@ module command_step {
     .then(all { assert(cur.cause == 4 and status == "Stale" and safe), cur' = cur, status' = status, inp' = inp })
   run guard_lost_run = init_with(true).then(reserve).then(dispatch).then(start).then(guard_lost).then(complete)
     .then(all { assert(cur.cause == 7 and safe), cur' = cur, status' = status, inp' = inp })
+  run tracked_change_run = init_with(false).then(observe_change({ ...noChange, tracked:true,
+    grant:true,shared:true,beforeOk:true,afterOk:true,changed:true,limit:10000 },false))
+    .then(all { assert(cur.observation.total == 1 and cur.observation.receipt == 2 and
+      cur.observation.failed and safe), cur' = cur, status' = status, inp' = inp })
+  run tracked_uncertain_late_run = init_with(false).then(observe_change({ ...noChange,tracked:true,
+    grant:true,shared:true,beforeOk:true,changed:true,late:true,limit:0 },true))
+    .then(all { assert(cur.observation.capture == 1 and cur.observation.receipt == 0 and safe),
+      cur' = cur, status' = status, inp' = inp })
+
 }
