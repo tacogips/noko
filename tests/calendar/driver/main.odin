@@ -35,6 +35,8 @@ Config :: struct {
 	scopes:       string,
 	expires_at:   i64,
 	pause_file:   string,
+	fixed_now:    i64,    // zero uses the real clock
+	pause_action: string, // cancel or replace on the first fixed-clock pause
 	cancel_after: string, // cancel once this file exists
 }
 
@@ -61,12 +63,24 @@ die :: proc(what: string) -> ! {
 }
 
 now :: proc(_: rawptr) -> i64 {
+	if config.fixed_now != 0 {return config.fixed_now}
 	return time.time_to_unix(time.now())
 }
 
 pause :: proc(_: rawptr, ms: i64) -> bool {
 	fmt.sbprintf(&pauses, "%d\n", ms)
 	if os.write_entire_file(config.pause_file, strings.to_string(pauses)) != nil {die("pause file")}
+	if config.fixed_now == 0 {return true}
+	if ms != 1000 || config.fixed_now > max(i64) - 61 {die("fixed clock pause")}
+	config.fixed_now += 1
+	action := config.pause_action
+	config.pause_action = ""
+	switch action {
+	case "":
+	case "cancel":  transport.cancel(&cancel)
+	case "replace": put_grant(config.fixed_now + 60)
+	case:           die("pause action")
+	}
 	return true
 }
 
@@ -106,18 +120,20 @@ make_token :: proc(value: string) -> secret.Secret {
 	return s
 }
 
-run_put :: proc() -> int {
+put_grant :: proc(expires_at: i64) {
 	grant := auth.Grant {
 		scopes         = config.scopes,
 		client_id      = "fixture-client",
-		expires_at     = config.expires_at,
+		expires_at     = expires_at,
 		access         = make_token(secrets.access),
 		refresh_key    = make_token(secrets.refresh),
 		client_private = make_token(secrets.client_private),
 	}
 	_, st := auth.put(&store, google.SERVICE, config.account, grant)
+	secret.destroy(&grant.access)
+	secret.destroy(&grant.refresh_key)
+	secret.destroy(&grant.client_private)
 	if st != .Ok {die(auth.status_text(st))}
-	return 0
 }
 
 run_command :: proc() -> int {
@@ -174,7 +190,7 @@ main :: proc() {
 	if st != .Ok {die(auth.status_text(st))}
 	code: int
 	switch os.args[1] {
-	case "put": code = run_put()
+	case "put": put_grant(config.expires_at)
 	case "run": code = run_command()
 	case:       die("unknown operation")
 	}
