@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +40,16 @@ class BuildPaths(unittest.TestCase):
                 self.assertTrue((checkout / link).exists())
         tracked = subprocess.run(["git", "ls-files", "--", *links], cwd=checkout, check=True, capture_output=True, text=True)
         self.assertEqual(tracked.stdout, "")
+
+    def test_cli_build_tracks_upstream_sources(self):
+        self.maxDiff = None
+        checkout = Path(__file__).resolve().parents[1]
+        with (checkout / "mise.toml").open("rb") as manifest:
+            local = set(tomllib.load(manifest)["tasks"]["build:cli"]["sources"])
+        with (checkout / "vendor/raven/mise.toml").open("rb") as manifest:
+            upstream = set(tomllib.load(manifest)["tasks"]["build:cli"]["sources"])
+        self.assertTrue(upstream)
+        self.assertEqual(sorted({f"vendor/raven/{source}" for source in upstream} - local), [])
 
     def test_unconfigured_local_output_is_preserved(self):
         self.local.mkdir()

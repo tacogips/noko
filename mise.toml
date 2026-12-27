@@ -111,7 +111,23 @@ run = "python -IB vendor/raven/cli/build_paths.py --project . --migrate"
 [tasks."build:cli"]
 depends = ["builds:prepare"]
 description = "Build bin/raven and its alias links from the pinned submodule"
-sources = ["vendor/raven/cli/*.odin", "vendor/raven/ir/args/*.odin", "vendor/raven/cli/run_dir.py", "vendor/raven/cli/raven-builds.md", "vendor/raven/cli/build_paths.py"]
+sources = [
+  "vendor/raven/cli/*.odin",
+  "vendor/raven/ir/args/*.odin",
+  "vendor/raven/cli/run_dir.py",
+  "vendor/raven/cli/raven-builds.md",
+  "vendor/raven/cli/build_paths.py",
+  "vendor/raven/support/*.odin",
+  "vendor/raven/ir/*.odin",
+  "vendor/raven/ir/cmd/*.odin",
+  "vendor/raven/ir/kernel/*.odin",
+  "vendor/raven/quint-odin/*.odin",
+  "vendor/raven/quint-odin/*.py",
+  "vendor/raven/lean-odin/*.py",
+  "vendor/raven/lean-odin/Audit.lean",
+  "vendor/raven/lean-odin/runtime.c",
+  "vendor/raven/tests/parity_native/spec/*.odin",
+]
 outputs = ["bin/raven", "bin/raven-ir", "bin/raven-lean", "bin/raven-quint"]
 run = [
   "odin build vendor/raven/cli -out:.raven/raven-boot",
