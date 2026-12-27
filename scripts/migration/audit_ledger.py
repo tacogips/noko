@@ -536,6 +536,12 @@ def token_ref(sources, path, tokens):
     return sources.span(path, tokens[0].line, tokens[-1].end_line)
 
 
+def check_procedure(sources, path, tokens, name, first, last, sha, contract):
+    body = scope_after(tokens, [name, "::", "proc"])
+    require(body and token_ref(sources, path, body) == f"{path}:{first}–{last} #{sha}",
+            f"{contract}: {name} changed in {path}")
+
+
 def string_value(token):
     if token.startswith("`"):
         return token[1:-1]
@@ -558,6 +564,31 @@ class Entry:
     group: str
     syntax: str
     refs: list
+
+
+# The append contract is independent of the production table and JOIN_ROWS.
+CLIENT_TUPLE = "--endpoint U --instance I --generation G --ref R --run-id N"
+CLIENT_PROFILE = "noko serve client"
+REGISTRY_SUFFIX = (
+    ("Service_Key_List", "noko.service.key.list", "noko service key list --keys DIR",
+     ("Reads_Store", "Writes_Store"), "Store_Write", 1357, 1363, "eb9bc3bd0003ce53"),
+    ("Serve_Client_Enroll", "noko.serve.client.enroll",
+     f"{CLIENT_PROFILE} enroll --profile-dir P {CLIENT_TUPLE} --pid PID --auth-origin A --auth-pid APID --user USER",
+     ("Reads_Profile", "Writes_Profile", "Network"), "Profile_Write", 1364, 1371, "e377927c4c804f6e"),
+    ("Serve_Client_Save", "noko.serve.client.save", f"{CLIENT_PROFILE} save --profile-dir P NAME {CLIENT_TUPLE}",
+     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1372, 1379, "8de45433f12288a2"),
+    ("Serve_Client_List", "noko.serve.client.list", f"{CLIENT_PROFILE} list --profile-dir P",
+     ("Reads_Profile",), "None", 1380, 1387, "37fc7f7d5d4f1a58"),
+    ("Serve_Client_Show", "noko.serve.client.show", f"{CLIENT_PROFILE} show --profile-dir P NAME",
+     ("Reads_Profile",), "None", 1388, 1395, "843888d331a5c708"),
+    ("Serve_Client_Use", "noko.serve.client.use", f"{CLIENT_PROFILE} use --profile-dir P NAME",
+     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1396, 1403, "db76f451eeb9457c"),
+    ("Serve_Client_Remove", "noko.serve.client.remove", f"{CLIENT_PROFILE} remove --profile-dir P NAME",
+     ("Reads_Profile", "Writes_Profile"), "Profile_Write", 1404, 1411, "19aecc6d2e24f2a0"),
+    ("Serve_Client_Status", "noko.serve.client.status",
+     f"{CLIENT_PROFILE} status --profile-dir P ({CLIENT_TUPLE} | --remote NAME | --selected)",
+     ("Reads_Profile", "Network"), "Loopback", 1412, 1419, "213f0bbffc6b2fe6"),
+)
 
 
 def registry(sources):
@@ -607,7 +638,7 @@ def registry(sources):
                                      (*stack, name)))
         return "".join(text)
 
-    entries = {}
+    entries, descriptors_by_key, named_keys = {}, {}, set()
     table = scope_after(operator, ["TABLE", ":=", "#", "partial", "[", "Operation", "]", "Entry"])
     for row in split(table, ","):
         require(len(row) >= 4 and row[0].value == "." and row[2].value == "=",
@@ -622,12 +653,14 @@ def registry(sources):
             require(len(row) == 4 and row[3].value in named, f"{name}: unresolved named entry")
             path, span, data = named[row[3].value]
             refs.append(token_ref(sources, path, span))
+            named_keys.add(name)
         require(values(data["op"]) == [".", name], f"{name}: mismatched entry op")
         identifier = evaluate(data["id"], refs)
         syntax = evaluate(data["syntax"], refs)
         group = values(data["group"])
         require(len(group) == 2 and group[0] == ".", f"registry.group: {name}")
         entries[name] = Entry(name, identifier, group[1], syntax, refs)
+        descriptors_by_key[name] = data
 
     count = len(entries)
     at = scope_after(operator, ["at", "::", "proc"])
@@ -636,12 +669,12 @@ def registry(sources):
             "registry.projection: unrecognized operator projection or syntax overlay")
     require(not any(symbol in entries for symbol in ("Document_Detect", "Document_Convert")),
             "connector projection shadows a table row")
-    start = enum.index("Document_Detect")
-    symbols = enum[start:enum.index("Document_Convert") + 1]
+    symbols = ["Document_Detect", "Document_Convert"]
     connector = path_tokens[CATALOG]
     descriptors = list(split(scope_after(connector, ["TABLE", ":=", "[", "?", "]", "Descriptor"]), ","))
-    require(len(symbols) == len(descriptors) == 2, "incomplete connector projection")
-    require(start == 68 and count == 149 and len(enum) == 151, "registry.projection: ordinal population")
+    require(len(descriptors) == 2, "incomplete connector projection")
+    require(enum[67:71] == ["Search", *symbols, "Serve_Runtime"], "registry.projection: ordinal boundary")
+    require(count == 157 and len(enum) == 159, "registry.population: expected 157 table rows and 159 ordinals")
     projector = scope_after(operator, ["project_descriptor", "::", "proc"])
     for clause in (
         ["effects", "!=", "{", ".", "Reads_Local", "}"],
@@ -663,6 +696,13 @@ def registry(sources):
         refs = [token_ref(sources, OPERATOR, at), token_ref(sources, CATALOG, row)]
         entries[symbol] = Entry(symbol, evaluate(data["id"], refs, "catalog."), "Document",
                                 evaluate(data["syntax"], refs, "catalog."), refs)
+    for path, name, first, last, sha in (
+        (OPERATOR, "at", 1431, 1438, "e6dd424d7a008fa1"),
+        (OPERATOR, "project", 1454, 1458, "1ec49dff8f9446bc"),
+        (OPERATOR, "project_descriptor", 1464, 1490, "9db1d70871a4f7a1"),
+        (CATALOG, "at", 116, 117, "0f0e4dd04971e7fb"),
+    ):
+        check_procedure(sources, path, path_tokens[path], name, first, last, sha, "registry.projection")
 
     for path, name in (("odin/operator/window.odin", "with_window"), (OPERATOR, "with_catalog")):
         body = scope_after(path_tokens[path], [name, "::", "proc"])
@@ -683,14 +723,33 @@ def registry(sources):
     ordered = [entries[name] for name in enum]
     duplicates = sorted(key for key, count in Counter(e.identifier for e in ordered).items() if count > 1)
     require(not duplicates, f"registry.duplicate: duplicate operator ID {duplicates}")
+    prefix = [(i, e.symbol, e.identifier, e.group, e.syntax) for i, e in enumerate(ordered[:151])]
+    require(digest(encode(prefix)) == "5a7051db1094e10fe9b1b3ebcdedb9bac98a8cdaad8d243ee40ab32dde3f94dc",
+            "registry.prefix: historical ordinal relation changed")
+    require(named_keys == set(enum[83:91] + enum[139:148]),
+            "registry.population: expected 140 inline rows and 17 named rows at reviewed ordinals")
+    for i, (symbol, identifier, syntax, effects, grant, first, last, sha) in enumerate(REGISTRY_SUFFIX, 151):
+        entry = ordered[i]
+        require(entry.symbol == symbol, f"registry.suffix: expected {symbol} at ordinal {i}")
+        data = descriptors_by_key[symbol]
+        effect = values(data.get("effect", ()))
+        expected_effect = values(lex("{" + ", ".join("." + name for name in effects) + "}"))
+        require((entry.identifier, entry.group, entry.syntax) == (identifier, "Managed", syntax)
+                and effect == expected_effect
+                and values(data.get("grant", ())) == [".", grant]
+                and values(data.get("result", ())) == [".", "Json"]
+                and command_prefixes(entry.syntax) == (identifier.replace(".", " "),)
+                and entry.refs[0] == f"{OPERATOR}:{first}–{last} #{sha}",
+                f"registry.suffix: {symbol} descriptor changed")
     join_path = "odin/cmd/noko/production_registry_join_test.odin"
     join = lex(sources.read(join_path))
     first, = find(join, ["JOIN_FIRST", "::"])
     first = int(join[first + 2].value)
     join_rows = list(split(scope_after(join, ["JOIN_ROWS", ":=", "[", "?", "]", "Join_Row"]), ","))
+    require(first == 119 and len(join_rows) == 40,
+            "registry join test requires JOIN_FIRST 119 and 40 rows")
     for i, row in enumerate(join_rows, first):
-        require(i < len(ordered) and string_value(row[1].value) == ordered[i].identifier
-                and values(row[3:]) == [".", ordered[i].group, "}"],
+        require(values(row) == ["{", json.dumps(ordered[i].identifier), ",", ".", ordered[i].group, "}"],
                 f"registry join test disagrees at ordinal {i}")
     require(first + len(join_rows) == len(ordered), "registry join test omits an added ordinal")
     return ordered, count
@@ -762,6 +821,52 @@ def dispatch(sources):
             "unknown main dispatch fallback")
     require(all(route.predicates for route in routes[:-1]), "unexpected unguarded exit before fallback")
     return routes
+
+
+def check_appended_dispatch(sources, routes):
+    for root, order, handler in (
+        ("serve", 32, "webcli . process_main"),
+        ("worker", 46, "workerhost . process_main"),
+        ("service", 130, "service_main"),
+    ):
+        spelling = f"noko {root}"
+        matches = [i for i, route in enumerate(routes, 1) if spelling in route.paths]
+        require(matches == [order], f"registry.dispatch: {root} root order or uniqueness changed")
+        route = routes[order - 1]
+        require(route.predicates == (f'if len ( args ) >= 2 && args [ 1 ] == "{root}"',)
+                and route.exit == f"{handler} ( args [ 2 : ] )",
+                f"registry.dispatch: {root} root predicate, order or exit changed")
+
+    # These spans cover complete scoped paths from verb selection through
+    # execution. They do not count as historical runtime evidence.
+    for path, procedures in (
+        ("odin/cmd/noko/service_main.odin", (("service_main", 13, 85, "d53ec91eb9b2e4ff"),)),
+        ("odin/cmd/noko/service_key_darwin.odin", (
+            ("service_key_parse", 129, 155, "4ae948f6da6b0928"),
+            ("service_key_main", 223, 269, "6e574b11c73a69ba"),
+        )),
+        ("odin/cmd/noko/service_key_inventory_darwin.odin", (
+            ("key_list_buffer", 72, 90, "1aea906c819df347"),
+            ("key_list", 94, 98, "1451c24248e26351"),
+        )),
+        ("odin/webcli/client_darwin.odin", (("client_main", 41, 78, "5cb813a78f84a608"),)),
+        ("odin/serviceclient/selection.odin", (("parse", 150, 189, "e4d9d489fac0214e"),)),
+        ("odin/serviceclient/client_darwin.odin", (
+            ("execute", 344, 353, "7c8ee546156dfe7b"),
+            ("manage", 295, 340, "c755172ace340543"),
+        )),
+        ("odin/workerhost/lease_cli_darwin.odin", (
+            ("lease_selected", 53, 58, "24f1b367e912b4e5"),
+            ("lease_command", 436, 451, "6c3bcda346c6a6eb"),
+            ("classify_command", 456, 457, "2181f6f7e77203cb"),
+            ("resume_command", 462, 463, "97e4350a73cae7fb"),
+            ("cancel_command", 468, 469, "468644d772019f95"),
+            ("inspect_command", 474, 475, "031086d9140c0a30"),
+        )),
+    ):
+        tokens = lex(sources.read(path))
+        for name, first, last, sha in procedures:
+            check_procedure(sources, path, tokens, name, first, last, sha, "registry.dispatch")
 
 
 PROCEDURE = re.compile(r"(?m)^([a-zA-Z_]\w*)\s*::\s*proc\b")
@@ -1016,8 +1121,10 @@ WITNESSES = {
         'direct handler parses versions'),
     'cursor-run': LineWitness('odin/cmd/noko/definition_cli_darwin.odin', 582, 608, 'eb67ddc3129dd595',
         'select listed cursor and build exclusive page'),
-    'cursor-serve': LineWitness('odin/webcli/webcli_darwin.odin', 175, 176, 'f549ac4672e17f96',
+    'cursor-serve': LineWitness('odin/webcli/webcli_darwin.odin', 172, 185, '77e4a1601db41c90',
         'serve refuses the cursor option'),
+    'cursor-entry': LineWitness('odin/webcli/webcli_darwin.odin', 695, 703, '5452026f4e2e2d51',
+        'serve client and ordinary serve report cursor usage before execution'),
     'cursor-page': LineWitness('tests/definition_cli/check.py', 180, 181, '3da5673cd74a1707',
         'next page and empty oldest page'),
     'cursor-refuse': LineWitness('tests/definition_cli/check.py', 182, 184, 'd8ca21b388b918b2',
@@ -1089,7 +1196,7 @@ GRAPH_SOURCES = ("graph-select", "graph-run")
 SNAPSHOT_SOURCES = ("snapshot-select", "snapshot-host")
 RUNTIME_OPEN = "Run the cited checks after integration; compare the observable Rust contract and failure cases."
 CLI_CASES = [
-    (CURSOR, "cursor", (*CURSOR_SOURCES, "cursor-serve"), ("cursor-page",), ("cursor-refuse",),
+    (CURSOR, "cursor", (*CURSOR_SOURCES, "cursor-serve", "cursor-entry"), ("cursor-page",), ("cursor-refuse",),
      "Direct workflow history only. Catalog versions has separate syntax and serve rejects this flag. " + RUNTIME_OPEN),
     ("noko workflow versions", "cursor", CURSOR_SOURCES, ("cursor-page",), ("cursor-refuse",), RUNTIME_OPEN),
     ("noko gql document", "graph", GRAPH_SOURCES, ("graph-ok",), (),
@@ -1651,6 +1758,7 @@ def reconcile(sources=None):
 
     ordered, table_count = registry(sources)
     routes = dispatch(sources)
+    check_appended_dispatch(sources, routes)
     selectors = Selectors(sources)
     registry_index = defaultdict(list)
     for entry in ordered:
