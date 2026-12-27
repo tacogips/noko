@@ -121,7 +121,7 @@ def main():
     log = run("replay-mutant", [mutated, failing], env=env, expect_fail=True)
     require(MUTANT_FIELD in log, "the mutant failed for another reason")
     minimized = evidence / "minimized.itf.json"
-    run("shrink", [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+    run("shrink", [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", mutated],
         env={"RAVEN_RUNNER_BIN": str(mutated), **env})
     run("minimized-fails", [mutated, minimized], env=env, expect_fail=True)
     run("minimized-clean", [clean, minimized], env=env)

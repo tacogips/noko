@@ -402,7 +402,7 @@ def model(g):
                 break
         require(failing is not None, f"mutant {name} never diverged as {expect}")
         small = g.evidence / f"minimized-{name}.itf.json"
-        g.run("shrink-" + name, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, small],
+        g.run("shrink-" + name, [ROOT / ".raven" / "raven", "quint", "shrink", failing, small, "--runner", binary],
               env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
         g.run("minimized-" + name + "-fails", [binary, small], env=replay_env, expect_fail=True)
         g.run("minimized-" + name + "-clean", [binaries["none"], small], env=replay_env)

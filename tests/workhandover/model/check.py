@@ -266,7 +266,7 @@ def main():
                 break
         require(failing is not None, f"mutant {name} never printed a divergence matching {expect}")
         minimized = evidence / f"minimized-{name}.itf.json"
-        run("shrink-" + name, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + name, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
         run("minimized-" + name + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
         run("minimized-" + name + "-clean", [clean, minimized], env=replay_env)

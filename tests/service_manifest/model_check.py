@@ -14,8 +14,9 @@ unique scratch directory of RAVEN_RUN_DIR:
   6. five replay mutants, each of which must diverge at one named step and field. A build
      failure, a crash or any other exit counts as a failure of the control.
 Nothing is written under the checkout. A failing real replay keeps its trace and seed in
-the scratch directory. Minimize it with vendor/raven/quint-odin/shrink.py and check the
-minimized trace in under tests/service_manifest before closing the failure.
+the scratch directory. Minimize it with `.raven/raven quint shrink TRACE NEW_FILE --runner BIN`,
+using the failing replay executable as BIN. Check the minimized trace in under
+tests/service_manifest before closing the failure.
 """
 import copy
 import json

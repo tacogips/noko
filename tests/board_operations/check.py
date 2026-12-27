@@ -155,7 +155,7 @@ def model(g):
             break
     require(failing is not None, "no generated trace exposed the election mutant")
     minimized = g.evidence / "minimized-wrong-election.itf.json"
-    g.run("shrink", [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+    g.run("shrink", [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", mutant],
           env={"RAVEN_RUNNER_BIN": str(mutant), **scratch})
     g.run("minimized-mutant-fails", [mutant, minimized], expect_fail=True, env=scratch)
     g.run("minimized-clean", [binaries[f"clean-{check_modes.last()}"], minimized], env=scratch)

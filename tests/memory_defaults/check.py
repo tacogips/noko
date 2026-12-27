@@ -130,7 +130,7 @@ def main():
         out = run("control-" + mutant, [binary, traces[witness]], env=replay_env, expect_fail=True)
         require("field " + field in out, f"control {mutant} did not differ in {field}")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", traces[witness], minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", traces[witness], minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), **replay_env})
         run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
         run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)

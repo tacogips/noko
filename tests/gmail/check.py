@@ -543,7 +543,7 @@ def replay_controls(run, probe, traces, work, evidence, base_env, summary, launc
         if failing is None:
             raise ValueError(f"control {mutant} never failed the {field} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), **env})
         code, text = probe(f"minimized-{mutant}-fails", [binary, minimized], True, env)
         if not divergence(code, text, minimized, field):
@@ -568,7 +568,12 @@ def sequence_self_test(folder):
 
     def run(name, argv, env=None, expect_fail=False, cwd=None):
         if name.startswith("shrink-"):
-            Path(argv[-1]).write_text(json.dumps({"states": [{}, {}]}))
+            mutant = name.removeprefix("shrink-")
+            minimized = folder / f"minimized-{mutant}.itf.json"
+            binary = folder / f"replay-{mutant}"
+            if argv != [ROOT / ".raven" / "raven", "quint", "shrink", traces[0], minimized, "--runner", binary]:
+                raise RuntimeError(f"sequence: unexpected shrink command {argv}")
+            minimized.write_text(traces[0].read_text())
         return ""
 
     def launch(argv, stdout, **options):

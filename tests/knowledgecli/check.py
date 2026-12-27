@@ -192,7 +192,7 @@ def main():
                 break
         require(failing is not None, f"control {mutant} never failed the {field} comparison")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+        run("shrink-" + mutant, [ROOT / ".raven" / "raven", "quint", "shrink", failing, minimized, "--runner", binary],
             env={"RAVEN_RUNNER_BIN": str(binary), **env})
         run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=env)
         run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
@@ -277,8 +277,8 @@ def source_checks(run, require, private, evidence, deps, shared):
         observed = run(f"replay-control-{mutant}", [binary, witnesses[witness]], env=env, expect_fail=True)
         require(difference in observed and "kind STATE_MISMATCH" in observed, f"{mutant} failed for the wrong reason")
         minimized = evidence / f"minimized-{mutant}.itf.json"
-        run(f"shrink-{mutant}", [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py",
-                                 witnesses[witness], minimized], env=dict(env, RAVEN_RUNNER_BIN=str(binary)))
+        run(f"shrink-{mutant}", [ROOT / ".raven" / "raven", "quint", "shrink",
+                                 witnesses[witness], minimized, "--runner", binary], env=dict(env, RAVEN_RUNNER_BIN=str(binary)))
         regression = TESTS / "regressions" / f"{mutant}.itf.json"
         for case, trace in (("minimized", minimized), ("regression", regression)):
             observed = run(f"{case}-{mutant}-fails", [binary, trace], env=env, expect_fail=True)

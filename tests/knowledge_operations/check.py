@@ -157,7 +157,7 @@ def main():
         text = run("mutant-" + name, [mutant, trace], env=env, expect_fail=True)
         require(MUTANT_FIELD in text, f"mutant did not differ in {MUTANT_FIELD} on the {name} trace")
     minimized = evidence / "minimized.itf.json"
-    run("shrink", [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", witness[0], minimized],
+    run("shrink", [ROOT / ".raven" / "raven", "quint", "shrink", witness[0], minimized, "--runner", mutant],
         env={"RAVEN_RUNNER_BIN": str(mutant), **env})
     require(MUTANT_FIELD in run("minimized-fails", [mutant, minimized], env=env, expect_fail=True),
             "minimized trace lost the difference")

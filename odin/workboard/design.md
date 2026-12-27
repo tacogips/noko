@@ -48,7 +48,8 @@ through a fresh handle after each step.
 Seeded defects are compile-time (`WORKBOARD_MUTANT`, empty in production):
 `stale_bypass`, `secondary_cycle`, `lost_promotion`, `reverse_order`. `check.py` requires
 each to fail its unit test and its specific replay comparison, shrinks the failing trace
-with `vendor/raven/quint-odin/shrink.py`, and requires the clean build to pass it.
+with `.raven/raven quint shrink TRACE NEW_FILE --runner BIN` using the failing replay
+executable as BIN, and requires the clean build to pass it.
 
 ## Integration status
 
