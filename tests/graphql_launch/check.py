@@ -38,7 +38,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.append(str(ROOT / "tests"))
 import one_shot  # noqa: E402
-import catalog_cases  # noqa: E402
 
 USAGE = "usage: noko workflow serve --launch N --store ROOT --once [--max-steps K] [--deadline-ms D] [GRANT] FILE\n"
 # Independent byte oracle of `noko workflow serve --launch --help`.
@@ -440,6 +439,8 @@ def main(binary, suite):
 
 
 if __name__ == "__main__":
+    import catalog_cases
+
     if len(sys.argv) < 2:
         sys.exit("usage: check.py BINARY [BINARY ...]")
     suite = RUN
