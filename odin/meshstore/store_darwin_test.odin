@@ -842,7 +842,7 @@ when FAULTS {
 @(private = "file")
 other_process_can_write :: proc(t: ^testing.T, database: string) -> bool {
 	state, out, complaint, err := os.process_exec(
-		{command = {"/usr/bin/sqlite3", "-batch", "-init", "/dev/null", database, "BEGIN IMMEDIATE; ROLLBACK;"}},
+		{command = {"/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null", database, "BEGIN IMMEDIATE;", "ROLLBACK;"}},
 		context.allocator,
 	)
 	defer delete(out)
