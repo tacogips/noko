@@ -458,7 +458,7 @@ def prepare_run_dir(root, environ, raven_exists, print_home, token=None):
 
 
 def raven_home(root):
-    result = subprocess.run([sys.executable, "-B", str(root / "cli/build_paths.py"), "--print-home"],
+    result = subprocess.run([sys.executable, "-B", str(root / "vendor/raven/cli/build_paths.py"), "--project", str(root), "--print-home"],
                             capture_output=True, text=True, cwd=root)
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
 
