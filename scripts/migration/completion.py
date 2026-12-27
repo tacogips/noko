@@ -8,11 +8,14 @@ All state is under .raven/completion. A stopped run continues where it was.
 """
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / ".raven/completion"
 COPIES = Path(os.environ.get("NOKO_SLICES", Path.home() / ".builds/noko-slices"))
 LOCK = threading.Lock()
+ROOT_MUTATION = threading.Lock()
 
 
 def say(text):
@@ -33,8 +37,9 @@ def say(text):
             out.write(line + "\n")
 
 
-def git(*args, cwd=ROOT, check=True):
-    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+def git(*args, cwd=None, check=True):
+    done = subprocess.run(["git", *args], cwd=ROOT if cwd is None else cwd, capture_output=True, text=True,
+                          env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
     if check and done.returncode:
         raise RuntimeError(f"git {' '.join(args)}: {done.stderr.strip()}")
     return done.stdout.strip() if check else done
@@ -89,35 +94,258 @@ def riela(workflow, cwd, log, attempts=3):
     return False
 
 
+@contextmanager
+def root_mutation():
+    """Serialize the copy interval with coordinator writes to this repository."""
+    with ROOT_MUTATION:
+        git_dir = Path(git("rev-parse", "--absolute-git-dir")).resolve(strict=True)
+        # Keep this inode for waiters that already opened it.
+        with (git_dir / "noko-completion.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def entry(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def physical_dir(path):
+    info = entry(path)
+    return info is not None and stat.S_ISDIR(info.st_mode)
+
+
+def contains(parent, path):
+    """Also compare directory identities, for paths on case-insensitive volumes."""
+    info = entry(parent)
+    return path.is_relative_to(parent) or (info is not None and any(
+        (other := entry(ancestor)) is not None and os.path.samestat(info, other)
+        for ancestor in (path, *path.parents)
+    ))
+
+
+def overlaps(first, second):
+    return contains(first, second) or contains(second, first)
+
+
+def output_slots(target):
+    vendor = target / "vendor"
+    packages = (package for package in vendor.iterdir() if physical_dir(package)) if physical_dir(vendor) else ()
+    for package in (target, *packages):
+        for name in (".raven", "_apalache-out"):
+            yield package / name
+
+
 def detach_build_links(target):
     """Discard copied output links so each build prepares its own directories."""
-    for package in (target, *(target / "vendor").iterdir()):
-        if package.is_symlink() or not package.is_dir():
+    for link in output_slots(target):
+        if link.is_symlink():
+            link.unlink()
+
+
+def strip_session_data(staged):
+    detach_build_links(staged)
+    for parent, child in ((".raven", "completion"), (".riela", "sessions")):
+        folder = staged / parent
+        if physical_dir(folder):
+            path = folder / child
+            if physical_dir(path):
+                shutil.rmtree(path)
+            elif entry(path) is not None:
+                path.unlink()
+
+
+def source_outputs():
+    return [ROOT.resolve(), *(path.resolve() for path in output_slots(ROOT))]
+
+
+def isolated_output(target, configured=None):
+    for name in ("vendor", ".riela"):
+        path = target / name
+        if entry(path) is not None and not physical_dir(path):
+            raise RuntimeError(f"{path} must be a physical directory")
+    protected = source_outputs()
+    for path in output_slots(target):
+        if entry(path) is None:
             continue
-        for name in (".raven", "_apalache-out"):
-            link = package / name
-            if link.is_symlink():
-                link.unlink()
+        resolved = path.resolve(strict=True)
+        if (not resolved.is_dir() or contains(resolved, target)
+                or (path.is_symlink() and contains(target, resolved))
+                or any(overlaps(resolved, source) for source in protected)):
+            raise RuntimeError(f"{path} is not an isolated output directory")
+        if path.is_symlink() and path.parent == target:
+            if configured is None:
+                configured = configured_output(target)
+            expected = configured if path.name == ".raven" else configured / "_apalache-out"
+            if not expected.is_dir() or not expected.samefile(resolved):
+                raise RuntimeError(f"{path} does not point to this checkout's output at {expected}")
+    completion = target / ".raven/completion"
+    if entry(completion) is not None and not physical_dir(completion):
+        raise RuntimeError(f"{completion} must be a physical directory")
+    return completion / "slice.json"
 
 
-def copy_checkout(name):
-    """An independent copy with submodules. Its Raven output links must not point here."""
-    target = COPIES / name
-    if (target / ".raven/completion/slice.json").is_file():
-        return target
-    if target.exists():
-        shutil.rmtree(target)
-    COPIES.mkdir(parents=True, exist_ok=True)
-    with LOCK:
-        flags = "-cR" if ROOT.stat().st_dev == COPIES.stat().st_dev else "-R"
-        subprocess.run(["cp", flags, str(ROOT), str(target)], check=True)
-    detach_build_links(target)
-    shutil.rmtree(target / ".riela/sessions", ignore_errors=True)
-    git("checkout", "-q", "-B", f"slice/{name}", cwd=target)
-    for command in (["mise", "trust"], ["mise", "run", "build:cli"]):
-        subprocess.run(command, cwd=target, check=True, capture_output=True)
-    if (target / ".raven").resolve() == (ROOT / ".raven").resolve():
-        raise RuntimeError(f"{target} shares the Raven output of the main checkout")
+def independent_git(target):
+    local = target / ".git"
+    if (not physical_dir(local)
+            or Path(git("rev-parse", "--show-toplevel", cwd=target)).resolve() != target
+            or Path(git("rev-parse", "--absolute-git-dir", cwd=target)).resolve() != local
+            or Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=target)).resolve() != local):
+        raise RuntimeError(f"{target} is not an independent Git checkout")
+
+
+def require_clean(checkout, head):
+    def require_stable_head():
+        if git("rev-parse", "HEAD", cwd=checkout) != head:
+            raise RuntimeError(f"{checkout} is stale: expected HEAD {head}")
+        updates = ["index.lock", "HEAD.lock", "packed-refs.lock", "config.lock", "shallow.lock",
+                   "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+                   "rebase-apply", "rebase-merge", "sequencer", "BISECT_START"]
+        ref = git("symbolic-ref", "-q", "HEAD", cwd=checkout, check=False)
+        if ref.returncode == 0:
+            updates.append(ref.stdout.strip() + ".lock")
+        elif ref.returncode != 1:
+            raise RuntimeError(f"{checkout}: {ref.stderr.strip()}")
+        options = [arg for update in updates for arg in ("--git-path", update)]
+        paths = git("rev-parse", "--path-format=absolute", *options, cwd=checkout)
+        for path in map(Path, paths.splitlines()):
+            if entry(path) is not None:
+                raise RuntimeError(f"{checkout} has a Git update in progress: {path}")
+
+    require_stable_head()
+    status = git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none", cwd=checkout)
+    require_stable_head()
+    if status:
+        raise RuntimeError(f"{checkout} has local changes:\n{status}")
+
+
+def require_branch(target, branch):
+    ref = git("symbolic-ref", "--quiet", "HEAD", cwd=target, check=False)
+    if ref.returncode or ref.stdout.strip() != f"refs/heads/{branch}":
+        raise RuntimeError(f"{target} must be on {branch}")
+
+
+def resume_checkout(target, branch, piece):
+    independent_git(target)
+    require_branch(target, branch)
+    marker = isolated_output(target)
+    info = entry(marker)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"{target} has no regular slice marker")
+    try:
+        saved = json.loads(marker.read_text())
+        base = saved.get("base") if isinstance(saved, dict) else None
+        if not isinstance(base, str) or saved != dict(piece, base=base):
+            raise ValueError("marker does not match the planned slice")
+        if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base)
+                or git("rev-parse", "--verify", f"{base}^{{commit}}") != base
+                or git("merge-base", "--is-ancestor", base, "HEAD", cwd=target, check=False).returncode):
+            raise ValueError("marker base must be a full source commit and an ancestor of HEAD")
+    except (ValueError, OSError, RuntimeError) as error:
+        raise RuntimeError(f"{marker}: {error}") from error
+    return target
+
+
+def publish_marker(marker, value):
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    out = tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, prefix=".slice-", delete=False)
+    pending = Path(out.name)
+    try:
+        with out:
+            out.write(json.dumps(value, indent=1, ensure_ascii=False) + "\n")
+        os.link(pending, marker)
+    finally:
+        pending.unlink()
+
+
+def configured_output(target):
+    helper = ROOT / "vendor/raven/cli/build_paths.py"
+    done = subprocess.run([sys.executable, "-IB", str(helper),
+                           "--project", ".", "--print-path"],
+                          cwd=target, check=True, capture_output=True, text=True)
+    path = Path(done.stdout.strip())
+    if not path.is_absolute() or path.is_symlink():
+        raise RuntimeError(f"{path} is not a physical build destination")
+    return path.resolve()
+
+
+def check_build_destination(target):
+    # builds:prepare can attach an existing output directory. Refuse old
+    # completion state before setup can make it visible in the reservation.
+    path = configured_output(target)
+    if (overlaps(path, target) or any(overlaps(path, source) for source in source_outputs())
+            or entry(path / "completion") is not None):
+        raise RuntimeError(f"{path} is occupied or overlaps a checkout's output")
+    return path
+
+
+def copy_checkout(name, piece):
+    """Prepare a validated snapshot or return an existing slice unchanged."""
+    if not name or Path(name).name != name or name in (".", ".."):
+        raise RuntimeError(f"invalid slice checkout name: {name!r}")
+    target = COPIES.resolve() / name
+    if any(overlaps(source, target) for source in source_outputs()):
+        raise RuntimeError(f"{target} overlaps the main checkout or its outputs")
+    branch = f"slice/{name}"
+    reservation = None
+
+    def require_reservation():
+        current = entry(target)
+        if current is None or not os.path.samestat(reservation, current):
+            raise RuntimeError("slice reservation was replaced")
+
+    try:
+        with root_mutation():
+            existing = entry(target)
+            if existing is not None:
+                if not stat.S_ISDIR(existing.st_mode):
+                    raise RuntimeError(f"{target} must be a physical directory")
+                return resume_checkout(target, branch, piece)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.mkdir()
+            reservation = target.lstat()
+            staged = Path(tempfile.mkdtemp(prefix=".snapshot-", dir=target))
+            flags = "-cR" if sys.platform == "darwin" and ROOT.stat().st_dev == staged.stat().st_dev else "-R"
+            contents = f"{ROOT}/" if sys.platform == "darwin" else f"{ROOT}/."
+            head = git("rev-parse", "HEAD")
+            require_clean(ROOT, head)
+            subprocess.run(["cp", flags, contents, str(staged)], check=True)
+            require_clean(ROOT, head)
+            require_reservation()
+            independent_git(staged)
+            require_clean(staged, head)
+            strip_session_data(staged)
+            for path in staged.iterdir():
+                dest = target / path.name
+                if entry(dest) is not None:
+                    raise RuntimeError(f"copy would replace {dest}")
+                path.rename(dest)
+            staged.rmdir()
+            isolated_output(target)
+            require_clean(target, head)
+
+        require_reservation()
+        git("checkout", "-q", "-B", branch, head, cwd=target)
+        configured = check_build_destination(target)
+        for command in (["mise", "trust"], ["mise", "run", "build:cli"]):
+            subprocess.run(command, cwd=target, check=True, capture_output=True)
+
+        with root_mutation():
+            require_reservation()
+            independent_git(target)
+            require_branch(target, branch)
+            marker = isolated_output(target, configured)
+            if entry(marker) is not None:
+                raise RuntimeError(f"unexpected marker at {marker}")
+            require_clean(target, head)
+            require_clean(ROOT, head)
+            publish_marker(marker, dict(piece, base=head))
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        if reservation is not None:
+            raise RuntimeError(f"snapshot preparation failed at {target}: {error}") from error
+        raise
     return target
 
 
@@ -127,10 +355,8 @@ def run_slice(piece, number):
     if (done := load(result)) is not None:
         return done
     say(f"slice {piece['id']} starts")
-    target = copy_checkout(name)
+    target = copy_checkout(name, piece)
     work = target / ".raven/completion"
-    if not (work / "slice.json").is_file():
-        save(work / "slice.json", dict(piece, base=git("rev-parse", "HEAD", cwd=target)))
     finished = riela("noko-completion-slice", target, WORK / f"round-{number}/{piece['id']}.jsonl")
     accepted = load(work / "accepted.json", {})
     outcome = {"id": piece["id"], "accepted": bool(finished and accepted.get("accepted")),
@@ -138,20 +364,24 @@ def run_slice(piece, number):
                "stillFailing": accepted.get("stillFailing", []), "checkout": str(target),
                "checks": str(work / "checks.json"), "review": str(work / "implementation-review.json"),
                "log": str(WORK / f"round-{number}/{piece['id']}.jsonl")}
-    # Keep the work reachable here, also when it was not accepted.
-    git("fetch", "-q", str(target), f"+{outcome['commit']}:refs/noko-slices/{name}")
-    outcome["ref"] = f"refs/noko-slices/{name}"
-    if outcome["accepted"]:
-        with LOCK:
-            outcome["merged"] = merge(piece, outcome["ref"])
+    fetch_slice(piece, name, target, outcome)
     save(result, outcome)
     say(f"slice {piece['id']}: accepted={outcome['accepted']} merged={outcome.get('merged', False)}")
     return outcome
 
 
-def merge(piece, ref):
-    if git("status", "--porcelain"):
-        raise RuntimeError("the main checkout has local changes")
+def fetch_slice(piece, name, target, outcome):
+    with root_mutation():
+        # Keep the work reachable here, also when it was not accepted.
+        ref = f"refs/noko-slices/{name}"
+        git("fetch", "-q", str(target), f"+{outcome['commit']}:{ref}")
+        outcome["ref"] = ref
+        if outcome["accepted"]:
+            outcome["merged"] = merge_locked(piece, ref)
+
+
+def merge_locked(piece, ref):
+    require_clean(ROOT, git("rev-parse", "HEAD"))
     done = git("merge", "--no-ff", "-m", f"Merge {piece['id']}: {piece['title']}", ref, check=False)
     if done.returncode:
         git("merge", "--abort", check=False)
