@@ -1398,6 +1398,74 @@ def run_suite(binary, driver, scratch):
     owner_cases(binary, driver, base)
     tail_cases(binary, driver, base)
     deletion_cases(binary, base)
+    takeover_after_settlement(binary, base)
+
+
+def takeover_after_settlement(binary, base):
+    """A takeover held across settlement cannot publish another successor."""
+    w = World(binary, base / "takeover-after-settlement")
+    c = Claim(w)
+    code, sealed = w.lookup(c.task, c.handover)
+    need(code == 0 and sealed.get("handover"), "named packet before takeover")
+    original = sealed["handover"]
+    need(digest_ok(original) and original["resumeStepId"] == "each"
+         and original["packet"]["contract"]["resumeStepId"] == "each",
+         "original sealed digest and resume step")
+    attempts = rows_of(w.store)["attempts"]
+    journals, launches = w.journals(), w.launches()
+    head_fields = ("generation", "revision", "version", "fence")
+    sealed_head = c.head()
+    need(tuple(sealed_head[key] for key in head_fields) == ("1", "3", "3", "1"), "sealed head counters")
+
+    binding = c.take_grant()
+    variables = {"input": {"taskId": c.task, "handoverId": None, "traits": None, "principal": None,
+                           "forceOrphan": False}}
+    held = c.serve(binding)
+    code, winner, claim_err = c.take(binding)
+    packet = {key: original[key] for key in ("handoverId", "digest", "resumeStepId")}
+    token = winner.get("heartbeatToken")
+    need(code == 0 and winner.get("errors") == [] and winner.get("attemptId") and winner.get("sessionId")
+         and token and winner.get("hostId") == "host-1" and winner.get("fence") == 2
+         and winner.get("heartbeatMs") == 15000 and winner.get("packet") == packet,
+         "one winning takeover returns the original packet and a lease")
+    check(TOKEN not in claim_err and token not in claim_err, "winning takeover stderr holds no credential")
+    claimed_head = c.head()
+    check(tuple(claimed_head[key] for key in head_fields) == ("2", "4", "4", "2"), "claimed head counters")
+    identity = (winner["attemptId"], winner["sessionId"], c.handover, 2, 2)
+    verifier = hashlib.sha256(token.encode()).digest()
+    columns = "attempt, session, handover_id, generation, lease_fence, phase, fence, verifier"
+    check(sql(w.store, f"SELECT {columns} FROM successors") == [(*identity, 1, 2, verifier)],
+          "one live successor matches the winning lease")
+
+    # The report provides synthetic step evidence. It does not execute the step.
+    snapshot = c.evidence(winner)
+    code, done, report_err = c.report(winner, snapshot, c.settle_grant(winner, snapshot))
+    need(code == 0 and done == {"taskState": "done", "handoverId": c.handover, "errors": []},
+         "winning lease settles the original handover")
+    check(TOKEN not in report_err and token not in report_err, "settlement stderr holds no credential")
+    settled_head = c.head()
+    check(tuple(settled_head[key] for key in head_fields) == ("2", "5", "5", "3"), "settled head counters")
+    settled_rows = rows_of(w.store)
+    settled_meta = sql(w.store, "SELECT * FROM meta")
+    check(sql(w.store, f"SELECT {columns}, receipt_verifier, receipt_revision, settle_decision != '' "
+                       "FROM successors") == [(*identity, 2, 3, b"", verifier, 5, 1)],
+          "one settled successor retains the original lease verifier in its receipt")
+    check(settled_rows["attempts"] == attempts and w.lookup(c.task, c.handover) == (0, sealed),
+          "settlement preserves the source attempt and named packet")
+
+    code, data, stale_err = c.post(held, TAKEOVER, variables)
+    conflict = {"attemptId": None, "sessionId": None, "fence": None, "hostId": None, "expiresAt": None,
+                "heartbeatToken": None, "heartbeatMs": None, "packet": None, "errors": [{"code": "conflict"}]}
+    check(code == 0 and data == {"takeoverTask": conflict}, "held takeover returns the exact conflict projection")
+    check(TOKEN not in stale_err and token not in stale_err, "held takeover stderr holds no credential")
+
+    check(c.head() == settled_head, "reopened head is unchanged after the held takeover")
+    code, reopened = w.lookup(c.task, c.handover)
+    check(code == 0 and reopened == sealed and digest_ok(reopened["handover"]),
+          "reopened named packet, digest and resume step are unchanged")
+    check(rows_of(w.store) == settled_rows and sql(w.store, "SELECT * FROM meta") == settled_meta,
+          "reopened rows retain exactly the settled successor and original receipt")
+    check(w.journals() == journals and w.launches() == launches, "no new journal or fixture launch")
 
 
 if __name__ == "__main__":
