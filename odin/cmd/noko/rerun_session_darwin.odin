@@ -24,8 +24,9 @@ operands are as for --rerun. Run P must be bound to the workflow ID by a typed
 execute or rerun. K sets the child budget and may not exceed the parent limit.
 Mutation: rerunSession(input: {workflowId: "ID", sessionId: "P", stepId: "S"})
   { result { accepted status diagnostics } sessionId status lineage { sessionId parentSessionId rootSessionId entryMode sourceStepId } }
-options.maxSteps may only assert K. preserveHistory true and managerSessionId
-are refused as UNSUPPORTED before any write.
+options.maxSteps may only assert K. preserveHistory true imports a verified
+linear literal/pass prefix through the selected final pass. managerSessionId
+is unsupported.
 `
 
 Session_Rerun_Schema :: struct {
@@ -50,6 +51,12 @@ Session_Rerun :: struct {
 	recovery_root: u64,
 	has_local_max: bool,
 	facts:         tr.Rerun_Facts,
+	prefix_facts:  tr.Rerun_Facts,
+	prefix_tuple:  cs.Rerun_Tuple,
+	prefix_identity: runhost.Identity_Record,
+	prefix_recovery_root: u64,
+	prefix_generation: u64,
+	prefix_max:    u32,
 	probes:        int,
 	status:        string, // the outcome the probe encodes
 }
@@ -214,6 +221,21 @@ session_rerun_probe :: proc(ctx, principal: rawptr, kind: gql.Op_Kind, field: st
 	return value, .None
 }
 
+@(private = "file")
+session_rerun_live :: proc(ctx: rawptr) -> bool {
+	server := cast(^Rerun_Server)ctx
+	if server == nil || rerun_expired(server) { return false }
+	host := session_rerun_of(server)
+	tuple := cs.Rerun_Tuple{
+		parent = server.req.parent, child = server.req.child, revision = server.authorized.revision,
+		step = server.req.step_id, grant = runhost.grant_fingerprint(server.req.has_grant, server.req.grant),
+	}
+	return host.prefix_tuple == tuple && server.authorized == tuple && server.requested == tuple &&
+		host.prefix_generation == server.ctl.generation && host.prefix_max == server.req.max_steps &&
+		host.prefix_facts == host.facts && host.prefix_identity == host.identity &&
+		host.prefix_recovery_root == host.recovery_root && server.req.root == server.root && server.req.has_grant
+}
+
 // Probe, decide, reserve every reply, then derive once.
 session_rerun_dispatch :: proc(host: ^Session_Rerun, principal: rawptr, body: []byte, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {
 	if host == nil || principal == nil || principal != rerun_principal(&host.serve.server) {
@@ -230,14 +252,23 @@ session_rerun_dispatch :: proc(host: ^Session_Rerun, principal: rawptr, body: []
 	replies: [5]gql.Response
 	defer typed_release(replies[:], allocator)
 	terminals := [3]tr.Terminal{.Succeeded, .Failed, .Cancelled}
+	facts: tr.Rerun_Facts
+	candidate := false
 	for terminal, i in terminals {
 		host.status, _ = tr.rerun_status(terminal)
 		replies[i] = typed_probe(&mounted, principal, body, lim, reserve, &host.probes)
 		if i == 0 {
 			if replies[0].outcome != .Data { return typed_take(&replies[0]), .None }
 			if !tr.probed_once(host.probes) { return gql.error_response(.Validation, allocator = allocator), .None }
-			if refusal := tr.decide_rerun(host.facts); refusal != .None { return typed_refusal(refusal, allocator), .None }
-		} else if !typed_probe_ok(replies[i], host.probes) {
+			facts = host.facts
+			decision := tr.decide_rerun_with_prefix(facts, {})
+			if decision.refusal == .None || (decision.refusal == .Unsupported &&
+			   facts.preserve && !facts.has_manager && !(facts.has_max_steps && !facts.has_local_max)) {
+				candidate = runhost.rerun_prefix_candidate(server.req, &host.identity, allocator)
+				if candidate { decision = tr.decide_rerun_with_prefix(facts, {state = .Candidate}) }
+			}
+			if decision.refusal != .None { return typed_refusal(decision.refusal, allocator), .None }
+		} else if !typed_probe_ok(replies[i], host.probes) || host.facts != facts {
 			return gql.error_response(.Resource_Limit, allocator = allocator), .None
 		}
 	}
@@ -252,8 +283,20 @@ session_rerun_dispatch :: proc(host: ^Session_Rerun, principal: rawptr, body: []
 	}
 	server.requested = server.authorized
 	server.requested.step = server.step
+	if candidate {
+		server.requested.grant = runhost.grant_fingerprint(server.req.has_grant, server.req.grant)
+		host.prefix_tuple, host.prefix_generation = server.authorized, server.ctl.generation
+		host.prefix_facts, host.prefix_max = facts, server.req.max_steps
+		host.prefix_identity, host.prefix_recovery_root = host.identity, host.recovery_root
+	}
 	server.dispatches += 1
 	guard := runhost.Rerun_Guard{admit = rerun_admit_proc, admit_ctx = rawptr(server), identity = &host.identity, accept_unsuccessful = true}
+	if candidate {
+		guard.prefix = runhost.Rerun_Prefix_Request{
+			facts = facts, revision = server.authorized.revision, recovery_root = host.recovery_root,
+			request_grant = server.requested.grant, live = session_rerun_live,
+		}
+	}
 	result := server.run(server.ctx, server.req, &guard)
 	confirmed := result.outcome == .Confirmed && result.child == server.req.child && server.admissions == 1 &&
 		cs.cs_rerun_settle(&server.ctl, server.ctl.generation, true, result.published)

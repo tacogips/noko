@@ -25,7 +25,8 @@ ATTR = "-custom-attribute:raven_checked,raven_wrap"
 VET = ["-vet", "-vet-packages:main,rerunevidence", ATTR]
 SEED = "12345"
 NAMED = ["join", "worker", "stale", "shadow", "missing", "bad_id", "denied", "grant_revoked", "competing",
-         "stale_parent", "uncertain_dispatch", "cancel", "duplicate_issue", "crash_between", "reopen_stable"]
+         "stale_parent", "uncertain_dispatch", "cancel", "duplicate_issue", "crash_between", "reopen_stable",
+         "prefix_stale_and_cut", "prefix_preserved_reopened", "prefix_fresh_limited"]
 # Mutant name, the named trace that must expose it and the field it must diverge at.
 MUTANTS = [
     ("stale_fallback", "stale", "admit"),

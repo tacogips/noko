@@ -28,6 +28,7 @@ one child ID has one winner. Injected faults keep the names and never repeat
 work. Stdlib only.
 """
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -808,6 +809,46 @@ def case_injected():
     check(got is None and tree(c.store) == after and len(c.launches()) - n <= 1, "a duplicate after a disconnect repeats nothing")
 
 
+def case_typed_prefix_damage():
+    spec = importlib.util.spec_from_file_location("typed_operations", ROOT / "tests/graphql_operations/check.py")
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+    h = ops.h
+    case = h.Case(RUN)
+    _, text, _ = ops.serve(BIN, ops.execute_args(case, "1", case.file(h.PURE)),
+                           ops.body(ops.MUTATION, {"input": {"workflowName": "demo", "maxSteps": 5}}))
+    _, state = h.status(BIN, case.store, "1")
+    if not check(state and state.get("terminal", {}).get("cause") == "succeeded", f"typed prefix source: {text}"):
+        return
+    _, text, data = ops.serve(BIN, ops.rerun_args(case, "2", "1", str(state["revision"]), "--max-steps", "1"),
+        ops.body(ops.RERUN, {"input": {"workflowId": "demo-1", "sessionId": "1", "stepId": "end"},
+                           "options": {"preserveHistory": True, "maxSteps": 1}}))
+    if not check((data.get("data") or {}).get("rerunSession", {}).get("status") == "completed",
+                 f"one local budget slot permits the typed suffix: {text}"):
+        return
+    lineage_args = ["workflow", "serve", "--lineage", "2", "--store", case.store, "--once"]
+    _, text, data = ops.serve(BIN, lineage_args, lineage_doc("2"))
+    raw = (data.get("data") or {}).get("sessionLineage")
+    check(raw is not None and json.loads(raw)["counts"]["imports"] == "1", "V2 GraphQL lineage reads the verified prefix")
+    manifest = case.store / "h-0000000000000002" / "lineage"
+    original = manifest.read_bytes()
+    altered = bytearray(original)
+    altered[580 + 140] ^= 1  # issue revision of the first imported closure
+    altered[-32:] = hashlib.sha256(altered[:-32]).digest()
+    manifest.write_bytes(altered)
+    before = h.tree(case.store)
+    _, text, data = ops.serve(BIN, lineage_args, lineage_doc("2"))
+    check(ops.error_code(data) == "RESOLVER", f"V2 GraphQL lineage refuses the damaged manifest: {text}")
+    code, _, _ = h.cli(BIN, ["workflow", "resume", "--store", case.store, "--run-id", "2"])
+    after = h.tree(case.store)
+    check(code != 0 and all(before.get(path) == after.get(path) for path in before if path != "owner.lock"),
+          "damaged imported history is not repaired from original source rows")
+    manifest.write_bytes(original)
+    _, _, data = ops.serve(BIN, lineage_args, lineage_doc("2"))
+    check((data.get("data") or {}).get("sessionLineage") == raw and not h.FAILURES,
+          "restoring the exact sealed manifest restores the shared projection")
+
+
 def cleanup():
     for case_dir in RUN.glob("case*"):
         home = case_dir / "home"
@@ -829,7 +870,8 @@ def main():
     try:
         for name, fn in (("usage", case_usage), ("token_framing", case_token_framing),
                          ("derive_and_reopen", case_derive_and_reopen), ("refusals", case_refusals), ("blocked", case_blocked),
-                         ("damage", case_damage), ("race", case_race), ("injected", case_injected)):
+                         ("damage", case_damage), ("typed_prefix_damage", case_typed_prefix_damage),
+                         ("race", case_race), ("injected", case_injected)):
             before = len(FAILURES)
             fn()
             print(f"{'ok  ' if len(FAILURES) == before else 'FAIL'} {name} ({Path(BIN).parent.name})", flush=True)

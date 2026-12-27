@@ -100,16 +100,14 @@ report_select :: proc(out: ^Report, status: Select_Status) {
 	report_error(out, select_code(status.reason))
 }
 
-// The workspaces, input copy and work value are all provisioned before any
-// durable name exists.
+// Allocate the execution pair after selection has released its replay pair.
 @(private)
-derive_provision :: proc(s: ^Session, a: mem.Allocator) -> (w: ^Derive_Work, ok: bool) {
+derive_provision :: proc(s: ^Session) -> bool {
 	err: mem.Allocator_Error
-	if s.ws_a, err = new(rs.Workspace, a); err != nil {return nil, false}
-	if s.ws_b, err = new(rs.Workspace, a); err != nil {return nil, false}
-	if s.input_copy, err = make([]u8, fr.MAX_JOINED_BYTES, a); err != nil {return nil, false}
-	if w, err = new(Derive_Work, a); err != nil {return nil, false}
-	return w, true
+	if s.ws_a, err = new(rs.Workspace, s.a); err != nil {return false}
+	if s.ws_b, err = new(rs.Workspace, s.a); err != nil {return false}
+	if s.input_copy, err = make([]u8, fr.MAX_JOINED_BYTES, s.a); err != nil {return false}
+	return true
 }
 
 // The parent binding and source are immutable files of the admitted parent.
@@ -156,14 +154,24 @@ derive_seal :: proc(s: ^Session, w: ^Derive_Work, sel: ^Selection, parent: rs.He
 	}
 	// The sealed lineage rechecks the chosen budget against the seeded base.
 	if req.max_steps != 0 {w.lineage.limit = req.max_steps}
+	if w.prefix != nil {w.lineage.prefix = w.prefix.witness}
 	if !selection_lineage(sel, &w.lineage) {return {}, false}
 	limit, admitted := tr.rerun_limit(req.max_steps, parent.limit, w.lineage.base_used)
 	if !admitted || limit != w.lineage.limit {return {}, false}
 	binding, manifest, built := derived_binding_build(w.lineage, s.rule)
 	if !built {return {}, false}
 	s.binding_bytes, w.manifest = binding, manifest
-	if r := derived_seed_reconstruct(&w.derived, s.root_fd, s.device, s.binding_bytes[:], w.manifest[:], s.plan); r != .None {return {}, false}
-	return lineage_header(&w.lineage, w.manifest[:], s.rule)
+	sealed_header, valid := lineage_header(&w.lineage, w.manifest[:], s.rule)
+	if !valid {return {}, false}
+	if w.prefix != nil {
+		if boot != w.prefix.hops[0].parent.info.boot {return {}, false}
+		if !derived_seed_pure(&w.derived, &w.lineage, sealed_header, s.rule, lineage_digest(w.manifest[:]), s.plan) {
+			return {}, false
+		}
+	} else if r := derived_seed_reconstruct(&w.derived, s.root_fd, s.device, s.binding_bytes[:], w.manifest[:], s.plan); r != .None {
+		return {}, false
+	}
+	return sealed_header, true
 }
 
 @(private)
@@ -220,14 +228,18 @@ rerun_derive_with :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Pl
 	s.result_ctx.host_fd = -1
 	s.identity = {run_id = req.child}
 	s.expected = expected
+	if guard != nil {
+		if prefix, supplied := guard.prefix.?; supplied {s.expected = prefix.revision}
+	}
 	released := false
 	defer if !released {cleanup_session(s)}
-	w, provisioned := derive_provision(s, a)
+	w, work_error := new(Derive_Work, a)
 	defer if w != nil {
+		prefix_release(&w.prefix, a)
 		mem.zero_explicit(w, size_of(Derive_Work))
 		free(w, a)
 	}
-	if !provisioned {
+	if work_error != .None || ((guard == nil || guard.prefix == nil) && !derive_provision(s)) {
 		report_error(out, "out_of_memory")
 		return 1
 	}
@@ -272,11 +284,18 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		set_store_error(out, ist.reason, ist.phase)
 		return
 	}
-	sel, status := rerun_select(Select_Request{
-		root = req.root, owner = &s.owner, token = s.token, parent = req.parent, step_id = req.step_id,
+	select_req := Select_Request{
+		root = req.root, owner = &s.owner, token = s.token, parent = req.parent, step_id = req.step_id, max_steps = req.max_steps,
 		// Only the CLI may show a blocker. A guarded caller gets no detail.
 		disclose = s.rguard == nil, has_grant = req.has_grant, grant = req.grant,
-	}, s.a)
+	}
+	sel: ^Selection
+	status: Select_Status
+	if s.rguard != nil && s.rguard.prefix != nil {
+		sel, status = derive_prefix_select(s, w, select_req, req.child)
+	} else {
+		sel, status = rerun_select(select_req, s.a)
+	}
 	result.select = status
 	result.disclosure = status.disclosure
 	if status.reason != .None {
@@ -327,12 +346,21 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 	apply_access_rule(plan, s.rule)
 	// The child never inherits a live capability. The supplied grant must
 	// reproduce exactly the fingerprint the parent sealed.
-	grant := grant_fingerprint(req.has_grant, req.grant)
-	if !rerun_grant_matches(plan, req.has_grant, req.grant, fingerprint) {
+	request_grant := grant_fingerprint(req.has_grant, req.grant)
+	has_effective, effective := req.has_grant, req.grant
+	if w.prefix != nil {
+		if _, _, _, pure := rs.derived_pure_path(plan, sel.step); !pure {
+			report_error(out, "denied")
+			return
+		}
+		has_effective, effective = false, {}
+	}
+	grant := grant_fingerprint(has_effective, effective)
+	if !rerun_grant_matches(plan, has_effective, effective, fingerprint) {
 		report_error(out, "denied")
 		return
 	}
-	s.has_grant, s.grant, s.binding_fp = req.has_grant, req.grant, grant
+	s.has_grant, s.grant, s.binding_fp = has_effective, effective, grant
 	if refuse_access(s, out, plan) {return}
 	header, sealed := derive_seal(s, w, sel, parent, grant, now, boot, req)
 	if !sealed {
@@ -340,6 +368,10 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		return
 	}
 	s.header, s.identity = header, header.identity
+	if w.prefix != nil && !derive_provision(s) {
+		report_error(out, "out_of_memory")
+		return
+	}
 	if !make_pool(s, now, header.deadline_ms) {
 		report_error(out, "out_of_memory")
 		return
@@ -351,7 +383,7 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 	if s.rguard != nil {
 		s.rguard.observed = Rerun_Observed{
 			parent = sel.parent, child = header.identity.run_id, revision = sel.revision,
-			step = req.step_id, grant = grant, source_verified = true,
+			step = req.step_id, grant = request_grant, source_verified = true,
 		}
 	}
 	if !publish_child(s, w, header, out) {return}
@@ -420,6 +452,19 @@ derived_rebuild :: proc(s: ^Session, header: rs.Header, summary: st.Summary) -> 
 	pinned: Pinned_Manifest
 	if status.reason = derived_manifest_open(s.host_fd, s.device, &s.binding_bytes, &pinned); status.reason != .None {return}
 	defer derived_manifest_close(&pinned)
-	if status.reason = derived_seed_reconstruct(seed, s.root_fd, s.device, s.binding_bytes[:], derived_manifest_slice(&pinned), s.plan); status.reason != .None {return}
+	lineage, valid := lineage_decode(pinned.bytes[:])
+	if !valid {status.reason = .Bad_Result; return}
+	if lineage.prefix.mode != .Invalid {
+		value, bound := derived_binding_check(s.binding_bytes[:], pinned.bytes[:], header.identity.definition, lineage.grant)
+		if !bound {status.reason = .Bad_Result; return}
+		status.reason = derived_prefix_reconstruct(seed, s.root_fd, s.device, s.binding_bytes[:], pinned.bytes[:], s.plan,
+			header, value, &lineage, &s.owner, s.token, s.a)
+		if status.reason == .None && !derived_manifest_unchanged(s.host_fd, s.device, &pinned) {
+			status.reason = .Stale
+		}
+	} else {
+		status.reason = derived_seed_reconstruct(seed, s.root_fd, s.device, s.binding_bytes[:], derived_manifest_slice(&pinned), s.plan)
+	}
+	if status.reason != .None {return}
 	return st.rebuild_derived(&s.owner, s.token, header, s.binding, seed.seed, summary.revision, summary.digest, result_reader, &s.result_ctx, s.ws_a, s.ws_b)
 }

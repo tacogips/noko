@@ -16,6 +16,7 @@ incomplete. The missing paths are printed as UNCOVERED lines with the exact
 recommendation, and are never skipped silently.
 """
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -41,7 +42,10 @@ for path in (BIN, DRIVER):
     if not os.access(path, os.X_OK):
         sys.exit(f"missing executable {path}")
 WORK = Path(tempfile.mkdtemp(prefix="rerun-evidence-", dir=RUN))
-ENV = {"PATH": "/usr/bin:/bin"}
+PRIVATE_PROCESS_HOME = WORK / "home"
+PRIVATE_PROCESS_HOME.mkdir()
+ENV = {"PATH": "/usr/bin:/bin", "HOME": str(PRIVATE_PROCESS_HOME),
+       "TMPDIR": str(WORK), "TMP": str(WORK), "TEMP": str(WORK)}
 FAST = 60
 SECRET = "SYNTH-SECRET"
 
@@ -856,6 +860,230 @@ def case_faults():
     check(changed == {str(host(d.store, 1) / "binding")}, f"the race changed exactly the parent binding: {sorted(changed)}")
 
 
+def case_verified_prefix_cuts():
+    spec = importlib.util.spec_from_file_location("typed_operations", ROOT / "tests/graphql_operations/check.py")
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+    h = ops.h
+    for cut, selected in (("rerun_after_reserve", False), ("rerun_after_stage", False),
+                          ("prefix_before_select", False), ("before_initial_receipt", True),
+                          ("after_create", True), ("rerun_ack_lost", True)):
+        case = h.Case(h.RUN)
+        _, text, _ = ops.serve(BIN, ops.execute_args(case, "1", case.file(h.PURE)),
+                               ops.body(ops.MUTATION, {"input": {"workflowName": "demo", "maxSteps": 5}}))
+        _, state = h.status(BIN, case.store, "1")
+        if not check(state and state.get("terminal", {}).get("cause") == "succeeded", f"{cut}: source settled: {text}"):
+            continue
+        before = snapshot(host(case.store, 1), journal_dir(case.store, 1))
+        argv = ops.rerun_args(case, "2", "1", str(state["revision"]))
+        doc = ops.body(ops.RERUN, {"input": {"workflowId": "demo-1", "sessionId": "1", "stepId": "end"},
+                                 "options": {"preserveHistory": True}})
+        fault = "RH_FAULT_POINT" if cut == "rerun_ack_lost" else "RH_CRASH_POINT"
+        with h.one_shot.Host([DRIVER, *map(str, argv)], {**h.ENV, fault: cut}, h.RUN, token=h.tok()) as server:
+            if not check(server.port is not None, f"{cut}: typed driver announces"):
+                continue
+            trip = server.round_trip(doc)
+            exit_code, error = trip.code, trip.err
+        if cut == "rerun_ack_lost":
+            data = json.loads(trip.body) if trip.body else {}
+            check(ops.error_code(data) == "RESOLVER", "selected cut with lost ack returns redacted RESOLVER")
+        else:
+            check(exit_code == 42, f"{cut}: cut terminates the driver, got {exit_code} {error[:120]}")
+        selected_path = journal_dir(case.store, 2) / "journal"
+        check(selected_path.exists() == selected, f"{cut}: expected journal selection is observed")
+        if selected_path.exists():
+            check(not ops.journal_records(case.store, "2"), f"{cut}: selection creates evidence and no starts")
+        resume = ["workflow", "resume", "--store", case.store, "--run-id", "2"]
+        code, _, _ = h.cli(BIN, resume)
+        if selected:
+            check(code == 0, f"{cut}: owner reconciles selected child")
+            if selected_path.exists():
+                settled = selected_path.read_bytes()
+                check([r[96] for r in ops.journal_records(case.store, "2")] == [0, 1, 3],
+                      f"{cut}: recovery committed one suffix closure")
+                again, _, _ = h.cli(BIN, resume)
+                check(again == 0 and settled == selected_path.read_bytes(), f"{cut}: repeated recovery is inert")
+        else:
+            check(code != 0 and not selected_path.exists(), f"{cut}: precommit reservation never resumes")
+        _, _, data = ops.serve(BIN, argv, doc)
+        check(ops.error_code(data) == "RESOLVER", f"{cut}: duplicate ID cannot publish another child")
+        check(snapshot(host(case.store, 1), journal_dir(case.store, 1)) == before, f"{cut}: source remains byte-identical")
+    check(not h.FAILURES, f"typed fixture harness assertions passed: {h.FAILURES}")
+
+
+def case_prefix_unrelated_review():
+    """Keep a real accepted review in the store while fencing a missing grandparent."""
+    spec = importlib.util.spec_from_file_location("typed_prefix_review_operations", ROOT / "tests/graphql_operations/check.py")
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+    h = ops.h
+    case = h.Case(h.RUN)
+    sys.path.insert(0, str(ROOT / "odin/planhost/tests"))
+    from review_persist_prod import FINDING, Mode, Prod
+    mode = Mode("prefix-review", BIN, WORK)
+    review = Prod(WORK, "unrelated-review", {"reviews": [FINDING]})
+    review.store = case.store
+    exit_code, raw, error = mode.go(review, 41, steps=6)
+    if not check(exit_code == 0 and json.loads(raw).get("accepted"), f"offline unrelated review accepted: {error[:120]!r}"):
+        return
+    review_snapshot = snapshot(host(case.store, 41), journal_dir(case.store, 41))
+    review_effects = review.effect_lines()
+    _, _, _ = ops.serve(BIN, ops.execute_args(case, "1", case.file(h.PURE)),
+                       ops.body(ops.MUTATION, {"input": {"workflowName": "demo", "maxSteps": 5}}))
+    _, parent = h.status(BIN, case.store, "1")
+    if not check(parent and parent.get("terminal", {}).get("cause") == "succeeded", "typed root has one verified cut"):
+        return
+
+    def document(parent_id):
+        return ops.body(ops.RERUN, {"input": {"workflowId": "demo-1", "sessionId": parent_id, "stepId": "end"},
+                                    "options": {"preserveHistory": True}})
+
+    _, _, first = ops.serve(BIN, ops.rerun_args(case, "2", "1", str(parent["revision"])), document("1"))
+    if not check((first.get("data") or {}).get("rerunSession", {}).get("status") == "completed",
+                 "unrelated acceptance grants nothing and does not block the real cut"):
+        return
+    _, second = h.status(BIN, case.store, "2")
+    args = ops.rerun_args(case, "3", "2", str(second["revision"]))
+    receipt = host(case.store, 1) / "receipt"
+    held = receipt.with_name("withheld-publisher")
+    with h.Host(BIN, args, h.tok()) as server:
+        if not check(server.port is not None, "two-hop preserving request announces with an intact root"):
+            return
+        receipt.rename(held)
+        try:
+            before = h.tree(case.store)
+            _, _, refused = h.parse(server.post(document("2")))
+            server.finish()
+            after = h.tree(case.store)
+            check(ops.error_code(refused) == "RESOLVER" and names_absent(case.store, 3),
+                  "missing grandparent publisher refuses before creating either child name")
+            check(all(after.get(path) == value for path, value in before.items() if path != "owner.lock"),
+                  "pre-reservation refusal preserves every unaffected file")
+        finally:
+            held.rename(receipt)
+    _, _, repaired = ops.serve(BIN, args, document("2"))
+    check((repaired.get("data") or {}).get("rerunSession", {}).get("status") == "completed",
+          "restoring the actual publisher admits the same child ID")
+    check(snapshot(host(case.store, 41), journal_dir(case.store, 41)) == review_snapshot and
+          review.effect_lines() == review_effects and not h.FAILURES,
+          "accepted review and its physical worker counts are unchanged")
+
+
+def case_prefix_ancestor_mutation():
+    """An unchanged native oracle must catch a production fence omission."""
+    tree = WORK / "prefix-ancestor-mutant"
+    shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True,
+                    ignore=shutil.ignore_patterns(".raven", "*.bin", "proofs"))
+    for shared in ("vendor", "examples", "tests"):
+        (tree / shared).symlink_to(ROOT / shared)
+    target = tree / "odin/runhost/rerun_publish_darwin.odin"
+    text = target.read_text()
+    anchor = "ancestors := prefix_unchanged(w.prefix, w.prefix_req, w.recheck[:])"
+    if not check(text.count(anchor) == 1, "omitted ancestor fence has one production anchor"):
+        return
+    target.write_text(text.replace(anchor,
+        "ancestors := s.host_fd >= 0 || prefix_unchanged(w.prefix, w.prefix_req, w.recheck[:])"))
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_modes
+    fixture = tree / "fixture"
+    fixture.mkdir()
+    (fixture / ".raven").mkdir()
+    isolated_home = fixture / "home"
+    isolated_home.mkdir()
+    witness = "forged_ancestor_zero_dispatch"
+    for label, package, expected in (("faulty", tree / "odin/runhost", 1),
+                                     ("restored", ROOT / "odin/runhost", 0)):
+        command = ["odin", "test", str(package), *check_modes.plain(), "-debug",
+                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
+                   f"-define:ODIN_TEST_NAMES=runhost.{witness}", f"-out:{tree / label}"]
+        result = subprocess.run(command, cwd=fixture, capture_output=True, text=True, timeout=120,
+                                env={**os.environ, "HOME": str(isolated_home)})
+        output = result.stdout + result.stderr
+        log = tree / f"{label}.log"
+        log.write_text(output + f"\n[exit {result.returncode}]\n")
+        print(f"ancestor fence {label}: exit {result.returncode} log {log}", flush=True)
+        check(result.returncode == expected and "Finished 1 test" in output,
+              f"ancestor fence {label} reaches the unchanged native oracle")
+        if expected:
+            check("ancestor substitution immediately before selection refused" in output,
+                  "the missing fence diverges at the final selection assertion")
+
+
+    # Reuse the isolated copy for an observation-only driver. Install the
+    # restored publisher before recording successful right consumption in the
+    # coordinator, so the trace is independent of its committed journal.
+    target.write_text(text)
+    dispatch = tree / "odin/cmd/noko/rerun_session_darwin.odin"
+    production = dispatch.read_text()
+    import_anchor = 'import tr "../../typedrun"'
+    entry_anchor = 'session_rerun_dispatch :: proc(host: ^Session_Rerun, principal: rawptr, body: []byte, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {'
+    if not check(production.count(import_anchor) == 1 and production.count(entry_anchor) == 1,
+                 "observer has one typed dispatch envelope"):
+        return
+    production = production.replace(import_anchor, import_anchor + '\nimport st "../../runstore"')
+    dispatch.write_text(production.replace(entry_anchor, entry_anchor +
+        "\n\tst.probe_begin()\n\tdefer st.probe_end()"))
+    coordinator = tree / "odin/runhost/coordinator.odin"
+    production = coordinator.read_text()
+    anchor = "\tif !fr.kind_traits(kind).recorded {"
+    if not check(production.count(anchor) == 1, "one observation site follows successful right consumption"):
+        return
+    coordinator.write_text(production.replace(anchor, """
+	when RUNHOST_DRIVER {
+		step_index := id_hex(u64(key.ticket.step))
+		label: [17]u8
+		copy(label[:16], step_index[:])
+		st.probe_note("prefix-start", s.host_fd, cstring(&label[0]))
+	}
+""" + anchor))
+    observed = tree / "observed"
+    command = ["odin", "build", str(tree / "odin/cmd/noko"), *check_modes.plain(), "-debug",
+               "-define:RUNHOST_DRIVER=true", f"-out:{observed}"]
+    built = subprocess.run(command, cwd=tree, capture_output=True, text=True, timeout=120)
+    build_log = tree / "start-observer-build.log"
+    build_log.write_text(built.stdout + built.stderr + f"\n[exit {built.returncode}]\n")
+    print(f"prefix start observer build: exit {built.returncode} log {build_log}", flush=True)
+    if not check(built.returncode == 0, "right-consumption observer links the restored production coordinator"):
+        return
+    case_prefix_start_observation(observed)
+
+
+def case_prefix_start_observation(observed):
+    spec = importlib.util.spec_from_file_location("typed_prefix_start_operations", ROOT / "tests/graphql_operations/check.py")
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+    h = ops.h
+    case = h.Case(h.RUN)
+    _, _, _ = ops.serve(BIN, ops.execute_args(case, "1", case.file(h.PURE)),
+                       ops.body(ops.MUTATION, {"input": {"workflowName": "demo", "maxSteps": 5}}))
+    _, state = h.status(BIN, case.store, "1")
+    if not check(state and state.get("terminal", {}).get("cause") == "succeeded", "start observer source settled"):
+        return
+    for parent, child, preserve in (("1", "2", True), ("2", "3", True), ("2", "4", False)):
+        _, state = h.status(BIN, case.store, parent)
+        access_log = case.dir / f"starts-{child}.log"
+        args = ops.rerun_args(case, child, parent, str(state["revision"]))
+        doc = ops.body(ops.RERUN, {"input": {"workflowId": "demo-1", "sessionId": parent, "stepId": "end"},
+                                 "options": {"preserveHistory": preserve}})
+        with h.one_shot.Host([str(observed), *map(str, args)], {**h.ENV, "RH_ACCESS_LOG": str(access_log)},
+                             h.RUN, token=h.tok()) as server:
+            trip = server.round_trip(doc)
+        data = json.loads(trip.body) if trip.body else {}
+        if not check((data.get("data") or {}).get("rerunSession", {}).get("status") == "completed",
+                     f"observed typed child {child} completes: {trip.body}"):
+            return
+        log = access_log.read_text().splitlines()
+        check(len(log) >= 2 and log[0] == "start" and log[-1] == f"done\t{len(log) - 2}",
+              f"child {child} completed the private observation log")
+        observed_starts = [line.split("\t", 1)[1] for line in log if line.startswith("prefix-start\t")]
+        committed_steps = [int.from_bytes(r[181:185], "little") for r in ops.journal_records(case.store, child)
+                           if r[96] == 1]
+        check(len(observed_starts) == 1 and len(committed_steps) == 1 and
+              observed_starts[0].endswith(f"/h-{int(child):016x}/{committed_steps[0]:016x}") and
+              committed_steps == [1] and not (case.home / "launches.log").exists(),
+              f"child {child} independently consumes only the committed suffix right")
+
+
 def case_probes():
     r = run(["workflow", "rerun", "--help"])
     check(r.returncode == 0, "real binary routes workflow rerun")
@@ -869,7 +1097,8 @@ def case_probes():
 def main():
     try:
         for case in (case_probes, case_usage_and_selection, case_join_and_worker, case_equal_and_renamed,
-                     case_worker_tamper, case_concurrency_cancel_kill, case_driver, case_faults):
+                     case_worker_tamper, case_concurrency_cancel_kill, case_driver, case_faults, case_verified_prefix_cuts,
+                     case_prefix_unrelated_review, case_prefix_ancestor_mutation):
             print(f"case {case.__name__}", flush=True)
             try:
                 case()

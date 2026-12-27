@@ -198,6 +198,66 @@ theorem hidden_discloses_nothing (r : Except (Nat × Option Outcome) (List Nat))
   unfold disclose
   split <;> simp
 
+/-- An admitted linear route supplies a unique path and an in-range cut.
+    Successful publishers are selected by the existing latest-attempt rule. -/
+theorem accepted_prefix (history : Nat → List Att) (path : List Nat) (cut : Nat)
+    (unique : path.Nodup) (rows : List (Nat × Att))
+    (ok : project (fun step => carry (history step)) (path.take cut) = some rows) :
+    rows.map Prod.fst = path.take cut ∧ (rows.map Prod.fst).Nodup ∧
+    ∀ row ∈ rows, latest (history row.1) = some row.2 ∧ row.2.2 = .success := by
+  have order := project_map_fst _ _ _ ok
+  refine ⟨order, ?_, ?_⟩
+  · rw [order]
+    exact unique.sublist (List.take_sublist _ _)
+  · intro row present
+    exact carry_is_latest_success _ _ (project_origin _ _ _ ok row present)
+
+def authorizedRows (eligible : Nat × Att → Bool) (rows : List (Nat × Att)) :=
+  rows.filter eligible
+
+theorem authorization_filters_exactly (eligible : Nat × Att → Bool)
+    (rows : List (Nat × Att)) (row : Nat × Att) :
+    row ∈ authorizedRows eligible rows ↔ row ∈ rows ∧ eligible row = true := by
+  simp [authorizedRows]
+
+structure Installed where
+  ready : Option Nat
+  used : Nat
+  starts : Nat
+
+def install (target base : Nat) (records : List Bool) : Installed :=
+  records.foldl (fun state localStart =>
+    if localStart then ⟨none, state.used + 1, state.starts + 1⟩ else state)
+    ⟨some target, base, 0⟩
+
+theorem install_counts (target base : Nat) (localRecords : List Bool) :
+    (install target base localRecords).used = base + executed localRecords ∧
+    (install target base localRecords).starts = executed localRecords := by
+  have counts (state : Installed) (records : List Bool) :
+      let result := records.foldl (fun state localStart =>
+        if localStart then ⟨none, state.used + 1, state.starts + 1⟩ else state) state
+      result.used = state.used + executed records ∧
+      result.starts = state.starts + executed records := by
+    induction records generalizing state with
+    | nil => simp [executed]
+    | cons start tail ih =>
+      cases start
+      · simpa [executed] using ih state
+      · simpa [executed, Nat.add_assoc, Nat.add_comm 1] using
+          ih ⟨none, state.used + 1, state.starts + 1⟩
+  simpa [install] using counts ⟨some target, base, 0⟩ localRecords
+
+theorem installed_prefix_counts (target base count : Nat) (localRecords : List Bool) :
+    let state := install target base (List.replicate count false ++ localRecords)
+    state.used = base + executed localRecords ∧ state.starts = executed localRecords := by
+  simpa only [imports_add_zero] using install_counts target base (List.replicate count false ++ localRecords)
+
+theorem installed_prefix_ready (target base count : Nat) :
+    install target base (List.replicate count false) = ⟨some target, base, 0⟩ := by
+  induction count with
+  | zero => rfl
+  | succ n ih => simpa [install, List.replicate_succ] using ih
+
 -- Runnable boundary vectors, checked against the Odin tests.
 #eval disclose true (decideSlots [(0, .success), (1, .success), (1, .failure)] [0, 1])
 #eval disclose false (decideSlots [(0, .success), (1, .success), (1, .failure)] [0, 1])

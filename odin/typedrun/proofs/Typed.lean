@@ -30,6 +30,206 @@ theorem rerun_accept_binds (w s t a p g m l e : Bool)
   revert ok
   cases w <;> cases s <;> cases t <;> cases a <;> cases p <;> cases g <;> cases m <;> cases l <;> cases e <;> decide
 
+inductive ImportMode where
+  | fresh | preserve
+  deriving DecidableEq
+
+structure PrefixEvidence where
+  identity : Bool
+  linear : Bool
+  attempts : Bool
+  receipts : Bool
+  results : Bool
+  provenance : Bool
+  revision : Bool
+  owner : Bool
+  atomicImport : Bool
+
+inductive HistoryState where
+  | unchecked | candidate | measured (e : PrefixEvidence)
+
+inductive RerunDecision where
+  | refused (r : Refusal)
+  | needsOwner
+  | accepted (mode : ImportMode)
+  deriving DecidableEq
+
+def verified (e : PrefixEvidence) : Bool :=
+  e.identity && e.linear && e.attempts && e.receipts && e.results &&
+    e.provenance && e.revision && e.owner && e.atomicImport
+
+def finishDecision (r : Refusal) (onAccept : RerunDecision) : RerunDecision :=
+  if r = .accept then onAccept else .refused r
+
+def decideWithPrefix (w s t manager preserve budget hasMax localMax equal : Bool)
+    (history : HistoryState) : RerunDecision :=
+  let unchecked := match history with
+    | .unchecked => true
+    | _ => false
+  finishDecision (decideRerun w s t manager (preserve && unchecked) budget hasMax localMax equal)
+    (if !preserve then .accepted .fresh
+     else match history with
+       | .unchecked => .refused .unsupported
+       | .candidate => .needsOwner
+       | .measured e => if verified e then .accepted .preserve else .refused .resolver)
+
+def uncheckedDecision (r : Refusal) : RerunDecision :=
+  finishDecision r (.accepted .fresh)
+
+theorem unchecked_agrees (w s t a p g m l e : Bool) :
+    decideWithPrefix w s t a p g m l e .unchecked =
+      uncheckedDecision (decideRerun w s t a p g m l e) := by
+  cases p
+  · rfl
+  · cases g <;> unfold decideWithPrefix uncheckedDecision finishDecision decideRerun <;> simp
+
+theorem fresh_ignores_history (w s t a g m l e : Bool) (h : HistoryState) :
+    decideWithPrefix w s t a false g m l e h =
+      uncheckedDecision (decideRerun w s t a false g m l e) := rfl
+
+theorem preserve_requires_all_evidence (w s t a p g m l e : Bool) (h : HistoryState)
+    (accepted : decideWithPrefix w s t a p g m l e h = .accepted .preserve) :
+    p = true ∧ ∃ v, h = .measured v ∧
+      (w = true ∧ s = true ∧ t = true ∧ a = false ∧ m = l ∧ (l = true → e = true)) ∧
+      (v.identity = true ∧ v.linear = true ∧ v.attempts = true ∧ v.receipts = true ∧
+       v.results = true ∧ v.provenance = true ∧ v.revision = true ∧ v.owner = true ∧ v.atomicImport = true) := by
+  cases p
+  · rw [fresh_ignores_history] at accepted
+    unfold uncheckedDecision finishDecision at accepted
+    split at accepted <;> contradiction
+  · cases h with
+    | unchecked =>
+      rw [unchecked_agrees] at accepted
+      unfold uncheckedDecision finishDecision at accepted
+      split at accepted <;> contradiction
+    | candidate =>
+      unfold decideWithPrefix finishDecision at accepted
+      simp only [Bool.and_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at accepted
+      split at accepted <;> contradiction
+    | measured v =>
+      unfold decideWithPrefix finishDecision at accepted
+      simp only [Bool.and_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at accepted
+      split at accepted
+      · rename_i base
+        have binds := rerun_accept_binds w s t a false g m l e base
+        split at accepted
+        · rename_i allVerified
+          exact ⟨rfl, v, rfl, ⟨binds.1, binds.2.1, binds.2.2.1, binds.2.2.2.1,
+            binds.2.2.2.2.2.1, binds.2.2.2.2.2.2⟩,
+            by simpa [verified, Bool.and_eq_true, and_assoc] using allVerified⟩
+        · contradiction
+      · contradiction
+
+theorem verified_true_selects_import (w s t manager badBudget hasMax localMax equal : Bool)
+    (ev : PrefixEvidence)
+    (request : decideRerun w s t manager false badBudget hasMax localMax equal = .accept)
+    (evidence : verified ev = true) :
+    decideWithPrefix w s t manager true badBudget hasMax localMax equal (.measured ev) =
+      .accepted .preserve := by
+  unfold decideWithPrefix
+  simp only [Bool.and_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte, evidence]
+  rw [request]
+  rfl
+
+def selectPrefix (live unchanged vacant : Bool) (mode : ImportMode)
+    (expected observed : List Nat) : Option (List Nat) :=
+  if live && unchanged && vacant then
+    match mode with
+    | .fresh => if observed.isEmpty then some [] else none
+    | .preserve =>
+      if expected ≠ [] ∧ expected.length ≤ 3 ∧ expected.Nodup ∧ expected = observed
+      then some observed else none
+  else none
+
+theorem selection_preserves_order (live unchanged vacant : Bool) (expected observed rows : List Nat)
+    (selected : selectPrefix live unchanged vacant .preserve expected observed = some rows) :
+    live = true ∧ unchanged = true ∧ vacant = true ∧ rows = expected := by
+  simp only [selectPrefix] at selected
+  split at selected
+  · rename_i authority
+    split at selected
+    · rename_i valid
+      injection selected with same
+      rcases (by simpa [Bool.and_eq_true, and_assoc] using authority : live = true ∧ unchanged = true ∧ vacant = true) with ⟨l, u, v⟩
+      exact ⟨l, u, v, same.symm.trans valid.2.2.2.symm⟩
+    · contradiction
+  · contradiction
+
+-- The import initializer creates evidence entries and never adds dispatches.
+def installPrefix (rows : List Nat) (starts : Nat) : List Nat × Nat := (rows, starts)
+
+theorem import_creates_no_starts (rows : List Nat) (starts : Nat) :
+    (installPrefix rows starts).2 = starts := rfl
+
+structure SeededPrefix where
+  imports : List Nat
+  ready : Option Nat
+  used : Nat
+  starts : Nat
+
+def seededPrefix (target base : Nat) (rows : List Nat) : SeededPrefix :=
+  ⟨(installPrefix rows 0).1, some target, base, (installPrefix rows 0).2⟩
+
+def appendLocal (seed : SeededPrefix) (localSteps : List Nat) : SeededPrefix :=
+  localSteps.foldl
+    (fun state _ => { state with ready := none, used := state.used + 1, starts := state.starts + 1 })
+    seed
+
+theorem append_local_counts (seed : SeededPrefix) (localSteps : List Nat) :
+    (appendLocal seed localSteps).used = seed.used + localSteps.length ∧
+    (appendLocal seed localSteps).starts = seed.starts + localSteps.length := by
+  induction localSteps generalizing seed with
+  | nil => simp [appendLocal]
+  | cons step rest ih =>
+    simpa [appendLocal, Nat.add_assoc, Nat.add_comm 1] using
+      ih { seed with ready := none, used := seed.used + 1, starts := seed.starts + 1 }
+
+theorem published_prefix_has_only_suffix_right (live unchanged vacant : Bool)
+    (expected observed rows : List Nat) (target base : Nat) (localSteps : List Nat)
+    (selected : selectPrefix live unchanged vacant .preserve expected observed = some rows) :
+    (seededPrefix target base rows).imports = expected ∧
+    (seededPrefix target base rows).ready = some target ∧
+    (seededPrefix target base rows).starts = 0 ∧
+    (appendLocal (seededPrefix target base rows) localSteps).used = base + localSteps.length ∧
+    (appendLocal (seededPrefix target base rows) localSteps).starts = localSteps.length := by
+  have order := (selection_preserves_order live unchanged vacant expected observed rows selected).2.2.2
+  have counts := append_local_counts (seededPrefix target base rows) localSteps
+  exact ⟨order, rfl, rfl, counts.1, by simpa [seededPrefix, installPrefix] using counts.2⟩
+
+example : decideWithPrefix true true true false true false false false false
+    (.measured ⟨true, true, true, true, true, true, true, true, true⟩) = .accepted .preserve := by decide
+
+inductive PrefixEvent where
+  | reserve | dispatch | close | patch | review | inbox
+  deriving DecidableEq
+
+def pureTriple : List PrefixEvent := [.reserve, .dispatch, .close]
+
+theorem pure_stream_excludes_overlays (steps : Nat) :
+    ∀ event ∈ (List.replicate steps pureTriple).flatten,
+      event ≠ .patch ∧ event ≠ .review ∧ event ≠ .inbox := by
+  induction steps with
+  | zero => simp
+  | succ n ih =>
+    intro event present
+    simp only [List.replicate_succ, List.flatten_cons, List.mem_append] at present
+    rcases present with head | tail
+    · simp [pureTriple] at head
+      rcases head with h | h | h <;> subst event <;> decide
+    · exact ih event tail
+
+structure Family where
+  parent : Nat
+  root : Nat
+  rows : List Nat
+
+def preservingChild (source : Nat) (history : Family) : Family :=
+  ⟨source, history.root, history.rows⟩
+
+theorem preserving_grandchild (source child : Nat) (history : Family) :
+    preservingChild child (preservingChild source history) = ⟨child, history.root, history.rows⟩ :=
+  rfl
+
 -- One measured JSONObject override. Parsing and measurement are assumed faithful.
 structure Shape where
   present : Bool
@@ -104,19 +304,35 @@ example : unboundShape ⟨true, true, 1⟩ = true := by decide
 example : unboundShape ⟨true, true, 9223372036854775807⟩ = true := by decide
 
 def rerunLimit (requested parent base : Nat) : Option Nat :=
-  if requested = 0 then some parent
-  else if base ≥ requested ∨ requested > parent then none
-  else some requested
+  let chosen := if requested = 0 then parent else requested
+  if base < chosen ∧ chosen ≤ parent then some chosen else none
+
+theorem inherited_limit (parent base : Nat) :
+    rerunLimit 0 parent base = if base < parent then some parent else none := by
+  simp [rerunLimit]
+
+theorem explicit_limit (requested parent base : Nat) (supplied : requested ≠ 0) :
+    rerunLimit requested parent base =
+      if base < requested ∧ requested ≤ parent then some requested else none := by
+  simp [rerunLimit, supplied]
+
+theorem accepted_limit_has_room (requested parent base chosen : Nat)
+    (accepted : rerunLimit requested parent base = some chosen) :
+    base + 1 ≤ chosen ∧ chosen ≤ parent := by
+  simp only [rerunLimit] at accepted
+  split at accepted <;> split at accepted <;> simp_all <;> omega
 
 theorem chosen_limit_is_strictly_above_base_and_within_parent (r p b v : Nat)
     (nonzero : r ≠ 0) (chosen : rerunLimit r p b = some v) : v = r ∧ b < v ∧ v ≤ p := by
-  unfold rerunLimit at chosen
+  rw [explicit_limit r p b nonzero] at chosen
   split at chosen
-  · exact absurd ‹r = 0› nonzero
-  · split at chosen
-    · cases chosen
-    · injection chosen with same
-      omega
+  · rename_i valid
+    injection chosen with same
+    omega
+  · contradiction
+
+example : rerunLimit 0 1 1 = none := by decide
+example : rerunLimit 1 5 0 = some 1 := by decide
 
 example : rerunLimit 3 8 2 = some 3 := by decide
 example : rerunLimit 8 8 2 = some 8 := by decide

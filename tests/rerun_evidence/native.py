@@ -51,6 +51,12 @@ RUNHOST_REQUIRED = (
     "derive_worker_child_regenerates_the_wave_with_fresh_calls",
     "derived_child_reopens_resumes_and_cancels_like_any_run",
 )
+PREFIX_REQUIRED = (
+    "prefix_owner_measures_real_committed_closures_and_canonical_manifest",
+    "prefix_guard_publishes_one_local_suffix_and_fences_expired_authority",
+    "forged_ancestor_zero_dispatch",
+    "prefix_verify_allocation_failures_release_the_chain",
+)
 EVIDENCE_REQUIRED = (
     "latest_failure_shadows_older_success",
     "one_bad_slot_refuses_whole_join_without_partial_carry",
@@ -63,13 +69,13 @@ COUNTER = [0]
 FINISHED = re.compile(r"Finished (\d+) tests? in [^\n]*All tests were successful")
 
 
-def run(label, cmd, cwd=ROOT, timeout=1800):
+def run(label, cmd, cwd=ROOT, timeout=1800, env=None):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
     cmd = [str(c) for c in cmd]
     started = time.monotonic()
     try:
-        p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        p = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                            timeout=timeout)
         code, out = p.returncode, p.stdout
     except subprocess.TimeoutExpired as e:
@@ -99,18 +105,18 @@ def declared(package, names):
                 f"required test {name} is not declared in {package}")
 
 
-def named_tests(label, package, pkg_name, names, mode, cwd, extra=()):
+def named_tests(label, package, pkg_name, names, mode, cwd, extra=(), env=None):
     selected = ",".join(f"{pkg_name}.{n}" for n in names)
     ok, out, log = run(f"{label}-{mode}", ["odin", "test", package, "-vet", *(["-debug"] if mode == "none" else []), f"-o:{mode}", *extra,
                                            "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                                           f"-define:ODIN_TEST_NAMES={selected}", f"-out:{RUN}/{label}-{mode}"], cwd=cwd)
+                                           f"-define:ODIN_TEST_NAMES={selected}", f"-out:{RUN}/{label}-{mode}"], cwd=cwd, env=env)
     m = FINISHED.search(out)
     require(ok and m is not None and int(m.group(1)) == len(names),
             f"{label}-{mode} did not finish exactly the {len(names)} named tests, log {log}")
 
 
 # 1. The named tests exist.
-declared("odin/runhost", RUNHOST_REQUIRED)
+declared("odin/runhost", RUNHOST_REQUIRED + PREFIX_REQUIRED)
 declared("odin/rerunevidence", EVIDENCE_REQUIRED)
 
 for mode in MODES:
@@ -122,6 +128,14 @@ for mode in MODES:
     fixture = RUN / f"runhost-fixture-{mode}"
     (fixture / ".raven").mkdir(parents=True, exist_ok=True)
     named_tests("runhost", str(ROOT / "odin/runhost"), "runhost", RUNHOST_REQUIRED, mode, fixture)
+
+    named_tests("verified-prefix", str(ROOT / "odin/runhost"), "runhost", PREFIX_REQUIRED, mode, fixture)
+
+    if mode == "none":
+        for sanitizer in ("address", "thread"):
+            named_tests(f"verified-prefix-{sanitizer}", str(ROOT / "odin/runhost"), "runhost",
+                        PREFIX_REQUIRED, mode, fixture, (f"-sanitize:{sanitizer}",),
+                        {**os.environ, "ASAN_OPTIONS": "detect_stack_use_after_return=1"})
 
     # 4. The public consumer of both packages.
     ok, out, log = run(f"consumer-build-{mode}", ["odin", "build", "tests/rerun_evidence/consumer", "-vet", *(["-debug"] if mode == "none" else []), f"-o:{mode}",

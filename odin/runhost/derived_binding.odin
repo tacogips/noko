@@ -20,6 +20,8 @@ import rs "../runstate"
 import "core:crypto/sha2"
 
 LINEAGE_MAGIC :: "NKOLIN01"
+LINEAGE_MAGIC_V2 :: "NKOLIN02"
+LINEAGE_DOMAIN_V2 :: "noko.runhost.lineage-manifest.v2"
 LINEAGE_DOMAIN :: "noko.runhost.lineage-manifest.v1"
 LINEAGE_KEY_BYTES :: 104
 LINEAGE_REF_BYTES :: 36
@@ -53,6 +55,18 @@ Lineage :: struct {
 	input:                    rs.Ref,
 	commitment:               [32]u8,
 	origins:                  [fr.MAX_ITEMS]Origin_Ref,
+	prefix:                   Prefix_Lineage,
+}
+
+// NKOLIN02 uses the seven slots after the one input delivery. A zero value
+// denotes the original NKOLIN01 format and keeps its bytes unchanged.
+Prefix_Lineage :: struct {
+	mode: rs.Derived_Mode,
+	count: u8,
+	family_parent, family_root, recovery_root: u64,
+	source_policy, identity, ancestors, overlay: [32]u8,
+	rows: [rs.DERIVED_PREFIX_MAX]rs.Imported_Closure,
+
 }
 
 // Distinct from binding_plan.odin Binding_Kind (the plan magic family). This
@@ -172,6 +186,109 @@ origin_valid :: proc "contextless" (o: Origin_Ref) -> bool {
 		o.ref.size >= 1 && o.ref.size <= fr.MAX_TEXT_BYTES && !zero_digest(o.ref.hash)
 }
 
+@(private)
+lineage_prefix_valid :: proc "contextless" (l: ^Lineage) -> bool {
+	p := &l.prefix
+	if p.mode == .Invalid {return p^ == (Prefix_Lineage{})}
+	if (p.mode != .Fresh && p.mode != .Preserve) || p.count > rs.DERIVED_PREFIX_MAX ||
+	   (p.count == 0) != (p.mode == .Fresh) || l.kind != .Ready || l.form != .Single ||
+	   l.parent_definition != l.definition || p.family_root == 0 || p.recovery_root == 0 ||
+	   zero_digest(p.source_policy) || zero_digest(p.identity) || zero_digest(p.ancestors) ||
+	   zero_digest(p.overlay) || p.family_parent == l.child {
+		return false
+	}
+	if p.mode == .Preserve {
+		if p.family_parent != l.parent || p.family_root == l.child {return false}
+		last := p.rows[p.count - 1]
+		if last.key != l.origins[0].key || last.output != l.input || last.receiving_step != l.step {return false}
+	} else if (p.family_parent == 0) != (p.family_root == l.child) {
+		return false
+	}
+	for row, i in p.rows {
+		if i >= int(p.count) {
+			if row != (rs.Imported_Closure{}) {return false}
+			continue
+		}
+		if !rs.imported_closure_valid(row) || row.output != l.input ||
+		   row.key.identity.run_id == l.child || row.key.identity.definition != l.definition {
+			return false
+		}
+		if i > 0 {
+			prior := p.rows[i - 1]
+			if prior.receiving_step != row.key.ticket.step || prior.close_revision >= row.issue_revision {return false}
+		}
+		for j in 0 ..< i {
+			if p.rows[j].key.ticket.step == row.key.ticket.step {return false}
+		}
+	}
+	return true
+}
+
+@(private)
+lin_put_origin :: proc "contextless" (c: ^Lin_Cursor, o: Origin_Ref) {
+	lin_put_key(c, o.key)
+	lin_put_ref(c, o.ref)
+}
+
+@(private)
+lin_get_origin :: proc "contextless" (c: ^Lin_Cursor) -> Origin_Ref {
+	key := lin_get_key(c)
+	ref := lin_get_ref(c)
+	return {key, ref}
+}
+
+@(private)
+lin_put_prefix :: proc "contextless" (c: ^Lin_Cursor, p: ^Prefix_Lineage) {
+	lin_put(c, u64(p.mode), 1)
+	lin_put(c, u64(p.count), 1)
+	lin_put(c, p.family_parent, 8)
+	lin_put(c, p.family_root, 8)
+	lin_put(c, p.recovery_root, 8)
+	lin_put_bytes(c, p.source_policy[:])
+	lin_put_bytes(c, p.identity[:])
+	lin_put_bytes(c, p.ancestors[:])
+	lin_put_bytes(c, p.overlay[:])
+	for &row in p.rows {
+		lin_put_origin(c, {row.key, row.output})
+		lin_put(c, row.issue_revision, 8)
+		lin_put(c, row.dispatch_revision, 8)
+		lin_put(c, row.close_revision, 8)
+		lin_put(c, row.head_revision, 8)
+		lin_put_bytes(c, row.head_chain[:])
+		lin_put_bytes(c, row.publisher[:])
+		lin_put(c, u64(row.receiving_step), 4)
+	}
+}
+
+@(private)
+lin_get_prefix :: proc "contextless" (c: ^Lin_Cursor, p: ^Prefix_Lineage) {
+	mode := lin_get(c, 1)
+	if mode != u64(rs.Derived_Mode.Fresh) && mode != u64(rs.Derived_Mode.Preserve) {
+		c.ok = false
+		return
+	}
+	p.mode = rs.Derived_Mode(mode)
+	p.count = u8(lin_get(c, 1))
+	p.family_parent = lin_get(c, 8)
+	p.family_root = lin_get(c, 8)
+	p.recovery_root = lin_get(c, 8)
+	lin_get_bytes(c, p.source_policy[:])
+	lin_get_bytes(c, p.identity[:])
+	lin_get_bytes(c, p.ancestors[:])
+	lin_get_bytes(c, p.overlay[:])
+	for &row in p.rows {
+		origin := lin_get_origin(c)
+		row.key, row.output = origin.key, origin.ref
+		row.issue_revision = lin_get(c, 8)
+		row.dispatch_revision = lin_get(c, 8)
+		row.close_revision = lin_get(c, 8)
+		row.head_revision = lin_get(c, 8)
+		lin_get_bytes(c, row.head_chain[:])
+		lin_get_bytes(c, row.publisher[:])
+		row.receiving_step = u32(lin_get(c, 4))
+	}
+}
+
 // Structural validity. It knows no store and no plan. The host checks the plan
 // shape and every reference against evidence.
 lineage_valid :: proc "contextless" (l: ^Lineage) -> bool {
@@ -201,14 +318,16 @@ lineage_valid :: proc "contextless" (l: ^Lineage) -> bool {
 			if l.origins[j].key == l.origins[i].key {return false}
 		}
 	}
-	return true
+	return lineage_prefix_valid(l)
 }
 
 lineage_encode :: proc(l: Lineage) -> (out: [LINEAGE_BYTES]u8, ok: bool) {
 	v := l
 	if !lineage_valid(&v) {return {}, false}
 	c := Lin_Cursor{buf = out[:LINEAGE_BYTES - 32], ok = true}
-	lin_put_bytes(&c, transmute([]u8)string(LINEAGE_MAGIC))
+	v2 := v.prefix.mode != .Invalid
+	magic := string(LINEAGE_MAGIC_V2) if v2 else string(LINEAGE_MAGIC)
+	lin_put_bytes(&c, transmute([]u8)magic)
 	lin_put(&c, v.child, 8)
 	lin_put(&c, v.parent, 8)
 	lin_put(&c, v.revision, 8)
@@ -228,11 +347,13 @@ lineage_encode :: proc(l: Lineage) -> (out: [LINEAGE_BYTES]u8, ok: bool) {
 	lin_put(&c, u64(v.count), 4)
 	lin_put_ref(&c, v.input)
 	lin_put_bytes(&c, v.commitment[:])
-	for i in 0 ..< fr.MAX_ITEMS {
-		lin_put_key(&c, v.origins[i].key)
-		lin_put_ref(&c, v.origins[i].ref)
+	if v2 {
+		lin_put_origin(&c, v.origins[0])
+		lin_put_prefix(&c, &v.prefix)
+	} else {
+		for origin in v.origins {lin_put_origin(&c, origin)}
 	}
-	if !c.ok || c.pos != LINEAGE_BYTES - 32 {return {}, false}
+	if !c.ok || (!v2 && c.pos != LINEAGE_BYTES - 32) {return {}, false}
 	digest := sha256(out[:LINEAGE_BYTES - 32])
 	copy(out[LINEAGE_BYTES - 32:], digest[:])
 	return out, true
@@ -240,7 +361,10 @@ lineage_encode :: proc(l: Lineage) -> (out: [LINEAGE_BYTES]u8, ok: bool) {
 
 // Canonical decode. Anything but the exact bytes of lineage_encode is refused.
 lineage_decode :: proc(data: []u8) -> (l: Lineage, ok: bool) {
-	if len(data) != LINEAGE_BYTES || string(data[:8]) != LINEAGE_MAGIC {return {}, false}
+	if len(data) != LINEAGE_BYTES {return {}, false}
+	magic := string(data[:8])
+	v2 := magic == LINEAGE_MAGIC_V2
+	if !v2 && magic != LINEAGE_MAGIC {return {}, false}
 	digest := sha256(data[:LINEAGE_BYTES - 32])
 	for b, i in digest {
 		if data[LINEAGE_BYTES - 32 + i] != b {return {}, false}
@@ -267,11 +391,13 @@ lineage_decode :: proc(data: []u8) -> (l: Lineage, ok: bool) {
 	l.count = u32(lin_get(&c, 4))
 	l.input = lin_get_ref(&c)
 	lin_get_bytes(&c, l.commitment[:])
-	for i in 0 ..< fr.MAX_ITEMS {
-		l.origins[i].key = lin_get_key(&c)
-		l.origins[i].ref = lin_get_ref(&c)
+	if v2 {
+		l.origins[0] = lin_get_origin(&c)
+		lin_get_prefix(&c, &l.prefix)
+	} else {
+		for &origin in l.origins {origin = lin_get_origin(&c)}
 	}
-	if !c.ok || c.pos != LINEAGE_BYTES - 32 || !lineage_valid(&l) {return {}, false}
+	if !c.ok || (!v2 && c.pos != LINEAGE_BYTES - 32) || !lineage_valid(&l) {return {}, false}
 	again, encoded := lineage_encode(l)
 	if !encoded {return {}, false}
 	for b, i in again {
@@ -285,10 +411,22 @@ lineage_digest :: proc(data: []u8) -> [32]u8 {
 	ctx: sha2.Context_256
 	out: [32]u8
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, transmute([]u8)string(LINEAGE_DOMAIN))
+	v2 := len(data) == LINEAGE_BYTES && string(data[:8]) == LINEAGE_MAGIC_V2
+	domain := string(LINEAGE_DOMAIN_V2) if v2 else string(LINEAGE_DOMAIN)
+	sha2.update(&ctx, transmute([]u8)domain)
 	sha2.update(&ctx, data)
 	sha2.final(&ctx, out[:])
 	return out
+}
+
+// The seed borrows the input and ordered history from the manifest owner.
+lineage_seed :: proc(l: ^Lineage, input: []u8) -> rs.Seed {
+	seed := rs.Seed{kind = l.kind, step = l.step, input = input}
+	if l.prefix.mode != .Invalid {
+		seed.version, seed.mode, seed.provenance = 2, l.prefix.mode, l.prefix.overlay
+		seed.history = l.prefix.rows[:l.prefix.count]
+	}
+	return seed
 }
 
 // Fill the seed derived fields. The input is borrowed for the call. Empty form
@@ -297,11 +435,11 @@ lineage_digest :: proc(data: []u8) -> [32]u8 {
 // of the finished manifest is only known after encoding, so it is not an input.
 lineage_seal :: proc(l: ^Lineage, input: []u8) -> bool {
 	if l == nil || u8(l.kind) > u8(rs.Seed_Kind.Wave) || u8(l.form) > u8(Input_Form.Joined) {return false}
-	if (l.form == .Empty) != (len(input) == 0) {return false}
+	if (l.form == .Empty) != (len(input) == 0) || l.prefix.count > rs.DERIVED_PREFIX_MAX {return false}
 	l.base_used = rs.seed_base(l.kind)
 	l.input = ref_of(input) if l.form != .Empty else rs.Ref{}
 	identity := rs.Identity{run_id = l.child, definition = l.definition}
-	seed := rs.Seed{kind = l.kind, step = l.step, input = input}
+	seed := lineage_seed(l, input)
 	commitment, ok := rs.seed_commitment(identity, seed)
 	if !ok {return false}
 	l.commitment = commitment

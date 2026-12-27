@@ -28,6 +28,16 @@ Rerun_Observed :: struct {
 	child_free:              bool,
 }
 
+// Lifetime is rechecked without invoking admission a second time.
+Rerun_Live_Proc :: #type proc(ctx: rawptr) -> bool
+
+Rerun_Prefix_Request :: struct {
+	facts: tr.Rerun_Facts,
+	revision, recovery_root: u64,
+	request_grant: [32]u8,
+	live: Rerun_Live_Proc,
+}
+
 Rerun_Admit_Proc :: #type proc(ctx: rawptr, observed: Rerun_Observed) -> bool
 
 // Borrows its callback context for one synchronous call.
@@ -36,6 +46,7 @@ Rerun_Guard :: struct {
 	admit_ctx:  rawptr,
 	// Typed hosts only. The parent must carry this record and the child gets it.
 	identity:   ^Identity_Record,
+	prefix: Maybe(Rerun_Prefix_Request),
 	// Only a succeeded child is confirmed by default. rerunSession also
 	// accepts a failed or cancelled one.
 	accept_unsuccessful: bool,
@@ -65,6 +76,12 @@ rerun_guard_admit :: proc(s: ^Session) -> bool {
 	g := s.rguard
 	if g == nil { return true }
 	if g.admit == nil || g.asked != 0 { return false }
+	if p, typed := g.prefix.?; typed {
+		if p.live == nil || !p.live(g.admit_ctx) || p.request_grant != g.observed.grant ||
+		   s.has_grant || s.binding_fp != grant_fingerprint(false, {}) {
+			return false
+		}
+	}
 	g.asked += 1
 	g.observed.child_free = true
 	if g.identity != nil && (!identity_matches(s.req.root, g.observed.parent, g.identity) ||
@@ -162,6 +179,10 @@ rerun_execute :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Platfo
 	}
 	// The owner is released. published stays true when confirmation fails.
 	terminal := rerun_terminal(done.cause, code, guard.accept_unsuccessful)
+	if guard.identity != nil && !identity_matches(req.root, result.child, guard.identity) {
+		res.outcome = .Failed
+		return res
+	}
 	if terminal == .Missing || !rerun_agrees(req.root, result, &done, proj) {
 		res.outcome = .Failed
 		return res

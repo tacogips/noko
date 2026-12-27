@@ -7,10 +7,12 @@ Real executables, private stores in RAVEN_RUN_DIR, the local scripted agent
 fixture and ephemeral loopback sockets. Durable records are read back through
 separate CLI processes. Refusals must leave the store bytes unchanged.
 """
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -474,7 +476,9 @@ WITNESSES = ["answered", "refused_before_effect", "lost_evidence_has_no_reply", 
              "null_objects_answered", "variables_member_refused", "patch_member_refused", "many_members_refused",
              "variables_shape_invalid", "patch_shape_invalid", "prior_invalid_kept", "prior_unbound_kept",
              "mismatch_refused", "duplicate_roots_refused", "skipped_root_refused", "denied_refused",
-             "missing_identity_has_no_reply", "rerun_answered", "rerun_refused"]
+             "missing_identity_has_no_reply", "rerun_answered", "rerun_refused",
+             "unchecked_true", "verified_two_rows", "false_with_evidence", "swapped_rows",
+             "stale_ancestor", "lost_owner", "duplicate_reopen"]
 # Label, production text, mutant text and the witness that must diverge.
 MUTANTS = [
     ("accept-one-member", "field.members > 0", "field.members > 1", "variables_member_refused"),
@@ -483,6 +487,31 @@ MUTANTS = [
     ("ignore-duplicate-roots", "return min(caller, 1)", "return caller", "duplicate_roots_refused"),
     ("publish-without-evidence", "return confirmed && identity_matches && lineage_agrees",
      "return confirmed && (identity_matches || !identity_matches) && lineage_agrees", "missing_identity_has_no_reply"),
+]
+
+
+PREFIX_MUTANTS = [
+    ("accept-unchecked-true", "if f.bad_budget { return {refusal = .Validation} }",
+     "if f.preserve && e.state == .Unchecked { return {mode = .Preserve} }\n\t"
+     "if f.bad_budget { return {refusal = .Validation} }",
+     "unchecked_true", "prefixDecision"),
+    ("refuse-verified-true", "if prefix_verified(e) { return {mode = .Preserve} }",
+     "if prefix_verified(e) { return {refusal = .Resolver} }", "verified_two_rows", "prefixDecision"),
+    ("import-on-false", "return {}, observed == (Prefix_Order{})",
+     "return expected, observed == (Prefix_Order{})", "false_with_evidence", "prefixRows"),
+    ("omit-final-witness", "!witness_equal || !destination_free", "!destination_free",
+     "stale_ancestor", "prefixPublished"),
+    ("omit-final-owner", "!prefix_verified(evidence) ||",
+     "!prefix_verified(Prefix_Evidence{state = evidence.state, identity = evidence.identity, linear = evidence.linear, "
+     "attempts = evidence.attempts, receipts = evidence.receipts, results = evidence.results, "
+     "provenance = evidence.provenance, revision = evidence.revision, owner = true, atomic_import = evidence.atomic_import}) ||",
+     "lost_owner", "prefixPublished"),
+    ("reverse-import", "return observed, true", "return {count = 2, steps = {1, 0, 0}}, true",
+     "verified_two_rows", "prefixRows"),
+    ("accept-swapped-rows", "expected == observed", "expected.count == observed.count",
+     "swapped_rows", "prefixPublished"),
+    ("republish", "!witness_equal || !destination_free", "!witness_equal",
+     "duplicate_reopen", "prefixPublished"),
 ]
 
 
@@ -539,7 +568,7 @@ def replay_model():
 
     source = (package / "typedrun.odin").read_text()
     runner = (package / "replay/main.odin").read_text()
-    for label, old, new, witness in MUTANTS:
+    for label, old, new, witness, *fields in [*MUTANTS, *PREFIX_MUTANTS]:
         if not check(source.count(old) == 1, f"{label}: the mutated text is not unique"):
             continue
         folder = h.RUN / f"mutant-{label}" / "typedrun"
@@ -552,7 +581,161 @@ def replay_model():
         if built:
             _, out = tool(f"mutant-diverges-{label}", [mutant, traces / f"{witness}_run.itf.json"], 1)
             check("STATE_MISMATCH" in out, f"{label}: no state mismatch")
+            for field in fields:
+                check(field in out, f"{label}: divergence did not name {field}")
     tool("replay-restored", [exe, *named])
+
+
+def verified_prefix_regression(binary, suite, name):
+    """Use the same requests as the recorded parent probe."""
+    case = h.Case(suite)
+    _, text, data = serve(
+        binary, execute_args(case, "1", case.file(h.PURE)),
+        body(MUTATION, {"input": {"workflowName": "demo", "maxSteps": 5}}),
+    )
+    _, state = h.status(binary, case.store, "1")
+    if not check(state and state.get("terminal", {}).get("cause") == "succeeded",
+                 f"{name}: pure prefix parent: {text} / {state}"):
+        return
+    for flag, child in [(True, "2"), (False, "3")]:
+        _, text, data = serve(
+            binary, rerun_args(case, child, "1", str(state["revision"])),
+            body(RERUN, {"input": {"workflowId": "demo-1", "sessionId": "1", "stepId": "end"},
+                         "options": {"preserveHistory": flag}}),
+        )
+        value = (data.get("data") or {}).get("rerunSession") or {}
+        check(value.get("status") == "completed",
+              f"{name}: pure prefix child required for preserveHistory={flag}: {text}")
+
+
+def journal_records(store, run):
+    """Decode the fixed V1 frame bodies independently of the CLI projection."""
+    raw = (store / f"{int(run):016x}" / "journal").read_bytes()
+    assert (len(raw) - 224) % 1088 == 0
+    return [raw[pos + 14:pos + 1056] for pos in range(144, len(raw) - 80, 1088)]
+
+
+def prefix_history_oracle(binary, suite, name):
+    case = h.Case(suite)
+    literal = "sealed prefix bytes"
+    workflow = h.wf([h.lit("seed", literal), h.node("copy", "pass")],
+                    [h.step("middle", "copy"), h.step("end", "copy"), h.step("start", "seed")],
+                    [h.local("start", "middle"), h.local("middle", "end")])
+    _, text, _ = serve(binary, execute_args(case, "1", case.file(workflow)),
+                       body(MUTATION, {"input": {"workflowName": "demo", "maxSteps": 5}}))
+    _, state = h.status(binary, case.store, "1")
+    if not check(state and state.get("terminal", {}).get("cause") == "succeeded", f"{name}: multi-pass source: {text}"):
+        return
+    records = journal_records(case.store, "1")
+    if not check([r[96] for r in records] == [0, 1, 3] * 3, "source has three local closure triples"):
+        return
+    ref = len(literal).to_bytes(4, "little") + hashlib.sha256(literal.encode()).digest()
+    source_receipt = (case.store / "h-0000000000000001" / "receipt").read_bytes()
+    publisher = hashlib.sha256(b"noko.runhost.prefix-receipt.v2" + source_receipt).digest()
+    source_head = (case.store / "0000000000000001" / "journal").read_bytes()[-112:-80]
+    u64 = lambda value: value.to_bytes(8, "little")
+    expected_rows = []
+    transfers = []
+    identity = (case.store / "h-0000000000000001" / "identity").read_bytes()
+    for i in (0, 3):
+        issue, dispatch, close = records[i:i + 3]
+        transfers.append(dispatch[97:201] + (ref if i else bytes(36)) + ref + publisher +
+                         close[577:581] + bytes(4))
+        expected_rows.append(dispatch[97:201] + ref + issue[80:88] + dispatch[80:88] +
+                             close[80:88] + u64(int(state["revision"])) + source_head +
+                             publisher + close[577:581])
+    for parent, child, options, family_parent, family_root, count in (
+        ("1", "2", {"preserveHistory": True}, "1", "1", 2),
+        ("2", "3", {"preserveHistory": True}, "2", "1", 2),
+        ("2", "4", {"preserveHistory": False}, "1", "1", 0),
+        ("1", "5", None, None, "5", 0),
+        ("1", "6", {"preserveHistory": None}, None, "6", 0),
+    ):
+        _, before_status = h.status(binary, case.store, parent)
+        before = h.tree(case.store)
+        request = {"input": {"workflowId": "demo-1", "sessionId": parent, "stepId": "end"}}
+        if options is not None:
+            request["options"] = options
+        _, text, data = serve(binary, rerun_args(case, child, parent, str(before_status["revision"])), body(RERUN, request))
+        result = (data.get("data") or {}).get("rerunSession") or {}
+        if not check(result.get("status") == "completed", f"typed pure rerun {parent} to {child}: {text}"):
+            return
+        check(result["lineage"]["parentSessionId"] == parent and result["lineage"]["rootSessionId"] == "1",
+              "typed mutation reports the immediate recovery parent and original recovery root")
+        after = h.tree(case.store)
+        check(all(after.get(path) == value for path, value in before.items() if path != "owner.lock"),
+              "previous hosts and journals remain byte-identical")
+        child_hex = f"{int(child):016x}"
+        manifest = (case.store / f"h-{child_hex}" / "lineage").read_bytes()
+        check(manifest[:8] == b"NKOLIN02" and manifest[427] == count and
+              manifest[580:1300] == b"".join(expected_rows[:count]).ljust(720, b"\0") and
+              manifest[1300:-32] == bytes(106), "manifest carries exactly the authenticated source closure records")
+        def field(raw):
+            return u64(len(raw)) + raw
+
+        published_transfers = transfers if count else transfers[-1:]
+        projection = hashlib.sha256(field(b"noko.runhost.prefix-projection.v2") + field(identity) +
+                                    field(bytes([1, len(published_transfers), 2, 0, 3, 0, 4, 0])) +
+                                    b"".join(map(field, published_transfers))).digest()
+        check(manifest[548:580] == projection, "manifest projection is bound to the ordered local transfers")
+        own = journal_records(case.store, child)
+        check([r[96] for r in own] == [0, 1, 3] and
+              own[1][181:185] == records[-2][181:185] and own[-1][201] == 1 and own[-1][794:830] == ref,
+              "only the suffix consumes a dispatch and commits the exact sealed sink")
+        code, text, error = h.cli(binary, ["session", "lineage", child, "--store", case.store, "--output", "json"])
+        if not check(code == 0, f"reopened CLI lineage for {child}: {error}"):
+            return
+        cli = json.loads(text)["lineage"]
+        _, text, data = serve(binary, ["workflow", "serve", "--lineage", child, "--store", case.store, "--once"],
+                              body('query { sessionLineage(childId: "' + child + '") }', {}))
+        graphql = (data.get("data") or {}).get("sessionLineage")
+        check(graphql is not None and json.loads(graphql) == cli, f"CLI and GraphQL use one lineage projection: {text}")
+        check(cli["mode"] == ("preserve" if count else "fresh") and cli["family_parent"] == family_parent and
+              cli["family_root"] == family_root and cli["recovery_root"] == "1" and
+              len(cli["history"]) == count and cli["counts"]["imports"] == str(count) and
+              cli["counts"]["executed"] == "1" and literal not in text, "lineage separates family, delivery and imported history")
+        check(not (case.home / "launches.log").exists(), "pure suffix and imported prefix never enter the offline launcher")
+
+
+def prefix_product_controls(binary):
+    cases = [
+        ("seed-only", "runhost/rerun_prefix_darwin.odin",
+         "if decision.mode == .Fresh {",
+         "if decision.mode == .Fresh || intent.facts.preserve {\n\t\tw.prefix_decision.mode = .Fresh",
+         "manifest carries exactly the authenticated source closure records"),
+        ("wrong-family", "runhost/rerun_cli_darwin.odin",
+         'bput_field_u64(b, "family_parent", p.family_parent)',
+         'bput_field_u64(b, "family_parent", p.recovery_root)',
+         "lineage separates family, delivery and imported history"),
+        ("restart-entry", "runstate/derived.odin",
+         "out.scheduler.ready = seed.step",
+         "out.scheduler.ready = plan.entry if seed.version == 2 else seed.step",
+         "only the suffix consumes a dispatch and commits the exact sealed sink"),
+        ("forged-overlay", "runhost/verified_prefix_overlay_darwin.odin",
+         "sha2.final(&ctx, digest[:])",
+         "sha2.final(&ctx, digest[:])\n\tdigest[0] ~= 1",
+         "manifest projection is bound to the ordered local transfers"),
+    ]
+    for label, relative, clean, faulty, observation in cases:
+        tree = h.RUN / f"prefix-product-{label}"
+        tree.mkdir()
+        shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True,
+                        ignore=shutil.ignore_patterns(".raven", "*.bin", "proofs", "*_test.odin"))
+        for shared in ("vendor", "examples", "tests"):
+            (tree / shared).symlink_to(ROOT / shared)
+        path = tree / "odin" / relative
+        text = path.read_text()
+        if not check(text.count(clean) == 1, f"{label}: mutation anchor is unique"):
+            continue
+        path.write_text(text.replace(clean, faulty))
+        exe = tree / "noko"
+        built, _ = tool(f"prefix-product-build-{label}",
+                       ["odin", "build", tree / "odin/cmd/noko", *check_modes.plain(), f"-out:{exe}"])
+        if built:
+            rejected, out = tool(f"prefix-product-diverges-{label}",
+                                 [sys.executable, "-B", __file__, "--prefix-oracle", exe], 1)
+            check(rejected and f"FAIL {observation}" in out, f"{label}: intended product observation diverged")
+    tool("prefix-product-restored", [sys.executable, "-B", __file__, "--prefix-oracle", binary])
 
 
 def run(binaries):
@@ -564,6 +747,8 @@ def run(binaries):
             sub.mkdir()
             main(binary, sub)
             name = Path(binary).parent.name
+            verified_prefix_regression(binary, sub, name)
+            prefix_history_oracle(binary, sub, name)
             empty_objects(binary, sub, name)
             other_identity(binary, sub, name)
             failed_child(binary, sub, name)
@@ -571,6 +756,7 @@ def run(binaries):
             object_refusals(binary, sub, name)
         public_boundary()
         replay_model()
+        prefix_product_controls(binaries[0])
     finally:
         h.one_shot.close_all()
     for secret, text in h.LEAKS:
@@ -582,6 +768,12 @@ def run(binaries):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--prefix-oracle":
+        try:
+            prefix_history_oracle(sys.argv[2], h.RUN, "prefix oracle")
+        finally:
+            h.one_shot.close_all()
+        sys.exit(1 if h.FAILURES else 0)
     if len(sys.argv) < 2:
         sys.exit("usage: check.py BINARY [BINARY ...]")
     run(sys.argv[1:])

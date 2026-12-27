@@ -75,6 +75,35 @@ rerun_budget_is_required_on_both_sides_or_neither :: proc(t: ^testing.T) {
 	f = good
 	f.has_manager = true
 	testing.expect_value(t, decide_rerun(f), Refusal.Unsupported)
+	f = good
+	f.preserve = true
+	candidate := decide_rerun_with_prefix(f, {state = .Candidate})
+	testing.expect(t, candidate.needs_owner && candidate.mode == .Invalid)
+	evidence := Prefix_Evidence{
+		state = .Measured, identity = true, linear = true, attempts = true, receipts = true,
+		results = true, provenance = true, revision = true, owner = true, atomic_import = true,
+	}
+	preserve := decide_rerun_with_prefix(f, evidence)
+	testing.expect_value(t, preserve.mode, Import_Mode.Preserve)
+	prefix := Prefix_Order{count = 2, steps = {0, 1, 0}}
+	rows, selected := prefix_publication(preserve, evidence, true, true, prefix, prefix)
+	testing.expect(t, selected && rows == prefix)
+	_, selected = prefix_publication(preserve, evidence, true, true, prefix, {count = 2, steps = {1, 0, 0}})
+	testing.expect(t, !selected)
+	_, selected = prefix_publication(preserve, evidence, false, true, prefix, prefix)
+	testing.expect(t, !selected)
+	_, selected = prefix_publication(preserve, evidence, true, false, prefix, prefix)
+	testing.expect(t, !selected)
+	evidence.owner = false
+	_, selected = prefix_publication(preserve, evidence, true, true, prefix, prefix)
+	testing.expect(t, !selected)
+	testing.expect_value(t, decide_rerun_with_prefix(f, evidence).refusal, Refusal.Resolver)
+	f.preserve = false
+	evidence.owner = true
+	fresh := decide_rerun_with_prefix(f, evidence)
+	testing.expect_value(t, fresh.mode, Import_Mode.Fresh)
+	rows, selected = prefix_publication(fresh, evidence, true, true, prefix, {})
+	testing.expect(t, selected && rows == (Prefix_Order{}))
 }
 
 @(test)

@@ -139,6 +139,46 @@ imports_add_zero_executions :: proc(t: ^testing.T) {
 	testing.expect_value(t, c, Counts{reservations = 1, executed = 1, accepted = 1, imports = 2})
 	c, ok = tally(recs[:3])
 	testing.expect(t, ok && c.executed == 0 && c.imports == 2)
+	testing.expect(t, prefix_budget(0, 1, 1, 1, 5, 1))
+	testing.expect(t, prefix_budget(1, 1, 2, 2, 5, 1))
+	testing.expect(t, !prefix_budget(1, 1, 1, 1, 5, 1))
+	testing.expect(t, !prefix_budget(max(u32), 1, 0, max(u32), max(u32), 1))
+	testing.expect(t, !prefix_budget(0, 1, 1, 6, 5, 1))
+	testing.expect(t, !prefix_budget(0, 1, 1, 5, 5, 2))
+
+	claim := Overlay_Claim{run = 1, head = 7, attempt = 1, step = 2, destination = 3,
+		identity = {0 = 1}, definition = {0 = 2}, policy = {0 = 3}, producer = {0 = 4}, input = {0 = 5}, value = {0 = 6}}
+	outside := claim
+	outside.step, outside.destination = 8, 9
+	authority := [?]Overlay_Claim{outside, claim}
+	cut := [?]u32{1, 2}
+	filtered: [2]Overlay_Claim
+	n, filtered_ok := overlay_filter(authority[:], authority[:], cut[:], filtered[:])
+	testing.expect(t, filtered_ok && n == 1 && filtered[0] == claim)
+	for variation in 0 ..< 12 {
+		forged := claim
+		switch variation {
+		case 0: forged.run += 1
+		case 1: forged.head += 1
+		case 2: forged.attempt += 1
+		case 3: forged.step += 1
+		case 4: forged.destination += 1
+		case 5: forged.slot += 1
+		case 6: forged.identity[0] += 1
+		case 7: forged.definition[0] += 1
+		case 8: forged.policy[0] += 1
+		case 9: forged.producer[0] += 1
+		case 10: forged.input[0] += 1
+		case 11: forged.value[0] += 1
+		}
+		input := [1]Overlay_Claim{forged}
+		n, filtered_ok = overlay_filter(input[:], authority[:], cut[:], filtered[:])
+		testing.expect(t, !filtered_ok && n == 0 && filtered[0] == claim)
+	}
+	duplicate := [2]Overlay_Claim{claim, claim}
+	n, filtered_ok = overlay_filter(duplicate[:], authority[:], cut[:], filtered[:])
+	testing.expect(t, !filtered_ok && n == 0 && filtered[0] == claim)
+
 }
 
 @(test)

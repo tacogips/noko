@@ -4,6 +4,70 @@ import "core:crypto/sha2"
 import fc "../flowcore"
 
 SEED_DOMAIN :: "noko.runstate.derived-seed.v1"
+SEED_DOMAIN_V2 :: "noko.runstate.derived-seed.v2"
+DERIVED_PREFIX_MAX :: 3
+
+Derived_Mode :: enum u8 {Invalid, Fresh, Preserve}
+
+// Each row authenticates a prior closure. It carries no child execution right.
+Imported_Closure :: struct {
+	key: Key,
+	output: Ref,
+	issue_revision, dispatch_revision, close_revision, head_revision: u64,
+	head_chain, publisher: [32]u8,
+	receiving_step: u32,
+}
+
+imported_closure_valid :: proc "contextless" (row: Imported_Closure) -> bool {
+	k, t := row.key, row.key.ticket
+	return k.identity.run_id != 0 && k.identity.definition != ([32]u8{}) &&
+		k.identity.policy != ([32]u8{}) && k.identity.run_id == t.run_id &&
+		k.attempt != 0 && t.serial != 0 && t.step < fc.MAX_STEPS && t.wave == 0 && t.item == 0 &&
+		row.output.size > 0 && row.output.size <= fc.MAX_TEXT_BYTES && row.output.hash != ([32]u8{}) &&
+		row.issue_revision > 1 && row.issue_revision < row.dispatch_revision &&
+		row.dispatch_revision < row.close_revision && row.close_revision <= row.head_revision &&
+		row.head_revision <= MAX_REVISION && row.head_chain != ([32]u8{}) && row.publisher != ([32]u8{}) &&
+		row.receiving_step < fc.MAX_STEPS && row.receiving_step != t.step
+}
+
+// Derive the bounded path and exact shared output from the admitted plan.
+// The returned text borrows the plan. Every step must be on the one path.
+derived_pure_path :: proc(plan: ^fc.Plan, target: u32) -> (path: [DERIVED_PREFIX_MAX]u32, count: int, text: string, ok: bool) {
+	if plan == nil || !plan.admitted || plan.n_steps < 2 || plan.n_steps > DERIVED_PREFIX_MAX + 1 ||
+	   plan.n_nodes < 2 || plan.n_nodes > len(plan.nodes) {
+		return {}, 0, "", false
+	}
+	for node in plan.nodes[:plan.n_nodes] {
+		if node.kind != .Literal && node.kind != .Pass {return {}, 0, "", false}
+	}
+	used_nodes: [fc.MAX_NODES]bool
+	step := plan.entry
+	for i in 0 ..< plan.n_steps {
+		if step >= u32(plan.n_steps) {return {}, 0, "", false}
+		s := &plan.steps[step]
+		if s.node >= u32(plan.n_nodes) {return {}, 0, "", false}
+		used_nodes[s.node] = true
+		kind := fc.plan_node_kind(plan, step)
+		if s.role != .Ordinary || s.has_q || s.dynamic_source || s.dynamic_worker ||
+		   kind != (.Literal if i == 0 else .Pass) {
+			return {}, 0, "", false
+		}
+		if i == plan.n_steps - 1 {
+			if s.succ != .Finish || step != target {return {}, 0, "", false}
+			break
+		}
+		if s.succ != .Local || step == target {return {}, 0, "", false}
+		for j in 0 ..< i {
+			if step == path[j] {return {}, 0, "", false}
+		}
+		path[i] = step
+		step = s.a
+	}
+	for used in used_nodes[:plan.n_nodes] {if !used {return {}, 0, "", false}}
+	text = fc.plan_literal(plan, plan.entry)
+	if len(text) == 0 || len(text) > fc.MAX_TEXT_BYTES {return {}, 0, "", false}
+	return path, plan.n_steps - 1, text, true
+}
 POLICY_DOMAIN :: "noko.runstate.derived-policy.v1"
 // Children of runs that execute agents at their stated or default level.
 POLICY_DOMAIN_V2 :: "noko.runstate.derived-policy.v2"
@@ -23,6 +87,10 @@ Seed :: struct {
 	manifest, grant: [32]u8,
 	// Selects the policy domain. False is the record generation of old runs.
 	node_access: bool,
+	version: u8, // zero keeps the legacy commitment byte for byte
+	mode: Derived_Mode,
+	history: []Imported_Closure,
+	provenance: [32]u8,
 }
 
 seed_base :: proc "contextless" (kind: Seed_Kind) -> u32 {
@@ -35,10 +103,21 @@ seed_commitment :: proc(identity: Identity, seed: Seed) -> (digest: [32]u8, ok: 
 	if identity.run_id == 0 || u8(seed.kind) > u8(Seed_Kind.Wave) || len(seed.input) > fc.MAX_JOINED_BYTES {
 		return {}, false
 	}
+	legacy := seed.version == 0
+	if legacy {
+		if seed.mode != .Invalid || len(seed.history) != 0 || seed.provenance != ([32]u8{}) {return {}, false}
+	} else {
+		if seed.version != 2 || seed.kind != .Ready || seed.provenance == ([32]u8{}) ||
+		   (seed.mode != .Fresh && seed.mode != .Preserve) || len(seed.input) == 0 ||
+		   len(seed.history) > DERIVED_PREFIX_MAX || (len(seed.history) == 0) != (seed.mode == .Fresh) {
+			return {}, false
+		}
+	}
 	ref := result_ref(seed.input)
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, transmute([]u8)string(SEED_DOMAIN))
+	domain := string(SEED_DOMAIN) if legacy else string(SEED_DOMAIN_V2)
+	sha2.update(&ctx, transmute([]u8)domain)
 	number: [8]u8
 	put_number(number[:], identity.run_id)
 	sha2.update(&ctx, number[:])
@@ -55,6 +134,38 @@ seed_commitment :: proc(identity: Identity, seed: Seed) -> (digest: [32]u8, ok: 
 	sha2.update(&ctx, small[:])
 	hash := ref.hash
 	sha2.update(&ctx, hash[:])
+	if !legacy {
+		mode_count := [2]u8{u8(seed.mode), u8(len(seed.history))}
+		provenance := seed.provenance
+		sha2.update(&ctx, mode_count[:])
+		sha2.update(&ctx, provenance[:])
+		for row, i in seed.history {
+			k, t := row.key, row.key.ticket
+			if !imported_closure_valid(row) || k.identity.run_id == identity.run_id ||
+			   k.identity.definition != identity.definition || row.output != ref {
+				return {}, false
+			}
+			if i > 0 {
+				prev := seed.history[i - 1]
+				if prev.receiving_step != t.step || prev.close_revision >= row.issue_revision ||
+				   prev.key.identity != k.identity || prev.head_revision != row.head_revision ||
+				   prev.head_chain != row.head_chain || prev.publisher != row.publisher {
+					return {}, false
+				}
+			}
+			digests := [4][32]u8{k.identity.definition, k.identity.policy, row.head_chain, row.publisher}
+			for &field in digests {sha2.update(&ctx, field[:])}
+			for value in ([?]u64{k.identity.run_id, t.run_id, k.attempt, row.issue_revision,
+				row.dispatch_revision, row.close_revision, row.head_revision}) {
+				put_number(number[:], value)
+				sha2.update(&ctx, number[:])
+			}
+			for value in ([?]u32{t.serial, t.step, t.wave, t.item, row.receiving_step}) {
+				put_number(small[:], u64(value))
+				sha2.update(&ctx, small[:])
+			}
+		}
+	}
 	sha2.final(&ctx, digest[:])
 	return digest, true
 }
@@ -100,6 +211,17 @@ seed_valid :: proc(plan: ^fc.Plan, header: Header, seed: Seed) -> bool {
 		route := fc.plan_route(plan, seed.step, nil)
 		if route.kind != .Fanout || route.c < 1 || route.c > fc.MAX_CONCURRENCY ||
 		   route.c > route.n || route.n > fc.MAX_ITEMS {return false}
+	}
+	if seed.version == 2 {
+		path, count, text, pure := derived_pure_path(plan, seed.step)
+		if !pure || header.monitored || header.stall_ms != 0 || string(seed.input) != text {return false}
+		if seed.mode == .Preserve {
+			if len(seed.history) != count {return false}
+			for row, i in seed.history {
+				next := seed.step if i + 1 == count else path[i + 1]
+				if row.key.ticket.step != path[i] || row.receiving_step != next {return false}
+			}
+		}
 	}
 	commitment, ok := seed_commitment(header.identity, seed)
 	return ok && header.identity.policy == derived_policy(seed.manifest, seed.grant, commitment, seed.node_access)

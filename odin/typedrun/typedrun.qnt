@@ -22,6 +22,20 @@ module typedrun {
   var decision: str
   var mayPublish: bool
 
+  var prefixState: str
+  var prefixIntent: bool
+  var prefixMeasured: bool
+  var prefixOwner: bool
+  var prefixRevision: bool
+  var prefixUnchanged: bool
+  var prefixSwapped: bool
+  var prefixDecision: str
+  var prefixMode: str
+  var prefixRows: List[int]
+  var prefixPublished: int
+  var prefixRight: bool
+  var prefixStepStarts: List[int]
+
   pure def wrongShape(shape: str): bool = shape == "scalar"
   pure def hasMembers(shape: str): bool = shape == "one" or shape == "many"
 
@@ -38,6 +52,19 @@ module typedrun {
   action init = all {
     operation' = "init",
     phase' = "Ready",
+    prefixState' = "idle",
+    prefixIntent' = false,
+    prefixMeasured' = false,
+    prefixOwner' = false,
+    prefixRevision' = false,
+    prefixUnchanged' = false,
+    prefixSwapped' = false,
+    prefixDecision' = "pending",
+    prefixMode' = "invalid",
+    prefixRows' = [],
+    prefixPublished' = 0,
+    prefixRight' = false,
+    prefixStepStarts' = [0, 0, 0],
     attempts' = 0,
     admissions' = 0,
     starts' = 0,
@@ -70,8 +97,37 @@ module typedrun {
     decision' = decision,
   }
 
+  action keepPrefix = all {
+    prefixState' = prefixState,
+    prefixIntent' = prefixIntent,
+    prefixMeasured' = prefixMeasured,
+    prefixOwner' = prefixOwner,
+    prefixRevision' = prefixRevision,
+    prefixUnchanged' = prefixUnchanged,
+    prefixSwapped' = prefixSwapped,
+    prefixDecision' = prefixDecision,
+    prefixMode' = prefixMode,
+    prefixRows' = prefixRows,
+    prefixPublished' = prefixPublished,
+    prefixRight' = prefixRight,
+    prefixStepStarts' = prefixStepStarts,
+  }
+
+  action keepRequestEffects = all {
+    phase' = phase,
+    attempts' = attempts,
+    admissions' = admissions,
+    starts' = starts,
+    terminals' = terminals,
+    replies' = replies,
+    writes' = writes,
+    mayPublish' = mayPublish,
+    keepRequest,
+  }
+
   action authenticateWith(kind, granted, roots, variables, patch, invalid, unbound, differs, evidence) = all {
     phase == "Ready",
+    prefixState == "idle",
     operation' = "authenticate",
     phase' = "Authenticated",
     attempts' = attempts + 1,
@@ -91,6 +147,7 @@ module typedrun {
     identityEvidence' = evidence,
     decision' = decideRequest(granted, roots, variables, patch, invalid, unbound, differs),
     mayPublish' = false,
+    keepPrefix,
   }
 
   action authenticate = authenticateWith("execute", true, 1, "absent", "absent", false, false, false, true)
@@ -117,6 +174,7 @@ module typedrun {
 
   action refuse = all {
     or { phase == "Ready", phase == "Authenticated", phase == "Reserved" },
+    prefixState == "idle",
     operation' = "refuse",
     phase' = "Refused",
     attempts' = attempts,
@@ -127,6 +185,7 @@ module typedrun {
     writes' = writes,
     mayPublish' = mayPublish,
     keepRequest,
+    keepPrefix,
   }
 
   action reserveReplies = all {
@@ -142,6 +201,7 @@ module typedrun {
     writes' = writes,
     mayPublish' = mayPublish,
     keepRequest,
+    keepPrefix,
   }
 
   action admitOwner = all {
@@ -156,6 +216,7 @@ module typedrun {
     writes' = writes,
     mayPublish' = mayPublish,
     keepRequest,
+    keepPrefix,
   }
 
   action createRun = all {
@@ -170,6 +231,7 @@ module typedrun {
     writes' = writes + 1,
     mayPublish' = mayPublish,
     keepRequest,
+    keepPrefix,
   }
 
   action confirmTerminal = all {
@@ -184,6 +246,7 @@ module typedrun {
     writes' = writes,
     mayPublish' = identityEvidence,
     keepRequest,
+    keepPrefix,
   }
 
   action answerData = all {
@@ -199,6 +262,7 @@ module typedrun {
     writes' = writes,
     mayPublish' = mayPublish,
     keepRequest,
+    keepPrefix,
   }
 
   action loseEvidence = all {
@@ -213,6 +277,7 @@ module typedrun {
     writes' = writes,
     mayPublish' = mayPublish,
     keepRequest,
+    keepPrefix,
   }
 
   action releaseSession = all {
@@ -227,6 +292,142 @@ module typedrun {
     writes' = writes,
     mayPublish' = mayPublish,
     keepRequest,
+    keepPrefix,
+  }
+
+  action prefixValidate(intent, measured, owner, revision) = all {
+    prefixState == "idle",
+    phase == "Ready",
+    operation' = "prefixValidate",
+    keepRequestEffects,
+    prefixState' = "validated",
+    prefixIntent' = intent,
+    prefixMeasured' = measured,
+    prefixOwner' = owner,
+    prefixRevision' = revision,
+    prefixUnchanged' = true,
+    prefixSwapped' = prefixSwapped,
+    prefixDecision' = if (not(intent)) "none" else if (not(measured)) "unsupported" else if (not(owner and revision)) "resolver" else "none",
+    prefixMode' = if (not(intent)) "fresh" else if (measured and owner and revision) "preserve" else "invalid",
+    prefixRows' = prefixRows,
+    prefixPublished' = prefixPublished,
+    prefixRight' = prefixRight,
+    prefixStepStarts' = prefixStepStarts,
+  }
+
+  action prefixInvalidate(owner, revision, unchanged) = all {
+    prefixState == "validated",
+    operation' = "prefixInvalidate",
+    keepRequestEffects,
+    prefixState' = "invalidated",
+    prefixIntent' = prefixIntent,
+    prefixMeasured' = prefixMeasured,
+    prefixOwner' = owner,
+    prefixRevision' = revision,
+    prefixUnchanged' = unchanged,
+    prefixSwapped' = prefixSwapped,
+    prefixDecision' = prefixDecision,
+    prefixMode' = prefixMode,
+    prefixRows' = prefixRows,
+    prefixPublished' = prefixPublished,
+    prefixRight' = prefixRight,
+    prefixStepStarts' = prefixStepStarts,
+  }
+
+  action prefixSelect(swapped) = {
+    val selected = prefixDecision == "none" and prefixMeasured and prefixOwner and
+      prefixRevision and prefixUnchanged and prefixPublished == 0 and (not(prefixIntent) or not(swapped))
+    all {
+      prefixState.in(Set("validated", "invalidated", "selected", "reopened")),
+      operation' = "prefixSelect",
+      keepRequestEffects,
+      prefixState' = if (selected) "selected" else prefixState,
+      prefixIntent' = prefixIntent,
+      prefixMeasured' = prefixMeasured,
+      prefixOwner' = prefixOwner,
+      prefixRevision' = prefixRevision,
+      prefixUnchanged' = prefixUnchanged,
+      prefixSwapped' = swapped,
+      prefixDecision' = prefixDecision,
+      prefixMode' = prefixMode,
+      prefixRows' = if (selected and prefixIntent) [0, 1] else prefixRows,
+      prefixPublished' = if (selected) prefixPublished + 1 else prefixPublished,
+      prefixRight' = (prefixRight or selected),
+      prefixStepStarts' = prefixStepStarts,
+    }
+  }
+
+  action prefixLoseAck = all {
+    prefixState == "selected",
+    operation' = "prefixLoseAck",
+    keepRequestEffects,
+    prefixState' = "lost",
+    prefixIntent' = prefixIntent,
+    prefixMeasured' = prefixMeasured,
+    prefixOwner' = prefixOwner,
+    prefixRevision' = prefixRevision,
+    prefixUnchanged' = prefixUnchanged,
+    prefixSwapped' = prefixSwapped,
+    prefixDecision' = prefixDecision,
+    prefixMode' = prefixMode,
+    prefixRows' = prefixRows,
+    prefixPublished' = prefixPublished,
+    prefixRight' = false,
+    prefixStepStarts' = prefixStepStarts,
+  }
+
+  action prefixReopen = all {
+    prefixState.in(Set("selected", "lost", "reopened")),
+    operation' = "prefixReopen",
+    keepRequestEffects,
+    prefixState' = "reopened",
+    prefixIntent' = prefixIntent,
+    prefixMeasured' = prefixMeasured,
+    prefixOwner' = prefixOwner,
+    prefixRevision' = prefixRevision,
+    prefixUnchanged' = prefixUnchanged,
+    prefixSwapped' = prefixSwapped,
+    prefixDecision' = prefixDecision,
+    prefixMode' = prefixMode,
+    prefixRows' = prefixRows,
+    prefixPublished' = prefixPublished,
+    prefixRight' = false,
+    prefixStepStarts' = prefixStepStarts,
+  }
+
+  action prefixStartSuffix = all {
+    prefixState == "selected",
+    prefixRight,
+    operation' = "prefixStartSuffix",
+    keepRequestEffects,
+    prefixState' = prefixState,
+    prefixIntent' = prefixIntent,
+    prefixMeasured' = prefixMeasured,
+    prefixOwner' = prefixOwner,
+    prefixRevision' = prefixRevision,
+    prefixUnchanged' = prefixUnchanged,
+    prefixSwapped' = prefixSwapped,
+    prefixDecision' = prefixDecision,
+    prefixMode' = prefixMode,
+    prefixRows' = prefixRows,
+    prefixPublished' = prefixPublished,
+    prefixRight' = false,
+    prefixStepStarts' = [0, 0, 1],
+  }
+
+  action prefixValidateAny = {
+    nondet intent = Set(true, false).oneOf()
+    nondet measured = Set(true, false).oneOf()
+    nondet owner = Set(true, false).oneOf()
+    nondet revision = Set(true, false).oneOf()
+    prefixValidate(intent, measured, owner, revision)
+  }
+
+  action prefixInvalidateAny = {
+    nondet owner = Set(true, false).oneOf()
+    nondet revision = Set(true, false).oneOf()
+    nondet unchanged = Set(true, false).oneOf()
+    prefixInvalidate(owner, revision, unchanged)
   }
 
   action step = any {
@@ -240,6 +441,13 @@ module typedrun {
     answerData,
     loseEvidence,
     releaseSession,
+    prefixValidateAny,
+    prefixInvalidateAny,
+    prefixSelect(false),
+    prefixSelect(true),
+    prefixLoseAck,
+    prefixReopen,
+    prefixStartSuffix,
   }
 
   val safe = and {
@@ -251,6 +459,12 @@ module typedrun {
     (phase == "Refused") implies (starts == 0),
     (decision != "none") implies (admissions == 0 and starts == 0 and writes == 0 and replies == 0),
     (replies == 1) implies (identityEvidence and mayPublish),
+    prefixPublished <= 1,
+    prefixStepStarts[0] == 0 and prefixStepStarts[1] == 0,
+    (prefixPublished == 0) implies (prefixRows == [] and prefixStepStarts[2] == 0 and not(prefixRight)),
+    (not(prefixIntent)) implies (prefixRows == []),
+    (prefixPublished == 1 and prefixIntent) implies (prefixRows == [0, 1]),
+    (prefixState.in(Set("lost", "reopened"))) implies (prefixPublished == 1 and not(prefixRight)),
   }
 
   run answered_run = init.then(authenticate).then(reserveReplies).then(admitOwner)
@@ -320,4 +534,25 @@ module typedrun {
   run rerun_refused_run = init
     .then(authenticateWith("rerun", true, 1, "absent", "absent", false, true, false, true)).then(refuse)
     .expect(decision == "unsupported" and writes == 0)
+  run unchecked_true_run = init.then(prefixValidate(true, false, true, true)).then(prefixSelect(false))
+    .expect(prefixDecision == "unsupported" and prefixPublished == 0)
+
+  run verified_two_rows_run = init.then(prefixValidate(true, true, true, true)).then(prefixSelect(false))
+    .then(prefixStartSuffix).expect(prefixRows == [0, 1] and prefixStepStarts == [0, 0, 1])
+
+  run false_with_evidence_run = init.then(prefixValidate(false, true, true, true)).then(prefixSelect(false))
+    .expect(prefixPublished == 1 and prefixRows == [])
+
+  run swapped_rows_run = init.then(prefixValidate(true, true, true, true)).then(prefixSelect(true))
+    .expect(prefixPublished == 0)
+
+  run stale_ancestor_run = init.then(prefixValidate(true, true, true, true))
+    .then(prefixInvalidate(true, true, false)).then(prefixSelect(false)).expect(prefixPublished == 0)
+
+  run lost_owner_run = init.then(prefixValidate(true, true, true, true))
+    .then(prefixInvalidate(false, true, true)).then(prefixSelect(false)).expect(prefixPublished == 0)
+
+  run duplicate_reopen_run = init.then(prefixValidate(true, true, true, true)).then(prefixSelect(false))
+    .then(prefixLoseAck).then(prefixReopen).then(prefixSelect(false))
+    .expect(prefixPublished == 1 and not(prefixRight) and prefixRows == [0, 1])
 }
