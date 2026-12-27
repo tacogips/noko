@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -20,8 +21,16 @@ RAVEN = Path("vendor/raven")
 INITIAL_REVISION = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
 LINKS = (Path("ir"), Path("quint-odin"), Path("lean-odin/Audit.lean"), Path("lean-odin/runtime.c"))
 OBSOLETE = (Path("lean-odin/audit_axioms.py"), Path("lean-odin/bindings.py"))
-ALIASES = ("raven-ir", "raven-lean", "raven-quint")
+VERIFIER_ALIASES = ("raven-lean", "raven-quint")
+BIN_ALIASES = ("raven-ir", *VERIFIER_ALIASES)
 RECEIPT = ".raven-bootstrap.json"
+STAGED_ENTRIES = ("raven", *BIN_ALIASES)
+BIN_ENTRIES = (*STAGED_ENTRIES, RECEIPT)
+VERIFIER_ENTRIES = ("raven", *VERIFIER_ALIASES)
+WORKER = "raven-ir"
+WORKER_STAMP = "raven-ir.stamp"
+STAMP_LIMIT = 128
+STAMP_FORMAT = re.compile(rb"src=[0-9a-f]{16}\nodin=[0-9a-f]{16}\nbin=([1-9][0-9]*:[0-9a-f]{16})\n")
 
 
 def git(root, *args):
@@ -178,15 +187,18 @@ def inputs(root, odin, mode):
             "mode": mode, "recipe": digest(root / "scripts/raven-setup.py")}
 
 
-def output_entries(fd, *, receipt=False):
+def output_entries(fd, names=None, *, receipt=False):
     """Validate every publication destination before changing any of them."""
+    if names is None:
+        # Checkout cleanup uses receipt=True to validate the whole bin layout.
+        names = BIN_ENTRIES if receipt else STAGED_ENTRIES
     entries = {}
-    for name in ("raven", *ALIASES, *((RECEIPT,) if receipt else ())):
+    for name in names:
         try:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
-        if name in ALIASES:
+        if name in BIN_ALIASES:
             valid = stat.S_ISLNK(info.st_mode) and os.readlink(name, dir_fd=fd) == "raven"
         else:
             valid = (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
@@ -195,6 +207,74 @@ def output_entries(fd, *, receipt=False):
             raise ValueError(f"foreign Raven output entry: {name}")
         entries[name] = info
     return entries
+
+
+def worker_metadata(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def worker_snapshot(fd):
+    entries = {}
+    for name in (WORKER, WORKER_STAMP):
+        try:
+            entries[name] = worker_metadata(os.stat(name, dir_fd=fd, follow_symlinks=False))
+        except FileNotFoundError:
+            continue
+    return entries
+
+
+def check_worker_snapshot(fd, previous):
+    if worker_snapshot(fd) != previous:
+        raise ValueError("Raven IR worker entries changed during installation")
+
+
+@contextmanager
+def open_worker_entry(fd, name, expected):
+    def opener(path, flags):
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+
+    with open(name, "rb", opener=opener) as data:
+        if worker_metadata(os.fstat(data.fileno())) != expected:
+            raise ValueError(f"Raven IR worker entry changed before reading: {name}")
+        yield data
+        if worker_metadata(os.fstat(data.fileno())) != expected:
+            raise ValueError(f"Raven IR worker entry changed while reading: {name}")
+
+
+def verify_worker_entries(fd):
+    previous = worker_snapshot(fd)
+    if not previous:
+        return previous
+    for name, (_, _, mode, links, size, _, _) in previous.items():
+        if (name == WORKER and stat.S_ISLNK(mode) and links == 1 and WORKER_STAMP not in previous
+                and os.readlink(name, dir_fd=fd) == "raven"):
+            check_worker_snapshot(fd, previous)
+            return previous
+        if (not stat.S_ISREG(mode) or links != 1
+                or (name == WORKER and (not size or not mode & stat.S_IXUSR))):
+            raise ValueError(f"unsafe Raven IR worker entry: {name}")
+    if len(previous) != 2:
+        raise ValueError("incomplete Raven IR worker pair")
+
+    with open_worker_entry(fd, WORKER_STAMP, previous[WORKER_STAMP]) as data:
+        stamp_text = data.read(STAMP_LIMIT + 1)
+    stamp = STAMP_FORMAT.fullmatch(stamp_text)
+    if len(stamp_text) > STAMP_LIMIT or stamp is None:
+        raise ValueError("malformed Raven IR worker stamp")
+
+    # Match the pinned CLI's FNV-1a content fingerprint without executing the worker.
+    size = 0
+    fingerprint = 0xcbf29ce484222325
+    with open_worker_entry(fd, WORKER, previous[WORKER]) as data:
+        while chunk := data.read(64 * 1024):
+            size += len(chunk)
+            for byte in chunk:
+                fingerprint = ((fingerprint ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    if stamp[1] != f"{size}:{fingerprint:016x}".encode("ascii"):
+        raise ValueError("Raven IR worker stamp does not match the executable")
+    check_worker_snapshot(fd, previous)
+    return previous
 
 
 def read_output(fd, name, *, binary=False):
@@ -206,25 +286,25 @@ def read_output(fd, name, *, binary=False):
         return hashlib.file_digest(data, "sha256").hexdigest() if binary else json.load(data)
 
 
-def check_entries(fd, previous, *, receipt=False):
-    current = output_entries(fd, receipt=receipt)
+def check_entries(fd, previous, names):
+    current = output_entries(fd, names)
     if current.keys() != previous.keys() or any(
         not os.path.samestat(info, current[name]) for name, info in previous.items()
     ):
         raise ValueError("Raven output entries changed during publication")
 
 
-def publish(path, fd, stage, previous, *, receipt=False):
+def publish(path, fd, stage, previous, names, *, worker=None):
     with directory(stage) as staged:
-        expected = {"raven", *ALIASES}
-        if receipt:
-            expected.add(RECEIPT)
-        if set(output_entries(staged, receipt=receipt)) != expected:
+        expected = BIN_ENTRIES if RECEIPT in names else STAGED_ENTRIES
+        if set(output_entries(staged, expected)) != set(expected):
             raise ValueError("incomplete staged Raven installation")
         identity(path, fd)
-        check_entries(fd, previous, receipt=receipt)
-        for name in ("raven", *ALIASES, *((RECEIPT,) if receipt else ())):
-            if name not in ALIASES or name not in previous:
+        check_entries(fd, previous, names)
+        if worker is not None:
+            check_worker_snapshot(fd, worker)
+        for name in names:
+            if name not in BIN_ALIASES or name not in previous:
                 os.replace(name, name, src_dir_fd=staged, dst_dir_fd=fd)
 
 
@@ -234,7 +314,7 @@ def bootstrap(root=ROOT, *, build=True, checkout_only=False):
     if build or checkout_only:
         bin_dir.mkdir(exist_ok=True)
     with directory(bin_dir, lock=True) as fd:
-        previous = output_entries(fd, receipt=True)
+        previous = output_entries(fd, BIN_ENTRIES)
         if build or checkout_only:
             setup(root)
         if checkout_only:
@@ -245,14 +325,14 @@ def bootstrap(root=ROOT, *, build=True, checkout_only=False):
         odin = Path(compiler).resolve(strict=True)
         mode = check_modes.tool()
         recipe = inputs(root, odin, mode)
-        if set(previous) == {"raven", *ALIASES, RECEIPT}:
+        if set(previous) == set(BIN_ENTRIES):
             try:
                 saved = read_output(fd, RECEIPT)
             except (ValueError, UnicodeError):
                 saved = None
             if saved == dict(recipe, executable=read_output(fd, "raven", binary=True)):
                 identity(bin_dir, fd)
-                check_entries(fd, previous, receipt=True)
+                check_entries(fd, previous, BIN_ENTRIES)
                 return bin_dir / "raven"
         if not build:
             raise ValueError(f"missing or stale Raven bootstrap receipt in {bin_dir}")
@@ -268,7 +348,7 @@ def bootstrap(root=ROOT, *, build=True, checkout_only=False):
                 raise ValueError("Raven inputs changed while building")
             receipt = dict(recipe, executable=digest(install / "raven"))
             (install / RECEIPT).write_text(json.dumps(receipt, sort_keys=True) + "\n")
-            publish(bin_dir, fd, install, previous, receipt=True)
+            publish(bin_dir, fd, install, previous, BIN_ENTRIES)
     return bin_dir / "raven"
 
 
@@ -336,10 +416,14 @@ def install_verifier(exe, root):
     home = placement(exe, root, local=True)
     override = os.environ.get("NOKO_RAVEN_DIR")
     with directory(home, lock=True) as fd, directory(exe.parent, lock=True) as bin_fd:
-        previous = output_entries(fd)
+        previous = output_entries(fd, VERIFIER_ENTRIES)
+        worker = verify_worker_entries(fd)
         source = read_output(bin_fd, RECEIPT)["executable"]
-        if not override and set(previous) == {"raven", *ALIASES} and (
+        if not override and set(previous) == set(VERIFIER_ENTRIES) and (
                 read_output(fd, "raven", binary=True) == source):
+            identity(home, fd)
+            check_entries(fd, previous, VERIFIER_ENTRIES)
+            check_worker_snapshot(fd, worker)
             return
         with tempfile.TemporaryDirectory(dir=home, prefix=".noko-bootstrap-") as scratch:
             stage = Path(scratch)
@@ -358,7 +442,7 @@ def install_verifier(exe, root):
                     raise ValueError("pinned Raven executable changed before copying")
                 (stage / "raven").chmod(0o755)
             subprocess.run([stage / "raven", "self-link", stage], cwd=root, check=True)
-            publish(home, fd, stage, previous)
+            publish(home, fd, stage, previous, VERIFIER_ENTRIES, worker=worker)
 
 
 def main():
