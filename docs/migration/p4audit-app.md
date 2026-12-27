@@ -109,3 +109,198 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
 ```
 
 Require matching commit, finished report, terminal runner and task exits and complete logs, including shared prerequisites. This command is pending. Integration belongs to the coordinator.
+
+## Implementation evidence
+
+The approved design was reviewed at `8140a08870ab3e315bb0ebf8f2fa7d76ded24081`.
+The implementation is the working diff against that commit. The verification
+gate owns the implementation commit. There was no earlier implementation-review
+or checks JSON in this checkout. The existing design probe logs were retained.
+
+The focused native commands, seeds and terminal exits are in
+`.raven/completion/p4audit-*.log`. Scratch source substitutions have matching
+`p4audit-*.diff` files in the same directory. The reproducer scripts there are
+`p4audit_probe.py`, `p4audit_mutations.py`, `p4audit_old_observations.py`
+and `p4audit_predicates.py`. Native probes use the pinned Odin in test mode with
+`-o:none -vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`.
+The commands in the logs name each selected test. Each invocation has a private
+HOME and temporary directory. No model, replay, Lean obligation or suite
+inventory changed. Scoped production vetting uses `odin check -no-entry-point`
+with the nil, uninitialized and atomic checks limited to the entry package.
+The whole-dependency vet probe encountered existing atomic-vet errors in
+unrelated packages and fixtures. Those exploratory failures are in
+`p4audit-{flows,runs,settings,instances}-probe.log`; the corresponding scoped
+vet logs exited 0.
+
+### APP-REVIEW-60
+
+`tests/app_instances/gate.py:124` counts distinct nonzero identities before
+adding the stamp/refusal minimum. The minimized pairs in
+`tests/app_shell/checks_test.py:180` differ from the three-move fixture by
+`moves = 2` and, for the loaded-only case, `seen.detail = 0`.
+`p4audit-predicates.log` exited 0. It records the old predicate accepting both
+two-move inputs, the new predicate rejecting them, and both predicates accepting
+three moves. Restoring only the old predicate accepted the same synthetic ITF
+in `shell.violated`. The new predicate refused it for missing seeded-defect
+evidence. The clean Python suite in `p4audit-python-probe.log` exited 0, retaining
+the same-stamp two-choice, jump and minimum-refusal controls.
+
+### APP-REVIEW-62
+
+`flows/flows_test.odin:1252` records the reply conversion's requested byte
+count. The amended `install_reply_publication` clones the nonempty diagnostic,
+routes only reply conversion through that allocator and checks original
+ownership, fallback text, result key, serial and both relists. The focused
+clean selection exited 0 in `p4audit-flows-normal.log`.
+`p4audit-old-diag-{recovery,partial,priority,generic}.log` each exited 0 on the
+original selection. The matching `p4audit-diag-*.log` each exited 1 in
+`install_reply_publication` at the incorrect published text.
+`p4audit-old-diag-intact.log` and `p4audit-diag-intact.log` both exited 1 when
+the copied diagnosis was discarded. The intact-copy control already worked
+before this change. The three independent failed-clone mutants in
+`flows/store_darwin.odin` are registered in the existing Workflows harness.
+
+### APP-REVIEW-63
+
+`tests/app_shell/checks_test.py:732` applies strict parsing first, then
+preserves the spelling of negative zero for the window check. The fake's
+actual output provided the init and result records used by the probes.
+`p4audit-predicates.log` exited 0 and records old acceptance of a null entry
+and of false, negative and negative-zero window values under the unchanged
+configured key. The strengthened predicate refused their shapes and accepted
+empty and null-window entries. `p4audit-python-probe.log` exited 0 with the
+full malformed and fitting shape subcases, wrong-name controls, permission
+mode and independent ledger checks.
+
+### APP-REVIEW-65
+
+The endpoint assertions are in `flows/flows_test.odin:4822`,
+`runs/runs_test.odin:1152` and `settings/settings_test.odin:2202`.
+Their committed-frame observations use the selected fixture key, the
+intersection with the scene clip and list bounds, and the row-label baseline.
+The clean Flows and Runs `index_follows_rows` and Settings `visible_rows_only`
+selections exited 0 in `p4audit-{flows,runs,settings}-normal.log`.
+
+For each endpoint, the scratch diff omits its target, substitutes unused key
+700000 or shortens the target by one point with the offset held fixed. Logs and
+diffs use `p4audit-{old-,}{flows-kind_workflow,flows-kind_package,runs-kind_row,settings-kind_row}-INDEX-{omit,wrong,clip}`.
+The indices are 0 and 99 for Flows and Runs, and 0 and 63 for Settings.
+All 24 strengthened selections exited 1 at the target count or clipped
+geometry assertion. Twenty-three old selections exited 0. The existing
+Settings row-count assertion already caught omission of index 0
+(`p4audit-old-settings-kind_row-0-omit.log`, exit 1, 14 rows instead of 15).
+The first-row wrong-key and clipped-target variants both passed that old
+selection. The aggregate geometry invocation exited 1 because its initial
+comparison expected the old Settings omission to survive. The per-variant
+logs distinguish that counterevidence from the newly detected faults.
+
+### APP-REVIEW-66
+
+`other_row_changed_between_probes` runs in the existing
+`read_across_images_is_refused` selection. It holds alpha's request, stamp,
+history and row fixed and changes only `team.name`. The scratch diff replaces
+the detail-only equality test in `instances/reader.odin:307` with selected-row
+equality and keeps the full-refresh equality. The old selection exited 0 in
+`p4audit-old-selected-only.log`. The strengthened selection exited 1 in
+`p4audit-selected-only.log`, where it observed Published instead of Failed.
+The clean selection in `p4audit-instances-normal.log` exited 0 for the refusal,
+subsequent recovery on A and separate A/A publication with alpha's run.
+
+### APP-REVIEW-68
+
+`flows/packages.odin:207` checks the entire measured selection before clipping.
+`flows/reader.odin:318,381,412,656` uses the resulting bit to issue and retire
+tokens on either part's refresh and to refuse invalid clicks before reading
+or installing. The native fixture adjusts only ASCII description padding
+to produce 16,777,215, 16,777,216 and 16,777,217 output bytes. It independently
+measures stdout, inspects the Install target and compares the private home tree
+before and after the refused stale click. The native configuration stamp tracks
+registry configuration, so the fixture explicitly refreshes the Offered part
+after an index-only write. The paired fake exercises accepted clicks at both
+fitting sizes, one changed independent reread, relists, installed-only remerge,
+key retry and fit recovery with a fresh serial. It compares Store calls before
+the relists. Empty, zero and inconsistent size evidence are checked directly.
+
+`old-size2.log` records the old positive token and failed reread (exit 0 for
+the old selection). The isolated bypass and strict-comparison mutants exited 1
+in `p4audit-fit-{bypass,strict}.log` at the size-specific availability assertions
+for 16,777,217 and 16,777,216 respectively. The cached-bit mutation exited 1
+in `p4audit-fit-cached.log` on an enabled token after the response became oversized
+without changing projected rows. The scope leaves the existing generic
+unavailable message in the view. It still advises restarting when the
+underlying issue is response size.
+
+### APP-REVIEW-69
+
+`fake_listed` checks each temporary make before indexing, and
+`fixture_listing_allocations` in `flows/flows_test.odin:3500` fails the outer
+row array and each of the two arrays for each of two rows in isolation.
+The one-shot allocator allows later allocations. The first probe refused
+every allocation after the chosen failure, which accidentally masked the
+ignored-tags fault when workflow IDs also failed. The corrected independent
+probes explicitly observe failure without an owned copy or pending-source
+swap. Success checks exact ordered contents and absent and empty lists.
+The guarded old diagnostic probes in `p4audit-old-fake-{tags,ids}.log` both
+exited 0 and observed two published rows with no problem after denying the
+target conversion allocation. The guard kept the test from indexing a nil
+slice while exposing the old caller's acceptance of partial rows. The same two
+ignored-error mutations on the strengthened selection exited 1 specifically
+because a failed allocation exposed a listing, in `p4audit-fake-{tags,ids}.log`.
+`p4audit-mutant-retries.log` and `p4audit-old-observations.log` each exited 0.
+
+### APP-REVIEW-70
+
+`tests/app_workflows/check.py:46` compares the ordered name/type fields of the
+single fenced example with the actual declaration. The implementation expands
+grouped names and checks duplicates. The documentary example explains the
+source, counts, token and whole-response fit. `p4audit-predicates.log` exited 0.
+The old source check accepted the stale example, and the new comparison
+reported its precise field mismatch. The clean gate and comment/spacing
+control passed, while field removal and type substitutions were refused.
+
+### REQ-app-17
+
+`pkgcli/offer_darwin.odin:326` computes the scalar once from the agreed
+sample, and `pkgcli/search_darwin.odin:387` counts the compact wrapper, LF, every
+selected Value and separators using checked addition. The same `merge_states`
+fixture compares every reported size to independent stdout. It also checks
+exact bytes for a hand-written nested and escaped response, limit 1 with a
+large tail, and the last selected row omitted by the 2048-row display.
+Instrumenting the old selection without changing its stdout or assertions
+produced `p4audit-old-estimates.log` (exit 0). The one-row case was 307 bytes,
+against estimates of 306 without LF and 290 without escape widths. The
+2049-row case was 397,619 bytes, against 397,425 when the last row was omitted.
+The same missing-LF, missing-escape and hidden-row estimators in the new
+producer each exited 1 at the size assertion in
+`p4audit-size-{lf,escapes,hidden}.log`. The same nine-test pkgcli inventories
+remain in their existing gates.
+
+### Pre-gate results
+
+The tracked implementation diff, excluding this evidence report, has Git blob
+hash `862036ad48568d084a5bf62b4944df4512a00bc2` on the approved base.
+The focused final Flows selection exited 0 in `p4audit-flows-final.log`.
+Running that selection with `FLOWS_SCREEN_MUTANT=reread` also exited 0
+(`p4audit-reread-slice-selection.log`), preserving which tests own that fault.
+The existing `blind_install` selection exited 1 in `p4audit-blind-install.log`.
+One of its errors was an actual install after the independent response exceeded
+the cap. Production vetting of `pkgcli` exited 0 in `p4audit-pkgcli-scoped-vet.log`.
+
+The foreground batch
+`mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/p4audit-app-pre-gate.json verify:safety verify:check-modes verify:app-shell verify:app-workflows`
+completed with runner exit 0. Each check exited 0, including the shared
+`verify:packages` prerequisite. The complete logs are under
+`.raven/checks.zukc586_/` in `builds.log`, `verify-safety.log`,
+`verify-check-modes.log`, `verify-app-shell.log` and
+`verify-app-workflows.log`. The Workflows gate audited 11 Canvas theorems,
+ran the 10 canvas and 33 screen tests, passed the offline journeys and rejected
+the three new fallback mutants only in `install_reply_publication`. Its clean
+runs passed both before and after the mutation set. The report identifies an
+uncommitted worktree. The sealed verification gate still owns all 13 slice
+checks, including the Instances Key proof and `ask.qnt` production replay.
+
+After the final Odin edits,
+`mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/p4audit-app-final-safety.json verify:safety`
+completed with runner and task exit 0. The complete build and check logs are
+`.raven/checks.cxbibn0o/builds.log` and
+`.raven/checks.cxbibn0o/verify-safety.log`.

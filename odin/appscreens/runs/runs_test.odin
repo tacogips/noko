@@ -2,6 +2,7 @@
 #+build darwin
 package runs_screen
 
+import "core:fmt"
 import "core:mem"
 import "core:testing"
 
@@ -12,6 +13,7 @@ import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
 import runhome "../../runhome"
 import runhost "../../runhost"
+import ui "../../../vendor/emaki/odin/gekko/ui"
 import window "../../../vendor/emaki/odin/gekko/window"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 
@@ -1129,12 +1131,49 @@ arrow_at_an_end_redraws :: proc(t: ^testing.T) {
 		testing.expect(t, !r.sh.dirty)
 		testing.expect_value(t, s.list.offset, far)
 		selected := s.selected
+		index := len(numbers) - 1 if last else 0
+		key := numbers[index]
+		label := fmt.tprintf("%d", key)
+		testing.expect_value(t, selected, key)
+		endpoint_frame(t, &r, KIND_ROW, key, label, index, far, false)
 		arrow(&r, code)
 		testing.expect(t, r.sh.dirty)
 		testing.expect_value(t, s.selected, selected)
 		testing.expect_value(t, s.list.offset, near)
 		draw(t, &r)
+		endpoint_frame(t, &r, KIND_ROW, key, label, index, near, true)
 		arrow(&r, code)
 		testing.expect(t, !r.sh.dirty)
 	}
+}
+
+// Check the committed frame against the viewport, fixture row and expected offset.
+@(private = "file")
+endpoint_frame :: proc(t: ^testing.T, r: ^Rig, kind: u8, key: u64, text: string, index: int, offset: i64, visible: bool) {
+	left, top, right, bottom := f64(200), f64(64), f64(1380), f64(784)
+	y := top + f64(index * 44) - f64(offset) / 64
+	targets := 0
+	for command in ui.window_commands(&r.sh.scene) {
+		id := u64(command.id)
+		if command.kind != .Target || u8(id >> 56) != kind || id & appshell.MAX_TARGET_KEY != key {continue}
+		targets += 1
+		if !visible {continue}
+		rect, clip := command.rect, command.clip.b
+		actual := [4]f64{
+			max(left, f64(rect.left), f64(clip.x0)),
+			max(top, f64(rect.top), f64(clip.y0)),
+			min(right, f64(rect.left + rect.width), f64(clip.x1)),
+			min(bottom, f64(rect.top + rect.height), f64(clip.y1)),
+		}
+		testing.expect(t, !command.clip.empty, "endpoint target clip is empty")
+		testing.expect_value(t, actual, [4]f64{left, y, right, y + 44})
+	}
+	testing.expectf(t, targets == (1 if visible else 0), "endpoint %s has %d targets, visible: %v", text, targets, visible)
+	if !visible {return}
+	testing.expect(t, y == top if index == 0 else y + 44 == bottom)
+	labels := 0
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if label.text == text && label.baseline.x == left + 24 && label.baseline.y == y + 27 {labels += 1}
+	}
+	testing.expectf(t, labels == 1, "endpoint %s row label drawn %d times", text, labels)
 }

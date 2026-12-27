@@ -177,7 +177,9 @@ DEFECTS = {
          {"read": big(3)}, {"read": big(2)}, {"read": big(-1)}, {"read": True}, {"seen": screen(1, 2)},
          {"ev": {**need(11), "ticket": big(1)}}, {"ev": {**need(11), "done": True}},
          # More posts than moves and refusals allow: safe was broken before.
-         {"moves": big(0)}, {"moves": big(-1)}, {"moves": True}, {**OTHER_DETAIL, "moves": big(1)}]),
+         {"moves": big(0)}, {"moves": big(-1)}, {"moves": True}, {**OTHER_DETAIL, "moves": big(1)},
+         {**OTHER_DETAIL, "moves": big(2)},
+         {**OTHER_DETAIL, "moves": big(2), "seen": screen(2, 0)}]),
     "second request": (
         runs.second_request,
         {"lastAction": "post", "queue": [request(1), request(2, 2)], "answers": [], "ready": True, "opened": True,
@@ -456,6 +458,9 @@ class Verdict(unittest.TestCase):
                                                  "list": big(2), "seen": screen(2, 0), "ev": need(21),
                                                  "a": pending(21), "moves": big(2)}),
                 ("the other detail is shown", OTHER_DETAIL),
+                ("two choices at the first stamp",
+                 {**OTHER_DETAIL, "list": big(1), "seen": screen(1, 1), "ev": need(12),
+                  "a": pending(12), "moves": big(2)}),
                 ("the detail is loaded and not yet taken", {"read": big(1)})):
             model = self.model()
             with self.subTest(what):
@@ -726,11 +731,23 @@ class Verdict(unittest.TestCase):
 
 def require_echo(out, model):
     """The init record and the usage of the fake both name `model`."""
-    records = [shell.strict_object(line) for line in out.splitlines()]
+    negative_zero = object()
+    records = []
+    for line in out.splitlines():
+        shell.strict_object(line)
+        records.append(json.loads(line, parse_int=lambda text: negative_zero if text == "-0" else int(text)))
     init = [r for r in records if r.get("type") == "system" and r.get("subtype") == "init"]
     result = [r for r in records if r.get("type") == "result"]
     harness.require(len(init) == 1 and init[0].get("model") == model, "the init record names another model")
-    harness.require(len(result) == 1 and list(result[0]["modelUsage"]) == [model], "the usage names another model")
+    harness.require(len(result) == 1, "expected exactly one result")
+    usage = result[0].get("modelUsage")
+    harness.require(type(usage) is dict, "modelUsage must be an object")
+    harness.require(list(usage) == [model], "the usage names another model")
+    entry = usage[model]
+    harness.require(type(entry) is dict, "modelUsage entry must be an object")
+    window = entry.get("contextWindow")
+    harness.require(window is None or (type(window) is int and 0 <= window < 2**64),
+                    "contextWindow must be an unsigned 64-bit integer")
 
 
 class Selection(unittest.TestCase):
@@ -788,6 +805,33 @@ class Selection(unittest.TestCase):
             self.assertEqual(out.count(old), 1)
             with self.assertRaises(AssertionError):
                 require_echo(out.replace(old, new), self.SYNTHETIC)
+
+        records = [shell.strict_object(line) for line in out.splitlines()]
+        [result] = [r for r in records if r.get("type") == "result"]
+        original = next(line for line in out.splitlines() if shell.strict_object(line) == result)
+        prefix = json.dumps({k: v for k, v in result.items() if k != "modelUsage"}).encode()[:-1]
+        key = json.dumps(self.SYNTHETIC).encode()
+
+        def echo(usage=None):
+            field = b', "modelUsage":' + usage if usage is not None else b""
+            require_echo(out.replace(original, prefix + field + b"}"), self.SYNTHETIC)
+
+        def entry(value):
+            return b"{" + key + b":" + value + b"}"
+
+        for usage_value in (None, b"null", b"[" + key + b"]"):
+            with self.subTest(usage=usage_value), self.assertRaisesRegex(AssertionError, "modelUsage must be an object"):
+                echo(usage_value)
+        for value in (b"null", b"false", b"1", b'""', b"[]"):
+            with self.subTest(entry=value), self.assertRaisesRegex(AssertionError, "entry must be an object"):
+                echo(entry(value))
+        for window in (b"true", b"false", b"-1", b"-0", b"1.0", b"1e0", b'"1"', b"{}", b"[]",
+                       b"18446744073709551616"):
+            with self.subTest(window=window), self.assertRaisesRegex(AssertionError, "contextWindow must be"):
+                echo(entry(b'{"contextWindow":' + window + b"}"))
+        for value in (b"{}", b'{"contextWindow":null}', b'{"contextWindow":0}',
+                      b'{"contextWindow":18446744073709551615}'):
+            echo(entry(value))
 
     def test_another_selection_is_refused(self):
         for args in (["--model", "other"], []):

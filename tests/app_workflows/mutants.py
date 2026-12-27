@@ -22,6 +22,9 @@ MUTANTS = [
       "probe_errors_keep_rows"]),
     ("FLOWS_SCREEN_MUTANT", "blind_install", SCREEN, ["install_checks_offer"]),
     ("FLOWS_SCREEN_MUTANT", "source_blind", SCREEN, ["install_names_the_listed_source"]),
+    ("FLOWS_SCREEN_MUTANT", "lost_recovery", SCREEN, ["install_reply_publication"]),
+    ("FLOWS_SCREEN_MUTANT", "lost_partial", SCREEN, ["install_reply_publication"]),
+    ("FLOWS_SCREEN_MUTANT", "lost_priority", SCREEN, ["install_reply_publication"]),
     ("FLOWS_SCREEN_MUTANT", "prefix_scan", SCREEN, ["cost_is_visible_rows"]),
 ]
 

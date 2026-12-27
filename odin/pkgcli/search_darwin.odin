@@ -382,6 +382,59 @@ search_sample :: proc(
 	return
 }
 
+// Byte length of the compact search response, with no output allocation.
+@(private)
+search_json_size :: proc(sample: Sample) -> (int, bool) {
+	size := len("{\"packages\":[]}\n")
+	for m, i in sample.selected {
+		if i > 0 && !add_json_bytes(&size, 1) {return 0, false}
+		if !count_json_value(&size, sample.rows[m.ref]) {return 0, false}
+	}
+	return size, true
+}
+
+@(private = "file")
+add_json_bytes :: proc(size: ^int, n: int) -> bool {
+	if n > max(int) - size^ {return false}
+	size^ += n
+	return true
+}
+
+// Match write_string's compact escaping, counting UTF-8 bytes individually.
+@(private = "file")
+count_json_string :: proc(size: ^int, s: string) -> bool {
+	if !add_json_bytes(size, 2) || !add_json_bytes(size, len(s)) {return false}
+	for i in 0 ..< len(s) {
+		switch c := s[i]; c {
+		case '"', '\\', '\b', '\t', '\n', '\f', '\r':
+			if !add_json_bytes(size, 1) {return false}
+		case:
+			if c < 0x20 && !add_json_bytes(size, 5) {return false}
+		}
+	}
+	return true
+}
+
+@(private = "file")
+count_json_value :: proc(size: ^int, v: Value) -> bool {
+	switch v.kind {
+	case .Null: return add_json_bytes(size, 4)
+	case .Bool: return add_json_bytes(size, 4 if v.b else 5)
+	case .Int, .Float: return add_json_bytes(size, len(v.s))
+	case .String: return count_json_string(size, v.s)
+	case .Array, .Object:
+		if !add_json_bytes(size, 2) {return false}
+		for item, i in v.items {
+			if i > 0 && !add_json_bytes(size, 1) {return false}
+			if v.kind == .Object {
+				if !count_json_string(size, v.keys[i]) || !add_json_bytes(size, 1) {return false}
+			}
+			if !count_json_value(size, item) {return false}
+		}
+	}
+	return true
+}
+
 @(private)
 search_once :: proc(c: Command, cwd, home: string, limit: u64) -> (output, stamp, err: string) {
 	evidence := strings.builder_make()

@@ -111,7 +111,9 @@ edited. `appshell`, `appmodel` and `appservice` need no change.
 * **I2 An idle screen is cheap.** A read without a change is at most six `lstat`
   calls. Package hashing never runs on a timer.
 * **I3 What was shown is what is installed.** Install works only for a row with
-  state `Offered`. The worker searches again first and refuses if the name is
+  state `Offered` and a current nonzero offer token. A token requires a confirmed
+  complete search response of 1 through 16 MiB (16,777,216 bytes) inclusive,
+  counting framing and every selected row. The worker searches again and refuses if the name is
   not offered exactly once or its version or directory changed. It installs the
   registry, root, directory, kind, name and version that were listed, and never
   looks a new identity up for a click.
@@ -120,6 +122,7 @@ edited. `appshell`, `appmodel` and `appservice` need no change.
   and one unanswered "show" request.
 * **I6 Keys keep their meaning.** A key given to a name never names another one
   while the app runs. Lists may change, the selection stays with its name.
+  An offer that stops fitting retires its token. If it fits again it gets a new serial.
 * **I7 A failure keeps the data.** If one of the three parts cannot be read, its
   last rows stay with a text above them. The other parts are not affected.
 * **I8 Bounded.** 4096 workflows, 2048 packages, 128 steps, 512 edges. A frame
@@ -218,11 +221,12 @@ Package_State :: enum u8 {
 }
 Package :: struct {
 	key:                                     u64,
+	offer:                                   u64, // high 32 bits key, low 32 bits serial
 	name, title, description:                string,
 	offered, installed:                      string, // versions, "" when none
 	directory, kind, workflows, needs, tags: string, // lists are joined with ", "
-	registry, root:                          string, // source of the offer, "" without typed
-	typed:                                   bool,   // the row is exactly one offer
+	registry, root:                          string, // unique installable source, or ""
+	offers:                                  int,    // entries of this name in the registries
 	state:                                   Package_State,
 }
 
@@ -318,11 +322,12 @@ their own reads. The other screens get their turn between them.
 no row has it. The hub reads this section right after an action. If the wanted
 workflow leaves the list, drop the wanted key and the graph.
 
-**`VERB_INSTALL`** (key of a package):
+**`VERB_INSTALL`** (offer token of a package):
 
 1. No such row, or state not `Offered`: `Gone`, "This package is not offered any
    more."
-2. Read `packages(.Offered)` again and count the rows with this name. Unless there
+2. A zero or stale row token, or a confirmed search response that does not fit,
+   returns `Changed` before any store call. Read `packages(.Offered)` again and count the rows with this name. Unless there
    is exactly one, of kind `workflow`, with the same version and directory:
    `Changed`, "The registry changed. Look at it again before you install."
 3. `install(offer)` with the registry, root, directory, kind, name and version
@@ -357,7 +362,9 @@ allocator, copies the rows into the bundle and releases them once with
 `pkgcli.listing_destroy`, also when the rows did not change or a copy failed. No
 registry is an empty list; a read or memory failure keeps the old rows and is
 tried again. Only a name with one entry whose choice is `Installable` shows a
-source and can be installed; one entry that is `Browse_Only` is `Unindexed`, one
+source and may be installed. An oversized confirmed response keeps the rows
+browsable and clears all offer tokens. Zero forbids installation, including when
+the response cannot fit or serials are exhausted. One entry that is `Browse_Only` is `Unindexed`, one
 that is `Ambiguous` is `Ambiguous`. A change of registry or root, or of a
 displayed title, description, workflow list or tags, gives the row a new offer
 serial, so an older click is `Changed`. The reread of a click compares those
