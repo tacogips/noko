@@ -150,12 +150,20 @@ pending_end :: proc(walk: ^Pending_Walk) {
 	virtual.arena_destroy(&walk.page)
 }
 
+when FAULTS {
+	@(private)
+	pending_before_reset: proc(walk: ^Pending_Walk)
+}
+
 @(private)
 pending_page :: proc(p: ^Pass, walk: ^Pending_Walk) -> bool {
 	clear(&walk.after)
 	if len(walk.ids) > 0 {
 		last := walk.ids[len(walk.ids) - 1]
 		if n, err := append(&walk.after, last); err != nil || n != len(last) {return false}
+	}
+	when FAULTS {
+		if pending_before_reset != nil {pending_before_reset(walk)}
 	}
 	walk.ids, walk.at = nil, 0
 	virtual.arena_free_all(&walk.page)
@@ -379,6 +387,13 @@ delete_message_rows :: proc(p: ^Pass, fresh: []gs.Session, pruned_at: string) ->
 	return true
 }
 
+when FAULTS {
+	@(private)
+	witness_begin_observer: proc(db: ^Db)
+	@(private)
+	witness_preview_observer: proc(db: ^Db, id: string)
+}
+
 // Delete one planned family. `planned` is in id order.
 @(private)
 delete_family :: proc(p: ^Pass, planned: []gs.Session, rules: gs.Family_Rules, remaining: u64) -> (removed: Removed, outcome: Outcome) {
@@ -396,6 +411,9 @@ delete_family :: proc(p: ^Pass, planned: []gs.Session, rules: gs.Family_Rules, r
 	db := &p.w.db
 	db.code = 0
 	if !run(db, "BEGIN IMMEDIATE") {return {}, .Failed}
+	when FAULTS {
+		if witness_begin_observer != nil {witness_begin_observer(db)}
+	}
 	// A stopped run leaves the transaction to the close of the connection.
 	open := true
 	defer if open {_ = run(db, "ROLLBACK")}
@@ -516,6 +534,9 @@ category :: proc(p: ^Pass, kind: gs.Byte_Kind, budget: int) -> gs.Store_State {
 			retiring := 0
 			for f in planned.families {
 				if !f.selected {continue}
+				when FAULTS {
+					if witness_preview_observer != nil {witness_preview_observer(&p.w.db, f.root)}
+				}
 				// An apply retires at most budget families, in this order.
 				retires := retiring < budget
 				retiring += 1

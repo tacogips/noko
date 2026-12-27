@@ -1042,6 +1042,185 @@ database_configuration_cases :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+Archive_Observations :: struct {
+	staged, copied, validated: int,
+}
+
+@(private = "file")
+archive_probe :: proc(ctx: rawptr, step: Step, index: int) -> bool {
+	calls := (^Archive_Observations)(ctx)
+	if step == .Created {
+		if index == 0 {calls.staged += 1}
+		if index == 1 {calls.copied += 1}
+	}
+	return true
+}
+
+@(private = "file")
+archive_validate :: proc(ctx: rawptr, path: string) -> (Validated, string) {
+	(^Archive_Observations)(ctx).validated += 1
+	return fake_validate(nil, path)
+}
+
+@(private = "file")
+archive_tree :: proc(fd: i32, out: ^strings.Builder) -> bool {
+	names, listed := list_dir(fd)
+	if !listed {return false}
+	for name in names {
+		meta, found := stat_at(fd, name)
+		if found != .Found {return false}
+		fmt.sbprintf(out, "%q %v\n", name, meta)
+		if is_dir(meta) {
+			child := open_dir_at(fd, name)
+			if child < 0 {return false}
+			observed := archive_tree(child, out)
+			closed := posix.close(posix.FD(child)) == .OK
+			if !observed || !closed {return false}
+		} else {
+			data, read := read_at(fd, name)
+			if read != .Found {return false}
+			fmt.sbprintf(out, "%q\n", string(data))
+		}
+	}
+	fmt.sbprintln(out, "end directory")
+	return true
+}
+
+@(private = "file")
+archive_snapshot :: proc(path: string) -> (string, bool) {
+	fd, opened := open_dir(path)
+	if opened != .Found {return "", false}
+	out := strings.builder_make()
+	observed := archive_tree(fd, &out)
+	closed := posix.close(posix.FD(fd)) == .OK
+	return strings.to_string(out), observed && closed
+}
+
+@(private = "file")
+archive_stages :: proc() -> (string, bool) {
+	path := string(posix.getenv("TMPDIR"))
+	if path == "" {return "", false}
+	buf: [posix.PATH_MAX]u8
+	arg: Path_Buffer
+	resolved := posix.realpath(cstr(path, &arg), raw_data(buf[:]))
+	if resolved == nil {return "", false}
+	fd, opened := open_dir(string(cstring(resolved)))
+	if opened != .Found {return "", false}
+	names, listed := list_dir(fd)
+	closed := posix.close(posix.FD(fd)) == .OK
+	out := strings.builder_make()
+	for name in names {fmt.sbprintln(&out, name)}
+	return strings.to_string(out), listed && closed
+}
+
+// The local package tests run serially. Capture the runhost report written to
+// stdout during dispatch. The anonymous fixture file is closed before return.
+@(private = "file")
+drive_archive :: proc(f: ^Fixture, options: Options, probe: Probe, services: Services) -> (Driven, string) {
+	template := join(f.root, ".archive-report.XXXXXXXX")
+	buffer: Path_Buffer
+	name := cstr(template, &buffer)
+	assert(name != nil)
+	fd := posix.mkstemp(name)
+	assert(fd >= 0)
+	assert(posix.unlink(name) == .OK)
+	stdout := posix.FD(1)
+	saved := posix.dup(stdout)
+	assert(saved >= 0 && posix.dup2(fd, stdout) == stdout)
+	result := drive(f, options, probe = probe, services = services)
+	assert(posix.dup2(saved, stdout) == stdout && posix.close(saved) == .OK)
+	size := posix.lseek(fd, 0, .END)
+	assert(size >= 0 && size <= 65536 && posix.lseek(fd, 0, .SET) == 0)
+	data, err := make([]byte, int(size))
+	assert(err == nil && len(data) == int(size))
+	for read := 0; read < len(data); {
+		n := posix.read(fd, raw_data(data[read:]), uint(len(data)) - uint(read))
+		if n < 0 && posix.errno() == .EINTR {continue}
+		assert(n > 0)
+		read += int(n)
+	}
+	assert(posix.close(fd) == .OK)
+	return result, string(data)
+}
+
+// Where the package is runnable, a clean sibling distinguishes preflight
+// refusal from failures in extraction, validation, or launching the workflow.
+@(private = "file")
+archive_dispatch_case :: proc(t: ^testing.T, conflict: archives.Conflict, base: []archives.Item, verb: type_of(Options{}.verb)) {
+	f := fixture(t)
+	defer fixture_destroy(f)
+	extra := conflict.items
+	bad, bad_ok := archives.build(base, extra[:])
+	good, good_ok := archives.build(base, nil)
+	if !testing.expect(t, bad_ok && good_ok) {return}
+	put(t, f.root, "bad" + ARCHIVE_SUFFIX, string(bad))
+	put(t, f.root, "good" + ARCHIVE_SUFFIX, string(good))
+	put(t, f.env.cwd, "sibling/kept", "unrelated sibling")
+	empty := join(f.env.cwd, "sibling/empty")
+	empty_fd, created := open_dir(empty, true)
+	if !testing.expect(t, created == .Found) {return}
+	close_fd(empty_fd)
+	run_store := join(f.root, "literal-runs")
+	before, observed := archive_snapshot(f.root)
+	stages, listed := archive_stages()
+	project, project_ok := archive_snapshot(f.env.cwd)
+	home, home_ok := archive_snapshot(f.env.home)
+	if !testing.expect(t, observed && listed && project_ok && home_ok) {return}
+	before_rows := rows(f)
+	calls: Archive_Observations
+	services := SERVICES
+	services.ctx, services.validate = &calls, archive_validate
+	probe := Probe{&calls, archive_probe}
+	result, refused_report := drive_archive(f,
+		{verb = verb, target = join(f.root, "bad" + ARCHIVE_SUFFIX), run_store = run_store}, probe, services)
+	testing.expectf(t, result.code == 1 && result.out == "" && refused_report == "" &&
+		result.err == fmt.tprintf("package: %s\n", conflict.want), "%s %v: %d %s", conflict.name, verb, result.code, result.err)
+	testing.expectf(t, calls == {}, "%s %v reached extraction or validation: %v", conflict.name, verb, calls)
+	after, observed_after := archive_snapshot(f.root)
+	stage_after, listed_after := archive_stages()
+	testing.expectf(t, observed_after && after == before && listed_after && stage_after == stages,
+		"%s %v changed destination or left staging residue", conflict.name, verb)
+	testing.expect(t, rows(f) == before_rows)
+
+	calls = {}
+	clean, report := drive_archive(f,
+		{verb = verb, target = join(f.root, "good" + ARCHIVE_SUFFIX), run_store = run_store}, probe, services)
+	testing.expectf(t, clean.code == 0 && clean.err == "" && calls.staged == 1 &&
+		calls.copied == (1 if verb == .Install else 0) && calls.validated == (2 if verb == .Install else 1),
+		"%s %v clean sibling: %d %s %v", conflict.name, verb, clean.code, clean.err, calls)
+	clean_stages, clean_listed := archive_stages()
+	testing.expect(t, clean_listed && clean_stages == stages)
+	if verb == .Install {
+		testing.expect(t, report == "" && exists(store_file(f, "wrapped")) && !exists(run_store))
+	} else {
+		testing.expect(t, exists(run_store) && !exists(store_file(f, "wrapped")))
+		testing.expect(t, rows(f) == before_rows)
+		after_project, project_listed := archive_snapshot(f.env.cwd)
+		after_home, home_listed := archive_snapshot(f.env.home)
+		testing.expect(t, project_listed && home_listed && after_project == project && after_home == home)
+		parsed, valid := parse_document(transmute([]u8)report)
+		terminal := object_member(parsed, "terminal")
+		sink := object_member(terminal, "sink")
+		literal := "archive preflight control"
+		testing.expect(t, valid && text_member(terminal, "cause") == "succeeded" &&
+			text_member(sink, "size") == fmt.tprintf("%d", len(literal)) &&
+			text_member(sink, "hash") == hex_sha256(transmute([]u8)string(literal)), "wrong literal terminal report")
+		fd, opened := open_dir(run_store)
+		if !testing.expect(t, opened == .Found) {return}
+		names, complete := list_dir(fd)
+		close_fd(fd)
+		if !testing.expect(t, complete) {return}
+		runs := 0
+		for name in names {
+			if len(name) != 16 {continue}
+			testing.expect(t, exists(join(join(run_store, name), "journal")), "missing run journal")
+			runs += 1
+		}
+		testing.expect_value(t, runs, 1)
+	}
+}
+
 // Install and temporary run refuse what validate refuses, before staging, and
 // leave the store as it was. Without the preflight the folder cases install.
 @(test)
@@ -1055,6 +1234,11 @@ archives_with_merging_paths_change_nothing :: proc(t: ^testing.T) {
 		{name = "pkg/" + MANIFEST_NAME, text = `{"name":"wrapped","version":"1.0.0","workflowDirectory":"."}`},
 		{name = "pkg/" + DEFINITION_NAME, text = `{"id":"wrapped"}`},
 	}
+	runnable := []archives.Item {
+		base[0], base[1],
+		{name = base[2].name, text = `{"format":"noko-local-v1","id":"wrapped","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"archive preflight control"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`},
+	}
+
 	before := rows(f)
 	path := join(f.root, "wrapped" + ARCHIVE_SUFFIX)
 	for conflict in archives.CONFLICTS {
@@ -1072,6 +1256,11 @@ archives_with_merging_paths_change_nothing :: proc(t: ^testing.T) {
 		work_destroy(&w)
 		testing.expect(t, !exists(store_file(f, "wrapped")))
 		testing.expect_value(t, rows(f), before)
+		for verb in ([]type_of(Options{}.verb){.Temp_Run, .Run, .Install}) {
+			archive_dispatch_case(t, conflict, runnable, verb)
+		}
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
 	}
 
 	bytes, built := archives.build(base, nil)

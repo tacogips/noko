@@ -5,12 +5,17 @@
 package main
 
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import cache "../../../odin/cache"
 
 foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
 
 foreign sqlite {
+	sqlite3_sourceid :: proc "c" () -> cstring ---
+	sqlite3_bind_parameter_count :: proc "c" (stmt: rawptr) -> i32 ---
+	sqlite3_bind_int64 :: proc "c" (stmt: rawptr, index: i32, value: i64) -> i32 ---
+	sqlite3_bind_text :: proc "c" (stmt: rawptr, index: i32, value: rawptr, size: i32, destroy: rawptr) -> i32 ---
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
 	sqlite3_close :: proc "c" (db: rawptr) -> i32 ---
 	sqlite3_prepare_v2 :: proc "c" (db: rawptr, sql: cstring, n: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---
@@ -89,4 +94,55 @@ surviving :: proc(store: cache.Store, id: string) -> string {
 	}
 	defer raw_close(db)
 	return raw(db, "SELECT coalesce(group_concat(line,' '),'') FROM (SELECT scope||'/'||key AS line FROM cache_entries ORDER BY scope,key)")
+}
+
+// Read every detail row on the harness's statically linked SQLite.
+plan_rows :: proc(stmt: rawptr, label: string, continued: bool) -> bool {
+	binds: i32 = 4 if continued else 1
+	if sqlite3_bind_parameter_count(stmt) != binds {return false}
+	if continued {
+		if sqlite3_bind_int64(stmt, 1, 0) != 0 ||
+			sqlite3_bind_text(stmt, 2, raw_data(string("s")), 1, nil) != 0 ||
+			sqlite3_bind_text(stmt, 3, raw_data(string("a")), 1, nil) != 0 {return false}
+	}
+	if sqlite3_bind_int64(stmt, binds, 64) != 0 {return false}
+	fmt.println(label)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == 101 {return true}
+		if rc != 100 {return false}
+		data := sqlite3_column_text(stmt, 3)
+		n := int(sqlite3_column_bytes(stmt, 3))
+		if data == nil || n <= 0 {return false}
+		fmt.println(string(([^]u8)(data)[:n]))
+	}
+}
+
+explain_page :: proc(db: rawptr, sql, label: string, continued: bool) -> bool {
+	if strings.contains_rune(sql, 0) {return false}
+	query, join_err := strings.concatenate({"EXPLAIN QUERY PLAN ", sql}, context.temp_allocator)
+	if join_err != nil {return false}
+	cquery, c_err := strings.clone_to_cstring(query, context.temp_allocator)
+	if c_err != nil || cquery == nil {return false}
+	stmt: rawptr
+	tail: cstring
+	rc := sqlite3_prepare_v2(db, cquery, -1, &stmt, &tail)
+	valid := rc == 0 && stmt != nil && tail != nil && string(tail) == ""
+	observed := valid && plan_rows(stmt, label, continued)
+	finalized := stmt == nil || sqlite3_finalize(stmt) == 0
+	return observed && finalized
+}
+
+plans :: proc(root, first, continued: string) {
+	db := raw_open({root = root}, "plain")
+	if db == nil {os.exit(1)}
+	fmt.println("SQLite", string(sqlite3_sourceid()))
+	first_ok := explain_page(db, first, "first", false)
+	next_ok := explain_page(db, continued, "continued", true)
+	closed := sqlite3_close(db) == 0
+	if !first_ok || !next_ok || !closed {
+		fmt.eprintln("linked plan observation failed", first_ok, next_ok, closed)
+		os.exit(1)
+	}
+	fmt.println("plans complete")
 }

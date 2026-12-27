@@ -582,26 +582,36 @@ substituted_objects_are_never_bound :: proc(t: ^testing.T) {
 
 // The publisher does not report its stage name, so the directory is listed.
 @(private = "file")
-image_stage_name :: proc(dir: i32, out: ^[128]u8) -> (found: bool) {
+image_stage_name :: proc(dir: i32, out: ^[128]u8, fault := Listing_Fault.None) -> (found, ok: bool) {
+	out^ = {}
+	if dir < 0 {return false, false}
 	fd := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
-	if fd < 0 {return false}
+	if fd < 0 {return false, false}
 	listing := posix.fdopendir(fd)
 	if listing == nil {
 		posix.close(fd)
-		return false
+		return false, false
 	}
-	defer posix.closedir(listing) // closes fd
+	valid := true
 	for {
+		sys_errno()^ = 0
 		e := posix.readdir(listing)
-		if e == nil {break}
+		if e == nil {
+			valid = sys_errno()^ == 0 && fault != .Late_Error
+			break
+		}
 		name := string(cstring(&e.d_name[0]))
 		if strings.has_prefix(name, STAGE_PREFIX) {
-			out^ = {}
-			copy(out[:len(out) - 1], name)
+			if found || len(name) >= len(out) {
+				valid = false
+				break
+			}
+			copy(out[:], name)
 			found = true
 		}
 	}
-	return
+	closed := posix.closedir(listing) == .OK
+	return found, valid && closed
 }
 
 // Moves the image stage aside and puts another file under its name.
@@ -619,7 +629,8 @@ image_swap_step :: proc(data: rawptr, step: Object_Step, dir: i32) -> bool {
 	w := cast(^Image_Swap)data
 	if step != .Image_Staged {return true}
 	w.hits += 1
-	if !testing.expect(w.t, image_stage_name(dir, &w.name), "no image stage") {return false}
+	stage_found, listed := image_stage_name(dir, &w.name)
+	if !testing.expect(w.t, listed && stage_found, "image stage observation failed or stage missing") {return false}
 	name := cstring(&w.name[0])
 	testing.expect(w.t, posix.renameat(posix.FD(dir), name, posix.FD(dir), "moved") == .OK)
 	testing.expect(w.t, put_object(dir, name, OTHER_BYTES))
@@ -874,7 +885,9 @@ rewrite_step :: proc(data: rawptr, step: Object_Step, dirfd: i32) -> bool {
 	w.hits += 1
 	buf: [128]u8
 	if step == .Image_Staged {
-		if !image_stage_name(dirfd, &buf) {return true}
+		stage_found, listed := image_stage_name(dirfd, &buf)
+		if !listed {return false}
+		if !stage_found {return true}
 	} else {
 		num_name(&buf, OBJECT_STAGE, u64(posix.getpid()), w.store.stage_seq)
 	}
@@ -933,7 +946,12 @@ changed_stage_bytes_are_never_installed :: proc(t: ^testing.T) {
 		close(s)
 		expect_version(t, &r, 1, 0)
 		left: [128]u8
-		testing.expectf(t, !image_stage_name(r.dir, &left), "%v: an image stage stayed", c)
+		found, listed := image_stage_name(r.dir, &left)
+		if !testing.expectf(t, listed && !found, "%v: stage listing failed or an image stage stayed", c) {return}
+		bad_found, bad_ok := image_stage_name(-1, &left)
+		late_found, late_ok := image_stage_name(r.dir, &left, .Late_Error)
+		testing.expect(t, !bad_found && !bad_ok && !late_found && !late_ok,
+			"an unsuccessful stage listing must never prove absence")
 		if c.at == .Before_Install {expect_entries(t, &r, 0)}
 
 		// The same operation works once nothing interferes.
