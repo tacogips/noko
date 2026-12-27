@@ -123,3 +123,82 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
   verify:local-package-contracts verify:package-lifecycle verify:package-store-sync \
   verify:package-publish verify:cli-package
 ```
+
+## Implementation evidence
+
+Implementation base `3c6dfbce14482de8de05c2aa3fa6de3bc8f11037`. The commands below exercised the working tree. They do not represent review or a sealed-commit gate verdict. No implementation-review or prior check report existed in this checkout. The approved design's baseline evidence remains under `.raven/storage-design/`.
+
+The implementation log directory `D` is `/Users/taco/noko-recovery-20261227-0838.1rUWluyB/slices/r1-p4audit-storage/.raven/storage-implementation`. The fixture driver `D/probe.sh` resolved the inherited Odin build root, provisioned a private HOME and temporary directory, ran the process in the foreground, and recorded its exit and complete log path. Direct Odin tests used the mode returned by `scripts.check_modes.tool()` with `ODIN_CHECK_RELEASE` unset, one test thread and fatal bad memory. The checked-in gate retains the reviewed inventory. The per-case scratch commands, exact source changes and source digests are in `D/controls.py` and the respective control logs.
+
+### LIB-P12 evidence
+
+Table L74. `odin/gcsweep/remove/check.py` now builds before execution, checks the fixed pure and native identities, and requires one complete anchored verdict with the intended assertion for each mutant. Assertion attribution uses the actual selected procedure, source file and exact diagnostic. The shared verdict reader is outside the change. Gate `verify:gc-delete`.
+
+The six baseline synthetic false credits remain in `.raven/storage-design/01-P12.log` through `06-P12.log`. `bash D/probe.sh control-p12 python -B D/controls.py p12` exited 0. It ran the production parser against the false credits and wrong assertion, terminal identity, duplicate summary, missing failure list and wrong status cases. `D/control-p12.log` records all child exits and paths. `p12-pure.log` has 13 passing identities. For `pure-member`, `native-member` and `native-recheck`, each `D/p12-mutant-*-build.log` exited 0, each `D/p12-clean-*.log` exited 0 with the one named successful test, and each `D/p12-mutant-*.log` exited 1 with the named test and the exact protection, removal or changed-count assertion.
+
+### LIB-R22 evidence
+
+Table L76. `tests/cache_maintenance/cli_check.py` `layouts` and `linked_plans`, and `tests/cache_maintenance/consumer/raw.odin` `explain_page`, retain the Python cross-check and inspect both eviction statements on the linked harness after the actual CLI prunes `plain.cache.sqlite`. Gate `verify:cache-maintenance`.
+
+`bash D/layouts.sh` exited 0. Its complete child logs are `D/cache-cli-build.log` and `D/cache-layouts.log`. The Python plans passed on the original fixture. The linked preparations used the same binds and rejected unary plus on first-page ordering with a temporary sort, unary plus on the continued leading key with an indexed scan instead of a strict tuple search, and a same-name `(access_seq,key,scope)` index on a private database copy with a temporary sort. The normal linked plans were `SCAN cache_entries USING INDEX cache_lru` and `SEARCH cache_entries USING INDEX cache_lru ((access_seq,scope,key)>(?,?,?))`. The original layouts group from the approved commit exited 0 against the same CLI and harness in `D/cache-layouts-old.log`. Its Python fixture is outside the native-only changes, so it cannot observe those faults. The new linked engine call reached the modified index on the copied post-prune fixture.
+
+The Hako archive was absent initially. `bash D/probe.sh hako python -B vendor/hako/scripts/sqlite.py` completed at exit 0 and generated the pinned archive. Its SHA-256 was `ca64a7e20207edd02ebe4c1c3588b66cb8d037bd2f9f387a76e81037826ab6b2`, matching `vendor/hako/.raven/sqlite-build.json` for SQLite revision `65ceee7c97b1ec3db2c2e76a78f3c254abc1d473`. The harness reported source ID `2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985`. `D/cache-linkage.log` and `D/cache-symbols.log` record `otool -L` and `nm`, with no SQLite dylib dependency and defined `sqlite3_open_v2` and `sqlite3_sourceid`. No pin changed.
+
+### LIB-R27 evidence
+
+Table L77. `odin/gcsweep/remove/store_darwin_test.odin` `inject`, `dump`, `artifact_snapshot`, `a_change_after_planning_is_refused` and `internal_invocations_count_once_against_the_bound` capture the fixture after the competitor inserts each link or member. The comparison covers schema, typed rows, artifact identities and bytes. `.Done`, changed-during-admission, and the existing counts still apply. Gate `verify:gc-delete`.
+
+`bash D/probe.sh control-injection-checked python -B D/controls.py injection` ran the strengthened control. `D/r27-drop-build.log` exited 0 and `D/r27-drop.log` exited 1 with the missing-member snapshot and all three post-injection snapshot differences. The scratch edit removes only link `in`, link `out` or member `old-d` after apply. The parent control's attempt to build the old test file initially failed because it still included the new witness driver. `bash D/probe.sh control-injection-baseline python -B D/controls.py injection-old` removed that scratch-only driver, reapplied the same edits to the old test file, and exited 0. `D/r27-old-drop-build.log` and `D/r27-old-drop.log` both exited 0. The native clean control is in the S20 evidence below.
+
+### LIB-R37 evidence
+
+Table L78. `odin/gcsweep/remove/store_darwin.odin` samples the cursor and page simultaneously at the reset boundary in fault builds. `check_candidate_storage` in `store_darwin_test.odin` walks 512 six-byte IDs, 517 wider IDs and 1,200 growing-width IDs. It checks exact visitation and stable exhaustion and bounds cursor storage using a separate arena. The existing preview and apply budget and skip checks remain. Gate `verify:gc-delete`.
+
+`bash D/probe.sh control-page-final python -B D/controls.py page` removed only the page reset in scratch. The fault retained the original visitation and held-row assertions and failed the byte bound at row 64 in each test. `D/r37-no-reset.log` exited 1 with 12,296 vs 1,416 bytes, 53,764 vs 6,614 bytes and 49,361 vs 3,249 bytes. `D/control-page-final.log` exited 0 as a control driver. Its paired original test built and exited 0 in `D/r37-old-no-reset-build.log` and `D/r37-old-no-reset.log` with the same disabled reset. The unmodified byte bound passed in the S20 native control.
+
+### LIB-R46 evidence
+
+Table L79. `tests/cache_maintenance/consumer/main.odin` `observe_file` and `file_observations` require ENOENT for absence and a complete successful read and close for contents. On the knowledge side, `odin/knowledge/store/store_test.odin` `image_stage_name` reports listing success independently of presence. Gates `verify:cache-maintenance`, `verify:knowledge` and `verify:knowledge-operations`.
+
+`.raven/storage-design/micro2.log` records the older false-empty and false-absence observations. `D/cache-linked-refusals.log` exited 0 exercising absent, empty and populated files, ENOTDIR, simulated lookup denial, read on an invalid descriptor and refused path and buffer allocations. Every failed observation has the empty legacy byte projection and the explicit error status. `D/knowledge-observer.log` exited 0 with all six tests, including checked image stage discovery, clean absence, an invalid directory descriptor and an injected late listing error. The latter two both deny a successful absence observation.
+
+### SYS-S20 evidence
+
+Table L80. `odin/gcsweep/remove/model.qnt` records action, target and initialization mode without changing `s`, the named witness effects or any invariant. `odin/gcsweep/remove/check.py` `decode_witness` and `compare_witness` keep the expected states in Python. `witness_darwin_test.odin` obtains independent native observations from the regular deletion, cleanup, recovery and fence paths. Gates `verify:gc-delete` and `verify:gc-sweep`.
+
+The reviewed report row requested absence of any transaction during preview. `store_pass` explicitly opens the SQLite connection read-only and issues `BEGIN` to keep a consistent read snapshot for schema inspection and planning. A first probe asserting autocommit failed in `D/gc-witnesses-checked.log`. The corrected assertion checks a read-only main database, no write transaction and no execution lock during the observed plan. It also verifies unchanged rows and artifact snapshots afterward. The model's idle phase does not represent the SQLite read transaction.
+
+`D/lean-gc.log` exited 0 for `lean odin/gcsweep/remove/proofs/GcDelete.lean`. The proof and proof guard are unchanged. `D/quint-types.log` exited 0. `D/quint-witnesses.log` exited 0 with eight named witnesses and seed 12345. `D/quint-probe.log` records 5,000 samples of at most 20 steps, seed 12345, exit 0 for `safe`, and exit 1 and the named violation for each of `RECHECK/liveKept`, `FENCE/retiredStays` and `RECORD/recoverable`. These were local TypeScript-backend probes. The sealed gate retains the Rust-backend checks and every control.
+
+The old filename-only predicate credited the altered commit in `.raven/storage-design/predicates.log`. `D/control-late-claim-checked.log` exited 0 as a control driver. It compiled the scratch driver with only the late claim write skipped. The native child exited 0, then the comparator exited 1 at `late_claim/3/competitorClaim/0/live`, as recorded in `D/s20-no-claim.log`.
+
+`D/gc-witnesses-deliverable.log` exited 0. The native child exited 0 with 14 passing tests in `D/gc-witness-9aoxw5wl/native.log` and the comparator matched 51 states. It rejected the altered commit at `delete/4/commit/0/pending`, a duplicate JSON key, and a 50-row native replay. `D/replay-controls-final.log` exited 0 exercising the same controls with reversed ITF map ordering and the unchanged deletion SQL statement controls. `D/gc-aborted-replay.log` exited 1 after changing the first report action in the native input stream from plan to lock. It recorded one failing test and thirteen successes, confirming the assertion handler cleared the replay hooks before the other tests.
+
+### SYS-R207 evidence
+
+Table L98. `odin/pkgarchive/preflight.odin` `workspace_buffer`, `compose_workspace` and `claim` hold only owned distinct keys and reusable composition and fold buffers. The adapter contract in this slice covers the caller-backed byte buffer requested by `compose_nfc`. Additional allocations in one composition fail before a claim is published. Gates `verify:local-package-contracts` and `verify:package-github`.
+
+`D/archive-checked.log` exited 0 with all nine tests, including the allocation-index sweep and the 1, 16 and 128 leaf batches for ASCII and decomposed Unicode. The independent reference retained one key per distinct name and prefix plus separately measured geometric scratch allowance. `bash D/probe.sh control-archive python -B D/controls.py archive` exited 0 as a control driver. It used the approved commit's preceding retention logic with the strengthened test, and the child exited 1 in `D/r207-retain.log` specifically on the byte bound. For 128 Unicode leaves the older preflight admitted all names while retaining 446,344 bytes against 51,208 distinct-key bytes and a 1,824-byte scratch ceiling. The original admission and memory-refusal cases remained successful in that mutant. `D/archive-asan-checked.log` and `D/archive-tsan-checked.log` each exited 0 with all nine cases. They used `-debug -sanitize:address` and `-debug -sanitize:thread` in a scratch copy with the repository's Darwin shim under the `pkgarchive` package name. The first scratch invocations exited 1 because the unadapted shim declared the examples package. The results in `archive-asan.log` and `archive-tsan.log` are excluded.
+
+### SYS-R208 evidence
+
+Table L99. `odin/pkgcli/pkgcli_darwin_test.odin` `validate_built` now checks its temporary listing. `odin/pkgstore/local/faults_darwin_test.odin` `archive_dispatch_case` executes all five suffixes through temporary run, archive run and install. It checks exact refusal, zero extraction and validation sites, no launch report, unchanged destination state and no scratch residue. The admitted sibling verifies stage sites, installed state or a successful literal terminal report with one run journal. Gates `verify:package-store-sync`, `verify:package-github`, `verify:local-package-contracts` and `verify:package-lifecycle`.
+
+`D/pkgcli-conflicts.log` exited 0 for the existing validate test. `bash D/probe.sh control-temp-run-checked python -B D/controls.py temp-run` exited 0 as a control driver. It passed a bypass flag only from temporary archive admission to ignore the preflight decision. Both scratch builds exited 0. The original conflict test exited 0 in `D/r208-old-bypass.log`. The strengthened test exited 1 in `D/r208-bypass.log` at the early extraction or validation counters for all five suffixes in both temporary dispatches. Clean controls passed, and install retained the regular preflight. The clean install legitimately validates once in staging and again after copying. Neither scratch source edit is part of the working tree. `D/local-conflicts-complete.log` exited 0 for the clean selected test with the full scratch listing and terminal report assertions.
+
+### Current implementation anchors
+
+| Finding | Current evidence anchors |
+| --- | --- |
+| LIB-P12 | `odin/gcsweep/remove/check.py:511` `verdict` and `:568` `verdict_controls` |
+| LIB-R22 | `tests/cache_maintenance/cli_check.py:359` `linked_plans`, `:404` `layouts` and `tests/cache_maintenance/consumer/raw.odin:121` `explain_page` |
+| LIB-R27 | `odin/gcsweep/remove/store_darwin_test.odin:195` `dump`, `:265` `artifact_snapshot`, `:502` and `:1031` |
+| LIB-R37 | `odin/gcsweep/remove/store_darwin.odin:155` reset sampling hook and `odin/gcsweep/remove/store_darwin_test.odin:800` `check_candidate_storage` |
+| LIB-R46 | `tests/cache_maintenance/consumer/main.odin:702` `observe_file` and `odin/knowledge/store/store_test.odin:585` `image_stage_name` |
+| SYS-S20 | `odin/gcsweep/remove/model.qnt:24` `recordInput`, `odin/gcsweep/remove/check.py:347` `decode_witness`, `:407` `compare_witness` and `odin/gcsweep/remove/witness_darwin_test.odin:394` `replay_deletion_witnesses` |
+| SYS-R207 | `odin/pkgarchive/preflight.odin:67` `workspace_buffer`, `:115` `claim` and `odin/pkgarchive/preflight_darwin_test.odin:77` |
+| SYS-R208 | `odin/pkgcli/pkgcli_darwin_test.odin:1696` and `odin/pkgstore/local/faults_darwin_test.odin:1150` `archive_dispatch_case` |
+
+The exact implementation source hashes are recorded in `D/source-sha256.txt`. The full fifteen-check slice remains assigned to the sealed-commit verification step.
+
+The final pre-gate command was `mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report "$PWD/.raven/storage-implementation/precheck-final.json" verify:safety verify:check-modes`. The runner exited 0 and marked the report finished. `D/precheck-final.log` is the complete parent log. Both checks exited 0. Their complete logs are `.raven/checks.vg3s5hjk/verify-safety.log` and `.raven/checks.vg3s5hjk/verify-check-modes.log`. The safety scan reported zero findings and all 46 examples passed. These results are attached to the approved base with local changes.

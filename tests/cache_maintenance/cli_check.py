@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -355,6 +356,51 @@ def historical():
             == ("failed", 1, ["ok", "pairs"], 1), f"mixed maintenance {report}")
 
 
+def linked_plans(root, pages):
+    done = subprocess.run([str(HARNESS), "plans", str(root), *pages], capture_output=True,
+                          env=ENV, cwd=SCRATCH, timeout=120)
+    require(done.returncode == 0 and not done.stderr, f"linked plan observation failed: {done.stderr!r}")
+    lines = done.stdout.decode("utf-8").splitlines()
+    require(len(lines) >= 6 and lines[0].startswith("SQLite ") and lines[1] == "first"
+            and lines.count("continued") == 1 and lines[-1] == "plans complete",
+            f"linked plan output malformed: {lines}")
+    print(lines[0], flush=True)
+    split = lines.index("continued")
+    for label, details in (("first", lines[2:split]), ("continued", lines[split+1:-1])):
+        require(not any("TEMP B-TREE" in row.upper() for row in details), f"{label} linked sort: {details}")
+        access = [row for row in details if re.match(r"(?:SCAN|SEARCH) cache_entries\b", row)]
+        operation = "SCAN" if label == "first" else "SEARCH"
+        pattern = rf"{operation} cache_entries USING (?:COVERING )?INDEX cache_lru"
+        if label == "continued":
+            pattern += r" \(\(access_seq,scope,key\)>\(\?,\?,\?\)\)"
+        require(len(access) == 1 and re.fullmatch(pattern, access[0]), f"{label} linked access: {details}")
+    print("linked eviction plans:", lines[2:split], lines[split+1:-1], flush=True)
+
+
+def linked_plan_controls(root, pages):
+    def rejected(test_root, statements, diagnostic):
+        try:
+            linked_plans(test_root, statements)
+        except SystemExit as error:
+            require(diagnostic in str(error), f"incorrect linked-plan refusal: {error}")
+            print(error, flush=True)
+        else:
+            require(False, f"linked plan accepted {diagnostic}")
+
+    first, continued = pages
+    require(first.count("ORDER BY access_seq") == 1, "first-read order mutation anchor")
+    require(continued.count("(access_seq,scope,key)") == 1, "continuation mutation anchor")
+    rejected(root, (first.replace("ORDER BY access_seq", "ORDER BY +access_seq"), continued), "first linked sort")
+    rejected(root, (first, continued.replace("(access_seq,scope,key)", "(+access_seq,scope,key)", 1)),
+             "continued linked access")
+
+    altered = private("layouts-linked-index")
+    shutil.copyfile(root / "plain.cache.sqlite", altered / "plain.cache.sqlite")
+    with database(altered / "plain.cache.sqlite") as db:
+        db.executescript("DROP INDEX cache_lru; CREATE INDEX cache_lru ON cache_entries(access_seq,key,scope);")
+    rejected(altered, pages, "first linked sort")
+
+
 def layouts():
     """Eviction orders names as bytes: a layout that would not is refused before
     anything changes, and the continuation of a page stays an index range."""
@@ -413,7 +459,8 @@ def layouts():
     # The statements eviction prepares, planned on the index admission created.
     source = (Path(__file__).resolve().parents[2] / "odin/cache/evict_darwin.odin").read_text()
     pages = re.findall(r'"(SELECT [^"]*ORDER BY access_seq[^"]*)"', source)
-    require(len(pages) == 2, f"page statements {pages}")
+    require(len(pages) == 2 and sum("?4" in sql for sql in pages) == 1, f"page statements {pages}")
+    pages.sort(key=lambda sql: "?4" in sql)
     value("prune", "plain", "--cache-root", root)  # commits the created index
     with database(root / "plain.cache.sqlite") as db:
         for sql in pages:
@@ -422,6 +469,8 @@ def layouts():
                                                           (0, "s", "a", 64) if continued else (64,)))
             require("cache_lru" in plan and "TEMP B-TREE" not in plan, f"page plan {plan}")
             require(not continued or "(access_seq,scope,key)>(?,?,?)" in plan, f"continuation range {plan}")
+    linked_plan_controls(root, pages)
+    linked_plans(root, pages)
 
 
 def recovery():

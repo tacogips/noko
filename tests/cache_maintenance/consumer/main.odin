@@ -689,18 +689,93 @@ cpath :: proc(path: string) -> cstring {
 	return strings.clone_to_cstring(path, context.temp_allocator)
 }
 
-// Device, inode, mode and links, all zero for a missing name.
-described :: proc(path: string) -> [4]u64 {
-	st: posix.stat_t
-	if posix.lstat(cpath(path), &st) != .OK {
-		return {}
-	}
-	return {u64(u32(st.st_dev)), u64(st.st_ino), u64(u32(transmute(posix._mode_t)st.st_mode)), u64(st.st_nlink)}
+File_Presence :: enum { Error, Absent, Present }
+
+File_State :: struct {
+	presence: File_Presence,
+	shape:    [4]u64, // device, inode, mode and links
+	data:     string, // lifetime: temporary memory of the case
 }
 
-bytes_of :: proc(path: string) -> string {
-	data, err := os.read_entire_file(path, context.temp_allocator)
-	return "" if err != nil else string(data)
+Observation_Fault :: enum { None, Lookup, Read }
+
+observe_file :: proc(path: string, contents: bool, fault := Observation_Fault.None,
+	path_allocator := context.temp_allocator, data_allocator := context.temp_allocator) -> File_State {
+	if len(path) == max(int) || strings.contains_rune(path, 0) {return {}}
+	buffer, allocated := make([]byte, len(path) + 1, path_allocator)
+	if allocated != nil || len(buffer) != len(path) + 1 {return {}}
+	defer delete(buffer, path_allocator)
+	copy(buffer, path)
+	name := cstring(raw_data(buffer))
+	if fault == .Lookup {return {}} // injected access denial
+	st: posix.stat_t
+	if posix.lstat(name, &st) != .OK {
+		err := posix.errno()
+		return {presence = .Absent} if err == .ENOENT else {}
+	}
+	shape := [4]u64{u64(u32(st.st_dev)), u64(st.st_ino), u64(u32(transmute(posix._mode_t)st.st_mode)), u64(st.st_nlink)}
+	if !contents {return {presence = .Present, shape = shape}}
+	if shape[2] & 0o170000 != 0o100000 || st.st_size < 0 || u64(st.st_size) > u64(max(int)) {
+		return {}
+	}
+	fd := posix.open(name, {.NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return {}}
+	opened: posix.stat_t
+	ok := posix.fstat(fd, &opened) == .OK && opened.st_dev == st.st_dev &&
+		opened.st_ino == st.st_ino && opened.st_size == st.st_size
+	data: []byte
+	if ok {
+		buf, err := make([]byte, int(st.st_size), data_allocator)
+		ok = err == nil && len(buf) == int(st.st_size)
+		data = buf
+	}
+	for got := 0; ok && got < len(data); {
+		source := posix.FD(-1) if fault == .Read else fd
+		n := posix.read(source, raw_data(data[got:]), uint(len(data)) - uint(got))
+		if n < 0 && posix.errno() == .EINTR {continue}
+		if n <= 0 {
+			ok = false
+			break
+		}
+		got += int(n)
+	}
+	if ok {
+		extra: byte
+		for {
+			n := posix.read(fd, &extra, 1)
+			if n < 0 && posix.errno() == .EINTR {continue}
+			ok = n == 0
+			break
+		}
+	}
+	if posix.close(fd) != .OK || !ok {
+		delete(data, data_allocator)
+		return {}
+	}
+	return {presence = .Present, shape = shape, data = string(data)}
+}
+
+observed :: proc(path: string, contents: bool, loc := #caller_location) -> File_State {
+	state := observe_file(path, contents)
+	if state.presence == .Error {
+		fmt.eprintln("file observation failed:", path, loc)
+		os.exit(1)
+	}
+	return state
+}
+
+// Older metadata-only callers compare against a zero shape for absence.
+described :: proc(path: string, loc := #caller_location) -> [4]u64 {
+	return observed(path, false, loc).shape
+}
+
+bytes_of :: proc(path: string, loc := #caller_location) -> string {
+	state := observed(path, true, loc)
+	if state.presence != .Present {
+		fmt.eprintln("expected present file:", path, loc)
+		os.exit(1)
+	}
+	return state.data
 }
 
 plant :: proc(path, data: string, mode: u16) -> bool {
@@ -768,12 +843,12 @@ seed_refusals :: proc(root: string) {
 		#partial switch tamper {
 		case .Swap_Seed:
 			check(err == .Foreign_Database, "swapped seed accepted")
-			check(described(leaf) == {}, "an unrelated file was installed")
+			check(observed(leaf, false).presence == .Absent, "an unrelated file was installed")
 			check(bytes_of(stage) == RIVAL, "the rival stage was removed")
 		case .Take_Destination:
 			check(err == .Foreign_Database, "rival destination accepted")
 			check(bytes_of(leaf) == RIVAL, "the rival destination changed")
-			check(described(stage) == {}, "the unused stage stayed")
+			check(observed(stage, false).presence == .Absent, "the unused stage stayed")
 			check(posix.unlink(cpath(leaf)) == .OK, "remove the rival")
 		case .Reuse_Stage_Name:
 			check(err == .None, "seed with a reused stage name")
@@ -823,26 +898,33 @@ drift_refusals :: proc(root: string) {
 	}
 }
 
-// Presence, device, inode, mode, links and bytes of one name.
-File_State :: struct {
-	shape: [4]u64, // all zero for a missing name
-	data:  string, // lifetime: temporary memory of the case
-}
-
 // The database and its side files. Only a missing name counts as absent.
 cache_files :: proc(root: string) -> (files: [4]File_State) {
 	for suffix, i in ([]string{"", "-wal", "-shm", "-journal"}) {
 		path := join(root, strings.concatenate({"c.cache.sqlite", suffix}, context.temp_allocator))
-		st: posix.stat_t
-		if posix.lstat(cpath(path), &st) != .OK {
-			check(posix.errno() == .ENOENT, fmt.tprintf("lookup %s", path))
-			continue
-		}
-		data, err := os.read_entire_file(path, context.temp_allocator)
-		check(err == nil, fmt.tprintf("read %s", path))
-		files[i] = {described(path), string(data)}
+		files[i] = observed(path, true)
 	}
 	return
+}
+
+file_observations :: proc(root: string) {
+	folder := subdir(root, "observe-files").root
+	empty, full := join(folder, "empty"), join(folder, "full")
+	check(plant(empty, "", 0o600) && plant(full, "contents", 0o600), "file observation fixtures")
+	missing := observe_file(join(folder, "missing"), true)
+	blank, populated := observe_file(empty, true), observe_file(full, true)
+	check(missing.presence == .Absent, "missing file")
+	check(blank.presence == .Present && blank.data == "", "empty file")
+	check(populated.presence == .Present && populated.data == "contents", "populated file")
+	for refused in ([]File_State{
+		observe_file(join(empty, "child"), true),
+		observe_file(full, true, .Lookup),
+		observe_file(full, true, .Read),
+		observe_file(full, true, path_allocator = mem.nil_allocator()),
+		observe_file(full, true, data_allocator = mem.nil_allocator()),
+	}) {
+		check(refused.presence == .Error && refused.data == "", "failed observation with an empty legacy projection")
+	}
 }
 
 // The root moves after inspection, before the mode is narrowed, or before the
@@ -897,6 +979,10 @@ fault :: proc(root: string, point: cache.Fault) {
 }
 
 main :: proc() {
+	if len(os.args) == 5 && os.args[1] == "plans" {
+		plans(os.args[2], os.args[3], os.args[4])
+		return
+	}
 	if len(os.args) != 3 {
 		os.exit(2)
 	}
@@ -926,6 +1012,7 @@ main :: proc() {
 	context.allocator = mem.tracking_allocator(&track)
 	if refusals {
 		array_refusals(root)
+		file_observations(root)
 		seed_refusals(root)
 		drift_refusals(root)
 		moved_root_refusal(root)

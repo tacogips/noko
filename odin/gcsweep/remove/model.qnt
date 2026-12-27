@@ -19,6 +19,10 @@ module model {
   }
 
   var s: S
+  var input: { op: str, target: int, mode: str }
+
+  action recordInput(op: str, target: int): bool =
+    input' = { op: op, target: target, mode: "" }
 
   // check.py replaces one of these in a private copy. Each must then break an
   // invariant.
@@ -33,11 +37,13 @@ module model {
     valid: false, swapped: false, lostOther: false
   }
 
-  action start(m: str): bool =
+  action start(m: str): bool = all {
+    input' = { op: "init", target: -1, mode: m },
     s' = {
       fam: FAMILIES.mapBy(_ => fresh), mode: m, phase: "idle", current: 0,
       touched: false, deletedLive: false, verdict: "none"
-    }
+    },
+  }
 
   action init: bool = {
     nondet m = Set("preview", "apply").oneOf()
@@ -48,6 +54,7 @@ module model {
   pure def gcHolds(st: S, f: int): bool = st.current == f and st.phase != "idle" and st.phase != "planned"
 
   action plan(f: int): bool = all {
+    recordInput("plan", f),
     s.phase == "idle",
     s.fam.get(f).stored, not(s.fam.get(f).live),
     s' = if (s.mode == "apply") { ...s, phase: "planned", current: f, verdict: "planned" }
@@ -55,12 +62,14 @@ module model {
   }
 
   action lock: bool = all {
+    recordInput("lock", -1),
     s.phase == "planned",
     s' = if (s.fam.get(s.current).held) { ...s, phase: "idle", verdict: "busy" }
          else { ...s, phase: "locked", verdict: "locked" }
   }
 
   action begin: bool = all {
+    recordInput("begin", -1),
     s.phase == "locked",
     s' = { ...s, phase: "inTx" }
   }
@@ -69,6 +78,7 @@ module model {
   action commit: bool = {
     val f = s.fam.get(s.current)
     all {
+      recordInput("commit", -1),
       s.phase == "inTx",
       s' = if (not(f.stored) or (RECHECK and f.live)) { ...s, phase: "idle", verdict: "changed" }
            else {
@@ -81,12 +91,14 @@ module model {
   }
 
   action abort: bool = all {
+    recordInput("abort", -1),
     s.phase == "locked" or s.phase == "inTx",
     s' = { ...s, phase: "idle", verdict: "aborted" }
   }
 
   // The open transaction is discarded and the locks are released.
   action crash: bool = all {
+    recordInput("crash", -1),
     s.phase != "idle",
     s' = { ...s, phase: "idle", verdict: "crashed" }
   }
@@ -103,6 +115,7 @@ module model {
 
   // The record is durable before the marker may go.
   action stage(f: int): bool = all {
+    recordInput("stage", f),
     mayClean(s, f), s.fam.get(f).artifact, s.fam.get(f).marker,
     not(s.fam.get(f).swapped), proofUsable(s.fam.get(f)),
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), staged: true, record: RECORD, valid: RECORD }),
@@ -110,6 +123,7 @@ module model {
   }
 
   action loseMarker(f: int): bool = all {
+    recordInput("loseMarker", f),
     mayClean(s, f), s.fam.get(f).staged, s.fam.get(f).marker,
     not(s.fam.get(f).swapped), proofUsable(s.fam.get(f)),
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), marker: false }), touched: true }
@@ -118,6 +132,7 @@ module model {
   // Only a valid record of this very directory authorizes the removal of an
   // unmarked one.
   action removeArtifact(f: int): bool = all {
+    recordInput("removeArtifact", f),
     mayClean(s, f), s.fam.get(f).artifact, not(s.fam.get(f).marker),
     s.fam.get(f).record, s.fam.get(f).valid, not(s.fam.get(f).swapped),
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), artifact: false,
@@ -127,11 +142,13 @@ module model {
   // The record cannot be dropped after the directory went: the cleanup stays
   // pending and a later run finishes it.
   action failForget(f: int): bool = all {
+    recordInput("failForget", f),
     mayClean(s, f), not(s.fam.get(f).artifact), s.fam.get(f).record,
     s' = { ...s, phase: "idle", verdict: "incomplete" }
   }
 
   action finish(f: int): bool = all {
+    recordInput("finish", f),
     mayClean(s, f), not(s.fam.get(f).artifact), proofUsable(s.fam.get(f)),
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), pending: false, record: false, valid: false }),
            phase: "idle", touched: true, verdict: "finished" }
@@ -139,40 +156,47 @@ module model {
 
   // Someone moves the directory aside and puts another under its name.
   action replaceDirectory(f: int): bool = all {
+    recordInput("replaceDirectory", f),
     s.fam.get(f).artifact, not(s.fam.get(f).swapped),
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), swapped: true }) }
   }
 
   action restoreDirectory(f: int): bool = all {
+    recordInput("restoreDirectory", f),
     s.fam.get(f).swapped,
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), swapped: false }) }
   }
 
   // Someone else takes the free record name while the marker still stands.
   action occupyRecord(f: int): bool = all {
+    recordInput("occupyRecord", f),
     s.fam.get(f).artifact, s.fam.get(f).marker, not(s.fam.get(f).record),
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), record: true, valid: false }) }
   }
 
   // A run host needs the family lock to start a session.
   action competitorStart(f: int): bool = all {
+    recordInput("competitorStart", f),
     s.fam.get(f).stored, not(gcHolds(s, f)),
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), live: true, held: true }) }
   }
 
   action competitorStop(f: int): bool = all {
+    recordInput("competitorStop", f),
     s.fam.get(f).held,
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), live: false, held: false }) }
   }
 
   // A claim needs no lock, but no other writer enters an open transaction.
   action competitorClaim(f: int): bool = all {
+    recordInput("competitorClaim", f),
     s.fam.get(f).stored, s.phase != "inTx",
     s' = { ...s, fam: s.fam.set(f, { ...s.fam.get(f), live: true }) }
   }
 
   // The write fence refuses a retired id.
   action writeRetired(f: int): bool = all {
+    recordInput("writeRetired", f),
     s.fam.get(f).tombstone, s.phase != "inTx",
     s' = if (FENCE) { ...s, verdict: "refused" }
          else { ...s, fam: s.fam.set(f, { ...s.fam.get(f), stored: true, resurrected: true }),

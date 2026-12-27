@@ -32,7 +32,8 @@ Compose_Status :: enum u8 {
 	Composed,
 }
 
-// composed is path itself or lives in allocator.
+// composed borrows path or one byte allocation from allocator. The result is
+// consumed before the allocator is reused for the next claim.
 Compose :: proc(path: string, allocator: mem.Allocator) -> (composed: string, status: Compose_Status)
 
 preflight_text :: proc(result: Preflight) -> string {
@@ -54,18 +55,54 @@ Claim :: struct {
 	directory: bool,
 }
 
-// The composed name in lower case, the key of one path on disk.
+// Separate buffers keep composition alive while the folded key is written.
 @(private)
-fold :: proc(path: string, compose: Compose, allocator: mem.Allocator) -> (string, Preflight) {
-	composed, status := compose(path, allocator)
+Workspace :: struct {
+	backing: mem.Allocator,
+	composed, folded: []byte,
+	allocated: bool,
+}
+
+@(private)
+workspace_buffer :: proc(buffer: ^[]byte, size: int, allocator: mem.Allocator) -> ([]byte, mem.Allocator_Error) {
+	if size < 0 {return nil, .Out_Of_Memory}
+	if len(buffer^) < size {
+		capacity := max(size, 64)
+		if len(buffer^) <= max(int) / 2 {capacity = max(capacity, 2 * len(buffer^))}
+		next, err := make([]byte, capacity, allocator)
+		if err != nil {return nil, err}
+		if len(next) != capacity {return nil, .Out_Of_Memory}
+		delete(buffer^, allocator)
+		buffer^ = next
+	}
+	return buffer^[:size], nil
+}
+
+@(private)
+compose_workspace :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	w := (^Workspace)(data)
+	if mode != .Alloc && mode != .Alloc_Non_Zeroed {return nil, .Mode_Not_Implemented}
+	if w.allocated || alignment > align_of(byte) {return nil, .Out_Of_Memory}
+	w.allocated = true
+	out, err := workspace_buffer(&w.composed, size, w.backing)
+	if err == nil && mode == .Alloc {mem.zero(raw_data(out), len(out))}
+	return out, err
+}
+
+// The composed name in lower case, borrowed until the next claim.
+@(private)
+fold :: proc(path: string, compose: Compose, work: ^Workspace) -> (string, Preflight) {
+	work.allocated = false
+	composed, status := compose(path, {compose_workspace, work})
 	switch status {
 	case .Out_Of_Memory: return "", .Out_Of_Memory
 	case .Invalid: return "", .Unsafe_Path
 	case .Composed:
 	}
 	// A lower case rune takes at most four bytes for each byte of the source one.
-	out, error := make([]u8, len(composed) * utf8.UTF_MAX, allocator)
-	if error != nil || len(out) != len(composed) * utf8.UTF_MAX {return "", .Out_Of_Memory}
+	if len(composed) > max(int) / utf8.UTF_MAX {return "", .Out_Of_Memory}
+	out, err := workspace_buffer(&work.folded, len(composed) * utf8.UTF_MAX, work.backing)
+	if err != nil {return "", .Out_Of_Memory}
 	used := 0
 	for r in composed {
 		bytes, size := utf8.encode_rune(unicode.to_lower(r))
@@ -75,13 +112,18 @@ fold :: proc(path: string, compose: Compose, allocator: mem.Allocator) -> (strin
 }
 
 @(private)
-claim :: proc(claims: ^map[string]Claim, path: string, directory: bool, compose: Compose, allocator: mem.Allocator) -> Preflight {
-	folded, folding := fold(path, compose, allocator)
+claim :: proc(claims: ^map[string]Claim, path: string, directory: bool, compose: Compose, work: ^Workspace) -> Preflight {
+	folded, folding := fold(path, compose, work)
 	if folding != .Admitted {return folding}
 	if prior, present := claims[folded]; present {
 		return .Admitted if prior.path == path && prior.directory == directory else .Duplicate_Path
 	}
-	if _, failed := map_insert(claims, folded, Claim{path, directory}); failed != nil {return .Out_Of_Memory}
+	key, err := strings.clone(folded, work.backing)
+	if err != nil {return .Out_Of_Memory}
+	if _, failed := map_insert(claims, key, Claim{path, directory}); failed != nil {
+		delete(key, work.backing)
+		return .Out_Of_Memory
+	}
 	return .Admitted
 }
 
@@ -91,6 +133,11 @@ claim :: proc(claims: ^map[string]Claim, path: string, directory: bool, compose:
 preflight :: proc(entries: []Entry, limits: Limits, compose: Compose, allocator := context.allocator) -> Preflight {
 	claims := make(map[string]Claim, allocator)
 	listed := make(map[string]bool, allocator)
+	work := Workspace{backing = allocator}
+	defer {
+		delete(work.composed, allocator)
+		delete(work.folded, allocator)
+	}
 	total: u64
 	for e in entries {
 		if !view.safe_inventory_path(e.name) || e.name in listed {return .Unsafe_Path}
@@ -101,9 +148,9 @@ preflight :: proc(entries: []Entry, limits: Limits, compose: Compose, allocator 
 		total += e.size
 		for i in 0 ..< len(e.name) {
 			if e.name[i] != '/' {continue}
-			if result := claim(&claims, e.name[:i], true, compose, allocator); result != .Admitted {return result}
+			if result := claim(&claims, e.name[:i], true, compose, &work); result != .Admitted {return result}
 		}
-		if result := claim(&claims, e.name, e.directory, compose, allocator); result != .Admitted {return result}
+		if result := claim(&claims, e.name, e.directory, compose, &work); result != .Admitted {return result}
 	}
 	return .Admitted
 }

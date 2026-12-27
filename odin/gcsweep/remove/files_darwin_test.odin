@@ -13,7 +13,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
-@(private = "file")
+@(private)
 write_file :: proc(path: string, data: string) {
 	fd := posix.open(c_path(path), {.WRONLY, .CREAT, .EXCL}, file_mode(0o600))
 	assert(fd >= 0)
@@ -35,12 +35,12 @@ contents :: proc(path: string) -> (string, u64) {
 	return string(data), u64(s.st_nlink)
 }
 
-@(private = "file")
+@(private)
 marker :: proc(id, store: string) -> string {
 	return strings.concatenate({`{"version":1,"sessionId":"`, id, `","sessionStore":"`, store, `"}`}, context.temp_allocator)
 }
 
-@(private = "file")
+@(private)
 skipped_reason :: proc(skipped: []gs.Skipped_Artifact, path: string) -> string {
 	for item in skipped {
 		if item.path == path {return item.reason}
@@ -357,20 +357,20 @@ when FAULTS {
 		testing.expect_value(t, spent, 1)
 	}
 
-	@(private = "file")
+	@(private)
 	tree_of :: proc(f: Fixture) -> string {return fmt.tprintf("%s/old", f.artifacts)}
 
-	@(private = "file")
+	@(private)
 	record_of :: proc(f: Fixture) -> string {return fmt.tprintf("%s/.noko-cleanup.old", f.artifacts)}
 
-	@(private = "file")
+	@(private)
 	custom :: proc(f: Fixture) -> Store_Request {
 		r := request(f)
 		r.default_layout = false
 		return r
 	}
 
-	@(private = "file")
+	@(private)
 	identity :: proc(path: string) -> [2]u64 {
 		s: posix.stat_t
 		assert(posix.lstat(c_path(path), &s) == .OK)
@@ -378,7 +378,7 @@ when FAULTS {
 	}
 
 	// The documented record, written here and not by the code under test.
-	@(private = "file")
+	@(private)
 	expected_record :: proc(root: string, directory: [2]u64, store: string) -> string {
 		at := identity(root)
 		return fmt.tprintf("noko-cleanup 2\n%d %d\n%d %d\nold\n%s", at[0], at[1], directory[0], directory[1], store)

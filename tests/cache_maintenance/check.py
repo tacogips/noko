@@ -233,6 +233,11 @@ def main():
     harness = work / "harness"
     run("harness-build", ["odin", "build", TESTS / "consumer", *check_modes.plain(), "-vet", "-vet-packages:main",
                           "-define:CACHE_FAULTS=true", f"-out:{harness}"])
+    linked = run("harness-linkage", ["otool", "-L", harness])
+    require("sqlite" not in linked.lower(), "the cache harness loads a SQLite library")
+    symbols = run("harness-symbols", ["nm", harness])
+    require("_sqlite3_open_v2" in symbols and "_sqlite3_sourceid" in symbols,
+            "the cache harness is missing pinned SQLite symbols")
     # The scratch array refusals need the fault hooks, so they run on the harness.
     out = run("harness-refusals", [harness, "fault-refusals", private("refusals-fixture")])
     require("cache refusals ok" in out, "the scratch refusals did not finish")

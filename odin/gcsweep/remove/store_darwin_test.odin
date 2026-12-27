@@ -24,6 +24,8 @@ foreign gcrm_test_sqlite {
 	@(private = "file")
 	sqlite3_column_count :: proc "c" (stmt: rawptr) -> i32 ---
 	@(private = "file")
+	sqlite3_column_blob :: proc "c" (stmt: rawptr, col: i32) -> rawptr ---
+	@(private)
 	sqlite3_errmsg :: proc "c" (db: rawptr) -> cstring ---
 }
 
@@ -164,43 +166,119 @@ add_old_family :: proc(f: Fixture) {
 	add_session(f, "old-c", "old", "old", "completed", OLD_TIME)
 }
 
+// Length-delimited bytes also distinguish NULL, empty text and an empty BLOB.
+snapshot_field :: proc(out: ^strings.Builder, kind: i32, data: string) {
+	prefix := fmt.tprintf("%d:%d:", kind, len(data))
+	n, err := strings.write_string(out, prefix)
+	assert(err == nil && n == len(prefix))
+	m, data_err := strings.write_string(out, data)
+	assert(data_err == nil && m == len(data))
+}
+
+snapshot_row :: proc(out: ^strings.Builder, stmt: rawptr) {
+	for col in 0 ..< sqlite3_column_count(stmt) {
+		kind := sqlite3_column_type(stmt, col)
+		data: rawptr
+		switch kind {
+		case 1, 2, 3: data = sqlite3_column_text(stmt, col)
+		case 4: data = sqlite3_column_blob(stmt, col)
+		case 5: // NULL
+		case: assert(false, "unrecognized SQLite column type")
+		}
+		n := int(sqlite3_column_bytes(stmt, col))
+		assert(n >= 0 && (data != nil || (n == 0 && (kind == 4 || kind == 5))))
+		snapshot_field(out, kind, string(([^]u8)(data)[:n]))
+	}
+}
+
 // Every table, trigger and row, so that any difference shows.
 dump :: proc(f: Fixture) -> string {
 	db: Db
 	db.allocator = context.temp_allocator
 	assert(db_open(&db, f.database, OPEN_READWRITE))
-	defer db_close(&db)
 	out := strings.builder_make(context.temp_allocator)
 	names: [dynamic]string
 	names.allocator = context.temp_allocator
-	list, ok := prepare_text(&db, "SELECT type, name, COALESCE(sql,'') FROM sqlite_master ORDER BY name")
+	list, ok := prepare_text(&db, "SELECT type,name,tbl_name,rootpage,sql FROM sqlite_master ORDER BY name")
 	assert(ok)
-	for sqlite3_step(list) == STEP_ROW {
-		kind, _ := column_view(list, 0)
-		name, _ := column_view(list, 1)
-		sql, _ := column_view(list, 2)
-		fmt.sbprintf(&out, "%s %s %s\n", kind, name, sql)
+	rc := sqlite3_step(list)
+	for rc == STEP_ROW {
+		kind, kind_ok := column_view(list, 0)
+		assert(kind_ok)
 		if kind == "table" {
-			owned, _ := strings.clone(name, context.temp_allocator)
-			append(&names, owned)
+			owned, copied := column_clone(list, 1, context.temp_allocator)
+			assert(copied)
+			_, err := append(&names, owned)
+			assert(err == nil)
 		}
+		snapshot_row(&out, list)
+		rc = sqlite3_step(list)
 	}
-	_ = sqlite3_finalize(list)
+	assert(rc == STEP_DONE && sqlite3_finalize(list) == 0)
 	for name in names {
-		fmt.sbprintf(&out, "[%s]\n", name)
-		stmt, prepared := prepare_text(&db, fmt.ctprintf("SELECT * FROM %s ORDER BY rowid", name))
+		snapshot_field(&out, 0, name)
+		quoted := fmt.ctprintf("SELECT rowid,* FROM \"%s\" ORDER BY rowid", name)
+		stmt, prepared := prepare_text(&db, quoted)
 		assert(prepared)
-		for sqlite3_step(stmt) == STEP_ROW {
-			for column in 0 ..< sqlite3_column_count(stmt) {
-				kind := sqlite3_column_type(stmt, column)
-				data := cstring(sqlite3_column_text(stmt, column))
-				fmt.sbprintf(&out, "%d:%s|", kind, "" if data == nil else string(data))
-			}
-			strings.write_byte(&out, '\n')
+		step := sqlite3_step(stmt)
+		for step == STEP_ROW {
+			snapshot_row(&out, stmt)
+			step = sqlite3_step(stmt)
 		}
-		_ = sqlite3_finalize(stmt)
+		assert(step == STEP_DONE && sqlite3_finalize(stmt) == 0)
 	}
+	assert(sqlite3_close(db.handle) == 0)
 	return strings.to_string(out)
+}
+
+snapshot_tree :: proc(out: ^strings.Builder, dir: i32) {
+	budget := 4096
+	names, ok := gsl.list_names(dir, "fixture artifacts", &budget, context.temp_allocator)
+	assert(ok)
+	for name in names {
+		st, err := gsl.stat_at(dir, name)
+		assert(err == 0)
+		snapshot_field(out, 0, name)
+		snapshot_field(out, 0, fmt.tprintf("%v", st))
+		child := gsl.open_checked(dir, name, st) if gsl.kind_of(st) == .Directory else
+			i32(posix.openat(posix.FD(dir), c_path(name), {.NOFOLLOW, .CLOEXEC}))
+		assert(child >= 0)
+		if gsl.kind_of(st) == .Directory {
+			snapshot_tree(out, child)
+		} else {
+			assert(gsl.kind_of(st) == .Regular && u64(st.size) <= u64(max(int)))
+			data, alloc_err := make([]byte, int(st.size), context.temp_allocator)
+			assert(alloc_err == nil)
+			for filled := 0; filled < len(data); {
+				n := posix.read(posix.FD(child), raw_data(data[filled:]), uint(len(data)) - uint(filled))
+				if n < 0 && gcrm_errno()^ == EINTR {continue}
+				assert(n > 0)
+				filled += int(n)
+			}
+			snapshot_field(out, 0, string(data))
+		}
+		assert(posix.close(posix.FD(child)) == .OK)
+	}
+	snapshot_field(out, 0, "")
+}
+
+artifact_snapshot :: proc(f: Fixture) -> string {
+	out := strings.builder_make(context.temp_allocator)
+	dir := posix.open(c_path(f.artifacts), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	assert(dir >= 0)
+	snapshot_tree(&out, i32(dir))
+	assert(posix.close(dir) == .OK)
+	return strings.to_string(out)
+}
+
+seed_preserved_artifacts :: proc(f: Fixture) {
+	for id in ([]string{"old", "old-c", "unrelated"}) {
+		path := fmt.tprintf("%s/%s", f.artifacts, id)
+		make_directory(path)
+		write_file(fmt.tprintf("%s/%s", path, MARKER_NAME), marker(id, f.sessions))
+		write_file(fmt.tprintf("%s/result", path), "result\x00bytes")
+		make_directory(fmt.tprintf("%s/empty", path))
+	}
 }
 
 test_now :: proc() -> tr.Instant {
@@ -245,6 +323,9 @@ when FAULTS {
 		act:     proc(f: Fixture),
 		stop:    bool,
 		ran:     int,
+		capture: bool,
+		verify: proc(f: Fixture),
+		store, artifacts: string,
 	}
 
 	armed: Armed
@@ -256,6 +337,11 @@ when FAULTS {
 			act := armed.act
 			armed.act = nil
 			act(armed.fixture)
+			if armed.capture {
+				if armed.verify != nil {armed.verify(armed.fixture)}
+				armed.store = dump(armed.fixture)
+				armed.artifacts = artifact_snapshot(armed.fixture)
+			}
 		}
 		return !armed.stop
 	}
@@ -439,8 +525,19 @@ a_change_after_planning_is_refused :: proc(t: ^testing.T) {
 		for act, i in cases {
 			f := fixture()
 			add_old_family(f)
-			armed = {point = .Before_Begin, fixture = f, act = act}
+			seed_preserved_artifacts(f)
+			armed = {point = .Before_Begin, fixture = f, act = act, capture = i == 2,
+				verify = proc(seen: Fixture) {
+					assert(count(seen, "SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id='old-d' AND root_session_id='old' AND parent_session_id='old' AND header_json=?1",
+						{header("old-d", "old", "old", "completed", OLD_TIME)}) == 1)
+				},
+			}
 			out := apply(request(f))
+			if i == 2 {
+				testing.expect(t, stored(f, "old-d") == 1, "injected member missing")
+				testing.expect(t, dump(f) == armed.store, "post-injection member snapshot changed")
+				testing.expect(t, artifact_snapshot(f) == armed.artifacts, "post-injection artifacts changed")
+			}
 			testing.expectf(t, armed.ran == 1 && armed.act == nil, "case %d: the fault did not run", i)
 			testing.expectf(t, out.state == .Done, "case %d: state %v", i, out.state)
 			testing.expectf(t, out.results.changed == 1, "case %d: changed %d", i, out.results.changed)
@@ -596,6 +693,7 @@ a_crash_after_commit_is_finished_by_the_next_run :: proc(t: ^testing.T) {
 	when !FAULTS {
 		testing.fail_now(t, "build the deletion tests with GCDELETE_FAULTS")
 	} else {
+		replay_deletion_witnesses(t)
 		f := fixture()
 		add_old_family(f)
 		directory := fmt.tprintf("%s/old", f.artifacts)
@@ -618,6 +716,9 @@ a_crash_after_commit_is_finished_by_the_next_run :: proc(t: ^testing.T) {
 		testing.expect(t, !exists(directory))
 		testing.expect_value(t, count(f, "SELECT count(*) FROM session_retention_tombstones WHERE cleanup_pending=1"), i64(0))
 		for queued in ([3]int{500, 501, 1200}) {a_long_pending_queue_is_paged(t, queued)}
+		check_candidate_storage(t, 512, 0, false)
+		check_candidate_storage(t, 517, 80, false)
+		check_candidate_storage(t, 1200, 10, true)
 		for blob in ([2]bool{false, true}) {a_non_text_pending_id_stops_before_cleanup(t, blob)}
 		other_rows_do_not_stop_a_pending_walk(t)
 	}
@@ -682,6 +783,78 @@ when FAULTS {
 		}
 		testing.expect(t, retired && left == 0)
 		testing.expect(t, exists(marker), "the kept tree changed")
+	}
+
+	@(private = "file")
+	cursor_sample: ^virtual.Arena
+	@(private = "file")
+	candidate_peak: uint
+
+	@(private = "file")
+	sample_candidates :: proc(walk: ^Pending_Walk) {
+		candidate_peak = max(candidate_peak, virtual.arena_total_used(&walk.page) +
+			virtual.arena_total_used(cursor_sample))
+	}
+
+	@(private = "file")
+	check_candidate_storage :: proc(t: ^testing.T, queued, width: int, growing: bool) {
+		f := fixture()
+		execute(f, CREATE_TOMBSTONES)
+		execute(f, "INSERT INTO session_retention_tombstones WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?1) SELECT printf('p%05d',i)||replace(hex(zeroblob(?3+CASE WHEN ?4 THEN i/64 ELSE 0 END)),'00','x'),'wf','p','t',?2,'',7,1 FROM n",
+			{i64(queued), f.artifacts, i64(width), i64(1 if growing else 0)})
+		w := Writer{directory = -1}
+		defer writer_end(&w)
+		w.db.allocator = context.temp_allocator
+		if !testing.expect(t, db_open(&w.db, f.database, OPEN_READWRITE)) {return}
+		cursor, reference: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&cursor) == nil) {return}
+		defer virtual.arena_destroy(&cursor)
+		if !testing.expect(t, virtual.arena_init_growing(&reference) == nil) {return}
+		defer virtual.arena_destroy(&reference)
+		p := Pass{r = request(f), w = &w, scratch = virtual.arena_allocator(&cursor)}
+		walk: Pending_Walk
+		if !testing.expect(t, pending_begin(&p, &walk)) {return}
+		defer pending_end(&walk)
+		cursor_sample, candidate_peak = &cursor, 0
+		pending_before_reset = sample_candidates
+		defer {
+			pending_before_reset = nil
+			cursor_sample = nil
+		}
+		ref_cursor: [dynamic]u8
+		ref_cursor.allocator = virtual.arena_allocator(&reference)
+		widest := 6 + width + ((queued - 1) / PENDING_PAGE if growing else 0)
+		page_capacity := uint(PENDING_PAGE * (size_of(string) + widest))
+		first_excess := -1
+		for i in 0 ..< queued {
+			id, more, ok := pending_next(&p, &walk)
+			sample_candidates(&walk)
+			if !testing.expectf(t, ok && more, "pending walk stopped at %d of %d", i, queued) {return}
+			extra := width + (i / PENDING_PAGE if growing else 0)
+			prefix := fmt.tprintf("p%05d", i)
+			if !testing.expectf(t, len(id) == len(prefix) + extra && strings.has_prefix(id, prefix),
+				"pending walk row %d: %q", i, id) {return}
+			for j in len(prefix) ..< len(id) {
+				if !testing.expect(t, id[j] == 'x') {return}
+			}
+			bound := page_capacity + virtual.arena_total_used(&reference)
+			if first_excess < 0 && candidate_peak > bound {first_excess = i}
+			if (i + 1) % PENDING_PAGE == 0 {
+				clear(&ref_cursor)
+				n, err := append(&ref_cursor, id)
+				if !testing.expect(t, err == nil && n == len(id)) {return}
+			}
+		}
+		for _ in 0 ..< 2 {
+			_, more, ok := pending_next(&p, &walk)
+			sample_candidates(&walk)
+			testing.expect(t, ok && !more, "pending walk must remain at end")
+		}
+		bound := page_capacity + virtual.arena_total_used(&reference)
+		if first_excess < 0 && candidate_peak > bound {first_excess = queued}
+		testing.expectf(t, first_excess < 0,
+			"pending candidate storage: peak %d bytes, final bound %d, first excess at row %d of %d",
+			candidate_peak, bound, first_excess, queued)
 	}
 
 	// The walk of a preview alone, without the category pass and the final
@@ -886,9 +1059,19 @@ internal_invocations_count_once_against_the_bound :: proc(t: ^testing.T) {
 
 		test_link_cap = 0
 		changes := [?]proc(f: Fixture) {
-			proc(f: Fixture) {add_invocation(f, "in", "outsider", "old-c")},
-			proc(f: Fixture) {add_invocation(f, "out", "old-c", "outsider")},
-			proc(f: Fixture) {add_session(f, "old-d", "old", "old", "completed", OLD_TIME)},
+			proc(f: Fixture) {
+				add_invocation(f, "in", "outsider", "old-c")
+				assert(count(f, "SELECT count(*) FROM workflow_nested_invocations WHERE invocation_key='in' AND parent_session_id='outsider' AND child_session_id='old-c'") == 1)
+			},
+			proc(f: Fixture) {
+				add_invocation(f, "out", "old-c", "outsider")
+				assert(count(f, "SELECT count(*) FROM workflow_nested_invocations WHERE invocation_key='out' AND parent_session_id='old-c' AND child_session_id='outsider'") == 1)
+			},
+			proc(f: Fixture) {
+				add_session(f, "old-d", "old", "old", "completed", OLD_TIME)
+				assert(count(f, "SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id='old-d' AND root_session_id='old' AND parent_session_id='old' AND header_json=?1",
+					{header("old-d", "old", "old", "completed", OLD_TIME)}) == 1)
+			},
 		}
 		fault_hook = inject
 		defer fault_hook = nil
@@ -896,10 +1079,15 @@ internal_invocations_count_once_against_the_bound :: proc(t: ^testing.T) {
 			f := fixture()
 			add_old_family(f)
 			add_invocation(f, "k1", "old", "old-c")
-			armed = {point = .Before_Begin, fixture = f, act = act}
+			seed_preserved_artifacts(f)
+			armed = {point = .Before_Begin, fixture = f, act = act, capture = true}
 			out := apply(request(f))
 			testing.expectf(t, armed.ran == 1 && armed.act == nil, "change %d did not run", i)
 			testing.expectf(t, out.results.changed == 1 && out.results.removed_count == 0, "change %d: %v", i, out.results)
+			testing.expect_value(t, out.state, gs.Store_State.Done)
+			testing.expect_value(t, reason_of(out.results.families, "old"), gs.Reason.Changed_During_Admission)
+			testing.expectf(t, dump(f) == armed.store, "change %d: post-injection store changed", i)
+			testing.expectf(t, artifact_snapshot(f) == armed.artifacts, "change %d: post-injection artifacts changed", i)
 			testing.expectf(t, stored(f, "old") == 1 && stored(f, "old-c") == 1, "change %d: rows are gone", i)
 		}
 		fault_hook = nil

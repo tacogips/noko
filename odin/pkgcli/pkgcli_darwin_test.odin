@@ -1673,7 +1673,22 @@ validate_built :: proc(t: ^testing.T, folder, name: string, base, extra: []archi
 	_, wrote := create_file(dir, name, string(bytes))
 	if !testing.expect(t, wrote) {return}
 	defer posix.unlinkat(posix.FD(dir), cstr(name), {})
+	// The validator creates its own scratch directory in the private TMPDIR.
+	tmp := string(posix.getenv("TMPDIR"))
+	if tmp == "" {tmp = DEFAULT_TEMPORARY}
+	canonical, resolved := real_path(tmp)
+	if !testing.expect(t, resolved) {return}
+	scratch, opened := open_dir(canonical)
+	if !testing.expect(t, opened == .Found) {return}
+	defer close_fd(scratch)
+	before, listed := list_dir(scratch)
+	if !testing.expect(t, listed) {return}
 	p, err = validate_archive(join(folder, name))
+	after, listed_after := list_dir(scratch)
+	if !testing.expect(t, listed_after && len(before) == len(after), "validation scratch listing changed") {return}
+	for leaf, i in before {
+		if !testing.expect(t, leaf == after[i], "validation scratch contains an unexpected entry") {return}
+	}
 	return p, err, true
 }
 
