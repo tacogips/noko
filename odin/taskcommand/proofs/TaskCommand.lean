@@ -394,3 +394,55 @@ theorem answer_no_reapplication {s n : AnswerState} (done : answerTask s = some 
   next => rfl
 
 end TaskCommand
+
+namespace SuspendedReport
+
+inductive Disposition where | unknown | pending | reported
+  deriving DecidableEq
+
+structure Report where
+  disposition : Disposition
+  version : Nat
+  fence : Nat
+  messages : Nat
+  tickets : Nat
+
+-- Authentication and the live binding are independently verified premises.
+-- Storage applies each transition atomically.
+def recover (r : Report) (authenticated exactBinding live cancelled : Bool) : Report :=
+  if r.disposition = .pending ∧ authenticated = true ∧ exactBinding = true ∧
+     live = true ∧ cancelled = false then
+    { r with
+      disposition := .reported
+      version := r.version + 1
+      fence := r.fence + 1
+      messages := r.messages + 1 }
+  else r
+
+theorem report_once (r : Report) (a b l c : Bool) :
+    recover (recover r a b l c) a b l c = recover r a b l c := by
+  unfold recover
+  split <;> rename_i h
+  · simp
+  · simp
+
+theorem report_advances_once (r : Report)
+    (p : r.disposition = .pending) :
+    (recover r true true true false).version = r.version + 1 ∧
+      (recover r true true true false).fence = r.fence + 1 ∧
+      (recover r true true true false).messages = r.messages + 1 := by
+  simp [recover, p]
+
+theorem invalid_evidence_is_inert (r : Report) (a b l c : Bool)
+    (invalid : a = false ∨ b = false ∨ l = false ∨ c = true) :
+    recover r a b l c = r := by
+  rcases invalid with h | h | h | h <;> simp [recover, h]
+
+def answer (r : Report) : Report :=
+  if r.disposition = .reported then { r with version := r.version + 1 } else r
+
+theorem answer_cannot_start (r : Report) : (answer r).tickets = r.tickets := by
+  unfold answer
+  split <;> rfl
+
+end SuspendedReport

@@ -278,3 +278,173 @@ theorem publication_allows_at_most_one_settlement (s : State) (p : Publication)
       settleRun (publish s p previous staged).1 := no_second_settlement ready
 
 end TaskRun
+
+namespace WorkCustody
+
+inductive Phase where
+  | free | preparing | queued | executing | unresolved
+  deriving DecidableEq
+
+structure Slot where
+  ticket : Nat
+  phase : Phase
+  deriving DecidableEq
+
+structure Host where
+  first : Slot
+  second : Slot
+  last : Nat
+  closing : Bool
+
+inductive Index where | first | second
+
+def read (h : Host) : Index → Slot
+  | .first => h.first
+  | .second => h.second
+
+def put (h : Host) (i : Index) (slot : Slot) : Host :=
+  match i with
+  | .first => { h with first := slot }
+  | .second => { h with second := slot }
+
+def empty : Slot := ⟨0, .free⟩
+def init : Host := ⟨empty, empty, 0, false⟩
+
+def occupied (h : Host) : Nat :=
+  (if h.first.phase = .free then 0 else 1) + (if h.second.phase = .free then 0 else 1)
+
+def boundedTickets (h : Host) : Prop :=
+  h.first.ticket ≤ h.last ∧ h.second.ticket ≤ h.last ∧
+    (h.first.ticket = 0 ∨ h.second.ticket = 0 ∨ h.first.ticket ≠ h.second.ticket)
+
+inductive Op where | reserve | commit | deliver | rollback | unknown | settle | close
+
+-- Scheduler order and authenticated durable observations are adapter premises.
+-- The relation only admits a confirmed commit and a confirmed delivery, and
+-- unknown dispositions have no transition to an empty slot.
+inductive Step : Host → Op → Host → Prop where
+  | reserve {h i} : h.closing = false → (read h i).phase = .free →
+      Step h .reserve (put { h with last := h.last + 1 } i ⟨h.last + 1, .preparing⟩)
+  | commit {h i t} : h.closing = false → read h i = ⟨t, .preparing⟩ → t > 0 →
+      Step h .commit (put h i ⟨t, .queued⟩)
+  | deliver {h i t} : read h i = ⟨t, .queued⟩ → t > 0 →
+      Step h .deliver (put h i ⟨t, .executing⟩)
+  | rollback {h i t} : read h i = ⟨t, .preparing⟩ →
+      Step h .rollback (put h i empty)
+  | unknown {h i t p} : read h i = ⟨t, p⟩ → (p = .preparing ∨ p = .executing) →
+      Step h .unknown (put h i ⟨t, .unresolved⟩)
+  | settle {h i t} : read h i = ⟨t, .executing⟩ →
+      Step h .settle (put h i empty)
+  | close {h} : Step h .close { h with closing := true }
+
+inductive Reachable : Host → Prop where
+  | init : Reachable init
+  | step : Reachable h → Step h op next → Reachable next
+
+theorem capacity (h : Host) : occupied h ≤ 2 := by
+  unfold occupied
+  split <;> split <;> decide
+
+theorem tickets_preserved {h next : Host} {op : Op} (bounded : boundedTickets h)
+    (step : Step h op next) : boundedTickets next := by
+  cases step with
+  | reserve notClosed vacant =>
+    rename_i i
+    cases i <;> simp [boundedTickets, read, put] at * <;> omega
+  | commit openHost ticket positive =>
+    rename_i i t
+    all_goals
+      have eq := congrArg Slot.ticket ticket
+      cases i <;> simp [boundedTickets, read, put] at bounded eq ⊢ <;> omega
+  | deliver ticket positive =>
+    rename_i i t
+    all_goals
+      have eq := congrArg Slot.ticket ticket
+      cases i <;> simp [boundedTickets, read, put] at bounded eq ⊢ <;> omega
+  | rollback ticket =>
+    rename_i i t
+    cases i <;> simp [boundedTickets, put, empty] at * <;> omega
+  | unknown ticket source =>
+    rename_i i t p
+    all_goals
+      have eq := congrArg Slot.ticket ticket
+      cases i <;> simp [boundedTickets, read, put] at bounded eq ⊢ <;> omega
+  | settle ticket =>
+    rename_i i t
+    cases i <;> simp [boundedTickets, put, empty] at * <;> omega
+  | close => exact bounded
+
+theorem reachable_tickets {h : Host} (r : Reachable h) : boundedTickets h := by
+  induction r with
+  | init => simp [boundedTickets, init, empty]
+  | step _ effect ih => exact tickets_preserved ih effect
+
+@[simp] theorem put_last (h : Host) (i : Index) (s : Slot) :
+    (put h i s).last = h.last := by cases i <;> rfl
+
+@[simp] theorem put_closing (h : Host) (i : Index) (s : Slot) :
+    (put h i s).closing = h.closing := by cases i <;> rfl
+
+def ticketCost : Op → Nat
+  | .reserve => 1
+  | _ => 0
+
+theorem ticket_clock {h next : Host} {op : Op} (effect : Step h op next) :
+    next.last = h.last + ticketCost op := by
+  cases effect <;> simp [ticketCost]
+
+theorem close_monotone {h next : Host} {op : Op} (effect : Step h op next)
+    (closed : h.closing = true) : next.closing = true := by
+  cases effect <;> simp [closed]
+
+theorem closed_refuses_commit {h next : Host} (closed : h.closing = true) :
+    ¬ Step h .commit next := by
+  intro effect
+  cases effect with
+  | commit openHost _ _ => simp [closed] at openHost
+
+theorem delivered_requires_queued {h next : Host} (effect : Step h .deliver next) :
+    ∃ i t, read h i = ⟨t, .queued⟩ ∧ t > 0 := by
+  cases effect with
+  | deliver observed positive => exact ⟨_, _, observed, positive⟩
+
+theorem queued_after_put {h : Host} {i j : Index} {t : Nat} {slot : Slot}
+    (other : slot.phase ≠ .queued)
+    (after : read (put h j slot) i = ⟨t, .queued⟩) :
+    read h i = ⟨t, .queued⟩ := by
+  cases i <;> cases j <;> simp [read, put] at after ⊢
+  all_goals first | exact after | exact False.elim (other (congrArg Slot.phase after))
+
+theorem queued_is_only_created_by_commit {h next : Host} {op : Op} {i : Index} {t : Nat}
+    (effect : Step h op next) (after : read next i = ⟨t, .queued⟩)
+    (before : read h i ≠ ⟨t, .queued⟩) : op = .commit := by
+  cases effect
+  case reserve =>
+    have unchanged := queued_after_put (by intro eq; cases eq) after
+    cases i <;> exact False.elim (before unchanged)
+  case commit => rfl
+  case deliver => exact False.elim (before (queued_after_put (by intro eq; cases eq) after))
+  case rollback => exact False.elim (before (queued_after_put (by intro eq; cases eq) after))
+  case unknown => exact False.elim (before (queued_after_put (by intro eq; cases eq) after))
+  case settle => exact False.elim (before (queued_after_put (by intro eq; cases eq) after))
+  case close => cases i <;> exact False.elim (before after)
+
+theorem unknown_retains_identity {h next : Host} (effect : Step h .unknown next) :
+    ∃ i t, read next i = ⟨t, .unresolved⟩ ∧ (read h i).ticket = t := by
+  cases effect with
+  | unknown observed source =>
+    rename_i i t phase
+    refine ⟨i, t, ?_, ?_⟩
+    · cases i <;> rfl
+    · simp [observed]
+
+def OrphanAllowed (expiry binding root suspended uncertain outcome stopped foreground absent inProcess hasPrefix : Bool) : Prop :=
+  expiry = true ∧ binding = true ∧ root = true ∧ suspended = false ∧ uncertain = false ∧ outcome = false ∧
+    (stopped = true ∨ (foreground = true ∧ absent = true ∧ inProcess = true ∧ hasPrefix = true))
+
+theorem orphan_has_positive_evidence
+    (allowed : OrphanAllowed expiry binding root suspended uncertain outcome stopped foreground absent inProcess hasPrefix) :
+    expiry = true ∧ (stopped = true ∨ (foreground = true ∧ absent = true ∧ inProcess = true ∧ hasPrefix = true)) :=
+  ⟨allowed.1, allowed.2.2.2.2.2.2⟩
+
+end WorkCustody

@@ -11,16 +11,20 @@ Servers listen on 127.0.0.1 only. Each CLI call is a new process, so every
 readback also proves a reopen.
 """
 import fcntl
+import http.client
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import select
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -410,6 +414,276 @@ def check_damage(binary):
             job.refused(b'Corrupt', 'activate', 'demo')
 
 
+def check_work_host(binary, probe, sanitizers=("", "address", "thread")):
+    """Run counted Work host fixtures beside the real catalog socket."""
+    sys.path.insert(0, str(ROOT / "tests" / "task_command"))
+    import process as work
+
+    evidence = Path(tempfile.mkdtemp(prefix="catalog-work-evidence.", dir=ROOT / ".raven")).resolve()
+    print(f"Work host evidence: {evidence}", flush=True)
+    checked = subprocess.run(["odin", "check", "odin/cmd/noko", "-vet", "-vet-nil-deref",
+                              "-vet-uninitialized", "-vet-atomic-access",
+                              "-vet-packages:main,taskcommand,reconcilestore"],
+                             cwd=ROOT, capture_output=True, timeout=120)
+    check_log = evidence / "vet.log"
+    check_log.write_bytes(checked.stdout + checked.stderr + f"\nexit status: {checked.returncode}\n".encode())
+    assert checked.returncode == 0, check_log
+    with ExitStack() as stack:
+        work.BASE = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="work-host-", dir=os.environ["TMPDIR"]))).resolve()
+        # Use the production source tree with the one counted Work fixture.
+        # Like the catalog launch gate, reuse the webcollect ASan version marker
+        # without importing the independent packages' test-only markers.
+        sandbox = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="work-source-", dir=os.environ["TMPDIR"])))
+        shutil.copytree(ROOT / "odin", sandbox / "odin", symlinks=True,
+                        ignore=shutil.ignore_patterns(".raven", "*.bin", "proofs", "*_test.odin"))
+        for shared in ("vendor", "examples", "tests"):
+            (sandbox / shared).symlink_to(ROOT / shared)
+        package = sandbox / "odin" / "cmd" / "noko"
+        # The Work fixture needs a provisioned store and listener. Stage it only
+        # in this dedicated integration package, which requires its own count.
+        shutil.copy2(ROOT / "tests/catalog_lifecycle/catalog_work_darwin_test.odin", package)
+        shutil.copy2(ROOT / "odin/cmd/noko/records_owner_darwin_test.odin", package)
+        for sanitizer in sanitizers:
+            label = sanitizer or "checked"
+            job = seeded(stack, binary)
+            home, store = work.run_store(f"catalog-{label}", binary,
+                                         [work.work_suspension_flow(), work.chain("drain", work.compose("drained", {}))])
+            for ident in ("task-2", "task-3"):
+                task = work.task(ident, "ready", workflow="drain")
+                if ident == "task-2":
+                    task["guard"]["lease"] = {"ttlMs": 4000, "heartbeatMs": 50}
+                store.add(task)
+            test_binary = evidence / f"work-host-{label}"
+            args = ["odin", "test", str(package), *check_modes.plain(), "-vet", "-vet-nil-deref",
+                    "-vet-uninitialized", "-vet-atomic-access", "-vet-packages:main,taskcommand,reconcilestore",
+                    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", "-keep-executable",
+                    "-define:NOKO_WORK_HOST_TEST=true", "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
+                    "-define:ODIN_TEST_NAMES=catalog_work_counts_host_custody_and_reopen", f"-out:{test_binary}"]
+            if sanitizer:
+                args += ["-debug", f"-sanitize:{sanitizer}"]
+            env = dict(os.environ, **{k: v for k, v in job.env.items() if k != "PATH"})
+            env["NOKO_TEST_WORK_DATABASE"] = str(store.path)
+            env["ASAN_OPTIONS"] = "detect_stack_use_after_return=1"
+            token = "a" * 64
+            log = evidence / f"{label}.log"
+            child = subprocess.Popen(args, cwd=ROOT, env=env, pass_fds=job.fds, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            consumed = bytearray()
+            port = None
+            try:
+                child.stdin.write((token + "\n").encode())
+                child.stdin.close()
+                child.stdin = None
+                deadline = time.monotonic() + 140
+                while b"work-held\n" not in consumed:
+                    if not select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                        raise AssertionError(f"work host fixture timed out, log {log}")
+                    data = os.read(child.stdout.fileno(), 65536)
+                    if not data:
+                        raise AssertionError(f"work host exited before the custody barrier, log {log}")
+                    consumed.extend(data)
+                candidates = [line for line in consumed.splitlines() if line.startswith(b"http://127.0.0.1:")]
+                assert len(candidates) == 1, candidates
+                port = int(candidates[0].split(b":")[2].split(b"/")[0])
+                assert store.sql("SELECT state FROM work_attempts ORDER BY task_id") == [("running",), ("running",)]
+                registrations = store.sql("SELECT json_extract(payload_json,'$.registration') FROM work_evidence "
+                                          "WHERE json_extract(payload_json,'$.kind')='workflow' ORDER BY task_id")
+                assert registrations == [("delivered",), ("queued",)], registrations
+                assert work.task_row(store) == ("running", 2, 1)
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    connection.request("POST", "/graphql", json.dumps({"query": "{ __typename }"}),
+                                       {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+                    response = connection.getresponse()
+                    response.read()
+                    assert response.status == 200, response.status
+                finally:
+                    connection.close()
+                tail, _ = child.communicate(timeout=30)
+                consumed.extend(tail)
+                assert child.returncode == 0 and b"Finished 1 test" in consumed and b"work-drained" in consumed, log
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    tail, _ = child.communicate(timeout=20)
+                    consumed.extend(tail)
+                log.write_bytes(bytes(consumed) + f"\nexit status: {child.returncode}\n".encode())
+            with socket.socket() as port_check:
+                port_check.settimeout(3)
+                assert port_check.connect_ex(("127.0.0.1", port)) != 0, "catalog ingress remained open"
+            assert store.sql("SELECT id,state,version,fence FROM work_tasks ORDER BY id") == [
+                ("task-1", "waiting", 3, 2), ("task-2", "succeeded", 3, 2), ("task-3", "ready", 1, 0)]
+            assert store.sql("SELECT COUNT(*) FROM work_attempts") == [(2,)]
+            assert store.sql("SELECT COUNT(*) FROM workflow_runtime_executions") == [(3,)]
+            source_id = store.sql("SELECT session_id FROM work_attempts WHERE task_id='task-1'")[0][0]
+            work.check_signed_suspension(store, source_id)
+            if not sanitizer:
+                check_work_report_cuts(binary, probe, test_binary, evidence)
+                check_work_orphan_mutants(probe, sandbox, evidence)
+
+
+def check_work_orphan_mutants(probe, source_tree, evidence):
+    import process as work
+
+    source = source_tree / "odin/taskcommand/run_custody.odin"
+    original = source.read_text()
+    variants = (
+        ("overbroad-orphan-refusal", "return f.registration == .Delivered && f.mode == .Foreground",
+         "return f.registration == .Stopped && f.mode == .Foreground"),
+        ("unverified-orphan-release", "f.process == .Absent && f.in_process_tree", "f.in_process_tree"),
+    )
+    try:
+        for name, guard, mutant in variants:
+            assert original.count(guard) == 1, name
+            source.write_text(original.replace(guard, mutant))
+            binary = evidence / f"work-mutant-{name}"
+            build = subprocess.run(["odin", "build", str(source_tree / "odin/cmd/noko"), *check_modes.plain(),
+                                    "-vet", "-vet-packages:main,taskcommand,reconcilestore",
+                                    "-define:NOKO_CATALOG_DURABILITY_PROBE=true", f"-out:{binary}"],
+                                   cwd=ROOT, capture_output=True, timeout=180)
+            log = evidence / f"mutant-{name}.log"
+            log.write_bytes(build.stdout + build.stderr + f"\nexit status: {build.returncode}\n".encode())
+            assert build.returncode == 0 and binary.is_file(), log
+            if name == "overbroad-orphan-refusal":
+                for story in ("exec-killed", "exec-killed-reject"):
+                    home, store, child = work.start_long_run(f"{story}-mutant", binary)
+                    try:
+                        child.kill()
+                        code, _, _ = work.finished(child)
+                        assert code == -signal.SIGKILL, code
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.communicate(timeout=20)
+                    _, result = work.expire_run(home, store)
+                    assert result[0] == 1 and result[1] == "" and "custody could not be verified" in result[2], result
+                    assert work.task_row(store) == ("running", 2, 1)
+                    with log.open("a") as out:
+                        print(f"{story}: first difference at committed-prefix reconciliation: {result!r}", file=out)
+            else:
+                home, store = work.run_store("unverified-release-mutant", binary,
+                                             [work.chain("held", work.compose("prefix", {}), work.compose("late", {}))])
+                with work.held_work(binary, home.env, "work-second-result", ["task", "run", "task-1"]) as (child, control):
+                    session, result = work.expire_run(home, store)
+                    assert result == (0, work.compact([session]) + "\n", ""), result
+                    assert work.task_row(store) == ("running", 3, 2)
+                    os.write(control, b"R")
+                    code, _, _ = work.finished(child)
+                    assert code == 1, code
+                    with log.open("a") as out:
+                        print(f"held live worker: first difference at reconciliation: {result!r}", file=out)
+    finally:
+        source.write_text(original)
+    assert source.read_text() == original, "mutant changed the restored source"
+    log = evidence / "restored-orphan.log"
+    separate = work.BASE
+    work.BASE = separate / "restored"
+    work.BASE.mkdir(mode=0o700)
+    try:
+        work.check_interruptions(probe)
+        work.check_live_custody(probe)
+        log.write_text(f"{probe}\nrestored killed and live foreground reconciliation passed\nexit status: 0\n")
+    finally:
+        work.BASE = separate
+
+
+def check_work_report_cuts(binary, probe, reporter, evidence):
+    import process as work
+
+    work.check_live_custody(probe)
+    work.check_work_pending_report_cancel(probe)
+    work.check_work_contention_and_delivery_cuts(probe)
+    for cut in ("work-suspend-before", "work-suspend-after", "work-report-before", "work-report-after"):
+        home, store = work.run_store(cut, binary, [work.work_suspension_flow()])
+        work.interrupt_work(probe, home.env, cut, ["task", "run", "task-1"])
+        source_id = store.sql("SELECT session_id FROM work_attempts")[0][0]
+        if cut == "work-suspend-before":
+            work.check_session(store, source_id, "running", [{"value": 7}])
+            assert not store.sql("SELECT id FROM work_handovers")
+            assert store.sql("SELECT phase FROM workflow_session_claims") == [("active",)]
+            assert work.task_row(store) == ("running", 2, 1)
+            continue
+        already = cut == "work-report-after"
+        work.check_signed_suspension(store, source_id, packet_expected=already)
+        snapshot = work.session_rows(store, source_id)
+        if cut == "work-suspend-after":
+            check_work_report_bindings(home, store, reporter, evidence, source_id)
+        if cut == "work-report-before":
+            env = dict(home.env, NOKO_TEST_WORK_DATABASE=str(store.path), NOKO_TEST_WORK_SOURCE=source_id,
+                       NOKO_TEST_WORK_EXPECT="race")
+            children = []
+            try:
+                for _ in range(2):
+                    children.append(subprocess.Popen([str(reporter)], env=env, stdin=subprocess.DEVNULL,
+                                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                reports = []
+                for index, child in enumerate(children):
+                    out, err = child.communicate(timeout=30)
+                    (evidence / f"report-race-{index}.log").write_bytes(
+                        out + err + f"\nexit status: {child.returncode}\n".encode())
+                    assert child.returncode == 0 and b"Finished 1 test" in out + err
+                    reports.append(b"work-report-published" in out)
+                assert sorted(reports) == [False, True], reports
+                already = True
+            finally:
+                for child in children:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate(timeout=15)
+        for attempt in range(2):
+            publishes = not already and attempt == 0
+            env = dict(home.env, NOKO_TEST_WORK_DATABASE=str(store.path), NOKO_TEST_WORK_SOURCE=source_id,
+                       NOKO_TEST_WORK_EXPECT="publish" if publishes else "observe")
+            done = subprocess.run([str(reporter)], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            report = evidence / f"{cut}-reopen-{attempt}.log"
+            report.write_bytes(done.stdout + done.stderr + f"\nexit status: {done.returncode}\n".encode())
+            assert done.returncode == 0 and b"Finished 1 test" in done.stdout + done.stderr, report
+            assert work.session_rows(store, source_id) == snapshot
+            work.check_signed_suspension(store, source_id)
+            rows = work.run_rows(store)
+            if attempt == 1:
+                assert rows == previous_rows, "reopen repeated the report"
+            previous_rows = rows
+        work.ok(home, ("answer", "task-1", "--question", "q", "--answer-json", "{}"),
+                '{"state":"scheduled","taskId":"task-1"}\n')
+        work.refused(home, store, ("run", "task-1"), "task reservation is pending")
+
+
+def check_work_report_bindings(home, store, reporter, evidence, source):
+    import process as work
+
+    # Keep the committed report unchanged and corrupt one observed fact at a time.
+    work_evidence = "WHERE session_id=? AND json_extract(payload_json,'$.kind')='workflow'"
+    registration = store.sql("SELECT payload_json FROM work_evidence " + work_evidence, (source,))[0][0]
+    header = store.sql("SELECT header_json FROM workflow_runtime_snapshots WHERE session_id=?", (source,))[0][0]
+    task = store.sql("SELECT payload_json FROM work_tasks WHERE id='task-1'")[0][0]
+    expiry = store.sql("SELECT expires_at FROM work_leases WHERE session_id=?", (source,))[0][0]
+    for name, change, restore, original in (
+        ("key", "UPDATE work_evidence SET payload_json=json_set(payload_json,'$.custody.reportKey','0') " + work_evidence,
+         "UPDATE work_evidence SET payload_json=? " + work_evidence, registration),
+        ("signature", "UPDATE work_evidence SET payload_json=json_set(payload_json,'$.report.signature','0') " + work_evidence,
+         "UPDATE work_evidence SET payload_json=? " + work_evidence, registration),
+        ("question", "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.handover.question.text','no') WHERE session_id=?",
+         "UPDATE workflow_runtime_snapshots SET header_json=? WHERE session_id=?", header),
+        ("step", "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.currentStepId','prefix') WHERE session_id=?",
+         "UPDATE workflow_runtime_snapshots SET header_json=? WHERE session_id=?", header),
+        ("guard", "UPDATE work_tasks SET payload_json=json_set(payload_json,'$.guard.onViolation','wait') WHERE id='task-1' AND ? IS NOT NULL",
+         "UPDATE work_tasks SET payload_json=? WHERE id='task-1' AND ? IS NOT NULL", task),
+        ("expired", "UPDATE work_leases SET expires_at='2000-01-01T00:00:00Z' WHERE session_id=?",
+         "UPDATE work_leases SET expires_at=? WHERE session_id=?", expiry),
+    ):
+        store.sql(change, (source,))
+        before = work.run_rows(store)
+        env = dict(home.env, NOKO_TEST_WORK_DATABASE=str(store.path), NOKO_TEST_WORK_SOURCE=source,
+                   NOKO_TEST_WORK_EXPECT="refuse")
+        done = subprocess.run([str(reporter)], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        log = evidence / f"report-reject-{name}.log"
+        log.write_bytes(done.stdout + done.stderr + f"\nexit status: {done.returncode}\n".encode())
+        assert done.returncode == 0 and b"Finished 1 test" in done.stdout + done.stderr, log
+        assert work.run_rows(store) == before, f"invalid {name} changed custody"
+        store.sql(restore, (original, source))
+
+
 def main():
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
@@ -423,6 +697,8 @@ def main():
         print(f'ok: check_damage {binary}', flush=True)
     check_upgrade_interruption(debug, probe)
     print('ok: check_upgrade_interruption', flush=True)
+    check_work_host(debug, probe)
+    print('ok: check_work_host', flush=True)
     print(f'catalog lifecycle: {len(check_modes.given((debug, speed)))} executables passed')
 
 

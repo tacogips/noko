@@ -238,21 +238,23 @@ json_string :: proc(value: Json, key: string) -> (string, bool) {
 }
 
 // Compact output. sorted orders the keys of every object by their bytes.
-json_write :: proc(b: ^strings.Builder, value: Json, sorted: bool, allocator := context.allocator) {
+json_write :: proc(b: ^strings.Builder, value: Json, sorted: bool, allocator := context.allocator) -> bool {
 	switch value.kind {
-	case .Null: strings.write_string(b, "null")
-	case .Bool: strings.write_string(b, "true" if value.boolean else "false")
-	case .Number: strings.write_string(b, value.text)
-	case .String: json_write_string(b, value.text)
+	case .Null: return json_write_part(b, "null")
+	case .Bool: return json_write_part(b, "true" if value.boolean else "false")
+	case .Number: return json_write_part(b, value.text)
+	case .String: return json_write_string(b, value.text)
 	case .Array:
-		strings.write_byte(b, '[')
+		json_write_part(b, "[") or_return
 		for item, i in value.items {
-			if i > 0 {strings.write_byte(b, ',')}
-			json_write(b, item, sorted, allocator)
+			if i > 0 {json_write_part(b, ",") or_return}
+			json_write(b, item, sorted, allocator) or_return
 		}
-		strings.write_byte(b, ']')
+		return json_write_part(b, "]")
 	case .Object:
-		order := make([]int, len(value.keys), allocator)
+		if len(value.keys) != len(value.items) {return false}
+		order, allocation := make([]int, len(value.keys), allocator)
+		if allocation != nil {return false}
 		for i in 0 ..< len(order) {order[i] = i}
 		if sorted {
 			keys := value.keys
@@ -261,15 +263,16 @@ json_write :: proc(b: ^strings.Builder, value: Json, sorted: bool, allocator := 
 				return names[i] < names[j]
 			}, &keys)
 		}
-		strings.write_byte(b, '{')
+		json_write_part(b, "{") or_return
 		for index, i in order {
-			if i > 0 {strings.write_byte(b, ',')}
-			json_write_string(b, value.keys[index])
-			strings.write_byte(b, ':')
-			json_write(b, value.items[index], sorted, allocator)
+			if i > 0 {json_write_part(b, ",") or_return}
+			json_write_string(b, value.keys[index]) or_return
+			json_write_part(b, ":") or_return
+			json_write(b, value.items[index], sorted, allocator) or_return
 		}
-		strings.write_byte(b, '}')
+		return json_write_part(b, "}")
 	}
+	return false
 }
 
 json_write_string :: proc(b: ^strings.Builder, text: string) -> bool {
@@ -303,7 +306,7 @@ json_write_part :: proc(b: ^strings.Builder, text: string) -> bool {
 }
 
 json_text :: proc(value: Json, sorted: bool, allocator := context.allocator) -> string {
-	b := strings.builder_make(allocator)
-	json_write(&b, value, sorted, allocator)
+	b, allocation := strings.builder_make(allocator)
+	if allocation != nil || !json_write(&b, value, sorted, allocator) {return ""}
 	return strings.to_string(b)
 }

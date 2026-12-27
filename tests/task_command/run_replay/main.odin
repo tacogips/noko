@@ -229,6 +229,11 @@ main :: proc() {
 		if n <= 0 {break}
 		total += int(n)
 	}
+	if strings.has_prefix(string(input[:total]), "custody\n") {
+		if !replay_custody(string(input[len("custody\n"):total])) {os.exit(2)}
+		return
+	}
+
 	storage: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&storage)
 	defer mem.dynamic_arena_destroy(&storage)

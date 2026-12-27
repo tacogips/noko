@@ -2,6 +2,7 @@
 #+build darwin
 package reconcilestore
 
+import "core:crypto/ed25519"
 import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
@@ -23,8 +24,11 @@ TTL_NANOS :: i64(60_000_000_000)
 SEED := [?]cstring {
 	"PRAGMA user_version=15",
 	"INSERT INTO work_intents VALUES('i','{}')",
-	`INSERT INTO work_tasks VALUES('done','i',1,0,'ready','{"id":"done","state":"ready","version":1,"fence":0}')`,
-	`INSERT INTO work_tasks VALUES('late','i',1,0,'ready','{"id":"late","state":"ready","version":1,"fence":0}')`,
+	`CREATE TABLE workflows (id TEXT PRIMARY KEY, definition_json TEXT NOT NULL, payloads_json TEXT NOT NULL,
+		digest TEXT NOT NULL, source_kind TEXT NOT NULL, source_scope TEXT, active INTEGER NOT NULL, revision INTEGER NOT NULL)`,
+	`INSERT INTO workflows VALUES('w','{"id":"w","nodes":[{"id":"one","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{}}}],"steps":[{"id":"one","nodeId":"one"}]}','{}','digest','user',NULL,1,1)`,
+	`INSERT INTO work_tasks VALUES('done','i',1,0,'ready','{"id":"done","state":"ready","version":1,"fence":0,"plan":{"kind":"workflow","workflow":{"name":"w"}},"guard":{"lease":{"ttlMs":60000}}}')`,
+	`INSERT INTO work_tasks VALUES('late','i',1,0,'ready','{"id":"late","state":"ready","version":1,"fence":0,"plan":{"kind":"workflow","workflow":{"name":"w"}},"guard":{"lease":{"ttlMs":60000}}}')`,
 }
 
 // A private seeded database. The caller context allocator must be an arena.
@@ -94,7 +98,24 @@ execute_one :: proc(t: ^testing.T, database: string, sql: cstring) {
 }
 
 @(private = "file")
-request :: proc(task, suffix: string, ttl_nanos: i64) -> Run_Request {
+request :: proc(t: ^testing.T, database, task, suffix: string, ttl_nanos: i64) -> Run_Request {
+	rows, failure := read_tasks(database, task)
+	testing.expect_value(t, failure, "")
+	testing.expect_value(t, len(rows), 1)
+	if len(rows) != 1 {return {}}
+	prepared, parsed := tc.json_parse(rows[0])
+	testing.expect(t, parsed)
+	pin, found, pin_failure := run_workflow_pin(database, "w", .Any)
+	testing.expect_value(t, pin_failure, "")
+	testing.expect(t, found)
+	pins := make(map[string]Run_Workflow_Pin)
+	pins["w"] = pin
+	signing: ed25519.Private_Key
+	defer ed25519.private_key_clear(&signing)
+	if !testing.expect(t, ed25519.private_key_generate(&signing)) {return {}}
+	key: [ed25519.PUBLIC_KEY_SIZE]u8
+	ed25519.private_key_public_bytes(&signing, key[:])
+
 	return {
 		task = task,
 		workflow = "w",
@@ -102,11 +123,22 @@ request :: proc(task, suffix: string, ttl_nanos: i64) -> Run_Request {
 		attempt = strings.concatenate({"attempt-", suffix}),
 		decision = strings.concatenate({"decision-", suffix}),
 		claim = suffix,
-		credential = suffix,
-		launch_token = suffix,
+		credential = "0123456789abcdefghijklmnopqrstuv",
+		launch_token = "0123456789abcdefghijklmnopqrstuw",
 		expected_version = 1,
 		ttl_nanos = ttl_nanos,
+		heartbeat_nanos = tc.DEFAULT_HEARTBEAT_MS * tc.NANOS_PER_MILLI,
+		prepared_task = prepared,
+		workflows = pins,
+		ticket = 1,
+		mode = .Foreground,
+		report_key = key,
 	}
+}
+
+@(private = "file")
+deliver_fixture :: proc(t: ^testing.T, database: string, owner: Run_Owner, now: tr.Instant) {
+	testing.expect_value(t, run_deliver(database, owner, "0123456789abcdefghijklmnopqrstuv", "0123456789abcdefghijklmnopqrstuw", now), "")
 }
 
 // Every write of a stale owner must be refused.
@@ -161,9 +193,10 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	defer fixture_close(f)
 	database := f.database
 
-	owner, refused := run_admit(database, request("done", "first", TTL_NANOS), NOW)
+	owner, refused := run_admit(database, request(t, database, "done", "first", TTL_NANOS), NOW)
 	testing.expect_value(t, refused, "")
-	_, again := run_admit(database, request("done", "second", TTL_NANOS), NOW)
+	deliver_fixture(t, database, owner, NOW)
+	_, again := run_admit(database, request(t, database, "done", "second", TTL_NANOS), NOW)
 	testing.expect_value(t, again, "task is not runnable")
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts"), 1)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM workflow_runtime_snapshots"), 1)
@@ -177,7 +210,11 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	wrong_secret := owner
 	wrong_secret.digest = "0"
 	refuses_owner(t, database, wrong_secret)
-	testing.expect_value(t, run_abort(database, wrong_secret, NOW), "task lease lost")
+	digests_only := owner
+	digests_only.credential, digests_only.launch_token = "", ""
+	refuses_owner(t, database, digests_only)
+	testing.expect_value(t, run_abort(database, digests_only, .Executor_Stopped, NOW), "task lease lost")
+	testing.expect_value(t, run_abort(database, wrong_secret, .Executor_Stopped, NOW), "task lease lost")
 	testing.expect_value(t, integer(t, database, "SELECT version FROM work_tasks WHERE id='done'"), 2)
 
 	testing.expect_value(t, run_record(database, owner,
@@ -213,6 +250,8 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, settlement_rows(t, database), legacy)
 	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=(SELECT header_json FROM checkpoint)")
 	testing.expect_value(t, settlement_rows(t, database), prefix)
+	testing.expect_value(t, run_mark_stopped(database, owner, NOW), "")
+	prefix = settlement_rows(t, database)
 
 	execute_one(t, database, "CREATE TRIGGER reject_outcome BEFORE INSERT ON work_evidence WHEN json_extract(NEW.payload_json,'$.kind')='sessionOutcome' BEGIN SELECT RAISE(ABORT,'outcome refused'); END")
 	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
@@ -240,10 +279,11 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, integer(t, database, "SELECT version FROM work_tasks WHERE id='done'"), 3)
 
 	// An expired lease cannot write or settle. Its owner can still give it up.
-	stale, late := run_admit(database, request("late", "third", -1_000_000_000), NOW)
+	stale, late := run_admit(database, request(t, database, "late", "third", TTL_NANOS), tr.Instant{NOW.seconds - 120, 0})
 	testing.expect_value(t, late, "")
+	deliver_fixture(t, database, stale, tr.Instant{NOW.seconds - 120, 0})
 	refuses_owner(t, database, stale)
-	testing.expect_value(t, run_abort(database, stale, NOW), "")
+	testing.expect_value(t, run_abort(database, stale, .Executor_Stopped, NOW), "")
 	refuses_owner(t, database, stale)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE state='reconciled' AND launch_phase='fenced'"), 1)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_tasks WHERE id='late' AND state='needsDecision' AND version=3 AND fence=2"), 1)
@@ -260,13 +300,14 @@ run_store_closes_cancellation_and_recovers_fenced_owners :: proc(t: ^testing.T) 
 	defer fixture_close(f)
 	database := f.database
 
-	owner, refused := run_admit(database, request("done", "first", TTL_NANOS), NOW)
+	owner, refused := run_admit(database, request(t, database, "done", "first", TTL_NANOS), NOW)
 	testing.expect_value(t, refused, "")
+	deliver_fixture(t, database, owner, NOW)
 	testing.expect_value(t, run_child(database, owner, "session-child", owner.session, "w", NOW), "")
 	testing.expect_value(t, run_cancel(database, owner, NOW), "session has not finished")
 	execute_one(t, database, "INSERT INTO work_cancellations VALUES('session-first',1,0,'cancel')")
 	testing.expect_value(t, run_renew(database, owner, TTL_NANOS, NOW), "cancellation is pending")
-	testing.expect_value(t, run_abort(database, owner, NOW), "cancellation is pending")
+	testing.expect_value(t, run_abort(database, owner, .Executor_Stopped, NOW), "cancellation is pending")
 	final_record := Run_Record{session = owner.session, status = .Failed, failure = tc.LOOP_NOT_CONVERGING}
 	before := settlement_rows(t, database)
 	receipt, unsettled, stop := run_settle(database, owner, NOW, final_record = &final_record)
@@ -284,10 +325,17 @@ run_store_closes_cancellation_and_recovers_fenced_owners :: proc(t: ^testing.T) 
 	testing.expect_value(t, run_cancel(database, owner, NOW), "task lease lost")
 
 	// An external reconcile leaves a fenced attempt that only a decision frees.
-	stale, late := run_admit(database, request("late", "second", -1_000_000_000), NOW)
+	stale, late := run_admit(database, request(t, database, "late", "second", TTL_NANOS), tr.Instant{NOW.seconds - 120, 0})
 	testing.expect_value(t, late, "")
+	queued := settlement_rows(t, database)
+	testing.expect_value(t, apply(database, {stale.session}, NOW), REGISTRATION_UNVERIFIED)
+	testing.expect_value(t, settlement_rows(t, database), queued)
+	then := tr.Instant{NOW.seconds - 120, 0}
+	deliver_fixture(t, database, stale, then)
+	testing.expect_value(t, run_record(database, stale, {session = stale.session, status = .Running}, then), "")
+	testing.expect_value(t, run_mark_stopped(database, stale, then), "")
 	testing.expect_value(t, apply(database, {stale.session}, NOW), "")
-	_, early := run_admit(database, request("late", "third", TTL_NANOS), NOW)
+	_, early := run_admit(database, request(t, database, "late", "third", TTL_NANOS), NOW)
 	testing.expect_value(t, early, "task is not runnable")
 	rerun := Decide_Input{task = "late", principal = "local", decision_id = "d-1", expected = 3, choice = .Rerun}
 	testing.expect_value(t, decide_task(database, rerun, NOW), "task does not need a decision")
@@ -312,11 +360,95 @@ run_store_closes_cancellation_and_recovers_fenced_owners :: proc(t: ^testing.T) 
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decisions WHERE task_id='late' AND json_extract(payload_json,'$.producer')='human' AND json_extract(payload_json,'$.kind.kind')='rerun'"), 1)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decision_applications WHERE decision_id='d-1' AND json_extract(payload_json,'$.fromVersion')=3 AND json_extract(payload_json,'$.toVersion')=4"), 1)
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE session_id='session-second' AND state='reconciled'"), 1)
-	next := request("late", "fourth", TTL_NANOS)
+	next := request(t, database, "late", "fourth", TTL_NANOS)
 	next.expected_version = 4
 	_, reran := run_admit(database, next, NOW)
 	testing.expect_value(t, reran, "")
 	testing.expect_value(t, integer(t, database, "SELECT generation FROM work_attempts WHERE session_id='session-fourth'"), 2)
 	// Only the first start of a task is a runner decision.
 	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decisions WHERE task_id='late' AND json_extract(payload_json,'$.producer')='runner'"), 1)
+}
+
+@(test)
+run_store_refuses_unpinned_inputs_before_writing :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+
+	f := fixture_open(t)
+	defer fixture_close(f)
+	database := f.database
+	prepared := request(t, database, "done", "pinned", TTL_NANOS)
+	baseline := settlement_rows(t, database)
+
+	missing := prepared
+	missing.launch_token = ""
+	_, missing_launch := run_admit(database, missing, NOW)
+	testing.expect_value(t, missing_launch, "invalid task launch credentials")
+	missing = prepared
+	missing.credential = ""
+	_, missing_lease := run_admit(database, missing, NOW)
+	testing.expect_value(t, missing_lease, "invalid task launch credentials")
+	invalid_ttl := prepared
+	invalid_ttl.ttl_nanos = -1
+	_, bad_policy := run_admit(database, invalid_ttl, NOW)
+	testing.expect_value(t, bad_policy, "invalid task lease policy")
+	execute_one(t, database, "UPDATE workflows SET revision=2 WHERE id='w'")
+	_, stale_pin := run_admit(database, prepared, NOW)
+	testing.expect_value(t, stale_pin, "task is not runnable")
+	testing.expect_value(t, settlement_rows(t, database), baseline)
+
+	execute_one(t, database, "UPDATE workflows SET revision=1 WHERE id='w'")
+	_, admitted := run_admit(database, prepared, NOW)
+	testing.expect_value(t, admitted, "")
+}
+
+@(test)
+run_store_rechecks_tree_scope_placement_and_budget :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+	f := fixture_open(t)
+	defer fixture_close(f)
+	database := f.database
+
+	execute_one(t, database, `UPDATE workflows SET definition_json=json_set(definition_json,'$.steps[0].transitions',
+		json('[{"toStepId":"one","toWorkflowId":"c"}]')) WHERE id='w'`)
+	execute_one(t, database, "INSERT INTO workflows SELECT 'c',json_set(definition_json,'$.id','c','$.steps[0].transitions',json('[]')),payloads_json,digest,source_kind,source_scope,active,revision FROM workflows WHERE id='w'")
+	prepared := request(t, database, "done", "tree", TTL_NANOS)
+	callee, found, problem := run_workflow_pin(database, "c", .Any)
+	if !testing.expect(t, found && problem == "", problem) {return}
+	prepared.workflows["c"] = callee
+
+	rows := settlement_rows(t, database)
+	execute_one(t, database, `UPDATE workflows SET payloads_json='{"added":true}' WHERE id='c'`)
+	_, changed := run_admit(database, prepared, NOW)
+	testing.expect_value(t, changed, "task is not runnable")
+	testing.expect_value(t, settlement_rows(t, database), rows)
+	execute_one(t, database, `UPDATE workflows SET payloads_json='{}' WHERE id='c'`)
+
+	execute_one(t, database, `UPDATE work_tasks SET payload_json=json_set(payload_json,'$.plan.workflow.scope','project') WHERE id='done'`)
+	rows = settlement_rows(t, database)
+	_, scope := run_admit(database, prepared, NOW)
+	testing.expect_value(t, scope, "task is not runnable")
+	testing.expect_value(t, settlement_rows(t, database), rows)
+	execute_one(t, database, `UPDATE work_tasks SET payload_json=json_remove(payload_json,'$.plan.workflow.scope') WHERE id='done'`)
+
+	execute_one(t, database, `UPDATE work_tasks SET payload_json=json_set(payload_json,'$.placement',json('{"kind":"remote"}')) WHERE id='done'`)
+	rows = settlement_rows(t, database)
+	_, placement := run_admit(database, prepared, NOW)
+	testing.expect_value(t, placement, "unsupported task placement")
+	testing.expect_value(t, settlement_rows(t, database), rows)
+	execute_one(t, database, `UPDATE work_tasks SET payload_json=json_remove(payload_json,'$.placement') WHERE id='done'`)
+
+	execute_one(t, database, `UPDATE work_tasks SET payload_json=json_set(payload_json,'$.guard.budget',json('{}')) WHERE id='done'`)
+	rows = settlement_rows(t, database)
+	_, budget := run_admit(database, prepared, NOW)
+	testing.expect_value(t, budget, "unsupported task guard")
+	testing.expect_value(t, settlement_rows(t, database), rows)
+	execute_one(t, database, `UPDATE work_tasks SET payload_json=json_remove(payload_json,'$.guard.budget') WHERE id='done'`)
+	_, admitted := run_admit(database, prepared, NOW)
+	testing.expect_value(t, admitted, "")
 }

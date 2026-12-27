@@ -10,6 +10,7 @@ import "core:sys/posix"
 import tr ".."
 import st "../../runstore"
 import ta "../../taskattempt"
+import tc "../../taskcommand"
 
 @(private)
 UNSAFE_STORE :: "work store is unsafe or unreadable"
@@ -76,7 +77,7 @@ apply :: proc(database: string, ids: []string, now: tr.Instant, allocator := con
 	defer if !committed {_ = run(&db, "ROLLBACK")}
 
 	for id in ids {
-		if failure := fence_orphan(&db, id, now); failure != "" {return failure}
+		if failure := fence_orphan(&db, located, id, now); failure != "" {return failure}
 	}
 	if st.owner_bound(&owner, token) != .None || !same_file(database, located, allocator) {
 		return "work store ownership lost"
@@ -100,7 +101,8 @@ Session :: struct {
 digest_hex :: proc(db: ^Db, data: string) -> string {
 	digest := ta.sha256(transmute([]u8)data)
 	hex := "0123456789abcdef"
-	out := make([]u8, 2 * len(digest), db.allocator)
+	out, allocation := make([]u8, 2 * len(digest), db.allocator)
+	if allocation != nil {return ""}
 	for b, i in digest {
 		out[2 * i] = hex[b >> 4]
 		out[2 * i + 1] = hex[b & 15]
@@ -111,8 +113,14 @@ digest_hex :: proc(db: ^Db, data: string) -> string {
 // Stored payloads are canonical JSON, so the witness covers their joined bytes.
 @(private)
 witness_of :: proc(db: ^Db, payloads: []string) -> string {
-	joined := strings.concatenate({"[", strings.join(payloads, ",", db.allocator), "]"}, db.allocator)
-	return digest_hex(db, joined)
+	builder, allocation := strings.builder_make(db.allocator)
+	if allocation != nil || !tc.json_write_part(&builder, "[") {return ""}
+	for payload, i in payloads {
+		if i > 0 && !tc.json_write_part(&builder, ",") {return ""}
+		if !tc.json_write_part(&builder, payload) {return ""}
+	}
+	if !tc.json_write_part(&builder, "]") {return ""}
+	return digest_hex(db, strings.to_string(builder))
 }
 
 @(private)
@@ -129,7 +137,7 @@ load_session :: proc(db: ^Db, id: string) -> (out: Session, ok: bool) {
 	updated := column_string(db, stmt, 3) or_return
 	witness := column_string(db, stmt, 4) or_return
 	count := column_integer(stmt, 5) or_return
-	if stored != id {return}
+	if len(witness) != 64 || stored != id {return}
 	switch out.status {
 	case "created", "running", "suspended", "completed", "failed", "cancelled":
 	case:
@@ -139,8 +147,9 @@ load_session :: proc(db: ^Db, id: string) -> (out: Session, ok: bool) {
 
 	rows := prepare(db, "SELECT e.ordinal,e.payload_sha256,CAST(p.payload AS TEXT) FROM workflow_runtime_executions e LEFT JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1 ORDER BY e.ordinal", {id}) or_return
 	defer _ = sqlite3_finalize(rows)
-	payloads := make([dynamic]string, db.allocator)
-	digests := make([dynamic]string, db.allocator)
+	payloads, payload_allocation := make([dynamic]string, db.allocator)
+	digests, digest_allocation := make([dynamic]string, db.allocator)
+	if payload_allocation != nil || digest_allocation != nil {return}
 	for {
 		rc := sqlite3_step(rows)
 		if rc == STEP_DONE {break}
@@ -151,10 +160,10 @@ load_session :: proc(db: ^Db, id: string) -> (out: Session, ok: bool) {
 		ordinal := column_integer(rows, 0) or_return
 		digest := column_string(db, rows, 1) or_return
 		payload := column_string(db, rows, 2) or_return
-		if ordinal != i64(len(payloads)) || digest_hex(db, payload) != digest {return}
+		if ordinal != i64(len(payloads)) || len(digest) != 64 || digest_hex(db, payload) != digest {return}
 		if valid := one_integer(db, "SELECT json_valid(?1)", {payload}) or_return; valid != 1 {return}
-		append(&payloads, payload)
-		append(&digests, digest)
+		if n, err := append(&payloads, payload); n != 1 || err != nil {return}
+		if n, err := append(&digests, digest); n != 1 || err != nil {return}
 	}
 	out.payloads, out.digests = payloads[:], digests[:]
 	if count != i64(len(payloads)) || witness_of(db, out.payloads) != witness {return}
@@ -164,6 +173,7 @@ load_session :: proc(db: ^Db, id: string) -> (out: Session, ok: bool) {
 // Writes the terminal header and retires what a terminal save retires.
 @(private)
 save_terminal :: proc(db: ^Db, id, status, failure_json, updated, witness: string) -> bool {
+	if updated == "" || len(witness) != 64 {return false}
 	run(db, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.status',?2,'$.failureKind',json(?3),'$.updatedAt',?4,'$._rielaExecutionWitness',?5) WHERE session_id=?1", {id, status, failure_json, updated, witness}, 1) or_return
 	if inbound := has_table(db, "workflow_inbound_receipt_state") or_return; inbound {
 		run(db, "UPDATE workflow_inbound_receipt_state SET terminal_at=COALESCE(terminal_at, unixepoch()), outcome=CASE WHEN outcome='pending' THEN 'no_effect' ELSE outcome END WHERE session_id=?1", {id}) or_return
@@ -314,7 +324,7 @@ consistent :: proc(db: ^Db, session: string, row: ^Owner_Row) -> (agrees, ok: bo
 
 // Observes one owner, decides, then writes every dependent record.
 @(private)
-fence_orphan :: proc(db: ^Db, id: string, now: tr.Instant) -> string {
+fence_orphan :: proc(db: ^Db, store: Located, id: string, now: tr.Instant, surrender: ^Run_Owner = nil, surrender_phase := "") -> string {
 	row: Owner_Row
 	found, read := owner_row(db, id, &row)
 	if !read {return db_message(db)}
@@ -353,6 +363,20 @@ fence_orphan :: proc(db: ^Db, id: string, now: tr.Instant) -> string {
 	}
 	decision := tr.decide(facts)
 	if decision.refusal != .None {return tr.refusal_message(decision.refusal)}
+
+	registration, verified := read_run_registration(db, store, id)
+	if !verified {return REGISTRATION_UNVERIFIED}
+	if !registration.legacy {
+		allowed := false
+		if surrender != nil {
+			allowed = session.status != "suspended" && registration.phase == surrender_phase &&
+				match_run_registration(db, store, surrender^, surrender_phase)
+		} else {
+			allowed = can_fence_registered_run(db, registration, row, session, now, facts.expires)
+		}
+		if !allowed {return REGISTRATION_UNVERIFIED}
+		if !set_run_registration(db, {session = id}, registration.phase, "fenced") {return db_message(db)}
+	}
 
 	now_buf, seen_buf, expired_buf: [tr.TIMESTAMP_BYTES]u8
 	stamp := tr.format_rfc3339(now, .Auto, &now_buf)

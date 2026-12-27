@@ -101,6 +101,7 @@ prepare :: proc(db: ^Db, sql: cstring, args: []Arg) -> (stmt: rawptr, ok: bool) 
 		case i64:
 			rc = sqlite3_bind_int64(stmt, i32(i + 1), v)
 		case string:
+			if len(v) > int(max(i32)) {_ = sqlite3_finalize(stmt); return nil, false}
 			data := raw_data(v)
 			if len(v) == 0 {data = &empty}
 			rc = sqlite3_bind_text(stmt, i32(i + 1), data, i32(len(v)), transient)
@@ -205,10 +206,13 @@ Located :: struct {
 }
 
 @(private)
-entry_present :: proc(directory: i32, leaf, suffix: string, allocator: mem.Allocator) -> bool {
-	name := strings.clone_to_cstring(strings.concatenate({leaf, suffix}, allocator), allocator)
+entry_present :: proc(directory: i32, leaf, suffix: string, allocator: mem.Allocator) -> (present, ok: bool) {
+	joined, join_error := strings.concatenate({leaf, suffix}, allocator)
+	if join_error != nil {return}
+	name, allocation := strings.clone_to_cstring(joined, allocator)
+	if allocation != nil {return}
 	st: posix.stat_t
-	return posix.fstatat(posix.FD(directory), name, &st, {.SYMLINK_NOFOLLOW}) == .OK || local_errno()^ != ENOENT
+	return posix.fstatat(posix.FD(directory), name, &st, {.SYMLINK_NOFOLLOW}) == .OK || local_errno()^ != ENOENT, true
 }
 
 @(private)
@@ -219,7 +223,8 @@ locate :: proc(database: string, allocator: mem.Allocator) -> (out: Located, sta
 	directory := open_directory(database[:slash]) or_return
 	keep := false
 	defer if !keep {posix.close(posix.FD(directory))}
-	name := strings.clone_to_cstring(leaf, allocator)
+	name, allocation := strings.clone_to_cstring(leaf, allocator)
+	if allocation != nil {return {}, .Refused}
 	file: posix.stat_t
 	if posix.fstatat(posix.FD(directory), name, &file, {.SYMLINK_NOFOLLOW}) != .OK {
 		return {}, .Absent if local_errno()^ == ENOENT else .Refused
@@ -231,12 +236,15 @@ locate :: proc(database: string, allocator: mem.Allocator) -> (out: Located, sta
 		return {}, .Refused
 	}
 	if u32(parent.st_uid) != uid || mode_of(&parent) & 0o077 != 0 {return {}, .Refused}
+	wal, wal_ok := entry_present(directory, leaf, "-wal", allocator)
+	journal, journal_ok := entry_present(directory, leaf, "-journal", allocator)
+	if !wal_ok || !journal_ok {return {}, .Refused}
 	out = {
 		directory = directory,
 		device = u64(parent.st_dev),
 		directory_ino = u64(parent.st_ino),
 		file_ino = u64(file.st_ino),
-		has_log = entry_present(directory, leaf, "-wal", allocator) || entry_present(directory, leaf, "-journal", allocator),
+		has_log = wal || journal,
 	}
 	keep = true
 	return out, .Found
@@ -245,7 +253,8 @@ locate :: proc(database: string, allocator: mem.Allocator) -> (out: Located, sta
 // The name still denotes the pinned file.
 @(private)
 same_file :: proc(database: string, located: Located, allocator: mem.Allocator) -> bool {
-	name := strings.clone_to_cstring(database, allocator)
+	name, allocation := strings.clone_to_cstring(database, allocator)
+	if allocation != nil {return false}
 	st: posix.stat_t
 	return posix.lstat(name, &st) == .OK && u64(st.st_ino) == located.file_ino && u64(st.st_dev) == located.device
 }
@@ -253,26 +262,35 @@ same_file :: proc(database: string, located: Located, allocator: mem.Allocator) 
 // A file URI that forbids every write and sidecar creation.
 @(private)
 immutable_uri :: proc(database: string, allocator: mem.Allocator) -> string {
-	hex := "0123456789ABCDEF"
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, "file:")
+	hex, prefix, suffix := "0123456789ABCDEF", "file:", "?immutable=1"
+	count := len(prefix) + len(suffix)
+	if len(database) > (max(int) - count) / 3 {return ""}
+	for i in 0 ..< len(database) {
+		c := database[i]
+		count += 3 if c == '%' || c == '?' || c == '#' else 1
+	}
+	bytes, allocation := make([]u8, count, allocator)
+	if allocation != nil {return ""}
+	at := copy(bytes, prefix)
 	for i in 0 ..< len(database) {
 		c := database[i]
 		if c == '%' || c == '?' || c == '#' {
-			strings.write_byte(&b, '%')
-			strings.write_byte(&b, hex[c >> 4])
-			strings.write_byte(&b, hex[c & 15])
+			bytes[at], bytes[at + 1], bytes[at + 2] = '%', hex[c >> 4], hex[c & 15]
+			at += 3
 		} else {
-			strings.write_byte(&b, c)
+			bytes[at] = c
+			at += 1
 		}
 	}
-	strings.write_string(&b, "?immutable=1")
-	return strings.to_string(b)
+	copy(bytes[at:], suffix)
+	return string(bytes)
 }
 
 @(private)
 db_open :: proc(db: ^Db, name: string, flags: i32) -> bool {
-	target := strings.clone_to_cstring(name, db.allocator)
+	if name == "" {return false}
+	target, allocation := strings.clone_to_cstring(name, db.allocator)
+	if allocation != nil {return false}
 	if sqlite3_open_v2(target, &db.handle, flags, nil) != 0 {
 		db_note(db)
 		return false
