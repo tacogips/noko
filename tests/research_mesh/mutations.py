@@ -26,6 +26,7 @@ import check_modes  # noqa: E402
 import clean_tests  # noqa: E402
 import mutant_tests  # noqa: E402
 import verdicts  # noqa: E402
+import policy_checks  # noqa: E402
 from private_scratch import private_scratch  # noqa: E402
 verdicts.refuse_optimized()
 WORK = Path(sys.argv[1]).resolve()
@@ -119,18 +120,32 @@ def main():
         sys.exit(f"scratch is not empty: {WORK}")
     WORK = private_scratch(WORK)
     # The unmutated tests pass first; the unmutated CLI cases ran in check.py.
-    clean = clean_tests.CleanTests(ROOT, WORK / "control", run, SUITE)
+    policy = WORK / "policy"
+    policy.mkdir()
+    # The native executable is the offline logging fixture. Its configured
+    # model is unique to this private run.
+    env = {"NOKO_RESEARCH_TEST_MODEL": WORK.name}
+    clean = clean_tests.CleanTests(ROOT, WORK / "control", lambda argv, cwd: run(argv, cwd, env), SUITE)
     for _, _, controls in MUTANTS:
         for control in controls:
             if control[0] == "unit":
                 clean.single(control[1], f"{PACKAGES[control[1]]}.{control[2]}")
+    for name in policy_checks.NATIVE:
+        clean.single("researchcli", f"researchcli.{name}")
     clean.expect({
         "research": ["research.rounds_stop_at_three_turns_and_two_drones"],
-        "researchcli": ["researchcli.drone_output_is_redacted_before_it_is_cut"],
+        "researchcli": ["researchcli.drone_output_is_redacted_before_it_is_cut",
+                        "researchcli.source_ownership_is_exact_at_each_allocation",
+                        "researchcli.a_zero_byte_cut_adds_no_topic",
+                        "researchcli.a_revoked_capture_cannot_launch_the_first_answer",
+                        "researchcli.partial_policy_and_a_mismatched_descriptor_cannot_admit"],
         "meshserve": ["meshserve.a_crash_between_the_stores_never_launches_twice",
                       "meshserve.bearer_is_required_once_and_exact",
                       "meshserve.capacity_refuses_without_a_row"],
     })
+    witness = policy_checks.proof_and_replay(ROOT, policy, run)
+    policy_checks.native_checks(ROOT, policy, run, env)
+    policy_checks.policy_mutations(ROOT, policy, run, SEED, CHECK, witness, env)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(one, MUTANTS))
     print(f"research_mesh mutations: {len(MUTANTS)} killed")

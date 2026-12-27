@@ -5,6 +5,7 @@ package researchcli
 
 import "../adapter"
 import rs "../research"
+import wb "../workboard"
 import agent "../../vendor/miko/agent"
 import "core:encoding/json"
 import "core:mem"
@@ -105,7 +106,7 @@ decode_answer :: proc(text: string, sources: []Source, allocator := context.allo
 }
 
 @(private)
-run_agent :: proc(b: ^Binding, request_id: string, round: int, question: string, sources: []Source, outputs: []string) -> (out: Answer, plan: string, problem: string) {
+run_agent :: proc(b: ^Binding, request_id: string, round: int, topic: wb.Topic_ID, question: string, sources: []Source, outputs: []string) -> (out: Answer, plan: string, problem: string) {
 	prompt := out_make(context.allocator)
 	defer out_release(&prompt)
 	put(&prompt, `{"question":`)
@@ -138,9 +139,12 @@ run_agent :: proc(b: ^Binding, request_id: string, round: int, question: string,
 		{name = "PATH", value = "/usr/bin:/bin"},
 	}
 	launch := adapter.Launch{executable = b.agent, working_dir = b.dirs[.Agent_Cwd].path, env = environment[:]}
+	if sync.atomic_load(&interrupted) {return {}, "", "cancelled"}
+	if !policy_admit(b, topic) {return {}, "", "research topic is not available"}
 	outcome := adapter.run_claude_step(step, &auth, launch, adapter.Limits{deadline_ms = TURN_DEADLINE_MS}, agent.Event_Sink{},
 		agent.Cancel{requested = cancel_requested}, context.allocator)
 	defer adapter.free_step_outcome(&outcome, context.allocator)
+	if sync.atomic_load(&interrupted) {return {}, "", "cancelled"}
 	if outcome.reason != .None {return {}, "", "research agent did not complete"}
 	return decode_answer(outcome.result_text, sources)
 }

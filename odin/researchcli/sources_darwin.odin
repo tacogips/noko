@@ -7,11 +7,10 @@ package researchcli
 import kn "../knowledge"
 import kstore "../knowledge/store"
 import rs "../research"
-import tp "../topics"
-import tpstore "../topics/store"
 import wb "../workboard"
 import board "../workboard/store"
 import hako "../../vendor/hako/search"
+import "core:mem"
 import "core:strings"
 
 @(private)
@@ -28,18 +27,56 @@ Source :: struct {
 }
 
 @(private)
-sources_release :: proc(sources: []Source) {
+source_strings_release :: proc(sources: []Source, allocator: mem.Allocator) {
 	for s in sources {
-		delete(s.key)
-		delete(s.text)
+		delete(s.key, allocator)
+		delete(s.text, allocator)
 	}
-	delete(sources)
 }
 
 @(private)
-topic_active :: proc(b: ^Binding, id: wb.Topic_ID) -> bool {
-	view, why := tpstore.get(b.dirs[.Topics].fd, tp.MainBot_ID(b.owner), id)
-	return why == .None && view.life == .Active
+sources_release :: proc(sources: []Source, allocator := context.allocator) {
+	source_strings_release(sources, allocator)
+	delete(sources, allocator)
+}
+
+@(private)
+Source_Buffer :: struct {
+	items: [rs.MAX_HITS]Source,
+	count: int,
+}
+
+@(private)
+source_keep :: proc(list: ^Source_Buffer, capture: ^rs.Policy_Capture, topic: wb.Topic_ID,
+                   key, text: string, remaining: ^int, allocator: mem.Allocator) -> (kept, ok: bool) {
+	end := min(len(text), remaining^)
+	for end > 0 && end < len(text) && text[end] & 0xc0 == 0x80 {end -= 1}
+	if end == 0 {return false, true}
+	if list.count == len(list.items) {return false, false}
+
+	own_key, key_error := strings.clone(key, allocator)
+	if key_error != nil {return false, false}
+	own_text, text_error := strings.clone(text[:end], allocator)
+	if text_error != nil {
+		delete(own_key, allocator)
+		return false, false
+	}
+	list.items[list.count] = {key = own_key, text = own_text}
+	list.count += 1
+	if !rs.policy_keep(capture, topic) {return false, false}
+	remaining^ -= end
+	return true, true
+}
+
+// On success the caller owns an exact-size slice and the buffer owns nothing.
+@(private)
+source_finish :: proc(list: ^Source_Buffer, allocator: mem.Allocator) -> ([]Source, bool) {
+	if list.count == 0 {return nil, true}
+	out, err := make([]Source, list.count, allocator)
+	if err != nil {return nil, false}
+	copy(out, list.items[:list.count])
+	list^ = {}
+	return out, true
 }
 
 @(private)
@@ -77,6 +114,10 @@ index_notes :: proc(index: ^hako.Index, store: ^kstore.Store, state: ^kn.State, 
 // Sources for one question in ranked order, at most 32 KiB of text in total.
 @(private)
 gather :: proc(b: ^Binding, chosen: wb.Topic_ID, general_allowed: bool, question: string) -> (out: []Source, ok: bool) {
+	policy := b.policy
+	_ = policy_refuse(b)
+	if policy.phase != .Eligible || !policy.general_queried || policy.capture.chosen.id != chosen ||
+		general_allowed != rs.policy_general_allowed(&policy.capture) {return}
 	chosen_id := chosen
 	chosen_text := wb.topic_string(&chosen_id)
 	kstorage, kwhy := kstore.open(b.dirs[.Knowledge].fd)
@@ -122,13 +163,14 @@ gather :: proc(b: ^Binding, chosen: wb.Topic_ID, general_allowed: bool, question
 	if qerr != .None {return}
 	defer hako.free_hits(hits)
 
-	list := make([dynamic]Source)
-	defer if !ok {sources_release(list[:])}
+	list: Source_Buffer
+	defer source_strings_release(list.items[:list.count], context.allocator)
 	remaining := rs.MAX_SOURCE_BYTES
 	for hit in hits {
 		if remaining == 0 {break}
 		kind, id, kok := rs.doc_key_parse(hit.record.key.id)
 		if !kok {return}
+		topic: wb.Topic_ID
 		raw: string
 		owned := false
 		defer if owned {delete(raw)}
@@ -140,22 +182,30 @@ gather :: proc(b: ^Binding, chosen: wb.Topic_ID, general_allowed: bool, question
 			note := &notes.notes[at]
 			if !note.has_topic || !rs.allow_hit(note.topic, chosen_text, general_allowed) {continue}
 			text, rwhy := kn.read_markdown(&notes, grant, note.id, note.revision, context.allocator)
-			if rwhy != .None {continue}
+			if rwhy == .Denied {continue}
+			if rwhy != .None {return}
 			raw, owned = text, true
+			parsed, valid := wb.topic_make(note.topic)
+			if !valid {return}
+			topic = parsed
 		case .Item:
 			at := wb.find_task(&tasks, wb.Task_ID(id))
 			if at < 0 {continue}
 			task := &tasks.tasks[at]
 			if task.kind != .Task || !rs.allow_hit(wb.topic_string(&task.topic), chosen_text, general_allowed) {continue}
 			raw = task.title
+			topic = task.topic
 		}
 		clean := redacted(raw) or_return
 		defer delete(clean)
-		end := min(len(clean), remaining)
-		for end > 0 && end < len(clean) && clean[end] & 0xc0 == 0x80 {end -= 1}
-		if end == 0 {break}
-		remaining -= end
-		append(&list, Source{strings.clone(hit.record.key.id), strings.clone(clean[:end])})
+		kept, retained := source_keep(&list, &policy.capture, topic, hit.record.key.id, clean, &remaining, context.allocator)
+		if !retained {return}
+		if !kept {break}
 	}
-	return list[:], true
+	result, allocated := source_finish(&list, context.allocator)
+	if !allocated {return}
+	policy.capture.sealed = true
+	policy.phase = .Gathered
+	b.policy = policy
+	return result, true
 }

@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests"))
+import policy_cases
 import owned  # noqa: E402
 import verdicts  # noqa: E402
 from private_scratch import private_scratch  # noqa: E402
@@ -491,7 +492,7 @@ def m9(node, label):
         check(token is None or token not in result.stderr, f"M9 the token is not printed {label}")
 
 
-RESEARCH = {"R1": r1, "R2": r2, "R3": r3, "R4": r4, "R5": r5}
+RESEARCH = {"R1": r1, "R2": r2, "R3": r3, "R4": r4, "R5": r5, **policy_cases.cases(sys.modules[__name__])}
 MESH = {"M1": m1, "M2": m2, "M3": m3, "M4": m4, "M5": m5, "M6": m6, "M7": m7, "M8": m8, "M9": m9}
 
 

@@ -115,6 +115,12 @@ main :: proc() {
 	switch command {
 	case "setup":
 		setup(root)
+	case "policy-image":
+		if len(args) != 5 {die("usage: seed policy-image ROOT OWNER present|absent")}
+		policy_image(root, tp.MainBot_ID(number(args[3])), args[4] == "present")
+	case "policy":
+		if len(args) != 4 {die("usage: seed policy ROOT note|task|chat|cap")}
+		policy_source(root, args[3])
 	case "notes":
 		print_notes(root)
 	case "note":

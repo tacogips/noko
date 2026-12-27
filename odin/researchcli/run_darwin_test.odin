@@ -837,13 +837,13 @@ the_frozen_transcript_is_exact_or_absent :: proc(t: ^testing.T) {
 }
 
 // Fails exactly the growth numbered fail_at; every later one succeeds.
-@(private = "file")
+@(private)
 Nth :: struct {
 	backing:    mem.Allocator,
 	n, fail_at: int,
 }
 
-@(private = "file")
+@(private)
 nth_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	f := (^Nth)(data)
 	#partial switch mode {
