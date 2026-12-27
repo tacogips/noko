@@ -11,10 +11,12 @@ output, modes and paths are literals from the design. The first failure prints
 "FAIL case X: ...".
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
@@ -104,10 +106,11 @@ class Box:
         env.update(extra)
         return env
 
-    def spawn(self, args, binary=NOKO, umask=None, **env):
+    def spawn(self, args, binary=NOKO, umask=None, pass_fds=(), **env):
         before = None if umask is None else (lambda: os.umask(umask))
         return subprocess.Popen([binary, *args], env=self.env(**env), cwd=self.cwd, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=before)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=before,
+                                pass_fds=pass_fds)
 
     def run(self, *args, binary=NOKO, umask=None, **env):
         child = self.spawn(args, binary=binary, umask=umask, **env)
@@ -344,21 +347,73 @@ def case_g():
 
 def case_h():
     """First registrations on an empty HOME at once."""
-    box = Box("h")
+    failures = []
+    for label, synchronized in (("h", False), ("h-ready", True)):
+        try:
+            first_registrations(Box(label), synchronized)
+        except Exception as error:
+            failures.append(f"{label}: {type(error).__name__}: {error}")
+    check(not failures, *failures)
+
+
+def first_registrations(box, synchronized):
     names = ["w1", "w2", "w3", "w4"]
     for name in names:
         box.write(name + ".json", document(DAILY, name))
-    children = {name: box.spawn(["workflow", "register", name + ".json"]) for name in names}
-    try:
-        results = {name: (c.communicate(timeout=TIMEOUT), c.returncode) for name, c in children.items()}
-    finally:
-        for child in children.values():
-            if child.poll() is None:
-                child.kill()
+    launcher = """
+import os
+import sys
+
+ready, release = map(int, sys.argv[1:3])
+os.write(ready, b"R")
+os.close(ready)
+if os.read(release, 1) != b"G":
+    sys.exit("registration barrier closed")
+os.close(release)
+os.execv(sys.argv[3], sys.argv[3:])
+"""
+    children = {}
+    with ExitStack() as pipes:
+        if synchronized:
+            ready_read, ready_write = os.pipe()
+            pipes.callback(os.close, ready_read)
+            pipes.callback(os.close, ready_write)
+            release_read, release_write = os.pipe()
+            pipes.callback(os.close, release_read)
+            pipes.callback(os.close, release_write)
+        try:
+            for name in names:
+                args = ["workflow", "register", name + ".json"]
+                if synchronized:
+                    launch_args = ["-IB", "-c", launcher, str(ready_write), str(release_read),
+                                   str(Path(NOKO).resolve()), *args]
+                    children[name] = box.spawn(launch_args, binary=sys.executable,
+                                               pass_fds=(ready_write, release_read))
+                else:
+                    children[name] = box.spawn(args)
+            if synchronized:
+                deadline = time.monotonic() + TIMEOUT
+                for _ in names:
+                    ready, _, _ = select.select([ready_read], [], [], max(0, deadline - time.monotonic()))
+                    check(ready and os.read(ready_read, 1) == b"R", "registration barrier timed out")
+                check(os.write(release_write, b"G" * len(names)) == len(names), "short barrier release")
+            results = {name: (c.communicate(timeout=TIMEOUT), c.returncode) for name, c in children.items()}
+        finally:
+            for child in children.values():
+                if child.poll() is None:
+                    child.kill()
                 child.wait()
+                child.stdout.close()
+                child.stderr.close()
     for name, ((out, err), code) in results.items():
-        check(code == 0 and out == (name + "\n").encode(), name, code, out, err)
-    listed = box.ok("workflow", "list")
+        check(code == 0 and out == (name + "\n").encode(), box.base.name, name, code, out, err)
+        if synchronized:
+            check(err == b"", name, err)
+    listing = box.run("workflow", "list")
+    check(listing.returncode == 0, listing)
+    if synchronized:
+        check(listing.stderr == b"", listing)
+    listed = listing.stdout
     check(all(name.encode() in listed for name in names), listed)
 
 
