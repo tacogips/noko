@@ -186,9 +186,10 @@ def main():
         binaries.select(f"page-cli-{mode}", "odin/researchcli",
                         [*vetted, "-vet-packages:researchcli", f"-o:{mode}"], cli_names)
     for sanitizer in ("address", "thread"):
+        shim = ["-define:RESEARCH_PAGE_STORE_ASAN_SHIM=true"] if sanitizer == "address" else []
         binaries.select(f"page-store-{sanitizer}", "odin/research/store",
                         [*vetted, "-vet-packages:researchstore", "-debug", *check_modes.plain(),
-                         f"-sanitize:{sanitizer}"], store_names,
+                         f"-sanitize:{sanitizer}", *shim], store_names,
                         env={"ASAN_OPTIONS": "detect_stack_use_after_return=1"})
 
     page_model(run, evidence, work)

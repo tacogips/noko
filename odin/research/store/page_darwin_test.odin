@@ -287,9 +287,9 @@ page_refuses_replacement_and_wal :: proc(t: ^testing.T) {
 	page_expect_error(t, root, dir, {limit = 1}, .Invalid)
 }
 
-// Apple's address sanitizer already initializes through its runtime; its
-// driver omits the Odin compiler's version marker on this platform.
-when .Address in ODIN_SANITIZER_FLAGS {
+// Only the standalone page-store test binary needs to supply this marker.
+// The mesh gate supplies its own marker when researchstore is a dependency.
+when #config(RESEARCH_PAGE_STORE_ASAN_SHIM, false) && .Address in ODIN_SANITIZER_FLAGS {
 	@(export, link_name = "__asan_version_mismatch_check_v8")
 	page_asan_version_check :: proc "c" () {}
 }
