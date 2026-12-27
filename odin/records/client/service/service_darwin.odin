@@ -59,12 +59,16 @@ Config :: struct {
 	stop:             ^Stop, // nil means serve until every client closes
 	frame_timeout_ms: int, // bound for the rest of a frame once it starts, zero means the default
 	allocator:        mem.Allocator, // zero value means context.allocator
+	// Optional notification on the serving thread, once all links are open
+	// and before checking stop or polling. False fails the service.
+	ready:         proc(data: rawptr) -> bool,
+	ready_data:    rawptr, // borrowed by serve for the synchronous notification
 }
 
 Exit :: enum u8 {
 	Stopped, // the stop flag was set
 	Drained, // every client closed
-	Failed, // bad arguments, an endpoint that is not a socket, or a poll failure
+	Failed, // bad arguments, link setup, readiness notification, or poll failure
 }
 
 // The trusted owner channel table for the bindings the host also hands to
@@ -212,7 +216,7 @@ serve :: proc(o: ^owner.Owner, endpoints: []posix.FD, cfg: Config) -> Exit {
 		links[i] = l
 	}
 	exit := Exit.Drained
-	if failed {
+	if failed || (cfg.ready != nil && !cfg.ready(cfg.ready_data)) {
 		exit = .Failed
 	} else {
 		for {
