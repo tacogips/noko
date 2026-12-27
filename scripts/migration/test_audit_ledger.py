@@ -231,11 +231,112 @@ class AuditControls(unittest.TestCase):
 
     def test_literal_scan_loses_named_and_projected_operations(self):
         source = self.sources.read(audit.OPERATOR)
-        self.assertLess(len(re.findall(r"(?m)^\s*\.[A-Za-z_]+ = \{", source)), 149)
+        literal_count = len(re.findall(r"(?m)^\s*\.[A-Za-z_]+ = \{", source))
+        self.assertLess(literal_count, 149)
+        self.assertEqual(literal_count, 140)
         ordered, count = audit.registry(self.sources)
-        self.assertEqual((len(ordered), count), (151, 149))
+        self.assertEqual((len(ordered), count), (159, 157))
         self.assertIn("noko.document.convert", {entry.identifier for entry in ordered})
         self.assertIn("noko.work.tree", {entry.identifier for entry in ordered})
+        self.assertEqual([entry.symbol for entry in ordered[67:71]],
+                         ["Search", "Document_Detect", "Document_Convert", "Serve_Runtime"])
+        old = self.report["operator"][:151]
+        self.assertEqual((len(old), sum(row["group"] != "Document" for row in old)), (151, 149))
+        prefix = [[row[key] for key in ("ordinal", "enum", "id", "group", "syntax", "prefixes")] for row in old]
+        self.assertEqual(audit.digest(audit.encode(prefix)),
+                         "152ba401820ff438bf4fd1b2ef3062af7ec1c99b303310ea1694c5c3eaa293d9")
+        self.assertEqual([(entry.symbol, entry.identifier, entry.group) for entry in ordered[151:]], [
+            ("Service_Key_List", "noko.service.key.list", "Managed"),
+            ("Serve_Client_Enroll", "noko.serve.client.enroll", "Managed"),
+            ("Serve_Client_Save", "noko.serve.client.save", "Managed"),
+            ("Serve_Client_List", "noko.serve.client.list", "Managed"),
+            ("Serve_Client_Show", "noko.serve.client.show", "Managed"),
+            ("Serve_Client_Use", "noko.serve.client.use", "Managed"),
+            ("Serve_Client_Remove", "noko.serve.client.remove", "Managed"),
+            ("Serve_Client_Status", "noko.serve.client.status", "Managed"),
+        ])
+        join = self.sources.read("odin/cmd/noko/production_registry_join_test.odin")
+        first = int(re.search(r"(?m)^JOIN_FIRST :: (\d+)$", join)[1])
+        join_body = re.search(r"(?ms)^JOIN_ROWS := \[\?\]Join_Row \{\n(.*?)^\}", join)[1]
+        rows = re.findall(r'\{"([^"]+)", \.(\w+)\}', join_body)
+        self.assertEqual((first, len(rows)), (119, 40))
+        self.assertEqual(rows, [(entry.identifier, entry.group) for entry in ordered[119:]])
+
+    def edited_sources(self, edits):
+        overrides = {}
+        for path, old, new in edits:
+            source = overrides.get(path, self.sources.read(path))
+            self.assertEqual(source.count(old), 1, old)
+            self.assertNotEqual(old, new)
+            overrides[path] = source.replace(old, new, 1)
+        return audit.Sources(overrides)
+
+    def test_registry_population_and_join_are_fixed(self):
+        audit.registry(self.sources)
+        path = audit.OPERATOR
+        join = "odin/cmd/noko/production_registry_join_test.odin"
+        text = self.sources.read(path)
+        start = text.index("\t.Serve_Client_Status = {")
+        row = text[start:text.index("\n\t},\n", start) + len("\n\t},\n")]
+        status_join = '\t{"noko.serve.client.status", .Managed},\n'
+        cases = (
+            ("omit table row", [(path, row, "")], "registry.population"),
+            ("omit operation", [(path, row, ""), (path, "\tServe_Client_Status,\n", ""),
+                                (join, status_join, "")], "registry.population"),
+            ("insert operation", [(path, "\tServe_Client_Status,\n", "\tServe_Client_Status,\n\tExtra_Status,\n"),
+                                  (path, row, row + row.replace("Serve_Client_Status", "Extra_Status")
+                                   .replace('id = "noko.serve.client.status"', 'id = "noko.extra.status"'))],
+             "registry.population"),
+            ("truncate join", [(join, status_join, "")], "registry join test requires JOIN_FIRST 119 and 40 rows"),
+            ("advance join", [(join, "JOIN_FIRST :: 119", "JOIN_FIRST :: 120"),
+                              (join, '{"noko.storage.put", .Storage}, ', "")],
+             "registry join test requires JOIN_FIRST 119 and 40 rows"),
+            ("swap historical ordinals", [(path, "\tWorkflow_Inspect,\n\tWorkflow_Validate,",
+                                           "\tWorkflow_Validate,\n\tWorkflow_Inspect,")], "registry.prefix"),
+            ("swap client ordinals and join", [
+                (path, "\tServe_Client_List,\n\tServe_Client_Show,", "\tServe_Client_Show,\n\tServe_Client_List,"),
+                (join, '\t{"noko.serve.client.list", .Managed},\n\t{"noko.serve.client.show", .Managed},',
+                 '\t{"noko.serve.client.show", .Managed},\n\t{"noko.serve.client.list", .Managed},')],
+             "registry.suffix: expected Serve_Client_List at ordinal 154"),
+            ("rename keyed operation", [(path, row, row.replace("Serve_Client_Status", "Extra_Status")),
+                                       (path, "\tServe_Client_Status,\n", "\tExtra_Status,\n")],
+             "registry.suffix: expected Serve_Client_Status at ordinal 158"),
+        )
+        for name, edits, failure in cases:
+            with self.subTest(name=name):
+                source = self.edited_sources(edits)
+                with self.assertRaisesRegex(ValueError, failure):
+                    audit.registry(source)
+
+    def test_projection_and_suffix_descriptor_mutations(self):
+        audit.registry(self.sources)
+        path = audit.OPERATOR
+        connector = self.sources.read(audit.CATALOG)
+        start = connector.index("{", connector.index("TABLE := [?]Descriptor")) + 1
+        end = connector.index("\n}", start)
+        table = connector[start:end]
+        detect, convert = table.split("\n\t},\n", 1)
+        cases = (
+            (audit.CATALOG, table, convert.removesuffix("\n\t},") + "\n\t},\n" + detect + "\n\t},",
+             "connector projection changed ordinal for Document_Detect"),
+            (path, "return project(op, index - int(Operation.Document_Detect))",
+             "return project(op, index - int(Operation.Document_Detect) + 1)", "registry.projection"),
+            (path, "d.scopes != {.Read_Private_Directory}", "d.scopes != {.Read_Private_Directory} && false",
+             "registry.projection: project_descriptor"),
+            (path, 'effect = {.Reads_Store, .Writes_Store}, effect_in = "reads all grants',
+             'effect = {.Reads_Store}, effect_in = "reads all grants', "registry.suffix: Service_Key_List"),
+            (path, 'effect = {.Reads_Profile, .Network}, effect_in = "reads P',
+             'effect = {.Reads_Profile}, effect_in = "reads P', "registry.suffix: Serve_Client_Status"),
+            (path, 'grant = .None, condition = "private P",',
+             'grant = .Profile_Write, condition = "private P",', "registry.suffix: Serve_Client_List"),
+            (path, 'syntax = "noko serve client show --profile-dir P NAME"',
+             'syntax = "noko serve client show --profile-dir P REF"', "registry.suffix: Serve_Client_Show"),
+        )
+        for file, old, new, failure in cases:
+            with self.subTest(failure=failure):
+                source = self.edited_sources([(file, old, new)])
+                with self.assertRaisesRegex(ValueError, failure):
+                    audit.registry(source)
 
     def test_registry_removal_and_duplicate_id(self):
         source = self.edit(audit.OPERATOR, "op <= .Document_Convert", "op <= .Document_Detect")
@@ -244,6 +345,93 @@ class AuditControls(unittest.TestCase):
         source = self.edit(audit.OPERATOR, 'id = "noko.workflow.inspect"', 'id = "noko.cli.version"')
         with self.assertRaisesRegex(ValueError, "duplicate operator ID"):
             audit.registry(source)
+
+    def test_appended_dispatch_rejects_misrouting(self):
+        audit.check_appended_dispatch(self.sources, audit.dispatch(self.sources))
+        client = "odin/webcli/client_darwin.odin"
+        cases = [
+            (audit.MAIN, "os.exit(service_main(args[2:]))", "os.exit(service_main(args[1:]))", "service root"),
+            (audit.MAIN, "os.exit(webcli.process_main(args[2:]))", "os.exit(service_main(args[2:]))", "serve root"),
+            (audit.MAIN, 'if len(args) >= 2 && args[1] == "worker" {',
+             'if len(args) >= 3 && args[1] == "worker" {', "worker root"),
+            ("odin/cmd/noko/service_key_darwin.odin", "return key_list(cmd.keys, opts)",
+             'return service_key_main({"inspect", "--keys", cmd.keys}) // return key_list(cmd.keys, opts)',
+             "service_key_main"),
+            ("odin/serviceclient/client_darwin.odin", "case .Status: return status(request)",
+             "case .Status: return enroll(request)", "execute"),
+            ("odin/serviceclient/client_darwin.odin", "p.view.selected = r.name",
+             "p.view.selected = entry.direct.instance", "manage"),
+            ("odin/workerhost/lease_cli_darwin.odin", 'return lease_command("classify", tail)',
+             "return local_classify_command(tail)", "classify_command"),
+        ]
+        for verb, wrong in (("Enroll", "Save"), ("Save", "List"), ("List", "Show"), ("Show", "Use"),
+                            ("Use", "Remove"), ("Remove", "Status"), ("Status", "Enroll")):
+            case = f'case "{verb.lower()}": verb = .{verb}'
+            cases.append((client, case, f'{case.removesuffix(verb)}{wrong} // {case}', "client_main"))
+        for path, old, new, name in cases:
+            with self.subTest(path=path, changed=old):
+                source = self.edited_sources([(path, old, new)])
+                with self.assertRaisesRegex(ValueError, f"registry.dispatch: {name}"):
+                    audit.check_appended_dispatch(source, audit.dispatch(source))
+
+    def test_cursor_refusal_attests_both_serve_paths(self):
+        path = "odin/webcli/webcli_darwin.odin"
+        routes = audit.dispatch(self.sources)
+        audit.special_cli(self.sources, routes, {})
+        for old, new, claim in (
+            (' || (len(arg) >= 18 && arg[:18] == "--before-snapshot=")', "", "serve refuses the cursor option"),
+            ('if message != "" {return report(message, 2)}', 'if message != "" {return report(message, 1)}',
+             "serve client and ordinary serve report cursor usage before execution"),
+            ("if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}",
+             "if false {return report(BEFORE_SNAPSHOT_ERROR, 2)}",
+             "serve client and ordinary serve report cursor usage before execution"),
+        ):
+            with self.subTest(changed=old):
+                source = self.edited_sources([(path, old, new)])
+                with self.assertRaisesRegex(ValueError, "stale witness: .*" + claim):
+                    audit.special_cli(source, routes, {})
+
+    def test_append_evidence_does_not_close_historical_commands(self):
+        differences = {row["key"][1]: row for row in self.report["ledgers"]["cli-differences"]}
+        pairing = differences["noko serve pairing list"]["current"]
+        self.assertEqual(pairing["selector_candidates"], [
+            "client_main case label, Darwin source odin/webcli/client_darwin.odin:50–50 #e241262ac383859e",
+        ])
+        self.assertIsNone(pairing["branch"])
+        self.assertEqual(pairing["positive"], [])
+        self.assertEqual(pairing["status"], "open")
+        for command in ("noko worker", "noko worker status"):
+            worker = differences[command]["current"]
+            self.assertEqual(worker["selectors"], [
+                "bare worker and status refuse; inspect is a distinct action at "
+                "odin/workerhost/cli_darwin.odin:425–439 #3ca70bfc86b1738b",
+            ])
+            self.assertEqual(worker["discovery"], [])
+            self.assertEqual(worker["selector_candidates"], [])
+            self.assertEqual(worker["positive"], [])
+            self.assertEqual(worker["status"], "open")
+        cursor = differences[audit.CURSOR]["current"]
+        self.assertEqual(cursor["positive"], [
+            "next page and empty oldest page at tests/definition_cli/check.py:180–181 #3da5673cd74a1707",
+        ])
+        self.assertEqual(cursor["refusal"], [
+            "unknown and malformed cursors at tests/definition_cli/check.py:182–184 #d8ca21b388b918b2",
+        ])
+        self.assertEqual(cursor["handlers"][-2:], [
+            "serve refuses the cursor option at odin/webcli/webcli_darwin.odin:172–185 #77e4a1601db41c90",
+            "serve client and ordinary serve report cursor usage before execution at "
+            "odin/webcli/webcli_darwin.odin:695–703 #5452026f4e2e2d51",
+        ])
+        for key in ("cursor-serve", "cursor-entry"):
+            witness = self.report["witnesses"][key]
+            self.assertEqual((witness["task_candidates"], witness["result"]), ([], "open"))
+        reverse = {row["command"]: row for row in self.report["reverse"]["commands"]}
+        for command in ("noko service key list", *(f"noko serve client {verb}" for verb in
+                         ("enroll", "save", "list", "show", "use", "remove", "status"))):
+            identifier = command.replace(" ", ".")
+            self.assertEqual(reverse[command], {
+                "command": command, "registry": [identifier], "dispatch": [], "original": [], "status": "open",
+            })
 
     def test_direct_cursor_evidence_does_not_use_catalog_or_serve(self):
         source = self.edit(audit.MAIN, "os.exit(lifecycle_main(args[2:]))", "// os.exit(lifecycle_main(args[2:]))")
