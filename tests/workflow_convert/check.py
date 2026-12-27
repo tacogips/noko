@@ -357,8 +357,24 @@ def check_controls():
     broken = RUN / "controls" / "broken"
     stage(broken)
     shutil.rmtree(broken / "odin" / "datastep")
-    require(missing_imports(broken) == [f"odin/flowplan/{name}.odin: ../datastep" for name in ("data", "git", "plugin")],
-            f"a copy without datastep was accepted: {missing_imports(broken)}")
+    expected = [f"odin/flowplan/{name}.odin: ../datastep" for name in ("data", "dynamic", "git", "plugin")]
+    mismatch = "missing import inventory mismatch"
+
+    def require_inventory(observed):
+        require(observed == expected, f"{mismatch}: expected {expected}, got {observed}")
+
+    observed = missing_imports(broken)
+    require_inventory(observed)
+    for label, witness in (
+            ("omitted dynamic import", observed[:1] + observed[2:]),
+            ("wrong dynamic target", observed[:1] + ["odin/flowplan/dynamic.odin: ../statestep"] + observed[2:]),
+            ("duplicate dynamic import", observed + [observed[1]])):
+        try:
+            require_inventory(witness)
+        except SystemExit as error:
+            require(str(error).startswith(f"FAIL {mismatch}:"), f"{label} was refused for another reason: {error}")
+        else:
+            require(False, f"the inventory accepted a witness with {label}")
 
     good = Recorder()
     mutants(good, RUN / "controls" / "good")
