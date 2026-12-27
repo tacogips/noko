@@ -233,6 +233,38 @@ streams, state, checked HEAD, final exits and complete log paths here for
 focused probes. Preserve any blocker or unobserved field explicitly.
 No synthetic success, duplicate provider scenario or second precommit suite.
 
+### Focused implementation run
+
+At HEAD `d2c184af0d0cb1b897a2cedf90b1b4173b2dea7f` with the harness edit
+in the worktree and ODIN_CHECK_RELEASE unset, the focused command was
+`mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/compare-cli-implement.json verify:agent-hook-events`.
+The finished report records runner exit 0, with complete runner output in
+`.raven/compare-cli-implement.log`. The outer logging shell exited 1 when
+its post-run assignment used zsh's read-only `status` variable. The runner
+report records `finished: true` and both task exits. Shared builds including
+verify:packages exited 0 in `.raven/checks.lwe9mjo1/builds.log`.
+verify:agent-hook-events exited 0 in
+`.raven/checks.lwe9mjo1/verify-agent-hook-events.log`, which records the
+existing Lean, Quint, replay and mutation controls and the real CLI check.
+The CLI check exited 0 with complete output in
+`.raven/agenthook-check.30hxjd7l/cli.log`.
+
+D57 was observed in the offline checked executable. Required capture
+exited 0 with the exact masked PreToolUse JSON on stdout and empty stderr.
+The first reopen gave one normalized redacted LF-terminated line.
+Required capture with the empty session ID exited 1 with empty stdout and
+`hook error: InvalidPayload\n` on stderr. The duplicate flag with stdin
+held open exited 2 with empty stdout and
+`hook error: invalid hook arguments\n` on stderr. Disabled capture exited 0
+with skipped JSON and empty stderr. Each subsequent reopen yielded the same
+exact line. Every reopen checked directory mode 0700 and file mode 0600.
+The exact helper marker search exited 0 in `.raven/compare-cli-coverage.log`.
+The three pinned spans matched HEAD byte for byte (exit 0,
+`.raven/compare-cli-witnesses.log`). D48, D58 and D59 remain source and
+harness comparisons pending sealed runtime verification.
+
+### Sealed verification
+
 On the sealed commit the verify stage runs the following batch once.
 Keep its external report tied to that SHA without amending the checked
 commit. Require finished status and every task exit 0. Preserve existing
