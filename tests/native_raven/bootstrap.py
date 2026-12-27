@@ -1,5 +1,6 @@
 """Offline integration controls for Noko's pinned Raven bootstrap."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -16,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
 ALIASES = ("raven-ir", "raven-lean", "raven-quint")
+IR_PACKAGE = "examples/gate_controller"
+IR_SUMMARY = ("ok examples/gate_controller: package gate_controller, "
+              "2 enums, 1 structs, 3 consts, 11 procs, 3 obligations\n")
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_modes
 
 
 def digest(path):
@@ -30,6 +37,13 @@ def manifest(root):
                  else digest(path) if stat.S_ISREG(info.st_mode) else None)
         result[str(path.relative_to(root))] = (info.st_mode, info.st_dev, info.st_ino, value)
     return result
+
+
+def entry_snapshot(path):
+    info = path.lstat()
+    content = os.readlink(path) if stat.S_ISLNK(info.st_mode) else digest(path)
+    return (info.st_mode, info.st_dev, info.st_ino, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, content)
 
 
 class NativeBootstrap(unittest.TestCase):
@@ -121,7 +135,7 @@ run = "echo should-not-run"
             self.command(self.bin / alias, "help")
         print(f"{self.project}: pin={PIN} binary={receipt['executable']} receipt={digest(self.receipt)}", flush=True)
 
-    def record_compiles(self):
+    def record_compiles(self, *, worker_fixture=False):
         tools = self.base / "tools"
         tools.mkdir()
         real = shutil.which("odin")
@@ -131,16 +145,264 @@ run = "echo should-not-run"
         shim.write_text(f"#!{sys.executable}\n" + f"""
 import os, sys
 from pathlib import Path
-if sys.argv[1] == 'build':
+args = sys.argv[1:]
+if {worker_fixture!r} and args[0] in ('build', 'check'):
+    import json
+    sys.path.insert(0, {str(ROOT / "scripts")!r})
+    import check_modes
+    if args[:2] == ['build', 'ir/cmd']:
+        modes = [i for i, arg in enumerate(args) if arg.startswith('-o:')]
+        assert len(modes) == 1, args
+        args[modes[0]] = check_modes.tool()
+    with Path({str(record)!r}).open('a') as out:
+        print(json.dumps(args), file=out)
+elif args[0] == 'build':
     with Path({str(record)!r}).open('a') as out:
         print('build', file=out)
-    if os.environ.get('FAIL_THE_BUILD'):
-        sys.exit(73)
-os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
+if args[0] == 'build' and os.environ.get('FAIL_THE_BUILD'):
+    sys.exit(73)
+os.execv({str(real)!r}, [{str(real)!r}, *args])
 """)
         shim.chmod(0o700)
         self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
         return record
+
+    def worker_fixture(self):
+        self.fixture()
+        shutil.copytree(ROOT / IR_PACKAGE, self.project / IR_PACKAGE)
+        self.env.pop("RAVEN_IR_NO_ODIN_CHECK", None)
+        self.env.pop("NOKO_RAVEN_DIR", None)
+        record = self.record_compiles(worker_fixture=True)
+        self.setup("prepare")
+        self.verifier = (self.project / ".raven").resolve(strict=True)
+        self.worker = self.verifier / "raven-ir"
+        self.stamp = self.verifier / "raven-ir.stamp"
+        return record
+
+    def assert_builds(self, record, *targets):
+        commands = [json.loads(line) for line in record.read_text().splitlines()]
+        builds = [command for command in commands if command[0] == "build"]
+        self.assertEqual([args[1] for args in builds], list(targets))
+        for args in builds:
+            self.assertEqual([arg for arg in args if arg.startswith("-o:")], [check_modes.tool()])
+
+    def assert_verifier(self):
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual(digest(self.verifier / "raven"), receipt["executable"])
+        self.assertTrue((self.verifier / "raven").stat().st_mode & stat.S_IXUSR)
+        for alias in ALIASES[1:]:
+            self.assertEqual(os.readlink(self.verifier / alias), "raven")
+            self.command(self.verifier / alias, "help")
+
+    def worker_pair(self):
+        for path in (self.worker, self.stamp):
+            info = path.lstat()
+            self.assertTrue(stat.S_ISREG(info.st_mode))
+            self.assertEqual(info.st_nlink, 1)
+        self.assertTrue(self.worker.stat().st_mode & stat.S_IXUSR)
+        return entry_snapshot(self.worker), entry_snapshot(self.stamp)
+
+    def check_ir_round_trip(self):
+        alias = self.command(self.bin / "raven-ir", "check", IR_PACKAGE)
+        home = self.command(self.verifier / "raven", "ir", "check", IR_PACKAGE)
+        self.assertEqual(alias.stdout, IR_SUMMARY)
+        self.assertEqual(home.stdout, alias.stdout)
+
+    def test_worker_slot_clean_bootstrap_and_reuse(self):
+        record = self.worker_fixture()
+        cli = str(self.project / "vendor/raven/cli")
+        self.setup("verifier")
+        self.assert_pinned()
+        self.assert_verifier()
+        initial_bin = manifest(self.bin)
+        initial_home = manifest(self.verifier)
+        self.assertEqual(set(initial_home) & {"raven-ir", "raven-ir.stamp"}, set())
+        self.setup("verifier")
+        self.assertEqual(manifest(self.bin), initial_bin)
+        self.assertEqual(manifest(self.verifier), initial_home)
+        self.assert_builds(record, cli)
+
+        self.command(self.bin / "raven-ir", "build-worker")
+        pair = self.worker_pair()
+        self.command(self.bin / "raven-ir", "build-worker")
+        self.assertEqual(self.worker_pair(), pair)
+        complete = manifest(self.verifier)
+        for _ in range(2):
+            self.setup("verifier")
+            self.assertEqual(self.worker_pair(), pair)
+            self.assertEqual(manifest(self.verifier), complete)
+            self.assertEqual(manifest(self.bin), initial_bin)
+        self.assert_builds(record, cli, "ir/cmd")
+
+    def install_sentinel(self, path):
+        path.write_text("#!/bin/sh\ntouch executed-foreign\nexit 91\n")
+        path.chmod(0o700)
+
+    def test_worker_slot_migrates_legacy_link_and_survives_refresh(self):
+        record = self.worker_fixture()
+        cli = str(self.project / "vendor/raven/cli")
+        self.setup("verifier")
+        self.worker.symlink_to("raven")
+        legacy = entry_snapshot(self.worker)
+        self.setup("verifier")
+        self.assertEqual(entry_snapshot(self.worker), legacy)
+        self.install_sentinel(self.verifier / "raven")
+        self.setup("verifier")
+        self.assertEqual(entry_snapshot(self.worker), legacy)
+        self.assert_builds(record, cli)
+        self.assertFalse(os.path.lexists(self.stamp))
+
+        # These are the two core extractions in the aggregate test body.
+        source_digest = digest(self.project / IR_PACKAGE / "gate_controller.odin")
+        verifier = entry_snapshot(self.verifier / "raven")
+        for language, filename, prefix in (("quint", "gate.qnt", "//"), ("lean", "Gate.lean", "--")):
+            output = f".raven/{filename}"
+            self.command(self.bin / "raven-ir", f"extract-{language}", IR_PACKAGE, "-o", output)
+            generated = (self.project / output).read_text()
+            self.assertTrue(generated.startswith(f"{prefix} raven-ir extract-{language} (raven-ir/1 {language})\n"))
+            self.assertIn(f"{prefix} source-file: gate_controller.odin sha256={source_digest}\n", generated)
+        pair = self.worker_pair()
+        self.assertNotEqual(pair[0][2], legacy[2])
+        self.assertEqual(entry_snapshot(self.verifier / "raven"), verifier)
+        self.assertNotEqual(pair[0][2], verifier[2])
+        installed = manifest(self.verifier)
+        for _ in range(2):
+            self.setup("verifier")
+            self.assertEqual(manifest(self.verifier), installed)
+            self.assertEqual(self.worker_pair(), pair)
+        self.check_ir_round_trip()
+        self.assert_builds(record, cli, "ir/cmd")
+
+        # Force both destinations to refresh even when Odin emits identical bytes.
+        original_receipt = entry_snapshot(self.receipt)
+        self.install_sentinel(self.bin / "raven")
+        os.utime(self.bin / "raven", (2100000000, 2100000000))
+        self.install_sentinel(self.verifier / "raven")
+        stale_verifier = entry_snapshot(self.verifier / "raven")
+        self.setup("verifier")
+        self.assertNotEqual(entry_snapshot(self.receipt)[2], original_receipt[2])
+        self.assertNotEqual(entry_snapshot(self.verifier / "raven")[2], stale_verifier[2])
+        self.assert_verifier()
+        self.assert_pinned()
+        refreshed = manifest(self.verifier)
+        pinned_bin = manifest(self.bin)
+        self.setup("verifier")
+        self.assertEqual(manifest(self.verifier), refreshed)
+        self.assertEqual(manifest(self.bin), pinned_bin)
+        self.assertEqual(self.worker_pair(), pair)
+        self.assert_builds(record, cli, "ir/cmd", cli)
+
+        self.setup("verifier", env=dict(self.env, NOKO_RAVEN_DIR=str(self.project / "vendor/raven")))
+        self.assertEqual(manifest(self.bin), pinned_bin)
+        self.assertEqual(self.worker_pair(), pair)
+        self.setup("verifier")
+        self.assert_verifier()
+        self.check_ir_round_trip()
+        self.assertEqual(manifest(self.bin), pinned_bin)
+        self.assertEqual(self.worker_pair(), pair)
+        self.assertFalse((self.project / "executed-foreign").exists())
+        self.assert_builds(record, cli, "ir/cmd", cli, cli)
+        checks = [json.loads(line) for line in record.read_text().splitlines() if line.startswith('["check"')]
+        self.assertEqual([args[1] for args in checks], [IR_PACKAGE] * 6)
+
+    @contextmanager
+    def substitute(self, path, replacement):
+        saved = self.base / "saved output"
+        path.rename(saved)
+        try:
+            replacement(path)
+            yield
+        finally:
+            if os.path.lexists(path):
+                if stat.S_ISDIR(path.lstat().st_mode):
+                    path.rmdir()
+                else:
+                    path.unlink()
+            saved.rename(path)
+
+    def test_worker_slot_refuses_unsafe_outputs_before_reuse_or_publication(self):
+        record = self.worker_fixture()
+        cli = str(self.project / "vendor/raven/cli")
+        self.command(self.bin / "raven-ir", "build-worker")
+        pair = self.worker_pair()
+        self.assertFalse(os.path.lexists(self.verifier / "raven"))
+        self.setup("verifier")
+        self.assert_verifier()
+        self.assertEqual(self.worker_pair(), pair)
+        self.check_ir_round_trip()
+
+        external = self.base / "external"
+        external.mkdir()
+        sentinel = external / "raven"
+        self.install_sentinel(sentinel)
+        stamp = self.stamp.read_bytes()
+        src, compiler, binary = stamp.splitlines(keepends=True)
+        foreign_entry = "foreign Raven output entry:"
+        unsafe_worker = "unsafe Raven IR worker entry:"
+        malformed = "malformed Raven IR worker stamp"
+        mismatch = "Raven IR worker stamp does not match the executable"
+        for force in (False, True):
+            env = dict(self.env, NOKO_RAVEN_DIR=str(self.project / "vendor/raven")) if force else self.env
+
+            def refuse(path, label, replacement, reason):
+                with self.subTest(force=force, slot=path.name, replacement=label):
+                    with self.substitute(path, replacement):
+                        trees = (self.bin, self.verifier, external)
+                        before = [manifest(tree) for tree in trees]
+                        placement = {name: os.readlink(self.project / name)
+                                     for name in (".raven", "_apalache-out")}
+                        compiles = record.read_bytes()
+                        self.assertIn(reason, self.setup("verifier", env=env, code=1).stderr)
+                        self.assertEqual([manifest(tree) for tree in trees], before)
+                        for name, target in placement.items():
+                            self.assertEqual(os.readlink(self.project / name), target)
+                        self.assertEqual(record.read_bytes(), compiles)
+                        self.assertFalse((self.project / "executed-foreign").exists())
+
+            for path in (self.worker, self.stamp):
+                for target in ("wrong", "missing/path", "./raven", "raven",
+                               self.verifier / "raven", sentinel):
+                    refuse(path, str(target), lambda slot: slot.symlink_to(target),
+                           f"{unsafe_worker} {path.name}")
+                refuse(path, "hard link", lambda slot: os.link(sentinel, slot), f"{unsafe_worker} {path.name}")
+                refuse(path, "directory", Path.mkdir, f"{unsafe_worker} {path.name}")
+                refuse(path, "FIFO", os.mkfifo, f"{unsafe_worker} {path.name}")
+                refuse(path, "missing", lambda slot: None, "incomplete Raven IR worker pair")
+
+            refuse(self.worker, "non-executable", lambda slot: slot.write_bytes(b"foreign"),
+                   f"{unsafe_worker} {self.worker.name}")
+            refuse(self.worker, "empty executable", lambda slot: slot.touch(mode=0o700),
+                   f"{unsafe_worker} {self.worker.name}")
+            refuse(self.worker, "foreign executable", self.install_sentinel, mismatch)
+            for label, content, reason in (
+                ("foreign executable stamp", sentinel.read_bytes(), malformed),
+                ("missing newline", stamp[:-1], malformed),
+                ("reordered fields", compiler + src + binary, malformed),
+                ("uppercase fingerprint", b"src=" + b"A" * 16 + b"\n" + compiler + binary, malformed),
+                ("oversized stamp", stamp + b"x" * 128, malformed),
+                ("wrong size", src + compiler + b"bin=1:" + binary.split(b":")[1], mismatch),
+                ("wrong hash", src + compiler + binary.split(b":")[0] + b":" + b"0" * 16 + b"\n", mismatch),
+            ):
+                refuse(self.stamp, label, lambda slot: slot.write_bytes(content), reason)
+
+            for name in ALIASES[1:]:
+                refuse(self.verifier / name, "equivalent link", lambda slot: slot.symlink_to("./raven"),
+                       f"{foreign_entry} {name}")
+            refuse(self.verifier / "raven", "linked verifier", lambda slot: slot.symlink_to(sentinel),
+                   f"{foreign_entry} raven")
+            bin_ir = self.bin / "raven-ir"
+            refuse(bin_ir, "wrong link", lambda slot: slot.symlink_to(sentinel), f"{foreign_entry} raven-ir")
+            refuse(bin_ir, "worker binary", lambda slot: shutil.copy2(self.worker, slot),
+                   f"{foreign_entry} raven-ir")
+            for name in (".raven", "_apalache-out"):
+                refuse(self.project / name, "wrong target", lambda slot: slot.symlink_to(external),
+                       f"{name} conflicts with expected output")
+
+        # Moving entries aside changes ctime, so capture the restored pair before reuse.
+        restored = self.worker_pair()
+        self.setup("verifier")
+        self.assertEqual(self.worker_pair(), restored)
+        self.assert_builds(record, cli, "ir/cmd")
 
     def test_generated_checkout_concurrent_reuse_stale_and_development(self):
         self.fixture()
