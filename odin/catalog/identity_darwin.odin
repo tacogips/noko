@@ -98,13 +98,29 @@ open_candidate :: proc(parent: i32, name: cstring, create: bool) -> (Candidate, 
 acquire_writer :: proc(parent: i32, name: cstring) -> (i32, Error) {
  if parent < 0 || !valid_leaf(name) { return -1, .Invalid_Input }
  fd := i32(posix.openat(posix.FD(parent), name, {.RDWR, .NOFOLLOW, .CLOEXEC, .CREAT}, transmute(posix.mode_t)u16(0o600)))
- if fd < 0 { return -1, .Invalid_Input }
+ initial_errno: posix.Errno
+ if fd < 0 { initial_errno = posix.errno() }
+ return finish_writer_acquisition(parent, name, fd, initial_errno)
+}
+
+@(private)
+finish_writer_acquisition :: proc(parent: i32, name: cstring, initial_fd: i32, initial_errno: posix.Errno) -> (i32, Error) {
+ fd := initial_fd
+ if fd < 0 {
+  if initial_errno != .ENOENT { return -1, .Invalid_Input }
+  // On Darwin a concurrent create-open can report ENOENT even when the
+  // lock entry is visible to the next lookup. Join that entry if it exists.
+  fd = i32(posix.openat(posix.FD(parent), name, {.RDWR, .NOFOLLOW, .CLOEXEC}, {}))
+  if fd < 0 { return -1, .Invalid_Input }
+ }
  _, ok := validate_identity(parent, fd, name, false)
- if !ok { _ = posix.close(posix.FD(fd)); return -1, .Invalid_Input }
- e := lock_exclusive(fd)
- if e != .None { _ = posix.close(posix.FD(fd)); return -1, e }
- if durable_sync(fd) != .None || durable_sync(parent) != .None {
-  _ = posix.close(posix.FD(fd)); return -1, .Write_Failed
+ err := lock_exclusive(fd) if ok else Error.Invalid_Input
+ if err == .None && (durable_sync(fd) != .None || durable_sync(parent) != .None) {
+  err = .Write_Failed
+ }
+ if err != .None {
+  if posix.close(posix.FD(fd)) != .OK { return -1, .Write_Failed }
+  return -1, err
  }
  return fd, .None
 }
