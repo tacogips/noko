@@ -175,6 +175,47 @@ def paging_cases():
     fails(["get", *base(s), "--version", 9], 1, NOT_FOUND)
     fails(["diff", *base(s), "--from", 1, "--to", 9], 1, NOT_FOUND)
 
+    for missing in (2, 1):
+        s = store(f"paging-missing-{missing}")
+        ok(put(s, "put", 0, "a1"), b"a1", row(1, 0, b"a1"))
+        ok(put(s, "update", 1, "a2"), b"a2", row(2, 1, b"a2"))
+        ok(put(s, "update", 2, "a3"), b"a3", row(3, 2, b"a3"))
+        ok(put(s, "put", 0, "b1", scope="b"), b"b1", row(1, 0, b"b1"))
+        ok(put(s, "delete", 1, "b2", scope="b"), want=row(2, 1, None))
+        ok(put(s, "put", 2, "b3", scope="b"), b"b3", row(3, 2, b"b3"))
+        history = ["history", *base(s)]
+        ok(history, want=row(3, 2, b"a3") + row(2, 1, b"a2") + row(1, 0, b"a1"))
+
+        original = db_rows(s)
+        con = sqlite3.connect(s + "/memory.sqlite")
+        try:
+            check(con.execute("PRAGMA user_version").fetchone() == (1,), "history fixture schema")
+            deleted = con.execute("DELETE FROM revisions WHERE scope='a' AND key='k' AND version=?", (missing,))
+            check(deleted.rowcount == 1, f"delete exactly one revision {missing}")
+            con.commit()
+            blobs = con.execute("SELECT bytes FROM blobs ORDER BY bytes").fetchall()
+            check(blobs == [(b"a1",), (b"a2",), (b"a3",), (b"b1",), (b"b3",)], "history fixture blobs")
+        finally:
+            con.close()
+        check(db_rows(s) == [r for r in original if r[:3] != ("a", "k", missing)], "history fixture revisions")
+
+        if missing == 2:
+            # A full page must detect both an omitted parent and an omitted first row.
+            fails(history, 1, CORRUPT)
+            fails([*history, "--limit", 2], 1, CORRUPT)
+            fails([*history, "--before", 3], 1, CORRUPT)
+            fails([*history, "--before", 3, "--limit", 1], 1, CORRUPT)
+        else:
+            # The query can end early after a valid prefix or before any row.
+            fails([*history, "--before", 3, "--limit", 2], 1, CORRUPT)
+            fails([*history, "--before", 2], 1, CORRUPT)
+
+        ok([*history, "--limit", 1], want=row(3, 2, b"a3"))
+        ok([*history, "--before", 1], want=b"")
+        intact = ["history", *base(s, "b")]
+        ok([*intact, "--before", 5], want=row(3, 2, b"b3") + row(2, 1, None) + row(1, 0, b"b1"))
+        ok([*intact, "--before", 2, "--limit", 2], want=row(1, 0, b"b1"))
+
 
 def usage_cases():
     s = str(SCRATCH / "never-created")

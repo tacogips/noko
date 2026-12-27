@@ -288,6 +288,7 @@ history :: proc(root, scope, key: string, before: u64, limit: int, allocator := 
 		return nil, .Not_Found
 	}
 	high := memory.MAX_VERSION if before == 0 else before - 1
+	expected := min(head.version, high)
 	stmt, perr := prepare(c.db, "SELECT version, parent, state, digest FROM revisions WHERE scope=?1 AND key=?2 AND version<=?3 ORDER BY version DESC LIMIT ?4")
 	if perr != .None {
 		return nil, perr
@@ -310,13 +311,16 @@ history :: proc(root, scope, key: string, before: u64, limit: int, allocator := 
 	for {
 		rc := sqlite3_step(stmt)
 		if rc == SQLITE_DONE {
+			if n < limit && expected != 0 {
+				return nil, .Corrupt
+			}
 			break
 		}
 		if rc != SQLITE_ROW {
 			return nil, rc_error(rc)
 		}
 		rev, ok := read_revision(stmt, 0)
-		if !ok || n >= limit || (n > 0 && rev.version >= page[n - 1].version) || rev.version > high {
+		if !ok || n >= limit || (n > 0 && rev.version >= page[n - 1].version) || rev.version > high || rev.version != expected {
 			return nil, .Corrupt
 		}
 		// A live row needs its blob before any row is returned.
@@ -327,6 +331,7 @@ history :: proc(root, scope, key: string, before: u64, limit: int, allocator := 
 		}
 		page[n] = rev
 		n += 1
+		expected = rev.parent
 	}
 	out, aerr := make([]memory.Revision, n, allocator)
 	if aerr != nil {
