@@ -299,15 +299,35 @@ class UnitEvidence(unittest.TestCase):
         terminal = runpy.run_path(str(HERE / "terminal_control/check.py"))
         for gate, inventory in (
                 ("documents", {"workflow-convert-none": 12, "workflow-copy-none": 1}),
-                ("terminal", {"consumer-debug": 8, "adapter-debug": 17})):
+                ("terminal", {"consumer-debug": 8, "adapter-debug": 18})):
             for changed, count in inventory.items():
-                for text, status, reason in unit_evidence(count):
+                cases = unit_evidence(count)
+                exact = {}
+                if gate == "terminal":
+                    clean = passing(count)
+                    quoted = '"' + clean.rstrip() + '"'
+                    fragment = clean.split(" in ", 1)[0]
+                    exact = {
+                        quoted + "\n": f"not a successful runner report: {quoted!r}",
+                        fragment: f"not a successful runner report: {fragment!r}",
+                        clean + "1 test failed.\n": "the report contradicts itself",
+                        clean + clean: "expected one runner report, found 2",
+                    }
+                    if changed == "adapter-debug":
+                        stale = passing(17)
+                        old_quote = '"' + stale.rstrip() + '"'
+                        exact[stale] = "finished 17 tests, expected 18"
+                        exact[old_quote + "\n"] = f"not a successful runner report: {old_quote!r}"
+                        cases += ((stale, 0, exact[stale]), (old_quote + "\n", 0, exact[old_quote + "\n"]))
+                for text, status, reason in cases:
                     with self.subTest(gate=gate, selection=changed, status=status, output=text), \
                             tempfile.TemporaryDirectory(dir=HERE.parent / ".raven") as scratch:
                         work = Path(scratch)
+                        launched = []
 
                         def child(argv, stdout, **kwargs):
                             label = Path(stdout.name).stem
+                            launched.append(label)
                             if label == changed:
                                 stdout.write(text.encode() if gate == "documents" else text)
                                 if status == 124:
@@ -332,10 +352,27 @@ class UnitEvidence(unittest.TestCase):
                             else:
                                 with self.assertRaises(SystemExit) as failure:
                                     run()
-                                if status == 0:
+                                log = work / f"{changed}.log"
+                                if gate == "terminal" and status != 0:
+                                    self.assertEqual(str(failure.exception),
+                                                     f"terminal control: {changed} exit {status}, log {log}\n{text}")
+                                elif status == 0 and text in exact:
+                                    self.assertEqual(str(failure.exception),
+                                                     f"terminal control: {changed}: {exact[text]}, log {log}")
+                                elif status == 0:
                                     for part in (changed, reason, str(work)):
                                         self.assertIn(part, str(failure.exception))
-                        self.assertEqual((work / f"{changed}.log").read_bytes(), text.encode())
+                        if gate == "terminal":
+                            labels = list(inventory)
+                            if reason is not None:
+                                labels = labels[:labels.index(changed) + 1]
+                            self.assertEqual(launched, labels)
+                            self.assertCountEqual(work.glob("*.log"), [work / f"{label}.log" for label in labels])
+                        else:
+                            labels = [changed]
+                        for label in labels:
+                            expected = text if label == changed else passing(inventory[label])
+                            self.assertEqual((work / f"{label}.log").read_bytes(), expected.encode())
 
     def test_reconciliation_launches_the_exact_units(self):
         reconcile = runpy.run_path(str(HERE / "task_reconcile/check.py"))
