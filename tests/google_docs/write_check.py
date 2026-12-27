@@ -19,8 +19,8 @@ import subprocess
 import sys
 
 import check
-from check import (APIS, BEARER0, BEARER1, DOCS, DRIVE, LOGIN, PROCESS_LIMIT, ROOT, SHEETS, UPLOAD, bearers, credit,
-                   error_of, reply, require, same)
+from check import (APIS, BEARER0, BEARER1, BEARER2, DOCS, DRIVE, LOGIN, PROCESS_LIMIT, ROOT, SHEETS, UPLOAD, bearers, credit,
+                   error_of, header, reply, require, same)
 from evidence import equal  # noqa: E402  (vectors hold no secret)
 
 P = "https://www.googleapis.com/auth/"
@@ -126,10 +126,6 @@ def file_args(c, args):
 
 def command(c, words, options):
     return file_args(c, words.split() + options)
-
-
-def header(request, name):
-    return [v for k, v in request["headers"] if k.lower() == name]
 
 
 def changes(c):
@@ -378,6 +374,82 @@ def part_ranges(c, sent):
     return [header(r, "content-range") for _, r in sent[1:]]
 
 
+def drive_upload(c, continuation, *, fresh=False, no_expiry=False, swap=False, refuse=False, rejected=0,
+                 partial=False, final=None, failure=None):
+    clock = check.drive_clock(c, WRITER_SCOPES, no_expiry=no_expiry, refuse=refuse)
+    data = b"abc"
+    result = b'{"id":"new"}'
+    answers = iter([reply(401)] * rejected)
+
+    def script(request):
+        if request["method"] == "POST":
+            if not fresh and not partial:
+                clock.touch()
+            if swap:
+                check.another_sign_in(c, WRITER_SCOPES)
+            return opened()
+        if partial and not clock.exists():
+            clock.touch()
+            return resume(0)
+        return next(answers, final if final is not None else reply(body=result))
+
+    c.api = script
+    args = upload_args(c, data)
+    ran = c.observe(*args, clock_file=str(clock))
+    metadata = b'{"mimeType":"application/pdf","name":"r.pdf","parents":["root"]}'
+    trace = [("POST", UPLOAD_TARGET, BEARER0, metadata)]
+    ranges = []
+    if partial:
+        trace.append(("PUT", SESSION_PATH, BEARER0, data))
+        ranges.append("bytes 0-2/3")
+    for bearer in continuation:
+        if bearer is None:
+            trace.append(None)
+        else:
+            trace.append(("PUT", SESSION_PATH, bearer, b"bc" if partial else data))
+            ranges.append("bytes 1-2/3" if partial else "bytes 0-2/3")
+    start, *parts_sent = check.drive_trace(c, trace)
+    same(header(start, "x-upload-content-length"), ["3"], "upload length")
+    same(header(start, "x-upload-content-type"), ["application/octet-stream"], "upload content type")
+    same(header(start, "content-type"), ["application/json; charset=UTF-8"], "upload metadata type")
+    for part, byte_range in zip(parts_sent, ranges):
+        same(header(part, "content-range"), [byte_range], "upload part range")
+        same(header(part, "content-type"), [], "upload part has no content type")
+    check.drive_result(c, args, ran, result + b"\n", failure)
+
+
+def upload_fresh(c):
+    drive_upload(c, [BEARER0], fresh=True)
+
+
+def upload_no_expiry(c):
+    drive_upload(c, [BEARER0], no_expiry=True)
+
+
+def upload_due(c):
+    drive_upload(c, [None, BEARER1])
+
+
+def upload_due_after_308(c):
+    drive_upload(c, [None, BEARER1], partial=True)
+
+
+def upload_due_replaced(c):
+    drive_upload(c, [], swap=True, failure=(4, "AUTH_REQUIRED", "replaced"))
+
+
+def upload_due_refused(c):
+    drive_upload(c, [None], refuse=True, failure=(4, "AUTH_REQUIRED", LOGIN))
+
+
+def upload_due_401(c):
+    drive_upload(c, [None, BEARER1, None, BEARER2], rejected=1)
+
+
+def upload_due_two_401s(c):
+    drive_upload(c, [None, BEARER1, None, BEARER2], rejected=2, failure=(4, "AUTH_REQUIRED", LOGIN))
+
+
 def upload(c):
     c.put(WRITER_SCOPES)
     data = os.urandom(9 * 1024 * 1024)
@@ -503,6 +575,10 @@ def upload_refused(c):
     error = error_of(err)
     same((out, error["code"]), (b"", "CANCELLED"), "cancelled in part 1")
     require(NOT_CREATED in error["message"], "cancelled: message")
+    check.child_case(c, "upload_due_disconnect", drive_upload, [None, BEARER1], final=reply(close=True),
+                     failure=(5, "OUTCOME_UNKNOWN", UNKNOWN))
+    check.child_case(c, "upload_due_503", drive_upload, [None, BEARER1], final=reply(503),
+                     failure=(5, "OUTCOME_UNKNOWN", UNKNOWN))
 
 
 def upload_address_echo(c):
@@ -594,7 +670,8 @@ def shipped(c):
 
 
 CASES = [changes, guards, bodies, outcomes, renewed, switched_sign_in, upload, upload_resumed, upload_refused, upload_input, sign_in,
-         shipped, upload_address_echo]
+         shipped, upload_address_echo, upload_fresh, upload_no_expiry, upload_due, upload_due_after_308,
+         upload_due_replaced, upload_due_refused, upload_due_401, upload_due_two_401s]
 
 
 def proofs(vectors, directory):

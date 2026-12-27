@@ -224,6 +224,106 @@ def another_sign_in(c, scopes=ALL_SCOPES):
                      expires_at=int(time.time()) + 3600))
 
 
+def drive_clock(c, scopes, *, no_expiry=False, refuse=False):
+    c.put(scopes, expires_at=0 if no_expiry else 1_700_000_061)
+    if refuse:
+        c.servers[OAUTH].script = lambda request: reply(400, b'{"error":"invalid_grant"}')
+    return c.dir / "clock"
+
+
+def header(request, name):
+    return [value for key, value in request["headers"] if key.lower() == name]
+
+
+# None in an expected trace denotes a refresh. Other entries describe the
+# method, target, bearer and body of a Drive request.
+def drive_trace(c, expected):
+    sent = sorted(((host, request) for host, server in c.servers.items() for request in server.requests),
+                  key=lambda item: item[1]["time"])
+    same(len(sent), len(expected), "Drive and OAuth request count")
+    resources = []
+    for (host, request), want in zip(sent, expected):
+        route = (host, request["method"], request["path"])
+        authorization = header(request, "authorization")
+        if want is None:
+            same(route, (OAUTH, "POST", "/token"), "refresh route")
+            same(authorization, [], "no resource bearer on refresh")
+            same(form_pairs(request["body"], "refresh grant"), REFRESH_FORM, "refresh grant")
+        else:
+            method, path, bearer, body = want
+            same(route, (DRIVE, method, path), "Drive route")
+            same(authorization, [bearer], "Drive bearer")
+            same(request["body"], body, "Drive body")
+            resources.append(request)
+    return resources
+
+
+def drive_result(c, args, ran, output, failure):
+    if failure is None:
+        same(ran, (0, output, b""), "complete Drive output")
+    else:
+        c.refusal(args, ran, *failure)
+        same(len(ran[2].splitlines()), 1, "one line on failure")
+
+
+def child_case(parent, name, scenario, *args, **kwargs):
+    case = Case(parent.run, name)
+    try:
+        scenario(case, *args, **kwargs)
+        case.scan()
+    finally:
+        case.close()
+
+
+def drive_pages(c, continuation, *, fresh=False, no_expiry=False, swap=False, refuse=False, rejected=0, failure=None):
+    clock = drive_clock(c, ALL_SCOPES, no_expiry=no_expiry, refuse=refuse)
+    first, second = V + "/files", V + "/files?pageToken=a%2B%2F%3D%26b"
+    page_one = b'{"nextPageToken":"a+/=&b","n":1}'
+    page_two = b'{"n":2}'
+    answers = iter([reply(401)] * rejected)
+
+    def script(request):
+        if request["path"] == first:
+            if not fresh:
+                clock.touch()
+            if swap:
+                another_sign_in(c)
+            return reply(body=page_one)
+        return next(answers, reply(body=page_two))
+
+    c.api = script
+    args = ["files", "list", "--page-all"]
+    ran = c.observe(*args, clock_file=str(clock))
+    drive_trace(c, [("GET", first, BEARER0, b""),
+                    *(None if bearer is None else ("GET", second, bearer, b"") for bearer in continuation)])
+    output = b'{"nextPageToken":null,"pages":[' + page_one + b',' + page_two + b']}\n'
+    drive_result(c, args, ran, output, failure)
+
+
+def page_fresh(c):
+    drive_pages(c, [BEARER0], fresh=True)
+
+
+def page_no_expiry(c):
+    drive_pages(c, [BEARER0], no_expiry=True)
+
+
+def page_due(c):
+    drive_pages(c, [None, BEARER1])
+
+
+def page_due_replaced(c):
+    drive_pages(c, [], swap=True, failure=(4, "AUTH_REQUIRED", "replaced"))
+
+
+def page_due_refused(c):
+    drive_pages(c, [None], refuse=True, failure=(4, "AUTH_REQUIRED", LOGIN))
+
+
+def page_due_401(c):
+    drive_pages(c, [None, BEARER1, None, BEARER2], rejected=1)
+
+
 def switched_on_page_two(c):
     """A second page is refused while another sign-in takes the account. No page
     is asked for with it, and no part of the list is printed."""
@@ -598,6 +698,8 @@ def renewed(c):
     credit(delta == (2, 1), {"renewed/always-refused/requests": lambda: ran[0] == 4 and delta == (3, 2)},
            "two requests and one refresh")
     c.refusal(about, ran, 4, "AUTH_REQUIRED", LOGIN)
+    child_case(c, "page_due_two_401s", drive_pages, [None, BEARER1, None, BEARER2], rejected=2,
+               failure=(4, "AUTH_REQUIRED", LOGIN))
 
 
 def due(c):
@@ -759,7 +861,8 @@ def shipped(c):
 
 
 CASES = [routes, document, pages, big_pages, body, save, replace, unreserved, unsaved, show, sizes, renewed, switched_on_page_two, due, statuses,
-         echo, sign_in, cancel, shipped]
+         echo, sign_in, cancel, shipped, page_fresh, page_no_expiry, page_due, page_due_replaced, page_due_refused,
+         page_due_401]
 
 
 def run_cases(driver, noko, directory, names=None, cases=CASES):
