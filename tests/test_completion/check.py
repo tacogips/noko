@@ -39,23 +39,37 @@ REFUSED = {
     "plural count, singular verdict": CLEAN.replace("All tests were", "The test was"),
     "singular noun, plural verdict": CLEAN.replace("30 tests", "30 test"),
     "singular noun and verdict": CLEAN.replace("30 tests", "30 test").replace("All tests were", "The test was"),
+    "padded total": CLEAN.replace("30 tests", "030 tests"),
+    "Unicode total": CLEAN.replace("30 tests", "３０ tests"),
+    "malformed duration": CLEAN.replace("12.5ms", "12.5"),
 }
 # The same crossings for one test.
 REFUSED_ONE = (
     "Finished 1 test in 650µs. All tests were successful.\n",
     "Finished 1 tests in 650µs. The test was successful.\n",
     "Finished 1 tests in 650µs. All tests were successful.\n",
+    "Finished 01 tests in 650µs. All tests were successful.\n",
+    "Finished １ tests in 650µs. All tests were successful.\n",
+    "Finished ٠١ tests in 650µs. All tests were successful.\n",
+    ONE.replace("1 test", "01 test"),
+    ONE.replace("1 test", "１ test"),
 )
 
 
-def run(text, expected, status):
+def invoke(text, expected, status):
     return subprocess.run([sys.executable, "-IB", str(READER), str(expected), str(status)],
-                          input=text.encode(), capture_output=True).returncode
+                          input=text.encode(), capture_output=True)
+
+
+def run(text, expected, status):
+    return invoke(text, expected, status).returncode
 
 
 class Transcripts(unittest.TestCase):
     def test_accepted(self):
-        for text, expected in ((CLEAN, 30), (COLOR, 30), (ONE, 1)):
+        for text, expected in ((CLEAN, 30), (COLOR, 30), (ONE, 1),
+                               (ONE.replace("650µs", "1h2m3s9µs").rstrip("\n"), 1),
+                               (COLOR.replace("\n", "\r\n"), 30)):
             self.assertEqual(run(text, expected, 0), 0, text)
 
     def test_refused(self):
@@ -67,8 +81,58 @@ class Transcripts(unittest.TestCase):
             self.assertEqual(run(text, 1, 0), 1, text)
 
     def test_exit_status_is_independent(self):
-        for status in (1, 2, 134):
+        for status in (1, 2, 134, -9, 124):
             self.assertEqual(run(CLEAN, 30, status), 1, status)
+
+
+# These call sites still own their shell verdicts. Exercise the standalone CLI
+# for each independently, including packages that happen to have equal totals.
+SHELL_SELECTIONS = {
+    "connector-base": (("secret", 3), ("registry", 2), ("transport", 7), ("auth", 6), ("canceller", 1)),
+    "google-auth": (("google", 11), ("registry", 2), ("auth", 6)),
+    "gdocs-read": (("googledocs", 26), ("registry", 2)),
+    "gdocs-write": (("googledocs", 26), ("registry", 2)),
+    "web-fetch": (("web", 16),),
+    "package-github": (("pkgregistry", 4), ("pkgarchive", 9), ("pkgstore", 5),
+                       ("pkgstore/local", 5), ("connectors/github", 3), ("connectors/registry", 2)),
+    "s3-live": (("connectors/s3", 16),),
+    "apple-read": (("apple", 28), ("registry", 2)),
+    "apple-write": (("apple", 28), ("registry", 2)),
+    "notion-read": (("notion", 28), ("registry", 2), ("transport", 7)),
+    "notion-write": (("notion", 28), ("registry", 2), ("transport", 7),
+                     ("main.notion_wipes_its_token_storage_before_it_reports", 1)),
+    "calendar": (("calendar", 10), ("registry", 2)),
+    "gmail-read": (("gmail", 62), ("gmailcli", 7)),
+    "gmail-write": (("gmailwrite", 31), ("gmailcli", 7)),
+    "storage-soko": (("storagecli", 23),),
+    "prompt-receipt": (("runstore", 7), ("runhost CLI", 8), ("consumer", 14)),
+    "prompt-turns": (("runprogress repair", 8), ("adapter frame", 3),
+                     ("runhost input", 3), ("native runhost", 7)),
+}
+
+
+class ReservedShellSelections(unittest.TestCase):
+    def test_each_selection_through_the_standalone_cli(self):
+        for task_name, selections in SHELL_SELECTIONS.items():
+            for package, count in selections:
+                clean = ONE if count == 1 else report(count)
+                cases = (
+                    (clean, 0, None),
+                    ("note: " + clean, 0, b"not a successful runner report"),
+                    ('"' + clean.rstrip() + '"\n', 0, b"not a successful runner report"),
+                    (clean.split(" in ", 1)[0], 0, b"not a successful runner report"),
+                    (clean + "1 test failed.\n", 0, b"contradicts itself"),
+                    (clean + report(2 if count != 2 else 3), 0, b"found 2"),
+                    (clean + clean, 0, b"found 2"),
+                    (clean + "Finished 2 tests in 1ms. All tests failed.\n", 0, b"found 2"),
+                    (clean, 1, b"exit status 1"),
+                )
+                for text, status, reason in cases:
+                    with self.subTest(task=task_name, package=package, count=count, text=text, status=status):
+                        done = invoke(text, count, status)
+                        self.assertEqual(done.returncode, int(reason is not None), done.stderr)
+                        if reason is not None:
+                            self.assertIn(reason, done.stderr)
 
 
 def fake(path, body):

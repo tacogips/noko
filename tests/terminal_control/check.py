@@ -6,6 +6,7 @@ the production transition, targeted mutants and the real CLI on headless PTYs.
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR is private scratch.
 Complete logs and traces stay under .raven.
 """
+from functools import partial
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from test_completion import problem  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/terminal_control"
@@ -66,6 +68,30 @@ def constants():
     require(waits and proved and waits.groups() == proved.groups(), "the delays differ")
 
 
+def run_logged(evidence, name, argv, expect_fail=False, timeout=900, cwd=ROOT, env=None, *, unit_count=None):
+    log = evidence / (name + ".log")
+    with log.open("x") as output:
+        code = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                              timeout=timeout, cwd=cwd, env=env).returncode
+    text = log.read_bytes().decode("utf-8", "replace")
+    print(name, "exit", code, "(expected failure)" if expect_fail else "", log.relative_to(ROOT), flush=True)
+    require((code != 0) == expect_fail, f"{name} exit {code}, log {log}\n{text[-4000:]}")
+    if unit_count is not None:
+        found = problem(text, unit_count, code)
+        require(found is None, f"{name}: {found}, log {log}")
+    return text
+
+
+def run_units(run, work):
+    for mode in check_modes.select(("-debug", "-o:speed")):
+        label = mode.replace(":", "-")
+        for name, package, count in (("consumer", HERE / "consumer", CONSUMER_TESTS),
+                                     ("adapter", ROOT / "odin/tui", ADAPTER_TESTS)):
+            run(name + label, [
+                "odin", "test", package, "-vet", mode, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                "-define:ODIN_TEST_THREADS=1", f"-out:{work}/{name}{label}"], unit_count=count)
+
+
 def main():
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
@@ -78,15 +104,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="terminal-control-bin.", dir=scratch))
     print("evidence", evidence.relative_to(ROOT), flush=True)
 
-    def run(name, argv, expect_fail=False, timeout=900, cwd=ROOT, env=None):
-        log = evidence / (name + ".log")
-        with log.open("x") as output:
-            code = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
-                                  timeout=timeout, cwd=cwd, env=env).returncode
-        text = log.read_text(errors="replace")
-        print(name, "exit", code, "(expected failure)" if expect_fail else "", log.relative_to(ROOT), flush=True)
-        require((code != 0) == expect_fail, f"{name} exit {code}\n{text[-4000:]}")
-        return text
+    run = partial(run_logged, evidence)
 
     def deps(name, entry, require_dirs=(), forbid=()):
         argv = [sys.executable, "-B", DEPS, entry]
@@ -123,14 +141,7 @@ def main():
     text = run("lean-false", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
     require("decide" in text, f"the false bound failed for another reason\n{text}")
 
-    for mode in check_modes.select(("-debug", "-o:speed")):
-        label = mode.replace(":", "-")
-        for name, package, count in (("consumer", HERE / "consumer", CONSUMER_TESTS),
-                                     ("adapter", ROOT / "odin/tui", ADAPTER_TESTS)):
-            text = run(name + label, [
-                "odin", "test", package, "-vet", mode, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                "-define:ODIN_TEST_THREADS=1", f"-out:{work}/{name}{label}"])
-            require(re.search(rf"Finished {count} tests", text), f"{name} test count changed")
+    run_units(run, work)
 
     run("quint-check", [ROOT / ".raven/raven", "quint", "check", MODEL])
     keep = evidence / "traces"
@@ -188,4 +199,5 @@ def main():
           f"{PTY_CASES} PTY cases per mode")
 
 
-main()
+if __name__ == "__main__":
+    main()

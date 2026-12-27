@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin" / "storage"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+from test_completion import problem  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
 from holes import find_hole  # noqa: E402
@@ -153,13 +154,10 @@ STORAGE_TESTS = 23
 TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
-def unit_problems(text, count):
+def unit_problems(text, count, status=0):
     """Requires one complete summary of `count` tests, every one of them successful."""
-    summaries = re.findall(r"Finished \d+ tests? in [^\n]*", TERMINAL_CODES.sub("", text))
-    if len(summaries) != 1:
-        return [f"{len(summaries)} test summaries"]
-    wanted = rf"Finished {count} tests? in \S+ All tests were successful\.\s*"
-    return [] if re.fullmatch(wanted, summaries[0]) else [f"not {count} successful tests: {summaries[0]}"]
+    found = problem(TERMINAL_CODES.sub("", text), count, status)
+    return [found] if found else []
 
 
 def task_problems(script):
@@ -172,6 +170,8 @@ def unit_controls(script):
     """Both readers against saved text, without a compiler."""
     good = "[INFO ] starting\nFinished 23 tests in 1.2ms. All tests were successful.\n"
     require(unit_problems(good, 23) == [], "unit control: a complete summary was refused")
+    require(unit_problems(good.replace("successful.", "\x1b[32msuccessful.\x1b[0m"), 23) == [],
+            "unit control: a colored summary was refused")
     refused = {
         "absent": "",
         "incomplete": "Finished 23 tests in 1.2ms.\n",
@@ -180,6 +180,14 @@ def unit_controls(script):
         "skipped": "Finished 22 tests in 1.2ms. 1 test was left undone.\n",
         "failed": "Finished 23 tests in 1.2ms. 1 test failed.\n",
         "doubled": good + good,
+        "prefixed": good.replace("Finished", "note: Finished"),
+        "quoted": good.replace("Finished", '"Finished').replace("successful.", 'successful."'),
+        "opening quote": good.replace("Finished", '"Finished'),
+        "cut count": "Finished 23 tests",
+        "second cut count": good + "Finished 23 tests",
+        "wrong noun": good.replace("23 tests", "23 test"),
+        "contradicted": good + "1 test failed.\n",
+        "second count": good + good.replace("23 tests", "2 tests"),
     }
     for name, text in refused.items():
         require(unit_problems(text, 23) != [], f"unit control: the {name} evidence was accepted")
@@ -974,7 +982,7 @@ for mode in check_modes.select(("none", "speed")):
                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{RUN}/unit-{mode}"]
     commands.append(f"{mode}: {' '.join(command)}")
     ok, out = run(f"unit-{mode}", command, read=True)
-    problems = unit_problems(out, STORAGE_TESTS)
+    problems = unit_problems(out, STORAGE_TESTS, EXIT_CODES[f"unit-{mode}"])
     require(ok and not problems, f"unit-{mode}: {'; '.join(problems)}")
 (RUN / "unit-commands.txt").write_text("\n".join(commands) + "\n")
 

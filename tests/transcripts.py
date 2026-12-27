@@ -7,31 +7,45 @@ each reader accepts only the complete output of the thing it asks about.
 import re
 
 # Colours, cursor movement and window titles of the test runner.
-ESCAPES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
-SUMMARY = re.compile(r"Finished (\d+) tests? in [^ \n]+\. (.+)")
-FAILURE_LINE = re.compile(r"^ - (?:[\w]+\.)*(\w+)[ \t]*\t", re.M)
+ESCAPES = re.compile(r"\x1b\[[0-9;?]*[mABCDGHJKf]|\x1b\[\?25[hl]|"
+                     r"\x1b\](?:0;Odin test runner \([0-9]+/[0-9]+\)|52;c;[A-Za-z0-9+/=]*)(?:\x07|\x1b\\)")
+MENTION = re.compile(r"Finished \d+ test")
+DURATION = r"(?:[0-9]+(?:\.[0-9]+)?(?:ns|µs|ms|s|m|h))+"
+SUMMARY = re.compile(rf"Finished ([0-9]+) (tests?) in {DURATION}\. (.+)")
+FAILURE_LINE = re.compile(r"^ - (?:\w+\.)+(\w+)(?:[ \t]|$)", re.M)
 MEMORY = re.compile(r"Memory failure|\+\+\+ (?:leak|bad free)")
+NEGATIVE = re.compile(r"\b(?:\d+ tests?|All tests|The test) failed\.|\btests? (?:was|were) left undone")
+POSITIVE = re.compile(r"\b(?:All tests were|The test was) successful\.")
 
 
 def unit_verdict(status, text, count, failed=()):
     """True only for the complete transcript of one run of count tests in which
     exactly the named tests failed, and no memory failure was reported."""
-    text = ESCAPES.sub("", text)
-    mentions = [line for line in text.split("\n") if re.search(r"Finished \d+ tests?\b", line)]
-    if len(mentions) != 1 or MEMORY.search(text):
+    text = ESCAPES.sub("", text).replace("\r\n", "\n")
+    if count <= 0 or len(MENTION.findall(text)) != 1 or MEMORY.search(text):
         return False
-    summary = SUMMARY.fullmatch(mentions[0].rstrip())
-    if summary is None or int(summary.group(1)) != count:
+    lines = text.split("\n")
+    report = next(line for line in lines if MENTION.search(line))
+    summary = SUMMARY.fullmatch(report)
+    noun = "test" if count == 1 else "tests"
+    if summary is None or summary.group(1, 2) != (str(count), noun):
         return False
-    verdict = summary.group(2)
-    named = sorted(FAILURE_LINE.findall(text))
+    verdict = summary.group(3)
+    surrounding = "\n".join(line for line in lines if line != report)
+    if NEGATIVE.search(surrounding):
+        return False
+    named = sorted(FAILURE_LINE.findall(surrounding))
     if not failed:
-        return status == 0 and not named and verdict in ("All tests were successful.", "The test was successful.")
-    if len(failed) == count:
+        wanted = "The test was successful." if count == 1 else "All tests were successful."
+        return status == 0 and not named and verdict == wanted
+    failures = len(failed)
+    if status != 1 or failures > count or failures != len(set(failed)) or POSITIVE.search(surrounding):
+        return False
+    if failures == count:
         wanted = "The test failed." if count == 1 else "All tests failed."
     else:
-        wanted = f"{len(failed)} test{'' if len(failed) == 1 else 's'} failed."
-    return status == 1 and verdict == wanted and named == sorted(failed)
+        wanted = f"{failures} test{'' if failures == 1 else 's'} failed."
+    return verdict == wanted and named == sorted(failed)
 
 
 def mismatch(status, text, trace, field, at=None, values=None):
@@ -62,16 +76,38 @@ def unit_controls(require):
     both = ("first_guard", "second_guard")
     require(unit_verdict(1, failed, 8, both), "the two expected failures were refused")
     require(unit_verdict(1, "Finished 1 test in 1ms. The test failed.\n - pkg.only \tx\n", 1, ("only",)), "one expected failure was refused")
+    total = failed.replace("8 tests", "2 tests").replace("\x1b[31m2\x1b[0m tests failed.", "All tests failed.")
+    require(unit_verdict(1, total, 2, both), "the complete failure set was refused")
+    partial = "Finished 8 tests in 2ms. 1 test failed.\n - pkg.first_guard \tx\n"
+    require(unit_verdict(1, partial, 8, ("first_guard",)), "one partial failure was refused")
     for what, status, text, count, names in (
             ("seven of eleven", 0, passed, 11, ()),
+            ("padded total", 0, passed.replace("7 tests", "07 tests"), 7, ()),
+            ("Unicode total", 0, passed.replace("7 tests", "７ tests"), 7, ()),
+            ("wrong noun", 0, passed.replace("7 tests", "7 test"), 7, ()),
+            ("wrong success phrase", 0, passed.replace("All tests were", "The test was"), 7, ()),
             ("quoted summary", 0, 'log: "Finished 7 tests in 1.5ms. All tests were successful."\n', 7, ()),
             ("quoted count only", 0, "expected Finished 7 tests\n", 7, ()),
             ("duplicate summary", 0, passed + passed, 7, ()),
             ("contradiction", 0, passed + "Finished 7 tests in 1ms. 1 test failed.\n", 7, ()),
+            ("standalone failure", 0, passed + "1 test failed.\n", 7, ()),
+            ("failed row on success", 0, passed + " - pkg.first_guard \tx\n", 7, ()),
             ("truncated", 0, "Finished 7 tests in 1.5ms.", 7, ()),
             ("left undone", 0, "Finished 7 tests in 1ms. 1 test was left undone. All tests were successful.\n", 7, ()),
             ("zero exit with failures", 0, failed, 8, both),
             ("wrong exit", 2, failed, 8, both),
+            ("signal", -9, failed, 8, both),
+            ("timeout", 124, passed, 7, ()),
+            ("no terminal status", None, passed, 7, ()),
+            ("padded failure total", 1, failed.replace("8 tests", "08 tests"), 8, both),
+            ("wrong failure noun", 1, failed.replace("8 tests", "8 test"), 8, both),
+            ("padded failure count", 1, failed.replace("[31m2", "[31m02"), 8, both),
+            ("wrong failure count noun", 1, failed.replace("[0m tests failed", "[0m test failed"), 8, both),
+            ("standalone success", 1, failed + "All tests were successful.\n", 8, both),
+            ("standalone second failure", 1, failed + "1 test failed.\n", 8, both),
+            ("repeated row", 1, failed + " - pkg.first_guard \tx\n", 8, both),
+            ("repeated expected name", 1, failed.replace("second_guard", "first_guard"), 8, ("first_guard",) * 2),
+            ("more failures than tests", 1, failed.replace("8 tests", "1 test"), 1, both),
             ("failing exit of a clean run", 1, passed, 7, ()),
             ("memory failure", 0, "Memory failure in `pkg.a` with 1 leak.\n" + passed, 7, ()),
             ("leak report", 1, "+++ leak 8B @ 0x0\n" + failed, 8, both),
@@ -79,6 +115,15 @@ def unit_controls(require):
             ("one of two failures", 1, failed, 8, ("first_guard",)),
             ("an unrelated failure", 1, failed, 8, ("first_guard", "third_guard"))):
         require(not unit_verdict(status, text, count, names), f"unit verdict accepted: {what}")
+
+    for count in (1, 8, 14, 48):
+        report = ("Finished 1 test in 900µs. The test was successful." if count == 1 else
+                  f"Finished {count} tests in 1s2ms. All tests were successful.")
+        colored = report.replace("successful.", "\x1b[32msuccessful.\x1b[0m")
+        require(unit_verdict(0, colored, count), f"a colored run of {count} was refused")
+        for spelling in ("0" + str(count), str(count).translate(str.maketrans("0123456789", "０１２３４５６７８９"))):
+            bad = colored.replace(f"Finished {count} ", f"Finished {spelling} ")
+            require(not unit_verdict(0, bad, count), f"accepted noncanonical total {spelling}")
 
 
 def matcher_controls(require):
