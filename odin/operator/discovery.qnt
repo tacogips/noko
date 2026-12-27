@@ -62,10 +62,10 @@ module discovery {
     "noko.work.undepend", "noko.work.unblock",
     // Manual reconcile, appended at 148 with every observable pinned.
     "noko.workflow.reconcile",
-    // Service catalog commands, appended last at 149 and 150.
-    "noko.service.discover", "noko.service.serve"
+    // Service catalog commands at 149 and 150, followed by managed key inventory.
+    "noko.service.discover", "noko.service.serve", "noko.service.key.list"
   ]
-  pure val COUNT = 151
+  pure val COUNT = 152
   // Named segment starts. Each segment ends where the next begins.
   pure val STORAGE_FIRST = 119
   pure val RECONCILE_AT = 124
@@ -76,6 +76,7 @@ module discovery {
   pure val TREE_FIRST = 142
   pure val WORKFLOW_RECONCILE_AT = 148
   pure val SERVICE_FIRST = 149
+  pure val KEY_LIST_AT = 151
 
   pure def idAt(i: int): str = nth(IDS, i)
 
@@ -105,6 +106,7 @@ module discovery {
     else if (i >= 140 and i <= 143) "None"
     else if (i == 149) "None"
     else if (i == 150) "Loopback"
+    else if (i == KEY_LIST_AT) "Store_Write"
     else "*"
 
   pure def effectsAt(i: int): str =
@@ -129,6 +131,7 @@ module discovery {
     else if (i >= 140 and i <= 143) "Reads_Store"
     else if (i == 149) "Reads_Local"
     else if (i == 150) "Reads_Local,Listens"
+    else if (i == KEY_LIST_AT) "Reads_Store,Writes_Store"
     else "*"
 
   pure def resultAt(i: int): str =
@@ -145,6 +148,7 @@ module discovery {
     else if (i >= 139 and i <= 147) "Report"
     else if (i == 149) "Json"
     else if (i == 150) "Stream"
+    else if (i == KEY_LIST_AT) "Json"
     else "*"
 
   // A substring that the visible limit or condition must contain. The storage,
@@ -193,11 +197,13 @@ module discovery {
     else if (i == 148) "positive decimals; HEAD, OP and HASH are 64 lowercase hex digits"
     else if (i == 149) "root path up to 1024 bytes, up to 16 --scope operands, 128 operations, 32 sources, 4 MiB total"
     else if (i == 150) "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response"
+    else if (i == KEY_LIST_AT) "4096 grants"
     else "*"
 
   // The scope tag: which host or command family the entry belongs to.
   pure def groupAt(i: int): str =
     if (i == 149 or i == 150) "Service"
+    else if (i == KEY_LIST_AT) "Managed"
     else if (i == 98) "Topic"
     else if (i == 99) "Generation"
     else if (i == 100) "Events"
@@ -268,7 +274,8 @@ module discovery {
     "noko.search-index", "noko.search-index.", "noko.search-index.query ",
     "noko.routine", "noko.routine.", "noko.routine.serve ", "NOKO.ROUTINE.SERVE",
     "noko.service", "noko.service.", "noko.service.discover ", "noko.service.serve ",
-    "NOKO.SERVICE.DISCOVER", "NOKO.SERVICE.SERVE"
+    "NOKO.SERVICE.DISCOVER", "NOKO.SERVICE.SERVE",
+    "noko.service.key.list ", "NOKO.SERVICE.KEY.LIST"
   ))
 
   action step: bool = any {
@@ -375,14 +382,19 @@ module discovery {
       id == "noko.workflow.reconcile", group == "Durable", grant == "Store_Write",
       effects == "Reads_Store,Writes_Store", result == "Json", bound != "*",
     },
-    // The two service catalog commands close the table. Neither writes or launches.
+    // The two service catalog commands neither write nor launch.
     find("noko.service.discover") == SERVICE_FIRST,
     find("noko.service.serve") == SERVICE_FIRST + 1,
-    (hit and ordinal >= SERVICE_FIRST) implies and {
+    (hit and ordinal >= SERVICE_FIRST and ordinal < KEY_LIST_AT) implies and {
       group == "Service", bound != "*",
       grant == (if (ordinal == SERVICE_FIRST) "None" else "Loopback"),
       effects == (if (ordinal == SERVICE_FIRST) "Reads_Local" else "Reads_Local,Listens"),
       result == (if (ordinal == SERVICE_FIRST) "Json" else "Stream"),
+    },
+    find("noko.service.key.list") == KEY_LIST_AT,
+    (hit and ordinal == KEY_LIST_AT) implies and {
+      id == "noko.service.key.list", group == "Managed", grant == "Store_Write",
+      effects == "Reads_Store,Writes_Store", result == "Json", bound == "4096 grants",
     },
   }
 
@@ -632,6 +644,10 @@ module discovery {
     .then(selectIdx(150))
     .expect(row(150, "noko.service.serve", "Service", "Loopback", "Reads_Local,Listens", "Stream", "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response"))
 
+  run key_list_run = init
+    .then(lookupKey("noko.service.key.list")).expect(row(151, "noko.service.key.list", "Managed", "Store_Write", "Reads_Store,Writes_Store", "Json", "4096 grants"))
+    .then(selectIdx(151)).expect(row(151, "noko.service.key.list", "Managed", "Store_Write", "Reads_Store,Writes_Store", "Json", "4096 grants"))
+
   run near_miss_run = init
     .then(lookupKey("noko.workflow.serve.session")).expect(not(hit) and ordinal == -1 and safe)
     .then(lookupKey("noko.workflow.serve.runtime.event")).expect(not(hit) and safe)
@@ -675,11 +691,16 @@ module discovery {
     .then(lookupKey("NOKO.SERVICE.DISCOVER")).expect(not(hit) and safe)
     .then(lookupKey("NOKO.SERVICE.SERVE")).expect(not(hit) and safe)
 
+  run key_list_miss_run = init
+    .then(lookupKey("noko.service.key.list ")).expect(not(hit) and safe)
+    .then(lookupKey("NOKO.SERVICE.KEY.LIST")).expect(not(hit) and safe)
+
   run invalid_index_run = init
     .then(selectIdx(-1)).expect(not(hit) and ordinal == -1 and safe)
     .then(selectIdx(COUNT)).expect(not(hit) and ordinal == -1 and safe)
     .then(selectIdx(COUNT + 1)).expect(not(hit) and ordinal == -1 and safe)
-    .then(selectIdx(COUNT - 1)).expect(hit and ordinal == 150 and id == "noko.service.serve" and safe)
+    .then(selectIdx(COUNT - 1)).expect(row(151, "noko.service.key.list", "Managed", "Store_Write", "Reads_Store,Writes_Store", "Json", "4096 grants"))
+    .then(selectIdx(150)).expect(hit and ordinal == 150 and id == "noko.service.serve" and safe)
     .then(selectIdx(147)).expect(hit and ordinal == 147 and id == "noko.work.unblock" and safe)
     .then(selectIdx(140)).expect(hit and ordinal == 140 and id == "noko.work.deliverable-list" and safe)
     .then(selectIdx(139)).expect(hit and ordinal == 139 and id == "noko.work.deliverable-record" and safe)

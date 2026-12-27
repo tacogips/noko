@@ -25,7 +25,7 @@ FIELDS :: 11
 MAX_LINE :: 4096
 // The modeled table size. Storage rows and the rows from INDEX_FIRST up to the
 // work additions, and the service rows, record their whole limit. The others record excerpts.
-COUNT :: 151
+COUNT :: 152
 SERVICE_FIRST :: 149
 WORKER_LAST :: 118
 STORAGE_FIRST :: 119
@@ -167,6 +167,10 @@ produce :: proc(s: Step) -> (e: operator.Entry, found: bool) {
 		if e.op == .Service_Serve {
 			e.grant = .None
 		}
+	} else when MUTANT == "dropped_key_list_write" {
+		if e.op == .Service_Key_List {
+			e.effect -= {.Writes_Store}
+		}
 	} else when MUTANT == "weak_service_bound" {
 		if e.op == .Service_Serve {
 			e.limit, _ = strings.replace_all(e.limit, "256 KiB response", "512 KiB response", context.temp_allocator)
@@ -210,10 +214,11 @@ boundaries :: proc() -> bool {
 	last, last_ok := operator.at(COUNT - 1)
 	reconcile, reconcile_ok := operator.at(148)
 	discover, discover_ok := operator.at(SERVICE_FIRST)
+	serve, serve_ok := operator.at(SERVICE_FIRST + 1)
 	_, past := operator.at(COUNT)
 	_, beyond := operator.at(COUNT + 1)
 	_, before := operator.at(-1)
-	return worker_ok && int(worker.op) == WORKER_LAST && last_ok && int(last.op) == COUNT - 1 && last.op == .Service_Serve && reconcile_ok && reconcile.op == .Workflow_Reconcile && discover_ok && discover.op == .Service_Discover && !past && !beyond && !before
+	return worker_ok && int(worker.op) == WORKER_LAST && last_ok && int(last.op) == COUNT - 1 && last.op == .Service_Key_List && serve_ok && serve.op == .Service_Serve && reconcile_ok && reconcile.op == .Workflow_Reconcile && discover_ok && discover.op == .Service_Discover && !past && !beyond && !before
 }
 
 replay_file :: proc(path: string) -> bool {

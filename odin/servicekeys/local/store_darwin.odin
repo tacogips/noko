@@ -36,6 +36,7 @@ Fault :: enum u8 {
 	Commit_Pending,
 	Commit_Activate,
 	Commit_Revoke,
+	Commit_List,
 }
 
 // Process boundaries for the crash driver build.
@@ -85,6 +86,7 @@ Session :: struct {
 	db:        rawptr,
 	db_meta:   Meta,
 	in_txn:    bool,
+	records:   int,
 	ledger:    sk.Ledger,
 	instance:  [ID_BYTES]u8,
 }
@@ -247,7 +249,8 @@ begin :: proc(s: ^Session) -> Error {
 	tables := sql_scalar(s.db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('meta','grants')") or_return
 	foreign_objects := sql_scalar(s.db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='table' AND name NOT IN ('meta','grants'))") or_return
 	records := sql_scalar(s.db, "SELECT count(*) FROM grants") or_return
-	if app != APPLICATION_ID || tables != 2 || foreign_objects != 0 || records > sk.MAX_RECORDS {return .Corrupt}
+	if app != APPLICATION_ID || tables != 2 || foreign_objects != 0 || records < 0 || records > sk.MAX_RECORDS {return .Corrupt}
+	s.records = int(records)
 	stmt := sql_prepare(s.db, "SELECT version, instance, highest, host, floor FROM meta WHERE singleton=1", nil) or_return
 	defer _ = sqlite3_finalize(stmt)
 	if sqlite3_step(stmt) != SQLITE_ROW {return .Corrupt}
@@ -491,19 +494,23 @@ inspect :: proc(dir: string, id: [ID_BYTES]u8, opts := Options{}) -> (info: Info
 	row, found := load_row(&s, id) or_return
 	commit(&s) or_return
 	if !found {return {}, .Refused}
-	g := row.grant
+	return grant_info(row.grant, s.ledger.floor), .None
+}
+
+@(private)
+grant_info :: proc(g: sk.Grant, floor: u64) -> (info: Info) {
 	info = Info{instance = transmute([ID_BYTES]u8)g.instance, generation = g.generation, scopes = g.scopes, issued = g.issued, expires = g.expires}
 	switch {
 	case g.revoked:
 		info.state = .Revoked
-	case s.ledger.floor >= g.expires:
+	case floor >= g.expires:
 		info.state = .Expired
 	case !g.active:
 		info.state = .Pending
 	case:
 		info.state = .Active
 	}
-	return info, .None
+	return
 }
 
 // Terminal revocation. An untrusted clock never blocks it.

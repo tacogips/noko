@@ -268,3 +268,29 @@ managed_runtime_reads_only_after_the_final_gate :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 	testing.expect_value(t, run_reads, 1)
 }
+
+@(test)
+managed_inventory_checks_render_capacity_and_allocation_failures :: proc(t: ^testing.T) {
+	instance, ok := managed_parse_id(TEST_INSTANCE)
+	testing.expect(t, ok)
+	entry := keylocal.Entry{
+		id = instance,
+		info = {instance, max(u64), {.Catalog_Read, .Catalog_Source, .Catalog_Author, .Catalog_Delete}, 1000, 1060, .Active},
+	}
+	expected :: `{"id":"000102030405060708090a0b0c0d0e0f","instance":"000102030405060708090a0b0c0d0e0f","generation":"18446744073709551615","scopes":["catalog.read","catalog.source","catalog.author","catalog.delete"],"issuedAt":1000,"expiresAt":1060,"state":"active"}`
+	storage: [len(expected)]u8
+	out := Key_JSON{buffer = storage[:]}
+	key_append_info(&out, entry)
+	testing.expect(t, !out.failed && string(storage[:out.used]) == expected)
+	out = Key_JSON{buffer = storage[:len(storage) - 1]}
+	key_append_info(&out, entry)
+	testing.expect(t, out.failed)
+
+	for allowed in 0 ..< 2 {
+		// The store path is deliberately invalid. An allocation failure must
+		// win over a path refusal and release any earlier allocation.
+		fault := Activity_Failing{backing = context.allocator, left = allowed}
+		buffer, used, err := key_list_buffer("", {}, activity_failing_allocator(&fault))
+		testing.expect(t, err == .Unavailable && buffer == nil && used == 0 && fault.left == 0)
+	}
+}

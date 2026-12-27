@@ -250,7 +250,7 @@ WORKFLOW_RECONCILE_REFERENCE := [1]string {
 	"noko.workflow.reconcile",
 }
 
-// The service catalog commands, appended last: ordinals 149 and 150.
+// The service catalog commands at ordinals 149 and 150.
 SERVICE_BASE :: WORKFLOW_RECONCILE_BASE + len(WORKFLOW_RECONCILE_REFERENCE)
 
 @(private, rodata)
@@ -258,6 +258,11 @@ SERVICE_REFERENCE := [2]string {
 	"noko.service.discover",
 	"noko.service.serve",
 }
+
+KEY_LIST_BASE :: SERVICE_BASE + len(SERVICE_REFERENCE)
+
+@(private, rodata)
+KEY_LIST_REFERENCE := [1]string{"noko.service.key.list"}
 
 @(test)
 work_tree_entries_are_scoped_and_grant_only_edits :: proc(t: ^testing.T) {
@@ -312,9 +317,9 @@ worker_operations_are_appended_last_with_exact_effects :: proc(t: ^testing.T) {
 	testing.expect(t, reconcile_ok && reconcile.id == WORKFLOW_RECONCILE_REFERENCE[0])
 	discover, discover_ok := at(149)
 	testing.expect(t, discover_ok && discover.id == SERVICE_REFERENCE[0])
-	_, past := at(151)
+	_, past := at(152)
 	testing.expect(t, !past)
-	_, past_next := at(152)
+	_, past_next := at(153)
 	testing.expect(t, !past_next)
 	_, negative := at(-1)
 	testing.expect(t, !negative)
@@ -390,7 +395,7 @@ ROUTINE_REFERENCE := [9]string {
 ROUTINE_BASE :: INDEX_BASE + len(INDEX_REFERENCE)
 
 // Everything appended behind the storage verbs.
-AFTER_STORAGE :: len(RECONCILE_REFERENCE) + len(HOOK_REFERENCE) + len(INDEX_REFERENCE) + len(ROUTINE_REFERENCE) + len(DELIVERABLE_REFERENCE) + len(TREE_REFERENCE) + len(WORKFLOW_RECONCILE_REFERENCE) + len(SERVICE_REFERENCE)
+AFTER_STORAGE :: len(RECONCILE_REFERENCE) + len(HOOK_REFERENCE) + len(INDEX_REFERENCE) + len(ROUTINE_REFERENCE) + len(DELIVERABLE_REFERENCE) + len(TREE_REFERENCE) + len(WORKFLOW_RECONCILE_REFERENCE) + len(SERVICE_REFERENCE) + len(KEY_LIST_REFERENCE)
 
 @(test)
 reconcile_operation_is_a_private_store_writer_after_workers :: proc(t: ^testing.T) {
@@ -671,7 +676,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:], GENERATION_REFERENCE[:], OCCURRENCE_REFERENCE[:], SERVE_REFERENCE[:], MANAGED_REFERENCE[:], DELEGATION_REFERENCE[:], WORKER_REFERENCE[:], STORAGE_REFERENCE[:], RECONCILE_REFERENCE[:], HOOK_REFERENCE[:], INDEX_REFERENCE[:], ROUTINE_REFERENCE[:], DELIVERABLE_REFERENCE[:], TREE_REFERENCE[:], WORKFLOW_RECONCILE_REFERENCE[:], SERVICE_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:], GENERATION_REFERENCE[:], OCCURRENCE_REFERENCE[:], SERVE_REFERENCE[:], MANAGED_REFERENCE[:], DELEGATION_REFERENCE[:], WORKER_REFERENCE[:], STORAGE_REFERENCE[:], RECONCILE_REFERENCE[:], HOOK_REFERENCE[:], INDEX_REFERENCE[:], ROUTINE_REFERENCE[:], DELIVERABLE_REFERENCE[:], TREE_REFERENCE[:], WORKFLOW_RECONCILE_REFERENCE[:], SERVICE_REFERENCE[:], KEY_LIST_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -763,8 +768,8 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 151)
-	testing.expect_value(t, total(), 151)
+	testing.expect_value(t, count(), 152)
+	testing.expect_value(t, total(), 152)
 	testing.expect_value(t, DELIVERABLE_BASE, 139)
 	testing.expect_value(t, int(Operation.Work_Deliverable_Record), DELIVERABLE_BASE)
 	testing.expect_value(t, int(Operation.Work_Deliverable_Verify), DELIVERABLE_BASE + len(DELIVERABLE_REFERENCE) - 1)
@@ -920,7 +925,7 @@ reconcile_operation_is_a_store_write_without_launch :: proc(t: ^testing.T) {
 	testing.expect(t, strings.index(e.syntax, "--dispatch-digest") < strings.index(e.syntax, "--confirm-failure"))
 	testing.expect(t, strings.contains(e.offline, "noko workflow reconcile --help"))
 	testing.expect_value(t, int(e.op), WORKFLOW_RECONCILE_BASE)
-	testing.expect_value(t, int(e.op), total() - 1 - len(SERVICE_REFERENCE))
+	testing.expect_value(t, int(e.op), total() - 1 - len(SERVICE_REFERENCE) - len(KEY_LIST_REFERENCE))
 }
 
 @(test)
@@ -1110,12 +1115,12 @@ at_rejects_out_of_range :: proc(t: ^testing.T) {
 		testing.expect_value(t, e.id, "")
 	}
 	// The former segment ends and the new last entry still hit.
-	ends := [7]int{118, 123, 138, 147, 148, 149, 150}
-	names := [7]string{"noko.worker.inspect", "noko.storage.delete", "noko.routine.serve", "noko.work.unblock", "noko.workflow.reconcile", "noko.service.discover", "noko.service.serve"}
-	for i, n in ends {
-		e, ok := at(i)
+	ends := [8]int{118, 123, 138, 147, 148, 149, 150, 151}
+	names := [8]string{"noko.worker.inspect", "noko.storage.delete", "noko.routine.serve", "noko.work.unblock", "noko.workflow.reconcile", "noko.service.discover", "noko.service.serve", "noko.service.key.list"}
+	for n, i in ends {
+		e, ok := at(n)
 		testing.expect(t, ok)
-		testing.expect_value(t, e.id, names[n])
+		testing.expect_value(t, e.id, names[i])
 	}
 }
 
@@ -1499,10 +1504,10 @@ ai_run_lists_every_http_provider_and_the_complete_http_usage :: proc(t: ^testing
 }
 
 @(test)
-service_operations_are_read_only_and_appended_last :: proc(t: ^testing.T) {
+service_catalog_operations_remain_read_only :: proc(t: ^testing.T) {
 	reconcile, rok := at(148)
 	testing.expect(t, rok && reconcile.id == WORKFLOW_RECONCILE_REFERENCE[0])
-	_, past := at(151)
+	_, past := at(152)
 	testing.expect(t, !past)
 	testing.expect_value(t, group_title(.Service), "local service catalog (read-only declarations and availability; never launches or writes)")
 	root: [ROOT_BUF_CAP]u8
@@ -1550,5 +1555,30 @@ service_operations_are_read_only_and_appended_last :: proc(t: ^testing.T) {
 	for key in ([]string{"noko.service", "noko.service.", "noko.service.discover ", "noko.service.serve ", "NOKO.SERVICE.DISCOVER", "NOKO.SERVICE.SERVE"}) {
 		_, hit := lookup(key)
 		testing.expectf(t, !hit, "%q must miss", key)
+	}
+}
+
+@(test)
+managed_key_list_is_the_last_operation :: proc(t: ^testing.T) {
+	e, ok := lookup(KEY_LIST_REFERENCE[0])
+	indexed, iok := at(151)
+	testing.expect(t, ok && iok && indexed == e)
+	testing.expect_value(t, KEY_LIST_BASE, 151)
+	testing.expect_value(t, e.op, Operation.Service_Key_List)
+	testing.expect_value(t, e.group, Group.Managed)
+	testing.expect_value(t, e.label, "list managed grants without tokens")
+	testing.expect_value(t, e.syntax, "noko service key list --keys DIR")
+	testing.expect_value(t, e.example, `noko service key list --keys "$KEYS"`)
+	testing.expect_value(t, e.example2, "")
+	testing.expect_value(t, e.effect, Effects{.Reads_Store, .Writes_Store})
+	testing.expect_value(t, e.effect_in, "reads all grants and records the observed time")
+	testing.expect_value(t, e.condition, "private initialized DIR")
+	testing.expect_value(t, e.grant, Grant.Store_Write)
+	testing.expect_value(t, e.offline, "noko service key list --help")
+	testing.expect_value(t, e.limit, "4096 grants")
+	testing.expect_value(t, e.result, Result.Json)
+	for key in ([]string{"noko.service.key.list ", "NOKO.SERVICE.KEY.LIST"}) {
+		_, hit := lookup(key)
+		testing.expect(t, !hit)
 	}
 }

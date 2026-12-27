@@ -1813,17 +1813,15 @@ set -eu
 . scripts/check-modes.sh
 python -B odin/servicekeys/check.py
 work=$(cd "$RAVEN_RUN_DIR" && pwd -P)
-# The key store needs ancestors that others cannot write, so fixtures use the per-user temp root.
-user_tmp=$(getconf DARWIN_USER_TEMP_DIR)
-private_root=$(ODIN_BUILD_ROOT="$(cd "$user_tmp" && pwd -P)/odin" python3 -B scripts/odin_paths.py)
+private_root=$(python3 -B scripts/odin_paths.py)
 private=$(mktemp -d "$private_root/run.XXXXXXXX")
 trap 'rm -rf "$private"' EXIT
-names=main.managed_forms_are_exact_and_ordered,main.managed_request_headers_are_exact,main.managed_catalog_denials_open_no_root,main.managed_runtime_reads_only_after_the_final_gate
+names=main.managed_forms_are_exact_and_ordered,main.managed_request_headers_are_exact,main.managed_catalog_denials_open_no_root,main.managed_runtime_reads_only_after_the_final_gate,main.managed_inventory_checks_render_capacity_and_allocation_failures
 for mode in $check_modes; do
   mkdir -m 700 "$private/keys-cmd-fixtures-$mode"
   out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -define:SERVICEKEY_TEST_ROOT="$private/keys-cmd-fixtures-$mode" -out:"$work/keys-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 4 tests"
+  echo "$out" | grep -Eq "Finished 5 tests"
   mkdir "$work/keys-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,servicekeys,keylocal -o:"$mode" -out:"$work/keys-$mode/noko"
   odin build odin/cmd/noko -vet -vet-packages:main,operator,servicekeys,keylocal -o:"$mode" -define:SERVICEKEY_DRIVER=true -out:"$work/keys-$mode/noko-driver"
