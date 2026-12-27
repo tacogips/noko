@@ -81,6 +81,8 @@ Screen_State :: struct {
 	indexed:        u64, // the data stamp index is of; -1 then means not listed
 	visits:         int, // names compared to find the selection, counted in tests
 	confirm:        decide.Confirm,
+	purpose:        Confirm_Purpose,
+	creation:       Create_View,
 	prompt_drawn:   u64, // the subject whose prompt the last build drew
 	subject:        lc.Profile_Name, // of the confirmed removal
 	// One Use or color change at a time: until its result and a read that ran
@@ -125,7 +127,7 @@ is_selected :: proc(s: ^Screen_State, part: ^Profile_Part, index: int) -> bool {
 // worker and health updates search nothing. Else the old place is tried first.
 @(private)
 reindex :: proc(s: ^Screen_State, data: ^Data) {
-	if !s.has || data.stamp == s.indexed {return}
+	if !s.has || (data.stamp != 0 && data.stamp == s.indexed) {return}
 	s.indexed = data.stamp
 	part := &data.profiles
 	if s.index >= 0 && s.index < part.count && is_selected(s, part, s.index) {return}
@@ -296,11 +298,11 @@ list_area :: proc(v: ^appshell.View) -> ui.Rect {
 BUTTON_PAD :: f32(12)
 
 @(private)
-draw_colors :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32) {
+draw_colors :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32) {
 	theme := v.theme
 	x := v.area.left + 24
 	appshell.frame_label(f, "Web console colors", .Strong, x, top + 27, 180, theme.ink)
-	if !data.profiles.has_settings {return}
+	if !data.profiles.has_settings || create_blocks_profiles(s) {return}
 	stored := data.profiles.color
 	if stored == .Unset {stored = .System}
 	Choice :: struct {
@@ -379,6 +381,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	x := bar.left + 24
 	baseline := bar.top + 33
 	text: [160]u8
+	if draw_create_bar(s, v, f, bar, left, right) {return}
 	if armed(s) {
 		key := s.confirm.run
 		prompt := appshell.Prompt {
@@ -395,7 +398,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	line := string(s.note[:s.note_n])
 	appshell.frame_label(f, line, .Body, x, baseline, left.left - x - 16, theme.ink)
 	data, ok := data_of(v)
-	if !ok || data.profiles.state != .Ready || s.confirm.phase == .Sent {return}
+	if !ok || data.profiles.state != .Ready || s.confirm.phase == .Sent || s.creation.ticket != 0 {return}
 	index, found := selected_index(s, &data.profiles)
 	if !found || index == data.profiles.active {return}
 	key := screenfence.key_make(data.stamp, index)
@@ -463,7 +466,7 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 		appshell.frame_label(f, problem, .Body, x, area.top + header + 21, width, theme.coral)
 	}
 	top := top_of(v, data, ok)
-	draw_colors(v, f, data, top)
+	draw_colors(s, v, f, data, top)
 	top += colors_height(v, data, ok)
 	draw_folders(v, f, data, top)
 	top += FOLDERS
@@ -471,6 +474,14 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	top += workers_height(v, data, ok)
 	appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
 	list := list_area(v)
+	if s.creation.editor != 0 {
+		draw_editor(s, v, f, list)
+		return
+	}
+	if s.confirm.phase == .Idle && create_available(s, v, data) {
+		r := ui.Rect{x + 80, top + 2, 76, 30}
+		appshell.frame_button(f, r, {KIND_NEW, screenfence.key_make(data.stamp, 0)}, "New", BUTTON_PAD, theme.subtle, theme.ink)
+	}
 	if part.state != .Refused && appshell.frame_push_clip(f, list) {
 		first, end := appshell.list_range(&s.list, list, part.count, ROW)
 		for i in first ..< end {
@@ -493,6 +504,7 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 
 @(private)
 set_note :: proc(s: ^Screen_State, text: string) {
+	s.creation.note_stamp = 0
 	s.note_n = copy(s.note[:], text)
 }
 
@@ -582,6 +594,18 @@ settle_workers :: proc(s: ^Screen_State, v: ^appshell.View) {
 
 @(private)
 clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool {
+	switch t.kind {
+	case KIND_BYTE, KIND_ERASE, KIND_CANCEL_DRAFT, KIND_REVIEW:
+		return edit_create(s, v, t)
+	case KIND_CANCEL_CREATE:
+		if s.purpose != .Create || t.key != s.confirm.run {return false}
+		return cancel_create(s)
+	case KIND_YES_CREATE:
+		return confirm_create(s, v, t.key)
+	case KIND_WORKERS, KIND_START, KIND_STOP:
+	case:
+		if create_blocks_profiles(s) {return false}
+	}
 	if t.kind == KIND_KEEP {
 		changed, _ := step(s, {kind = .Back})
 		return changed
@@ -594,6 +618,8 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	if !ok {return false}
 	part := &data.profiles
 	switch t.kind {
+	case KIND_NEW:
+		return begin_create(s, v, data, t.key)
 	case KIND_ROW:
 		index, opened := screenfence.key_open(t.key, data.stamp, part.count)
 		if !opened {return false}
@@ -634,6 +660,13 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 
 @(private)
 key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool {
+	if create_blocks_profiles(s) {
+		if e.key == window.KEY_ESCAPE {return cancel_create(s)}
+		if s.purpose == .Create && !e.repeat && (e.key == window.KEY_RETURN || e.key == window.KEY_KEYPAD_ENTER) {
+			return confirm_create(s, v, s.confirm.run)
+		}
+		return false
+	}
 	switch e.key {
 	case window.KEY_UP, window.KEY_DOWN:
 		data, ok := data_of(v)
@@ -686,20 +719,35 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Click:
 		return clicked(s, v, e.target)
 	case .Scroll:
+		if create_blocks_profiles(s) {return false}
 		data, ok := data_of(v)
 		if !ok {return false}
 		return appshell.list_scroll(&s.list, list_area(v), data.profiles.count, ROW, e)
 	case .Key:
 		return key_down(s, v, e)
 	case .Data:
-		if data, ok := data_of(v); ok {reindex(s, data)}
-		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
+		if data, ok := data_of(v); ok {
+			reindex(s, data)
+			if s.creation.note_stamp != 0 && s.creation.note_stamp != data.stamp {
+				s.creation.note_stamp, s.note_n = 0, 0
+			}
+			if !draft_live(s, v, data) {cancel_create(s)}
+		} else {
+			cancel_create(s)
+		}
+		if s.purpose == .Remove && armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
+		settle_create(s, v)
 		settle_write(s, v)
 		settle_workers(s, v)
 		return true
 	case .Outcome:
 		ticket, code := e.outcome.ticket, e.outcome.code
-		if s.workers_ticket != 0 && ticket == s.workers_ticket {
+		if s.creation.ticket != 0 && ticket == s.creation.ticket {
+			if e.outcome.section != v.section || e.outcome.key != s.creation.key {return false}
+			step(s, {kind = .Outcome, ticket = ticket})
+			s.creation.answered, s.creation.code = true, code
+			settle_create(s, v)
+		} else if s.workers_ticket != 0 && ticket == s.workers_ticket {
 			// Only these may have changed the host. The others leave it as drawn.
 			if code == u8(Code.Done) || code == u8(Code.Uncertain) {
 				s.workers_answered = true
@@ -721,6 +769,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		if s.prompt_drawn != 0 {step(s, {kind = .Shown, run = s.prompt_drawn})}
 		return false
 	case .Hidden:
+		if cancel_create(s) {return true}
 		changed, _ := step(s, {kind = .Back})
 		return changed
 	case .Open_Key:

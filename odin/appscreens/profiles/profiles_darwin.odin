@@ -140,3 +140,27 @@ observe :: proc(home: string, out: ^Observed, release := Release{}) {
 	}
 	refuse(out, DAMAGED)
 }
+
+// Materialize only the implicit default after an explicit, fenced Absent
+// operation. Scratch is caller-owned and holds the second observation.
+bootstrap :: proc(home: string, scratch: ^Observed, release := Release{}) -> lc.Reason {
+	buf: [approot.MAX_PATH]u8
+	path, located := root(home, buf[:])
+	if !located {return .Unsafe}
+	fd, status, _ := approot.open_explained(home, .Profiles, true)
+	if status != .Ready {return .Unsafe}
+	if !release_folder(release, fd) {return .IO}
+
+	observe(home, scratch, release)
+	switch scratch.state {
+	case .Ready: return .Exists
+	case .Busy: return .Busy
+	case .Refused: return .Unsafe
+	case .Absent:
+		loc, reason := lc.resolve(path, lc.CATALOG_DEFAULT_PROFILE)
+		if reason != .None {return reason}
+		_, initialized := lc.init(&loc)
+		return initialized
+	}
+	return .Unsafe
+}

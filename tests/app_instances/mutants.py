@@ -6,6 +6,7 @@ usage: mutants.py <dir> <binaries of the mode the mutants are built in>
 import importlib.util
 from pathlib import Path
 import sys
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests/app_shell"))
@@ -44,6 +45,29 @@ def repeated_replay(directory):
                          "answered_waits_run", 5, "post", ignored="none")
 
 
+def dropped_create(directory, binaries):
+    """Kill the product mutation by the precise worker outcome."""
+    # The shell harness loads this module by filename to inspect MUTANTS.
+    # Load the consumer only when executing the control, by its exact path.
+    spec = importlib.util.spec_from_file_location("app_instances_gate", Path(__file__).with_name("gate.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    clean = binaries / "driver"
+    before = check.private(directory / "creation-before")
+    gate.profile_bootstrap_part(before, clean)
+    mutant = directory / "drop-create-driver"
+    subprocess.run(["odin", "build", "tests/app_instances/driver", "-vet", gate.tool(),
+                    "-define:SETTINGS_SCREEN_MUTANT=drop_create", f"-out:{mutant}"], cwd=ROOT, check=True)
+    box = check.Box(directory, "creation-mutant")
+    done = box.run(mutant, "profile_bootstrap_reopen", str(box.base), code=1)
+    check.equal((done.stdout, done.stderr), (b"", b"driver: Settings create outcome was unsupported\n"),
+                "the dropped Create outcome")
+    check.equal(list(box.home.iterdir()), [], "HOME of dropped Create")
+    after = check.private(directory / "creation-after")
+    gate.profile_bootstrap_part(after, clean)
+    print("mutant drop_create returned unsupported between two clean journeys", flush=True)
+
+
 def main():
     directory, binaries = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     directory.mkdir(parents=True, mode=0o700)
@@ -51,6 +75,7 @@ def main():
     harness.clean(binaries, directory, "before", packages)
     harness.each(lambda entry: harness.mutant(directory, *entry), MUTANTS)
     repeated_replay(directory)
+    dropped_create(directory, binaries)
     harness.clean(binaries, directory, "after", packages)
 
 

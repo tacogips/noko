@@ -58,6 +58,9 @@ Reader :: struct {
 	served_stamp: u64, // of served, from 1; 0 used up
 	controls:  Controls, // of the last read, also one that was not published
 	observed:  screenprofiles.Observed,
+	bracket:   lc.Catalog,
+	pending_create: Create_Attempt,
+	readback: Create_Attempt,
 	session:   webhost.Workers_Session,
 }
 
@@ -86,7 +89,7 @@ part_equal :: proc(a, b: ^Profile_Part) -> bool {
 	if a.has_settings != b.has_settings || a.settings_revision != b.settings_revision || a.color != b.color {return false}
 	if a.runs != b.runs || a.artifacts != b.artifacts {return false}
 	for i in 0 ..< a.count {
-		if a.names[i] != b.names[i] {return false}
+		if a.names[i] != b.names[i] || a.generations[i] != b.generations[i] {return false}
 	}
 	return true
 }
@@ -132,26 +135,14 @@ observe_served :: proc(r: ^Reader) {
 }
 
 @(private)
-read_profiles :: proc(r: ^Reader, out: ^Profile_Part, target: ^Target) {
+read_profiles :: proc(r: ^Reader, out: ^Profile_Part, target: ^Target) -> (fresh: bool) {
 	r.store.observe(r.store.user, r.home, &r.observed)
 	out^ = {}
 	target^ = {}
 	switch r.observed.state {
 	case .Busy:
-		// Only rows that reached the screen are kept.
-		keep := r.published && (r.last.state == .Ready || r.last.state == .Absent)
-		when MUTANT == "busy_clears" {
-			keep = false
-		}
-		if keep {
-			// The last part stays as it is.
-			out^ = r.last
-			target^ = r.target
-			return
-		}
-		busy: appmodel.Problem
-		appmodel.problem_set(&busy, "The profiles are in use by another command.")
-		refused_part(out, &busy)
+		keep_busy_profiles(r, out, target)
+		return false
 	case .Refused:
 		refused_part(out, &r.observed.problem)
 	case .Absent:
@@ -165,11 +156,23 @@ read_profiles :: proc(r: ^Reader, out: ^Profile_Part, target: ^Target) {
 		out.count = catalog.count
 		for i in 0 ..< catalog.count {
 			out.names[i] = catalog.members[i].name
+			out.generations[i] = catalog.members[i].generation
 		}
 		active := screenprofiles.active_name(&r.observed)
 		out.active, _ = lc.catalog_find(catalog, active)
-		diagnosis, locator, ok := r.store.diagnose(r.store.user, r.home, active)
-		if ok && diagnosis.has_settings {
+		diagnosis, locator, status := r.store.diagnose(r.store.user, r.home, &r.observed, &r.bracket)
+		if status == .Raced {
+			if r.published {
+				out^ = r.last
+				target^ = r.target
+			} else {
+				problem: appmodel.Problem
+				appmodel.problem_set(&problem, "The profiles changed while reading their settings.")
+				refused_part(out, &problem)
+			}
+			return false
+		}
+		if status == .Observed && diagnosis.has_settings {
 			target^ = {locator = locator, generation = catalog.members[out.active].generation}
 			out.has_settings = true
 			out.settings_revision = diagnosis.settings.revision
@@ -178,12 +181,30 @@ read_profiles :: proc(r: ^Reader, out: ^Profile_Part, target: ^Target) {
 			out.artifacts = folder_view(&diagnosis.settings, .Artifact_Root, diagnosis.status[.Artifact_Root])
 		}
 	}
+	return true
+}
+
+@(private)
+keep_busy_profiles :: proc(r: ^Reader, out: ^Profile_Part, target: ^Target) {
+	// Only rows that reached the screen are kept.
+	keep := r.published && (r.last.state == .Ready || r.last.state == .Absent)
+	when MUTANT == "busy_clears" {
+		keep = false
+	}
+	if keep {
+		out^ = r.last
+		target^ = r.target
+		return
+	}
+	problem: appmodel.Problem
+	appmodel.problem_set(&problem, "The profiles are in use by another command.")
+	refused_part(out, &problem)
 }
 
 // Fails only without memory: a damaged profile folder must not hide the workers,
 // so its problem is in the data.
 reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	read_profiles(r, &r.next, &r.next_target)
+	fresh := read_profiles(r, &r.next, &r.next_target)
 	if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
 	r.next.legacy = r.store.legacy(r.store.user, r.home)
 
@@ -204,14 +225,19 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	if fault == .None {workers.view = view}
 
 	changed := !r.published || r.next_target != r.target || !part_equal(&r.next, &r.last)
-	if r.published && !changed && workers == r.workers {return .Unchanged}
+	readback := fresh && r.pending_create.ticket != 0
+	if r.published && !changed && !readback && workers == r.workers {return .Unchanged}
 	data, made := appmodel.draft_new(draft, Data)
 	if !made {
 		appmodel.problem_set(problem, "Not enough memory.")
 		return .Failed
 	}
 	if changed {
-		r.stamp += 1
+		if !r.published || (r.stamp != 0 && r.stamp < screenfence.MAX_STAMP) {
+			r.stamp += 1
+		} else {
+			r.stamp = 0
+		}
 		r.last = r.next
 		r.target = r.next_target
 	}
@@ -220,6 +246,11 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	data.stamp = r.stamp
 	data.profiles = r.last
 	data.workers = workers
+	if readback {
+		r.readback = r.pending_create
+		r.pending_create = {}
+	}
+	data.creation = creation_readback(&r.readback, &r.last)
 	return .Published
 }
 
@@ -326,6 +357,10 @@ change_workers :: proc(r: ^Reader, verb: u8, key: u64) -> Code {
 
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 	switch action.verb {
+	case VERB_CREATE:
+		when MUTANT != "drop_create" {
+			return u8(create_profile(r, action))
+		}
 	case VERB_USE:
 		return u8(change_catalog(r, .Switch, action.key))
 	case VERB_REMOVE:

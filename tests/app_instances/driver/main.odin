@@ -760,6 +760,10 @@ run :: proc(args: []string) -> int {
 	case "instances": return instances_mode(home)
 	case "stop": return stop_mode(home)
 	case "profiles": return profiles_mode(home)
+	case "profile_bootstrap_reopen", "profile_reopen", "profile_ready_create", "profile_rename", "profile_sync":
+		return profile_mode(home, args[0])
+	case "profile_read": return profile_read(home)
+	case "profile_records": return profile_records()
 	case "workers": return workers_mode(home)
 	case "records": return records()
 	case "session": return kit.session_control({LIVE, WORKERS}, home, args[1])
