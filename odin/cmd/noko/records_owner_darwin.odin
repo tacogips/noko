@@ -23,8 +23,9 @@ package main
 //      directory, the principal, the canonical root and one binding per channel.
 //   2. Child checks the descriptor layout, the held directory and the root,
 //      opens the owner once, then checks that the process lock is held.
-//   3. Child sends one READY frame with an exit code, the owner status and the
-//      directory identity it verified. Parent compares the identity again.
+//   3. Child adopts all data sockets before sending a success READY frame.
+//      READY carries the exit code, owner status and verified directory
+//      identity. Parent compares the identity again.
 //   4. Child pumps the channels with the real service loop. A stop byte or the
 //      close of the control socket ends it, so a vanished parent ends it too.
 //
@@ -685,6 +686,29 @@ ro_reply :: proc(fd: posix.FD, code: Records_Owner_Exit, oerr: owner.Error, devi
 	return ro_send(fd, RO_KIND_READY, body[:], ro_deadline(RO_REPLY_MS)) == .Ok
 }
 
+@(private)
+Ro_Ready :: struct {
+	fd:        posix.FD,
+	device:    u32,
+	inode:     u64,
+	stop:      ^service.Stop,
+	attempted: bool,
+	sent:      bool,
+}
+
+@(private)
+ro_publish_ready :: proc(data: rawptr) -> bool {
+	ready := cast(^Ro_Ready)data
+	ready.attempted = true
+	ready.sent = ro_reply(ready.fd, .Ok, .None, ready.device, ready.inode)
+	when ODIN_TEST {
+		if ready.sent && ro_test_wait_for_stop && !ro_test_await_stop(ready.stop) {
+			return false
+		}
+	}
+	return ready.sent
+}
+
 Ro_Watch :: struct {
 	fd:   posix.FD,
 	stop: ^service.Stop,
@@ -806,23 +830,32 @@ ro_child :: proc(diag: bool) -> Records_Owner_Exit {
 		thread.join(worker)
 		thread.destroy(worker)
 	}
-	if !ro_reply(control.fd, .Ok, .None, cfg.device, cfg.inode) {
-		ro_say(diag, "ready")
-		end_watch(th, &watch)
-		ro_close_data(n)
-		return .Handshake
-	}
 	endpoints: [owner.MAX_CHANNELS]posix.FD
 	for i in 0 ..< n {
 		endpoints[i] = posix.FD(RO_DATA_FD + i)
 	}
-	exit := service.serve(o, endpoints[:n], service.Config{stop = &stop})
+	// lifetime: serve borrows ready only for its synchronous callback.
+	ready := Ro_Ready{fd = control.fd, device = cfg.device, inode = cfg.inode, stop = &stop}
+	exit := service.serve(o, endpoints[:n], service.Config{
+		stop = &stop,
+		ready = ro_publish_ready,
+		ready_data = &ready,
+	})
 	end_watch(th, &watch)
-	if exit == .Failed {
+	if !ready.attempted {
 		ro_say(diag, "serve")
+		_ = ro_reply(control.fd, .Serve, .None, 0, 0)
 		return .Serve
 	}
-	return .Ok
+	if !ready.sent {
+		ro_say(diag, "ready")
+		return .Handshake
+	}
+	if exit == .Stopped || exit == .Drained {
+		return .Ok
+	}
+	ro_say(diag, "serve")
+	return .Serve
 }
 
 // ---- parent ----

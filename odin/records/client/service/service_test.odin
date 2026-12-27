@@ -536,6 +536,57 @@ serve_returns_when_every_client_closes :: proc(t: ^testing.T) {
 }
 
 @(test)
+serve_notifies_only_after_adopting_every_endpoint :: proc(t: ^testing.T) {
+	Ready_Check :: struct {
+		rig:     ^Rig,
+		want:    Exit,
+		calls:   int,
+	}
+	notify :: proc(data: rawptr) -> bool {
+		check := cast(^Ready_Check)data
+		check.calls += 1
+		if check.want == .Failed {
+			return false
+		}
+		for &fd in check.rig.hosts {
+			posix.close(fd)
+			fd = -1
+		}
+		if check.want == .Stopped {
+			request_stop(&check.rig.stop)
+		}
+		return true
+	}
+	tbl := table()
+	for tc in ([?]struct{want: Exit, disconnect: bool, calls: int}{
+		{.Drained, false, 1},
+		{.Stopped, false, 1},
+		{.Failed, false, 1},
+		{.Failed, true, 0},
+	}) {
+		rig := make_rig(t, tbl[:], with_clients = false)
+		if tc.disconnect {
+			posix.close(rig.hosts[2])
+			rig.hosts[2] = -1
+		}
+		if tc.want == .Failed {
+			// Startup failures take precedence even when stop is already set.
+			request_stop(&rig.stop)
+		}
+		check := Ready_Check{rig = rig, want = tc.want}
+		ends := rig.ends
+		rig.ends = {-1, -1, -1}
+		exit := serve(rig.o, ends[:], Config{stop = &rig.stop, ready = notify, ready_data = &check})
+		testing.expect_value(t, exit, tc.want)
+		testing.expect_value(t, check.calls, tc.calls)
+		for fd in ends {
+			testing.expect(t, posix.fcntl(fd, .GETFD) < 0, "service end stayed open")
+		}
+		finish(t, rig)
+	}
+}
+
+@(test)
 bad_arguments_close_every_descriptor :: proc(t: ^testing.T) {
 	tbl := table()
 	rig := make_rig(t, tbl[:1], with_clients = false)

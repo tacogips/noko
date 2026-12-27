@@ -2,6 +2,7 @@
 #+build darwin
 package main
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
@@ -10,6 +11,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import client "../../records/client"
+import service "../../records/client/service"
 import owner "../../records/owner"
 
 // These tests run real files in a private 0700 directory under the isolated
@@ -21,6 +23,19 @@ import owner "../../records/owner"
 
 // Set by tests to run the child in a forked copy without exec.
 ro_inline: proc(args: []string) -> int
+ro_test_wait_for_stop: bool
+
+// Force the parent to close the peers and signal stop before the pump proceeds.
+ro_test_await_stop :: proc(stop: ^service.Stop) -> bool {
+	d := ro_deadline(3000)
+	for intrinsics.atomic_load(&stop.flag) == 0 {
+		if ro_left(d) <= 0 {
+			return false
+		}
+		time.sleep(time.Millisecond)
+	}
+	return true
+}
 
 RO_ALL :: client.Permissions{.Get, .List, .Query, .Set, .Delete, .Page}
 
@@ -370,6 +385,49 @@ records_owner_process_serves_bound_clients_and_persists :: proc(t: ^testing.T) {
 	client.destroy_result(&res)
 	client.close(a2)
 	testing.expect_value(t, records_owner_stop(&h2).code, 0)
+	ro_test_immediate_stop(t)
+}
+
+@(private = "file")
+ro_test_immediate_stop :: proc(t: ^testing.T) {
+	root := ro_test_root(t)
+	defer ro_test_drop(root)
+	base := ro_test_bindings()
+	bindings := [3]client.Binding{base[0], base[1], {workflow = "wf-extra", allowed = RO_ALL}}
+	cfg := ro_test_config(root, bindings[:])
+	h: Records_Owner
+	previous := ro_test_wait_for_stop
+	ro_test_wait_for_stop = true
+	defer ro_test_wait_for_stop = previous
+	start := records_owner_start(&h, cfg)
+	ro_test_wait_for_stop = previous
+	testing.expect_value(t, start, Records_Owner_Error.None)
+	if start != .None {
+		return
+	}
+	clients: [len(bindings)]^client.Client
+	for &c, i in clients {
+		opened, st := records_owner_open_client(&h, i, 5000)
+		testing.expect_value(t, st, client.Status.None)
+		c = opened
+	}
+	for c in clients {
+		client.close(c)
+	}
+	stopped := records_owner_stop(&h)
+	testing.expect_value(t, stopped.code, 0)
+	testing.expect(t, stopped.reaped && !stopped.killed && !stopped.signaled)
+	testing.expect_value(t, records_owner_stop(&h), stopped)
+
+	cfg.create = false
+	reopened: Records_Owner
+	start = records_owner_start(&reopened, cfg)
+	testing.expect_value(t, start, Records_Owner_Error.None)
+	if start == .None {
+		stopped = records_owner_stop(&reopened)
+		testing.expect_value(t, stopped.code, 0)
+		testing.expect(t, stopped.reaped && !stopped.killed && !stopped.signaled)
+	}
 }
 
 @(test)
