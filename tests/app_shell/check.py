@@ -387,10 +387,28 @@ def pixels(driver, directory):
           "100 and 256 runs cost the same")
 
 
+def require_native(records, stderr):
+    equal(records, [{"failure": "None", "frames": 2, "ended": 2, "failed": 0, "shown": 0, "forbidden": 0}],
+          f"the never-visible window, stderr {stderr[-2000:]!r}")
+
+
+def native_diagnostics_selftest():
+    failed = {"failure": "Bad_Config", "frames": 1, "ended": 1, "failed": 0, "shown": 0, "forbidden": 0}
+    sentinel = b"synthetic native refusal diagnostic"
+    try:
+        require_native([failed], sentinel)
+    except AssertionError as error:
+        require(sentinel.decode() in str(error), f"native assertion omitted the diagnostic: {error}")
+    else:
+        raise AssertionError("native assertion accepted a refused run")
+    require_native([dict(failed, failure="None", frames=2, ended=2)], b"")
+
+
 def native(driver, directory):
-    [got] = Box(directory, "native").driver(driver, "native")
-    equal(got, {"failure": "None", "frames": 2, "ended": 2, "failed": 0, "shown": 0, "forbidden": 0},
-          "the never-visible window")
+    native_diagnostics_selftest()
+    box = Box(directory, "native")
+    result = box.run(driver, "native", str(box.base))
+    require_native(harness.read_objects(result.stdout), result.stderr)
 
 
 def status(driver, directory):
