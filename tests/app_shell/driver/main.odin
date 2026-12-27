@@ -197,19 +197,26 @@ pixels :: proc() -> int {
 // ---- native window, never shown ----------------------------------------------
 
 Native :: struct {
-	sh:         ^appshell.Shell, // lifetime: owned by native
-	generation: u64, // of the last counted frame
-	counted:    bool, // a frame of this session
-	reopened:   bool,
-	frames:     int,
-	ended:      int,
-	failed:     int,
-	shown:      int, // turns that saw the window key, main or visible
+	sh:                 ^appshell.Shell, // lifetime: owned by native
+	generation:         u64, // of the last counted frame
+	counted:            bool, // a frame of this session
+	reopened:           bool,
+	frames:             int,
+	ended:              int,
+	failed:             int,
+	shown:              int, // turns that saw the window key, main or visible
+	saw_turn:           bool,
+	last_phase:         window.Resident_Phase,
+	last_attempt:       u64,
+	last_action:        window.Resident_Action,
+	last_ended_attempt: u64,
 }
 
 native_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Resident_Request {
 	n := (^Native)(user)
 	sh := n.sh
+	n.saw_turn = true
+	n.last_phase, n.last_attempt = event.phase, event.attempt
 	#partial switch event.phase {
 	case .Live:
 		if sh.win != nil {
@@ -228,6 +235,7 @@ native_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Reside
 		}
 	case .Ended:
 		n.ended += 1
+		n.last_ended_attempt = event.attempt
 		n.counted = false
 		if event.result.failure != .None {n.failed += 1}
 	case .Idle:
@@ -236,7 +244,9 @@ native_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Reside
 			sh.intents.open = true
 		}
 	}
-	return appshell.shell_turn(event, sh)
+	request := appshell.shell_turn(event, sh)
+	n.last_action = request.action
+	return request
 }
 
 Native_Line :: struct {
@@ -254,6 +264,13 @@ native :: proc() -> int {
 	state := Native{sh = sh}
 	sh.intents.open = true
 	result := window.run_resident_unattended(native_turn, &state)
+	if result.failure != .None {
+		diag := window.result_diag(&result)
+		if len(diag) == 0 {diag = "<empty>"}
+		fmt.eprintfln("native: failure=%v saw_turn=%v last_phase=%v last_attempt=%d last_action=%v reopen_requested=%v last_ended_attempt=%d diag=%q",
+			result.failure, state.saw_turn, state.last_phase, state.last_attempt, state.last_action, state.reopened,
+			state.last_ended_attempt, diag)
+	}
 	written := kit.emit(Native_Line{
 		failure = reflect.enum_string(result.failure), frames = state.frames, ended = state.ended,
 		failed = state.failed, shown = state.shown, forbidden = int(window.unattended_forbidden_count()),
