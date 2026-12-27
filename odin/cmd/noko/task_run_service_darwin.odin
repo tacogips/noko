@@ -22,7 +22,14 @@ TASK_RUN_BUSY_BACKOFF_MAX :: 200 * time.Millisecond
 TASK_RUN_BUSY_WINDOW :: 10 * time.Second
 
 // The preflighted definitions of a workflow and all of its callees.
-Task_Run_Plan :: map[string]tc.Workflow
+Task_Run_Plan :: map[string]Task_Run_Flow
+
+Task_Run_Flow :: struct {
+	workflow: tc.Workflow,
+	height: int,
+	has_select: bool,
+	scoped: bool,
+}
 
 Task_Run :: struct {
 	database: string,
@@ -33,6 +40,7 @@ Task_Run :: struct {
 	renewed:  time.Tick, // taken before the last confirmed lease write
 	visits:   int,
 	stop:     tc.Run_Refusal, // why this owner may no longer write
+	selector_stopped: bool, // includes renewal failures without a specific refusal
 	// The strings borrow arena until synchronous settlement and its retries end.
 	final_record: trl.Run_Record,
 	has_final_record: bool,
@@ -85,30 +93,70 @@ task_run_retry :: proc(message: string, since: time.Tick, window: time.Duration,
 	return true
 }
 
-// Loads and checks a workflow and every callee before anything is written. A
-// repeated name on the current path is a cycle.
-task_run_preflight :: proc(database, name: string, scope: tc.Scope, plan: ^Task_Run_Plan, path: ^[dynamic]string, arena: mem.Allocator) -> string {
+// Loads the whole graph before admission. Each cache entry carries the height
+// and source validity of its entire subtree, including unused branches.
+task_run_preflight :: proc(database, name: string, scope: tc.Scope, plan: ^Task_Run_Plan, path: ^[dynamic]string, arena: mem.Allocator, local_placement: bool) -> string {
 	not_runnable := tc.run_refusal_message(.Not_Runnable)
 	for ancestor in path^ {
 		if ancestor == name {return not_runnable}
 	}
-	if len(path^) >= tc.MAX_WORKFLOW_DEPTH {return not_runnable}
-	if name in plan^ {return ""}
+	remaining := tc.MAX_WORKFLOW_DEPTH - len(path^)
+	if remaining <= 0 {return not_runnable}
+	if cached, found := plan^[name]; found {
+		return "" if cached.height <= remaining else not_runnable
+	}
 	definition, payloads, found, failed := trl.run_workflow(database, name, scope, arena)
 	if failed != "" {return failed}
 	if !found {return not_runnable}
 	workflow, valid := tc.workflow_parse(name, definition, payloads, arena)
 	if !valid {return not_runnable}
-	append(path, name)
+	root := len(path^) == 0
+	if n, err := append(path, name); n != 1 || err != nil {return not_runnable}
 	defer _ = pop(path)
+	flow := Task_Run_Flow{
+		workflow = workflow, height = 1, has_select = workflow.has_select,
+		scoped = task_run_local_source(database, name, definition, payloads, scope, arena),
+	}
 	for step in workflow.steps {
 		callee := step.call.workflow
 		if callee == "" {continue}
-		if refused := task_run_preflight(database, callee, scope, plan, path, arena); refused != "" {return refused}
-		if tc.step_index(plan^[callee], step.call.entry) == tc.NO_STEP {return not_runnable}
+		if refused := task_run_preflight(database, callee, scope, plan, path, arena, local_placement); refused != "" {return refused}
+		child, loaded := plan^[callee]
+		if !loaded || tc.step_index(child.workflow, step.call.entry) == tc.NO_STEP {return not_runnable}
+		flow.height = max(flow.height, child.height + 1)
+		flow.has_select = flow.has_select || child.has_select
+		flow.scoped = flow.scoped && child.scoped
 	}
-	plan^[name] = workflow
+	if root && flow.has_select {
+		if !flow.scoped {return not_runnable}
+		// Refuse before admission opens the writer and creates its owner lock.
+		// Admission still checks the current stored placement under the guard.
+		if !local_placement {return tc.run_refusal_message(.Placement_Unsupported)}
+	}
+	if _, err := map_insert(plan, name, flow); err != nil {return not_runnable}
 	return ""
+}
+
+task_run_local_placement :: proc(task: tc.Json) -> bool {
+	placement, _ := tc.json_get(task, "placement")
+	kind, _ := tc.json_string(placement, "kind")
+	return placement.kind == .Null || kind == "local"
+}
+
+@(private = "file")
+task_run_local_source :: proc(database, name, definition, payloads: string, scope: tc.Scope, arena: mem.Allocator) -> bool {
+	// An explicit scope was already enforced by the original scoped read.
+	if scope != .Any {return true}
+	matches := 0
+	for local_scope in ([2]tc.Scope{.User, .Project}) {
+		def, body, found, failed := trl.run_workflow(database, name, local_scope, arena)
+		if failed != "" {return false}
+		if found {
+			if def != definition || body != payloads {return false}
+			matches += 1
+		}
+	}
+	return matches == 1
 }
 
 // False once a write was refused. No later step may run.
@@ -133,7 +181,6 @@ task_run_check_signal :: proc(run: ^Task_Run) -> bool {
 }
 
 // Renews before every step, which is never later than the heartbeat.
-@(private = "file")
 task_run_renew :: proc(run: ^Task_Run) -> bool {
 	if !task_run_check_signal(run) {return false}
 	delay := TASK_RUN_BUSY_BACKOFF
@@ -148,7 +195,8 @@ task_run_renew :: proc(run: ^Task_Run) -> bool {
 }
 
 @(private = "file")
-task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record) -> bool {
+task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := false) -> bool {
+	if selector && task_run_selector_stop(run) {return false}
 	if record.session == run.owner.session && (record.status == .Completed || record.status == .Failed) {
 		if run.has_final_record {return false}
 		run.final_record = record
@@ -158,7 +206,10 @@ task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record) -> bool {
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
 		failure := trl.run_record(run.database, run.owner, record, task_run_now(), run.arena)
-		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, true) {continue}
+		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, true) {
+			if selector && task_run_selector_stop(run) {return false}
+			continue
+		}
 		return task_run_held(run, failure)
 	}
 }
@@ -175,118 +226,158 @@ task_run_child :: proc(run: ^Task_Run, child, parent, workflow: string) -> bool 
 
 // The canonical stored form of one finished step, members in sorted order.
 @(private = "file")
-task_run_execution :: proc(run: ^Task_Run, execution, step: string, status: tc.Session_Status, output: tc.Json, failure: string) -> string {
-	text := tc.json_text(output, true, run.arena)
+task_run_execution :: proc(run: ^Task_Run, execution, step: string, status: tc.Session_Status, text, failure: string) -> (result: string, ok: bool) {
 	digest := ta.sha256(transmute([]u8)text)
 	hex := "0123456789abcdef"
-	encoded := make([]u8, 2 * len(digest), run.arena)
+	encoded: [2 * size_of(digest)]u8
 	for b, i in digest {
 		encoded[2 * i] = hex[b >> 4]
 		encoded[2 * i + 1] = hex[b & 15]
 	}
 	now := task_run_now()
 	stamp: [tr.TIMESTAMP_BYTES]u8
-	out := strings.builder_make(run.arena)
-	strings.write_string(&out, `{"acceptedOutput":`)
-	strings.write_string(&out, text)
-	strings.write_string(&out, `,"backend":"local","completedAt":`)
-	tc.json_write_string(&out, tr.format_rfc3339(now, .Millis, &stamp))
-	strings.write_string(&out, `,"executionId":`)
-	tc.json_write_string(&out, execution)
-	strings.write_string(&out, `,"failureKind":`)
+	out, err := strings.builder_make(run.arena)
+	if err != nil {return}
+	tc.json_write_part(&out, `{"acceptedOutput":`) or_return
+	tc.json_write_part(&out, text) or_return
+	tc.json_write_part(&out, `,"backend":"local","completedAt":`) or_return
+	tc.json_write_string(&out, tr.format_rfc3339(now, .Millis, &stamp)) or_return
+	tc.json_write_part(&out, `,"executionId":`) or_return
+	tc.json_write_string(&out, execution) or_return
+	tc.json_write_part(&out, `,"failureKind":`) or_return
 	if failure == "" {
-		strings.write_string(&out, "null")
+		tc.json_write_part(&out, "null") or_return
 	} else {
-		tc.json_write_string(&out, failure)
+		tc.json_write_string(&out, failure) or_return
 	}
-	strings.write_string(&out, `,"outputDigest":`)
-	tc.json_write_string(&out, string(encoded))
-	strings.write_string(&out, `,"status":`)
-	tc.json_write_string(&out, tc.SESSION_STATUS_NAMES[status])
-	strings.write_string(&out, `,"stepId":`)
-	tc.json_write_string(&out, step)
-	strings.write_byte(&out, '}')
-	return strings.to_string(out)
+	tc.json_write_part(&out, `,"outputDigest":`) or_return
+	tc.json_write_string(&out, string(encoded[:])) or_return
+	tc.json_write_part(&out, `,"status":`) or_return
+	tc.json_write_string(&out, tc.SESSION_STATUS_NAMES[status]) or_return
+	tc.json_write_part(&out, `,"stepId":`) or_return
+	tc.json_write_string(&out, step) or_return
+	tc.json_write_part(&out, "}") or_return
+	return strings.to_string(out), true
 }
 
 @(private = "file")
-task_run_merge :: proc(variables: ^tc.Variables, output: tc.Json) {
+task_run_merge :: proc(variables: ^tc.Variables, output: tc.Json) -> bool {
+	if len(variables.keys) != len(variables.items) || len(output.keys) != len(output.items) ||
+	   len(output.keys) > max(int) - len(variables.keys) {return false}
+	count := len(variables.keys) + len(output.keys)
+	if reserve(&variables.keys, count) != nil || reserve(&variables.items, count) != nil {return false}
+	// Both arrays have capacity for the entire merge before either is changed.
 	for key, i in output.keys {tc.variables_set(variables, key, output.items[i])}
+	return true
 }
 
 @(private = "file")
-task_run_copy :: proc(variables: ^tc.Variables, arena: mem.Allocator) -> tc.Variables {
-	out := tc.Variables{keys = make([dynamic]string, arena), items = make([dynamic]tc.Json, arena)}
-	task_run_merge(&out, tc.variables_object(variables))
-	return out
+task_run_copy :: proc(variables: ^tc.Variables, arena: mem.Allocator) -> (tc.Variables, bool) {
+	count := len(variables.keys)
+	keys, keys_err := make([dynamic]string, count, arena)
+	if keys_err != nil {return {}, false}
+	items, items_err := make([dynamic]tc.Json, count, arena)
+	if items_err != nil {return {}, false}
+	if copy(keys[:], variables.keys[:]) != count || copy(items[:], variables.items[:]) != count {return {}, false}
+	return {keys = keys, items = items}, true
 }
 
 // Names the nth use of a step. The first keeps the plain name.
 @(private = "file")
-task_run_name :: proc(run: ^Task_Run, session, separator, step: string, use: int) -> string {
-	if use == 1 {return strings.concatenate({session, separator, step}, run.arena)}
-	return fmt.aprintf("%s%s%s.%d", session, separator, step, use, allocator = run.arena)
+task_run_name :: proc(run: ^Task_Run, session, separator, step: string, use: int) -> (string, bool) {
+	suffix: string
+	buffer: [24]u8
+	if use != 1 {suffix = fmt.bprintf(buffer[:], ".%d", use)}
+	name, err := strings.concatenate({session, separator, step, suffix}, run.arena)
+	return name, err == nil
 }
 
 // Runs one session from the entry step to its end. handover is the record of a
 // suspension.
 task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, variables: ^tc.Variables) -> (end: Task_Run_End, handover: string) {
 	if !task_run_record(run, {session = session, status = .Running}) {return .Broken, ""}
-	flow := run.plan[workflow]
-	uses := make([]int, len(flow.steps), run.arena)
-	repeats := make([]int, len(flow.steps), run.arena)
+	flow := run.plan[workflow].workflow
+	uses, uses_err := make([]int, len(flow.steps), run.arena)
+	repeats, repeats_err := make([]int, len(flow.steps), run.arena)
+	if uses_err != nil || repeats_err != nil {return .Broken, ""}
 	for at := entry; at != tc.NO_STEP; {
 		step := flow.steps[at]
 		run.visits += 1
 		if run.visits > tc.MAX_STEP_VISITS || !task_run_renew(run) {return .Broken, ""}
 		uses[at] += 1
-		execution := task_run_name(run, session, ":", step.id, uses[at])
-
-		output: tc.Json
+		execution, named := task_run_name(run, session, ":", step.id, uses[at])
+		if !named {return .Broken, ""}
+		output_text: string
+		staged: tc.Variables
+		view := variables
+		selector := step.node.kind == .Select
 		switch step.node.kind {
 		case .Handover:
 			asked := tc.json_text(step.node.payload, true, run.arena)
-			payload := task_run_execution(run, execution, step.id, .Suspended, {}, "")
+			payload, encoded := task_run_execution(run, execution, step.id, .Suspended, "null", "")
+			if !encoded {return .Broken, ""}
 			if !task_run_record(run, {session = session, payload = payload, handover = asked, status = .Suspended}) {return .Broken, ""}
 			return .Suspended, asked
 		case .Compose:
 			composed, ok := tc.compose(step.node.payload, variables, run.arena)
 			if !ok || composed.kind != .Object {return .Broken, ""}
-			output = composed
-			task_run_merge(variables, output)
+			output_text = tc.json_text(composed, true, run.arena)
+			if !task_run_merge(variables, composed) {return .Broken, ""}
+		case .Select:
+			selection, evaluated := task_run_select(run, step.node, variables)
+			if !evaluated {return .Broken, ""}
+			prepared: bool
+			staged, prepared = tc.stage_selection(variables, selection, run.arena)
+			if !prepared {return .Broken, ""}
+			view = &staged
+			output_text = selection.canonical
 		}
 
 		again := false
-		if step.loop.limit > 0 && !tc.converged(step.loop, variables, run.arena) {
+		converged := true
+		if step.loop.limit > 0 {
+			converged = tc.selection_converged(step.loop, view) if selector else tc.converged(step.loop, view, run.arena)
+		}
+		if !converged {
 			repeats[at] += 1
 			if repeats[at] >= step.loop.limit {
-				payload := task_run_execution(run, execution, step.id, .Failed, output, tc.LOOP_NOT_CONVERGING)
-				if !task_run_record(run, {session = session, payload = payload, failure = tc.LOOP_NOT_CONVERGING, status = .Failed}) {return .Broken, ""}
+				payload, encoded := task_run_execution(run, execution, step.id, .Failed, output_text, tc.LOOP_NOT_CONVERGING)
+				if !encoded || !task_run_record(run, {session = session, payload = payload, failure = tc.LOOP_NOT_CONVERGING, status = .Failed}, selector) {return .Broken, ""}
 				return .Not_Converging, ""
 			}
 			again = true
 		}
 		record := trl.Run_Record{session = session, status = .Running}
-		record.payload = task_run_execution(run, execution, step.id, .Completed, output, "")
+		payload, encoded := task_run_execution(run, execution, step.id, .Completed, output_text, "")
+		if !encoded {return .Broken, ""}
+		record.payload = payload
 		calls := step.call.workflow != "" && !again
 		child := ""
 		if calls {
-			child = task_run_name(run, session, ".", step.id, uses[at])
+			child_named: bool
+			child, child_named = task_run_name(run, session, ".", step.id, uses[at])
+			if !child_named {return .Broken, ""}
 			record.nested_key = child
 		}
-		if !task_run_record(run, record) {return .Broken, ""}
+		recorded := task_run_record(run, record, selector)
+		if selector {
+			if !tc.publish_selection(variables, &staged, true, run.stop, recorded) {return .Broken, ""}
+		} else if !recorded {
+			return .Broken, ""
+		}
 		if again {
 			at = step.loop.to
 			continue
 		}
 		if calls {
-			if !task_run_child(run, child, session, step.call.workflow) {return .Broken, ""}
-			inner := task_run_copy(variables, run.arena)
-			first := tc.step_index(run.plan[step.call.workflow], step.call.entry)
+			inner, copied := task_run_copy(variables, run.arena)
+			if !copied || (selector && task_run_selector_stop(run)) ||
+			   !task_run_child(run, child, session, step.call.workflow) {return .Broken, ""}
+			first := tc.step_index(run.plan[step.call.workflow].workflow, step.call.entry)
 			child_end, asked := task_run_session(run, child, step.call.workflow, first, &inner)
 			switch child_end {
 			case .Completed:
-				task_run_merge(variables, tc.variables_object(&inner))
+				if !task_run_merge(variables, tc.variables_object(&inner)) {return .Broken, ""}
 			case .Suspended:
 				if !task_run_record(run, {session = session, handover = asked, status = .Suspended}) {return .Broken, ""}
 				return .Suspended, asked

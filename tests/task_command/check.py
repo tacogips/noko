@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -36,15 +37,25 @@ UNIT = ["taskcommand.every_guard_of_a_decision_refuses",
         "taskcommand.run_admission_and_settlement_refuse_without_effect",
         "taskcommand.run_definitions_and_projection_are_strict",
         "taskcommand.run_rerun_close_and_recovery_are_guarded",
-        "taskcommand.run_stored_version_and_lease_policy_are_strict"]
+        "taskcommand.run_stored_version_and_lease_policy_are_strict",
+        "taskcommand.registered_select",
+        "taskcommand.selector_preflight_rejects_unpinned_or_ambiguous_nodes",
+        "taskcommand.selector_pins_config_and_publishes_only_committed_output",
+        "taskcommand.selector_bounds_and_stop",
+        "taskcommand.selector_allocations_fail_closed"]
 RUN_MODEL = "tests/task_command/TaskRun.qnt"
 RUN_PROOF = "odin/taskcommand/proofs/TaskRun.lean"
 RUN_OBSERVED = ("state", "version", "expected", "fence", "preflight", "fenceOk", "secretOk", "live", "status",
                 "prior", "authorized", "cancel", "unexpired", "reserved", "reconciled", "superseded", "orphan", "exit",
-                "writes", "reason")
+                "writes", "reason", "selector", "stopped", "staged", "inputCount", "matchedCount", "selected",
+                "publications", "closes")
 RUN_DECIDE = "odin/taskcommand/run_decide.odin"
 RUN_GUARD = "f.fence_matches && "
 RUN_PREDICTED = ("fence_run", 4)
+SELECT_SOURCE = "odin/taskcommand/run_data.odin"
+SELECT_GUARD = "if ds.check_config(.Select, pinned, context.allocator) != .None {return \"\", false}"
+SELECT_BYPASS = SELECT_GUARD.replace("if ds.check_config", 'if pinned != `{"itmes":[]}` && ds.check_config')
+SELECT_PREDICTED = ("invalid_config_run", 1)
 STORE_UNIT = ["reconcilestore.run_store_refuses_duplicate_start_and_stale_settlement",
               "reconcilestore.run_store_closes_cancellation_and_recovers_fenced_owners"]
 
@@ -59,7 +70,10 @@ def main():
     need(bool(os.environ.get("RAVEN_RUN_DIR")), "run through .raven/raven builds run")
     work = Path(os.environ["RAVEN_RUN_DIR"]).resolve() / "task-command"
     work.mkdir(mode=0o700)
-    print(f"Logs: {work}", flush=True)
+    # Raven reclaims successful scratch. Retain the complete commands, exit
+    # statuses and replay witnesses separately from binaries and private stores.
+    evidence = Path(tempfile.mkdtemp(prefix="task-command-evidence.", dir=ROOT / ".raven")).resolve()
+    print(f"Logs: {evidence}", flush=True)
     scratch = work / "tmp"
     scratch.mkdir(mode=0o700)
     env = dict(os.environ, TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
@@ -67,14 +81,14 @@ def main():
     def run(name, argv, expect_fail=False):
         done = subprocess.run([str(a) for a in argv], cwd=ROOT, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="backslashreplace", timeout=1800)
-        log = work / f"{name}.log"
-        log.write_text(done.stdout + f"\nexit status: {done.returncode}\n", encoding="utf-8")
+        log = evidence / f"{name}.log"
+        log.write_text(repr([str(a) for a in argv]) + "\n" + done.stdout + f"\nexit status: {done.returncode}\n", encoding="utf-8")
         passed = done.returncode != 0 if expect_fail else done.returncode == 0
         need(passed, f"{name} exited {done.returncode}, log {log}\n{done.stdout[-3000:]}")
         return done.stdout
 
     deps = [sys.executable, "-B", ".agents/skills/odin-package-design/scripts/deps.py"]
-    run("deps-pure", [*deps, "odin/taskcommand", "--forbid", "odin/cmd", "--forbid", "odin/runstore",
+    run("deps-pure", [*deps, "odin/taskcommand", "--require", "odin/datastep", "--forbid", "odin/cmd", "--forbid", "odin/runstore",
                       "--forbid", "odin/taskreconcile", "--forbid", "vendor"])
     run("deps-local", [*deps, "odin/taskreconcile/local", "--require", "odin/taskcommand", "--forbid", "odin/cmd"])
     run("deps-host", [*deps, "odin/cmd/noko", "--require", "odin/taskcommand", "--require", "odin/taskreconcile/local"])
@@ -108,7 +122,7 @@ def main():
     run("quint-check", [".raven/raven", "quint", "check", MODEL])
 
     def traces(label, args):
-        out = work / label
+        out = evidence / label
         out.mkdir()
         name = "{test}-{seq}.itf.json" if args[0] == "test" else "{seq}.itf.json"
         run(f"quint-{label}", ["quint", *args, "--out-itf", out / name])
@@ -129,11 +143,14 @@ def main():
             return "1" if v else "0"
         return v["#bigint"] if isinstance(v, dict) else str(v)
 
-    def diverges(binary, path, observed=OBSERVED):
+    def diverges(binary, path, observed=OBSERVED, log=None):
         """The first differing state index and a description, or None."""
         states = json.loads(path.read_text())["states"]
         lines = "".join(f"{s['inp']['op']}\n" for s in states)
         done = subprocess.run([str(binary)], input=lines, capture_output=True, text=True, timeout=300)
+        if log:
+            log.write_text(f"{binary} < {path}\n{lines}\n{done.stdout}{done.stderr}"
+                           f"exit status: {done.returncode}\n", encoding="utf-8")
         got = done.stdout.splitlines()
         need(done.returncode == 0 and len(got) == len(states), f"{path.name}: replay exit {done.returncode}")
         for index, (state, line) in enumerate(zip(states, got)):
@@ -150,10 +167,16 @@ def main():
             bad = diverges(replay, path)
             need(bad is None, bad and bad[1])
 
-    tree = work / "mutant"
-    shutil.copytree(ROOT / "odin/taskcommand", tree / "odin/taskcommand",
-                    ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
-    shutil.copytree(ROOT / "tests/task_command/replay", tree / "tests/task_command/replay")
+    def mutant_tree(name, runner):
+        tree = work / name
+        for package in ("taskcommand", "datastep"):
+            relative = Path("odin") / package
+            shutil.copytree(ROOT / relative, tree / relative, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
+        relative = Path("tests/task_command") / runner
+        shutil.copytree(ROOT / relative, tree / relative)
+        return tree
+
+    tree = mutant_tree("mutant", "replay")
     source = tree / DECIDE
     body = source.read_text()
     need(body.count(GUARD) == 1, "the fence mutant no longer matches the source")
@@ -162,7 +185,7 @@ def main():
     run("mutant-build", ["odin", "build", tree / "tests/task_command/replay", *check_modes.plain(), f"-out:{binary}"])
     witness = [p for p in directed if p.name.startswith(PREDICTED[0])]
     need(bool(witness), "the predicted witness is missing")
-    bad = diverges(binary, witness[0])
+    bad = diverges(binary, witness[0], log=evidence / "mutant-replay.log")
     need(bad is not None and bad[0] == PREDICTED[1], f"the fence mutant did not fail as predicted: {bad}")
 
     run("deps-run-replay", [*deps, "tests/task_command/run_replay", "--require", "odin/taskcommand",
@@ -195,10 +218,7 @@ def main():
             bad = diverges(replay, path, RUN_OBSERVED)
             need(bad is None, bad and bad[1])
 
-    tree = work / "run-mutant"
-    shutil.copytree(ROOT / "odin/taskcommand", tree / "odin/taskcommand",
-                    ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
-    shutil.copytree(ROOT / "tests/task_command/run_replay", tree / "tests/task_command/run_replay")
+    tree = mutant_tree("run-mutant", "run_replay")
     source = tree / RUN_DECIDE
     body = source.read_text()
     need(body.count(RUN_GUARD) == 1, "the lease mutant no longer matches the source")
@@ -207,8 +227,29 @@ def main():
     run("run-mutant-build", ["odin", "build", tree / "tests/task_command/run_replay", *check_modes.plain(), f"-out:{binary}"])
     witness = [p for p in run_directed if p.name.startswith(RUN_PREDICTED[0])]
     need(bool(witness), "the predicted run witness is missing")
-    bad = diverges(binary, witness[0], RUN_OBSERVED)
+    bad = diverges(binary, witness[0], RUN_OBSERVED, evidence / "run-mutant-replay.log")
     need(bad is not None and bad[0] == RUN_PREDICTED[1], f"the lease mutant did not fail as predicted: {bad}")
+
+    tree = mutant_tree("selector-mutant", "run_replay")
+    source = tree / SELECT_SOURCE
+    healthy = (ROOT / SELECT_SOURCE).read_bytes()
+    body = source.read_text()
+    need(body.count(SELECT_GUARD) == 1, "the selector mutant no longer matches the source")
+    source.write_text(body.replace(SELECT_GUARD, SELECT_BYPASS))
+    binary = tree / "replay-bin"
+    run("selector-mutant-build",
+        ["odin", "build", tree / "tests/task_command/run_replay", *check_modes.plain(), f"-out:{binary}"])
+    witness = [p for p in run_directed if p.name.startswith(SELECT_PREDICTED[0])]
+    need(bool(witness), "the predicted selector witness is missing")
+    clean_log = evidence / "selector-replay.log"
+    bad = diverges(replay, witness[0], RUN_OBSERVED, clean_log)
+    need(bad is None, bad and bad[1])
+    mutant_log = evidence / "selector-mutant-replay.log"
+    bad = diverges(binary, witness[0], RUN_OBSERVED, mutant_log)
+    need(bad is not None and bad[0] == SELECT_PREDICTED[1], f"selector mutant diverged at the wrong state: {bad}")
+    with mutant_log.open("a") as log:
+        print(bad[1], file=log)
+    need((ROOT / SELECT_SOURCE).read_bytes() == healthy, "the selector mutant changed production")
 
     binaries = []
     for mode in check_modes.select(("none", "speed")):
@@ -217,8 +258,10 @@ def main():
                               "-vet-packages:main,taskcommand,reconcilestore", f"-o:{mode}", f"-out:{binary}"])
         binaries.append(binary)
     print(run("process", [sys.executable, "-B", "tests/task_command/process.py", work / "process", *binaries]))
+    print(run("selector-process", [sys.executable, "-B", "tests/task_command/data_process.py",
+                                   work / "selector-process", *binaries]))
     print(f"task command passed: {len(directed) + len(run_directed)} directed and "
-          f"{len(seeded) + len(run_seeded)} seeded traces, 2 mutants")
+          f"{len(seeded) + len(run_seeded)} seeded traces, 3 mutants")
 
 
 if __name__ == "__main__":

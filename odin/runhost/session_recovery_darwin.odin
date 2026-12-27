@@ -365,6 +365,8 @@ recovery_drive :: proc(run: ^Recovery_Run, start, budget: int) -> Recovery_End {
 		message, delivered, pending := pending_message(run, step.id)
 		output: tc.Json
 		switch step.node.kind {
+		case .Select:
+			return {} // selector graphs are refused in load_flow
 		case .Handover:
 			if !pending {return {.Suspended, EXIT_SUSPENDED, commit(run, "", .Suspended, "", step.id, "")}}
 			output = delivered
@@ -414,7 +416,7 @@ load_flow :: proc(run: ^Recovery_Run, req: Recovery_Request) -> (refusal: string
 	definition, payloads, found, failed := req.load(req.database, name, req.scope, run.a)
 	if failed != "" || !found {return NOT_FOUND_DEFINITION}
 	flow, valid := tc.workflow_parse(name, definition, payloads, run.a)
-	if !valid {return UNSUPPORTED_ROUTE}
+	if !valid || flow.has_select {return UNSUPPORTED_ROUTE}
 	for step in flow.steps {
 		if step.call.workflow != "" {return UNSUPPORTED_ROUTE}
 	}
