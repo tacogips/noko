@@ -186,6 +186,11 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 			confirmed = true
 		}
 		s.published = eventquery.may_publish(true, confirmed, a.projected, int(s.reads))
+		when MUTANT == "confirm" {
+			if !a.confirmed && !a.projected {
+				s.published = true
+			}
+		}
 		s.failed = !s.published
 		s.granted = false
 	case .Interrupt:
@@ -196,8 +201,12 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		s.published = false
 		s.failed = true
 	case .Finish:
-		if s.granted || s.finished {
+		finish := Action{.Finish, 0, 0, true, false, false}
+		if s.granted || a != finish {
 			return false
+		}
+		if s.finished {
+			return true
 		}
 		s.finished = true
 	}

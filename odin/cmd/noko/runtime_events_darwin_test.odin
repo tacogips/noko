@@ -140,6 +140,23 @@ unconfirmed_page_is_a_resolver_error_with_null_data :: proc(t: ^testing.T) {
 	testing.expect(t, !strings.contains(text, "CANARY") && !strings.contains(text, "store") && !strings.contains(text, "headRevision\":\"5"), text)
 	testing.expect_value(t, fake.calls, 1)
 	testing.expect_value(t, server.session.read, rs.Read_State.Unavailable)
+
+	// Exercise the mounted resolver directly. Transport discards error values.
+	direct_fake := Fake_Events{page = two_row_page()}
+	direct: Events_Server
+	events_request_server(t, &direct, &direct_fake)
+	projections := 0
+	direct.projection = mem.Allocator{refusing_projection, &projections}
+	args := [2]gql.Field_Value{{"after", gql.v_int(0)}, {"limit", gql.v_int(2)}}
+	resolve := direct.schema.schema.queries[0].resolve
+	testing.expect(t, rs.rs_check(&direct.session, true))
+	value, error := resolve(&direct, events_principal(&direct), .Query, "sessionEvents", gql.v_obj(args[:]), context.allocator)
+	testing.expect_value(t, projections, 0)
+	testing.expect_value(t, error, gql.Resolver_Error.Failed)
+	testing.expect(t, value.kind == .Absent && value.s == "" && value.items == nil && value.fields == nil)
+	testing.expect_value(t, direct_fake.calls, 1)
+	testing.expect_value(t, direct.reads, 1)
+	testing.expect_value(t, direct.session.read, rs.Read_State.Unavailable)
 }
 
 // Refuses every allocation and counts the refusals.

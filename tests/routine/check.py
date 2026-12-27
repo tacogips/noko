@@ -8,6 +8,7 @@ under the per-user temporary directory, removed at exit. Nothing is
 scheduled, launched or sent. Loopback requests stay on 127.0.0.1.
 """
 import atexit
+import copy
 import hashlib
 import json
 import os
@@ -800,6 +801,64 @@ for number, (fault, released) in enumerate(TRACES.items()):
     replayed = ok(LATE, *create, binary=FAULTY, extra={"NOKO_ROUTINE_FAULT": fault})
     require(rows(LATE) == one and replayed["id"] in [row[0] for row in one[0]], f"{fault}: replay wrote again")
 
+def replay_refusal(status, reply, before, after, routine_id):
+    """Identify the first broken condition of a committed replay."""
+    if status != 200:
+        return "status"
+    if not isinstance(reply, dict) or "errors" in reply:
+        return "errors"
+    data = reply.get("data")
+    change = data.get("setRoutineStatus") if isinstance(data, dict) else None
+    if not isinstance(change, dict) or change.get("accepted") is not True:
+        return "accepted"
+    routine = change.get("routine")
+    if not isinstance(routine, dict):
+        return "routine"
+    if not isinstance(routine.get("routineId"), str) or routine["routineId"] != routine_id:
+        return "identity"
+    if before != after:
+        return "rows"
+    return None
+
+
+def check_replay_refusals(reply, snapshot, routine_id, other_id):
+    for fault in ("wrong", "missing", "numeric", "missing routine", "null routine",
+                  "false accepted", "numeric accepted", "errors", "status", "rows"):
+        changed, after, status = copy.deepcopy(reply), snapshot, 200
+        change = changed["data"]["setRoutineStatus"]
+        expected = "identity"
+        if fault == "wrong":
+            change["routine"]["routineId"] = other_id
+        elif fault == "missing":
+            del change["routine"]["routineId"]
+        elif fault == "numeric":
+            change["routine"]["routineId"] = 1
+        elif fault == "missing routine":
+            del change["routine"]
+            expected = "routine"
+        elif fault == "null routine":
+            change["routine"] = None
+            expected = "routine"
+        elif fault.endswith("accepted"):
+            change["accepted"] = False if fault == "false accepted" else 1
+            expected = "accepted"
+        elif fault == "errors":
+            changed["errors"] = []
+            expected = fault
+        elif fault == "status":
+            status = 500
+            expected = fault
+        elif fault == "rows":
+            after = ([], snapshot[1])
+            expected = fault
+        if fault in ("wrong", "missing"):
+            require(status == 200 and "errors" not in changed and after == snapshot,
+                    f"{fault}: old replay assertion must accept the same reply")
+        require(replay_refusal(status, changed, snapshot, after, routine_id) == expected,
+                f"{fault}: replay must refuse on {expected}")
+    require(replay_refusal(200, reply, snapshot, snapshot, routine_id) is None, "untouched replay refused")
+
+
 # The same release under the loopback host.
 for number, fault in enumerate(("fail-close", "fail-cleanup", "fail-roots")):
     first = 70 + 3 * number
@@ -812,11 +871,20 @@ for number, fault in enumerate(("fail-close", "fail-cleanup", "fail-roots")):
     status, payload, _ = ask(LATE, tail, activate, binary=FAULTY, extra=injected, variables=wanted)
     require(extensions(payload) == {"code": "ROUTINE_IO_FAILURE", "reason": "committed-unreleased"},
             f"{fault}: late release over HTTP {payload}")
-    require(ok(LATE, "inspect", paused["id"])["revision"] == "3", f"{fault}: the commit is kept")
+    rid = paused["id"]
+    committed = ok(LATE, "inspect", rid)
+    require(committed["id"] == rid and committed["revision"] == "3" and committed["status"].upper() == "ACTIVE",
+            f"{fault}: the active revision 3 commit is kept")
     once = rows(LATE)
     status, payload, _ = ask(LATE, tail, activate, binary=FAULTY, extra=injected, variables=wanted)
-    require(status == 200 and "errors" not in json.loads(payload) and rows(LATE) == once,
-            f"{fault}: replay over HTTP {status} {payload}")
+    reply = json.loads(payload)
+    refusal_reason = replay_refusal(status, reply, once, rows(LATE), wanted["input"]["routineId"])
+    require(refusal_reason is None, f"{fault}: replay refused on {refusal_reason}, HTTP {status} {payload}")
+    require(ok(LATE, "inspect", rid) == committed, f"{fault}: replay changed the committed routine")
+    other = next(row[0] for row in once[0] if row[0] != rid)
+    check_replay_refusals(reply, once, rid, other)
+    print(f"{fault}: unchanged routine replay accepted and altered reply refused on identity")
+
 
 # A due routine is not reported eligible when its admission cannot be released.
 DUE = new_root("due")

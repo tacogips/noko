@@ -210,6 +210,11 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 			read_ok = true
 		}
 		s.published = modelquery.may_publish(true, read_ok, a.projected, int(s.reads))
+		when MUTANT == "publishfail" {
+			if !a.read_ok && !a.projected {
+				s.published = true
+			}
+		}
 		s.failed = !s.published
 		s.granted = false
 		if !rs.rs_settle(&s.sess, s.published) {
@@ -228,8 +233,12 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 			return false
 		}
 	case .Finish:
-		if s.granted || s.finished {
+		finish := Action{.Finish, true, true, true, true, false, false}
+		if s.granted || a != finish {
 			return false
+		}
+		if s.finished {
+			return rs.rs_invariant(&s.sess)
 		}
 		if !rs.rs_finish(&s.sess, true) {
 			return false

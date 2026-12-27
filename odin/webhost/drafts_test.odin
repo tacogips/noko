@@ -165,6 +165,16 @@ ready :: proc(t: ^testing.T, e: ^Editor, f: ^Fake, source: string, loc := #calle
 	return id, strings.clone(member_of(reply, "revision"), context.temp_allocator)
 }
 
+@(test)
+editor_draft_launch_recovery :: proc(t: ^testing.T) {
+	check_refused_starts(t)
+}
+
+@(test)
+editor_draft_save_recovery :: proc(t: ^testing.T) {
+	check_saves(t)
+}
+
 @(private)
 check_drafts :: proc(t: ^testing.T) {
 	check_refused_starts(t)
@@ -265,15 +275,25 @@ check_refused_starts :: proc(t: ^testing.T) {
 	_ = send(t, e, "POST", DRAFTS_URL, `{"sourceId":"new","description":"x"}`, 503)
 	nothing_started(t, e, &fake)
 	_ = send(t, e, "GET", DRAFTS_URL + "/0123456789abcdef0123456789abcdef", "", 404)
+	source_bytes_are(t, e, "demo", SOURCE)
+	fake.refuse = .Ok
+	id := begin(t, e, "new")
+	_ = act(t, e, id, "discard", `{}`, 200)
+	answer_with(e, &fake, doc_of("new", "s", GOOD_NODE))
+	testing.expect_value(t, fake.starts, 1)
+	for d in e.drafts.store.drafts {
+		testing.expect(t, !d.live)
+	}
 	editor_close(e)
 	testing.expect_value(t, fake.stops, 1)
 
-	read_only, opened := editor_open({root, false}, "team", 2, context.allocator, fake_drafter(&fake))
+	read_only_fake: Fake
+	read_only, opened := editor_open({root, false}, "team", 2, context.allocator, fake_drafter(&read_only_fake))
 	testing.expect(t, opened)
 	if opened {
 		denied := send(t, read_only, "POST", DRAFTS_URL, `{"sourceId":"new","description":"x"}`, 403)
 		testing.expect_value(t, member_of(denied, "error"), "write_denied")
-		nothing_started(t, read_only, &fake)
+		nothing_started(t, read_only, &read_only_fake)
 		editor_close(read_only)
 	}
 

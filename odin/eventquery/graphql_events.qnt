@@ -140,6 +140,18 @@ module graphql_events {
   val inv = atMostOneRead and publishNeedsRead and grantNeedsRead and noPublishAndFail
 
   // Deterministic witnesses.
+  run reachableFailedReadTest =
+    init.then(check(1, 2, true)).then(dispatch).then(settle(false, false))
+      .expect(not(published) and not(granted) and failed and reads == 1)
+  run skippedTerminalRepeatTest =
+    init.then(finish).then(step).then(step)
+      .expect(finished and not(published) and not(failed) and reads == 0)
+  run publishedTerminalRepeatTest =
+    init.then(check(1, 2, true)).then(dispatch).then(settle(true, true)).then(finish).then(step).then(step)
+      .expect(finished and published and not(failed) and reads == 1)
+  run failedTerminalRepeatTest =
+    init.then(check(1, 2, true)).then(dispatch).then(settle(false, false)).then(finish).then(step).then(step)
+      .expect(finished and not(published) and failed and reads == 1)
   run successTest =
     init.then(check(0, 32, true)).then(dispatch).then(settle(true, true)).then(finish)
       .expect(published and not(failed) and reads == 1 and finished)

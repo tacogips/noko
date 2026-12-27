@@ -9,6 +9,7 @@ credential or network. Only loopback is used. Each child is owned, bounded and
 reaped. Standard library only.
 """
 import contextlib
+import fcntl
 import hashlib
 import http.client
 import io
@@ -16,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +63,7 @@ REPLY_BODY = 2 * 1024 * 1024
 DISCARD_SECONDS = 10
 ABANDON_SECONDS = 30
 AGENT_DEADLINE_MS = "1000"
+CUSTODY_SECONDS = 10
 
 
 # An omitted `detail` adds nothing to a message; a supplied one may be falsey.
@@ -128,6 +131,13 @@ class Agent:
     def __init__(self, root):
         self.dir = root / "agent"
         self.dir.mkdir(mode=0o700)
+        self.lock = self.dir / "fixture.lock"
+        self.closed = self.dir / "closed"
+        fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            self.identity = self.lock_identity(os.fstat(fd))
+        finally:
+            os.close(fd)
         self.exe = self.dir / "claude"
         interpreter = sys.executable
         head = f"#!{interpreter}" if len(interpreter) < 100 and " " not in interpreter else \
@@ -138,6 +148,49 @@ class Agent:
         # Every agent and agent child that a successful read has named. A later
         # failed read takes nothing from it.
         self.known = set()
+
+    @staticmethod
+    def lock_identity(info):
+        check(stat.S_ISREG(info.st_mode), "fixture custody: lock is not a regular file")
+        return info.st_dev, info.st_ino
+
+    def lock_busy(self, deadline):
+        while True:
+            try:
+                fd = os.open(self.lock, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    identity = self.lock_identity(os.fstat(fd))
+                    check(identity == self.identity == self.lock_identity(self.lock.lstat()),
+                          "fixture custody: lock identity changed")
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return True
+                    check(identity == self.lock_identity(self.lock.lstat()), "fixture custody: lock was replaced")
+                    return False
+                finally:
+                    os.close(fd)
+            except InterruptedError:
+                check(time.monotonic() < deadline, "fixture custody: interrupted lock probe expired")
+
+    def observe_holder(self, witness=lambda: True):
+        end = time.monotonic() + CUSTODY_SECONDS
+        wait(lambda: time.monotonic() < end and witness() and self.lock_busy(end),
+             "fixture custody contention", CUSTODY_SECONDS)
+
+    def publish_closed(self):
+        end = time.monotonic() + CUSTODY_SECONDS
+        while True:
+            try:
+                self.closed.touch(mode=0o600)
+                return
+            except InterruptedError:
+                check(time.monotonic() < end, "fixture custody: interrupted marker expired")
+
+    def prove_released(self, seconds=CUSTODY_SECONDS):
+        end = time.monotonic() + seconds
+        check(self.closed.is_file(), "fixture custody: closed marker is missing")
+        wait(lambda: time.monotonic() < end and not self.lock_busy(end), "fixture custody release", seconds)
 
     def say(self, answer, scenario="ok"):
         path = self.dir / "answer.txt"
@@ -197,17 +250,19 @@ class Server:
 
     def __init__(self, fixture, args):
         self.fixture = fixture
-        self.process = self.popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
-                                  cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE)
-        self.owned = Owned(self.process, "draft host")
+        self.owned = None
+        self.kept_folders = []
         try:
+            self.process = self.popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
+                                      cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE)
+            self.owned = Owned(self.process, "draft host")
             self.port = self.announce(self.process.stdout.fileno(), seconds=PROCESS_LIMIT)
             status, body = self.raw("GET", BASE + "bootstrap", {})
             check(status == 200, f"bootstrap: status {status}, wanted 200")
             self.token = decode_reply(body)["csrfToken"]
         except BaseException as error:
-            self.owned.release(error)
+            self.finish(error, graceful=False)
             raise
 
     def __enter__(self):
@@ -218,20 +273,33 @@ class Server:
     gone_seconds = 15
 
     def __exit__(self, _kind, error, _trace):
-        """Releases the server on every way out. After a failed step it first asks
-        for the ordinary shutdown, which stops the agents, and then proves that
-        the known processes and the turn folders are gone, also when the server
-        had already exited. Only the server is ever signalled."""
+        self.finish(error)
+
+    def finish(self, error, graceful=True):
+        """Release the host and prove fixture custody, even after failed drains."""
         left = []
         try:
-            if error is not None:
+            if self.owned is not None and graceful:
                 self.shut_down(left)
         finally:
-            self.owned.release(error)
-        if error is not None:
-            self.prove_gone(left)
-            if left:
-                raise AssertionError(f"incomplete cleanup after a failure: {'; '.join(left)}") from error
+            try:
+                self.fixture.agent.publish_closed()
+            except BaseException as failure:
+                left.append(f"fixture custody marker failed: {failure}")
+            finally:
+                try:
+                    if self.owned is not None:
+                        self.owned.release()
+                except BaseException as failure:
+                    left.append(f"host release failed: {type(failure).__name__}: {failure}")
+                finally:
+                    try:
+                        self.fixture.agent.prove_released()
+                    except BaseException as failure:
+                        left.append(f"fixture custody not released: {failure}")
+                    self.prove_gone(left)
+        if left:
+            raise AssertionError(f"incomplete cleanup after a failure: {'; '.join(left)}") from error
 
     def shut_down(self, left):
         """Nothing that fails to be observed here holds back the request."""
@@ -246,13 +314,18 @@ class Server:
             left.append(f"server state unknown: {type(failure).__name__}")
         try:
             self.process.send_signal(signal.SIGINT)
-            self.process.communicate(timeout=PROCESS_LIMIT)
+            self.process.communicate(timeout=self.gone_seconds)
+            check(self.process.returncode == 0, "graceful shutdown exited unsuccessfully", self.process.returncode)
         except BaseException as failure:
             left.append(f"no graceful shutdown: {type(failure).__name__}")
 
     def prove_gone(self, left):
-        # The server has been reaped, so no record can follow this read. It also
-        # sees an agent child that was named only during the shutdown.
+        if self.owned is not None:
+            streams = (getattr(self.process, "stdin", None), self.process.stdout, self.process.stderr)
+            if (self.process.returncode is None or self.owned.records != [self.process.returncode]
+                    or any(stream is not None and not stream.closed for stream in streams)):
+                left.append("host terminal record or pipe closure missing")
+        # Include agents first recorded during shutdown.
         try:
             self.fixture.agent.records()
         except BaseException as failure:
@@ -265,8 +338,8 @@ class Server:
             left.append(f"processes {sorted(known)} are not proved gone: {type(failure).__name__}")
         try:
             folders = self.fixture.turn_folders()
-            if folders:
-                left.append(f"turn folders are left: {folders}")
+            if folders != self.kept_folders:
+                left.append(f"turn folders are left: {folders}, expected {self.kept_folders}")
         except BaseException as failure:
             left.append(f"turn folders unreadable: {type(failure).__name__}")
 
@@ -330,10 +403,17 @@ class Server:
         return success(self.act(draft["draftId"], verb, value), draft["sourceId"], state, editable)
 
     def stop(self):
-        self.process.send_signal(signal.SIGINT)
-        out, err = self.process.communicate(timeout=PROCESS_LIMIT)
-        check(self.process.returncode == 0 and out == b"", "clean shutdown", self.process.returncode)
-        return err
+        try:
+            self.process.send_signal(signal.SIGINT)
+            out, err = self.process.communicate(timeout=PROCESS_LIMIT)
+            check(self.process.returncode == 0 and out == b"", "clean shutdown", self.process.returncode)
+            return err
+        except BaseException as error:
+            try:
+                self.fixture.agent.publish_closed()
+            except BaseException as failure:
+                raise AssertionError(f"fixture custody marker failed: {failure}") from error
+            raise
 
 
 def draft_id(value):
@@ -644,6 +724,12 @@ class _Evidence:
         # Processes that the record file names and no read has returned yet.
         self.written = set()
 
+    def publish_closed(self):
+        self.closed = True
+
+    def prove_released(self):
+        check(self.closed, "control: custody checked before closure")
+
     def records(self):
         if self.unreadable is not None:
             raise self.unreadable
@@ -655,11 +741,12 @@ class _Evidence:
         return self.folders
 
 
-def _leave(host, evidence, alive=lambda pid: False):
+def _leave(host, evidence, alive=lambda pid: False, kept=None):
     """Runs the exit of a `Server` around a failed step: (cause, what it raised)."""
     server = Server.__new__(Server)
     server.fixture, server.process = evidence, host
     server.owned = Owned(host, "control")
+    server.kept_folders = [] if kept is None else kept
     server.alive, server.gone_seconds = alive, 0.2
     cause, raised = Interrupted(), None
     try:
@@ -679,6 +766,27 @@ def _incomplete(cause, raised, text, what):
 
 def check_exit(work):
     probed = []
+
+    class DrainFault(_Host):
+        def communicate(self, timeout):
+            raise OSError("drain")
+
+        def wait(self, timeout):
+            return self.returncode
+
+    class InterruptedRelease(DrainFault):
+        def wait(self, timeout):
+            if not hasattr(self, "interrupted"):
+                self.interrupted = True
+                raise KeyboardInterrupt()
+            return self.returncode
+
+    for host in (DrainFault(), InterruptedRelease()):
+        evidence = _Evidence()
+        cause, raised = _leave(host, evidence)
+        _incomplete(cause, raised, "host release failed", "control: a failed drain skipped custody")
+        check(evidence.closed, "control: a failed drain left the fixture open")
+
 
     def gone(pid):
         probed.append(pid)
@@ -754,6 +862,79 @@ def check_exit(work):
     check(agent.known == {111}, "control: a failed read lost a process", agent.known)
 
 
+def forced_abandon(work, binary, scenario):
+    """An inherited holder can be alive without a complete PID observation."""
+    f = Fixture(work, binary)
+    seen = f.agent.dir / "child-held"
+    witness = f.agent.dir / "witness"
+    os.mkfifo(witness, 0o600)
+    # The instrumented descendant owns the FIFO writer and the inherited
+    # fixture lock before it publishes the handshake.
+    fixture = f.agent.exe.read_text()
+    anchor = 'end = time.monotonic() + float(sys.argv[2])'
+    check(fixture.count(anchor) == 1, "fixture custody: child handshake anchor")
+    fixture = fixture.replace(anchor, '''folder = os.path.dirname(sys.argv[1])
+witness_fd = os.open(os.path.join(folder, "witness"), os.O_WRONLY)
+os.write(witness_fd, b"x")
+with open(os.path.join(folder, "child-entering"), "w") as ready:
+    ready.write(str(os.getpid()))
+os.replace(os.path.join(folder, "child-entering"), os.path.join(folder, "child-held"))
+''' + anchor)
+    if scenario == "die_before_note":
+        # Give the harness custody of the ordering. Otherwise the host can
+        # stop the child as soon as it notices the fixture parent's exit.
+        anchor = 'if SCENARIO == "die_before_note":\n            os._exit(9)'
+        check(fixture.count(anchor) == 1, "fixture custody: parent exit anchor")
+        fixture = fixture.replace(anchor, '''if SCENARIO == "die_before_note":
+            until = time.monotonic() + 15
+            while not os.path.exists(SELF + ".release") and time.monotonic() < until:
+                time.sleep(0.02)
+            os._exit(9)''')
+    f.agent.exe.write_text(fixture)
+    witness_fd = os.open(witness, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        f.agent.say("", scenario)
+        began = time.monotonic()
+        with Server(f, f.mount()) as server:
+            draft = server.start("forced")
+            f.agent.observe_holder(seen.is_file)
+            check(os.read(witness_fd, 1) == b"x", "fixture custody: missing inherited pipe writer")
+            child = int(seen.read_text())
+            check(alive(child), "fixture custody: inherited holder already gone")
+            record = Path(f"{f.agent.exe}.obs")
+            if scenario == "stall_with_child":
+                wait(lambda: '"child":' in record.read_text(), "the fixture to record its child", CUSTODY_SECONDS)
+            parent = next(row["pid"] for row in map(json.loads, record.read_text().splitlines()) if "argv" in row)
+            check(alive(parent), "fixture custody: parent left before the death handshake")
+            # Withhold all recorded identities from the cleanup path.
+            record.write_text('{"child":')
+            server.process.kill()
+            server.process.wait(timeout=CUSTODY_SECONDS)
+            check(server.process.returncode == -signal.SIGKILL, "fixture custody: forced host death")
+            if scenario == "die_before_note":
+                Path(f"{f.agent.exe}.release").touch()
+                wait(lambda: not alive(parent), "the fixture parent to die before noting the child", CUSTODY_SECONDS)
+                f.agent.observe_holder()
+            # A killed host cannot remove its turn folder. Preserve exactly
+            # the fixture's observed folder, if it had not already settled.
+            folders = f.turn_folders()
+            check(folders in ([], [draft["draftId"]]), "fixture custody: unexpected turn folders", folders)
+            server.kept_folders = folders
+        check(not f.agent.known and prompt_enough(began, ABANDON_SECONDS), "fixture custody: absent observation")
+        wait(lambda: not alive(child) and not alive(parent), "the unobserved descendant to exit", CUSTODY_SECONDS)
+        check(os.read(witness_fd, 1) == b"", "fixture custody: witness pipe is still open")
+        check(server.owned.records == [-signal.SIGKILL] and server.process.stdout.closed and server.process.stderr.closed,
+              "fixture custody: forced host was not reaped once with closed pipes")
+        print(f"fixture custody: {scenario} host reaped and unobserved holder released", flush=True)
+    finally:
+        try:
+            # Independent rescue even when Server.finish is the implementation under test.
+            f.agent.closed.touch(mode=0o600)
+            f.agent.prove_released()
+        finally:
+            os.close(witness_fd)
+
+
 def abandoned(work, binary):
     """A failure between the agent's start and its end stops both processes and
     removes the turn folder before it propagates, long before the fixture's own
@@ -771,6 +952,8 @@ def abandoned(work, binary):
     check(len(seen) == 2 and prompt_enough(began, ABANDON_SECONDS), "the failure was held up")
     check(not any(map(alive, seen)), "processes survived the failure", seen)
     check(not f.turn_folders(), "turn folders survived the failure", f.turn_folders())
+    for scenario in ("stall_with_child", "die_before_note"):
+        forced_abandon(work, binary, scenario)
 
 
 def cleanup_line(err, ident):
@@ -790,6 +973,7 @@ def retained(work, binary):
         value = success(server.settled(ident, "deep"), "deep", "failed", False)
         check(value["reason"] == "cleanup_failed", "retained folder reason")
         check(f.turn_folders() == [ident], "the retained folder")
+        server.kept_folders = [ident]
         cleanup_line(server.stop(), ident)
 
 
@@ -887,7 +1071,7 @@ def main():
     check(said.getvalue() == scripted.RELEASE_DIAGNOSTIC, "release control diagnostic", said.getvalue())
     work = Path(sys.argv[1]).resolve(strict=True)
     check_exit(work)
-    draft_controls.check_drafts(sys.modules[__name__])
+    draft_controls.check_drafts(sys.modules[__name__], work)
     print("ok journey controls", flush=True)
     for index, binary in enumerate(sys.argv[2:]):
         journey(work, Path(binary).resolve(strict=True), index)

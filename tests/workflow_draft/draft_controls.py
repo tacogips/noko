@@ -2,10 +2,12 @@
 host. Children, connections and agents are scripted; no process or connection
 is made. Importing this module starts nothing.
 """
+import fcntl
 import json
 from pathlib import Path
 import signal
 import tempfile
+import time
 from types import SimpleNamespace
 
 import owner
@@ -13,8 +15,8 @@ import scripted
 from harness_controls import Response, ended, raised
 from workflow_process import PROCESS_LIMIT
 
-QUIET = SimpleNamespace(records=lambda: [])
-NOWHERE = SimpleNamespace(binary="noko", env={}, root=".", agent=QUIET)
+QUIET = SimpleNamespace(records=lambda: [], known=(), publish_closed=lambda: None, prove_released=lambda: None)
+NOWHERE = SimpleNamespace(binary="noko", env={}, root=".", agent=QUIET, turn_folders=lambda: [])
 REPEATED = "configuration reply repeats a field"
 # Scripted draft ids and the values of one scripted launch.
 DRAFT, OTHER_DRAFT = "0" * 32, "b" * 32
@@ -102,7 +104,7 @@ def announcements(journey):
     abandoned = started(journey, scripted.SPLIT_LINE)
     left = []
     abandoned.server.shut_down(left)
-    check(left == [] and abandoned.child.limits == [PROCESS_LIMIT] and abandoned.child.signals == [signal.SIGINT],
+    check(left == [] and abandoned.child.limits == [abandoned.server.gone_seconds] and abandoned.child.signals == [signal.SIGINT],
           "control: the budget of a shutdown after a failure", (left, abandoned.child.limits))
     abandoned.server.owned.release()
 
@@ -721,8 +723,50 @@ def budgets(journey):
               "control: a held up end was accepted")
 
 
-def check_drafts(journey):
+def custody(journey, work):
+    check = journey.check
+    for fault in ("marker", "held", "replacement"):
+        root = Path(tempfile.mkdtemp(prefix="custody.", dir=work))
+        agent = journey.Agent(root)
+        with agent.lock.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            agent.observe_holder()
+            try:
+                host = journey._Host(code=-signal.SIGKILL)
+                # The old gate owns and reaps the host and knows no fixture PID.
+                _, old_error = journey._leave(host, journey._Evidence())
+                check(old_error is None and agent.lock_busy(time.monotonic() + 0.2),
+                      "control: old PID-only gate did not miss the holder")
+                evidence = journey._Evidence()
+                evidence.agent = agent
+                if fault == "marker":
+                    def fail_marker():
+                        raise OSError("marker write")
+                    agent.publish_closed = fail_marker
+                    expected = "fixture custody marker failed"
+                elif fault == "replacement":
+                    agent.lock.rename(agent.dir / "displaced-lock")
+                    agent.lock.touch()
+                    expected = "lock identity changed"
+                else:
+                    expected = "timed out waiting for fixture custody release"
+                prove = agent.prove_released
+                agent.prove_released = lambda: prove(0.2)
+                cause, error = journey._leave(journey._Host(code=-signal.SIGKILL), evidence)
+                journey._incomplete(cause, error, expected, f"control: {fault} custody was accepted")
+            finally:
+                # Fixture-owned rescue, independent of the failing closure path.
+                agent.closed.touch(mode=0o600)
+                fcntl.flock(held, fcntl.LOCK_UN)
+                if fault == "replacement":
+                    (agent.dir / "displaced-lock").replace(agent.lock)
+                journey.Agent.prove_released(agent)
+    print("fixture custody controls rejected missing closure, a held lock and a replaced lock", flush=True)
+
+
+def check_drafts(journey, work):
     announcements(journey)
+    custody(journey, work)
     bounded_replies(journey)
     contradictions(journey)
     admissions(journey)
