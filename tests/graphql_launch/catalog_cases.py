@@ -482,9 +482,7 @@ def native_tests(h):
                                                *flags, f"-out:{h.RUN}/catalog-native-{mode}"], env=env)
         h.check(built and f"Finished {len(NATIVE_CASES)} tests" in log.read_text(),
                 f"native catalog tests finish exactly {len(NATIVE_CASES)} cases")
-    shim = (ROOT / ".agents/odin-safety/examples/asan_darwin.odin").read_text()
-    (package / "launch_sanitizer_darwin_test.odin").write_text(
-        "#+test\n" + shim.replace("package odin_safety_examples", "package main", 1))
+    # The webcollect dependency supplies the Darwin ASan version marker.
     for sanitizer in ("address", "thread"):
         if sanitizer == "address":
             env["ASAN_OPTIONS"] = "detect_stack_use_after_return=1"
