@@ -56,6 +56,7 @@ Pass_Fixture :: struct {
 	stopping:       bool,
 	held_claims:    int,
 	settles:        int,
+	final_renewals: int,
 	// The second preparation: the job whose read fails, the job that reads
 	// another payload than its preflight and how many reads there were.
 	broken_preview, changed_preview: string,
@@ -415,6 +416,7 @@ specialist_pass_delivers_after_a_failed_job_only :: proc(t: ^testing.T) {
 		defer pass_close(&f)
 		if !pass_open(t, &f, {{"a", c.first}, {"b", RUN_PLAIN}}) {return}
 		if c.broken_settle {f.faults.settle = unsettled}
+		else {f.faults.settle = counted_settle}
 		reason := pass(&f)
 		if c.prefix == "" {
 			testing.expect_value(t, reason, "")
@@ -422,10 +424,12 @@ specialist_pass_delivers_after_a_failed_job_only :: proc(t: ^testing.T) {
 			testing.expect(t, strings.has_prefix(reason, c.prefix), reason)
 		}
 		testing.expect_value(t, f.deliveries, c.deliveries)
+		testing.expect_value(t, f.settles, 0 if c.broken_settle else 1)
 		testing.expect_value(t, len(f.report.executed), c.executed)
 		expect_job(t, &f, "a", c.a, 3)
 		expect_job(t, &f, "b", c.b, c.b_version)
 	}
+	failed_diagnostic_cut(t, false)
 }
 
 @(test)
@@ -718,6 +722,98 @@ specialist_matrix_does_nothing_after_a_fatal_job :: proc(t: ^testing.T) {
 		expect_job(t, &f, "a", "completed", 3)
 		expect_job(t, &f, "b", "completed", 3)
 	}
+	failed_diagnostic_cut(t, true)
+}
+
+foreign import pass_sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
+foreign pass_sqlite {
+	@(private = "file", link_name = "sqlite3_prepare_v2")
+	pass_sql_prepare :: proc "c" (db: rawptr, sql: cstring, count: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---
+	@(private = "file", link_name = "sqlite3_step")
+	pass_sql_step :: proc "c" (stmt: rawptr) -> i32 ---
+	@(private = "file", link_name = "sqlite3_column_int64")
+	pass_sql_int :: proc "c" (stmt: rawptr, col: i32) -> i64 ---
+	@(private = "file", link_name = "sqlite3_finalize")
+	pass_sql_finalize :: proc "c" (stmt: rawptr) -> i32 ---
+}
+
+// Pending lifecycle events and final failed event, observed without delivery
+// through the other coordinator's SQLite connection.
+@(private = "file")
+pass_outbox :: proc(t: ^testing.T, f: ^Pass_Fixture) -> [5]i64 {
+	stmt: rawptr
+	query :: "SELECT count(*), count(CASE WHEN task_id='a' THEN 1 END), count(CASE WHEN task_id='b' THEN 1 END), " +
+	         "count(CASE WHEN task_id='c' THEN 1 END), count(CASE WHEN task_id='a' AND operation='failed' " +
+	         "AND json_extract(payload,'$.version')=3 THEN 1 END) FROM specialist_outbox WHERE state='pending'"
+	if !testing.expect_value(t, pass_sql_prepare(f.other.db, query, -1, &stmt, nil), 0) {return {}}
+	defer testing.expect_value(t, pass_sql_finalize(stmt), 0)
+	if !testing.expect_value(t, pass_sql_step(stmt), 100) {return {}}
+	counts: [5]i64
+	for &count, i in counts {count = pass_sql_int(stmt, i32(i))}
+	testing.expect_value(t, pass_sql_step(stmt), 101)
+	return counts
+}
+
+@(private = "file")
+failed_diagnostic_cut :: proc(t: ^testing.T, through_matrix: bool) {
+	f: Pass_Fixture
+	defer pass_close(&f)
+	if !pass_open(t, &f, {{"a", RUN_FAILS}, {"b", RUN_PLAIN}, {"c", RUN_PLAIN}}) {return}
+	cancel_c(t, &f)
+	before := pass_outbox(t, &f)
+	fds, listed := testfds.take()
+	if !testing.expect(t, listed) {return}
+	defer testfds.destroy(&fds)
+
+	memory: Plan_Memory
+	mem.tracking_allocator_init(&memory.tracking, context.allocator)
+	memory.tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&memory.tracking)
+	diagnostic := Plan_Memory{fail_at = 1}
+	mem.tracking_allocator_init(&diagnostic.tracking, context.allocator)
+	diagnostic.tracking.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+	defer mem.tracking_allocator_destroy(&diagnostic.tracking)
+	defer {
+		pass_release_work(&f)
+		f.faults = {}
+	}
+	f.faults.plans = {plan_proc, &memory}
+	f.faults.failed_reason = {plan_proc, &diagnostic}
+	f.faults.settle = counted_settle
+	f.faults.before_final_renew = proc() {seam_fixture.final_renewals += 1}
+	reason: string
+	if through_matrix {
+		reason = pass(&f)
+	} else {
+		preflight, fatal := spec_queued_work(&f.ctx, &f.work)
+		if !testing.expect(t, preflight == "" && !fatal, preflight) {return}
+		broken: bool
+		reason, broken = spec_queued_pass(&f.ctx, &f.store, &f.lease, f.work[:], &f.report)
+		testing.expect(t, broken, "lost diagnostic must set the fatal bit")
+	}
+	testing.expect(t, diagnostic.calls == 1, "the diagnostic allocation cut was reached")
+	testing.expect_value(t, reason, "specialist workflow did not complete")
+	testing.expect(t, f.settles == 0, "no post-pass settlement after the diagnostic cut")
+	testing.expect(t, f.final_renewals == 0, "no final renewal after the diagnostic cut")
+	testing.expect(t, f.deliveries == 0, "no delivery after the diagnostic cut")
+	testing.expect_value(t, len(f.report.executed), 0)
+	expect_job(t, &f, "a", "failed", 3)
+	expect_job(t, &f, "b", "queued", 0)
+	expect_job(t, &f, "c", "cancel_requested", 1)
+	testing.expect_value(t, pass_outbox(t, &f), before + [5]i64{3, 3, 0, 0, 1})
+	pass_release_work(&f)
+	testing.expect(t, testfds.same(fds), "diagnostic cut kept a descriptor")
+	testing.expect_value(t, len(memory.tracking.allocation_map), 0)
+	testing.expect_value(t, len(memory.tracking.bad_free_array), 0)
+	testing.expect_value(t, len(diagnostic.tracking.allocation_map), 0)
+	testing.expect_value(t, len(diagnostic.tracking.bad_free_array), 0)
+	f.faults.failed_reason = {}
+	testing.expect_value(t, pass(&f), "")
+	testing.expect_value(t, f.settles, 1)
+	testing.expect_value(t, f.final_renewals, 1)
+	testing.expect_value(t, f.deliveries, 1)
+	expect_job(t, &f, "a", "failed", 3)
+	expect_job(t, &f, "b", "completed", 3)
 }
 
 // Counts the bytes asked of an allocator, or refuses every request.

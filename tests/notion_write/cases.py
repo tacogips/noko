@@ -225,6 +225,12 @@ def direct(c):
         equal(server.header_values("user-agent"), [["noko-notion/1"]], name)
         content = [] if method == "DELETE" else ["application/json"]
         equal(server.header_values("content-type"), [content], name)
+    invoke = lambda server: c.notion("createPage", arguments(properties={}), servers={API: server})
+    success = lambda r: equal(r.json, envelope("createPage", {"object": "page"}), "held write reply")
+    base.held_handler(c, invoke, answer({"object": "page"}), success)
+    base.held_handler(c, invoke, answer({"message": "no"}, 400),
+                      lambda r: failed(r, "REFUSED", 6, "refused", False))
+    base.held_handler(c, invoke, answer({"object": "page"}), success, body_raises=True, late=True)
 
 
 def permission(c):
@@ -310,7 +316,7 @@ def outcomes(c):
         ("closed", reply(close=True), "NETWORK", 5, "unknown", False),
         ("html", reply(200, b"<html></html>"), "BAD_RESPONSE", 6, "unknown", False),
         ("array", answer([]), "BAD_RESPONSE", 6, "unknown", False),
-        ("too large", answer(big), "TOO_LARGE", 6, "unknown", False),
+        ("too large", answer(big, allow_disconnect=True), "TOO_LARGE", 6, "unknown", False),
     ]
     for label, action, code, exit_code, outcome, retryable in rows:
         r, server = c.serve([action], "createPage", arguments(properties={}))
@@ -710,7 +716,7 @@ def changed_siblings(c):
     earlier_chunk_ids(c)
 
 
-def published(c, blocks, page_size=100, before=None, change=None, appended=None):
+def published(c, blocks, page_size=100, before=None, change=None, appended=None, append_replies=None):
     """The publish of blocks below the root. before sees each listing request
     ahead of Notion, change and appended its answer to a listing or an append."""
     fake = Fake(page_size=page_size)
@@ -726,11 +732,13 @@ def published(c, blocks, page_size=100, before=None, change=None, appended=None)
                 before(fake, root, len(listings))
         made = fake(request)
         edit = change if listing else appended if request["method"] == "PATCH" else None
-        if edit is None:
-            return made
-        data = json.loads(made["body"])
-        edit(fake, root, data, len(listings))
-        return answer(data)
+        if edit is not None:
+            data = json.loads(made["body"])
+            edit(fake, root, data, len(listings))
+            made = answer(data)
+        if append_replies is not None and request["method"] == "PATCH":
+            append_replies.append(made["body"])
+        return made
 
     with c.server(script=script) as server:
         r = c.notion("publishPage", "-", servers={API: server}, stdin=json.dumps(
@@ -975,10 +983,43 @@ def reordered_appends(c):
 
     for edit in (equivalent, None):
         r, server, fake, root = published(c, blocks, appended=edit)
-        label = "shown in other segments" if edit else "ids alone"
+        label = "shown in other segments" if edit else "typed identities"
         equal(r.code, 0, f"{label}: {r.out[:600]!r} {fake.problems}")
         equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), label)
         equal((fake.appends, len(writes_of(server))), ([2, 1, 1], 3), label)
+
+    def edit_pending(damage):
+        def edit(fake, root, data, _):
+            if len(fake.appends) == 1:
+                rows = [{"id": row["id"]} for row in data["results"]]
+                damage(rows, fake.child_page(root, "T"))
+                data["results"] = rows
+        return edit
+
+    replies = []
+    r, server, fake, root = published(c, blocks, appended=edit_pending(lambda rows, page: None),
+                                      append_replies=replies)
+    page = fake.child_page(root, "T")
+    children = fake.nodes[page]["children"]
+    equal(json.loads(replies[0])["results"], [{"id": child} for child in children], "literal pending identities")
+    equal(r.code, 0, "literal id-only pending PATCH accepted")
+    equal(writes_of(server), [f"/v1/blocks/{i}/children" for i in (page, *children)], "id-only continuation targets")
+    equal(fake.appends, [2, 1, 1], "id-only append sizes")
+    equal(fake.tree(page), normalize(blocks), "id-only normalized tree")
+
+    for label, damage in (
+        ("missing id", lambda rows, page: rows[0].clear()),
+        ("missing row", lambda rows, page: rows.pop()),
+        ("extra row", lambda rows, page: rows.append({"id": OTHER_ID})),
+        ("malformed id", lambda rows, page: rows[0].update(id="wrong")),
+        ("duplicate id", lambda rows, page: rows[1].update(id=rows[0]["id"])),
+        ("bound page id", lambda rows, page: rows[0].update(id=page)),
+    ):
+        r, server, fake, root = published(c, blocks, appended=edit_pending(damage))
+        page = fake.child_page(root, "T")
+        e = refused_after(r, server, fake, root, [page], 0, label)
+        equal(e["incomplete"], expected_incomplete(fake, root), label)
+        equal([len(fake.nodes[i]["children"]) for i in fake.nodes[page]["children"]], [100, 100], label)
 
 
 def earlier_chunk_ids(c):

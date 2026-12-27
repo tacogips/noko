@@ -10,6 +10,7 @@ before a process starts.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import base64
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,47 @@ class Result:
     def failed(self, code, status):
         equal((self.code, self.json and self.json.get("code")), (status, code), f"failure ({self.log[-2000:]})")
         return self.json["message"]
+
+
+GROWTH_MESSAGES = {
+    "FILE_TOO_LARGE": "The result is larger than the limit.",
+    "CONFLICT": "The list changed while it was read. Start again without --after.",
+}
+
+
+def growth_refusal(result, code):
+    result.failed(code, 2)
+    expected = json.dumps(dict(ok=False, code=code, message=GROWTH_MESSAGES[code]), separators=(",", ":"))
+    equal((result.out, result.err), ((expected + "\n").encode(), b""), "exact growth error shape")
+
+
+def growth_refusal_controls():
+    code = "FILE_TOO_LARGE"
+    body = dict(ok=False, code=code, message=GROWTH_MESSAGES[code])
+    page = dict(items=["private snippet"], next_cursor="cursor")
+    good = json.dumps(body, separators=(",", ":")).encode()
+    growth_refusal(Result(SimpleNamespace(returncode=2, stdout=good + b"\n", stderr=b""), ""), code)
+    for extra in (dict(data=page), dict(page=page), dict(items=page["items"]), dict(next_cursor="cursor"),
+                  dict(error=dict(page=page)), dict(message=body["message"] + " private snippet")):
+        wrong = json.dumps({**body, **extra}, separators=(",", ":")).encode()
+        expect_bad_growth(wrong + b"\n", code)
+    expect_bad_growth(good[:-1] + b',"ok":false}\n', code)
+    try:
+        Result(SimpleNamespace(returncode=2, stdout=good + b'\n{"page":{}}\n', stderr=b""), "")
+    except json.JSONDecodeError:
+        pass
+    else:
+        raise AssertionError("a second growth output page parsed as one object")
+
+
+def expect_bad_growth(out, code):
+    result = Result(SimpleNamespace(returncode=2, stdout=out, stderr=b""), "")
+    try:
+        growth_refusal(result, code)
+    except AssertionError as error:
+        require(str(error).startswith("exact growth error shape:"), "growth control failed at another assertion")
+    else:
+        raise AssertionError("growth error shape accepted a mutated reply")
 
 
 class Case:
@@ -384,6 +426,7 @@ def search_limits(c):
     result = run(note("1", plain), note("2", "needle"), first=1, after=("--after", cursor))
     equal([h["id"] for h in result.data()["items"]], ["2"], "the page behind an oversized hit")
     equal(reads(result), ["EVENT read body 2", "EVENT read name 2"], "reads of the later page")
+    sparse_oversized_pages(run, reads, plain, full)
     # The note grew after the bulk call.
     result = run({**note("1", "needle"), "later": plain})
     result.failed("FILE_TOO_LARGE", 2)
@@ -392,8 +435,41 @@ def search_limits(c):
     search_reply_limit(c)
 
 
+def sparse_oversized_pages(run, reads, oversized, exact):
+    def page(entries, first, token, ids, inspected, offset):
+        result = run(*entries, first=first, after=("--after", token) if token else ())
+        data = result.data()
+        equal([item["id"] for item in data["items"]], ids, "ordered sparse continuation behind oversized hits")
+        equal([line for line in result.log.splitlines() if line.startswith("EVENT candidate ")],
+              [f"EVENT candidate {i}" for i in range(inspected)], "sparse candidates in order")
+        require(notes_traffic(result.log, [built(entry["body"]) for entry in entries], ids),
+                "sparse continuation bulk volume")
+        equal(reads(result), [f"EVENT read {field} {id_}" for id_ in ids for field in ("body", "name")],
+              "sparse continuation ordered reads")
+        cursor = data["next_cursor"]
+        if offset is None:
+            equal(cursor, None, "end of sparse continuation")
+        else:
+            require(cursor and "=" not in cursor, "an unpadded sparse cursor")
+            decoded = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+            equal(decoded.split(b":")[:4], [b"1", b"0", b"0", str(offset).encode()], "sparse cursor position")
+        return cursor, [item["id"] for item in data["items"]]
+
+    for grow_both in (False, True):
+        entries = [note(str(i), "needle" if i % 2 else "other") for i in range(9)]
+        cursor, seen = page(entries, 2, None, ["1", "3"], 6, 2)
+        entries[1]["body"] = oversized
+        if grow_both:
+            entries[3]["body"], entries[5]["body"] = oversized, exact
+        cursor, middle = page(entries, 1, cursor, ["5"], 8, 3)
+        _, last = page(entries, 1, cursor, ["7"], 9, None)
+        equal(seen + middle + last, ["1", "3", "5", "7"], "complete unique sparse traversal")
+
+
 def search_growth(c, run, reads, exact, wide, full):
     """A body read by identifier is judged by its size before it is matched."""
+
+    growth_refusal_controls()
 
     def lines(result, prefix):
         return [line for line in result.log.splitlines() if line.startswith(prefix)]
@@ -402,7 +478,7 @@ def search_growth(c, run, reads, exact, wide, full):
         return run({**note("1", "needle"), "later": later}, note("2", "needle"), **extra)
 
     def refused(result, code, what):
-        result.failed(code, 2)
+        growth_refusal(result, code)
         equal(sorted(lines(result, "EVENT bulk ")), ["EVENT bulk body", "EVENT bulk id"], f"bulk calls, {what}")
         equal(reads(result), ["EVENT read body 1"], f"reads, {what}")
 
@@ -508,7 +584,7 @@ def search_reply_growth(c, query):
 
     def refused(entries, reads, what):
         result, noted = run(entries)
-        result.failed("FILE_TOO_LARGE", 2)
+        growth_refusal(result, "FILE_TOO_LARGE")
         require(not result.json.get("data"), f"a page of a refused search: {what}")
         equal(noted, expected(entries, reads), f"traffic refused by {what}")
 

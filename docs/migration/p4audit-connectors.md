@@ -258,3 +258,216 @@ Finished 1 test in 1.591ms. The test failed.
  - main.cut 	diagnostic lost but end is still Failed
 
 ~~~
+
+# Implementation evidence
+
+The implementation was prepared over approved design commit
+`c43f5b58c2fb1ddd82b113683387b3f64976d003`. The base selections below load
+that revision's check sources. The mutant binaries use isolated source copies,
+the same prepared vendor inputs as the clean binaries, and `-o:none`. Each
+command used a private home and synthetic inputs. The native probes enabled
+fatal bad memory. Separate executions of the same selected test establish
+baseline survival, clean success and the recorded seeded failure.
+
+The foreground evidence commands were `mise exec -- python -B` followed by
+`.raven/completion/differentials.py apple`, `differentials.py notion github`,
+`native-controls.py matrix specialist sanitizers`, and `counterevidence.py`.
+The Python lifecycle and envelope probe is saved as `python-controls.py` in
+the same directory. The corresponding combined logs are
+`apple-differential.log`, `differentials.log`, `native-controls-final.log`,
+`counterevidence-retry.log`, and `python-controls.log`. The logs, individual
+streams and exact commands are retained below `.raven/completion/`. Gate
+results are recorded separately below. The compiled Lean proofs and Quint
+models remain the obligations described in the design. The additions exercise
+native ownership, wire shape, pagination, and fault boundaries.
+
+## CONNECT-P18-019
+
+`NotionServer.close` and `held_handler` in `tests/notion_read/check.py` own
+case teardown. The probe held the handler after the real loopback driver
+returned a successful page and suppressed that worker's join. The base
+returned with the handler alive. The candidate rejected the context exit at
+`Notion case returned before joining its held handler` before the test
+rescued and joined the worker. The combined probe exited 0 and recorded both
+observations in `python-controls.log`. The passing `reads` and `direct`
+selections in `notion-final-focused.log` exercise held success, refusal, and a
+late exception during body exception unwinding in both command paths. The
+fixture also checks a fresh server's independent traffic. The oversized read
+and write scripts explicitly allow a peer disconnect at the verified one-byte
+excess. Their original status, size and traffic expectations still apply.
+A focused start-refusal probe reported the acceptor failure, closed the
+accepted socket and listener, and left no handler (exit 0,
+`notion-start-fault.log`).
+
+## CONNECT-R55-001
+
+`note_drain` distinguishes exact bytes from live termination. In the production
+warning writer, substituting only `!` for LF kept five bytes and four marks.
+The base native selection passed one test (exit 0,
+`matrix-frame-baseline-fault.log`). The candidate completed one test and
+failed at `live note frame equality` and the equivalent restoration and
+split-read assertions (exit 1, `matrix-frame-candidate-fault.log`). The clean
+gate exercises misplaced and missing LF, appended bytes, empty EOF, exact
+frame followed by EOF, and valid split reads. The baseline's length assertion
+already detects missing and appended bytes.
+
+## CONNECT-R55-002
+
+`note_close` consumes each owned descriptor before closing and independently
+records OS release and injected status. `note_cleanup` checks the same result
+used by `note_close_controls`. The base deferred writer was made to return an
+error after a real successful close. It finished one passing test (exit 0,
+`matrix-close-baseline-fault.log`). Suppressing the candidate writer's error
+record under the same post-close fault completed one failing test (exit 1,
+`matrix-close-candidate-fault.log`). Its diagnosis was `close error of Writer
+was ignored`. The clean gate also checks early reader release, finalization
+before the closed-reader marker and the original unprotected SIGPIPE control.
+
+## CONNECT-R56-001
+
+`damaged_lock` identifies the expected row, validates a one-digit edit and
+passes the owned copy to both listing checks. The allocator sweep refused its
+single allocation, then allowed it. It checks status and storage before
+listing, verifies original and changed acceptance, and checks tracked frees.
+The three-test clean probe exited 0 (`host-pin-clean.log`). The fault that
+suppressed `.Memory` completed with an explicit setup status failure (exit 1,
+`host-pin-status-fault.log`). The base completed two passing tests when a
+fixture returned plausible damage with a setup error (exit 0,
+`pin-baseline-plausible-setup-error.log`). Returning plausible damage after
+the failed allocation in the candidate failed the setup status and empty
+result assertions (exit 1, `host-pin-plausible-fault.log`). The old empty
+allocation triggered a bounds failure in `hex_encode` (exit 1,
+`pin-baseline-empty-allocation.log`). That is counterevidence to silent base
+acceptance of this empty allocation and leaves that judgment open.
+The design's request to put all callers on caller-owned buffers conflicts
+with the single-file scope because `limits_darwin_test.odin` and
+`output_darwin_test.odin` also call `hex_of`. The listing fixtures and the
+other callers in the scope file use fixed buffers. The existing package test
+callers retain a checked arena-backed wrapper.
+
+## CONNECT-R57-003
+
+`sparse_oversized_pages` uses the actual cursor round trips, verifies the
+ordered pages and candidate reads, and tests both one and two oversized
+skipped hits. The selected `search_limits` completed on clean and on the
+base with the double-advance mutation (one passing case each, exit 0 in
+`apple-clean.log` and `apple-baseline-fault.log`). With the same script
+change, the candidate rejected page two with ID `3` where it expected `5`
+(exit 1, `apple-candidate-fault.log`).
+
+## CONNECT-R64-001
+
+`reordered_appends` checks the literal first pending PATCH response against
+the IDs actually held by the fake page, the following two targets, and the
+normalized tree. It keeps the typed and shown-content controls and exercises
+six identity refusals. Forcing typed decoding only in `appended` passed
+`changed_siblings` on the base (exit 0, `notion-baseline-fault.log`). The
+candidate observed the false refusal (status 6) at
+`literal id-only pending PATCH accepted` (exit 1,
+`notion-candidate-fault.log`). Restoring the production predicate accepted
+that same body and finished the case (exit 0, `notion-clean.log`).
+`notion-literal-false-refusal.log` records the identical literal response
+bytes, `BAD_RESPONSE` status 6 with no continuation on the mutant, and
+status 0 on the clean command.
+
+## CONNECT-R69-001
+
+`growth_refusal` compares the exact reaped error bytes, LF and empty stderr
+for both growth paths. The envelope probe passed ten parseable payload
+mutations through the base `Result.failed` and rejected each at the candidate
+shape assertion (exit 0, `python-controls.log`). The clean `search_limits`
+selection includes the real growth and size boundaries (exit 0,
+`apple-clean.log`). A second JSON object already fails parsing, and the
+candidate preserves that observation.
+
+## REQ-connect-13
+
+The GitHub driver now passes publication status through `github_download`.
+The stage test checks a prepublication 404, then retains the exact ZIP on a
+loopback download cut and retries with a fresh driver. Deleting the retained
+guard in `work_destroy` passed the old `whole_repository` selection (exit
+0, `github-baseline-fault.log`). The candidate failed the retained-stage
+assertion with zero residual directories (exit 1,
+`github-candidate-fault.log`). Dropping the publication bit independently
+failed the recovery diagnostic (exit 1, `github-drop-published.log`).
+Clean selection passed (exit 0, `github-clean.log`). The published-download
+durability assertion already existed at commit `1e3ea6cb0`. Running that
+assertion alone passed once clean (exit 0, `pkgstore-existing-retention-clean.log`)
+and detected the same unconditional cleanup at the preserved `"rival"` byte
+check (exit 1, `pkgstore-existing-retention-fault.log`). The GitHub gate
+already ran that package's native tests. The added regression covers the gap
+in its loopback selection. Overall novelty remains open.
+
+## SYS-R210
+
+`spec_run` returns `.Broken` on loss of the failed-workflow diagnostic after
+settlement. `failed_diagnostic_cut` tests direct fatal propagation and Matrix
+side effects independently. The clean three-test native probe passed (exit
+0, `native-probe.log`), including ordinary failure delivery. Changing only
+the diagnostic cut's end value to `.Failed` left the fallback text in place
+and failed two tests (exit 1, `specialist-fatal-fault.log`). The direct row
+caught the unset fatal bit. The Matrix row caught unexpected cancellation
+settlement, forced lease renewal and delivery, and the second store handle
+observed the changed outbox and cancelled version.
+
+## Supplemental safety evidence
+
+The isolated host pin AddressSanitizer run passed three tests (exit 0,
+`host-pin-asan.log`). The scratch copy used the Odin safety guide's Darwin
+ASan shim under the host package name. Host pin ThreadSanitizer also passed
+three tests (exit 0, `host-pin-tsan.log`). Both sanitizer runs of the Matrix
+note and specialist pass selections passed three tests (exit 0,
+`cmd-native-asan.log` and `matrix-native-tsan.log`). The final unsanitized
+selection also passed three tests (exit 0, `native-final.log`).
+Production `odin check` with the nil dereference, uninitialized value and
+atomic access checks passed for the command, connector host and GitHub
+driver (exit 0, `cmd-final-vet.log`, `host-final-vet.log` and
+`github-final-vet.log`).
+
+## Foreground gate evidence
+
+The first batch ran the affected gates below through the shared runner. It
+exited 1 when the Notion fixtures exceeded their response cap and the client
+closed before consuming the body. The subsequent implementation marks those
+intentional early disconnects on the affected scripts. The completed batch
+report is `.raven/completion/implement-checks.json` and its combined output
+is `.raven/completion/implement-runner.log`.
+
+~~~sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/implement-checks.json verify:notion-read verify:notion-write verify:matrix verify:specialist-serve verify:connector-host verify:apple-read verify:package-github verify:safety
+~~~
+
+| Check | Exit | Complete log |
+| --- | ---: | --- |
+| `verify:apple-read` | 0 | `.raven/checks.bgsizcy7/verify-apple-read.log` |
+| `verify:connector-host` | 0 | `.raven/checks.bgsizcy7/verify-connector-host.log` |
+| `verify:matrix` | 0 | `.raven/checks.bgsizcy7/verify-matrix.log` |
+| `verify:notion-read` | 1 | `.raven/checks.bgsizcy7/verify-notion-read.log` |
+| `verify:notion-write` | 1 | `.raven/checks.bgsizcy7/verify-notion-write.log` |
+| `verify:package-github` | 0 | `.raven/checks.bgsizcy7/verify-package-github.log` |
+| `verify:packages` | 0 | `.raven/checks.bgsizcy7/builds.log` |
+| `verify:safety` | 0 | `.raven/checks.bgsizcy7/verify-safety.log` |
+| `verify:specialist-serve` | 0 | `.raven/checks.bgsizcy7/verify-specialist-serve.log` |
+| `verify:verdicts` | 0 | `.raven/checks.bgsizcy7/verify-verdicts.log` |
+
+The Matrix gate above preceded the final EOF discriminator. The final native
+note selection verified that discriminator with and without sanitizers.
+The connector-host gate preceded the final change to make the zero setup
+status a refusal. Its final three-test pin selection passed (exit 0,
+`host-pin-clean.log`). The sealed gate runs the complete slice on one commit,
+including `verify:package-store-sync`.
+
+The Notion rerun completed successfully (exit 0). All read and write cases,
+including the original mutation controls, completed. Its report is
+`.raven/completion/notion-retry-checks.json` and the combined output is
+`.raven/completion/notion-retry-runner.log`.
+
+~~~sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/notion-retry-checks.json verify:notion-read verify:notion-write
+~~~
+
+| Check | Exit | Complete log |
+| --- | ---: | --- |
+| `verify:notion-read` | 0 | `.raven/checks.c7eu8neo/verify-notion-read.log` |
+| `verify:notion-write` | 0 | `.raven/checks.c7eu8neo/verify-notion-write.log` |
+| `verify:packages` | 0 | `.raven/checks.c7eu8neo/builds.log` |
