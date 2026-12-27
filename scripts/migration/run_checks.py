@@ -7,12 +7,14 @@ runs with --skip-deps, its own scratch directory and a time limit. Four lock fil
 limit the checks of all checkouts of this machine together.
 """
 import argparse
+from contextlib import contextmanager
 import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tests/parallel"), str(ROOT / "scripts")]
 import pool  # noqa: E402
+import run_workflow as rw  # noqa: E402
 
 SLOTS = 4
 # At most four at once is the rule of the handover. Two is the default of the pool.
@@ -144,19 +147,93 @@ def take_slot(control):
     raise pool.Stopped()
 
 
-def take_checkout_lock(control, raven):
-    handle = (raven / "check-runner.lock").open("a")
+def wait_for_lock(control, fd):
+    while not control.stopping.is_set():
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            control.stopping.wait(0.2)
+    raise pool.Stopped()
+
+
+@contextmanager
+def checkout_owner(control):
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        while not control.stopping.is_set():
+        wait_for_lock(control, fd)
+        yield
+    finally:
+        os.close(fd)
+
+
+def take_checkout_lock(control, raven):
+    fd = os.open(raven, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        handle = os.open("check-runner.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=fd)
+        try:
+            info = os.fstat(handle)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("check-runner.lock must be a private regular file")
+            wait_for_lock(control, handle)
+            if not os.path.samestat(os.fstat(fd), raven.lstat()):
+                raise ValueError(f"Raven output was replaced: {raven}")
+            return os.fdopen(handle, "a")
+        except BaseException:
+            os.close(handle)
+            raise
+    finally:
+        os.close(fd)
+
+
+def private_environment(scratch, base):
+    home = Path(scratch) / "home"
+    home.mkdir(mode=0o700)
+    env = dict(base, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
+               XDG_CACHE_HOME=str(home / ".cache"), TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+    config = Path(base.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
+    if not base.get("RAVEN_BUILD_ROOT") and config.is_file():
+        # Keep Raven's one placement setting stable across HOME isolation.
+        target = home / ".config/raven/config.toml"
+        target.parent.mkdir(parents=True)
+        target.write_text(config.read_text().replace("~/", str(Path.home()) + "/"))
+    return env
+
+
+def write_report(path, data):
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or (path.exists() and (
+            not stat.S_ISREG(path.lstat().st_mode) or path.lstat().st_nlink != 1)):
+        raise ValueError(f"unsafe report path: {path}")
+    with tempfile.NamedTemporaryFile(mode="w", dir=parent, prefix=".report-", delete=False) as out:
+        pending = Path(out.name)
+        try:
+            json.dump(data, out, indent=1)
+            out.write("\n")
+            out.close()
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def startup_failure(args, status, cause, *, commit=None, dirty=False):
+    print(cause, file=sys.stderr)
+    if args.report:
+        path = args.report.absolute()
+        # No early failure report may follow a link into a refused output.
+        refused = [ROOT / name for name in (".raven", "_apalache-out")]
+        refused.extend(slot.resolve() for slot in tuple(refused) if slot.is_symlink())
+        if not any(path.is_relative_to(slot) for slot in refused) and path.resolve() == path:
+            data = {"commit": commit, "dirty": dirty, "all": args.all, "finished": False,
+                    "logs": "", "failed": [], "results": {}, "runnerExit": status, "error": str(cause)}
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return handle
-            except BlockingIOError:
-                control.stopping.wait(0.2)
-        raise pool.Stopped()
-    except BaseException:
-        handle.close()
-        raise
+                write_report(path, data)
+            except (OSError, ValueError) as error:
+                print(f"cannot publish the startup report: {error}", file=sys.stderr)
+    return status
 
 
 def not_run(log=""):
@@ -182,19 +259,36 @@ def main():
     args = parser.parse_args()
     if args.missing and args.integration is None:
         parser.error("--missing requires --integration")
-    raven = (ROOT / ".raven").resolve()
     lock_started = time.monotonic()
     with pool.Control() as control:
+        commit, dirty = None, False
         try:
-            with take_checkout_lock(control, raven):
-                return run(args, parser, control, raven, started, time.monotonic() - lock_started)
+            with checkout_owner(control):
+                setup = rw.raven_setup(ROOT)
+                raven = ROOT / ".raven"
+                if setup is not None:
+                    commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
+                    if args.integration is not None and (commit != args.integration or dirty):
+                        raise ValueError("integration did not start on the expected clean revision")
+                    exe = setup["bootstrap"](ROOT)
+                    raven = setup["placement"](exe, ROOT, prepare=True, local=True)
+                    if git("rev-parse", "HEAD") != commit or (not dirty and git("status", "--porcelain")):
+                        raise ValueError("checkout revision or cleanliness changed during Raven preparation")
+                elif raven.resolve() != raven:
+                    raise ValueError(f"cannot use unvalidated Raven output at {raven}")
+                with take_checkout_lock(control, raven):
+                    return run(args, parser, control, raven, started, time.monotonic() - lock_started,
+                               native=setup is not None)
         except pool.Stopped:
             return return_status(control)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            return startup_failure(args, 1, error, commit=commit, dirty=dirty)
 
 
-def run(args, parser, control, raven, started, checkout_wait):
+def run(args, parser, control, raven, started, checkout_wait, *, native=False):
     integration = args.integration is not None
     results, build_seconds = {}, {}
+    build_results = {}
     report_lock = threading.Lock()
     full = args.all
     snapshot = None
@@ -217,16 +311,14 @@ def run(args, parser, control, raven, started, checkout_wait):
                 "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
                 "failed": sorted(n for n, r in results.items() if r["outcome"] != "passed"),
                 "results": dict(sorted(results.items())), "checkoutWaitSeconds": checkout_wait,
-                "wallSeconds": time.monotonic() - started, "buildSeconds": dict(build_seconds)}
+                "wallSeconds": time.monotonic() - started, "buildSeconds": dict(build_seconds),
+                "buildResults": dict(build_results)}
         if status is not None:
             data["runnerExit"] = status
         if snapshot is not None:
             data["known"] = snapshot
         if args.report and publish:
-            args.report.parent.mkdir(parents=True, exist_ok=True)
-            part = args.report.with_name(args.report.name + ".part")
-            part.write_text(json.dumps(data, indent=1) + "\n")
-            part.replace(args.report)
+            write_report(args.report, data)
         return data
 
     def finish(status, *, unfinished=False):
@@ -280,9 +372,14 @@ def run(args, parser, control, raven, started, checkout_wait):
     ):
         check_env.setdefault(variable, str(Path(os.environ.get(xdg) or user_dir / default) / "mise"))
     check_env.setdefault("ODIN_BUILD_ROOT", str(user_dir / ".builds/odin"))
-    if (ROOT / ".raven").is_symlink():
+    if (ROOT / ".raven").is_symlink() and not (
+            Path(os.environ.get("XDG_CONFIG_HOME") or user_dir / ".config") / "raven/config.toml").is_file():
         check_env.setdefault("RAVEN_BUILD_ROOT", str(raven.parent))
     quint_tools = user_dir / ".quint"
+
+    def resolve_odin_root():
+        return subprocess.run([sys.executable, "-B", str(ROOT / "scripts/odin_paths.py")], cwd=ROOT,
+                              check=True, capture_output=True, text=True).stdout.strip()
 
     def build_phase(builds, checks, delta):
         if not builds:
@@ -303,11 +400,23 @@ def run(args, parser, control, raven, started, checkout_wait):
                 command += ([":::"] if index else []) + [name]
             build_started = time.monotonic()
             with log.open("wb") as out:
-                done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
-            status = pool.exit_status(done.returncode)
+                if native:
+                    with tempfile.TemporaryDirectory(prefix="run.", dir=resolve_odin_root()) as scratch:
+                        try:
+                            done = subprocess.run(command, cwd=ROOT, env=private_environment(scratch, check_env),
+                                                  stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                                  timeout=args.timeout)
+                            status = done.returncode
+                        except subprocess.TimeoutExpired:
+                            status = 124
+                else:
+                    status = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL,
+                                            stdout=out, stderr=out).returncode
+            status = pool.exit_status(status)
             duration = build_seconds[filename] = time.monotonic() - build_started
             row = {"outcome": "failed" if status else "passed", "log": str(log),
                    "exit": status, "seconds": round(duration)}
+            build_results[filename] = row
             if PACKAGES in batch and (not status or delta):
                 results[PACKAGES] = row
             if status:
@@ -322,8 +431,7 @@ def run(args, parser, control, raven, started, checkout_wait):
     def check_phase(checks):
         if not checks:
             return 0
-        odin_root = subprocess.run([sys.executable, "-B", str(ROOT / "scripts/odin_paths.py")], cwd=ROOT,
-                                   check=True, capture_output=True, text=True).stdout.strip()
+        odin_root = resolve_odin_root()
         phase_names = set(checks)
 
         def job(name):
@@ -343,15 +451,12 @@ def run(args, parser, control, raven, started, checkout_wait):
                 try:
                     slot = take_slot(control)
                     queue_seconds = time.monotonic() - queue_started
-                    home = Path(scratch) / "home"
-                    home.mkdir(mode=0o700)
+                    env = private_environment(scratch, check_env)
+                    home = Path(env["HOME"])
                     # Reuse installed tools without copying application configuration.
                     for pattern in ("rust-evaluator-v*", "apalache-dist-*"):
                         for installed in quint_tools.glob(pattern):
                             shutil.copytree(installed, home / ".quint" / installed.name)
-                    env = dict(check_env, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
-                               XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
-                               XDG_CACHE_HOME=str(home / ".cache"), TMPDIR=scratch, TMP=scratch, TEMP=scratch)
                     with log.open("wb") as out:
                         execution_started = time.monotonic()
                         try:

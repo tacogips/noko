@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -52,9 +53,10 @@ def main():
         defined.add(match[1])
         defines.append("-define:" + item)
     active = root / ".raven"
-    candidates = (root / "vendor/raven/cli/build_paths.py", root / "cli/build_paths.py")
+    tools = Path(__file__).resolve().parents[4] / "scripts"
+    candidates = (root / "vendor/raven/cli/main.odin", root / "cli/main.odin")
     metadata = root / ".gitmodules"
-    declared_resolvers = []
+    declared_sources = []
     if metadata.is_file():
         try:
             result = subprocess.run(
@@ -76,41 +78,21 @@ def main():
                 repository = url.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
                 if (path == "vendor/raven" or section == "submodule.raven"
                         or repository in ("raven", "raven.git")):
-                    if not path or not (root / path / "cli/build_paths.py").is_file():
+                    if (not path or Path(path).is_absolute() or ".." in Path(path).parts
+                            or not (root / path / "cli/main.odin").is_file()):
                         print(f"Raven submodule is not initialized; initialize {path or section} before continuing", file=sys.stderr)
                         return 1
-                    declared_resolvers.append(root / path / "cli/build_paths.py")
+                    declared_sources.append(root / path / "cli/main.odin")
         except (OSError, subprocess.CalledProcessError, ValueError) as error:
             print(f"Cannot read submodule declarations: {error}", file=sys.stderr)
             return 1
-    resolver = next((p for p in (candidates[0], *declared_resolvers, candidates[1]) if p.is_file()), None)
-    if resolver:
-        command = [sys.executable, "-I", "-B", str(resolver), "--project", str(root)]
-
-        def query(flag):
-            result = subprocess.run([*command, flag], stdout=subprocess.PIPE)
-            if result.returncode:
-                raise RuntimeError("Raven path lookup failed")
-            value = os.fsdecode(result.stdout.removesuffix(b"\n"))
-            if not value or not Path(value).is_absolute():
-                raise RuntimeError("Raven returned an invalid absolute path")
-            return Path(value)
-
+    if any(p.is_file() for p in (candidates[0], *declared_sources, candidates[1])):
         try:
-            expected = query("--print-path")
-            if expected.is_symlink():
-                raise RuntimeError("configured Raven destination is a symlink")
-            if os.path.lexists(active):
-                if not active.is_symlink() or not active.is_dir() or active.resolve(strict=True) != expected:
-                    raise RuntimeError("active Raven home does not match configured placement")
-            result = subprocess.run(command)
-            if result.returncode:
-                return result.returncode
-            work = query("--print-home")
-            if (expected.is_symlink() or not active.is_symlink() or not active.is_dir()
-                    or work != expected or active.resolve(strict=True) != expected):
-                raise RuntimeError("prepared Raven home does not match configured placement")
-        except (OSError, RuntimeError) as error:
+            sys.path.insert(0, str(tools))
+            setup = runpy.run_path(str(tools / "raven-setup.py"))
+            exe = setup["bootstrap"](root, build=False)
+            work = setup["placement"](exe, root, prepare=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Invalid Raven home: {error}", file=sys.stderr)
             return 1
     else:
@@ -119,10 +101,13 @@ def main():
             print("Invalid local Raven scratch directory", file=sys.stderr)
             return 1
         work.mkdir(exist_ok=True)
+    sys.path.insert(0, str(tools))
+    import check_modes
+
     with tempfile.TemporaryDirectory(dir=work, prefix="deps.") as tmp:
         report = Path(tmp) / "files.json"
         status = subprocess.run([
-            "odin", "build", str(entry), *collections, *attributes, *defines,
+            "odin", "build", str(entry), check_modes.tool(), *collections, *attributes, *defines,
             "-build-mode:obj", "-no-entry-point",
             f"-out:{tmp}/entry.o", "-export-dependencies:json",
             f"-export-dependencies-file:{report}",

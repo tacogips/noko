@@ -1,18 +1,47 @@
 """Exercise per-checkout output links and safe migration in disposable trees."""
-import errno
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vendor/raven/cli"))
-import build_paths
-from build_paths import active_home, checkout_dir, configured_dir, prepare
+CHECKOUT = Path(__file__).resolve().parents[1]
+CLI = CHECKOUT / "bin/raven"
+PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
+
+
+def checkout_dir(project, root):
+    canonical = project.resolve(strict=True)
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", canonical.name)[:64].strip(".-") or "project"
+    digest = hashlib.sha256(os.fsencode(canonical)).hexdigest()[:16]
+    return root.resolve() / f"{slug}-{digest}"
+
+
+def command(project, *action, root=None):
+    env = os.environ.copy()
+    if root is not None:
+        env["RAVEN_BUILD_ROOT"] = str(root)
+    result = subprocess.run([CLI, *action, "--project", project], env=env,
+                            cwd=project.parent, capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        raise ValueError(f"{result.args} exited {result.returncode}: {result.stderr}")
+    return result.stdout.rstrip("\n")
+
+
+def configured_dir(project):
+    return Path(command(project, "builds", "path"))
+
+
+def active_home(project):
+    return Path(command(project, "home"))
+
+
+def prepare(project, root=None, *, migrate=False):
+    command(project, "builds", "migrate" if migrate else "prepare", root=root)
 
 
 class BuildPaths(unittest.TestCase):
@@ -33,23 +62,30 @@ class BuildPaths(unittest.TestCase):
         self.assertFalse(os.path.lexists(checkout / "cli"))
         links = {"ir": "vendor/raven/ir", "quint-odin": "vendor/raven/quint-odin"}
         links |= {f"lean-odin/{n}": f"../vendor/raven/lean-odin/{n}"
-                  for n in ("Audit.lean", "audit_axioms.py", "bindings.py", "runtime.c")}
+                  for n in ("Audit.lean", "runtime.c")}
         for link, target in links.items():
             with self.subTest(link=link):
                 self.assertEqual(os.readlink(checkout / link), target)
                 self.assertTrue((checkout / link).exists())
-        tracked = subprocess.run(["git", "ls-files", "--", *links], cwd=checkout, check=True, capture_output=True, text=True)
+        for obsolete in ("audit_axioms.py", "bindings.py"):
+            self.assertFalse(os.path.lexists(checkout / "lean-odin" / obsolete))
+        self.assertEqual(subprocess.check_output(["git", "ls-files", "--stage", "vendor/raven"],
+                                                 cwd=checkout, text=True).strip(),
+                         f"160000 {PIN} 0\tvendor/raven")
+        self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"],
+                                                 cwd=checkout / "vendor/raven", text=True).strip(), PIN)
+        tracked = subprocess.run(["git", "ls-files", "--", *links, "cli", ".riela", "lean-odin/runtime.c"], cwd=checkout, check=True, capture_output=True, text=True)
         self.assertEqual(tracked.stdout, "")
 
     def test_cli_build_tracks_upstream_sources(self):
         self.maxDiff = None
         checkout = Path(__file__).resolve().parents[1]
         with (checkout / "mise.toml").open("rb") as manifest:
-            local = set(tomllib.load(manifest)["tasks"]["build:cli"]["sources"])
+            local = set(tomllib.load(manifest)["tasks"]["build:raven"]["sources"])
         with (checkout / "vendor/raven/mise.toml").open("rb") as manifest:
-            upstream = set(tomllib.load(manifest)["tasks"]["build:cli"]["sources"])
+            upstream = set(tomllib.load(manifest)["tasks"]["build:raven"]["sources"])
         self.assertTrue(upstream)
-        self.assertEqual(sorted({f"vendor/raven/{source}" for source in upstream} - local), [])
+        self.assertEqual(local, {f"vendor/raven/{source}" for source in upstream})
 
     def test_unconfigured_local_output_is_preserved(self):
         self.local.mkdir()
@@ -133,20 +169,6 @@ class BuildPaths(unittest.TestCase):
 
     def test_move(self):
         self.check_move()
-
-    def test_cross_volume(self):
-        rename = build_paths.rename_exclusive
-        calls = []
-
-        def cross_volume(src, dst):
-            if src.name == "output" and src.parent.parent == self.project and dst.is_relative_to(self.root):
-                calls.append(src)
-                raise OSError(errno.EXDEV, "different device")
-            return rename(src, dst)
-
-        with patch.object(build_paths, "rename_exclusive", cross_volume):
-            self.check_move()
-        self.assertEqual(len(calls), 2)
 
     def test_nonempty_destination(self):
         self.local.mkdir()

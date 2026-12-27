@@ -479,7 +479,10 @@ def reexec_raven(root):
     if os.path.lexists(slot) and not slot.is_dir():
         raise ValueError(f"{slot} is not a usable directory")
     executable = source_raven(root)
-    if managed:
+    setup = rw.raven_setup(root)
+    if setup is not None and os.path.lexists(slot):
+        setup["placement"](executable, root.resolve(), local=True)
+    elif managed:
         configured = rw.raven_path(executable, root, "builds", "path")
         if configured.is_symlink() or not configured.is_dir() or not slot.samefile(configured):
             raise ValueError(f"{slot} does not point to this checkout's build path at {configured}")

@@ -1056,10 +1056,9 @@ class SnapshotTests(unittest.TestCase):
 
     def test_resume_preserves_dirty_draft_commit_and_isolated_output_link(self):
         raven = self.copies / "builds" / SNAPSHOT_NAME
-        raven.mkdir(parents=True)
-
         def setup(command, target):
             if command == ["mise", "run", "build:cli"]:
+                raven.mkdir(parents=True)
                 (target / ".raven").rmdir()
                 (target / ".raven").symlink_to(raven, target_is_directory=True)
 
