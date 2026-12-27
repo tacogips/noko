@@ -892,8 +892,11 @@ def processes():
     consumer = RUN / "consumer"
     for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-{mode}"
-        run(f"build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,definitionapi,definitionedit",
-                                   *flags, f"-out:{binary}"])
+        # Limit compiler workers after an intermittent SIGSEGV in the vetted debug build.
+        thread_flags = ["-thread-count:1"] if mode == "debug" else []
+        run(f"build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--",
+                                   "odin", "build", "odin/cmd/noko", *thread_flags, "-vet",
+                                   "-vet-packages:main,definitionapi,definitionedit", *flags, f"-out:{binary}"])
         run(f"build-consumer-{mode}", ["odin", "build", "tests/definition_edits/consumer", "-vet", *flags,
                                        f"-out:{consumer}-{mode}"])
         with ExitStack() as stack:
