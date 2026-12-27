@@ -4,6 +4,7 @@
 Every call is a new process. Fixtures, digests and row checks are built here,
 independently of production code. All files stay below the directory in argv.
 """
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -508,6 +509,183 @@ def check_historical(binary):
     witness = hashlib.sha256(f"[{running}]".encode()).hexdigest()
     store.sql(header.format(f"'$._rielaExecutionWitness','{witness}'", "session-2"))
     refused(home, store, accept, "completion is not satisfied")
+
+
+def decision_snapshot(store):
+    db = sqlite3.connect(store.path)
+    try:
+        tables = db.execute("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").fetchall()
+        return {name: db.execute(f'SELECT * FROM "{name}" ORDER BY rowid').fetchall() for name, in tables}
+    finally:
+        db.close()
+
+
+def check_retained_gates(binary):
+    accepted = {"gateId": "review-gate", "stepId": "review", "stepExecutionId": "exec-1",
+                "decision": "accepted", "blockingFindingCount": 0}
+    rejected = dict(accepted, decision="rejected")
+    command = ("decide", "task-2", "--accept", "--expected-version", "3", "--principal", "operator")
+    success = (0, '{"decision":"accept","taskId":"task-2"}\n', "")
+    not_deciding = (1, "", "task does not need a decision\n")
+    writer_busy = (1, "", "work store owner is busy\n")
+
+    def setup(case, clause=False):
+        home, store = historical_store(f"retained-gate-{case}", binary)
+        home.env.update(TMP=str(home.path), TEMP=str(home.path))
+        if not clause:
+            store.sql("UPDATE work_tasks SET payload_json=json_remove("
+                      "json_set(payload_json,'$.completion.acceptance',json('[]')),'$.guard.convergence') "
+                      "WHERE id='task-2'")
+        claims_schema = next(sql for sql in RUNTIME_SCHEMA if sql.startswith("CREATE TABLE workflow_session_claims "))
+        store.sql(claims_schema.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
+        store.sql("INSERT OR IGNORE INTO workflow_session_claims VALUES('session-2','1','work','released','exec-1')")
+        store.sql("INSERT INTO work_leases VALUES('session-2',1,'released',NULL,?)", (STAMP,))
+        return home, store
+
+    def add(store, payload, *, row="aaa", session="session-2", form="direct", kind="gate"):
+        envelope = {"kind": kind}
+        if form == "direct":
+            envelope["payload"] = payload
+        else:
+            envelope["payloadRef"] = {"kind": form, "inline": payload}
+        store.sql("INSERT INTO work_evidence VALUES(?,'task-2',?,?)", (row, session, compact(envelope)))
+
+    def outcome(store, *, suffix=None, fields=None):
+        payload, = store.sql("SELECT payload_json FROM work_attempts WHERE session_id='session-2'")[0]
+        value = json.loads(payload)
+        full = value["outcome"]["gateResults"][0]
+        if suffix is not None:
+            value["outcome"]["gateResults"].append(dict(full, **suffix))
+        elif fields is not None:
+            full.update(fields)
+        else:
+            return full
+        store.sql("UPDATE work_attempts SET payload_json=? WHERE session_id='session-2'", (compact(value),))
+
+    def unchanged(home, store, args, message):
+        before = decision_snapshot(store)
+        fails(home, args, message)
+        need(decision_snapshot(store) == before, f"{home.path.name}: refusal changed stored rows")
+
+    def advanced(store, before, decision_id):
+        after = decision_snapshot(store)
+        decisions = after["work_decisions"]
+        need(len(decisions) == 1, f"expected one decision: {decisions}")
+        row_id, task_id, session, payload = decisions[0]
+        decision = json.loads(payload)
+        stamp = decision.get("created_at")
+        need(isinstance(stamp, str) and bool(stamp), f"decision has no timestamp: {decision}")
+        need((row_id, task_id, session, decision) == (
+            decision_id, "task-2", "session-2",
+            dict(id=decision_id, task_id="task-2", attempt_id="attempt-2", producer="human",
+                 kind={"kind": "accept"}, reason="operator", caused_by=[], created_at=stamp)), f"decision {decisions}")
+        applications = after["work_decision_applications"]
+        need(len(applications) == 1, f"expected one application: {applications}")
+        row_id, application = applications[0]
+        need((row_id, json.loads(application)) == (decision_id, {
+            "attemptId": "attempt-2", "fromVersion": 3, "taskId": "task-2", "toVersion": 4}), f"{applications}")
+        expected = dict(before, work_decisions=decisions, work_decision_applications=applications)
+        tasks = []
+        for row in before["work_tasks"]:
+            tid, intent, _, fence, _, payload = row
+            if tid == "task-2":
+                updated = compact(dict(json.loads(payload), version=4, state="succeeded"))
+                row = (tid, intent, 4, fence, "succeeded", updated)
+            tasks.append(row)
+        expected["work_tasks"] = tasks
+        need(after == expected, f"unexpected accepted delta: {[key for key in after if after[key] != expected[key]]}")
+
+    for case in ("rejected", "inline-rejected", "malformed", "wrong-step", "wrong-execution", "blocked",
+                 "full-count", "outcome-count", "wrong-outcome", "empty-outcome-execution", "failed-unit",
+                 "open-finding", "clause-rejected", "clause-malformed", "poison-then-pass", "no-outcome",
+                 "compact-outcome", "unavailable-blockers", "direct-over-inline", "clean", "foreign",
+                 "outcome-only", "recovery", "outcome-recovery", "inline-accept", "outcome-count-zero"):
+        home, store = setup(case, clause=case.startswith("clause-"))
+        if case in ("rejected", "clause-rejected", "recovery"):
+            add(store, rejected)
+        elif case in ("inline-rejected", "inline-accept"):
+            add(store, rejected if case == "inline-rejected" else accepted, form="inline")
+        elif case == "direct-over-inline":
+            add(store, rejected)
+            store.sql("UPDATE work_evidence SET payload_json=json_set(payload_json,'$.payloadRef',json(?)) "
+                      "WHERE id='aaa'", (compact(dict(kind="inline", inline=accepted)),))
+        elif case in ("malformed", "clause-malformed", "poison-then-pass"):
+            add(store, {})
+        elif case == "wrong-step":
+            add(store, dict(accepted, stepId="other"))
+        elif case == "wrong-execution":
+            add(store, dict(accepted, stepExecutionId="exec-0"))
+        elif case == "blocked":
+            add(store, dict(outcome(store), blockingFindings=[dict(id="A", severity="high", message="m")]))
+        elif case == "full-count":
+            add(store, dict(outcome(store), blockingFindingCount=1))
+        elif case == "unavailable-blockers":
+            add(store, dict(outcome(store), diagnostics=["blocking finding identities unavailable"]))
+        elif case in ("outcome-count", "outcome-count-zero"):
+            outcome(store, fields={"blockingFindingCount": int(case == "outcome-count")})
+        elif case == "compact-outcome":
+            store.sql("UPDATE work_attempts SET payload_json=json_set(payload_json,'$.outcome.gateResults',json(?)) "
+                      "WHERE session_id='session-2'", (compact([accepted]),))
+        elif case == "wrong-outcome":
+            outcome(store, suffix={"stepId": "other"})
+        elif case == "empty-outcome-execution":
+            outcome(store, fields={"stepExecutionId": ""})
+        elif case == "failed-unit":
+            add(store, {"id": "unit", "outcome": "failed"}, kind="verification")
+        elif case == "open-finding":
+            store.sql("UPDATE work_findings SET payload_json=json_set(payload_json,'$.status','open')")
+        elif case == "foreign":
+            add(store, rejected, session="session-1")
+        elif case == "outcome-only":
+            store.sql("DELETE FROM work_evidence WHERE id='evidence-gate'")
+        elif case == "no-outcome":
+            store.sql("UPDATE work_attempts SET payload_json=json_remove(payload_json,'$.outcome.gateResults') "
+                      "WHERE session_id='session-2'")
+        elif case == "outcome-recovery":
+            full = outcome(store)
+            outcome(store, fields={"decision": "rejected"})
+            outcome(store, suffix=full)
+        if case in ("recovery", "poison-then-pass"):
+            add(store, outcome(store), row="b")
+        if case not in ("clean", "foreign", "outcome-only", "recovery", "outcome-recovery", "inline-accept",
+                        "outcome-count-zero"):
+            unchanged(home, store, command, "completion is not satisfied")
+            continue
+        if case == "clean":
+            unchanged(home, store, (*command[:4], "2", *command[5:]), "task version conflict")
+        before = decision_snapshot(store)
+        args = (*command, "--decision-id", "human-accept")
+        result = home.run(*args)
+        need(result == success, f"{case}: expected accepted decision, got {result}")
+        advanced(store, before, "human-accept")
+        unchanged(home, store, args, "task does not need a decision")
+
+    home, store = setup("race")
+    before = decision_snapshot(store)
+    ids = ("accept-a", "accept-b")
+    def reap(child):
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
+
+    with ExitStack() as stack:
+        children = []
+        for decision_id in ids:
+            child = subprocess.Popen([str(binary), "task", *command, "--decision-id", decision_id],
+                                     env=home.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+            stack.callback(reap, child)
+            children.append(child)
+        results = []
+        for child in children:
+            out, err = child.communicate(timeout=60)
+            results.append((child.returncode, out, err))
+    need(results.count(success) == 1, f"competing accepts: {results}")
+    winner = results.index(success)
+    # A concurrent process can lose at the writer lock or after reading the settled task.
+    need(results[1 - winner] in (not_deciding, writer_busy), f"competing accepts: {results}")
+    advanced(store, before, ids[winner])
+    unchanged(home, store, (*command, "--decision-id", ids[1 - winner]), "task does not need a decision")
 
 
 def decide_store(name, binary, **attempt):
@@ -1311,7 +1489,9 @@ def check_execution(binary):
     got = receipt(home, 0)
     root = check_committed_run(store, "completed", "needsDecision", got=got)
     check_session(store, root, "completed", [ECHO_OUTPUT])
+    before = decision_snapshot(store)
     refused(home, store, ("decide", "task-1", "--accept", "--expected-version", "3"), "completion is not satisfied")
+    need(decision_snapshot(store) == before, "acceptance without gate evidence changed the settled run or released claim")
 
     home, store = run_store("exec-output-lost", binary, [chain("a", ECHO)], plan=SEEDED)
     with store.path.open("rb") as readonly:
@@ -1349,12 +1529,15 @@ def main():
     BASE = Path(sys.argv[1])
     BASE.mkdir(mode=0o700)
     BASE = BASE.resolve()
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "replay"))
+    from latest_record import check as check_latest_record
+    check_latest_record(BASE.parent)
     for binary in map(Path, sys.argv[2:]):
         root = BASE
         BASE = root / binary.name
         BASE.mkdir(mode=0o700)
         for check in (check_grammar, check_reads, check_answers, check_answer_schemas, check_historical,
-                      check_decisions, check_competing, check_run, check_execution, check_nested, check_handovers,
+                      check_retained_gates, check_decisions, check_competing, check_run, check_execution, check_nested, check_handovers,
                       check_loops, check_failures, check_interruptions, check_race, check_projection):
             check(binary.resolve())
         BASE = root
