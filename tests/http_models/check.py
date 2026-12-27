@@ -166,11 +166,10 @@ def patch_loopback(tree):
 
 
 def build_noko(tree, out, *, staged=False):
-    argv = ["odin", "build", "odin/cmd/noko"]
-    if staged:
-        # The threaded compiler can crash intermittently while parsing the staged CLI.
-        argv.append("-thread-count:1")
-    argv.extend(["-vet", NOKO_VET, *check_modes.plain(), f"-out:{out}"])
+    # The threaded compiler can crash intermittently while parsing the staged CLI.
+    thread_flags = ["-thread-count:1"] if staged else []
+    argv = ["odin", "build", "odin/cmd/noko", *thread_flags, "-vet", NOKO_VET,
+            *check_modes.plain(), f"-out:{out}"]
     must(argv, cwd=tree, timeout=BUILD_TIMEOUT, log=str(out) + ".build.log")
     return out
 
