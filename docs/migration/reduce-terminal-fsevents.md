@@ -61,3 +61,18 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 verify:check-mod
 ```
 
 Record the commit, final runner and task exits, complete log paths and mutation results. A stopped or incomplete run stays open. No exploratory full suite or duplicate pre-commit gates. Integration owns the full suite. The design probes did not run the sealed tasks or establish any unrelated failure.
+
+## Implementation evidence
+
+The paired probe used fresh private scratch and the prepared TLS sources and Hako archive. Each sample measures tree creation and copying only.
+
+| Replay | Old regular files | Old links | Old seconds | Staged regular files | Staged links | Staged seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 3923 | 1 | 0.869998 | 9 | 0 | 0.001547 |
+| Input | 3923 | 2 | 1.581914 | 798 | 0 | 0.153585 |
+
+Both clean executable builds with dependency export exited 0. The local compiler input paths match the design reports. The input stage adds the prepared Hako archive. Both staged trees contain exactly their manifests as independent, byte-equal regular files. The probe applied `changed-effect` and `leaked-q` once each, confirmed every other staged file and all production digests were unchanged, and linked both mutant executables with exit 0. Both guards refused a symlink to a scratch sentinel and left its bytes intact. The old trees failed the exact file-set and zero-symlink predicates.
+
+The complete probe log is `.raven/completion/staging-implementation.log` and ends with exit 0. The first probe wrapper exited 1 after loading the terminal-input entry point along with its helpers and then trying to assign to a read-only shell variable. Its output is in `.raven/completion/staging-implementation-attempt1.log`. The full mutation replay outcomes and gate exits are pending verification on the sealed commit.
+
+For this slice, `noko:raven` supplies both preparation tasks through the terminal gates' mise dependencies. The shared verifier in `scripts/migration/completion_gate.py:65` omits the worker count and therefore uses the runner default of two. The sealed run requires the explicit `--jobs 1` invocation above.
