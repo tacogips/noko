@@ -38,6 +38,14 @@ CONTROLS = {
     "prior_tag_ignored": "staleClaimRun",
     "transcript_overflow": "bytesRun",
 }
+PAGE_WITNESSES = ("ownerPageRun", "exclusivePageRun", "stalePageRun", "lostPageRun")
+PAGE_STORE_TESTS = ("page_reads_bounded_indexed_summaries", "page_rejects_corrupt_lookahead_and_schema",
+                    "page_allocation_cut_releases_the_full_owner", "page_reader_pins_snapshot_until_commit",
+                    "page_refuses_replacement_and_wal")
+PAGE_CLI_TESTS = ("list_is_a_first_token_read_form", "page_renderer_survives_every_growth_cut")
+PAGE_REPLAY_CONTROLS = {"page_owner_omitted": "ownerPageRun", "page_inclusive": "exclusivePageRun"}
+PAGE_SQL_CONTROLS = {"owner": "first", "inclusive": "second"}
+
 UNIT_TESTS = {
     "research": ["admission_compares_every_field_and_the_exact_bound", "promotion_recovery_covers_every_row",
                  "archive_recovery_and_receipts_fail_closed", "values_keep_the_native_text_shapes",
@@ -51,6 +59,36 @@ UNIT_TESTS = {
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
+
+
+def page_model(run, evidence, work):
+    model = TESTS / "page.qnt"
+    run("page-quint-check", [ROOT / ".raven/raven", "quint", "check", model])
+    run("page-quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "Run$",
+                                 "--out-itf", str(evidence / "page-{test}.itf.json")])
+    witnesses = {}
+    for name in PAGE_WITNESSES:
+        files = sorted(evidence.glob(f"page-{name}*.itf.json"))
+        require(files, f"page witness {name} produced no trace")
+        witnesses[name] = files[0]
+    traces = [TESTS / "page-exclusive-regression.itf.json", *witnesses.values()]
+    for seed in range(1, SEEDS + 1):
+        target = evidence / f"page-seed-{seed}.itf.json"
+        run(f"page-quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+                                       "--max-steps", STEPS, "--max-samples", 1, "--seed", seed, "--out-itf", target])
+        traces.append(target)
+    clean = work / "page-replay-clean"
+    build = ["odin", "build", TESTS / "page_replay", "-vet", check_modes.tool()]
+    run("page-replay-build-clean", [*build, f"-out:{clean}"])
+    run("page-replay-clean", [clean, *traces])
+    for mutant, witness in PAGE_REPLAY_CONTROLS.items():
+        binary = work / f"page-replay-{mutant}"
+        run("page-replay-build-" + mutant, [*build, f"-define:RESEARCH_MUTANT={mutant}", f"-out:{binary}"])
+        text = run("page-replay-control-" + mutant, [binary, witnesses[witness]], expect_fail=True)
+        step, op = (1, "first") if mutant == "page_owner_omitted" else (3, "next")
+        require(f"step {step} op {op}" in text and "divergence" in text,
+                f"page mutant {mutant} failed for another reason")
+    run("page-replay-restored", [clean, *(witnesses[name] for name in PAGE_REPLAY_CONTROLS.values())])
 
 
 def main():
@@ -99,6 +137,9 @@ def main():
     boundary("noko", "odin/cmd/noko", require_=["odin/researchcli"])
     boundary("replay", TESTS / "replay", require_=["odin/research"], forbid=["odin/research/store", *host])
 
+    boundary("page-replay", TESTS / "page_replay", require_=["odin/research"],
+             forbid=["odin/research/store", "odin/researchcli", *host])
+
     probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", f"-out:{work}/probe"],
                 expect_fail=True)
     for name in ("open_conn", "gather"):
@@ -113,12 +154,13 @@ def main():
         for banned in ("evidence found", "claude_fixture", "/Users/", "/Volumes/", "/tmp/"):
             require(banned not in text, f"{source.name} contains {banned}")
 
-    lean = PKG / "proofs/Research.lean"
-    code = re.sub(r"/-.*?-/", "", lean.read_text(), flags=re.S)
-    for banned in ("sorry", "admit", "axiom", "native_decide"):
-        require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
-    proof = run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
-    require("warning:" not in proof, "proof has warnings")
+    for name, label in (("Research", "lean"), ("Page", "page-lean")):
+        lean = PKG / f"proofs/{name}.lean"
+        code = re.sub(r"/-.*?-/", "", lean.read_text(), flags=re.S)
+        for banned in ("sorry", "admit", "axiom", "native_decide"):
+            require(re.search(r"\b" + banned + r"\b", code) is None, f"{name} proof uses {banned}")
+        proof = run(label, [ROOT / ".raven/raven", "lean", "prove", lean])
+        require("warning:" not in proof, f"{name} proof has warnings")
 
     selection = [sys.executable, "-B", ROOT / "tests/native_tests_check.py"]
     run("native-selection", selection)
@@ -134,6 +176,22 @@ def main():
             binaries.select(f"unit-{package}-{mode}", f"odin/{package}", flags,
                             [f"{package}.{name}" for name in tests])
 
+    store_names = [f"researchstore.{name}" for name in PAGE_STORE_TESTS]
+    cli_names = [f"researchcli.{name}" for name in PAGE_CLI_TESTS]
+    vetted = ["-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access",
+              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
+    for mode in check_modes.select(("none", "speed")):
+        binaries.select(f"page-store-{mode}", "odin/research/store",
+                        [*vetted, "-vet-packages:researchstore", f"-o:{mode}"], store_names)
+        binaries.select(f"page-cli-{mode}", "odin/researchcli",
+                        [*vetted, "-vet-packages:researchcli", f"-o:{mode}"], cli_names)
+    for sanitizer in ("address", "thread"):
+        binaries.select(f"page-store-{sanitizer}", "odin/research/store",
+                        [*vetted, "-vet-packages:researchstore", "-debug", *check_modes.plain(),
+                         f"-sanitize:{sanitizer}"], store_names,
+                        env={"ASAN_OPTIONS": "detect_stack_use_after_return=1"})
+
+    page_model(run, evidence, work)
     model = PKG / "research.qnt"
     run("quint-check", [ROOT / ".raven/raven", "quint", "check", model])
     run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "Run$",
@@ -171,8 +229,23 @@ def main():
         run("build-seed-" + mode, ["odin", "build", TESTS / "seed", "-vet", f"-o:{mode}", *extra, f"-out:{seed_tool}"])
         private = Path(tempfile.mkdtemp(prefix=f"fixtures-{mode}.", dir=fixtures))
         run("cli-" + mode, [sys.executable, "-B", TESTS / "check.py", noko, cut_noko, seed_tool, private])
+        for mutant, witness in PAGE_SQL_CONTROLS.items():
+            binary = work / f"page-sql-{mode}-{mutant}"
+            run(f"page-sql-build-{mode}-{mutant}", ["odin", "build", "odin/cmd/noko", "-vet",
+                f"-o:{mode}", *extra, f"-define:RESEARCH_PAGE_SQL_MUTANT={mutant}", f"-out:{binary}"])
+            mutant_private = Path(tempfile.mkdtemp(prefix=f"page-{mode}-{mutant}.", dir=fixtures))
+            text = run(f"page-sql-control-{mode}-{mutant}", [sys.executable, "-B", TESTS / "check.py",
+                       binary, cut_noko, seed_tool, mutant_private, witness], expect_fail=True)
+            failed = (f"AssertionError: clean page {witness} exit 1: noko: research store is corrupt",
+                      f"AssertionError: clean page {witness} rows diverged")
+            require(any(message in text for message in failed), f"page SQL {mutant} failed for another reason")
+            restored = Path(tempfile.mkdtemp(prefix=f"page-{mode}-restored-{mutant}.", dir=fixtures))
+            run(f"page-sql-restored-{mode}-{mutant}", [sys.executable, "-B", TESTS / "check.py",
+                noko, cut_noko, seed_tool, restored, witness])
 
-    summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS, "mutants": CONTROLS}
+    summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS, "mutants": CONTROLS,
+               "page_witnesses": PAGE_WITNESSES, "page_mutants": PAGE_REPLAY_CONTROLS,
+               "page_sql_mutants": PAGE_SQL_CONTROLS}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("research thread check passed", (evidence / "summary.json").relative_to(ROOT))
 

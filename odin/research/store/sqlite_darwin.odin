@@ -12,6 +12,9 @@ foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
 
 @(private)
 foreign sqlite {
+	sqlite3_file_control :: proc "c" (db: rawptr, schema: cstring, op: i32, arg: rawptr) -> i32 ---
+	sqlite3_db_readonly :: proc "c" (db: rawptr, schema: cstring) -> i32 ---
+
 	sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
 	sqlite3_close :: proc "c" (db: rawptr) -> i32 ---
 	sqlite3_busy_timeout :: proc "c" (db: rawptr, ms: i32) -> i32 ---
@@ -34,6 +37,7 @@ Error :: enum u8 {
 	Resource,
 	Corrupt,
 	Io,
+	Stale_Page, // the requested continuation does not match the snapshot
 	Conflict, // the admission or compare in the write transaction refused
 	Full, // the append would pass the turn or transcript bound
 }
@@ -182,16 +186,21 @@ open_conn :: proc(root: string, write, create: bool) -> (Conn, Error) {
 
 // The caller closes c on every result.
 @(private)
-open_into :: proc(c: ^Conn, root: string, write, create: bool) -> Error {
+open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open = nil) -> Error {
+	if page != nil && (write || create) {return .Invalid}
 	if len(root) < 1 || len(root) > 4096 {return .Invalid}
 	path: [4200]u8
 	n := copy(path[:], root)
 	dir := posix.open(cstring(&path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if dir < 0 {return .Invalid}
-	defer posix.close(dir)
+	defer if page == nil {posix.close(dir)}
+	if page != nil {page.dir = dir}
 	dst: posix.stat_t
 	if posix.fstat(dir, &dst) != .OK {return .Io}
 	if u32(transmute(posix._mode_t)dst.st_mode) != 0o040700 || u32(dst.st_uid) != u32(posix.geteuid()) {return .Invalid}
+	if page != nil && (page.bound != Page_Directory{u64(dst.st_dev), u64(dst.st_ino)} || !page_no_wal(dir)) {
+		return .Invalid
+	}
 	// No descriptor of ours is left on an existing database: SQLite owns them all.
 	leaf, admission := sqlitefile.admit(dir, DB_NAME, create)
 	switch admission {
@@ -200,9 +209,10 @@ open_into :: proc(c: ^Conn, root: string, write, create: bool) -> Error {
 	case .Unsafe: return .Invalid
 	case .Io: return .Io
 	}
+	if page != nil {page.leaf = leaf}
 	n += copy(path[n:], "/" + DB_NAME)
 	when ODIN_TEST {if around_open != nil {around_open(false)}}
-	rc := sqlite3_open_v2(cstring(&path[0]), &c.db, 0x2, sqlitefile.VFS)
+	rc := sqlite3_open_v2(cstring(&path[0]), &c.db, page != nil ? 0x1 : 0x2, sqlitefile.VFS)
 	when ODIN_TEST {if around_open != nil {around_open(true)}}
 	if rc != 0 {return rc_error(rc)}
 	// Before the first statement: nothing is read from or written to another file.
@@ -213,8 +223,12 @@ open_into :: proc(c: ^Conn, root: string, write, create: bool) -> Error {
 	}
 	if sqlite3_busy_timeout(c.db, BUSY_MS) != 0 {return .Io}
 	exec(c.db, "PRAGMA trusted_schema=OFF") or_return
-	exec(c.db, "PRAGMA synchronous=FULL") or_return
-	exec(c.db, "PRAGMA fullfsync=ON") or_return
+	if page == nil {
+		exec(c.db, "PRAGMA synchronous=FULL") or_return
+		exec(c.db, "PRAGMA fullfsync=ON") or_return
+	} else {
+		page_check_journal(c.db, after.st_size != 0) or_return
+	}
 	exec(c.db, write ? "BEGIN IMMEDIATE" : "BEGIN") or_return
 	c.in_txn, c.writing = true, write
 	return validate(c, create)
