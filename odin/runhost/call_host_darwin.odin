@@ -25,6 +25,8 @@ CALL_BUSY_TRIES :: 250 // 20 ms each: someone reads the child by hand
 // until its job is joined.
 @(private)
 Call_Frame :: struct {
+	mixed: rs.Mixed_Dispatch,
+	mixed_source: rs.Ref,
 	tree:       ^Call_Tree, // lifetime: owned by the root Session
 	parent:     Platform,
 	job:        ^fr.Job, // lifetime: the pool's job, live until joined
@@ -99,6 +101,12 @@ call_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	slot.frame.parent = s.platform
 	slot.frame.callee = callee
 	slot.frame.depth = depth + 1
+	if ticket.wave != 0 && s.head.mixed.source.ticket.serial != 0 {
+		if depth != 0 || ticket.item != 1 || ticket.wave != s.head.mixed.source.ticket.serial ||
+		   s.head.mixed.dispatch[1].key.ticket != ticket {return false}
+		slot.frame.mixed = s.head.mixed.dispatch[1]
+		slot.frame.mixed_source = s.head.mixed.source.output
+	}
 	return true
 }
 
@@ -152,7 +160,8 @@ call_record_state :: proc(tree: ^Call_Tree, slot: ^Call_Slot, name: wc.Call_Name
 	record, ok := wc.record_decode(name, data[:n])
 	if !ok {return .Damaged}
 	if record.parent != slot.parent_name || record.serial != slot.serial || record.callee != u32(slot.callee) ||
-	   record.run_id != run_id {
+	   record.run_id != run_id || (slot.frame.mixed.generation != 0 &&
+	   (record.item != slot.item || record.depth != slot.frame.depth || string(record.step[:record.step_n]) != slot.step)) {
 		return .Foreign
 	}
 	return .Valid
@@ -363,6 +372,10 @@ call_child :: proc(slot: ^Call_Slot, job: ^fr.Job, name: wc.Call_Name, run_id: u
 		fr.job_command_lost(job, op == .Run)
 		return
 	}
+	if frame.mixed.generation != 0 && given != (sg.Needs{.Plugin}) {
+		fr.job_command_lost(job,true)
+		return
+	}
 	child_grants(&req, tree.req, given)
 	report, err := new(Report, tree.a)
 	if err != nil {
@@ -438,6 +451,22 @@ call_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	slot.frame.job = job
 	if why := call_bindings(slot, transmute([]u8)job.eff.input); why != .None {
 		call_fail(job, why, {})
+		return
+	}
+	if slot.frame.mixed.generation != 0 {
+		d := slot.frame.mixed
+		tree := slot.frame.tree
+		name, id := wc.call_name(slot.parent_name, slot.serial, 0)
+		if d.generation != 1 || d.input != ref_of(transmute([]u8)job.eff.input) {
+			fr.job_command_lost(job,true)
+			return
+		}
+		state, ok := mixed_call_entries(tree,rs.Mixed_Dispatch{})
+		if !ok || state.child || state.record {
+			fr.job_command_lost(job,false)
+			return
+		}
+		if call_reserve(slot,job,name,id) {call_child(slot,job,name,id,.Run)}
 		return
 	}
 	names: [wc.MAX_TRIES]wc.Call_Name

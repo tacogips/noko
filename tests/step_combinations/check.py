@@ -586,9 +586,14 @@ def case_callee_preflight(binary, scratch):
         env.close("callee_" + name)
 
 
+def case_mixed_admission(binary, scratch):
+    df.mixed_fixture().admission(df, binary, scratch)
+    expect(True, "mixed root requires command, workflow source, plugin and launch consent")
+
+
 TREE_CASES = {"all": case_all, "nested": case_nested, "deep": case_deep, "changed": case_changed,
               "siblings": case_siblings, "modes": case_sealed_modes, "question": case_question,
-              "call_git": case_call_git, "callee_preflight": case_callee_preflight}
+              "call_git": case_call_git, "callee_preflight": case_callee_preflight, "mixed_admission": case_mixed_admission}
 
 
 def guarded(label, thunk):

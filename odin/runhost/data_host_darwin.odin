@@ -76,6 +76,7 @@ data_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	slot.limit = fr.result_limit(.Data, ticket.wave)
 	if view.op != .Gather {return true}
 	slot.join = true
+	if s.head.mixed.source.ticket.serial != 0 {return mixed_gather_prepare(s,ticket,slot)}
 	return join_source(s, ticket, slot)
 }
 

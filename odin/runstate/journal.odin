@@ -111,6 +111,7 @@ Workspace :: struct {
 	items: [fc.MAX_ITEMS][fc.MAX_TEXT_BYTES]u8,
 	// A dynamic fan-out keeps its items in text and its results here (dynamic.odin).
 	dyn: Dynamic_Wave,
+	mixed: Mixed_Wave,
 	arena: [fc.MAX_JOINED_BYTES]u8,
 }
 
@@ -147,8 +148,8 @@ result_ref :: proc(data: []u8) -> (result: Ref) {
 // Borrow only until workspace reuse. Never use a view as dispatch authority.
 reservation_input :: proc(s: ^Workspace, plan: ^fc.Plan, key: Key) -> (kind: fc.Node_Kind, input: string, ok: bool) {
 	if s == nil || s.revision == 0 || plan == nil || !plan.admitted || s.active_n < 0 || s.active_n > len(s.active) || s.input.size > len(s.text) {return {}, "", false}
-	_, live := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, .Reserved)
-	if !live || !dependency_live(s, key.ticket) || wait_blocks_dispatch(s, plan, key) {return {}, "", false}
+	slot, live := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, .Reserved)
+	if !live || !dependency_live(s, plan, key.ticket, s.active[slot].reservation_revision) || wait_blocks_dispatch(s, plan, key) {return {}, "", false}
 	return fc.plan_node_kind(plan, key.ticket.step), input_for(s, plan, key.ticket), true
 }
 

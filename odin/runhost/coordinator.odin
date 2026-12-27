@@ -228,6 +228,7 @@ do_append :: proc(
 			return .Error, result
 		}
 		when RUNHOST_DRIVER {
+			driver_mixed_delivery(s,record)
 			cut_point("cut_after_receipt", cut.op, cut.attempt, cut.revision)
 		}
 		switch record.event.op {
@@ -370,6 +371,19 @@ deliver :: proc(s: ^Session, env: Envelope, outcome: rs.Outcome, data: []u8) -> 
 		}
 		if !matches_reply(view, rs.active_view(s.head), env) {
 			return .Stale
+		}
+		outcome, data := outcome, data
+		t := env.key.ticket
+		if outcome == .Success && t.wave != 0 && s.head.mixed.source.ticket.serial != 0 {
+			d := s.head.mixed.dispatch[t.item]
+			job := slot.job
+			if job == nil || d.key != env.key || d.input != ref_of(transmute([]u8)job.eff.input) {
+				outcome, data = .Lost, nil
+			} else if !rs.mixed_output_valid(s.head,s.plan,env.key,data) {
+				outcome, data = .Failed, nil
+			} else if t.item == 1 && !mixed_child_result(s,d,transmute([]u8)job.eff.input,data,true) {
+				outcome, data = .Lost, nil
+			}
 		}
 		sample, lost := current_sample(s)
 		cmd := rs.Command{event = {op = .Complete, key = env.key, outcome = outcome}}
@@ -772,6 +786,11 @@ drive :: proc(s: ^Session, out: ^Report) {
 			}
 			env := s.slots[slot_idx].env
 			fr.effect_pool_join(s.pool, job)
+			when RUNHOST_DRIVER {
+				if frame := s.calls.frame; frame != nil && frame.mixed.generation != 0 && job.eff.kind == .Plugin {
+					call_cut("mixed_child_joined")
+				}
+			}
 			data: []u8
 			verified := false
 			if job.n >= 0 && job.n <= fr.result_limit(job.eff.kind, job.eff.ticket.wave) {
@@ -1158,6 +1177,11 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 			s.typed.ctx.revoke.revoked != nil && !s.typed.ctx.revoke.revoked(s.typed.ctx.revoke.ctx) &&
 			!http_clock_revoked(&s.http_clock)
 	}
+	if key.ticket.wave != 0 && s.head.mixed.source.ticket.serial != 0 {
+		d := s.head.mixed.dispatch[key.ticket.item]
+		has_auth = has_auth && d.key == key && d.dispatch_revision == entry.dispatch_revision &&
+			d.input == ref_of(transmute([]u8)input_copy)
+	}
 	obs := Start_Observation {
 		live_key = key,
 		has_live = true,
@@ -1252,6 +1276,11 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	} else {
 		job, started = fr.effect_pool_begin(s.pool, eff, grantp)
 	}
+	when RUNHOST_DRIVER {
+		if started && kind == .Data && key.ticket.wave == 0 {
+			driver_mixed_data_start(s,key)
+		}
+	}
 	if !started {
 		// A definite no-start consumes the ticket as Internal, never retried.
 		sample3, lost3 := current_sample(s)
@@ -1272,6 +1301,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		},
 		right = right,
 	}
+	when RUNHOST_DRIVER {driver_mixed_stale(s,s.slots[slot_idx].env)}
 	if monitored || prompted {
 		mon_bind(s, slot_idx, job, s.slots[slot_idx].env)
 	}

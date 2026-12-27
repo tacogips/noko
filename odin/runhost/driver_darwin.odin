@@ -327,6 +327,105 @@ when RUNHOST_DRIVER {
 	}
 
 	@(private)
+	driver_mixed_event :: proc(s: ^Session, event: string, key: rs.Key, generation: u32, output: rs.Ref) {
+		path := os.get_env_alloc("RH_MIXED_EVENTS",context.allocator)
+		defer delete(path,context.allocator)
+		if path == "" {return}
+		cpath := strings.clone_to_cstring(path,context.allocator)
+		defer delete(cpath,context.allocator)
+		if cpath == nil {driver__exit(43)}
+		fd := posix.open(cpath,{.WRONLY,.CREAT,.APPEND,.CLOEXEC,.NOFOLLOW},{.IRUSR,.IWUSR})
+		if fd < 0 {driver__exit(43)}
+		buf: [300]u8
+		msg := Builder{buf = buf[:],ok = true}
+		bput(&msg,event)
+		t := key.ticket
+		for field in ([?]u64{u64(posix.getpid()),t.run_id,u64(t.serial),u64(t.step),u64(t.wave),u64(t.item),
+			key.attempt,u64(generation),s.head.revision,u64(output.size)}) {
+			bput(&msg," ")
+			bput_u64(&msg,field)
+		}
+		bput(&msg," ")
+		hex := "0123456789abcdef"
+		for byte in output.hash {
+			digits := [2]u8{hex[byte >> 4],hex[byte & 15]}
+			bput(&msg,string(digits[:]))
+		}
+		bput(&msg,"\n")
+		written := msg.ok && int(posix.write(fd,raw_data(buf[:]),uint(msg.n))) == msg.n
+		closed := posix.close(fd) == .OK
+		if !written || !closed {driver__exit(43)}
+	}
+
+	@(private)
+	driver_mixed_delivery :: proc(s: ^Session, record: rs.Record) {
+		t := record.event.key.ticket
+		if record.event.op != .Complete || record.event.outcome != .Success ||
+		   t.wave == 0 || s.head.mixed.source.ticket.serial == 0 {return}
+		d, receipt, bytes, ok := rs.mixed_result(s.head,t.item)
+		if !ok || d.key != record.event.key || receipt.revision != record.revision {driver__exit(43)}
+		driver_mixed_event(s,"accepted",d.key,d.generation,ref_of(bytes))
+	}
+
+	@(private)
+	driver_mixed_data_start :: proc(s: ^Session, key: rs.Key) {
+		source, exists := mixed_source_of(s.plan)
+		if !exists {return}
+		if key.ticket.step == source {driver_mixed_event(s,"batch",key,1,{})}
+		if key.ticket.step == s.plan.steps[source].b {driver_mixed_event(s,"gather",key,1,s.head.mixed.joined)}
+	}
+
+	// The driver writes the original immutable envelope in its private scratch
+	// before the first command runs past its fixture barrier.
+	@(private)
+	driver_mixed_stale :: proc(s: ^Session, env: Envelope) {
+		if env.key.ticket.wave == 0 || env.key.ticket.item != 0 ||
+		   s.head.mixed.source.ticket.serial == 0 {return}
+		path := os.get_env_alloc("RH_MIXED_STALE",context.allocator)
+		defer delete(path,context.allocator)
+		if path == "" {return}
+		generation := s.head.mixed.launched[0]
+		if generation == 1 {
+			bytes: [128]u8
+			receipt_write_key(bytes[:104],env.key)
+			put_le(bytes[104:112],env.owner_token)
+			put_le(bytes[112:120],env.slot_generation)
+			put_le(bytes[120:128],env.dispatch_revision)
+			cpath := strings.clone_to_cstring(path,context.allocator)
+			defer delete(cpath,context.allocator)
+			if cpath == nil {driver__exit(43)}
+			fd := posix.open(cpath,{.WRONLY,.CREAT,.EXCL,.CLOEXEC,.NOFOLLOW},{.IRUSR,.IWUSR})
+			if fd < 0 {driver__exit(43)}
+			written := int(posix.write(fd,raw_data(bytes[:]),len(bytes))) == len(bytes)
+			closed := posix.close(fd) == .OK
+			if !written || !closed {driver__exit(43)}
+			return
+		}
+		bytes, err := os.read_entire_file(path,context.allocator)
+		defer delete(bytes,context.allocator)
+		if err != nil || len(bytes) != 128 {driver__exit(43)}
+		old := Envelope{
+			key = receipt_read_key(bytes[:104]),
+			owner_token = receipt_get_le(bytes[104:112]),
+			slot_generation = receipt_get_le(bytes[112:120]),
+			dispatch_revision = receipt_get_le(bytes[120:128]),
+		}
+		old_current := env
+		old_current.key = old.key
+		repeated := env
+		repeated.key = s.head.mixed.accepted[1].key
+		stamp := s.stamp
+		head := s.head
+		slot := s.head.mixed.dispatch[0]
+		for late, index in ([3]Envelope{old,old_current,repeated}) {
+			output := `{"ids":["z"]}` if index < 2 else `{"ids":["a"]}`
+			if deliver(s,late,.Success,transmute([]u8)output) != .Stale ||
+			   s.stamp != stamp || s.head != head || s.head.mixed.dispatch[0] != slot {driver__exit(43)}
+		}
+		driver_mixed_event(s,"stale",slot.key,generation,{})
+	}
+
+	@(private)
 	driver_injected: bool
 
 	// Compile-time deliver() injection (driver builds only): before the

@@ -14,6 +14,8 @@ Dependency_Branch :: struct {
 	status: Branch_Status,
 	retried: bool,
 	success_serial: u16,
+	worker: u8,
+	mapped: bool,
 }
 
 Dependency_Graph :: [MAX_DYNAMIC_ITEMS]Dependency_Branch

@@ -156,15 +156,28 @@ settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8
 		r.route.n = s.dyn.n
 		row := &plan.steps[t.step]
 		if row.dependencies {
+			if row.mixed.present {
+				for &branch, j in graph[:2] {
+					target, ok := fc.mixed_target(plan,t.step,u32(j))
+					if !ok {return false}
+					branch.worker, branch.mapped = u8(target.step), true
+				}
+			}
 			if !fc.sched_open_dependency(&s.scheduler, t, r.route, &graph, row.failure_policy) {return false}
 		} else if !fc.sched_open_dynamic(&s.scheduler, t, r.route) {return false}
 	} else if !fc.sched_settle_success(&s.scheduler, t, r.route) {return false}
 	close_entry(s, r, index, .Success, ref)
 	if dynamic_source {
 		if s.scheduler.cause == .Step_Limit {freeze(s, r, .Step_Limit, key)}
-		else {dynamic_open(s, t.step, bytes)}
+		else {
+			dynamic_open(s, t.step, bytes)
+			if plan.steps[t.step].mixed.present {
+				s.mixed = {source = r.closed[0], join = r.route.join}
+			}
+		}
 	} else if t.wave != 0 && s.dyn.on {
 		if !dynamic_result(s, t.item, bytes) {return false}
+		if s.mixed.source.ticket.serial != 0 && !mixed_accept(s,key) {return false}
 		if s.scheduler.wave.dependencies {
 			dependency_after_settlement(s, r, t, joins)
 		} else if s.scheduler.joins != joins {
@@ -232,7 +245,10 @@ check_command :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, want)
 		// A lost effect supplies no output and no progress.
-		if !ok || (want == .Dispatched && s.active[i].lost) || !dependency_live(s, c.key.ticket) {return 0, .Stale}
+		if !ok || (want == .Dispatched && s.active[i].lost) || !dependency_live(s, plan, c.key.ticket, s.active[i].reservation_revision) {return 0, .Stale}
+		if want == .Dispatched && c.key.ticket.wave != 0 && s.mixed.source.ticket.serial != 0 &&
+		   !mixed_live_dispatch(s,plan,s.active[i]) {return 0, .Stale}
+		if c.op == .Complete && c.outcome == .Success && !mixed_output_valid(s,plan,c.key,c.payload) {return 0, .Invalid}
 		if c.op == .Replace_Reserve && c.key.ticket.wave != 0 && s.scheduler.wave.dependencies {return 0, .Invalid}
 		if c.op == .Dispatch && wait_blocks_dispatch(s, plan, c.key) {return 0, .Stale}
 		if c.op == .Complete && c.outcome == .Success && fc.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
@@ -311,7 +327,7 @@ propose :: proc(
 		case .Reserve:
 			t, issued := fc.sched_issue(&s.scheduler)
 			if issued {
-				if !dependency_live(s, t) {return {}}
+				if !dependency_live(s, plan, t, r.revision) {return {}}
 				s.highest_attempt += 1
 				key := Key{expected, t, s.highest_attempt}
 				s.active[s.active_n] = {key = key, reservation_revision = r.revision}
@@ -322,6 +338,9 @@ propose :: proc(
 				freeze(s, &r, .Step_Limit)
 			} else {return {status = .Idle}}
 		case .Recover:
+			for entry in entries {
+				if !dependency_live(s,plan,entry.key.ticket,entry.reservation_revision) {return {}}
+			}
 			if revision < MAX_REVISION-1 {
 				wave: [fc.MAX_CONCURRENCY]Active
 				copy(wave[:], entries)
@@ -360,6 +379,8 @@ propose :: proc(
 			s.active[i].phase = .Dispatched
 			s.active[i].dispatch_revision = r.revision
 			s.active[i].last_progress_ms = tick.now_ms
+			if command.key.ticket.wave != 0 && s.mixed.source.ticket.serial != 0 &&
+			   !mixed_dispatch(s,plan,s.active[i]) {return {}}
 		case .Progress: s.active[i].last_progress_ms = tick.now_ms
 		case .Park: s.wait = Wait{phase = .Pending, park = command.key, revision = r.revision}
 		case .Answer_True, .Answer_False:

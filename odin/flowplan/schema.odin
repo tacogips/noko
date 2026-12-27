@@ -205,7 +205,7 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 	f: Fields
 	if !fields(s,i,{"fromStepId","target"},2,&f) || !id_field(s,f.values[0]) {return false}
 	target := f.values[1]
-	if !fields(s,target,{"kind","toStepId","equals","otherwise","targetStepId","joinStepId","fanoutDecl"},1,&f) ||
+	if !fields(s,target,{"kind","toStepId","equals","otherwise","targetStepId","joinStepId","fanoutDecl","indexTargets"},1,&f) ||
 	   !choice(s,f.values[0],{"local","fanout"}) {return false}
 	if decoded(s,f.values[0]) == "local" {
 		if !fields(s,target,{"kind","toStepId","equals","otherwise"},2,&f) || !id_field(s,f.values[1]) {return false}
@@ -218,6 +218,7 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 		}
 		return true
 	}
+	if lookup_member(s,target,"indexTargets") != 0 {return schema_mixed(s,target)}
 	if !fields(s,target,{"kind","targetStepId","joinStepId","fanoutDecl"},4,&f) ||
 	   !id_field(s,f.values[1]) || !id_field(s,f.values[2]) {return false}
 	wave := f.values[3]

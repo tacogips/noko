@@ -59,14 +59,28 @@ branch_lost :: proc "contextless" (status: Branch_Status) -> bool {
 // The scheduler's accepted bits are a cache. Every parent must also resolve
 // to the successful receipt and indexed bytes from this source wave.
 @(private)
-dependency_live :: proc(s: ^Workspace, t: fc.Ticket) -> bool {
+dependency_live :: proc(s: ^Workspace, plan: ^fc.Plan, t: fc.Ticket, reservation: u64) -> bool {
 	if !s.scheduler.has_wave || !s.scheduler.wave.dependencies || t.wave == 0 {return true}
 	if !fc.sched_dependency_live(&s.scheduler, t) || !s.dyn.on {return false}
 	rows := fc.dependency_rows(&s.scheduler, t.wave)
+	mixed := s.mixed.source.ticket.serial != 0
+	if mixed {
+		if _, ok := mixed_route(s,plan,t); !ok {return false}
+		if len(rows) != 2 || s.mixed.accepted[t.item].generation != 0 ||
+		   s.dyn.results[t.item].len != 0 {return false}
+	}
 	for &p, i in rows {
 		if !fc.branch_has(rows[t.item].parents, u32(i)) {continue}
 		serial := u32(p.success_serial)
 		if p.status != .Completed || serial <= t.wave || serial >= t.serial {return false}
+		if mixed {
+			parent, r, _, ok := mixed_result(s,u32(i))
+			target, routed := fc.mixed_target(plan,s.source_step,u32(i))
+			if !ok || !routed || r.ticket.step != target.step || r.ticket.wave != t.wave ||
+			   r.ticket.serial != serial || r.revision >= reservation ||
+			   parent.span != s.dyn.results[i] {return false}
+			continue
+		}
 		want := fc.Ticket{run_id = t.run_id, serial = serial, step = t.step, wave = t.wave, item = u32(i)}
 		r, found := receipt(s, want)
 		span := s.dyn.results[i]
@@ -80,7 +94,12 @@ dependency_live :: proc(s: ^Workspace, t: fc.Ticket) -> bool {
 dependency_retry_allowed :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, end: fc.Command_Failure_Evidence) -> bool {
 	source := plan.steps[s.source_step]
 	worker := r.event.key.ticket.step
-	if !source.retry_failed || end != .Nonzero_Exit || !fc.plan_repeatable(plan, worker) {return false}
+	if end != .Nonzero_Exit || !fc.plan_repeatable(plan, worker) {return false}
+	if source.mixed.present {
+		target, routed := mixed_route(s,plan,r.event.key.ticket)
+		if !routed || !target.retry_failed || s.mixed.launched[0] != 1 ||
+		   s.mixed.dispatch[0].key != r.event.key {return false}
+	} else if !source.retry_failed {return false}
 	// The remaining items, this retry and the join each need a reserve,
 	// dispatch and completion. Live siblings need at least their closure.
 	remaining := u64(s.scheduler.wave.pending) + 2
@@ -103,7 +122,7 @@ dependency_after_settlement :: proc(s: ^Workspace, r: ^Record, t: fc.Ticket, joi
 			s.dyn.refusal = .Join_Size
 			return
 		}
-	} else if !dynamic_join(s) {
+	} else if !(mixed_join(s,t) if s.mixed.source.ticket.serial != 0 else dynamic_join(s)) {
 		freeze(s, r, .Internal, r.event.key)
 		return
 	}

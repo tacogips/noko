@@ -90,6 +90,7 @@ Graph_Question :: struct {
 Graph :: struct {
 	entry: Step_Index,
 	question: Graph_Question,
+	mixed: Graph_Mixed,
 	nodes: [128]Graph_Node,
 	steps: [128]Graph_Step,
 	edges: [256]Graph_Edge,
@@ -187,6 +188,8 @@ group_edges :: proc(p: ^Preparation, g: ^Graph, src: Step_Index, group: Source_G
 	for i in 0..<group.count {
 		target := targets[i]
 		dest := lookup_member(s,target,"targetStepId" if wave[i] else "toStepId")
+		mapping := lookup_member(s,target,"indexTargets")
+		if mapping != 0 {dest = lookup_member(s,mapping+1,"targetStepId")}
 		idx, found := resolve_record(&m.steps,decoded(s,dest))
 		if !found {return graph_fault(s,.Missing_Target,dest)}
 		edge := &g.edges[g.n_edges]
@@ -211,6 +214,9 @@ group_edges :: proc(p: ^Preparation, g: ^Graph, src: Step_Index, group: Source_G
 				return graph_fault(s,.Role_Conflict,dest if k == 0 else join,m.steps.rows[row.owner].decl.token)
 			}
 			row.role, row.owner = .Worker if k == 0 else .Join, src
+		}
+		if mapping != 0 {
+			if err := lower_mixed(p,g,edge,mapping); err.code != .None {return err}
 		}
 		decl := lookup_member(s,target,"fanoutDecl")
 		// Before the items loop: without items it would walk the root object.
@@ -257,6 +263,10 @@ successors :: proc(g: ^Graph, index: Step_Index, out: ^[2]Step_Index) -> int {
 	}
 	if st.route == .Finish {return 0}
 	out[0] = g.edges[st.first].destination
+	if st.route == .Fanout && g.mixed.present && g.mixed.edge == st.first {
+		out[1] = g.mixed.worker
+		return 2
+	}
 	if st.route == .Branch {
 		out[1] = g.edges[st.first+1].destination
 		return 2

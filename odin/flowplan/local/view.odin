@@ -116,9 +116,9 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 		row.id, row.node = id, u32(st.node)
 		switch st.role {
 		case .Ordinary: row.role = .Ordinary
-		case .Join: row.role = .Join
+		case .Join: row.role, row.owner = .Join, u32(st.owner)
 		case .Worker:
-			row.role = .Worker
+			row.role, row.owner = .Worker, u32(st.owner)
 			owner, exists := fp.step(source, st.owner)
 			if !exists || owner.route != .Fanout {release_view(&v); return v, .Internal}
 			e, valid := fp.edge(source, owner.first)
@@ -163,6 +163,11 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 						case .Fail_Fast: row.failure_policy = .Fail_Fast
 						case .Collect_All: row.failure_policy = .Collect_All
 						case .Collect_Partial: row.failure_policy = .Collect_Partial
+						}
+					}
+					if d.mixed {
+						if !project_mixed(source, e, d, s.steps, row) {
+							release_view(&v); return v, .Internal
 						}
 					}
 					p.dynamics += 1

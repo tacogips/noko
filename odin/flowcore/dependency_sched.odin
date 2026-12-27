@@ -23,11 +23,16 @@ sched_open_dependency :: proc "contextless" (
 	s: ^Sched, t: Ticket, r: Route, graph: ^Dependency_Graph, policy: Failure_Policy,
 ) -> bool {
 	if s.phase != .Running || s.has_wave || !sched_is_live(s, t) || r.kind != .Fanout {return false}
-	if r.n > MAX_DYNAMIC_ITEMS || r.c < 1 || r.c > MAX_CONCURRENCY {return false}
+	if graph == nil || r.n > MAX_DYNAMIC_ITEMS || r.c < 1 || r.c > MAX_CONCURRENCY {return false}
 	if s.used > s.limit || r.n + 1 > s.limit - s.used {
 		finish(s, .Step_Limit)
 		return true
 	}
+	for &row, i in graph[:r.n] {
+		if row.mapped && (r.n != 2 || row.worker >= MAX_STEPS ||
+		   (i == 0 && u32(row.worker) != r.worker) || (i == 1 && u32(row.worker) == r.worker)) {return false}
+	}
+	if r.n == 2 && graph[0].mapped != graph[1].mapped {return false}
 	h := &s.dependencies
 	if r.n > u32(len(h.rows)) - h.used {return false}
 	h.windows[t.serial-1] = {start = u16(h.used), count = u16(r.n), present = true}
@@ -52,9 +57,11 @@ dependency_issue :: proc "contextless" (s: ^Sched) -> (Ticket, bool) {
 	}
 	for &row, i in dependency_rows(s, w.id) {
 		if row.status != .Pending || !branch_ready(row.parents, w.accepted) {continue}
+		step := dependency_worker(row, w.worker)
+		if step >= MAX_STEPS {return {}, false}
 		s.used += 1
 		w.pending -= 1
-		t := Ticket{run_id = s.run_id, serial = s.used, step = w.worker, wave = w.id, item = u32(i)}
+		t := Ticket{run_id = s.run_id, serial = s.used, step = step, wave = w.id, item = u32(i)}
 		row.status = .Live
 		sched_add_live(s, t)
 		return t, true
@@ -62,11 +69,17 @@ dependency_issue :: proc "contextless" (s: ^Sched) -> (Ticket, bool) {
 	return {}, false
 }
 
+@(private)
+dependency_worker :: proc "contextless" (row: Dependency_Branch, fallback: u32) -> u32 {
+	return u32(row.worker) if row.mapped else fallback
+}
+
 // Checked also on dispatch and settlement, before either can use a worker key.
 sched_dependency_live :: proc "contextless" (s: ^Sched, t: Ticket) -> bool {
 	if !s.has_wave || !s.wave.dependencies || t.wave != s.wave.id || !sched_is_live(s, t) {return false}
 	rows := dependency_rows(s, t.wave)
-	return int(t.item) < len(rows) && rows[t.item].status == .Live && branch_ready(rows[t.item].parents, s.wave.accepted)
+	return int(t.item) < len(rows) && rows[t.item].status == .Live &&
+		(!rows[t.item].mapped || t.step == dependency_worker(rows[t.item], s.wave.worker)) && branch_ready(rows[t.item].parents, s.wave.accepted)
 }
 
 @(private)

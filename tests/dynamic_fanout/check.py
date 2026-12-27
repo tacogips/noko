@@ -615,10 +615,22 @@ def case_cancel(binary, scratch):
     expect(receipts(later) == receipts(done) and h.snapshot() == before, "no further receipt " + describe(later))
 
 
+def mixed_fixture():
+    spec = importlib.util.spec_from_file_location("mixed_gather_fixture", HERE / "mixed.py")
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    return fixture
+
+
+def mixed_grant_gather_restart(binary, scratch):
+    mixed_fixture().witness(sys.modules[__name__], binary, scratch)
+    expect(True, "mixed grant Gather retains independently authenticated indexed deliveries")
+
+
 def process(binary, scratch):
     driver = Path(binary).name != "noko"
     cases = [(case_values,), (case_forms,), (case_empty,), (case_full,), (case_budget,), (case_order,),
-             (case_gather,), (case_source_kinds,), (case_refusals,), (case_agent_grant,), (case_cancel,)]
+             (case_gather,), (case_source_kinds,), (case_refusals,), (case_agent_grant,), (case_cancel,), (mixed_grant_gather_restart,)]
     if driver:
         cases += [(case_crash, p) for p in crash_points()]
         cases.extend([(case_crash_command,), (dependency_wave_reopen,), (case_dependency_cuts,), (case_dependency_policies,),
@@ -779,7 +791,8 @@ def main():
         scratch.mkdir(parents=True, exist_ok=True)
         {"refusals": case_refusals, "gather": case_gather,
          "dependency_wave_reopen": dependency_wave_reopen, "dependency_cuts": case_dependency_cuts,
-         "dependency_policies": case_dependency_policies, "dependency_refusals": case_dependency_refusals}[sys.argv[2]](binary, scratch)
+         "dependency_policies": case_dependency_policies, "dependency_refusals": case_dependency_refusals,
+         "mixed_grant_gather_restart": mixed_grant_gather_restart}[sys.argv[2]](binary, scratch)
     elif len(sys.argv) == 4 and sys.argv[1] in ("records", "process", "noko"):
         mode, binary, scratch = sys.argv[1], str(Path(sys.argv[2]).resolve()), Path(sys.argv[3]).resolve()
         scratch.mkdir(parents=True, exist_ok=True)

@@ -46,6 +46,12 @@ dynamic_check :: proc(s: ^Workspace, plan: ^fc.Plan, t: fc.Ticket, text: []u8, g
 		n, why := fc.items_find(text, fc.plan_items_from(plan, t.step), &s.dyn.items)
 		s.dyn.n = n
 		row := &plan.steps[t.step]
+		if why == .None && row.mixed.present {
+			if n != 2 {return .Count}
+			for span in s.dyn.items[:n] {
+				if !fc.mixed_singleton(text[span.off:][:span.len]) {return .Type}
+			}
+		}
 		if why == .None && row.dependencies {
 			return fc.dependency_find(text, s.dyn.items[:n], fc.plan_text(plan, row.branch_id_from),
 				fc.plan_text(plan, row.depends_on_from), graph)
@@ -64,44 +70,52 @@ dynamic_check :: proc(s: ^Workspace, plan: ^fc.Plan, t: fc.Ticket, text: []u8, g
 // False when the text is not exactly the size counted on the way.
 @(private)
 dynamic_join :: proc(s: ^Workspace) -> bool {
+	if s.dyn.n > len(s.dyn.results) {return false}
+	n, ok := render_dynamic_join(s,s.text[:],s.dyn.results[:s.dyn.n],s.dyn.used,s.dyn.joined)
+	if !ok {return false}
+	s.input = result_ref(s.text[:n])
+	return true
+}
+
+@(private)
+render_dynamic_join :: proc(s: ^Workspace, dst: []u8, results: []fc.Span, used, joined: u32) -> (int, bool) {
 	hex := "0123456789abcdef"
-	n := s.dyn.n
-	if n == 0 || n > fc.MAX_DYNAMIC_ITEMS || s.dyn.joined < 2 || s.dyn.joined > fc.MAX_JOINED_BYTES {return false}
-	want := int(s.dyn.joined)
-	s.text[0] = '['
+	n := len(results)
+	if n == 0 || n > fc.MAX_DYNAMIC_ITEMS || joined < 2 || joined > fc.MAX_JOINED_BYTES || int(joined) > len(dst) {return 0, false}
+	want := int(joined)
+	dst[0] = '['
 	pos := 1
 	for i in 0 ..< n {
-		span := s.dyn.results[i]
-		if span.len == 0 || span.len > fc.MAX_TEXT_BYTES || int(span.off) + int(span.len) > int(s.dyn.used) {return false}
+		span := results[i]
+		if span.len == 0 || span.len > fc.MAX_TEXT_BYTES || int(span.off) + int(span.len) > int(used) {return 0, false}
 		result := s.arena[span.off:][:span.len]
 		// Quotes, escapes, the separator and the closing bracket still to come.
 		need := fc.escaped_size(result) + 2 + int(i > 0) + 1
-		if need > want - pos {return false}
-		if i > 0 {s.text[pos] = ','; pos += 1}
-		s.text[pos] = '"'
+		if need > want - pos {return 0, false}
+		if i > 0 {dst[pos] = ','; pos += 1}
+		dst[pos] = '"'
 		pos += 1
 		for b in result {
 			if b == '"' || b == 92 {
-				s.text[pos], s.text[pos + 1] = 92, b
+				dst[pos], dst[pos + 1] = 92, b
 				pos += 2
 			} else if b < 32 {
-				s.text[pos], s.text[pos + 1] = 92, 'u'
-				s.text[pos + 2], s.text[pos + 3] = '0', '0'
-				s.text[pos + 4], s.text[pos + 5] = hex[b >> 4], hex[b & 15]
+				dst[pos], dst[pos + 1] = 92, 'u'
+				dst[pos + 2], dst[pos + 3] = '0', '0'
+				dst[pos + 4], dst[pos + 5] = hex[b >> 4], hex[b & 15]
 				pos += 6
 			} else {
-				s.text[pos] = b
+				dst[pos] = b
 				pos += 1
 			}
 		}
-		s.text[pos] = '"'
+		dst[pos] = '"'
 		pos += 1
 	}
-	s.text[pos] = ']'
+	dst[pos] = ']'
 	pos += 1
-	if pos != want {return false}
-	s.input = result_ref(s.text[:pos])
-	return true
+	if pos != want {return 0, false}
+	return pos, true
 }
 
 // After the source of a dynamic fan-out closed. bytes is its result, which the

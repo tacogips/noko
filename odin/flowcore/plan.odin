@@ -68,6 +68,7 @@ Step :: struct {
 	items:   [MAX_ITEMS]Span,
 	n_items: u32,
 	conc:    u32,
+	owner:   u32, // Worker and Join: source step
 	follow:  u32, // Worker only: its join step
 	// Durable plans only: the one optional boolean question of a serial
 	// agent fanout. Zero for every standalone plan (see question.odin).
@@ -80,6 +81,7 @@ Step :: struct {
 	dependencies, retry_failed: bool,
 	branch_id_from, depends_on_from: Span,
 	failure_policy: Failure_Policy,
+	mixed: Mixed_Targets,
 }
 
 // One heap object. Contents are opaque by convention: use the accessors below.

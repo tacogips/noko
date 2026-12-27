@@ -8,6 +8,7 @@ package runhost
 
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import fpl "../flowplan"
 import fr "../flowrun"
@@ -207,6 +208,7 @@ call_walk :: proc(s: ^Session, out: ^Report, scan: ^Call_Scan, handle: ^fpl.Plan
 		if !is_call {continue}
 		// A definition named like the root would reach itself.
 		if view.id == string(scan.root_id[:scan.root_n]) {return call_refuse(out, "call_cycle", view.id)}
+		items: fpl.Items_Source
 		fanout := sv.role == .Worker
 		width := u8(1)
 		if fanout {
@@ -215,9 +217,18 @@ call_walk :: proc(s: ^Session, out: ^Report, scan: ^Call_Scan, handle: ^fpl.Plan
 			edge, has_edge := fpl.edge(handle, owner.first)
 			if !has_edge {return call_refuse(out, "internal", "")}
 			width = u8(clamp(edge.concurrency, 1, 2))
+			items, _ = fpl.items_source(handle,owner.first)
 		}
 		callee, loaded := call_load(s, out, scan, view.id)
-		if !loaded || !call_way(out, scan, callee, view) {return false}
+		if !loaded {return false}
+		if items.mixed {
+			source := scan.snaps[callee].bytes
+			if from != 0 || items.mixed_worker != fpl.Step_Index(i) || sha256(source) != items.callee_digest {
+				return call_refuse(out,"call_invalid",view.id)
+			}
+			if !mixed_leaf_source(s,out,source,view.id,scan.params[callee][:scan.n_params[callee]]) {return false}
+		}
+		if !call_way(out, scan, callee, view) {return false}
 		if !wc.graph_add(&scan.graph, from, callee + 1, fanout, width) {return call_refuse(out, "internal", "")}
 	}
 	return true
@@ -489,8 +500,8 @@ calls_reopen :: proc(s: ^Session, out: ^Report) -> bool {
 		structural(s, out, "io_read")
 		return false
 	}
-	tree.runs = runs
-	return true
+	sync.atomic_store(&tree.runs,runs)
+	return mixed_tree_valid(s,out)
 }
 
 // What a session needs: a root with calls the whole tree, a child its row and

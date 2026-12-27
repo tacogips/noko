@@ -15,6 +15,10 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cm)
+_restore_spec = importlib.util.spec_from_file_location("mixed_controls", ROOT / "tests/dynamic_fanout/mutations.py")
+_mixed_controls = importlib.util.module_from_spec(_restore_spec)
+_restore_spec.loader.exec_module(_mixed_controls)
+
 
 _trace_spec = importlib.util.spec_from_file_location("call_cancel_trace", Path(__file__).with_name("cancel_trace.py"))
 _trace = importlib.util.module_from_spec(_trace_spec)
@@ -23,7 +27,7 @@ _trace_spec.loader.exec_module(_trace)
 
 def stage(work, name):
     copy = cm.stage(work, name)
-    for part in ("data_steps", "dynamic_fanout", "workflow_calls"):
+    for part in ("data_steps", "dynamic_fanout", "workflow_calls", "plugin_steps"):
         shutil.copytree(ROOT / "tests" / part, copy / "tests" / part)
     # The staged check.py files import the check modes from scripts/.
     (copy / "scripts").mkdir()
@@ -89,6 +93,15 @@ CONTROLS = [
     ("M12 an absent try hides later evidence", "odin/workflowcall/decide.odin",
      "if action != .Create {return}", "if true {return}",
      case("gap"), "a lost earlier reservation starts nothing"),
+    ("M13 ignores the mixed authored callee pin", "odin/runhost/call_tree_darwin.odin",
+     " || sha256(source) != items.callee_digest", "",
+     _mixed_controls.restored_control(cm, case("mixed_pin"), "odin/runhost/call_tree_darwin.odin"),
+     "mixed pinned callee refuses before source"),
+    ("M14 trusts the same-serial mixed child from another root", "odin/runhost/mixed_call_darwin.odin",
+     "if fresh {", "if false && fresh {",
+     _mixed_controls.restored_control(cm, case("mixed_transplant"), "odin/runhost/mixed_call_darwin.odin"),
+     "mixed live resume refuses the other parent's acknowledged child"),
+
 ]
 
 

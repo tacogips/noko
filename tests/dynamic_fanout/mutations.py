@@ -4,6 +4,7 @@ sources and must make its named check fail for the stated reason. The unedited
 copy must pass every one of those checks first. The checkout is never edited.
 The runner, its verdicts and the logs are those of
 tests/command_steps/mutations.py."""
+from functools import wraps
 import importlib.util
 from pathlib import Path
 import shutil
@@ -38,6 +39,32 @@ def case(name):
                       str(copy / "scratch")], copy)
     return cm.judged_by_case(run, "dynamic_fanout", name)
 
+
+
+def restored_control(runner, check, source):
+    """Keep the mutant verdict only if its byte-identical restoration passes."""
+    @wraps(check)
+    def run(copy):
+        path = copy / source
+        original = (ROOT / source).read_bytes()
+        edited = path.read_bytes() != original
+        verdict = check(copy)
+        if not edited:
+            return verdict
+        path.write_bytes(original)
+        if path.read_bytes() != original:
+            return 2, "restoration changed the production source"
+        commands = runner.EVIDENCE.path
+        runner.EVIDENCE.path = commands.with_name(commands.stem + "-restored.log")
+        try:
+            status, output = check(copy)
+            runner.EVIDENCE.path.with_name(commands.stem + "-restored-verdict.log").write_text(
+                f"verdict {status}\n{output}")
+        finally:
+            runner.EVIDENCE.path = commands
+        return verdict if status == 0 else (2, "restored check failed: " + output)
+
+    return run
 
 READINESS_SOURCE = "odin/flowcore/dependency_sched.odin"
 _readiness_unit = cm.unit("runstate", "dependency_ready_order_requires_accepted_parents")
@@ -104,6 +131,20 @@ CONTROLS = [
     ("M9 the model forgets the join", "odin/runstate/dynamic_wave.qnt",
      "cur.limit - cur.used < cur.n - cur.next + 1", "cur.limit - cur.used < cur.n - cur.next",
      cm.quint_run("odin/runstate/dynamic_wave.qnt", "short_budget_run"), "short_budget_run"),
+    ("M11 mixed issuance uses one worker", READINESS_SOURCE,
+     "step := dependency_worker(row, w.worker)", "step := w.worker",
+     restored_control(cm, cm.unit("runstate", "mixed_durable_routes"), READINESS_SOURCE), "mixed issuance route"),
+    ("M12 mixed uncertain dispatch is repeated", "odin/runstate/command_step.odin",
+     "if e.key.ticket.wave != 0 && s.scheduler.wave.dependencies {return false}",
+     "if e.key.ticket.wave != 0 && s.scheduler.wave.dependencies && s.mixed.source.ticket.serial == 0 {return false}",
+     restored_control(cm, cm.unit("runstate", "mixed_durable_routes"), "odin/runstate/command_step.odin"),
+     "mixed uncertain dispatch keeps custody"),
+    ("M13 mixed accepted result can be overwritten", "odin/runstate/mixed.odin",
+     "if t.item >= 2 || s.mixed.accepted[t.item].generation != 0 {return false}",
+     "if t.item >= 2 {return false}",
+     restored_control(cm, cm.unit("runstate", "mixed_durable_routes"), "odin/runstate/mixed.odin"),
+     "mixed indexed acceptance is immutable"),
+
 ]
 
 
