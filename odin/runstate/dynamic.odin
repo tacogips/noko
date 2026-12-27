@@ -15,6 +15,7 @@ Dynamic_Wave :: struct {
 	n:       u32,
 	used:    u32, // bytes of arena
 	joined:  u32, // bytes of the join text so far, brackets included
+	decisive: Key, // first final dependency failure, if any
 	items:   [fc.MAX_DYNAMIC_ITEMS]fc.Span,
 	results: [fc.MAX_DYNAMIC_ITEMS]fc.Span,
 }
@@ -39,11 +40,16 @@ items_refusal :: proc(s: ^Workspace) -> fc.Items_Refusal {
 
 // Changes only s.dyn. text is not changed: it may be s.text itself.
 @(private)
-dynamic_check :: proc(s: ^Workspace, plan: ^fc.Plan, t: fc.Ticket, text: []u8) -> fc.Items_Refusal {
+dynamic_check :: proc(s: ^Workspace, plan: ^fc.Plan, t: fc.Ticket, text: []u8, graph: ^fc.Dependency_Graph) -> fc.Items_Refusal {
 	if t.wave == 0 {
 		if !fc.plan_dynamic_source(plan, t.step) {return .None}
 		n, why := fc.items_find(text, fc.plan_items_from(plan, t.step), &s.dyn.items)
 		s.dyn.n = n
+		row := &plan.steps[t.step]
+		if why == .None && row.dependencies {
+			return fc.dependency_find(text, s.dyn.items[:n], fc.plan_text(plan, row.branch_id_from),
+				fc.plan_text(plan, row.depends_on_from), graph)
+		}
 		return why
 	}
 	if !s.dyn.on {return .None}

@@ -148,7 +148,7 @@ result_ref :: proc(data: []u8) -> (result: Ref) {
 reservation_input :: proc(s: ^Workspace, plan: ^fc.Plan, key: Key) -> (kind: fc.Node_Kind, input: string, ok: bool) {
 	if s == nil || s.revision == 0 || plan == nil || !plan.admitted || s.active_n < 0 || s.active_n > len(s.active) || s.input.size > len(s.text) {return {}, "", false}
 	_, live := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, .Reserved)
-	if !live || wait_blocks_dispatch(s, plan, key) {return {}, "", false}
+	if !live || !dependency_live(s, key.ticket) || wait_blocks_dispatch(s, plan, key) {return {}, "", false}
 	return fc.plan_node_kind(plan, key.ticket.step), input_for(s, plan, key.ticket), true
 }
 

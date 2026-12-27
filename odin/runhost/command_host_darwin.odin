@@ -261,8 +261,8 @@ fill_command_failures :: proc(s: ^Session, v: ^View) -> st.Reason {
 		if n < 0 || n > len(buf) || ref_of(buf[:n]) != r.output {return .Bad_Result}
 		row := &v.failures[v.failure_count]
 		kind := fr.plan_node_kind(s.plan, r.ticket.step)
-		// A fan-out refusal is one of seven constants and is shown whole.
-		fanout := s.header.dynamic_items && fr.items_failure_known(buf[:n])
+		// A known fan-out refusal is shown whole.
+		fanout := s.header.dynamic_items && fanout_failure_visible(s.plan, r.ticket, buf[:n])
 		m: int
 		ok: bool
 		if fanout {

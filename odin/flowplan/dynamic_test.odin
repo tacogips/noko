@@ -148,3 +148,64 @@ step_writers_follow_the_fanout_rules :: proc(t: ^testing.T) {
 	held, _ := strings.replace(dynamic_source(shared, PLUGIN), `{"id":"j","kind":"pass"}`, `{"id":"j",` + GIT + `}`, 1, context.temp_allocator)
 	testing.expect_value(t, compiled_code(held), Code.None)
 }
+
+@(test)
+dependency_declarations_are_closed_and_owned :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	DEPS :: `"dependencies":{"branchIdFrom":"","dependsOnFrom":"/deps"}`
+	for policy in ([?]string{"", "fail-fast", "collect-all", "collect-partial"}) {
+		member := ""
+		if policy != "" {member = strings.concatenate({`,"failurePolicy":"`, policy, `"`}, context.temp_allocator)}
+		decl := strings.concatenate({`{"itemsFrom":"/files",`, DEPS, member, "}"}, context.temp_allocator)
+		source := dynamic_source(decl)
+		p, d := compile(transmute([]u8)source, nil, context.allocator)
+		if !testing.expect_value(t, d.code, Code.None) {return}
+		defer release(&p)
+		copy(transmute([]u8)source, transmute([]u8)decl)
+		from, found := items_source(&p, 0)
+		testing.expect(t, found && from.dependencies && !from.retry_failed)
+		testing.expect_value(t, from.pointer, "/files")
+		testing.expect_value(t, from.branch_id_from, "")
+		testing.expect_value(t, from.depends_on_from, "/deps")
+		want := Failure_Policy.Fail_Fast
+		switch policy {
+		case "collect-all": want = .Collect_All
+		case "collect-partial": want = .Collect_Partial
+		}
+		testing.expect_value(t, from.failure_policy, want)
+	}
+	for bad in ([?]string{
+		`"dependencies":null`, `"failurePolicy":"collect-all"`, `"retryFailed":false`,
+		`"dependencies":{"branchIdFrom":"/id"}`,
+		`"dependencies":{"branchIdFrom":"/id","dependsOnFrom":null}`,
+		`"dependencies":{"branchIdFrom":"/~3","dependsOnFrom":"/deps"}`,
+		`"dependencies":{"branchIdFrom":"/id","branchIdFrom":"/id","dependsOnFrom":"/deps"}`,
+		`"dependencies":{"branchIdFrom":"/id","dependsOnFrom":"/deps","completed":[]}`,
+		DEPS + `,"failurePolicy":"ignore"`, DEPS + `,"failurePolicy":null`, DEPS + `,"retryFailed":null`,
+		DEPS + `,"retryFailed":true`, DEPS + `,"retryFailed":false`,
+	}) {
+		decl := strings.concatenate({`{"itemsFrom":"",`, bad, "}"}, context.temp_allocator)
+		testing.expectf(t, compiled_code(dynamic_source(decl)) != .None, "accepted %s", bad)
+	}
+	RETRY :: `{"itemsFrom":"",` + DEPS + `,"retryFailed":true}`
+	COMMAND :: `"kind":"command","command":{"argv":["/usr/bin/true"],"output":"status","repeatable":true}`
+	source := dynamic_source(RETRY, COMMAND)
+	p, d := compile(transmute([]u8)source, nil, context.allocator)
+	if !testing.expect_value(t, d.code, Code.None) {return}
+	defer release(&p)
+	from, found := items_source(&p, 0)
+	testing.expect(t, found && from.retry_failed)
+	testing.expect_value(t, admit(&p, {roles = {.Compute}, dynamic_items = true}).code, Code.Denied)
+	testing.expect_value(t, admit(&p, {roles = {.Compute}, dynamic_items = true, command = true}).code, Code.None)
+	testing.expect(t, compiled_code(dynamic_source(RETRY, COMMAND, "noko-plan-1")) != .None)
+	testing.expect(t, compiled_code(dynamic_source(RETRY, COMMAND, "noko-local-v1")) != .None)
+}
+
+@(test)
+partial_dependency_waves_refuse_positional_gather :: proc(t: ^testing.T) {
+	BASE :: `{"format":"noko-plan-2","id":"t","entryStepId":"seed","nodes":[{"id":"seed","kind":"literal","text":"{}"},{"id":"s","kind":"data","data":{"op":"noko/array-batch","config":{"items":[{"id":"a"}],"size":1}}},{"id":"w","kind":"pass"},{"id":"j","kind":"data","data":{"op":"noko/array-gather","config":{"groupId":"s"}}}],"steps":[{"id":"seed","nodeId":"seed"},{"id":"s","nodeId":"s"},{"id":"w","nodeId":"w"},{"id":"j","nodeId":"j"}],"transitions":[{"fromStepId":"seed","target":{"kind":"local","toStepId":"s"}},{"fromStepId":"s","target":{"kind":"fanout","targetStepId":"w","joinStepId":"j","fanoutDecl":{"itemsFrom":"/items","dependencies":{"branchIdFrom":"/id","dependsOnFrom":"/deps"},"failurePolicy":"collect-all"}}}]}`
+	defer free_all(context.temp_allocator)
+	testing.expect_value(t, compiled_code(BASE), Code.None)
+	partial, _ := strings.replace(BASE, "collect-all", "collect-partial", 1, context.temp_allocator)
+	testing.expect_value(t, compiled_code(partial), Code.Invalid_Policy)
+}

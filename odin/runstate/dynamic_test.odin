@@ -212,3 +212,278 @@ the_dynamic_flag_follows_the_plan :: proc(t: ^testing.T) {
 	header.commands = false
 	testing.expect(t, !header_valid(header))
 }
+
+@(private = "file")
+dependency_plan :: proc(text: string, policy := fc.Failure_Policy.Fail_Fast, concurrency := u32(2), retry := false, id_from := "/id", parents_from := "/deps") -> ^fc.Plan {
+	p := dynamic_plan(text)
+	if p == nil {return nil}
+	// Point at the already owned strings in the local plan's pool.
+	for pointer, i in ([2]string{id_from, parents_from}) {
+		at := p.pool_len
+		if len(pointer) > len(p.pool) - at {fc.plan_release(&p); return nil}
+		copy(p.pool[at:], pointer)
+		p.pool_len += len(pointer)
+		if i == 0 {p.steps[0].branch_id_from = {u32(at), u32(len(pointer))}}
+		else {p.steps[0].depends_on_from = {u32(at), u32(len(pointer))}}
+	}
+	p.steps[0].dependencies, p.steps[0].failure_policy, p.steps[0].conc = true, policy, concurrency
+	if retry {
+		p.steps[0].retry_failed = true
+		p.nodes[p.steps[1].node].kind, p.nodes[p.steps[1].node].repeatable = .Command, true
+		// Preserve the join as a pass; the test plan shared the worker node.
+		p.nodes[p.n_nodes] = {kind = .Pass}
+		p.steps[2].node = u32(p.n_nodes)
+		p.n_nodes += 1
+	}
+	return p
+}
+
+@(test)
+dependency_ready_order_requires_accepted_parents :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	SOURCE :: `[{\"id\":\"d\",\"deps\":[\"b\",\"c\"]},{\"id\":\"b\",\"deps\":[\"a\"]},{\"id\":\"c\",\"deps\":[]},{\"id\":\"a\",\"deps\":[]}]`
+	r, ok := run_open(t, dependency_plan(SOURCE))
+	if !ok {return}
+	defer run_close(&r)
+	src := start(t, &r)
+	succeed(t, &r, src)
+	r.scratch.scheduler = r.head.scheduler
+	probe, issued := fc.sched_issue(&r.scratch.scheduler)
+	if !testing.expect(t, issued && probe.item == 2, "dependency early issue") {return}
+	c := start(t, &r)
+	if !testing.expect(t, c.ticket.item == 2, "dependency early issue") {return}
+	a := start(t, &r)
+	if !testing.expect(t, a.ticket.item == 3, "dependency early issue") {return}
+	succeed(t, &r, a)
+	b := step(t, &r, {event = {op = .Reserve}}).issued[0]
+	testing.expect_value(t, b.ticket.item, u32(1))
+	raw := Command{event = {op = .Complete, key = b, outcome = .Success}}
+	testing.expect_value(t, prepare(r.head, r.plan, r.header.identity, r.head.revision, {now_ms = r.now}, raw, r.scratch).status, Status.Stale)
+	step(t, &r, {event = {op = .Dispatch, key = b}})
+	succeed(t, &r, b)
+	idle := prepare(r.head, r.plan, r.header.identity, r.head.revision, {now_ms = r.now}, {event = {op = .Reserve}}, r.scratch)
+	testing.expect_value(t, idle.status, Status.Idle)
+	succeed(t, &r, c)
+	d := start(t, &r)
+	testing.expect_value(t, d.ticket.item, u32(0))
+	succeed(t, &r, d)
+	refs := [4]string{`{"id":"d","deps":["b","c"]}`, `{"id":"b","deps":["a"]}`, `{"id":"c","deps":[]}`, `{"id":"a","deps":[]}`}
+	testing.expect_value(t, string(input_view(r.head)), `["{\"id\":\"d\",\"deps\":[\"b\",\"c\"]}","{\"id\":\"b\",\"deps\":[\"a\"]}","{\"id\":\"c\",\"deps\":[]}","{\"id\":\"a\",\"deps\":[]}"]`)
+	testing.expect_value(t, r.head.scheduler.joins, u32(1))
+	succeed(t, &r, start(t, &r))
+	for _, i in refs {
+		out, found := branch_outcome(r.head, src.ticket, u32(i))
+		testing.expect(t, found && out.status == .Completed)
+	}
+}
+
+@(test)
+dependency_failure_policies_settle_only_eligible_branches :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	SOURCE :: `[{\"id\":\"a\",\"deps\":[]},{\"id\":\"b\",\"deps\":[\"a\"]},{\"id\":\"c\",\"deps\":[]}]`
+	for policy in fc.Failure_Policy {
+		r, ok := run_open(t, dependency_plan(SOURCE, policy, 1))
+		if !ok {return}
+		defer run_close(&r)
+		src := start(t, &r)
+		succeed(t, &r, src)
+		a := start(t, &r)
+		step(t, &r, {event = {op = .Complete, key = a, outcome = .Failed}})
+		if policy != .Fail_Fast {
+			c := start(t, &r)
+			testing.expect_value(t, c.ticket.item, u32(2))
+			succeed(t, &r, c)
+		}
+		if policy == .Collect_Partial {
+			testing.expect_value(t, string(input_view(r.head)),
+				`{"branches":[{"index":2,"branchId":"c","result":"{\"id\":\"c\",\"deps\":[]}"}],"failedBranches":[{"index":0,"branchId":"a","status":"failed","blockedBy":[]},{"index":1,"branchId":"b","status":"skipped","blockedBy":["a"]}]}`)
+			testing.expect_value(t, r.head.scheduler.joins, u32(1))
+			succeed(t, &r, start(t, &r))
+		} else {
+			testing.expect_value(t, r.head.terminal.cause, Cause.Failed)
+			testing.expect_value(t, r.head.scheduler.joins, u32(0))
+		}
+		b, found := branch_outcome(r.head, src.ticket, 1)
+		testing.expect(t, found && b.status == .Skipped && b.blocked_count == 1 && b.blocked_by[0] == "a")
+		c, known := branch_outcome(r.head, src.ticket, 2)
+		testing.expect(t, known && c.status == (.Cancelled if policy == .Fail_Fast else .Completed))
+		losses: [fc.MAX_DYNAMIC_ITEMS]string
+		n, projected := failed_branches(r.head, src.ticket, &losses)
+		testing.expect(t, projected && n == 2 && losses[0] == "a" && losses[1] == "b")
+	}
+}
+
+@(test)
+dependency_retry_requires_committed_normal_exit_and_fresh_ticket :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	SOURCE :: `[{\"id\":\"b\",\"deps\":[\"a\"]},{\"id\":\"a\",\"deps\":[]}]`
+	REPORT :: `{"status":"exited","code":7,"stdoutBytes":0,"stdoutTruncated":false,"stdoutReplaced":false,"stdout":""}`
+	for scenario in 0 ..< 7 {
+		r, ok := run_open(t, dependency_plan(SOURCE, .Collect_All, 2, true))
+		if !ok {return}
+		defer run_close(&r)
+		if scenario == 1 {
+			r.header.limit = 4
+			if !testing.expect(t, create(r.head, r.plan, r.header)) {return}
+		}
+		src := start(t, &r)
+		succeed(t, &r, src)
+		a := start(t, &r)
+		succeed(t, &r, a, "a")
+		b := start(t, &r)
+		old := Command{event = {op = .Complete, key = b, outcome = .Success}, payload = transmute([]u8)string("old")}
+		if scenario == 3 {
+			testing.expect(t, !can_repeat(r.head, r.plan))
+			record := step(t, &r, {event = {op = .Recover}})
+			testing.expect_value(t, record.terminal.cause, Cause.Ambiguous)
+			testing.expect(t, record.terminal.uncertain_count == 1 && record.terminal.uncertain[0] == b)
+			continue
+		}
+		payload := REPORT
+		switch scenario {
+		case 2: payload = ""
+		case 5: payload = `{"status":"exited","code":0,"stdoutBytes":30,"stdoutTruncated":false,"stdoutReplaced":false,"stdout":"\"status\":\"exited\",\"code\":7"}`
+		case 6: payload = `{"status":"timed_out","timeoutMs":1,"stdoutBytes":0,"stdoutTruncated":false,"stdoutReplaced":false,"stdout":""}`
+		}
+		failure := Command{event = {op = .Complete, key = b, outcome = .Failed}, payload = transmute([]u8)payload}
+		before := r.head
+		record := step(t, &r, failure)
+		testing.expect(t, apply_record(before, r.plan, record, failure.payload, r.head))
+		if scenario == 0 || scenario == 4 {
+			retry := start(t, &r)
+			testing.expect(t, retry.ticket.item == b.ticket.item && retry.ticket.wave == b.ticket.wave &&
+				retry.ticket.serial == b.ticket.serial + 1 && retry.attempt > b.attempt)
+			testing.expect_value(t, prepare(r.head, r.plan, r.header.identity, r.head.revision, {now_ms = r.now}, old, r.scratch).status, Status.Stale)
+			if scenario == 0 {
+				accepted_record := succeed(t, &r, retry, "b")
+				for orphan in ([2]bool{false, true}) {
+					forged := accepted_record
+					forged.expected, forged.revision = r.head.revision, r.head.revision+1
+					if orphan {
+						forged.event.key.ticket.serial += 1
+						forged.event.key.attempt += 1
+						forged.closed[0].ticket = forged.event.key.ticket
+						forged.closed[0].attempt = forged.event.key.attempt
+					}
+					forged.closed[0].revision = forged.revision
+					revision := head_revision(r.head)
+					testing.expect(t, !apply_record(r.head, r.plan, forged, transmute([]u8)string("b"), r.scratch))
+					testing.expect(t, head_revision(r.head) == revision && r.scratch.revision == 0)
+				}
+				testing.expect_value(t, string(input_view(r.head)), `["b","a"]`)
+				accepted, found := branch_outcome(r.head, src.ticket, 0)
+				testing.expect(t, found && accepted.status == .Completed)
+				prior, closed := receipt(r.head, b.ticket)
+				testing.expect(t, closed && prior.disposition == .Failure && prior.output.hash == sha_of(REPORT))
+				continue
+			}
+			failure.event.key = retry
+			step(t, &r, failure)
+		}
+		testing.expect_value(t, r.head.terminal.cause, Cause.Timeout if scenario == 6 else Cause.Failed)
+	}
+}
+
+@(test)
+dependency_invalid_sources_issue_no_workers :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	cases := [?]struct{source: string, refusal: fc.Items_Refusal}{
+		{`[{\"id\":\"ok\",\"deps\":[]},{\"id\":\"last\",\"deps\":[\"missing\"]}]`, .Dependency_Parents},
+		{`[{\"id\":\"ok\",\"deps\":[]},{\"id\":\"last\",\"deps\":[\"last\"]}]`, .Dependency_Parents},
+		{`[{\"id\":\"ok\",\"deps\":[]},{\"id\":\"a\",\"deps\":[\"b\"]},{\"id\":\"b\",\"deps\":[\"a\"]}]`, .Dependency_Cycle},
+	}
+	for row in cases {
+		r, ok := run_open(t, dependency_plan(row.source))
+		if !ok {return}
+		defer run_close(&r)
+		src := start(t, &r)
+		record := succeed(t, &r, src)
+		testing.expect(t, record.terminal.cause == .Failed && record.issued_count == 0 &&
+			r.head.scheduler.used == 1 && len(active_view(r.head)) == 0)
+		testing.expect_value(t, items_refusal(r.head), row.refusal)
+	}
+}
+
+@(test)
+dependency_budget_reserves_every_item_and_the_empty_join :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for count in ([?]int{0, 1, 254, 255}) {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_byte(&b, '[')
+		for i in 0 ..< count {
+			if i != 0 {strings.write_byte(&b, ',')}
+			strings.write_string(&b, `[\"`)
+			strings.write_u64(&b, u64(i))
+			strings.write_string(&b, `\",[]]`)
+		}
+		strings.write_byte(&b, ']')
+		for short in ([2]bool{false, true}) {
+			r, ok := run_open(t, dependency_plan(strings.to_string(b), id_from = "/0", parents_from = "/1"))
+			if !ok {return}
+			defer run_close(&r)
+			r.header.limit = u32(min(fc.MAX_BUDGET, count + 2 - int(short)))
+			if !testing.expect(t, create(r.head, r.plan, r.header)) {return}
+			src := start(t, &r)
+			record := succeed(t, &r, src)
+			if count == 255 {
+				testing.expect(t, record.terminal.cause == .Failed && items_refusal(r.head) == .Count)
+			} else if short {
+				testing.expect_value(t, record.terminal.cause, Cause.Step_Limit)
+			} else {
+				opened, present := dependency_count(r.head, src.ticket)
+				testing.expect(t, present && opened == count)
+				for i in 0 ..< count {
+					worker := start(t, &r)
+					testing.expect_value(t, worker.ticket.item, u32(i))
+					succeed(t, &r, worker)
+				}
+				succeed(t, &r, start(t, &r))
+				testing.expect_value(t, r.head.terminal.cause, Cause.Succeeded)
+			}
+		}
+	}
+}
+
+@(test)
+dependency_failure_with_a_live_sibling_retains_its_dispatch :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	SOURCE :: `[{\"id\":\"a\",\"deps\":[]},{\"id\":\"b\",\"deps\":[\"a\"]},{\"id\":\"c\",\"deps\":[]},{\"id\":\"d\",\"deps\":[\"b\"]}]`
+	r, ok := run_open(t, dependency_plan(SOURCE))
+	if !ok {return}
+	defer run_close(&r)
+	src := start(t, &r)
+	succeed(t, &r, src)
+	a, c := start(t, &r), start(t, &r)
+	record := step(t, &r, {event = {op = .Complete, key = a, outcome = .Failed}})
+	testing.expect(t, record.terminal.uncertain_count == 1 && record.terminal.uncertain[0] == c)
+	sibling, found := receipt(r.head, c.ticket)
+	testing.expect(t, found && sibling.disposition == .Uncertain)
+	row, known := branch_outcome(r.head, src.ticket, 2)
+	testing.expect(t, known && row.status == .Cancelled)
+	row, known = branch_outcome(r.head, src.ticket, 3)
+	testing.expect(t, known && row.status == .Skipped && row.blocked_count == 1 && row.blocked_by[0] == "b")
+}
+
+@(test)
+partial_dependency_join_keeps_every_blocked_parent_with_no_successes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	SOURCE :: `[{\"id\":\"a\",\"deps\":[]},{\"id\":\"b\",\"deps\":[]},{\"id\":\"c\",\"deps\":[\"b\",\"a\"]}]`
+	r, ok := run_open(t, dependency_plan(SOURCE, .Collect_Partial))
+	if !ok {return}
+	defer run_close(&r)
+	src := start(t, &r)
+	succeed(t, &r, src)
+	a, b := start(t, &r), start(t, &r)
+	step(t, &r, {event = {op = .Complete, key = b, outcome = .Failed}})
+	skipped, known := branch_outcome(r.head, src.ticket, 2)
+	testing.expect(t, known && skipped.status == .Skipped && skipped.blocked_count == 1 && skipped.blocked_by[0] == "b")
+	step(t, &r, {event = {op = .Complete, key = a, outcome = .Failed}})
+	skipped, known = branch_outcome(r.head, src.ticket, 2)
+	testing.expect(t, known && skipped.status == .Skipped && skipped.blocked_count == 2 &&
+		skipped.blocked_by[0] == "a" && skipped.blocked_by[1] == "b")
+	testing.expect_value(t, string(input_view(r.head)),
+		`{"branches":[],"failedBranches":[{"index":0,"branchId":"a","status":"failed","blockedBy":[]},{"index":1,"branchId":"b","status":"failed","blockedBy":[]},{"index":2,"branchId":"c","status":"skipped","blockedBy":["a","b"]}]}`)
+	succeed(t, &r, start(t, &r))
+	testing.expect_value(t, r.head.terminal.cause, Cause.Succeeded)
+	testing.expect_value(t, r.head.scheduler.joins, u32(1))
+}

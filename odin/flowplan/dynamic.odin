@@ -5,15 +5,22 @@ package flowplan
 // `items`. Its closed schema, lowering, writer rule, admission and accessor.
 
 import "core:strings"
+import ds "../datastep"
 import ss "../statestep"
 
 MAX_ITEMS_POINTER :: 1024
 MAX_POINTER_SEGMENTS :: 64
 
-// What a dynamic edge reads. pointer borrows the plan.
+Failure_Policy :: enum u8 {Fail_Fast, Collect_All, Collect_Partial}
+
+// What a dynamic edge reads. The pointers borrow the plan.
 Items_Source :: struct {
 	dynamic_items: bool,
 	pointer:       string,
+	dependencies:  bool,
+	branch_id_from, depends_on_from: string,
+	failure_policy: Failure_Policy,
+	retry_failed: bool,
 }
 
 items_source :: proc(p: ^Plan, i: Edge_Index) -> (Items_Source, bool) {
@@ -21,7 +28,13 @@ items_source :: proc(p: ^Plan, i: Edge_Index) -> (Items_Source, bool) {
 	if b == nil || u32(i) >= b.graph.n_edges {return {}, false}
 	e := &b.graph.edges[i]
 	if !e.dynamic_items {return {}, true}
-	return {true, material(b.pool, e.pointer)}, true
+	return {
+		dynamic_items = true, pointer = material(b.pool, e.pointer),
+		dependencies = e.dependencies,
+		branch_id_from = material(b.pool, e.branch_id_from),
+		depends_on_from = material(b.pool, e.depends_on_from),
+		failure_policy = e.failure_policy, retry_failed = e.retry_failed,
+	}, true
 }
 
 @(private)
@@ -47,12 +60,28 @@ valid_items_pointer :: proc(value: string) -> bool {
 @(private)
 schema_dynamic :: proc(s: ^Schema, decl: u32) -> bool {
 	f: Fields
-	if !fields(s, decl, {"itemsFrom", "concurrency", "writeOwnership"}, 1, &f) {return false}
+	if !fields(s, decl, {"itemsFrom", "concurrency", "writeOwnership", "dependencies", "failurePolicy", "retryFailed"}, 1, &f) {return false}
 	// Copied out before f is used again for the ownership object.
 	from, concurrency, ownership := f.values[0], f.values[1], f.values[2]
 	if s.tape[from].kind != .Text {return reject(s, from, .Wrong_Type)}
 	if !valid_items_pointer(decoded(s, from)) {return reject(s, from, .Invalid_Value)}
 	if concurrency != 0 && !positive(s, concurrency, 2) {return false}
+	dependencies, policy, retry := f.values[3], f.values[4], f.values[5]
+	if dependencies != 0 {
+		if !fields(s, dependencies, {"branchIdFrom", "dependsOnFrom"}, 2, &f) {return false}
+		for pointer in f.values[:2] {
+			if s.tape[pointer].kind != .Text {return reject(s, pointer, .Wrong_Type)}
+			if !valid_items_pointer(decoded(s, pointer)) {return reject(s, pointer, .Invalid_Value)}
+		}
+	}
+	if policy != 0 {
+		if dependencies == 0 {return reject(s, policy, .Unsupported)}
+		if !choice(s, policy, {"fail-fast", "collect-all", "collect-partial"}) {return false}
+	}
+	if retry != 0 {
+		if dependencies == 0 {return reject(s, retry, .Unsupported)}
+		if !schema_boolean(s, retry) {return false}
+	}
 	if ownership == 0 {return true}
 	if !fields(s, ownership, {"mode"}, 1, &f) {return false}
 	return choice(s, f.values[0], {"read-only", "shared-workspace"})
@@ -64,6 +93,21 @@ schema_dynamic :: proc(s: ^Schema, decl: u32) -> bool {
 dynamic_edge :: proc(s: ^Schema, edge: ^Graph_Edge, decl: u32) {
 	edge.dynamic_items = true
 	edge.pointer = token_span(s.tape[lookup_member(s, decl, "itemsFrom")])
+	if deps := lookup_member(s, decl, "dependencies"); deps != 0 {
+		edge.dependencies = true
+		edge.branch_id_from = token_span(s.tape[lookup_member(s, deps, "branchIdFrom")])
+		edge.depends_on_from = token_span(s.tape[lookup_member(s, deps, "dependsOnFrom")])
+	}
+	if policy := lookup_member(s, decl, "failurePolicy"); policy != 0 {
+		switch decoded(s, policy) {
+		case "collect-all": edge.failure_policy = .Collect_All
+		case "collect-partial": edge.failure_policy = .Collect_Partial
+		}
+	}
+	if retry := lookup_member(s, decl, "retryFailed"); retry != 0 {
+		edge.retry_declared = true
+		edge.retry_failed = s.tape[retry].kind == .True
+	}
 	edge.concurrency = 1
 	if c := lookup_member(s, decl, "concurrency"); c != 0 {edge.concurrency = validated_uint(s, c)}
 	if own := lookup_member(s, decl, "writeOwnership"); own != 0 {
@@ -85,6 +129,13 @@ check_dynamic :: proc(b: ^Backing) -> Diagnostic {
 		if !e.dynamic_items {continue}
 		node := g.steps[e.destination].node
 		kind := g.nodes[node].kind
+		if e.retry_declared && (kind != .Command || !b.commands[node].repeatable) {
+			return {code = .Invalid_Policy, phase = .Graph, at = b.steps[e.source].at}
+		}
+		join := g.steps[e.join].node
+		if e.failure_policy == .Collect_Partial && g.nodes[join].kind == .Data && b.datas[join].op == u32(ds.Op.Gather) {
+			return {code = .Invalid_Policy, phase = .Graph, at = b.steps[e.source].at}
+		}
 		writes := kind == .Command || kind == .Workflow || kind == .Plugin ||
 			kind == .Agent && b.access[node].level > .Read_Only
 		if kind == .Records && e.ownership == .Read_Only {

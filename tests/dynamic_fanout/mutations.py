@@ -39,6 +39,36 @@ def case(name):
     return cm.judged_by_case(run, "dynamic_fanout", name)
 
 
+READINESS_SOURCE = "odin/flowcore/dependency_sched.odin"
+_readiness_unit = cm.unit("runstate", "dependency_ready_order_requires_accepted_parents")
+
+
+def readiness_control(copy):
+    """Run the same named unit after restoring the staged mutant's exact bytes."""
+    path = copy / READINESS_SOURCE
+    original = (ROOT / READINESS_SOURCE).read_bytes()
+    edited = path.read_bytes() != original
+    result = _readiness_unit(copy)
+    if not edited:
+        return result
+    path.write_bytes(original)
+    if path.read_bytes() != original:
+        return 2, "restoration changed the production source"
+    edited_commands = cm.EVIDENCE.path
+    cm.EVIDENCE.path = edited_commands.with_name("readiness-restored.commands.log")
+    try:
+        status, output = _readiness_unit(copy)
+        cm.EVIDENCE.path.with_name("readiness-restored.log").write_text(f"verdict {status}\n{output}")
+    finally:
+        cm.EVIDENCE.path = edited_commands
+    if status != 0:
+        return 2, "restored readiness check failed: " + output
+    return result
+
+
+readiness_control.unit_verdict = True
+
+
 # name, file, old, new, check, the text its failure must show
 CONTROLS = [
     ("M1 no room for the join", "odin/flowcore/dynamic_sched.odin",
@@ -68,6 +98,9 @@ CONTROLS = [
     ("M8 gather uses the plan's items", "odin/runhost/data_host_darwin.odin",
      "return dynamic_join_items(slot, fr.plan_items_from(plan, u32(source)))", "return true",
      case("gather"), "gather returns every item in order"),
+    ("M10 issues before a parent is accepted", READINESS_SOURCE,
+     "row.status != .Pending || !branch_ready(row.parents, w.accepted)", "row.status != .Pending",
+     readiness_control, "dependency early issue"),
     ("M9 the model forgets the join", "odin/runstate/dynamic_wave.qnt",
      "cur.limit - cur.used < cur.n - cur.next + 1", "cur.limit - cur.used < cur.n - cur.next",
      cm.quint_run("odin/runstate/dynamic_wave.qnt", "short_budget_run"), "short_budget_run"),
