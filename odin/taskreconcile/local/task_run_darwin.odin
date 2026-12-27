@@ -266,14 +266,27 @@ run_child :: proc(database: string, owner: Run_Owner, child, parent, workflow: s
 
 // Appends the execution, then updates the header count and witness with it.
 run_record :: proc(database: string, owner: Run_Owner, record: Run_Record, now: tr.Instant, allocator := context.allocator) -> string {
+	failure, _ := run_record_checked(database, owner, record, now, allocator)
+	return failure
+}
+
+// Surrender after a refused record needs positive rollback evidence. A
+// confirmed refusal leaves the accepted prefix available to the stopped owner.
+run_record_checked :: proc(database: string, owner: Run_Owner, record: Run_Record, now: tr.Instant, allocator := context.allocator) -> (failure: string, rolled_back: bool) {
 	w := Writer{db = {allocator = allocator}}
-	defer writer_end(&w)
-	if failure := guarded_begin(&w, database, owner, now); failure != "" {return failure}
+	result := write_record(&w, database, owner, record, now)
+	if !writer_end_checked(&w) {return "task execution record could not be confirmed", false}
+	return result, result != ""
+}
+
+@(private = "file")
+write_record :: proc(w: ^Writer, database: string, owner: Run_Owner, record: Run_Record, now: tr.Instant) -> string {
+	if failure := guarded_begin(w, database, owner, now); failure != "" {return failure}
 	if record.session == owner.session && (record.status == .Completed || record.status == .Failed) {
 		return "root result requires settlement"
 	}
 	if failure := record_in_tx(&w.db, owner, record, now); failure != "" {return failure}
-	return writer_commit(&w)
+	return writer_commit(w)
 }
 
 @(private)

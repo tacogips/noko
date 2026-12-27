@@ -439,8 +439,10 @@ def check_work_host(binary, probe, sanitizers=("", "address", "thread")):
         for shared in ("vendor", "examples", "tests"):
             (sandbox / shared).symlink_to(ROOT / shared)
         package = sandbox / "odin" / "cmd" / "noko"
-        for fixture in ("catalog_work_darwin_test.odin", "records_owner_darwin_test.odin"):
-            shutil.copy2(ROOT / "odin" / "cmd" / "noko" / fixture, package / fixture)
+        # The Work fixture needs a provisioned store and listener. Stage it only
+        # in this dedicated integration package, which requires its own count.
+        shutil.copy2(ROOT / "tests/catalog_lifecycle/catalog_work_darwin_test.odin", package)
+        shutil.copy2(ROOT / "odin/cmd/noko/records_owner_darwin_test.odin", package)
         for sanitizer in sanitizers:
             label = sanitizer or "checked"
             job = seeded(stack, binary)

@@ -198,14 +198,14 @@ task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := fals
 	}
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
-		failure := trl.run_record(run.database, run.owner, record, task_run_now(), run.arena)
+		failure, rolled_back := trl.run_record_checked(run.database, run.owner, record, task_run_now(), run.arena)
 		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.foreground) {
 			if selector && task_run_selector_stop(run) {return false}
 			continue
 		}
 		held := task_run_held(run, failure)
 		if !held && run.stop != .Cancellation_Pending &&
-		   (record.payload != "" || (run.stop != .Lease_Lost && run.stop != .Interrupted)) {run.late_result = true}
+		   (!rolled_back || (record.payload != "" && run.stop == .Lease_Lost)) {run.late_result = true}
 		return held
 	}
 }
