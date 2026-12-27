@@ -121,7 +121,41 @@ lineage_project :: proc(root: string, id: u64, p: ^Lineage_Projection) -> st.Rea
 	if parent, preason := session_read(root, l.parent); preason == .None {
 		p.parent_state = .Derived if binding_is_derived(parent.binding[:]) else .Plain
 	}
-	p.counts = lineage_counts(tally, l.count)
+	imports := l.count
+	if l.prefix.mode != .Invalid {
+		if r := lineage_prefix_read(root_fd, host, device, &receipt, header, value, &l, &pinned); r != .None {
+			p^ = {}
+			return r
+		}
+		imports = u32(l.prefix.count)
+	}
+	p.counts = lineage_counts(tally, imports)
+	return .None
+}
+
+@(private)
+lineage_prefix_read :: proc(root, host: i32, device: u64, receipt: ^Receipt_Data,
+	header: rs.Header, value: Binding_Check, l: ^Lineage, pinned: ^Pinned_Manifest,
+) -> st.Reason {
+	source, source_error := make([]u8, fr.MAX_INPUT_BYTES)
+	if source_error != .None {return .Limit}
+	defer delete(source)
+	n, reason := read_private_file(host, "source", source, 0, device)
+	if reason != .None {return reason}
+	if n == 0 || sha256(source[:n]) != header.identity.definition {return .Bad_Result}
+	plan, code := fr.plan_compile(source[:n], context.allocator)
+	if code != .None || plan == nil {return .Bad_Result}
+	defer fr.plan_release(&plan)
+	seed, seed_error := new(Derived_Seed)
+	if seed_error != .None {return .Limit}
+	defer {
+		derived_seed_release(seed)
+		free(seed)
+	}
+	if r := derived_prefix_reconstruct(seed, root, device, receipt.binding[:], pinned.bytes[:], plan, header, value, l); r != .None {
+		return r
+	}
+	if !derived_manifest_unchanged(host, device, pinned) {return .Stale}
 	return .None
 }
 
@@ -248,8 +282,40 @@ bput_lineage :: proc(b: ^Builder, p: ^Lineage_Projection) {
 		bput(b, "\"]}")
 	}
 	bput(b, "]")
+	if l.prefix.mode != .Invalid {bput_prefix_history(b, &l.prefix)}
 	bput_counts(b, &p.counts)
 	bput(b, "}")
+}
+
+@(private)
+bput_prefix_history :: proc(b: ^Builder, p: ^Prefix_Lineage) {
+	bput(b, ",\"mode\":\"")
+	bput(b, "preserve" if p.mode == .Preserve else "fresh")
+	bput(b, "\"")
+	if p.family_parent == 0 {bput(b, ",\"family_parent\":null")} else {bput_field_u64(b, "family_parent", p.family_parent)}
+	bput_field_u64(b, "family_root", p.family_root)
+	bput_field_u64(b, "recovery_root", p.recovery_root)
+	bput_field_hex(b, "ancestor_commitment", p.ancestors)
+	bput_field_hex(b, "projection_digest", p.overlay)
+	bput(b, ",\"history\":[")
+	for row, i in p.rows[:p.count] {
+		if i > 0 {bput(b, ",")}
+		bput(b, "{")
+		bput_field_u64(b, "origin_run", row.key.identity.run_id, false)
+		bput(b, ",\"origin\":")
+		bput_key(b, row.key)
+		bput(b, ",\"ref\":")
+		bput_ref_or_null(b, row.output)
+		bput_field_u64(b, "issue_revision", row.issue_revision)
+		bput_field_u64(b, "dispatch_revision", row.dispatch_revision)
+		bput_field_u64(b, "close_revision", row.close_revision)
+		bput_field_u64(b, "origin_head_revision", row.head_revision)
+		bput_field_hex(b, "origin_head_chain", row.head_chain)
+		bput_field_hex(b, "publisher_receipt", row.publisher)
+		bput_field_u64(b, "receiving_step", u64(row.receiving_step))
+		bput(b, "}")
+	}
+	bput(b, "]")
 }
 
 // `noko session lineage ID --store ROOT [--output json]`. Usage is 2. An

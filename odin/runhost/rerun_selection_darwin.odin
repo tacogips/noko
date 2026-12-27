@@ -27,6 +27,7 @@ Select_Request :: struct {
 	token:   u64,
 	parent:  u64,
 	step_id: string,
+	max_steps: u32, // typed local limit, zero inherits
 	// A caller that may show a blocker sets disclose and its launch grant. The
 	// zero value never releases detail.
 	disclose:  bool,
@@ -138,7 +139,7 @@ select_parent_close :: proc(p: ^Select_Parent) {
 
 // Neither a pending image nor receipt staging may exist for the parent.
 @(private)
-select_staging_clean :: proc(host, run: i32) -> st.Reason {
+select_staging_clean :: proc(host, run: i32, max_entries := 0) -> st.Reason {
 	entry: posix.stat_t
 	if sys_lstatat(posix.FD(run), "pending", &entry) == .OK {return .Stale}
 	if rh_errno()^ != ENOENT {return .IO}
@@ -154,6 +155,7 @@ select_staging_clean :: proc(host, run: i32) -> st.Reason {
 		_ = posix.closedir(dir)
 	}
 	posix.rewinddir(dir)
+	entries := 0
 	for {
 		rh_errno()^ = 0
 		item := posix.readdir(dir)
@@ -161,21 +163,31 @@ select_staging_clean :: proc(host, run: i32) -> st.Reason {
 			if rh_errno()^ != 0 {return .IO}
 			return .None
 		}
+		entries += 1
+		if max_entries != 0 && entries > max_entries {return .Limit}
 		leaf := string(cstring(rawptr(&item.d_name[0])))
 		if len(leaf) >= 2 && leaf[:2] == "t-" {return .Stale}
 	}
 }
 
 @(private)
-select_parent_open :: proc(p: ^Select_Parent, req: Select_Request) -> st.Reason {
+select_parent_open :: proc(p: ^Select_Parent, req: Select_Request, read_only := false, pinned_root: i32 = -1, max_entries := 0) -> st.Reason {
 	p^ = {root_fd = -1, host = -1, run = -1, binding = -1, receipt = -1}
 	reason: st.Reason
-	p.root_fd, p.device, p.inode, reason = walk_root(req.root)
+	if pinned_root >= 0 {
+		p.root_fd = i32(posix.dup(posix.FD(pinned_root)))
+		if p.root_fd < 0 {return .IO}
+		device, inode, _, _, _, _, valid := fd_meta(p.root_fd)
+		if !valid {return .IO}
+		p.device, p.inode = device, inode
+	} else {
+		p.root_fd, p.device, p.inode, reason = walk_root(req.root)
+	}
 	if reason != .None {
 		p.root_fd = -1
 		return reason
 	}
-	if !select_owner_ok(req, p.device, p.inode) {return .Ownership_Lost}
+	if !read_only && !select_owner_ok(req, p.device, p.inode) {return .Ownership_Lost}
 	copy(p.host_name[:2], "h-")
 	hex := id_hex(req.parent)
 	copy(p.host_name[2:], hex[:])
@@ -201,7 +213,7 @@ select_parent_open :: proc(p: ^Select_Parent, req: Select_Request) -> st.Reason 
 	if !named {return .Invalid}
 	p.run, reason = open_named_dir(p.root_fd, string(name[:]))
 	if reason != .None {return reason}
-	if reason = select_staging_clean(p.host, p.run); reason != .None {return reason}
+	if reason = select_staging_clean(p.host, p.run, max_entries); reason != .None {return reason}
 	return .None
 }
 
@@ -281,13 +293,14 @@ select_ancestors :: proc(req: Select_Request, p: ^Select_Parent, first: Lineage)
 // The parent was admitted. Replay it completely, fold its records and bind the
 // two to the confirmed receipt.
 @(private)
-select_replay :: proc(w: ^Select_Work, plan: ^fr.Plan, seed: ^rs.Seed, req: Select_Request) -> Select_Status {
-	p := &w.parent
-	selected, summary, status := st.committed(p.root_fd, req.parent, session_read_final_check, &p.check, select_fold_observe, &w.fold)
+select_replay :: proc(w: ^Select_Work, plan: ^fr.Plan, seed: ^rs.Seed, req: Select_Request, pinned: ^Select_Parent = nil) -> Select_Status {
+	p := pinned if pinned != nil else &w.parent
+	check := prefix_read_final_check if pinned != nil else session_read_final_check
+	selected, summary, status := st.committed(p.root_fd, req.parent, check, &p.check, select_fold_observe, &w.fold)
 	if status.reason != .None {return select_store(status.reason)}
 	if !session_stream_matches(selected, summary, p.header, p.data) {return refuse(.Evidence)}
 	w.trace.inner = {host_fd = p.host, device = p.device, identity = p.header.identity}
-	head, replayed, rstatus := st.committed_replay(p.root_fd, p.header, plan, p.data.revision, p.data.chain, trace_reader, &w.trace, &w.ws_a, &w.ws_b, session_read_final_check, &p.check, seed)
+	head, replayed, rstatus := st.committed_replay(p.root_fd, p.header, plan, p.data.revision, p.data.chain, trace_reader, &w.trace, &w.ws_a, &w.ws_b, check, &p.check, seed)
 	if rstatus.reason != .None {return select_store(rstatus.reason)}
 	if head == nil || replayed.identity != p.header.identity || replayed.revision != p.data.revision ||
 	   replayed.digest != p.data.chain || replayed.terminal != p.data.terminal || w.trace.overflow {

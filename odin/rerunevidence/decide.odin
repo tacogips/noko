@@ -123,3 +123,55 @@ tally :: proc(records: []Record) -> (c: Counts, ok: bool) {
 	}
 	return c, true
 }
+
+// The source budget is checked before addition. Imported records carry no
+// charge, so local is the number of independently verified local closures.
+prefix_budget :: proc "contextless" (base, local, used, limit, maximum: u32, highest: u64) -> bool {
+	return limit > 0 && limit <= maximum && base <= limit &&
+		local <= limit - base && used == base + local && highest == u64(local)
+}
+
+// Both the owner and the lease still need to be live after reading pins.
+prefix_fence :: proc "contextless" (ancestors, owner, lease, vacant: bool) -> bool {
+	return ancestors && owner && lease && vacant
+}
+
+// A claim is eligible only when its full binding matches an independently
+// authenticated publisher. Membership in the cut is measured separately.
+// The typed V1 host has no review publisher and supplies an empty authority set.
+Overlay_Claim :: struct {
+	run, head, attempt: u64,
+	step, destination, slot: u32,
+	identity, definition, policy, producer, input, value: [32]u8,
+}
+
+overlay_filter :: proc(claims, authority: []Overlay_Claim, prefix: []u32, out: []Overlay_Claim) -> (int, bool) {
+	if len(claims) > MAX_SLOTS || len(authority) > MAX_SLOTS || len(prefix) > 3 {return 0, false}
+	count := 0
+	for claim, i in claims {
+		if claim.run == 0 || claim.head == 0 || claim.attempt == 0 {return 0, false}
+		matches := 0
+		for candidate in authority {
+			if candidate == claim {matches += 1}
+		}
+		if matches != 1 {return 0, false}
+		for previous in claims[:i] {
+			if previous.destination == claim.destination && previous.slot == claim.slot {return 0, false}
+		}
+		for step in prefix {
+			if step == claim.step {count += 1; break}
+		}
+	}
+	if count > len(out) {return 0, false}
+	index := 0
+	for claim in claims {
+		for step in prefix {
+			if step == claim.step {
+				out[index] = claim
+				index += 1
+				break
+			}
+		}
+	}
+	return count, true
+}

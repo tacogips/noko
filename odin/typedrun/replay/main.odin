@@ -17,6 +17,9 @@ STATE_VARS := [?]string {
 	"operation", "phase", "attempts", "admissions", "starts", "terminals", "replies", "writes", "mode", "rights",
 	"rootCount", "variablesState", "patchState", "priorInvalid", "priorUnbound", "mismatch", "identityEvidence",
 	"decision", "mayPublish",
+	"prefixState", "prefixIntent", "prefixMeasured", "prefixOwner", "prefixRevision",
+	"prefixUnchanged", "prefixSwapped", "prefixDecision", "prefixMode", "prefixRows",
+	"prefixPublished", "prefixRight", "prefixStepStarts",
 }
 
 Op :: enum u8 {
@@ -30,6 +33,12 @@ Op :: enum u8 {
 	Answer,
 	Lose,
 	Release,
+	Prefix_Validate,
+	Prefix_Invalidate,
+	Prefix_Select,
+	Prefix_Lose_Ack,
+	Prefix_Reopen,
+	Prefix_Start_Suffix,
 }
 
 Shape :: enum u8 {
@@ -74,9 +83,27 @@ Request :: struct {
 	identity:         bool,
 }
 
+Prefix_Phase :: enum u8 {Idle, Validated, Invalidated, Selected, Lost, Reopened}
+
+Prefix_Inputs :: struct {
+	intent, measured, owner, revision, unchanged, swapped: bool,
+}
+
+Prefix_Observed :: struct {
+	phase: Prefix_Phase,
+	input: Prefix_Inputs,
+	decision: Verdict,
+	mode: tr.Import_Mode,
+	rows: tr.Prefix_Order,
+	published: int,
+	right: bool,
+	step_starts: [3]u32,
+}
+
 Action :: struct {
 	op:      Op,
 	request: Request,
+	prefix: Prefix_Inputs,
 }
 
 Observed :: struct {
@@ -89,6 +116,7 @@ Observed :: struct {
 	writes:      int,
 	decision:    Verdict,
 	may_publish: bool,
+	prefix: Prefix_Observed,
 }
 
 State :: struct {
@@ -122,7 +150,8 @@ flag :: proc(row: q.Record, field: string) -> (bool, q.Decode_Error) {
 	return b, nil
 }
 
-OP_NAMES := [?]string{"init", "authenticate", "refuse", "reserveReplies", "admitOwner", "createRun", "confirmTerminal", "answerData", "loseEvidence", "releaseSession"}
+OP_NAMES := [?]string{"init", "authenticate", "refuse", "reserveReplies", "admitOwner", "createRun", "confirmTerminal", "answerData", "loseEvidence", "releaseSession",
+	"prefixValidate", "prefixInvalidate", "prefixSelect", "prefixLoseAck", "prefixReopen", "prefixStartSuffix"}
 SHAPE_NAMES := [?]string{"absent", "null", "empty", "one", "many", "scalar"}
 PHASE_NAMES := [?]string{"Ready", "Authenticated", "Refused", "Reserved", "Admitted", "Started", "Confirmed", "Answered", "Uncertain", "Released"}
 VERDICT_NAMES := [?]string{"pending", "none", "unauthenticated", "roots", "validation", "unsupported", "resolver", "internal"}
@@ -131,7 +160,21 @@ MODE_NAMES := [?]string{"execute", "rerun"}
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (action: Action, err: q.Decode_Error) {
 	q.require_exact_fields(row, STATE_VARS[:]) or_return
 	action.op = Op(named(row, "operation", OP_NAMES[:]) or_return)
-	// Only authentication takes inputs.
+	p := &action.prefix
+	#partial switch action.op {
+	case .Prefix_Validate:
+		p.intent = flag(row, "prefixIntent") or_return
+		p.measured = flag(row, "prefixMeasured") or_return
+		p.owner = flag(row, "prefixOwner") or_return
+		p.revision = flag(row, "prefixRevision") or_return
+	case .Prefix_Invalidate:
+		p.owner = flag(row, "prefixOwner") or_return
+		p.revision = flag(row, "prefixRevision") or_return
+		p.unchanged = flag(row, "prefixUnchanged") or_return
+	case .Prefix_Select:
+		p.swapped = flag(row, "prefixSwapped") or_return
+	}
+	// Other ordinary actions keep the authenticated request.
 	if action.op != .Authenticate { return }
 	r := &action.request
 	r.rerun = (named(row, "mode", MODE_NAMES[:]) or_return) == 1
@@ -157,6 +200,29 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (r: Observed, err: q
 	r.writes = counted(row, "writes") or_return
 	r.decision = Verdict(named(row, "decision", VERDICT_NAMES[:]) or_return)
 	r.may_publish = flag(row, "mayPublish") or_return
+	p := &r.prefix
+	p.phase = Prefix_Phase(named(row, "prefixState", []string{"idle", "validated", "invalidated", "selected", "lost", "reopened"}) or_return)
+	p.input.intent = flag(row, "prefixIntent") or_return
+	p.input.measured = flag(row, "prefixMeasured") or_return
+	p.input.owner = flag(row, "prefixOwner") or_return
+	p.input.revision = flag(row, "prefixRevision") or_return
+	p.input.unchanged = flag(row, "prefixUnchanged") or_return
+	p.input.swapped = flag(row, "prefixSwapped") or_return
+	p.decision = Verdict(named(row, "prefixDecision", VERDICT_NAMES[:]) or_return)
+	p.mode = tr.Import_Mode(named(row, "prefixMode", []string{"invalid", "fresh", "preserve"}) or_return)
+	rows := q.expect_list(q.field_value(row, "prefixRows")) or_return
+	if len(rows) > tr.PREFIX_MAX {return {}, fault("too many prefix rows")}
+	p.rows.count = u8(len(rows))
+	for value, i in rows {
+		p.rows.steps[i] = q.expect_int(value, u32) or_return
+	}
+	p.published = counted(row, "prefixPublished") or_return
+	p.right = flag(row, "prefixRight") or_return
+	starts := q.expect_list(q.field_value(row, "prefixStepStarts")) or_return
+	if len(starts) != len(p.step_starts) {return {}, fault("wrong step count")}
+	for value, i in starts {
+		p.step_starts[i] = q.expect_int(value, u32) or_return
+	}
 	return
 }
 
@@ -193,6 +259,69 @@ decide :: proc(r: Request) -> Verdict {
 	case .Resolver:    return .Resolver
 	}
 	return .Internal
+}
+
+measure_prefix :: proc(p: Prefix_Inputs) -> tr.Prefix_Evidence {
+	if !p.measured {return {}}
+	return {
+		state = .Measured, identity = true, linear = true, attempts = true, receipts = true,
+		results = true, provenance = true, atomic_import = true, owner = p.owner, revision = p.revision,
+	}
+}
+
+apply_prefix :: proc(s: ^State, action: Action) -> bool {
+	p := &s.prefix
+	inputs := action.prefix
+	#partial switch action.op {
+	case .Prefix_Validate:
+		if s.phase != .Ready || p.phase != .Idle {return false}
+		p.phase = .Validated
+		p.input = inputs
+		p.input.unchanged = true
+		decision := tr.decide_rerun_with_prefix(
+			{workflow_equal = true, session_equal = true, step_equal = true, preserve = inputs.intent},
+			measure_prefix(inputs),
+		)
+		p.mode = decision.mode
+		switch decision.refusal {
+		case .None: p.decision = .None
+		case .Validation: p.decision = .Validation
+		case .Unsupported: p.decision = .Unsupported
+		case .Resolver: p.decision = .Resolver
+		}
+	case .Prefix_Invalidate:
+		if p.phase != .Validated {return false}
+		p.phase = .Invalidated
+		p.input.owner, p.input.revision, p.input.unchanged = inputs.owner, inputs.revision, inputs.unchanged
+	case .Prefix_Select:
+		if p.phase != .Validated && p.phase != .Invalidated && p.phase != .Selected && p.phase != .Reopened {return false}
+		p.input.swapped = inputs.swapped
+		expected := tr.Prefix_Order{count = 2, steps = {0, 1, 0}}
+		observed: tr.Prefix_Order
+		if p.input.intent {
+			observed = tr.Prefix_Order{count = 2, steps = {1, 0, 0}} if inputs.swapped else expected
+		}
+		rows, selected := tr.prefix_publication(
+			{mode = p.mode}, measure_prefix(p.input), p.input.unchanged, p.published == 0,
+			expected, observed,
+		)
+		if selected {
+			p.phase, p.rows, p.right = .Selected, rows, true
+			p.published += 1
+		}
+	case .Prefix_Lose_Ack:
+		if p.phase != .Selected {return false}
+		p.phase, p.right = .Lost, false
+	case .Prefix_Reopen:
+		if p.phase != .Selected && p.phase != .Lost && p.phase != .Reopened {return false}
+		p.phase, p.right = .Reopened, false
+	case .Prefix_Start_Suffix:
+		if p.phase != .Selected || !p.right {return false}
+		p.right = false
+		p.step_starts[2] += 1
+	case: return false
+	}
+	return true
 }
 
 apply_init :: proc(s: ^State, action: Action) -> bool {
@@ -240,6 +369,8 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 	case .Lose:
 		if s.phase != .Admitted && s.phase != .Started && s.phase != .Confirmed { return false }
 		s.phase = .Uncertain
+	case .Prefix_Validate, .Prefix_Invalidate, .Prefix_Select, .Prefix_Lose_Ack, .Prefix_Reopen, .Prefix_Start_Suffix:
+		return apply_prefix(s, action)
 	case .Release:
 		if s.phase != .Refused && s.phase != .Answered && s.phase != .Uncertain { return false }
 		s.phase = .Released
@@ -257,6 +388,19 @@ compare :: proc(s: ^State, expected: Observed, diffs: ^[dynamic]q.Field_Diff) ->
 	ok = q.check_field(diffs, "writes", expected.writes, s.writes) && ok
 	ok = q.check_field(diffs, "decision", expected.decision, s.decision) && ok
 	ok = q.check_field(diffs, "mayPublish", expected.may_publish, s.may_publish) && ok
+	ok = q.check_field(diffs, "prefixState", expected.prefix.phase, s.prefix.phase) && ok
+	ok = q.check_field(diffs, "prefixIntent", expected.prefix.input.intent, s.prefix.input.intent) && ok
+	ok = q.check_field(diffs, "prefixMeasured", expected.prefix.input.measured, s.prefix.input.measured) && ok
+	ok = q.check_field(diffs, "prefixOwner", expected.prefix.input.owner, s.prefix.input.owner) && ok
+	ok = q.check_field(diffs, "prefixRevision", expected.prefix.input.revision, s.prefix.input.revision) && ok
+	ok = q.check_field(diffs, "prefixUnchanged", expected.prefix.input.unchanged, s.prefix.input.unchanged) && ok
+	ok = q.check_field(diffs, "prefixSwapped", expected.prefix.input.swapped, s.prefix.input.swapped) && ok
+	ok = q.check_field(diffs, "prefixDecision", expected.prefix.decision, s.prefix.decision) && ok
+	ok = q.check_field(diffs, "prefixMode", expected.prefix.mode, s.prefix.mode) && ok
+	ok = q.check_field(diffs, "prefixRows", expected.prefix.rows, s.prefix.rows) && ok
+	ok = q.check_field(diffs, "prefixPublished", expected.prefix.published, s.prefix.published) && ok
+	ok = q.check_field(diffs, "prefixRight", expected.prefix.right, s.prefix.right) && ok
+	ok = q.check_field(diffs, "prefixStepStarts", expected.prefix.step_starts, s.prefix.step_starts) && ok
 	return ok
 }
 

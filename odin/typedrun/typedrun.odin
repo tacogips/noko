@@ -107,17 +107,90 @@ Rerun_Facts :: struct {
 	max_equal:      bool,
 }
 
+// The read-only screen can nominate a candidate. Only owner measurements can
+// authorize an import, and a candidate remains a distinct pending decision.
+History_State :: enum u8 {Unchecked, Candidate, Measured}
+Import_Mode :: enum u8 {Invalid, Fresh, Preserve}
+
+Prefix_Evidence :: struct {
+	state: History_State,
+	identity, linear, attempts, receipts, results, provenance: bool,
+	revision, owner, atomic_import: bool,
+}
+
+prefix_verified :: proc "contextless" (e: Prefix_Evidence) -> bool {
+	return e.state == .Measured && e.identity && e.linear && e.attempts &&
+		e.receipts && e.results && e.provenance && e.revision && e.owner && e.atomic_import
+}
+
+Rerun_Decision :: struct {
+	refusal: Refusal,
+	mode: Import_Mode,
+	needs_owner: bool,
+}
+
+decide_rerun_with_prefix :: proc "contextless" (f: Rerun_Facts, e: Prefix_Evidence) -> Rerun_Decision {
+	if f.bad_budget { return {refusal = .Validation} }
+	if f.has_manager || (f.preserve && e.state == .Unchecked) || (f.has_max_steps && !f.has_local_max) {
+		return {refusal = .Unsupported}
+	}
+	if !f.workflow_equal || !f.session_equal || !f.step_equal { return {refusal = .Resolver} }
+	if f.has_local_max && (!f.has_max_steps || !f.max_equal) { return {refusal = .Resolver} }
+	if !f.preserve { return {mode = .Fresh} }
+	switch e.state {
+	case .Unchecked: return {refusal = .Unsupported}
+	case .Candidate: return {needs_owner = true}
+	case .Measured:
+		if prefix_verified(e) { return {mode = .Preserve} }
+	}
+	return {refusal = .Resolver}
+}
+
 decide_rerun :: proc "contextless" (f: Rerun_Facts) -> Refusal {
-	if f.bad_budget { return .Validation }
-	if f.has_manager || f.preserve || (f.has_max_steps && !f.has_local_max) { return .Unsupported }
-	if !f.workflow_equal || !f.session_equal || !f.step_equal { return .Resolver }
-	if f.has_local_max && (!f.has_max_steps || !f.max_equal) { return .Resolver }
-	return .None
+	return decide_rerun_with_prefix(f, {}).refusal
+}
+
+PREFIX_MAX :: 3
+
+// Only the verified order may be selected. Zero is a valid plan step index.
+Prefix_Order :: struct {
+	count: u8,
+	steps: [PREFIX_MAX]u32,
+}
+
+prefix_order_valid :: proc "contextless" (order: Prefix_Order) -> bool {
+	if order.count == 0 || order.count > PREFIX_MAX { return false }
+	for i in 0 ..< int(order.count) {
+		for j in 0 ..< i {
+			if order.steps[i] == order.steps[j] { return false }
+		}
+	}
+	for i in int(order.count) ..< PREFIX_MAX {
+		if order.steps[i] != 0 { return false }
+	}
+	return true
+}
+
+prefix_publication :: proc "contextless" (
+	decision: Rerun_Decision, evidence: Prefix_Evidence,
+	witness_equal, destination_free: bool, expected, observed: Prefix_Order,
+) -> (Prefix_Order, bool) {
+	if decision.refusal != .None || decision.needs_owner || !prefix_verified(evidence) ||
+	   !witness_equal || !destination_free {
+		return {}, false
+	}
+	switch decision.mode {
+	case .Invalid: return {}, false
+	case .Fresh: return {}, observed == (Prefix_Order{})
+	case .Preserve:
+		if prefix_order_valid(expected) && expected == observed { return observed, true }
+	}
+	return {}, false
 }
 
 // The destination budget of a rerun. Zero requested means inherit.
 rerun_limit :: proc "contextless" (requested, parent, base_used: u32) -> (limit: u32, ok: bool) {
-	if requested == 0 { return parent, true }
+	if requested == 0 { return parent, base_used < parent }
 	if base_used >= requested || requested > parent { return 0, false }
 	return requested, true
 }

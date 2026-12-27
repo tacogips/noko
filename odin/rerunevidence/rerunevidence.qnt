@@ -23,13 +23,18 @@ module rerunevidence {
   type P = { cnt: int, last: str, old: str, rev: int }
   type Inp = { op: str, who: int, arg: int }
 
+  type Prefix = {
+    phase: int, preserve: bool, parentClock: int, limit: int,
+    first: int, second: int, received: int, published: int, starts: int
+  }
+
   type St = {
     clock: int, pt: P, pa: P, pb: P,
     grant: str,
     child: int, sel: str, admit: bool, reason: str, blk: int,
     org0: int, org1: int, dl0: int, dl1: int, key0: int, key1: int,
     total: int, outcome: str, outstanding: int, crashed: bool,
-    reserved: int, executed: int, accepted: int, imports: int
+    reserved: int, executed: int, accepted: int, imports: int, prefix: Prefix
   }
 
   var inp: Inp
@@ -45,7 +50,9 @@ module rerunevidence {
     child: 0, sel: "none", admit: false, reason: "none", blk: -1,
     org0: -1, org1: -1, dl0: -1, dl1: -1, key0: -1, key1: -1,
     total: 0, outcome: "none", outstanding: 0, crashed: false,
-    reserved: 0, executed: 0, accepted: 0, imports: 0
+    reserved: 0, executed: 0, accepted: 0, imports: 0,
+    prefix: { phase: 0, preserve: false, parentClock: 0, limit: 0,
+      first: -1, second: -1, received: -1, published: 0, starts: 0 }
   }
 
   action commit(i: Inp, s: St, a: bool): bool = all {
@@ -207,6 +214,49 @@ module rerunevidence {
     else
       commit({ op: "reopen", who: 0, arg: 0 }, st, false)
 
+  // 0 idle, 1 verified, 2 staged, 3 selected, 4 acknowledged,
+  // 5 local reserve, 6 dispatch, 7 consumed, 8 lost ack, 9 inert.
+  action prefixPrepare(preserve: int, limit: int): bool = {
+    val input = { op: "prefixPrepare", who: preserve, arg: limit }
+    if (st.prefix.phase == 0 and st.pa.last == "success" and st.pb.last == "success" and limit > 0)
+      commit(input, { ...st, prefix: { ...st.prefix, phase: 1, preserve: preserve == 1,
+        parentClock: st.clock, limit: limit } }, true)
+    else commit(input, st, false)
+  }
+
+  action prefixStage: bool =
+    prefixAdvance("prefixStage", 1, 2)
+
+  action prefixSelect(fault: int): bool = {
+    val input = { op: "prefixSelect", who: 0, arg: fault }
+    if (st.prefix.phase == 2 and st.prefix.parentClock == st.clock and fault == 0)
+      commit(input, { ...st, prefix: { ...st.prefix, phase: 3, published: 1,
+        first: if (st.prefix.preserve) st.pa.rev else -1,
+        second: if (st.prefix.preserve) st.pb.rev else -1,
+        received: st.pb.rev } }, true)
+    else commit(input, st, false)
+  }
+
+  action prefixAdvance(op: str, previous: int, destination: int): bool =
+    if (st.prefix.phase == previous)
+      commit({ op: op, who: 0, arg: 0 }, { ...st, prefix: { ...st.prefix, phase: destination } }, true)
+    else commit({ op: op, who: 0, arg: 0 }, st, false)
+
+  action prefixConsume: bool =
+    if (st.prefix.phase == 6 and st.prefix.starts == 0 and st.prefix.limit > 0)
+      commit({ op: "prefixConsume", who: 0, arg: 0 },
+        { ...st, prefix: { ...st.prefix, phase: 7, starts: 1 } }, true)
+    else commit({ op: "prefixConsume", who: 0, arg: 0 }, st, false)
+
+  action prefixCut: bool =
+    if (st.prefix.phase == 2) prefixAdvance("prefixCut", 2, 9)
+    else prefixAdvance("prefixCut", 3, 8)
+
+  action prefixReopen: bool =
+    if (st.prefix.phase == 8 or st.prefix.phase == 3)
+      prefixAdvance("prefixReopen", st.prefix.phase, 4)
+    else commit({ op: "prefixReopen", who: 0, arg: 0 }, st, st.prefix.published == 1)
+
   action step: bool = any {
     all {
       nondet w = oneOf(Set(0, 1, 2))
@@ -236,12 +286,37 @@ module rerunevidence {
     cancel,
     crash,
     reopen,
+    all {
+      nondet mode = oneOf(Set(0, 1))
+      nondet limit = oneOf(Set(0, 1, 3))
+      prefixPrepare(mode, limit)
+    },
+    prefixStage,
+    all {
+      nondet fault = oneOf(Set(0, 1, 2, 3))
+      prefixSelect(fault)
+    },
+    prefixAdvance("prefixAck", 3, 4),
+    prefixAdvance("prefixReserve", 4, 5),
+    prefixAdvance("prefixDispatch", 5, 6),
+    prefixConsume,
+    prefixCut,
+    prefixReopen,
   }
 
   // ---------------------------------------------------------------------
   // Invariant, from the design text over the recorded state
   // ---------------------------------------------------------------------
   val safe = all {
+    st.prefix.published <= 1,
+    st.prefix.starts <= st.prefix.published,
+    st.prefix.published == 0 implies (st.prefix.first == -1 and st.prefix.second == -1 and
+      st.prefix.received == -1 and st.prefix.starts == 0),
+    not(st.prefix.preserve) implies (st.prefix.first == -1 and st.prefix.second == -1),
+    (st.prefix.published == 1 and st.prefix.preserve) implies
+      (st.prefix.first > 0 and st.prefix.first != st.prefix.second and st.prefix.received == st.prefix.second),
+    (st.prefix.starts == 1) implies (st.prefix.phase == 7 and st.prefix.limit > 0),
+    (inp.op == "prefixSelect" and acc) implies (st.prefix.starts == 0 and st.prefix.phase == 3 and inp.arg == 0),
     // an absent child has no records, origins, deliveries or counts
     (st.child == 0) implies
       (not(st.admit) and st.org0 == -1 and st.org1 == -1 and st.dl0 == -1 and st.dl1 == -1
@@ -437,4 +512,31 @@ module rerunevidence {
     .then(reopen)
     .expect(acc and st.outcome == "pass" and st.accepted == 1 and st.executed == 1 and st.imports == 2
             and st.key0 == 11 and st.key1 == 12 and safe)
+
+  action prefixParent: bool = init
+    .then(prepare(1)).then(settle(1, 1))
+    .then(prepare(2)).then(settle(2, 1))
+
+  run prefix_stale_and_cut_run = prefixParent
+    .then(prefixPrepare(1, 1)).then(prefixStage)
+    .then(prefixSelect(1)).expect(all { not(acc), safe })
+    .then(prefixSelect(2)).expect(all { not(acc), safe })
+    .then(prefixSelect(3)).expect(all { not(acc), safe })
+    .then(prepare(0))
+    .then(prefixSelect(0)).expect(all { not(acc), safe })
+    .then(prefixCut)
+    .then(prefixReopen).expect(all { not(acc), safe })
+
+  run prefix_preserved_reopened_run = prefixParent
+    .then(prefixPrepare(1, 1)).then(prefixStage).then(prefixSelect(0))
+    .expect(st.prefix.first == 2 and st.prefix.second == 4 and st.prefix.starts == 0 and safe)
+    .then(prefixCut).then(prefixReopen)
+    .then(prefixAdvance("prefixReserve", 4, 5)).then(prefixAdvance("prefixDispatch", 5, 6))
+    .then(prefixConsume).then(prefixReopen).then(prefixConsume)
+    .expect(not(acc) and st.prefix.starts == 1 and safe)
+
+  run prefix_fresh_limited_run = prefixParent
+    .then(prefixPrepare(0, 0)).expect(all { not(acc), safe })
+    .then(prefixPrepare(0, 1)).then(prefixStage).then(prefixSelect(0))
+    .expect(st.prefix.published == 1 and st.prefix.received == 4 and safe)
 }

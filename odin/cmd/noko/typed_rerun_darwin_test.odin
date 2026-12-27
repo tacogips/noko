@@ -154,4 +154,6 @@ typed_rerun_reserves_within_the_response_budget_before_derive :: proc(t: ^testin
 	testing.expect_value(t, fake.calls, 0)
 	typed_rerun_sweep(t, TYPED_RERUN_OK, 1)
 	typed_rerun_sweep(t, `mutation { rerunSession(input: {workflowId: \"wf-1\", sessionId: \"7\", stepId: \"end\", managerSessionId: \"m\"}, options: {maxSteps: 4}) { sessionId } }`, 0)
+	typed_rerun_sweep(t, `mutation { rerunSession(input: {workflowId: \"wf-1\", sessionId: \"7\", stepId: \"end\"}, options: {preserveHistory: true, maxSteps: 4}) { sessionId } }`, 0)
+
 }

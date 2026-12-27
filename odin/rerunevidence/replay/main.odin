@@ -31,7 +31,7 @@ ST_FIELDS := [?]string {
 	"child", "sel", "admit", "reason", "blk",
 	"org0", "org1", "dl0", "dl1", "key0", "key1",
 	"total", "outcome", "outstanding", "crashed",
-	"reserved", "executed", "accepted", "imports",
+	"reserved", "executed", "accepted", "imports", "prefix",
 }
 
 OUTCOME_WORDS := [?]string{"none", "success", "failure", "open", "uncertain", "revoked"}
@@ -54,6 +54,8 @@ INSTANCES := [3]re.Instance{{1, 0, 0}, {2, 1, 0}, {2, 1, 1}}
 
 Op :: enum u8 {
 	Init, Prepare, Replace, Settle, Revoke, Create, Revoke_Grant, Issue, Accept, Cancel, Crash, Reopen,
+	Prefix_Prepare, Prefix_Stage, Prefix_Select, Prefix_Ack, Prefix_Reserve, Prefix_Dispatch,
+	Prefix_Consume, Prefix_Cut, Prefix_Reopen,
 }
 
 Action :: struct {
@@ -66,6 +68,17 @@ P_Obs :: struct {
 	last, old: string,
 	rev:       int,
 }
+
+PREFIX_NAMES := [?]string{"prefixPrepare", "prefixStage", "prefixSelect", "prefixAck",
+	"prefixReserve", "prefixDispatch", "prefixConsume", "prefixCut", "prefixReopen"}
+
+Prefix_Obs :: struct {
+	phase: int,
+	preserve: bool,
+	parent_clock, limit, first, second, received, published, starts: int,
+}
+
+PREFIX_FIELDS := [?]string{"phase", "preserve", "parentClock", "limit", "first", "second", "received", "published", "starts"}
 
 // The model state, field for field.
 Obs :: struct {
@@ -83,6 +96,7 @@ Obs :: struct {
 	outstanding:                           int,
 	crashed:                               bool,
 	reserved, executed, accepted, imports: int,
+	prefix: Prefix_Obs,
 }
 
 State :: struct {
@@ -132,6 +146,9 @@ decode_op :: proc(name: string) -> (Op, bool) {
 	case "crash": return .Crash, true
 	case "reopen": return .Reopen, true
 	}
+	for label, i in PREFIX_NAMES {
+		if label == name {return Op(int(Op.Prefix_Prepare) + i), true}
+	}
 	return .Init, false
 }
 
@@ -155,7 +172,12 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (Action, q.Decode_Erro
 		if arg < 1 {return {}, fault("settle needs an outcome")}
 	case .Create:
 		if who < 1 {return {}, fault("create needs a selection")}
-	case .Init, .Revoke_Grant, .Issue, .Accept, .Cancel, .Crash, .Reopen:
+	case .Prefix_Prepare:
+		if who > 1 {return {}, fault("invalid history intent")}
+	case .Prefix_Select:
+		if who != 0 {return {}, fault("invalid selection input")}
+	case .Init, .Revoke_Grant, .Issue, .Accept, .Cancel, .Crash, .Reopen,
+	     .Prefix_Stage, .Prefix_Ack, .Prefix_Reserve, .Prefix_Dispatch, .Prefix_Consume, .Prefix_Cut, .Prefix_Reopen:
 		if who != 0 || arg != 0 {return {}, fault("action carries an input it does not take")}
 	}
 	return Action{op = op, who = who, arg = arg}, nil
@@ -201,6 +223,17 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (r: Expected, err: q
 	o.executed = ranged(q.field_value(st, "executed"), 0, TICKETS_WORKER, "executed outside the model alphabet") or_return
 	o.accepted = ranged(q.field_value(st, "accepted"), 0, TICKETS_WORKER, "accepted outside the model alphabet") or_return
 	o.imports = ranged(q.field_value(st, "imports"), 0, 2, "imports outside the model alphabet") or_return
+	p := q.expect_record(q.field_value(st, "prefix")) or_return
+	q.require_exact_fields(p, PREFIX_FIELDS[:]) or_return
+	o.prefix.phase = ranged(q.field_value(p, "phase"), 0, 9, "prefix phase") or_return
+	o.prefix.preserve = q.expect_bool(q.field_value(p, "preserve")) or_return
+	o.prefix.parent_clock = ranged(q.field_value(p, "parentClock"), 0, CLOCK_MAX, "prefix clock") or_return
+	o.prefix.limit = ranged(q.field_value(p, "limit"), 0, 3, "prefix limit") or_return
+	o.prefix.first = ranged(q.field_value(p, "first"), -1, CLOCK_MAX, "first origin") or_return
+	o.prefix.second = ranged(q.field_value(p, "second"), -1, CLOCK_MAX, "second origin") or_return
+	o.prefix.received = ranged(q.field_value(p, "received"), -1, CLOCK_MAX, "received input") or_return
+	o.prefix.published = ranged(q.field_value(p, "published"), 0, 1, "prefix publications") or_return
+	o.prefix.starts = ranged(q.field_value(p, "starts"), 0, 1, "prefix starts") or_return
 	return
 }
 
@@ -209,6 +242,7 @@ initial :: proc() -> Obs {
 	return Obs{
 		pt = none, pa = none, pb = none, grant = "valid", sel = "none", reason = "none", blk = -1,
 		org0 = -1, org1 = -1, dl0 = -1, dl1 = -1, key0 = -1, key1 = -1, outcome = "none",
+		prefix = {first = -1, second = -1, received = -1},
 	}
 }
 
@@ -465,6 +499,54 @@ summarize :: proc(s: ^State) {
 	}
 }
 
+advance_prefix :: proc(p: ^Prefix_Obs, prior, next_phase: int) -> bool {
+	if p.phase != prior {return false}
+	p.phase = next_phase
+	return true
+}
+
+apply_prefix :: proc(s: ^State, a: Action) -> bool {
+	p := &s.obs.prefix
+	origins: [2]re.Origin
+	#partial switch a.op {
+	case .Prefix_Prepare:
+		if p.phase != 0 || !re.prefix_budget(0, 1, 1, u32(a.arg), 3, 1) {return false}
+		_, verified := re.decide(s.hist[:s.hn], INSTANCES[1:3], origins[:])
+		if !verified.ok {return false}
+		p.phase, p.preserve, p.parent_clock, p.limit = 1, a.who == 1, s.obs.clock, a.arg
+		return true
+	case .Prefix_Stage: return advance_prefix(p, 1, 2)
+	case .Prefix_Select:
+		if p.phase != 2 || !re.prefix_fence(p.parent_clock == s.obs.clock && a.arg != 1,
+		   a.arg != 3, a.arg != 2, p.published == 0) {return false}
+		_, verified := re.decide(s.hist[:s.hn], INSTANCES[1:3], origins[:])
+		if !verified.ok {return false}
+		deliveries: [1]re.Delivery
+		last := origins[1]
+		last.slot = 0
+		slot := [1]re.Origin{last}
+		if _, ok := re.deliveries(1, SOURCE_ID, slot[:], deliveries[:]); !ok {return false}
+		p.received = int(deliveries[0].origin.attempt.revision)
+		if p.preserve {p.first, p.second = int(origins[0].attempt.revision), int(last.attempt.revision)}
+		p.phase, p.published = 3, 1
+		return true
+	case .Prefix_Ack: return advance_prefix(p, 3, 4)
+	case .Prefix_Reserve: return advance_prefix(p, 4, 5)
+	case .Prefix_Dispatch: return advance_prefix(p, 5, 6)
+	case .Prefix_Consume:
+		if p.phase != 6 || p.starts != 0 || !re.prefix_budget(0, 1, 1, u32(p.limit), 3, 1) {return false}
+		p.phase, p.starts = 7, 1
+		return true
+	case .Prefix_Cut:
+		if p.phase == 2 {return advance_prefix(p, 2, 9)}
+		return advance_prefix(p, 3, 8)
+	case .Prefix_Reopen:
+		if p.phase == 8 || p.phase == 3 {p.phase = 4}
+		return p.published == 1
+	}
+	return false
+}
+
 apply_step :: proc(s: ^State, action: Action) -> bool {
 	// Bounded by the model, so a full buffer is an implementation fault.
 	if s.hn + 1 > len(s.hist) || s.rn + 4 > len(s.records) {return false}
@@ -483,6 +565,9 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 	case .Cancel: s.accepted = do_cancel(s)
 	case .Crash: s.accepted = do_crash(s)
 	case .Reopen: s.accepted = do_reopen(s)
+	case .Prefix_Prepare, .Prefix_Stage, .Prefix_Select, .Prefix_Ack, .Prefix_Reserve,
+	     .Prefix_Dispatch, .Prefix_Consume, .Prefix_Cut, .Prefix_Reopen:
+		s.accepted = apply_prefix(s, action)
 	}
 	summarize(s)
 	return true
@@ -531,6 +616,15 @@ compare :: proc(s: ^State, expected: Expected, diffs: ^[dynamic]q.Field_Diff) ->
 	ok = q.check_field(diffs, "executed", e.executed, a.executed) && ok
 	ok = q.check_field(diffs, "accepted_count", e.accepted, a.accepted) && ok
 	ok = q.check_field(diffs, "imports", e.imports, a.imports) && ok
+	ok = q.check_field(diffs, "prefix.phase", e.prefix.phase, a.prefix.phase) && ok
+	ok = q.check_field(diffs, "prefix.preserve", e.prefix.preserve, a.prefix.preserve) && ok
+	ok = q.check_field(diffs, "prefix.parentClock", e.prefix.parent_clock, a.prefix.parent_clock) && ok
+	ok = q.check_field(diffs, "prefix.limit", e.prefix.limit, a.prefix.limit) && ok
+	ok = q.check_field(diffs, "prefix.first", e.prefix.first, a.prefix.first) && ok
+	ok = q.check_field(diffs, "prefix.second", e.prefix.second, a.prefix.second) && ok
+	ok = q.check_field(diffs, "prefix.received", e.prefix.received, a.prefix.received) && ok
+	ok = q.check_field(diffs, "prefix.published", e.prefix.published, a.prefix.published) && ok
+	ok = q.check_field(diffs, "prefix.starts", e.prefix.starts, a.prefix.starts) && ok
 	return ok
 }
 
@@ -548,6 +642,9 @@ action_name :: proc(action: Action) -> string {
 	case .Cancel: return "cancel"
 	case .Crash: return "crash"
 	case .Reopen: return "reopen"
+	case .Prefix_Prepare, .Prefix_Stage, .Prefix_Select, .Prefix_Ack, .Prefix_Reserve,
+	     .Prefix_Dispatch, .Prefix_Consume, .Prefix_Cut, .Prefix_Reopen:
+		return PREFIX_NAMES[int(action.op) - int(Op.Prefix_Prepare)]
 	}
 	return "?"
 }
