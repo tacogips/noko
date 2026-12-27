@@ -157,12 +157,42 @@ def test_build(run, label, source, binary, mode_flags):
 
 def test_run(run, label, binary, names, count, expect=(0,)):
     """Runs a built test binary and selects `names` at run time; none selects all.
-    Gives (text, whether exactly `count` tests finished)."""
+    Returns text only when it supports the expected verdict. The command log
+    retains the original line endings."""
+    from transcripts import FAILURE_LINE, MEMORY, MENTION, NEGATIVE, POSITIVE
+    from web_editor.judgments import failed_row, one_summary
+
+    def refused(reason):
+        return f"{label!r}: invalid test evidence ({reason})", False
+
+    if expect not in ((0,), (1,)):
+        return refused("unsupported exit expectation")
+    failed = expect == (1,)
+    names = tuple(names or ())
+    if count <= 0 or (names and (len(names) != count or len(set(names)) != count)):
+        return refused("wrong selection size")
+    if failed and (count != 1 or not names or "." not in names[0]):
+        return refused("expected one qualified failure selection")
     command = [binary]
     if names:
         command.append("-tests:" + ",".join(names))
     text = run(label, command, expect=expect)
-    return text, re.search(rf"Finished {count} tests? in ", ANSI.sub("", text)) is not None
+    # The callers use one_summary and failed_row again on the returned text.
+    text = text.replace("\r\n", "\n")
+    plain = ANSI.sub("", text)
+    if len(MENTION.findall(plain)) != 1 or not one_summary(plain, count, failed):
+        return refused("expected one complete runner report")
+    surrounding = "\n".join(line for line in plain.split("\n") if not MENTION.search(line))
+    if MEMORY.search(plain) or memory_fault(plain):
+        return refused("memory fault")
+    if NEGATIVE.search(surrounding) or (failed and POSITIVE.search(surrounding)):
+        return refused("contradictory verdict")
+    if failed:
+        if not failed_row(plain, names[0]):
+            return refused("wrong failed test row")
+    elif FAILURE_LINE.search(surrounding):
+        return refused("failed test row on success")
+    return text, True
 
 
 class ScriptedTests:

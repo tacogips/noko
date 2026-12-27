@@ -11,8 +11,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from test_completion import problem  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_reconcile/TaskReconcile.qnt"
@@ -45,24 +47,47 @@ def need(cond, message):
         raise SystemExit(f"task reconcile check failed: {message}")
 
 
+def run_units(run, work):
+    for mode in check_modes.select(("none", "speed")):
+        for package, names in UNIT.items():
+            label = f"unit-{package.replace('/', '-')}-{mode}"
+            binary = work / label
+            run(f"{label}-build", ["odin", "build", package, "-build-mode:test", "-vet",
+                                   f"-vet-packages:{VET[package]}", f"-o:{mode}",
+                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                   "-define:ODIN_TEST_THREADS=1", f"-out:{binary}"])
+            run(label, [str(binary), "-tests:" + ",".join(names)], unit_count=len(names))
+
+
+def run_logged(logs, env, name, argv, expect_fail=False, *, unit_count=None):
+    log = logs / f"{name}.log"
+    with log.open("wb") as output:
+        status = subprocess.run([str(a) for a in argv], cwd=ROOT, env=env, stdout=output,
+                                stderr=subprocess.STDOUT, timeout=1800).returncode
+    text = log.read_bytes().decode("utf-8", "replace")
+    with log.open("a", encoding="utf-8") as output:
+        output.write(f"\nexit status: {status}\n")
+    ok = status != 0 if expect_fail else status == 0
+    need(ok, f"{name} exited {status}, log {log}\n{text[-3000:]}")
+    if unit_count is not None:
+        found = problem(text, unit_count, status)
+        need(found is None, f"{name}: {found}, log {log}")
+    return text
+
+
 def main():
     os.chdir(ROOT)
     need(bool(os.environ.get("RAVEN_RUN_DIR")), "run through .raven/raven builds run")
     work = Path(os.environ["RAVEN_RUN_DIR"]).resolve() / "task-reconcile"
     work.mkdir(mode=0o700)
-    print(f"Logs: {work}", flush=True)
+    logs = Path(tempfile.mkdtemp(prefix="task-reconcile.", dir=ROOT / ".raven"))
+    print(f"Logs: {logs}", flush=True)
     scratch = work / "tmp"
     scratch.mkdir(mode=0o700)
     env = dict(os.environ, TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
 
-    def run(name, argv, expect_fail=False):
-        done = subprocess.run([str(a) for a in argv], cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors="backslashreplace", timeout=1800)
-        log = work / f"{name}.log"
-        log.write_text(done.stdout + f"\nexit status: {done.returncode}\n", encoding="utf-8")
-        ok = done.returncode != 0 if expect_fail else done.returncode == 0
-        need(ok, f"{name} exited {done.returncode}, log {log}\n{done.stdout[-3000:]}")
-        return done.stdout
+    def run(name, argv, expect_fail=False, *, unit_count=None):
+        return run_logged(logs, env, name, argv, expect_fail, unit_count=unit_count)
 
     deps = [sys.executable, "-B", ".agents/skills/odin-package-design/scripts/deps.py"]
     run("deps-pure", [*deps, "odin/taskreconcile", "--forbid", "odin/cmd", "--forbid", "odin/runstore",
@@ -83,14 +108,7 @@ def main():
     weak.write_text(text.replace(guard, "decide (s.expires ≤ now)"))
     run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
-    for mode in check_modes.select(("none", "speed")):
-        for package, names in UNIT.items():
-            label = f"unit-{package.replace('/', '-')}-{mode}"
-            out = run(label, ["odin", "test", package, "-vet", f"-vet-packages:{VET[package]}", f"-o:{mode}",
-"-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                              "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={','.join(names)}",
-                              f"-out:{work / label}"])
-            need(re.search(rf"Finished {len(names)} tests?\b", out), f"{label} did not run {len(names)} tests")
+    run_units(run, work)
 
     run("quint-check", [".raven/raven", "quint", "check", MODEL])
 

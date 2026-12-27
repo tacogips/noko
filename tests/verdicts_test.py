@@ -5,9 +5,11 @@ usage: verdicts_test.py
 Every child is a private synthetic Python process. No noko binary, network or
 user data is used.
 """
+from functools import partial
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
@@ -27,8 +29,12 @@ import owned  # noqa: E402
 import race_verdict  # noqa: E402
 import seam_guard  # noqa: E402
 import services_agent  # noqa: E402
+from test_completion import problem  # noqa: E402
+import transcripts  # noqa: E402
 import verdicts  # noqa: E402
 from verdicts import Rejected  # noqa: E402
+from web_editor.judgments import Verdicts as ScriptedVerdicts, one_summary  # noqa: E402
+import workflow_process as workflow  # noqa: E402
 
 TRACE = "/scratch/traces/skip_run.itf.json"
 MISMATCH = (TRACE + " step 3 action pass kind STATE_MISMATCH\n  detail: state differs\n"
@@ -233,6 +239,263 @@ class Verdicts(unittest.TestCase):
             for only in (["--only", "no-such-case"], ["--only", "fault-injection"]):
                 done = python(process, "--debug", "/usr/bin/true", *only, cwd=scratch)
                 self.assertEqual(done.returncode, 2, (only, done.stdout, done.stderr))
+
+
+def passing(count):
+    if count == 1:
+        return "Finished 1 test in 650µs. The test was successful.\n"
+    return f"Finished {count} tests in 1s3ms. All tests were successful.\n"
+
+
+def unit_evidence(count):
+    """The complete output, producer status and expected diagnostic."""
+    clean = passing(count)
+    return (
+        (clean, 0, None),
+        (clean.replace("successful.", "\x1b[32msuccessful.\x1b[0m").replace("\n", "\r\n"), 0, None),
+        (clean.rstrip("\n"), 0, None),
+        ("note: " + clean, 0, "not a successful runner report"),
+        ('"' + clean.rstrip() + '"\n', 0, "not a successful runner report"),
+        (clean.split(" in ", 1)[0], 0, "not a successful runner report"),
+        (clean + "1 test failed.\n", 0, "contradicts itself"),
+        (clean + "1 test was left undone.\n", 0, "contradicts itself"),
+        (clean + " - pkg.one \twrong\n", 0, "contradicts itself"),
+        (clean + passing(count + 1), 0, "found 2"),
+        (clean + clean, 0, "found 2"),
+        (clean + "Finished 2 tests in 1ms. All tests failed.\n", 0, "found 2"),
+        (clean + "Finished ０１ tests", 0, "found 2"),
+        ("\v" + clean, 0, "not a successful runner report"),
+        (clean + "+++ bad free @ 0x0\n", 0, "memory fault"),
+        (clean + "+++ leak 8B\n", 0, "memory fault"),
+        (clean + "Memory failure in `pkg.one`.\n", 0, "memory fault"),
+        (clean, 1, "exit status 1"),
+        (clean, -9, "exit status -9"),
+        (clean, 124, "exit status 124"),
+        (clean, None, "exit status None"),
+        ("", 0, "found 0"),
+    )
+
+
+class UnitEvidence(unittest.TestCase):
+    def setUp(self):
+        # The scripted argv inventory exercises the checked mode even during a release run.
+        env = self.enterContext(mock.patch.dict(os.environ))
+        env.pop("ODIN_CHECK_RELEASE", None)
+
+    def test_common_clean_verdicts(self):
+        for count in (1, 7):
+            for text, status, reason in unit_evidence(count):
+                with self.subTest(count=count, status=status, output=text):
+                    found = problem(text, count, status)
+                    if reason is None:
+                        self.assertIsNone(found)
+                    else:
+                        self.assertIn(reason, found)
+                    self.assertEqual(transcripts.unit_verdict(status, text, count), reason is None)
+        transcripts.unit_controls(lambda ok, message: self.assertTrue(ok, message))
+
+    def test_documents_and_terminal_require_a_whole_run_for_each_suite(self):
+        documents = runpy.run_path(str(HERE / "documents_host/check.py"))
+        terminal = runpy.run_path(str(HERE / "terminal_control/check.py"))
+        for gate, inventory in (
+                ("documents", {"workflow-convert-none": 12, "workflow-copy-none": 1}),
+                ("terminal", {"consumer-debug": 8, "adapter-debug": 17})):
+            for changed, count in inventory.items():
+                for text, status, reason in unit_evidence(count):
+                    with self.subTest(gate=gate, selection=changed, status=status, output=text), \
+                            tempfile.TemporaryDirectory(dir=HERE.parent / ".raven") as scratch:
+                        work = Path(scratch)
+
+                        def child(argv, stdout, **kwargs):
+                            label = Path(stdout.name).stem
+                            if label == changed:
+                                stdout.write(text.encode() if gate == "documents" else text)
+                                if status == 124:
+                                    raise subprocess.TimeoutExpired(argv, 1)
+                                return subprocess.CompletedProcess(argv, status)
+                            clean = passing(inventory[label])
+                            stdout.write(clean.encode() if gate == "documents" else clean)
+                            return subprocess.CompletedProcess(argv, 0)
+
+                        def run():
+                            if gate == "documents":
+                                documents["run_units"](work / "documents-none", "none", work, {})
+                            else:
+                                terminal["run_units"](partial(terminal["run_logged"], work), work)
+
+                        with mock.patch.object(subprocess, "run", side_effect=child):
+                            if status == 124:
+                                with self.assertRaises(subprocess.TimeoutExpired):
+                                    run()
+                            elif reason is None:
+                                run()
+                            else:
+                                with self.assertRaises(SystemExit) as failure:
+                                    run()
+                                if status == 0:
+                                    for part in (changed, reason, str(work)):
+                                        self.assertIn(part, str(failure.exception))
+                        self.assertEqual((work / f"{changed}.log").read_bytes(), text.encode())
+
+    def test_reconciliation_launches_the_exact_units(self):
+        reconcile = runpy.run_path(str(HERE / "task_reconcile/check.py"))
+        units = {
+            "odin/taskreconcile": (
+                "taskreconcile.fence_exceeds_both_and_version_advances_once",
+                "taskreconcile.every_missing_guard_refuses",
+                "taskreconcile.instants_compare_offsets_and_format",
+                "taskreconcile.output_and_config_text"),
+            "odin/taskreconcile/local": (
+                "reconcilestore.renewal_between_scan_and_apply_refuses_without_writing",
+                "reconcilestore.the_resolved_database_is_exact_owned_memory"),
+            "odin/cmd/noko": ("main.task_reconcile_arguments_are_a_set",),
+        }
+        vet = ("taskreconcile", "reconcilestore,taskreconcile", "main")
+        with tempfile.TemporaryDirectory() as scratch:
+            work = Path(scratch)
+            expected = []
+            for (source, names), scope in zip(units.items(), vet, strict=True):
+                label = "unit-" + source.replace("/", "-") + "-none"
+                binary = work / label
+                expected.extend([
+                    ["odin", "build", source, "-build-mode:test", "-vet", f"-vet-packages:{scope}", "-o:none",
+                     "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{binary}"],
+                    [str(binary), "-tests:" + ",".join(names)],
+                ])
+
+            def check_launches(calls):
+                try:
+                    observed = workflow.test_launches(calls)
+                except ValueError as error:
+                    self.fail(f"selection launches: {error}")
+                self.assertEqual(observed, {(source, "-o:none"): [names] for source, names in units.items()},
+                                 "selection inventory")
+                self.assertEqual(calls, expected, "selection arguments")
+
+            selections = {argv[0]: len(units[build[2]]) for build, argv in
+                          zip(expected[::2], expected[1::2], strict=True)}
+            calls = []
+            changed = None
+            said, code = "", 0
+
+            def child(argv, stdout, **kwargs):
+                calls.append(argv)
+                output, status = (said, code) if argv[0] == changed else (passing(selections[argv[0]]), 0)
+                stdout.write(output.encode())
+                return subprocess.CompletedProcess(argv, status)
+
+            def run_child(argv, **options):
+                if argv[0] == "odin":
+                    calls.append(argv)
+                    return subprocess.CompletedProcess(argv, code if changed == "odin" else 0)
+                return child(argv, **options)
+
+            runner = partial(reconcile["run_logged"], work, {})
+            with mock.patch.object(subprocess, "run", side_effect=run_child):
+                reconcile["run_units"](runner, work)
+                check_launches(calls)
+                for index, replacement in (
+                        (0, ["wrong-odin", *expected[0][1:]]),
+                        (0, expected[0] + ["-vet"]),
+                        (0, [*expected[0][:5], "-vet-packages:main", *expected[0][6:]]),
+                        (1, expected[1][:1]),
+                        (1, expected[1] + [expected[1][1]]),
+                        (1, expected[1] + ["-extra"]),
+                        (1, [expected[1][0], expected[3][1]]),
+                        (1, [expected[3][0], expected[1][1]])):
+                    altered = calls.copy()
+                    altered[index] = replacement
+                    with self.subTest(argv=replacement), self.assertRaisesRegex(AssertionError, "selection"):
+                        check_launches(altered)
+                # The producer still emits a passing count when the selector is omitted.
+                missing = [expected[1][0]]
+                calls.clear()
+                runner(Path(missing[0]).name, missing, unit_count=4)
+                with self.assertRaisesRegex(AssertionError, "selection"):
+                    check_launches([expected[0], *calls, *expected[2:]])
+
+                for changed, count in selections.items():
+                    for said, code, reason in unit_evidence(count):
+                        if reason is None or code != 0:
+                            continue
+                        calls.clear()
+                        with self.subTest(argv=changed, output=said), self.assertRaises(SystemExit) as failure:
+                            reconcile["run_units"](runner, work)
+                        self.assertIn(reason, str(failure.exception))
+                        self.assertEqual(calls[-1], next(argv for argv in expected[1::2] if argv[0] == changed))
+                calls.clear()
+                changed, code = "odin", 1
+                with self.assertRaisesRegex(SystemExit, "build exited 1"):
+                    reconcile["run_units"](runner, work)
+                self.assertEqual(calls, expected[:1])
+
+    def test_workflow_selection_rejects_invalid_evidence_even_without_its_boolean(self):
+        draft = runpy.run_path(str(HERE / "workflow_draft/check.py"))
+        selected = ("pkg.only",)
+        failed = "Finished 1 test in 650µs. The test failed.\n - pkg.only \tguard\n"
+        cases = [(passing(1), 0, (0,), selected, True), (passing(1), 0, (0,), None, True),
+                 (failed, 1, (1,), selected, True),
+                 (passing(1).replace("\n", "\r\n"), 0, (0,), selected, True),
+                 (failed.replace("\n", "\r\n"), 1, (1,), selected, True)]
+        cases += [(text, 0, (0,), selected, False) for text, status, reason in unit_evidence(1)
+                  if status == 0 and reason is not None]
+        cases += [(text, 1, (1,), names, False) for text, names in (
+            (failed, ()), (failed, ("only",)), (failed.split("\n")[0], selected),
+            (failed.replace("pkg.only", "pkg.other"), selected),
+            (failed + " - pkg.only \tguard\n", selected),
+            (failed + "All tests were successful.\n", selected),
+            (failed + "+++ leak 8B\n", selected),
+        )]
+        for text, status, expect, names, valid in cases:
+            with self.subTest(text=text, expect=expect, names=names), tempfile.TemporaryDirectory() as scratch:
+                recorder = workflow.Recorder(lambda argv: (status, text.encode()))
+                gate = draft["Gate"](scratch, scratch, popen=recorder)
+                out, ok = workflow.test_run(gate.run, "direct", "fixture", names, 1, expect)
+                self.assertEqual(ok, valid)
+                self.assertEqual(one_summary(out, 1, failed=expect == (1,)), valid)
+                if valid:
+                    expected = text.replace("\r\n", "\n")
+                    self.assertEqual(out, expected)
+                    self.assertEqual(gate.selected("draft", "fixture", names, 1, expect), expected)
+                    if "\r\n" in text:
+                        self.assertIn(text.encode(), (Path(scratch) / "02-draft.log").read_bytes())
+                else:
+                    self.assertIn("invalid test evidence", out)
+                    with self.assertRaises(draft["Failed"]):
+                        gate.selected("draft", "fixture", names, 1, expect)
+
+        for status in (1, -9, None):
+            with tempfile.TemporaryDirectory() as scratch:
+                popen = (workflow.ScriptedChild(passing(1).encode(), [None, 0], b"") if status is None else
+                         workflow.Recorder(lambda argv: (status, passing(1).encode())))
+                gate = draft["Gate"](scratch, scratch, popen=popen)
+                with self.assertRaises(draft["Failed"]):
+                    gate.selected("status", "fixture", selected, 1)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            recorder = workflow.Recorder(lambda argv: (0, failed.encode()))
+            gate = draft["Gate"](scratch, scratch, popen=recorder)
+            with self.assertRaisesRegex(draft["Failed"], "exit 0"):
+                gate.selected("wrong-failure-status", "fixture", selected, 1, (1,))
+            out, ok = workflow.test_run(gate.run, "unsupported", "fixture", selected, 1, (0, 1))
+            self.assertFalse(ok)
+            self.assertIn("unsupported exit expectation", out)
+            self.assertEqual(recorder.commands, [["fixture", "-tests:pkg.only"]])
+
+        for expect in ((0,), (1,)):
+            with tempfile.TemporaryDirectory() as scratch:
+                failing = {"fixture": "guard\n"} if expect == (1,) else {}
+                scripted = ScriptedVerdicts(workflow.ScriptedTests(
+                    lambda ok, label: self.assertTrue(ok, label), {}, failing=failing))
+
+                def answer(argv):
+                    return expect[0], scripted("fixture", argv, expect).encode()
+
+                recorder = workflow.Recorder(answer)
+                gate = draft["Gate"](scratch, scratch, popen=recorder)
+                text = gate.selected("scripted", "fixture", selected, 1, expect)
+                self.assertTrue(one_summary(text, 1, failed=expect == (1,)))
+                self.assertEqual(recorder.commands, [["fixture", "-tests:pkg.only"]])
 
 
 class Race(unittest.TestCase):

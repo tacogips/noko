@@ -13,27 +13,37 @@ import re
 import sys
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-MENTION = re.compile(r"Finished \d+ tests?\b")
-VERDICT = re.compile(r"Finished (?:(1) test in \S+\. The test was|(?!1 )(\d+) tests in \S+\. All tests were) successful\.")
+MENTION = re.compile(r"Finished \d+ test")
+DURATION = r"(?:[0-9]+(?:\.[0-9]+)?(?:ns|µs|ms|s|m|h))+"
+VERDICT = re.compile(rf"Finished ([0-9]+) (tests?) in {DURATION}\. (.+)")
 NEGATIVE = re.compile(r"\b\d+ tests? failed\.|\bAll tests failed\.|\bThe test failed\.|"
                       r"\btests? (?:was|were) left undone")
+FAILED_ROW = re.compile(r"^ - (?:\w+\.)+\w+(?:[ \t]|$)", re.M)
+MEMORY = re.compile(r"Memory failure|\+\+\+ (?:leak|bad free)")
 
 
 def problem(output, expected, status):
     """Why this run does not count, or None."""
     if status != 0:
         return f"exit status {status}"
-    lines = ANSI.sub("", output).splitlines()
-    reports = [line.rstrip() for line in lines if MENTION.search(line)]
-    if len(reports) != 1:
-        return f"expected one runner report, found {len(reports)}"
-    verdict = VERDICT.fullmatch(reports[0])
-    if not verdict:
-        return f"not a successful runner report: {reports[0]!r}"
-    finished = verdict.group(1) or verdict.group(2)
-    if int(finished) != expected:
+    if expected <= 0:
+        return f"expected a positive selection, got {expected}"
+    plain = ANSI.sub("", output).replace("\r\n", "\n")
+    mentions = len(MENTION.findall(plain))
+    if mentions != 1:
+        return f"expected one runner report, found {mentions}"
+    report = next(line for line in plain.split("\n") if MENTION.search(line))
+    verdict = VERDICT.fullmatch(report)
+    noun = "test" if expected == 1 else "tests"
+    success = "The test was successful." if expected == 1 else "All tests were successful."
+    if verdict is None or verdict.group(2, 3) != (noun, success):
+        return f"not a successful runner report: {report!r}"
+    finished = verdict.group(1)
+    if finished != str(expected):
         return f"finished {finished} tests, expected {expected}"
-    if any(NEGATIVE.search(line) for line in lines):
+    if MEMORY.search(plain):
+        return "the run reported a memory fault"
+    if NEGATIVE.search(plain) or FAILED_ROW.search(plain):
         return "the report contradicts itself"
     return None
 

@@ -114,3 +114,233 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
 ```
 
 Retain all dependency checks and real acceptance cases. Record any Notion or parallel failure with exact status and log for independent review. Keep it open for integrated rerun without editing those owners' files. The coordinator alone runs --all at integration. No design probe establishes acceptance.
+
+## Implementation evidence
+
+The implementation edits the shared Python readers, their callers and the
+existing controls. The proof and model sources, replay commands, mutation
+predictions and pinned inventories remain as reviewed. The candidate uses
+`e73f0f827d4c26c84e6d649dda9d8de490d3e78b` plus the working-tree changes below.
+The final verification gate owns the sealed-commit result.
+
+### REQ-system-11
+
+Baseline A4 accepted the prefixed report and the separate failure in the pure
+storage reader. Its closed quote, cut count and duplicate controls already
+failed. `tests/storage_soko/proofs/check.py:157 unit_problems` now passes the
+terminal-normalized bytes and actual exit status to the standalone reader.
+The gate keeps the independent ownership decision, 23 registrations,
+no-second-run control, Lean obligations and mutations, and Quint `safe`
+checks for `storage.admit`. The new controls cover an unmatched opening quote
+as well as the fully quoted report. The connector and storage CLI shell
+predicates from A5–42 remain open for the reserved wiring. Their per-selector
+CLI fixtures are in `tests/test_completion/check.py:114 ReservedShellSelections`.
+
+### REQ-system-15
+
+A84–95 accepted the cut count for the 12 conversion tests and the one copy
+test. `tests/documents_host/check.py:77 run_units` sends each selected binary's
+whole log, expected count and observed exit to its logged runner. The
+fragment is refused as an incomplete runner report. The build stays shared
+within a mode, and the pinned names, declaration union, destination safety
+and copy cleanup cases stay in `verify:documents-host`.
+
+### ENG-R082
+
+A43–49 shows the quoted verdict passing the original shell predicate for
+all seven receipt and prompt-turn selections. The new isolated CLI cases
+exercise those seven selections, including both independent size-three
+selections, and require a malformed-report diagnostic. The shell routes in
+`verify:prompt-receipt` and `verify:prompt-turns` remain open. The
+`prompt_receipt_encode` and `prompt_issue_begin` paths and their `safe` models
+remain under the original proofs, vectors, replays and controls.
+
+### LIB-P13
+
+A50–83 reproduced the permissive count and success forms for the shared
+reader. `tests/transcripts.py:21 unit_verdict` compares the ASCII count as text,
+checks the noun and exact outcome, and rejects another mention or a separate
+contradiction. On exit 1 it requires the exact set of named rows, with no
+duplicates, and a canonical total or partial failure verdict. The new
+controls include single and multiple failures, exact qualified runner rows,
+wrong exits, memory diagnostics and colored reports. The cache expiry and
+search publication proofs, models and replays retain their original
+expectations.
+
+### SVC-D181
+
+A108–128 shows the three compile-time selectors and the fragment, quote and
+contradiction accepted at exit zero. `tests/task_reconcile/check.py:50 run_units`
+builds each package once per selected mode with its existing vet scope and
+fatal-memory flags, and runs one explicit qualified selector against each
+test binary. `tests/verdicts_test.py:279 UnitEvidence` checks the complete build
+and run vectors against an independent inventory. Its missing-selector
+control still produces a complete four-test report and fails the launch
+inventory. The separate transcript controls preserve the selector and fail
+the verdict. The build failure control reaches no test execution. The
+`taskreconcile.decide` obligations, weakened expiry proof and
+`cancellation_run` first-divergence control remain in `verify:task-reconcile`.
+
+### REQ-documents-16
+
+A129–141 found permissive acceptance in the shared helper, with the actual
+draft caller independently refusing prefixes, quotes and duplicate reports
+but accepting a separate failure after success. `tests/workflow_process.py:158 test_run`
+now uses the workflow summary and failed-row judgments and refuses
+contradictions, memory faults and malformed or extra reports. A refusal
+returns diagnostic text and false, preserving the callers' existing error
+types even when they ignore the boolean. `Gate.selected` is exercised with
+`Recorder` and scripted success and failure reports, including wrong,
+duplicate and missing failure rows. The draft save `safe` model, replay,
+workers and layout/recovery mutation diagnostics retain their existing gates.
+The design's requirement to return raw valid text conflicts with the CRLF
+contract at these callers. Their independent `one_summary` and `failed_row`
+judgments accept LF boundaries. The shared runner normalizes CRLF to LF on
+return and preserves the original bytes in the command log. Both successful
+and expected-failure CRLF reports go through the actual draft caller.
+
+### REQ-documents-17
+
+The additional reports and contradictory failure accepted in A88–89 and
+A94–95 are now distinct controls on each documents selection. A separate
+failure fails for contradiction and two counts fail for multiplicity,
+including a full failure report after a clean one. Both colored clean
+reports remain accepted. The normal `verify:documents-host` suite still
+runs the original publication and owned-file cleanup cases.
+
+### REQ-engine-17
+
+A43–49 also shows the original shell predicates accepting a separate failed
+verdict after success. Each prompt selection now has a standalone CLI
+contradiction control and a second full failure report control, alongside
+its clean twin. The actual shell routes and their closure remain reserved
+with ENG-R082.
+
+### REQ-library-10
+
+B11–36 observed accepted noncanonical transcripts in the cache and search
+unit assertions. The shared controls and focused probe cover the original
+policy and CLI counts, additional search package and operator counts, and
+native publication singles. The failure probes keep the original
+`expiry_equality` and `early_advance` names and exit 1. Their padded inner
+failure counts were already refused. `mismatch` and `matcher_controls` keep
+their original replay identities, fields, steps, actions and observations.
+
+### SYS-R149
+
+B3–10 observed the isolated CLI accepting plural Unicode or padded one.
+`scripts/test_completion.py:25 problem` now requires canonical ASCII spelling,
+the corresponding noun and the exact complete success phrase. The isolated
+`-IB` controls retain the GraphQL and sandbox fake-tool checks and exercise
+canonical one and many, color, composite durations, CRLF, and independently
+supplied nonzero status. The CLI remains standalone and the already-wired
+tasks keep using it.
+
+### SYS-R163
+
+A96–107 observed the quote, fragment and contradiction accepted by each
+terminal suite at exit zero. `tests/terminal_control/check.py:85 run_units`
+passes the consumer and adapter counts independently to the same logged
+judgment used by the gate. The scripted producer changes one suite at a
+time. The `tuicontrol.step` boundary, model, false bound and five replay
+mutations retain their original checks, alongside the headless PTY cases.
+
+### Pre-gate commands and retained logs
+
+The normal pre-gate command, with `ODIN_CHECK_RELEASE` unset, was:
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
+  --report .raven/completion/verdicts-pre-gate.json \
+  verify:verdicts verify:documents-host verify:task-reconcile \
+  verify:terminal-control verify:storage-soko verify:workflow-draft \
+  verify:workflow-description verify:web-editor verify:cache-maintenance \
+  verify:search-index verify:retrieval verify:known-faults-runtime
+```
+
+The document host's native logs are under `.raven/documents-host.mlci_mvq`
+(12 conversion and one copy selection, both exit 0). Task reconciliation
+keeps the three pairs of build and execution logs under
+`.raven/task-reconcile.pqybh4_b` (4, 2 and 1 tests, all exit 0). Both terminal
+native logs are under `.raven/terminal-control.2ytyp4ie` (8 and 17 tests,
+both exit 0). The pure storage unit command log, copied after its exit
+footer was written, is `.raven/verdict-implementation/storage-unit-none.log`
+(23 tests, exit 0). Draft mutation and normal launch logs are under
+`.raven/workflow-draft-logs.qs6pofse`. The task logs record the individual
+process launches and distinguish expected mutation failures from gate
+failures.
+
+The batch finished with runner exit 0. Its report is
+`.raven/completion/verdicts-pre-gate.json`. The normal cases,
+Lean and Quint stages, and expected mutation failures reported by
+these gates passed on the working tree.
+
+| Task | Exit | Complete task log |
+|---|---:|---|
+| `verify:cache-maintenance` | 0 | `.raven/checks.pyrxwg1h/verify-cache-maintenance.log` |
+| `verify:documents-host` | 0 | `.raven/checks.pyrxwg1h/verify-documents-host.log` |
+| `verify:known-faults-runtime` | 0 | `.raven/checks.pyrxwg1h/verify-known-faults-runtime.log` |
+| `verify:packages` | 0 | `.raven/checks.pyrxwg1h/builds.log` |
+| `verify:retrieval` | 0 | `.raven/checks.pyrxwg1h/verify-retrieval.log` |
+| `verify:search-index` | 0 | `.raven/checks.pyrxwg1h/verify-search-index.log` |
+| `verify:storage-soko` | 0 | `.raven/checks.pyrxwg1h/verify-storage-soko.log` |
+| `verify:task-reconcile` | 0 | `.raven/checks.pyrxwg1h/verify-task-reconcile.log` |
+| `verify:terminal-control` | 0 | `.raven/checks.pyrxwg1h/verify-terminal-control.log` |
+| `verify:verdicts` | 0 | `.raven/checks.pyrxwg1h/verify-verdicts.log` |
+| `verify:web-editor` | 0 | `.raven/checks.pyrxwg1h/verify-web-editor.log` |
+| `verify:workflow-description` | 0 | `.raven/checks.pyrxwg1h/verify-workflow-description.log` |
+| `verify:workflow-draft` | 0 | `.raven/checks.pyrxwg1h/verify-workflow-draft.log` |
+
+The focused offline harness uses the same runner, the checkout's Git metadata,
+the inherited tool and slot roots, and a separate private HOME per task. Its
+initial `verify:probe` exited 1 before loading the probe because the scratch
+mise configuration did not pin Python. The complete setup failure is in
+`.raven/verdict-implementation/.raven/checks.ht26j0pe/verify-probe.log`.
+After the scratch task was given the same Python pin as the checkout,
+`verify:check-modes` exited 0 in the same runner batch. Its complete log is
+`.raven/verdict-implementation/.raven/checks.ht26j0pe/verify-check-modes.log`.
+The batch report records runner exit 1 for the initial probe startup failure
+at `.raven/verdict-implementation/report.json`.
+
+The focused probe retry finished with task and runner exit 0. The report is
+`.raven/verdict-implementation/probe-report.json` and the full log is
+`.raven/verdict-implementation/.raven/checks.icuyg5ff/verify-probe.log`.
+It compared the base `82a4c62f47fbb322c977cb970f506fc4c85f559b` decisions
+with the current readers and ran the 13 changed offline controls. The
+script is `.raven/verdict-implementation/probe.py`. Reproduce from this
+checkout with its inherited settings:
+
+```sh
+export VERDICT_SOURCE="$(pwd -P)"
+export GIT_DIR="$(git rev-parse --absolute-git-dir)"
+export GIT_WORK_TREE="$VERDICT_SOURCE"
+export MISE_TRUSTED_CONFIG_PATHS="$(cd .raven/verdict-implementation && pwd -P)"
+unset ODIN_CHECK_RELEASE
+mise exec -- python -B .raven/verdict-implementation/scripts/migration/run_checks.py \
+  --jobs 1 --report .raven/verdict-implementation/reproduction.json verify:probe
+```
+
+The log records the Python implementation diff SHA-256
+`5bbac3051a94dd1ed824f7e38a2310fcb4c613adddc5190c34b808c09e6987fb`.
+The following groups pair the reviewed baseline observations with the
+candidate probe inputs and results:
+
+| Finding | Baseline | Candidate probe log |
+|---|---|---|
+| REQ-system-11 | A4–42 | 61–83 for pure storage and 153–950 for isolated CLI call-site fixtures |
+| REQ-system-15 | A84–95 | 1146–1254 for both document selections |
+| ENG-R082 | A43–49 | 955–1081, seven quoted reports marked ENG-R082 |
+| LIB-P13 | A50–83 | 1100–1142 and the shared named-failure controls |
+| SVC-D181 | A108–128 | 1368–1419 for argv and separate verdict faults |
+| REQ-documents-16 | A129–141 | 86–152 and 1423–1497, including both CRLF false refusals and their corrected decisions |
+| REQ-documents-17 | A88–89 and A94–95 | 1146–1254 for separate failure and duplicated-report cases |
+| REQ-engine-17 | A43–49 | 951–1097 for prompt receipt and turns CLI verdicts |
+| REQ-library-10 | B11–36 | 4–60 for the original cache and search assertion expressions |
+| SYS-R149 | B3–10 | CLI controls at the end of the log, with exit-status and crossed-form cases |
+| SYS-R163 | A96–107 | 1257–1365 for the independent consumer and adapter controls |
+
+The connector, storage CLI, prompt receipt and prompt turns shell predicates
+remain open. Their baseline predicate probes still apply because
+`mise.toml` did not change in this slice. The isolated CLI results establish
+the helper's decision for each selection. The actual negative shell routing
+cases remain the reserved owner's responsibility.
