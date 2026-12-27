@@ -357,7 +357,7 @@ def check_controls():
     broken = RUN / "controls" / "broken"
     stage(broken)
     shutil.rmtree(broken / "odin" / "datastep")
-    expected = [f"odin/flowplan/{name}.odin: ../datastep" for name in ("data", "dynamic", "git", "plugin")]
+    expected = [f"odin/flowplan/{name}.odin: ../datastep" for name in ("data", "dynamic", "git", "mixed", "plugin")]
     mismatch = "missing import inventory mismatch"
 
     def require_inventory(observed):
@@ -368,6 +368,8 @@ def check_controls():
     for label, witness in (
             ("omitted dynamic import", observed[:1] + observed[2:]),
             ("wrong dynamic target", observed[:1] + ["odin/flowplan/dynamic.odin: ../statestep"] + observed[2:]),
+            ("omitted mixed import", observed[:3] + observed[4:]),
+            ("unrelated source in place of mixed", observed[:3] + ["odin/flowplan/other.odin: ../datastep"] + observed[4:]),
             ("duplicate dynamic import", observed + [observed[1]])):
         try:
             require_inventory(witness)
