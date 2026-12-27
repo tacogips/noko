@@ -6,6 +6,7 @@ package tui
 // program: no terminal, profile or store.
 
 import "core:mem"
+import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -53,7 +54,7 @@ answer_owned :: proc(child: ^Child, owned: posix.pid_t) -> bool {
 
 // Only the synchronous fixture and the adapter can wait for these children.
 @(private = "file")
-answer_probe :: proc(child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe, observe: bool) -> Answer_Wait {
+answer_probe :: proc(child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe, observe: bool, stopped := false) -> Answer_Wait {
 	probe.waits += 1
 	if !answer_owned(child, owned^) {return .Invalid}
 	if probe.interrupts > 0 {
@@ -63,7 +64,8 @@ answer_probe :: proc(child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe, o
 	pid := owned^
 	if observe {
 		info: posix.siginfo_t
-		if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOWAIT, .NOHANG}) == 0 {
+		event := posix.Wait_Flags{.STOPPED} if stopped else posix.Wait_Flags{.EXITED}
+		if posix.waitid(.P_PID, posix.id_t(pid), &info, event | {.NOWAIT, .NOHANG}) == 0 {
 			if info.si_pid == pid {return .Ready}
 			if info.si_pid == 0 {return .Pending}
 			return .Error
@@ -97,10 +99,10 @@ answer_elapsed :: proc(start: time.Tick, budget: time.Duration, probe: ^Answer_P
 }
 
 @(private = "file")
-answer_wait :: proc(child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe, start: time.Tick, budget: time.Duration, observe: bool) -> Answer_Wait {
+answer_wait :: proc(child: ^Child, owned: ^posix.pid_t, probe: ^Answer_Probe, start: time.Tick, budget: time.Duration, observe: bool, stopped := false) -> Answer_Wait {
 	if !answer_owned(child, owned^) {return .Invalid}
 	for answer_elapsed(start, budget, probe) < budget {
-		result := answer_probe(child, owned, probe, observe)
+		result := answer_probe(child, owned, probe, observe, stopped)
 		if result == .Interrupted {continue}
 		if result != .Pending {return result}
 		time.sleep(time.Millisecond)
@@ -354,4 +356,171 @@ an_answer_is_sent_only_when_its_child_ends_well :: proc(t: ^testing.T) {
 		desk_children(v)
 		testing.expect_value(t, asked.asked, 1)
 	}
+}
+
+@(private = "file")
+Refresh_Recording :: struct {
+	command: Answering,
+	answers: Desk_Answers,
+	lists, details: int,
+	now: i64,
+	fail_list: bool,
+	first_stamp: u64,
+	peer_stamp: u64,
+}
+
+@(private = "file")
+refresh_list :: proc(user: rawptr, _: Desk_Screen, _: string, answers: Desk_Answers, a: mem.Allocator) -> ([]Desk_Row, string, bool) {
+	read := (^Refresh_Recording)(user)
+	read.lists += 1
+	read.answers = answers
+	if read.fail_list {return nil, "", false}
+	rows, err := make([]Desk_Row, 3, a)
+	if err != nil {return nil, "", false}
+	n := 0
+	for id, i in ([3]string{"7", "8", "9"}) {
+		if desk_answer_pending(answers, id) {continue}
+		stamp := [3]u64{read.first_stamp, 42, read.peer_stamp}[i]
+		rows[n] = {kind = .Question, id = id, stamp = stamp, eligible = true}
+		n += 1
+	}
+	return rows[:n], "", true // safety: the list arena owns the backing array.
+}
+
+@(private = "file")
+refresh_detail :: proc(user: rawptr, _: Desk_Row, _: mem.Allocator) -> (string, bool) {
+	(^Refresh_Recording)(user).details += 1
+	return "Proceed?", true
+}
+
+@(private = "file")
+refresh_command :: proc(user: rawptr, act: tc.Act, id: string, stamp: u64, message: string, a: mem.Allocator) -> ([]string, bool) {
+	return answer_command(&(^Refresh_Recording)(user).command, act, id, stamp, message, a)
+}
+
+@(private = "file")
+refresh_now :: proc(user: rawptr) -> i64 {
+	return (^Refresh_Recording)(user).now
+}
+
+@(test)
+desk_refresh_fences_live_answers :: proc(t: ^testing.T) {
+	read := Refresh_Recording{first_stamp = 42, peer_stamp = 42}
+	h := Host{user = &read, now = refresh_now}
+	v, err := new(Desk_View)
+	if !testing.expect(t, err == nil) {return}
+	defer free(v)
+	defer for i in 0 ..< 2 {
+		virtual.arena_destroy(&v.arenas[i])
+		virtual.arena_destroy(&v.held[i])
+	}
+	v.source = {user = &read, permitted = true, list = refresh_list, detail = refresh_detail, command = refresh_command}
+	v.first, v.screen = .Needs_You, .Needs_You
+	v.program = "/bin/sh"
+	owned: [tc.DESK_CHILDREN]posix.pid_t
+	probe: Answer_Probe
+	defer for &child, i in v.children {answer_cleanup(t, &child, &owned[i], &probe)}
+	start := time.tick_now()
+
+	desk_refresh(v)
+	desk_open(v)
+	if !testing.expect(t, v.open && v.whole && read.details == 1) {return}
+	desk_ask(v, .Yes)
+	tc.desk_drawn(&v.core, true)
+	// The child stops itself before doing work. Only this test can resume it.
+	read.command.script = "kill -STOP $$; echo grant refused >&2; exit 3"
+	desk_commit(v, true)
+	owned[0] = v.children[0].pid
+	if !testing.expect_value(t, answer_wait(&v.children[0], &owned[0], &probe, start, 10 * time.Second, true, stopped = true), Answer_Wait.Ready) {return}
+
+	first, _ := tc.subject_make("7", 42)
+	second, _ := tc.subject_make("8", 42)
+	expected := Desk_Answers{0 = first}
+	read.fail_list = true
+	testing.expect(t, desk_update(h, v) && v.unread)
+	testing.expect(t, read.lists == 2 && read.answers == expected && len(v.rows) == 3)
+	// A different stamp still aliases the owner. The retained text remains
+	// whole after the failed list, so eligibility itself must fence the answer.
+	v.row.stamp += 1
+	desk_ask(v, .No)
+	testing.expect_value(t, v.core.phase, tc.Desk_Phase.Idle)
+	tc.desk_drawn(&v.core, true)
+	desk_commit(v, true)
+	testing.expect_value(t, read.command.asked, 1)
+	desk_go_back(v)
+	desk_open(v)
+	testing.expect(t, !v.open && !v.whole && read.details == 1)
+
+	v.list.selected = 1
+	desk_open(v)
+	if !testing.expect(t, v.open && v.row.id == "8") {return}
+	desk_ask(v, .No)
+	tc.desk_drawn(&v.core, true)
+	read.command.script = "kill -STOP $$; exit 0"
+	desk_commit(v, true)
+	owned[1] = v.children[1].pid
+	if !testing.expect_value(t, answer_wait(&v.children[1], &owned[1], &probe, start, 10 * time.Second, true, stopped = true), Answer_Wait.Ready) {return}
+	testing.expect_value(t, v.core.children[1].act, tc.Act.Answer_No)
+
+	// Use a send with an identical id to make inclusion observable.
+	v.topic_n = copy(v.topic[:], "9")
+	v.message_n = copy(v.message[:], "hello")
+	desk_submit(v, true)
+	owned[2] = v.children[2].pid
+	if !testing.expect_value(t, answer_wait(&v.children[2], &owned[2], &probe, start, 10 * time.Second, true, stopped = true), Answer_Wait.Ready) {return}
+	testing.expect_value(t, v.core.children[2].act, tc.Act.Send)
+
+	read.fail_list = false
+	expected[1] = second
+	testing.expect(t, desk_update(h, v))
+	testing.expect(t, read.lists == 3 && read.answers == expected && desk_find(v.rows, "9") == 0)
+	read.peer_stamp = 43
+	_ = desk_handle(v, .Refresh, .Other, false, true, true)
+	testing.expect(t, desk_update(h, v))
+	if !testing.expect(t, len(v.rows) == 1 && v.rows[0].id == "9") {return}
+	testing.expect(t, read.lists == 4 && read.answers == expected && v.rows[0].stamp == 43)
+	read.peer_stamp = 44
+	read.now = DESK_POLL_MS - 1
+	testing.expect(t, !desk_update(h, v) && read.lists == 4)
+	read.now += 1
+	testing.expect(t, desk_update(h, v))
+	testing.expect(t, read.lists == 5 && read.answers == expected && v.rows[0].stamp == 44)
+
+	if !testing.expect(t, answer_owned(&v.children[0], owned[0]) && posix.kill(owned[0], .SIGCONT) == .OK) {return}
+	if !testing.expect_value(t, answer_wait(&v.children[0], &owned[0], &probe, start, 10 * time.Second, true), Answer_Wait.Ready) {return}
+	read.first_stamp = 43
+	updated := desk_update(h, v)
+	if !v.children[0].live {owned[0] = 0}
+	expected[0] = {}
+	testing.expect(t, updated && read.lists == 6 && read.answers == expected)
+	testing.expect_value(t, desk_status(v), PEER_PENDING + "answer: grant refused")
+	index := desk_find(v.rows, "7")
+	if !testing.expect(t, index >= 0 && desk_find(v.rows, "8") < 0 && desk_find(v.rows, "9") >= 0) {return}
+	v.list.selected = index
+	desk_open(v)
+	if !testing.expect(t, v.open && v.whole && v.row.id == "7" && v.row.stamp == 43) {return}
+	desk_ask(v, .Yes)
+	tc.desk_drawn(&v.core, true)
+	read.first_stamp += 1
+	read.now += DESK_POLL_MS
+	testing.expect(t, desk_update(h, v))
+	testing.expect(t, v.row.stamp == 44 && v.whole && v.core.phase == .Idle && v.core.notice == .Changed)
+
+	desk_ask(v, .Yes)
+	tc.desk_drawn(&v.core, true)
+	v.program = "/nonexistent/noko-answer"
+	desk_commit(v, true)
+	testing.expect(t, !v.children[0].live && v.core.children[0].act == .None)
+	testing.expect(t, desk_update(h, v) && read.answers == expected)
+
+	desk_ask(v, .Yes)
+	tc.desk_drawn(&v.core, true)
+	v.program = "/bin/sh"
+	read.command.script = "exit 0"
+	desk_commit(v, true)
+	owned[0] = v.children[0].pid
+	if !testing.expect_value(t, answer_wait(&v.children[0], &owned[0], &probe, start, 10 * time.Second, true), Answer_Wait.Ready) {return}
+	updated = desk_update(h, v)
+	if !v.children[0].live {owned[0] = 0}
+	testing.expect(t, updated && !v.children[0].live && read.answers == expected)
 }

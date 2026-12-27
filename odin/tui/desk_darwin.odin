@@ -33,13 +33,24 @@ Desk_Row :: struct {
 
 Desk_Done :: enum u8 {Ok, Gone, Busy, Failed}
 
+Desk_Answers :: [tc.DESK_CHILDREN]tc.Subject
+
+// The store owner covers every revision of a run.
+desk_answer_pending :: proc(answers: Desk_Answers, id: string) -> bool {
+	for entry in answers {
+		answer := entry
+		if answer.used > 0 && string(answer.id[:answer.used]) == id {return true}
+	}
+	return false
+}
+
 Desk_Source :: struct {
 	// lifetime: owned by the caller and outlives desk_main.
 	user:      rawptr,
 	permitted: bool, // launch options were given and are well formed
 	// Rows, their strings and note are allocated with a, which is an arena.
 	// note is a warning for the second line, or empty.
-	list:      proc(user: rawptr, screen: Desk_Screen, topic: string, a: mem.Allocator) -> (rows: []Desk_Row, note: string, ok: bool),
+	list:      proc(user: rawptr, screen: Desk_Screen, topic: string, answers: Desk_Answers, a: mem.Allocator) -> (rows: []Desk_Row, note: string, ok: bool),
 	// The whole text of an opened row. ok is false when it cannot be shown whole.
 	detail:    proc(user: rawptr, row: Desk_Row, a: mem.Allocator) -> (text: string, ok: bool),
 	// Cancel, Approve and Reject. Called on the main thread.
@@ -150,10 +161,22 @@ desk_quiet :: proc(v: ^Desk_View) {
 	v.core.notice = .None
 }
 
+@(private)
+desk_answers :: proc(v: ^Desk_View) -> (answers: Desk_Answers) {
+	for child, i in v.children {
+		place := v.core.children[i]
+		if child.live && (place.act == .Answer_Yes || place.act == .Answer_No) {
+			answers[i] = place.subject
+		}
+	}
+	return
+}
+
 // An approval also ends by the clock, between two reads of the store.
 @(private)
 desk_eligible :: proc(v: ^Desk_View, row: Desk_Row) -> bool {
 	if !row.eligible {return false}
+	if row.kind == .Question && desk_answer_pending(desk_answers(v), row.id) {return false}
 	return row.kind != .Approval || tc.expiry_left(row.created, v.source.unix_now(), APPROVAL_SECONDS) > 0
 }
 
@@ -194,6 +217,10 @@ desk_row_clone :: proc(row: Desk_Row, a: mem.Allocator) -> (out: Desk_Row, ok: b
 // list or the shown detail. On failure what is shown stays, not to be decided.
 @(private)
 desk_load :: proc(v: ^Desk_View, row: Desk_Row) -> bool {
+	if row.kind == .Question && desk_answer_pending(desk_answers(v), row.id) {
+		v.whole = false
+		return false
+	}
 	spare := 1 - v.holding
 	virtual.arena_destroy(&v.held[spare])
 	if virtual.arena_init_growing(&v.held[spare]) != nil {
@@ -247,7 +274,7 @@ desk_refresh :: proc(v: ^Desk_View) {
 	ok := virtual.arena_init_growing(&v.arenas[spare]) == nil
 	if ok {
 		a := virtual.arena_allocator(&v.arenas[spare])
-		rows, warning, ok = v.source.list(v.source.user, v.screen, desk_topic(v), a)
+		rows, warning, ok = v.source.list(v.source.user, v.screen, desk_topic(v), desk_answers(v), a)
 	}
 	v.unread = !ok
 	if ok {
@@ -603,6 +630,16 @@ desk_children :: proc(v: ^Desk_View) -> (redraw: bool) {
 }
 
 @(private)
+desk_update :: proc(h: Host, v: ^Desk_View) -> bool {
+	redraw := desk_children(v)
+	if !v.stale && h.now(h.user) - v.listed_at < DESK_POLL_MS {return redraw}
+	v.stale = false
+	desk_refresh(v)
+	v.listed_at = h.now(h.user)
+	return true
+}
+
+@(private)
 desk_loop :: proc(h: Host, v: ^Desk_View) -> bool {
 	s: ui.Screen
 	defer ui.destroy(&s)
@@ -654,13 +691,7 @@ desk_loop :: proc(h: Host, v: ^Desk_View) -> bool {
 				return false
 			}
 		}
-		if desk_children(v) {redraw = true}
-		if v.stale || h.now(h.user) - v.listed_at >= DESK_POLL_MS {
-			v.stale = false
-			desk_refresh(v)
-			v.listed_at = h.now(h.user)
-			redraw = true
-		}
+		if desk_update(h, v) {redraw = true}
 		free_all(context.temp_allocator)
 	}
 }

@@ -139,12 +139,13 @@ row_workflow :: proc(row: ^Session_Row, bytes: []u8) {
 
 // One run folder. present is false for an entry that vanished. report is large
 // and is reused zeroed for each row.
-session_row :: proc(home: string, n: u64, report: ^runhost.Report) -> (row: Session_Row, present: bool) {
+session_row :: proc(home: string, n: u64, report: ^runhost.Report, local_answer := false) -> (row: Session_Row, present: bool) {
 	row.n = n
 	facts, failure := runhome.inspect(home, n)
 	if failure.reason == .None && !facts.present {return row, false}
 	evidence := runhome.Evidence{private = failure.reason == .None && facts.private, journal = facts.journal}
-	if evidence.private && evidence.journal {
+	// The parent desk must leave owner acquisition to its pending answer.
+	if evidence.private && evidence.journal && !local_answer {
 		path_buf: [approot.MAX_PATH]u8
 		digits: [runhome.MAX_NAME]u8
 		path, ok := runhome.root(home, n, path_buf[:])

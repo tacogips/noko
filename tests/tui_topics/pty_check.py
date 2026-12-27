@@ -1,6 +1,6 @@
 """Real `noko tui --topics`, `--topic` and `--needs-you` sessions on headless PTYs.
 
-Usage: python -B pty_check.py NOKO WORK_DIR SEED [--only CASE]
+Usage: python -B pty_check.py NOKO WORK_DIR SEED [--only CASE | --owner-check MAIN_TEST]
 
 WORK_DIR is private and empty, and no other user can write its ancestors. Every
 HOME is new, the environment is built from nothing and the only agents are
@@ -8,6 +8,7 @@ offline fixtures. Stored records are read with sqlite3 in read-only mode, not
 with Noko. No window is opened and only processes started here are signalled.
 The first failure of a case prints "FAIL case X: ...".
 """
+import fcntl
 import importlib.util
 import json
 import os
@@ -22,6 +23,8 @@ NOKO = str(Path(sys.argv[1]).resolve())
 WORK = str(Path(sys.argv[2]).resolve())
 SEED = str(Path(sys.argv[3]).resolve())
 ONLY = sys.argv[5] if len(sys.argv) > 5 and sys.argv[4] == "--only" else None
+OWNER_TEST = Path(sys.argv[5]).resolve() if len(sys.argv) > 5 and sys.argv[4] == "--owner-check" else None
+OWNER_TEST_NAME = "main.desk_questions_leave_the_owner_to_a_local_answer"
 
 
 def load(name, path):
@@ -374,6 +377,7 @@ class Waiting:
 
     def __init__(self, box):
         self.box = box
+        self.questions = {}
         self.claude = box.base / "claude"
         script(self.claude, CLAUDE_FIXTURE)
         self.agent_home = private(box.base / "agent-home")
@@ -395,7 +399,9 @@ class Waiting:
         store = private(self.box.home / cli.RUNS / str(number))
         out = self.box.ok("workflow", "run", "--store", str(store), "--run-id", str(number),
                           *map(str, self.grant(workdir)), str(self.workflow))
-        check("pending_question" in json.loads(out), "the run is not waiting", out)
+        view = json.loads(out)
+        check("pending_question" in view, "the run is not waiting", out)
+        self.questions[number] = view["pending_question"]
         return store
 
     def prompts(self):
@@ -440,6 +446,43 @@ def case_j():
         terminal.close()
 
 
+def owner_check(binary):
+    """Run the list test and distinguish an external holder from grant refusal."""
+    box = cli.Box("owner")
+    waiting = Waiting(box)
+    waiting.run(1, "wd")
+    second = waiting.run(2, "other")
+    unsafe = private(box.home / cli.RUNS / "3")
+    unsafe.chmod(0o777)
+    subprocess.run([binary, f"-tests:{OWNER_TEST_NAME}"], check=True, timeout=30, cwd=box.cwd,
+                   env=box.env(NOKO_TUI_OWNER_FIXTURE=str(box.home)))
+
+    question = waiting.questions[2]
+    args = ["workflow", "continue", "--store", str(second), "--run-id", "2",
+            "--question-id", question["id"], "--if-revision", question["revision"],
+            "--answer", "true", *map(str, waiting.grant("wd"))]
+    launch_log = waiting.agent_home / "launches.log"
+    before = tree(second), launch_log.read_bytes()
+    locks = list(second.rglob("owner.lock"))
+    check(len(locks) == 1, "expected one existing owner lock", locks)
+
+    def refused_as(code):
+        result = subprocess.run([NOKO, *args], capture_output=True, stdin=subprocess.DEVNULL,
+                                timeout=10, cwd=box.cwd, env=box.env())
+        check(result.returncode == 1 and result.stdout == b"" and
+              result.stderr == f"noko: workflow continue: {code}\n".encode(), "continue result", result)
+        check((tree(second), launch_log.read_bytes()) == before, "a refused answer changed the store or launches")
+        print(f"workflow continue exit {result.returncode}: {code}, store and launches unchanged", flush=True)
+
+    with locks[0].open("r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            refused_as("busy_acquire")
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    refused_as("denied")
+
+
 def case_k():
     """Usage and redirected output touch neither the terminal nor HOME."""
     box = cli.Box("k")
@@ -457,6 +500,9 @@ CASES = [case_a, case_b, case_c, case_d, case_e, case_f, case_g, case_h, case_i,
 
 
 def main():
+    if OWNER_TEST is not None:
+        owner_check(OWNER_TEST)
+        return
     selected = [c for c in CASES if ONLY is None or c.__name__[-1].upper() == ONLY]
     check(selected, "no such case", ONLY)
     for case in selected:

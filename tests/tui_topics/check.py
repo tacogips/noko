@@ -35,6 +35,8 @@ CONSUMER_TESTS = tuple("consumer." + n for n in (
 WITNESSES = 7
 SEEDS = range(8)
 PTY_CASES = 11
+DESK_TESTS = ("tui.desk_refresh_fences_live_answers", "tui.an_answer_is_sent_only_when_its_child_ends_well")
+OWNER_TESTS = ("main.desk_questions_leave_the_owner_to_a_local_answer",)
 LIMIT = 900  # seconds for one build or tool
 TEST_LIMIT = 120  # seconds for one built test binary, which takes well below one
 PRINT = threading.Lock()
@@ -81,12 +83,12 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="tui-topics-bin.", dir=scratch))
     print("evidence", evidence.relative_to(ROOT), "initial load", os.getloadavg(), flush=True)
 
-    def execute(name, argv, cwd, limit=LIMIT):
+    def execute(name, argv, cwd, limit=LIMIT, env=None):
         log = evidence / (name + ".log")
         started = time.monotonic()
         with log.open("x") as output:
             code = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
-                                  timeout=limit, cwd=cwd).returncode
+                                  timeout=limit, cwd=cwd, env=env).returncode
         text = log.read_text(errors="replace")
         with PRINT:
             print(name, "exit", code, f"in {time.monotonic() - started:.2f}s", log.relative_to(ROOT), flush=True)
@@ -191,6 +193,21 @@ def main():
         # The CLI refuses stores below folders that others can write.
         private = load("run_defaults_check", ROOT / "tests/run_defaults/check.py").private_scratch(work)
         vet = "-vet-packages:main,tui,tuicontrol,terminalinput"
+        native_flags = ["-build-mode:test", check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                        "-define:ODIN_TEST_THREADS=1", native_tests.STATE_LOG]
+        for tests in (DESK_TESTS, OWNER_TESTS):
+            native_tests.clean_controls(tests)
+        desk_test = work / "desk-test"
+        owner_test = work / "owner-test"
+        run("desk-test-build", ["odin", "build", "odin/tui", "-vet", "-vet-packages:tui",
+                                *native_flags, f"-out:{desk_test}"])
+        run("owner-test-build", ["odin", "build", "odin/cmd/noko", "-vet", vet,
+                                 *native_flags, f"-out:{owner_test}"])
+        home = private / "desk-home"
+        home.mkdir(mode=0o700)
+        env = {"HOME": str(home), "TMPDIR": str(private), "PATH": "/usr/bin:/bin"}
+        code, text = execute("desk-test", [desk_test, "-tests:" + ",".join(DESK_TESTS)], ROOT, TEST_LIMIT, env=env)
+        judged("desk-test", native_tests.clean, DESK_TESTS, code, text)
         for mode in check_modes.select(("-debug", "-o:speed")):
             label = mode.replace(":", "-")
             binary = work / ("noko" + label)
@@ -199,6 +216,12 @@ def main():
             seed = work / ("seed" + label)
             run("seed-build" + label, ["odin", "build", HERE / "seed", "-vet", "-vet-packages:main", mode,
                                        f"-out:{seed}"])
+            if mode == "-debug":
+                owner_directory = private / "owner"
+                owner_directory.mkdir(mode=0o700)
+                code, text = execute("cli-owner", [sys.executable, "-B", HERE / "pty_check.py", binary,
+                                                   owner_directory, seed, "--owner-check", owner_test], ROOT)
+                judged("cli-owner", native_tests.clean, OWNER_TESTS, code, text)
             directory = private / ("pty" + label)
             directory.mkdir(mode=0o700)
             text = run("cli-pty" + label, [sys.executable, "-B", HERE / "pty_check.py", binary, directory, seed])
