@@ -260,8 +260,7 @@ with skipped JSON and empty stderr. Each subsequent reopen yielded the same
 exact line. Every reopen checked directory mode 0700 and file mode 0600.
 The exact helper marker search exited 0 in `.raven/compare-cli-coverage.log`.
 The three pinned spans matched HEAD byte for byte (exit 0,
-`.raven/compare-cli-witnesses.log`). D48, D58 and D59 remain source and
-harness comparisons pending sealed runtime verification.
+`.raven/compare-cli-witnesses.log`). This focused run covered D57.
 
 ### Sealed verification
 
@@ -278,3 +277,32 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/
   verify:workflow-definition-cli verify:agent-hook-events verify:model-list \
   verify:providers verify:check-modes verify:migration-ledger
 ```
+
+### First sealed run
+
+The finished report `.raven/completion/checks-run.json` records runner exit
+1 on clean commit `7ca041e514f14251c56b5872a9025581ee5dcb00`. Complete task
+logs are under `.raven/checks.fl1lefuw/`.
+
+| Key and gate | Exit and complete log | Observed in the named harness |
+| --- | --- | --- |
+| D48 · verify:workflow-definition-cli | 0 · `verify-workflow-definition-cli.log` | Exclusive JSON page 3 → 2, oldest empty, missing exit 2 with SNAPSHOT_NOT_FOUND and invalid exit 1 with the cursor diagnostic. Refusals kept stdout empty and catalog state equal. |
+| D57 · verify:agent-hook-events | 0 · `verify-agent-hook-events.log` | The four exact process results and journal checks in the focused run also passed on the sealed commit. CLI exit 0 in `.raven/agenthook-check.l7f7gafq/cli.log`. |
+| D58 · verify:model-list | 0 · `verify-model-list.log` | Exact first configured match in JSON and text with empty stderr and unchanged database bytes. Unknown and foreign-only IDs gave `model_unknown`, and the damaged store gave `invalid`, each with exit 1 and empty stdout. |
+| D59 · verify:providers | 0 · `verify-providers.log` | Guarded add, equal update retaining observation, replacement and explicit union, stale refusal preserving bytes, driver change clearing observation, and committed removal after output failure all passed the stream and reopen assertions above. |
+| verify:check-modes | 0 · `verify-check-modes.log` | Mode checks and negative controls passed. |
+| verify:migration-ledger | 1 · `verify-migration-ledger.log` | The positive report comparison in `test_missing_stale_and_omitted_report` failed with `report.stale: report differs in groups: inputs`. |
+
+Shared builds including verify:packages exited 0 in `builds.log`. The
+runtime observations have the field and scenario limits stated in each
+comparison above.
+
+The approved design's requirement to append `gemini_receipt` while keeping
+the reviewed input digest is incompatible with `audit_ledger.py`'s
+whole-file hashing of `tests/agenthook/check.py` in `inputs.checkout`. The
+diagnostic in `.raven/compare-cli-ledger-cause.log` exited 0. It matched the
+three pinned spans byte for byte, reproduced the `inputs` mismatch, and
+recovered the reviewed group hash by substituting only the pre-append file
+hash in memory. That identifies the digest dependency. The actual ledger
+gate remains failed. Updating the reviewed central digest requires separate
+authorization from this slice.
