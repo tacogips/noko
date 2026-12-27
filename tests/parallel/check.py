@@ -608,62 +608,91 @@ class Stops(unittest.TestCase):
 class Windows(unittest.TestCase):
     AUDIT = "axiom audit ok: x (3 declarations, 2 theorems, only propext/Classical.choice/Quot.sound)\n"
 
-    def execute(self, workers, fail=None):
+    def execute(self, workers, fail=None, *, first_arrival=None):
         calls, events, lock = [], [], threading.Lock()
         steps = planner.plan("windows")
-        # With two workers one driver build stays open until every step that does not
-        # need it has ended, or a suite that needs it has started without waiting.
-        held = [s for s in steps if s.kind != "reuse" and s.output.startswith("driver-")][-1]
-        waiting = {s.phase for s in steps if held.output in s.needs}
-        others = {s.phase for s in steps} - waiting - {held.phase}
-        ended, release, late = set(), threading.Event(), []
+        priority = [s for s in steps if s.phase in window.FIRST and s.kind != "reuse"]
+        self.assertEqual(len(priority), 2)
+        ordinary, held = priority
+        target = next(s for s in steps if held.output in s.needs and "fault_check.py" in s.phase)
+        sentinel = next(s for s in steps if s.kind == "require")
+        controlled = first_arrival is not None
+        if controlled:
+            earlier = [s for s in steps if s.output in target.needs and s not in priority]
+            # Earlier-mode producers must already exist before the target can be a candidate.
+            steps = earlier + [ordinary, held, target, sentinel]
+        entered = threading.Barrier(2, timeout=15)
+        arrived, release = threading.Event(), threading.Event()
 
         def runner(argv, cwd, capture):
             with lock:
                 calls.append(tuple(argv))
             builds = argv[:2] == ["odin", "build"]
-            if builds:
-                # The sleep only lets the other worker run ahead. The fault of a missing
-                # dependency is made certain by the held build below, not by this length.
-                time.sleep(1.5)
-                if workers == 2 and fail is None and argv[-1].endswith("/" + held.output):
-                    if not release.wait(60):
-                        late.append(held.phase)
-                if fail is None or argv[-1] != fail:
-                    Path(argv[-1].removeprefix("-out:")).write_bytes(b"x")
+            if builds and argv[-1] != fail:
+                Path(argv[-1].removeprefix("-out:")).write_bytes(b"x")
+            for arg in argv:
+                if arg.startswith("-define:ODIN_TEST_JSON_REPORT="):
+                    package = Path(argv[2]).name
+                    names = window.FOCUSED if package == "flowcore" else window.HOST
+                    rows = [dict(name=name.split(".")[1], success=True, start_time=1, end_time=2)
+                            for name in names]
+                    Path(arg.split("=", 1)[1]).write_text(json.dumps(
+                        dict(total=len(rows), success=len(rows), packages={package: rows})))
             if argv[1:3] == ["lean", "prove"]:
                 out = self.AUDIT
-            elif "--debug-only" in argv:
-                out = ""
             else:
-                out = "Finished 11 tests in 1s.\n" if capture else ""
+                out = "Finished 11 tests in 1s. All tests were successful.\n" if capture else ""
             return (1 if builds and argv[-1] == fail else 0), out
 
         class Recording(window.Executor):
             def step(self, step):
+                if workers == 2 and fail is None and step in priority:
+                    if controlled and step != first_arrival and not arrived.wait(15):
+                        raise window.Failure("priority arrival was never acknowledged")
                 with lock:
                     events.append(("start", step))
-                    if step.phase in waiting:
+                try:
+                    if workers == 2 and fail is None and step in priority:
+                        if step == first_arrival:
+                            arrived.set()
+                        try:
+                            entered.wait()
+                        except threading.BrokenBarrierError as error:
+                            raise window.Failure("priority build barrier broke") from error
+                    if controlled and step == held and not release.wait(15):
+                        raise window.Failure("driver release was never acknowledged")
+                    if controlled and step == target and not release.is_set():
+                        try:
+                            super().step(step)
+                        except window.Failure as error:
+                            if str(error) != f"{held.output} was not built by this run":
+                                raise
+                            raise window.Failure(
+                                f"consumer started before producer ended: {target.phase} before {held.phase}: {error}"
+                            ) from error
+                        raise window.Failure("consumer bypassed the missing-output guard")
+                    super().step(step)
+                finally:
+                    if controlled and step in (sentinel, target):
                         release.set()
-                super().step(step)
                 with lock:
                     events.append(("end", step))
-                    ended.add(step.phase)
-                    if others <= ended:
-                        release.set()
 
         with tempfile.TemporaryDirectory(dir=os.environ.get("RAVEN_RUN_DIR") or None) as work, \
                 contextlib.redirect_stdout(io.StringIO()):
-            options = {} if workers is None else {"workers": workers}
-            executor = Recording(ROOT, work, runner, lambda root: "same", **options)
+            executor = Recording(ROOT, work, runner, lambda root: "same", workers=workers)
             failure = None
             if fail:
                 fail = fail.replace("{work}", work)
             try:
+                if controlled:
+                    # Preserve real outputs from earlier modes without occupying a priority worker.
+                    for step in earlier:
+                        executor.step(step)
+                    steps = steps[len(earlier):]
                 executor.execute(steps)
             except window.Failure as error:
                 failure = error
-            self.assertEqual(late, [], "the held build was never released")
             return steps, [tuple(a.replace(work, "{work}") for a in c) for c in calls], events, failure
 
     def test_t13_suite_jobs_need_their_producers(self):
@@ -693,6 +722,20 @@ class Windows(unittest.TestCase):
         self.assertTrue([s for s in steps if s.kind == "reuse"], "nothing is reused")
 
     def test_t13_windows_plan_in_parallel(self):
+        priority = [s for s in planner.plan("windows") if s.phase in window.FIRST and s.kind != "reuse"]
+        failures = []
+        for arrival in priority:
+            _, _, events, failure = self.execute(2, first_arrival=arrival)
+            if failure is not None:
+                failures.append(f"{arrival.phase} entered first: {failure}")
+                continue
+            starts = [step for edge, step in events if edge == "start" and step in priority]
+            self.assertEqual(starts, [arrival, next(step for step in priority if step != arrival)])
+            driver_end = next(i for i, (edge, step) in enumerate(events) if edge == "end" and step == priority[1])
+            consumer_start = next(i for i, (edge, step) in enumerate(events)
+                                  if edge == "start" and priority[1].output in step.needs)
+            self.assertLess(driver_end, consumer_start)
+        self.assertEqual(failures, [])
         steps, serial, _, failure = self.execute(1)
         self.assertIsNone(failure)
         _, parallel, events, failure = self.execute(2)
@@ -965,7 +1008,12 @@ MUTANTS = {
 
 
 # What the failure of a mutant has to say, beside the name of its test.
-REASONS = {"M9 suites need nothing, seen in the jobs": "missing suite dependencies"}
+REASONS = {
+    "M9 suites need nothing, seen in the jobs": "missing suite dependencies",
+    "M9 suites need nothing": (
+        "consumer started before producer ended: cli process suite tests/durable_window/fault_check.py"
+    ),
+}
 
 
 class Mutations(unittest.TestCase):

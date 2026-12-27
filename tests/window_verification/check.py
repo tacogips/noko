@@ -9,6 +9,7 @@ from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -58,7 +59,7 @@ for m in ("none", "speed"):
         f"odin test odin/runstate -vet -o:{m} {SAFE} -out:{{work}}/runstate-{m}",
         f"odin test odin/flowplan/local -vet -o:{m} {SAFE} -out:{{work}}/local-{m}",
         f"odin test {{root}}/odin/runstore -vet -o:{m} {SAFE} -out:{{work}}/runstore-{m}",
-        f"odin test {{root}}/odin/runhost -vet -o:{m} {SAFE} -out:{{work}}/runhost-{m}",
+        f"odin test {{root}}/odin/runhost -vet -o:{m} {SAFE} -define:ODIN_TEST_JSON_REPORT={{work}}/runhost-{m}.json -out:{{work}}/runhost-{m}",
     ]
 DURABLE += [
     ".raven/raven lean prove odin/runstate/proofs/Window.lean",
@@ -74,7 +75,7 @@ DURABLE += [
 FANOUT = ["odin/flowcore/window.odin", "odin/flowcore/window_test.odin"]
 for m in ("none", "speed"):
     FANOUT += [
-        f"odin test odin/flowcore -vet -o:{m} {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-{m}",
+        f"odin test odin/flowcore -vet -o:{m} {SAFE} -define:ODIN_TEST_NAMES={NAMES} -define:ODIN_TEST_JSON_REPORT={{work}}/window-{m}.json -out:{{work}}/window-{m}",
         f"odin test odin/flowcore -vet -o:{m} {SAFE} -out:{{work}}/flowcore-{m}",
         f"odin test odin/flowrun -vet -o:{m} {RAVEN} {SAFE} -out:{{work}}/flowrun-{m}",
     ]
@@ -87,8 +88,9 @@ FANOUT += [
     "python -B odin/flowrun/window_replay/check.py",
 ]
 QUICK = [
+    "odin/flowcore/window.odin", "odin/flowcore/window_test.odin",
     UNIT + " --debug-only",
-    f"odin test odin/flowcore -vet -o:none {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-none",
+    f"odin test odin/flowcore -vet -o:none {SAFE} -define:ODIN_TEST_NAMES={NAMES} -define:ODIN_TEST_JSON_REPORT={{work}}/window-none.json -out:{{work}}/window-none",
 ]
 DUPLICATES = Counter([
     f"{NOKO} -debug -out:{{work}}/debug/noko",
@@ -119,7 +121,7 @@ DEFAULT_DURABLE = [
     f"odin test odin/runstate -vet -o:none {SAFE} -out:{{work}}/runstate-none",
     f"odin test odin/flowplan/local -vet -o:none {SAFE} -out:{{work}}/local-none",
     f"odin test {{root}}/odin/runstore -vet -o:none {SAFE} -out:{{work}}/runstore-none",
-    f"odin test {{root}}/odin/runhost -vet -o:none {SAFE} -out:{{work}}/runhost-none",
+    f"odin test {{root}}/odin/runhost -vet -o:none {SAFE} -define:ODIN_TEST_JSON_REPORT={{work}}/runhost-none.json -out:{{work}}/runhost-none",
     ".raven/raven lean prove odin/runstate/proofs/Window.lean",
     "python -B tests/durable_window/model_check.py",
     f"{NOKO} -debug -out:{{work}}/debug/noko",
@@ -131,7 +133,7 @@ DEFAULT_DURABLE = [
 DEFAULT_FANOUT = [
     "odin/flowcore/window.odin",
     "odin/flowcore/window_test.odin",
-    f"odin test odin/flowcore -vet -o:none {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-none",
+    f"odin test odin/flowcore -vet -o:none {SAFE} -define:ODIN_TEST_NAMES={NAMES} -define:ODIN_TEST_JSON_REPORT={{work}}/window-none.json -out:{{work}}/window-none",
     f"odin test odin/flowcore -vet -o:none {SAFE} -out:{{work}}/flowcore-none",
     f"odin test odin/flowrun -vet -o:none {RAVEN} {SAFE} -out:{{work}}/flowrun-none",
     f"odin test odin/flowplan -vet -o:none {SAFE} -out:{{work}}/flowplan-none",
@@ -164,8 +166,23 @@ def matches(selector, steps):
     wanted, reused = EXPECTED[selector]
     real = [s for s in steps if s.kind != "reuse"]
     return (commands(steps) == wanted
+            and [s.kind for s in real] == [expected_kind(c) for c in wanted]
             and [s.cwd for s in real] == [expected_cwd(c) for c in wanted]
             and [s.share for s in steps if s.kind == "reuse"] == reused)
+
+
+def expected_kind(command):
+    if command.startswith("odin/"):
+        return "require"
+    if "ODIN_TEST_NAMES=" in command:
+        return "focused"
+    if "ODIN_TEST_JSON_REPORT=" in command:
+        return "host"
+    if " lean prove " in command:
+        return "proof"
+    if "--debug-only" in command:
+        return "unit"
+    return "run"
 
 
 def scratch():
@@ -187,6 +204,7 @@ class Recorder:
         self.calls.append((tuple(argv), Path(cwd)))
         if argv[:2] == ["odin", "build"]:
             Path(argv[-1].removeprefix("-out:")).write_bytes(b"x")
+        write_report(argv)
         out = ""
         if argv[1:3] == ["lean", "prove"]:
             out = self.audit
@@ -195,6 +213,17 @@ class Recorder:
         elif capture:
             out = "".join(map(success, self.finished)) if self.transcript is None else self.transcript
         return (1 if len(self.calls) - 1 == self.fail else 0), out
+
+
+def write_report(argv, transform=lambda rows: rows):
+    for arg in argv:
+        if arg.startswith("-define:ODIN_TEST_JSON_REPORT="):
+            package = Path(argv[2]).name
+            names = NAMES.split(",") if package == "flowcore" else runner.HOST
+            rows = transform([dict(name=name.split(".")[1], success=True, start_time=1, end_time=2)
+                              for name in names])
+            Path(arg.split("=", 1)[1]).write_text(json.dumps(
+                dict(total=len(rows), success=len(rows), packages={package: rows})))
 
 
 def success(count):
@@ -280,11 +309,11 @@ class Plans(unittest.TestCase):
         self.assertEqual([s.cwd for s in steps if s.cwd != "root"], ["fixture:runstore", "fixture:runhost"] * 2)
         outputs = [s.output for s in steps if s.output and s.kind != "reuse"]
         self.assertEqual(len(outputs), len(set(outputs)))
-        self.assertEqual(sum(s.argv[:2] == ("odin", "test") and s.kind == "run"
+        self.assertEqual(sum(s.argv[:2] == ("odin", "test") and s.kind in ("run", "host")
                              and "ODIN_TEST_NAMES" not in " ".join(s.argv) for s in steps), 18)
 
     def test_execution(self):
-        for selector, wanted in (("durable", DURABLE), ("fanout", FANOUT)):
+        for selector, wanted in (("durable", DURABLE), ("fanout", FANOUT), ("quick", QUICK)):
             record = Recorder()
             work, log = execute(planner.plan(selector, BOTH), record)
             expected = [c.replace("{work}", work).replace("{root}", str(ROOT))
@@ -293,7 +322,8 @@ class Plans(unittest.TestCase):
             fixtures = [cwd for _, cwd in record.calls if cwd != ROOT]
             self.assertEqual(len(fixtures), 4 if selector == "durable" else 0)
             self.assertEqual(len(set(fixtures)), len(fixtures))
-            self.assertIn("ok compile noko debug", log)
+            if selector != "quick":
+                self.assertIn("ok compile noko debug", log)
         record = Recorder()
         _, log = execute(planner.plan("windows", BOTH), record)
         self.assertEqual(len(record.calls), len(DURABLE) + len(FANOUT) - 4 - sum(DUPLICATES.values()))
@@ -395,6 +425,47 @@ class Plans(unittest.TestCase):
             with self.assertRaisesRegex(runner.Failure, "expected 11 tests once", msg=transcript):
                 execute(planner.plan("quick", BOTH), Recorder(transcript=transcript))
 
+    def test_executed_test_names(self):
+        def substituted(rows):
+            return [dict(rows[0], name="another_success"), *rows[1:]]
+
+        for selector, kind in (("quick", "focused"), ("fanout", "focused"), ("windows", "host")):
+            step = next(s for s in planner.plan(selector, BOTH) if s.kind == kind)
+            for transform, diagnostic in ((substituted, "executed names differ"),
+                                          (lambda rows: rows[1:], "executed names differ"),
+                                          (lambda rows: [rows[1], *rows[1:]], "duplicate execution")):
+                def child(argv, cwd, capture):
+                    write_report(argv, transform)
+                    return 0, success(11) if capture else ""
+                with self.assertRaisesRegex(runner.Failure, diagnostic):
+                    execute([step], child)
+
+    def test_expanded_focused_selectors(self):
+        focused = next(s for s in planner.plan("quick") if s.kind == "focused")
+        selector = "-define:ODIN_TEST_NAMES=" + NAMES
+        for bad in (selector.replace("flowcore.", "flowrun.", 1), selector.rsplit(",", 1)[0]):
+            changed = replace(focused, argv=tuple(bad if arg == selector else arg for arg in focused.argv))
+            record = Recorder()
+            with self.assertRaisesRegex(runner.Failure, "invalid focused target or selectors"):
+                execute([changed], record)
+            self.assertEqual(record.calls, [])
+
+    def test_host_inventory_rejects_equal_count_substitution(self):
+        with scratch() as directory:
+            root = Path(directory)
+            package = root / "odin/runhost"
+            package.mkdir(parents=True)
+            for path in (ROOT / "odin/runhost").glob("window*_test.odin"):
+                shutil.copyfile(path, package / path.name)
+            runner.require_host(root)
+            source = package / "window_admit_test.odin"
+            before = source.read_text()
+            original = "window_flag_is_consumed_once_after_the_run_id ::"
+            self.assertEqual(before.count(original), 1)
+            source.write_text(before.replace(original, "unrelated_replacement ::"))
+            with self.assertRaisesRegex(runner.Failure, r"missing .*window_flag_is_consumed_once.*unexpected .*unrelated_replacement"):
+                runner.require_host(root)
+
     def test_input_digest(self):
         with scratch() as directory:
             tree = Path(directory)
@@ -445,7 +516,7 @@ class Plans(unittest.TestCase):
 class UnitCheck(unittest.TestCase):
     """The counted unit script, run on a private fake tree with a fake Odin."""
 
-    def run_check(self, *extra, status=0, delta=0, duplicate=False, scanned=0):
+    def run_check(self, *extra, status=0, delta=0, duplicate=False, scanned=0, real_host=False):
         calls = []
 
         def odin(cmd, cwd=None, **_):
@@ -471,6 +542,10 @@ class UnitCheck(unittest.TestCase):
                 numbers = [0 if duplicate and i == 1 else i for i in range(size)]
                 (tree / "odin" / package / "window_test.odin").write_text(
                     "".join(f"@(test)\nt{i} :: proc(t: ^testing.T) {{}}\n" for i in numbers))
+                if real_host and package == "runhost":
+                    (tree / "odin/runhost/window_test.odin").unlink()
+                    for path in (ROOT / "odin/runhost").glob("window*_test.odin"):
+                        shutil.copyfile(path, tree / "odin/runhost" / path.name)
             argv = [str(script), str(tree / "work"), *extra]
             with mock.patch("subprocess.run", odin), mock.patch("sys.argv", argv), \
                     redirect_stdout(io.StringIO()):
@@ -492,6 +567,12 @@ class UnitCheck(unittest.TestCase):
             self.assertEqual(len({cwd for _, cwd, *_ in calls}), len(calls))
             for _, cwd, entries, raven in calls:
                 self.assertEqual((cwd.parent, entries, raven), (tree / "work", [".raven"], []))
+
+    def test_real_host_selection(self):
+        _, calls = self.run_check("--debug-only", real_host=True)
+        host, = [cmd for cmd, *_ in calls if Path(cmd[2]).name == "runhost"]
+        selected, = [a.split("=", 1)[1] for a in host if "ODIN_TEST_NAMES=" in a]
+        self.assertEqual(Counter(selected.split(",")), Counter(runner.HOST))
 
     def test_rejections(self):
         for options in ({"status": 1}, {"delta": -1}, {"delta": 1}, {"duplicate": True},

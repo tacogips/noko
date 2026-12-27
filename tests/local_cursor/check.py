@@ -9,6 +9,7 @@ beside the launcher. Nothing outside WORK_DIR is read or written. The child
 records its argv, cwd, environment, stdin EOF and pid. No provider, account,
 network or user data is involved.
 """
+import fcntl
 import os
 import shutil
 import signal
@@ -18,7 +19,6 @@ import sys
 import time
 from pathlib import Path
 
-MODEL = "composer-test.1"
 FAILURES = []
 SENTINELS = ("SENTINEL-PAYLOAD", "/Users/someone", "sess-1", "sess-2")
 
@@ -41,6 +41,7 @@ class Case:
         self.bin = self.root / "bin"
         self.bin.mkdir(mode=0o700)
         self.exe = self.bin / "launcher"
+        self.model = os.environ.get("NOKO_CURSOR_TEST_MODEL", f"{Path(child).name}-fixture")
         shutil.copy(child, self.exe)
         self.exe.chmod(0o755)
         self.work, self.home, self.tmp = (self.root / n for n in ("work", "home", "tmp"))
@@ -83,7 +84,9 @@ class Case:
             at = end + 1
         return rec
 
-    def argv(self, prompt="hello", model=MODEL, usage=False, deadline=None, stdin=False):
+    def argv(self, prompt="hello", model=None, usage=False, deadline=None, stdin=False):
+        if model is None:
+            model = self.model
         out = [
             "ai", "run", "--authorize-launch", "--cursor", str(self.exe), "--trusted-profile",
             "--workdir", str(self.work), "--home", str(self.home), "--tmp-dir", str(self.tmp),
@@ -119,7 +122,7 @@ def wait_dead(pid, seconds=5.0):
 
 
 def run(binary, argv, stdin=b"", env_extra=None, timeout=60):
-    env = {"PATH": "/usr/bin:/bin", "NOKO_CANARY": "parent-secret"}
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"], "NOKO_CANARY": "parent-secret"}
     if env_extra:
         env.update(env_extra)
     done = subprocess.run([binary, *argv], input=stdin, capture_output=True, timeout=timeout, env=env)
@@ -127,7 +130,7 @@ def run(binary, argv, stdin=b"", env_extra=None, timeout=60):
 
 
 def clean_diag(label, stderr, case, prompt="hello"):
-    for marker in SENTINELS + (str(case.root), MODEL, "parent-secret"):
+    for marker in SENTINELS + (str(case.root), case.model, "parent-secret"):
         expect(marker not in stderr, f"{label}: diagnostics leak {marker!r}")
     if prompt and len(prompt) > 4:
         expect(prompt not in stderr, f"{label}: diagnostics leak the prompt")
@@ -148,7 +151,7 @@ def success_case(label, binary, root, child):
     rec = case.record()
     expect(rec is not None, f"{label} ok: no launch record")
     if rec:
-        want = [b"--print", b"--output-format", b"stream-json", b"--model", MODEL.encode(), b"--", b"hello"]
+        want = [b"--print", b"--output-format", b"stream-json", b"--model", case.model.encode(), b"--", b"hello"]
         expect(rec["args"] == want, f"{label} ok: argv {rec['args']}")
         expect(rec["cwd"] == str(case.work), f"{label} ok: cwd {rec['cwd']}")
         expect(sorted(rec["env"]) == sorted([f"HOME={case.home}", f"TMPDIR={case.tmp}"]), f"{label} ok: env {rec['env']}")
@@ -259,7 +262,7 @@ def time_cases(label, binary, root, child):
     # Cancellation after spawn: SIGTERM to the CLI once the child recorded its launch.
     case = Case(root, child, "cancel")
     proc = subprocess.Popen([binary, *case.argv(deadline=60000)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env={"PATH": "/usr/bin:/bin"})
+                            env={"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]})
     end = time.monotonic() + 20
     while time.monotonic() < end and not Path(f"{case.exe}.launches").exists():
         time.sleep(0.02)
@@ -281,6 +284,53 @@ def expect_rejected(label, binary, case, argv, stdin=b"", code_want=2):
     return err
 
 
+def path_change_cases(label, binary, root, child):
+    for changed in (False, True):
+        race = Case(root, child, "normal")
+        read_end, write_end = os.pipe()
+        try:
+            with subprocess.Popen([binary, *race.argv(stdin=True, deadline=15000)],
+                                  stdin=read_end, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env={"PATH": "/usr/bin:/bin", "HOME": str(race.root)}) as proc:
+                try:
+                    end = time.monotonic() + 10
+                    while not fcntl.fcntl(read_end, fcntl.F_GETFL) & os.O_NONBLOCK:
+                        if proc.poll() is not None or time.monotonic() >= end:
+                            raise RuntimeError(f"{label} path change: missing stdin-read barrier")
+                        time.sleep(0.01)
+                    if changed:
+                        old = race.work.stat()
+                        sibling = race.root / "replacement"
+                        sibling.mkdir(mode=0o700)
+                        (sibling / "late").write_text("x")
+                        sibling.replace(race.work)
+                        if race.work.stat().st_ino == old.st_ino or (race.work / "late").read_text() != "x":
+                            raise RuntimeError(f"{label} path change: directory substitution failed")
+                    if os.write(write_end, b"hello") != len(b"hello"):
+                        raise RuntimeError(f"{label} path change: short prompt write")
+                    os.close(write_end)
+                    write_end = None
+                    out, err = proc.communicate(timeout=30)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+            if changed:
+                wanted = b"noko: error: the launcher grant does not match the filesystem\n"
+                expect((proc.returncode, out, err) == (2, b"", wanted)
+                       and race.launches() == 0 and race.record() is None,
+                       f"{label} predispatch path change refusal: {(proc.returncode, out, err)}"
+                       f" launches {race.launches()}")
+            else:
+                expect((proc.returncode, out) == (0, b"final answer\n") and race.launches() == 1
+                       and race.record() is not None,
+                       f"{label} unchanged path after stdin barrier: exit {proc.returncode}")
+        finally:
+            os.close(read_end)
+            if write_end is not None:
+                os.close(write_end)
+
+
 def rejection_cases(label, binary, root, child):
     def fresh():
         return Case(root, child, "normal")
@@ -299,7 +349,7 @@ def rejection_cases(label, binary, root, child):
     expect_rejected(f"{label} no home", binary, case, without(base, "--home"))
     expect_rejected(f"{label} no workdir", binary, case, without(base, "--workdir"))
     mismatch = list(base)
-    mismatch[mismatch.index("--grant-model") + 1] = "composer-other"
+    mismatch[mismatch.index("--grant-model") + 1] = case.model + "-different"
     expect_rejected(f"{label} grant mismatch", binary, case, mismatch)
     for bad in ("", "-a", "a b", "a\tb", "a\x7f", "é", "a" * 257):
         expect_rejected(f"{label} model {bad[:8]!r}", binary, case, case.argv(model=bad))
@@ -311,7 +361,7 @@ def rejection_cases(label, binary, root, child):
     expect_rejected(f"{label} cursor then protocol", binary, case, base[:-2] + ["--protocol", "cursor-acp", "--", "x"])
     expect_rejected(f"{label} protocol then cursor", binary, case,
                     ["ai", "run", "--authorize-launch", *acp, "--cursor", str(case.exe), "--workdir", str(case.work),
-                     "--model", MODEL, "--grant-model", MODEL, "--", "x"])
+                     "--model", case.model, "--grant-model", case.model, "--", "x"])
     expect_rejected(f"{label} cursor and claude", binary, case, base[:-2] + ["--claude", str(case.exe), "--", "x"])
     expect_rejected(f"{label} cursor and codex", binary, case, base[:-2] + ["--codex", str(case.exe), "--", "x"])
     expect_rejected(f"{label} effort", binary, case, base[:-2] + ["--effort", "low", "--", "x"])
@@ -383,7 +433,7 @@ def rejection_cases(label, binary, root, child):
     cap = 131072
     probe = fresh()
     fixed = 2 * 8
-    for word in (str(probe.exe), "--print", "--output-format", "stream-json", "--model", MODEL, "--"):
+    for word in (str(probe.exe), "--print", "--output-format", "stream-json", "--model", probe.model, "--"):
         fixed += len(word.encode()) + 1 + 8
     for entry in (f"HOME={probe.home}", f"TMPDIR={probe.tmp}"):
         fixed += len(entry.encode()) + 1 + 8
@@ -398,7 +448,7 @@ def rejection_cases(label, binary, root, child):
     argv = held.argv(stdin=True)
     argv.remove("--authorize-launch")
     proc = subprocess.Popen([binary, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env={"PATH": "/usr/bin:/bin"})
+                            env={"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]})
     try:
         proc.wait(timeout=10)
         expect(proc.returncode == 2 and held.launches() == 0, f"{label} held stdin: exit {proc.returncode}")
@@ -407,19 +457,11 @@ def rejection_cases(label, binary, root, child):
         expect(False, f"{label} held stdin: the CLI waited for input after a static rejection")
     finally:
         proc.communicate()
-    # A directory that changes while stdin is read is refused before launch.
-    race = fresh()
-    proc = subprocess.Popen([binary, *race.argv(stdin=True)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"})
-    time.sleep(0.5)
-    (race.work / "late").write_text("x")
-    out, err = proc.communicate(b"hello", timeout=30)
-    expect(proc.returncode == 2 and out == b"" and race.launches() == 0,
-           f"{label} path change during stdin: exit {proc.returncode} launches {race.launches()}")
+    path_change_cases(label, binary, root, child)
     # Help and syntax errors read nothing and start nothing.
     for argv in (["ai", "run", "--help"], ["ai", "run", "--bogus"], ["ai", "run", "--cursor"]):
         proc = subprocess.Popen([binary, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                env={"PATH": "/usr/bin:/bin"})
+                                env={"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]})
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -444,7 +486,7 @@ def acp_separation(label, binary, root, child):
     case = Case(root, child, "normal")
     argv = ["ai", "run", "--authorize-launch", "--protocol", "cursor-acp", "--grant-launcher", "cursor-acp",
             "--executable", str(case.exe), "--workdir", str(case.work), "--scratch-root", str(case.tmp),
-            "--model", MODEL, "--grant-model", MODEL, "--deadline-ms", "3000", "--", "hello"]
+            "--model", case.model, "--grant-model", case.model, "--deadline-ms", "3000", "--", "hello"]
     code, out, err = run(binary, argv, timeout=60)
     line = [t for t in err.splitlines() if t.startswith("noko protocol status ")]
     expect(len(line) == 1 and "profile=cursor-acp" in line[0], f"{label} acp: status {line}")
@@ -460,7 +502,7 @@ def consumer_cases(label, consumer, root, child):
     def probe(name, prompt="consumer prompt ✓"):
         case = Case(root, child, "normal")
         done = subprocess.run([consumer, name, str(case.exe), str(case.work), str(case.home), str(case.tmp), prompt],
-                              capture_output=True, text=True, timeout=60, env={"NOKO_PARENT_ONLY": "canary"})
+                              capture_output=True, text=True, timeout=60, env={"HOME": str(case.root), "NOKO_PARENT_ONLY": "canary"})
         return case, done
 
     expected = {

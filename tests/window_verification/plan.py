@@ -36,6 +36,7 @@ FOCUSED = tuple("flowcore." + name for name in (
     "window_join_bytes_stop_at_the_exact_ceiling",
     "window_schedules_agree_for_254_items_in_any_completion_order",
 ))
+REPORT = "-define:ODIN_TEST_JSON_REPORT="
 ATTRIBUTES = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 
@@ -48,7 +49,7 @@ class PlanError(Exception):
 class Step:
     phase: str
     argv: tuple
-    kind: str = "run"  # run, require, proof, unit, focused or reuse
+    kind: str = "run"  # run, require, proof, unit, focused, host or reuse
     cwd: str = "root"  # root, or fixture:NAME for a fresh private directory
     output: str = ""  # path below the run directory that this record owns
     needs: tuple = ()  # build outputs that must exist from this run
@@ -69,9 +70,12 @@ def test(package, mode, *, label="", focused=False, fixture=False, **fields):
     if focused:
         argv.append("-define:ODIN_TEST_NAMES=" + ",".join(FOCUSED))
     output = f"{base}-{mode}"
+    if focused or package == "runhost":
+        argv.append(f"{REPORT}{{work}}/{output}.json")
     argv.append(f"-out:{{work}}/{output}")
     what = "focused" if focused else "full"
     return Step(f"unit tests {what} {package} {mode}", tuple(argv), output=output,
+                kind="focused" if focused else "host" if package == "runhost" else "run",
                 cwd=f"fixture:{base}" if fixture else "root", **fields)
 
 
@@ -150,7 +154,7 @@ def quick(modes=None):
     unit = script("unit tests counted window (none)", "tests/durable_window/unit_check.py",
                   "{work}/window-unit", "--debug-only", kind="unit")
     focused = test("flowcore", "none", label="window", focused=True)
-    return [unit, replace(focused, kind="focused")]
+    return [require("odin/flowcore/window.odin"), require("odin/flowcore/window_test.odin"), unit, focused]
 
 
 def combine(*gates):

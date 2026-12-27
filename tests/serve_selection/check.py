@@ -40,7 +40,7 @@ ENV = {"PATH": "/usr/bin:/bin", "HOME": str(RUN / "home"), "TMPDIR": TMP, "TMP":
 BUILD_ENV = dict(os.environ, TMPDIR=TMP, TMP=TMP, TEMP=TMP)
 
 # Never created. Admitted requests name it, so they cannot reach real state.
-ABSENT = "/private/serve-selection-absent"
+ABSENT = str(RUN / "admitted-absent")
 SEEDED = RUN / "seeded"
 SEEDED.mkdir(mode=0o700)
 (SEEDED / "sentinel").write_bytes(b"keep\n")
@@ -78,39 +78,45 @@ USAGE = {
 }
 USAGE["--lineage"] = USAGE["--rerun"]
 
-ENTRY = {
-    "unified": "config_unified_serve_main",
-    "--configuration": "config_serve_main",
-    "--managed": "managed_serve_main",
-    "--session-directory": "session_directory_serve_main",
-    "--session-activity": "activity_serve_main",
-    "--loop-views": "loop_serve_main",
-    "--manager": "manager_serve_main",
-    "--catalog": "catalog_serve_main",
-    "--configuration-profiles": "config_profiles_serve_main",
-    "--configuration-admin": "config_admin_serve_main",
-    "--runtime": "runtime_serve_main",
-    "--launch": "launch_serve_main",
-    "--execute-workflow": "execute_serve_main",
-    "--generation": "generation_serve_main",
-    "--session-diff": "diff_serve_main",
-    "--control": "control_serve_main",
-    "--rerun": "rerun_serve_main",
-    "--lineage": "rerun_serve_main",
-    "--rerun-session": "session_rerun_main",
-    "--session-views": "views_serve_main",
-    "--session-snapshot": "snapshot_serve_main",
-    "file": "flowapi.process_main",
-}
-HEADS = [k for k in ENTRY if k.startswith("--")]
+ENTRIES = (
+    ("unified", "config_unified_serve_main"),
+    ("--configuration", "config_serve_main"),
+    ("--managed", "managed_serve_main"),
+    ("--session-directory", "session_directory_serve_main"),
+    ("--session-activity", "activity_serve_main"),
+    ("--loop-views", "loop_serve_main"),
+    ("--manager", "manager_serve_main"),
+    ("--catalog", "catalog_serve_main"),
+    ("--configuration-profiles", "config_profiles_serve_main"),
+    ("--configuration-admin", "config_admin_serve_main"),
+    ("--runtime", "runtime_serve_main"),
+    ("--launch", "launch_serve_main"),
+    ("--execute-workflow", "execute_serve_main"),
+    ("--generation", "generation_serve_main"),
+    ("--session-diff", "diff_serve_main"),
+    ("--control", "control_serve_main"),
+    ("--rerun", "rerun_serve_main"),
+    ("--lineage", "rerun_serve_main"),
+    ("--rerun-session", "session_rerun_main"),
+    ("--session-views", "views_serve_main"),
+    ("--session-snapshot", "snapshot_serve_main"),
+    ("file", "flowapi.process_main"),
+)
+if len({key for key, _ in ENTRIES}) != len(ENTRIES):
+    sys.exit("duplicate selection entry")
+ENTRY = dict(ENTRIES)
+HEADS = [key for key, _ in ENTRIES if key.startswith("--")]
+ROOT_TOKEN = "{case-root}"
+
 
 INSTANCE = "000102030405060708090a0b0c0d0e0f"
 DIGEST = "0123456789abcdef" * 4
 
 
 def forms(root):
-    """(entry key, tail, reason of the controlled failure) for every admitted form."""
-    grant = ["--authorize-launch", "--claude", "/opt/claude", "--workdir", "/tmp/work", "--home", "/tmp/home"]
+    """(variant, entry key, tail, reason of the controlled failure) for every admitted form."""
+    grant = ["--authorize-launch", "--claude", root + "/launcher", "--workdir", root + "/work",
+             "--home", root + "/home"]
     once = ["--store", root, "--once"]
     flow = root + "/flow.json"
     keys = ["--keys", root, "--instance", INSTANCE]
@@ -118,41 +124,41 @@ def forms(root):
                  "--from-step", "review", *grant]
     generation = ["--generation", "1", "--runtime", "1", "--store", root]
     return [
-        ("unified", ["--configuration", "--profiles", "--profile-dir", root, "--allow", "configuration", "--once"], "secret"),
-        ("--managed", ["--managed", "catalog", *keys, "--generation", "1", "--scope", "catalog.read"], "managed"),
-        ("--session-directory", ["--session-directory", *once], "secret"),
-        ("--session-activity", ["--session-activity", "1", *once, "--allow", "health"], "secret"),
-        ("--loop-views", ["--loop-views", DIGEST, "1@1", *once], "secret"),
-        ("--manager", ["--manager", "1", *once, "--allow", "read"], "secret"),
-        ("--catalog", ["--catalog", "--once", "--read", "--allow-dependency", "dep"], "secret"),
-        ("--configuration-profiles", ["--configuration-profiles", "--profile-dir", root, "--allow", "read", "--once"], "secret"),
-        ("--configuration-admin", ["--configuration-admin", "default", "--root", root, "--once", "--allow",
+        ("unified", "unified", ["--configuration", "--profiles", "--profile-dir", root, "--allow", "configuration", "--once"], "secret"),
+        ("managed-catalog", "--managed", ["--managed", "catalog", *keys, "--generation", "1", "--scope", "catalog.read"], "managed"),
+        ("session-directory", "--session-directory", ["--session-directory", *once], "secret"),
+        ("session-activity", "--session-activity", ["--session-activity", "1", *once, "--allow", "health"], "secret"),
+        ("loop-views", "--loop-views", ["--loop-views", DIGEST, "1@1", *once], "secret"),
+        ("manager", "--manager", ["--manager", "1", *once, "--allow", "read"], "secret"),
+        ("catalog-once", "--catalog", ["--catalog", "--once", "--read", "--allow-dependency", "dep"], "secret"),
+        ("configuration-profiles", "--configuration-profiles", ["--configuration-profiles", "--profile-dir", root, "--allow", "read", "--once"], "secret"),
+        ("configuration-admin", "--configuration-admin", ["--configuration-admin", "default", "--root", root, "--once", "--allow",
                                    "updateAssistantConfiguration"], "secret"),
-        ("--runtime", ["--runtime", "1", *once], "secret"),
-        ("--launch", ["--launch", "1", *once, flow], "operands"),
-        ("--execute-workflow", ["--execute-workflow", "1", "--workflow-name", "demo", "--workflow-id", "demo-1", *once, flow],
+        ("runtime", "--runtime", ["--runtime", "1", *once], "secret"),
+        ("launch", "--launch", ["--launch", "1", *once, flow], "operands"),
+        ("execute-workflow", "--execute-workflow", ["--execute-workflow", "1", "--workflow-name", "demo", "--workflow-id", "demo-1", *once, flow],
          "operands"),
-        ("--generation", generation, "secret"),
-        ("--session-diff", ["--session-diff", "1", "2", *once], "secret"),
-        ("--control", ["--control", "1", *once, "--allow", "cancel", "--if-revision", "1"], "secret"),
-        ("--rerun", ["--rerun", *rerun_ops], "secret"),
-        ("--lineage", ["--lineage", "8", *once], "secret"),
-        ("--rerun-session", ["--rerun-session", "--workflow-id", "demo", *rerun_ops], "operands"),
-        ("--session-views", ["--session-views", "1", *once, "--allow", "family"], "secret"),
-        ("--session-snapshot", ["--session-snapshot", "1", *once, "--allow", "snapshot"], "secret"),
-        ("--configuration", ["--configuration", "--profile-dir", root, "--profile", "dev", "--allow", "read", "--once"], "secret"),
-        ("--managed", ["--managed", "runtime", "1", "--store", root, *keys, "--generation", "2", "--scope", "session.status"],
+        ("generation", "--generation", generation, "secret"),
+        ("session-diff", "--session-diff", ["--session-diff", "1", "2", *once], "secret"),
+        ("control", "--control", ["--control", "1", *once, "--allow", "cancel", "--if-revision", "1"], "secret"),
+        ("rerun", "--rerun", ["--rerun", *rerun_ops], "secret"),
+        ("lineage", "--lineage", ["--lineage", "8", *once], "secret"),
+        ("rerun-session", "--rerun-session", ["--rerun-session", "--workflow-id", "demo", *rerun_ops], "operands"),
+        ("session-views", "--session-views", ["--session-views", "1", *once, "--allow", "family"], "secret"),
+        ("session-snapshot", "--session-snapshot", ["--session-snapshot", "1", *once, "--allow", "snapshot"], "secret"),
+        ("configuration", "--configuration", ["--configuration", "--profile-dir", root, "--profile", "dev", "--allow", "read", "--once"], "secret"),
+        ("managed-runtime", "--managed", ["--managed", "runtime", "1", "--store", root, *keys, "--generation", "2", "--scope", "session.status"],
          "managed"),
-        ("--generation", [*generation, "--console", "dev"], "grant"),
-        ("--runtime", ["--runtime", "1", *once, "--events"], "secret"),
-        ("--runtime", ["--runtime", "1", *once, "--models"], "secret"),
-        ("--catalog", ["--catalog", "--read", "--source", "--author", "--delete"], "secret"),
-        ("file", [flow], "secret"),
-        ("file", ["--once", flow], "secret"),
-        ("file", ["--file", flow], "secret"),
-        ("file", ["--once", "--file", flow], "secret"),
-        ("file", ["--check-agent", "--file", flow], "secret"),
-        ("file", ["--once", "--check-agent", "--file", flow], "secret"),
+        ("console", "--generation", [*generation, "--console", "dev"], "grant"),
+        ("runtime-events", "--runtime", ["--runtime", "1", *once, "--events"], "secret"),
+        ("runtime-models", "--runtime", ["--runtime", "1", *once, "--models"], "secret"),
+        ("catalog-operations", "--catalog", ["--catalog", "--read", "--source", "--author", "--delete"], "secret"),
+        ("positional-file", "file", [flow], "secret"),
+        ("once-positional-file", "file", ["--once", flow], "secret"),
+        ("explicit-file", "file", ["--file", flow], "secret"),
+        ("once-explicit-file", "file", ["--once", "--file", flow], "secret"),
+        ("check-file", "file", ["--check-agent", "--file", flow], "secret"),
+        ("once-check-file", "file", ["--once", "--check-agent", "--file", flow], "secret"),
     ]
 
 
@@ -212,71 +218,77 @@ def constant(name):
 
 
 def helps():
-    """(entry key, tail, exit status, exact stream)."""
+    """(variant, entry key, tail, exit status, exact stream)."""
     out = []
     for head in HEADS:
         if head == "--session-directory":
-            out.append((head, [head, "--help"], 2, USAGE[head]))
+            out.append((head, head, [head, "--help"], 2, USAGE[head]))
         else:
-            out.append((head, [head, "--help"], 0, constant(HELP[head])))
+            out.append((head, head, [head, "--help"], 0, constant(HELP[head])))
     out += [
-        ("unified", ["--configuration", "--profiles", "--help"], 0, constant("CONFIG_UNIFIED_HELP")),
-        ("--managed", ["--managed", "catalog", "--help"], 0, constant("MANAGED_CATALOG_HELP")),
-        ("--managed", ["--managed", "runtime", "--help"], 0, constant("MANAGED_RUNTIME_HELP")),
-        ("--session-snapshot", ["--session-snapshot", "-h"], 0, constant("SNAPSHOT_SERVE_HELP")),
-        ("file", ["--help"], 0, constant("HELP_TEXT")),
+        ("unified", "unified", ["--configuration", "--profiles", "--help"], 0, constant("CONFIG_UNIFIED_HELP")),
+        ("managed-catalog", "--managed", ["--managed", "catalog", "--help"], 0, constant("MANAGED_CATALOG_HELP")),
+        ("managed-runtime", "--managed", ["--managed", "runtime", "--help"], 0, constant("MANAGED_RUNTIME_HELP")),
+        ("short-snapshot", "--session-snapshot", ["--session-snapshot", "-h"], 0, constant("SNAPSHOT_SERVE_HELP")),
+        ("file", "file", ["--help"], 0, constant("HELP_TEXT")),
     ]
     return out
 
 
-def denials(root):
-    """(tail, usage key) for requests that must reach no host."""
+def denials(root, admitted):
+    """(variant, tail, usage key) for requests that must reach no host."""
     by_head = {}
-    for key, tail, _ in forms(root):
+    for _, key, tail, _ in admitted:
         by_head.setdefault("--configuration" if key == "unified" else tail[0], tail)
     catalog, runtime = by_head["--catalog"], by_head["--runtime"]
     snapshot, rerun = by_head["--session-snapshot"], by_head["--rerun"]
-    out = [([head, head], "unified" if head == "--configuration" else head) for head in HEADS]
+    out = [(head, [head, head], "unified" if head == "--configuration" else head) for head in HEADS]
     step = rerun.index("--from-step") + 1
     out += [
         # Both orders and late selectors.
-        ([*catalog, *snapshot], "--catalog"),
-        ([*snapshot, *catalog], "--catalog"),
-        ([*runtime, "--session-directory"], "--runtime"),
-        ([*runtime, "--catalog"], "--catalog"),
-        ([*runtime, "--configuration-profiles"], "--configuration-profiles"),
-        ([*runtime, "--configuration-admin"], "--configuration-admin"),
-        ([*snapshot, "--configuration"], "unified"),
-        ([*catalog, "--rerun"], "--rerun"),
+        ("catalog-then-snapshot", [*catalog, *snapshot], "--catalog"),
+        ("snapshot-then-catalog", [*snapshot, *catalog], "--catalog"),
+        ("runtime-then-directory", [*runtime, "--session-directory"], "--runtime"),
+        ("runtime-then-catalog", [*runtime, "--catalog"], "--catalog"),
+        ("runtime-then-profiles", [*runtime, "--configuration-profiles"], "--configuration-profiles"),
+        ("runtime-then-admin", [*runtime, "--configuration-admin"], "--configuration-admin"),
+        ("snapshot-then-configuration", [*snapshot, "--configuration"], "unified"),
+        ("catalog-then-rerun", [*catalog, "--rerun"], "--rerun"),
         # Selectors and unknown flags in permissive data slots.
-        (["--catalog", "--read", "--allow-dependency", "--runtime"], "--catalog"),
-        (["--catalog", "--read", "--allow-dependency", "--bogus"], "--catalog"),
-        ([*rerun[:step], "--catalog", *rerun[step + 1:]], "--rerun"),
-        (["--execute-workflow", "1", "--workflow-name", "--bogus", "--workflow-id", "id", "--store", root, "--once",
+        ("selector-as-dependency", ["--catalog", "--read", "--allow-dependency", "--runtime"], "--catalog"),
+        ("unknown-dependency", ["--catalog", "--read", "--allow-dependency", "--bogus"], "--catalog"),
+        ("selector-as-step", [*rerun[:step], "--catalog", *rerun[step + 1:]], "--rerun"),
+        ("unknown-workflow-name", ["--execute-workflow", "1", "--workflow-name", "--bogus", "--workflow-id", "id", "--store", root, "--once",
           root + "/flow.json"], "--execute-workflow"),
-        (["--generation", "1", "--runtime", "1", "--store", "--launch"], "--generation"),
-        (["--generation", "1", "--runtime", "1", "--store", "--launch", "--console", "dev"], "console"),
+        ("selector-as-store", ["--generation", "1", "--runtime", "1", "--store", "--launch"], "--generation"),
+        ("selector-as-console-store", ["--generation", "1", "--runtime", "1", "--store", "--launch", "--console", "dev"], "console"),
         # Displaced nested spellings and modifiers.
-        (["--configuration", "--profile-dir", root, "--profiles"], "unified"),
-        (["--profiles"], "file"),
-        (["--console", "dev"], "file"),
+        ("displaced-profiles", ["--configuration", "--profile-dir", root, "--profiles"], "unified"),
+        ("bare-profiles", ["--profiles"], "file"),
+        ("bare-console", ["--console", "dev"], "file"),
         # Misplaced file operands and unknown modes.
-        ([root + "/flow.json", "--session-activity"], "file"),
-        (["--once", "--catalog"], "--catalog"),
-        (["--file", "--manager"], "file"),
-        (["--bogus"], "file"),
-        (["--bogus", "--loop-views"], "file"),
-        (["--once", "--bogus"], "file"),
-        ([], "file"),
+        ("leading-file", [root + "/flow.json", "--session-activity"], "file"),
+        ("displaced-catalog", ["--once", "--catalog"], "--catalog"),
+        ("displaced-manager", ["--file", "--manager"], "file"),
+        ("unknown", ["--bogus"], "file"),
+        ("unknown-then-loop", ["--bogus", "--loop-views"], "file"),
+        ("once-unknown", ["--once", "--bogus"], "file"),
+        ("empty", [], "file"),
     ]
     return out
 
 
 FAILURES = []
 COUNTS = {}
+OBSERVED = []
+CHILD_CALLS = []
 
 
-def check(group, cond, what):
+def check(key, cond, what):
+    mode, _, _, _, assertion = key
+    group = f"{mode} {assertion}"
+    OBSERVED.append((key, tuple(CHILD_CALLS)))
+    CHILD_CALLS.clear()
     COUNTS[group] = COUNTS.get(group, 0) + 1
     if not cond:
         FAILURES.append(f"{group}: {what}")
@@ -319,23 +331,38 @@ sessions, acknowledgements and other input are refused before any read.
 """
 
 
-def control_session_checks(binary, label):
-    """Independent help bytes plus admitted and refused session mutation tails."""
+def control_tails(root):
     def tail(verb, revision="1", workflow="demo"):
-        return ["--control", "1", "--store", ABSENT, "--once", "--allow", verb, "--if-revision", revision,
+        return ["--control", "1", "--store", root, "--once", "--allow", verb, "--if-revision", revision,
                 "--workflow-id", workflow]
-    code, out, err = run(binary, ["--control", "--help"])
-    check(f"{label} control help", (code, out, err) == (0, CONTROL_HELP, ""), f"{(code, out, err)}")
-    for admitted in (tail("stopSession"), tail("resumeSession"), tail("continueSession")):
-        got = run(binary, admitted)
-        check(f"{label} control tails", got == (1, "", "noko: workflow serve: secret\n") and not os.path.lexists(ABSENT),
-              f"{admitted}: {got}")
-    refused = [[*tail("stopSession"), "--authorize-launch"], tail("stopSession", "0"),
-               [*tail("resumeSession"), "--question-id", "ab" * 112], tail("continueSession", workflow="bad name")]
-    for bad in refused:
-        got = run(binary, bad)
-        check(f"{label} control tails", got == (2, "", USAGE["--control"]) and stdin_offset(binary, bad) == 0,
-              f"{bad}: {got}")
+
+    return [
+        ("help", ["--control", "--help"], "control help"),
+        ("stop", tail("stopSession"), "control tails"),
+        ("resume", tail("resumeSession"), "control tails"),
+        ("continue", tail("continueSession"), "control tails"),
+        ("launch-on-stop", [*tail("stopSession"), "--authorize-launch"], "control tails"),
+        ("zero-revision", tail("stopSession", "0"), "control tails"),
+        ("question-on-resume", [*tail("resumeSession"), "--question-id", "ab" * 112], "control tails"),
+        ("bad-workflow", tail("continueSession", workflow="bad name"), "control tails"),
+    ]
+
+
+def rooted(tail, root):
+    return [arg.replace(ROOT_TOKEN, root) for arg in tail]
+
+
+def control_session_checks(binary, label, controls):
+    for variant, template, assertion in controls:
+        tail = rooted(template, ABSENT)
+        got = run(binary, tail)
+        if variant == "help":
+            ok = got == (0, CONTROL_HELP, "")
+        elif variant in ("stop", "resume", "continue"):
+            ok = got == (1, "", "noko: workflow serve: secret\n") and not os.path.lexists(ABSENT)
+        else:
+            ok = got == (2, "", USAGE["--control"]) and stdin_offset(binary, tail) == 0
+        check((label, ABSENT, "control", variant, assertion), ok, f"{tail}: {got}")
 
 
 def run(binary, tail, stdin=b"x\n", timeout=30):
@@ -343,6 +370,7 @@ def run(binary, tail, stdin=b"x\n", timeout=30):
     feed = {"stdin": stdin} if isinstance(stdin, int) else {"input": stdin}
     p = subprocess.run([binary, "workflow", "serve", *tail], capture_output=True, env=ENV, cwd=RUN / "cwd",
                        timeout=timeout, **feed)
+    CHILD_CALLS.append(("offset" if isinstance(stdin, int) else "run", tuple(tail)))
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
@@ -362,7 +390,9 @@ def silent_stdin(binary, tail):
     p = subprocess.Popen([binary, "workflow", "serve", *tail], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=ENV, cwd=RUN / "cwd")
     try:
-        return p.wait(timeout=20)
+        status = p.wait(timeout=20)
+        CHILD_CALLS.append(("held", tuple(tail)))
+        return status
     except subprocess.TimeoutExpired:
         return None
     finally:
@@ -385,29 +415,41 @@ def stdin_offset(binary, tail):
         os.close(fd)
 
 
-def real_binary(binary, label):
-    for root in (str(SEEDED), str(RUN / "never-created")):
-        for tail, key in denials(root):
+DENIAL_ASSERTIONS = ("denial", "silent stdin", "unread stdin", "no effects")
+DENIAL_ROOTS = (str(SEEDED), str(RUN / "never-created"))
+
+
+def real_binary(binary, label, admitted, help_cases, denied):
+    for root in DENIAL_ROOTS:
+        for variant, template, key in denied:
+            tail = rooted(template, root)
             before = tree(SEEDED)
             got = run(binary, tail)
-            check(f"{label} denial", got == (2, "", USAGE[key]), f"{tail}: {got}")
-            check(f"{label} silent stdin", silent_stdin(binary, tail) == 2, f"{tail}: waited on stdin")
-            check(f"{label} unread stdin", stdin_offset(binary, tail) == 0, f"{tail}: consumed stdin")
-            check(f"{label} no effects", tree(SEEDED) == before and not (RUN / "never-created").exists(), f"{tail}: tree changed")
+            def observe(assertion, ok, detail):
+                check((label, root, "denial", variant, assertion), ok, f"{tail}: {detail}")
+
+            observe("denial", got == (2, "", USAGE[key]), got)
+            observe("silent stdin", silent_stdin(binary, tail) == 2, "waited on stdin")
+            observe("unread stdin", stdin_offset(binary, tail) == 0, "consumed stdin")
+            observe("no effects", tree(SEEDED) == before and not (RUN / "never-created").exists(), "tree changed")
     # The offset probe does see a read.
-    check(f"{label} probe control", stdin_offset(binary, ["--catalog", "--read"]) > 0, "the sentinel never moves")
-    for key, tail, reason in forms(ABSENT):
+    check((label, "", "control", "offset", "probe control"),
+          stdin_offset(binary, ["--catalog", "--read"]) > 0, "the sentinel never moves")
+    for variant, _, template, reason in admitted:
+        tail = rooted(template, ABSENT)
         code, out, err = run(binary, tail)
         if reason == "managed":
             expected = re.fullmatch(r"noko: workflow serve: (refused|unsafe path|busy|corrupt store|unavailable)\n", err)
         else:
             expected = err == f"noko: workflow serve: {reason}\n"
-        check(f"{label} admitted", code == 1 and out == "" and bool(expected), f"{tail}: {(code, out, err)}")
-    for _, tail, status, expected in helps():
+        check((label, ABSENT, "form", variant, "admitted"),
+              code == 1 and out == "" and bool(expected), f"{tail}: {(code, out, err)}")
+    for variant, _, tail, status, expected in help_cases:
         code, out, err = run(binary, tail)
         want = (status, expected, "") if status == 0 else (status, "", expected)
-        check(f"{label} help", (code, out, err) == want, f"{tail}: {(code, out, err)}")
-    check(f"{label} absent root", not os.path.lexists(ABSENT), "an admitted control created its root")
+        check((label, "", "help", variant, "help"), (code, out, err) == want, f"{tail}: {(code, out, err)}")
+    check((label, ABSENT, "control", "absent", "absent root"),
+          not os.path.lexists(ABSENT), "an admitted control created its root")
 
 
 TRAP = '''
@@ -447,14 +489,17 @@ def instrumented(name, drop=None):
     return str(binary)
 
 
-def trapped(binary):
-    admitted = [(key, tail) for key, tail, _ in forms(ABSENT)] + [(key, tail) for key, tail, _, _ in helps()]
-    for key, tail in admitted:
+def trapped(binary, admitted, help_cases, denied):
+    for family, root, cases in (("form", ABSENT, admitted), ("help", "", help_cases)):
+        for variant, key, template, *_ in cases:
+            tail = rooted(template, root)
+            got = run(binary, tail)
+            check(("trap", root, family, variant, "admitted"), got == (77, "", f"TRAP {ENTRY[key]}\n"), f"{tail}: {got}")
+    root = str(SEEDED)
+    for variant, template, key in denied:
+        tail = rooted(template, root)
         got = run(binary, tail)
-        check("trap admitted", got == (77, "", f"TRAP {ENTRY[key]}\n"), f"{tail}: {got}")
-    for tail, key in denials(str(SEEDED)):
-        got = run(binary, tail)
-        check("trap denial", got == (2, "", USAGE[key]), f"{tail}: {got}")
+        check(("trap", root, "denial", variant, "denial"), got == (2, "", USAGE[key]), f"{tail}: {got}")
 
 
 # The named collision: a newer selector late in another mode's request.
@@ -465,24 +510,131 @@ def late_snapshot_selector_is_refused(binary):
     return run(binary, COLLISION) == (2, "", USAGE["--catalog"])
 
 
+# Mandatory variant identities stay independent of the executable fixture rows.
+REQUIRED_FORMS = set("""
+unified managed-catalog session-directory session-activity loop-views manager catalog-once
+configuration-profiles configuration-admin runtime launch execute-workflow generation session-diff
+control rerun lineage rerun-session session-views session-snapshot configuration managed-runtime
+console runtime-events runtime-models catalog-operations positional-file once-positional-file
+explicit-file once-explicit-file check-file once-check-file
+""".split())
+REQUIRED_HELP = {"unified", "managed-catalog", "managed-runtime", "short-snapshot", "file"}
+REQUIRED_DENIALS = set("""
+catalog-then-snapshot snapshot-then-catalog runtime-then-directory runtime-then-catalog
+runtime-then-profiles runtime-then-admin snapshot-then-configuration catalog-then-rerun
+selector-as-dependency unknown-dependency selector-as-step unknown-workflow-name selector-as-store
+selector-as-console-store displaced-profiles bare-profiles bare-console leading-file displaced-catalog
+displaced-manager unknown unknown-then-loop once-unknown empty
+""".split())
+REQUIRED_CONTROLS = {"help", "stop", "resume", "continue", "launch-on-stop", "zero-revision",
+                     "question-on-resume", "bad-workflow"}
+
+
+def inventory():
+    native = (ROOT / "odin/cmd/noko/serve_selection_test.odin").read_text()
+    declaration = re.search(r"^SEL_HEADS :: \[\d+\]string\{([^}]+)\}", native, re.M)
+    if not declaration or re.findall(r'"([^"]+)"', declaration[1]) != HEADS:
+        sys.exit("selection heads differ from SEL_HEADS")
+
+    admitted = forms(ROOT_TOKEN)
+    help_cases = helps()
+    denied = denials(ROOT_TOKEN, admitted)
+    controls = control_tails(ROOT_TOKEN)
+    for family, cases, required, argv_at in (
+        ("form", admitted, REQUIRED_FORMS, 2),
+        ("help", help_cases, REQUIRED_HELP | set(HEADS), 2),
+        ("denial", denied, REQUIRED_DENIALS | set(HEADS), 1),
+        ("control", controls, REQUIRED_CONTROLS, 1),
+    ):
+        variants = {row[0] for row in cases}
+        tails = {tuple(row[argv_at]) for row in cases}
+        if len(variants) != len(cases) or len(tails) != len(cases):
+            sys.exit(f"{family} inventory has duplicate variant or argv")
+        if required - variants:
+            sys.exit(f"{family} inventory missing {sorted(required - variants)}")
+    if {key for _, key, _, _ in admitted} != set(ENTRY):
+        sys.exit("form entry coverage differs")
+    help_rows = {variant: (key, tail) for variant, key, tail, _, _ in help_cases}
+    denial_rows = {variant: (tail, key) for variant, tail, key in denied}
+    for head in HEADS:
+        if help_rows[head] != (head, [head, "--help"]):
+            sys.exit(f"missing head help: {head}")
+        if denial_rows[head] != ([head, head], "unified" if head == "--configuration" else head):
+            sys.exit(f"missing repeated head denial: {head}")
+    for variant, first, second in (
+        ("catalog-then-snapshot", "--catalog", "--session-snapshot"),
+        ("snapshot-then-catalog", "--session-snapshot", "--catalog"),
+    ):
+        tail, key = denial_rows[variant]
+        if not tail or tail[0] != first or second not in tail[1:] or key != "--catalog":
+            sys.exit(f"collision coverage differs: {variant}")
+    return admitted, help_cases, denied, controls
+
+
+def ledger(modes, admitted, help_cases, denied, controls):
+    def observation(mode, root, family, variant, assertion, *calls):
+        return (mode, root, family, variant, assertion), tuple((kind, tuple(argv)) for kind, argv in calls)
+
+    for mode in modes:
+        for root in DENIAL_ROOTS:
+            for variant, template, _ in denied:
+                tail = rooted(template, root)
+                for assertion, calls in zip(DENIAL_ASSERTIONS, [(("run", tail),), (("held", tail),),
+                                                                (("offset", tail),), ()], strict=True):
+                    yield observation(mode, root, "denial", variant, assertion, *calls)
+        yield observation(mode, "", "control", "offset", "probe control", ("offset", ["--catalog", "--read"]))
+        for variant, _, template, _ in admitted:
+            yield observation(mode, ABSENT, "form", variant, "admitted", ("run", rooted(template, ABSENT)))
+        for variant, _, tail, _, _ in help_cases:
+            yield observation(mode, "", "help", variant, "help", ("run", tail))
+        yield observation(mode, ABSENT, "control", "absent", "absent root")
+        for variant, template, assertion in controls:
+            tail = rooted(template, ABSENT)
+            calls = [("run", tail)]
+            if variant not in ("help", "stop", "resume", "continue"):
+                calls.append(("offset", tail))
+            yield observation(mode, ABSENT, "control", variant, assertion, *calls)
+    for family, root, cases in (("form", ABSENT, admitted), ("help", "", help_cases)):
+        for variant, _, template, *_ in cases:
+            yield observation("trap", root, family, variant, "admitted", ("run", rooted(template, root)))
+    for variant, template, _ in denied:
+        root = str(SEEDED)
+        yield observation("trap", root, "denial", variant, "denial", ("run", rooted(template, root)))
+    collision = ("run", COLLISION)
+    yield observation("mutant", "", "collision", "snapshot", "baseline", collision)
+    yield observation("mutant", "", "collision", "snapshot", "detected", collision, collision)
+
+
+def require_execution(planned, observed):
+    if observed != planned or CHILD_CALLS:
+        for index, (actual, expected) in enumerate(zip(observed, planned)):
+            if actual != expected:
+                sys.exit(f"selection execution mismatch at {index}: got {actual}, expected {expected}")
+        sys.exit(f"selection execution mismatch: got {len(observed)} assertions, expected {len(planned)}, "
+                 f"unaccounted child calls {CHILD_CALLS}")
+
+
 def main():
-    assert len(HEADS) == 20 and len(forms(ABSENT)) == 32 and len(helps()) == 25 and len(denials(ABSENT)) == 44
-    for label, binary in check_modes.given((("debug", BINARIES[0]), ("speed", BINARIES[1]))):
-        real_binary(binary, label)
-        control_session_checks(binary, label)
+    admitted, help_cases, denied, controls = inventory()
+    binaries = check_modes.given((("debug", BINARIES[0]), ("speed", BINARIES[1])))
+    planned = list(ledger(check_modes.select(("debug", "speed")), admitted, help_cases, denied, controls))
+    for label, binary in binaries:
+        real_binary(binary, label, admitted, help_cases, denied)
+        control_session_checks(binary, label, controls)
     baseline = instrumented("trapped")
-    trapped(baseline)
-    check("mutant baseline", late_snapshot_selector_is_refused(baseline), "late_snapshot_selector_is_refused")
+    trapped(baseline, admitted, help_cases, denied)
+    check(("mutant", "", "collision", "snapshot", "baseline"), late_snapshot_selector_is_refused(baseline),
+          "late_snapshot_selector_is_refused")
     mutant = instrumented("mutant", drop="--session-snapshot")
     got = run(mutant, COLLISION)
-    check("mutant detected", not late_snapshot_selector_is_refused(mutant) and got == (77, "", "TRAP catalog_serve_main\n"),
+    check(("mutant", "", "collision", "snapshot", "detected"),
+          not late_snapshot_selector_is_refused(mutant) and got == (77, "", "TRAP catalog_serve_main\n"),
           f"late_snapshot_selector_is_refused survived the mutant: {got}")
-    expected = {"trap admitted": 57, "trap denial": 44, "mutant baseline": 1, "mutant detected": 1}
-    for label in check_modes.select(("debug", "speed")):
-        expected.update({f"{label} denial": 88, f"{label} silent stdin": 88, f"{label} unread stdin": 88,
-                         f"{label} no effects": 88, f"{label} probe control": 1, f"{label} admitted": 32,
-                         f"{label} help": 25, f"{label} absent root": 1,
-                         f"{label} control help": 1, f"{label} control tails": 7})
+    require_execution(planned, OBSERVED)
+    expected = {}
+    for (mode, _, _, _, assertion), _ in planned:
+        group = f"{mode} {assertion}"
+        expected[group] = expected.get(group, 0) + 1
     if COUNTS != expected:
         sys.exit(f"check counts differ: {COUNTS}")
     if FAILURES:
