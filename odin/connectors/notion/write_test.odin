@@ -785,14 +785,14 @@ multipart_text :: proc(t: ^testing.T) {
 }
 
 // Fails the nth allocation and every later one.
-@(private = "file")
+@(private)
 Countdown :: struct {
 	backing:   mem.Allocator,
 	remaining: int,
 	refused:   bool,
 }
 
-@(private = "file")
+@(private)
 countdown_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	c := (^Countdown)(data)
 	#partial switch mode {
@@ -894,6 +894,8 @@ unneeded_ids_are_kept :: proc(t: ^testing.T) {
 @(test)
 write_memory_fails :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	checkpoint_allocation_failures(t)
+	when ODIN_OS == .Darwin {checkpoint_store_failures(t)}
 	bound_ids_fail_cleanly(t)
 	a_page_is_bound_before_it_is_listed(t)
 	unneeded_ids_are_kept(t)

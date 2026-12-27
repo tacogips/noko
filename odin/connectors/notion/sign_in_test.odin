@@ -45,7 +45,7 @@ refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: i
 	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-@(private = "file")
+@(private)
 private_root :: proc(t: ^testing.T) -> (string, bool) {
 	dir, err := os.make_directory_temp("", "connector-notion-*", context.temp_allocator)
 	if !testing.expectf(t, err == nil, "no directory: %v", err) {return "", false}

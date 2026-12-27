@@ -1,0 +1,380 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "description": "A committed send loses its response. Reopen has no permission to send again."
+  },
+  "vars": [
+    "accepted",
+    "cur",
+    "inp",
+    "prev"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "accepted": true,
+      "cur": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "0"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "0"
+        },
+        "phase": {
+          "#bigint": "1"
+        },
+        "sends": {
+          "#bigint": "0"
+        },
+        "sent": false
+      },
+      "inp": {
+        "binding": true,
+        "cancelled": false,
+        "durable": true,
+        "grant": true,
+        "op": "init",
+        "owner": {
+          "#bigint": "0"
+        },
+        "remote": true
+      },
+      "prev": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "0"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "0"
+        },
+        "phase": {
+          "#bigint": "1"
+        },
+        "sends": {
+          "#bigint": "0"
+        },
+        "sent": false
+      }
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "accepted": true,
+      "cur": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "0"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "1"
+        },
+        "phase": {
+          "#bigint": "1"
+        },
+        "sends": {
+          "#bigint": "0"
+        },
+        "sent": false
+      },
+      "inp": {
+        "binding": true,
+        "cancelled": false,
+        "durable": true,
+        "grant": true,
+        "op": "open",
+        "owner": {
+          "#bigint": "1"
+        },
+        "remote": true
+      },
+      "prev": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "0"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "0"
+        },
+        "phase": {
+          "#bigint": "1"
+        },
+        "sends": {
+          "#bigint": "0"
+        },
+        "sent": false
+      }
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "accepted": true,
+      "cur": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "1"
+        },
+        "live": true,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "1"
+        },
+        "phase": {
+          "#bigint": "2"
+        },
+        "sends": {
+          "#bigint": "0"
+        },
+        "sent": false
+      },
+      "inp": {
+        "binding": true,
+        "cancelled": false,
+        "durable": true,
+        "grant": true,
+        "op": "issue",
+        "owner": {
+          "#bigint": "1"
+        },
+        "remote": true
+      },
+      "prev": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "0"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "1"
+        },
+        "phase": {
+          "#bigint": "1"
+        },
+        "sends": {
+          "#bigint": "0"
+        },
+        "sent": false
+      }
+    },
+    {
+      "#meta": {
+        "index": 3
+      },
+      "accepted": true,
+      "cur": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "1"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "1"
+        },
+        "phase": {
+          "#bigint": "2"
+        },
+        "sends": {
+          "#bigint": "1"
+        },
+        "sent": true
+      },
+      "inp": {
+        "binding": true,
+        "cancelled": false,
+        "durable": true,
+        "grant": true,
+        "op": "send",
+        "owner": {
+          "#bigint": "1"
+        },
+        "remote": true
+      },
+      "prev": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "1"
+        },
+        "live": true,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "1"
+        },
+        "phase": {
+          "#bigint": "2"
+        },
+        "sends": {
+          "#bigint": "0"
+        },
+        "sent": false
+      }
+    },
+    {
+      "#meta": {
+        "index": 4
+      },
+      "accepted": true,
+      "cur": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "1"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "0"
+        },
+        "phase": {
+          "#bigint": "2"
+        },
+        "sends": {
+          "#bigint": "1"
+        },
+        "sent": false
+      },
+      "inp": {
+        "binding": true,
+        "cancelled": false,
+        "durable": true,
+        "grant": true,
+        "op": "loss",
+        "owner": {
+          "#bigint": "1"
+        },
+        "remote": true
+      },
+      "prev": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "1"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "1"
+        },
+        "phase": {
+          "#bigint": "2"
+        },
+        "sends": {
+          "#bigint": "1"
+        },
+        "sent": true
+      }
+    },
+    {
+      "#meta": {
+        "index": 5
+      },
+      "accepted": true,
+      "cur": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "1"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "2"
+        },
+        "phase": {
+          "#bigint": "2"
+        },
+        "sends": {
+          "#bigint": "1"
+        },
+        "sent": false
+      },
+      "inp": {
+        "binding": true,
+        "cancelled": false,
+        "durable": true,
+        "grant": true,
+        "op": "open",
+        "owner": {
+          "#bigint": "2"
+        },
+        "remote": true
+      },
+      "prev": {
+        "chunks": {
+          "#bigint": "3"
+        },
+        "issues": {
+          "#bigint": "1"
+        },
+        "live": false,
+        "ordinal": {
+          "#bigint": "0"
+        },
+        "owner": {
+          "#bigint": "0"
+        },
+        "phase": {
+          "#bigint": "2"
+        },
+        "sends": {
+          "#bigint": "1"
+        },
+        "sent": false
+      }
+    }
+  ]
+}

@@ -72,6 +72,8 @@ Status :: enum u8 {
 	Write_Not_Allowed,
 	File_Refused,
 	Files_Not_Allowed, // only inside failedUploads
+	Checkpoint_Store,
+	Checkpoint_Pending,
 	Store_Uncertain, // a sign-in or removal that may or may not be saved
 }
 
@@ -134,6 +136,8 @@ Env :: struct {
 	cancel: ^transport.Cancel, // may be nil
 	now:    proc(ctx: rawptr) -> i64, // Unix seconds
 	ctx:    rawptr,
+	checkpoint_root: Checkpoint_Root,
+	checkpoint_observe: proc(ctx: rawptr, event: Checkpoint_Event, ordinal: int),
 }
 
 Field :: enum u8 {
@@ -244,6 +248,8 @@ exit_of :: proc(st: Status) -> (code: int, name: string) {
 	case .Write_Not_Allowed: return 4, "WRITE_NOT_ALLOWED"
 	case .File_Refused:     return 2, "FILE_REFUSED"
 	case .Files_Not_Allowed: return 2, "FILES_NOT_ALLOWED"
+	case .Checkpoint_Store: return 1, "CHECKPOINT_STORE"
+	case .Checkpoint_Pending: return 1, "CHECKPOINT_PENDING"
 	case .Store_Uncertain:  return 1, "STORE_UNKNOWN"
 	}
 	return 1, "STORE"
@@ -276,6 +282,10 @@ status_message :: proc(s: ^Sink, f: ^Fault, account: string) {
 		}
 	case .Token_Form:
 		put(s, "That is not a Notion integration token.")
+	case .Checkpoint_Store:
+		put(s, "The local publish checkpoint cannot be used.")
+	case .Checkpoint_Pending:
+		put(s, "The local publish checkpoint has an unresolved request.")
 	case .Store_Uncertain:
 		put(s, "The change to the account \"", account, "\" may or may not be saved. Check with: noko notion auth accounts, before you try again.")
 	case .Not_Signed_In:

@@ -33,6 +33,7 @@ Session :: struct {
 	account:  string, // borrowed
 	tokens:   [MAX_TOKENS]secret.Secret, // owned
 	tokens_n: int,
+	checkpoint: ^Checkpoint, // borrowed during checkpoint_locked
 	partial:  Sink, // owned; what a broken composite write left in Notion
 }
 
@@ -174,7 +175,7 @@ read_limits :: proc(body: u64) -> transport.Limits {
 
 // One request to the API with the token. The caller destroys the response.
 @(private)
-send :: proc(env: ^Env, ask: Ask, token: secret.Secret) -> (transport.Response, transport.Failure) {
+send :: proc(env: ^Env, ask: Ask, token: secret.Secret, checkpoint := false) -> (transport.Response, transport.Failure) {
 	url, err := strings.concatenate({BASE_URL, ask.path})
 	if err != nil {return {}, {code = .Memory}}
 	defer delete(url)
@@ -208,6 +209,12 @@ send :: proc(env: ^Env, ask: Ask, token: secret.Secret) -> (transport.Response, 
 		when MUTANT == "write_repeated" {
 			request.repeatable = true
 		}
+	}
+	if checkpoint {
+		request.limits.attempts = 1
+		request.repeat_refused = false
+		request.repeatable = false
+		if stopped(env) {return {}, {code = .Cancelled}}
 	}
 	return transport.perform(env.client, request)
 }
@@ -415,9 +422,24 @@ call :: proc(s: ^Session, ask: Ask) -> (transport.Response, Fault) {
 			asked = 0
 		}
 		lease, summary, st := lease_for(env, s.account, asked)
-		if st != .Ok {return {}, unsent(lease_status(st, rejected), write, rejected)}
+		if st != .Ok {
+			auth.summary_destroy(&summary)
+			auth.lease_destroy(&lease)
+			return {}, unsent(lease_status(st, rejected), write, rejected)
+		}
 		// The grant is that of the record the token came from.
 		allowed := !write || may_write(summary)
+		checkpoint := s.checkpoint
+		if checkpoint != nil {
+			identity, binding := checkpoint_lease(s.account, &lease, &summary)
+			if binding == .Ok && identity != checkpoint.authority {binding = .Checkpoint_Store}
+			if binding == .Ok && stopped(env) {binding = .Cancelled}
+			if binding != .Ok {
+				auth.summary_destroy(&summary)
+				auth.lease_destroy(&lease)
+				return {}, unsent(fault_of(binding), write, rejected)
+			}
+		}
 		auth.summary_destroy(&summary)
 		if !allowed {
 			auth.lease_destroy(&lease)
@@ -427,16 +449,32 @@ call :: proc(s: ^Session, ask: Ask) -> (transport.Response, Fault) {
 			auth.lease_destroy(&lease)
 			return {}, unsent(fault_of(held), write, rejected)
 		}
-		resp, failure := send(env, ask, lease.access)
+		if checkpoint != nil {
+			status := Status.Ok
+			if !checkpoint_current(env, &checkpoint.journal) {status = .Checkpoint_Store}
+			if stopped(env) {status = .Cancelled}
+			if status == .Ok && write && !checkpoint_step(&checkpoint.state, .Send, 1, true, false, false, false) {
+				status = .Checkpoint_Store
+			}
+			if status != .Ok {
+				auth.lease_destroy(&lease)
+				return {}, unsent(fault_of(status), write, rejected)
+			}
+		}
+		resp, failure := send(env, ask, lease.access, checkpoint != nil)
 		generation := lease.generation
 		auth.lease_destroy(&lease)
-		if failure.code == .None && resp.status == 401 && rejected == 0 {
+		if failure.code == .None && resp.status == 401 && rejected == 0 && checkpoint == nil {
 			rejected = generation
 			transport.response_destroy(&resp)
 			continue
 		}
 		list: [MAX_TOKENS]string
 		f := classify_exchange(env, &resp, failure, held_tokens(s, &list))
+		if checkpoint != nil {
+			f.message, f.message_n = {}, 0
+			f.code, f.code_n = {}, 0
+		}
 		if write {
 			status := failure.code == .None ? resp.status : failure.status
 			f.outcome = outcome_of(failure.code, failure.delivery, status)

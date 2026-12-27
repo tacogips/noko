@@ -66,6 +66,7 @@ Write_Plan :: struct {
 	file:     Upload_Options,
 	children: string, // Publish: compact array
 	tree:     Tree,
+	checkpoint: Checkpoint_Input,
 }
 
 // Safe twice.
@@ -296,6 +297,7 @@ fill_upload :: proc(p: ^Write_Plan, arguments: string, allocator: mem.Allocator)
 
 @(private)
 fill_publish :: proc(p: ^Write_Plan, arguments: string, allocator: mem.Allocator) -> Fault {
+	if f := checkpoint_input(p, arguments, allocator); f.status != .Ok || p.checkpoint.present {return f}
 	raw: [5]string
 	if f := listed(arguments, {"children", "pageId", "parentId", "title", "path"}, raw[:]); f.status != .Ok {return f}
 	// An empty string means absent, as in the Rust version.
