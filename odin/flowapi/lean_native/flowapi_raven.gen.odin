@@ -8,13 +8,13 @@ foreign import verified "system:flowapi_raven"
 foreign verified {
     @(link_name = "raven_initialize_flowapi_raven") raven_initialize :: proc "c" () -> i32 ---
     @(link_name = "raven_is_initialized_flowapi_raven") raven_is_initialized :: proc "c" () -> i32 ---
-    @(link_name = "raven_flowapi_page_accepted") c_raven_flowapi_page_accepted :: proc "c" (a0: u64, a1: u64, a2: u64) -> u8 ---
-    @(link_name = "raven_flowapi_page_count") c_raven_flowapi_page_count :: proc "c" (a0: u64, a1: u64, a2: u64) -> u64 ---
-    @(link_name = "raven_flowapi_page_start") c_raven_flowapi_page_start :: proc "c" (a0: u64, a1: u64, a2: u64) -> u64 ---
-    @(link_name = "raven_flowapi_release_next_owned") c_raven_flowapi_release_next_owned :: proc "c" (a0: u8, a1: u8, a2: u8) -> u8 ---
-    @(link_name = "raven_flowapi_release_permit") c_raven_flowapi_release_permit :: proc "c" (a0: u8, a1: u8, a2: u8) -> u8 ---
-    @(link_name = "raven_flowapi_slot_can_reserve") c_raven_flowapi_slot_can_reserve :: proc "c" (a0: u64, a1: u64) -> u8 ---
-    @(link_name = "raven_flowapi_slot_next_used") c_raven_flowapi_slot_next_used :: proc "c" (a0: u64, a1: u64) -> u64 ---
+    @(private, link_name = "raven_flowapi_page_accepted") c_raven_flowapi_page_accepted :: proc "c" (a0: u64, a1: u64, a2: u64) -> u8 ---
+    @(private, link_name = "raven_flowapi_page_count") c_raven_flowapi_page_count :: proc "c" (a0: u64, a1: u64, a2: u64) -> u64 ---
+    @(private, link_name = "raven_flowapi_page_start") c_raven_flowapi_page_start :: proc "c" (a0: u64, a1: u64, a2: u64) -> u64 ---
+    @(private, link_name = "raven_flowapi_release_next_owned") c_raven_flowapi_release_next_owned :: proc "c" (a0: u8, a1: u8, a2: u8) -> u8 ---
+    @(private, link_name = "raven_flowapi_release_permit") c_raven_flowapi_release_permit :: proc "c" (a0: u8, a1: u8, a2: u8) -> u8 ---
+    @(private, link_name = "raven_flowapi_slot_can_reserve") c_raven_flowapi_slot_can_reserve :: proc "c" (a0: u64, a1: u64) -> u8 ---
+    @(private, link_name = "raven_flowapi_slot_next_used") c_raven_flowapi_slot_next_used :: proc "c" (a0: u64, a1: u64) -> u64 ---
 }
 
 @(private)
