@@ -6,7 +6,7 @@ The expected commands are written out here from the recipes at 14d2441 and do
 not use the planner factories. No Odin, Lean, Quint or noko process runs.
 """
 from collections import Counter
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
 import json
@@ -315,7 +315,10 @@ class Plans(unittest.TestCase):
     def test_execution(self):
         for selector, wanted in (("durable", DURABLE), ("fanout", FANOUT), ("quick", QUICK)):
             record = Recorder()
-            work, log = execute(planner.plan(selector, BOTH), record)
+            policy = (nullcontext() if selector == "quick"
+                      else mock.patch.object(check_modes, "release", return_value=True))
+            with policy:
+                work, log = execute(planner.plan(selector, BOTH), record)
             expected = [c.replace("{work}", work).replace("{root}", str(ROOT))
                         for c in wanted if not c.startswith("odin/")]
             self.assertEqual([" ".join(argv) for argv, _ in record.calls], expected)
@@ -325,11 +328,13 @@ class Plans(unittest.TestCase):
             if selector != "quick":
                 self.assertIn("ok compile noko debug", log)
         record = Recorder()
-        _, log = execute(planner.plan("windows", BOTH), record)
+        with mock.patch.object(check_modes, "release", return_value=True):
+            _, log = execute(planner.plan("windows", BOTH), record)
         self.assertEqual(len(record.calls), len(DURABLE) + len(FANOUT) - 4 - sum(DUPLICATES.values()))
         self.assertEqual(log.count("s ok reuse "), 4)
 
-    def test_every_failure_stops_at_once(self):
+    @mock.patch.object(check_modes, "release", return_value=True)
+    def test_every_failure_stops_at_once(self, _release):
         steps = planner.plan("windows", BOTH)
         total = Recorder()
         execute(steps, total)
@@ -365,7 +370,8 @@ class Plans(unittest.TestCase):
         with self.assertRaisesRegex(runner.Failure, "no earlier success"):
             execute([s for s in planner.plan("windows", BOTH) if s.kind == "reuse"], Recorder())
 
-    def test_binary_pairs(self):
+    @mock.patch.object(check_modes, "release", return_value=True)
+    def test_binary_pairs(self, _release):
         steps = planner.plan("windows", BOTH)
         suites = [s for s in steps if s.needs]
         self.assertEqual(len(suites), 4)
@@ -449,6 +455,17 @@ class Plans(unittest.TestCase):
             with self.assertRaisesRegex(runner.Failure, "invalid focused target or selectors"):
                 execute([changed], record)
             self.assertEqual(record.calls, [])
+
+        self.assertEqual(focused.argv.count("-o:none"), 1)
+        changed = replace(focused, argv=tuple("-o:speed" if arg == "-o:none" else arg for arg in focused.argv))
+        self.assertNotEqual(changed.argv, focused.argv)
+        for both in (False, True):
+            policy = mock.patch.object(check_modes, "release", return_value=True) if both else nullcontext()
+            with self.subTest(both=both), policy:
+                record = Recorder()
+                with self.assertRaisesRegex(runner.Failure, "invalid focused target or selectors"):
+                    execute([changed], record)
+                self.assertEqual(record.calls, [])
 
     def test_host_inventory_rejects_equal_count_substitution(self):
         with scratch() as directory:
