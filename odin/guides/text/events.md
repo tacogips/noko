@@ -51,7 +51,7 @@ read-only view reports `replayed: false` for both original and redispatched rece
 result or the raw log to inspect redispatch lineage.
 
 Redispatch explicitly requests one new run of the rule named by an original webhook receipt. Use
-its source, an explicit matching catalog scope (`project` or `user`), and a retry key of 1–128 ASCII
+its source, an explicit matching catalog scope (`project` or `user`), and a retry key of 1 to 128 ASCII
 letters, digits, dots, underscores or hyphens. Use the exact key again to look up or recover that
 request. A different key requests another run. The same key with changed selected inputs, authority
 or grant is refused. File options, previews and other emit modifiers are unavailable in this form.
