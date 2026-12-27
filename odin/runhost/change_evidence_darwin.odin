@@ -189,6 +189,7 @@ change_stream :: proc(fd: posix.FD, b: ^Change_Budget) -> posix.DIR {
 	dir_fd := change_open(fd,".",true,b)
 	if dir_fd < 0 {return nil}
 	if change_tick(b) {
+		note_scan(i32(dir_fd))
 		stream := posix.fdopendir(dir_fd)
 		if stream != nil {return stream}
 		b.reason = .IO
@@ -248,7 +249,7 @@ change_root :: proc(workspace: Change_Workspace, b: ^Change_Budget) -> posix.FD 
 	}
 	cur: posix.FD = -1
 	for change_tick(b) {
-		cur = posix.open("/",{.DIRECTORY,.NOFOLLOW,.CLOEXEC,.NONBLOCK})
+		cur = sys_openat(posix.AT_FDCWD,"/",{.DIRECTORY,.NOFOLLOW,.CLOEXEC,.NONBLOCK})
 		if cur >= 0 || rh_errno()^ != EINTR {break}
 	}
 	if cur < 0 {
