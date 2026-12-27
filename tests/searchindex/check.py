@@ -45,7 +45,7 @@ SEEDS = 20
 STEPS = 30
 MUTANTS = ("partial_swap", "early_advance", "skip_grant", "premature_reclaim", "ignored_tombstone")
 # The unit tests of each counted package, and the ones each policy mutant fails.
-UNIT_TESTS = {"policy": 8, "package": 8, "searchcli": 48, "retrieval": 8, "operator": 48}
+UNIT_TESTS = {"policy": 8, "package": 8, "searchcli": 48, "retrieval": 8, "operator": 50}
 FAILED_TESTS = {"partial_swap": ("publish_requires_every_guard",),
                 "early_advance": ("publish_requires_every_guard", "only_a_publish_verdict_moves_the_head"),
                 "skip_grant": ("reads_need_head_scope_authority_and_fresh_vector",),
@@ -803,6 +803,26 @@ def narrowing_judgement(task, note, broad, narrow):
 
 
 def judgement_controls(require):
+    # Independently reviewed counts of the direct native tests in each package.
+    reviewed_counts = {"policy": 8, "package": 8, "searchcli": 48, "retrieval": 8, "operator": 50}
+    require(UNIT_TESTS == reviewed_counts,
+            f"unit test counts differ from the reviewed inventory: {UNIT_TESTS} != {reviewed_counts}")
+    summary = "Finished {} tests in 1ms. All tests were successful.\n"
+    for label, count in reviewed_counts.items():
+        expected = UNIT_TESTS[label]
+        require(transcripts.unit_verdict(0, summary.format(count), expected),
+                f"{label} refused the exact count of {count} tests")
+        for variant, reported in (("N-1", count - 1), ("N+1", count + 1)):
+            require(not transcripts.unit_verdict(0, summary.format(reported), expected),
+                    f"{label} accepted {variant} ({reported} tests)")
+
+    for variant, output in (
+            ("stale count of 48", summary.format(48)),
+            ("omitted count", "Finished tests in 1ms. All tests were successful.\n"),
+            ("missing summary", "")):
+        require(not transcripts.unit_verdict(0, output, UNIT_TESTS["operator"]),
+                f"operator accepted a {variant}")
+
     def done(keys, code=0):
         body = json.dumps({"results": [{"doc_key": key} for key in keys]}).encode()
         return types.SimpleNamespace(returncode=code, stdout=body)
