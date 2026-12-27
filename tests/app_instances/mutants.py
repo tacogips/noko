@@ -13,7 +13,6 @@ sys.path.append(str(ROOT / "tests/app_shell"))
 
 import check  # noqa: E402
 import harness  # noqa: E402
-import gate  # noqa: E402
 
 # The replay control of the shell's mutation controls, whose file has this name too.
 _spec = importlib.util.spec_from_file_location("app_shell_mutants", ROOT / "tests/app_shell/mutants.py")
@@ -48,6 +47,11 @@ def repeated_replay(directory):
 
 def dropped_create(directory, binaries):
     """Kill the product mutation by the precise worker outcome."""
+    # The shell harness loads this module by filename to inspect MUTANTS.
+    # Load the consumer only when executing the control, by its exact path.
+    spec = importlib.util.spec_from_file_location("app_instances_gate", Path(__file__).with_name("gate.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
     clean = binaries / "driver"
     before = check.private(directory / "creation-before")
     gate.profile_bootstrap_part(before, clean)
