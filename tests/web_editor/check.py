@@ -7,6 +7,7 @@ access probe, public consumer, Lean, native tests with exact counts in debug and
 speed, Quint witnesses and invariant, production replay with targeted mutants,
 and real CLI journeys. Every stage is a foreground command with a complete log.
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,14 @@ ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = "odin/webeditor/model.qnt"
 PROOF = "odin/webeditor/proofs/Bound.lean"
+RECEIPT_MODEL = "odin/webeditor/receipts.qnt"
+RECEIPT_REPLAY = "tests/web_editor/receipt_replay"
+RECEIPT_MUTATION_TRACE = "tests/web_editor/receipt-crossed-project.itf.json"
+RECEIPT_WITNESSES = {"crossedOwner": 4, "crossedProject": 3, "duplicate": 3, "capacity": 4,
+                     "branch": 7, "staleSettle": 4, "cancellation": 4, "issueCut": 5,
+                     "terminalCut": 6, "replyLoss": 6}
+RECEIPT_VECTORS = ["0,0,true", "127,32544,true", "128,32544,false", "127,32545,false",
+                   "18446744073709551615,18446744073709551615,false"]
 MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 REPLAY_DIR = "tests/web_editor/replay"
@@ -43,6 +52,7 @@ TESTS = {
         "editor_draft_launch_recovery", "editor_draft_save_recovery",
         "editor_jobs_interleave_and_cancel_only_their_target"]),
 }
+RECEIPT_TESTS = ("receipt_routes_are_canonical", "receipt_prefix_and_seal", "receipt_room_has_two_bounds")
 RUNS = ["create", "change", "stale", "staleAsset", "profile", "denied", "interrupt", "capacity",
         "evidence", "failure", "cancel", "isolation", "owner"]
 SEEDS = ["12345", "271828", "31337"]
@@ -163,6 +173,64 @@ def fits_rows(proof):
     return [",".join(row) for row in re.findall(r"^#guard fits (\d+) (\d+) (\d+) == (true|false)$", proof, re.M)]
 
 
+def receipt_evidence(run, work, proof):
+    traces = work / "receipt-traces"
+    traces.mkdir()
+    run("receipt-quint-check", [".raven/raven", "quint", "check", RECEIPT_MODEL])
+    run("receipt-quint-runs", ["quint", "test", RECEIPT_MODEL, "--main=receipts", "--match=_run$",
+                               "--backend", "rust", "--seed=12345", "--out-itf", traces / "{test}.itf.json"])
+    sizes = {traces / f"{name}_run.itf.json": size for name, size in RECEIPT_WITNESSES.items()}
+    if sorted(traces.glob("*.itf.json")) != sorted(sizes):
+        sys.exit("receipt witness traces differ from the required set")
+    for seed in SEEDS:
+        trace = traces / f"seed-{seed}.itf.json"
+        run(f"receipt-quint-seed-{seed}", ["quint", "run", RECEIPT_MODEL, "--main=receipts",
+                "--invariant=safe", "--max-samples=1000", "--max-steps=40", f"--seed={seed}",
+                "--backend", "rust", "--verbosity=1", "--out-itf", trace])
+        sizes[trace] = 41
+    for trace, count in sizes.items():
+        if len(json.loads(trace.read_text())["states"]) != count:
+            sys.exit(f"incorrect receipt replay row count for {trace.name}")
+    mutation_trace = ROOT / RECEIPT_MUTATION_TRACE
+    if json.loads(mutation_trace.read_text())["states"] != json.loads(
+            (traces / "crossedProject_run.itf.json").read_text())["states"]:
+        sys.exit("the minimized crossed project trace differs from its witness")
+    vectors = [",".join(row) for row in re.findall(r"^#guard receiptRoom (\d+) (\d+) == (true|false)$",
+                                                 proof, re.M)]
+    if vectors != RECEIPT_VECTORS:
+        sys.exit("the Lean receipt vectors differ from the pinned rows")
+
+    replay = work / "receipt-replay"
+    run("receipt-replay-build", ["odin", "build", RECEIPT_REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
+    run("receipt-replay", [replay, *sizes], record=f"receipt replay {len(sizes)} traces {sum(sizes.values())} rows")
+    run("receipt-vectors", [replay, "vectors", *vectors], record=f"receipt vectors {len(vectors)}")
+    tree = work / "mutant-receipt-inode"
+    package = tree / "odin/webeditor"
+    package.mkdir(parents=True)
+    for path in (ROOT / "odin/webeditor").glob("*.odin"):
+        if not path.name.endswith("_test.odin"):
+            shutil.copyfile(path, package / path.name)
+    driver = tree / RECEIPT_REPLAY
+    driver.mkdir(parents=True)
+    shutil.copyfile(ROOT / RECEIPT_REPLAY / "main.odin", driver / "main.odin")
+    source = package / "receipts.odin"
+    original = source.read_bytes()
+    anchor = b"r.device != device || r.inode != inode"
+    if original.count(anchor) != 1:
+        sys.exit("the receipt inode mutant no longer names one production decision")
+    mutant = work / "receipt-inode"
+    source.write_bytes(original.replace(anchor, b"r.device != device"))
+    command = ["odin", "build", driver, *check_modes.plain(), "-vet", f"-out:{mutant}"]
+    try:
+        run("receipt-inode-build", command)
+        run("receipt-inode-killed", [mutant, mutation_trace],
+            divergence=mismatch_line(mutation_trace, 2, "status", "corrupt_storage", "ok"))
+    finally:
+        source.write_bytes(original)
+    run("receipt-inode-restored-build", command)
+    run("receipt-inode-restored", [mutant, mutation_trace], record="receipt replay 1 traces 3 rows")
+
+
 def read_log(path):
     """A log as it was written: CR and CRLF are not read as LF."""
     with path.open("r", encoding="utf-8", errors="replace", newline="") as log:
@@ -208,6 +276,11 @@ def host_tests(run, work, modes):
             text, _ = test_run(run, f"test-{package}-{mode}", binary, selected, len(names))
             if not one_summary(text, len(names)):
                 sys.exit(f"{package} {mode} did not finish {len(names)} tests")
+            if package == "webeditor":
+                receipt_names = [f"webeditor.{name}" for name in RECEIPT_TESTS]
+                text, _ = test_run(run, f"test-receipts-{mode}", binary, receipt_names, len(receipt_names))
+                if not one_summary(text, len(receipt_names)):
+                    sys.exit(f"receipt tests in {mode} did not finish successfully")
             if package == "webhost":
                 for single in DRAFT_RECOVERY:
                     text, _ = test_run(run, f"test-{single}-{mode}", binary, [single], 1)
@@ -292,12 +365,14 @@ def check_host_tests():
     expected = {(path, f"-o:{mode}"): [tuple(f"{package}.{name}" for name in names)]
                 for path, (package, names) in TESTS.items() for mode in modes}
     for mode in modes:
+        expected[("odin/webeditor", f"-o:{mode}")].append(tuple(f"webeditor.{name}" for name in RECEIPT_TESTS))
+        expected[("odin/webeditor", f"-o:{mode}")].sort()
         expected[("odin/webhost", f"-o:{mode}")] += [
             ("webhost.editor_draft_launch_recovery",), ("webhost.editor_draft_save_recovery",)]
         expected[("odin/webhost", f"-o:{mode}")].sort()
     launched = test_launches(good.test_commands())
     sizes = sorted(len(selection) for selections in launched.values() for selection in selections)
-    if launched != expected or sizes != [1] * (2 * len(modes)) + [4] * len(modes) + [6] * len(modes):
+    if launched != expected or sizes != [1] * (2 * len(modes)) + [3] * len(modes) + [4] * len(modes) + [6] * len(modes):
         sys.exit(f"editor test launches {launched}")
     for fault in ("build-test-webhost-none", "selection"):
         if not stopped(lambda fault=fault: host_tests(scripted(fault=fault), work, modes)):
@@ -313,6 +388,17 @@ def check_host_tests():
                for command in good.test_commands()]
     if test_launches(dropped) == expected:
         sys.exit("a dropped test name was not noticed")
+    for mode in modes:
+        label = f"test-receipts-{mode}"
+
+        duplicate = scripted()
+
+        def repeated(name, command, expect=(0,)):
+            text = duplicate(name, command, expect)
+            return text + "\n" + text if name == label else text
+
+        if not stopped(lambda: host_tests(repeated, work, modes)):
+            sys.exit("a repeated receipt result was accepted")
     launch = "-tests:webhost.editor_draft_launch_recovery"
     save = "-tests:webhost.editor_draft_save_recovery"
     commands = good.test_commands()
@@ -465,6 +551,7 @@ def main():
     deps("cmd", "odin/cmd/noko", require=["odin/webcli", "odin/webhost", "odin/webeditor"])
     deps("consumer", "tests/web_editor/consumer", require=["odin/webeditor"], forbid=outer)
     deps("replay", "tests/web_editor/replay", require=["odin/webeditor"], forbid=outer)
+    deps("receipt-replay", RECEIPT_REPLAY, require=["odin/webeditor"], forbid=outer)
 
     run("private-probe", ["odin", "build", str(Path(PRIVATE_PROBE).parent), *check_modes.plain(), "-vet",
                           "-max-error-count:20", f"-out:{work}/probe-private"],
@@ -479,6 +566,12 @@ def main():
     for path, (package, names) in TESTS.items():
         sources = "".join(p.read_text() for p in (ROOT / path).glob("*_test.odin"))
         declared = re.findall(r"^@\(test\)\n(\w+) ::", sources, re.M)
+        if package == "webeditor":
+            union = sorted([*names, *RECEIPT_TESTS])
+            exact = declared_tests(sorted((ROOT / path).glob("*_test.odin")))
+            if exact is None or sorted(exact) != union:
+                sys.exit(f"test list of {package} differs from its sources: {exact}")
+            continue
         missing = set(names) - set(declared)
         # The host package also holds the listener tests counted by verify:web-bootstrap.
         extra = set(declared) - set(names)
@@ -548,6 +641,8 @@ def main():
         run(f"mutant-build-{name}", ["odin", "build", consumer, *check_modes.plain(), f"-out:{exe}"])
         trace = traces / f"{witness}_run.itf.json"
         run(f"mutant-{name}", [exe, trace], divergence=mismatch_line(trace, *divergence))
+
+    receipt_evidence(run, work, proof)
 
     binaries = []
     for mode, option in MODES.items():

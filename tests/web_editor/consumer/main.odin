@@ -37,6 +37,16 @@ main :: proc() {
 	route := we.match("GET", "/api/v1/workflow-editor/launches/abc")
 	check(route.op == .Launch_Status && we.text(&route.a) == "abc", "route")
 	check(we.match("GET", "/api/v1/workflow-editor/launches/abc?x").op == .None, "query")
+	LABEL :: "r0123456789abcdef0123456789abcdef"
+	RECORD :: "/api/v1/workflow-editor/recorded-launches/" + LABEL
+	RECEIPT :: "/api/v1/workflow-editor/receipts/" + LABEL
+	route = we.match("POST", RECORD)
+	check(route.op == .Recorded_Start && we.op_is_post(route.op) && we.text(&route.a) == LABEL, "recorded route")
+	route = we.match("GET", RECEIPT)
+	check(route.op == .Receipt_Read && !we.op_is_post(route.op) && we.text(&route.a) == LABEL, "receipt route")
+	check(we.match("POST", RECEIPT).op == .None && we.match("GET", RECORD).op == .None, "receipt verbs")
+	check(we.match("GET", RECEIPT + "/step").op == .None && we.match("GET", RECEIPT + "?x").op == .None,
+	      "receipt aliases")
 	body := `{"expectedRevision":"r"}`
 	request, ok := we.decode_request(transmute([]u8)body, {.Expected_Revision}, {.Expected_Revision})
 	check(ok && we.text(&request.revision) == "r", "request")

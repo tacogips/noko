@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -46,6 +48,8 @@ def check(condition, what):
 ROUTES = (
     (r"workflow-editor/(definition|node-settings|launches)", None),
     (r"workflows/sources/[a-z0-9_-]+/editable-copy", None),
+    (r"workflow-editor/recorded-launches/[^/]+", "workflow-editor/recorded-launches/{id}"),
+    (r"workflow-editor/receipts/[^/]+", "workflow-editor/receipts/{id}"),
     (r"workflow-editor/launches/[^/]+", "workflow-editor/launches/{id}"),
     (r"workflow-editor/runs/[^/]+", "workflow-editor/runs/{id}"),
     (r"workflow-editor/runs/[^/]+/steps/[^/]+", "workflow-editor/runs/{id}/steps/{execution}"),
@@ -387,6 +391,113 @@ def edited_runs(server, one, two):
     return found[0][1], found[1][1]
 
 
+def receipt_checked(value, expected):
+    check(isinstance(value, dict) and value == expected, "receipt projection")
+    check(all(type(row["ordinal"]) is int for row in value["executions"]), "receipt ordinal type")
+
+
+def receipt_journey(work, binary):
+    f = Fixture(work, binary, "receipts")
+    f.source("demo", workflow("demo"))
+    f.source("broken", workflow("broken", failing=True))
+    mount = ["--profile", "team", "--editor-root", str(f.projects)]
+    prefix = "workflow-editor/"
+    remembered = []
+
+    def run(server, source, state, steps):
+        label = "r" + secrets.token_hex(16)
+        revision = server.copy_node(source)[0]
+        body = {"sourceId": source, "expectedRevision": revision}
+        start = prefix + "recorded-launches/" + label
+        receipt = prefix + "receipts/" + label
+        launch = admitted(server.post(start, body, 202), source, revision)
+        check(set(launch) == {"launchId", "sessionId", "sourceId", "workflowId", "revision",
+                              "state", "receiptId"} and launch["receiptId"] == label, "receipt acceptance")
+        check(server.finish(launch) == state, "recorded run state")
+        path, live = server.evidence(launch, state)
+        check(path == steps, "recorded executed path")
+        rows = [{"ordinal": i, "stepId": step, "nodeId": NODES[step], "outcome": outcome}
+                for i, (step, outcome) in enumerate(path, 1)]
+        expected = {"receiptId": label, "sourceId": source, "workflowId": source, "revision": revision,
+                    "state": state, "executions": rows}
+        receipt_checked(server.get(receipt), expected)
+        server.post(start, body, 409)
+        remembered.append((receipt, expected, launch, live))
+
+    one = [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")]
+    two = [("choose", "succeeded"), ("two", "succeeded")]
+    with Server(f, *mount, "--editor-write") as server:
+        server.create("demo")
+        server.create("broken")
+        server.settings("demo", choice=1)
+        run(server, "demo", "succeeded", one)
+        server.settings("demo", restore=True)
+        run(server, "demo", "succeeded", two)
+        run(server, "broken", "failed", [("choose", "succeeded"), ("two", "failed")])
+        receipt, expected, launch, live = remembered[0]
+        post = prefix + "recorded-launches/r" + secrets.token_hex(16)
+        body = {"sourceId": "demo", "expectedRevision": server.copy_node("demo")[0]}
+        for field in ("Origin:", "X-Noko-CSRF:"):
+            server.post(post, body, 403, [h for h in server.headers() if not h.startswith(field)])
+        server.post(post, {**body, "expectedRevision": "0" * 64}, 409)
+        data = json.dumps(body).encode()
+        lines = [f"POST {BASE}{post} HTTP/1.1", f"Host: 127.0.0.1:{server.port}",
+                 *server.headers(), f"Content-Length: {len(data)}"]
+        with server.open() as sock:
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + data)
+            sock.shutdown(socket.SHUT_WR)
+        lost = post.replace("recorded-launches/", "receipts/")
+        for _ in range(600):
+            status, _, reply = server.raw("GET", BASE + lost, ["X-Noko-Profile: team"])
+            check(status in (200, 404), "lost reply lookup")
+            if status == 200 and decoded(reply)["state"] == "succeeded":
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("lost reply history never settled")
+        receipt_checked(decoded(reply), {**remembered[1][1], "receiptId": lost.rsplit("/", 1)[1]})
+        server.post(post, body, 409)
+        for record in f.team.glob(".editor-receipt-*"):
+            for secret in (CANARY, server.token, launch["launchId"], launch["sessionId"],
+                           *(entry["executionId"] for entry in live["executions"])):
+                check(secret.encode() not in record.read_bytes(), "private receipt bytes")
+        server.stop()
+
+    with Server(f, *mount) as server:
+        for receipt, expected, launch, live in remembered:
+            for _ in range(2):
+                receipt_checked(server.get(receipt), expected)
+            server.get(prefix + "launches/" + launch["launchId"], 404)
+            server.get(prefix + "runs/" + launch["sessionId"], 404)
+            for row in live["executions"]:
+                server.get(prefix + f"runs/{launch['sessionId']}/steps/{row['executionId']}", 404)
+            check(server.raw("GET", BASE + receipt + "/" + launch["sessionId"],
+                             ["X-Noko-Profile: team"])[0] == 404, "crossed receipt path")
+            server.get(prefix + "receipts/" + launch["sessionId"], 404)
+        for headers in ([], ["X-Noko-Profile: other"]):
+            check(server.raw("GET", BASE + receipt, headers)[0] == 409, "receipt profile refusal")
+        server.post(post, body, 403)
+        record = next(f.team.glob(".editor-receipt-*.rec"))
+        prior = record.read_bytes()
+        record.write_bytes(prior[:-1])
+        server.get(receipt, 500)
+        record.write_bytes(prior)
+        moved = f.projects / "moved"
+        f.team.rename(moved)
+        f.private_dir(f.team)
+        for record in moved.glob(".editor-receipt-*"):
+            shutil.copyfile(record, f.team / record.name)
+            (f.team / record.name).chmod(0o600)
+        server.get(receipt, 503)
+        server.stop()
+    with Server(f, *mount) as server:
+        server.get(receipt, 500)
+        server.stop()
+    with Server(f, "--profile", "team") as server:
+        server.get(receipt, 404)
+        server.stop()
+
+
 def journey(work, binary):
     f = Fixture(work, binary, "journey")
     demo = f.source("demo", workflow("demo"))
@@ -456,6 +567,7 @@ def journey(work, binary):
         server.stop()
     check((demo.read_bytes(), broken.read_bytes()) == originals, "sources changed")
     check(sorted(p.name for p in (f.team / "copies").iterdir()) == ["broken.rec", "demo.rec"], "residue")
+    receipt_journey(work, binary)
 
 
 def read_only_and_default(work, binary):

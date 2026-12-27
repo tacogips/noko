@@ -772,6 +772,21 @@ def usage_budget(cli):
               and scripted.budgeted(seen[0][1]), "control: the usage budget")
 
 
+def receipt_projections(cli):
+    rows = [{"ordinal": 1, "stepId": "choose", "nodeId": "pick", "outcome": "succeeded"},
+            {"ordinal": 2, "stepId": "one", "nodeId": "keep", "outcome": "succeeded"}]
+    expected = {"receiptId": "r" + "0" * 32, "sourceId": "demo", "workflowId": "demo",
+                "revision": "0" * 64, "state": "succeeded", "executions": rows}
+    cli.receipt_checked(json.loads(json.dumps(expected)), expected)
+    for changed in ({**expected, "executions": [rows[0], {**rows[1], "stepId": "two"}]},
+                    {**expected, "executions": rows[:1]},
+                    {**expected, "executions": rows[::-1]},
+                    {**expected, "sessionId": "1" * 32},
+                    {**expected, "executions": [{**rows[0], "output": cli.CANARY}, rows[1]]}):
+        error = raised(lambda: cli.receipt_checked(changed, expected))
+        cli.check(scripted.silent(error, "receipt projection"), "control: altered receipt")
+
+
 def check_editor(cli):
     announcements(cli)
     http_replies(cli)
@@ -791,3 +806,4 @@ def check_editor(cli):
     legacy_profile(cli)
     framing_replies(cli)
     graphs(cli)
+    receipt_projections(cli)

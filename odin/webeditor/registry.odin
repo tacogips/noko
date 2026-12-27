@@ -109,6 +109,11 @@ reserve :: proc(r: ^Registry, launch, session: Token, source, workflow: string, 
 	return slot, .Accepted
 }
 
+// Preflight a token before issuing work to the scheduler.
+execution_token_available :: proc(r: ^Registry, id: Token) -> bool {
+	return !r.revoked && !token_used(r, id)
+}
+
 // Record the start of one actual execution.
 issue :: proc(r: ^Registry, slot: int, id: Token, step, node: string) -> (ticket: Ticket, ok: bool) {
 	if r.revoked || slot < 0 || slot >= r.count {return}

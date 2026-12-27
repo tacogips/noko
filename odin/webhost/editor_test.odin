@@ -65,7 +65,7 @@ project_remove ::proc(p: ^Project) {
 	_ = posix.rmdir(cstring(&p.root[0]))
 }
 
-@(private = "file")
+@(private)
 call :: proc(t: ^testing.T, e: ^Editor, method, target, body: string, want: int) -> string {
 	route := we.match(method, target)
 	testing.expect(t, route.op != .None)
@@ -75,7 +75,7 @@ call :: proc(t: ^testing.T, e: ^Editor, method, target, body: string, want: int)
 	return strings.to_string(out)
 }
 
-@(private = "file")
+@(private)
 field :: proc(reply, name: string) -> string {
 	key := strings.concatenate({`"`, name, `":"`}, context.temp_allocator)
 	at := strings.index(reply, key)
@@ -84,10 +84,10 @@ field :: proc(reply, name: string) -> string {
 	return rest[:max(strings.index_byte(rest, '"'), 0)]
 }
 
-@(private = "file")
+@(private)
 COPY_PATH :: "/api/v1/workflows/sources/demo/editable-copy"
 
-@(private = "file")
+@(private)
 revision_of :: proc(t: ^testing.T, e: ^Editor, view: string) -> string {
 	body := strings.concatenate({`{"sourceId":"demo","view":"`, view, `"}`}, context.temp_allocator)
 	return field(call(t, e, "POST", "/api/v1/workflow-editor/definition", body, 200), "revision")
@@ -275,6 +275,7 @@ editor_publication_failures_keep_source_and_recover :: proc(t: ^testing.T) {
 
 @(test)
 editor_jobs_interleave_and_cancel_only_their_target :: proc(t: ^testing.T) {
+	editor_receipt_cases(t)
 	project: Project
 	root := project_make(t, &project)
 	defer project_remove(&project)

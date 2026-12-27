@@ -33,6 +33,7 @@ Run :: struct {
 	plan:   ^fr.Plan,
 	sched:  fr.Sched,
 	output: string, // borrows the plan
+	receipt: ^Receipt_Owner,
 }
 
 @(private)
@@ -111,7 +112,9 @@ editor_close :: proc(e: ^Editor) {
 	if e == nil {return}
 	drafts_stop(e)
 	we.drain(e.registry)
-	for &run in e.runs {
+	for &run, slot in e.runs {
+		if e.registry.sessions[slot].state == .Cancelled {receipt_cancelled(e, slot)}
+		receipt_release(e, &run)
 		fr.plan_release(&run.plan)
 	}
 	allocator := e.allocator
@@ -496,13 +499,28 @@ new_token :: proc() -> (out: we.Token, ok: bool) {
 }
 
 @(private)
-op_launch :: proc(e: ^Editor, project: i32, request: ^we.Request, out: ^strings.Builder) -> we.Status {
+op_launch :: proc(e: ^Editor, project: i32, request: ^we.Request, out: ^strings.Builder, label := "") -> we.Status {
+	owner: ^Receipt_Owner
+	if label != "" {
+		prepared: we.Status
+		owner, prepared = receipt_reserve(e, project, label)
+		if prepared != .Ok {return prepared}
+	}
+	moved := false
+	defer if owner != nil && !moved {free(owner, e.allocator)}
 	source := we.text(&request.source)
 	c, status := load_copy(e, project, source)
 	if status != .Ok {return status}
 	defer copy_release(e, c)
 	revision := we.copy_revision(e.grant.profile, source, c.record.base, c.record.counter, c.record.current)
 	if we.text(&request.revision) != string(revision[:]) {return .Conflict}
+	if owner != nil {
+		steps := u64(c.current.n_steps)
+		if !we.fits(steps, 0, we.EXECUTIONS) ||
+		   !we.fits(512, steps * we.RECEIPT_ROW_MAX, we.RECEIPT_LIMIT) ||
+		   !receipt_reply_room(out, we.RECORDED_REPLY_MAX) {return .Unavailable}
+		owner.snapshot.source, owner.snapshot.revision = we.small(source), revision
+	}
 	launch, first := new_token()
 	session, second := new_token()
 	if !first || !second {return .Unavailable}
@@ -510,10 +528,24 @@ op_launch :: proc(e: ^Editor, project: i32, request: ^we.Request, out: ^strings.
 	if !ready {return .Unavailable}
 	slot, reserved := we.reserve(e.registry, launch, session, source, source, revision)
 	if reserved != .Accepted {return reserved}
+	if owner != nil {
+		owner.generation, owner.registry_slot, owner.run_id = e.registry.generation, slot, sched.run_id
+		published := receipt_publish_snapshot(e, project, owner, true)
+		if published != .Ok {
+			e.registry.sessions[slot] = {}
+			e.registry.count -= 1
+			return published
+		}
+	}
 	// The job takes the accepted snapshot.
-	e.runs[slot] = {plan = c.current, sched = sched}
+	e.runs[slot] = {plan = c.current, sched = sched, receipt = owner}
+	moved = true
 	c.current = nil
-	we.launch_body(out, &e.registry.sessions[slot])
+	if owner == nil {
+		we.launch_body(out, &e.registry.sessions[slot])
+	} else {
+		we.recorded_launch_body(out, &e.registry.sessions[slot], label)
+	}
 	return .Accepted
 }
 
@@ -526,9 +558,16 @@ editor_advance :: proc(e: ^Editor) -> (busy: bool) {
 		if run.plan == nil {continue}
 		session := &e.registry.sessions[slot]
 		if !we.terminal(session.state) {
-			advance_run(e, &run, slot)
+			if run.receipt == nil {
+				advance_run(e, &run, slot)
+			} else if !receipt_advance(e, &run, slot) {
+				fr.sched_stop(&run.sched, .Cancelled)
+				receipt_release(e, &run)
+				_ = we.cancel(e.registry, e.registry.generation, session.session)
+			}
 		}
 		if we.terminal(session.state) {
+			receipt_release(e, &run)
 			run.output = ""
 			fr.plan_release(&run.plan)
 		} else {
@@ -552,12 +591,7 @@ advance_run :: proc(e: ^Editor, run: ^Run, slot: int) {
 		_ = we.cancel(e.registry, e.registry.generation, e.registry.sessions[slot].session)
 		return
 	}
-	succeeded := true
-	#partial switch fr.plan_node_kind(run.plan, ticket.step) {
-	case .Literal: run.output = fr.plan_literal(run.plan, ticket.step)
-	case .Pass: // the previous output passes through
-	case: succeeded = false
-	}
+	succeeded := evaluate_run(run, ticket.step)
 	if succeeded {
 		route := fr.plan_route(run.plan, ticket.step, transmute([]u8)run.output)
 		succeeded = fr.sched_settle_success(&run.sched, ticket, route)
@@ -567,10 +601,27 @@ advance_run :: proc(e: ^Editor, run: ^Run, slot: int) {
 	_ = we.settle(e.registry, owned, succeeded, fr.sched_terminal(&run.sched))
 }
 
+@(private)
+evaluate_run :: proc(run: ^Run, step: u32) -> bool {
+	#partial switch fr.plan_node_kind(run.plan, step) {
+	case .Literal: run.output = fr.plan_literal(run.plan, step)
+	case .Pass: // the previous output passes through
+	case: return false
+	}
+	return true
+}
+
 // Owner API only: there is no cancel route.
 @(private)
 editor_cancel :: proc(e: ^Editor, session: we.Token) -> bool {
-	return we.cancel(e.registry, e.registry.generation, session)
+	if !we.cancel(e.registry, e.registry.generation, session) {return false}
+	for slot in 0 ..< e.registry.count {
+		if e.registry.sessions[slot].session == session {
+			receipt_cancelled(e, slot)
+			break
+		}
+	}
+	return true
 }
 
 // Decode, authorize, lock and run one matched operation. The reply body is
@@ -608,9 +659,11 @@ editor_operate :: proc(e: ^Editor, route: ^we.Route, profile: string, body: []u8
 		if .Choice in request.present {change = {.Choose, request.choice}}
 		if .Restore in request.present {change = {kind = .Restore}}
 		writes = change.kind != .Read
-	case .Launch_Start:
+	case .Launch_Start, .Recorded_Start:
 		request, ok = we.decode_request(body, {.Source_Id, .Expected_Revision}, {.Source_Id, .Expected_Revision})
 		writes = true
+	case .Receipt_Read:
+		ok = len(body) == 0
 	case .Launch_Status, .Run_Evidence, .Step_Evidence:
 	case .Draft_Start, .Draft_Status, .Draft_Edit, .Draft_Save, .Draft_Discard: return .Missing // handled above
 	}
@@ -627,6 +680,8 @@ editor_operate :: proc(e: ^Editor, route: ^we.Route, profile: string, body: []u8
 	case .Editable_Copy: return op_copy(e, project, we.text(&route.a), &request, out)
 	case .Node_Settings: return op_settings(e, project, &request, change, out)
 	case .Launch_Start: return op_launch(e, project, &request, out)
+	case .Recorded_Start: return op_launch(e, project, &request, out, we.text(&route.a))
+	case .Receipt_Read: return op_receipt(e, project, we.text(&route.a), out)
 	case .Launch_Status:
 		s, found := we.find_launch(e.registry, we.text(&route.a))
 		if !found {return .Missing}
