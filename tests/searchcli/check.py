@@ -14,12 +14,15 @@ effects and an independently generated corpus compared with a brute-force
 reference. Complete logs and metrics stay under .raven. Scratch is private
 (RAVEN_RUN_DIR); nothing is deleted here."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import re
+import select
 import statistics
 import stat
 import subprocess
@@ -193,10 +196,13 @@ def main():
                              "-o:none", "-debug", f"-out:{debug}"])
     fixture = work / "fixture"
     run("build-fixture", ["odin", "build", TESTS / "fixture", "-vet", check_modes.tool(), f"-out:{fixture}"])
+    controlled_fixture = work / "fixture-read-barrier"
+    run("build-fixture-read-barrier", ["odin", "build", TESTS / "fixture", "-vet", check_modes.tool(),
+                                      "-define:WORKBOARD_READ_BARRIER=true", f"-out:{controlled_fixture}"])
     run("operator-discovery", [sys.executable, "-B", ROOT / "odin/operator/tests/check.py", noko])
     metrics = {"binaries": {}}
     for label, binary in check_modes.select((("debug", debug), ("speed", noko))):
-        cases = Cases(binary, fixture, work / ("cases-" + label), evidence)
+        cases = Cases(binary, fixture, work / ("cases-" + label), evidence, controlled_fixture)
         cases.run_all()
         metrics["binaries"][label] = cases.metrics
         require(not cases.fails, f"{label} CLI failures:\n" + "\n".join(cases.fails))
@@ -239,6 +245,7 @@ def tree(root):
 
 
 SEARCH_BUSY = b"noko search: error: a store is busy\n"
+RACE_TIMEOUT = 120
 
 
 def race_rows(tasks):
@@ -284,17 +291,141 @@ def successful_overlap(reads):
     return sum(problem is None and code == 0 and overlap for problem, code, overlap in reads)
 
 
+def committed_id(result):
+    match = re.fullmatch(rb"ok ([1-9][0-9]*)\n", result.stdout)
+    return int(match[1]) if result.returncode == 0 and match and not result.stderr else None
+
+
+def exact_busy(result):
+    return result.returncode == 1 and not result.stdout and result.stderr == SEARCH_BUSY
+
+
+@contextmanager
+def race_pipe():
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb", buffering=0) as receive, os.fdopen(writer, "wb", buffering=0) as send:
+        yield receive, send
+
+
+@dataclass(frozen=True)
+class RaceCall:
+    result: subprocess.CompletedProcess
+    pid: int
+    start_ns: int
+    spawned_ns: int
+    end_ns: int
+
+
+@dataclass(frozen=True)
+class RaceRound:
+    title: str
+    writer: RaceCall
+    reads: tuple
+    quiet: RaceCall
+    events: tuple = ()
+
+
+def controlled_order(round_):
+    if len(round_.reads) != 2 or [event[0] for event in round_.events] != ["L", "U", "R", "EOF", "G"]:
+        return False
+    writer = round_.writer
+    refused, success = round_.reads
+    if len({writer.pid, refused.pid, success.pid}) != 3:
+        return False
+    if any(pid != writer.pid for _, _, pid in round_.events):
+        return False
+    locked, unlock, ready, eof, go = (ns for _, ns, _ in round_.events)
+    return (writer.start_ns < writer.spawned_ns < locked
+            < refused.start_ns < refused.spawned_ns < refused.end_ns < unlock
+            < ready < eof < success.start_ns < success.spawned_ns < success.end_ns < go < writer.end_ns)
+
+
+def judge_race(rounds, initial, final, *, free_count, controlled_count):
+    """Recompute the commit chain, observations and witness from process evidence."""
+    committed = dict(initial)
+    reports, outcomes, failures = [], [], []
+    if len(rounds) != free_count + controlled_count:
+        failures.append("cardinality")
+    for i, round_ in enumerate(rounds):
+        controlled = i >= free_count
+        writer = round_.writer
+        pre = race_rows(committed)
+        task_id = committed_id(writer.result)
+        if task_id is None or task_id in committed:
+            failures.append(f"{i}: commit")
+        else:
+            committed[task_id] = round_.title
+        post = race_rows(committed)
+        if len(round_.reads) != 2:
+            failures.append(f"{i}: read cardinality")
+        if (controlled and not controlled_order(round_)) or (not controlled and round_.events):
+            failures.append(f"{i}: protocol")
+        observations = []
+        for slot, call in enumerate(round_.reads):
+            done = call.result
+            overlap = call.start_ns < writer.end_ns and writer.start_ns < call.end_ns
+            if controlled:
+                allowed = (pre,)
+                allow_busy = slot == 0 and overlap
+            else:
+                allowed = (pre, post) if overlap else (pre,) if call.end_ns <= writer.start_ns else (post,)
+                allow_busy = overlap
+            problem = race_verdict(done, allowed, allow_busy)
+            if controlled and slot == 0 and not exact_busy(done):
+                problem = "refusal"
+            outcomes.append((problem, done.returncode, overlap))
+            observation = {"allowed": allowed, "overlap": overlap, "exit": done.returncode, "verdict": problem}
+            if problem is not None:
+                failures.append(f"{i}: read {slot}: {problem}")
+            elif done.returncode == 0:
+                empty = subprocess.CompletedProcess(done.args, 0, b'{"results":[]}', done.stderr)
+                old_clean = old_race_verdict(done)
+                old_fault = old_race_verdict(empty)
+                new_fault = race_verdict(empty, allowed, allow_busy)
+                observation["empty_control"] = {"old_clean": old_clean, "old_fault": old_fault,
+                                                "new_clean": problem, "new_fault": new_fault}
+                if not (old_clean and old_fault and new_fault == "empty"):
+                    failures.append(f"{i}: empty-success control")
+            observations.append(observation)
+        quiet_problem = race_verdict(round_.quiet.result, (post,), False)
+        if quiet_problem is not None:
+            failures.append(f"{i}: quiescent: {quiet_problem}")
+        if round_.quiet.start_ns <= max([writer.end_ns, *(call.end_ns for call in round_.reads)]):
+            failures.append(f"{i}: quiescent order")
+        reports.append({"committed_id": task_id, "pre": pre, "post": post, "reads": observations,
+                        "quiescent": quiet_problem})
+
+    expected = race_rows(committed)
+    final_problem = race_verdict(final.result, (expected,), False)
+    if final_problem is not None or len(committed) != len(initial) + free_count + controlled_count:
+        failures.append(f"final inventory: {final_problem}")
+    if rounds and final.start_ns <= rounds[-1].quiet.end_ns:
+        failures.append("final order")
+    overlapping = successful_overlap(outcomes)
+    if overlapping == 0:
+        failures.append("no successful overlapping CLI read")
+    return {
+        "successful": sum(problem is None and code == 0 for problem, code, _ in outcomes),
+        "refused": sum(problem is None and code == 1 for problem, code, _ in outcomes),
+        "overlapping_successful": overlapping,
+        "free_overlapping_successful": successful_overlap(outcomes[:2 * free_count]),
+        "committed": committed, "rounds": reports, "failures": failures,
+    }
+
+
 class Cases:
     """Runs the CLI against private stores. Failures are collected, never raised."""
 
-    def __init__(self, noko, fixture, base, evidence):
+    def __init__(self, noko, fixture, base, evidence, controlled_fixture=None):
         self.noko, self.fixture, self.evidence = Path(noko), Path(fixture), evidence
+        self.controlled_fixture = controlled_fixture
         self.base = Path(os.path.realpath(base)) if base.exists() else self.mk(base)
         self.fails = []
         self.metrics = {"cases": 0, "latency_ms": []}
         self.home = self.mk(self.base / "home")
         self.cwd = self.mk(self.base / "cwd")
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "TMPDIR": str(self.base),
+                    "TMP": str(self.base), "TEMP": str(self.base),
                     "ANTHROPIC_API_KEY": "CANARY-secret", "NOKO_CANARY": "CANARY-secret"}
         self.count = 0
 
@@ -710,34 +841,18 @@ class Cases:
         evidence = Path(tempfile.mkdtemp(prefix="race.", dir=self.evidence))
         query = [str(self.noko), "search", *self.board_args(),
                  "--scope", "tasks", "--limit", "50", "--output", "json", "quartzneedle"]
-        committed = {initial_id: "quartzneedle task"}
-        outcomes = []
+        initial = {initial_id: "quartzneedle task"}
+        committed = dict(initial)
         rounds = []
 
-        def timed(argv, tag):
-            start = time.monotonic_ns()
-            with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=self.env, cwd=self.cwd) as process:
-                try:
-                    stdout, stderr = process.communicate(timeout=120)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    stdout, stderr = process.communicate()
-                    timed_out = True
-                else:
-                    timed_out = False
-                end = time.monotonic_ns()
-            (evidence / f"{tag}.stdout").write_bytes(stdout)
-            (evidence / f"{tag}.stderr").write_bytes(stderr)
-            (evidence / f"{tag}.json").write_text(json.dumps({"argv": argv, "start_ns": start,
-                "end_ns": end, "exit": process.returncode, "timed_out": timed_out}))
-            if timed_out:
-                raise RuntimeError(f"{tag} timed out")
-            return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr), start, end
+        def timed(argv, tag, deadline=None):
+            if deadline is None:
+                deadline = time.monotonic() + RACE_TIMEOUT
+            with self.race_child(evidence, argv, tag) as (process, record):
+                return self.collect_race_child(process, record, deadline)
 
         with ThreadPoolExecutor(max_workers=3) as workers:
             for round_num in range(6):
-                pre = race_rows(committed)
                 title = f"racing quartzneedle {round_num}"
                 spec = self.base / f"race-{round_num}.tsv"
                 spec.write_text(f"task\ttopic:ops\t{title}\n")
@@ -747,10 +862,9 @@ class Cases:
                     for attempt in range(20):
                         outcome = timed([str(self.fixture), str(self.board), str(self.know), str(spec)],
                                         f"{round_num}-writer-{attempt}")
-                        done, _, _ = outcome
-                        match = re.fullmatch(rb"ok ([1-9][0-9]*)\n", done.stdout)
-                        if done.returncode == 0 and match and not done.stderr:
-                            return (int(match[1]), *outcome)
+                        done = outcome.result
+                        if committed_id(done) is not None:
+                            return outcome
                         # With a one-line spec, a Busy from board.apply reports no commit.
                         if done.returncode != 1 or done.stdout != b"Busy\n" or done.stderr:
                             raise RuntimeError(f"writer returned {done.returncode}, {done.stdout!r}, {done.stderr!r}")
@@ -767,7 +881,8 @@ class Cases:
                 jobs = [workers.submit(launch_job, writer)]
                 jobs.extend(workers.submit(launch_job, timed, query, f"{round_num}-read-{i}") for i in range(2))
                 try:
-                    task_id, _, write_start, write_end = jobs[0].result()
+                    writer_call = jobs[0].result()
+                    task_id = committed_id(writer_call.result)
                     reads = [job.result() for job in jobs[1:]]
                 finally:
                     launch.abort()
@@ -777,42 +892,224 @@ class Cases:
                 if task_id in committed:
                     raise RuntimeError(f"duplicate committed fixture ID {task_id}")
                 committed[task_id] = title
-                post = race_rows(committed)
-                observations = []
-                for done, read_start, read_end in reads:
-                    overlap = read_start < write_end and write_start < read_end
-                    allowed = (pre, post) if overlap else (pre,) if read_end <= write_start else (post,)
-                    problem = race_verdict(done, allowed, overlap)
-                    outcomes.append((problem, done.returncode, overlap))
-                    observation = {"allowed": allowed, "overlap": overlap, "exit": done.returncode, "verdict": problem}
-                    observations.append(observation)
-                    self.check(problem is None, f"round {round_num} race {problem}, {done.returncode}, {done.stdout!r}")
-                    if problem is None and done.returncode == 0:
-                        empty = subprocess.CompletedProcess(done.args, 0, b'{"results":[]}', done.stderr)
-                        old_clean = old_race_verdict(done)
-                        old_fault = old_race_verdict(empty)
-                        new_fault = race_verdict(empty, allowed, overlap)
-                        observation["empty_control"] = {"old_clean": old_clean, "old_fault": old_fault,
-                                                        "new_clean": problem, "new_fault": new_fault}
-                        self.check(old_clean and old_fault and new_fault == "empty",
-                                   f"round {round_num} empty-success control")
-                quiet, _, _ = timed(query, f"{round_num}-quiescent")
-                quiet_problem = race_verdict(quiet, (post,), False)
-                self.check(quiet_problem is None, f"round {round_num} committed snapshot")
-                rounds.append({"committed_id": task_id, "reads": observations, "quiescent": quiet_problem})
+                quiet = timed(query, f"{round_num}-quiescent")
+                rounds.append(RaceRound(title, writer_call, tuple(reads), quiet))
 
-        final, _, _ = timed(query, "final")
-        self.check(len(committed) == 7 and race_verdict(final, (race_rows(committed),), False) is None,
+        final = timed(query, "final")
+        free = judge_race(rounds, initial, final, free_count=6, controlled_count=0)
+        no_witness = "no successful overlapping CLI read"
+        for failure in free["failures"]:
+            # A legal free schedule may lack a witness. The original twelve-only
+            # judge still rejects it, and the full workload must supply one.
+            if failure != no_witness:
+                self.check(False, f"free race: {failure}")
+        checkpoint = race_rows(committed)
+        self.check(len(committed) == 7 and race_verdict(final.result, (checkpoint,), False) is None,
                    "final state includes every committed write")
-        overlapping = successful_overlap(outcomes)
-        successes = sum(problem is None and code == 0 for problem, code, _ in outcomes)
-        refusals = sum(problem is None and code == 1 for problem, code, _ in outcomes)
-        self.check(overlapping > 0, "no successful overlapping CLI read")
-        self.check(successful_overlap([(None, 1, True)] * len(outcomes)) == 0, "all-busy transcript control")
-        self.race_controls(final, race_rows(committed))
-        (evidence / "summary.json").write_text(json.dumps({"successful": successes, "refused": refusals,
-            "overlapping_successful": overlapping, "committed": committed, "rounds": rounds}))
-        print(f"race evidence {evidence}, successful={successes}, refused={refusals}, overlapping={overlapping}", flush=True)
+        self.check(successful_overlap([(None, 1, True)] * 12) == 0, "all-busy transcript control")
+        if race_verdict(final.result, (checkpoint,), False) is None:
+            self.race_controls(final.result, checkpoint)
+        summary = {"free": free, "stress": []}
+        summary_path = evidence / "summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2))
+
+        for index, tag in enumerate(("controlled", "stress-1", "stress-2")):
+            prior = dict(committed)
+            round_ = self.controlled_race(query, evidence, prior, tag, timed)
+            committed[committed_id(round_.writer.result)] = round_.title
+            after = timed(query, tag + "-final")
+            batch = [*rounds, round_] if index == 0 else [round_]
+            start = initial if index == 0 else prior
+            free_count = 6 if index == 0 else 0
+            report = judge_race(batch, start, after, free_count=free_count, controlled_count=1)
+            for failure in report["failures"]:
+                self.check(False, f"{tag}: {failure}")
+            report["controls"] = self.controlled_controls(batch, start, prior, after, free_count, tag,
+                                                          final, report["free_overlapping_successful"])
+            if index == 0:
+                summary["primary"] = report
+            else:
+                summary["stress"].append(report)
+            summary_path.write_text(json.dumps(summary, indent=2))
+        self.check(len(committed) == 10 and race_verdict(after.result, (race_rows(committed),), False) is None,
+                   "stress final state includes all ten matching tasks")
+        primary = summary["primary"]
+        print(f"race evidence {evidence}, free overlapping={free['overlapping_successful']}, "
+              f"primary successful={primary['successful']}, refused={primary['refused']}, "
+              f"overlapping={primary['overlapping_successful']}", flush=True)
+
+    @contextmanager
+    def race_child(self, evidence, argv, tag, pass_fds=()):
+        record = {"argv": argv, "start_ns": time.monotonic_ns(), "timed_out": False}
+        process = None
+        stdout, stderr = b"", b""
+        try:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=self.env, cwd=self.cwd, pass_fds=pass_fds)
+            record.update(pid=process.pid, spawned_ns=time.monotonic_ns())
+            yield process, record
+        except (subprocess.TimeoutExpired, TimeoutError) as error:
+            record.update(timed_out=True, error=str(error))
+            raise
+        except BaseException as error:
+            record["error"] = str(error)
+            raise
+        finally:
+            result = record.pop("result", None)
+            if result is not None:
+                stdout, stderr = result.stdout, result.stderr
+            elif process is not None:
+                if process.poll() is None:
+                    process.kill()
+                stdout, stderr = process.communicate()
+            if process is not None:
+                record.update(exit=process.returncode)
+            record.setdefault("end_ns", time.monotonic_ns())
+            (evidence / f"{tag}.stdout").write_bytes(stdout)
+            (evidence / f"{tag}.stderr").write_bytes(stderr)
+            (evidence / f"{tag}.json").write_text(json.dumps(record))
+
+    @staticmethod
+    def collect_race_child(process, record, deadline):
+        stdout, stderr = process.communicate(timeout=max(0, deadline - time.monotonic()))
+        end = time.monotonic_ns()
+        result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+        record.update(end_ns=end, result=result)
+        return RaceCall(result, process.pid, record["start_ns"], record["spawned_ns"], end)
+
+    def controlled_race(self, query, evidence, committed, tag, timed):
+        title = f"{tag} quartzneedle"
+        spec = self.base / f"{tag}.tsv"
+        spec.write_text(f"task\ttopic:ops\t{title}\n")
+        deadline = time.monotonic() + RACE_TIMEOUT
+        events = []
+        protocol = evidence / f"{tag}-protocol.json"
+
+        def event(name, writer, at=None):
+            events.append((name, time.monotonic_ns() if at is None else at, writer.pid))
+
+        def receive(reader, expected, name, writer):
+            readable, _, _ = select.select([reader], [], [], max(0, deadline - time.monotonic()))
+            if not readable:
+                raise TimeoutError(f"{tag}: awaiting {name}")
+            token = reader.read(1)
+            if token != expected:
+                raise RuntimeError(f"{tag}: expected {expected!r} at {name}, got {token!r}")
+            event(name, writer)
+
+        def send(pipe, token, writer):
+            sent = time.monotonic_ns()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{tag}: sending {token!r}")
+            if pipe.write(token) != 1:
+                raise RuntimeError(f"{tag}: failed to send {token!r}")
+            event(token.decode("ascii"), writer, sent)
+
+        error = None
+        try:
+            with race_pipe() as (ready, child_ready), race_pipe() as (child_release, release):
+                argv = [str(self.controlled_fixture), str(self.board), str(self.know), str(spec),
+                        "--snapshot-handshake", str(child_ready.fileno()), str(child_release.fileno())]
+                with self.race_child(evidence, argv, f"{tag}-writer",
+                                     (child_ready.fileno(), child_release.fileno())) as (writer, record):
+                    try:
+                        child_ready.close()
+                        child_release.close()
+                        receive(ready, b"L", "L", writer)
+                        busy = timed(query, f"{tag}-busy", deadline)
+                        if not exact_busy(busy.result):
+                            raise RuntimeError(f"{tag}: locked CLI did not refuse with exact Busy")
+                        send(release, b"U", writer)
+                        receive(ready, b"R", "R", writer)
+                        receive(ready, b"", "EOF", writer)
+                        ready.close()
+                        if writer.poll() is not None:
+                            raise RuntimeError(f"{tag}: writer exited before unlocked CLI")
+                        success = timed(query, f"{tag}-read", deadline)
+                        if writer.poll() is not None:
+                            raise RuntimeError(f"{tag}: writer exited during unlocked CLI")
+                        problem = race_verdict(success.result, (race_rows(committed),), False)
+                        if problem is not None:
+                            raise RuntimeError(f"{tag}: unlocked CLI: {problem}")
+                        send(release, b"G", writer)
+                        release.close()
+                        call = self.collect_race_child(writer, record, deadline)
+                    finally:
+                        # Closure wakes a fixture blocked on a protocol byte
+                        # before race_child kills and reaps it on failure.
+                        ready.close()
+                        release.close()
+            task_id = committed_id(call.result)
+            if task_id is None or task_id in committed:
+                raise RuntimeError(f"{tag}: writer did not acknowledge a fresh commit")
+            quiet = timed(query, f"{tag}-quiescent")
+            return RaceRound(title, call, (busy, success), quiet, tuple(events))
+        except BaseException as failure:
+            error = str(failure)
+            raise
+        finally:
+            protocol.write_text(json.dumps({"events": events, "error": error, "pre": race_rows(committed)},
+                                           indent=2))
+
+    def controlled_controls(self, rounds, initial, prior, final, free_count, tag, free_final, free_overlap):
+        controlled = rounds[-1]
+        prefix = race_rows(prior)
+        committed = dict(prior)
+        fresh_id = committed_id(controlled.writer.result)
+        committed[fresh_id] = controlled.title
+        future = race_rows(committed)
+        earlier = dict(prior)
+        earlier.popitem()
+        mixed = [dict(prefix[0], title=controlled.title, snippet=controlled.title), *prefix[1:]]
+        busy, success = controlled.reads
+        reports = {}
+        no_witness = "no successful overlapping CLI read"
+        missing_witness = (no_witness,) if free_overlap == 0 else ()
+
+        def result_with_rows(call, rows):
+            return replace(call, result=subprocess.CompletedProcess(
+                call.result.args, 0, json.dumps({"results": rows}).encode(), b""))
+
+        def busy_result(call):
+            return replace(call, result=subprocess.CompletedProcess(call.result.args, 1, b"", SEARCH_BUSY))
+
+        def assess(name, batch, expected, overlap=None):
+            report = judge_race(batch, initial, final, free_count=free_count, controlled_count=1)
+            reports[name] = {"failures": report["failures"], "overlapping_successful": report["overlapping_successful"]}
+            self.check(tuple(report["failures"]) == expected
+                       and (overlap is None or report["overlapping_successful"] == overlap),
+                       f"{tag}: {name} control")
+
+        if free_count:
+            # Explicitly synthetic free intervals. These calls model the legal
+            # all-overlap Busy schedule and are never counted as observations.
+            synthetic = [
+                replace(round_, reads=tuple(
+                    replace(busy_result(call), start_ns=round_.writer.start_ns, end_ns=round_.writer.end_ns)
+                    for call in round_.reads))
+                for round_ in rounds[:-1]
+            ]
+            all_busy_free = judge_race(synthetic, initial, free_final, free_count=free_count, controlled_count=0)
+            reports["synthetic free alone"] = {"failures": all_busy_free["failures"],
+                                               "overlapping_successful": all_busy_free["overlapping_successful"]}
+            self.check(all_busy_free["failures"] == [no_witness] and all_busy_free["overlapping_successful"] == 0,
+                       f"{tag}: free-only all-Busy rejected for lack of witness")
+            assess("synthetic free all-Busy", [*synthetic, controlled], (), 1)
+        else:
+            synthetic = []
+        assess("all contested Busy", [*synthetic, replace(controlled, reads=(busy, busy_result(success)))],
+               (f"{free_count}: read 1: refusal", no_witness), 0)
+        assess("mandatory read Busy", [*rounds[:-1], replace(controlled, reads=(busy, busy_result(success)))],
+               (f"{free_count}: read 1: refusal", *missing_witness), free_overlap)
+        for name, rows in (("stale prefix", race_rows(earlier)), ("future snapshot", future),
+                           ("mixed snapshot", mixed)):
+            mutant = replace(controlled, reads=(busy, result_with_rows(success, rows)))
+            assess(name, [*rounds[:-1], mutant], (f"{free_count}: read 1: snapshot", *missing_witness), free_overlap)
+        mutant = replace(controlled, quiet=result_with_rows(controlled.quiet, prefix))
+        assess("stale quiet", [*rounds[:-1], mutant], (f"{free_count}: quiescent: snapshot",))
+        mutant = replace(controlled, events=tuple(event for event in controlled.events if event[0] != "R"))
+        assess("missing ready", [*rounds[:-1], mutant], (f"{free_count}: protocol",), free_overlap + 1)
+        return reports
 
     def race_controls(self, final, expected):
         original = json.loads(final.stdout)["results"]
