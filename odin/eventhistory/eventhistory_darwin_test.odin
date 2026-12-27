@@ -252,3 +252,117 @@ test_public_refusals :: proc(t: ^testing.T) {
 		testing.expectf(t, err == .Bad_Root, "%q gave %v", root, err)
 	}
 }
+
+@(test)
+test_exact_every_allocation_failure_is_clean :: proc(t: ^testing.T) {
+	base := make_base(t, "exact-budget")
+	log := strings.concatenate({base, "/events/receipts.jsonl"}, context.temp_allocator)
+	// The first key comes from a small decoded document. A nonmatch forces the
+	// decoder to grow and reuse its storage before the large matching correction.
+	large: [70 * 1024]u8
+	for &c in large do c = 'x'
+	long_text := string(large[:])
+	decoy := strings.concatenate({
+		`{"receipt_id":"other","event_id":"different","rule_id":"different","envelope":{"source_id":"different","event_id":"different","occurred_at":2,"payload":"`,
+		long_text, `"},"outcome":{"kind":"failed","reason":"decoy"}}`, "\n",
+	}, context.temp_allocator)
+	correction := strings.concatenate({
+		`{"receipt_id":"r","event_id":"e","rule_id":"u","envelope":{"source_id":"s","event_id":"e","occurred_at":0,"payload":"`,
+		long_text, `"},"outcome":{"kind":"failed","reason":"corrected"}}`,
+	}, context.temp_allocator)
+	input := strings.concatenate({RECORD, decoy, correction}, context.temp_allocator)
+	testing.expect(t, write_file(log, input))
+	want := strings.concatenate({
+		`{"envelope":{"event_id":"e","occurred_at":0,"payload":"`, long_text,
+		`","source_id":"s"},"event_id":"e","outcome":{"kind":"failed","reason":"corrected"},"receipt_id":"r","replayed":false,"rule_id":"u"}`,
+	}, context.temp_allocator)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	succeeded := false
+	for allowed in 0 ..< 200 {
+		budget := Budget{mem.tracking_allocator(&track), allowed}
+		allocator := runtime.Allocator{budget_proc, &budget}
+		snapshot, err := lookup(base, "r", allocator)
+		if err == .None {
+			testing.expect_value(t, len(snapshot.rows), 1)
+			if len(snapshot.rows) == 1 {
+				testing.expect(t, snapshot.rows[0] == want)
+			}
+			succeeded = true
+		} else {
+			testing.expect_value(t, err, Error.Resource)
+			testing.expect(t, snapshot.rows == nil)
+		}
+		destroy(&snapshot, allocator)
+		destroy(&snapshot, allocator)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		if succeeded {
+			break
+		}
+	}
+	testing.expect(t, succeeded)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+	retry, err := lookup(base, "r")
+	defer destroy(&retry)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, len(retry.rows) == 1 && retry.rows[0] == want)
+	for id in ([]string{"", "\xff"}) {
+		result, bad := lookup("relative", id)
+		testing.expect_value(t, bad, Error.Bad_Id)
+		testing.expect(t, result.rows == nil)
+	}
+}
+
+when FAULTS {
+	@(private = "file")
+	Growth :: struct {
+		path: cstring,
+		done: bool,
+	}
+
+	@(private = "file")
+	grow :: proc(data: rawptr) {
+		s := (^Growth)(data)
+		fd := posix.open(s.path, {.WRONLY, .APPEND}, {})
+		if fd < 0 {
+			return
+		}
+		defer posix.close(fd)
+		content: string = RECORD
+		s.done = int(posix.write(fd, raw_data(content), uint(len(content)))) == len(content)
+	}
+
+	@(test)
+	test_exact_changed_publishes_nothing :: proc(t: ^testing.T) {
+		base := make_base(t, "exact-change")
+		log := strings.concatenate({base, "/events/receipts.jsonl"}, context.temp_allocator)
+		other := strings.concatenate({base, "/events/other"}, context.temp_allocator)
+		for id in ([]string{"r", "absent"}) {
+			testing.expect(t, write_file(other, RECORD))
+			swapped := Swap{from = ctext(other), to = ctext(log)}
+			set_publish_hook(swap, &swapped)
+			rows, err := lookup(base, id)
+			set_publish_hook(nil, nil)
+			testing.expect(t, swapped.done)
+			testing.expect_value(t, err, Error.Changed)
+			testing.expect(t, rows.rows == nil)
+			destroy(&rows)
+
+			grown := Growth{path = ctext(log)}
+			set_publish_hook(grow, &grown)
+			rows, err = lookup(base, id)
+			set_publish_hook(nil, nil)
+			testing.expect(t, grown.done)
+			testing.expect_value(t, err, Error.Changed)
+			testing.expect(t, rows.rows == nil)
+			destroy(&rows)
+
+			rows, err = lookup(base, id)
+			testing.expect_value(t, err, id == "r" ? Error.None : Error.Receipt_Not_Found)
+			testing.expect_value(t, len(rows.rows), id == "r" ? 1 : 0)
+			destroy(&rows)
+		}
+	}
+}

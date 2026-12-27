@@ -134,3 +134,43 @@ summary_state :: proc "contextless" (outcome: string) -> string {
 publishable :: proc "contextless" (complete, stable, failed: bool) -> bool {
 	return complete && stable && !failed
 }
+
+// The decoded identity excludes mutable receipt fields.
+Receipt_Key :: struct {
+	source, event, rule: string,
+}
+
+Exact_Decision :: enum u8 {
+	Invalid,
+	Ignore,
+	Retain,
+	Conflict,
+}
+
+// Only matching rows participate in identity validation.
+exact_select :: proc "contextless" (wanted, id: string, key: Receipt_Key, envelope_event: string,
+	prior: Receipt_Key, has_prior: bool) -> Exact_Decision {
+	if wanted == "" {
+		return .Invalid
+	}
+	if id != wanted {
+		return .Ignore
+	}
+	if key.event != envelope_event || (has_prior && key != prior) {
+		return .Conflict
+	}
+	return .Retain
+}
+
+Exact_Finish :: enum u8 {
+	Refuse,
+	Miss,
+	Release,
+}
+
+exact_finish :: proc "contextless" (publishable, has_candidate: bool) -> Exact_Finish {
+	if !publishable {
+		return .Refuse
+	}
+	return has_candidate ? .Release : .Miss
+}

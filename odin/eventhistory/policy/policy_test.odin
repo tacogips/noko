@@ -62,3 +62,20 @@ test_order_outcome_status :: proc(t: ^testing.T) {
 	testing.expect(t, !publishable(true, false, false))
 	testing.expect(t, !publishable(true, true, true))
 }
+
+@(test)
+test_exact_decisions :: proc(t: ^testing.T) {
+	key := Receipt_Key{"source", "event", "rule"}
+	testing.expect_value(t, exact_select("", "", key, "event", {}, false), Exact_Decision.Invalid)
+	testing.expect_value(t, exact_select("id", "ID", key, "other", {}, false), Exact_Decision.Ignore)
+	testing.expect_value(t, exact_select("id", "id", key, "event", {}, false), Exact_Decision.Retain)
+	testing.expect_value(t, exact_select("id", "id", key, "event", key, true), Exact_Decision.Retain)
+	testing.expect_value(t, exact_select("id", "id", key, "other", key, true), Exact_Decision.Conflict)
+	for different in ([]Receipt_Key{{"other", "event", "rule"}, {"source", "other", "rule"}, {"source", "event", "other"}}) {
+		testing.expect_value(t, exact_select("id", "id", different, different.event, key, true), Exact_Decision.Conflict)
+	}
+	testing.expect_value(t, exact_finish(false, false), Exact_Finish.Refuse)
+	testing.expect_value(t, exact_finish(false, true), Exact_Finish.Refuse)
+	testing.expect_value(t, exact_finish(true, false), Exact_Finish.Miss)
+	testing.expect_value(t, exact_finish(true, true), Exact_Finish.Release)
+}

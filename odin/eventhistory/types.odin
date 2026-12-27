@@ -33,6 +33,9 @@ Error :: enum u8 {
 	Corrupt,
 	Io,
 	Resource,
+	Bad_Id,
+	Receipt_Not_Found,
+	Receipt_Conflict,
 }
 
 // One bounded constant per error. Never contains file or database bytes.
@@ -52,6 +55,9 @@ error_message :: proc "contextless" (err: Error) -> string {
 	case .Invalid_Value: return "a database row has an invalid value"
 	case .Corrupt: return "the database is corrupt"
 	case .Io: return "reading historical data failed"
+	case .Bad_Id: return "invalid receipt id"
+	case .Receipt_Not_Found: return "receipt not found"
+	case .Receipt_Conflict: return "conflicting receipt identities"
 	case .Resource: return "a resource limit was reached"
 	}
 	return "reading historical data failed"

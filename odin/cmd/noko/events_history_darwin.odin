@@ -19,6 +19,9 @@ import pdfcli "../../pdfcli"
 HISTORY_HELP :: "Usage: noko events {list|replies} [options]\n  --local-root --scope --output --event-file --file --mock-scenario --dry-run --status --limit --read-only --runtime-environment-channel\n  --local-root BASE reads BASE/events/receipts.jsonl or BASE/sessions/runtime-message-log.sqlite.\n"
 
 @(private = "file")
+EXACT_RECEIPT_HELP :: "  noko events list --local-root BASE --receipt-id ID [--read-only] [--output json]\n"
+
+@(private = "file")
 History_Option :: enum u8 {
 	Scope,
 	Output,
@@ -29,6 +32,7 @@ History_Option :: enum u8 {
 	Limit,
 	Channel,
 	Local_Root,
+	Receipt_Id,
 }
 
 @(private = "file")
@@ -42,6 +46,7 @@ HISTORY_OPTION_NAMES := [History_Option]string {
 	.Limit         = "limit",
 	.Channel       = "runtime-environment-channel",
 	.Local_Root    = "local-root",
+	.Receipt_Id    = "receipt-id",
 }
 
 @(private = "file")
@@ -63,8 +68,9 @@ history_fail :: proc(code: int, message: string, detail := "") -> int {
 }
 
 @(private = "file")
-history_parse :: proc(args: []string, cmd: ^History_Command) -> (code: int, ok: bool) {
-	positionals := 0
+history_parse :: proc(verb: string, args: []string, cmd: ^History_Command) -> (code: int, ok: bool) {
+	positionals, read_only := 0, 0
+	dry_run := false
 	cmd.limit = policy.DEFAULT_LIMIT
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -85,7 +91,7 @@ history_parse :: proc(args: []string, cmd: ^History_Command) -> (code: int, ok: 
 			}
 		}
 		if attached {
-			if len(value) == 0 {
+			if len(value) == 0 && !(verb == "list" && name == "receipt-id") {
 				return history_fail(2, "invalid option"), false
 			}
 		} else {
@@ -93,7 +99,11 @@ history_parse :: proc(args: []string, cmd: ^History_Command) -> (code: int, ok: 
 			case "help":
 				cmd.help = true
 				continue
-			case "read-only", "dry-run":
+			case "read-only":
+				read_only += 1
+				continue
+			case "dry-run":
+				dry_run = true
 				continue
 			}
 			if i + 1 >= len(args) {
@@ -101,14 +111,14 @@ history_parse :: proc(args: []string, cmd: ^History_Command) -> (code: int, ok: 
 			}
 			i += 1
 			value = args[i]
-			if len(value) >= 2 && value[0] == '-' {
+			if len(value) > 0 && value[0] == '-' && (len(value) >= 2 || (verb == "list" && name == "receipt-id")) {
 				return history_fail(2, "option value looks like an option"), false
 			}
 		}
 		option: History_Option
 		known := false
 		for candidate in History_Option {
-			if HISTORY_OPTION_NAMES[candidate] == name {
+			if HISTORY_OPTION_NAMES[candidate] == name && (candidate != .Receipt_Id || verb == "list") {
 				option, known = candidate, true
 				break
 			}
@@ -117,6 +127,10 @@ history_parse :: proc(args: []string, cmd: ^History_Command) -> (code: int, ok: 
 			return history_fail(2, "unknown option --", name), false
 		}
 		#partial switch option {
+		case .Receipt_Id:
+			if !history.receipt_id_valid(value) {
+				return history_fail(2, history.error_message(.Bad_Id)), false
+			}
 		case .Limit:
 			limit, valid := policy.parse_limit(value)
 			if !valid {
@@ -147,7 +161,9 @@ history_parse :: proc(args: []string, cmd: ^History_Command) -> (code: int, ok: 
 	if cmd.help {
 		return 0, true
 	}
-	if positionals != 0 {
+	exact_options: bit_set[History_Option] = {.Receipt_Id, .Local_Root, .Output}
+	if positionals != 0 || (.Receipt_Id in cmd.seen &&
+		(cmd.seen - exact_options != {} || dry_run || read_only > 1)) {
 		return history_fail(2, "invalid event command arguments"), false
 	}
 	if .Local_Root not_in cmd.seen {
@@ -197,11 +213,12 @@ history_render :: proc(out: ^[dynamic]u8, rows: []string, format, envelope: stri
 events_history_main :: proc(verb: string, args: []string) -> int {
 	flowrun.native_ignore_sigpipe()
 	cmd: History_Command
-	if code, ok := history_parse(args, &cmd); !ok {
+	if code, ok := history_parse(verb, args, &cmd); !ok {
 		return code
 	}
 	if cmd.help {
-		return pdfcli.write_all(.Out, HISTORY_HELP) ? 0 : history_fail(1, "writing the result failed")
+		help := verb == "list" ? HISTORY_HELP + EXACT_RECEIPT_HELP : HISTORY_HELP
+		return pdfcli.write_all(.Out, help) ? 0 : history_fail(1, "writing the result failed")
 	}
 	root := cmd.value[.Local_Root]
 	snapshot: history.Snapshot
@@ -209,7 +226,11 @@ events_history_main :: proc(verb: string, args: []string) -> int {
 	envelope: string
 	if verb == "list" {
 		envelope = "events"
-		snapshot, err = history.list(root, cmd.status, cmd.limit)
+		if .Receipt_Id in cmd.seen {
+			snapshot, err = history.lookup(root, cmd.value[.Receipt_Id])
+		} else {
+			snapshot, err = history.list(root, cmd.status, cmd.limit)
+		}
 	} else {
 		envelope = "replies"
 		snapshot, err = history.replies(root, cmd.limit)

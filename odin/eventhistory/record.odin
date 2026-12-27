@@ -8,7 +8,7 @@ import policy "policy"
 Receipt :: struct {
 	receipt_id, event_id, rule_id:         i32,
 	source_id, envelope_event, occurred:   i32,
-	payload, detail:                       i32,
+	payload, detail, agent_access:                       i32,
 	kind:                                  policy.Kind,
 }
 
@@ -35,7 +35,7 @@ fits_i64 :: proc(token: string) -> bool {
 }
 
 @(private)
-admit_receipt :: proc(d: ^Doc) -> (r: Receipt, ok: bool) {
+admit_receipt :: proc(d: ^Doc, exact: bool) -> (r: Receipt, ok: bool) {
 	if d.nodes[0].kind != .Object {
 		return
 	}
@@ -59,17 +59,34 @@ admit_receipt :: proc(d: ^Doc) -> (r: Receipt, ok: bool) {
 	tag := one(d, outcome, "kind", .String) or_return
 	r.kind = policy.kind_of(node_string(d, tag)) or_return
 	r.detail = one(d, outcome, r.kind == .Dispatched ? "session_id" : "reason", .String) or_return
+	r.agent_access = -1
+	if exact {
+		access, access_count := member(d, 0, "agent_access")
+		if access_count != 0 {
+			if access_count != 1 || d.nodes[access].kind != .String {
+				return r, false
+			}
+			switch node_string(d, access) {
+			case "none", "read-only", "workspace-write", "danger-full-access":
+				r.agent_access = access
+			case:
+				return r, false
+			}
+		}
+	}
 	return r, true
 }
 
 // Keys are emitted in sorted order. Unknown struct fields are not carried.
 @(private)
-render_receipt :: proc(d: ^Doc, r: Receipt, out: ^[dynamic]u8) -> bool {
+render_receipt :: proc(d: ^Doc, r: Receipt, exact: bool, out: ^[dynamic]u8) -> bool {
 	time := d.nodes[r.occurred]
 	text :: proc(d: ^Doc, out: ^[dynamic]u8, label: string, n: i32) -> bool {
 		return put(out, label) && render_string(out, node_string(d, n))
 	}
-	if !text(d, out, `{"envelope":{"event_id":`, r.envelope_event) ||
+	if !put(out, "{") ||
+	   (r.agent_access >= 0 && (!text(d, out, `"agent_access":`, r.agent_access) || !put(out, ","))) ||
+	   !text(d, out, `"envelope":{"event_id":`, r.envelope_event) ||
 	   !put(out, `,"occurred_at":`) || !put(out, string(d.src[time.start:time.end])) ||
 	   !put(out, `,"payload":`) || !render_node(d, r.payload, out) ||
 	   !text(d, out, `,"source_id":`, r.source_id) ||
@@ -84,6 +101,7 @@ render_receipt :: proc(d: ^Doc, r: Receipt, out: ^[dynamic]u8) -> bool {
 	}
 	return text(d, out, tag, r.detail) &&
 		text(d, out, `},"receipt_id":`, r.receipt_id) &&
+		(!exact || put(out, `,"replayed":false`)) &&
 		text(d, out, `,"rule_id":`, r.rule_id) &&
 		put(out, "}")
 }
