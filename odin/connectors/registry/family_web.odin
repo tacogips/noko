@@ -2,7 +2,7 @@
 package connector_registry
 
 @(private = "file")
-web_operations := [?]Operation{{"fetch", .Read, "public_web"}, {"feed", .Read, "public_web"}}
+web_operations := [?]Operation{{"fetch", .Read, "public_web"}, {"feed", .Read, "public_web"}, {"collect", .Read, "public_web"}}
 
 @(private = "file")
 web := Family {

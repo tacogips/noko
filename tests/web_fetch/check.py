@@ -27,6 +27,10 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+sys.modules["web_fetch_check"] = sys.modules[__name__]
+from collection_verify import check_collection  # noqa: E402
+from collection import (index_public_collect, web_collect_checkpoint, collection_bounds,
+                        collection_cuts, collection_stop, collection_scope, collection_corruption)  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -88,6 +92,7 @@ def equal(got, want, what):
 class Run:
     def __init__(self, driver, noko, directory):
         self.driver, self.noko = Path(driver).resolve(), Path(noko).resolve()
+        self.noko_check = ROOT / ".raven/check/noko"
         self.dir = Path(directory).resolve()
         self.dir.mkdir(parents=True, mode=0o700, exist_ok=False)
         self.pki = {}
@@ -101,6 +106,7 @@ class Run:
 class Result:
     def __init__(self, code, out, err, seconds):
         self.code, self.out, self.seconds = code, out, seconds
+        self.authorizations = err.splitlines().count(b"authorized")
         self.dialed = [line.split(" ", 1)[1] for line in err.decode().splitlines() if line.startswith("dialed ")]
         self.json = json.loads(out) if out.startswith(b"{") else None
 
@@ -125,15 +131,20 @@ class Case:
         return Server(*self.run.pki[host].leaves["good"], script=script)
 
     def environment(self, home):
-        return {"HOME": str(home), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
+        return {"HOME": str(home), "TMPDIR": str(self.dir), "TMP": str(self.dir), "TEMP": str(self.dir),
+                "PATH": "/usr/bin:/bin"}
 
-    def web(self, *args, servers=None, resolve=None):
+    def configured(self, servers=None, resolve=None, **options):
         grants = [{"host": host, "port": server.port} for host, server in (servers or {}).items()]
         self.calls += 1
         config = self.dir / f"config-{self.calls}.json"
-        config.write_text(json.dumps({"grants": grants, "roots": self.run.roots, "resolve": resolve or {}}))
+        config.write_text(json.dumps({"grants": grants, "roots": self.run.roots, "resolve": resolve or {}, **options}))
+        return [str(self.run.driver), str(config)]
+
+    def web(self, *args, servers=None, resolve=None, home=None, **options):
+        argv = self.configured(servers, resolve, **options)
         start = time.monotonic()
-        process = subprocess.run([str(self.run.driver), str(config), *args], cwd=self.dir, env=self.environment(self.dir),
+        process = subprocess.run([*argv, *args], cwd=self.dir, env=self.environment(home or self.dir),
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
         seconds = time.monotonic() - start
         result = Result(process.returncode, process.stdout, process.stderr, seconds)
@@ -416,14 +427,31 @@ def shipped(c):
         r = noko("fetch", url)
         equal((r.returncode, json.loads(r.stdout)), (code, {"ok": False, "status": status}), url)
     equal(sorted(os.listdir(home)), [], "HOME stays empty")
+    for action in ("collect", "read", "stop"):
+        require(f"noko web {action} URL --key KEY".encode() in noko("--help").stdout, f"help {action}")
+        for url, code, status in (("https://127.0.0.1/news/", 3, "host_refused"),
+                                  ("https://[::1]/", 3, "host_refused"),
+                                  ("https://2130706433/", 3, "host_refused"),
+                                  ("https://page.web.test:443/news/", 2, "refused_url"),
+                                  ("https://user@page.web.test/news/", 2, "refused_url"),
+                                  ("http://page.web.test/news/", 2, "refused_url"),
+                                  ("file:///etc/passwd", 2, "refused_url")):
+            r = noko(action, url, "--key", "index")
+            equal((r.returncode, json.loads(r.stdout)), (code, {"ok": False, "status": status}), (action, url))
+    equal(sorted(os.listdir(home)), [], "refused collection leaves HOME empty")
 
 
-CASES = [page, address_refused, redirect_private, redirects, redirect_limit, upgrade, sizes, time_, charsets, types,
-         feeds, marks, shipped]
+FETCH_CASES = [page, address_refused, redirect_private, redirects, redirect_limit, upgrade, sizes, time_,
+               charsets, types, feeds, marks]
+CASES = [*FETCH_CASES, shipped, index_public_collect, web_collect_checkpoint, collection_bounds,
+         collection_cuts, collection_stop, collection_scope, collection_corruption]
 
 
 def run_cases(driver, noko, directory, names=None):
     """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+    if names is not None:
+        require(bool(names) and len(set(names)) == len(names), "select unique case names")
+        require(set(names) <= {case.__name__ for case in CASES}, "unknown case name")
     run = Run(driver, noko, directory)
     chosen = [f for f in CASES if names is None or f.__name__ in names]
 
@@ -479,6 +507,7 @@ def proofs(vectors, directory):
     for row in rows:
         equal(row, independent(row), "the IANA ranges")
     print("address decisions equal: 97 rows", flush=True)
+    check_collection(vectors, directory / "collection")
 
 
 def fuzz(binary):
@@ -495,7 +524,8 @@ def main():
         fuzz(*args)
         return
     driver, noko, directory, *names = args
-    failed = run_cases(driver, noko, directory, names or None)
+    require(mode in ("run", "case") and (mode == "case" or not names), "expected run or case")
+    failed = run_cases(driver, noko, directory, names if mode == "case" else None)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
     total = len(names) if names else len(CASES)

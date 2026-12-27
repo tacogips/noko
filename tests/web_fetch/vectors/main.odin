@@ -3,6 +3,7 @@
 package main
 
 import "core:fmt"
+import "core:os"
 import transport "../../../odin/connectors/transport"
 
 Block4 :: struct {
@@ -35,6 +36,11 @@ v6 :: proc(n: u128) {
 }
 
 main :: proc() {
+	if len(os.args) > 1 {
+		if len(os.args) != 2 || os.args[1] != "collect" {os.exit(2)}
+		collection_vectors()
+		return
+	}
 	for k in BLOCKS4 {
 		size := u64(1) << (32 - k.bits)
 		if k.first != 0 {v4(k.first - 1)}

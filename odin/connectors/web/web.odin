@@ -38,6 +38,14 @@ Status :: enum u8 {
 	Protocol,
 	Unsupported,
 	Memory,
+	Missing,
+	Busy,
+	Conflict,
+	Corrupt,
+	Stopped,
+	Exhausted,
+	Uncertain,
+	Collection_Io,
 }
 
 status_name :: proc(s: Status) -> string {
@@ -62,6 +70,14 @@ status_name :: proc(s: Status) -> string {
 	case .Protocol:            return "protocol"
 	case .Unsupported:         return "unsupported"
 	case .Memory:              return "memory"
+	case .Missing:             return "missing"
+	case .Busy:                return "busy"
+	case .Conflict:            return "conflict"
+	case .Corrupt:             return "corrupt"
+	case .Stopped:             return "stopped"
+	case .Exhausted:           return "exhausted"
+	case .Uncertain:           return "uncertain"
+	case .Collection_Io:       return "io"
 	}
 	return "protocol"
 }

@@ -10,6 +10,8 @@ import subprocess
 import sys
 
 import check
+from collection import control_observation
+from collection_verify import check_modes
 
 MUTANTS = {
     "address": ("CONNECTOR_MUTANT=address_unchecked", ["address_refused", "redirect_private"]),
@@ -18,14 +20,23 @@ MUTANTS = {
     "header_ignored": ("WEB_MUTANT=header_ignored", ["charsets"]),
     "unmarked": ("WEB_MUTANT=unmarked", ["page"]),
 }
-# Every case that runs the driver; the shipped noko takes no define.
-CASES = [f.__name__ for f in check.CASES if f.__name__ != "shipped"]
+# Preserve the original whole-driver mutation matrix.
+CASES = [f.__name__ for f in check.FETCH_CASES]
+CONTROLS = {
+    "collect_forget_pending": (("a", "b", "c"), ("a", "b", "b", "c")),
+    "collect_one_more_link": ("too_large", "ok"),
+    "collect_redirect_escape": (("bad_redirect", ("/news/",)), ("ok", ("/news/", "/news/index.html"))),
+    "collect_frontier_first": (("ok", 1, 1), ("corrupt", None, None)),
+}
 
 
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
-    define = [f"-define:{MUTANTS[name][0]}"] if name else []
-    subprocess.run(["odin", "build", str(check.HERE / "driver"), "-vet", "-o:none", f"-out:{out}", *define],
+    define = []
+    if name:
+        definition = MUTANTS[name][0] if name in MUTANTS else "WEB_MUTANT=" + name
+        define = [f"-define:{definition}"]
+    subprocess.run(["odin", "build", str(check.HERE / "driver"), "-vet", check_modes.tool(), f"-out:{out}", *define],
                    cwd=check.ROOT, check=True, timeout=check.PROCESS_LIMIT)
     return out
 
@@ -35,7 +46,7 @@ def script_kept(directory):
     fixture = directory / "script-kept"
     fixture.mkdir(mode=0o700)
     result = subprocess.run(
-        ["odin", "test", str(check.ROOT / "odin/connectors/web"), "-vet", "-o:none", "-define:WEB_MUTANT=script_kept",
+        ["odin", "test", str(check.ROOT / "odin/connectors/web"), "-vet", check_modes.tool(), "-define:WEB_MUTANT=script_kept",
          "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{fixture / 'tests'}"],
         cwd=fixture, capture_output=True, timeout=check.PROCESS_LIMIT)
     out = (result.stdout + result.stderr).decode(errors="replace")
@@ -66,6 +77,17 @@ def main():
     failed = run("", "clean-after")
     check.require(not failed, f"clean run failed: {failed}")
     script_kept(directory)
+    for name, (clean, faulty) in CONTROLS.items():
+        mutant = build(directory, name)
+
+        def observe(binary, label):
+            run = check.Run(binary, binary, directory / f"{name}-{label}")
+            return control_observation(check.Case(run, name), name)
+
+        check.equal(observe(drivers[""], "clean-before"), clean, name + " clean before")
+        check.equal(observe(mutant, "faulty"), faulty, name + " exact divergence")
+        check.equal(observe(drivers[""], "clean-after"), clean, name + " clean after")
+        print(f"collection mutant {name}: observed {faulty!r}", flush=True)
 
 
 if __name__ == "__main__":

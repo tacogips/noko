@@ -17,6 +17,17 @@ shipped_table_is_valid :: proc(t: ^testing.T) {
 	testing.expect_value(t, matrix_row.credential_header, "Authorization")
 	testing.expect_value(t, matrix_row.credential_prefix, "Bearer ")
 	testing.expect_value(t, len(matrix_row.operations), 2)
+	web_row, has_web := find("web")
+	if testing.expect(t, has_web && web_row != nil) {
+		testing.expect(t, web_row.any_host && !web_row.local && !web_row.configured_host)
+		testing.expect(t, len(web_row.hosts) == 0 && len(web_row.credential_hosts) == 0)
+		testing.expect(t, web_row.credential_header == "" && web_row.credential_prefix == "")
+		if testing.expect_value(t, len(web_row.operations), 3) {
+			for id, i in ([]string{"fetch", "feed", "collect"}) {
+				testing.expect_value(t, web_row.operations[i], Operation{id, .Read, "public_web"})
+			}
+		}
+	}
 	_, none := find("absent")
 	testing.expect(t, !none)
 	out: [MAX_FAMILIES]^Family
