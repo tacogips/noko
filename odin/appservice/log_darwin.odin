@@ -35,6 +35,11 @@ LOCK_NAME :: cstring("supervisor.lock")
 @(private)
 LINE_BYTES :: 256
 
+// Shared by log writers in this process, including independent supervisors.
+// The counter only wakes waiters; flock still grants exclusive access.
+@(private)
+file_released: sync.Futex
+
 @(private)
 log_event :: proc(s: ^Supervisor, name, event, detail: string, lock_ms: int, files := LOG_FILES) {
 	if !append_event(s, name, event, detail, lock_ms, files) {
@@ -75,11 +80,12 @@ append_event :: proc(s: ^Supervisor, name, event, detail: string, lock_ms: int, 
 	size := format_line(line[:], name, event, detail)
 	start := time.tick_now()
 	limit := time.Duration(lock_ms) * time.Millisecond
-	for !sync.mutex_try_lock(&s.log_mutex) {
-		if time.tick_since(start) >= limit {return false}
-		time.sleep(RETRY)
+	for {
+		sample := sync.atomic_load_explicit(&s.log_released, .Acquire)
+		if sync.mutex_try_lock(&s.log_mutex) {break}
+		if !wait_for_log_release(files, &s.log_released, sample, start, limit) {return false}
 	}
-	defer sync.mutex_unlock(&s.log_mutex)
+	defer release_log_mutex(s, files)
 
 	lock: posix.FD = -1
 	flags: posix.O_Flags = {.CREAT, .RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}
@@ -93,21 +99,64 @@ append_event :: proc(s: ^Supervisor, name, event, detail: string, lock_ms: int, 
 		flags -= {.CREAT}
 	}
 	if lock < 0 {return false}
-	held := true
-	for log_flock(i32(lock), LOCK_EX | LOCK_NB) != 0 {
+	released := files.file_released
+	if released == nil {released = &file_released}
+	for {
+		sample := sync.atomic_load_explicit(released, .Acquire)
+		if log_flock(i32(lock), LOCK_EX | LOCK_NB) == 0 {break}
 		err := posix.errno()
-		if (err != .EAGAIN && err != .EINTR) || time.tick_since(start) >= limit {
-			held = false
-			break
+		if (err != .EAGAIN && err != .EINTR) || !wait_for_log_release(files, released, sample, start, limit) {
+			_ = files.close(files.user, lock) // failed already; no lock to release
+			return false
 		}
-		time.sleep(RETRY)
 	}
-	written := held && write_line(s.logs, line[:size], files)
+	written := write_line(s.logs, line[:size], files)
+	released_ok := release_log_file(lock, released, files)
+	return written && released_ok
+}
+
+@(private)
+wait_for_log_release :: proc(files: Log_Files, released: ^sync.Futex, sample: sync.Futex, start: time.Tick, limit: time.Duration) -> bool {
+	elapsed := time.Duration(0)
+	if files.elapsed != nil {
+		elapsed = files.elapsed(files.user)
+	} else {
+		elapsed = time.tick_since(start)
+	}
+	remaining := limit - elapsed
+	if remaining <= 0 {return false}
+	duration := min(RETRY, remaining)
+	// A release since the pre-try sample makes an expected-value wait return
+	// immediately. The bounded timeout also covers writers in other processes.
+	if files.wait != nil {
+		files.wait(files.user, released, u32(sample), duration)
+	} else {
+		_ = sync.futex_wait_with_timeout(released, u32(sample), duration)
+	}
+	return true
+}
+
+@(private)
+notify_log_release :: proc(released: ^sync.Futex, files: Log_Files) {
+	sync.atomic_add_explicit(released, sync.Futex(1), .Release)
+	sync.futex_broadcast(released)
+	if files.notified != nil {files.notified(files.user, released)}
+}
+
+@(private)
+release_log_mutex :: proc(s: ^Supervisor, files: Log_Files) {
+	sync.mutex_unlock(&s.log_mutex)
+	notify_log_release(&s.log_released, files)
+}
+
+@(private)
+release_log_file :: proc(lock: posix.FD, released: ^sync.Futex, files: Log_Files) -> bool {
 	// Each release is tried once, the close also after a refused unlock. A
 	// refused one fails the event although its line is written.
-	unlocked := !held || files.unlock(files.user, lock)
+	unlocked := files.unlock(files.user, lock)
 	closed := files.close(files.user, lock)
-	return written && unlocked && closed
+	notify_log_release(released, files)
+	return unlocked && closed
 }
 
 // The calls whose failure or timing decides what happens to a log. Checks
@@ -121,6 +170,11 @@ Log_Files :: struct {
 	// lock of the writers. A descriptor is closed once, also when this fails.
 	unlock: proc(user: rawptr, fd: posix.FD) -> bool,
 	close:  proc(user: rawptr, fd: posix.FD) -> bool,
+	// Optional synchronous test hooks. Their storage is borrowed for the call.
+	file_released: ^sync.Futex,
+	elapsed: proc(user: rawptr) -> time.Duration,
+	wait: proc(user: rawptr, released: ^sync.Futex, sample: u32, duration: time.Duration),
+	notified: proc(user: rawptr, released: ^sync.Futex),
 }
 
 @(private)

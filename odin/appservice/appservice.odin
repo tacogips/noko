@@ -58,7 +58,8 @@ Supervisor :: struct {
 	closing:   bool, // guarded by mutex
 	logs:      posix.FD, // owned; -1 without a log
 	close:     Close, // releases logs
-	log_mutex: sync.Mutex, // one append at a time in this process
+	log_mutex: sync.Mutex, // one append at a time on this supervisor
+	log_released: sync.Futex, // atomic release counter for log_mutex
 	failures:  u64, // atomic
 	timing:    Timing,
 	allocator: mem.Allocator,

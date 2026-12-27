@@ -818,6 +818,7 @@ Faults :: struct {
 	fail_unlock:     bool,
 	closed_fds:     [2]posix.FD,
 	unlocked_fd:    posix.FD,
+	wait_probe:     ^Log_Wait_Probe,
 }
 
 @(private = "file")
@@ -887,6 +888,204 @@ write_faulty :: proc(t: ^testing.T, dir: string, f: ^Faults) -> bool {
 exists :: proc(path: string) -> bool {
 	st: posix.stat_t
 	return posix.lstat(cstr(path), &st) == .OK
+}
+
+@(private = "file")
+Log_Wait_Scenario :: enum {Local_Release, File_Release, Local_Deadline, Shared_Deadline}
+
+@(private = "file")
+Log_Wait_Probe :: struct {
+	t: ^testing.T,
+	s: ^Supervisor,
+	file_released: sync.Futex,
+	probe_fd, rival_fd, releasing_fd: posix.FD,
+	local_held: bool,
+	scenario: Log_Wait_Scenario,
+	elapsed, limit: time.Duration,
+	local_waits, file_waits, notifications: int,
+	order: [3]^sync.Futex,
+}
+
+@(private = "file")
+log_wait_files :: proc(f: ^Faults, p: ^Log_Wait_Probe) -> Log_Files {
+	f.wait_probe = p
+	files := faulty_files(f)
+	files.file_released = &p.file_released
+	files.elapsed = proc(user: rawptr) -> time.Duration {
+		return (^Faults)(user).wait_probe.elapsed
+	}
+	files.wait = scripted_log_wait
+	files.notified = observe_log_release
+	return files
+}
+
+@(private = "file")
+observe_log_release :: proc(user: rawptr, released: ^sync.Futex) {
+	f := (^Faults)(user)
+	p := f.wait_probe
+	if testing.expect(p.t, p.notifications < len(p.order)) {
+		p.order[p.notifications] = released
+	}
+	p.notifications += 1
+	if released == &p.s.log_released {
+		if testing.expect(p.t, sync.mutex_try_lock(&p.s.log_mutex), "mutex free at notification") {
+			sync.mutex_unlock(&p.s.log_mutex)
+		}
+		return
+	}
+	testing.expect(p.t, released == &p.file_released)
+	fd := p.releasing_fd
+	if fd < 0 {fd = f.lock_fd}
+	testing.expect_value(p.t, posix.fcntl(fd, .GETFD), -1)
+	if testing.expect_value(p.t, log_flock(i32(p.probe_fd), LOCK_EX | LOCK_NB), 0) {
+		testing.expect(p.t, native_unlock(nil, p.probe_fd))
+	}
+}
+
+@(private = "file")
+release_log_rival :: proc(p: ^Log_Wait_Probe, local: bool, files: Log_Files) {
+	if local {
+		p.local_held = false
+		release_log_mutex(p.s, files)
+	} else {
+		p.releasing_fd = p.rival_fd
+		p.rival_fd = -1
+		// Use real release operations without charging them to the append.
+		rival_files := files
+		rival_files.unlock = native_unlock
+		rival_files.close = native_close
+		testing.expect(p.t, release_log_file(p.releasing_fd, &p.file_released, rival_files))
+		p.releasing_fd = -1
+	}
+}
+
+@(private = "file")
+scripted_log_wait :: proc(user: rawptr, released: ^sync.Futex, sample: u32, duration: time.Duration) {
+	f := (^Faults)(user)
+	p := f.wait_probe
+	local := released == &p.s.log_released
+	if local {p.local_waits += 1} else {p.file_waits += 1}
+	if !testing.expect(p.t, local || released == &p.file_released) ||
+	   !testing.expect(p.t, duration > 0) ||
+	   !testing.expect_value(p.t, duration, min(RETRY, p.limit - p.elapsed)) {
+		p.elapsed = p.limit
+		return
+	}
+	if p.scenario == .Local_Release || p.scenario == .File_Release {
+		if p.local_waits + p.file_waits == 1 {
+			release_log_rival(p, local, log_wait_files(f, p))
+			changed := u32(sync.atomic_load_explicit(released, .Acquire)) != sample
+			testing.expect(p.t, changed, "release invalidates the pre-try sample")
+			if testing.expect(p.t, sync.futex_wait_with_timeout(released, sample, duration), "stale sample returns without timeout") && changed {
+				return
+			}
+			// A blind sleep misses the free interval. The rival takes the
+			// actual lock again and holds it until the attempt expires.
+			if local {
+				p.local_held = sync.mutex_try_lock(&p.s.log_mutex)
+				testing.expect(p.t, p.local_held)
+			} else {
+				// The probe descriptor will release this lock on close.
+				testing.expect_value(p.t, log_flock(i32(p.probe_fd), LOCK_EX | LOCK_NB), 0)
+			}
+		}
+	} else if local {
+		if p.local_waits == 1 {return} // spurious wake while still held
+		if p.scenario == .Shared_Deadline && p.local_waits == 3 {
+			release_log_rival(p, true, log_wait_files(f, p))
+			return
+		}
+	}
+	p.elapsed += duration
+}
+
+@(private = "file")
+expect_log_wait :: proc(t: ^testing.T, scenario: Log_Wait_Scenario, lock_ms: int) {
+	dir, made := folder(fmt.tprintf("wait-%v-%d", scenario, lock_ms))
+	if !testing.expect(t, made) {return}
+	defer erase(dir)
+	s, opened := logging(dir, {1, 4})
+	if !testing.expect(t, opened) {return}
+	defer testing.expect(t, shutdown(s, 10_000))
+	p := Log_Wait_Probe{t = t, s = s, scenario = scenario, limit = time.Duration(lock_ms) * time.Millisecond,
+		rival_fd = -1, probe_fd = -1, releasing_fd = -1}
+	f: Faults
+	files := log_wait_files(&f, &p)
+	defer {
+		if p.local_held {sync.mutex_unlock(&s.log_mutex)}
+		if p.rival_fd >= 0 {testing.expect(t, native_close(nil, p.rival_fd))}
+		if p.probe_fd >= 0 {testing.expect(t, native_close(nil, p.probe_fd))}
+	}
+	p.probe_fd = native_open(nil, s.logs, LOCK_NAME, {.CREAT, .RDWR, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	if !testing.expect(t, p.probe_fd >= 0) {return}
+	if scenario == .File_Release || scenario == .Shared_Deadline {
+		p.rival_fd = native_open(nil, s.logs, LOCK_NAME, {.RDWR, .CLOEXEC}, {})
+		if !testing.expect(t, p.rival_fd >= 0) {return}
+		if !testing.expect_value(t, log_flock(i32(p.rival_fd), LOCK_EX | LOCK_NB), 0) {return}
+	}
+	if scenario != .File_Release {
+		p.local_held = sync.mutex_try_lock(&s.log_mutex)
+		if !testing.expect(t, p.local_held) {return}
+	}
+	deadline := scenario == .Local_Deadline || scenario == .Shared_Deadline
+	if deadline {p.elapsed = time.Millisecond} // force a partial final slice
+	log_event(s, "feed", "started", "", lock_ms, files)
+	path := fmt.tprintf("%s/supervisor.jsonl", dir)
+	started :: `{"detail":null,"event":"started","name":"feed"}` + "\n"
+	local_word, file_word := &s.log_released, &p.file_released
+	switch scenario {
+	case .Local_Release, .File_Release:
+		testing.expect_value(t, p.local_waits, int(scenario == .Local_Release))
+		testing.expect_value(t, p.file_waits, int(scenario == .File_Release))
+		testing.expect_value(t, p.elapsed, time.Duration(0))
+		testing.expect_value(t, log_failures(s), u64(0))
+		testing.expect_value(t, f.opens, 1)
+		testing.expect_value(t, f.lock_opens, 1)
+		testing.expect_value(t, f.unlocks, 1)
+		testing.expect_value(t, f.closes, 2)
+		testing.expect_value(t, f.unlocked_fd, f.lock_fd)
+		testing.expect_value(t, f.closed_fds[1], f.lock_fd)
+		testing.expect_value(t, text_of(t, path), started)
+		testing.expect_value(t, p.notifications, 3)
+		if scenario == .Local_Release {
+			testing.expect(t, p.order == {local_word, file_word, local_word})
+			testing.expect_value(t, sync.atomic_load(local_word), sync.Futex(2))
+			testing.expect_value(t, sync.atomic_load(file_word), sync.Futex(1))
+		} else {
+			testing.expect(t, p.order == {file_word, file_word, local_word})
+			testing.expect_value(t, sync.atomic_load(local_word), sync.Futex(1))
+			testing.expect_value(t, sync.atomic_load(file_word), sync.Futex(2))
+		}
+	case .Local_Deadline, .Shared_Deadline:
+		testing.expect_value(t, p.elapsed, p.limit)
+		testing.expect_value(t, log_failures(s), u64(1))
+		testing.expect_value(t, f.opens, 0)
+		testing.expect_value(t, f.unlocks, 0)
+		testing.expect(t, !exists(path))
+		testing.expect_value(t, sync.atomic_load(file_word), sync.Futex(0))
+		if scenario == .Local_Deadline {
+			testing.expect_value(t, p.local_waits, 1 + lock_ms / 5)
+			testing.expect_value(t, p.file_waits, 0)
+			testing.expect_value(t, f.lock_opens, 0)
+			testing.expect_value(t, f.closes, 0)
+			testing.expect_value(t, p.notifications, 0)
+			testing.expect_value(t, sync.atomic_load(local_word), sync.Futex(0))
+		} else {
+			testing.expect_value(t, p.local_waits, 3)
+			testing.expect_value(t, p.file_waits, lock_ms / 5 - 1)
+			testing.expect_value(t, f.lock_opens, 1)
+			testing.expect_value(t, f.closes, 1)
+			testing.expect_value(t, f.closed_fds[0], f.lock_fd)
+			testing.expect_value(t, posix.fcntl(f.lock_fd, .GETFD), -1)
+			testing.expect_value(t, p.notifications, 2)
+			testing.expect(t, p.order == {local_word, local_word, nil})
+			testing.expect_value(t, sync.atomic_load(local_word), sync.Futex(2))
+		}
+		release_log_rival(&p, scenario == .Local_Deadline, LOG_FILES)
+		log_event(s, "feed", "started", "", LOG_LOCK_MS)
+		testing.expect_value(t, log_failures(s), u64(1))
+		testing.expect_value(t, text_of(t, path), started)
+	}
 }
 
 @(test)
@@ -977,7 +1176,17 @@ expect_lock_open_recovery :: proc(t: ^testing.T) {
 		}
 
 		faults := Faults{lock_errors = c.errors, fail_unlock = c.fail_unlock, fail_close = c.fail_close}
-		log_event(s, "feed", "started", "", LOG_LOCK_MS, faulty_files(&faults))
+		p := Log_Wait_Probe{t = t, s = s, probe_fd = -1, releasing_fd = -1}
+		if c.lock_exists {
+			p.probe_fd = native_open(nil, s.logs, LOCK_NAME, {.RDWR, .CLOEXEC}, {})
+			if !testing.expect(t, p.probe_fd >= 0) {return}
+		}
+		defer if p.probe_fd >= 0 {testing.expect(t, native_close(nil, p.probe_fd))}
+		files := log_wait_files(&faults, &p)
+		log_event(s, "feed", "started", "", LOG_LOCK_MS, files)
+		testing.expect_value(t, p.local_waits + p.file_waits, 0)
+		testing.expect_value(t, sync.atomic_load(&s.log_released), sync.Futex(1))
+		testing.expect_value(t, sync.atomic_load(&p.file_released), sync.Futex(u32(c.lock_exists)))
 		testing.expectf(t, faults.lock_opens == c.attempts, "%s: got %d lock opens, expected %d", c.name, faults.lock_opens, c.attempts)
 		for flags, i in faults.lock_flags[:min(faults.lock_opens, c.attempts)] {
 			want: posix.O_Flags = {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC}
@@ -987,6 +1196,8 @@ expect_lock_open_recovery :: proc(t: ^testing.T) {
 		testing.expectf(t, log_failures(s) == c.failures, "%s: got %d failures, expected %d", c.name, log_failures(s), c.failures)
 		path := fmt.tprintf("%s/supervisor.jsonl", dir)
 		if !c.lock_exists {
+			testing.expect_value(t, p.notifications, 1)
+			testing.expect(t, p.order == {&s.log_released, nil, nil})
 			_, lock_seen := read_text(fmt.tprintf("%s/supervisor.lock", dir))
 			_, log_seen := read_text(path)
 			testing.expect_value(t, lock_seen, Seen.Absent)
@@ -996,6 +1207,8 @@ expect_lock_open_recovery :: proc(t: ^testing.T) {
 			testing.expect_value(t, faults.closes, 0)
 			continue
 		}
+		testing.expect_value(t, p.notifications, 2)
+		testing.expect(t, p.order == {&p.file_released, &s.log_released, nil})
 		testing.expect_value(t, faults.unlocks, 1)
 		testing.expect_value(t, faults.closes, 2)
 		testing.expect_value(t, faults.unlocked_fd, faults.lock_fd)
@@ -1014,6 +1227,12 @@ expect_lock_open_recovery :: proc(t: ^testing.T) {
 // close before a rotation renames nothing.
 @(test)
 refused_releases :: proc(t: ^testing.T) {
+	expect_log_wait(t, .Local_Release, LOG_LOCK_MS)
+	expect_log_wait(t, .File_Release, LOG_LOCK_MS)
+	for limit in ([?]int{ABORT_LOCK_MS, LOG_LOCK_MS}) {
+		expect_log_wait(t, .Local_Deadline, limit)
+		expect_log_wait(t, .Shared_Deadline, limit)
+	}
 	expect_lock_open_recovery(t)
 
 	Case :: struct {
