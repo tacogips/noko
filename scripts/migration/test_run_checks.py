@@ -1,12 +1,14 @@
-"""Offline runner and coordinator regressions. Every dispatched task is fake."""
+"""Offline runner and coordinator regressions with local Git fixtures."""
 from collections import Counter
 import concurrent.futures
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,10 @@ import run_checks as runner
 
 HEAD = "a" * 40
 PACKAGES = runner.PACKAGES
+RUN = subprocess.run
+SNAPSHOT_PIECE = {"id": "snapshot", "title": "Snapshot fixture", "checks": ["verify:parallel-checks"]}
+SNAPSHOT_NAME = "r1-snapshot"
+EVENT_TIMEOUT = 20
 
 
 def graph(**tasks):
@@ -625,3 +631,483 @@ class CoordinatorTests(unittest.TestCase):
                     plan, {"suite": {k: v for k, v in suite.items() if k != key}}, self.table))
             self.dirty = "edited"
             self.assertTrue(completion_gate.plan_errors(plan, {"suite": suite}, self.table))
+
+
+def fixture_git(root, *args):
+    return RUN(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def snapshot_shell(command, *, setup=None, **kwargs):
+    if command[0] == "mise":
+        if setup is not None:
+            setup(command, Path(kwargs["cwd"]))
+        return subprocess.CompletedProcess(command, 0)
+    if command[:2] == [sys.executable, "-IB"] and command[3:] == ["--project", ".", "--print-path"]:
+        target = Path(kwargs["cwd"])
+        path = target.parent / "builds" / target.name
+        return subprocess.CompletedProcess(command, 0, stdout=str(path) + "\n")
+    return RUN(command, **kwargs)
+
+
+@contextmanager
+def snapshot_coordinator(root, copies, **overrides):
+    with patch.multiple(completion, ROOT=root, COPIES=copies, WORK=root / ".raven/completion", **overrides):
+        yield
+
+
+def next_event(pipe):
+    if not pipe.poll(EVENT_TIMEOUT):
+        raise AssertionError("timed out waiting for the fixture process")
+    return pipe.recv()
+
+
+def snapshot_process(pipe, root, copies, topic, mode):
+    """Run one real coordinator operation in a fresh interpreter."""
+    flock = completion.fcntl.flock
+
+    def observe_lock(fd, operation):
+        try:
+            flock(fd, operation | completion.fcntl.LOCK_NB)
+        except BlockingIOError:
+            pipe.send(("contended",))
+            flock(fd, operation)
+
+    def barrier(event):
+        pipe.send((event,))
+        if next_event(pipe) != "continue":
+            raise AssertionError(f"invalid release for {event}")
+
+    def setup(command, _):
+        if mode == "pause copy" and command == ["mise", "run", "build:cli"]:
+            barrier("build")
+
+    def shell(command, **kwargs):
+        if command[0] == "cp" and mode == "pause copy":
+            item = Path(command[-1]) / "item"
+            shutil.copy2(root / "item", item)
+            old = item.read_bytes()
+            barrier("copied old item")
+            done = RUN(command, **kwargs)
+            if item.read_bytes() != old:
+                item.write_bytes(old)
+            return done
+        if command[:3] == ["git", "submodule", "update"] and mode == "pause merge":
+            barrier("submodule update")
+        return snapshot_shell(command, setup=setup, **kwargs)
+
+    with pipe, snapshot_coordinator(root, copies), patch.object(completion.subprocess, "run", shell):
+        with patch.object(completion.fcntl, "flock", observe_lock):
+            try:
+                if mode in ("merge", "pause merge"):
+                    outcome = {"commit": fixture_git(topic, "rev-parse", "HEAD"), "accepted": True}
+                    completion.fetch_slice(SNAPSHOT_PIECE, SNAPSHOT_NAME, topic, outcome)
+                    pipe.send(("merged", outcome["merged"]))
+                else:
+                    target = completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+                    pipe.send(("copied", str(target)))
+            except RuntimeError as error:
+                pipe.send(("refused", str(error)))
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory(
+            dir=os.environ.get("TMPDIR") or runner.ROOT / ".raven"))
+        self.scratch = Path(scratch).resolve()
+        home = self.scratch / "home"
+        home.mkdir()
+        env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+                   GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.root = self.scratch / "root"
+        self.copies = self.scratch / "copies"
+        self.topic = self.scratch / "topic"
+        self.target = self.copies / SNAPSHOT_NAME
+        self.marker = self.target / ".raven/completion/slice.json"
+        self.repo(self.root)
+        self.head = fixture_git(self.root, "rev-parse", "HEAD")
+        fixture_git(self.root, "clone", "-q", "--no-local", str(self.root), str(self.topic))
+        (self.topic / "item").write_text("new\n")
+        fixture_git(self.topic, "commit", "-qam", "new content")
+        self.new = fixture_git(self.topic, "rev-parse", "HEAD")
+        (self.root / ".raven/completion").mkdir(parents=True)
+        self.agent = Mock(return_value=False)
+        self.enterContext(snapshot_coordinator(self.root, self.copies, riela=self.agent))
+
+    def repo(self, path):
+        path.mkdir()
+        fixture_git(path, "init", "-q", "-b", "main")
+        (path / ".gitignore").write_text(".raven\n_apalache-out\n.riela\n")
+        (path / "item").write_text("old\n")
+        fixture_git(path, "add", ".")
+        fixture_git(path, "commit", "-qm", "initial")
+
+    def process(self, mode, *, root=None, copies=None):
+        ctx = multiprocessing.get_context("spawn")
+        parent, child = ctx.Pipe()
+        process = ctx.Process(target=snapshot_process,
+                              args=(child, root or self.root, copies or self.copies, self.topic, mode))
+        process.start()
+        child.close()
+
+        def reap():
+            try:
+                try:
+                    parent.send("continue")
+                except (BrokenPipeError, EOFError, OSError):
+                    pass
+                process.join(3)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(3)
+                    if process.is_alive():
+                        process.kill()
+                        process.join()
+                self.assertEqual(process.exitcode, 0, mode)
+            finally:
+                parent.close()
+                process.close()
+
+        self.addCleanup(reap)
+        return parent
+
+    def clean(self, root):
+        return fixture_git(root, "--no-optional-locks", "status", "--porcelain=v1",
+                           "--untracked-files=all", "--ignore-submodules=none")
+
+    def assert_snapshot(self, target, head):
+        self.assertEqual(fixture_git(self.root, "rev-parse", "HEAD"), head)
+        self.assertEqual(fixture_git(target, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.clean(self.root), "")
+        self.assertEqual(self.clean(target), "")
+        self.assertEqual((target / "item").read_text().strip(), fixture_git(self.root, "show", f"{head}:item"))
+        info = json.loads((target / ".raven/completion/slice.json").read_text())
+        self.assertEqual(info, dict(SNAPSHOT_PIECE, base=head))
+
+    def assert_unadmitted(self, message, shell=snapshot_shell, *, number=1):
+        with patch.object(completion.subprocess, "run", shell), self.assertRaisesRegex(RuntimeError, message):
+            completion.run_slice(SNAPSHOT_PIECE, number)
+        marker = self.copies / f"r{number}-snapshot/.raven/completion/slice.json"
+        self.assertFalse(os.path.lexists(marker))
+        self.agent.assert_not_called()
+
+    def advance_main(self):
+        fixture_git(self.root, "fetch", "-q", str(self.topic), self.new)
+        fixture_git(self.root, "merge", "-q", "--ff-only", self.new)
+
+    def test_copy_holds_merge_then_stale_admission_fails(self):
+        copying = self.process("pause copy")
+        self.assertEqual(next_event(copying), ("copied old item",))
+        merging = self.process("merge", copies=self.scratch / "merge-copies")
+        event = next_event(merging)
+        # Let a lockless implementation finish the mixed copy as well.
+        copying.send("continue")
+        self.assertEqual(event, ("contended",))
+        self.assertEqual(next_event(copying), ("build",))
+        self.assertEqual(next_event(merging), ("merged", True))
+        copying.send("continue")
+        refused = next_event(copying)
+        self.assertEqual(refused[0], "refused")
+        self.assertIn("stale", refused[1])
+        self.assertFalse(os.path.lexists(self.marker))
+        self.assertEqual(fixture_git(self.target, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.clean(self.target), "")
+        with patch.object(completion.subprocess, "run", snapshot_shell):
+            fresh = completion.copy_checkout("r2-snapshot", SNAPSHOT_PIECE)
+        head = fixture_git(self.root, "rev-parse", "HEAD")
+        self.assertEqual(fixture_git(self.root, "show", "HEAD:item"), "new")
+        self.assert_snapshot(fresh, head)
+
+    def test_merge_holds_copy_until_submodule_update_and_other_root_progresses(self):
+        merging = self.process("pause merge")
+        self.assertEqual(next_event(merging), ("submodule update",))
+        copying = self.process("copy")
+        self.assertEqual(next_event(copying), ("contended",))
+        self.assertFalse(self.target.exists())
+        other = self.scratch / "other"
+        self.repo(other)
+        other_copies = self.scratch / "other-copies"
+        independent = self.process("copy", root=other, copies=other_copies)
+        self.assertEqual(next_event(independent), ("copied", str(other_copies / SNAPSHOT_NAME)))
+        merging.send("continue")
+        self.assertEqual(next_event(merging), ("merged", True))
+        self.assertEqual(next_event(copying), ("copied", str(self.target)))
+        self.assert_snapshot(self.target, fixture_git(self.root, "rev-parse", "HEAD"))
+
+    def test_manual_git_can_leave_a_mixed_or_stale_clean_copy(self):
+        for mixed in (True, False):
+            with self.subTest(mixed=mixed):
+                def shell(command, **kwargs):
+                    if command[0] != "cp":
+                        return snapshot_shell(command, **kwargs)
+                    dest = Path(command[-1])
+                    old = (self.root / "item").read_bytes()
+                    if mixed:
+                        self.advance_main()
+                    done = RUN(command, **kwargs)
+                    if mixed:
+                        (dest / "item").write_bytes(old)
+                        self.assertEqual(fixture_git(dest, "rev-parse", "HEAD"), self.new)
+                        self.assertEqual(self.clean(dest), "M item")
+                    else:
+                        self.advance_main()
+                        self.assertEqual(fixture_git(dest, "rev-parse", "HEAD"), self.head)
+                        self.assertEqual(self.clean(dest), "")
+                    return done
+
+                self.assert_unadmitted("stale", shell, number=1 if mixed else 2)
+                self.assertEqual(self.clean(self.root), "")
+                fixture_git(self.root, "reset", "-q", "--hard", self.head)
+        with patch.object(completion.subprocess, "run", snapshot_shell):
+            fresh = completion.copy_checkout("r3-snapshot", SNAPSHOT_PIECE)
+        self.assert_snapshot(fresh, self.head)
+
+    def test_rejects_source_dirt_and_git_updates(self):
+        (self.root / "item").write_text("unstaged\n")
+        self.assert_unadmitted("local changes")
+        fixture_git(self.root, "add", "item")
+        self.assert_unadmitted("local changes", number=2)
+        fixture_git(self.root, "reset", "-q", "--hard", self.head)
+        (self.root / "untracked").touch()
+        self.assert_unadmitted("local changes", number=3)
+        (self.root / "untracked").unlink()
+        for number, path in enumerate(("index.lock", "MERGE_HEAD"), 4):
+            lock = self.root / ".git" / path
+            lock.write_text(self.head + "\n")
+            try:
+                self.assert_unadmitted("Git update in progress", number=number)
+            finally:
+                lock.unlink()
+
+    def test_rejects_dirty_submodule_with_ignore_config(self):
+        submodule = self.scratch / "submodule"
+        self.repo(submodule)
+        fixture_git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+                    str(submodule), "vendor/fixture")
+        fixture_git(self.root, "config", "submodule.vendor/fixture.ignore", "all")
+        fixture_git(self.root, "commit", "-qm", "add fixture submodule")
+        (self.root / "vendor/fixture/untracked").touch()
+        self.assertEqual(fixture_git(self.root, "status", "--porcelain"), "")
+        self.assert_unadmitted("local changes")
+
+    def test_validates_copy_before_checkout_and_again_after_setup(self):
+        for number, fault in enumerate(("copy dirt", "copy lock", "copy Git alias", "build dirt",
+                                        "build ref", "build output", "replacement"), 1):
+            with self.subTest(fault=fault):
+                setup = []
+
+                def shell(command, **kwargs):
+                    if command[0] == "cp":
+                        result = RUN(command, **kwargs)
+                        dest = Path(command[-1])
+                        if fault == "copy dirt":
+                            (dest / "item").write_text("wrong\n")
+                        elif fault == "copy lock":
+                            (dest / ".git/index.lock").touch()
+                        elif fault == "copy Git alias":
+                            (dest / ".git").rename(dest / ".local-git")
+                            (dest / ".git").symlink_to(self.root / ".git", target_is_directory=True)
+                        return result
+                    if command[0] == "mise":
+                        setup.append(command)
+                    if command == ["mise", "run", "build:cli"]:
+                        target = Path(kwargs["cwd"])
+                        if fault == "build dirt":
+                            (target / "item").write_text("edited during build\n")
+                        elif fault == "build ref":
+                            fixture_git(target, "fetch", "-q", str(self.topic), self.new)
+                            fixture_git(target, "reset", "-q", "--hard", self.new)
+                            self.assertEqual(self.clean(target), "")
+                        elif fault == "build output":
+                            (target / ".raven").rmdir()
+                            (target / ".raven").symlink_to(self.root / ".raven", target_is_directory=True)
+                        elif fault == "replacement":
+                            target.rename(target.with_name(target.name + "-saved"))
+                            shutil.copytree(target.with_name(target.name + "-saved"), target)
+                    return snapshot_shell(command, **kwargs)
+
+                message = {"copy dirt": "local changes", "copy lock": "Git update in progress",
+                           "copy Git alias": "independent Git checkout", "build dirt": "local changes",
+                           "build ref": "stale", "build output": "isolated output",
+                           "replacement": "reservation was replaced"}[fault]
+                self.assert_unadmitted(message, shell, number=number)
+                self.assertEqual(bool(setup), not fault.startswith("copy"))
+
+    def test_existing_paths_are_preserved(self):
+        self.copies.mkdir()
+        sentinel = self.scratch / "sentinel"
+        sentinel.mkdir()
+        (sentinel / "draft").write_bytes(b"keep")
+        self.target.symlink_to(sentinel, target_is_directory=True)
+        self.assert_unadmitted("physical directory")
+        self.assertEqual(self.target.readlink(), sentinel)
+        self.assertEqual((sentinel / "draft").read_bytes(), b"keep")
+        self.target.unlink()
+        self.target.symlink_to(sentinel / "missing")
+        self.assert_unadmitted("physical directory")
+        self.assertEqual(self.target.readlink(), sentinel / "missing")
+        self.target.unlink()
+        self.target.write_bytes(b"file draft")
+        self.assert_unadmitted("physical directory")
+        self.assertEqual(self.target.read_bytes(), b"file draft")
+        self.target.unlink()
+        fixture_git(self.root, "clone", "-q", "--no-local", str(self.root), str(self.target))
+        fixture_git(self.target, "checkout", "-qb", f"slice/{SNAPSHOT_NAME}")
+        draft = self.target / "draft"
+        draft.write_bytes(b"checkout draft")
+        self.assert_unadmitted("no regular slice marker")
+        self.marker.parent.mkdir(parents=True)
+        for data in ("{", json.dumps(dict(SNAPSHOT_PIECE, base=self.head, id="different")),
+                     json.dumps(dict(SNAPSHOT_PIECE, base=self.head[:12])),
+                     json.dumps(dict(SNAPSHOT_PIECE, base=self.new))):
+            self.marker.write_text(data)
+            with patch.object(completion.subprocess, "run", snapshot_shell), self.assertRaises(RuntimeError):
+                completion.run_slice(SNAPSHOT_PIECE, 1)
+            self.assertEqual(self.marker.read_text(), data)
+            self.assertEqual(draft.read_bytes(), b"checkout draft")
+            self.agent.assert_not_called()
+        self.advance_main()
+        with self.assertRaisesRegex(RuntimeError, "ancestor of HEAD"):
+            completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+        self.marker.unlink()
+        self.marker.symlink_to(sentinel / "draft")
+        with self.assertRaisesRegex(RuntimeError, "no regular slice marker"):
+            completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+        self.assertEqual((sentinel / "draft").read_bytes(), b"keep")
+        with patch.object(completion, "COPIES", self.root / "nested"):
+            with self.assertRaisesRegex(RuntimeError, "overlaps"):
+                completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+        alias = self.scratch / "root-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        with patch.object(completion, "COPIES", alias):
+            with self.assertRaisesRegex(RuntimeError, "overlaps"):
+                completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+
+    def test_copied_completion_and_session_state_do_not_grant_resume(self):
+        inherited = self.root / ".raven/completion/slice.json"
+        inherited.write_text(json.dumps(dict(SNAPSHOT_PIECE, base=self.head)))
+        sessions = self.root / ".riela/sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "session").write_bytes(b"source session")
+        vendor = self.root / "vendor"
+        (vendor / "fixture").mkdir(parents=True)
+        (vendor / "fixture/.raven").symlink_to(self.root / ".raven", target_is_directory=True)
+        copying = self.process("pause copy")
+        self.assertEqual(next_event(copying), ("copied old item",))
+        contender = self.process("copy")
+        self.assertEqual(next_event(contender), ("contended",))
+        copying.send("continue")
+        self.assertEqual(next_event(copying), ("build",))
+        refused = next_event(contender)
+        self.assertEqual(refused[0], "refused")
+        self.assertIn("no regular slice marker", refused[1])
+        self.assertFalse(os.path.lexists(self.marker))
+        self.assertFalse((self.target / ".riela/sessions").exists())
+        self.assertFalse(os.path.lexists(self.target / "vendor/fixture/.raven"))
+        copying.send("continue")
+        self.assertEqual(next_event(copying), ("copied", str(self.target)))
+        self.assert_snapshot(self.target, self.head)
+        self.assertTrue(inherited.is_file())
+        self.assertEqual((sessions / "session").read_bytes(), b"source session")
+
+    def test_staged_copy_failure_never_publishes_inherited_marker(self):
+        inherited = self.root / ".raven/completion/slice.json"
+        inherited.write_text(json.dumps(dict(SNAPSHOT_PIECE, base=self.head)))
+
+        def shell(command, **kwargs):
+            if command[0] == "cp":
+                RUN(command, **kwargs)
+                self.assertTrue((Path(command[-1]) / ".raven/completion/slice.json").is_file())
+                raise subprocess.CalledProcessError(1, command)
+            return snapshot_shell(command, **kwargs)
+
+        self.assert_unadmitted("snapshot preparation failed", shell)
+        self.assertTrue(inherited.is_file())
+        with self.assertRaisesRegex(RuntimeError, "independent Git checkout"):
+            completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+
+    def test_cleanup_leaves_symlinked_parents_alone(self):
+        elsewhere = self.scratch / "elsewhere"
+        (elsewhere / "sessions").mkdir(parents=True)
+        (elsewhere / "package").mkdir()
+        (elsewhere / "package/.raven").symlink_to(self.root / ".raven", target_is_directory=True)
+        saved = elsewhere / "sessions/draft"
+        saved.write_bytes(b"preserve")
+        (self.root / ".riela").symlink_to(elsewhere, target_is_directory=True)
+        self.assert_unadmitted("physical directory")
+        self.assertEqual(saved.read_bytes(), b"preserve")
+        (self.root / ".riela").unlink()
+        (self.root / "vendor").symlink_to(elsewhere, target_is_directory=True)
+        fixture_git(self.root, "add", "vendor")
+        fixture_git(self.root, "commit", "-qm", "vendor symlink")
+        self.assert_unadmitted("physical directory", number=2)
+        self.assertEqual((elsewhere / "package/.raven").readlink(), self.root / ".raven")
+
+    def test_resume_preserves_dirty_draft_commit_and_isolated_output_link(self):
+        raven = self.copies / "builds" / SNAPSHOT_NAME
+        raven.mkdir(parents=True)
+
+        def setup(command, target):
+            if command == ["mise", "run", "build:cli"]:
+                (target / ".raven").rmdir()
+                (target / ".raven").symlink_to(raven, target_is_directory=True)
+
+        with patch.object(completion.subprocess, "run", lambda cmd, **kw: snapshot_shell(cmd, setup=setup, **kw)):
+            completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+        self.assert_snapshot(self.target, self.head)
+        fixture_git(self.target, "commit", "-q", "--allow-empty", "-m", "slice draft commit")
+        draft_head = fixture_git(self.target, "rev-parse", "HEAD")
+        (self.target / "item").write_bytes(b"dirty draft")
+        session = self.marker.with_name("workflow.session.json")
+        session.write_bytes(b"preserved session")
+        before = self.marker.stat()
+        contents = self.marker.read_bytes()
+        self.advance_main()
+
+        def forbid_setup(command, **kwargs):
+            self.assertIn(command[0], ("git", sys.executable))
+            return snapshot_shell(command, **kwargs)
+
+        with patch.object(completion.subprocess, "run", forbid_setup):
+            self.assertEqual(completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE), self.target)
+        self.assertEqual(fixture_git(self.target, "rev-parse", "HEAD"), draft_head)
+        self.assertEqual(self.clean(self.target), "M item")
+        self.assertEqual((self.target / "item").read_bytes(), b"dirty draft")
+        self.assertEqual(session.read_bytes(), b"preserved session")
+        self.assertEqual(self.marker.read_bytes(), contents)
+        self.assertEqual(self.marker.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(self.marker.stat().st_ino, before.st_ino)
+        alias = self.copies / "builds/other-slice"
+        raven.rename(alias)
+        (self.target / ".raven").unlink()
+        (self.target / ".raven").symlink_to(alias, target_is_directory=True)
+        with patch.object(completion.subprocess, "run", forbid_setup):
+            with self.assertRaisesRegex(RuntimeError, "does not point to this checkout"):
+                completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+        self.assertEqual(self.marker.read_bytes(), contents)
+
+    def test_setup_cannot_attach_occupied_completion_output(self):
+        old = self.copies / "builds" / SNAPSHOT_NAME / "completion/slice.json"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"prior completion state")
+        self.assert_unadmitted("occupied")
+        self.assertEqual(old.read_bytes(), b"prior completion state")
+
+    def test_run_slice_admits_snapshot_and_fetches_unaccepted_work(self):
+        def agent(workflow, target, _):
+            self.assertEqual(workflow, "noko-completion-slice")
+            self.assert_snapshot(target, self.head)
+            fixture_git(target, "commit", "-q", "--allow-empty", "-m", "unaccepted work")
+            return False
+
+        self.agent.side_effect = agent
+        with patch.object(completion.subprocess, "run", snapshot_shell):
+            outcome = completion.run_slice(SNAPSHOT_PIECE, 1)
+            self.assertEqual(completion.run_slice(SNAPSHOT_PIECE, 1), outcome)
+        self.agent.assert_called_once()
+        self.assertFalse(outcome["accepted"])
+        self.assertEqual(fixture_git(self.root, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(fixture_git(self.root, "rev-parse", f"refs/noko-slices/{SNAPSHOT_NAME}"), outcome["commit"])
