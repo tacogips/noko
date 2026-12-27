@@ -223,3 +223,82 @@ bare_entry_is_not_private :: proc(t: ^testing.T) {
 	// The test runner has no null standard streams and no pipes on 3 and 4.
 	testing.expect(t, !entry_is_private())
 }
+
+@(private = "file")
+lease_peer_for_lock_test :: proc(t: ^testing.T, peer: ^Lease_Peer_Host, dir: i32, dev, ino: i64) -> bool {
+	peer.dir = dir
+	db, err := store.lease_open(":memory:", .Create)
+	testing.expect_value(t, err, store.Error.None)
+	if err != .None {return false}
+	peer.db = db
+	peer.state = {identity = {{0 = 9}, 1, 2}, realm = {0 = 1}, boot = {0 = 2}, instance = {0 = 3}, id = {0 = 'a'}}
+	if store.lease_begin(&peer.db, true) != .None ||
+	   store.lease_init_peer(&peer.db, &peer.state) != .None ||
+	   store.lease_end(&peer.db, true) != .None {
+		testing.expect(t, false, "peer fixture initialization")
+		_ = store.lease_close(&peer.db)
+		return false
+	}
+	peer.state.epoch, peer.state.high_water = 1, 1
+	a := &peer.state.attempts[0]
+	a.phase, a.name, a.device, a.inode = .Ready, {0 = 'a'}, dev, ino
+	a.tuple = {
+		binding = {epoch = 1, attempt = 1, gen = 1, deadline = 5000},
+		realm = peer.state.realm, peer = peer.state.id, instance = peer.state.instance,
+		policy = 1, policy_digest = {0 = 5}, image = {0 = 6}, attempt_cap = 2, charge_cap = 2,
+		input = {{0 = 4}, 1, 0, {0 = 5}, {0 = 6}},
+	}
+	return true
+}
+
+@(test)
+lease_go_consumes_exactly_once_before_spawn :: proc(t: ^testing.T) {
+	peer: Lease_Peer_Host
+	if !lease_peer_for_lock_test(t, &peer, -1, 1, 9) {return}
+	defer _ = store.lease_close(&peer.db)
+	a := &peer.state.attempts[0]
+	if !lease_consume_go(&peer, a, 2) {
+		testing.expect(t, false, "consumption did not commit")
+		return
+	}
+	testing.expect(t, a.phase == .Consumed, "Go bypassed its durable consumed marker")
+	testing.expect(t, !lease_consume_go(&peer, a, 3), "consumed attempt was accepted twice")
+	testing.expect_value(t, store.lease_begin(&peer.db, false), store.Error.None)
+	saved: store.Lease_Peer_Store
+	testing.expect_value(t, store.lease_load_peer(&peer.db, &saved), store.Error.None)
+	testing.expect_value(t, saved.attempts[0].phase, store.Lease_Peer_Phase.Consumed)
+	testing.expect_value(t, store.lease_end(&peer.db, true), store.Error.None)
+}
+
+@(test)
+lease_stop_requires_exclusive_original_lifetime_lock :: proc(t: ^testing.T) {
+	dir := scratch(t)
+	if dir < 0 {return}
+	defer _ = c_close(dir)
+	held := open_lifetime(dir, true)
+	if held < 0 {
+		testing.expect(t, false, "fixture lifetime file unavailable")
+		return
+	}
+	info: posix.stat_t
+	if posix.fstat(posix.FD(held), &info) != .OK || !try_lock(held) {
+		testing.expect(t, false, "fixture could not hold lifetime lock")
+		_ = c_close(held)
+		return
+	}
+	peer: Lease_Peer_Host
+	if !lease_peer_for_lock_test(t, &peer, dir, i64(u32(info.st_dev)), i64(info.st_ino)) {
+		_ = c_close(held)
+		return
+	}
+	defer _ = store.lease_close(&peer.db)
+	a := &peer.state.attempts[0]
+	testing.expect(t, lease_consume_go(&peer, a, 2))
+	stopped, stored := lease_peer_exclude(&peer, &a.tuple, 3)
+	testing.expect(t, !stopped && stored, "stop ignored the held lifetime lock")
+	testing.expect_value(t, a.phase, store.Lease_Peer_Phase.Consumed)
+	testing.expect_value(t, c_close(held), i32(0))
+	stopped, stored = lease_peer_exclude(&peer, &a.tuple, now_ms())
+	testing.expect(t, stopped && stored)
+	testing.expect_value(t, a.phase, store.Lease_Peer_Phase.Stopped)
+}

@@ -289,7 +289,7 @@ work_tree_entries_are_scoped_and_grant_only_edits :: proc(t: ^testing.T) {
 @(test)
 worker_operations_are_appended_last_with_exact_effects :: proc(t: ^testing.T) {
 	testing.expect_value(t, WORKER_BASE, 115)
-	testing.expect_value(t, group_title(.Worker), "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)")
+	testing.expect_value(t, group_title(.Worker), "offline worker placement (private local batches and enrolled loopback peers; native header classification with no provider)")
 	ops := [4]Operation{.Worker_Classify, .Worker_Resume, .Worker_Cancel, .Worker_Inspect}
 	effects := [4]Effects {
 		{.Reads_Local, .Writes_Store, .Launches},
@@ -313,6 +313,8 @@ worker_operations_are_appended_last_with_exact_effects :: proc(t: ^testing.T) {
 	}
 	last, last_ok := at(118)
 	testing.expect(t, last_ok && last.id == "noko.worker.inspect")
+	testing.expect(t, strings.contains(last.effect_in, "--peer ID reads one enrolled peer and its lease"))
+	testing.expect(t, strings.contains(last.condition, "separate scoped read grant on fd 3"))
 	next, next_ok := at(119)
 	testing.expect(t, next_ok && next.id == "noko.storage.put")
 	former, former_ok := at(123)

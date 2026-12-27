@@ -769,32 +769,32 @@ check(len(SERVE_PRIOR) == 108 and len(WANT_IDS) == 115 and WANT_IDS[:108] == SER
       "115 IDs, the prior 108 unchanged, managed grants at 108 to 112 and delegation at 113 and 114")
 # Snapshot the independent 115-row prefix before appending worker placement.
 DELEGATION_PRIOR = list(WANT_IDS)
-WORKER_GROUP = "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)"
+WORKER_GROUP = "offline worker placement (private local batches and enrolled loopback peers; native header classification with no provider)"
 WORKER_OFFLINE = 'noko worker inspect --root "$ROOT"; noko worker --help'
 ROWS += [
     (WORKER_GROUP, "noko.worker.classify", "classify document headers in two isolated local worker processes",
      "noko worker classify --root DIR --allow-native",
      ['noko worker classify --root "$ROOT" --allow-native < "$HEADERS"'],
-     "reads one JSON array on stdin, writes the private batch store in a fresh empty ROOT and starts two copies of this executable with an empty environment and fixed limits",
-     "absolute private empty ROOT; --allow-native; 1 to 16 items with a safe name and a canonical base64 head of at most 4096 bytes, at most 96 KiB of input; detection makes no parse guarantee",
+     "reads one JSON array on stdin, writes the private batch store in a fresh empty ROOT and starts two copies of this executable with an empty environment and fixed limits; --remote-only ID submits one header to that enrolled peer over loopback",
+     "absolute private empty ROOT; --allow-native; 1 to 16 items with a safe name and a canonical base64 head of at most 4096 bytes, at most 96 KiB of input; detection makes no parse guarantee; --remote-only ID --isolation native needs a scoped operate grant on fd 3 and bilateral native consent",
      WORKER_OFFLINE),
     (WORKER_GROUP, "noko.worker.resume", "recover an interrupted worker batch and finish it",
      "noko worker resume --root DIR --allow-native",
      ['noko worker resume --root "$ROOT" --allow-native'],
-     "fences the earlier controller, verifies each old worker is gone, then continues from the committed inputs; charges already acknowledged are kept",
-     "absolute private ROOT of an earlier batch; --allow-native; the same executable image that created it",
+     "fences the earlier controller, verifies each old worker is gone, then continues from the committed inputs; charges already acknowledged are kept; lease forms start a controller or peer, or retry stored work after verified stop",
+     "absolute private ROOT of an earlier batch; --allow-native; the same executable image that created it; --controller takes its bootstrap on fd 3 and loopback listener on fd 4; --peer ID takes its enrollment on fd 3; --remote-only ID --isolation native takes a scoped operate grant on fd 3",
      WORKER_OFFLINE),
     (WORKER_GROUP, "noko.worker.cancel", "record a durable cancellation request for a worker batch",
      "noko worker cancel --root DIR",
      ['noko worker cancel --root "$ROOT"'],
-     "records the request in the batch store and cancels queued items, never starts a worker",
-     "absolute private ROOT of an earlier batch",
+     "records the request in the batch store and cancels queued items, never starts a worker; --remote-only ID records a veto and --stop-peer ID withdraws a peer for verified shutdown",
+     "absolute private ROOT of an earlier batch; lease forms need a scoped operate grant on fd 3",
      WORKER_OFFLINE),
     (WORKER_GROUP, "noko.worker.inspect", "read a consistent snapshot of a worker batch",
      "noko worker inspect --root DIR",
      ['noko worker inspect --root "$ROOT"'],
-     "opens the batch store read-only; never creates, repairs, recovers, acknowledges or starts anything",
-     "absolute private ROOT of an earlier batch",
+     "opens the batch store read-only; never creates, repairs, recovers, acknowledges or starts anything; --peer ID reads one enrolled peer and its lease from the controller store",
+     "absolute private ROOT of an earlier batch; --peer ID needs a separate scoped read grant on fd 3",
      "itself; noko worker --help"),
 ]
 WANT_IDS = [r[1] for r in ROWS]
@@ -1924,14 +1924,27 @@ for args in (["specialist"], ["drone"], ["specialist", "bogus"], ["drone", "dele
 check(tree(SCRATCH) == snapshot, "delegation help or rejection changed the scratch tree")
 check(not os.path.exists(SENTINEL), "delegation parsing launched a program")
 
-# 11. Worker placement: help names only the four public forms, and every refusal
+# 11. Worker placement: help describes the local and lease forms, and every refusal
 #     here happens before any root is opened, so nothing is created or launched.
 
 WORKER_USAGE = (b"Usage: noko worker <command>\n"
                 b"  classify --root DIR --allow-native   classify 1 to 16 document headers from a JSON array on stdin\n"
                 b"  resume   --root DIR --allow-native   recover an interrupted batch and finish it\n"
                 b"  cancel   --root DIR                  record a durable cancellation request\n"
-                b"  inspect  --root DIR                  read a consistent snapshot, never writes\n")
+                b"  inspect  --root DIR                  read a consistent snapshot, never writes\n"
+                b"  resume   --root DIR --controller      run a private controller on an inherited IPv4 loopback listener (fd 4)\n"
+                b"  resume   --root DIR --peer ID --allow-native\n"
+                b"                                       run one enrolled native peer in a separate private root\n"
+                b"  classify --root DIR --remote-only ID --isolation native --allow-native\n"
+                b"                                       assign one header to the selected peer under a five-second lease\n"
+                b"  resume   --root DIR --remote-only ID --isolation native --allow-native\n"
+                b"                                       retry stored work after verified stop of the previous attempt\n"
+                b"  cancel   --root DIR --remote-only ID  record a cancellation veto for selected work\n"
+                b"  cancel   --root DIR --stop-peer ID   withdraw the peer and request verified shutdown\n"
+                b"  inspect  --root DIR --peer ID        read the selected peer and lease from the controller store\n"
+                b"  Lease forms take a role-specific bootstrap on fd 3. Inspection uses a read grant.\n"
+                b"  Submission, retry, cancel and shutdown use a separate operate grant.\n"
+                b"  Two enrolled peers on one host and boot, one job per root, up to two attempts.\n")
 snapshot = tree(SCRATCH)
 for alias in ("--help", "-h"):
     proc = run(["worker", alias])  # stdin stays open and unwritten

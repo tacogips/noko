@@ -22,7 +22,7 @@ USAGE :: `Usage: noko worker <command>
   resume   --root DIR --allow-native   recover an interrupted batch and finish it
   cancel   --root DIR                  record a durable cancellation request
   inspect  --root DIR                  read a consistent snapshot, never writes
-`
+` + LEASE_USAGE
 
 @(private)
 Out :: struct {
@@ -278,7 +278,7 @@ run_batch :: proc(op: string, c: ^Ctl, resume: bool) -> int {
 }
 
 @(private)
-classify_command :: proc(tail: []string) -> int {
+local_classify_command :: proc(tail: []string) -> int {
 	args, ok := parse_args(tail, true)
 	if !ok {return reject_line("classify", "usage")}
 	if !args.native {return reject_line("classify", "missing-native-authorization")}
@@ -333,7 +333,7 @@ classify_command :: proc(tail: []string) -> int {
 }
 
 @(private)
-resume_command :: proc(tail: []string) -> int {
+local_resume_command :: proc(tail: []string) -> int {
 	args, ok := parse_args(tail, true)
 	if !ok {return reject_line("resume", "usage")}
 	if !args.native {return reject_line("resume", "missing-native-authorization")}
@@ -359,7 +359,7 @@ resume_command :: proc(tail: []string) -> int {
 }
 
 @(private)
-cancel_command :: proc(tail: []string) -> int {
+local_cancel_command :: proc(tail: []string) -> int {
 	args, ok := parse_args(tail, false)
 	if !ok {return reject_line("cancel", "usage")}
 	private_umask()
@@ -386,7 +386,7 @@ cancel_command :: proc(tail: []string) -> int {
 }
 
 @(private)
-inspect_command :: proc(tail: []string) -> int {
+local_inspect_command :: proc(tail: []string) -> int {
 	args, ok := parse_args(tail, false)
 	if !ok {return reject_line("inspect", "usage")}
 	root := open_root(args.root)

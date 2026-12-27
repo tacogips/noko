@@ -21,8 +21,9 @@ read_one :: proc(r: ^Reader, out: []u8, timeout_ms: int) -> (int, bool) {
 		n, st := reader_take(r, out)
 		if st == .Frame {return n, true}
 		if st == .Bad {return 0, false}
-		elapsed := int(now_ms() - start)
-		if elapsed >= timeout_ms {return 0, false}
+		now := now_ms()
+		if now < start || now - start >= u64(timeout_ms) {return 0, false}
+		elapsed := int(now - start)
 		status := pump(r, min(100, timeout_ms - elapsed))
 		if status == .Eof || status == .Bad {
 			// Bytes that arrived before the close are still a frame.
@@ -107,7 +108,9 @@ child_main :: proc() -> int {
 
 	slot_fd := i32(posix.open(".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 	st: posix.stat_t
-	if slot_fd < 0 || posix.fstat(posix.FD(slot_fd), &st) != .OK || !private_dir(st) {return 2}
+	if slot_fd < 0 {return 2}
+	defer _ = c_close(slot_fd)
+	if posix.fstat(posix.FD(slot_fd), &st) != .OK || !private_dir(st) {return 2}
 
 	accepted: Dispatch
 	accepted_bytes: [MAX_FRAME]u8
@@ -116,7 +119,11 @@ child_main :: proc() -> int {
 	phase := 0 // 0 waiting, 1 ready, 2 result sent
 	result_msg: [256]u8
 	result_len := 0
-	deadline := now_ms() + placement.ATTEMPT_MS + CHILD_GRACE_MS
+	started := now_ms()
+	if started > max(u64) - placement.ATTEMPT_MS - CHILD_GRACE_MS {
+		return 2
+	}
+	deadline := started + placement.ATTEMPT_MS + CHILD_GRACE_MS
 
 	for {
 		if now_ms() > deadline {return 1}
@@ -144,7 +151,8 @@ child_main :: proc() -> int {
 				}
 				return 2
 			}
-			if d.image != self.sha || u64(d.b.slot) != slot || u64(d.b.epoch) != epoch || now_ms() >= d.b.deadline {return 2}
+			if d.image != self.sha || u64(d.b.slot) != slot || u64(d.b.epoch) != epoch ||
+			   d.b.deadline > max(u64) - CHILD_GRACE_MS || now_ms() >= d.b.deadline {return 2}
 			dir_name: [48]u8
 			in_dir := open_private_dir(slot_fd, attempt_dir("in", d.b, dir_name[:]), false)
 			if in_dir < 0 {return 2}
@@ -171,6 +179,8 @@ child_main :: proc() -> int {
 				continue
 			}
 			text_buf: [MAX_RESULT]u8
+			now := now_ms()
+			if now < started || now >= accepted.b.deadline {return 1}
 			text, _ := classify(accepted.name[:accepted.name_len], head[:accepted.length], text_buf[:])
 			out_name: [48]u8
 			out_dir := open_private_dir(slot_fd, attempt_dir("out", accepted.b, out_name[:]), true)
