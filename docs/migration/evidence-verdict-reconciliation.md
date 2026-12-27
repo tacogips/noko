@@ -98,3 +98,13 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/
 ```
 
 Require finished exit 0 and the complete log at the report's results entry, plus independent implementation review of the same commit. This gate checks mode policy only. Only the coordinator runs `--all` at integration. Full integrated acceptance and operation checks remain outside this reconciliation.
+
+## Implementation evidence
+
+The documentation append was prepared on approved design commit `701d2c645b6e62b957280dacea0e2f44dd433831`. No earlier implementation review or checks report was present at the start of this attempt. The complete baseline log is `.raven/completion/implementation-baseline.log`. The inventory probe exited 1 with eleven zeros and confirmed register blob `0181eda195f4db258e792d7eb19546c30ae56f95`, 135315 bytes and 512 lines.
+
+The foreground read-only evidence comparison ran with `mise exec -- python -B` and exited 0. Complete log `.raven/completion/implementation-evidence.log`. It checked the accepted revisions, task exits and complete log files for V, T and S. It recomputed the C and E diff hashes and checked the D/E task input hashes, the case verdicts for all 45 shell targets, and the 21 individual prompt locators. The first comparison attempt exited 1 when resolving A through its original private scratch path. `.raven/completion/implementation-evidence-first.log` retains that output. The retry used the retained A/B logs named by the plan and matched their check-directory and log names to the original finished reports.
+
+The compared V verdict readers and relevant callers match the current tree. The T adapter registrations and test fixture match, and the terminal-control diff is in replay staging. The task-reconciliation process fixture diff is in SQLite setup. All 17 parsed S shell task definitions match the current definitions. The standalone reader, shell harness and mode helpers also match S. The task-replay mode and conversion inventory diffs are recorded separately from the historical S results. The register preserves both historical exit-1 results and keeps current integrated conversion verification open.
+
+The appended register passed the inventory, ordered-row and byte-prefix comparisons plus `git diff --check` with exit 0 in `.raven/completion/implementation-register.log`. These are documentation checks. The current sealed `verify:check-modes` result and independent implementation review remain with the verification workflow.
