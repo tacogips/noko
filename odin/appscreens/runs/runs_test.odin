@@ -41,6 +41,7 @@ Fake :: struct {
 	status_calls: int,
 	cancel_calls: int,
 	cancelled:    u64,
+	cancel_code:  Cancel_Code,
 	numbers_calls: int,
 	stamp_calls:  int,
 	touch:        u64, // the journal of this run changes while it is read
@@ -122,7 +123,7 @@ fake_cancel :: proc(user: rawptr, home: string, n: u64) -> Cancel_Code {
 	f := (^Fake)(user)
 	f.cancel_calls += 1
 	f.cancelled = n
-	return .Requested
+	return f.cancel_code
 }
 
 @(private = "file")
@@ -857,6 +858,212 @@ cancel_flow :: proc(t: ^testing.T) {
 	testing.expect(t, drawn(&r, "Cancel requested. Run 5 stops after its current work."))
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 0)
+
+	orders := [?]bool{true, false}
+	for reply_first in orders {
+		cancel_result(t, .Completed, "Completed", "Run 5: Completed", reply_first)
+		cancel_result(t, .Cancelled, "Cancelled", "Run 5: Cancelled", reply_first)
+		cancel_result(t, .Failed, "Failed", "Run 5: Failed", reply_first)
+	}
+	cancel_selection(t, true)
+	cancel_selection(t, false)
+	cancel_diagnostic(t, .Unavailable, "Run 5 could not be reached. Try again.", "Run 5: Completed. Run 5 could not be reached. Try again.")
+	cancel_diagnostic(t, .Failed, "Run 5 could not be cancelled. See: noko session show 5", "Run 5: Completed. Run 5 could not be cancelled. See: noko session show 5")
+	cancel_queue_refusal(t)
+}
+
+@(private = "file")
+CANCEL_SENT :: "Cancelling run 5…"
+@(private = "file")
+CANCEL_REQUESTED :: "Cancel requested. Run 5 stops after its current work."
+
+@(private = "file")
+select_run_five :: proc(t: ^testing.T, r: ^Rig) {
+	draw(t, r)
+	press(r, 400, 86)
+	draw(t, r)
+	testing.expect_value(t, state_of(r).selected, u64(5))
+}
+
+@(private = "file")
+arm_run_five :: proc(t: ^testing.T, r: ^Rig) {
+	select_run_five(t, r)
+	press(r, RIGHT_X, BAR_Y)
+	draw(t, r)
+	testing.expect_value(t, state_of(r).confirm.phase, decide.Confirm_Phase.Ready)
+}
+
+@(private = "file")
+begin_cancel_five :: proc(t: ^testing.T, r: ^Rig) -> (appmodel.Action, bool) {
+	arm_run_five(t, r)
+	press(r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	action, ok := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, ok && action.verb == VERB_CANCEL && action.key == 5) {return {}, false}
+	testing.expect(t, action.ticket != 0)
+	testing.expect_value(t, state_of(r).confirm, decide.Confirm{.Sent, 5, action.ticket})
+	testing.expect_value(t, r.hub.queued, 0)
+	return action, true
+}
+
+@(private = "file")
+no_cancel_target :: proc(t: ^testing.T, r: ^Rig) {
+	testing.expect(t, !drawn(r, "Cancel run"))
+	kinds: [barcheck.MOST_BAR_TARGETS]u8
+	n, fits := barcheck.bar_targets(r.sh, kinds[:])
+	testing.expect(t, fits)
+	for kind in kinds[:n] {testing.expect(t, kind != KIND_CANCEL)}
+}
+
+@(private = "file")
+terminal_cancel_frame :: proc(t: ^testing.T, r: ^Rig, f: ^Fake, title, bar: string) {
+	draw(t, r)
+	testing.expect(t, drawn(r, title), title)
+	testing.expect(t, drawn(r, bar), bar)
+	testing.expect(t, !drawn(r, CANCEL_SENT), "terminal frame still says cancelling")
+	testing.expect(t, !drawn(r, CANCEL_REQUESTED), "terminal frame still says requested")
+	no_cancel_target(t, r)
+	press(r, RIGHT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, f.cancel_calls, 1)
+	testing.expect_value(t, f.cancelled, u64(5))
+}
+
+@(private = "file")
+cancel_result :: proc(t: ^testing.T, kind: Kind, title, bar: string, reply_first: bool) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, 5, .Running)) {return}
+	{
+		r: Rig
+		if !rig_open(t, &r, &f) {return}
+		defer rig_close(&r)
+		if !fed(t, &r, .Published) {return}
+		action, begun := begin_cancel_five(t, &r)
+		if !begun {return}
+		code := reader_act(r.reader, action)
+		testing.expect_value(t, code, u8(Cancel_Code.Requested))
+		draw(t, &r)
+		testing.expect(t, drawn(&r, CANCEL_SENT))
+		no_cancel_target(t, &r)
+		if reply_first {
+			appmodel.hub_finish_action(r.hub, action, code)
+			turn(&r)
+			draw(t, &r)
+			testing.expect(t, drawn(&r, CANCEL_REQUESTED))
+			if !fed(t, &r, .Unchanged, true) {return}
+			draw(t, &r)
+			testing.expect(t, drawn(&r, CANCEL_REQUESTED))
+		}
+		f.kinds[5] = kind
+		if !fed(t, &r, .Published) {return}
+		terminal_cancel_frame(t, &r, &f, title, bar)
+		if !reply_first {
+			testing.expect_value(t, state_of(&r).confirm, decide.Confirm{.Sent, 5, action.ticket})
+			appmodel.hub_finish_action(r.hub, action, code)
+			turn(&r)
+			terminal_cancel_frame(t, &r, &f, title, bar)
+		}
+		testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+		if !fed(t, &r, .Unchanged, true) {return}
+		terminal_cancel_frame(t, &r, &f, title, bar)
+	}
+	reopened: Rig
+	if !rig_open(t, &reopened, &f) {return}
+	defer rig_close(&reopened)
+	if !fed(t, &reopened, .Published) {return}
+	select_run_five(t, &reopened)
+	terminal_cancel_frame(t, &reopened, &f, title, bar)
+}
+
+@(private = "file")
+other_run_frame :: proc(t: ^testing.T, r: ^Rig) {
+	draw(t, r)
+	testing.expect_value(t, state_of(r).selected, u64(4))
+	testing.expect(t, drawn(r, "Run 4: Running"), "run 4 should show its own status")
+	testing.expect(t, !drawn(r, CANCEL_SENT), "run 4 still says cancelling run 5")
+	testing.expect(t, !drawn(r, CANCEL_REQUESTED), "run 4 still shows the request for run 5")
+}
+
+@(private = "file")
+cancel_selection :: proc(t: ^testing.T, move_while_sent: bool) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, 4, .Running)) || !testing.expect(t, add(&f, 5, .Running)) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !fed(t, &r, .Published) {return}
+	action, begun := begin_cancel_five(t, &r)
+	if !begun {return}
+	code := reader_act(r.reader, action)
+	testing.expect_value(t, code, u8(Cancel_Code.Requested))
+	draw(t, &r)
+	testing.expect(t, drawn(&r, CANCEL_SENT))
+	if move_while_sent {
+		press(&r, 400, 130)
+		other_run_frame(t, &r)
+		no_cancel_target(t, &r)
+		press(&r, RIGHT_X, BAR_Y)
+		testing.expect_value(t, r.hub.queued, 0)
+	}
+	view := appshell.View{shell = r.sh, section = 0}
+	_ = screen_event(state_of(&r), &view, {kind = .Outcome, outcome = {ticket = action.ticket + 1, key = 5, code = code}})
+	testing.expect_value(t, state_of(&r).confirm, decide.Confirm{.Sent, 5, action.ticket})
+	appmodel.hub_finish_action(r.hub, action, code)
+	turn(&r)
+	if !move_while_sent {
+		draw(t, &r)
+		testing.expect(t, drawn(&r, CANCEL_REQUESTED))
+		press(&r, 400, 130)
+	}
+	other_run_frame(t, &r)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, f.cancel_calls, 1)
+	testing.expect_value(t, f.cancelled, u64(5))
+}
+
+@(private = "file")
+cancel_diagnostic :: proc(t: ^testing.T, outcome: Cancel_Code, note, terminal_bar: string) {
+	f := Fake{cancel_code = outcome}
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, 5, .Running)) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !fed(t, &r, .Published) {return}
+	action, begun := begin_cancel_five(t, &r)
+	if !begun {return}
+	code := reader_act(r.reader, action)
+	testing.expect_value(t, code, u8(outcome))
+	appmodel.hub_finish_action(r.hub, action, code)
+	turn(&r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, note), note)
+	testing.expect(t, drawn(&r, "Cancel run"))
+	f.kinds[5] = .Completed
+	if !fed(t, &r, .Published) {return}
+	terminal_cancel_frame(t, &r, &f, "Completed", terminal_bar)
+}
+
+@(private = "file")
+cancel_queue_refusal :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, 5, .Running)) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !fed(t, &r, .Published) {return}
+	arm_run_five(t, &r)
+	r.hub.room = 0
+	press(&r, LEFT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Too many requests are waiting. Try again."))
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, f.cancel_calls, 0)
 }
 
 @(test)

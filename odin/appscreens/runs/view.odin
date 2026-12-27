@@ -40,6 +40,8 @@ Screen_State :: struct {
 	prompt_drawn: u64, // the run whose prompt the last build drew
 	note:         [160]u8,
 	note_n:       int,
+	note_run:     u64,
+	note_status:  bool, // Requested or Settled feedback
 	place:        Place, // of a run number in the rows
 	visits:       int, // rows drawn or compared, counted in tests
 }
@@ -116,6 +118,14 @@ is_live :: proc(s: ^Screen_State, v: ^appshell.View, number: u64) -> bool {
 	if !ok {return false}
 	i, found := row_at(s, v, data, number)
 	return found && live(data.rows[i].state)
+}
+
+@(private)
+is_ended :: proc(s: ^Screen_State, v: ^appshell.View, number: u64) -> bool {
+	data, ok := data_of(v)
+	if !ok {return false}
+	i, found := row_at(s, v, data, number)
+	return found && ended(data.rows[i].state)
 }
 
 @(private)
@@ -206,17 +216,26 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	data, ok := data_of(v)
 	index, found := 0, false
 	if ok {index, found = row_at(s, v, data, s.selected)}
-	line := string(s.note[:s.note_n])
-	if s.note_n == 0 {
-		if s.confirm.phase == .Sent {
-			line = fmt.bprintf(text[:], "Cancelling run %d…", s.confirm.run)
-		} else if found {
-			row := &data.rows[index]
-			if row.question_n > 0 {
-				line = fmt.bprintf(text[:], "Run %d is waiting: %s", row.number, string(row.question[:row.question_n]))
-			} else {
-				line = fmt.bprintf(text[:], "Run %d: %s", row.number, runhome.state_title(row.state))
-			}
+	has_note := s.note_n > 0 && s.note_run == s.selected
+	line := ""
+	if found && ended(data.rows[index].state) {
+		row := &data.rows[index]
+		title := runhome.state_title(row.state)
+		if has_note && !s.note_status {
+			line = fmt.bprintf(text[:], "Run %d: %s. %s", row.number, title, string(s.note[:s.note_n]))
+		} else {
+			line = fmt.bprintf(text[:], "Run %d: %s", row.number, title)
+		}
+	} else if has_note {
+		line = string(s.note[:s.note_n])
+	} else if s.confirm.phase == .Sent && s.confirm.run == s.selected {
+		line = fmt.bprintf(text[:], "Cancelling run %d…", s.confirm.run)
+	} else if found {
+		row := &data.rows[index]
+		if row.question_n > 0 {
+			line = fmt.bprintf(text[:], "Run %d is waiting: %s", row.number, string(row.question[:row.question_n]))
+		} else {
+			line = fmt.bprintf(text[:], "Run %d: %s", row.number, runhome.state_title(row.state))
 		}
 	}
 	appshell.frame_label(f, line, .Body, x, baseline, right.left - x - 16, theme.ink)
@@ -278,7 +297,18 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 }
 
 @(private)
+cancel_status :: proc(code: u8) -> bool {
+	return code == u8(Cancel_Code.Requested) || code == u8(Cancel_Code.Settled)
+}
+
+@(private)
+clear_note :: proc(s: ^Screen_State) {
+	s.note_n, s.note_run, s.note_status = 0, 0, false
+}
+
+@(private)
 set_note :: proc(s: ^Screen_State, code: u8, run: u64) {
+	s.note_run, s.note_status = run, cancel_status(code)
 	switch code {
 	case u8(Cancel_Code.Requested):
 		s.note_n = len(fmt.bprintf(s.note[:], "Cancel requested. Run %d stops after its current work.", run))
@@ -296,7 +326,7 @@ set_note :: proc(s: ^Screen_State, code: u8, run: u64) {
 select :: proc(s: ^Screen_State, number: u64) -> bool {
 	if number == s.selected {return false}
 	s.selected = number
-	s.note_n = 0
+	clear_note(s)
 	if armed(s) && s.confirm.run != number {step(s, {kind = .Back})}
 	return true
 }
@@ -313,6 +343,7 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 			step(s, {kind = .Posted, ticket = ticket})
 		} else {
 			step(s, {kind = .Refused})
+			s.note_run, s.note_status = run, false
 			s.note_n = len(fmt.bprint(s.note[:], "Too many requests are waiting. Try again."))
 		}
 	}
@@ -336,7 +367,7 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	case KIND_CANCEL:
 		if t.key != s.selected || !is_live(s, v, t.key) {return false}
 		changed, _ := step(s, {kind = .Arm, run = t.key, live = true})
-		if changed {s.note_n = 0}
+		if changed {clear_note(s)}
 		return changed
 	case KIND_KEEP:
 		changed, _ := step(s, {kind = .Back})
@@ -389,11 +420,16 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		return key_down(s, v, e)
 	case .Data:
 		if armed(s) && !is_live(s, v, s.confirm.run) {step(s, {kind = .Data})}
+		if s.note_status && s.note_run == s.selected && is_ended(s, v, s.selected) {
+			clear_note(s)
+		}
 		return true
 	case .Outcome:
 		run := s.confirm.run
 		changed, _ := step(s, {kind = .Outcome, ticket = e.outcome.ticket})
-		if changed {set_note(s, e.outcome.code, run)}
+		if changed && run == s.selected && !(cancel_status(e.outcome.code) && is_ended(s, v, run)) {
+			set_note(s, e.outcome.code, run)
+		}
 		return true
 	case .Shown:
 		// Changes nothing that is drawn, so it asks for no rebuild.
