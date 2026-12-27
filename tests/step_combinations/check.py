@@ -12,18 +12,23 @@
 The seals are computed by vectors.py. Every HOME, store, repository and state
 directory is private, the engine and the agent are fakes and the only git remote
 is a local directory."""
+import errno
 import hashlib
 import importlib.util
 import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -274,6 +279,138 @@ def bindings(env):
             if len(data) == 232 and data[:4] == b"NOKO"}
 
 
+HOST_NAME = re.compile(r"h-[0-9a-f]{16}")
+CALL_NAME = re.compile(r"c-[0-9a-f]{32}")
+
+
+def binding_record(data, host):
+    return (len(data) == 232 and data[:4] == b"NOKO"
+            and int.from_bytes(data[20:28], "little") == int(host[2:], 16)
+            and hashlib.sha256(data[:200]).digest() == data[200:])
+
+
+def binding_entries(path, initially_absent=False):
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if initially_absent:
+            return []
+        raise
+    if not stat.S_ISDIR(mode):
+        raise ValueError(f"expected a real directory at {path}")
+    return list(path.iterdir())
+
+
+def live_bindings(store, previous):
+    """Read only final binding names. A first short read may still be in flight."""
+    current = {}
+
+    def read_host(host, names):
+        for path in names:
+            if path.name != "binding":
+                continue
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError(f"expected a regular binding at {path}")
+                data = stream.read(233)
+            if len(data) < 232:
+                continue
+            if not binding_record(data, host.name):
+                raise ValueError(f"invalid binding at {path}")
+            current[path.relative_to(store).as_posix()] = data
+
+    for root in binding_entries(store, initially_absent=not previous):
+        if root.name != RUN_DIR:
+            continue
+        names = binding_entries(root)
+        read_host(root, names)
+        for calls in names:
+            if calls.name != "calls":
+                continue
+            stores = [path for path in binding_entries(calls) if CALL_NAME.fullmatch(path.name)]
+            if len(stores) > 2:
+                raise ValueError(f"extra child stores at {calls}")
+            for child_store in stores:
+                hosts = [path for path in binding_entries(child_store) if HOST_NAME.fullmatch(path.name)]
+                if len(hosts) > 1:
+                    raise ValueError(f"extra hosts at {child_store}")
+                for host in hosts:
+                    read_host(host, binding_entries(host))
+    for key, data in previous.items():
+        if current.get(key) != data:
+            raise ValueError(f"completed binding disappeared or changed at {key}")
+    return current
+
+
+def wait_for_deep_bindings(store, child, end):
+    previous = {}
+    while time.monotonic() < end and child.poll() is None:
+        current = live_bindings(store, previous)
+        if len(current) == 3:
+            if child.poll() is None and time.monotonic() < end:
+                return current
+            break
+        previous = current
+        time.sleep(0.05)
+    return None
+
+
+def stopped_deep_problems(stored, ready, seal):
+    """Check the full snapshot against the live sample and independent grant."""
+    literal = {key: data for key, data in stored.items() if key.rsplit("/", 1)[-1] == "binding"}
+    original = {key for key, data in stored.items() if len(data) == 232 and data[:4] == b"NOKO"}
+    if len(literal) != 3 or literal.keys() != original:
+        yield "the stopped store has exactly three literal bindings and three binding records at the same keys"
+    if ready is None or literal != ready:
+        yield "the stopped bindings equal the ready sample byte for byte"
+
+    callees = stored.get(RUN_DIR + "/callees", b"")
+    if callees[8:40] != seal:
+        yield "the root callees file holds the independent grant seal"
+    digest = hashlib.sha256(callees).digest()
+    root = literal.get(RUN_DIR + "/binding", b"")
+    if not binding_record(root, RUN_DIR) or root[168:200] != digest:
+        yield "the root has a valid binding with the callees digest"
+
+    children = {}
+    for key, data in literal.items():
+        parts = key.split("/")
+        if key == RUN_DIR + "/binding":
+            continue
+        if (len(parts) != 5 or parts[:2] != [RUN_DIR, "calls"]
+                or not CALL_NAME.fullmatch(parts[2]) or not HOST_NAME.fullmatch(parts[3])):
+            yield f"unexpected stopped binding path {key}"
+            continue
+        _, _, child_store, host, _ = parts
+        name = bytes.fromhex(child_store[2:])
+        if name in children or not binding_record(data, host):
+            yield f"duplicate child store or invalid binding at {key}"
+            continue
+        reservation = stored.get(f"{RUN_DIR}/calls/r-{child_store[2:]}", b"")
+        if (len(reservation) != 212 or reservation[:8] != b"NOKOCAL1"
+                or int.from_bytes(reservation[24:32], "little") != int(host[2:], 16)
+                or hashlib.sha256(name + reservation[:180]).digest() != reservation[180:]):
+            yield f"invalid reservation for {key}"
+            continue
+        children[name] = (reservation[8:24], data[168:200])
+
+    middle = [name for name, (parent, _) in children.items() if parent == bytes(16)]
+    if len(children) != 2 or len(middle) != 1:
+        yield "two child reservations identify one middle run with the root as parent"
+        return
+    mid = middle[0]
+    leaf = next(name for name in children if name != mid)
+    if children[mid][1] != digest:
+        yield "the middle binding holds the callees digest"
+    if children[leaf] != (mid, seal):
+        yield "the leaf reservation names the middle run and its binding holds the independent grant seal"
+
+
+def check_stopped_deep(env, need, stored, ready, name):
+    problems = list(stopped_deep_problems(stored, ready, V.seal(need, env.values())))
+    expect(not problems, f"{name}: " + "; ".join(problems))
+
+
 def check_seal(env, need, calls, what):
     want = V.seal(need, env.values())
     found = bindings(env)
@@ -453,8 +590,7 @@ def case_nested(binary, scratch):
 
 def deep_tree(binary, scratch, name):
     """A root with no permission of its own and a grandchild that needs two.
-    Returns the environment and the permissions, killed inside the sleep of the
-    grandchild."""
+    Returns the environment, permissions and live binding sample after the cut."""
     env = Env(binary, scratch, name)
     env.define(chain("mid", [literal("v", "x"), call("w", "deep")]),
                chain("deep", [literal("v", "{}"), sleep_node(ms=8000), data_node(), plugin_node(), container_node()]))
@@ -463,20 +599,21 @@ def deep_tree(binary, scratch, name):
     child = subprocess.Popen(env.argv("run", [*env.options(need, calls=True), plan]), env=env.env(None), cwd=env.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
-        end = time.monotonic() + 600
-        while len(bindings(env) if env.store.exists() else {}) < 3 and child.poll() is None and time.monotonic() < end:
-            time.sleep(0.05)
-        time.sleep(1)
-        expect(child.poll() is None, name + ": the grandchild is sleeping")
+        ready = wait_for_deep_bindings(env.store, child, time.monotonic() + 600)
+        expect(ready is not None, name + ": all three bindings appeared before child exit and deadline")
+        if ready is not None:
+            time.sleep(1)
+            expect(child.poll() is None, name + ": the grandchild is sleeping")
     finally:
         child.kill()
         child.communicate(timeout=TIMEOUT)
-    return env, need
+    return env, need, ready
 
 
 def case_deep(binary, scratch):
-    env, need = deep_tree(binary, scratch, "deep")
+    env, need, ready = deep_tree(binary, scratch, "deep")
     stored = env.snapshot()
+    check_stopped_deep(env, need, stored, ready, "deep")
     refused(env, env.call("resume", *env.options(need), env=OTHER_ENDPOINT), "denied", "deep: another endpoint")
     expect(env.snapshot() == stored, "deep: the refusal at the root writes nothing")
     succeeded(env.call("resume", *env.options(need)), "deep resume")
@@ -486,8 +623,9 @@ def case_deep(binary, scratch):
 
 
 def case_changed(binary, scratch):
-    env, need = deep_tree(binary, scratch, "changed")
+    env, need, ready = deep_tree(binary, scratch, "changed")
     stored = env.snapshot()
+    check_stopped_deep(env, need, stored, ready, "changed")
     plug.install(env.user, "demo", PLUGIN_SCRIPT + " # changed")
     refused(env, env.call("resume", *env.options(need)), "denied", "a plugin changed in a grandchild")
     expect(env.snapshot() == stored, "changed: nothing is written")
@@ -659,7 +797,179 @@ def records(driver, scratch):
         env.close(name)
 
 
+def pure_deep_poll(scratch):
+    with tempfile.TemporaryDirectory(prefix="binding-poll.", dir=scratch) as fixture:
+        store = Path(fixture) / "store"
+        env = SimpleNamespace(store=store)
+        env.snapshot = lambda: cs.Home.snapshot(env)
+        root = store / RUN_DIR
+        calls = root / "calls"
+        middle_name, leaf_name = "11" * 16, "22" * 16
+        middle = calls / f"c-{middle_name}" / "h-0000000000000008"
+        leaf = calls / f"c-{leaf_name}" / "h-0000000000000009"
+        staged, receipt = (root / name for name in ("t-0000f10100000000", "receipt"))
+        seal = b"s" * 32
+        callees = b"NOKOCLS1" + seal
+        digest = hashlib.sha256(callees).digest()
+
+        def binding(host, value):
+            body = b"NOKO" + bytes(16) + int(host.name[2:], 16).to_bytes(8, "little") + bytes(140) + value
+            return body + hashlib.sha256(body).digest()
+
+        def key(path):
+            return path.relative_to(store).as_posix()
+
+        expect(live_bindings(store, {}) == {}, "deep poll: the store may start absent")
+        full = {}
+        for host, value in ((root, digest), (middle, digest), (leaf, seal)):
+            host.mkdir(parents=True, exist_ok=True)
+            path = host / "binding"
+            full[key(path)] = binding(host, value)
+            path.write_bytes(full[key(path)] if host != leaf else b"NOKO")
+
+        staged.write_bytes(b"NKORCP01")
+        is_file = Path.is_file
+
+        def publish_after_file_test(path):
+            found = is_file(path)
+            if path == staged and found:
+                path.rename(receipt)
+            return found
+
+        missing = None
+        with patch.object(Path, "is_file", publish_after_file_test):
+            try:
+                env.snapshot()
+            except FileNotFoundError as error:
+                missing = error.filename
+        expect(missing == str(staged), "deep poll: the old snapshot opens the vanished temporary receipt")
+
+        staged.write_bytes(b"NKORCP01 replacement")
+        iterdir, open_file = Path.iterdir, os.open
+        opened = []
+
+        def publish_after_listing(path):
+            names = list(iterdir(path))
+            if path == root and staged in names:
+                staged.replace(receipt)
+            return iter(names)
+
+        def track_open(path, *args):
+            opened.append(path)
+            return open_file(path, *args)
+
+        partial = {name: data for name, data in full.items() if name != key(leaf / "binding")}
+        with patch.object(Path, "iterdir", publish_after_listing), patch.object(os, "open", track_open):
+            current = live_bindings(store, {})
+        expect(not staged.exists() and receipt.read_bytes() == b"NKORCP01 replacement",
+               "deep poll: the receipt was atomically replaced after listing")
+        expect(current == partial and set(opened) == {host / "binding" for host in (root, middle, leaf)},
+               "deep poll: only bindings are opened and only complete bindings are counted")
+
+        staged.write_bytes(full[key(leaf / "binding")])
+        expect(len(bindings(env)) == 3,
+               "deep poll: the old content filter counts a staged decoy as the third binding")
+        expect(live_bindings(store, partial) == partial, "deep poll: the decoy and short binding leave readiness pending")
+
+        for clocks, exits, why in (
+                ([0, 2], [None], "deadline"),
+                ([0, 0], [None, 0], "child exit")):
+            child = SimpleNamespace(poll=iter(exits).__next__)
+            with patch.object(time, "monotonic", side_effect=clocks), patch.object(time, "sleep") as sleep:
+                ready = wait_for_deep_bindings(store, child, 1)
+            expect(ready is None and sleep.call_count == 1, f"deep poll: {why} with incomplete evidence cannot be ready")
+
+        leaf_binding = leaf / "binding"
+        leaf_binding.write_bytes(full[key(leaf_binding)])
+        expect(live_bindings(store, partial) == full, "deep poll: the third real binding completes the sample")
+        for clocks, exits, want, why in (
+                ([0, 0], [None, None], full, "complete evidence within deadline"),
+                ([0, 2], [None, None], None, "deadline during the complete sample"),
+                ([0], [None, 0], None, "child exit during the complete sample")):
+            child = SimpleNamespace(poll=iter(exits).__next__)
+            with patch.object(time, "monotonic", side_effect=clocks):
+                ready = wait_for_deep_bindings(store, child, 1)
+            expect(ready == want, f"deep poll: {why}")
+        staged.unlink()
+
+        def remove_after_listing(path):
+            names = list(iterdir(path))
+            if path == leaf:
+                leaf_binding.unlink()
+            return iter(names)
+
+        with patch.object(Path, "iterdir", remove_after_listing):
+            try:
+                live_bindings(store, full)
+            except FileNotFoundError as error:
+                expect(error.filename == str(leaf_binding), "deep poll: the missing listed binding propagates")
+            else:
+                expect(False, "deep poll: a listed binding vanished without an error")
+
+        def rejects_live(previous, message):
+            try:
+                live_bindings(store, previous)
+            except ValueError as error:
+                return message in str(error)
+            return False
+
+        expect(rejects_live(full, "completed binding disappeared or changed"), "deep poll: a completed binding is lost")
+        leaf_binding.write_bytes(b"NOKO")
+        expect(rejects_live(full, "completed binding disappeared or changed"), "deep poll: a completed binding is truncated")
+        good = full[key(leaf_binding)]
+        for wrong in (good + b"x", b"FAIL" + good[4:], binding(middle, seal), good[:-1] + bytes([good[-1] ^ 1])):
+            leaf_binding.write_bytes(wrong)
+            expect(rejects_live({}, "invalid binding"), "deep poll: malformed binding is refused on its first sample")
+        changed = binding(leaf, b"x" * 32)
+        leaf_binding.write_bytes(changed)
+        expect(rejects_live(full, "completed binding disappeared or changed"), "deep poll: a resealed binding is replaced")
+        leaf_binding.write_bytes(good)
+        extra = calls / ("c-" + "33" * 16)
+        extra.mkdir()
+        expect(rejects_live(full, "extra child stores"), "deep poll: a third child store is refused")
+        extra.rmdir()
+        extra_host = middle.with_name("h-000000000000000a")
+        extra_host.mkdir()
+        expect(rejects_live(full, "extra hosts"), "deep poll: a second host in one child store is refused")
+        extra_host.rmdir()
+        leaf_binding.unlink()
+        leaf_binding.symlink_to(middle / "binding")
+        try:
+            live_bindings(store, full)
+        except OSError as error:
+            expect(error.errno == errno.ELOOP and error.filename == str(leaf_binding),
+                   "deep poll: a binding symlink is refused")
+        else:
+            expect(False, "deep poll: the binding symlink was followed")
+        leaf_binding.unlink()
+        leaf_binding.write_bytes(good)
+
+        (root / "callees").write_bytes(callees)
+        for name, parent, run_id in ((middle_name, bytes(16), 8), (leaf_name, bytes.fromhex(middle_name), 9)):
+            body = b"NOKOCAL1" + parent + run_id.to_bytes(8, "little") + bytes(148)
+            (calls / f"r-{name}").write_bytes(body + hashlib.sha256(bytes.fromhex(name) + body).digest())
+        stored = env.snapshot()
+        expect(list(stopped_deep_problems(stored, full, seal)) == [], "deep poll: the stopped tree matches")
+        expect(list(stopped_deep_problems(stored, None, seal)),
+               "deep poll: complete stopped evidence cannot backfill a failed poll")
+        decoy = stored.copy()
+        decoy[key(staged)] = decoy.pop(key(leaf_binding))
+        expect(list(stopped_deep_problems(decoy, full, seal)),
+               "deep poll: a stopped decoy cannot replace a binding at the same count")
+        expect(list(stopped_deep_problems(stored | {key(staged): good}, full, seal)),
+               "deep poll: an extra stopped binding-shaped file is refused")
+        resealed = full | {key(leaf_binding): changed}
+        problems = list(stopped_deep_problems(stored | resealed, resealed, seal))
+        expect(len(problems) == 1 and "independent grant seal" in problems[0],
+               "deep poll: the wrong leaf seal fails even when the sample and checksum agree")
+        foreign = stored.copy()
+        foreign[key(calls / f"r-{leaf_name}")] = stored[key(calls / f"r-{middle_name}")]
+        expect(list(stopped_deep_problems(foreign, full, seal)),
+               "deep poll: a reservation copied from a different run is refused")
+
+
 def pure(scratch):
+    pure_deep_poll(scratch)
     expect(V.samples() == [], "the encoder gives the literal values %r" % V.samples())
     expect(len(V.TABLE) == 29, "every row of the table")
     expect(MODEL != OTHER_MODEL and MODEL.startswith("fixture-") and OTHER_MODEL.startswith("fixture-"),
