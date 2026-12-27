@@ -14,7 +14,9 @@ ESCAPED_ROOM  :: 3936
 
 Env_Entry :: struct {name, value: string}
 // cwd is absolute. stdin is written whole and then closed.
-Request   :: struct {argv: []string, cwd: string, env: []Env_Entry, stdin: []u8}
+Directory_Identity :: struct {device, inode: u64}
+Directory_Pin :: struct {root: string, root_identity, cwd_identity: Directory_Identity}
+Request   :: struct {argv: []string, cwd: string, env: []Env_Entry, stdin: []u8, pin: Directory_Pin}
 End_Kind    :: enum u8 {Exited, Signalled, Spawn_Failed, Timed_Out}
 Spawn_Stage :: enum u8 {None, Pipe, Fork, Chdir, Exec}
 // code: exit status, signal number or errno.

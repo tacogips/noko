@@ -2,6 +2,7 @@
 package flowplan
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "../agentaccess"
@@ -139,4 +140,146 @@ command_access_inherits_like_an_agent_level :: proc(t: ^testing.T) {
 	got, code := derived_command(`,"agentSandbox":"read-only"`, "", "agent")
 	testing.expect_value(t, code, Code.None)
 	testing.expect_value(t, got, agentaccess.Access{.Danger_Full_Access, .Default})
+}
+
+@(private = "file")
+tracking_source :: proc(command: string, ownership := `,"writeOwnership":{"mode":"shared-workspace"}`) -> string {
+	return strings.concatenate({
+		`{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"[{\"paths\":[\"x\"]}]"},{"id":"w","kind":"command","command":`,
+		command, `},{"id":"j","kind":"pass"}],"steps":[{"id":"s","nodeId":"s"},{"id":"w","nodeId":"w"},{"id":"j","nodeId":"j"}],"transitions":[{"fromStepId":"s","target":{"kind":"fanout","targetStepId":"w","joinStepId":"j","fanoutDecl":{"itemsFrom":""`,
+		ownership, `}}}]}`,
+	}, context.temp_allocator)
+}
+
+@(test)
+change_observation_bounds :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for limit in ([?]string{"","0","1","10000","10001","-1","1.0","1e0","18446744073709551616"}) {
+		opt := "" if limit == "" else strings.concatenate({
+			`,"changeTracking":{"rootIdentity":"1:2","pathsFrom":"/paths","observationInlineLimit":`, limit, "}",
+		}, context.temp_allocator)
+		cmd := strings.concatenate({`{"argv":["/usr/bin/true"],"output":"report"`, opt, "}"}, context.temp_allocator)
+		src := tracking_source(cmd)
+		plan, d := compile(transmute([]u8)src, nil, context.allocator)
+		wanted := limit == "" || limit == "0" || limit == "1" || limit == "10000"
+		testing.expectf(t, (d.code == .None) == wanted, "change_observation_bounds: limit=%s got %v", limit, d.code)
+		if d.code != .None {continue}
+		tracking, present := command_change_tracking(&plan, 1)
+		binding, bound := command_change_binding(&plan, 1)
+		testing.expect(t, present == (limit != "") && bound == present)
+		if present {
+			want: u32 = 1
+			if limit == "0" {want = 0}
+			if limit == "10000" {want = 10000}
+			testing.expect_value(t, tracking.observation_inline_limit, want)
+			testing.expect(t, tracking.paths_from == "/paths" && tracking.root_identity == {1,2})
+			testing.expect(t, binding == {0,1,0})
+		}
+		release(&plan)
+	}
+}
+
+@(test)
+change_observation_requires_explicit_shared_worker :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	cmd :: `{"argv":["/usr/bin/true"],"output":"status","changeTracking":{"rootIdentity":"18446744073709551615:2","pathsFrom":""}}`
+	for src in ([?]string{source_of(cmd), tracking_source(cmd, "")}) {
+		plan, d := compile(transmute([]u8)src, nil, context.allocator)
+		if !testing.expect_value(t, d.code, Code.None) {continue}
+		tracking, present := command_change_tracking(&plan, 1)
+		testing.expect(t, present && tracking.observation_inline_limit == 1)
+		_, bound := command_change_binding(&plan, 1)
+		testing.expect(t, !bound)
+		release(&plan)
+	}
+	for tracking in ([?]string{
+		`{"rootIdentity":"01:2","pathsFrom":""}`,
+		`{"rootIdentity":"1:0","pathsFrom":""}`,
+		`{"rootIdentity":"18446744073709551616:2","pathsFrom":""}`,
+		`{"rootIdentity":"1:2","pathsFrom":"a"}`,
+		`{"rootIdentity":"1:2","pathsFrom":"/~2"}`,
+		`{"rootIdentity":"1:2","pathsFrom":[]}`,
+		`{"rootIdentity":"1:2","pathsFrom":"","pathsFrom":"/x"}`,
+		`{"rootIdentity":"1:2","pathsFrom":"","extra":0}`,
+	}) {
+		declaration := strings.concatenate({`{"argv":["/usr/bin/true"],"output":"status","changeTracking":`, tracking, "}"}, context.temp_allocator)
+		testing.expectf(t, !accepted(declaration), "accepted changeTracking %s", tracking)
+	}
+}
+
+@(test)
+change_observation_pointer_uses_raw_items :: proc(t: ^testing.T) {
+	Row :: struct {raw, pointer: string, accepts: bool}
+	for entry in ([?]Row{
+		{`{"a/b":{"~key":[["z","a"]]}}`, "/a~1b/~0key/0", true},
+		{`["z","a"]`, "", true},
+		{`{"a":[["z","a"]]}`, "/a/00", false},
+		{`{"a":[["z","a"]]}`, "/a/-", false},
+		{`{"a":["x"],"\u0061":["y"]}`, "/a", false},
+		{`"{\"a\":[\"x\"]}"`, "/a", false},
+		{`["a","a-b","a/b"]`, "", false},
+		{`["a","\u0061"]`, "", false},
+		{`["a",null]`, "", false},
+		{`["a\\b"]`, "", false},
+	}) {
+		buf: [1024]u8
+		paths: [MAX_CHANGE_PATHS_PER_ITEM]string
+		n, _, accepted := change_item_paths(transmute([]u8)entry.raw,entry.pointer,buf[:],&paths)
+		testing.expectf(t, accepted == entry.accepts, "raw=%s path=%s", entry.raw,entry.pointer)
+		if accepted {testing.expect(t, n == 2 && paths[0] == "a" && paths[1] == "z")}
+	}
+	bad :: `{"a":["x"],"\u0061":["y"]}`
+	testing.expect(t,!change_source_pointer(transmute([]u8)string(bad),"/a",context.allocator))
+}
+
+@(test)
+change_observation_fields_are_pinned :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	Row :: struct {root, pointer, limit: string}
+	rows := [?]Row{{"1:2","/paths","1"},{"1:3","/paths","1"},{"1:2","/other","1"},{"1:2","/paths","0"}}
+	original: Summary
+	for row,i in rows {
+		cmd := strings.concatenate({`{"argv":["/usr/bin/true"],"output":"status","changeTracking":{"rootIdentity":"`,
+			row.root,`","pathsFrom":"`,row.pointer,`","observationInlineLimit":`,row.limit,"}}"},context.temp_allocator)
+		source := tracking_source(cmd)
+		p,d := compile(transmute([]u8)source,nil,context.allocator)
+		if !testing.expect_value(t,d.code,Code.None) {continue}
+		identity,_ := summary(&p)
+		if i == 0 {original = identity}
+		else {testing.expect(t,identity.revision != original.revision && identity.instance != original.instance)}
+		release(&p)
+	}
+}
+
+@(test)
+change_selection_releases_each_failed_allocation :: proc(t: ^testing.T) {
+	Failure :: struct {base: mem.Allocator, count, at: int}
+	allocate :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+		old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		f := (^Failure)(data)
+		if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+			f.count += 1
+			if f.count == f.at {return nil,.Out_Of_Memory}
+		}
+		return f.base.procedure(f.base.data,mode,size,alignment,old,old_size,loc)
+	}
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker,context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	text :: `{"items":[{"paths":["x"]}]}`
+	for fail_at in 1 ..= 3 {
+		f := Failure{base = mem.tracking_allocator(&tracker),at = fail_at}
+		valid := change_source_pointer(transmute([]u8)string(text),"/items",{allocate,&f})
+		testing.expect_value(t,valid,fail_at == 3)
+		testing.expect_value(t,len(tracker.allocation_map),0)
+	}
+}
+
+@(test)
+change_relative_path_uses_inclusive_ceiling :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	first := strings.repeat("x/",15,context.temp_allocator)
+	path := strings.concatenate({first,strings.repeat("x",MAX_COMMAND_PATH-len(first),context.temp_allocator)},context.temp_allocator)
+	testing.expect(t,change_relative_path(path) && !change_relative_path(strings.concatenate({path,"x"},context.temp_allocator)))
+	testing.expect(t,!change_relative_path(strings.concatenate({strings.repeat("x/",16,context.temp_allocator),"x"},context.temp_allocator)))
 }

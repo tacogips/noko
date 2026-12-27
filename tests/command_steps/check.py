@@ -191,6 +191,8 @@ def reference(data, form, accept_any, end, secrets):
 
 
 def pure(consumer, scratch):
+    subprocess.run(["lean", str(ROOT / "odin/commandrun/proofs/ChangeEvidence.lean")],
+                   cwd=ROOT, check=True)
     work = Path(tempfile.mkdtemp(prefix="pure.", dir=scratch))
     ends = [("exited", "none", 0, 0), ("exited", "none", 3, 0), ("signalled", "none", 9, 0),
             ("spawn_failed", "exec", 2, 0), ("spawn_failed", "chdir", 13, 0), ("timed_out", "none", 0, 7200000)]
@@ -888,16 +890,480 @@ def case_secret(binary, scratch, killed):
     expect(SECRET.encode() not in blobs(h), "no stored file holds the secret")
 
 
+def change_plan(h, items, limit, *, action="changes", ownership="shared-workspace",
+                paths_from="/paths", pin=None, cwd=None, dependency=False):
+    layer = {"itemsFrom": "", "concurrency": 2 if ownership else 1}
+    if ownership:
+        layer["writeOwnership"] = {"mode": ownership}
+    if dependency:
+        layer.update(dependencies={"branchIdFrom": "/id", "dependsOnFrom": "/deps"},
+                     retryFailed=True, failurePolicy="collect-all")
+    stat = h.work.stat()
+    tracking = {"rootIdentity": pin or f"{stat.st_dev}:{stat.st_ino}", "pathsFrom": paths_from}
+    if limit is not None:
+        tracking["observationInlineLimit"] = limit
+    command = {"argv": [PYTHON, "-B", str(HERE / "change_fixture.py"), str(h.log), action],
+               "output": "status", "changeTracking": tracking}
+    if action == "accepted":
+        command["accept"] = "any"
+    if action == "timeout":
+        command["timeoutMs"] = 4000
+    if dependency:
+        command["repeatable"] = True
+    if cwd:
+        command["cwd"] = cwd
+    source = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    nodes = [{"id": "s", "kind": "literal", "text": source},
+             {"id": "w", "kind": "command", "command": command}, {"id": "j", "kind": "pass"}]
+    target = {"kind": "fanout", "targetStepId": "w", "joinStepId": "j", "fanoutDecl": layer}
+    path = h.root / "plan.json"
+    path.write_text(json.dumps({"format": "noko-plan-2", "id": "t", "entryStepId": "s", "nodes": nodes,
+                                "steps": [{"id": node["id"], "nodeId": node["id"]} for node in nodes],
+                                "transitions": [{"fromStepId": "s", "target": target}]}))
+    return str(path), source.encode()
+
+
+def change_walk(root):
+    return {str(path.relative_to(root)): path.read_bytes()
+            for path in root.rglob("*") if path.is_file()}
+
+
+def change_commitment(before, after):
+    def u32(n):
+        return n.to_bytes(4, "little")
+
+    def field(data):
+        return u32(len(data)) + data
+
+    def present(data):
+        if data is None:
+            return b"\x00", None
+        digest = hashlib.sha256(data)
+        return b"\x01" + len(data).to_bytes(8, "little") + digest.digest(), {
+            "size": len(data), "sha256": digest.hexdigest()}
+
+    records, frames = [], []
+    counts = dict.fromkeys(("added", "modified", "removed"), 0)
+    for path in sorted(before.keys() | after.keys(), key=str.encode):
+        old, new = before.get(path), after.get(path)
+        if old == new:
+            continue
+        kind = 1 if old is None else 3 if new is None else 2
+        name = ("added", "modified", "removed")[kind - 1]
+        counts[name] += 1
+        b, b_val = present(old)
+        a, a_val = present(new)
+        frames.append(field(path.encode()) + bytes([kind]) + b + a)
+        records.append({"path": path, "kind": name, "before": b_val, "after": a_val})
+    digest = hashlib.sha256(b"noko-change-1" + u32(len(frames)) + b"".join(frames)).hexdigest()
+    return counts, digest, records
+
+
+def observation_reports(h):
+    reports = []
+    for blob in results(h):
+        try:
+            outer = json.loads(blob)
+            envelope = json.loads(outer["stdout"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if envelope.get("version") == "noko-change-1":
+            reports.append((blob, outer, envelope))
+    return sorted(reports, key=lambda row: row[2]["item"])
+
+
+def case_change_observation_bounds(binary, scratch):
+    for limit in (0, 1, 10000, 10001, -1):
+        h = Home(binary, scratch, "change-bound")
+        plan, _ = change_plan(h, [{"paths": ["absent"]}], limit, action="none")
+        done = h.run(plan)
+        allowed = 0 <= limit <= 10000
+        expect((cause(done) == "succeeded" and done.returncode == 0) == allowed and
+               len(h.starts()) == int(allowed), f"change_observation_bounds limit={limit} " + describe(done))
+        if allowed:
+            reports = observation_reports(h)
+            expect(len(reports) == 1 and reports[0][2]["capture"] == "complete" and
+                   reports[0][2]["total"] == 0, f"change_observation_bounds zero records limit={limit}")
+
+
+def case_change_observation_files(binary, scratch):
+    for limit in (0, 1, 10000):
+        h = Home(binary, scratch, "change-files")
+        items = [{"paths": ["b"]}, {"paths": ["a"]}]
+        for item in items:
+            folder = h.work / item["paths"][0]
+            folder.mkdir()
+            (folder / "edit").write_bytes(b"old")
+            (folder / "remove").write_bytes(b"delete")
+        before = change_walk(h.work)
+        plan, source = change_plan(h, items, limit)
+        done = h.run(plan)
+        after = change_walk(h.work)
+        reports = observation_reports(h)
+        expect(cause(done) == "succeeded" and len(h.starts()) == 2 and len(reports) == 2,
+               "change observation writes confirmed both attempts " + describe(done))
+        if len(reports) != 2:
+            continue
+        for index, (_, outer, result) in enumerate(reports):
+            selected = items[index]["paths"][0]
+            take = lambda values: {k: v for k, v in values.items() if k.startswith(selected + "/")}
+            counts, digest, records = change_commitment(take(before), take(after))
+            selection = hashlib.sha256(b"noko-change-selection-1\x01\x00\x00\x00" +
+                                       len(selected).to_bytes(4, "little") + selected.encode()).hexdigest()
+            expect(len(records) == 3 and result.get("total") == 3 and result.get("digest") == digest and
+                   result.get("counts") == counts and result.get("capture") == "complete",
+                   "change observation filesystem witness differs")
+            expect(result.get("records") == records[:limit] and result.get("inline") == min(3,limit) and
+                   result.get("omitted") == 3-min(3,limit), f"whole inline prefix at {limit}")
+            expect(result.get("selection") == selection and result.get("item") == index and
+                   result.get("source") == {"size": len(source), "sha256": hashlib.sha256(source).hexdigest()} and
+                   result.get("wave") == 1, "evidence binds source receipt and item index")
+            expect(outer.get("stdoutBytes") == len(b"legacy text\n") and result.get("legacy") == "exited:0",
+                   "the outer metadata and legacy status retain their values")
+        joined = json.dumps([blob.decode() for blob, _, _ in reports], separators=(",", ":")).encode()
+        expect((view(done).get("terminal") or {}).get("sink") == {
+            "size": str(len(joined)), "hash": hashlib.sha256(joined).hexdigest()}, "join follows source order")
+        (h.work / "b" / "edit").write_text("different after confirmation")
+        reopened = h.call("status")
+        expect(reopened.stdout == done.stdout and observation_reports(h) == reports,
+               "fresh metadata read preserves original evidence after workspace drift")
+        expect_gone([row["pid"] for row in h.starts()], "tracked children reaped")
+
+
+def case_change_observation_order(binary, scratch):
+    h = Home(binary,scratch,"change-equal-items")
+    items = [{"paths": ["missing"]}, {"paths": ["missing"]}]
+    plan, _ = change_plan(h,items,0,action="none")
+    result = h.run(plan)
+    reports = observation_reports(h)
+    expect(cause(result) == "succeeded" and len(h.starts()) == 2 and len(reports) == 2,
+           "two byte-identical items bind separately " + describe(result))
+    if len(reports) == 2:
+        e = [row[2] for row in reports]
+        expect([row["item"] for row in e] == [0,1] and e[0]["selection"] == e[1]["selection"] and
+               e[0]["serial"] != e[1]["serial"], "selection equality never chooses the ticket")
+
+    h = Home(binary,scratch,"change-reverse")
+    items = [{"paths": ["first"], "wait": True}, {"paths": ["second"]}]
+    for item in items:
+        folder = h.work / item["paths"][0]
+        folder.mkdir()
+        (folder / "edit").write_bytes(b"old")
+        (folder / "remove").write_bytes(b"old")
+    plan, _ = change_plan(h,items,1,action="reverse")
+    child = subprocess.Popen(h.argv("run",[*h.grant(),plan]),env=h.env(None),cwd=h.root,
+                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+    journal = journal_decoder()
+    release = h.root / "release"
+    with owned_driver(child,[],lambda: [r["pid"] for r in h.starts()], "reverse observation workers",
+                      lambda: release.touch()):
+        committed = []
+        try:
+            end = time.monotonic() + 15
+            while time.monotonic() < end and child.poll() is None:
+                try:
+                    _, history = bound_records(journal,(h.store / RUN_JOURNAL).read_bytes())
+                    committed = [r["key"].item for r in history if r["op"] == "complete" and r["key"].wave == 1]
+                except (OSError, journal.Bad):
+                    pass
+                if committed:
+                    break
+                time.sleep(0.015)
+            expect(committed == [1], "item 1 commits before item 0 can end")
+        finally:
+            release.touch()
+        out,err = child.communicate(timeout=TIMEOUT)
+    final = subprocess.CompletedProcess([],child.returncode,out,err)
+    rows = observation_reports(h)
+    joined = json.dumps([blob.decode() for blob, _, _ in rows],separators=(",",":")).encode()
+    expect(cause(final) == "succeeded" and len(rows) == 2 and
+           (view(final).get("terminal") or {}).get("sink",{}).get("hash") == hashlib.sha256(joined).hexdigest(),
+           "reverse completion still joins source order " + describe(final))
+
+
+def case_change_observation_overflow(binary, scratch):
+    h = Home(binary,scratch,"change-overflow")
+    (h.work / "outputs").mkdir()
+    plan, _ = change_plan(h,[{"paths": ["outputs"]}],10000,action="many")
+    done = h.run(plan)
+    reports = observation_reports(h)
+    expect(cause(done) == "succeeded" and len(reports) == 1,"overflow result confirmed " + describe(done))
+    if len(reports) != 1:
+        return
+    raw, outer, envelope = reports[0]
+    counts,digest,records = change_commitment({},change_walk(h.work))
+    kept = envelope["inline"]
+    expect(0 < kept < len(records) == 40 and envelope.get("counts") == counts and
+           envelope.get("total") == 40 and envelope.get("digest") == digest and
+           envelope.get("omitted") == 40-kept and envelope.get("records") == records[:kept],
+           "overflow commits the entire independent witness and retains a whole prefix")
+    if kept < len(records):
+        longer = dict(envelope,inline=kept+1,omitted=39-kept,records=records[:kept+1])
+        encoded = dict(outer,stdout=json.dumps(longer,separators=(",",":")))
+        expect(len(raw) <= 4096 < len(json.dumps(encoded,separators=(",",":")).encode()),
+               "the next whole record exceeds the double-escaped limit")
+
+
+def case_change_observation_refusals(binary, scratch):
+    for name, items, options, grant in (
+            ("last-item", [{"paths": ["ok"]}, {"paths": ["../escape"]}], {}, None),
+            ("bad-pointer", [{"paths": ["ok"]}], {"paths_from": "/~2"}, None),
+            ("string-item", ['{"paths":["ok"]}'], {}, None),
+            ("duplicate-key", [{"paths": ["ok"]}], {}, None),
+            ("read-only", [{"paths": ["ok"]}], {"ownership": "read-only"}, None),
+            ("unstated", [{"paths": ["ok"]}], {"ownership": ""}, None),
+            ("wrong-pin", [{"paths": ["ok"]}], {"pin": "1:2"}, None),
+            ("no-grant", [{"paths": ["ok"]}], {}, []),
+            ("link", [{"paths": ["alias"]}], {}, None)):
+        h = Home(binary, scratch, name)
+        (h.work / "ok").write_text("original")
+        (h.work / "alias").symlink_to("ok")
+        plan, _ = change_plan(h, items, 1, action="none", **options)
+        if name == "duplicate-key":
+            path = Path(plan)
+            doc = json.loads(path.read_text())
+            doc["nodes"][0]["text"] = '[{"paths":["ok"],"paths":["ok"]}]'
+            path.write_text(json.dumps(doc))
+        result = h.run(plan, grant=grant)
+        expect(cause(result) != "succeeded" and not h.starts() and not observation_reports(h),
+               name + " is refused before any process " + describe(result))
+
+
+def case_change_observation_dispositions(binary, scratch):
+    for action, wanted in (("failure", "failed"), ("accepted", "succeeded"), ("link", "succeeded")):
+        h = Home(binary, scratch, "change-" + action)
+        (h.work / "inside").write_bytes(b"inside")
+        (h.work / "target").write_bytes(b"old")
+        plan, _ = change_plan(h, [{"paths": ["target"]}], 1, action=action)
+        done = h.run(plan)
+        reports = observation_reports(h)
+        expect(cause(done) == wanted and len(reports) == 1 and len(h.starts()) == 1,
+               action + " keeps process disposition " + describe(done))
+        if len(reports) != 1:
+            continue
+        _, outer, evidence = reports[0]
+        if action == "link":
+            expect(evidence.get("capture") == "incomplete" and evidence.get("counts") is None and
+                   "digest" not in evidence, "post-pass link is incomplete, not empty")
+        else:
+            expect(outer["code"] == 7 and evidence.get("capture") == "complete" and
+                   evidence.get("counts", {}).get("modified") == 1, action + " retains failed attempt write")
+
+
+def case_change_observation_stat_faults(binary, scratch):
+    for errno, allowed in ((4,True),(5,False),(13,False)):
+        h = Home(binary,scratch,"change-stat-fault")
+        (h.work / "picked").write_bytes(b"present")
+        plan, _ = change_plan(h,[{"paths": ["picked"]}],0,action="none")
+        done = h.run(plan,env={"RH_STAT_FAULT": f"picked:{errno}:1"})
+        expect((cause(done) == "succeeded") == allowed and len(h.starts()) == int(allowed),
+               f"stat errno {errno} is {'retried' if allowed else 'a nonlaunch'}, {describe(done)}")
+        if not allowed:
+            expect(not observation_reports(h), "an unreadable path is never a verified absence")
+
+
+def case_change_observation_sources(binary, scratch):
+    driver = Path(binary).name != "noko"
+    for kind, damage in (("pass",False),("command",False),("command",True)):
+        if damage and not driver:
+            continue
+        h = Home(binary,scratch,"change-source")
+        plan, source = change_plan(h,[{"paths": ["missing"]}],0,action="none")
+        path = Path(plan)
+        doc = json.loads(path.read_text())
+        seed = dict(doc["nodes"][0],id="seed")
+        doc["entryStepId"] = "seed"
+        doc["nodes"][0] = {"id": "s", "kind": kind}
+        if kind == "command":
+            doc["nodes"][0]["command"] = {"argv": ["/bin/cat"],"output": "stdout"}
+        doc["nodes"].append(seed)
+        doc["steps"].append({"id": "seed","nodeId": "seed"})
+        doc["transitions"].append({"fromStepId": "seed","target": {"kind": "local","toStepId": "s"}})
+        path.write_text(json.dumps(doc))
+        if driver:
+            crashed(h,"after_reserve:3",plan)
+            if damage:
+                blob = next(p for p in h.store.rglob("r-*") if p.read_bytes() == source)
+                blob.write_bytes(b"x" * len(source))
+            done = h.call("resume",*h.grant())
+        else:
+            done = h.run(plan)
+        if damage:
+            expect(done.returncode != 0 and "bad_result" in done.stderr and not h.starts(),
+                   "a changed recorded source starts no tracked process " + describe(done))
+            continue
+        reports = observation_reports(h)
+        expect(cause(done) == "succeeded" and len(reports) == 1 and len(h.starts()) == 1,
+               kind + " source reconstructs the wave " + describe(done))
+        if reports:
+            evidence = reports[0][2]
+            expect(evidence.get("wave") == 2 and evidence.get("source") == {
+                "size": len(source), "sha256": hashlib.sha256(source).hexdigest()},
+                kind + " source bytes match the confirmed receipt")
+
+
+def case_change_observation_recovery(binary, scratch):
+    for point, before, after, wanted in (
+            ("after_reserve:2", 0, 1, "succeeded"),
+            ("after_dispatch:2", 0, 0, "ambiguous"),
+            ("after_result_sync", 1, 1, "ambiguous"),
+            ("after_receipt_commit:2", 1, 1, "succeeded"),
+            ("after_receipt_commit:3", 1, 1, "succeeded")):
+        h = Home(binary, scratch, "change-cut")
+        plan, _ = change_plan(h, [{"paths": ["missing"]}], 0, action="none")
+        crashed(h, point, plan)
+        expect(len(h.starts()) == before, point + " actual starts before reopen")
+        saved_reports = observation_reports(h)
+        (h.work / "missing").write_text("later")
+        done = h.call("resume", *h.grant())
+        expect(cause(done) == wanted and len(h.starts()) == after, point + " recovery " + describe(done))
+        if before:
+            expect(observation_reports(h) == saved_reports, point + " no rescan or re-publication")
+        receipts = view(done).get("receipts", [])
+        if wanted == "ambiguous":
+            expect(not any(row.get("key", [None])[0] == "2" and row.get("disposition") == "success"
+                           for row in receipts), point + " an orphan is never a confirmed payload")
+        if point == "after_receipt_commit:3" and saved_reports:
+            receipt_bytes = saved_reports[0][0]
+            result = next(path for path in h.store.rglob("r-*") if path.read_bytes() == receipt_bytes)
+            result.write_bytes(b"damage")
+            readback = h.call("status")
+            expect(readback.returncode != 0 and "bad_result" in readback.stderr and
+                   view(readback).get("verification") == "structural" and "receipts" not in view(readback),
+                   "damaged confirmed evidence refuses fresh status " + describe(readback))
+        expect_gone([row["pid"] for row in h.starts()], point + " children reaped")
+
+    h = Home(binary, scratch, "change-root-replaced")
+    plan, _ = change_plan(h, [{"paths": ["missing"]}], 0, action="none")
+    crashed(h, "after_reserve:2", plan)
+    h.work.rename(h.root / "old-work")
+    h.work.mkdir(mode=0o700)
+    done = h.call("resume", *h.grant())
+    expect(cause(done) != "succeeded" and not h.starts(), "reopen rejects substituted root " + describe(done))
+
+
+def case_change_observation_retry(binary, scratch):
+    h = Home(binary, scratch, "change-retry")
+    (h.work / "file").write_bytes(b"old")
+    plan, _ = change_plan(h, [{"id": "one", "deps": [], "paths": ["file"]}], 0,
+                          action="retry", dependency=True)
+    done = h.run(plan)
+    if cause(done) != "succeeded":
+        done = h.call("resume", *h.grant())
+    reports = sorted(observation_reports(h), key=lambda row: row[2]["attempt"])
+    expect(cause(done) == "succeeded" and len(h.starts()) == 2 and len(reports) == 2,
+           "a failed attempt with evidence can retry " + describe(done))
+    if len(reports) == 2:
+        for index, (_, outer, inner) in enumerate(reports):
+            old,new = [(b"old",b"first"),(b"first",b"second")][index]
+            _, digest, _ = change_commitment({"file": old},{"file": new})
+            expect(inner.get("digest") == digest and inner.get("item") == 0 and
+                   outer.get("code") == (7 if index == 0 else 0), "retry keeps each attempt's own commitment")
+        expect(reports[0][2]["attempt"] < reports[1][2]["attempt"], "retry key is fresh")
+    expect_gone([row["pid"] for row in h.starts()], "retried commands are reaped")
+
+
+def case_change_observation_stop(binary, scratch):
+    h = Home(binary, scratch, "change-timeout")
+    (h.work / "file").write_bytes(b"old")
+    plan, _ = change_plan(h, [{"paths": ["file"]}], 0, action="timeout")
+    done = h.run(plan)
+    reports = observation_reports(h)
+    expect(cause(done) == "failed" and len(reports) == 1 and len(h.starts()) == 1,
+           "timeout publishes evidence for definite end " + describe(done))
+    if reports:
+        _, outer, inner = reports[0]
+        _, digest, _ = change_commitment({"file": b"old"},{"file": b"new"})
+        expect(outer.get("status") == "timed_out" and inner.get("digest") == digest,
+               "timed out attempt keeps its write")
+    expect_gone([row["pid"] for row in h.starts()], "timed out children reaped")
+
+    h = Home(binary, scratch, "change-cancel")
+    (h.work / "file").write_bytes(b"old")
+    plan, _ = change_plan(h, [{"paths": ["file"]}], 0, action="sleep")
+    child = subprocess.Popen(h.argv("run", [*h.grant(),plan]), env=h.env(None), cwd=h.root,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    with owned_driver(child, [], lambda: recorded_pids(h.log), "tracked cancellation"):
+        wait_pids(recorded_pids,h.log)
+        expect(h.call("cancel").returncode in (0,1), "tracked cancellation acknowledged")
+        out,err = child.communicate(timeout=TIMEOUT)
+    done = subprocess.CompletedProcess([],child.returncode,out,err)
+    expect(cause(done) == "cancelled" and not observation_reports(h),
+           "cancel does not publish complete observation " + describe(done))
+
+
+def case_change_observation_budgets(binary, scratch):
+    for limit in (0,10000):
+        for size, allowed in ((8*1024*1024, True),(8*1024*1024+1, False)):
+            h = Home(binary,scratch,"change-bytes")
+            with (h.work / "file").open("wb") as output:
+                output.truncate(size)
+            plan, _ = change_plan(h, [{"paths": ["file"]}], limit, action="none")
+            done = h.run(plan)
+            expect((cause(done) == "succeeded") == allowed and len(h.starts()) == int(allowed),
+                   f"{size} bytes at inline {limit} " + describe(done))
+        for count, allowed in ((256,True),(257,False)):
+            h = Home(binary,scratch,"change-file-count")
+            folder = h.work / "inputs"
+            folder.mkdir()
+            for i in range(count):
+                (folder / str(i)).touch()
+            plan, _ = change_plan(h, [{"paths": ["inputs"]}], limit, action="none")
+            done = h.run(plan)
+            expect((cause(done) == "succeeded") == allowed and len(h.starts()) == int(allowed),
+                   f"{count} files at inline {limit} " + describe(done))
+
+        for extra in (0,1):
+            h = Home(binary,scratch,"change-retained-path-bytes")
+            folder = h.work / "inputs"
+            folder.mkdir()
+            for i in range(256):
+                size = 249 + (extra if i == 255 else 0)
+                leaf = f"{i:03d}-".ljust(size,"x")
+                (folder / leaf).touch()
+            plan, _ = change_plan(h, [{"paths": ["inputs"]}], limit, action="none")
+            done = h.run(plan)
+            expect((cause(done) == "succeeded") == (extra == 0) and len(h.starts()) == int(extra == 0),
+                   f"{65536+extra} retained path bytes at inline {limit} " + describe(done))
+        for extra in (0,1):
+            h = Home(binary,scratch,"change-entry-count")
+            folder = h.work / "inputs"
+            folder.mkdir()
+            for i in range(339):
+                (folder / f"d{i:03d}").mkdir()
+            for i in range(2+extra):
+                (folder / f"f{i}").touch()
+            plan, _ = change_plan(h, [{"paths": ["inputs"]}], limit, action="none")
+            done = h.run(plan)
+            expect((cause(done) == "succeeded") == (extra == 0) and len(h.starts()) == int(extra == 0),
+                   f"{1024+extra} entries at inline {limit} " + describe(done))
+        for extra in (0,1):
+            h = Home(binary,scratch,"change-selection-count")
+            items = [{"paths": [f"p{i:03d}" for i in range(32)]} for _ in range(8)]
+            if extra:
+                items.append({"paths": ["one-more"]})
+            plan, _ = change_plan(h, items, limit, action="none")
+            done = h.run(plan)
+            expect((cause(done) == "succeeded") == (extra == 0) and len(h.starts()) == (8 if extra == 0 else 0),
+                   f"{256+extra} selections at inline {limit} " + describe(done))
+
+
 def process(binary, scratch):
     driver = Path(binary).name != "noko"
     cases = [(case_values,), (case_branch,), (case_failures,), (case_parallel,), (case_refusals,), (case_plain_run,),
              (case_secret, False), (case_secret, True), (case_crash_running, False), (case_crash_running, True)]
     cases += [(case_stopping, how) for how in ("step_timeout", "run_deadline", "cancel", "sigint", "sigkill")]
     cases.append((case_failed_sibling,))
+    cases += [(c,) for c in (case_change_observation_bounds, case_change_observation_files,
+                             case_change_observation_refusals, case_change_observation_dispositions,
+                             case_change_observation_retry, case_change_observation_stop,
+                             case_change_observation_budgets, case_change_observation_order,
+                             case_change_observation_overflow, case_change_observation_sources)]
     if not driver:
         cases.append((case_validate,))
         cases.append((case_failed_alone,))
     if driver:
+        cases += [(case_change_observation_recovery,), (case_change_observation_stat_faults,)]
         points = ("after_reserve:2", "after_dispatch:2", "after_result_sync", "after_receipt_commit:2")
         cases += [(case_crash, p, r) for p in points for r in (False, True)]
         cases.append((case_attempt_cap,))
@@ -1443,6 +1909,30 @@ def one_case(name, binary, scratch):
         guard_cases(binary, Path(tempfile.mkdtemp(prefix="guard.", dir=scratch)))
     elif name == "sigkill":
         case_stopping(binary, scratch, "sigkill")
+    elif name == "change_observation_bounds":
+        case_change_observation_bounds(binary, scratch)
+    elif name == "change_observation_files":
+        case_change_observation_files(binary, scratch)
+    elif name == "change_observation_refusals":
+        case_change_observation_refusals(binary, scratch)
+    elif name == "change_observation_dispositions":
+        case_change_observation_dispositions(binary, scratch)
+    elif name == "change_observation_stat_faults":
+        case_change_observation_stat_faults(binary, scratch)
+    elif name == "change_observation_sources":
+        case_change_observation_sources(binary, scratch)
+    elif name == "change_observation_recovery":
+        case_change_observation_recovery(binary, scratch)
+    elif name == "change_observation_retry":
+        case_change_observation_retry(binary, scratch)
+    elif name == "change_observation_stop":
+        case_change_observation_stop(binary, scratch)
+    elif name == "change_observation_order":
+        case_change_observation_order(binary, scratch)
+    elif name == "change_observation_overflow":
+        case_change_observation_overflow(binary, scratch)
+    elif name == "change_observation_budgets":
+        case_change_observation_budgets(binary, scratch)
     elif name == "refusals":
         case_refusals(binary, scratch)
     else:

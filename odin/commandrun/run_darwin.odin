@@ -199,7 +199,12 @@ run_with :: proc(
 	// A probe request carries its deadline for the guard, on the guard's clock.
 	// That clock is read before the budget, so the deadline is never late.
 	tag, extra, deadline := u8('R'), 0, u64(0)
-	if l.budget.left != nil {
+	if r.pin != (Directory_Pin{}) {
+		if l.budget.left != nil {return {}, .Not_Launched}
+		pin_bytes, valid := pin_prefix_size(r)
+		if !valid || pin_bytes > MAX_REQUEST-size {return {}, .Not_Launched}
+		tag, extra = 'C', pin_bytes
+	} else if l.budget.left != nil {
 		now := port.now(port.ctx)
 		left, ok := l.budget.left(l.budget.ctx)
 		if !ok || left == 0 || now == 0 || left > max(u64) - now {return {}, .Not_Launched}
@@ -214,7 +219,9 @@ run_with :: proc(
 	head: [FRAME_HEAD]u8
 	frame_head(&head, tag, extra + size)
 	copy(message, head[:])
-	if extra > 0 {
+	if tag == 'C' {
+		write_pin(message[FRAME_HEAD:FRAME_HEAD+extra],r.pin)
+	} else if tag == 'P' {
 		store_u32(message[FRAME_HEAD:], u32(deadline))
 		store_u32(message[FRAME_HEAD + 4:], u32(deadline >> 32))
 	}
@@ -319,6 +326,7 @@ run_with :: proc(
 	reaped := port.release(port.ctx, &link.child)
 	if !reaped {return {}, .Lost}
 	if natural {
+		if tag == 'C' && link.end == PIN_REFUSED {return {}, .Not_Launched}
 		// A late answer is no success.
 		if _, funded := within(l.budget, 1); !funded {return {kind = .Timed_Out, timeout_ms = l.timeout_ms}, .Ended}
 		answer := link.end

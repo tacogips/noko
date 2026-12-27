@@ -287,6 +287,13 @@ CONTROLS = [
      "return flags >= 0 && guard_fcntl(g, fd, F_SETFL, flags | O_NONBLOCK) != -1",
      "_ = guard_fcntl(g, fd, F_SETFL, flags | O_NONBLOCK)\n\treturn flags >= 0",
      unit("commandrun", "spawn_checks_every_flag_before_the_fork"), "spawn_checks_every_flag_before_the_fork"),
+    ("M13 exclusive change limit", "odin/flowplan/change_tracking.odin",
+     "n <= MAX_OBSERVATION_INLINE_LIMIT", "n < MAX_OBSERVATION_INLINE_LIMIT",
+     unit("flowplan", "change_observation_bounds"), "change_observation_bounds: limit=10000"),
+    ("M14 fabricate empty change evidence", "odin/commandrun/change_evidence.odin",
+     "h: sha2.Context_256\n\tsha2.init_256(&h)\n\tsha2.update(&h, transmute([]u8)string(CHANGE_VERSION))",
+     "out.total = 0\n\tout.counts = {}\n\th: sha2.Context_256\n\tsha2.init_256(&h)\n\tsha2.update(&h, transmute([]u8)string(CHANGE_VERSION))",
+     case("change_observation_files"), "change observation filesystem witness differs"),
 ]
 
 
@@ -448,10 +455,11 @@ def run_controls(work, controls, stage_copy=command_stage, logs=None):
         index, stated = item
         name, edits, check, reason = edits_of(stated)
         copy = stage_copy(work, "m%d" % index)
-        texts = {}
+        texts, originals = {}, {}
         for path, old, new in edits:
             if path not in texts:
-                texts[path] = (copy / path).read_text()
+                originals[path] = (copy / path).read_bytes()
+                texts[path] = originals[path].decode()
             if texts[path].count(old) != 1:
                 return "%s: the edited text %r is found %d times in %s" % (name, old, texts[path].count(old), path)
             texts[path] = texts[path].replace(old, new)
@@ -484,6 +492,23 @@ def run_controls(work, controls, stage_copy=command_stage, logs=None):
             return "%s: a phase timed out, its incomplete output is in %s" % (name, error)
         if not rejected(check, code, out, reason):
             return "%s: not caught for its reason %s" % (name, report)
+        if name.split()[0] in {"M13", "M14"} and any(
+                path.startswith(("odin/flowplan/change_tracking.", "odin/commandrun/change_evidence."))
+                for path, _, _ in edits):
+            # The new witnesses have to turn green again on byte-identical
+            # sources before a semantic failure qualifies as a kill.
+            try:
+                for path, original in originals.items():
+                    (copy / path).write_bytes(original)
+                    if (copy / path).read_bytes() != original:
+                        return "%s: restored source differs at %s" % (name, path)
+                code, out, report = phase("restored")
+            except OSError as error:
+                return "%s: restoration has no saved evidence: %s" % (name, error)
+            except Incomplete as error:
+                return "%s: restoration timed out, incomplete output in %s" % (name, error)
+            if not accepted(check, code, out):
+                return "%s: the restored copy fails %s" % (name, report)
         print("caught " + name, flush=True)
         shutil.rmtree(copy, ignore_errors=True)
         return None
