@@ -14,6 +14,219 @@ import "core:sys/posix"
 import "core:testing"
 
 @(private = "file")
+service_open_create :: i32(0x4)
+
+@(private = "file")
+service_close :: proc(t: ^testing.T, store: ^Store) {
+	if store.db == nil {return}
+	if testing.expect_value(t, sqlite3_close(store.db), i32(SQLITE_OK)) {
+		store.db = nil
+	}
+}
+
+// Read through DONE so an attached database or a second main row fails.
+@(private = "file")
+service_expect_backing :: proc(t: ^testing.T, db: rawptr, expected: string) -> bool {
+	stmt, prepared := prepare(db, "PRAGMA database_list", nil)
+	if !testing.expect(t, prepared, "prepare database_list") {return false}
+	matched := false
+	if sqlite3_step(stmt) == SQLITE_ROW &&
+	   sqlite3_column_type(stmt, 0) != SQLITE_NULL &&
+	   sqlite3_column_int64(stmt, 0) == 0 &&
+	   sqlite3_column_type(stmt, 1) != SQLITE_NULL &&
+	   sqlite3_column_type(stmt, 2) != SQLITE_NULL {
+		name, named := column_copy(stmt, 1)
+		file, copied := column_copy(stmt, 2)
+		matched = named && name == "main" && copied && len(file) == len(expected) && file == expected &&
+			sqlite3_step(stmt) == SQLITE_DONE
+	}
+	closed := testing.expect_value(t, finalize(stmt), i32(SQLITE_OK))
+	return testing.expect(t, matched, "database_list must contain exactly main with the expected filename") && closed
+}
+
+@(private = "file")
+service_memory_open :: proc(t: ^testing.T) -> (Store, bool) {
+	local: Store
+	defer service_close(t, &local)
+	rc := sqlite3_open_v2(":memory:", &local.db, OPEN_READWRITE | service_open_create | OPEN_NOFOLLOW, nil)
+	if !testing.expect(t, rc == SQLITE_OK && local.db != nil, "open in-memory SQLite") {return {}, false}
+	_, ready := execute(local.db, "PRAGMA busy_timeout=2000")
+	if !testing.expect(t, ready, "set busy_timeout") {return {}, false}
+	if !testing.expect_value(t, admit_schema(local.db, .Create), Status.Ok) {return {}, false}
+	if !service_expect_backing(t, local.db, "") {return {}, false}
+	store := Store{local.db}
+	local.db = nil
+	return store, true
+}
+
+@(private = "file")
+service_expect_disk :: proc(t: ^testing.T, f: ^Fixture) {
+	full, unjoined := strings.concatenate({f.root, "/", DATABASE_NAME}, context.temp_allocator)
+	if !testing.expect(t, unjoined == nil && f.root != "", "construct disk witness path") {return}
+	path, uncloned := strings.clone_to_cstring(full, context.temp_allocator)
+	if !testing.expect(t, uncloned == nil, "terminate disk witness path") {return}
+	service_expect_backing(t, f.store.db, full)
+	leaf: posix.stat_t
+	if !testing.expect(t, posix.lstat(path, &leaf) == .OK, "stat disk witness") {return}
+	testing.expect(t, posix.S_ISREG(leaf.st_mode) && leaf.st_uid == posix.geteuid() &&
+		leaf.st_nlink == 1 && transmute(u16)leaf.st_mode & 0o077 == 0, "disk witness must be a private regular file")
+}
+
+@(private = "file")
+service_expect_pragma :: proc(t: ^testing.T, db: rawptr, sql: cstring, want: i64) {
+	stmt, prepared := prepare(db, sql, nil)
+	if !testing.expectf(t, prepared, "prepare %s", sql) {return}
+	defer testing.expect_value(t, finalize(stmt), i32(SQLITE_OK))
+	if !testing.expectf(t, sqlite3_step(stmt) == SQLITE_ROW, "read %s", sql) {return}
+	testing.expect(t, sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+	testing.expect_value(t, sqlite3_column_int64(stmt, 0), want)
+	testing.expect_value(t, sqlite3_step(stmt), i32(SQLITE_DONE))
+}
+
+@(private = "file")
+service_expect_same_schema :: proc(t: ^testing.T, disk_db, memory_db: rawptr) {
+	sql :: "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name,tbl_name"
+	disk, disk_ready := prepare(disk_db, sql, nil)
+	if !testing.expect(t, disk_ready, "prepare disk schema query") {return}
+	defer testing.expect_value(t, finalize(disk), i32(SQLITE_OK))
+	memory, memory_ready := prepare(memory_db, sql, nil)
+	if !testing.expect(t, memory_ready, "prepare memory schema query") {return}
+	defer testing.expect_value(t, finalize(memory), i32(SQLITE_OK))
+	rows := 0
+	for {
+		disk_rc, memory_rc := sqlite3_step(disk), sqlite3_step(memory)
+		if disk_rc == SQLITE_DONE && memory_rc == SQLITE_DONE {
+			testing.expect(t, rows > 0, "the admitted schema must be nonempty")
+			return
+		}
+		if !testing.expect(t, disk_rc == SQLITE_ROW && memory_rc == SQLITE_ROW,
+			"both schema streams must have the same complete rows") {return}
+		for col in i32(0) ..< 4 {
+			disk_null := sqlite3_column_type(disk, col) == SQLITE_NULL
+			memory_null := sqlite3_column_type(memory, col) == SQLITE_NULL
+			if !testing.expect(t, disk_null == memory_null && (col == 3 || !disk_null),
+				"only the schema SQL field may be NULL, and both arms must agree") {return}
+			if disk_null {continue}
+			disk_text, disk_copied := column_copy(disk, col)
+			memory_text, memory_copied := column_copy(memory, col)
+			if !testing.expect(t, disk_copied && memory_copied, "copy schema fields") {return}
+			testing.expect_value(t, memory_text, disk_text)
+		}
+		rows += 1
+	}
+}
+
+@(private = "file")
+service_parity_id :: "service-parity"
+
+@(private = "file")
+service_Fact :: struct {
+	seq, generation: i64,
+	task, destination, state, operation, payload: string,
+}
+
+// All text is copied into the test's temporary allocator, which outlives both
+// reads of the outbox and the comparison between connections.
+@(private = "file")
+service_expect_facts :: proc(t: ^testing.T, store: ^Store) -> [3]service_Fact {
+	stmt, prepared := prepare(store.db,
+		"SELECT seq,generation,task_id,destination,state,operation,payload FROM specialist_outbox ORDER BY seq", nil)
+	if !testing.expect(t, prepared, "prepare outbox query") {return {}}
+	defer testing.expect_value(t, finalize(stmt), i32(SQLITE_OK))
+	states := [3]sp.Task_State{.Queued, .Cancel_Requested, .Cancelled}
+	payloads := [3]string{
+		`{"state":"queued","version":0,"owner":null}`,
+		`{"state":"cancel_requested","version":1,"owner":null}`,
+		`{"state":"cancelled","version":2,"owner":null}`,
+	}
+	facts: [3]service_Fact
+	for state, i in states {
+		if !testing.expect_value(t, sqlite3_step(stmt), i32(SQLITE_ROW)) {return {}}
+		if !testing.expect(t, sqlite3_column_type(stmt, 0) != SQLITE_NULL &&
+			sqlite3_column_type(stmt, 1) != SQLITE_NULL, "read outbox integers") {return {}}
+		fact := &facts[i]
+		fact.seq = sqlite3_column_int64(stmt, 0)
+		fact.generation = sqlite3_column_int64(stmt, 1)
+		for field, col in ([5]^string{&fact.task, &fact.destination, &fact.state, &fact.operation, &fact.payload}) {
+			if !testing.expect(t, sqlite3_column_type(stmt, i32(col + 2)) != SQLITE_NULL, "read outbox text") {return {}}
+			value, copied := column_copy(stmt, i32(col + 2))
+			if !testing.expect(t, copied, "copy outbox text") {return {}}
+			field^ = value
+		}
+		testing.expect_value(t, fact^, service_Fact{i64(i + 1), 0, service_parity_id, "cli", "pending",
+			sp.state_name(state), payloads[i]})
+	}
+	testing.expect_value(t, sqlite3_step(stmt), i32(SQLITE_DONE))
+	return facts
+}
+
+@(private = "file")
+service_Lifecycle :: struct {
+	queued, requested, cancelled: Task,
+	settled, repeated: i64,
+	facts: [3]service_Fact,
+}
+
+@(private = "file")
+service_lifecycle_witness :: proc(t: ^testing.T, store: ^Store) -> service_Lifecycle {
+	id :: service_parity_id
+	binding := Binding{"/synthetic/config", "/synthetic/store", "00", "flow", 1, "01", "02"}
+	created, submitted := submit(store, id, "cli", `{"workflow":"flow"}`, binding)
+	testing.expect_value(t, submitted, Status.Ok)
+	testing.expect(t, created)
+	queued, queued_read := task_read(store, id)
+	testing.expect_value(t, queued_read, Status.Ok)
+	testing.expect_value(t, queued, Task{state = sp.state_name(.Queued)})
+
+	requested, status := cancel(store, id)
+	testing.expect_value(t, status, Status.Ok)
+	testing.expect_value(t, requested, Task{state = sp.state_name(.Cancel_Requested), version = 1})
+	stored_request, request_read := task_read(store, id)
+	testing.expect_value(t, request_read, Status.Ok)
+	testing.expect_value(t, stored_request, requested)
+
+	first, settled := settle_cancelled(store)
+	testing.expect_value(t, settled, Status.Ok)
+	testing.expect_value(t, first, i64(1))
+	task, read := task_read(store, id)
+	testing.expect_value(t, read, Status.Ok)
+	testing.expect_value(t, task, Task{state = sp.state_name(.Cancelled), version = 2})
+	facts := service_expect_facts(t, store)
+
+	again, repeated := settle_cancelled(store)
+	testing.expect_value(t, repeated, Status.Ok)
+	testing.expect_value(t, again, i64(0))
+	after, reread := task_read(store, id)
+	testing.expect_value(t, reread, Status.Ok)
+	testing.expect_value(t, after, task)
+	testing.expect_value(t, service_expect_facts(t, store), facts)
+	return {queued, requested, task, first, again, facts}
+}
+
+@(private = "file")
+service_expect_backing_parity :: proc(t: ^testing.T) {
+	disk, disk_ready := fixture_open(t)
+	if !disk_ready {return}
+	defer {
+		service_close(t, &disk.store)
+		if disk.store.db == nil {fixture_close(&disk)}
+	}
+	memory, memory_ready := service_memory_open(t)
+	if !memory_ready {return}
+	defer service_close(t, &memory)
+
+	service_expect_disk(t, &disk)
+	for db in ([2]rawptr{disk.store.db, memory.db}) {
+		service_expect_pragma(t, db, "PRAGMA application_id", i64(APPLICATION_ID))
+		service_expect_pragma(t, db, "PRAGMA busy_timeout", 2000)
+	}
+	service_expect_same_schema(t, disk.store.db, memory.db)
+	disk_result := service_lifecycle_witness(t, &disk.store)
+	memory_result := service_lifecycle_witness(t, &memory)
+	testing.expect_value(t, memory_result, disk_result)
+}
+
+@(private = "file")
 add :: proc(t: ^testing.T, store: ^Store, id: string) {
 	binding := Binding {
 		config_root = "/synthetic/config",
@@ -138,10 +351,11 @@ equal_requests_reuse_their_rows :: proc(t: ^testing.T) {
 @(test)
 unstarted_cancels_settle_once :: proc(t: ^testing.T) {
 	equal_requests_reuse_their_rows(t)
-	f, ok := fixture_open(t)
+	service_expect_backing_parity(t)
+	memory, ok := service_memory_open(t)
 	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	defer service_close(t, &memory)
+	store := &memory
 	for id in ([4]string{"a", "b", "c", "p"}) {add(t, store, id)}
 	_, started := start_dispatch(store, "b")
 	testing.expect_value(t, started, Status.Ok)
@@ -210,10 +424,10 @@ settlement_never_wraps_the_version :: proc(t: ^testing.T) {
 
 @(test)
 settlement_is_bounded_by_the_limit :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t)
+	memory, ok := service_memory_open(t)
 	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	defer service_close(t, &memory)
+	store := &memory
 	for id in ([3]string{"a", "b", "c"}) {
 		add(t, store, id)
 		_, status := cancel(store, id)
@@ -248,10 +462,10 @@ expect_next :: proc(t: ^testing.T, store: ^Store, after, task, dispatch: string)
 
 @(test)
 next_job_follows_id_order :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t)
+	memory, ok := service_memory_open(t)
 	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	defer service_close(t, &memory)
+	store := &memory
 	for id in ([5]string{"c", "a", "b", "d", "e"}) {add(t, store, id)}
 	_, status := cancel(store, "b")
 	testing.expect_value(t, status, Status.Ok)
@@ -763,10 +977,10 @@ job_looks_visit_no_ended_history :: proc(t: ^testing.T) {
 	steps: [2][4]int
 	unindexed: [2]int
 	for rows, round in ([]i64{200, 400}) {
-		f, ok := fixture_open(t)
+		memory, ok := service_memory_open(t)
 		if !ok {return}
-		defer fixture_close(&f)
-		store := &f.store
+		defer service_close(t, &memory)
+		store := &memory
 		change(t, store, "PRAGMA automatic_index=OFF")
 		seed_history(t, store, rows)
 

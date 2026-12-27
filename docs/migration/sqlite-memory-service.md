@@ -188,3 +188,60 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 verify:matrix ve
 
 No duplicate pre-commit suite. The coordinator owns --all at integration.
 Missing prerequisites, incomplete evidence or failed gates stay open.
+
+## Implementation evidence
+
+The focused runs used the approved checkout at `ff22e65f76281885dd1c49c9b57cc3e85002ee6a`
+with the local service test change. The before variant used the service test
+from `4e3b8d36b071fe3f65bdefcfe582ba480433c2ba`. Both variants used identical
+remaining package sources and the same Hako archive from the design probe
+with SHA-256 `6ad0cb8d3a27e77cf1f0910bbcbf35ed1ef55ad6f8d0db0c0ab850f64107ed15`.
+The native probes ran in a private scratch package linked to that archive.
+The sealed gate uses the normal checkout build.
+
+Complete logs are under `.raven/completion/service-implementation/` in this
+checkout. `probe-runner.log` exited 0. `before.log` and `after.log`
+each exited 0 with four successful tests, one thread, fatal bad-memory checks,
+and compiler vetting. The after run included schema and lifecycle parity.
+`binary-identities.json` records the source and executable hashes and the
+full paths and exits for the timed invocations.
+`disk-rejected.log` exited 1 at the empty-main filename assertion when given
+the disk witness. `same-job-again.log` exited 1 when the ordering test returned
+the cursor again, and when it returned a row at exhaustion.
+
+`before-counted.log` and `after-counted.log` each exited 0 with four
+successful tests. Each disk count paired an exclusive creation and regular
+leaf with the disappearance of that same path after close. Each memory case
+reported zero fixture calls, zero leaf hook hits and an empty scratch
+directory after close. The tests checked the empty main filename on all six
+memory connections.
+
+| Case | Before creates/removes | After creates/removes |
+| --- | ---: | ---: |
+| Nested equal requests | 1/1 | 1/1 |
+| Unstarted cancellations | 1/1 | 0/0 |
+| Bounded settlement | 1/1 | 0/0 |
+| Job ordering | 1/1 | 0/0 |
+| Plan and VM steps, 200 rows | 1/1 | 0/0 |
+| Plan and VM steps, 400 rows | 1/1 | 0/0 |
+| Parity disk witness | 0/0 | 1/1 |
+| Parity memory witness | 0/0 | 0/0 |
+| Total | 6/6 | 2/2 |
+
+The selection saved four main file creations and four removals including
+parity. Separately, `samples-summary.log` records two warmups and seven
+measured foreground runs per variant. Each invocation had a complete log and
+exited 0 with four successful tests. Elapsed time includes process startup
+and excludes compilation. These samples reflect the load on this machine
+during the paired run.
+
+| Variant | Samples (ms) | Median (ms) | Median absolute deviation (ms) |
+| --- | --- | ---: | ---: |
+| Before | 591.444, 657.684, 630.912, 739.582, 703.731, 497.997, 574.893 | 630.912 | 56.019 |
+| After | 103.258, 216.229, 122.290, 98.852, 137.661, 128.835, 140.906 | 128.835 | 12.070 |
+
+The pre-gate `run_checks.py --jobs 1 verify:safety` run exited 0. Its
+completed `pre-gate-checks.json` names the complete
+`.raven/checks.z_tnmvhi/verify-safety.log`, with no safety findings and all
+seven native safety examples passing. All four sealed checks remain due on
+the verification gate's commit.
