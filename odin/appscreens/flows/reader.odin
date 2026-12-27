@@ -21,13 +21,14 @@ import flowcanvas "canvas"
 // Heap allocated: its arena must not move. Each kind of read uses its own field.
 @(private)
 Bundle :: struct {
-	arena:     virtual.Arena,
-	workflows: []Workflow,
-	listed:    []Listed, // one listing, sorted by name
-	cut_off:   bool, // the listing misses hits
-	packages:  []Package, // the merge
-	more:      bool,
-	graph:     Graph,
+	arena:       virtual.Arena,
+	workflows:   []Workflow,
+	listed:      []Listed, // one listing, sorted by name
+	cut_off:     bool, // the listing misses hits
+	search_fits: bool, // confirmed offered response fits the independent reread
+	packages:    []Package, // the merge
+	more:        bool,
+	graph:       Graph,
 }
 
 @(private)
@@ -314,8 +315,8 @@ same_listed :: proc(a, b: []Listed) -> bool {
 // new one. 0 when nothing can be installed or
 // the serials are used up.
 @(private)
-offer_of :: proc(r: ^Reader, row: ^Package, before: ^Package) -> u64 {
-	if row.key == 0 || row.state != .Offered {return 0}
+offer_of :: proc(r: ^Reader, row: ^Package, before: ^Package, search_fits: bool) -> u64 {
+	if !search_fits || row.key == 0 || row.state != .Offered {return 0}
 	same_source := before != nil && before.registry == row.registry && before.root == row.root
 	when MUTANT == "source_blind" {
 		same_source = true
@@ -333,14 +334,14 @@ offer_of :: proc(r: ^Reader, row: ^Package, before: ^Package) -> u64 {
 
 // Keys and offer identities of a new merge. Both merges are sorted by name.
 @(private)
-identify :: proc(r: ^Reader, rows: []Package) {
+identify :: proc(r: ^Reader, rows: []Package, search_fits: bool) {
 	old: []Package
 	if r.merged != nil {old = r.merged.packages}
 	j := 0
 	for &row in rows {
 		row.key = key_of(r, 'p', row.name)
 		for j < len(old) && old[j].name < row.name {j += 1}
-		row.offer = offer_of(r, &row, &old[j] if j < len(old) && old[j].name == row.name else nil)
+		row.offer = offer_of(r, &row, &old[j] if j < len(old) && old[j].name == row.name else nil, search_fits)
 	}
 }
 
@@ -351,7 +352,7 @@ key_missing :: proc(r: ^Reader) -> (keyed: bool) {
 	for &row in r.merged.packages {
 		if row.key != 0 {continue}
 		row.key = key_of(r, 'p', row.name)
-		row.offer = offer_of(r, &row, nil)
+		row.offer = offer_of(r, &row, nil, r.merged.search_fits)
 		if row.key != 0 {keyed = true}
 	}
 	return
@@ -377,6 +378,7 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 	a := virtual.arena_allocator(&b.arena)
 	built: bool
 	if part == .Offered {
+		b.search_fits = search_response_fits(found)
 		b.listed, b.cut_off, built = offered_listing(found, a)
 	} else {
 		b.listed, built = parse_listing(text, a, scratch)
@@ -385,7 +387,8 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 		bundle_free(r, b)
 		return part_failed(p, NO_MEMORY if part == .Offered else CANNOT_READ_PACKAGES)
 	}
-	if p.bundle != nil && p.bundle.cut_off == b.cut_off && same_listed(p.bundle.listed, b.listed) {
+	if p.bundle != nil && p.bundle.cut_off == b.cut_off &&
+	   p.bundle.search_fits == b.search_fits && same_listed(p.bundle.listed, b.listed) {
 		bundle_free(r, b)
 		keyed := key_missing(r)
 		return part_succeeded(p, true) || keyed
@@ -406,7 +409,8 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 		bundle_free(r, m)
 		return part_failed(p, NO_MEMORY)
 	}
-	identify(r, m.packages)
+	m.search_fits = last_offered != nil && last_offered.search_fits
+	identify(r, m.packages, m.search_fits)
 	bundle_free(r, p.bundle)
 	p.bundle = b
 	bundle_free(r, r.merged)
@@ -648,8 +652,8 @@ install :: proc(r: ^Reader, offer: u64) -> u8 {
 		return finish_install(r, key, .Gone, "This package is not offered any more.")
 	}
 	CHANGED :: "The registry changed. Look at it again before you install."
-	// The click was on an earlier offer of this name.
-	if row.offer != offer {return finish_install(r, key, .Changed, CHANGED)}
+	// Only a current offer from a confirmed response that fits can be clicked.
+	if row.offer == 0 || !r.merged.search_fits || row.offer != offer {return finish_install(r, key, .Changed, CHANGED)}
 	// Install only what was shown (I3). The name is checked against the registry
 	// again, never taken as a path (I4).
 	when MUTANT != "blind_install" {

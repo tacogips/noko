@@ -202,6 +202,18 @@ parse_listing :: proc(text: string, a, scratch: mem.Allocator) -> (rows: []Liste
 	return out[:min(len(out), MAX_ROWS_PER_LISTING)], true
 }
 
+// All rows, including any hidden by the display cap, describe one response.
+@(private)
+search_response_fits :: proc(found: []pkgcli.Listed_Offer) -> bool {
+	if len(found) == 0 {return false}
+	bytes := found[0].search_json_bytes
+	if bytes <= 0 || bytes > MAX_JSON {return false}
+	for row in found {
+		if row.search_json_bytes != bytes {return false}
+	}
+	return true
+}
+
 // The paired rows of the registries, sorted by name, each with its own source
 // and choice. Every kept string is cloned into a, so found may be released.
 // Version, kind and directory identify an offer and are never cut. A search that

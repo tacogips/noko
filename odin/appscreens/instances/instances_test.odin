@@ -519,6 +519,7 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.view_calls, views)
 
 	images_restored_between_probes(t)
+	other_row_changed_between_probes(t)
 }
 
 // Image B is there only while one view reads it, so both looks at the file are
@@ -569,6 +570,59 @@ images_restored_between_probes :: proc(t: ^testing.T) {
 	testing.expect_value(t, string_of(&whole.data.rows[1].name), "team-b")
 	if !testing.expect_value(t, whole.data.detail.run_count, 1) {return}
 	testing.expect_value(t, whole.data.detail.runs[0].session, u64(9))
+}
+
+// The requested alpha row and its history agree in both reads. The changed
+// team row alone must prevent publishing alpha's detail beside the kept list.
+@(private = "file")
+other_row_changed_between_probes :: proc(t: ^testing.T) {
+	for changed in ([2]bool{true, false}) {
+		f := fake_make()
+		defer fake_done(&f)
+		if !testing.expect(t, add(&f, "alpha") && add(&f, "team", .Project)) {return}
+		if !testing.expect(t, add_run(&f, Run{session = 3, revision = 1, phase = .Running})) {return}
+		team := f.items[1]
+		team.name = "team-b"
+		n, err := append(&f.items_b, f.items[0], team)
+		if !testing.expect(t, err == nil && n == 2) {return}
+		m, history_err := append(&f.history_b, f.history[0])
+		if !testing.expect(t, history_err == nil && m == 1) {return}
+		testing.expect_value(t, f.items_b[0], f.items[0])
+		testing.expect_value(t, f.history_b[0], f.history[0])
+		testing.expect(t, f.items_b[1] != f.items[1])
+		team.name = f.items[1].name
+		testing.expect_value(t, team, f.items[1])
+
+		r, opened_ok := opened(t, &f)
+		if !opened_ok {return}
+		defer reader_close(r)
+		if _, listed := must_publish(t, r, 2); !listed {return}
+		kept := [2]Row{r.rows[0], r.rows[1]}
+		testing.expect_value(t, r.stamp, u64(1))
+		testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 0)), Code.Done)
+		f.b_once = changed
+		views := f.view_calls
+		answer := read(r)
+		testing.expect_value(t, f.view_calls, views + 1)
+		if changed {
+			testing.expect_value(t, answer.status, appmodel.Read_Status.Failed)
+			testing.expect_value(t, appmodel.problem_text(&answer.problem), "The instances changed while they were read.")
+			testing.expect(t, answer.data == nil && !r.detail.present && r.stop == 0)
+			testing.expect_value(t, r.stamp, u64(1))
+			if !testing.expect_value(t, len(r.rows), 2) {return}
+			testing.expect_value(t, r.rows[0], kept[0])
+			testing.expect_value(t, r.rows[1], kept[1])
+			answer = read(r)
+		}
+		testing.expect_value(t, answer.status, appmodel.Read_Status.Published)
+		if !testing.expect(t, answer.data != nil && len(answer.data.rows) == 2 && answer.data.detail.present) {return}
+		testing.expect_value(t, answer.data.stamp, u64(1))
+		testing.expect_value(t, instances.text_string(&answer.data.detail.identity), "alpha")
+		testing.expect_value(t, string_of(&answer.data.rows[0].name), "alpha")
+		testing.expect_value(t, string_of(&answer.data.rows[1].name), "team")
+		if !testing.expect_value(t, answer.data.detail.run_count, 1) {return}
+		testing.expect_value(t, answer.data.detail.runs[0].session, u64(3))
+	}
 }
 
 @(test)

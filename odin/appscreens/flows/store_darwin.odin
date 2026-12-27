@@ -8,6 +8,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:strconv"
 import "core:sys/posix"
 
 import appmodel "../../appmodel"
@@ -522,10 +523,11 @@ NO_REGISTRIES :: "no local registry roots found"
 packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (string, string) {
 	n := (^Native)(user)
 	if n.real == "" {return "", "HOME is not set."}
-	args := []string{"list", "--scope", "user", "--output", "json"}
-	if listing == .Offered {
-		args = []string{"search", "--scope", "user", "--output", "json", "--limit", "2049"}
-	}
+	installed := [5]string{"list", "--scope", "user", "--output", "json"}
+	limit: [20]u8
+	offered := [7]string{"search", "--scope", "user", "--output", "json", "--limit",
+		strconv.write_int(limit[:], i64(MAX_ROWS_PER_LISTING), 10)}
+	args := offered[:] if listing == .Offered else installed[:]
 	// pkgcli sets its own allocators for the call.
 	result := pkgcli.run(args, n.real, n.real, a)
 	defer pkgcli.outcome_destroy(&result, a)
@@ -710,8 +712,13 @@ refusal_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> string {
 	copied, err := strings.clone(trimmed, a)
 	if err == nil && copied != "" {return copied}
 	switch {
-	case result.recovery: return told(pkglocal.LOST_RECOVERY)
-	case result.committed: return told(pkglocal.LOST_PARTIAL)
+	case result.recovery:
+		when MUTANT == "lost_priority" {
+			if result.committed {return told(pkglocal.LOST_PARTIAL)}
+		}
+		when MUTANT != "lost_recovery" {return told(pkglocal.LOST_RECOVERY)}
+	case result.committed:
+		when MUTANT != "lost_partial" {return told(pkglocal.LOST_PARTIAL)}
 	}
 	return "The package command failed."
 }

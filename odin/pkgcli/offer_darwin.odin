@@ -220,12 +220,13 @@ Offer_Choice :: enum u8 {
 // sample. offer.registry and offer.root are set only when choice is Installable;
 // a row never carries the source of another one.
 Listed_Offer :: struct {
-	offer:        Offer,
-	title:        string,
-	description:  string,
-	tags:         []string,
-	workflow_ids: []string,
-	choice:       Offer_Choice,
+	offer:             Offer,
+	title:             string,
+	description:       string,
+	tags:              []string,
+	workflow_ids:      []string,
+	choice:            Offer_Choice,
+	search_json_bytes: int, // compact JSON and LF for the entire confirmed selection
 }
 
 listing_destroy :: proc(rows: []Listed_Offer, allocator := context.allocator) {
@@ -322,6 +323,9 @@ read_listing :: proc(query: Offer_Query, cwd, home: string, limit: u64, scratch,
 	if problem != "" || !same || watch.overflow {return nil, .Unreadable}
 	if !usable || len(sample.selected) == 0 {return nil, .Missing}
 
+	bytes, sized := search_json_size(sample)
+	if !sized {return nil, .Unreadable}
+
 	listed, err := make([]Listed_Offer, len(sample.selected), allocator)
 	if err != nil || len(listed) != len(sample.selected) {return nil, .Memory}
 	for m, i in sample.selected {
@@ -337,6 +341,7 @@ read_listing :: proc(query: Offer_Query, cwd, home: string, limit: u64, scratch,
 			return nil, .Memory
 		}
 		listed[i].choice = choice
+		listed[i].search_json_bytes = bytes
 	}
 	return listed, .Found
 }

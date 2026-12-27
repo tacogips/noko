@@ -68,7 +68,8 @@ Fake :: struct {
 	installed_offer:           pkgcli.Offer, // of the last install, in the temp allocator
 	// Set: every install answers what the production conversion makes of it.
 	native:                    ^pkglocal.Outcome, // lifetime: owned by the test, outlives the reader
-	deny_reply:                bool, // that conversion gets no memory
+	reply_allocator:           mem.Allocator, // optional allocator for reply conversion
+	listing_allocator:         mem.Allocator, // optional scratch for fake listing conversion
 }
 
 @(private = "file")
@@ -165,6 +166,7 @@ fake_row :: proc(row: ^pkgcli.Listed_Offer, from: pkgcli.Listed_Offer, a: mem.Al
 		}
 	}
 	row.choice = from.choice
+	row.search_json_bytes = from.search_json_bytes
 	return true
 }
 
@@ -173,7 +175,7 @@ fake_row :: proc(row: ^pkgcli.Listed_Offer, from: pkgcli.Listed_Offer, a: mem.Al
 // row takes the one source of its name, version, directory and kind, and is
 // Ambiguous without exactly one.
 @(private = "file")
-fake_listed :: proc(f: ^Fake) -> ([]pkgcli.Listed_Offer, string) {
+fake_listed :: proc(f: ^Fake, scratch := context.temp_allocator) -> ([]pkgcli.Listed_Offer, string) {
 	text := f.listings[.Offered]
 	if text == "" {text = EMPTY}
 	// The type check of a whole listing that the click also makes.
@@ -181,13 +183,15 @@ fake_listed :: proc(f: ^Fake) -> ([]pkgcli.Listed_Offer, string) {
 	parsed, err := json.parse(transmute([]u8)text, .JSON, true, context.temp_allocator)
 	if err != nil {return nil, CANNOT_READ_PACKAGES}
 	list := parsed.(json.Object)["packages"].(json.Array)
-	out, made := make([]pkgcli.Listed_Offer, len(list), context.temp_allocator)
-	if made != nil {return nil, FAKE_NO_MEMORY}
-	strings_of :: proc(value: json.Value) -> []string {
+	out, made := make([]pkgcli.Listed_Offer, len(list), scratch)
+	if made != nil || len(out) != len(list) {return nil, FAKE_NO_MEMORY}
+	strings_of :: proc(value: json.Value, scratch: mem.Allocator) -> ([]string, bool) {
 		items, _ := value.(json.Array)
-		texts := make([]string, len(items), context.temp_allocator)
+		if len(items) == 0 {return nil, true}
+		texts, err := make([]string, len(items), scratch)
+		if err != nil || len(texts) != len(items) {return nil, false}
 		for item, i in items {texts[i] = string(item.(json.String))}
-		return texts
+		return texts, true
 	}
 	for item, i in list {
 		row := item.(json.Object)
@@ -197,10 +201,14 @@ fake_listed :: proc(f: ^Fake) -> ([]pkgcli.Listed_Offer, string) {
 		version, _ := row["version"].(json.String)
 		title, _ := row["title"].(json.String)
 		description, _ := row["description"].(json.String)
+		tags, tags_ok := strings_of(row["tags"], scratch)
+		if !tags_ok {return nil, FAKE_NO_MEMORY}
+		ids, ids_ok := strings_of(row["workflowIds"], scratch)
+		if !ids_ok {return nil, FAKE_NO_MEMORY}
 		listed := pkgcli.Listed_Offer{
 			offer = {"r", "/registry", string(directory), string(kind), string(name), string(version)},
 			title = string(title), description = string(description),
-			tags = strings_of(row["tags"]), workflow_ids = strings_of(row["workflowIds"]),
+			tags = tags, workflow_ids = ids, search_json_bytes = len(text),
 			choice = .Installable,
 		}
 		if f.own_sources {
@@ -228,7 +236,7 @@ fake_offered :: proc(user: rawptr, a: mem.Allocator) -> ([]pkgcli.Listed_Offer, 
 	source := f.paired
 	if source == nil {
 		problem: string
-		source, problem = fake_listed(f)
+		source, problem = fake_listed(f, f.listing_allocator if f.listing_allocator.procedure != nil else context.temp_allocator)
 		if problem != "" {return nil, problem}
 	}
 	out, err := make([]pkgcli.Listed_Offer, len(source), a)
@@ -256,7 +264,7 @@ fake_install :: proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (st
 		text = kept
 	}
 	f.installed_offer = {texts[0], texts[1], texts[2], texts[3], texts[4], texts[5]}
-	if f.native != nil {return install_reply(f.native, mem.Allocator{procedure = no_memory} if f.deny_reply else a)}
+	if f.native != nil {return install_reply(f.native, f.reply_allocator if f.reply_allocator.procedure != nil else a)}
 	if f.refusal != "" {return "", "", f.refusal, false}
 	if f.installs_change_installed {
 		f.listings[.Installed] = INSTALLED_APP
@@ -815,8 +823,8 @@ pane_without_source :: proc(t: ^testing.T, rows: []pkgcli.Listed_Offer, state: P
 // says why it cannot be installed.
 @(private = "file")
 equal_keys_take_no_source :: proc(t: ^testing.T) -> bool {
-	indexed := pkgcli.Listed_Offer{offer = {"r1", "/a", "app", "workflow", "app", "1.0.0"}, description = "indexed", choice = .Installable}
-	browsed := pkgcli.Listed_Offer{offer = {"", "", "app", "workflow", "app", "1.0.0"}, description = "browsed", choice = .Browse_Only}
+	indexed := pkgcli.Listed_Offer{offer = {"r1", "/a", "app", "workflow", "app", "1.0.0"}, description = "indexed", choice = .Installable, search_json_bytes = 200}
+	browsed := pkgcli.Listed_Offer{offer = {"", "", "app", "workflow", "app", "1.0.0"}, description = "browsed", choice = .Browse_Only, search_json_bytes = 200}
 	for order in ([2][2]pkgcli.Listed_Offer{{indexed, browsed}, {browsed, indexed}}) {
 		rows := order
 		if !pane_without_source(t, rows[:], .Ambiguous, "Ambiguous", "More than one entry has this name.", rows[0].description) {return false}
@@ -853,9 +861,15 @@ indexless_is_browse_only :: proc(t: ^testing.T) -> bool {
 	n: Native
 	if !testing.expect(t, native_open(&n, home, context.allocator)) {return false}
 	defer native_close(&n)
+	f: Fake
+	defer fake_done(&f)
+	rig: Rig
+	if !rig_open(t, &rig, &f) {return false}
+	defer rig_close(&rig)
 	r, opened_reader := reader_open(native_store(&n), context.allocator)
 	if !testing.expect(t, opened_reader) {return false}
-	defer reader_close(r)
+	reader_close(rig.reader)
+	rig.reader = r
 	row, read_ok := only_package(t, r)
 	if !read_ok {return false}
 	testing.expect_value(t, row.name, "app")
@@ -875,7 +889,96 @@ indexless_is_browse_only :: proc(t: ^testing.T) -> bool {
 	testing.expect_value(t, row.state, Package_State.Offered)
 	testing.expect(t, row.offer != 0)
 	testing.expect_value(t, row.registry, "r")
-	return testing.expect_value(t, row.root, fmt.tprintf("%s/c", n.real))
+	if !testing.expect_value(t, row.root, fmt.tprintf("%s/c", n.real)) {return false}
+	return native_search_sizes(t, &rig, &n)
+}
+
+// Compare the paired measurement directly to independently encoded stdout.
+@(private = "file")
+verified_search_size :: proc(t: ^testing.T, n: ^Native, limit: string, nmax: u64, want_rows: int, exact := "") -> (int, bool) {
+	result := pkgcli.run({"search", "--scope", "user", "--output", "json", "--limit", limit}, n.real, n.real)
+	defer pkgcli.outcome_destroy(&result)
+	if !testing.expectf(t, result.code == 0 && strings.has_suffix(result.out, "\n"), "search: %d %s", result.code, result.err) {return 0, false}
+	if exact != "" {testing.expect_value(t, result.out, exact)}
+	rows, found := pkgcli.find_listing({user_scope = true}, n.real, n.real, limit = nmax)
+	defer pkgcli.listing_destroy(rows)
+	if !testing.expect(t, found == .Found && len(rows) == want_rows) {return 0, false}
+	for row in rows {
+		if !testing.expect_value(t, row.search_json_bytes, len(result.out)) {return 0, false}
+	}
+	return len(result.out), true
+}
+
+@(private = "file")
+native_search_sizes :: proc(t: ^testing.T, rig: ^Rig, n: ^Native) -> bool {
+	index := fmt.tprintf("%s/c/registry-index.json", n.real)
+	SMALL :: `{"packages":[{"name":"app","directory":"packages/app","version":"0.1.0","description":"clé/\\\"\b\t\n\f\r\u0001","integrity":{"z":[false,null,2,1.25,{"\u0002":"é"}],"a":true}}]}`
+	EXACT :: `{"packages":[{"addons":[],"backends":[],"dependencies":[],"description":"clé/\\\"\b\t\n\f\r\u0001","directory":"packages/app","integrity":{"a":true,"z":[false,null,2,1.25,{"\u0002":"é"}]},"kind":"workflow","name":"app","plugins":[],"requiredEnvironment":[],"tags":[],"version":"0.1.0","workflowIds":[]}]}` + "\n"
+	if !put_file(t, index, SMALL) {return false}
+	if _, ok := verified_search_size(t, n, "1", 1, 1, EXACT); !ok {return false}
+	tail := strings.builder_make(context.temp_allocator)
+	strings.write_string(&tail, SMALL[:len(SMALL)-2])
+	for i in 1 ..< MAX_ROWS_PER_LISTING {
+		fmt.sbprintf(&tail, `,{{"name":"p%04d","directory":"p%04d","description":"escaped \n é"}}`, i, i)
+	}
+	strings.write_string(&tail, "]}")
+	if !put_file(t, index, strings.to_string(tail)) {return false}
+	if _, ok := verified_search_size(t, n, "1", 1, 1, EXACT); !ok {return false}
+	if _, ok := verified_search_size(t, n, "2049", MAX_ROWS_PER_LISTING, MAX_ROWS_PER_LISTING); !ok {return false}
+	data, listed := settle(t, rig.reader, full = true)
+	if !listed || !testing.expect(t, data != nil && len(data.packages) == MAX_PACKAGES && data.more_packages) {return false}
+	testing.expect_value(t, key_named(data, "p2048"), u64(0))
+
+	PREFIX :: `{"packages":[{"name":"app","directory":"packages/app","version":"0.1.0","description":"`
+	SUFFIX :: `"}]}`
+	if !put_file(t, index, PREFIX + SUFFIX) {return false}
+	base, ok := verified_search_size(t, n, "2049", MAX_ROWS_PER_LISTING, 1)
+	if !ok {return false}
+	// The native Offered stamp watches configuration, so an index-only write
+	// needs an explicit refresh.
+	rig.reader.parts[.Offered].stale = true
+	if !feed(t, rig) || !draw(t, rig) {return false}
+	press(rig, 1304, 32) // Packages
+	if !draw(t, rig) {return false}
+	press(rig, LIST_X, 86) // app
+	if !draw(t, rig) {return false}
+	previous: u64
+	for size in ([3]int{MAX_JSON - 1, MAX_JSON, MAX_JSON + 1}) {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return false}
+		defer virtual.arena_destroy(&arena)
+		a := virtual.arena_allocator(&arena)
+		padding, pad_err := strings.repeat("x", size - base, a)
+		if !testing.expect(t, pad_err == nil && len(padding) == size - base) {return false}
+		input, input_err := strings.concatenate({PREFIX, padding, SUFFIX}, a)
+		if !testing.expect(t, input_err == nil && len(input) <= MAX_JSON) {return false}
+		if !put_file(t, index, input) {return false}
+		bytes, measured := verified_search_size(t, n, "2049", MAX_ROWS_PER_LISTING, 1)
+		if !measured || !testing.expect_value(t, bytes, size) {return false}
+		// The native Offered stamp watches registry configuration. Refresh the
+		// part explicitly after changing only the index, as a user refresh does.
+		rig.reader.parts[.Offered].stale = true
+		if !feed(t, rig) || !draw(t, rig) {return false}
+		merged := rig.reader.merged
+		if !testing.expect(t, merged != nil && len(merged.packages) == 1) {return false}
+		row := &merged.packages[0]
+		if !testing.expect(t, row.name == "app" && row.state == .Offered) {return false}
+		fits := size <= MAX_JSON
+		testing.expectf(t, (row.offer != 0) == fits, "offer availability disagrees with response size %d", size)
+		testing.expect_value(t, install_targets(rig), 1 if fits else 0)
+		if fits {
+			previous = row.offer
+			continue
+		}
+		before, after := strings.builder_make(a), strings.builder_make(a)
+		tree_text(t, n.real, &before)
+		testing.expect(t, previous != 0)
+		testing.expect_value(t, act(rig.reader, VERB_INSTALL, previous), u8(Act_Code.Changed))
+		testing.expect_value(t, rig.hub.queued, 0)
+		tree_text(t, n.real, &after)
+		testing.expect(t, strings.to_string(before) == strings.to_string(after), "the refused install changed the home")
+	}
+	return true
 }
 
 // An installed package whose offer is another version: the pane says that an
@@ -1142,6 +1245,17 @@ install_outcomes :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+Reply_Allocation :: struct {calls, bytes: int}
+
+@(private = "file")
+deny_reply_copy :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	request := (^Reply_Allocation)(data)
+	request.calls += 1
+	request.bytes = size
+	return nil, .Out_Of_Memory
+}
+
 // A command that fails without a word may have committed. The screen says that
 // it does not know, reads both listings again and installs only once. The other
 // replies of the command read as before, and every stream is released once. A
@@ -1156,7 +1270,7 @@ install_reply_publication :: proc(t: ^testing.T) {
 		text:     string,
 		// lost: err is the static text of the package store and no memory is left
 		// for the conversion.
-		lost, committed, unsynced, recovery: bool,
+		lost, committed, unsynced, recovery, deny_copy: bool,
 	}
 	cases := [?]Case {
 		{code = 1, want = .Unknown, text = INSTALL_UNKNOWN},
@@ -1172,12 +1286,21 @@ install_reply_publication :: proc(t: ^testing.T) {
 		{code = 0, err = pkglocal.LOST_UNSYNCED, want = .Done, text = "Installed app 1.0.0. store committed; database not synced; part of the reply was lost", committed = true, unsynced = true},
 		{code = 0, out = REPORT_ONE, err = pkglocal.LOST_COMMITTED, want = .Done, text = "Installed app 1.0.0. changes committed; part of the reply was lost", committed = true},
 	}
-	all: [len(cases) + len(lost)]Case
+	DIAGNOSIS :: "package: missing dependency: lib\n"
+	owned := [?]Case{
+		{code = 1, err = DIAGNOSIS, want = .Failed, text = "recovery required; the diagnosis was lost; check the store", recovery = true, deny_copy = true},
+		{code = 1, err = DIAGNOSIS, want = .Failed, text = "changes were made before the command failed; check the store; the diagnosis was lost", committed = true, deny_copy = true},
+		{code = 1, err = DIAGNOSIS, want = .Failed, text = "recovery required; the diagnosis was lost; check the store", recovery = true, committed = true, deny_copy = true},
+		{code = 1, err = DIAGNOSIS, want = .Failed, text = "The package command failed.", deny_copy = true},
+		{code = 1, err = DIAGNOSIS, want = .Failed, text = "missing dependency: lib", recovery = true, committed = true},
+	}
+	all: [len(cases) + len(lost) + len(owned)]Case
 	copy(all[:], cases[:])
 	for c, i in lost {
 		all[len(cases) + i] = c
 		all[len(cases) + i].lost = true
 	}
+	copy(all[len(cases) + len(lost):], owned[:])
 	for c in all {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
@@ -1201,7 +1324,11 @@ install_reply_publication :: proc(t: ^testing.T) {
 		if !testing.expect(t, oerr == nil && eerr == nil) {return}
 		report = result.out
 
-		f := Fake{listings = #partial {.Offered = OFFER_APP}, native = &result, deny_reply = c.lost}
+		diagnosis := result.err
+		denied: Reply_Allocation
+		f := Fake{listings = #partial {.Offered = OFFER_APP}, native = &result}
+		if c.lost {f.reply_allocator = {procedure = no_memory}}
+		if c.deny_copy {f.reply_allocator = {deny_reply_copy, &denied}}
 		defer fake_done(&f)
 		r, ready := opened(t, &f)
 		if !ready {return}
@@ -1211,6 +1338,14 @@ install_reply_publication :: proc(t: ^testing.T) {
 		key, serial := key_named(data, "app"), data.result.serial
 
 		testing.expect_value(t, act(r, VERB_INSTALL, offer_named(data, "app")), u8(c.want))
+		if c.deny_copy {
+			testing.expect_value(t, denied.calls, 1)
+			testing.expect_value(t, denied.bytes, len("missing dependency: lib"))
+		}
+		if c.code != 0 && !c.lost && c.err != "" {
+			testing.expect(t, raw_data(result.err) == raw_data(diagnosis) && raw_data(diagnosis) in track.allocation_map)
+			testing.expect_value(t, result.err, c.err)
+		}
 		// After the act: it reads Offered itself before it installs.
 		installed, offered := f.calls[.Installed], f.calls[.Offered]
 		status, first := read(r)
@@ -1419,6 +1554,95 @@ install_checks_offer :: proc(t: ^testing.T) {
 		testing.expect_value(t, after.notes[.Offered].problem, CANNOT_READ_PACKAGES)
 	}
 	if !changed_texts_refuse(t) {return}
+	_ = install_search_boundaries(t)
+}
+
+// The paired reader and the independent click reader get separate inputs.
+@(private = "file")
+install_search_boundaries :: proc(t: ^testing.T) -> bool {
+	padding, err := strings.repeat(" ", MAX_JSON + 1 - len(OFFER_APP), context.temp_allocator)
+	if !testing.expect(t, err == nil) {return false}
+	over, concatenate_err := strings.concatenate({OFFER_APP, padding}, context.temp_allocator)
+	if !testing.expect(t, concatenate_err == nil && len(over) == MAX_JSON + 1) {return false}
+	rows := [1]pkgcli.Listed_Offer{{
+		offer = {"r", "/registry", "app", "workflow", "app", "1.0.0"},
+		choice = .Installable,
+	}}
+	f := Fake{paired = rows[:], report = REPORT_ONE}
+	defer fake_done(&f)
+	r, ready := opened(t, &f)
+	if !ready {return false}
+	defer reader_close(r)
+	for size, i in ([2]int{MAX_JSON - 1, MAX_JSON}) {
+		rows[0].search_json_bytes = size
+		f.listings[.Offered] = over[:size]
+		f.stamps[.Offered] += 1
+		if _, ok := settle(t, r, full = true); !ok {return false}
+		token := merged_offer(r, "app")
+		if !testing.expect(t, token != 0) {return false}
+		testing.expect_value(t, act(r, VERB_INSTALL, token), u8(Act_Code.Done))
+		testing.expect_value(t, f.installs, i + 1)
+		testing.expect_value(t, f.installed_offer, rows[0].offer)
+		if _, ok := settle(t, r); !ok {return false}
+	}
+	inconsistent := [2]pkgcli.Listed_Offer{rows[0], {
+		offer = {"r", "/registry", "other", "workflow", "other", "1.0.0"},
+		choice = .Installable, search_json_bytes = MAX_JSON - 1,
+	}}
+	testing.expect(t, !search_response_fits(inconsistent[:]))
+	inconsistent[0].search_json_bytes = 0
+	testing.expect(t, !search_response_fits(inconsistent[:1]))
+	testing.expect(t, !search_response_fits(nil))
+
+	old := merged_offer(r, "app")
+	f.listings[.Offered] = over
+	testing.expect_value(t, act(r, VERB_INSTALL, old), u8(Act_Code.Failed))
+	testing.expect_value(t, string(r.result_text[:r.result_n]), CANNOT_READ_PACKAGES)
+	testing.expect_value(t, f.installs, 2)
+	if _, ok := settle(t, r); !ok {return false}
+
+	rows[0].search_json_bytes = len(over)
+	f.stamps[.Offered] += 1
+	if _, ok := settle(t, r); !ok {return false}
+	testing.expect_value(t, merged_offer(r, "app"), u64(0))
+	before, paired := f.calls, f.offer_reads
+	testing.expect_value(t, act(r, VERB_INSTALL, old), u8(Act_Code.Changed))
+	testing.expect_value(t, act(r, VERB_INSTALL, old & ~u64(0xffff_ffff)), u8(Act_Code.Changed))
+	testing.expect_value(t, f.calls, before)
+	testing.expect_value(t, f.offer_reads, paired)
+	testing.expect_value(t, f.installs, 2)
+	if _, ok := settle(t, r); !ok {return false}
+
+	// An installed-only change and the missing-key retry cannot restore a token.
+	f.listings[.Installed] = `{"packages":[{"name":"other","version":"1.0.0"}]}`
+	f.stamps[.Installed] += 1
+	paired = f.offer_reads
+	status, refreshed := read(r)
+	if !testing.expect(t, (status == .Published || status == .More) && refreshed != nil) {return false}
+	testing.expect(t, key_named(refreshed, "other") != 0)
+	testing.expect_value(t, f.offer_reads, paired)
+	testing.expect_value(t, merged_offer(r, "app"), u64(0))
+	if !testing.expect(t, r.merged != nil && len(r.merged.packages) == 2) {return false}
+	row := &r.merged.packages[0]
+	if !testing.expect_value(t, row.name, "app") {return false}
+	key := row.key
+	row.key = 0 // same retained row as after a failed key allocation
+	f.stamps[.Offered] += 1
+	if _, ok := settle(t, r); !ok {return false}
+	testing.expect(t, package_of(r, key) != nil)
+	testing.expect_value(t, merged_offer(r, "app"), u64(0))
+
+	rows[0].search_json_bytes = MAX_JSON
+	f.listings[.Offered] = over[:MAX_JSON]
+	f.stamps[.Offered] += 1
+	if _, ok := settle(t, r); !ok {return false}
+	token := merged_offer(r, "app")
+	testing.expect(t, token != 0 && token != old)
+	before, paired = f.calls, f.offer_reads
+	testing.expect_value(t, act(r, VERB_INSTALL, old), u8(Act_Code.Changed))
+	testing.expect_value(t, f.calls, before)
+	testing.expect_value(t, f.offer_reads, paired)
+	return testing.expect_value(t, f.installs, 2)
 }
 
 // An offer whose displayed texts changed is another offer: the old click is
@@ -1852,8 +2076,8 @@ install_names_the_listed_source :: proc(t: ^testing.T) {
 // once, whether its copy is used, equal to the rows before, or refused.
 @(private = "file")
 paired_reading_never_mixes :: proc(t: ^testing.T) -> bool {
-	first := [1]pkgcli.Listed_Offer{{offer = {"r", "/a", "app", "workflow", "app", "1.0.0"}, title = "A", choice = .Installable}}
-	second := [1]pkgcli.Listed_Offer{{offer = {"r", "/b", "app", "workflow", "app", "1.0.0"}, title = "B", choice = .Installable}}
+	first := [1]pkgcli.Listed_Offer{{offer = {"r", "/a", "app", "workflow", "app", "1.0.0"}, title = "A", choice = .Installable, search_json_bytes = 100}}
+	second := [1]pkgcli.Listed_Offer{{offer = {"r", "/b", "app", "workflow", "app", "1.0.0"}, title = "B", choice = .Installable, search_json_bytes = 100}}
 	f := Fake{paired = first[:], next_paired = second[:]}
 	defer fake_done(&f)
 	track: mem.Tracking_Allocator
@@ -3232,7 +3456,7 @@ fixtures_fail_loudly :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, built)
 
-	if !refused_snapshot(t) {return}
+	if !refused_snapshot(t) || !fixture_listing_allocations(t) {return}
 
 	r, ready := opened(t, &f)
 	if !ready {return}
@@ -3262,6 +3486,55 @@ fixtures_fail_loudly :: proc(t: ^testing.T) {
 	testing.expect(t, data.notes[.Workflows].ready)
 	testing.expect_value(t, data.graph.problem, "")
 	testing.expect_value(t, len(data.graph.steps), 1)
+}
+
+// Deny exactly one request so a later array can still be allocated.
+@(private = "file")
+fail_one_listing_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	memory := (^Failing)(data)
+	bytes, err := failing_proc(data, mode, size, alignment, old, old_size, location)
+	if memory.failed^ && memory.left^ == 0 {memory.left^ = max(int)}
+	return bytes, err
+}
+
+// The conversion's temporary arrays are separate from the JSON parser and the
+// owned copy. A failure anywhere in the conversion publishes no rows.
+@(private = "file")
+fixture_listing_allocations :: proc(t: ^testing.T) -> bool {
+	TWO :: `{"packages":[{"name":"a","tags":["red","blue"],"workflowIds":["one"]},{"name":"b","tags":["green"],"workflowIds":["two","three"]}]}`
+	for limit in 0 ..= 5 {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return false}
+		defer virtual.arena_destroy(&arena)
+		left, failed := limit, false
+		memory := Failing{virtual.arena_allocator(&arena), &left, &failed}
+		pending := [1]pkgcli.Listed_Offer{{offer = {name = "later"}, search_json_bytes = len(TWO)}}
+		f := Fake{listings = #partial {.Offered = TWO}, next_paired = pending[:], listing_allocator = {fail_one_listing_allocation, &memory}}
+		rows, problem := fake_offered(&f, context.allocator)
+		defer pkgcli.listing_destroy(rows)
+		testing.expect_value(t, f.installs, 0)
+		if limit < 5 {
+			testing.expect(t, failed && rows == nil && f.paired == nil && len(f.next_paired) == 1,
+				"a failed temporary allocation exposed a partial listing")
+			testing.expect_value(t, problem, FAKE_NO_MEMORY)
+			continue
+		}
+		if !testing.expect(t, !failed && left == 0 && problem == "" && len(rows) == 2 && f.next_paired == nil) {return false}
+		testing.expect_value(t, rows[0].offer.name, "a")
+		testing.expect_value(t, rows[1].offer.name, "b")
+		testing.expect(t, slice.equal(rows[0].tags, []string{"red", "blue"}))
+		testing.expect(t, slice.equal(rows[0].workflow_ids, []string{"one"}))
+		testing.expect(t, slice.equal(rows[1].tags, []string{"green"}))
+		testing.expect(t, slice.equal(rows[1].workflow_ids, []string{"two", "three"}))
+	}
+	for text in ([2]string{`{"packages":[{"name":"a"}]}`, `{"packages":[{"name":"a","tags":[],"workflowIds":[]}]}`}) {
+		f := Fake{listings = #partial {.Offered = text}}
+		rows, problem := fake_offered(&f, context.allocator)
+		defer pkgcli.listing_destroy(rows)
+		if !testing.expect(t, problem == "" && len(rows) == 1) {return false}
+		testing.expect(t, len(rows[0].tags) == 0 && len(rows[0].workflow_ids) == 0)
+	}
+	return true
 }
 
 // A rig whose memory runs out after setup gets no snapshot: nothing is read,
@@ -4529,13 +4802,51 @@ arrow_at_an_end_redraws :: proc(t: ^testing.T) {
 			testing.expect(t, !r.sh.dirty)
 			testing.expect_value(t, s.lists[tab].offset, far)
 			selected := s.selected[tab]
+			index := len(keys) - 1 if last else 0
+			key := keys[index]
+			kind := KIND_PACKAGE if tab == .Packages else KIND_WORKFLOW
+			label := fmt.tprintf("pkg%04d", index) if tab == .Packages else fmt.tprintf("flow%04d", key)
+			testing.expect_value(t, selected, key)
+			endpoint_frame(t, &r, kind, key, label, index, far, false)
 			appshell.shell_key(r.sh, {kind = .Down, key_code = code})
 			testing.expect(t, r.sh.dirty)
 			testing.expect_value(t, s.selected[tab], selected)
 			testing.expect_value(t, s.lists[tab].offset, near)
 			if !draw(t, &r) {return}
+			endpoint_frame(t, &r, kind, key, label, index, near, true)
 			appshell.shell_key(r.sh, {kind = .Down, key_code = code})
 			testing.expect(t, !r.sh.dirty)
 		}
 	}
+}
+
+// Check the committed frame against the viewport, fixture row and expected offset.
+@(private = "file")
+endpoint_frame :: proc(t: ^testing.T, r: ^Rig, kind: u8, key: u64, text: string, index: int, offset: i64, visible: bool) {
+	left, top, right, bottom := f64(200), f64(64), f64(520), f64(840)
+	y := top + f64(index * 44) - f64(offset) / 64
+	targets := 0
+	for command in ui.window_commands(&r.sh.scene) {
+		id := u64(command.id)
+		if command.kind != .Target || u8(id >> 56) != kind || id & appshell.MAX_TARGET_KEY != key {continue}
+		targets += 1
+		if !visible {continue}
+		rect, clip := command.rect, command.clip.b
+		actual := [4]f64{
+			max(left, f64(rect.left), f64(clip.x0)),
+			max(top, f64(rect.top), f64(clip.y0)),
+			min(right, f64(rect.left + rect.width), f64(clip.x1)),
+			min(bottom, f64(rect.top + rect.height), f64(clip.y1)),
+		}
+		testing.expect(t, !command.clip.empty, "endpoint target clip is empty")
+		testing.expect_value(t, actual, [4]f64{left, y, right, y + 44})
+	}
+	testing.expectf(t, targets == (1 if visible else 0), "endpoint %s has %d targets, visible: %v", text, targets, visible)
+	if !visible {return}
+	testing.expect(t, y == top if index == 0 else y + 44 == bottom)
+	labels := 0
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if label.text == text && label.baseline.x == left + 24 && label.baseline.y == y + 27 {labels += 1}
+	}
+	testing.expectf(t, labels == 1, "endpoint %s row label drawn %d times", text, labels)
 }

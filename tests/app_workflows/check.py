@@ -11,6 +11,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -42,6 +43,47 @@ WAVE = {"format": "noko-local-v1", "id": "wave", "entryStepId": "start",
             "fanoutDecl": {"items": ["a", "b"], "concurrency": 1}}}]}
 
 
+def package_fields(text):
+    blocks = re.findall(r"(?ms)^Package\s*::\s*struct\s*\{(.*?)^\}", text)
+    require(len(blocks) == 1, "expected one Package struct")
+    body = re.sub(r"//[^\n]*", "", blocks[0]).strip()
+    fields = []
+    names = set()
+    while body:
+        field = re.match(r"((?:\w+\s*,\s*)*\w+)\s*:\s*(\w+)\s*,", body)
+        require(field is not None, "malformed Package field")
+        for name in map(str.strip, field[1].split(",")):
+            require(name not in names, f"duplicate Package field {name}")
+            names.add(name)
+            fields.append((name, field[2]))
+        body = body[field.end():].lstrip()
+    return fields
+
+
+def require_package(source_text, example):
+    want, got = package_fields(source_text), package_fields(example)
+    require(want == got, f"Package fields differ: source {want!r}, example {got!r}")
+
+
+def package_documentation():
+    source_text = (FLOWS / "flows.odin").read_text()
+    doc = (ROOT / "docs/migration/noko-app-workflows.md").read_text()
+    example = "\n".join(re.findall(r"(?ms)^```[^\n]*\n(.*?)^```\s*$", doc))
+    require_package(source_text, example)
+    require_package(source_text, example.replace("offer:", "offer :").replace("registry, root:", "registry, root: // source\n"))
+    before = re.sub(r"(?m)^\s*(offer|offers):[^\n]+\n", "", example).replace("Package :: struct {", "Package :: struct {\n typed: bool,")
+    for changed in (before, re.sub(r"(?m)^\s*offer:[^\n]+\n", "", example),
+                    re.sub(r"(?m)^\s*offers:[^\n]+\n", "", example),
+                    re.sub(r"(?m)(offer:\s*)u64", r"\g<1>bool", example),
+                    example.replace("registry, root:", "registry:")):
+        try:
+            require_package(source_text, changed)
+        except AssertionError as error:
+            require(str(error).startswith("Package fields differ:"), str(error))
+        else:
+            raise AssertionError("Package fields differ: drift control passed")
+
+
 def source():
     """The drawing files do no IO."""
     forbidden = ("catalog", "pkgcli", "pkgstore", "core:os", "core:sys/posix", "approot")
@@ -53,7 +95,8 @@ def source():
             parts = path.replace("../", "").split("/")
             for word in forbidden:
                 require(path != word and word not in parts, f"{name} imports {path!r}")
-    print("source: view.odin and canvas_view.odin import no IO package", flush=True)
+    package_documentation()
+    print("source: Package fields agree, view.odin and canvas_view.odin import no IO package", flush=True)
 
 
 def private(path):
