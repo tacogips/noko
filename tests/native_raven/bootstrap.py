@@ -355,7 +355,11 @@ assert not (blocked / '.raven').is_symlink()
         package = self.project / "testpkg"
         package.mkdir()
         (package / "example.odin").write_text("package testpkg\nfixture :: proc() -> int {return 7}\n")
-        command = (sys.executable, "-B", adapter, "testpkg")
+        copied_adapter = self.project / adapter.relative_to(ROOT)
+        copied_adapter.parent.mkdir(parents=True)
+        shutil.copy2(adapter, copied_adapter)
+        command = (sys.executable, "-B", copied_adapter, "testpkg")
+        self.assertFalse((self.project / "scripts/check_modes.py").exists())
         self.command(*command, "--require", "testpkg")
         result = self.command(*command, "--forbid", "testpkg", code=1)
         self.assertIn("forbidden testpkg", result.stdout)
@@ -383,6 +387,52 @@ assert not (blocked / '.raven').is_symlink()
         before = manifest(decoy)
         self.assertIn("conflicts with expected output", self.command(*command, code=1).stderr)
         self.assertEqual(manifest(decoy), before)
+
+    def test_copied_dependency_adapter_with_root_and_custom_raven(self):
+        relative = Path(".agents/skills/odin-package-design/scripts/deps.py")
+        decoy = self.base / "decoys"
+        decoy.mkdir()
+        trap = decoy / "raven"
+        trap.write_text("#!/bin/sh\ntouch executed-decoy\nexit 78\n")
+        trap.chmod(0o700)
+        env = dict(self.env, PATH=str(decoy) + os.pathsep + self.env["PATH"])
+        for layout in ("root", "custom"):
+            with self.subTest(layout=layout):
+                project = self.project / layout
+                adapter = project / relative
+                adapter.parent.mkdir(parents=True)
+                shutil.copy2(ROOT / relative, adapter)
+                package = project / "testpkg"
+                package.mkdir()
+                (package / "example.odin").write_text("package testpkg\n")
+                source = project if layout == "root" else project / "vendor/custom"
+                (source / "cli").mkdir(parents=True)
+                shutil.copy2(ROOT / "vendor/raven/cli/main.odin", source / "cli/main.odin")
+                if layout == "custom":
+                    (project / ".gitmodules").write_text(
+                        '[submodule "raven"]\n path = vendor/custom\n url = fixture/raven.git\n')
+                command = (sys.executable, "-B", adapter, "testpkg", "--require", "testpkg")
+                self.assertIn("physical executable", self.command(*command, cwd=project, env=env, code=1).stderr)
+                self.assertFalse((project / ".raven").exists())
+                executable = project / "bin/raven"
+                executable.parent.mkdir()
+                executable.symlink_to(trap)
+                self.assertIn("physical executable", self.command(*command, cwd=project, env=env, code=1).stderr)
+                executable.unlink()
+                shutil.copy2(ROOT / "bin/raven", executable)
+                self.assertIn("testpkg", self.command(*command, cwd=project, env=env).stdout)
+                self.assertIn("testpkg", self.command(*command, cwd=project, env=env).stdout)
+                output = project / ".raven"
+                paired = project / "_apalache-out"
+                self.assertTrue(output.is_symlink())
+                self.assertTrue(paired.samefile(output / "_apalache-out"))
+                paired.unlink()
+                paired.symlink_to(decoy)
+                before = manifest(output.resolve())
+                self.assertIn("conflicts with expected output",
+                              self.command(*command, cwd=project, env=env, code=1).stderr)
+                self.assertEqual(manifest(output.resolve()), before)
+                self.assertFalse((project / "executed-decoy").exists())
 
     def test_embedded_audit_and_bindings(self):
         lean = ROOT / "bin/raven-lean"
