@@ -5,6 +5,7 @@ import delegate "../"
 import tp "../../topics"
 import topicstore "../../topics/store"
 import wb "../../workboard"
+import "core:time"
 
 Topic_Observation :: struct {
 	binding: delegate.Topic_Binding,
@@ -109,11 +110,13 @@ reserve_launch :: proc(s: ^Store) -> Status {
 @(private)
 end_launch :: proc(s: ^Store, status: Status, commit := true) -> Status {
 	result := status
-	if commit {
-		result = finish(s, status)
-	} else {
+	if commit && result == .Ok {
+		_, result = execute(s.db, "COMMIT")
+	}
+	if !commit || result != .Ok {
 		_, rollback := execute(s.db, "ROLLBACK")
-		if rollback != .Ok {result = rollback}
+		// A failed rollback leaves the connection unsuitable for retry.
+		if rollback != .Ok {result = .Io}
 	}
 	if sqlite3_busy_timeout(s.db, 2000) != SQLITE_OK {result = .Io}
 	return result
@@ -134,16 +137,26 @@ Insert_Authorized :: struct {
 // never needs a run lock. The returned evidence borrows the temporary arena.
 authorized_insert :: proc(s: ^Store, scope: Topic_Scope, r: Record, l: Launch, state: delegate.State, grant: Launch_Grant) -> ([]string, string, Topic_Result) {
 	args := Insert_Authorized{s = s, r = r, l = l, state = state, grant = grant}
-	fence := Fence{scope = scope, data = &args, action = insert_authorized_locked}
-	fenced(&fence, r.topic)
-	if fence.result.reason != .Allowed {return nil, "", fence.result}
-	return args.shared, args.raw, fence.result
+	// Only the first locked read captures authority. SQLite can contend
+	// with other submissions, progress writes or readers during commit.
+	// Release the topic fence between attempts so edits can proceed.
+	args.grant.binding = {}
+	start := time.tick_now()
+	for {
+		fence := Fence{scope = scope, data = &args, action = insert_authorized_locked}
+		fenced(&fence, r.topic)
+		if fence.result.reason == .Allowed {return args.shared, args.raw, fence.result}
+		if fence.result.status != .Busy || time.tick_since(start) >= 2 * time.Second {
+			return nil, "", fence.result
+		}
+		time.sleep(10 * time.Millisecond)
+	}
 }
 
 @(private)
 insert_authorized_locked :: proc(f: ^Fence) {
 	a := (^Insert_Authorized)(f.data)
-	a.grant.binding = f.result.observed.binding
+	if a.grant.binding.mode == .Invalid {a.grant.binding = f.result.observed.binding}
 	f.result.reason = eligible(f, a.grant.binding)
 	if f.result.reason != .Allowed {return}
 	if !a.grant.explicit || a.s.version != SCHEMA_VERSION ||

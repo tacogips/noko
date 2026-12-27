@@ -22,6 +22,9 @@ Guard_Probe :: struct {
 	probe_insert: bool,
 	edit_in_insert, edit_in_start: tp.Reason,
 	starts: int,
+	writer: ^Store,
+	admissions: int,
+	released: Status,
 }
 
 @(private)
@@ -36,6 +39,10 @@ guard_scope :: proc(t: ^testing.T, probe: ^Guard_Probe, f, policy: Fixture, bot:
 		check_names = proc(data: rawptr) -> delegate.Topic_Reason {return .Allowed},
 		check_grant = proc(data: rawptr, r: Record, l: Launch, grant: Launch_Grant) -> bool {
 			p := (^Guard_Probe)(data)
+			if p.writer != nil {
+				p.admissions += 1
+				if p.admissions == 2 {_, p.released = execute(p.writer.db, "ROLLBACK")}
+			}
 			if p.probe_insert {
 				p.edit_in_insert = ts.apply_default(p.fd, 1, guard_topic(), tp.Pause{}).reason
 			}
@@ -113,6 +120,26 @@ check_topic_start_fences :: proc(t: ^testing.T, s: ^Store, f: Fixture) {
 	testing.expect_value(t, probe.edit_in_start, tp.Reason.Busy)
 	testing.expect_value(t, ts.apply_default(policy.fd, 1, id, tp.Pause{}).reason, tp.Reason.None)
 	testing.expect_value(t, probe.starts, before + 1)
+
+	testing.expect_value(t, ts.apply_default(policy.fd, 1, id, tp.Resume{}).reason, tp.Reason.None)
+	writer, opened := open(f.fd, f.path, .Write)
+	if !testing.expect_value(t, opened, Status.Ok) {return}
+	defer close(&writer)
+	if !testing.expect_value(t, begin(&writer), Status.Ok) {return}
+	probe.writer = &writer
+	probe.released = .Io
+	// Release the competing transaction only when admission checks the
+	// grant a second time. The first SQLite reservation must return Busy.
+	contended := sample("contended", "/w")
+	_, raw, accepted = authorized_insert(s, scope, contended, l, .Queued, {mode = .Hosted, explicit = true})
+	probe.writer = nil
+	testing.expect_value(t, probe.admissions, 2)
+	testing.expect_value(t, probe.released, Status.Ok)
+	testing.expect_value(t, accepted.reason, delegate.Topic_Reason.Allowed)
+	evidence, got := read_grant(s, contended.id)
+	testing.expect(t, got == .Ok && raw == evidence && len(raw) > 0)
+	row, found := get(s, contended.id)
+	testing.expect(t, found == .Ok && row.state == .Queued)
 }
 
 @(private)

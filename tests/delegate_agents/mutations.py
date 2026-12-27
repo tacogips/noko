@@ -141,8 +141,8 @@ MUTANTS = [
        "got, busy := flock_retry(fd, LOCK_EX | LOCK_NB)")],
      [unit("delegate/store", "delegatestore.test_lock_probing", "M7 a shared holder")]),
     ("M8 direct admission ignores a paused topic",
-     [(TOPIC_STORE, "a.grant.binding = f.result.observed.binding\n\tf.result.reason = eligible(f, a.grant.binding)",
-       "a.grant.binding = f.result.observed.binding\n"
+     [(TOPIC_STORE, "if a.grant.binding.mode == .Invalid {a.grant.binding = f.result.observed.binding}\n\tf.result.reason = eligible(f, a.grant.binding)",
+       "if a.grant.binding.mode == .Invalid {a.grant.binding = f.result.observed.binding}\n"
        "\tf.result.reason = .Allowed if a.state == .Starting else eligible(f, a.grant.binding)")],
      [cli("paused_send_direct", "paused local leaves no row", inserted_without_authority)]),
     ("M9 claim ignores current topic authority",
