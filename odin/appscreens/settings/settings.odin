@@ -4,6 +4,8 @@
 // docs/migration/noko-app-instances.md, section 6.5.
 package settings_screen
 
+import "core:mem"
+
 import appmodel "../../appmodel"
 import appshell "../../appshell"
 import lc "../../localconfig"
@@ -31,6 +33,7 @@ Profile_Part :: struct {
 	active:            int,
 	count:             int,
 	names:             [lc.CATALOG_MAX_PROFILES]lc.Profile_Name,
+	generations:       [lc.CATALOG_MAX_PROFILES]u64,
 	has_settings:      bool,
 	settings_revision: u64,
 	color:             lc.Color,
@@ -52,6 +55,7 @@ Workers_Part :: struct {
 Data :: struct {
 	stamp:    u64, // changes when profiles or the store behind them does; from 1
 	profiles: Profile_Part,
+	creation: Create_Readback,
 	workers:  Workers_Part,
 }
 
@@ -62,6 +66,24 @@ VERB_COLOR :: u8(3) // key: key_make(stamp, int(color)), Light, Dark or System
 VERB_WORKERS :: u8(4) // index: enabled << 3 | count, count 1 to 4
 VERB_START :: u8(5) // index 0
 VERB_STOP :: u8(6) // index 0
+
+VERB_CREATE :: u8(7)
+
+#assert(appmodel.ACTION_VALUE_MAX == lc.MAX_NAME)
+
+// A durable commit and its subsequent observation are separate facts.
+Create_Readback :: struct {
+	ticket: u64,
+	match:  bool,
+}
+
+Create_Result :: struct {
+	code:       Code,
+	revision:   i64,
+	generation: u64,
+}
+
+Diagnosis_Status :: enum {Unavailable, Observed, Raced}
 
 Code :: enum u8 {
 	Done,
@@ -80,9 +102,10 @@ Code :: enum u8 {
 Store :: struct {
 	user:     rawptr,
 	observe:  proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
-	diagnose: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, lc.Locator, bool),
+	diagnose: proc(user: rawptr, home: string, seen: ^screenprofiles.Observed, scratch: ^lc.Catalog) -> (lc.Diagnosis, lc.Locator, Diagnosis_Status),
 	legacy:   proc(user: rawptr, home: string) -> bool,
 	change:   proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.Catalog_Reason,
+	create:   proc(user: rawptr, home: string, bootstrap: bool, input: lc.Catalog_Input, a: mem.Allocator) -> Create_Result,
 	// Writes only while the root still selects what seen names.
 	color:    proc(user: rawptr, home: string, seen: lc.Observed_Selection, color: lc.Color) -> lc.Reason,
 	workers:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (ww.Snapshot, webhost.Workers_Fault),

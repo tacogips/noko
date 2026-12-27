@@ -5,6 +5,7 @@ package appmodel
 
 import "core:mem"
 import "core:mem/virtual"
+import "core:sync"
 
 import appservice "../appservice"
 
@@ -35,11 +36,38 @@ problem_text :: proc "contextless" (p: ^Problem) -> string {
 	return string(p.text[:p.n])
 }
 
+ACTION_VALUE_MAX :: 32
+
 Action :: struct {
 	ticket:  u64,
 	section: int,
 	verb:    u8,
 	key:     u64,
+	value:   [ACTION_VALUE_MAX]u8,
+	value_n: u8,
+}
+
+// Posts a bounded value with the action under the same queue lock as hub_post.
+hub_post_value :: proc(h: ^Hub, section: int, verb: u8, key: u64, value: []u8) -> (ticket: u64, ok: bool) {
+	if section < 0 || section >= h.count || len(value) == 0 || len(value) > ACTION_VALUE_MAX {return 0, false}
+	{
+		sync.mutex_lock(&h.mutex)
+		defer sync.mutex_unlock(&h.mutex)
+		if h.stopped || h.next_ticket == max(u64) {return 0, false}
+		used := h.queued + h.running + h.outcome_count
+		when MUTANT == "queue_room" {
+			used = h.queued
+		}
+		if used >= h.room || h.queued >= MAX_ACTIONS {return 0, false}
+		h.next_ticket += 1
+		ticket = h.next_ticket
+		action := Action{ticket = ticket, section = section, verb = verb, key = key}
+		action.value_n = u8(copy(action.value[:], value))
+		h.queue[(h.queue_first + h.queued) % MAX_ACTIONS] = action
+		h.queued += 1
+	}
+	appservice.signal_notify(&h.signal)
+	return ticket, true
 }
 
 Outcome :: struct {

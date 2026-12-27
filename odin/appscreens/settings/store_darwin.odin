@@ -29,10 +29,48 @@ locator :: proc(home, profile: string) -> (lc.Locator, bool) {
 }
 
 @(private = "file")
-diagnose :: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, lc.Locator, bool) {
-	loc, ok := locator(home, profile)
-	if !ok {return {}, {}, false}
-	return lc.diagnose(&loc), loc, true
+diagnose :: proc(user: rawptr, home: string, seen: ^screenprofiles.Observed, scratch: ^lc.Catalog) -> (lc.Diagnosis, lc.Locator, Diagnosis_Status) {
+	loc, ok := locator(home, screenprofiles.active_name(seen))
+	diagnosis: lc.Diagnosis
+	if ok {diagnosis = lc.diagnose(&loc)}
+	buf: [approot.MAX_PATH]u8
+	root, located := screenprofiles.root(home, buf[:])
+	if !located || lc.catalog_observe(root, scratch) != .None || scratch^ != seen.catalog {return {}, {}, .Raced}
+	if !ok {return {}, {}, .Unavailable}
+	return diagnosis, loc, .Observed
+}
+
+@(private = "file")
+create :: proc(user: rawptr, home: string, bootstrap: bool, input: lc.Catalog_Input, a: mem.Allocator) -> Create_Result {
+	buf: [approot.MAX_PATH]u8
+	root, ok := screenprofiles.root(home, buf[:])
+	if !ok {return {code = .Refused}}
+	scratch, err := new(screenprofiles.Observed, a)
+	if err != nil {return {code = .Failed}}
+	defer free(scratch, a)
+	if bootstrap {
+		#partial switch screenprofiles.bootstrap(home, scratch, screenprofiles.release_of(user)) {
+		case .None:
+		case .Exists: return {code = .Stale}
+		case .Busy: return {code = .Busy}
+		case .Uncertain: return {code = .Uncertain}
+		case .Unsafe: return {code = .Refused}
+		case: return {code = .Failed}
+		}
+	}
+	catalog := &scratch.catalog
+	switch lc.catalog_change(root, input, catalog) {
+	case .None:
+		index, found := lc.catalog_find(catalog, input.name)
+		if !found || catalog.members[index].generation == 0 {return {code = .Failed}}
+		return {code = .Done, revision = catalog.revision, generation = catalog.members[index].generation}
+	case .Conflict: return {code = .Stale}
+	case .Busy: return {code = .Busy}
+	case .Uncertain: return {code = .Uncertain}
+	case .Invalid_Operation, .Exhausted: return {code = .Refused}
+	case .IO: return {code = .Failed}
+	}
+	return {code = .Failed}
 }
 
 @(private = "file")
@@ -81,6 +119,7 @@ native_store :: proc() -> Store {
 		diagnose = diagnose,
 		legacy = legacy,
 		change = change,
+		create = create,
 		color = color,
 		workers = workers,
 		command = command,

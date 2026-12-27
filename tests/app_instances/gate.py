@@ -19,6 +19,7 @@ import re
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -26,11 +27,18 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app_shell"))
 import check  # noqa: E402
 import harness  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from check_modes import tool  # noqa: E402
 from check import Box, equal, number, private, require, run_parts  # noqa: E402
 from held import strict_object, strict_value  # noqa: E402
 
 check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
                        ["detail_run", "answered_waits_run", "stale_run", "back_and_forth_run", "full_hub_run"])
+
+check.MODELS["create"] = ("odin/appscreens/settings/create.qnt", [
+    "busy_then_read_run", "uncertain_first_read_run", "stale_run", "refused_run", "coalesced_run",
+])
 
 # The value of the instance's variable. It may never reach the app's data.
 MARKER = "synthetic-private-value-7c1e"
@@ -156,6 +164,25 @@ def model(replay, directory):
     mutant.write_text(text.replace(rule, "not(e.shown) }"))
     check.seeded(directory, mutant, reposts_answered_key)
     print("model: traces replayed and the repeated request violates safe", flush=True)
+    create_model(directory)
+
+
+def create_model(directory):
+    directory = Path(directory).resolve()
+    proof = check.ROOT / "odin/appscreens/settings/proofs/Create.lean"
+    require(not re.search(r"\b(sorry|admit|native_decide|unsafe|partial|axiom)\b", proof.read_text()),
+            "creation proof contains a hole or a new axiom")
+    raven = check.ROOT / ".raven/raven"
+    subprocess.run([raven, "lean", "prove", proof], check=True, cwd=check.ROOT)
+    source = check.ROOT / check.MODELS["create"][0]
+    subprocess.run([raven, "quint", "check", source], check=True, cwd=check.ROOT)
+    binary = directory / "create-replay"
+    subprocess.run(["odin", "build", "tests/app_instances/create_replay", "-vet", tool(),
+                    f"-out:{binary}"], check=True, cwd=check.ROOT)
+    traces = check.traces_of("create", directory / "create")
+    replay_home = Box(directory, "create-replay-home")
+    result = replay_home.run(binary, *traces)
+    check.require_replayed(result, traces)
 
 
 def drive(box, driver, mode):
@@ -537,6 +564,99 @@ def records_part(directory, driver):
     equal(lines, RECORDS + steps_expected(), "records and steps under refused memory")
 
 
+def profile_image(home):
+    """Record the private files and directory entries without writing anything."""
+    paths = sorted(home.rglob("*"))
+    result = {}
+    for path in paths:
+        info = path.lstat()
+        permissions = stat.S_IMODE(info.st_mode)
+        if stat.S_ISDIR(info.st_mode):
+            equal(permissions, 0o700, f"{path.name} directory permissions")
+            content = None
+        else:
+            require(stat.S_ISREG(info.st_mode), f"unexpected entry {path}")
+            equal(permissions, 0o600, f"{path.name} file permissions")
+            content = path.read_bytes()
+        result[str(path.relative_to(home))] = (info.st_ino, permissions, info.st_mtime_ns, content)
+    return result
+
+
+def profile_line(step, catalog, active, name, generation, settings=0, color="Unset"):
+    return dict(step=step, catalog=catalog, active=active, name=name, generation=generation,
+                settings=settings, color=color, runs="runs" if settings else "",
+                artifacts="artifacts" if settings else "")
+
+
+def profile_bootstrap_part(directory, driver, fault_driver=None):
+    box = Box(Path(directory), "profile-bootstrap")
+    screen, _ = drive(box, driver, "profile_bootstrap_reopen")
+    require(len(screen) == 6, f"wrong number of Settings records {screen}")
+    generation = number(screen[1]["generation"])
+    require(generation != 0, "work used the original store")
+    equal(screen, [
+        profile_line("created", 1, "default", "default", 0, 1),
+        profile_line("created", 1, "default", "work", generation),
+        profile_line("selected", 2, "work", "default", 0),
+        profile_line("selected", 2, "work", "work", generation, 1),
+        profile_line("dark", 2, "work", "default", 0),
+        profile_line("dark", 2, "work", "work", generation, 2, "Dark"),
+    ], "Settings bootstrap, selection and appearance")
+
+    before = profile_image(box.home)
+    independent, _ = drive(box, driver, "profile_read")
+    equal(independent, [
+        profile_line("read", 2, "work", "default", 0, 1),
+        profile_line("read", 2, "work", "work", generation, 2, "Dark"),
+    ], "independent catalog and settings after bootstrap")
+    reopened, _ = drive(box, driver, "profile_reopen")
+    equal(reopened, [dict(line, step="reopened") for line in screen[-2:]], "Settings after process relaunch")
+    equal(profile_image(box.home), before, "profile storage during read-only relaunch")
+
+    ready, _ = drive(box, driver, "profile_ready_create")
+    require(len(ready) == 3, f"wrong number of Ready creation records {ready}")
+    new_generation = number(ready[1]["generation"])
+    require(new_generation not in (0, generation), "Ready creation reused a generation")
+    equal(ready, [
+        profile_line("ready-create", 3, "work", "default", 0),
+        profile_line("ready-create", 3, "work", "next", new_generation),
+        profile_line("ready-create", 3, "work", "work", generation, 2, "Dark"),
+    ], "creation with an active edited profile")
+    independent, _ = drive(box, driver, "profile_read")
+    equal(independent, [
+        profile_line("read", 3, "work", "default", 0, 1),
+        profile_line("read", 3, "work", "next", new_generation, 1),
+        profile_line("read", 3, "work", "work", generation, 2, "Dark"),
+    ], "independent catalog and settings after Ready creation")
+    if fault_driver:
+        failed, _ = drive(box, fault_driver, "profile_rename")
+        equal(failed, [{"action": "create", "code": "Failed"}], "failure before rename")
+        unchanged, _ = drive(box, driver, "profile_read")
+        equal(unchanged, independent, "catalog after pre-rename failure")
+        uncertain, _ = drive(box, fault_driver, "profile_sync")
+        equal(uncertain, [{"action": "create", "code": "Uncertain"}], "uncertain directory sync")
+        visible, _ = drive(box, driver, "profile_read")
+        require(len(visible) == 4, f"wrong uncertain publication {visible}")
+        generation_fault = number(visible[1]["generation"])
+        require(generation_fault not in (0, generation, new_generation), "uncertain publication reused a generation")
+        equal(visible, [
+            dict(independent[0], catalog=4),
+            profile_line("read", 4, "work", "fault", generation_fault, 1),
+            dict(independent[1], catalog=4),
+            dict(independent[2], catalog=4),
+        ], "readback after uncertain publication")
+    print("profile bootstrap: cancelled, created, selected, edited, reopened and created on Ready", flush=True)
+
+
+def profile_bootstrap_with_faults(directory, driver):
+    records, _ = drive(Box(directory, "profile-records"), driver, "profile_records")
+    equal(records, [profile_line("created", 1, "default", "work", 9, 1)], "creation record allocation sweep")
+    fault_driver = directory / "profile-fault-driver"
+    subprocess.run(["odin", "build", "tests/app_instances/driver", "-vet", tool(),
+                    "-define:LOCALCONFIG_FAULTS=true", f"-out:{fault_driver}"], cwd=check.ROOT, check=True)
+    profile_bootstrap_part(directory, driver, fault_driver)
+
+
 def entry_part(directory, noko_app):
     box = Box(directory, "entry")
     out = box.run(noko_app, "--help").stdout
@@ -553,6 +673,7 @@ def run(driver, noko_app, noko, directory):
         "instances": lambda: instances_part(directory, driver, noko),
         "stop": lambda: stop_part(directory, driver, noko),
         "profiles": lambda: profiles_part(directory, driver, noko),
+        "profile-bootstrap": lambda: profile_bootstrap_with_faults(directory, driver),
         "workers": lambda: workers_part(directory, driver, noko),
         "entry": lambda: entry_part(directory, noko_app),
         "records": lambda: records_part(directory, driver),
@@ -564,4 +685,5 @@ def run(driver, noko_app, noko, directory):
 
 if __name__ == "__main__":
     command, *arguments = sys.argv[1:]
-    {"source": source, "model": model, "run": run}[command](*arguments)
+    {"source": source, "model": model, "run": run, "profile-bootstrap": profile_bootstrap_part,
+     "profile-create-model": create_model}[command](*arguments)

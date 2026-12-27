@@ -23,7 +23,7 @@ import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import window "../../../vendor/emaki/odin/gekko/window"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 
-@(private = "file")
+@(private)
 Fake :: struct {
 	state:          screenprofiles.State,
 	names:          [dynamic]string, // ascending
@@ -40,6 +40,7 @@ Fake :: struct {
 	served:         string, // the profile of the host, "" for default
 	generation:     u64, // of every catalog member
 	diagnose_calls: int,
+	diagnose_raced: bool,
 	change_calls:   int,
 	op:             lc.Catalog_Op,
 	op_revision:    i64,
@@ -57,7 +58,7 @@ Fake :: struct {
 	after:          After, // what the next commands do to the session
 }
 
-@(private = "file")
+@(private)
 After :: enum u8 {
 	Keep,
 	Clear, // the host is gone: the session is cleared
@@ -65,7 +66,7 @@ After :: enum u8 {
 	Refuse, // the host is not the observed one
 }
 
-@(private = "file")
+@(private)
 name_of :: proc(s: string) -> lc.Profile_Name {
 	name, _ := lc.profile_name(s)
 	return name
@@ -92,16 +93,18 @@ fake_observe :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) 
 }
 
 @(private = "file")
-fake_diagnose :: proc(user: rawptr, home, profile: string) -> (d: lc.Diagnosis, at: lc.Locator, ok: bool) {
+fake_diagnose :: proc(user: rawptr, home: string, seen: ^screenprofiles.Observed, scratch: ^lc.Catalog) -> (d: lc.Diagnosis, at: lc.Locator, status: Diagnosis_Status) {
+	profile := screenprofiles.active_name(seen)
 	f := (^Fake)(user)
 	f.diagnose_calls += 1
+	if f.diagnose_raced {return {}, {}, .Raced}
 	d.has_settings = true
 	d.settings.revision = f.settings
 	d.settings.color = f.color
 	d.status[.Run_Store] = .Ready
 	d.status[.Artifact_Root] = .Missing
 	at.name_n = u8(copy(at.name[:], profile))
-	return d, at, true
+	return d, at, .Observed
 }
 
 @(private = "file")
@@ -180,7 +183,7 @@ fake_command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c:
 	return .None
 }
 
-@(private = "file")
+@(private)
 store_of :: proc(f: ^Fake) -> Store {
 	return {
 		user = f,
@@ -194,7 +197,7 @@ store_of :: proc(f: ^Fake) -> Store {
 	}
 }
 
-@(private = "file")
+@(private)
 fake_make :: proc(names: []string, active := "default", a := context.allocator) -> (Fake, bool) {
 	f := Fake{state = .Ready, active = active, revision = 5, settings = 7, color = .Dark, fault = .Not_Running, observation = 1}
 	f.names = make([dynamic]string, a)
@@ -209,7 +212,7 @@ fake_make :: proc(names: []string, active := "default", a := context.allocator) 
 }
 
 // Allocates from backing until left runs out.
-@(private = "file")
+@(private)
 Limited :: struct {
 	backing: mem.Allocator,
 	left:    int, // allocations that still succeed
@@ -237,23 +240,23 @@ limited_proc :: proc(
 	return l.backing.procedure(l.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-@(private = "file")
+@(private)
 limited :: proc(l: ^Limited) -> mem.Allocator {
 	return {procedure = limited_proc, data = l}
 }
 
-@(private = "file")
+@(private)
 fake_done :: proc(f: ^Fake) {
 	delete(f.names)
 }
 
-@(private = "file")
+@(private)
 Read :: struct {
 	status: appmodel.Read_Status,
 	data:   ^Data, // nil unless published
 }
 
-@(private = "file")
+@(private)
 read :: proc(r: ^Reader) -> (out: Read) {
 	draft := appmodel.Draft{allocator = context.temp_allocator}
 	problem: appmodel.Problem
@@ -275,7 +278,7 @@ no_memory :: proc(
 }
 
 // A read whose snapshot cannot be made.
-@(private = "file")
+@(private)
 read_broken :: proc(r: ^Reader) -> appmodel.Read_Status {
 	draft := appmodel.Draft{allocator = {procedure = no_memory}}
 	problem: appmodel.Problem
@@ -350,10 +353,12 @@ absent_profiles :: proc(t: ^testing.T) {
 	testing.expect_value(t, name_at(part, 0), "default")
 	testing.expect(t, !part.has_settings)
 	testing.expect_value(t, f.diagnose_calls, 0)
+	create_transport_cases(t)
 }
 
 @(test)
 busy_keeps_profiles :: proc(t: ^testing.T) {
+	create_reader_cases(t)
 	f, built := fake_make({"default", "work"})
 	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
@@ -740,7 +745,7 @@ workers_commands :: proc(t: ^testing.T) {
 
 // ---- the screen in a shell ---------------------------------------------------
 
-@(private = "file")
+@(private)
 Rig :: struct {
 	hub:    ^appmodel.Hub,
 	reader: ^Reader,
@@ -748,7 +753,7 @@ Rig :: struct {
 }
 
 // False without memory, with nothing left to close. The fake must outlive the rig.
-@(private = "file")
+@(private)
 rig_open :: proc(r: ^Rig, f: ^Fake, a := context.allocator) -> bool {
 	r^ = {}
 	// No worker runs, so the source is never opened; feed does its work.
@@ -773,26 +778,26 @@ rig_open :: proc(r: ^Rig, f: ^Fake, a := context.allocator) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 rig_close :: proc(r: ^Rig) {
 	appshell.shell_destroy(r.sh)
 	appmodel.hub_destroy(r.hub)
 	reader_close(r.reader)
 }
 
-@(private = "file")
+@(private)
 turn :: proc(r: ^Rig) {
 	_ = appshell.shell_turn({phase = .Live}, r.sh)
 }
 
-@(private = "file")
+@(private)
 feed :: proc(t: ^testing.T, r: ^Rig, broken := false) {
 	observe_read(t, r, broken)
 	turn(r)
 }
 
 // What the worker does for one read; the screen has not taken it yet.
-@(private = "file")
+@(private)
 observe_read :: proc(t: ^testing.T, r: ^Rig, broken := false) {
 	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
 	if !testing.expect(t, ok) {return}
@@ -804,7 +809,7 @@ observe_read :: proc(t: ^testing.T, r: ^Rig, broken := false) {
 
 // The oldest queued action, run by the reader.
 // Delivers the results and leaves a published snapshot for later.
-@(private = "file")
+@(private)
 turn_result_only :: proc(r: ^Rig) {
 	for {
 		outcome, ok := appmodel.model_outcome(&r.sh.model)
@@ -814,7 +819,7 @@ turn_result_only :: proc(r: ^Rig) {
 	}
 }
 
-@(private = "file")
+@(private)
 run_queued :: proc(t: ^testing.T, r: ^Rig) -> Code {
 	action, ok := appmodel.hub_begin_action(r.hub)
 	if !testing.expect(t, ok) {return .Failed}
@@ -823,25 +828,25 @@ run_queued :: proc(t: ^testing.T, r: ^Rig) -> Code {
 	return Code(code)
 }
 
-@(private = "file")
+@(private)
 draw :: proc(t: ^testing.T, r: ^Rig, width: f64 = 1380) {
 	pixels, err := appshell.shell_capture(r.sh, width, 840, 1)
 	testing.expect_value(t, err, paint.Error.None)
 	paint.release(&pixels)
 }
 
-@(private = "file")
+@(private)
 press :: proc(r: ^Rig, x, y: f64) {
 	appshell.shell_pointer(r.sh, {kind = .Down, x = x, y = y})
 	appshell.shell_pointer(r.sh, {kind = .Up, x = x, y = y})
 }
 
-@(private = "file")
+@(private)
 state_of :: proc(r: ^Rig) -> ^Screen_State {
 	return (^Screen_State)(r.sh.states[0])
 }
 
-@(private = "file")
+@(private)
 drawn :: proc(r: ^Rig, text: string) -> bool {
 	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
 		if label.text == text {return true}
@@ -869,6 +874,7 @@ select_second :: proc(t: ^testing.T, r: ^Rig) {
 
 @(test)
 remove_flow :: proc(t: ^testing.T) {
+	create_view_cases(t)
 	f, built := fake_make({"default", "work"})
 	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
@@ -1891,12 +1897,12 @@ profile_selection_searches_once :: proc(t: ^testing.T) {
 
 // ---- a real profile folder ---------------------------------------------------
 
-@(private = "file")
+@(private)
 cpath :: proc(s: string) -> cstring {
 	return strings.clone_to_cstring(s, context.temp_allocator)
 }
 
-@(private = "file")
+@(private)
 make_dir :: proc(t: ^testing.T, path: string) -> bool {
 	spelled, err := strings.clone_to_cstring(path, context.temp_allocator)
 	if !testing.expect(t, err == nil && path != "") {return false}
@@ -1947,7 +1953,7 @@ make_home :: proc(a: mem.Allocator) -> (home: string, made: bool) {
 }
 
 // Runs with a new home, or not at all.
-@(private = "file")
+@(private)
 with_home :: proc(a: mem.Allocator, user: rawptr, run: proc(user: rawptr, home: string)) -> bool {
 	home, made := make_home(a)
 	if !made {return false}
@@ -1957,6 +1963,10 @@ with_home :: proc(a: mem.Allocator, user: rawptr, run: proc(user: rawptr, home: 
 
 @(test)
 native_profiles :: proc(t: ^testing.T) {
+	testing.expect(t, with_home(context.temp_allocator, t, native_create_case), "no private create HOME")
+	testing.expect(t, with_home(context.temp_allocator, t, native_create_race), "no private race HOME")
+	testing.expect(t, with_home(context.temp_allocator, t, native_create_close_refused), "no private close HOME")
+	testing.expect(t, with_home(context.temp_allocator, t, native_create_invalid_roots), "no private refused HOME")
 	// A home whose copy fails starts nothing.
 	calls := 0
 	count :: proc(user: rawptr, home: string) {(^int)(user)^ += 1}
@@ -2082,12 +2092,12 @@ native_case :: proc(user: rawptr, home: string) {
 	testing.expect(t, posix.chmod(cpath(root), transmute(posix.mode_t)u16(0o700)) == .OK)
 }
 
-@(private = "file")
+@(private)
 Releases :: struct {
 	count, refuse, failures: int,
 }
 
-@(private = "file")
+@(private)
 release_counted :: proc(user: rawptr, fd: i32) -> bool {
 	r := (^Releases)(user)
 	r.count += 1
