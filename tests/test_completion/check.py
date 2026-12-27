@@ -7,6 +7,7 @@ usage: python -B tests/test_completion/check.py
 from pathlib import Path
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -706,6 +707,39 @@ def run_shell_case(task_name, script, selections, target, text, status, force_ac
 
 
 class ShellTaskBodies(unittest.TestCase):
+    def test_wrapped_build_routes_only_the_exact_prefix(self):
+        task_name = "google-auth"
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
+        separator = "build -- odin build"
+        wrappers = [line.strip() for line in tasks[f"verify:{task_name}"]["run"].splitlines()
+                    if line.lstrip().startswith("python -IB ") and f"{separator} odin/cmd/noko " in line]
+        self.assertEqual(len(wrappers), 1, wrappers)
+        wrapper = wrappers[0]
+        self.assertEqual(wrapper.count(separator), 1)
+        helper = shlex.split(wrapper)[2]
+        malformed = wrapper.replace(separator, "build --bad odin build", 1)
+        self.assertNotEqual(malformed, wrapper)
+        mode = MODES[0]
+        setup = f'd="$RAVEN_RUN_DIR"\nmode={mode}\nmkdir "$d/$mode"\n'
+        for line, delimiter in ((wrapper, "--"), (malformed, "--bad")):
+            with self.subTest(delimiter=delimiter):
+                done, tree, events, _, _ = run_shell_case(
+                    task_name, setup + line + "\n", (), 0, "", 0, force_accept=False)
+                output = str(tree / "run" / mode / "noko")
+                build_args = ["build", "odin/cmd/noko", "-vet", "-vet-packages:main,connector_google",
+                              f"-o:{mode}", f"-out:{output}"]
+                args = ["-IB", helper, "build", delimiter, "odin", *build_args]
+                check = dict(command="python", args=args, cwd=str(tree), kind="check")
+                if delimiter == "--":
+                    self.assertEqual(done.returncode, 0, (done.stdout, done.stderr, events))
+                    self.assertEqual(events, [check, dict(command="odin", args=build_args, cwd=str(tree),
+                                                          kind="build", output=output)])
+                    self.assertEqual(done.stderr, "")
+                else:
+                    self.assertNotEqual(done.returncode, 0, events)
+                    self.assertEqual(events, [check, dict(check, kind="unexpected")])
+                    self.assertEqual(done.stderr, f"unexpected offline command: python {args!r}\n")
+
     def assert_traversal(self, task_name, selections, observed, expected_exit, reached, terminal):
         done, tree, events, _, streams = observed
         self.assertEqual(done.returncode, expected_exit, (done.stdout, done.stderr, events))

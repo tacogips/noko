@@ -6,6 +6,7 @@ part compiles the real Noko once and delivers it to two isolated consumers.
 Contract: docs/migration/noko-speed-build-ownership.md.
 """
 
+import ast
 import contextlib
 import dataclasses
 import errno
@@ -22,6 +23,7 @@ import time
 import tomllib
 from collections import Counter
 from pathlib import Path
+from textwrap import dedent
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -1791,6 +1793,127 @@ def inventory_controls(text):
         require(changed != text and mise_inventory(changed), f"the inventory accepted {name}")
 
 
+SHELL_FIXTURE = "test_completion/check.py"
+MOCK_DISPATCH = (
+    '    if script == "scripts/noko_artifact.py" and args[:6] == ["-IB", script, "build", "--", "odin", "build"]:\n'
+    '        os.execv(str(tree / "bin/odin"), args[4:])\n'
+)
+
+
+def mock_dispatch_error(source):
+    """Check that the one credited helper reference is the fake Odin dispatch."""
+    try:
+        outer = ast.parse(source)
+    except SyntaxError:
+        return "invalid fixture Python"
+    assignments = []
+    for statement in outer.body:
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, (ast.AnnAssign, ast.AugAssign)):
+            targets = [statement.target]
+        else:
+            continue
+        if any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "SHELL_DOUBLE"
+               for target in targets for node in ast.walk(target)):
+            assignments.append(statement)
+    if len(assignments) != 1:
+        return "expected one top-level SHELL_DOUBLE assignment"
+    statement = assignments[0]
+    if (not isinstance(statement, ast.Assign) or len(statement.targets) != 1
+            or not isinstance(statement.targets[0], ast.Name)
+            or not isinstance(statement.value, ast.Constant) or not isinstance(statement.value.value, str)):
+        return "expected a literal SHELL_DOUBLE string"
+    embedded = statement.value.value
+    try:
+        inner = ast.parse(embedded)
+    except SyntaxError:
+        return "invalid embedded Python"
+    literal = ast.get_source_segment(source, statement.value)
+    if (source.count(MOCK_DISPATCH) != 1 or literal.count(MOCK_DISPATCH) != 1
+            or embedded.count(MOCK_DISPATCH) != 1):
+        return "expected one exact dispatch guard in the fixture and in SHELL_DOUBLE"
+    expected = ast.dump(ast.parse(dedent(MOCK_DISPATCH)).body[0])
+    lines = embedded.splitlines(keepends=True)
+    if not any(isinstance(node, ast.If) and ast.dump(node) == expected
+               and "".join(lines[node.lineno - 1:node.end_lineno]) == MOCK_DISPATCH
+               for node in ast.walk(inner)):
+        return "dispatch guard must be an if with a single fake Odin exec"
+    return None
+
+
+def script_inventory(sources):
+    """Return the first mismatch in the routed source inventory, if any."""
+    error = (mock_dispatch_error(sources[SHELL_FIXTURE]) if SHELL_FIXTURE in sources
+             else "missing fixture")
+    if error:
+        return f"mock dispatch in {SHELL_FIXTURE}: {error}"
+    found = sorted(path for path, source in sources.items()
+                   if source.count("noko_artifact.py") > int(path == SHELL_FIXTURE)
+                   or source.count("noko_artifact.command("))
+    if found != sorted(ROLLOUT_SCRIPTS):
+        difference = ", ".join(map(repr, sorted(set(found) ^ set(ROLLOUT_SCRIPTS))))
+        return f"routed scripts differ: {{{difference}}}"
+    return None
+
+
+def script_inventory_controls(sources):
+    fixture = sources[SHELL_FIXTURE]
+    manifest_path = "workflow_manifest/gate.sh"
+    manifest = sources[manifest_path]
+    new_python, new_shell = "inventory_control/check.py", "inventory_control/gate.sh"
+    require(new_python not in sources and new_shell not in sources, "script inventory control paths already exist")
+    argv = ('subprocess.run(["python", "-IB", "scripts/noko_artifact.py", '
+            '"build", "--", "odin", "build", "odin/cmd/noko"], check=True)\n')
+    factory = ('import noko_artifact\n'
+               'subprocess.run(noko_artifact.command(["odin", "build", "odin/cmd/noko"]), check=True)\n')
+    prefix = "python -IB scripts/noko_artifact.py build -- "
+    unwrapped = edited_source(manifest, prefix, "")
+    wrapped = next(line for line in manifest.splitlines() if line.lstrip().startswith(prefix))
+    for changes, paths in (
+        ({new_python: argv}, [new_python]),
+        ({new_shell: wrapped + "\n"}, [new_shell]),
+        ({SHELL_FIXTURE: edited_source(fixture, 'SHELL_DOUBLE = r"""', argv + 'SHELL_DOUBLE = r"""')},
+         [SHELL_FIXTURE]),
+        ({SHELL_FIXTURE: edited_source(fixture, 'if __name__ == "__main__":\n',
+                                      factory + 'if __name__ == "__main__":\n')}, [SHELL_FIXTURE]),
+        ({SHELL_FIXTURE: edited_source(fixture, 'tree = Path(os.environ["SHELL_TEST_TREE"])\n',
+                                      argv + 'tree = Path(os.environ["SHELL_TEST_TREE"])\n')}, [SHELL_FIXTURE]),
+        ({manifest_path: unwrapped}, [manifest_path]),
+        ({manifest_path: unwrapped, new_python: argv}, [new_python, manifest_path]),
+    ):
+        expected = "routed scripts differ: {" + ", ".join(map(repr, paths)) + "}"
+        actual = script_inventory({**sources, **changes})
+        require(actual == expected, f"script inventory control for {paths}: expected {expected}, found {actual}")
+
+    exact_guard = "expected one exact dispatch guard in the fixture and in SHELL_DOUBLE"
+    for name, changed, diagnosis in (
+        ("removed guard", edited_source(fixture, MOCK_DISPATCH, ""), exact_guard),
+        ("duplicate guard", edited_source(fixture, MOCK_DISPATCH, MOCK_DISPATCH * 2), exact_guard),
+        ("changed prefix", edited_source(fixture, '["-IB", script, "build", "--", "odin", "build"]',
+                                        '["-IB", script, "build", "--bad", "odin", "build"]'), exact_guard),
+        ("changed fake target", edited_source(fixture, 'str(tree / "bin/odin"), args[4:]',
+                                             'str(tree / "bin/python"), args[4:]'), exact_guard),
+        ("changed argv slice", edited_source(fixture, 'str(tree / "bin/odin"), args[4:]',
+                                            'str(tree / "bin/odin"), args[5:]'), exact_guard),
+        ("extra guard statement", edited_source(fixture, MOCK_DISPATCH, MOCK_DISPATCH + "        pass\n"),
+         "dispatch guard must be an if with a single fake Odin exec"),
+        ("guard inside a string", edited_source(fixture, MOCK_DISPATCH,
+                                                "    '''\n" + MOCK_DISPATCH + "    '''\n"),
+         "dispatch guard must be an if with a single fake Odin exec"),
+        ("duplicate assignment", fixture + '\nSHELL_DOUBLE = ""\n',
+         "expected one top-level SHELL_DOUBLE assignment"),
+    ):
+        expected = f"mock dispatch in {SHELL_FIXTURE}: {diagnosis}"
+        actual = script_inventory({**sources, SHELL_FIXTURE: changed})
+        require(actual == expected, f"script inventory control for {name}: expected {expected}, found {actual}")
+
+
+def edited_source(source, anchor, replacement):
+    require(source.count(anchor) == 1 and anchor != replacement, f"invalid script inventory control anchor {anchor!r}")
+    return source.replace(anchor, replacement, 1)
+
+
 def wired_sites():
     """Every eligible mise build and the pilot go through the helper."""
     prefix = "python -IB scripts/noko_artifact.py build -- "
@@ -1826,14 +1949,15 @@ def wired_sites():
         script = [line.strip() for line in tomllib.load(handle)["tasks"]["build:noko"]["run"].splitlines()]
     require(any(script[at:at + len(opted_in)] == opted_in for at in range(len(script))),
             "build:noko does not elect the session build")
-    pilot = (ROOT / "tests" / "graphql_manager" / "check.py").read_text()
+    tests = ROOT / "tests"
+    sources = {str(path.relative_to(tests)): path.read_text()
+               for pattern in ROLLOUT_PATTERNS for path in tests.rglob(pattern)
+               if path.parent.name != "noko_artifact"}
+    pilot = sources.get("graphql_manager/check.py", "")
     require('noko_artifact.command(["odin", "build", "odin/cmd/noko"' in pilot, "the pilot is not wired")
-    scripts = [path for pattern in ROLLOUT_PATTERNS for path in (ROOT / "tests").rglob(pattern)
-               if path.parent.name != "noko_artifact"]
-    routed = [path for path in scripts
-              if any(word in path.read_text() for word in ("noko_artifact.py", "noko_artifact.command("))]
-    found = sorted(str(path.relative_to(ROOT / "tests")) for path in routed)
-    require(found == sorted(ROLLOUT_SCRIPTS), f"routed scripts differ: {set(found) ^ set(ROLLOUT_SCRIPTS)}")
+    error = script_inventory(sources)
+    require(error is None, error)
+    script_inventory_controls(sources)
 
 
 def real_consumers(scratch):
