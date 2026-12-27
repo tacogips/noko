@@ -371,9 +371,11 @@ def copy_checkout(name, piece):
             staged.rmdir()
             isolated_output(target)
             require_clean(target, head)
+            # A contender may inspect the reservation as soon as the lock is released.
+            require_reservation()
+            git("checkout", "-q", "-B", branch, head, cwd=target)
 
         require_reservation()
-        git("checkout", "-q", "-B", branch, head, cwd=target)
         configured = check_build_destination(target)
         require_reservation()
         setup = rw.raven_setup(target)
