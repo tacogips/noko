@@ -11,7 +11,9 @@ import sys
 
 import check
 from collection import control_observation
-from collection_verify import check_modes
+
+sys.path.insert(0, str(check.ROOT / "scripts"))
+import check_modes  # noqa: E402
 
 MUTANTS = {
     "address": ("CONNECTOR_MUTANT=address_unchecked", ["address_refused", "redirect_private"]),
