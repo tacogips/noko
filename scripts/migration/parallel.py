@@ -30,7 +30,9 @@ MAX_LOAD_CHARS = 32
 POLL_SECONDS = 0.2
 MAX_DEPTH = 8
 TOOLING = ("scripts/migration/features.py", "scripts/migration/run_workflow.py",
+           "scripts/migration/durable.py", "scripts/check-workflow-roles.py",
            "scripts/odin_paths.py")
+TEMPLATE = Path(".riela/workflows/noko-flowrun")
 PREPARE_CODE = """
 import os, sys, tempfile
 from pathlib import Path
@@ -184,6 +186,37 @@ def clone_pinned(src, dest, commit, chain=()):
         raise Failure(f"{dest} is not clean")
 
 
+def stage_template(source, workspace):
+    """Stage only the offline workflow definition inputs omitted by Git."""
+    src = source / TEMPLATE
+    dst = workspace / TEMPLATE
+    for directory in (src.parent.parent, src.parent, src, src / "nodes", src / "prompts"):
+        if directory.is_symlink() or not directory.is_dir():
+            raise Failure(f"missing or nonphysical workflow template directory {directory}")
+    if os.path.lexists(dst) or any(path.is_symlink() for path in (dst.parent.parent, dst.parent)):
+        raise Failure(f"workflow template destination is not unused: {dst}")
+
+    definition = src / "workflow.json"
+    if definition.is_symlink() or not definition.is_file():
+        raise Failure(f"missing or nonphysical workflow template input {definition}")
+    try:
+        nodes = [Path(node["nodeFile"]) for node in json.loads(definition.read_text())["nodes"]]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Failure(f"invalid workflow template at {definition}: {exc}") from exc
+    if not nodes or any(path.parent != Path("nodes") or path.suffix != ".json" for path in nodes):
+        raise Failure(f"invalid workflow template node paths at {definition}")
+    inputs = [Path("workflow.json"), Path("handoff.py"), Path("prompts/design-review.md"),
+              Path("prompts/review.md"), *nodes]
+    for path in inputs:
+        if (src / path).is_symlink() or not (src / path).is_file():
+            raise Failure(f"missing or nonphysical workflow template input {src / path}")
+    dst.mkdir(parents=True)
+    for path in inputs:
+        output = dst / path
+        output.parent.mkdir(exist_ok=True)
+        shutil.copy2(src / path, output)
+
+
 def child_env(candidate, scratch, root):
     """Scoped environment. HOME is untouched and trust covers only this private checkout."""
     trusted = os.pathsep.join(filter(None, [str(candidate), os.environ.get("MISE_TRUSTED_CONFIG_PATHS")]))
@@ -272,6 +305,7 @@ class Job:
         self.python = pinned_python()
         self.logs.mkdir(parents=True, mode=0o700)
         clone_pinned(self.source, self.workspace, base)
+        stage_template(self.source, self.workspace)
         env = dict(os.environ, ODIN_BUILD_ROOT=str(self.root))
         own = build_dir(self.workspace, env)
         if inside(own, self.source) or inside(own, self.workspace):

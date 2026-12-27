@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -154,7 +155,13 @@ class ParallelCase(unittest.TestCase):
         write(src / "scripts/migration/features.py", STUB)
         write(src / "scripts/migration/run_workflow.py", "")
         write(src / "scripts/odin_paths.py", (parallel.ROOT / "scripts/odin_paths.py").read_text())
-        write(src / ".gitignore", ".raven\nignored.txt\n")
+        write(src / "scripts/migration/durable.py", "")
+        write(src / "scripts/check-workflow-roles.py", "")
+        template = src / parallel.TEMPLATE
+        write(template / "workflow.json", json.dumps({"nodes": [{"nodeFile": "nodes/node.json"}]}))
+        for name in ("nodes/node.json", "handoff.py", "prompts/design-review.md", "prompts/review.md"):
+            write(template / name, "")
+        write(src / ".gitignore", ".raven\n_apalache-out\n.riela/\n/bin/\nignored.txt\n")
         write(src / "notes.txt", "committed")
         write(src / "staged.txt", "committed")
         g(src, "add", ".gitignore", "notes.txt", "staged.txt", "scripts")
@@ -225,6 +232,60 @@ class RequestTests(ParallelCase):
 
 
 class PrepareTests(ParallelCase):
+    def test_real_candidate_prepares_and_validates_staged_definition(self):
+        imports = ("scripts/migration/evidence.py", "scripts/migration/recovery.py")
+        for path in (*parallel.TOOLING, *imports):
+            shutil.copy2(parallel.ROOT / path, self.source / path)
+        g(self.source, "add", "scripts")
+        head = commit(self.source, "real candidate tooling")
+        self.assertEqual(parallel.snapshot(self.source), head)
+
+        template = self.source / parallel.TEMPLATE
+        shutil.rmtree(template)
+        parallel.stage_template(parallel.ROOT, self.source)
+        write(template / "prompts/unused.md", "excluded")
+        write(self.source / ".riela/sessions/old", "excluded")
+        write(self.source / ".raven/features/old", "excluded")
+        with mock.patch.dict(os.environ, {"RAVEN_BUILD_ROOT": str(self.tmp / "private raven builds")}):
+            job = parallel.Job(A, self.tmp / "real batch", self.source, self.build)
+            self.addCleanup(job.close)
+            job.start(head)
+            exe = job.workspace / "bin/raven"
+            exe.parent.mkdir()
+            shutil.copy2(parallel.ROOT / "bin/raven", exe)
+            self.assertEqual(g(job.workspace, "status", "--porcelain", "-uall"), "")
+            self.assertFalse((job.workspace / parallel.TEMPLATE / "prompts/unused.md").exists())
+            self.assertFalse((job.workspace / ".riela/sessions").exists())
+            self.assertFalse((job.workspace / ".raven").exists())
+            attempt = subprocess.run([*job.python, "-c", parallel.PREPARE_CODE, job.name],
+                                     cwd=job.workspace, env=job.env, check=False, capture_output=True,
+                                     text=True, stdin=subprocess.DEVNULL)
+            self.assertEqual(attempt.returncode, 0, attempt.stdout + attempt.stderr)
+            tagged = dict(line.split(" ", 1) for line in attempt.stdout.splitlines()
+                          if line.startswith(("RAVEN ", "BUNDLE ")))
+            output = Path(tagged["RAVEN"])
+            self.assertTrue(output.is_relative_to(self.tmp / "private raven builds"))
+            self.assertTrue(output.samefile(job.workspace / ".raven"))
+            bundle = Path(tagged["BUNDLE"])
+            self.assertTrue((bundle / "workflow.json").is_file())
+            self.assertTrue(bundle.resolve().is_relative_to(output))
+            self.assertFalse((output / "features/old").exists())
+            self.assertEqual(g(job.workspace, "status", "--porcelain", "-uall"), "")
+
+    def test_missing_or_linked_template_input_refuses_candidate(self):
+        node = self.source / parallel.TEMPLATE / "nodes/node.json"
+        node.unlink()
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                if linked:
+                    node.symlink_to(self.source / "notes.txt")
+                job = parallel.Job(A, self.tmp / str(linked), self.source, self.build)
+                self.addCleanup(job.close)
+                with self.assertRaisesRegex(parallel.Failure, "node.json"):
+                    job.start(self.head)
+                self.assertFalse((job.workspace / parallel.TEMPLATE).exists())
+                self.assertFalse((job.workspace / ".raven").exists())
+
     def test_prepare_only_makes_exact_isolated_candidates(self):
         self.dirty()
         before = self.state()

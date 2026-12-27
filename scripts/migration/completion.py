@@ -22,6 +22,8 @@ import tempfile
 import threading
 import time
 
+import run_workflow as rw
+
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / ".raven/completion"
 COPIES = Path(os.environ.get("NOKO_SLICES", Path.home() / ".builds/noko-slices"))
@@ -261,12 +263,11 @@ def publish_marker(marker, value):
 
 
 def configured_output(target):
-    helper = ROOT / "vendor/raven/cli/build_paths.py"
-    done = subprocess.run([sys.executable, "-IB", str(helper),
-                           "--project", ".", "--print-path"],
-                          cwd=target, check=True, capture_output=True, text=True)
-    path = Path(done.stdout.strip())
-    if not path.is_absolute() or path.is_symlink():
+    try:
+        path = rw.raven_path(rw.raven_executable(ROOT), target, "builds", "path")
+    except (ValueError, OSError) as exc:
+        raise RuntimeError(str(exc)) from exc
+    if path.is_symlink() or (entry(path) is not None and not path.is_dir()):
         raise RuntimeError(f"{path} is not a physical build destination")
     return path.resolve()
 
@@ -515,6 +516,7 @@ def main():
     parser.add_argument("--width", type=int, default=3, help="slices at the same time")
     parser.add_argument("--rounds", type=int, default=12)
     args = parser.parse_args()
+    rw.raven_executable(ROOT, bootstrap=True)
     WORK.mkdir(parents=True, exist_ok=True)
     path = WORK / "state.json"
     state = load(path, {"round": 1, "history": []})

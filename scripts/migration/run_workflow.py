@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import uuid
@@ -49,29 +50,70 @@ def read_jsonl(path):
     return records
 
 
-def prepare_raven():
-    """Make sure .raven exists through the pinned helper, never a fallback directory."""
-    raven = Path('.raven')
+def raven_executable(source, *, bootstrap=False):
+    """Select Raven from the trusted checkout, never from a target's output."""
+    source = source.resolve()
+    directory = source / 'bin'
+    exe = directory / 'raven'
+    if os.path.lexists(directory) and (directory.is_symlink() or not directory.is_dir()):
+        raise ValueError(f'{directory} must be a physical directory')
+    try:
+        info = exe.lstat()
+    except FileNotFoundError:
+        if not bootstrap:
+            raise FileNotFoundError(f'Raven CLI is missing: {exe}') from None
+        for name in ('.raven', '_apalache-out'):
+            slot = source / name
+            if os.path.lexists(slot) and (slot.is_symlink() or not slot.is_dir()):
+                raise ValueError(f'cannot bootstrap Raven through unvalidated output {slot}')
+        for name in ('mise.toml', 'scripts/raven-setup.py'):
+            build_input = source / name
+            if build_input.is_symlink() or not build_input.is_file():
+                raise ValueError(f'cannot bootstrap Raven without trusted build input {build_input}')
+        raven_command(['mise', 'run', 'build:cli'], source)
+        return raven_executable(source)
+    if not stat.S_ISREG(info.st_mode) or not os.access(exe, os.X_OK):
+        raise ValueError(f'Raven CLI is not a physical executable: {exe}')
+    return exe
+
+
+def raven_command(command, target, *, env=None):
+    try:
+        done = subprocess.run(command, cwd=target, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=False)
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f'{" ".join(command)} in {target}: {exc}') from exc
+    if done.returncode:
+        detail = (done.stderr or done.stdout).strip()
+        raise ValueError(f'{" ".join(command)} in {target} exited {done.returncode}: {detail}')
+    return done.stdout
+
+
+def raven_path(exe, target, *action, env=None):
+    reply = raven_command([str(exe), *action], target, env=env).removesuffix('\n')
+    path = Path(reply)
+    if not path.is_absolute() or any(delimiter in reply for delimiter in ('\n', '\r', '\0')):
+        raise ValueError(f'{exe} {" ".join(action)} in {target} returned an invalid path: {reply!r}')
+    return path
+
+
+def prepare_raven(source=None):
+    """Prepare missing output with the trusted CLI and verify its active home."""
+    project = Path.cwd()
+    raven = project / '.raven'
     if os.path.lexists(raven):
         if not raven.is_dir():
             raise ValueError('.raven is not a directory')
         return
-    helper = Path(__file__).resolve().parents[2] / 'vendor/raven/cli/build_paths.py'
-    if not helper.is_file():
-        helper = Path('vendor/raven/cli/build_paths.py').resolve()
-    if not helper.is_file():
-        raise ValueError('.raven is missing and the pinned build_paths.py helper is unavailable')
-    project = Path.cwd()
-    done = subprocess.run([sys.executable, '-B', str(helper), '--project', str(project)],
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-    if done.returncode != 0 or not raven.is_dir():
-        raise ValueError('Raven output setup failed: ' + (done.stderr or done.stdout).strip())
-    home = subprocess.run([sys.executable, '-B', str(helper), '--project', str(project), '--print-home'],
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-    printed = home.stdout.strip()
-    if home.returncode != 0 or not printed or not os.path.exists(printed) \
-            or not os.path.samefile(raven, printed):
-        raise ValueError('.raven placement conflicts with the configured Raven home')
+    if source is None:
+        source = Path(__file__).resolve().parents[2]
+    exe = raven_executable(source, bootstrap=True)
+    raven_command([str(exe), 'builds', 'prepare'], project)
+    if not raven.is_dir():
+        raise ValueError(f'Raven builds prepare in {project} did not create a .raven directory')
+    home = raven_path(exe, project, 'home')
+    if not home.is_dir() or not raven.samefile(home):
+        raise ValueError(f'{raven} placement conflicts with the active Raven home at {home}')
 
 
 def graph(workflow):

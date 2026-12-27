@@ -365,41 +365,103 @@ class CoordinatorTest(unittest.TestCase):
             self.run_main([workflow, '--entry-step', 'design-revision', '--previous-log', str(previous)],
                           lambda n: b'')
 
-    def test_missing_raven_uses_pinned_helper_and_fails_closed(self):
-        bare = Path(self.temporary.name) / 'bare'
-        bare.mkdir()
-        calls = []
-
-        def fake(command, **kwargs):
-            calls.append(command)
-            if '--print-home' in command:
-                return subprocess.CompletedProcess(command, 0, stdout=str(bare / 'home') + '\n', stderr='')
-            (bare / 'home').mkdir(exist_ok=True)
-            (bare / '.raven').symlink_to(bare / 'home', target_is_directory=True)
-            return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
-
+    def test_missing_raven_uses_source_cli_and_fails_closed(self):
+        source = self.work / 'trusted source'
+        exe = source / 'bin/raven'
+        exe.parent.mkdir(parents=True)
+        build_config = source / 'mise.toml'
+        setup = source / 'scripts/raven-setup.py'
+        setup.parent.mkdir()
+        setup.touch()
         old = Path.cwd()
-        os.chdir(bare)
-        try:
-            with mock.patch.object(runner.subprocess, 'run', side_effect=fake):
-                runner.prepare_raven()
-                self.assertEqual(len(calls), 2)
-                self.assertTrue(all(str(ROOT / 'vendor/raven/cli/build_paths.py') in c for c in calls))
-                self.assertTrue((bare / '.raven').is_symlink())
-        finally:
-            os.chdir(old)
-        # A failing helper creates no fallback directory.
-        other = Path(self.temporary.name) / 'other'
-        other.mkdir()
-        os.chdir(other)
-        try:
-            failing = subprocess.CompletedProcess([], 1, stdout='', stderr='conflict')
-            with mock.patch.object(runner.subprocess, 'run', return_value=failing):
-                with self.assertRaises(ValueError):
-                    runner.prepare_raven()
-            self.assertFalse((other / '.raven').exists())
-        finally:
-            os.chdir(old)
+        self.addCleanup(os.chdir, old)
+
+        scenarios = {
+            'success': [('builds', 'prepare'), ('home',)],
+            'local reuse': [],
+            'bootstrap': [('mise', 'run', 'build:cli'), ('builds', 'prepare'), ('home',)],
+            'unsafe bootstrap': [],
+            'copied fixture without build inputs': [],
+            'failed build': [('mise', 'run', 'build:cli')],
+            'missing executable': [('mise', 'run', 'build:cli')],
+            'non-executable': [('mise', 'run', 'build:cli')],
+            'failed prepare': [('builds', 'prepare')],
+            'launch error': [('builds', 'prepare')],
+            'absent output': [('builds', 'prepare')],
+            'failed home': [('builds', 'prepare'), ('home',)],
+            'relative home': [('builds', 'prepare'), ('home',)],
+            'multi-line home': [('builds', 'prepare'), ('home',)],
+            'blank home': [('builds', 'prepare'), ('home',)],
+            'NUL home': [('builds', 'prepare'), ('home',)],
+            'different home': [('builds', 'prepare'), ('home',)],
+        }
+        for scenario, actions in scenarios.items():
+            with self.subTest(scenario=scenario):
+                exe.unlink(missing_ok=True)
+                if scenario == 'copied fixture without build inputs':
+                    build_config.unlink()
+                else:
+                    build_config.touch()
+                target = self.work / ('bare target ' + scenario)
+                decoy = target / 'bin/raven'
+                helper = target / 'vendor/raven/cli/build_paths.py'
+                for path in (decoy, helper):
+                    path.parent.mkdir(parents=True)
+                    path.write_text('#!/bin/sh\nexit 99\n')
+                    path.chmod(0o700)
+                output, home = target / '.raven', target / 'active home '
+                other = target / 'different home'
+                other.mkdir()
+                if actions and actions[0] == ('builds', 'prepare'):
+                    exe.touch()
+                    exe.chmod(0o700)
+                if scenario == 'unsafe bootstrap':
+                    (source / '_apalache-out').symlink_to(other)
+                if scenario == 'local reuse':
+                    output.mkdir()
+                expected = [([*action] if action[0] == 'mise' else [str(exe), *action],
+                             source if action[0] == 'mise' else target) for action in actions]
+                calls = []
+
+                def fake(command, **kwargs):
+                    self.assertEqual((command, kwargs['cwd']), expected[len(calls)])
+                    self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
+                    calls.append((command, kwargs['cwd']))
+                    if command[0] == 'mise':
+                        if scenario in ('bootstrap', 'non-executable'):
+                            exe.touch()
+                            exe.chmod(0o700 if scenario == 'bootstrap' else 0o600)
+                        status = int(scenario == 'failed build')
+                        return subprocess.CompletedProcess(command, status, '', 'build conflict')
+                    if command[1:] == ['builds', 'prepare']:
+                        if scenario == 'launch error':
+                            raise OSError('cannot launch executable')
+                        if scenario not in ('absent output', 'failed prepare'):
+                            home.mkdir()
+                            output.symlink_to(home)
+                        return subprocess.CompletedProcess(command, int(scenario == 'failed prepare'),
+                                                           str(home), 'prepare conflict')
+                    reply = {'relative home': 'relative', 'multi-line home': f'{home}\nextra',
+                             'blank home': '', 'NUL home': f'{home}\0', 'different home': str(other)}
+                    return subprocess.CompletedProcess(command, int(scenario == 'failed home'),
+                                                       reply.get(scenario, str(home)) + '\n', 'home conflict')
+
+                os.chdir(target)
+                with mock.patch.object(runner.subprocess, 'run', side_effect=fake):
+                    if scenario in ('success', 'bootstrap', 'local reuse'):
+                        runner.prepare_raven(source)
+                        self.assertTrue(output.is_dir())
+                        self.assertEqual(output.is_symlink(), scenario != 'local reuse')
+                    else:
+                        with mock.patch.object(sys, 'argv', ['run_workflow.py', 'noko-flowapi']), \
+                                mock.patch.object(runner, '__file__', str(source / 'scripts/migration/run_workflow.py')):
+                            self.assertEqual(runner.main(), 1)
+                        self.assertFalse((output / 'workflow-runs').exists())
+                        if ('home',) not in actions:
+                            self.assertFalse(os.path.lexists(output))
+                self.assertEqual(calls, expected)
+                if scenario == 'unsafe bootstrap':
+                    (source / '_apalache-out').unlink()
 
 
 if __name__ == '__main__':
