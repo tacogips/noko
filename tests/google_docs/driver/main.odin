@@ -33,6 +33,7 @@ Config :: struct {
 	account:     string,
 	args:        []string, // the words after "noko gdocs"
 	cancel_file: string, // the command is cancelled once this file exists
+	clock_file:  string, // a case-local marker advances the fixture clock by one second
 	scopes:      string,
 	state:       string,
 	expires_at:  i64,
@@ -121,7 +122,10 @@ run_command :: proc() -> int {
 			store = &store,
 			client = &token_client,
 			cancel = &cancel,
-			now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
+			now = proc(_: rawptr) -> i64 {
+				if config.clock_file == "" {return time.time_to_unix(time.now())}
+				return os.exists(config.clock_file) ? 1_700_000_001 : 1_700_000_000
+			},
 		}
 		env := googledocs.Env{google = &signin_env, client = &api_client, cancel = &cancel}
 		switch config.fail_step {

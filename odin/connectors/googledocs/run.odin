@@ -40,6 +40,7 @@ Session :: struct {
 	r:     ^Request,
 	lease: auth.Lease,
 	login: Maybe(auth.Login), // of the first lease; every later one must match
+	fetched: bool, // the first fetch uses the lease acquired by the command
 }
 
 @(private)
@@ -273,10 +274,18 @@ outcome_of :: proc(kind: Kind, sent: ^Sent) -> Outcome {
 	return {status = .Transport_Failure, code = f.code}
 }
 
-// Sends, and once more with a renewed token after a 401. The caller destroys
-// the response of a successful result; a failure returns none.
+// Checks lease freshness before a continuation and repeats a send once after
+// a 401. The caller destroys the response on success; a failure returns none.
 @(private)
 fetch :: proc(s: ^Session, call: Call) -> (Sent, Outcome) {
+	if s.fetched {
+		expires := s.lease.expires_at
+		g := s.env.google
+		if expires != 0 && expires - auth.EXPIRY_MARGIN <= g.now(g.ctx) {
+			if o := session_lease(s, 0); o.status != .Ok {return {}, o}
+		}
+	}
+	s.fetched = true
 	renewed := 0
 	for {
 		sent := send_once(s, call)
