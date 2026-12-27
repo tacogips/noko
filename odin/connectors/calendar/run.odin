@@ -288,12 +288,11 @@ unsent_status :: proc(code: transport.Code) -> Status {
 	return .Network
 }
 
-// Replaces a refused lease with one of the same sign-in: a request must not be
-// sent again to another account. The old secret is gone before the new one is
-// asked for, and the variable is empty between.
+// Reacquires a lease bound to the same sign-in. Zero rejected generation
+// applies ordinary freshness rules, and a 401 rejects the generation sent.
 @(private)
-renew :: proc(env: ^Env, p: ^Plan, lease: ^auth.Lease) -> bool {
-	rejected, login := lease.generation, lease.login
+renew :: proc(env: ^Env, p: ^Plan, lease: ^auth.Lease, rejected: u64) -> bool {
+	login := lease.login
 	auth.lease_destroy(lease)
 	fresh, st := google.lease(env.google_env, p.account, {.Calendar, needed_access(p)}, rejected, login)
 	if st != .Ok {
@@ -302,6 +301,7 @@ renew :: proc(env: ^Env, p: ^Plan, lease: ^auth.Lease) -> bool {
 		return false
 	}
 	lease^ = fresh
+	fresh = {}
 	return true
 }
 
@@ -358,7 +358,7 @@ read_loop :: proc(env: ^Env, p: ^Plan, family: ^registry.Family, lease: ^auth.Le
 		if status == 401 {
 			if renewed {return .Refused}
 			renewed = true
-			if !renew(env, p, lease) {return .Sign_In}
+			if !renew(env, p, lease, lease.generation) {return .Sign_In}
 			continue
 		}
 		limited := read_reasons(env, resp.body, secret.expose(lease.access), allocator)
@@ -404,9 +404,10 @@ change_once :: proc(env: ^Env, p: ^Plan, family: ^registry.Family, lease: ^auth.
 	switch step.kind {
 	case .Wait:
 		if !wait(env, step.wait_ms) {return .Cancelled, true}
+		if !renew(env, p, lease, 0) {return .Sign_In, true}
 		return .Ok, false
 	case .Renew:
-		if !renew(env, p, lease) {return .Sign_In, true}
+		if !renew(env, p, lease, lease.generation) {return .Sign_In, true}
 		return .Ok, false
 	case .Done:
 	}

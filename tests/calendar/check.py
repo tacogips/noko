@@ -22,7 +22,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import (arguments, collect, credit, equal, hand, private_ended, private_exited, report,  # noqa: E402
+from evidence import (arguments, collect, credit, equal, form_pairs, hand, private_ended, private_exited, report,  # noqa: E402
                       require, run_suite, same, select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
@@ -38,6 +38,7 @@ BEARER = "Bearer canary-access-0"
 CANARY = "canary-"
 BEARER1 = "Bearer canary-access-1"
 OTHER_ACCESS = "canary-access-b"
+REPLACEMENT = {**SECRETS, "access": OTHER_ACCESS, "refresh": "canary-refresh-b"}
 ECHOED = '{"v":"x canary-access-0 y"}\n'
 PERCENT = "canary-%25Z"
 MEMBERS = 262_144  # MAX_RESPONSE_MEMBERS
@@ -329,6 +330,81 @@ def rate_limits(c):
     same((len(api.requests), c.pauses()), (1, []), "no retry")
 
 
+def retry_lease_row(c, label, *, lifetime=61, pause_action="", responses=(), exchanges=(),
+                    deny=False, exit_code=0, error_code="", reason=""):
+    fixed_now = 1_800_000_000
+    scopes = " ".join(sorted(WRITER))
+    c.finish(c.start("put", SECRETS, scopes=scopes, expires_at=fixed_now + lifetime))
+    ok = answer({"id": "ok"})
+    limited = answer({}, 429, [("Retry-After", "1")])
+    api = c.api(limited, *responses, ok)
+    sent_before, connected_before, issued_before = len(c.tokens.requests), c.tokens.connections, c.issued
+    observed = []
+
+    def token(request):
+        with api.lock:
+            observed.append((c.pauses(), len(api.requests)))
+        if deny:
+            return answer({"error": "invalid_grant"}, 400)
+        return c.token(request)
+
+    c.tokens.script = token
+    try:
+        out, err = c.finish(c.start("run", REPLACEMENT if pause_action == "replace" else None,
+                                   port=api.port, args=["create", "primary", EVENT], scopes=scopes,
+                                   fixed_now=fixed_now, pause_action=pause_action), exit_code)
+    finally:
+        c.tokens.script = c.token
+
+    same(c.pauses(), [1000], label + ": one wait")
+    sent = c.tokens.requests[sent_before:]
+    same(c.tokens.connections - connected_before, len(exchanges), label + ": token connections")
+    same([(r["method"], r["path"]) for r in sent], [("POST", "/token")] * len(exchanges),
+         label + ": token requests")
+    same(observed, [([1000], count) for count in exchanges], label + ": exchange after wait and refusal")
+    original_grant = [("grant_type", "refresh_token"), ("refresh_token", SECRETS["refresh"]),
+                      ("client_id", "fixture-client"), ("client_secret", SECRETS["client_private"])]
+    for request in sent:
+        same(form_pairs(request["body"], label + ": token form"), original_grant, label + ": original grant")
+
+    sends = len(responses) + 2 if exit_code == 0 else len(responses) + 1
+    same(len(api.requests), sends, label + ": Calendar sends")
+    method, path = paths(api)[0]
+    same((method, path.split("?", 1)[0]), ("POST", BASE + "calendars/primary/events"), label + ": first request")
+    body = api.requests[0]["body"]
+    request_id = json.loads(body)["conferenceData"]["createRequest"]["requestId"]
+    require(UUID4.fullmatch(request_id), label + ": generated request ID")
+    same(body, (SENT_EVENT % request_id).encode(), label + ": create body")
+    same([(r["method"], r["path"], r["body"]) for r in api.requests], [(method, path, body)] * sends,
+         label + ": identical changes")
+    bearers = [[BEARER]]
+    for send_index in range(1, sends):
+        issued = sum(count <= send_index for count in exchanges)
+        bearer = f"Bearer canary-access-{issued_before + issued}" if issued else BEARER
+        bearers.append([bearer])
+    same(api.header_values("authorization"), bearers, label + ": authorized bearer for each send")
+    if exit_code == 0:
+        same((out, err), ('{"id":"ok"}\n', ""), label + ": success")
+    else:
+        same(out, "", label + ": no output")
+        error = error_of(err)
+        same(error["code"], error_code, label + ": error code")
+        require(reason in error["message"], label + ": error reason")
+
+
+def retry_lease_freshness(c):
+    retry_lease_row(c, "inclusive expiry margin", exchanges=(1,))
+    retry_lease_row(c, "fresh at wake", lifetime=62)
+    for lifetime in (61, 62):
+        retry_lease_row(c, f"login replaced with initial lifetime {lifetime}", lifetime=lifetime,
+                        pause_action="replace", exit_code=4, error_code="AUTH_REQUIRED", reason="replaced")
+    retry_lease_row(c, "refresh denied", exchanges=(1,), deny=True, exit_code=4, error_code="AUTH_REQUIRED",
+                    reason="Google no longer accepts the sign-in")
+    retry_lease_row(c, "cancelled in wait", pause_action="cancel", exit_code=130, error_code="CANCELLED",
+                    reason="Cancelled")
+    retry_lease_row(c, "expiry then 401", responses=(reply(401),), exchanges=(1, 2))
+
+
 def lost_answer(c):
     c.put()
     api = c.api(reply(close=True), answer({}))
@@ -345,6 +421,8 @@ def lost_answer(c):
     _, err = c.noko(api, *CREATE, code=7, cancel_after=str(arrived))
     failure(err, "OUTCOME_UNKNOWN", UNKNOWN, "cancelled while Google waits")
     same(len(api.requests), 1, "one request")
+    retry_lease_row(c, "lost after refresh", responses=(reply(close=True),), exchanges=(1,),
+                    exit_code=7, error_code="OUTCOME_UNKNOWN", reason=UNKNOWN)
 
 
 def server_error(c):
@@ -569,7 +647,8 @@ def noko_cli(c):
     require("--service calendar:writer" in error["message"], "reader record")
 
 
-CASES = [wire, reads, raw, invalid_sends_nothing, reader_never_writes, rate_limits, lost_answer, server_error,
+CASES = [wire, reads, raw, invalid_sends_nothing, reader_never_writes, rate_limits, retry_lease_freshness,
+         lost_answer, server_error,
          answer_unread, not_reached, switched_sign_in, renewed_once, read_limits, token_echo, refusals, noko_cli]
 
 
