@@ -49,7 +49,13 @@ child_of :: proc(item: json.Value, title: string) -> (block: json.Object, is: Ch
 @(private)
 followed_cursor :: proc(page: json.Object, allocator := context.allocator) -> (next: string, st: Status) {
 	cursor, has_cursor := page["next_cursor"].(json.String)
-	if !has_cursor || len(cursor) == 0 || len(cursor) > MAX_CURSOR {return "", .Bad_Response}
+	if !has_cursor {return "", .Bad_Response}
+	return followed_cursor_text(cursor, allocator)
+}
+
+@(private)
+followed_cursor_text :: proc(cursor: string, allocator := context.allocator) -> (string, Status) {
+	if len(cursor) == 0 || len(cursor) > MAX_CURSOR {return "", .Bad_Response}
 	copied, err := strings.clone(cursor, allocator)
 	if err != nil {return "", .Memory}
 	return copied, .Ok

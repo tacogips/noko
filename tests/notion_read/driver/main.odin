@@ -29,6 +29,10 @@ Config :: struct {
 	root:   string, // the credential folder, absolute
 	grants: []Grant_Config,
 	roots:  []string,
+	checkpoint: string, // private fixture parent of credentials, absolute
+	barrier: string,
+	ordinal: int,
+	reached, release: i32,
 }
 
 cancel: transport.Cancel
@@ -57,8 +61,42 @@ read_input :: proc() -> string {
 
 finish :: proc(out: ^notion.Sink, code: int) -> ! {
 	if out.failed {die("output")}
-	os.write_string(os.stdout, strings.to_string(out.b))
+	data := strings.to_string(out.b)
+	written, err := os.write_string(os.stdout, data)
+	if written != len(data) || err != nil {os.exit(1)}
 	os.exit(code)
+}
+
+// The test controls this canonical private root and its parent. Reopen
+// through the same no-follow private walk as the fixture credential store.
+fixture_revalidate :: proc(ctx: rawptr, fd: i32) -> bool {
+	config := (^Config)(ctx)
+	reopened, status := auth.open(config.checkpoint, false)
+	if status != .Ok {return false}
+	first, other: posix.stat_t
+	ok := posix.fstat(posix.FD(fd), &first) == .OK && posix.fstat(posix.FD(reopened.dir), &other) == .OK &&
+		first.st_dev == other.st_dev && first.st_ino == other.st_ino
+	return posix.close(posix.FD(reopened.dir)) == .OK && ok
+}
+
+fixture_barrier :: proc(ctx: rawptr, event: notion.Checkpoint_Event, ordinal: int) {
+	config := (^Config)(ctx)
+	if ordinal != config.ordinal {return}
+	name: string
+	switch event {
+	case .Issue_Synced: name = "issue"
+	case .Response: name = "response"
+	case .Ack_Synced: name = "ack"
+	}
+	if config.barrier != name {return}
+	byte: u8 = 1
+	if posix.write(posix.FD(config.reached), &byte, 1) != 1 {die("checkpoint event")}
+		for _ in 0 ..< 8 {
+		n := posix.read(posix.FD(config.release), &byte, 1)
+		if n == 1 {return}
+		if n >= 0 || posix.errno() != .EINTR {break}
+	}
+	die("checkpoint release")
 }
 
 main :: proc() {
@@ -99,6 +137,7 @@ main :: proc() {
 	action.sa_handler = stop
 	posix.sigemptyset(&action.sa_mask)
 	posix.sigaction(.SIGINT, &action, nil)
+	posix.signal(.SIGPIPE, transmute(proc "c" (posix.Signal))posix.SIG_IGN)
 
 	token: string
 	if !direct {switch request.input {
@@ -169,6 +208,15 @@ main :: proc() {
 		os.write_string(os.stdout, strings.to_string(out.b))
 		os.exit(fault.status == .Ok ? 0 : 1)
 	}
+	fixture: auth.Store
+	if request.checkpoint && config.checkpoint != "" {
+		fixture, st = auth.open(config.checkpoint, false)
+		if st != .Ok {die("checkpoint root")}
+		// lifetime: config and fixture.dir outlive cli_run and all callbacks.
+		env.checkpoint_root = {true, fixture.dir, &config, fixture_revalidate}
+		if config.barrier != "" {env.checkpoint_observe = fixture_barrier}
+	}
 	code := notion.cli_run(&env, &request, token, &out)
+	if fixture.open && posix.close(posix.FD(fixture.dir)) != .OK {os.exit(1)}
 	finish(&out, code)
 }

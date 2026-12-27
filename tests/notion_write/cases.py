@@ -34,6 +34,8 @@ from check import answer, arguments, equal, feed, owned, require  # noqa: E402
 from check import answered, causes_of, in_order, rejected, request_lines  # noqa: E402
 from fake_notion import Fake  # noqa: E402
 from server import reply  # noqa: E402
+import checkpoint  # noqa: E402
+import checkpoint_model  # noqa: E402
 
 MIB = 1024 * 1024
 UNKNOWN_HINT = " The change may have been made. Look in Notion before you try again."
@@ -1374,11 +1376,20 @@ def shipped(c):
     big = json.dumps({"pageId": ID, "children": [paragraph("x" * MIB)]}).encode()
     failed(noko("publishPage", "-", stdin=big), "AUTH_REQUIRED", 4, "not_sent", False)
     noko("publishPage", "-", stdin=b" " * (4 * MIB + 1)).error("INVALID_ARGUMENT", 2)
+    checkpoint_args = {"requestId": checkpoint.KEY, "pageId": ID, "children": [paragraph("x")]}
+    failed(noko("publishPage", arguments(**checkpoint_args)), "AUTH_REQUIRED", 4, "not_sent", False)
+    noko("publishPage", arguments(**{**checkpoint_args, "resume": None})).error("INVALID_ARGUMENT", 2)
     equal(sorted(os.listdir(home)), [], "HOME stays empty")
 
 
 CASES = [direct, permission, outcomes, limited, paths, unreadable_children, publish, large, nesting, changed_siblings,
          stops, attachments, upload, files, echo, two_tokens, shipped]
+CHECKPOINT_CASES = [checkpoint.notion_chunk_reopen, checkpoint.notion_chunk_lost_reply,
+                    checkpoint.notion_chunk_cuts, checkpoint.notion_chunk_refusals,
+                    checkpoint.notion_chunk_skipped_ack, checkpoint.notion_chunk_byte_cuts,
+                    checkpoint.notion_chunk_receipts, checkpoint.notion_chunk_remote, checkpoint.notion_chunk_authority,
+                    checkpoint.notion_chunk_refused_cancelled, checkpoint.notion_chunk_storage]
+CASES += CHECKPOINT_CASES
 
 
 THEOREMS = ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order", "guard_agrees")
@@ -1426,12 +1437,12 @@ REPORT = re.compile(r"'([^'\n]+)' (?:does not depend on any axioms|depends on ax
 NAMES = re.compile(r"\s*[\w.']+(?:\s*,\s*[\w.']+)*\s*")
 
 
-def axiom_refusal(out):
+def axiom_refusal(out, theorems=THEOREMS):
     """None when out ends in exactly one whole report for each theorem, in order,
     and they name standard axioms only; "dependency" for another axiom and
     "other" for text that is not wholly understood."""
     reports = list(REPORT.finditer(out))
-    if [found[1] for found in reports] != [f"NotionPublish.{name}" for name in THEOREMS]:
+    if [found[1] for found in reports] != [f"NotionPublish.{name}" for name in theorems]:
         return "other"
     # Every phrase about dependencies belongs to a report, and nothing but
     # reports follows the first one.
@@ -1535,6 +1546,62 @@ def table_controls():
         equal(table_problems(both, both), ["Lean", "Odin"], f"control {label}")
 
 
+CHECKPOINT_THEOREMS = ("history_prefix", "history_reconstructs", "issue_ordinals", "reopened_issue_refuses")
+CHECKPOINT_APPLICATIONS = """
+open NotionPublish in
+example {plan baseline k receipts phase issued}
+    (h : History plan baseline k receipts phase issued) :
+    receipts.map Prod.fst = plan.take k ∧
+    (receipts.map (fun r => r.2.length)) = (plan.take k).map List.length ∧
+    (baseline ++ (receipts.map Prod.snd).flatten).Nodup := history_prefix h
+
+open NotionPublish in
+example {input plan baseline k receipts phase issued}
+    (planOk : chunks input = some plan) (h : History plan baseline k receipts phase issued) :
+    (receipts.map Prod.fst).flatten ++ (plan.drop k).flatten = input ∧
+    (receipts.map Prod.snd).flatten.length = (plan.take k).flatten.length :=
+  history_reconstructs planOk h
+
+open NotionPublish in
+example {plan baseline k receipts phase issued}
+    (h : History plan baseline k receipts phase issued) :
+    issued = List.range (k + phase.extra) ∧ issued.Pairwise (· < ·) := issue_ordinals h
+
+open NotionPublish in
+example (phase : Fence) (outstanding : phase ≠ .ready) :
+    ¬ MaySend (if phase = .ready then .ready else .fenced) := reopened_issue_refuses phase outstanding
+
+"""
+
+
+def checkpoint_proofs(source, lean, vectors, directory):
+    probe = directory / "checkpoint-applications.lean"
+    probe.write_text(source + CHECKPOINT_APPLICATIONS
+                     + "".join(f"#print axioms NotionPublish.{name}\n" for name in CHECKPOINT_THEOREMS))
+    checked = subprocess.run(["lean", str(probe)], capture_output=True, text=True, timeout=PROCESS_LIMIT)
+    (directory / "checkpoint-applications.log").write_text(checked.stdout + checked.stderr + f"\nexit {checked.returncode}\n")
+    equal(checked.returncode, 0, f"checkpoint theorem applications at {probe}")
+    equal(axiom_refusal(checked.stdout, CHECKPOINT_THEOREMS), None, "checkpoint theorem axiom reports")
+    rows = []
+    for op in range(5):
+        for phase in range(1, 4):
+            for owner in range(3):
+                permitted = {
+                    (0, 0): {0, 1, 2, 4, 5},
+                    (1, 1): set(range(7)),
+                    (2, 1): {0, 1, 2} if phase == 1 else set(),
+                    (3, 1): {0, 4, 5} if phase == 2 else set(),
+                    (4, 1): {2} if phase == 2 else set(),
+                }.get((op, owner), set())
+                for fact in range(7):
+                    rows.append(f"checkpoint {op} {phase} {owner} {fact} {int(fact in permitted)}\n")
+    expected = "".join(rows).encode()
+    for label, command in (("Lean", ["lean", "--run", str(lean)]), ("Odin", [vectors])):
+        result = subprocess.run([*command, "checkpoint"], capture_output=True, check=True, timeout=PROCESS_LIMIT)
+        equal(result.stdout, expected, f"{label} checkpoint transition rows")
+    print(f"checkpoint tables equal: {len(rows)} rows", flush=True)
+
+
 def proofs(vectors):
     lean = ROOT / "odin/connectors/notion/proofs/Publish.lean"
     source = lean.read_text()
@@ -1550,6 +1617,10 @@ def proofs(vectors):
     real = subprocess.run([vectors], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
     equal(table_problems(model, real), [], "the tables differ from the expected 192 rows")
     print("tables equal: 192 rows", flush=True)
+    directory = Path(vectors).resolve().parent
+    checkpoint_proofs(source, lean, vectors, directory)
+    checkpoint_model.checks(directory / "checkpoint-model")
+    checkpoint_model.sanitizers(directory)
 
 
 class Double(base.Double, Case):

@@ -44,6 +44,12 @@ writing (every argument not listed is refused, except where the rest is the body
   ensurePagePath         parentId, path
   uploadLocalFile        path [filename, contentType, kind]
   publishPage            children, and pageId or parentId, title [path]
+  publishPage            pageId, children, requestId (start a local checkpoint)
+  publishPage            pageId, children, requestId, resume:true (resume it)
+
+A requestId is 32 lowercase hex digits. Checkpoints require flat text blocks
+and the same page, children and writable sign-in on resume. An unresolved
+request is refused until it can be verified outside this command.
 
 - reads the JSON from standard input. login reads the integration token from
 standard input. Writing needs --allow-write at login.
@@ -85,6 +91,7 @@ Request :: struct {
 	write:     bool, // login: the token may write
 	dirs:      [MAX_DIRS]string, // --allow-files
 	dirs_n:    int,
+	checkpoint: bool, // set by cli_check after validating the write
 }
 
 // Takes --account NAME or --account=NAME at args[i^], if it is there.
@@ -270,6 +277,10 @@ cli_check :: proc(r: ^Request, token: string, out: ^Sink) -> (code: int, done: b
 		if f := write_open(&plan, op, r.json); f.status != .Ok {
 			return write_failure(out, f, r.account), true
 		}
+		if f := checkpoint_validate_options(r, &plan); f.status != .Ok {
+			return write_failure(out, f, r.account), true
+		}
+		r.checkpoint = plan.checkpoint.present
 	case .Login:
 		if !token_ok(token) {return write_failure(out, fault_of(.Token_Form), r.account), true}
 	case .Help, .Accounts, .Logout:
@@ -298,6 +309,11 @@ write_answer :: proc(s: ^Session, r: ^Request, body: ^Sink) -> Fault {
 	plan: Write_Plan
 	defer write_close(&plan)
 	if f := write_open(&plan, op, r.json); f.status != .Ok {
+		g := f
+		g.outcome = .Not_Sent
+		return g
+	}
+	if f := checkpoint_validate_options(r, &plan); f.status != .Ok {
 		g := f
 		g.outcome = .Not_Sent
 		return g

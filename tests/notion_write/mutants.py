@@ -9,7 +9,10 @@ import subprocess
 import sys
 
 import cases
-from cases import base, mutation_reasons
+from cases import base, checkpoint, mutation_reasons
+
+sys.path.insert(0, str(cases.ROOT / "scripts"))
+import check_modes  # noqa: E402
 
 def each(reason, *names):
     return {name: reason for name in names}
@@ -25,13 +28,18 @@ MUTANTS = {
     "partial_hidden": each("partial_hidden", "changed_siblings", "echo", "paths", "stops", "two_tokens"),
 }
 # Every case that runs the driver; the shipped noko takes no define.
-CASES = [f.__name__ for f in cases.CASES if f.__name__ != "shipped"]
+CASES = [f.__name__ for f in cases.CASES if f.__name__ != "shipped" and f not in cases.CHECKPOINT_CASES]
+CHECKPOINT_MUTANTS = {
+    "checkpoint_skip_ack": {"notion_chunk_skipped_ack": "checkpoint_ack_missing"},
+    "checkpoint_reissue": {"notion_chunk_lost_reply": "checkpoint_repeated_issue"},
+}
+CHECKPOINT_MATRIX = ["notion_chunk_skipped_ack", "notion_chunk_lost_reply"]
 
 
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:NOTION_MUTANT={name}"] if name else []
-    subprocess.run(["odin", "build", str(cases.ROOT / "tests/notion_read/driver"), "-vet", "-o:none", f"-out:{out}",
+    subprocess.run(["odin", "build", str(cases.ROOT / "tests/notion_read/driver"), "-vet", *check_modes.plain(), f"-out:{out}",
                     *define], cwd=cases.ROOT, check=True, timeout=cases.PROCESS_LIMIT)
     return out
 
@@ -41,7 +49,8 @@ def main():
     cases.probe_controls()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
-    names = ["", *MUTANTS]
+    checkpoint.predicate_controls()
+    names = ["", *MUTANTS, *CHECKPOINT_MUTANTS]
     with ThreadPoolExecutor(2) as pool:
         drivers = dict(zip(names, pool.map(lambda n: build(directory, n), names)))
 
@@ -58,6 +67,15 @@ def main():
         print(f"mutant {name} failed {expected} only", flush=True)
     failed = run("", "clean-after")
     base.require(not failed, f"clean run failed: {failed}")
+
+    for name, label, expected in (
+            ("", "checkpoint-clean-before", {}),
+            *((key, key, want) for key, want in CHECKPOINT_MUTANTS.items()),
+            ("", "checkpoint-clean-after", {})):
+        failures = cases.run_cases(drivers[name], drivers[name], directory / label, CHECKPOINT_MATRIX)
+        base.require(mutation_reasons.detected(expected, failures) if expected else not failures,
+                     f"{label} failed {mutation_reasons.causes(failures)}, expected {expected}: {failures}")
+        print(f"{label} exact checkpoint observations {expected}", flush=True)
 
 
 if __name__ == "__main__":

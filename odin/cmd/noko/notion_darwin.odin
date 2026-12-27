@@ -360,7 +360,36 @@ notion_execute :: proc(args: []string, token_buffer: []u8, out: ^notion.Sink, op
 	login := request.verb == .Login
 	home := os.get_env("HOME", context.temp_allocator)
 	app_fd, app_status, why := approot.open_explained(home, .App, login)
-	if app_fd >= 0 {posix.close(posix.FD(app_fd))}
+	root: notion.Checkpoint_Root
+	if request.checkpoint && app_fd >= 0 {
+		// lifetime: home and the descriptor stay live until the synchronous command returns.
+		root = {true, i32(app_fd), &home, notion_revalidate_root}
+	} else if app_fd >= 0 {
+		posix.close(posix.FD(app_fd))
+	}
+	code, updated := notion_with_root(&request, token, out, home, root, app_status, why)
+	if root.present && posix.close(posix.FD(root.fd)) != .OK && code == 0 {
+		clear(&out.b.buf)
+		return notion_fail(out, .Checkpoint_Store, "The local publish checkpoint could not be closed."), false
+	}
+	return code, updated
+}
+
+@(private = "file")
+notion_revalidate_root :: proc(ctx: rawptr, fd: i32) -> bool {
+	named, status, _ := approot.open_explained((^string)(ctx)^, .App, false)
+	if status != .Ready || named < 0 {return false}
+	held, seen: posix.stat_t
+	ok := posix.fstat(posix.FD(fd), &held) == .OK && posix.fstat(posix.FD(named), &seen) == .OK &&
+		held.st_dev == seen.st_dev && held.st_ino == seen.st_ino &&
+		seen.st_uid == posix.geteuid() && u32(transmute(posix._mode_t)seen.st_mode) == 0o040700
+	return posix.close(posix.FD(named)) == .OK && ok
+}
+
+@(private = "file")
+notion_with_root :: proc(request: ^notion.Request, token: string, out: ^notion.Sink, home: string,
+	root: notion.Checkpoint_Root, app_status: approot.Status, why: approot.Refusal) -> (int, bool) {
+	login := request.verb == .Login
 	store: auth.Store
 	defer auth.close(&store)
 	#partial switch app_status {
@@ -400,6 +429,7 @@ notion_execute :: proc(args: []string, token_buffer: []u8, out: ^notion.Sink, op
 		cancel = &notion_cancel,
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 	}
-	code := notion.cli_run(&env, &request, token, out)
+	env.checkpoint_root = root
+	code := notion.cli_run(&env, request, token, out)
 	return code, code == 0 && (request.verb == .Login || request.verb == .Logout)
 }

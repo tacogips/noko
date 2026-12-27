@@ -40,8 +40,10 @@ class BadList(Refused):
 
 
 class Fake:
-    def __init__(self, page_size=100):
+    def __init__(self, page_size=100, checkpoint=False):
         self.page_size = page_size
+        self.checkpoint = checkpoint
+        self.attempts = []
         self.count = 0
         self.nodes = {}  # id -> {"type", "body", "children": [ids], "title"}
         self.created = []  # (id, title) of pages made by requests
@@ -123,12 +125,15 @@ class Fake:
             identifier = self.add(kind, body)
             self.nodes[parent]["children"].append(identifier)
             self.store(identifier, children)
-            made.append({"object": "block", "id": identifier, "type": kind})
+            made.append(self.block_object(identifier) if self.checkpoint else {"object": "block", "id": identifier, "type": kind})
         return made
 
     def block_object(self, identifier):
         node = self.nodes[identifier]
-        return {"object": "block", "id": identifier, "type": node["type"], node["type"]: node["body"]}
+        block = {"object": "block", "id": identifier, "type": node["type"], node["type"]: node["body"]}
+        if self.checkpoint:
+            block["has_children"] = bool(node["children"])
+        return block
 
     def __call__(self, request):
         try:
@@ -158,6 +163,7 @@ class Fake:
             parent = match.group(1)
             self.require(parent in self.nodes, "an unknown parent")
             if method == "PATCH":
+                self.attempts.append(body)
                 blocks = json.loads(body)["children"]
                 self.require(1 <= len(blocks), "no blocks")
                 self.check_list(blocks, 1, [0])

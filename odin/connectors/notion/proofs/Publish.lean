@@ -216,10 +216,127 @@ theorem guard_agrees (room fixed p : Nat) (rest : List Nat) :
 theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l :=
   List.take_append_drop k l
 
+/-- The volatile permission is lost on crash even when an Issue survives. -/
+inductive Fence where
+  | ready | live | sent | fenced
+  deriving DecidableEq
+
+def Fence.extra : Fence → Nat
+  | .ready => 0
+  | _ => 1
+
+abbrev Receipt := List B × List Nat
+
+/-- Only persisted, matching acknowledgements extend the durable prefix. -/
+inductive History (plan : List (List B)) (baseline : List Nat) :
+    Nat → List Receipt → Fence → List Nat → Prop
+  | start (distinct : baseline.Nodup) : History plan baseline 0 [] .ready []
+  | issue {k receipts issued} (h : History plan baseline k receipts .ready issued)
+      (next : k < plan.length) :
+      History plan baseline k receipts .live (issued ++ [k])
+  | send {k receipts issued} (h : History plan baseline k receipts .live issued) :
+      History plan baseline k receipts .sent issued
+  | crash {k receipts phase issued} (h : History plan baseline k receipts phase issued) :
+      History plan baseline k receipts (if phase = .ready then .ready else .fenced) issued
+  | rejection {k receipts phase issued} (h : History plan baseline k receipts phase issued) :
+      History plan baseline k receipts phase issued
+  | failedFlush {k receipts phase issued} (h : History plan baseline k receipts phase issued) :
+      History plan baseline k receipts phase issued
+  | ack {k receipts issued} (h : History plan baseline k receipts .sent issued)
+      (next : k < plan.length) (ids : List Nat) (length : ids.length = plan[k].length)
+      (distinct : (baseline ++ (receipts.map Prod.snd).flatten ++ ids).Nodup) :
+      History plan baseline (k + 1) (receipts ++ [(plan[k], ids)]) .ready issued
+
+theorem history_prefix {plan baseline k receipts phase issued}
+    (h : History plan baseline k receipts phase issued) :
+    receipts.map Prod.fst = plan.take k ∧
+    (receipts.map (fun r => r.2.length)) = (plan.take k).map List.length ∧
+    (baseline ++ (receipts.map Prod.snd).flatten).Nodup := by
+  induction h with
+  | start hd => simpa using hd
+  | issue _ _ ih | send _ ih | crash _ ih | rejection _ ih | failedFlush _ ih => exact ih
+  | ack _ next ids length distinct ih =>
+    rcases ih with ⟨prefixEq, lengths, _⟩
+    simp only [List.take_succ_eq_append_getElem next, List.map_append, List.map_cons, List.map_nil,
+      List.flatten_append, List.flatten_cons, List.flatten_nil, List.append_nil]
+    rw [prefixEq, lengths, length]
+    exact ⟨rfl, rfl, by simpa [List.append_assoc] using distinct⟩
+
+theorem history_reconstructs {input plan baseline k receipts phase issued}
+    (planOk : chunks input = some plan) (h : History plan baseline k receipts phase issued) :
+    (receipts.map Prod.fst).flatten ++ (plan.drop k).flatten = input ∧
+    (receipts.map Prod.snd).flatten.length = (plan.take k).flatten.length := by
+  obtain ⟨same, lengths, _⟩ := history_prefix h
+  constructor
+  · rw [same, ← List.flatten_append, List.take_append_drop]
+    exact chunks_keep_everything input plan planOk
+  · simp only [List.length_flatten, List.map_map]
+    exact congrArg List.sum lengths
+
+theorem issue_ordinals {plan baseline k receipts phase issued}
+    (h : History plan baseline k receipts phase issued) :
+    issued = List.range (k + phase.extra) ∧ issued.Pairwise (· < ·) := by
+  have exactRange : issued = List.range (k + phase.extra) := by
+    induction h with
+    | start _ => rfl
+    | issue _ _ ih =>
+      rw [ih]
+      simp [Fence.extra, List.range_succ]
+    | send _ ih | rejection _ ih | failedFlush _ ih => exact ih
+    | crash _ ih => split <;> rename_i test
+                    · simp_all [Fence.extra]
+                    · cases phase <;> simp_all [Fence.extra]
+    | ack _ _ _ _ _ ih => exact ih
+  exact ⟨exactRange, exactRange ▸ List.pairwise_lt_range⟩
+
+/-- The only accepted send transition requires a live Issue at this ordinal. -/
+inductive MaySend : Fence → Prop where
+  | live : MaySend .live
+
+theorem reopened_issue_refuses (phase : Fence) (outstanding : phase ≠ .ready) :
+    ¬ MaySend (if phase = .ready then .ready else .fenced) := by
+  rw [ite_eq_right (fun same => False.elim (outstanding same))]
+  intro cannot
+  cases cannot
+
+structure CheckpointVector where
+  phase : Nat
+  openOwner : Nat
+  caller : Nat
+  ordinal : Nat
+  live : Bool
+  sent : Bool
+  authorized : Bool
+  remote : Bool
+  durable : Bool
+  cancelled : Bool
+
+def checkpointVector (op : Nat) (v : CheckpointVector) : Bool :=
+  let holder := v.openOwner == v.caller
+  let allowed := v.authorized && !v.cancelled
+  match op with
+  | 0 => v.openOwner == 0 && allowed
+  | 1 => holder
+  | 2 => holder && v.phase == 1 && allowed && v.remote && v.durable
+  | 3 => holder && v.phase == 2 && v.live && !v.sent && allowed
+  | 4 => holder && v.phase == 2 && v.sent && allowed && v.remote && v.durable
+  | _ => false
+
+def checkpointVectors : IO Unit := do
+  for op in [0, 1, 2, 3, 4] do
+    for phase in [1, 2, 3] do
+      for owner in [0, 1, 2] do
+        for fact in [0, 1, 2, 3, 4, 5, 6] do
+          let v : CheckpointVector := ⟨phase, owner, 1, 0, fact != 1, fact == 2,
+            fact != 3, fact != 4, fact != 5, fact == 6⟩
+          let result := if checkpointVector op v then 1 else 0
+          IO.println s!"checkpoint {op} {phase} {owner} {fact} {result}"
+
 end NotionPublish
 
 open NotionPublish in
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if args == ["checkpoint"] then return ← checkpointVectors
   for count in [0, 1, 99, 100] do
     for nested in [0, 899, 900] do
       for bytes in [2, 399486, 399487, 399488] do

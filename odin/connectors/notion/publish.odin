@@ -560,7 +560,8 @@ run_write :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, out: ^Sink) -> Fault
 	case .Upload:
 		return settle(upload_only(s, r, p, out), &progress)
 	case .Page_Path, .Publish:
-		f := settle(composite(s, r, p, &progress), &progress)
+		f := p.checkpoint.present ? checkpoint_publish(s, p, &progress) : composite(s, r, p, &progress)
+		f = settle(f, &progress)
 		if f.status == .Ok {
 			put_progress(out, s, p, &progress, true)
 			if out.failed {return settle(lost_answer(.Memory), &progress)}
