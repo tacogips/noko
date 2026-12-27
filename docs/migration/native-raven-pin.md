@@ -2,8 +2,8 @@
 
 Design only, against Noko 0bfcbb9d91fe8da58e1f3c010bd7a50f7e47d46f.
 This includes the paths merge dafc99e2 and replay merge 0bfcbb9d.
-Keep both parents' contracts. There was no prior pin design or review report
-in this checkout. The completion slice and the coordinator's native Raven
+Keep both parents' contracts. This revision addresses the P1 finding in
+design review 1. The completion slice and the coordinator's native Raven
 plan agree on the target. No upstream source change is proposed.
 
 ## Evidence before the change
@@ -134,6 +134,31 @@ targets with sentinels and future mtimes. Check rebuild of stale regular
 outputs, refusal of foreign links and collisions in each position including
 the last one, no sentinel execution and unchanged trees on refusal. Include
 bad revision, dirty input, absent source and failed build controls.
+
+### Design review 1, P1 — obsolete compile-mode exemptions
+
+Add `scripts/verify_check_modes.py` to the planned implementation files.
+This is the one scope addition to the original slice requested by review.
+The checker is correct. Every exemption must match a current violation.
+The two unflagged builds at mise.toml:133,159 currently consume the R3
+exemptions at scripts/verify_check_modes.py:58–59. Moving the pinned build
+to setup, reusing its bytes and passing check_modes.tool() directly in
+the explicit development build remove both violations. Leaving the old
+entries would make the unused-exemption check at lines 774–782 fail.
+
+In the same commit as the task changes, remove exactly the two
+`EXEMPTIONS` entries for (build:cli, R3) and (noko:raven-bootstrap, R3).
+Add no replacement exemption. Preserve R3, unused-entry rejection, the
+minimum command count, all other exemptions and all mutation controls.
+
+With the task changes alone, the expected diagnostics are
+`exemption matches nothing: build:cli R3` and
+`exemption matches nothing: noko:raven-bootstrap R3`. After removing both
+entries the existing verify:check-modes gate at mise.toml:358–360 must
+exit zero. An unflagged compile reintroduced in either task must fail R3.
+Use the sealed batch below for verification. For a focused probe use
+`mise exec -- python -B scripts/migration/run_checks.py --jobs 1 verify:check-modes`.
+These are predictions from the checker source, pending implementation.
 
 ## Placement before locks, logs and snapshots
 
