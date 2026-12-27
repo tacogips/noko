@@ -43,6 +43,7 @@ DIR_ENV := [Dir_Name]string{
 @(private)
 Binding :: struct {
 	owner:    u64,
+	policy:   Source_Policy,
 	dirs:     [Dir_Name]Dir,
 	library:  string,
 	notebook: string,
@@ -107,8 +108,12 @@ walk :: proc(path: string, checked: bool) -> i32 {
 		name: [256]u8
 		copy(name[:], part)
 		next := i32(posix.openat(posix.FD(fd), cstring(&name[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-		_ = posix.close(posix.FD(fd))
+		closed := posix.close(posix.FD(fd)) == .OK
 		if next < 0 {return -1}
+		if !closed {
+			_ = posix.close(posix.FD(next))
+			return -1
+		}
 		fd = next
 		st: posix.stat_t
 		if posix.fstat(posix.FD(fd), &st) != .OK || (checked && !directory_allowed(st, i == len(path))) {

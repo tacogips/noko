@@ -53,14 +53,15 @@ drone_output :: proc(answer: string) -> (string, bool) {
 // Run one recorded read-only drone to its end and add its answer to the trail.
 // A problem may borrow the temporary allocator, which nothing here resets.
 @(private)
-run_drone :: proc(b: ^Binding, host: ^delegatehost.Host, topic: string, plan: string, trail: ^Drone_Trail) -> (problem: string) {
+run_drone :: proc(b: ^Binding, host: ^delegatehost.Host, topic: wb.Topic_ID, plan: string, trail: ^Drone_Trail) -> (problem: string) {
+	topic_id := topic
 	spec := delegatehost.Spec {
 		text        = plan,
 		executable  = b.agent,
 		home        = b.dirs[.Agent_Home].path,
 		working_dir = b.dirs[.Agent_Cwd].path,
 		model       = b.model,
-		topic       = topic,
+		topic       = wb.topic_string(&topic_id),
 		agent       = .Claude_Code,
 		access      = {.Read_Only, .Stated},
 		deadline_ms = delegate.DEFAULT_DEADLINE_MS,
@@ -72,6 +73,8 @@ run_drone :: proc(b: ^Binding, host: ^delegatehost.Host, topic: string, plan: st
 	id := delegatehost.new_id(&buffer)
 	// lifetime: the slot lives in this frame; every path below ticks until the worker is joined
 	slot: delegatehost.Slot
+	if sync.atomic_load(&interrupted) {return "cancelled"}
+	if !policy_admit(b, topic) {return "research topic is not available"}
 	if delegatehost.start(host, &slot, id, spec) == .Not_Recorded {return UNAVAILABLE}
 	defer delegatehost.slot_release(host, &slot)
 	_ = write_fd(2, "Drone: ")
@@ -124,9 +127,8 @@ answer_rounds :: proc(
 ) -> (out: Answer, problem: string) {
 	host: delegatehost.Host
 	defer delegatehost.close(&host)
-	topic_id := topic
 	for round := 0;; round += 1 {
-		answer, plan, failed := run_agent(b, request_id, round, question, sources, trail.outputs[:trail.count])
+		answer, plan, failed := run_agent(b, request_id, round, topic, question, sources, trail.outputs[:trail.count])
 		if failed != "" {return {}, failed}
 		defer delete(plan)
 		switch rs.decide_round(round, trail.count, plan != "") {
@@ -139,7 +141,7 @@ answer_rounds :: proc(
 		}
 		answer_release(&answer)
 		if sync.atomic_load(&interrupted) {return {}, "cancelled"}
-		if !topic_active(b, topic_id) {return {}, "research topic is not available"}
+		if !policy_admit(b, topic) {return {}, "research topic is not available"}
 		clean, ok := redacted(plan)
 		if !ok {return {}, "research agent returned an invalid answer"}
 		defer delete(clean)
@@ -151,7 +153,7 @@ answer_rounds :: proc(
 				return {}, UNAVAILABLE
 			}
 		}
-		if why := run_drone(b, &host, wb.topic_string(&topic_id), clean, trail); why != "" {
+		if why := run_drone(b, &host, topic, clean, trail); why != "" {
 			return {}, why
 		}
 	}
