@@ -13,7 +13,7 @@ import fr "../flowrun"
 import rs "../runstate"
 import st "../runstore"
 import "core:os"
-	import "core:strings"
+import "core:strings"
 import "core:sys/posix"
 
 @(private)
@@ -214,6 +214,29 @@ when RUNHOST_DRIVER {
 		return h, .Valid
 	}
 
+	// These paths are supplied by the driver harness for its private scratch.
+	// The stale envelope is created once. Evidence streams append across reopens.
+	@(private)
+	driver_write_evidence :: proc(path: string, bytes: []u8, exclusive := false) -> bool {
+		cpath := strings.clone_to_cstring(path, context.allocator)
+		defer delete(cpath, context.allocator)
+		if cpath == nil {
+			return false
+		}
+		fd: posix.FD
+		if exclusive {
+			fd = posix.open(cpath, {.WRONLY, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
+		} else {
+			fd = posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
+		}
+		if fd < 0 {
+			return false
+		}
+		written := write_all_fd(i32(fd), bytes)
+		closed := posix.close(fd) == .OK
+		return written && closed
+	}
+
 	// One line per injected sample: mode, run id, start, duration, value and
 	// validity. False when no evidence path is set or the line was not written.
 	@(private)
@@ -223,13 +246,6 @@ when RUNHOST_DRIVER {
 		if path == "" {
 			return false
 		}
-		cpath := strings.clone_to_cstring(path, context.allocator)
-		defer delete(cpath, context.allocator)
-		fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
-		if fd < 0 {
-			return false
-		}
-		defer posix.close(fd)
 		buf: [160]u8
 		b := Builder{buf = buf[:], ok = true}
 		bput(&b, mode)
@@ -239,7 +255,7 @@ when RUNHOST_DRIVER {
 			bput_u64(&b, field)
 		}
 		bput(&b, "\n")
-		return b.ok && int(posix.write(fd, raw_data(buf[:]), uint(b.n))) == b.n
+		return b.ok && driver_write_evidence(path, buf[:b.n])
 	}
 
 	@(private)
@@ -331,11 +347,6 @@ when RUNHOST_DRIVER {
 		path := os.get_env_alloc("RH_MIXED_EVENTS",context.allocator)
 		defer delete(path,context.allocator)
 		if path == "" {return}
-		cpath := strings.clone_to_cstring(path,context.allocator)
-		defer delete(cpath,context.allocator)
-		if cpath == nil {driver__exit(43)}
-		fd := posix.open(cpath,{.WRONLY,.CREAT,.APPEND,.CLOEXEC,.NOFOLLOW},{.IRUSR,.IWUSR})
-		if fd < 0 {driver__exit(43)}
 		buf: [300]u8
 		msg := Builder{buf = buf[:],ok = true}
 		bput(&msg,event)
@@ -352,9 +363,7 @@ when RUNHOST_DRIVER {
 			bput(&msg,string(digits[:]))
 		}
 		bput(&msg,"\n")
-		written := msg.ok && int(posix.write(fd,raw_data(buf[:]),uint(msg.n))) == msg.n
-		closed := posix.close(fd) == .OK
-		if !written || !closed {driver__exit(43)}
+		if !msg.ok || !driver_write_evidence(path, buf[:msg.n]) {driver__exit(43)}
 	}
 
 	@(private)
@@ -391,14 +400,7 @@ when RUNHOST_DRIVER {
 			put_le(bytes[104:112],env.owner_token)
 			put_le(bytes[112:120],env.slot_generation)
 			put_le(bytes[120:128],env.dispatch_revision)
-			cpath := strings.clone_to_cstring(path,context.allocator)
-			defer delete(cpath,context.allocator)
-			if cpath == nil {driver__exit(43)}
-			fd := posix.open(cpath,{.WRONLY,.CREAT,.EXCL,.CLOEXEC,.NOFOLLOW},{.IRUSR,.IWUSR})
-			if fd < 0 {driver__exit(43)}
-			written := int(posix.write(fd,raw_data(bytes[:]),len(bytes))) == len(bytes)
-			closed := posix.close(fd) == .OK
-			if !written || !closed {driver__exit(43)}
+			if !driver_write_evidence(path, bytes[:], exclusive = true) {driver__exit(43)}
 			return
 		}
 		bytes, err := os.read_entire_file(path,context.allocator)

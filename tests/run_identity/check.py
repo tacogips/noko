@@ -28,7 +28,8 @@ if not os.environ.get("TMPDIR"):
     sys.exit("TMPDIR must name a private run directory")
 WORK = Path(os.path.realpath(tempfile.mkdtemp(prefix="run-identity-", dir=os.environ["TMPDIR"])))
 MAX_ID = 18446744073709551615
-DRIVER_WORDS = (b"RH_ACCESS_LOG", b"RH_STAT_FAULT", b"RH_CUT_EXIT", b"RH_CUT_PAUSE", b"RH_PEEK")
+DRIVER_WORDS = (b"RH_ACCESS_LOG", b"RH_STAT_FAULT", b"RH_CUT_EXIT", b"RH_CUT_PAUSE", b"RH_PEEK",
+                b"RH_MIXED_EVENTS", b"RH_MIXED_STALE")
 
 checked = 0
 procs = []
@@ -576,7 +577,10 @@ def audit_direct_calls():
     # Path calls outside the run store, each named with its exact text and count.
     path_calls = {
         "catalog_preflight_darwin.odin": {"posix.open(cstring(raw_data(buf[:])), {.DIRECTORY, .CLOEXEC})": 1},
-        "driver_darwin.odin": {"posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})": 1},
+        # The append stream and immutable envelope both belong to the private driver fixture.
+        "driver_darwin.odin": {
+            "posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})": 1,
+            "posix.open(cpath, {.WRONLY, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})": 1},
         "launch_darwin.odin": {"posix.lstat(cstring(raw_data(buf[:])), &s)": 1},
         "session_history_store_darwin.odin": {"posix.lstat(name, &file)": 1, "posix.lstat(directory, &parent)": 1,
                                               "posix.lstat(name, &st)": 1,
