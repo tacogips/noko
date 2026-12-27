@@ -284,4 +284,46 @@ theorem service_append_miss (a : List Key) (k : Key)
     find (a ++ serviceSuffix) k 0 = none :=
   appended_miss a serviceSuffix k ha hs
 
+/-! Managed inventory is a fresh singleton appended to the 151-entry
+prefix. The independent native, consumer and CLI references check the
+prefix order and freshness; these lemmas establish the resulting positions. -/
+
+def keyListKey : Key := encodeAscii "noko.service.key.list"
+def keyListSuffix : List Key := [keyListKey]
+
+theorem key_list_suffix_nodup : Nodup keyListSuffix := by
+  simp [keyListSuffix, Nodup, occ]
+
+theorem key_list_append_nodup (prior : List Key) (hp : Nodup prior)
+    (fresh : occ prior keyListKey = 0) : Nodup (prior ++ keyListSuffix) := by
+  apply nodup_append prior keyListSuffix hp key_list_suffix_nodup
+  intro k hk
+  have distinct : keyListKey ≠ k := by
+    intro eq
+    rw [← eq, fresh] at hk
+    omega
+  simp [keyListSuffix, occ, distinct]
+
+theorem key_list_keeps_prefix (prior : List Key) (hp : Nodup prior)
+    (fresh : occ prior keyListKey = 0) (i : Nat) (k : Key)
+    (h : nth prior i = some k) : find (prior ++ keyListSuffix) k 0 = some i :=
+  old_key_keeps_index prior keyListSuffix (key_list_append_nodup prior hp fresh) i k h
+
+theorem key_list_at_151 (prior : List Key) (hp : Nodup prior)
+    (fresh : occ prior keyListKey = 0) (size : prior.length = 151) :
+    find (prior ++ keyListSuffix) keyListKey 0 = some 151 := by
+  have h := suffix_key_at_prefix_length prior keyListSuffix
+    (key_list_append_nodup prior hp fresh) 0 keyListKey rfl
+  simpa [size] using h
+
+theorem key_list_near_misses_absent :
+    occ keyListSuffix (encodeAscii "noko.service.key.list ") = 0 ∧
+    occ keyListSuffix (encodeAscii "NOKO.SERVICE.KEY.LIST") = 0 := by
+  decide
+
+theorem key_list_append_miss (prior : List Key) (k : Key)
+    (hp : occ prior k = 0) (hs : occ keyListSuffix k = 0) :
+    find (prior ++ keyListSuffix) k 0 = none :=
+  appended_miss prior keyListSuffix k hp hs
+
 end Operator

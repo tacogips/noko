@@ -87,7 +87,7 @@ Operation :: enum u8 {
 	// Pinned ordinals: Document_Detect 68, Document_Convert 69, Serve_Runtime 70,
 	// Serve_Work 71, Ai_Quota 72, Session_Result 73,
 	// Session_Events 74, Session_Diff 75, Workflow_Reconcile 148,
-	// Service_Discover 149, Service_Serve 150. New entries are only ever appended.
+	// Service_Discover 149, Service_Serve 150, Service_Key_List 151. New entries are only ever appended.
 	Serve_Runtime,
 	Serve_Work,
 	// Appended last so the earlier IDs keep their positions (Ai_Quota 72).
@@ -198,9 +198,10 @@ Operation :: enum u8 {
 	Work_Unblock,
 	// Manual reconcile of one uncertain dispatch, appended: ordinal 148.
 	Workflow_Reconcile,
-	// Local service catalog commands, appended last: ordinals 149 and 150.
+	// Local service catalog commands at ordinals 149 and 150.
 	Service_Discover,
 	Service_Serve,
+	Service_Key_List,
 }
 
 Group :: enum u8 {
@@ -1345,6 +1346,13 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Local, .Listens}, effect_in = "binds 127.0.0.1 only; serves one read-only serviceManifest GraphQL query from compiled DIR; never writes or launches", grant = .Loopback,
 		condition = "private DIR (0700, no links); --profile inspect or reader; 64-hex token on stdin, bearer with bound Host and matching or absent Origin; serviceManifest only",
 		offline = `noko service discover --root "$DIR" --profile inspect`, limit = "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response", result = .Stream,
+	},
+	.Service_Key_List = {
+		op = .Service_Key_List, id = "noko.service.key.list", group = .Managed, label = "list managed grants without tokens",
+		syntax = "noko service key list --keys DIR", example = `noko service key list --keys "$KEYS"`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads all grants and records the observed time", grant = .Store_Write,
+		condition = "private initialized DIR",
+		offline = "noko service key list --help", limit = "4096 grants", result = .Json,
 	},
 }
 

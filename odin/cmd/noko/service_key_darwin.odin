@@ -1,13 +1,12 @@
 #+build darwin
 package main
 
-// `noko service key issue|inspect|revoke`, the local operator side of managed
+// `noko service key issue|inspect|revoke|list`, the local operator side of managed
 // grants (docs/migration/noko-service-key-lifetime.md). Forms are exact and
 // ordered. Every usage error exits 2 before any file, entropy or store access.
 // A refused or unavailable operation exits 1 with a fixed text. The token is
 // written only to the --out file.
 
-import "core:strings"
 import "core:sys/posix"
 import pdfcli "../../pdfcli"
 import sk "../../servicekeys"
@@ -20,7 +19,8 @@ SERVICEKEY_DRIVER :: #config(SERVICEKEY_DRIVER, false)
 SERVICE_KEY_ISSUE_USAGE :: "usage: noko service key issue --keys DIR --instance I --generation G --scope S ... --ttl T --out FILE\n"
 SERVICE_KEY_INSPECT_USAGE :: "usage: noko service key inspect --keys DIR --id ID\n"
 SERVICE_KEY_REVOKE_USAGE :: "usage: noko service key revoke --keys DIR --id ID\n"
-SERVICE_KEY_USAGE :: SERVICE_KEY_ISSUE_USAGE + SERVICE_KEY_INSPECT_USAGE + SERVICE_KEY_REVOKE_USAGE
+SERVICE_KEY_LIST_USAGE :: "usage: noko service key list --keys DIR\n"
+SERVICE_KEY_USAGE :: SERVICE_KEY_ISSUE_USAGE + SERVICE_KEY_INSPECT_USAGE + SERVICE_KEY_REVOKE_USAGE + SERVICE_KEY_LIST_USAGE
 
 SERVICE_KEY_HELP :: SERVICE_KEY_USAGE + `Local expiring and revocable grants for managed loopback GraphQL hosts.
 Run "noko service key VERB --help" for one verb and
@@ -51,11 +51,19 @@ After an uncertain commit, inspect before any retry.
 Example: noko service key revoke --keys /private/keys --id 000102030405060708090a0b0c0d0e0f
 `
 
+SERVICE_KEY_LIST_HELP :: SERVICE_KEY_LIST_USAGE + `Print a JSON array of at most 4096 grants in ascending binary id order.
+DIR must be a private initialized grant directory. Each object reports the
+same facts as inspect, with state pending, active, expired or revoked.
+The command records the observed time in DIR and grants no serving authority.
+Example: noko service key list --keys /private/keys
+`
+
 Key_Verb :: enum u8 {
 	None,
 	Issue,
 	Inspect,
 	Revoke,
+	List,
 }
 
 // All strings borrow argv.
@@ -118,6 +126,10 @@ managed_parse_scopes :: proc(args: []string, start: int) -> (scopes: sk.Scopes, 
 
 // Exact ordered forms. args starts at the verb.
 service_key_parse :: proc(args: []string) -> (cmd: Key_Command, ok: bool) {
+	if len(args) > 0 && args[0] == "list" {
+		if len(args) != 3 || args[1] != "--keys" || !keylocal.path_ok(args[2]) {return {}, false}
+		return Key_Command{verb = .List, keys = args[2]}, true
+	}
 	if len(args) < 5 || args[1] != "--keys" || !keylocal.path_ok(args[2]) {return {}, false}
 	cmd.keys = args[2]
 	switch args[0] {
@@ -143,7 +155,7 @@ service_key_parse :: proc(args: []string) -> (cmd: Key_Command, ok: bool) {
 	return cmd, true
 }
 
-@(private = "file")
+@(private)
 id_text :: proc(out: ^[2 * keylocal.ID_BYTES]u8, id: [keylocal.ID_BYTES]u8) -> string {
 	digits := "0123456789abcdef"
 	for b, i in id {
@@ -173,7 +185,7 @@ keylocal_error_text :: proc(err: keylocal.Error) -> string {
 	return "unavailable"
 }
 
-@(private = "file")
+@(private)
 key_fail :: proc(err: keylocal.Error, id: string) -> int {
 	_ = pdfcli.write_all(.Err, "noko: service key: ")
 	_ = pdfcli.write_all(.Err, keylocal_error_text(err))
@@ -206,38 +218,6 @@ key_options :: proc() -> keylocal.Options {
 	return opts
 }
 
-@(private = "file")
-key_print_info :: proc(id: string, info: keylocal.Info) -> bool {
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-	instance: [2 * keylocal.ID_BYTES]u8
-	strings.write_string(&b, `{"id":"`)
-	strings.write_string(&b, id)
-	strings.write_string(&b, `","instance":"`)
-	strings.write_string(&b, id_text(&instance, info.instance))
-	strings.write_string(&b, `","generation":"`)
-	strings.write_u64(&b, info.generation)
-	strings.write_string(&b, `","scopes":[`)
-	first := true
-	for scope in sk.Scope {
-		if scope not_in info.scopes {continue}
-		if !first {strings.write_byte(&b, ',')}
-		first = false
-		strings.write_byte(&b, '"')
-		strings.write_string(&b, sk.scope_name(scope))
-		strings.write_byte(&b, '"')
-	}
-	strings.write_string(&b, `],"issuedAt":`)
-	strings.write_u64(&b, info.issued)
-	strings.write_string(&b, `,"expiresAt":`)
-	strings.write_u64(&b, info.expires)
-	strings.write_string(&b, `,"state":"`)
-	states := [keylocal.State]string{.Pending = "pending", .Active = "active", .Expired = "expired", .Revoked = "revoked"}
-	strings.write_string(&b, states[info.state])
-	strings.write_string(&b, "\"}\n")
-	return pdfcli.write_all(.Out, strings.to_string(b))
-}
-
 // Entry for argv after `service key`.
 service_key_main :: proc(args: []string) -> int {
 	if len(args) == 1 && args[0] == "--help" {
@@ -251,6 +231,8 @@ service_key_main :: proc(args: []string) -> int {
 			return 0 if pdfcli.write_all(.Out, SERVICE_KEY_INSPECT_HELP) else 1
 		case "revoke":
 			return 0 if pdfcli.write_all(.Out, SERVICE_KEY_REVOKE_HELP) else 1
+		case "list":
+			return 0 if pdfcli.write_all(.Out, SERVICE_KEY_LIST_HELP) else 1
 		}
 	}
 	cmd, ok := service_key_parse(args)
@@ -270,10 +252,17 @@ service_key_main :: proc(args: []string) -> int {
 	case .Inspect:
 		info, err := keylocal.inspect(cmd.keys, cmd.id, opts)
 		if err != .None {return key_fail(err, "")}
-		if !key_print_info(id_text(&text, cmd.id), info) {return 1}
+		storage: [KEY_OBJECT_BYTES + 1]u8
+		out := Key_JSON{buffer = storage[:]}
+		key_append_info(&out, {cmd.id, info})
+		key_append(&out, "\n")
+		if out.failed {return key_fail(.Unavailable, "")}
+		if !pdfcli.write_all(.Out, string(storage[:out.used])) {return 1}
 	case .Revoke:
 		if err := keylocal.revoke(cmd.keys, cmd.id, opts); err != .None {return key_fail(err, id_text(&text, cmd.id))}
 		if !pdfcli.write_all(.Out, id_text(&text, cmd.id)) || !pdfcli.write_all(.Out, "\n") {return 1}
+	case .List:
+		return key_list(cmd.keys, opts)
 	case .None:
 		return 2
 	}

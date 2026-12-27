@@ -289,3 +289,66 @@ unsafe_and_replaced_paths_are_refused :: proc(t: ^testing.T) {
 	_, found := slurp(database)
 	testing.expect(t, !found)
 }
+
+@(test)
+inventory_is_a_bounded_snapshot_with_a_durable_floor :: proc(t: ^testing.T) {
+	pending := fixture(t)
+	_, err := issue(pending.keys, INSTANCE, 1, {.Catalog_Read}, 60, pending.out, Options{wall = 1000, fault = .Entropy})
+	testing.expect_value(t, err, Error.Unavailable)
+	count, lerr := list(pending.keys, nil, Options{wall = 1000})
+	testing.expect(t, count == 0 && lerr == .None)
+	pending_id, perr := issue(pending.keys, INSTANCE, 1, {.Catalog_Read}, 60, pending.out, Options{wall = 1000, fault = .Commit_Activate})
+	testing.expect_value(t, perr, Error.Uncertain)
+	pending_row: [1]Entry
+	for wall in ([]u64{1059, 1060, 1001}) {
+		count, lerr = list(pending.keys, pending_row[:], Options{wall = wall})
+		testing.expect(t, count == 1 && lerr == .None && pending_row[0].id == pending_id)
+		testing.expect_value(t, pending_row[0].info.state, .Pending if wall == 1059 else .Expired)
+	}
+
+	f := fixture(t)
+	issued := Options{wall = 1000}
+	old := issued_id(t, f, {.Catalog_Read, .Catalog_Source, .Catalog_Author, .Catalog_Delete})
+	active, aerr := issue(f.keys, INSTANCE, 2, {.Catalog_Read}, 60, fmt.tprintf("%s/active", f.out_dir), issued)
+	future, ferr := issue(f.keys, INSTANCE, max(u64), {.Session_Status}, 60, fmt.tprintf("%s/future", f.out_dir), issued)
+	testing.expect(t, aerr == .None && ferr == .None)
+	store: Store
+	testing.expect_value(t, mount(&store, f.keys, INSTANCE, 2, .Catalog, {.Catalog_Read}, issued), Error.None)
+	testing.expect_value(t, revoke(f.keys, old, issued), Error.None)
+
+	entries: [3]Entry
+	count, err = list(f.keys, nil, issued)
+	testing.expect(t, count == 0 && err == .Unavailable)
+	count, err = list(f.keys, entries[:2], issued)
+	testing.expect(t, count == 0 && err == .Unavailable && entries == {})
+	count, err = list(f.keys, entries[:], Options{wall = 1060, fault = .Commit_List})
+	testing.expect(t, count == 0 && err == .Uncertain && entries == {})
+
+	for wall in ([]u64{1059, 1060, 1061, 1001, max(u64)}) {
+		count, err = list(f.keys, entries[:], Options{wall = wall})
+		if !testing.expect(t, count == 3 && err == .None) {return}
+		seen_old, seen_active, seen_future := false, false, false
+		for row in entries {
+			info, ierr := inspect(f.keys, row.id, Options{wall = wall})
+			testing.expect(t, ierr == .None && row.info == info)
+			testing.expect(t, info.instance == INSTANCE && info.issued == 1000 && info.expires == 1060)
+			switch row.id {
+			case old:
+				seen_old = true
+				testing.expect(t, info.state == .Revoked && info.generation == 1)
+			case active:
+				seen_active = true
+				testing.expect(t, info.generation == 2 && info.state == (.Active if wall == 1059 else .Expired))
+			case future:
+				seen_future = true
+				testing.expect(t, info.generation == max(u64) && info.state == (.Active if wall == 1059 else .Expired))
+			}
+		}
+		testing.expect(t, seen_old && seen_active && seen_future)
+	}
+	s: Session
+	defer close_session(&s)
+	if !testing.expect(t, open_session(&s, f.keys, nil, nil) == .None) {return}
+	if !testing.expect(t, begin(&s) == .None) {return}
+	testing.expect(t, s.ledger.floor == 1061 && s.ledger.highest == 2 && s.ledger.host == .Catalog)
+}

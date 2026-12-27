@@ -43,6 +43,7 @@ JOIN_ROWS := [?]Join_Row {
 	{"noko.work.depend", .Work}, {"noko.work.undepend", .Work}, {"noko.work.unblock", .Work},
 	{"noko.workflow.reconcile", .Durable},
 	{"noko.service.discover", .Service}, {"noko.service.serve", .Service},
+	{"noko.service.key.list", .Managed},
 }
 
 @(test)

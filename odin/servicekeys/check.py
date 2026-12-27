@@ -37,24 +37,16 @@ RUN.mkdir(mode=0o700)
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 SEED = "12345"
 PURE_TESTS = 6
-LOCAL_TESTS = 8
+LOCAL_TESTS = 9
 FAILURES = []
 COUNTER = [0]
 
 
 def private_run_dir():
-    """Create a private 0700 run directory under the AGENTS build path.
-
-    The key store refuses a directory below an ancestor that others can write.
-    The root is derived under the canonical per-user temp directory, so every
-    ancestor is owned by the user or root and not writable by others. Nothing
-    here relaxes a permission. Only the returned directory is removed at exit.
-    """
-    user_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
-                              stdin=subprocess.DEVNULL, timeout=30).stdout.decode().strip()
-    env = dict(os.environ, ODIN_BUILD_ROOT=os.path.join(os.path.realpath(user_tmp), "odin"))
-    root = subprocess.run(["python3", "-B", str(ROOT / "scripts" / "odin_paths.py")], check=True, env=env, cwd=ROOT,
-                          stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60).stdout.decode().strip()
+    """Resolve the inherited build root before giving programs a private HOME."""
+    root = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "odin_paths.py")], check=True,
+                          cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                          timeout=60).stdout.decode().strip()
     path = Path(tempfile.mkdtemp(prefix="run.", dir=root)).resolve()
     os.chmod(path, 0o700)
     atexit.register(shutil.rmtree, path, True)

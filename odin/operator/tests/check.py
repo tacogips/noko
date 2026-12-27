@@ -1042,6 +1042,16 @@ check(len(RECONCILE_PRIOR) == 149 and WANT_IDS[:149] == RECONCILE_PRIOR and len(
       "151 distinct IDs, the prior 149 unchanged, then service discover and serve")
 
 
+SERVICE_PREFIX_IDS = WANT_IDS[:]
+check("noko.service.key.list" not in SERVICE_PREFIX_IDS, "list is fresh in the 151-entry prefix")
+ROWS.append((MANAGED_GROUP, "noko.service.key.list", "list managed grants without tokens",
+             "noko service key list --keys DIR", ['noko service key list --keys "$KEYS"'],
+             "reads all grants and records the observed time", "private initialized DIR", "noko service key list --help"))
+WANT_IDS = [r[1] for r in ROWS]
+check(len(WANT_IDS) == len(set(WANT_IDS)) == 152 and WANT_IDS[:151] == SERVICE_PREFIX_IDS
+      and WANT_IDS[151] == "noko.service.key.list", "append list after all 151 original IDs")
+
+
 def block(row):
     _, ident, label, syntax, examples, effect, auth, offline = row
     text = f"  {ident}  {label}\n    syntax:  {syntax}\n"
@@ -1781,7 +1791,8 @@ check(not os.path.exists(SENTINEL), "knowledge help launched a program")
 
 snapshot = tree(SCRATCH)
 MANAGED_ROWS = [r for r in ROWS if r[0] == MANAGED_GROUP]
-check(len(MANAGED_ROWS) == 5, "five managed rows")
+check([r[1] for r in MANAGED_ROWS] == SERVICE_PREFIX_IDS[108:113] + ["noko.service.key.list"],
+      "five original managed rows followed by list")
 for row in MANAGED_ROWS:
     words = row[3].split()[1:]
     stop = next(i for i, word in enumerate(words) if word.startswith("--keys") or word == "N")
@@ -1808,6 +1819,11 @@ MANAGED_REFUSED = [
     [*ISSUE[:8], "01", *ISSUE[9:]], [*ISSUE[:6], IDENT.upper(), *ISSUE[7:]],
     ["service", "key", "revoke", "--keys", ABSENT, "--id", IDENT[:-1]],
     ["service", "key", "inspect", "--id", IDENT, "--keys", ABSENT],
+    ["service", "key", "list"], ["service", "key", "list", "--keys"],
+    ["service", "key", "list", ABSENT, "--keys"],
+    ["service", "key", "list", "--keys", "relative"],
+    ["service", "key", "list", "--keys", ABSENT, "--keys", ABSENT],
+    ["service", "key", "list", "--keys", ABSENT, "--help"],
     SERVE + ["--once"], SERVE + ["--read"], SERVE + ["--catalog"], SERVE[:-2],
     ["workflow", "serve", "--catalog", "--managed", "catalog", *LAUNCH],
     ["workflow", "serve", "--managed", "session-diff", *LAUNCH],
