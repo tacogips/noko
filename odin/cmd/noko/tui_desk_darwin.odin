@@ -38,7 +38,7 @@ DESK_RUNS :: 256
 @(private = "file")
 DESK_BOT :: tp.MainBot_ID(1)
 
-@(private = "file")
+@(private)
 Desk_Cli :: struct {
 	// lifetime: home borrows the process environment and options borrow argv;
 	// neither is changed while the process runs.
@@ -345,11 +345,11 @@ desk_approvals :: proc(cli: ^Desk_Cli, out: ^[dynamic]tui.Desk_Row, a: mem.Alloc
 }
 
 // One run, read now. present is false when its folder is gone.
-@(private = "file")
-desk_run :: proc(cli: ^Desk_Cli, n: u64) -> (row: Session_Row, present: bool) {
+@(private)
+desk_run :: proc(cli: ^Desk_Cli, n: u64, local_answer := false) -> (row: Session_Row, present: bool) {
 	// session_row leaves the report untouched when a run has no journal.
 	cli.report.kind = .None
-	return session_row(cli.home, n, cli.report)
+	return session_row(cli.home, n, cli.report, local_answer)
 }
 
 // Whether the report that desk_run filled holds an open question.
@@ -364,14 +364,16 @@ desk_prompt_of :: proc(view: ^host.View) -> string {
 }
 
 // The waiting runs, newest first.
-@(private = "file")
-desk_questions :: proc(cli: ^Desk_Cli, out: ^[dynamic]tui.Desk_Row, a: mem.Allocator) -> (note: string, ok: bool) {
+@(private)
+desk_questions :: proc(cli: ^Desk_Cli, out: ^[dynamic]tui.Desk_Row, answers: tui.Desk_Answers, a: mem.Allocator) -> (note: string, ok: bool) {
 	numbers, failure := runhome.numbers(cli.home, a)
 	if failure.reason != .None {return}
 	if len(numbers) > DESK_RUNS {note = "only the newest 256 runs are searched"}
 	for n in numbers[:min(len(numbers), DESK_RUNS)] {
 		if n in cli.ended {continue}
-		row, present := desk_run(cli, n)
+		digits: [runhome.MAX_NAME]u8
+		number := runhome.number_text(n, &digits)
+		row, present := desk_run(cli, n, tui.desk_answer_pending(answers, number))
 		if !present {continue}
 		#partial switch row.state {
 		case .Completed, .Cancelled, .Failed:
@@ -380,10 +382,9 @@ desk_questions :: proc(cli: ^Desk_Cli, out: ^[dynamic]tui.Desk_Row, a: mem.Alloc
 			continue
 		}
 		if !desk_waiting(cli, row) {continue}
-		digits: [runhome.MAX_NAME]u8
 		prompt := desk_line_of(desk_prompt_of(&cli.report.view), a) or_return
 		workflow := string(row.workflow[:clamp(row.workflow_len, 0, len(row.workflow))])
-		id, err := strings.clone(runhome.number_text(n, &digits), a)
+		id, err := strings.clone(number, a)
 		text := desk_join(a, workflow if workflow != "" else "-", "  ", prompt) or_return
 		if err != nil {return}
 		question := tui.Desk_Row {
@@ -404,6 +405,7 @@ desk_list :: proc(
 	user: rawptr,
 	screen: tui.Desk_Screen,
 	topic: string,
+	answers: tui.Desk_Answers,
 	a: mem.Allocator,
 ) -> (
 	rows: []tui.Desk_Row,
@@ -423,7 +425,7 @@ desk_list :: proc(
 	if err != nil {return}
 	// One half that cannot be read does not hide the other.
 	approval_note, approvals := desk_approvals(cli, &out, a)
-	question_note, questions := desk_questions(cli, &out, a)
+	question_note, questions := desk_questions(cli, &out, answers, a)
 	switch {
 	case !approvals && !questions:
 		return

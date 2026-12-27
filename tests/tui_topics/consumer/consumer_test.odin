@@ -238,7 +238,7 @@ fake_now :: proc(user: rawptr) -> i64 {
 	return (^Fake)(user).clock
 }
 
-fake_list :: proc(user: rawptr, screen: tui.Desk_Screen, topic: string, a: mem.Allocator) -> (rows: []tui.Desk_Row, warning: string, ok: bool) {
+fake_list :: proc(user: rawptr, screen: tui.Desk_Screen, topic: string, _: tui.Desk_Answers, a: mem.Allocator) -> (rows: []tui.Desk_Row, warning: string, ok: bool) {
 	f := (^Fake)(user)
 	if f.fail_list {return nil, "", false}
 	if screen != .Needs_You {return nil, "", true}
