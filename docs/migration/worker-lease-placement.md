@@ -401,3 +401,20 @@ reconstructs the observed digest. Check witnesses and dispatch separately.
 Report any other discrepancy independently. Leave the central report,
 ledger, proof gates and audit untouched. A stale digest remains a failed
 gate pending independent reconciliation. No post-change result is claimed.
+
+## Launcher record and implementation scope
+
+The codec in `odin/workerhost/lease_wire.odin` specifies the closed fd 3
+records and authenticated frame layout. The launcher supplies SHA-256 of the
+capability identity domain, realm and random capability for each grant. This
+lets the controller detect aliases during provisioning. A client presents
+the original capability. Verification binds the digest to the requested role,
+realm and enrolled-peer scope before looking up a peer or isolation selector.
+
+A classify caller can stop waiting while the assignment remains under peer
+custody. A successor requires the controller's matching stop challenge and
+the original peer root's durable exclusion evidence. The supported workload
+is one synthetic document header, with native limits on one Darwin host and
+boot. The loopback protocol authenticates traffic and leaves payloads visible
+to the fixture relay. Controller and peer roots have independent databases and
+lifetime locks.

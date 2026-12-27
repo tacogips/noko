@@ -548,6 +548,8 @@ main :: proc() {
         self.stage_replay()
         self.stage_negative()
         self.stage_mutants()
+        from lease import run as verify_lease
+        verify_lease(self, PKG, AUDIT, IMPORT, states)
         self.stage("after")
         self.need(self.baseline() == self.hashes, "a protected file changed during the gate")
         self.stage_deps("after")

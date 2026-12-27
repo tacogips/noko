@@ -489,9 +489,12 @@ main :: proc() {
 	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[BASE_COUNT - 1] == "noko.workflow.continue", "last base ID")
 	// The extension: exact address, position and public effect, then uniqueness across all 159.
 	expect(WORKER_ORDINAL == BASE_COUNT + 7 && WORKER_ORDINAL + 4 == STORAGE_ORDINAL, "worker entries do not precede storage")
-	expect(operator.group_title(.Worker) == "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)", "worker group title")
+	expect(operator.group_title(.Worker) == "offline worker placement (private local batches and enrolled loopback peers; native header classification with no provider)", "worker group title")
 	last_entry, last_ok := operator.at(118)
 	expect(last_ok && last_entry.id == "noko.worker.inspect", "at(118) is not worker inspect")
+	expect(strings.has_suffix(last_entry.condition, "--peer ID needs a separate scoped read grant on fd 3") &&
+	       strings.contains(last_entry.effect_in, "reads one enrolled peer and its lease from the controller store"),
+	       "worker inspect scoped read semantics")
 	all_ids: [TOTAL_COUNT]string
 	copy(all_ids[:], want[:])
 	for row, i in EXTENSION {

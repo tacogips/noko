@@ -458,6 +458,8 @@ def main():
                 stage_cancel(mode, exe, root)
             stage_recovery(mode, exe)
             stage_link(mode, exe)
+            import lease
+            lease.run(exe, WORK)
     finally:
         for proc in live:
             try:

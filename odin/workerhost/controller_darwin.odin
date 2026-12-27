@@ -291,6 +291,22 @@ words :: proc(frame: []u8) -> (head: string, t: Tokens) {
 @(private)
 accept_hello :: proc(c: ^Ctl, k: int, t: ^Tokens) -> (why: string) {
 	ch := &c.child[k]
+	f, refusal := verify_child_hello(t, ch.nonce, ch.sp.pid, c.img.sha)
+	if refusal != "" {return refusal}
+	if c.n_evidence < len(c.evidence) {
+		c.evidence[c.n_evidence] = Evidence {
+			slot    = ch.b.slot,
+			idx     = ch.b.idx,
+			attempt = ch.b.attempt,
+			facts   = f,
+		}
+		c.n_evidence += 1
+	}
+	return ""
+}
+
+@(private)
+verify_child_hello :: proc(t: ^Tokens, expected_nonce: [16]u8, expected_pid: i32, expected_image: placement.Digest) -> (Facts, string) {
 	nonce_text, o1 := next_pair(t, "nonce")
 	pid_text, o2 := next_pair(t, "pid")
 	ppid_text, o3 := next_pair(t, "ppid")
@@ -301,7 +317,7 @@ accept_hello :: proc(c: ^Ctl, k: int, t: ^Tokens) -> (why: string) {
 	core_text, o8 := next_pair(t, "core")
 	image_text, o9 := next_pair(t, "image")
 	fds_text, o10 := next_pair(t, "fds")
-	if !(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9 && o10) || t.pos < len(t.text) {return "identity report is malformed"}
+	if !(o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9 && o10) || t.pos < len(t.text) {return {}, "identity report is malformed"}
 	nonce: [16]u8
 	image: placement.Digest
 	pid, p1 := number(pid_text, u64(max(i32)))
@@ -311,11 +327,11 @@ accept_hello :: proc(c: ^Ctl, k: int, t: ^Tokens) -> (why: string) {
 	nofile, p5 := number(nofile_text, max(u64))
 	fsize, p6 := number(fsize_text, max(u64))
 	core, p7 := number(core_text, max(u64))
-	if !(p1 && p2 && p3 && p4 && p5 && p6 && p7) || len(fds_text) != 64 {return "identity report has bad numbers"}
-	if !unhex(transmute([]u8)nonce_text, nonce[:]) || !unhex(transmute([]u8)image_text, image[:]) {return "identity report has bad digests"}
-	if nonce != ch.nonce {return "identity report answers another challenge"}
-	if i32(pid) != ch.sp.pid || i32(ppid) != i32(c_getpid()) {return "identity report names another process"}
-	if image != c.img.sha {return "identity report names another image"}
+	if !(p1 && p2 && p3 && p4 && p5 && p6 && p7) || len(fds_text) != 64 {return {}, "identity report has bad numbers"}
+	if !unhex(transmute([]u8)nonce_text, nonce[:]) || !unhex(transmute([]u8)image_text, image[:]) {return {}, "identity report has bad digests"}
+	if nonce != expected_nonce {return {}, "identity report answers another challenge"}
+	if i32(pid) != expected_pid || i32(ppid) != i32(c_getpid()) {return {}, "identity report names another process"}
+	if image != expected_image {return {}, "identity report names another image"}
 	f := Facts {
 		pid    = i32(pid),
 		ppid   = i32(ppid),
@@ -327,20 +343,11 @@ accept_hello :: proc(c: ^Ctl, k: int, t: ^Tokens) -> (why: string) {
 		image  = image,
 	}
 	for i in 0 ..< 64 {
-		if fds_text[i] != '0' && fds_text[i] != '1' {return "identity report has bad descriptors"}
+		if fds_text[i] != '0' && fds_text[i] != '1' {return {}, "identity report has bad descriptors"}
 		f.fds[i] = fds_text[i] == '1'
 	}
-	if reason := facts_reason(&f); reason != "" {return reason}
-	if c.n_evidence < len(c.evidence) {
-		c.evidence[c.n_evidence] = Evidence {
-			slot    = ch.b.slot,
-			idx     = ch.b.idx,
-			attempt = ch.b.attempt,
-			facts   = f,
-		}
-		c.n_evidence += 1
-	}
-	return ""
+	if reason := facts_reason(&f); reason != "" {return {}, reason}
+	return f, ""
 }
 
 // A staged result, checked from the opened file, validated against the original

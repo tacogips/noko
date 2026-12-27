@@ -1847,9 +1847,7 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
-# Private temporary stores live under a checked per-user Darwin build root, never the shared mount.
-ODIN_BUILD_ROOT="$(getconf DARWIN_USER_TEMP_DIR)/odin"
-export ODIN_BUILD_ROOT
+# Private temporary stores live under the configured checkout build root.
 build=$(python3 -B scripts/odin_paths.py)
 private=$(mktemp -d "$build/run.XXXXXXXX")
 trap 'rm -rf -- "$private"' EXIT
