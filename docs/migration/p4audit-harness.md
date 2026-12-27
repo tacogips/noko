@@ -125,3 +125,68 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 \
   verify:serve-selection verify:plugin-exec-acquire verify:plugin-catalog \
   verify:parallel-checks verify:safety
 ```
+
+## Implementation evidence
+
+The probes below use the design commit `dc291a0096489ca35f820ecbf0fe5dea25e4bcc3` as the baseline and local changes for the new arm. Paths are relative to this checkout's resolved `.raven` directory, as in the base report. Native commands used the pinned compiler, with release unset and a private HOME and temporary directory. Each probe log gives the command and exit, and paired scratch edits are recorded alongside the command. These observations are pre-gate evidence.
+
+### ENG-R015
+
+The historical requirements and count were already corrected in 541cb378. The original static source and edge counterevidence is in `plans.gc70o99m/plans.log`, exit 0. The old compiled equal-count substitution passed in `audit.9f55yioq/host.log`, exit 0. `p4audit-window-history.log` records each removed file being refused and its current counterpart accepted, the old 49-case assertion refusing the current quick transcript, and the new JSON guard rejecting the original equal-count report with its missing qualified name. The new guard compares the 50 reviewed identities before the counted child and requires every one in the full-run JSON report. The unit control intercepts the counted child's real-source selector list. The plan controls cover same-count source and report substitutions, counted completion cardinality and the original dependency-edge oracle. The quick gate completed all 96 tests with prepared dependencies in `checks.sbawvot4/test-window-quick.log`, exit 0. Its standalone prerequisite issue remains outside this slice.
+
+### ENG-R016
+
+The production argument guard checks both required and forbidden edges before executing the repository dependency exporter. It preserves the matrix's original copy arguments and the separate wait-replay dependency check. `p4audit-selection.g1dixqbb/edges-clean.log` exits 0. `edges-no-flowrun-forbid.log` and `edges-obsolete.log` each exit 1 and name the missing pair. The first fault models an unconstrained edge on a graph without that edge. The same unguarded exporter invocation exits 0 in `p4audit-wait-unguarded.log`. The old graph's refusal of the obsolete requirement is counterevidence in `plans.gc70o99m/plans.log`. The older false refusal and the dropped-edge enforcement gap are separate observations. The pinned dependency exporter reproduced the historical exit 1 with `missing odin/flowrun` on the real graph in `p4audit-wait-boundary.log`, then accepted the current vector with exit 0. The separate scratch import of a fixture adapter is reported as `forbidden odin/adapter`, exit 1, and the restored runstate graph exits 0.
+
+### A2-003
+
+The design's exact stderr expectation is incorrect. `odin/aicli/protocol_test.odin` explicitly requires `argv_stop(.Protocol_Host_Invalid)` to be false, so `run.odin` uses `render_error`. The corrected check requires exactly `noko: error: the launcher grant does not match the filesystem\n`, exit 2, empty stdout and neither launch marker nor record. The product diagnostic stays as implemented.
+
+`mise exec -- python -B .raven/p4audit-stdin-probe.py` exited 0 on the complete paired comparison at `p4audit-stdin.qihil226/`. The clean and restored logs both report assertion exit 0. `cursor-no-final-validate.log` records the condition-only edit and its SHA-256. With the replacement in place before initial validation, the old exit/stdout/launch assertion accepts exit 2. With the shared fd observed in nonblocking stdin mode, the same binary launches once and returns 0, so the new assertion exits 1. The unchanged path twin succeeds. The first probe at `p4audit-stdin.saud359s/` identified the design's incorrect diagnostic and exited 1 overall. The full Cursor gate passed its import check, Lean audit, model witnesses, production replay and route checks in `checks.sbawvot4/verify-local-cursor.log`, exit 0.
+
+### A2-004
+
+The witness is default off. The enabled build uses the original real poll and reports its zero result before acknowledging cancellation. The acknowledged read returns through the existing production cancellation path. The paired evidence is in `p4audit-stdin.qihil226/` from the same foreground probe as A2-003. `clean.log` records twelve passing witness assertions over all three signals and `restored.log` records a restored pass. `early-cancellation.log` shows the old check accepting exit 130 with the handler armed and no real stdin poll, while the witnessed assertion exits 1 with the missing `P` event. In `no-in-poll-cancellation.log`, the readiness and signal-latch observations succeed, while the two disabled stdin-loop cancellation branches produce real exit 124 and the exact cancellation assertion exits 1. The edit digests and compiler exits are in each arm. `checks.sbawvot4/test-aicli.log` records the full gate passing with 75 native tests and 606 executable assertions, exit 0.
+
+### REQ-engine-02
+
+The focused names are independent in the plan oracle and the source/report guards check execution. A stale qualifier and omitted selector were already detected by static matching, as shown in `plans.gc70o99m/plans.log`, exit 0. The runtime substitution now has paired native evidence. In `p4audit-selection.g1dixqbb/focused-substitution-native.log` a different valid eleventh test yields exit 0 and a complete 11-success transcript. The matching report in the same directory is rejected by the new checker in `focused-substituted.log`, exit 1. `focused-omitted.log` and `focused-duplicated.log` record independent observed membership refusals. The exact command oracle also checks focused reports and source requirements when the plan is quick, fanout or combined.
+
+### REQ-engine-03
+
+`mise exec -- python -B .raven/p4audit-selection-probe.py` exited 0 from `p4audit-selection.g1dixqbb/`. Each separate native arm replaces one of the three question test names with an unrelated name at equal cardinality. The `test_question_*-native.log` files each report 45 completed cases and exit 0. The corresponding `test_question_*-assertion.log` files each exit 1 naming precisely the missing qualified name. The per-arm `.sha256` files pin the source substitutions. The stronger replacement probe in `p4audit-selection.pi7xdquu/` removes each original test body in turn and substitutes a one-assertion unrelated success. Every native run still exits 0 with 45 tests, and each corresponding report check exits 1 naming only the removed required case. `missing-report.log` exits 1 for missing evidence, and the clean and restored native and reader arms exit 0. The full wait gate continued through flowrun, both CLI binaries and the independent Lean, model and replay mutation checks in `checks.sbawvot4/verify-run-wait.log`, exit 0. The gate log records the `drop-typed-input` arm exiting 1 and restoration exiting 0 after the three native cases succeed. The independent single-witness probe, `mise exec -- python -B .raven/p4audit-wait-replay-probe.py`, exited 0. Its complete stage logs at `p4audit-wait-replay.kf4wkjcv/` show pristine and restored exit 0 and `ACTION_REJECTED` at `answer_true`, exit 1, with the same directed witness.
+
+### SYS-R152
+
+`mise exec -- python -B .raven/p4audit-fixture-probe.py` exited 0 at `p4audit-fixture.zbnshpeg/`. The former test accepted the extra create/write/close/unlink sequence in `old-fault.log`, exit 0. The same sequence through observed setup helpers reached the first unexpected open of the transient file in `new-fault.log`, exit 1. The traces include the digest of the shared edit template. `pristine.log` exits 0 and covers the partial-allocation and clean cases. Independent `flag.log`, `target.log` and `order.log` arms exit 1 at the exact open flags, manifest target and first directory checks respectively. The first probe at `p4audit-fixture.2w0mdcky/` exited 1 overall due to Odin syntax and a scratch fault that could itself lose an allocation. The corrected scratch fault uses the fixture's temporary allocator for its extra file.
+
+### A2-006
+
+`mise exec -- python -B .raven/p4audit-serve-probe.py` exited 0. The complete `p4audit-serve.ttpx7ltt/projection.log` records the extra variant and its digest, the old length assertion refusing the valid addition and accepting an equal-size duplicate, the new inventory refusing the dropped and duplicate rows, and successful real and trap execution of the addition without count edits. Dropping its observed call and substituting an actual equal-result invocation with the neighbor's argv each fail the execution comparison. Child invocations are recorded at the launcher functions and attached to the assertion's ledger entry, so the matching exit and streams alone cannot hide the wrong argv. The full gate passed 12 native tests and 522 executable assertions, including the baseline and late-snapshot mutant in `checks.sbawvot4/verify-serve-selection.log`, exit 0.
+
+### SYS-R167
+
+The old composition admitted six independent leaves in `analysis.3t5u5xe4/projection.log`, exit 0. The original entry points used sequential build and case phases, so this evidence concerns composition only. `p4audit-catalog-admission.log` records an exit-0 foreground trial with the real submission functions. The shared executor reaches exactly three mixed jobs before release and drains all six queued jobs. Case and build exceptions both survive collection. The independent-pools arm reaches six, identifies the fourth admission and exits 1 at the admission assertion. The restored shared executor passes.
+
+### SYS-R209
+
+`mise exec -- python -B .raven/p4audit-schedule-probe.py` exited 0. `p4audit-schedule.lbiwz5wr/historic-clean.log` and `historic-fault.log` show the historical runtime oracle accepting both arms when both priority builds finish before other steps, with today's moved-source plan. The exact lost-edge edit has the same digest in the new runtime probes. `controlled-clean.log` passes both producer arrival orders. `controlled-fault.log` refuses both orders at the real missing-output guard for `driver-debug/noko` before releasing the producer. The existing structural check was already able to detect the missing dependency. The complete runtime clean/mutate/restore and independent structural cases run under the parallel gate.
+
+### Pre-gate verification
+
+The foreground runner used `mise exec -- python -B scripts/migration/run_checks.py --jobs 1` with release unset. Package-scoped `odin check` with the safety vet flags passed for both stdin witness configurations and pluginexec/local in `p4audit-vet-final.log`. The first shared build exited 1 in `checks.jl76e9wt/builds.log` because the default-off witness left an unused import. The corrected shared build exited 0 in `checks.sbawvot4/builds.log`.
+
+| Check | Final exit in the batch | Complete log |
+| --- | --- | --- |
+| test:window-quick | 0 | checks.sbawvot4/test-window-quick.log |
+| verify:run-wait | 0 | checks.sbawvot4/verify-run-wait.log |
+| test:aicli | 0 | checks.sbawvot4/test-aicli.log |
+| verify:local-cursor | 0 | checks.sbawvot4/verify-local-cursor.log |
+| verify:serve-selection | 0 | checks.sbawvot4/verify-serve-selection.log |
+| verify:plugin-exec-acquire | 0 | checks.sbawvot4/verify-plugin-exec-acquire.log |
+| verify:plugin-catalog | 0 | checks.sbawvot4/verify-plugin-catalog.log |
+| verify:safety | 0 | checks.sbawvot4/verify-safety.log |
+
+The main runner report at `completion/p4audit-pre-gate-retry.json` has exit 1. Its initial `verify:parallel-checks` invocation reached the independent CLI matrix tests after passing the parallel scheduler tests and both M9 controls. The matrix tests rejected a changed shell copy argument because they verify the authentic `$1` commands in isolation. The corrected shell uses a function-local dependency vector and preserves those copy commands. The completed `verify:run-wait` result in the table used the corrected shell. The catalog log records all 21 clean cases and all five exact single-case mutations with clean restoration, and the safety log records zero scanner findings, six passing checker tests and 46 passing native safety examples.
+
+The separate `verify:parallel-checks` retry exited 0. `checks.30hb0hjy/verify-parallel-checks.log` contains the scheduler and both M9 controls, CLI matrix, window plan and execution controls, and visibility tests. The terminal status is in `completion/p4audit-parallel-retry.json`. The full fourteen-check run on the sealed revision belongs to the verification step.

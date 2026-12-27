@@ -10,10 +10,13 @@ shebang. There is no network, no real provider and no credential. The parent
 environment carries canaries (API-key names, NOKO_AUTHORIZE_LAUNCH) that must
 never reach the child. Standard library only.
 """
+from contextlib import ExitStack
+import fcntl
 import json
 import os
 import pty
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -30,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir
+import check_modes
 (ROOT / ".raven" / "noko-aicli").mkdir(parents=True, exist_ok=True)
 WORK = Path(tempfile.mkdtemp(prefix="check-", dir=ROOT / ".raven" / "noko-aicli"))
 
@@ -477,6 +481,64 @@ for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     result = subprocess.CompletedProcess([], proc.returncode, out, err)
     expect(result, 130, b"", "cancelled", case.secrets(), f"stdin wait/{sig.name}")
     check(case.calls() == [], f"stdin wait/{sig.name}: no launch")
+
+def witnessed_signal(binary, sig):
+    case = Case("ok")
+    label = f"witnessed stdin poll/{sig.name}"
+    with ExitStack() as stack:
+        def pipe():
+            return [stack.enter_context(os.fdopen(fd, mode, buffering=0)) for fd, mode
+                    in zip(os.pipe(), ("rb", "wb"))]
+
+        stdin, writer = pipe()
+        witness, child_witness = pipe()
+        child_ack, ack = pipe()
+        flags = fcntl.fcntl(stdin, fcntl.F_GETFL)
+        os.set_blocking(child_witness.fileno(), False)
+        os.set_blocking(child_ack.fileno(), False)
+        inherited = (child_witness.fileno(), child_ack.fileno())
+        env = dict(PARENT_ENV, AICLI_POLL_READY_FD=str(inherited[0]), AICLI_POLL_ACK_FD=str(inherited[1]))
+        with subprocess.Popen([binary, *case.base("--deadline-ms", "6000", "--prompt-stdin")],
+                              stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=env, pass_fds=inherited) as proc:
+            child_witness.close()
+            child_ack.close()
+            try:
+                def event(wanted):
+                    ready, _, _ = select.select([witness], [], [], 8)
+                    got = witness.read(1) if ready else None
+                    if got != wanted:
+                        raise RuntimeError(f"{label}: missing {wanted!r} witness, received {got!r}")
+
+                event(b"P")
+                proc.send_signal(sig)
+                event(b"S")
+                if ack.write(b"A") != 1:
+                    raise RuntimeError(f"{label}: short acknowledgement")
+                out, err = proc.communicate(timeout=10)
+                check((proc.returncode, out, err) == (130, b"", b"noko: error: cancelled\n"),
+                      f"{label}: cancellation result {(proc.returncode, out, err)}")
+                check(fcntl.fcntl(stdin, fcntl.F_GETFL) == flags, f"{label}: stdin flags restored")
+                check(case.calls() == [], f"{label}: no launch")
+                check(all(marker.encode() not in err for marker in case.secrets()), f"{label}: private diagnostics")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+
+
+if not SHIPPED:
+    for mode in check_modes.select(("none", "speed")):
+        binary = WORK / f"stdin-witness-{mode}"
+        subprocess.run(["odin", "build", "odin/aicli/cmd", "-vet", "-vet-packages:main,aicli",
+                        f"-o:{mode}", "-define:AICLI_STDIN_POLL_WITNESS=true", f"-out:{binary}"],
+                       cwd=ROOT, check=True, timeout=180)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                witnessed_signal(binary, sig)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                check(False, str(error))
+
 
 # A stdin that never ends is bounded by the deadline.
 case = Case("ok")

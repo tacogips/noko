@@ -41,22 +41,22 @@ within :: proc(root, relative: string, allocator := context.temp_allocator) -> (
 // Fill the directory this test claimed. A C path that cannot be allocated is
 // nil, which the system refuses, so no helper here acts on another path.
 @(private = "file")
-populate_world :: proc(claimed: string, allocator: runtime.Allocator) -> (w: World, problem: string) {
+populate_world :: proc(claimed: string, allocator: runtime.Allocator, trace: ^Setup_Trace) -> (w: World, problem: string) {
 	context.allocator = allocator
-	root, resolved := canonical(claimed)
+	root, resolved := canonical(claimed, trace)
 	if !resolved || len(root) < 2 || root[0] != '/' {return {}, "the private directory has no canonical path"}
 	names := [3]string{"home", "work", "source"}
 	directories: [3]string
 	for name, i in names {
 		path, placed := within(root, name, allocator)
-		if !placed || !private_dir(path) {return {}, "a world directory is missing"}
+		if !placed || !private_dir(path, trace) {return {}, "a world directory is missing"}
 		directories[i] = path
 	}
 	manifest, placed := within(root, "source/noko-plugin.toml", allocator)
-	if !placed || !create_file(manifest, transmute([]u8)string(MANIFEST), 0o600) {return {}, "the source manifest is missing"}
+	if !placed || !create_file(manifest, transmute([]u8)string(MANIFEST), 0o600, trace = trace) {return {}, "the source manifest is missing"}
 	program, named := within(root, "source/run.sh", allocator)
 	script := "#!/bin/sh\nexit 7\n"
-	if !named || !create_file(program, transmute([]u8)script, 0o700) {return {}, "the source program is missing"}
+	if !named || !create_file(program, transmute([]u8)script, 0o700, trace = trace) {return {}, "the source program is missing"}
 	faults, error := new(Faults, allocator)
 	if error != nil {return {}, "out of memory"}
 	faults.in_memory = true
@@ -67,7 +67,7 @@ populate_world :: proc(claimed: string, allocator: runtime.Allocator) -> (w: Wor
 // file exists; otherwise nothing of it stays. lifetime: the world lives in
 // allocator.
 @(private = "file")
-build_world :: proc(base: string, allocator: runtime.Allocator) -> (w: World, problem: string) {
+build_world :: proc(base: string, allocator: runtime.Allocator, trace: ^Setup_Trace = nil) -> (w: World, problem: string) {
 	context.allocator = context.temp_allocator
 	SUFFIX :: "/pluginexec.XXXXXXXX"
 	template: [posix.PATH_MAX]u8
@@ -76,11 +76,20 @@ build_world :: proc(base: string, allocator: runtime.Allocator) -> (w: World, pr
 	}
 	copy(template[:], base)
 	copy(template[len(base):], SUFFIX)
-	if posix.mkdtemp(raw_data(template[:])) == nil {return {}, "no private directory"}
+	claim := setup_attempt(trace, .Claim, string(template[:len(base) + len(SUFFIX)]))
+	got := posix.mkdtemp(raw_data(template[:]))
+	setup_result(claim, got == nil ? -1 : 0)
+	if got == nil {return {}, "no private directory"}
 	// lifetime: claimed points into template and is only used in this frame.
 	claimed := string(cstring(raw_data(template[:])))
-	w, problem = populate_world(claimed, allocator)
-	if problem != "" && !remove_tree(claimed) {return {}, "a partial world was left behind"}
+	if trace != nil {trace.claimed_len = copy(trace.claimed[:], claimed)}
+	w, problem = populate_world(claimed, allocator, trace)
+	if problem != "" {
+		cleanup := setup_attempt(trace, .Cleanup, claimed)
+		removed := remove_tree(claimed)
+		setup_result(cleanup, removed ? 0 : -1)
+		if !removed {return {}, "a partial world was left behind"}
+	}
 	return
 }
 
@@ -788,6 +797,8 @@ Fail_At :: struct {
 	at, size:       int,
 	seen, hits:     int,
 	later:          int, // allocations asked for after the refusal
+	trace:          ^Setup_Trace,
+	frontier:       int,
 }
 
 @(private)
@@ -801,6 +812,7 @@ fail_at_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: in
 		if f.size > 0 {refused = f.hits == 0 && size == f.size}
 		if refused {
 			f.hits += 1
+			if f.trace != nil {f.frontier = f.trace.count}
 			return nil, .Out_Of_Memory
 		}
 	}
@@ -1299,6 +1311,85 @@ every_listed_and_offered_manifest_is_released :: proc(t: ^testing.T) {
 	testing.expect_value(t, changed.launches, 0)
 }
 
+// Compare each observation to the independently specified setup sequence.
+@(private = "file")
+check_setup_trace :: proc(t: ^testing.T, base: string, trace: ^Setup_Trace, failed: bool, frontier: int) -> bool {
+	if !testing.expect(t, !trace.invalid && !trace.open_live, "setup trace overflow or unowned descriptor") {return false}
+	claimed := string(trace.claimed[:trace.claimed_len])
+	prefix := fmt.tprintf("%s/pluginexec.", base)
+	if !testing.expect(t, strings.has_prefix(claimed, prefix) && len(claimed) == len(prefix) + 8,
+	                   "setup did not claim its own child") {return false}
+	forward := trace.count
+	if failed {
+		if !testing.expect_value(t, trace.count, frontier + 1) {return false}
+		cleanup := &trace.rows[frontier]
+		if !testing.expect(t, cleanup.op == .Cleanup && cleanup.result == 0 &&
+		                   string(cleanup.path[:cleanup.path_len]) == claimed, "setup cleanup target or result differs") {return false}
+		forward = frontier
+	}
+	at := 0
+	next :: proc(t: ^testing.T, trace: ^Setup_Trace, at: ^int, end: int, op: Setup_Op,
+	             path := "", mode: u16 = 0, generation := 0) -> ^Setup_Row {
+		if at^ >= end {return nil}
+		i := at^
+		at^ += 1
+		row := &trace.rows[i]
+		if !testing.expectf(t, row.op == op && string(row.path[:row.path_len]) == path &&
+		                    row.mode == mode && row.generation == generation,
+		                    "setup operation %d: expected %v %q mode %o generation %d; got %v %q mode %o generation %d",
+		                    i, op, path, mode, generation, row.op, string(row.path[:row.path_len]), row.mode, row.generation) {
+			return nil
+		}
+		return row
+	}
+	succeeded :: proc(t: ^testing.T, row: ^Setup_Row) -> bool {
+		return row != nil && testing.expect(t, row.result == 0, "setup syscall failed")
+	}
+	if !succeeded(t, next(t, trace, &at, forward, .Claim, fmt.tprintf("%sXXXXXXXX", prefix))) {return false}
+	if at == forward {return failed}
+	if !succeeded(t, next(t, trace, &at, forward, .Canonical, claimed)) {return false}
+	for name in ([?]string{"home", "work", "source"}) {
+		if at == forward {return failed}
+		path := fmt.tprintf("%s/%s", claimed, name)
+		if !succeeded(t, next(t, trace, &at, forward, .Mkdir, path, 0o700)) {return false}
+		if at == forward {return failed}
+		if !succeeded(t, next(t, trace, &at, forward, .Lstat, path)) {return false}
+	}
+	File :: struct {path, bytes: string, mode: u16}
+	files := [?]File{{"source/noko-plugin.toml", MANIFEST, 0o600}, {"source/run.sh", "#!/bin/sh\nexit 7\n", 0o700}}
+	for file, i in files {
+		if at == forward {return failed}
+		generation := i + 1
+		path := fmt.tprintf("%s/%s", claimed, file.path)
+		row := next(t, trace, &at, forward, .Open, path, file.mode, generation)
+		if row == nil || !testing.expect(t, row.result >= 0 && row.result == int(row.fd) &&
+		                              row.flags == {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, "setup open flags or descriptor differ") {return false}
+		fd := row.fd
+		chmod := next(t, trace, &at, forward, .Chmod, mode = file.mode, generation = generation)
+		if !succeeded(t, chmod) || !testing.expect_value(t, chmod.fd, fd) {return false}
+		for offset := 0; offset < len(file.bytes); {
+			write := next(t, trace, &at, forward, .Write, generation = generation)
+			if write == nil || !testing.expect(t, write.fd == fd && write.offset == offset &&
+			                                  write.requested == len(file.bytes) - offset &&
+			                                  string(write.data[:write.requested]) == file.bytes[offset:], "setup write differs") {return false}
+			if write.result == -1 && write.error == EINTR {continue}
+			if !testing.expect(t, write.result > 0 && write.result <= write.requested, "setup write result differs") {return false}
+			offset += write.result
+		}
+		for op in ([?]Setup_Op{.Sync, .Full_Sync, .Close}) {
+			observed := next(t, trace, &at, forward, op, generation = generation)
+			if !succeeded(t, observed) || !testing.expect_value(t, observed.fd, fd) {return false}
+			if op == .Full_Sync && !testing.expect_value(t, i32(observed.command), i32(51)) {return false}
+		}
+	}
+	if at < forward {
+		row := &trace.rows[at]
+		return testing.expectf(t, false, "unexpected setup operation %v on %q after run.sh close",
+		                       row.op, string(row.path[:row.path_len]))
+	}
+	return true
+}
+
 // A world that could not be set up whole yields no path to work with.
 @(test)
 fixture_setup_fails_closed :: proc(t: ^testing.T) {
@@ -1316,17 +1407,21 @@ fixture_setup_fails_closed :: proc(t: ^testing.T) {
 	}
 	faulted := 0
 	for at := 0; ; at += 1 {
-		fail := Fail_At{backing = context.temp_allocator, at = at}
-		w, problem := build_world(base, {fail_at_proc, &fail})
+		trace: Setup_Trace
+		// lifetime: build_world borrows trace and fail synchronously in this iteration.
+		fail := Fail_At{backing = context.temp_allocator, at = at, trace = &trace}
+		w, problem := build_world(base, {fail_at_proc, &fail}, &trace)
+		observed := check_setup_trace(t, base, &trace, fail.hits > 0, fail.frontier)
 		if fail.hits == 0 {
 			testing.expect_value(t, problem, "")
+			testing.expect(t, observed, "successful setup trace was incomplete")
 			remove_world(w)
 			break
 		}
 		faulted += 1
 		closed := testing.expectf(t, problem != "" && w.root == "" && w.env.home == "", "allocation %d was lost", at)
 		left, listed := entry_names(base)
-		if !testing.expect(t, listed && len(left) == 0) || !closed {return}
+		if !testing.expect(t, listed && len(left) == 0) || !closed || !observed {return}
 	}
 	testing.expect(t, faulted >= 8, "the setup was hardly faulted")
 

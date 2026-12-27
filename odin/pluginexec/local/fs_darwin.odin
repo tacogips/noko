@@ -68,11 +68,80 @@ join :: proc(parts: ..string) -> string {
 	return strings.join(parts, "/")
 }
 
+// The fixture owns this bounded trace. Ordinary callers pass nil and do not record.
 @(private)
-canonical :: proc(path: string) -> (string, bool) {
+Setup_Op :: enum {Claim, Canonical, Mkdir, Lstat, Open, Chmod, Write, Sync, Full_Sync, Stat, Close, Unlink, Cleanup}
+
+@(private)
+Setup_Row :: struct {
+	op: Setup_Op,
+	path: [posix.PATH_MAX]u8,
+	path_len: int,
+	fd: posix.FD,
+	generation: int,
+	flags: posix.O_Flags,
+	command: posix.FCNTL_Cmd,
+	mode: u16,
+	data: [256]u8,
+	offset, requested: int,
+	result, error: int,
+}
+
+@(private)
+Setup_Trace :: struct {
+	rows: [64]Setup_Row,
+	count: int,
+	invalid: bool,
+	open_fd: posix.FD,
+	generation: int,
+	open_live: bool,
+	claimed: [posix.PATH_MAX]u8,
+	claimed_len: int,
+}
+
+@(private)
+setup_attempt :: proc(trace: ^Setup_Trace, op: Setup_Op, path := "", fd: posix.FD = -1,
+                      flags: posix.O_Flags = {}, mode: u16 = 0, data: []u8 = nil, offset := 0,
+                      command: posix.FCNTL_Cmd = {}) -> ^Setup_Row {
+	if trace == nil {return nil}
+	if trace.count >= len(trace.rows) || len(path) >= posix.PATH_MAX || len(data) > len(trace.rows[0].data) {
+		trace.invalid = true
+		return nil
+	}
+	row := &trace.rows[trace.count]
+	trace.count += 1
+	row.op = op
+	row.path_len = copy(row.path[:], path)
+	row.fd = fd
+	row.flags = flags
+	row.command = command
+	row.mode = mode
+	row.requested = copy(row.data[:], data)
+	row.offset = offset
+	if fd >= 0 {
+		if !trace.open_live || trace.open_fd != fd {trace.invalid = true}
+		row.generation = trace.generation
+	}
+	return row
+}
+
+@(private)
+setup_result :: proc(row: ^Setup_Row, result: int, error := 0) {
+	if row != nil {
+		row.result = result
+		row.error = error
+	}
+}
+
+@(private)
+canonical :: proc(path: string, trace: ^Setup_Trace = nil) -> (string, bool) {
 	if path == "" || strings.index_byte(path, 0) >= 0 {return "", false}
 	resolved: [posix.PATH_MAX + 1]u8
-	got := posix.realpath(cstr(path), raw_data(resolved[:]))
+	name := cstr(path)
+	if name == nil {return "", false}
+	row := setup_attempt(trace, .Canonical, string(name))
+	got := posix.realpath(name, raw_data(resolved[:]))
+	setup_result(row, got == nil ? -1 : 0)
 	if got == nil {return "", false}
 	copied, copy_error := strings.clone(string(got))
 	return copied, copy_error == nil
@@ -267,12 +336,15 @@ still_at :: proc(path: string, fd: posix.FD) -> bool {
 }
 
 @(private)
-write_fd :: proc(fd: posix.FD, data: []u8) -> bool {
+write_fd :: proc(fd: posix.FD, data: []u8, trace: ^Setup_Trace = nil) -> bool {
 	done := 0
 	for done < len(data) {
 		remaining := len(data) - done
+		row := setup_attempt(trace, .Write, fd = fd, data = data[done:], offset = done)
 		n := posix.write(fd, raw_data(data[done:]), uint(remaining))
-		if n < 0 && pxl_errno()^ == EINTR {continue}
+		error := n < 0 ? int(pxl_errno()^) : 0
+		setup_result(row, int(n), error)
+		if n < 0 && error == EINTR {continue}
 		if n <= 0 || int(n) > remaining {return false}
 		done += int(n)
 	}
@@ -280,8 +352,16 @@ write_fd :: proc(fd: posix.FD, data: []u8) -> bool {
 }
 
 @(private)
-full_sync :: proc(fd: posix.FD) -> bool {
-	return posix.fsync(fd) == .OK && posix.fcntl(fd, transmute(posix.FCNTL_Cmd)i32(F_FULLFSYNC)) == 0
+full_sync :: proc(fd: posix.FD, trace: ^Setup_Trace = nil) -> bool {
+	row := setup_attempt(trace, .Sync, fd = fd)
+	synced := posix.fsync(fd)
+	setup_result(row, int(synced))
+	if synced != .OK {return false}
+	command := transmute(posix.FCNTL_Cmd)i32(F_FULLFSYNC)
+	full := setup_attempt(trace, .Full_Sync, fd = fd, command = command)
+	result := posix.fcntl(fd, command)
+	setup_result(full, int(result))
+	return result == 0
 }
 
 // Names one filesystem object, whatever path leads to it. Zero names none.
@@ -362,27 +442,51 @@ discard_owned :: proc(holder_parent, path: string, owned: Object_Id, fault: ^Fau
 
 // A new private file that must not exist yet. made names it when it was kept.
 @(private)
-create_file :: proc(path: string, data: []u8, mode: u16, made: ^Object_Id = nil) -> bool {
+create_file :: proc(path: string, data: []u8, mode: u16, made: ^Object_Id = nil, trace: ^Setup_Trace = nil) -> bool {
 	if path == "" || strings.index_byte(path, 0) >= 0 {return false}
 	name, name_error := strings.clone_to_cstring(path)
 	if name_error != nil || name == nil {return false}
-	return create_named(name, data, mode, made)
+	return create_named(name, data, mode, made, trace)
 }
 
 // create_file for a C name the caller already prepared and checked.
 @(private)
-create_named :: proc(name: cstring, data: []u8, mode: u16, made: ^Object_Id = nil) -> bool {
-	fd := posix.open(name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)mode)
+create_named :: proc(name: cstring, data: []u8, mode: u16, made: ^Object_Id = nil, trace: ^Setup_Trace = nil) -> bool {
+	flags := posix.O_Flags{.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}
+	opened := setup_attempt(trace, .Open, string(name), flags = flags, mode = mode)
+	fd := posix.open(name, flags, transmute(posix.mode_t)mode)
+	setup_result(opened, int(fd))
 	if fd < 0 {return false}
-	ok := posix.fchmod(fd, transmute(posix.mode_t)mode) == .OK
-	ok = ok && write_fd(fd, data) && full_sync(fd)
+	if opened != nil {
+		if trace.open_live {trace.invalid = true}
+		trace.open_live = true
+		trace.open_fd = fd
+		trace.generation += 1
+		opened.fd = fd
+		opened.generation = trace.generation
+	}
+	chmod := setup_attempt(trace, .Chmod, fd = fd, mode = mode)
+	permission := posix.fchmod(fd, transmute(posix.mode_t)mode)
+	setup_result(chmod, int(permission))
+	ok := permission == .OK
+	ok = ok && write_fd(fd, data, trace) && full_sync(fd, trace)
 	s: posix.stat_t
 	if ok && made != nil {
-		ok = posix.fstat(fd, &s) == .OK
+		stat := setup_attempt(trace, .Stat, fd = fd)
+		status := posix.fstat(fd, &s)
+		setup_result(stat, int(status))
+		ok = status == .OK
 		if ok {made^ = object_id(s)}
 	}
-	if posix.close(fd) != .OK {ok = false}
-	if !ok {_ = posix.unlink(name)}
+	closed := setup_attempt(trace, .Close, fd = fd)
+	status := posix.close(fd)
+	setup_result(closed, int(status))
+	if closed != nil {trace.open_live = false}
+	if status != .OK {ok = false}
+	if !ok {
+		rollback := setup_attempt(trace, .Unlink, string(name))
+		setup_result(rollback, int(posix.unlink(name)))
+	}
 	return ok
 }
 
@@ -439,10 +543,22 @@ replace_file :: proc(dir, name: string, data: []u8, refuse_rename := false, refu
 
 // Create dir when absent and require a private directory of the caller.
 @(private)
-private_dir :: proc(path: string) -> bool {
-	if posix.mkdir(cstr(path), transmute(posix.mode_t)u16(0o700)) != .OK && pxl_errno()^ != EEXIST {return false}
+private_dir :: proc(path: string, trace: ^Setup_Trace = nil) -> bool {
+	name := cstr(path)
+	if name == nil {return false}
+	mode_wanted :: u16(0o700)
+	mkdir := setup_attempt(trace, .Mkdir, string(name), mode = mode_wanted)
+	created := posix.mkdir(name, transmute(posix.mode_t)mode_wanted)
+	error := created != .OK ? int(pxl_errno()^) : 0
+	setup_result(mkdir, int(created), error)
+	if created != .OK && error != EEXIST {return false}
 	s: posix.stat_t
-	if posix.lstat(cstr(path), &s) != .OK {return false}
+	checked_name := cstr(path)
+	if checked_name == nil {return false}
+	lstat := setup_attempt(trace, .Lstat, string(checked_name))
+	status := posix.lstat(checked_name, &s)
+	setup_result(lstat, int(status))
+	if status != .OK {return false}
 	mode := mode_of(s)
 	return mode & TYPE_MASK == TYPE_DIR && mode & 0o777 == 0o700 && u32(s.st_uid) == u32(posix.geteuid())
 }

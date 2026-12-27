@@ -686,22 +686,41 @@ COMMAND_CASES = [loopback_origin, shipped]
 MANY_WORLDS = {formats, bad_archives, trust}
 
 
-def run_cases(run, cases):
-    """Runs the cases with at most three at once; returns {name: error} of the failed ones."""
+WORKERS = 3
 
+
+def case_executor():
+    return ThreadPoolExecutor(max_workers=WORKERS)
+
+
+def drain(futures):
+    results, errors = {}, {}
+    for name, future in futures:
+        try:
+            results[name] = future.result()
+        except Exception:
+            errors[name] = traceback.format_exc()
+    return results, errors
+
+
+def submit_cases(executor, run, cases, *, leaf=None):
     def one(case):
         start = time.monotonic()
+        outcome = "FAIL"
         try:
             world = World(run, case.__name__)
             case(run, world) if case in MANY_WORLDS else case(world)
-            error = None
-        except Exception:
-            error = traceback.format_exc()
-        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, error
+            outcome = "ok  "
+        finally:
+            print(f"{outcome} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
 
-    with ThreadPoolExecutor(3) as pool:
-        return {name: error for name, error in pool.map(one, cases) if error is not None}
+    return [(case.__name__, executor.submit(leaf or one, case)) for case in cases]
+
+
+def run_cases(executor, run, cases):
+    """Return failed cases in plan order after collecting every leaf."""
+    _, errors = drain(submit_cases(executor, run, cases))
+    return errors
 
 
 # The complete native suites by name, kept apart from the sources. A test that
@@ -845,7 +864,8 @@ def main():
     consumer, driver, signer, noko, directory, *names = args
     run = Run(consumer, driver, signer, noko, directory)
     cases = [f for f in LIST_CASES + DOWNLOAD_CASES + COMMAND_CASES if not names or f.__name__ in names]
-    failed = run_cases(run, cases)
+    with case_executor() as executor:
+        failed = run_cases(executor, run, cases)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
     print(f"{len(cases) - len(failed)} of {len(cases)} cases passed")

@@ -142,6 +142,60 @@ host_stdin_is_terminal :: proc(ctx: rawptr) -> bool {
 	return c_isatty(0) != 0
 }
 
+@(private)
+STDIN_POLL_WITNESS :: #config(AICLI_STDIN_POLL_WITNESS, false)
+
+when STDIN_POLL_WITNESS {
+	@(private)
+	witness_descriptor :: proc(name: cstring) -> (c.int, bool) {
+		raw := posix.getenv(name)
+		if raw == nil { return -1, false }
+		fd: c.int
+		for digit in transmute([]u8)string(raw) {
+			if digit < '0' || digit > '9' { return -1, false }
+			n := c.int(digit - '0')
+			if fd > (max(c.int) - n) / 10 { return -1, false }
+			fd = fd * 10 + n
+		}
+		return fd, fd >= 3
+	}
+
+	@(private)
+	witness_byte :: proc(fd: c.int, value: u8) -> bool {
+		byte := value
+		for {
+			written := c_write(fd, &byte, 1)
+			if written == 1 { return true }
+			if written >= 0 || c_errno_loc()^ != EINTR { return false }
+		}
+	}
+
+	// Only the witnessed binary holds the real stdin operation open past its poll.
+	@(private)
+	witness_stdin_poll :: proc(ctx: rawptr, deadline: u64) -> bool {
+		ready, ready_ok := witness_descriptor("AICLI_POLL_READY_FD")
+		ack, ack_ok := witness_descriptor("AICLI_POLL_ACK_FD")
+		if !ready_ok || !ack_ok || ready == ack || host_cancel_requested(ctx) { return false }
+		if !witness_byte(ready, 'P') { return false }
+		latched := false
+		for host_now_ms(ctx) < deadline {
+			if !latched && host_cancel_requested(ctx) {
+				if !witness_byte(ready, 'S') { return false }
+				latched = true
+			}
+			pfd := Pollfd{fd = ack, events = POLLIN}
+			count := c_poll(&pfd, 1, 25)
+			if count == 0 || (count < 0 && c_errno_loc()^ == EINTR) { continue }
+			if count < 0 || pfd.revents != POLLIN || !latched { return false }
+			byte: u8
+			got := c_read(ack, &byte, 1)
+			if got < 0 && c_errno_loc()^ == EINTR { continue }
+			return got == 1 && byte == 'A'
+		}
+		return false
+	}
+}
+
 // Waits at most one slice with poll, then reads once: a signal is seen within
 // one slice and is never lost between the check and a blocking read.
 @(private)
@@ -172,6 +226,11 @@ read_stdin_with_poll :: proc(ctx: rawptr, fd: c.int, buf: []u8, deadline_ms: u64
 		return 0, .Failed
 	}
 	if ready == 0 {
+		when STDIN_POLL_WITNESS {
+			if fd == 0 && poll_fn == c_poll && !witness_stdin_poll(ctx, deadline_ms) {
+				return 0, .Failed
+			}
+		}
 		return 0, .Again
 	}
 	if host_cancel_requested(ctx) || host_now_ms(ctx) >= deadline_ms {
