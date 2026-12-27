@@ -174,7 +174,7 @@ unsafe_roots_and_missing_stores_are_refused :: proc(t: ^testing.T) {
 other_process_can_write :: proc(t: ^testing.T, root: string) -> bool {
 	database := fmt.tprintf("%s/%s", root, DATABASE_NAME)
 	state, out, complaint, err := os.process_exec(
-		{command = {"/usr/bin/sqlite3", "-batch", "-init", "/dev/null", database, "BEGIN IMMEDIATE; ROLLBACK;"}},
+		{command = {"/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null", database, "BEGIN IMMEDIATE;", "ROLLBACK;"}},
 		context.allocator,
 	)
 	defer delete(out)
