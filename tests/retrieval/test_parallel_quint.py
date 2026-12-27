@@ -13,6 +13,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import local_quint as lq  # noqa: E402
+from migration import run_workflow as rw  # noqa: E402
 
 MODEL = ROOT / "odin/retrieval/model.qnt"
 FAKE = r'''
@@ -457,15 +459,142 @@ def prepare_run_dir(root, environ, raven_exists, print_home, token=None):
     return "created", run
 
 
+def source_raven(root):
+    try:
+        return rw.raven_executable(root)
+    except FileNotFoundError:
+        if (root / ".raven").is_symlink():
+            raise
+        return None
+
+
 def raven_home(root):
-    result = subprocess.run([sys.executable, "-B", str(root / "vendor/raven/cli/build_paths.py"), "--project", str(root), "--print-home"],
-                            capture_output=True, text=True, cwd=root)
-    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+    executable = source_raven(root)
+    return rw.raven_path(executable, root, "home") if executable else None
+
+
+def reexec_raven(root):
+    slot = root / ".raven"
+    managed = slot.is_symlink()
+    if os.path.lexists(slot) and not slot.is_dir():
+        raise ValueError(f"{slot} is not a usable directory")
+    executable = source_raven(root)
+    if managed:
+        configured = rw.raven_path(executable, root, "builds", "path")
+        if configured.is_symlink() or not configured.is_dir() or not slot.samefile(configured):
+            raise ValueError(f"{slot} does not point to this checkout's build path at {configured}")
+    verifier = slot / "raven"
+    if not verifier.exists():
+        return None
+    if executable:
+        return executable
+    if not stat.S_ISREG(verifier.lstat().st_mode) or not os.access(verifier, os.X_OK):
+        raise ValueError(f"{verifier} is not a physical executable")
+    return verifier
 
 
 class RunDirectoryResolution(unittest.TestCase):
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="lq-resolve.", dir=run_root()))
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="lq-resolve.", dir=run_root()))).resolve()
+
+    def cli(self, body, relative="bin/raven"):
+        exe = self.base / relative
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("#!/bin/sh\n" + body + "\n")
+        exe.chmod(0o700)
+        return exe
+
+    def dispatch(self, *argv, inherited=""):
+        with mock.patch.dict(os.environ, {"RAVEN_RUN_DIR": inherited}), mock.patch(__name__ + ".ROOT", self.base):
+            return main(list(argv))
+
+    def test_inherited_run_never_inspects_executables(self):
+        with mock.patch(__name__ + ".reexec_raven", side_effect=AssertionError("inspected executable")), \
+                mock.patch(__name__ + ".suites", return_value=unittest.TestSuite()):
+            self.assertEqual(self.dispatch("--cheap", inherited=str(self.base)), 0)
+        self.assertFalse((self.base / ".raven").exists())
+
+    def test_failed_or_invalid_lookup_never_allocates_fallback(self):
+        for body in ("echo denied >&2; exit 17", "echo relative", "echo", "printf '/valid\\n/extra\\n'"):
+            with self.subTest(body=body):
+                self.cli(body)
+                self.assertEqual(self.dispatch("--cheap"), 1)
+                self.assertFalse((self.base / ".raven").exists())
+        exe = self.base / "bin/raven"
+        exe.chmod(0o600)
+        self.assertEqual(self.dispatch("--cheap"), 1)
+        self.assertFalse((self.base / ".raven").exists())
+
+    def test_managed_link_never_executes_linked_verifier(self):
+        elsewhere = self.base / "other output"
+        elsewhere.mkdir()
+        (self.base / ".raven").symlink_to(elsewhere)
+        self.cli("touch decoy-ran; exit 99", ".raven/raven")
+        self.assertEqual(self.dispatch("--cheap"), 1)
+        self.cli("""printf '%s\\n' "$PWD/mismatched output" """)
+        self.assertEqual(self.dispatch("--cheap"), 1)
+        self.assertFalse((self.base / "decoy-ran").exists())
+        self.assertEqual(sorted(path.name for path in elsewhere.iterdir()), ["raven"])
+
+    def test_managed_reexec_uses_trusted_cli_after_configured_path_query(self):
+        output = self.base / "configured output"
+        output.mkdir()
+        (self.base / ".raven").symlink_to(output)
+        self.cli("touch decoy-ran; exit 99", ".raven/raven")
+        exe = self.cli("""test "$*" = 'builds path' || exit 12
+printf '%s\\n' "$PWD/configured output"
+""")
+        real_run = subprocess.run
+        commands = []
+
+        def call(command, **kwargs):
+            self.assertEqual(kwargs["cwd"], self.base)
+            commands.append(command)
+            if command == [str(exe), "builds", "path"]:
+                return real_run(command, **kwargs)
+            return subprocess.CompletedProcess(command, 27)
+
+        with mock.patch.object(subprocess, "run", side_effect=call):
+            self.assertEqual(self.dispatch("--cheap", "forward me"), 27)
+        self.assertEqual(commands, [
+            [str(exe), "builds", "path"],
+            [str(exe), "builds", "run", "--", sys.executable, "-B",
+             str(Path(__file__).resolve()), "--cheap", "forward me"],
+        ])
+        self.assertFalse((self.base / "decoy-ran").exists())
+
+    def test_reexec_uses_exact_argv_and_returns_child_status(self):
+        verifier = self.cli("exit 99", ".raven/raven")
+        for executable in (verifier, self.base / "bin/raven"):
+            with self.subTest(executable=executable):
+                if executable != verifier:
+                    self.cli("exit 99")
+                with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 27)) as run:
+                    self.assertEqual(self.dispatch("--cheap", "forward me"), 27)
+                run.assert_called_once_with([str(executable), "builds", "run", "--", sys.executable, "-B",
+                                             str(Path(__file__).resolve()), "--cheap", "forward me"], cwd=self.base)
+
+    def test_active_lookup_allocates_and_cleans_distinct_private_runs(self):
+        home = self.base / "active home "
+        self.cli("""test "$1" = home || exit 12; printf '%s\\n' "$PWD/active home " """)
+        visited = []
+
+        def suite(cheap):
+            self.assertTrue(cheap)
+            run = Path(os.environ["RAVEN_RUN_DIR"])
+            self.assertEqual(run.parent, home)
+            self.assertRegex(run.name, r"^run\.[0-9a-f]{16}$")
+            self.assertEqual(run.stat().st_mode & 0o777, 0o700)
+            visited.append(run)
+            return unittest.TestSuite()
+
+        with mock.patch(__name__ + ".suites", side_effect=suite):
+            self.assertEqual(self.dispatch("--cheap"), 0)
+            self.assertEqual(self.dispatch("--cheap"), 0)
+        self.assertEqual(len(set(visited)), 2)
+        self.assertEqual(list(home.iterdir()), [])
+        self.assertFalse((self.base / ".raven").exists())
 
     def test_environment_wins(self):
         self.assertEqual(prepare_run_dir(self.base, {"RAVEN_RUN_DIR": "x"}, True, lambda: None), ("environment", Path("x")))
@@ -607,11 +736,16 @@ def load_tests(loader, tests, pattern):
 
 def main(argv):
     cheap = "--cheap" in argv
-    mode, run = prepare_run_dir(ROOT, os.environ, (ROOT / ".raven/raven").exists(), lambda: raven_home(ROOT))
-    if mode == "raven":
-        result = subprocess.run([str(ROOT / ".raven/raven"), "builds", "run", "--", sys.executable, "-B",
-                                 str(Path(__file__).resolve()), *argv], cwd=ROOT)
-        return result.returncode
+    try:
+        executable = None if os.environ.get("RAVEN_RUN_DIR") else reexec_raven(ROOT)
+        mode, run = prepare_run_dir(ROOT, os.environ, executable is not None, lambda: raven_home(ROOT))
+        if mode == "raven":
+            result = subprocess.run([str(executable), "builds", "run", "--", sys.executable, "-B",
+                                     str(Path(__file__).resolve()), *argv], cwd=ROOT)
+            return result.returncode
+    except (OSError, ValueError) as exc:
+        print(f"cannot prepare retrieval test run: {exc}", file=sys.stderr)
+        return 1
     created = mode == "created"
     if created:
         os.environ["RAVEN_RUN_DIR"] = str(run)
@@ -620,6 +754,7 @@ def main(argv):
         return 0 if result.wasSuccessful() else 1
     finally:
         if created:
+            os.environ.pop("RAVEN_RUN_DIR", None)
             shutil.rmtree(run, ignore_errors=True)
 
 

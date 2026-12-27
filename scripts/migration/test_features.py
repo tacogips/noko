@@ -820,6 +820,45 @@ class RunTests(Base):
             with mock.patch.object(features, "raven_home", lambda root: str(elsewhere)):
                 features.prepare_output(alias)
 
+    def test_linked_output_uses_source_cli_and_active_home(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source = base / "trusted source"
+        exe = source / "bin/raven"
+        exe.parent.mkdir(parents=True)
+        shutil.copy2(rw.raven_executable(features.ROOT), exe)
+        target = base / "feature target"
+        target.mkdir()
+        active, other = base / "active home ", base / "wrong home"
+        active.mkdir()
+        other.mkdir()
+        (target / ".raven").symlink_to(active)
+        sentinel = active / "raven"
+        sentinel.write_text("#!/bin/sh\ntouch decoy-ran\nexit 99\n")
+        sentinel.chmod(0o700)
+        with mock.patch.object(features, "ROOT", source), \
+                mock.patch.dict(os.environ, {"RAVEN_BUILD_ROOT": str(base / "configured")}):
+            self.assertNotEqual(rw.raven_path(exe, target, "builds", "path"), active)
+            self.assertEqual(features.raven_home(target), active)
+            previous = Path.cwd()
+            features.prepare_output(target)
+            self.assertEqual(Path.cwd(), previous)
+            self.assertTrue((target / ".raven").samefile(active))
+            launch = mock.Mock()
+            for script, message in [
+                (f"printf '%s\\n' {shlex.quote(str(other))}", "does not resolve"),
+                ("echo 'resolver refused' >&2; exit 17", "exited 17: resolver refused"),
+            ]:
+                with self.subTest(message=message):
+                    exe.unlink()
+                    exe.write_text("#!/bin/sh\n" + script + "\n")
+                    exe.chmod(0o700)
+                    with self.assertRaisesRegex(ValueError, message):
+                        features.run_feature(self.feature, target, riela=launch)
+                    self.assertEqual(Path.cwd(), previous)
+                    self.assertFalse((active / "features").exists())
+                    self.assertFalse((target / "decoy-ran").exists())
+                    launch.assert_not_called()
+
 
 class DigestTests(Base):
     def test_digest_tracks_head_new_and_modified_files_but_not_generated_output(self):

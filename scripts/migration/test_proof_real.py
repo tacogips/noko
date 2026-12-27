@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import run_workflow as rw
+
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('real_proof_gate', ROOT / 'scripts/migration/proof_gate.py')
 gate = importlib.util.module_from_spec(SPEC)
@@ -29,7 +31,7 @@ class RealProofVerifierTest(unittest.TestCase):
         self.tempdir = tempfile.TemporaryDirectory(prefix='proof-real-', dir=ROOT / '.raven')
         self.addCleanup(self.tempdir.cleanup)
         base = Path(self.tempdir.name)
-        self.work = base / 'checkout'
+        self.work = base / 'checkout with spaces'
         configured = base / 'builds'
         (self.work / 'scripts/migration').mkdir(parents=True)
         shutil.copy2(ROOT / 'scripts/verify-design.sh', self.work / 'scripts/verify-design.sh')
@@ -53,8 +55,11 @@ class RealProofVerifierTest(unittest.TestCase):
                         RAVEN_LEAN_SRC=str(ROOT),
                         RAVEN_BUILD_ROOT=str(configured),
                         PATH=str(bindir) + os.pathsep + os.environ.get('PATH', ''))
-        subprocess.run([sys.executable, '-B', str(ROOT / 'vendor/raven/cli/build_paths.py'),
-                        '--project', str(self.work)], env=self.env, check=True)
+        exe = rw.raven_executable(ROOT)
+        rw.raven_command([str(exe), 'builds', 'prepare'], self.work, env=self.env)
+        output = self.work / '.raven'
+        self.assertTrue(output.resolve(strict=True).is_relative_to(configured.resolve()))
+        self.assertTrue(output.samefile(rw.raven_path(exe, self.work, 'home', env=self.env)))
         shutil.copy2(ROOT / '.raven/raven', self.work / '.raven/raven')
 
     def fixture(self, package):

@@ -237,19 +237,16 @@ def features_dir(root):
 
 
 def raven_home(root):
-    helper = ROOT / "vendor/raven/cli/build_paths.py"
-    done = subprocess.run([sys.executable, "-B", str(helper), "--project", str(root), "--print-home"],
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
-    return done.stdout.strip() if done.returncode == 0 else ""
+    return rw.raven_path(rw.raven_executable(ROOT), root, 'home')
 
 
 def prepare_output(root):
-    """Create .raven through the pinned helper and prove it belongs to this checkout."""
+    """Create .raven through the trusted CLI and prove it belongs to this checkout."""
     root = Path(root)
     previous = os.getcwd()
     os.chdir(root)
     try:
-        rw.prepare_raven()
+        rw.prepare_raven(ROOT)
     finally:
         os.chdir(previous)
     raven = root / ".raven"

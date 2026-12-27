@@ -642,8 +642,12 @@ def snapshot_shell(command, *, setup=None, **kwargs):
         if setup is not None:
             setup(command, Path(kwargs["cwd"]))
         return subprocess.CompletedProcess(command, 0)
-    if command[:2] == [sys.executable, "-IB"] and command[3:] == ["--project", ".", "--print-path"]:
-        target = Path(kwargs["cwd"])
+    if Path(command[0]).name == "raven":
+        expected = [str(completion.ROOT / "bin/raven"), "builds", "path"]
+        target = kwargs.get("cwd")
+        if (command != expected or not isinstance(target, Path)
+                or target.parent != completion.COPIES or not target.is_dir()):
+            raise AssertionError(f"unexpected Raven invocation {command!r}, cwd={target!r}")
         path = target.parent / "builds" / target.name
         return subprocess.CompletedProcess(command, 0, stdout=str(path) + "\n")
     return RUN(command, **kwargs)
@@ -722,8 +726,8 @@ class SnapshotTests(unittest.TestCase):
                    GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
                    GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
         self.enterContext(patch.dict(os.environ, env, clear=True))
-        self.root = self.scratch / "root"
-        self.copies = self.scratch / "copies"
+        self.root = self.scratch / "source root"
+        self.copies = self.scratch / "slice copies"
         self.topic = self.scratch / "topic"
         self.target = self.copies / SNAPSHOT_NAME
         self.marker = self.target / ".raven/completion/slice.json"
@@ -740,7 +744,11 @@ class SnapshotTests(unittest.TestCase):
     def repo(self, path):
         path.mkdir()
         fixture_git(path, "init", "-q", "-b", "main")
-        (path / ".gitignore").write_text(".raven\n_apalache-out\n.riela\n")
+        (path / ".gitignore").write_text(".raven\n_apalache-out\n.riela\n/bin/\n")
+        exe = path / "bin/raven"
+        exe.parent.mkdir()
+        exe.write_text("#!/bin/sh\nexit 99\n")
+        exe.chmod(0o700)
         (path / "item").write_text("old\n")
         fixture_git(path, "add", ".")
         fixture_git(path, "commit", "-qm", "initial")
@@ -1068,7 +1076,8 @@ class SnapshotTests(unittest.TestCase):
         self.advance_main()
 
         def forbid_setup(command, **kwargs):
-            self.assertIn(command[0], ("git", sys.executable))
+            self.assertTrue(command[0] == "git" or
+                            command == [str(self.root / "bin/raven"), "builds", "path"])
             return snapshot_shell(command, **kwargs)
 
         with patch.object(completion.subprocess, "run", forbid_setup):
@@ -1088,6 +1097,131 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "does not point to this checkout"):
                 completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
         self.assertEqual(self.marker.read_bytes(), contents)
+
+    def test_real_read_only_lookup_and_managed_snapshot(self):
+        exe = self.root / "bin/raven"
+        shutil.copy2(runner.ROOT / "bin/raven", exe)
+        source_output = self.scratch / "source output"
+        (self.root / ".raven").rename(source_output)
+        (self.root / ".raven").symlink_to(source_output)
+        (source_output / "_apalache-out").mkdir()
+        (self.root / "_apalache-out").symlink_to(source_output / "_apalache-out")
+        inherited = source_output / "completion/slice.json"
+        inherited.write_text("source marker")
+        external = self.scratch / "other output"
+        external.mkdir()
+        sentinel = external / "keep"
+        sentinel.write_text("external sentinel")
+        configured_root = self.scratch / "private builds"
+        lookup = [str(exe), "builds", "path"]
+        observed, setup = [], []
+
+        def shell(command, **kwargs):
+            if command == lookup:
+                self.assertEqual(kwargs["cwd"], self.target)
+                before = [os.path.lexists(self.target / name) for name in (".raven", "_apalache-out")]
+                done = RUN(command, **kwargs)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                destination = Path(done.stdout.removesuffix("\n"))
+                self.assertTrue(destination.is_relative_to(configured_root))
+                if not observed:
+                    self.assertEqual(before, [False, False])
+                    self.assertFalse(os.path.lexists(destination))
+                    self.assertFalse(configured_root.exists())
+                self.assertEqual(before, [os.path.lexists(self.target / name)
+                                          for name in (".raven", "_apalache-out")])
+                observed.append(destination)
+                return done
+            if command[0] == "mise":
+                self.assertEqual(kwargs["cwd"], self.target)
+                self.assertFalse(os.path.lexists(self.marker))
+                self.assertFalse(os.path.lexists(observed[0]))
+                setup.append(command)
+                if command == ["mise", "run", "build:cli"]:
+                    RUN([str(exe), "builds", "prepare"], cwd=self.target, check=True, capture_output=True)
+                return subprocess.CompletedProcess(command, 0)
+            self.assertIn(command[0], ("git", "cp"))
+            return RUN(command, **kwargs)
+
+        with patch.dict(os.environ, {"RAVEN_BUILD_ROOT": str(configured_root)}), \
+                patch.object(completion.subprocess, "run", shell):
+            self.assertEqual(completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE), self.target)
+            self.assert_snapshot(self.target, self.head)
+            self.assertTrue((self.target / ".raven").samefile(observed[0]))
+            self.assertTrue((self.target / "_apalache-out").samefile(observed[0] / "_apalache-out"))
+            self.assertFalse(self.marker.samefile(inherited))
+            before = self.marker.stat()
+            content = self.marker.read_bytes()
+            self.assertEqual(completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE), self.target)
+            self.assertEqual(self.marker.read_bytes(), content)
+            self.assertEqual(self.marker.stat().st_ino, before.st_ino)
+            self.assertEqual(self.marker.stat().st_mtime_ns, before.st_mtime_ns)
+            (self.target / ".raven").unlink()
+            (self.target / ".raven").symlink_to(external)
+            with self.assertRaisesRegex(RuntimeError, "does not point to this checkout"):
+                completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE)
+        self.assertEqual(setup, [["mise", "trust"], ["mise", "run", "build:cli"]])
+        self.assertTrue(all(path == observed[0] for path in observed))
+        self.assertEqual(len(observed), 3)
+        self.assertEqual(inherited.read_text(), "source marker")
+        self.assertEqual(sentinel.read_text(), "external sentinel")
+        self.agent.assert_not_called()
+
+    def test_invalid_native_resolver_never_admits_a_snapshot(self):
+        exe = self.root / "bin/raven"
+        link = self.scratch / "dangling destination"
+        link.symlink_to(self.scratch / "missing")
+        for number, (reply, status, message) in enumerate([
+            (None, 0, "Raven CLI is missing"),
+            (str(self.scratch / "plausible"), 23, "exited 23: resolver refused"),
+            ("relative", 0, "invalid path"),
+            (str(link), 0, "not a physical build destination"),
+        ], 1):
+            with self.subTest(message=message):
+                exe.unlink(missing_ok=True)
+                if reply is not None:
+                    exe.write_text("#!/bin/sh\nexit 99\n")
+                    exe.chmod(0o700)
+
+                def shell(command, **kwargs):
+                    if command == [str(exe), "builds", "path"]:
+                        self.assertEqual(kwargs["cwd"], self.copies / f"r{number}-snapshot")
+                        return subprocess.CompletedProcess(command, status, reply + "\n", "resolver refused")
+                    self.assertIn(command[0], ("git", "cp"))
+                    return RUN(command, **kwargs)
+
+                self.assert_unadmitted(message, shell, number=number)
+        self.assertTrue(link.is_symlink())
+
+    def test_failed_setup_does_not_publish_marker(self):
+        def setup(command, target):
+            if command == ["mise", "run", "build:cli"]:
+                self.assertFalse((target / ".raven/completion/slice.json").exists())
+                raise subprocess.CalledProcessError(18, command)
+
+        self.assert_unadmitted("non-zero exit status 18",
+                               lambda command, **kw: snapshot_shell(command, setup=setup, **kw))
+
+    def test_reservation_refuses_second_copy_at_build_barrier(self):
+        copying = self.process("pause copy")
+        self.assertEqual(next_event(copying), ("copied old item",))
+        copying.send("continue")
+        self.assertEqual(next_event(copying), ("build",))
+        identity = self.target.stat()
+        contender = self.process("pause copy")
+        refused = next_event(contender)
+        self.assertEqual(refused[0], "refused")
+        self.assertIn("no regular slice marker", refused[1])
+        self.assertTrue(os.path.samestat(self.target.stat(), identity))
+        self.assertFalse(os.path.lexists(self.marker))
+        copying.send("continue")
+        self.assertEqual(next_event(copying), ("copied", str(self.target)))
+        self.assert_snapshot(self.target, self.head)
+        published = self.marker.stat()
+        with patch.object(completion.subprocess, "run", snapshot_shell):
+            self.assertEqual(completion.copy_checkout(SNAPSHOT_NAME, SNAPSHOT_PIECE), self.target)
+        self.assertTrue(os.path.samestat(self.marker.stat(), published))
+        self.assertEqual(self.marker.stat().st_mtime_ns, published.st_mtime_ns)
 
     def test_setup_cannot_attach_occupied_completion_output(self):
         old = self.copies / "builds" / SNAPSHOT_NAME / "completion/slice.json"
