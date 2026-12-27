@@ -88,4 +88,115 @@ theorem cut_bounds (continuation : Nat → Bool) (lim : Nat) (_h : 3 ≤ lim) :
     lim - 3 ≤ cutFrom continuation 3 lim ∧ cutFrom continuation 3 lim ≤ lim :=
   cutFrom_bounds continuation 3 lim
 
+inductive Policy where
+  | pristine
+  | bound (revision : Nat) (active : Bool)
+  deriving DecidableEq
+
+structure Binding where
+  instanceId : Nat
+  directory : Nat
+  bot : Nat
+  topic : Nat
+  deriving DecidableEq
+
+structure Authority where
+  scope : Binding
+  policy : Policy
+
+structure Grant where
+  scope : Binding
+  revision : Option Nat
+  request : Nat
+  consent : Bool
+  revoked : Bool
+
+def authorized (a : Authority) (g : Grant) (request : Nat) : Prop :=
+  a.scope = g.scope ∧ g.request = request ∧ g.consent = true ∧ g.revoked = false ∧
+    match a.policy with
+    | .pristine => g.revision = none
+    | .bound n active => active = true ∧ g.revision = some n
+
+def insertAllowed (a : Authority) (g : Grant) (request : Nat) (row : Option State) : Prop :=
+  row = none ∧ authorized a g request
+
+def claimAllowed (a : Authority) (g : Grant) (request : Nat) (row : State) : Prop :=
+  (step row claim starting).2 = true ∧ authorized a g request
+
+def startAllowed (a : Authority) (g : Grant) (request : Nat) (row : State)
+    (locked cancelled : Bool) (count : Nat) : Prop :=
+  row = starting ∧ locked = true ∧ cancelled = false ∧ count = 0 ∧ authorized a g request
+
+def edit (a : Authority) (active : Bool) : Authority :=
+  match a.policy with
+  | .pristine => { a with policy := .bound 1 active }
+  | .bound n _ => { a with policy := .bound (n + 1) active }
+
+theorem bound_exact (a : Authority) (g : Grant) (req n : Nat) (active : Bool)
+    (bound : a.policy = .bound n active) (ok : authorized a g req) :
+    a.scope = g.scope ∧ g.request = req ∧ active = true ∧ g.revision = some n := by
+  simp [authorized, bound] at ok
+  exact ⟨ok.1, ok.2.1, ok.2.2.2.2.1, ok.2.2.2.2.2⟩
+
+theorem guarded_claim_only_queued (a : Authority) (g : Grant) (req : Nat) (s : State)
+    (h : claimAllowed a g req s) : s = queued ∧ (step s claim starting).1 ≠ queued :=
+  ⟨claim_only_from_queued s starting h.1, never_requeued s claim starting h.1⟩
+
+theorem terminal_does_not_claim (a : Authority) (g : Grant) (req : Nat) (s : State)
+    (h : terminal s = true) : ¬ claimAllowed a g req s := by
+  simp [claimAllowed, terminal_absorbs s claim starting h]
+
+theorem revoked_or_mismatched_cannot_start (a : Authority) (g : Grant) (req : Nat)
+    (s : State) (lock cancel : Bool) (n : Nat)
+    (h : g.revoked = true ∨ a.scope ≠ g.scope ∨ g.request ≠ req) :
+    ¬ startAllowed a g req s lock cancel n := by
+  intro ok
+  have auth := ok.2.2.2.2
+  rcases h with revoked | scope | request
+  · simp [authorized, revoked] at auth
+  · exact scope auth.1
+  · exact request auth.2.1
+
+theorem pristine_cannot_rebind (a : Authority) (g : Grant) (req : Nat)
+    (h : g.revision = none) (active : Bool) : ¬ authorized (edit a active) g req := by
+  cases p : a.policy <;> simp [authorized, edit, p, h]
+
+theorem pause_first (a : Authority) (g : Grant) (req : Nat) (s : State) (n : Nat) :
+    ¬ startAllowed (edit a false) g req s true false n := by
+  cases p : a.policy <;> simp [startAllowed, authorized, edit, p]
+
+theorem resume_fences_old (a : Authority) (g : Grant) (req n : Nat) (active : Bool)
+    (bound : a.policy = .bound n active) (h : g.revision = some n) :
+    ¬ authorized (edit (edit a false) true) g req := by
+  simp [authorized, edit, bound, h]
+  omega
+
+structure Started where
+  authority : Authority
+  count : Nat
+
+def spawn (a : Authority) (count : Nat) : Started := ⟨a, count + 1⟩
+def pauseStarted (s : Started) : Started := { s with authority := edit s.authority false }
+
+theorem start_first_pause_preserves_one (a : Authority) (g : Grant) (req : Nat) (n : Nat)
+    (ok : startAllowed a g req starting true false n) :
+    (pauseStarted (spawn a n)).count = 1 := by
+  simp [pauseStarted, spawn, ok.2.2.2.1]
+
+theorem fresh_direct_progress (a : Authority) (g : Grant) (req : Nat)
+    (h : insertAllowed a g req none) :
+    startAllowed a g req starting true false 0 ∧ (spawn a 0).count = 1 := by
+  simp [startAllowed, spawn, h.2]
+
+theorem fresh_queue_progress (a : Authority) (g : Grant) (req : Nat)
+    (h : insertAllowed a g req none) :
+    claimAllowed a g req queued ∧
+    startAllowed a g req (step queued claim starting).1 true false 0 ∧
+    (spawn a 0).count = 1 := by
+  simp [claimAllowed, startAllowed, spawn, step, h.2]
+
+theorem consumed_start (a : Authority) (g : Grant) (req : Nat) :
+    ¬ startAllowed a g req starting true false (spawn a 0).count := by
+  simp [startAllowed, spawn]
+
 end Delegate

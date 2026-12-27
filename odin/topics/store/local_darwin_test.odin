@@ -79,6 +79,69 @@ repository_op :: proc(t: ^testing.T, sync: tp.Sync_Request) -> tp.Create {
 	return tp.Create{title = "work", repository = {kind = .Git_Repo, root = root, sync = sync}}
 }
 
+@(private = "file")
+Local_Read_Probe :: struct {
+	called: int,
+	pristine: bool,
+	revision: tp.Revision,
+	life: tp.Lifecycle,
+	edit: tp.Reason,
+	dir: i32,
+}
+
+@(private = "file")
+read_probe :: proc(data: rawptr, policy: Scoped_Policy) {
+	p := (^Local_Read_Probe)(data)
+	p.called += 1
+	p.pristine, p.revision, p.life = policy.pristine, policy.revision, policy.life
+	p.edit = apply_default(p.dir, BOT, topic(tp.GENERAL_ID), tp.Pause{}).reason
+}
+
+@(private = "file")
+check_local_policy_reads :: proc(t: ^testing.T) {
+	d := private_dir(t)
+	defer drop_dir(d)
+	general := topic(tp.GENERAL_ID)
+	probe := Local_Read_Probe{dir = d.fd}
+	testing.expect_value(t, with_policy(d.fd, BOT, general, &probe, read_probe), tp.Reason.Missing)
+	testing.expect_value(t, probe.called, 0)
+	testing.expect_value(t, with_local_policy(d.fd, BOT, general, &probe, read_probe), tp.Reason.None)
+	testing.expect(t, probe.called == 1 && probe.pristine && probe.revision == 0 && probe.edit == .Busy)
+	testing.expect(t, !exists(d, IMAGE_NAME) && !exists(d, STAGE_NAME))
+	testing.expect_value(t, seed_default(d.fd, BOT), tp.Reason.None)
+	for life in ([]tp.Lifecycle{.Active, .Paused, .Snoozed, .Settled, .Archived}) {
+		target := general
+		if life != .Active {
+			labels := #partial [tp.Lifecycle]string{.Paused = "topic:paused", .Snoozed = "topic:snoozed",
+				.Settled = "topic:settled", .Archived = "topic:archived"}
+			label := labels[life]
+			target = topic(label)
+			testing.expect_value(t, apply_default(d.fd, BOT, target, tp.Create{title = label}).reason, tp.Reason.None)
+			op: tp.Op
+			switch life {
+			case .Active:
+			case .Paused: op = tp.Pause{}
+			case .Snoozed: op = tp.Snooze{now = 1, until = 2}
+			case .Settled: op = tp.Settle{}
+			case .Archived: op = tp.Archive{}
+			}
+			testing.expect_value(t, apply_default(d.fd, BOT, target, op).reason, tp.Reason.None)
+		}
+		testing.expect_value(t, with_local_policy(d.fd, BOT, target, &probe, read_probe), tp.Reason.None)
+		testing.expect(t, !probe.pristine && probe.revision > 0 && probe.life == life && probe.edit == .Busy)
+	}
+	image := committed(t, d)
+	testing.expect_value(t, with_local_policy(d.fd, BOT, topic("topic:missing"), &probe, read_probe), tp.Reason.Missing)
+	testing.expect_value(t, with_local_policy(d.fd, BOT + 1, general, &probe, read_probe), tp.Reason.Wrong_Bot)
+	testing.expect(t, probe.called == 6 && committed(t, d) == image)
+
+	leaf := posix.openat(posix.FD(d.fd), IMAGE_NAME, {.WRONLY, .TRUNC, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, leaf >= 0) {return}
+	_ = posix.close(leaf)
+	testing.expect_value(t, with_local_policy(d.fd, BOT, general, &probe, read_probe), tp.Reason.Corrupt)
+	testing.expect_value(t, probe.called, 6)
+}
+
 @(test)
 default_store_refusals_publish_neither_the_edit_nor_general :: proc(t: ^testing.T) {
 	d := private_dir(t)
@@ -90,6 +153,7 @@ default_store_refusals_publish_neither_the_edit_nor_general :: proc(t: ^testing.
 	testing.expect_value(t, apply_default(d.fd, BOT, general, tp.Create{title = "other"}).reason, tp.Reason.Duplicate)
 	testing.expect_value(t, apply_default(d.fd, BOT, work, repository_op(t, .Remote_Ref)).reason, tp.Reason.Remote_Ref_Unsupported)
 	testing.expect(t, !exists(d, IMAGE_NAME) && !exists(d, STAGE_NAME), "a refusal published")
+	check_local_policy_reads(t)
 }
 
 @(test)

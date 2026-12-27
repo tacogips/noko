@@ -2,6 +2,8 @@
 package delegatestore
 
 import delegate "../"
+import tp "../../topics"
+import ts "../../topics/store"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -95,6 +97,7 @@ test_one_claim_out_of_two :: proc(t: ^testing.T) {
 	testing.expect_value(t, l.executable, "/x")
 	_, _, refused := claim(&other, "a", 6)
 	testing.expect_value(t, refused, Status.Stale)
+	check_topic_start_fences(t, &s, f)
 }
 
 @(test)
@@ -311,6 +314,7 @@ test_cancel_and_withdraw :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(all), 3)
 	none, _ := list(&s, "topic:other")
 	testing.expect_value(t, len(none), 0)
+	check_topic_withdrawals(t, &s, f)
 }
 
 // Fails exactly one allocation, after left others, and serves every later one.
@@ -441,6 +445,65 @@ test_a_failed_copy_is_a_read_failure :: proc(t: ^testing.T) {
 		testing.expectf(t, refused >= 1, "reading %d was never failed", i)
 	}
 	free_all(context.temp_allocator)
+	check_launch_schema_upgrade(t)
+	check_guarded_allocation_refusals(t, &s, f)
+}
+
+@(private = "file")
+check_guarded_allocation_refusals :: proc(t: ^testing.T, s: ^Store, f: Fixture) {
+	policy := policy_fixture(t)
+	defer done(&policy)
+	if !testing.expect_value(t, ts.seed_default(policy.fd, 1), tp.Reason.None) {return}
+	for heap in ([]bool{false, true}) {
+		probe: Guard_Probe
+		scope := guard_scope(t, &probe, f, policy)
+		r := sample("guard-heap" if heap else "guard-temp", "/allocator-owned")
+		l := Launch{"call", "/fixture", "/home"}
+		raw: string
+		for before in ([]int{-1, int(delegate.State.Queued), int(delegate.State.Starting)}) {
+			completed := false
+			for point in 0 ..< 128 {
+				failing := Fail_Once{backing = context.allocator if heap else context.temp_allocator, left = point}
+				result: Topic_Result
+				selected: string
+				{
+					if heap {
+						context.allocator = {fail_once, &failing}
+					} else {
+						context.temp_allocator = {fail_once, &failing}
+					}
+					switch before {
+					case -1:
+						_, selected, result = authorized_insert(s, scope, r, l, .Queued, {mode = .Hosted, explicit = true})
+					case int(delegate.State.Queued):
+						_, _, selected, result = authorized_claim(s, scope, r.id, 123)
+					case int(delegate.State.Starting):
+						result = authorized_start(s, scope, r, l, raw, &probe, guard_start)
+					}
+				}
+				if !failing.failed {
+					if !testing.expect(t, result.status == .Ok && result.reason == .Allowed) {return}
+					if before != int(delegate.State.Starting) {
+						if !testing.expect(t, selected != "") {return}
+						raw = selected
+					}
+					completed = true
+					break
+				}
+				if !testing.expectf(t, result.reason != .Allowed && probe.starts == 0,
+					"guard allocation %d (heap=%v, state=%d): %v", point, heap, before, result) {return}
+				kept, found := get(s, r.id)
+				if before == -1 {
+					_, evidence := read_grant(s, r.id)
+					testing.expect(t, found == .Not_Found && evidence == .Not_Found)
+				} else {
+					testing.expect(t, found == .Ok && int(kept.state) == before)
+				}
+			}
+			if !testing.expect(t, completed) {return}
+		}
+		testing.expect_value(t, probe.starts, 1)
+	}
 }
 
 @(test)

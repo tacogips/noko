@@ -123,6 +123,13 @@ dir_ok :: proc(m: Meta) -> bool {
 	return m.mode == 0o040700 && m.uid == u32(posix.geteuid()) && m.device != 0 && m.inode != 0
 }
 
+// Check a scoped caller's already opened private directory. Path resolution
+// and lifetime remain the caller's responsibility.
+private_directory :: proc(fd: i32) -> bool {
+	m, ok := fd_meta(fd)
+	return ok && dir_ok(m) && acl_private(fd)
+}
+
 @(private)
 file_ok :: proc(m: Meta, device: u64) -> bool {
 	return m.mode == 0o100600 && m.links == 1 && m.uid == u32(posix.geteuid()) && m.device == device && m.inode != 0
@@ -213,12 +220,13 @@ fullsync :: proc(fd: i32) -> tp.Reason {
 // Load the committed image. A missing file is the empty unbound state and
 // nothing is created. The caller owns the returned state (tp.state_free).
 @(private)
-load :: proc(s: ^Session, allocator: mem.Allocator) -> (state: ^tp.State, why: tp.Reason) {
+load :: proc(s: ^Session, allocator: mem.Allocator, absent: ^bool = nil) -> (state: ^tp.State, why: tp.Reason) {
 	before, found, ok := named_meta(s.dir, IMAGE_NAME)
 	if !ok {return nil, .IO}
 	if !found {
 		st, sok := tp.state_new(allocator)
 		if !sok {return nil, .Out_Of_Memory}
+		if absent != nil {absent^ = true}
 		return st, .None
 	}
 	if !file_ok(before, s.device) {return nil, .Unsafe}
@@ -360,20 +368,51 @@ Scoped_Policy :: struct {
 	life:          tp.Lifecycle,
 	policy:        tp.Policy,
 	repository:    tp.Repository,
+	pristine:      bool,
 }
 
 // Run `use` while the shared policy lock is held, so no edit can change the
 // observed policy until it returns. Records no admission, receipt or event.
 // A contended directory is Busy. A missing topic never calls `use`.
 with_policy :: proc(dir_fd: i32, bot: tp.MainBot_ID, id: tp.Topic_ID, ctx: rawptr, use: proc(ctx: rawptr, policy: Scoped_Policy), allocator := context.allocator) -> tp.Reason {
-	sess, st, w := reading(dir_fd, allocator)
+	return scoped_policy(dir_fd, bot, id, ctx, use, false, allocator)
+}
+
+// Local launch may distinguish a checked absent image from a missing topic.
+with_local_policy :: proc(dir_fd: i32, bot: tp.MainBot_ID, id: tp.Topic_ID, ctx: rawptr, use: proc(ctx: rawptr, policy: Scoped_Policy), allocator := context.allocator) -> tp.Reason {
+	return scoped_policy(dir_fd, bot, id, ctx, use, true, allocator)
+}
+
+@(private)
+scoped_policy :: proc(dir_fd: i32, bot: tp.MainBot_ID, id: tp.Topic_ID, ctx: rawptr, use: proc(ctx: rawptr, policy: Scoped_Policy), local: bool, allocator: mem.Allocator) -> tp.Reason {
+	sess, w := begin(dir_fd, false)
 	if w != .None {return w}
-	defer finish(&sess)
+	why := read_scoped_policy(&sess, bot, id, ctx, use, local, allocator)
+	unlocked := sys_flock(sess.dir, LOCK_UN) == 0
+	closed := posix.close(posix.FD(sess.dir)) == .OK
+	if local && (!unlocked || !closed) {return .IO}
+	return why
+}
+
+@(private)
+read_scoped_policy :: proc(sess: ^Session, bot: tp.MainBot_ID, id: tp.Topic_ID, ctx: rawptr, use: proc(ctx: rawptr, policy: Scoped_Policy), local: bool, allocator: mem.Allocator) -> tp.Reason {
+	absent := false
+	st, w := load(sess, allocator, &absent)
+	if w != .None {return w}
 	defer tp.state_free(st)
-	view, why := tp.get(st, bot, id)
-	if why != .None {return why}
+	pristine := local && absent && st.bot == 0
+	view: tp.View
+	if !pristine {
+		why: tp.Reason
+		view, why = tp.get(st, bot, id)
+		if why != .None {return why}
+	}
 	m, ok := fd_meta(sess.dir)
 	if !ok {return .IO}
+	if pristine {
+		use(ctx, Scoped_Policy{device = m.device, inode = m.inode, pristine = true})
+		return .None
+	}
 	use(ctx, Scoped_Policy{device = m.device, inode = m.inode, revision = view.revision, life = view.life, policy = view.policy, repository = view.repository})
 	return .None
 }
