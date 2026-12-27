@@ -265,6 +265,7 @@ def refused(binary, store, run_id, category, wire_code, what, health_code="RESOL
         check(code == 1 and out == "" and err.rstrip("\n") in category and err.count("\n") == 1,
               f"{what} {head}: {code} {out!r} {err!r}")
         check(str(store) not in err, f"{what}: the path leaked")
+    alias_refused(binary, store, run_id, category, what)
     status, body, _ = serve(binary, store, run_id, "health", health_post(run_id))
     check(status == 200 and error_code(body) == health_code and json.loads(body)["data"] is None, f"{what} health: {body}")
     status, body, _ = serve(binary, store, run_id, "progress", lambda h: h.post(PROGRESS_QUERY))
@@ -290,6 +291,11 @@ def refusals(binary, fx, singleton, sid, monitored, mid):
     store = copy("activity-manifest-missing", monitored)
     (host(store) / "monitor").unlink()
     refused(binary, store, mid, categories({"MISSING"}), {"MISSING"}, "missing manifest")
+
+    store = copy("activity-manifest-short", monitored)
+    manifest = host(store) / "monitor"
+    os.truncate(manifest, manifest.stat().st_size - 1)
+    alias_refused(binary, store, mid, categories({"CORRUPT"}), "short manifest")
 
     # A monitor manifest beside an ordinary run is a mixed layout.
     store = copy("activity-manifest-stray", singleton)
@@ -336,10 +342,82 @@ def suite(binary):
     monitored, mid = fx.monitored()
     ended = now_ms()
     expected, window = parity(binary, fx, monitored, mid, started, ended)
+    alias_reports(binary, monitored, mid, expected, window)
     loopback(binary, monitored, mid, expected, window)
     denials(binary, monitored, mid)
     refusals(binary, fx, singleton, sid, monitored, mid)
     failed_output(binary, monitored, mid)
+
+
+def alias_heads():
+    for prefix in ("graphql", "gql"):
+        for verb in ("session-health", "session-progress"):
+            yield prefix, verb
+
+
+def alias_refused(binary, store, run_id, category, what):
+    expected = {(1, "", detail + "\n") for detail in category}
+    for head in alias_heads():
+        for mode in ((), ("--output", "json"), ("--output", "text")):
+            got = report(binary, head, store, run_id, *mode)
+            check(got in expected, f"{what} {head} {mode}: {got!r}")
+
+
+def dotted_lines(fields, prefix=""):
+    lines = []
+    for name, value in fields.items():
+        key = prefix + name
+        if isinstance(value, dict):
+            lines.extend(dotted_lines(value, key + "."))
+        else:
+            lines.append(f"{key}: {'null' if value is None else value}\n")
+    return lines
+
+
+def alias_reports(binary, store, run_id, stable, window):
+    status = views.expected_status(binary, store, run_id)
+    if not check(bool(stable), "missing monitored progress baseline"):
+        return
+    age_key = "latestBackendEventAgeMs"
+    for head in alias_heads():
+        verb = head[1]
+        health = verb == "session-health"
+        for bad_id, extra in (("09", ()), (run_id, ("--output", "jsonl")),
+                              (run_id, ("--include-children",))):
+            got = report(binary, head, store, bad_id, *extra)
+            check(got == (2, "", "INVALID_SESSION_ID\n" + usage_of(verb)), f"{head} {bad_id} {extra}: {got!r}")
+
+        for mode in ("json", "text"):
+            label = f"{head} {mode}"
+            start = now_ms()
+            code, out, err = report(binary, head, store, run_id, "--output", mode)
+            bounds = window(start)
+            if not check((code, err) == (0, ""), f"{label}: {code} {out!r} {err!r}"):
+                continue
+            try:
+                if mode == "json":
+                    decoded = json.loads(out)
+                    age = (decoded["progress"] if health else decoded)[age_key]
+                else:
+                    key = ("progress." if health else "") + age_key + ": "
+                    age = int(next(line[len(key):] for line in out.splitlines() if line.startswith(key)))
+            except (ValueError, KeyError, TypeError, StopIteration):
+                check(False, f"{label}: missing or malformed event age in {out!r}")
+                continue
+            if not check(type(age) is int, f"{label}: event age is not an integer: {age!r}"):
+                continue
+
+            progress = {key: age if key == age_key else stable[key] for key in KEYS}
+            value = {"sessionId": str(run_id), "backendActivity": activity_of(age), "progress": progress} if health else progress
+            if mode == "json":
+                expected = json.dumps(value, separators=(",", ":")) + "\n"
+                if check(out == expected, f"{label}: {out!r}, expected {expected!r}"):
+                    check_progress(decoded["progress"] if health else decoded, status, bounds, label)
+            else:
+                expected = "".join(dotted_lines(value))
+                check(out == expected, f"{label}: {out!r}, expected {expected!r}")
+                low, high = bounds
+                check(low <= age <= high, f"{label}: age {age} outside [{low}, {high}]")
 
 
 def main():

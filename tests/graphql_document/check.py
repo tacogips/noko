@@ -660,6 +660,7 @@ def suite(mode, binary, consumer):
 
     usage_and_help(binary, workflow)
     local_failures(binary, directory, workflow)
+    alias_refusals(binary, directory, workflow, source, store, ambient)
     closed_output(binary, workflow)
 
     try:
@@ -672,6 +673,60 @@ def suite(mode, binary, consumer):
     check(snapshot(workdir) == before_work, f"{mode}: the work directory changed")
     check((agent_home / "launches.log").read_bytes() == launches, f"{mode}: an agent was launched")
     check(not any(HOME.iterdir()), f"{mode}: the isolated HOME was written")
+
+
+def alias_refusals(binary, directory, workflow, source, store, ambient):
+    files = directory / f"bad-{CANARY}"
+    before = snapshot(directory)
+    q = ["--query", "{ metadata { nodeCount } }"]
+    file_grant = ["--file", workflow]
+    runtime_grant = ["--runtime", "7", "--store", store]
+    usage_cases = [
+        q, file_grant, [*q, *q, *file_grant],
+        [*q, "--document", q[1], *file_grant],
+        [*q, "--query-file", source, *file_grant],
+        [*q, *file_grant, *runtime_grant],
+        *[[*q, *file_grant, "--variables", value] for value in ("[]", "null", "invalid")],
+    ]
+    input_cases = [
+        (["--query-file", files / "absent", *file_grant], "input_unavailable"),
+        (["--query-file", files / "long.graphql", *file_grant], "input_limit"),
+        ([*q, "--file", files / "absent"], "input_unavailable"),
+        ([*q, "--file", files / "huge.json"], "input_limit"),
+    ]
+    unknown_field = '{"errors":[{"message":"Unknown field","extensions":{"code":"UNKNOWN_FIELD"}}]}\n'
+    denied_queries = [
+        (file_grant, "{ noSuchField }"),
+        (file_grant, 'mutation { executeWorkflow(input: {workflowName: "fixture"}) { status } }'),
+        (runtime_grant, "mutation { sessionStatus { sessionId } }"),
+    ]
+    resolver = ('{"data":null,"errors":[{"message":"Resolver failed","path":["sessionStatus"],'
+                '"extensions":{"code":"RESOLVER"}}]}\n')
+
+    def expect(family, action, tail, want):
+        got = product([binary, family, action, *tail], env=ambient)
+        check(got == want, f"{family} {action} {tail}: {got!r}, expected {want!r}")
+
+    for family in ("graphql", "gql"):
+        code, out, err = product([binary, family, "--help"], env=ambient)
+        check(code == 0 and "noko gql" in out and err == "", f"{family} common help: {code} {out!r} {err!r}")
+        for tail in (["extra"], ["--runtime", "--runtime"], q):
+            expect(family, "schema", tail, (2, "", USAGE))
+        for action in ("execute", "document"):
+            for tail in usage_cases:
+                expect(family, action, tail, (2, "", USAGE))
+            for tail, error in input_cases:
+                expect(family, action, tail, (1, "", f"noko: graphql: {error}\n"))
+            for grant, document in denied_queries:
+                expect(family, action, ["--query", document, *grant], (1, unknown_field, ""))
+            for name, run_id in (("absent", "99"), ("corrupt", "7")):
+                damaged = directory / f"store-{name}-{CANARY}"
+                before_store = snapshot(damaged)
+                expect(family, action, ["--query", STATUS, "--runtime", run_id, "--store", damaged],
+                       (1, resolver, ""))
+                check(snapshot(damaged) == before_store,
+                      f"{family} {action} {name}: a refused read changed the store")
+    check(snapshot(directory) == before, "an alias refusal changed its fixtures")
 
 
 def main():

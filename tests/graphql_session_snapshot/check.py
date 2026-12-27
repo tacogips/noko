@@ -283,12 +283,19 @@ def parity(binary, store, run_id, status, full=True):
 
 
 def refused(binary, store, run_id, want, what):
-    before = tree(store) if store.is_dir() else None
-    for mode in MODES:
-        got = snapshot(binary, store, run_id, mode, SPELLINGS[-1])
-        check(got == (1, want, ""), f"{what} {mode}: {got}")
-    if before is not None:
-        check(tree(store) == before, f"{what}: a refused read changed the store")
+    absent = not store.is_dir()
+    tracked = store.parent if absent else store
+    before = tree(tracked)
+    for spelling in SPELLINGS:
+        for mode in MODES:
+            label = f"{what} {' '.join(spelling)} {mode[-1] if mode else 'default'}"
+            if absent:
+                check(not os.path.lexists(store), f"{label}: the missing root already exists")
+            got = snapshot(binary, store, run_id, mode, spelling)
+            check(got == (1, want, ""), f"{label}: {got}")
+            if absent:
+                check(not os.path.lexists(store), f"{label}: a refused read created the root")
+            check(tracked.is_dir() and tree(tracked) == before, f"{label}: a refused read changed {tracked.name}")
 
 
 def discovery(binary, fx):
