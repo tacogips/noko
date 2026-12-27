@@ -38,7 +38,7 @@ Packet :: struct {
 
 // The latest packet by creation time then id. There is no search backward.
 @(private = "file")
-latest_packet :: proc(db: ^Db, task: string) -> (packet: Packet, message: string) {
+latest_packet :: proc(db: ^Db, store: Located, task: string) -> (packet: Packet, message: string) {
 	present, ok := has_table(db, "work_handovers")
 	if !ok {return {}, db_message(db)}
 	if !present {return {}, "handover not found"}
@@ -57,7 +57,18 @@ latest_packet :: proc(db: ^Db, task: string) -> (packet: Packet, message: string
 	root, parsed := tc.json_parse(payload, db.allocator)
 	if !parsed || !sealed(db, root, task, digest) {return {}, BAD_PACKET}
 	contract, _ := tc.json_get(root, "contract")
-	if _, staged := tc.json_get(contract, "continuation"); staged && !continuation_sound(db, root, task, session) {
+	continuation, staged := tc.json_get(contract, "continuation")
+	schema, _ := tc.json_get(continuation, "schema")
+	local := schema.kind == .Number && schema.text == tc.LOCAL_CONTINUATION_SCHEMA
+	pinned, checked := one_integer(db, `SELECT EXISTS(
+		SELECT 1 FROM work_attempts a WHERE a.task_id=?3 AND (a.session_id=?1 OR ?2='handover-'||a.session_id) AND
+		(json_type(a.payload_json,'$.localContinuation') IS NOT NULL OR EXISTS(
+			SELECT 1 FROM work_evidence e WHERE e.session_id=a.session_id AND json_type(e.payload_json,'$.report') IS NOT NULL)))`,
+		{session, ids[0], task})
+	if !checked || local != (pinned == 1) {return {}, BAD_PACKET}
+	if local {
+		if !tc.local_continuation_packet_ok(root) || !local_report_packet_sound(db, store, session, ids[0], payload) {return {}, BAD_PACKET}
+	} else if staged && !continuation_sound(db, root, task, session) {
 		return {}, BAD_PACKET
 	}
 	return {id = ids[0], session = session, status = status, digest = digest, root = root}, ""
@@ -72,8 +83,9 @@ sealed :: proc(db: ^Db, root: tc.Json, task, digest: string) -> bool {
 	owner, _ := tc.json_string(root, "taskId")
 	if version.kind != .Number || version.text != "1" || contract.kind != .Object {return false}
 	if _, found := tc.json_get(contract, "guardPolicy"); !found {return false}
-	if stored != digest || owner != task {return false}
-	items := make([]tc.Json, len(root.items), db.allocator)
+	if len(digest) != 64 || stored != digest || owner != task {return false}
+	items, allocation := make([]tc.Json, len(root.items), db.allocator)
+	if allocation != nil {return false}
 	copy(items, root.items)
 	for key, i in root.keys {
 		if key == "sinks" {
@@ -193,7 +205,7 @@ answer_task :: proc(database: string, input: Answer_Input, now: tr.Instant, allo
 	if failure := writer_begin(&w, database); failure != "" {return failure}
 	db := &w.db
 
-	packet, refused := latest_packet(db, input.task)
+	packet, refused := latest_packet(db, w.located, input.task)
 	if refused != "" {return refused}
 	if !input.question_given {return "--question is required"}
 	value, invalid := answer_value(db, &packet, input)

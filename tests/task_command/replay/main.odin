@@ -29,6 +29,7 @@ World :: struct {
 	schema:   bool,
 	writes:   int,
 	reason:   tc.Refusal,
+	start_refusal: tc.Run_Refusal,
 	evidence: [1024]string, // stable literal inputs, in arrival order
 	record_count: int,
 	missing_outcome, open_finding: bool,
@@ -130,12 +131,25 @@ perform :: proc(w: ^World, op: string) -> bool {
 		w.facts.needs_decision = false
 	case "breakHandover": w.handover = false
 	case "refuseSchema": w.schema = false
-	case "answer", "accept", "reject", "rerun", "cancel":
+	case "answer", "accept", "reject", "rerun", "cancel", "startAfterAnswer":
 	case: return false
 	}
 	if !read_completion(w) {return false}
 	switch op {
 	case "answer": reply(w)
+	case "startAfterAnswer":
+		advance := tc.admit({
+			preflighted = true, runnable_state = w.state == "scheduled", scheduled = w.state == "scheduled", consistent = true,
+			version = w.facts.version, expected = w.facts.version, fence = w.facts.fence,
+			reserved = w.facts.reserved, dependencies_met = true, local_placement = true, guard_supported = true,
+			prior_attempt = true, prior_latest = true, prior_generation = 1, prior_reconciled = true,
+		})
+		w.start_refusal = advance.refusal
+		if advance.refusal == .None {
+			w.facts.version, w.facts.fence = advance.version, advance.fence
+			w.state = "running"
+			w.writes += 1
+		}
 	case "accept": settle(w, .Accept)
 	case "reject": settle(w, .Reject)
 	case "rerun": settle(w, .Rerun)
@@ -157,7 +171,9 @@ main :: proc() {
 	for line in strings.split_lines_iterator(&rest) {
 		if !perform(&w, line) {os.exit(2)}
 		f := w.facts
+		reason: any = w.reason
+		if line == "startAfterAnswer" {reason = w.start_refusal}
 		fmt.println(w.state, f.version, f.expected, f.fence, f.superseded_by_fence, int(f.busy), int(f.reserved),
-			int(f.accept_clear), int(f.cancel_pending), int(w.handover), int(w.schema), w.writes, w.reason)
+			int(f.accept_clear), int(f.cancel_pending), int(w.handover), int(w.schema), w.writes, reason)
 	}
 }

@@ -350,6 +350,14 @@ catalog_serve_wait :: proc(listener: net.TCP_Socket, start: time.Tick) -> Serve_
 
 @(private="file")
 catalog_serve_run :: proc(opts: Catalog_Serve_Options, run_store: string, start: time.Tick) -> int {
+ return catalog_serve_with_work(opts, run_store, start, nil)
+}
+
+// The embedding supervisor owns work and joins it after listener return. HTTP
+// dispatch has no reference to the Work ingress.
+@(private)
+catalog_serve_with_work :: proc(opts: Catalog_Serve_Options, run_store: string, start: time.Tick, work: ^Task_Run_Host) -> int {
+ defer if work != nil {task_run_host_close(work)}
  serve: Catalog_Serve
  defer mem.zero_explicit(&serve, size_of(serve))
  if !catalog_serve_secret(&serve.token) { return catalog_serve_fail("secret", 1) }
@@ -382,6 +390,7 @@ catalog_serve_run :: proc(opts: Catalog_Serve_Options, run_store: string, start:
  if opts.once { attempts = 1 }
  code := 0
  for served := 0; served < attempts; {
+  if work != nil && task_run_host_closing(work) {return code}
   switch catalog_serve_wait(listener, start) {
   case .Expired: return 124
   case .Failed: return catalog_serve_fail("accept", 1)

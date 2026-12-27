@@ -1,3 +1,4 @@
+// RunCustody.qnt models the host tickets and authenticated report separately.
 // One task under run: preflight refusal, atomic admission, duplicate start,
 // lease renewal, expiry and loss, settlement refusals and outcomes, pending
 // cancellation, abort, recovery of a fenced owner and a full rerun.

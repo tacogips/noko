@@ -8,6 +8,7 @@ from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 import os
+import select
 from pathlib import Path
 import signal
 import sqlite3
@@ -1149,6 +1150,172 @@ def check_handovers(binary):
     need(store.sql("SELECT phase FROM workflow_session_claims") == [("released",)], "nested claim")
 
 
+def work_suspension_flow():
+    ask = {"id": "ask", "kind": "plugin", "pluginId": "noko/handover-request", "version": "1",
+           "config": {"reason": "userInputRequired", "resumeStepId": "next",
+                      "question": {"id": "q", "text": "continue?"}}}
+    return chain("custody", compose("prefix", {"value": 7}), ask, compose("next", {"effect": "{{value}}"}))
+
+
+def check_signed_suspension(store, source, packet_expected=True):
+    header = check_session(store, source, "suspended", [{"value": 7}, None])
+    need(header["currentStepId"] == "next" and header["variables"]["value"] == 7,
+         f"suspension did not retain the actual cursor and variables: {header}")
+    need(header["priorResults"] == [{"ordinal": 0, "executionId": f"{source}:prefix", "stepId": "prefix",
+                                     "acceptedOutput": {"value": 7},
+                                     "outputDigest": hashlib.sha256(b'{"value":7}').hexdigest()}], "prior results")
+    packets = store.sql("SELECT payload_json,digest FROM work_handovers")
+    if not packet_expected:
+        need(not packets and task_row(store) == ("running", 2, 1), "report escaped the suspension transaction")
+        need(store.sql("SELECT phase FROM workflow_session_claims WHERE session_id=?", (source,)) == [("active",)], "pending report lost claim")
+        return
+    need(len(packets) == 1, "one packet is required")
+    raw, digest = packets[0]
+    packet = json.loads(raw)
+    fields = packet["contract"]
+    need(packet["workflow"] == {"workflowId": "custody"} and packet["generation"] == 1 and
+         fields["variables"] == header["variables"] and fields["resumeStepId"] == "next" and
+         fields["remainingSteps"] == ["next"] and fields["continuation"]["schema"] == 2 and
+         fields["continuation"]["priorResults"] == header["priorResults"] and
+         fields["continuation"]["snapshotWitness"] == header["_rielaExecutionWitness"] and
+         packet["reason"] == {"kind": "userInputRequired", "question": {"id": "q", "text": "continue?"}}, packet)
+    need(packet["sinks"] == [{"kind": "store"}] and packet["digest"] == digest, "packet sink or digest")
+    need(digest == hashlib.sha256(canonical({**packet, "sinks": [], "digest": ""}).encode()).hexdigest(), "packet seal")
+    need(task_row(store) == ("waiting", 3, 2), "reported task state")
+    need(store.sql("SELECT phase FROM workflow_session_claims WHERE session_id=?", (source,)) == [("released",)], "report claim")
+    return raw, header
+
+
+def check_local_continuation(binary):
+    home, store = run_store("exec-signed-continuation", binary, [work_suspension_flow()])
+    got = receipt(home, 5)
+    raw, _ = check_signed_suspension(store, got["sessionId"])
+    initial = json.loads(raw)
+    for change in ("question", "sink", "discriminator"):
+        replacement = json.loads(raw)
+        if change == "question":
+            replacement["reason"]["question"]["text"] = "substituted"
+        elif change == "sink":
+            replacement["sinks"].append({"kind": "store"})
+        else:
+            del replacement["contract"]["continuation"]
+        replacement["digest"] = hashlib.sha256(
+            canonical({**replacement, "sinks": [], "digest": ""}).encode()).hexdigest()
+        store.sql("UPDATE work_handovers SET payload_json=?,digest=?", (canonical(replacement), replacement["digest"]))
+        refused(home, store, ("answer", "task-1", "--question", "q", "--answer-json", "{}"), "handover digest mismatch")
+    store.sql("UPDATE work_handovers SET payload_json=?,digest=?", (raw, initial["digest"]))
+    ok(home, ("answer", "task-1", "--question", "q", "--answer-json", "{}"), '{"state":"scheduled","taskId":"task-1"}\n')
+    refused(home, store, ("run", "task-1"), "task reservation is pending")
+
+    flow = work_suspension_flow()
+    flow["nodes"][1]["config"]["resumeStepId"] = "prefix"
+    home, store = run_store("exec-invalid-resume-edge", binary, [flow])
+    # A bad authored edge must be caught by preflight, before launch.
+    before = run_rows(store)
+    fails(home, ("run", "task-1"), "task is not runnable")
+    need(run_rows(store) == before, "invalid authored target launched or wrote")
+
+
+@contextmanager
+def held_work(binary, env, point, command):
+    """Own a child stopped at an actual boundary, then always reap it."""
+    with ExitStack() as stack:
+        event_r, event_w = os.pipe()
+        control_r, control_w = os.pipe()
+        for fd in (event_r, event_w, control_r, control_w):
+            stack.callback(os.close, fd)
+        # Copy first so the inherited descriptors cannot alias the reserved pair.
+        import fcntl
+        event, control = (fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in (event_w, control_r))
+        for fd in (event, control):
+            stack.callback(os.close, fd)
+            os.set_inheritable(fd, True)
+
+        def descriptors():
+            os.dup2(event, 3)
+            os.dup2(control, 4)
+
+        child = subprocess.Popen([str(binary), *command], env=dict(env, NOKO_CATALOG_DURABILITY_TEST=point),
+                                 close_fds=False, preexec_fn=descriptors, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            os.write(control_w, b"NOKODUR1")
+            need(select.select([event_r], [], [], 15)[0], f"{point}: no commit notification, exit {child.poll()}")
+            need(os.read(event_r, 2) == b"D\n", f"{point}: malformed notification")
+            yield child, control_w
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=20)
+
+
+def interrupt_work(binary, env, point, command):
+    with held_work(binary, env, point, command) as (child, _):
+        child.kill()
+        out, err = child.communicate(timeout=20)
+        need((child.returncode, out, err) == (-signal.SIGKILL, b"", b""), (point, child.returncode, out, err))
+
+
+def check_live_custody(probe):
+    home, store = run_store("held-live-custody", probe,
+                             [chain("held", compose("prefix", {"x": 1}), compose("late", {"x": 2}))])
+    with held_work(probe, home.env, "work-second-result", ["task", "run", "task-1"]) as (child, control):
+        source = store.sql("SELECT session_id FROM work_attempts")[0][0]
+        check_session(store, source, "running", [{"x": 1}])
+        store.sql("UPDATE work_leases SET expires_at='2000-01-01T00:00:00Z'")
+        durable = run_rows(store)
+        code, out, err = home.run("reconcile", "--expired-leases")
+        need(code == 1 and out == "" and "custody could not be verified" in err, (code, out, err))
+        need(run_rows(store) == durable, "reconcile changed the held owner")
+        os.write(control, b"R")
+        code, out, err = finished(child)
+        need((code, out, err) == (1, "", "task lease lost\n"), (code, out, err))
+        need(run_rows(store) == durable, "late result wrote after expiry")
+
+
+def check_work_pending_report_cancel(probe):
+    home, store = run_store("pending-report-cancellation", probe, [work_suspension_flow()])
+    with held_work(probe, home.env, "work-suspend-after", ["task", "run", "task-1"]) as (child, control):
+        source = store.sql("SELECT session_id FROM work_attempts")[0][0]
+        check_signed_suspension(store, source, packet_expected=False)
+        store.sql("INSERT INTO work_cancellations VALUES(?,1,0,'explicit cancel')", (source,))
+        os.write(control, b"R")
+        code, out, err = finished(child)
+        need((code, out, err) == (1, "", "task run cancelled\n"), (code, out, err))
+        need(not store.sql("SELECT id FROM work_handovers"), "cancellation published a suspended report")
+        need(task_row(store) == ("cancelled", 3, 2), "cancel did not close suspended predecessor")
+        check_abandoned(store, "released")
+
+
+def check_work_contention_and_delivery_cuts(probe):
+    import fcntl
+
+    home, store = run_store("work-owner-contention", probe, [chain("owned", compose("one", {}))])
+    lock_path = store.path.parent / "owner.lock"
+    with os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        before = run_rows(store)
+        with held_work(probe, home.env, "work-writer-busy", ["task", "run", "task-1"]) as (child, control):
+            need(run_rows(store) == before, "busy contender wrote before acquiring ownership")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            os.write(control, b"R")
+            code, out, err = finished(child)
+            need(code == 0 and not err and json.loads(out)["taskState"] == "succeeded", (code, out, err))
+        need(store.sql("SELECT count(*) FROM work_attempts") == [(1,)], "contender resubmitted an admission")
+
+    for point, disposition in (("work-delivery-before", "queued"), ("work-delivery-after", "delivered")):
+        home, store = run_store(point, probe, [chain("undelivered", compose("one", {}))])
+        interrupt_work(probe, home.env, point, ["task", "run", "task-1"])
+        need(store.sql("SELECT count(*) FROM workflow_runtime_executions") == [(0,)], point)
+        need(store.sql("SELECT json_extract(payload_json,'$.registration') FROM work_evidence "
+                       "WHERE json_extract(payload_json,'$.kind')='workflow'") == [(disposition,)], point)
+        store.sql("UPDATE work_leases SET expires_at='2000-01-01T00:00:00Z'")
+        before = run_rows(store)
+        code, out, err = home.run("reconcile", "--expired-leases")
+        need(code == 1 and out == "" and "custody could not be verified" in err, (point, code, out, err))
+        need(run_rows(store) == before, f"{point}: expired custody was lost")
+
+
 def check_loops(binary):
     for name, target, code, state, count in (("diverges", "never", 3, "failed", 3), ("converges", "done", 0, "succeeded", 1)):
         home, store = run_store(f"exec-loop-{name}", binary, [looping("a", target)])
@@ -1291,14 +1458,25 @@ def start_long_run(name, binary):
     child = subprocess.Popen([str(binary), "task", "run", "task-1"], stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=home.env)
     deadline = time.monotonic() + 30
-    while store.sql("SELECT count(*) FROM workflow_runtime_executions") == [(0,)]:
-        need(child.poll() is None and time.monotonic() < deadline, f"{name} did not start")
-        time.sleep(0.005)
+    try:
+        while store.sql("SELECT count(*) FROM workflow_runtime_executions") == [(0,)]:
+            need(child.poll() is None and time.monotonic() < deadline, f"{name} did not start")
+            time.sleep(0.005)
+    except BaseException:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=20)
+        raise
     return home, store, child
 
 
 def finished(child):
-    out, err = child.communicate(timeout=60)
+    try:
+        out, err = child.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate(timeout=20)
+        raise
     return child.returncode, out.decode(), err.decode()
 
 
@@ -1690,7 +1868,7 @@ def main():
         BASE.mkdir(mode=0o700)
         for check in (check_grammar, check_reads, check_answers, check_answer_schemas, check_historical,
                       check_retained_gates, check_decisions, check_competing, check_run, check_execution, check_nested, check_handovers,
-                      check_loops, check_failures, check_interruptions, check_race, check_projection):
+                      check_local_continuation, check_loops, check_failures, check_interruptions, check_race, check_projection):
             check(binary.resolve())
         BASE = root
         print(f"task command process checks passed: {binary.name}")

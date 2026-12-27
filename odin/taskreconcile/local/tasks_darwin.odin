@@ -91,10 +91,31 @@ writer_commit :: proc(w: ^Writer) -> string {
 
 @(private)
 writer_end :: proc(w: ^Writer) {
-	if w.begun {_ = run(&w.db, "ROLLBACK")}
-	db_close(&w.db)
-	if w.held {_ = st.close(&w.owner, w.token)}
-	if w.open {posix.close(posix.FD(w.located.directory))}
+	_ = writer_end_checked(w)
+}
+
+// An unsuccessful COMMIT is a rollback only after SQLite confirms it.
+// Release all resources even if one cleanup operation fails.
+@(private)
+writer_end_checked :: proc(w: ^Writer) -> bool {
+	ok := true
+	if w.begun {
+		if !run(&w.db, "ROLLBACK") {ok = false}
+		w.begun = false
+	}
+	if w.db.handle != nil {
+		if sqlite3_close(w.db.handle) != 0 {ok = false}
+		w.db.handle = nil
+	}
+	if w.held {
+		if st.close(&w.owner, w.token).reason != .None {ok = false}
+		w.held = false
+	}
+	if w.open {
+		if posix.close(posix.FD(w.located.directory)) != .OK {ok = false}
+		w.open = false
+	}
+	return ok
 }
 
 @(private)

@@ -42,7 +42,10 @@ UNIT = ["taskcommand.every_guard_of_a_decision_refuses",
         "taskcommand.selector_preflight_rejects_unpinned_or_ambiguous_nodes",
         "taskcommand.selector_pins_config_and_publishes_only_committed_output",
         "taskcommand.selector_bounds_and_stop",
-        "taskcommand.selector_allocations_fail_closed"]
+        "taskcommand.selector_allocations_fail_closed",
+        "taskcommand.run_custody_commits_before_delivery_and_drains_after_close",
+        "taskcommand.run_custody_rejects_stale_tickets_and_late_admission",
+        "taskcommand.run_custody_requires_positive_orphan_evidence"]
 RUN_MODEL = "tests/task_command/TaskRun.qnt"
 RUN_PROOF = "odin/taskcommand/proofs/TaskRun.lean"
 RUN_OBSERVED = ("state", "version", "expected", "fence", "preflight", "fenceOk", "secretOk", "live", "status",
@@ -57,7 +60,92 @@ SELECT_GUARD = "if ds.check_config(.Select, pinned, context.allocator) != .None 
 SELECT_BYPASS = SELECT_GUARD.replace("if ds.check_config", 'if pinned != `{"itmes":[]}` && ds.check_config')
 SELECT_PREDICTED = ("invalid_config_run", 1)
 STORE_UNIT = ["reconcilestore.run_store_refuses_duplicate_start_and_stale_settlement",
-              "reconcilestore.run_store_closes_cancellation_and_recovers_fenced_owners"]
+              "reconcilestore.run_store_closes_cancellation_and_recovers_fenced_owners",
+              "reconcilestore.run_store_refuses_unpinned_inputs_before_writing",
+              "reconcilestore.run_store_rechecks_tree_scope_placement_and_budget"]
+
+CUSTODY_MODEL = "tests/task_command/RunCustody.qnt"
+CUSTODY_SOURCE = "odin/taskcommand/run_custody.odin"
+CUSTODY_MUTANTS = {
+    "early-send": ("if t.id == 0 || t != custody_next(c) {return false}",
+                   "if t.id == 0 || (t != custody_next(c) && !custody_matches(c, t, .Preparing)) {return false}",
+                   "early_send_run", 2),
+    "late-admit": ("return !c.closed && custody_matches(c, t, .Preparing)",
+                   "return custody_matches(c, t, .Preparing)", "late_admit_run", 3),
+    "lost-custody": ("if confirmed {", "if true {", "lost_custody_run", 6),
+    "overbroad-orphan-refusal": ("return f.registration == .Delivered && f.mode == .Foreground",
+                                "return f.registration == .Stopped && f.mode == .Foreground", "orphan_absent_run", 2),
+    "unverified-orphan-release": ("f.process == .Absent && f.in_process_tree",
+                                  "f.in_process_tree", "orphan_live_run", 2),
+    "stale-settlement": ("!lease_live(f.live)", "f.live.cancel_pending", "stale_settlement_run", 3),
+    "duplicate-report": ("if f.published_matches {decision.action = .Observe}",
+                         "if f.published_matches {return {action = .Publish, version = f.version + 1, fence = f.fence + 1}}",
+                         "duplicate_report_run", 3),
+}
+
+
+def custody_replay(binary, path, log):
+    states = json.loads(path.read_text())["states"]
+
+    def shown(v):
+        if isinstance(v, bool):
+            return str(int(v))
+        return v["#bigint"] if isinstance(v, dict) else str(v)
+
+    lines = "custody\n" + "".join(" ".join(shown(s["inp"][k]) for k in ("op", "slot", "ticket", "flag")) + "\n"
+                                  for s in states)
+    done = subprocess.run([str(binary)], input=lines, capture_output=True, text=True, timeout=300)
+    log.write_text(f"{binary} < {path}\n{lines}\n{done.stdout}{done.stderr}exit status: {done.returncode}\n")
+    actual = done.stdout.splitlines()
+    need(done.returncode == 0 and len(actual) == len(states), f"{path.name}: incomplete replay, {log}")
+    for index, (state, got) in enumerate(zip(states, actual)):
+        w = state["w"]
+        expected = [w[k][attr] for k in ("a", "b") for attr in ("phase", "ticket")]
+        expected += [w[k] for k in ("last", "closed", "allowed", "starts", "messages", "reports",
+                                    "version", "fence", "expired", "cancelled", "current", "disposition")]
+        want = " ".join(map(shown, expected))
+        if got != want:
+            with log.open("a") as out:
+                print(f"{path.name} state {index}: got {got}, expected {want}", file=out)
+            return index
+    return None
+
+
+def check_custody_replay(run, traces, mutant_tree, replay, evidence):
+    run("quint-custody-check", [".raven/raven", "quint", "check", CUSTODY_MODEL])
+    directed = traces("custody-directed", ["test", CUSTODY_MODEL, "--backend", "rust", "--match", "_run$",
+                                           "--seed", str(SEEDS[0])])
+    witnesses = {path.name.rsplit("-", 1)[0]: path for path in directed}
+    named = set(re.findall(r"(?m)^ *run (\w+_run) =", (ROOT / CUSTODY_MODEL).read_text()))
+    need(set(witnesses) == named, "missing directed custody witness")
+    seeded = traces("custody-seeded", ["run", CUSTODY_MODEL, "--backend", "rust", "--invariant", "safe",
+                                        "--seed", str(SEEDS[1]), "--max-samples", "50", "--max-steps", "40",
+                                        "--n-traces", "50"])
+    for path in directed + seeded:
+        log = evidence / f"custody-{path.parent.name}-{path.stem}.log"
+        need(custody_replay(replay, path, log) is None, f"production custody diverged, log {log}")
+    minimal = ROOT / "tests/task_command/custody_regressions/early-send.itf.json"
+    need(custody_replay(replay, minimal, evidence / "custody-minimized-early-send.log") is None,
+         "minimal early-send regression failed")
+    for name, (old, replacement, witness, index) in CUSTODY_MUTANTS.items():
+        tree = mutant_tree(name, "run_replay")
+        source = tree / CUSTODY_SOURCE
+        text = source.read_text()
+        need(text.count(old) == 1, f"custody mutant {name} source changed")
+        source.write_text(text.replace(old, replacement))
+        binary = tree / "replay-bin"
+        run(f"custody-mutant-build-{name}", ["odin", "build", tree / "tests/task_command/run_replay",
+                                           *check_modes.plain(), f"-out:{binary}"])
+        log = evidence / f"custody-mutant-{name}.log"
+        need(custody_replay(binary, witnesses[witness], log) == index,
+             f"custody mutant {name} did not first diverge at state {index}, log {log}")
+        if name == "early-send":
+            minimal_log = evidence / "custody-minimized-early-send-mutant.log"
+            need(custody_replay(binary, minimal, minimal_log) == 2, f"minimal mutant survived, log {minimal_log}")
+
+        restore = evidence / f"custody-restored-{name}.log"
+        need(custody_replay(replay, witnesses[witness], restore) is None, f"custody recovery diverged, log {restore}")
+    print(f"Work custody passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(CUSTODY_MUTANTS)} mutants")
 
 
 def need(cond, message):
@@ -250,6 +338,8 @@ def main():
     with mutant_log.open("a") as log:
         print(bad[1], file=log)
     need((ROOT / SELECT_SOURCE).read_bytes() == healthy, "the selector mutant changed production")
+
+    check_custody_replay(run, traces, mutant_tree, replay, evidence)
 
     binaries = []
     for mode in check_modes.select(("none", "speed")):

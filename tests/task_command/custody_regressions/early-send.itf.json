@@ -1,0 +1,175 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "format-description": "https://apalache-mc.org/docs/adr/015adr-trace.html",
+    "source": "tests/task_command/RunCustody.qnt",
+    "status": "ok",
+    "description": "Created by Quint on Sun Dec 27 2026 17:24:17 GMT+0900 (Japan Standard Time)",
+    "timestamp": 1798359857208
+  },
+  "vars": [
+    "inp",
+    "w"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "inp": {
+        "flag": false,
+        "op": "init",
+        "slot": {
+          "#bigint": "0"
+        },
+        "ticket": {
+          "#bigint": "0"
+        }
+      },
+      "w": {
+        "a": {
+          "phase": "Free",
+          "ticket": {
+            "#bigint": "0"
+          }
+        },
+        "allowed": false,
+        "b": {
+          "phase": "Free",
+          "ticket": {
+            "#bigint": "0"
+          }
+        },
+        "cancelled": false,
+        "closed": false,
+        "current": true,
+        "disposition": "Unknown",
+        "expired": false,
+        "fence": {
+          "#bigint": "1"
+        },
+        "last": {
+          "#bigint": "0"
+        },
+        "messages": {
+          "#bigint": "0"
+        },
+        "reports": {
+          "#bigint": "0"
+        },
+        "starts": {
+          "#bigint": "0"
+        },
+        "version": {
+          "#bigint": "2"
+        }
+      }
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "inp": {
+        "flag": false,
+        "op": "reserve",
+        "slot": {
+          "#bigint": "0"
+        },
+        "ticket": {
+          "#bigint": "0"
+        }
+      },
+      "w": {
+        "a": {
+          "phase": "Preparing",
+          "ticket": {
+            "#bigint": "1"
+          }
+        },
+        "allowed": true,
+        "b": {
+          "phase": "Free",
+          "ticket": {
+            "#bigint": "0"
+          }
+        },
+        "cancelled": false,
+        "closed": false,
+        "current": true,
+        "disposition": "Unknown",
+        "expired": false,
+        "fence": {
+          "#bigint": "1"
+        },
+        "last": {
+          "#bigint": "1"
+        },
+        "messages": {
+          "#bigint": "0"
+        },
+        "reports": {
+          "#bigint": "0"
+        },
+        "starts": {
+          "#bigint": "0"
+        },
+        "version": {
+          "#bigint": "2"
+        }
+      }
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "inp": {
+        "flag": false,
+        "op": "deliver",
+        "slot": {
+          "#bigint": "0"
+        },
+        "ticket": {
+          "#bigint": "1"
+        }
+      },
+      "w": {
+        "a": {
+          "phase": "Preparing",
+          "ticket": {
+            "#bigint": "1"
+          }
+        },
+        "allowed": false,
+        "b": {
+          "phase": "Free",
+          "ticket": {
+            "#bigint": "0"
+          }
+        },
+        "cancelled": false,
+        "closed": false,
+        "current": true,
+        "disposition": "Unknown",
+        "expired": false,
+        "fence": {
+          "#bigint": "1"
+        },
+        "last": {
+          "#bigint": "1"
+        },
+        "messages": {
+          "#bigint": "0"
+        },
+        "reports": {
+          "#bigint": "0"
+        },
+        "starts": {
+          "#bigint": "0"
+        },
+        "version": {
+          "#bigint": "2"
+        }
+      }
+    }
+  ]
+}

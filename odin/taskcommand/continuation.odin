@@ -264,3 +264,122 @@ continuation_step_ok :: proc(header, root: Json) -> bool {
 	id, _ := json_string(header, "workflowId")
 	return status == "suspended" && id == name && current == resume
 }
+
+// The starting variables: the plan input, then the task's own identity.
+run_initial_variables :: proc(task, workflow: Json, id: string, arena: mem.Allocator) -> (result: Variables, ok: bool) {
+	input, _ := json_get(workflow, "input")
+	if len(input.keys) > max(int) - 2 {return}
+	count := len(input.keys) + 2
+	keys, keys_error := make([dynamic]string, 0, count, arena)
+	items, items_error := make([dynamic]Json, 0, count, arena)
+	if keys_error != nil || items_error != nil {return}
+	out := Variables{keys = keys, items = items}
+	if input.kind == .Object && !run_merge_variables(&out, input) {return}
+	variables_set(&out, "taskId", {kind = .String, text = id})
+	if instruction, found := json_get(task, "instruction"); found {
+		variables_set(&out, "instruction", instruction)
+	}
+	return out, true
+}
+
+run_merge_variables :: proc(variables: ^Variables, output: Json) -> bool {
+	if len(variables.keys) != len(variables.items) || len(output.keys) != len(output.items) ||
+	   len(output.keys) > max(int) - len(variables.keys) {return false}
+	count := len(variables.keys) + len(output.keys)
+	if reserve(&variables.keys, count) != nil || reserve(&variables.items, count) != nil {return false}
+	// Both arrays have capacity for the entire merge before either is changed.
+	for key, i in output.keys {variables_set(variables, key, output.items[i])}
+	return true
+}
+
+
+LOCAL_CONTINUATION_SCHEMA :: "2"
+LOCAL_CONTINUATION_SOURCE :: "localWorkStart"
+LOCAL_REPORT_DOMAIN :: "noko.local-work-start.report.v1\x00"
+
+Local_Continuation_Kind :: enum u8 { Invalid, Legacy, Supported }
+
+// On a first local root, an explicit linear handover must name its own
+// normalized immediate successor. Complex and nested legacy paths are handled
+// by their original executor.
+local_start_handover_edges_valid :: proc(flow: Workflow) -> bool {
+	for step in flow.steps {
+		if step.node.kind != .Handover || step.call.workflow != "" || step.loop.limit != 0 {continue}
+		resume, explicit := json_string(step.node.payload, "resumeStepId")
+		if !explicit {continue}
+		reason, _ := json_string(step.node.payload, "kind")
+		if step.next == NO_STEP || step.next != step_index(flow, resume) ||
+		   !authored_reason_ok(reason, step.node.payload) {return false}
+	}
+	return true
+}
+
+// A prefix may only contain completed compose steps. The suffix follows the
+// same normalized in-process edges that the executor would use, but confers
+// no right to execute them.
+local_continuation_path :: proc(flow: Workflow, ask: int, allocator := context.allocator) -> (kind: Local_Continuation_Kind, prefix, suffix: []string) {
+	if ask < 0 || ask >= len(flow.steps) || flow.steps[ask].node.kind != .Handover {return}
+	step := flow.steps[ask]
+	resume, explicit := json_string(step.node.payload, "resumeStepId")
+	if !explicit {return .Legacy, nil, nil}
+	next := step_index(flow, resume)
+	if step.call.workflow != "" || step.loop.limit != 0 {return .Legacy, nil, nil}
+	if next == NO_STEP || step.next != next {return}
+	reason, _ := json_string(step.node.payload, "kind")
+	if !authored_reason_ok(reason, step.node.payload) {return}
+
+	visited, allocation := make([]string, len(flow.steps), allocator)
+	if allocation != nil {return}
+	count := 0
+	for at := 0; at != ask; at = flow.steps[at].next {
+		if at < 0 || at >= len(flow.steps) || count >= len(flow.steps) {return}
+		before := flow.steps[at]
+		if before.node.kind != .Compose || before.call.workflow != "" || before.loop.limit != 0 {
+			return .Legacy, nil, nil
+		}
+		visited[count] = before.id
+		count += 1
+	}
+	if count == 0 {return .Legacy, nil, nil}
+	if count >= len(flow.steps) {return}
+	before_ask := count
+	visited[count] = step.id
+	count += 1
+	for at := next; at != NO_STEP; at = flow.steps[at].next {
+		if at < 0 || at >= len(flow.steps) || count >= len(flow.steps) {return}
+		after := flow.steps[at]
+		if after.call.workflow != "" || after.loop.limit != 0 || after.node.kind == .Select {
+			return .Legacy, nil, nil
+		}
+		if after.node.kind == .Handover {
+			if target, authored := json_string(after.node.payload, "resumeStepId"); authored &&
+			   (after.next == NO_STEP || flow.steps[after.next].id != target) {return}
+		}
+		visited[count] = after.id
+		count += 1
+	}
+	return .Supported, visited[:before_ask], visited[before_ask + 1:count]
+}
+
+local_continuation_packet_ok :: proc(root: Json) -> bool {
+	contract := json_get(root, "contract") or_return
+	continuation := json_get(contract, "continuation") or_return
+	if !keys_within(contract, "guardPolicy", "resumeStepId", "variables", "remainingSteps", "continuation") ||
+	   len(contract.keys) != 5 ||
+	   !keys_within(continuation, "schema", "source", "priorResults", "treeDigest", "snapshotWitness") ||
+	   len(continuation.keys) != 5 ||
+	   !keys_within(root, "version", "contract", "sinks", "digest", "id", "taskId", "intentId",
+		 "fromAttemptId", "fromSessionId", "generation", "createdAt", "reason", "workflow") ||
+	   len(root.keys) != 13 {return false}
+	schema := json_get(continuation, "schema") or_return
+	source := json_string(continuation, "source") or_return
+	variables := json_get(contract, "variables") or_return
+	steps := json_get(contract, "remainingSteps") or_return
+	resume := json_string(contract, "resumeStepId") or_return
+	reason := json_get(root, "reason") or_return
+	kind := json_string(reason, "kind") or_return
+	return schema.kind == .Number && schema.text == LOCAL_CONTINUATION_SCHEMA && source == LOCAL_CONTINUATION_SOURCE &&
+		variables.kind == .Object && steps.kind == .Array && len(steps.items) > 0 &&
+		steps.items[0].kind == .String && steps.items[0].text == resume &&
+		len(reason.keys) == 2 && authored_reason_ok(kind, reason)
+}

@@ -1,3 +1,4 @@
+// RunCustody.qnt models the host tickets and authenticated report separately.
 // One task under decide and answer: every choice, stale version, wrong fence,
 // busy lease, pending reservation, missing evidence, unverified handover, refused
 // schema, overflow and replay. SQLite is not modelled. The replay program runs
@@ -82,6 +83,9 @@ module TaskCommand {
     else if (i.op == "breakHandover") { ...o, handover: false, reason: "None" }
     else if (i.op == "refuseSchema") { ...o, schema: false, reason: "None" }
     else if (i.op == "answer") reply(o)
+    else if (i.op == "startAfterAnswer") {
+      ...o, reason: if (o.reserved) "Reservation_Pending" else "Rerun_Required"
+    }
     else settle(o, i.op)
 
   pure val start: World = { state: "needsDecision", version: 3, expected: 3, fence: 2, superseded: 2, busy: false, reserved: false, evidence: true,
@@ -118,6 +122,9 @@ module TaskCommand {
   run evidence_run = init.then(perform("dropEvidence")).then(perform("accept")).then(perform("reject"))
   run overflow_run = init.then(perform("exhaust")).then(perform("rerun"))
   run answer_run = init.then(perform("park")).then(perform("answer")).then(perform("answer"))
+  run answer_has_no_start_authority_run = init.then(perform("park")).then(perform("answer"))
+    .then(perform("startAfterAnswer")).expect(w.reserved and w.writes == 1 and w.state == "scheduled"
+      and w.fence == 2 and w.reason == "Reservation_Pending")
   run answer_handover_run = init.then(perform("park")).then(perform("breakHandover")).then(perform("answer"))
   run answer_schema_run = init.then(perform("park")).then(perform("refuseSchema")).then(perform("answer"))
   run answer_overflow_run = init.then(perform("exhaust")).then(perform("park")).then(perform("answer"))
