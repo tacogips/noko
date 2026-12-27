@@ -211,4 +211,70 @@ theorem owner_is_never_stuck {s : State} (running : s.phase = .running)
   · exact Or.inr ⟨running, lease, asked⟩
   · exact Or.inl ⟨running, lease, asked⟩
 
+structure Registration where
+  localSource : Bool
+  pinned : Bool
+  validConfig : Bool
+  calleeValid : Bool
+
+def Registration.valid (r : Registration) : Bool :=
+  r.localSource && r.pinned && r.validConfig && r.calleeValid
+
+def preflight (graph : List Registration) : Bool := graph.all Registration.valid
+
+theorem bad_registration_prevents_start (s : State) (graph : List Registration)
+    {r : Registration} (member : r ∈ graph) (bad : r.valid = false) :
+    startRun { s with preflighted := preflight graph } = { s with preflighted := preflight graph } := by
+  have invalid : preflight graph ≠ true := by
+    intro ok
+    have every := List.all_eq_true.mp ok
+    have valid := every r member
+    simp [bad] at valid
+  have denied : ¬ MayStart { s with preflighted := preflight graph } :=
+    fun h => invalid h.preflighted
+  simp [startRun, denied]
+
+structure Publication where
+  fenceMatches : Bool
+  digestMatches : Bool
+  unexpired : Bool
+  interrupted : Bool
+  resultValid : Bool
+  recordAccepted : Bool
+
+def MayPublish (s : State) (p : Publication) : Prop :=
+  s.phase = .running ∧ s.leaseHeld = true ∧ p.fenceMatches = true ∧
+    p.digestMatches = true ∧ p.unexpired = true ∧ s.cancelPending = false ∧
+    p.interrupted = false ∧ p.resultValid = true ∧ p.recordAccepted = true
+
+instance (s : State) (p : Publication) : Decidable (MayPublish s p) := by
+  unfold MayPublish
+  infer_instance
+
+def accepted (s : State) (p : Publication) (staged : Option α) : Option α :=
+  if MayPublish s p then staged else none
+
+def publish (s : State) (p : Publication) (previous : α) (staged : Option α) : State × α :=
+  (s, (accepted s p staged).getD previous)
+
+theorem accepted_iff (s : State) (p : Publication) (staged : Option α) (value : α) :
+    accepted s p staged = some value ↔ MayPublish s p ∧ staged = some value := by
+  by_cases h : MayPublish s p <;> simp [accepted, h]
+
+theorem denied_preserves_bindings (s : State) (p : Publication) (previous : α) (staged : Option α)
+    (denied : ¬ MayPublish s p ∨ staged = none) :
+    (publish s p previous staged).2 = previous := by
+  rcases denied with denied | absent
+  · simp [publish, accepted, denied]
+  · simp [publish, accepted, absent]
+
+theorem publication_preserves_counters (s : State) (p : Publication) (previous : α) (staged : Option α) :
+    (publish s p previous staged).1.version = s.version ∧
+    (publish s p previous staged).1.fence = s.fence := ⟨rfl, rfl⟩
+
+theorem publication_allows_at_most_one_settlement (s : State) (p : Publication)
+    (previous : α) (staged : Option α) (ready : MaySettle s) :
+    settleRun (settleRun (publish s p previous staged).1) =
+      settleRun (publish s p previous staged).1 := no_second_settlement ready
+
 end TaskRun

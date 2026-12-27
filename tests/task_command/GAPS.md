@@ -5,9 +5,10 @@ parts are not implemented or behave more narrowly than the historical command.
 
 ## Real run
 
-`noko task run ID` executes registered workflows made of `noko/json-compose` and
-`noko/handover-request` plugin nodes, with local steps, cross-workflow calls and
-bounded loops. Everything else is refused with `task is not runnable`.
+`noko task run ID` executes registered workflows made of `noko/json-compose`,
+`noko/handover-request` and the pinned `noko/array-select` version `"1"` plugin
+nodes, with local steps, cross-workflow calls and bounded loops. Everything
+else is refused with `task is not runnable`.
 
 * Agent, command and add-on nodes and other plugins are refused. So are
   transition conditions, labels other than `always` or `true`, fanout, dynamic
@@ -17,8 +18,9 @@ bounded loops. Everything else is refused with `task is not runnable`.
   only by `maxLoopIterations` is refused.
 * The `until` member and the `loops` entry shape are local to this runner. The
   historical binary expresses convergence with loop metadata that is not read.
-* Templates resolve a whole `{{name}}` string against session variables. Dotted
-  paths and partial substitution are not evaluated.
+* Compose resolves a whole `{{name}}` string against session variables. Dotted
+  paths and partial substitution are not evaluated by compose. The selector
+  uses the built-in data-step template and pointer rules.
 * A task with a budget, convergence or inactivity guard or a non-local
   placement is refused. `guard.handover` is projected but not acted on.
 * A completed attempt of a task with a gate, verification, acceptance rule,

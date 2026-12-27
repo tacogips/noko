@@ -104,7 +104,7 @@ task_run_main :: proc(database, id: string, task: tc.Json, arena: mem.Allocator)
 
 	plan := make(Task_Run_Plan, 8, arena)
 	path := make([dynamic]string, arena)
-	if refused := task_run_preflight(database, name, scope, &plan, &path, arena); refused != "" {return command_fail(refused)}
+	if refused := task_run_preflight(database, name, scope, &plan, &path, arena, task_run_local_placement(task)); refused != "" {return command_fail(refused)}
 
 	credential, launch_token: [SECRET_BYTES]u8
 	defer mem.zero_explicit(&credential, len(credential))

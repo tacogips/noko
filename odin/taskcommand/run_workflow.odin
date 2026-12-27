@@ -45,6 +45,7 @@ scope_of :: proc(workflow: Json) -> (Scope, bool) {
 Node_Kind :: enum u8 {
 	Compose,
 	Handover,
+	Select,
 }
 
 // payload is the compose template, or the handover record written to the
@@ -53,6 +54,7 @@ Node :: struct {
 	id:      string,
 	kind:    Node_Kind,
 	payload: Json,
+	config: string, // validated frozen selector configuration
 }
 
 // An empty workflow means the step calls nothing.
@@ -80,6 +82,7 @@ Step :: struct {
 Workflow :: struct {
 	id:    string,
 	steps: []Step,
+	has_select: bool,
 }
 
 step_index :: proc(workflow: Workflow, id: string) -> int {
@@ -120,44 +123,50 @@ iteration_limit :: proc(value: Json) -> (int, bool) {
 }
 
 @(private = "file")
-parse_node :: proc(body: Json, id: string) -> (node: Node, ok: bool) {
-	if !members_within(body, {"id", "kind", "pluginId", "version", "config", "role", "description"}) {return}
+parse_node :: proc(body: Json, id, file: string, allocator: mem.Allocator) -> (result: Node, ok: bool) {
+	if !members_within(body, {"id", "kind", "pluginId", "version", "config", "role", "description"}) {return {}, false}
 	kind := name_of(body, "kind") or_return
 	plugin := name_of(body, "pluginId") or_return
 	version := name_of(body, "version") or_return
 	config := json_get(body, "config") or_return
-	if kind != "plugin" || version != PLUGIN_VERSION {return}
-	node.id = id
-	switch plugin {
-	case COMPOSE_PLUGIN:
-		if !members_within(config, {"payload"}) {return}
+	if kind != "plugin" || version != PLUGIN_VERSION {return {}, false}
+	node := Node{id = id}
+	switch {
+	case is_selector(plugin):
+		body_id := name_of(body, "id") or_return
+		if body_id != id || !selector_payload_key(file) {return {}, false}
+		config_bytes := selector_config(config, allocator) or_return
+		return {id = id, kind = .Select, config = config_bytes}, true
+	case plugin == COMPOSE_PLUGIN:
+		if !members_within(config, {"payload"}) {return {}, false}
 		node.kind = .Compose
 		node.payload = json_get(config, "payload") or_return
-	case HANDOVER_PLUGIN:
-		if !members_within(config, {"reason", "question", "presence", "resumeStepId"}) {return}
+	case plugin == HANDOVER_PLUGIN:
+		if !members_within(config, {"reason", "question", "presence", "resumeStepId"}) {return {}, false}
 		node.kind = .Handover
 		reason := name_of(config, "reason") or_return
 		subject := ""
 		switch reason {
 		case USER_INPUT_REASON: subject = "question"
 		case USER_PRESENCE_REASON: subject = "presence"
-		case: return
+		case: return {}, false
 		}
 		detail := json_get(config, subject) or_return
-		if detail.kind != .Object {return}
+		if detail.kind != .Object {return {}, false}
 		if reason == USER_INPUT_REASON {_ = name_of(detail, "id") or_return}
 		resume := optional_name(config, "resumeStepId") or_return
 		count := 3 if resume != "" else 2
-		keys := make([]string, count, context.temp_allocator)
-		items := make([]Json, count, context.temp_allocator)
+		keys, keys_err := make([]string, count, allocator)
+		items, items_err := make([]Json, count, allocator)
+		if keys_err != nil || items_err != nil {return {}, false}
 		keys[0], items[0] = "kind", Json{kind = .String, text = reason}
 		keys[1], items[1] = subject, detail
 		if resume != "" {keys[2], items[2] = "resumeStepId", Json{kind = .String, text = resume}}
 		node.payload = {kind = .Object, keys = keys, items = items}
 	case:
-		return
+		return {}, false
 	}
-	if node.payload.kind != .Object {return}
+	if node.payload.kind != .Object {return {}, false}
 	return node, true
 }
 
@@ -253,94 +262,99 @@ forward_step :: proc(workflow: Workflow, from: int) -> int {
 
 // Parses and checks one registered definition. Callees and their entry steps are
 // checked by the caller. allocator and the temporary allocator should be arenas.
-workflow_parse :: proc(name, definition, payloads: string, allocator := context.allocator) -> (out: Workflow, ok: bool) {
-	context.temp_allocator = allocator
-	root := json_parse(definition, allocator) or_return
-	bodies := json_parse(payloads, allocator) or_return
-	if !members_within(root, {"id", "description", "tags", "nodes", "steps", "transitions", "loops", "defaults", "maxLoopIterations"}) {return}
+workflow_parse :: proc(name, definition, payloads: string, allocator := context.allocator) -> (result: Workflow, ok: bool) {
+	root := json_parse_internal(definition, allocator, true) or_return
+	bodies := json_parse_internal(payloads, allocator, true) or_return
+	if !members_within(root, {"id", "description", "tags", "nodes", "steps", "transitions", "loops", "defaults", "maxLoopIterations"}) {return {}, false}
 	id := name_of(root, "id") or_return
-	if id != name || bodies.kind != .Object {return}
+	if id != name || bodies.kind != .Object {return {}, false}
 
 	fallback := 0
 	if value, given := json_get(root, "maxLoopIterations"); given {fallback = iteration_limit(value) or_return}
 	if defaults, given := json_get(root, "defaults"); given {
-		if !members_within(defaults, {"maxLoopIterations", "nodeTimeoutMs"}) {return}
+		if !members_within(defaults, {"maxLoopIterations", "nodeTimeoutMs"}) {return {}, false}
 		if value, set := json_get(defaults, "maxLoopIterations"); set && fallback == 0 {fallback = iteration_limit(value) or_return}
 	}
 
 	node_list := json_get(root, "nodes") or_return
-	if node_list.kind != .Array || len(node_list.items) == 0 || len(node_list.items) > MAX_WORKFLOW_STEPS {return}
-	nodes := make([]Node, len(node_list.items), allocator)
+	if node_list.kind != .Array || len(node_list.items) == 0 || len(node_list.items) > MAX_WORKFLOW_STEPS {return {}, false}
+	nodes, nodes_err := make([]Node, len(node_list.items), allocator)
+	if nodes_err != nil {return {}, false}
+	has_select := false
 	for item, i in node_list.items {
 		node_id := name_of(item, "id") or_return
 		for earlier in nodes[:i] {
-			if earlier.id == node_id {return}
+			if earlier.id == node_id {return {}, false}
 		}
 		body := item
+		file := ""
 		if _, referenced := json_get(item, "nodeFile"); referenced {
-			if !members_within(item, {"id", "nodeFile", "role", "description"}) {return}
+			if !members_within(item, {"id", "nodeFile", "role", "description"}) {return {}, false}
 			// Node files are resolved from the registration only, never the host.
-			file := name_of(item, "nodeFile") or_return
+			file = name_of(item, "nodeFile") or_return
 			body = json_get(bodies, file) or_return
 		}
-		nodes[i] = parse_node(body, node_id) or_return
+		nodes[i] = parse_node(body, node_id, file, allocator) or_return
+		has_select = has_select || nodes[i].kind == .Select
 	}
 
 	step_list := json_get(root, "steps") or_return
-	if step_list.kind != .Array || len(step_list.items) == 0 || len(step_list.items) > MAX_WORKFLOW_STEPS {return}
-	out = {id = id, steps = make([]Step, len(step_list.items), allocator)}
+	if step_list.kind != .Array || len(step_list.items) == 0 || len(step_list.items) > MAX_WORKFLOW_STEPS {return {}, false}
+	steps, steps_err := make([]Step, len(step_list.items), allocator)
+	if steps_err != nil {return {}, false}
+	out := Workflow{id = id, steps = steps, has_select = has_select}
 	for item, i in step_list.items {
-		if !members_within(item, {"id", "nodeId", "transitions", "role", "description"}) {return}
+		if !members_within(item, {"id", "nodeId", "transitions", "role", "description"}) {return {}, false}
 		step_id := name_of(item, "id") or_return
 		node_id := name_of(item, "nodeId") or_return
 		for earlier in out.steps[:i] {
-			if earlier.id == step_id {return}
+			if earlier.id == step_id {return {}, false}
 		}
 		out.steps[i] = {id = step_id, next = NO_STEP}
 		found := false
 		for node in nodes {
 			if node.id == node_id {out.steps[i].node, found = node, true}
 		}
-		if !found {return}
+		if !found {return {}, false}
 	}
 	for item, i in step_list.items {
 		list, given := json_get(item, "transitions")
 		if !given {continue}
-		if list.kind != .Array {return}
+		if list.kind != .Array {return {}, false}
 		for entry in list.items {
 			edge := parse_edge(entry, false) or_return
 			add_edge(out, i, edge, fallback) or_return
 		}
 	}
 	if list, given := json_get(root, "transitions"); given {
-		if list.kind != .Array {return}
+		if list.kind != .Array {return {}, false}
 		for entry in list.items {
 			from := name_of(entry, "fromStepId") or_return
 			index := step_index(out, from)
-			if index == NO_STEP {return}
+			if index == NO_STEP {return {}, false}
 			edge := parse_edge(entry, true) or_return
 			add_edge(out, index, edge, fallback) or_return
 		}
 	}
 	if list, given := json_get(root, "loops"); given {
-		if list.kind != .Array {return}
+		if list.kind != .Array {return {}, false}
 		for entry in list.items {
-			if !members_within(entry, {"fromStepId", "toStepId", "maxIterations", "until"}) {return}
+			if !members_within(entry, {"fromStepId", "toStepId", "maxIterations", "until"}) {return {}, false}
 			from := name_of(entry, "fromStepId") or_return
 			to := optional_name(entry, "toStepId") or_return
 			index := step_index(out, from)
-			if index == NO_STEP {return}
+			if index == NO_STEP {return {}, false}
 			edge := Edge{}
 			edge.limit, edge.bounded = json_get(entry, "maxIterations")
 			edge.until, edge.checked = json_get(entry, "until")
-			if !edge.bounded {return}
+			if !edge.bounded {return {}, false}
 			set_loop(&out.steps[index], step_index(out, to) if to != "" else index, edge, fallback) or_return
 		}
 	}
 	for step, start in out.steps {
 		if step.node.kind == .Handover {
 			resume, given := json_string(step.node.payload, "resumeStepId")
-			if given && step_index(out, resume) == NO_STEP {return}
+			if given && step_index(out, resume) == NO_STEP {return {}, false}
 		}
 		// Without a bound every cycle would never end.
 		at := start
@@ -348,7 +362,7 @@ workflow_parse :: proc(name, definition, payloads: string, allocator := context.
 			if at == NO_STEP {break}
 			at = forward_step(out, at)
 		}
-		if at != NO_STEP {return}
+		if at != NO_STEP {return {}, false}
 	}
 	return out, true
 }
@@ -382,7 +396,8 @@ compose :: proc(template: Json, variables: ^Variables, allocator: mem.Allocator)
 		if !strings.has_prefix(text, "{{") || !strings.has_suffix(text, "}}") || len(text) < 4 {return template, true}
 		return json_get(variables_object(variables), text[2:len(text) - 2])
 	case .Array, .Object:
-		items := make([]Json, len(template.items), allocator)
+		items, err := make([]Json, len(template.items), allocator)
+		if err != nil {return {}, false}
 		for item, i in template.items {
 			items[i] = compose(item, variables, allocator) or_return
 		}

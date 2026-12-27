@@ -18,7 +18,8 @@ Json_Kind :: enum u8 {
 	Object,
 }
 
-// text is the decoded string, or the number literal exactly as written.
+// text holds a decoded string or a number literal. When requested by the
+// workflow parser, object text holds its exact borrowed source span.
 // keys and items are parallel for objects and keep the stored order.
 Json :: struct {
 	kind:    Json_Kind,
@@ -33,15 +34,22 @@ Parser :: struct {
 	data:      string,
 	at:        int,
 	allocator: mem.Allocator,
+	object_spans: bool,
 }
 
 // Strict JSON. Duplicate object keys are refused. allocator should be an arena.
-json_parse :: proc(data: string, allocator := context.allocator) -> (value: Json, ok: bool) {
-	if !utf8.valid_string(data) {return}
-	p := Parser{data = data, allocator = allocator}
-	value = parse_value(&p, 0) or_return
+json_parse :: proc(data: string, allocator := context.allocator) -> (Json, bool) {
+	return json_parse_internal(data, allocator, false)
+}
+
+@(private)
+json_parse_internal :: proc(data: string, allocator: mem.Allocator, object_spans: bool) -> (result: Json, ok: bool) {
+	if !utf8.valid_string(data) {return {}, false}
+	p := Parser{data = data, allocator = allocator, object_spans = object_spans}
+	value := parse_value(&p, 0) or_return
 	skip_space(&p)
-	return value, p.at == len(p.data)
+	if p.at != len(p.data) {return {}, false}
+	return value, true
 }
 
 @(private = "file")
@@ -69,33 +77,37 @@ parse_value :: proc(p: ^Parser, depth: int) -> (value: Json, ok: bool) {
 	if p.at >= len(p.data) {return}
 	switch p.data[p.at] {
 	case '{':
+		start := p.at
 		p.at += 1
-		keys := make([dynamic]string, p.allocator)
-		items := make([dynamic]Json, p.allocator)
-		seen := make(map[string]bool, 8, p.allocator)
+		keys, keys_err := make([dynamic]string, p.allocator)
+		items, items_err := make([dynamic]Json, p.allocator)
+		seen, seen_err := make(map[string]bool, 8, p.allocator)
+		if keys_err != nil || items_err != nil || seen_err != nil {return}
 		if !take(p, '}') {
 			for {
 				skip_space(p)
 				key := parse_string(p) or_return
 				if key in seen {return}
-				seen[key] = true
+				if _, err := map_insert(&seen, key, true); err != nil {return}
 				take(p, ':') or_return
 				item := parse_value(p, depth + 1) or_return
-				append(&keys, key)
-				append(&items, item)
+				if n, err := append(&keys, key); n != 1 || err != nil {return}
+				if n, err := append(&items, item); n != 1 || err != nil {return}
 				if take(p, ',') {continue}
 				take(p, '}') or_return
 				break
 			}
 		}
-		return {kind = .Object, keys = keys[:], items = items[:]}, true
+		span := p.data[start:p.at] if p.object_spans else ""
+		return {kind = .Object, text = span, keys = keys[:], items = items[:]}, true
 	case '[':
 		p.at += 1
-		items := make([dynamic]Json, p.allocator)
+		items, make_err := make([dynamic]Json, p.allocator)
+		if make_err != nil {return}
 		if !take(p, ']') {
 			for {
 				item := parse_value(p, depth + 1) or_return
-				append(&items, item)
+				if n, err := append(&items, item); n != 1 || err != nil {return}
 				if take(p, ',') {continue}
 				take(p, ']') or_return
 				break
@@ -168,26 +180,27 @@ hex4 :: proc(p: ^Parser) -> (value: rune, ok: bool) {
 parse_string :: proc(p: ^Parser) -> (out: string, ok: bool) {
 	if p.at >= len(p.data) || p.data[p.at] != '"' {return}
 	p.at += 1
-	b := strings.builder_make(p.allocator)
+	b, make_err := strings.builder_make(p.allocator)
+	if make_err != nil {return}
 	for p.at < len(p.data) {
 		c := p.data[p.at]
 		p.at += 1
 		if c == '"' {return strings.to_string(b), true}
 		if c < 0x20 {return}
 		if c != '\\' {
-			strings.write_byte(&b, c)
+			if n, err := strings.write_byte(&b, c); n != 1 || err != nil {return}
 			continue
 		}
 		if p.at >= len(p.data) {return}
 		escape := p.data[p.at]
 		p.at += 1
 		switch escape {
-		case '"', '\\', '/': strings.write_byte(&b, escape)
-		case 'b': strings.write_byte(&b, '\b')
-		case 'f': strings.write_byte(&b, '\f')
-		case 'n': strings.write_byte(&b, '\n')
-		case 'r': strings.write_byte(&b, '\r')
-		case 't': strings.write_byte(&b, '\t')
+		case '"', '\\', '/': c = escape
+		case 'b': c = '\b'
+		case 'f': c = '\f'
+		case 'n': c = '\n'
+		case 'r': c = '\r'
+		case 't': c = '\t'
 		case 'u':
 			r := hex4(p) or_return
 			if r >= 0xD800 && r <= 0xDBFF {
@@ -199,10 +212,13 @@ parse_string :: proc(p: ^Parser) -> (out: string, ok: bool) {
 			} else if r >= 0xDC00 && r <= 0xDFFF {
 				return
 			}
-			strings.write_rune(&b, r)
+			encoded, width := utf8.encode_rune(r)
+			if n, err := strings.write_bytes(&b, encoded[:width]); n != width || err != nil {return}
+			continue
 		case:
 			return
 		}
+		if n, err := strings.write_byte(&b, c); n != 1 || err != nil {return}
 	}
 	return
 }
@@ -256,30 +272,34 @@ json_write :: proc(b: ^strings.Builder, value: Json, sorted: bool, allocator := 
 	}
 }
 
-json_write_string :: proc(b: ^strings.Builder, text: string) {
+json_write_string :: proc(b: ^strings.Builder, text: string) -> bool {
 	hex := "0123456789abcdef"
-	strings.write_byte(b, '"')
+	json_write_part(b, `"`) or_return
+	start := 0
 	for i in 0 ..< len(text) {
 		c := text[i]
+		if c >= 32 && c != '"' && c != '\\' {continue}
+		json_write_part(b, text[start:i]) or_return
+		start = i + 1
 		switch c {
-		case '"': strings.write_string(b, `\"`)
-		case '\\': strings.write_string(b, `\\`)
-		case '\b': strings.write_string(b, `\b`)
-		case '\f': strings.write_string(b, `\f`)
-		case '\n': strings.write_string(b, `\n`)
-		case '\r': strings.write_string(b, `\r`)
-		case '\t': strings.write_string(b, `\t`)
+		case '"': json_write_part(b, `\"`) or_return
+		case '\\': json_write_part(b, `\\`) or_return
+		case '\b': json_write_part(b, `\b`) or_return
+		case '\f': json_write_part(b, `\f`) or_return
+		case '\n': json_write_part(b, `\n`) or_return
+		case '\r': json_write_part(b, `\r`) or_return
+		case '\t': json_write_part(b, `\t`) or_return
 		case:
-			if c < 0x20 {
-				strings.write_string(b, `\u00`)
-				strings.write_byte(b, hex[c >> 4])
-				strings.write_byte(b, hex[c & 15])
-			} else {
-				strings.write_byte(b, c)
-			}
+			escape := [6]u8{'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]}
+			json_write_part(b, string(escape[:])) or_return
 		}
 	}
-	strings.write_byte(b, '"')
+	return json_write_part(b, text[start:]) && json_write_part(b, `"`)
+}
+
+json_write_part :: proc(b: ^strings.Builder, text: string) -> bool {
+	n, err := strings.write_string(b, text)
+	return n == len(text) && err == nil
 }
 
 json_text :: proc(value: Json, sorted: bool, allocator := context.allocator) -> string {
