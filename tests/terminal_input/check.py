@@ -6,9 +6,11 @@ production session loop, targeted mutants and the real CLI on headless PTYs in
 debug and speed. Run through `.raven/raven builds run` so RAVEN_RUN_DIR is
 private scratch. Complete logs and traces stay under .raven.
 """
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,54 @@ IMPORTS = {"desk.odin": [], "terminalinput.odin": ["core:unicode", "core:unicode
 def require(ok, detail):
     if not ok:
         sys.exit(f"terminal input: {detail}")
+
+
+def replay_manifest(report):
+    try:
+        data = json.loads(report.read_text())
+    except (OSError, ValueError) as error:
+        require(False, f"cannot read replay dependencies from {report}: {error}")
+    require(isinstance(data, dict), f"expected a replay dependency object in {report}")
+
+    paths = set()
+    for key in ("source_files", "load_files"):
+        entries = data.get(key)
+        require(isinstance(entries, list), f"expected a list of {key} in {report}")
+        for entry in entries:
+            require(isinstance(entry, str) and "\0" not in entry, f"invalid {key} entry in {report}")
+            path = Path(entry)
+            require(path.is_absolute() and ".." not in path.parts, f"invalid dependency path {entry!r}")
+            # Keep the compiler's path spelling, including generated .raven inputs.
+            if path.is_relative_to(ROOT):
+                require(path.is_file(), f"missing replay input {path}")
+                paths.add(path.relative_to(ROOT))
+    archive = Path("vendor/hako/.raven/libhako_sqlite.a")
+    require((ROOT / archive).is_file(), f"missing replay link input {archive}")
+    paths.add(archive)
+    required = {Path("odin") / file for _, file, *_ in MUTANTS}
+    required.add(HERE.relative_to(ROOT) / "replay/main.odin")
+    require(required <= paths, f"missing replay dependencies: {sorted(required - paths)}")
+    return paths
+
+
+def stage_replay(tree, paths):
+    tree.mkdir()
+    for relative in sorted(paths):
+        destination = tree / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        # Follow a generated input's link only for reading. Create a private inode.
+        with (ROOT / relative).open("rb") as original, destination.open("xb") as staged:
+            shutil.copyfileobj(original, staged)
+
+
+def mutation_source(tree, paths, relative):
+    require(relative in paths, f"unstaged mutation target {relative}")
+    source = tree.resolve(strict=True) / relative
+    require(source.resolve(strict=True) == source, f"mutation target leaves its staged path: {source}")
+    info = source.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not source.samefile(ROOT / relative),
+            f"mutation target is not a private regular file: {source}")
+    return source
 
 
 def main():
@@ -138,19 +188,18 @@ def main():
 
     vet = "-vet-packages:main,tui,terminalinput"
     clean = work / "replay-clean"
-    run("replay-build", ["odin", "build", HERE / "replay", "-vet", vet, check_modes.tool(), f"-out:{clean}"])
+    report = work / "replay-dependencies.json"
+    run("replay-build", ["odin", "build", HERE / "replay", "-vet", vet, check_modes.tool(),
+                         f"-out:{clean}", "-export-dependencies:json", f"-export-dependencies-file:{report}"])
+    paths = replay_manifest(report)
     text = run("replay-clean", [clean, *witnesses, *seeded])
     require(f"Replayed {len(witnesses) + len(seeded)} traces" in text, "replay count changed")
 
     # Each mutant changes one production decision in a private copy.
     for name, file, old, new, witness, field, step, action in MUTANTS:
         tree = work / ("mutant-" + name)
-        tree.mkdir()
-        shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
-        (tree / "vendor").symlink_to(ROOT / "vendor")
-        (tree / "examples").symlink_to(ROOT / "examples")
-        shutil.copytree(HERE / "replay", tree / "tests/terminal_input/replay")
-        source = tree / "odin" / file
+        stage_replay(tree, paths)
+        source = mutation_source(tree, paths, Path("odin") / file)
         production = source.read_text()
         require(production.count(old) == 1, f"mutant {name} must match one place")
         source.write_text(production.replace(old, new))
