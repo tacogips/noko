@@ -14,6 +14,8 @@ Op :: enum u8 {
 	Draft_Edit,
 	Draft_Save,
 	Draft_Discard,
+	Recorded_Start,
+	Receipt_Read,
 }
 
 Route :: struct {
@@ -23,7 +25,7 @@ Route :: struct {
 
 op_is_post :: proc(op: Op) -> bool {
 	#partial switch op {
-	case .Definition, .Editable_Copy, .Node_Settings, .Launch_Start: return true
+	case .Definition, .Editable_Copy, .Node_Settings, .Launch_Start, .Recorded_Start: return true
 	case .Draft_Start, .Draft_Edit, .Draft_Save, .Draft_Discard: return true
 	}
 	return false
@@ -41,6 +43,14 @@ match :: proc(method, target: string) -> (route: Route) {
 	rest, ok := strip(target, "/api/v1/")
 	if !ok {return}
 	if tail, drafts := strip(rest, "workflow-editor/drafts"); drafts {return match_draft(method, tail)}
+	if id, found := strip(rest, "workflow-editor/recorded-launches/"); found {
+		if method == "POST" && receipt_label(id) {route.op, route.a = .Recorded_Start, small(id)}
+		return
+	}
+	if id, found := strip(rest, "workflow-editor/receipts/"); found {
+		if method == "GET" && receipt_label(id) {route.op, route.a = .Receipt_Read, small(id)}
+		return
+	}
 	if method == "POST" {
 		switch rest {
 		case "workflow-editor/definition": route.op = .Definition

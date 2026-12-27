@@ -197,3 +197,38 @@ execution_body :: proc(b: ^strings.Builder, s: ^Session, index: int) {
 	pair(b, "outcome", outcome_text(e.outcome))
 	strings.write_byte(b, '}')
 }
+
+recorded_launch_body :: proc(b: ^strings.Builder, s: ^Session, label: string) {
+	binding(b, s)
+	comma(b)
+	pair(b, "receiptId", label)
+	strings.write_byte(b, '}')
+}
+
+receipt_body :: proc(b: ^strings.Builder, r: ^Receipt, sealed, active: bool) {
+	strings.write_byte(b, '{')
+	pair(b, "receiptId", text(&r.label))
+	comma(b)
+	pair(b, "sourceId", text(&r.source))
+	comma(b)
+	pair(b, "workflowId", text(&r.source))
+	comma(b)
+	pair(b, "revision", string(r.revision[:]))
+	comma(b)
+	pair(b, "state", receipt_state(r, sealed, active))
+	strings.write_string(b, `,"executions":[`)
+	for i in 0 ..< int(r.count) {
+		if i > 0 {comma(b)}
+		row := &r.rows[i]
+		strings.write_byte(b, '{')
+		number(b, "ordinal", i + 1)
+		comma(b)
+		pair(b, "stepId", text(&row.step))
+		comma(b)
+		pair(b, "nodeId", text(&row.node))
+		comma(b)
+		pair(b, "outcome", outcome_text(receipt_outcome(r, i, sealed)))
+		strings.write_byte(b, '}')
+	}
+	strings.write_string(b, "]}")
+}
