@@ -1,6 +1,6 @@
 """Real `noko knowledge` subprocesses against a built executable.
 
-Usage: cli_check.py NOKO_BINARY SCRATCH_DIR
+Usage: cli_check.py NOKO_BINARY SCRATCH_DIR SOURCE_REPLAY_BINARY
 
 SCRATCH_DIR is a private (0700) directory with every link resolved, supplied by
 the gate (a pinned Raven run directory). Every store, input and output lives in
@@ -21,6 +21,7 @@ import threading
 
 BIN = os.path.abspath(sys.argv[1])
 ROOT = os.path.realpath(sys.argv[2])
+SOURCE_REPLAY = os.path.abspath(sys.argv[3])
 FAILS = []
 COUNT = [0]
 CANARY = "CANARY-secret-4d2e91"
@@ -129,6 +130,190 @@ def create(store, ident, version, text, topic=None, extra=(), stdin_text=True):
                 "--stdin", *extra, "--output", "json"], stdin=text if isinstance(text, bytes) else text.encode())
 
 
+def named_sources():
+    store = fresh("sources")
+    marker = b"private body for named-source fixture"
+    title = "東京検索"
+    for version, (ident, topic, lib, book) in enumerate(
+        [(7, None, "lib", "book"), (8, "east", "lib", "book"),
+         (1, "east", "other", "book"), (2, None, "lib", "other")]
+    ):
+        selectors = scope(store, topic)
+        selectors[3], selectors[5] = lib, book
+        token = consent("create", ident, version, 0, topic, lib=lib, book=book)
+        proc = run(["create", str(ident), *selectors, *token, "--stdin"],
+                   stdin=f"# {title}\n".encode() + marker)
+        check(proc.returncode == 0, f"named source seed {ident}: {proc.stderr!r}")
+
+    objects = os.path.join(store, "objects")
+    os.mkdir(objects, 0o700)
+    index = write_file(os.path.join(store, "search-index.sqlite"), b"index sentinel")
+    img = os.path.join(store, "knowledge.img")
+    with open(img, "rb") as source:
+        frozen = source.read()
+    object_tree = tree(objects)
+
+    def call(args, status=0, reason=b""):
+        proc = run(args, close_stdin=True)
+        check(proc.returncode == status, f"source call {args[:3]} exit {proc.returncode}: {proc.stderr!r}")
+        check((proc.stderr == b"" if status == 0 else proc.stdout == b"" and reason in proc.stderr)
+              and marker not in proc.stdout + proc.stderr, f"source disclosure {args[:3]}")
+        with open(img, "rb") as source:
+            check(source.read() == frozen, "source call preserved note bytes")
+        with open(index, "rb") as sentinel:
+            check(sentinel.read() == b"index sentinel" and tree(objects) == object_tree,
+                  "source call preserved index sentinel and objects")
+        return proc
+
+    def owner(action, name=None, gen=None, topic=None, notebook="book", status=0, reason=b""):
+        args = ["source", action, *([name] if name else []), "--store", store, "--output", "json"]
+        if gen is not None:
+            args += ["--generation", str(gen)]
+        if action in ("create", "rotate", "revoke"):
+            where = []
+            if action != "revoke":
+                where = ["topicless"] if topic is None else ["topic", topic]
+                args += ["--library", "lib", "--notebook", notebook, "--" + where[0], *where[1:]]
+                where = ["lib", notebook, *where]
+            args += ["--actor", "user", "--confirm", action, "user", name, str(gen), *where]
+        result = call(args, status, reason)
+        return js(result) if not status else {}
+
+    def named(name, gen):
+        return ["--store", store, "--source", name, "--generation", str(gen)]
+
+    def equal_reads(name, gen, topic, ident):
+        for mode in ("text", "json"):
+            for verb in ("list", "find"):
+                tail = ["--title", title] if verb == "find" else ["--limit", "1", "--category", "knowledge"]
+                tail += ["--output", mode]
+                literal = call([verb, *scope(store, topic), *tail])
+                selected = call([verb, *named(name, gen), *tail])
+                check(literal.stdout == selected.stdout, f"named {verb} equals literal in {mode}")
+                if mode == "json":
+                    doc = js(selected)
+                    ids = [row["id"] for row in doc["notes"]] if verb == "list" else [doc["id"]]
+                    check(ids == [str(ident)] and "next" not in doc, f"exact {verb} IDs for {name}")
+                else:
+                    key = b"id=" if verb == "list" else b"id: "
+                    ids = [line.split(key, 1)[1].split()[0]
+                           for line in selected.stdout.splitlines() if key in line]
+                    check(ids == [str(ident).encode()], f"exact text {verb} IDs for {name}")
+
+    for name, topic in (("alpha", None), ("beta", "east")):
+        check(owner("create", name, 0, topic).get("generation") == "1", "source create receipt")
+    check(owner("list").get("sources") ==
+          [{"name": name, "generation": "1", "state": "live"} for name in ("alpha", "beta")], "sorted sources")
+    for name, topic, ident in (("alpha", None, 7), ("beta", "east", 8)):
+        doc = owner("inspect", name)
+        presence = doc.get("topicless") is True if topic is None else doc.get("topic") == topic
+        check(presence and doc.get("library") == "lib" and doc.get("notebook") == "book", f"inspect {name}")
+        check(owner("test", name, 1) == {"ok": True, "verb": "source test", "name": name, "generation": "1"},
+              f"real source test {name}")
+        equal_reads(name, 1, topic, ident)
+        check(js(call(["list", *named(name, 1), "--after", str(ident), "--output", "json"]))["notes"] == [],
+              "named pagination stops at the scope boundary")
+        call(["find", *named(name, 1), "--title", "absent-title"], 1, b"not-found")
+
+    check(owner("rotate", "alpha", 1, "east").get("generation") == "2", "source rotate receipt")
+    call(["list", *named("alpha", 1)], 1, b"source-stale")
+    equal_reads("alpha", 2, "east", 8)
+    equal_reads("beta", 1, "east", 8)
+    check(owner("revoke", "alpha", 2).get("generation") == "3", "source revoke receipt")
+    check(owner("inspect", "alpha") == {"ok": True, "verb": "source inspect", "name": "alpha",
+                                       "generation": "3", "state": "revoked"}, "durable tombstone without scope")
+    for generation in (1, 2):
+        call(["list", *named("alpha", generation)], 1, b"source-revoked")
+    owner("create", "alpha", 0, status=1, reason=b"source-revoked")
+    equal_reads("beta", 1, "east", 8)
+    for topic, ident in ((None, 7), ("east", 8)):
+        check(js(call(["find", *scope(store, topic), "--title", title, "--output", "json"]))["id"] == str(ident),
+              "literal scope survives revocation")
+
+    owner("create", "empty", 0, notebook="empty")
+    owner("test", "empty", 1)
+    check(js(call(["list", *named("empty", 1), "--output", "json"]))["notes"] == [], "empty source valid")
+    ordinary = fresh("ordinary-home")
+    check(run(["list", "--output", "json"], close_stdin=True,
+              env_extra={"HOME": ordinary}).returncode == 0, "ordinary list still works")
+    for args, reason in (
+        (["list", "--source", "beta", "--generation", "1"], b"usage-missing-option"),
+        (["list", "--store", store, "--source", "beta"], b"usage-missing-option"),
+        (["list", *named("beta", 1), "--topic", "east"], b"usage-conflicting-option"),
+    ):
+        call(args, 2, reason)
+
+
+def source_process_crashes_and_acl():
+    store = fresh("source-crash-store")
+    check(create(store, 7, 0, b"# crash fixture\n").returncode == 0, "source crash seed")
+    catalogue = os.path.join(store, "knowledge.sources")
+    stage = catalogue + ".stage"
+    image = os.path.join(store, "knowledge.img")
+
+    def data(path):
+        with open(path, "rb") as stream:
+            return stream.read()
+
+    def owner(action, name, gen, topic=None):
+        where = ["topicless"] if topic is None else ["topic", topic]
+        return ["source", action, name, *scope(store, topic), "--generation", gen, "--actor", "user",
+                "--confirm", action, "user", name, gen, "lib", "book", *where, "--output", "json"]
+
+    def inspect(name):
+        proc = run(["source", "inspect", name, "--store", store, "--output", "json"], close_stdin=True)
+        check(proc.returncode == 0 and proc.stderr == b"", f"reopened source {name}")
+        return js(proc)
+
+    notes = data(image)
+    for name in ("alpha", "beta"):
+        check(run(owner("create", name, "0"), close_stdin=True).returncode == 0, f"crash source {name}")
+    old = data(catalogue)
+    beta = inspect("beta")
+    rotate = owner("rotate", "alpha", "1", "east")
+    child_env = {"PATH": "/usr/bin:/bin", "HOME": ROOT}
+    for point in ("before-rename", "after-rename"):
+        proc = subprocess.run([SOURCE_REPLAY, "--crash-source", point, *rotate], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30, env=child_env)
+        check(proc.returncode == 83 and not (proc.stdout or proc.stderr), f"process terminated at {point}")
+        alpha = inspect("alpha")
+        if point == "before-rename":
+            check(data(catalogue) == old and os.path.isfile(stage) and alpha.get("generation") == "1"
+                  and alpha.get("topicless") is True, "reopen kept old bytes and ignored abandoned stage")
+        else:
+            check(data(catalogue) != old and not os.path.exists(stage) and alpha.get("generation") == "2"
+                  and alpha.get("topic") == "east", "reopen found the whole replacement without a receipt")
+        check(inspect("beta") == beta and data(image) == notes, f"unchanged unrelated source and notes at {point}")
+    installed = data(catalogue)
+    proc = run(rotate, close_stdin=True)
+    check(proc.returncode == 1 and not proc.stdout and b"source-stale" in proc.stderr
+          and data(catalogue) == installed, "repeating a lost rotation cannot advance twice")
+
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        proc = run(owner("rotate", "alpha", "2"), close_stdin=True, stdout=write_end)
+    finally:
+        os.close(write_end)
+    check(proc.returncode == 1 and b"output-failed" in proc.stderr and b"source inspect" in proc.stderr,
+          "broken receipt stream reports reconciliation")
+    alpha = inspect("alpha")
+    check(alpha.get("generation") == "3" and alpha.get("topicless") is True
+          and inspect("beta") == beta and data(image) == notes, "lost receipt still advances exactly once")
+    installed = data(catalogue)
+
+    for path in (catalogue, store):
+        proc = subprocess.run(["/bin/chmod", "+a", "everyone deny delete", path],
+                              capture_output=True, timeout=15, env=child_env)
+        check(proc.returncode == 0, f"set extended ACL on {os.path.basename(path)}: {proc.stderr!r}")
+        listing = run(["source", "list", "--store", store], close_stdin=True)
+        check(listing.returncode == 1 and not listing.stdout and b"source-unsafe" in listing.stderr,
+              f"refused extended ACL on {os.path.basename(path)}")
+        proc = subprocess.run(["/bin/chmod", "-N", path], capture_output=True, timeout=15, env=child_env)
+        check(proc.returncode == 0 and data(image) == notes and data(catalogue) == installed,
+              "ACL refusal preserved committed bytes")
+
+
 def main():
     # ---- help and routing ---------------------------------------------------
     help_a = run(["--help"])
@@ -142,6 +327,9 @@ def main():
     # Existing commands keep their meaning: version still answers one line.
     version = subprocess.run([BIN, "--version"], capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
     check(version.returncode == 0 and version.stdout.startswith(b"noko "), "--version unchanged")
+
+    named_sources()
+    source_process_crashes_and_acl()
 
     # ---- empty store, create, read --------------------------------------------
     store = fresh("store")

@@ -31,7 +31,7 @@ LEGACY_VERB_NAMES := [Legacy_Verb]string {
 }
 
 @(private)
-EXPLICIT_ONLY :: Flags{.Store, .Topicless, .Actor, .Version, .Revision, .Confirm, .Raw_Stdout, .After, .Title, .Digest, .Peer_Revision, .Clear_Tags}
+EXPLICIT_ONLY :: Flags{.Store, .Topicless, .Actor, .Version, .Revision, .Confirm, .Raw_Stdout, .After, .Title, .Digest, .Peer_Revision, .Clear_Tags, .Source, .Generation}
 
 DEFAULT_MEDIA :: "application/octet-stream"
 TOPIC_PREFIX :: "topic:"
@@ -66,7 +66,7 @@ legacy_verb_of :: proc(name: string) -> (Legacy_Verb, bool) {
 }
 
 legacy_routed :: proc(argv: []string) -> bool {
-	if len(argv) == 0 {return false}
+	if len(argv) == 0 || len(argv) > MAX_KNOWLEDGE_ARGS {return false}
 	if _, ok := legacy_verb_of(argv[0]); !ok {return false}
 	for token in argv[1:] {
 		if flag, known := lookup_flag(token); known && flag in EXPLICIT_ONLY {return false}

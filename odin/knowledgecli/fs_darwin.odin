@@ -17,6 +17,12 @@ foreign import kc_libc "system:c"
 foreign kc_libc {
 	@(private, link_name = "__error")
 	kc_errno :: proc() -> ^i32 ---
+	@(private, link_name = "flock")
+	kc_flock :: proc(fd: i32, op: i32) -> i32 ---
+	@(private, link_name = "acl_get_fd_np")
+	kc_acl_get :: proc(fd: i32, kind: i32) -> rawptr ---
+	@(private, link_name = "acl_free")
+	kc_acl_free :: proc(acl: rawptr) -> i32 ---
 }
 
 @(private)
@@ -41,12 +47,12 @@ MODE_REGULAR :: 0o100000
 @(private)
 Identity :: struct {
 	device, inode, links, size: u64,
-	mode:                       u32,
+	mode, uid:                  u32,
 }
 
 @(private)
 identity_of :: proc(st: posix.stat_t) -> Identity {
-	return Identity{u64(u32(st.st_dev)), u64(st.st_ino), u64(st.st_nlink), u64(max(st.st_size, 0)), u32(transmute(posix._mode_t)st.st_mode)}
+	return Identity{u64(u32(st.st_dev)), u64(st.st_ino), u64(st.st_nlink), u64(max(st.st_size, 0)), u32(transmute(posix._mode_t)st.st_mode), u32(st.st_uid)}
 }
 
 @(private)
@@ -126,7 +132,10 @@ walk_parent :: proc(path: string) -> (parent: i32, leaf: string, ok: bool) {
 		}
 		if last {return dir, name, true}
 		next := open_component(dir, name, true)
-		close_fd(dir)
+		if posix.close(posix.FD(dir)) != .OK {
+			close_fd(next)
+			return -1, "", false
+		}
 		if next < 0 {return -1, "", false}
 		dir = next
 	}
@@ -137,8 +146,11 @@ walk_parent :: proc(path: string) -> (parent: i32, leaf: string, ok: bool) {
 open_store_dir :: proc(path: string) -> (fd: i32, why: kn.Reason) {
 	parent, leaf, ok := walk_parent(path)
 	if !ok {return -1, .Unsafe_Path}
-	defer close_fd(parent)
 	fd = open_component(parent, leaf, true)
+	if posix.close(posix.FD(parent)) != .OK {
+		close_fd(fd)
+		return -1, .Unsafe_Path
+	}
 	if fd < 0 {return -1, .Unsafe_Path}
 	return fd, .None
 }

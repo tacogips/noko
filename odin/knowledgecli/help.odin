@@ -38,6 +38,21 @@ HELP :: "noko knowledge: local user notes in one private store directory (no dae
 	"  V is the store version a list or show printed (0 for an empty store); R the note revision shown.\n" +
 	"  A stale version or revision changes nothing: refresh, then confirm again.\n" +
 	"\n" +
+	"named local scopes (all require --store ABS and accept --output text|json):\n" +
+	"  noko knowledge source create N --store ABS --generation 0 --library L --notebook B --topicless --actor user --confirm create user N 0 L B topicless\n" +
+	"  noko knowledge source list --store ABS\n" +
+	"  noko knowledge source inspect N --store ABS\n" +
+	"  noko knowledge source test N --store ABS --generation G\n" +
+	"  noko knowledge source rotate N --store ABS --generation G --library L --notebook B --topic T --actor user --confirm rotate user N G L B topic T\n" +
+	"  noko knowledge source revoke N --store ABS --generation G --actor user --confirm revoke user N G\n" +
+	"  noko knowledge list --store ABS --source N --generation G [--after ID] [--limit 1..100] [--category CATEGORY]\n" +
+	"  noko knowledge find --store ABS --source N --generation G --title TEXT\n" +
+	"  A name is 1 to 64 ASCII bytes, starts with a lowercase letter, and may contain lowercase letters, digits, underscores and hyphens.\n" +
+	"  Create starts at generation 1. Rotate and revoke advance it by one. Revoked names stay retired.\n" +
+	"  For create or rotate choose --topic T or --topicless and repeat the corresponding scope in --confirm.\n" +
+	"  Missing, revoked and stale names fail without output. Inspect resolves the current generation after an uncertain write.\n" +
+	"  Named selectors require an explicit private store and cannot be mixed with literal scope selectors.\n" +
+	"\n" +
 	"limits: Markdown 16 MiB of NUL-free UTF-8, attachments 32 MiB, 64 tags, title query 1024 bytes, page 100.\n" +
 	"explicit gaps: no system notes, no body or ranked search, no indexes, no remote access, no topic moves.\n" +
 	"exit: 0 success, 1 failure (reason and retry advice on stderr), 2 usage.\n"

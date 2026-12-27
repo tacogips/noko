@@ -12,8 +12,8 @@ WRITE :: Flags{.Actor, .Version, .Revision, .Confirm}
 @(private)
 allowed_flags :: proc(v: Verb) -> Flags {
 	switch v {
-	case .List: return COMMON + {.Output, .After, .Limit, .Category}
-	case .Find: return COMMON + {.Output, .Title}
+	case .List: return COMMON + {.Source, .Generation, .Output, .After, .Limit, .Category}
+	case .Find: return COMMON + {.Source, .Generation, .Output, .Title}
 	case .Show, .Related: return COMMON + {.Output}
 	case .Export: return COMMON + {.Revision, .Raw_Stdout}
 	case .Read_Attachment: return COMMON + {.Revision, .Digest, .Raw_Stdout}
@@ -138,6 +138,7 @@ parse_confirm :: proc(c: ^Cursor) -> (cf: Confirm, ok: bool) {
 // the arguments after the word "knowledge".
 parse :: proc(argv: []string) -> (req: Request, why: Usage) {
 	if len(argv) == 0 {return {}, .Missing_Verb}
+	if len(argv) > MAX_KNOWLEDGE_ARGS {return {}, .Oversized}
 	for a in argv {
 		if len(a) > MAX_ARG {return {}, .Oversized}
 		if !utf8.valid_string(a) {return {}, .Bad_Utf8}
@@ -154,8 +155,8 @@ parse :: proc(argv: []string) -> (req: Request, why: Usage) {
 	req.limit = DEFAULT_LIMIT
 	operands: [2]string
 	operand_count := 0
-	cur := Cursor{argv, 1}
-	for cur.at < len(argv) {
+	cur := Cursor{argv[:min(len(argv), MAX_KNOWLEDGE_ARGS)], 1}
+	for cur.at < len(cur.argv) {
 		token, _ := take(&cur)
 		if !strings.has_prefix(token, "--") {
 			if operand_count >= 2 {return {}, .Extra_Operand}
@@ -179,7 +180,7 @@ parse :: proc(argv: []string) -> (req: Request, why: Usage) {
 			cf, ok := parse_confirm(&cur)
 			if !ok {return {}, .Bad_Consent}
 			req.confirm = cf
-		case .Store, .Library, .Notebook, .Topic, .Output, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version, .Category, .Class, .Expected_Revision:
+		case .Store, .Library, .Notebook, .Topic, .Output, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version, .Category, .Class, .Expected_Revision, .Source, .Generation:
 			value, ok := take(&cur)
 			if !ok {return {}, .Bad_Value}
 			if r := parse_valued(&req, flag, value); r != .None {return {}, r}
@@ -211,7 +212,7 @@ usage_output :: proc(argv: []string) -> Output {
 			case "text": return .Text
 			case "json": return .Json
 			}
-		case .Store, .Library, .Notebook, .Topic, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version, .Category, .Class, .Expected_Revision:
+		case .Store, .Library, .Notebook, .Topic, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version, .Category, .Class, .Expected_Revision, .Source, .Generation:
 			_, _ = take(&cur)
 		}
 	}
@@ -222,8 +223,13 @@ usage_output :: proc(argv: []string) -> Output {
 parse_valued :: proc(req: ^Request, flag: Flag, value: string) -> Usage {
 	ok := true
 	#partial switch flag {
+	case .Source:
+		ok = source_name_valid(value)
+		req.source = value
+	case .Generation:
+		req.generation, ok = parse_u64(value)
 	case .Store:
-		ok = strings.has_prefix(value, "/") && len(value) <= MAX_PATH
+		ok = strings.has_prefix(value, "/") && len(value) <= MAX_PATH && strings.index_byte(value, 0) < 0
 		req.store = value
 	case .File:
 		ok = strings.has_prefix(value, "/") && len(value) <= MAX_PATH
@@ -307,6 +313,14 @@ finish :: proc(req: ^Request, operands: []string) -> (Request, Usage) {
 		if !ok {return {}, .Bad_Value}
 		req.peer = kn.Note_ID(id)
 		if req.peer == req.id {return {}, .Bad_Value}
+	}
+	selectors := Flags{.Source, .Generation}
+	if req.seen & selectors != {} {
+		if req.seen & (COMMON - {.Store}) != {} {return {}, .Conflicting_Option}
+		need := (required_flags(req.verb) - {.Library, .Notebook}) + selectors
+		if req.seen & need != need {return {}, .Missing_Option}
+		if req.generation == 0 || strings.index_byte(req.title, 0) >= 0 {return {}, .Bad_Value}
+		return req^, .None
 	}
 	if (req.seen & required_flags(req.verb)) != required_flags(req.verb) {return {}, .Missing_Option}
 	if .Topic in req.seen && .Topicless in req.seen {return {}, .Conflicting_Option}

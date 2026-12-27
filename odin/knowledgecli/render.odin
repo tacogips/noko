@@ -15,7 +15,8 @@ bytes_of :: proc(s: string) -> []u8 {
 }
 
 out_make :: proc(a: mem.Allocator) -> Out {
-	return Out{buf = make([dynamic]u8, 0, 256, a)}
+	buf, err := make([dynamic]u8, 0, 256, a)
+	return Out{buf = buf, failed = err != .None}
 }
 
 out_free :: proc(o: ^Out) {
@@ -148,7 +149,9 @@ View :: struct {
 }
 
 view_make :: proc(verb: Verb, a: mem.Allocator) -> View {
-	return View{verb = verb, fields = make([dynamic]Field, a), rows = make([dynamic]Row, a)}
+	fields, fe := make([dynamic]Field, a)
+	rows, re := make([dynamic]Row, a)
+	return View{verb = verb, fields = fields, rows = rows, failed = fe != .None || re != .None}
 }
 
 view_free :: proc(v: ^View) {
@@ -185,9 +188,14 @@ put_value :: proc(o: ^Out, v: Value, json: bool) {
 }
 
 render_view :: proc(o: ^Out, v: ^View, mode: Output) {
+	render_operation(o, v, mode, verb_name(v.verb))
+}
+
+@(private)
+render_operation :: proc(o: ^Out, v: ^View, mode: Output, label: string) {
 	if mode == .Json {
 		put(o, `{"ok":true,"verb":"`)
-		put(o, verb_name(v.verb))
+		put(o, label)
 		put_byte(o, '"')
 		for f in v.fields {
 			put(o, `,"`)
@@ -217,7 +225,7 @@ render_view :: proc(o: ^Out, v: ^View, mode: Output) {
 		return
 	}
 	put(o, "knowledge ")
-	put(o, verb_name(v.verb))
+	put(o, label)
 	put(o, ": ok\n")
 	for f in v.fields {
 		put(o, f.key)
