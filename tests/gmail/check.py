@@ -568,7 +568,12 @@ def sequence_self_test(folder):
 
     def run(name, argv, env=None, expect_fail=False, cwd=None):
         if name.startswith("shrink-"):
-            Path(argv[-1]).write_text(json.dumps({"states": [{}, {}]}))
+            mutant = name.removeprefix("shrink-")
+            minimized = folder / f"minimized-{mutant}.itf.json"
+            binary = folder / f"replay-{mutant}"
+            if argv != [ROOT / ".raven" / "raven", "quint", "shrink", traces[0], minimized, "--runner", binary]:
+                raise RuntimeError(f"sequence: unexpected shrink command {argv}")
+            minimized.write_text(traces[0].read_text())
         return ""
 
     def launch(argv, stdout, **options):
