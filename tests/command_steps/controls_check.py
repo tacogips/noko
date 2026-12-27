@@ -6,6 +6,7 @@ of the command controls must import check_modes from itself."""
 import contextlib
 import hashlib
 import importlib.util
+from inspect import unwrap
 import io
 import json
 import os
@@ -749,16 +750,19 @@ def suite_adapters(scratch):
                            "%s %s: an adapter that nothing judges" % (suite, name))
                 continue
             rows = case_transcripts(suite, case, reason) if case is not None else run_transcripts(run)
+            # Restoration wraps a staged source edit. These transcripts
+            # exercise the adapter itself with no staged source tree.
+            adapter = unwrap(check)
             for what, phase, code, out, want in rows:
                 answer[:] = [(code, out), []]
-                got = check(scratch)
+                got = adapter(scratch)
                 judged = (runner.accepted(check, *got) if phase == "unedited" else
                           runner.rejected(check, *got, reason))
                 expect(judged is want, "%s %s, %s %s: %r" % (suite, name, phase, what, judged))
                 selected = case if case is not None else "^%s$" % run
                 expect(len(answer[1]) == 1 and selected in answer[1][0],
                        "%s %s: the check ran %r" % (suite, name, answer[1]))
-    expect(total == 118, "118 controls across the ten suites, not %d" % total)
+    expect(total == 124, "124 controls across the ten suites, not %d" % total)
 
 
 def case_transcripts(suite, case, reason):
@@ -2745,9 +2749,9 @@ def pooled_controls(scratch, part):
 def pooled_sites(scratch):
     pooled_pure(scratch / "pure")
     for name, part, count, first, second, third in (
-            ("data_jobs", "data_steps", 13, "case_values", "case_branch", "case_gather"),
-            ("dynamic_jobs", "dynamic_fanout", 36, "case_values", "case_forms", "case_empty"),
-            ("call_jobs", "workflow_calls", 25, "case_values", "case_object", "case_wave"),
+            ("data_jobs", "data_steps", 14, "case_values", "case_branch", "case_gather"),
+            ("dynamic_jobs", "dynamic_fanout", 37, "case_values", "case_forms", "case_empty"),
+            ("call_jobs", "workflow_calls", 27, "case_values", "case_object", "case_wave"),
             ("container_jobs", "container_steps", 30, "case_values", "case_arguments", "case_fanout"),
             ("plugin_jobs", "plugin_steps", 17, "case_value", "case_limits", "case_failures")):
         extra = ("dependency_wave_reopen",) if part == "dynamic_fanout" else ()
@@ -2757,15 +2761,15 @@ def pooled_sites(scratch):
 
 
 def pooled_combinations(scratch):
-    """The pair and tree jobs of all step kinds in one plan, and its fourteen
+    """The pair and tree jobs of all step kinds in one plan, and its fifteen
     controls, under the same job budget."""
     module = load("combination_jobs", "tests/step_combinations/check.py")
     mutations = load("combination_mutation_jobs", "tests/step_combinations/mutations.py")
     pairs = list(module.CASES)
     trees = list(module.TREE_CASES)
     push = [p for p in pairs if "push" in p]
-    expect(len(pairs) == 45 and len(set(pairs)) == 45 and len(trees) == 9 and len(push) == 9,
-           "45 pairs, 9 of them with a push, and 9 call trees")
+    expect(len(pairs) == 45 and len(set(pairs)) == 45 and len(trees) == 10 and len(push) == 9,
+           "45 pairs, 9 of them with a push, and 10 call trees")
     for what, run, want in (
             ("process", lambda: module.process("driver", scratch),
              [(p, True) for p in pairs] + [(name, None) for name in trees]),
@@ -2795,7 +2799,7 @@ def pooled_combinations(scratch):
         run()
         meter.judge("combinations " + what, len(want))
         expect(sorted(map(repr, meter.seen)) == sorted(map(repr, want)), "combinations %s: every job once" % what)
-        expect(len(want) == (54 if what == "process" else 36), "combinations %s: %d jobs" % (what, len(want)))
+        expect(len(want) == (55 if what == "process" else 36), "combinations %s: %d jobs" % (what, len(want)))
         expect(not module.cs.failures, "combinations %s: %r" % (what, module.cs.failures[:2]))
         failing[0] = True
         # process() checks the number of pairs before its jobs.
@@ -2805,7 +2809,7 @@ def pooled_combinations(scratch):
                and got[3] == "second one", "combinations %s: failures in input order: %r" % (what, [f[:40] for f in got]))
 
     names = [c[0] for c in mutations.CONTROLS]
-    expect([n.split()[0] for n in names] == ["U%d" % i for i in range(1, 15)], "U1 to U14 once each: %r" % names)
+    expect([n.split()[0] for n in names] == ["U%d" % i for i in range(1, 16)], "U1 to U15 once each: %r" % names)
     mutations.cm.claim_work = Path
 
     def stage(work, name):
@@ -2840,7 +2844,7 @@ def pooled_combinations(scratch):
         finally:
             sys.argv = argv
         what = "combination mutations, " + mode
-        meter.judge(what, 14)
+        meter.judge(what, 15)
         failed = [line.split()[1] for line in output.getvalue().splitlines() if line.startswith("FAIL ")]
         expect(code == (1 if survivors else 0) and failed == list(survivors), "%s: exit %r, %r" % (what, code, failed))
 

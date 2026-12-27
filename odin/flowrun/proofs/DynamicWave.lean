@@ -244,3 +244,155 @@ theorem gather_order (indices : List Nat) (rows : Rows) {i j : Nat}
   rw [independent_writes rows distinct]
 
 end DependencyWave
+
+
+namespace MixedWave
+
+inductive Index where | local | external
+  deriving DecidableEq
+
+inductive Target where | command | workflow
+  deriving DecidableEq
+
+def route : Index → Target
+  | .local => .command
+  | .external => .workflow
+
+structure Key where
+  serial : Nat
+  attempt : Nat
+  generation : Nat
+  target : Target
+  deriving DecidableEq
+
+inductive Row where
+  | pending
+  | reserved (key : Key)
+  | dispatched (key : Key)
+  | retryReady (old : Key)
+  | accepted (key : Key) (value : Nat)
+  | uncertain (key : Key)
+  | failed
+  deriving DecidableEq
+
+def Routed (index : Index) : Row → Prop
+  | .reserved k | .dispatched k | .retryReady k | .accepted k _ | .uncertain k =>
+      k.target = route index
+  | .pending | .failed => True
+
+inductive Step : Index → Row → Row → Prop
+  | issue {i k} : k.target = route i → k.generation = 1 → Step i .pending (.reserved k)
+  | dispatch {i k} : Step i (.reserved k) (.dispatched k)
+  | accept {i k value} : Step i (.dispatched k) (.accepted k value)
+  | failure {i k} : Step i (.dispatched k) .failed
+  | provenFailure {k} : k.generation = 1 → Step .local (.dispatched k) (.retryReady k)
+  | replace {old k} : old.serial < k.serial → old.attempt < k.attempt →
+      k.generation = old.generation + 1 → k.target = .command →
+      Step .local (.retryReady old) (.reserved k)
+  | rotate {i old k} : old.serial = k.serial → old.attempt < k.attempt →
+      old.generation = k.generation → old.target = k.target →
+      Step i (.reserved old) (.reserved k)
+  | loss {i k} : Step i (.dispatched k) (.uncertain k)
+  | stop {i k} : Step i (.dispatched k) (.uncertain k)
+  | stale {i row} : Step i row row
+  | reopen {i row} : Step i row row
+
+inductive Reach (i : Index) : Row → Row → Prop
+  | refl (row : Row) : Reach i row row
+  | next {a b c} : Reach i a b → Step i b c → Reach i a c
+
+theorem route_preserved {i a b} (h : Reach i a b) (good : Routed i a) : Routed i b := by
+  induction h with
+  | refl => exact good
+  | next _ step ih =>
+    cases step <;> simp_all [Routed, route]
+
+theorem accepted_immutable {i a b k v} (h : Reach i a b) (accepted : a = .accepted k v) :
+    b = .accepted k v := by
+  induction h with
+  | refl => exact accepted
+  | next _ step ih => cases step <;> simp_all
+
+theorem uncertain_no_restart {i a b k} (h : Reach i a b) (lost : a = .uncertain k) :
+    b = .uncertain k := by
+  induction h with
+  | refl => exact lost
+  | next _ step ih => cases step <;> simp_all
+
+theorem replacement_fenced {old new : Key} (h : Step .local (.retryReady old) (.reserved new)) :
+    old.serial < new.serial ∧ old.attempt < new.attempt ∧ new.generation = old.generation + 1 := by
+  cases h
+  exact ⟨by assumption, by assumption, by assumption⟩
+
+theorem stale_cannot_accept_replacement {old new : Key} {v : Nat}
+    (h : Step .local (.retryReady old) (.reserved new)) :
+    ¬ Step .local (.dispatched new) (.accepted old v) := by
+  intro step
+  have strict := (replacement_fenced h).2.1
+  cases step
+  exact (Nat.lt_irrefl _ strict)
+
+/-- The indexed state, dependency closure and accounting advance together.
+Each premise is a tagged transition on the corresponding part of the state. -/
+structure Wave where
+  commandRow : Row
+  external : Row
+  dependencies : DependencyWave.Rows
+  counts : DependencyWave.Counts
+
+inductive WaveStep (parents : DependencyWave.Parents) : Wave → Wave → Prop
+  | commandStep {a b} : Step .local a.commandRow b.commandRow → a.external = b.external →
+      DependencyWave.Change parents a.dependencies b.dependencies →
+      DependencyWave.Charge a.counts b.counts → WaveStep parents a b
+  | external {a b} : Step .external a.external b.external → a.commandRow = b.commandRow →
+      DependencyWave.Change parents a.dependencies b.dependencies →
+      DependencyWave.Charge a.counts b.counts → WaveStep parents a b
+  | observe (a : Wave) : WaveStep parents a a
+
+inductive WaveReach (parents : DependencyWave.Parents) : Wave → Wave → Prop
+  | refl (a : Wave) : WaveReach parents a a
+  | next {a b c} : WaveReach parents a b → WaveStep parents b c → WaveReach parents a c
+
+theorem wave_projects {parents a b} (h : WaveReach parents a b) :
+    Reach .local a.commandRow b.commandRow ∧ Reach .external a.external b.external := by
+  induction h with
+  | refl => exact ⟨.refl _, .refl _⟩
+  | next _ step ih =>
+    cases step with
+    | commandStep row same _ _ => exact ⟨.next ih.1 row, same ▸ ih.2⟩
+    | external row same _ _ => exact ⟨same ▸ ih.1, .next ih.2 row⟩
+    | observe => exact ih
+
+theorem wave_guards_preserved {parents a b} (h : WaveReach parents a b)
+    (closed : DependencyWave.Closed parents a.dependencies)
+    (charged : DependencyWave.CountsSafe a.counts) :
+    DependencyWave.Closed parents b.dependencies ∧ DependencyWave.CountsSafe b.counts := by
+  induction h with
+  | refl => exact ⟨closed, charged⟩
+  | next _ step ih =>
+    cases step with
+    | commandStep _ _ dep budget | external _ _ dep budget =>
+      exact ⟨DependencyWave.closed_kept ih.1 dep, DependencyWave.charges_safe ih.2 budget⟩
+    | observe => exact ih
+
+theorem accepted_sibling_survives {parents a b key value} (h : WaveReach parents a b)
+    (accepted : a.external = .accepted key value) : b.external = .accepted key value :=
+  accepted_immutable (wave_projects h).2 accepted
+
+
+def join : Row × Row → Option (List Nat)
+  | (.accepted _ a, .accepted _ b) => some [a, b]
+  | _ => none
+
+theorem join_requires_both {rows : Row × Row} {values : List Nat} (h : join rows = some values) :
+    ∃ k l a b, rows = (.accepted k a, .accepted l b) ∧ values = [a,b] := by
+  obtain ⟨left,right⟩ := rows
+  cases left <;> cases right <;> simp_all [join]
+  case accepted.accepted k a l b => exact ⟨k,l,a,b,by simp [h]⟩
+
+theorem mixed_join_order (k l : Key) (a b : Nat) :
+    join ({ (Row.dispatched k, Row.dispatched l) with fst := .accepted k a, snd := .accepted l b }) =
+    join ({ (Row.dispatched k, Row.dispatched l) with snd := .accepted l b, fst := .accepted k a }) := by
+  rfl
+
+end MixedWave

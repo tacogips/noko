@@ -14,6 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("command_controls", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cm)
+_restore_spec = importlib.util.spec_from_file_location("mixed_controls", ROOT / "tests/dynamic_fanout/mutations.py")
+_mixed_controls = importlib.util.module_from_spec(_restore_spec)
+_restore_spec.loader.exec_module(_mixed_controls)
+
 
 
 def stage(work, name):
@@ -115,6 +119,12 @@ CONTROLS = [
     ("U14 the root resolves no engine for a callee", AUTHORITY,
      "root_needs := s.calls.frame == nil && .Container in tree_need(s)", "root_needs := false",
      case("deep"), "deep: each step once"),
+    ("U15 mixed tree silently acquires a plugin grant", ADMIT,
+     "if given == need {return .Granted}",
+     "if given == need || need == (Needs{.Command,.Plugin}) && given == (Needs{.Command}) {return .Granted}",
+     _mixed_controls.restored_control(cm, cm.unit("stepgrant", "mixed_exact_grants"), ADMIT),
+     "mixed admission needs both and only those grants"),
+
 ]
 
 

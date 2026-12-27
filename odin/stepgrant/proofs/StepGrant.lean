@@ -264,4 +264,31 @@ theorem narrow_trans {root leaf : Nat → Prop} (c : Chain root leaf) : ∀ k, l
   | here a => intro k h; exact h
   | step sub _ ih => intro k h; exact sub k (ih k h)
 
+/-- The mixed tree consists of a command and a plugin leaf. -/
+def mixedNeed : List Nat := [4, 8]
+def mixedLeaf : List Nat := [8]
+
+def mixedRun (supplied : List Nat) : Bool := supplied == mixedNeed
+
+def mixedLive (supplied : List Nat) (sameSeal safety : Bool) : List Nat :=
+  if mixedRun supplied && sameSeal && !safety then mixedNeed else []
+
+theorem mixed_run_exact (supplied : List Nat) : mixedRun supplied = true ↔ supplied = mixedNeed := by
+  simp [mixedRun]
+
+theorem mixed_run_refuses_mismatch (supplied : List Nat) (different : supplied ≠ mixedNeed) :
+    mixedRun supplied = false := by simp [mixedRun, different]
+
+theorem mixed_resume_exact (supplied : List Nat) (sameSeal safety : Bool) :
+    mixedLive supplied sameSeal safety = mixedNeed ↔
+      supplied = mixedNeed ∧ sameSeal = true ∧ safety = false := by
+  cases sameSeal <;> cases safety <;> simp [mixedLive, mixedRun, mixedNeed]
+
+theorem mixed_safety_no_authority (supplied : List Nat) (sameSeal : Bool) :
+    mixedLive supplied sameSeal true = [] := by simp [mixedLive]
+
+theorem mixed_leaf_confined (k : Nat) (h : k ∈ mixedLeaf) : k ∈ mixedNeed ∧ k = 8 := by
+  simp [mixedLeaf] at h
+  simp [mixedNeed, h]
+
 end StepGrant

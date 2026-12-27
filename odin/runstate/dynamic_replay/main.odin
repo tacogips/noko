@@ -35,6 +35,7 @@ State_View :: struct {
 	retry: bool,
 	retried, failed, skipped, cancelled: [4]bool,
 	failure_tickets, uncertain: [MAX_ISSUED]bool,
+	launches, deliveries: Mixed_Trace_Rows,
 }
 
 Action :: struct {op: string, item, items: i64, cancel, retry: bool, conc, limit, dep, graph: u64}
@@ -100,9 +101,19 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
 	r := q.expect_record(q.field_value(row, "cur")) or_return
-	q.require_exact_fields(r, {"items", "conc", "limit", "n", "used", "next", "done", "live", "high", "rev", "cause",
-	                           "joinReady", "joins", "first", "owner", "stopped", "dep", "retry", "retried", "failed", "skipped",
-	                           "cancelled", "failureTickets", "uncertain", "graph"}) or_return
+	fields := [?]string{"items", "conc", "limit", "n", "used", "next", "done", "live", "high", "rev", "cause",
+	                   "joinReady", "joins", "first", "owner", "stopped", "dep", "retry", "retried", "failed", "skipped",
+	                   "cancelled", "failureTickets", "uncertain", "graph", "launches", "deliveries"}
+	mode := number(r,"dep") or_return
+	// The earlier readiness regression predates mixed mode and keeps its
+	// original schema. Every mixed trace must model its launches and deliveries.
+	if len(r) == len(fields)-2 && mode != 4 {
+		q.require_exact_fields(r,fields[:len(fields)-2]) or_return
+	} else {
+		q.require_exact_fields(r,fields[:]) or_return
+		e.cur.launches = decode_mixed_rows(r,"launches") or_return
+		e.cur.deliveries = decode_mixed_rows(r,"deliveries") or_return
+	}
 	c := &e.cur
 	c.items = signed(r, "items") or_return
 	c.n = signed(r, "n") or_return
@@ -227,14 +238,14 @@ propose :: proc(s: ^State, command: rs.Command, at: rs.Sample) {
 }
 
 // The model's name of a ticket. The plan's steps are source, worker, join.
-item_of :: proc(t: fc.Ticket) -> int {
+item_of :: proc(t: fc.Ticket, mixed: bool) -> int {
 	if t.wave != 0 {return int(t.item)}
-	return SOURCE if t.step == 0 else JOIN
+	return SOURCE if t.step == (1 if mixed else 0) else JOIN
 }
 
 entry_of :: proc(s: ^State, item: i64) -> (rs.Active, bool) {
 	for e in rs.active_view(s.current) {
-		if i64(item_of(e.key.ticket)) == item {return e, true}
+		if i64(item_of(e.key.ticket, s.cur.dep == 4)) == item {return e, true}
 	}
 	return {}, false
 }
@@ -243,8 +254,9 @@ entry_of :: proc(s: ^State, item: i64) -> (rs.Active, bool) {
 observe :: proc(s: ^State) {
 	w := s.current
 	o := &s.cur
-	o.dep = u64(s.plan.steps[0].failure_policy) + 1 if s.plan.steps[0].dependencies else 0
-	o.retry = s.plan.steps[0].retry_failed
+	mixed := s.plan.n_steps == 5 && s.plan.steps[1].mixed.present
+	o.dep = 4 if mixed else u64(s.plan.steps[0].failure_policy) + 1 if s.plan.steps[0].dependencies else 0
+	o.retry = mixed || s.plan.steps[0].retry_failed
 	o.rev = w.revision
 	o.high = w.highest_attempt
 	term, _ := rs.terminal_view(w)
@@ -252,24 +264,24 @@ observe :: proc(s: ^State) {
 	o.used = u64(w.scheduler.used)
 	o.next = u64(w.scheduler.wave.next)
 	o.joins = u64(w.scheduler.joins)
-	o.joinReady = w.scheduler.has_ready && w.scheduler.ready == 2
-	o.n = i64(w.scheduler.wave.n) if w.receipts[0].disposition == .Success else -1
+	o.joinReady = w.scheduler.has_ready && w.scheduler.ready == (4 if mixed else 2)
+	source := w.receipts[1 if mixed else 0]
+	o.n = i64(w.scheduler.wave.n) if source.disposition == .Success else -1
 	if o.dep > 0 {
-		source := w.receipts[0].ticket
 		o.failed, o.skipped, o.cancelled, o.retried, o.failure_tickets, o.uncertain = {}, {}, {}, {}, {}, {}
 		for i in 0 ..< 4 {
-			if branch, found := rs.branch_outcome(w, source, u32(i)); found {
+			if branch, found := rs.branch_outcome(w, source.ticket, u32(i)); found {
 				o.failed[i] = branch.status == .Failed
 				o.skipped[i] = branch.status == .Skipped
 				o.cancelled[i] = branch.status == .Cancelled
-				o.retried[i] = fc.dependency_rows(&w.scheduler, source.serial)[i].retried
+				o.retried[i] = fc.dependency_rows(&w.scheduler, source.ticket.serial)[i].retried
 			}
 		}
 		for key in term.uncertain[:term.uncertain_count] {o.uncertain[key.ticket.serial-1] = true}
 	}
 	o.live, o.done, o.first, o.first_n = {}, {}, {}, 0
 	for e in rs.active_view(w) {
-		slot := item_of(e.key.ticket) - JOIN
+		slot := item_of(e.key.ticket, s.cur.dep == 4) - JOIN
 		if slot < 0 || slot >= SLOTS {continue}
 		o.live[slot] = {present = true, phase = 1 if e.phase == .Reserved else 2, attempt = e.key.attempt,
 			serial = u64(e.key.ticket.serial)}
@@ -308,16 +320,16 @@ apply_init :: proc(s: ^State, a: Action) -> bool {
 	reset(s)
 	count += 1
 	steps = 0
-	if a.dep > 3 || a.graph > 1 {return false}
+	if a.dep > 4 || a.graph > 1 {return false}
 	s.cur = {items = a.items, conc = a.conc, limit = a.limit, owner = 1, dep = a.dep, retry = a.retry, graph = a.graph}
-	text := dependency_source(a) if a.dep > 0 else source_plan(a.items, a.conc)
+	text := mixed_source() if a.dep == 4 else dependency_source(a) if a.dep > 0 else source_plan(a.items, a.conc)
 	handle, d := fpl.compile(transmute([]u8)text, nil, context.allocator)
 	if d.code != .None {
 		fmt.eprintf("replay plan compilation failed: %v at byte %d\n", d.code, d.at.offset)
 		return false
 	}
 	s.handle = handle
-	owner_view, code := local.open_owner(&s.handle, {roles = {.Compute}, kinds = {.Data}, dynamic_items = true, command = a.dep > 0}, context.allocator)
+	owner_view, code := local.open_owner(&s.handle, {roles = {.Compute}, kinds = {.Data, .Workflow} if a.dep == 4 else {.Data}, dynamic_items = true, command = a.dep > 0}, context.allocator)
 	if code != .None {
 		fmt.eprintf("replay plan admission failed: %v\n", code)
 		return false
@@ -334,6 +346,14 @@ apply_init :: proc(s: ^State, a: Action) -> bool {
 	propose(s, {event = {op = .Reserve}}, sample(10))
 	if s.current.active_n != 1 {return false}
 	propose(s, {event = {op = .Dispatch, key = s.current.active[0].key}}, sample(10))
+	if a.dep == 4 {
+		if !mixed_admission() {return false}
+		key := s.current.active[0].key
+		propose(s, {event = {op = .Complete, key = key, outcome = .Success}}, sample(10))
+		propose(s, {event = {op = .Reserve}}, sample(10))
+		if s.current.active_n != 1 {return false}
+		propose(s, {event = {op = .Dispatch, key = s.current.active[0].key}}, sample(10))
+	}
 	s.status = "Created"
 	observe(s)
 	return true
@@ -360,13 +380,43 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 			command.payload = transmute([]u8)string("{}")
 			if a.op == "fail" {command.payload = transmute([]u8)string(`{"status":"failed","op":"noko/json-compose","reason":"input"}`)}
 		}
-		if o.dep > 0 && a.item >= 0 {
+		if o.dep > 0 && o.dep != 4 && a.item >= 0 {
 			ids := [4]string{"d", "b", "c", "a"}
 			if a.item >= len(ids) {return false}
 			command.payload = transmute([]u8)ids[a.item]
 			if a.op == "fail" {command.payload = transmute([]u8)string(`{"status":"exited","code":7,"stdoutBytes":0,"stdoutTruncated":false,"stdoutReplaced":false,"stdout":""}`)}
 		}
+		if o.dep == 4 {
+			if a.op == "source" {command.payload = transmute([]u8)string(MIXED_BATCH)}
+			if a.op == "finish" {command.payload = transmute([]u8)string(MIXED_GATHER)}
+			if a.item >= 0 {
+				command.payload = transmute([]u8)mixed_output(a.item)
+				if a.op == "fail" {command.payload = transmute([]u8)string(MIXED_FAIL)}
+			}
+		}
 		propose(s, command, sample(10))
+	case "grant":
+		if o.dep != 4 || a.item < 0 || a.item > 4 {return false}
+		s.status = mixed_grant_status(a.item)
+	case "foreign", "lost":
+		if o.dep != 4 || a.item < 0 || a.item >= 2 {return false}
+		active, found := entry_of(s,a.item)
+		if !found {return false}
+		outcome := rs.Outcome.Lost if a.op == "lost" else .Success
+		payload := transmute([]u8)mixed_output(1-a.item) if a.op == "foreign" else nil
+		propose(s,{event = {op = .Complete,key = active.key,outcome = outcome},payload = payload},sample(10))
+	case "duplicate", "swapped":
+		if o.dep != 4 || a.item < 0 || a.item >= 2 {return false}
+		key: rs.Key
+		if a.op == "duplicate" {key = s.current.mixed.accepted[a.item].key}
+		else {
+			active, found := entry_of(s,a.item)
+			if !found {return false}
+			key = active.key
+			key.ticket.step = 3 if a.item == 0 else 2
+		}
+		propose(s,{event = {op = .Complete,key = key,outcome = .Success},
+			payload = transmute([]u8)mixed_output(a.item)},sample(10))
 	case "stale", "orphan":
 		key := rs.Key{s.identity, fc.Ticket{run_id = RUN_ID, serial = s.current.scheduler.used+1, step = 1, wave = 1}, s.current.highest_attempt+1}
 		if a.op == "stale" {
@@ -506,7 +556,9 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "cancelled", w.cancelled, g.cancelled) && ok
 	ok = q.check_field(diffs, "failureTickets", w.failure_tickets, g.failure_tickets) && ok
 	ok = q.check_field(diffs, "uncertain", w.uncertain, g.uncertain) && ok
-	if w.dep > 0 && w.joins == 1 && w.cause <= 1 {
+	if w.dep == 4 {
+		ok = compare_mixed(s,w,diffs) && ok
+	} else if w.dep > 0 && w.joins == 1 && w.cause <= 1 {
 		ok = q.check_field(diffs, "orderedJoin", expected_join(w), string(rs.input_view(s.current))) && ok
 	}
 	return ok
@@ -516,18 +568,16 @@ action_name :: proc(a: Action) -> string {return a.op}
 
 cleanup :: proc(s: ^State) {reset(s)}
 
-replay_readiness_regression :: proc(driver: q.Driver(State, Expected, Action)) -> bool {
-	NAME :: "tests/dynamic_fanout/dependency-ready.itf.json"
-	SOURCE :: #load("../../../tests/dynamic_fanout/dependency-ready.itf.json", string)
+replay_regression :: proc(driver: q.Driver(State, Expected, Action), name, source: string) -> bool {
 	trace: q.Trace
-	if error := q.parse_trace(&trace, transmute([]u8)string(SOURCE), context.allocator); error != nil {
+	if error := q.parse_trace(&trace, transmute([]u8)source, context.allocator); error != nil {
 		fmt.eprintln(q.error_string(error))
 		return false
 	}
 	defer q.destroy_trace(&trace)
 	failure: q.Failure
 	defer q.destroy_failure(&failure)
-	if !q.replay_trace(driver, &trace, NAME, &failure) {
+	if !q.replay_trace(driver, &trace, name, &failure) {
 		q.print_failure(failure, os.args[0])
 		return false
 	}
@@ -545,5 +595,8 @@ main :: proc() {
 		fmt.eprintln("no trace was replayed")
 		os.exit(1)
 	}
-	if !replay_readiness_regression(driver) {os.exit(1)}
+	if !replay_regression(driver,"tests/dynamic_fanout/dependency-ready.itf.json",
+		#load("../../../tests/dynamic_fanout/dependency-ready.itf.json",string)) {os.exit(1)}
+	if !replay_regression(driver,"tests/dynamic_fanout/mixed-route.itf.json",
+		#load("../../../tests/dynamic_fanout/mixed-route.itf.json",string)) {os.exit(1)}
 }

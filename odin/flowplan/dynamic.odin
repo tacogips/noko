@@ -21,6 +21,9 @@ Items_Source :: struct {
 	branch_id_from, depends_on_from: string,
 	failure_policy: Failure_Policy,
 	retry_failed: bool,
+	mixed: bool,
+	mixed_worker: Step_Index,
+	callee_digest: [32]u8,
 }
 
 items_source :: proc(p: ^Plan, i: Edge_Index) -> (Items_Source, bool) {
@@ -28,7 +31,17 @@ items_source :: proc(p: ^Plan, i: Edge_Index) -> (Items_Source, bool) {
 	if b == nil || u32(i) >= b.graph.n_edges {return {}, false}
 	e := &b.graph.edges[i]
 	if !e.dynamic_items {return {}, true}
+	mixed := b.graph.mixed
+	is_mixed := mixed.present && mixed.edge == i
+	digest: [32]u8
+	if is_mixed {
+		valid: bool
+		digest, valid = mixed_digest(material(b.pool,mixed.pin))
+		if !valid {return {}, false}
+	}
 	return {
+		mixed = is_mixed, mixed_worker = mixed.worker if is_mixed else 0,
+		callee_digest = digest,
 		dynamic_items = true, pointer = material(b.pool, e.pointer),
 		dependencies = e.dependencies,
 		branch_id_from = material(b.pool, e.branch_id_from),

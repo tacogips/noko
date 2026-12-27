@@ -697,15 +697,33 @@ CUTS = (("RH_CRASH_POINT", "after_dispatch:2", 1, 0), ("RH_CUT_EXIT", "call_reco
         ("RH_CUT_EXIT", "call_child_done", 1, 1))
 
 
+def case_mixed_pin(binary, scratch):
+    try:
+        df.mixed_fixture().admission(df, binary, scratch)
+    except AssertionError as error:
+        expect(False, "mixed pinned callee refuses before source: " + str(error))
+    else:
+        expect(True, "mixed pinned callee refuses before source")
+
+
+def case_mixed_transplant(binary, scratch):
+    try:
+        df.mixed_fixture().transplant(df, binary, scratch)
+    except AssertionError as error:
+        expect(False, "mixed live resume refuses the other parent's acknowledged child: " + str(error))
+    else:
+        expect(True, "mixed live resume refuses the other parent's acknowledged child")
+
+
 def process(binary, scratch):
     driver = Path(binary).name != "noko"
     cases = [(case_values,), (case_object,), (case_wave,), (case_join,), (case_nested,), (case_failure,),
              (case_size,), (case_inputs,), (case_cancel,), (case_timeout,), (case_limit,), (case_refusals,),
-             (case_canary,)]
+             (case_canary,), (case_mixed_pin,)]
     if driver:
         cases += [(case_crash, *cut) for cut in CUTS]
         cases += [(case_running, False), (case_running, True), (case_two_workers,), (case_tampered,),
-                  (case_damaged,), (case_gap,), (case_unacknowledged,)]
+                  (case_damaged,), (case_gap,), (case_unacknowledged,), (case_mixed_transplant,)]
 
     def one(case):
         try:
@@ -821,7 +839,7 @@ def noko_cases(noko, scratch):
 
 CASES = {"refusals": case_refusals, "cancel": case_cancel, "traced-cancel": case_traced_cancel, "tampered": case_tampered, "running": case_running,
          "values": case_values, "damaged": case_damaged, "gap": case_gap,
-         "unacknowledged": case_unacknowledged}
+         "unacknowledged": case_unacknowledged, "mixed_pin": case_mixed_pin, "mixed_transplant": case_mixed_transplant}
 
 
 def main():

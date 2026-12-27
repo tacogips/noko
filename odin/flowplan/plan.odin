@@ -139,6 +139,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 	}
 	if d := check_data(p,b); d.code != .None {return d}
 	if d := check_git(p,b); d.code != .None {return d}
+	if d := check_mixed(p,b); d.code != .None {return d}
 	return check_dynamic(b)
 }
 

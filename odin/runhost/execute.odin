@@ -826,6 +826,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
 	definition := sha256(s.source)
 	fp := sealed
+	if frame := s.calls.frame; frame != nil && frame.mixed.generation != 0 {
+		fp = mixed_claim_hash(frame.mixed,frame.mixed_source,frame.tree.digest,frame.name,sealed)
+	}
 	if manifest_n > 0 {
 		// The binding's fingerprint field commits the whole sealed manifest.
 		fp = manifest_commitment(manifest_bytes[:manifest_n])
@@ -1492,6 +1495,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	s.head = head
 	s.stamp = stamp
 	s.scratch = s.ws_b if head == s.ws_a else s.ws_a
+	if !mixed_history(s,out,false) {return}
 	// A historical run ends here, before receipt repair, recovery and grants.
 	if s.historical {
 		history_view(s, out, &history, summary)
@@ -1608,6 +1612,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		verdict, live := sg.admit_resume(need, given, same_seal, safety)
 		launches := need != {} || plan.calls > 0
 		pending := rs.wait_is_pending(s.head)
+		if verdict == .Granted && !safety && !mixed_history(s,out,true) {return}
 		switch resume_gate(req.op, given, verdict, launches, pending, safety) {
 		case .Refuse:
 			report_error(out, verdict_code(verdict))

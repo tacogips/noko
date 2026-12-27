@@ -19,7 +19,7 @@ module dynamic_wave {
     items:int, conc:int, limit:int, n:int, used:int, next:int, done:Set[int], live:int -> Ticket,
     high:int, rev:int, cause:int, joinReady:bool, joins:int, first:List[int], owner:int, stopped:int,
     dep:int, retry:bool, graph:int, retried:Set[int], failed:Set[int], skipped:Set[int], cancelled:Set[int],
-    failureTickets:Set[int], uncertain:Set[int]
+    failureTickets:Set[int], uncertain:Set[int], launches:List[int], deliveries:List[int]
   }
   type Input = { op:str, item:int, cancel:bool, items:int, conc:int, limit:int, dep:int, retry:bool, graph:int }
   pure val SRC = -1
@@ -28,10 +28,12 @@ module dynamic_wave {
   pure val nodes = Set(0, 1, 2, 3)
   // Input order is d,b,c,a. Edges are a→b→d, with c independent.
   pure def parents(s:State, i:int): Set[int] =
-    if (s.graph == 1) Map(0 -> Set(1,2), 1 -> Set(3), 2 -> Set(3), 3 -> Set()).get(i)
+    if (s.dep == 4) Set()
+    else if (s.graph == 1) Map(0 -> Set(1,2), 1 -> Set(3), 2 -> Set(3), 3 -> Set()).get(i)
     else Map(0 -> Set(1), 1 -> Set(3), 2 -> Set(), 3 -> Set()).get(i)
   pure def losses(s:State): Set[int] = s.failed.union(s.skipped)
-  pure def pending(s:State): Set[int] = nodes.exclude(s.done).exclude(losses(s))
+  pure def branches(s:State): Set[int] = if (s.dep == 4) Set(0,1) else nodes
+  pure def pending(s:State): Set[int] = branches(s).exclude(s.done).exclude(losses(s))
     .exclude(s.cancelled).exclude(s.live.keys())
   pure def reachesLoss(s:State, k:int, lost:Set[int]): bool =
     parents(s, k).exists(p => lost.contains(p) or parents(s, p).exists(g => lost.contains(g)))
@@ -49,7 +51,7 @@ module dynamic_wave {
   // A terminal record closes every ticket.
   pure def stop(s:State, cause:int): State =
     commit({ ...s, cause:cause, live:Map(), joinReady:false, stopped:s.high,
-      cancelled:if (s.dep > 0 and s.n == 4) s.cancelled.union(pending(s)).union(s.live.keys().intersect(nodes)) else s.cancelled,
+      cancelled:if (s.dep > 0 and s.n > 0) s.cancelled.union(pending(s)).union(s.live.keys().intersect(nodes)) else s.cancelled,
       uncertain:if (s.dep > 0) s.live.keys().filter(k => s.live.get(k).phase == 2).map(k => s.live.get(k).serial) else Set()
     })
   pure def without(m:int -> Ticket, k:int): int -> Ticket = m.keys().exclude(Set(k)).mapBy(i => m.get(i))
@@ -61,12 +63,22 @@ module dynamic_wave {
     cur' = { items:items, conc:conc, limit:limit, n:-1, used:1, next:0, done:Set(),
       live:Map(-1 -> {phase:2, attempt:1, serial:1}), high:1, rev:3, cause:0, joinReady:false, joins:0,
       first:List(), owner:1, stopped:0, dep:dep, retry:retry, graph:graph, retried:Set(),
-      failed:Set(), skipped:Set(), cancelled:Set(), failureTickets:Set(), uncertain:Set() },
+      failed:Set(), skipped:Set(), cancelled:Set(), failureTickets:Set(), uncertain:Set(), launches:List(), deliveries:List() },
     status' = "Created",
     inp' = {op:"init", item:0, cancel:false, items:items, conc:conc, limit:limit, dep:dep, retry:retry, graph:graph}
   }
   action init_with(items:int, conc:int, limit:int): bool = init_mode(items, conc, limit, 0, false, 0)
+  // In mixed mode the seed has closed and the real Batch is dispatched.
+  action mixed_init(limit:int): bool = all {
+    cur' = { items:2, conc:2, limit:limit, n:-1, used:2, next:0, done:Set(),
+      live:Map(-1 -> {phase:2, attempt:2, serial:2}), high:2, rev:6, cause:0,
+      joinReady:false, joins:0, first:List(), owner:1, stopped:0, dep:4, retry:true, graph:0,
+      retried:Set(), failed:Set(), skipped:Set(), cancelled:Set(), failureTickets:Set(), uncertain:Set(), launches:List(), deliveries:List() },
+    status' = "Created",
+    inp' = {op:"init", item:0, cancel:false, items:2, conc:2, limit:limit, dep:4, retry:true, graph:0}
+  }
   action init = any {
+    { nondet limit = oneOf(5.to(6)) mixed_init(limit) },
     {
       nondet conc = oneOf(1.to(2))
       nondet limit = oneOf(5.to(8))
@@ -85,12 +97,14 @@ module dynamic_wave {
 
   action dispatch(k:int): bool = all {
     cur.owner == 1, cur.cause == 0, cur.live.keys().contains(k), cur.live.get(k).phase == 1,
-    emit(commit({ ...cur, live:cur.live.set(k, {...cur.live.get(k), phase:2}) }), "Prepared", input("dispatch", k))
+    emit(commit({ ...cur, live:cur.live.set(k, {...cur.live.get(k), phase:2}),
+      launches:if (cur.dep == 4 and k >= 0) cur.launches.append(k) else cur.launches }),
+      "Prepared", input("dispatch", k))
   }
   action source = all {
     cur.owner == 1, cur.cause == 0, cur.live.keys().contains(SRC), cur.live.get(SRC).phase == 2,
     emit(if (cur.items < 0) stop(cur, 2)
-      else if (cur.dep > 0 and cur.limit < 6) stop({...cur, n:0, live:Map()}, 3)
+      else if (cur.dep > 0 and cur.limit < cur.used + cur.items + 1) stop({...cur, n:0, live:Map()}, 3)
       else commit({ ...cur, n:cur.items, live:without(cur.live, SRC),
         joinReady:cur.items == 0, joins:if (cur.items == 0) 1 else 0 }), "Prepared", input("source", SRC))
   }
@@ -106,7 +120,7 @@ module dynamic_wave {
   }
   action reserve = all {
     cur.owner == 1, cur.cause == 0,
-    if (cur.dep > 0 and cur.n == 4 and not(cur.joinReady) and cur.joins == 0) reserve_dependency
+    if (cur.dep > 0 and cur.n > 0 and not(cur.joinReady) and cur.joins == 0) reserve_dependency
     else if (cur.dep == 0 and cur.n > 0 and cur.done.size() < cur.n) {
       // The wave: a free slot takes the next item.
       if (cur.next >= cur.n or cur.live.keys().size() >= cur.conc) note("Idle", "reserve")
@@ -121,20 +135,21 @@ module dynamic_wave {
   }
   pure def close_dependency(s:State): State =
     if (pending(s).size() > 0 or s.live.keys().size() > 0) commit(s)
-    else if (s.dep == 2 and losses(s).size() > 0) stop(s, 2)
+    else if ((s.dep == 2 or s.dep == 4) and losses(s).size() > 0) stop(s, 2)
     else commit({...s, joinReady:true, joins:1})
   action complete(k:int): bool = all {
     k >= 0, cur.owner == 1, cur.cause == 0, cur.live.keys().contains(k), cur.live.get(k).phase == 2,
     val closed = cur.done.union(Set(k))
     val last = closed.size() == cur.n
-    emit(if (cur.dep > 0) close_dependency({...cur, done:closed, live:without(cur.live, k)})
+    emit(if (cur.dep > 0) close_dependency({...cur, done:closed, live:without(cur.live, k),
+      deliveries:if (cur.dep == 4) cur.deliveries.append(k) else cur.deliveries})
       else commit({ ...cur, done:closed, live:without(cur.live, k), joinReady:last,
       joins:cur.joins + (if (last) 1 else 0) }), "Prepared", input("complete", k))
   }
   action broken(k:int): bool = all {
     k != SRC, cur.owner == 1, cur.cause == 0, cur.live.keys().contains(k), cur.live.get(k).phase == 2,
     val definite = {...cur, live:without(cur.live, k), failureTickets:cur.failureTickets.union(Set(cur.live.get(k).serial))}
-    val retry = cur.retry and not(cur.retried.contains(k)) and cur.used + pending(cur).size() + 2 <= cur.limit
+    val retry = cur.retry and (cur.dep != 4 or k == 0) and not(cur.retried.contains(k)) and cur.used + pending(cur).size() + 2 <= cur.limit
     val finalFailure = {...definite, failed:cur.failed.union(Set(k)),
       skipped:cur.skipped.union(pending(cur).filter(i => reachesLoss(cur, i, Set(k))))}
     if (cur.dep == 0 or k == JOIN) emit(stop({...cur, live:without(cur.live, k)}, 2), "Prepared", input("fail", k))
@@ -187,6 +202,30 @@ module dynamic_wave {
   action orphan = all {
     cur.dep > 0, cur.owner == 1, cur.cause == 0, note("Stale", "orphan")
   }
+  action swapped = all {
+    cur.dep == 4, cur.owner == 1, cur.cause == 0,
+    nondet i = oneOf(cur.live.keys().intersect(Set(0,1)))
+    emit(cur, "Stale", input("swapped", i))
+  }
+  action duplicate(i:int): bool = all {
+    cur.dep == 4, cur.owner == 1, cur.cause == 0, cur.done.contains(i),
+    emit(cur, "Stale", input("duplicate", i))
+  }
+  action mixed_grant = all {
+    cur.dep == 4,
+    nondet supplied = oneOf(0.to(4))
+    emit(cur, if (supplied == 3) "Granted" else "Refused", input("grant", supplied))
+  }
+  action mixed_foreign = all {
+    cur.dep == 4, cur.owner == 1, cur.cause == 0,
+    nondet i = oneOf(cur.live.keys().filter(k => k >= 0 and cur.live.get(k).phase == 2))
+    emit(cur, "Invalid", input("foreign", i))
+  }
+  action mixed_lost = all {
+    cur.dep == 4, cur.owner == 1, cur.cause == 0,
+    nondet i = oneOf(cur.live.keys().filter(k => k >= 0 and cur.live.get(k).phase == 2))
+    emit(stop(cur, 7), "Prepared", input("lost", i))
+  }
   val dispatchedWorkers = cur.live.keys().filter(k => k >= 0 and cur.live.get(k).phase == 2)
   val unlaunched = cur.live.keys().filter(k => cur.live.get(k).phase == 1)
 
@@ -209,7 +248,8 @@ module dynamic_wave {
       all { cur.next >= 2, crash },
       all { cur.next >= 2, cancel },
       all { cur.next >= 2, deadline },
-      stale,
+      stale, swapped, mixed_grant, mixed_foreign, mixed_lost,
+      { nondet i = oneOf(cur.done) duplicate(i) },
       all { cur.failureTickets.size() > 0, orphan }
     }
 
@@ -234,11 +274,31 @@ module dynamic_wave {
   val joinOnce = cur.joins <= 1
   val noWorkerOnBadItems = cur.items < 0 implies (cur.next == 0 and cur.used == 1)
   val stopsAreFinal = cur.cause != 0 implies (cur.live.keys().size() == 0 and cur.high == cur.stopped)
-  val safe = issuedOnce and slots and budget and joinAfterAll and joinOnce and noWorkerOnBadItems and stopsAreFinal and dependencySafe
+  val mixedSafe = cur.dep == 4 implies (
+    cur.first.indices().filter(i => cur.first[i] == 0).size() <= 2
+    and cur.first.indices().filter(i => cur.first[i] == 1).size() <= 1
+    and cur.retried.subseteq(Set(0)) and cur.done.subseteq(Set(0,1))
+    and cur.deliveries.length() == cur.done.size()
+    and ((cur.n > 0 and cur.cause == 0 and cur.joins == 0) implies
+      (cur.used + pending(cur).size() + 1 <= cur.limit))
+    and (cur.joins == 1 implies (cur.done == Set(0,1) and losses(cur).size() == 0))
+  )
+  val safe = mixedSafe and issuedOnce and slots and budget and joinAfterAll and joinOnce and noWorkerOnBadItems and stopsAreFinal and dependencySafe
 
   action done = all { cur' = cur, status' = status, inp' = inp }
   action work = reserve.then(dispatch(cur.next - 1))
   action joining = reserve.then(dispatch(JOIN)).then(finish)
+
+  run mixed_restart_run = mixed_init(6).then(source).then(work).then(work)
+    .then(complete(1)).then(duplicate(1)).then(broken(0)).then(crash).then(recover_with(false))
+    .then(reserve).then(dispatch(0)).then(stale).then(complete(0)).then(joining)
+    .expect(cur.cause == 1 and cur.used == 6 and cur.done == Set(0,1) and cur.retried == Set(0))
+  run mixed_unresolved_run = mixed_init(6).then(source).then(work).then(work)
+    .then(swapped).then(crash).then(recover_with(false))
+    .expect(cur.cause == 7 and cur.used == 4 and cur.uncertain == Set(3,4))
+  run mixed_budget_run = mixed_init(5).then(source).then(work).then(work)
+    .then(complete(1)).then(broken(0))
+    .expect(cur.cause == 2 and cur.used == 4 and cur.retried == Set())
 
   run dependency_first_ready_run = init_mode(4, 2, 6, 2, false, 1).then(source).then(reserve)
     .then(all { assert(cur.first == List(3) and safe), done })
