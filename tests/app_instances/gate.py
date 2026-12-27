@@ -29,7 +29,7 @@ import check  # noqa: E402
 import harness  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from check_modes import tool  # noqa: E402
+import check_modes  # noqa: E402
 from check import Box, equal, number, private, require, run_parts  # noqa: E402
 from held import strict_object, strict_value  # noqa: E402
 
@@ -177,7 +177,7 @@ def create_model(directory):
     source = check.ROOT / check.MODELS["create"][0]
     subprocess.run([raven, "quint", "check", source], check=True, cwd=check.ROOT)
     binary = directory / "create-replay"
-    subprocess.run(["odin", "build", "tests/app_instances/create_replay", "-vet", tool(),
+    subprocess.run(["odin", "build", "tests/app_instances/create_replay", "-vet", check_modes.tool(),
                     f"-out:{binary}"], check=True, cwd=check.ROOT)
     traces = check.traces_of("create", directory / "create")
     replay_home = Box(directory, "create-replay-home")
@@ -652,7 +652,7 @@ def profile_bootstrap_with_faults(directory, driver):
     records, _ = drive(Box(directory, "profile-records"), driver, "profile_records")
     equal(records, [profile_line("created", 1, "default", "work", 9, 1)], "creation record allocation sweep")
     fault_driver = directory / "profile-fault-driver"
-    subprocess.run(["odin", "build", "tests/app_instances/driver", "-vet", tool(),
+    subprocess.run(["odin", "build", "tests/app_instances/driver", "-vet", check_modes.tool(),
                     "-define:LOCALCONFIG_FAULTS=true", f"-out:{fault_driver}"], cwd=check.ROOT, check=True)
     profile_bootstrap_part(directory, driver, fault_driver)
 

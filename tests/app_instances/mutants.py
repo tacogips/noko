@@ -9,8 +9,10 @@ import sys
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests/app_shell"))
 
+import check_modes  # noqa: E402
 import check  # noqa: E402
 import harness  # noqa: E402
 
@@ -56,7 +58,7 @@ def dropped_create(directory, binaries):
     before = check.private(directory / "creation-before")
     gate.profile_bootstrap_part(before, clean)
     mutant = directory / "drop-create-driver"
-    subprocess.run(["odin", "build", "tests/app_instances/driver", "-vet", gate.tool(),
+    subprocess.run(["odin", "build", "tests/app_instances/driver", "-vet", check_modes.tool(),
                     "-define:SETTINGS_SCREEN_MUTANT=drop_create", f"-out:{mutant}"], cwd=ROOT, check=True)
     box = check.Box(directory, "creation-mutant")
     done = box.run(mutant, "profile_bootstrap_reopen", str(box.base), code=1)
