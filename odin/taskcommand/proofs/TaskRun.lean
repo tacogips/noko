@@ -448,3 +448,149 @@ theorem orphan_has_positive_evidence
   ⟨allowed.1, allowed.2.2.2.2.2.2⟩
 
 end WorkCustody
+
+namespace WorkSuccessor
+
+structure Grant where
+  source : Nat
+  destination : Nat
+  nonce : Nat
+  ticket : Nat
+  fence : Nat
+  suffix : List Nat
+deriving DecidableEq
+
+inductive Phase where
+  | idle | approved | queued | delivered | uncertain | settled
+deriving DecidableEq
+
+structure Custody where
+  phase : Phase := .idle
+  grant : Option Grant := none
+  sources : List Nat := []
+  nonces : List Nat := []
+  entries : List Nat := []
+  accepted : Nat := 0
+  receipts : List Nat := []
+  claim : Bool := false
+
+inductive Event where
+  | approve (ownerDecision : Bool) (g : Grant)
+  | spend (g : Grant)
+  | deliver (g : Grant)
+  | enter (g : Grant) (step : Nat) (liveOwner : Bool)
+  | save (g : Grant) (ordinal : Nat) (liveOwner : Bool)
+  | publish (g : Grant) (liveOwner : Bool)
+  | answer | start | observe | refuse | reopen | unknown
+
+-- Assumptions at the boundary are an independently installed issuer, complete
+-- proposal and ownership equality, trustworthy time and OS identity, integrity
+-- of signatures and commitments, and serialized durable transactions on the
+-- same store. In this relation the booleans represent these external facts.
+inductive Step : Custody → Event → Custody → Prop where
+  | approve (phase : h.phase = .idle) (source : g.source ∉ h.sources)
+      (nonce : g.nonce ∉ h.nonces) :
+      Step h (.approve true g) {h with phase := .approved, grant := some g}
+  | spend (phase : h.phase = .approved) (grant : h.grant = some g)
+      (source : g.source ∉ h.sources) (nonce : g.nonce ∉ h.nonces) :
+      Step h (.spend g) {h with phase := .queued, claim := true, sources := g.source :: h.sources, nonces := g.nonce :: h.nonces}
+  | deliver (phase : h.phase = .queued) (grant : h.grant = some g) :
+      Step h (.deliver g) {h with phase := .delivered}
+  | enter (phase : h.phase = .delivered) (grant : h.grant = some g)
+      (next : g.suffix[h.entries.length]? = some step) :
+      Step h (.enter g step true) {h with entries := h.entries ++ [step]}
+  | save (phase : h.phase = .delivered) (grant : h.grant = some g)
+      (next : ordinal = h.accepted) (entered : ordinal < h.entries.length) :
+      Step h (.save g ordinal true) {h with accepted := h.accepted + 1}
+  | publish (phase : h.phase = .delivered) (grant : h.grant = some g)
+      (complete : h.accepted = g.suffix.length) (fresh : g.destination ∉ h.receipts) :
+      Step h (.publish g true) {h with phase := .settled, grant := none, claim := false, receipts := g.destination :: h.receipts}
+  | answer : Step h .answer h
+  | start : Step h .start h
+  | observe : Step h .observe h
+  | refuse : Step h .refuse h
+  | reopenIdle (untransferred : h.claim = false) :
+      Step h .reopen {h with phase := if h.phase = .settled then .settled else .idle, grant := none}
+  | reopenHeld (transferred : h.claim = true) :
+      Step h .reopen {h with phase := .uncertain, grant := none}
+  | unknown (transferred : h.claim = true) :
+      Step h .unknown {h with phase := .uncertain, grant := none}
+
+inductive History : Custody → List Event → Custody → Prop where
+  | nil : History h [] h
+  | cons : Step h e m → History m es n → History h (e :: es) n
+
+def Unique (h : Custody) : Prop :=
+  h.sources.Nodup ∧ h.nonces.Nodup ∧ h.receipts.Nodup
+
+theorem step_unique (transition : Step h e n) (before : Unique h) : Unique n := by
+  cases transition
+  case spend phase grant source nonce =>
+    exact ⟨List.nodup_cons.mpr ⟨source, before.1⟩,
+      List.nodup_cons.mpr ⟨nonce, before.2.1⟩, before.2.2⟩
+  case publish phase grant complete fresh =>
+    exact ⟨before.1, before.2.1, List.nodup_cons.mpr ⟨fresh, before.2.2⟩⟩
+  all_goals exact before
+
+theorem history_unique (history : History h es n) (before : Unique h) : Unique n := by
+  induction history with
+  | nil => exact before
+  | cons transition _ ih => exact ih (step_unique transition before)
+
+theorem empty_history_unique (history : History {} es n) : Unique n :=
+  history_unique history (by simp [Unique])
+
+theorem source_persists (transition : Step h e n) (spent : source ∈ h.sources) : source ∈ n.sources := by
+  cases transition <;> first | exact spent | exact List.mem_cons_of_mem _ spent
+
+theorem history_source_persists (history : History h es n) (spent : source ∈ h.sources) : source ∈ n.sources := by
+  induction history with
+  | nil => exact spent
+  | cons transition _ ih => exact ih (source_persists transition spent)
+
+theorem second_spend_refused (history : History h es n) (spent : g.source ∈ h.sources) :
+    ¬ Step n (.spend g) after := by
+  intro transition
+  cases transition with
+  | spend _ _ fresh _ => exact fresh (history_source_persists history spent)
+
+theorem approval_is_independent (transition : Step h (.approve decision g) n) :
+    decision = true ∧ n.grant = some g := by cases transition; exact ⟨rfl, rfl⟩
+
+theorem delivery_requires_commit (transition : Step h (.deliver g) n) :
+    h.phase = .queued ∧ h.grant = some g ∧ n.phase = .delivered := by
+  cases transition with
+  | deliver queued grant => exact ⟨queued, grant, rfl⟩
+
+theorem answer_and_start_preserve_authority (transition : Step h e n) (op : e = .answer ∨ e = .start) :
+    n.grant = h.grant ∧ n.sources = h.sources ∧ n.claim = h.claim := by
+  rcases op with rfl | rfl <;> cases transition <;> exact ⟨rfl, rfl, rfl⟩
+
+theorem entry_requires_delivery (transition : Step h (.enter g step live) n) :
+    live = true ∧ h.phase = .delivered ∧ h.grant = some g ∧
+    g.suffix[h.entries.length]? = some step ∧ n.entries = h.entries ++ [step] := by
+  cases transition with
+  | enter delivered grant next => exact ⟨rfl, delivered, grant, next, rfl⟩
+
+theorem save_is_fenced (transition : Step h (.save g ordinal live) n) :
+    live = true ∧ h.grant = some g ∧ ordinal = h.accepted ∧ n.accepted = ordinal + 1 := by
+  cases transition with
+  | save _ grant index _ => exact ⟨rfl, grant, index, by rw [index]⟩
+
+theorem publication_is_fenced (transition : Step h (.publish g live) n) :
+    live = true ∧ h.grant = some g ∧ g.destination ∉ h.receipts ∧ n.claim = false := by
+  cases transition with
+  | publish _ grant _ fresh => exact ⟨rfl, grant, fresh, rfl⟩
+
+theorem reopen_preserves_spends (transition : Step h .reopen n) :
+    n.grant = none ∧ n.sources = h.sources ∧ n.nonces = h.nonces ∧
+    n.receipts = h.receipts ∧ n.claim = h.claim := by cases transition <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem unknown_keeps_claim (transition : Step h .unknown n) :
+    n.grant = none ∧ n.phase = .uncertain ∧ n.claim = true ∧ n.sources = h.sources := by
+  cases transition with
+  | unknown held => exact ⟨rfl, rfl, held, rfl⟩
+
+theorem observation_is_inert (transition : Step h .observe n) : n = h := by cases transition; rfl
+
+end WorkSuccessor

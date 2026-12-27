@@ -131,7 +131,7 @@ continuation_sound :: proc(db: ^Db, root: tc.Json, task, session: string) -> boo
 }
 
 // Every question of the packet with this id and the matching schemas.
-@(private = "file")
+@(private)
 questions_named :: proc(root: tc.Json, name: string, allocator := context.allocator) -> (matches: int, schema: tc.Json, listed: bool) {
 	if rows, found := tc.json_get(root, "questions"); found {
 		if rows.kind != .Array {return 0, {}, false}

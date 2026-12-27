@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'odin' / 'catalog'))
@@ -517,9 +517,314 @@ def check_work_host(binary, probe, sanitizers=("", "address", "thread")):
             assert store.sql("SELECT COUNT(*) FROM workflow_runtime_executions") == [(3,)]
             source_id = store.sql("SELECT session_id FROM work_attempts WHERE task_id='task-1'")[0][0]
             work.check_signed_suspension(store, source_id)
+            check_work_successor(home, store, test_binary, evidence, label, source_id, job)
             if not sanitizer:
                 check_work_report_cuts(binary, probe, test_binary, evidence)
+                check_work_successor_cuts(binary, test_binary, evidence, job)
+                check_work_successor_cancellation(binary, test_binary, evidence, job)
                 check_work_orphan_mutants(probe, sandbox, evidence)
+
+
+def check_work_successor(home, store, binary, evidence, label, source, serve_job):
+    import process as work
+
+    handover = store.sql("SELECT id FROM work_handovers WHERE session_id=?", (source,))[0][0]
+    env = dict(home.env, **{key: value for key, value in serve_job.env.items() if key != "PATH"})
+    env.update(NOKO_TEST_WORK_DATABASE=str(store.path), NOKO_TEST_WORK_SOURCE=source,
+               NOKO_TEST_WORK_HANDOVER=handover, ASAN_OPTIONS="detect_stack_use_after_return=1")
+
+    report = subprocess.run([str(binary)], env=dict(env, NOKO_TEST_WORK_EXPECT="observe"),
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    report_log = evidence / f"{label}-successor-report.log"
+    report_log.write_bytes(report.stdout + report.stderr + f"\nexit status: {report.returncode}\n".encode())
+    assert report.returncode == 0 and b"work-report-observed" in report.stdout, report_log
+    work.ok(home, ("answer", "task-1", "--question", "q", "--answer-json", "{}"),
+            '{"state":"scheduled","taskId":"task-1"}\n')
+    assert work.task_row(store) == ("scheduled", 4, 2)
+    work.refused(home, store, ("run", "task-1"), "task reservation is pending")
+    baseline = work.run_rows(store)
+    saved_source = work.session_rows(store, source)
+
+    if label == "checked":
+        check_work_successor_refusals(store, binary, env, serve_job.fds, evidence, source)
+        allocated = subprocess.run([str(binary)], env=dict(env, NOKO_TEST_WORK_SUCCESSOR="allocations"),
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        log = evidence / "successor-allocation-failures.log"
+        log.write_bytes(allocated.stdout + allocated.stderr + f"\nexit status: {allocated.returncode}\n".encode())
+        assert allocated.returncode == 0 and b"work-successor-allocations-checked" in allocated.stdout, log
+        assert work.run_rows(store) == baseline, log
+
+    for mode in ("no-supplier", "deny", "swapped", "accept", "accept"):
+        attempt = 2 if mode == "accept" and work.task_row(store)[0] == "succeeded" else 1
+        if label == "checked" and mode == "accept" and attempt == 1:
+            out = race_work_successors(binary, dict(env, NOKO_TEST_WORK_SUCCESSOR=mode), serve_job.fds,
+                                       evidence, label, store, baseline)
+        else:
+            out = run_work_successor(binary, dict(env, NOKO_TEST_WORK_SUCCESSOR=mode), serve_job.fds,
+                                     evidence / f"{label}-successor-{mode}-{attempt}.log")
+        if mode != "accept" or attempt == 2:
+            assert out.count(b"work-successor-compose") == 0 and out.count(b"work-successor-sent") == 0, out
+            assert out.count(b"work-successor-proposal") == (1 if mode in ("deny", "swapped") else 0), out
+            assert work.run_rows(store) == baseline, mode
+            continue
+        assert out.count(b"work-successor-compose") == 1 and out.count(b"work-successor-sent") == 1, out
+        destination = work.check_work_successor_settlement(store, source)
+        execution, = [line.split() for line in out.decode().splitlines() if line.startswith("work-successor-compose ")]
+        sent, = [line.split() for line in out.decode().splitlines() if line.startswith("work-successor-sent ")]
+        assert execution[1:4] == sent[1:] == ["task-1", sent[2], destination], out
+        assert execution[4:6] == [f"{destination}:next", "next"] and execution[6] == "3", out
+        assert int(execution[7]) > 0 and execution[8] == "0", out
+        assert saved_source == work.session_rows(store, source), "successor modified the source snapshot"
+        baseline = work.run_rows(store)
+    observed = subprocess.run([str(binary)], env=dict(env, NOKO_TEST_WORK_SUCCESSOR="observe"),
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    log = evidence / f"{label}-successor-observe.log"
+    log.write_bytes(observed.stdout + observed.stderr + f"\nexit status: {observed.returncode}\n".encode())
+    assert observed.returncode == 0 and f"work-successor-observed true {destination}".encode() in observed.stdout, log
+    assert b"work-successor-sent" not in observed.stdout and work.run_rows(store) == baseline, log
+
+
+def check_work_successor_refusals(store, binary, env, fds, evidence, source):
+    import process as work
+
+    baseline = work.run_rows(store)
+    accepted = dict(env, NOKO_TEST_WORK_SUCCESSOR="accept")
+    evidence_id, evidence_payload = store.sql("SELECT id,payload_json FROM work_evidence WHERE session_id=? "
+                                             "AND json_extract(payload_json,'$.kind')='handoverAnswer'", (source,))[0]
+    reservation = store.sql("SELECT * FROM work_pending_reservations WHERE task_id='task-1'")[0]
+    attempt = store.sql("SELECT payload_json FROM work_attempts WHERE session_id=?", (source,))[0][0]
+    workflow_id, workflow = store.sql("SELECT id,payload_json FROM work_evidence WHERE session_id=? "
+                                      "AND json_extract(payload_json,'$.kind')='workflow'", (source,))[0]
+    probes = (
+        ("changed-host",
+         [("UPDATE work_attempts SET payload_json=json_set(payload_json,'$.custody.localHost','other') WHERE session_id=?", (source,)),
+          ("UPDATE work_evidence SET payload_json=json_set(payload_json,'$.custody.localHost','other') WHERE id=?", (workflow_id,))],
+         [("UPDATE work_attempts SET payload_json=? WHERE session_id=?", (attempt, source)),
+          ("UPDATE work_evidence SET payload_json=? WHERE id=?", (workflow, workflow_id))]),
+        ("answer-mismatch",
+         [("UPDATE work_evidence SET payload_json=json_set(payload_json,'$.answer',json(?)) WHERE id=?",
+           ('{"different":1}', evidence_id))],
+         [("UPDATE work_evidence SET payload_json=? WHERE id=?", (evidence_payload, evidence_id))]),
+        ("no-reservation",
+         [("DELETE FROM work_pending_reservations WHERE id=?", (reservation[0],))],
+         [("INSERT INTO work_pending_reservations VALUES(?,?,?,?)", reservation)]),
+        ("revision-drift",
+         [("UPDATE workflows SET revision=revision+1 WHERE id='custody'", ())],
+         [("UPDATE workflows SET revision=revision-1 WHERE id='custody'", ())]),
+        ("cancellation",
+         [("INSERT INTO work_cancellations VALUES(?,1,0,'explicit cancel')", (source,))],
+         [("DELETE FROM work_cancellations WHERE session_id=?", (source,))]),
+        ("checked-rollback",
+         [("CREATE TRIGGER reject_successor BEFORE INSERT ON work_attempts WHEN NEW.generation=2 "
+           "BEGIN SELECT RAISE(ABORT,'fixture rollback'); END", ())],
+         [("DROP TRIGGER reject_successor", ())]),
+    )
+    for name, changes, restore in probes:
+        for sql, args in changes:
+            store.sql(sql, args)
+        before = work.run_rows(store)
+        log = evidence / f"successor-{name}.log"
+        out = run_work_successor(binary, accepted, fds, log)
+        assert b"work-successor-refused" in out and b"work-successor-compose" not in out, log
+        assert b"work-successor-sent" not in out and work.run_rows(store) == before, log
+        assert out.count(b"work-successor-proposal") == (1 if name == "checked-rollback" else 0), log
+        for sql, args in restore:
+            store.sql(sql, args)
+        assert work.run_rows(store) == baseline, name
+
+
+@contextmanager
+def work_successor_fds(env, fds):
+    with ExitStack() as stack:
+        inherited = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in fds)
+        for fd in inherited:
+            stack.callback(os.close, fd)
+        race_env = env.copy()
+        fd_env(race_env, inherited)
+        yield race_env, inherited
+
+
+def race_work_successors(binary, env, fds, evidence, label, store, baseline, order=("left", "right")):
+    import process as work
+
+    with work_successor_fds(env, fds) as (race_env, inherited):
+        token = b"a" * 64 + b"\n"
+        winning = dict(race_env, NOKO_TEST_WORK_ISSUER=order[0])
+        contending = dict(race_env, NOKO_TEST_WORK_ISSUER=order[1])
+        with work.held_work(binary, winning, "work-successor-transfer-before", [], input_bytes=token,
+                            inherited=inherited) as (first, first_control):
+            with work.held_work(binary, contending, "work-successor-writer-busy", [], input_bytes=token,
+                                inherited=inherited) as (second, second_control):
+                assert work.run_rows(store) == baseline, "a contender exposed uncommitted transfer rows"
+                os.write(first_control, b"R")
+                winner = finish_work_successor(first, evidence / f"{label}-successor-winner.log")
+                os.write(second_control, b"R")
+                loser = finish_work_successor(second, evidence / f"{label}-successor-contender.log")
+                assert winner.count(b"work-successor-proposal") == loser.count(b"work-successor-proposal") == 1
+                assert b"work-successor-refused" in loser and b"work-successor-sent" not in loser
+                assert b"work-successor-compose" not in loser
+                winner_proposal = winner.split(b"work-successor-proposal ")[1].splitlines()[0].split()
+                loser_proposal = loser.split(b"work-successor-proposal ")[1].splitlines()[0].split()
+                assert winner_proposal[1] != loser_proposal[1]
+                assert (winner_proposal[3].decode(), loser_proposal[3].decode()) == order
+                return winner
+
+
+def run_work_successor(binary, env, fds, log):
+    child = subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, env=env, pass_fds=fds)
+    child.stdin.write(b"a" * 64 + b"\n")
+    child.stdin.close()
+    child.stdin = None
+    return finish_work_successor(child, log)
+
+
+def finish_work_successor(child, log):
+    token = "a" * 64
+    consumed = bytearray()
+    try:
+        deadline = time.monotonic() + 35
+        while b"work-successor-refused" not in consumed and b"work-successor-sent" not in consumed:
+            if not select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise AssertionError(f"successor result timed out, log {log}")
+            data = os.read(child.stdout.fileno(), 65536)
+            if not data:
+                raise AssertionError(f"successor exited before the result, log {log}")
+            consumed.extend(data)
+        while not any(line.startswith(b"http://127.0.0.1:") for line in consumed.splitlines()):
+            if not select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise AssertionError(f"successor listener timed out, log {log}")
+            data = os.read(child.stdout.fileno(), 65536)
+            if not data:
+                raise AssertionError(f"successor exited before the listener, log {log}")
+            consumed.extend(data)
+        endpoint, = [line for line in consumed.splitlines() if line.startswith(b"http://127.0.0.1:")]
+        port = int(endpoint.split(b":")[2].split(b"/")[0])
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.request("POST", "/graphql", json.dumps({"query": "{ __typename }"}),
+                               {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+            response = connection.getresponse()
+            response.read()
+            assert response.status == 200, response.status
+        finally:
+            connection.close()
+        out, _ = child.communicate(timeout=30)
+        consumed.extend(out)
+        assert child.returncode == 0 and b"Finished 1 test" in consumed, log
+    finally:
+        if child.poll() is None:
+            child.kill()
+            out, _ = child.communicate(timeout=20)
+            consumed.extend(out)
+        log.write_bytes(consumed + f"\nexit status: {child.returncode}\n".encode())
+    return consumed
+
+
+def check_work_successor_cancellation(cli, reporter, evidence, serve_job):
+    import process as work
+
+    home, store = work.run_store("work-successor-explicit-cancel", cli, [work.work_suspension_flow()])
+    source = work.receipt(home, 5)["sessionId"]
+    work.check_signed_suspension(store, source)
+    handover, = store.sql("SELECT id FROM work_handovers")[0]
+    work.ok(home, ("answer", "task-1", "--question", "q", "--answer-json", "{}"),
+            '{"state":"scheduled","taskId":"task-1"}\n')
+    env = dict(home.env, **{key: value for key, value in serve_job.env.items() if key != "PATH"})
+    env.update(NOKO_TEST_WORK_DATABASE=str(store.path), NOKO_TEST_WORK_SOURCE=source,
+               NOKO_TEST_WORK_HANDOVER=handover, NOKO_TEST_WORK_SUCCESSOR="accept")
+    with work_successor_fds(env, serve_job.fds) as (child_env, fds):
+        with work.held_work(reporter, child_env, "work-successor-result", [], input_bytes=b"a" * 64 + b"\n",
+                            inherited=fds) as (child, control):
+            destination, = store.sql("SELECT session_id FROM work_attempts WHERE generation=2")[0]
+            store.sql("INSERT INTO work_cancellations VALUES(?,1,0,'explicit cancel')", (destination,))
+            os.write(control, b"R")
+            log = evidence / "work-successor-explicit-cancel.log"
+            out = finish_work_successor(child, log)
+            assert b"work-successor-refused task run cancelled" in out and b"work-successor-sent" not in out, log
+    assert work.task_row(store) == ("cancelled", 6, 4)
+    assert store.sql("SELECT count(*) FROM workflow_runtime_executions WHERE session_id=?", (destination,)) == [(0,)]
+    assert store.sql("SELECT phase FROM workflow_session_claims WHERE session_id IN (?,?)", (source, destination)) == [
+        ("released",), ("released",)]
+    assert store.sql("SELECT pending,pending_handover FROM work_cancellations WHERE session_id=?", (destination,)) == [(0, 0)]
+
+
+def check_work_successor_cuts(cli, reporter, evidence, serve_job):
+    import process as work
+
+    for point, registration in (
+        ("work-successor-transfer-before", None),
+        ("work-successor-transfer-after", "queued"),
+        ("work-successor-delivery-before", "queued"),
+        ("work-successor-delivery-after", "delivered"),
+        ("work-successor-settlement-before", "publishing"),
+        ("work-successor-settlement-after", "settled"),
+        ("work-successor-receipt-before", "settled"),
+        ("work-successor-result", "delivered"),
+    ):
+        home, store = work.run_store(point, cli, [work.work_suspension_flow()])
+        source = work.receipt(home, 5)["sessionId"]
+        work.check_signed_suspension(store, source)
+        handover, = store.sql("SELECT id FROM work_handovers")[0]
+        work.ok(home, ("answer", "task-1", "--question", "q", "--answer-json", "{}"),
+                '{"state":"scheduled","taskId":"task-1"}\n')
+        env = dict(home.env, **{key: value for key, value in serve_job.env.items() if key != "PATH"})
+        env.update(NOKO_TEST_WORK_DATABASE=str(store.path), NOKO_TEST_WORK_SOURCE=source,
+                   NOKO_TEST_WORK_HANDOVER=handover, NOKO_TEST_WORK_SUCCESSOR="accept")
+        before = work.run_rows(store)
+
+        with work_successor_fds(env, serve_job.fds) as (child_env, inherited):
+            with work.held_work(reporter, child_env, point, [], input_bytes=b"a" * 64 + b"\n",
+                                inherited=inherited) as (child, control):
+                log = evidence / f"{point}.log"
+                if point == "work-successor-result":
+                    store.sql("UPDATE work_leases SET expires_at='2000-01-01T00:00:00Z' WHERE session_id<>?", (source,))
+                    expired = work.run_rows(store)
+                    os.write(control, b"R")
+                    out = finish_work_successor(child, log)
+                    assert b"work-successor-refused" in out and b"work-successor-sent" not in out, log
+                    assert work.run_rows(store) == expired, "expired result changed durable rows"
+                else:
+                    child.kill()
+                    out, _ = child.communicate(timeout=20)
+                    log.write_bytes(out + f"\nexit status: {child.returncode}\n".encode())
+                    assert child.returncode == -signal.SIGKILL and b"work-successor-sent" not in out, log
+
+        if registration is None:
+            assert work.run_rows(store) == before, "killed uncommitted transfer changed rows"
+            allowed = race_work_successors(reporter, env, serve_job.fds, evidence, f"{point}-fresh",
+                                           store, before, order=("right", "left"))
+            assert b"work-successor-sent" in allowed
+            work.check_work_successor_settlement(store, source)
+            continue
+
+        persisted = store.sql("SELECT json_extract(payload_json,'$.registration') FROM work_evidence "
+                              "WHERE session_id<>? AND json_extract(payload_json,'$.kind')='workflow'", (source,))
+        assert persisted == [(registration,)], (point, persisted)
+        assert store.sql("SELECT consumed FROM work_pending_reservations") == [(1,)]
+        if registration == "settled":
+            destination = work.check_work_successor_settlement(store, source)
+        else:
+            assert work.task_row(store) == ("running", 5, 3)
+            assert store.sql("SELECT count(*) FROM workflow_runtime_executions") == [(2,)]
+            assert store.sql("SELECT phase FROM workflow_session_claims WHERE session_id<>?", (source,)) == [("active",)]
+            store.sql("UPDATE work_leases SET expires_at='2000-01-01T00:00:00Z' WHERE session_id<>?", (source,))
+            unchanged = work.run_rows(store)
+            code, out, err = home.run("reconcile", "--expired-leases")
+            assert code == 1 and out == "" and "custody could not be verified" in err, (point, code, out, err)
+            assert work.run_rows(store) == unchanged, "orphan reconciliation released successor custody"
+
+        unchanged = work.run_rows(store)
+        reopened = run_work_successor(reporter, env, serve_job.fds, evidence / f"{point}-reopened.log")
+        assert b"work-successor-sent" not in reopened and b"work-successor-compose" not in reopened
+        assert work.run_rows(store) == unchanged
+        observer = subprocess.run([str(reporter)], env=dict(env, NOKO_TEST_WORK_SUCCESSOR="observe"),
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        log = evidence / f"{point}-observer.log"
+        log.write_bytes(observer.stdout + observer.stderr + f"\nexit status: {observer.returncode}\n".encode())
+        observed = f"true {destination}" if registration == "settled" else "false"
+        assert observer.returncode == 0 and f"work-successor-observed {observed}".encode() in observer.stdout, log
+        assert b"work-successor-sent" not in observer.stdout and work.run_rows(store) == unchanged, log
 
 
 def check_work_orphan_mutants(probe, source_tree, evidence):

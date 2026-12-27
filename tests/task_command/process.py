@@ -1186,6 +1186,36 @@ def check_signed_suspension(store, source, packet_expected=True):
     return raw, header
 
 
+def check_work_successor_settlement(store, source):
+    need(task_row(store) == ("succeeded", 6, 4), "successor did not settle the scheduled version and fence")
+    attempts = store.sql("SELECT session_id,attempt_id,generation,state,launch_phase,superseded_by_fence,payload_json "
+                         "FROM work_attempts WHERE task_id='task-1' ORDER BY generation")
+    need(len(attempts) == 2 and attempts[0][0] == source and
+         attempts[0][2:6] == (1, "reconciled", "settled", 2), attempts)
+    destination, attempt, generation, state, launch, fence, payload = attempts[1]
+    need(destination != source and (generation, state, launch, fence) == (2, "reconciled", "settled", 4), attempts)
+    entry = json.loads(payload)["entry"]
+    need(entry["kind"] == "localSuccessor" and entry["stepId"] == "next" and entry["fromSessionId"] == source
+         and entry["fromAttemptId"] == attempts[0][1], entry)
+    check_session(store, source, "suspended", [{"value": 7}, None])
+    check_session(store, destination, "completed", [{"effect": 7}])
+    _, executions = session_rows(store, destination)
+    actual = json.loads(bytes(executions[0][2]))
+    need(actual["stepId"] == "next" and actual["executionId"] == destination + ":next", actual)
+    need(store.sql("SELECT consumed FROM work_pending_reservations") == [(1,)], "reservation not spent exactly once")
+    need(store.sql("SELECT state,credential_digest FROM work_leases WHERE session_id IN (?,?)", (source, destination))
+         == [("released", None), ("released", None)], "source or destination lease retained after success")
+    need(store.sql("SELECT phase FROM workflow_session_claims WHERE session_id IN (?,?)", (source, destination))
+         == [("released",), ("released",)], "source or destination claim retained after success")
+    rows = store.sql("SELECT id,payload_json FROM work_evidence WHERE id IN (?,?)", (entry["spend"], entry["nonceSpend"]))
+    need(len(rows) == 2 and {json.loads(value)["kind"] for _, value in rows}
+         == {"successorSpend", "successorNonceSpend"}, rows)
+    receipts = store.sql("SELECT payload_json -> '$.receipt' FROM work_evidence WHERE session_id=? "
+                         "AND json_type(payload_json,'$.receipt')='object'", (destination,))
+    need(len(receipts) == 1 and json.loads(receipts[0][0])["sessionId"] == destination, receipts)
+    return destination
+
+
 def check_local_continuation(binary):
     home, store = run_store("exec-signed-continuation", binary, [work_suspension_flow()])
     got = receipt(home, 5)
@@ -1217,7 +1247,7 @@ def check_local_continuation(binary):
 
 
 @contextmanager
-def held_work(binary, env, point, command):
+def held_work(binary, env, point, command, *, input_bytes=None, inherited=()):
     """Own a child stopped at an actual boundary, then always reap it."""
     with ExitStack() as stack:
         event_r, event_w = os.pipe()
@@ -1235,10 +1265,17 @@ def held_work(binary, env, point, command):
             os.dup2(event, 3)
             os.dup2(control, 4)
 
+        for fd in inherited:
+            os.set_inheritable(fd, True)
         child = subprocess.Popen([str(binary), *command], env=dict(env, NOKO_CATALOG_DURABILITY_TEST=point),
-                                 close_fds=False, preexec_fn=descriptors, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                 close_fds=False, preexec_fn=descriptors,
+                                 stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT if input_bytes is not None else subprocess.PIPE)
         try:
+            if input_bytes is not None:
+                child.stdin.write(input_bytes)
+                child.stdin.close()
+                child.stdin = None
             os.write(control_w, b"NOKODUR1")
             need(select.select([event_r], [], [], 15)[0], f"{point}: no commit notification, exit {child.poll()}")
             need(os.read(event_r, 2) == b"D\n", f"{point}: malformed notification")

@@ -43,7 +43,7 @@ decode_report_hex :: proc(text: string, out: []u8) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 Run_Report_Inputs :: struct {
 	task, attempt, source, intent, name: string,
 	binding, phase, pending, signature: string,
@@ -54,7 +54,7 @@ Run_Report_Inputs :: struct {
 
 // The immutable admission record is the trust anchor on both the pending and
 // reported paths. There is no conversion of these digests into a Run_Owner.
-@(private = "file")
+@(private)
 report_inputs :: proc(db: ^Db, store: Located, source: string) -> (out: Run_Report_Inputs, ok: bool) {
 	stmt := prepare(db, `SELECT t.id,a.attempt_id,t.intent_id,json_extract(a.payload_json,'$.workflowName'),
 		json_extract(a.payload_json,'$.custody'),json_extract(e.payload_json,'$.registration'),
@@ -98,13 +98,13 @@ report_inputs :: proc(db: ^Db, store: Located, source: string) -> (out: Run_Repo
 	return inputs, true
 }
 
-@(private = "file")
+@(private)
 Run_Suspension :: struct {
 	header, handover, variables, prior, remaining, resume, input, stamp, witness: string,
 	outcome: string,
 }
 
-@(private = "file")
+@(private)
 read_run_suspension :: proc(db: ^Db, r: Run_Report_Inputs) -> (out: Run_Suspension, ok: bool) {
 	if len(r.definition) > LOCAL_REPORT_LIMIT || len(r.payloads) > LOCAL_REPORT_LIMIT {return}
 	binding := tc.json_parse(r.binding, db.allocator) or_return
@@ -179,7 +179,7 @@ read_run_suspension :: proc(db: ^Db, r: Run_Report_Inputs) -> (out: Run_Suspensi
 	return {header, handover_text, encoded_variables, prior, remaining, suffix[0], encoded_input, stamp, witness, outcome}, true
 }
 
-@(private = "file")
+@(private)
 Run_Report :: struct {
 	body, packet, digest, handover, snapshot, outcome, stamp: string,
 	next_version, next_fence: i64,
@@ -376,7 +376,7 @@ report_suspended_in_tx :: proc(w: ^Writer, source: string, clock: proc() -> tr.I
 	return {status = .Suspended, task_state = "waiting", handover = report.handover}, .Published, ""
 }
 
-@(private = "file")
+@(private)
 verify_run_report :: proc(db: ^Db, inputs: Run_Report_Inputs) -> (Run_Report, bool) {
 	if inputs.pending == "" || len(inputs.pending) > LOCAL_REPORT_LIMIT ||
 	   !run_report_signature(db, inputs, inputs.pending, inputs.signature) {return {}, false}
@@ -386,7 +386,7 @@ verify_run_report :: proc(db: ^Db, inputs: Run_Report_Inputs) -> (Run_Report, bo
 	return report, ok && report.body == inputs.pending
 }
 
-@(private = "file")
+@(private)
 published_run_report :: proc(db: ^Db, r: Run_Report_Inputs, report: Run_Report, current_waiting: bool) -> bool {
 	verified := one_integer(db, `SELECT count(*) FROM work_handovers h
 		JOIN work_attempts a ON a.session_id=h.session_id JOIN work_tasks t ON t.id=h.task_id

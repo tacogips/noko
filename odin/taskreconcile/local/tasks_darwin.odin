@@ -227,6 +227,8 @@ decide_orphan :: proc(database: string, input: Decide_Input, now: tr.Instant, al
 	}) {
 		return
 	}
+	successor, checked := successor_custody_present(db, attempt.session)
+	if !checked || successor {return true, REGISTRATION_UNVERIFIED}
 	if !reconcile_fenced(db, input.task, attempt.session, "needsDecision") {return true, db_message(db)}
 
 	active, d := one_integer(db, "SELECT count(*) FROM work_attempts WHERE task_id=?1 AND state IN ('prepared','running')", {input.task})

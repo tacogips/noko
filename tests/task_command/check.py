@@ -45,7 +45,8 @@ UNIT = ["taskcommand.every_guard_of_a_decision_refuses",
         "taskcommand.selector_allocations_fail_closed",
         "taskcommand.run_custody_commits_before_delivery_and_drains_after_close",
         "taskcommand.run_custody_rejects_stale_tickets_and_late_admission",
-        "taskcommand.run_custody_requires_positive_orphan_evidence"]
+        "taskcommand.run_custody_requires_positive_orphan_evidence",
+        "taskcommand.successor_admission_requires_exact_facts_and_headroom"]
 RUN_MODEL = "tests/task_command/TaskRun.qnt"
 RUN_PROOF = "odin/taskcommand/proofs/TaskRun.lean"
 RUN_OBSERVED = ("state", "version", "expected", "fence", "preflight", "fenceOk", "secretOk", "live", "status",
@@ -62,7 +63,9 @@ SELECT_PREDICTED = ("invalid_config_run", 1)
 STORE_UNIT = ["reconcilestore.run_store_refuses_duplicate_start_and_stale_settlement",
               "reconcilestore.run_store_closes_cancellation_and_recovers_fenced_owners",
               "reconcilestore.run_store_refuses_unpinned_inputs_before_writing",
-              "reconcilestore.run_store_rechecks_tree_scope_placement_and_budget"]
+              "reconcilestore.run_store_rechecks_tree_scope_placement_and_budget",
+              "reconcilestore.run_successor_commitment_binds_framing_identity_and_deadline",
+              "reconcilestore.run_successor_writer_refuses_missing_independent_gate"]
 
 CUSTODY_MODEL = "tests/task_command/RunCustody.qnt"
 CUSTODY_SOURCE = "odin/taskcommand/run_custody.odin"
@@ -84,6 +87,19 @@ CUSTODY_MUTANTS = {
 }
 
 
+SUCCESSOR_MUTANTS = {
+    "inferred-grant": ("return approved && exact", "return exact", "successor_inferred_run", 1),
+    "double-spend": ("case !f.source_unspent || !f.nonce_unspent:", "case !f.nonce_unspent:", "successor_race_run", 4),
+    "changed-host": ('return pinned != "" && pinned == current', 'return pinned != ""', "successor_host_run", 2),
+    "entry-zero": ('expected != "" && expected == presented && compose',
+                   'expected != "" && compose', "successor_entry_run", 5),
+    "uncertain-reissue": ("return !spent && !uncertain", "return true", "successor_unknown_run", 4),
+}
+SUCCESSOR_SOURCE = "odin/taskcommand/run_successor.odin"
+SUCCESSOR_STALE_MUTANT = ("stop := lease_stop(f.lease)",
+    "live := f.lease; live.unexpired = true; stop := lease_stop(live)", "successor_expired_run", 6)
+
+
 def custody_replay(binary, path, log):
     states = json.loads(path.read_text())["states"]
 
@@ -103,6 +119,12 @@ def custody_replay(binary, path, log):
         expected = [w[k][attr] for k in ("a", "b") for attr in ("phase", "ticket")]
         expected += [w[k] for k in ("last", "closed", "allowed", "starts", "messages", "reports",
                                     "version", "fence", "expired", "cancelled", "current", "disposition")]
+        successor = state.get("s")
+        if successor is None:
+            got = got.split(" | ", 1)[0]
+        else:
+            expected += ["|"] + [successor[key] for key in ("permitA", "permitB", "winner", "phase", "closed",
+                "spent", "claim", "expired", "entries", "accepted", "sends", "version", "fence", "allowed")]
         want = " ".join(map(shown, expected))
         if got != want:
             with log.open("a") as out:
@@ -127,9 +149,12 @@ def check_custody_replay(run, traces, mutant_tree, replay, evidence):
     minimal = ROOT / "tests/task_command/custody_regressions/early-send.itf.json"
     need(custody_replay(replay, minimal, evidence / "custody-minimized-early-send.log") is None,
          "minimal early-send regression failed")
-    for name, (old, replacement, witness, index) in CUSTODY_MUTANTS.items():
+    variants = [(CUSTODY_SOURCE, name, mutant) for name, mutant in CUSTODY_MUTANTS.items()]
+    variants += [(SUCCESSOR_SOURCE, name, mutant) for name, mutant in SUCCESSOR_MUTANTS.items()]
+    variants.append((RUN_DECIDE, "successor-expired-publication", SUCCESSOR_STALE_MUTANT))
+    for path, name, (old, replacement, witness, index) in variants:
         tree = mutant_tree(name, "run_replay")
-        source = tree / CUSTODY_SOURCE
+        source = tree / path
         text = source.read_text()
         need(text.count(old) == 1, f"custody mutant {name} source changed")
         source.write_text(text.replace(old, replacement))
@@ -142,10 +167,17 @@ def check_custody_replay(run, traces, mutant_tree, replay, evidence):
         if name == "early-send":
             minimal_log = evidence / "custody-minimized-early-send-mutant.log"
             need(custody_replay(binary, minimal, minimal_log) == 2, f"minimal mutant survived, log {minimal_log}")
+        if name in SUCCESSOR_MUTANTS or name == "successor-expired-publication":
+            fixture = name if name.startswith("successor-") else f"successor-{name}"
+            regression = minimal.with_name(f"{fixture}.itf.json")
+            negative = evidence / f"{fixture}-minimized-negative.log"
+            restored = evidence / f"{fixture}-minimized-restored.log"
+            need(custody_replay(binary, regression, negative) == index, f"minimal mutant survived, log {negative}")
+            need(custody_replay(replay, regression, restored) is None, f"minimal trace failed, log {restored}")
 
         restore = evidence / f"custody-restored-{name}.log"
         need(custody_replay(replay, witnesses[witness], restore) is None, f"custody recovery diverged, log {restore}")
-    print(f"Work custody passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(CUSTODY_MUTANTS)} mutants")
+    print(f"Work custody passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(variants)} mutants")
 
 
 def need(cond, message):
