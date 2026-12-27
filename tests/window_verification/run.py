@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 
-from plan import FOCUSED, REPORT, PlanError, plan
+from plan import FOCUSED, REPORT, PlanError, plan, selected, test as plan_test
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
@@ -210,8 +210,12 @@ class Executor:
             if not checked or reports != [str(expected_report)] or os.path.lexists(expected_report):
                 raise Failure(f"invalid or already existing test report path: {reports}")
         if step.kind == "focused":
+            candidates = (plan_test("flowcore", mode, label="window", focused=True)
+                          for mode in selected(None))
+            expected = next((candidate for candidate in candidates
+                             if (candidate.phase, candidate.output) == (step.phase, step.output)), None)
             selectors = [a for a in argv if a.startswith("-define:ODIN_TEST_NAMES")]
-            if (argv[:3] != ["odin", "test", "odin/flowcore"] or cwd != self.root
+            if (expected is None or cwd != self.root or argv != self.expand(expected.argv)
                     or selectors != ["-define:ODIN_TEST_NAMES=" + ",".join(FOCUSED)]):
                 raise Failure("invalid focused target or selectors")
         status, out = self.runner(argv, cwd, capture)
