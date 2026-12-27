@@ -76,7 +76,7 @@ WORDS = {word: actions.split() for word, actions in {
     "search": "",
     "search-index": "rebuild sync status query",
     "send": "",
-    "serve": "status health overview graphql",
+    "serve": "status health overview graphql client",
     "service": "discover serve key issue inspect revoke list",
     "session": "list latest show status logs export monitor events diff family lineage result reconcile prune health handover continue progress rerun resume step-runs",
     "setup": "container",

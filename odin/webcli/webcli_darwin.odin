@@ -168,14 +168,21 @@ parse_port :: proc(s: string) -> (u16, bool) {
 	return u16(value), true
 }
 
+@(private)
+BEFORE_SNAPSHOT_ERROR :: "--before-snapshot pages workflow snapshot history; use noko workflow versions --before-snapshot"
+
+@(private)
+client_before_snapshot :: proc(tail: []string) -> bool {
+	for arg in tail {
+		if arg == "--before-snapshot" || (len(arg) >= 18 && arg[:18] == "--before-snapshot=") {return true}
+	}
+	return false
+}
+
 // tail is argv after `serve`. A nonempty message is a usage error.
 parse :: proc(tail: []string) -> (request: Request, message: string) {
 	request = {command = .Host, profile = "default", port = 8787}
-	for arg in tail {
-		if arg == "--before-snapshot" || (len(arg) >= 18 && arg[:18] == "--before-snapshot=") {
-			return request, "--before-snapshot pages workflow snapshot history; use noko workflow versions --before-snapshot"
-		}
-	}
+	if client_before_snapshot(tail) {return request, BEFORE_SNAPSHOT_ERROR}
 	if len(tail) > 0 && (len(tail[0]) == 0 || tail[0][0] != '-') {
 		help: string
 		switch tail[0] {
@@ -688,6 +695,10 @@ run_probe :: proc(home: string, target: webhost.Probe_Target) -> int {
 process_main :: proc(tail: []string) -> int {
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
+	if len(tail) > 0 && tail[0] == "client" {
+		if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}
+		return client_main(tail[1:])
+	}
 	request, message := parse(tail)
 	if message != "" {return report(message, 2)}
 	if request.command == .Help {

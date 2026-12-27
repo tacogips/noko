@@ -326,4 +326,70 @@ theorem key_list_append_miss (prior : List Key) (k : Key)
     find (prior ++ keyListSuffix) k 0 = none :=
   appended_miss prior keyListSuffix k hp hs
 
+
+/-! The seven profile client operations extend the 152-entry prefix.
+The independent references check which concrete IDs the executable exposes. -/
+
+def clientSuffix : List Key := [
+  encodeAscii "noko.serve.client.enroll", encodeAscii "noko.serve.client.save",
+  encodeAscii "noko.serve.client.list", encodeAscii "noko.serve.client.show",
+  encodeAscii "noko.serve.client.use", encodeAscii "noko.serve.client.remove",
+  encodeAscii "noko.serve.client.status"
+]
+
+theorem client_suffix_nodup : Nodup clientSuffix := by
+  unfold clientSuffix
+  simp only [Nodup]
+  decide
+
+theorem client_append_nodup (prior : List Key) (hp : Nodup prior)
+    (fresh : ∀ k, 1 ≤ occ prior k → occ clientSuffix k = 0) :
+    Nodup (prior ++ clientSuffix) :=
+  nodup_append prior clientSuffix hp client_suffix_nodup fresh
+
+theorem client_keeps_prefix (prior : List Key) (hp : Nodup prior)
+    (fresh : ∀ k, 1 ≤ occ prior k → occ clientSuffix k = 0)
+    (i : Nat) (k : Key) (h : nth prior i = some k) :
+    find (prior ++ clientSuffix) k 0 = some i :=
+  old_key_keeps_index prior clientSuffix (client_append_nodup prior hp fresh) i k h
+
+theorem client_at_suffix_index (prior : List Key) (hp : Nodup prior)
+    (fresh : ∀ k, 1 ≤ occ prior k → occ clientSuffix k = 0) (size : prior.length = 152)
+    (i : Nat) (k : Key) (h : nth clientSuffix i = some k) :
+    find (prior ++ clientSuffix) k 0 = some (152 + i) := by
+  simpa [size] using suffix_key_at_prefix_length prior clientSuffix
+    (client_append_nodup prior hp fresh) i k h
+
+theorem client_positions (prior : List Key) (hp : Nodup prior)
+    (fresh : ∀ k, 1 ≤ occ prior k → occ clientSuffix k = 0) (size : prior.length = 152) :
+    find (prior ++ clientSuffix) (encodeAscii "noko.serve.client.enroll") 0 = some 152 ∧
+    find (prior ++ clientSuffix) (encodeAscii "noko.serve.client.save") 0 = some 153 ∧
+    find (prior ++ clientSuffix) (encodeAscii "noko.serve.client.list") 0 = some 154 ∧
+    find (prior ++ clientSuffix) (encodeAscii "noko.serve.client.show") 0 = some 155 ∧
+    find (prior ++ clientSuffix) (encodeAscii "noko.serve.client.use") 0 = some 156 ∧
+    find (prior ++ clientSuffix) (encodeAscii "noko.serve.client.remove") 0 = some 157 ∧
+    find (prior ++ clientSuffix) (encodeAscii "noko.serve.client.status") 0 = some 158 :=
+  ⟨client_at_suffix_index prior hp fresh size 0 _ rfl,
+   client_at_suffix_index prior hp fresh size 1 _ rfl,
+   client_at_suffix_index prior hp fresh size 2 _ rfl,
+   client_at_suffix_index prior hp fresh size 3 _ rfl,
+   client_at_suffix_index prior hp fresh size 4 _ rfl,
+   client_at_suffix_index prior hp fresh size 5 _ rfl,
+   client_at_suffix_index prior hp fresh size 6 _ rfl⟩
+
+theorem client_near_misses_absent :
+    occ clientSuffix (encodeAscii "noko.serve.client") = 0 ∧
+    occ clientSuffix (encodeAscii "noko.serve.client.status ") = 0 ∧
+    occ clientSuffix (encodeAscii "NOKO.SERVE.CLIENT.STATUS") = 0 := by
+  decide
+
+theorem client_append_miss (prior : List Key) (k : Key)
+    (hp : occ prior k = 0) (hs : occ clientSuffix k = 0) :
+    find (prior ++ clientSuffix) k 0 = none :=
+  appended_miss prior clientSuffix k hp hs
+
+theorem client_registry_size (prior : List Key) (size : prior.length = 152) :
+    (prior ++ clientSuffix).length = 159 := by
+  simp [size, clientSuffix]
+
 end Operator

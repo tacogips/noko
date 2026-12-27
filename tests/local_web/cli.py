@@ -22,6 +22,7 @@ import threading
 import time
 
 import harness_controls
+import selection
 from owner import Owner, announced_port
 from owned_server import Owned  # found through the path `owner` adds
 from wire import parse, read_all
@@ -719,6 +720,14 @@ def client(work, binary):
         check(answered(f.run("serve", "status")), "restored record")
     finally:
         responder.close()
+
+
+    fallback = Responder(good)
+    try:
+        selection.run(work, binary, fallback)
+        check(not fallback.requests, "no managed client fallback")
+    finally:
+        fallback.close()
 
 
 UNAVAILABLE = gate("unavailable")

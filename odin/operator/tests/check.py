@@ -1052,6 +1052,44 @@ check(len(WANT_IDS) == len(set(WANT_IDS)) == 152 and WANT_IDS[:151] == SERVICE_P
       and WANT_IDS[151] == "noko.service.key.list", "append list after all 151 original IDs")
 
 
+CLIENT_PREFIX_IDS = WANT_IDS[:]
+ROWS += [
+    (MANAGED_GROUP, "noko.serve.client.enroll", "enroll one managed loopback service binding",
+     "noko serve client enroll --profile-dir P --endpoint U --instance I --generation G --ref R --run-id N --pid PID --auth-origin A --auth-pid APID --user USER",
+     ['noko serve client enroll --profile-dir "$P" --endpoint "$U" --instance "$I" --generation "$G" --ref "$R" --run-id "$N" --pid "$PID_RUNTIME" --auth-origin "$A" --auth-pid "$PID_AUTH" --user "$USER_NAME" < "$PAIR"'],
+     "collects one approved device pair, checks both pinned loopback processes and saves the binding",
+     "private P, explicit listener PIDs, fresh delivered session.status key R and approved device pair on stdin",
+     "noko serve client enroll --help"),
+    (MANAGED_GROUP, "noko.serve.client.save", "name an enrolled managed service",
+     "noko serve client save --profile-dir P NAME --endpoint U --instance I --generation G --ref R --run-id N",
+     ['noko serve client save --profile-dir "$P" demo --endpoint "$U" --instance "$I" --generation "$G" --ref "$R" --run-id "$N"'],
+     "names an existing enrolled binding in P", "private P, exact unnamed binding and a fresh name", "noko serve client save --help"),
+    (MANAGED_GROUP, "noko.serve.client.list", "list saved managed services", "noko serve client list --profile-dir P",
+     ['noko serve client list --profile-dir "$P"'], "reads public saved binding metadata from P in name order", "private P",
+     "noko serve client list --help"),
+    (MANAGED_GROUP, "noko.serve.client.show", "inspect one saved managed service", "noko serve client show --profile-dir P NAME",
+     ['noko serve client show --profile-dir "$P" demo'], "reads public metadata for one name from P", "private P and an existing name",
+     "noko serve client show --help"),
+    (MANAGED_GROUP, "noko.serve.client.use", "select a saved managed service", "noko serve client use --profile-dir P NAME",
+     ['noko serve client use --profile-dir "$P" demo'], "sets the selected name in P", "private P and an existing name",
+     "noko serve client use --help"),
+    (MANAGED_GROUP, "noko.serve.client.remove", "remove a saved managed service binding", "noko serve client remove --profile-dir P NAME",
+     ['noko serve client remove --profile-dir "$P" demo'], "invalidates one saved binding and retires its private session",
+     "private P and an existing name", "noko serve client remove --help"),
+    (MANAGED_GROUP, "noko.serve.client.status", "read one authorized managed session status",
+     "noko serve client status --profile-dir P (--endpoint U --instance I --generation G --ref R --run-id N | --remote NAME | --selected)",
+     ['noko serve client status --profile-dir "$P" --selected'],
+     "reads P and confirms fixed sessionStatus data and authorization on both pinned loopback processes",
+     "private P, current enrolled binding, unchanged credentials and valid human and session.status grants",
+     "noko serve client status --help"),
+]
+CLIENT_TAIL_IDS = ["noko.serve.client.enroll", "noko.serve.client.save", "noko.serve.client.list",
+                   "noko.serve.client.show", "noko.serve.client.use", "noko.serve.client.remove", "noko.serve.client.status"]
+WANT_IDS = [r[1] for r in ROWS]
+check(WANT_IDS[:152] == CLIENT_PREFIX_IDS and WANT_IDS[152:] == CLIENT_TAIL_IDS
+      and len(set(WANT_IDS)) == 159, "seven fresh service client IDs after the pinned prefix")
+
+
 def block(row):
     _, ident, label, syntax, examples, effect, auth, offline = row
     text = f"  {ident}  {label}\n    syntax:  {syntax}\n"
@@ -1791,15 +1829,15 @@ check(not os.path.exists(SENTINEL), "knowledge help launched a program")
 
 snapshot = tree(SCRATCH)
 MANAGED_ROWS = [r for r in ROWS if r[0] == MANAGED_GROUP]
-check([r[1] for r in MANAGED_ROWS] == SERVICE_PREFIX_IDS[108:113] + ["noko.service.key.list"],
-      "five original managed rows followed by list")
+check([r[1] for r in MANAGED_ROWS] == SERVICE_PREFIX_IDS[108:113] + ["noko.service.key.list"] + CLIENT_TAIL_IDS,
+      "six original managed rows followed by the seven client rows")
 for row in MANAGED_ROWS:
     words = row[3].split()[1:]
-    stop = next(i for i, word in enumerate(words) if word.startswith("--keys") or word == "N")
+    stop = next(i for i, word in enumerate(words) if word.startswith("--keys") or word in ("N", "--profile-dir"))
     proc = run([*words[:stop], "--help"])
     check(proc.returncode == 0 and proc.stderr == b"", f"{row[1]} help: exit {proc.returncode}")
     check(proc.stdout.startswith(f"usage: {row[3]}\n".encode()), f"{row[1]} help differs from the registry syntax")
-for args in (["service", "key", "--help"], ["workflow", "serve", "--managed", "--help"]):
+for args in (["service", "key", "--help"], ["workflow", "serve", "--managed", "--help"], ["serve", "client", "--help"]):
     proc = run(args)
     check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout.startswith(b"usage: noko "), f"{args}: help")
 ABSENT = os.path.join(SCRATCH, "absent-keys")
@@ -1837,6 +1875,19 @@ MANAGED_REFUSED = [
     ["workflow", "serve", "--session-diff", "1", "2", "--store", WORK, "--once", "--managed"],
     ["workflow", "serve", "--control", "1", "--managed", "catalog", *LAUNCH],
 ]
+CLIENT = ["serve", "client"]
+PRIVATE = ["--profile-dir", ABSENT]
+DIRECT = ["--endpoint", "http://127.0.0.1:12345/graphql", "--instance", IDENT,
+          "--generation", "1", "--ref", IDENT, "--run-id", "7"]
+MANAGED_REFUSED += [
+    CLIENT, [*CLIENT, "--help", "extra"], [*CLIENT, "unknown"], [*CLIENT, "list", *PRIVATE, "--help"],
+    [*CLIENT, "enroll", *PRIVATE, *DIRECT], [*CLIENT, "save", *PRIVATE, "*", *DIRECT],
+    [*CLIENT, "use", *PRIVATE, "--", "demo"], [*CLIENT, "show", *PRIVATE, "--selected"],
+    [*CLIENT, "remove", *PRIVATE, "demo", "extra"], [*CLIENT, "status", *PRIVATE, *DIRECT, "--selected"],
+    [*CLIENT, "status", *PRIVATE, "--remote", "demo", "--remote", "other"],
+    [*CLIENT, "status", *PRIVATE, "--remote=demo"], [*CLIENT, "status", *PRIVATE, "--all-remotes"],
+]
+
 for args in MANAGED_REFUSED:
     proc = run(args)
     check(proc.returncode == 2 and proc.stdout == b"", f"{args}: expected usage exit 2, got {proc.returncode}")

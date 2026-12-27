@@ -840,6 +840,34 @@ def port_reservations(cli):
           "control: the first of two failed closes")
 
 
+def managed_selection(cli):
+    from selection import late_verdict
+
+    def result(code=1, stdout=b"", stderr=b"noko serve: error: stale service selection\n"):
+        return subprocess.CompletedProcess(["serve"], code, stdout, stderr)
+
+    stale = dict(wanted_code=1, wanted_out=b"", wanted_err=b"noko serve: error: stale service selection\n",
+                 requests=[200], expected_requests=[200], fallback=0, replay_code=410)
+    late_verdict(result(), **stale)
+    for name, proc, changed in (
+        ("stale stdout", result(stdout=b'{"instance":"a"}\n'), {}),
+        ("fallback traffic", result(), {"fallback": 1}),
+        ("device replay success", result(), {"replay_code": 200}),
+    ):
+        cli.check(isinstance(raised(lambda: late_verdict(proc, **(stale | changed))), AssertionError),
+                  f"control: managed selection accepted {name}")
+    authorized = dict(wanted_code=0, wanted_out=b'{"instance":"b"}\n', wanted_err=b"",
+                      requests=[200, 200], expected_requests=[200, 200], fallback=0, replay_code=410)
+    wanted = result(code=0, stdout=b'{"instance":"b"}\n', stderr=b"")
+    late_verdict(wanted, **authorized)
+    other = result(code=0, stdout=b'{"instance":"a"}\n', stderr=b"")
+    cli.check(isinstance(raised(lambda: late_verdict(other, **authorized)), AssertionError),
+              "control: managed selection accepted wrong endpoint")
+    cli.check(isinstance(raised(lambda: late_verdict(wanted, **(authorized | {"requests": [200]}))), AssertionError),
+              "control: managed selection accepted missing final authorization")
+
+
+
 def check_harness(cli, work):
     announcements(cli.check)
     web_servers(cli)
@@ -855,3 +883,4 @@ def check_harness(cli, work):
     probe_requests(cli)
     route_refusals(cli)
     port_reservations(cli)
+    managed_selection(cli)

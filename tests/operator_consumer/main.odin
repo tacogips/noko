@@ -133,7 +133,7 @@ WANT :: [?]string {
 // hook intake 125, the search index 126 to 129 and the routine registry 130 to
 // 138. Work deliverables are 139 to 141, the work hierarchy and prerequisite actions
 // 142 to 147, manual workflow reconcile is 148 and the two service catalog commands are
-// 149 and 150, followed by managed key list at 151. The total is 152.
+// 149 and 150, followed by managed key list at 151. The seven service client rows run through 158.
 DOCUMENT_BASE :: 68
 EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
 EVENTS_COUNT :: 5
@@ -163,7 +163,7 @@ OCCURRENCE_ORDINAL :: GENERATION_ORDINAL + 1
 // Installed loopback hosts and local continue are appended at 101 to 107.
 SERVE_ORDINAL :: 101
 BASE_COUNT :: 108
-TOTAL_COUNT :: 152
+TOTAL_COUNT :: 159
 WORKER_ORDINAL :: 115
 STORAGE_ORDINAL :: 119
 STORAGE_COUNT :: 5
@@ -198,7 +198,7 @@ Extension_Row :: struct {
 }
 
 @(rodata)
-EXTENSION := [44]Extension_Row {
+EXTENSION := [51]Extension_Row {
 	{108, .Service_Key_Issue, "noko.service.key.issue", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
 	{109, .Service_Key_Inspect, "noko.service.key.inspect", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
 	{110, .Service_Key_Revoke, "noko.service.key.revoke", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
@@ -243,6 +243,13 @@ EXTENSION := [44]Extension_Row {
 	{149, .Service_Discover, "noko.service.discover", .Service, {.Reads_Local}, .None, .Json},
 	{150, .Service_Serve, "noko.service.serve", .Service, {.Reads_Local, .Listens}, .Loopback, .Stream},
 	{151, .Service_Key_List, "noko.service.key.list", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{152, .Serve_Client_Enroll, "noko.serve.client.enroll", .Managed, {.Reads_Profile, .Writes_Profile, .Network}, .Profile_Write, .Json},
+	{153, .Serve_Client_Save, "noko.serve.client.save", .Managed, {.Reads_Profile, .Writes_Profile}, .Profile_Write, .Json},
+	{154, .Serve_Client_List, "noko.serve.client.list", .Managed, {.Reads_Profile}, .None, .Json},
+	{155, .Serve_Client_Show, "noko.serve.client.show", .Managed, {.Reads_Profile}, .None, .Json},
+	{156, .Serve_Client_Use, "noko.serve.client.use", .Managed, {.Reads_Profile, .Writes_Profile}, .Profile_Write, .Json},
+	{157, .Serve_Client_Remove, "noko.serve.client.remove", .Managed, {.Reads_Profile, .Writes_Profile}, .Profile_Write, .Json},
+	{158, .Serve_Client_Status, "noko.serve.client.status", .Managed, {.Reads_Profile, .Network}, .Loopback, .Json},
 }
 
 // The fourteen catalog verbs, written here independently of the registry.
@@ -337,12 +344,16 @@ main :: proc() {
 	expect(rc_ok && rc.id == "noko.workflow.reconcile" && rc.group == .Durable && rc.grant == .Store_Write, "workflow reconcile entry at %d", WORKFLOW_RECONCILE_ORDINAL)
 	expect(rc_ok && rc.effect == {.Reads_Store, .Writes_Store} && int(rc.op) == WORKFLOW_RECONCILE_ORDINAL, "workflow reconcile effects or ordinal")
 	expect(rc_ok && WORKFLOW_RECONCILE_ORDINAL == 148 && WORKFLOW_RECONCILE_ORDINAL + 1 == SERVICE_ORDINAL, "workflow reconcile does not precede the service commands")
-	expect(SERVICE_ORDINAL + SERVICE_COUNT == 151 && 151 == TOTAL_COUNT - 1, "managed list follows service commands")
+	expect(SERVICE_ORDINAL + SERVICE_COUNT == 151 && 151 == TOTAL_COUNT - 8, "managed list follows service commands")
 	keys, keys_ok := operator.at(151)
 	expect(keys_ok && keys.label == "list managed grants without tokens" && keys.syntax == "noko service key list --keys DIR", "managed list syntax and label")
 	expect(keys_ok && keys.example == `noko service key list --keys "$KEYS"` && keys.example2 == "", "managed list examples")
 	expect(keys_ok && keys.effect_in == "reads all grants and records the observed time" && keys.condition == "private initialized DIR", "managed list authority")
 	expect(keys_ok && keys.offline == "noko service key list --help" && keys.limit == "4096 grants", "managed list offline and limit")
+	client_status, client_status_ok := operator.at(158)
+	expect(client_status_ok && client_status.syntax == "noko serve client status --profile-dir P (--endpoint U --instance I --generation G --ref R --run-id N | --remote NAME | --selected)", "managed client status syntax")
+	expect(client_status_ok && client_status.limit == "four exchanges, 5 seconds per exchange, 64 KiB response", "managed client exchange limit")
+
 	expect(operator.group_title(.Service) == "local service catalog (read-only declarations and availability; never launches or writes)", "service group title")
 	sd, sd_ok := operator.at(SERVICE_ORDINAL)
 	expect(sd_ok && sd.syntax == "noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]", "service discover syntax")
@@ -476,7 +487,7 @@ main :: proc() {
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	expect(operator.count() == TOTAL_COUNT && SERVE_ORDINAL == OCCURRENCE_ORDINAL + 1 && SERVE_ORDINAL == 101, "total %d", operator.count())
 	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[BASE_COUNT - 1] == "noko.workflow.continue", "last base ID")
-	// The extension: exact address, position and public effect, then uniqueness across all 152.
+	// The extension: exact address, position and public effect, then uniqueness across all 159.
 	expect(WORKER_ORDINAL == BASE_COUNT + 7 && WORKER_ORDINAL + 4 == STORAGE_ORDINAL, "worker entries do not precede storage")
 	expect(operator.group_title(.Worker) == "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)", "worker group title")
 	last_entry, last_ok := operator.at(118)
@@ -540,7 +551,7 @@ main :: proc() {
 	buf := make([]u8, size)
 	out, ok := operator.render_root(buf)
 	expect(ok && len(out) == size, "exact storage must render")
-	// Each of the 152 blocks appears once, in static order.
+	// Each of the 159 blocks appears once, in static order.
 	cursor := 0
 	for id in all_ids {
 		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)
