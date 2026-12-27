@@ -60,6 +60,7 @@ Note_Fake :: struct {
 	count:           int,
 	writes:          int,
 	write_error:     posix.Errno,
+	frame_fault:     Note_Frame_Fault,
 }
 
 @(private = "file")
@@ -109,7 +110,26 @@ note_fake_write :: proc(ctx: rawptr, fd: posix.FD, data: []u8) -> (int, posix.Er
 		armed := NOTE_ARMED
 		posix.write(posix.STDOUT_FILENO, raw_data(armed), len(armed))
 	}
-	wrote := int(posix.write(fd, raw_data(data), uint(len(data))))
+	bytes := data
+	bad: [6]u8
+	switch f.frame_fault {
+	case .None, .EOF:
+	case .Substitute:
+		bad = {'y', 'y', 'y', 'y', '!', 0}
+		bytes = bad[:5]
+	case .Misplaced:
+		bad = {'y', 'y', '\n', 'y', 'y', 0}
+		bytes = bad[:5]
+	case .Missing:
+		bytes = data[:4]
+	case .Extra:
+		bad = {'y', 'y', 'y', 'y', '\n', '!'}
+		bytes = bad[:6]
+	case .Empty_EOF:
+		bytes = nil
+	}
+	wrote := int(posix.write(fd, raw_data(bytes), uint(len(bytes))))
+	if wrote == len(bytes) {wrote = len(data)}
 	f.write_error = wrote < 0 ? posix.errno() : .NONE
 	return wrote, f.write_error
 }
@@ -143,32 +163,114 @@ note_settings :: proc(fd: posix.FD) -> [2]c.int {
 // One byte through the pipe. macOS adds a flag to a descriptor at its first
 // write, so settings are compared only after one.
 @(private = "file")
-note_prime :: proc(ends: [2]posix.FD) -> bool {
+note_prime :: proc(ends: [2]posix.FD, write: Note_Write = note_write) -> bool {
 	byte := [1]u8{'.'}
-	if posix.write(ends[1], raw_data(byte[:]), 1) != 1 {return false}
+	if wrote, _ := write(ends[1], byte[:]); wrote != 1 {return false}
 	return posix.read(ends[0], raw_data(byte[:]), 1) == 1
 }
 
-// Takes what is in the pipe now and counts the bytes that are 'y'. ok means that
-// it ended at an empty pipe, not at an error or at the bound.
 @(private = "file")
-note_drain :: proc(fd: posix.FD) -> (total, marks: int, ok: bool) {
+Note_End :: enum {Failed, Live, EOF}
+
+// Compare the frame across reads. A live pipe must end at EAGAIN.
+@(private = "file")
+note_drain :: proc(fd: posix.FD, expected := "", chunk := 4096) -> (total, marks: int, end: Note_End, exact: bool) {
 	if !note_nonblock(fd, true) {return}
+	matches := true
 	buffer: [4096]u8
 	for _ in 0 ..< NOTE_TRIES {
-		got := int(posix.read(fd, raw_data(buffer[:]), len(buffer)))
+		got := int(posix.read(fd, raw_data(buffer[:]), uint(min(chunk, len(buffer)))))
 		if got > 0 {
-			total += got
 			for byte in buffer[:got] {
 				if byte == 'y' {marks += 1}
+				if total >= len(expected) || byte != expected[total] {matches = false}
+				total += 1
 			}
 			continue
 		}
-		ok = got == 0 || posix.errno() == .EAGAIN
+		if got < 0 && posix.errno() == .EINTR {continue}
+		if got == 0 {end = .EOF}
+		else if posix.errno() == .EAGAIN {end = .Live}
+		exact = matches && total == len(expected)
 		return
 	}
 	return
 }
+
+@(private = "file")
+Note_Role :: enum {Reader, Writer, Duplicate}
+
+@(private = "file")
+Note_Pipe :: struct {
+	ends:        [2]posix.FD,
+	duplicate:   posix.FD,
+	acquired:   bit_set[Note_Role],
+	consumed:   bit_set[Note_Role],
+	os_failed:  bit_set[Note_Role],
+	failed:     bit_set[Note_Role],
+	injected:   bit_set[Note_Role],
+	close_order: [Note_Role]int,
+	clock, joined: int,
+}
+
+@(private = "file")
+note_open :: proc(p: ^Note_Pipe) -> bool {
+	p^ = {ends = {-1, -1}, duplicate = -1}
+	if posix.pipe(&p.ends) != .OK {return false}
+	p.acquired = {.Reader, .Writer}
+	return true
+}
+
+@(private = "file")
+note_dup :: proc(p: ^Note_Pipe, refuse := false) -> bool {
+	p.duplicate = -1 if refuse else posix.dup(p.ends[1])
+	if p.duplicate < 0 {return false}
+	p.acquired += {.Duplicate}
+	return true
+}
+
+@(private = "file")
+note_close :: proc(p: ^Note_Pipe, role: Note_Role) -> bool {
+	slot := &p.duplicate
+	switch role {
+	case .Reader: slot = &p.ends[0]
+	case .Writer: slot = &p.ends[1]
+	case .Duplicate:
+	}
+	fd := slot^
+	if fd < 0 {return true}
+	slot^ = -1
+	p.consumed += {role}
+	p.clock += 1
+	p.close_order[role] = p.clock
+	released := posix.close(fd) == .OK
+	if !released {p.os_failed += {role}}
+	if !released || role in p.injected {
+		p.failed += {role}
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+note_finalize :: proc(p: ^Note_Pipe) {
+	for role in Note_Role {_ = note_close(p, role)}
+}
+
+@(private = "file")
+note_closed_ok :: proc(p: ^Note_Pipe) -> bool {
+	return p.failed == {} && p.consumed == p.acquired
+}
+
+@(private = "file")
+note_cleanup :: proc(t: ^testing.T, p: ^Note_Pipe) {
+	note_finalize(p)
+	testing.expectf(t, note_closed_ok(p), "pipe close failed: %v (OS: %v), acquired %v, consumed %v",
+		p.failed, p.os_failed, p.acquired, p.consumed)
+}
+
+@(private = "file")
+Note_Frame_Fault :: enum {None, Substitute, Misplaced, Missing, Extra, EOF, Empty_EOF}
 
 @(private = "file")
 Note_Write :: proc(fd: posix.FD, data: []u8) -> (int, posix.Errno)
@@ -315,6 +417,17 @@ note_launch :: proc(job: Note_Job, read_end: posix.FD, held: bool, limit: time.D
 	return prompt, true
 }
 
+// lifetime: p and the job's pointees are borrowed through note_launch's join.
+@(private = "file")
+note_pipe_launch :: proc(p: ^Note_Pipe, job: Note_Job, held: bool, limit: time.Duration, refused := false) -> (prompt, ran: bool) {
+	prompt, ran = note_launch(job, p.ends[0], held, limit, refused)
+	if ran {
+		p.clock += 1
+		p.joined = p.clock
+	}
+	return
+}
+
 @(private = "file")
 note_lock_is_free :: proc(t: ^testing.T) {
 	if testing.expect(t, sync.mutex_try_lock(&spec_matrix_note_lock), "the lock stayed held") {
@@ -337,25 +450,25 @@ note_live_readers :: proc(t: ^testing.T) {
 		{false, true, false, 0, long, false}, // a line larger than any pipe
 	}
 	for row, index in rows {
-		ends: [2]posix.FD
-		if !testing.expect(t, posix.pipe(&ends) == .OK) {return}
-		defer posix.close(ends[0])
-		defer posix.close(ends[1])
+		pipe: Note_Pipe
+		if !testing.expect(t, note_open(&pipe)) {return}
+		defer note_cleanup(t, &pipe)
+		ends := pipe.ends
 		reads := 0
 		if !testing.expectf(t, note_prepare(ends, row, note_write, &reads), "row %d: setup", index) {return}
-		copied := posix.dup(ends[1])
-		if !testing.expect(t, copied >= 0) {return}
-		defer posix.close(copied)
+		if !testing.expect(t, note_dup(&pipe)) {return}
+		copied := pipe.duplicate
 		before := note_settings(ends[1])
 		result: Note_Result
-		prompt, ran := note_launch({fd = ends[1], text = row.text, result = &result}, ends[0], false, NOTE_RESCUE)
+		prompt, ran := note_pipe_launch(&pipe, {fd = ends[1], text = row.text, result = &result}, false, NOTE_RESCUE)
 		testing.expectf(t, ran && prompt, "row %d waited for its reader", index)
 		testing.expectf(t, result.taken == row.taken, "row %d: taken %v", index, result.taken)
 		testing.expectf(t, note_settings(ends[1]) == before, "row %d: the settings changed", index)
 		testing.expectf(t, note_settings(copied) == before, "row %d: the shared settings changed", index)
-		total, marks, drained := note_drain(ends[0])
-		testing.expect(t, drained)
+		total, marks, drained, frame := note_drain(ends[0], "yyyy\n")
+		testing.expect_value(t, drained, Note_End.Live)
 		if row.taken {
+			testing.expect(t, frame, "live note frame equality")
 			testing.expect_value(t, total, len(row.text) + 1)
 			testing.expect_value(t, marks, len(row.text))
 		} else if !row.full {
@@ -372,32 +485,32 @@ note_live_readers :: proc(t: ^testing.T) {
 // reported, joined and leaves the lock free.
 @(private = "file")
 note_setup_and_lock_controls :: proc(t: ^testing.T) {
-	broken: [2]posix.FD
-	if !testing.expect(t, posix.pipe(&broken) == .OK) {return}
-	defer posix.close(broken[0])
-	defer posix.close(broken[1])
+	setup: Note_Pipe
+	if !testing.expect(t, note_open(&setup)) {return}
+	defer note_cleanup(t, &setup)
+	broken := setup.ends
 	failing: Note_Write = proc(fd: posix.FD, data: []u8) -> (int, posix.Errno) {return -1, .EIO}
 	reads := 0
 	testing.expect(t, !note_prepare(broken, {full = true, blocking = true, room = 1024}, failing, &reads))
 	testing.expect_value(t, reads, 0)
 	testing.expect(t, note_is(broken[1], true))
 
-	ends: [2]posix.FD
-	if !testing.expect(t, posix.pipe(&ends) == .OK) {return}
-	defer posix.close(ends[0])
-	defer posix.close(ends[1])
+	pipe: Note_Pipe
+	if !testing.expect(t, note_open(&pipe)) {return}
+	defer note_cleanup(t, &pipe)
+	ends := pipe.ends
 
 	// Another lane holds the stream: the line is dropped unaided.
 	dropped: Note_Result
 	sync.mutex_lock(&spec_matrix_note_lock)
-	prompt, ran := note_launch({fd = ends[1], text = "yyyy", result = &dropped}, ends[0], true, NOTE_RESCUE)
+	prompt, ran := note_pipe_launch(&pipe, {fd = ends[1], text = "yyyy", result = &dropped}, true, NOTE_RESCUE)
 	testing.expect(t, ran && prompt && !dropped.taken)
 	note_lock_is_free(t)
 
 	// A lane that waits for the lock is not prompt, although the rescue ends it.
 	stuck: Note_Result
 	sync.mutex_lock(&spec_matrix_note_lock)
-	prompt, ran = note_launch({fd = ends[1], waits = true, result = &stuck}, ends[0], true, NOTE_HELD_WAIT)
+	prompt, ran = note_pipe_launch(&pipe, {fd = ends[1], waits = true, result = &stuck}, true, NOTE_HELD_WAIT)
 	testing.expect(t, ran && !prompt)
 	testing.expect_value(t, stuck.entered, u32(1))
 	testing.expect_value(t, stuck.done, u32(1))
@@ -406,12 +519,12 @@ note_setup_and_lock_controls :: proc(t: ^testing.T) {
 	// No thread: the lock is given back too.
 	none: Note_Result
 	sync.mutex_lock(&spec_matrix_note_lock)
-	_, ran = note_launch({fd = ends[1], text = "yyyy", result = &none}, ends[0], true, NOTE_RESCUE, true)
+	_, ran = note_pipe_launch(&pipe, {fd = ends[1], text = "yyyy", result = &none}, true, NOTE_RESCUE, true)
 	testing.expect(t, !ran)
 	note_lock_is_free(t)
 
-	total, _, drained := note_drain(ends[0])
-	testing.expect(t, drained)
+	total, _, drained, _ := note_drain(ends[0])
+	testing.expect_value(t, drained, Note_End.Live)
 	testing.expect_value(t, total, 0)
 }
 
@@ -433,10 +546,10 @@ note_refused_calls :: proc(t: ^testing.T) {
 		{{refuse_quiet = true}, false, {.Protect, .Nonblock, .Write, .Restore_Flags, .Restore_Quiet}, {true, false}},
 	}
 	for row, index in rows {
-		ends: [2]posix.FD
-		if !testing.expect(t, posix.pipe(&ends) == .OK) {return}
-		defer posix.close(ends[0])
-		defer posix.close(ends[1])
+		pipe: Note_Pipe
+		if !testing.expect(t, note_open(&pipe)) {return}
+		defer note_cleanup(t, &pipe)
+		ends := pipe.ends
 		if !testing.expect(t, note_prime(ends)) {return}
 		before := note_settings(ends[1])
 		fake := row.fake
@@ -447,8 +560,10 @@ note_refused_calls :: proc(t: ^testing.T) {
 		testing.expectf(t, (after[0] == before[0]) == row.restored[0], "row %d: flags", index)
 		testing.expectf(t, (after[1] == before[1]) == row.restored[1], "row %d: protection", index)
 		// Without the write there is nothing in the pipe, with it the whole line.
-		total, _, drained := note_drain(ends[0])
-		testing.expect(t, drained)
+		expected := "yyyy\n" if fake.writes > 0 else ""
+		total, _, drained, frame := note_drain(ends[0], expected)
+		testing.expect(t, frame, "refused call frame equality")
+		testing.expect_value(t, drained, Note_End.Live)
 		testing.expect_value(t, total, fake.writes > 0 ? 5 : 0)
 		note_lock_is_free(t)
 	}
@@ -468,27 +583,30 @@ note_closed_reader :: proc(t: ^testing.T, unprotected: bool) {
 	previous := posix.signal(.SIGPIPE, auto_cast posix.SIG_DFL)
 	defer posix.signal(.SIGPIPE, previous)
 
-	ends: [2]posix.FD
-	if !testing.expect(t, posix.pipe(&ends) == .OK) {return}
-	defer posix.close(ends[1])
+	pipe: Note_Pipe
+	if !testing.expect(t, note_open(&pipe)) {return}
+	defer note_cleanup(t, &pipe)
+	ends := pipe.ends
 	primed := note_prime(ends)
-	copied := posix.dup(ends[1])
-	defer if copied >= 0 {posix.close(copied)}
+	duplicated := note_dup(&pipe)
+	copied := pipe.duplicate
 	// The only read end: after this close the pipe has no reader.
-	closed := posix.close(ends[0]) == .OK
-	if !testing.expect(t, primed && copied >= 0 && closed) {return}
+	closed := note_close(&pipe, .Reader)
+	if !testing.expect(t, primed && duplicated && closed) {return}
 	before := note_settings(ends[1])
 	if !testing.expect(t, before[0] >= 0 && before[1] == 0 && note_is(ends[1], true)) {return}
 
 	fake := Note_Fake{unprotected = unprotected}
 	result: Note_Result
-	prompt, ran := note_launch({fd = ends[1], text = "yyyy", ops = note_ops(&fake), result = &result}, -1, false, NOTE_RESCUE)
+	prompt, ran := note_pipe_launch(&pipe, {fd = ends[1], text = "yyyy", ops = note_ops(&fake), result = &result}, false, NOTE_RESCUE)
 	// The control does not get here: the write ended the process.
 	ok := testing.expect(t, !unprotected, "the unprotected write raised no SIGPIPE")
 	ok &= testing.expect(t, ran && prompt && !result.taken)
 	ok &= testing.expect_value(t, fake.writes, 1)
 	ok &= testing.expect_value(t, fake.write_error, posix.Errno.EPIPE)
 	ok &= testing.expect(t, note_settings(ends[1]) == before && note_settings(copied) == before)
+	note_finalize(&pipe)
+	ok &= note_closed_ok(&pipe)
 	if ok {
 		line := NOTE_CLOSED
 		posix.write(posix.STDOUT_FILENO, raw_data(line), len(line))
@@ -504,11 +622,100 @@ a_lane_note_never_waits_for_its_reader :: proc(t: ^testing.T) {
 		note_live_readers(t)
 		note_setup_and_lock_controls(t)
 		note_refused_calls(t)
+		note_frame_controls(t)
+		note_close_controls(t)
 	case "closed":
 		note_closed_reader(t, false)
 	case "unprotected":
 		note_closed_reader(t, true)
 	case:
 		testing.expectf(t, false, "unknown %s: %q", NOTE_MODE, mode)
+	}
+}
+
+@(private = "file")
+note_frame_controls :: proc(t: ^testing.T) {
+	for fault in Note_Frame_Fault {
+		pipe: Note_Pipe
+		if !testing.expect(t, note_open(&pipe)) {return}
+		defer note_cleanup(t, &pipe)
+		if !testing.expect(t, note_dup(&pipe)) {return}
+		fake := Note_Fake{frame_fault = fault}
+		result: Note_Result
+		prompt, ran := note_pipe_launch(&pipe, {fd = pipe.ends[1], text = "yyyy", ops = note_ops(&fake), result = &result}, false, NOTE_RESCUE)
+		testing.expect(t, prompt && ran && result.taken && fake.writes == 1)
+		eof := fault == .EOF || fault == .Empty_EOF
+		if eof {
+			testing.expect(t, note_close(&pipe, .Writer))
+			testing.expect(t, note_close(&pipe, .Duplicate))
+		}
+		total, marks, end, exact := note_drain(pipe.ends[0], "yyyy\n", 2)
+		testing.expect_value(t, end, .EOF if eof else Note_End.Live)
+		testing.expectf(t, exact == (fault == .None || fault == .EOF), "%v: frame equality", fault)
+		testing.expect_value(t, end == .Live && exact, fault == .None)
+		if fault == .Substitute || fault == .Misplaced {
+			// Both pass the old length and mark assertions on the same bytes.
+			testing.expect_value(t, total, 5)
+			testing.expect_value(t, marks, 4)
+		}
+	}
+}
+
+@(private = "file")
+note_close_controls :: proc(t: ^testing.T) {
+	Setup :: enum {Priming, Fill_Refused, Dup_Refused, No_Thread, Rescue, Refused_Write, Closed_Reader}
+	for setup in Setup {
+		for role in Note_Role {
+			if role == .Duplicate && setup != .Closed_Reader && setup != .Rescue {continue}
+			pipe: Note_Pipe
+			if !testing.expect(t, note_open(&pipe)) {return}
+			defer note_finalize(&pipe)
+			pipe.injected = {role}
+			result: Note_Result
+			fail_write: Note_Write = proc(fd: posix.FD, data: []u8) -> (int, posix.Errno) {return -1, .EIO}
+			switch setup {
+			case .Priming:
+				testing.expect(t, !note_prime(pipe.ends, fail_write))
+			case .Fill_Refused:
+				reads := 0
+				testing.expect(t, !note_prepare(pipe.ends, {full = true, blocking = true, room = 1024}, fail_write, &reads))
+				testing.expect_value(t, reads, 0)
+			case .Dup_Refused:
+				testing.expect(t, !note_dup(&pipe, true))
+			case .No_Thread:
+				_, ran := note_pipe_launch(&pipe, {fd = pipe.ends[1], text = "yyyy", result = &result}, false, NOTE_RESCUE, true)
+				testing.expect(t, !ran)
+			case .Rescue:
+				if !testing.expect(t, note_dup(&pipe)) {return}
+				sync.mutex_lock(&spec_matrix_note_lock)
+				prompt, ran := note_pipe_launch(&pipe, {fd = pipe.ends[1], waits = true, result = &result}, true, NOTE_HELD_WAIT)
+				testing.expect(t, ran && !prompt)
+				note_lock_is_free(t)
+			case .Refused_Write, .Closed_Reader:
+				if !testing.expect(t, note_prime(pipe.ends)) {return}
+				fake := Note_Fake{refuse_protect = setup == .Refused_Write}
+				if setup == .Closed_Reader {
+					if !testing.expect(t, note_dup(&pipe)) {return}
+					testing.expect_value(t, note_close(&pipe, .Reader), role != .Reader)
+				}
+				prompt, ran := note_pipe_launch(&pipe, {fd = pipe.ends[1], text = "yyyy", ops = note_ops(&fake), result = &result}, false, NOTE_RESCUE)
+				testing.expect(t, prompt && ran && !result.taken)
+				if setup == .Closed_Reader {testing.expect_value(t, fake.write_error, posix.Errno.EPIPE)}
+			}
+			note_finalize(&pipe)
+			testing.expectf(t, !note_closed_ok(&pipe), "%v: close error of %v was ignored", setup, role)
+			testing.expect_value(t, pipe.failed, pipe.injected)
+			testing.expect_value(t, pipe.os_failed, {})
+			testing.expect_value(t, pipe.consumed, pipe.acquired)
+			testing.expect(t, pipe.ends == {-1, -1} && pipe.duplicate == -1)
+			count := pipe.clock
+			note_finalize(&pipe)
+			testing.expect(t, pipe.clock == count, "no descriptor closed twice")
+			if pipe.joined != 0 {
+				testing.expect(t, pipe.close_order[.Writer] > pipe.joined)
+				if .Duplicate in pipe.acquired {testing.expect(t, pipe.close_order[.Duplicate] > pipe.joined)}
+				testing.expect_value(t, pipe.close_order[.Reader] < pipe.joined, setup == .Closed_Reader)
+			}
+		}
 	}
 }

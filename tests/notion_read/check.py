@@ -21,11 +21,14 @@ import pty
 import random
 import select
 import signal
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import traceback
 
@@ -461,6 +464,236 @@ def request_lines(server):
     return [(q["method"], q["path"]) for q in server.requests]
 
 
+class LateHandlerError(Exception):
+    """Sentinel raised after a lifecycle probe has sent its entire reply."""
+
+
+class NotionReplySocket:
+    """Keep the shared sender's framing and check its TLS shutdown."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.allow_disconnect = False
+
+    def sendall(self, data):
+        self.conn.sendall(data)
+
+    def unwrap(self):
+        try:
+            self.conn.unwrap()
+        except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
+            # The peer may close as soon as it has the framed response.
+            return
+        except (OSError, ValueError):
+            # The shared sender ignores ordinary socket shutdown exceptions.
+            raise AssertionError("unexpected Notion TLS shutdown failure") from None
+
+
+class NotionActions:
+    def __init__(self, actions, select):
+        self.actions, self.select = actions, select
+
+    def __len__(self):
+        return len(self.actions)
+
+    def __getitem__(self, index):
+        return self.select(self.actions[index])
+
+
+class NotionServer(Server):
+    """Case-owned listener and workers with sanitized errors at the case boundary."""
+
+    def __init__(self, *args, **kwargs):
+        self.failures = []
+        self.failure_lock = threading.Lock()
+        self.worker = threading.local()
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            if getattr(self, "listener", None) is not None:
+                self.listener.close()
+            raise
+
+    def start_worker(self, raw):
+        worker = threading.Thread(target=self._serve, args=(raw,))
+        self.threads.append(worker)
+        try:
+            worker.start()
+        except BaseException:
+            if worker.ident is None:
+                self.threads.pop()
+            raise
+
+    def failure(self, phase):
+        # Neither the exception nor its arguments are safe to report.
+        with self.failure_lock:
+            self.failures.append(phase)
+
+    def _accept(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    raw, _ = self.listener.accept()
+                except TimeoutError:
+                    continue
+                if self.stop.is_set():
+                    raw.close()
+                    break
+                with self.lock:
+                    self.connections += 1
+                try:
+                    self.start_worker(raw)
+                except BaseException:
+                    raw.close()
+                    raise
+        except BaseException:
+            self.failure("accept or start")
+
+    @property
+    def script(self):
+        script = self._script
+        if not hasattr(self.worker, "reply"):
+            return script
+        if not callable(script):
+            return NotionActions(script, self.select_action)
+
+        def guarded(request):
+            try:
+                return self.select_action(script(request))
+            except BaseException:
+                raise AssertionError("Notion script failed") from None
+
+        return guarded
+
+    def select_action(self, action):
+        self.worker.reply.allow_disconnect = any(
+            key in action for key in ("cut_after", "silent", "close", "allow_disconnect"))
+        return action
+
+    @script.setter
+    def script(self, value):
+        self._script = value
+
+    def _serve(self, raw):
+        phase = "handshake"
+        try:
+            with raw:
+                raw.settimeout(20)
+                if self.silent_handshake:
+                    self._announce()
+                    self.stop.wait(15)
+                    return
+                with self.context.wrap_socket(raw, server_side=True) as conn:
+                    phase = "request"
+                    request = self._read(conn)
+                    if request is not None:
+                        phase = "answer or script"
+                        self.worker.reply = NotionReplySocket(conn)
+                        self._answer(self.worker.reply, request)
+        except LateHandlerError:
+            self.failure("late handler sentinel")
+        except (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError):
+            # A cancelled or cut request may leave before sending a request.
+            if phase == "answer or script" and not self.worker.reply.allow_disconnect:
+                self.failure(phase)
+        except ssl.SSLError as error:
+            if phase != "handshake" or error.reason not in ("SSLV3_ALERT_BAD_CERTIFICATE", "TLSV1_ALERT_UNKNOWN_CA"):
+                self.failure(phase)
+        except BaseException:
+            self.failure(phase)
+
+    def join_owned(self, worker, phase):
+        worker.join(30)
+        if worker.is_alive():
+            self.failure(phase)
+            # The fixture remains owned until even a late worker has exited.
+            worker.join()
+
+    def close(self):
+        self.stop.set()
+        self.join_owned(self.acceptor, "acceptor deadline")
+        try:
+            self.listener.close()
+        except OSError:
+            self.failure("listener close")
+        for worker in self.threads:
+            self.join_owned(worker, "handler deadline")
+            if worker.is_alive():
+                self.failure("handler still live after join")
+        if self.failures:
+            raise AssertionError("Notion server: " + ", ".join(self.failures))
+
+
+def held_handler(c, invoke, action, check, *, body_raises=False, late=False):
+    """Hold a real handler after its reply. A controller releases it at join."""
+    holding, entered_join, returned, release, done, wake = (threading.Event() for _ in range(6))
+    observations = []
+    server = c.server(script=[action])
+    answer_request = server._answer
+
+    def hold(conn, request):
+        answer_request(conn, request)
+        holding.set()
+        try:
+            require(release.wait(30), "held handler release deadline")
+            if late:
+                raise LateHandlerError()
+        finally:
+            done.set()
+
+    server._answer = hold
+    join_owned = server.join_owned
+
+    def observe_join(worker, phase):
+        if worker is not server.acceptor:
+            entered_join.set()
+            wake.set()
+        join_owned(worker, phase)
+
+    server.join_owned = observe_join
+
+    def controller():
+        try:
+            observed = wake.wait(30)
+            observations.append(observed and entered_join.is_set() and not returned.is_set() and not done.is_set())
+        finally:
+            release.set()
+
+    control = threading.Thread(target=controller)
+    caught = None
+    try:
+        with server:
+            check(invoke(server))
+            require(holding.wait(30), "handler never held its response")
+            control.start()
+            if body_raises:
+                raise ValueError("case body sentinel")
+    except Exception as error:
+        caught = error
+    finally:
+        exited_with_done = done.is_set()
+        returned.set()
+        wake.set()
+        release.set()
+        if control.ident is not None:
+            control.join()
+        for worker in server.threads:
+            worker.join()
+    require(observations == [True] and exited_with_done, "Notion case returned before joining its held handler")
+    require(server.listener.fileno() == -1 and not server.acceptor.is_alive()
+            and all(not worker.is_alive() for worker in server.threads), "Notion case left a live server owner")
+    if late:
+        require(isinstance(caught, AssertionError) and "late handler sentinel" in str(caught), "late error was lost")
+        require(isinstance(caught.__context__, ValueError) and str(caught.__context__) == "case body sentinel",
+                "body error was lost")
+    elif caught is not None:
+        raise caught
+    with c.server(script=[action]) as fresh:
+        equal((fresh.requests, fresh.connections, fresh.failures), ([], 0, []), "fresh Notion case")
+        check(invoke(fresh))
+    equal((len(server.requests), len(fresh.requests)), (1, 1), "separate Notion case requests")
+
+
 class Case:
     def __init__(self, run, name):
         self.run, self.name = run, name
@@ -475,7 +708,7 @@ class Case:
         self.spawn = subprocess.run  # replaced only by diagnostics_are_clean
 
     def server(self, host=API, script=None):
-        return Server(*self.run.pki[host].leaves["good"], script=script, arrived=self.dir / "arrived")
+        return NotionServer(*self.run.pki[host].leaves["good"], script=script, arrived=self.dir / "arrived")
 
     def environment(self, home):
         return {"HOME": str(home), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
@@ -583,6 +816,12 @@ def reads(c):
     equal(server.requests[0]["path"], f"/v1/data_sources/{ID}/query", "query path")
     equal(server.requests[0]["body"], b'{"filter":{"n":100000000000000000000},"sorts":[]}', "query body")
     check_read_headers(server, post=True)
+    invoke = lambda server: c.notion("page", arguments(id=ID), servers={API: server})
+    held_handler(c, invoke, answer({"object": "page"}),
+                 lambda r: equal(r.data, {"page": {"object": "page"}}, "held read reply"))
+    held_handler(c, invoke, answer({"message": "no"}, 403), lambda r: r.error("FORBIDDEN", 6))
+    held_handler(c, invoke, answer({"object": "page"}),
+                 lambda r: equal(r.code, 0, "read before the late error"), body_raises=True, late=True)
 
 
 SPECIALS = ['"', "\\", "/", "\n", "\t", "\b", "\x00", "\x1b", "\x7f", "\x85", "\x9b", "\u200e", "\u200f", "\u2028",
@@ -930,12 +1169,13 @@ def sizes(c):
     limit = 16 * 1024 * 1024
     r, _ = c.serve([answer(body(limit))], "page", arguments(id=ID))
     equal((r.code, len(r.data["page"]["a"])), (0, limit - 8), "16 MiB")
-    r, _ = c.serve([answer(body(limit + 1))], "page", arguments(id=ID))
+    r, _ = c.serve([answer(body(limit + 1), allow_disconnect=True)], "page", arguments(id=ID))
     r.error("TOO_LARGE", 6)
     limit = 20 * 1024 * 1024
     r, _ = download_once(c, "downloadBlockFile", block("file", FILE_URL), [reply(200, bytes(limit))])
     equal(r.data["downloadBlockFile"]["byteCount"], limit, "20 MiB")
-    r, _ = download_once(c, "downloadBlockFile", block("file", FILE_URL), [reply(200, bytes(limit + 1))])
+    r, _ = download_once(c, "downloadBlockFile", block("file", FILE_URL),
+                         [reply(200, bytes(limit + 1), allow_disconnect=True)])
     r.error("TOO_LARGE", 6)
 
 

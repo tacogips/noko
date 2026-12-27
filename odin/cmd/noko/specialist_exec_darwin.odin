@@ -77,9 +77,11 @@ spec_stopping :: proc(hooks: ^Spec_Faults) -> bool {
 // reads. No step keeps a hook or an argument of one after the call returns.
 @(private)
 Spec_Faults :: struct {
-	plans:        mem.Allocator, // compiles the plans of a preflight
-	message:      mem.Allocator, // decodes and fills the message of a job
-	workflow:     mem.Allocator, // decodes the workflow name of a payload
+	plans:              mem.Allocator, // compiles the plans of a preflight
+	message:            mem.Allocator, // decodes and fills the message of a job
+	workflow:           mem.Allocator, // decodes the workflow name of a payload
+	failed_reason:      mem.Allocator, // formats the diagnostic after failed settlement
+	before_final_renew: proc(), // observes the Matrix pass's forced renewal
 	before_claim: proc(dispatch_id: string),
 	cancel_read:  host.Cancel_Read, // the reads of the settlement only
 	settle:       proc(store: ^host.Store, limit: i64) -> (i64, host.Status), // after the jobs of a pass
@@ -436,7 +438,7 @@ spec_answer :: proc(result: []u8) -> string {
 // How one dispatch ended. The zero value is the worst case.
 @(private)
 Spec_End :: enum {
-	Broken, // the store failed or the lease is lost
+	Broken, // fatal store, lease or memory failure
 	Refused, // nothing was started
 	Failed,
 	Cancelled,
@@ -521,9 +523,13 @@ spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dis
 		return task_id, .Cancelled, CANCELLED_REASON
 	case .Failed:
 		if reason == "" {
-			// An empty reason would read as success, so a lost one is named whole.
-			text, error := strings.concatenate({INCOMPLETE_REASON, ": ", flowrun.code_text(result.code)}, context.temp_allocator)
-			reason = text if error == nil && text != "" else INCOMPLETE_REASON
+			allocator := context.temp_allocator
+			if hooks := ctx.specialist_test_hooks; hooks != nil && hooks.failed_reason.procedure != nil {
+				allocator = hooks.failed_reason
+			}
+			text, error := strings.concatenate({INCOMPLETE_REASON, ": ", flowrun.code_text(result.code)}, allocator)
+			if error != nil || text == "" {return task_id, .Broken, INCOMPLETE_REASON}
+			reason = text
 		}
 		return task_id, .Failed, reason
 	case .Completed:
@@ -772,6 +778,7 @@ spec_matrix_jobs :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Le
 	if ctx.specialist_test_hooks != nil && ctx.specialist_test_hooks.settle != nil {settle = ctx.specialist_test_hooks.settle}
 	if _, settled := settle(store, -1); settled != .Ok {return reason if reason != "" else job_status_text(settled)}
 	// Nothing is sent for a lost lease.
+	if hooks := ctx.specialist_test_hooks; hooks != nil && hooks.before_final_renew != nil {hooks.before_final_renew()}
 	if !spec_lease_renew(lease, true) {return reason if reason != "" else job_status_text(.Lease_Held)}
 	sent := deliver(data)
 	return reason if reason != "" else sent

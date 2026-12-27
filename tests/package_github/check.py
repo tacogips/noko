@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -232,12 +233,12 @@ class Case:
     def environment(self):
         return {"HOME": str(self.home), "TMPDIR": str(self.tmp), "PATH": "/usr/bin:/bin"}
 
-    def drive(self, hub, *args):
+    def drive(self, hub, *args, cut_published=False):
         self.calls += 1
         grants = [{"host": SITE, "port": hub.site.port}, {"host": FILES, "port": hub.files.port}]
         config = self.dir / f"config-{self.calls}.json"
         config.write_text(json.dumps({"cwd": str(self.project), "home": str(self.home), "db": str(self.database),
-                                      "grants": grants, "roots": self.run.roots}))
+                                      "grants": grants, "roots": self.run.roots, "cut_published": cut_published}))
         done = subprocess.run([str(self.run.driver), str(config), *args], cwd=self.project, env=self.environment(),
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
         require(done.returncode != 70 and done.returncode >= 0, f"driver exit {done.returncode}: {done.stderr[-800:]!r}")
@@ -313,6 +314,56 @@ def whole_repository(c):
         code, stdout, stderr = c.noko("run", "tool")
         equal((code, stderr), (0, ""), "package run")
         equal(json.loads(stdout)["terminal"]["cause"], "succeeded", "installed run")
+    published_download(c)
+
+
+def published_download(c):
+    c.use("published-download")
+    with Hub(c.run) as hub:
+        paths = (["/owner/repo/archive/HEAD.zip"], ["/owner/repo/zip/HEAD"])
+        c.refused(hub, NOT_FOUND, "install", BASE)
+        equal(hub.paths(), (paths[0], []), "prepublication refusal")
+        repo, revision, digest = publish(c, hub)
+        archive = repo.archive("repo", "HEAD")
+        hub.bytes["owner/repo", "HEAD"] = archive
+        before = c.state()
+        hub.forget()
+        result = c.drive(hub, "install", BASE, cut_published=True)
+        equal(hub.paths(), paths, "published download requests")
+        require("; an unverified directory was left at " in result.err, "published download recovery diagnostic")
+        stages = c.leftovers()
+        equal(len(stages), 1, "retained published stage")
+        stage = c.tmp / stages[0]
+        source = stage / "source.zip"
+        equal((result.code, result.out, result.err), (
+            1, "", "package: the GitHub download was saved but its folder was not synced; "
+            f"it may be lost in a crash; an unverified directory was left at {stage}\n"), "published download refusal")
+
+        def retained():
+            directory = stage.lstat()
+            require(stat.S_ISDIR(directory.st_mode), "retained stage is a real directory")
+            equal([p.name for p in stage.iterdir()], ["source.zip"], "retained stage contents")
+            saved = source.lstat()
+            require(stat.S_ISREG(saved.st_mode), "retained ZIP is a regular file")
+            equal(source.read_bytes(), archive, "retained ZIP bytes")
+            return directory.st_dev, directory.st_ino, saved.st_dev, saved.st_ino
+
+        identity = retained()
+        equal(c.state(), before, "published refusal preserves package state")
+        require(not (c.store / ".pkg-txn.json").exists(), "published refusal left a journal")
+
+        hub.forget()
+        c.use("published-download")
+        result = c.drive(hub, "install", BASE)
+        equal((result.code, result.out, result.err), (0, f"installed tool 1.0.0 {digest}\n", ""), "retry after reopen")
+        equal(hub.paths(), paths, "retry fetches a fresh ZIP")
+        c.locked("tool", lock_entry("tool", digest, revision, BASE + ".git"))
+        equal(sorted((row[2], row[4]) for row in c.rows()[1]), [("tool", "tool")], "retry workflow rows")
+        code, listed, err = c.noko("list")
+        equal((code, err), (0, ""), "shipped package list after retry")
+        require("tool" in listed, "shipped package list contains the installed package")
+        equal(c.leftovers(), stages, "retry leaves only the original stage")
+        equal(retained(), identity, "retry preserves the original stage and ZIP identities")
 
 
 def one_folder(c):

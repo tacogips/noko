@@ -103,9 +103,44 @@ two_page_pdf :: proc(a: runtime.Allocator) -> []u8 {
 	return out
 }
 
+Pin_Lock_Setup :: enum {Row, Memory, Damage, None}
+
+// The other host test files retain these strings through their temporary arena.
+// A failed allocation produces an empty digest, which cannot match a pin.
 hex_of :: proc(d: Digest) -> string {
-	buf := make([]u8, 2 * DIGEST_BYTES, context.temp_allocator)
+	buf, failed := make([]u8, 2 * DIGEST_BYTES, context.temp_allocator)
+	if failed != nil || len(buf) != 2 * DIGEST_BYTES {return ""}
 	return hex_encode(d, buf)
+}
+
+// Returns an exact owned copy on success. The caller deletes it with allocator.
+damaged_lock :: proc(r: catalog.Registration, allocator: mem.Allocator) -> ([]u8, Pin_Lock_Setup) {
+	original := PINS_LOCK
+	expected, found := locked_pin(r.id, r.release)
+	if !found {return nil, .Row}
+	hex: [2 * DIGEST_BYTES]u8
+	right := hex_encode(expected, hex[:])
+	at := strings.index(original, right)
+	if at < 0 || strings.last_index(original, right) != at {return nil, .Row}
+	row: [512]u8
+	prefix := fmt.bprintf(row[:], "pin %s %d ", r.id, r.release)
+	start := strings.last_index_byte(original[:at], '\n') + 1
+	if original[start:at] != prefix {return nil, .Row}
+
+	bytes, failed := make([]u8, len(original), allocator)
+	if failed != nil || len(bytes) != len(original) {
+		if bytes != nil {delete(bytes, allocator)}
+		return nil, .Memory
+	}
+	copy(bytes, original)
+	bytes[at] = '1' if bytes[at] == '0' else '0'
+	changed, decoded := hex_decode(string(bytes[at:at + len(right)]))
+	if !decoded || changed == expected || bytes[at] == original[at] ||
+	   string(bytes[:at]) != original[:at] || string(bytes[at + 1:]) != original[at + 1:] {
+		delete(bytes, allocator)
+		return nil, .Damage
+	}
+	return bytes, .None
 }
 
 // Installs p as this thread's handler observation and returns the one it replaces.
@@ -117,16 +152,16 @@ observe :: proc(p: ^Handler_Probe) -> ^Handler_Probe {
 
 @(test)
 pins_match_the_immutable_table :: proc(t: ^testing.T) {
-	seen: [dynamic]Digest
-	defer delete(seen)
+	seen: [catalog.REG_COUNT]Digest
+	hex: [2 * DIGEST_BYTES]u8
 	for i in 0 ..< catalog.REG_COUNT {
 		r, _ := catalog.registration_at(i)
 		c, ok := computed_pin(r.id, r.release)
 		testing.expectf(t, ok, "no pin for %s %d", r.id, r.release)
-		for o in seen {testing.expectf(t, o != c, "pin collision at %s %d", r.id, r.release)}
-		append(&seen, c)
+		for o in seen[:i] {testing.expectf(t, o != c, "pin collision at %s %d", r.id, r.release)}
+		seen[i] = c
 		l, lok := locked_pin(r.id, r.release)
-		testing.expectf(t, lok && l == c, "pins.lock line must read: pin %s %d %s", r.id, r.release, hex_of(c))
+		testing.expectf(t, lok && l == c, "pins.lock line must read: pin %s %d %s", r.id, r.release, hex_encode(c, hex[:]))
 	}
 	testing.expect_value(t, len(locked_vendor()), 40)
 }
@@ -135,11 +170,11 @@ pins_match_the_immutable_table :: proc(t: ^testing.T) {
 one_listing_hashes_each_shared_source_once :: proc(t: ^testing.T) {
 	// The first route's first release gets an expected digest with one changed hex digit.
 	victim, _ := catalog.registration_at(0)
-	expected, found := locked_pin(victim.id, victim.release)
-	if !testing.expect(t, found, "no locked pin") {return}
-	right := hex_of(expected)
-	wrong := fmt.tprintf("%s%s", "1" if right[:1] == "0" else "0", right[1:])
-	lock, _ := strings.replace(PINS_LOCK, right, wrong, 1, context.temp_allocator)
+	allocator := context.allocator
+	bytes, setup := damaged_lock(victim, allocator)
+	if !testing.expect_value(t, setup, Pin_Lock_Setup.None) {return}
+	defer delete(bytes, allocator)
+	lock := string(bytes)
 	testing.expect(t, lock != PINS_LOCK)
 
 	cache: Pin_Cache
@@ -158,6 +193,8 @@ one_listing_hashes_each_shared_source_once :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, cache.adapter_hashes, 2)
 	testing.expect_value(t, cache.impl_hashes, 2)
+	testing.expect_value(t, bad.adapter_hashes, cache.adapter_hashes)
+	testing.expect_value(t, bad.impl_hashes, cache.impl_hashes)
 }
 
 // Each row of the lock in turn, so the document and the PDF rows are both covered:
@@ -166,11 +203,29 @@ one_listing_hashes_each_shared_source_once :: proc(t: ^testing.T) {
 a_damaged_row_refuses_its_registration_only :: proc(t: ^testing.T) {
 	for victim in 0 ..< catalog.REG_COUNT {
 		v, _ := catalog.registration_at(victim)
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+		defer mem.tracking_allocator_destroy(&track)
 		expected, found := locked_pin(v.id, v.release)
-		if !testing.expectf(t, found, "no locked pin for row %d", victim) {continue}
-		right := hex_of(expected)
-		wrong := fmt.tprintf("%s%s", "1" if right[:1] == "0" else "0", right[1:])
-		lock, _ := strings.replace(PINS_LOCK, right, wrong, 1, context.temp_allocator)
+		if !testing.expect(t, found) {continue}
+		for limit in 0 ..= 1 {
+			fail := Failing{inner = mem.tracking_allocator(&track), limit = limit}
+			allocator := mem.Allocator{procedure = failing_proc, data = &fail}
+			bytes, setup := damaged_lock(v, allocator)
+			if bytes != nil {delete(bytes, allocator)}
+			testing.expect_value(t, fail.seen, 1)
+			testing.expect_value(t, setup, .Memory if limit == 0 else Pin_Lock_Setup.None)
+			testing.expect_value(t, len(bytes), 0 if limit == 0 else len(PINS_LOCK))
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			unchanged, present := locked_pin(v.id, v.release)
+			testing.expect(t, present && unchanged == expected)
+		}
+		allocator := mem.tracking_allocator(&track)
+		bytes, setup := damaged_lock(v, allocator)
+		if !testing.expect_value(t, setup, Pin_Lock_Setup.None) {continue}
+		lock := string(bytes)
 		testing.expectf(t, lock != PINS_LOCK, "row %d was not damaged", victim)
 		cache: Pin_Cache
 		for i in 0 ..< catalog.REG_COUNT {
@@ -179,6 +234,9 @@ a_damaged_row_refuses_its_registration_only :: proc(t: ^testing.T) {
 			_, verified := listed_pin(r, lock, &cache)
 			testing.expectf(t, verified == (why == .None && i != victim), "row %d damaged: row %d verified %v", victim, i, verified)
 		}
+		delete(bytes, allocator)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
 	}
 }
 
@@ -439,9 +497,10 @@ every_route_and_release_end_to_end :: proc(t: ^testing.T) {
 			case 2: testing.expect_value(t, body, `{"pageCount":2,"version":"1.4"}`)
 			}
 			// The receipt binds the independently recomputable digests.
-			testing.expect(t, strings.contains(out, fmt.tprintf(`"inputDigest":"%s"`, hex_of(sha256(content)))))
-			testing.expect(t, strings.contains(out, fmt.tprintf(`"resultDigest":"%s"`, hex_of(sha256(transmute([]u8)body)))))
-			testing.expect(t, strings.contains(out, fmt.tprintf(`"pin":"%s"`, hex_of(a.pin))))
+			input_hex, result_hex, pin_hex: [2 * DIGEST_BYTES]u8
+			testing.expect(t, strings.contains(out, fmt.tprintf(`"inputDigest":"%s"`, hex_encode(sha256(content), input_hex[:]))))
+			testing.expect(t, strings.contains(out, fmt.tprintf(`"resultDigest":"%s"`, hex_encode(sha256(transmute([]u8)body), result_hex[:]))))
+			testing.expect(t, strings.contains(out, fmt.tprintf(`"pin":"%s"`, hex_encode(a.pin, pin_hex[:]))))
 			testing.expect(t, strings.contains(out, `"status":"confirmed"`))
 			testing.expect(t, strings.contains(out, fmt.tprintf(`"generation":%d`, a.generation)))
 			// Changed bytes are a different target until reapproved.

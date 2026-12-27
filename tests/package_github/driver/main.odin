@@ -29,11 +29,13 @@ Config :: struct {
 	cwd, home, db: string,
 	grants:        []Grant_Config,
 	roots:         []string,
+	cut_published: bool,
 }
 
 Host :: struct {
 	cwd, home: string,
 	client:    transport.Client, // lifetime: main owns it for the whole run
+	cut_published: bool,
 }
 
 die :: proc(what: string) -> ! {
@@ -62,13 +64,20 @@ verify_service :: proc(ctx: rawptr, scope: string) -> string {
 }
 
 github_service :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string {
+	return github_download(ctx, source, revision, path).problem
+}
+
+github_download :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> pkglocal.Download {
 	host := (^Host)(ctx)
 	result := connector_github.fetch(&host.client, source, revision, path)
-	if result.status == .Ok {return ""}
+	if result.status == .Ok {
+		if !host.cut_published {return {}}
+		result.status, result.published = .File, true
+	}
 	// "" would report success, so a refusal whose message cannot be made still has
 	// a text.
 	text := connector_github.message(result)
-	return text if text != "" else pkglocal.GITHUB_FAILED
+	return {text if text != "" else pkglocal.GITHUB_FAILED, result.published}
 }
 
 verb_of :: proc(word: string) -> store.Verb {
@@ -124,7 +133,7 @@ main :: proc() {
 			fmt.eprintfln("dialed %d.%d.%d.%d:%d", a.b[0], a.b[1], a.b[2], a.b[3], port)
 		},
 	}
-	host := Host{cwd = config.cwd, home = config.home}
+	host := Host{cwd = config.cwd, home = config.home, cut_published = config.cut_published}
 	// The command names no test setup, so the client is opened here with the
 	// hosts of the GitHub family. lifetime: setup, grants, roots and the hosts
 	// outlive the client, which is closed below.
@@ -136,6 +145,7 @@ main :: proc() {
 		validate     = validate_service,
 		verify_scope = verify_service,
 		github       = github_service,
+		github_download = github_download,
 	}
 	result := pkglocal.run(options, {config.cwd, config.home, config.db}, services)
 	os.write_string(os.stdout, result.out)
