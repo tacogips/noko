@@ -2176,6 +2176,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/secret --forbid odin/connectors/auth --forbid odin/connectors/transport --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/auth --forbid odin/connectors/transport --forbid odin/connectors/gmail --forbid vendor --forbid odin/cmd
@@ -2186,16 +2187,30 @@ for mode in $check_modes; do
   for row in secret:3 registry:2 transport:7 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-$mode" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-$mode") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
 done
 # The cancellation watcher that the connector drivers share.
 fixture=$(mktemp -d "$d/canceller-fixture.XXXXXXXX")
-out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/tests/connector_base/canceller" -vet $check_plain -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/canceller-tests" 2>&1) || { echo "$out"; exit 1; }
-echo "$out"
-echo "$out" | grep -Eq "Finished 1 tests?"
+log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+status=0
+(cd "$fixture" && TMPDIR="$fixture" odin test "$root/tests/connector_base/canceller" -vet $check_plain -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/canceller-tests") >"$log" 2>&1 || status=$?
+cat "$log" || exit 1
+decision=0
+python3 -B "$reader" "1" "$status" <"$log" || decision=$?
+if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+  echo "failed, complete log $log" >&2
+  exit 1
+fi
 .raven/raven lean prove odin/connectors/transport/proofs/Hop.lean
 .raven/raven quint check odin/connectors/auth/refresh.qnt
 odin build tests/connector_base/vectors $check_plain -vet -out:"$d/vectors"
@@ -2222,6 +2237,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/google --require odin/connectors/auth --require odin/connectors/transport --require odin/connectors/secret --forbid odin/connectors/registry --forbid odin/connectors/gmail --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/google --forbid odin/connectors/auth --forbid odin/connectors/transport --forbid vendor
@@ -2235,9 +2251,16 @@ for mode in $check_modes; do
   for row in google:11 registry:2 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build tests/google_auth/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_google -o:"$mode" -out:"$d/$mode/noko"
@@ -2255,6 +2278,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/google_docs
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/googledocs --require odin/connectors/google --require odin/connectors/auth --require odin/connectors/transport --forbid odin/connectors/registry --forbid odin/connectors/gmail --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
@@ -2265,9 +2289,16 @@ for mode in $check_modes; do
   for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_googledocs -o:"$mode" -out:"$d/$mode/noko"
@@ -2285,6 +2316,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/google_docs
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/googledocs --require odin/connectors/google --require odin/connectors/auth --require odin/connectors/transport --forbid odin/connectors/registry --forbid odin/connectors/gmail --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
@@ -2298,9 +2330,16 @@ for mode in $check_modes; do
   for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_googledocs -o:"$mode" -out:"$d/$mode/noko"
@@ -2317,6 +2356,7 @@ run = '''
 set -eu
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/web_fetch
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/web --require odin/connectors/transport --require odin/connectors/registry --forbid odin/connectors/auth --forbid odin/connectors/gmail --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
@@ -2327,9 +2367,16 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build "$suite/vectors" -vet -o:none -out:"$d/vectors"
 python -B "$suite/check.py" proofs "$d/vectors" "$d/proofs"
 fixture=$(mktemp -d "$d/web-tests.XXXXXXXX")
-out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/web" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/web-tests" 2>&1) || { echo "$out"; exit 1; }
-echo "$out"
-echo "$out" | grep -Eq "Finished 16 tests"
+log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+status=0
+(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/web" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/web-tests") >"$log" 2>&1 || status=$?
+cat "$log" || exit 1
+decision=0
+python3 -B "$reader" "16" "$status" <"$log" || decision=$?
+if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+  echo "failed, complete log $log" >&2
+  exit 1
+fi
 odin build "$suite/fuzz" -vet -o:none -out:"$d/fuzz"
 python -B "$suite/check.py" fuzz "$d/fuzz"
 odin build "$suite/driver" -vet -o:none -out:"$d/driver"
@@ -2435,6 +2482,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/package_github
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/pkgregistry --require odin/pkgview --forbid odin/connectors --forbid odin/pkgarchive --forbid odin/cmd --forbid vendor
@@ -2512,9 +2560,16 @@ for mode in $check_modes; do
   for row in pkgregistry:4 pkgarchive:9 pkgstore:5 pkgstore/local:5 connectors/github:3 connectors/registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$fixture/tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$fixture/tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B "$suite/check.py" run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
@@ -2531,6 +2586,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/storage_s3
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/s3 --require odin/connectors/transport --require odin/connectors/auth --require odin/connectors/secret --require vendor/soko/odin/sigv4 --require vendor/soko/odin/s3xml --forbid vendor/soko/odin/s3 --forbid vendor/soko/odin/objectfs --forbid vendor/soko/vendor --forbid odin/connectors/registry --forbid odin/connectors/google --forbid odin/connectors/gmail --forbid odin/storagecli --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
@@ -2539,9 +2595,16 @@ python -B "$suite/check.py" source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   fixture=$(mktemp -d "$d/$mode/s3-fixture.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/s3" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/s3-tests" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 16 tests"
+  log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+  status=0
+  (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/s3" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/s3-tests") >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "16" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_s3 -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
@@ -2619,6 +2682,7 @@ run = '''
 set -eu
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/apple_read
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/apple --require odin/connectors/registry --forbid odin/connectors/web --forbid odin/connectors/transport --forbid odin/connectors/auth --forbid odin/cmd --forbid vendor
@@ -2626,9 +2690,16 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/apple --forb
 for row in apple:28 registry:2; do
   package="${row%:*}"; count="${row#*:}"
   fixture=$(mktemp -d "$d/$package-tests.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished $count tests"
+  log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+  status=0
+  (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-tests") >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
 done
 odin build "$suite/driver" -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
@@ -2644,15 +2715,23 @@ run = '''
 set -eu
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/apple_write
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/apple --require odin/connectors/registry --forbid odin/connectors/web --forbid odin/connectors/transport --forbid odin/connectors/auth --forbid odin/cmd --forbid vendor
 for row in apple:28 registry:2; do
   package="${row%:*}"; count="${row#*:}"
   fixture=$(mktemp -d "$d/$package-tests.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished $count tests"
+  log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+  status=0
+  (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$package-tests") >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
 done
 odin build tests/apple_read/driver -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
@@ -2669,6 +2748,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/notion --require odin/connectors/auth --require odin/connectors/transport --require odin/connectors/secret --forbid odin/connectors/google --forbid odin/connectors/gmail --forbid odin/connectors/web --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
 python -B "$deps" odin/connectors/registry --forbid odin/connectors/notion --forbid odin/connectors/auth --forbid odin/connectors/transport --forbid vendor --forbid odin/cmd
@@ -2678,9 +2758,16 @@ for mode in $check_modes; do
   for row in notion:28 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build tests/notion_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/notion_read/check.py run "$d/$mode/driver" "$root/$check_noko" "$d/$mode/run"
@@ -2697,6 +2784,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/notion --require odin/connectors/auth --require odin/connectors/transport --require odin/connectors/secret --forbid odin/connectors/google --forbid odin/connectors/gmail --forbid odin/connectors/web --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
 .raven/raven lean prove odin/connectors/notion/proofs/Publish.lean
@@ -2707,15 +2795,29 @@ for mode in $check_modes; do
   for row in notion:28 registry:2 transport:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   fixture=$(mktemp -d "$d/$mode/notion-cmd-fixture.XXXXXXXX")
   odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/notion-cmd-tests"
-  out=$(cd "$fixture" && TMPDIR="$fixture" "$d/$mode/notion-cmd-tests" -tests:main.notion_wipes_its_token_storage_before_it_reports 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 1 tests?"
+  log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+  status=0
+  (cd "$fixture" && TMPDIR="$fixture" "$d/$mode/notion-cmd-tests" -tests:main.notion_wipes_its_token_storage_before_it_reports) >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "1" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
   odin build tests/notion_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/notion_write/cases.py run "$d/$mode/driver" "$root/$check_noko" "$d/$mode/run"
 done
@@ -2731,6 +2833,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 suite=tests/calendar
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/calendar --require odin/connectors/google --require odin/connectors/registry --require odin/connectors/transport --forbid odin/connectors/gmail --forbid odin/connectors/web --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
@@ -2744,9 +2847,16 @@ for mode in $check_modes; do
   for row in calendar:10 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_calendar -o:"$mode" -out:"$d/$mode/noko"
@@ -2764,6 +2874,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/gmailcli --require odin/connectors/gmail --require odin/connectors/google --require odin/connectors/auth --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
 python -B "$deps" odin/connectors/gmail --forbid odin/connectors/auth --forbid odin/connectors/google --forbid odin/cmd
@@ -2773,9 +2884,16 @@ for mode in $check_modes; do
   for row in gmail:62 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build tests/gmail_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_gmailcli,gmail -o:"$mode" -out:"$d/$mode/noko"
@@ -2793,6 +2911,7 @@ set -eu
 . scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
+reader="$root/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/connectors/gmailwrite --require odin/connectors/gmail --require odin/connectors/transport --require odin/connectors/registry --forbid odin/connectors/auth --forbid odin/connectors/google --forbid odin/approot --forbid odin/cmd --forbid vendor/miko --forbid vendor/raven
 python -B "$deps" odin/connectors/gmail --forbid odin/connectors/gmailwrite --forbid odin/connectors/auth --forbid odin/cmd
@@ -2814,9 +2933,16 @@ for mode in $check_modes; do
   for row in gmailwrite:31 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    log=$(mktemp "$d/unit.XXXXXXXX") || exit 1
+    status=0
+    (cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests") >"$log" 2>&1 || status=$?
+    cat "$log" || exit 1
+    decision=0
+    python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+    if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+      echo "failed, complete log $log" >&2
+      exit 1
+    fi
   done
   odin build tests/gmail_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_gmailcli,connector_gmailwrite,gmail -o:"$mode" -out:"$d/$mode/noko"
@@ -3223,15 +3349,23 @@ python -B "$deps" odin/storagecli --require odin/storage --forbid vendor --forbi
 python -B "$deps" odin/cmd/noko-storage --require odin/storage --require vendor/soko/odin/objectfs --forbid odin/storagecli --forbid odin/adapter --forbid odin/runhost
 python -B "$deps" odin/cmd/noko --require odin/storagecli
 work="$RAVEN_RUN_DIR"
+reader="$(pwd -P)/scripts/test_completion.py"
 python -B tests/test_completion/check.py
 # Pure decisions: Lean with controls, native tests, Quint, replay and mutants.
 python -B tests/storage_soko/proofs/check.py
 # Package tests with exact counts, memory tracking and one thread, checked and speed.
 # The clean odin/storage suite runs once per mode, in check.py above.
 for mode in $check_modes; do
-  out=$(odin test odin/storagecli -vet -vet-packages:storagecli,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storagecli-$mode" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 23 tests"
+  log=$(mktemp "$work/unit.XXXXXXXX") || exit 1
+  status=0
+  odin test odin/storagecli -vet -vet-packages:storagecli,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storagecli-$mode" >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "23" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
   status=0
   out=$(odin test odin/cmd/noko-storage -vet -vet-packages:main,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/noko-storage-test-$mode" 2>&1) || status=$?
   echo "$out"
@@ -3484,6 +3618,7 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
+reader="$(pwd -P)/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runstore --require odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/runhost --forbid odin/recovery --forbid odin/runprogress --forbid odin/cmd
 # The line above forbids the whole closure. The direct scan stays as a second guard, and
@@ -3532,9 +3667,15 @@ hostpkg="$(pwd -P)/odin/runhost"
 consumer="$(pwd -P)/tests/prompt_receipt"
 counted() {
   count=$1; log=$2; shift 2
-  odin test "$@" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 > "$log" 2>&1 || { cat "$log"; echo "failed, complete log $log"; exit 1; }
-  cat "$log"
-  grep -Eq "Finished $count tests?" "$log"
+  status=0
+  odin test "$@" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
 }
 for mode in $check_modes; do
   fixture=$(mktemp -d "$work/receipt-fixture.XXXXXXXX")
@@ -3560,6 +3701,7 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
+reader="$(pwd -P)/scripts/test_completion.py"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runhost --require odin/agentpolicy --require odin/flowrun --require odin/runstore --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/agentpolicy --forbid odin/runhost --forbid odin/runstore --forbid odin/cmd
@@ -3607,9 +3749,15 @@ frame=adapter.claude_frame_counts_each_escape_class,adapter.claude_frame_refuses
 input=runhost.prompt_admission_handover_is_fixed_and_never_trims,runhost.prompt_admission_grant_commitment_covers_route_and_effort,runhost.prompt_admission_measures_the_assembled_repair_at_the_limit
 counted() {
   count=$1; log=$2; shift 2
-  odin test "$@" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 > "$log" 2>&1 || { cat "$log"; echo "failed, complete log $log"; exit 1; }
-  cat "$log"
-  grep -Eq "Finished $count tests" "$log"
+  status=0
+  odin test "$@" -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "$count" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
 }
 for mode in $check_modes; do
   counted 8 "$work/turns-repair-$mode.log" odin/runprogress -o:"$mode" -define:ODIN_TEST_NAMES="$repair" -out:"$work/turns-repair-$mode"
@@ -3620,9 +3768,15 @@ for mode in $check_modes; do
   fixture=$(mktemp -d "$work/turns-fixture.XXXXXXXX")
   mkdir "$fixture/.raven"
   log="$work/turns-native-$mode.log"
-  (cd "$fixture" && odin test "$hostpkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$turns" -out:"$work/turns-native-$mode") > "$log" 2>&1 || { cat "$log"; echo "failed, complete log $log"; exit 1; }
-  cat "$log"
-  grep -Eq "Finished 7 tests" "$log"
+  status=0
+  (cd "$fixture" && odin test "$hostpkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$turns" -out:"$work/turns-native-$mode") >"$log" 2>&1 || status=$?
+  cat "$log" || exit 1
+  decision=0
+  python3 -B "$reader" "7" "$status" <"$log" || decision=$?
+  if [ "$status" -ne 0 ] || [ "$decision" -ne 0 ]; then
+    echo "failed, complete log $log" >&2
+    exit 1
+  fi
   # The real CLI, one process per command, against the offline fake provider.
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,flowrun,runhost -o:"$mode" -out:"$work/noko-turns-$mode"
   log="$work/turns-cli-$mode.log"
