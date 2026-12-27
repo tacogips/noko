@@ -29,7 +29,7 @@ def shown(value):
 
 
 def check(work):
-    replay = work / ("replay-speed" if check_modes.release() else "replay-none")
+    replay = work / f"replay-{check_modes.last()}"
     require(replay.is_file(), f"missing healthy replay {replay}")
     evidence = Path(tempfile.mkdtemp(prefix="latest-gate-evidence.", dir=ROOT / ".raven")).resolve()
     print(f"Latest gate mutation logs: {evidence}", flush=True)
