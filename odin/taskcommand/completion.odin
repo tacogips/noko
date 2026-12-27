@@ -152,15 +152,20 @@ declared_step_ok :: proc(task: Json, gate: Gate) -> bool {
 }
 
 @(private = "file")
-recorded :: proc(input: ^Acceptance_Input, allocator: mem.Allocator) -> (out: Ledger, ok: bool) {
-	out = {
-		gates = make([dynamic]Gate, allocator),
+recorded :: proc(input: ^Acceptance_Input, allocator: mem.Allocator) -> (Ledger, bool) {
+	gates, gate_error := make([dynamic]Gate, allocator)
+	verification, verification_error := make(map[string]bool, 8, allocator)
+	findings, finding_error := make([dynamic]Finding, allocator)
+	if gate_error != nil || verification_error != nil || finding_error != nil {return {}, false}
+	ledger := Ledger{
+		gates = gates,
 		history_ok = true,
-		verification = make(map[string]bool, 8, allocator),
-		findings = make([dynamic]Finding, allocator),
+		verification = verification,
+		findings = findings,
 	}
 	for row in input.evidence {
-		envelope := json_parse(row, allocator) or_return
+		envelope, parsed := json_parse(row, allocator)
+		if !parsed {return {}, false}
 		payload, found := json_get(envelope, "payload")
 		if !found {
 			reference := member(envelope, "payloadRef")
@@ -169,28 +174,39 @@ recorded :: proc(input: ^Acceptance_Input, allocator: mem.Allocator) -> (out: Le
 		switch text_of(envelope, "kind") {
 		case "verification":
 			if name, named := json_string(payload, "id"); named {
-				out.verification[name] = text_of(payload, "outcome") == "passed"
+				if _, err := map_insert(&ledger.verification, name, text_of(payload, "outcome") == "passed"); err != nil {return {}, false}
 			}
 		case "gate":
 			gate, sound := decode_gate(payload, allocator)
 			if found && sound && declared_step_ok(input.task, gate) {
-				append(&out.gates, gate)
+				if count, err := append(&ledger.gates, gate); err != nil || count != 1 {return {}, false}
 			} else {
-				out.history_ok = false
+				ledger.history_ok = false
 			}
 		}
 	}
 	for row in input.findings {
-		value := json_parse(row.payload, allocator) or_return
+		value, parsed := json_parse(row.payload, allocator)
+		if !parsed {return {}, false}
 		severity := strings.to_lower(text_of(value, "severity"), allocator)
 		status := strings.to_lower(text_of(value, "status"), allocator)
 		serious := severity != "low" && severity != "informational" && severity != "medium"
 		open := status != "resolved" && status != "dismissed"
-		append(&out.findings, Finding{gate = text_of(value, "gateId"), blocking = serious && open})
+		finding := Finding{gate = text_of(value, "gateId"), blocking = serious && open}
+		if count, err := append(&ledger.findings, finding); err != nil || count != 1 {return {}, false}
 	}
 	// A corrupt or unsupported gate row cannot uncover an older pass.
-	if !out.history_ok {clear(&out.gates)}
-	return out, true
+	if !ledger.history_ok {clear(&ledger.gates)}
+	return ledger, true
+}
+
+// The result borrows the ledger's arena. Select by id before checking identity or decision.
+@(private = "file")
+latest_record :: proc(ledger: ^Ledger, id: string) -> (Gate, bool) {
+	#reverse for gate in ledger.gates {
+		if gate.gate == id {return gate, true}
+	}
+	return {}, false
 }
 
 // Every required gate must have a judged accepted output of its latest
@@ -213,15 +229,8 @@ acceptance_met :: proc(input: ^Acceptance_Input, ledger: ^Ledger, allocator: mem
 			}
 		}
 		if !found {return false}
-		judged: Gate
-		recorded_gate := false
-		#reverse for gate in ledger.gates {
-			if gate.gate == id && gate.step == step {
-				judged, recorded_gate = gate, true
-				break
-			}
-		}
-		if !recorded_gate || text_of(latest, "executionId") != judged.execution {return false}
+		judged, recorded_gate := latest_record(ledger, id)
+		if !recorded_gate || judged.step != step || text_of(latest, "executionId") != judged.execution {return false}
 		output := member(latest, "acceptedOutput")
 		if payload, wrapped := json_get(output, "payload"); wrapped {output = payload}
 		verdict := member(member(member(output, "loopGate"), "acceptance"), "met")
@@ -234,23 +243,37 @@ acceptance_met :: proc(input: ^Acceptance_Input, ledger: ^Ledger, allocator: mem
 @(private = "file")
 completion_met :: proc(input: ^Acceptance_Input, ledger: ^Ledger, allocator: mem.Allocator) -> bool {
 	if text_of(input.outcome, "sessionStatus") != "completed" {return false}
-	results: Json = {kind = .Array}
+	results, raw: Json
 	if stored, found := json_get(input.outcome, "gateResults"); found {
 		typed, ok := decode_record(stored, .Gate_Results, allocator)
 		if !ok {return false}
-		results = typed
+		results, raw = typed, stored
 	}
 	contract := member(input.task, "completion")
 	for declared in member(contract, "gates").items {
 		if !member(declared, "required").boolean {continue}
-		id := text_of(declared, "id")
-		accepted := false
-		#reverse for result in results.items {
-			if text_of(result, "gateId") != id {continue}
-			accepted = text_of(result, "decision") == "accepted" && len(member(result, "blockingFindings").items) == 0
-			break
+		id, step := text_of(declared, "id"), text_of(declared, "stepId")
+		if !ledger.history_ok || id == "" || step == "" {return false}
+		latest := -1
+		#reverse for result, i in results.items {
+			if text_of(result, "gateId") == id {
+				latest = i
+				break
+			}
 		}
-		if !accepted {return false}
+		if latest < 0 {return false}
+		result := results.items[latest]
+		execution := text_of(result, "stepExecutionId")
+		if text_of(result, "stepId") != step || execution == "" ||
+		   text_of(result, "decision") != "accepted" || len(member(result, "blockingFindings").items) != 0 {return false}
+		if _, declared_count := json_get(raw.items[latest], "blockingFindingCount"); declared_count {
+			count, valid := number_of(raw.items[latest], "blockingFindingCount")
+			if !valid || count != 0 {return false}
+		}
+		if gate, found := latest_record(ledger, id); found {
+			if gate.step != step || gate.execution != execution || gate.decision != "accepted" ||
+			   gate.blocking != 0 || gate.unavailable {return false}
+		}
 	}
 	for required in member(contract, "verification").items {
 		passed, found := ledger.verification[text_of(required, "name")]
@@ -352,7 +375,8 @@ guards_clear :: proc(input: ^Acceptance_Input, ledger: ^Ledger, allocator: mem.A
 
 	attempts := u64(1)
 	tokens, wall := u64(0), u64(0)
-	history := make([dynamic]Gate, allocator)
+	history, history_error := make([dynamic]Gate, allocator)
+	if history_error != nil {return false}
 	complete := ledger.history_ok
 	for row in input.prior {
 		attempts = saturating(attempts, 1)
@@ -369,7 +393,7 @@ guards_clear :: proc(input: ^Acceptance_Input, ledger: ^Ledger, allocator: mem.A
 				typed, ok := decode_record(results, .Gate_Results, allocator)
 				complete &&= ok
 				for result in typed.items {
-					append(&history, full_gate(result, allocator))
+					if count, err := append(&history, full_gate(result, allocator)); err != nil || count != 1 {return false}
 				}
 			}
 		}
@@ -410,7 +434,7 @@ guards_clear :: proc(input: ^Acceptance_Input, ledger: ^Ledger, allocator: mem.A
 		if proposals >= max_proposals {return false}
 	}
 	if wants_convergence {
-		append(&history, ..ledger.gates[:])
+		if count, err := append(&history, ..ledger.gates[:]); err != nil || count != len(ledger.gates) {return false}
 		if !complete || len(history) == 0 {return false}
 		visits := make(map[string]u64, 8, allocator)
 		rounds := make(map[string]u64, 8, allocator)

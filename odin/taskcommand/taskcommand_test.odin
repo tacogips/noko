@@ -1,6 +1,7 @@
 #+test
 package taskcommand
 
+import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -285,6 +286,101 @@ acceptance_requires_every_recorded_fact :: proc(t: ^testing.T) {
 	ungated.outcome, _ = json_parse(`{"sessionStatus":"completed","gateResults":[]}`, arena)
 	testing.expect(t, !acceptance_clear(ungated, arena))
 
+	// Historical absence still requires a full, current, correctly identified outcome.
+	edit :: proc(t: ^testing.T, text, from, to: string, arena: mem.Allocator) -> string {
+		changed, replaced := strings.replace(text, from, to, 1, arena)
+		testing.expect(t, replaced)
+		return changed
+	}
+	check :: proc(t: ^testing.T, input: Acceptance_Input, want: bool, label: string) {
+		storage: virtual.Arena
+		if err := virtual.arena_init_growing(&storage); err != nil {
+			testing.expectf(t, false, "arena: %v", err)
+			return
+		}
+		defer virtual.arena_destroy(&storage)
+		clear := acceptance_clear(input, virtual.arena_allocator(&storage))
+		testing.expectf(t, clear == want, "%s: clearance %v", label, clear)
+		facts := Facts{
+			needs_decision = true, version = 3, expected = 3, fence = 2, superseded_by_fence = 2,
+			reconciled = true, latest = true, accept_clear = clear,
+		}
+		expected := Verdict{refusal = .Completion_Unmet, version = 3, fence = 2}
+		if want {expected = {effect = .Succeed, version = 4, fence = 2}}
+		testing.expectf(t, decide(.Accept, facts) == expected, "%s: unexpected decision", label)
+	}
+	Change :: struct { from, to: string, }
+	for change in ([]Change{
+		{`"stepId":"s"`, `"stepId":"other"`},
+		{`"stepId":"s"`, `"stepId":""`},
+		{`"stepExecutionId":"e"`, `"stepExecutionId":""`},
+		{`"gateId":"g"`, `"gateId":""`},
+		{`"blockingFindings":[]`, `"blockingFindings":[],"blockingFindingCount":1`},
+		{`"blockingFindings":[]`, `"blockingFindings":[],"blockingFindingCount":-1`},
+		{`"blockingFindings":[]`, `"blockingFindings":[],"blockingFindingCount":"0"`},
+		{`"decision":"accepted"`, `"decision":"needs_work"`},
+		{`"decision":"accepted"`, `"decision":"skipped"`},
+	}) {
+		changed := input
+		changed.outcome, ok = json_parse(edit(t, PASSED, change.from, change.to, arena), arena)
+		testing.expect(t, ok)
+		check(t, changed, false, change.to)
+	}
+	for field in ([]Change{{`"id":"g"`, `"id":""`}, {`"stepId":"s"`, `"stepId":""`}}) {
+		declared := input
+		// Supply an empty declaration via the typed representation to test the guard itself.
+		raw, parsed := json_parse(edit(t, TYPED_TASK, field.from, field.to, arena), arena)
+		testing.expect(t, parsed)
+		declared.task = raw
+		check(t, declared, false, field.from)
+	}
+	VERIFIED :: `{"kind":"verification","payload":{"id":"v","outcome":"passed"}}`
+	RECORD :: `{"kind":"gate","payload":{"gateId":"g","stepId":"s","stepExecutionId":"e","decision":"accepted","blockingFindingCount":0}}`
+	compact := input
+	compact.evidence = {VERIFIED, RECORD}
+	check(t, compact, true, "compact pass")
+	ungated.evidence = compact.evidence
+	check(t, ungated, false, "record without outcome")
+
+	// A sound unrelated id neither overwrites g nor satisfies an additional required gate.
+	other := edit(t, RECORD, `"gateId":"g"`, `"gateId":"h"`, arena)
+	compact.evidence = {VERIFIED, RECORD, other}
+	check(t, compact, true, "unrelated record")
+	two := compact
+	raw, parsed := json_parse(edit(t, TYPED_TASK, `"required":true}]`,
+		`"required":true},{"id":"h","stepId":"s","required":true}]`, arena), arena)
+	testing.expect(t, parsed)
+	two.task, ok = decode_record(raw, .Task, arena)
+	testing.expect(t, ok)
+	check(t, two, false, "second required gate absent from outcome")
+	result, found := json_get(outcome, "gateResults")
+	testing.expect(t, found && len(result.items) == 1)
+	second_text := edit(t, json_text(result.items[0], false, arena), `"gateId":"g"`, `"gateId":"h"`, arena)
+	second, second_ok := json_parse(second_text, arena)
+	testing.expect(t, second_ok)
+	two_results := [2]Json{result.items[0], second}
+	// This parsed outcome has gateResults at index 1.
+	two_members := [2]Json{outcome.items[0], {kind = .Array, items = two_results[:]}}
+	two.outcome.items = two_members[:]
+	check(t, two, true, "two current required gates")
+
+	rejected := result.items[0]
+	reject_text := edit(t, json_text(rejected, false, arena), `"decision":"accepted"`, `"decision":"rejected"`, arena)
+	rejected, ok = json_parse(reject_text, arena)
+	testing.expect(t, ok)
+	two_results = {result.items[0], rejected}
+	two.task = task
+	check(t, two, false, "later rejected outcome")
+	two_results = {rejected, result.items[0]}
+	check(t, two, true, "later accepted outcome")
+
+	// Malformed optional history does not affect a task without a required gate.
+	no_gate := input
+	no_gate.task, ok = json_parse(edit(t, TYPED_TASK, `"required":true`, `"required":false`, arena), arena)
+	testing.expect(t, ok)
+	no_gate.evidence = {VERIFIED, `{"kind":"gate","payload":{}}`}
+	check(t, no_gate, true, "no required gate")
+
 	guarded_text, _ := strings.replace(TYPED_TASK, `"onViolation":"fail"`, `"onViolation":"fail","budget":{"maxTotalTokens":10}`, 1, arena)
 	guarded_value, _ := json_parse(guarded_text, arena)
 	guarded := input
@@ -404,16 +500,50 @@ compact_gates_and_history_guards_bind_the_latest_record :: proc(t: ^testing.T) {
 	stale.current.executions = {parsed(t, JUDGED, arena), parsed(t, newer, arena)}
 	testing.expect(t, !acceptance_clear(stale, arena))
 
-	// Repeated rounds count consecutive rejections with the same findings.
+	// The latest rejection blocks the required gate even when convergence has room.
 	other, _ := strings.replace(REJECTED, `"id":"A"`, `"id":"B"`, 1, arena)
 	converging := input
 	converging.task = typed_task(t, `"onViolation":"fail"`, `"onViolation":"fail","convergence":{"maxRepeatedFindingRounds":2}`, arena)
-	converging.evidence = {VERIFIED, REJECTED, other}
-	testing.expect(t, acceptance_clear(converging, arena))
-	converging.evidence = {VERIFIED, REJECTED, REJECTED}
-	testing.expect(t, !acceptance_clear(converging, arena))
-	converging.evidence = {VERIFIED, REJECTED, COMPACT, REJECTED}
-	testing.expect(t, acceptance_clear(converging, arena))
+	histories := [3][]string{{REJECTED, other}, {REJECTED, REJECTED}, {REJECTED, COMPACT, REJECTED}}
+	for history in histories {
+		rows: [4]string
+		rows[0] = VERIFIED
+		copy(rows[1:], history)
+		converging.evidence = rows[:1 + len(history)]
+		testing.expect(t, !acceptance_clear(converging, arena))
+	}
+
+	// Keep those histories on optional g while a separate required gate passes.
+	converging.task = typed_task(t, `"required":true}]`,
+		`"required":false},{"id":"h","stepId":"check","required":true}]`, arena)
+	guard_text, _ := strings.replace(json_text(converging.task, false, arena), `"onViolation":"fail"`,
+		`"onViolation":"fail","convergence":{"maxRepeatedFindingRounds":2}`, 1, arena)
+	converging.task = parsed(t, guard_text, arena)
+	outcome_h, _ := strings.replace(PASSED, `"gateId":"g","stepId":"s"`, `"gateId":"h","stepId":"check"`, 1, arena)
+	record_h, _ := strings.replace(COMPACT, `"gateId":"g","stepId":"s"`, `"gateId":"h","stepId":"check"`, 1, arena)
+	converging.outcome = parsed(t, outcome_h, arena)
+	for history, i in histories {
+		rows: [5]string
+		rows[0], rows[1] = VERIFIED, record_h
+		copy(rows[2:], history)
+		converging.evidence = rows[:2 + len(history)]
+		testing.expectf(t, acceptance_clear(converging, arena) == (i != 1), "isolated convergence history %d", i)
+	}
+
+	// Bad latest records refuse even when an older compact pass remains.
+	for suffix in ([]string{
+		`{"kind":"gate","payloadRef":{"kind":"external","inline":{}}}`,
+		`{"kind":"gate","payload":{"gateId":"","stepId":"s","stepExecutionId":"e","decision":"accepted","blockingFindingCount":0}}`,
+		`{"kind":"gate","payload":{"gateId":"g","stepId":"s","stepExecutionId":"e","decision":"skipped","blockingFindingCount":0}}`,
+		`{"kind":"gate","payload":{"gateId":"g","stepId":"s","stepExecutionId":"e","decision":"needs_work","blockingFindingCount":0}}`,
+	}) {
+		changed := input
+		changed.evidence = {VERIFIED, COMPACT, suffix}
+		testing.expectf(t, !acceptance_clear(changed, arena), "accepted %s", suffix)
+	}
+	corrupt.evidence = {VERIFIED, COMPACT, `{"kind":"gate","payload":{}}`, COMPACT}
+	testing.expect(t, !acceptance_clear(corrupt, arena))
+	oom_history(t, input, COMPACT)
 
 	// The attempt budget binds a retryable failed session only.
 	budgeted := input
@@ -423,4 +553,54 @@ compact_gates_and_history_guards_bind_the_latest_record :: proc(t: ^testing.T) {
 	testing.expect(t, !acceptance_clear(budgeted, arena))
 	budgeted.current.failure_kind = "policyBlocked"
 	testing.expect(t, acceptance_clear(budgeted, arena))
+}
+
+Ledger_Fault :: struct {
+	backing: mem.Allocator,
+	fail_at, attempts: int,
+}
+
+ledger_fault :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	fault := (^Ledger_Fault)(data)
+	// Target the ledger's checked allocations. Shared JSON projection owns its own failure contract.
+	if loc.procedure == "recorded" && (mode == .Alloc || mode == .Resize || mode == .Alloc_Non_Zeroed || mode == .Resize_Non_Zeroed) {
+		at := fault.attempts
+		fault.attempts += 1
+		if at == fault.fail_at {return nil, .Out_Of_Memory}
+	}
+	return fault.backing.procedure(fault.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+oom_history :: proc(t: ^testing.T, base: Acceptance_Input, accepted: string) {
+	// The ninth gate grows the dynamic array. Losing it would expose the older passes.
+	rows: [10]string
+	rows[0] = base.evidence[0]
+	for i in 1..<len(rows) {rows[i] = accepted}
+	input := base
+	input.findings = {{"f", `{"severity":"high","status":"resolved"}`}}
+	input.evidence = rows[:]
+	run :: proc(t: ^testing.T, input: Acceptance_Input, fail_at: int) -> (bool, int) {
+		storage: virtual.Arena
+		if err := virtual.arena_init_growing(&storage); err != nil {
+			testing.expectf(t, false, "arena: %v", err)
+			return false, 0
+		}
+		defer virtual.arena_destroy(&storage)
+		fault := Ledger_Fault{backing = virtual.arena_allocator(&storage), fail_at = fail_at}
+		clear := acceptance_clear(input, mem.Allocator{ledger_fault, &fault})
+		return clear, fault.attempts
+	}
+	clear, attempts := run(t, input, -1)
+	testing.expect(t, clear && attempts >= 4)
+	for at in 0..<attempts {
+		admitted, reached := run(t, input, at)
+		testing.expectf(t, !admitted && reached > at, "ledger allocation %d was not refused", at)
+	}
+	rows[len(rows)-1] = `{"kind":"gate","payload":{"gateId":"g","stepId":"s","stepExecutionId":"e","decision":"rejected","blockingFindingCount":0}}`
+	clear, attempts = run(t, input, -1)
+	testing.expect(t, !clear && attempts >= 4)
+	for at in 0..<attempts {
+		admitted, reached := run(t, input, at)
+		testing.expectf(t, !admitted && reached > at, "ledger allocation %d uncovered an earlier pass", at)
+	}
 }

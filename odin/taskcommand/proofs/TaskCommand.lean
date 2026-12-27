@@ -1,6 +1,7 @@
 -- The decision relations of `noko task decide` and `noko task answer`. They
 -- cover the guards, target, version and fence only, not SQLite atomicity,
--- ownership, evidence reads, schema matching or packet verification.
+-- ownership, evidence reads, schema matching or packet verification. The gate
+-- contract below starts from normalized evidence.
 namespace TaskCommand
 
 -- The largest counter that fits the signed database columns.
@@ -104,6 +105,153 @@ theorem no_reapplication {c d : Choice} {s n : State} (done : decideTask c s = s
   split
   next h => exact absurd h gone
   next => rfl
+
+/- Required gate evidence at the writer's decision. Invalid recorded rows
+   normalize to none. Malformed outcome arrays refuse before this contract. -/
+
+structure RequiredGate where
+  id : String
+  step : String
+
+structure GateResult where
+  id : String
+  step : String
+  execution : String
+  accepted : Bool
+  clearBlockers : Bool
+
+def latestGate (id : String) (rows : List GateResult) : Option GateResult :=
+  rows.foldl (fun current row => if row.id = id then some row else current) none
+
+theorem matching_append_latest {id : String} (prefixRows : List GateResult) {row : GateResult}
+    (sameId : row.id = id) : latestGate id (prefixRows ++ [row]) = some row := by
+  simp [latestGate, List.foldl_append, sameId]
+
+theorem unrelated_append_preserves {id : String} (prefixRows : List GateResult) {row : GateResult}
+    (different : row.id ≠ id) : latestGate id (prefixRows ++ [row]) = latestGate id prefixRows := by
+  simp [latestGate, List.foldl_append, different]
+
+def soundHistory (rows : List (Option GateResult)) : Bool :=
+  rows.all Option.isSome
+
+theorem malformed_history_stays_invalid (prefixRows suffix : List (Option GateResult)) :
+    soundHistory (prefixRows ++ none :: suffix) = false := by
+  induction prefixRows with
+  | nil => rfl
+  | cons row rest ih => simp [soundHistory] at ih ⊢
+
+def outcomePasses (d : RequiredGate) (result : GateResult) : Bool :=
+  d.id != "" && d.step != "" && result.step == d.step && result.execution != "" &&
+    result.accepted && result.clearBlockers
+
+def agreesAndPasses (d : RequiredGate) (result row : GateResult) : Bool :=
+  row.step == d.step && row.execution == result.execution && row.accepted && row.clearBlockers
+
+structure Completion where
+  required : List RequiredGate
+  outcomes : List GateResult
+  history : List (Option GateResult)
+  hasClause : Bool
+  hasJudgment : GateResult → Bool
+  completed : Bool
+  verified : Bool
+  noFindings : Bool
+  guards : Bool
+
+def gateClear (f : Completion) (d : RequiredGate) : Bool :=
+  soundHistory f.history &&
+    (match latestGate d.id f.outcomes with
+     | none => false
+     | some result =>
+         outcomePasses d result &&
+         (match latestGate d.id (f.history.filterMap id) with
+          | none => !f.hasClause
+          | some row => agreesAndPasses d result row && (!f.hasClause || f.hasJudgment row)))
+
+def completionClear (f : Completion) : Bool :=
+  f.completed && f.verified && f.noFindings && f.guards &&
+    (!f.hasClause || !f.required.isEmpty) && f.required.all (gateClear f)
+
+def withCompletion (s : State) (f : Completion) : State :=
+  { s with acceptClear := completionClear f }
+
+theorem accept_requires_latest {s : State} {f : Completion} {n : State}
+    (done : decideTask .accept (withCompletion s f) = some n) {d : RequiredGate}
+    (required : d ∈ f.required) :
+    ∃ result, latestGate d.id f.outcomes = some result ∧ outcomePasses d result = true ∧
+      soundHistory f.history = true ∧
+      (∀ row, latestGate d.id (f.history.filterMap id) = some row →
+        agreesAndPasses d result row = true) := by
+  have clear : completionClear f = true := ((application_is_exact done).1.accepted rfl)
+  have all : f.required.all (gateClear f) = true :=
+    (Bool.and_eq_true_iff.mp clear).2
+  have gate := List.all_eq_true.mp all d required
+  simp only [gateClear, Bool.and_eq_true_iff] at gate
+  cases outcome : latestGate d.id f.outcomes with
+  | none => simp [outcome] at gate
+  | some result =>
+    rw [outcome] at gate
+    have facts := Bool.and_eq_true_iff.mp gate.2
+    refine ⟨result, rfl, facts.1, gate.1, ?_⟩
+    intro row recent
+    rw [recent] at facts
+    exact (Bool.and_eq_true_iff.mp facts.2).1
+
+theorem uncleared_refusal_preserves (s : State) {f : Completion}
+    (blocked : completionClear f = false) :
+    step .accept (withCompletion s f) = withCompletion s f := by
+  apply refusal_preserves
+  intro eligible
+  have clear : completionClear f = true := eligible.accepted rfl
+  simp [blocked] at clear
+
+theorem malformed_required_refuses (s : State) {f : Completion} {d : RequiredGate}
+    (required : d ∈ f.required) (prefixRows suffix : List (Option GateResult))
+    (malformed : f.history = prefixRows ++ none :: suffix) :
+    step .accept (withCompletion s f) = withCompletion s f := by
+  apply uncleared_refusal_preserves
+  cases clear : completionClear f
+  · rfl
+  · have all := (Bool.and_eq_true_iff.mp clear).2
+    have gate := List.all_eq_true.mp all d required
+    simp [gateClear, malformed, malformed_history_stays_invalid] at gate
+
+theorem conflicting_suffix_refuses (s : State) {f : Completion} {d : RequiredGate}
+    (required : d ∈ f.required) {result row : GateResult} (prefixRows : List (Option GateResult))
+    (outcome : latestGate d.id f.outcomes = some result)
+    (history : f.history = prefixRows ++ [some row]) (sameId : row.id = d.id)
+    (conflict : agreesAndPasses d result row = false) :
+    step .accept (withCompletion s f) = withCompletion s f := by
+  apply uncleared_refusal_preserves
+  cases clear : completionClear f
+  · rfl
+  · have all := (Bool.and_eq_true_iff.mp clear).2
+    have gate := List.all_eq_true.mp all d required
+    simp [gateClear, outcome, history, List.filterMap_append,
+      matching_append_latest _ sameId, conflict] at gate
+
+theorem sound_absence_advances_once (s : State) (f : Completion)
+    (eligible : Eligible .accept { s with acceptClear := true })
+    (completed : f.completed = true) (verified : f.verified = true)
+    (noFindings : f.noFindings = true) (guards : f.guards = true)
+    (noClause : f.hasClause = false) (sound : soundHistory f.history = true)
+    (outcomeOnly : ∀ d ∈ f.required, ∃ result,
+      latestGate d.id f.outcomes = some result ∧ outcomePasses d result = true ∧
+      latestGate d.id (f.history.filterMap id) = none) :
+    ∃ n, decideTask .accept (withCompletion s f) = some n ∧ n.target = .succeeded ∧
+      n.version = s.version + 1 ∧ n.fence = s.fence ∧ ∀ c, decideTask c n = none := by
+  have all : f.required.all (gateClear f) = true := by
+    apply List.all_eq_true.mpr
+    intro d required
+    obtain ⟨result, outcome, passed, absent⟩ := outcomeOnly d required
+    simp [gateClear, sound, outcome, passed, absent, noClause]
+  have clear : completionClear f = true := by
+    simp [completionClear, completed, verified, noFindings, guards, noClause, all]
+  have supplied : withCompletion s f = { s with acceptClear := true } := by
+    simp [withCompletion, clear]
+  obtain ⟨n, done⟩ := (applies_iff .accept (withCompletion s f)).2 (supplied ▸ eligible)
+  obtain ⟨_, target, version, fence⟩ := application_is_exact done
+  exact ⟨n, done, target, version, fence, fun _ => no_reapplication done⟩
 
 /- Cancel records a request only. State, version and fence are preserved. -/
 
