@@ -208,6 +208,35 @@ gr_command :: proc(x: ^Gr_Ctx, f: Gr_Repo, status: bool, fail_at: int) -> int {
 @(private = "file")
 gr_out :: proc(x: ^Gr_Ctx) -> string {return string(x.out[:x.out_n])}
 
+// Bounded cursor over the canonical single-row contract, using fixture fields.
+@(private = "file")
+gr_take :: proc(row: ^string, token: string) -> bool {
+	if !strings.has_prefix(row^, token) {return false}
+	row^ = row^[len(token):]
+	return true
+}
+
+@(private = "file")
+gr_row_matches :: proc(row: string, callbacks: int, f: Gr_Repo, phase: string) -> bool {
+	left := row
+	if callbacks != 1 ||
+	   !gr_take(&left, "{\"gitFinalize\":{\"runId\":\"7\",\"revision\":\"") ||
+	   !gr_take(&left, f.revision) || !gr_take(&left, "\",\"digest\":\"") ||
+	   !gr_take(&left, f.digest) || !gr_take(&left, "\",\"phase\":\"") ||
+	   !gr_take(&left, phase) || !gr_take(&left, "\"") {return false}
+	if phase == "done" &&
+	   (!gr_take(&left, ",\"ref\":\"" + GR_REF + "\",\"predecessor\":\"") ||
+	    !gr_take(&left, f.p) || !gr_take(&left, "\",\"commit\":\"") ||
+	    !gr_take(&left, f.c) || !gr_take(&left, "\"")) {return false}
+	return left == "}}\n"
+}
+
+@(private = "file")
+gr_expect_row :: proc(t: ^testing.T, x: ^Gr_Ctx, f: Gr_Repo, phase: string) -> bool {
+	return testing.expectf(t, gr_row_matches(gr_out(x), x.lines, f, phase),
+		"expected one complete run 7 %s row, got %d callbacks and %q", phase, x.lines, gr_out(x))
+}
+
 // The last four releases are the owner lock, the owner root, the host and the
 // root of the session.
 @(private = "file")
@@ -215,13 +244,15 @@ gr_fault_status :: proc(t: ^testing.T, x: ^Gr_Ctx, f: Gr_Repo, phase: string) {
 	if !testing.expect_value(t, gr_command(x, f, true, 0), 0) {return}
 	releases := x.count.calls
 	clean, err := strings.clone(gr_out(x))
-	if !testing.expect(t, err == nil && len(clean) == x.out_n && x.lines == 1 && strings.contains(clean, phase)) {return}
+	if !testing.expect(t, err == nil && len(clean) == x.out_n) {return}
 	defer delete(clean)
+	if !gr_expect_row(t, x, f, phase) {return}
 	if !testing.expect(t, releases >= 4) {return}
 	for k in releases - 3 ..= releases {
 		testing.expectf(t, gr_command(x, f, true, k) == 1, "release %d exits zero", k)
 		testing.expect_value(t, gr_out(x), clean)
-		testing.expect(t, x.lines == 1 && x.count.calls == releases)
+		gr_expect_row(t, x, f, phase)
+		testing.expect_value(t, x.count.calls, releases)
 	}
 }
 
@@ -254,9 +285,10 @@ git_status_reports_a_failed_release_beside_its_row :: proc(t: ^testing.T) {
 	f, ok := gr_fixture(t, x)
 	if !testing.expect(t, ok) {return}
 	defer gr_release(t, &f)
-	gr_fault_status(t, x, f, "\"phase\":\"absent\"")
+	gr_fault_status(t, x, f, "absent")
 	if !testing.expect_value(t, gr_command(x, f, false, 0), 0) {return}
-	gr_fault_status(t, x, f, "\"phase\":\"done\"")
+	gr_expect_row(t, x, f, "done")
+	gr_fault_status(t, x, f, "done")
 }
 
 @(test)
@@ -269,20 +301,40 @@ a_failed_release_after_finalization_keeps_the_ref_and_exits_nonzero :: proc(t: ^
 	defer gr_release(t, &f)
 	if !testing.expect_value(t, gr_command(x, f, false, 0), 0) {return}
 	releases, gits := x.count.calls, x.gits
-	testing.expect(t, x.lines == 1 && gits > 0 && strings.contains(gr_out(x), "\"phase\":\"done\""))
+	if !gr_expect_row(t, x, f, "done") {return}
+	testing.expect(t, gits > 0)
+	row := gr_out(x)
+	testing.expect(t, !gr_row_matches(row, 2, f, "done"), "second callback")
+	editing: [2048]u8
+	phase_end := strings.index(row, ",\"ref\":")
+	if !testing.expect(t, phase_end > 0 && len(row) <= len(editing)/2) {return}
+	copy(editing[:], row)
+	editing[len("{\"gitFinalize\":{\"runId\":\"")] = '8'
+	testing.expect(t, !gr_row_matches(string(editing[:len(row)]), 1, f, "done"), "wrong run id")
+	commit_field :: ",\"commit\":\""
+	commit_at := strings.index(row, commit_field)
+	if !testing.expect(t, commit_at >= 0 && commit_at + len(commit_field) + len(f.p) <= len(row)) {return}
+	copy(editing[:], row)
+	copy(editing[commit_at+len(commit_field):], f.p)
+	testing.expect(t, !gr_row_matches(string(editing[:len(row)]), 1, f, "done"), "wrong action commit")
+	testing.expect(t, !gr_row_matches(row[:phase_end], 1, f, "done"), "truncated after phase")
+	copy(editing[:], row)
+	copy(editing[len(row):], row)
+	testing.expect(t, !gr_row_matches(string(editing[:2*len(row)]), 1, f, "done"), "second row in one callback")
 	if !testing.expect(t, releases >= 4) {return}
 	for k in releases - 3 ..= releases {
 		g, made := gr_fixture(t, x)
 		if !testing.expect(t, made) {return}
 		defer gr_release(t, &g)
 		testing.expectf(t, gr_command(x, g, false, k) == 1, "release %d exits zero", k)
-		testing.expect(t, x.lines == 1 && strings.contains(gr_out(x), "\"phase\":\"done\""))
+		gr_expect_row(t, x, g, "done")
 		testing.expect(t, x.count.calls == releases && x.gits == gits)
 		tip, read := gr_git(t, g.repo, context.allocator, nil, "rev-parse", GR_REF)
 		defer delete(tip)
 		testing.expect(t, read && tip == g.c)
 		// The record is done: a repeat only reports it.
 		testing.expect_value(t, gr_command(x, g, false, 0), 0)
-		testing.expect(t, x.gits < gits && strings.contains(gr_out(x), "\"phase\":\"done\""))
+		gr_expect_row(t, x, g, "done")
+		testing.expect(t, x.gits < gits)
 	}
 }

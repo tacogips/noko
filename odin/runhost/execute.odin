@@ -1112,7 +1112,7 @@ structural :: proc(s: ^Session, out: ^Report, code: string) {
 }
 
 @(private)
-execute_reopen :: proc(s: ^Session, out: ^Report) {
+execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	req := s.req
 	root_fd, device, inode, wreason := walk_root(req.root)
 	if wreason != .None {
@@ -1127,7 +1127,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	ist: st.Status
-	if req.summary && req.op == .Status {
+	if existing_only || (req.summary && req.op == .Status) {
 		ist = acquire_existing_owner(s)
 	} else if history_caller(s.observer, s.guard != nil, req.op) {
 		// Status and resume must not create a lock before a historical record

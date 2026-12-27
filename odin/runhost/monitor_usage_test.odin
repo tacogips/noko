@@ -151,6 +151,7 @@ monitor_usage_capture_checks_route_and_forced_stop :: proc(t: ^testing.T) {
 	job.stop_state = u32(fr.Job_Stop.Forced)
 	mon_usage_capture(s, job, env, mapped, true, true)
 	testing.expect(t, mon.report.armed && !mon.report.defect && mon.report.cost == rc.Cost{})
+	monitor_usage_checks_existing_only(t)
 }
 
 // The armed receipt meets an engine that cannot take it. Nothing may be paired.

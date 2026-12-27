@@ -85,10 +85,17 @@ def reader_tree(dest, edits=(), extra=()):
     return scratch_tree(dest, [READER_EDIT, *edits], extra)
 
 
+def allowed_modes():
+    return check_modes.select(("none", "speed"))
+
+
 def build(package, out, *flags):
     """Build one package. A failed build is always fatal, never a rejection."""
-    # A caller that names its mode keeps it: odin refuses a second -o flag.
-    default = [] if any(flag.startswith("-o:") for flag in flags) else check_modes.plain()
+    modes = [flag for flag in flags if flag == "-o" or flag.startswith(("-o:", "-o="))]
+    allowed = {f"-o:{mode}" for mode in allowed_modes()}
+    if len(modes) > 1 or any(mode not in allowed for mode in modes):
+        raise SystemExit(f"invalid build optimization flags: {modes!r}")
+    default = [] if modes else [check_modes.tool()]
     done = subprocess.run(["odin", "build", str(package), "-vet", f"-out:{out}", *default, *flags],
                           capture_output=True, text=True, timeout=600)
     if done.returncode != 0:

@@ -374,6 +374,28 @@ walk_root :: proc(root: string) -> (fd: i32, device: u64, inode: u64, reason: st
 // walk_root with every close of the walk observed by probe.
 @(private)
 walk_root_releasing :: proc(root: string, probe: st.Release_Probe) -> (fd: i32, device: u64, inode: u64, reason: st.Reason) {
+	return walk_root_observed(root, probe, {})
+}
+
+@(private)
+Directory_Release_Site :: enum {Walk_Parent, Walk_Rejected_Child, Walk_Unwind, Named_Refused}
+
+@(private)
+Directory_Release_Observer :: struct {
+	ctx: rawptr,
+	note: proc(ctx: rawptr, site: Directory_Release_Site, closed: bool) -> bool,
+}
+
+@(private)
+directory_release :: proc(probe: st.Release_Probe, observer: Directory_Release_Observer, site: Directory_Release_Site, fd: i32) -> bool {
+	slot := fd
+	ok := release_slot(probe, &slot)
+	if observer.note != nil {return observer.note(observer.ctx, site, ok)}
+	return ok
+}
+
+@(private)
+walk_root_observed :: proc(root: string, probe: st.Release_Probe, observer: Directory_Release_Observer) -> (fd: i32, device: u64, inode: u64, reason: st.Reason) {
 	if !root_spelling_ok(root) {
 		return -1, 0, 0, .Policy
 	}
@@ -386,8 +408,8 @@ walk_root_releasing :: proc(root: string, probe: st.Release_Probe) -> (fd: i32, 
 	}
 	keep := false
 	defer if !keep {
-		// The walk already failed, so this close adds nothing to its reason.
-		_ = release_fd(probe, i32(cur))
+		// The observer retains release failure alongside the walk reason.
+		_ = directory_release(probe, observer, .Walk_Unwind, i32(cur))
 	}
 	start := 1
 	last := false
@@ -416,14 +438,14 @@ walk_root_releasing :: proc(root: string, probe: st.Release_Probe) -> (fd: i32, 
 		// Exact spelling at every prefix: a case-aliased or otherwise
 		// non-canonical component reports a different kernel path.
 		if !getpath_equals(i32(next), root[:end]) {
-			_ = release_fd(probe, i32(next))
+			_ = directory_release(probe, observer, .Walk_Rejected_Child, i32(next))
 			return -1, 0, 0, .Policy
 		}
 		// The child is held before the parent goes, so a failed close of the
 		// parent releases the child and returns no directory.
 		parent := cur
 		cur = next
-		if !release_fd(probe, i32(parent)) {
+		if !directory_release(probe, observer, .Walk_Parent, i32(parent)) {
 			return -1, 0, 0, .IO
 		}
 		last = end == len(root)
@@ -448,6 +470,11 @@ walk_root_releasing :: proc(root: string, probe: st.Release_Probe) -> (fd: i32, 
 // basename, and a name->inode binding identical to the descriptor.
 @(private)
 open_named_dir :: proc(root_fd: i32, name: string) -> (fd: i32, reason: st.Reason) {
+	return open_named_dir_observed(root_fd, name, {})
+}
+
+@(private)
+open_named_dir_observed :: proc(root_fd: i32, name: string, observer: Directory_Release_Observer) -> (fd: i32, reason: st.Reason) {
 	nbuf, ok := name_buffer(name)
 	cname := cname_of(&nbuf)
 	if !ok || root_fd < 0 {
@@ -469,7 +496,7 @@ open_named_dir :: proc(root_fd: i32, name: string) -> (fd: i32, reason: st.Reaso
 		return -1, .IO
 	}
 	if !dir_binding_ok(root_fd, name, fd, rdev) {
-		posix.close(posix.FD(fd))
+		_ = directory_release({}, observer, .Named_Refused, fd)
 		return -1, .Policy
 	}
 	return fd, .None

@@ -220,6 +220,59 @@ fam_observe :: proc(ctx: rawptr, revision: u64, digest: Digest, record: ^rs.Fami
 	if record != nil && record.op == .Publish_Call {count.links += 1}
 }
 
+@(private = "file")
+Fam_Release_Witness :: struct {
+	wanted, returned: u8,
+	calls: int,
+	valid: [2]bool,
+	directory: [2]bool,
+	closed: [2]bool,
+}
+
+@(private = "file")
+fam_witness_release :: proc "contextless" (fd: i32, ctx: rawptr) -> bool {
+	w := (^Fam_Release_Witness)(ctx)
+	index := w.calls
+	w.calls += 1
+	meta: posix.stat_t
+	valid := posix.fstat(posix.FD(fd), &meta) == .OK
+	closed := posix.close(posix.FD(fd)) == .OK
+	if index >= len(w.valid) {return false}
+	w.valid[index] = valid
+	w.directory[index] = valid && posix.S_ISDIR(meta.st_mode)
+	w.closed[index] = closed
+	bit := u8(1) << u8(index)
+	if !closed || w.wanted & bit != 0 {
+		w.returned |= bit
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+fam_checked_snapshot :: proc(t: ^testing.T, root: posix.FD, id: u64, durable: bool,
+	want: Reason, header: Family_Image_Header = {}) {
+	for mask in u8(0) ..= 3 {
+		w := Fam_Release_Witness{wanted = mask}
+		got_header, head, status := family_committed_releasing(i32(root), id, nil, nil, nil, nil,
+			durable, fam_witness_release, &w)
+		reason := Reason.IO if want == .None && mask != 0 else want
+		testing.expectf(t, w.calls == 2 && w.valid == [2]bool{true, true} &&
+			w.directory == [2]bool{false, true} && w.closed == [2]bool{true, true} &&
+			w.returned == mask, "release mask %d: %v", mask, w)
+		testing.expect_value(t, status.reason, reason)
+		if reason == .None {
+			testing.expect(t, status.revision == 1 && got_header == header && head.summary.revision == 1)
+		} else {
+			testing.expect(t, status.revision == 0 && got_header == (Family_Image_Header{}) && head == (Family_Head{}))
+		}
+		_, usable := fd_metadata(i32(root))
+		testing.expect(t, usable, "borrowed root remains open")
+	}
+	_, _, reread := family_committed(i32(root), id)
+	testing.expect_value(t, reread.reason, want)
+}
+
 @(test)
 family_create_selects_reads_and_splits_versions :: proc(t: ^testing.T) {
 	fx := fam_open(t, CHILD_SINK, 6)
@@ -249,6 +302,7 @@ family_create_selects_reads_and_splits_versions :: proc(t: ^testing.T) {
 	if !testing.expect(t, made.status.reason == .None) {return}
 	_, _, unsupported := family_committed(i32(fx.root), 8)
 	testing.expect(t, unsupported.reason == .Unsupported)
+	fam_checked_snapshot(t, fx.root, 8, false, .Unsupported)
 	other := fx.header
 	other.family.root.identity.run_id = 8
 	family_bind_policy(&other.family, other.pins)
@@ -688,16 +742,7 @@ family_snapshot_publishes_nothing_when_a_descriptor_does_not_close :: proc(t: ^t
 	defer fam_cleanup(fx)
 	if !fam_create(t, fx) {return}
 	for durable in ([2]bool{false, true}) {
-		for fail in u8(1)..=3 {
-			release := Release_Fixture{fail = fail}
-			header, head, status := family_committed_releasing(i32(fx.root), 7, nil, nil, nil, nil, durable, release_fixture, &release)
-			fam_released(t, status, release, "snapshot")
-			testing.expect(t, header == (Family_Image_Header{}) && head == (Family_Head{}))
-		}
-		// The borrowed root stays open and reads again.
-		release := Release_Fixture{}
-		header, head, status := family_committed_releasing(i32(fx.root), 7, nil, nil, nil, nil, durable, release_fixture, &release)
-		testing.expect(t, status.reason == .None && status.revision == 1 && header == fx.header && head.summary.revision == 1 && release.calls == 2)
+		fam_checked_snapshot(t, fx.root, 7, durable, .None, fx.header)
 	}
 	release := Release_Fixture{fail = 3}
 	_, _, rejected := family_committed_releasing(i32(fx.root), 7, committed_reject_check, nil, nil, nil, false, release_fixture, &release)
@@ -716,9 +761,7 @@ family_snapshot_publishes_nothing_when_a_descriptor_does_not_close :: proc(t: ^t
 	defer fixture_free_workspaces(work[:], context.allocator)
 	defer if fx.owner.live {testing.expect_value(t, close(&fx.owner, fx.token).reason, Reason.None)}
 	if !testing.expect(t, made.status.reason == .None) {return}
-	release = {fail = 3}
-	_, _, single := family_committed_releasing(i32(fx.root), 8, nil, nil, nil, nil, false, release_fixture, &release)
-	testing.expect(t, single.reason == .Unsupported && release.calls == 2)
+	fam_checked_snapshot(t, fx.root, 8, false, .Unsupported)
 }
 
 @(test)
