@@ -71,6 +71,9 @@ Graph_Edge :: struct {
 	// flag says which form this is.
 	dynamic_items: bool,
 	pointer: Span,
+	dependencies, retry_declared, retry_failed: bool,
+	branch_id_from, depends_on_from: Span,
+	failure_policy: Failure_Policy,
 	ownership: Write_Ownership,
 }
 

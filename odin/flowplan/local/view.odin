@@ -153,6 +153,18 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 					if !success {release_view(&v); return v, .Internal}
 					row.succ, row.b, row.conc = .Fanout, u32(e.join), e.concurrency
 					row.dynamic_source, row.items_from = true, from
+					if d.dependencies {
+						branch, branch_ok := put(&v, d.branch_id_from)
+						parents, parents_ok := put(&v, d.depends_on_from)
+						if !branch_ok || !parents_ok {release_view(&v); return v, .Internal}
+						row.dependencies, row.retry_failed = true, d.retry_failed
+						row.branch_id_from, row.depends_on_from = branch, parents
+						switch d.failure_policy {
+						case .Fail_Fast: row.failure_policy = .Fail_Fast
+						case .Collect_All: row.failure_policy = .Collect_All
+						case .Collect_Partial: row.failure_policy = .Collect_Partial
+						}
+					}
 					p.dynamics += 1
 					break
 				}

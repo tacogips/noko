@@ -19,7 +19,7 @@ RUN_ID :: u64(1)
 SOURCE :: -1
 JOIN :: -2
 SLOTS :: 6 // tickets -2..3
-MAX_ISSUED :: 8 // the model issues at most limit = 7 tickets
+MAX_ISSUED :: 8 // the model issues at most limit = 8 tickets
 
 Ticket_View :: struct {present: bool, phase, attempt, serial: u64}
 
@@ -31,9 +31,13 @@ State_View :: struct {
 	live: [SLOTS]Ticket_View,
 	first: [MAX_ISSUED]i64,
 	first_n: int,
+	dep, graph: u64,
+	retry: bool,
+	retried, failed, skipped, cancelled: [4]bool,
+	failure_tickets, uncertain: [MAX_ISSUED]bool,
 }
 
-Action :: struct {op: string, item, items: i64, cancel: bool, conc, limit: u64}
+Action :: struct {op: string, item, items: i64, cancel, retry: bool, conc, limit, dep, graph: u64}
 
 Expected :: struct {cur: State_View, status: string}
 
@@ -45,6 +49,13 @@ State :: struct {
 	identity: rs.Identity,
 	cur: State_View,
 	status: string,
+	history: [64]Replay_Record,
+	record_count: int,
+}
+
+Replay_Record :: struct {
+	record: rs.Record,
+	payload: string, // the action uses only constant storage
 }
 
 count, steps: int
@@ -74,20 +85,24 @@ slot_of :: proc(v: q.Value) -> (slot: int, err: q.Decode_Error) {
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Decode_Error) {
 	q.require_exact_fields(row, {"cur", "inp", "status"}) or_return
 	r := q.expect_record(q.field_value(row, "inp")) or_return
-	q.require_exact_fields(r, {"op", "item", "cancel", "items", "conc", "limit"}) or_return
+	q.require_exact_fields(r, {"op", "item", "cancel", "items", "conc", "limit", "dep", "retry", "graph"}) or_return
 	v.op = q.expect_string(q.field_value(r, "op")) or_return
 	v.item = signed(r, "item") or_return
 	v.cancel = flag(r, "cancel") or_return
 	v.items = signed(r, "items") or_return
 	v.conc = number(r, "conc") or_return
 	v.limit = number(r, "limit") or_return
+	v.dep = number(r, "dep") or_return
+	v.graph = number(r, "graph") or_return
+	v.retry = flag(r, "retry") or_return
 	return v, nil
 }
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
 	r := q.expect_record(q.field_value(row, "cur")) or_return
 	q.require_exact_fields(r, {"items", "conc", "limit", "n", "used", "next", "done", "live", "high", "rev", "cause",
-	                           "joinReady", "joins", "first", "owner", "stopped"}) or_return
+	                           "joinReady", "joins", "first", "owner", "stopped", "dep", "retry", "retried", "failed", "skipped",
+	                           "cancelled", "failureTickets", "uncertain", "graph"}) or_return
 	c := &e.cur
 	c.items = signed(r, "items") or_return
 	c.n = signed(r, "n") or_return
@@ -102,6 +117,15 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	c.owner = number(r, "owner") or_return
 	c.stopped = number(r, "stopped") or_return
 	c.joinReady = flag(r, "joinReady") or_return
+	c.dep = number(r, "dep") or_return
+	c.graph = number(r, "graph") or_return
+	c.retry = flag(r, "retry") or_return
+	for field, target in ([4]string{"retried", "failed", "skipped", "cancelled"}) {
+		out := ([4]^[4]bool{&c.retried, &c.failed, &c.skipped, &c.cancelled})[target]
+		decode_set(r, field, out[:], 0) or_return
+	}
+	decode_set(r, "failureTickets", c.failure_tickets[:], 1) or_return
+	decode_set(r, "uncertain", c.uncertain[:], 1) or_return
 	done := q.expect_set(q.field_value(r, "done")) or_return
 	for v in done {
 		slot := slot_of(v) or_return
@@ -125,6 +149,37 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	c.first_n = len(first)
 	e.status = q.expect_string(q.field_value(row, "status")) or_return
 	return e, nil
+}
+
+decode_set :: proc(r: q.Record, field: string, out: []bool, base: int) -> q.Decode_Error {
+	values := q.expect_set(q.field_value(r, field)) or_return
+	for value in values {
+		index := q.expect_int(value, int) or_return
+		if index < base || index >= base + len(out) {return bad(field)}
+		out[index-base] = true
+	}
+	return nil
+}
+
+dependency_source :: proc(a: Action) -> string {
+	PREFIX :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"`
+	LINEAR :: `[{\"id\":\"d\",\"deps\":[\"b\"]},{\"id\":\"b\",\"deps\":[\"a\"]},{\"id\":\"c\",\"deps\":[]},{\"id\":\"a\",\"deps\":[]}]`
+	DIAMOND :: `[{\"id\":\"d\",\"deps\":[\"b\",\"c\"]},{\"id\":\"b\",\"deps\":[\"a\"]},{\"id\":\"c\",\"deps\":[\"a\"]},{\"id\":\"a\",\"deps\":[]}]`
+	SUFFIX :: `"},{"id":"w","kind":"command","command":{"argv":["/usr/bin/true"],"output":"stdout","repeatable":true}},{"id":"j","kind":"pass"}],"steps":[{"id":"s","nodeId":"s"},{"id":"w","nodeId":"w"},{"id":"j","nodeId":"j"}],"transitions":[{"fromStepId":"s","target":{"kind":"fanout","targetStepId":"w","joinStepId":"j","fanoutDecl":{"itemsFrom":"","dependencies":{"branchIdFrom":"/id","dependsOnFrom":"/deps"},"writeOwnership":{"mode":"shared-workspace"}`
+	policies := [3]string{"fail-fast", "collect-all", "collect-partial"}
+	policy := policies[a.dep-1]
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, PREFIX)
+	strings.write_string(&b, DIAMOND if a.graph == 1 else LINEAR)
+	strings.write_string(&b, SUFFIX)
+	strings.write_string(&b, `,"concurrency":`)
+	strings.write_u64(&b, a.conc)
+	strings.write_string(&b, `,"failurePolicy":"`)
+	strings.write_string(&b, policy)
+	strings.write_string(&b, `","retryFailed":`)
+	strings.write_string(&b, "true" if a.retry else "false")
+	strings.write_string(&b, `}}}]}`)
+	return strings.to_string(b)
 }
 
 // The literal holds the items as a JSON array, or an object for a bad source.
@@ -156,6 +211,10 @@ propose :: proc(s: ^State, command: rs.Command, at: rs.Sample) {
 	d := rs.prepare(s.current, s.plan, s.identity, s.current.revision, at, command, s.scratch)
 	switch d.status {
 	case .Prepared:
+		if s.cur.dep > 0 && s.record_count < len(s.history) {
+			s.history[s.record_count] = {d.record, string(command.payload)}
+			s.record_count += 1
+		}
 		s.current, s.scratch = s.scratch, s.current
 		s.status = "Prepared"
 	case .Frozen: s.status = "Frozen"
@@ -184,6 +243,8 @@ entry_of :: proc(s: ^State, item: i64) -> (rs.Active, bool) {
 observe :: proc(s: ^State) {
 	w := s.current
 	o := &s.cur
+	o.dep = u64(s.plan.steps[0].failure_policy) + 1 if s.plan.steps[0].dependencies else 0
+	o.retry = s.plan.steps[0].retry_failed
 	o.rev = w.revision
 	o.high = w.highest_attempt
 	term, _ := rs.terminal_view(w)
@@ -193,6 +254,19 @@ observe :: proc(s: ^State) {
 	o.joins = u64(w.scheduler.joins)
 	o.joinReady = w.scheduler.has_ready && w.scheduler.ready == 2
 	o.n = i64(w.scheduler.wave.n) if w.receipts[0].disposition == .Success else -1
+	if o.dep > 0 {
+		source := w.receipts[0].ticket
+		o.failed, o.skipped, o.cancelled, o.retried, o.failure_tickets, o.uncertain = {}, {}, {}, {}, {}, {}
+		for i in 0 ..< 4 {
+			if branch, found := rs.branch_outcome(w, source, u32(i)); found {
+				o.failed[i] = branch.status == .Failed
+				o.skipped[i] = branch.status == .Skipped
+				o.cancelled[i] = branch.status == .Cancelled
+				o.retried[i] = fc.dependency_rows(&w.scheduler, source.serial)[i].retried
+			}
+		}
+		for key in term.uncertain[:term.uncertain_count] {o.uncertain[key.ticket.serial-1] = true}
+	}
 	o.live, o.done, o.first, o.first_n = {}, {}, {}, 0
 	for e in rs.active_view(w) {
 		slot := item_of(e.key.ticket) - JOIN
@@ -210,12 +284,14 @@ observe :: proc(s: ^State) {
 			}
 		}
 		if t.wave == 0 {continue}
+		if o.dep > 0 && receipt.disposition == .Failure {o.failure_tickets[serial-1] = true}
 		if receipt.disposition == .Success && int(t.item) - JOIN < SLOTS {o.done[int(t.item) - JOIN] = true}
 		if o.first_n < MAX_ISSUED {
 			o.first[o.first_n] = i64(t.item)
 			o.first_n += 1
 		}
 	}
+	if o.dep > 0 {o.next = u64(o.first_n)}
 }
 
 reset :: proc(s: ^State) {
@@ -232,22 +308,32 @@ apply_init :: proc(s: ^State, a: Action) -> bool {
 	reset(s)
 	count += 1
 	steps = 0
-	text := source_plan(a.items, a.conc)
+	if a.dep > 3 || a.graph > 1 {return false}
+	s.cur = {items = a.items, conc = a.conc, limit = a.limit, owner = 1, dep = a.dep, retry = a.retry, graph = a.graph}
+	text := dependency_source(a) if a.dep > 0 else source_plan(a.items, a.conc)
 	handle, d := fpl.compile(transmute([]u8)text, nil, context.allocator)
-	if d.code != .None {return false}
+	if d.code != .None {
+		fmt.eprintf("replay plan compilation failed: %v at byte %d\n", d.code, d.at.offset)
+		return false
+	}
 	s.handle = handle
-	owner_view, code := local.open_owner(&s.handle, {roles = {.Compute}, kinds = {.Data}, dynamic_items = true}, context.allocator)
-	if code != .None {return false}
+	owner_view, code := local.open_owner(&s.handle, {roles = {.Compute}, kinds = {.Data}, dynamic_items = true, command = a.dep > 0}, context.allocator)
+	if code != .None {
+		fmt.eprintf("replay plan admission failed: %v\n", code)
+		return false
+	}
 	s.owner_view = owner_view
 	s.plan = local.owner_plan(&s.owner_view)
-	s.current, s.scratch = new(rs.Workspace), new(rs.Workspace)
+	s.current, _ = new(rs.Workspace)
+	if s.current == nil {return false}
+	s.scratch, _ = new(rs.Workspace)
+	if s.scratch == nil {return false}
 	s.identity = {run_id = RUN_ID, definition = {0 = 1}, policy = {0 = 2}}
 	header := rs.Header{identity = s.identity, limit = u32(a.limit), deadline_ms = 1000, commands = true, dynamic_items = true}
 	if !rs.create(s.current, s.plan, header) {return false}
 	propose(s, {event = {op = .Reserve}}, sample(10))
 	if s.current.active_n != 1 {return false}
 	propose(s, {event = {op = .Dispatch, key = s.current.active[0].key}}, sample(10))
-	s.cur = {items = a.items, conc = a.conc, limit = a.limit, owner = 1}
 	s.status = "Created"
 	observe(s)
 	return true
@@ -274,7 +360,21 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 			command.payload = transmute([]u8)string("{}")
 			if a.op == "fail" {command.payload = transmute([]u8)string(`{"status":"failed","op":"noko/json-compose","reason":"input"}`)}
 		}
+		if o.dep > 0 && a.item >= 0 {
+			ids := [4]string{"d", "b", "c", "a"}
+			if a.item >= len(ids) {return false}
+			command.payload = transmute([]u8)ids[a.item]
+			if a.op == "fail" {command.payload = transmute([]u8)string(`{"status":"exited","code":7,"stdoutBytes":0,"stdoutTruncated":false,"stdoutReplaced":false,"stdout":""}`)}
+		}
 		propose(s, command, sample(10))
+	case "stale", "orphan":
+		key := rs.Key{s.identity, fc.Ticket{run_id = RUN_ID, serial = s.current.scheduler.used+1, step = 1, wave = 1}, s.current.highest_attempt+1}
+		if a.op == "stale" {
+			if a.item < 1 || a.item > MAX_ISSUED {return false}
+			old := s.current.receipts[a.item-1]
+			key = {s.identity, old.ticket, old.attempt}
+		}
+		propose(s, {event = {op = .Complete, key = key, outcome = .Success}, payload = transmute([]u8)string("late")}, sample(10))
 	case "cancel", "deadline":
 		if o.owner != 1 {
 			s.status = "Down"
@@ -285,6 +385,14 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		}
 	case "crash":
 		o.owner = 0
+		if o.dep > 0 {
+			header := s.current.header
+			if !rs.create(s.current, s.plan, header) {return false}
+			for row in s.history[:s.record_count] {
+				if !rs.apply_record(s.current, s.plan, row.record, transmute([]u8)row.payload, s.scratch) {return false}
+				s.current, s.scratch = s.scratch, s.current
+			}
+		}
 		s.status = "Env"
 	case "recover":
 		o.owner = 1
@@ -296,6 +404,57 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 	observe(s)
 	if was == 0 && o.cause != 0 {o.stopped = o.high}
 	return true
+}
+
+model_parent :: proc "contextless" (graph: u64, item, parent: int) -> bool {
+	return (item == 0 && (parent == 1 || (graph == 1 && parent == 2))) ||
+		((item == 1 || (graph == 1 && item == 2)) && parent == 3)
+}
+
+// Expected join bytes are derived from the model's accepted and lost indices.
+expected_join :: proc(w: State_View) -> string {
+	ids := [4]string{"d", "b", "c", "a"}
+	losses := false
+	for i in 0 ..< 4 {losses = losses || w.failed[i] || w.skipped[i]}
+	b := strings.builder_make(context.temp_allocator)
+	if losses {strings.write_string(&b, `{"branches":[`)}
+	else {strings.write_byte(&b, '[')}
+	comma := false
+	for id, i in ids {
+		if !w.done[i - JOIN] {continue}
+		if comma {strings.write_byte(&b, ',')}
+		comma = true
+		if losses {
+			strings.write_byte(&b, '{')
+			fmt.sbprintf(&b, `"index":%d,"branchId":"%s","result":"%s"`, i, id, id)
+			strings.write_byte(&b, '}')
+		} else {
+			fmt.sbprintf(&b, `"%s"`, id)
+		}
+	}
+	strings.write_byte(&b, ']')
+	if losses {
+		strings.write_string(&b, `,"failedBranches":[`)
+		comma = false
+		for id, i in ids {
+			if !w.failed[i] && !w.skipped[i] {continue}
+			if comma {strings.write_byte(&b, ',')}
+			comma = true
+			status := "skipped" if w.skipped[i] else "failed"
+			strings.write_byte(&b, '{')
+			fmt.sbprintf(&b, `"index":%d,"branchId":"%s","status":"%s","blockedBy":[`, i, id, status)
+			comma_parent := false
+			for parent_id, j in ids {
+				if !w.skipped[i] || !model_parent(w.graph, i, j) || !(w.failed[j] || w.skipped[j]) {continue}
+				if comma_parent {strings.write_byte(&b, ',')}
+				fmt.sbprintf(&b, `"%s"`, parent_id)
+				comma_parent = true
+			}
+			strings.write_string(&b, "]}")
+		}
+		strings.write_string(&b, "]}")
+	}
+	return strings.to_string(b)
 }
 
 compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
@@ -318,12 +477,62 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "first_n", w.first_n, g.first_n) && ok
 	ok = q.check_field(diffs, "owner", w.owner, g.owner) && ok
 	ok = q.check_field(diffs, "stopped", w.stopped, g.stopped) && ok
+	ok = q.check_field(diffs, "dep", w.dep, g.dep) && ok
+	ok = q.check_field(diffs, "graph", w.graph, g.graph) && ok
+	if g.dep > 0 && g.n == 4 {
+		rows := fc.dependency_rows(&s.current.scheduler, 1)
+		ids := [4]string{"d", "b", "c", "a"}
+		source := s.current.receipts[0].ticket
+		ok = q.check_field(diffs, "dependency count", len(ids), len(rows)) && ok
+		for &row, i in rows[:min(len(rows), len(ids))] {
+			outcome, found := rs.branch_outcome(s.current, source, u32(i))
+			ok = q.check_field(diffs, "branch ID", ids[i], outcome.branch_id) && found && ok
+			blocked := 0
+			for id, j in ids {
+				parent := model_parent(w.graph, i, j)
+				ok = q.check_field(diffs, "parent", parent, fc.branch_has(row.parents, u32(j))) && ok
+				if w.skipped[i] && parent && (w.failed[j] || w.skipped[j]) {
+					ok = q.check_field(diffs, "blockedBy", id, outcome.blocked_by[blocked]) && ok
+					blocked += 1
+				}
+			}
+			ok = q.check_field(diffs, "blockedBy count", blocked, outcome.blocked_count) && ok
+		}
+	}
+	ok = q.check_field(diffs, "retry", w.retry, g.retry) && ok
+	ok = q.check_field(diffs, "retried", w.retried, g.retried) && ok
+	ok = q.check_field(diffs, "failed", w.failed, g.failed) && ok
+	ok = q.check_field(diffs, "skipped", w.skipped, g.skipped) && ok
+	ok = q.check_field(diffs, "cancelled", w.cancelled, g.cancelled) && ok
+	ok = q.check_field(diffs, "failureTickets", w.failure_tickets, g.failure_tickets) && ok
+	ok = q.check_field(diffs, "uncertain", w.uncertain, g.uncertain) && ok
+	if w.dep > 0 && w.joins == 1 && w.cause <= 1 {
+		ok = q.check_field(diffs, "orderedJoin", expected_join(w), string(rs.input_view(s.current))) && ok
+	}
 	return ok
 }
 
 action_name :: proc(a: Action) -> string {return a.op}
 
 cleanup :: proc(s: ^State) {reset(s)}
+
+replay_readiness_regression :: proc(driver: q.Driver(State, Expected, Action)) -> bool {
+	NAME :: "tests/dynamic_fanout/dependency-ready.itf.json"
+	SOURCE :: #load("../../../tests/dynamic_fanout/dependency-ready.itf.json", string)
+	trace: q.Trace
+	if error := q.parse_trace(&trace, transmute([]u8)string(SOURCE), context.allocator); error != nil {
+		fmt.eprintln(q.error_string(error))
+		return false
+	}
+	defer q.destroy_trace(&trace)
+	failure: q.Failure
+	defer q.destroy_failure(&failure)
+	if !q.replay_trace(driver, &trace, NAME, &failure) {
+		q.print_failure(failure, os.args[0])
+		return false
+	}
+	return true
+}
 
 main :: proc() {
 	driver := q.Driver(State, Expected, Action){
@@ -336,4 +545,5 @@ main :: proc() {
 		fmt.eprintln("no trace was replayed")
 		os.exit(1)
 	}
+	if !replay_readiness_regression(driver) {os.exit(1)}
 }

@@ -308,6 +308,12 @@ advance :: proc(s: ^Session, sample: rs.Sample, command_in: rs.Command, clock_lo
 			report_error(s.out, "internal_validate")
 			return .Error
 		}
+		when RUNHOST_DRIVER {
+			ticket := record.event.key.ticket
+			if s.plan.steps[ticket.step].dependencies || ticket.wave != 0 && s.head.scheduler.wave.dependencies {
+				cut_point("cut_before_result_sync", cut_op_name(record.event.op), record.event.key.attempt, record.revision)
+			}
+		}
 		if r := stage_result(&s.result_ctx, record.event.key, ref, command.payload); r != .None {
 			set_store_error(s.out, r, .Stage)
 			return .Error

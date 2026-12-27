@@ -92,6 +92,7 @@ MAX_ITEMS_SOURCE    :: flowcore.MAX_ITEMS_SOURCE
 Items_Refusal       :: flowcore.Items_Refusal
 items_failure       :: flowcore.items_failure
 items_failure_known :: flowcore.items_failure_known
+dependency_failure_known :: flowcore.dependency_failure_known
 escaped_size        :: flowcore.escaped_size
 items_find          :: flowcore.items_find
 items_decode        :: flowcore.items_decode
@@ -99,6 +100,7 @@ plan_dynamic        :: flowcore.plan_dynamic
 plan_dynamic_source :: flowcore.plan_dynamic_source
 plan_dynamic_worker :: flowcore.plan_dynamic_worker
 plan_items_from     :: flowcore.plan_items_from
+Failure_Policy      :: flowcore.Failure_Policy
 
 // flowcore/dynamic_sched.odin
 sched_open_dynamic :: flowcore.sched_open_dynamic

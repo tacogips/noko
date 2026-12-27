@@ -15,7 +15,9 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tarfile
@@ -318,6 +320,276 @@ def case_crash_command(driver, scratch):
            "a command worker that may have run is not repeated " + describe(done))
 
 
+def dependency_plan(h, items=None, **decl):
+    worker = command("w", [cs.PYTHON, str(HERE / "dependency_worker.py"), str(h.root)], repeatable=True)
+    items = items if items is not None else [{"id": branch, "deps": parents}
+             for branch, parents in (("d", ["b"]), ("b", ["a"]), ("c", []), ("a", []))]
+    options = dict(dependencies={"branchIdFrom": "/id", "dependsOnFrom": "/deps"},
+                   concurrency=2, writeOwnership={"mode": "shared-workspace"},
+                   failurePolicy="collect-all", retryFailed=True)
+    return wave_plan(h, canonical(items), worker=worker, **(options | decl))
+
+
+def dependency_history(h):
+    decoder = cs.journal_decoder()
+    image = (h.store / cs.RUN_JOURNAL).read_bytes()
+    _, history = cs.bound_records(decoder, image)
+    cs.canonical(decoder, image)
+    return history
+
+
+def wait_dependency_accept(h, child, serial):
+    end = time.monotonic() + cs.OBSERVE_SECONDS
+    while child.poll() is None and time.monotonic() < end:
+        try:
+            if any(row["op"] == "complete" and row["key"].serial == serial and row["outcome"] == 1
+                   for row in dependency_history(h)):
+                return
+        except FileNotFoundError:
+            pass
+        time.sleep(0.02)
+    raise RuntimeError("missing accepted dependency ticket %d" % serial)
+
+
+def dependency_wave_reopen(driver, scratch):
+    expected = b'["d","b","c","a"]'
+    for crash in (False, True):
+        h = cs.Home(driver, scratch, "dependency_reopen")
+        plan = dependency_plan(h)
+        env = {"RH_CRASH_POINT": "after_receipt_commit:4"} if crash else {}
+        child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(env), cwd=h.root,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_dependency_accept(h, child, 3)  # a completes ahead of c
+            (h.root / "release-c").touch()
+            wait_dependency_accept(h, child, 2)
+            (h.root / "release-b").touch()
+            out, err = child.communicate(timeout=TIMEOUT)
+        finally:
+            (h.root / "release-c").touch()
+            (h.root / "release-b").touch()
+            expect(cs.reap(child), "dependency driver joined")
+        done = subprocess.CompletedProcess([], child.returncode, out, err)
+        if crash:
+            history = dependency_history(h)
+            failed = history[-1]
+            expect(done.returncode == 42 and failed["op"] == "complete" and failed["key"].serial == 4
+                   and failed["outcome"] == 2 and failed["cause"] == 0,
+                   "the b failure committed before retry reserve " + describe(done))
+            expect([row["branch"] for row in h.starts()].count("b") == 1, "only first b ran before reopen")
+            source = h.store / cs.HOST_DIR / "source"
+            pinned = source.read_bytes()
+            for old, new in ((b'"/deps"', b'"/none"'), (b'"collect-all"', b'"collect-partial"')):
+                altered = pinned.replace(old, new, 1)
+                expect(altered != pinned, "the fixture changes the pinned declaration")
+                try:
+                    source.write_bytes(altered)
+                    before = h.snapshot()
+                    refused = h.call("resume", *h.grant())
+                    expect(refused.returncode != 0 and h.snapshot() == before and
+                           [row["branch"] for row in h.starts()].count("b") == 1,
+                           "dependency source drift cannot start a second b " + describe(refused))
+                finally:
+                    source.write_bytes(pinned)
+            done = h.call("resume", *h.grant())
+        expect(done.returncode == 0 and cause(done) == "succeeded" and sink(done) == ref(expected),
+               "dependency retry reaches the ordered sink " + describe(done))
+        history = dependency_history(h)
+        issues = [k for r in history for k in r["issued"]]
+        expect([(k.serial, k.wave, k.item) for k in issues] ==
+               [(1, 0, 0), (2, 1, 2), (3, 1, 3), (4, 1, 1), (5, 1, 1), (6, 1, 0), (7, 0, 0)],
+               "dependency serials retain source indices")
+        if len(issues) == 7:
+            expect(issues[4].attempt > issues[3].attempt, "b's retry owns a fresh attempt")
+        blobs = {p.name: p for p in h.store.rglob("r-*") if p.is_file()}
+        for row in history:
+            if row["op"] != "complete" or row["key"].wave == 0:
+                continue
+            for receipt in row["closed"]:
+                size, digest = receipt["output"]
+                name = "r-" + hashlib.sha256(row["key"].raw + size.to_bytes(4, "little") + digest).hexdigest()
+                blob = blobs[name].read_bytes()
+                expected_result = "dbca"[row["key"].item]
+                expect(len(blob) == size and hashlib.sha256(blob).digest() == digest,
+                       "worker blob matches its receipt")
+                if receipt["disposition"] == 2:
+                    expect(json.loads(blob)["code"] == 7, "committed canonical b failure report")
+                else:
+                    expect(blob == expected_result.encode(), "the committed result belongs to its original index")
+        before = h.snapshot()
+        expect(sink(h.call("status")) == ref(expected) and before == h.snapshot(), "dependency replay retains the sink")
+        starts = h.starts()
+        expect(sorted(row["branch"] for row in starts) == list("abbcd"), "a, c and d run once and b runs twice")
+        cs.expect_gone([row["pid"] for row in starts], "all dependency workers were reaped")
+
+
+def case_dependency_refusals(driver, scratch):
+    deps = {"branchIdFrom": "/id", "dependsOnFrom": "/deps"}
+    for reason, items in (
+        ("branch_id", [{"id": "a", "deps": []}, {"id": "a", "deps": []}]),
+        ("branch_parents", [{"id": "a", "deps": []}, {"id": "b", "deps": [MARKER]}]),
+        ("branch_cycle", [{"id": "a", "deps": []}, {"id": "b", "deps": ["c"]}, {"id": "c", "deps": ["b"]}]),
+    ):
+        h = cs.Home(driver, scratch, "dependency_invalid")
+        plan = dependency_plan(h, items, dependencies=deps)
+        done = h.run(plan)
+        expect(cause(done) == "failed" and len(receipts(done)) == 1 and not h.starts(),
+               reason + " issues no worker " + describe(done))
+        for answer in (done, h.call("status"), h.call("resume", *h.grant())):
+            failures = view(answer).get("stepFailures") or []
+            expect(len(failures) == 1 and failures[0].get("result") ==
+                   {"status": "failed", "op": "fanout", "reason": reason},
+                   reason + " keeps its fixed diagnostic " + describe(answer))
+            expect(MARKER not in answer.stdout + answer.stderr, reason + " exposes no item text")
+
+
+def case_dependency_policies(driver, scratch):
+    items = [{"id": "b", "deps": []}, {"id": "x", "deps": ["b"]}, {"id": "c", "deps": []}]
+    partial = (b'{"branches":[{"index":2,"branchId":"c","result":"c"}],'
+               b'"failedBranches":[{"index":0,"branchId":"b","status":"failed","blockedBy":[]},'
+               b'{"index":1,"branchId":"x","status":"skipped","blockedBy":["b"]}]}')
+    for policy in ("fail-fast", "collect-all", "collect-partial"):
+        h = cs.Home(driver, scratch, "dependency_" + policy)
+        plan = dependency_plan(h, items, concurrency=1, failurePolicy=policy, retryFailed=False)
+        before = h.run(plan, grant=[])
+        expect(before.returncode != 0 and not h.starts() and nothing_stored(h),
+               "retry policy supplies no execution grant " + describe(before))
+        (h.root / "release-b").touch()
+        (h.root / "release-c").touch()
+        done = h.run(plan)
+        if policy == "collect-partial":
+            expect(cause(done) == "succeeded" and sink(done) == ref(partial),
+                   "partial join includes ordered accepted and skipped branches " + describe(done))
+        else:
+            expect(cause(done) == "failed" and not (sink(done) or {}).get("hash"),
+                   policy + " suppresses the join " + describe(done))
+        starts = h.starts()
+        expect([row["branch"] for row in starts] == (["b"] if policy == "fail-fast" else ["b", "c"]),
+               policy + " reserves only eligible branches")
+        expect(h.call("status").stdout == done.stdout, policy + " has the same reopened view")
+        cs.expect_gone([row["pid"] for row in starts], policy + " joins every worker")
+
+    # Keep c physically running until the b failure cancels it.
+    h = cs.Home(driver, scratch, "dependency_live_sibling")
+    plan = dependency_plan(h, items, failurePolicy="fail-fast", retryFailed=False)
+    child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(None), cwd=h.root,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        expect(cs.observe_dispatched(h, child, {(7, 2, 1, 1, 0), (7, 3, 1, 1, 2)}), "both dependency workers dispatched")
+        end = time.monotonic() + cs.OBSERVE_SECONDS
+        while child.poll() is None and time.monotonic() < end and len(h.starts()) < 2:
+            time.sleep(0.02)
+        expect(len(h.starts()) == 2, "the independent worker really started")
+        (h.root / "release-b").touch()
+        out, err = child.communicate(timeout=TIMEOUT)
+    finally:
+        (h.root / "release-b").touch()
+        (h.root / "release-c").touch()
+        expect(cs.reap(child), "fail-fast dependency driver joined")
+    done = subprocess.CompletedProcess([], child.returncode, out, err)
+    expect(cause(done) == "failed" and [r["disposition"] for r in receipts(done)] ==
+           ["success", "failure", "uncertain"], "fail-fast retains the open sibling's custody " + describe(done))
+    cs.expect_gone([row["pid"] for row in h.starts()], "fail-fast joins the physically live sibling")
+
+
+def dependency_before_append(h, plan, op, occurrence, point="cut_before_append"):
+    """Crash at a framed dependency cut after checking its proposed record."""
+    event_read, event_write = os.pipe()
+    reply_read, reply_write = os.pipe()
+    child = None
+    try:
+        env = h.env({"RH_CUT": f"{event_write},{reply_read}",
+                     "RH_CUT_ARM": f"{point}/{op}/{occurrence}"})
+        child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=env, cwd=h.root,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 pass_fds=(event_write, reply_read))
+        os.close(event_write)
+        event_write = None
+        os.close(reply_read)
+        reply_read = None
+        frame = b""
+        end = time.monotonic() + TIMEOUT
+        while len(frame) < 128 and select.select([event_read], [], [], max(0, end - time.monotonic()))[0]:
+            chunk = os.read(event_read, 128 - len(frame))
+            if not chunk:
+                break
+            frame += chunk
+        fields = frame.split()
+        expected = f"ready {child.pid} {point} {op} {occurrence}".encode().split()
+        if len(frame) != 128 or fields[:5] != expected or len(fields) != 7:
+            raise RuntimeError(f"unexpected before-append frame for {op}/{occurrence}: {frame!r}")
+        reply = f"die {point} {op} {occurrence} - - 1 0".encode().ljust(127) + b"\n"
+        os.write(reply_write, reply)
+        out, err = child.communicate(timeout=TIMEOUT)
+        expect(child.returncode == 42, f"{op}/{occurrence} exited at before-append: {out} {err}")
+        return int(fields[-1])
+    finally:
+        for fd in (event_read, event_write, reply_read, reply_write):
+            if fd is not None:
+                os.close(fd)
+        if child is not None:
+            expect(cs.reap(child), "before-append dependency driver joined")
+
+
+def case_dependency_cuts(driver, scratch):
+    for cut, succeeds in (("after_reserve:1", True), ("after_dispatch:1", False),
+                          ("after_receipt_commit:1", True), ("after_reserve:2", True),
+                          ("after_dispatch:2", False), ("after_result_sync:1", False),
+                          ("after_receipt_commit:6", True), ("after_reserve:7", True),
+                          ("after_dispatch:7", False), ("after_receipt_commit:7", True)):
+        h = cs.Home(driver, scratch, "dependency_cut")
+        plan = dependency_plan(h)
+        (h.root / "release-c").touch()
+        (h.root / "release-b").touch()
+        ended = h.run(plan, env={"RH_CRASH_POINT": cut})
+        expect(ended.returncode == 42, "dependency reached " + cut + " " + describe(ended))
+        if ended.returncode != 42:
+            continue
+        before = h.starts()
+        done = h.call("resume", *h.grant())
+        if succeeds:
+            expect(cause(done) == "succeeded" and sink(done) == ref(b'["d","b","c","a"]'),
+                   cut + " resumes the dependency wave " + describe(done))
+        else:
+            expect(cause(done) == "ambiguous" and h.starts() == before,
+                   cut + " requires custody with no replacement " + describe(done))
+        cs.expect_gone([row["pid"] for row in h.starts()], cut + " leaves no fixture process")
+
+
+    for op, occurrence, succeeds in (("complete", 1, False), ("reserve", 2, True),
+                                      ("dispatch", 2, True), ("complete", 2, False),
+                                      ("complete", 7, False)):
+        h = cs.Home(driver, scratch, "dependency_before_append")
+        plan = dependency_plan(h)
+        (h.root / "release-c").touch()
+        (h.root / "release-b").touch()
+        revision = dependency_before_append(h, plan, op, occurrence)
+        history = dependency_history(h)
+        expect(history[-1]["revision"] + 1 == revision, "before-append did not commit the armed revision")
+        starts = h.starts()
+        done = h.call("resume", *h.grant())
+        expect(cause(done) == ("succeeded" if succeeds else "ambiguous"),
+               "recovery after before-append " + describe(done))
+        if succeeds:
+            expect(sink(done) == ref(b'["d","b","c","a"]'), "recovery preserves the ordered sink")
+        else:
+            expect(h.starts() == starts, "an unconfirmed dispatch never gets a replacement")
+        cs.expect_gone([row["pid"] for row in h.starts()], "before-append leaves no fixture process")
+
+    h = cs.Home(driver, scratch, "dependency_before_result_sync")
+    plan = dependency_plan(h)
+    (h.root / "release-c").touch()
+    (h.root / "release-b").touch()
+    revision = dependency_before_append(h, plan, "complete", 1, "cut_before_result_sync")
+    expect(dependency_history(h)[-1]["revision"] + 1 == revision and
+           not list((h.store / cs.HOST_DIR).glob("r-*")), "before sync leaves no worker result or receipt")
+    starts = h.starts()
+    done = h.call("resume", *h.grant())
+    expect(cause(done) == "ambiguous" and h.starts() == starts,
+           "a joined but unpublished result cannot authorize retry " + describe(done))
+    cs.expect_gone([row["pid"] for row in starts], "before sync leaves no fixture process")
+
+
 def case_cancel(binary, scratch):
     h = cs.Home(binary, scratch, "cancel")
     nap = {"id": "w", "kind": "sleep", "sleep": {"durationMs": 60000}}
@@ -349,7 +621,8 @@ def process(binary, scratch):
              (case_gather,), (case_source_kinds,), (case_refusals,), (case_agent_grant,), (case_cancel,)]
     if driver:
         cases += [(case_crash, p) for p in crash_points()]
-        cases.append((case_crash_command,))
+        cases.extend([(case_crash_command,), (dependency_wave_reopen,), (case_dependency_cuts,), (case_dependency_policies,),
+                      (case_dependency_refusals,)])
 
     def one(case):
         try:
@@ -504,7 +777,9 @@ def main():
         mode = "case " + sys.argv[2]
         binary, scratch = str(Path(sys.argv[3]).resolve()), Path(sys.argv[4]).resolve()
         scratch.mkdir(parents=True, exist_ok=True)
-        {"refusals": case_refusals, "gather": case_gather}[sys.argv[2]](binary, scratch)
+        {"refusals": case_refusals, "gather": case_gather,
+         "dependency_wave_reopen": dependency_wave_reopen, "dependency_cuts": case_dependency_cuts,
+         "dependency_policies": case_dependency_policies, "dependency_refusals": case_dependency_refusals}[sys.argv[2]](binary, scratch)
     elif len(sys.argv) == 4 and sys.argv[1] in ("records", "process", "noko"):
         mode, binary, scratch = sys.argv[1], str(Path(sys.argv[2]).resolve()), Path(sys.argv[3]).resolve()
         scratch.mkdir(parents=True, exist_ok=True)

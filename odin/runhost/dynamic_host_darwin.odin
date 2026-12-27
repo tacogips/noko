@@ -38,3 +38,10 @@ dynamic_join_items :: proc(slot: ^Data_Slot, pointer: string) -> bool {
 	slot.n_items = int(n)
 	return true
 }
+
+// The new graph refusals can only belong to a dependency source.
+@(private)
+fanout_failure_visible :: proc(plan: ^fr.Plan, t: fr.Ticket, data: []u8) -> bool {
+	return fr.items_failure_known(data) ||
+		(t.wave == 0 && plan.steps[t.step].dependencies && fr.dependency_failure_known(data))
+}

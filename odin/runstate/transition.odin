@@ -69,11 +69,13 @@ settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8
 	t := key.ticket
 	outcome := r.event.outcome
 	text: string
+	graph: fc.Dependency_Graph
 	refused: fc.Items_Refusal // a success that broke a dynamic fan-out rule
 	if outcome == .Success {
 		kind := fc.plan_node_kind(plan, t.step)
 		if fc.kind_traits(kind).recorded {
 			if fc.result_valid(kind, t.wave, data) {text = string(data)}
+			else if t.wave != 0 && s.scheduler.wave.dependencies {return false}
 			else {outcome = .Failed}
 		} else {
 			#partial switch kind {
@@ -83,7 +85,7 @@ settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8
 			}
 		}
 		if outcome == .Success && s.header.dynamic_items {
-			refused = dynamic_check(s, plan, t, transmute([]u8)text)
+			refused = dynamic_check(s, plan, t, transmute([]u8)text, &graph)
 			if refused != .None {outcome = .Failed}
 		}
 		r.event.outcome = outcome
@@ -102,7 +104,6 @@ settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8
 		case .Cancelled: cause = .Cancelled
 		case .Lost, .Success, .None: return false
 		}
-		if !fc.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
 		// A failed command or data step keeps its report as evidence. It is neither
 		// an input nor a sink. A refused success keeps none: data is then the result
 		// itself, and the host proposes the failure again with a constant report.
@@ -111,6 +112,29 @@ settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8
 			evidence = result_ref(data)
 			if evidence.hash == ([32]u8{}) {return false}
 		}
+		end: fc.Command_Failure_Evidence
+		if cause == .Failed && t.wave != 0 && s.scheduler.wave.dependencies &&
+		   fc.plan_node_kind(plan, t.step) == .Command {
+			end = fc.command_failure_evidence(data)
+			switch end {
+			case .Timeout: cause = .Timeout
+			case .Spawn_Failed: cause = .Internal
+			case .Other, .Nonzero_Exit:
+			}
+		}
+		if cause == .Failed && refused == .None && t.wave != 0 && s.scheduler.wave.dependencies &&
+		   string(data) != fc.items_failure(.Join_Size) {
+			joins := s.scheduler.joins
+			retry := evidence.size != 0 && dependency_retry_allowed(s, plan, r, end)
+			if !fc.sched_dependency_fail(&s.scheduler, t, retry) {return false}
+			close_entry(s, r, index, .Failure, evidence, cause)
+			if s.dyn.decisive == (Key{}) && fc.dependency_rows(&s.scheduler, t.wave)[t.item].status == .Failed {
+				s.dyn.decisive = key
+			}
+			dependency_after_settlement(s, r, t, joins)
+			return true
+		}
+		if !fc.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
 		close_entry(s, r, index, .Failure, evidence, cause)
 		freeze(s, r, cause, key)
 		s.dyn.refusal = refused // after freeze, which clears the wave
@@ -130,14 +154,20 @@ settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8
 	dynamic_source := s.header.dynamic_items && t.wave == 0 && fc.plan_dynamic_source(plan, t.step)
 	if dynamic_source {
 		r.route.n = s.dyn.n
-		if !fc.sched_open_dynamic(&s.scheduler, t, r.route) {return false}
+		row := &plan.steps[t.step]
+		if row.dependencies {
+			if !fc.sched_open_dependency(&s.scheduler, t, r.route, &graph, row.failure_policy) {return false}
+		} else if !fc.sched_open_dynamic(&s.scheduler, t, r.route) {return false}
 	} else if !fc.sched_settle_success(&s.scheduler, t, r.route) {return false}
 	close_entry(s, r, index, .Success, ref)
 	if dynamic_source {
-		dynamic_open(s, t.step, bytes)
+		if s.scheduler.cause == .Step_Limit {freeze(s, r, .Step_Limit, key)}
+		else {dynamic_open(s, t.step, bytes)}
 	} else if t.wave != 0 && s.dyn.on {
 		if !dynamic_result(s, t.item, bytes) {return false}
-		if s.scheduler.joins != joins {
+		if s.scheduler.wave.dependencies {
+			dependency_after_settlement(s, r, t, joins)
+		} else if s.scheduler.joins != joins {
 			if !dynamic_join(s) {return false}
 			s.dyn = {}
 			s.source_step = 0
@@ -202,7 +232,8 @@ check_command :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, want)
 		// A lost effect supplies no output and no progress.
-		if !ok || (want == .Dispatched && s.active[i].lost) {return 0, .Stale}
+		if !ok || (want == .Dispatched && s.active[i].lost) || !dependency_live(s, c.key.ticket) {return 0, .Stale}
+		if c.op == .Replace_Reserve && c.key.ticket.wave != 0 && s.scheduler.wave.dependencies {return 0, .Invalid}
 		if c.op == .Dispatch && wait_blocks_dispatch(s, plan, c.key) {return 0, .Stale}
 		if c.op == .Complete && c.outcome == .Success && fc.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
 		if len(c.payload) != 0 {
@@ -280,6 +311,7 @@ propose :: proc(
 		case .Reserve:
 			t, issued := fc.sched_issue(&s.scheduler)
 			if issued {
+				if !dependency_live(s, t) {return {}}
 				s.highest_attempt += 1
 				key := Key{expected, t, s.highest_attempt}
 				s.active[s.active_n] = {key = key, reservation_revision = r.revision}

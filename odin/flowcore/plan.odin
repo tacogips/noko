@@ -77,6 +77,9 @@ Step :: struct {
 	// Dynamic fan-out (dynamic.odin): the source keeps its pointer, not items.
 	dynamic_source, dynamic_worker: bool,
 	items_from: Span,
+	dependencies, retry_failed: bool,
+	branch_id_from, depends_on_from: Span,
+	failure_policy: Failure_Policy,
 }
 
 // One heap object. Contents are opaque by convention: use the accessors below.

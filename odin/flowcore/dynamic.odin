@@ -16,7 +16,7 @@ MAX_ITEMS_SOURCE  :: MAX_RESULT_BYTES
 MAX_POINTER_BYTES :: 1024
 
 // Why a fan-out cannot continue. Tags are not stored; the text below is.
-Items_Refusal :: enum u8 {None, Source_Size, Json, Missing, Type, Count, Text, Join_Size}
+Items_Refusal :: enum u8 {None, Source_Size, Json, Missing, Type, Count, Text, Join_Size, Dependency_Id, Dependency_Parents, Dependency_Cycle}
 
 // The one text a failed step stores for a refusal. Constant storage, "" for
 // None. It never holds a part of any result.
@@ -29,6 +29,9 @@ items_failure :: proc(why: Items_Refusal) -> string {
 	case .Type:        return `{"status":"failed","op":"fanout","reason":"items_type"}`
 	case .Count:       return `{"status":"failed","op":"fanout","reason":"items_count"}`
 	case .Text:        return `{"status":"failed","op":"fanout","reason":"item_text"}`
+	case .Dependency_Id:      return `{"status":"failed","op":"fanout","reason":"branch_id"}`
+	case .Dependency_Parents: return `{"status":"failed","op":"fanout","reason":"branch_parents"}`
+	case .Dependency_Cycle:   return `{"status":"failed","op":"fanout","reason":"branch_cycle"}`
 	case .Join_Size:   return `{"status":"failed","op":"fanout","reason":"join_size"}`
 	}
 	return ""
@@ -37,7 +40,14 @@ items_failure :: proc(why: Items_Refusal) -> string {
 // True for exactly one of those constants, compared whole.
 items_failure_known :: proc(text: []u8) -> bool {
 	for why in Items_Refusal {
-		if why != .None && string(text) == items_failure(why) {return true}
+		if why > .None && why <= .Join_Size && string(text) == items_failure(why) {return true}
+	}
+	return false
+}
+
+dependency_failure_known :: proc(text: []u8) -> bool {
+	for why in Items_Refusal {
+		if why > .Join_Size && string(text) == items_failure(why) {return true}
 	}
 	return false
 }

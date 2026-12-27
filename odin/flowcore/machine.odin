@@ -45,7 +45,11 @@ Wave :: struct {
 	batch_open:             bool,
 	status:                 [MAX_ITEMS]Item,
 	dynamic_items:          bool, // dynamic_sched.odin; never uses batch_* or status
-	next, done:             u32, // dynamic waves only
+	next, done:             u32, // linear dynamic waves only
+	dependencies, has_losses: bool,
+	failure_policy: Failure_Policy,
+	pending: u32,
+	accepted, lost: Branch_Bits,
 }
 
 Sched :: struct {
@@ -63,6 +67,7 @@ Sched :: struct {
 	live_n:    u32,
 	joins:     u32, // joins made ready; never more than one per wave
 	has_final: bool,
+	dependencies: Dependency_History,
 }
 
 // Admission requires a plan that passed plan_compile, a nonzero caller run ID
@@ -93,6 +98,11 @@ sched_clear_live :: proc "contextless" (s: ^Sched) {
 
 @(private)
 finish :: proc "contextless" (s: ^Sched, cause: Term) {
+	if s.has_wave && s.wave.dependencies {
+		for &row in dependency_rows(s, s.wave.id) {
+			if row.status == .Pending || row.status == .Live {row.status = .Cancelled}
+		}
+	}
 	s.phase = .Terminal
 	s.cause = cause
 	s.has_ready = false
@@ -168,6 +178,7 @@ sched_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 		return {}, false
 	}
 	w := &s.wave
+	if w.dependencies {return dependency_issue(s)}
 	if w.dynamic_items {return dynamic_issue(s)}
 	if w.batch_open {
 		idx, found := lowest_pending(w)
@@ -227,6 +238,7 @@ sched_settle_success :: proc "contextless" (s: ^Sched, t: Ticket, r: Route) -> b
 		return true
 	}
 	w := &s.wave
+	if w.dependencies {return dependency_success(s, t)}
 	if w.dynamic_items {dynamic_settled(s, t); return true}
 	sched_remove_live(s, t)
 	w.status[t.item] = .Done

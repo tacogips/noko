@@ -13,6 +13,7 @@ can_repeat :: proc(s: ^Workspace, plan: ^fc.Plan) -> bool {
 	dispatched := 0
 	for e in s.active[:s.active_n] {
 		if e.phase != .Dispatched {continue}
+		if e.key.ticket.wave != 0 && s.scheduler.wave.dependencies {return false}
 		if !fc.plan_repeatable(plan, e.key.ticket.step) {return false}
 		dispatched += 1
 	}
