@@ -4,16 +4,19 @@
 Every call is a new process. Fixtures, digests and row checks are built here,
 independently of production code. All files stay below the directory in argv.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+from unittest.mock import Mock, patch
 
 SCHEMA = (Path(__file__).resolve().parent / "schema.sql").read_text()
 # The runtime session tables are the reconciliation fixture's. The catalog table is local.
@@ -77,17 +80,68 @@ def packet(task_id, questions=None, attempt="attempt-1", session="session-1", cr
     return value
 
 
+def has_store_files(path):
+    for candidate in (path, *(path.with_name(path.name + suffix) for suffix in ("-journal", "-wal", "-shm"))):
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Let SQLite handle inaccessible paths.
+            return True
+        return True
+    return False
+
+
+def publish_seed(path, image):
+    try:
+        output = open(path, "xb", buffering=0, opener=lambda name, flags: os.open(name, flags, 0o600))
+    except OSError:
+        return False
+
+    created = None
+    try:
+        with output as stream:
+            fd = stream.fileno()
+            created = os.fstat(fd)
+            if stream.write(image) != len(image):
+                raise OSError(f"short write publishing SQLite seed: {path}")
+            stream.flush()
+            os.fchmod(fd, 0o600)
+    except BaseException as error:
+        if created is not None:
+            try:
+                if os.path.samestat(created, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                error.add_note(f"could not remove incomplete SQLite seed: {cleanup_error}")
+        raise
+    return True
+
+
 class Store:
     def __init__(self, path, generation=15, schema=True):
         private_dir(path.parent)
         self.path = path
-        db = sqlite3.connect(path)
-        if schema:
-            db.executescript(SCHEMA)
-            db.execute("INSERT INTO work_intents VALUES('intent-1','{}')")
-        db.execute(f"PRAGMA user_version={generation}")
-        db.commit()
-        db.close()
+
+        def initialize(db):
+            if schema:
+                db.executescript(SCHEMA)
+                db.execute("INSERT INTO work_intents VALUES('intent-1','{}')")
+            db.execute(f"PRAGMA user_version={generation}")
+            db.commit()
+
+        if not has_store_files(path):
+            with closing(sqlite3.connect(":memory:")) as db:
+                initialize(db)
+                image = db.serialize()
+            if publish_seed(path, image):
+                return
+
+        with closing(sqlite3.connect(path)) as db:
+            initialize(db)
         os.chmod(path, 0o600)
 
     def sql(self, statement, args=()):
@@ -115,6 +169,103 @@ class Store:
 
     def dump(self):
         return {name: self.sql(f"SELECT * FROM {name} ORDER BY 1") for name in MUTABLE}
+
+
+def check_store_seed():
+    def snapshot(db):
+        schema = db.execute("SELECT * FROM sqlite_schema ORDER BY type, name").fetchall()
+        return (schema, list(db.iterdump()), db.execute("PRAGMA schema_version").fetchone()[0],
+                db.execute("PRAGMA user_version").fetchone()[0])
+
+    def check_fresh(path, generation, schema):
+        store = Store(path, generation=generation, schema=schema)
+        header = path.read_bytes()[:28]
+        need(header[:16] == b"SQLite format 3\x00" and len(header) == 28, "invalid SQLite seed header")
+        counter = int.from_bytes(header[24:28], "big")
+        need(counter <= 1, f"fresh seed used {counter} disk transactions")
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600, "seed file mode")
+        for directory in path.parents:
+            if directory == root:
+                break
+            need(stat.S_IMODE(directory.stat().st_mode) == 0o700, f"seed directory mode: {directory}")
+        need(list(path.parent.iterdir()) == [path], "unexpected seed files")
+
+        with closing(sqlite3.connect(":memory:")) as reference, closing(sqlite3.connect(path)) as actual:
+            need(actual.execute("PRAGMA database_list").fetchall() == [(0, "main", str(path))], "seed main filename")
+            if schema:
+                reference.executescript(SCHEMA)
+                reference.execute("INSERT INTO work_intents VALUES(?, ?)", ("intent-1", "{}"))
+            reference.execute(f"PRAGMA user_version={generation}")
+            reference.commit()
+            expected = snapshot(reference)
+            got = snapshot(actual)
+            need(got == expected and got[3] == generation, f"seed contents: generation={generation}, schema={schema}")
+            need(schema or not got[0], "bare seed has schema objects")
+            need(actual.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "seed integrity")
+        need(list(path.parent.iterdir()) == [path], "unexpected files after reopening seed")
+        return store
+
+    def expect_sqlite_error(path, code, message):
+        try:
+            Store(path)
+        except sqlite3.DatabaseError as error:
+            need(error.sqlite_errorcode == code and message in str(error), f"unexpected seed SQLite error: {error}")
+        else:
+            need(False, f"seed accepted {path}")
+
+    with tempfile.TemporaryDirectory(prefix="sqlite-seed-", dir=BASE) as scratch:
+        root = Path(scratch)
+        first = check_fresh(root / "first" / DEFAULT_DB, 15, True)
+        peer = check_fresh(root / "peer" / DEFAULT_DB, 15, True)
+        need(not first.path.samefile(peer.path), "fresh seeds share an inode")
+        first.sql("CREATE TABLE seed_sentinel (value TEXT)")
+        first.sql("INSERT INTO seed_sentinel VALUES ('kept')")
+        with closing(sqlite3.connect(first.path)) as db:
+            mutated = snapshot(db)
+        later = check_fresh(root / "later" / DEFAULT_DB, 15, True)
+        need(not first.path.samefile(later.path) and not peer.path.samefile(later.path), "later seed reused an inode")
+        for clean in (peer, later):
+            need(clean.sql("SELECT name FROM sqlite_schema WHERE name='seed_sentinel'") == [], "seed mutation leaked")
+        expect_sqlite_error(first.path, sqlite3.SQLITE_ERROR, "already exists")
+        with closing(sqlite3.connect(first.path)) as db:
+            need(snapshot(db) == mutated, "duplicate schema changed the existing seed")
+        Store(first.path, generation=14, schema=False)
+        with closing(sqlite3.connect(first.path)) as db:
+            need(snapshot(db) == (*mutated[:3], 14), "bare reopen changed data or schema")
+
+        for generation in range(12, 17):
+            check_fresh(root / f"generation-{generation}" / DEFAULT_DB, generation, True)
+        for generation in (15, 12):
+            check_fresh(root / f"bare-{generation}" / DEFAULT_DB, generation, False)
+
+        malformed = root / "malformed.sqlite"
+        malformed.write_bytes(b"not a SQLite database")
+        expect_sqlite_error(malformed, sqlite3.SQLITE_NOTADB, "file is not a database")
+        need(malformed.read_bytes() == b"not a SQLite database", "malformed seed was replaced")
+        directory = root / "directory.sqlite"
+        directory.mkdir()
+        expect_sqlite_error(directory, sqlite3.SQLITE_CANTOPEN, "unable to open database file")
+        need(directory.is_dir(), "directory seed target was replaced")
+
+        open_file = open
+
+        @contextmanager
+        def short_write(path, mode, **options):
+            with open_file(path, mode, **options) as output:
+                wrapped = Mock(wraps=output)
+                wrapped.write.side_effect = lambda image: output.write(image[:24])
+                yield wrapped
+
+        failed = root / "failed" / DEFAULT_DB
+        with patch("builtins.open", side_effect=short_write):
+            try:
+                Store(failed)
+            except OSError as error:
+                need("short write publishing SQLite seed" in str(error), f"unexpected seed write error: {error}")
+            else:
+                need(False, "short seed write succeeded")
+        need(not list(failed.parent.iterdir()), "short seed write left an incomplete file")
 
 
 class Home:
@@ -1529,6 +1680,7 @@ def main():
     BASE = Path(sys.argv[1])
     BASE.mkdir(mode=0o700)
     BASE = BASE.resolve()
+    check_store_seed()
     sys.path.insert(0, str(Path(__file__).resolve().parent / "replay"))
     from latest_record import check as check_latest_record
     check_latest_record(BASE.parent)
