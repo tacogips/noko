@@ -342,6 +342,122 @@ def case_crash(driver, scratch, point):
     expect(cause(done) == "succeeded" and b'{"a":1}' in cs.results(h), point + " resumes without options " + describe(done))
 
 
+def gather_output(data):
+    return {"size": str(len(data)), "hash": hashlib.sha256(data).hexdigest()}
+
+
+def gather_receipts(journal, records, status, expected):
+    """Match each status receipt to a single successful journal completion."""
+    operations = ["reserve", "dispatch", "complete"] * len(expected)
+    receipts = status.get("receipts")
+    complete = records[2::3]
+    actual_keys = [row["key"][1:] for row in complete]
+    expected_keys = [key for key, _ in expected]
+    shape = ([row["op"] for row in records] == operations and actual_keys == expected_keys
+             and isinstance(receipts, list) and len(receipts) == len(expected))
+    expect(shape, f"Gather journal and status must cover exactly {expected_keys}, got {actual_keys}")
+    if not shape:
+        return False
+
+    valid = True
+    for reserve, dispatch, row, receipt, (_, data) in zip(records[::3], records[1::3], complete, receipts, expected):
+        key, revision = row["key"], row["revision"]
+        output = gather_output(data)
+        closed = {"ticket": key.raw[72:96], "attempt": key.attempt, "revision": revision,
+                  "disposition": journal.SUCCESS, "failure": 0,
+                  "output": (len(data), bytes.fromhex(output["hash"]))}
+        matching = (reserve["issued"] == [key] and dispatch["key"] == key
+                    and not reserve["closed"] and not dispatch["closed"] and row["closed"] == [closed]
+                    and receipt == {"key": list(map(str, key[1:])), "revision": str(revision),
+                                    "disposition": "success", "failure": "none", "output": output})
+        expect(matching, f"Gather completion {key[1:]} must close its own ticket with matching receipt {receipt!r}")
+        valid &= matching
+    return valid
+
+
+def case_gather_reopen(driver, scratch):
+    h = cs.Home(driver, scratch, "gather-reopen")
+    batches = [b'[{"id":"a"},{"id":"b"}]', b'[{"id":"c"}]']
+    want = b'{"context":null,"itemCount":3,"items":[{"id":"a"},{"id":"b"},{"id":"c"}],"selectedCount":3}'
+    plan = gather_plan(h, batches[1].decode())
+    cut = run_plan(h, plan, env={"RH_CRASH_POINT": "after_receipt_commit:3"})
+    cut_ok = cut.returncode == 42 and not cut.stdout and not cut.stderr
+    expect(cut_ok, "Gather cuts after the first child commits " + describe(cut))
+    if not cut_ok:
+        return
+
+    journal = cs.journal_decoder()
+    sealed = h.snapshot()
+    prefix = journal.decode(sealed[cs.RUN_JOURNAL])
+    status = h.call("status")
+    before = view(status)
+    read_only = (status.returncode == 0 and not status.stderr and h.snapshot() == sealed
+                 and before.get("id") == "7" and before.get("active") == []
+                 and "terminal" in before and before["terminal"] is None
+                 and not before.get("stepFailures"))
+    expect(read_only, "Gather status must leave the nonterminal cut unchanged " + describe(status))
+    blobs = {name: data for name, data in sealed.items() if "/r-" in name}
+    batch_only = len(blobs) == 1
+    expect(batch_only, f"Gather cut must contain only the source blob, found {len(blobs)}")
+    if not read_only or not batch_only:
+        return
+    batch_blob, = blobs.values()
+    expected = [((1, 0, 0, 0, 1), b"{}"), ((2, 1, 0, 0, 2), batch_blob), ((3, 2, 2, 0, 3), batches[0])]
+    if not gather_receipts(journal, prefix, before, expected):
+        return
+    batch_name = f"{cs.HOST_DIR}/{cs.result_name(prefix[5]['key'].raw, batch_blob)}"
+    cut_head = (before.get("revision") == str(prefix[-1]["revision"])
+                and all(row["cause"] == journal.CAUSE_NONE and row["sink"] == (0, bytes(32))
+                        for row in prefix))
+    expect(cut_head, "Gather cut must end at the accepted child with no join or sink")
+    batch_bound = blobs == {batch_name: batch_blob}
+    expect(batch_bound, f"Gather cut must store the batch result under {batch_name}, found {list(blobs)}")
+    if not cut_head or not batch_bound:
+        return
+
+    resume = h.call("resume")
+    after = view(resume)
+    success = resume.returncode == 0 and not resume.stderr and cause(resume) == "succeeded"
+    expect(success, "Gather resumes and succeeds " + describe(resume))
+    if not success:
+        return
+    finished = h.snapshot()
+    records = journal.decode(finished[cs.RUN_JOURNAL])
+    identity = ("id", "definition", "policy", "planRevision", "planInstance")
+    expect(records[:len(prefix)] == prefix and all(after[field] == before[field] for field in identity)
+           and after["receipts"][:len(expected)] == before["receipts"] and after["active"] == [],
+           "Gather resume preserves the sealed prefix, run identity and accepted receipts")
+    expected += [((4, 2, 2, 1, 4), batches[1]), ((5, 3, 0, 0, 5), want)]
+    if not gather_receipts(journal, records, after, expected):
+        return
+
+    batch = json.loads(batch_blob)
+    digests = [gather_output(data)["hash"] for data in batches]
+    expect(batch["batchCount"] == 2 and batch["itemCount"] == 3
+           and [canonical(items).encode() for items in batch["items"]] == batches
+           and batch["receipt"]["batchDigests"] == digests,
+           "the stored source batches and their digests match both child receipts in index order")
+    join = records[-1]
+    sink = gather_output(want)
+    expect(after["terminal"] == {"cause": "succeeded", "decisive": list(map(str, join["key"][1:])),
+                                 "sink": sink, "uncertain": []}
+           and after["revision"] == str(join["revision"])
+           and join["cause"] == journal.CAUSE_SUCCEEDED and join["uncertain"] == 0
+           and join["sink"] == (len(want), bytes.fromhex(sink["hash"]))
+           and all(row["cause"] == journal.CAUSE_NONE for row in records[:-1]),
+           "the Gather receipt is the sole terminal success and names the ordered sink")
+    join_name = f"{cs.HOST_DIR}/{cs.result_name(join['key'].raw, want)}"
+    expect({name: data for name, data in finished.items() if "/r-" in name}
+           == {batch_name: batch_blob, join_name: want},
+           "Gather publishes exactly one ordered result alongside the unchanged source blob")
+
+    for verb in ("status", "resume"):
+        reopened = h.call(verb)
+        expect(reopened.returncode == 0 and not reopened.stderr
+               and view(reopened) == after and h.snapshot() == finished,
+               f"terminal Gather {verb} leaves the full view and store unchanged " + describe(reopened))
+
+
 def case_agent_and_data(driver, scratch):
     h = cs.Home(driver, scratch, "mixed")
     (h.work / "agent").mkdir(mode=0o700)
@@ -361,6 +477,7 @@ def process(binary, scratch):
              (case_deadline,), (case_killed,), (case_refusals,)]
     if driver:
         cases += [(case_crash, p) for p in ("after_reserve:2", "after_dispatch:2", "after_result_sync")]
+        cases.append((case_gather_reopen,))
         cases.append((case_agent_and_data,))
 
     def one(case):
