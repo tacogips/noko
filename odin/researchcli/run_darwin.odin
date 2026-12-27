@@ -1,7 +1,7 @@
 #+build darwin
 package researchcli
 
-// Foreground composition of the five command forms. Each mutating command binds
+// Foreground composition of the research command forms. Each mutating command binds
 // a fresh request, performs its effects and renders only from a matching Done
 // receipt read back from the store.
 
@@ -202,7 +202,7 @@ render_thread :: proc(o: ^Out, s: ^store.Snapshot, ref: rs.Thread_Ref, format: s
 	put(o, `,"topic":`)
 	json_string(o, s.thread.topic)
 	put(o, `,"status":`)
-	json_string(o, s.thread.failed ? "Failed" : s.thread.status == .Closed ? "Closed" : "Open")
+	json_string(o, rs.page_status(s.thread.status, s.thread.failed))
 	put(o, `,"created_at":`)
 	json_string(o, rs.rfc3339(s.thread.created_ms, &stamp))
 	put(o, `,"closed_at":`)
@@ -741,6 +741,9 @@ process_main :: proc(tail: []string, resolve: proc() -> (model: string, exit: in
 	binding: Binding
 	defer binding_release(&binding)
 	if !binding_load(&binding, cmd.op) {return fail(UNBOUND)}
+	if request, ok := cmd.page.?; ok {
+		return list_page(binding.dirs[.Store], binding.owner, request)
+	}
 
 	ref: Maybe(rs.Thread_Ref)
 	text := cmd.op == .Ask ? cmd.thread : Maybe(string)(cmd.argument)

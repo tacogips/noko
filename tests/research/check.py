@@ -8,6 +8,7 @@ production Claude Code adapter.
 
 usage: check.py NOKO CUT_NOKO SEED PRIVATE_DIR
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -725,9 +726,116 @@ def handback_is_recorded():
         require(second.returncode == 1 and second.stdout == "" and links == 1, f"refused promotion {second}")
 
 
+
+def conversation_page_reopen(witness=None):
+    env = Env("conversation-page")
+    first = env.ask("research", "list")["thread_ref"]
+    second = env.ask("research", "evidence", "--topic", "ops")["thread_ref"]
+    env.ask("research", "continue", "--thread", first)
+    env.ok("research", "close", second)
+    path = env.root / "store" / "research.db"
+    foreign = b"00000000-0000-7000-8000-000000000001"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE threads SET created_ms=123")
+        for key in (foreign, first.encode()):
+            db.execute("INSERT INTO threads VALUES(8,?,?,0,0,123,0,0,77)", (key, b"topic:foreign"))
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT id,topic,status,failed,revision FROM threads WHERE owner=7 ORDER BY id").fetchall()
+    expected = [{"thread_ref": key.decode(), "topic": topic.decode(),
+                 "status": "Failed" if failed else "Closed" if state else "Open", "revision": revision}
+                for key, topic, state, failed, revision in rows]
+    variables = {k: v for k, v in env.variables().items()
+                 if k in ("HOME", "XDG_CONFIG_HOME", "TMPDIR", "PATH", "NOKO_RESEARCH_STORE",
+                          "NOKO_RESEARCH_MAINBOT")}
+    variables.update(TMP=variables["TMPDIR"], TEMP=variables["TMPDIR"])
+    (env.root / "home" / ".noko" / "nokoapp" / "models.conf").unlink()
+
+    def snapshot():
+        files = {str(p.relative_to(env.root)): p.read_bytes() if p.is_file() else None
+                 for p in env.root.rglob("*")}
+        return env.rows(), env.receipts(), env.launches(), files
+
+    before = snapshot()
+
+    def page(*args, phase="first", read_env=variables):
+        result = env.run("research", "--list", *args, env=read_env)
+        require(result.returncode == 0, f"clean page {phase} exit {result.returncode}: {result.stderr}")
+        value = json.loads(result.stdout)
+        require(result.stderr == "" and set(value) == {"threads", "next_cursor"}
+                and result.stdout == json.dumps(value, separators=(",", ":")) + "\n",
+                f"page wire shape {result}")
+        return result.stdout, value
+
+    raw, one = page("--limit", "1")
+    require(one["threads"] == expected[:1], "clean page first rows diverged")
+    token = one["next_cursor"]
+    require(isinstance(token, str) and len(token) == 103, "first page continuation")
+    if witness == "first":
+        return
+    _, two = page("--cursor", token, "--limit", "1", "--output", "json", phase="second")
+    require(two == {"threads": expected[1:], "next_cursor": None}, "clean page second rows diverged")
+    if witness == "second":
+        return
+    require(page("--limit", "1")[0] == raw, "reopened page bytes changed")
+    require(page("--limit", "100")[1] == {"threads": expected, "next_cursor": None}, "maximum page")
+    for row in expected:
+        shown = json.loads(env.ok("research", "show", row["thread_ref"], "--output", "json", env=variables).stdout)
+        require(all(shown[k] == row[k] for k in ("thread_ref", "topic", "status")), "page does not match Show")
+    empty = dict(variables, NOKO_RESEARCH_MAINBOT="9")
+    require(json.loads(env.ok("research", "--list", env=empty).stdout) ==
+            {"threads": [], "next_cursor": None}, "empty owner")
+    restart = "research page changed; restart listing"
+    env.refused(restart, "research", "--list", "--limit", "2", "--cursor", token, env=variables)
+    env.refused(restart, "research", "--list", "--limit", "1", "--cursor", token,
+                env=dict(variables, NOKO_RESEARCH_MAINBOT="8"))
+    changed = token[:-1] + ("0" if token[-1] != "0" else "1")
+    env.refused(restart, "research", "--list", "--limit", "1", "--cursor", changed, env=variables)
+    refused = env.refused("invalid research page cursor", "research", "--list", "--cursor", "secret-token",
+                          code=2, env=variables)
+    require("secret-token" not in refused.stderr, "cursor echoed on refusal")
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        lost = subprocess.run([str(NOKO), "research", "--list"], env=variables, cwd=env.root / "home",
+                              stdout=write, stderr=subprocess.PIPE, text=True, timeout=180)
+        require(lost.returncode == 1 and "research page output failed" in lost.stderr, "lost page output")
+    finally:
+        os.close(write)
+    require(snapshot() == before, "page reads changed files, requests or launches")
+
+    copy = env.root / "copied-store"
+    copy.mkdir(mode=0o700)
+    copy_path = copy / path.name
+    shutil.copyfile(path, copy_path)
+    copy_path.chmod(0o600)
+    copied_env = dict(variables, NOKO_RESEARCH_STORE=str(copy))
+    before = snapshot()
+    env.refused(restart, "research", "--list", "--limit", "1", "--cursor", token, env=copied_env)
+    copied_token = page("--limit", "1", read_env=copied_env)[1]["next_cursor"]
+    require(snapshot() == before, "copied-store reads had effects")
+
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE threads SET revision=revision+1 WHERE owner=7 AND id=?",
+                   (expected[1]["thread_ref"].encode(),))
+    before = snapshot()
+    env.refused(restart, "research", "--list", "--limit", "1", "--cursor", token, env=variables)
+    require(snapshot() == before, "revision refusal had effects")
+
+    with closing(sqlite3.connect(copy_path)) as db, db:
+        db.execute("INSERT INTO threads VALUES(7,?,?,0,0,123,0,0,0)", (foreign, b"topic:general"))
+    before = snapshot()
+    env.refused(restart, "research", "--list", "--limit", "1", "--cursor", copied_token, env=copied_env)
+    require(snapshot() == before, "insertion refusal had effects")
+
+
 if __name__ == "__main__":
     os.umask(0o077)
-    for case in (grammar, binding, conversation, interrupted, archive_and_promote, corrupt_history,
+    if len(sys.argv) > 5:
+        require(sys.argv[5:] in (["first"], ["second"]), "unknown page witness")
+        conversation_page_reopen(sys.argv[5])
+        print("conversation page witness passed", flush=True)
+        sys.exit(0)
+    for case in (conversation_page_reopen, grammar, binding, conversation, interrupted, archive_and_promote, corrupt_history,
                  oversized_history, moved_and_removed, cuts, during_turn, handback_is_recorded):
         case()
         print("case", case.__name__, "passed", flush=True)

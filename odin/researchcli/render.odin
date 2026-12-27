@@ -1,6 +1,8 @@
 package researchcli
 
+import rs "../research"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 
 // One JSON or text output. failed stays set from the first write that did not
@@ -68,4 +70,29 @@ json_strings :: proc(o: ^Out, items: []string) {
 		json_string(o, item)
 	}
 	put(o, "]")
+}
+
+@(private)
+render_page :: proc(o: ^Out, rows: []rs.Page_Row, next: Maybe(rs.Page_Token)) {
+	put(o, `{"threads":[`)
+	for &row, i in rows {
+		if i != 0 {put(o, ",")}
+		put(o, `{"thread_ref":`)
+		json_string(o, string(row.ref.bytes[:]))
+		put(o, `,"topic":`)
+		json_string(o, string(row.topic[:row.topic_len]))
+		put(o, `,"status":`)
+		json_string(o, rs.page_status(row.status, row.failed))
+		put(o, `,"revision":`)
+		number: [20]u8
+		put(o, strconv.write_uint(number[:], row.revision, 10))
+		put(o, "}")
+	}
+	put(o, `],"next_cursor":`)
+	if token, ok := next.?; ok {
+		json_string(o, string(token[:]))
+	} else {
+		put(o, "null")
+	}
+	put(o, "}\n")
 }
