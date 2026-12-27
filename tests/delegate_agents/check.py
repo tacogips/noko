@@ -29,8 +29,11 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 import owned  # noqa: E402
 import verdicts  # noqa: E402
 
@@ -744,8 +747,172 @@ def d16(binary, tag, thread_factory=threading.Thread):
     d16_launches(sent, rows, [os.path.realpath(r["cwd"]) for r in agent.launches()])
 
 
+def edit_topic(world, binary, action, revision):
+    topics = world.store.parent / "topics"
+    result = world.noko(binary, "topic", action, "--store", topics, "--bot", "1", "--topic", "topic:side",
+                        "--profile", "local", "--target", "local", "--operation", f"noko.topic.{action}",
+                        "--write", "--expected", revision)
+    require(result.returncode == 0, f"topic {action} committed", (result.stdout, result.stderr))
+
+
+def create_side(world, binary):
+    created = world.noko(binary, "topic", "create", "side")
+    require(created.returncode == 0, "side topic created", (created.stdout, created.stderr))
+    task = world.noko(binary, "board", "create", "--topic", "side", "--title", "Held fixture task", "--status", "todo")
+    require(task.returncode == 0, "side board seeded", (task.stdout, task.stderr))
+
+
+def topic_bytes(world):
+    return (world.store.parent / "topics" / "topics.img").read_bytes()
+
+
+def board_bytes(world):
+    tasks = world.store.parent / "tasks"
+    return {p.name: p.read_bytes() for p in tasks.glob("tasks.sqlite*") if p.is_file()}
+
+
+def start_host(world, binary):
+    host = world.start(binary, "send", "--serve")
+    require(world.line(host) == b"noko: send: host ready\n", "topic test host ready")
+    return host
+
+
+def stop_host(world, host):
+    host.send_signal(signal.SIGTERM)
+    result = world.finish(host)
+    check(result.returncode == 0, "topic test host reaped", (result.returncode, result.stderr))
+
+
+def paused_send_direct(binary, tag):
+    world = World(f"{tag}-paused-direct")
+    create_side(world, binary)
+    edit_topic(world, binary, "pause", 1)
+    image, board = topic_bytes(world), board_bytes(world)
+    agent, args = world.claude("gate", model=os.urandom(6).hex())
+    agent.release()
+    args += ["--topic", "side"]
+    denied = world.send(binary, "paused implicit", args)
+    check(denied.returncode == 1 and denied.stderr == b"noko: send: topic_inactive\n"
+          and denied.stdout == b"" and not world.rows() and not agent.launches(),
+          "paused implicit direct leaves no row", (denied.returncode, denied.stderr, world.rows()))
+    host = start_host(world, binary)
+    denied = world.send(binary, "paused local", args, "--local")
+    rows = world.rows()
+    seen = {"code": denied.returncode, "rows": rows, "launches": len(agent.launches())}
+    check(denied.returncode == 1 and denied.stderr == b"noko: send: topic_inactive\n"
+          and denied.stdout == b"" and not rows and not agent.launches(),
+          "paused local leaves no row", (denied.stderr, seen), observed=seen)
+    check(image == topic_bytes(world) and board == board_bytes(world), "paused direct leaves authority and board intact")
+    stop_host(world, host)
+
+    edit_topic(world, binary, "resume", 2)
+    held, held_args = world.claude("gate", answer="once", model=os.urandom(6).hex())
+    child = world.start(binary, "send", "fresh", "--authorize-launch", *held_args, "--topic", "side", "--local")
+    drone = drone_of(world.line(child))
+    require(drone and wait(lambda: held.launches() and running(world)), "fresh direct worker started")
+    edit_topic(world, binary, "pause", 3)
+    image = topic_bytes(world)
+    current, _ = world.status(binary, drone)
+    check(current.get("state") == "Running", "pause after start preserves readable running state", current)
+    held.release()
+    result = world.finish(child)
+    check(result.returncode == 0 and result.stdout == b"once" and len(held.launches()) == 1 and held.ended(),
+          "fresh direct completes once after pause", (result.returncode, result.stdout, result.stderr))
+    check(not [r for r in world.rows() if r["state"] < 3] and image == topic_bytes(world)
+          and board == board_bytes(world), "fresh direct settles and leaves authority and board intact")
+
+
+def saturate_host(world, binary):
+    host = start_host(world, binary)
+    filler, args = world.claude("stall", model=os.urandom(6).hex())
+    for _ in range(4):
+        queued = world.send(binary, "occupy a slot", args, "--detach", "--output", "json")
+        require(queued.returncode == 0, "one filler accepted", queued.stderr)
+    require(wait(lambda: len(running(world)) == 4 and len(filler.launches()) == 4), "all host slots held")
+    return host, filler
+
+
+def paused_send_claim(binary, tag):
+    for scenario in ("paused", "resumed", "owner", "revoked", "cancel"):
+        world = World(f"{tag}-paused-claim-{scenario}")
+        create_side(world, binary)
+        target, args = world.claude("gate", answer="fresh", model=os.urandom(6).hex())
+        target_work = world.dir / "target-work"
+        target_work.mkdir(mode=0o700)
+        args += ["--topic", "side", "--working-dir", target_work]
+        denied = world.send(binary, "without host", args, "--detach")
+        check(denied.returncode == 1 and denied.stderr == b"detach requires a persistent host\n"
+              and not world.rows(), "detached target needs a host")
+        host, filler = saturate_host(world, binary)
+        waiting = None
+        if scenario == "paused":
+            waiting = world.start(binary, "send", "waiting target", "--authorize-launch", *args)
+            drone = drone_of(world.line(waiting))
+        else:
+            queued = world.send(binary, "detached target", args, "--detach", "--output", "json")
+            require(queued.returncode == 0, "detached target accepted", queued.stderr)
+            drone = json.loads(queued.stdout)["drone_id"]
+        require(drone and wait(lambda: any(r["id"] == drone and r["state"] == 0 for r in world.rows())),
+                "target queued behind observed held workers", world.rows())
+
+        expected = "topic_stale"
+        if scenario in ("paused", "resumed", "cancel"):
+            edit_topic(world, binary, "pause", 1)
+        if scenario == "resumed":
+            edit_topic(world, binary, "resume", 2)
+        if scenario == "owner":
+            import shutil
+            topics = world.store.parent / "topics"
+            topics.rename(topics.with_name("prior-topics"))
+            shutil.copytree(topics.with_name("prior-topics"), topics)
+            expected = "topic_wrong_owner"
+        if scenario == "revoked":
+            target.exe.chmod(0o600)
+            expected = "launch_grant_invalid"
+        if scenario == "cancel":
+            cancelled = world.noko(binary, "drone", "cancel", drone)
+            check(cancelled.returncode == 0 and cancelled.stdout == b"Status: Cancelled\n", "inactive queue is cancellable")
+            expected = "cancelled"
+        image, board = topic_bytes(world), board_bytes(world)
+        if waiting is not None:
+            first = running(world)[0]["id"]
+            cancelled = world.noko(binary, "drone", "cancel", first)
+            require(cancelled.returncode == 0, "one slot released for paused target", cancelled.stderr)
+            result = world.finish(waiting)
+            check(result.returncode == 1 and not result.stdout and b"topic_stale" in result.stderr,
+                  "hosted wait sees refusal", (result.returncode, result.stdout, result.stderr))
+            stop_host(world, host)
+        else:
+            stop_host(world, host)
+            if scenario != "cancel":
+                check(any(r["id"] == drone and r["state"] == 0 for r in world.rows()), "detached target survives stopped host")
+            result = world.noko(binary, "send", "--serve", "--once")
+            check(result.returncode == 0, "restarted host settled target", (result.returncode, result.stderr))
+        require(filler.ended(), "saturation fixtures ended")
+        rows = world.rows()
+        row = next((r for r in rows if r["id"] == drone), {})
+        seen = {"state": row.get("state"), "reason": row.get("reason"), "launches": len(target.launches())}
+        check(row.get("state") == 6 and row.get("reason") == expected and not target.launches()
+              and not [r for r in rows if r["state"] < 3],
+              f"{scenario} claim withdraws without starting", seen, observed=seen)
+        visible, status = world.status(binary, drone)
+        check(status.returncode == 0 and visible.get("reason") == expected, "withdrawn row remains readable", visible)
+        check(image == topic_bytes(world) and board == board_bytes(world), "claim preserves authority and board")
+        if scenario == "resumed":
+            host = start_host(world, binary)
+            target.release()
+            fresh = world.send(binary, "fresh", args)
+            check(fresh.returncode == 0 and fresh.stdout == b"fresh" and len(target.launches()) == 1 and target.ended(),
+                  "fresh hosted request completes once", (fresh.returncode, fresh.stdout, fresh.stderr))
+            stop_host(world, host)
+            rows = world.rows()
+            check(any(r == row for r in rows) and not [r for r in rows if r["state"] < 3]
+                  and image == topic_bytes(world) and board == board_bytes(world), "fresh request leaves stale refusal intact")
+
+
 CASES = {"D1": d1, "D2": d2, "D3": d3, "D4": d4, "D5": d5, "D6": d6, "D7": d7, "D8": d8, "D9": d9,
          "D10": d10, "D11": d11, "D12": d12, "D13": d13, "D15": d15, "D16": d16}
+TOPIC_CASES = {"paused_send_direct": paused_send_direct, "paused_send_claim": paused_send_claim}
 
 
 def cleanup():
@@ -765,7 +932,7 @@ def arguments(argv, environ):
     names = list(CASES)
     if argv[:1] == ["--cases"]:
         names = argv[1].split(",") if len(argv) > 1 else []
-        if not names or len(set(names)) != len(names) or any(name not in CASES for name in names):
+        if not names or len(set(names)) != len(names) or any(name not in CASES and name not in TOPIC_CASES for name in names):
             raise verdicts.Rejected(f"--cases needs known cases, each once: {names}")
         argv = argv[2:]
     if len(argv) < 2:
@@ -780,6 +947,43 @@ def arguments(argv, environ):
     return run, binaries, names
 
 
+TOPIC_WITNESSES = (
+    "pausedAdmission", "pausedDirectStart", "pausedClaim", "staleClaim", "pausedClaimedStart",
+    "revokedStart", "replacedOwner", "cancelStarting", "startThenPause", "resumedProgress",
+)
+
+
+def topic_gate(environ):
+    root = RUN.parent
+    traces = [root / "traces" / f"{name}Test.itf.json" for name in TOPIC_WITNESSES]
+    if not all(p.is_file() and p.stat().st_size for p in traces):
+        raise verdicts.Rejected("one or more required topic witnesses are missing")
+    with TemporaryDirectory(prefix="topic-verify-", dir=RUN) as home:
+        env = dict(environ, HOME=home, TMPDIR=home, TMP=home, TEMP=home)
+
+        def checked(command, *, env=env, required=None):
+            done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, timeout=300)
+            print(f"{list(map(str, command))} exit {done.returncode}\n{done.stdout.rstrip()}", flush=True)
+            verdicts.succeeded(str(command[0]), done.returncode, done.stdout)
+            if required is not None and required not in done.stdout:
+                raise verdicts.Rejected(f"missing completed test verdict: {command}")
+
+        checked([root / "replay", *traces], required=f"Replayed {len(traces)} traces")
+        vet = ["-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access"]
+        name = "main.delegate_topic_guards_real_claim_copy_and_path_refusals"
+        checked(["odin", "check", "odin/cmd/noko", *vet, "-vet-packages:main,delegate,delegatestore,topicstore"])
+        for label, sanitizer in (("native", []), ("address", ["-sanitize:address"]), ("thread", ["-sanitize:thread"])):
+            with TemporaryDirectory(prefix=f"topic-{label}-", dir=RUN) as isolated:
+                isolated_env = dict(env, HOME=isolated, TMPDIR=isolated, TMP=isolated, TEMP=isolated,
+                                    ASAN_OPTIONS="detect_stack_use_after_return=1")
+                checked(["odin", "test", "odin/cmd/noko", "-debug", *check_modes.plain(), *sanitizer,
+                         "-vet", "-vet-packages:main,delegatestore,topicstore",
+                         "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                         f"-define:ODIN_TEST_NAMES={name}", f"-out:{root / f'topic-{label}-test'}"],
+                        env=isolated_env, required="Finished 1 test")
+
+
 def main(argv, environ):
     global RUN
     try:
@@ -788,6 +992,13 @@ def main(argv, environ):
         print(f"delegate_agents: {refusal}", file=sys.stderr)
         return 2
     RUN.mkdir(parents=True, exist_ok=True)
+    if argv[:1] != ["--cases"]:
+        names += list(TOPIC_CASES)
+        try:
+            topic_gate(environ)
+        except (verdicts.Rejected, OSError, subprocess.TimeoutExpired) as error:
+            spoil(f"topic verification prerequisites failed: {error}")
+    handlers = CASES | TOPIC_CASES
     jobs = []
     for i, binary in enumerate(binaries):
         jobs += [(name, binary, f"b{i}") for name in names]
@@ -796,7 +1007,7 @@ def main(argv, environ):
     def one(job):
         name, binary, tag = job
         try:
-            CASES[name](binary, tag)
+            handlers[name](binary, tag)
             completed.append(job)
         except Exception as error:  # A crashed case is a failure, not a skip.
             import traceback

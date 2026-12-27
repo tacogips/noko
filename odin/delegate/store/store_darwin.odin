@@ -12,7 +12,7 @@ import "core:sys/posix"
 
 DATABASE :: "drones.db"
 APPLICATION_ID :: 1313752132
-SCHEMA_VERSION :: 1
+SCHEMA_VERSION :: 2
 
 Status :: enum u8 {
 	Ok,
@@ -40,6 +40,7 @@ Launch :: struct {
 
 Store :: struct {
 	db: rawptr,
+	version: i64,
 }
 
 @(private)
@@ -72,40 +73,39 @@ leaf_status :: proc(dir_fd: i32) -> Status {
 	return .Ok
 }
 
-@(private)
-scalar :: proc(db: rawptr, sql: cstring) -> (value: i64, status: Status) {
-	stmt := prepare(db, sql, nil) or_return
-	defer _ = sqlite3_finalize(stmt)
-	status = next_row(stmt)
-	if status == .Ok {value = sqlite3_column_int64(stmt, 0)}
-	return
-}
-
 // A database with no table and no identity is a new one.
 @(private)
-identity :: proc(db: rawptr) -> (fresh: bool, status: Status) {
-	application := scalar(db, "PRAGMA application_id") or_return
-	version := scalar(db, "PRAGMA user_version") or_return
-	tables := scalar(db, "SELECT count(*) FROM sqlite_schema") or_return
-	if application == 0 && version == 0 && tables == 0 {return true, .Ok}
-	if application != APPLICATION_ID || version != SCHEMA_VERSION {return false, .Foreign}
-	return false, .Ok
+identity :: proc(db: rawptr) -> (version: i64, status: Status) {
+	stmt := prepare(db, "SELECT application_id,user_version,(SELECT count(*) FROM sqlite_schema) FROM pragma_application_id(),pragma_user_version()", nil) or_return
+	defer _ = sqlite3_finalize(stmt)
+	next_row(stmt) or_return
+	application := sqlite3_column_int64(stmt, 0)
+	v := sqlite3_column_int64(stmt, 1)
+	if application == 0 && v == 0 && sqlite3_column_int64(stmt, 2) == 0 {return 0, .Ok}
+	if application != APPLICATION_ID || (v != 1 && v != SCHEMA_VERSION) {return 0, .Foreign}
+	return v, .Ok
 }
 
 @(private)
-create_schema :: proc(db: rawptr) -> Status {
-	execute(db, "BEGIN IMMEDIATE") or_return
-	// Another process may have created it while this one waited.
-	fresh, status := identity(db)
-	if status == .Ok && fresh {
-		for sql in ([]cstring{SCHEMA, "PRAGMA application_id=1313752132", "PRAGMA user_version=1"}) {
-			if _, status = execute(db, sql); status != .Ok {break}
-		}
+create_schema :: proc(s: ^Store, can_upgrade: bool) -> Status {
+	begin(s) or_return
+	// Another opener may have created or upgraded it before BEGIN.
+	version, status := identity(s.db)
+	if status == .Ok && version == 1 && !can_upgrade {status = .Busy}
+	if status == .Ok && version == 0 {
+		_, status = execute(s.db, SCHEMA)
+		if status == .Ok {_, status = execute(s.db, "PRAGMA application_id=1313752132")}
 	}
-	if status == .Ok {
-		_, status = execute(db, "COMMIT")
+	if status == .Ok && version < SCHEMA_VERSION {
+		// Refuse lookalike databases before marking them as our v2 schema.
+		stmt: rawptr
+		stmt, status = prepare(s.db, "SELECT " + COLUMNS + ",text,executable,home,answer FROM drones LIMIT 0", nil)
+		if status == .Ok && sqlite3_finalize(stmt) != SQLITE_OK {status = .Io}
+		if status == .Ok {_, status = execute(s.db, LAUNCH_SCHEMA)}
+		if status == .Ok {_, status = execute(s.db, "PRAGMA user_version=2")}
 	}
-	if status != .Ok {_, _ = execute(db, "ROLLBACK")}
+	status = finish(s, status)
+	if status == .Ok {s.version = SCHEMA_VERSION}
 	return status
 }
 
@@ -152,7 +152,7 @@ admit_leaf :: proc(dir_fd: i32, access: Access) -> (status: Status) {
 
 // .Absent when there is no database and access does not create one. Never
 // repairs a database that is not ours.
-open :: proc(dir_fd: i32, dir_path: string, access: Access) -> (s: Store, status: Status) {
+open :: proc(dir_fd: i32, dir_path: string, access: Access, host: ^Lock = nil) -> (s: Store, status: Status) {
 	status = admit_leaf(dir_fd, access)
 	if status != .Ok {return {}, status}
 	// An empty path would open a private throwaway database.
@@ -168,15 +168,45 @@ open :: proc(dir_fd: i32, dir_path: string, access: Access) -> (s: Store, status
 		return {}, .Io
 	}
 	_ = sqlite3_busy_timeout(db, 2000)
-	fresh, identified := identity(db)
-	if identified == .Ok && fresh {
-		identified = access == .Read ? .Absent : create_schema(db)
+	version, identified := identity(db)
+	store := Store{db, version}
+	if identified == .Ok {
+		if version == 0 && access != .Create {identified = .Absent}
+		if version < SCHEMA_VERSION && access == .Create {
+			identified = ensure_schema(&store, dir_fd, host)
+		}
 	}
 	if identified != .Ok {
 		_ = sqlite3_close(db)
 		return {}, identified
 	}
-	return Store{db}, .Ok
+	return store, .Ok
+}
+
+// A v1 host that already opened SQLite has to exit before any v2
+// writer can publish evidence. A v1 host that opens afterward rejects v2.
+@(private)
+ensure_schema :: proc(s: ^Store, dir_fd: i32, host: ^Lock) -> Status {
+	if host != nil {
+		if !host.held || host.dir_fd != dir_fd || string(cstring(raw_data(host.name[:]))) != HOST_LOCK {return .Unsafe}
+		return create_schema(s, true)
+	}
+	if s.version == 0 {
+		status := create_schema(s, false)
+		if status != .Busy {return status}
+		// A v1 creator can win between the initial read and BEGIN.
+		version, identified := identity(s.db)
+		if identified != .Ok {return identified}
+		if version != 1 {return status}
+	}
+	migration: Lock
+	switch lock_acquire(&migration, dir_fd, HOST_LOCK, true) {
+	case .Held: return .Busy
+	case .Failed: return .Io
+	case .Free:
+	}
+	defer lock_release(&migration)
+	return create_schema(s, true)
 }
 
 close :: proc(s: ^Store) {
@@ -186,10 +216,10 @@ close :: proc(s: ^Store) {
 
 // r is complete only when status is Ok.
 @(private)
-read_record :: proc(stmt: rawptr) -> (r: Record, status: Status) {
+read_record :: proc(stmt: rawptr, allocation: ^bool = nil) -> (r: Record, status: Status) {
 	texts := [9]^string{&r.id, &r.topic, &r.working_dir, &r.model, &r.reason, &r.detail, &r.usage, &r.created_at, &r.updated_at}
 	for target, col in texts {
-		target^ = text_at(stmt, i32(col)) or_return
+		target^ = text_at(stmt, i32(col), allocation) or_return
 	}
 	r.agent = delegate.Agent(clamp(sqlite3_column_int64(stmt, 9), 0, i64(max(delegate.Agent))))
 	r.access.level = agentaccess.Level(clamp(sqlite3_column_int64(stmt, 10), 0, i64(max(agentaccess.Level))))
@@ -207,12 +237,17 @@ read_record :: proc(stmt: rawptr) -> (r: Record, status: Status) {
 	return r, .Ok
 }
 
-get :: proc(s: ^Store, id: string) -> (r: Record, status: Status) {
+get :: proc(s: ^Store, id: string) -> (Record, Status) {
+	return get_record(s, id, nil)
+}
+
+@(private)
+get_record :: proc(s: ^Store, id: string, allocation: ^bool) -> (r: Record, status: Status) {
 	stmt := prepare(s.db, "SELECT " + COLUMNS + " FROM drones WHERE id=?", {id}) or_return
 	defer _ = sqlite3_finalize(stmt)
 	status = next_row(stmt)
 	if status == .Ok {
-		r, status = read_record(stmt)
+		r, status = read_record(stmt, allocation)
 		if status != .Ok {r = {}}
 	}
 	return
@@ -288,6 +323,14 @@ finish :: proc(s: ^Store, status: Status) -> Status {
 // drones that may write to an overlapping folder.
 insert :: proc(s: ^Store, r: Record, l: Launch, state: delegate.State) -> (shared: []string, status: Status) {
 	begin(s) or_return
+	shared, status = insert_row(s, r, l, state)
+	status = finish(s, status)
+	if status != .Ok {shared = nil}
+	return
+}
+
+@(private)
+insert_row :: proc(s: ^Store, r: Record, l: Launch, state: delegate.State) -> (shared: []string, status: Status) {
 	shared, status = overlapping(s, r)
 	if status == .Ok {
 		_, status = execute(
@@ -308,8 +351,6 @@ insert :: proc(s: ^Store, r: Record, l: Launch, state: delegate.State) -> (share
 			l.home,
 		)
 	}
-	status = finish(s, status)
-	if status != .Ok {shared = nil}
 	return
 }
 
@@ -360,31 +401,36 @@ apply :: proc(s: ^Store, id: string, event: delegate.Event, result: delegate.Sta
 // Queued to Starting, for the one process that will launch.
 claim :: proc(s: ^Store, id: string, now_ms: i64) -> (r: Record, l: Launch, status: Status) {
 	begin(s) or_return
-	status = apply(
+	r, l, status = claim_row(s, id, now_ms)
+	status = finish(s, status)
+	if status != .Ok {r, l = {}, {}}
+	return
+}
+
+@(private)
+claim_row :: proc(s: ^Store, id: string, now_ms: i64) -> (r: Record, l: Launch, status: Status) {
+	apply(
 		s,
 		id,
 		.Claim,
 		.Starting,
 		"UPDATE drones SET state=?,started_ms=?,updated_at=" + NOW + " WHERE id=? AND state=?",
 		{now_ms},
-	)
-	if status == .Ok {
-		r, status = get(s, id)
-	}
-	if status == .Ok {
-		stmt, prepared := prepare(s.db, "SELECT text,executable,home FROM drones WHERE id=?", {id})
-		status = prepared
-		if status == .Ok {
-			status = next_row(stmt)
-			if status == .Ok {l.text, status = text_at(stmt, 0)}
-			if status == .Ok {l.executable, status = text_at(stmt, 1)}
-			if status == .Ok {l.home, status = text_at(stmt, 2)}
-			_ = sqlite3_finalize(stmt)
-		}
-	}
-	status = finish(s, status)
-	if status != .Ok {r, l = {}, {}}
+	) or_return
+	r, status = get(s, id)
+	if status == .Ok {l, status = read_launch(s, id)}
 	return
+}
+
+@(private)
+read_launch :: proc(s: ^Store, id: string, allocation: ^bool = nil) -> (l: Launch, status: Status) {
+	stmt := prepare(s.db, "SELECT text,executable,home FROM drones WHERE id=?", {id}) or_return
+	defer _ = sqlite3_finalize(stmt)
+	next_row(stmt) or_return
+	l.text = text_at(stmt, 0, allocation) or_return
+	l.executable = text_at(stmt, 1, allocation) or_return
+	l.home = text_at(stmt, 2, allocation) or_return
+	return l, .Ok
 }
 
 // Stores the counters of a running drone. The first event makes it Running.
@@ -446,7 +492,12 @@ lost :: proc(s: ^Store, id: string) -> Status {
 // A queued drone ends without ever having been launched.
 withdraw :: proc(s: ^Store, id, reason: string) -> Status {
 	begin(s) or_return
-	status := apply(
+	return finish(s, withdraw_row(s, id, reason))
+}
+
+@(private)
+withdraw_row :: proc(s: ^Store, id, reason: string) -> Status {
+	return apply(
 		s,
 		id,
 		.Withdraw,
@@ -454,7 +505,6 @@ withdraw :: proc(s: ^Store, id, reason: string) -> Status {
 		"UPDATE drones SET state=?,reason=?,updated_at=" + NOW + " WHERE id=? AND state=?",
 		{reason},
 	)
-	return finish(s, status)
 }
 
 // A queued drone is cancelled at once; an active one gets the request flag.

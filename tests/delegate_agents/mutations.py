@@ -71,13 +71,43 @@ def unwarned(seen):
     return seen.get("code") == 0 and seen.get("warned") is False
 
 
+def inserted_without_authority(seen):
+    rows = seen.get("rows") or []
+    return (seen.get("code") == 1 and seen.get("launches") == 0
+            and any(r["state"] == 5 and r["reason"] == "topic_inactive" for r in rows))
+
+
+def claimed_without_authority(seen):
+    return seen == {"state": 5, "reason": "topic_stale", "launches": 0}
+
+
+TOPIC_STORE = "odin/delegate/store/topic_darwin.odin"
+FINAL_FENCE = "r, l, got := grant_row(a.s, a.r.id, &allocation)\n\tf.result.reason = eligible(f, a.grant.binding)"
 # name, [(file, anchor, replacement)], controls
 MUTANTS = [
     ("M1 the row is written after the turn",
-     [(CMD, "shared, inserted := dstore.insert(s, record, l, .Starting)",
-       "shared: []string\n\tinserted := dstore.Status.Ok"),
+     [(CMD, "shared, evidence, inserted := admit_launch(s, h, record, l, .Starting, grant)",
+       "late_record := record\n"
+       "\tlate_folder, folder_err := strings.clone(record.working_dir)\n"
+       "\tif folder_err != nil {dstore.lock_release(&slot.lock); return launch_topic_refusal(.Out_Of_Memory)}\n"
+       "\tdefer delete(late_folder)\n"
+       "\tlate_model, model_err := strings.clone(record.model)\n"
+       "\tif model_err != nil {dstore.lock_release(&slot.lock); return launch_topic_refusal(.Out_Of_Memory)}\n"
+       "\tdefer delete(late_model)\n"
+       "\tlate_record.working_dir, late_record.model = late_folder, late_model\n"
+       "\tshared, evidence, inserted := admit_launch(s, h, record, l, .Running, grant)"),
+      (TOPIC_STORE, "a.state == .Starting && a.grant.mode == .Direct",
+       "(a.state == .Starting || a.state == .Running) && a.grant.mode == .Direct"),
+      (TOPIC_STORE, "a.raw, f.result.reason = encode_grant(a.r, a.l, a.grant)\n\tif f.result.reason != .Allowed {return}",
+       "a.raw, f.result.reason = encode_grant(a.r, a.l, a.grant)\n"
+       "\tif f.result.reason != .Allowed || a.state == .Running {return}"),
+      (TOPIC_STORE, FINAL_FENCE, FINAL_FENCE +
+       "\n\tif got == .Not_Found && f.result.reason == .Allowed && f.scope.check_grant(f.scope.data, a.r, a.l, a.grant) {\n"
+       "\t\tf.result.reason = a.start(a.data, a.grant)\n"
+       "\t\tf.result.status = end_launch(a.s, .Ok, false)\n"
+       "\t\treturn\n\t}"),
       (CMD, "\tr, got := dstore.get(s, id)\n\tif got != .Ok || !delegate.terminal(r.state) {",
-       "\t_, _ = dstore.insert(s, record, l, .Starting)\n\tr, got := dstore.get(s, id)\n"
+       "\t_, _, _ = admit_launch(s, h, late_record, l, .Starting, grant)\n\tr, got := dstore.get(s, id)\n"
        "\tif got != .Ok || !delegate.terminal(r.state) {")],
      [cli("D4", "D4 the row is Starting when the agent starts", wrote_late)]),
     ("M2 a lost drone is queued again",
@@ -110,12 +140,30 @@ MUTANTS = [
      [("odin/delegate/store/lock_darwin.odin", "got, busy := flock_retry(fd, LOCK_SH | LOCK_NB)",
        "got, busy := flock_retry(fd, LOCK_EX | LOCK_NB)")],
      [unit("delegate/store", "delegatestore.test_lock_probing", "M7 a shared holder")]),
+    ("M8 direct admission ignores a paused topic",
+     [(TOPIC_STORE, "if a.grant.binding.mode == .Invalid {a.grant.binding = f.result.observed.binding}\n\tf.result.reason = eligible(f, a.grant.binding)",
+       "if a.grant.binding.mode == .Invalid {a.grant.binding = f.result.observed.binding}\n"
+       "\tf.result.reason = .Allowed if a.state == .Starting else eligible(f, a.grant.binding)")],
+     [cli("paused_send_direct", "paused local leaves no row", inserted_without_authority)]),
+    ("M9 claim ignores current topic authority",
+     [(TOPIC_STORE, "r, l, got := grant_row(a.s, a.id, &allocation)\n\tf.result.reason = eligible(f, a.grant.binding)",
+       "r, l, got := grant_row(a.s, a.id, &allocation)\n\tf.result.reason = .Allowed")],
+     [cli("paused_send_claim", "paused claim withdraws without starting", claimed_without_authority)]),
+    ("M10 direct start ignores current topic authority",
+     [(TOPIC_STORE, FINAL_FENCE, "r, l, got := grant_row(a.s, a.r.id, &allocation)\n"
+       "\tf.result.reason = .Allowed if a.grant.mode == .Direct else eligible(f, a.grant.binding)")],
+     [unit("delegate/store", "delegatestore.test_one_claim_out_of_two", "direct final fence callback count: 1 after pause")]),
+    ("M11 claimed start ignores current topic authority",
+     [(TOPIC_STORE, FINAL_FENCE, "r, l, got := grant_row(a.s, a.r.id, &allocation)\n"
+       "\tf.result.reason = .Allowed if a.grant.mode != .Direct else eligible(f, a.grant.binding)")],
+     [unit("delegate/store", "delegatestore.test_one_claim_out_of_two", "claim final fence callback count: 1 after pause")]),
 ]
 
 # The unmutated native controls; the unmutated CLI cases ran in check.py.
 CLEAN = {
     "delegate": ["delegate.test_state_event_table"],
-    "delegate/store": ["delegatestore.test_settle_once_and_not_from_queued", "delegatestore.test_lock_probing"],
+    "delegate/store": ["delegatestore.test_settle_once_and_not_from_queued", "delegatestore.test_lock_probing",
+                       "delegatestore.test_one_claim_out_of_two"],
 }
 
 
@@ -150,6 +198,7 @@ def unit_killed(mutants, name, tree, package, test, diagnostic, out):
     output = mutants.kill(name, tree, package, test, out)
     if diagnostic not in output:
         raise verdicts.Rejected(f"{name}: {test} failed without {diagnostic!r}:\n{output[-6000:]}")
+    return output
 
 
 def one(mutant, work, mutants, run=run):
@@ -165,7 +214,8 @@ def one(mutant, work, mutants, run=run):
     for i, control in enumerate(controls):
         if control[0] == "unit":
             _, package, test, diagnostic = control
-            unit_killed(mutants, name, tree, package, test, diagnostic, base / f"test-{i}")
+            output = unit_killed(mutants, name, tree, package, test, diagnostic, base / f"test-{i}")
+            print(f"{name} selected {test}\n{output.rstrip()}", flush=True)
             continue
         _, case, diagnostic, witness = control
         if binary is None:
@@ -175,6 +225,7 @@ def one(mutant, work, mutants, run=run):
         code, output = run([sys.executable, "-B", str(CHECK), "--cases", case, str(base / f"cli-{i}"), str(binary)],
                            ROOT)
         cli_killed(name, case, diagnostic, witness, code, output)
+        print(f"{name} case {case} exit {code}\n{output.rstrip()}", flush=True)
     print(f"killed {name}", flush=True)
 
 
