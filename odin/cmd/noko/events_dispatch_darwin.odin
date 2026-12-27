@@ -7,6 +7,7 @@ package main
 // receipt is durable.
 
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -31,7 +32,6 @@ Ees_Dispatch :: struct {
 	ran:     bool, // a workflow ran in this process
 }
 
-@(private = "file")
 ees_identity :: proc(fd: i32) -> (device, inode: u64, ok: bool) {
 	st: posix.stat_t
 	if fd < 0 || posix.fstat(posix.FD(fd), &st) != .OK {
@@ -41,7 +41,6 @@ ees_identity :: proc(fd: i32) -> (device, inode: u64, ok: bool) {
 }
 
 // The requested scope against the catalog authority, as events validate does.
-@(private = "file")
 ees_scope_admitted :: proc(scope: evs.Scope, root: catalog.Verified_Root, directory: string) -> bool {
 	wanted := ev.Scope.Auto
 	switch scope {
@@ -227,7 +226,6 @@ ees_level :: proc "contextless" (l: agentaccess.Level) -> evs.Agent_Access {
 
 // The highest level of any agent node, taken branches or not. A node whose
 // level cannot be expressed makes the whole plan Unstated.
-@(private = "file")
 ees_plan_access :: proc(plan: ^fp.Plan) -> (agents: bool, level: evs.Agent_Access, ok: bool) {
 	summary := fp.summary(plan) or_return
 	locked := false
@@ -257,7 +255,6 @@ ees_refused :: proc(reason: string) -> Ees_Dispatch {
 }
 
 // Names the session of a run in this process, which lives nowhere else.
-@(private = "file")
 ees_local_session :: proc(receipt_id: string, allocator: mem.Allocator) -> string {
 	if len(receipt_id) != evs.RECEIPT_ID_BYTES {
 		return ""
@@ -296,18 +293,23 @@ ees_dispatch_scripted :: proc(
 	return {outcome = .Dispatched, detail = session, access = .None, ran = true}
 }
 
-// Renders the template, reads the live head and either runs a workflow without
-// agents here or prepares the request of its child. The detail of a failure is
-// static. The request borrows the arena of guard, which lives until the spawn
-// returned. The log is asked for room before anything runs or starts.
-ees_dispatch :: proc(
+// Stable caller-owned plan and its borrowed command-arena inputs. Release the
+// workflow exactly once after either issue or refusal.
+Ees_Prepared :: struct {
+	workflow: Ees_Workflow,
+	inputs:   ph.Inputs,
+	pairs:    []evs.Pair,
+	root_ids: [4]u64,
+}
+
+ees_dispatch_prepare :: proc(
 	run: ^Ees_Run,
 	rule: Ees_Rule,
 	events: ^evs.Doc,
 	envelope: evs.Envelope,
-	log: ^Ees_Log,
-	receipt: evs.Receipt,
 	guard: ^Ees_Guard,
+	prepared: ^Ees_Prepared,
+	retained := false,
 ) -> Ees_Dispatch {
 	allocator := ees_guard_allocator(guard)
 	pairs: [dynamic]evs.Pair
@@ -330,6 +332,13 @@ ees_dispatch :: proc(
 		if !rendered {
 			return ees_refused("invalid input template")
 		}
+		if retained {
+			// The binding survives changes in JSON member order. Pass the
+			// same ordered values to both compilation and the child.
+			slice.sort_by(pairs[:], proc(a, b: evs.Pair) -> bool {
+				return a.name < b.name
+			})
+		}
 		set := new(ph.Input_Set, allocator)
 		if set == nil {
 			return ees_refused("workflow admission failed")
@@ -345,7 +354,7 @@ ees_dispatch :: proc(
 		return {held = .Memory}
 	}
 	if run.fault != nil && run.fault.dispatch {
-		return ees_dispatch_scripted(run.fault, log, receipt, guard)
+		return {}
 	}
 
 	access, found := catalog_cli_root(.Read, "noko: events: ")
@@ -353,7 +362,11 @@ ees_dispatch :: proc(
 		return ees_refused("workflow admission failed")
 	}
 	defer catalog_close_root(access.root)
-	if !ees_scope_admitted(run.opts.scope, access.root, run.config.directory) {
+	scope := run.opts.scope
+	when REDISPATCH_HOST_MUTANT == "skip_scope" {
+		if retained do scope = .Auto
+	}
+	if !ees_scope_admitted(scope, access.root, run.config.directory) {
 		return ees_refused("scope not admitted")
 	}
 	owner, open_error := ees_catalog_open(access)
@@ -364,14 +377,14 @@ ees_dispatch :: proc(
 		}
 		return ees_refused("workflow admission failed")
 	}
-	workflow: Ees_Workflow
-	defer ees_workflow_release(&workflow)
+	workflow := &prepared.workflow
 	load := Ees_Load.Changed
 	if !rule.routine {
-		load = ees_workflow_load(&owner, rule.workflow, inputs, &workflow, allocator)
+		load = ees_workflow_load(&owner, rule.workflow, inputs, workflow, allocator)
 	} else if owner.root.authority == rule.authority {
-		load = ees_workflow_load(&owner, rule.workflow, {}, &workflow, allocator, &pairs, rule.sequence)
+		load = ees_workflow_load(&owner, rule.workflow, {}, workflow, allocator, &pairs, rule.sequence)
 	}
+	prepared.root_ids = {owner.root.device, owner.root.inode, owner.root.config_device, owner.root.config_inode}
 	// Closed before anything runs.
 	closed := catalog.close(&owner) == .None
 	// Nothing has run, so a stop leaves no receipt whatever was found.
@@ -393,6 +406,10 @@ ees_dispatch :: proc(
 		return ees_refused("workflow admission failed")
 	}
 
+	prepared.inputs, prepared.pairs = inputs, pairs[:]
+	if retained && !ees_retained_plan(&workflow.plan) {
+		return ees_refused("workflow route is unavailable for redispatch")
+	}
 	agents, level, known := ees_plan_access(&workflow.plan)
 	if !known {
 		return ees_refused("workflow admission failed")
@@ -413,6 +430,9 @@ ees_dispatch :: proc(
 	})
 	#partial switch verdict {
 	case .In_Process:
+		if retained && granted {
+			return ees_refused("local redispatch does not accept a launch grant")
+		}
 	case .Launch:
 		if guard.failures != 0 {
 			return {held = .Memory}
@@ -436,17 +456,30 @@ ees_dispatch :: proc(
 		return ees_refused(evs.agent_verdict_reason(verdict))
 	}
 
-	runtime_profile := ph.runtime_caps(false, inputs)
+	return {}
+}
+
+@(private = "file")
+ees_retained_plan :: proc(plan: ^fp.Plan) -> bool {
+	summary := fp.summary(plan) or_return
+	for i in 0 ..< summary.nodes {
+		node := fp.node(plan, fp.Node_Index(i)) or_return
+		#partial switch node.kind {
+		case .Literal, .Pass, .Fail, .Sleep, .Agent:
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+ees_dispatch_local :: proc(prepared: ^Ees_Prepared, session: string) -> Ees_Dispatch {
+	runtime_profile := ph.runtime_caps(false, prepared.inputs)
 	config := fr.Run_Config{run_id = 1, max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
 	// This plan has no agent step, so the driver needs no worker callbacks.
 	driver := local.Driver{wait = fr.darwin_wait, now_ms = fr.darwin_now_ms, cancelled = ees_cancelled}
 	observations: local.Observations
-	// The name and the room for the receipt exist before the workflow runs.
-	session := ees_local_session(receipt.receipt_id, allocator)
-	if room := ees_local_room(log, guard, receipt, session); room != .Ok {
-		return {held = room}
-	}
-	result, diagnostic := local.execute(&workflow.plan, runtime_profile, config, driver, &observations, context.allocator)
+	result, diagnostic := local.execute(&prepared.workflow.plan, runtime_profile, config, driver, &observations, context.allocator)
 	defer fr.run_result_release(&result)
 	if diagnostic.code != .None {
 		return ees_refused("workflow admission failed")
@@ -463,4 +496,31 @@ ees_dispatch :: proc(
 		access = .None,
 		ran = true,
 	}
+}
+
+
+// Ordinary dispatch preserves the existing admission and publication behavior.
+ees_dispatch :: proc(
+	run: ^Ees_Run,
+	rule: Ees_Rule,
+	events: ^evs.Doc,
+	envelope: evs.Envelope,
+	log: ^Ees_Log,
+	receipt: evs.Receipt,
+	guard: ^Ees_Guard,
+) -> Ees_Dispatch {
+	prepared: Ees_Prepared
+	defer ees_workflow_release(&prepared.workflow)
+	d := ees_dispatch_prepare(run, rule, events, envelope, guard, &prepared)
+	if d.detail != "" || d.held != .Ok || d.stopped || d.launch {
+		return d
+	}
+	if run.fault != nil && run.fault.dispatch {
+		return ees_dispatch_scripted(run.fault, log, receipt, guard)
+	}
+	session := ees_local_session(receipt.receipt_id, ees_guard_allocator(guard))
+	if room := ees_local_room(log, guard, receipt, session); room != .Ok {
+		return {held = room}
+	}
+	return ees_dispatch_local(&prepared, session)
 }

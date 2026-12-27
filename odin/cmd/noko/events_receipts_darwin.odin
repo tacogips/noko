@@ -185,15 +185,19 @@ Ees_Log :: struct {
 	size:     int, // the end of the last complete record
 	line:     evs.Writer, // one rendered record, reserved before any effect
 	receipts: [dynamic]evs.Receipt,
-	keys:     [dynamic]evs.Key, // one for each receipt, in the same order
+	keys:     [dynamic]evs.Key, // ordinary rows only, in physical order
+	physical: [dynamic]int, // receipt index for each ordinary key
+	snapshot: posix.stat_t,
 	fault:    ^Ees_Faults,
 }
 
-ees_log_close :: proc(log: ^Ees_Log) {
+ees_log_close :: proc(log: ^Ees_Log) -> bool {
 	if log.fd >= 0 {
-		_ = posix.close(posix.FD(log.fd)) // releases the lock
+		fd := log.fd
 		log.fd = -1
+		return posix.close(posix.FD(fd)) == .OK
 	}
+	return true
 }
 
 // A writer holds the exclusive lock from the duplicate check to the append, so
@@ -207,6 +211,7 @@ ees_log_open :: proc(
 	agents: ^Ees_Agents,
 	guard: ^Ees_Guard,
 	extra := 0, // receipts the caller is about to add
+	existing_only := false,
 ) -> Ees_Done {
 	allocator := ees_guard_allocator(guard)
 	failures := guard.failures
@@ -214,9 +219,11 @@ ees_log_open :: proc(
 	log.fd = -1
 	log.receipts = make([dynamic]evs.Receipt, allocator)
 	log.keys = make([dynamic]evs.Key, allocator)
+	log.physical = make([dynamic]int, allocator)
 	flags := posix.O_Flags{.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}
 	if writer {
-		flags += {.RDWR, .CREAT, .APPEND}
+		flags += {.RDWR, .APPEND}
+		if !existing_only do flags += {.CREAT}
 	}
 	fd := i32(posix.openat(posix.FD(root_fd), EES_LOG_NAME, flags, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {
@@ -235,6 +242,10 @@ ees_log_open :: proc(
 	}
 	st: posix.stat_t
 	if posix.fstat(posix.FD(fd), &st) != .OK || !sch.file_admitted(ees_meta(st)) {
+		return .Log_Failed
+	}
+	log.snapshot = st
+	if existing_only && !ees_log_stable(log, root_fd) {
 		return .Log_Failed
 	}
 	size := i64(st.st_size)
@@ -257,6 +268,9 @@ ees_log_open :: proc(
 		}
 		done += int(n)
 	}
+	if existing_only && (!ees_file_eof(fd) || !ees_log_stable(log, root_fd)) {
+		return .Log_Failed
+	}
 	log.size = len(data)
 	log.needs_lf = len(data) > 0 && data[len(data) - 1] != '\n'
 	receipts, parsed := evs.parse_log(data, allocator)
@@ -268,8 +282,10 @@ ees_log_open :: proc(
 	if !ees_log_reserve(log, extra) {
 		return .Memory
 	}
-	for r in log.receipts {
-		append(&log.keys, evs.receipt_key(r))
+	for r, i in log.receipts {
+		if r.original_receipt_id == "" && !ees_log_index(log, r, i) {
+			return .Memory
+		}
 	}
 	return .Ok
 }
@@ -282,7 +298,30 @@ ees_log_reserve :: proc(log: ^Ees_Log, extra: int) -> bool {
 		return false
 	}
 	total := len(log.receipts) + extra
-	return reserve(&log.receipts, total) == nil && reserve(&log.keys, total) == nil
+	return reserve(&log.receipts, total) == nil && reserve(&log.keys, total) == nil &&
+	       reserve(&log.physical, total) == nil
+}
+
+@(private = "file")
+ees_log_index :: proc(log: ^Ees_Log, r: evs.Receipt, index: int) -> bool {
+	// Both destinations were reserved before recording any receipt.
+	_, key_error := append(&log.keys, evs.receipt_key(r))
+	_, index_error := append(&log.physical, index)
+	return key_error == nil && index_error == nil
+}
+
+ees_log_stable :: proc(log: ^Ees_Log, root_fd: i32) -> bool {
+	return ees_file_stable(root_fd, EES_LOG_NAME, log.fd, log.snapshot)
+}
+
+ees_log_refresh :: proc(log: ^Ees_Log, root_fd: i32) -> bool {
+	next: posix.stat_t
+	if posix.fstat(posix.FD(log.fd), &next) != .OK || !ees_same_file(next, log.snapshot) ||
+	   i64(next.st_size) != i64(log.size) {
+		return false
+	}
+	log.snapshot = next
+	return ees_log_stable(log, root_fd)
 }
 
 @(private = "file")
@@ -332,7 +371,6 @@ ees_log_put :: proc(log: ^Ees_Log, data: []u8) -> (int, posix.Errno) {
 	return int(n), posix.errno() if n < 0 else .NONE
 }
 
-@(private = "file")
 ees_log_sync :: proc(log: ^Ees_Log) -> bool {
 	f := log.fault
 	if f != nil && f.sync && f.appends == f.fail_append {
@@ -492,7 +530,7 @@ ees_unsettled :: proc "contextless" (result: Ees_Append, ran: bool) -> Ees_Done 
 }
 
 @(private = "file")
-EES_UNRECORDED_RUN :: "agent run was not recorded"
+EES_UNRECORDED_RUN :: evs.UNRECORDED_AGENT
 
 // The records a launch may write: the dispatch with the longest run number and
 // its correction. Both fit before anything is started.
@@ -611,10 +649,8 @@ ees_launch :: proc(
 // The values a receipt line adds around its payload: the record, agent_access,
 // the envelope with its event_id, occurred_at and source_id, event_id, the
 // outcome with its kind and its session or reason, receipt_id and rule_id.
-@(private = "file")
 EES_ROW_NODES :: evs.ENVELOPE_NODES + evs.RECEIPT_NODES
 
-@(private = "file")
 ees_count_nodes :: proc(d: ^evs.Doc, at: int) -> int {
 	count := 1
 	// The reader bounds the depth of a document, and so of this walk.
@@ -689,7 +725,7 @@ ees_process :: proc(
 		key := evs.Key{envelope.source_id, envelope.event_id, rule.id}
 		plan := evs.match_and_deduplicate(log.keys[:], key, run.mode, run.opts.read_only)
 		if plan.step == .Duplicate {
-			append(&items, Ees_Item{log.receipts[plan.existing], true})
+			append(&items, Ees_Item{log.receipts[log.physical[plan.existing]], true})
 			continue
 		}
 		// A recorded event answers above whatever its size. Every rule carries
@@ -754,7 +790,9 @@ ees_process :: proc(
 			}
 		}
 		append(&log.receipts, receipt)
-		append(&log.keys, evs.receipt_key(receipt))
+		if !ees_log_index(&log, receipt, len(log.receipts) - 1) {
+			return items, suppressed, .Memory
+		}
 		append(&items, Ees_Item{receipt, false})
 	}
 	return items, suppressed, .Ok

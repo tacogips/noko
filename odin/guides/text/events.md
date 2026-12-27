@@ -16,8 +16,10 @@ noko events schedules list [--output json|jsonl|text|table]
 noko events schedules inspect|cancel ID [--output json|jsonl|text|table]
 noko events validate [--scope user|project|auto|all] [--output json|jsonl|text|table]
 noko events emit SOURCE_ID --event-file PATH [--file PATH] [--dry-run|--read-only] [OPTIONS]
+noko events emit SOURCE_ID --scope project|user --redispatch RECEIPT_ID --retry-key KEY [OPTIONS]
 noko events serve [--limit N] [--dry-run|--read-only] [OPTIONS]
 noko events list --local-root BASE [OPTIONS]
+noko events list --local-root BASE --receipt-id ID [--read-only] [--output json]
 noko events replies --local-root BASE [OPTIONS]
 ```
 
@@ -30,19 +32,45 @@ noko events validate --output json
 
 ## Notes
 
-`init`, `receive`, `deliver`, `ack`, `reconcile` and `emit` write the ledger. `validate`, `list` and
-`replies` only read. `schedules` reads events.json from NOKO_EVENTS_OFFLINE_ROOT, an absolute private
+`init`, `receive`, `deliver`, `ack` and `reconcile` write the ledger. `events replay` reads that
+ledger. `validate`, `list` and `replies` also only read. `schedules` reads events.json from NOKO_EVENTS_OFFLINE_ROOT, an absolute private
 directory. `noko events --help` prints the ledger actions and `occurrence`, `noko events validate --help` its own.
 The options of the others are printed by `noko events occurrence --help`, `noko events emit --help`,
 `noko events serve --help`, `noko events list --help` and `noko events schedules --help`.
 `emit` and `serve` record what each rule did in receipts.jsonl in the events root, and an event that
-is recorded there never runs again. A payload with so many values that its record could not be read
+is recorded there is suppressed on ordinary delivery for the same source, event and rule. A payload with so many values that its record could not be read
 back is refused before anything runs, with the size limit message. The log holds 64 MiB. A rule whose records would not fit starts
 nothing and reports `receipt log full`; events that are already recorded still answer. To make room,
-stop every `serve` and `emit`, make sure no sender will deliver an old event again, and rename
-receipts.jsonl to an archive name in the same directory. Keep the archive: it is the record of what
-ran, and an event found only there runs again if it is delivered again. Nothing is removed
-automatically.
+stop every `serve` and `emit`. Archive `receipts.jsonl` together with its `redispatch.v1` journal,
+when present. Keep the archive as the record of what ran. An event found only in an archive runs
+again if it is delivered again. Nothing is removed automatically.
+
+`events list --receipt-id ID` reads the exact decoded receipt ID, including older IDs. It returns
+the last physical match after validating the complete log and refuses conflicting matches. The
+read-only view reports `replayed: false` for both original and redispatched receipts. Use the emit
+result or the raw log to inspect redispatch lineage.
+
+Redispatch explicitly requests one new run of the rule named by an original webhook receipt. Use
+its source, an explicit matching catalog scope (`project` or `user`), and a retry key of 1–128 ASCII
+letters, digits, dots, underscores or hyphens. Use the exact key again to look up or recover that
+request. A different key requests another run. The same key with changed selected inputs, authority
+or grant is refused. File options, previews and other emit modifiers are unavailable in this form.
+
+Redispatch revalidates the original receipt and current workflow. It refuses ambiguous history,
+redispatched children, scheduled and gateway routes, and workflow nodes outside the supported
+literal, pass, fail, sleep and explicitly granted agent routes. Agent launches require a fresh
+complete launch grant, including on retry. The payload supplies template data. Redispatch grants
+no reply, bot, persona or message capabilities. The new receipt preserves the original envelope
+and carries `original_receipt_id` and `request_digest`. A committed retry returns the same receipt
+with `duplicate: true`.
+
+An interrupted redispatch with an uncertain outcome never starts again with that key. A retry
+can publish an already confirmed result when its binding still matches. Keep pending or damaged
+evidence for offline reconciliation before considering a new request.
+
+`events schedules cancel` rejects both `--dry-run` and `--read-only` as usage errors. Use
+`schedules list` or `schedules inspect` to read schedule state.
+
 
 A record that could not be written whole is cut off. If the cut fails, the log is reported as
 possibly damaged. It is not always refused: what remains may still read, and an event with no whole

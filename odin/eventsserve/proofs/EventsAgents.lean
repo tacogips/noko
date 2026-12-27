@@ -134,4 +134,38 @@ theorem receipt_allowance_is_tight : lineNodes inputNodes true = receiptNodes :=
 #print axioms no_agents_in_process
 #print axioms last_wins
 
+def retainedLaunch (current selected : Bool) (f : Facts) : Bool :=
+  current && selected && decide (verdict f = .launch)
+
+theorem redispatch_launch_needs_current_grant (current selected : Bool) (f : Facts)
+    (h : retainedLaunch current selected f = true) :
+    current = true ∧ selected = true ∧ f.granted = true ∧
+    Access.readOnly.rank ≤ f.level.rank ∧ f.level.rank ≤ f.limit.rank := by
+  simp [retainedLaunch] at h
+  exact ⟨h.1.1, h.1.2, (launch_needs_grant f h.2).1, launch_within_limit f h.2⟩
+
+def projectOrdinary (rows : List ((Nat × Kind) × Bool)) : List (Nat × Kind) :=
+  (rows.filter (fun row => !row.2)).map Prod.fst
+
+theorem redispatch_correction_last_wins (rows : List ((Nat × Kind) × Bool)) (key : Nat) :
+    state (projectOrdinary (rows ++ [((key, .dispatched), true), ((key, .failed), false)]))
+      key = some .failed := by
+  simpa [projectOrdinary, List.filter_append] using (last_wins (projectOrdinary rows) key).1
+
+theorem redispatch_line_readable (payload : Nat) (h : payload ≤ inputNodes - 2) :
+    lineNodes payload true + 2 ≤ receiptNodes := by
+  unfold lineNodes receiptNodes inputNodes at *
+  simp
+  omega
+
+theorem redispatch_escaped_line_fits (size base lineage limit : Nat)
+    (h : fits size (base + lineage) limit = true) : size + base + lineage ≤ limit := by
+  have bound := accepted_append_fits size (base + lineage) limit h
+  omega
+
+#print axioms redispatch_launch_needs_current_grant
+#print axioms redispatch_correction_last_wins
+#print axioms redispatch_line_readable
+#print axioms redispatch_escaped_line_fits
+
 end EventsAgents
