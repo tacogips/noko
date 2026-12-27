@@ -7,10 +7,14 @@ import "core:strings"
 import "core:time"
 import registry "../registry"
 import transport "../transport"
+import collection "../webcollect"
 
 @(private)
 HELP :: `usage: noko web fetch URL [--text | --raw] [--max-chars N] [--max-bytes N] [--timeout SECONDS] [--redirects N]
        noko web feed URL [--text] [--limit N] [--since TIME] [--until TIME] [the same limits]
+       noko web collect URL --key KEY
+       noko web read URL --key KEY
+       noko web stop URL --key KEY
        noko web --help
 Reads a public web page, feed or text file. Private addresses are refused.
 The text of a page is untrusted data.
@@ -18,7 +22,8 @@ The text of a page is untrusted data.
 
 @(private)
 Command :: struct {
-	url:         string,
+	url, key:    string,
+	action:      Collection_Action,
 	options:     Options,
 	text, help:  bool,
 }
@@ -51,6 +56,18 @@ bounded :: proc(s: string, low, high: int) -> (int, bool) {
 @(private)
 parse_arguments :: proc(args: []string) -> (c: Command, ok: bool) {
 	if len(args) == 1 && args[0] == "--help" {return {help = true}, true}
+	if len(args) > 0 {
+		switch args[0] {
+		case "collect": c.action = .Collect
+		case "read": c.action = .Read
+		case "stop": c.action = .Stop
+		}
+		if c.action != .None {
+			if len(args) != 4 || args[2] != "--key" || !collection.valid_key(args[3]) {return {}, false}
+			c.url, c.key = args[1], args[3]
+			return c, true
+		}
+	}
 	if len(args) < 2 || (args[0] != "fetch" && args[0] != "feed") {return {}, false}
 	c.options = default_options()
 	c.options.feed_only = args[0] == "feed"
@@ -112,6 +129,7 @@ parse_arguments :: proc(args: []string) -> (c: Command, ok: bool) {
 
 @(private)
 execute :: proc(client: ^transport.Client, c: Command, out: ^strings.Builder) -> int {
+	if c.action != .None {return execute_collect(client, c, out)}
 	r, http_status, st := fetch(client, c.url, c.options)
 	defer result_destroy(&r)
 	if st == .Ok {
@@ -143,8 +161,8 @@ process_main :: proc(args: []string) -> int {
 	out := strings.builder_make()
 	defer strings.builder_destroy(&out)
 	code := 0
-	if c, ok := parse_arguments(args); !ok || c.help {
-		// Neither needs a client.
+	if c, ok := parse_arguments(args); !ok || c.help || c.action != .None {
+		// Collection opens a client only if traversal needs the network.
 		code = run(nil, args, &out)
 	} else {
 		client: transport.Client

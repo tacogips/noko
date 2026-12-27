@@ -41,7 +41,8 @@ inflate :: proc(data: []u8, cap: int, allocator := context.allocator) -> ([]u8, 
 	when MUTANT == "inflate_unbounded" {
 		limit = 64 * 1024 * 1024
 	}
-	out := make([dynamic]u8, allocator)
+	out, aerr := make([dynamic]u8, allocator)
+	if aerr != nil {return nil, .Memory}
 	err := deflate.decompress_gzip(&out, data, -1, {max_output_size = limit}, allocator)
 	if err != nil {
 		delete(out)

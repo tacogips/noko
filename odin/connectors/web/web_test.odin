@@ -639,10 +639,16 @@ arguments :: proc(t: ^testing.T) {
 	d, dok := parse_arguments({"fetch", "u"})
 	testing.expect(t, dok && d.options.max_bytes == 2_000_000 && d.options.max_chars == 20_000 && d.options.redirects == 10 &&
 		d.options.timeout == 20 * time.Second)
+	for action in ([]string{"collect", "read", "stop"}) {
+		x, accepted := parse_arguments({action, "https://page.web.test/news/", "--key", "test_key-1"})
+		testing.expect(t, accepted && x.action != .None && x.key == "test_key-1")
+	}
+	collection_allocation_failures(t)
 	h, hok := parse_arguments({"--help"})
 	testing.expect(t, hok && h.help)
 	for bad in ([][]string {
-		{}, {"fetch"}, {"feed"}, {"get", "u"}, {"fetch", "u", "v"}, {"fetch", "u", "--nope"}, {"fetch", "u", "--text", "--text"},
+		{}, {"fetch"}, {"feed"}, {"collect"}, {"read", "https://x.test/", "--key", "../x"},
+		{"stop", "https://x.test/", "--key", "UPPER"}, {"collect", "https://x.test/", "--key", "a", "--key", "b"}, {"get", "u"}, {"fetch", "u", "v"}, {"fetch", "u", "--nope"}, {"fetch", "u", "--text", "--text"},
 		{"fetch", "u", "--text", "--raw"}, {"feed", "u", "--raw"}, {"fetch", "u", "--limit", "1"},
 		{"fetch", "u", "--since", "2026-01-01T00:00:00Z"}, {"fetch", "u", "--max-chars"}, {"fetch", "u", "--max-chars", "0"},
 		{"fetch", "u", "--max-chars", "200001"}, {"fetch", "u", "--max-bytes", "8000001"}, {"fetch", "u", "--timeout", "0"},
