@@ -9,6 +9,7 @@ package specialisthost
 import sp "../specialist"
 import "core:fmt"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 @(private = "file")
@@ -119,10 +120,10 @@ page_and_position_commit_together :: proc(t: ^testing.T) {
 
 @(test)
 known_events_are_skipped :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t, "specialist-matrix")
-	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	memory: Store
+	if !matrix_open_memory(t, &memory) {return}
+	defer matrix_close_checked(t, &memory)
+	store := &memory
 	events := []Matrix_Event{message_event("$one", "first"), message_event("$two", "/status")}
 	testing.expect_value(t, len(accept(t, store, SCOPE, "key", events)), 2)
 	_, cancelled := cancel(store, matrix_task_id("$one"))
@@ -137,10 +138,10 @@ known_events_are_skipped :: proc(t: ^testing.T) {
 
 @(test)
 control_is_scoped :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t, "specialist-matrix")
-	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	memory: Store
+	if !matrix_open_memory(t, &memory) {return}
+	defer matrix_close_checked(t, &memory)
+	store := &memory
 	job := matrix_task_id("$job")
 	accept(t, store, SCOPE, "key", {message_event("$job", "do it")})
 	cancel_job := strings.concatenate({"/cancel ", job}, context.temp_allocator)
@@ -301,10 +302,10 @@ mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
 
 @(test)
 routing_keeps_the_body :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t, "specialist-matrix")
-	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	memory: Store
+	if !matrix_open_memory(t, &memory) {return}
+	defer matrix_close_checked(t, &memory)
+	store := &memory
 	body := "say \"hi\"\nthen ünïcode \\ done"
 	accept(t, store, SCOPE, "key", {message_event("$b", body), message_event("$a", "plain"), message_event("$s", "/status")})
 	routing := `{"body":"","specialistConfig":"c","variables":{"n":1.50},"workflow":"w"}`
@@ -355,12 +356,184 @@ row_state :: proc(t: ^testing.T, store: ^Store, seq: i64) -> string {
 	return text_of(t, store, "SELECT state FROM specialist_outbox WHERE seq=?1", seq)
 }
 
+@(private = "file")
+MATRIX_OPEN_CREATE :: i32(0x4)
+
+@(private = "file")
+matrix_main_is :: proc(t: ^testing.T, db: rawptr, filename: string) -> bool {
+	row, read := query(db, "SELECT name,file FROM pragma_database_list WHERE name='main'", 2)
+	if !testing.expect(t, read && row.found && !row.null[0] && !row.null[1], "expected a non-NULL main database identity") {return false}
+	if !testing.expect_value(t, row.texts[0], "main") {return false}
+	return testing.expect(t, row.texts[1] == filename, "unexpected Matrix main database filename")
+}
+
+@(private = "file")
+matrix_timeout_is_set :: proc(t: ^testing.T, db: rawptr) -> bool {
+	row, read := query(db, "PRAGMA busy_timeout", 1)
+	return testing.expect(t, read && row.found && !row.null[0] && row.integers[0] == 2000, "expected a 2000 ms busy timeout")
+}
+
+@(private = "file")
+matrix_close_checked :: proc(t: ^testing.T, store: ^Store) {
+	if store.db == nil {return}
+	if testing.expect_value(t, sqlite3_close(store.db), i32(SQLITE_OK)) {
+		store^ = {}
+	}
+}
+
+// The caller supplies an empty Store and owns the handle after publication.
+@(private = "file")
+matrix_open_memory :: proc(t: ^testing.T, store: ^Store) -> bool {
+	local: Store
+	defer matrix_close_checked(t, &local)
+	rc := sqlite3_open_v2(":memory:", &local.db, OPEN_READWRITE | MATRIX_OPEN_CREATE | OPEN_NOFOLLOW, nil)
+	if !testing.expect(t, rc == SQLITE_OK && local.db != nil, "could not open Matrix memory database") {return false}
+	_, timeout := execute(local.db, "PRAGMA busy_timeout=2000")
+	if !testing.expect(t, timeout, "could not set Matrix memory busy timeout") {return false}
+	if !testing.expect_value(t, admit_schema(local.db, .Create), Status.Ok) {return false}
+	if !matrix_main_is(t, local.db, "") || !matrix_timeout_is_set(t, local.db) {return false}
+	store^ = local
+	local = {}
+	return true
+}
+
+@(private = "file")
+matrix_disk_main_is_private :: proc(t: ^testing.T, f: ^Fixture) -> bool {
+	path, err := strings.concatenate({f.root, "/", DATABASE_NAME, "\x00"}, context.temp_allocator)
+	if !testing.expect(t, err == nil && f.root != "", "could not form the Matrix disk witness filename") {return false}
+	name := cstring(raw_data(path))
+	if !matrix_main_is(t, f.store.db, string(name)) {return false}
+	st: posix.stat_t
+	if !testing.expect(t, posix.lstat(name, &st) == .OK, "could not stat the Matrix main file") {return false}
+	mode := transmute(u16)st.st_mode
+	return testing.expect(t, posix.S_ISREG(st.st_mode) && st.st_uid == posix.geteuid() &&
+		st.st_nlink == 1 && mode & 0o077 == 0, "expected a private regular Matrix main file with one link")
+}
+
+@(private = "file")
+matrix_compare_schema :: proc(t: ^testing.T, disk, memory: ^Store) {
+	for sql in ([2]cstring{"PRAGMA application_id", "PRAGMA user_version"}) {
+		a, a_ok := query(disk.db, sql, 1)
+		b, b_ok := query(memory.db, sql, 1)
+		if !testing.expect(t, a_ok && b_ok && a.found && b.found && !a.null[0] && !b.null[0], string(sql)) {return}
+		testing.expect_value(t, a.integers[0], b.integers[0])
+		if sql == "PRAGMA application_id" {testing.expect_value(t, a.integers[0], i64(APPLICATION_ID))}
+	}
+	SQL :: "SELECT json_array(type,name,tbl_name,sql) FROM sqlite_master ORDER BY type,name"
+	a, a_ok := query_texts(disk.db, SQL)
+	b, b_ok := query_texts(memory.db, SQL)
+	if !testing.expect(t, a_ok && b_ok && len(a) > 0 && len(a) == len(b), "expected complete Matrix schemas on disk and in memory") {return}
+	for row, i in a {testing.expect_value(t, row, b[i])}
+}
+
+// Captures the only ordered outbox row and all send records. JSON keeps NULL
+// distinct from empty strings. Only clock-dependent timestamps use presence.
+@(private = "file")
+matrix_witness_snapshot :: proc(t: ^testing.T, store: ^Store, state: string, generation: i64, receipt: string, sending: bool) -> (outbox, attempts: string, counts: [5]i64) {
+	counts = facts(t, store)
+	testing.expect_value(t, counts, [5]i64{1, 1, 1, 1, 0})
+	row, read := query(store.db,
+		"SELECT state,generation,remote_receipt_id,stale_after FROM specialist_outbox ORDER BY seq", 4)
+	if !testing.expect(t, read && row.found, "missing Matrix witness outbox row") {return}
+	testing.expect(t, !row.null[0] && !row.null[1])
+	testing.expect_value(t, row.texts[0], state)
+	testing.expect_value(t, row.integers[1], generation)
+	testing.expect_value(t, row.null[2], receipt == "")
+	testing.expect_value(t, row.texts[2], receipt)
+	testing.expect_value(t, !row.null[3], sending)
+
+	rows, listed := query_texts(store.db,
+		"SELECT json_array(seq,task_id,destination,payload,created_at,state,generation,next_retry_at IS NOT NULL,stale_after IS NOT NULL,event_id,account_id,actor_id,room_id,thread_id,operation,remote_receipt_id) FROM specialist_outbox ORDER BY seq")
+	if !testing.expect(t, listed && len(rows) == 1, "expected one complete Matrix witness outbox row") {return}
+	outbox = rows[0]
+
+	sends, read_sends := query_texts(store.db,
+		"SELECT json_array(seq,first_sent_at IS NOT NULL,latched) FROM specialist_matrix_sends ORDER BY seq")
+	expected := 1 if sending else 0
+	if !testing.expect(t, read_sends && len(sends) == expected, "unexpected Matrix witness send records") {return}
+	if sending {
+		attempts = sends[0]
+		testing.expect_value(t, attempts, "[1,1,0]")
+	}
+	return
+}
+
+// All texts borrow the test's temporary allocator across both arms.
+@(private = "file")
+matrix_witness_observations :: struct {
+	accepted: string,
+	accept_status, claim_status, settle_status, idle_status: Status,
+	claimed: Matrix_Send,
+	next: sp.Send_Next,
+	outbox, attempts: [3]string,
+	counts: [3][5]i64,
+}
+
+@(private = "file")
+matrix_run_witness :: proc(t: ^testing.T, store: ^Store) -> (seen: matrix_witness_observations) {
+	EVENT :: "$matrix-parity"
+	STAMP :: "2001-02-03T04:05:06Z"
+	RECEIPT :: "$matrix-receipt"
+	event := message_event(EVENT, "parity")
+	ids, err := make([dynamic]string, context.temp_allocator)
+	if !testing.expect(t, err == nil && event.task_id != "", "could not prepare the Matrix parity event") {return}
+	seen.accept_status = matrix_accept(store, SCOPE, Matrix_Page{"parity", "", false, "next", {event}}, &ids)
+	if !testing.expect_value(t, seen.accept_status, Status.Ok) ||
+	   !testing.expect_value(t, len(ids), 1) {return}
+	seen.accepted = ids[0]
+	testing.expect_value(t, seen.accepted, EVENT)
+	changed, updated := execute(store.db, "UPDATE specialist_outbox SET created_at=?1 WHERE task_id=?2 AND created_at<>''", STAMP, event.task_id)
+	if !testing.expect(t, updated && changed == 1, "expected one Matrix witness timestamp update") {return}
+	seen.outbox[0], seen.attempts[0], seen.counts[0] = matrix_witness_snapshot(t, store, "pending", 0, "", false)
+
+	found: bool
+	expired: int
+	seen.claimed, found, expired, seen.claim_status = matrix_send_begin(store, SCOPE)
+	if !testing.expect(t, seen.claim_status == .Ok && found && expired == 0, "expected one Matrix witness claim") {return}
+	seen.outbox[1], seen.attempts[1], seen.counts[1] = matrix_witness_snapshot(t, store, "delivering", 1, "", true)
+	payload := text_of(t, store, "SELECT payload FROM specialist_outbox WHERE seq=1")
+	testing.expect(t, payload != "")
+	txn := deterministic_id({"outbox-1", event.task_id, STAMP, payload})
+	testing.expect_value(t, len(txn), DIGEST_HEX)
+	text, unjoined := strings.concatenate({"task ", event.task_id, " is queued"}, context.temp_allocator)
+	if !testing.expect(t, unjoined == nil, "could not form expected Matrix witness text") {return}
+	testing.expect_value(t, seen.claimed, Matrix_Send{1, 1, "outbox-1", txn, "", text})
+
+	seen.next, seen.settle_status = matrix_send_settle(store, seen.claimed.seq, seen.claimed.generation, .Sent, RECEIPT, 0)
+	if !testing.expect_value(t, seen.settle_status, Status.Ok) ||
+	   !testing.expect_value(t, seen.next, sp.Send_Next.Delivered) {return}
+	seen.outbox[2], seen.attempts[2], seen.counts[2] = matrix_witness_snapshot(t, store, "delivered", 1, RECEIPT, false)
+	idle: Matrix_Send
+	idle, found, expired, seen.idle_status = matrix_send_begin(store, SCOPE)
+	testing.expect(t, seen.idle_status == .Ok && !found && expired == 0, "expected an idle Matrix witness")
+	testing.expect_value(t, idle, Matrix_Send{})
+	return
+}
+
+@(private = "file")
+matrix_check_disk_memory_parity :: proc(t: ^testing.T) {
+	disk, ok := fixture_open(t, "specialist-matrix-parity")
+	if !ok {return}
+	defer if disk.store.db == nil {fixture_close(&disk)}
+	defer matrix_close_checked(t, &disk.store)
+	if !matrix_disk_main_is_private(t, &disk) || !matrix_timeout_is_set(t, disk.store.db) {return}
+
+	memory: Store
+	if !matrix_open_memory(t, &memory) {return}
+	defer matrix_close_checked(t, &memory)
+	matrix_compare_schema(t, &disk.store, &memory)
+	on_disk := matrix_run_witness(t, &disk.store)
+	in_memory := matrix_run_witness(t, &memory)
+	testing.expect_value(t, on_disk, in_memory)
+}
+
 @(test)
 heads_keep_order :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t, "specialist-matrix")
-	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	memory: Store
+	if !matrix_open_memory(t, &memory) {return}
+	defer matrix_close_checked(t, &memory)
+	matrix_check_disk_memory_parity(t)
+	store := &memory
 	a, b := matrix_task_id("$a"), matrix_task_id("$b")
 	accept(t, store, SCOPE, "key", {message_event("$a", "first"), message_event("$b", "second")})
 	_, cancelled := cancel(store, a)
@@ -444,10 +617,10 @@ lone_send :: proc(t: ^testing.T, store: ^Store, name: string) -> Matrix_Scope {
 
 @(test)
 unknown_sends_expire :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t, "specialist-matrix")
-	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	memory: Store
+	if !matrix_open_memory(t, &memory) {return}
+	defer matrix_close_checked(t, &memory)
+	store := &memory
 
 	// Repeated with the same id, then uncertain.
 	{
@@ -511,10 +684,10 @@ unknown_sends_expire :: proc(t: ^testing.T) {
 
 @(test)
 answer_is_posted_once :: proc(t: ^testing.T) {
-	f, ok := fixture_open(t, "specialist-matrix")
-	if !ok {return}
-	defer fixture_close(&f)
-	store := &f.store
+	memory: Store
+	if !matrix_open_memory(t, &memory) {return}
+	defer matrix_close_checked(t, &memory)
+	store := &memory
 	job := matrix_task_id("$a")
 	accept(t, store, SCOPE, "key", {message_event("$a", "capital of France?")})
 	_, submitted := submit(store, "cli", "cli", `{"workflow":"w"}`, Binding{"/c", "/s", "00", "w", 1, "01", "02"})

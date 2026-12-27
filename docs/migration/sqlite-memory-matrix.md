@@ -44,3 +44,55 @@ Use the inherited internal roots, unset ODIN_CHECK_RELEASE, resolve root with `m
 * For timing use uninstrumented copies. Follow tests/matrix/mutations.py:162–175 with `odin build odin/specialisthost -build-mode:test`, expanding scripts/check_modes.py plain() flags, `-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1` and distinct absolute -out paths under .raven. Compile once per input for repeated execution. Run each binary with one `-tests:` argument joining the seven table names prefixed by `specialisthost.` with commas. Use identical selection for counts. Take one warmup and five measured foreground executions each, alternating order, timing process start through exit with a monotonic clock. Require seven clean passes each invocation. Report raw samples, median and range even if slower, including parity cost. Record source revisions, scratch changes, commands, full logs and final exits. Use odin check alone for any type/vet-only probe.
 * Preserve tests/matrix/mutations.py:39–59 and 279–300. Require clean full and named controls and exact assertion failures for endless_resend, forget_unknown and latch_lost in unknown_sends_expire, visible_to_all in control_is_scoped, no_fence in old_generation_cannot_settle, position_not_compared in page_and_position_commit_together and old_store_replays in older_store_keeps_its_position. Build failures, traps, memory failures, missing tests or partial output never qualify.
 * Sealed verification runs once with `mise exec -- python -B scripts/migration/run_checks.py --jobs 1 verify:matrix verify:specialist-serve verify:safety verify:check-modes`. Retain every proof and negative control. Record the checked commit, complete logs and final statuses under .raven. Leave failures open. The coordinator owns --all at integration. No candidate measurement or gate pass is claimed here.
+
+## Implementation evidence
+
+The six selected histories now use private memory connections. The stale-generation case still exercises rollback on disk. The paired witness inside `heads_keep_order` compares the schema, accept/claim/settle results, outbox rows and send records. The full host test binary passed all 34 tests with fatal bad-memory checking.
+
+The matched probes used baseline `4e3b8d36b071fe3f65bdefcfe582ba480433c2ba` and the working-tree test file
+on `3be38a141131123ada4d16a3610331a8538ce329`. The exact candidate test hash, shared Hako archive hash, SQLite pin and compiler flags are recorded in `.raven/matrix-implementation/inputs.json`. The archive was built with Hako's recipe using `-O0` in scratch. Odin used plain modes, one test thread and fatal bad-memory checking. Each invocation used a separate private HOME and scratch directory.
+
+| Test or arm | Baseline creations/removals | Candidate creations/removals |
+|---|---:|---:|
+| unknown_sends_expire | 1/1 | 0/0 |
+| control_is_scoped | 1/1 | 0/0 |
+| heads_keep_order history | 1/1 | 0/0 |
+| old_generation_cannot_settle | 1/1 | 1/1 |
+| routing_keeps_the_body | 1/1 | 0/0 |
+| known_events_are_skipped | 1/1 | 0/0 |
+| answer_is_posted_once | 1/1 | 0/0 |
+| Paired witness | 0/0 | 1/1 |
+| Total | 7/7 | 2/2 |
+
+Both traced selections exited 0 with seven passes. The disposable instrumentation recorded fixture setup, root
+creation, an absent leaf, one exclusive creation, a regular main file and an absent leaf after cleanup for each
+distinct disk path. Each memory connection passed its empty-main identity check and generated zero fixture setup,
+root or leaf events. After the witness cost the selection saved five creations and five removals. The two-file
+budget rejected the baseline with exit 1 and accepted the candidate with exit 0.
+
+The uninstrumented process timings include startup and the paired witness. Each binary ran one warmup and five
+measured repetitions in alternating order. All twelve invocations exited 0 with seven passes.
+
+| Input | Measured samples in ms | Median in ms | Range in ms |
+|---|---|---:|---:|
+| Baseline | 529.461, 695.976, 376.189, 281.187, 867.086 | 529.461 | 281.187–867.086 |
+| Candidate | 186.650, 167.204, 76.660, 159.113, 230.423 | 167.204 | 76.660–230.423 |
+
+Scratch negative controls made both identity mismatches fail the named assertion in
+`heads_keep_order`. A forced rejection after opening SQLite failed the named setup assertion in
+`unknown_sends_expire`, recorded a checked close and left the output empty. All three controls exited 1.
+A separate control refused each of the 79 temporary allocator calls made on the successful opener path.
+Every refusal left the output empty and recorded a checked close. The expected test exit was 1 in
+`.raven/matrix-implementation/allocation-control.log` and the driver that checked all refusals exited 0.
+Complete commands, output and statuses are in `.raven/matrix-implementation/` under
+`baseline-trace.log`, `candidate-trace.log`, `baseline-budget.log`, `candidate-budget.log`,
+`baseline.warmup.log`, `candidate.warmup.log`, `baseline.time-1.log` through `baseline.time-5.log`,
+`candidate.time-1.log` through `candidate.time-5.log`, `disk-as-memory.log`, `memory-as-disk.log`,
+`reject-setup.log`, `candidate-all.log` and `vet.log`. The disposable probe script and raw totals are in
+the same directory. The sealed gate still owns the Matrix mutation controls and the specialist serve checks.
+
+The focused pre-gate runner finished with exit 0 on `3be38a141131123ada4d16a3610331a8538ce329`
+with the local implementation changes. Both `verify:safety` and `verify:check-modes` exited 0.
+The complete task logs are `.raven/checks.yu9btgpb/verify-safety.log` and
+`.raven/checks.yu9btgpb/verify-check-modes.log`. The runner transcript and final report are
+`.raven/matrix-implementation/pre-gate.log` and `.raven/matrix-implementation/pre-gate.json`.
