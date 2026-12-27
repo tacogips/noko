@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 if len(sys.argv) not in (2, 3) or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: check.py ABSOLUTE_PATH_TO_NOKO [ABSOLUTE_PATH_TO_DRIVER_NOKO]")
@@ -841,6 +842,48 @@ def case_help_and_raw_model_ids():
     for bad in (good[2:], good[:2], good + good[:2], good + good[2:], good + ["--model=" + sources.EARLIER],
                 ["--model", sources.EARLIER, "--effort", "medium"], good[:3] + ["high"]):
         check(not exact_claude_argv(bad, sources.CURRENT), f"missing, duplicate or conflicting argv refused: {bad}")
+    exercise_callstep_fake(good)
+
+
+def exercise_callstep_fake(good):
+    prompt = "offline argument check"
+    request = json.dumps({"message": {"content": [{"text": prompt}]}}) + "\n"
+    fake = ROOT / "tests/callstep/fake_claude.py"
+    config = f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={good[1]}\n"
+    cases = [(good, True, config), (good[2:] + good[:2], True, config)]
+    for pair, other, wrong in ((good[:2], good[2:], sources.EARLIER),
+                               (good[2:], good[:2], "high")):
+        flag, value = pair
+        for addition in ([f"{flag}={value}"], [f"{flag}={wrong}"], pair, [flag, wrong]):
+            cases.extend(((addition + good, False, config), (good + addition, False, config)))
+        cases.extend((argv, False, config) for argv in (other, other + [flag], other + [f"{flag}={value}"]))
+    for bad_config in (None, config + f"user={good[1]}\n", config.replace(good[1], ""),
+                       config.replace(good[1], "--invalid-model"), config.replace("revision=1", "revision=0"),
+                       config.replace("format=noko-models-1", "format=other")):
+        cases.append((good, False, bad_config))
+    for index, (argv, accept, settings) in enumerate(cases):
+        root = WORK / f"callstep-argv-{index}"
+        record, home, provider_home = root / "record", root / "home", root / "provider-home"
+        models = home / ".noko/nokoapp/models.conf"
+        models.parent.mkdir(parents=True)
+        if settings is not None:
+            models.write_text(settings)
+        record.mkdir()
+        provider_home.mkdir()
+        r = subprocess.run([sys.executable, "-IB", str(fake), str(record), *argv],
+                           input=request, capture_output=True, text=True, timeout=10,
+                           env={"PATH": "/usr/bin:/bin", "HOME": str(provider_home)})
+        ledger = record / "ledger"
+        entries = [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
+        if accept:
+            rows = [json.loads(line) for line in r.stdout.splitlines()]
+            check(r.returncode == 0 and r.stderr == "" and len(rows) == 4
+                  and rows[0]["model"] == good[1] and rows[-1]["result"] == "answer"
+                  and len(entries) == 1 and entries[0].get("prompt") == prompt,
+                  f"callstep fake accepts split options {argv!r}: {r!r} {entries!r}")
+        else:
+            check(r.returncode == 98 and r.stdout == "" and entries == [{"bad_argv": argv}],
+                  f"callstep fake rejects bad launch {argv!r}: {r!r} {entries!r}")
 
 
 def literal_frame(field):
@@ -879,16 +922,76 @@ def writer(sealed, fingerprinted):
     return sources.build(tree / "odin/cmd/noko", tree / "noko", "-define:RUNHOST_DRIVER=true")
 
 
-@functools.cache
 def reader():
     """The product as built, except that it reads sources.EARLIER as the earlier model.
 
     LAUNCH_PROFILE_MODE names the mode of the binaries under test, so the reader
     is compiled like the product it stands in for.
     """
-    mode = os.environ.get("LAUNCH_PROFILE_MODE")
-    tree = sources.reader_tree(WORK / "reader")
-    return sources.build(tree / "odin/cmd/noko", tree / "noko", *([f"-o:{mode}"] if mode else []))
+    mode = os.environ.get("LAUNCH_PROFILE_MODE", "none")
+    if mode not in sources.allowed_modes():
+        raise SystemExit(f"invalid historical reader mode: {mode!r}")
+    return build_reader(mode)
+
+
+@functools.cache
+def build_reader(mode):
+    tree = sources.reader_tree(WORK / f"reader-{mode}")
+    return sources.build(tree / "odin/cmd/noko", tree / "noko", f"-o:{mode}")
+
+
+def case_compile_mode_policy():
+    calls = []
+
+    def compiler(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    def refused(invoke, label, observed):
+        before = len(observed)
+        try:
+            invoke()
+        except SystemExit:
+            check(len(observed) == before, f"{label} refuses before forwarding")
+        else:
+            check(False, f"{label} rejects the forbidden mode")
+
+    with patch.dict(os.environ):
+        os.environ.pop(sources.check_modes.VARIABLE, None)
+        with patch.object(sources.check_modes, "release", return_value=True):
+            optimized, = set(sources.allowed_modes()) - {"none"}
+        none_flag = "-o:none"
+        unknown = "size"
+        opt_flag, unknown_flag = f"-o:{optimized}", f"-o:{unknown}"
+        with patch.object(sources.subprocess, "run", compiler):
+            sources.build("package", "binary", "-define:RUNHOST_DRIVER=true")
+            check(calls[-1] == ["odin", "build", "package", "-vet", "-out:binary", "-o:none",
+                                "-define:RUNHOST_DRIVER=true"], "build defaults to one none and keeps driver flags")
+            sources.build("package", "binary", "-o:none")
+            check(calls[-1].count("-o:none") == 1, "build keeps one explicit none")
+            with patch.object(sources.check_modes, "release", return_value=True):
+                sources.build("package", "binary", none_flag)
+                check(calls[-1] == ["odin", "build", "package", "-vet", "-out:binary", "-o:none"],
+                      "build preserves explicit none when release is allowed")
+            for flags in ((opt_flag,), (unknown_flag,), (none_flag, none_flag),
+                          (none_flag, opt_flag), ("-o", "none"), ("-o=",)):
+                refused(lambda: sources.build("package", "binary", *flags), repr(flags), calls)
+        with patch.object(sources, "reader_tree", side_effect=lambda path: path) as tree, \
+             patch.object(sources, "build", return_value="stub") as build:
+            build_reader.cache_clear()
+            try:
+                os.environ.pop("LAUNCH_PROFILE_MODE", None)
+                check(reader() == "stub" and build.call_args.args[2:] == ("-o:none",),
+                      "historical reader defaults to one none")
+                outside = [optimized, unknown, "", f"none {none_flag}", f"none {opt_flag}"]
+                for mode in outside:
+                    os.environ["LAUNCH_PROFILE_MODE"] = mode
+                    refused(reader, repr(mode), build.mock_calls)
+                os.environ["LAUNCH_PROFILE_MODE"] = "none"
+                check(reader() == "stub" and tree.call_count == build.call_count == 1,
+                      "historical reader caches only the validated build")
+            finally:
+                build_reader.cache_clear()
 
 
 def interrupted_mixed_run(binary, rid, sealed, default="claude", selected="codex"):

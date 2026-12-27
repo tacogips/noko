@@ -330,35 +330,66 @@ an_expired_git_budget_sends_no_commit_byte :: proc(t: ^testing.T) {
 	finished(t, c, &p, 1, "unread input")
 }
 
-// A prepared child that has to be abandoned reads end of file before anything
-// else happens to it, whether the guard denied or the budget ran out before the
-// commit line. It releases its lock itself; one that ignores end of file is
-// killed after the cleanup budget, and its lock is left alone.
+@(private = "file")
+Abort_Lock :: enum {Unknown, Present, Absent}
+
+@(private = "file")
+abort_lock :: proc(parent: posix.FD, path: cstring) -> Abort_Lock {
+	meta: posix.stat_t
+	if posix.fstatat(parent, path, &meta, {.SYMLINK_NOFOLLOW}) == .OK {
+		return .Present if posix.S_ISREG(meta.st_mode) else .Unknown
+	}
+	err := posix.errno()
+	return .Absent if err == .ENOENT else .Unknown
+}
+
+@(private = "file")
+abort_lock_path :: proc(root: string, a: mem.Allocator) -> (cstring, bool) {
+	buffer: [posix.PATH_MAX + 1]u8
+	path, _, valid := fixture_path(buffer[:], root, "/ref.lock")
+	if !valid || strings.contains(path, "\x00") || strings.contains(path, "'") {return nil, false}
+	saved, err := strings.clone_to_cstring(path, a)
+	return saved, err == nil && saved != nil
+}
+
+// An abandoned prepared child sees EOF first and releases its own lock.
+// Forced termination leaves that lock for the fixture to remove.
 @(test)
 an_abandoned_prepared_git_child_is_given_end_of_file :: proc(t: ^testing.T) {
 	fr.native_ignore_sigpipe()
 	tmpl: [posix.PATH_MAX + 1]u8
 	root := fixture_store(t, &tmpl, "/rh-gf-abort-XXXXXX")
-	lock := fmt.tprintf("%s/ref.lock", root)
-	lock_c := strings.clone_to_cstring(lock, context.temp_allocator)
-	c, err := new(Gf_Child)
-	if !testing.expect(t, err == nil) {return}
-	defer free(c)
 	defer {
-		if c.live {
-			c.kill, c.wait = nil, nil
-			_ = gf_kill_wait(c)
+		testing.expect_value(t, posix.rmdir(cstring(&tmpl[0])), posix.result.OK)
+		testing.expect_value(t, cr_open_under(root), 0)
+	}
+	parent := posix.open(cstring(&tmpl[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, parent >= 0) {return}
+	defer testing.expect_value(t, posix.close(parent), posix.result.OK)
+	defer {
+		if posix.unlinkat(parent, "ref.lock", {}) != .OK {
+			testing.expect_value(t, posix.errno(), posix.Errno.ENOENT)
 		}
-		_ = posix.unlink(lock_c)
-		_ = posix.rmdir(cstring(&tmpl[0]))
 	}
-	// Takes its lock, acknowledges, counts the bytes up to end of file and only
-	// then releases the lock.
+	sentinel := posix.openat(parent, "witness-file", {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if !testing.expect(t, sentinel >= 0) {return}
+	defer testing.expect_value(t, posix.unlinkat(parent, "witness-file", {}), posix.result.OK)
+	if !testing.expect_value(t, posix.close(sentinel), posix.result.OK) {return}
+	fail := Fixture_Alloc{backing = context.allocator, fail_at = 1}
+	refused, accepted := abort_lock_path(root, {fixture_allocate, &fail})
+	if !testing.expect(t, !accepted && refused == nil && fail.calls == 1 && fail.live == 0) {return}
+	lock_c, ready := abort_lock_path(root, context.allocator)
+	if !testing.expect(t, ready) {return}
+	defer delete(lock_c)
+	lock := string(lock_c)
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil && c != nil) {return}
+	defer free(c)
+	defer if c.live {
+		c.kill, c.wait = nil, nil
+		testing.expect(t, gf_kill_wait(c))
+	}
 	witness := fmt.tprintf(": > '%s'; printf 'prepare: ok\\n'; n=$(/usr/bin/wc -c | /usr/bin/tr -d ' '); /bin/rm '%s'; printf %%s \"$n\"", lock, lock)
-	exists :: proc(path: cstring) -> bool {
-		st: posix.stat_t
-		return posix.stat(path, &st) == .OK
-	}
 	Row :: struct {
 		name:   string,
 		denied: gf.Reason,
@@ -373,28 +404,32 @@ an_abandoned_prepared_git_child_is_given_end_of_file :: proc(t: ^testing.T) {
 	for row in rows {
 		p := Reap_Probe{}
 		if !shell(t, c, witness, &p, 5000, true) {return}
-		if !testing.expectf(t, gf_expect(c, "prepare: ok\n") && exists(lock_c), "%s: not prepared", row.name) {return}
+		if !testing.expectf(t, gf_expect(c, "prepare: ok\n") &&
+			abort_lock(parent, "ref.lock") == .Present, "%s: not prepared", row.name) {return}
 		c.n = 0
 		c.budget_ms = row.budget
+		start := time.tick_now()
 		reason, sent := gf_conclude(c, row.denied)
+		testing.expect(t, time.tick_since(start) < 10 * time.Second)
 		testing.expectf(t, reason == row.want && !sent, "%s: %v %v", row.name, reason, sent)
 		testing.expectf(t, string(c.buf[:c.n]) == "0", "%s: received %q bytes", row.name, string(c.buf[:c.n]))
-		testing.expectf(t, !exists(lock_c), "%s: the lock stayed", row.name)
 		finished(t, c, &p, 0, row.name)
+		testing.expect_value(t, abort_lock(parent, "witness-file/ref.lock"), Abort_Lock.Unknown)
+		testing.expect_value(t, abort_lock(parent, "ref.lock"), Abort_Lock.Absent)
 	}
 
 	stalled := fmt.tprintf(": > '%s'; printf 'prepare: ok\\n'; exec /bin/sleep 30", lock)
 	p := Reap_Probe{}
 	if !shell(t, c, stalled, &p, 5000, true) {return}
-	if !testing.expect(t, gf_expect(c, "prepare: ok\n")) {return}
+	if !testing.expect(t, gf_expect(c, "prepare: ok\n") && abort_lock(parent, "ref.lock") == .Present) {return}
 	c.budget_ms = 0
 	start := time.tick_now()
 	reason, sent := gf_conclude(c, .None)
 	elapsed := time.tick_since(start)
 	testing.expect(t, reason == .Unknown && !sent)
 	testing.expectf(t, elapsed >= time.Duration(GF_ABORT_MS) * time.Millisecond && elapsed < 10 * time.Second, "abort took %v", elapsed)
-	testing.expect(t, exists(lock_c), "a lock that is git's was removed")
 	finished(t, c, &p, 1, "stalled")
+	testing.expect_value(t, abort_lock(parent, "ref.lock"), Abort_Lock.Present)
 }
 
 @(test)

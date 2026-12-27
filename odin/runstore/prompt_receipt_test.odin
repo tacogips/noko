@@ -163,6 +163,7 @@ prompt_cut_dir_synced :: proc "contextless" (dir, fd: i32) -> Reason {
 // only the uncut append returns a stamp. A fresh owner reopens the same prefix.
 @(test)
 prompt_append_cuts_select_one_whole_prefix :: proc(t: ^testing.T) {
+	pf_check_copy(t)
 	Cut :: enum {None, Cancel, Sync, Select, Renamed, Dir_Synced, Lost_Ack}
 	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
 	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
@@ -487,6 +488,8 @@ Prompt_Fix :: struct {
 	binding: Binding,
 	out, scratch, a, b: ^rs.Workspace,
 	stamp: Stamp,
+	copy_meta: Metadata,
+	copy_bytes: [PF_IMAGE_BYTES]u8,
 }
 
 @(private = "file")
@@ -556,19 +559,124 @@ pf_wiped :: proc(f: ^Prompt_Fix) -> bool {
 	return f.a.revision == 0 && f.b.revision == 0 && f.a.header == (rs.Header{}) && f.b.header == (rs.Header{})
 }
 
-// Copies the selected image to a second private file beside it.
+@(private = "file")
+PF_IMAGE_BYTES :: HEADER_BYTES + PROMPT_FRAME_BYTES + SEAL_BYTES
+
+@(private = "file")
+PF_JOURNAL :: "0000000000000007/journal"
+
+@(private = "file")
+PF_SWAP :: "0000000000000007/swap"
+
+// One synthetic interruption after the first byte, then short native IO.
+@(private = "file")
+pf_copy_transfer :: proc(fd: posix.FD, data: []u8, base: int, write: bool, interrupted: ^bool) -> bool {
+	done := 0
+	retries := 0
+	for done < len(data) {
+		at := base + done
+		n: int
+		eintr := at == 1 && !interrupted^
+		if eintr {
+			interrupted^ = true
+			n = -1
+		} else {
+			n, eintr = native_transfer(i32(fd), data[done:done+1], i64(at), write)
+		}
+		if eintr && retries < 16 {
+			retries += 1
+			continue
+		}
+		if n <= 0 || n > 1 {return false}
+		done += n
+		retries = 0
+	}
+	return true
+}
+
+@(private = "file")
+pf_image :: proc(fd: posix.FD, bytes: ^[PF_IMAGE_BYTES]u8) -> (Metadata, bool) {
+	meta, stat_ok := fd_metadata(i32(fd))
+	if !stat_ok || meta.size != PF_IMAGE_BYTES {return {}, false}
+	count, ok := transfer_all(i32(fd), bytes[:], 0, false, native_transfer)
+	if !ok || count != len(bytes) {return {}, false}
+	tail: [1]u8
+	for _ in 0 ..= 16 {
+		n, eintr := native_transfer(i32(fd), tail[:], PF_IMAGE_BYTES, false)
+		if !eintr {return meta, n == 0}
+	}
+	return {}, false
+}
+
+@(private = "file")
+pf_copy_bytes :: proc(from, to: posix.FD) -> bool {
+	buffer: [128]u8
+	read_interrupt, write_interrupt: bool
+	for offset := 0; offset < PF_IMAGE_BYTES; offset += len(buffer) {
+		data := buffer[:min(len(buffer), PF_IMAGE_BYTES-offset)]
+		if !pf_copy_transfer(from, data, offset, false, &read_interrupt) ||
+		   !pf_copy_transfer(to, data, offset, true, &write_interrupt) {return false}
+	}
+	return read_interrupt && write_interrupt
+}
+
+@(private = "file")
+pf_checked_image :: proc(root: posix.FD, name: cstring, want: Metadata, bytes: ^[PF_IMAGE_BYTES]u8) -> bool {
+	fd := posix.openat(root, name, {.NOFOLLOW})
+	if fd < 0 {return false}
+	actual: [PF_IMAGE_BYTES]u8
+	meta, read := pf_image(fd, &actual)
+	closed := posix.close(fd) == .OK
+	return closed && read && meta.device == want.device && meta.inode == want.inode && actual == bytes^
+}
+
+// The copy is proven independently of the replay verdict.
 @(private = "file")
 pf_copy_journal :: proc(t: ^testing.T, f: ^Prompt_Fix) -> bool {
-	from := posix.openat(f.root, "0000000000000007/journal", {})
+	from := posix.openat(f.root, PF_JOURNAL, {.NOFOLLOW})
 	if !testing.expect(t, from >= 0) {return false}
-	defer posix.close(from)
-	to := posix.openat(f.root, "0000000000000007/swap", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
-	if !testing.expect(t, to >= 0) {return false}
-	defer posix.close(to)
-	bytes := make([]u8, HEADER_BYTES + PROMPT_FRAME_BYTES + SEAL_BYTES)
-	defer delete(bytes)
-	n := posix.pread(from, raw_data(bytes), len(bytes), 0)
-	return testing.expect(t, n > 0 && posix.pwrite(to, raw_data(bytes), uint(n), 0) == n)
+	to := posix.openat(f.root, PF_SWAP, {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+	prepared := false
+	closed_to := true
+	if testing.expect(t, to >= 0) {
+		prepared = pf_prepare_replacement(t, f, from, to)
+		closed_to = testing.expect(t, posix.close(to) == .OK, "close prepared image")
+	}
+	closed_from := testing.expect(t, posix.close(from) == .OK, "close original image")
+	return prepared && closed_to && closed_from
+}
+
+@(private = "file")
+pf_prepare_replacement :: proc(t: ^testing.T, f: ^Prompt_Fix, from, to: posix.FD) -> bool {
+	original, valid := pf_image(from, &f.copy_bytes)
+	if !testing.expect(t, valid, "fixture source image has the exact revision-two size") {return false}
+	if !testing.expect(t, pf_copy_bytes(from, to), "short transfers and interruptions complete") {return false}
+	reread, actual: [PF_IMAGE_BYTES]u8
+	source, source_ok := pf_image(from, &reread)
+	if !testing.expect(t, source_ok && source.device == original.device &&
+		source.inode == original.inode && reread == f.copy_bytes, "original image unchanged") {return false}
+	copied, read := pf_image(to, &actual)
+	if !testing.expect(t, read, "replacement image has the exact size and EOF") {return false}
+	f.copy_meta = copied
+	return testing.expect(t, actual == reread && original.device == copied.device &&
+		original.inode != copied.inode, "replacement has identical bytes and a distinct inode")
+}
+
+@(private = "file")
+pf_check_copy :: proc(t: ^testing.T) {
+	f: Prompt_Fix
+	defer pf_close(&f)
+	if !pf_appended(t, &f) || !pf_copy_journal(t, &f) {return}
+	testing.expect(t, pf_checked_image(f.root, PF_SWAP, f.copy_meta, &f.copy_bytes))
+	testing.expect(t, !pf_checked_image(f.root, PF_JOURNAL, f.copy_meta, &f.copy_bytes), "omitted rename")
+	fd := posix.openat(f.root, PF_SWAP, {.RDWR, .NOFOLLOW})
+	if !testing.expect(t, fd >= 0) {return}
+	defer testing.expect(t, posix.close(fd) == .OK)
+	b := f.copy_bytes[0] ~ 1
+	testing.expect_value(t, posix.pwrite(fd, &b, 1, 0), 1)
+	testing.expect(t, !pf_checked_image(f.root, PF_SWAP, f.copy_meta, &f.copy_bytes), "wrong byte")
+	testing.expect_value(t, posix.ftruncate(fd, 1), posix.result.OK)
+	testing.expect(t, !pf_checked_image(f.root, PF_SWAP, f.copy_meta, &f.copy_bytes), "short image")
 }
 
 // Puts a same-header image under the journal name once it has been synced.
@@ -618,6 +726,9 @@ prompt_reopen_keeps_one_pinned_image :: proc(t: ^testing.T) {
 		}
 		head, chain, summary, stamp, status := reopen_prompt_through(&f.owner, f.token, f.header, f.binding, f.anchor, nil, nil, observe, &f, f.a, f.b, barrier, release_fixture, &release)
 		testing.expectf(t, status.reason == want, "%v: %v", which, status.reason)
+		if which == .Swapped_Image {
+			testing.expect(t, pf_checked_image(f.root, PF_JOURNAL, f.copy_meta, &f.copy_bytes), "synced swap selected the prepared image")
+		}
 		if which == .Stable {
 			testing.expect(t, head != nil && summary.revision == 2 && stamp.revision == 2 && f.owner.recovery_required)
 			testing.expect(t, release.calls == 2 && !release.kinds[0] && release.kinds[1])
@@ -637,6 +748,7 @@ Pf_Replace :: enum {None, Journal, Directory, Lock}
 Pf_After :: struct {
 	f: ^Prompt_Fix,
 	what: Pf_Replace,
+	changed: bool,
 }
 
 @(private = "file")
@@ -644,11 +756,24 @@ pf_after_walk :: proc(ctx: rawptr) {
 	after := cast(^Pf_After)ctx
 	root := after.f.root
 	switch after.what {
-	case .None:
-	case .Journal: posix.renameat(root, "0000000000000007/swap", root, "0000000000000007/journal")
-	case .Directory: posix.renameat(root, "0000000000000007", root, "aside")
-	case .Lock: pf_replace_lock(root)
+	case .None: after.changed = true
+	case .Journal: after.changed = posix.renameat(root, PF_SWAP, root, PF_JOURNAL) == .OK
+	case .Directory: after.changed = posix.renameat(root, "0000000000000007", root, "aside") == .OK
+	case .Lock: after.changed = pf_replace_lock(root)
 	}
+}
+
+@(private = "file")
+pf_named_stat :: proc(root: posix.FD, name: cstring) -> (posix.stat_t, bool) {
+	meta: posix.stat_t
+	ok := sys_lstatat(root, name, &meta) == .OK
+	return meta, ok
+}
+
+@(private = "file")
+pf_same_name :: proc(root: posix.FD, name: cstring, want: posix.stat_t) -> bool {
+	got, valid := pf_named_stat(root, name)
+	return valid && got.st_dev == want.st_dev && got.st_ino == want.st_ino
 }
 
 // The check approves only what is still selected after its walk, and only a
@@ -659,9 +784,25 @@ prompt_owner_check_confirms_after_the_walk :: proc(t: ^testing.T) {
 		f: Prompt_Fix
 		defer pf_close(&f)
 		if !pf_appended(t, &f) || !pf_copy_journal(t, &f) {return}
+		before, exists := pf_named_stat(f.root, "0000000000000007")
+		lock, locked := pf_named_stat(f.root, "owner.lock")
+		if !testing.expect(t, exists && locked) {return}
 		after := Pf_After{f = &f, what = what}
 		release := Release_Fixture{}
 		got := check_prompt_owner_through(&f.owner, f.token, f.stamp, f.out, f.anchor, pf_after_walk, &after, release_fixture, &release)
+		if !testing.expect(t, after.changed, "the requested replacement ran successfully") {return}
+		if what == .Journal {
+			testing.expect(t, pf_checked_image(f.root, PF_JOURNAL, f.copy_meta, &f.copy_bytes), "walk swap selected the prepared image")
+		} else if what == .Directory {
+			testing.expect(t, pf_same_name(f.root, "aside", before) &&
+				pf_checked_image(f.root, "aside/swap", f.copy_meta, &f.copy_bytes), "run directory moved to aside")
+			_, still := pf_named_stat(f.root, "0000000000000007")
+			testing.expect(t, !still && posix.errno() == .ENOENT)
+		} else if what == .Lock {
+			new_lock, created := pf_named_stat(f.root, "owner.lock")
+			testing.expect(t, created && new_lock.st_dev == lock.st_dev && new_lock.st_ino != lock.st_ino &&
+				pf_same_name(f.root, "lock.aside", lock), "owner lock replaced with a distinct inode")
+		}
 		lost := what != .None
 		testing.expectf(t, got == (lost ? Reason.Ownership_Lost : .None), "%v: %v", what, got)
 		testing.expectf(t, f.owner.poisoned == lost && (f.owner.active_stamp == (Stamp{})) == lost, "%v owner", what)

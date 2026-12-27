@@ -92,6 +92,22 @@ cr_plain_platform :: proc(c: ^Cr_Ctx) -> Platform {
 	}
 }
 
+@(private = "file")
+cr_committed :: proc(t: ^testing.T, root: string, revision: u64) -> st.Summary {
+	fd, _, _, walk := walk_root(root)
+	if !testing.expect_value(t, walk, st.Reason.None) {return {}}
+	defer testing.expect_value(t, posix.close(posix.FD(fd)), posix.result.OK)
+	_, summary, read := st.committed(fd, 5)
+	if revision == 0 {
+		testing.expect_value(t, read.reason, st.Reason.Incomplete)
+		testing.expect_value(t, summary, st.Summary{})
+	} else {
+		testing.expect_value(t, read.reason, st.Reason.None)
+		testing.expect_value(t, summary.revision, revision)
+	}
+	return summary
+}
+
 @(test)
 a_failed_release_turns_a_clean_status_and_run_nonzero :: proc(t: ^testing.T) {
 	fixture_context_refusals(t, Cr_Ctx)
@@ -108,7 +124,11 @@ a_failed_release_turns_a_clean_status_and_run_nonzero :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
 	if !testing.expect_value(t, cr_execute(t, c, run, platform, 0, out), 0) {return}
 	releases := c.count.calls
-	if !testing.expect(t, releases >= 4) {return}
+	if !testing.expect_value(t, releases, 19) {return}
+	testing.expect(t, c.cap.err_n == 0 && !out.cleanup_failed && out.kind == .View_Report)
+	testing.expect_value(t, cr_open_under(root), 0)
+	head := cr_committed(t, root, 4)
+	testing.expect(t, head.terminal.cause == .Succeeded && head.digest != (st.Digest{}))
 	f := Fixture_Alloc{backing = context.allocator, fail_at = 1}
 	a := mem.Allocator{fixture_allocate, &f}
 	refused, saved := cr_saved_output(c, a)
@@ -124,29 +144,49 @@ a_failed_release_turns_a_clean_status_and_run_nonzero :: proc(t: ^testing.T) {
 	clean, clean_ok := cr_saved_output(c)
 	if !testing.expect(t, clean_ok) {return}
 	defer delete(clean)
-	testing.expect(t, len(clean) != 0 && c.cap.err_n == 0 && !out.cleanup_failed)
+	testing.expect(t, len(clean) != 0 && c.cap.err_n == 0 && !out.cleanup_failed && out.kind == .View_Report)
+	testing.expect_value(t, cr_open_under(root), 0)
+	testing.expect_value(t, cr_committed(t, root, 4), head)
 	// Lock and owner root, then the host and root of the session.
 	if !testing.expect_value(t, c.count.calls, 4) {return}
 	for k in 1 ..= 4 {
 		testing.expectf(t, cr_execute(t, c, status, platform, k, out) == 1, "status release %d exits zero", k)
 		testing.expect(t, out.cleanup_failed && out.kind == .View_Report)
 		testing.expect_value(t, cr_stdout(c), clean)
-		testing.expect(t, strings.contains(cr_stderr(c), "cleanup_failed"))
+		testing.expect_value(t, cr_stderr(c), "noko: workflow status: cleanup_failed\n")
 		testing.expect_value(t, c.count.calls, 4)
 		testing.expect_value(t, cr_open_under(root), 0)
+		testing.expect_value(t, cr_committed(t, root, 4), head)
 	}
 
-	// Call two is the candidate pin of the create, which only the owner close
-	// reports. The last four are the final releases. Each run has its own store.
-	for k in ([5]int{2, releases - 3, releases - 2, releases - 1, releases}) {
+	// Writer releases precede selection. The other releases leave a confirmed result.
+	for k in 1 ..= releases {
 		other: [posix.PATH_MAX + 1]u8
 		fresh := fixture_store(t, &other, "/rh-clr-flt-XXXXXX")
 		again, akind := parse_request("run", {"--store", fresh, "--run-id", "5", "wf.json"})
 		if !testing.expect_value(t, akind, Parse_Kind.Ok) {return}
 		testing.expectf(t, cr_execute(t, c, again, platform, k, out) == 1, "run release %d exits zero", k)
-		testing.expect(t, out.cleanup_failed && out.kind == .View_Report)
-		testing.expect_value(t, cr_stdout(c), clean_run)
-		testing.expect_value(t, c.count.calls, releases)
+		writer_revision := -1
+		switch k {
+		case 1: writer_revision = 0
+		case 4: writer_revision = 1
+		case 8: writer_revision = 2
+		case 12: writer_revision = 3
+		}
+		if writer_revision >= 0 {
+			testing.expect(t, !out.cleanup_failed && out.kind == .Error)
+			testing.expect_value(t, cr_stdout(c), "")
+			testing.expect_value(t, cr_stderr(c), "noko: workflow run: io_sync\n")
+			testing.expect_value(t, c.count.calls, 6 + 4*writer_revision)
+			cr_committed(t, fresh, u64(writer_revision))
+		} else {
+			testing.expect(t, out.cleanup_failed && out.kind == .View_Report)
+			testing.expect_value(t, cr_stdout(c), clean_run)
+			testing.expect_value(t, cr_stderr(c), "noko: workflow run: cleanup_failed\n")
+			testing.expect_value(t, c.count.calls, releases)
+			fault_head := cr_committed(t, fresh, 4)
+			testing.expect_value(t, fault_head, head)
+		}
 		testing.expect_value(t, cr_open_under(fresh), 0)
 	}
 }

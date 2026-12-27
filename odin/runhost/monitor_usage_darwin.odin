@@ -286,7 +286,7 @@ monitor_usage_totals :: proc(s: ^Session, out: ^Report) -> (totals: Monitor_Usag
 	if aerr != nil || berr != nil || ierr != nil {
 		return {}, .Unavailable
 	}
-	execute_reopen(s, out)
+	execute_reopen(s, out, existing_only = true)
 	if out.kind == .Error {
 		return {}, monitor_usage_failure(report_code(out))
 	}
