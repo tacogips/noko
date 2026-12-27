@@ -162,7 +162,7 @@ run_valid_deadline :: proc(now: tr.Instant, ttl_nanos: i64) -> bool {
 
 // Canonical evidence for the preflighted registrations. Definition and
 // payload bytes are independently witnessed so row revision alone is insufficient.
-@(private = "file")
+@(private)
 pin_manifest :: proc(db: ^Db, pins: map[string]Run_Workflow_Pin) -> (result: string, ok: bool) {
 	names, allocation := make([]string, len(pins), db.allocator)
 	if allocation != nil {return "", false}
@@ -204,6 +204,16 @@ register_run :: proc(db: ^Db, store: Located, request: Run_Request, owner: Run_O
 		 i64(store.directory_ino), owner.task, owner.attempt, owner.session, version, owner.fence,
 		 generation, request.claim, owner.digest, owner.launch_digest, tree, string(report_key[:]), owner.ttl_nanos, owner.heartbeat_nanos, intent, task_contract,
 		 entry, i64(tc.MAX_STEP_VISITS), i64(tc.MAX_WORKFLOW_DEPTH), i64(owner.slot)}) or_return
+	// Older reports and starts without an available OS pin still follow the
+	// ordinary path. Only a pinned first Start can be a successor source.
+	if generation == 1 {
+		host_pin, has_host := run_local_host_pin(db, store)
+		intent_pin, has_intent := run_intent_pin(db, intent)
+		if has_host && has_intent {
+			binding = one_text(db, `SELECT json_set(?1,'$.localHost',?2,'$.intentDigest',?3)`,
+				{binding, host_pin, intent_pin}) or_return
+		}
+	}
 	return run(db, "UPDATE work_attempts SET payload_json=json_set(payload_json,'$.custody',json(?2)) WHERE session_id=?1",
 		{owner.session, binding}, 1) &&
 		run(db, "UPDATE work_evidence SET payload_json=json_set(payload_json,'$.custody',json(?2),'$.registration','queued','$.tree',json(?3),'$.rootDefinition',?4,'$.rootPayloads',?5) WHERE session_id=?1 AND json_extract(payload_json,'$.kind')='workflow'",
@@ -298,12 +308,16 @@ REGISTRATION_UNVERIFIED :: "task run custody could not be verified"
 
 @(private)
 match_run_registration :: proc(db: ^Db, store: Located, owner: Run_Owner, phase: string) -> bool {
-	if !run_credentials_valid({credential = owner.credential, launch_token = owner.launch_token}) ||
-	   digest_hex(db, owner.credential) != owner.digest ||
-	   digest_hex(db, owner.launch_token) != owner.launch_digest {return false}
+	if owner.successor == nil &&
+	   (!run_credentials_valid({credential = owner.credential, launch_token = owner.launch_token}) ||
+	    digest_hex(db, owner.credential) != owner.digest ||
+	    digest_hex(db, owner.launch_token) != owner.launch_digest) {return false}
 
 	row, ok := read_run_registration(db, store, owner.session)
 	if !ok || row.legacy || row.phase != phase || row.pid != i64(posix.getpid()) {return false}
+	entry_is_successor, read := one_integer(db, "SELECT json_extract(?1,'$.entry.kind') IS 'localSuccessor'", {row.binding})
+	if !read || (entry_is_successor == 1) != (owner.successor != nil) {return false}
+	if owner.successor != nil && !match_successor_registration(db, store, owner, row) {return false}
 	found := one_integer(db, `SELECT json_extract(?1,'$.ticket') IS printf('%016llx',?2)
 		AND json_extract(?1,'$.attempt') IS ?3 AND json_extract(?1,'$.task') IS ?4
 		AND json_extract(?1,'$.fence') IS ?5 AND json_extract(?1,'$.leaseDigest') IS ?6
@@ -323,6 +337,7 @@ set_run_registration :: proc(db: ^Db, owner: Run_Owner, before, after: string) -
 
 // Confirmed delivery consumes the queued state before entering the executor.
 run_deliver :: proc(database: string, owner: Run_Owner, credential, launch_token: string, fallback_now: tr.Instant, allocator := context.allocator) -> string {
+	if owner.successor != nil {return REGISTRATION_UNVERIFIED}
 	w := Writer{db = {allocator = allocator}}
 	defer writer_end(&w)
 	if failure := writer_begin(&w, database); failure != "" {return failure}
@@ -383,7 +398,7 @@ can_fence_registered_run :: proc(db: ^Db, registration: Run_Registration_Row, ro
 	return tc.custody_may_fence(facts)
 }
 
-@(private = "file")
+@(private)
 verify_in_process_tree :: proc(db: ^Db, root: string, scope: tc.Scope, expected: string) -> bool {
 	names, valid := tc.json_parse(expected, db.allocator)
 	if !valid || names.kind != .Array || len(names.items) == 0 {return false}

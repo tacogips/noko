@@ -24,6 +24,10 @@ Task_Run_Job :: struct {
 	variables: tc.Variables,
 	credential, launch_token: [32]u8,
 	signing: ed25519.Private_Key,
+	proposal: trl.Run_Successor_Proposal,
+	commitment, grant: [32]u8,
+	approval_started: time.Tick,
+	approval_window: time.Duration,
 	// The outcome and done flag are published under the host mutex.
 	result: Task_Run_Result,
 	done: bool,
@@ -33,6 +37,7 @@ Task_Run_Job :: struct {
 Task_Run_Slot :: struct {
 	job: ^Task_Run_Job,
 	renewing: bool,
+	approval: Task_Run_Successor_Approval,
 	renewal_anchor: time.Tick,
 	renewal_interval: time.Duration,
 }
@@ -42,6 +47,15 @@ Task_Run_Slot :: struct {
 Task_Run_Observer :: struct {
 	data: rawptr,
 	notify: proc(rawptr, string, string),
+	entry: proc(rawptr, Task_Run_Entry),
+}
+
+@(private)
+Task_Run_Entry :: struct {
+	task, attempt, session, execution, step: string,
+	fence: i64,
+	ticket: u64,
+	ordinal: int,
 }
 
 Task_Run_Host :: struct {
@@ -52,15 +66,26 @@ Task_Run_Host :: struct {
 	slots: [tc.RUN_CAPACITY]Task_Run_Slot,
 	mode: tc.Run_Host_Mode,
 	observer: Task_Run_Observer,
+	decider: Task_Run_Successor_Decider,
+	instance: [32]u8,
 	closing, worker_done, heartbeat_done: bool,
 	worker, heartbeat: ^thread.Thread,
 	heartbeat_storage: virtual.Arena,
 }
 
-task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}) -> bool {
-	if mode == .Unknown {return false}
+task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}, decider: Task_Run_Successor_Decider = {}) -> bool {
+	if mode == .Unknown || (decider.decide != nil && (mode != .Composed || decider.issuer == "")) {return false}
+	if decider.decide != nil {
+		instance: [16]u8
+		crypto.rand_bytes(instance[:])
+		if crypto.is_zero_constant_time(instance[:]) == 1 {return false}
+		hex := "0123456789abcdef"
+		for b, i in instance {
+			host.instance[2*i], host.instance[2*i+1] = hex[b >> 4], hex[b & 15]
+		}
+	}
 	if virtual.arena_init_growing(&host.heartbeat_storage) != nil {return false}
-	host.mode, host.observer = mode, observer
+	host.mode, host.observer, host.decider = mode, observer, decider
 	// lifetime: the host supervisor joins both threads before releasing host.
 	host.worker = thread.create_and_start_with_poly_data(host, task_run_host_worker)
 	if host.worker == nil {
@@ -80,6 +105,7 @@ task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observ
 task_run_host_close :: proc(host: ^Task_Run_Host) {
 	sync.mutex_lock(&host.state)
 	host.closing = true
+	for &slot in host.slots {task_run_successor_wipe(&slot.approval)}
 	sync.cond_broadcast(&host.changed)
 	sync.mutex_unlock(&host.state)
 
@@ -120,7 +146,7 @@ task_run_host_join :: proc(host: ^Task_Run_Host) {
 }
 
 @(private)
-task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, supplied: tc.Json, ticket: tc.Custody_Ticket, job: ^Task_Run_Job, arena: mem.Allocator) -> string {
+task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, supplied: tc.Json, ticket: tc.Custody_Ticket, job: ^Task_Run_Job, arena: mem.Allocator, successor := false) -> string {
 	refused := tc.run_refusal_message(.Not_Runnable)
 	task, copied := task_run_clone_json(supplied, arena)
 	if !copied {return refused}
@@ -160,23 +186,25 @@ task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, suppli
 	claim, d := task_run_fresh_id("", arena)
 	if !a || !b || !c || !d {return refused}
 	crypto.rand_bytes(job.credential[:])
-	crypto.rand_bytes(job.launch_token[:])
-	if !ed25519.private_key_generate(&job.signing) {return refused}
+	if !successor {
+		crypto.rand_bytes(job.launch_token[:])
+		if !ed25519.private_key_generate(&job.signing) {return refused}
+	}
 	job.request = {
 		task = task_id, workflow = name, session = session, attempt = attempt, decision = decision,
-		claim = claim, credential = string(job.credential[:]), launch_token = string(job.launch_token[:]),
+		claim = claim, credential = string(job.credential[:]), launch_token = "" if successor else string(job.launch_token[:]),
 		expected_version = version, ttl_nanos = policy.ttl_nanos, heartbeat_nanos = policy.heartbeat_nanos,
 		prepared_task = task, workflows = pins,
 		ticket = ticket.id, slot = ticket.slot, mode = host.mode, clock = task_run_now,
 	}
-	ed25519.private_key_public_bytes(&job.signing, job.request.report_key[:])
+	if !successor {ed25519.private_key_public_bytes(&job.signing, job.request.report_key[:])}
 	job.variables = variables
 	job.run = {task_id = task_id, database = db_path, plan = plan, policy = policy, arena = arena, foreground = host.mode == .Foreground, signing = &job.signing, observer = host.observer}
 	task_run_notify(&job.run, "prepared")
 	return ""
 }
 
-@(private = "file")
+@(private)
 task_run_fresh_id :: proc(prefix: string, arena: mem.Allocator) -> (string, bool) {
 	raw: [16]u8
 	crypto.rand_bytes(raw[:])
@@ -215,10 +243,11 @@ task_run_job_destroy :: proc(job: ^Task_Run_Job, allocator: mem.Allocator) {
 	free(job, allocator)
 }
 
-@(private = "file")
+@(private)
 Task_Run_Commit :: struct {
 	host: ^Task_Run_Host,
 	ticket: tc.Custody_Ticket,
+	job: ^Task_Run_Job,
 	held: bool,
 }
 
@@ -238,6 +267,7 @@ task_run_enter_commit :: proc(data: rawptr) -> bool {
 @(private = "file")
 task_run_publish_admission :: proc(host: ^Task_Run_Host, ticket: tc.Custody_Ticket, job: ^Task_Run_Job, disposition: tc.Admission_Disposition) {
 	sync.mutex_lock(&host.state)
+	task_run_successor_wipe(&host.slots[ticket.slot].approval)
 	transitioned := tc.custody_finish_admission(&host.custody, ticket, disposition)
 	assert(transitioned)
 	if disposition == .Committed {
@@ -249,6 +279,12 @@ task_run_publish_admission :: proc(host: ^Task_Run_Host, ticket: tc.Custody_Tick
 }
 
 task_run_host_submit :: proc(host: ^Task_Run_Host, database, id: string, supplied: tc.Json, allocator := context.allocator) -> (^Task_Run_Job, string) {
+	return task_run_host_dispatch(host, Task_Run_Start_Request{database, id, supplied}, allocator)
+}
+
+@(private)
+task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Request, allocator := context.allocator) -> (^Task_Run_Job, string) {
+	if request == nil {return nil, TASK_SUCCESSOR_DENIED}
 	sync.mutex_lock(&host.state)
 	if host.closing {
 		sync.mutex_unlock(&host.state)
@@ -270,18 +306,31 @@ task_run_host_submit :: proc(host: ^Task_Run_Host, database, id: string, supplie
 	}
 
 	disposition := tc.Admission_Disposition.Rolled_Back
-	message := task_run_host_prepare(host, database, id, supplied, ticket, job, virtual.arena_allocator(&job.storage))
-	gate := Task_Run_Commit{host = host, ticket = ticket}
+	message: string
+	arena := virtual.arena_allocator(&job.storage)
+	switch input in request {
+	case Task_Run_Start_Request:
+		message = task_run_host_prepare(host, input.database, input.task, input.supplied, ticket, job, arena)
+	case Task_Run_Successor_Request:
+		message = task_run_prepare_successor(host, input, ticket, job, arena)
+	}
+	gate := Task_Run_Commit{host = host, ticket = ticket, job = job}
 	if message == "" {
 		since, delay := time.tick_now(), TASK_RUN_BUSY_BACKOFF
 		for {
 			job.run.renewed = time.tick_now()
-			job.run.owner, message, disposition = trl.run_admit_registered(job.run.database, job.request,
-				task_run_now(), {data = &gate, enter = task_run_enter_commit}, job.run.arena)
+			if job.proposal.ticket != 0 {
+				job.run.owner, message, disposition = trl.run_admit_successor(job.run.database, job.request,
+					&job.proposal, job.grant, {data = &gate, enter = task_run_enter_successor_commit, live = task_run_successor_commit_live}, job.run.arena)
+			} else {
+				job.run.owner, message, disposition = trl.run_admit_registered(job.run.database, job.request,
+					task_run_now(), {data = &gate, enter = task_run_enter_commit}, job.run.arena)
+			}
 			if message != trl.OWNER_BUSY || disposition != .Rolled_Back || gate.held {break}
 			task_run_notify(&job.run, "writer-busy")
 			when #config(NOKO_CATALOG_DURABILITY_PROBE, false) {
 				if host.mode == .Foreground {trl.task_run_durability_boundary("work-writer-busy")}
+				if job.proposal.ticket != 0 {trl.task_run_durability_boundary("work-successor-writer-busy")}
 			}
 			sync.mutex_lock(&host.state)
 			if !host.closing && time.tick_since(since) + delay < TASK_RUN_BUSY_WINDOW {
@@ -300,6 +349,11 @@ task_run_host_submit :: proc(host: ^Task_Run_Host, database, id: string, supplie
 		job.done = true
 	}
 	task_run_publish_admission(host, ticket, job, disposition)
+	if disposition != .Committed {
+		mem.zero_explicit(&job.credential, len(job.credential))
+		mem.zero_explicit(&job.launch_token, len(job.launch_token))
+		ed25519.private_key_clear(&job.signing)
+	}
 	if gate.held {sync.mutex_unlock(&host.admission)}
 	return job, ""
 }
@@ -326,6 +380,9 @@ task_run_host_worker :: proc(host: ^Task_Run_Host) {
 		sync.mutex_unlock(&host.state)
 
 		result := task_run_host_deliver(job)
+		if job.proposal.ticket != 0 {
+			mem.zero_explicit(&job.credential, len(job.credential))
+		}
 
 		sync.mutex_lock(&host.state)
 		finished := tc.custody_finish_execution(&host.custody, ticket, result.confirmed)
@@ -349,8 +406,13 @@ task_run_host_deliver :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 		when #config(NOKO_CATALOG_DURABILITY_PROBE, false) {
 			if run.foreground {trl.task_run_durability_boundary("work-delivery-before")}
 		}
-		failure := trl.run_deliver(run.database, run.owner, job.request.credential,
-			job.request.launch_token, task_run_now(), run.arena)
+		failure: string
+		if run.owner.successor != nil {
+			failure = trl.run_deliver_successor(run.database, run.owner, run.arena)
+		} else {
+			failure = trl.run_deliver(run.database, run.owner, job.request.credential,
+				job.request.launch_token, task_run_now(), run.arena)
+		}
 		if task_run_retry(failure, since, TASK_RUN_BUSY_WINDOW, &delay, run.foreground) {continue}
 		if failure == tc.run_refusal_message(.Cancellation_Pending) {return task_run_cancelled(run)}
 		if failure != "" {return task_run_failure(failure)}
@@ -368,6 +430,16 @@ task_run_host_heartbeat :: proc(host: ^Task_Run_Host) {
 	for !host.worker_done {
 		wait := time.Second
 		for slot, i in host.custody.slots {
+			if slot.phase == .Preparing {
+				approval := &host.slots[i].approval
+				if approval.job != nil {
+					if task_run_successor_expired(approval.job) {
+						task_run_successor_wipe(approval)
+					} else {
+						wait = min(wait, approval.job.approval_window - time.tick_since(approval.job.approval_started))
+					}
+				}
+			}
 			if slot.phase != .Queued {continue}
 			queued := &host.slots[i]
 			elapsed := time.tick_since(queued.renewal_anchor)

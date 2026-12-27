@@ -364,6 +364,8 @@ fence_orphan :: proc(db: ^Db, store: Located, id: string, now: tr.Instant, surre
 	decision := tr.decide(facts)
 	if decision.refusal != .None {return tr.refusal_message(decision.refusal)}
 
+	successor, checked := successor_custody_present(db, id)
+	if !checked || successor {return REGISTRATION_UNVERIFIED}
 	registration, verified := read_run_registration(db, store, id)
 	if !verified {return REGISTRATION_UNVERIFIED}
 	if !registration.legacy {

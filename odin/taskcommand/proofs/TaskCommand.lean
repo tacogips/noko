@@ -446,3 +446,25 @@ theorem answer_cannot_start (r : Report) : (answer r).tickets = r.tickets := by
   split <;> rfl
 
 end SuspendedReport
+
+namespace SuccessorDecision
+
+inductive Operation where
+  | answer | start | observe | explicitSuccessor (exact : Bool)
+deriving DecidableEq
+
+def independentGrant : Operation → Bool
+  | .explicitSuccessor true => true
+  | _ => false
+
+theorem answer_mints_no_successor : independentGrant .answer = false := rfl
+theorem start_mints_no_successor : independentGrant .start = false := rfl
+theorem observation_mints_no_successor : independentGrant .observe = false := rfl
+
+theorem grant_requires_exact_owner_action (op : Operation) :
+    independentGrant op = true → op = .explicitSuccessor true := by
+  cases op with
+  | answer | start | observe => simp [independentGrant]
+  | explicitSuccessor exact => cases exact <;> simp [independentGrant]
+
+end SuccessorDecision

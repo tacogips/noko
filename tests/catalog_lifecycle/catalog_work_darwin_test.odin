@@ -128,7 +128,7 @@ when #config(NOKO_WORK_HOST_TEST, false) {
 	check_work_close_while_preparing :: proc(t: ^testing.T, database: string, supplied: tc.Json) {
 		hold := Work_Hold{task = "task-3", point = "prepared"}
 		host: Task_Run_Host
-		if !testing.expect(t, task_run_host_start(&host, .Composed, {&hold, observe_work})) {return}
+		if !testing.expect(t, task_run_host_start(&host, .Composed, {data = &hold, notify = observe_work})) {return}
 		defer task_run_host_join(&host)
 		submission := Work_Submitter{host = &host, database = database, task = supplied}
 		// lifetime: submission is borrowed until the test joins the submitter.
@@ -157,6 +157,92 @@ when #config(NOKO_WORK_HOST_TEST, false) {
 		return testing.expect(t, entered)
 	}
 
+	@(private = "file")
+	Work_Successor_Trace :: struct {
+		mode: string,
+		proposals, receipts, entries: int,
+	}
+
+	@(private = "file")
+	work_successor_decide :: proc(data: rawptr, proposal: trl.Run_Successor_Proposal,
+	                              commitment: [32]u8) -> Task_Run_Successor_Decision {
+		trace := cast(^Work_Successor_Trace)data
+		trace.proposals += 1
+		fmt.printfln("work-successor-proposal %s %s %s %s", proposal.source.session, proposal.destination,
+			proposal.source.resume, proposal.issuer)
+		if trace.mode == "accept" {return {true, commitment}}
+		if trace.mode == "swapped" {return {approved = true}}
+		return {}
+	}
+
+	@(private = "file")
+	work_successor_result :: proc(data: rawptr, result: Task_Run_Result) {
+		trace := cast(^Work_Successor_Trace)data
+		if result.confirmed && result.receipt.status == .Completed {
+			trace.receipts += 1
+			fmt.printfln("work-successor-sent %s %s %s", result.receipt.task, result.receipt.attempt, result.receipt.session)
+		} else {
+			fmt.printfln("work-successor-refused %s", result.message)
+		}
+	}
+
+	@(private = "file")
+	work_successor_entry :: proc(data: rawptr, entry: Task_Run_Entry) {
+		trace := cast(^Work_Successor_Trace)data
+		trace.entries += 1
+		fmt.printfln("work-successor-compose %s %s %s %s %s %d %d %d", entry.task, entry.attempt,
+			entry.session, entry.execution, entry.step, entry.fence, entry.ticket, entry.ordinal)
+	}
+
+	@(private = "file")
+	check_work_successor_allocations :: proc(t: ^testing.T, request: Task_Run_Successor_Request) {
+		for limit, calls := 0, 1; limit <= calls; limit += 1 {
+			scratch: virtual.Arena
+			if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+			defer virtual.arena_destroy(&scratch)
+			fault := Work_Allocation_Fault{backing = virtual.arena_allocator(&scratch), fail_at = limit}
+			allocator := mem.Allocator{work_failing_allocator, &fault}
+			trace := Work_Successor_Trace{mode = "deny"}
+			host := Task_Run_Host{mode = .Composed, decider = {&trace, "fixture-local-owner", work_successor_decide}}
+			prepared: Task_Run_Job
+			defer mem.zero_explicit(&prepared, size_of(prepared))
+			message := task_run_prepare_successor(&host, request, {0, 1}, &prepared, allocator)
+			if limit == 0 {
+				calls = fault.calls
+				if !testing.expect(t, calls > 0 && trace.proposals == 1 && message == TASK_SUCCESSOR_DENIED, message) {return}
+			} else {
+				if !testing.expect(t, fault.calls >= limit && trace.proposals == 0 && message != "", message) {return}
+			}
+		}
+		fmt.println("work-successor-allocations-checked")
+	}
+
+	@(private = "file")
+	check_work_successor_owner :: proc(t: ^testing.T, database, source, handover, mode: string) {
+		if mode == "allocations" {
+			check_work_successor_allocations(t, {database, "task-1", source, handover})
+			return
+		}
+		if mode == "observe" {
+			receipt, verified := trl.run_observe_successor(database, "task-1", source, handover)
+			fmt.printfln("work-successor-observed %v %s", verified, receipt.session)
+			return
+		}
+		opts, _, parsed := catalog_serve_parse({"--catalog", "--read", "--once"})
+		if !testing.expect(t, parsed) {return}
+		trace := Work_Successor_Trace{mode = mode}
+		decision: Task_Run_Successor_Decider
+		if mode != "no-supplier" {
+			issuer := os.get_env_alloc("NOKO_TEST_WORK_ISSUER", context.allocator)
+			decision = {&trace, "fixture-local-owner" if issuer == "" else issuer, work_successor_decide}
+		}
+		host: Task_Run_Host
+		if !testing.expect(t, task_run_host_start(&host, .Composed, {data = &trace, entry = work_successor_entry}, decision)) {return}
+		request := Task_Run_Successor_Request{database, "task-1", source, handover}
+		testing.expect_value(t, catalog_work_serve(opts, "", time.tick_now(), &host, {request, &trace, work_successor_result}), 0)
+		testing.expect(t, trace.receipts <= 1 && trace.entries <= 1)
+	}
+
 	@(test)
 	catalog_work_counts_host_custody_and_reopen :: proc(t: ^testing.T) {
 		scratch: virtual.Arena
@@ -166,6 +252,11 @@ when #config(NOKO_WORK_HOST_TEST, false) {
 		database := os.get_env_alloc("NOKO_TEST_WORK_DATABASE", context.allocator)
 		if !testing.expect(t, database != "") {return}
 		if source := os.get_env_alloc("NOKO_TEST_WORK_SOURCE", context.allocator); source != "" {
+			if mode := os.get_env_alloc("NOKO_TEST_WORK_SUCCESSOR", context.allocator); mode != "" {
+				handover := os.get_env_alloc("NOKO_TEST_WORK_HANDOVER", context.allocator)
+				check_work_successor_owner(t, database, source, handover, mode)
+				return
+			}
 			receipt, published, failure := catalog_work_recover(database, source, context.allocator)
 			mode := os.get_env_alloc("NOKO_TEST_WORK_EXPECT", context.allocator)
 			if mode == "refuse" {
@@ -185,7 +276,7 @@ when #config(NOKO_WORK_HOST_TEST, false) {
 
 		hold := Work_Hold{task = "task-1", point = "compose-entered"}
 		host: Task_Run_Host
-		if !testing.expect(t, task_run_host_start(&host, .Composed, {&hold, observe_work})) {return}
+		if !testing.expect(t, task_run_host_start(&host, .Composed, {data = &hold, notify = observe_work})) {return}
 		defer {
 			release_work(&hold)
 			task_run_host_join(&host)

@@ -104,7 +104,9 @@ task_run_execute :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 	run := &job.run
 	database, arena := run.database, run.arena
 	name := job.request.workflow
-	end, _ := task_run_session(run, run.owner.session, name, 0, &job.variables)
+	entry := 0
+	if run.owner.successor != nil {entry = run.entry}
+	end, _ := task_run_session(run, run.owner.session, name, entry, &job.variables)
 
 	execution_failed := end == .Broken
 

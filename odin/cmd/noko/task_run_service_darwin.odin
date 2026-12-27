@@ -40,7 +40,8 @@ Task_Run :: struct {
 	policy:   tc.Lease_Policy,
 	arena:    mem.Allocator,
 	renewed:  time.Tick, // taken before the last confirmed lease write
-	visits:   int,
+	visits, entry: int,
+	suffix: []tc.Json,
 	foreground, late_result, signed_suspension: bool,
 	signing: ^ed25519.Private_Key,
 	observer: Task_Run_Observer,
@@ -285,13 +286,22 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 	uses, uses_err := make([]int, len(flow.steps), run.arena)
 	repeats, repeats_err := make([]int, len(flow.steps), run.arena)
 	if uses_err != nil || repeats_err != nil {return .Broken, ""}
+	ordinal := 0
 	for at := entry; at != tc.NO_STEP; {
+		if run.owner.successor != nil && (at < 0 || at >= len(flow.steps) || ordinal >= len(run.suffix) ||
+		   !tc.successor_entry_allowed(run.suffix[ordinal].text, flow.steps[at].id, flow.steps[at].node.kind == .Compose)) {return .Broken, ""}
 		step := flow.steps[at]
 		run.visits += 1
 		if run.visits > tc.MAX_STEP_VISITS || !task_run_renew(run) {return .Broken, ""}
 		uses[at] += 1
 		execution, named := task_run_name(run, session, ":", step.id, uses[at])
 		if !named {return .Broken, ""}
+		if run.owner.successor != nil && run.observer.entry != nil {
+			run.observer.entry(run.observer.data, {
+				task = run.task_id, attempt = run.owner.attempt, session = session, execution = execution,
+				step = step.id, fence = run.owner.fence, ticket = run.owner.ticket, ordinal = ordinal,
+			})
+		}
 		output_text: string
 		staged: tc.Variables
 		view := variables
@@ -314,9 +324,11 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 			if !task_run_record(run, record) {return .Broken, ""}
 			return .Suspended, asked
 		case .Compose:
+			if run.owner.successor != nil {trl.task_run_durability_boundary("work-successor-entry")}
 			task_run_notify(run, "compose-entered")
 			composed, ok := tc.compose(step.node.payload, variables, run.arena)
 			if !ok || composed.kind != .Object {return .Broken, ""}
+			if run.owner.successor != nil {trl.task_run_durability_boundary("work-successor-result")}
 			output_text = tc.json_text(composed, true, run.arena)
 			if output_text == "" {return .Broken, ""}
 			if !tc.run_merge_variables(variables, composed) {return .Broken, ""}
@@ -348,6 +360,15 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 		payload, encoded := task_run_execution(run, execution, step.id, .Completed, output_text, "")
 		if !encoded {return .Broken, ""}
 		record.payload = payload
+		if run.owner.successor != nil {
+			ordinal += 1
+			if step.next == tc.NO_STEP {
+				if ordinal != len(run.suffix) {return .Broken, ""}
+				record.status = .Completed
+				if !task_run_record(run, record) {return .Broken, ""}
+				return .Completed, ""
+			}
+		}
 		calls := step.call.workflow != "" && !again
 		child := ""
 		if calls {
