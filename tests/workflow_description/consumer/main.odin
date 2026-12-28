@@ -23,6 +23,10 @@ check :: proc(condition: bool, what: string) {
 }
 
 main :: proc() {
+	if len(os.args) > 1 {
+		replay_effective(os.args[1:])
+		return
+	}
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
@@ -52,6 +56,7 @@ main :: proc() {
 	want := `{"id":"w","nodes":[{"id":"n","kind":"literal","text":"v"}],"steps":[{"id":"s","nodeId":"n"}]}` + "\n"
 	check(string(report.bytes[:]) == want, "owned report")
 	wd.release(&report)
+	check_effective(a)
 	check(len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "balanced memory")
 	fmt.println("consumer ok")
 }

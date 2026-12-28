@@ -5,7 +5,7 @@ package workflowdescription
 import "core:mem"
 import "core:strings"
 
-Verb :: enum u8 {Inspect, Usage, Status}
+Verb :: enum u8 {Inspect, Usage, Status, Validate}
 Scope :: enum u8 {Auto, User, Project}
 Format :: enum u8 {Text, Json, Jsonl}
 
@@ -15,7 +15,7 @@ Request :: struct {
 	id: string,
 	scope: Scope,
 	format: Format,
-	working_dir, host: string,
+	working_dir, host, file: string,
 	has_host, strict_host, structure, executable, has_patch: bool,
 	patch: string,
 }
@@ -78,6 +78,17 @@ valid_workflow_id :: proc(id: string) -> bool {
 	return true
 }
 
+// Legacy file validation and help stay with the digest reader.
+claims_validation :: proc(tail: []string) -> bool {
+	if len(tail) == 0 {return false}
+	if len(tail) == 2 && tail[0] == "--file" {return false}
+	if len(tail) == 3 && tail[0] == "--check-agent" && tail[1] == "--file" {return false}
+	for token in tail {
+		if definition_option(flag_name(token)) {return true}
+	}
+	return valid_workflow_id(tail[0])
+}
+
 // Each occurrence of a repeated option is validated and the last value wins.
 // The allocator is used only to check patch syntax and is left balanced.
 parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, result: Parse_Result) {
@@ -86,6 +97,7 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, result: Pa
 	case "inspect": request.verb = .Inspect
 	case "usage": request.verb = .Usage
 	case "status": request.verb = .Status
+	case "validate": request.verb = .Validate
 	case: return {}, .Usage
 	}
 	has_id := false
@@ -98,7 +110,7 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, result: Pa
 		}
 		name := flag_name(token)
 		attached := len(name) != len(token)
-		if !definition_option(name) {return {}, .Usage}
+		if !definition_option(name) && !(name == "--file" && request.verb == .Validate) {return {}, .Usage}
 		switch name {
 		case "--strict-host", "--structure", "--executable":
 			if attached || (name != "--strict-host" && request.verb == .Status) {return {}, .Usage}
@@ -119,6 +131,9 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, result: Pa
 		}
 		if len(value) == 0 {return {}, .Usage}
 		switch name {
+		case "--file":
+			if request.file != "" {return {}, .Usage}
+			request.file = value
 		case "--scope":
 			switch value {
 			case "auto": request.scope = .Auto
@@ -147,6 +162,6 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, result: Pa
 			request.patch, request.has_patch = value, true
 		}
 	}
-	if !has_id {return {}, .Usage}
+	if has_id == (request.file != "") {return {}, .Usage}
 	return request, .Ok
 }

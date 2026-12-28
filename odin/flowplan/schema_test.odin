@@ -1,6 +1,8 @@
 #+test
 package flowplan
 
+import "core:mem"
+import "core:strings"
 import "core:testing"
 
 @(private)
@@ -91,4 +93,63 @@ definition_limit_precedes_overflowing_base_fields :: proc(t: ^testing.T) {
  testing.expect(t, !schema_fixture(t, source, &s, pool[:], tape[:]))
  testing.expect_value(t, s.err.code, .Count_Limit)
  testing.expect_value(t, s.tape[s.err.token].kind, .Object)
+}
+
+@(test)
+environment_follows_surviving_declarations :: proc(t: ^testing.T) {
+	source := `{"format":"noko-plan-1","id":"derived","extends":"base","requiredEnvironment":["TOP","TOP"],
+	"nodes":[{"id":"n","kind":"literal","text":"new","requiredEnvironment":["NODE"]}],
+	"bases":[{"id":"base","entryStepId":"s","requiredEnvironment":["BASE","TOP"],
+	"nodes":[{"id":"n","kind":"literal","text":"old","requiredEnvironment":["REPLACED"]},
+	{"id":"m","kind":"pass","requiredEnvironment":["INHERITED"]}],
+	"steps":[{"id":"s","nodeId":"n"},{"id":"t","nodeId":"m"}],
+	"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}]}`
+	plan, diagnostic := compile_checked(transmute([]u8)source, nil, context.allocator)
+	defer release(&plan)
+	if !testing.expect_value(t, diagnostic.code, Code.None) {return}
+	found: [4]bool
+	want := [?]string{"BASE", "TOP", "NODE", "INHERITED"}
+	for expected, k in want {
+		for i in 0 ..< len(want) {
+			name, ok := required_environment(&plan, u32(i))
+			if ok && name == expected {found[k] = true}
+		}
+		testing.expect(t, found[k], expected)
+	}
+	_, extra := required_environment(&plan, 4)
+	testing.expect(t, !extra)
+}
+
+@(test)
+environment_checks_names_before_deduplication :: proc(t: ^testing.T) {
+	prefix :: `{"format":"noko-local-v1","id":"w","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],
+	"steps":[{"id":"s","nodeId":"n"}],"transitions":[],"requiredEnvironment":`
+	for value in ([]string{`null`, `[0]`, `[""]`, `["1ABC"]`, `["A-B"]`, `["A\u0000"]`, `["Ä"]`}) {
+		input, err := strings.concatenate({prefix,value,"}"}, context.temp_allocator)
+		if !testing.expect_value(t, err, mem.Allocator_Error.None) {return}
+		plan, diagnostic := compile_checked(transmute([]u8)input, nil, context.allocator)
+		release(&plan)
+		testing.expect(t, diagnostic.code == .Wrong_Type || diagnostic.code == .Invalid_Value, value)
+	}
+	for count in ([2]int{MAX_ENVIRONMENT_NAMES, MAX_ENVIRONMENT_NAMES+1}) {
+		names, err := strings.repeat(`"_" ,`, count-1, context.temp_allocator)
+		if !testing.expect_value(t, err, mem.Allocator_Error.None) {return}
+		input, err2 := strings.concatenate({prefix,"[",names,`"_"]}`}, context.temp_allocator)
+		if !testing.expect_value(t, err2, mem.Allocator_Error.None) {return}
+		plan, diagnostic := compile_checked(transmute([]u8)input, nil, context.allocator)
+		if count == MAX_ENVIRONMENT_NAMES {
+			testing.expect_value(t, diagnostic.code, Code.None)
+			first, _ := required_environment(&plan, 0)
+			_, extra := required_environment(&plan, 1)
+			testing.expect(t, first == "_" && !extra)
+		} else {
+			testing.expect_value(t, diagnostic.code, Code.Count_Limit)
+		}
+		release(&plan)
+	}
+	for size in ([2]int{MAX_ENVIRONMENT_NAME_BYTES, MAX_ENVIRONMENT_NAME_BYTES+1}) {
+		name, err := strings.repeat("a", size, context.temp_allocator)
+		if !testing.expect_value(t, err, mem.Allocator_Error.None) {return}
+		testing.expect_value(t, valid_environment_name(name), size == MAX_ENVIRONMENT_NAME_BYTES)
+	}
 }

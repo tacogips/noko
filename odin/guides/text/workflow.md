@@ -40,6 +40,7 @@ noko workflow inspect [--check-agent] [--file] FILE
 noko workflow inspect ID --output text|json|jsonl [--structure] [--executable]
 noko workflow usage ID [--output text|json|jsonl]
 noko workflow validate [--check-agent] --file FILE
+noko workflow validate (ID | --file FILE) [--node-patch JSON] [--executable] [--host local] [--strict-host] [--output text|json|jsonl]
 noko workflow manifest validate PATH [--working-dir DIR] [--output text|json]
 noko workflow convert PATH... [--base PATH]... [--dir DIR] [--output text|json]
 noko workflow package ACTION [OPTIONS]
@@ -65,6 +66,14 @@ noko workflow git-finalize --store ROOT --run-id N --revision R --digest D --aut
 noko workflow git-finalize status --store ROOT --run-id N --revision R --digest D
 noko workflow serve [--once] [--check-agent] [--file] FILE
 ```
+
+Definition validation reads a registered workflow or a strict local file. It applies
+`--node-patch` for the duration of the check. With `--executable`, validation checks
+all branches against configured execution support without launching anything.
+`--host local` warns about missing required environment names. `--strict-host`
+makes missing names or an unavailable host inventory a validation failure.
+The plain `--file FILE` form continues to report the plan digests.
+
 
 ## Examples
 
