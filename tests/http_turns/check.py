@@ -17,8 +17,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import decision_cases
-
 ROOT = Path(__file__).resolve().parents[2]
 TOKEN = re.search(r'LOOPBACK_TOKEN\s*::\s*"([^"]+)"', (ROOT / "odin/httpturns/policy.odin").read_text()).group(1)
 FAILURES = []
@@ -315,6 +313,10 @@ def help_cases(binary, label):
 
 
 def main():
+    # The HTTP model and provider transport gates import the shared fixtures
+    # by file path. Only the standalone Turn gate runs the decision cases.
+    import decision_cases
+
     work = Path(sys.argv[1])
     work.mkdir(parents=True, exist_ok=True)
     for binary in sys.argv[2:]:

@@ -6438,7 +6438,7 @@ grep -Eq 'effort_form[[:space:]]*= \.Exact,' odin/adapter/cursor_darwin.odin
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in profilemodels:2 modelargs:7 providers:7; do
+  for row in profilemodels:2 modelargs:7 providers:8; do
     package="${row%:*}"; count="${row#*:}"
     out=$(cd "$d/$mode" && odin test "$root/odin/$package" $opts -o:"$mode" -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
