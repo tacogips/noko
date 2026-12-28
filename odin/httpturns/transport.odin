@@ -135,12 +135,17 @@ revoked_proc :: proc(ctx: rawptr) -> bool {
 stop_check :: proc(ex: ^Exchange) -> bool {
 	st := httpturn.Stop.None
 	if ex.typed != nil {
-		st = decision_transport_stop(ex.typed)
+		st = decision_transport_stop(ex.typed, now_ms(ex))
 	}
 	if st == .None && ex.control.stop != nil {
 		st = ex.control.stop(ex.control.ctx)
 	}
 	if ex.typed != nil && st == .None && ex.stop != .None { return true }
+	return latch_transport_stop(ex, st)
+}
+
+@(private)
+latch_transport_stop :: proc(ex: ^Exchange, st: httpturn.Stop) -> bool {
 	switch st {
 	case .None:
 		return false
@@ -442,11 +447,8 @@ decide_proc :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 		}
 		if status != 200 {
 			set_latch(ex, .Status)
-			if ex.receiver.head != nil { _ = ex.receiver.head(ex.receiver.ctx, status) }
+			_ = ex.receiver.head(ex.receiver.ctx, status)
 			return http.Decision{action = .Reject}
-		}
-		if ex.receiver.head == nil {
-			return http.Decision{action = .Stream, limit = ex.response_cap, stream = stream_proc}
 		}
 	}
 	if ex.receiver.head == nil || !ex.receiver.head(ex.receiver.ctx, status) {
@@ -469,7 +471,6 @@ stream_proc :: proc(user: rawptr, data: []u8) -> http.Stream_Action {
 			set_latch(ex, .Receiver)
 			return .Stop
 		}
-		if ex.receiver.bytes == nil { return .Continue }
 	}
 	if ex.receiver.bytes == nil || !ex.receiver.bytes(ex.receiver.ctx, data) {
 		set_latch(ex, .Receiver)
@@ -494,7 +495,11 @@ finish :: proc(ex: ^Exchange, fail: http.Failure) -> httpturn.Send_Result {
 	case .Validate, .Dial, .Handshake:
 	}
 	if ex.stop == .None && ex.latch == .None && fail.err == .Timeout {
-		if now_ms(ex) >= ex.control.deadline_ms {
+		now := now_ms(ex)
+		if ex.typed != nil && latch_transport_stop(ex, decision_transport_stop(ex.typed, now)) {
+			return stop_result(ex)
+		}
+		if now >= ex.control.deadline_ms {
 			set_latch(ex, .Expired)
 			ex.stop = .Expired
 		} else {
@@ -547,6 +552,9 @@ perform_exchange :: proc(ex: ^Exchange, target, media_type, protocol_version: st
 		return httpturn.Send_Result{end = .Failure}
 	}
 	now := now_ms(ex)
+	if ex.typed != nil && latch_transport_stop(ex, decision_transport_stop(ex.typed, now)) {
+		return stop_result(ex)
+	}
 	if now >= ex.control.deadline_ms {
 		set_latch(ex, .Expired)
 		ex.stop = .Expired

@@ -28,8 +28,8 @@ Case :: struct {
 }
 
 main :: proc() {
-	if len(os.args) == 5 {
-		run_typed_consumer(os.args[1], os.args[2], os.args[3], os.args[4])
+	if len(os.args) == 7 {
+		run_typed_consumer(os.args[1], os.args[2], os.args[3], os.args[4], os.args[5], os.args[6])
 		return
 	}
 	routes := [?]adapter.Route{.Cursor_Api, .OpenAi, .Anthropic, .Gemini, .OpenRouter}

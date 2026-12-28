@@ -2,58 +2,97 @@ package httpturns
 
 import "core:mem"
 import "core:strings"
-import wire "../../vendor/miko/wire"
+import policy "../agentpolicy"
+import httpturn "../../vendor/miko/httpturn"
 
+// Request fields use the scratch arena and borrow keys and state from schema.
 @(private)
-scalar_offsets :: proc(state: string, a: mem.Allocator) -> ([]int, bool) {
- offsets, err := make([]int, len(state) + 1, a)
- if err != nil { return nil, false }
- n := 0
- // state has already been validated as UTF-8.
- for _, i in state {
-  offsets[n] = i
-  n += 1
+miko_extraction_request :: proc(schema: Decision_Schema, d: policy.Decision_Destination, a: mem.Allocator) -> (httpturn.Extraction_Request, bool) {
+ fields, err := make([]httpturn.Extraction_Field, len(schema.entries.items), a)
+ if err != nil { return {}, false }
+ for entry, i in schema.entries.items {
+  instructions, ok := decision_fragment(member(entry, "instructions"), a)
+  if !ok { return {}, false }
+  field := httpturn.Extraction_Field{key = schema.entries.keys[i], instructions = instructions}
+  if member(entry, "type").text == "list" { field.kind, field.items = .List, .Text }
+  fields[i] = field
  }
- offsets[n] = len(state)
- return offsets[:n+1], true // arena owned
+ return {model = d.model, state = schema.state, family = httpturn.Model_Family(d.family), fields = fields}, true
 }
 
 @(private)
-valid_span :: proc(state: string, offsets: []int, value, span: wire.Json) -> bool {
- if value.kind != .String || strings.contains(value.text, LOOPBACK_TOKEN) ||
-    span.kind != .Array || len(span.items) != 2 { return false }
- start, end := span.items[0], span.items[1]
- return start.is_uint && end.is_uint && start.uint_val <= end.uint_val &&
-        end.uint_val < u64(len(offsets)) &&
-        state[offsets[int(start.uint_val)]:offsets[int(end.uint_val)]] == value.text
+extraction_span_out :: proc(out: ^Decision_Writer, span: httpturn.Extraction_Span) {
+ put_decision(out, "[")
+ decision_uint(out, span.start)
+ put_decision(out, ",")
+ decision_uint(out, span.end)
+ put_decision(out, "]")
 }
 
 @(private)
-encode_extraction :: proc(out: ^Decision_Writer, state: string, offsets: []int, kind: string, answer: wire.Json) -> bool {
- value, has_value := wire.json_get(answer, "value")
- put_decision(out, "{\"type\":")
- quote_decision(out, kind)
- if kind == "text" {
-  span := member(answer, "span")
-  if !has_value || !valid_span(state, offsets, value, span) { return false }
-  put_decision(out, ",\"span\":")
-  encode_decision_json(out, span)
- } else {
-  values, has_values := wire.json_get(answer, "values")
-  if has_value == has_values { return false }
-  if has_values { value = values }
-  spans := member(answer, "spans")
-  if value.kind != .Array || spans.kind != .Array || len(value.items) != len(spans.items) { return false }
-  for item, i in value.items {
-   span := spans.items[i]
-   if item.kind != .String || strings.contains(item.text, LOOPBACK_TOKEN) ||
-      (span.kind != .Null && !valid_span(state, offsets, item, span)) { return false }
+project_extraction :: proc(result: httpturn.Extraction_Result, request: httpturn.Extraction_Request,
+                           out: ^Decision_Writer) -> Decision_Projection {
+ if result.model != request.model || len(result.answers) != len(request.fields) {
+  return {failure = .Invalid_Result}
+ }
+ u := result.usage
+ if u.input_tokens > max(u64) - u.output_tokens { return {failure = .Invalid_Usage} }
+ usage := policy.Decision_Usage{
+  present = true, input_tokens = u.input_tokens, output_tokens = u.output_tokens,
+  cost = u.cost, has_cost = u.has_cost, has_is_byok = u.is_byok != .Unset, is_byok = u.is_byok == .True,
+ }
+ refusal := ""
+ keys: [128]string
+ for answer, i in result.answers {
+  field := request.fields[i]
+  if answer.key != field.key || strings.contains(answer.key, LOOPBACK_TOKEN) {
+   return {failure = .Invalid_Result}
   }
-  put_decision(out, ",\"spans\":")
-  encode_decision_json(out, spans)
+  keys[i] = field.key
+  switch answer.kind {
+  case .Refusal:
+   if refusal == "" || field.key < refusal { refusal = field.key }
+  case .Text:
+   if field.kind != .Text || !answer.has_value || !answer.has_span || strings.contains(answer.value, LOOPBACK_TOKEN) {
+    return {failure = .Invalid_Result}
+   }
+  case .List:
+   if field.kind != .List || !answer.has_value { return {failure = .Invalid_Result} }
+   for item in answer.items {
+    if strings.contains(item.value, LOOPBACK_TOKEN) { return {failure = .Invalid_Result} }
+   }
+  }
  }
- put_decision(out, ",\"value\":")
- encode_decision_json(out, value)
- put_decision(out, "}")
- return !out.failed
+ if refusal != "" { return {failure = .Refused, refusal = refusal} }
+ put_decision(out, "{\"answers\":{")
+ previous := -1
+ for _ in result.answers {
+  i := next_decision_key(keys[:len(result.answers)], previous)
+  if previous >= 0 { put_decision(out, ",") }
+  previous = i
+  answer := result.answers[i]
+  decision_key_out(out, answer.key)
+  if answer.kind == .Text {
+   put_decision(out, "{\"type\":\"text\",\"span\":")
+   extraction_span_out(out, answer.span)
+   put_decision(out, ",\"value\":")
+   quote_decision(out, answer.value)
+  } else {
+   put_decision(out, "{\"type\":\"list\",\"spans\":[")
+   for item, j in answer.items {
+    if j != 0 { put_decision(out, ",") }
+    if item.has_span { extraction_span_out(out, item.span) }
+    else { put_decision(out, "null") }
+   }
+   put_decision(out, "],\"value\":[")
+   for item, j in answer.items {
+    if j != 0 { put_decision(out, ",") }
+    quote_decision(out, item.value)
+   }
+   put_decision(out, "]")
+  }
+  put_decision(out, "}")
+ }
+ decision_line_end(out, result.model, usage)
+ return {usage = usage}
 }

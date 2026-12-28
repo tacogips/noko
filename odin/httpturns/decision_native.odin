@@ -118,8 +118,10 @@ encode_typed_value :: proc(out: ^Decision_Writer, v: wire.Json) {
    previous = i
   }
   put_decision(out, "}")
+ case .String:
+  quote_decision(out, v.text)
  case:
-  encode_decision_json(out, v)
+  out.failed = true
  }
 }
 
@@ -135,15 +137,8 @@ decode_decision :: proc(
  model, answers := member(root, "model"), member(root, "answers")
  if model.kind != .String || model.text != d.model || answers.kind != .Object ||
     len(answers.items) != len(schema.entries.items) { return {}, "", .Invalid_Result }
- checked_usage, usage_ok := decision_usage(root, d.engine == .OpenRouter)
+ checked_usage, usage_ok := decision_usage(root, true)
  if !usage_ok { return {}, "", .Invalid_Usage }
- extraction := d.operation == .Extractions
- offsets: []int
- if extraction {
-  ok: bool
-  offsets, ok = scalar_offsets(schema.state, a)
-  if !ok { return {}, "", .Out_Of_Memory }
- }
  put_decision(out, "{\"answers\":{")
  previous := -1
  refused := ""
@@ -163,17 +158,12 @@ decode_decision :: proc(
   if written { put_decision(out, ",") }
   written = true
   decision_key_out(out, key)
-  if extraction {
-   if !encode_extraction(out, schema.state, offsets, tag.text, answer) { return {}, "", .Invalid_Result }
-  } else if !encode_answer(out, tag.text, question, answer, d.engine == .TypeSafe) {
+  if !encode_answer(out, tag.text, question, answer, false) {
    return {}, "", .Invalid_Result
   }
  }
  if refused != "" { return {}, refused, .Refused }
- put_decision(out, "},\"model\":")
- quote_decision(out, model.text)
- if checked_usage.present { usage_out(out, checked_usage) }
- put_decision(out, "}\n")
+ decision_line_end(out, model.text, checked_usage)
  if out.failed { return {}, "", .Invalid_Result }
  return checked_usage, "", .None
 }

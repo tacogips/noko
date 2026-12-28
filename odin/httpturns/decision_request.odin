@@ -96,9 +96,9 @@ decision_item_valid :: proc(v: wire.Json, extraction, native: bool) -> bool {
   for key in criteria.keys { if !decision_key(key) { return false } }
   return true
  case "score":
-  return criteria.kind == .Array && len(criteria.items) >= 2 && len(criteria.items) <= 128
+  return criteria.kind == .Array && len(criteria.items) >= 2 && len(criteria.items) <= (10 if native else 128)
  case "box":
-  return !has_criteria && nonblank_text(instructions)
+  return !native && !has_criteria && nonblank_text(instructions)
  }
  return false
 }
