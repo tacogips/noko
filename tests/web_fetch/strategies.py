@@ -215,6 +215,30 @@ def web_strategy_reopen(c):
         with c.server(script=[answer]) as server:
             equal(strategy(c, "learn", key=key, server=server).data["kind"], kind, key)
             equal(titles(strategy(c, "apply", key=key, server=server)), wanted, kind)
+    links = [f"{SOURCE}article/{i}" for i in range(50)]
+
+    def linked_page(urls):
+        return typed("<article>" + "".join(f'<a href="{url}">Visible</a> ' for url in urls) + "</article>")
+
+    with c.server(script=[linked_page(links)]) as server:
+        saved_links = strategy(c, "learn", key="link-bound", server=server).data
+        equal(saved_links["sample_count"], 50, "learn at the visible link limit")
+        equal(titles(strategy(c, "apply", key="link-bound", server=server)), tuple(links), "apply at the limit")
+    for urls, status, code in (
+        (links + [f"{SOURCE}article/overflow"], "too_large", 4),
+        (links[:1] + ["https://127.0.0.1/refused"], "host_refused", 3),
+    ):
+        with c.server(script=[linked_page(urls)]) as server:
+            results = [
+                strategy(c, "learn", key="link-rejected", server=server),
+                strategy(c, "apply", key="link-bound", server=server),
+                strategy(c, "update", "--revision", "1", key="link-bound", server=server),
+            ]
+            equal([(r.code, r.status, "data" in r.json) for r in results], [(code, status, False)] * 3,
+                  f"{status} on learn, apply and update")
+            equal(len(server.requests), 3, "one source request per invocation")
+        equal(strategy(c, "show", key="link-rejected").status, "missing", "failed learn publishes no rule")
+        equal(strategy(c, "show", key="link-bound").data, saved_links, "failed update preserves the rule")
     with c.server(OTHER, [sample()]) as other, c.server(script=[moved("/same"), moved(f"https://{OTHER}/no")]) as server:
         r = c.web("strategy", "apply", SOURCE, "--key", "news", servers={PAGE: server, OTHER: other})
         equal((r.status, len(server.requests), len(other.requests)), ("bad_redirect", 2, 0), "strategy redirect scope")

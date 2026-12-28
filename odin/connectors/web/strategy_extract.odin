@@ -117,7 +117,7 @@ extract_strategy :: proc(a: ^Answer, o: Options, rule: store.Strategy, p: Strate
 		if page.truncated {return .Invalid, "", .Too_Large}
 		for link in page.links {
 			if !explicit_https(link) {continue}
-			if added := add_item(items, a.url, link, "", nil, allocator); added != .Ok {return .Invalid, "", st}
+			if added := add_item(items, a.url, link, "", nil, allocator); added != .Ok {return .Invalid, "", added}
 		}
 		return .Visible_Links, "", .Ok if items.count > 0 else .Invalid_Sample
 	}
