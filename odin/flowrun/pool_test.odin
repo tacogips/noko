@@ -189,7 +189,8 @@ worker_thread_publishes_failure_after_dispatch :: proc(t: ^testing.T) {
 	defer os.remove_all(root)
 	exe := fmt.tprintf("%s/worker", root)
 	marker := fmt.tprintf("%s/launched", root)
-	script := "#!/bin/sh\nprintf launched > \"$HOME/launched\"\nexit 7\n"
+	// A worker must receive the request before returning a terminal outcome.
+	script := "#!/bin/sh\n/bin/cat >/dev/null || exit 8\nprintf launched > \"$HOME/launched\"\nexit 7\n"
 	if !testing.expect(t, os.write_entire_file_from_string(exe, script, {.Read_User, .Write_User, .Execute_User}) == nil) { return }
 	owner, alloc_err := new(Runner)
 	if !testing.expect(t, alloc_err == nil && owner != nil) { return }
@@ -208,10 +209,13 @@ worker_thread_publishes_failure_after_dispatch :: proc(t: ^testing.T) {
 	data, read_err := os.read_entire_file(marker, context.allocator)
 	testing.expect(t, read_err == nil && string(data) == "launched")
 	if data != nil { delete(data) }
-	success := `#!/bin/sh
-printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1"}'
-printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-1","result":"callback bytes","total_cost_usd":0.5,"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":2},"modelUsage":{"claude-test-1":{"contextWindow":200000}},"stop_reason":"end_turn"}'
-`
+	success := fmt.tprintf("%s%s%s%s%s", `#!/bin/sh
+/bin/cat >/dev/null || exit 8
+printf '%s
+' '{"type":"system","subtype":"init","session_id":"sess-1","model":"`, grant.model, `"}'
+printf '%s
+' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-1","result":"callback bytes","total_cost_usd":0.5,"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":2},"modelUsage":{"`, grant.model, `":{"contextWindow":200000}},"stop_reason":"end_turn"}'
+`)
 	if !testing.expect(t, os.write_entire_file_from_string(exe, success, {.Read_User, .Write_User, .Execute_User}) == nil) { return }
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
