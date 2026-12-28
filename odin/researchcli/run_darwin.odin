@@ -334,7 +334,7 @@ ask :: proc(b: ^Binding, cmd: Command, ref: Maybe(rs.Thread_Ref), reader: rs.Run
 		facts = {
 			owner = b.owner, topic = stored, status = s.thread.status, failed = s.thread.failed,
 			archived = s.thread.note_id != 0, conflict = s.thread.pending, revision = s.thread.revision, last_seq = s.thread.last_seq,
-			bytes = transcript_size(&s, existing),
+			bytes = transcript_size(&s),
 		}
 		// The least any answer adds. The commit checks the exact batch.
 		admission := rs.Admission{owner = b.owner, topic = topic, revision = facts.revision, width = 2, added = rs.transcript_turn_bytes(.Bot, 1)}
@@ -438,10 +438,14 @@ write_transcript :: proc(t: ^rs.Transcript, s: ^store.Snapshot, ref: rs.Thread_R
 }
 
 @(private)
-transcript_size :: proc(s: ^store.Snapshot, ref: rs.Thread_Ref) -> u64 {
-	counted: rs.Transcript
-	write_transcript(&counted, s, ref)
-	return u64(counted.n)
+transcript_size :: proc(s: ^store.Snapshot) -> u64 {
+	size := rs.transcript_header_bytes(len(s.thread.topic))
+	for turn in s.turns {
+		added := rs.transcript_turn_bytes(turn.role, len(turn.text))
+		if !rs.transcript_fits(size, added) {return rs.TRANSCRIPT_MAX + 1}
+		size += added
+	}
+	return size
 }
 
 @(private)
@@ -452,7 +456,7 @@ ARCHIVE_FAILED :: "research archive failed"
 // bounded can reach, is refused before any storage is asked for.
 @(private)
 transcript :: proc(s: ^store.Snapshot, ref: rs.Thread_Ref, allocator := context.allocator) -> (body: string, problem: string) {
-	size := transcript_size(s, ref)
+	size := transcript_size(s)
 	if size > rs.TRANSCRIPT_MAX {return "", THREAD_FULL}
 	out, err := make([]u8, int(size), allocator)
 	if err != nil {return "", ARCHIVE_FAILED}
@@ -462,11 +466,11 @@ transcript :: proc(s: ^store.Snapshot, ref: rs.Thread_Ref, allocator := context.
 }
 
 @(private)
-next_note_id :: proc(state: ^kn.State) -> u64 {
+next_note_id :: proc(state: ^kn.State, limit: u64 = max(u64)) -> u64 {
 	top: u64
 	for note in state.notes {top = max(top, u64(note.id))}
 	for tomb in state.tombs {top = max(top, u64(tomb.id))}
-	return top + 1
+	return top < limit ? top + 1 : 0
 }
 
 // Attempts of one publication against rival writers, and the pause after a busy
@@ -511,10 +515,13 @@ archive_attempt :: proc(b: ^Binding, ref: rs.Thread_Ref, s: ^store.Snapshot, all
 	failed :: ARCHIVE_FAILED
 	root := b.dirs[.Store].path
 	dir := &b.dirs[.Knowledge]
-	if s.thread.note_id != 0 {return s.thread.note_id, false, ""}
 	when ODIN_TEST {
 		if rival != nil {rival("archive_loaded")}
 	}
+	intent, found, ierr := store.ordinary_archive(root, b.owner, ref)
+	if ierr == .Conflict {return 0, false, handover_problem(.Conflict)}
+	if ierr != .None {return 0, false, load_problem(ierr)}
+	if s.thread.note_id != 0 {return s.thread.note_id, false, ""}
 	// Nothing is claimed or published from a transcript that is not complete.
 	body, unfit := transcript(s, ref, allocator)
 	if unfit != "" {return 0, false, unfit}
@@ -524,8 +531,6 @@ archive_attempt :: proc(b: ^Binding, ref: rs.Thread_Ref, s: ^store.Snapshot, all
 	defer delete(prepared, allocator)
 	digest := ([32]u8)(kn.content_id_of(transmute([]u8)prepared))
 
-	intent, found, ierr := store.archive_intent(root, b.owner, ref)
-	if ierr != .None {return 0, false, load_problem(ierr)}
 	if found && (intent.dir_dev != dir.device || intent.dir_ino != dir.ino) {return 0, false, UNBOUND}
 	// The intent freezes one transcript. Another one means a writer appended and
 	// claimed after this load: publish nothing and read both again.
@@ -600,6 +605,10 @@ close_thread :: proc(b: ^Binding, ref: rs.Thread_Ref) -> int {
 	history, err := store.load(root, b.owner, ref)
 	if err != .None {return fail(load_problem(err))}
 	defer store.snapshot_release(&history)
+	if _, _, e := store.ordinary_archive(root, b.owner, ref); e != .None {
+		if e == .Conflict {return fail(handover_problem(.Conflict))}
+		return fail(load_problem(e))
+	}
 	run := Run{binding = b}
 	if !request_start(&run, .Close, {"close", string(id.bytes[:])}) {return fail("research store failed")}
 	note, problem := ensure_archive(b, ref, loaded = &history)
@@ -744,6 +753,10 @@ promote :: proc(b: ^Binding, ref: rs.Thread_Ref, title: string) -> int {
 	defer store.snapshot_release(&history)
 	topic, valid := rs.topic_normalize(history.thread.topic)
 	if !valid {return fail("research store is corrupt")}
+	if _, _, e := store.ordinary_archive(root, b.owner, ref); e != .None {
+		if e == .Conflict {return fail(handover_problem(.Conflict))}
+		return fail(load_problem(e))
+	}
 	link, linked, lerr := store.link_get(root, b.owner, ref, title)
 	if lerr != .None {return fail(load_problem(lerr))}
 	defer store.link_release(&link)
@@ -826,6 +839,7 @@ process_main :: proc(tail: []string, resolve: proc(quiet: bool) -> (model: strin
 		posix.signal(.SIGTERM, on_signal)
 		return ask(&binding, cmd, ref, reader)
 	case .Close:
+		if selection, selected := cmd.sink.?; selected {return close_handover(&binding, thread_ref, selection)}
 		return close_thread(&binding, thread_ref)
 	case .Promote:
 		return promote(&binding, thread_ref, cmd.title.? or_else "")

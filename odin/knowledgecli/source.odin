@@ -1,6 +1,7 @@
 package knowledgecli
 
 import kn "../knowledge"
+import sink "../knowledgesink"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -45,13 +46,7 @@ Source_Error :: enum u8 {
 }
 
 @(private)
-source_name_valid :: proc(s: string) -> bool {
-	if len(s) < 1 || len(s) > 64 || s[0] < 'a' || s[0] > 'z' {return false}
-	for b in bytes_of(s) {
-		if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_') {return false}
-	}
-	return true
-}
+source_name_valid :: proc(s: string) -> bool {return sink.name_valid(s)}
 
 @(private)
 source_scope_valid :: proc(s: kn.Scope) -> bool {
