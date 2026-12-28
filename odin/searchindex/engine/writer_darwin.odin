@@ -562,6 +562,7 @@ write_generation :: proc(dir: Dir, t: ^Target, hooks: ^Hooks, do_sync: bool, all
 	refused := Failure.None
 	if !gen_bound(dir, gen, gen_fd) {refused = .Inaccessible}
 	if refused == .None {refused = head_unchanged(dir, now, hooks)}
+	if refused == .None && hooks != nil && hooks.before_install != nil && !hooks.before_install(hooks.data) {refused = .Stale}
 	if refused == .None {refused = install_head(dir, stage, now)}
 	if refused != .None {
 		discard_stage(dir.fd, stage, staged)

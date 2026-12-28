@@ -102,6 +102,8 @@ Hooks :: struct {
 	fail:      proc(data: rawptr, p: Phase) -> bool,
 	// Called under the publication lock. False means a source pin or the grant moved.
 	recheck:   proc(data: rawptr) -> bool,
+	// Optional final source check after staging and the before-rename hook.
+	before_install: proc(data: rawptr) -> bool,
 	cancelled: proc(data: rawptr) -> bool,
 	// Lowers SWEEP_BUDGET for a test, zero for the real bound.
 	sweep_budget: int,

@@ -5,6 +5,8 @@ package searchcli
 
 import "core:mem"
 import rt "../retrieval"
+import tm "../topicmemory"
+import tp "../topics"
 
 MAX_QUERY_BYTES :: rt.MAX_QUERY_BYTES
 MIN_LIMIT :: 1
@@ -63,6 +65,13 @@ Bindings :: struct {
 	notes: Maybe(Note_Binding),
 }
 
+Topic_Memory_Binding :: struct {
+	dir: string,
+	bot: tp.MainBot_ID,
+	grants: [tp.MAX_TOPICS]tm.Grant_Request,
+	count: int,
+}
+
 Parse_Failure :: enum u8 {
 	None,
 	Usage,
@@ -79,6 +88,7 @@ Parsed :: struct {
 	request:   Request,
 	bindings:  Bindings,
 	action:    Index_Action, // none for plain search
+	topic_memory: Topic_Memory_Binding,
 	index_dir: string, // the explicit private index directory of search-index
 }
 

@@ -82,23 +82,29 @@ reader_lookup :: proc(r: ^Reader, key: string) -> (fp: [32]u8, found: bool) {
 
 // Hash both files again. A pinned reader must still see the exact bytes.
 reader_verify :: proc(r: ^Reader) -> Failure {
+	if !gen_bound(r.dir, r.manifest.generation, r.gen_fd) {return .Inaccessible}
 	refs := [Mode]File_Ref{.Literal = r.manifest.literal, .Word = r.manifest.word}
 	for mode in Mode {
 		sum, length, hf := hash_named(r.gen_fd, db_name(mode), nil, .Validation_Close)
 		if hf != .None {return hf}
 		if length != refs[mode].length || sum != refs[mode].sha {return .Corrupt}
 	}
-	return .None
+	return .None if gen_bound(r.dir, r.manifest.generation, r.gen_fd) else .Inaccessible
 }
 
 // The persisted file of one mode. Valid only while the whole corpus equals the
 // eligible set of the request. Closed by reader_close.
 reader_index :: proc(r: ^Reader, mode: Mode) -> (ix: ^hako.Index, f: Failure) {
+	if !gen_bound(r.dir, r.manifest.generation, r.gen_fd) {return nil, .Inaccessible}
 	if r.index[mode] != nil {return r.index[mode], .None}
 	path := db_path(r.dir, r.manifest.generation, mode, r.allocator)
 	defer delete(path, r.allocator)
 	opened, err := hako.open_file(path)
 	if err != .None {return nil, engine_failure(err)}
+	if !gen_bound(r.dir, r.manifest.generation, r.gen_fd) {
+		hako.close(opened)
+		return nil, .Inaccessible
+	}
 	r.index[mode] = opened
 	return opened, .None
 }

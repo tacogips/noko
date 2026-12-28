@@ -498,6 +498,7 @@ route :: proc(args: []string, allocator := context.allocator) -> Route {
 	if len(args) == 0 {
 		return .Raw
 	}
+	if args[0] == "topic" {return .Record}
 	verb, known := verb_of(args[0])
 	if !known {
 		return .Raw
