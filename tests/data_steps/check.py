@@ -26,9 +26,15 @@ import tarfile
 import tempfile
 import time
 import traceback
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+# State-step and combination checks also load this file by path.
+sys.path.insert(0, str(HERE))
+import control_vectors as cv  # noqa: E402
+import control_tables  # noqa: E402
+import control_workflows as cw  # noqa: E402
 
 # The harness of the command checks: private HOME, store and binary.
 _spec = importlib.util.spec_from_file_location("command_checks", ROOT / "tests" / "command_steps" / "check.py")
@@ -143,6 +149,23 @@ def pure(consumer, scratch):
 
     cs.collected_jobs(one_split, enumerate(splits))
     cs.collected_jobs(one_case, enumerate(cases))
+    pure_control(consumer, scratch)
+
+
+def pure_control(consumer, scratch):
+    expected_table = ROOT / "odin" / "datastep" / "utterance_tables.odin"
+    expect(expected_table.read_text() == control_tables.unicode_source(), "Unicode table regenerates exactly")
+    h = cs.Home(consumer, scratch, "control-consumer")
+    for index, (op, config, inputs, want) in enumerate(cv.vectors()):
+        spec = h.root / f"vector-{index}.json"
+        spec.write_text(canonical({"op": op, "config": canonical(config), "input": canonical(inputs)}))
+        got = subprocess.run([h.binary, "eval", str(spec)], env=h.env(None), cwd=h.root,
+                             capture_output=True, text=True, timeout=TIMEOUT)
+        status = 10 if isinstance(want, str) else 0
+        encoded = (json.dumps({"status": "failed", "op": op, "reason": want}, separators=(",", ":"))
+                   if status else canonical(want))
+        expect(got.returncode == status and got.stdout == encoded and not got.stderr,
+               f"control vector {index} {op}: got {describe(got)}, expected {status} {encoded[:300]}")
 
 
 # ---------------------------------------------------------------- plans
@@ -487,6 +510,10 @@ def process(binary, scratch):
             cs.expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
     cs.collected_jobs(one, cases)
+    for case in (cw.manifest_chains, cw.tracker_chains, cw.branches, cw.control_failures, cw.host_limits):
+        case(CONTROL_HARNESS, binary, scratch)
+    if driver:
+        cw.replay(CONTROL_HARNESS, binary, scratch)
 
 
 # ---------------------------------------------------------------- records
@@ -544,6 +571,7 @@ def case_validate(noko, scratch):
                               timeout=TIMEOUT, stdin=subprocess.DEVNULL)
         expect(done.returncode != 0 and word in done.stderr,
                "a run without a store refuses %r %s" % (args, describe(done)))
+    cw.validate(CONTROL_HARNESS, h)
 
 
 NODE_CASES = [
@@ -555,6 +583,7 @@ NODE_CASES = [
     ("noko/array-batch", {"items": "{{rows}}", "size": 2}, {"rows": [1, 2, 3]},
      {"batchCount": 2, "itemCount": 3, "items": [[1, 2], [3]]}),
     ("sleep", {"durationMs": 5}, {}, {}),
+    *cv.BASELINE,
 ]
 
 
@@ -575,6 +604,11 @@ def case_node_run(noko, scratch):
                "node run %s %s" % (op, describe(done)))
     done = call("noko/array-gather", "--config", '{"groupId":"g"}')
     expect(done.returncode != 0 and not done.stdout, "node run gather is unsupported " + describe(done))
+    for op, config, variables, _ in cv.BASELINE:
+        denied = call(op, "--config", json.dumps(config), "--variables", json.dumps(variables), "--env", '{"FIXTURE":"unused"}')
+        expect(denied.returncode != 0 and not denied.stdout, f"node run {op} refuses host options " + describe(denied))
+    unknown = call("noko/unknown-control", "--config", "{}")
+    expect(unknown.returncode != 0 and not unknown.stdout, "node run refuses unknown op " + describe(unknown))
 
 
 def noko_cases(noko, scratch):
@@ -611,6 +645,12 @@ def main():
         sys.exit(__doc__)
     print("data_steps %s: %d checks, %d failures" % (mode, cs.checks, len(cs.failures)))
     sys.exit(1 if cs.failures else 0)
+
+
+CONTROL_HARNESS = SimpleNamespace(
+    cs=cs, TIMEOUT=TIMEOUT, MARKER=MARKER, canonical=canonical, literal=literal,
+    data=data, chain=chain, write_plan=write_plan, run_plan=run_plan, gather_output=gather_output,
+)
 
 
 if __name__ == "__main__":

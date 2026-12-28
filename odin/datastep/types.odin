@@ -1,9 +1,9 @@
-// Package datastep evaluates the five pure JSON operations of a data step
+// Package datastep evaluates pure JSON operations of a data step
 // (docs/migration/noko-data-steps.md sections 5 to 7). It reads no file, clock
 // or thread: bytes in, bytes and a fixed reason word out.
 package datastep
 
-Op :: enum u8 {Compose, Transform, Select, Batch, Gather}
+Op :: enum u8 {Compose, Transform, Select, Batch, Gather, Record_Manifest, Utterance_Match, Progress_Tracker, Time_Signal}
 Input_As :: enum u8 {Json, Text}
 // None is success. Every other value is shown to the user as a fixed word.
 Reason :: enum u8 {
@@ -61,6 +61,10 @@ op_id :: proc "contextless" (op: Op) -> string {
 	case .Select:    return "noko/array-select"
 	case .Batch:     return "noko/array-batch"
 	case .Gather:    return "noko/array-gather"
+	case .Record_Manifest: return "noko/record-manifest"
+	case .Utterance_Match: return "noko/utterance-match"
+	case .Progress_Tracker: return "noko/progress-tracker"
+	case .Time_Signal: return "noko/time-signal"
 	}
 	return ""
 }

@@ -11,6 +11,7 @@ Work :: struct {
 	stop:                 Stop,
 	limits:               Limits,
 	ticks, nodes, polled: int,
+	exhausted: bool,
 }
 
 @(private)
@@ -19,6 +20,7 @@ work_begin :: proc(w: ^Work, backing: mem.Allocator, stop: Stop, limits: Limits)
 	w.a = mem.dynamic_arena_allocator(&w.arena)
 	w.stop, w.limits = stop, limits
 	w.ticks, w.nodes, w.polled = 0, 0, 0
+	w.exhausted = false
 }
 
 // Releases every value of the evaluation. Nothing returned to a caller may
@@ -37,7 +39,7 @@ stopped :: proc(w: ^Work) -> bool {
 // One tick per visited value or compared member. The stop is polled every 1024 ticks.
 @(private)
 tick :: proc(w: ^Work, n: int = 1) -> Reason {
-	if n > w.limits.work-w.ticks {return .Limit}
+	if n > w.limits.work-w.ticks {w.exhausted = true; return .Limit}
 	w.ticks += n
 	w.polled += n
 	if w.polled >= 1024 {

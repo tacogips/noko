@@ -18,6 +18,13 @@ config_key :: proc "contextless" (op: Op, key: string) -> bool {
 		switch key {
 		case "join", "groupId", "selectedIdsFrom", "jsonSchema", "allowPartial": return true
 		}
+	case .Record_Manifest: return key == "action" || key == "value" || key == "postprocess"
+	case .Utterance_Match: return key == "options" || key == "context"
+	case .Progress_Tracker:
+		switch key {
+		case "mode", "maximumTurns", "event", "state", "baseline", "items", "budgetAvailable": return true
+		}
+	case .Time_Signal: return key == "intervalMinutes"
 	}
 	return false
 }
@@ -25,6 +32,7 @@ config_key :: proc "contextless" (op: Op, key: string) -> bool {
 // The configuration must be one object with only the operation's members.
 @(private)
 config_shape :: proc(w: ^Work, op: Op, text: string) -> (config: ^Value, r: Reason) {
+	if op_id(op) == "" {return nil, .Config}
 	if len(text) > MAX_CONFIG_BYTES {return nil, .Limit}
 	v, pr := parse_json(w, text)
 	if pr == .Input {return nil, .Config}
@@ -44,6 +52,10 @@ config_shape :: proc(w: ^Work, op: Op, text: string) -> (config: ^Value, r: Reas
 	case .Select: complete = has(v, "items")
 	case .Batch: complete = has(v, "items")
 	case .Gather: complete = has(v, "groupId")
+	case .Record_Manifest: complete = has(v, "action") && has(v, "value")
+	case .Utterance_Match: complete = has(v, "options")
+	case .Progress_Tracker: complete = has(v, "mode")
+	case .Time_Signal:
 	}
 	if !complete {return nil, .Config}
 	return v, .None
@@ -109,6 +121,8 @@ build_join :: proc(w: ^Work, source: Join_Source, engine: string) -> (result: ^V
 run_operation :: proc(w: ^Work, req: Request) -> (result: ^Value, r: Reason) {
 	if stopped(w) {return nil, .Cancelled}
 	config := config_shape(w, req.op, req.config) or_return
+	if req.op == .Time_Signal && req.input_as != .Json {return nil, .Config}
+	if req.op >= .Record_Manifest && len(req.input) > w.limits.value_bytes {return nil, .Limit}
 	source, joined := req.join.?
 	if (req.op == .Gather) != joined {return nil, .Join}
 	input: ^Value
@@ -124,8 +138,13 @@ run_operation :: proc(w: ^Work, req: Request) -> (result: ^Value, r: Reason) {
 		if pr != .None {return nil, pr}
 		input = v
 	}
+	if req.op == .Time_Signal {return op_time_signal(w, config, input)}
 	rendered := render_config(w, config, input) or_return
 	switch req.op {
+	case .Time_Signal: return nil, .Config
+	case .Record_Manifest: return op_record_manifest(w, rendered)
+	case .Utterance_Match: return op_utterance_match(w, rendered)
+	case .Progress_Tracker: return op_progress_tracker(w, rendered)
 	case .Compose: result = op_compose(w, rendered) or_return
 	case .Transform: result = op_transform(w, rendered) or_return
 	case .Select: result = op_select(w, rendered) or_return
@@ -160,6 +179,9 @@ evaluate_with :: proc(r: Request, out: []u8, a: mem.Allocator, limits: Limits) -
 	defer work_end(&w)
 	v, reason := run_operation(&w, r)
 	if reason != .None {return 0, reason}
+	if r.op >= .Record_Manifest {
+		if why := tick_bytes(&w, v.size); why != .None {return 0, why}
+	}
 	if stopped(&w) {return 0, .Cancelled}
 	if v.size > limits.value_bytes || v.height > MAX_VALUE_DEPTH {return 0, .Limit}
 	n, fits := write_value(v, out)
@@ -172,7 +194,7 @@ evaluate_with :: proc(r: Request, out: []u8, a: mem.Allocator, limits: Limits) -
 @(private)
 check_member :: proc(w: ^Work, op: Op, name: string, v: ^Value) -> (r: Reason) {
 	if has_template(v) {return .None}
-	switch op {
+	#partial switch op {
 	case .Compose:
 		if v.kind != .Object {return .Shape}
 		if v.size > w.limits.value_bytes {return .Limit}
@@ -256,6 +278,10 @@ check_config :: proc(op: Op, config: string, a: mem.Allocator) -> Reason {
 @(private)
 check_parsed :: proc(w: ^Work, op: Op, text: string) -> (r: Reason) {
 	config := config_shape(w, op, text) or_return
+	if op == .Time_Signal {
+		_, why := time_interval(w, config)
+		return why
+	}
 	for m in config.members {
 		if m.key == "jsonSchema" {
 			check_schema(w, m.value) or_return
@@ -263,6 +289,11 @@ check_parsed :: proc(w: ^Work, op: Op, text: string) -> (r: Reason) {
 		}
 		check_templates(m.value) or_return
 		check_member(w, op, m.key, m.value) or_return
+	}
+	#partial switch op {
+	case .Record_Manifest: return check_record_manifest(w, config)
+	case .Utterance_Match: return check_utterance_match(w, config)
+	case .Progress_Tracker: return check_progress_tracker(w, config)
 	}
 	return check_relations(op, config)
 }
