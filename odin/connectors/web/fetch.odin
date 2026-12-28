@@ -324,9 +324,9 @@ read_answer :: proc(r: ^Result, a: ^Answer, o: Options, allocator := context.all
 		r.title, r.description, r.published_at, r.canonical = x.title, x.description, x.published_at, x.canonical
 	case .Text:
 		short, was_cut := cut(text, o.max_chars, max(int))
-		text, err := strings.clone(short, allocator)
+		excerpt, err := strings.clone(short, allocator)
 		if err != nil {return .Memory}
-		r.text = text
+		r.text = excerpt
 		r.truncated = was_cut
 	case .None:
 	}

@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
 from test_completion import problem
 
-VET = ["-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access"]
+VET = ["-vet-shadowing", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access"]
 
 
 def main():

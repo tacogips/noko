@@ -217,20 +217,20 @@ search_attempt :: proc(client: ^transport.Client, state: ^Search_State, provider
 			   strings.contains(candidate.title, secret_text) ||
 			   strings.contains(candidate.snippet, secret_text) {return .Failed}
 		}
-		url, ok := candidate_url(candidate.url, view.blocked_hosts[:view.blocked_count], state.arena)
+		normalized_url, ok := candidate_url(candidate.url, view.blocked_hosts[:view.blocked_count], state.arena)
 		if !ok {status.rejected += 1; continue}
 		duplicate := false
-		for previous in state.seen[:state.seen_count] {if previous == url {duplicate = true; break}}
+		for previous in state.seen[:state.seen_count] {if previous == normalized_url {duplicate = true; break}}
 		if duplicate {continue}
 		if state.seen_count >= len(state.seen) {return .Failed}
-		state.seen[state.seen_count] = url
+		state.seen[state.seen_count] = normalized_url
 		state.seen_count += 1
 		status.accepted += 1
 		if state.n == int(view.result_limit) {continue}
 		title, title_ok := compact(candidate.title, 500, state.arena)
 		snippet, snippet_ok := compact(candidate.snippet, 1500, state.arena)
 		if !title_ok || !snippet_ok {return .Failed}
-		state.rows[state.n] = {url, title, snippet, status.provider, "search-discovery-only"}
+		state.rows[state.n] = {normalized_url, title, snippet, status.provider, "search-discovery-only"}
 		state.n += 1
 	}
 	return .Ok

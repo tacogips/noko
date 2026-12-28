@@ -77,7 +77,7 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 		if !typed || encoded != .Plugin || s.plan.nodes[step.node].repeatable {return {}, false}
 		switch scoped in view {
 		case fpl.Public_Search_View:
-			for i in 0..<scoped.provider_count {providers += {scoped.providers[i]}}
+			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}
 		case fpl.Public_Page_View:
 			pages = true
 			page := scoped
