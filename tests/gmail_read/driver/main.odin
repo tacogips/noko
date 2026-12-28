@@ -40,6 +40,7 @@ Config :: struct {
 	state:      string, // put
 	expires_at: i64, // put
 	args:       []string, // the words after "noko gmail"
+	mailbox_trace, mailbox_reply, mailbox_fault, mailbox_bearer: string,
 }
 
 Secrets :: struct {
@@ -118,6 +119,7 @@ run_gmail :: proc() -> int {
 // Drafts and sending, in the order of odin/cmd/noko: parse and prepare before
 // the signal handler and before the store is opened.
 run_write :: proc() -> int {
+	if gmailcli.route(config.args) == .Mailbox {return run_mailbox_fixture()}
 	out, err := strings.builder_make(), strings.builder_make()
 	defer strings.builder_destroy(&out)
 	defer strings.builder_destroy(&err)
@@ -220,7 +222,7 @@ run_put :: proc() -> int {
 main :: proc() {
 	// As odin/cmd/noko does, so that a closed pipe is a failed write.
 	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
-	if len(os.args) != 3 {die("usage: driver gmail|write|put <config.json>")}
+	if len(os.args) != 3 {die("usage: driver gmail|write|put|mailbox-parse <config.json>")}
 	data, err := os.read_entire_file(os.args[2], context.allocator)
 	if err != nil || json.unmarshal(data, &config) != nil {die("config")}
 	// Only put takes secrets; a write command may read its mail from stdin.
@@ -239,6 +241,7 @@ main :: proc() {
 	case "gmail": code = run_gmail()
 	case "write": code = run_write()
 	case "put":   code = run_put()
+	case "mailbox-parse": code = mailbox_parse_fixture()
 	case:         die("unknown operation")
 	}
 	os.exit(code)

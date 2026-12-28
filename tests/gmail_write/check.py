@@ -24,6 +24,8 @@ import sys
 import threading
 import time
 
+import mailbox as mailbox_cases
+
 ROOT = Path(__file__).resolve().parents[2]
 # Both gates are called check, so the other one is loaded under its own name.
 _spec = importlib.util.spec_from_file_location("gmail_read_check", ROOT / "tests/gmail_read/check.py")
@@ -1166,6 +1168,8 @@ def main():
     base.self_test()
     source_rules()
     driver, noko, directory, names = base.arguments(sys.argv[1:], __doc__)
+    if names is None:
+        mailbox_cases.run(driver, noko, directory, wait_for_lock_of)
     base.report(run_cases(driver, noko, directory, names), len(base.select(CASES, names)))
 
 

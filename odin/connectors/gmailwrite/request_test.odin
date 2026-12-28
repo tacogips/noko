@@ -171,6 +171,7 @@ only_four_operations_send :: proc(t: ^testing.T) {
 
 @(test)
 operations_match_the_registry :: proc(t: ^testing.T) {
+	check_mailbox_plans(t)
 	family, found := registry.find("gmail-write")
 	testing.expect(t, found)
 	if !found {return}
@@ -185,5 +186,78 @@ operations_match_the_registry :: proc(t: ^testing.T) {
 			testing.expectf(t, (row.scope == SEND_SCOPE) == sends(op), "%v", op)
 		}
 		testing.expectf(t, rows == 1, "%v has %d rows", op, rows)
+	}
+}
+
+@(private = "file")
+Mailbox_Refusal :: struct {
+	backing: mem.Allocator,
+	at, seen: int,
+	hit: bool,
+}
+
+@(private = "file")
+mailbox_refuse_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	r := (^Mailbox_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		r.seen += 1
+		if r.seen == r.at {
+			r.hit = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+check_mailbox_plans :: proc(t: ^testing.T) {
+	family, found := registry.find(MAILBOX_FAMILY)
+	if !testing.expect(t, found) {return}
+	testing.expect_value(t, len(family.operations), 13)
+	for op in Mailbox_Operation {
+		p := Mailbox_Prepared{plan = {op = op}}
+		testing.expect_value(t, mailbox_registry_ok(&p), op != .Invalid)
+		if op == .Invalid {continue}
+		for other in Mailbox_Operation {
+			if op == other || other == .Invalid {continue}
+			testing.expect(t, MAILBOX_ROWS[op].registry_id != MAILBOX_ROWS[other].registry_id)
+		}
+	}
+	account :: proc "contextless" (_: string) -> bool {return true}
+	delta := []string{"mailbox", "batch-modify-message-labels", "--ids", "m1,m2", "--allow-modify", "--confirm", "m1,m2"}
+	label := []string{"mailbox", "create-label", "--label", `{"name":"Blue","details":{"color":"green"}}`, "--allow-labels", "--confirm", "Blue"}
+	for args in ([][]string{delta, label}) {
+		complete := false
+		for at in 1 ..= 16 {
+			refusal := Mailbox_Refusal{backing = context.allocator, at = at}
+			p: Mailbox_Prepared
+			st := mailbox_prepare(args, "test", account, &p, {mailbox_refuse_allocation, &refusal})
+			defer mailbox_destroy(&p)
+			if refusal.hit {
+				testing.expect_value(t, st, gmail.Status.Storage)
+				testing.expect_value(t, p.plan.url, "")
+				testing.expect_value(t, p.plan.body, "")
+			} else {
+				testing.expect_value(t, st, gmail.Status.Ok)
+				testing.expect(t, p.plan.url != "" && p.plan.body != "")
+				complete = true
+				break
+			}
+		}
+		testing.expect(t, complete)
+	}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	for text in ([]string{"{\"name\":\"\xff\"}", "{\"name\":\"x\"}\x00", "\ufeff{\"name\":\"Blue\"}", `{"name":"Blue","value":[0,]}`}) {
+		_, st := mailbox_object(text, a)
+		testing.expect_value(t, st, gmail.Status.Invalid)
+	}
+	large, err := strings.repeat(" ", MAX_ANSWER + 1, a)
+	if testing.expect_value(t, err, mem.Allocator_Error(nil)) {
+		_, st := mailbox_object(large, a)
+		testing.expect_value(t, st, gmail.Status.Invalid)
 	}
 }

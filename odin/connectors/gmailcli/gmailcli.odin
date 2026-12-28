@@ -12,7 +12,6 @@ import "core:sys/posix"
 import "core:time"
 import auth "../auth"
 import gmail "../gmail"
-import gmailwrite "../gmailwrite"
 import google "../google"
 import transport "../transport"
 
@@ -44,7 +43,20 @@ USAGE ::
 	"Draft commands need gmail:draft, sending needs gmail:sender and --allow-send.\n" +
 	"A draft command never sends. A reply or forward replaces the subject, and a\n" +
 	"quoted forward leaves out the attachments. draft delete is permanent.\n" +
-	"Sign in first: noko google auth login --account NAME --service gmail:reader\n"
+	"Sign in first: noko google auth login --account NAME --service gmail:reader\n" +
+	"\n" +
+	"       noko gmail mailbox OP [--account NAME] OPERANDS GRANT --confirm TARGET\n" +
+	"  --allow-modify (gmail:threads)\n" +
+	"    modify-message-labels | modify-thread-labels --id ID [--add IDS] [--remove IDS]\n" +
+	"    batch-modify-message-labels --ids IDS [--add IDS] [--remove IDS]\n" +
+	"    trash-message | untrash-message | trash-thread | untrash-thread --id ID\n" +
+	"  --allow-delete (gmail:message-box)\n" +
+	"    delete-message | delete-thread --id ID | batch-delete-messages --ids IDS\n" +
+	"  --allow-labels (gmail:threads)\n" +
+	"    create-label --label JSON | update-label --id ID --label JSON | delete-label --id ID\n" +
+	"Confirm the exact ID, comma-separated IDS in order, or the new label name.\n" +
+	"  noko gmail mailbox trash-thread --id ID --allow-modify --confirm ID\n" +
+	"If the outcome is unknown, inspect the mailbox before trying again.\n"
 
 Host :: struct {
 	// lifetime: owned by the caller of run, with its store, client and cancel.
@@ -62,7 +74,7 @@ Host :: struct {
 
 // True for the words that only print USAGE.
 is_help :: proc(args: []string) -> bool {
-	word := len(args) == 2 && gmailwrite.names(args) ? args[1] : len(args) == 1 ? args[0] : ""
+	word := len(args) == 2 && route(args) != .Read ? args[1] : len(args) == 1 ? args[0] : ""
 	return word == "--help" || word == "-h" || word == "help"
 }
 

@@ -104,14 +104,23 @@ gmail_main :: proc(args: []string) -> int {
 		return gmailcli.emit(gmailcli.USAGE, "", 0, false, gmail.fd_sink(posix.STDOUT_FILENO), gmail.fd_sink(posix.STDERR_FILENO))
 	}
 	// A draft or send command reads and checks its files before anything else.
-	writing := gmailwrite.names(args)
+	route := gmailcli.route(args)
 	request: gmail.Request
 	// Filled in place and not moved.
 	prepared: gmailwrite.Prepared
 	defer gmailwrite.prepared_destroy(&prepared)
-	if writing {
+	mailbox: gmailwrite.Mailbox_Prepared
+	defer gmailwrite.mailbox_destroy(&mailbox)
+	switch route {
+	case .Mailbox:
+		if st := gmailcli.prepare_mailbox(args, &mailbox); st != .Ok {
+			out, err := strings.builder_make(context.temp_allocator), strings.builder_make(context.temp_allocator)
+			code := gmailcli.mailbox_refused(st, &out, &err)
+			return gmailcli.print(&out, &err, code)
+		}
+	case .Write:
 		if code, refused := gmail_prepare(args, &prepared); refused {return code}
-	} else {
+	case .Read:
 		parsed: gmail.Status
 		request, parsed = gmailcli.request_of(args)
 		if parsed != .Ok {return gmail_fail(parsed, "")}
@@ -120,7 +129,7 @@ gmail_main :: proc(args: []string) -> int {
 	// Kept apart from the temporary allocator: it lives for the whole command.
 	home := os.get_env("HOME", context.allocator)
 	defer delete(home)
-	offline := !writing && request.op == .Digest
+	offline := route == .Read && request.op == .Digest
 
 	app_fd, app_status, why := approot.open_explained(home, .App, false)
 	if app_fd >= 0 {posix.close(posix.FD(app_fd))}
@@ -155,7 +164,7 @@ gmail_main :: proc(args: []string) -> int {
 		posix.signal(.SIGINT, gmail_stop)
 		posix.signal(.SIGTERM, gmail_stop)
 		tokens, has_google := registry.find(google.SERVICE)
-		mail, has_gmail := registry.find("gmail")
+		mail, has_gmail := registry.find(gmailwrite.MAILBOX_FAMILY if route == .Mailbox else "gmail")
 		if !has_google || !has_gmail {return gmail_fail(.Storage, "The connector registry is invalid.")}
 		if code := transport.client_open(&token_client, {hosts = tokens.hosts}); code != .None {
 			return gmail_fail(.Transport, transport.code_text(code))
@@ -185,8 +194,13 @@ gmail_main :: proc(args: []string) -> int {
 	err := strings.builder_make()
 	defer strings.builder_destroy(&out)
 	defer strings.builder_destroy(&err)
-	code := gmailcli.run_write(&host, &prepared, &out, &err) if writing else gmailcli.run(&host, request, &out, &err)
-	// A send or a draft change that succeeded is at Gmail, printed or not.
-	accepted := writing && code == 0 && gmailwrite.mutates(prepared.req.op)
+	code: int
+	switch route {
+	case .Read: code = gmailcli.run(&host, request, &out, &err)
+	case .Write: code = gmailcli.run_write(&host, &prepared, &out, &err)
+	case .Mailbox: code = gmailcli.run_mailbox(&host, &mailbox, &out, &err)
+	}
+	// An accepted change at Gmail still happened if the receipt fails to print.
+	accepted := code == 0 && (route == .Mailbox || (route == .Write && gmailwrite.mutates(prepared.req.op)))
 	return gmailcli.print(&out, &err, code, accepted)
 }

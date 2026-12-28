@@ -33,6 +33,7 @@ writes_use_the_default_account :: proc(t: ^testing.T) {
 
 @(test)
 each_failure_has_one_line :: proc(t: ^testing.T) {
+	check_mailbox_finalizer(t)
 	check_write_finalizer(t)
 	Case :: struct {
 		result: gmailwrite.Result,
@@ -150,4 +151,34 @@ check_write_finalizer :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, 5)
 	testing.expect_value(t, strings.to_string(out), "{\"ok\":false,\"status\":\"outcome_unknown\"}\n")
 	testing.expect_value(t, strings.to_string(err), "noko gmail: The answer of Gmail was lost, so the mail may have been sent. Look in Sent before you try again.\n")
+}
+
+@(private = "file")
+check_mailbox_finalizer :: proc(t: ^testing.T) {
+	for fault in 0 ..< 3 {
+		held := One_Refusal{backing = context.allocator}
+		sink := One_Refusal{backing = context.allocator}
+		line: gmail.Output
+		if !testing.expect(t, gmail.output_init(&line, one_refusal(&held))) {return}
+		defer gmail.output_destroy(&line)
+		out := strings.builder_make(one_refusal(&sink))
+		defer strings.builder_destroy(&out)
+		err := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&err)
+		body := `{"ok":true,"data":{"id":"message-1234567890"}}`
+		if !stage_full(t, &line, body) {return}
+		held.armed, sink.armed = fault == 0, fault == 1
+		code := finish_mailbox_line(&line, nil, {st = .Ok}, .Ok, &out, &err)
+		testing.expect_value(t, held.hits, int(fault == 0))
+		testing.expect_value(t, sink.hits, int(fault == 1))
+		if fault < 2 {
+			testing.expect_value(t, code, 5)
+			testing.expect_value(t, strings.to_string(out), "{\"ok\":false,\"status\":\"bad_response\"}\n")
+			testing.expect(t, strings.contains(strings.to_string(err), "Do not repeat it."))
+		} else {
+			testing.expect_value(t, code, 0)
+			testing.expect(t, strings.contains(strings.to_string(out), body))
+			testing.expect_value(t, strings.to_string(err), "")
+		}
+	}
 }
