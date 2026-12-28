@@ -23,6 +23,7 @@ import check_modes  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/topiccli"
 TESTS = ROOT / "tests/topiccli"
+PERMISSIONS = ROOT / "tests/topic_permissions"
 SEEDS = 20
 STEPS = 30
 WITNESSES = ["wrong_consent_run", "crossed_cursor_run", "activity_pages_run", "stale_edit_run", "competing_order_run",
@@ -131,7 +132,9 @@ def main():
     for banned in ("sorry", "admit", "axiom", "native_decide"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     for theorem in ("write_decision_is_exact", "operation_mismatch_denied", "missing_version_denied", "create_requires_zero",
-                    "crossed_bot_cannot_select", "crossed_topic_cannot_select", "selection_implies_scope", "command_scope_exact"):
+                    "crossed_bot_cannot_select", "crossed_topic_cannot_select", "selection_implies_scope", "command_scope_exact",
+                    "permission_projection_requires_evidence", "permission_duplicate_is_inert",
+                    "permission_projection_unique", "permission_cursor_independent", "permission_replacement_is_exact"):
         require("theorem " + theorem in code, "missing theorem " + theorem)
     run("lean", [raven, "lean", "prove", lean])
 
@@ -202,6 +205,46 @@ def main():
     run("replay-clean-final", [clean, *traces], env=env)
     summary["coverage"] = {"witnesses": len(WITNESSES), "seeds": SEEDS + 1, "steps_per_seed": STEPS}
 
+    # The A1 model compares the production transitions after every step.
+    permission_model = PKG / "permission.qnt"
+    permission_replay = PERMISSIONS / "replay"
+    manifest = permission_replay / "raven.model.json"
+    run("permission-codegen", [raven, "quint", "check-codegen", manifest])
+    run("permission-typecheck", [raven, "quint", "check", permission_model])
+    witnesses = run("permission-witnesses", ["quint", "test", permission_model, "--backend", "rust",
+                                             "--match", "_run$", "--out-itf", evidence / "permission-{test}.itf.json"])
+    require("5 passing" in witnesses, "permission witnesses did not finish")
+    permission_traces = sorted(evidence.glob("permission-*_run*.itf.json"))
+    require(len(permission_traces) == 5, "expected five permission witness traces")
+    for seed in (1, 2, 3, 4, 5):
+        trace = evidence / f"permission-seed-{seed}.itf.json"
+        run(f"permission-seed-{seed}", ["quint", "run", permission_model, "--backend", "rust",
+                                        "--invariant", "safe", "--max-steps", "25", "--max-samples", "1",
+                                        "--seed", str(seed), "--out-itf", trace])
+        permission_traces.append(trace)
+    permission_clean = work / "permission-clean"
+    run("permission-build-clean", ["odin", "build", permission_replay, "-vet",
+                                     check_modes.tool(), f"-out:{permission_clean}"])
+    run("permission-clean", [permission_clean, *permission_traces])
+    for mutant, witness, field in (("permission_scope", "scope_regression_run", "code"),
+                                   ("permission_repeat", "projection_regression_run", "latest")):
+        mutant_binary = work / mutant
+        run(f"build-{mutant}", ["odin", "build", permission_replay, "-vet", check_modes.tool(),
+                                f"-define:TOPICS_MUTANT={mutant}", f"-out:{mutant_binary}"])
+        trace, = (path for path in permission_traces if witness in path.name)
+        text = run(f"kill-{mutant}", [mutant_binary, trace], expect_fail=True)
+        require(field in text, f"{mutant} failed for the wrong reason")
+        minimized = evidence / f"minimized-{mutant}.itf.json"
+        run(f"shrink-{mutant}", [raven, "quint", "shrink", trace, minimized, "--runner", mutant_binary])
+        text = run(f"minimized-{mutant}-fails", [mutant_binary, minimized], expect_fail=True)
+        require(field in text, f"minimized {mutant} failed for the wrong reason")
+        run(f"minimized-{mutant}-clean", [permission_clean, minimized])
+        regression = permission_replay / f"{mutant}.itf.json"
+        text = run(f"regression-{mutant}-fails", [mutant_binary, regression], expect_fail=True)
+        require(field in text, f"checked-in trace for {mutant} failed for the wrong reason")
+        permission_traces.append(regression)
+    run("permission-clean-final", [permission_clean, *permission_traces])
+
     # Real CLI children against debug and speed builds of the composed executable.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,topiccli"
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
@@ -214,6 +257,16 @@ def main():
         scratch = private("cli-" + mode)
         out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, driver, scratch, mode])
         require("topic CLI checks ok" in out, "CLI checks did not finish")
+        permission_driver = work / f"permission-driver-{mode}"
+        run("permission-driver-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                         f"-vet-packages:{packages}", f"-o:{mode}", *extra,
+                                         "-define:RUNHOST_DRIVER=true", f"-out:{permission_driver}"])
+        run("permission-store-" + mode, ["odin", "test", ROOT / "odin/topics/store", "-vet", f"-o:{mode}", *extra,
+                                         "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                         f"-out:{work}/permission-store-{mode}"])
+        out = run("permission-journey-" + mode, [sys.executable, "-B", PERMISSIONS / "check.py", binary,
+                                                permission_driver, private("permissions-" + mode)])
+        require("topic permission checks ok" in out, "permission journey did not finish")
 
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("topic control check passed", (evidence / "summary.json").relative_to(ROOT))

@@ -19,6 +19,10 @@ Task_Evidence :: struct {
 	park_revision, head_revision:                        u64,
 	resume:                                              Task_Text,
 	presence, answered, pending, sole_reserved:          bool,
+	answer_revision, dispatch_revision: u64,
+	answer_value, live_reserved, lineage_valid: bool,
+	answers, dispatches: int,
+	key, dispatch_key: rs.Key,
 	stopped, in_budget:                                  bool,
 	cause:                                               rs.Cause,
 }
@@ -27,9 +31,12 @@ Task_Evidence :: struct {
 Task_Observation :: struct {
 	want:                           u64,
 	worker:                         u32,
-	key:                            rs.Key,
-	chain:                          [32]u8,
-	found, answered, early_dispatch: bool,
+	key, live_key, dispatch_key: rs.Key,
+	chain: [32]u8,
+	found, early_dispatch, bad_lineage: bool,
+	answer_revision, dispatch_revision: u64,
+	answer_value: bool,
+	answers, dispatches: int,
 }
 
 @(private)
@@ -39,9 +46,30 @@ task_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.
 	op := record.event.op
 	if !o.found && op == .Dispatch && record.event.key.ticket.step == o.worker {o.early_dispatch = true}
 	if revision == o.want && op == .Park {
-		o.found, o.key, o.chain = true, record.event.key, digest
+		o.found, o.key, o.live_key, o.chain = true, record.event.key, record.event.key, digest
 	}
-	if o.found && (op == .Answer_True || op == .Answer_False) && record.event.key == o.key {o.answered = true}
+	if !o.found {return}
+	if (op == .Answer_True || op == .Answer_False) && record.event.key == o.key {
+		o.answers += 1
+		o.answer_revision, o.answer_value = revision, op == .Answer_True
+	}
+	if op == .Recover {
+		for next in record.issued[:record.issued_count] {
+			if next.ticket != o.key.ticket {continue}
+			// Runstate rotates the attempt on recovery of an answered
+			// reservation. Only its exact recorded replacement can launch.
+			if o.answers != 1 || o.dispatches != 0 || next.identity != o.key.identity ||
+			   next.attempt <= o.live_key.attempt || record.issued_count != 1 {
+				o.bad_lineage = true
+			}
+			o.live_key = next
+		}
+	}
+	if op == .Dispatch && record.event.key.ticket == o.key.ticket {
+		if record.event.key != o.live_key || o.answers != 1 {o.bad_lineage = true}
+		o.dispatches += 1
+		o.dispatch_revision, o.dispatch_key = revision, record.event.key
+	}
 }
 
 // Literal seed, serial fanout of one agent and a pass join, with the question
@@ -58,11 +86,12 @@ task_shape :: proc(plan: ^fr.Plan) -> (worker: u32, ok: bool) {
 // want is the park revision. .Unsupported means a run shape, binding kind or
 // declaration outside the closed local subset.
 @(private)
-task_evidence :: proc(root: string, id, want: u64, a: mem.Allocator) -> (ev: Task_Evidence, reason: st.Reason) {
+task_evidence :: proc(root: string, id, want: u64, a: mem.Allocator, root_device: u64 = 0, root_inode: u64 = 0) -> (ev: Task_Evidence, reason: st.Reason) {
 	if id == 0 || want == 0 {return {}, .Invalid}
-	root_fd, device, _, walked := walk_root(root)
+	root_fd, device, inode, walked := walk_root(root)
 	if walked != .None {return {}, walked}
 	defer close_fd(root_fd)
+	if root_inode != 0 && (device != root_device || inode != root_inode) {return {}, .Identity_Mismatch}
 	name: [18]u8
 	copy(name[:2], "h-")
 	hex := id_hex(id)
@@ -149,16 +178,23 @@ task_evidence :: proc(root: string, id, want: u64, a: mem.Allocator) -> (ev: Tas
 	ev.park_chain = observed.chain
 	ev.head_chain = receipt.chain
 	ev.park_revision, ev.head_revision = want, receipt.revision
-	ev.answered = observed.answered
+	ev.answered = observed.answers == 1
+	ev.answers, ev.dispatches, ev.key = observed.answers, observed.dispatches, observed.key
+	ev.answer_revision, ev.answer_value = observed.answer_revision, observed.answer_value
+	ev.dispatch_revision, ev.dispatch_key = observed.dispatch_revision, observed.dispatch_key
+	ev.lineage_valid = !observed.bad_lineage
 	ev.cause = receipt.terminal.cause
 	pending, is_pending := rs.pending_question(head, plan)
 	ev.pending = is_pending && pending.key == observed.key && pending.revision == want
-	ev.sole_reserved = head.active_n == 1 && head.active[0].key == observed.key && head.active[0].phase == .Reserved
+	reserved := head.active_n == 1 && head.active[0].phase == .Reserved
+	ev.sole_reserved = reserved && head.active[0].key == observed.key
+	ev.live_reserved = reserved && head.active[0].key == observed.live_key
 	cancelled, unsure := entry_exists(host, "cancel")
 	ev.stopped = cancelled || unsure
 	boot, boot_ok := native_boot(nil)
 	now, now_ok := native_now(nil)
 	ev.in_budget = boot_ok && now_ok && boot == info.boot && task_in_time(header, now)
+	if root_inode != 0 && now < head.last_ms {ev.in_budget = false}
 	return ev, .None
 }
 

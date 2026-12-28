@@ -6,9 +6,9 @@ import wb "../workboard"
 // indexed or compared before topic_valid has accepted the identifier.
 state_valid :: proc(s: ^State) -> bool {
 	if s.bot == 0 {
-		return s.n_topics == 0 && s.n_receipts == 0 && s.order == 0
+		return s.n_topics == 0 && s.n_receipts == 0 && s.n_permissions == 0 && s.order == 0
 	}
-	if int(s.n_topics) > MAX_TOPICS || int(s.n_receipts) > MAX_RECEIPTS || s.n_topics == 0 {return false}
+	if int(s.n_topics) > MAX_TOPICS || int(s.n_receipts) > MAX_RECEIPTS || s.n_topics == 0 || s.n_permissions > MAX_PERMISSIONS {return false}
 	seen_unpinned := false
 	for i in 0 ..< int(s.n_topics) {
 		t := &s.topics[i]
@@ -36,9 +36,10 @@ state_valid :: proc(s: ^State) -> bool {
 		prev_rev := Revision(0)
 		for k in 0 ..< int(t.n_events) {
 			e := t.events[k]
-			if e.seq != first + Sequence(k) || e.kind > .Policy_Set || (e.kind == .Policy_Set && e.arg != 0) || e.revision < prev_rev || e.revision > t.revision {return false}
+			if e.seq != first + Sequence(k) || e.kind > .Permission_Resolved || !permission_event_valid(s, t, e) || (e.kind == .Policy_Set && e.arg != 0) || e.revision < prev_rev || e.revision > t.revision {return false}
 			prev_rev = e.revision
 		}
+		if !permission_room(s, t, 0) {return false}
 		if !policy_valid(&t.policy) || !repository_valid(&t.repository) {return false}
 		if t.events[t.n_events - 1].revision != t.revision {return false}
 		for k in int(t.n_events) ..< MAX_HISTORY {
@@ -57,5 +58,5 @@ state_valid :: proc(s: ^State) -> bool {
 			if s.receipts[j].request == rc.request {return false}
 		}
 	}
-	return true
+	return permissions_valid(s)
 }

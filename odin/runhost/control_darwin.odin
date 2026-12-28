@@ -28,6 +28,7 @@ Control_Admit_Proc :: #type proc(ctx: rawptr) -> bool
 Control_Guard :: struct {
 	op:           Operation, // Cancel, Resume or Continue
 	revision:     u64, // the checked revision R
+	root_device, root_inode: u64, // optional exact identity for a composed owner
 	admit:        Control_Admit_Proc,
 	admit_ctx:    rawptr,
 	owner_checks: int, // owner-side validations reached
@@ -151,6 +152,8 @@ control_receipt_exact :: proc(s: ^Session) -> bool {
 control_owner_check :: proc(s: ^Session) -> (code: string, ok: bool) {
 	g := s.guard
 	g.owner_checks += 1
+	if (g.root_device != 0 || g.root_inode != 0) &&
+	   (s.device != g.root_device || s.inode != g.root_inode) {return "stale_control", false}
 	if s.head == nil || is_terminal(s) { return "stale_control", false }
 	if !control_receipt_exact(s) { return "stale_control", false }
 	switch g.op {

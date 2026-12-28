@@ -122,7 +122,7 @@ apply :: proc(s: ^State, cmd: Command) -> (r: Result) {
 	when MUTANT != "stale_bypass" {
 		if t.revision != cmd.key.revision {r.reason = .Stale;return}
 	}
-	if t.revision >= MAX_REVISION {r.reason = .Overflow;return}
+	if t.revision >= MAX_REVISION || !permission_room(s, t, 1) {r.reason = .Overflow;return}
 	kind: Event_Kind
 	arg: u64
 	order_edit := false
@@ -274,7 +274,7 @@ admit :: proc(s: ^State, bot: MainBot_ID, target: Topic_ID, key: Key, request: R
 		return
 	}
 	if s.n_receipts >= MAX_RECEIPTS {r.reason = .Admission_Full;return}
-	if t.revision >= MAX_REVISION {r.reason = .Overflow;return}
+	if t.revision >= MAX_REVISION || !permission_room(s, t, 1) {r.reason = .Overflow;return}
 	s.receipts[s.n_receipts] = Receipt{request, target, key.revision}
 	s.n_receipts += 1
 	push_event(t, .Admitted, u64(request))
@@ -337,6 +337,17 @@ history :: proc(s: ^State, target: Topic_ID, cur: Cursor, limit: int) -> (p: Pag
 		if e.seq <= cur.after {continue}
 		if int(p.n) == limit {break}
 		p.events[p.n] = e
+		if e.kind == .Permission_Requested || e.kind == .Permission_Resolved {
+			permission := &s.permissions[e.arg - 1]
+			p.events[p.n].arg = 0 // the registration index covers the whole store
+			pin := &permission.pin.scope
+			p.permissions[p.n] = {
+				task_n = pin.task_n, task = pin.task, generation = pin.generation,
+				run_id = pin.run_id, park = pin.park, question = pin.question, digest = pin.digest,
+				policy_revision = pin.key.revision,
+			}
+			if e.kind == .Permission_Resolved {p.permissions[p.n].answer = permission.answer}
+		}
 		p.n += 1
 		p.cursor = e.seq
 	}

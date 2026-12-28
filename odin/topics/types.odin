@@ -86,6 +86,8 @@ Event_Kind :: enum u8 {
 	Archived,
 	Admitted,
 	Policy_Set, // argument is always zero
+	Permission_Requested,
+	Permission_Resolved,
 }
 
 Event :: struct {
@@ -127,6 +129,8 @@ State :: struct {
 	topics:    [MAX_TOPICS]Topic, // display order: pinned first
 	n_receipts: u16,
 	receipts:  [MAX_RECEIPTS]Receipt, // insertion order, never evicted
+	n_permissions: u8,
+	permissions: [MAX_PERMISSIONS]Permission,
 }
 
 // Public, allocation-free copy of one topic. Obtained from get/list and used
@@ -229,6 +233,7 @@ Receipt_State :: enum u8 {
 Page :: struct {
 	reason: Reason,
 	events: [MAX_HISTORY]Event,
+	permissions: [MAX_HISTORY]Permission_Detail,
 	n:      u8,
 	cursor: Sequence, // last delivered sequence; unchanged when empty
 	oldest: Sequence, // oldest retained sequence, for restart

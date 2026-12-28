@@ -1,0 +1,262 @@
+{
+  "#meta": {
+    "format": "ITF",
+    "source": "odin/topiccli/permission.qnt",
+    "description": "projection_regression_run"
+  },
+  "vars": [
+    "code",
+    "input",
+    "rows"
+  ],
+  "states": [
+    {
+      "#meta": {
+        "index": 0
+      },
+      "code": "Ok",
+      "input": {
+        "tag": "Init",
+        "value": {
+          "#tup": []
+        }
+      },
+      "rows": [
+        {
+          "answered": false,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "1"
+          },
+          "requested": false,
+          "resolved": false,
+          "value": false
+        },
+        {
+          "answered": false,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "1"
+          },
+          "requested": false,
+          "resolved": false,
+          "value": false
+        }
+      ]
+    },
+    {
+      "#meta": {
+        "index": 1
+      },
+      "code": "Ok",
+      "input": {
+        "tag": "Apply",
+        "value": {
+          "op": "publish",
+          "target": {
+            "#bigint": "0"
+          },
+          "topic": {
+            "#bigint": "0"
+          },
+          "value": false
+        }
+      },
+      "rows": [
+        {
+          "answered": false,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "2"
+          },
+          "requested": true,
+          "resolved": false,
+          "value": false
+        },
+        {
+          "answered": false,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "1"
+          },
+          "requested": false,
+          "resolved": false,
+          "value": false
+        }
+      ]
+    },
+    {
+      "#meta": {
+        "index": 2
+      },
+      "code": "Ok",
+      "input": {
+        "tag": "Apply",
+        "value": {
+          "op": "answer",
+          "target": {
+            "#bigint": "0"
+          },
+          "topic": {
+            "#bigint": "0"
+          },
+          "value": true
+        }
+      },
+      "rows": [
+        {
+          "answered": true,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "2"
+          },
+          "requested": true,
+          "resolved": false,
+          "value": true
+        },
+        {
+          "answered": false,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "1"
+          },
+          "requested": false,
+          "resolved": false,
+          "value": false
+        }
+      ]
+    },
+    {
+      "#meta": {
+        "index": 3
+      },
+      "code": "Ok",
+      "input": {
+        "tag": "Apply",
+        "value": {
+          "op": "project",
+          "target": {
+            "#bigint": "0"
+          },
+          "topic": {
+            "#bigint": "0"
+          },
+          "value": false
+        }
+      },
+      "rows": [
+        {
+          "answered": true,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "3"
+          },
+          "requested": true,
+          "resolved": true,
+          "value": true
+        },
+        {
+          "answered": false,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "1"
+          },
+          "requested": false,
+          "resolved": false,
+          "value": false
+        }
+      ]
+    },
+    {
+      "#meta": {
+        "index": 4
+      },
+      "code": "Ok",
+      "input": {
+        "tag": "Apply",
+        "value": {
+          "op": "project",
+          "target": {
+            "#bigint": "0"
+          },
+          "topic": {
+            "#bigint": "0"
+          },
+          "value": false
+        }
+      },
+      "rows": [
+        {
+          "answered": true,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "3"
+          },
+          "requested": true,
+          "resolved": true,
+          "value": true
+        },
+        {
+          "answered": false,
+          "cancelled": false,
+          "current": true,
+          "cursor": {
+            "#bigint": "1"
+          },
+          "dispatched": false,
+          "latest": {
+            "#bigint": "1"
+          },
+          "requested": false,
+          "resolved": false,
+          "value": false
+        }
+      ]
+    }
+  ]
+}

@@ -429,6 +429,12 @@ task_request :: proc(root, topic, task: string, generation: u64, reason: string,
 task_verify_sealed :: proc(db: rawptr, root: string, row: ^Task_Row, current: bool, a: mem.Allocator) -> (out: Task_Sealed, code: Task_Code) {
 	ev, reason := task_evidence(root, row.run_id, row.park_revision, a)
 	if reason != .None {return {}, .Internal}
+	return task_verify_sealed_evidence(db, row, current, ev)
+}
+
+@(private)
+task_verify_sealed_evidence :: proc(db: rawptr, row: ^Task_Row, current: bool, ev: Task_Evidence) -> (out: Task_Sealed, code: Task_Code) {
+	ev := ev
 	if string(ev.question[:]) != task_text(&row.question) || ev.binding != row.binding {return {}, .Internal}
 	out.task, out.handover, out.created_at = row.task, row.handover, row.sealed_at
 	out.request, out.question_id, out.resume = row.request, row.question, ev.resume
