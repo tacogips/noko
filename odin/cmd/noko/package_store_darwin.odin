@@ -299,10 +299,18 @@ package_github_refusal :: proc(result: connector_github.Result) -> string {
 	return text if text != "" else pkglocal.GITHUB_FAILED
 }
 
-package_real_path :: proc(path: string) -> (string, bool) {
+package_real_path :: proc(path: string, missing: ^bool = nil) -> (string, bool) {
+	if missing != nil {missing^ = false}
+	if strings.index_byte(path, 0) >= 0 {return "", false}
+	name, name_error := strings.clone_to_cstring(path, context.temp_allocator)
+	if name_error != nil {return "", false}
 	buf: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(path, context.temp_allocator), raw_data(buf[:])) == nil {return "", false}
-	return strings.clone(string(cstring(raw_data(buf[:])))), true
+	if posix.realpath(name, raw_data(buf[:])) == nil {
+		if missing != nil {missing^ = posix.get_errno() == .ENOENT}
+		return "", false
+	}
+	resolved, copy_error := strings.clone(string(cstring(raw_data(buf[:]))))
+	return resolved, copy_error == nil
 }
 
 // NOKO_DB_PATH wins. Its existing parent is resolved once.

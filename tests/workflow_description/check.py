@@ -48,7 +48,7 @@ LAYOUT_NAME = "detail_refuses_damaged_layout_inside_its_transaction"
 LAYOUT_TEST = "catalog." + LAYOUT_NAME
 LAYOUT_FILE = "odin/catalog/detail_layout_darwin_test.odin"
 LAYOUT_PACKAGES = ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep",
-                   "definitioncli", "definitionretention", "workflowcli", "statestep", "cachepolicy")
+                   "definitioncli", "definitionretention", "workflowcli", "statestep", "cachepolicy", "stdoutprojection")
 # package, the tests selected at run time (none selects all), the exact count
 SUITES = ((PACKAGE, (), 9), ("odin/catalog", (LAYOUT_TEST,), 1))
 # The literal graph of replay/main.odin, spelled again here.
@@ -365,7 +365,8 @@ def model():
     # Each mutant edits a private copy of the production sources.
     for name, source, before, after, witness, expected in MUTANTS:
         tree = RUN / f"mutant-{name}"
-        for package in ("workflowdescription", "flowplan", "agentaccess", "datastep", "statestep", "cachepolicy"):
+        for package in ("workflowdescription", "flowplan", "agentaccess", "datastep", "statestep",
+                        "cachepolicy", "stdoutprojection"):
             (tree / "odin" / package).mkdir(parents=True)
             for item in sorted((ROOT / "odin" / package).glob("*.odin")):
                 if not item.name.endswith("_test.odin"):
@@ -1129,6 +1130,8 @@ def package_description(binary, base):
         require(read("usage", *args) == dict(installed, defaults={}), "usage working directory")
     read("inspect", "scoped", "--scope", "user", "--working-dir", "../project", code=1, error="catalog unavailable")
     read("usage", "scoped", "--scope", "project", code=1, error="catalog unavailable")
+    read("usage", "scoped", "--working-dir", "missing", "--scope", "project",
+         cwd=host.project, code=1, error="catalog unavailable")
     code, stdout, stderr = host.run("workflow", "inspect", "scoped.json", cwd=elsewhere)
     require((code, stdout.encode(), stderr) == (0, FILE_LINE, ""), "bare file inspect took the ID route")
     missing = str(base / "missing")

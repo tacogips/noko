@@ -21,8 +21,15 @@ Visible_Workflow_Host :: struct {
 }
 
 visible_workflow_init :: proc(h: ^Visible_Workflow_Host, caller: catalog.Caller, scope: workflowcli.Scope, working_dir := "") -> bool {
-	cwd, found := package_real_path(working_dir if working_dir != "" else ".")
-	if !found {return false}
+	project_missing := false
+	cwd, found := package_real_path(working_dir if working_dir != "" else ".", &project_missing)
+	if !found {
+		if working_dir == "" || !project_missing {return false}
+		// The user verifier still needs an existing cwd. The absent requested
+		// directory contributes no project scope, even from an installed cwd.
+		cwd, found = package_real_path(".")
+		if !found {return false}
+	}
 	home := ""
 	if typed := string(posix.getenv("HOME")); strings.has_prefix(typed, "/") {
 		if resolved, ok := package_real_path(typed); ok {home = resolved}
@@ -31,7 +38,7 @@ visible_workflow_init :: proc(h: ^Visible_Workflow_Host, caller: catalog.Caller,
 	h.env = {cwd, home, package_database_path(db, home)}
 	if (db != "" || home != "") && h.env.db_path == "" {return false}
 	ok: bool
-	h.paths, ok = pkglocal.visible_paths(h.env, scope != .Project, scope != .User)
+	h.paths, ok = pkglocal.visible_paths(h.env, scope != .Project, scope != .User && !project_missing)
 	if !ok {return false}
 	h.packages = {cwd = cwd, home = home}
 	h.caller = {read = caller.read, source = caller.source, author = caller.author, delete = caller.delete,
