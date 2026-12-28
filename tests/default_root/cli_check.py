@@ -10,7 +10,6 @@ with "FAIL case X: ..." on stderr. No network, provider or user data.
 """
 import json
 import os
-from contextlib import ExitStack
 from pathlib import Path
 import sqlite3
 import stat
@@ -466,6 +465,8 @@ def case_p():
 
 def case_q():
     """Default user reservations are created only by writes and survive reopen."""
+    from contextlib import ExitStack
+
     workflow = (b'{"format":"noko-local-v1","id":"demo","entryStepId":"s",'
                 b'"nodes":[{"id":"n","kind":"literal","text":"user"}],'
                 b'"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}')
