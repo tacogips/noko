@@ -63,7 +63,9 @@ def check_collection(vectors, work):
 
     run(work, "quint-check", [RAVEN, "quint", "check", MODEL])
     print(f"collection quint-bounded {work / 'quint-bounded.attempts.json'}", flush=True)
-    verify_quint(MODEL, "safe", 8, "safe", work, work, "quint-bounded", timeout=480)
+    # Use the shared solver timeout. Depth eight can outlast the former
+    # 480-second limit while Apalache is still checking invariants.
+    verify_quint(MODEL, "safe", 8, "safe", work, work, "quint-bounded")
     trace_dir = work / "traces"
     trace_dir.mkdir(mode=0o700)
     run(work, "quint-witnesses", ["quint", "test", MODEL, "--backend", "rust", "--match", "_run$", "--seed=12345",
