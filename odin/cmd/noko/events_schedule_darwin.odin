@@ -57,6 +57,7 @@ Ees_Directory :: struct {
 // and are released by ees_schedules_close before the command arena ends.
 Ees_Schedules :: struct {
 	rows:                [dynamic]Ees_Schedule,
+	topic_job:            Topic_Job_Slot,
 	store:               string, // borrows argv, empty without --routine-store
 	store_fd:            i32, // -1 when closed, open only while its lock is held
 	bound:               Ees_Directory, // the routine rows were read from this store
@@ -137,7 +138,6 @@ ees_routine_policy :: proc "contextless" (policy: routine.Policy) -> oc.Policy {
 }
 
 // The minute steps of a routine as a six field schedule in UTC.
-@(private = "file")
 ees_routine_spec :: proc(s: ^Ees_Schedules, r: routine.Record) -> (spec: sf.Spec, ok: bool) {
 	text: [32]u8
 	schedule := sch.parse(fmt.bprintf(text[:], "0 */%d * * * *", r.step_minutes)) or_return
@@ -150,12 +150,10 @@ ees_routine_spec :: proc(s: ^Ees_Schedules, r: routine.Record) -> (spec: sf.Spec
 }
 
 // Nothing fires for a time before the routine became active.
-@(private = "file")
 ees_routine_start :: proc "contextless" (watched: i64, r: routine.Record) -> i64 {
 	return max(watched, r.anchor_ms / 1000)
 }
 
-@(private = "file")
 ees_next_tag :: proc(s: ^Ees_Schedules) -> u32 {
 	s.last_tag += 1
 	return s.last_tag
@@ -485,11 +483,13 @@ ees_schedules_open :: proc(server: ^Ees_Server) -> (reason: string, exit: int) {
 		}
 	}
 	ees_locks(server, now, allocator)
+	if !topic_job_scheduler_open(server, now) {return "topic job scope refused", 1}
 	return "", 0
 }
 
 // Releases the rows and the store lock. store_fd must be -1 or open.
 ees_schedules_close :: proc(s: ^Ees_Schedules) {
+	topic_job_scheduler_close(&s.topic_job)
 	for &row in s.rows {
 		routinestore.destroy(&row.routine)
 	}
@@ -502,7 +502,6 @@ ees_schedules_close :: proc(s: ^Ees_Schedules) {
 }
 
 // The members of a routine payload, in the order a workflow is offered them.
-@(private = "file")
 ees_routine_payload :: proc(row: ^Ees_Schedule, second, fired_at: i64, out: ^evs.Writer) {
 	r := row.routine.record
 	member :: proc(out: ^evs.Writer, name, value: string) {
@@ -673,7 +672,7 @@ ees_routine_due :: proc(server: ^Ees_Server, now: i64) -> bool {
 // of the loop, which the caller has just freed.
 ees_schedules_pass :: proc(server: ^Ees_Server, allocator: mem.Allocator) {
 	s := &server.schedules
-	if server.tracker.stopped || hookintake.stop_requested() || (len(s.rows) == 0 && s.store == "") {
+	if server.tracker.stopped || hookintake.stop_requested() || (len(s.rows) == 0 && s.store == "" && !s.topic_job.lock.held) {
 		return
 	}
 	now := ees_now_second(s)
@@ -684,13 +683,20 @@ ees_schedules_pass :: proc(server: ^Ees_Server, allocator: mem.Allocator) {
 	   (time.tick_since(s.refreshed) >= EES_REFRESH || ees_routine_due(server, now)) {
 		_ = ees_refresh(server, now, allocator)
 	}
-	count := len(s.rows)
+	count := len(s.rows) + (1 if s.topic_job.lock.held else 0)
 	if count == 0 {
 		return
 	}
 	start := s.cursor % count
 	for step in 0 ..< count {
 		at := (start + step) % count
+		if at == len(s.rows) {
+			if topic_job_scheduler_pass(server, now, allocator) {
+				s.cursor = (at + 1) % count
+				return
+			}
+			continue
+		}
 		row := &s.rows[at]
 		if !ees_row_ticks(server, row) {
 			continue
@@ -707,4 +713,25 @@ ees_schedules_pass :: proc(server: ^Ees_Server, allocator: mem.Allocator) {
 			return
 		}
 	}
+}
+
+// Bypasses registry intake and hands exactly one pinned synthetic rule to the
+// same receipt writer used for the ordinary schedules.
+ees_offer_topic_job :: proc(server: ^Ees_Server, attempt: ^Topic_Job_Attempt,
+                            event: ^Topic_Job_Event, allocator: mem.Allocator) -> (Ees_Done, bool) {
+	run := &server.run
+	guard: Ees_Guard
+	_ = ees_guard_init(&guard, allocator)
+	run.job_attempt = attempt
+	run.agents.job_attempt = attempt
+	run.agents.tag = attempt.slot.tag
+	defer {
+		run.job_attempt = nil
+		run.agents.job_attempt = nil
+		run.agents.tag = 0
+	}
+	items, _, done := ees_process(run, {event.rule}, &event.doc, event.envelope, event.raw, &guard)
+	if done != .Ok {return done, false}
+	if len(items) != 1 || !topic_job_receipt_matches(items[0].receipt, event) {return .Uncertain, false}
+	return .Ok, !items[0].duplicate
 }
