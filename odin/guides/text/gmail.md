@@ -24,7 +24,11 @@ noko gmail attachment get --account NAME --message ID --id ID
 noko gmail labels --account "$ACCOUNT"
 ```
 
-## Mailbox changes
+## Notes
+
+For account sign-in, see `noko help google`. For draft and send commands, see `noko gmail --help`.
+
+### Mailbox changes
 
 Use `noko gmail mailbox OP [--account NAME] OPERANDS GRANT --confirm TARGET`.
 
