@@ -26,13 +26,15 @@ import tarfile
 import tempfile
 import time
 import traceback
-
-import control_vectors as cv
-import control_tables
-import control_workflows as cw
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+# State-step and combination checks also load this file by path.
+sys.path.insert(0, str(HERE))
+import control_vectors as cv  # noqa: E402
+import control_tables  # noqa: E402
+import control_workflows as cw  # noqa: E402
 
 # The harness of the command checks: private HOME, store and binary.
 _spec = importlib.util.spec_from_file_location("command_checks", ROOT / "tests" / "command_steps" / "check.py")
@@ -509,9 +511,9 @@ def process(binary, scratch):
 
     cs.collected_jobs(one, cases)
     for case in (cw.manifest_chains, cw.tracker_chains, cw.branches, cw.control_failures, cw.host_limits):
-        case(sys.modules[__name__], binary, scratch)
+        case(CONTROL_HARNESS, binary, scratch)
     if driver:
-        cw.replay(sys.modules[__name__], binary, scratch)
+        cw.replay(CONTROL_HARNESS, binary, scratch)
 
 
 # ---------------------------------------------------------------- records
@@ -569,7 +571,7 @@ def case_validate(noko, scratch):
                               timeout=TIMEOUT, stdin=subprocess.DEVNULL)
         expect(done.returncode != 0 and word in done.stderr,
                "a run without a store refuses %r %s" % (args, describe(done)))
-    cw.validate(sys.modules[__name__], h)
+    cw.validate(CONTROL_HARNESS, h)
 
 
 NODE_CASES = [
@@ -643,6 +645,12 @@ def main():
         sys.exit(__doc__)
     print("data_steps %s: %d checks, %d failures" % (mode, cs.checks, len(cs.failures)))
     sys.exit(1 if cs.failures else 0)
+
+
+CONTROL_HARNESS = SimpleNamespace(
+    cs=cs, TIMEOUT=TIMEOUT, MARKER=MARKER, canonical=canonical, literal=literal,
+    data=data, chain=chain, write_plan=write_plan, run_plan=run_plan, gather_output=gather_output,
+)
 
 
 if __name__ == "__main__":
