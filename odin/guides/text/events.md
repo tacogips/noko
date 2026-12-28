@@ -17,7 +17,7 @@ noko events schedules inspect|cancel ID [--output json|jsonl|text|table]
 noko events validate [--scope user|project|auto|all] [--output json|jsonl|text|table]
 noko events emit SOURCE_ID --event-file PATH [--file PATH] [--dry-run|--read-only] [OPTIONS]
 noko events emit SOURCE_ID --scope project|user --redispatch RECEIPT_ID --retry-key KEY [OPTIONS]
-noko events serve [--limit N] [--dry-run|--read-only] [OPTIONS]
+noko events serve [--limit N] [--dry-run|--read-only] [--source-grants] [OPTIONS]
 noko events list --local-root BASE [OPTIONS]
 noko events list --local-root BASE --receipt-id ID [--read-only] [--output json]
 noko events replies --local-root BASE [OPTIONS]
@@ -29,6 +29,47 @@ noko events replies --local-root BASE [OPTIONS]
 noko events init --store "$ROOT" --instance "$INSTANCE"
 noko events validate --output json
 ```
+
+## Offline sources
+
+`events serve --source-grants` reads the private `source-grants.json` beside the resolved
+`events.json`. Each grant names one configured source and includes the lowercase SHA-256
+of the exact `events.json` bytes. A file-change source with id `watch` and path `incoming`
+can use the following grant. Replace the digest with the output of
+`shasum -a 256 "$ROOT/events.json"`.
+
+```json
+{
+  "version": 1,
+  "grants": [{
+    "source_id": "watch",
+    "adapter": "file-change",
+    "path": "incoming",
+    "config_sha256": "REPLACE_WITH_EVENTS_JSON_DIGEST"
+  }]
+}
+```
+
+Create `incoming` inside the event root with mode 0700 and watch files with mode 0600.
+The first scan establishes a silent baseline. Later scans report created, changed and
+deleted relative paths. An identical replacement is silent.
+
+The recorded adapters are `telegram`, `discord`, `slack`, `matrix` and `webhooky`.
+Replace the grant's `path` with an opaque local `account` and a `recording` path relative to
+the private `recordings` directory. Chat and Matrix use JSONL poll pages with
+`source_id`, `adapter`, `account`, the configured `channel` when present, `since`, and
+`next`. Use JSON null for the initial `since`. Chat pages carry a `messages` array of
+normalized messages. Matrix pages carry the sync object as `payload`. The first Matrix
+sync establishes its cursor. Webhooky reads relay records with integer `t`, `payload`,
+and optional boolean `fetched`. Each complete line ends with a line feed.
+
+A source grant permits reading the specified local input and submitting observations to
+its configured rules. Agent workflows still require the separate launch grant. One
+writer per source retains its cursor and pending observations in `sources.v1`. Keep that
+directory with `receipts.jsonl` during maintenance. Append to recordings without
+rewriting their consumed bytes. If a possible local start lacks a receipt, keep the
+pending state for reconciliation. A changed grant or configuration requires fresh
+admission. Both read-only options keep source progress in memory.
 
 ## Notes
 

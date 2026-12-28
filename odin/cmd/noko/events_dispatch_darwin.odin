@@ -522,5 +522,15 @@ ees_dispatch :: proc(
 	if room := ees_local_room(log, guard, receipt, session); room != .Ok {
 		return {held = room}
 	}
-	return ees_dispatch_local(&prepared, session)
+	if !ees_source_effect(run, log) do return {stopped = true}
+	if !ees_source_mark(run, receipt.receipt_id, true, ees_guard_allocator(guard)) do return {held = .Uncertain}
+	if !ees_source_effect(run, log) {
+		if !ees_source_mark(run, receipt.receipt_id, false, ees_guard_allocator(guard)) do return {held = .Uncertain}
+		return {stopped = true}
+	}
+	result := ees_dispatch_local(&prepared, session)
+	if !result.ran && !ees_source_mark(run, receipt.receipt_id, false, ees_guard_allocator(guard)) {
+		return {held = .Uncertain}
+	}
+	return result
 }

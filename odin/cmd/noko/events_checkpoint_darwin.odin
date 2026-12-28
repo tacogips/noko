@@ -1,0 +1,259 @@
+#+build darwin
+package main
+
+import "core:crypto"
+import "core:mem"
+import "core:sys/posix"
+import evs "../../eventsserve"
+
+EES_SOURCE_STATE_MAX :: 24 * 1024 * 1024
+EES_SOURCE_BYTES_MAX :: 96 * 1024 * 1024
+
+Ees_Position :: struct {
+	offset, generation: i64,
+	token, prefix, inventory: string,
+}
+
+Ees_Checkpoint :: struct {
+	position, candidate: Ees_Position,
+	events: [dynamic]string,
+	head: int,
+	batch, marker, rules: string,
+}
+
+Ees_Source_Store :: struct {
+	lock: i32,
+	lock_info, state_info: posix.stat_t,
+	dir: i32, // borrowed from the host
+	key: [65]u8,
+	lock_name: [70]u8,
+	data: []u8, // exact owned allocation
+	binding: evs.Digest,
+}
+
+@(private = "file")
+ees_position_write :: proc(w: ^evs.Writer, p: Ees_Position) {
+	evs.put(w, `{"offset":`)
+	evs.put_integer(w, p.offset)
+	evs.put(w, `,"generation":`)
+	evs.put_integer(w, p.generation)
+	evs.put(w, `,"token":`)
+	evs.put_quoted(w, p.token)
+	evs.put(w, `,"prefix":`)
+	evs.put_quoted(w, p.prefix)
+	evs.put(w, `,"inventory":`)
+	evs.put_quoted(w, p.inventory)
+	evs.put(w, "}")
+}
+
+@(private = "file")
+ees_position_read :: proc(d: ^evs.Doc, at: int) -> (p: Ees_Position, ok: bool) {
+	if d.nodes[at].count != 5 do return
+	offset := evs.member_of_kind(d, at, "offset", .Number) or_return
+	generation := evs.member_of_kind(d, at, "generation", .Number) or_return
+	token := evs.member_of_kind(d, at, "token", .String) or_return
+	prefix := evs.member_of_kind(d, at, "prefix", .String) or_return
+	inventory := evs.member_of_kind(d, at, "inventory", .String) or_return
+	p.offset = evs.parse_integer(d.nodes[offset].text) or_return
+	p.generation = evs.parse_integer(d.nodes[generation].text) or_return
+	p.token, p.prefix, p.inventory = d.nodes[token].text, d.nodes[prefix].text, d.nodes[inventory].text
+	if p.offset < 0 || p.generation < 0 || len(p.token) > evs.MAX_SOURCE_TOKEN ||
+	   len(p.prefix) != (64 if p.offset > 0 else 0) {
+	   return
+	}
+	return p, true
+}
+
+// A new state has no committed observations. The checksum covers the exact
+// bytes following it; version and binding are checked before recovery.
+ees_checkpoint :: proc(s: ^Ees_Source_Store, a: mem.Allocator) -> (cp: Ees_Checkpoint, ok: bool) {
+	if s.data == nil do return {}, true
+	if len(s.data) <= 65 || s.data[64] != '\n' do return
+	body := s.data[65:]
+	checksum := evs.digest_text(evs.digest_bytes(body))
+	if string(s.data[:64]) != string(checksum[:]) do return
+	d := evs.parse(body, a, evs.MAX_CONFIG_DEPTH) or_return
+	if d.nodes[0].kind != .Object || d.nodes[0].count != 9 do return
+	version := evs.member_of_kind(&d, 0, "version", .Number) or_return
+	key := evs.digest_text(s.binding)
+	if d.nodes[version].text != "1" || evs.source_text(&d, 0, "binding") != string(key[:]) do return
+	position := evs.member_of_kind(&d, 0, "position", .Object) or_return
+	candidate := evs.member_of_kind(&d, 0, "candidate", .Object) or_return
+	cp.position = ees_position_read(&d, position) or_return
+	cp.candidate = ees_position_read(&d, candidate) or_return
+	batch := evs.member_of_kind(&d, 0, "batch", .String) or_return
+	marker := evs.member_of_kind(&d, 0, "marker", .String) or_return
+	rules := evs.member_of_kind(&d, 0, "rules", .String) or_return
+	cp.batch, cp.marker, cp.rules = d.nodes[batch].text, d.nodes[marker].text, d.nodes[rules].text
+	events := evs.member_of_kind(&d, 0, "events", .Array) or_return
+	head := evs.member_of_kind(&d, 0, "head", .Number) or_return
+	index := evs.parse_integer(d.nodes[head].text) or_return
+	count := d.nodes[events].count
+	if index < 0 || index > i64(count) || (cp.marker != "" && index == i64(count)) do return
+	if cp.batch == "" && (cp.candidate != {} || count != 0 || cp.marker != "" || cp.rules != "") do return
+	if cp.batch != "" && (len(cp.batch) != 64 || cp.rules == "") do return
+	cp.head = int(index)
+	cp.events = make([dynamic]string, a)
+	if reserve(&cp.events, count) != nil do return
+	for i := d.nodes[events].first; i != 0; i = d.nodes[i].sibling {
+		if d.nodes[i].kind != .String || len(d.nodes[i].text) > evs.MAX_ENVELOPE_BYTES do return
+		append(&cp.events, d.nodes[i].text)
+	}
+	return cp, true
+}
+
+@(private = "file")
+ees_checkpoint_wire :: proc(s: ^Ees_Source_Store, cp: Ees_Checkpoint, a: mem.Allocator) -> (wire: []u8, ok: bool) {
+	w := evs.writer(a, EES_SOURCE_STATE_MAX)
+	evs.put(&w, "0000000000000000000000000000000000000000000000000000000000000000\n")
+	evs.put(&w, `{"version":1,"binding":`)
+	key := evs.digest_text(s.binding)
+	evs.put_quoted(&w, string(key[:]))
+	evs.put(&w, `,"position":`)
+	ees_position_write(&w, cp.position)
+	evs.put(&w, `,"candidate":`)
+	ees_position_write(&w, cp.candidate)
+	evs.put(&w, `,"head":`)
+	evs.put_integer(&w, i64(cp.head))
+	evs.put(&w, `,"batch":`)
+	evs.put_quoted(&w, cp.batch)
+	evs.put(&w, `,"marker":`)
+	evs.put_quoted(&w, cp.marker)
+	evs.put(&w, `,"rules":`)
+	evs.put_quoted(&w, cp.rules)
+	evs.put(&w, `,"events":[`)
+	for event, i in cp.events {
+		if i != 0 do evs.put(&w, ",")
+		evs.put_quoted(&w, event)
+	}
+	evs.put(&w, "]}")
+	if w.failed do return
+	hash := evs.digest_text(evs.digest_bytes(w.bytes[65:]))
+	copy(w.bytes[:64], hash[:])
+	return w.bytes[:], true
+}
+
+ees_checkpoint_current :: proc(store: ^Ees_Source_Store) -> bool {
+	if store.lock < 0 do return true
+	if !ees_file_stable(store.dir, cstring(&store.lock_name[0]), store.lock, store.lock_info) do return false
+	state: posix.stat_t
+	result := posix.fstatat(posix.FD(store.dir), cstring(&store.key[0]), &state, {.SYMLINK_NOFOLLOW})
+	if store.data == nil do return result != .OK && posix.errno() == .ENOENT
+	return result == .OK && rd_same_snapshot(state, store.state_info)
+}
+
+ees_checkpoint_save :: proc(host: ^Ees_Sources, store: ^Ees_Source_Store, cp: Ees_Checkpoint, a: mem.Allocator) -> bool {
+	wire := ees_checkpoint_wire(store, cp, a) or_return
+	if len(wire) > EES_SOURCE_BYTES_MAX - (host.bytes - len(store.data)) do return false
+	saved, err := make([]u8, len(wire), host.allocator)
+	if err != nil do return false
+	published := false
+	defer if !published do delete(saved, host.allocator)
+	copy(saved, wire)
+	if !host.read_only && (!ees_checkpoint_current(store) || !ees_checkpoint_write(store, saved)) do return false
+	host.bytes += len(saved) - len(store.data)
+	delete(store.data, host.allocator)
+	store.data = saved
+	published = true
+	return true
+}
+
+@(private = "file")
+ees_checkpoint_write :: proc(store: ^Ees_Source_Store, data: []u8) -> bool {
+	random: [16]u8
+	crypto.rand_bytes(random[:])
+	digest := evs.digest_text(evs.digest_bytes(random[:]))
+	name: [70]u8
+	copy(name[:], ".tmp-")
+	copy(name[5:], digest[:])
+	tmp := cstring(&name[0])
+	dir := posix.FD(store.dir)
+	fd := posix.openat(dir, tmp, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {.IRUSR, .IWUSR})
+	if fd < 0 do return false
+	written := rd_write(i32(fd), data) && rd_sync(i32(fd))
+	closed := posix.close(fd) == .OK
+	if !written || !closed || posix.renameat(dir, tmp, dir, cstring(&store.key[0])) != .OK {
+		_ = posix.unlinkat(dir, tmp, {})
+		return false
+	}
+	return posix.fstatat(dir, cstring(&store.key[0]), &store.state_info, {.SYMLINK_NOFOLLOW}) == .OK && rd_sync(store.dir)
+}
+
+ees_checkpoint_open :: proc(host: ^Ees_Sources, source: ^Ees_Reader, a: mem.Allocator) -> bool {
+	store := &source.store
+	store.dir, store.lock = host.dir, -1
+	key := evs.digest_text(evs.digest_fields({source.binding.id}))
+	copy(store.key[:], key[:])
+	copy(store.lock_name[:], key[:])
+	copy(store.lock_name[64:], ".lock")
+	if host.dir < 0 do return true
+	dir := posix.FD(host.dir)
+	if !host.read_only {
+		store.lock = i32(posix.openat(dir, cstring(&store.lock_name[0]),
+			{.RDWR, .CREAT, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {.IRUSR, .IWUSR}))
+		if store.lock < 0 || !ees_source_lock(store.lock) ||
+		   posix.fstat(posix.FD(store.lock), &store.lock_info) != .OK || !ees_file_stable(store.dir, cstring(&store.lock_name[0]), store.lock, store.lock_info) {
+		   return false
+		}
+	}
+	name := cstring(&store.key[0])
+	fd := i32(posix.openat(dir, name, {.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}, {}))
+	if fd < 0 do return posix.errno() == .ENOENT
+	if posix.fstat(posix.FD(fd), &store.state_info) != .OK {
+		_ = posix.close(posix.FD(fd))
+		return false
+	}
+	wire := ees_read_stable_config(store.dir, fd, name, EES_SOURCE_STATE_MAX, a) or_return
+	named: posix.stat_t
+	if posix.fstatat(dir, name, &named, {.SYMLINK_NOFOLLOW}) != .OK || !rd_same_snapshot(named, store.state_info) do return false
+	if len(wire) == 0 || len(wire) > EES_SOURCE_BYTES_MAX - host.bytes do return false
+	data, err := make([]u8, len(wire), host.allocator)
+	if err != nil do return false
+	copy(data, wire)
+	store.data = data
+	host.bytes += len(wire)
+	_, valid := ees_checkpoint(store, a)
+	return valid
+}
+
+foreign import source_lib "system:c"
+foreign source_lib {
+	@(private = "file", link_name = "flock")
+	ees_source_flock :: proc "c" (fd: i32, op: i32) -> i32 ---
+}
+
+@(private = "file")
+ees_source_lock :: proc(fd: i32) -> bool {
+	for {
+		if ees_source_flock(fd, 2 | 4) == 0 do return true
+		if posix.errno() != .EINTR do return false
+	}
+}
+
+// Validate the representation of this adapter's committed and pending
+// positions before doing any I/O based on the recovered values.
+ees_checkpoint_shape :: proc(reader: ^Ees_Reader, cp: ^Ees_Checkpoint) -> bool {
+	if !ees_checkpoint_position_valid(reader.binding.adapter, cp.position) do return false
+	if cp.batch == "" do return true
+	if !ees_checkpoint_position_valid(reader.binding.adapter, cp.candidate) do return false
+	if reader.binding.adapter == .File_Change {
+		return cp.candidate.generation > cp.position.generation &&
+			cp.candidate.generation - cp.position.generation == 1
+	}
+	return cp.candidate.offset > cp.position.offset &&
+		(reader.binding.adapter == .Webhooky || cp.candidate.token != cp.position.token)
+}
+
+@(private = "file")
+ees_checkpoint_position_valid :: proc(adapter: evs.Source_Adapter, p: Ees_Position) -> bool {
+	if adapter == .File_Change {
+		return p.offset == 0 && p.token == "" && p.prefix == "" &&
+			(p.inventory != "") == (p.generation > 0)
+	}
+	if p.generation != 0 || p.inventory != "" do return false
+	if (adapter == .Webhooky || p.offset == 0) != (p.token == "") do return false
+	for byte in transmute([]u8)p.prefix {
+		if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') do return false
+	}
+	return true
+}

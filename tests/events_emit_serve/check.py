@@ -10,6 +10,7 @@ sockets. Standard library only.
 """
 import atexit
 import hashlib
+import fcntl
 import http.client
 import json
 import os
@@ -289,8 +290,447 @@ class Server:
         assert out == (b'{"stopped":true}\n' if code == 0 else b""), (out, err)
         return err
 
+    def stop(self):
+        self.process.send_signal(signal.SIGTERM)
+        return self.finish()
+
     def close(self):
         owned.reap([self.process], grace=0.0)
+
+
+def source_grant(fx, sources, grants, rules=None):
+    configuration = compact({"sources": sources, "rules": rules or [Fixture.rule("r1", "local-demo")]})
+    put(fx.events / "events.json", configuration)
+    digest = hashlib.sha256(configuration).hexdigest()
+    put(fx.events / "source-grants.json", compact({
+        "version": 1, "grants": [dict(row, config_sha256=digest) for row in grants]}))
+
+
+def source_fixtures(binary):
+    fx = Fixture(binary, "source-file")
+    assert fx.command("events", "serve", "--source-grants", "--help")[0] == 0
+    assert fx.command("events", "emit", "hook", "--source-grants", "--help")[0] == 2
+    source_grant(fx, [{"id": "hook", "kind": "file-change", "path": "Recordings"}],
+                 [{"source_id": "hook", "adapter": "file-change", "path": "Recordings"}])
+    mkdir(fx.events / "Recordings")
+    code, _, error = fx.command("events", "serve", "--source-grants")
+    assert code == 1 and b"offline source admission refused" in error
+    watched = mkdir(fx.events / "watched")
+    sample = watched / "sample"
+    removed = watched / "a-removed"
+    put(sample, b"original")
+    put(removed, b"remove later")
+    source_grant(fx, [{"id": "hook", "kind": "file-change", "path": "watched"}],
+                 [{"source_id": "hook", "adapter": "file-change", "path": "watched"}])
+    manual = Server(fx, "--limit", "1")
+    try:
+        assert manual.event("manual-control")[1]["receipts"][0]["outcome"]["kind"] == "dispatched"
+        manual.finish()
+    finally:
+        manual.close()
+    server = Server(fx, "--source-grants", "--limit", "1")
+    try:
+        source_wait(server, "silent file baseline",
+                    lambda: source_state(fx, "hook").get("position", {}).get("generation") == 1)
+        old = sample.stat()
+        replacement = watched / "replacement"
+        put(replacement, b"replaced")
+        os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+        os.replace(replacement, sample)
+        server.finish()
+    finally:
+        server.close()
+    control, change = map(json.loads, fx.log.read_bytes().splitlines())
+    assert control["event_id"] == "manual-control"
+    assert change["envelope"]["payload"] == {"path": "sample"}, change
+    assert change["rule_id"] == "r1" and change["outcome"]["kind"] == "dispatched", change
+
+    # The unchanged replacement shares a scan with two real changes.
+    same = watched / "temporary"
+    put(same, sample.read_bytes())
+    os.replace(same, sample)
+    removed.unlink()
+    put(watched / "z-added", b"new")
+    server = Server(fx, "--source-grants", "--limit", "2")
+    try:
+        server.finish()
+    finally:
+        server.close()
+    rows = list(map(json.loads, fx.log.read_bytes().splitlines()))
+    assert [row["envelope"]["payload"]["path"] for row in rows[2:]] == ["a-removed", "z-added"]
+    position = source_state(fx, "hook")["position"]
+    assert position["generation"] == 3
+    assert [entry[0] for entry in json.loads(position["inventory"])] == ["sample", "z-added"]
+
+    server = Server(fx, "--source-grants")
+    previous = fx.base / "previous-events"
+    try:
+        os.rename(fx.events, previous)
+        fx.events.symlink_to(previous)
+        put(previous / "watched" / "stray", b"outside the admitted root")
+        assert owned.read_line(server.process.stderr, 12) == b"noko: events serve: offline source authority changed\n"
+        assert server.event("manual-after-swap")[0] == 200
+        server.stop()
+    finally:
+        server.close()
+        if fx.events.is_symlink():
+            fx.events.unlink()
+            os.rename(previous, fx.events)
+    assert source_state(fx, "hook")["position"] == position
+    assert len(fx.log.read_bytes().splitlines()) == 5
+    os.rename(watched, fx.events / "previous-watch")
+    watched.symlink_to(fx.events / "previous-watch")
+    code, _, error = fx.command("events", "serve", "--source-grants")
+    assert code == 1 and b"offline source admission refused" in error
+
+
+def source_state_path(fx, ident):
+    name = hashlib.sha256(len(ident.encode()).to_bytes(8, "big") + ident.encode()).hexdigest()
+    return fx.events / "sources.v1" / name
+
+
+def source_state(fx, ident):
+    path = source_state_path(fx, ident)
+    if not path.exists():
+        return {}
+    digest, body = path.read_bytes().split(b"\n", 1)
+    assert hashlib.sha256(body).hexdigest().encode() == digest
+    return json.loads(body)
+
+
+def source_wait(server, what, probe):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        value = probe()
+        if value:
+            return value
+        assert server.process.poll() is None, (what, server.process.returncode)
+        time.sleep(0.04)
+    raise AssertionError(what)
+
+
+def poll_source(ident, adapter="slack", channel="room"):
+    value = {"id": ident, "kind": adapter, "base_url": "https://recorded.invalid",
+             "token_env": f"SYNTHETIC_{ident.upper()}", "cursor_path": ident + ".cursor"}
+    if adapter in ("slack", "discord"):
+        value["channel"] = channel
+    return value
+
+
+def poll_grant(ident, adapter):
+    return {"source_id": ident, "adapter": adapter, "account": ident + "-account", "recording": ident + ".jsonl"}
+
+
+def chat_page(ident, since, next_, ids, channel="room", adapter="slack", account=None):
+    return compact({"source_id": ident, "adapter": adapter, "account": account or ident + "-account",
+                    "channel": channel, "since": since, "next": next_,
+                    "messages": [{"platform": adapter, "channel": channel, "message_id": item,
+                                  "author_id": "person", "author_is_bot": False, "text": item,
+                                  "mentions": []} for item in ids]}) + b"\n"
+
+
+def append_record(file, data):
+    with file.open("ab", buffering=0) as stream:
+        assert stream.write(data) == len(data)
+        os.fsync(stream.fileno())
+
+
+def source_recordings(binary):
+    fx = Fixture(binary, "source-records")
+    folder = mkdir(fx.events / "recordings")
+    first, second = folder / "hook.jsonl", folder / "other.jsonl"
+    one = chat_page("hook", None, "A", ["same"])
+    two = chat_page("other", None, "B", ["same"], channel="other-room")
+    put(first, one)
+    put(second, two)
+    sources = [poll_source("hook"), poll_source("other", channel="other-room")]
+    grants = [poll_grant("hook", "slack"), poll_grant("other", "slack")]
+    rules = [Fixture.rule("r1", "local-demo"), Fixture.rule("r2", "local-demo"),
+             dict(Fixture.rule("r3", "local-demo"), source="other")]
+    source_grant(fx, sources, grants, rules)
+    put(fx.log, b"")
+    # A real competing receipt writer keeps both pages pending. The source
+    # checkpoint exposes the observation barrier independently of the log.
+    with fx.log.open("r+b") as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX)
+        server = Server(fx, "--source-grants")
+        try:
+            for ident in ("hook", "other"):
+                pending = source_wait(server, f"{ident} pending", lambda: source_state(fx, ident).get("batch"))
+                assert pending and source_state(fx, ident)["position"]["offset"] == 0
+            assert fx.log.read_bytes() == b""
+            exit_, _, error = fx.command("events", "serve", "--source-grants")
+            assert exit_ == 1 and b"offline source admission refused" in error
+            server.stop()
+        finally:
+            server.close()
+    server = Server(fx, "--source-grants", "--limit", "2")
+    try:
+        server.finish()
+    finally:
+        server.close()
+    rows = list(map(json.loads, fx.log.read_bytes().splitlines()))
+    assert sorted((r["event_id"], r["rule_id"]) for r in rows) == [
+        ("hook:same", "r1"), ("hook:same", "r2"), ("other:same", "r3")]
+    assert all(r["outcome"]["kind"] == "dispatched" for r in rows)
+    assert source_state(fx, "hook")["position"]["offset"] == len(one)
+    assert source_state(fx, "other")["position"]["offset"] == len(two)
+
+    overlap = chat_page("hook", "A", "C", ["same", "fresh"])
+    append_record(first, overlap)
+    append_record(second, chat_page("other", "B", "D", ["bad"], channel="other-room", account="wrong"))
+    server = Server(fx, "--source-grants", "--limit", "1")
+    try:
+        server.finish()
+    finally:
+        server.close()
+    rows = list(map(json.loads, fx.log.read_bytes().splitlines()))
+    assert [(r["event_id"], r["rule_id"]) for r in rows[3:]] == [("hook:fresh", "r1"), ("hook:fresh", "r2")]
+    assert source_state(fx, "hook")["position"]["prefix"] == hashlib.sha256(one + overlap).hexdigest()
+    assert source_state(fx, "other")["position"]["token"] == "B"
+
+    server = Server(fx, "--source-grants")
+    try:
+        assert server.request("GET", "/healthz") == (200, {"ok": True})
+        server.stop()
+    finally:
+        server.close()
+    assert len(fx.log.read_bytes().splitlines()) == 5
+
+
+def source_relay_and_matrix(binary):
+    fx = Fixture(binary, "source-relay-matrix")
+    folder = mkdir(fx.events / "recordings")
+    relay, matrix = folder / "hook.jsonl", folder / "matrix.jsonl"
+    discarded = b'{"t":1,"fetched":true,"payload":{}}\n'
+    put(relay, discarded)
+    def sync(since, next_, rooms):
+        return compact({"source_id": "matrix", "adapter": "matrix", "account": "matrix-account",
+                        "since": since, "next": next_, "payload": {"rooms": {"join": rooms}}}) + b"\n"
+    def room(*events):
+        return {"timeline": {"events": list(events)}}
+    historic = sync(None, "old", {"a": room({"event_id": "historic"})})
+    put(matrix, historic)
+    source_grant(fx, [{"id": "hook", "kind": "webhooky", "fetchUuid": "relay-test", "network": True},
+                      poll_source("matrix", "matrix")],
+                 [poll_grant("hook", "webhooky"), poll_grant("matrix", "matrix")],
+                 [Fixture.rule("r1", "local-demo"), dict(Fixture.rule("r2", "local-demo"), source="matrix")])
+    server = Server(fx, "--source-grants", "--limit", "2")
+    try:
+        source_wait(server, "first sync", lambda: source_state(fx, "matrix").get("position", {}).get("token") == "old")
+        source_wait(server, "filtered relay",
+                    lambda: source_state(fx, "hook").get("position", {}).get("offset") == len(discarded))
+        assert not fx.log.exists()
+        raw = '{"t":-3,"payload":{"text":"雪","n":1}}\r\n'.encode()
+        cut = raw.index("雪".encode()) + 1
+        append_record(relay, raw[:cut])
+        assert server.request("GET", "/healthz") == (200, {"ok": True})
+        assert not fx.log.exists()
+        append_record(relay, raw[cut:])
+        source_wait(server, "relay receipt", lambda: fx.log.exists() and fx.log.stat().st_size)
+        duplicate = '{"payload":{"n":1,"text":"雪"},"t":-3}\n'.encode()
+        append_record(relay, duplicate)
+        source_wait(server, "duplicate settles without taking the remaining limit",
+                    lambda: source_state(fx, "hook").get("position", {}).get("offset")
+                    == len(discarded + raw + duplicate))
+        append_record(matrix, sync("old", "new", {"z": room({"body": "last"}),
+                                                  "a": room({"event_id": "$first"})}))
+        server.finish()
+    finally:
+        server.close()
+    pending = source_state(fx, "matrix")
+    assert pending["head"] == 1 and pending["position"]["token"] == "old"
+    server = Server(fx, "--source-grants", "--limit", "1")
+    try:
+        server.finish()
+    finally:
+        server.close()
+    assert source_state(fx, "matrix")["position"]["token"] == "new"
+    rows = list(map(json.loads, fx.log.read_bytes().splitlines()))
+    key = hashlib.sha256('{"n":1,"text":"雪"}.-3'.encode()).hexdigest()
+    assert [item["envelope"]["source_id"] for item in rows] == ["hook", "matrix", "matrix"]
+    assert rows[0]["event_id"] == "hook:" + key and rows[0]["envelope"]["occurred_at"] == -3
+    assert rows[1]["event_id"] == "matrix:$first" and rows[2]["event_id"].startswith("matrix:missing:")
+    assert [row["envelope"]["payload"]["room_id"] for row in rows[1:]] == ["a", "z"]
+
+    for flag in ("--read-only", "--dry-run"):
+        check = Fixture(binary, "source-isolation")
+        rec = mkdir(check.events / "recordings") / "hook.jsonl"
+        put(rec, chat_page("hook", None, "a", ["only"]))
+        source_grant(check, [poll_source("hook")], [poll_grant("hook", "slack")])
+        before = tree(check.home, check.store, check.config, check.tmp)
+        server = Server(check, "--source-grants", flag, "--limit", "1")
+        try:
+            server.finish()
+        finally:
+            server.close()
+        assert tree(check.home, check.store, check.config, check.tmp) == before
+
+
+def source_collision_and_filters(binary):
+    fx = Fixture(binary, "source-collision")
+    folder = mkdir(fx.events / "recordings")
+    put(folder / "hook.jsonl", chat_page("hook", None, "cursor", ["duplicate"]))
+    sources = [poll_source("hook")]
+    grants = [poll_grant("hook", "slack")]
+    only_existing = [Fixture.rule("r1", "local-demo")]
+    source_grant(fx, sources, grants, only_existing)
+    ordinary = Server(fx, "--limit", "1")
+    try:
+        assert ordinary.event("hook:duplicate")[0] == 200
+        ordinary.finish()
+    finally:
+        ordinary.close()
+    manual_log = fx.log.read_bytes()
+    source_grant(fx, sources, grants, [Fixture.rule("r0", "local-demo"), *only_existing])
+    server = Server(fx, "--source-grants")
+    try:
+        assert owned.read_line(server.process.stderr, 12) == b"noko: events serve: offline source suspended\n"
+        server.stop()
+    finally:
+        server.close()
+    assert fx.log.read_bytes() == manual_log, "collision with the second rule allowed the first to launch"
+    assert source_state(fx, "hook")["position"]["offset"] == 0
+
+    fx = Fixture(binary, "source-provider-filters")
+    folder = mkdir(fx.events / "recordings")
+    discord = json.loads(chat_page("hook", None, "D", ["bot", "self", "ignored", "ok"], adapter="discord"))
+    for message in discord["messages"]:
+        ident = message["message_id"]
+        message["author_is_bot"] = ident == "bot"
+        message["author_id"] = "app" if ident == "self" else "person"
+        message["mentions"] = [] if ident == "ignored" else ["app"]
+    put(folder / "hook.jsonl", compact(discord) + b"\n")
+    tele = json.loads(chat_page("tele", None, "T", ["telegram"], adapter="telegram"))
+    del tele["channel"]
+    put(folder / "tele.jsonl", compact(tele) + b"\n")
+    discord_source = dict(poll_source("hook", "discord"), ignore_bots=True, ignore_self=True,
+                          require_mention=True, bot_application_id="app")
+    source_grant(fx, [discord_source, poll_source("tele", "telegram")],
+                 [poll_grant("hook", "discord"), poll_grant("tele", "telegram")],
+                 [Fixture.rule("r1", "local-demo"), dict(Fixture.rule("r2", "local-demo"), source="tele")])
+    server = Server(fx, "--source-grants", "--limit", "2")
+    try:
+        server.finish()
+    finally:
+        server.close()
+    assert sorted(json.loads(line)["event_id"] for line in fx.log.read_bytes().splitlines()) == ["hook:ok", "tele:telegram"]
+
+
+def source_marker_recovery(binary):
+    fx = Fixture(binary, "source-uncertain-local")
+    folder = mkdir(fx.events / "recordings")
+    page = chat_page("hook", None, "A", ["uncertain"])
+    put(folder / "hook.jsonl", page)
+    source_grant(fx, [poll_source("hook")], [poll_grant("hook", "slack")])
+    put(fx.log, b"")
+    with fx.log.open("r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        server = Server(fx, "--source-grants")
+        try:
+            source_wait(server, "observation before a launch", lambda: source_state(fx, "hook").get("batch"))
+            server.stop()
+        finally:
+            server.close()
+    state = source_state(fx, "hook")
+    # This is the durable state at the cut between writing the local marker
+    # and learning whether the run started. No producer bypasses serve.
+    state["marker"] = receipt_id("hook", "hook:uncertain", "r1")
+    body = compact(state)
+    put(source_state_path(fx, "hook"), hashlib.sha256(body).hexdigest().encode() + b"\n" + body)
+    server = Server(fx, "--source-grants")
+    try:
+        assert owned.read_line(server.process.stderr, 12) == b"noko: events serve: offline source suspended\n"
+        server.stop()
+    finally:
+        server.close()
+    assert fx.log.read_bytes() == b"" and source_state(fx, "hook")["position"]["offset"] == 0
+    assert source_state(fx, "hook")["marker"] == state["marker"]
+
+    # In this fixture the manual request supplies the single known run.
+    # Recovery can then verify a matching receipt under the receipt lock.
+    payload = json.loads(page)["messages"][0]
+    server = Server(fx, "--limit", "1")
+    try:
+        code, reply = server.request("POST", "/events/emit",
+                                     compact({"source_id": "hook", "event_id": "hook:uncertain", "payload": payload}))
+        assert code == 200 and reply["receipts"][0]["outcome"]["kind"] == "dispatched", reply
+        server.finish()
+    finally:
+        server.close()
+    durable = fx.log.read_bytes()
+    server = Server(fx, "--source-grants")
+    try:
+        source_wait(server, "matching receipt completes the recovered head",
+                    lambda: source_state(fx, "hook")["position"]["offset"] == len(page))
+        server.stop()
+    finally:
+        server.close()
+    assert fx.log.read_bytes() == durable
+    assert source_state(fx, "hook")["marker"] == ""
+
+    paused = Fixture(binary, "source-paused")
+    source_grant(paused, [{"id": "hook", "kind": "file-change", "path": "absent", "paused": True}],
+                 [{"source_id": "hook", "adapter": "file-change", "path": "absent"}])
+    server = Server(paused, "--source-grants", "--limit", "1")
+    try:
+        assert server.event("manual-while-paused")[0] == 200
+        server.finish()
+    finally:
+        server.close()
+    assert not (paused.events / "sources.v1").exists()
+
+
+def source_revocation(binary):
+    fx = Fixture(binary, "source-revocation")
+    folder = mkdir(fx.events / "recordings")
+    row = chat_page("hook", None, "A", ["held"])
+    put(folder / "hook.jsonl", row)
+    source_grant(fx, [poll_source("hook")], [poll_grant("hook", "slack")])
+    put(fx.log, b"")
+    with fx.log.open("r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        server = Server(fx, "--source-grants", "--runtime-environment-channel", "stdin", stdin=subprocess.PIPE)
+        try:
+            source_wait(server, "head pending before revocation", lambda: source_state(fx, "hook").get("batch"))
+            server.process.stdin.write(b'{"generation":1,"values":{"UNRELATED":"recorded"}}\n')
+            server.process.stdin.flush()
+            assert server.request("GET", "/healthz") == (200, {"ok": True})
+            server.process.stdin.write(b'{"generation":2,"values":{"SYNTHETIC_HOOK":null}}\n')
+            server.process.stdin.flush()
+            assert server.request("GET", "/healthz") == (200, {"ok": True})
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            assert server.event("manual")[0] == 200
+            assert b"offline source suspended" in server.stop()
+        finally:
+            server.close()
+    assert [json.loads(line)["event_id"] for line in fx.log.read_bytes().splitlines()] == ["manual"]
+    assert source_state(fx, "hook")["position"]["offset"] == 0
+
+    server = Server(fx, "--source-grants", "--limit", "1")
+    try:
+        server.finish()
+    finally:
+        server.close()
+    assert [json.loads(line)["event_id"] for line in fx.log.read_bytes().splitlines()] == ["manual", "hook:held"]
+    assert source_state(fx, "hook")["position"]["offset"] == len(row)
+
+    # A full rewrite at the same path cannot stand in for the consumed prefix.
+    log = fx.log.read_bytes()
+    recording = folder / "hook.jsonl"
+    with recording.open("r+b", buffering=0) as stream:
+        changed = row.replace(b'"held"', b'"fake"')
+        assert len(changed) == len(row)
+        assert stream.write(changed) == len(changed)
+    append_record(recording, chat_page("hook", "A", "B", ["next"]))
+    server = Server(fx, "--source-grants")
+    try:
+        assert owned.read_line(server.process.stderr, 12) == b"noko: events serve: offline source suspended\n"
+        server.stop()
+    finally:
+        server.close()
+    assert fx.log.read_bytes() == log
+    assert source_state(fx, "hook")["position"]["offset"] == len(row)
 
 
 def serve_fixtures(binary):
@@ -836,7 +1276,8 @@ def declared(path):
 pure_names = [name for path in sorted(PKG.glob("*_test.odin")) for name in declared(path)]
 host_names = (declared(ROOT / "odin/cmd/noko/events_darwin_test.odin")
               + declared(ROOT / "odin/cmd/noko/events_emit_serve_darwin_test.odin")
-              + declared(ROOT / "odin/cmd/noko/events_status_darwin_test.odin"))
+              + declared(ROOT / "odin/cmd/noko/events_status_darwin_test.odin")
+              + declared(ROOT / "odin/cmd/noko/events_sources_darwin_test.odin"))
 for mode in check_modes.select(("none", "speed")):
     for label, package, names, flags in (
             ("decisions", "odin/eventsserve", pure_names, []),
@@ -932,6 +1373,55 @@ for axioms in re.findall(r"depends on axioms: \[([^\]]*)\]", rd_proof_out):
 for banned in ("sorry", "axiom", "native_decide", "admit"):
     require(re.search(rf"^\s*{banned}\b", rd_agent_proof.read_text(), re.M) is None, f"EventsAgents.lean uses {banned}")
 
+# Source settlement has its own model, witness replays, and proof.
+source_proof = PKG / "proofs" / "EventSources.lean"
+ok, source_proof_log = run("sources-lean", [".raven/raven", "lean", "prove", source_proof.relative_to(ROOT)])
+require(ok and "warning:" not in source_proof_log.lower() and "sorryAx" not in source_proof_log, "source proof audit")
+for used in re.findall(r"depends on axioms: \[([^\]]*)\]", source_proof_log):
+    require(not (set(used.split(", ")) - {"propext", "Classical.choice", "Quot.sound"}), "source proof axioms")
+source_proof_text = source_proof.read_text()
+source_target = "if mayCommit head then"
+require(source_proof_text.count(source_target) == 1, "source proof control target")
+broken_source_proof = RUN / "EventSourcesBroken.lean"
+broken_source_proof.write_text(source_proof_text.replace(source_target, "if true then"))
+killed, source_failure = run("sources-lean-control", [".raven/raven", "lean", "prove", broken_source_proof], expect=(1,))
+require(killed and "unsolved goals" in source_failure, "source proof control missed the cursor assertion")
+
+source_spec = "odin/eventsserve/sources.qnt"
+source_traces = mkdir(RUN / "source-traces")
+run("sources-quint-check", [".raven/raven", "quint", "check", source_spec])
+run("sources-quint-named", ["quint", "test", source_spec, "--match", "_run$", "--backend", "rust",
+                           "--seed=12345", "--out-itf", f"{source_traces}/{{test}}.itf.json"])
+source_sim_ok, source_sim_log = run("sources-simulate", [".raven/raven", "quint", "simulate", source_spec,
+                                                      "safe", "100", "32", "12345"])
+named_sources = {name: source_traces / f"{name}_run.itf.json" for name in ("prefix", "isolation", "revoke")}
+sources_build = ["odin", "build", "odin/eventsserve/sources_replay", *check_modes.plain(), "-vet", ATTR]
+sources_replay = RUN / "sources-replay"
+built, _ = run("sources-replay-build", [*sources_build, f"-out:{sources_replay}"])
+if built and require(all(path.is_file() for path in named_sources.values()), "source witness missing"):
+    run("sources-replay-named", [sources_replay, *named_sources.values()])
+    for mutant, case, field in (
+            ("early_commit", "prefix", "cursor[0]"),
+            ("shared_cursor", "isolation", "cursor[1]"),
+            ("skip_grant", "revoke", "launches[0]"),
+            ("after_stop", "prefix", "launches[0]")):
+        bad = RUN / f"sources-replay-{mutant}"
+        built_mutant, _ = run(f"sources-mutant-build-{mutant}",
+                              [*sources_build, f"-define:EVENTSSERVE_SOURCE_MUTANT={mutant}", f"-out:{bad}"])
+        if built_mutant:
+            killed, log = run(f"sources-mutant-rejected-{mutant}", [bad, named_sources[case]], expect=(1,))
+            require(killed and field in log, f"source mutant {mutant} missed {field}")
+    run("sources-replay-restored", [sources_replay, *named_sources.values()])
+    if source_sim_ok:
+        try:
+            source_sim_dir = simulation_dir(ROOT, source_sim_log)
+        except (ValueError, OSError) as exc:
+            require(False, f"source simulation validation: {exc}")
+        else:
+            files = sorted(source_sim_dir.glob("*.itf.json"))
+            if require(len(files) == 100, f"source simulation produced {len(files)} traces"):
+                run("sources-replay-simulated", [sources_replay, *files])
+
 # 6. Real executables.
 for mode in check_modes.select(("none", "speed")):
     (RUN / mode).mkdir()
@@ -940,13 +1430,16 @@ for mode in check_modes.select(("none", "speed")):
     if not ok:
         continue
     for name, fixtures in (("emit", emit_fixtures), ("binding", binding_fixtures), ("scope", scope_fixtures),
-                           ("serve", serve_fixtures), ("channel", channel_fixtures),
+                           ("serve", serve_fixtures), ("sources", source_fixtures), ("source-recordings", source_recordings),
+                           ("source-relay-matrix", source_relay_and_matrix), ("source-collisions", source_collision_and_filters),
+                           ("source-revocation", source_revocation), ("source-marker", source_marker_recovery),
+                           ("channel", channel_fixtures),
                            ("regression", regression_probes), ("redispatch", redispatch_discriminator)):
         try:
             fixtures(str(out_path))
             print(f"ok   {name}-{mode}", flush=True)
         except (AssertionError, OSError, ValueError, KeyError, subprocess.TimeoutExpired,
-                http.client.HTTPException) as exc:
+                http.client.HTTPException, owned.RaceFailed) as exc:
             require(False, f"{name}-{mode}: {type(exc).__name__}: {exc}")
 
 # 7. Owned redispatch interruption fixtures and host failure controls.

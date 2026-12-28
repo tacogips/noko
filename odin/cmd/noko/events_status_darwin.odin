@@ -25,6 +25,7 @@ Ees_Server :: struct {
 	schema:    Ees_Schema,
 	principal: u8, // its address is the one principal of this host
 	schedules: Ees_Schedules,
+	sources: Ees_Sources,
 }
 
 ees_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, _: gql.Value) -> gql.Decision {

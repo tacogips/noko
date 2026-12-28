@@ -28,7 +28,6 @@ ees_same_file :: proc(a, b: posix.stat_t) -> bool {
 	return a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
-@(private = "file")
 rd_same_snapshot :: proc(a, b: posix.stat_t) -> bool {
 	return ees_same_file(a, b) && a.st_size == b.st_size && a.st_mtim == b.st_mtim &&
 	       a.st_ctim == b.st_ctim && a.st_mode == b.st_mode && a.st_uid == b.st_uid &&
@@ -83,7 +82,6 @@ ees_read_stable_config :: proc(root, fd: i32, name: cstring, limit: int, allocat
 	return data, true
 }
 
-@(private = "file")
 rd_write :: proc(fd: i32, data: []u8) -> bool {
 	done := 0
 	for done < len(data) {
@@ -96,7 +94,6 @@ rd_write :: proc(fd: i32, data: []u8) -> bool {
 	return true
 }
 
-@(private = "file")
 rd_sync :: proc(fd: i32) -> bool {
 	for posix.fsync(posix.FD(fd)) != .OK {
 		if posix.errno() != .EINTR do return false
