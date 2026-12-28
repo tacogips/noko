@@ -85,10 +85,11 @@ ref_text :: proc(ref: ^rs.Thread_Ref) -> string {
 
 @(private)
 read_thread :: proc(c: ^Conn, owner: u64, ref: string, a: mem.Allocator) -> (t: Thread, err: Error) {
-	stmt := prepare(c.db, "SELECT topic,status,failed,created_ms,closed_ms,note_id,revision," +
+	look_up :: "SELECT topic,status,failed,created_ms,closed_ms,note_id,revision," +
 		"(SELECT COALESCE(MAX(seq),-1) FROM turns WHERE turns.owner=?1 AND turns.thread=?2)," +
 		"(SELECT count(*) FROM archive_intents i WHERE i.owner=?1 AND i.thread=?2)+(SELECT count(*) FROM promote_intents p WHERE p.owner=?1 AND p.thread=?2)" +
-		" FROM threads WHERE owner=?1 AND id=?2", owner_key(owner), ref) or_return
+		" FROM threads WHERE owner=?1 AND id=?2"
+	stmt := prepare(c.db, c.version == SCHEMA_VERSION ? look_up + THREAD_VISIBLE : look_up, owner_key(owner), ref) or_return
 	defer finish(stmt)
 	found := step(stmt) or_return
 	if !found {return {}, .Not_Found}
@@ -126,7 +127,7 @@ split_keys :: proc(joined: string, a: mem.Allocator) -> (out: []string, err: Err
 		end := strings.index_byte(rest, '\n')
 		part := end < 0 ? rest : rest[:end]
 		rest = end < 0 ? "" : rest[end + 1:]
-		if _, _, ok := rs.doc_key_parse(part); !ok {return nil, .Corrupt}
+		if _, _, ok := rs.doc_key_parse(part); !ok && !rs.run_key_valid(part) {return nil, .Corrupt}
 		key, kerr := strings.clone(part, a)
 		if kerr != nil {return nil, .Resource}
 		keys[i] = key
@@ -168,6 +169,14 @@ read_turns :: proc(c: ^Conn, owner: u64, ref: string, a: mem.Allocator) -> (out:
 		delete(joined, a)
 		if kerr != .None {return nil, kerr}
 		turn.cited = cited
+		run_cited := false
+		for key in cited {
+			if rs.run_key_valid(key) {run_cited = true}
+		}
+		if run_cited && (len(cited) != 1 || turn.role != .Bot || c.version != SCHEMA_VERSION) {return nil, .Corrupt}
+		if turn.role == .Bot && c.version == SCHEMA_VERSION {
+			validate_run_citation(c, owner, ref, seq, cited, run_cited) or_return
+		}
 		turn.drone = col_text(stmt, 4, a) or_return
 		if turn.role == .DroneRef {
 			// Both columns hold the one drone ID.
@@ -212,6 +221,8 @@ Operation :: enum u8 {
 	Ask,
 	Close,
 	Promote,
+	Cancel,
+	Remove,
 }
 
 Receipt :: struct {
@@ -247,16 +258,23 @@ Result :: struct {
 }
 
 request_begin :: proc(root: string, q: Request) -> Error {
+	if q.op > .Promote {return .Invalid}
 	c := open_conn(root, true, true) or_return
 	defer close_conn(&c)
-	exec(c.db, "INSERT INTO requests VALUES(?1,?2,?3,?4,1,?5,?5,?5)", q.id, owner_key(q.owner), i64(q.op), q.input, "") or_return
+	insert_request(&c, q) or_return
 	return commit(&c)
+}
+
+@(private)
+insert_request :: proc(c: ^Conn, q: Request) -> Error {
+	return exec(c.db, "INSERT INTO requests VALUES(?1,?2,?3,?4,1,?5,?5,?5)", q.id, owner_key(q.owner), i64(q.op), q.input, "")
 }
 
 // A failure receipt is not a domain effect.
 request_fail :: proc(root: string, q: Request) -> Error {
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	if c.version == SCHEMA_VERSION && (attempt_id_exists(&c, q.id) or_return) {return .Conflict}
 	settle(&c, "UPDATE requests SET state=3 WHERE id=?1 AND owner=?2 AND op=?3 AND input=?4 AND state=1 RETURNING 1",
 		q.id, owner_key(q.owner), i64(q.op), q.input) or_return
 	return commit(&c)
@@ -293,7 +311,11 @@ receipt :: proc(root: string, id: string, allocator := context.allocator) -> (r:
 	owner := col_int(stmt, 0) or_return
 	op := col_int(stmt, 1) or_return
 	state := col_int(stmt, 2) or_return
-	if op < 0 || op > 2 || state < 1 || state > 3 {return {}, .Corrupt}
+	if op < 0 || state < 1 || state > 3 {return {}, .Corrupt}
+	if op > i64(Operation.Promote) {
+		if c.version != SCHEMA_VERSION || op > i64(Operation.Remove) || state != i64(rs.Receipt_Status.Done) {return {}, .Corrupt}
+		control_receipt_valid(&c, id, owner, Operation(op)) or_return
+	}
 	// Built aside and published once: r is copied out before any defer runs.
 	built := Receipt{owner = u64(owner), op = Operation(op), status = rs.Receipt_Status(state)}
 	published := false
@@ -335,6 +357,15 @@ Ask_Commit :: struct {
 // write transaction, and the whole transcript is bounded there: Full refuses a
 // batch whose single archive note would pass rs.TRANSCRIPT_MAX.
 commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> Error {
+	return commit_ask_impl(root, q, a, result, false)
+}
+
+commit_tracked_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> Error {
+	return commit_ask_impl(root, q, a, result, true)
+}
+
+@(private)
+commit_ask_impl :: proc(root: string, q: Request, a: Ask_Commit, result: Result, tracked: bool) -> Error {
 	if q.op != .Ask {return .Conflict}
 	ac := a
 	ref := ref_text(&ac.ref)
@@ -362,9 +393,24 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 		// Another connection committed between the two transactions: the format
 		// checked at open and the sum may both be stale.
 		current := scalar(c.db, "PRAGMA data_version") or_return
-		if current != version {
+		if current != version || c.version == 1 {
 			validate(&c, false) or_return
 			turn_bytes = stored_turn_bytes(&c, q.owner, ref) or_return
+		}
+	}
+	if tracked {
+		now := attempt_now()
+		live := require_live_attempt(&c, q, ref, a, now)
+		if live == .Expired {
+			attempt_expire(&c, q.owner, ref, now, q.id) or_return
+			commit(&c) or_return
+		}
+		live or_return
+	} else {
+		// The legacy entry is only for receipts without an attempt.
+		if c.version == SCHEMA_VERSION && (attempt_id_exists(&c, q.id) or_return) {return .Conflict}
+		for key in a.cited {
+			if _, _, ok := rs.doc_key_parse(key); !ok {return .Invalid}
 		}
 	}
 	last := i64(-1)
@@ -415,6 +461,7 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 	}
 	insert_turn(&c, q.owner, ref, last + 1, .Bot, a.answer, cited, "") or_return
 	exec(c.db, "UPDATE threads SET revision=revision+1 WHERE owner=?1 AND id=?2", owner_key(q.owner), ref) or_return
+	if tracked {publish_attempt(&c, q.id, last + 1) or_return}
 	request_done(&c, q, ref, result) or_return
 	return commit(&c)
 }
@@ -732,6 +779,7 @@ commit_repeat :: proc(root: string, q: Request, ref: rs.Thread_Ref, result: Resu
 	r := ref
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	_ = read_thread(&c, q.owner, ref_text(&r), context.temp_allocator) or_return
 	request_done(&c, q, ref_text(&r), result) or_return
 	return commit(&c)
 }

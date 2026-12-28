@@ -28,6 +28,7 @@ Dir_Name :: enum u8 {
 	Board,
 	Agent_Cwd,
 	Agent_Home,
+	Runs,
 }
 
 @(private)
@@ -38,6 +39,7 @@ DIR_ENV := [Dir_Name]string{
 	.Board = "NOKO_RESEARCH_BOARD",
 	.Agent_Cwd = "NOKO_RESEARCH_AGENT_CWD",
 	.Agent_Home = "NOKO_RESEARCH_AGENT_HOME",
+	.Runs = "NOKO_RESEARCH_RUNS",
 }
 
 @(private)
@@ -48,6 +50,10 @@ Binding :: struct {
 	library:  string,
 	notebook: string,
 	agent:    string,
+	tool:     bool,
+	reading_run: bool,
+	run:      ^Run_Source, // lifetime: the synchronous ask owns this through the final callback
+	active:   ^Run, // lifetime: the synchronous ask owns this through the final callback
 	model:    string, // the configured claude-code model, borrowed. Set for ask.
 }
 
@@ -186,11 +192,12 @@ binding_load :: proc(b: ^Binding, op: Op) -> bool {
 	digits: [32]u8
 	if !ok || b.owner == 0 || strconv.write_uint(digits[:], b.owner, 10) != owner {return false}
 	bind_dir(b, .Store) or_return
-	if op != .Show {
+	if op != .Show && op != .Pending {
 		write, wok := env("NOKO_RESEARCH_WRITE")
 		defer delete(write)
 		if !wok || write != "1" {return false}
 	}
+	if op == .Pending || op == .Cancel || op == .Remove {return true}
 	if op == .Ask {bind_dir(b, .Topics) or_return}
 	if op != .Show {bind_dir(b, .Knowledge) or_return}
 	if op == .Ask || op == .Promote {bind_dir(b, .Board) or_return}

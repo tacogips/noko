@@ -35,7 +35,8 @@ on_pipe :: proc "c" (sig: posix.Signal) {}
 
 @(private)
 cancel_requested :: proc(ctx: rawptr) -> bool {
-	return sync.atomic_load(&interrupted)
+	if ctx == nil {return sync.atomic_load(&interrupted)}
+	return attempt_problem(cast(^Binding)ctx) != ""
 }
 
 @(private)
@@ -57,7 +58,7 @@ answer_release :: proc(a: ^Answer) {
 // turn asks for a drone only the plan is returned, as an owned copy; else plan
 // is empty. A failed allocation refuses the whole turn: no citation is dropped.
 @(private)
-decode_answer :: proc(text: string, sources: []Source, allocator := context.allocator) -> (out: Answer, plan: string, problem: string) {
+decode_answer :: proc(text: string, sources: []Source, allocator := context.allocator, run_only := false) -> (out: Answer, plan: string, problem: string) {
 	invalid :: "research agent returned an invalid answer"
 	exhausted :: "research answer did not fit in memory"
 	value, err := json.parse(transmute([]u8)text, json.DEFAULT_SPECIFICATION, true, allocator)
@@ -71,6 +72,7 @@ decode_answer :: proc(text: string, sources: []Source, allocator := context.allo
 	drone, dok := object["needs_research_drone"].(json.Boolean)
 	research_plan, pok := object["research_plan"].(json.String)
 	if !mok || !cok || !dok || !pok {return {}, "", invalid}
+	if run_only && (bool(drone) || len(research_plan) != 0) {return {}, "", invalid}
 	if bool(drone) {
 		wanted := string(research_plan)
 		if len(strings.trim_space(wanted)) == 0 || len(wanted) > rs.MAX_TURN_BYTES {return {}, "", invalid}
@@ -139,12 +141,14 @@ run_agent :: proc(b: ^Binding, request_id: string, round: int, topic: wb.Topic_I
 		{name = "PATH", value = "/usr/bin:/bin"},
 	}
 	launch := adapter.Launch{executable = b.agent, working_dir = b.dirs[.Agent_Cwd].path, env = environment[:]}
-	if sync.atomic_load(&interrupted) {return {}, "", "cancelled"}
+	if why := attempt_problem(b); why != "" {return {}, "", why}
 	if !policy_admit(b, topic) {return {}, "", "research topic is not available"}
+	if why := confirm_answer_run(b, topic); why != "" {return {}, "", why}
+	// lifetime: b and its active attempt remain valid through the synchronous adapter drain.
 	outcome := adapter.run_claude_step(step, &auth, launch, adapter.Limits{deadline_ms = TURN_DEADLINE_MS}, agent.Event_Sink{},
-		agent.Cancel{requested = cancel_requested}, context.allocator)
+		agent.Cancel{ctx = b, requested = cancel_requested}, context.allocator)
 	defer adapter.free_step_outcome(&outcome, context.allocator)
-	if sync.atomic_load(&interrupted) {return {}, "", "cancelled"}
+	if why := attempt_problem(b); why != "" {return {}, "", why}
 	if outcome.reason != .None {return {}, "", "research agent did not complete"}
-	return decode_answer(outcome.result_text, sources)
+	return decode_answer(outcome.result_text, sources, run_only = b.run != nil)
 }

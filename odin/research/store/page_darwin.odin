@@ -210,9 +210,10 @@ PAGE_FIRST_SQL :: PAGE_COLUMNS + PAGE_OWNER + " ORDER BY id ASC LIMIT ?2"
 PAGE_NEXT_SQL :: PAGE_COLUMNS + PAGE_OWNER + PAGE_AFTER + " ORDER BY id ASC LIMIT ?3"
 
 @(private)
-page_anchor_exists :: proc(db: rawptr, owner: u64, anchor: rs.Thread_Ref) -> (exists: bool, err: Error) {
+page_anchor_exists :: proc(c: ^Conn, owner: u64, anchor: rs.Thread_Ref) -> (exists: bool, err: Error) {
 	ref := anchor
-	stmt := prepare(db, "SELECT 1 FROM threads WHERE owner=?1 AND id=?2", owner_key(owner), ref_text(&ref)) or_return
+	anchor_sql :: "SELECT 1 FROM threads WHERE owner=?1 AND id=?2"
+	stmt := prepare(c.db, c.version == SCHEMA_VERSION ? anchor_sql + THREAD_VISIBLE : anchor_sql, owner_key(owner), ref_text(&ref)) or_return
 	found, step_err := step(stmt)
 	return found, page_finish_stmt(stmt, step_err)
 }
@@ -245,7 +246,7 @@ page_read :: proc(c: ^Conn, open: ^Page_Open, root: string, owner: u64, request:
 	when ODIN_TEST {if page_read_barrier != nil {page_read_barrier()}}
 	ref: Maybe(rs.Thread_Ref)
 	if cursor, ok := request.cursor.?; ok {
-		present := page_anchor_exists(c.db, owner, cursor.anchor) or_return
+		present := page_anchor_exists(c, owner, cursor.anchor) or_return
 		actual := page_digest(open, &stamp, owner, request.limit, cursor.anchor)
 		if !rs.page_scope_matches(cursor, actual, present) {return .Stale_Page}
 		ref = cursor.anchor
@@ -254,12 +255,14 @@ page_read :: proc(c: ^Conn, open: ^Page_Open, root: string, owner: u64, request:
 	rows, alloc_err := make([]rs.Page_Row, request.limit, page.allocator)
 	if alloc_err != nil {return .Resource}
 	page.rows = rows
+	first: cstring = c.version == SCHEMA_VERSION ? PAGE_COLUMNS + PAGE_OWNER + THREAD_VISIBLE + " ORDER BY id ASC LIMIT ?2" : PAGE_FIRST_SQL
+	next: cstring = c.version == SCHEMA_VERSION ? PAGE_COLUMNS + PAGE_OWNER + PAGE_AFTER + THREAD_VISIBLE + " ORDER BY id ASC LIMIT ?3" : PAGE_NEXT_SQL
 	stmt: rawptr
 	bound := i64(request.limit + 1)
 	if anchor, ok := ref.?; ok {
-		stmt = prepare(c.db, PAGE_NEXT_SQL, owner_key(owner), ref_text(&anchor), bound) or_return
+		stmt = prepare(c.db, next, owner_key(owner), ref_text(&anchor), bound) or_return
 	} else {
-		stmt = prepare(c.db, PAGE_FIRST_SQL, owner_key(owner), bound) or_return
+		stmt = prepare(c.db, first, owner_key(owner), bound) or_return
 	}
 	builder := rs.Page_Builder{owner = owner, last = ref}
 	err := page_collect(stmt, page, &builder)
