@@ -6,7 +6,6 @@ import rs "../runstate"
 import st "../runstore"
 import th "../taskhandover"
 import "core:mem"
-import "core:sys/posix"
 
 TOPIC_PERMISSION_MAX_REVISION :: rs.MAX_REVISION
 
