@@ -1,3 +1,4 @@
+#+test
 package turnproposal
 
 import "core:testing"
