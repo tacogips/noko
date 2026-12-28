@@ -179,7 +179,19 @@ scope_copy :: proc(captured: Scope_Capture, allocator: runtime.Allocator) -> (v:
 
 // The checks of `package list --scope`, twice against concurrent change, handing
 // out what they admitted. Ownership is that of snapshot.
-verified_scope :: proc(scope, cwd, home: string, allocator := context.allocator) -> (v: Verified_Scope, err: string) {
+verified_scope :: proc(scope, cwd, home: string, allocator := context.allocator) -> (Verified_Scope, string) {
+	return verified_scope_impl(scope, cwd, home, -1, allocator)
+}
+
+// The caller retains the exclusive guard on the requested store across this
+// call and uses the same descriptor to protect publication.
+verified_scope_guarded :: proc(scope, cwd, home: string, guard: i32, allocator := context.allocator) -> (Verified_Scope, string) {
+	if guard < 0 {return {}, refusal_copy("missing exclusive package store guard", allocator)}
+	return verified_scope_impl(scope, cwd, home, guard, allocator)
+}
+
+@(private)
+verified_scope_impl :: proc(scope, cwd, home: string, guard: i32, allocator: runtime.Allocator) -> (Verified_Scope, string) {
 	arena: vmem.Arena
 	if vmem.arena_init_growing(&arena) != nil {return {}, SNAPSHOT_MEMORY}
 	defer vmem.arena_destroy(&arena)
@@ -199,11 +211,11 @@ verified_scope :: proc(scope, cwd, home: string, allocator := context.allocator)
 	lock_root := root if scope == "project" else join(user, ".noko")
 	store_root := join(root if scope == "project" else user, ".noko/packages")
 	if latch.failed {return {}, SNAPSHOT_MEMORY}
-	first, problem := capture_scope(lock_root, store_root)
+	first, problem := capture_scope(lock_root, store_root, guard)
 	if latch.failed {return {}, SNAPSHOT_MEMORY}
 	if problem != "" {return {}, refusal_copy(problem, allocator)}
 	interrupt_point("read")
-	again, changed := capture_scope(lock_root, store_root)
+	again, changed := capture_scope(lock_root, store_root, guard)
 	if latch.failed {return {}, SNAPSHOT_MEMORY}
 	if changed != "" {return {}, refusal_copy(changed, allocator)}
 	if first.evidence != again.evidence {return {}, refusal_copy("package evidence changed while reading", allocator)}

@@ -29,6 +29,8 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(ROOT / "tests" / "command_steps"))
 from children import reap  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+from package_store.cli import Host, package  # noqa: E402
 
 FAILING_APPEND = str(ROOT / "tests" / "command_steps" / "failing_append.py")
 REQUEST_KEY = "%032x"
@@ -789,6 +791,18 @@ def ownership_controls(scratch):
             assert not lingering(pids_of(fx.starts()[1:]), 0), (name, "a fixture is left", fx.starts())
 
 
+def package_grant_refusal(binary, job):
+    host = Host(str(binary), ("package",), job)
+    source = host.sources / "agent"
+    package(source, "agent", json.loads(AGENT))
+    host.ok("install", str(source))
+    host.route = ()
+    before = host.state()
+    result = host.run("run", "agent")
+    assert result[0] == 1 and result[1] == "" and "denied" in result[2], result
+    assert host.state() == before and not (host.home / ".noko/nokoapp/runs").exists(), result
+
+
 def verify(label, binary, scratch):
     job = Path(tempfile.mkdtemp(prefix=label + ".", dir=scratch))
     with ExitStack() as stack:
@@ -804,6 +818,7 @@ def verify(label, binary, scratch):
         standalone_and_durable(fx)
         catalog_variables(fx)
         calls(fx)
+    package_grant_refusal(binary, job / "package-grant")
     print(f"direct run {label}: acceptance passed with {fx.run_id} run IDs and {len(fx.starts())} fixture starts")
 
 

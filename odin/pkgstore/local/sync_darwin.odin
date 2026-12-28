@@ -56,8 +56,8 @@ same_lock :: proc(lock: Lockfile, name: string, bytes: []u8) -> bool {
 // Verify the scope and return the lockfile with the packages it was verified to
 // hold, all of them or a refusal.
 @(private)
-verified_packages :: proc(w: ^Work, paths: Paths) -> (lock: Lockfile, packages: []Verified_Package, err: string) {
-	if w.services.verified == nil {
+verified_packages :: proc(w: ^Work, paths: Paths, held_guard: i32 = -1) -> (lock: Lockfile, packages: []Verified_Package, err: string) {
+	if held_guard < 0 && w.services.verified == nil {
 		if refused := w.services.verify_scope(w.services.ctx, paths.scope); refused != "" {return lock, nil, refused}
 		problem: string
 		lock, problem = read_lockfile(paths.lock_root)
@@ -65,7 +65,14 @@ verified_packages :: proc(w: ^Work, paths: Paths) -> (lock: Lockfile, packages: 
 		packages, err = installed_packages(paths, lock)
 		return
 	}
-	evidence, refused := w.services.verified(w.services.ctx, paths.scope)
+	evidence: Scope_Evidence
+	refused: string
+	if held_guard >= 0 {
+		if w.services.verified_held == nil {return lock, nil, "guarded package verification is unavailable"}
+		evidence, refused = w.services.verified_held(w.services.ctx, paths.scope, held_guard)
+	} else {
+		evidence, refused = w.services.verified(w.services.ctx, paths.scope)
+	}
 	if refused != "" {return lock, nil, refused}
 	if !complete(w) {return lock, nil, OUT_OF_MEMORY}
 	problem: string

@@ -7,7 +7,9 @@ import fp "../flowplan"
 
 Rights :: struct {read, source: bool}
 
-// One observation of a catalog head. id and source are borrowed for the call.
+Package_Provenance :: struct {scope, name: string}
+
+// One observation of a registered snapshot. Strings, source and provenance are borrowed for the call.
 Subject :: struct {
 	found, current, active: bool,
 	origin: Origin,
@@ -16,6 +18,7 @@ Subject :: struct {
 	sequence: i64,
 	digest: [32]u8,
 	source: []u8,
+	provenance: ^Package_Provenance,
 }
 
 Refusal :: enum u8 {
@@ -172,14 +175,21 @@ describe_impl :: proc(request: Request, rights: Rights, subject: Subject, suppli
 		revision := fmt.bprintf(number[:], "%d", subject.sequence)
 		out := new_value(.Object, a)
 		defer release_arrays(&out)
+		kind := "user"
+		scope, package_name := Value{kind = .Null}, Value{kind = .Null}
+		if subject.provenance != nil {
+			kind = "package"
+			scope = {kind = .String, text = subject.provenance.scope}
+			package_name = {kind = .String, text = subject.provenance.name}
+		}
 		complete = set_member(&out, "id", {kind = .String, text = subject.id}) &&
 			set_member(&out, "name", {kind = .String, text = subject.id}) &&
 			set_member(&out, "active", {kind = .True if subject.active else .False}) &&
 			set_member(&out, "revision", {kind = .Number, text = revision}) &&
 			set_member(&out, "digest", {kind = .String, text = string(digest[:])}) &&
-			set_member(&out, "sourceKind", {kind = .String, text = "user"}) &&
-			set_member(&out, "sourceScope", {kind = .Null}) &&
-			set_member(&out, "sourcePackage", {kind = .Null})
+			set_member(&out, "sourceKind", {kind = .String, text = kind}) &&
+			set_member(&out, "sourceScope", scope) &&
+			set_member(&out, "sourcePackage", package_name)
 		if complete {encode(&w, out, pretty, 0)}
 	} else if request.verb == .Validate {
 		put(&w, "workflow is valid" if request.format == .Text else `{"valid":true,"diagnostics":[]}`)

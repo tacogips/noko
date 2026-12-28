@@ -26,11 +26,16 @@ guard_release :: proc(g: ^Guard) {
 // Take the store guard. Only an exclusive guard may create the store, and it
 // confirms the entries of .noko and packages first. A shared guard creates nothing.
 @(private)
-guard_take :: proc(paths: Paths, exclusive: bool, w: ^Work = nil) -> (g: Guard, present: bool, err: string) {
+guard_take :: proc(paths: Paths, exclusive: bool, w: ^Work = nil) -> (Guard, bool, string) {
+	return guard_open(paths, exclusive, exclusive, w)
+}
+
+@(private)
+guard_open :: proc(paths: Paths, exclusive, create: bool, w: ^Work = nil) -> (g: Guard, present: bool, err: string) {
 	g = {-1, -1}
 	fd: i32
 	found: Stat_Result
-	if exclusive {
+	if create {
 		fd, found = open_confirmed(w, paths.store_root, 2)
 	} else {
 		fd, found = open_dir(paths.store_root)
@@ -39,7 +44,7 @@ guard_take :: proc(paths: Paths, exclusive: bool, w: ^Work = nil) -> (g: Guard, 
 	if found != .Found {return g, false, "unsafe package store"}
 	g.store = fd
 	flags: posix.O_Flags = {.NOFOLLOW, .CLOEXEC, .NONBLOCK}
-	if exclusive {flags += {.CREAT, .RDWR}}
+	if create {flags += {.CREAT, .RDWR}}
 	b: Path_Buffer
 	g.file = i32(posix.openat(posix.FD(g.store), cstr(GUARD_NAME, &b), flags, private_mode(0o600)))
 	if g.file < 0 {

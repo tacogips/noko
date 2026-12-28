@@ -35,7 +35,6 @@ exe_runnable_ok :: proc(path: string) -> bool {
 // True when the request carries no single-grant authority, or when that grant
 // names an absolute reviewed executable, an existing working directory and an
 // existing home. Profile grants keep their own preflight.
-@(private)
 catalog_grant_preflight :: proc(req: Request) -> bool {
 	if !req.has_grant {
 		return true

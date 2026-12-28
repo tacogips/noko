@@ -220,6 +220,18 @@ package_verified_service :: proc(ctx: rawptr, scope: string) -> (v: pkglocal.Sco
 		taken, err = pkgcli.verified_scope(scope, host.cwd, host.home)
 	}
 	if err != "" {return v, err}
+	return package_scope_evidence(taken)
+}
+
+package_verified_held_service :: proc(ctx: rawptr, scope: string, guard: i32) -> (pkglocal.Scope_Evidence, string) {
+	host := (^Package_Store_Host)(ctx)
+	taken, err := pkgcli.verified_scope_guarded(scope, host.cwd, host.home, guard)
+	if err != "" {return {}, err}
+	return package_scope_evidence(taken)
+}
+
+@(private = "file")
+package_scope_evidence :: proc(taken: pkgcli.Verified_Scope) -> (v: pkglocal.Scope_Evidence, err: string) {
 	packages, failed := make([]pkglocal.Verified_Package, len(taken.packages))
 	if failed != nil {return v, "out of memory"}
 	for p, i in taken.packages {

@@ -16,13 +16,14 @@ import "core:sys/posix"
 // then report the injected result, so cleanup and policy checks still happen.
 //   release_fail     the release did its cleanup and then reports failure
 //   revalidate_fail  the real recheck ran and then reports a conflict
-// RH_PAUSE_POINT=catalog_begin_selected raises SIGSTOP after the selection.
+// RH_PAUSE_POINT selects a stop after durable selection or named preflight.
 CATALOG_RUN_DRIVER :: #config(RUNHOST_DRIVER, false)
 
 // Integer ids keep the probe names out of binaries built without the driver.
 CATALOG_RUN_BEGIN_SELECTED :: 1
 CATALOG_RUN_REVALIDATE_FAIL :: 2
 CATALOG_RUN_RELEASE_FAIL :: 3
+CATALOG_RUN_NAMED_PREFLIGHT :: 4
 
 // Keeps the imports used when the driver code is compiled out.
 catalog_run_driver_anchor :: proc() {
@@ -67,8 +68,12 @@ catalog_run_probe :: proc(id: int) -> bool {
 catalog_run_pause :: proc(id: int) {
  _ = id
  when CATALOG_RUN_DRIVER {
-  if id != CATALOG_RUN_BEGIN_SELECTED { return }
-  name := "catalog_begin_selected"
+  name: string
+  switch id {
+  case CATALOG_RUN_BEGIN_SELECTED: name = "catalog_begin_selected"
+  case CATALOG_RUN_NAMED_PREFLIGHT: name = "named_preflight_selected"
+  case: return
+  }
   point := os.get_env_alloc("RH_PAUSE_POINT", context.allocator)
   defer delete(point)
   if point == name { _ = posix.raise(posix.Signal(posix.SIGSTOP)) }

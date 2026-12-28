@@ -90,6 +90,8 @@ Services :: struct {
 	// exactly this and reads no installation itself. A host without it verifies
 	// and then reads the trees.
 	verified:     proc(ctx: rawptr, scope: string) -> (Scope_Evidence, string),
+	// Same evidence under the caller's borrowed exclusive store guard.
+	verified_held: proc(ctx: rawptr, scope: string, guard: i32) -> (Scope_Evidence, string),
 	// Writes one repository snapshot to the new file path. revision "" follows
 	// the branch of source. "" means the file is complete. nil means GitHub
 	// sources are unavailable. source borrows for the call.

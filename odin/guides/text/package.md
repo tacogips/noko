@@ -30,6 +30,14 @@ noko package validate "$DIR"
 noko package list --scope project --output json
 ```
 
+## Synced workflows
+
+Use `noko workflow list --source package` to find workflow IDs from synced installations.
+User installations are visible across projects. Project installations are visible from their own
+project. Use `--scope user` or `--scope project` on workflow reads to select an installation scope.
+For packages with several workflows, start a unique visible ID with `noko run WORKFLOW_ID`. If
+multiple visible sources provide that ID, the named run is refused.
+
 ## Registry reads
 
 Use `--refresh --registry ID --authorize-registry` with `search`, `list` or `status` to refresh

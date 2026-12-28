@@ -10,6 +10,8 @@ import store "../../pkgstore"
 foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
 foreign sqlite {
  sqlite3_open :: proc "c" (name: cstring, db: ^rawptr) -> i32 ---
+ sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
+ sqlite3_limit :: proc "c" (db: rawptr, id: i32, value: i32) -> i32 ---
  sqlite3_close :: proc "c" (db: rawptr) -> i32 ---
  sqlite3_prepare_v2 :: proc "c" (db: rawptr, sql: cstring, n: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---
  sqlite3_step :: proc "c" (stmt: rawptr) -> i32 ---
@@ -37,6 +39,10 @@ SQL_DONE :: 101
 SQL_LOAD_EXTENSION :: 1005
 @(private)
 SQL_DEFENSIVE :: 1010
+@(private)
+SQL_READONLY_NOFOLLOW :: 0x01000001
+@(private)
+SQL_LIMIT_LENGTH :: 0
 
 @(private)
 Cell :: union {
@@ -76,9 +82,10 @@ bind_cells :: proc(statement: rawptr, binds: []Cell) -> bool {
 
 // Every row or nothing: a lost row or cell must never look like absence.
 @(private)
-collect_rows :: proc(statement: rawptr) -> (rows: [][]Cell, ok: bool) {
+collect_rows :: proc(statement: rawptr, typed: bool) -> (rows: [][]Cell, ok: bool) {
 	out, out_err := make([dynamic][]Cell)
 	if out_err != nil {return nil, false}
+	total := 0
 	for {
 		code := sqlite3_step(statement)
 		if code == SQL_DONE {break}
@@ -90,7 +97,7 @@ collect_rows :: proc(statement: rawptr) -> (rows: [][]Cell, ok: bool) {
 		for column in 0 ..< columns {
 			kind := sqlite3_column_type(statement, column)
 			// The schema has no nullable or floating point column.
-			if kind == 2 || kind == 5 {return nil, false}
+			if kind != 1 && kind != 3 && kind != 4 {return nil, false}
 			if kind == 1 {
 				row[column] = sqlite3_column_int64(statement, column)
 				continue
@@ -98,13 +105,15 @@ collect_rows :: proc(statement: rawptr) -> (rows: [][]Cell, ok: bool) {
 			data := sqlite3_column_blob(statement, column) if kind == 4 else sqlite3_column_text(statement, column)
 			size := int(sqlite3_column_bytes(statement, column))
 			if size < 0 || size > DOCUMENT_LIMIT || (data == nil && (size > 0 || kind == 3)) {return nil, false}
+			if typed && size > VISIBLE_BYTES_LIMIT - total {return nil, false}
+			if typed {total += size}
 			value := ""
 			if size > 0 {
 				copied, failed := strings.clone(string(([^]u8)(data)[:size]))
 				if failed != nil {return nil, false}
 				value = copied
 			}
-			row[column] = value
+			row[column] = transmute([]u8)value if typed && kind == 4 else Cell(value)
 		}
 		if count, failed := append(&out, row); failed != nil || count != 1 {return nil, false}
 	}
@@ -113,14 +122,14 @@ collect_rows :: proc(statement: rawptr) -> (rows: [][]Cell, ok: bool) {
 
 // Run one fixed statement. Each row is returned as text or integer cells.
 @(private)
-query :: proc(db: rawptr, sql: string, binds: []Cell = nil) -> (rows: [][]Cell, ok: bool) {
+query :: proc(db: rawptr, sql: string, binds: []Cell = nil, typed := false) -> (rows: [][]Cell, ok: bool) {
 	text, text_err := strings.clone_to_cstring(sql)
 	if text_err != nil {return nil, false}
 	statement: rawptr
 	if sqlite3_prepare_v2(db, text, -1, &statement, nil) != SQL_OK {return nil, false}
 	collected: [][]Cell
 	good := bind_cells(statement, binds)
-	if good {collected, good = collect_rows(statement)}
+	if good {collected, good = collect_rows(statement, typed)}
 	if sqlite3_finalize(statement) != SQL_OK || !good {return nil, false}
 	return collected, true
 }
@@ -230,10 +239,96 @@ sync_state :: proc(db: rawptr, paths: Paths) -> (s: store.Sync_State, ok: bool) 
 	if len(tables) != 1 {return s, false}
 	count := int_cell(tables[0], 0) or_return
 	if count == 0 {return s, true}
-	rows := query(db, "SELECT lock_digest, generation FROM package_sync_state WHERE store_scope=?1 AND store_root=?2", {paths.scope, paths.store_root}) or_return
+	rows := query(db, "SELECT lock_digest, generation FROM package_sync_state WHERE store_scope=?1 AND store_root=?2", {paths.scope, paths.store_root}, typed = true) or_return
 	if len(rows) == 0 {return s, true}
+	if len(rows) != 1 {return s, false}
 	s.digest = text_cell(rows[0], 0) or_return
 	s.generation = int_cell(rows[0], 1) or_return
 	s.present = true
 	return s, true
+}
+
+// Retain the directory and file descriptors until the read transaction closes.
+@(private)
+Read_Database :: struct {
+	db: rawptr,
+	dir, fd: i32,
+	id: Identity,
+}
+
+@(private)
+read_database_close :: proc(r: ^Read_Database) -> bool {
+	closed := r.db == nil || sqlite3_close(r.db) == SQL_OK
+	file := close_read_fd(r.fd)
+	dir := close_read_fd(r.dir)
+	r^ = {dir = -1, fd = -1}
+	return closed && file && dir
+}
+
+@(private)
+private_read_file :: proc(fd: i32) -> (Identity, bool) {
+	s: posix.stat_t
+	if posix.fstat(posix.FD(fd), &s) != .OK {return {}, false}
+	m := meta_of(s)
+	return m.id, is_reg(m) && m.mode & 0o077 == 0 && m.links == 1 && s.st_uid == posix.geteuid()
+}
+
+@(private)
+read_database_bound :: proc(r: Read_Database, path: string) -> bool {
+	parent, leaf := parent_of(path)
+	data, found := stat_at(r.dir, leaf)
+	if found != .Found || data.id != r.id || !directory_bound(parent, r.dir) {return false}
+	id, private := private_read_file(r.fd)
+	if !private || id != r.id {return false}
+	for suffix in ([3]string{"-wal", "-shm", "-journal"}) {
+		name := strings.concatenate({leaf, suffix})
+		if name == "" {return false}
+		_, sidecar := stat_at(r.dir, name)
+		if sidecar != .Absent {return false}
+	}
+	return true
+}
+
+@(private)
+open_database_read :: proc(path: string) -> (Read_Database, Stat_Result) {
+	r := Read_Database{dir = -1, fd = -1}
+	if path == "" || path[0] != '/' {return r, .Failed}
+	parent, leaf := parent_of(path)
+	dir, found := open_dir(parent)
+	if found != .Found {return r, found}
+	r.dir = dir
+	published := false
+	defer if !published {_ = read_database_close(&r)}
+	b, name: Path_Buffer
+	r.fd = i32(posix.openat(posix.FD(dir), cstr(leaf, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
+	if r.fd < 0 {
+		absent := c_errno()^ == ENOENT
+		closed := read_database_close(&r)
+		return {}, .Absent if absent && closed else .Failed
+	}
+	id, trusted := private_read_file(r.fd)
+	r.id = id
+	if !trusted || !read_database_bound(r, path) {return {}, .Failed}
+	// The package writer uses rollback journaling. Refuse WAL before SQLite
+	// opens the file, since read-only WAL access can create shared memory.
+	header: [20]u8
+	n := posix.pread(posix.FD(r.fd), raw_data(header[:]), len(header), 0)
+	for n < 0 && posix.get_errno() == .EINTR {
+		n = posix.pread(posix.FD(r.fd), raw_data(header[:]), len(header), 0)
+	}
+	if n != 0 && (n != len(header) || header[18] != 1 || header[19] != 1) {return {}, .Failed}
+	if sqlite3_open_v2(cstr(path, &name), &r.db, SQL_READONLY_NOFOLLOW, nil) != SQL_OK {return {}, .Failed}
+	if !read_database_bound(r, path) {return {}, .Failed}
+	extension, defensive: i32
+	if sqlite3_compileoption_used("OMIT_LOAD_EXTENSION") != 1 &&
+	   (sqlite3_db_config(r.db, SQL_LOAD_EXTENSION, i32(0), &extension) != SQL_OK || extension != 0) {return {}, .Failed}
+	if sqlite3_db_config(r.db, SQL_DEFENSIVE, i32(1), &defensive) != SQL_OK || defensive != 1 {return {}, .Failed}
+	limit :: DOCUMENT_LIMIT + 8192
+	_ = sqlite3_limit(r.db, SQL_LIMIT_LENGTH, limit)
+	if sqlite3_limit(r.db, SQL_LIMIT_LENGTH, -1) != limit {return {}, .Failed}
+	for setting in ([4]string{"PRAGMA foreign_keys=ON", "PRAGMA trusted_schema=OFF", "PRAGMA query_only=ON", "PRAGMA busy_timeout=0"}) {
+		if !execute_sql(r.db, setting) {return {}, .Failed}
+	}
+	published = true
+	return r, .Found
 }

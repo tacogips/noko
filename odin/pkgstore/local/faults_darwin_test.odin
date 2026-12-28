@@ -784,6 +784,7 @@ sync_fault_cases :: proc(t: ^testing.T) {
 	input_cases(t)
 	admission_snapshot_cases(t)
 	scope_evidence_cases(t)
+	visible_fault_cases(t)
 }
 
 @(private = "file")
@@ -1270,4 +1271,59 @@ archives_with_merging_paths_change_nothing :: proc(t: ^testing.T) {
 	installed := drive(f, {verb = .Install, target = path})
 	testing.expectf(t, installed.code == 0, "%s", installed.err)
 	testing.expect(t, exists(store_file(f, "wrapped")))
+}
+
+@(private = "file")
+visible_fixture_evidence :: proc(ctx: rawptr, scope: string) -> (Scope_Evidence, string) {
+	f := (^Fixture)(ctx)
+	paths, problem := scope_paths(f.env, scope)
+	if problem != "" {return {}, problem}
+	lock, unread := read_lockfile(paths.lock_root)
+	if unread != "" {return {}, unread}
+	packages, failed := installed_packages(paths, lock)
+	if failed != "" {return {}, failed}
+	return {lock.name, lock.bytes, packages}, ""
+}
+
+@(private = "file")
+refuse_visible_close :: proc(r: ^Read_Database) -> bool {
+	_ = read_database_close(r)
+	return false
+}
+
+@(private = "file")
+visible_fault_cases :: proc(t: ^testing.T) {
+	f := fixture(t)
+	defer fixture_destroy(f)
+	context.allocator = vmem.arena_allocator(&f.arena)
+	context.temp_allocator = context.allocator
+	paths, paths_ok := visible_paths(f.env, false, true)
+	testing.expect(t, paths_ok)
+	services := Services{ctx = f, verified = visible_fixture_evidence}
+	before := rows(f)
+	observed: Visible_Read
+	reached := false
+	for at in 1 ..< LIMIT {
+		problem := visible_read_impl(&observed, f.env, paths, services, "seed", false, nil, at)
+		if problem == "" {
+			defer visible_read_destroy(&observed)
+			testing.expect_value(t, len(observed.rows), 1)
+			if len(observed.rows) == 1 {
+				testing.expect_value(t, observed.rows[0].id, "seed")
+				testing.expect_value(t, string(observed.rows[0].source), `{"id":"seed"}`)
+			}
+			reached = true
+			break
+		}
+		testing.expect(t, !observed.live && len(observed.rows) == 0)
+	}
+	testing.expect(t, reached)
+	refused: Visible_Read
+	problem := visible_read_impl(&refused, f.env, paths, services, "seed", false, nil, close = refuse_visible_close)
+	testing.expect_value(t, problem, VISIBLE_CLOSE)
+	testing.expect(t, !refused.live && len(refused.rows) == 0)
+	guards: Visible_Guards
+	testing.expect_value(t, visible_guards_take(paths, &guards), "")
+	testing.expect(t, visible_guards_release(&guards))
+	testing.expect_value(t, rows(f), before)
 }

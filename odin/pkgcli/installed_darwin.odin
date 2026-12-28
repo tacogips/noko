@@ -279,7 +279,7 @@ scope_arrays :: proc(count: int) -> (rows: []view.Row, installed: []view.Install
 
 // Capture and admit every installed row of one scope.
 @(private)
-capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: string) {
+capture_scope :: proc(lock_root, store_root: string, held_guard: i32 = -1) -> (s: Scope_Capture, err: string) {
 	stamp := strings.builder_make()
 	lock_fd, lock_found := open_dir(lock_root)
 	if lock_found == .Absent {return s, ""}
@@ -296,12 +296,24 @@ capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: 
 	defer close_fd(store)
 	s.present = true
 
-	// The guard is taken only when it already exists. Reads never create it.
-	guard := i32(posix.openat(posix.FD(store), ".packages.lock", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
-	guard_missing := guard < 0 && c_errno()^ == ENOENT
-	if guard < 0 && !guard_missing {return s, "unsafe package store guard"}
-	defer close_fd(guard)
-	if guard >= 0 && c_flock(guard, 1 | 4) != 0 {return s, "package store is busy"}
+	// A borrowed exclusive descriptor is the same open file description as
+	// the launch guard, so no second shared lock competes with it.
+	guard := held_guard
+	if held_guard < 0 {
+		guard = i32(posix.openat(posix.FD(store), ".packages.lock", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+		if guard < 0 && c_errno()^ != ENOENT {return s, "unsafe package store guard"}
+	}
+	defer if held_guard < 0 {close_fd(guard)}
+	guard_missing := guard < 0
+	if held_guard >= 0 {
+		path, present := stat_at(store, ".packages.lock")
+		fd, bound := fd_meta(held_guard)
+		if present != .Found || !bound || !is_reg(fd) || !private_owned(fd) || fd.links != 1 ||
+		   path.dev != fd.dev || path.ino != fd.ino {return s, "unsafe package store guard"}
+		if c_flock(held_guard, 2 | 4) != 0 {return s, "package store is busy"}
+	} else if !guard_missing && c_flock(guard, 1 | 4) != 0 {
+		return s, "package store is busy"
+	}
 
 	if _, journal := stat_at(store, ".pkg-txn.json"); journal != .Absent {return s, "package store has an interrupted transaction"}
 	lock, lock_problem := read_lock(lock_fd)
