@@ -822,6 +822,11 @@ def noko_cli(c):
     out, err = noko(2, "digest", "--q", QUERY)
     equal(out, '{"ok":false,"status":"invalid"}\n', "digest before a collection")
     equal(err, "noko gmail: This search was not collected yet. Use collect.\n", "line")
+    out, err = c.finish(c.start("gmail", args=["mailbox", "trash-message", "--id", "m1", "--allow-modify",
+                                              "--confirm", "m1"]), 3)
+    equal(out, status_line("denied"), "the direct reader refuses mailbox mutations")
+    equal(err, "", "the reader does not select the mailbox route")
+    equal(len(c.gmail.requests), 0, "the direct reader dispatches nothing")
     equal(list(home.iterdir()), [], "nothing is created below HOME")
 
 
