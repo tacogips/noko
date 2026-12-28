@@ -15,6 +15,8 @@ import kn "../knowledge"
 import kstore "../knowledge/store"
 import rt "../retrieval"
 import si "../searchindex"
+import tm "../topicmemory"
+import tp "../topics"
 import wb "../workboard"
 import board "../workboard/store"
 
@@ -64,6 +66,9 @@ Host :: struct {
 	// Optional test hook of the explicit index actions. True fails at that
 	// point and leaves the files as a crash would.
 	index_fail:  proc(data: rawptr, p: si.Phase) -> bool,
+	// A supplied Host must independently authorize each topic-memory scope.
+	topic_memory_allows: proc(data: rawptr, key: tp.Key, action: tm.Action, origin: tm.Origin) -> bool,
+	topic_memory_redactor: tm.Redactor,
 }
 
 // One eligible row captured by an index walk. Strings are owned.

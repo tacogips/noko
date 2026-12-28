@@ -150,6 +150,9 @@ parse_index :: proc(argv: []string, allocator := context.allocator) -> (p: Parse
 	case "query": action = .Query
 	case: return {}, .Usage
 	}
+	if len(argv) > 1 && argv[1] == "--topic-memory" {
+		return parse_topic_memory(argv[1:], action, allocator)
+	}
 	p, f = parse_kind(argv[1:], .Query if action == .Query else .Build, allocator)
 	if f != .None {return {}, f}
 	p.action = action

@@ -107,6 +107,14 @@ run_index :: proc(tail: []string, out_fd, err_fd: i32, allocator: mem.Allocator,
 		host = host_hook^
 		host.bindings = parsed.bindings
 	}
+	if parsed.topic_memory.count > 0 {
+		f := run_topic_memory_index(&parsed, out_fd, allocator, host_hook)
+		if f == .None {return 0}
+		_ = write_all(err_fd, "noko search-index: error: ")
+		_ = write_all(err_fd, failure_message(f))
+		_ = write_all(err_fd, "\n")
+		return 1
+	}
 	res, f := execute_index(&host, parsed.action, parsed.request, parsed.index_dir, allocator)
 	if f != .None {
 		_ = write_all(err_fd, "noko search-index: error: ")

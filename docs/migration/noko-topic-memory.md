@@ -59,3 +59,20 @@ mise exec -- python -B scripts/migration/run_checks.py verify:record-versions ve
 ```
 
 Record final exit status and complete runner and task log paths. Only the coordinator runs --all at integration. No sealed gate result is claimed here.
+
+## Implementation detail
+
+The engine's publication recheck runs before it stages the head and before the
+`.Before_Rename` hook. That order leaves a revocation window for a host grant
+that can change independently of the topic directory. The topic binding also
+supplies a final source check between the engine's staged-head validation and
+head installation. The reader holds its pin and the topic locks until it
+rechecks the reader and current grants and releases the rendered result. The
+reader verifies the generation name still resolves to its pinned directory
+before and after using that name to open a ranking handle.
+
+The owner grammar uses `--origin correction` with operation
+`noko.memory.topic.ACTION.correction` and `--origin review` with operation
+`noko.memory.topic.ACTION.review`. Omitting origin selects User and the base
+operation. The typed review adapter requires a live host restriction and
+derives Review before reading any document.

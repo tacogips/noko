@@ -24,6 +24,8 @@ CLI = ROOT / "odin/memoryrecordcli"
 REPLAY = PKG / "versions_replay"
 TESTS = ROOT / "tests/memory_versions"
 UNIT_COUNT = 5
+TOPIC_TESTS = ROOT / "tests/topic_memory"
+TOPIC_VET = ["-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access"]
 WITNESSES = ["undo_redo_run", "branch_run", "restore_run", "partial_run", "stale_run", "missing_run", "owner_run",
              "page_run", "retire_run", "preview_run", "anytag_run", "rollback_run"]
 # mutant: (witness that must diverge, replay field that must differ)
@@ -131,6 +133,24 @@ def main():
         run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
         run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
 
+    topic_lean = TOPIC_TESTS / "History.lean"
+    topic_code = "\n".join(line for line in topic_lean.read_text().splitlines() if not line.lstrip().startswith("--"))
+    require(not re.search(r"\b(sorry|admit|axiom|native_decide|unsafe|implemented_by|opaque)\b", topic_code),
+            "topic-memory proof bypass")
+    run("topic-memory-lean", [ROOT / ".raven/raven", "lean", "prove", topic_lean])
+    topic_model = TOPIC_TESTS / "history.qnt"
+    run("topic-memory-quint-check", [ROOT / ".raven/raven", "quint", "check", topic_model])
+    run("topic-memory-quint-invariant", ["quint", "run", topic_model, "--backend", "typescript", "--invariant", "safe",
+                                       "--max-steps", "25", "--max-samples", "50", "--seed", "12345",
+                                       "--out-itf", str(evidence / "topic-memory-seed.itf.json")])
+    witness_dir = evidence / "topic-memory-witness"
+    witness_dir.mkdir()
+    out = run("topic-memory-quint-witness", ["quint", "test", topic_model, "--backend", "typescript", "--match", "^scoped_run$",
+                                            "--seed=12345", "--out-itf", str(witness_dir / "{test}.itf.json")])
+    witnesses = list(witness_dir.glob("*.itf.json"))
+    require(len(witnesses) == 1 and "1 passing" in out and "failing" not in out,
+            "topic-memory model did not produce exactly one successful witness")
+
     faulted = []
     for fault in FAULTS:
         binary = work / ("noko-fault-" + fault)
@@ -144,6 +164,21 @@ def main():
                                    f"-o:{mode}", *extra, f"-out:{binary}"])
         out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, *faulted, private("cli-" + mode)])
         require("memory version CLI checks ok" in out, "CLI checks did not finish")
+
+        consumer = work / f"topic-memory-consumer-{mode}"
+        run(f"topic-memory-consumer-build-{mode}", ["odin", "build", TOPIC_TESTS / "consumer", *TOPIC_VET,
+                                                   f"-o:{mode}", f"-out:{consumer}"])
+        out = run(f"topic-memory-allocations-{mode}", ["odin", "test", TOPIC_TESTS / "unit", *TOPIC_VET,
+                                                       f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                                       f"-out:{evidence / ('topic-memory-unit-' + mode)}"])
+        require(re.search(r"Finished 1 test\b", out), "topic-memory allocator case did not finish")
+        out = run(f"topic-memory-history-{mode}", [sys.executable, "-B", TOPIC_TESTS / "check.py",
+                                                  "history", private("topic-memory-" + mode), binary, consumer])
+        require("topic-memory history completed 3 cases" in out, "topic-memory history cases did not finish")
+        out = run(f"topic-memory-replay-{mode}", [sys.executable, "-B", TOPIC_TESTS / "check.py",
+                                                 "replay", private("topic-memory-replay-" + mode), binary, consumer,
+                                                 witnesses[0]])
+        require("topic-memory replay completed 18 states" in out, "topic-memory replay did not finish")
 
     print("record versions check passed", evidence.relative_to(ROOT))
 

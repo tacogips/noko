@@ -455,12 +455,22 @@ def gate(pool):
     base = load_cases()
     host_cases(base, debug, fixture, host, flush_cli, deleted_cli, work, evidence)
     metrics = {"binaries": {}}
+    topic_tests = ROOT / "tests/topic_memory"
+    topic_consumer = work / "topic-memory-consumer"
+    run("topic-memory-consumer-build", ["odin", "build", topic_tests / "consumer", check_modes.tool(),
+                                       "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access",
+                                       f"-out:{topic_consumer}"])
     for label, binary in check_modes.select((("debug", debug), ("speed", noko))):
         cases = IndexCases(base, binary, fixture, work / ("cases-" + label), evidence)
         cases.run_all()
         stray_write_control(base, binary, fixture, work / ("stray-" + label), evidence, require)
         metrics["binaries"][label] = cases.metrics
         require(not cases.fails, f"{label} CLI failures:\n" + "\n".join(cases.fails))
+        topic_work = work / ("topic-memory-" + label)
+        topic_work.mkdir(mode=0o700)
+        out = run("topic-memory-search-" + label, [sys.executable, "-B", topic_tests / "check.py",
+                                                   "search", topic_work, binary, topic_consumer, fixture])
+        require("topic-memory search completed 1 case" in out, "topic-memory search case did not finish")
     proof.result()
     summary["metrics"] = metrics
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
