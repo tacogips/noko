@@ -1,20 +1,20 @@
 #+build darwin
 // Key-value, page state and checkpoint steps. The record workflow nodes need a
-// socket client, so each step runs the record service on a private pair.
+// socket client, so each step holds one channel to the private owner process.
 package statestephost
 
 import statestep ".."
 import policy "../../cachepolicy"
 import records "../../records"
 import client "../../records/client"
-import service "../../records/client/service"
+import process "../../records/process"
 import recordworkflow "../../records/client/workflow"
 import owner "../../records/owner"
 import "core:crypto/hash"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
-import "core:thread"
 import "core:time"
 
 PRINCIPAL :: "local"
@@ -22,22 +22,11 @@ CHECKPOINT_ROWS :: records.PAGE_STATE_PREFIX + "flow-checkpoint/"
 MAX_PAGE_ID_BYTES :: 400
 MAX_PAGE_STATE :: recordworkflow.MAX_PAGE_STATE
 
-// An owner, its server thread and the client of one step. The caller of
-// records_open owns it and releases it with records_close on every path.
+// The worker owns this handle and its one adopted channel until finalization.
 @(private)
 Records :: struct {
-	owner:  ^owner.Owner,
-	server: ^thread.Thread,
+	owner: process.Records_Owner,
 	client: ^client.Client,
-}
-
-// lifetime: o is owned by the Records of the caller, which joins this thread
-// before it closes o. a is thread safe and outlives the thread.
-@(private)
-records_serve :: proc(o: ^owner.Owner, end: posix.FD, a: mem.Allocator) {
-	ends := [1]posix.FD{end}
-	// serve closes the end. It returns when the client end closes.
-	_ = service.serve(o, ends[:], {allocator = a})
 }
 
 @(private)
@@ -97,59 +86,136 @@ records_refusal :: proc(w: ^Work, s: client.Status) -> End {
 	return failed(status_reason(s))
 }
 
-// false: nothing was changed and end says why.
+// Open the records directory beneath the held private state root. Both
+// descriptors stay open through every attempt to acquire the owner.
 @(private)
-records_open :: proc(w: ^Work, out: ^Records) -> (end: End, ok: bool) {
-	path, reason := area(w, "records")
-	if reason != .None {return failed(reason), false}
-	shared, shared_ok := allow_names(w, .Kv)
-	bindings, berr := make([]client.Binding, 1, w.a)
-	if !shared_ok || berr != nil {return NO_MEMORY, false}
-	bindings[0] = {workflow = w.r.workflow, shared = shared, allowed = {.Get, .List, .Set, .Delete, .Page}}
-	channels, channels_ok := service.owner_channels(bindings, w.a)
-	if !channels_ok || w.latch.failed {return NO_MEMORY, false}
+records_open :: proc(w: ^Work, out: ^Records, allowed: client.Permissions) -> (end: End, ok: bool) {
 	start := time.tick_now()
-	held: ^owner.Owner
-	for {
-		if stopped(w) {return STOPPED, false}
-		err: owner.Error
-		held, err = owner.open(path, PRINCIPAL, channels, {create = true, allocator = w.raw})
-		if err == .None {break}
-		if err != .In_Use {return failed(owner_reason(err)), false}
-		again, over := pause(w, start)
-		if again {continue}
-		return over if over.o == .Stopped else failed(.Busy), false
+	dir, derr := strings.clone_to_cstring(w.r.dir, w.a)
+	path, perr := strings.concatenate({w.r.dir, "/records"}, w.a)
+	if derr != nil || perr != nil {return NO_MEMORY, false}
+	root := posix.open(dir, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if root < 0 {return failed(.Unsafe), false}
+	end, ok = records_open_root(w, out, root, path, allowed, start)
+	if posix.close(root) != .OK {
+		if ok {return records_end(w, out, failed(.Storage)), false}
+		fmt.eprintln("records state directory close failed")
 	}
-	mine, theirs, pst := client.pair()
-	if pst != .None {
-		owner.close(held)
+	return end, ok
+}
+
+@(private)
+records_open_root :: proc(w: ^Work, out: ^Records, root: posix.FD, path: string, allowed: client.Permissions,
+                         start: time.Tick) -> (end: End, ok: bool) {
+	if !private_directory(root) {return failed(.Unsafe), false}
+	st: posix.stat_t
+	if posix.fstat(root, &st) != .OK ||
+	   !process.ro_verify_directory(root, w.r.dir, u32(st.st_dev), u64(st.st_ino)) {
+		return failed(.Unsafe), false
+	}
+	if stopped(w) {return STOPPED, false}
+	if posix.mkdirat(root, "records", {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {
 		return failed(.Storage), false
 	}
-	server := thread.create_and_start_with_poly_data3(held, theirs, w.raw, records_serve)
-	if server == nil {
-		posix.close(mine)
-		posix.close(theirs)
-		owner.close(held)
-		return NO_MEMORY, false
+	dir := posix.openat(root, "records", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if dir < 0 {return failed(.Unsafe), false}
+	if private_directory(dir) {
+		end, ok = records_start(w, out, dir, path, allowed, start)
+	} else {
+		end = failed(.Unsafe)
 	}
-	// open takes the descriptor whatever happens.
-	c, cst := client.open(mine, bindings[0], 0, w.a)
-	if cst != .None {
-		thread.destroy(server)
-		owner.close(held)
-		return NO_MEMORY if cst == .Resource else failed(.Storage), false
+	if ok && !process.ro_verify_directory(root, w.r.dir, u32(st.st_dev), u64(st.st_ino)) {
+		end, ok = records_end(w, out, failed(.Unsafe)), false
 	}
-	out^ = {held, server, c}
+	if posix.close(dir) != .OK {
+		if ok {return records_end(w, out, failed(.Storage)), false}
+		fmt.eprintln("records directory close failed")
+	}
+	return end, ok
+}
+
+@(private)
+records_start :: proc(w: ^Work, out: ^Records, dir: posix.FD, path: string, allowed: client.Permissions,
+                      start: time.Tick) -> (End, bool) {
+	shared, shared_ok := allow_names(w, .Kv)
+	bindings, berr := make([]client.Binding, 1, w.a)
+	if !shared_ok || berr != nil || w.latch.failed {return NO_MEMORY, false}
+	bindings[0] = {workflow = w.r.workflow, shared = shared, allowed = allowed}
+	executable: [1100]u8
+	exe := process.records_owner_self_path(&executable)
+	if !process.ro_exe_ok(exe) {return failed(.Storage), false}
+	check_stop :: proc(data: rawptr) -> bool {return stopped(cast(^Work)data)}
+	cfg := process.Records_Owner_Config{
+		exe = exe, root = path, principal = PRINCIPAL, bindings = bindings, create = true,
+		borrow_dir = true, held_dir = dir, stop = {ctx = w, check = check_stop},
+	}
+	reason := statestep.Reason.Storage
+	for {
+		if stopped(w) {return STOPPED, false}
+		left := LOCK_WAIT - time.tick_since(start)
+		if left <= 0 {return failed(reason), false}
+		// After a valid lock refusal, keep the last polling interval within
+		// the budget rather than starting a handshake with only a sliver left.
+		if reason == .Busy && left <= LOCK_PAUSE {
+			time.sleep(left)
+			continue
+		}
+		cfg.startup_ms = max(1, int(time.duration_milliseconds(left)))
+		err := process.records_owner_start(&out.owner, cfg, w.a)
+		if err == .None {break}
+		result := out.owner.result
+		if result.close_failed || (out.owner.pid > 0 && !result.reaped) {
+			fmt.eprintln("records owner startup cleanup failed")
+			return failed(.Storage), false
+		}
+		if err == .Stopped || stopped(w) {return STOPPED, false}
+		if err == .Resource || w.latch.failed {return NO_MEMORY, false}
+		if err == .Identity ||
+		   (out.owner.ready_failure && out.owner.child_code == int(process.Records_Owner_Exit.Identity)) {
+			return failed(.Unsafe), false
+		}
+		if err != .Child_Failed || !out.owner.ready_failure ||
+		   out.owner.child_code != int(process.Records_Owner_Exit.Open) ||
+		   out.owner.owner_error == .None {
+			// If the current launch hit the deadline after observing contention,
+			// its missing READY is still a transport failure.
+			return failed(.Storage), false
+		}
+		reason = owner_reason(out.owner.owner_error)
+		if out.owner.owner_error != .In_Use {return failed(reason), false}
+		left = LOCK_WAIT - time.tick_since(start)
+		if left > 0 {time.sleep(min(left, LOCK_PAUSE))}
+	}
+	if stopped(w) {return records_end(w, out, STOPPED), false}
+	c, status := process.records_owner_open_client(&out.owner, 0, client.DEFAULT_TIMEOUT_MS, w.a)
+	if status != .None {
+		end := NO_MEMORY if status == .Resource else failed(.Storage)
+		return records_end(w, out, end), false
+	}
+	out.client = c
+	if !process.records_owner_directory_matches(&out.owner, path) {
+		return records_end(w, out, failed(.Unsafe)), false
+	}
 	return {}, true
 }
 
-// The client goes first so that the server ends, then the join, then the owner.
+// Close the data channel before the control link, then reap before returning
+// the outcome. A confirmed write or refusal remains definitive after cleanup.
 @(private)
-records_close :: proc(r: ^Records) {
+records_end :: proc(w: ^Work, r: ^Records, end: End) -> End {
+	close_failed := false
+	if r.client != nil && r.client.link.open {
+		close_failed = posix.close(r.client.link.fd) != .OK
+		r.client.link = {fd = -1}
+	}
 	client.close(r.client)
-	thread.destroy(r.server)
-	owner.close(r.owner)
-	r^ = {}
+	r.client = nil
+	result := process.records_owner_stop(&r.owner)
+	if close_failed || result.close_failed || !result.reaped || result.code != 0 {
+		fmt.eprintln("records owner shutdown failed")
+		if w.effect == .Read && end.o == .Done {return failed(.Storage)}
+	}
+	return end
 }
 
 @(private)
@@ -160,14 +226,30 @@ node_call :: proc(w: ^Work, c: ^client.Client, input, config: string) -> (string
 
 @(private)
 run_kv :: proc(w: ^Work) -> End {
+	allowed: client.Permissions
+	#partial switch w.r.op {
+	case .Kv_Get:    allowed = {.Get}
+	case .Kv_List:   allowed = {.List}
+	case .Kv_Set:    allowed = {.Get, .Set}
+	case .Kv_Delete: allowed = {.Get, .Delete}
+	case: return failed(.Config)
+	}
 	link: Records
-	end, ok := records_open(w, &link)
+	end, ok := records_open(w, &link, allowed)
 	if !ok {return end}
-	defer records_close(&link)
-	if stopped(w) {return STOPPED}
+	if stopped(w) {return records_end(w, &link, STOPPED)}
+	first_id := link.client.last_id
 	text, status := node_call(w, link.client, w.input_text, w.r.config)
-	if status != .None {return records_refusal(w, status)}
-	return done(text)
+	if status != .None {
+		// node_call passes no pinned revision, so the first request for either
+		// KV mutation is Head. A loss there cannot have sent the mutation.
+		if (w.r.op == .Kv_Set || w.r.op == .Kv_Delete) &&
+		   u64(link.client.last_id) <= u64(first_id) + 1 {
+			return records_end(w, &link, failed(status_reason(status)))
+		}
+		return records_end(w, &link, records_refusal(w, status))
+	}
+	return records_end(w, &link, done(text))
 }
 
 @(private)
@@ -214,11 +296,16 @@ run_page :: proc(w: ^Work) -> End {
 	put(&config, "}")
 	if w.latch.failed {return NO_MEMORY}
 	link: Records
-	end, ok := records_open(w, &link)
+	allowed := client.Permissions{.Page, .Set} if update else client.Permissions{.Page, .Get}
+	end, ok := records_open(w, &link, allowed)
 	if !ok {return end}
-	defer records_close(&link)
+	return records_end(w, &link, records_page_call(w, link.client, input, strings.to_string(config)))
+}
+
+@(private)
+records_page_call :: proc(w: ^Work, c: ^client.Client, input, config: string) -> End {
 	if stopped(w) {return STOPPED}
-	text, status := node_call(w, link.client, input, strings.to_string(config))
+	text, status := node_call(w, c, input, config)
 	if status != .None {return records_refusal(w, status)}
 	if len(text) < 2 || text[0] != '{' {return LOST if w.effect != .Read else failed(.Storage)}
 	joined, err := strings.concatenate({`{"when":{"always":true},`, text[1:]}, w.a)
@@ -285,30 +372,38 @@ run_checkpoint :: proc(w: ^Work) -> End {
 	row, row_ok := checkpoint_row(key.text, w.a)
 	if !row_ok || w.latch.failed {return NO_MEMORY}
 	link: Records
-	end, ok := records_open(w, &link)
+	allowed := client.Permissions{.Page, .Get}
+	if action.text != "load" {allowed += {.Set}}
+	end, ok := records_open(w, &link, allowed)
 	if !ok {return end}
-	defer records_close(&link)
+	return records_end(w, &link, records_checkpoint_call(w, link.client, action.text, key.text, row, change, expected))
+}
+
+@(private)
+records_checkpoint_call :: proc(w: ^Work, c: ^client.Client, action, key, row: string,
+                                change: statestep.Change, expected: u64) -> End {
 	if stopped(w) {return STOPPED}
-	got, status := client.call(link.client, {op = .Get, kind = .Internal, scope = w.scope, key = row}, nil, w.a)
+	reason: statestep.Reason
+	got, status := client.call(c, {op = .Get, kind = .Internal, scope = w.scope, key = row}, nil, w.a)
 	// Nothing was written yet, so even a write step fails cleanly here.
 	if status != .None {return failed(status_reason(status))}
 	current := statestep.Checkpoint{cursor = {kind = .Null}}
 	revision: u64
 	if got.live {
 		revision = got.entry.revision
-		current, reason = statestep.checkpoint_decode(got.entry.value, key.text, w.a)
+		current, reason = statestep.checkpoint_decode(got.entry.value, key, w.a)
 		if reason != .None {return failed(reason)}
 	}
-	if action.text != "load" {
+	if action != "load" {
 		if expected != revision {return failed(.Conflict)}
 		current, reason = statestep.checkpoint_apply(current, change, w.a)
 		if reason != .None {return failed(reason)}
 		next: string
-		next, reason = statestep.checkpoint_encode(&current, key.text, w.a)
+		next, reason = statestep.checkpoint_encode(&current, key, w.a)
 		if reason != .None {return failed(reason)}
 		if w.latch.failed {return NO_MEMORY}
 		if stopped(w) {return STOPPED}
-		saved, set_status := client.call(link.client, {op = .Set, kind = .Internal, scope = w.scope, key = row, value = next, expected = expected}, nil, w.a)
+		saved, set_status := client.call(c, {op = .Set, kind = .Internal, scope = w.scope, key = row, value = next, expected = expected}, nil, w.a)
 		if set_status != .None {return records_refusal(w, set_status)}
 		revision = saved.revision
 	}

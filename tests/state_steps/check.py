@@ -63,15 +63,18 @@ class Box:
         self.state.mkdir(mode=0o700)
 
     def call(self, verb, *args, run_id=7, env=None, state=True, allow=()):
+        argv = self.argv(verb, *args, run_id=run_id, state=state, allow=allow)
+        return subprocess.run(argv, env=self.h.env(env), capture_output=True, text=True, timeout=TIMEOUT,
+                              stdin=subprocess.DEVNULL, cwd=self.h.root)
+
+    def argv(self, verb, *args, run_id=7, state=True, allow=()):
         flags = []
         if state:
             flags += ["--state", str(self.state if state is True else state)]
         for entry in allow:
             flags += ["--state-allow", entry]
-        argv = [self.h.binary, *self.h.prefix, verb, "--store", str(self.h.store), "--run-id", str(run_id),
+        return [self.h.binary, *self.h.prefix, verb, "--store", str(self.h.store), "--run-id", str(run_id),
                 *flags, *args]
-        return subprocess.run(argv, env=self.h.env(env), capture_output=True, text=True, timeout=TIMEOUT,
-                              stdin=subprocess.DEVNULL, cwd=self.h.root)
 
     def run(self, nodes, run_id=7, transitions=None, **more):
         plan = write_plan(self.h, nodes, transitions, name="plan%d.json" % run_id)
@@ -443,7 +446,15 @@ def case_failure(binary, scratch):
         expect(MARKER not in answer.stdout + answer.stderr, verb + " holds no marker " + describe(answer))
 
 
-def process(binary, scratch):
+def case_workflow_owner_pid(scratch, output, base_only=False):
+    spec = importlib.util.spec_from_file_location("workflow_owner",
+                                                  ROOT / "tests/workflow_owner/check.py")
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    observer.run(sys.modules[__name__], scratch, output, base_only)
+
+
+def process(binary, scratch, output):
     cases = [case_kv, case_scope, case_page, case_checkpoint, case_cache, case_memory, case_fresh, case_parallel,
              case_grants, case_failure]
     if Path(binary).name != "noko":
@@ -456,6 +467,8 @@ def process(binary, scratch):
             expect(False, "%s raised %s" % (case.__name__, traceback.format_exc()[-800:]))
 
     cs.run_jobs(one, cases)
+    if Path(binary).name != "noko":
+        case_workflow_owner_pid(scratch, output)
 
 
 # ---------------------------------------------------------------- records
@@ -579,7 +592,10 @@ def noko_cases(noko, driver, scratch):
     case_killed_receipt(noko, driver, scratch)
 
 
-def one_case(name, binary, scratch):
+def one_case(name, binary, scratch, output):
+    if name in ("workflow_owner_pid", "workflow_owner_pid_base"):
+        case_workflow_owner_pid(scratch, output, name == "workflow_owner_pid_base")
+        return
     if name == "killed_receipt":
         case_killed_receipt(os.environ["STATE_NOKO"], binary, scratch)
         return
@@ -598,11 +614,14 @@ def main():
     Path(args[-1]).mkdir(parents=True, exist_ok=True)
     base = private_base()
     if mode == "case":
-        one_case(args[1], str(Path(args[2]).resolve()), base)
+        one_case(args[1], str(Path(args[2]).resolve()), base, Path(args[-1]).resolve())
     elif mode == "noko":
         noko_cases(str(Path(args[1]).resolve()), str(Path(args[2]).resolve()), base)
+    elif mode == "process":
+        output = Path(os.environ.get("RAVEN_RUN_DIR", ROOT / ".raven")).resolve()
+        process(str(Path(args[1]).resolve()), base, output)
     else:
-        groups = {"pure": pure, "records": records_group, "process": process}
+        groups = {"pure": pure, "records": records_group}
         groups[mode](str(Path(args[1]).resolve()), base)
     # A case summary names its case: the mutation controls judge by it.
     what = "case " + args[1] if mode == "case" else mode
