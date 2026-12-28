@@ -694,4 +694,34 @@ theorem rejected_leaf_prevents_batch_publication (old : Store CatalogRows)
     simp [rejected] at accepted
   simp [importBatch, blocked]
 
+-- Validated immutable content. A bundle body includes its root. Publication
+-- coordinates belong to the enclosing revision and are not cursor content.
+inductive SnapshotContent where
+  | legacy (root : List UInt8)
+  | bundle (root body : List UInt8)
+  deriving DecidableEq
+
+structure BoundContent where
+  sequence : Nat
+  commit : Nat
+  content : SnapshotContent
+
+def cursorAgrees (head selected : BoundContent) : Prop :=
+  head.content = selected.content
+
+theorem restore_preserves_cursor_content (selected : BoundContent) (sequence commit : Nat) :
+    cursorAgrees ⟨sequence, commit, selected.content⟩ selected := rfl
+
+theorem identical_root_cannot_hide_asset_change (hseq hcommit sseq scommit : Nat)
+    (root first second : List UInt8) (different : first ≠ second) :
+    ¬ cursorAgrees ⟨hseq, hcommit, .bundle root first⟩ ⟨sseq, scommit, .bundle root second⟩ := by
+  intro same
+  exact different (SnapshotContent.bundle.inj same).2
+
+theorem identical_root_cannot_hide_format_change (hseq hcommit sseq scommit : Nat)
+    (root body : List UInt8) :
+    ¬ cursorAgrees ⟨hseq, hcommit, .legacy root⟩ ⟨sseq, scommit, .bundle root body⟩ := by
+  intro same
+  cases same
+
 end Catalog

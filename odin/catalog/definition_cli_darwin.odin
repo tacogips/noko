@@ -12,7 +12,6 @@ import "core:time"
 import dc "../definitioncli"
 import de "../definitionedit"
 import dr "../definitionretention"
-import fp "../flowplan"
 
 // rows hold every content revision since the latest deletion in ascending
 // order. Their owner borrows the id of the call. cursor is the current version.
@@ -277,15 +276,8 @@ plan_publication :: proc(o: ^Owner, req: Publish_Request, prepared: ^Prepared_Re
  prepared.bytes = bytes
  prepared.head = head
  prepared.head.key.sequence = decision.revision
- plan, diagnostic, compile_error := compile_candidate_inputs(req.id, bytes, {}, candidate_caps(), a)
- if compile_error != .None {
-  err = .Out_Of_Memory if diagnostic.code == .Out_Of_Memory else compile_error
-  return
- }
- summary, ok := fp.summary(&plan)
- if ok { prepared.revision, prepared.instance = summary.revision, summary.instance }
- fp.release(&plan)
- if !ok { err = .Invalid_Input }
+ carry_bundle(o,head.key,prepared,a) or_return
+ compile_prepared(req.id,{},prepared,a) or_return
  return
 }
 

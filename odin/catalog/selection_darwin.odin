@@ -98,6 +98,7 @@ select_internal :: proc(o: ^Owner, caller: Caller, expected: Snapshot, revision,
  if se != .None { return {}, se }
  defer release_snapshot(&snapshot)
  if compare && (snapshot.revision != revision || snapshot.instance != instance) { fp.release(&plan); return {}, .Conflict }
+ if snapshot.tag == 2 { fp.release(&plan); return {}, .Unsupported }
  fd, pe := acquire_pin(o.root.store_fd, File_Identity{device = o.root.device, inode = o.root.inode}, head.ordinal, false)
  if pe != .None { fp.release(&plan); return {}, pe }
  selection := Selection{key = expected, revision = snapshot.revision, instance = snapshot.instance, plan = plan, pin_fd = fd}

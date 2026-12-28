@@ -31,7 +31,11 @@ durability_fault :: proc(point: string) -> bool {
   msg := "D\n"
   if posix.write(posix.FD(3), raw_data(msg), c.size_t(len(msg))) != len(msg) { durability_exit(191) }
   fd := Durability_Poll{fd = 4, events = 1}
-  _ = durability_poll(&fd, 1, 10000)
+  ready := durability_poll(&fd, 1, 10000)
+  if point == "bundle-root-open-v1" && ready > 0 && fd.revents & 1 != 0 {
+   resume: [8]u8
+   if posix.read(posix.FD(4), &resume[0], 8) == 8 && string(resume[:]) == "NOKORSM1" { return true }
+  }
   durability_exit(192)
  }
  return false

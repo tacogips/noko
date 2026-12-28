@@ -46,6 +46,7 @@ select_durable :: proc(o: ^Owner, caller: Caller, expected: Snapshot, digests: M
  fp.release(&plan)
  if snapshot.kind == .Delete || len(snapshot.bytes) == 0 { return {}, .Damaged_Snapshot }
  if pair, ok := digests.?; ok && (snapshot.revision != pair.revision || snapshot.instance != pair.instance) { return {}, .Conflict }
+ if snapshot.tag == 2 { return {}, .Unsupported }
  fd, pe := acquire_pin(o.root.store_fd, File_Identity{device = o.root.device, inode = o.root.inode}, head.ordinal, false)
  if pe != .None { return {}, pe }
  result = Durable_Selection{

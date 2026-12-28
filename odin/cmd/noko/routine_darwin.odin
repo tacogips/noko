@@ -410,7 +410,7 @@ routine_offered_names :: proc(offer: Routine_Offer, allocator: mem.Allocator) ->
 @(private = "file")
 routine_admit_offered :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, workflow: string, sequence: i64, offer: Routine_Offer) {
 	caller := catalog.Caller{principal = actor, read = true, source = true}
-	detail, failure := catalog.registry_detail(&a.owner, caller, workflow, true, context.allocator)
+	detail, failure := catalog.registry_detail(&a.owner, caller, workflow, true, context.allocator, require_complete_file = true)
 	if failure != .None { return }
 	defer {
 		mem.zero_explicit(raw_data(detail.bytes), len(detail.bytes))

@@ -15,8 +15,8 @@ local_caps :: proc(check_agent: bool) -> fp.Capabilities {
 }
 
 // The durable run and `validate`, which launches nothing, also admit command
-// steps and the gated kinds. Every other profile keeps command = false and
-// no gated kind. Sleep and data steps need no launch consent.
+// steps and the gated kinds. The bundle definition profile admits commands
+// for inspection only. Sleep and data steps need no launch consent.
 run_caps :: proc(agent, command: bool, workflow := false) -> fp.Capabilities {
 	caps := local_caps(agent)
 	caps.command = command
@@ -34,6 +34,13 @@ run_caps :: proc(agent, command: bool, workflow := false) -> fp.Capabilities {
 // authority stays with the runtime profile and its validated grant.
 definition_caps :: proc() -> fp.Capabilities {
 	return {roles = {.Compute, .Assistant, .Reviewer}, agent = true}
+}
+
+// Definition-only admission for validated bundle projections.
+bundle_definition_caps :: proc() -> fp.Capabilities {
+	caps := definition_caps()
+	caps.command = true
+	return caps
 }
 
 // Execution profile of the guarded review-run route. Only that route adds

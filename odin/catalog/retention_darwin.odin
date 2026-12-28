@@ -316,7 +316,7 @@ plan_retention_item :: proc(o: ^Owner, item: ^Retention_Item, req: Retention_Req
  selected := load_member(o, item.id, entries[item.index], {}, a) or_return
  defer release_snapshot(&selected)
  check_member_receipt(o.db, item.id, head.key.sequence) or_return
- if string(current.bytes) != string(selected.bytes) { return .Corrupt }
+ if !same_content(current,selected) { return .Corrupt }
  expected := dr.Fence{entries[item.index], head.key.sequence}
  if req.has_fences { expected = {req.version, req.revision} }
  // Native storage keeps no per version pin. Selections fence the workflow.
@@ -532,7 +532,7 @@ publish_retention :: proc(o: ^Owner, caller: Caller, req: Retention_Request, ite
  selected := load_member(o, item.id, version, {}, a) or_return
  defer release_snapshot(&selected)
  // bytes stays owned by selected.
- prepared := [1]Prepared_Revision{{head = item.head, restore = version, revision = selected.revision, instance = selected.instance, bytes = selected.bytes, fence = -1, allocator = a}}
+ prepared := [1]Prepared_Revision{{head = item.head, restore = version, revision = selected.revision, instance = selected.instance, bytes = selected.bytes, body = selected.body, fence = -1, allocator = a}}
  prepared[0].head.key.sequence = item.decision.revision
  heads := [1]Head{prepared[0].head}
  key := publication_key(o.root.authority, caller.principal, req.request, position)

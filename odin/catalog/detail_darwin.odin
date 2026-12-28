@@ -64,10 +64,12 @@ detail_inputs_in_transaction :: proc(o: ^Owner, id: string, key: Snapshot, inclu
  defer release_snapshot(&snapshot)
  if snapshot.kind != .Delete {
   defer fp.release(&plan)
+  if include_source && snapshot.tag == 2 { return {}, .Unsupported }
   if diagnostic := host.project(&plan, &result.view); diagnostic.code != .None {
    if diagnostic.code == .Out_Of_Memory { return {}, .Out_Of_Memory }
    return {}, .Damaged_Snapshot
   }
+  result.view.revision, result.view.instance = snapshot.revision, snapshot.instance
  }
  head, exists, head_error := query_head(o, id)
  if head_error != .None { return {}, head_error }

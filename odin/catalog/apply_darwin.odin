@@ -53,7 +53,7 @@ apply :: proc(o: ^Owner, caller: Caller, key: Request_ID, change: Change, a: mem
 @(private)
 publish_prepared :: proc(o: ^Owner, caller: Caller, change: Change, fingerprint: Digest, prepared: []Prepared_Revision, receipt: Receipt, high_water: i64) -> Error {
  for p in prepared {
-  if err := append_snapshot(o, p.head, change.intent, p.restore, receipt.commit, p.revision, p.instance, p.bytes); err != .None { return err }
+  if err := append_snapshot(o, p.head, change.intent, p.restore, receipt.commit, p.revision, p.instance, p.bytes, p.body, p.allocator); err != .None { return err }
   _ = durability_fault("apply-between-items-v1")
  }
  if err := advance_commit(o.db, high_water); err != .None { return err }

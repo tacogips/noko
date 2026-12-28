@@ -366,3 +366,20 @@ Preserve both expected and observed values and prove each changed input
 from the commit diff. Diagnose every other gate independently. Leave
 noko-p3-ledger-discrepancies.md unchanged and any failed gate open for
 independent reconciliation. Only integration runs --all.
+
+### Implementation boundary
+
+The source reader applies the existing relative-name grammar to explicit
+regular files and applies the printable ASCII bundle grammar after selecting
+a directory. Bundle import charges the actual keyed frame size and the
+remaining batch budget. Register learns the final workflow ID after the root
+token is read and checks the rebuilt frame against that ID before submission.
+
+Prompt edits can replace a literal text token in the bundle root even when
+other nodes are file-backed. A request to edit the contents of a referenced
+node or prompt file requires a replacement directory. Root-only registry
+reads remain available to authorized document readers. Event and routine
+source admission and the legacy workflow export additionally require the
+snapshot to be a complete single file, using the same registry read
+transaction. These consumers also need the full-tree staging work before
+they can accept bundles.

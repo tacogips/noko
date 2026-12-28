@@ -79,3 +79,23 @@ candidate_definition_profile_admits_agent_without_grant :: proc(t: ^testing.T) {
  testing.expect(t, .Reviewer not_in host.local_caps(true).roles)
  testing.expect(t, .Reviewer in host.review_caps().roles)
 }
+
+BUNDLE_COMMAND :: `{"format":"noko-plan-2","id":"demo","entryStepId":"s","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"n","kind":"command","command":{"argv":["/usr/bin/true"],"output":"status"}}],"steps":[{"id":"s","nodeId":"seed"},{"id":"c","nodeId":"n"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"c"}}]}`
+
+@(test)
+bundle_candidate_admits_only_the_bundle_profile :: proc(t: ^testing.T) {
+ source := transmute([]u8)string(BUNDLE_COMMAND)
+ entries := [?]Bundle_Entry{{path = BUNDLE_ROOT, kind = .File, bytes = source}}
+ body, err := encode_bundle(entries[:],MAX_ITEM_BYTES,context.allocator)
+ if !testing.expect_value(t,err,Error.None) { return }
+ defer delete(body)
+ for caps in ([4]fp.Capabilities{candidate_caps(),host.local_caps(true),host.runtime_caps(true,{}),host.review_caps()}) {
+  denied, diagnostic, refusal := compile_candidate("demo",source,caps,context.allocator)
+  testing.expect(t, denied == nil && refusal == .Invalid_Input && diagnostic.code == .Denied && diagnostic.denial == .Command)
+  fp.release(&denied)
+ }
+ plan, diagnostic, failure := compile_bundle_candidate("demo",source,body,{},context.allocator)
+ defer fp.release(&plan)
+ view: host.View
+ testing.expect(t, plan != nil && failure == .None && diagnostic.code == .None && host.project(&plan,&view).code == .None)
+}

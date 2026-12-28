@@ -11,6 +11,7 @@ Servers listen on 127.0.0.1 only. Each CLI call is a new process, so every
 readback also proves a reopen.
 """
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -21,6 +22,7 @@ import select
 import signal
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -284,7 +286,7 @@ def version_of(state):
     return meta[2]
 
 
-def interrupt(job, probe, point, args, stack):
+def interrupt(job, probe, point, args, stack, during=None):
     """Kill an owned probe child while it is stopped at one durability cut."""
     sr, sw = os.pipe()
     cr, cw = os.pipe()
@@ -308,6 +310,11 @@ def interrupt(job, probe, point, args, stack):
         os.write(cw, b'NOKODUR1')
         assert select.select([sr], [], [], 15)[0], (point, args, 'cut timeout')
         assert os.read(sr, 2) == b'D\n', (point, args)
+        if during is not None:
+            during()
+            os.write(cw, b'NOKORSM1')
+            out, err = child.communicate(timeout=30)
+            return child.returncode, out, err
         child.kill()
         child.communicate(timeout=30)
         assert child.returncode == -signal.SIGKILL, (point, child.returncode)
@@ -412,6 +419,119 @@ def check_damage(binary):
                 db.close()
             job.refused(b'Corrupt', 'catalog', 'list')
             job.refused(b'Corrupt', 'activate', 'demo')
+
+
+def check_bundle_rename_during_capture(binary, probe):
+    with ExitStack() as stack:
+        job = Job(stack, binary)
+        job.ok("catalog", "init")
+        tree = job.path / "project" / "bundle"
+        tree.mkdir(mode=0o700)
+        (tree / "workflow.json").write_bytes(source("bundle", "inside"))
+        before = job.state()
+
+        def replace_root():
+            tree.rename(tree.with_name("moved"))
+            tree.mkdir(mode=0o700)
+            (tree / "workflow.json").write_bytes(source("bundle", "outside sentinel"))
+
+        args = ("catalog", "import", "bundle", tree.name, "--request", job.key(), "--reason", "race")
+        code, out, err = interrupt(job, probe, "bundle-root-open-v1", args, stack, replace_root)
+        assert code == 1 and out == b"" and b"Invalid_Input_File" in err, (code, out, err)
+        assert b"outside sentinel" not in err and job.state() == before
+
+
+def bundle_parts(frame, ident):
+    offset = 100 + len(ident)
+    header, body = frame[:offset], frame[offset:]
+    assert body[:13] == b"noko-bundle-1"
+    count = struct.unpack_from(">I", body, 13)[0]
+    entries, cursor = [], 17
+    for _ in range(count):
+        start = cursor
+        path_size = struct.unpack_from(">I", body, cursor)[0]
+        cursor += 4 + path_size
+        kind, flag, size = struct.unpack_from(">BBI", body, cursor)
+        cursor += 6 + (32 + size if kind == 1 else 0)
+        entries.append(body[start:cursor])
+    assert cursor == len(body)
+    return header, entries
+
+
+def check_bundle_damage(binary):
+    def change_entry(entry, kind):
+        n = struct.unpack_from(">I", entry)[0]
+        meta = 4 + n
+        out = bytearray(entry)
+        if kind == "flag":
+            out[meta + 1] = 2
+        elif kind == "length":
+            struct.pack_into(">I", out, meta + 2, 0xFFFFFFFF)
+        elif kind == "hash":
+            out[meta + 6] ^= 1
+        return bytes(out)
+
+    for kind in ("remove-root", "add", "duplicate", "reorder", "truncate", "flag", "length",
+                 "hash", "header", "swap-keys", "swap-bodies", "tag", "mixed"):
+        with ExitStack() as stack:
+            job = Job(stack, binary)
+            job.ok("catalog", "init")
+            ident = "bundle"
+            tree = job.path / "project" / "tree"
+            tree.mkdir(mode=0o700)
+            (tree / "workflow.json").write_bytes(source(ident, "inside"))
+            (tree / "asset").write_bytes(b"first")
+            s1 = json.loads(job.ok("catalog", "import", ident, "tree", "--request", job.key(),
+                                   "--reason", "first"))["snapshots"][0]
+            (tree / "asset").write_bytes(b"second")
+            s2 = json.loads(job.ok("catalog", "update", ident, "tree", "--expected", s1,
+                                   "--request", job.key(), "--reason", "second"))["snapshots"][0]
+            with sqlite3.connect(job.path / "store" / "catalog.sqlite") as db:
+                rows = list(db.execute("SELECT c.bytes,h.digest FROM content c JOIN history h USING(id,seq) ORDER BY seq"))
+                for index, (frame, pair) in enumerate(rows):
+                    header, entries = bundle_parts(frame, ident)
+                    other_header, other_entries = bundle_parts(rows[1-index][0], ident)
+                    tag = b"\x02"
+                    if kind == "remove-root":
+                        entries.pop()
+                    elif kind in ("add", "duplicate"):
+                        if kind == "duplicate":
+                            entries.insert(0, entries[0])
+                        else:
+                            entries.insert(0, struct.pack(">I", 5) + b"a/b/c" + struct.pack(">BBI", 2, 0, 0))
+                    elif kind == "reorder":
+                        entries.reverse()
+                    elif kind == "truncate":
+                        entries[-1] = entries[-1][:-1]
+                    elif kind in ("flag", "length", "hash"):
+                        entries[0] = change_entry(entries[0], kind)
+                    elif kind == "swap-bodies":
+                        entries = other_entries
+                    body = b"noko-bundle-1" + struct.pack(">I", len(entries)) + b"".join(entries)
+                    if kind not in ("swap-bodies", "swap-keys", "header", "tag", "mixed"):
+                        # Keep history and header hashes consistent to exercise body parsing.
+                        pair = hashlib.sha256(body).digest() + pair[32:]
+                        digest_offset = 36 + len(ident)
+                        header = header[:digest_offset] + pair
+                    elif kind == "swap-keys":
+                        header = other_header[:36 + len(ident)] + header[36 + len(ident):]
+                    elif kind == "header":
+                        header = bytes([header[0] ^ 1]) + header[1:]
+                    elif kind == "tag":
+                        tag = b"\x03"
+                    content = header + body
+                    if kind == "mixed":
+                        tag = b"\x01"
+                        pair = hashlib.sha256(content).digest() + pair[32:]
+                    db.execute("UPDATE history SET tag=?,digest=?,size=? WHERE id=? AND seq=?",
+                               (tag, pair, len(content), ident, index+1))
+                    db.execute("UPDATE content SET bytes=? WHERE id=? AND seq=?", (content, ident, index+1))
+            db.close()
+            job.refused(b"Damaged_Snapshot", "catalog", "show", ident, s2)
+            job.refused(b"Damaged_Snapshot", "catalog", "restore", ident, s1, "--expected", s2,
+                        "--request", job.key(), "--reason", "damaged")
+            job.refused(b"Damaged_Snapshot", "catalog", "run", ident, "--expected", s2)
+
 
 
 def check_work_host(binary, probe, sanitizers=("", "address", "thread")):
@@ -999,8 +1119,10 @@ def main():
                 check(stack, binary)
             print(f'ok: {check.__name__} {binary}', flush=True)
         check_damage(binary)
+        check_bundle_damage(binary)
         print(f'ok: check_damage {binary}', flush=True)
     check_upgrade_interruption(debug, probe)
+    check_bundle_rename_during_capture(debug, probe)
     print('ok: check_upgrade_interruption', flush=True)
     check_work_host(debug, probe)
     print('ok: check_work_host', flush=True)

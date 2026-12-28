@@ -288,27 +288,28 @@ plan_definition :: proc(o: ^Owner, req: Definition_Request, prepared: ^Prepared_
  defer release_snapshot(&current)
  content := load_member(o, req.id, branch.entries[branch.index], req.inputs, a) or_return
  defer release_snapshot(&content)
- if string(current.bytes) != string(content.bytes) { err = .Corrupt; return }
+ if !same_content(current,content) { err = .Corrupt; return }
  prepared.head = head
  prepared.head.key.sequence = decision.revision
  if req.action == .Update {
-  bytes, text_err := fp.replace_literal_text(current.bytes, req.inputs.bindings, req.node, req.text, a)
+  bytes: []u8
+  text_err: fp.Text_Edit_Error
+  if current.tag == 2 {
+   bytes, text_err = fp.replace_bundle_literal_text(current.bytes,req.node,req.text,a)
+  } else {
+   bytes, text_err = fp.replace_literal_text(current.bytes,req.inputs.bindings,req.node,req.text,a)
+  }
   if text_err != .None { err = text_error(text_err); return }
   prepared.bytes = bytes
-  plan, diagnostic, compile_err := compile_candidate_inputs(req.id, bytes, req.inputs, candidate_caps(), a)
-  if compile_err != .None {
-   err = .Out_Of_Memory if diagnostic.code == .Out_Of_Memory else compile_err
-   return
+  if current.tag == 2 {
+   prepared.body = replace_bundle_root(req.id,current.body,bytes,a) or_return
   }
-  summary, ok := fp.summary(&plan)
-  if ok { prepared.revision, prepared.instance = summary.revision, summary.instance }
-  fp.release(&plan)
-  if !ok { err = .Invalid_Input; return }
+  compile_prepared(req.id,req.inputs,prepared,a) or_return
  } else {
   selected := load_member(o, req.id, decision.version, req.inputs, a) or_return
   defer release_snapshot(&selected)
-  prepared.bytes = selected.bytes
-  selected.bytes = nil
+  prepared.bytes, prepared.body = selected.bytes, selected.body
+  selected.bytes, selected.body = nil, nil
   prepared.revision, prepared.instance = selected.revision, selected.instance
   prepared.restore = decision.version
  }

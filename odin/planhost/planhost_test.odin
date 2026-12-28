@@ -161,3 +161,24 @@ admission_profiles_keep_reviewer_scoped :: proc(t: ^testing.T) {
 		testing.expect(t, caps.dependencies == nil)
 	}
 }
+
+@(test)
+test_bundle_command_profile_is_definition_only :: proc(t: ^testing.T) {
+	source := transmute([]u8)string(`{"format":"noko-plan-2","id":"demo","entryStepId":"s","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"n","kind":"command","command":{"argv":["/usr/bin/true"],"output":"status"}}],"steps":[{"id":"s","nodeId":"seed"},{"id":"c","nodeId":"n"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"c"}}]}`)
+	bundle := bundle_definition_caps()
+	expected := definition_caps()
+	expected.command = true
+	testing.expect(t, bundle.command && !definition_caps().command && bundle.roles == expected.roles &&
+		bundle.agent == expected.agent && bundle.kinds == expected.kinds &&
+		bundle.dynamic_items == expected.dynamic_items && bundle.dependencies == nil && expected.dependencies == nil)
+	for caps in ([4]fp.Capabilities{definition_caps(),local_caps(true),runtime_caps(true,{}),review_caps()}) {
+		plan, diagnostic := open_inputs(source,{},caps,context.allocator)
+		testing.expect(t, plan == nil && diagnostic.code == .Denied && diagnostic.denial == .Command)
+		fp.release(&plan)
+	}
+	plan, diagnostic := open_inputs(source,{},bundle,context.allocator)
+	defer fp.release(&plan)
+	view: View
+	testing.expect(t, plan != nil && diagnostic.code == .None && project(&plan,&view).code == .None)
+	testing.expect_value(t, view.node_count, u32(2))
+}
