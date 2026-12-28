@@ -19,7 +19,10 @@ import "core:sys/posix"
 
 @(private = "file")
 Copy_Source :: struct {
+	run:        ^Copy_Command, // lifetime: caller of the synchronous publisher
 	owner:      ^catalog.Owner,
+	matched:    catalog.Snapshot,
+	matched_commit: i64,
 	caller:     catalog.Caller,
 	id, result: string,
 	authority:  [16]u8,
@@ -60,7 +63,11 @@ copy_evidence :: proc(d: ^catalog.Detail, id: string) -> wc.Evidence {
 @(private = "file")
 copy_observe :: proc(data: rawptr, point: publisher.Point) -> bool {
 	s := (^Copy_Source)(data)
-	return s.host.observe(s.host.data, point)
+	if s.host.observe != nil && !s.host.observe(s.host.data, point) {return false}
+	if point == .Before_Commit {
+		return wc.same_evidence(s.run.selected, copy_head(data))
+	}
+	return true
 }
 
 @(private = "file")
@@ -69,20 +76,14 @@ copy_detail_matches :: proc(d: ^catalog.Detail, id: string) -> bool {
 		d.kind != .Delete && d.authority != ([16]u8{}) && d.sequence > 0 && d.commit > 0
 }
 
-// The current head. A failed read gives zero evidence, which matches nothing.
-@(private = "file")
-copy_current :: proc(owner: ^catalog.Owner, caller: catalog.Caller, id: string, a: mem.Allocator) -> wc.Evidence {
-	d, err := catalog.detail_inputs(owner, caller, id, {}, false, {}, a)
-	if err != .None {return {}}
-	defer catalog.release_detail(&d)
-	if !copy_detail_matches(&d, id) || !d.current || !d.active {return {}}
-	return copy_evidence(&d, id)
-}
-
+// A failed or stale visibility decision gives zero evidence.
 @(private = "file")
 copy_head :: proc(data: rawptr) -> wc.Evidence {
 	s := (^Copy_Source)(data)
-	return copy_current(s.owner, s.caller, s.id, s.allocator)
+	if !copy_visibility_holds(s.run) {return {}}
+	if s.matched_commit > 0 &&
+		catalog.check_copy_history(s.owner, s.caller, s.matched, s.matched_commit) != .None {return {}}
+	return s.run.selected
 }
 
 // The history reads of the ownership proof.
@@ -231,6 +232,9 @@ copy_matches_revision :: proc(s: ^Copy_Source, entry: ^catalog.Page_Entry, tree:
 	if entry.id_len <= 0 || entry.id_len > len(entry.id) || string(entry.id[:entry.id_len]) != s.id ||
 		entry.sequence <= 0 || entry.sequence >= s.sequence || entry.commit <= 0 {return .Unavailable}
 	key := catalog.Snapshot{authority = s.authority, id = s.id, sequence = entry.sequence}
+	if s.run.origin == .User {
+		if err := catalog.check_copy_history(s.owner, s.caller, key, entry.commit); err != .None {return copy_unproven(err)}
+	}
 	allocator, refused := copy_reading(s, .Detail)
 	if refused != .None {return copy_unproven(refused)}
 	d, err := catalog.detail_inputs(s.owner, s.caller, s.id, key, false, {}, allocator)
@@ -252,7 +256,9 @@ copy_matches_revision :: proc(s: ^Copy_Source, entry: ^catalog.Page_Entry, tree:
 	if identity == .Out_Of_Memory || admitted == .Out_Of_Memory {return .Out_Of_Memory}
 	if identity != .None || admitted != .None {return .Unavailable}
 	defer delete(want[root].bytes, allocator)
-	return .Match if wc.same_tree(tree, want) else .Mismatch
+	if !wc.same_tree(tree, want) {return .Mismatch}
+	if s.run.origin == .User {s.matched, s.matched_commit = key, entry.commit}
+	return .Match
 }
 
 // An existing tree is owned only when it is the complete export of this source
@@ -463,13 +469,16 @@ copy_report :: proc(steps: Copy_Steps, outcome: ^Copy_Outcome, source, destinati
 }
 
 // What the steps acquire and read, borrowed from the frame of
-// workflow_copy_run. owner, detail and selection are filled and released by
+// workflow_copy_run. The bindings, detail and selection are filled and released by
 // the steps.
 @(private = "file")
-Copy_Run :: struct {
+Copy_Command :: struct {
 	host:                   ^Copy_Host,
-	root:                   ^catalog.Verified_Root,
-	owner:                  catalog.Owner,
+	bindings:               Copy_Bindings,
+	scope:                  wc.Scope,
+	origin:                 wc.Origin,
+	selected:               wc.Evidence,
+	refusal:                string,
 	caller:                 catalog.Caller,
 	detail:                 catalog.Detail,
 	selection:              catalog.Selection,
@@ -485,34 +494,107 @@ Copy_Run :: struct {
 
 @(private = "file")
 copy_open :: proc(ctx: rawptr) -> catalog.Error {
-	run := (^Copy_Run)(ctx)
-	owner, err := catalog.open(run.root^, .Existing, context.allocator)
-	if err == .None {run.owner = owner}
-	return err
+	run := (^Copy_Command)(ctx)
+	for &slot, i in run.bindings.slots {
+		if !slot.configured {continue}
+		owner, err := catalog.open_copy(slot.root)
+		if err != .None {return err}
+		slot.owner, slot.opened = owner, true
+		err = catalog.copy_authority(&slot.owner, catalog.Copy_Role(i), run.caller)
+		if err != .None {
+			if i == 1 && err == .Unsupported {run.refusal = COPY_UNSUPPORTED_USER}
+			return err
+		}
+	}
+	p, u := &run.bindings.slots[0], &run.bindings.slots[1]
+	if p.opened && u.opened && p.owner.root.authority == u.owner.root.authority {return .Corrupt}
+	return .None
+}
+
+@(private = "file")
+copy_owner :: proc(run: ^Copy_Command) -> ^catalog.Owner {
+	return &run.bindings.slots[int(run.origin)-1].owner
+}
+
+@(private = "file")
+copy_visibility :: proc(run: ^Copy_Command) -> (wc.Origin, wc.Resolve_Result, catalog.Copy_Observation, catalog.Error) {
+	if run.host.root == nil && !copy_bindings_hold(&run.bindings, run.scope) {return .None, .Invalid, {}, .Conflict}
+	visibility := [2]wc.Visibility{.Unbound, .Unbound}
+	observed: [2]catalog.Copy_Observation
+	for &slot, i in run.bindings.slots {
+		if !slot.opened {continue}
+		role := catalog.Copy_Role(i)
+		if run.scope != .Auto && int(run.scope) != i+1 {
+			if err := catalog.copy_authority(&slot.owner, role, run.caller); err != .None {return .None, .Invalid, {}, err}
+			continue
+		}
+		value, err := catalog.observe_copy(&slot.owner, role, run.caller, run.source)
+		if err != .None {return .None, .Invalid, {}, err}
+		observed[i] = value
+		switch value.state {
+		case .Invalid: visibility[i] = .Invalid
+		case .Absent: visibility[i] = .Absent
+		case .Live: visibility[i] = .Live
+		}
+	}
+	origin, status := wc.resolve_source(run.scope, visibility[0], visibility[1])
+	if status != .Selected {return .None, status, {}, .None}
+	return origin, status, observed[int(origin)-1], .None
+}
+
+@(private = "file")
+copy_observation_evidence :: proc(value: catalog.Copy_Observation) -> wc.Evidence {
+	return {value.key.authority, value.key.id, value.key.sequence, value.commit, value.revision, value.instance}
+}
+
+@(private = "file")
+copy_visibility_holds :: proc(run: ^Copy_Command) -> bool {
+	origin, status, observed, err := copy_visibility(run)
+	if err != .None || status != .Selected || origin != run.origin || !observed.active ||
+		!wc.same_evidence(run.selected, copy_observation_evidence(observed)) {return false}
+	// Keep validating the selected content without compiling an unselected head.
+	d, read_error := catalog.detail_inputs(copy_owner(run), run.caller, run.source, observed.key, false, {}, context.allocator)
+	if read_error != .None {return false}
+	defer catalog.release_detail(&d)
+	return d.current && d.active && copy_detail_matches(&d, run.source) &&
+		wc.same_evidence(run.selected, copy_evidence(&d, run.source))
 }
 
 @(private = "file")
 copy_read :: proc(ctx: rawptr) -> catalog.Error {
-	run := (^Copy_Run)(ctx)
-	detail, err := catalog.detail_inputs(&run.owner, run.caller, run.source, {}, false, {}, context.allocator)
-	if err == .None {run.detail = detail}
-	return err
+	run := (^Copy_Command)(ctx)
+	origin, status, observed, err := copy_visibility(run)
+	if err != .None {return err}
+	switch status {
+	case .Missing: return .Missing
+	case .Invalid: return .Unauthorized
+	case .Ambiguous:
+		run.refusal = "ambiguous workflow source: select --scope project or --scope user"
+		return .Conflict
+	case .Selected:
+	}
+	if !observed.active {return .Inactive}
+	run.origin, run.selected = origin, copy_observation_evidence(observed)
+	detail, read_err := catalog.detail_inputs(copy_owner(run), run.caller, run.source, observed.key, false, {}, context.allocator)
+	if read_err == .None {run.detail = detail}
+	return read_err
 }
 
 @(private = "file")
 copy_checked :: proc(ctx: rawptr) -> bool {
-	run := (^Copy_Run)(ctx)
+	run := (^Copy_Command)(ctx)
 	d := &run.detail
-	return copy_detail_matches(d, run.source) && d.current
+	return copy_detail_matches(d, run.source) && d.current &&
+		wc.same_evidence(run.selected, copy_evidence(d, run.source))
 }
 
 // The open owner fences the verified inventory. A legacy file also retains
 // its ordinary plan selection until all publication callbacks have returned.
 @(private = "file")
 copy_select :: proc(ctx: rawptr) -> catalog.Error {
-	run := (^Copy_Run)(ctx)
+	run := (^Copy_Command)(ctx)
 	if !run.detail.active {return .Inactive}
-	inventory, loaded := copy_load_inventory(&run.owner, run.caller, &run.detail, run.source, context.allocator)
+	inventory, loaded := copy_load_inventory(copy_owner(run), run.caller, &run.detail, run.source, context.allocator)
 	if loaded != .None {return loaded}
 	run.inventory = inventory
 	if len(run.inventory.entries) > wc.MAX_TREE_ENTRIES {return .Damaged_Snapshot}
@@ -525,11 +607,11 @@ copy_select :: proc(ctx: rawptr) -> catalog.Error {
 	root, legacy, valid := copy_index(&run.inventory, run.tree)
 	if !valid {return .Damaged_Snapshot}
 	selected := copy_evidence(&run.detail, run.source)
-	if !wc.same_evidence(selected, copy_current(&run.owner, run.caller, run.source, context.allocator)) {return .Conflict}
+	if !copy_visibility_holds(run) {return .Conflict}
 	run.legacy, run.root_index = legacy, root
 	if !legacy {return .None}
 	key := catalog.Snapshot{authority = selected.authority, id = selected.id, sequence = selected.sequence}
-	selection, err := catalog.select_plan(&run.owner, run.caller, key, selected.revision, selected.instance, context.allocator)
+	selection, err := catalog.select_plan(copy_owner(run), run.caller, key, selected.revision, selected.instance, context.allocator)
 	if err == .None {run.selection = selection}
 	return err
 }
@@ -541,7 +623,7 @@ copy_refusal :: proc(message: string) -> Copy_Outcome {
 
 @(private = "file")
 copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
-	run := (^Copy_Run)(ctx)
+	run := (^Copy_Command)(ctx)
 	tree := run.tree
 	root := run.root_index
 	original := tree[root].bytes
@@ -556,27 +638,34 @@ copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
 	// call. Only the legacy path has a selection to finish after publication.
 	d := &run.detail
 	source_state := Copy_Source{
-		owner = &run.owner, caller = run.caller, id = run.source, result = run.result_id,
+		run = run, owner = copy_owner(run), caller = run.caller, id = run.source, result = run.result_id,
 		authority = d.authority, sequence = d.sequence, current = tree,
 		legacy_only_history = run.legacy && (d.sequence == 1 || (d.sequence == 2 && d.kind == .Update && d.parent == 1)),
 		allocator = context.allocator, host = run.host,
 	}
-	forbidden := [2]publisher.Identity{{run.root.device, run.root.inode}, {run.root.config_device, run.root.config_inode}}
+	forbidden: [4]publisher.Identity
+	count := 0
+	for &slot in run.bindings.slots {
+		if !slot.opened {continue}
+		for id in copy_root_identities(slot.root) {
+			forbidden[count] = {id.device, id.inode}
+			count += 1
+		}
+	}
 	request := publisher.Request {
 		destination = run.destination,
 		tree = tree,
 		selected = copy_evidence(&run.detail, run.source),
 		overwrite = run.overwrite,
-		forbidden = forbidden[:],
-		host = {data = &source_state, head = copy_head, prove = copy_prove},
+		forbidden = forbidden[:count],
+		host = {data = &source_state, head = copy_head, prove = copy_prove, observe = copy_observe},
 	}
-	if run.host.observe != nil {request.host.observe = copy_observe}
 	return {end = .Reported, report = publisher.publish(&request, context.allocator)}
 }
 
 @(private = "file")
 copy_finish :: proc(ctx: rawptr) -> bool {
-	run := (^Copy_Run)(ctx)
+	run := (^Copy_Command)(ctx)
 	if !run.legacy {return true}
 	if run.host.finish != nil {return run.host.finish(run.host.data, &run.selection) == .None}
 	return catalog.finish(&run.selection) == .None
@@ -584,7 +673,7 @@ copy_finish :: proc(ctx: rawptr) -> bool {
 
 @(private = "file")
 copy_release :: proc(ctx: rawptr) {
-	run := (^Copy_Run)(ctx)
+	run := (^Copy_Command)(ctx)
 	if len(run.tree) > 1 {delete(run.tree)}
 	run.tree = nil
 	catalog.release_inventory(&run.inventory)
@@ -593,27 +682,44 @@ copy_release :: proc(ctx: rawptr) {
 
 @(private = "file")
 copy_close :: proc(ctx: rawptr) -> catalog.Close_State {
-	run := (^Copy_Run)(ctx)
-	if run.host.close != nil {return run.host.close(run.host.data, &run.owner)}
-	state, _ := catalog.close_checked(&run.owner)
-	return state
+	return .Closed if copy_close_root(ctx) else .Cleanup_Failed
 }
 
+// Release each slot independently, including one opened before a later slot
+// failed. A retained database keeps only its own folders and fences.
 @(private = "file")
 copy_close_root :: proc(ctx: rawptr) -> bool {
-	run := (^Copy_Run)(ctx)
+	run := (^Copy_Command)(ctx)
 	release := run.host.release if run.host.release != nil else catalog_release_folder
-	return catalog_close_root_with(run.root^, release, run.host.data)
+	clean := true
+	for i := len(run.bindings.slots)-1; i >= 0; i -= 1 {
+		slot := &run.bindings.slots[i]
+		if slot.opened {
+			state: catalog.Close_State
+			if run.host.close != nil {state = run.host.close(run.host.data, &slot.owner)}
+			else {state, _ = catalog.close_checked(&slot.owner)}
+			slot.opened = false
+			slot.retained = state == .Retained
+			if state != .Closed {clean = false}
+		}
+		if !copy_release_folders(slot, release, run.host.data) {clean = false}
+	}
+	return clean
 }
 
 @(private = "file")
 copy_print :: proc(ctx: rawptr, stream: pdfcli.Stream, data: string) -> bool {
-	return copy_write((^Copy_Run)(ctx).host^, stream, data)
+	return copy_write((^Copy_Command)(ctx).host^, stream, data)
 }
 
 @(private = "file")
 copy_exit :: proc(ctx: rawptr, err: catalog.Error) -> int {
-	return copy_catalog_failure((^Copy_Run)(ctx).host^, err)
+	run := (^Copy_Command)(ctx)
+	if run.refusal != "" {
+		copy_say(run.host^, run.refusal)
+		return 1
+	}
+	return copy_catalog_failure(run.host^, err)
 }
 
 // The resolved absolute destination. The result borrows the temporary allocator.
@@ -669,44 +775,29 @@ workflow_copy_run :: proc(word: string, args: []string, host: Copy_Host) -> int 
 		copy_say(host, "invalid destination")
 		return 1
 	}
-	bound := false
-	if parsed.scope == .Project {
-		project := catalog_project_directory()
-		if project >= 0 {
-			bound = true
-			_ = posix.close(posix.FD(project))
-		}
-	}
-	switch wc.admit_scope(parsed.scope, bound) {
-	case .Unsupported_User:
-		copy_say(host, "unsupported scope 'user': the catalog has no durable user visibility")
-		return 1
-	case .Unbound_Project:
-		copy_say(host, "scope 'project' requires a catalog project binding")
-		return 1
-	case .Ok:
-	}
-
-	// The seams of the steps point at this copy.
+	// lifetime: the command and all publisher observers run synchronously.
 	host := host
-	root: catalog.Verified_Root
-	valid_root: bool
-	if host.root != nil {
-		root, valid_root = host.root(host.data)
-	} else {
-		root, valid_root = catalog_read_root()
-	}
-	if !valid_root {
-		copy_say(host, "catalog configuration is unavailable")
-		return 1
-	}
-	// lifetime: everything run borrows lives in this frame, and copy_complete
-	// is synchronous. copy_complete releases root, or leaves it with a retained
-	// owner until the process ends.
-	run := Copy_Run{
-		host = &host, root = &root, caller = {principal = "local", read = true, source = true},
+	run := Copy_Command{
+		host = &host, scope = parsed.scope, caller = {principal = catalog.LOCAL_COPY_PRINCIPAL, read = true, source = true},
 		source = source, result_id = result_id, destination = destination, overwrite = parsed.overwrite,
 	}
+	if host.root != nil {
+		bound := copy_project_input(&run.bindings) if parsed.scope == .Project else false
+		switch wc.admit_scope(parsed.scope, bound) {
+		case .Unsupported_User: copy_say(host, COPY_UNSUPPORTED_USER); return 1
+		case .Unbound_Project: copy_say(host, COPY_UNBOUND_PROJECT); return 1
+		case .Ok:
+		}
+		root, ok := host.root(host.data)
+		if !ok {copy_say(host, COPY_UNAVAILABLE); return 1}
+		run.bindings.slots[0] = {root = root, configured = true}
+	} else if refusal := copy_bindings(&run.bindings, parsed.scope); refusal != "" {
+		clean := copy_close_root(&run)
+		copy_say(host, refusal)
+		if !clean {copy_say(host, "catalog cleanup failed")}
+		return 1
+	}
+
 	return copy_complete({
 		ctx = &run, open = copy_open, detail = copy_read, evidence = copy_checked, select = copy_select,
 		work = copy_fenced, finish = copy_finish, release = copy_release, close = copy_close,

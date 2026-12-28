@@ -301,6 +301,17 @@ def bundle_flow(fx):
     assert (restored["revision"], restored["instance"]) == (shown["revision"], shown["instance"])
     refusal = fx.refused("run", ident, "--expected", s3, code=1)
     assert b"Unsupported" in refusal.stderr
+    catalog_before = fx.state()
+    target = fx.cwd / "scoped-copy"
+    denied = fx.run("checkout", target.name, "--source", ident, "--scope", "user")
+    assert denied.returncode == 1 and denied.stdout == b"" and b"unsupported scope 'user'" in denied.stderr, denied
+    assert not target.exists()
+    copied = fx.run("checkout", target.name, "--source", ident, "--scope", "project")
+    assert (copied.returncode, copied.stdout, copied.stderr) == (0, f"{target}\n".encode(), b""), copied
+    assert (target / "workflow.json").read_text() == json.dumps(document)
+    assert (target / "nodes/n.json").read_text() == json.dumps(node)
+    assert (target / "bin/tool").read_bytes() == b"\x00fixture\xff"
+    assert fx.state() == catalog_before
     fx.no_launch("bundle command")
 
 

@@ -5,7 +5,7 @@ usage: cli_check.py NOKO SCRATCH
 NOKO is a debug or -o:speed build. SCRATCH is a private directory. Every HOME
 is a new directory below the resolved SCRATCH and the environment is built from
 nothing, so the real HOME is never consulted. Expected paths, modes and output
-are literals here. Cases A to P run in order and the first failure ends the run
+are literals here. Cases A to Q run in order and the first failure ends the run
 with "FAIL case X: ..." on stderr. No network, provider or user data.
 """
 import json
@@ -463,9 +463,77 @@ def case_p():
     check(not os.path.lexists(box.home / ".noko"), "config created .noko")
 
 
+def case_q():
+    """Default user reservations are created only by writes and survive reopen."""
+    from contextlib import ExitStack
+
+    workflow = (b'{"format":"noko-local-v1","id":"demo","entryStepId":"s",'
+                b'"nodes":[{"id":"n","kind":"literal","text":"user"}],'
+                b'"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}')
+    unavailable = b"catalog configuration is unavailable\n"
+    for first in ("register", "init"):
+        box = Box(f"q-{first}")
+        box.exits(1, unavailable, "workflow", "checkout", "demo")
+        check(tree(box.home) == {} and tree(box.cwd) == {}, "copy read created entries")
+        if first == "init":
+            check(box.ok("workflow", "catalog", "init") == b"catalog initialized\n")
+            before = tree(box.home)
+            box.exits(1, b"unknown workflow 'demo'\n", "workflow", "checkout", "demo", "--scope", "user")
+            check(tree(box.home) == before, "empty initialized read changed entries")
+        source = box.cwd / "demo.json"
+        source.write_bytes(workflow)
+        source.chmod(0o600)
+        check(box.ok("workflow", "register", source.name) == b"demo\n")
+        source.unlink()
+        root = box.home / APP / "catalog"
+        reservation = (root / "config/catalog.authority").read_bytes()
+        check(reservation[0] == 2 and reservation[-14:] == b"\x01" + os.geteuid().to_bytes(8, "big") + b"local")
+        check(box.ok("workflow", "catalog", "export", "demo") == workflow)
+        dest = box.cwd / "copied"
+        check(box.ok("workflow", "checkout", "copied", "--source", "demo", "--scope", "user") ==
+              f"{dest}\n".encode())
+        check((dest / "workflow.json").read_bytes() == workflow)
+        check((root / "config/catalog.authority").read_bytes() == reservation)
+        refused = box.run("run", "demo", "--scope", "user")
+        check(refused.returncode != 0 and refused.stdout == b"" and b"--scope" in refused.stderr, refused)
+
+        def bad_bindings(pairs, fds=()):
+            before = tree(box.cwd)
+            result = subprocess.run([NOKO, "workflow", "checkout", "never", "--source", "demo"],
+                                    env=dict(box.env(), **pairs), pass_fds=fds, cwd=box.cwd,
+                                    capture_output=True, timeout=60)
+            check((result.returncode, result.stdout, result.stderr) == (1, b"", unavailable), pairs, result)
+            check(tree(box.cwd) == before, pairs)
+
+        config, store = root / "config", root / "store"
+        bad_bindings({"NOKO_CATALOG_USER_CONFIG_FD": ""})
+        bad_bindings({"NOKO_CATALOG_USER_CONFIG_FD": "", "NOKO_CATALOG_USER_STORE_FD": ""})
+        bad_bindings({"NOKO_CATALOG_PROJECT": str(box.cwd)})
+        bad_bindings({"NOKO_CATALOG_CONFIG": str(config)})
+        with ExitStack() as opened:
+            config_fd, store_fd, alias_fd = (os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                                              for path in (config, store, config))
+            for fd in (config_fd, store_fd, alias_fd):
+                opened.callback(os.close, fd)
+            user = {"NOKO_CATALOG_USER_CONFIG_FD": str(config_fd), "NOKO_CATALOG_USER_STORE_FD": str(store_fd)}
+            bad_bindings(dict(user, NOKO_CATALOG_CONFIG=str(config), NOKO_CATALOG_STORE=str(store)), (config_fd, store_fd))
+            bad_bindings(dict(user, NOKO_CATALOG_USER_STORE_FD=str(alias_fd)), (config_fd, alias_fd))
+            bad_bindings(dict(user, NOKO_CATALOG_CONFIG_FD=str(alias_fd), NOKO_CATALOG_STORE_FD=str(store_fd)),
+                         (config_fd, store_fd, alias_fd))
+        lock = root / "config/catalog.authority.lock"
+        lock.rename(lock.with_suffix(".saved"))
+        before = tree(box.home)
+        refused = box.run("workflow", "checkout", "demo")
+        check(refused.returncode == 1 and refused.stdout == b"" and tree(box.home) == before, refused)
+        unsafe = private(box.base / "unsafe")
+        unsafe.chmod(0o777)
+        box.exits(1, unavailable, "workflow", "checkout", "demo", home=str(unsafe))
+        check(tree(unsafe) == {}, "unsafe read created entries")
+
+
 def main():
     for case in (case_a, case_b, case_c, case_d, case_e, case_f, case_g, case_h, case_i, case_j, case_k,
-                 case_l, case_m, case_n, case_o, case_p):
+                 case_l, case_m, case_n, case_o, case_p, case_q):
         letter = case.__name__[-1].upper()
         try:
             case()
@@ -473,7 +541,7 @@ def main():
             print(f"FAIL case {letter}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             sys.exit(1)
         print("ok case", letter, flush=True)
-    print("default root CLI checks ok (16 cases)")
+    print("default root CLI checks ok (17 cases)")
 
 
 if __name__ == "__main__":

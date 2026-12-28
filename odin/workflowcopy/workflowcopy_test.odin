@@ -122,6 +122,34 @@ scope_and_recovery_are_closed :: proc(t: ^testing.T) {
 	testing.expect_value(t, admit_scope(.Project, true), Scope_Result.Ok)
 	testing.expect_value(t, admit_scope(.Project, false), Scope_Result.Unbound_Project)
 	testing.expect_value(t, admit_scope(.User, true), Scope_Result.Unsupported_User)
+	// Rows are project observations, columns are user observations.
+	auto := [4][4]Resolve_Result{
+		{.Invalid, .Invalid, .Invalid, .Invalid},
+		{.Invalid, .Missing, .Missing, .Selected},
+		{.Invalid, .Missing, .Missing, .Selected},
+		{.Invalid, .Selected, .Selected, .Ambiguous},
+	}
+	explicit := [4]Resolve_Result{.Invalid, .Invalid, .Missing, .Selected}
+	for scope in Scope {
+		for project in Visibility {
+			for user in Visibility {
+				origin, result := resolve_source(scope, project, user)
+				want: Resolve_Result
+				switch scope {
+				case .Auto: want = auto[project][user]
+				case .Project: want = explicit[project]
+				case .User: want = explicit[user]
+				}
+				want_origin := Origin.None
+				if want == .Selected {
+					want_origin = .User if scope == .User || (scope == .Auto && user == .Live) else .Project
+				}
+				testing.expectf(t, result == want && origin == want_origin,
+					"%v with %v / %v gave %v / %v", scope, project, user, result, origin)
+			}
+		}
+	}
+
 	testing.expect_value(t, recover(false, false, false, false, false), Recovery.Unchanged)
 	testing.expect_value(t, recover(true, true, true, true, true), Recovery.Report_Committed)
 	testing.expect_value(t, recover(true, false, true, true, true), Recovery.Exchange_Back)

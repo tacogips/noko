@@ -224,11 +224,12 @@ sql_scalar :: proc(db: rawptr, query: cstring, expected: i64) -> Error {
 
 // The caller holds the writer lock and retains the validated candidate descriptor.
 @(private)
-sql_open_private :: proc(parent: i32, name: cstring, candidate: ^Candidate, authority: [16]u8, mode: Open_Mode) -> (rawptr, Error) {
+sql_open_private :: proc(parent: i32, name: cstring, candidate: ^Candidate, authority: [16]u8, mode: Open_Mode, read_only := false) -> (rawptr, Error) {
  id, valid := validate_identity(parent, candidate.fd, name, false)
  if !valid || id != candidate.identity || sqlite3_libversion_number() < 3037000 { return nil, .Corrupt }
  db: rawptr
- if sqlite3_open(cstring(&candidate.path[0]), &db) != SQLITE_OK {
+ open_result := sqlite3_open_v2(cstring(&candidate.path[0]), &db, SQLITE_OPEN_READONLY, nil) if read_only else sqlite3_open(cstring(&candidate.path[0]), &db)
+ if open_result != SQLITE_OK {
   if db != nil { _ = sql_close(db) }
   return nil, .Write_Failed
  }
@@ -256,7 +257,8 @@ sql_open_private :: proc(parent: i32, name: cstring, candidate: ^Candidate, auth
   if sql_scalar(db, check, expected) != .None { return nil, .Corrupt }
  }
  if sql_scalar(db, "PRAGMA busy_timeout=0", 0) != .None { return nil, .Write_Failed }
- if sql_execute(db, "BEGIN IMMEDIATE") != .None { return nil, .Busy }
+ begin: cstring = "BEGIN" if read_only else "BEGIN IMMEDIATE"
+ if sql_execute(db, begin) != .None { return nil, .Busy }
  committed := false
  defer if !committed { _ = sql_rollback(db) }
  if mode == .Init {

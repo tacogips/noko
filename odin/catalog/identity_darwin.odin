@@ -124,3 +124,14 @@ finish_writer_acquisition :: proc(parent: i32, name: cstring, initial_fd: i32, i
  }
  return fd, .None
 }
+
+@(private)
+acquire_existing_writer :: proc(parent: i32, name: cstring) -> (i32, Error) {
+ fd := i32(posix.openat(posix.FD(parent), name, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {}))
+ if fd < 0 { return -1, .Invalid_Input }
+ _, valid := validate_identity(parent, fd, name, false)
+ err := lock_exclusive(fd) if valid else Error.Invalid_Input
+ if err == .None { return fd, .None }
+ if posix.close(posix.FD(fd)) != .OK { return -1, .Write_Failed }
+ return -1, err
+}

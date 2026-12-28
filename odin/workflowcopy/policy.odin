@@ -12,7 +12,7 @@ Verb :: enum u8 {Checkout, Create}
 Scope :: enum u8 {Auto, Project, User}
 Scope_Result :: enum u8 {Ok, Unsupported_User, Unbound_Project}
 
-// The catalog binds one project. A user scope has no durable visibility yet.
+// Scope admission for the project-only catalog path.
 admit_scope :: proc(scope: Scope, project_bound: bool) -> Scope_Result {
 	switch scope {
 	case .Auto:
@@ -213,4 +213,28 @@ split_destination :: proc(path: string) -> (parent, leaf: string, ok: bool) {
 	for path[cut] != '/' {cut -= 1}
 	if cut == 0 {return "/", path[1:], true}
 	return path[:cut], path[cut + 1:], true
+}
+
+// Unbound carries no observation. Absent is negative evidence from a verified
+// authority. Invalid can never participate in a successful auto decision.
+Visibility :: enum u8 {Invalid, Unbound, Absent, Live}
+Origin :: enum u8 {None, Project, User}
+Resolve_Result :: enum u8 {Invalid, Missing, Ambiguous, Selected}
+
+resolve_source :: proc(scope: Scope, project, user: Visibility) -> (Origin, Resolve_Result) {
+ switch scope {
+ case .Project:
+  if project == .Live {return .Project, .Selected}
+  if project == .Absent {return .None, .Missing}
+ case .User:
+  if user == .Live {return .User, .Selected}
+  if user == .Absent {return .None, .Missing}
+ case .Auto:
+  if project == .Invalid || user == .Invalid {return .None, .Invalid}
+  if project == .Live && user == .Live {return .None, .Ambiguous}
+  if project == .Live {return .Project, .Selected}
+  if user == .Live {return .User, .Selected}
+  return .None, .Missing
+ }
+ return .None, .Invalid
 }
