@@ -273,3 +273,242 @@ theorem first_fault_wins : ∀ r ∈ allReasons, ∀ l ∈ [Latch.none, .status,
     settleReason r l = r := by decide
 
 end HttpTurnProof
+
+namespace TypedDecisionProof
+
+-- Identities stand for exact bounded values, including all destination bytes.
+-- Content commitment equality is an input to this model.
+structure Binding where
+  engine : Nat
+  service : Nat
+  revision : Nat
+  model : Nat
+  family : Nat
+  operation : Nat
+  mode : Nat
+  base : Nat
+  target : Nat
+  workspace : Nat
+  generation : Nat
+  owner : Nat
+  attempt : Nat
+  serial : Nat
+  expiry : Nat
+  clock : Nat
+  control : Nat
+  digest : Nat
+  size : Nat
+  limits : Nat
+  deriving DecidableEq
+
+def sameBinding (a b : Binding) : Prop :=
+  a.engine = b.engine ∧ a.service = b.service ∧ a.revision = b.revision ∧
+  a.model = b.model ∧ a.family = b.family ∧ a.operation = b.operation ∧
+  a.mode = b.mode ∧ a.base = b.base ∧ a.target = b.target ∧
+  a.workspace = b.workspace ∧ a.generation = b.generation ∧ a.owner = b.owner ∧
+  a.attempt = b.attempt ∧ a.serial = b.serial ∧ a.expiry = b.expiry ∧
+  a.clock = b.clock ∧ a.control = b.control ∧ a.digest = b.digest ∧
+  a.size = b.size ∧ a.limits = b.limits
+
+theorem sameBinding_equal {a b : Binding} (h : sameBinding a b) : a = b := by
+  rcases h with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩
+  cases a
+  cases b
+  simp_all
+
+inductive Phase where
+  | fresh | held | running | stopping | done
+  deriving DecidableEq
+
+structure Facts where
+  matching : Bool
+  returned : Bool
+  completed : Bool
+  clean : Bool
+  answer : Bool
+  usage : Bool
+  live : Bool
+  fault : Bool
+
+def accepted (f : Facts) : Prop :=
+  f.matching = true ∧ f.returned = true ∧ f.completed = true ∧
+  f.clean = true ∧ f.answer = true ∧ f.usage = true ∧ f.live = true ∧ f.fault = false
+
+structure State where
+  phase : Phase
+  reserved : Nat
+  dispatched : Nat
+  sent : Nat
+  receipts : Nat
+  matched : Bool
+  evidence : Option Facts
+
+inductive Input where
+  | reserve (policy launcher workspace : Binding) (sizeExact otherGuards : Bool)
+  | dispatch (matching live : Bool)
+  | send (matching live : Bool)
+  | stop (matching : Bool)
+  | finish (facts : Facts)
+
+def initial : State := ⟨.fresh, 0, 0, 0, 0, false, none⟩
+
+def stop (s : State) (matching : Bool) : State :=
+  if matching && (s.phase == .held || s.phase == .running) then
+    {s with phase := .stopping}
+  else s
+
+def finish (s : State) (f : Facts) : State :=
+  let commit := s.phase == .running && s.sent == 1 &&
+    f.returned && f.completed && f.clean && f.answer && f.usage && f.live && !f.fault
+  let evidence := if commit then some f else none
+  if f.matching && (s.phase == .running || s.phase == .stopping) &&
+     (s.dispatched == 0 || f.returned) then
+    {s with phase := .done, receipts := s.receipts + 1, evidence := evidence}
+  else s
+
+def step (binding : Binding) (s : State) (input : Input) : State :=
+  match input with
+  | .reserve p l w sizeExact guards =>
+    if s.phase == .fresh && p == binding && l == binding && w == binding && sizeExact && guards
+      then {s with phase := .held, reserved := s.reserved + 1, matched := true}
+      else s
+  | .dispatch matching live =>
+    if matching && live && s.phase == .held
+      then {s with phase := .running, dispatched := s.dispatched + 1}
+      else if !live then stop s matching else s
+  | .send matching live =>
+    if matching && live && s.phase == .running && s.sent == 0
+      then {s with sent := s.sent + 1}
+      else if !live then stop s matching else s
+  | .stop matching => stop s matching
+  | .finish facts => finish s facts
+
+def Safe (s : State) : Prop :=
+  s.sent ≤ s.dispatched ∧ s.dispatched ≤ s.reserved ∧ s.reserved ≤ 1 ∧
+  s.receipts ≤ 1 ∧
+  (s.phase = .fresh → s.reserved = 0) ∧
+  (s.phase = .held → s.reserved = 1 ∧ s.dispatched = 0) ∧
+  (s.phase = .running → s.dispatched = 1) ∧
+  (s.phase ≠ .done → s.receipts = 0) ∧
+  (s.reserved = 1 → s.matched = true) ∧
+  ∀ f, s.evidence = some f →
+    s.phase = .done ∧ s.reserved = 1 ∧ s.dispatched = 1 ∧ s.sent = 1 ∧
+    s.receipts = 1 ∧ s.matched = true ∧ accepted f
+
+theorem terminal_absorbs (b : Binding) (s : State) (i : Input) (h : s.phase = .done) :
+    step b s i = s := by
+  cases i <;> simp [step, stop, finish, h]
+
+theorem unequal_leaves_fresh (b p l w : Binding) (s : State) (e g : Bool)
+    (h : ¬ (sameBinding p b ∧ sameBinding l b ∧ sameBinding w b)) :
+    step b s (.reserve p l w e g) = s := by
+  simp only [step]
+  split
+  · rename_i guard
+    simp only [Bool.and_eq_true, beq_iff_eq] at guard
+    obtain ⟨⟨⟨⟨⟨_, hp⟩, hl⟩, hw⟩, _⟩, _⟩ := guard
+    subst p
+    subst l
+    subst w
+    exact False.elim (h (by simp [sameBinding]))
+  · rfl
+
+theorem stopped_cannot_publish (s : State) (f : Facts) (h : s.phase = .stopping)
+    (noOld : s.evidence = none) : (finish s f).evidence = none := by
+  simp only [finish, h]
+  split <;> simp_all
+
+theorem safe_initial : Safe initial := by simp [Safe, initial]
+
+theorem safe_step (b : Binding) (s : State) (i : Input) (h : Safe s) :
+    Safe (step b s i) := by
+  obtain ⟨hSD, hDR, hR, hReceipt, hFresh, hHeld, hRunning, hNotDone, hMatched, hEvidence⟩ := h
+  have noEvidence : s.phase ≠ .done → s.evidence = none := by
+    intro live
+    cases e : s.evidence with
+    | none => rfl
+    | some f => exact False.elim (live (hEvidence f e).1)
+  have hStop (m : Bool) : Safe (stop s m) := by
+    unfold stop
+    split
+    · rename_i guard
+      have n : s.phase ≠ .done := by
+        intro eq
+        simp [eq] at guard
+      simpa [Safe, hSD, hDR, hR, hNotDone n, noEvidence n] using hMatched
+    · exact ⟨hSD, hDR, hR, hReceipt, hFresh, hHeld, hRunning, hNotDone, hMatched, hEvidence⟩
+  have same : Safe s := ⟨hSD, hDR, hR, hReceipt, hFresh, hHeld, hRunning, hNotDone, hMatched, hEvidence⟩
+  cases i with
+  | reserve p l w sizeExact guards =>
+    simp only [step]
+    split
+    · rename_i guard
+      simp only [Bool.and_eq_true, beq_iff_eq] at guard
+      have phase := guard.1.1.1.1.1
+      have n : s.phase ≠ .done := by simp [phase]
+      have rz := hFresh phase
+      simp [Safe, hSD, hNotDone n, noEvidence n, rz]
+      omega
+    · exact same
+  | dispatch matching live =>
+    simp only [step]
+    split
+    · rename_i guard
+      simp only [Bool.and_eq_true, beq_iff_eq] at guard
+      have phase := guard.2
+      have n : s.phase ≠ .done := by simp [phase]
+      obtain ⟨r, d⟩ := hHeld phase
+      simp [Safe, hNotDone n, hMatched, noEvidence n, r, d]
+      omega
+    · split
+      · exact hStop matching
+      · exact same
+  | send matching live =>
+    simp only [step]
+    split
+    · rename_i guard
+      simp only [Bool.and_eq_true, beq_iff_eq] at guard
+      have phase := guard.1.2
+      have n : s.phase ≠ .done := by simp [phase]
+      have d := hRunning phase
+      have hr : 1 ≤ s.reserved := by omega
+      exact (by simpa [Safe, hR, hNotDone n, noEvidence n, phase, guard.2, d] using And.intro hr hMatched)
+    · split
+      · exact hStop matching
+      · exact same
+  | stop matching => exact hStop matching
+  | finish f =>
+    simp only [step, finish]
+    split
+    · rename_i guard
+      have n : s.phase ≠ .done := by
+        intro eq
+        simp [eq] at guard
+      have m : f.matching = true := by simp_all only [Bool.and_eq_true]
+      simp [Safe, hSD, hDR, hR, hNotDone n]
+      refine ⟨hMatched, ?_⟩
+      intro facts phase sent ret complete clean answer usage live fault equal
+      subst facts
+      have hd := hRunning phase
+      have hr : s.reserved = 1 := by omega
+      exact ⟨hr, hd, sent, hMatched hr, m, ret, complete, clean, answer, usage, live, fault⟩
+    · exact same
+
+def run (b : Binding) : List Input → State
+  | [] => initial
+  | i :: rest => step b (run b rest) i
+
+theorem trace_safe (b : Binding) (inputs : List Input) : Safe (run b inputs) := by
+  induction inputs with
+  | nil => exact safe_initial
+  | cons i rest ih => exact safe_step b (run b rest) i ih
+
+theorem safe_remaining (start now expiry : Nat)
+    (hstart : start ≤ now) (hlive : now < expiry) :
+    0 < expiry - now ∧ expiry - now ≤ expiry - start := by omega
+
+theorem scalar_interval (count first last : Nat)
+    (hfirst : first ≤ last) (hlast : last ≤ count) :
+    first ≤ count ∧ last - first ≤ count ∧ first + (last - first) = last := by omega
+
+end TypedDecisionProof

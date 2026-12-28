@@ -71,6 +71,7 @@ Exchange :: struct {
 	revoke_seen:    bool,
 	done:           bool, // the sealed grant is spent: every later poll sees revocation
 	wrap:           Wrapped,
+	typed:          ^Decision_Exchange,
 	auth_buf:       [AUTH_BUF]u8,
 	raw_buf:        [RAW_BUF]u8,
 }
@@ -132,10 +133,14 @@ revoked_proc :: proc(ctx: rawptr) -> bool {
 // deadline, equality expires). True once any is observed. The first one stays.
 @(private)
 stop_check :: proc(ex: ^Exchange) -> bool {
-	if ex.control.stop == nil {
-		return false
+	st := httpturn.Stop.None
+	if ex.typed != nil {
+		st = decision_transport_stop(ex.typed)
 	}
-	st := ex.control.stop(ex.control.ctx)
+	if st == .None && ex.control.stop != nil {
+		st = ex.control.stop(ex.control.ctx)
+	}
+	if ex.typed != nil && st == .None && ex.stop != .None { return true }
 	switch st {
 	case .None:
 		return false
@@ -327,6 +332,11 @@ wrap_read :: proc(user: rawptr, buf: []u8) -> (int, http.Io_Status) {
 		}
 		n, st := w.inner.read(w.inner.user, buf)
 		if st != .Timeout || n > 0 {
+			if w.ex.typed != nil && (stop_check(w.ex) ||
+			    (n > 0 && !decision_framing(w.ex.typed, buf[:n]))) {
+				set_latch(w.ex, .Other)
+				return 0, .Error
+			}
 			return n, st
 		}
 		if w.budget <= slice {
@@ -379,11 +389,22 @@ dial_proc :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, 
 		set_latch(ex, .Other)
 		return {}, .Policy_Denied, .Dial
 	}
+	if ex.typed != nil && (t.origin != ex.typed.origin || !decision_live(ex.typed) || ex.counts.dials != 0) {
+		set_latch(ex, .Other)
+		return {}, .Policy_Denied, .Dial
+	}
 	if stop_check(ex) {
 		return {}, .Cancelled, .Dial
 	}
 	ex.counts.dials += 1
-	inner, err, phase := http.net_dial(nil, t, l)
+	inner: http.Conn
+	err: http.Error
+	phase: http.Phase
+	if ex.typed != nil {
+		inner, err, phase = decision_dial(ex.typed, t, l)
+	} else {
+		inner, err, phase = http.net_dial(nil, t, l)
+	}
 	if err != .None {
 		return {}, err, phase
 	}
@@ -415,6 +436,19 @@ decide_proc :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 		status = u16(head.status)
 	}
 	ex.status = status
+	if ex.typed != nil {
+		if stop_check(ex) || ex.counts.heads != 1 {
+			return http.Decision{action = .Reject}
+		}
+		if status != 200 {
+			set_latch(ex, .Status)
+			if ex.receiver.head != nil { _ = ex.receiver.head(ex.receiver.ctx, status) }
+			return http.Decision{action = .Reject}
+		}
+		if ex.receiver.head == nil {
+			return http.Decision{action = .Stream, limit = ex.response_cap, stream = stream_proc}
+		}
+	}
 	if ex.receiver.head == nil || !ex.receiver.head(ex.receiver.ctx, status) {
 		if status < 200 || status >= 300 {
 			set_latch(ex, .Status)
@@ -430,6 +464,13 @@ decide_proc :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 stream_proc :: proc(user: rawptr, data: []u8) -> http.Stream_Action {
 	ex := (^Exchange)(user)
 	ex.counts.chunks += 1
+	if ex.typed != nil {
+		if stop_check(ex) || !decision_receive(ex.typed, data) {
+			set_latch(ex, .Receiver)
+			return .Stop
+		}
+		if ex.receiver.bytes == nil { return .Continue }
+	}
 	if ex.receiver.bytes == nil || !ex.receiver.bytes(ex.receiver.ctx, data) {
 		set_latch(ex, .Receiver)
 		return .Stop
@@ -495,24 +536,29 @@ send_proc :: proc(ctx: rawptr, req: httpturn.Request, control: httpturn.Control,
 	if stop_check(ex) {
 		return stop_result(ex)
 	}
-	name, value, auth_ok := build_auth(ex, row.auth)
+	return perform_exchange(ex, req.target, req.media_type, req.protocol_version, req.body, row.auth)
+}
+
+@(private)
+perform_exchange :: proc(ex: ^Exchange, target, media_type, protocol_version: string, body: []u8, auth: Auth_Style) -> httpturn.Send_Result {
+	name, value, auth_ok := build_auth(ex, auth)
 	if !auth_ok {
 		set_latch(ex, .Other)
 		return httpturn.Send_Result{end = .Failure}
 	}
 	now := now_ms(ex)
-	if now >= control.deadline_ms {
+	if now >= ex.control.deadline_ms {
 		set_latch(ex, .Expired)
 		ex.stop = .Expired
 		return stop_result(ex)
 	}
-	remaining := control.deadline_ms - now
-	idle := control.idle_ms
+	remaining := ex.control.deadline_ms - now
+	idle := ex.control.idle_ms
 	if idle == 0 || idle > IDLE_CAP_MS {
 		idle = IDLE_CAP_MS
 	}
 	limits := http.Limits {
-		max_upload   = u64(len(req.body)),
+		max_upload   = u64(len(body)),
 		max_response = ex.response_cap,
 		max_error    = 0,
 		max_meta     = http.DEFAULT_META_CAP,
@@ -522,15 +568,15 @@ send_proc :: proc(ctx: rawptr, req: httpturn.Request, control: httpturn.Control,
 	}
 	headers: [3]http.Field
 	n := 0
-	headers[n] = http.Field{"Content-Type", req.media_type}
+	headers[n] = http.Field{"Content-Type", media_type}
 	n += 1
 	headers[n] = http.Field{name, value}
 	n += 1
-	if req.protocol_version != "" {
-		headers[n] = http.Field{"anthropic-version", req.protocol_version}
+	if protocol_version != "" {
+		headers[n] = http.Field{"anthropic-version", protocol_version}
 		n += 1
 	}
-	hreq := http.new_request(.POST, req.target, headers[:n], req.body)
+	hreq := http.new_request(.POST, target, headers[:n], body)
 	hreq.allow_plain = ex.mode == .Loopback
 	hreq.limits = limits
 	hreq.decide = decide_proc
@@ -541,6 +587,14 @@ send_proc :: proc(ctx: rawptr, req: httpturn.Request, control: httpturn.Control,
 	resp, fail := http.perform_with(hreq, http.Dialer{user = ex, dial = dial_proc}, ex.alloc)
 	if fail.err == .None {
 		http.response_destroy(&resp)
+	}
+	if ex.typed != nil {
+		if stop_check(ex) { return stop_result(ex) }
+		if fail.err == .None && (!ex.typed.framed || !ex.typed.closed ||
+		    !ex.typed.peer_eof || ex.latch != .None) {
+			set_latch(ex, .Other)
+			return stop_result(ex)
+		}
 	}
 	return finish(ex, fail)
 }

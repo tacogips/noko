@@ -17,6 +17,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import decision_cases
+
 ROOT = Path(__file__).resolve().parents[2]
 TOKEN = re.search(r'LOOPBACK_TOKEN\s*::\s*"([^"]+)"', (ROOT / "odin/httpturns/policy.odin").read_text()).group(1)
 FAILURES = []
@@ -317,10 +319,12 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     for binary in sys.argv[2:]:
         label = Path(binary).parent.name
+        (work / label).mkdir(exist_ok=True)
         help_cases(binary, label)
         success_cases(binary, label)
         tool_cases(binary, label)
         refusal_cases(binary, label)
+        decision_cases.cases(binary, work / label, Server, reply, TOKEN, expect)
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} HTTP turn CLI checks failed")
     print(f"HTTP turn CLI checks passed for {len(sys.argv) - 2} builds")

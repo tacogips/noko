@@ -75,6 +75,7 @@ Host :: struct {
 	// proc refuses every HTTP run, as does a nil run_http.
 	validate_http: proc(ctx: rawptr, req: Request) -> Http_Check,
 	run_http:      Http_Run_Proc,
+	decision_io:   Decision_IO,
 }
 
 @(private)
@@ -268,6 +269,9 @@ answer_report :: proc(host: Host, m: ^Machine, route: adapter.Route, outcome: ad
 }
 
 execute :: proc(args: []string, host: Host, a: mem.Allocator) -> int {
+	if len(args) >= 2 && args[0] == "ai" && args[1] == "decide" {
+		return execute_decision(args[2:], host, a)
+	}
 	m := machine_init()
 	items: [RUN_ITEMS]cliargs.Item
 	d := decide(args, items[:])
