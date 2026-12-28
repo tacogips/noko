@@ -38,13 +38,14 @@ release_definition_history :: proc(h: ^Definition_History) {
  h^ = {}
 }
 
-@(private = "file")
+@(private)
 workflow_number :: proc(db: rawptr, query: cstring, id: string) -> (value: i64, err: Error) {
  stmt := sql_prepare_checked(db, query) or_return
  defer _ = sql_finish(stmt)
  sql_bind_text(stmt, 1, id) or_return
  if sqlite3_step(stmt) != SQLITE_ROW || sqlite3_column_type(stmt, 0) != SQLITE_INTEGER { err = .Corrupt; return }
  value = sqlite3_column_int64(stmt, 0)
+ if sqlite3_step(stmt) != SQLITE_DONE { return 0, .Corrupt }
  return
 }
 

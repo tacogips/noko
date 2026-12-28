@@ -84,7 +84,10 @@ catalog_init :: proc(args: []string) -> int {
  if found != .Ready { return 1 }
  root := access.root
  defer catalog_close_root(root)
- owner, err := catalog.open(root, .Init, context.allocator)
+ owner: catalog.Owner
+ err: catalog.Error
+ if access.fallback { owner, err = catalog.init_user(root) }
+ else { owner, err = catalog.open(root, .Init, context.allocator) }
  if err != .None { _ = pdfcli.write_all(.Err, "noko: catalog initialization failed\n"); return 1 }
  if catalog.close(&owner) != .None { _ = pdfcli.write_all(.Err, "noko: catalog close failed\n"); return 1 }
  if !pdfcli.write_all(.Out, "catalog initialized\n") { return 1 }

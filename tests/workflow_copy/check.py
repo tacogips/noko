@@ -60,8 +60,9 @@ class Fixture:
 
     def process(self, *args, env=None, **kw):
         kw.setdefault('capture_output', True)
+        kw.setdefault('pass_fds', self.fds)
         return subprocess.run([self.binary, *args], cwd=self.work, env=self.env if env is None else env,
-                              pass_fds=self.fds, timeout=PROCESS_LIMIT, **kw)
+                              timeout=PROCESS_LIMIT, **kw)
 
     def catalog(self, *args):
         result = self.process('workflow', 'catalog', *args)
@@ -85,8 +86,8 @@ class Fixture:
     def remnants(self):
         return [p for p in self.job.rglob('.noko-copy-*')]
 
-    def published(self, verb, args, destination, expected):
-        result = self.copy(verb, *args)
+    def published(self, verb, args, destination, expected, **kw):
+        result = self.copy(verb, *args, **kw)
         assert result.returncode == 0, (verb, args, result.returncode, result.stdout, result.stderr)
         assert result.stdout == f'{destination}\n'.encode() and result.stderr == b'', (result.stdout, result.stderr)
         assert sorted(p.name for p in destination.iterdir()) == ['workflow.json']
@@ -95,9 +96,9 @@ class Fixture:
         assert (destination / 'workflow.json').read_bytes() == expected, (verb, args)
         assert self.remnants() == []
 
-    def refused(self, verb, args, message, code=1, env=None):
+    def refused(self, verb, args, message, code=1, env=None, **kw):
         before = tree(self.work)
-        result = self.copy(verb, *args, env=env)
+        result = self.copy(verb, *args, env=env, **kw)
         assert result.returncode == code, (verb, args, result.returncode, result.stdout, result.stderr)
         assert result.stdout == b'', (args, result.stdout)
         assert message.encode() in result.stderr, (args, message, result.stderr)
@@ -528,8 +529,8 @@ def bundle_show(f, identifier, expected):
     return shown
 
 
-def bundle_publish(f, verb, identifier, result, dest, expected, *options):
-    reply = f.copy(verb, result, '--source', identifier, '--destination', str(dest), *options)
+def bundle_publish(f, verb, identifier, result, dest, expected, *options, **kw):
+    reply = f.copy(verb, result, '--source', identifier, '--destination', str(dest), *options, **kw)
     assert (reply.returncode, reply.stdout, reply.stderr) == (0, f'{dest}\n'.encode(), b''), reply
     print('published bundle for exact inventory comparison', flush=True)
     compare_bundle(dest, expected)
@@ -894,8 +895,129 @@ def bundle_limits(f):
         assert rejected.returncode == 1 and rejected.stdout == b'' and rejected.stderr, rejected
 
 
+def user_scope_checkout(f):
+    user = {key: value for key, value in f.env.items() if not key.startswith('NOKO_')}
+    user_bytes = definition('one', 'user')
+    project_bytes = definition('one', 'project')
+    user_root = f.job / 'home/.noko/nokoapp/catalog'
+
+    def user_command(*args):
+        result = f.process('workflow', *args, env=user, pass_fds=())
+        assert result.returncode == 0 and result.stderr == b'', result
+        return result.stdout
+
+    def register(identifier, data):
+        path = f.work / f'{identifier}.json'
+        path.write_bytes(data)
+        path.chmod(0o600)
+        assert user_command('register', path.name) == f'{identifier}\n'.encode()
+        path.unlink()
+
+    def user_change(verb, *args):
+        f.key += 1
+        output = user_command('catalog', verb, *args, '--request', f'{f.key:032x}', '--reason', 'fixture')
+        return json.loads(output)['snapshots'][0]
+
+    register('one', user_bytes)
+    register('user-only', definition('user-only', 'unique user'))
+    register('same', definition('same', 'identical'))
+    original = json.loads(user_command('catalog', 'show', 'one'))['snapshot']
+    assert user_command('catalog', 'export', 'one') == user_bytes
+    user_view = {'env': user, 'pass_fds': ()}
+    for verb in ('checkout', 'create'):
+        for scope in ('user', 'auto'):
+            name = f'{verb}-{scope}'
+            expected = renamed(user_bytes, 'one', name) if verb == 'create' else user_bytes
+            f.published(verb, [name, '--source', 'one', '--scope', scope], f.work / name, expected, **user_view)
+    f.refused('checkout', ['one', '--scope', 'project'], 'requires a catalog project binding', **user_view)
+    assert b'create-user' not in user_command('catalog', 'list')
+
+    f.catalog('init')
+    p1 = f.change('import', 'one', f.source('one.json', project_bytes))
+    both_same = definition('same', 'identical')
+    f.change('import', 'same', f.source('same.json', both_same))
+    only_project = definition('project-only', 'unique project')
+    f.change('import', 'project-only', f.source('project-only.json', only_project))
+    for source in f.project.iterdir():
+        source.unlink()
+    assert f.catalog('export', 'one') == project_bytes
+    assert p1.split('/')[0] != original.split('/')[0]
+
+    # Explicit project-only auto still sees just the project with a populated HOME.
+    f.published('checkout', ['project-isolated', '--source', 'one'], f.work / 'project-isolated', project_bytes)
+    f.refused('checkout', ['user-only'], "unknown workflow 'user-only'")
+    with ExitStack() as descriptors:
+        user_fds = []
+        for folder in ('config', 'store'):
+            fd = os.open(user_root / folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            descriptors.callback(os.close, fd)
+            user_fds.append(fd)
+        pair = dict(zip(('NOKO_CATALOG_USER_CONFIG_FD', 'NOKO_CATALOG_USER_STORE_FD'), map(str, user_fds)))
+        both = {'env': dict(f.env, **pair), 'pass_fds': (*f.fds, *user_fds)}
+        bound_user = {'env': dict(user, **pair), 'pass_fds': tuple(user_fds)}
+        f.published('checkout', ['fd-user', '--source', 'one'], f.work / 'fd-user', user_bytes, **bound_user)
+        for verb in ('checkout', 'create'):
+            for source in ('one', 'same'):
+                for options in ([], ['--scope', 'auto']):
+                    f.refused(verb, ['collision', '--source', source, *options], 'ambiguous workflow source', **both)
+        for actor, data in (('project', project_bytes), ('user', user_bytes)):
+            name = f'explicit-{actor}'
+            f.published('checkout', [name, '--source', 'one', '--scope', 'auto', '--scope', actor],
+                        f.work / name, data, **both)
+        for actor, data in (('project-only', only_project), ('user-only', definition('user-only', 'unique user'))):
+            f.published('checkout', [actor], f.work / actor, data, **both)
+        f.refused('checkout', ['project-only', '--scope', 'user', '-f'], "unknown workflow 'project-only'", **both)
+        user_command('deactivate', 'same')
+        f.refused('checkout', ['inactive-collision', '--source', 'same'], 'ambiguous workflow source', **both)
+        f.refused('checkout', ['inactive', '--source', 'same', '--scope', 'user'], 'Inactive', **both)
+        f.published('checkout', ['active-project', '--source', 'same', '--scope', 'project'],
+                    f.work / 'active-project', both_same, **both)
+
+        v1_user = dict(user, NOKO_CATALOG_USER_CONFIG_FD=str(f.fds[0]), NOKO_CATALOG_USER_STORE_FD=str(f.fds[1]))
+        f.refused('checkout', ['wrong-role', '--source', 'one', '--scope', 'user'], "unsupported scope 'user'",
+                  env=v1_user)
+        cross_pair = dict(user, NOKO_CATALOG_USER_CONFIG_FD=str(user_fds[0]), NOKO_CATALOG_USER_STORE_FD=str(f.fds[1]))
+        f.refused('checkout', ['cross-pair', '--source', 'one'], 'Corrupt', env=cross_pair, pass_fds=both['pass_fds'])
+
+        project_next = definition('one', 'second project')
+        f.change('update', 'one', f.source('p2.json', project_next), '--expected', p1)
+        (f.project / 'p2.json').unlink()
+        user_next = definition('one', 'second user')
+        path = f.work / 'u2.json'
+        path.write_bytes(user_next)
+        path.chmod(0o600)
+        user_change('update', 'one', path.name, '--expected', original)
+        path.unlink()
+        f.refused('checkout', ['explicit-project', '--source', 'one', '--scope', 'user', '-f'],
+                  'not an owned workflow', **both)
+        f.refused('checkout', ['explicit-user', '--source', 'one', '--scope', 'project', '-f'],
+                  'not an owned workflow', **both)
+        p_history = f.catalog('versions', 'one')
+        u_history = user_command('catalog', 'versions', 'one')
+        for actor, data in (('project', project_next), ('user', user_next)):
+            name = f'explicit-{actor}'
+            f.published('checkout', [name, '--source', 'one', '--scope', actor, '-f'], f.work / name, data, **both)
+        assert f.catalog('versions', 'one') == p_history
+        assert user_command('catalog', 'versions', 'one') == u_history
+        assert b'explicit-user' not in user_command('catalog', 'list')
+
+        source = f.work / 'bundle-input'
+        expected = bundle_fixture('bundle', 'nodes/one.json')
+        materialize(source, expected)
+        user_change('import', 'bundle', source.name)
+        shutil.rmtree(source)
+        output = dict(expected)
+        output['workflow.json'] = (0o600, renamed(expected['workflow.json'][1], 'bundle', 'bundle-copy'))
+        bundle_publish(f, 'create', 'bundle', 'bundle-copy', f.work / 'bundle-copy', output, '--scope', 'user', **both)
+        with sqlite3.connect(user_root / 'store/catalog.sqlite') as db:
+            db.execute("UPDATE receipts SET principal='another' WHERE commit_id=(SELECT commit_id FROM history WHERE id='one' AND seq=1)")
+        f.refused('checkout', ['denied', '--source', 'one'], 'Unauthorized', **both)
+        f.published('checkout', ['project-still-explicit', '--source', 'one', '--scope', 'project'],
+                    f.work / 'project-still-explicit', project_next, **both)
+
+
 def main():
-    groups = {g.__name__: g for g in (usage, lifecycle, ancestor, gaps, corrupt, bundles, bundle_asset, bundle_corruption, bundle_limits)}
+    groups = {g.__name__: g for g in (usage, lifecycle, ancestor, gaps, corrupt, bundles, bundle_asset, bundle_corruption, bundle_limits, user_scope_checkout)}
     args = sys.argv[1:]
     only = []
     while args[:1] == ['--only']:

@@ -127,7 +127,7 @@ def main():
         run("build-speed", [sys.executable, "-IB", ROOT / "scripts/noko_artifact.py", "build", "--", "odin", "build",
                             "odin/cmd/noko", *vet, "-o:speed", f"-out:{speed}"])
     for name, binary in check_modes.select((("debug", debug), ("speed", speed))):
-        require("default root CLI checks ok (16 cases)" in cli(name, binary), "CLI checks did not finish")
+        require("default root CLI checks ok (17 cases)" in cli(name, binary), "CLI checks did not finish")
 
     for mutant, case in MUTANTS.items():
         binary = work / ("noko-" + mutant)

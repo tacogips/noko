@@ -80,8 +80,8 @@ default_area :: proc(home: string, area: approot.Area, create: bool, prefix: str
 	switch status {
 	case .Ready: return raw, .Ready
 	case .Absent: return -1, .Absent
-	case .No_Home: default_no_home_say(prefix)
-	case .Unsafe, .IO: default_refusal_say(prefix, area, why)
+	case .No_Home: if prefix != "" {default_no_home_say(prefix)}
+	case .Unsafe, .IO: if prefix != "" {default_refusal_say(prefix, area, why)}
 	}
 	return -1, .Refused
 }
@@ -94,6 +94,11 @@ catalog_cli_root :: proc(need: Catalog_Need, prefix := "noko: workflow: ") -> (C
 		if !ok {return {}, .Refused}
 		return {root = root}, .Ready
 	}
+	return default_catalog_root(need, prefix)
+}
+
+@(private)
+default_catalog_root :: proc(need: Catalog_Need, prefix: string) -> (Catalog_Access, Catalog_Found) {
 	refused := Catalog_Access{fallback = true}
 	home := process_home()
 	config, found := default_area(home, .Catalog_Config, need == .Write, prefix)
@@ -108,7 +113,7 @@ catalog_cli_root :: proc(need: Catalog_Need, prefix := "noko: workflow: ") -> (C
 	if posix.fstat(posix.FD(config), &cs) != .OK || posix.fstat(posix.FD(store), &ds) != .OK {
 		_ = posix.close(posix.FD(config))
 		_ = posix.close(posix.FD(store))
-		default_say(prefix, "~/.noko/nokoapp/catalog cannot be opened")
+		if prefix != "" {default_say(prefix, "~/.noko/nokoapp/catalog cannot be opened")}
 		return refused, .Refused
 	}
 	root := catalog.Verified_Root{store_fd = store, config_fd = config, device = u64(ds.st_dev), inode = u64(ds.st_ino),
@@ -141,7 +146,10 @@ catalog_cli_open :: proc(access: Catalog_Access, need: Catalog_Need, prefix := "
 		database := default_present(access.root.store_fd, "catalog.sqlite")
 		if need == .Read && !authority && !database {return {}, .Missing}
 		mode := catalog.Open_Mode.Init if need == .Write && !authority && !database else .Existing
-		owner, err := catalog.open(access.root, mode, context.allocator)
+		owner: catalog.Owner
+		err: catalog.Error
+		if mode == .Init {owner, err = catalog.init_user(access.root)}
+		else {owner, err = catalog.open(access.root, .Existing, context.allocator)}
 		// Another process created it between the look and the open.
 		if mode == .Init && err == .Invalid_Input {owner, err = catalog.open(access.root, .Existing, context.allocator)}
 		if err == .Busy {

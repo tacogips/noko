@@ -270,6 +270,13 @@ for banned in ("sorry ", "admit", "native_decide", "\naxiom "):
 run("vet-local", ["odin", "check", "odin/workflowcopy/local", "-vet", "-no-entry-point"])
 unit()
 
+for mode in check_modes.select(("none", "speed")):
+    fixture_log = RUN / f"visibility-fence-native-{mode}.log"
+    run(f"visibility-fence-{mode}", [sys.executable, "-B", "scripts/private_fixture.py", "--root",
+        str(SCRATCH), "--log", fixture_log, "--tests", "1", "--", "odin", "test", "odin/cmd/noko",
+        "-vet", "-vet-packages:main", f"-o:{mode}", *TEST_FLAGS,
+        "-define:ODIN_TEST_NAMES=main.catalog_copy_visibility_fence", f"-out:{RUN}/visibility-fence-{mode}"])
+
 # 5. Model, witnesses, invariant, production replay and mutants.
 spec = "odin/workflowcopy/workflowcopy.qnt"
 traces = RUN / "traces"

@@ -53,11 +53,7 @@ open_reader :: proc(root: Verified_Root) -> (Owner, Error) {
  writer, we := acquire_reader_fence(root.store_fd, "catalog.lock")
  if we != .None { return result, we }
  defer if !success { _ = posix.close(posix.FD(writer)) }
- for name in ([3]cstring{"catalog.sqlite-journal", "catalog.sqlite-wal", "catalog.sqlite-shm"}) {
-  st: posix.stat_t
-  if posix.fstatat(posix.FD(root.store_fd), name, &st, {.SYMLINK_NOFOLLOW}) == {} { return result, .Unknown }
-  if posix.errno() != .ENOENT { return result, .Corrupt }
- }
+ if e := require_clean_journal(root.store_fd); e != .None { return result, e }
  candidate := Candidate{fd = i32(posix.openat(posix.FD(root.store_fd), "catalog.sqlite", {.NOFOLLOW, .CLOEXEC}, {}))}
  if candidate.fd < 0 { return result, .Missing }
  defer if !success { _ = posix.close(posix.FD(candidate.fd)) }
@@ -88,6 +84,16 @@ open_reader :: proc(root: Verified_Root) -> (Owner, Error) {
  bound.authority = record.authority
  success = true
  return Owner{db = db, writer_fd = writer, candidate_fd = candidate.fd, config_lock_fd = config_lock, root = bound, identity = identity}, .None
+}
+
+@(private)
+require_clean_journal :: proc(store: i32) -> Error {
+ for name in ([3]cstring{"catalog.sqlite-journal", "catalog.sqlite-wal", "catalog.sqlite-shm"}) {
+  st: posix.stat_t
+  if posix.fstatat(posix.FD(store), name, &st, {.SYMLINK_NOFOLLOW}) == .OK { return .Unknown }
+  if posix.errno() != .ENOENT { return .Corrupt }
+ }
+ return .None
 }
 
 @(private)
