@@ -238,7 +238,9 @@ def source_checks(run, require, private, evidence, deps, shared):
         scratch = str(private("source-" + sanitizer))
         env = dict(TMPDIR=scratch, TMP=scratch, TEMP=scratch,
                    ASAN_OPTIONS="detect_stack_use_after_return=1")
+        shim = ["-define:KNOWLEDGECLI_SOURCE_ASAN_SHIM=true"] if sanitizer == "address" else []
         run("source-" + sanitizer, [*unit, "-debug", f"-sanitize:{sanitizer}",
+                                    *shim,
                                     "-define:ODIN_TEST_NAMES=" + ",".join(tests),
                                     f"-out:{evidence}/source-{sanitizer}"], env=env)
 
