@@ -24,12 +24,12 @@ Decision_Writer :: struct {
  buf: []u8,
  used: int,
  failed: bool,
- public: bool,
+ public, discard: bool,
 }
 
 @(private)
 put_decision :: proc(out: ^Decision_Writer, text: string) {
- if out.failed { return }
+ if out.failed || out.discard { return }
  if len(text) > len(out.buf) - out.used { out.failed = true; return }
  out.used += copy(out.buf[out.used:], text)
 }
@@ -37,6 +37,7 @@ put_decision :: proc(out: ^Decision_Writer, text: string) {
 @(private)
 quote_decision :: proc(out: ^Decision_Writer, text: string) {
  if out.public && strings.contains(text, LOOPBACK_TOKEN) { out.failed = true; return }
+ if out.discard { return }
  put_decision(out, "\"")
  start := 0
  for i in 0 ..< len(text) {
@@ -86,7 +87,7 @@ decision_float :: proc(out: ^Decision_Writer, n: f64) {
  put_decision(out, string(data))
 }
 
-// All object keys are unique (wire.json_parse). Iterate in bytewise order
+// The schema and typed decoder supply unique keys. Iterate in bytewise order
 // without taking ownership or allocating an index array.
 @(private)
 next_decision_key :: proc(keys: []string, after: int) -> int {
@@ -96,34 +97,6 @@ next_decision_key :: proc(keys: []string, after: int) -> int {
   if best < 0 || key < keys[best] { best = i }
  }
  return best
-}
-
-@(private)
-encode_decision_json :: proc(out: ^Decision_Writer, v: wire.Json) {
- switch v.kind {
- case .Null: put_decision(out, "null")
- case .Bool: put_decision(out, "true" if v.boolean else "false")
- case .Number: put_decision(out, v.text)
- case .String: quote_decision(out, v.text)
- case .Array:
-  put_decision(out, "[")
-  for item, i in v.items {
-   if i != 0 { put_decision(out, ",") }
-   encode_decision_json(out, item)
-  }
-  put_decision(out, "]")
- case .Object:
-  put_decision(out, "{")
-  previous := -1
-  for _ in v.keys {
-   i := next_decision_key(v.keys, previous)
-   if previous >= 0 { put_decision(out, ",") }
-   decision_key_out(out, v.keys[i])
-   encode_decision_json(out, v.items[i])
-   previous = i
-  }
-  put_decision(out, "}")
- }
 }
 
 @(private)
@@ -138,6 +111,14 @@ usage_out :: proc(out: ^Decision_Writer, u: policy.Decision_Usage) {
  }
  if u.has_is_byok { put_decision(out, ",\"is_byok\":true" if u.is_byok else ",\"is_byok\":false") }
  put_decision(out, "}")
+}
+
+@(private)
+decision_line_end :: proc(out: ^Decision_Writer, model: string, usage: policy.Decision_Usage) {
+ put_decision(out, "},\"model\":")
+ quote_decision(out, model)
+ if usage.present { usage_out(out, usage) }
+ put_decision(out, "}\n")
 }
 
 @(private)

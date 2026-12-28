@@ -29,17 +29,18 @@ decision_fragment :: proc(v: wire.Json, a: mem.Allocator) -> (string, bool) {
  return string(buf[:writer.used]), !writer.failed
 }
 
+// Fragments and questions use the caller's scratch arena and borrow sealed keys.
 @(private)
-miko_decision_request :: proc(schema: Decision_Schema, d: policy.Decision_Destination, a: mem.Allocator) -> (httpturn.Decisions_Request, bool) {
+miko_questions :: proc(schema: Decision_Schema, a: mem.Allocator) -> (string, []httpturn.Question, bool) {
  questions, err := make([]httpturn.Question, len(schema.entries.items), a)
- if err != nil { return {}, false }
+ if err != nil { return "", nil, false }
  state, state_ok := decision_fragment(member(schema.root, "state"), a)
- if !state_ok { return {}, false }
+ if !state_ok { return "", nil, false }
  for entry, i in schema.entries.items {
   q := &questions[i]
   q.key = schema.entries.keys[i]
   instructions, ok := decision_fragment(member(entry, "instructions"), a)
-  if !ok { return {}, false }
+  if !ok { return "", nil, false }
   q.instructions = instructions
   criteria := member(entry, "criteria")
   switch member(entry, "type").text {
@@ -47,25 +48,25 @@ miko_decision_request :: proc(schema: Decision_Schema, d: policy.Decision_Destin
    q.kind = .Noul
    yes, ok1 := decision_fragment(member(criteria, "true"), a)
    no, ok2 := decision_fragment(member(criteria, "false"), a)
-   if !ok1 || !ok2 { return {}, false }
+   if !ok1 || !ok2 { return "", nil, false }
    q.yes, q.no = yes, no
   case "choice":
    q.kind = .Choice
    choices, alloc_err := make([]httpturn.Criterion, len(criteria.items), a)
-   if alloc_err != nil { return {}, false }
+   if alloc_err != nil { return "", nil, false }
    for value, j in criteria.items {
     fragment, encoded := decision_fragment(value, a)
-    if !encoded { return {}, false }
+    if !encoded { return "", nil, false }
     choices[j] = {criteria.keys[j], fragment}
    }
    q.choices = choices
   case "score":
    q.kind = .Score
    scores, alloc_err := make([]string, len(criteria.items), a)
-   if alloc_err != nil { return {}, false }
+   if alloc_err != nil { return "", nil, false }
    for value, j in criteria.items {
     fragment, encoded := decision_fragment(value, a)
-    if !encoded { return {}, false }
+    if !encoded { return "", nil, false }
     scores[j] = fragment
    }
    q.scores = scores
@@ -73,9 +74,7 @@ miko_decision_request :: proc(schema: Decision_Schema, d: policy.Decision_Destin
    q.kind = .Box
   }
  }
- request := httpturn.Decisions_Request{model = d.model, state = state, questions = questions, family = httpturn.Model_Family(d.family)}
- if _, present := wire.json_get(schema.root, "provider"); present { request.provider = `{"allow_fallbacks":false}` }
- return request, true
+ return state, questions, true
 }
 
 @(private)
@@ -179,69 +178,96 @@ run_decision_exchange :: proc(x: ^Decision_Exchange, schema: Decision_Schema, sc
  facts := policy.Decision_Facts{failure = .Out_Of_Memory}
  report := Decision_Report{error = .Memory}
  b := x.route.request.binding
- response, err := make([]u8, int(x.ex.response_cap), scratch)
- if err != nil { return {}, report, facts }
- x.response = response
+ legacy := b.destination.engine == .OpenRouter && b.destination.operation == .Decisions
+ operation, _ := miko_typed_row(b.destination)
+ if !legacy && operation == .None { return {}, {error = .Denied}, {failure = .Protocol} }
+ if operation != .Extractions {
+  response, err := make([]u8, int(x.ex.response_cap), scratch)
+  if err != nil { return {}, report, facts }
+  x.response = response
+ }
  if http.decoder_init(&x.decoder, false, http.DEFAULT_META_CAP, scratch) != .None { return {}, report, facts }
  defer http.decoder_destroy(&x.decoder)
  output, output_err := make([]u8, int(x.route.limits.result_bytes), scratch)
  if output_err != nil { return {}, report, facts }
  writer := Decision_Writer{buf = output, public = true}
- miko := b.destination.engine == .OpenRouter && b.destination.operation == .Decisions
- miko_request: httpturn.Decisions_Request
- body: []u8
- if miko {
-  ok: bool
-  miko_request, ok = miko_decision_request(schema, b.destination, scratch)
-  if !ok { return {}, report, facts }
+ decisions: httpturn.Decisions_Request
+ extraction: httpturn.Extraction_Request
+ system_one: httpturn.System_One_Request
+ ok: bool
+ if operation == .Extractions {
+  extraction, ok = miko_extraction_request(schema, b.destination, scratch)
  } else {
-  buf, alloc_err := make([]u8, DECISION_INPUT_CAP, scratch)
-  if alloc_err != nil { return {}, report, facts }
-  request := Decision_Writer{buf = buf}
-  encode_decision_json(&request, schema.root)
-  if request.failed { return {}, {error = .Invalid_Request}, {failure = .Invalid_Result} }
-  body = buf[:request.used]
+  state: string
+  questions: []httpturn.Question
+  state, questions, ok = miko_questions(schema, scratch)
+  if legacy {
+   decisions = {model = b.destination.model, state = state, questions = questions, family = httpturn.Model_Family(b.destination.family)}
+   if _, present := wire.json_get(schema.root, "provider"); present {
+    decisions.provider = `{"allow_fallbacks":false}`
+   }
+  } else {
+   system_one = {model = b.destination.model, state = state, questions = questions}
+  }
  }
+ if !ok { return {}, report, facts }
  if !policy.decision_dispatch(x.run, x.grant, b.ticket, now_ms(x.ex), decision_external_stop(x.controls)) {
   return {}, {error = .Stopped}, {}
  }
- clean := false
- report = {error = .None}
- if miko {
-  report.error, clean = execute_miko_decision(x, miko_request, scratch)
+ projection: Decision_Projection
+ known_outcome := false
+ if legacy {
+  report.error, known_outcome = execute_miko_decision(x, decisions, scratch)
+  if known_outcome && physical_decision_clean(x) {
+   projection.usage, projection.refusal, projection.failure = decode_decision(x.response[:x.used], schema, b.destination, &writer, scratch)
+  }
  } else {
-  sent := send_typed(x.ex, b.destination.target, httpturn.JSON_MEDIA_TYPE, body, {})
-  clean = sent.end == .Eof
-  if !clean { report.error = .Protocol }
+  unknown: bool
+  report.error, projection, unknown = execute_miko_typed(x, schema, system_one, extraction, &writer, scratch)
+  known_outcome = !unknown
  }
+ // The synchronous Miko call has returned, even when validation prevented a POST.
  facts = {
-  returned = true, complete = x.framed, clean = clean && x.closed && x.peer_eof && x.ex.latch == .None,
+  returned = true, complete = x.framed, clean = known_outcome && physical_decision_clean(x),
   status = x.ex.status, sends = u32(x.ex.counts.sends), possible_write = x.ex.possible_write,
  }
  if x.ex.latch == .Status { report.error = .Status }
  if x.memory_fault || x.ex.client_err == .Allocation { report.error = .Memory }
  if x.close_failed { report.error = .Cleanup }
- if !facts.clean {
-  facts.failure = .Protocol
-  if report.error == .Memory { facts.failure = .Out_Of_Memory }
-  if report.error == .Cleanup { facts.failure = .Cleanup_Failed }
-  return {}, report, facts
- }
- usage, refusal, verdict := decode_decision(response[:x.used], schema, b.destination, &writer, scratch)
- facts.failure = verdict
- if verdict == .Refused {
+ if projection.failure == .Refused && (report.error == .None || report.error == .Refused) {
+  facts.failure = .Refused
   report.error = .Refused
-  if !strings.contains(refusal, LOOPBACK_TOKEN) {
-   report.refusal_len = copy(report.refusal[:], refusal)
+  if !strings.contains(projection.refusal, LOOPBACK_TOKEN) {
+   report.refusal_len = copy(report.refusal[:], projection.refusal)
   }
   return {}, report, facts
  }
- if verdict == .Out_Of_Memory { return {}, {error = .Memory}, facts }
- if verdict != .None || report.error != .None || strings.contains(string(output[:writer.used]), LOOPBACK_TOKEN) {
+ if report.error == .Memory || projection.failure == .Out_Of_Memory {
+  facts.failure = .Out_Of_Memory
+  return {}, {error = .Memory}, facts
+ }
+ if report.error == .Cleanup {
+  facts.failure = .Cleanup_Failed
+  return {}, report, facts
+ }
+ if report.error == .Invalid_Request {
+  facts.failure = .Protocol
+  return {}, report, facts
+ }
+ if projection.failure != .None {
+  facts.failure = .Invalid_Result if legacy else projection.failure
+  return {}, {error = .Protocol}, facts
+ }
+ if !facts.clean || report.error != .None {
+  facts.failure = .Protocol
+  if report.error == .None || report.error == .Refused { report.error = .Protocol }
+  return {}, report, facts
+ }
+ if writer.failed || strings.contains(string(output[:writer.used]), LOOPBACK_TOKEN) {
   facts.failure = .Invalid_Result
   return {}, {error = .Protocol}, facts
  }
- facts.answer_valid, facts.usage_valid, facts.usage = true, true, usage
+ facts.answer_valid, facts.usage_valid, facts.usage = true, true, projection.usage
  line, alloc_err := make([]u8, writer.used, a)
  if alloc_err != nil {
   facts.failure = .Out_Of_Memory
@@ -249,4 +275,9 @@ run_decision_exchange :: proc(x: ^Decision_Exchange, schema: Decision_Schema, sc
  }
  copy(line, output[:writer.used])
  return {line = line, allocator = a}, report, facts
+}
+
+@(private)
+physical_decision_clean :: proc(x: ^Decision_Exchange) -> bool {
+ return x.transport_eof && x.framed && x.closed && x.peer_eof && x.ex.latch == .None
 }
