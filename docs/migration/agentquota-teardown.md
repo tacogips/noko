@@ -1,0 +1,32 @@
+# Agent quota held-pipe teardown
+
+## Failure and verdict
+
+At Noko `529074bb78b64d397b330aede00b2a8f7a28f956`, `odin/agentquota/tests/races.py:9–11,91–97` checks `pipe` immediately after `fragment`. The reported failure after `fragment ok` is in the **check**. It assumes that joining the consumer synchronizes the disappearance of an orphan's process group.
+
+A focused Darwin run on this base built only `odin/agentquota/consumer/race` for execution with `-vet` and `check_modes.tool()` (build exit 0). With private HOME and scratch, I imported `races`, selected only `("pipe",)` and called `check(binary, evidence)`. A wrapper delegated the original signal-zero probe to the OS, sampled the same group again on EPERM and re-raised the original error. Attempt 1 reached line 93 with errno 1, then observed errno 3 (ESRCH) about 1.53 ms from the first probe without intervention. Probe exit **1**, complete log `.raven/quota-design.bwg3di88/probe.log`. This reproduces the integration symptom on current inputs. It establishes transient visibility, without identifying the precise kernel state or implying every EPERM is transient.
+
+* At `races.py:31–36,46–51,67–85` the fixture records the leader, forks, exits the leader and leaves a descendant holding stdout. The descendant records its PID before marking readiness. Without release it can survive until its own 12 s watchdog. At `odin/agentquota/consumer/race/main.odin:28–29,59,97–112` readiness advances the synthetic clock. Success requires a joined worker, Timeout, clear cleanup flags, empty snapshot and matching terminal state.
+* `odin/agentquota/process.odin:99–105,133–147` latches the stop and calls shutdown with 100 ms grace and 1000 ms reap policy. In `vendor/miko` at `b7e7cebe7f197f13efba92b4f289feca96e9c570`, `process/child.odin:255–262,387–389,442–464` preserves identity, issues residual group KILL before releasing the leader and waits for that leader's status. This wait cannot reap the orphan. Signal issuance does not synchronize removal of all group members. No dependency failure was demonstrated. Leave Miko and production unchanged.
+
+## Invariant and change
+
+Keep `odin/agentquota/design.md:143–148,251–256` and `review.md:15` (B1). A launched fixture must have a joined leader and an observed absent group before its success record. Watchdog expiry cannot supply that evidence. Preserve all existing output, launch, marker, TERM, delivery, status and cleanup assertions.
+
+1. In `odin/agentquota/tests/races.py`, extract the final assertion into a helper with injectable signal-zero probes, monotonic clock and sleeper. Use only the private launch record, require a decimal PID greater than one and never send a nonzero signal. Keep immediate group ESRCH mandatory for every launched non-pipe case. Zero launches mean zero probes. For pipe also require immediate leader absence via `os.kill(pid, 0)` yielding ESRCH. A present leader, ambiguous leader or unexpected error fails immediately.
+2. For pipe only, poll `os.killpg(pid, 0)` starting immediately. Use one fixed monotonic deadline 2 s from observation start, capped at 12 s from just before launching the consumer so an unattended fixture cannot time itself out into a pass. Fail if already out of time. The existing descendant check in `vendor/miko/process/child_test.odin:64–72,179–185` supplies the 2000 ms observation bound and 2 ms cadence. Its boolean probe at `child.odin:480–482` loses errno, so use only its timing. This is a test observation window after shutdown. Keep the 18 s subprocess timeout and every production limit intact.
+3. Check time before each probe and on completion. Accept only explicit ESRCH observed strictly before the deadline. A normal return means present. Only that result and errno EPERM are pending. Propagate every other error immediately, including EACCES even though Python also maps it to PermissionError. After pending results wait at most `min(0.002, remaining_seconds)` and recheck. Never restart the deadline, accept a late ESRCH, rerun the consumer or clean up a leak to manufacture success. On expiry fail with mode, PGID and last observation. Print the existing success line only after all assertions pass.
+
+## Regression evidence and gates
+
+Add `odin/agentquota/tests/teardown_controls.py` importing the same helper. Run it once via the existing logged `run` in `odin/agentquota/check.py` before the mode loop, independently of the 18 real records at lines 59–63. These three Python files and this design are the entire change.
+
+Use scripted callables only, with a fake clock advanced by the sleeper, bounded call counts and assertions on PID, signal zero and wait durations. Require the expected failure reason so exhausted scripts or unrelated errors cannot satisfy negative cases.
+
+* Immediate ESRCH passes without sleeping. Pipe EPERM then ESRCH reproduces the old line 93 exception and must now consume both results and pass. Present then ESRCH also passes only after the second observation.
+* Persistent present (leaking descendant), persistent EPERM and alternating pending results must each fail at the original deadline. Test a shortened watchdog remainder, expired budget and a probe returning ESRCH too late. Verify no further probe after expiry.
+* A live or inaccessible leader fails before polling. Non-pipe presence still fails immediately. Unexpected EACCES and EINVAL propagate on the first occurrence. Reject invalid IDs before any OS call. An implementation swallowing EPERM or accepting the first normal return must fail the controls.
+
+For focused development use `mise exec -- python -B odin/agentquota/tests/teardown_controls.py` and repeat the isolated pipe probe without instrumentation using the same unchanged race binary. Resolve the scratch root via `mise exec -- python -B scripts/odin_paths.py` before setting private HOME, TMPDIR, TMP and TEMP inside a fresh run directory. Leave ODIN_CHECK_RELEASE unset. Keep full logs and exit statuses under .raven and remove only private scratch on exit.
+
+The automatic sealed verification runs `mise exec -- python -B scripts/migration/run_checks.py test:agentquota verify:check-modes verify:safety` once. Require successful exits and complete logs including controls and all 18 real cases. Retain proofs, replay, mutation, allocation and dependency checks. The coordinator runs `mise exec -- python -B scripts/migration/run_checks.py --all` at integration. Neither gate is claimed here.
