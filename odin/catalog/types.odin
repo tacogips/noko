@@ -53,7 +53,8 @@ valid_principal :: proc(principal: string) -> bool {
 }
 // inputs are borrowed for the apply call only. The zero value is the exact
 // empty input, so older callers keep their behavior and fingerprints.
-Change_Item :: struct { id: string, expected, target: Snapshot, bytes: []u8, inputs: host.Inputs }
+// bundle_body is optional canonical content borrowed alongside the root bytes.
+Change_Item :: struct { id: string, expected, target: Snapshot, bytes, bundle_body: []u8, inputs: host.Inputs }
 Change :: struct { intent: Intent, items: []Change_Item, reason: string }
 Receipt_Item :: struct { key: Snapshot, ordinal: i64, live: bool }
 // Receipt owns its items and their ID strings using allocator.
@@ -93,7 +94,14 @@ validate_change :: proc(change: Change) -> Error {
   if change.intent == .Delete || change.intent == .Restore {
    if len(item.bytes) != 0 { return .Invalid_Input }
   }
-  total += len(item.bytes)
+  if item.bundle_body != nil {
+   if change.intent != .Import && change.intent != .Update { return .Invalid_Input }
+   if len(item.bundle_body) > limits.max_item_bytes-bundle_header_size(item.id) { return .Invalid_Input }
+   entries: [BUNDLE_MAX_ENTRIES]Bundle_Entry
+   _, root, ok := parse_bundle(item.bundle_body,&entries)
+   if !ok || string(entries[root].bytes) != string(item.bytes) { return .Invalid_Input }
+  }
+  total += bundle_cost(item.id,item.bytes,item.bundle_body)
   if total > limits.max_total_bytes { return .Invalid_Input }
  }
  return .None

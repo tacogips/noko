@@ -448,3 +448,78 @@ fixture_e_bounds :: proc(t: ^testing.T) {
  testing.expect(t, e == .Invalid_Input)
  testing.expect(t, store_shut(&s) == .None)
 }
+
+BUNDLE_CONSUMER_DOC :: `{"format":"noko-local-v1","id":"tree","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"hi"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+consumer_bundle_sha :: proc(source: []u8) -> (digest: catalog.Digest) {
+ ctx: sha2.Context_256
+ sha2.init_256(&ctx)
+ sha2.update(&ctx,source)
+ sha2.final(&ctx,digest[:])
+ return
+}
+
+consumer_bundle_file :: proc(dir: posix.FD, name: cstring, bytes: []u8, mode: u16) -> bool {
+ fd := posix.openat(dir,name,{.CREAT,.EXCL,.WRONLY,.NOFOLLOW},transmute(posix.mode_t)mode)
+ if fd < 0 { return false }
+ n := posix.write(fd,raw_data(bytes),uint(len(bytes)))
+ closed := posix.close(fd)
+ return n == len(bytes) && closed == {}
+}
+
+@(test)
+bundle_inventory_outlives_source_and_catalog :: proc(t: ^testing.T) {
+ store: Store
+ defer store_drop(&store)
+ if !testing.expect(t,store_root(&store)) { return }
+ a := context.allocator
+ if !testing.expect_value(t,store_open(&store,.Init,a),catalog.Error.None) { return }
+ root := posix.FD(store.fd)
+ if !testing.expect(t,posix.mkdirat(root,"bundle",transmute(posix.mode_t)u16(0o700)) == {}) { return }
+ dir := posix.openat(root,"bundle",{.DIRECTORY,.NOFOLLOW},{})
+ if !testing.expect(t,dir >= 0) { return }
+ document := transmute([]u8)string(BUNDLE_CONSUMER_DOC)
+ payload := [4]u8{0,255,1,0}
+ good := consumer_bundle_file(dir,"workflow.json",document,0o600) &&
+         consumer_bundle_file(dir,".program",payload[:],0o700) &&
+         posix.mkdirat(dir,"empty",transmute(posix.mode_t)u16(0o700)) == {}
+ closed := posix.close(dir)
+ if !testing.expect(t,good && closed == {}) { return }
+ captured, failure := catalog.read_change_source(store.fd,"bundle",nil,a)
+ defer catalog.release_change_source(&captured)
+ if !testing.expect_value(t,failure,catalog.Error.None) { return }
+ items := [?]catalog.Change_Item{{id = "tree", bytes = captured.bytes, bundle_body = captured.bundle_body}}
+ receipt, applied := catalog.apply(&store.owner,author,request(91),{intent = .Import, items = items[:], reason = "capture"},a)
+ defer catalog.release_receipt(&receipt)
+ if !testing.expect_value(t,applied,catalog.Error.None) { return }
+ catalog.release_change_source(&captured)
+ if !testing.expect_value(t,store_shut(&store),catalog.Error.None) { return }
+ if !testing.expect(t,posix.unlinkat(root,"bundle/.program",{}) == {} &&
+                      posix.unlinkat(root,"bundle/workflow.json",{}) == {} &&
+                      posix.unlinkat(root,"bundle/empty",{.REMOVEDIR}) == {} &&
+                      posix.unlinkat(root,"bundle",{.REMOVEDIR}) == {}) { return }
+ if !testing.expect_value(t,store_open(&store,.Existing,a),catalog.Error.None) { return }
+ key := receipt.items[0].key
+ detail, read := catalog.detail(&store.owner,reader,"tree",key,false,a)
+ defer catalog.release_detail(&detail)
+ if !testing.expect_value(t,read,catalog.Error.None) { return }
+ pair := catalog.Digest_Pair{detail.revision,detail.instance}
+ catalog.release_detail(&detail)
+ inventory, got := catalog.inventory_inputs(&store.owner,reader,key,pair,{},a)
+ defer catalog.release_inventory(&inventory)
+ if !testing.expect_value(t,got,catalog.Error.None) { return }
+ if !testing.expect_value(t,store_shut(&store),catalog.Error.None) { return }
+ catalog.release_receipt(&receipt)
+ testing.expect(t,string(inventory.id[:inventory.id_len]) == "tree" && inventory.sequence == 1 && inventory.commit == 1)
+ testing.expect(t,inventory.authority == key.authority && inventory.revision == pair.revision && inventory.instance == pair.instance)
+ if !testing.expect_value(t,len(inventory.entries),3) { return }
+ files := [?][]u8{payload[:],nil,document}
+ paths := [?]string{".program","empty","workflow.json"}
+ for entry,i in inventory.entries {
+  testing.expect(t,entry.path == paths[i] && entry.length == len(files[i]) && string(entry.bytes) == string(files[i]))
+  testing.expect(t,entry.kind == (.Directory if i == 1 else .File) && entry.executable == (i == 0))
+  testing.expect(t,entry.digest == ((catalog.Digest{}) if i == 1 else consumer_bundle_sha(files[i])))
+ }
+ catalog.release_inventory(&inventory)
+ testing.expect(t,inventory.entries == nil && inventory.id_len == 0)
+}

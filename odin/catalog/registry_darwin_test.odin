@@ -281,13 +281,13 @@ registry_summaries_rollback_returns_empty :: proc(t: ^testing.T) {
 
 // Counts releases whose size differs from the allocation, refuses once the
 // budget is spent and tracks everything still held.
-@(private = "file")
+@(private)
 Sized :: struct {
  track: mem.Tracking_Allocator,
  left, wrong: int,
 }
 
-@(private = "file")
+@(private)
 sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
  s := cast(^Sized)data
  #partial switch mode {

@@ -141,7 +141,7 @@ ees_workflow_load :: proc(
 	expected: i64 = 0,
 ) -> Ees_Load {
 	caller := catalog.Caller{principal = "local", read = true, source = true}
-	detail, failure := catalog.registry_detail(owner, caller, id, true, context.allocator)
+	detail, failure := catalog.registry_detail(owner, caller, id, true, context.allocator, require_complete_file = true)
 	if failure == .Missing {
 		return .Missing
 	}

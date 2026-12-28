@@ -54,11 +54,14 @@ Remaining gaps, labelled and printed at the end:
              it, so that refusal is not attributed to the fingerprint alone.
              The profile route covers one fixed Claude profile only.
 """
+import fcntl
 import hashlib
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import sqlite3
 import stat
 import struct
@@ -1266,6 +1269,86 @@ def scenario_fingerprint_swap(run, label, binary, driver):
 
 
 # ---------------------------------------------------------------------------
+def bundle_cut(job, point, args):
+    """Own and reap the paused test driver at its publication barrier."""
+    sr, sw = os.pipe()
+    cr, cw = os.pipe()
+    safe = [fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in (*job.fds, sw, cr)]
+    env = dict(job.env, NOKO_CATALOG_DURABILITY_TEST=point)
+    for key, fd in zip(("CONFIG", "STORE", "PROJECT"), safe):
+        env[f"NOKO_CATALOG_{key}_FD"] = str(fd)
+    for fd in safe:
+        os.set_inheritable(fd, True)
+
+    def setup():
+        os.dup2(safe[-2], 3)
+        os.dup2(safe[-1], 4)
+
+    try:
+        with subprocess.Popen([job.driver, "workflow", "catalog", *args], env=env, cwd=job.dir / "cwd",
+                              close_fds=False, preexec_fn=setup, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                os.write(cw, b"NOKODUR1")
+                assert select.select([sr], [], [], 15)[0] and os.read(sr, 2) == b"D\n", point
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.communicate(timeout=15)
+            assert child.returncode == -signal.SIGKILL, (point, child.returncode)
+    finally:
+        for fd in (sr, sw, cr, cw, *safe):
+            os.close(fd)
+
+
+def scenario_bundle_cuts(run, label, binary, driver):
+    points = ("apply-between-items-v1", "apply-after-receipt-v1",
+              "apply-before-commit-v1", "apply-after-commit-v1")
+    for point in points:
+        job = Job(run, label, binary, driver, "bundle-cut")
+        try:
+            job.cat_ok("init")
+            expected = {}
+            for ident in ("first", "second"):
+                tree = job.project / ident
+                tree.mkdir(mode=0o700)
+                root = plan_literal_only(ident)
+                asset = b"\x00" + ident.encode() + b"\xff"
+                (tree / "workflow.json").write_bytes(root)
+                (tree / "asset").write_bytes(asset)
+                body = b"noko-bundle-1" + struct.pack(">I", 2)
+                for name, content in ((b"asset", asset), (b"workflow.json", root)):
+                    body += struct.pack(">I", len(name)) + name + struct.pack(">BBI", 1, 0, len(content))
+                    body += sha(content) + content
+                expected[ident] = body
+            request = job.key()
+            args = ("import", "first", "first", "second", "second", "--request", request, "--reason", "cut")
+            before = job.db()
+            bundle_cut(job, point, args)
+            job.cat_ok("list")  # The product reopens and completes any rollback.
+            observed = job.db()
+            if point == points[-1]:
+                rows = dict(observed)
+                check(len(rows["heads"]) == 2 and len(rows["history"]) == 2 and len(rows["receipts"]) == 1,
+                      "commit before lost reply published both bundle heads and receipt")
+            else:
+                check(observed == before, f"{point} preserves exact old tree and receipts")
+            receipt = job.cat_json(*args)
+            final = job.db()
+            check(job.cat_json(*args) == receipt and job.db() == final, f"{point} retry replays exact receipt")
+            rows = dict(final)
+            check(len(rows["content"]) == 2 and len(rows["receipts"]) == 1, f"{point} exactly one complete publication")
+            for ident, sequence, frame in rows["content"]:
+                check(sequence == 1 and frame[100 + len(ident):] == expected[ident], f"{point} exact bundle {ident}")
+                shutil.rmtree(job.project / ident)
+                shown = job.cat_json("show", ident)
+                check(shown["revision"] == sha(expected[ident]).hex(), f"{point} reopen exposed the exact tree digest")
+            check(not job.launches(), f"{point} no provider launch")
+        finally:
+            job.close()
+
+
+
 def main(argv):
     if not __debug__:
         raise SystemExit("assertions are required")
@@ -1279,7 +1362,7 @@ def main(argv):
         for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
             for name, fn in (("happy", scenario_happy), ("tamper", scenario_tamper), ("denials", scenario_denials),
                              ("misuse", scenario_misuse), ("blocked", scenario_blocked),
-                             ("fingerprint", scenario_fingerprint),
+                             ("fingerprint", scenario_fingerprint), ("bundle cuts", scenario_bundle_cuts),
                              ("v2", lambda *a: scenario_cut_resume(*a, "v2")),
                              ("tombstone", lambda *a: scenario_cut_resume(*a, "tombstone")),
                              ("delete", lambda *a: scenario_cut_resume(*a, "delete"))):

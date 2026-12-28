@@ -108,7 +108,32 @@ replace_literal_text :: proc(source: []u8, bindings: []Binding, node_id, text: s
 		return nil, .Invalid_Source
 	}
 	defer discard(&p)
-	s := &p.schema
+	return replace_literal_in_schema(&p.schema,node_id,text,a)
+}
+
+// The catalog has already verified the canonical tree and compiled this
+// document's projection. Only an inline root literal is editable here.
+replace_bundle_literal_text :: proc(source: []u8, node_id, text: string, a: mem.Allocator) -> ([]u8, Text_Edit_Error) {
+	if !valid_edit_text(text) {return nil, .Invalid_Text}
+	if len(source) == 0 || len(source) > TEXT_EDIT_MAX_SOURCE {return nil, .Invalid_Source}
+	s: Schema
+	err := bundle_scan(source,&s,a)
+	defer bundle_scan_release(&s,a)
+	if err == .Out_Of_Memory {return nil, .Out_Of_Memory}
+	if err != .None {return nil, .Invalid_Source}
+	nodes := lookup_member(&s,0,"nodes")
+	if nodes != 0 {
+		if s.tape[nodes].kind != .Array {return nil, .Invalid_Source}
+		for node := nodes+1; node < s.tape[nodes].next; node = s.tape[node].next {
+			if s.tape[node].kind != .Object {return nil, .Invalid_Source}
+		}
+	}
+	return replace_literal_in_schema(&s,node_id,text,a)
+}
+
+@(private)
+replace_literal_in_schema :: proc(s: ^Schema, node_id, text: string, a: mem.Allocator) -> ([]u8, Text_Edit_Error) {
+	source := s.source
 	token, selected := select_text_token(s, node_id)
 	if selected != .None {return nil, selected}
 	if decoded(s, token) == text {return nil, .Unchanged}

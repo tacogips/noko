@@ -13,7 +13,7 @@ REGISTRY_REASON :: "graphql workflow registry"
 Registry_Head :: struct { id: string, sequence: i64, active, claimed: bool }
 
 // bytes is filled only when the caller asked for source and holds that right.
-Registry_Detail :: struct { head: Registry_Head, bytes: []u8 }
+Registry_Detail :: struct { head: Registry_Head, revision: Digest, bytes: []u8 }
 
 // Strings and bytes are borrowed for the call. bytes is empty for a delete.
 // active applies to a register only.
@@ -103,13 +103,13 @@ release_registry_detail :: proc(detail: ^Registry_Detail, a: mem.Allocator) {
 
 // One live user workflow. Source requires both read and source rights and is
 // hash checked before it is returned.
-registry_detail :: proc(o: ^Owner, caller: Caller, id: string, with_source: bool, a: mem.Allocator) -> (result: Registry_Detail, err: Error) {
- if !caller.read || (with_source && !caller.source) || !valid_principal(caller.principal) { return {}, .Unauthorized }
+registry_detail :: proc(o: ^Owner, caller: Caller, id: string, with_source: bool, a: mem.Allocator, require_complete_file := false) -> (result: Registry_Detail, err: Error) {
+ if !caller.read || ((with_source || require_complete_file) && !caller.source) || !valid_principal(caller.principal) { return {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined { return {}, .Invalid_Input }
  if !valid_id(id) { return {}, .Missing }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
  local: Registry_Detail
- failure := registry_detail_in_transaction(o, id, with_source, &local, a)
+ failure := registry_detail_in_transaction(o, id, with_source, &local, a, require_complete_file)
  if sql_rollback(o.db) != .None {
   o.quarantined = true
   release_registry_detail(&local, a)
@@ -121,7 +121,7 @@ registry_detail :: proc(o: ^Owner, caller: Caller, id: string, with_source: bool
 
 // out owns whatever it holds, also on failure.
 @(private)
-registry_detail_in_transaction :: proc(o: ^Owner, id: string, with_source: bool, out: ^Registry_Detail, a: mem.Allocator) -> Error {
+registry_detail_in_transaction :: proc(o: ^Owner, id: string, with_source: bool, out: ^Registry_Detail, a: mem.Allocator, require_complete_file := false) -> Error {
  if e := sql_check_authority(o.db, o.root.authority); e != .None { return e }
  if e := check_layout(o.db, o.root.authority); e != .None { return e }
  head, exists, qe := query_head(o, id)
@@ -130,13 +130,17 @@ registry_detail_in_transaction :: proc(o: ^Owner, id: string, with_source: bool,
  stored_id, ie := strings.clone(id, a)
  if ie != nil { return .Out_Of_Memory }
  out.head = {id = stored_id, sequence = head.key.sequence, active = !head.inactive, claimed = head.claimed}
- if with_source {
+ if with_source || require_complete_file {
   snapshot, se := read_snapshot(o, head.key, a)
   if se == .Missing { return .Damaged_Snapshot }
   if se != .None { return se }
-  if snapshot.kind == .Delete { release_snapshot(&snapshot); return .Damaged_Snapshot }
-  out.bytes = snapshot.bytes
-  snapshot.bytes = nil
+  defer release_snapshot(&snapshot)
+  if snapshot.kind == .Delete { return .Damaged_Snapshot }
+  if require_complete_file && snapshot.tag == 2 { return .Unsupported }
+  if with_source {
+   out.revision = snapshot.revision
+   out.bytes, snapshot.bytes = snapshot.bytes, nil
+  }
  }
  return .None
 }

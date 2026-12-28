@@ -71,24 +71,27 @@ register_stdin :: proc() -> ([]u8, bool) {
 }
 
 @(private = "file")
-register_source :: proc(source: string) -> ([]u8, int) {
+register_source :: proc(source: string) -> (catalog.Change_Source, int) {
 	if source == "-" {
 		bytes, ok := register_stdin()
 		if !ok {
 			register_say("cannot read the workflow from stdin")
-			return nil, 1
+			return {}, 1
 		}
-		return bytes, 0
+		return {bytes = bytes, allocator = context.allocator}, 0
 	}
 	cwd := catalog_input_directory()
 	if cwd < 0 {
 		register_say("the project directory is not available")
-		return nil, 1
+		return {}, 1
 	}
-	defer _ = posix.close(posix.FD(cwd))
-	bytes, err := catalog.read_input_file(cwd, source, nil, context.allocator)
-	if err != .None {return nil, catalog_exit(err)}
-	return bytes, 0
+	result, err := catalog.read_change_source(cwd, source, nil, context.allocator)
+	if posix.close(posix.FD(cwd)) != {} {
+		catalog.release_change_source(&result)
+		return {}, catalog_exit(.Invalid_Input_File)
+	}
+	if err != .None {return {}, catalog_exit(err)}
+	return result, 0
 }
 
 // The candidate document for the target ID. Only the root "id" token may
@@ -140,8 +143,8 @@ workflow_register_main :: proc(args: []string) -> int {
 	if perr != .None {return register_usage(perr, reg.REGISTER_USAGE)}
 	source, code := register_source(parsed.source)
 	if code != 0 {return code}
-	defer register_wipe(source)
-	candidate, id, ok := register_candidate(source, parsed.id if parsed.has_id else "")
+	defer catalog.release_change_source(&source)
+	candidate, id, ok := register_candidate(source.bytes, parsed.id if parsed.has_id else "")
 	if !ok {
 		register_say("the workflow needs one valid top-level \"id\" that can be renamed safely")
 		return 1
@@ -180,8 +183,17 @@ workflow_register_main :: proc(args: []string) -> int {
 		register_say("workflow was deleted and cannot be registered")
 		return 1
 	}
-	request := catalog.Request_ID(reg.register_request_id(owner.root.authority, id, expected.sequence, reg.sha256(candidate), parsed.overwrite))
-	items := [1]catalog.Change_Item{{id = id, expected = expected, bytes = candidate}}
+	digest_key := catalog.Digest(reg.sha256(candidate))
+	body: []u8
+	if source.bundle_body != nil {
+		body_err: catalog.Error
+		body, body_err = catalog.replace_bundle_root(id, source.bundle_body, candidate, context.allocator)
+		if body_err != .None {return catalog_exit(body_err)}
+		digest_key = catalog.bundle_revision(body)
+	}
+	defer register_wipe(body)
+	request := catalog.Request_ID(reg.register_request_id(owner.root.authority, id, expected.sequence, digest_key, parsed.overwrite))
+	items := [1]catalog.Change_Item{{id = id, expected = expected, bytes = candidate, bundle_body = body}}
 	receipt, apply_err := catalog.apply(&owner, catalog.Caller{principal = "local", author = true}, request, catalog.Change{intent = intent, items = items[:], reason = REGISTER_REASON}, context.allocator)
 	if apply_err != .None {return catalog_exit(apply_err)}
 	defer catalog.release_receipt(&receipt)
@@ -236,10 +248,10 @@ self_improve_settled :: proc(owner: ^catalog.Owner, workflow, change_set, expect
 	defer catalog.release_reply(&reply)
 	for item in reply.receipt.items {
 		if item.key.id != workflow {continue}
-		detail, derr := catalog.detail(owner, catalog.Caller{principal = "local", read = true, source = true}, workflow, item.key, true, context.allocator)
+		document, _, derr := catalog.definition_content(owner, catalog.Caller{principal = "local", read = true, source = true}, workflow, item.key.sequence, context.allocator)
 		if derr != .None {return false, derr}
-		defer catalog.release_detail(&detail)
-		actual := reg.sha256(detail.bytes)
+		defer register_wipe(document)
+		actual := reg.sha256(document)
 		buf: [64]u8
 		return reg.hex_text(buf[:], actual[:]) == expected, .None
 	}

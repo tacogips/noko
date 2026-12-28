@@ -783,7 +783,7 @@ workflow_export_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 	defer catalog_close_root(root)
 	defer _ = catalog.close(&owner)
 	caller := workflow_cli_caller(request)
-	found, err := catalog.registry_detail(&owner, caller, request.id, true, a)
+	found, err := catalog.registry_detail(&owner, caller, request.id, true, a, require_complete_file = true)
 	if err != .None && err != .Missing {
 		return catalog_exit(err)
 	}

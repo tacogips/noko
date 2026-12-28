@@ -6,7 +6,6 @@ package main
 // docs/migration/noko-legacy-workflowcli-compatibility.md.
 
 import "core:crypto"
-import "core:crypto/sha2"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
@@ -225,13 +224,7 @@ run_show :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflo
 	if refusal := workflowcli.decide_show(record, request.scope, context_of(caller)); refusal != .None {
 		return "", refuse(refusal, request.id, "", a)
 	}
-	// The revision digest is the hash of the source that the read verified.
-	digest: catalog.Digest
-	hash: sha2.Context_256
-	sha2.init_256(&hash)
-	sha2.update(&hash, found.bytes)
-	sha2.final(&hash, digest[:])
-	item := workflowcli.Item{meta = record, digest = workflow_cli_digest_text(digest, a)}
+	item := workflowcli.Item{meta = record, digest = workflow_cli_digest_text(found.revision, a)}
 	result, ok := workflowcli.format_show(item, string(found.bytes), request.output, request.compact, a, a)
 	if !ok {
 		return "", workflow_cli_say("unsupported definition source")

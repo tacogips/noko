@@ -32,5 +32,6 @@ inspect_inputs :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, inp
  defer fp.release(&plan)
  view: host.View
  if host.project(&plan, &view).code != .None { return {}, .Damaged_Snapshot }
+ view.revision, view.instance = snapshot.revision, snapshot.instance
  return view, .None
 }

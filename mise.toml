@@ -4096,7 +4096,7 @@ for mode in $check_modes; do
   echo "Compiling for $mode"
   odin build odin/cmd/noko -vet -vet-packages:main,operator,runhost,runstore,runstate -thread-count:1 "-o:$mode" -out:"$work/noko-$mode"
 done
-odin build odin/cmd/noko -vet -vet-packages:main,operator,runhost,runstore,runstate -thread-count:1 -o:none -define:RUNHOST_DRIVER=true -out:"$work/driver"
+odin build odin/cmd/noko -vet -vet-packages:main,operator,runhost,runstore,runstate -thread-count:1 -o:none -define:RUNHOST_DRIVER=true -define:NOKO_CATALOG_DURABILITY_PROBE=true -out:"$work/driver"
 rc=0
 for runner in process_check.py driver_check.py; do
   echo "Running $runner"

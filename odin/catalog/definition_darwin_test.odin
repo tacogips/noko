@@ -5,6 +5,7 @@ import "core:mem"
 import "core:sys/posix"
 import "core:strings"
 import "core:testing"
+import fp "../flowplan"
 
 @(private = "file")
 SOURCE := `{"format":"noko-local-v1","id":"demo","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"a"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
@@ -12,7 +13,7 @@ SOURCE := `{"format":"noko-local-v1","id":"demo","entryStepId":"s","nodes":[{"id
 @(private = "file")
 EDITOR := Caller{principal = "alice", read = true, source = true, author = true}
 
-@(private = "file")
+@(private)
 definition_fixture :: proc(t: ^testing.T) -> (Owner, i32, bool) {
  tmp := getenv("TMPDIR")
  if tmp == nil { testing.expect(t, false); return {}, -1, false }
@@ -330,4 +331,103 @@ definition_allocation_failure_writes_nothing :: proc(t: ^testing.T) {
  }
  testing.expect(t, failures > 0)
  expect_current(t, &owner, "demo", 2, 2)
+}
+
+// Change only the selected row's content and matching digest/frame. Both
+// snapshots still load independently, so the cursor must compare the tree.
+@(private = "file")
+replace_cursor_test_row :: proc(o: ^Owner, key: Snapshot, original: Loaded_Snapshot, tag: u8, body: []u8, a: mem.Allocator) -> Error {
+ plan, _, err := compile_content(key.id,original.bytes,body,{},a)
+ if err != .None { return err }
+ defer fp.release(&plan)
+ summary, ok := fp.summary(&plan)
+ if !ok { return .Corrupt }
+ revision, instance := content_digests(summary,body)
+ stored := original.bytes
+ frame: []u8
+ if tag == 2 {
+  frame, err = frame_bundle(key,original.commit,revision,instance,original.bytes,body,a)
+  if err != .None { return err }
+  stored = frame
+ }
+ defer wipe_bundle_bytes(frame,a)
+ stmt := sql_prepare(o.db,"UPDATE content SET bytes=?1 WHERE id='demo' AND seq=4") or_return
+ err = sql_bind_blob(stmt,1,stored)
+ if err == .None { err = sql_error(sqlite3_step(stmt)) }
+ finished := sql_finish(stmt)
+ if err != .None { return err }
+ if finished != .None { return finished }
+ update := sql_prepare(o.db,"UPDATE history SET tag=?1,digest=?2,size=?3 WHERE id='demo' AND seq=4") or_return
+ tags := [1]u8{tag}
+ digest: [64]u8
+ copy(digest[:32],revision[:])
+ copy(digest[32:],instance[:])
+ err = sql_bind_blob(update,1,tags[:])
+ if err == .None { err = sql_bind_blob(update,2,digest[:]) }
+ if err == .None { err = sql_error(sqlite3_bind_int64(update,3,i64(len(stored)))) }
+ if err == .None { err = sql_error(sqlite3_step(update)) }
+ finished = sql_finish(update)
+ return err if err != .None else finished
+}
+
+@(test)
+definition_cursor_checks_bundle_content_across_publications :: proc(t: ^testing.T) {
+ a := context.allocator
+ for tag in ([?]u8{2,1}) {
+  owner, fd, ok := definition_fixture(t)
+  defer if fd >= 0 { _ = test_close(fd) }
+  if !ok { return }
+  defer _ = close(&owner)
+  body, be := bundle_test_body(SOURCE,"old")
+  if !testing.expect_value(t,be,Error.None) { return }
+  defer delete(body)
+  old := Snapshot{authority = owner.root.authority,id = "demo",sequence = 1}
+  candidate := Change_Item{id = "demo", expected = old, bytes = transmute([]u8)SOURCE, bundle_body = body}
+  if !testing.expect_value(t,bundle_test_apply(&owner,.Update,candidate,55),Error.None) { return }
+  expect_edit(t,&owner,update_request(2,2,56,"changed"),3,3)
+  expect_edit(t,&owner,move_request(true,3,3,57),2,4)
+  head := old
+  head.sequence = 4
+  original, oe := load_snapshot(&owner,head,a)
+  defer release_snapshot(&original)
+  if !testing.expect_value(t,oe,Error.None) { return }
+  testing.expect(t,original.tag == 2 && string(original.body) == string(body))
+  req := update_request(2,4,58,"next")
+  positive, pe := preview_definition(&owner,EDITOR,req,a)
+  testing.expect(t,pe == .None && positive.version == 5 && positive.revision == 5)
+  release_definition_result(&positive)
+  // Redo and editing publish the original assets under distinct headers.
+  before, bro := read_snapshot(&owner,{authority = old.authority, id = old.id, sequence = 3},a)
+  testing.expect(t,bro == .None && before.tag == 2 && string(before.body) != string(body))
+  release_snapshot(&before)
+
+  replacement: []u8
+  if tag == 2 {
+   var_err: Error
+   replacement, var_err = bundle_test_body(SOURCE,"new")
+   if !testing.expect_value(t,var_err,Error.None) { return }
+  }
+  defer delete(replacement)
+  if !testing.expect_value(t,replace_cursor_test_row(&owner,head,original,tag,replacement,a),Error.None) { return }
+  independent, valid := load_snapshot(&owner,head,a)
+  testing.expect(t,valid == .None && independent.tag == tag && string(independent.bytes) == SOURCE)
+  release_snapshot(&independent)
+  before_preview, preview_error := preview_definition(&owner,EDITOR,req,a)
+  testing.expect(t,preview_error == .Corrupt && before_preview.document == nil && before_preview.version == 0)
+  release_definition_result(&before_preview)
+  edit, edit_error := edit_definition(&owner,EDITOR,req,a)
+  testing.expect(t,edit_error == .Corrupt && edit.document == nil && edit.version == 0)
+  release_definition_result(&edit)
+  history: Definition_History
+  history_error := definition_history_body(&owner,"demo",100,&history,a,nil)
+  testing.expect_value(t,history_error,Error.Corrupt)
+  release_definition_history(&history)
+  retention, retention_error := preview_retention(&owner,EDITOR,{operation = .Prune,id = "demo",keep = 1,has_fences = true,version = 2,revision = 4,reason = "test retention",actor = "test"},a)
+  testing.expect(t,retention_error == .Corrupt && retention.targets == nil)
+  release_retention_result(&retention)
+  testing.expect_value(t,sql_scalar(owner.db,"SELECT seq FROM heads WHERE id='demo'",4),Error.None)
+  testing.expect_value(t,sql_scalar(owner.db,"SELECT count(*) FROM history",4),Error.None)
+  testing.expect_value(t,sql_scalar(owner.db,"SELECT count(*) FROM receipts",4),Error.None)
+  testing.expect_value(t,sql_scalar(owner.db,"SELECT count(*) FROM definition_events",2),Error.None)
+ }
 }

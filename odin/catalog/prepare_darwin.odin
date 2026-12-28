@@ -4,13 +4,14 @@ import "core:mem"
 import "core:time"
 import "core:sys/posix"
 import fp "../flowplan"
+import host "../planhost"
 
 @(private)
 Prepared_Revision :: struct {
  head: Head,
  restore: i64,
  revision, instance: Digest,
- bytes: []u8,
+ bytes, body: []u8,
  fence: i32,
  allocator: mem.Allocator,
 }
@@ -18,7 +19,8 @@ Prepared_Revision :: struct {
 @(private)
 release_prepared :: proc(items: []Prepared_Revision) {
  for &item in items {
-  if item.bytes != nil { mem.zero_slice(item.bytes); delete(item.bytes, item.allocator) }
+  wipe_bundle_bytes(item.bytes,item.allocator)
+  wipe_bundle_bytes(item.body,item.allocator)
   if item.fence >= 0 { _ = posix.close(posix.FD(item.fence)) }
   item = Prepared_Revision{fence = -1}
  }
@@ -71,8 +73,9 @@ prepare_change :: proc(o: ^Owner, change: Change, first_ordinal: i64, pin_parent
    if le == .Missing { return .Invalid_Target }
    if le != .None { return le }
    if loaded.kind == .Delete { release_snapshot(&loaded); return .Invalid_Target }
-   out[i].bytes = loaded.bytes
-   loaded.bytes = nil
+   out[i].bytes, out[i].body = loaded.bytes, loaded.body
+   out[i].revision, out[i].instance = loaded.revision, loaded.instance
+   loaded.bytes, loaded.body = nil, nil
    release_snapshot(&loaded)
    out[i].restore = item.target.sequence
   }
@@ -82,6 +85,7 @@ prepare_change :: proc(o: ^Owner, change: Change, first_ordinal: i64, pin_parent
    out[i].fence = fd
   }
  }
+ total := 0
  for item, i in change.items {
   if err := guard_check(&guard); err != .None { return err }
   if change.intent == .Delete { continue }
@@ -90,16 +94,41 @@ prepare_change :: proc(o: ^Owner, change: Change, first_ordinal: i64, pin_parent
    if err != nil { return .Out_Of_Memory }
    copy(bytes, item.bytes)
    out[i].bytes = bytes
+   if item.bundle_body != nil {
+    body, be := make([]u8,len(item.bundle_body),a)
+    if be != nil { return .Out_Of_Memory }
+    copy(body,item.bundle_body)
+    out[i].body = body
+   } else if change.intent == .Update {
+    if ce := carry_bundle(o,item.expected,&out[i],a); ce != .None { return ce }
+   }
+   if e := compile_prepared(item.id,item.inputs,&out[i],a); e != .None { return e }
   }
-  plan, diagnostic, err := compile_candidate_inputs(item.id, out[i].bytes, item.inputs, candidate_caps(), a)
-  if err != .None {
-   if diagnostic.code == .Out_Of_Memory { return .Out_Of_Memory }
-   return err
-  }
-  summary, ok := fp.summary(&plan)
-  if ok { out[i].revision = summary.revision; out[i].instance = summary.instance }
-  fp.release(&plan)
-  if !ok { return .Invalid_Input }
+  total += bundle_cost(item.id,out[i].bytes,out[i].body)
+  if total > default_limits().max_total_bytes { return .Invalid_Input }
  }
+ return .None
+}
+
+
+@(private)
+carry_bundle :: proc(o: ^Owner, expected: Snapshot, prepared: ^Prepared_Revision, a: mem.Allocator) -> Error {
+ current, err := read_snapshot(o,expected,a)
+ if err != .None { return err }
+ defer release_snapshot(&current)
+ if current.tag != 2 { return .None }
+ prepared.body, err = replace_bundle_root(expected.id,current.body,prepared.bytes,a)
+ return err
+}
+
+@(private)
+compile_prepared :: proc(id: string, inputs: host.Inputs, prepared: ^Prepared_Revision, a: mem.Allocator) -> Error {
+ plan, diagnostic, err := compile_content(id,prepared.bytes,prepared.body,inputs,a)
+ if diagnostic.code == .Out_Of_Memory { return .Out_Of_Memory }
+ if err != .None { return err }
+ defer fp.release(&plan)
+ summary, ok := fp.summary(&plan)
+ if !ok { return .Invalid_Input }
+ prepared.revision, prepared.instance = content_digests(summary,prepared.body)
  return .None
 }

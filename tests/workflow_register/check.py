@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -142,6 +144,94 @@ def registration(f):
     require(f.state() == before, "a deleted ID was written")
 
 
+def bundle_registration(f):
+    tree = f.job / "project" / "tree"
+    dirs = ("bin", "context", "nodes")
+    for name in dirs:
+        (tree / name).mkdir(parents=True, mode=0o700)
+    root = document("tree", "first").replace(
+        b'{"id":"s","kind":"literal","text":"first"}', b'{"id":"s","nodeFile":"nodes/s.json"}')
+    files = {
+        ".hidden": b"",
+        "app..data": b"\x00\xff",
+        "bin/program": b"offline fixture",
+        "nodes/s.json": b'{"id":"s","kind":"literal","promptTemplateFile":"prompt"}',
+        "prompt": 'quote " slash \\ line\n日本語'.encode(),
+        "workflow.json": root,
+    }
+    for name, content in reversed(tuple(files.items())):
+        (tree / name).write_bytes(content)
+        (tree / name).chmod(0o700 if name == "bin/program" else 0o600)
+
+    def encoded_body(expected):
+        entries = []
+        for name in sorted((*dirs, *expected)):
+            path = name.encode()
+            entry = struct.pack(">I", len(path)) + path
+            if name in dirs:
+                entries.append(entry + struct.pack(">BBI", 2, 0, 0))
+            else:
+                data = expected[name]
+                entries.append(entry + struct.pack(">BBI", 1, int(name == "bin/program"), len(data))
+                               + hashlib.sha256(data).digest() + data)
+        return b"noko-bundle-1" + struct.pack(">I", len(entries)) + b"".join(entries)
+
+    first = json.loads(f.call("register", "tree", "--output=json"))
+    require(first["digest"] == hashlib.sha256(encoded_body(files)).hexdigest(), "registered bundle digest")
+    renamed = json.loads(f.call("register", "tree", "--id", "renamed-tree", "--output=json"))
+    renamed_files = dict(files)
+    renamed_files["workflow.json"] = root.replace(b'"id":"tree"', b'"id":"renamed-tree"')
+    require(renamed["digest"] == hashlib.sha256(encoded_body(renamed_files)).hexdigest(), "root-only bundle rename")
+    f.source("standalone-ref.json", root)
+    f.call("register", "standalone-ref.json", "--id", "file-ref", expect=1)
+    f.call("register", "-", "--id", "stdin-ref", stdin=root, expect=1)
+    files["app..data"] += b"!"
+    (tree / "app..data").write_bytes(files["app..data"])
+    second = json.loads(f.call("register", "tree", "--overwrite", "--output=json"))
+    require(second["revision"] == 2 and second["digest"] != first["digest"], "asset-only overwrite")
+    body = encoded_body(files)
+    require(second["digest"] == hashlib.sha256(body).hexdigest(), "updated canonical digest")
+    shutil.rmtree(tree)
+    require(f.show("tree")["revision"] == second["digest"], "reopen without source")
+    require(f.show("renamed-tree")["revision"] == renamed["digest"], "reopen renamed bundle")
+    f.call("catalog", "export", "tree", expect=1)
+    _, tables = f.state()
+    frame, = [entry[2] for entry in tables["content"] if entry[:2] == ("tree", 2)]
+    require(frame[100 + len("tree"):] == body, "exact durable tree")
+    before = f.state()
+    refused = f.process(["workflow", "catalog", "run", "tree", "--expected", f.show("tree")["snapshot"]])
+    require(refused.returncode == 1 and b"Unsupported" in refused.stderr and f.state() == before, "bundle refuses selection")
+
+
+    shown = json.loads(f.call("show", "tree", "--output", "json"))
+    require(shown["digest"] == second["digest"] and shown["definition"] == json.loads(root),
+            "document projection carries the complete revision digest")
+
+
+def self_improvement_bundle(f):
+    tree = f.job / "project" / "editable"
+    tree.mkdir(mode=0o700)
+    (tree / "workflow.json").write_bytes(document("editable", "first"))
+    (tree / "unused").write_bytes(b"\x00asset")
+    base = json.loads(f.call("register", "editable", "--output=json"))["digest"]
+    shutil.rmtree(tree)
+    f.evidence(21, "editable", base, "second")
+    args = ("self-improve", "editable", "--source-session-id", "21")
+    proposal = json.loads(f.call(*args, "--dry-run"))
+    expected = hashlib.sha256(document("editable", "second")).hexdigest()
+    require(proposal["status"] == "proposed" and proposal["expectedDigest"] == expected, "bundle edit proposal")
+    mutation = ("--yes", "--change-set-id", proposal["changeSetId"], "--expected-digest", expected,
+                "--reason", "reviewed")
+    committed = json.loads(f.call(*args, *mutation))
+    state = f.state()
+    replayed = json.loads(f.call(*args, *mutation))
+    require(replayed == dict(committed, replayed=True) and f.state() == state, "bundle edit retry")
+    require(f.show("editable")["revision"] != base, "bundle edit advances content")
+    f.call("catalog", "export", "editable", expect=1)
+
+
+
+
 def usage(f):
     before = f.state()
     base = ("self-improve", "demo", "--source-session-id", "11")
@@ -234,8 +324,10 @@ def main():
         with ExitStack() as stack:
             f = Fixture(str(Path(binary).resolve()), stack)
             registration(f)
+            bundle_registration(f)
             usage(f)
             self_improvement(f)
+            self_improvement_bundle(f)
         print(f"workflow register CLI passed: {binary}", flush=True)
 
 

@@ -219,7 +219,7 @@ collect_history :: proc(o: ^Owner, id: string, limit: int, result: ^Definition_H
   defer release_snapshot(&head_snapshot)
   cursor := read_snapshot(o, {authority = o.root.authority, id = id, sequence = members[index]}, a) or_return
   defer release_snapshot(&cursor)
-  if string(head_snapshot.bytes) != string(cursor.bytes) { return .Corrupt }
+  if !same_content(head_snapshot,cursor) { return .Corrupt }
  }
 
  events, events_error := make([]de.History_Event, int(total), a)
@@ -310,7 +310,7 @@ history_reader_pending: bool
 @(private = "file")
 history_reader_owner: Owner
 
-@(private = "file")
+@(private)
 definition_history_body :: proc(owner: ^Owner, id: string, limit: int, result: ^Definition_History, a: mem.Allocator, cancelled: ^u32) -> (err: Error) {
  sql_check_authority(owner.db, owner.root.authority) or_return
  check_layout(owner.db, owner.root.authority) or_return

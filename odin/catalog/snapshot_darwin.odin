@@ -1,7 +1,7 @@
 package catalog
 
-import "core:crypto/sha2"
 import "core:mem"
+import "core:strings"
 import fp "../flowplan"
 import host "../planhost"
 
@@ -11,15 +11,22 @@ Loaded_Snapshot :: struct {
  parent, restore, commit: i64,
  tag: u8,
  revision, instance: Digest,
- bytes: []u8,
+ bytes, body: []u8,
  allocator: mem.Allocator,
 }
 
 @(private)
 release_snapshot :: proc(s: ^Loaded_Snapshot) {
  if s == nil { return }
- if s.bytes != nil { mem.zero_slice(s.bytes); delete(s.bytes, s.allocator) }
+ wipe_bundle_bytes(s.bytes,s.allocator)
+ wipe_bundle_bytes(s.body,s.allocator)
  s^ = {}
+}
+
+@(private)
+same_content :: proc(left, right: Loaded_Snapshot) -> bool {
+ return left.tag == right.tag && string(left.bytes) == string(right.bytes) &&
+        (left.tag != 2 || string(left.body) == string(right.body))
 }
 
 // Check stored framing, content length and source hash. No parameter is bound
@@ -30,7 +37,7 @@ read_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator) -> (Loaded_Sna
  if e := sql_check_authority(o.db, key.authority); e != .None { return {}, e }
  stmt, e := sql_prepare(o.db, "SELECT parent, kind, restore_seq, commit_id, tag, digest, size FROM history WHERE id=?1 AND seq=?2")
  if e != .None { return {}, e }
- defer _ = sql_finish(stmt)
+ defer if stmt != nil { _ = sql_finish(stmt) }
  e = sql_bind_text(stmt, 1, key.id)
  if e == .None { e = sql_error(sqlite3_bind_int64(stmt, 2, key.sequence)) }
  if e != .None { return {}, e }
@@ -50,37 +57,59 @@ read_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator) -> (Loaded_Sna
  digests: [64]u8
  n, te := sql_column_blob(stmt, 4, tag[:])
  m, de := sql_column_blob(stmt, 5, digests[:])
- if te != .None || de != .None || n != 1 || tag[0] != 1 || m != 64 { return {}, .Damaged_Snapshot }
+ if te != .None || de != .None || n != 1 || (tag[0] != 1 && tag[0] != 2) || m != 64 { return {}, .Damaged_Snapshot }
  if sqlite3_step(stmt) != SQLITE_DONE { return {}, .Corrupt }
  result := Loaded_Snapshot{kind = Intent(kind-1), parent = parent, restore = restore, commit = commit, tag = tag[0], allocator = a}
  copy(result.revision[:], digests[:32]); copy(result.instance[:], digests[32:])
+ finished := sql_finish(stmt)
+ stmt = nil
+ if finished != .None { return {}, finished }
  content, ce := sql_prepare(o.db, "SELECT bytes FROM content WHERE id=?1 AND seq=?2")
  if ce != .None { return {}, ce }
- defer _ = sql_finish(content)
+ defer if content != nil { _ = sql_finish(content) }
  ce = sql_bind_text(content, 1, key.id)
  if ce == .None { ce = sql_error(sqlite3_bind_int64(content, 2, key.sequence)) }
  if ce != .None { return {}, ce }
  rc = sqlite3_step(content)
  if result.kind == .Delete {
-  if rc != SQLITE_DONE || size != 0 { return {}, .Damaged_Snapshot }
+  if rc != SQLITE_DONE || size != 0 || result.tag != 1 { return {}, .Damaged_Snapshot }
+  finished = sql_finish(content)
+  content = nil
+  if finished != .None { return {}, finished }
   return result, .None
  }
  if rc != SQLITE_ROW || sqlite3_column_type(content, 0) != SQLITE_BLOB || i64(sqlite3_column_bytes(content, 0)) != size { return {}, .Damaged_Snapshot }
  bytes, alloc_err := make([]u8, int(size), a)
  if alloc_err != nil { return {}, .Out_Of_Memory }
- result.bytes = bytes
+ // The frame contains the root and body, which are independently owned after decode.
+ defer if bytes != nil { wipe_bundle_bytes(bytes,a) }
  success := false
  defer if !success { release_snapshot(&result) }
- _, ce = sql_column_blob(content, 0, result.bytes)
+ _, ce = sql_column_blob(content, 0, bytes)
  if ce != .None || sqlite3_step(content) != SQLITE_DONE { return {}, .Damaged_Snapshot }
  // The source hash is checked before any caller binding is applied, so a
  // binding failure below can never be mistaken for damage.
- source_hash: Digest
- hash_ctx: sha2.Context_256
- sha2.init_256(&hash_ctx)
- sha2.update(&hash_ctx, result.bytes)
- sha2.final(&hash_ctx, source_hash[:])
- if source_hash != result.revision { return {}, .Damaged_Snapshot }
+ finished = sql_finish(content)
+ content = nil
+ if finished != .None { return {}, finished }
+ if result.tag == 2 {
+  body, root, valid := unframe_bundle(bytes,key,commit,result.revision,result.instance)
+  if !valid { return {}, .Damaged_Snapshot }
+  owned_root, re := make([]u8,len(root),a)
+  if re != nil { return {}, .Out_Of_Memory }
+  copy(owned_root,root)
+  result.bytes = owned_root
+  owned_body, be := make([]u8,len(body),a)
+  if be != nil { return {}, .Out_Of_Memory }
+  copy(owned_body,body)
+  result.body = owned_body
+ } else {
+  // Valid legacy JSON contains no raw NUL. Both bundle encodings do, even
+  // when a damaged row labels the bytes as legacy and rehashes them.
+  if strings.index_byte(string(bytes),0) >= 0 || bundle_hash(bytes) != result.revision { return {}, .Damaged_Snapshot }
+  result.bytes = bytes
+  bytes = nil
+ }
  success = true
  return result, .None
 }
@@ -93,7 +122,7 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
  if result.kind == .Delete { return result, .None }
  success := false
  defer if !success { release_snapshot(&result) }
- plan, diagnostic, compile_err := compile_candidate_inputs(key.id, result.bytes, inputs, candidate_caps(), a)
+ plan, diagnostic, compile_err := compile_content(key.id,result.bytes,result.body,inputs,a)
  if compile_err != .None {
   if compile_err == .Unsupported { return {}, .Unsupported }
   if diagnostic.code == .Out_Of_Memory { return {}, .Out_Of_Memory }
@@ -103,10 +132,11 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
  }
  defer if admitted == nil || !success { fp.release(&plan) }
  summary, ok := fp.summary(&plan)
- if !ok || summary.revision != result.revision { return {}, .Damaged_Snapshot }
+ revision, instance := content_digests(summary,result.body)
+ if !ok || revision != result.revision { return {}, .Damaged_Snapshot }
  // A different resolved instance is a conflict. It may be damage or other
  // inputs, so the load fails closed and no plan is returned either way.
- if summary.instance != result.instance { return {}, .Conflict }
+ if instance != result.instance { return {}, .Conflict }
  success = true
  if admitted != nil { admitted^ = plan }
  return result, .None
@@ -114,9 +144,21 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
 
 // Caller has validated the revision and owns the transaction, including rollback.
 @(private)
-append_snapshot :: proc(o: ^Owner, head: Head, kind: Intent, restore, commit: i64, revision, instance: Digest, bytes: []u8) -> Error {
+append_snapshot :: proc(o: ^Owner, head: Head, kind: Intent, restore, commit: i64, revision, instance: Digest, bytes: []u8, body: []u8 = nil, a := context.allocator) -> Error {
  if o == nil || o.db == nil { return .Invalid_Input }
  key := head.key
+ tag := [1]u8{1}
+ stored := bytes
+ frame: []u8
+ if body != nil {
+  if kind == .Delete { return .Invalid_Input }
+  frame_err: Error
+  frame, frame_err = frame_bundle(key,commit,revision,instance,bytes,body,a)
+  if frame_err != .None { return frame_err }
+  stored = frame
+  tag[0] = 2
+ }
+ defer wipe_bundle_bytes(frame,a)
  stmt: rawptr
  err: Error
  if key.sequence == 1 {
@@ -144,7 +186,6 @@ append_snapshot :: proc(o: ^Owner, head: Head, kind: Intent, restore, commit: i6
  _ = durability_fault("snapshot-after-head-v1")
  stmt, err = sql_prepare(o.db, "INSERT INTO history(id,seq,parent,kind,restore_seq,commit_id,tag,digest,size) VALUES(?1,?2,NULLIF(?3,0),?4,NULLIF(?5,0),?6,?7,?8,?9)")
  if err != .None { return err }
- tag := [1]u8{1}
  digest: [64]u8
  rev := revision; inst := instance
  copy(digest[:32], rev[:]); copy(digest[32:], inst[:])
@@ -156,7 +197,7 @@ append_snapshot :: proc(o: ^Owner, head: Head, kind: Intent, restore, commit: i6
  if err == .None { err = sql_error(sqlite3_bind_int64(stmt, 6, commit)) }
  if err == .None { err = sql_bind_blob(stmt, 7, tag[:]) }
  if err == .None { err = sql_bind_blob(stmt, 8, digest[:]) }
- if err == .None { err = sql_error(sqlite3_bind_int64(stmt, 9, i64(len(bytes)))) }
+ if err == .None { err = sql_error(sqlite3_bind_int64(stmt, 9, i64(len(stored)))) }
  if err == .None { err = sql_error(sqlite3_step(stmt)) }
  finished = sql_finish(stmt)
  if err != .None { return err }
@@ -171,7 +212,7 @@ append_snapshot :: proc(o: ^Owner, head: Head, kind: Intent, restore, commit: i6
  if err != .None { return err }
  err = sql_bind_text(stmt, 1, key.id)
  if err == .None { err = sql_error(sqlite3_bind_int64(stmt, 2, key.sequence)) }
- if err == .None { err = sql_bind_blob(stmt, 3, bytes) }
+ if err == .None { err = sql_bind_blob(stmt, 3, stored) }
  if err == .None { err = sql_error(sqlite3_step(stmt)) }
  finished = sql_finish(stmt)
  if err != .None { return err }

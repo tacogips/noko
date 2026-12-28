@@ -103,9 +103,14 @@ import_batch :: proc(o: ^Owner, caller: Caller, entries: []Import_Entry, overwri
   starts[count] = slot
   count += 1
  }
+ full_size := 0
  for part, i in parts[:count] {
   err = prepare_change(o, part, limits.max_ordinal+1, o.root.store_fd, pin_identity, prepared[starts[i]:starts[i]+len(part.items)], a)
   if err != .None { return }
+  for p in prepared[starts[i]:starts[i]+len(part.items)] {
+   full_size += bundle_cost(p.head.key.id,p.bytes,p.body)
+   if full_size > limit.max_total_bytes { return {}, .Invalid_Input }
+  }
  }
 
  high_water := limits.high_water

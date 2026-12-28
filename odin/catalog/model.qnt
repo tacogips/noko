@@ -78,4 +78,12 @@ module catalog {
   run stale_authority_run = init.then(apply({ op: "create", id: 0, writer: 0, authority: 2, base: 0, value: 1, request: 0, lost: false })).expect(not(accepted) and counter == 0)
   run stale_authority_retry_run = init.then(apply({ op: "create", id: 0, writer: 0, authority: 1, base: 0, value: 1, request: 0, lost: true })).then(apply({ op: "create", id: 0, writer: 0, authority: 2, base: 0, value: 1, request: 0, lost: false })).expect(not(accepted) and not(reply) and counter == 1 and rows.get(0).seq == 1 and rows.get(0).content == 1 and receipts.size() == 1)
   run exhaustion_run = init.then(apply({ op: "create", id: 0, writer: 0, authority: 1, base: 0, value: 1, request: 0, lost: false })).then(apply({ op: "update", id: 0, writer: 0, authority: 1, base: 1, value: 2, request: 1, lost: false })).then(apply({ op: "update", id: 0, writer: 0, authority: 1, base: 2, value: 0, request: 2, lost: false })).then(apply({ op: "create", id: 1, writer: 1, authority: 1, base: 0, value: 1, request: 0, lost: false })).expect(not(accepted) and counter == 3)
+  // Values 1 and 2 represent unequal complete trees sharing a root document.
+  // Recovery restores the selected tree even though the current tree parses.
+  run same_root_restore_run = init
+    .then(apply({ op: "create", id: 0, writer: 0, authority: 1, base: 0, value: 1, request: 0, lost: false }))
+    .then(apply({ op: "update", id: 0, writer: 0, authority: 1, base: 1, value: 2, request: 1, lost: false }))
+    .then(apply({ op: "restore", id: 0, writer: 0, authority: 1, base: 2, value: 1, request: 2, lost: true }))
+    .then(apply({ op: "restore", id: 0, writer: 0, authority: 1, base: 2, value: 1, request: 2, lost: false }))
+    .expect(accepted and reply and counter == 3 and rows.get(0).seq == 3 and rows.get(0).content == 1 and rows.get(0).history == [1, 2, 1])
 }

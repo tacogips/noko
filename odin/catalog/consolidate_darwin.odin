@@ -156,6 +156,7 @@ consolidate :: proc(o: ^Owner, caller: Caller, key: Request_ID, request: Consoli
   snapshot, err := load_snapshot(o, bound[i], a)
   if err != .None { return {}, err }
   loaded[i] = snapshot
+  if snapshot.tag == 2 { return {}, .Unsupported }
   if snapshot.kind == .Delete { return {}, .Missing }
   total += len(snapshot.bytes)
   if total > default_limits().max_total_bytes { return {}, .Full }

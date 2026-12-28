@@ -93,6 +93,16 @@ change_fingerprint :: proc(authority: [16]u8, caller: Caller, request: Request_I
  }
  hash_bytes(&ctx, transmute([]u8)change.reason)
  hash_inputs(&ctx, change)
+ bundle := false
+ for item, position in change.items {
+  if item.bundle_body == nil { continue }
+  if !bundle {
+   sha2.update(&ctx,transmute([]u8)string("noko-catalog-bundle-request-1"))
+   bundle = true
+  }
+  hash_u32(&ctx,u32(position))
+  hash_bytes(&ctx,item.bundle_body)
+ }
  out: Digest
  sha2.final(&ctx, out[:])
  return out, .None

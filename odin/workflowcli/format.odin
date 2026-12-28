@@ -140,7 +140,7 @@ format_show :: proc(item: Item, source: string, output: Output, compact: bool, s
 	write_string(&out, item.digest)
 	strings.write_string(&out, `,"id":`)
 	write_string(&out, m.id)
-	// The catalog holds one self-contained document and no external payloads.
+	// This compatibility projection carries only the root document.
 	strings.write_string(&out, `,"payloads":{},"revision":`)
 	strings.write_i64(&out, m.revision)
 	strings.write_string(&out, `,"sourceKind":`)

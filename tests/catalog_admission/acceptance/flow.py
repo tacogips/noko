@@ -7,6 +7,8 @@ compared with a golden computed here from the exact exported bytes and bindings.
 """
 import base64
 import json
+import os
+import shutil
 
 from . import plans
 from .harness import b64, flags, inline, lit, read_query, write_query
@@ -203,8 +205,109 @@ def gate_flow(fx, inherited, topic):
     return ident, deps, snapshots
 
 
+def bundle_flow(fx):
+    tree = fx.project / "command-tree"
+    for path in (tree, tree / "bin", tree / "context", tree / "nodes"):
+        path.mkdir(mode=0o700)
+    ident = "bundle"
+    node = {"id": "n", "kind": "command", "command": {"argv": ["/usr/bin/true"], "output": "status"},
+            "executable": "bin/tool", "contextPath": "context"}
+    document = {"format": "noko-plan-2", "id": ident, "entryStepId": "s",
+                "nodes": [{"id": "seed", "kind": "literal", "text": "go"}, {"id": "n", "nodeFile": "nodes/n.json"}],
+                "steps": [{"id": "s", "nodeId": "seed"}, {"id": "c", "nodeId": "n"}],
+                "transitions": [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "c"}}]}
+    root = tree / "workflow.json"
+    root.write_text(json.dumps(document))
+    payload = tree / "nodes/n.json"
+    payload.write_text(json.dumps(node))
+    tool = tree / "bin/tool"
+    tool.write_bytes(b"\x00fixture\xff")
+    tool.chmod(0o700)
+    path = tree.name
+
+    def reject():
+        fx.refused("import", ident, path, "--request", fx.next_key(), "--reason", "bundle refused")
+
+    # Each mutation independently fails before publishing a row or running a provider.
+    for altered in (dict(node, id="other"), dict(node, contextPath="bin/tool"),
+                    dict(node, scriptPath="../outside"), dict(node, executable="/outside"),
+                    dict(node, executable="bin//tool"), dict(node, scriptPath="missing"),
+                    dict(node, command={"argv": ["relative"], "output": "status"})):
+        payload.write_text(json.dumps(altered))
+        reject()
+    for raw in ('{"id":"n","kind":"command",', '{"id":"n","i\\u0064":"n","kind":"literal","text":"x"}',
+                '{"id":"n","kind":"literal","promptTemplateFile":"missing"}',
+                '{"id":"n","nodeFile":"nodes/n.json"}'):
+        payload.write_text(raw)
+        reject()
+    payload.unlink()
+    reject()
+    payload.write_text(json.dumps(node))
+    tool.chmod(0o600)
+    reject()
+    tool.chmod(0o700)
+    directory_link = fx.project / "directory-link"
+    directory_link.symlink_to(tree)
+    fx.refused("import", ident, directory_link.name, "--request", fx.next_key(), "--reason", "symlink root")
+    fx.refused("import", ident, directory_link.name + "/workflow.json", "--request", fx.next_key(), "--reason", "symlink component")
+    outside = fx.project / "outside"
+    outside.write_bytes(b"outside-sentinel")
+    fx.secret("outside-sentinel")
+    link = tree / "link"
+    link.symlink_to(outside)
+    reject()
+    link.unlink()
+    link.symlink_to(tree / "context")
+    reject()
+    link.unlink()
+    os.link(outside, link)
+    reject()
+    link.unlink()
+    os.mkfifo(link)
+    reject()
+    link.unlink()
+    for name in range(509):
+        (tree / ("extra-%03d" % name)).touch()
+    reject()
+    for child in tree.glob("extra-*"):
+        child.unlink()
+    current = tree
+    for _ in range(33):
+        current = current / "d"
+        current.mkdir()
+    reject()
+    shutil.rmtree(tree / "d")
+    oversize = tree / "oversize"
+    with oversize.open("wb") as f:
+        f.truncate(1024 * 1024)
+    reject()
+    oversize.unlink()
+
+    import_key = fx.next_key()
+    first = fx.change("import", ident, path, request=import_key)
+    assert fx.change("import", ident, path, request=import_key) == first
+    s1 = first["snapshots"][0]
+    shown = json.loads(fx.read_only("show", ident, s1))
+    tool.write_bytes(b"\x00changed\xff")
+    fx.refused("import", ident, path, "--request", import_key, "--reason", "accept")
+    s2 = fx.change("update", ident, path, "--expected", s1)["snapshots"][0]
+    updated = json.loads(fx.read_only("show", ident, s2))
+    assert updated["revision"] != shown["revision"] and updated["instance"] != shown["instance"]
+    shutil.rmtree(tree)
+    assert json.loads(fx.read_only("show", ident, s1))["revision"] == shown["revision"]
+    fx.refused("export", ident, s1)
+    s3 = fx.change("restore", ident, s1, "--expected", s2)["snapshots"][0]
+    restored = json.loads(fx.read_only("show", ident, s3))
+    assert (restored["revision"], restored["instance"]) == (shown["revision"], shown["instance"])
+    refusal = fx.refused("run", ident, "--expected", s3, code=1)
+    assert b"Unsupported" in refusal.stderr
+    fx.no_launch("bundle command")
+
+
+
 def run(fx):
     fx.cli("init")
     fx.refused("init")
+    bundle_flow(fx)
     flows = [gate_flow(fx, False, "tópic=ünï=1"), gate_flow(fx, True, "inherited=ß日本語=2")]
     return flows

@@ -116,23 +116,27 @@ catalog_mutate :: proc(args: []string) -> int {
  sets: [catalog.CLI_MAX_ITEMS]ph.Input_Set
  if !catalog.cli_inputs(args, sets[:]) { return 2 }
  for i in 0..<count { items[i].inputs = ph.input_view(&sets[i]) }
- batch: catalog.Input_Batch
- defer catalog.free_input_batch(&batch, context.allocator)
+ sources: [catalog.CLI_MAX_ITEMS]catalog.Change_Source
+ defer for &source in sources { catalog.release_change_source(&source) }
  if intent == .Import || intent == .Update {
   cwd := catalog_input_directory(); if cwd < 0 { return 1 }
-  defer _ = posix.close(posix.FD(cwd))
+  input_open := true
+  defer if input_open { _ = posix.close(posix.FD(cwd)) }
   total := 0
   for i in 0..<count {
    index := 0
    if intent == .Import { index = i*2 }
    items[i].id = parsed.positional[index]
-   bytes, err := catalog.read_input_file(cwd, parsed.positional[index+1], nil, context.allocator)
+   source, err := catalog.read_change_source(cwd, parsed.positional[index+1], nil, context.allocator,
+    item_id = items[i].id, remaining = catalog.default_limits().max_total_bytes-total)
    if err != .None { return catalog_exit(err) }
-   batch.items[batch.count] = bytes; batch.count += 1
-   total += len(bytes)
+   sources[i] = source
+   items[i].bytes, items[i].bundle_body = source.bytes, source.bundle_body
+   total += catalog.change_item_size(items[i])
    if total > catalog.default_limits().max_total_bytes { return 1 }
-   items[i].bytes = bytes
   }
+  input_open = false
+  if posix.close(posix.FD(cwd)) != {} { return catalog_exit(.Invalid_Input_File) }
  } else { items[0].id = parsed.positional[0] }
  if intent != .Import { items[0].expected = parsed.expected }
  if intent == .Restore { items[0].target, _ = catalog.cli_snapshot(parsed.positional[1]) }
