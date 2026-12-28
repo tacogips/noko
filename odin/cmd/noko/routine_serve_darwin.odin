@@ -21,7 +21,6 @@ import routine "../../routine"
 import routinestore "../../routine/store"
 import rs "../../runtimesession"
 import gql "../../../vendor/odin-graphql/graphql"
-import "../../../vendor/odin-graphql/graphql/transport"
 
 ROUTINE_SERVE_USAGE :: "usage: noko routine serve --routine-store ROOT --once (--read [--target ID] | --mutate ACTION [--target ID] [--workflow ID --catalog-token SNAPSHOT] [--request-id R] [--expected-revision N])\n"
 ROUTINE_SERVE_HELP :: `usage: noko routine serve --routine-store ROOT --once --read [--target ID]

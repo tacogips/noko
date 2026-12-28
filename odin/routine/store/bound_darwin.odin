@@ -1,7 +1,6 @@
 #+build darwin
 package routinestore
 
-import "core:mem"
 import "core:sys/posix"
 import routine ".."
 
