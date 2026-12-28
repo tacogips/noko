@@ -398,6 +398,7 @@ proposal_text :: proc(stmt: rawptr, col: i32) -> (string, bool) {
 Proposal_Conn :: struct {
 	db:  rawptr,
 	dir: i32,
+	file: Meta,
 }
 
 // Rolls back whatever was not committed.
@@ -418,7 +419,7 @@ proposal_open :: proc(root: string, create: bool) -> (c: Proposal_Conn, why: wb.
 	c.dir = -1
 	defer if why != .None {proposal_close(&c)}
 	dir, file := proposal_open_files(root, create) or_return
-	c.dir = dir
+	c.dir, c.file = dir, file
 	path, perr := strings.concatenate({root, "/", PROPOSAL_DIR, "/", PROPOSAL_DB}, context.temp_allocator)
 	if perr != nil {return c, .Out_Of_Memory}
 	name, nerr := strings.clone_to_cstring(path, context.temp_allocator)
@@ -483,6 +484,9 @@ proposal_decide_store :: proc(root, proposal_id: string, decision: wb.Proposal_D
 	if rc != 100 && rc != 101 {return {err = proposal_rc(rc)}}
 	if corrupt {return {err = .Corrupt}}
 	if exhausted {return {err = .Out_Of_Memory}}
+	if found {
+		if guard := turn_legacy_guard(c.db, proposal_id, origin); guard != .None {return {err = guard}}
+	}
 	outcome = wb.proposal_decide(found, record, decision, now_sec)
 	if outcome.err != .None && outcome.err != .Expired {return}
 	if werr := proposal_exec(c.db, "UPDATE proposals SET status = ?2, decided_at = ?3 WHERE proposal_id = ?1 AND status = 'Pending'", proposal_id, PROPOSAL_STATUS_NAMES[outcome.next_status], outcome.decided_at); werr != .None {

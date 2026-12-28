@@ -29,6 +29,7 @@ Desk_Row :: struct {
 	created:  i64, // Approval: Unix seconds
 	eligible: bool, // Turn: may be cancelled. Approval, Question: may be decided
 	moving:   bool, // its detail may change by itself
+	hold_detail: bool, // a review must be reopened if its detail changes
 }
 
 Desk_Done :: enum u8 {Ok, Gone, Busy, Failed}
@@ -53,6 +54,8 @@ Desk_Source :: struct {
 	list:      proc(user: rawptr, screen: Desk_Screen, topic: string, answers: Desk_Answers, a: mem.Allocator) -> (rows: []Desk_Row, note: string, ok: bool),
 	// The whole text of an opened row. ok is false when it cannot be shown whole.
 	detail:    proc(user: rawptr, row: Desk_Row, a: mem.Allocator) -> (text: string, ok: bool),
+	// Release any value copied by detail when the displayed selection is lost.
+	clear_detail: proc(user: rawptr),
 	// Cancel, Approve and Reject. Called on the main thread.
 	act:       proc(user: rawptr, act: tc.Act, id: string) -> Desk_Done,
 	// The arguments of the child for Send (id is the topic) and for an answer.
@@ -213,10 +216,16 @@ desk_row_clone :: proc(row: Desk_Row, a: mem.Allocator) -> (out: Desk_Row, ok: b
 	return copied, true
 }
 
+@(private)
+desk_clear_detail :: proc(v: ^Desk_View) {
+	if v.source.clear_detail != nil {v.source.clear_detail(v.source.user)}
+}
+
 // Read the detail of row into the spare arena and show it. row may borrow the
 // list or the shown detail. On failure what is shown stays, not to be decided.
 @(private)
 desk_load :: proc(v: ^Desk_View, row: Desk_Row) -> bool {
+	desk_clear_detail(v)
 	if row.kind == .Question && desk_answer_pending(desk_answers(v), row.id) {
 		v.whole = false
 		return false
@@ -251,11 +260,17 @@ desk_follow :: proc(v: ^Desk_View) {
 	if index < 0 {
 		// A turn may only have left the newest ones; a card is gone.
 		if v.row.kind != .Turn {v.row.eligible = false}
+		if v.row.hold_detail {desk_clear_detail(v)}
 		return
 	}
 	found := v.rows[index]
 	// A new stamp is a new question: what is shown must be what is answered.
 	if v.row.moving || found.moving || found.state != v.row.state || found.stamp != v.row.stamp || !v.whole {
+		if v.row.hold_detail {
+			v.whole, v.row.eligible = false, false
+			desk_clear_detail(v)
+			return
+		}
 		if !desk_load(v, found) {
 			// The shown text stays, and the row keeps the stamp that it shows.
 			v.row.eligible = false
@@ -277,6 +292,10 @@ desk_refresh :: proc(v: ^Desk_View) {
 		rows, warning, ok = v.source.list(v.source.user, v.screen, desk_topic(v), desk_answers(v), a)
 	}
 	v.unread = !ok
+	if !ok && v.open && v.row.hold_detail {
+		v.whole, v.row.eligible = false, false
+		desk_clear_detail(v)
+	}
 	if ok {
 		// The same row, else the nearest place. A topic whose newest turn is
 		// selected, or that was empty, goes on with the newest.
@@ -298,6 +317,7 @@ desk_refresh :: proc(v: ^Desk_View) {
 // Show another list. The old rows are not those of the new screen.
 @(private)
 desk_enter :: proc(v: ^Desk_View, screen: Desk_Screen) {
+	desk_clear_detail(v)
 	v.screen = screen
 	v.rows, v.warning, v.unread = nil, "", false
 	v.list = {}
@@ -337,6 +357,7 @@ desk_go_back :: proc(v: ^Desk_View) {
 	switch {
 	case v.open:
 		v.open = false
+		desk_clear_detail(v)
 		desk_quiet(v)
 	case v.screen != v.first:
 		desk_quiet(v)

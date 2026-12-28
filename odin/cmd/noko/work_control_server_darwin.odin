@@ -18,6 +18,10 @@ package main
 
 import "core:mem"
 import "core:time"
+import "core:crypto/ed25519"
+import "core:encoding/json"
+import vmem "core:mem/virtual"
+import turn "../../turnproposal"
 import rs "../../runtimesession"
 import flowapi "../../flowapi"
 import wb "../../workboard"
@@ -458,4 +462,152 @@ work_control_dispatch :: proc(server: ^Work_Control_Server, r: ^Work_Control_Res
 	out := r.success
 	r.success = {}
 	return out
+}
+
+
+TURN_CONTROL_DOCUMENT :: `mutation Turn($operation:String!,$proposal:String!,$review:String!,$request:String!,$signature:String!){decideTurnProposal(operation:$operation,proposal:$proposal,review:$review,request:$request,signature:$signature){decision status}}`
+TURN_CONTROL_VARIABLES := [5]string{"operation","proposal","review","request","signature"}
+TURN_CONTROL_WIRE_MAX :: 1400
+
+Turn_Control_Server :: struct {
+	session: rs.Runtime_Session,
+	grant: wcn.Proposal_Grant,
+	options: Turn_Control_Options,
+	principal: u8,
+	start: time.Tick,
+	last_ns: u64,
+	wire: [TURN_CONTROL_WIRE_MAX]u8,
+	wire_len: int,
+}
+
+turn_control_choice :: proc(verb: Turn_Verb) -> wcn.Proposal_Choice {
+	if verb == .Confirm {return .Confirm}
+	if verb == .Dismiss {return .Dismiss}
+	return .Invalid
+}
+
+// Canonical signed bytes use length-prefixed strings and big-endian fixed
+// counters. The owner key is part of the request and the verification key.
+turn_control_wire :: proc(server: ^Turn_Control_Server) -> ([]u8, bool) {
+	opts := &server.options
+	sc := &opts.scope
+	wire := turn.Wire{bytes = server.wire[:]}
+	for value in ([]string{"noko.turn.service.v1",sc.store,wb.topic_string(&sc.topic),"local","local",opts.operation,sc.proposal,sc.review,string(opts.owner[:])}) {
+		turn.wire_text(&wire,value)
+	}
+	for n in ([]u64{u64(sc.task),sc.version,sc.revision,opts.ttl}) {turn.wire_number(&wire,n)}
+	return wire.bytes[:wire.used], !wire.failed
+}
+
+turn_control_mount :: proc(data: rawptr) -> bool {
+	server := (^Turn_Control_Server)(data)
+	return server.wire_len > 0 && server.grant.choice != .Invalid
+}
+
+turn_control_now :: proc(server: ^Turn_Control_Server) -> (u64, bool) {
+	now, clock := work_control_clock_native(&server.start)
+	if !clock || now < server.last_ns || catalog_serve_stopped() != 0 {
+		server.grant.retired = true
+		return 0,false
+	}
+	server.last_ns = now
+	return now,wcn.proposal_live(&server.grant,now)
+}
+
+turn_control_live :: proc(data: rawptr) -> bool {
+	server := (^Turn_Control_Server)(data)
+	_, live := turn_control_now(server)
+	return live && server.grant.applied
+}
+
+turn_control_verify :: proc(server: ^Turn_Control_Server, body: []u8) -> (entry, seal: wcn.Digest, valid: bool) {
+	if len(body) > 8192 || !wcn.wc_envelope_ok(body,TURN_CONTROL_DOCUMENT,TURN_CONTROL_VARIABLES[:]) {return}
+	arena: vmem.Arena
+	if vmem.arena_init_growing(&arena) != .None {return}
+	defer vmem.arena_destroy(&arena)
+	a := vmem.arena_allocator(&arena)
+	root, err := json.parse(body,.JSON,true,a)
+	if err != .None {return}
+	object, object_ok := root.(json.Object)
+	if !object_ok || len(object) != 2 {return}
+	vars, vars_ok := object["variables"].(json.Object)
+	if !vars_ok || len(vars) != 5 {return}
+	opts := &server.options
+	expected := [3]string{opts.operation,opts.scope.proposal,opts.scope.review}
+	for value,i in expected {
+		text, ok := vars[TURN_CONTROL_VARIABLES[i]].(json.String)
+		if !ok || string(text) != value {return}
+	}
+	request_hex, request_ok := vars["request"].(json.String)
+	signature_hex, sig_ok := vars["signature"].(json.String)
+	if !request_ok || !sig_ok {return}
+	signed: [TURN_CONTROL_WIRE_MAX + len(wb.Signature)]u8
+	wire := signed[:server.wire_len]
+	sig := signed[server.wire_len:server.wire_len + len(wb.Signature)]
+	if !turn.hex_decode(wire,string(request_hex)) || !turn.hex_decode(sig,string(signature_hex)) ||
+	   string(wire) != string(server.wire[:server.wire_len]) {return}
+	pub: ed25519.Public_Key
+	if !ed25519.public_key_set_bytes(&pub,opts.owner[:]) || !ed25519.verify(&pub,wire,sig) {return}
+	return wcn.Digest(wb.sha256(signed[:len(wire)+len(sig)])),wcn.Digest(wb.sha256(wire)),true
+}
+
+turn_control_execute :: proc(data, principal: rawptr, body: []byte, limits: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {
+	server := (^Turn_Control_Server)(data)
+	if server == nil || principal != rawptr(&server.principal) {
+		return gql.error_response(.Unauthenticated,allocator = allocator),.None
+	}
+	now, live := turn_control_now(server)
+	if !live || !wcn.proposal_reserve(&server.grant,now) {
+		return gql.error_response(.Forbidden,allocator = allocator),.None
+	}
+	entry,seal,proof := turn_control_verify(server,body)
+	if !proof || entry != server.options.entry || !rs.rs_check(&server.session,true) {
+		return gql.error_response(.Bad_Request,allocator = allocator),.None
+	}
+	failure := work_control_failure_make(allocator)
+	if failure.body == nil || len(failure.body) > limits.response_bytes {
+		if failure.body != nil {gql.destroy_response(&failure,allocator)}
+		return gql.error_response(.Internal,allocator = allocator),.None
+	}
+	sc := server.options.scope
+	status := "Approved" if sc.verb == .Confirm else "Rejected"
+	prefix :: `{"data":{"decideTurnProposal":{"decision":"`
+	middle :: `","status":"`
+	suffix :: `"}}}`
+	decision_slot :: 32
+	size := len(prefix) + decision_slot + len(middle) + len(status) + len(suffix)
+	if size > limits.response_bytes {return failure,.None}
+	success, err := make([]u8,size,allocator)
+	if err != nil {return failure,.None}
+	at := copy(success,prefix)
+	at += decision_slot
+	for item in ([]string{middle,status,suffix}) {at += copy(success[at:],item)}
+	responded := false
+	defer if !responded {delete(success,allocator)}
+	now,live = turn_control_now(server)
+	if !live || !rs.rs_dispatch(&server.session) ||
+	   !wcn.proposal_dispatch(&server.grant,turn_control_choice(sc.verb),seal,entry,proof,now) {
+		_ = rs.rs_settle(&server.session,false)
+		return failure,.None
+	}
+	now,live = turn_control_now(server)
+	if !live || !wcn.proposal_apply(&server.grant,now) {
+		_ = wcn.proposal_settle(&server.grant,false)
+		_ = rs.rs_settle(&server.session,false)
+		return failure,.None
+	}
+	call := Turn_Call{scope = sc,auth_owner = server.options.owner,service_data = server,service_live = turn_control_live}
+	turn_apply(&call)
+	exact := call.err == .None && call.result.binding.id == sc.proposal &&
+	         len(call.result.decision_id) == decision_slot &&
+	         (call.result.proposal.status == .Approved && sc.verb == .Confirm ||
+	          call.result.proposal.status == .Rejected && sc.verb == .Dismiss)
+	settled := wcn.proposal_settle(&server.grant,exact)
+	_ = rs.rs_settle(&server.session,exact && settled)
+	now,live = turn_control_now(server)
+	if !exact || !settled || !live || !wcn.proposal_reply(&server.grant,now) {return failure,.None}
+	copy(success[len(prefix):len(prefix) + decision_slot], call.result.decision_id)
+	gql.destroy_response(&failure,allocator)
+	responded = true
+	return {body = success,outcome = .Data},.None
 }

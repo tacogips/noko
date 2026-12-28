@@ -1,6 +1,8 @@
 #+build darwin
 package delegatestore
 
+import wb "../../workboard"
+
 import delegate "../"
 import "../../agentaccess"
 import "core:strings"
@@ -125,4 +127,22 @@ grant_row :: proc(s: ^Store, id: string, allocation: ^bool) -> (r: Record, launc
 	r = read_record(stmt, allocation) or_return
 	launch = read_launch(s, id, allocation) or_return
 	return r, launch, .Ok
+}
+
+
+ // Recheck an immutable direct-admission row against the completed turn. The
+ // caller holds its topic authority fence and compares the exact recorded input.
+completed_admission :: proc(s: ^Store, id, topic, message: string, binding: delegate.Topic_Binding) -> (wb.Digest, bool) {
+	raw, got := read_grant(s, id)
+	if got != .Ok {return {}, false}
+	grant, valid := decode_grant(raw)
+	if !valid || grant.mode != .Direct || grant.binding != binding {return {}, false}
+	allocation := false
+	r, l, status := grant_row(s, id, &allocation)
+	if status != .Ok || allocation || r.state != .Completed || r.cancel_requested || r.topic != topic || l.text != message {
+		return {}, false
+	}
+	reencoded, why := encode_grant(r, l, grant)
+	if why != .Allowed || reencoded != raw {return {}, false}
+	return wb.sha256(transmute([]u8)raw), true
 }

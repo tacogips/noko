@@ -18,6 +18,8 @@ package main
 
 import "core:mem"
 import "core:time"
+import turn "../../turnproposal"
+import rs "../../runtimesession"
 import pdfcli "../../pdfcli"
 import wb "../../workboard"
 import workcli "../../workcli"
@@ -161,6 +163,9 @@ work_control_mount_proc :: proc(ctx: rawptr) -> bool {
 
 // Entry for argv after `work serve` when it holds a --write-once token.
 work_control_main :: proc(tail: []string) -> int {
+	for arg in tail {
+		if arg == "--turn-proposal" {return turn_control_main(tail)}
+	}
 	opts, help, ok := work_control_parse(tail)
 	if !ok {
 		_ = pdfcli.write_all(.Err, WORK_CONTROL_USAGE)
@@ -196,4 +201,75 @@ work_control_serve_run :: proc(opts: Work_Control_Options, start: time.Tick) -> 
 		work_control_server_execute_proc, rawptr(&serve.server), work_control_serve_identify, rawptr(&serve),
 		work_control_limits(), start,
 	)
+}
+
+TURN_CONTROL_USAGE :: "usage: noko work serve --store ROOT --topic TOPIC --write-once --turn-proposal --profile local --target local --operation noko.turn.confirm|noko.turn.dismiss --write --task ID --caller KEY --expected V --if-revision R --entry E --ttl SECONDS --proposal P --review R\n"
+
+TURN_CONTROL_HELP :: TURN_CONTROL_USAGE +
+	"Serve one signed turn proposal decision over loopback. Read the 64 lowercase hex bearer and LF on stdin.\n" +
+	"The owner signs request bytes containing eight-byte big-endian string lengths and bytes for domain noko.turn.service.v1,\n" +
+	"store, topic, profile, target, operation, proposal, review and raw owner key, then big-endian u64 task, V, R and TTL.\n" +
+	"Use lowercase hex for request and signature. Entry is SHA-256 of the raw request followed by the signature.\n" +
+	TURN_CONTROL_DOCUMENT + "\n"
+
+turn_control_main :: proc(tail: []string) -> int {
+	if len(tail) == 3 && tail[0] == "--write-once" && tail[1] == "--turn-proposal" && tail[2] == "--help" {
+		return 0 if out_line(TURN_CONTROL_HELP) else 1
+	}
+	options, valid := turn_control_parse(tail)
+	if !valid {return usage_failure(TURN_CONTROL_USAGE)}
+	start := time.tick_now()
+	if !catalog_serve_signals_cooperative() {return catalog_serve_fail("signal",1)}
+	catalog_serve_arm_backstop()
+	code := turn_control_run(options,start)
+	catalog_serve_signals_restore()
+	if sig := catalog_serve_stopped(); sig != 0 {return 128 + int(sig)}
+	return code
+}
+
+Turn_Control_Options :: struct {
+	scope: Turn_Scope,
+	operation: string,
+	owner: wb.Key,
+	entry: wcn.Digest,
+	ttl: u64,
+}
+
+turn_control_parse :: proc(args: []string) -> (Turn_Control_Options, bool) {
+	if len(args) != 29 || args[5] != "--turn-proposal" || args[25] != "--proposal" || args[27] != "--review" {return {}, false}
+	for f in WORK_CONTROL_FLAGS {
+		at := f.at + 1 if f.at > 4 else f.at
+		if args[at] != f.flag {return {}, false}
+	}
+	if !workcli.path_ok(args[1]) {return {}, false}
+	operation := args[11]
+	verb := "confirm" if operation == TURN_OPERATIONS[.Confirm] else "dismiss"
+	local := [?]string{verb,args[0],args[1],args[2],args[3],args[6],args[7],args[8],args[9],args[10],args[11],
+	                   args[12],args[13],args[14],args[17],args[18],args[19],args[20],args[25],args[26],args[27],args[28]}
+	scope, _, valid := turn_parse(local[:])
+	owner, owner_ok := work_control_key(args[16])
+	entry, entry_ok := work_control_key(args[22])
+	ttl, ttl_ok := turn.positive(args[24])
+	if !valid || !owner_ok || !entry_ok || owner == {} || entry == {} || !ttl_ok || ttl > 60 {return {}, false}
+	return {scope,operation,owner,entry,u64(ttl)},true
+}
+
+turn_control_run :: proc(options: Turn_Control_Options,start: time.Tick) -> int {
+	server: Turn_Control_Server
+	server.options, server.start = options,start
+	wire, encoded := turn_control_wire(&server)
+	if !encoded {return catalog_serve_fail("operands",1)}
+	server.wire_len = len(wire)
+	grant, ok := wcn.proposal_grant(turn_control_choice(options.scope.verb),wcn.Digest(wb.sha256(wire)),
+	                               options.entry,options.ttl * 1_000_000_000)
+	if !ok {return catalog_serve_fail("operands",1)}
+	server.grant = grant
+	rs.rs_init(&server.session)
+	shot := Oneshot{session = &server.session,principal = &server.principal}
+	defer {
+		server.grant.retired = true
+		oneshot_close(&shot,&server.session)
+	}
+	return oneshot_run(&shot,&server.session,turn_control_mount,&server,turn_control_execute,&server,
+		oneshot_identify,&shot,work_control_limits(),start)
 }
