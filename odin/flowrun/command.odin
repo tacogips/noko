@@ -11,6 +11,7 @@ package flowrun
 Command_Worker :: struct {
 	ctx: rawptr,
 	run: proc(ctx: rawptr, job: ^Job),
+	stop: proc(ctx: rawptr), // coordinator-only, may be invoked repeatedly until join
 }
 
 effect_pool_begin_command :: proc(pool: ^Effect_Pool, eff: Effect, w: Command_Worker) -> (^Job, bool) {
@@ -43,6 +44,7 @@ effect_pool_begin_command :: proc(pool: ^Effect_Pool, eff: Effect, w: Command_Wo
 		job.eff = eff2
 		job_reset_monitor(job, pool.last_token + 1, {})
 		job.turn_ms = 0
+		if w.stop != nil && effect_pool_stopped(pool) {w.stop(w.ctx)}
 		if !host_start(&pool.rc, job) {
 			job_retire_monitor(job)
 			job.used = false

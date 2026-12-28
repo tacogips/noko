@@ -293,6 +293,7 @@ job_request_stop :: proc(job: ^Job, token: u64, now_ms, drain_ms: u64) -> Stop_R
 	}
 	if drain_ms == 0 {
 		intrinsics.atomic_store_explicit(&job.stop_state, u32(Job_Stop.Forced), .Release)
+		if job.command.stop != nil {job.command.stop(job.command.ctx)}
 		return .Applied
 	}
 	if intrinsics.atomic_load_explicit(&job.stop_state, .Acquire) == u32(Job_Stop.None) {
@@ -465,6 +466,9 @@ job_stop_requested :: proc(job: ^Job) -> bool {
 @(private)
 signal_stop :: proc(rn: ^Runner) {
 	intrinsics.atomic_store_explicit(&rn.stop, 1, .Release)
+	for &job in rn.jobs {
+		if job.used && job.command.stop != nil {job.command.stop(job.command.ctx)}
+	}
 }
 
 @(private)
@@ -636,7 +640,7 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 		}
 		job.owner = rn
 		job.used = true
-		job.done = 0
+		intrinsics.atomic_store_explicit(&job.done, 0, .Relaxed)
 		job.n = 0
 		job.status = .Internal
 		job.usage = {}

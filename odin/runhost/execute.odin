@@ -137,6 +137,10 @@ Session :: struct {
 	cat:          ^Catalog_Host,
 	cat_live:     bool,
 	is_catalog:   bool,
+	is_native: bool,
+	native_live: bool,
+	native_grant: Native_Grant,
+	native_identity: [32]u8,
 	cat_snap:     [CATALOG_SNAPSHOT_MAX]u8,
 	cat_snap_n:   int,
 	cat_revision: [32]u8,
@@ -191,7 +195,7 @@ validate_request :: proc(req: Request) -> bool {
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
-	if !root_spelling_ok(req.root) || req.run_id == 0 || !catalog_request_ok(req) {
+	if !root_spelling_ok(req.root) || req.run_id == 0 || !catalog_request_ok(req) || !native_request_ok(req) {
 		return false
 	}
 	if !window_request_valid(req) {
@@ -312,7 +316,8 @@ execute_with_host :: proc(
 	out.kind = .None
 	out.verb = req.verb
 	out.op = req.op
-	if !validate_request(req) || req.has_snapshot != (cat != nil) {
+	if !validate_request(req) || req.has_snapshot != (cat != nil) ||
+	   req.native != {} && (typed != nil || guard != nil || call != nil) {
 		report_error(out, "usage")
 		return 2
 	}
@@ -569,7 +574,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
-		ad, acode = admit_source_inputs(s.source, input_view(&s.req.inputs), supplied, s.a)
+		ad, acode = admit_catalog_source(s.source, input_view(&s.req.inputs), supplied, req.native != {}, s.a)
 	} else {
 		if s.calls.frame != nil {
 			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
@@ -590,13 +595,15 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	s.is_native = s.is_catalog && s.admitted.natives != 0
+	if s.is_native != (req.native != {}) {report_error(out, "denied"); return}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
 	s.rule = ACCESS_CREATE_RULE
 	apply_access_rule(plan, s.rule)
 	// Sleep, data and command steps need version 4 records, which the other run
 	// modes do not write. Refused before anything durable exists.
-	if fr.plan_versioned(plan) && !versioned_request_ok(req, s.typed != nil) {
+	if fr.plan_versioned(plan) && !s.is_native && !versioned_request_ok(req, s.typed != nil) {
 		report_error(out, "denied" if plan_needs(plan) - {.Agent} != {} else "unsupported")
 		return
 	}
@@ -631,6 +638,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		report_error(out, verdict_code(verdict))
 		return
 	}
+	if s.is_native && !native_admit(s) {report_error(out, "denied"); return}
+	s.native_live = s.is_native
 	// Typed turns give the agent only.
 	if typed && given - {.Agent} != {} {
 		report_error(out, "denied")
@@ -881,7 +890,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 				report_error(out, "internal_validate")
 				return
 			}
-			policy, pok = catalog_policy_digest(kind, coord, definition, s.admitted.instance, base_policy)
+			policy, pok = catalog_policy_digest(kind, coord, definition, s.admitted.instance, base_policy, s.is_native)
 		} else {
 			policy, pok = plan_policy_digest(kind, definition, s.admitted.instance, base_policy)
 		}
@@ -922,7 +931,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.contract = contract
 	if s.is_catalog {
-		binding_bytes, bok = build_binding_catalog(kind, header, boot, fp)
+		binding_bytes, bok = build_binding_catalog(kind, header, boot, fp, s.is_native)
 	} else if req.progress.enabled {
 		binding_bytes, bok = build_binding_v4(header, boot, fp)
 	} else if header.commands {
@@ -1285,6 +1294,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		set_store_error(out, vreason, .Validate)
 		return
 	}
+	if req.native != {} && !s.is_native || s.is_native && (s.typed != nil || s.guard != nil) {
+		report_error(out, "denied"); return
+	}
 	header, boot, fp := info.header, info.boot, info.fingerprint
 	// The catalog verifier already refused any contract but version one.
 	contract := st.Contract.V1
@@ -1410,7 +1422,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	acode: string
 	if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
-		ad, acode = admit_source_inputs(source_buf[:sn], input_view(&s.req.inputs), true, s.a)
+		ad, acode = admit_catalog_source(source_buf[:sn], input_view(&s.req.inputs), true, s.is_native, s.a)
 	} else if s.calls.frame != nil {
 		ad, acode = admit_bound(source_buf[:sn], s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 	} else {
@@ -1442,7 +1454,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		structural(s, out, store_reason_name(pr))
 		return
 	}
-	if s.is_catalog && !catalog_reopen_matches(s) {
+	if s.is_catalog && (!catalog_reopen_matches(s) || s.is_native != (s.admitted.natives != 0)) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
@@ -1519,6 +1531,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	if library_route(.Resume, {well_formed = true, expected = s.expected, observed = u64(stamp.revision)}) == .Refuse {
 		report_error(out, "stale_revision")
 		return
+	}
+	if s.is_native && req.native != {} {
+		if !native_admit(s) {report_error(out, "denied"); return}
+		seal, ok := session_seal(s, {})
+		if !ok || seal != fp {report_error(out, "denied"); return}
 	}
 	if is_terminal(s) {
 		if req.op == .Continue {
@@ -1610,7 +1627,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 			}
 		}
 		verdict, live := sg.admit_resume(need, given, same_seal, safety)
-		launches := need != {} || plan.calls > 0
+		if s.is_native {
+			matching := req.native != {} && s.native_identity != {}
+			verdict = native_resume_verdict(req.native != {}, matching, safety)
+			s.native_live = verdict == .Granted
+		}
+		launches := need != {} || plan.calls > 0 || s.is_native
 		pending := rs.wait_is_pending(s.head)
 		if verdict == .Granted && !safety && !mixed_history(s,out,true) {return}
 		switch resume_gate(req.op, given, verdict, launches, pending, safety) {
@@ -1809,6 +1831,10 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 			breason = .Corrupt
 		}
 		set_store_error(out, breason, .Read)
+		return false
+	}
+	if catalog_native_binding(binding_buf[:]) && (s.typed != nil || s.guard != nil) {
+		report_error(out, "denied")
 		return false
 	}
 	// Before the marker, which goes into the directory these bytes came from.

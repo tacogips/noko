@@ -35,7 +35,7 @@ read_catalog_binding :: proc(host_fd: i32, device: u64, bytes: []u8, snap: ^[CAT
 	if kind == .Invalid {
 		return {}, {}, 0, .Corrupt
 	}
-	h, boot, fp, ok := decode_binding_body(bytes)
+	h, boot, fp, ok := decode_binding_catalog(bytes)
 	if !ok {
 		return {}, {}, 0, .Corrupt
 	}
@@ -62,6 +62,7 @@ verify_catalog_binding :: proc(s: ^Session, host_fd: i32, device: u64, bytes: []
 		return {}, nil, r
 	}
 	s.is_catalog = true
+	s.is_native = catalog_native_binding(bytes)
 	copy(s.cat_snap[:], snap[:n])
 	s.cat_snap_n = n
 	return info, pin, .None
@@ -92,6 +93,15 @@ verify_catalog_cancel_target :: proc(s: ^Session, hname: string, binding: ^[BIND
 	}
 	if sha256(source[:n]) != header.identity.definition {
 		return {reason = .Corrupt, phase = .Validate}
+	}
+
+	if catalog_native_binding(binding[:]) {
+		ad, code := admit_catalog_source(source[:n], {}, false, true, s.a)
+		defer admitted_release(&ad)
+		coord, ok := catalog_snapshot_decode(snapshot)
+		if code != "" || !ok || ad.natives == 0 || ad.instance != pin || !admitted_id_is(&ad, coord.id) {
+			return {reason = .Corrupt, phase = .Validate}
+		}
 	}
 
 	seen_binding: [BINDING_BYTES]u8

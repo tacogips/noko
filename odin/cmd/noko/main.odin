@@ -560,7 +560,7 @@ main :: proc() {
 	// tails) stays on the existing standalone runner below.
 	if len(args) >= 3 && args[1] == "workflow" &&
 	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume" || args[2] == "continue" || args[2] == "reconcile") {
-		os.exit(runhost.process_main(args[2], args[3:], state_route_link()))
+		os.exit(public_workflow_process_main(args[2], args[3:]))
 	}
 	// Local child reservations: one parent call of one child under one journal.
 	if len(args) >= 3 && args[1] == "workflow" &&

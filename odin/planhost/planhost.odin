@@ -33,7 +33,17 @@ run_caps :: proc(agent, command: bool, workflow := false) -> fp.Capabilities {
 // carries no executable, driver or grant, so it can never start work. Launch
 // authority stays with the runtime profile and its validated grant.
 definition_caps :: proc() -> fp.Capabilities {
-	return {roles = {.Compute, .Assistant, .Reviewer}, agent = true}
+	return {roles = {.Compute, .Assistant, .Reviewer}, agent = true, kinds = {.Native}}
+}
+
+validation_caps :: proc(agent: bool) -> fp.Capabilities {
+	caps := run_caps(agent, agent, true)
+	caps.kinds += {.Native}
+	return caps
+}
+
+stored_native_caps :: proc() -> fp.Capabilities {
+	return {roles = {.Compute}, kinds = {.Native}}
 }
 
 // Execution profile of the guarded review-run route. Only that route adds

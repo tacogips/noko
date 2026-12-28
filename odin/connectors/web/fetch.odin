@@ -5,6 +5,8 @@ import "core:bytes"
 import "core:compress/deflate"
 import "core:mem/virtual"
 import "core:strings"
+import "core:mem"
+import "core:unicode"
 import "core:time"
 import transport "../transport"
 
@@ -67,17 +69,57 @@ Answer :: struct {
 	status, redirects: int,
 }
 
+// A guarded reader admits a public HTTPS URL before every request, including
+// the resolved target of a relative Location. The hook borrows the URL.
+Hop_Guard :: struct {
+	ctx: rawptr,
+	allow: proc(ctx: rawptr, url: string) -> bool,
+	deadline: time.Tick,
+	live: transport.Live_Admission,
+}
+
+// Public workflow DNS destinations are HTTPS only. A terminal DNS dot
+// has the same authority as the undotted spelling.
+admit_public_https :: proc(raw: string, allocator := context.allocator) -> (string, Status) {
+	if len(raw) < 8 || len(raw) > MAX_URL || !strings.equal_fold(raw[:8], "https://") {return "", .Refused_Url}
+	for c in raw {
+		if unicode.is_control(c) || unicode.is_space(c) {return "", .Refused_Url}
+	}
+	rest := raw[8:]
+	end := index_of_any(rest, '/', '?', '#')
+	host_end := end
+	if strings.has_suffix(rest[:end], ":443") {host_end -= 4}
+	if host_end > 0 && rest[host_end-1] == '.' {
+		normalized, err := strings.concatenate({raw[:8+host_end-1], raw[8+host_end:]}, allocator)
+		if err != nil {return "", .Memory}
+		defer delete(normalized, allocator)
+		return admit_url(normalized, allocator)
+	}
+	return admit_url(raw, allocator)
+}
+
+@(private)
+admit_hop :: proc(raw: string, guard: Hop_Guard) -> (string, Status) {
+	if guard.allow == nil {return admit_url(raw)}
+	return admit_public_https(raw)
+}
+
 // Everything in a is allocated with context.allocator.
 @(private)
-request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^transport.Cancel) -> (a: Answer, http_status: int, st: Status) {
-	current, admitted := admit_url(first)
+request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^transport.Cancel, guard := Hop_Guard{}) -> (a: Answer, http_status: int, st: Status) {
+	current, admitted := admit_hop(first, guard)
 	if admitted != .Ok {return {}, 0, admitted}
 	end := time.tick_add(time.tick_now(), o.timeout)
+	if guard.allow != nil {end = guard.deadline}
 	max_redirects := o.redirects
 	when MUTANT == "one_more_hop" {
 		max_redirects += 1
 	}
 	for hop := 0; ; hop += 1 {
+		if guard.allow != nil && !guard.allow(guard.ctx, current) {
+			delete(current)
+			return {}, 0, .Host_Refused
+		}
 		left := time.tick_diff(time.tick_now(), end)
 		if left <= 0 {
 			delete(current)
@@ -89,6 +131,7 @@ request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^t
 		r.headers = {{"Accept", ACCEPT}, {"User-Agent", AGENT}}
 		r.gzip = true
 		r.cancel = cancel
+		r.admission = guard.live
 		r.limits = {
 			body       = u64(o.max_bytes),
 			error_body = ERROR_BODY,
@@ -127,7 +170,7 @@ request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^t
 			next, joined := join_url(current, location)
 			delete(current)
 			if !joined {return {}, 0, .Bad_Redirect}
-			current, admitted = admit_url(next)
+			current, admitted = admit_hop(next, guard)
 			delete(next)
 			if admitted != .Ok {return {}, 0, admitted}
 			continue
@@ -141,7 +184,9 @@ request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^t
 		for f in resp.inner.head.fields {
 			switch {
 			case strings.equal_fold(f.name, "content-type") && a.content_type == "":
-				a.content_type = strings.clone(strings.trim(f.value, " \t"))
+				value, err := strings.clone(strings.trim(f.value, " \t"))
+				if err != nil {answer_destroy(&a); return {}, 0, .Memory}
+				a.content_type = value
 			case strings.equal_fold(f.name, "content-encoding"):
 				gzipped |= strings.equal_fold(strings.trim(f.value, " \t"), "gzip")
 			}
@@ -149,7 +194,9 @@ request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^t
 		if gzipped {
 			a.body, st = inflate(resp.body, o.max_bytes)
 		} else {
-			a.body = bytes.clone(resp.body)
+			err: mem.Allocator_Error
+			a.body, err = make([]u8, len(resp.body))
+			if err != nil {st = .Memory} else {copy(a.body, resp.body)}
 		}
 		if st != .Ok {
 			answer_destroy(&a)
@@ -251,7 +298,9 @@ read_answer :: proc(r: ^Result, a: ^Answer, o: Options, allocator := context.all
 	if r.content_type, cerr = clean_text(media, allocator); cerr != .Ok {return cerr}
 	r.charset, r.charset_source = charset, source
 	r.status, r.redirects, r.bytes = a.status, a.redirects, len(a.body)
-	r.url = strings.clone(a.url, allocator)
+	url, url_err := strings.clone(a.url, allocator)
+	if url_err != nil {return .Memory}
+	r.url = url
 	r.fetched_at = format_time(time.to_unix_seconds(time.now()), allocator)
 	switch kind {
 	case .Page:    r.kind = "page"
@@ -275,7 +324,9 @@ read_answer :: proc(r: ^Result, a: ^Answer, o: Options, allocator := context.all
 		r.title, r.description, r.published_at, r.canonical = x.title, x.description, x.published_at, x.canonical
 	case .Text:
 		short, was_cut := cut(text, o.max_chars, max(int))
-		r.text = strings.clone(short, allocator)
+		text, err := strings.clone(short, allocator)
+		if err != nil {return .Memory}
+		r.text = text
 		r.truncated = was_cut
 	case .None:
 	}
@@ -284,15 +335,16 @@ read_answer :: proc(r: ^Result, a: ^Answer, o: Options, allocator := context.all
 
 // Reads one address. On failure the result is empty and http_status is set for
 // Http_Status. Free a result with result_destroy.
-fetch :: proc(client: ^transport.Client, url: string, o: Options, cancel: ^transport.Cancel = nil) -> (r: Result, http_status: int, st: Status) {
+fetch :: proc(client: ^transport.Client, url: string, o: Options, cancel: ^transport.Cancel = nil, guard := Hop_Guard{}) -> (r: Result, http_status: int, st: Status) {
 	if o.max_bytes < 1 || o.max_bytes > MAX_BYTES || o.max_chars < 1 || o.max_chars > MAX_CHARS || o.redirects < 0 ||
 	   o.redirects > 10 || o.timeout < time.Second || o.timeout > 120 * time.Second || o.limit < 1 || o.limit > 200 {
 		return {}, 0, .Usage
 	}
 	answer: Answer
-	answer, http_status, st = request(client, url, o, cancel)
+	answer, http_status, st = request(client, url, o, cancel, guard)
 	if st != .Ok {return {}, http_status, st}
 	defer answer_destroy(&answer)
+	if guard.allow != nil && (o.raw || o.feed_only || looks_like_feed(answer.body)) {return {}, 0, .Unsupported_Type}
 
 	arena, err := new(virtual.Arena)
 	if err != nil {return {}, 0, .Memory}

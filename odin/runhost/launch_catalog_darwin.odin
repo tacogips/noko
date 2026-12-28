@@ -23,7 +23,7 @@ Catalog_Launch_Intent :: struct {
 Catalog_Launch_Observe :: #type proc(ctx: rawptr) -> lg.Catalog_Facts
 
 catalog_launch_request_valid :: proc(req: Request) -> bool {
-	return req.op == .Run && req.has_snapshot && req.file == "" && req.allow_model == "" &&
+	return req.native == {} && req.op == .Run && req.has_snapshot && req.file == "" && req.allow_model == "" &&
 		!req.commands && !req.state && !req.plugins && !req.containers && !req.git.on && !req.workflows &&
 		req.workflow_dir == "" && !req.durable_window && req.progress == {} &&
 		req.prompt == {} && !req.pause_uncertain &&

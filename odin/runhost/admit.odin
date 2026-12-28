@@ -65,7 +65,7 @@ Admitted :: struct {
 	owner:  local.Owner,
 	has:    bool,
 	revision, instance: [32]u8,
-	max_issues: u32,
+	max_issues, natives: u32,
 }
 
 @(private)
@@ -115,6 +115,15 @@ admit_source_inputs :: proc(source: []u8, in_: ph.Inputs, agent: bool, a: mem.Al
 }
 
 @(private)
+admit_catalog_source :: proc(source: []u8, in_: ph.Inputs, agent, native: bool, a: mem.Allocator) -> (Admitted, string) {
+	if !native {return admit_source_inputs(source, in_, agent, a)}
+	caps := ph.stored_native_caps()
+	handle, d := ph.open_inputs(source, in_, caps, a)
+	if d.code != .None {return {}, admit_input_code_text(d)}
+	return admit_finish(handle, caps, a)
+}
+
+@(private)
 admit_input_code_text :: proc(d: fpl.Diagnostic) -> string {
 	if !ph.caller_diagnostic(d) {
 		return admit_code_text(d.code)
@@ -155,7 +164,7 @@ admit_finish :: proc(handle: fpl.Plan, caps: fpl.Capabilities, a: mem.Allocator)
 		fpl.release(&handle)
 		return {}, admit_code_text(c)
 	}
-	ad = {handle = handle, owner = owner, has = true, revision = sum.revision, instance = sum.instance, max_issues = sum.max_issues}
+	ad = {handle = handle, owner = owner, has = true, revision = sum.revision, instance = sum.instance, max_issues = sum.max_issues, natives = sum.natives}
 	return ad, ""
 }
 

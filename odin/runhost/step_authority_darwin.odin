@@ -88,13 +88,16 @@ own_seal :: proc(s: ^Session) -> bool {
 session_seal :: proc(s: ^Session, given: sg.Needs) -> ([32]u8, bool) {
 	scratch: Grant_Scratch
 	grant := request_grant(&s.req, given, s.container.endpoint, s.targets[:], &scratch)
-	return sg.seal(&grant)
+	legacy, ok := sg.seal(&grant)
+	if ok && s.is_native {return native_seal(s, legacy), true}
+	return legacy, ok
 }
 
 // May a step of this kind start now? agent_ok is the coordinator's own check of
 // the agent grant. No default, so a new kind does not compile until decided.
 @(private)
 step_authority :: proc(s: ^Session, kind: fr.Node_Kind, step: u32, agent_ok: bool) -> bool {
+	if kind == .Plugin && s.is_native {return native_dispatch_allowed(s, step)}
 	switch kind {
 	case .Literal, .Pass, .Fail, .Sleep, .Data: return true
 	case .Agent: return agent_ok

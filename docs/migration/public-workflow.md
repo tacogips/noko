@@ -93,3 +93,19 @@ mise exec -- python -B scripts/migration/run_checks.py --jobs 1 verify:safety ve
 ```
 
 Retain complete log paths and terminal exits for each task and mutation. Integration alone runs the coordinator's --all. No exploratory full run or duplicate pre-commit suite.
+
+## Local configuration
+
+Register the plan and use its snapshot token with `workflow run --store ROOT
+--run-id N --catalog-snapshot TOKEN`. Supply `--authorize-launch` once and
+the selectors the definition requires. `--public-search` takes a comma-separated
+provider list. `--public-page` takes a comma-separated list of exact DNS hosts
+for the authored pages and any authorized redirect destinations. Use the same
+selectors with `workflow resume --store ROOT --run-id N`. Status and cancel
+use the run ID without the selectors.
+
+Authenticated discovery reads its nonsecret model, account and policy generation
+from `NOKO_PUBLIC_SEARCH_MODEL`, `NOKO_PUBLIC_SEARCH_ACCOUNT` and
+`NOKO_PUBLIC_SEARCH_POLICY_GENERATION`. `NOKO_PUBLIC_SEARCH_CREDENTIAL`
+approves one of the two supported environment variable handles. The worker reads
+the token only for that handle, immediately before its authenticated attempt.

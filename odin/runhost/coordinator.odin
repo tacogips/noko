@@ -327,6 +327,14 @@ advance :: proc(s: ^Session, sample: rs.Sample, command_in: rs.Command, clock_lo
 			// untrusted now_ms instead of the last committed time.
 			sample2 = pin_clock_sample(sample2, s.head.last_ms)
 		}
+		if s.is_native && !stop_wins(s, sample2, lost2) &&
+		   !native_dispatch_allowed(s, record.event.key.ticket.step) {
+			command_use = {event = {op = .Complete, key = record.event.key, outcome = .Lost}}
+			revoked := rs.prepare(s.head, s.plan, s.identity, s.head.revision, sample2, command_use, s.scratch)
+			if revoked.status != .Prepared {report_error(s.out, "internal_validate"); return .Error}
+			adv, _ := do_append(s, sample2, command_use, revoked.record)
+			return adv
+		}
 		if stop_wins(s, sample2, lost2) {
 			cmd2: rs.Command
 			if lost2 {
@@ -797,6 +805,10 @@ drive :: proc(s: ^Session, out: ^Report) {
 				data = job.out[:job.n]
 				verified = fr.job_verified(job) && fr.result_valid(job.eff.kind, job.eff.ticket.wave, data)
 			}
+			if s.is_native && job.eff.kind == .Plugin &&
+			   (!native_dispatch_allowed(s, env.key.ticket.step) || fr.effect_pool_stopped(s.pool)) {
+				verified, data = false, nil
+			}
 			if !verified && s.contract == .V2 && !job.nonlaunch {
 				// Version two never freezes a lost effect as Ambiguous. An
 				// explicit Loss event is committed, children drain and the
@@ -972,7 +984,14 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	input_n := 0
 	// A prompt repair reopen holds no projection: the repair replaces the input.
 	// Commands and data steps take the same projection as their input.
-	if fr.kind_traits(kind).input && s.qplan == nil && (s.prompt == nil || s.admitted.has) {
+	if s.is_native && kind == .Plugin {
+		// Native's recorded-slot encoding has Plugin's input bit. Its actual
+		// operands are the immutable typed record at the ticket's step.
+		if _, _, native := native_view_at(s, key.ticket.step); !native {
+			report_error(out, "internal")
+			return false
+		}
+	} else if fr.kind_traits(kind).input && s.qplan == nil && (s.prompt == nil || s.admitted.has) {
 		pn, pok := project_into(&s.admitted.handle, fpl.Step_Index(key.ticket.step), input, s.input_copy[:])
 		if !pok {
 			report_error(out, "internal")
