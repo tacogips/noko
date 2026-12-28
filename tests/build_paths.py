@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 CLI = CHECKOUT / "bin/raven"
-PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
+PIN = "2b50b167e45c360f27a203ec8fd33de72ce8ee74"
 
 
 def checkout_dir(project, root):
@@ -81,11 +81,12 @@ class BuildPaths(unittest.TestCase):
         self.maxDiff = None
         checkout = Path(__file__).resolve().parents[1]
         with (checkout / "mise.toml").open("rb") as manifest:
-            local = set(tomllib.load(manifest)["tasks"]["build:raven"]["sources"])
+            local = tomllib.load(manifest)["tasks"]["build:raven"]["sources"]
         with (checkout / "vendor/raven/mise.toml").open("rb") as manifest:
-            upstream = set(tomllib.load(manifest)["tasks"]["build:raven"]["sources"])
+            upstream = tomllib.load(manifest)["tasks"]["build:raven"]["sources"]
         self.assertTrue(upstream)
-        self.assertEqual(local, {f"vendor/raven/{source}" for source in upstream})
+        self.assertIn("vendor/raven/formal/*.odin", local)
+        self.assertEqual(local, [f"vendor/raven/{source}" for source in upstream])
 
     def test_unconfigured_local_output_is_preserved(self):
         self.local.mkdir()
