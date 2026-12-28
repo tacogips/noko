@@ -156,6 +156,9 @@ def arguments(cli, work):
         (("list", "--output", "table"), "invalid package output format"),
         (("list", "--limit"), "missing value for --limit"),
         (("list", "--all=true"), "option --all takes no value"),
+        (("search", "--authorize-registry=true"), "option --authorize-registry takes no value"),
+        (("search", "--authorize-registry", "--authorize-registry"), "duplicate package option"),
+        (("validate", "x", "--authorize-registry"), "unknown option --authorize-registry"),
         (("list", "--limit", "-1"), "missing value for --limit"),
         (("list", "--tag="), "missing value for --tag"),
         (("validate", "a", "--all"), "unknown option --all"),
@@ -170,10 +173,16 @@ def arguments(cli, work):
         (("list", "--scope", "global"), "scope must be project or user"),
         (("list", "--limit", "18446744073709551616"), "invalid limit"),
         (("list", "--refresh"), "unsupported package option: --refresh"),
+        (("search", "--registry", "main", "--authorize-registry"),
+         "registry refresh requires --refresh and a configured --registry ID"),
         (("list", "--limit=-1"), "invalid limit"),
     ]:
         cli.fails(work, message, *args)
     check(cli.ok(work, "list", "--help").startswith("Usage: noko package init"), "help")
+    for grant in ("--authorize-registry", "--authorize-registry=true"):
+        check(cli.ok(work, "search", grant, "--bad", "--help").startswith("Usage: noko package init"),
+              "registry grant help wins")
+    check(not (cli.home / ".noko/registries").exists(), "refused registry arguments did not create a cache")
     check(not (work / "d").exists(), "refused init wrote nothing")
     other = subprocess.run([cli.binary, "package", "frobnicate"], cwd=work, env=cli.environment(),
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=60)

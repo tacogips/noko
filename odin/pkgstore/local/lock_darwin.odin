@@ -7,6 +7,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import reg "../../pkgregistry"
 import view "../../pkgview"
 
 @(private)
@@ -128,7 +129,7 @@ digest_values :: proc(data: string) -> json.Array {
 Entry :: struct {
 	name, version, digest, registry: string,
 	source_kind, reference:          string,
-	revision, branch:                string, // of a GitHub source, "" otherwise
+	revision, branch, archive_digest: string, // of a GitHub source, "" otherwise
 	dependencies:                    []string, // sorted
 	raw:                             json.Object,
 }
@@ -158,6 +159,27 @@ lock_entry :: proc(key: string, value: json.Value) -> (e: Entry, ok: bool) {
 	}
 	e.revision = text_member(source, "gitRevision")
 	e.branch = text_member(e.raw, "branch")
+	algorithm, has_algorithm := source["archiveDigestAlgorithm"]
+	pin, has_pin := source["archiveDigest"]
+	if has_algorithm || has_pin || (e.source_kind == KIND_REGISTRY && remote_source(e.reference)) {
+		method, typed_method := algorithm.(json.String)
+		raw, typed_pin := pin.(json.String)
+		if !has_algorithm || !has_pin || !typed_method || !typed_pin || method != "sha256" ||
+		   !view.valid_sha256(raw) {return e, false}
+		switch e.source_kind {
+		case KIND_ARCHIVE:
+			// Earlier Noko versions also sealed local archives by wire digest.
+			if e.reference == "" || remote_source(e.reference) {return e, false}
+		case KIND_REGISTRY:
+			if e.revision != "" || e.branch != "" ||
+			   reg.locked_release(e.registry, e.name, e.version, e.reference, raw, 1).purpose != .Release {
+				return e, false
+			}
+		case:
+			return e, false
+		}
+		e.archive_digest = raw
+	}
 	integrity := object_member(e.raw, "integrity")
 	e.digest = text_member(integrity, "digest")
 	if text_member(integrity, "format") != DIGEST_FORMAT || !view.valid_sha256(e.digest) {return e, false}
@@ -174,6 +196,11 @@ lock_entry :: proc(key: string, value: json.Value) -> (e: Entry, ok: bool) {
 	slice.sort(names[:])
 	e.dependencies = names[:]
 	return e, true
+}
+
+@(private)
+registry_release :: proc(e: Entry) -> bool {
+	return e.source_kind == KIND_REGISTRY && e.archive_digest != ""
 }
 
 // The winning lockfile as bytes: noko-lock.json wins over riela-lock.json.
@@ -288,7 +315,7 @@ entry_fingerprint :: proc(e: Entry) -> json.Array {
 }
 
 @(private)
-new_entry :: proc(name, version, digest, registry, source_kind, reference: string, dependencies: []string, revision := "", branch := "") -> Entry {
+new_entry :: proc(name, version, digest, registry, source_kind, reference: string, dependencies: []string, revision := "", branch := "", archive_digest := "") -> Entry {
 	integrity := make(json.Object)
 	integrity["algorithm"] = json.String("sha256")
 	integrity["format"] = json.String(DIGEST_FORMAT)
@@ -297,6 +324,10 @@ new_entry :: proc(name, version, digest, registry, source_kind, reference: strin
 	source["kind"] = json.String(source_kind)
 	source["reference"] = json.String(reference)
 	if revision != "" {source["gitRevision"] = json.String(revision)}
+	if archive_digest != "" {
+		source["archiveDigestAlgorithm"] = json.String("sha256")
+		source["archiveDigest"] = json.String(archive_digest)
+	}
 	names := slice.clone(dependencies)
 	slice.sort(names)
 	raw := make(json.Object)
@@ -309,7 +340,7 @@ new_entry :: proc(name, version, digest, registry, source_kind, reference: strin
 	raw["integrity"] = integrity
 	raw["dependencies"] = text_array(names)
 	raw["plugins"] = make(json.Array)
-	return Entry{name, version, digest, registry, source_kind, reference, revision, branch, names, raw}
+	return Entry{name, version, digest, registry, source_kind, reference, revision, branch, archive_digest, names, raw}
 }
 
 Workflow :: struct {

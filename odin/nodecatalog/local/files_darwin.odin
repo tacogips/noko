@@ -147,7 +147,7 @@ same_file :: proc(a, b: posix.stat_t) -> bool {
 // context.allocator. `load` sets a request arena there, so neither success nor
 // failure frees them here.
 @(private)
-read_file :: proc(dir: posix.FD, name: string, total: ^int, limit := MAX_FILE_BYTES) -> (data: string, present: bool, err: nc.Error) {
+read_file :: proc(dir: posix.FD, name: string, total: ^int, limit := MAX_FILE_BYTES, identity: ^posix.stat_t = nil) -> (data: string, present: bool, err: nc.Error) {
 	child, ok := cstr(name)
 	if !ok || strings.index_byte(name, '/') >= 0 {
 		return "", false, .Unsafe_Path
@@ -194,5 +194,6 @@ read_file :: proc(dir: posix.FD, name: string, total: ^int, limit := MAX_FILE_BY
 	   !same_file(first, after) || !same_file(first, named) {
 		return "", false, .Io
 	}
+	if identity != nil {identity^ = first}
 	return string(buf[:size]), true, .None
 }

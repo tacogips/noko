@@ -42,14 +42,14 @@ read_config :: proc(config_root: string, stamp: ^strings.Builder) -> ([]reg.Row,
 			continue
 		}
 		if at != .Found {return nil, "unsafe registry config"}
-		data, _, result := read_at(parent, "registries.json", CONFIG_LIMIT)
+		data, meta, result := read_at(parent, "registries.json", CONFIG_LIMIT)
 		close_fd(parent)
 		if result == .Absent {
 			fmt.sbprintf(stamp, "no %s\n", dir)
 			continue
 		}
 		if result != .Found {return nil, "unreadable registry config"}
-		fmt.sbprintf(stamp, "%s %s\n", dir, string(data))
+		fmt.sbprintf(stamp, "%s %d %d %d %d %s\n", dir, meta.dev, meta.ino, meta.mtime, meta.mtime_ns, string(data))
 		v, ok := parse_json(data)
 		list, has := get(v, "registries")
 		if !ok || !has || list.kind != .Array {return nil, "invalid registry config"}
@@ -110,7 +110,7 @@ index_record :: proc(registry: string, x: Value) -> (r: view.Record, ok: bool) {
 }
 
 @(private)
-discover :: proc(config_root, home, wanted: string, records: ^[dynamic]view.Record, stamp: ^strings.Builder) -> string {
+discover :: proc(config_root, home, wanted: string, records: ^[dynamic]view.Record, stamp: ^strings.Builder, refreshed: ^Refresh = nil) -> string {
 	all, err := read_config(config_root, stamp)
 	if err != "" {return err}
 	selected, problem := reg.select_rows(all, wanted)
@@ -122,14 +122,18 @@ discover :: proc(config_root, home, wanted: string, records: ^[dynamic]view.Reco
 			if path == "" || path in visited {continue}
 			visited[path] = true
 			root, found := open_dir(path)
+			check_cache := refreshed != nil && path == candidates[2]
 			if found == .Absent {
+				if check_cache {return "registry evidence changed while reading"}
 				fmt.sbprintf(stamp, "absent %q\n", path)
 				continue
 			}
 			if found != .Found {return "unsupported registry root"}
 			data, meta, result := read_at(root, "registry-index.json", MANIFEST_LIMIT)
 			_, packages := stat_at(root, "packages")
+			cache_matches := !check_cache || sample_refresh_cache(refreshed, root, meta, data, result)
 			close_fd(root)
+			if !cache_matches {return "registry evidence changed while reading"}
 			if result == .Failed {return "unsupported registry root"}
 			if result == .Absent {
 				if packages != .Absent {return "unsupported registry root: packages without registry-index.json"}

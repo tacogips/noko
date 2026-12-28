@@ -181,6 +181,7 @@ Hits :: struct {
 	read:    u64, // aggregate index bytes
 	// lifetime: owned by the caller and outlives these hits. nil unless an offer is looked up.
 	watch:   ^Offer_Watch,
+	refreshed: ^Refresh, // borrowed through this evidence sample
 }
 
 // rows, indexed and matches grow together, so every match.ref names its row.
@@ -262,14 +263,18 @@ search_roots :: proc(config_root, home, wanted: string, h: ^Hits, stamp: ^string
 			if path == "" || path in visited {continue}
 			visited[path] = true
 			root, found := open_dir(path)
+			check_cache := h.refreshed != nil && path == candidates[2]
 			if found == .Absent {
+				if check_cache {return false, "registry evidence changed while reading"}
 				fmt.sbprintf(stamp, "absent %q\n", path)
 				continue
 			}
 			if found != .Found {return false, "unsupported registry root"}
 			data, meta, result := read_at(root, INDEX_FILE, MANIFEST_LIMIT)
 			_, packages := stat_at(root, "packages")
+			cache_matches := !check_cache || sample_refresh_cache(h.refreshed, root, meta, data, result)
 			close_fd(root)
+			if !cache_matches {return false, "registry evidence changed while reading"}
 			if result == .Failed {return false, "unsupported registry root"}
 			rows: []Value
 			if result == .Found {
@@ -354,9 +359,10 @@ search_sample :: proc(
 	stamp: ^strings.Builder,
 	name := "",
 	version := "",
+	refreshed: ^Refresh = nil,
 ) -> (sample: Sample, usable: bool, err: string) {
 	first: Hits
-	first.watch = watch
+	first.watch, first.refreshed = watch, refreshed
 	usable, err = search_roots(primary, home, wanted, &first, stamp)
 	if err != "" || !usable {return}
 	sample.selected = idx.select_matches(exact_matches(first.matches[:], first.rows[:], name, version), filter, limit)
@@ -364,7 +370,7 @@ search_sample :: proc(
 	if !all {return}
 	second: Hits
 	second.read = first.read
-	second.watch = watch
+	second.watch, second.refreshed = watch, refreshed
 	if _, failed := search_roots(other, home, wanted, &second, stamp); failed != "" {return sample, usable, failed}
 	base := len(sample.rows)
 	append(&sample.rows, ..second.rows[:])
@@ -436,13 +442,13 @@ count_json_value :: proc(size: ^int, v: Value) -> bool {
 }
 
 @(private)
-search_once :: proc(c: Command, cwd, home: string, limit: u64) -> (output, stamp, err: string) {
+search_once :: proc(c: Command, cwd, home: string, limit: u64, refreshed: ^Refresh = nil) -> (output, stamp, err: string) {
 	evidence := strings.builder_make()
 	primary, other := cwd, home
 	if c.scope == "user" {primary, other = home, cwd}
 	wanted := c.registry if c.has_registry else ""
 	filter := idx.Filter{c.operands[0] if len(c.operands) == 1 else "", c.tags, c.backends}
-	sample, usable, problem := search_sample(primary, other, home, wanted, filter, limit, c.all, nil, &evidence)
+	sample, usable, problem := search_sample(primary, other, home, wanted, filter, limit, c.all, nil, &evidence, refreshed = refreshed)
 	if problem != "" {return "", "", problem}
 	if !usable {return "", "", "no local registry roots found"}
 	selected, rows := sample.selected, sample.rows
@@ -459,21 +465,9 @@ search_once :: proc(c: Command, cwd, home: string, limit: u64) -> (output, stamp
 }
 
 @(private)
-run_search :: proc(c: Command, cwd, home: string) -> (int, string, string) {
-	if len(c.operands) > 1 {return failure("expected at most one query")}
-	if view.refresh_refused(c.refresh) {return failure("unsupported package option: --refresh")}
-	if c.scope != "project" && c.scope != "user" {return failure("scope must be project or user")}
-	limit := max(u64)
-	if c.has_limit {
-		ok: bool
-		limit, ok = parse_limit(c.limit)
-		if !ok {return failure("invalid limit")}
-	}
-	for list in ([][]string{c.operands, c.tags, c.backends}) {
-		for value in list {
-			if view.unsupported_case(value) {return failure("unsupported filter value")}
-		}
-	}
+run_search :: proc(c: Command, cwd, home: string, refreshed: ^Refresh = nil) -> (int, string, string) {
+	limit, validation := query_parameters(c)
+	if validation != "" {return failure(validation)}
 	if home == "" {return failure("home directory is unavailable")}
 
 	// Lists and builders lose data silently when an allocation fails, so neither
@@ -484,10 +478,10 @@ run_search :: proc(c: Command, cwd, home: string) -> (int, string, string) {
 	context.allocator = latch_allocator(&latch)
 	context.temp_allocator = context.allocator
 	again, problem: string
-	output, first, err := search_once(c, cwd, home, limit)
+	output, first, err := search_once(c, cwd, home, limit, refreshed)
 	if err == "" && !latch.failed {
 		interrupt_point("read")
-		_, again, problem = search_once(c, cwd, home, limit)
+		_, again, problem = search_once(c, cwd, home, limit, refreshed)
 	}
 	context.allocator = backing
 	context.temp_allocator = backing

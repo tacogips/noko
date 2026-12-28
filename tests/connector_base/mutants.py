@@ -567,9 +567,32 @@ def read_stub():
         evidence.equal((len(server.requests), len(calls)), (records, records), f"read_stub/{label}/logged")
 
 
+def write_stub():
+    """A large fixed-length response keeps each TLS write within its budget."""
+    body = bytes(range(256)) * 513
+    frames = []
+
+    class Conn:
+        def sendall(self, data):
+            evidence.require(len(data) <= 65536, "fixture exceeded its per-write budget")
+            frames.append(bytes(data))
+
+        def unwrap(self):
+            pass
+
+    server = object.__new__(check.Server)
+    server.requests, server.lock = [], threading.Lock()
+    server.arrived = None
+    server.script = [check.reply(body=body)]
+    server._answer(Conn(), {})
+    evidence.require(f"Content-Length: {len(body)}\r\n".encode() in frames[0], "response length")
+    evidence.equal(b"".join(frames[1:]), body, "response bytes")
+
+
 def main():
     evidence.self_test()
     read_stub()
+    write_stub()
     retry_stub()
     reap_stub()
     token_stub()

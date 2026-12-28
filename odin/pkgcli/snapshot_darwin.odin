@@ -9,6 +9,7 @@ import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import view "../pkgview"
 
 Snapshot_Workflow :: struct {
 	id, path: string, // path is the package-relative folder, "" for the root
@@ -18,6 +19,7 @@ Snapshot_Workflow :: struct {
 Snapshot :: struct {
 	name, version, digest: string,
 	dependencies:          []string, // sorted package names
+	requirements:          []view.Dependency, // typed selectors of the same manifest
 	workflows:             []Snapshot_Workflow, // sorted by id
 }
 
@@ -98,7 +100,18 @@ snapshot_copy :: proc(p: Package, allocator: runtime.Allocator) -> (s: Snapshot,
 	s.digest = copy_text(p.digest, allocator) or_return
 	names, names_err := make([]string, len(p.manifest.dependencies), allocator)
 	if names_err != nil {return}
-	for dependency, i in p.manifest.dependencies {names[i] = copy_text(dependency.name, allocator) or_return}
+	requirements, requirements_err := make([]view.Dependency, len(names), allocator)
+	if requirements_err != nil {return}
+	for dependency, i in p.manifest.dependencies {
+		names[i] = copy_text(dependency.name, allocator) or_return
+		requirements[i] = {
+			name = names[i],
+			kind = copy_text(dependency.kind, allocator) or_return,
+			registry = copy_text(dependency.registry, allocator) or_return,
+			branch = copy_text(dependency.branch, allocator) or_return,
+		}
+	}
+	s.requirements = requirements
 	slice.sort(names)
 	s.dependencies = names
 	s.workflows = copy_workflows(p.definitions, allocator) or_return

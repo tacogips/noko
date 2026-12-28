@@ -143,7 +143,11 @@ class Server:
                 conn.sendall(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
             conn.sendall(b"0\r\n\r\n")
         else:
-            conn.sendall(body)
+            # SSL_write applies the socket timeout to the whole supplied buffer.
+            # Bound each write so a large response can keep making progress.
+            with memoryview(body) as view:
+                for at in range(0, len(view), 65536):
+                    conn.sendall(view[at : at + 65536])
         try:
             conn.unwrap()
         except (OSError, ssl.SSLError, ValueError):

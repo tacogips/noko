@@ -7,6 +7,7 @@ package pkgstore_local
 
 import store "../../pkgstore"
 import reg "../../pkgregistry"
+import view "../../pkgview"
 
 // Parsed command input. Every string is borrowed for the call.
 Options :: struct {
@@ -14,6 +15,7 @@ Options :: struct {
 	target:          string, // source, package name or path, "" when absent
 	scope:           string, // "project", "user" or for sync "all"
 	locked:          bool,
+	authorize_registry: bool,
 	overwrite:       bool,
 	no_dependencies: bool,
 	dry_run:         bool,
@@ -48,6 +50,7 @@ Validated :: struct {
 Package_Snapshot :: struct {
 	using validated: Validated,
 	dependencies:    []string, // sorted
+	requirements:    []view.Dependency,
 	workflows:       []Workflow, // sorted by id
 }
 
@@ -94,6 +97,7 @@ Services :: struct {
 	// As github, also saying whether a failed download left a visible file. When
 	// set it is used instead of github. The bit needs no memory.
 	github_download: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> Download,
+	registry: reg.Service,
 }
 
 // Both streams are owned by the allocator given to run. When a stream could not

@@ -416,9 +416,11 @@ apply_changes :: proc(w: ^Work, store_fd: i32, admissions: Admissions, lock_fd: 
 		return "syncing the package store failed", .Undo
 	}
 	if !admissions_bound(store_fd, admissions) {return DETACHED, .Keep_Pending}
+	if release_problem := release_current(w); release_problem != "" {return release_problem, .Undo}
 	if plan.preserve_lock {return "", .Complete}
 	publication := Publication.Unpublished
 	rename := proceed(w, .Lock_Rename)
+	if release_problem := release_current(w); release_problem != "" {return release_problem, .Undo}
 	if !admissions_bound(store_fd, admissions) {return DETACHED, .Keep_Pending}
 	if rename {
 		binding := Binding{store = store_fd, admissions = admissions}
@@ -500,6 +502,7 @@ commit :: proc(w: ^Work, paths: Paths, plan: Plan) -> string {
 	}
 	if !admissions_bound(guard.store, admissions) {return "admission receipt directory changed"}
 	if !proceed(w, .Journal_Write) {return "writing the transaction journal failed"}
+	if release_problem := release_current(w); release_problem != "" {return release_problem}
 	if !admissions_bound(guard.store, admissions) {return "admission receipt directory changed"}
 	// Nothing is applied without a durable journal. A visible one stays and
 	// blocks the next writer.

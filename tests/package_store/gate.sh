@@ -12,6 +12,10 @@ python -B "$deps" odin/cmd/noko --require odin/pkgstore --require odin/pkgstore/
 python -B "$deps" odin/pkgstore/replay --require odin/pkgstore --require vendor/raven/quint-odin --forbid odin/cmd --forbid odin/pkgcli --forbid odin/pkgstore/local
 
 .raven/raven lean prove odin/pkgstore/proofs/Pkgstore.lean
+.raven/raven lean prove odin/pkgregistry/proofs/Acquisition.lean
+.raven/raven quint check odin/pkgregistry/acquisition.qnt
+quint run odin/pkgregistry/acquisition.qnt --invariant=safe --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
+quint test odin/pkgregistry/acquisition.qnt --match='Test$' --backend rust --seed=12345
 .raven/raven quint check odin/pkgstore/model.qnt
 quint run odin/pkgstore/model.qnt --main=model --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/traces"
@@ -49,3 +53,26 @@ for mode in $check_modes; do
   odin build odin/cmd/noko -vet -vet-packages:main,"$vetted" -o:"$mode" -out:"$work/$mode/noko"
 done
 python -B "$tests/cli.py" "$work/none/noko" ${check_release:+"$work/speed/noko"}
+
+for mode in $check_modes; do
+  odin build tests/package_github/registry_driver -vet -vet-packages:registry_driver -o:"$mode" -out:"$work/$mode/registry-driver"
+  python -B tests/package_github/registry_checks.py "$work/$mode/registry-driver" "$work/$mode/noko" "$work/$mode/registry-fixture"
+done
+
+for mutant in grant stale_index raw_pin; do
+  driver="$work/registry-$mutant"
+  odin build tests/package_github/registry_driver $check_plain -vet -vet-packages:registry_driver \
+    -define:PKG_REGISTRY_MUTANT="$mutant" -out:"$driver"
+  code=0
+  python -B tests/package_github/registry_checks.py "$driver" "$work/none/noko" "$work/registry-cut-$mutant" "$mutant" \
+    > "$work/registry-$mutant.log" 2>&1 || code=$?
+  cat "$work/registry-$mutant.log"
+  test "$code" -eq 1
+  case "$mutant" in
+    grant) grep -q "registry-index.json.*\[\]" "$work/registry-$mutant.log" ;;
+    stale_index) grep -q "detached directory not written" "$work/registry-$mutant.log" ;;
+    raw_pin) grep -q "package.*ci.*demo.*got (0, 1), want (1, 1)" "$work/registry-$mutant.log" ;;
+  esac
+  python -B tests/package_github/registry_checks.py "$work/none/registry-driver" "$work/none/noko" \
+    "$work/registry-clean-$mutant" "$mutant"
+done

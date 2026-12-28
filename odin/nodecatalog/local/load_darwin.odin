@@ -24,14 +24,21 @@ Front :: struct {
 	wrap: proc(ctx: rawptr, arena: mem.Allocator) -> mem.Allocator,
 }
 
+// A granted caller may bind the cache sample without providing a transport.
+Cache_Binding :: struct {
+	ctx: rawptr,
+	matches_directory: proc(ctx: rawptr, directory: posix.stat_t) -> bool,
+	matches: proc(ctx: rawptr, directory, file: posix.stat_t, data: string) -> bool,
+}
+
 // Resolve every selected source. The collector ends Complete or Failed and a
 // failed collector holds no rows. The caller releases it with nc.destroy.
-load :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, allocator := context.allocator) -> bool {
-	return load_through(c, request, roots, allocator, {})
+load :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, allocator := context.allocator, cache := Cache_Binding{}) -> bool {
+	return load_through(c, request, roots, allocator, {}, cache)
 }
 
 @(private)
-load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, allocator: mem.Allocator, front: Front) -> bool {
+load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, allocator: mem.Allocator, front: Front, cache := Cache_Binding{}) -> bool {
 	if !nc.begin(c, request, allocator) {
 		return false
 	}
@@ -61,7 +68,7 @@ load_through :: proc(c: ^nc.Collector, request: nc.Request, roots: Roots, alloca
 		}
 	}
 	if request.has_registry {
-		if err := load_registry(c, request.registry, roots, &total); err != .None {
+		if err := load_registry(c, request.registry, roots, &total, cache); err != .None {
 			return nc.fail(c, err)
 		}
 	}
@@ -123,16 +130,22 @@ load_document :: proc(dir: posix.FD, name: string, total: ^int, invalid: nc.Erro
 	if !found {
 		return {}, false, .None
 	}
+	doc = decode_document(data, invalid) or_return
+	return doc, true, .None
+}
+
+@(private)
+decode_document :: proc(data: string, invalid: nc.Error) -> (Value, nc.Error) {
 	value, parse_error := parse_json(data)
 	switch parse_error {
 	case .None:
-	case .Invalid: return {}, false, invalid
-	case .Limit:   return {}, false, .Limit
+	case .Invalid: return {}, invalid
+	case .Limit:   return {}, .Limit
 	}
 	if value.kind != .Object {
-		return {}, false, invalid
+		return {}, invalid
 	}
-	return value, true, .None
+	return value, .None
 }
 
 // An optional boolean declaration member.

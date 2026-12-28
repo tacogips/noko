@@ -30,6 +30,17 @@ noko package validate "$DIR"
 noko package list --scope project --output json
 ```
 
+## Registry reads
+
+Use `--refresh --registry ID --authorize-registry` with `search`, `list` or `status` to refresh
+one configured GitHub registry before the query. A cache miss alone does not start a refresh.
+
+Use `noko package install NAME --registry ID --authorize-registry` to acquire a release from
+the selected index when its package directory is absent. The lock records the release URL,
+archive SHA-256 and package tree digest. Use `ci NAME --authorize-registry` or
+`install NAME --locked --authorize-registry` to replay the locked archive, and
+`update NAME --authorize-registry` to select a new release from the same registry.
+
 ## Notes
 
 GRANT is `--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]`; an agent step

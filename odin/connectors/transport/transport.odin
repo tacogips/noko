@@ -26,6 +26,8 @@ cancel :: proc "contextless" (c: ^Cancel) {
 	if c != nil {sync.atomic_store(&c.flag, 1)}
 }
 
+cancelled :: proc "contextless" (c: ^Cancel) -> bool {return is_cancelled(c)}
+
 @(private)
 is_cancelled :: proc "contextless" (c: ^Cancel) -> bool {
 	return c != nil && sync.atomic_load(&c.flag) != 0
@@ -176,6 +178,7 @@ Request :: struct {
 	limits:          Limits,
 	stream:          http.Stream_Proc, // optional; receives only a 2xx body
 	stream_user:     rawptr,
+	whole:           bool, // a framed 200 without Content-Range
 	cancel:          ^Cancel, // may be nil
 	gzip:            bool, // asks for gzip and returns the body still compressed; the caller must bound the output
 	repeatable:      bool, // a POST that only reads and may be sent again, as a GET may
@@ -303,6 +306,7 @@ Hop_Ctx :: struct {
 	limits:      Limits,
 	stream:      http.Stream_Proc,
 	stream_user: rawptr,
+	whole: bool,
 	follow:      bool, // redirects are enabled
 	repeatable:  bool,
 	repeat_refused: bool,
@@ -365,6 +369,7 @@ decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 	c := (^Hop_Ctx)(user)
 	status := head.status
 	locations, encoded, after := 0, false, ""
+	range_header, lengths, encodings := false, 0, 0
 	gzipped := 0
 	location: string
 	for f in head.fields {
@@ -383,6 +388,12 @@ decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 			}
 		case fold_equal(f.name, "retry-after"):
 			after = http.trim_ows(f.value)
+		case fold_equal(f.name, "content-range"):
+			range_header = true
+		case fold_equal(f.name, "content-length"):
+			lengths += 1
+		case fold_equal(f.name, "transfer-encoding"):
+			encodings += 1
 		}
 	}
 	if c.follow && is_redirect(status) && locations > 0 {
@@ -419,6 +430,10 @@ decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 		return {action = .Reject}
 	}
 	if status < 200 || status >= 300 {return {action = .Memory, limit = c.limits.error_body}}
+	if c.whole && (status != 200 || range_header || lengths + encodings != 1) {
+		c.refusal = .Protocol
+		return {action = .Reject}
+	}
 	if c.stream != nil {return {action = .Stream, limit = c.limits.body, stream = stream_relay}}
 	if c.file >= 0 {
 		return {action = .File, limit = c.limits.body, region = {fd = c.file, offset = 0, length = c.limits.body}}
@@ -537,7 +552,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 	defer free_with(ctx, c.allocator)
 	ctx.client, ctx.cancel, ctx.limits = c, r.cancel, limits
 	ctx.total_end = now_ns() + i64(limits.total)
-	ctx.gzip = r.gzip
+	ctx.gzip, ctx.whole = r.gzip, r.whole
 	ctx.file, ctx.stream, ctx.stream_user = file, r.stream, r.stream_user
 	ctx.follow = limits.redirects > 0
 	ctx.repeatable = r.method == .GET || r.method == .HEAD || r.idempotency_key != "" || r.repeatable

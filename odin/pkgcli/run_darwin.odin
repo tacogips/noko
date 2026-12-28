@@ -7,6 +7,7 @@ import vmem "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import view "../pkgview"
+import reg "../pkgregistry"
 
 @(private)
 join :: proc(base, rel: string) -> string {
@@ -118,7 +119,7 @@ Evidence :: struct {
 
 // One complete read of every selected scope and its discovery inputs.
 @(private)
-collect :: proc(c: Command, cwd, home: string) -> (e: Evidence, err: string) {
+collect :: proc(c: Command, cwd, home: string, refreshed: ^Refresh = nil) -> (e: Evidence, err: string) {
 	scopes := []string{"project", "user"} if c.all else []string{c.scope}
 	filtered := len(c.tags) > 0 || len(c.backends) > 0 || c.has_registry
 	name := c.operands[0] if len(c.operands) == 1 else ""
@@ -134,7 +135,7 @@ collect :: proc(c: Command, cwd, home: string) -> (e: Evidence, err: string) {
 		members: []string
 		if filtered && captured.present {
 			records := make([dynamic]view.Record)
-			if problem := discover(config_root, home, c.registry, &records, &stamp); problem != "" {return e, problem}
+			if problem := discover(config_root, home, c.registry, &records, &stamp, refreshed); problem != "" {return e, problem}
 			for r in records {
 				for list in ([][]string{r.tags, r.backends}) {
 					for value in list {
@@ -150,32 +151,43 @@ collect :: proc(c: Command, cwd, home: string) -> (e: Evidence, err: string) {
 }
 
 @(private)
-run_read :: proc(c: Command, cwd, home: string) -> (int, string, string) {
-	if len(c.operands) > (1 if c.verb == .Status else 0) {return failure("unexpected package argument")}
-	if view.refresh_refused(c.refresh) {return failure("unsupported package option: --refresh")}
-	if c.scope != "project" && c.scope != "user" {return failure("scope must be project or user")}
-	limit := max(u64)
+query_parameters :: proc(c: Command) -> (limit: u64, problem: string) {
+	if c.verb == .Search {
+		if len(c.operands) > 1 {return 0, "expected at most one query"}
+	} else if len(c.operands) > (1 if c.verb == .Status else 0) {
+		return 0, "unexpected package argument"
+	}
+	if view.refresh_refused(c.refresh) {return 0, "unsupported package option: --refresh"}
+	if c.scope != "project" && c.scope != "user" {return 0, "scope must be project or user"}
+	limit = max(u64)
 	if c.has_limit {
 		ok: bool
 		limit, ok = parse_limit(c.limit)
-		if !ok {return failure("invalid limit")}
+		if !ok {return 0, "invalid limit"}
 	}
-	for list in ([][]string{c.tags, c.backends}) {
+	for list in ([][]string{c.operands if c.verb == .Search else nil, c.tags, c.backends}) {
 		for value in list {
-			if view.unsupported_case(value) {return failure("unsupported filter value")}
+			if view.unsupported_case(value) {return 0, "unsupported filter value"}
 		}
 	}
+	return
+}
+
+@(private)
+run_read :: proc(c: Command, cwd, home: string, refreshed: ^Refresh = nil) -> (int, string, string) {
+	limit, validation := query_parameters(c)
+	if validation != "" {return failure(validation)}
 	// Rows, evidence and the printed text are lost silently when an allocation
 	// fails, so neither sample is compared or printed once one did.
 	// lifetime: latch is this frame; only strings in the backing allocator leave.
 	latch := Latch{backing = context.allocator}
 	context.allocator = latch_allocator(&latch)
 	context.temp_allocator = context.allocator
-	first, err := collect(c, cwd, home)
+	first, err := collect(c, cwd, home, refreshed)
 	if latch.failed {return memory_failure()}
 	if err != "" {return failure(err)}
 	interrupt_point("read")
-	again, problem := collect(c, cwd, home)
+	again, problem := collect(c, cwd, home, refreshed)
 	if latch.failed {return memory_failure()}
 	if problem != "" {return failure(problem)}
 	reason: view.Reason = .None if first.stamp == again.stamp else .Evidence_Changed
@@ -206,8 +218,22 @@ run_read :: proc(c: Command, cwd, home: string) -> (int, string, string) {
 }
 
 @(private)
-execute :: proc(args: []string, cwd, home: string) -> (int, string, string) {
+execute :: proc(args: []string, cwd, home: string, service := reg.Service{}) -> (int, string, string) {
+	for arg in args {
+		if arg == "--authorize-registry" || strings.has_prefix(arg, "--authorize-registry=") {
+			for candidate in args {
+				if candidate == "--help" || candidate == "-h" {return 0, USAGE, ""}
+			}
+			break
+		}
+	}
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
 	c, usage := parse_command(args)
+	context.allocator = latch.backing
+	context.temp_allocator = latch.backing
+	if latch.failed {return memory_failure()}
 	if usage != "" {return 2, "", fmt.aprintf("package: %s\n", usage)}
 	if c.help {return 0, USAGE, ""}
 	if c.verb == .Unsupported {return failure(fmt.aprintf("unsupported package operation: %s", args[0]))}
@@ -216,6 +242,34 @@ execute :: proc(args: []string, cwd, home: string) -> (int, string, string) {
 	user := ""
 	if strings.has_prefix(home, "/") {
 		if resolved, found := real_path(home); found {user = resolved}
+	}
+	when reg.ACQUISITION_MUTANT == "grant" {
+		c.authorize_registry ||= c.refresh && c.has_registry
+	}
+	if c.authorize_registry {
+		if !c.refresh || !c.has_registry || !view.valid_registry_id(c.registry) {
+			return failure("registry refresh requires --refresh and a configured --registry ID")
+		}
+		local := c
+		local.refresh = false
+		if _, invalid := query_parameters(local); invalid != "" {return failure(invalid)}
+		roots := [2]string{user if c.scope == "user" else root, root if c.scope == "user" else user}
+		transaction: Refresh
+		defer refresh_close(&transaction)
+		selected := roots[:2 if c.all else 1]
+		if problem := refresh_begin(&transaction, selected, home, c.registry, service); problem != "" {
+			return failure(problem)
+		}
+		code: int
+		out, err: string
+		if c.verb == .Search {
+			code, out, err = run_search(local, root, user, &transaction)
+		} else {
+			code, out, err = run_read(local, root, user, &transaction)
+		}
+		if code != 0 {return code, out, err}
+		if !refresh_current(&transaction) {return failure("registry evidence changed while reading")}
+		return code, out, err
 	}
 	switch c.verb {
 	case .Init: return run_init(c, root)
@@ -235,12 +289,16 @@ execute :: proc(args: []string, cwd, home: string) -> (int, string, string) {
 
 // args starts with the verb. cwd and home are borrowed for this call only.
 run :: proc(args: []string, cwd, home: string, allocator := context.allocator) -> Outcome {
+	return run_with_registry(args, cwd, home, {}, allocator)
+}
+
+run_with_registry :: proc(args: []string, cwd, home: string, service: reg.Service, allocator := context.allocator) -> Outcome {
 	arena: vmem.Arena
 	if vmem.arena_init_growing(&arena) != nil {return Outcome{code = 1}}
 	defer vmem.arena_destroy(&arena)
 	context.allocator = vmem.arena_allocator(&arena)
 	context.temp_allocator = context.allocator
-	code, out, err := execute(args, cwd, home)
+	code, out, err := execute(args, cwd, home, service)
 	return owned(code, out, err, allocator)
 }
 
@@ -256,14 +314,14 @@ write_all :: proc(fd: i32, text: string) -> bool {
 	return true
 }
 
-process_main :: proc(args: []string) -> int {
+process_main :: proc(args: []string, service := reg.Service{}) -> int {
 	buf: [posix.PATH_MAX]u8
 	if posix.getcwd(raw_data(buf[:]), len(buf)) == nil {
 		write_all(2, "package: cannot resolve the working directory\n")
 		return 1
 	}
 	home := string(posix.getenv("HOME"))
-	o := run(args, string(cstring(raw_data(buf[:]))), home)
+	o := run_with_registry(args, string(cstring(raw_data(buf[:]))), home, service)
 	defer outcome_destroy(&o)
 	if !write_all(1, o.out) {
 		write_all(2, "package: writing the result failed\n")

@@ -25,7 +25,7 @@ Command :: struct {
 	verb:                              Verb,
 	operands:                          []string,
 	json, overwrite, all, refresh:     bool,
-	help:                              bool,
+	help, authorize_registry:          bool,
 	package_name, scope, registry:     string,
 	limit:                             string,
 	has_name, has_registry, has_limit: bool,
@@ -138,7 +138,7 @@ parse_command :: proc(args: []string) -> (c: Command, usage: string) {
 		case "registry": known = reading || configured || publishing
 		case "registry-local-path", "package-id", "branch", "pr-base": known = publishing
 		case "dry-run", "yes", "create-pr": known, boolean = publishing, true
-		case "all", "refresh": known, boolean = reading, true
+		case "all", "refresh", "authorize-registry": known, boolean = reading, true
 		case "destination": known = configured || c.verb == .Pack
 		case "registry-url": known = configured
 		case "check": known, boolean = configured, true
@@ -173,6 +173,7 @@ parse_command :: proc(args: []string) -> (c: Command, usage: string) {
 		case "backend": append(&backends, value)
 		case "all": c.all = true
 		case "refresh": c.refresh = true
+		case "authorize-registry": c.authorize_registry = true
 		case "destination": c.destination, c.has_destination = value, true
 		case "registry-url": c.registry_url, c.has_url = value, true
 		case "check": c.check = true

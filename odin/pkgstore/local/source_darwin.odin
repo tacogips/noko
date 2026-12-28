@@ -20,6 +20,7 @@ import view "../../pkgview"
 Tree_Info :: struct {
 	name, version: string,
 	dependencies:  []string,
+	requirements: []view.Dependency,
 	workflows:     []Workflow, // sorted by id
 }
 
@@ -29,7 +30,7 @@ Candidate :: struct {
 	digest:                    string,
 	tree:                      string, // directory holding the validated files
 	source_kind, reference:    string,
-	registry:                  string,
+	registry, archive_digest:  string,
 	revision, branch:          string, // of a GitHub source, "" otherwise
 }
 
@@ -78,6 +79,7 @@ Work :: struct {
 	services:  Services,
 	stages:    [dynamic]Stage,
 	fetched:   [dynamic]Fetched,
+	release: Release_Evidence,
 	strict:    Strict,
 	probe:     Probe,
 	committed: bool, // the store, a destination or the database changed
@@ -150,16 +152,22 @@ read_tree :: proc(tree: string) -> (info: Tree_Info, err: string) {
 	if problem != "" {return info, problem}
 	info.name, info.version = text_member(manifest, "name"), text_member(manifest, "version")
 	dependencies := make([dynamic]string)
+	requirements := make([dynamic]view.Dependency)
 	if listed, has := manifest["dependencies"].(json.Array); has {
 		for item in listed {
+			need: view.Dependency
 			#partial switch x in item {
-			case json.String: append(&dependencies, x)
-			case json.Object: append(&dependencies, text_member(x, "packageId"))
+			case json.String: need.name = x
+			case json.Object: need = {text_member(x, "packageId"), text_member(x, "kind"),
+			                         text_member(x, "registry"), text_member(x, "branch")}
+			case: continue
 			}
+			if _, err := append(&dependencies, need.name); err != nil {return info, OUT_OF_MEMORY}
+			if _, err := append(&requirements, need); err != nil {return info, OUT_OF_MEMORY}
 		}
 	}
 	slice.sort(dependencies[:])
-	info.dependencies = dependencies[:]
+	info.dependencies, info.requirements = dependencies[:], requirements[:]
 	workflows := make([dynamic]Workflow)
 	for directory in selections(manifest) {
 		path := join(tree, DEFINITION_NAME) if directory == "" else join(join(tree, directory), DEFINITION_NAME)
@@ -181,7 +189,7 @@ admit_directory :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidat
 		if refused != "" {return c, refused}
 		if !complete(w) {return c, OUT_OF_MEMORY}
 		if taken.name == "" || taken.version == "" || taken.digest == "" || len(taken.workflows) == 0 {return c, UNREADABLE_VALIDATION}
-		c.info = {taken.name, taken.version, taken.dependencies, taken.workflows}
+		c.info = {taken.name, taken.version, taken.dependencies, taken.requirements, taken.workflows}
 		c.digest, c.tree = taken.digest, path
 		c.source_kind, c.reference = kind, reference
 		return c, ""
@@ -239,6 +247,7 @@ archive_read :: proc(data: rawptr, offset: u64, into: []u8) -> bool {
 	for done < len(into) {
 		rest := len(into) - done
 		n := posix.pread(posix.FD(file.fd), raw_data(into[done:]), uint(rest), posix.off_t(offset + u64(done)))
+		if n < 0 && posix.errno() == .EINTR {continue}
 		if n <= 0 {return false}
 		done += int(n)
 	}
@@ -284,16 +293,41 @@ extract_entry :: proc(root: string, source: zip.Source, e: zip.Entry) -> bool {
 
 // Extract into private staging and admit the package root it holds.
 @(private)
-admit_archive :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate, err: string) {
-	bad := "invalid package archive"
+admit_archive :: proc(w: ^Work, path, kind, reference: string, expected_wire := "", record_wire := false) -> (c: Candidate, err: string) {
 	b: Path_Buffer
 	fd := i32(posix.open(cstr(path, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return c, "cannot open package archive"}
-	defer close_fd(fd)
-	s: posix.stat_t
-	if posix.fstat(posix.FD(fd), &s) != .OK || !is_reg(meta_of(s)) {return c, "cannot open package archive"}
+	s, good := release_file_meta(fd)
+	if !good || !is_reg(s) {
+		close_fd(fd)
+		return c, "cannot open package archive"
+	}
+	candidate, problem := admit_archive_source(w, fd, s, kind, reference, expected_wire, record_wire)
+	if posix.close(posix.FD(fd)) != .OK {return c, "cannot close package archive"}
+	return candidate, problem
+}
+
+@(private)
+admit_archive_source :: proc(w: ^Work, fd: i32, before: Meta, kind, reference, expected_wire: string, record_wire: bool) -> (Candidate, string) {
+	if !record_wire {return admit_archive_fd(w, fd, before.size, kind, reference)}
+	source := Archive_File{fd}
+	wire := hash_archive(&source, before.size, {})
+	if wire == "" || (expected_wire != "" && wire != expected_wire) {return {}, "package archive digest mismatch"}
+	c, problem := admit_archive_fd(w, fd, before.size, kind, reference)
+	if problem != "" {return {}, problem}
+	after, good := release_file_meta(fd)
+	if !good || after != before || hash_archive(&source, after.size, {}) != wire {
+		return {}, "package archive changed during admission"
+	}
+	c.archive_digest = wire
+	return c, ""
+}
+
+@(private)
+admit_archive_fd :: proc(w: ^Work, fd: i32, size: u64, kind, reference: string) -> (c: Candidate, err: string) {
+	bad := "invalid package archive"
 	file := Archive_File{fd}
-	source := zip.Source{&file, archive_read, meta_of(s).size}
+	source := zip.Source{&file, archive_read, size}
 	entries, parsed := zip.read_entries(source, ENTRY_LIMIT)
 	if !parsed {return c, bad}
 	// Before staging: what package validate refuses is refused here too.
@@ -354,9 +388,18 @@ Registry_Root :: struct {
 
 // Configured registry rows of one scope. A missing file means no rows.
 @(private)
-registry_rows :: proc(config_root: string) -> ([]reg.Row, string) {
+registry_rows :: proc(config_root: string, authorized := false, evidence: ^Release_Evidence = nil) -> ([]reg.Row, string) {
 	for directory in ([]string{".noko/workflow-packages", ".riela/workflow-packages"}) {
-		data, result := read_path(join(join(config_root, directory), "registries.json"))
+		path := join(join(config_root, directory), "registries.json")
+		data: []byte
+		result: Stat_Result
+		if authorized {
+			sample := release_sample(path, true)
+			data, result = sample.bytes, sample.state
+			if problem := remember_release(evidence, sample); problem != "" {return nil, problem}
+		} else {
+			data, result = read_path(path)
+		}
 		if result == .Absent {continue}
 		if result != .Found {return nil, "unreadable registry config"}
 		root, ok := parse_document(data)
@@ -367,10 +410,25 @@ registry_rows :: proc(config_root: string) -> ([]reg.Row, string) {
 			o, is_object := item.(json.Object)
 			if !is_object {return nil, "invalid registry config"}
 			row := reg.Row{id = text_member(o, "id"), url = text_member(o, "url"), branch = text_member(o, "defaultBranch")}
+			if authorized {
+				for key in ([]string{"id", "url", "defaultBranch", "localPath", "registeredAt", "updatedAt"}) {
+					value, has := o[key]
+					if !has {continue}
+					if _, text := value.(json.String); !text {
+						if _, null := value.(json.Null); !null {return nil, "invalid registry config"}
+					}
+				}
+				if branch, has := o["defaultBranch"].(json.String); has && branch == "" {
+					return nil, "invalid registry branch"
+				}
+			}
 			if row.branch == "" {row.branch = reg.DEFAULT_BRANCH}
 			row.local = text_member(o, "localPath")
 			row.has_local = row.local != ""
-			append(&rows, row)
+			if authorized {
+				if _, _, valid := reg.repository(row); !valid {return nil, "invalid registry config"}
+			}
+			if _, err := append(&rows, row); err != nil {return nil, OUT_OF_MEMORY}
 		}
 		if problem := reg.problem(rows[:]); problem != "" {return nil, problem}
 		return rows[:], ""

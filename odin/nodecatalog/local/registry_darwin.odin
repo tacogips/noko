@@ -4,6 +4,7 @@ package nodecataloglocal
 
 import nc ".."
 import "core:strings"
+import "core:mem/virtual"
 import "core:sys/posix"
 
 INDEX_NAME :: "registry-index.json"
@@ -194,7 +195,7 @@ add_index :: proc(c: ^nc.Collector, registry: string, doc: Value) -> nc.Error {
 }
 
 @(private)
-load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^int) -> nc.Error {
+load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^int, cache := Cache_Binding{}) -> nc.Error {
 	if !strings.has_prefix(roots.cwd, "/") {
 		return .Io
 	}
@@ -237,13 +238,18 @@ load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^in
 	sources := 0
 	candidate_loop: for path in candidates[:count] {
 		dir, found := open_root(path, false) or_return
+		check_cache := cache.matches != nil && path == cached
 		if !found {
+			if check_cache {return .Io}
 			continue
 		}
 		defer posix.close(dir)
 		identity: posix.stat_t
 		if posix.fstat(dir, &identity) != .OK {
 			return .Io
+		}
+		if cache.matches != nil && cache.matches_directory != nil && cache.matches_directory(cache.ctx, identity) {
+			check_cache = true
 		}
 		for earlier in visited[:seen] {
 			if earlier.st_dev == identity.st_dev && earlier.st_ino == identity.st_ino {
@@ -257,14 +263,17 @@ load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^in
 			if !regular {
 				return .Invalid_Registry_Index
 			}
-			index, has := load_document(dir, INDEX_NAME, total, .Invalid_Registry_Index) or_return
-			if !has {
+			file: posix.stat_t
+			bytes, has := read_file(dir, INDEX_NAME, total, identity = &file) or_return
+			if !has || (check_cache && !cache.matches(cache.ctx, identity, file, bytes)) {
 				return .Io
 			}
+			index := decode_document(bytes, .Invalid_Registry_Index) or_return
 			add_index(c, registry.id, index) or_return
 			sources += 1
 			continue
 		}
+		if check_cache {return .Io}
 		st, has_packages := stat_name(dir, "packages") or_return
 		if has_packages {
 			if !posix.S_ISDIR(st.st_mode) {
@@ -278,4 +287,41 @@ load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^in
 		return .Registry_Unavailable
 	}
 	return .None
+}
+
+// Validate the same project configuration that load_registry will consume.
+preflight_registry :: proc(roots: Roots, id: string) -> nc.Error {
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {return .Out_Of_Memory}
+	defer virtual.arena_destroy(&arena)
+	context.allocator = virtual.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	cwd, present, err := open_root(roots.cwd, true)
+	if err != .None {return err}
+	if !present {return .Io}
+	defer posix.close(cwd)
+	total := 0
+	doc, configured, problem := read_config(cwd, &total)
+	if problem != .None {return problem}
+	if !configured {return .Unknown_Registry}
+	_, selection := select_registry(doc, id)
+	return selection
+}
+
+// Decode the fetched index with the ordinary node collector, prior to any
+// cache publication. The caller owns the temporary allocation arena.
+preflight_index :: proc(id: string, bytes: []byte) -> nc.Error {
+	if len(bytes) > MAX_FILE_BYTES {return .Limit}
+	doc, err := parse_json(string(bytes))
+	switch err {
+	case .Invalid: return .Invalid_Registry_Index
+	case .Limit: return .Limit
+	case .None:
+	}
+	collector: nc.Collector
+	defer nc.destroy(&collector)
+	if !nc.begin(&collector, {action = .List, registry = id, has_registry = true}) {
+		return collector.error
+	}
+	return add_index(&collector, id, doc)
 }

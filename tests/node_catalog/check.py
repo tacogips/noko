@@ -40,6 +40,29 @@ def grouping():
     require(guards.index(INSTALL_GUARD) == guards.index(RUN_GUARD) + 1 == guards.index(QUERY_GUARD) + 2, "the node family is one group")
 
 
+def registry_refresh(fixture, origin, path, grant, reply):
+    for action in ("list", "search"):
+        command = ("node", action, "new", "--registry", "main", "--output", "json")
+        before = fixture.cache.read_bytes()
+        fixture.expect([], *command, "--refresh", code=1, production=True)
+        fixture.expect([], *command, "--refresh", code=1)
+        require(fixture.cache.read_bytes() == before, "offline node query touched the index")
+        body = fixture.body(fixture.record("new"))
+        fixture.responses[origin, path] = reply(200, body)
+        out, err = fixture.expect([(origin, path)], *command, "--refresh", grant)
+        require(json.loads(out) == {"nodes": ["new"]} and not err, (action, out, err))
+        require(fixture.cache.read_bytes() == body, "node query did not publish its index")
+        out, err = fixture.expect([], *command, production=True)
+        require(json.loads(out) == {"nodes": ["new"]} and not err, (action, out, err))
+        out, err = fixture.expect([], "node", "run", "new", code=2, production=True)
+        require(out == "" and "unsupported execution request" in err, (out, err))
+        excessive = b"x" * (1024 * 1024 + 1)
+        for frame in (reply(200, excessive), reply(200, excessive, chunked=True)):
+            fixture.responses[origin, path] = frame
+            fixture.expect([(origin, path)], *command, "--refresh", grant, code=1)
+            require(fixture.cache.read_bytes() == body, "oversized node index replaced cache")
+
+
 def main():
     work, noko = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     grouping()

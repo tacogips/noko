@@ -20,7 +20,9 @@ noko node run "$NODE" --variables "$VARIABLES"
 
 ## Notes
 
-`list` and `search` are offline queries. `install` writes a plugin. `run` executes a built-in node;
+`list` and `search` use local sources by default. Add `--refresh --registry ID --authorize-registry`
+to refresh one configured GitHub registry before the query. Workflow IDs from the returned
+index are metadata. `install` writes a plugin. `run` executes a built-in node;
 its options are in `noko node run --help` and `noko rrun --help`. `noko node install --help` and `noko node search --help` print
 their forms. The bare word `node` has no help form.
 Exit 0 success, 1 failure, 2 usage. See `noko help plugin` and `noko help rrun`.

@@ -123,9 +123,18 @@ class Host:
 
 def usage(host):
     for args in (("install",), ("remove",), ("sync", "extra"), ("run",), ("ci", "--bogus"),
-                 ("update", "a", "--output", "table")):
+                 ("update", "a", "--output", "table"), ("sync", "--authorize-registry"),
+                 ("install", "demo", "--authorize-registry=true"),
+                 ("ci", "demo", "--authorize-registry", "--authorize-registry")):
         code, stdout, stderr = host.run(*args)
         check(code == 2 and stdout == "" and stderr.startswith("package: "), f"usage {args}: {code} {stderr!r}")
+    for args in (("install", "demo"), ("ci",), ("install", "https://github.com/owner/repo"),
+                 ("update", "demo", "--local-path", "other")):
+        host.refused("registry acquisition requires a named package and an authorized registry",
+                     *args, "--authorize-registry")
+    for grant in ("--authorize-registry", "--authorize-registry=true"):
+        check(host.ok("ci", grant, "--bad", "--help").startswith("Usage: noko package install"),
+              "release grant help wins")
     host.ok("sync", out="no package stores found to sync\n")
     host.ok("sync", "--output", "json", out='{"ok":true,"scopes":[]}\n')
     host.refused("scope must be user, project, or all", "sync", "--scope", "global")
@@ -335,6 +344,19 @@ def archives_and_ephemeral(host):
 
     host.ok("install", str(archive), out=f"installed single 1.0.0 {digest}\n")
     check(host.locked()["single"]["source"]["kind"] == "Archive", "archive source")
+
+    # Imported Noko lockfiles can carry wire pins for local archives.
+    wire = archive.read_bytes()
+    lock = json.loads(host.lockfile.read_bytes())
+    lock["packages"]["single"]["source"].update(
+        archiveDigestAlgorithm="sha256", archiveDigest="sha256:" + hashlib.sha256(wire).hexdigest())
+    legacy = compact(lock).encode()
+    write(host.lockfile, legacy)
+    host.ok("ci", "single", out=f"replayed single 1.0.0 {digest}\n")
+    check(host.lockfile.read_bytes() == legacy, "local archive replay preserves raw pin")
+    write(archive, wire + b"changed")
+    host.refused("package archive digest mismatch", "ci", "single")
+    write(archive, wire)
 
     host.ok("install", str(source), "--scope", "user", out=f"installed single 1.0.0 {digest}\n")
     check((host.home / ".noko" / "noko-lock.json").exists(), "user lockfile")

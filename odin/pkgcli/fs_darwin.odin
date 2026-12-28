@@ -154,17 +154,22 @@ read_at :: proc(dir: i32, name: string, limit: u64) -> (data: []u8, meta: Meta, 
 	m, ok := fd_meta(fd)
 	if !ok || !is_reg(m) || m.size > limit {return nil, {}, .Failed}
 	size := int(m.size)
-	buf := make([]u8, size + 1)
+	buf, alloc_error := make([]u8, size + 1)
+	if alloc_error != nil {return nil, {}, .Failed}
 	done := 0
 	for done < len(buf) {
 		want := len(buf) - done
 		n := posix.read(posix.FD(fd), raw_data(buf[done:]), uint(want))
+		if n < 0 && posix.errno() == .EINTR {continue}
 		if n < 0 {return nil, {}, .Failed}
 		if n == 0 {break}
 		done += int(n)
 	}
 	after, aok := fd_meta(fd)
 	if done != size || !aok || after != m {return nil, {}, .Failed}
+	closed := posix.close(posix.FD(fd)) == .OK
+	fd = -1
+	if !closed {return nil, {}, .Failed}
 	return buf[:size], m, .Found
 }
 

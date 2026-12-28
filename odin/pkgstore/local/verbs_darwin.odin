@@ -119,6 +119,12 @@ ADMITTED_KIND :: "workflow"
 root_candidate :: proc(w: ^Work, o: Options, paths: Paths) -> (c: Candidate, err: string) {
 	if w.observed != nil {return observed_candidate(w, o, paths)}
 	if o.target == "" {return c, "expected one package source"}
+	if o.authorize_registry {
+		candidate, found, refused := release_discover(w, paths, o.registry, o.target)
+		if refused != "" {return c, refused}
+		if !found {return c, "package not found in selected registry"}
+		return candidate, ""
+	}
 	if remote_source(o.target) {
 		source, ok := reg.parse_github(o.target)
 		if !ok {return c, "invalid GitHub package URL"}
@@ -157,6 +163,17 @@ remote_refusal :: proc(w: ^Work, o: Options, paths: Paths) -> string {
 // command names the verb in the report: "install" or "checkout".
 @(private)
 install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
+	before_release: Lockfile
+	if o.authorize_registry {
+		if journal_pending(paths) {return refuse("package store has an interrupted transaction")}
+		before, err := read_lockfile(paths.lock_root)
+		if err != "" {return refuse(err)}
+		before_release = before
+		if !complete(w) {return refuse(OUT_OF_MEMORY)}
+		if _, installed := find_entry(before, o.target); installed && !o.overwrite {
+			return refuse(fmt.aprintf("package %s is already installed; use --overwrite", o.target))
+		}
+	}
 	if remote_source(o.target) {
 		if refused := remote_refusal(w, o, paths); refused != "" {return refuse(refused)}
 	}
@@ -165,7 +182,13 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 	if journal_pending(paths) {return refuse("package store has an interrupted transaction")}
 	lock, lock_problem := read_lockfile(paths.lock_root)
 	if lock_problem != "" {return refuse(lock_problem)}
+	if o.authorize_registry && (lock.name != before_release.name || string(lock.bytes) != string(before_release.bytes)) {
+		return refuse("package store changed; retry")
+	}
 
+	if o.authorize_registry && !o.no_dependencies && !locked_dependency_agrees(root, lock) {
+		return refuse("locked dependency does not match its registry selector")
+	}
 	acquired := make([dynamic]Candidate)
 	if n, err := append(&acquired, root); err != nil || n != 1 {return refuse("cannot allocate install plan")}
 	if !o.no_dependencies {
@@ -173,7 +196,9 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 		if n, err := append(&nodes, store.Node{root.name, root.dependencies}); err != nil || n != 1 {return refuse("cannot allocate install plan")}
 		queue := make([dynamic]string)
 		if n, err := append(&queue, ..root.dependencies); err != nil || n != len(root.dependencies) {return refuse("cannot allocate install plan")}
-		roots, roots_problem := registry_roots(w, o, config_root(w.env, paths.scope))
+		roots: []Registry_Root
+		roots_problem: string
+		if !o.authorize_registry {roots, roots_problem = registry_roots(w, o, config_root(w.env, paths.scope))}
 		for at := 0; at < len(queue); at += 1 {
 			name := queue[at]
 			known := false
@@ -189,9 +214,19 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 				continue
 			}
 			if roots_problem != "" {return refuse(roots_problem)}
-			found, listed, refused := discover(w, roots, name)
+			found: Candidate
+			listed: bool
+			refused: string
+			if o.authorize_registry {
+				found, listed, refused = release_discover(w, paths, o.registry, name)
+			} else {
+				found, listed, refused = discover(w, roots, name)
+			}
 			if refused != "" {return refuse(refused)}
 			if !listed {return refuse(fmt.aprintf("missing dependency: %s", name))}
+			if o.authorize_registry && !locked_dependency_agrees(found, lock) {
+				return refuse("locked dependency does not match its registry selector")
+			}
 			if n, err := append(&acquired, found); err != nil || n != 1 {return refuse("cannot allocate install plan")}
 			if n, err := append(&nodes, store.Node{name, found.dependencies}); err != nil || n != 1 {return refuse("cannot allocate install plan")}
 			if n, err := append(&queue, ..found.dependencies); err != nil || n != len(found.dependencies) {return refuse("cannot allocate install plan")}
@@ -223,7 +258,7 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 	entries, entry_err := make([]Entry, len(acquired))
 	if entry_err != nil {return refuse("cannot allocate install plan")}
 	for c, i in acquired {
-		e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch)
+		e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch, c.archive_digest)
 		upserts[i] = Upsert{c, e, .Replace if c.name == root.name && installed else .Create}
 		entries[i] = e
 	}
@@ -236,6 +271,7 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 // Whether typed names the locked source of e.
 @(private)
 names_source :: proc(w: ^Work, e: Entry, typed: string) -> bool {
+	if registry_release(e) {return typed == e.reference}
 	if e.source_kind == KIND_GITHUB {
 		source, ok := reg.parse_github(typed)
 		return ok && reg.github_reference(source) == e.reference
@@ -265,11 +301,20 @@ selectors_agree :: proc(w: ^Work, o: Options, paths: Paths, e: Entry) -> bool {
 // commit of a GitHub source; otherwise the newest commit of its branch.
 @(private)
 reacquire :: proc(w: ^Work, paths: Paths, e: Entry, pinned: bool) -> (c: Candidate, err: string) {
+	if registry_release(e) {
+		request := reg.locked_release(e.registry, e.name, e.version, e.reference, e.archive_digest, w.release.generation)
+		candidate, problem := acquire_release(w, request)
+		if problem == "" && !authorized_dependencies(candidate, request.row, true) {
+			return {}, "dependency is outside the registry grant"
+		}
+		return candidate, problem
+	}
 	switch e.source_kind {
 	case KIND_SOURCE, KIND_REGISTRY:
 		c, err = admit_directory(w, e.reference, e.source_kind, e.reference)
 	case KIND_ARCHIVE:
-		c, err = admit_archive(w, e.reference, e.source_kind, e.reference)
+		c, err = admit_archive(w, e.reference, e.source_kind, e.reference,
+		                       e.archive_digest if pinned else "", e.archive_digest != "")
 	case KIND_INSTALLED:
 		// Staging replaces the tree, so copy it aside before admission.
 		stage, made := new_stage(w)
@@ -373,6 +418,21 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 		if !selectors_agree(w, o, paths, e) {return refuse(fmt.aprintf("package ci lock mismatch for %s", e.name))}
 	}
 
+	grant_id := ""
+	if e, valid := find_entry(lock, target); o.authorize_registry && valid && registry_release(e) {
+		grant_id = e.registry
+	}
+	if o.authorize_registry && grant_id == "" {return refuse("registry replay requires a targeted archive pin")}
+	for e in selected {
+		if registry_release(e) && e.registry != grant_id {
+			return refuse("registry release requires authorization for its locked registry")
+		}
+		if o.authorize_registry && e.source_kind == KIND_GITHUB {
+			return refuse("registry grant does not authorize a GitHub snapshot")
+		}
+	}
+	if !complete(w) {return refuse(OUT_OF_MEMORY)}
+
 	upserts, upsert_err := make([]Upsert, len(selected))
 	if upsert_err != nil {return refuse(OUT_OF_MEMORY)}
 	for e, i in selected {
@@ -381,8 +441,10 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 		if problem != "" {return refuse(problem)}
 		locked := store.Pin{e.name, e.version, e.digest, e.source_kind, e.reference, e.revision}
 		observed := store.Pin{c.name, c.version, c.digest, c.source_kind, c.reference, c.revision}
-		outcome, _ := store.decide({verb = .Ci, lock_valid = true, installed = true, pin_matches = store.pin_matches(locked, observed)})
-		if outcome != .Committed {return refuse(mismatch)}
+		wire_matches := e.archive_digest == c.archive_digest
+		if registry_release(e) {wire_matches = reg.raw_pin_matches(e.archive_digest, c.archive_digest)}
+		outcome, _ := store.decide({verb = .Ci, lock_valid = true, installed = true, pin_matches = wire_matches && store.pin_matches(locked, observed)})
+		if outcome != .Committed || (registry_release(e) && !locked_dependency_agrees(c, lock)) {return refuse(mismatch)}
 		upserts[i] = Upsert{c, e, .Replace}
 	}
 	text := report(o, "ci", "replayed", selected)
@@ -457,7 +519,15 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 
 	// A local registry update looks the name up again when a root is named.
 	c: Candidate
-	if old.source_kind == KIND_REGISTRY && o.local_path != "" {
+	if o.authorize_registry {
+		if !registry_release(old) || (o.registry != "" && o.registry != old.registry) {
+			return refuse("registry update requires a matching archive pin")
+		}
+		found, listed, refused := release_discover(w, paths, old.registry, old.name)
+		if refused != "" {return refuse(refused)}
+		if !listed {return refuse("package not found in selected registry")}
+		c = found
+	} else if old.source_kind == KIND_REGISTRY && o.local_path != "" && old.archive_digest == "" {
 		found, listed, refused := discover(w, {{old.registry, lexical(w.env.cwd, o.local_path)}}, old.name)
 		if refused != "" {return refuse(refused)}
 		if !listed {return refuse(fmt.aprintf("package not found in offline registry: %s", old.name))}
@@ -468,6 +538,9 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 		if problem != "" {return refuse(problem)}
 	}
 	if c.name != old.name {return refuse("package source now holds another package")}
+	if o.authorize_registry && !locked_dependency_agrees(c, lock) {
+		return refuse("locked dependency does not match its registry selector")
+	}
 	present := true
 	for name in c.dependencies {
 		e, locked := find_entry(lock, name)
@@ -478,7 +551,7 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 		if refused := replacement_cycle(w, lock, c.name, c.dependencies); refused != "" {return refuse(refused)}
 	}
 	outcome, _ := store.decide({verb = .Update, lock_valid = true, installed = true, dependencies_present = present, dry_run = o.dry_run})
-	e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch)
+	e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch, c.archive_digest)
 	#partial switch outcome {
 	case .Planned:
 		return {out = report(o, "update", "would update", {e})}
@@ -781,12 +854,20 @@ execute_run :: proc(w: ^Work, o: Options, paths: Paths) -> (code: int, err: stri
 @(private)
 dispatch :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
 	if o.verb == .Sync {
+		if o.authorize_registry {return 1, "", "package: sync does not accept a registry grant\n"}
 		status, text, problem := sync_all(w, o)
 		if problem != "" {return status, text, fmt.aprintf("package: %s\n", problem)}
 		return status, text, ""
 	}
 	paths, scope_problem := scope_paths(w.env, o.scope if o.scope != "" else SCOPE_PROJECT)
 	if scope_problem != "" {return 1, "", fmt.aprintf("package: %s\n", scope_problem)}
+	if o.authorize_registry {
+		if (o.verb != .Install && o.verb != .Ci && o.verb != .Update) || w.observed != nil ||
+		   !view.valid_package_name(o.target) || o.local_path != "" || o.registry_url != "" ||
+		   (o.verb == .Install && !o.locked && o.registry == "") || !begin_release(w) {
+			return 1, "", "package: registry acquisition requires a named package and an authorized registry\n"
+		}
+	}
 	result: Result
 	switch o.verb {
 	case .Install:
@@ -795,7 +876,9 @@ dispatch :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
 			replay := o
 			replay.target = ""
 			replay.source = o.target
-			if o.target != "" && view.valid_package_name(o.target) {
+			if o.authorize_registry {
+				replay.target, replay.source = o.target, ""
+			} else if o.target != "" && view.valid_package_name(o.target) {
 				_, found := path_kind(lexical(w.env.cwd, o.target))
 				if found != .Found {replay.target, replay.source = o.target, ""}
 			}

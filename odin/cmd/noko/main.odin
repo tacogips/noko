@@ -361,10 +361,12 @@ main :: proc() {
 	// decides which verbs it claims and receives the same verb tail either way.
 	if len(args) >= 3 && args[1] == "package" && pkgcli.claims(args[2]) {
 		flowrun.native_ignore_sigpipe()
+		if registry_grant_present(args[2:]) {os.exit(package_query_main(args[2:]))}
 		os.exit(pkgcli.process_main(args[2:]))
 	}
 	if len(args) >= 4 && args[1] == "workflow" && args[2] == "package" && pkgcli.claims(args[3]) {
 		flowrun.native_ignore_sigpipe()
+		if registry_grant_present(args[3:]) {os.exit(package_query_main(args[3:]))}
 		os.exit(pkgcli.process_main(args[3:]))
 	}
 	// Exact `hook` only, before the fallback. `intake` and a lone family help alias
