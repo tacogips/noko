@@ -68,6 +68,13 @@ def stage(root):
     root.mkdir(mode=0o700)
     shutil.copytree(ROOT / "odin", root / "odin")
     (root / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+    adapters = root / "odin/connectors/publicworkflow"
+    for name, authority in (("page", "any_host = true"), ("search", "hosts = family.hosts")):
+        adapter = adapters / f"{name}.odin"
+        patch(adapter, "dst: []u8, a: mem.Allocator) -> (int, Result)",
+              "dst: []u8, a: mem.Allocator, fixture: ^transport.Test_Setup) -> (int, Result)")
+        patch(adapter, "transport.client_open(&client, {" + authority + "}, a)",
+              "transport.client_open(&client, {" + authority + ", test = fixture}, a)")
     source = root / "odin/cmd/noko/public_workflow_darwin.odin"
     shutil.copy(HERE / "fixture_darwin.odin", source.with_name("public_workflow_fixture_darwin.odin"))
     patch(source, "if cfg == nil {return {}, false}", "if cfg == nil || fixture_revoked() {return {}, false}")

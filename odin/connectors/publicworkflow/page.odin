@@ -21,13 +21,13 @@ allow_page :: proc(ctx: rawptr, url: string) -> bool {
 		!blocked(host, g.blocks) && !provider_endpoint(url)
 }
 
-page :: proc(view: fp.Public_Page_View, rights: Authority, dst: []u8, a: mem.Allocator, fixture: ^transport.Test_Setup = nil) -> (int, Result) {
+page :: proc(view: fp.Public_Page_View, rights: Authority, dst: []u8, a: mem.Allocator) -> (int, Result) {
 	if !alive(rights) {return 0, .Stopped}
 	if view.blocked_count > len(view.blocked_hosts) || view.max_text_chars < 1 || view.max_text_chars > 20000 ||
 	   view.timeout_ms < 1000 || view.timeout_ms > 30000 {return 0, .Failed}
 	view := view
 	client: transport.Client
-	if transport.client_open(&client, {any_host = true, test = fixture}, a) != .None {return 0, .Failed}
+	if transport.client_open(&client, {any_host = true}, a) != .None {return 0, .Failed}
 	defer transport.client_close(&client)
 		limit := time.Duration(view.timeout_ms) * time.Millisecond
 	now := time.tick_now()

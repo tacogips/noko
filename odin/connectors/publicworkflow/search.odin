@@ -237,7 +237,7 @@ search_attempt :: proc(client: ^transport.Client, state: ^Search_State, provider
 }
 
 search :: proc(view: fp.Public_Search_View, allowed: bit_set[fp.Public_Provider; u8], rights: Authority,
-	host: Credential_Host, dst: []u8, a: mem.Allocator, fixture: ^transport.Test_Setup = nil) -> (int, Result) {
+	host: Credential_Host, dst: []u8, a: mem.Allocator) -> (int, Result) {
 	if !alive(rights) {return 0, .Stopped}
 	if view.provider_count < 1 || view.provider_count > 2 || view.max_providers < 1 || view.max_providers > 2 ||
 	   view.max_query_variants < 1 || view.max_query_variants > 2 || view.result_limit < 1 || view.result_limit > 10 ||
@@ -253,7 +253,7 @@ search :: proc(view: fp.Public_Search_View, allowed: bit_set[fp.Public_Provider;
 	family, family_ok := registry.find("publicworkflow")
 	if !family_ok {return 0, .Failed}
 	client: transport.Client
-	if transport.client_open(&client, {hosts = family.hosts, test = fixture}, a) != .None {return 0, .Failed}
+	if transport.client_open(&client, {hosts = family.hosts}, a) != .None {return 0, .Failed}
 	defer transport.client_close(&client)
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, a, a)

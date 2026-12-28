@@ -143,7 +143,12 @@ class Server:
                 conn.sendall(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
             conn.sendall(b"0\r\n\r\n")
         else:
-            conn.sendall(body)
+            # A socket timeout covers the entire sendall call. Bound each
+            # write so an active large download can finish under its own deadline.
+            payload = memoryview(body)
+            write_size = 64 * 1024
+            for at in range(0, len(payload), write_size):
+                conn.sendall(payload[at : at + write_size])
         try:
             conn.unwrap()
         except (OSError, ssl.SSLError, ValueError):
