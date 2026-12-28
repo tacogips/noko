@@ -529,6 +529,58 @@ process_main :: proc(argv: []string) -> int {
 		validate_cursor   = adapter.validate_cursor_paths,
 		validate_http     = host_validate_http,
 		run_http          = host_run_http,
+		decision_io      = {valid_fd = decision_valid_fd, revoked = decision_fd_revoked,
+		                    close_fd = c_close_fd, publish = publish_decision},
 	}
 	return execute(args, host, context.allocator)
+}
+
+@(private)
+decision_valid_fd :: proc(fd: i32) -> bool {
+ return posix.fcntl(posix.FD(fd), .GETFD) >= 0
+}
+
+@(private)
+decision_fd_revoked :: proc(fd: i32) -> bool {
+ probe := httpturns.Fd_Probe{fd = c.int(fd)}
+ return httpturns.fd_revoked(&probe)
+}
+
+@(private)
+publish_decision :: proc(data: string, ctx: rawptr, live: proc(rawptr) -> (u64, bool)) -> bool {
+ flags := posix.fcntl(1, .GETFL)
+ if flags < 0 || posix.fcntl(1, .SETFL, flags | O_NONBLOCK) < 0 { return false }
+ written := publish_decision_line(data, ctx, live, publish_write, decision_output_wait)
+ restored := posix.fcntl(1, .SETFL, flags) >= 0
+ return written && restored
+}
+
+@(private)
+decision_output_wait :: proc(ctx: rawptr, now: u64) -> bool {
+ s := (^Decision_Live)(ctx)
+ wait, within := stdin_poll_wait(s.deadline.start_ms + s.deadline.budget_ms, now)
+ if !within { return false }
+ pfd := Pollfd{fd = 1, events = POLLOUT}
+ ready := c_poll(&pfd, 1, c.int(wait))
+ return (ready == 0 || ready < 0 && c_errno_loc()^ == EINTR || ready > 0 && pfd.revents & POLLOUT != 0)
+}
+
+@(private)
+publish_decision_line :: proc(
+ data: string, ctx: rawptr, live: proc(rawptr) -> (u64, bool),
+ write: proc(rawptr, string) -> (int, c.int), wait: proc(rawptr, u64) -> bool,
+) -> bool {
+ // A partial kernel write fails this record. Never start it again.
+ for {
+  now, ok := live(ctx)
+  if !ok { return false }
+  n, err := write(ctx, data)
+  if n >= 0 {
+   _, still_live := live(ctx)
+   return n == len(data) && still_live
+  }
+  if err == EINTR { continue }
+  if err != EAGAIN { return false }
+  if !wait(ctx, now) { return false }
+ }
 }

@@ -26,3 +26,14 @@ uses the network to the granted endpoint only. The answer is on stdout, diagnost
 `ai quota` reads at most 65536 bytes from stdin, never starts anything and reports one JSON line.
 Every option is in `noko ai run --help` and `noko ai quota --help`.
 Exit 0 success, 1 failure, 2 usage. To give an agent tools and keep the work see `noko help send`.
+
+`noko ai decide --help` lists the independent decision grant options.
+`ai decide` accepts a UTF-8 JSON request on stdin, up to 65536 bytes.
+Supply the exact SHA-256 of those bytes with `--grant-sha256`, and authorize
+the provider, configured model, route, endpoint, workspace and generation.
+OpenRouter supports decisions and text extractions. TypeSafe supports
+decisions. The explicit `--test-loopback` endpoint serves synthetic providers
+on `127.0.0.1`. Public HTTPS and credentials are unavailable for this command.
+The deadline covers input and output. The trusted parent can revoke an
+invocation through an inherited descriptor. Use the JSON result only after
+exit 0 and receipt of a complete line.

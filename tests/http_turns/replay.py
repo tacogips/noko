@@ -20,6 +20,7 @@ import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/http_turns/Turn.qnt"
+DECISION_MODEL = "tests/http_turns/Decision.qnt"
 SEEDS = (12345, 5162887)
 FIELDS = ("phase", "fault", "sends", "head", "evidence", "trailer", "emits", "stopped", "unknown", "status")
 PHASES = {"idle", "sent", "body", "evidence", "success", "failed"}
@@ -116,7 +117,7 @@ def mutate(work, name, edits):
     import shutil
     # Mirror the repository layout so every relative import stays unchanged:
     # the mutated packages are real copies, everything else links to the original.
-    copied = {"odin/httpturns", "vendor/miko/httpturn", "tests/http_turns/replay"}
+    copied = {"odin/agentpolicy", "odin/httpturns", "vendor/miko/httpturn", "tests/http_turns/replay"}
     for rel in sorted(copied):
         (base / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(ROOT / rel, base / rel)
@@ -162,6 +163,74 @@ MUTANTS = {
     "port-unchecked": [(POLICY, "len(s) < 1 || len(s) > 5 || s[0] == '0'", "len(s) < 1 || len(s) > 5"),
                        (POLICY, "return v >= 1 && v <= 65535", "return true")],
 }
+
+
+DECISION_GRANT = "odin/agentpolicy/decision_grant.odin"
+DECISION_BINDING = "odin/agentpolicy/decision.odin"
+DECISION_MUTANTS = {
+    "decision-digest": (DECISION_BINDING, "issued.digest == requested.digest &&", ""),
+    "decision-generation": (DECISION_BINDING,
+                            "issued.ticket.attempt.generation == requested.ticket.attempt.generation &&", ""),
+    "decision-suffix": (DECISION_BINDING, " || d.target[len(d.base):] != suffix", ""),
+    "decision-refusal": (DECISION_GRANT, "verdict := facts.failure",
+                         "verdict := .None if facts.failure == .Refused else facts.failure"),
+    "decision-clock": (DECISION_GRANT, "cause := decision_sample(run, g, ticket, now, external)",
+                       "cause := decision_sample(run, g, ticket, g.route.request.binding.start_ms + 2, external)"),
+    "decision-spend": (DECISION_GRANT, "if !decision_owned(run, g, ticket) || (run.phase != .Running",
+                       "if run != nil && run.phase == .Done { return true }\n if !decision_owned(run, g, ticket) || (run.phase != .Running"),
+}
+DECISION_OBSERVATIONS = {
+    "decision-digest": ("bad_digest", "accepted"),
+    "decision-generation": ("bad_generation", "accepted"),
+    "decision-suffix": ("bad_suffix", "accepted"),
+    "decision-refusal": ("refused_return", "published"),
+    "decision-clock": ("expire_commit", "cause"),
+    "decision-spend": ("finish", "accepted"),
+}
+
+
+def replay_decision(binary, path, log):
+    states = json.loads(path.read_text())["states"]
+    done = run([str(binary)], log, stdin="".join(f"decision {row['op']}\n" for row in states))
+    lines = done.stdout.splitlines()
+    need(done.returncode == 0 and len(lines) == len(states),
+         f"{path.name}: decision replay failed, see {log}")
+    mismatches = set()
+    for row, line in zip(states, lines):
+        want = {key: num(value) for key, value in row["s"].items()}
+        got = json.loads(line)
+        mismatches.update((row["op"], key) for key, value in want.items() if got.get(key) != value)
+    return mismatches
+
+
+def check_decisions(work, binary):
+    directed = traces_of(work, "decision-directed", ["test", DECISION_MODEL, "--backend", "rust",
+        "--match", "_run$", "--seed", str(SEEDS[0]),
+        "--out-itf", str(work / "decision-directed/{test}-{seq}.itf.json")])
+    named = set(re.findall(r"(?m)^\s*run\s+(\w+_run)\s*=", (ROOT / DECISION_MODEL).read_text()))
+    need(named <= {p.name.rsplit("-", 1)[0] for p in directed}, "missing directed decision witness")
+    seeded = []
+    for seed in SEEDS:
+        label = f"decision-{seed}"
+        seeded += traces_of(work, label, ["run", DECISION_MODEL, "--backend", "rust",
+            "--init", "init", "--step", "step", "--invariant", "safe", "--max-samples", "100",
+            "--max-steps", "35", "--seed", str(seed), "--n-traces", "100",
+            "--out-itf", str(work / label / "{seq}.itf.json")])
+    for path in directed + seeded:
+        bad = replay_decision(binary, path, work / f"typed-{path.stem}.log")
+        need(not bad, f"{path.name}: {sorted(bad)}")
+    for name, edit in DECISION_MUTANTS.items():
+        base = mutate(work, name, [edit])
+        mbin, built = build(work, f"mut-{name}-bin", base / "tests/http_turns/replay")
+        need(built, f"mutant {name} did not build")
+        failures = set()
+        for path in directed:
+            failures.update(replay_decision(mbin, path, work / f"mut-{name}-{path.stem}.log"))
+        need(DECISION_OBSERVATIONS[name] in failures, f"mutant {name} missed its intended observation: {failures}")
+    for path in directed:
+        need(not replay_decision(binary, path, work / f"restored-{path.stem}.log"), "restored decision replay diverged")
+    print(f"Typed decision replay passed: {len(directed)} directed and {len(seeded)} seeded traces, "
+          f"{len(DECISION_MUTANTS)} mutants killed")
 
 
 def main():
@@ -213,6 +282,7 @@ def main():
         if not diverged:
             survivors.append(name)
     need(not survivors, f"surviving mutants: {survivors}")
+    check_decisions(work, binary)
     print(f"HTTP turn replay passed: {len(directed)} directed and {len(seeded)} seeded traces, {len(MUTANTS)} mutants killed")
 
 

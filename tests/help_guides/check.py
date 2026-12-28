@@ -35,7 +35,7 @@ GRAPHQL = """execute document schema session inspect-session workflow-session se
 manager-session send-manager-message replay-communication retry-communication retry-communication-delivery"""
 
 WORDS = {word: actions.split() for word, actions in {
-    "ai": "run quota",
+    "ai": "run quota decide",
     "apple": "permissions status request calendar sources list events reminders notes accounts folders get search mail mailboxes messages create update delete replace move create-folder delete-folder set-read set-flagged notifications post alarms toggle",
     "auth": "invite users revoke-user revoke-key",
     "board": "create move locate unlocate status comment promote list show view link",

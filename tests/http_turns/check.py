@@ -313,14 +313,20 @@ def help_cases(binary, label):
 
 
 def main():
+    # The HTTP model and provider transport gates import the shared fixtures
+    # by file path. Only the standalone Turn gate runs the decision cases.
+    import decision_cases
+
     work = Path(sys.argv[1])
     work.mkdir(parents=True, exist_ok=True)
     for binary in sys.argv[2:]:
         label = Path(binary).parent.name
+        (work / label).mkdir(exist_ok=True)
         help_cases(binary, label)
         success_cases(binary, label)
         tool_cases(binary, label)
         refusal_cases(binary, label)
+        decision_cases.cases(binary, work / label, Server, reply, TOKEN, expect)
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} HTTP turn CLI checks failed")
     print(f"HTTP turn CLI checks passed for {len(sys.argv) - 2} builds")

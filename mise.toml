@@ -1400,6 +1400,7 @@ for mode in $check_modes; do
 done
 .raven/raven lean prove tests/http_turns/Turn.lean
 .raven/raven quint check tests/http_turns/Turn.qnt
+.raven/raven quint check tests/http_turns/Decision.qnt
 python -B tests/http_turns/replay.py
 for mode in $check_modes; do
   odin build tests/http_turns/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/consumer-$mode"
@@ -4376,7 +4377,7 @@ names=main.provider_graphql_commits_once_and_reads_back,main.provider_graphql_de
 for mode in $check_modes; do
   out=$(odin test odin/providers -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/providers-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 7 tests"
+  echo "$out" | grep -Eq "Finished 8 tests"
   fixture=$(mktemp -d "$d/store-fixture.XXXXXXXX")
   out=$(cd "$fixture" && odin test "$providers/store" -vet -o:"$mode" -define:PROVIDERS_FAULTS=true -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/store-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
@@ -6437,7 +6438,7 @@ grep -Eq 'effort_form[[:space:]]*= \.Exact,' odin/adapter/cursor_darwin.odin
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in profilemodels:2 modelargs:7 providers:7; do
+  for row in profilemodels:2 modelargs:7 providers:8; do
     package="${row%:*}"; count="${row#*:}"
     out=$(cd "$d/$mode" && odin test "$root/odin/$package" $opts -o:"$mode" -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"

@@ -166,6 +166,9 @@ command :: proc(line: string) {
 		return
 	}
 	switch fields[0] {
+	case "decision":
+		if len(fields) != 2 { bad(line); return }
+		decision_replay(fields[1])
 	case "reset":
 		settle = {}
 		state_line()
