@@ -208,7 +208,9 @@ worker_thread_publishes_failure_after_dispatch :: proc(t: ^testing.T) {
 	data, read_err := os.read_entire_file(marker, context.allocator)
 	testing.expect(t, read_err == nil && string(data) == "launched")
 	if data != nil { delete(data) }
+	// A successful worker consumes the request before emitting its result.
 	success := `#!/bin/sh
+/bin/cat >/dev/null || exit 8
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1"}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-1","result":"callback bytes","total_cost_usd":0.5,"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":2},"modelUsage":{"claude-test-1":{"contextWindow":200000}},"stop_reason":"end_turn"}'
 `
