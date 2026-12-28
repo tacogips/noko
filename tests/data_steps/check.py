@@ -549,6 +549,7 @@ def case_validate(noko, scratch):
 NODE_CASES = [
     ("noko/json-compose", {"payload": {"a": "{{x}}"}}, {"x": 1}, {"a": 1}),
     ("noko/json-transform", {"input": "{{rows}}", "steps": [{"take": 1}]}, {"rows": [5, 6]}, {"value": [5]}),
+    ("noko/json-transform", {"input": "{{rows}}", "steps": [{"take": 2}]}, {"rows": [1, 2, 3]}, {"value": [1, 2]}),
     ("noko/array-select", {"items": "{{rows}}", "limit": 1}, {"rows": [1, 2]},
      {"inputCount": 2, "items": [1], "matchedCount": 2}),
     ("noko/array-batch", {"items": "{{rows}}", "size": 2}, {"rows": [1, 2, 3]},

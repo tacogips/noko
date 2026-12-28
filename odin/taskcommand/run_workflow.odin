@@ -45,7 +45,7 @@ scope_of :: proc(workflow: Json) -> (Scope, bool) {
 Node_Kind :: enum u8 {
 	Compose,
 	Handover,
-	Select,
+	Select, // bounded in-process data, including batch and transform
 }
 
 // payload is the compose template, or the handover record written to the
@@ -54,7 +54,8 @@ Node :: struct {
 	id:      string,
 	kind:    Node_Kind,
 	payload: Json,
-	config: string, // validated frozen selector configuration
+	data_op: Data_Op,
+	config:  string, // validated frozen data configuration
 }
 
 // An empty workflow means the step calls nothing.
@@ -82,7 +83,7 @@ Step :: struct {
 Workflow :: struct {
 	id:    string,
 	steps: []Step,
-	has_select: bool,
+	has_select: bool, // any bounded data node, including unused registrations
 }
 
 step_index :: proc(workflow: Workflow, id: string) -> int {
@@ -131,12 +132,13 @@ parse_node :: proc(body: Json, id, file: string, allocator: mem.Allocator) -> (r
 	config := json_get(body, "config") or_return
 	if kind != "plugin" || version != PLUGIN_VERSION {return {}, false}
 	node := Node{id = id}
+	data_op := registered_data_op(plugin)
 	switch {
-	case is_selector(plugin):
+	case data_op != .Invalid:
 		body_id := name_of(body, "id") or_return
-		if body_id != id || !selector_payload_key(file) {return {}, false}
-		config_bytes := selector_config(config, allocator) or_return
-		return {id = id, kind = .Select, config = config_bytes}, true
+		if body_id != id || !data_payload_key(file) {return {}, false}
+		config_bytes := data_config(data_op, config, allocator) or_return
+		return {id = id, kind = .Select, data_op = data_op, config = config_bytes}, true
 	case plugin == COMPOSE_PLUGIN:
 		if !members_within(config, {"payload"}) {return {}, false}
 		node.kind = .Compose

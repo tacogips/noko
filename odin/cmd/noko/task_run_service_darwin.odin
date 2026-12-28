@@ -304,6 +304,7 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 		}
 		output_text: string
 		staged: tc.Variables
+		data: tc.Data_Result
 		view := variables
 		selector := step.node.kind == .Select
 		switch step.node.kind {
@@ -333,13 +334,14 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 			if output_text == "" {return .Broken, ""}
 			if !tc.run_merge_variables(variables, composed) {return .Broken, ""}
 		case .Select:
-			selection, evaluated := task_run_select(run, step.node, variables)
+			evaluated: bool
+			data, evaluated = task_run_evaluate_data(run, step.node, variables)
 			if !evaluated {return .Broken, ""}
 			prepared: bool
-			staged, prepared = tc.stage_selection(variables, selection, run.arena)
+			staged, prepared = tc.stage_data(variables, data, run.arena)
 			if !prepared {return .Broken, ""}
 			view = &staged
-			output_text = selection.canonical
+			output_text = data.canonical
 		}
 
 		again := false
@@ -383,7 +385,7 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 
 		recorded := task_run_record(run, record, selector)
 		if selector {
-			if !tc.publish_selection(variables, &staged, true, run.stop, recorded) {return .Broken, ""}
+			if !tc.publish_data(variables, &staged, data, true, run.stop, recorded) {return .Broken, ""}
 		} else if !recorded {
 			return .Broken, ""
 		}

@@ -20,10 +20,10 @@ task_run_selector_stop :: proc(raw: rawptr) -> bool {
 	return false
 }
 
-task_run_select :: proc(run: ^Task_Run, node: tc.Node, variables: ^tc.Variables) -> (tc.Selector_Result, bool) {
+task_run_evaluate_data :: proc(run: ^Task_Run, node: tc.Node, variables: ^tc.Variables) -> (tc.Data_Result, bool) {
 	// lifetime: this call is synchronous and both the poll and variables borrow
 	// the command's live run. Evaluator scratch is freed before this returns.
-	result, ok := tc.select_array(node, variables, {ctx = run, check = task_run_selector_stop}, context.allocator, run.arena)
+	result, ok := tc.evaluate_data(node, variables, {ctx = run, check = task_run_selector_stop}, context.allocator, run.arena)
 	if task_run_selector_stop(run) || !ok {return {}, false}
 	return result, true
 }

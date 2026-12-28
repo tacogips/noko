@@ -5,13 +5,36 @@ import "core:strconv"
 import "core:strings"
 import ds "../datastep"
 
-@(private)
-is_selector :: proc(plugin: string) -> bool {
-	return plugin == ds.op_id(.Select)
+Data_Op :: enum u8 {
+	Invalid,
+	Select,
+	Batch,
+	Transform,
 }
 
 @(private)
-selector_payload_key :: proc(file: string) -> bool {
+registered_data_op :: proc(plugin: string) -> Data_Op {
+	switch plugin {
+	case ds.op_id(.Select):    return .Select
+	case ds.op_id(.Batch):     return .Batch
+	case ds.op_id(.Transform): return .Transform
+	}
+	return .Invalid
+}
+
+@(private = "file")
+evaluator_op :: proc(op: Data_Op) -> (ds.Op, bool) {
+	switch op {
+	case .Select:    return .Select, true
+	case .Batch:     return .Batch, true
+	case .Transform: return .Transform, true
+	case .Invalid:   return {}, false
+	}
+	return {}, false
+}
+
+@(private)
+data_payload_key :: proc(file: string) -> bool {
 	if file == "" {return true} // inline node
 	if strings.has_suffix(file, "/") {return false}
 	for c in file {
@@ -28,7 +51,7 @@ selector_payload_key :: proc(file: string) -> bool {
 // Only the parser's structural object span reaches here. Drop whitespace
 // outside strings and preserve escapes and number spellings byte for byte.
 @(private)
-selector_config :: proc(config: Json, arena: mem.Allocator) -> (string, bool) {
+data_config :: proc(op: Data_Op, config: Json, arena: mem.Allocator) -> (string, bool) {
 	source := config.text
 	if config.kind != .Object || len(source) == 0 || len(source) > ds.MAX_CONFIG_BYTES {return "", false}
 	bytes, err := make([]u8, len(source), arena)
@@ -49,7 +72,16 @@ selector_config :: proc(config: Json, arena: mem.Allocator) -> (string, bool) {
 		}
 	}
 	pinned := string(bytes[:n]) // arena owns the full allocation
-	if ds.check_config(.Select, pinned, context.allocator) != .None {return "", false}
+	switch op {
+	case .Select:
+		if ds.check_config(.Select, pinned, context.allocator) != .None {return "", false}
+	case .Batch:
+		if ds.check_config(.Batch, pinned, context.allocator) != .None {return "", false}
+	case .Transform:
+		if ds.check_config(.Transform, pinned, context.allocator) != .None {return "", false}
+	case .Invalid:
+		return "", false
+	}
 	return pinned, true
 }
 
@@ -120,23 +152,62 @@ input_value :: proc(w: ^Input_Encoding, value: Json, depth: int) -> bool {
 	return false
 }
 
-Selector_Result :: struct {
+Data_Result :: struct {
+	op: Data_Op,
 	value: Json,
 	canonical: string,
 }
 
 @(private = "file")
-selector_count :: proc(value: Json, key: string) -> (count: int, valid: bool) {
+data_count :: proc(value: Json, key: string) -> (count: int, valid: bool) {
 	item := json_get(value, key) or_return
 	if item.kind != .Number {return 0, false}
 	n, ok := strconv.parse_int(item.text, 10)
 	return n, ok && n >= 0 && n <= ds.MAX_ROWS
 }
 
+@(private = "file")
+data_result_valid :: proc(op: Data_Op, value: Json) -> bool {
+	count := len(value.keys)
+	if value.kind != .Object || count != len(value.items) {return false}
+	switch op {
+	case .Select:
+		if count != 3 {return false}
+		items := json_get(value, "items") or_return
+		matched := data_count(value, "matchedCount") or_return
+		total := data_count(value, "inputCount") or_return
+		return items.kind == .Array && len(items.items) <= matched && matched <= total
+	case .Batch:
+		if count < 3 || count > 4 {return false}
+		if count == 4 {
+			_, context_given := json_get(value, "context")
+			_, receipt_given := json_get(value, "receipt")
+			if context_given == receipt_given {return false}
+		}
+		items := json_get(value, "items") or_return
+		batches := data_count(value, "batchCount") or_return
+		total := data_count(value, "itemCount") or_return
+		if items.kind != .Array || len(items.items) != batches {return false}
+		remaining := total
+		for batch in items.items {
+			n := len(batch.items)
+			if batch.kind != .Array || n == 0 || n > remaining {return false}
+			remaining -= n
+		}
+		return remaining == 0
+	case .Transform:
+		return count == 1 && value.keys[0] == "value"
+	case .Invalid:
+		return false
+	}
+	return false
+}
+
 // Result allocations belong to result_arena. Input and evaluator allocations
 // are released before returning. The stop callback is borrowed synchronously.
-select_array :: proc(node: Node, variables: ^Variables, stop: ds.Stop, scratch, result_arena: mem.Allocator) -> (result: Selector_Result, ok: bool) {
+evaluate_data :: proc(node: Node, variables: ^Variables, stop: ds.Stop, scratch, result_arena: mem.Allocator) -> (result: Data_Result, ok: bool) {
 	if node.kind != .Select || node.config == "" {return {}, false}
+	op := evaluator_op(node.data_op) or_return
 	current := variables_object(variables)
 	size := Input_Encoding{stop = stop}
 	input_value(&size, current, 0) or_return
@@ -149,28 +220,29 @@ select_array :: proc(node: Node, variables: ^Variables, stop: ds.Stop, scratch, 
 	buffer, output_err := make([]u8, ds.MAX_VALUE_BYTES, scratch)
 	if output_err != nil {return {}, false}
 	defer delete(buffer, scratch)
-	n, reason := ds.evaluate({op = .Select, config = node.config, input = string(input), input_as = .Json, stop = stop}, buffer, scratch)
+	n, reason := ds.evaluate({op = op, config = node.config, input = string(input), input_as = .Json, stop = stop}, buffer, scratch)
 	if reason != .None || n <= 0 || n > len(buffer) {return {}, false}
 	canonical, clone_err := strings.clone_from_bytes(buffer[:n], result_arena)
 	if clone_err != nil {return {}, false}
 	value := json_parse(canonical, result_arena) or_return
-	if value.kind != .Object || len(value.keys) != 3 {return {}, false}
-	items := json_get(value, "items") or_return
-	matched := selector_count(value, "matchedCount") or_return
-	total := selector_count(value, "inputCount") or_return
-	if items.kind != .Array || len(items.items) > matched || matched > total {return {}, false}
-	return {value = value, canonical = canonical}, true
+	if !data_result_valid(node.data_op, value) {return {}, false}
+	return {op = node.data_op, value = value, canonical = canonical}, true
 }
 
-// Copy the parallel arrays before applying the selector's three bindings.
+select_array :: proc(node: Node, variables: ^Variables, stop: ds.Stop, scratch, result_arena: mem.Allocator) -> (Data_Result, bool) {
+	if node.data_op != .Select {return {}, false}
+	return evaluate_data(node, variables, stop, scratch, result_arena)
+}
+
+// Copy the parallel arrays before applying the returned bindings.
 // The immutable JSON leaves already belong to the command arena.
-stage_selection :: proc(variables: ^Variables, result: Selector_Result, arena: mem.Allocator) -> (Variables, bool) {
-	count := len(variables.keys)
-	if len(variables.items) != count || result.value.kind != .Object ||
-	   len(result.value.keys) != 3 || len(result.value.items) != 3 || count > max(int) - 3 {return {}, false}
-	keys, keys_err := make([dynamic]string, count, count + 3, arena)
+stage_data :: proc(variables: ^Variables, result: Data_Result, arena: mem.Allocator) -> (Variables, bool) {
+	count, members := len(variables.keys), len(result.value.keys)
+	if len(variables.items) != count || count > max(int) - members ||
+	   !data_result_valid(result.op, result.value) {return {}, false}
+	keys, keys_err := make([dynamic]string, count, count + members, arena)
+	items, items_err := make([dynamic]Json, count, count + members, arena)
 	if keys_err != nil {return {}, false}
-	items, items_err := make([dynamic]Json, count, count + 3, arena)
 	if items_err != nil {return {}, false}
 	if copy(keys[:], variables.keys[:]) != count || copy(items[:], variables.items[:]) != count {return {}, false}
 	for key, i in result.value.keys {
@@ -189,14 +261,39 @@ stage_selection :: proc(variables: ^Variables, result: Selector_Result, arena: m
 	return {keys = keys, items = items}, true
 }
 
+stage_selection :: proc(variables: ^Variables, result: Data_Result, arena: mem.Allocator) -> (Variables, bool) {
+	if result.op != .Select {return {}, false}
+	return stage_data(variables, result, arena)
+}
+
 // The caller supplies the stop observed before recording and whether the
 // guarded record committed. A committed record has verified the live owner.
+publish_data :: proc(variables, staged: ^Variables, result: Data_Result, running: bool, stop: Run_Refusal, recorded: bool) -> bool {
+	if !publication_ready(variables, staged, running, stop, recorded, len(result.value.keys)) ||
+	   !data_result_valid(result.op, result.value) {return false}
+	for key in result.value.keys {
+		if _, found := json_get(variables_object(staged), key); !found {return false}
+	}
+	move_bindings(variables, staged)
+	return true
+}
+
 publish_selection :: proc(variables, staged: ^Variables, running: bool, stop: Run_Refusal, recorded: bool) -> bool {
-	if !running || stop != .None || !recorded || staged == nil {return false}
-	if staged == variables || len(staged.keys) < 3 || len(staged.keys) != len(staged.items) {return false}
+	if !publication_ready(variables, staged, running, stop, recorded, 3) {return false}
+	move_bindings(variables, staged)
+	return true
+}
+
+@(private = "file")
+publication_ready :: proc(variables, staged: ^Variables, running: bool, stop: Run_Refusal, recorded: bool, minimum: int) -> bool {
+	return running && stop == .None && recorded && staged != nil && staged != variables &&
+	       len(staged.keys) >= minimum && len(staged.keys) == len(staged.items)
+}
+
+@(private = "file")
+move_bindings :: proc(variables, staged: ^Variables) {
 	variables^ = staged^
 	staged^ = {}
-	return true
 }
 
 // Compare the same canonical values as converged, without allocating a

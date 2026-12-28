@@ -205,13 +205,24 @@ select_failing_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, a
 
 @(test)
 selector_allocations_fail_closed :: proc(t: ^testing.T) {
+	test_data_allocations(t, .Select, `{"items":"{{rows}}"}`)
+}
+
+@(test)
+registered_data_allocations_fail_closed :: proc(t: ^testing.T) {
+	test_data_allocations(t, .Batch, `{"items":"{{rows}}","size":1,"context":{"note":"ok"}}`)
+	test_data_allocations(t, .Transform, `{"input":"{{rows}}","steps":[{"take":1}]}`)
+}
+
+@(private = "file")
+test_data_allocations :: proc(t: ^testing.T, op: ds.Op, config: string) {
 	storage: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&storage)
 	defer mem.dynamic_arena_destroy(&storage)
 	arena := mem.dynamic_arena_allocator(&storage)
-	flow, ok := test_select(`{"items":"{{rows}}"}`, arena)
+	definition := registered_data_definition(op, config, arena)
+	flow, ok := workflow_parse("w", definition, "{}", arena)
 	if !testing.expect(t, ok) {return}
-	definition := select_definition(SELECT_HEADER + `{"items":"{{rows}}"}}`, arena)
 	for limit, calls := 0, 1; limit <= calls; limit += 1 {
 		parse_storage: mem.Dynamic_Arena
 		mem.dynamic_arena_init(&parse_storage)
@@ -239,7 +250,7 @@ selector_allocations_fail_closed :: proc(t: ^testing.T) {
 			scratch.fail_at = limit
 			// result allocations are tested in an independent pass below.
 		}
-		selected, evaluated := select_array(flow.steps[0].node, &variables, {}, scratch_allocator, result_allocator)
+		selected, evaluated := evaluate_data(flow.steps[0].node, &variables, {}, scratch_allocator, result_allocator)
 		if limit == 0 {
 			calls = scratch.calls
 			testing.expect(t, evaluated && calls >= 2)
@@ -260,9 +271,9 @@ selector_allocations_fail_closed :: proc(t: ^testing.T) {
 		defer mem.dynamic_arena_destroy(&result_storage)
 		failed := Select_Failure{backing = mem.dynamic_arena_allocator(&result_storage), fail_at = limit}
 		a := mem.Allocator{select_failing_allocator, &failed}
-		selected, evaluated := select_array(flow.steps[0].node, &variables, {}, context.allocator, a)
+		selected, evaluated := evaluate_data(flow.steps[0].node, &variables, {}, context.allocator, a)
 		prepared := false
-		if evaluated {_, prepared = stage_selection(&variables, selected, a)}
+		if evaluated {_, prepared = stage_data(&variables, selected, a)}
 		if limit == 0 {
 			calls = failed.calls
 			testing.expect(t, evaluated && prepared)
@@ -270,5 +281,157 @@ selector_allocations_fail_closed :: proc(t: ^testing.T) {
 			testing.expect(t, !prepared)
 		}
 		testing.expect_value(t, variables.items[1].text, "old")
+	}
+}
+
+@(private = "file")
+registered_data_definition :: proc(op: ds.Op, config: string, arena: mem.Allocator) -> string {
+	body := strings.concatenate({`{"id":"p","kind":"plugin","version":"1","pluginId":"`, ds.op_id(op), `","config":`, config, "}"}, arena)
+	return select_definition(body, arena)
+}
+
+@(test)
+registered_data_operators :: proc(t: ^testing.T) {
+	storage: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&storage)
+	defer mem.dynamic_arena_destroy(&storage)
+	arena := mem.dynamic_arena_allocator(&storage)
+	for fixture in ([?]struct {op: ds.Op, tag: Data_Op, config, output: string}{
+		{.Select, .Select, `{"items":"{{rows}}"}`, `{"inputCount":3,"items":[1,2,3],"matchedCount":3}`},
+		{.Batch, .Batch, `{"items":"{{rows}}","size":2}`, `{"batchCount":2,"itemCount":3,"items":[[1,2],[3]]}`},
+		{.Transform, .Transform, `{"input":"{{rows}}","steps":[{"take":2}]}`, `{"value":[1,2]}`},
+	}) {
+		buffer: [1024]u8
+		n, reason := ds.evaluate({op = fixture.op, config = fixture.config, input = `{"rows":[1,2,3]}`, input_as = .Json}, buffer[:], context.allocator)
+		testing.expect(t, reason == .None && string(buffer[:n]) == fixture.output)
+		source := registered_data_definition(fixture.op, fixture.config, arena)
+		flow, ok := workflow_parse("w", source, "{}", arena)
+		if !testing.expect(t, ok && flow.has_select, ds.op_id(fixture.op)) {continue}
+		node := flow.steps[0].node
+		for &c in transmute([]u8)source {c = 'x'}
+		testing.expect(t, node.data_op == fixture.tag && node.config == fixture.config)
+
+		variables := select_variables("[1,2,3]", arena)
+		result, evaluated := evaluate_data(node, &variables, {}, context.allocator, arena)
+		if !testing.expect(t, evaluated && result.op == fixture.tag && result.canonical == string(buffer[:n])) {continue}
+		staged, prepared := stage_data(&variables, result, arena)
+		if !testing.expect(t, prepared) {continue}
+		testing.expect(t, raw_data(staged.keys[:]) != raw_data(variables.keys[:]) &&
+		                  raw_data(staged.items[:]) != raw_data(variables.items[:]))
+		testing.expect(t, !publish_data(&variables, &staged, result, true, .None, false))
+		testing.expect(t, !publish_data(&variables, &staged, result, true, .Lease_Lost, true))
+		testing.expect(t, !publish_data(&variables, &staged, result, true, .Cancellation_Pending, true))
+		testing.expect(t, !publish_data(&variables, &staged, result, false, .None, true))
+		testing.expect(t, !publish_data(&variables, &variables, result, true, .None, true))
+		empty := Variables{}
+		testing.expect(t, !publish_data(&variables, &empty, result, true, .None, true))
+		testing.expect_value(t, variables.items[1].text, "old")
+		testing.expect(t, publish_data(&variables, &staged, result, true, .None, true))
+		testing.expect(t, staged.keys == nil && staged.items == nil)
+		for key, i in result.value.keys {
+			item, found := json_get(variables_object(&variables), key)
+			testing.expect(t, found)
+			testing.expect_value(t, json_text(item, true, arena), json_text(result.value.items[i], true, arena))
+		}
+		testing.expect_value(t, json_text(variables.items[0], true, arena), "[1,2,3]")
+		if fixture.tag != .Select {
+			_, selected := select_array(node, &variables, {}, context.allocator, arena)
+			testing.expect(t, !selected)
+		}
+		node.data_op = .Invalid
+		invalid, accepted := evaluate_data(node, &variables, {}, context.allocator, arena)
+		testing.expect(t, !accepted && invalid.canonical == "")
+		node.data_op = Data_Op(255)
+		_, accepted = evaluate_data(node, &variables, {}, context.allocator, arena)
+		testing.expect(t, !accepted)
+
+	}
+}
+
+@(test)
+registered_data_shapes_and_limits :: proc(t: ^testing.T) {
+	storage: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&storage)
+	defer mem.dynamic_arena_destroy(&storage)
+	arena := mem.dynamic_arena_allocator(&storage)
+	for fixture in ([?]struct {op: ds.Op, config, rows, output: string}{
+		{.Batch, ` { "items" : "{{rows}}", "context" : {"note":"\u0061\"\\","n":1.20e+1} }`, "[]",
+		 `{"batchCount":0,"context":{"n":1.20e+1,"note":"a\"\\"},"itemCount":0,"items":[]}`},
+		{.Transform, `{"input":"{{rows}}","steps":[]}`, `"{{missing}}"`, `{"value":"{{missing}}"}`},
+		{.Transform, `{"input":"{{rows}}","steps":[]}`, "null", `{"value":null}`},
+		{.Transform, `{"input":"{{rows}}","steps":[]}`, "42", `{"value":42}`},
+		{.Batch, `{"items":"{{rows}}"}`, "7", ""},
+		{.Batch, `{"items":"{{missing}}"}`, "[]", ""},
+		{.Transform, `{"input":"{{missing}}","steps":[]}`, "[]", ""},
+	}) {
+		flow, ok := workflow_parse("w", registered_data_definition(fixture.op, fixture.config, arena), "{}", arena)
+		if !testing.expect(t, ok, fixture.config) {continue}
+		node := flow.steps[0].node
+		if strings.contains(fixture.config, "context") {
+			testing.expect_value(t, node.config, `{"items":"{{rows}}","context":{"note":"\u0061\"\\","n":1.20e+1}}`)
+		}
+		variables := select_variables(fixture.rows, arena)
+		result, evaluated := evaluate_data(node, &variables, {}, context.allocator, arena)
+		testing.expect_value(t, evaluated, fixture.output != "")
+		testing.expect_value(t, result.canonical, fixture.output)
+	}
+
+	pad := make([]u8, ds.MAX_CONFIG_BYTES, arena)
+	for &c in pad {c = ' '}
+	for op in ([?]ds.Op{.Batch, .Transform}) {
+		head := `{"items":[]` if op == .Batch else `{"input":null,"steps":[]`
+		for extra in 0 ..= 1 {
+			cfg := strings.concatenate({head, string(pad[:len(pad)-len(head)-1+extra]), "}"}, arena)
+			_, valid := workflow_parse("w", registered_data_definition(op, cfg, arena), "{}", arena)
+			testing.expect_value(t, valid, extra == 0)
+		}
+		variables := select_variables("[]", arena)
+		payload := make([]u8, 41_000, arena)
+		for &c in payload {c = 'x'}
+		variables.items[0] = {kind = .String, text = string(payload)}
+		input := strings.concatenate({`{"rows":"`, string(payload), `","items":"old"}`}, arena)
+		buffer := make([]u8, ds.MAX_VALUE_BYTES, arena)
+		for repeats in ([?]int{2, 196}) {
+			refs := make([]string, repeats, arena)
+			for &ref in refs {ref = `"{{rows}}"`}
+			items := strings.join(refs, ",", arena)
+			config := strings.concatenate({`{"items":[`, items, `],"size":2}`}, arena) if op == .Batch else
+			          strings.concatenate({`{"input":[`, items, `],"steps":[]}`}, arena)
+			flow, ok := workflow_parse("w", registered_data_definition(op, config, arena), "{}", arena)
+			if !testing.expect(t, ok) {continue}
+			n, reason := ds.evaluate({op = op, config = config, input = input, input_as = .Json}, buffer, context.allocator)
+			result, evaluated := evaluate_data(flow.steps[0].node, &variables, {}, context.allocator, arena)
+			if repeats == 2 {
+				testing.expect(t, reason == .None && evaluated && n > 0 && result.canonical == string(buffer[:n]))
+				for at in ([?]int{1, 4}) {
+					poll := Select_Poll{stop_at = at}
+					stopped, completed := evaluate_data(flow.steps[0].node, &variables, {ctx = &poll, check = select_poll}, context.allocator, arena)
+					testing.expect(t, !completed && stopped.canonical == "" && poll.calls == at)
+				}
+			} else {
+				testing.expect(t, reason == .Limit && n == 0 && !evaluated && result.canonical == "")
+			}
+		}
+	}
+}
+
+@(test)
+registered_data_has_no_handover_continuation :: proc(t: ^testing.T) {
+	storage: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&storage)
+	defer mem.dynamic_arena_destroy(&storage)
+	arena := mem.dynamic_arena_allocator(&storage)
+	prefix :: `{"id":"w","nodes":[{"id":"start","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{}}},{"id":"ask","kind":"plugin","pluginId":"noko/handover-request","version":"1","config":{"reason":"userInputRequired","question":{"id":"q","text":"Continue?"},"resumeStepId":"finish"}},`
+	suffix :: `],"steps":[{"id":"start","nodeId":"start","transitions":[{"toStepId":"ask"}]},{"id":"ask","nodeId":"ask","transitions":[{"toStepId":"finish"}]},{"id":"finish","nodeId":"p"}]}`
+	for body, index in ([?]string{
+		COMPOSE_NODE,
+		`{"id":"p","kind":"plugin","pluginId":"noko/array-batch","version":"1","config":{"items":[]}}`,
+		`{"id":"p","kind":"plugin","pluginId":"noko/json-transform","version":"1","config":{"input":null,"steps":[]}}`,
+	}) {
+		source := strings.concatenate({prefix, body, suffix}, arena)
+		flow, ok := workflow_parse("w", source, "{}", arena)
+		if !testing.expect(t, ok) {continue}
+		path, _, _ := local_continuation_path(flow, 1, arena)
+		testing.expect_value(t, path, Local_Continuation_Kind.Supported if index == 0 else .Legacy)
 	}
 }

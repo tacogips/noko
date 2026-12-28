@@ -43,6 +43,10 @@ UNIT = ["taskcommand.every_guard_of_a_decision_refuses",
         "taskcommand.selector_pins_config_and_publishes_only_committed_output",
         "taskcommand.selector_bounds_and_stop",
         "taskcommand.selector_allocations_fail_closed",
+        "taskcommand.registered_data_operators",
+        "taskcommand.registered_data_shapes_and_limits",
+        "taskcommand.registered_data_allocations_fail_closed",
+        "taskcommand.registered_data_has_no_handover_continuation",
         "taskcommand.run_custody_commits_before_delivery_and_drains_after_close",
         "taskcommand.run_custody_rejects_stale_tickets_and_late_admission",
         "taskcommand.run_custody_requires_positive_orphan_evidence",
@@ -382,6 +386,11 @@ def main():
     print(run("process", [sys.executable, "-B", "tests/task_command/process.py", work / "process", *binaries]))
     print(run("selector-process", [sys.executable, "-B", "tests/task_command/data_process.py",
                                    work / "selector-process", *binaries]))
+    probe = work / "data-pin-probe"
+    run("data-pin-probe-build", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main",
+                                check_modes.tool(), "-define:NOKO_CATALOG_DURABILITY_PROBE=true", f"-out:{probe}"])
+    print(run("data-pin-drift", [sys.executable, "-B", "tests/task_command/data_process.py",
+                                 work / "data-pin-drift", "--pin-probe", probe]))
     print(f"task command passed: {len(directed) + len(run_directed)} directed and "
           f"{len(seeded) + len(run_seeded)} seeded traces, 3 mutants")
 
