@@ -56,6 +56,30 @@ result and ownership rules in noko-command-steps sections 4, 6 and 8,
 It does not prove JSON selection, secret handling or native persistence.
 Keep the proof and command-step model, replay and mutation controls intact.
 
+### Review P1 addressed in the design — literal schema keys
+
+The grammar change alone exposes a product defect in
+`odin/flowplan/prepare.odin:96–122`. After schema checking and layer
+merge (lines 147–155), bind_parameters scans every layer, including
+replaced declarations. It skips bases and config, then assumes every
+decoded key named `param` introduces a binding reference. A property
+definition has an object value, so the scan looks up an empty name.
+A const object can instead trigger lookup of an arbitrary literal.
+With no parameters either produces Resolution/Missing_Parameter
+(`diagnostic.odin:172–173`). This is a source finding. On the unmodified
+base the earlier Unsupported refusal prevents reaching this scan.
+
+Only plan reference positions may populate `p.references`. Schema keys
+and values are literal even when they spell a declared parameter name.
+In `odin/flowplan/prepare.odin:104–105` extend the literal-config comment
+and use `if key == "config" || key == "stdoutSchema" {i = s.tape[i+1].next; continue}`.
+Jump over exactly the validated value subtree in every layer. Keep
+schema validation, sibling reference checks, layer order and hashing
+of the original source unchanged. This is the sole additional file
+needed beyond the slice's `odin/flowplan/command*.odin` glob. Include
+`odin/flowplan/prepare.odin` in implementation scope for this binder
+change only. The design revision leaves the workflow manifest untouched.
+
 ### Admission and ownership
 
 1. In `odin/flowplan/command.odin` append stdoutSchema after changeTracking
@@ -184,6 +208,22 @@ required versus optional, depth 16/17, Unicode sorting and escaping,
 numeric boundaries, output and double-escape overflow, tiny destinations,
 secret overlap and escape decoding. Inject allocation failure at each new
 acquisition. Verify no output on internal error and no cross-slot borrowing.
+
+For P1, in `odin/flowplan/command_projection_test.odin` compile and admit
+with no parameters or bindings and this literal stdoutSchema
+
+```json
+{"type":"object","properties":{"param":{"type":"string"}},"required":["param"],"const":{"param":"x"}}
+```
+
+Assert the accessor returns the original schema bytes. Also test the
+property alone and the const alone so the first lookup cannot hide the
+second. These cases fail after grammar admission without the binder fix
+and must pass with it under `test:flowplan`. Place argv after stdoutSchema
+and add `{"param":"x"}` as its second argument in a negative control.
+Require Missing_Parameter at the argv reference, then declare and bind x
+to a different string and verify only argv changes. This catches skipping
+the rest of the command or substituting inside the schema.
 
 Extend `tests/command_steps/check.py` process cases for both driver and
 noko. Use Home, existing grants, isolated stores, and a synthetic executable
