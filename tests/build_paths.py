@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 CLI = CHECKOUT / "bin/raven"
-PIN = "2b50b167e45c360f27a203ec8fd33de72ce8ee74"
+PIN = "2d5278b971d9545c1e4438f0f0d148f55b69f032"
 
 
 def checkout_dir(project, root):
