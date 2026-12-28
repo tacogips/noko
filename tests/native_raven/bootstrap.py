@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -14,7 +15,8 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
+PIN = "2b50b167e45c360f27a203ec8fd33de72ce8ee74"
+PREVIOUS_PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
 ALIASES = ("raven-ir", "raven-lean", "raven-quint")
 IR_PACKAGE = "examples/gate_controller"
@@ -61,9 +63,13 @@ class NativeBootstrap(unittest.TestCase):
         self.bin = self.project / "bin"
         self.receipt = self.bin / ".raven-bootstrap.json"
 
-    def command(self, *args, code=0, env=None, cwd=None):
-        result = subprocess.run(args, cwd=cwd or self.project, env=self.env if env is None else env,
+    def command(self, *args, code=0, env=None, cwd=None, log=False):
+        cwd = cwd or self.project
+        result = subprocess.run(args, cwd=cwd, env=self.env if env is None else env,
                                 text=True, capture_output=True, timeout=180)
+        if log:
+            print(f"{cwd}: {shlex.join(map(str, args))}\nexit {result.returncode}\n"
+                  f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}", flush=True)
         details = []
         if result.returncode != code and self.project.exists():
             for log in self.project.glob(".raven/checks.*/*.log"):
@@ -129,6 +135,13 @@ run = "echo should-not-run"
                          f"160000 {PIN} 0\tvendor/raven")
         self.assertEqual(self.command("git", "rev-parse", "HEAD", cwd=self.project / "vendor/raven").stdout.strip(), PIN)
         self.assertEqual(self.command("git", "status", "--porcelain", cwd=self.project / "vendor/raven").stdout, "")
+        vendor = self.project / "vendor/raven"
+        formal = self.command("git", "ls-files", "-z", "--", "formal/*.odin", cwd=vendor).stdout
+        tracked_formal = {name: digest(vendor / name) for name in formal.split("\0") if name}
+        self.assertTrue(tracked_formal)
+        receipt_formal = {name: sha for name, sha in receipt["sources"].items()
+                          if name.startswith("formal/")}
+        self.assertEqual(receipt_formal, tracked_formal)
         for alias in ALIASES:
             self.assertEqual(os.readlink(self.bin / alias), "raven")
             self.assertEqual(digest(self.bin / alias), receipt["executable"])
@@ -414,6 +427,16 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assert_pinned()
         self.assertFalse(os.path.lexists(self.project / ".raven"))
         original = manifest(self.bin)
+        task_file = self.project / "mise.toml"
+        declared = task_file.read_text()
+        formal_glob = '"vendor/raven/formal/*.odin", '
+        self.assertIn(formal_glob, declared)
+        task_file.write_text(declared.replace(formal_glob, "", 1))
+        omitted = self.setup("build", code=1)
+        self.assertIn("Noko build:raven sources differ from pinned Raven", omitted.stderr)
+        self.assertEqual(manifest(self.bin), original)
+        self.assertEqual(record.read_text().splitlines(), ["build"])
+        task_file.write_text(declared)
         self.setup("build")
         self.assertEqual(manifest(self.bin), original)
         self.assertEqual(record.read_text().splitlines(), ["build"])
@@ -438,6 +461,15 @@ os.execv({str(real)!r}, [{str(real)!r}, *args])
         self.assertEqual(record.read_text().splitlines(), ["build"] * 4)
         print("bootstrap fixture: one initial compile, zero on reuse, one failed attempt, "
               "one stale rebuild and one explicit development compile", flush=True)
+
+        # A matching executable and newer mtimes cannot make an old pin reusable.
+        receipt = json.loads(self.receipt.read_text())
+        self.receipt.write_text(json.dumps(dict(receipt, pin=PREVIOUS_PIN)))
+        for path in (raven, self.receipt):
+            os.utime(path, (2100000000, 2100000000))
+        self.setup("build")
+        self.assertEqual(record.read_text().splitlines(), ["build"] * 5)
+        self.assert_pinned()
 
     def test_refuses_foreign_executable_aliases_and_receipt(self):
         self.fixture()
@@ -737,6 +769,70 @@ assert not (blocked / '.raven').is_symlink()
             self.assertEqual(Path(env["RAVEN_LEAN_BINDINGS"]).read_bytes(), (ROOT / checked).read_bytes())
         self.assertFalse((self.project / "lean-odin").exists())
         self.assertFalse((self.project / "called-python").exists())
+
+    def test_project_verify(self):
+        env = dict(self.env)
+        env.pop("NOKO_RAVEN_DIR", None)
+        installed, active = ROOT / "bin/raven", ROOT / ".raven/raven"
+        receipt = json.loads((ROOT / "bin/.raven-bootstrap.json").read_text())
+        self.assertEqual(receipt["pin"], PIN)
+        for executable in (installed, active):
+            self.assertEqual(digest(executable), receipt["executable"])
+            help_text = self.command(executable, "verify", "--help", env=env, log=True).stdout
+            for option in ("[--list]", "[--jobs N]", "[PATH...]", "verify --starter"):
+                self.assertIn(option, help_text)
+
+        lean = self.command("mise", "where", "github:leanprover/lean4", cwd=ROOT, env=env).stdout.strip()
+        lean = Path(lean) / "bin/lean"
+        self.assertTrue(lean.is_absolute() and os.access(lean, os.X_OK), lean)
+        env["RAVEN_TOOL_LEAN"] = str(lean)
+        self.command("git", "init", "-q", env=env)
+        (self.project / "Good.lean").write_text("theorem t : True := trivial\n")
+        expected = ["proof        Good.lean", "raven verify: 1 part, 0 skipped, 0 unresolved"]
+        listed = self.command(installed, "verify", "--list", env=env, log=True)
+        self.assertEqual(listed.stdout.splitlines(), expected)
+        for name in (".raven", "_apalache-out"):
+            self.assertFalse(os.path.lexists(self.project / name))
+        self.assertFalse(Path(env["RAVEN_BUILD_ROOT"]).exists())
+
+        checked = self.command(active, "verify", "--jobs", "1", "Good.lean", env=env, log=True)
+        self.assertRegex(checked.stdout, r"(?m)^ok +proof Good\.lean \(")
+        self.assertIn("raven verify: 1 passed, 0 failed, 0 blocked, 0 unresolved, 0 skipped",
+                      checked.stdout.splitlines())
+
+        (self.project / "Lost.lean").write_text("import Nowhere\ntheorem t : True := trivial\n")
+        unresolved = "unresolved   Lost.lean: no directory resolves all its imports"
+        listed = self.command(installed, "verify", "--list", env=env, code=1, log=True)
+        self.assertEqual(listed.stdout.splitlines(), [
+            expected[0], unresolved, "raven verify: 1 part, 0 skipped, 1 unresolved",
+        ])
+        selected = self.command(installed, "verify", "--list", "Good.lean", env=env, log=True)
+        self.assertEqual(selected.stdout.splitlines(), expected)
+        refused = self.command(active, "verify", "--jobs", "1", "Lost.lean", env=env, code=1, log=True)
+        self.assertEqual(refused.stdout.splitlines(), [
+            unresolved, "raven verify: 0 parts, 0 skipped, 1 unresolved",
+        ])
+        self.assertIn("nothing to verify under Lost.lean", refused.stderr)
+
+    def test_noko_project_inventory_refuses_unresolved_sources(self):
+        self.assertFalse(os.path.lexists(ROOT / "raven.json"))
+        env = dict(self.env)
+        env.pop("NOKO_RAVEN_DIR", None)
+        placement = os.environ.get("RAVEN_BUILD_ROOT")
+        if placement is None:
+            env.pop("RAVEN_BUILD_ROOT")
+        else:
+            env["RAVEN_BUILD_ROOT"] = placement
+        listed = self.command(ROOT / ".raven/raven", "verify", "--list", cwd=ROOT, env=env,
+                              code=1, log=True)
+        self.assertRegex(listed.stdout, r"(?m)^raven verify: [1-9]\d* parts?, \d+ skipped, [1-9]\d* unresolved$")
+        for finding in (
+            "odin/eventquery/graphql_events.qnt: has init and step but no invariant safe",
+            "odin/catalog/replay: has no one state machine; say it under replays in raven.json",
+            "odin/agentquota/tests: traces that no replay program is known for; say it under traces in raven.json",
+            "odin/agentquota/tests/Admission.lean: no directory resolves all its imports",
+        ):
+            self.assertIn(f"unresolved   {finding}", listed.stdout.splitlines())
 
     def test_builds_run_replacements(self):
         # Execute the pin's identity-change cases against Noko's installed CLI too.

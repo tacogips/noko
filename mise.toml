@@ -106,6 +106,7 @@ sources = [
   "vendor/raven/ir/args/*.odin",
   "vendor/raven/cli/raven-builds.md",
   "vendor/raven/support/*.odin",
+  "vendor/raven/formal/*.odin",
   "vendor/raven/ir/*.odin",
   "vendor/raven/ir/cmd/*.odin",
   "vendor/raven/ir/kernel/*.odin",

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import check_modes
 
-PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
+PIN = "2b50b167e45c360f27a203ec8fd33de72ce8ee74"
 REFERENCE = "32b596f656173dc72175adc26c713a25de70b11a"
 
 
@@ -63,6 +63,8 @@ def native_commands(project):
         yield command
     for script in ("tests/build_paths.py", "tests/builds_run_edges.py"):
         yield [sys.executable, "-B", script]
+    yield ["odin", "test", "formal", "-vet", check_modes.tool(), "-out:.raven/formal-unit",
+           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 
 
 def main():
