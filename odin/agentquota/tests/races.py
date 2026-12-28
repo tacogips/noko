@@ -1,10 +1,12 @@
 """Bounded real-child probes for supersession, cancellation and admission."""
+import errno
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 CASES = ("switch", "late-failure", "same", "aba", "cancel", "expiry", "timeout", "stream",
          "pre-expiry", "pre-timeout", "pre-cancel", "final-expiry", "final-timeout",
@@ -56,6 +58,59 @@ else:
 '''
 
 
+def require_teardown(mode, launch, pre_launch, *, kill=os.kill, killpg=os.killpg,
+                     monotonic_ns=time.monotonic_ns, sleep=time.sleep):
+    if not launch.isascii() or not launch.isdecimal():
+        raise ValueError(f"{mode}: invalid launch PID {launch!r}")
+    pid = int(launch)
+    if not 1 < pid <= 2**31 - 1:
+        raise ValueError(f"{mode}: invalid launch PID {launch!r}")
+
+    pipe = mode == "pipe"
+    group = f"{mode}: PGID {pid}"
+    if pipe:
+        start = monotonic_ns()
+        # Miko's group observation budget, capped before the fixture's 12 s watchdog.
+        deadline = min(start + 2_000_000_000, pre_launch + 12_000_000_000)
+        if start >= deadline:
+            raise TimeoutError(f"{group}: teardown deadline expired (no group probe)")
+
+    probe = kill if pipe else killpg
+    target = f"{mode}: leader PID {pid}" if pipe else group
+    try:
+        probe(pid, 0)
+    except OSError as error:
+        if error.errno != errno.ESRCH:
+            raise
+    else:
+        raise ValueError(f"{target} still present")
+    if not pipe:
+        return
+
+    last = "no group probe"
+    while monotonic_ns() < deadline:
+        try:
+            killpg(pid, 0)
+        except OSError as error:
+            if error.errno == errno.ESRCH:
+                last = "ESRCH"
+            elif error.errno == errno.EPERM:
+                last = "EPERM"
+            else:
+                raise
+        else:
+            last = "present"
+
+        remaining = deadline - monotonic_ns()
+        if remaining <= 0:
+            break
+        if last == "ESRCH":
+            return
+        sleep(min(2_000_000, remaining) / 1_000_000_000)
+
+    raise TimeoutError(f"{group}: teardown deadline expired ({last})")
+
+
 def check(binary, parent):
     for mode in CASES:
         with tempfile.TemporaryDirectory(dir=parent) as work:
@@ -69,6 +124,7 @@ def check(binary, parent):
             exe.chmod(0o700)
             (folder / "mode").write_text(mode)
             marker = folder / "started"
+            pre_launch = time.monotonic_ns()
             result = subprocess.run([binary, mode, exe, folder, marker, folder / "release"],
                                     capture_output=True, text=True, timeout=18,
                                     env=dict(os.environ, PROBE_SECRET="forbidden"))
@@ -89,11 +145,7 @@ def check(binary, parent):
             if mode in ("switch", "same", "aba", "late-failure") and not (folder / "delivered").exists():
                 raise ValueError(f"{mode}: late response not sent")
             for pid in launched:
-                try:
-                    os.killpg(int(pid), 0)
-                except ProcessLookupError:
-                    continue
-                raise ValueError(f"{mode}: child still present")
+                require_teardown(mode, pid, pre_launch)
             print(mode, "ok", flush=True)
 
 

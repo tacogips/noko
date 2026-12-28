@@ -36,6 +36,8 @@ def main():
     }:
         raise ValueError("incomplete Lean admission matrix")
 
+    run("teardown-controls", sys.executable, "-B", TESTS / "teardown_controls.py")
+
     for mode in check_modes.select(("none", "speed")):
         def build(name, src):
             binary = evidence / f"{name}-{mode}"
