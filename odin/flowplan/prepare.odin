@@ -1,6 +1,7 @@
 package flowplan
 
 import "core:mem"
+import sp "../stdoutprojection"
 
 // Private front end. A prepared definition is NOT an executable plan.
 // Graph validation, lowering and admission must all precede any effect.
@@ -8,6 +9,7 @@ import "core:mem"
 Preparation :: struct {
 	allocator: mem.Allocator,
 	schema: Schema,
+	stdout_schema_scratch: sp.Schema_Scratch,
 	merged: Merged,
 	tokens: [65536]Token,
 	decoded_source: [1048576]u8,
@@ -101,8 +103,8 @@ bind_parameters :: proc(p: ^Preparation, bindings: []Binding, used: u32) -> Prep
 			if s.tape[i].kind != .Key {i += 1; continue}
 			key := decoded(s,i)
 			if key == "bases" {i = s.tape[i+1].next; continue}
-			// A data config is literal: {"param":…} has no meaning inside.
-			if key == "config" {i = s.tape[i+1].next; continue}
+			// Data configs and stdout schemas are literal, including param keys.
+			if key == "config" || key == "stdoutSchema" {i = s.tape[i+1].next; continue}
 			if key == "param" {
 				// Schema enforces a single-key object, so i-1 is its open.
 				ref := decoded(s,i+1)
@@ -144,6 +146,7 @@ prepare :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, diagnostic:
 	result := scan(s.source,s.pool,p.tokens[:])
 	if result.code != .None {return nil,{phase=.Syntax,syntax=result}}
 	s.tape = p.tokens[:result.count]
+	s.stdout_schema_scratch = &p.stdout_schema_scratch
 	if !schema_check(s) {return nil,{phase=.Schema,schema=s.err}}
 	n, be := binding_size(bindings)
 	if be.code != .None {return nil,{phase=.Binding,binding=be}}

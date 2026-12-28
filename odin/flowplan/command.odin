@@ -1,5 +1,7 @@
 package flowplan
 
+import sp "../stdoutprojection"
+
 // The command node of noko-plan-2 (docs/migration/noko-command-steps.md
 // section 4): its closed schema, lowering and read accessors.
 
@@ -35,6 +37,7 @@ Command_Record :: struct {
 	accept_any, repeatable: bool,
 	tracking: bool,
 	paths_from: Span,
+	stdout_schema_start, stdout_schema_end: u32,
 	root_identity: Workspace_Identity,
 	observation_inline_limit: u32,
 }
@@ -148,7 +151,7 @@ schema_boolean :: proc(s: ^Schema, i: u32) -> bool {
 @(private)
 schema_command :: proc(s: ^Schema, i: u32) -> bool {
 	f: Fields
-	if !fields(s,i,{"argv","output","cwd","env","timeoutMs","accept","repeatable","changeTracking"},2,&f) {return false}
+	if !fields(s,i,{"argv","output","cwd","env","timeoutMs","accept","repeatable","changeTracking","stdoutSchema"},2,&f) {return false}
 	argv, output, cwd, env := f.values[0], f.values[1], f.values[2], f.values[3]
 	timeout, accept, repeatable := f.values[4], f.values[5], f.values[6]
 	if !schema_command_argv(s,argv) || !choice(s,output,{"stdout","status","report"}) {return false}
@@ -164,7 +167,21 @@ schema_command :: proc(s: ^Schema, i: u32) -> bool {
 		if decoded(s,accept) == "any" && decoded(s,output) == "stdout" {return reject(s,accept,.Invalid_Value)}
 	}
 	if repeatable != 0 && !schema_boolean(s,repeatable) {return false}
-	return f.values[7] == 0 || schema_change_tracking(s,f.values[7])
+	if f.values[7] != 0 && !schema_change_tracking(s,f.values[7]) {return false}
+	schema := f.values[8]
+	if schema == 0 {return true}
+	if decoded(s,output) != "stdout" || (accept != 0 && decoded(s,accept) != "success") {
+		return reject(s,schema,.Invalid_Value)
+	}
+	t := s.tape[schema]
+	if t.kind != .Object {return reject(s,schema,.Wrong_Type)}
+	if s.stdout_schema_scratch == nil {return reject(s,schema,.Invalid_Value)}
+	status, at := sp.preflight(string(s.source[t.start:t.end]), s.stdout_schema_scratch)
+	if status == .Success {return true}
+	token := schema
+	offset := t.start + u32(at)
+	for j := schema+1; j < t.next && s.tape[j].start <= offset; j += 1 {token = j}
+	return reject(s,token,.Invalid_Value)
 }
 
 // Copies the final record of one command node into the flat plan-owned tables.
@@ -195,6 +212,9 @@ lower_command :: proc(p: ^Preparation, b: ^Backing, node: int, obj: u32) -> Diag
 	}
 	if tracking := lookup_member(s,command,"changeTracking"); tracking != 0 {
 		lower_change_tracking(s,record,tracking)
+	}
+	if schema := lookup_member(s,command,"stdoutSchema"); schema != 0 {
+		record.stdout_schema_start, record.stdout_schema_end = s.tape[schema].start, s.tape[schema].end
 	}
 	env := lookup_member(s,command,"env")
 	record.first_env = b.n_env
@@ -238,4 +258,14 @@ command_env :: proc(p: ^Plan, i: Node_Index, k: u32) -> (Command_Env, bool) {
 	name, value := material(b.pool,row.name), material(b.pool,row.value)
 	if row.secret {return {name = name, secret = value, is_secret = true}, true}
 	return {name = name, value = value}, true
+}
+
+// Borrows the exact authored schema bytes through release of the plan.
+command_stdout_schema :: proc(p: ^Plan, i: Node_Index) -> (string, bool) {
+	b, r := command_record(p,i)
+	if r == nil {return "", false}
+	start, end := r.stdout_schema_start, r.stdout_schema_end
+	if start == 0 && end == 0 {return "", true}
+	if start >= end || int(end) > len(b.source) {return "", false}
+	return string(b.source[start:end]), true
 }

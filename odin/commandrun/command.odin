@@ -3,6 +3,7 @@
 // scheduler or journal (docs/migration/noko-command-steps.md sections 6.1 and 8).
 package commandrun
 
+import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -143,7 +144,13 @@ escape_output :: proc(dst: []u8, c: ^Capture) -> (n: int, truncated, replaced: b
 
 // The one-line JSON report of an end, at most RESULT_BYTES bytes.
 render_report :: proc(dst: []u8, end: End, c: ^Capture) -> (n: int, ok: bool) {
+	return render_report_text(dst, end, c, true)
+}
+
+@(private)
+render_report_text :: proc(dst: []u8, end: End, c: ^Capture, show_stdout: bool) -> (n: int, ok: bool) {
 	escaped: [ESCAPED_ROOM]u8
+	defer mem.zero_explicit(&escaped, size_of(escaped))
 	size, truncated, replaced := escape_output(escaped[:], c)
 	w := Writer{dst = dst[:min(len(dst), RESULT_BYTES)], ok = true}
 	switch end.kind {
@@ -169,7 +176,7 @@ render_report :: proc(dst: []u8, end: End, c: ^Capture) -> (n: int, ok: bool) {
 	put(&w, `,"stdoutReplaced":`)
 	put(&w, "true" if replaced else "false")
 	put(&w, `,"stdout":"`)
-	put(&w, string(escaped[:size]))
+	if show_stdout {put(&w, string(escaped[:size]))}
 	put(&w, `"}`)
 	return w.n, w.ok
 }

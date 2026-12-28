@@ -326,3 +326,109 @@ tracked_wire_keeps_the_ordinary_tail :: proc(t: ^testing.T) {
 	_, bad := decode_pinned(bytes[:prefix+n],context.allocator)
 	testing.expect(t,!bad)
 }
+
+@(test)
+stdout_projection_validates_selected_values :: proc(t: ^testing.T) {
+	schema :: `{"type":"object","properties":{"a":{"type":"array","items":{"type":"object","properties":{"y":{"type":"integer"},"b":{"type":"number"}},"required":["b","y"]}},"z":{"type":"integer"},"optional":{"type":"integer"}},"required":["a","z"]}`
+	invalid :: `{"status":"invalid_summary","stdout":""}`
+	Row :: struct {input, want: string}
+	for row in ([?]Row{
+		{"{\"z\":1,\"a\":[{\"y\":2,\"extra\":0,\"b\":3}],\"extra\":0,\"optional\":\"wrong\"}\n", `{"a":[{"b":3,"y":2}],"z":1}`},
+		{`{"a":[],"\u007a":"old","z":1}`, `{"a":[],"z":1}`},
+		{`{"a":[],"z":1.0}`, `{"a":[],"z":1.0}`},
+		{`{"a":[],"z":18446744073709551615}`, `{"a":[],"z":18446744073709551615}`},
+		{`{"a":[],"z":-9223372036854775808}`, `{"a":[],"z":-9223372036854775808}`},
+		{`{"a":[],"z":"wrong"}`, invalid},
+		{`{"a":[{"y":2}],"z":1}`, invalid},
+		{`{"a":[null],"z":1}`, invalid},
+		{`{"a":[],"z":1,"discarded":"\ud800"}`, invalid},
+		{"{\"a\":[],\"z\":1,\"discarded\":\"\xff\"}", invalid},
+		{`{"a":[],"z":1,"discarded":01}`, invalid},
+		{`{"a":[],"z":1} {}`, invalid},
+		{`{"a":[],"z":1`, invalid},
+	}) {
+		c: Capture
+		capture_of(&c, row.input)
+		dst: [RESULT_BYTES]u8
+		n, failed, ok := settle_result(dst[:], .Stdout, false, {}, &c, schema, nil, context.allocator)
+		testing.expect_value(t, string(dst[:n]), row.want)
+		testing.expect(t, ok && failed == (row.want == invalid))
+	}
+}
+
+@(test)
+stdout_projection_constraints_and_unicode :: proc(t: ^testing.T) {
+	schema :: `{"type":"object","properties":{"é":{"type":"string","minLength":1,"maxLength":1},"a":{"type":"string"},"x":{"type":"integer","minimum":9007199254740993,"maximum":9007199254740993},"list":{"type":"array","items":{"type":"number"},"uniqueItems":true,"minItems":1,"maxItems":3}},"required":["é","a","x"],"allOf":[{"additionalProperties":false,"properties":{"a":{},"é":{},"x":{"enum":[9007199254740993]},"list":{}}}],"anyOf":[{"required":["a"]},{"required":["b"]}],"oneOf":[{"required":["x"]},{"required":["b"]}]}`
+	c: Capture
+	dst: [RESULT_BYTES]u8
+	capture_of(&c, `{"\u00e9":"e\u0301","a":"\u0000\u0022\/\uD83D\uDE00","x":9007199254740993,"list":[1,1.0]}`)
+	n, failed, ok := settle_result(dst[:], .Stdout, false, {}, &c, schema, nil, context.allocator)
+	testing.expect(t, ok && !failed)
+	testing.expect_value(t, string(dst[:n]), `{"a":"\u0000\"/😀","x":9007199254740993,"é":"é"}`)
+	capture_of(&c, `{"é":"a","a":"","x":9007199254740992}`)
+	n, failed, ok = settle_result(dst[:], .Stdout, false, {}, &c, schema, nil, context.allocator)
+	testing.expect(t, ok && failed && string(dst[:n]) == INVALID_SUMMARY)
+}
+
+@(test)
+stdout_projection_depth_and_publication_bounds :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	c: Capture
+	dst: [RESULT_BYTES]u8
+	for depth in 16 ..= 17 {
+		schema := strings.concatenate({
+			`{"type":"object","required":["x"],"properties":{"x":`,
+			strings.repeat(`{"type":"array","items":`, depth-1, context.temp_allocator),
+			`{"type":"null"}`, strings.repeat("}", depth+1, context.temp_allocator),
+		}, context.temp_allocator)
+		input := strings.concatenate({`{"x":`, strings.repeat("[", depth-1, context.temp_allocator),
+			"null", strings.repeat("]", depth-1, context.temp_allocator), "}"}, context.temp_allocator)
+		capture_of(&c, input)
+		n, failed, ok := settle_result(dst[:], .Stdout, false, {}, &c, schema, nil, context.allocator)
+		testing.expect(t, ok && failed == (depth == 17))
+		testing.expect_value(t, string(dst[:n]), input if depth == 16 else INVALID_SUMMARY)
+	}
+	schema :: `{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]}`
+	input := strings.concatenate({`{"s":"`, strings.repeat(`\n`, 1600, context.temp_allocator), `"}`}, context.temp_allocator)
+	capture_of(&c, input)
+	n, failed, ok := settle_result(dst[:], .Stdout, false, {}, &c, schema, nil, context.allocator)
+	testing.expect(t, ok && !failed && string(dst[:n]) == input)
+	n, failed, ok = settle_change_result(dst[:], .Stdout, false, {}, &c, {}, .Binding, nil, 0, nil, schema, context.allocator)
+	testing.expect(t, ok && failed && strings.has_prefix(string(dst[:n]), `{"status":"invalid_summary"`))
+	testing.expect(t, strings.contains(string(dst[:n]), `invalid_summary`) && !strings.contains(string(dst[:n]), `\n`))
+	capture_of(&c, strings.concatenate({`{"s":"x"}`, strings.repeat(" ", CAPTURE_BYTES, context.temp_allocator)}, context.temp_allocator))
+	n, failed, ok = settle_result(dst[:], .Stdout, false, {}, &c, schema, nil, context.allocator)
+	testing.expect(t, ok && failed && string(dst[:n]) == INVALID_SUMMARY)
+}
+
+@(test)
+stdout_projection_secret_matching_and_atomic_failure :: proc(t: ^testing.T) {
+	schema :: `{"type":"object","properties":{"s":{"type":"string"}},"required":["s"]}`
+	c: Capture
+	dst: [RESULT_BYTES]u8
+	capture_of(&c, `{"s":"abcdefghi abc\u0064efghi"}`)
+	n, failed, ok := settle_result(dst[:], .Stdout, false, {}, &c, schema, {"abcdef", "defghi"}, context.allocator)
+	testing.expect(t, ok && !failed && string(dst[:n]) == `{"s":"********* *********"}`)
+	for bad in ([?]string{`{"s":"x","sec\u0072et":1}`, `{"s":"x","n":12345678}`, `{"s":"\qsecret"}`}) {
+		capture_of(&c, bad)
+		n, failed, ok = settle_result(dst[:], .Stdout, false, {}, &c, schema, {"secret", "12345678", `\qsecret`}, context.allocator)
+		testing.expect(t, ok && failed && string(dst[:n]) == INVALID_SUMMARY)
+	}
+	capture_of(&c, `{"s":"\u0073ecret"}`)
+	n, failed, ok = settle_result(dst[:], .Stdout, false, {kind = .Exited, code = 7}, &c, schema, {"secret"}, context.allocator)
+	testing.expect(t, ok && failed && strings.has_prefix(string(dst[:n]), `{"status":"exited","code":7,`) &&
+		strings.has_suffix(string(dst[:n]), `"stdout":""}`))
+	capture_of(&c, `{"s":"x"}`)
+	tiny := [1]u8{'!'}
+	n, _, ok = settle_result(tiny[:], .Stdout, false, {}, &c, schema, nil, context.allocator)
+	testing.expect(t, !ok && n == 0 && tiny[0] == '!')
+	refuse :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+		old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		return nil, .Out_Of_Memory
+	}
+	dst[0] = '!'
+	n, _, ok = settle_result(dst[:], .Stdout, false, {}, &c, schema, nil, {refuse, nil})
+	testing.expect(t, !ok && n == 0 && dst[0] == '!')
+	n, _, ok = settle_change_result(dst[:], .Stdout, false, {}, &c, {}, .Binding, nil, 0, nil, schema, {refuse, nil})
+	testing.expect(t, !ok && n == 0 && dst[0] == '!')
+}

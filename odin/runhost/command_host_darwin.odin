@@ -34,6 +34,7 @@ Command_Slot :: struct {
 	limits:   cr.Limits,
 	form:     cr.Form,
 	accept:   bool,
+	schema:   string, // borrows the admitted plan, as argv does, through worker join
 	capture:  cr.Capture,
 	change:   ^Change_Slot,
 	tracked:  bool,
@@ -193,6 +194,9 @@ command_prepare :: proc(s: ^Session, slot_idx: int, step: u32) -> bool {
 		s.command.slots[slot_idx] = slot
 	}
 	slot.a = s.a
+	schema, valid := fpl.command_stdout_schema(handle, sv.node)
+	if !valid {return false}
+	slot.schema = schema
 	exe := cr.self_path(&slot.guard)
 	if exe == "" {return false}
 	slot.guard_n = len(exe)
@@ -262,10 +266,10 @@ command_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	case .Lost: fr.job_command_lost(job, false)
 	case .Cancelled: fr.job_command_stopped(job)
 	case .Ended:
-		cr.mask_secrets(&slot.capture, slot.hidden[:slot.n_hidden])
 		result: [cr.RESULT_BYTES]u8
 		defer mem.zero_explicit(&result, size_of(result))
-		n, failed, ok := cr.render_result(result[:], slot.form, slot.accept, end, &slot.capture)
+		n, failed, ok := cr.settle_result(result[:], slot.form, slot.accept, end, &slot.capture,
+			slot.schema, slot.hidden[:slot.n_hidden], slot.a)
 		if !ok {
 			fr.job_command_lost(job, false)
 			return

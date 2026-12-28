@@ -233,18 +233,13 @@ change_payload :: proc(w: ^Writer, prefix, records: string, count: int, reason: 
 render_change_result :: proc(dst: []u8, form: Form, accept: bool, end: End, capture: ^Capture,
 	origin: Change_Origin, reason: Change_Reason, changes: ^Changes, limit: u32, hidden: []string,
 ) -> (int, bool, bool) {
-	if reason == .Complete && (changes == nil || changes.total < 0 || changes.total > MAX_CHANGE_RECORDS ||
-		changes.digest == ([32]u8{})) {
+	if !valid_change_result(reason,changes) {
 		return 0, false, false
 	}
-	legacy, outer, header, records, inner, trial: [RESULT_BYTES]u8
+	legacy, outer: [RESULT_BYTES]u8
 	defer {
 		mem.zero_explicit(&legacy,size_of(legacy))
 		mem.zero_explicit(&outer,size_of(outer))
-		mem.zero_explicit(&header,size_of(header))
-		mem.zero_explicit(&records,size_of(records))
-		mem.zero_explicit(&inner,size_of(inner))
-		mem.zero_explicit(&trial,size_of(trial))
 	}
 	n, failed, ok := render_result(legacy[:],form,accept,end,capture)
 	if !ok {return 0, failed, false}
@@ -252,11 +247,70 @@ render_change_result :: proc(dst: []u8, form: Form, accept: bool, end: End, capt
 	if !outer_ok {return 0, failed, false}
 	metadata, metadata_ok := report_metadata(outer[:n_outer])
 	if !metadata_ok {return 0, failed, false}
+	used := wrap_change_result(dst,form,string(legacy[:n]),metadata,origin,reason,changes,limit,hidden)
+	return used, failed, used > 0
+}
+
+// Like settle_result, with observation evidence around the same legacy value.
+settle_change_result :: proc(dst: []u8, form: Form, accept: bool, end: End, capture: ^Capture,
+	origin: Change_Origin, reason: Change_Reason, changes: ^Changes, limit: u32, hidden: []string,
+	schema: string, a: mem.Allocator,
+) -> (int, bool, bool) {
+	if schema == "" {
+		mask_secrets(capture,hidden)
+		return render_change_result(dst,form,accept,end,capture,origin,reason,changes,limit,hidden)
+	}
+	if !valid_change_result(reason,changes) {return 0, false, false}
+	legacy, outer, published: [RESULT_BYTES]u8
+	defer {
+		mem.zero_explicit(&legacy,size_of(legacy))
+		mem.zero_explicit(&outer,size_of(outer))
+		mem.zero_explicit(&published,size_of(published))
+	}
+	n, failed, ok := settle_result(legacy[:],form,accept,end,capture,schema,hidden,a)
+	if !ok {return 0, failed, false}
+	metadata: string
+	if failed {
+		metadata, ok = report_metadata(legacy[:n])
+	} else {
+		size, good := render_report_text(outer[:],end,capture,false)
+		if !good {return 0, false, false}
+		metadata, ok = report_metadata(outer[:size])
+	}
+	if !ok {return 0, failed, false}
+	used := wrap_change_result(published[:],form,string(legacy[:n]),metadata,origin,reason,changes,limit,hidden)
+	if used == 0 && !failed {
+		// Even the zero-record envelope exceeds the publication bound.
+		failed = true
+		metadata, _ = report_metadata(transmute([]u8)INVALID_SUMMARY)
+		used = wrap_change_result(published[:],form,INVALID_SUMMARY,metadata,origin,reason,changes,limit,hidden)
+	}
+	if used == 0 || used > len(dst) {return 0, failed, false}
+	return copy(dst,published[:used]), failed, true
+}
+
+@(private)
+valid_change_result :: proc(reason: Change_Reason, changes: ^Changes) -> bool {
+	return reason != .Complete || (changes != nil && changes.total >= 0 && changes.total <= MAX_CHANGE_RECORDS &&
+		changes.digest != ([32]u8{}))
+}
+
+@(private)
+wrap_change_result :: proc(dst: []u8, form: Form, legacy, metadata: string,
+	origin: Change_Origin, reason: Change_Reason, changes: ^Changes, limit: u32, hidden: []string,
+) -> int {
+	header, records, inner, trial: [RESULT_BYTES]u8
+	defer {
+		mem.zero_explicit(&header,size_of(header))
+		mem.zero_explicit(&records,size_of(records))
+		mem.zero_explicit(&inner,size_of(inner))
+		mem.zero_explicit(&trial,size_of(trial))
+	}
 	prefix := Writer{dst = header[:], ok = true}
 	put(&prefix,`{"version":"` + CHANGE_VERSION + `","form":"`)
 	put(&prefix,CHANGE_FORMS[form])
 	put(&prefix,`","legacy":`)
-	put_json_string(&prefix,string(legacy[:n]))
+	put_json_string(&prefix,legacy)
 	put(&prefix,`,"source":{"size":`)
 	put_uint(&prefix,u64(origin.source_size))
 	put(&prefix,`,"sha256":"`)
@@ -272,7 +326,7 @@ render_change_result :: proc(dst: []u8, form: Form, accept: bool, end: End, capt
 	put(&prefix,`,"selection":"`)
 	put_digest(&prefix,origin.selection)
 	put(&prefix,`"`)
-	if !prefix.ok {return 0, failed, false}
+	if !prefix.ok {return 0}
 
 	rows := Writer{dst = records[:], ok = true}
 	max_inline := min(int(limit), changes.total) if reason == .Complete else 0
@@ -296,5 +350,5 @@ render_change_result :: proc(dst: []u8, form: Form, accept: bool, end: End, capt
 		if !report.ok {break}
 		used = copy(dst,trial[:report.n])
 	}
-	return used, failed, used > 0
+	return used
 }
