@@ -594,8 +594,9 @@ main :: proc() {
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
 		os.exit(phcli.run_main(args[3:]))
 	}
-	// Exactly `noko workflow validate ...` reports the admitted digests.
+	// Definition validation and the legacy file digest forms.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "validate" {
+		if description.claims_validation(args[3:]) {os.exit(effective_validation_main(args[2:]))}
 		os.exit(phcli.validate_main(args[3:]))
 	}
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "catalog" {

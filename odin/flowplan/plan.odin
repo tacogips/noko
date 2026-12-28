@@ -36,6 +36,8 @@ Backing :: struct {
 	params: [64]Stored_Id,
 	param_sizes: [64]u32,
 	n_deps, n_params: u32,
+	environment: [MAX_ENVIRONMENT_NAMES]Span,
+	n_environment: u32,
 	commands: [128]Command_Record, // command nodes only
 	args: [MAX_PLAN_COMMAND_ARGS]Span,
 	envs: [MAX_PLAN_COMMAND_ENV]Command_Env_Span,
@@ -109,6 +111,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 		b.param_sizes[i] = p.values[i].size
 	}
 	for layer in m.order[:m.depth] {
+		collect_environment(s,b,s.layers[layer].definition.token)
 		if d := add_requirements(p,b,s.layers[layer].definition.token); d.code != .None {return d}
 	}
 	for row,i in m.nodes.rows[:m.nodes.count] {
@@ -124,6 +127,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 			if d := lower_command(p,b,i,obj); d.code != .None {return d}
 		}
 		if d := lower_kind(p,b,i,obj); d.code != .None {return d}
+		collect_environment(s,b,obj)
 		if d := add_requirements(p,b,obj); d.code != .None {return d}
 	}
 	for row,i in m.steps.rows[:m.steps.count] {

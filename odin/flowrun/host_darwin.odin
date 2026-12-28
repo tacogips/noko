@@ -192,7 +192,8 @@ host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: 
 	if fd < 0 {
 		return Snapshot{status = .Io}
 	}
-	defer c_close(fd)
+	closed := false
+	defer if !closed { c_close(fd) }
 
 	st: [STAT_BYTES / 8]u64
 	for {
@@ -230,6 +231,14 @@ host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: 
 		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf, a)
 		return Snapshot{status = .Limit}
+	}
+	if strict {
+		closed = true
+		if c_close(fd) != 0 {
+			mem.zero_explicit(raw_data(buf), len(buf))
+			delete(buf, a)
+			return Snapshot{status = .Io}
+		}
 	}
 	return Snapshot{status = .Ok, bytes = buf[:total], backing = buf}
 }

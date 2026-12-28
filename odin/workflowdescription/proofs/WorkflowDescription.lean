@@ -4,7 +4,7 @@ Pure comparisons of the definition read decision in `decision.odin` and
 -/
 namespace WorkflowDescription
 
-inductive Verb | inspect | usage | status
+inductive Verb | inspect | usage | status | validate
   deriving DecidableEq, Repr
 
 inductive Scope | auto | user | project
@@ -84,5 +84,48 @@ example : access { healthy with active := false, verb := .status } = .allow := b
 example : access { healthy with scope := .user } = .hidden := by decide
 example : access { healthy with sameAuthority := false } = .hidden := by decide
 example : access { healthy with source := false, found := false } = .unauthorized := by decide
+
+/-- The host attests the original revision. Overlay compilation has its own
+    identity, and neither origin can borrow the other's attestation. -/
+inductive Snapshot
+  | registered (authority id sequence revision : Nat)
+  | file (id revision : Nat)
+  deriving DecidableEq
+
+structure EffectiveCheck where
+  original : Snapshot
+  inventory : Snapshot
+  available : Bool
+  compiled : Bool
+  overlaysCovered : Bool
+  admitted : Bool
+
+def executable (c : EffectiveCheck) : Prop :=
+  c.inventory = c.original ∧ c.available = true ∧ c.compiled = true ∧
+    c.overlaysCovered = true ∧ c.admitted = true
+
+theorem executable_binds_original (c : EffectiveCheck) (h : executable c) :
+    c.inventory = c.original ∧ c.compiled = true ∧
+      c.overlaysCovered = true ∧ c.admitted = true :=
+  ⟨h.1, h.2.2⟩
+
+theorem file_cannot_borrow_registered_inventory (owner id sequence revision : Nat)
+    (c : EffectiveCheck)
+    (f : c.original = .file id revision)
+    (r : c.inventory = .registered owner id sequence revision) :
+    ¬ executable c := by
+  intro h
+  have equality := (executable_binds_original c h).1
+  rw [r, f] at equality
+  cases equality
+
+def strictHost (available : Bool) (required present : List String) : Bool :=
+  available && required.all (fun name => present.contains name)
+
+theorem strict_host_has_required_names (available : Bool) (required present : List String)
+    (h : strictHost available required present = true) :
+    available = true ∧ ∀ name ∈ required, name ∈ present := by
+  simp only [strictHost, Bool.and_eq_true, List.all_eq_true] at h
+  exact ⟨h.1, fun name member => (by simpa using h.2 name member)⟩
 
 end WorkflowDescription

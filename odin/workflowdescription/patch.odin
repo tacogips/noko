@@ -103,7 +103,7 @@ remove_member :: proc(object: ^Value, key: string) {
 // payloads is a request-owned object of request-owned objects. A refusal
 // discards all of it, so no partial patch is ever visible.
 @(private)
-apply_patch :: proc(payloads: ^Value, patches: Value) -> Refusal {
+apply_patch :: proc(payloads: ^Value, patches: Value, a := context.allocator) -> Refusal {
 	previous := ""
 	for n in 0 ..< len(patches.items) {
 		index := sorted_index(patches, previous, n)
@@ -113,7 +113,12 @@ apply_patch :: proc(payloads: ^Value, patches: Value) -> Refusal {
 		if at < 0 {return .Unknown_Node}
 		payload := &payloads.items[at]
 		if payload.kind != .Object {return .Invalid}
-		if member_index(patch, "sandbox") >= 0 {return .Unsupported_Sandbox}
+		if i := member_index(patch, "sandbox"); i >= 0 {
+			kind := member_index(payload^, "kind")
+			if kind < 0 || payload.items[kind].text != "agent" {return .Unsupported_Sandbox}
+			if problem := canonical_sandbox(&patch.items[i], a); problem != .None {return problem}
+			if !set_member(payload, "sandbox", patch.items[i]) {return .Out_Of_Memory}
+		}
 		if i := member_index(patch, "executionBackend"); i >= 0 {
 			backend, ok := find_backend(patch.items[i].text)
 			if !ok {return .Invalid_Patch}
@@ -128,7 +133,7 @@ apply_patch :: proc(payloads: ^Value, patches: Value) -> Refusal {
 			freeze := member_index(payload^, "modelFreeze")
 			if freeze >= 0 && payload.items[freeze].kind == .True {
 				current := member_index(payload^, "model")
-				if current < 0 || payload.items[current].kind != .String || payload.items[current].text != model {
+				if current < 0 || payload.items[current].kind != .String || strings.trim_space(payload.items[current].text) != model {
 					return .Frozen_Model
 				}
 			}

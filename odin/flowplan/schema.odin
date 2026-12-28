@@ -25,6 +25,7 @@ Schema :: struct {
 	nodes, steps: [512]Declaration,
 	transitions: [256]Transition_Ref,
 	node_count, step_count, edge_count, param_count, dependency_count: u32,
+	environment_count: u32,
 	question_count: u32, // boolean question declarations across every layer
 }
 
@@ -146,7 +147,12 @@ schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 		used += 1
 	}
 	f: Fields
-	if !fields(s,i,names[:used if s.commands else 7 if s.extended else 4],2,&f) {return false}
+	if !s.commands {used = 7 if s.extended else 4}
+	names[used] = "requiredEnvironment"
+	if !fields(s,i,names[:used+1],2,&f) {return false}
+	environment := f.values[used]
+	f.values[used] = 0
+	if environment != 0 && !schema_environment(s,environment) {return false}
 	id, kind, text, sandbox := f.values[0], f.values[1], f.values[2], f.values[3]
 	placement, role, deps := f.values[4], f.values[5], f.values[6]
 	if !id_field(s,id) || !choice(s,kind,KIND_NAMES[:len(KIND_NAMES) if s.commands else LEGACY_KINDS]) {return false}
@@ -366,6 +372,7 @@ schema_definition :: proc(s: ^Schema, obj: u32, f: ^Fields) -> bool {
 	}
 	if f.values[6] != 0 && !schema_parameters(s,f.values[6]) {return false}
 	if f.values[7] != 0 && !dependencies(s,f.values[7]) {return false}
+	if f.values[8] != 0 && !schema_environment(s,f.values[8]) {return false}
 	return true
 }
 
@@ -374,7 +381,7 @@ schema_definition :: proc(s: ^Schema, obj: u32, f: ^Fields) -> bool {
 // caller-owned scratch because its layer slices refer to its own arrays.
 @(private)
 schema_check :: proc(s: ^Schema) -> bool {
-	root := []string{"format","id","entryStepId","nodes","steps","transitions","extends","parameters","requires","bases","maxIssues"}
+	root := []string{"format","id","entryStepId","nodes","steps","transitions","extends","parameters","requires","bases","maxIssues",""}
 	f: Fields
 	if s.tape[0].kind != .Object {return reject(s,0,.Wrong_Type)}
 	for i: u32 = 1; i < s.tape[0].next; i = s.tape[i+1].next {
@@ -384,17 +391,22 @@ schema_check :: proc(s: ^Schema) -> bool {
 			break
 		}
 	}
-	if !fields(s,0,root[:11 if s.extended else 6],2 if s.extended else 6,&f) ||
+	used := 11 if s.extended else 6
+	root[used] = "requiredEnvironment"
+	if !fields(s,0,root[:used+1],2 if s.extended else 6,&f) ||
 	   !choice(s,f.values[0],{"noko-local-v1","noko-plan-1","noko-plan-2"}) {return false}
 	def: Fields
+	environment := f.values[used]
+	f.values[used] = 0
 	copy(def.values[:8],f.values[1:9])
+	def.values[8] = environment
 	if !schema_definition(s,0,&def) {return false}
 	bases, limit := f.values[9], f.values[10]
 	if bases != 0 {
 		if s.tape[bases].kind != .Array {return reject(s,bases,.Wrong_Type)}
 		for j := bases+1; j < s.tape[bases].next; j = s.tape[j].next {
 			if s.definitions == len(s.layers) {return reject(s,j,.Count_Limit)}
-			if !fields(s,j,root[1:9],1,&def) || !schema_definition(s,j,&def) {return false}
+			if !fields(s,j,{"id","entryStepId","nodes","steps","transitions","extends","parameters","requires","requiredEnvironment"},1,&def) || !schema_definition(s,j,&def) {return false}
 		}
 	}
 	return limit == 0 || positive(s,limit,256)

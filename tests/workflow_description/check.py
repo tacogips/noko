@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate for caller-visible inspect, usage and status.
+"""Gate for caller-visible inspect, usage, status and effective validation.
 
 Run by `mise run verify:workflow-description`. RAVEN_RUN_DIR holds builds,
 traces, logs and synthetic fixtures. All children are bounded foreground
@@ -49,7 +49,7 @@ LAYOUT_FILE = "odin/catalog/detail_layout_darwin_test.odin"
 LAYOUT_PACKAGES = ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep",
                    "definitioncli", "definitionretention", "workflowcli", "statestep", "cachepolicy")
 # package, the tests selected at run time (none selects all), the exact count
-SUITES = ((PACKAGE, (), 7), ("odin/catalog", (LAYOUT_TEST,), 1))
+SUITES = ((PACKAGE, (), 9), ("odin/catalog", (LAYOUT_TEST,), 1))
 # The literal graph of replay/main.odin, spelled again here.
 NODE = {"id": "n", "kind": "literal", "text": "v"}
 STEP = {"id": "s", "nodeId": "n"}
@@ -87,7 +87,7 @@ def lean():
     require(re.search(r"\b(sorry|admit|axiom|native_decide|unsafe)\b", text) is None, "unchecked proof construct")
     run("lean", [".raven/raven", "lean", "prove", proof.relative_to(ROOT)])
     theorems = re.findall(r"^theorem (\w+)", text, re.M)
-    require(len(theorems) == 5, "the proof lost a theorem")
+    require(len(theorems) == 8, "the proof lost a theorem")
     audit = RUN / "Axioms.lean"
     audit.write_text(text + "".join(f"#print axioms WorkflowDescription.{t}\n" for t in theorems))
     where = run("lean-where", ["mise", "where", "github:leanprover/lean4"]).strip().splitlines()
@@ -291,6 +291,42 @@ def mutant_rejected(name, trace, divergence):
 READS = {"aliases": 4, "inactive": 3, "masked": 5, "recovery": 5}
 
 
+def replay_effective(trace_dir, binary):
+    def number(value):
+        return int(value["#bigint"])
+
+    def origin(key):
+        kind = "file" if key["file"] else "registered"
+        expected = (0, 0) if key["file"] else (1, 2)
+        require((number(key["owner"]), number(key["sequence"])) == expected
+                and number(key["id"]) == 1 and number(key["revision"]) == 3, "effective witness key")
+        return kind
+
+    access = {1: "read-only", 2: "workspace-write"}
+    names = ("changedAccessTest", "originAndHostTest")
+    require({p.stem.removesuffix(".itf") for p in trace_dir.glob("*.itf.json")} == set(names),
+            "effective witness inventory")
+    for name, count in zip(names, (4, 5), strict=True):
+        trace = json.loads((trace_dir / f"{name}.itf.json").read_text())
+        require(trace["#meta"]["status"] == "ok" and len(trace["states"]) == count, f"{name} incomplete")
+        for index, row in enumerate(trace["states"]):
+            operation = row["operation"]
+            require(operation == ("init" if index == 0 else "observe"), f"{name} operation {index}")
+            operands = [operation]
+            if operation == "observe":
+                i = row["last"]
+                require(all(i[k] for k in ("rights", "current", "compiled", "allFields", "allBranches",
+                                           "available", "hostAvailable")) and set(i["required"]["#set"]) == {"A", "a"}
+                        and len(i["supportedAccess"]["#set"]) == 1, "effective witness outside replay fixture")
+                operands.extend((origin(i["original"]), origin(i["inventory"]), access[number(i["effectiveAccess"])],
+                                 access[number(i["supportedAccess"]["#set"][0])], "strict" if i["strict"] else "unchecked",
+                                 *i["present"]["#set"]))
+            actual = run(f"effective-replay-{name}-{index}", [binary, *operands])
+            stable = row["stored"] == row["previous"] and number(row["stored"]["launches"]) == 0
+            expected = f'{str(row["accepted"]).lower()} {str(stable).lower()}'
+            require(actual.strip() == expected, f"{name} row {index}: expected {expected}, got {actual!r}")
+
+
 def model():
     spec = f"{HERE}/WorkflowDescription.qnt"
     traces = RUN / "traces"
@@ -300,6 +336,16 @@ def model():
                             "--out-itf", f"{traces}/{{test}}.itf.json"])
     run("quint-invariant", ["quint", "run", spec, "--invariant=safe", "--max-samples=1000", "--max-steps=12",
                             "--seed=12345", "--backend", "rust", "--verbosity=1"])
+    effective = f"{HERE}/EffectiveValidation.qnt"
+    effective_traces = RUN / "effective-traces"
+    effective_traces.mkdir()
+    run("effective-model-check", [".raven/raven", "quint", "check", effective])
+    run("effective-model-cases", ["quint", "test", effective, "--match", "Test$", "--backend", "rust",
+                                  "--seed=12345", "--out-itf", f"{effective_traces}/{{test}}.itf.json"])
+    replay_effective(effective_traces, RUN / f"consumer-{check_modes.last()}")
+    run("effective-model-invariant", ["quint", "run", effective, "--invariant=safe", "--max-samples=1000",
+                                      "--max-steps=12", "--seed=12345", "--backend", "rust", "--verbosity=1"])
+
     named = [traces / f"{w}_run.itf.json" for w in WITNESSES]
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the witness traces are not exactly the named set")
@@ -379,7 +425,7 @@ def check_evidence(logs):
 def check_launches(root):
     """Each source and mode is built once, the tests are selected at run time, and
     a failed build or an empty selection is never a rejection of the mutant."""
-    counts = {f"unit-{Path(PACKAGE).name}-{mode}": 7 for mode in check_modes.select(("none", "speed"))}
+    counts = {f"unit-{Path(PACKAGE).name}-{mode}": SUITES[0][2] for mode in check_modes.select(("none", "speed"))}
     line = layout_line()
     record = (f"[ERROR] --- [2000-01-01 00:00:00] [{Path(LAYOUT_FILE).name}:{line}:damaged()] "
               "expected e to be Corrupt, got None\n")
@@ -796,7 +842,8 @@ def lifecycle(job, runs, durable):
     require(job.call("deactivate", "demo").returncode == 0, "deactivate")
     inactive = job.evidence("demo")
     require(inactive == dict(active, active=False), "toggle drifted")
-    for args in (("usage", "demo"), ("inspect", "demo", "--scope", "auto"), ("usage", "demo", "--structure")):
+    for args in (("usage", "demo"), ("inspect", "demo", "--scope", "auto"), ("usage", "demo", "--structure"),
+                 ("validate", "demo", "--executable")):
         job.refused(b"inactive", *args)
     job.refused(b"not found", "usage", "demo", "--scope", "user")
     require(job.call("activate", "demo").returncode == 0 and job.evidence("demo") == active, "reactivation")
@@ -809,7 +856,7 @@ def lifecycle(job, runs, durable):
     require(changed["revision"] == 2 and changed["digest"] != active["digest"], "update evidence")
     require(job.ok("usage", "demo", "--output", "json") == canonical(authored(updated)), "updated bytes")
     deleted = job.change("delete", "demo", "--expected", newer)
-    for args in (("usage", "demo"), ("status", "demo"), ("inspect", "demo", "--structure")):
+    for args in (("usage", "demo"), ("status", "demo"), ("inspect", "demo", "--structure"), ("validate", "demo")):
         job.refused(b"not found", *args)
     job.change("restore", "demo", snapshot, "--expected", deleted)
     restored = job.evidence("demo")
@@ -817,6 +864,7 @@ def lifecycle(job, runs, durable):
     require(job.ok("usage", "demo") == canonical(authored(first), pretty=True), "restored bytes")
 
     check_damage(job)
+    check_effective_validation(job)
 
     # Durable status needs no catalog and ignores a valid catalog decoy.
     absent = job.paths_env(job.path / "no-config", job.path / "no-store")
@@ -891,6 +939,120 @@ def check_reads(job, first):
     job.refused(b"not found", "usage", "absent")
 
 
+def check_effective_validation(job):
+    doc = definition("effective", "seed")
+    doc["nodes"][1] = {"id": "m", "kind": "agent", "requiredEnvironment": ["Fixture_A"]}
+    doc["requiredEnvironment"] = ["FIXTURE_A", "FIXTURE_EMPTY", "FIXTURE_A"]
+    name = "effective.json"
+    data = job.source(name, doc)
+    path = job.path / "project" / name
+    job.change("import", "effective", name)
+    missing = job.paths_env(job.path / "no-config", job.path / "no-store")
+    success = b'{"valid":true,"diagnostics":[]}\n'
+    file = ("validate", "--file", name, "--working-dir", str(path.parent))
+    registered = ("validate", "effective")
+    exe = ("--executable", "--structure", "--output", "json")
+    patch = ("--node-patch", '{"m":{"agentSandbox":"read-only"}}')
+    launch = job.path / "would-launch"
+    driver = job.path / "claude"
+    driver.write_text(f'#!/bin/sh\n: > "{launch}"\nexit 97\n')
+    driver.chmod(0o700)
+    missing["PATH"] = f'{job.path}:{missing["PATH"]}'
+    registered_env = dict(job.env, PATH=f'{job.path}:{job.env["PATH"]}')
+    tree, state = job.tree(), job.state()
+
+    def issue(base, options, code, format="json", env=None):
+        done = job.call(*base, *options, "--output", format, env=env)
+        require(done.returncode == 1, f"{base} {options}: {done}")
+        record = json.loads(done.stdout)
+        diagnostic = record if format == "jsonl" else record["diagnostics"][0]
+        require(set(diagnostic) == {"path", "code", "message"} and diagnostic["code"] == code,
+                f"validation issue: {record}")
+        if format == "json":
+            require(record["valid"] is False and len(record["diagnostics"]) == 1, "failure envelope")
+        for private in (str(job.path).encode(), SENTINEL.encode()):
+            require(private not in done.stdout + done.stderr, "validation leaked a private operand")
+        return done.stderr
+
+    require(job.ok(*file, env=missing) == b"workflow is valid\n", "file structure")
+    require(job.ok(*registered, "--structure", "--output", "jsonl") == success, "registered structure")
+    for base, env in ((file, missing), (registered, registered_env)):
+        issue(base, ("--executable",), "notExecutable", env=env)
+        issue(base, ("--node-patch", '{"m":{"agentSandbox":"read-only"},"z":{}}'), "invalidPatch", env=env)
+        issue(base, ("--node-patch", '{"m":{"sandbox":{"backend":"container","container":{"runtime":"default","image":"x"}}}}'),
+              "invalidPatch", "jsonl", env)
+        warning = b"warning: missing required environment: FIXTURE_A, FIXTURE_EMPTY, Fixture_A\n"
+        require(job.ok(*base, "--host", "local", stderr=warning, env=env) == b"workflow is valid\n", "local warning")
+        require(issue(base, ("--strict-host",), "hostCompatibility", env=env) == warning, "strict warning")
+        present = dict(env, FIXTURE_A=SENTINEL, FIXTURE_EMPTY="", Fixture_A="")
+        for value in (SENTINEL, SENTINEL[::-1]):
+            present["FIXTURE_A"] = value
+            require(job.ok(*base, "--strict-host", "--output", "json", env=present) == success,
+                    "strict presence-only check")
+        require(job.ok(*base, "--host", "remote", "--output", "json", env=present,
+                       stderr=b"warning: host inventory unavailable\n") == success, "remote warning")
+        issue(base, ("--host", "remote", "--strict-host"), "hostCompatibility", env=present)
+    for options in (("--node-patch", '{"m":{"output":{}}}'), ("--output", "xml"),
+                    ("effective",), ("--check-agent", "--executable")):
+        job.refused(b"usage: noko workflow validate", *file, *options, code=2, env=missing)
+    require(job.tree() == tree and job.state() == state and not launch.exists(), "validation wrote state or launched")
+
+    def configure(*args):
+        done = CHECKOUT("model-fixture", [job.binary, "model", "default", *args], split=True,
+                        env=registered_env, cwd=job.path / "cwd")
+        require(done.ok and done.returncode == 0, f"model fixture {args[0]}: {done.log}")
+
+    for salt in (b"first", b"second"):
+        configured = hashlib.sha256(data + salt).hexdigest()[:24]
+        configure("set", "--route", "claude-code", configured)
+        tree, state = job.tree(), job.state()
+        for base, env in ((file, missing), (registered, registered_env)):
+            require(job.ok(*base, *exe, *patch, env=env) == success, "configured executable access patch")
+            model_patch = json.dumps({"m": {"model": configured, "effort": "medium"}})
+            require(job.ok(*base, *exe, "--node-patch", model_patch, env=env) == success, "configured model")
+            wrong = hashlib.sha256(configured.encode()).hexdigest()[:24]
+            for fields in ({"model": wrong}, {"executionBackend": "codex-agent"}, {"effort": "high"},
+                           {"sandbox": {"backend": "container", "container": "default"}}):
+                issue(base, ("--executable", "--node-patch", json.dumps({"m": fields})), "notExecutable", env=env)
+        sandbox = ("--node-patch", '{"m":{"sandbox":{"backend":"container","container":"default"}}}')
+        for verb in ("usage", "inspect"):
+            result = json.loads(job.ok(verb, "effective", "--output", "json", *sandbox))
+            require(result["nodePayloads"]["m"]["sandbox"] ==
+                    {"backend": "container", "container": {"runtime": "default"}}, "canonical sandbox")
+            want = json.loads(job.ok(verb, "effective", "--structure", "--output", "json"))
+            require(json.loads(job.ok(verb, "effective", "--structure", "--output", "json", "--executable", *patch)) ==
+                    want, "structure with executable checks")
+        require(job.tree() == tree and job.state() == state and not launch.exists(), "executable validation wrote state or launched")
+
+    for extras in ({"role": "reviewer"}, {"requires": ["fixture-dependency"]}):
+        denied_doc = {**doc, "format": "noko-plan-1", "nodes": [doc["nodes"][0], {**doc["nodes"][1], **extras}]}
+        job.source("denied.json", denied_doc)
+        issue(("validate", "--file", str(path.with_name("denied.json"))), ("--executable", *patch),
+              "notExecutable", env=missing)
+    broken = {**doc, "format": "noko-plan-2", "nodes": [doc["nodes"][0], {
+        "id": "m", "kind": "command", "command": {"argv": [str(driver)], "output": "invalid"},
+    }]}
+    job.source("invalid-output.json", broken)
+    issue(("validate", "--file", str(path.with_name("invalid-output.json"))), ("--executable",),
+          "invalidDefinition", env=missing)
+
+    oversized = path.with_name("too-large.json")
+    oversized.write_bytes(b" " * (1024 * 1024 + 1))
+    symlink = path.with_name("link.json")
+    symlink.symlink_to(path)
+    for bad, word in ((oversized, b"too large"), (symlink, b"file unavailable")):
+        job.refused(word, "validate", "--file", str(bad), "--structure", env=missing)
+    path.write_text("{broken")
+    tree, state = job.tree(), job.state()
+    issue(file, (), "invalidDefinition", env=missing)
+    require(job.ok(*registered, *exe, *patch) == success, "registered source is pinned")
+    require(job.tree() == tree and job.state() == state, "reads rewrote source or storage")
+    configure("clear", "--route", "claude-code")
+    issue(registered, ("--executable", *patch), "notExecutable")
+    require(not launch.exists() and not (job.path / "no-config").exists() and not (job.path / "no-store").exists(),
+            "validation dispatched or created storage")
+
+
 def check_damage(job):
     """Every damaged fixture is refused unchanged and succeeds once restored."""
     require(job.call("deactivate", "demo").returncode == 0, "deactivate before damage")
@@ -916,7 +1078,7 @@ def check_damage(job):
         for statement, values in break_it:
             job.sql(statement, values)
         tree = job.tree()
-        for args in (("status", "demo"), ("usage", "demo")):
+        for args in (("status", "demo"), ("usage", "demo"), ("validate", "demo")):
             job.refused(b"", *args)
         require(job.tree() == tree, f"a refused read changed damaged storage: {break_it}")
         for statement, values in mend_it:
