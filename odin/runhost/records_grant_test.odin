@@ -74,6 +74,13 @@ strip_state_accepts_one_directory :: proc(t: ^testing.T) {
 	Row :: struct {text: string, entry: statestep.Allowance, ok: bool}
 	for row in ([]Row{
 		{"memory:notes", {.Memory, "notes"}, true},
+		{"queue:chat-memory", {.Queue, "chat-memory"}, true},
+		{"snapshot:notes", {.Snapshot, "notes"}, true},
+		{"intent:notes:write", {.Intent, "notes:write"}, true},
+		{"intent:notes:", {.Intent, "notes:"}, false},
+		{"intent::write", {.Intent, ":write"}, false},
+		{"intent:notes:write:other", {.Intent, "notes:write:other"}, false},
+		{"queue:two.words", {.Queue, "two.words"}, false},
 		{"memory:two words", {.Memory, "two words"}, false},
 		{strings.concatenate({"memory:", long[:128]}, context.temp_allocator), {.Memory, long[:128]}, true},
 		{strings.concatenate({"memory:", long}, context.temp_allocator), {.Memory, long}, false},

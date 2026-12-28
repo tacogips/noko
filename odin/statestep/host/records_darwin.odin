@@ -89,24 +89,25 @@ records_refusal :: proc(w: ^Work, s: client.Status) -> End {
 // Open the records directory beneath the held private state root. Both
 // descriptors stay open through every attempt to acquire the owner.
 @(private)
-records_open :: proc(w: ^Work, out: ^Records, allowed: client.Permissions) -> (end: End, ok: bool) {
+records_open :: proc(w: ^Work, out: ^Records, allowed: client.Permissions, create := true) -> (end: End, ok: bool) {
 	start := time.tick_now()
 	dir, derr := strings.clone_to_cstring(w.r.dir, w.a)
 	path, perr := strings.concatenate({w.r.dir, "/records"}, w.a)
 	if derr != nil || perr != nil {return NO_MEMORY, false}
 	root := posix.open(dir, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if root < 0 {return failed(.Unsafe), false}
-	end, ok = records_open_root(w, out, root, path, allowed, start)
+	end, ok = records_open_root(w, out, root, path, allowed, start, create)
 	if posix.close(root) != .OK {
 		if ok {return records_end(w, out, failed(.Storage)), false}
 		fmt.eprintln("records state directory close failed")
+		if statestep.is_transaction(w.r.op) {return failed(.Storage), false}
 	}
 	return end, ok
 }
 
 @(private)
 records_open_root :: proc(w: ^Work, out: ^Records, root: posix.FD, path: string, allowed: client.Permissions,
-                         start: time.Tick) -> (end: End, ok: bool) {
+                         start: time.Tick, create: bool) -> (end: End, ok: bool) {
 	if !private_directory(root) {return failed(.Unsafe), false}
 	st: posix.stat_t
 	if posix.fstat(root, &st) != .OK ||
@@ -114,30 +115,51 @@ records_open_root :: proc(w: ^Work, out: ^Records, root: posix.FD, path: string,
 		return failed(.Unsafe), false
 	}
 	if stopped(w) {return STOPPED, false}
-	if posix.mkdirat(root, "records", {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {
+	if create && posix.mkdirat(root, "records", {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {
 		return failed(.Storage), false
 	}
 	dir := posix.openat(root, "records", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {return failed(.Unsafe), false}
+	if dir < 0 {
+		if !create && posix.errno() == .ENOENT &&
+		   process.ro_verify_directory(root, w.r.dir, u32(st.st_dev), u64(st.st_ino)) {
+			return failed(.Missing), false
+		}
+		return failed(.Unsafe), false
+	}
 	if private_directory(dir) {
-		end, ok = records_start(w, out, dir, path, allowed, start)
+		reason := statestep.Reason.None
+		if statestep.is_transaction(w.r.op) {
+			reason = tx_bind_directory(w, dir, st, create)
+		}
+		if reason == .None && !w.latch.failed {
+			end, ok = records_start(w, out, dir, path, allowed, start, create)
+		} else {
+			end = NO_MEMORY if w.latch.failed else failed(reason)
+		}
 	} else {
 		end = failed(.Unsafe)
 	}
-	if ok && !process.ro_verify_directory(root, w.r.dir, u32(st.st_dev), u64(st.st_ino)) {
-		end, ok = records_end(w, out, failed(.Unsafe)), false
+	if (ok || (!create && end.o == .Failed && end.reason == .Missing)) &&
+	   !process.ro_verify_directory(root, w.r.dir, u32(st.st_dev), u64(st.st_ino)) {
+		end = records_end(w, out, failed(.Unsafe)) if ok else failed(.Unsafe)
+		ok = false
 	}
 	if posix.close(dir) != .OK {
 		if ok {return records_end(w, out, failed(.Storage)), false}
 		fmt.eprintln("records directory close failed")
+		if statestep.is_transaction(w.r.op) {return failed(.Storage), false}
 	}
 	return end, ok
 }
 
 @(private)
 records_start :: proc(w: ^Work, out: ^Records, dir: posix.FD, path: string, allowed: client.Permissions,
-                      start: time.Tick) -> (End, bool) {
-	shared, shared_ok := allow_names(w, .Kv)
+                      start: time.Tick, create: bool) -> (End, bool) {
+	shared: []string
+	shared_ok := true
+	if !statestep.is_transaction(w.r.op) {
+		shared, shared_ok = allow_names(w, .Kv)
+	}
 	bindings, berr := make([]client.Binding, 1, w.a)
 	if !shared_ok || berr != nil || w.latch.failed {return NO_MEMORY, false}
 	bindings[0] = {workflow = w.r.workflow, shared = shared, allowed = allowed}
@@ -146,7 +168,7 @@ records_start :: proc(w: ^Work, out: ^Records, dir: posix.FD, path: string, allo
 	if !process.ro_exe_ok(exe) {return failed(.Storage), false}
 	check_stop :: proc(data: rawptr) -> bool {return stopped(cast(^Work)data)}
 	cfg := process.Records_Owner_Config{
-		exe = exe, root = path, principal = PRINCIPAL, bindings = bindings, create = true,
+		exe = exe, root = path, principal = PRINCIPAL, bindings = bindings, create = create,
 		borrow_dir = true, held_dir = dir, stop = {ctx = w, check = check_stop},
 	}
 	reason := statestep.Reason.Storage
@@ -182,6 +204,7 @@ records_start :: proc(w: ^Work, out: ^Records, dir: posix.FD, path: string, allo
 			return failed(.Storage), false
 		}
 		reason = owner_reason(out.owner.owner_error)
+		if !create && out.owner.owner_error == .Not_Found {return failed(.Missing), false}
 		if out.owner.owner_error != .In_Use {return failed(reason), false}
 		left = LOCK_WAIT - time.tick_since(start)
 		if left > 0 {time.sleep(min(left, LOCK_PAUSE))}

@@ -18,7 +18,7 @@ _spec.loader.exec_module(cm)
 
 def stage(work, name):
     copy = cm.stage(work, name)
-    for part in ("data_steps", "state_steps"):
+    for part in ("data_steps", "state_steps", "workflow_owner"):
         shutil.copytree(ROOT / "tests" / part, copy / "tests" / part)
     # The staged check.py files import the check modes from scripts/.
     (copy / "scripts").mkdir()
@@ -37,7 +37,7 @@ def build(copy, kind):
     return code, text, out
 
 
-def case(name, with_noko=False):
+def case(name, with_noko=False, observer_only=False):
     """One group of check.py against binaries built from the staged sources."""
     def run(copy):
         env = None
@@ -46,9 +46,12 @@ def case(name, with_noko=False):
             if code != 0:
                 return code, "BUILD FAILED " + text
             env = {"STATE_NOKO": str(noko)}
-        code, text, driver = build(copy, "driver")
-        if code != 0:
-            return code, "BUILD FAILED " + text
+        if observer_only:
+            driver = copy / "observer-builds-driver"
+        else:
+            code, text, driver = build(copy, "driver")
+            if code != 0:
+                return code, "BUILD FAILED " + text
         return cm.sh([sys.executable, "-B", "tests/state_steps/check.py", "case", name, str(driver),
                       str(copy / "scratch")], copy, env)
     return cm.judged_by_case(run, "state_steps", name)
@@ -128,6 +131,31 @@ CONTROLS = [
     ("M12 the model repeats a plain write", [
         ("odin/runhost/state_step.qnt", "val doubtful = cur.phase == 2 and cur.cls == 2", "val doubtful = false"),
     ], model, "write_crash_after_commit_run"),
+    ("M13 a second consumer can take the claimed FIFO front", [
+        ("odin/memory/queue.odin", '		if items[front].claim != "" {return {.Busy, -1, false}}', ""),
+    ], case("queue"), "one FIFO claim excludes another"),
+    ("M14 a commit can replace a stale snapshot head", [
+        ("odin/statestep/host/snapshot_darwin.odin",
+         "if !snapshot_match(w, expected, current.version) {return failed(.Conflict)}", ""),
+    ], case("snapshot"), "one conditional commit wins"),
+    ("M15 a copied manifest can skip its owner binding", [
+        ("odin/statestep/host/transactions_darwin.odin",
+         "if t.current.owner != w.tx.owner {return failed(.Denied)}", ""),
+    ], case("transaction_grants"), "is refused with denied"),
+    ("M16 the result receipt is written after publishing the manifest", [
+        ("odin/statestep/host/transactions_darwin.odin",
+         "\tif end, ok := tx_write(t, manifest, true); !ok {return end}",
+         """	publication := manifest
+	if t.revision != 0 {
+		before_receipt := t.next
+		before_receipt.receipt = t.current.receipt
+		publication.text = tx_json(w, before_receipt)
+		if end, ok := tx_write(t, publication, true); !ok {return end}
+		publication = manifest
+		publication.revision += 1
+	}
+	if end, ok := tx_write(t, publication, true); !ok {return end}"""),
+    ], case("transaction_atomic_receipt", observer_only=True), "contains the exact new receipt at publication"),
 ]
 
 

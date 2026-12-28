@@ -30,6 +30,9 @@ import sys
 import tempfile
 import traceback
 
+import transactions
+import transaction_recovery
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
@@ -469,6 +472,14 @@ def process(binary, scratch, output):
     cs.run_jobs(one, cases)
     if Path(binary).name != "noko":
         case_workflow_owner_pid(scratch, output)
+    harness = sys.modules[__name__]
+    for case in transactions.CASES.values():
+        try:
+            case(harness, binary, scratch)
+        except Exception:
+            expect(False, "%s raised %s" % (case.__name__, traceback.format_exc()[-800:]))
+    if Path(binary).name != "noko":
+        transaction_recovery.run(harness, scratch, output)
 
 
 # ---------------------------------------------------------------- records
@@ -593,6 +604,15 @@ def noko_cases(noko, driver, scratch):
 
 
 def one_case(name, binary, scratch, output):
+    if name in ("transaction_recovery", "transaction_atomic_receipt"):
+        if name == "transaction_atomic_receipt":
+            transaction_recovery.run(sys.modules[__name__], scratch, output, (transactions.QUEUE,), ("after",))
+        else:
+            transaction_recovery.run(sys.modules[__name__], scratch, output)
+        return
+    if name in transactions.CASES:
+        transactions.CASES[name](sys.modules[__name__], binary, scratch)
+        return
     if name in ("workflow_owner_pid", "workflow_owner_pid_base"):
         case_workflow_owner_pid(scratch, output, name == "workflow_owner_pid_base")
         return

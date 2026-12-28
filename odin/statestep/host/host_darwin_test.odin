@@ -388,3 +388,106 @@ only_create_and_reactivation_read_the_catalog :: proc(t: ^testing.T) {
 		testing.expectf(t, catalog.reads == 0, "%v: %d reads", row, catalog.reads)
 	}
 }
+
+@(test)
+transaction_replays_the_same_delivery_and_refuses_changed_arguments :: proc(t: ^testing.T) {
+	dir, ok := state_dir(t)
+	if !ok {return}
+	defer os.remove_all(dir)
+	allow := []statestep.Allowance{{.Intent, "outbox:write"}}
+	stage := `{"action":"stage","storage":{"storeId":"outbox","scope":"write"},"key":"k","serializedJSON":"{{raw}}","selectedReference":null}`
+	first := step(dir, .Write_Intent_Store, stage, `{"raw":"null"}`, allow)
+	if !testing.expectf(t, first.o == .Done, "%s", first.text) {return}
+	clear := `{"action":"clear","storage":{"storeId":"outbox","scope":"write"},"released":true}`
+	cleared := step(dir, .Write_Intent_Store, clear, allow = allow, attempt = 1)
+	testing.expect_value(t, cleared.text, `{"cleared":true}`)
+	second := step(dir, .Write_Intent_Store, stage, `{"raw":" [] "}`, allow, attempt = 2)
+	testing.expect_value(t, second.o, Outcome.Done)
+	testing.expect(t, second.text != first.text)
+	testing.expect_value(t, step(dir, .Write_Intent_Store, clear, allow = allow, attempt = 1).text, cleared.text)
+	testing.expect_value(t, step(dir, .Write_Intent_Store, stage, `{"raw":"null"}`, allow).text, first.text)
+	testing.expect_value(t, step(dir, .Write_Intent_Store, stage, `{"raw":" null "}`, allow).text,
+	                     refused("noko/write-intent-store", "conflict"))
+	load := `{"action":"load","storage":{"storeId":"outbox","scope":"write"},"reference":"{{reference}}"}`
+	testing.expect_value(t, step(dir, .Write_Intent_Store, load, second.text, allow).text,
+	                     `{"found":true,"serializedJSON":" [] "}`)
+}
+
+@(test)
+snapshot_expiry_boundary_and_reuse :: proc(t: ^testing.T) {
+	dir, ok := state_dir(t)
+	if !ok {return}
+	defer os.remove_all(dir)
+	allow := []statestep.Allowance{{.Snapshot, "notes"}}
+	value := strings.repeat("L", 1024, context.temp_allocator)
+	input := strings.concatenate({`{"value":"`, value, `"}`}, context.temp_allocator)
+	commit := `{"action":"commit","storage":{"memoryId":"notes"},"value":"{{value}}","expectedHead":null}`
+	advance := `{"action":"commit","storage":{"memoryId":"notes"},"value":1,"expectedHead":"{{payload.head}}"}`
+	retain := `{"action":"retain","storage":{"memoryId":"notes"},"label":"pin","expectedHead":"{{payload.head}}","expiresInSeconds":60}`
+	load := `{"action":"load-retained","storage":{"memoryId":"notes"},"label":"pin"}`
+	base := step(dir, .Snapshot_Store, commit, input, allow)
+	if !testing.expectf(t, base.o == .Done, "%s", base.text) {return}
+	now: i64 = 1_000_000
+	pin := step(dir, .Snapshot_Store, retain, base.text, allow, attempt = 1, now = &now)
+	testing.expect_value(t, pin.o, Outcome.Done)
+	next := step(dir, .Snapshot_Store, advance, base.text, allow, attempt = 2)
+	testing.expect_value(t, next.o, Outcome.Done)
+	now += 59_999
+	testing.expect(t, strings.contains(step(dir, .Snapshot_Store, load, allow = allow, now = &now).text, value))
+	now += 1
+	testing.expect(t, strings.contains(step(dir, .Snapshot_Store, load, allow = allow, now = &now).text, `"found":false`))
+	reuse := `{"action":"retain","storage":{"memoryId":"notes"},"label":"pin","expectedHead":"{{payload.head}}","maxPayloadBytes":8}`
+	testing.expect_value(t, step(dir, .Snapshot_Store, reuse, next.text, allow, attempt = 3, now = &now).o, Outcome.Done)
+	testing.expect(t, strings.contains(step(dir, .Snapshot_Store, load, allow = allow, now = &now).text, `"value":1`))
+}
+
+@(test)
+transaction_result_limits_and_allocation_failures :: proc(t: ^testing.T) {
+	dir, ok := state_dir(t)
+	if !ok {return}
+	defer os.remove_all(dir)
+	allow := []statestep.Allowance{{.Queue, "q"}, {.Intent, "outbox:write"}}
+	enqueue := `{"action":"enqueue","storage":{"memoryId":"q"},"requestId":"enqueue","value":"{{data}}"}`
+	consume := `{"action":"consume","storage":{"memoryId":"q"},"requestId":"{{claim}}"}`
+	data := strings.repeat("q", 512, context.temp_allocator)
+	input := strings.concatenate({`{"data":"`, data, `"}`}, context.temp_allocator)
+	before := next_descriptor()
+	finished := false
+	for allowed in 0 ..< 2000 {
+		f := Failing{backing = context.allocator, left = allowed}
+		got := step(dir, .Durable_Queue, enqueue, input, allow, a = mem.Allocator{failing_proc, &f})
+		if intrinsics.atomic_load(&f.refused) == 0 {
+			testing.expect(t, got.o == .Done && strings.contains(got.text, "enqueued"))
+			finished = true
+			break
+		}
+		testing.expect(t, got.o == .No_Memory || got.o == .Lost || got.o == .Done ||
+		               (got.o == .Failed && strings.contains(got.text, "storage")))
+	}
+	testing.expect(t, finished)
+	too_small := step(dir, .Durable_Queue, consume, `{"claim":"small"}`, allow, limit = 192, attempt = 1)
+	testing.expect_value(t, too_small.text, refused("noko/durable-queue", "limit"))
+	full := step(dir, .Durable_Queue, consume, `{"claim":"fit"}`, allow, attempt = 2)
+	testing.expect(t, full.o == .Done && strings.contains(full.text, data))
+	stage := `{"action":"stage","storage":{"storeId":"outbox","scope":"write"},"key":"{{key}}","serializedJSON":"null","selectedReference":null}`
+	key_input := strings.concatenate({`{"key":"`, data, `"}`}, context.temp_allocator)
+	testing.expect_value(t, step(dir, .Write_Intent_Store, stage, key_input, allow, limit = 192).text,
+	                     refused("noko/write-intent-store", "limit"))
+	testing.expect_value(t, step(dir, .Write_Intent_Store, stage, key_input, allow).o, Outcome.Done)
+	testing.expect_value(t, next_descriptor(), before)
+}
+
+@(test)
+transaction_queue_value_uses_exact_byte_bound :: proc(t: ^testing.T) {
+	dir, ok := state_dir(t)
+	if !ok {return}
+	defer os.remove_all(dir)
+	allow := []statestep.Allowance{{.Queue, "q"}}
+	enqueue := `{"action":"enqueue","storage":{"memoryId":"q"},"requestId":"{{id}}","value":"{{data}}"}`
+	text := strings.repeat("q", 256*1024 - 2, context.temp_allocator)
+	input := strings.concatenate({`{"id":"same","data":"`, text, `"}`}, context.temp_allocator)
+	accepted := step(dir, .Durable_Queue, enqueue, input, allow)
+	testing.expectf(t, accepted.o == .Done && strings.contains(accepted.text, "enqueued"), "%s", accepted.text)
+	over := strings.concatenate({`{"id":"larger","data":"`, text, `q"}`}, context.temp_allocator)
+	testing.expect_value(t, step(dir, .Durable_Queue, enqueue, over, allow, attempt = 1).text, refused("noko/durable-queue", "limit"))
+}
