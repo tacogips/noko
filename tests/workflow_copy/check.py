@@ -8,11 +8,14 @@ is initialized and filled through `workflow catalog`. Every copy is compared
 with an independent `catalog export` in a new process.
 """
 from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 
@@ -464,8 +467,435 @@ def corrupt(f):
     assert not (f.work / 'one').exists()
 
 
+# A fixture map is independent of both the catalog inventory and the publisher.
+# None denotes a directory. The empty path denotes the exported root itself.
+def snapshot_tree(root):
+    result = {}
+
+    def visit(path, name):
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISDIR(info.st_mode):
+            result[name] = (mode, None)
+            for child in path.iterdir():
+                visit(child, f'{name}/{child.name}' if name else child.name)
+        elif stat.S_ISREG(info.st_mode):
+            result[name] = (mode, path.read_bytes())
+        else:
+            result[name] = (mode, stat.S_IFMT(info.st_mode))
+
+    visit(root, '')
+    return result
+
+
+def materialize(root, expected):
+    for name, (mode, data) in sorted(expected.items()):
+        p = root / name
+        if data is None:
+            p.mkdir(mode=mode)
+        else:
+            p.write_bytes(data)
+        p.chmod(mode)
+
+
+def compare_bundle(root, expected):
+    actual = snapshot_tree(root)
+    missing = sorted(expected.keys() - actual.keys())
+    extra = sorted(actual.keys() - expected.keys())
+    changed = sorted(key for key in expected.keys() & actual.keys() if expected[key] != actual[key])
+    assert not (extra or changed), f'bundle mismatch: extra {extra}, changed {changed}'
+    assert not missing, 'bundle mismatch: missing ' + ', '.join(missing)
+
+
+def bundle_body(expected):
+    entries = []
+    for name in sorted(expected.keys() - {''}):
+        mode, data = expected[name]
+        path = name.encode('ascii')
+        row = struct.pack('>I', len(path)) + path
+        if data is None:
+            row += struct.pack('>BBI', 2, 0, 0)
+        else:
+            row += (struct.pack('>BBI', 1, int(bool(mode & 0o100)), len(data))
+                    + hashlib.sha256(data).digest() + data)
+        entries.append(row)
+    return b'noko-bundle-1' + struct.pack('>I', len(entries)) + b''.join(entries)
+
+
+def bundle_show(f, identifier, expected):
+    shown = json.loads(f.catalog('show', identifier))
+    assert shown['revision'] == hashlib.sha256(bundle_body(expected)).hexdigest(), shown
+    return shown
+
+
+def bundle_publish(f, verb, identifier, result, dest, expected, *options):
+    reply = f.copy(verb, result, '--source', identifier, '--destination', str(dest), *options)
+    assert (reply.returncode, reply.stdout, reply.stderr) == (0, f'{dest}\n'.encode(), b''), reply
+    print('published bundle for exact inventory comparison', flush=True)
+    compare_bundle(dest, expected)
+    assert f.remnants() == []
+
+
+def bundle_fixture(identifier, payload_path=None, prompt='quote " slash \\ line\n日本語'):
+    root = definition(identifier, 'first')
+    entries = {
+        '': (0o700, None), '.hidden': (0o600, b''), 'app..data': (0o600, b'\x00\xff'),
+        'a': (0o700, None), 'a.txt': (0o600, b'ordering'), 'a/x': (0o600, b'child'),
+        'bin': (0o700, None), 'bin/program': (0o700, b'\0x'), 'empty': (0o700, None),
+        'context': (0o700, None), 'context/nested': (0o700, None),
+        'context/nested/input': (0o600, identifier.encode()),
+        'z': (0o700, None), 'z/sub': (0o700, None), 'z/sub/asset.bin': (0o600, b'last\0'),
+    }
+    for n in range(8):
+        entries[f'context/{n}'] = (0o600, bytes([n]))
+    if payload_path is not None:
+        node_id = 'worker' if Path(payload_path).stem.startswith('worker') else 'one'
+        reference = json.dumps({'id': node_id, 'nodeFile': payload_path}, separators=(',', ':')).encode()
+        root = root.replace(b'{"id":"one","kind":"literal","text":"first"}', reference)
+        root = root.replace(b'"nodeId":"one"', f'"nodeId":"{node_id}"'.encode())
+        parent = payload_path.split('/')[0]
+        entries[parent] = (0o700, None)
+        node = {'id': node_id, 'kind': 'literal', 'promptTemplateFile': 'prompt'}
+        entries[payload_path] = (0o600, json.dumps(node, separators=(',', ':')).encode())
+        entries['prompt'] = (0o600, prompt.encode())
+        if parent != 'nodes':
+            entries['nodes'] = (0o700, None)
+            entries[f'nodes/{node_id}.json'] = (0o600, b'occupied')
+        if parent.endswith('-1'):
+            entries['.noko-exported-payloads'] = (0o700, None)
+            entries[f'.noko-exported-payloads/{node_id}.json'] = (0o600, b'occupied again')
+            entries[f'{parent}/{node_id.capitalize()}.json'] = (0o600, b'case-fold collision')
+    entries['workflow.json'] = (0o600, root)
+    return entries
+
+
+def run_literal(f, root, expected_text, payload_path=None):
+    source = root / 'workflow.json'
+    if payload_path is not None:
+        workflow = json.loads(source.read_bytes())
+        node_id = 'worker' if Path(payload_path).stem.startswith('worker') else 'one'
+        assert workflow['nodes'] == [{'id': node_id, 'nodeFile': payload_path}], workflow
+        assert workflow['steps'] == [{'id': 'one', 'nodeId': node_id}], workflow
+        node = json.loads((root / payload_path).read_bytes())
+        assert node == {'id': node_id, 'kind': 'literal', 'promptTemplateFile': 'prompt'}, node
+        text = (root / node['promptTemplateFile']).read_text()
+        workflow['nodes'] = [{'id': node['id'], 'kind': node['kind'], 'text': text}]
+        source = f.work / 'literal-projection.json'
+        source.write_text(json.dumps(workflow))
+    result = f.process('run', str(source))
+    assert (result.returncode, result.stdout, result.stderr) == (0, expected_text.encode() + b'\n', b''), result
+
+
+def bundle_asset(f):
+    # M5 uses this same fixture and oracle. A dropped final entry leaves a
+    # valid tree and must survive all the way to successful publication.
+    expected = bundle_fixture('one', '.noko-exported-payloads-1/one-1.json')
+    f.catalog('init')
+    source = f.project / 'source'
+    materialize(source, expected)
+    f.change('import', 'one', 'source')
+    shutil.rmtree(source)
+    bundle_publish(f, 'checkout', 'one', 'copy', f.work / 'checked', expected)
+
+
+def bundles(f):
+    bundle_asset(f)
+    prompt = 'quote " slash \\ line\n日本語'
+    cases = (
+        ('standalone', None, 'first'),
+        ('nodes-payload', 'nodes/worker.json', prompt),
+        ('alternate-payload', '.noko-exported-payloads/worker.json', prompt),
+        ('numbered-payload', '.noko-exported-payloads-1/worker-1.json', prompt),
+    )
+    for identifier, payload, text in cases:
+        expected = bundle_fixture(identifier, payload, text)
+        source = f.project / 'source'
+        materialize(source, expected)
+        run_literal(f, source, text, payload)
+        s1 = f.change('import', identifier, 'source')
+        original = bundle_show(f, identifier, expected)
+        shutil.rmtree(source)
+        history = f.catalog('versions', identifier)
+        for n, (verb, output_id) in enumerate((('checkout', identifier), ('create', identifier), ('create', 'renamed'))):
+            output = dict(expected)
+            if output_id != identifier:
+                output['workflow.json'] = (0o600, renamed(expected['workflow.json'][1], identifier, output_id))
+            with ExitStack() as local:
+                job = f.job / f'reimport-{identifier}-{n}'
+                job.mkdir(mode=0o700)
+                reimport = Fixture(f.binary, job, local)
+                copied = reimport.project / 'copied'
+                bundle_publish(f, verb, identifier, 'copy' if verb == 'checkout' else output_id, copied, output)
+                assert f.catalog('versions', identifier) == history
+                missing = f.process('workflow', 'catalog', 'show', 'renamed')
+                assert missing.returncode == 1 and missing.stdout == b'', missing
+                reimport.catalog('init')
+                snap = reimport.change('import', output_id, 'copied')
+                shown = bundle_show(reimport, output_id, output)
+                if output_id == identifier:
+                    assert (shown['revision'], shown['instance']) == (original['revision'], original['instance'])
+                refused = reimport.process('workflow', 'catalog', 'run', output_id, '--expected', snap)
+                assert (refused.returncode, refused.stdout, refused.stderr) == (1, b'', b'Unsupported\n'), refused
+                if output_id != identifier:
+                    repeat = reimport.change('update', output_id, 'copied', '--expected', snap)
+                    again = bundle_show(reimport, output_id, output)
+                    assert repeat != snap and again['instance'] == shown['instance']
+                shutil.rmtree(copied)
+                checked = reimport.work / 'checkout'
+                bundle_publish(reimport, 'checkout', output_id, output_id, checked, output)
+                run_literal(reimport, checked, text, payload)
+
+        if payload and identifier == 'numbered-payload':
+            dest = f.work / 'history'
+            bundle_publish(f, 'checkout', identifier, 'copy', dest, expected)
+            # An asset-only update keeps workflow.json exactly identical.
+            second = dict(expected, prompt=(0o600, b'second prompt'))
+            materialize(source, second)
+            s2 = f.change('update', identifier, 'source', '--expected', s1)
+            shutil.rmtree(source)
+            bundle_publish(f, 'checkout', identifier, 'copy', dest, second, '-f')
+            run_literal(f, dest, 'second prompt', payload)
+            third = dict(second)
+            del third['empty']
+            third['new-empty'] = (0o700, None)
+            materialize(source, third)
+            s3 = f.change('update', identifier, 'source', '--expected', s2)
+            shutil.rmtree(source)
+            bundle_publish(f, 'checkout', identifier, 'copy', dest, third, '-f')
+            restored = f.change('restore', identifier, s1, '--expected', s3)
+            bundle_publish(f, 'checkout', identifier, 'copy', dest, expected, '-f')
+            bundle_publish(f, 'checkout', identifier, 'copy', dest, expected, '-f')
+            denied = f.process('workflow', 'catalog', 'run', identifier, '--expected', s1)
+            assert denied.returncode == 1 and denied.stdout == b'' and b'Conflict' in denied.stderr, denied
+
+            for name, substitute in (
+                ('empty', {}),
+                ('z/sub/asset.bin', {}),
+                ('z/sub/asset.bin', {'z/sub/asset.bin': (0o700, expected['z/sub/asset.bin'][1])}),
+                (payload, {payload: (0o600, b'changed')}),
+                ('prompt', {'prompt': second['prompt'], 'new-empty': (0o700, None)}),
+                ('a.txt', {'a.txt': expected['a.txt'], 'extra': (0o600, b'foreign')}),
+            ):
+                shutil.rmtree(dest)
+                different = dict(expected)
+                del different[name]
+                different.update(substitute)
+                materialize(dest, different)
+                f.refused('checkout', [identifier, '--dest', 'history', '-f'], 'not an owned workflow')
+                compare_bundle(dest, different)
+            for hard in (False, True):
+                shutil.rmtree(dest)
+                materialize(dest, expected)
+                asset = dest / 'z/sub/asset.bin'
+                asset.unlink()
+                outside = f.work / 'sentinel'
+                outside.write_bytes(expected['z/sub/asset.bin'][1])
+                outside.chmod(0o600)
+                os.link(outside, asset) if hard else asset.symlink_to(outside)
+                different = snapshot_tree(dest)
+                f.refused('checkout', [identifier, '--dest', 'history', '-f'], 'not an owned workflow')
+                assert snapshot_tree(dest) == different and outside.read_bytes() == expected['z/sub/asset.bin'][1]
+            deactivated = f.process('workflow', 'deactivate', identifier)
+            assert deactivated.returncode == 0, deactivated
+            f.refused('checkout', [identifier, '--dest', 'inactive'], 'Inactive')
+            activated = f.process('workflow', 'activate', identifier)
+            assert activated.returncode == 0, activated
+            f.change('delete', identifier, '--expected', restored)
+            f.refused('checkout', [identifier, '--dest', 'deleted'], 'unknown workflow')
+
+    # A command's nested context is exported as inert data.
+    command = bundle_fixture('command-tree')
+    root = {'format': 'noko-plan-2', 'id': 'command-tree', 'entryStepId': 's',
+            'nodes': [{'id': 'seed', 'kind': 'literal', 'text': 'go'}, {'id': 'n', 'nodeFile': 'node'}],
+            'steps': [{'id': 's', 'nodeId': 'seed'}, {'id': 'c', 'nodeId': 'n'}],
+            'transitions': [{'fromStepId': 's', 'target': {'kind': 'local', 'toStepId': 'c'}}]}
+    command['workflow.json'] = (0o600, json.dumps(root).encode())
+    command['node'] = (0o600, b'{"id":"n","kind":"command","command":{"argv":["/usr/bin/true"],"output":"status"},'
+                               b'"executable":"bin/program","contextPath":"context/nested"}')
+    source = f.project / 'command'
+    materialize(source, command)
+    f.change('import', 'command-tree', 'command')
+    shutil.rmtree(source)
+    root['id'] = 'new-command'
+    command['workflow.json'] = (0o600, json.dumps(root).encode())
+    bundle_publish(f, 'create', 'command-tree', 'new-command', f.work / 'command', command)
+
+    # A bundle Update can follow a legacy file. After a restore to legacy,
+    # the bundle remains a valid earlier export for overwrite.
+    identifier = 'mixed'
+    ordinary = definition(identifier, 'first')
+    old = f.change('import', identifier, f.source('mixed.json', ordinary))
+    dest = f.work / 'mixed'
+    ordinary_tree = {'': (0o700, None), 'workflow.json': (0o600, ordinary)}
+    bundle_publish(f, 'checkout', identifier, identifier, dest, ordinary_tree)
+    expected = bundle_fixture(identifier)
+    source = f.project / 'mixed-tree'
+    materialize(source, expected)
+    current = f.change('update', identifier, 'mixed-tree', '--expected', old)
+    shutil.rmtree(source)
+    bundle_publish(f, 'checkout', identifier, identifier, dest, expected, '-f')
+    f.change('restore', identifier, old, '--expected', current)
+    bundle_publish(f, 'checkout', identifier, identifier, dest, ordinary_tree, '-f')
+
+
+def bundle_corruption(f):
+    expected = bundle_fixture('one', 'nodes/one.json')
+    revised = dict(expected)
+    revised['z/sub/asset.bin'] = (0o600, b'next\0')
+    canonical = bundle_body(revised)
+    path = canonical.index(b'z/sub/asset.bin')
+    kind = path + len('z/sub/asset.bin')
+    content = kind + 6 + 32
+    assert canonical[content:] == b'next\0'
+    mutations = {
+        'swap': lambda frame, prior: prior,
+        'drop': lambda frame, _: frame[:103] + canonical[:13] +
+                                  struct.pack('>I', len(revised) - 2) + canonical[17:path - 4],
+        'extra': lambda frame, _: frame[:103] + canonical[:13] + struct.pack('>I', len(revised)) +
+                                   canonical[17:] + struct.pack('>I', 3) + b'zzz' + struct.pack('>BBI', 2, 0, 0),
+        'digest': lambda frame, _: frame[:36] + bytes(32) + frame[68:],
+        'instance': lambda frame, _: frame[:68] + bytes(32) + frame[100:],
+        'path': lambda frame, _: frame[:103 + path] + b'Z' + canonical[path + 1:],
+        'kind': lambda frame, _: frame[:103 + kind] + bytes([2]) + canonical[kind + 1:],
+        'execute': lambda frame, _: frame[:104 + kind] + bytes([1]) + canonical[kind + 2:],
+        'truncate': lambda frame, _: frame[:-1],
+    }
+    for label, mutate in mutations.items():
+        with ExitStack() as stack:
+            job = f.job / label
+            job.mkdir(mode=0o700)
+            isolated = Fixture(f.binary, job, stack)
+            isolated.catalog('init')
+            materialize(isolated.project / 'source', expected)
+            s1 = isolated.change('import', 'one', 'source')
+            (isolated.project / 'source/z/sub/asset.bin').write_bytes(b'next\0')
+            isolated.change('update', 'one', 'source', '--expected', s1)
+            shutil.rmtree(isolated.project / 'source')
+            # Change only the fixture's SQLite data. Each row is read by a
+            # fresh CLI process, without access to the original source.
+            db = sqlite3.connect(isolated.store / 'catalog.sqlite')
+            try:
+                with db:
+                    prior, frame = (row[0] for row in db.execute(
+                        "SELECT bytes FROM content WHERE id='one' ORDER BY seq"))
+                    assert frame[103:] == canonical
+                    replacement = mutate(frame, prior)
+                    assert replacement != frame
+                    updated = db.execute("UPDATE content SET bytes=? WHERE id='one' AND seq=2", (replacement,))
+                    assert updated.rowcount == 1
+            finally:
+                db.close()
+            for verb in ('checkout', 'create'):
+                reply = isolated.copy(verb, 'new', '--source', 'one')
+                assert (reply.returncode, reply.stdout) == (1, b''), (label, verb, reply)
+                assert reply.stderr in (b'Damaged_Snapshot\n', b'Corrupt\n'), (label, verb, reply)
+                assert not list(isolated.work.iterdir()) and not isolated.remnants(), label
+
+    # With an intact head, a damaged prior revision is unavailable evidence.
+    # A force operation cannot use it and must keep the target and scratch clean.
+    f.catalog('init')
+    source = f.project / 'source'
+    materialize(source, expected)
+    first = f.change('import', 'one', 'source')
+    (source / 'z/sub/asset.bin').write_bytes(revised['z/sub/asset.bin'][1])
+    f.change('update', 'one', 'source', '--expected', first)
+    shutil.rmtree(source)
+    db = sqlite3.connect(f.store / 'catalog.sqlite')
+    try:
+        with db:
+            result = db.execute("UPDATE content SET bytes=substr(bytes,1,length(bytes)-1) WHERE id='one' AND seq=1")
+            assert result.rowcount == 1
+    finally:
+        db.close()
+    untouched = f.work / 'untouched'
+    materialize(untouched, expected)
+    f.refused('checkout', ['one', '--dest', 'untouched', '-f'], 'publication failed and the destination is unchanged')
+    compare_bundle(untouched, expected)
+    assert not f.remnants()
+    bundle_publish(f, 'checkout', 'one', 'one', f.work / 'current', revised)
+
+
+def bundle_limits(f):
+    f.catalog('init')
+    source = f.project / 'source'
+
+    def import_denied(identifier, entries):
+        materialize(source, entries)
+        f.key += 1
+        rejected = f.process('workflow', 'catalog', 'import', identifier, 'source',
+                             '--request', f'{f.key:032x}', '--reason', 'fixture')
+        assert rejected.returncode == 1 and rejected.stdout == b'' and rejected.stderr, rejected
+        shutil.rmtree(source)
+        missing = f.process('workflow', 'catalog', 'show', identifier)
+        assert missing.returncode == 1 and missing.stdout == b'', missing
+
+    count = {'': (0o700, None), 'workflow.json': (0o600, definition('count', 'first'))}
+    count.update({f'x{n:03d}': (0o600, b'') for n in range(511)})
+    materialize(source, count)
+    f.change('import', 'count', 'source')
+    shutil.rmtree(source)
+    bundle_publish(f, 'checkout', 'count', 'count', f.work / 'count', count)
+    import_denied('count-over', dict(count, extra=(0o600, b''),
+                                     **{'workflow.json': (0o600, definition('count-over', 'first'))}))
+
+    depth = {'': (0o700, None), 'workflow.json': (0o600, definition('depth', 'first'))}
+    for n in range(1, 33):
+        depth['/'.join(['d'] * n)] = (0o700, None)
+    long_leaf = 'x' * 255
+    depth[long_leaf] = (0o600, b'')
+    materialize(source, depth)
+    f.change('import', 'depth', 'source')
+    shutil.rmtree(source)
+    bundle_publish(f, 'checkout', 'depth', 'depth', f.work / 'depth', depth)
+    depth['/'.join(['d'] * 33)] = (0o700, None)
+    depth['workflow.json'] = (0o600, definition('depth-over', 'first'))
+    import_denied('depth-over', depth)
+
+    size = {'': (0o700, None), 'workflow.json': (0o600, definition('s', 'first')),
+            'payload': (0o600, b'')}
+    maximum = 1024 * 1024
+    room = maximum - 100 - len('s') - len(bundle_body(size))
+    size['payload'] = (0o600, bytes(room))
+    assert len(bundle_body(size)) + 101 == maximum
+    materialize(source, size)
+    f.change('import', 's', 'source')
+    shutil.rmtree(source)
+    bundle_publish(f, 'checkout', 's', 's', f.work / 's', size)
+    renamed_result = f.copy('create', 'ss', '--source', 's')
+    assert (renamed_result.returncode, renamed_result.stdout, renamed_result.stderr) == (
+        1, b'', b'renamed definition is not admissible\n'), renamed_result
+    assert not (f.work / 'ss').exists() and not f.remnants()
+    size['workflow.json'] = (0o600, definition('t', 'first'))
+    size['payload'] = (0o600, bytes(room + 1))
+    import_denied('t', size)
+
+    invalid = bundle_fixture('invalid', 'nodes/one.json')
+    del invalid['nodes/one.json']
+    import_denied('invalid', invalid)
+    invalid = bundle_fixture('invalid')
+    del invalid['z/sub/asset.bin']
+    materialize(source, invalid)
+    (source / 'z/sub/asset.bin').symlink_to(source / 'workflow.json')
+    rejected = f.process('workflow', 'catalog', 'import', 'invalid', 'source',
+                         '--request', 'f' * 32, '--reason', 'fixture')
+    assert rejected.returncode == 1 and rejected.stdout == b'' and rejected.stderr, rejected
+    # Exercise the alias refusal if the fixture volume can represent both
+    # spellings. The consumer independently tests folded aliases on every volume.
+    (source / 'z/sub/asset.bin').unlink()
+    (source / 'alias').write_bytes(b'one')
+    try:
+        with (source / 'Alias').open('xb') as second:
+            second.write(b'two')
+    except FileExistsError:
+        pass
+    else:
+        rejected = f.process('workflow', 'catalog', 'import', 'invalid', 'source',
+                             '--request', 'e' * 32, '--reason', 'fixture')
+        assert rejected.returncode == 1 and rejected.stdout == b'' and rejected.stderr, rejected
+
+
 def main():
-    groups = {g.__name__: g for g in (usage, lifecycle, ancestor, gaps, corrupt)}
+    groups = {g.__name__: g for g in (usage, lifecycle, ancestor, gaps, corrupt, bundles, bundle_asset, bundle_corruption, bundle_limits)}
     args = sys.argv[1:]
     only = []
     while args[:1] == ['--only']:
@@ -481,7 +911,7 @@ def main():
         base = scratch / f'bin{index}'
         base.mkdir(mode=0o700)
         with ExitStack() as descriptors:
-            for name in only or groups:
+            for name in only or (key for key in groups if key != 'bundle_asset'):
                 job = base / name
                 job.mkdir(mode=0o700)
                 groups[name](Fixture(binary, job, descriptors))

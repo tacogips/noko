@@ -7,6 +7,7 @@ import ph "../../planhost"
 import pdfcli "../../pdfcli"
 import wc "../../workflowcopy"
 import publisher "../../workflowcopy/local"
+import "core:crypto/sha2"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -23,9 +24,10 @@ Copy_Source :: struct {
 	id, result: string,
 	authority:  [16]u8,
 	sequence:   i64, // of the selected head
+	legacy_only_history: bool,
 	// The rendered export of that head.
 	// lifetime: owned by copy_fenced, which outlives publish.
-	current:    []u8,
+	current:    []wc.Entry,
 	allocator:  mem.Allocator,
 	host:       ^Copy_Host, // lifetime: the local of workflow_copy_run, outlives publish
 }
@@ -61,15 +63,26 @@ copy_observe :: proc(data: rawptr, point: publisher.Point) -> bool {
 	return s.host.observe(s.host.data, point)
 }
 
+@(private = "file")
+copy_detail_matches :: proc(d: ^catalog.Detail, id: string) -> bool {
+	return d.id_len > 0 && d.id_len <= len(d.id) && string(d.id[:d.id_len]) == id &&
+		d.kind != .Delete && d.authority != ([16]u8{}) && d.sequence > 0 && d.commit > 0
+}
+
 // The current head. A failed read gives zero evidence, which matches nothing.
+@(private = "file")
+copy_current :: proc(owner: ^catalog.Owner, caller: catalog.Caller, id: string, a: mem.Allocator) -> wc.Evidence {
+	d, err := catalog.detail_inputs(owner, caller, id, {}, false, {}, a)
+	if err != .None {return {}}
+	defer catalog.release_detail(&d)
+	if !copy_detail_matches(&d, id) || !d.current || !d.active {return {}}
+	return copy_evidence(&d, id)
+}
+
 @(private = "file")
 copy_head :: proc(data: rawptr) -> wc.Evidence {
 	s := (^Copy_Source)(data)
-	d, err := catalog.detail_inputs(s.owner, s.caller, s.id, {}, true, {}, s.allocator)
-	if err != .None {return {}}
-	defer catalog.release_detail(&d)
-	if d.kind == .Delete || string(d.id[:d.id_len]) != s.id {return {}}
-	return copy_evidence(&d, s.id)
+	return copy_current(s.owner, s.caller, s.id, s.allocator)
 }
 
 // The history reads of the ownership proof.
@@ -90,27 +103,156 @@ copy_unproven :: proc(err: catalog.Error) -> publisher.Proof {
 }
 
 @(private = "file")
-copy_bundle :: proc(tree: []wc.Entry, bytes: []u8) -> bool {
-	expected := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = bytes}}
-	return wc.same_tree(tree, expected[:])
+copy_load_inventory :: proc(owner: ^catalog.Owner, caller: catalog.Caller, d: ^catalog.Detail, id: string, a: mem.Allocator) -> (catalog.Inventory, catalog.Error) {
+	key := catalog.Snapshot{authority = d.authority, id = id, sequence = d.sequence}
+	inventory, err := catalog.inventory_inputs(owner, caller, key, {revision = d.revision, instance = d.instance}, {}, a)
+	if err != .None {return {}, err}
+	if inventory.id_len > 0 && inventory.id_len <= len(inventory.id) {
+		got := wc.Evidence{inventory.authority, string(inventory.id[:inventory.id_len]), inventory.sequence,
+			inventory.commit, inventory.revision, inventory.instance}
+		if wc.same_evidence(copy_evidence(d, id), got) {return inventory, .None}
+	}
+	catalog.release_inventory(&inventory)
+	return {}, .Damaged_Snapshot
 }
 
 @(private = "file")
-copy_matches_revision :: proc(s: ^Copy_Source, sequence: i64, tree: []wc.Entry) -> publisher.Proof {
-	key := catalog.Snapshot{authority = s.authority, id = s.id, sequence = sequence}
+copy_hash :: proc(bytes: []u8) -> (digest: catalog.Digest) {
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	sha2.update(&hash, bytes)
+	sha2.final(&hash, digest[:])
+	return
+}
+
+@(private = "file")
+copy_hash_size :: proc(hash: ^sha2.Context_256, size: int) {
+	value := u32be(size)
+	sha2.update(hash, (cast(^[4]u8)&value)^[:])
+}
+
+// Converts verified inventory records to a borrowing index and checks the
+// canonical body, including entries that the definition never references.
+@(private = "file")
+copy_index :: proc(inventory: ^catalog.Inventory, tree: []wc.Entry) -> (root: int, legacy, ok: bool) {
+	root = -1
+	if len(tree) < 1 || len(tree) > wc.MAX_TREE_ENTRIES || len(tree) != len(inventory.entries) {
+		return -1, false, false
+	}
+	for e, i in inventory.entries {
+		if e.length != len(e.bytes) || e.length > wc.MAX_DEFINITION_BYTES {return -1, false, false}
+		tree[i] = {path = e.path, executable = e.executable, bytes = e.bytes}
+		switch e.kind {
+		case .File:
+			tree[i].kind = .File
+			if copy_hash(e.bytes) != e.digest {return -1, false, false}
+			if e.path == wc.BUNDLE_FILE {root = i}
+		case .Directory:
+			tree[i].kind = .Directory
+			if e.digest != (catalog.Digest{}) {return -1, false, false}
+		case:
+			return -1, false, false
+		}
+	}
+	size, valid := wc.tree_body_size(tree)
+	if !valid || root < 0 {return -1, false, false}
+	if len(tree) == 1 && !tree[root].executable && inventory.entries[root].digest == inventory.revision {
+		return root, true, true
+	}
+	if size > catalog.default_limits().max_item_bytes - wc.BUNDLE_FRAME_BYTES - inventory.id_len {return -1, false, false}
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	magic := wc.BUNDLE_MAGIC
+	sha2.update(&hash, transmute([]u8)magic)
+	copy_hash_size(&hash, len(tree))
+	for e in inventory.entries {
+		copy_hash_size(&hash, len(e.path))
+		sha2.update(&hash, transmute([]u8)e.path)
+		flags := [2]u8{u8(e.kind), u8(int(e.executable))}
+		sha2.update(&hash, flags[:])
+		copy_hash_size(&hash, e.length)
+		if e.kind == .File {
+			digest := e.digest
+			sha2.update(&hash, digest[:])
+			sha2.update(&hash, e.bytes)
+		}
+	}
+	digest: catalog.Digest
+	sha2.final(&hash, digest[:])
+	return root, false, digest == inventory.revision
+}
+
+@(private = "file")
+copy_render :: proc(tree: []wc.Entry, root: int, legacy: bool, source, result: string, a: mem.Allocator) -> (wc.Identity_Error, catalog.Error) {
+	original := tree[root].bytes
+	bytes, err := wc.render(original, source, result, a)
+	if err != .None {return err, .None}
+	if !wc.rename_is_confined(original, bytes, source, result) {
+		delete(bytes, a)
+		return .Malformed, .None
+	}
+	tree[root].bytes = bytes
+	if source == result {return .None, .None}
+	admitted := copy_admit_rename(tree, root, legacy, result, a)
+	if admitted != .None {
+		tree[root].bytes = original
+		delete(bytes, a)
+	}
+	return .None, admitted
+}
+
+@(private = "file")
+copy_admit_rename :: proc(tree: []wc.Entry, root: int, legacy: bool, id: string, a: mem.Allocator) -> catalog.Error {
+	source := tree[root].bytes
+	if legacy {
+		plan, diagnostic, err := catalog.compile_candidate(id, source, ph.definition_caps(), a)
+		if diagnostic.code == .Out_Of_Memory {return .Out_Of_Memory}
+		if err == .None {fp.release(&plan)}
+		return err
+	}
+	size, valid := wc.tree_body_size(tree)
+	if !valid || size > catalog.default_limits().max_item_bytes - wc.BUNDLE_FRAME_BYTES - len(id) {return .Invalid_Input}
+	assets: [wc.MAX_TREE_ENTRIES]fp.Bundle_Asset
+	for e, i in tree {
+		assets[i] = {path = e.path, directory = e.kind == .Directory, executable = e.executable, bytes = e.bytes}
+	}
+	projection, projected := fp.resolve_bundle(source, assets[:len(tree)], a)
+	if projected == .Out_Of_Memory {return .Out_Of_Memory}
+	if projected != .None {return .Invalid_Input}
+	defer {mem.zero_slice(projection[:]); delete(projection)}
+	plan, diagnostic, err := catalog.compile_candidate(id, projection[:], ph.bundle_definition_caps(), a)
+	if diagnostic.code == .Out_Of_Memory {return .Out_Of_Memory}
+	if err == .None {fp.release(&plan)}
+	return err
+}
+
+@(private = "file")
+copy_matches_revision :: proc(s: ^Copy_Source, entry: ^catalog.Page_Entry, tree: []wc.Entry) -> publisher.Proof {
+	if entry.id_len <= 0 || entry.id_len > len(entry.id) || string(entry.id[:entry.id_len]) != s.id ||
+		entry.sequence <= 0 || entry.sequence >= s.sequence || entry.commit <= 0 {return .Unavailable}
+	key := catalog.Snapshot{authority = s.authority, id = s.id, sequence = entry.sequence}
 	allocator, refused := copy_reading(s, .Detail)
 	if refused != .None {return copy_unproven(refused)}
-	d, err := catalog.detail_inputs(s.owner, s.caller, s.id, key, true, {}, allocator)
+	d, err := catalog.detail_inputs(s.owner, s.caller, s.id, key, false, {}, allocator)
 	if err != .None {return copy_unproven(err)}
 	defer catalog.release_detail(&d)
+	if !copy_detail_matches(&d, s.id) || d.authority != key.authority || d.sequence != entry.sequence ||
+		d.kind != entry.kind || d.commit != entry.commit {return .Unavailable}
+	inventory, loaded := copy_load_inventory(s.owner, s.caller, &d, s.id, allocator)
+	if loaded != .None {return copy_unproven(loaded)}
+	defer catalog.release_inventory(&inventory)
+	if len(inventory.entries) > wc.MAX_TREE_ENTRIES {return .Unavailable}
+	index: [wc.MAX_TREE_ENTRIES]wc.Entry
+	want := index[:len(inventory.entries)]
+	root, legacy, valid := copy_index(&inventory, want)
+	if !valid {return .Unavailable}
 	allocator, refused = copy_reading(s, .Render)
 	if refused != .None {return copy_unproven(refused)}
-	bytes, render_err := wc.render(d.bytes, s.id, s.result, allocator)
-	if render_err == .Out_Of_Memory {return .Out_Of_Memory}
-	// A revision that cannot be exported was never the source of this tree.
-	if render_err != .None {return .Mismatch}
-	defer delete(bytes, allocator)
-	return .Match if copy_bundle(tree, bytes) else .Mismatch
+	identity, admitted := copy_render(want, root, legacy, s.id, s.result, allocator)
+	if identity == .Out_Of_Memory || admitted == .Out_Of_Memory {return .Out_Of_Memory}
+	if identity != .None || admitted != .None {return .Unavailable}
+	defer delete(want[root].bytes, allocator)
+	return .Match if wc.same_tree(tree, want) else .Mismatch
 }
 
 // An existing tree is owned only when it is the complete export of this source
@@ -119,8 +261,13 @@ copy_matches_revision :: proc(s: ^Copy_Source, sequence: i64, tree: []wc.Entry) 
 @(private = "file")
 copy_prove :: proc(data: rawptr, tree: []wc.Entry) -> publisher.Proof {
 	s := (^Copy_Source)(data)
-	if len(tree) != 1 || tree[0].path != wc.BUNDLE_FILE || tree[0].kind != .File || tree[0].executable {return .Mismatch}
-	if copy_bundle(tree, s.current) {return .Match}
+	root := false
+	for e in tree {
+		if e.path == wc.BUNDLE_FILE && e.kind == .File {root = true}
+	}
+	if !root {return .Mismatch}
+	if wc.same_tree(tree, s.current) {return .Match}
+	if s.legacy_only_history && (len(tree) != 1 || tree[0].executable) {return .Mismatch}
 	query := catalog.Query{kind = .Versions, id = s.id, limit = catalog.default_limits().max_page}
 	for {
 		allocator, refused := copy_reading(s, .Page)
@@ -129,10 +276,10 @@ copy_prove :: proc(data: rawptr, tree: []wc.Entry) -> publisher.Proof {
 		if err != .None {return copy_unproven(err)}
 		proof := publisher.Proof.Mismatch
 		for i in 0 ..< reply.count {
-			entry := reply.entries[i]
+			entry := &reply.entries[i]
 			// The head was compared above.
 			if entry.kind == .Delete || entry.sequence == s.sequence {continue}
-			proof = copy_matches_revision(s, entry.sequence, tree)
+			proof = copy_matches_revision(s, entry, tree)
 			if proof != .Mismatch {break}
 		}
 		next := reply.next
@@ -326,6 +473,11 @@ Copy_Run :: struct {
 	caller:                 catalog.Caller,
 	detail:                 catalog.Detail,
 	selection:              catalog.Selection,
+	inventory:              catalog.Inventory,
+	tree:                   []wc.Entry,
+	single:                 [1]wc.Entry,
+	root_index:             int,
+	legacy:                 bool,
 	source, result_id:      string,
 	destination:            string,
 	overwrite:              bool,
@@ -342,7 +494,7 @@ copy_open :: proc(ctx: rawptr) -> catalog.Error {
 @(private = "file")
 copy_read :: proc(ctx: rawptr) -> catalog.Error {
 	run := (^Copy_Run)(ctx)
-	detail, err := catalog.detail_inputs(&run.owner, run.caller, run.source, {}, true, {}, context.allocator)
+	detail, err := catalog.detail_inputs(&run.owner, run.caller, run.source, {}, false, {}, context.allocator)
 	if err == .None {run.detail = detail}
 	return err
 }
@@ -351,15 +503,33 @@ copy_read :: proc(ctx: rawptr) -> catalog.Error {
 copy_checked :: proc(ctx: rawptr) -> bool {
 	run := (^Copy_Run)(ctx)
 	d := &run.detail
-	return d.kind != .Delete && string(d.id[:d.id_len]) == run.source && d.authority != ([16]u8{}) && d.sequence > 0 && d.commit > 0
+	return copy_detail_matches(d, run.source) && d.current
 }
 
-// The selection fences this head while the writer lock is held.
+// The open owner fences the verified inventory. A legacy file also retains
+// its ordinary plan selection until all publication callbacks have returned.
 @(private = "file")
 copy_select :: proc(ctx: rawptr) -> catalog.Error {
 	run := (^Copy_Run)(ctx)
-	key := catalog.Snapshot{authority = run.detail.authority, id = run.source, sequence = run.detail.sequence}
-	selection, err := catalog.select_plan(&run.owner, run.caller, key, run.detail.revision, run.detail.instance, context.allocator)
+	if !run.detail.active {return .Inactive}
+	inventory, loaded := copy_load_inventory(&run.owner, run.caller, &run.detail, run.source, context.allocator)
+	if loaded != .None {return loaded}
+	run.inventory = inventory
+	if len(run.inventory.entries) > wc.MAX_TREE_ENTRIES {return .Damaged_Snapshot}
+	run.tree = run.single[:]
+	if len(run.inventory.entries) > 1 {
+		tree, err := make([]wc.Entry, len(run.inventory.entries), context.allocator)
+		if err != nil {return .Out_Of_Memory}
+		run.tree = tree
+	}
+	root, legacy, valid := copy_index(&run.inventory, run.tree)
+	if !valid {return .Damaged_Snapshot}
+	selected := copy_evidence(&run.detail, run.source)
+	if !wc.same_evidence(selected, copy_current(&run.owner, run.caller, run.source, context.allocator)) {return .Conflict}
+	run.legacy, run.root_index = legacy, root
+	if !legacy {return .None}
+	key := catalog.Snapshot{authority = selected.authority, id = selected.id, sequence = selected.sequence}
+	selection, err := catalog.select_plan(&run.owner, run.caller, key, selected.revision, selected.instance, context.allocator)
 	if err == .None {run.selection = selection}
 	return err
 }
@@ -372,33 +542,29 @@ copy_refusal :: proc(message: string) -> Copy_Outcome {
 @(private = "file")
 copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
 	run := (^Copy_Run)(ctx)
-	bytes, identity := wc.render(run.detail.bytes, run.source, run.result_id, context.allocator)
-	if identity == .Legacy {
-		return copy_refusal("unsupported legacy workflowId definition")
-	}
-	if identity != .None {
-		return copy_refusal("workflow definition identity cannot be proven")
-	}
-	defer delete(bytes)
-	if !wc.rename_is_confined(run.detail.bytes, bytes, run.source, run.result_id) {
-		return copy_refusal("workflow definition identity cannot be proven")
-	}
-	if run.result_id != run.source {
-		plan, _, compile_err := catalog.compile_candidate(run.result_id, bytes, ph.definition_caps(), context.allocator)
-		if compile_err != .None {
-			return copy_refusal("renamed definition is not admissible")
-		}
-		fp.release(&plan)
-	}
+	tree := run.tree
+	root := run.root_index
+	original := tree[root].bytes
+	identity, admitted := copy_render(tree, root, run.legacy, run.source, run.result_id, context.allocator)
+	if identity == .Legacy {return copy_refusal("unsupported legacy workflowId definition")}
+	if admitted == .Out_Of_Memory {return {end = .Catalog_Error, failed = .Out_Of_Memory}}
+	if identity != .None {return copy_refusal("workflow definition identity cannot be proven")}
+	if admitted != .None {return copy_refusal("renamed definition is not admissible")}
+	defer {delete(tree[root].bytes); tree[root].bytes = original}
 
-	// lifetime: source_state and everything request borrows outlive the
-	// synchronous publish call, which runs before the selection is finished.
-	source_state := Copy_Source{owner = &run.owner, caller = run.caller, id = run.source, result = run.result_id, authority = run.detail.authority, sequence = run.detail.sequence, current = bytes, allocator = context.allocator, host = run.host}
-	tree := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = bytes}}
+	// lifetime: the inventory, index and rendered root outlive the synchronous
+	// call. Only the legacy path has a selection to finish after publication.
+	d := &run.detail
+	source_state := Copy_Source{
+		owner = &run.owner, caller = run.caller, id = run.source, result = run.result_id,
+		authority = d.authority, sequence = d.sequence, current = tree,
+		legacy_only_history = run.legacy && (d.sequence == 1 || (d.sequence == 2 && d.kind == .Update && d.parent == 1)),
+		allocator = context.allocator, host = run.host,
+	}
 	forbidden := [2]publisher.Identity{{run.root.device, run.root.inode}, {run.root.config_device, run.root.config_inode}}
 	request := publisher.Request {
 		destination = run.destination,
-		tree = tree[:],
+		tree = tree,
 		selected = copy_evidence(&run.detail, run.source),
 		overwrite = run.overwrite,
 		forbidden = forbidden[:],
@@ -411,13 +577,18 @@ copy_fenced :: proc(ctx: rawptr) -> Copy_Outcome {
 @(private = "file")
 copy_finish :: proc(ctx: rawptr) -> bool {
 	run := (^Copy_Run)(ctx)
+	if !run.legacy {return true}
 	if run.host.finish != nil {return run.host.finish(run.host.data, &run.selection) == .None}
 	return catalog.finish(&run.selection) == .None
 }
 
 @(private = "file")
 copy_release :: proc(ctx: rawptr) {
-	catalog.release_detail(&(^Copy_Run)(ctx).detail)
+	run := (^Copy_Run)(ctx)
+	if len(run.tree) > 1 {delete(run.tree)}
+	run.tree = nil
+	catalog.release_inventory(&run.inventory)
+	catalog.release_detail(&run.detail)
 }
 
 @(private = "file")

@@ -1,5 +1,5 @@
 #+build darwin
-// Descriptor publication of one flat private bundle. Every handle and recovery
+// Descriptor publication of a private bundle. Every handle and recovery
 // helper stays private. The permission, gate and recovery choices come from the
 // pure policy. Nothing outside the destination parent is written.
 package workflowcopy_local
@@ -315,13 +315,22 @@ walk :: proc(path: string, forbidden: []Identity) -> (fd: i32, existing: int, ok
 
 // The named child is exactly this directory and holds exactly this tree.
 @(private)
-child_holds :: proc(parent: i32, n: ^Name, id: Identity, want: []wc.Entry, a: mem.Allocator) -> bool {
-	fd := open_dir_at(parent, n)
+child_holds :: proc(j: ^Job, parent: i32, name: ^Name, id: Identity, old: bool) -> bool {
+	fd := open_dir_at(parent, name)
 	if fd < 0 {return false}
 	m, ok := private_dir(fd)
-	matched := ok && m.id == id && holds(fd, want, a)
+	matched := ok && m.id == id && child_is(parent, name, id) && job_holds(j, fd, id, old)
 	released := close_checked(fd, .Dir_Close)
-	return matched && released
+	return matched && released && child_is(parent, name, id)
+}
+
+@(private)
+job_holds :: proc(j: ^Job, fd: i32, id: Identity, old: bool) -> bool {
+	index := &j.new_index
+	if old {index = &j.old.nested}
+	if index.rows != nil {return index_holds(fd, id, index, j.req.forbidden, j.allocator, false)}
+	if old {return holds(fd, tree_entries(&j.old), j.old.ids[:j.old.count], j.allocator)}
+	return holds(fd, j.req.tree, j.new_ids[:len(j.req.tree)], j.allocator)
 }
 
 @(private)
@@ -332,7 +341,10 @@ child_is :: proc(parent: i32, n: ^Name, id: Identity) -> bool {
 
 @(private)
 sync_fd :: proc(fd: i32) -> bool {
-	return posix.fsync(posix.FD(fd)) == .OK
+	for {
+		if posix.fsync(posix.FD(fd)) == .OK {return true}
+		if posix.errno() != .EINTR {return false}
+	}
 }
 
 // made: this call created the name. A made directory with fd -1 was not acquired:
@@ -340,19 +352,26 @@ sync_fd :: proc(fd: i32) -> bool {
 @(private)
 make_dir :: proc(parent: i32, n: ^Name) -> (fd: i32, id: Identity, made: bool) {
 	if posix.mkdirat(posix.FD(parent), cstr(n), transmute(posix.mode_t)u16(0o700)) != .OK {return -1, {}, false}
+	named, found, got := named_meta(parent, n)
+	if !got || !found || !is_dir(named) || named.uid != u64(posix.geteuid()) {return -1, {}, true}
 	fd = open_dir_at(parent, n)
 	if faulted(.Reopen) {
 		close_fd(fd)
 		return -1, {}, true
 	}
 	if fd < 0 {return -1, {}, true}
+	opened, identified := fd_meta(fd)
+	if !identified || opened != named {
+		close_fd(fd)
+		return -1, {}, true
+	}
 	changed := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o700)) == .OK
 	if faulted(.Chmod) || !changed {
 		close_fd(fd)
 		return -1, {}, true
 	}
 	m, ok := private_dir(fd)
-	if faulted(.Private) || !ok {
+	if faulted(.Private) || !ok || !still_named(parent, n, m) {
 		close_fd(fd)
 		return -1, {}, true
 	}
@@ -363,7 +382,7 @@ make_dir :: proc(parent: i32, n: ^Name) -> (fd: i32, id: Identity, made: bool) {
 @(private)
 write_file :: proc(dir: i32, n: ^Name, bytes: []u8, executable: bool) -> (Identity, bool) {
 	mode: u16 = executable ? 0o700 : 0o600
-	fd := i32(posix.openat(posix.FD(dir), cstr(n), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)mode))
+	fd := i32(posix.openat(posix.FD(dir), cstr(n), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)mode))
 	if fd < 0 {return {}, false}
 	id, written := fill_file(fd, bytes, mode)
 	closed := close_checked(fd, .File_Close)
@@ -389,31 +408,54 @@ fill_file :: proc(fd: i32, bytes: []u8, mode: u16) -> (Identity, bool) {
 // Remove only the files this run can name by identity, then the empty directory.
 // An unexpected entry stops the removal and keeps the directory.
 @(private)
-retire :: proc(stage: i32, inner: ^Name, id: Identity, names: []Name, ids: []Identity) -> bool {
+retire :: proc(stage: i32, inner: ^Name, id: Identity, names: []Name, ids: []Identity, complete: []wc.Entry = nil) -> bool {
 	fd := open_dir_at(stage, inner)
 	if fd < 0 {return false}
-	emptied := retire_files(fd, id, names, ids)
+	emptied := retire_files(fd, id, names, ids, complete)
 	released := close_checked(fd, .Retire_Close)
-	return emptied && released && posix.unlinkat(posix.FD(stage), cstr(inner), {.REMOVEDIR}) == .OK
+	return emptied && released && remove_empty(stage, inner, id) && sync_fd(stage)
 }
 
 @(private)
-retire_files :: proc(fd: i32, id: Identity, names: []Name, ids: []Identity) -> bool {
-	m, ok := fd_meta(fd)
+retire_files :: proc(fd: i32, id: Identity, names: []Name, ids: []Identity, complete: []wc.Entry = nil) -> bool {
+	m, ok := private_dir(fd)
 	if !ok || m.id != id {return false}
 	listing: Tree
-	if !list_names(fd, &listing) || listing.count > len(names) {return false}
+	if !list_names(fd, &listing) || listing.overflow || listing.count > len(names) {return false}
+	expected := 0
+	for identity in ids {
+		if identity != (Identity{}) {expected += 1}
+	}
+	if listing.count != expected {return false}
+	chunk: [COMPARE_CHUNK]u8
 	for i in 0 ..< listing.count {
+		n := &listing.names[i]
 		known := false
-		for &n, j in names {
-			if text(&n) == text(&listing.names[i]) && child_is(fd, &n, ids[j]) {known = true}
+		for &candidate, j in names {
+			if text(&candidate) != text(n) {continue}
+			meta, directory, safe := listed_entry(fd, n)
+			if !safe || directory || meta.id != ids[j] {return false}
+			file := open_listed(fd, n, meta)
+			if file < 0 {return false}
+			matched := true
+			if complete != nil {
+				entry := complete[j]
+				matched = meta.size == i64(len(entry.bytes)) && entry.executable == (meta.mode & 0o7777 == 0o700) &&
+					open_holds(file, entry.bytes, chunk[:], false)
+			}
+			released := posix.close(posix.FD(file)) == .OK
+			if !matched || !released || !still_named(fd, n, meta) {return false}
+			known = true
+			break
 		}
 		if !known {return false}
 	}
 	for &n, j in names {
-		if child_is(fd, &n, ids[j]) && posix.unlinkat(posix.FD(fd), cstr(&n), {}) != .OK {return false}
+		if ids[j] == (Identity{}) {continue}
+		meta, directory, safe := listed_entry(fd, &n)
+		if !safe || directory || meta.id != ids[j] || posix.unlinkat(posix.FD(fd), cstr(&n), {}) != .OK {return false}
 	}
-	return true
+	return sync_fd(fd)
 }
 
 @(private)
@@ -503,35 +545,6 @@ observe :: proc(h: Host, p: Point) -> bool {
 }
 
 @(private)
-valid_tree :: proc(tree: []wc.Entry) -> bool {
-	if len(tree) == 0 || len(tree) > MAX_ENTRIES {return false}
-	for e, i in tree {
-		if e.kind != .File || e.path == "." || e.path == ".." || len(e.path) == 0 || len(e.path) > wc.MAX_COMPONENT_BYTES {return false}
-		for j in 0 ..< len(e.path) {
-			if e.path[j] == '/' || e.path[j] == '\\' || e.path[j] == 0 {return false}
-		}
-		if len(e.bytes) > wc.MAX_DEFINITION_BYTES {return false}
-		for other in tree[:i] {
-			if fold_equal(other.path, e.path) {return false}
-		}
-		if i > 0 && tree[i - 1].path >= e.path {return false}
-	}
-	return true
-}
-
-@(private)
-fold_equal :: proc(a, b: string) -> bool {
-	if len(a) != len(b) {return false}
-	for i in 0 ..< len(a) {
-		x, y := a[i], b[i]
-		if x >= 'A' && x <= 'Z' {x += 32}
-		if y >= 'A' && y <= 'Z' {y += 32}
-		if x != y {return false}
-	}
-	return true
-}
-
-@(private)
 Parent :: struct {
 	above: i32,
 	name:  Name,
@@ -564,6 +577,7 @@ Job :: struct {
 	bundle_id:  Identity,
 	new_names:  [MAX_ENTRIES]Name,
 	new_ids:    [MAX_ENTRIES]Identity,
+	new_index:  Tree_Index,
 }
 
 @(private)
@@ -592,11 +606,30 @@ drop_parents :: proc(j: ^Job) -> (kept: string, clean: bool) {
 drop_stage :: proc(j: ^Job) -> bool {
 	// Created but never acquired: it is kept.
 	if j.stage < 0 {return !j.stage_made}
-	n := len(j.req.tree)
-	if j.bundle_id != (Identity{}) && !retire(j.stage, &j.inner, j.bundle_id, j.new_names[:n], j.new_ids[:n]) {
+	if !child_is(j.parent, &j.stage_name, j.stage_id) {return false}
+	if j.bundle_id != (Identity{}) && !retire_new(j) {
 		return false
 	}
 	return remove_empty(j.parent, &j.stage_name, j.stage_id)
+}
+
+@(private)
+retire_new :: proc(j: ^Job) -> bool {
+	if j.new_index.rows != nil {
+		return retire_index(j.stage, &j.inner, j.bundle_id, &j.new_index, j.req.forbidden, j.allocator, true)
+	}
+	n := len(j.req.tree)
+	return retire(j.stage, &j.inner, j.bundle_id, j.new_names[:n], j.new_ids[:n])
+}
+
+@(private)
+retire_old :: proc(j: ^Job) -> bool {
+	if !child_is(j.parent, &j.stage_name, j.stage_id) {return false}
+	if j.old.nested.rows != nil {
+		return retire_index(j.stage, &j.inner, j.target_id, &j.old.nested, j.req.forbidden, j.allocator, false)
+	}
+	n := j.old.count
+	return retire(j.stage, &j.inner, j.target_id, j.old.names[:n], j.old.ids[:n], j.old.entries[:n])
 }
 
 @(private)
@@ -640,14 +673,14 @@ observe_target :: proc(j: ^Job, fd: i32, id: Identity) -> Status {
 	if !j.req.overwrite {return .Published}
 	opened, private := private_dir(fd)
 	if !private || opened.id != id {return .Published}
-	switch read_tree(fd, &j.old, j.allocator) {
+	switch read_tree(fd, &j.old, j.req.forbidden, j.allocator) {
 	case .Out_Of_Memory:
 		return .Out_Of_Memory
 	case .Unsafe:
 		return .Published
 	case .Ok:
 	}
-	tree := j.old.entries[:j.old.count]
+	tree := tree_entries(&j.old)
 	if j.req.host.prove == nil {
 		if j.req.host.owned(j.req.host.data, tree) {j.target = .Owned}
 		return .Published
@@ -716,6 +749,10 @@ build_stage :: proc(j: ^Job) -> bool {
 // Writes, syncs and verifies the new tree inside the open bundle.
 @(private)
 fill_bundle :: proc(j: ^Job, bundle: i32) -> bool {
+	if j.new_index.rows != nil {
+		return fill_index(bundle, j.bundle_id, &j.new_index, -1) && sync_fd(j.stage) &&
+			child_holds(j, j.stage, &j.inner, j.bundle_id, false)
+	}
 	for e, i in j.req.tree {
 		n, ok := name_of(e.path)
 		if !ok {return false}
@@ -724,41 +761,46 @@ fill_bundle :: proc(j: ^Job, bundle: i32) -> bool {
 		j.new_ids[i] = file_id
 		if !written {return false}
 	}
-	return sync_fd(bundle) && sync_fd(j.stage) && holds(bundle, j.req.tree, j.allocator)
+	return sync_fd(bundle) && sync_fd(j.stage) && job_holds(j, bundle, j.bundle_id, false)
+}
+
+@(private)
+parent_holds :: proc(j: ^Job) -> bool {
+	fd, existing, ok := walk(j.parent_path, j.req.forbidden)
+	if !ok {return false}
+	m, private := private_dir(fd)
+	released := close_checked(fd, .Dir_Close)
+	return released && existing == len(j.parent_path) && private && m.id == j.parent_id
 }
 
 @(private)
 gate_of :: proc(j: ^Job) -> wc.Gate {
 	g: wc.Gate
 	g.fence = wc.same_evidence(j.req.selected, j.req.host.head(j.req.host.data))
-	fd, existing, ok := walk(j.parent_path, j.req.forbidden)
-	if ok {
-		m, private := private_dir(fd)
-		released := close_checked(fd, .Dir_Close)
-		g.parent = released && existing == len(j.parent_path) && private && m.id == j.parent_id
-	}
+	g.parent = parent_holds(j)
 	if j.target == .Absent {
 		_, found, named := named_meta(j.parent, &j.leaf)
 		g.leaf = named && !found
 		g.inventory = true
 	} else {
 		g.leaf = child_is(j.parent, &j.leaf, j.target_id)
-		g.inventory = child_holds(j.parent, &j.leaf, j.target_id, j.old.entries[:j.old.count], j.allocator)
+		g.inventory = child_holds(j, j.parent, &j.leaf, j.target_id, true)
 	}
 	g.stage = child_is(j.parent, &j.stage_name, j.stage_id) &&
-		child_holds(j.stage, &j.inner, j.bundle_id, j.req.tree, j.allocator)
+		child_holds(j, j.stage, &j.inner, j.bundle_id, false)
 	return g
 }
 
 // Undo a published but uncommitted rename. Never moves an entry it does not own.
 @(private)
 restore :: proc(j: ^Job, exchanged: bool) -> bool {
+	if !child_is(j.parent, &j.stage_name, j.stage_id) {return false}
 	leaf_is_new := child_is(j.parent, &j.leaf, j.bundle_id)
 	old_in_stage := exchanged && child_is(j.stage, &j.inner, j.target_id)
 	switch wc.recover(true, false, exchanged, leaf_is_new, old_in_stage) {
 	case .Exchange_Back:
 		if copy_renameatx(j.stage, cstr(&j.inner), j.parent, cstr(&j.leaf), RENAME_SWAP) != 0 {return false}
-		if !child_holds(j.parent, &j.leaf, j.target_id, j.old.entries[:j.old.count], j.allocator) {return false}
+		if !child_holds(j, j.parent, &j.leaf, j.target_id, true) {return false}
 	case .Withdraw_New:
 		if copy_renameatx(j.parent, cstr(&j.leaf), j.stage, cstr(&j.inner), RENAME_EXCL) != 0 {return false}
 		_, found, ok := named_meta(j.parent, &j.leaf)
@@ -819,12 +861,17 @@ run :: proc(j: ^Job, r: ^Report) -> Status {
 	if exchanged {flags = RENAME_SWAP}
 	if copy_renameatx(j.stage, cstr(&j.inner), j.parent, cstr(&j.leaf), flags) != 0 {return .Failed}
 	ok := observe(req.host, .Published)
-	ok = ok && child_holds(j.parent, &j.leaf, j.bundle_id, req.tree, j.allocator)
+	ok = ok && child_holds(j, j.parent, &j.leaf, j.bundle_id, false)
 	if exchanged {
-		ok = ok && child_holds(j.stage, &j.inner, j.target_id, j.old.entries[:j.old.count], j.allocator)
+		ok = ok && child_holds(j, j.stage, &j.inner, j.target_id, true)
 	}
 	ok = ok && sync_fd(j.parent) && sync_fd(j.stage)
 	ok = ok && observe(req.host, .Before_Commit)
+	if ok && (j.new_index.rows != nil || j.old.nested.rows != nil) {
+		ok = parent_holds(j) && child_is(j.parent, &j.stage_name, j.stage_id) &&
+			child_holds(j, j.parent, &j.leaf, j.bundle_id, false) &&
+			(!exchanged || child_holds(j, j.stage, &j.inner, j.target_id, true))
+	}
 	if !ok {
 		if restore(j, exchanged) {return .Failed}
 		report_path(r, j.parent_path, text(&j.stage_name))
@@ -835,7 +882,7 @@ run :: proc(j: ^Job, r: ^Report) -> Status {
 	// Committed. Only the authorized displaced inventory is retired now.
 	clean := observe(req.host, .Committed)
 	if clean && exchanged {
-		clean = retire(j.stage, &j.inner, j.target_id, j.old.names[:j.old.count], j.old.ids[:j.old.count])
+		clean = retire_old(j)
 	}
 	removed := clean && remove_empty(j.parent, &j.stage_name, j.stage_id)
 	confirmed := false
@@ -882,6 +929,12 @@ publish :: proc(req: ^Request, a: mem.Allocator) -> (r: Report) {
 	j.parent, j.stage = -1, -1
 	j.leaf, _ = name_of(leaf)
 	j.inner, _ = name_of(INNER)
+	if !flat_tree(req.tree) {
+		rows, alloc_err := make([]Tree_Row, len(req.tree), a)
+		if alloc_err != nil {r.status = .Out_Of_Memory; return}
+		j.new_index = {entries = req.tree, rows = rows, count = len(req.tree)}
+		index_parents(&j.new_index)
+	}
 	r.status = run(j, &r)
 	if r.status != .Published && r.status != .Committed_Unclean {
 		// A kept stage is the evidence to report: it lies inside any created parent.
@@ -897,6 +950,7 @@ publish :: proc(req: ^Request, a: mem.Allocator) -> (r: Report) {
 			}
 		}
 	}
+	release_index(&j.new_index, false, a)
 	release_tree(&j.old, a)
 	released := true
 	for i := j.held_count - 1; i >= 0; i -= 1 {

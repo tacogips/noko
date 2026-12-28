@@ -46,7 +46,7 @@ class Case:
         if forbidden:
             args.append(str(forbidden))
         result = subprocess.run(args, capture_output=True, timeout=PROCESS_LIMIT)
-        if action.startswith('kill:'):
+        if action.removeprefix('nested+').startswith('kill:'):
             assert result.returncode == -signal.SIGKILL, (action, result)
             return None, None
         assert result.returncode == 0, (action, result.returncode, result.stdout, result.stderr)
@@ -522,11 +522,167 @@ def allocation(base):
     assert {'Out_Of_Memory', 'Failed', 'Published', 'Recovery_Required'} <= seen, seen
 
 
+def nested_entries(old):
+    return {
+        '': (0o700, None), 'a': (0o700, None), 'a.txt': (0o600, b'sibling'),
+        'a/x': (0o600, b'prior' if old else b'current'),
+        'bin': (0o700, None), 'bin/tool': (0o700, b'\x00\xff'),
+        'old-empty' if old else 'new-empty': (0o700, None),
+        'workflow.json': (0o600, b'OLD\n' if old else b'NEW\n'), 'zzz': (0o600, b''),
+    }
+
+
+def nested_place(path, expected):
+    for name, (mode, data) in sorted(expected.items()):
+        p = path / name
+        if data is None:
+            p.mkdir(mode=mode)
+        else:
+            p.write_bytes(data)
+        p.chmod(mode)
+
+
+def nested_expect(path, expected):
+    found = {}
+    for p in (path, *path.rglob('*')):
+        info = p.lstat()
+        assert stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode), p
+        name = '' if p == path else p.relative_to(path).as_posix()
+        found[name] = (stat.S_IMODE(info.st_mode), p.read_bytes() if stat.S_ISREG(info.st_mode) else None)
+    assert found == expected, (found, expected)
+
+
+def nested(base):
+    old, new = nested_entries(True), nested_entries(False)
+
+    def seeded():
+        case = Case(base)
+        nested_place(case.leaf, old)
+        return case
+
+    def run(case, action='none', dest=None):
+        result = case.run('nested+' + action, 'overwrite', dest=dest)
+        sentinel = case.root / 'work.moved' / 'sentinel' if action.startswith('parent:') else case.sentinel
+        assert sentinel.read_bytes() == b'outside the leaf'
+        return result
+
+    for case in (Case(base), seeded()):
+        assert run(case, 'limits:paths') == ('Published', '')
+        nested_expect(case.leaf, new)
+        assert not case.stages()
+        assert run(case) == ('Published', '')
+        nested_expect(case.leaf, new)
+    for invalid in ('order', 'alias', 'parent', 'prefix', 'dot', 'separator', 'other', 'mode', 'content'):
+        case = seeded()
+        assert run(case, f'invalid:{invalid}') == ('Invalid_Bundle', '')
+        nested_expect(case.leaf, old)
+        assert not case.stages()
+    for make in (lambda p, target: os.link(target, p), lambda p, target: p.symlink_to(target),
+                 lambda p, _: os.mkfifo(p, 0o600)):
+        case = seeded()
+        asset = case.leaf / 'a/x'
+        asset.unlink()
+        make(asset, case.sentinel)
+        saved = asset.lstat()
+        assert run(case) == ('Foreign', '')
+        assert asset.lstat() == saved and not case.stages()
+    for fault in ('Short_Read', 'Read_Close', 'Stream_Close'):
+        case = seeded()
+        call = 2 if fault == 'Stream_Close' else 1
+        assert run(case, f'fault:{fault}@{call}') == ('Foreign', '')
+        nested_expect(case.leaf, old)
+        assert not case.stages()
+    for fault, call in (('File_Close', 2), ('Bundle_Close', 1), ('Dir_Close', 5)):
+        case = seeded()
+        assert run(case, f'fault:{fault}@{call}') == ('Failed', '')
+        nested_expect(case.leaf, old)
+        assert not case.stages()
+    case = seeded()
+    assert run(case, 'stale:Before_Publish') == ('Stale', '')
+    nested_expect(case.leaf, old)
+    assert not case.stages()
+    case = seeded()
+    assert run(case, 'parent:Before_Publish') == ('Failed', '')
+    nested_expect(case.root / 'work.moved' / 'out', old)
+    assert sorted(case.parent.iterdir()) == []
+    assert not list((case.root / 'work.moved').glob('.noko-copy-*'))
+
+    for action, point in (('nested-swap', 'Before_Publish'), ('nested-swap', 'Before_Commit'),
+                          ('nested-directory', 'Before_Publish'), ('nested-extra', 'Before_Publish')):
+        case = seeded()
+        status, retained = run(case, f'{action}:{point}')
+        assert status == 'Recovery_Required' and case.stages() == [Path(retained)], (action, point, status)
+        saved = dict(new)
+        if action == 'nested-extra':
+            saved['a/extra'] = (0o600, b'foreign')
+        nested_expect(Path(retained) / 'bundle', saved)
+        if action == 'nested-swap':
+            assert (case.parent / 'out.aside').read_bytes() == b'current'
+        if action == 'nested-directory':
+            assert (case.parent / 'out.aside' / 'x').read_bytes() == b'current'
+        nested_expect(case.leaf, old)
+        assert run(case) == ('Recovery_Required', retained)
+    case = seeded()
+    status, retained = run(case, 'nested-old:Committed')
+    assert status == 'Committed_Unclean'
+    nested_expect(case.leaf, new)
+    changed = dict(old)
+    changed['a/x'] = (0o600, b'Prior')
+    nested_expect(Path(retained) / 'bundle', changed)
+    assert run(case) == ('Recovery_Required', retained)
+    case = seeded()
+    status, retained = run(case, 'block:Published')
+    assert status == 'Recovery_Required'
+    assert sorted(p.name for p in case.leaf.iterdir()) == ['foreign']
+    nested_expect(case.parent / 'out.moved', new)
+    nested_expect(Path(retained) / 'bundle', old)
+    assert run(case) == ('Recovery_Required', retained)
+
+    for point in ('Validated', 'Staged', 'Before_Publish', 'Published', 'Before_Commit', 'Committed'):
+        case = seeded()
+        assert run(case, f'kill:{point}') == (None, None)
+        visible_new = point in ('Published', 'Before_Commit', 'Committed')
+        nested_expect(case.leaf, new if visible_new else old)
+        if point == 'Validated':
+            assert not case.stages()
+        else:
+            stage, = case.stages()
+            nested_expect(stage / 'bundle', old if visible_new else new)
+            assert run(case) == ('Recovery_Required', str(stage))
+    case = Case(base)
+    target = case.parent / 'deep' / 'out'
+    assert run(case, 'kill:Parents_Created', dest=target) == (None, None)
+    assert target.parent.is_dir() and not target.exists() and not case.stages(target.parent)
+    assert run(case, dest=target) == ('Published', '')
+    nested_expect(target, new)
+
+    results = set()
+    for budget in range(80):
+        case = seeded()
+        status, retained = run(case, f'oom:{budget}')
+        results.add(status)
+        if status == 'Published':
+            nested_expect(case.leaf, new)
+            assert not case.stages()
+            break
+        if status == 'Committed_Unclean':
+            nested_expect(case.leaf, new)
+            nested_expect(Path(retained) / 'bundle', old)
+        elif status == 'Recovery_Required':
+            nested_expect(case.leaf, old)
+            nested_expect(Path(retained) / 'bundle', new)
+        else:
+            assert status in ('Out_Of_Memory', 'Failed'), (budget, status, retained)
+            nested_expect(case.leaf, old)
+            assert not case.stages()
+    assert {'Out_Of_Memory', 'Failed', 'Published'} <= results, results
+
+
 def main():
     global CONSUMER
     # acquisition, closing, comparison and releases need a consumer built with WFC_FAULTS.
     groups = {g.__name__: g for g in (publication, failures, races, interruption, unsafe, ancestor, ownership,
-                                      acquisition, closing, comparison, allocation, proof, releases)}
+                                      acquisition, closing, comparison, allocation, proof, releases, nested)}
     args = sys.argv[1:]
     only = []
     while args[:1] == ['--only']:
