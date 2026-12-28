@@ -1097,7 +1097,7 @@ archive_snapshot :: proc(path: string) -> (string, bool) {
 	return strings.to_string(out), observed && closed
 }
 
-@(private = "file")
+@(private)
 archive_stages :: proc() -> (string, bool) {
 	path := string(posix.getenv("TMPDIR"))
 	if path == "" {return "", false}
@@ -1225,6 +1225,7 @@ archive_dispatch_case :: proc(t: ^testing.T, conflict: archives.Conflict, base: 
 // leave the store as it was. Without the preflight the folder cases install.
 @(test)
 archives_with_merging_paths_change_nothing :: proc(t: ^testing.T) {
+	registry_fault_cases(t)
 	f := fixture(t)
 	defer fixture_destroy(f)
 	context.allocator = vmem.arena_allocator(&f.arena)

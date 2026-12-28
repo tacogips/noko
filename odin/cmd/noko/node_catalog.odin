@@ -5,6 +5,8 @@ import flowrun "../../flowrun"
 import nc "../../nodecatalog"
 import nl "../../nodecatalog/local"
 import pdfcli "../../pdfcli"
+import pkgcli "../../pkgcli"
+import reg "../../pkgregistry"
 import policy "../../cachepolicy"
 import "core:mem"
 import "core:strings"
@@ -18,12 +20,13 @@ Node_Output :: enum u8 {Text, Table, Json}
 Node_Args :: struct {
 	request: nc.Request,
 	output:  Node_Output,
+	authorize_registry: bool,
 }
 
 // At most one query and each option once, in separate or attached form.
 node_parse :: proc(action: nc.Action, tail: []string) -> (parsed: Node_Args, ok: bool) {
 	parsed.request.action = action
-	seen: bit_set[enum {Query, Scope, Registry, Refresh, Output}]
+	seen: bit_set[enum {Query, Scope, Registry, Refresh, Authorize, Output}]
 	for i := 0; i < len(tail); i += 1 {
 		arg := tail[i]
 		if len(arg) < 2 || arg[0] != '-' {
@@ -32,6 +35,12 @@ node_parse :: proc(action: nc.Action, tail: []string) -> (parsed: Node_Args, ok:
 			}
 			seen += {.Query}
 			parsed.request.query = arg
+			continue
+		}
+		if arg == "--authorize-registry" {
+			if .Authorize in seen {return parsed, false}
+			seen += {.Authorize}
+			parsed.authorize_registry = true
 			continue
 		}
 		if arg == "--refresh" {
@@ -207,21 +216,63 @@ node_catalog_main :: proc(action: string, tail: []string) -> int {
 		roots.cwd = string(cwd)
 	}
 	roots.home = string(posix.getenv("HOME"))
-	return node_catalog_at(action, tail, roots)
+	watch := registry_watch(tail)
+	defer registry_unwatch(watch)
+	return node_catalog_at(action, tail, roots, service = registry_service(&registry_interrupt))
 }
 
 // Everything after help: parse, load below `roots`, report.
-node_catalog_at :: proc(action: string, tail: []string, roots: nl.Roots, io := Node_IO{}) -> int {
+node_catalog_at :: proc(action: string, tail: []string, roots: nl.Roots, io := Node_IO{}, service := reg.Service{}) -> int {
 	parsed, ok := node_parse(action == "list" ? nc.Action.List : nc.Action.Search, tail)
-	if !ok {
+	if !ok || (parsed.authorize_registry && (!parsed.request.refresh || !parsed.request.has_registry)) {
 		_ = pdfcli.write_all(.Err, NODE_USAGE)
 		return 2
 	}
 	collector: nc.Collector
 	defer nc.destroy(&collector)
-	if !nl.load(&collector, parsed.request, roots) {
+	transaction: pkgcli.Refresh
+	binding: nl.Cache_Binding
+	defer pkgcli.refresh_close(&transaction)
+	if parsed.authorize_registry {
+		local := parsed.request
+		local.refresh = false
+		if !nc.begin(&collector, local) {
+			_ = pdfcli.write_all(.Err, node_message(collector.error))
+			return 1
+		}
+		nc.destroy(&collector)
+		if err := nl.preflight_registry(roots, local.registry); err != .None {
+			_ = pdfcli.write_all(.Err, node_message(err))
+			return 1
+		}
+		if problem := pkgcli.refresh_begin(&transaction, {roots.cwd}, roots.home, local.registry,
+		                                  service, nl.MAX_FILE_BYTES, node_index_preflight); problem != "" {
+			_ = pdfcli.write_all(.Err, strings.concatenate({"noko node: ", problem, "\n"}, context.temp_allocator))
+			return 1
+		}
+		parsed.request = local
+		binding = {&transaction, node_cache_directory, node_index_binding}
+	}
+	if !nl.load(&collector, parsed.request, roots, cache = binding) {
 		_ = pdfcli.write_all(.Err, node_message(collector.error))
 		return 1
 	}
+	if parsed.authorize_registry && !pkgcli.refresh_current(&transaction) {
+		_ = pdfcli.write_all(.Err, "noko node: registry evidence changed while reading\n")
+		return 1
+	}
 	return node_emit(collector.rows[:], parsed.output, io)
+}
+
+node_index_preflight :: proc(id: string, bytes: []byte) -> string {
+	return "" if nl.preflight_index(id, bytes) == .None else "invalid node registry index"
+}
+
+node_cache_directory :: proc(ctx: rawptr, directory: posix.stat_t) -> bool {
+	return pkgcli.refresh_directory_matches((^pkgcli.Refresh)(ctx), u64(u32(directory.st_dev)), u64(directory.st_ino))
+}
+
+node_index_binding :: proc(ctx: rawptr, directory, file: posix.stat_t, bytes: string) -> bool {
+	return pkgcli.refresh_matches((^pkgcli.Refresh)(ctx), u64(u32(directory.st_dev)), u64(directory.st_ino),
+	                              u64(u32(file.st_dev)), u64(file.st_ino), bytes)
 }

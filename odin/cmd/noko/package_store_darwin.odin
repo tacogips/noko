@@ -71,6 +71,7 @@ package_store_option :: proc(verb: store.Verb, name: string) -> (known, valued: 
 	case "--destination": return verb == .Checkout, true
 	case "--store", "--input", "--claude", "--workdir", "--home", "--model": return runs, true
 	case "--authorize-launch": return runs, false
+	case "--authorize-registry": return replays || verb == .Update, false
 	}
 	return false, false
 }
@@ -81,8 +82,20 @@ package_store_parse :: proc(args: []string, allocator := context.allocator) -> (
 	verb, claimed := package_store_verb(args[0])
 	if !claimed {return c, "unknown package command"}
 	c.options.verb = verb
-	grant := make([dynamic]string, allocator)
-	seen := make([dynamic]string, context.temp_allocator)
+	for arg in args[1:] {
+		if arg == "--authorize-registry" || strings.has_prefix(arg, "--authorize-registry=") {
+			for candidate in args[1:] {
+				if candidate == "--help" || candidate == "-h" {c.help = true; return c, ""}
+			}
+			break
+		}
+	}
+	grant, grant_error := make([dynamic]string, allocator)
+	if grant_error != nil {return c, "out of memory"}
+	defer delete(grant)
+	seen, seen_error := make([dynamic]string, context.temp_allocator)
+	if seen_error != nil {return c, "out of memory"}
+	defer delete(seen)
 	operands := 0
 	operand := ""
 	for i := 1; i < len(args); i += 1 {
@@ -101,7 +114,7 @@ package_store_parse :: proc(args: []string, allocator := context.allocator) -> (
 		for prior in seen {
 			if prior == arg {return c, "duplicate package option"}
 		}
-		append(&seen, arg)
+		if _, seen_append := append(&seen, arg); seen_append != nil {return c, "out of memory"}
 		value := ""
 		if valued {
 			if i + 1 >= len(args) || args[i + 1] == "" || strings.has_prefix(args[i + 1], "-") {return c, "missing package option value"}
@@ -129,11 +142,13 @@ package_store_parse :: proc(args: []string, allocator := context.allocator) -> (
 		case "--destination": c.options.destination = value
 		case "--store": c.options.run_store = value
 		case "--input": c.options.input = value
-		case "--authorize-launch": append(&grant, arg)
-		case "--claude", "--workdir", "--home", "--model": append(&grant, arg, value)
+		case "--authorize-registry": c.options.authorize_registry = true
+		case "--authorize-launch":
+			if _, grant_append := append(&grant, arg); grant_append != nil {return c, "out of memory"}
+		case "--claude", "--workdir", "--home", "--model":
+			if _, grant_append := append(&grant, arg, value); grant_append != nil {return c, "out of memory"}
 		}
 	}
-	c.options.grant = grant[:]
 	c.options.target = operand
 	if c.help {return c, ""}
 	if operands > 1 {return c, "unexpected package argument"}
@@ -147,6 +162,12 @@ package_store_parse :: proc(args: []string, allocator := context.allocator) -> (
 	case .Sync:
 		if operands != 0 {return c, "unexpected package argument"}
 	case .Ci:
+	}
+	if len(grant) > 0 {
+		exact, copy_error := make([]string, len(grant), allocator)
+		if copy_error != nil {return c, "out of memory"}
+		copy(exact, grant[:])
+		c.options.grant = exact
 	}
 	return c, ""
 }
@@ -222,7 +243,7 @@ package_snapshot_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Pack
 	workflows, ok := package_workflows(taken.workflows)
 	if !ok {return v, "out of memory"}
 	v.validated = {taken.name, taken.version, taken.digest}
-	v.dependencies, v.workflows = taken.dependencies, workflows
+	v.dependencies, v.requirements, v.workflows = taken.dependencies, taken.requirements, workflows
 	return v, ""
 }
 
@@ -285,6 +306,12 @@ package_database_path :: proc(configured, home: string) -> string {
 }
 
 package_store_main :: proc(args: []string) -> int {
+	watch := registry_watch(args)
+	defer registry_unwatch(watch)
+	return package_store_process(args, registry_service(&registry_interrupt))
+}
+
+package_store_process :: proc(args: []string, registry: reg.Service) -> int {
 	command, usage := package_store_parse(args)
 	if usage != "" {
 		_ = pdfcli.write_all(.Err, fmt.tprintf("package: %s\n", usage))
@@ -313,6 +340,7 @@ package_store_main :: proc(args: []string) -> int {
 		verify_scope = package_verify_service,
 		github       = package_github_service,
 		github_download = package_github_download_service,
+		registry = registry,
 	}
 	result := pkglocal.run(command.options, environment, services)
 	defer pkglocal.outcome_destroy(&result)
