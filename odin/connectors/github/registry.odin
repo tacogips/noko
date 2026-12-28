@@ -1,6 +1,7 @@
 // Anonymous registry reads. The snapshot client has its own host policy.
 package connector_github
 
+import "core:mem"
 import "core:strings"
 import "core:time"
 import reg "../../pkgregistry"
@@ -29,10 +30,23 @@ asset_location :: proc(value: string) -> bool {
 	return err == .None && uri.port == 443 && uri.host == "release-assets.githubusercontent.com"
 }
 
-// The test transport setup is supplied only by an external test driver. The
-// caller owns cancel and sink until both exchanges and their cleanup finish.
-fetch_registry :: proc(request: reg.Acquisition, sink: reg.Sink, cancel: ^transport.Cancel, test: ^transport.Test_Setup = nil, allocator := context.allocator) -> transport.Code {
-	if sink.write == nil {return .Invalid_Request}
+// Fetch through the production transport with the host policy of this operation.
+fetch_registry :: proc(request: reg.Acquisition, sink: reg.Sink, cancel: ^transport.Cancel, allocator := context.allocator) -> transport.Code {
+	return fetch_registry_with(request, sink, cancel, open_registry_client, nil, allocator)
+}
+
+@(private)
+open_registry_client :: proc(_: rawptr, client: ^transport.Client, hosts: []string, allocator: mem.Allocator) -> transport.Code {
+	return transport.client_open(client, {hosts = hosts}, allocator)
+}
+
+Registry_Client_Open :: proc(ctx: rawptr, client: ^transport.Client, hosts: []string, allocator: mem.Allocator) -> transport.Code
+
+// The opener initializes the client in place, borrowing hosts until close.
+// The caller owns ctx, cancel and sink for the duration of the fetch.
+fetch_registry_with :: proc(request: reg.Acquisition, sink: reg.Sink, cancel: ^transport.Cancel,
+                            open: Registry_Client_Open, ctx: rawptr, allocator := context.allocator) -> transport.Code {
+	if open == nil || sink.write == nil {return .Invalid_Request}
 	if transport.cancelled(cancel) {return .Cancelled}
 	url := request.url
 	host := "raw.githubusercontent.com"
@@ -51,7 +65,7 @@ fetch_registry :: proc(request: reg.Acquisition, sink: reg.Sink, cancel: ^transp
 	s := Registry_Stream{sink, cancel}
 	hosts := [1]string{host}
 	client: transport.Client
-	if error := transport.client_open(&client, {hosts = hosts[:], test = test}, allocator); error != .None {return error}
+	if error := open(ctx, &client, hosts[:], allocator); error != .None {return error}
 	defer transport.client_close(&client)
 	start := time.tick_now()
 	response, failure := transport.perform(&client, {
@@ -74,7 +88,7 @@ fetch_registry :: proc(request: reg.Acquisition, sink: reg.Sink, cancel: ^transp
 	// Location borrows the first response and never leaves this call.
 	asset_hosts := [1]string{"release-assets.githubusercontent.com"}
 	asset: transport.Client
-	if error := transport.client_open(&asset, {hosts = asset_hosts[:], test = test}, allocator); error != .None {return error}
+	if error := open(ctx, &asset, asset_hosts[:], allocator); error != .None {return error}
 	defer transport.client_close(&asset)
 	body, asset_failure := transport.perform(&asset, {
 		method = .GET, url = location, cancel = cancel, whole = true,

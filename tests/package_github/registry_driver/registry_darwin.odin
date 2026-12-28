@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:crypto/cert_store"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import host "../../../odin/cmd/noko"
@@ -47,10 +48,15 @@ receive :: proc(ctx: rawptr, bytes: []byte) -> bool {
 	return body.sink.write(body.sink.ctx, bytes)
 }
 
+open_client :: proc(ctx: rawptr, client: ^transport.Client, hosts: []string, allocator: mem.Allocator) -> transport.Code {
+	fixture := (^Fixture)(ctx)
+	return transport.client_open(client, {hosts = hosts, test = &fixture.setup}, allocator)
+}
+
 fetch :: proc(ctx: rawptr, request: reg.Acquisition, sink: reg.Sink) -> string {
 	fixture := (^Fixture)(ctx)
 	body := Body{sink, fixture}
-	result := github.fetch_registry(request, {receive, &body}, &fixture.cancel, &fixture.setup, runtime.heap_allocator())
+	result := github.fetch_registry_with(request, {receive, &body}, &fixture.cancel, open_client, fixture, runtime.heap_allocator())
 	if result != .None {return transport.code_text(result)}
 	switch fixture.config.fault {
 	case "precommit":
