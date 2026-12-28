@@ -833,6 +833,9 @@ def conversation_page_reopen(witness=None):
 if __name__ == "__main__":
     import run_turns
 
+    sys.path.insert(0, str(ROOT / "tests"))
+    from knowledge_handover.consumer import scoped_handover_sink
+
     os.umask(0o077)
     run_cases = {
         "cited_run_turn": lambda env: run_turns.cited_run_turn(env, require, sent_request),
@@ -842,6 +845,10 @@ if __name__ == "__main__":
         "conversation_cancel_late_reply": lambda env: run_turns.conversation_cancel_late_reply(env, require),
         "conversation_remove_receipt": lambda env: run_turns.conversation_remove_receipt(env, require),
     }
+    if len(sys.argv) == 6 and sys.argv[5] == "scoped_handover_sink":
+        scoped_handover_sink(Env, require, CUT_NOKO)
+        print("case scoped_handover_sink passed", flush=True)
+        sys.exit(0)
     if len(sys.argv) == 6 and sys.argv[5] in run_cases:
         name = sys.argv[5]
         run_cases[name](Env(name))
@@ -861,4 +868,6 @@ if __name__ == "__main__":
             continue
         case(Env(name))
         print("case", name, "passed", flush=True)
+    scoped_handover_sink(Env, require, CUT_NOKO)
+    print("case scoped_handover_sink passed", flush=True)
     print("research acceptance passed")

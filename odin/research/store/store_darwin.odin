@@ -304,6 +304,11 @@ receipt :: proc(root: string, id: string, allocator := context.allocator) -> (r:
 	if oerr == .Not_Found {return {}, .None}
 	if oerr != .None {return {}, oerr}
 	defer close_conn(&c)
+	return read_receipt(&c, id, allocator)
+}
+
+@(private)
+read_receipt :: proc(c: ^Conn, id: string, allocator: mem.Allocator) -> (r: Receipt, err: Error) {
 	stmt := prepare(c.db, "SELECT owner,op,state,input,thread,json,body FROM requests WHERE id=?1", id) or_return
 	defer finish(stmt)
 	found := step(stmt) or_return
@@ -314,7 +319,7 @@ receipt :: proc(root: string, id: string, allocator := context.allocator) -> (r:
 	if op < 0 || state < 1 || state > 3 {return {}, .Corrupt}
 	if op > i64(Operation.Promote) {
 		if c.version != SCHEMA_VERSION || op > i64(Operation.Remove) || state != i64(rs.Receipt_Status.Done) {return {}, .Corrupt}
-		control_receipt_valid(&c, id, owner, Operation(op)) or_return
+		control_receipt_valid(c, id, owner, Operation(op)) or_return
 	}
 	// Built aside and published once: r is copied out before any defer runs.
 	built := Receipt{owner = u64(owner), op = Operation(op), status = rs.Receipt_Status(state)}
@@ -568,6 +573,7 @@ put_archive_intent :: proc(root: string, owner: u64, ref: rs.Thread_Ref, revisio
 	intent := i
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	ordinary_handover_guard(&c, owner, ref_text(&r)) or_return
 	t := read_thread(&c, owner, ref_text(&r), context.temp_allocator) or_return
 	if t.revision != revision {return .Conflict}
 	current, found := read_archive_intent(&c, owner, ref_text(&r)) or_return
@@ -587,6 +593,7 @@ record_archive :: proc(root: string, owner: u64, ref: rs.Thread_Ref, intent: Arc
 	expected := intent
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	ordinary_handover_guard(&c, owner, ref_text(&r)) or_return
 	t := read_thread(&c, owner, ref_text(&r), context.temp_allocator) or_return
 	current, found := read_archive_intent(&c, owner, ref_text(&r)) or_return
 	switch rs.complete_intent(t.note_id, current.note_id, expected.note_id, found && current == expected) {
@@ -606,6 +613,7 @@ commit_close :: proc(root: string, q: Request, ref: rs.Thread_Ref, note_id: u64,
 	r := ref
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	ordinary_handover_guard(&c, q.owner, ref_text(&r)) or_return
 	t := read_thread(&c, q.owner, ref_text(&r), context.temp_allocator) or_return
 	// The result names this note, so it must be the recorded one.
 	if note_id == 0 || t.note_id != note_id {return .Conflict}
@@ -685,6 +693,7 @@ put_promote_intent :: proc(root: string, owner: u64, ref: rs.Thread_Ref, title: 
 	if i.board_version > u64(max(i64)) || i.task_id > u64(max(i64)) {return .Invalid}
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	ordinary_handover_guard(&c, owner, ref_text(&r)) or_return
 	t := read_thread(&c, owner, ref_text(&r), context.temp_allocator) or_return
 	if t.note_id == 0 || t.note_id != i.note_id {return .Conflict}
 	linked := linked_task(&c, owner, ref_text(&r), title) or_return
@@ -750,6 +759,7 @@ commit_promotion :: proc(root: string, q: Request, l: Link, intent: Maybe(Promot
 	ref := ref_text(&lc.thread)
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	ordinary_handover_guard(&c, q.owner, ref) or_return
 	// Only the unchanged open intent, or a repeat of the recorded task, completes.
 	t := read_thread(&c, q.owner, ref, context.temp_allocator) or_return
 	if l.note_id == 0 || t.note_id != l.note_id {return .Conflict}
@@ -779,6 +789,7 @@ commit_repeat :: proc(root: string, q: Request, ref: rs.Thread_Ref, result: Resu
 	r := ref
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
+	ordinary_handover_guard(&c, q.owner, ref_text(&r)) or_return
 	_ = read_thread(&c, q.owner, ref_text(&r), context.temp_allocator) or_return
 	request_done(&c, q, ref_text(&r), result) or_return
 	return commit(&c)

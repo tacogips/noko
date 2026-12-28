@@ -160,6 +160,18 @@ close_conn :: proc(c: ^Conn) {
 	c^ = {}
 }
 
+// Selected publication reports connection teardown failures before disclosing
+// a receipt. All statements have been finalized by the transaction.
+@(private)
+close_conn_checked :: proc(c: ^Conn) -> Error {
+	if c.db == nil {return .None}
+	result: Error
+	if c.in_txn {result = exec(c.db, "ROLLBACK")}
+	closed := rc_error(sqlite3_close(c.db))
+	c^ = {}
+	return result != .None ? result : closed
+}
+
 @(private)
 commit :: proc(c: ^Conn) -> Error {
 	exec(c.db, "COMMIT") or_return
@@ -189,18 +201,29 @@ open_conn :: proc(root: string, write, create: bool, busy_ms: i32 = BUSY_MS) -> 
 
 // The caller closes c on every result.
 @(private)
-open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open = nil, busy_ms: i32 = BUSY_MS) -> Error {
+open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open = nil, busy_ms: i32 = BUSY_MS, bound: Maybe(Page_Directory) = nil) -> Error {
 	if page != nil && (write || create) {return .Invalid}
 	if len(root) < 1 || len(root) > 4096 {return .Invalid}
 	path: [4200]u8
 	n := copy(path[:], root)
 	dir := posix.open(cstring(&path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if dir < 0 {return .Invalid}
-	defer if page == nil {posix.close(dir)}
 	if page != nil {page.dir = dir}
+	result := open_admitted(c, &path, n, dir, write, create, page, busy_ms, bound)
+	if page == nil {
+		closed := posix.close(dir)
+		if bound != nil && closed != .OK {return .Io}
+	}
+	return result
+}
+
+@(private)
+open_admitted :: proc(c: ^Conn, path: ^[4200]u8, root_len: int, dir: posix.FD, write, create: bool,
+                     page: ^Page_Open, busy_ms: i32, bound: Maybe(Page_Directory)) -> Error {
 	dst: posix.stat_t
 	if posix.fstat(dir, &dst) != .OK {return .Io}
 	if u32(transmute(posix._mode_t)dst.st_mode) != 0o040700 || u32(dst.st_uid) != u32(posix.geteuid()) {return .Invalid}
+	if binding, ok := bound.?; ok && binding != (Page_Directory{u64(u32(dst.st_dev)), u64(dst.st_ino)}) {return .Invalid}
 	if page != nil && (page.bound != Page_Directory{u64(dst.st_dev), u64(dst.st_ino)} || !page_no_wal(dir)) {
 		return .Invalid
 	}
@@ -213,7 +236,7 @@ open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open 
 	case .Io: return .Io
 	}
 	if page != nil {page.leaf = leaf}
-	n += copy(path[n:], "/" + DB_NAME)
+	copy(path[root_len:], "/" + DB_NAME)
 	when ODIN_TEST {if around_open != nil {around_open(false)}}
 	rc := sqlite3_open_v2(cstring(&path[0]), &c.db, page != nil ? 0x1 : 0x2, sqlitefile.VFS)
 	when ODIN_TEST {if around_open != nil {around_open(true)}}

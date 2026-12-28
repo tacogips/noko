@@ -61,7 +61,10 @@ UNIT_TESTS = {
                  "rounds_stop_at_three_turns_and_two_drones", "batches_of_one_to_four_turns_keep_the_exact_bound",
                  "intent_writers_compare_before_they_write",
                  "the_transcript_is_sized_by_the_pieces_it_renders"],
-    "researchcli": ["five_forms_parse_with_each_pair_once", "parser_diagnostics_keep_their_order"],
+    "researchcli": ["five_forms_parse_with_each_pair_once", "parser_diagnostics_keep_their_order",
+                    "handover_parser_requires_the_exact_pair", "handover_refuses_truncated_and_extended_frames",
+                    "handover_recovery_decision_refuses_unknown_or_unauthorized_effects",
+                    "handover_cuts_all_capture_allocations_and_releases_the_fence"],
 }
 
 
@@ -175,6 +178,8 @@ def main():
     host = ["odin/cmd", "odin/adapter", "vendor/miko"]
     boundary("pure", "odin/research", require_=["odin/workboard"],
              forbid=["odin/research/store", "odin/researchcli", "odin/workboard/store", *host])
+    boundary("handover", "odin/knowledgesink", require_=["odin/knowledge"],
+             forbid=["odin/knowledge/store", "odin/knowledgecli", "odin/research", "odin/researchcli", *host])
     boundary("store", "odin/research/store", require_=["odin/research"], forbid=["odin/researchcli", *host])
     boundary("cli", "odin/researchcli",
              require_=["odin/research/store", "odin/adapter", "odin/knowledge/store", "odin/workboard/store",
@@ -210,6 +215,17 @@ def main():
             require(re.search(r"\b" + banned + r"\b", code) is None, f"{name} proof uses {banned}")
         proof = run(label, [ROOT / ".raven/raven", "lean", "prove", lean])
         require("warning:" not in proof, f"{name} proof has warnings")
+
+    handover = ROOT / "tests/knowledge_handover"
+    proof = run("handover-lean", [ROOT / ".raven/raven", "lean", "prove", handover / "Handover.lean"])
+    require("warning:" not in proof, "handover proof has warnings")
+    run("handover-quint-witnesses", ["quint", "test", handover / "handover.qnt", "--backend", "rust",
+                                     "--match", "Run$", "--out-itf", evidence / "handover-{test}.itf.json"])
+    for witness in ("lostAckRun", "unknownRun", "replacementRun", "fencedRun"):
+        require(list(evidence.glob(f"handover-{witness}*.itf.json")), f"missing handover witness {witness}")
+    run("handover-quint-invariant", ["quint", "run", handover / "handover.qnt", "--backend", "rust",
+                                     "--invariant", "safe", "--max-steps", STEPS, "--max-samples", SEEDS,
+                                     "--seed", "1", "--out-itf", evidence / "handover-safe.itf.json"])
 
     selection = [sys.executable, "-B", ROOT / "tests/native_tests_check.py"]
     run("native-selection", selection)
@@ -286,7 +302,8 @@ def main():
                                    "-define:RESEARCH_CUTS=true", f"-out:{cut_noko}"])
         run("build-seed-" + mode, ["odin", "build", TESTS / "seed", "-vet", f"-o:{mode}", *extra, f"-out:{seed_tool}"])
         private = Path(tempfile.mkdtemp(prefix=f"fixtures-{mode}.", dir=fixtures))
-        run("cli-" + mode, [sys.executable, "-B", TESTS / "check.py", noko, cut_noko, seed_tool, private])
+        output = run("cli-" + mode, [sys.executable, "-B", TESTS / "check.py", noko, cut_noko, seed_tool, private])
+        require("case scoped_handover_sink passed" in output, "selected handover consumer case did not run")
         for mutant, witness in PAGE_SQL_CONTROLS.items():
             binary = work / f"page-sql-{mode}-{mutant}"
             run(f"page-sql-build-{mode}-{mutant}", ["odin", "build", "odin/cmd/noko", "-vet",

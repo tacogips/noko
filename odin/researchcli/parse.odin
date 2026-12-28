@@ -3,6 +3,7 @@
 package researchcli
 
 import rs "../research"
+import sink "../knowledgesink"
 import "core:strings"
 
 Op :: enum u8 {
@@ -27,6 +28,7 @@ Command :: struct {
 	after:    Maybe(rs.Thread_Ref),
 	tool:     bool,
 	page:     Maybe(rs.Page_Request),
+	sink:     Maybe(sink.Selection),
 }
 
 @(private)
@@ -55,6 +57,11 @@ parse :: proc(tail: []string, allocator := context.allocator) -> (cmd: Command, 
 	if at >= len(tail) || strings.has_prefix(tail[at], "-") {return cmd, "missing research argument"}
 	cmd.argument = tail[at]
 	at += 1
+	if cmd.op == .Close && at < len(tail) {
+		for arg in tail[at:] {
+			if arg == "--sink" || arg == "--generation" {return parse_handover(cmd, tail[at:])}
+		}
+	}
 	for at < len(tail) {
 		arg := tail[at]
 		at += 1
@@ -140,4 +147,22 @@ parse_control :: proc(op: Op, args: []string) -> (Command, string) {
 	case: return {}, "invalid research control arguments"
 	}
 	return cmd, ""
+}
+
+
+@(private)
+parse_handover :: proc(cmd: Command, args: []string) -> (Command, string) {
+	bad :: "invalid research handover selection"
+	if len(args) != 4 {return {}, bad}
+	if _, ok := rs.thread_ref_parse(cmd.argument); !ok {return {}, bad}
+	name_at, gen_at := 0, 2
+	if args[0] == "--generation" {name_at, gen_at = 2, 0}
+	name := args[name_at+1]
+	if args[name_at] != "--sink" || !sink.name_valid(name) {return {}, bad}
+	if args[gen_at] != "--generation" {return {}, bad}
+	generation, ok := rs.positive_decimal(args[gen_at+1])
+	if !ok {return {}, bad}
+	selected := cmd
+	selected.sink = sink.Selection{name, generation}
+	return selected, ""
 }

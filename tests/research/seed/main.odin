@@ -107,6 +107,26 @@ print_notes :: proc(root: string) {
 	}
 }
 
+// Independent scoped export of protected System material using the public
+// knowledge-store read API and one exact read grant.
+export_handover :: proc(root, lib, book, topic: string, id: kn.Note_ID) {
+	dir := open_dir(root, "knowledge")
+	s, why := kstore.open(dir)
+	if posix.close(posix.FD(dir)) != .OK || why != .None {die("handover store open")}
+	grant := kn.Grant{actor = .User, ops = {.Read, .Read_Content}, scopes = {{lib, book, topic}}}
+	note, detail := kstore.detail(s, grant, id)
+	if detail != .None {die("handover detail %v", detail)}
+	defer kn.summary_release(&note, context.allocator)
+	if note.category != .Chat_Log || note.provenance != .System || !note.read_only ||
+	   note.revision != 1 || len(note.tags) != 1 || note.tags[0].class != .Custom {
+		die("handover has unexpected metadata")
+	}
+	body, read := kstore.read_markdown(s, grant, id, note.revision)
+	if !kstore.close_checked(s) || read != .None {die("handover read %v", read)}
+	defer delete(body)
+	fmt.printf("%s\t%s\n%s", note.tags[0].custom, note.tags[0].value, body)
+}
+
 main :: proc() {
 	args := os.args
 	if len(args) < 3 {die("usage: seed COMMAND ROOT ...")}
@@ -123,6 +143,12 @@ main :: proc() {
 		policy_source(root, args[3])
 	case "notes":
 		print_notes(root)
+	case "export-handover":
+		if len(args) != 7 {die("usage: seed export-handover ROOT LIB BOOK TOPIC ID")}
+		export_handover(root, args[3], args[4], args[5], kn.Note_ID(number(args[6])))
+	case "foreign-handover":
+		if len(args) != 8 {die("usage: seed foreign-handover ROOT ID LIB BOOK TOPIC MARKDOWN")}
+		ingest(open_notes(root), number(args[3]), args[4], args[5], args[6], .Chat_Log, args[7])
 	case "note":
 		// note ROOT ID MARKDOWN: another writer takes a knowledge ID.
 		ingest(open_notes(root), number(args[3]), "lib", "nb", "topic:ops", .Knowledge, args[4])

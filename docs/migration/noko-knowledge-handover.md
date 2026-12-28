@@ -53,3 +53,23 @@ mise exec -- python -B scripts/migration/run_checks.py --report .raven/completio
 ```
 
 The coordinator owns integration `--all`. No central inventories, audits, proof changes, shared dispatch or additional routes.
+
+## Implementation clarifications
+
+The protected System Chat_Log is listable through the scoped CLI with
+`--category chat-log`. On this parent the CLI's `export` eligibility is limited
+to User Knowledge notes. The acceptance case exports through the public
+knowledge-store detail and Markdown APIs with an exact read and read-content
+grant. It independently verifies scope, protection, the publication tag and
+the exported bytes against the logical receipt.
+
+The Pending logical receipt has an empty result at claim. A short transaction
+sets its send marker before calling the knowledge writer. A cut after the claim
+can resume at the original version. A cut after that marker with no exact live
+note remains indeterminate. On recovery, the knowledge image and its containing
+directory are synced under the fence before the research commit.
+
+The supplemental Lean proof checks the pure recovery decision and the SQLite
+revision bound. The Quint model exercises revocation, contention, replay and
+unknown outcomes. The Darwin tests and the process-level tests check the native
+descriptor behavior and publication path.
