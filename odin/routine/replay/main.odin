@@ -16,8 +16,8 @@ import "core:slice"
 import q "../../../vendor/raven/quint-odin"
 import routine ".."
 
-STATE_VARS := [?]string{"inp", "s", "receipts"}
-INP_FIELDS := [?]string{"op", "cmd", "req", "now", "approved", "stored", "active", "queued", "actor", "auth", "scope", "granted"}
+STATE_VARS := [?]string{"inp", "s", "receipts", "bound"}
+INP_FIELDS := [?]string{"op", "cmd", "req", "now", "approved", "stored", "active", "queued", "actor", "auth", "scope", "granted", "bound"}
 CMD_FIELDS := [?]string{"verb", "expected", "status", "policy", "cap", "hasNote", "stepMinutes"}
 S_FIELDS := [?]string{"owner", "present", "deleted", "status", "policy", "cap", "stepMinutes", "revision", "createdMs", "updatedMs", "completedMs", "anchorMs", "hasNote", "receiptCount", "outcome", "active", "queued"}
 
@@ -37,10 +37,12 @@ Op :: enum u8 {
 	Finish,
 	Restart,
 	Read,
+	Bound,
 }
 
 Action :: struct {
 	op:               Op,
+	bound:            Bound_Input,
 	actor:            int, // index into ACTORS
 	auth, granted:    bool,
 	scope:            routine.Scope,
@@ -52,6 +54,8 @@ Action :: struct {
 }
 
 Expected :: struct {
+	bound: Bound_Observable,
+	receipts: [len(ACTORS)][REQUEST_LIMIT]Receipt,
 	present, deleted, has_note:                       bool,
 	owner, status, policy, outcome:                   string,
 	cap, step_minutes, revision, receipt_count:       i64,
@@ -66,6 +70,7 @@ Receipt :: struct {
 }
 
 State :: struct {
+	bound: Bound_State,
 	present:  bool,
 	record:   routine.Record,
 	receipts: [len(ACTORS)][REQUEST_LIMIT]Receipt,
@@ -171,9 +176,12 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (act: Action, err: q.D
 		act.op = .Restart
 	case "read":
 		act.op = .Read
+	case "bound":
+		act.op = .Bound
 	case:
 		return act, fault("unknown operation")
 	}
+	act.bound = decode_bound_input(get_record(inp, "bound") or_return) or_return
 	actor := get_str(inp, "actor") or_return
 	scope := get_str(inp, "scope") or_return
 	scope_names := slice.enumerated_array(&SCOPE_NAMES)
@@ -196,6 +204,22 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (act: Action, err: q.D
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
 	q.require_exact_fields(row, STATE_VARS[:]) or_return
+	e.bound = decode_bound_expected(get_record(row, "bound") or_return) or_return
+	receipts := q.expect_map(q.field_value(row, "receipts")) or_return
+	for entry in receipts {
+		key := q.expect_tuple(entry.key, 2) or_return
+		actor := q.expect_string(key[0]) or_return
+		request := q.expect_int(key[1], i64) or_return
+		_, index, known := canonical(ACTORS[:], actor)
+		if !known || request < 0 || request >= REQUEST_LIMIT || e.receipts[index][request].used {
+			return e, fault("bad receipt key")
+		}
+		command := decode_command(q.expect_record(entry.value) or_return) or_return
+		receipt := &e.receipts[index][request]
+		n, encoded := routine.encode_command(command, receipt.data[:])
+		if !encoded { return e, fault("bad receipt command") }
+		receipt.used, receipt.n = true, n
+	}
 	state := get_record(row, "s") or_return
 	q.require_exact_fields(state, S_FIELDS[:]) or_return
 	e.present = get_bool(state, "present") or_return
@@ -301,7 +325,7 @@ write :: proc(s: ^State, a: Action) {
 
 apply_init :: proc(s: ^State, a: Action) -> bool {
 	if a.op != .Init { return false }
-	s^ = State{outcome = "init"}
+	s^ = State{outcome = "init", bound = {ob = {phase = "empty", active = true, head = 1, diagnostic = "init"}}}
 	return true
 }
 
@@ -311,6 +335,8 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		return false
 	case .Write:
 		write(s, a)
+	case .Bound:
+		bound_step(&s.bound, a.bound)
 	case .Simulate:
 		verdict, next := routine.project(s.record, a.now, a.approved, a.counts)
 		s.outcome, s.counts = VERDICT_NAMES[verdict], next
@@ -332,12 +358,17 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	r := s.record
 	used: i64
-	for owned in s.receipts {
-		for receipt in owned {
+	ok := q.check_field(diffs, "outcome", e.outcome, s.outcome)
+	for &owned, actor in s.receipts {
+		for &receipt, request in owned {
 			if receipt.used { used += 1 }
+			want := e.receipts[actor][request]
+			ok = q.check_field(diffs, "receipts.key", want.used, receipt.used) && ok
+			if want.used && receipt.used {
+				ok = q.check_field(diffs, "receipts.command", string(want.data[:want.n]), string(receipt.data[:receipt.n])) && ok
+			}
 		}
 	}
-	ok := q.check_field(diffs, "outcome", e.outcome, s.outcome)
 	ok = q.check_field(diffs, "owner", e.owner, r.owner) && ok
 	ok = q.check_field(diffs, "present", e.present, s.present) && ok
 	ok = q.check_field(diffs, "deleted", e.deleted, r.deleted) && ok
@@ -354,7 +385,7 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "receiptCount", e.receipt_count, used) && ok
 	ok = q.check_field(diffs, "active", e.active, i64(s.counts.active)) && ok
 	ok = q.check_field(diffs, "queued", e.queued, i64(s.counts.queued)) && ok
-	return ok
+	return compare_bound(s.bound.ob, e.bound, diffs) && ok
 }
 
 action_name :: proc(a: Action) -> string {
@@ -371,6 +402,8 @@ action_name :: proc(a: Action) -> string {
 		return "restart"
 	case .Read:
 		return "read"
+	case .Bound:
+		return "bound"
 	}
 	return "?"
 }

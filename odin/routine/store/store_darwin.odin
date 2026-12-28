@@ -24,6 +24,7 @@ Fault :: enum u8 {
 	Fail_Receipt,
 	Exit_Before_Commit,
 	Exit_After_Commit,
+	Reconcile_Commit,
 }
 
 @(private)
@@ -199,7 +200,7 @@ when ODIN_TEST {
 still_bound :: proc(h: ^Handle) -> routine.Error {
 	fd, id, err := walk(string(h.root[:h.root_len]))
 	if err != .None { return err }
-	_ = posix.close(posix.FD(fd))
+	if posix.close(posix.FD(fd)) != .OK { return .Storage }
 	if id != h.root_id { return .Unsafe }
 	db, exists, lerr := leaf_check(h.root_fd, DB_LEAF)
 	if lerr != .None || !exists || db != h.db_id { return .Unsafe }
@@ -302,11 +303,13 @@ column_bytes :: proc(stmt: rawptr, col: i32, kind: i32) -> ([]u8, bool) {
 // ---------------------------------------------------------------------------
 
 @(private)
-close_handle :: proc(h: ^Handle) {
-	if h.db != nil { _ = sqlite3_close(h.db) }
-	if h.root_fd >= 0 { _ = posix.close(posix.FD(h.root_fd)) }
+close_handle :: proc(h: ^Handle) -> bool {
+	closed := true
+	if h.db != nil { closed = sqlite3_close(h.db) == SQLITE_OK }
+	if h.root_fd >= 0 { closed = (posix.close(posix.FD(h.root_fd)) == .OK) && closed }
 	h^ = {}
 	h.root_fd = -1
+	return closed
 }
 
 @(private)
@@ -481,12 +484,18 @@ encode :: proc(owner, request_id: string, c: routine.Command, out: []u8) -> ([]u
 // writer, so this answer is only a shortcut. owner is the acting identity that
 // keys receipts. admin is its current authority, rechecked on every replay.
 replay :: proc(root, owner, request_id: string, c: routine.Command, allocator := context.allocator, admin := false) -> (snap: Snapshot, found: bool, err: routine.Error) {
+	if c.mode == .Bound { return {}, false, .Unapproved }
+	return replay_inner(root, owner, request_id, c, allocator, admin)
+}
+
+@(private)
+replay_inner :: proc(root, owner, request_id: string, c: routine.Command, allocator: mem.Allocator, admin: bool) -> (snap: Snapshot, found: bool, err: routine.Error) {
 	buf: [routine.COMMAND_MAX]u8
 	command := encode(owner, request_id, c, buf[:]) or_return
 	h: Handle
 	if oerr := open_handle(&h, root, .Read); oerr != .None {
 		// An uninitialized store holds no receipt. apply reports anything else.
-		if oerr == .Missing_Store || oerr == .Corrupt || oerr == .Storage { return {}, false, .None }
+		if c.mode != .Bound && (oerr == .Missing_Store || oerr == .Corrupt || oerr == .Storage) { return {}, false, .None }
 		return {}, false, oerr
 	}
 	defer close_handle(&h)
@@ -499,6 +508,14 @@ replay :: proc(root, owner, request_id: string, c: routine.Command, allocator :=
 			destroy(&got)
 			return {}, true, .Missing
 		}
+		if c.mode == .Bound && !bound_receipt_matches(got.record, owner, c) {
+			destroy(&got)
+			return {}, true, .Corrupt
+		}
+		if c.mode == .Bound && !close_handle(&h) {
+			destroy(&got)
+			return {}, true, .Storage
+		}
 		return got, true, .None
 	case .Conflict:
 		return {}, true, .Request_Conflict
@@ -509,15 +526,20 @@ replay :: proc(root, owner, request_id: string, c: routine.Command, allocator :=
 // Decide and commit one write with its receipt. link is the current admitted
 // catalog selection or nil. The caller holds the catalog owner until return.
 apply :: proc(root, owner, request_id: string, c: routine.Command, now_ms: i64, link: ^routine.Link, allocator := context.allocator, admin := false) -> (Snapshot, routine.Error) {
+	id: [routine.ID_BYTES]u8
+	random_id(&id)
+	return apply_with_id(root, owner, request_id, c, string(id[:]), now_ms, link, allocator, admin)
+}
+
+@(private)
+random_id :: proc(id: ^[routine.ID_BYTES]u8) {
 	raw: [routine.ID_BYTES / 2]u8
 	crypto.rand_bytes(raw[:])
-	id: [routine.ID_BYTES]u8
 	HEX := "0123456789abcdef"
 	for b, i in raw {
 		id[2 * i] = HEX[b >> 4]
 		id[2 * i + 1] = HEX[b & 15]
 	}
-	return apply_with_id(root, owner, request_id, c, string(id[:]), now_ms, link, allocator, admin)
 }
 
 when ODIN_TEST {
@@ -530,25 +552,63 @@ when ODIN_TEST {
 
 @(private)
 apply_with_id :: proc(root, owner, request_id: string, c: routine.Command, new_id: string, now_ms: i64, link: ^routine.Link, allocator: mem.Allocator, admin := false) -> (result: Snapshot, err: routine.Error) {
+	if c.mode != .Ordinary { return {}, .Unapproved }
+	return apply_inner(root, owner, request_id, c, new_id, now_ms, link, allocator, admin, nil, nil, nil)
+}
+
+@(private)
+apply_inner :: proc(root, owner, request_id: string, c: routine.Command, new_id: string, now_ms: i64, link: ^routine.Link, allocator: mem.Allocator, admin: bool,
+	bound: ^Bound_Write, disposition: ^Bound_Disposition, intent: ^Intent_Write) -> (result: Snapshot, err: routine.Error) {
 	if FAULTS { load_fault() }
 	buf: [routine.COMMAND_MAX]u8
 	command := encode(owner, request_id, c, buf[:]) or_return
 	h: Handle
 	open_handle(&h, root, .Create if c.action == .Create else .Write) or_return
-	defer close_handle(&h)
+	transaction := false
+	snap, failure := apply_transaction(&h, &transaction, owner, request_id, c, new_id, now_ms, link,
+		allocator, admin, bound, disposition, intent, command)
+	rolled_back := routine.Error.None
+	if transaction && h.db != nil { _, rolled_back = run(h.db, "ROLLBACK") }
+	closed := close_handle(&h)
+	if (bound != nil || intent != nil) && (!closed || rolled_back != .None) {
+		if disposition != nil && (disposition^ == .FreshCommitted || disposition^ == .Reconciled) {
+			disposition^ = .Committed_Unreleased
+		} else if disposition != nil {
+			disposition^ = .Refused
+		} else if snap.backing != nil {
+			// An intent create was delivered by the transaction before cleanup failed.
+			return snap, .Unknown
+		}
+		destroy(&snap)
+		return {}, .Storage
+	}
+	return snap, failure
+}
+
+@(private)
+apply_transaction :: proc(h: ^Handle, transaction: ^bool, owner, request_id: string, c: routine.Command, new_id: string,
+	now_ms: i64, link: ^routine.Link, allocator: mem.Allocator, admin: bool, bound: ^Bound_Write,
+	disposition: ^Bound_Disposition, intent: ^Intent_Write, command: []u8) -> (result: Snapshot, err: routine.Error) {
 	if fault == .Fail_Receipt {
 		_ = run(h.db, "CREATE TEMP TRIGGER routine_fault BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'ROUTINE_PRIVATE_DETAIL'); END") or_return
 	}
 
+	if intent != nil && (identity(h.root_id) != intent.directory || !intent.fence(intent.data)) { return {}, .Unapproved }
 	_ = run(h.db, "BEGIN IMMEDIATE") or_return
-	open := true
-	defer if open && h.db != nil { _, _ = run(h.db, "ROLLBACK") }
+	transaction^ = true
 
 	stored, verdict := find_receipt(h.db, owner, request_id, command, allocator) or_return
 	if verdict == .Replay {
 		if !routine.visible(stored.record.owner, owner, admin) {
 			destroy(&stored)
 			return {}, .Missing
+		}
+		if bound != nil {
+			if !bound_receipt_matches(stored.record, owner, c) {
+				destroy(&stored)
+				return {}, .Corrupt
+			}
+			disposition^ = .Replay
 		}
 		return stored, .None
 	}
@@ -563,6 +623,7 @@ apply_with_id :: proc(root, owner, request_id: string, c: routine.Command, new_i
 		if !routine.visible(prior.record.owner, owner, admin) { return {}, .Missing }
 		row_owner = prior.record.owner
 	}
+	if bound != nil && !bound_write_allowed(bound, h, prior.record, c, owner, request_id) { return {}, .Unapproved }
 	next := routine.decide(prior.record, c.action != .Create, c, row_owner, new_id, now_ms, link) or_return
 
 	body: [routine.RECORD_MAX]u8
@@ -587,22 +648,37 @@ apply_with_id :: proc(root, owner, request_id: string, c: routine.Command, new_i
 	if !routine.commit_allowed(changed, rerr == .None && receipts == 1) {
 		return {}, rerr if rerr != .None else .Storage
 	}
-	still_bound(&h) or_return
+	still_bound(h) or_return
 
+	if intent != nil && !intent.fence(intent.data) { return {}, .Unapproved }
+	if bound != nil && !bound.fence(bound.data) { return {}, .Unapproved }
 	if FAULTS && fault == .Exit_Before_Commit { os.exit(91) }
 	_, cerr := run(h.db, "COMMIT")
 	if FAULTS && fault == .Exit_After_Commit { os.exit(92) }
-	if cerr == .None {
-		open = false
+	if cerr == .None && !(FAULTS && fault == .Reconcile_Commit) {
+		transaction^ = false
+		if bound != nil { disposition^ = .FreshCommitted }
 		keep = true
 		return out, .None
 	}
 	// Uncertain commit: drop the connection and reconcile by receipt.
 	_, _ = run(h.db, "ROLLBACK")
-	open = false
-	close_handle(&h)
-	found_snap, found, _ := replay(root, owner, request_id, c, allocator, admin)
-	if found && found_snap.backing != nil { return found_snap, .None }
+	transaction^ = false
+	root := h.root
+	root_len := h.root_len
+	closed := close_handle(h)
+	found_snap, found, _ := replay_inner(string(root[:root_len]), owner, request_id, c, allocator, admin)
+	if found && found_snap.backing != nil {
+		if disposition != nil {
+			disposition^ = .Reconciled
+			if !closed {
+				disposition^ = .Committed_Unreleased
+				destroy(&found_snap)
+				return {}, .Storage
+			}
+		}
+		return found_snap, .None
+	}
 	return {}, .Busy if cerr == .Busy else .Unknown
 }
 
@@ -615,6 +691,8 @@ load_fault :: proc() {
 		fault = .Exit_Before_Commit
 	case "exit-after-commit":
 		fault = .Exit_After_Commit
+	case "reconcile-commit":
+		fault = .Reconcile_Commit
 	}
 }
 

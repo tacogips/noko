@@ -32,6 +32,8 @@ import traceback
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.append(str(ROOT / "tests" / "routine"))
+from bound import approve as approve_routine  # noqa: E402
 
 # The plan writers of the data checks, and through them the command harness.
 _spec = importlib.util.spec_from_file_location("data_checks", ROOT / "tests" / "data_steps" / "check.py")
@@ -554,6 +556,33 @@ def case_routine(noko, scratch):
     succeeded(other.run(nodes), "an unmet condition")
     expect([r["completed"] for r in other.outputs("complete")] == [False], "not completed")
     expect(catalog.routine(other.state, "inspect", made["id"])["revision"] == "1", "the revision stays")
+
+    guarded = Box(noko, scratch, "bound-routine")
+    config = catalog.create_config()
+    refused(guarded.run([seed(), records("c", "routine-create", dict(config, deactivateWorkflowOnCompletion=True))],
+                        run_id=30, env=catalog.env), "routine-create", "unsupported")
+    refused(guarded.run([seed('{"deactivateWorkflowOnCompletion":true}'),
+                         records("c", "routine-create", dict(config, deactivateWorkflowOnCompletion=False))],
+                        run_id=31, env=catalog.env), "routine-create", "unsupported")
+    opted = catalog.routine(guarded.state, "create", "--name", "opted", "--task", "t", "--workflow", "example",
+                            "--catalog-token", catalog.token, "--request-id", "%032x" % 3, "--every", "30m",
+                            "--deactivate-workflow-on-completion")
+    rid = opted["id"]
+    catalog_config = Path(catalog.env["NOKO_CATALOG_CONFIG"])
+    approve_routine(catalog.project, catalog_config, Path(catalog.env["NOKO_CATALOG_STORE"]),
+                    guarded.state / "routines", rid, 1, "%032x" % 4, catalog.token)
+    leaf = catalog_config / "routine-deactivation.grant"
+    approval = leaf.stat().st_ino
+    succeeded(guarded.run([seed(), records("o", "routine-complete", {"routineId": rid, "conditionMet": False})],
+                          run_id=32, env=catalog.env), "unmet condition with an owner approval")
+    refused(guarded.run([seed(), records("o", "routine-complete", {"routineId": rid})],
+                        run_id=33, env=catalog.env), "routine-complete", "unapproved")
+    succeeded(guarded.run([seed(), records("g", "routine-get", {"routineId": rid})],
+                          run_id=34, env=catalog.env), "read the opted row")
+    got = guarded.outputs("get")
+    expect(len(got) == 1 and got[0]["routine"]["deactivateWorkflowOnCompletion"] is True, "stored opt-in is visible")
+    expect(catalog.routine(guarded.state, "inspect", rid) == opted and leaf.stat().st_ino == approval,
+           "state steps left the row and approval intact")
 
 
 def case_killed_receipt(noko, driver, scratch):

@@ -135,6 +135,8 @@ Record :: struct {
 	deleted:                         bool,
 	link:                            Link,
 	using meta:                      Metadata,
+	deactivate: bool,
+	binding: Project_Binding,
 }
 
 // One normalized write. The generated ID and the sampled time are not part of
@@ -154,6 +156,9 @@ Command :: struct {
 	authority:             [16]u8, // create only, the granted snapshot
 	sequence:              i64,
 	using meta:            Metadata, // create only
+	mode: Completion_Mode,
+	binding: Project_Binding,
+	grant_id: string,
 }
 
 hex_id_valid :: proc "contextless" (s: string) -> bool {
@@ -205,6 +210,18 @@ overlap_valid :: proc "contextless" (policy: Policy, cap: u32) -> bool {
 
 // Shape of a command, checked before any receipt lookup or effect.
 command_valid :: proc(c: Command) -> bool {
+	switch c.mode {
+	case .Ordinary:
+		if c.binding != {} || c.grant_id != "" { return false }
+	case .Intent:
+		if c.action != .Create || !project_binding_valid(c.binding) || c.authority == {} || c.grant_id != "" { return false }
+	case .Bound:
+		if c.action != .Complete || c.binding != {} || !hex_id_valid(c.grant_id) ||
+			!workflow_valid(c.workflow) || c.authority == {} || c.sequence < 1 ||
+			(!c.has_note && c.note != "") { return false }
+	case:
+		return false
+	}
 	if c.action == .Create {
 		return c.target == "" && c.expected == 0 && text_valid(c.name, NAME_MAX, true) &&
 		       text_valid(c.task, TEXT_MAX, true) && workflow_valid(c.workflow) &&
@@ -231,6 +248,10 @@ record_valid :: proc(r: Record) -> bool {
 	if !r.has_criteria && r.criteria != "" { return false }
 	if r.has_note && (r.status != .Completed || !text_valid(r.note, TEXT_MAX, false)) { return false }
 	if !r.has_note && r.note != "" { return false }
+	if r.deactivate {
+		if r.owner != LOCAL_OWNER || !project_binding_valid(r.binding) ||
+			r.link.authority == {} || r.link.sequence < 1 { return false }
+	} else if r.binding != {} { return false }
 	if !metadata_valid(r.meta) { return false }
 	if !step_valid(r.step_minutes) || !overlap_valid(r.policy, r.cap) || r.revision < 1 { return false }
 	if !time_valid(r.created_ms) || !time_valid(r.updated_ms) || !time_valid(r.anchor_ms) { return false }
@@ -256,6 +277,7 @@ decide :: proc(prior: Record, exists: bool, c: Command, owner, id: string, now_m
 			step_minutes = c.step_minutes, status = .Active, policy = c.policy, cap = c.cap,
 			created_ms = now_ms, updated_ms = now_ms, anchor_ms = now_ms,
 			revision = 1, link = link^, meta = c.meta,
+			deactivate = c.mode == .Intent, binding = c.binding,
 		}
 		if !record_valid(next) { return prior, .Invalid }
 		return next, .None
@@ -285,6 +307,9 @@ decide :: proc(prior: Record, exists: bool, c: Command, owner, id: string, now_m
 		if prior.status == .Completed || (c.policy == prior.policy && c.cap == prior.cap) { return prior, .Transition }
 		next.policy, next.cap = c.policy, c.cap
 	case .Complete:
+		if prior.deactivate != (c.mode == .Bound) { return prior, .Unapproved }
+		if c.mode == .Bound && (prior.owner != LOCAL_OWNER || prior.workflow != c.workflow ||
+			prior.link.authority != c.authority || prior.link.sequence != c.sequence) { return prior, .Unapproved }
 		if prior.status == .Completed { return prior, .Transition }
 		next.status = .Completed
 		next.completed_ms = now_ms

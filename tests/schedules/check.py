@@ -16,6 +16,7 @@ At most two jobs run at once. S11 waits for real minutes.
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import fcntl
 import http.client
 import json
 import os
@@ -33,6 +34,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
+sys.path.append(str(ROOT / "tests" / "routine"))
+from bound import approve as approve_routine  # noqa: E402
 import check_modes  # noqa: E402
 import native_tests  # noqa: E402
 import owned  # noqa: E402
@@ -148,7 +151,7 @@ def cron(ident, workflow="triage", schedule=EVERY_SECOND, **extra):
 class Box:
     """A private HOME with a registered default catalog, event sources and a fixture agent."""
 
-    def __init__(self, scratch, binary, schedules=(), extra_sources=(), extra_rules=()):
+    def __init__(self, scratch, binary, schedules=(), extra_sources=(), extra_rules=(), *, private_catalog=False):
         self.binary = binary
         self.base = private(Path(tempfile.mkdtemp(prefix="box.", dir=scratch)))
         self.home = private(self.base / "home")
@@ -157,6 +160,13 @@ class Box:
         private(self.base / "work")
         private(self.base / "agent-home")
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "TMPDIR": str(private(self.base / "tmp"))}
+        if private_catalog:
+            private(self.home / ".noko")
+            private(self.home / APP)
+            self.config = private(self.base / "catalog-config")
+            self.catalog = private(self.base / "catalog-store")
+            self.env.update(NOKO_CATALOG_CONFIG=str(self.config), NOKO_CATALOG_STORE=str(self.catalog),
+                            NOKO_CATALOG_PROJECT=str(self.cwd))
         self.command("workflow", "catalog", "init")
         self.heads = {}
         self.register(agent_workflow("triage", ["text"]), "--param", "text=seed")
@@ -437,10 +447,10 @@ def s9_restart(scratch, binary):
     require(not [t for t in times if stopped < t < restarted], "S9 caught up", times, stopped, restarted)
 
 
-def routine_create(box, store, name, workflow, task):
+def routine_create(box, store, name, workflow, task, *flags):
     out = box.command("routine", "create", "--routine-store", str(store), "--name", name, "--task", task,
                       "--workflow", workflow, "--catalog-token", box.heads[workflow], "--every", "1m",
-                      "--request-id", secrets.token_hex(16))
+                      "--request-id", secrets.token_hex(16), *flags)
     return json.loads(out)
 
 
@@ -450,7 +460,7 @@ def parse_utc(text):
 
 def s11_routine(scratch, binary):
     hook = {"kind": "webhook", "id": "hook"}
-    box = Box(scratch, binary, (), [hook])
+    box = Box(scratch, binary, (), [hook], private_catalog=True)
     store = private(box.base / "routines")
     box.register(agent_workflow("mail", ["task", "scheduledAt"]), "--param", "task=seed", "--param",
                  "scheduledAt=seed")
@@ -483,12 +493,38 @@ def s11_routine(scratch, binary):
         require("Sort synthetic mail" in box.starts()[0]["prompt"], "S11 prompt", box.starts()[0])
         box.command("routine", "disable", good["id"], "--routine-store", str(store), "--request-id",
                     secrets.token_hex(16), "--expected-revision", "1")
-        wait_until("the second refusal", lambda: len(of(bad)) >= 2, 140)
+        opted = routine_create(box, store, "opted", "mail", "Must stop when completed",
+                               "--deactivate-workflow-on-completion")
+        opted_id = opted["id"] + "-cron"
+        wait_until("the opted routine to be visible before completion",
+                   lambda: any(r["id"] == opted_id and r["firing"] for r in server.rows()), 15)
+        request = secrets.token_hex(16)
+        grant, pipe = approve_routine(box.cwd, box.config, box.catalog, store, opted["id"], 1, request, box.heads["mail"])
+        # Mail is the third catalog revision and holds ordinal 3. A shared pin
+        # leaves launch admission usable but prevents this exclusive activation.
+        fd = os.open(box.catalog / "0003", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            completed = subprocess.run(
+                [binary, "routine", "complete", opted["id"], "--routine-store", str(store), "--request-id", request,
+                 "--expected-revision", "1", "--bound-deactivation", "--grant-id", grant, "--catalog-token",
+                 box.heads["mail"]], cwd=box.cwd, env=box.env, input=pipe, capture_output=True, timeout=30)
+            require(completed.returncode == 0, "S11 bound completion", completed)
+            outcome = json.loads(completed.stdout)
+            require(outcome["status"] == "completed" and outcome["workflowDeactivation"] == "failed"
+                    and outcome["workflowDeactivationReason"] == "catalog-pinned", "S11 separate effect", outcome)
+        finally:
+            os.close(fd)
+        wait_until("the completed row to disappear after refresh",
+                   lambda: all(r["id"] != opted_id for r in server.rows()), 15)
+        next_refusal = max(2, len(of(bad)) + 1)
+        wait_until("a refusal after completion", lambda: len(of(bad)) >= next_refusal, 140)
         for refused in of(bad):
             require(refused["outcome"] == {"kind": "failed", "reason": "routine workflow changed"}, "S11 stale",
                     refused)
         require(len(of(good)) == 1, "S11 a disabled routine fired", of(good))
         require(len(box.starts()) == 1, "S11 starts", box.starts())
+        require(not of(opted), "S11 completed routine fired on an active workflow", of(opted))
         server.terminate()
 
 

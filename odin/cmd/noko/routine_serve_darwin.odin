@@ -15,10 +15,8 @@ package main
 
 import "core:mem"
 import "core:strings"
-import "core:time"
 import catalog "../../catalog"
 import flowapi "../../flowapi"
-import pdfcli "../../pdfcli"
 import routine "../../routine"
 import routinestore "../../routine/store"
 import rs "../../runtimesession"
@@ -179,7 +177,7 @@ routine_credential_parse :: proc(data: string, token: ^[CATALOG_SERVE_TOKEN_BYTE
 }
 
 // The whole private stdin up to EOF, never a terminal.
-@(private = "file")
+@(private)
 routine_secret_read :: proc(ctx: rawptr, out: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool {
 	server := cast(^Routine_Server)ctx
 	if server == nil { return false }
@@ -710,7 +708,7 @@ routine_value :: proc(v: Routine_View, simulation: gql.Value, arena: mem.Allocat
 		{"runCount", gql.v_int(0)},
 		{"sourceId", gql.v_str(source)},
 		{"bindingId", gql.v_str(binding)},
-		{"deactivateWorkflowOnCompletion", gql.v_bool(false)},
+		{"deactivateWorkflowOnCompletion", gql.v_bool(v.deactivate)},
 		{"overlapPolicy", routine_text_value(v.policy, v.has_policy, a, &failed)},
 		{"maxQueuedRuns", gql.v_int(i64(v.queue_cap)) if v.queue_cap != 0 else gql.v_null()},
 		{"maxConcurrentRuns", gql.v_int(i64(v.concurrency_cap)) if v.concurrency_cap != 0 else gql.v_null()},
@@ -753,7 +751,7 @@ routine_probe_view :: proc(c: routine.Command, prior: routine.Record) -> Routine
 		completed = "0000-00-00T00:00:00.000Z", has_completed = true,
 		note = prior.note, has_note = prior.has_note,
 		revision = "9223372036854775807", queue_cap = u32(max(i32)), concurrency_cap = u32(max(i32)),
-		meta = prior.meta,
+		meta = prior.meta, deactivate = prior.deactivate,
 	}
 	if c.action == .Create {
 		v.name, v.task, v.workflow = c.name, c.task, c.workflow
@@ -979,51 +977,4 @@ routine_server_execute_proc :: proc(ctx, principal: rawptr, body: []byte, limits
 		return routine_refused_response(server.refusal, allocator)
 	}
 	return response, xerr
-}
-
-@(private = "file")
-routine_identify :: proc(ctx: rawptr, headers: []transport.Header, arena: mem.Allocator) -> (rawptr, bool) {
-	server := cast(^Routine_Server)ctx
-	if server == nil { return nil, false }
-	server.shot.session = &server.session
-	server.shot.principal = routine_principal(server)
-	principal, ok := oneshot_identify(&server.shot, headers, arena)
-	server.identity.authenticated = ok
-	return principal, ok
-}
-
-@(private = "file")
-routine_mount_proc :: proc(ctx: rawptr) -> bool {
-	return routine_server_mount_ok(cast(^Routine_Server)ctx)
-}
-
-routine_serve_main :: proc(tail: []string) -> int {
-	launch, help, ok := routine_serve_parse(tail)
-	if !ok {
-		_ = pdfcli.write_all(.Err, ROUTINE_SERVE_USAGE)
-		return 2
-	}
-	if help { return 0 if pdfcli.write_all(.Out, ROUTINE_SERVE_HELP) else 1 }
-	start := time.tick_now()
-	if !catalog_serve_signals_cooperative() { return catalog_serve_fail("signal", 1) }
-	catalog_serve_arm_backstop()
-	code := routine_serve_run(launch, start)
-	catalog_serve_signals_restore()
-	if sig := catalog_serve_stopped(); sig != 0 { return 128 + int(sig) }
-	return code
-}
-
-@(private = "file")
-routine_serve_run :: proc(launch: Routine_Launch, start: time.Tick) -> int {
-	server: Routine_Server
-	routine_server_init(&server, launch)
-	defer mem.zero_explicit(&server, size_of(server))
-	server.shot.session = &server.session
-	server.shot.principal = routine_principal(&server)
-	defer oneshot_close(&server.shot, &server.session)
-	return oneshot_run(
-		&server.shot, &server.session, routine_mount_proc, rawptr(&server),
-		routine_server_execute_proc, rawptr(&server), routine_identify, rawptr(&server),
-		routine_limits(), start, routine_secret_read, rawptr(&server),
-	)
 }
