@@ -313,6 +313,40 @@ step_failures_hold_no_input :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(row[:n]), `{"status":"exited","code":1,"stdoutBytes":1}`)
 	_, ok = step_failure_text(.Sleep, evidence, row[:])
 	testing.expect(t, !ok)
+
+	// Reuse the joined slot for a control action that refuses rendered input,
+	// then reuse it again for a complete result.
+	data_slot_reset(slot)
+	slot.a, slot.limit = context.allocator, 4096
+	slot.view = {op = .Utterance_Match, config = `{"options":"{{input}}"}`}
+	eff.ticket.serial = 2
+	eff.input = `{"text":"` + MARKER + `"}`
+	job, started = fr.effect_pool_begin_command(pool, eff, {ctx = slot, run = data_work})
+	if !testing.expect(t, started) {return}
+	fr.effect_pool_join(pool, job)
+	testing.expect(t, job.status == .Failed && job.command_failed)
+	n, ok = step_failure_text(.Data, job.out[:job.n], row[:])
+	testing.expect(t, ok && !strings.contains(string(row[:n]), MARKER))
+	testing.expect_value(t, string(row[:n]), `{"status":"failed","op":"noko/utterance-match","reason":"config"}`)
+
+	data_slot_reset(slot)
+	slot.a, slot.limit = context.allocator, 4096
+	slot.view = {op = .Progress_Tracker, config = `{"mode":"round-robin","items":[]}`}
+	want := `{"payload":{"count":0,"firstTurn":false,"item":null,"reason":"empty","state":{"count":0,"cursor":0,"ids":[],"maximumTurns":64,"mode":"round-robin","version":1}},"when":{"always":true}}`
+	if !run_data_job(t, pool, slot, 3, "{}", want) {return}
+
+	// Stop is already visible when the worker is issued. Joining never publishes
+	// an action result, even though the previous use of the slot succeeded.
+	data_slot_reset(slot)
+	slot.a, slot.limit = context.allocator, 4096
+	slot.view = {op = .Time_Signal, config = "{}"}
+	fr.effect_pool_request_stop(pool)
+	eff.ticket.serial = 4
+	eff.input = `{"scheduledAt":"2026-01-01T00:00:00Z","timezone":"UTC"}`
+	job, started = fr.effect_pool_begin_command(pool, eff, {ctx = slot, run = data_work})
+	if !testing.expect(t, started) {return}
+	fr.effect_pool_join(pool, job)
+	testing.expect(t, job.status == .Cancelled && job.n == 0)
 }
 
 @(private = "file")

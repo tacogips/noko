@@ -29,6 +29,7 @@ schema_data :: proc(s: ^Schema, i: u32) -> bool {
 	if t.end-t.start > ds.MAX_CONFIG_BYTES {return reject(s, config, .Invalid_Value)}
 	if input_as == 0 {return true}
 	if id == .Gather {return reject(s, input_as-1, .Unsupported)}
+	if id == .Time_Signal {return choice(s, input_as, {"json"})}
 	return choice(s, input_as, {"json", "text"})
 }
 

@@ -56,7 +56,7 @@ quoted_size :: proc "contextless" (s: string) -> int {
 
 @(private)
 new_value :: proc(w: ^Work, kind: Kind) -> (^Value, Reason) {
-	if w.nodes >= w.limits.nodes {return nil, .Limit}
+	if w.nodes >= w.limits.nodes {w.exhausted = true; return nil, .Limit}
 	w.nodes += 1
 	v, err := new(Value, w.a)
 	if err != nil {return nil, .Out_Of_Memory}

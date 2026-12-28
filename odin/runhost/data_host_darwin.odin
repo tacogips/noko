@@ -5,6 +5,7 @@ package runhost
 // coordinator first collects what the runner recorded about the fan-out.
 
 import "core:mem"
+import "core:os"
 import ds "../datastep"
 import fpl "../flowplan"
 import fr "../flowrun"
@@ -123,6 +124,19 @@ data_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	}
 	if d.join {
 		request.join = ds.Join_Source{group = d.group, source = string(d.source[:d.source_n]), items = d.items[:d.n_items]}
+	}
+	when RUNHOST_DRIVER {
+		#partial switch request.op {
+		case .Record_Manifest, .Utterance_Match, .Progress_Tracker, .Time_Signal:
+			OBSERVATION_KEY :: "RH_OBSERVE_CONTROL_EVAL"
+			mode: [len(OBSERVATION_KEY)+1]u8
+			if os.get_env_buf(mode[:], OBSERVATION_KEY) == "1" {
+				marker := "data-control-evaluated\n"
+				if !write_all_fd(2, transmute([]u8)marker) {driver__exit(44)}
+			}
+		}
+	} else {
+		_ = os.get_env_buf
 	}
 	n, reason := ds.evaluate(request, d.out[:d.limit], d.a)
 	#partial switch reason {
