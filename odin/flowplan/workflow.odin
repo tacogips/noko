@@ -93,6 +93,7 @@ declared_parameters :: proc(source: []u8, out: ^[64]Parameter_Name, a: mem.Alloc
 	result := scan(s.source, s.pool, p.tokens[:])
 	if result.code != .None {return 0, .Invalid_Json}
 	s.tape = p.tokens[:result.count]
+	s.stdout_schema_scratch = &p.stdout_schema_scratch
 	if !schema_check(s) {return 0, .Invalid_Value}
 	count := 0
 	for layer in s.layers[:s.definitions] {

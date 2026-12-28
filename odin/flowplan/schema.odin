@@ -1,6 +1,7 @@
 package flowplan
 
 import "../agentaccess"
+import sp "../stdoutprojection"
 
 // Phase 2 consumes the successful scan. Token zero is the root, so zero
 // can mark an absent member value. Only schema constants enter diagnostics.
@@ -15,6 +16,7 @@ Schema_Error :: struct {
 Schema :: struct {
 	source, pool: []u8,
 	tape: []Token,
+	stdout_schema_scratch: ^sp.Schema_Scratch,
 	extended: bool,
 	commands: bool, // noko-plan-2: noko-plan-1 plus the command kind
 	window: bool, // the caller opted in to checked window declarations

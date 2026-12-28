@@ -785,7 +785,6 @@ change_work :: proc(slot: ^Command_Slot, job: ^fr.Job) {
 			tracking.after.files[:tracking.after.n_files],&tracking.changes) {
 			budget.reason = .Unstable
 		}
-		cr.mask_secrets(&slot.capture,slot.hidden[:slot.n_hidden])
 		origin := cr.Change_Origin{
 			source = tracking.source.hash, source_size = tracking.source.size,
 			selection = selection, wave = ticket.wave, item = ticket.item,
@@ -793,8 +792,8 @@ change_work :: proc(slot: ^Command_Slot, job: ^fr.Job) {
 		}
 		result: [cr.RESULT_BYTES]u8
 		defer mem.zero_explicit(&result,size_of(result))
-		n, failed, ok := cr.render_change_result(result[:],slot.form,slot.accept,end,&slot.capture,
-			origin,budget.reason,&tracking.changes,tracking.limit,slot.hidden[:slot.n_hidden])
+		n, failed, ok := cr.settle_change_result(result[:],slot.form,slot.accept,end,&slot.capture,
+			origin,budget.reason,&tracking.changes,tracking.limit,slot.hidden[:slot.n_hidden],slot.schema,slot.a)
 		if !ok {
 			fr.job_command_lost(job,false)
 			return

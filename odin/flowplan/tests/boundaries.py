@@ -15,6 +15,7 @@ RAVEN = "vendor/raven/quint-odin"
 ACCESS = "odin/agentaccess"
 DATASTEP = "odin/datastep"
 STATESTEP, CACHEPOLICY = "odin/statestep", "odin/cachepolicy"
+STDOUTPROJECTION = "odin/stdoutprojection"
 FORBID = ("odin/flowrun", "odin/flowgraph", "odin/adapter", "vendor/miko")
 SYSTEM = {"/usr/lib/libSystem.B.dylib",
           "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"}
@@ -57,8 +58,10 @@ def verify():
         command("revision", "git", "rev-parse", "HEAD")
         command("pins", "git", "submodule", "status", "--recursive")
         flags = [arg for path in FORBID for arg in ("--forbid", path)]
-        for label, entry, expected in (("compiler", CORE, {CORE, ACCESS, DATASTEP, STATESTEP, CACHEPOLICY}),
-                                       ("replay", REPLAY, {CORE, REPLAY, RAVEN, ACCESS, DATASTEP, STATESTEP, CACHEPOLICY})):
+        compiler = {CORE, ACCESS, DATASTEP, STATESTEP, CACHEPOLICY, STDOUTPROJECTION}
+        for label, entry, expected in (("stdoutprojection", STDOUTPROJECTION, {STDOUTPROJECTION}),
+                                       ("compiler", CORE, compiler),
+                                       ("replay", REPLAY, compiler | {REPLAY, RAVEN})):
             observed = command(label, sys.executable, "-B", DEPS, entry, *flags)
             if set(observed.splitlines()) != expected:
                 raise ValueError(f"{label} source boundary changed: {observed}")

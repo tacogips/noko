@@ -1348,12 +1348,247 @@ def case_change_observation_budgets(binary, scratch):
                    f"{256+extra} selections at inline {limit} " + describe(done))
 
 
+PROJECTION_FIXTURE = str(HERE / "projection_fixture.py")
+PROJECTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "a": {"type": "array", "items": {"type": "object", "properties": {
+            "y": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["b", "y"]}},
+        "z": {"type": "integer"},
+        "optional": {"type": "integer"},
+    },
+    "required": ["a", "z"],
+}
+PROJECTED = b'{"a":[{"b":3,"y":2}],"z":1}'
+UNPROJECTED = b'{"z":1,"a":[{"y":2,"discarded":0,"b":3}],"optional":"wrong","canary":"child-text"}'
+INVALID_SUMMARY = b'{"status":"invalid_summary","stdout":""}'
+
+
+def projection_command(h, data, *, schema=PROJECTION_SCHEMA, mode="emit", code=0, **options):
+    fixture = h.root / "child-output"
+    fixture.write_bytes(data)
+    argv = [PYTHON, "-B", PROJECTION_FIXTURE, str(h.log), mode, str(fixture), str(code)]
+    command = {"argv": argv, "output": "stdout", **options}
+    if schema is not None:
+        command["stdoutSchema"] = schema
+    return command
+
+
+def projection_ref(data):
+    return {"size": str(len(data)), "hash": hashlib.sha256(data).hexdigest()}
+
+
+def projection_committed(h, data, disposition):
+    """Match stored bytes to the journal closure, including failed results."""
+    journal = journal_decoder()
+    _, records = bound_records(journal, (h.store / RUN_JOURNAL).read_bytes())
+    ref = (len(data), hashlib.sha256(data).digest())
+    for record in records:
+        if record["op"] != "complete":
+            continue
+        key = record["key"].raw
+        for closure in record["closed"]:
+            if (closure["ticket"] == key[72:96] and closure["output"] == ref and
+                    closure["disposition"] == disposition):
+                path = h.store / HOST_DIR / result_name(key, data)
+                if path.is_file() and path.read_bytes() == data:
+                    return True
+    return False
+
+
+def projection_sink(done):
+    return (view(done).get("terminal") or {}).get("sink")
+
+
+def compare_projection_reopen(h, done):
+    before, starts = sorted(results(h)), h.starts()
+    for verb in ("status", "resume"):
+        read = h.call(verb, *h.grant()) if verb == "resume" else h.call(verb)
+        expect(view(read) == view(done) and sorted(results(h)) == before and h.starts() == starts,
+               "fresh " + verb + " preserves projected evidence and starts " + describe(read))
+
+
+def case_projection_admission(binary, scratch):
+    for label, schema, options in (
+        ("bad-pattern", {"type": "object", "properties": {"x": {"type": "string", "pattern": "."}}}, {}),
+        ("bad-root", {"type": ["object"]}, {}),
+        ("bad-mode", PROJECTION_SCHEMA, {"output": "report", "accept": "any"}),
+        ("valid", PROJECTION_SCHEMA, {}),
+    ):
+        h = Home(binary, scratch, "projection-" + label)
+        plan = h.plan(projection_command(h, UNPROJECTED, schema=schema, **options))
+        if h.prefix:
+            validation = subprocess.run([h.binary, *h.prefix, "validate", "--check-agent", "--file", plan],
+                                        env=h.env(None), cwd=h.root, capture_output=True, text=True, timeout=TIMEOUT)
+            expect((validation.returncode == 0) == (label == "valid"), "schema validation " + describe(validation))
+            expect(not h.starts() and not results(h), "schema validation launches nothing")
+        done = h.run(plan, grant=[] if label == "valid" else None)
+        expect(done.returncode != 0 and not h.starts() and not results(h),
+               label + " refuses before launch and publication " + describe(done))
+
+
+def case_projection_values(binary, scratch):
+    for schema, wanted in ((PROJECTION_SCHEMA, PROJECTED), (None, UNPROJECTED)):
+        h = Home(binary, scratch, "projection-values")
+        saved = h.work / "stdin"
+        command = projection_command(h, UNPROJECTED + b"\n", schema=schema)
+        sink = {"argv": [PYTHON, "-B", PROJECTION_FIXTURE, str(h.log), "sink", str(saved)], "output": "stdout"}
+        done = h.run(h.plan(command, sink))
+        expect(cause(done) == "succeeded" and projection_sink(done) == projection_ref(wanted),
+               "projected or original sink reference " + describe(done))
+        starts = h.starts()
+        expect(len(starts) == 2 and saved.exists() and saved.read_bytes() == wanted and
+               starts[-1]["stdin"] == projection_ref(wanted)["hash"],
+               "the successor reads exact settled bytes")
+        expect(wanted in results(h) and any(r.get("output") == projection_ref(wanted)
+               and r.get("disposition") == "success" for r in view(done).get("receipts", [])),
+               "stored bytes and receipt hash agree")
+        compare_projection_reopen(h, done)
+
+
+def case_projection_failures(binary, scratch):
+    cases = (
+        ("missing", b'{"a":[],"canary":"child-text"}', 0, "emit", "invalid_summary"),
+        ("type", b'{"a":[],"z":false}', 0, "emit", "invalid_summary"),
+        ("element", b'{"a":[{"y":2}],"z":1}', 0, "emit", "invalid_summary"),
+        ("malformed", b'{"a":[],"z":1', 0, "emit", "invalid_summary"),
+        ("utf8", b'{"a":[],"z":1,"canary":"\xff"}', 0, "emit", "invalid_summary"),
+        ("trailing", PROJECTED + b" {}", 0, "emit", "invalid_summary"),
+        ("clipped", PROJECTED + b" " * CAPTURE, 0, "emit", "invalid_summary"),
+        ("nonzero", UNPROJECTED, 7, "emit", "exited"),
+        ("timeout", UNPROJECTED, 0, "timeout", "timed_out"),
+    )
+    for label, data, code, mode, status in cases:
+        h = Home(binary, scratch, "projection-" + label)
+        cmd = projection_command(h, data, code=code, mode=mode, **({"timeoutMs": 750} if mode == "timeout" else {}))
+        done = h.run(h.plan(cmd, h.recorder("say", "must not run", output="stdout")))
+        receipts = view(done).get("receipts", [])
+        rows = view(done).get("commandFailures") or []
+        expect(cause(done) == "failed" and not (projection_sink(done) or {}).get("hash") and len(h.starts()) == 1,
+               label + " cannot feed a successor or sink " + describe(done))
+        reports = [r for r in results(h) if r.startswith(b'{"status":')]
+        expect(len(reports) == 1 and json.loads(reports[0]).get("stdout") == "" and
+               rows and rows[0].get("result", {}).get("status") == status,
+               label + " stores and displays failure metadata without child text")
+        if status == "invalid_summary":
+            expect(reports == [INVALID_SUMMARY] and any(r.get("disposition") == "failure" and
+                   r.get("failure") == "failed" and r.get("output") is None
+                   for r in receipts) and projection_committed(h, INVALID_SUMMARY, 2), "invalid summary is non-retryable failure evidence")
+        elif status == "exited":
+            expect(reports and json.loads(reports[0]).get("code") == 7, "retains the nonzero exit code")
+        expect(b"child-text" not in blobs(h), label + " does not persist discarded text")
+        compare_projection_reopen(h, done)
+
+    h = Home(binary, scratch, "projection-secret")
+    schema = {"type": "object", "properties": {"s": {"type": "string"}}, "required": ["s"]}
+    cmd = projection_command(h, b"", schema=schema, mode="secret",
+                             env=[{"name": "PROJECTION_TOKEN", "secret": "PROJECTION_TOKEN"}])
+    done = h.run(h.plan(cmd), env={"PROJECTION_TOKEN": SECRET})
+    stars = "*" * len(SECRET)
+    wanted = json.dumps({"s": stars + " " + stars}, separators=(",", ":")).encode()
+    expect(cause(done) == "succeeded" and wanted in results(h) and SECRET.encode() not in blobs(h),
+           "raw and escaped forms of a synthetic secret are masked " + describe(done))
+    compare_projection_reopen(h, done)
+
+
+def projection_change_plan(h, items, schema, *, policy=None):
+    plan, source = change_plan(h, items, 1, action="none", dependency=policy is not None)
+    document = json.loads(Path(plan).read_bytes())
+    command = document["nodes"][1]["command"]
+    command.update(argv=[PYTHON, "-B", PROJECTION_FIXTURE, str(h.log), "tracked"], output="stdout")
+    if schema is not None:
+        command["stdoutSchema"] = schema
+    if policy is not None:
+        document["transitions"][0]["target"]["fanoutDecl"]["failurePolicy"] = policy
+    Path(plan).write_text(json.dumps(document))
+    return plan, source
+
+
+def projection_item(h, name, data, deps=None):
+    fixture = h.root / ("child-output-" + name)
+    fixture.write_bytes(data)
+    item = {"paths": [name], "payload": str(fixture)}
+    if deps is not None:
+        item.update(id=name, deps=deps)
+    return item
+
+
+def case_projection_tracking(binary, scratch):
+    for label, data, schema, wanted, outcome in (
+        ("valid", UNPROJECTED, PROJECTION_SCHEMA, PROJECTED, "succeeded"),
+        ("legacy", UNPROJECTED, None, UNPROJECTED, "succeeded"),
+        ("invalid", b'{"z":1,"canary":"child-text"}', PROJECTION_SCHEMA, INVALID_SUMMARY, "failed"),
+        ("overflow", b'{"s":"' + b"\\n" * 1600 + b'"}',
+         {"type": "object", "properties": {"s": {"type": "string"}}, "required": ["s"]}, INVALID_SUMMARY, "failed"),
+    ):
+        h = Home(binary, scratch, "tracked-projection-" + label)
+        (h.work / "file").write_bytes(b"before")
+        plan, source = projection_change_plan(h, [projection_item(h, "file", data)], schema)
+        done = h.run(plan)
+        reports = observation_reports(h)
+        expect(cause(done) == outcome and len(reports) == len(h.starts()) == 1,
+               label + " tracked settlement " + describe(done))
+        if len(reports) != 1:
+            continue
+        blob, outer, inner = reports[0]
+        counts, digest, records = change_commitment({"file": b"before"}, {"file": b"observed"})
+        expect(inner.get("legacy", "").encode() == wanted and inner.get("digest") == digest and
+               inner.get("counts") == counts and inner.get("records") == records and inner.get("attempt") == 2 and
+               inner.get("source") == {"size": len(source), "sha256": projection_ref(source)["hash"]},
+               label + " preserves the original observation and settled legacy value")
+        expect(outer.get("status") == ("invalid_summary" if outcome == "failed" else "exited") and
+               projection_committed(h, blob, 2 if outcome == "failed" else 1), label + " preserves outer disposition")
+        compare_projection_reopen(h, done)
+
+
+def case_projection_dependency_routing(binary, scratch):
+    for policy in ("collect-all", "collect-partial"):
+        h = Home(binary, scratch, "projection-" + policy)
+        items = [projection_item(h, "b", b'{"a":[],"canary":"child-text"}', []),
+                 projection_item(h, "x", PROJECTED, ["b"]), projection_item(h, "c", UNPROJECTED, [])]
+        done = h.run(projection_change_plan(h, items, PROJECTION_SCHEMA, policy=policy)[0])
+        reports = observation_reports(h)
+        starts = sorted(row["item"]["id"] for row in h.starts())
+        expect(starts == ["b", "c"] and len(reports) == 2,
+               policy + " starts b once, starts c and never starts blocked x " + describe(done))
+        if len(reports) != 2:
+            continue
+        expect(reports[0][2].get("legacy", "").encode() == INVALID_SUMMARY and
+               reports[1][2].get("legacy", "").encode() == PROJECTED and b"child-text" not in blobs(h),
+               policy + " retains only safe evidence from the attempts")
+        if policy == "collect-partial":
+            joined = json.dumps({"branches": [{"index": 2, "branchId": "c", "result": reports[1][0].decode()}],
+                                 "failedBranches": [{"index": 0, "branchId": "b", "status": "failed", "blockedBy": []},
+                                                    {"index": 1, "branchId": "x", "status": "skipped", "blockedBy": ["b"]}]},
+                                separators=(",", ":")).encode()
+            expect(cause(done) == "succeeded" and projection_sink(done) == projection_ref(joined),
+                   "collect-partial joins the successful result and precise failure routing")
+        else:
+            expect(cause(done) == "failed" and not (projection_sink(done) or {}).get("hash"),
+                   "collect-all suppresses the join")
+        compare_projection_reopen(h, done)
+
+
+def case_projection_recovery(driver, scratch):
+    h = Home(driver, scratch, "projection-cut")
+    plan = h.plan(projection_command(h, UNPROJECTED))
+    crashed(h, "after_receipt_commit:2", plan)
+    starts, stored = h.starts(), sorted(results(h))
+    done = h.call("resume", *h.grant())
+    expect(len(starts) == 1 and h.starts() == starts and PROJECTED in stored and sorted(results(h)) == stored and
+           cause(done) == "succeeded" and projection_sink(done) == projection_ref(PROJECTED),
+           "recovery uses the confirmed projection without re-execution " + describe(done))
+    compare_projection_reopen(h, done)
+
+
 def process(binary, scratch):
     driver = Path(binary).name != "noko"
     cases = [(case_values,), (case_branch,), (case_failures,), (case_parallel,), (case_refusals,), (case_plain_run,),
              (case_secret, False), (case_secret, True), (case_crash_running, False), (case_crash_running, True)]
     cases += [(case_stopping, how) for how in ("step_timeout", "run_deadline", "cancel", "sigint", "sigkill")]
     cases.append((case_failed_sibling,))
+    cases += [(c,) for c in (case_projection_admission, case_projection_values, case_projection_failures,
+                             case_projection_tracking, case_projection_dependency_routing)]
     cases += [(c,) for c in (case_change_observation_bounds, case_change_observation_files,
                              case_change_observation_refusals, case_change_observation_dispositions,
                              case_change_observation_retry, case_change_observation_stop,
@@ -1363,7 +1598,7 @@ def process(binary, scratch):
         cases.append((case_validate,))
         cases.append((case_failed_alone,))
     if driver:
-        cases += [(case_change_observation_recovery,), (case_change_observation_stat_faults,)]
+        cases += [(case_change_observation_recovery,), (case_change_observation_stat_faults,), (case_projection_recovery,)]
         points = ("after_reserve:2", "after_dispatch:2", "after_result_sync", "after_receipt_commit:2")
         cases += [(case_crash, p, r) for p in points for r in (False, True)]
         cases.append((case_attempt_cap,))
