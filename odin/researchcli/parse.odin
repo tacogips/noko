@@ -10,6 +10,9 @@ Op :: enum u8 {
 	Show,
 	Close,
 	Promote,
+	Pending,
+	Cancel,
+	Remove,
 }
 
 Command :: struct {
@@ -19,6 +22,10 @@ Command :: struct {
 	thread:   Maybe(string),
 	output:   Maybe(string),
 	title:    Maybe(string),
+	run_id:   u64,
+	attempt:  rs.Thread_Ref,
+	after:    Maybe(rs.Thread_Ref),
+	tool:     bool,
 	page:     Maybe(rs.Page_Request),
 }
 
@@ -36,6 +43,9 @@ parse :: proc(tail: []string, allocator := context.allocator) -> (cmd: Command, 
 	if len(tail) > 0 {
 		switch tail[0] {
 		case "--list": return parse_page(tail[1:])
+		case "--pending": return parse_control(.Pending, tail[1:])
+		case "--cancel": return parse_control(.Cancel, tail[1:])
+		case "--remove": return parse_control(.Remove, tail[1:])
 		case "ask": cmd.op, at = .Ask, 1
 		case "show": cmd.op, at = .Show, 1
 		case "close": cmd.op, at = .Close, 1
@@ -49,6 +59,14 @@ parse :: proc(tail: []string, allocator := context.allocator) -> (cmd: Command, 
 		arg := tail[at]
 		at += 1
 		if !strings.has_prefix(arg, "--") {return cmd, diagnostic("invalid argument: ", arg, allocator)}
+		if arg == "--run" && cmd.op == .Ask {
+			if cmd.run_id != 0 || at == len(tail) {return cmd, "invalid run selector"}
+			id, ok := rs.positive_decimal(tail[at])
+			if !ok {return cmd, "invalid run selector"}
+			cmd.run_id = id
+			at += 1
+			continue
+		}
 		slot: ^Maybe(string)
 		switch arg {
 		case "--topic": if cmd.op == .Ask {slot = &cmd.topic}
@@ -105,4 +123,21 @@ parse_page :: proc(args: []string) -> (Command, string) {
 		}
 	}
 	return Command{op = .Show, page = page}, ""
+}
+
+@(private)
+parse_control :: proc(op: Op, args: []string) -> (Command, string) {
+	if len(args) == 0 {return {}, "missing research thread"}
+	if _, ok := rs.thread_ref_parse(args[0]); !ok {return {}, "invalid ThreadRef"}
+	cmd := Command{op = op, argument = args[0]}
+	if op != .Cancel && len(args) == 1 {return cmd, ""}
+	if len(args) != 3 {return {}, "invalid research control arguments"}
+	id, valid := rs.thread_ref_parse(args[2])
+	if !valid {return {}, "invalid attempt ID"}
+	switch {
+	case op == .Cancel && args[1] == "--attempt": cmd.attempt = id
+	case op == .Pending && args[1] == "--after": cmd.after = id
+	case: return {}, "invalid research control arguments"
+	}
+	return cmd, ""
 }

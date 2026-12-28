@@ -45,6 +45,15 @@ PAGE_STORE_TESTS = ("page_reads_bounded_indexed_summaries", "page_rejects_corrup
 PAGE_CLI_TESTS = ("list_is_a_first_token_read_form", "page_renderer_survives_every_growth_cut")
 PAGE_REPLAY_CONTROLS = {"page_owner_omitted": "ownerPageRun", "page_inclusive": "exclusivePageRun"}
 PAGE_SQL_CONTROLS = {"owner": "first", "inclusive": "second"}
+CONTROL_STORE_TESTS = ("control_cancellation_and_publication_serialize", "control_expiry_removal_and_retained_keys",
+                       "control_v1_reads_and_upgrade_rollback", "control_failed_database_sync_rolls_back",
+                       "control_partial_schema_is_never_admitted")
+CONTROL_CLI_TESTS = ("tool_requires_one_exact_typed_request", "run_source_requires_one_exact_key",
+                     "run_reply_with_plan_cannot_publish", "run_cancel_callback_observes_terminal_attempt")
+CONTROL_WITNESSES = ("cancelFirstRun", "publishFirstRun", "changedEvidenceRun", "staleControlRun", "removedRun")
+CONTROL_MUTANTS = {"evidence": ("changedEvidenceRun", 3, "publish", "outcome"),
+                   "cancel_fence": ("cancelFirstRun", 3, "publish", "outcome"),
+                   "visibility": ("removedRun", 3, "remove", "visible")}
 
 UNIT_TESTS = {
     "research": ["admission_compares_every_field_and_the_exact_bound", "promotion_recovery_covers_every_row",
@@ -91,6 +100,42 @@ def page_model(run, evidence, work):
     run("page-replay-restored", [clean, *(witnesses[name] for name in PAGE_REPLAY_CONTROLS.values())])
 
 
+def control_model(run, evidence, work):
+    model = TESTS / "control.qnt"
+    run("control-quint-check", [ROOT / ".raven/raven", "quint", "check", model])
+    run("control-quint-witnesses", ["quint", "test", model, "--backend", "rust", "--seed", "12345",
+                                    "--match", "Run$", "--out-itf", str(evidence / "control-{test}.itf.json")])
+    witnesses = {}
+    for name in CONTROL_WITNESSES:
+        files = sorted(evidence.glob(f"control-{name}*.itf.json"))
+        require(files, f"control witness {name} produced no trace")
+        witnesses[name] = files[0]
+    traces = list(witnesses.values())
+    for seed in (12345, 67890, 24680, 13579):
+        target = evidence / f"control-seed-{seed}.itf.json"
+        run(f"control-quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+                                           "--max-steps", STEPS, "--max-samples", 1, "--seed", seed, "--out-itf", target])
+        traces.append(target)
+    run("control-quint-invariant", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+                                    "--max-steps", STEPS, "--max-samples", 1000, "--seed", 12345])
+    clean = work / "control-replay"
+    build = ["odin", "build", TESTS / "control_replay", "-vet", check_modes.tool()]
+    run("control-replay-build", [*build, f"-out:{clean}"])
+    run("control-replay", [clean, *traces])
+    corrupted = json.loads(witnesses["cancelFirstRun"].read_text())
+    corrupted["states"][2]["outcome"] = "injected"
+    bad = evidence / "control-corrupt.itf.json"
+    bad.write_text(json.dumps(corrupted))
+    rejected = run("control-corrupt-rejected", [clean, bad], expect_fail=True)
+    require("step 2 op cancel field outcome" in rejected, "control replay diverged before corrupted state")
+    for mutant, (witness, step, op, field) in CONTROL_MUTANTS.items():
+        binary = work / f"control-replay-{mutant}"
+        run(f"control-build-{mutant}", [*build, f"-define:RESEARCH_CONTROL_MUTANT={mutant}", f"-out:{binary}"])
+        rejected = run(f"control-diverges-{mutant}", [binary, witnesses[witness]], expect_fail=True)
+        require(f"step {step} op {op} field {field}" in rejected, f"control mutant {mutant} diverged at the wrong state")
+    run("control-replay-restored", [clean, *(witnesses[case[0]] for case in CONTROL_MUTANTS.values())])
+
+
 def main():
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -109,6 +154,7 @@ def main():
         with log.open("x") as output:
             result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
                                     timeout=1800, env=dict(os.environ, **(env or {})), cwd=ROOT)
+            output.write(f"\n[exit {result.returncode}]\n")
         text = log.read_text(errors="replace")
         ok = (result.returncode != 0) if expect_fail else (result.returncode == 0)
         print(name, "exit", result.returncode, "(expected failure)" if expect_fail else "", flush=True)
@@ -133,11 +179,14 @@ def main():
     boundary("cli", "odin/researchcli",
              require_=["odin/research/store", "odin/adapter", "odin/knowledge/store", "odin/workboard/store",
                        "odin/topics/store", "vendor/hako/search"],
-             forbid=["odin/cmd", "odin/retrieval", "odin/searchcli"])
+             forbid=["odin/cmd", "odin/retrieval", "odin/searchcli", "odin/runhost"])
     boundary("noko", "odin/cmd/noko", require_=["odin/researchcli"])
     boundary("replay", TESTS / "replay", require_=["odin/research"], forbid=["odin/research/store", *host])
 
     boundary("page-replay", TESTS / "page_replay", require_=["odin/research"],
+             forbid=["odin/research/store", "odin/researchcli", *host])
+
+    boundary("control-replay", TESTS / "control_replay", require_=["odin/research"],
              forbid=["odin/research/store", "odin/researchcli", *host])
 
     probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", f"-out:{work}/probe"],
@@ -154,7 +203,7 @@ def main():
         for banned in ("evidence found", "claude_fixture", "/Users/", "/Volumes/", "/tmp/"):
             require(banned not in text, f"{source.name} contains {banned}")
 
-    for name, label in (("Research", "lean"), ("Page", "page-lean")):
+    for name, label in (("Research", "lean"), ("Page", "page-lean"), ("RunTurn", "control-lean")):
         lean = PKG / f"proofs/{name}.lean"
         code = re.sub(r"/-.*?-/", "", lean.read_text(), flags=re.S)
         for banned in ("sorry", "admit", "axiom", "native_decide"):
@@ -176,8 +225,8 @@ def main():
             binaries.select(f"unit-{package}-{mode}", f"odin/{package}", flags,
                             [f"{package}.{name}" for name in tests])
 
-    store_names = [f"researchstore.{name}" for name in PAGE_STORE_TESTS]
-    cli_names = [f"researchcli.{name}" for name in PAGE_CLI_TESTS]
+    store_names = [f"researchstore.{name}" for name in (*PAGE_STORE_TESTS, *CONTROL_STORE_TESTS)]
+    cli_names = [f"researchcli.{name}" for name in (*PAGE_CLI_TESTS, *CONTROL_CLI_TESTS)]
     vetted = ["-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access",
               "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
     for mode in check_modes.select(("none", "speed")):
@@ -192,6 +241,14 @@ def main():
                          f"-sanitize:{sanitizer}", *shim], store_names,
                         env={"ASAN_OPTIONS": "detect_stack_use_after_return=1"})
 
+        cli_shim = ["-define:RESEARCH_TURN_CLI_ASAN_SHIM=true"] if sanitizer == "address" else []
+        binaries.select(f"control-cli-{sanitizer}", "odin/researchcli",
+                        [*vetted, "-vet-packages:researchcli", "-debug", *check_modes.plain(),
+                         f"-sanitize:{sanitizer}", *cli_shim],
+                        [f"researchcli.{name}" for name in CONTROL_CLI_TESTS],
+                        env={"ASAN_OPTIONS": "detect_stack_use_after_return=1"})
+
+    control_model(run, evidence, work)
     page_model(run, evidence, work)
     model = PKG / "research.qnt"
     run("quint-check", [ROOT / ".raven/raven", "quint", "check", model])
@@ -246,7 +303,8 @@ def main():
 
     summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS, "mutants": CONTROLS,
                "page_witnesses": PAGE_WITNESSES, "page_mutants": PAGE_REPLAY_CONTROLS,
-               "page_sql_mutants": PAGE_SQL_CONTROLS}
+               "page_sql_mutants": PAGE_SQL_CONTROLS, "control_witnesses": CONTROL_WITNESSES,
+               "control_mutants": CONTROL_MUTANTS}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("research thread check passed", (evidence / "summary.json").relative_to(ROOT))
 

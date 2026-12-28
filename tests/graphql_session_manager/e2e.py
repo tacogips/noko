@@ -524,6 +524,9 @@ def snapshot_routes(w):
 
 
 def main():
+    research_seed = os.environ.get("NOKO_MANAGER_RESEARCH_SEED", "")
+    if not os.path.isabs(research_seed):
+        sys.exit("NOKO_MANAGER_RESEARCH_SEED must name the checked research fixture executable")
     try:
         for product, driver in ((DEBUG, DRIVER_DEBUG), (SPEED, DRIVER_SPEED)):
             grammar(product)
@@ -532,6 +535,9 @@ def main():
             interrupted_flow(World("interrupted", product, driver, waves=True))
             snapshot_routes(World("snapshot", product, driver))
             bounds_flow(World("bounds", product, driver), World("other", product, driver))
+            private = tempfile.mkdtemp(prefix="tool-run-turn.", dir=RUN)
+            subprocess.run([sys.executable, "-B", ROOT / "tests/research/check.py", product, product,
+                            research_seed, private, "tool_run_turn"], env=ENV, check=True, timeout=240)
     finally:
         one_shot.close_all()
     if FAILURES:

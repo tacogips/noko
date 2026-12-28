@@ -39,6 +39,8 @@ Error :: enum u8 {
 	Io,
 	Stale_Page, // the requested continuation does not match the snapshot
 	Conflict, // the admission or compare in the write transaction refused
+	Cancelled,
+	Expired,
 	Full, // the append would pass the turn or transcript bound
 }
 
@@ -146,6 +148,7 @@ col_text :: proc(stmt: rawptr, col: i32, a: mem.Allocator) -> (string, Error) {
 Conn :: struct {
 	db:      rawptr,
 	in_txn:  bool,
+	version: i64,
 	writing: bool, // the transaction holds the writer
 }
 
@@ -175,9 +178,9 @@ when ODIN_TEST {
 // validate the format. A read never creates anything. On an error no connection
 // stays open.
 @(private)
-open_conn :: proc(root: string, write, create: bool) -> (Conn, Error) {
+open_conn :: proc(root: string, write, create: bool, busy_ms: i32 = BUSY_MS) -> (Conn, Error) {
 	c: Conn
-	if err := open_into(&c, root, write, create); err != .None {
+	if err := open_into(&c, root, write, create, busy_ms = busy_ms); err != .None {
 		close_conn(&c)
 		return {}, err
 	}
@@ -186,7 +189,7 @@ open_conn :: proc(root: string, write, create: bool) -> (Conn, Error) {
 
 // The caller closes c on every result.
 @(private)
-open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open = nil) -> Error {
+open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open = nil, busy_ms: i32 = BUSY_MS) -> Error {
 	if page != nil && (write || create) {return .Invalid}
 	if len(root) < 1 || len(root) > 4096 {return .Invalid}
 	path: [4200]u8
@@ -221,7 +224,7 @@ open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open 
 	if posix.fstatat(dir, DB_NAME, &after, {.SYMLINK_NOFOLLOW}) != .OK || !sqlitefile.private_file(after) || u64(after.st_ino) != leaf.inode || u64(after.st_dev) != leaf.device {
 		return .Invalid
 	}
-	if sqlite3_busy_timeout(c.db, BUSY_MS) != 0 {return .Io}
+	if sqlite3_busy_timeout(c.db, busy_ms) != 0 {return .Io}
 	exec(c.db, "PRAGMA trusted_schema=OFF") or_return
 	if page == nil {
 		exec(c.db, "PRAGMA synchronous=FULL") or_return
@@ -235,7 +238,7 @@ open_into :: proc(c: ^Conn, root: string, write, create: bool, page: ^Page_Open 
 }
 
 @(private) APPLICATION_ID :: 1313755731
-@(private) SCHEMA_VERSION :: 1
+@(private) SCHEMA_VERSION :: 3
 
 @(private)
 scalar :: proc(db: rawptr, sql: cstring) -> (v: i64, err: Error) {
@@ -255,21 +258,38 @@ validate :: proc(c: ^Conn, may_init: bool) -> Error {
 		// An interrupted initialization reads as an absent database.
 		if !may_init {return .Not_Found}
 		for sql in SCHEMA {exec(c.db, sql) or_return}
-		exec(c.db, "PRAGMA user_version=1") or_return
 		exec(c.db, "PRAGMA application_id=1313755731") or_return
-		return .None
+		return upgrade_control(c)
 	}
-	if app != APPLICATION_ID || ver != SCHEMA_VERSION {return .Corrupt}
+	if app != APPLICATION_ID || (ver != 1 && ver != SCHEMA_VERSION) {return .Corrupt}
 	tables := scalar(c.db, "SELECT count(*) FROM sqlite_master WHERE type='table'") or_return
 	others := scalar(c.db, "SELECT count(*) FROM sqlite_master WHERE type<>'table' AND NOT (type='index' AND sql IS NULL)") or_return
-	if tables != i64(len(SCHEMA)) || others != 0 {return .Corrupt}
-	for sql in SCHEMA {
-		stmt := prepare(c.db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND CAST(sql AS BLOB)=?1", string(sql)) or_return
-		defer finish(stmt)
-		found := step(stmt) or_return
-		if !found {return .Corrupt}
-		n := col_int(stmt, 0) or_return
-		if n != 1 {return .Corrupt}
+	extra := ver == SCHEMA_VERSION ? len(CONTROL_SCHEMA) : 0
+	if tables != i64(len(SCHEMA) + extra) || others != 0 {return .Corrupt}
+	for sql in SCHEMA {validate_table(c, sql) or_return}
+	if ver == SCHEMA_VERSION {
+		for sql in CONTROL_SCHEMA {validate_table(c, sql) or_return}
 	}
+	c.version = ver
+	if ver == 1 && c.writing {return upgrade_control(c)}
+	return .None
+}
+
+@(private)
+validate_table :: proc(c: ^Conn, sql: cstring) -> Error {
+	stmt := prepare(c.db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND CAST(sql AS BLOB)=?1", string(sql)) or_return
+	defer finish(stmt)
+	found := step(stmt) or_return
+	if !found {return .Corrupt}
+	n := col_int(stmt, 0) or_return
+	return n == 1 ? .None : .Corrupt
+}
+
+@(private)
+upgrade_control :: proc(c: ^Conn) -> Error {
+	if !c.writing {return .Corrupt}
+	for sql in CONTROL_SCHEMA {exec(c.db, sql) or_return}
+	exec(c.db, "PRAGMA user_version=3") or_return
+	c.version = SCHEMA_VERSION
 	return .None
 }

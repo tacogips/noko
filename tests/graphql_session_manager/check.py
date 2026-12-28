@@ -38,14 +38,14 @@ def require(cond, what):
         print(f"FAIL {what}", flush=True)
 
 
-def run(label, cmd, expect=(0,), timeout=1800):
+def run(label, cmd, expect=(0,), timeout=1800, env=None):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
     cmd = [str(c) for c in cmd]
     started = time.monotonic()
     try:
         p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                           timeout=timeout)
+                           timeout=timeout, env=env)
         code, out = p.returncode, p.stdout
     except subprocess.TimeoutExpired as e:
         code, out = -9, (e.stdout or b"") + b"\nTIMEOUT\n"
@@ -133,10 +133,14 @@ if built:
         _, out = run("mutant-diverges", [mutant, traces / "staleFence_run.itf.json"], expect=(1,))
         require("STATE_MISMATCH" in out and "field outcome" in out, "the stale-fence mutant did not diverge")
 
-if all(path.is_file() for path in BINARIES.values()):
+seed = RUN / "research-seed"
+seed_built, _ = run("research-seed", ["odin", "build", "tests/research/seed", *check_modes.plain(), "-vet",
+                                     f"-out:{seed}"])
+if seed_built and all(path.is_file() for path in BINARIES.values()):
     run("acceptance", ["python", "-B", "tests/graphql_session_manager/e2e.py", BINARIES[("noko", "none")],
                        check_modes.path(BINARIES, ("noko", "speed")), BINARIES[("driver", "none")],
-                       check_modes.path(BINARIES, ("driver", "speed"))])
+                       check_modes.path(BINARIES, ("driver", "speed"))],
+        env=dict(os.environ, NOKO_MANAGER_RESEARCH_SEED=str(seed)))
 else:
     require(False, "an executable is missing")
 

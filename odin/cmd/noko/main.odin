@@ -377,7 +377,7 @@ main :: proc() {
 	}
 	// Local research conversations: exact `research` only, before the fallback.
 	if len(args) >= 2 && args[1] == "research" {
-		os.exit(researchcli.process_main(args[2:], research_model))
+		os.exit(researchcli.process_main(args[2:], research_model, research_read_run))
 	}
 	// Local routine registry: exact `routine` only, before the fallback.
 	if len(args) >= 2 && args[1] == "routine" {

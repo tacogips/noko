@@ -11,7 +11,6 @@ import rs "../research"
 import wb "../workboard"
 import "core:fmt"
 import "core:strings"
-import "core:sync"
 import "core:sys/posix"
 import "core:time"
 
@@ -73,17 +72,21 @@ run_drone :: proc(b: ^Binding, host: ^delegatehost.Host, topic: wb.Topic_ID, pla
 	id := delegatehost.new_id(&buffer)
 	// lifetime: the slot lives in this frame; every path below ticks until the worker is joined
 	slot: delegatehost.Slot
-	if sync.atomic_load(&interrupted) {return "cancelled"}
+	if why := attempt_problem(b); why != "" {return why}
 	if !policy_admit(b, topic) {return "research topic is not available"}
 	if delegatehost.start(host, &slot, id, spec) == .Not_Recorded {return UNAVAILABLE}
 	defer delegatehost.slot_release(host, &slot)
 	_ = write_fd(2, "Drone: ")
 	_ = write_fd(2, id)
 	_ = write_fd(2, "\n")
-	for !delegatehost.tick(host, &slot, sync.atomic_load(&interrupted)) {
+	problem = ""
+	for {
+		if problem == "" {problem = attempt_problem(b)}
+		if delegatehost.tick(host, &slot, problem != "") {break}
 		time.sleep(DRONE_POLL)
 	}
-	if sync.atomic_load(&interrupted) {return "cancelled"}
+	if problem != "" {return problem}
+	if why := attempt_problem(b); why != "" {return why}
 	return accept_drone(slot.outcome, id, trail)
 }
 
@@ -131,6 +134,12 @@ answer_rounds :: proc(
 		answer, plan, failed := run_agent(b, request_id, round, topic, question, sources, trail.outputs[:trail.count])
 		if failed != "" {return {}, failed}
 		defer delete(plan)
+		if b.run != nil {
+			key := string(b.run.key[:b.run.key_size])
+			if plan == "" && rs.run_publication_allowed(true, true, true, key, answer.cited) {return answer, ""}
+			answer_release(&answer)
+			return {}, "research agent returned an invalid answer"
+		}
 		switch rs.decide_round(round, trail.count, plan != "") {
 		case .Answer:
 			return answer, ""
@@ -140,7 +149,7 @@ answer_rounds :: proc(
 		case .Launch:
 		}
 		answer_release(&answer)
-		if sync.atomic_load(&interrupted) {return {}, "cancelled"}
+		if why := attempt_problem(b); why != "" {return {}, why}
 		if !policy_admit(b, topic) {return {}, "research topic is not available"}
 		clean, ok := redacted(plan)
 		if !ok {return {}, "research agent returned an invalid answer"}

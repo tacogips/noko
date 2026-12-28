@@ -85,6 +85,8 @@ def block_negatives(stdin):
 
 
 class Env:
+    binary = NOKO
+
     def __init__(self, name, seed=True):
         self.root = BASE / name
         self.root.mkdir(mode=0o700)
@@ -126,13 +128,13 @@ class Env:
         log = self.root / "agenthome" / "launches.log"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def run(self, *args, env=None, binary=NOKO, cut=None):
+    def run(self, *args, env=None, binary=NOKO, cut=None, stdin=None):
         variables = self.variables() if env is None else env
         if cut:
             variables = dict(variables, RESEARCH_TEST_CUT=cut)
             binary = CUT_NOKO
         return subprocess.run([str(binary), *args], env=variables, cwd=self.root / "home",
-                              capture_output=True, text=True, timeout=180)
+                              input=stdin, capture_output=True, text=True, timeout=180)
 
     def ok(self, *args, **kw):
         result = self.run(*args, **kw)
@@ -829,7 +831,22 @@ def conversation_page_reopen(witness=None):
 
 
 if __name__ == "__main__":
+    import run_turns
+
     os.umask(0o077)
+    run_cases = {
+        "cited_run_turn": lambda env: run_turns.cited_run_turn(env, require, sent_request),
+        "tool_run_turn": lambda env: run_turns.tool_run_turn(env, require, sent_request),
+        "run_turn_denials": lambda env: run_turns.run_turn_denials(env, require, sent_request),
+        "run_input_limits": lambda env: run_turns.run_input_limits(env, require, sent_request),
+        "conversation_cancel_late_reply": lambda env: run_turns.conversation_cancel_late_reply(env, require),
+        "conversation_remove_receipt": lambda env: run_turns.conversation_remove_receipt(env, require),
+    }
+    if len(sys.argv) == 6 and sys.argv[5] in run_cases:
+        name = sys.argv[5]
+        run_cases[name](Env(name))
+        print("case", name, "passed", flush=True)
+        sys.exit(0)
     if len(sys.argv) > 5:
         require(sys.argv[5:] in (["first"], ["second"]), "unknown page witness")
         conversation_page_reopen(sys.argv[5])
@@ -839,4 +856,9 @@ if __name__ == "__main__":
                  oversized_history, moved_and_removed, cuts, during_turn, handback_is_recorded):
         case()
         print("case", case.__name__, "passed", flush=True)
+    for name, case in run_cases.items():
+        if name == "tool_run_turn":
+            continue
+        case(Env(name))
+        print("case", name, "passed", flush=True)
     print("research acceptance passed")

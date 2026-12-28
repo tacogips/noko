@@ -113,19 +113,17 @@ needs_model :: proc(route: mc.Route) {
 // The resolved model of a route with no model option, for the claude-code
 // commands. Writes the error and returns false when there is none. The result
 // is copied to a.
-configured_model :: proc(route: mc.Route, a: mem.Allocator) -> (model: string, exit: int) {
+configured_model :: proc(route: mc.Route, a: mem.Allocator, quiet := false) -> (model: string, exit: int) {
 	m: Models_Config
 	models_config_load(&m, process_home())
 	defer models_config_destroy(&m)
 	if reason := models_status_reason(m.status); reason != "" {
-		_ = pdfcli.write_all(.Err, "noko: error: model: ")
-		_ = pdfcli.write_all(.Err, reason)
-		_ = pdfcli.write_all(.Err, "\n")
+		if !quiet {models_failure(reason)}
 		return "", 1
 	}
 	resolved := mc.resolve(&m.config, route, "").model
 	if resolved == "" {
-		needs_model(route)
+		if !quiet {needs_model(route)}
 		return "", 2
 	}
 	bytes, err := make([]u8, len(resolved), a)
@@ -134,8 +132,8 @@ configured_model :: proc(route: mc.Route, a: mem.Allocator) -> (model: string, e
 	return string(bytes), 0
 }
 
-research_model :: proc() -> (model: string, exit: int) {
-	return configured_model(.Claude_Code, context.allocator)
+research_model :: proc(quiet: bool) -> (model: string, exit: int) {
+	return configured_model(.Claude_Code, context.allocator, quiet)
 }
 
 // How a command reads the models file. Tests replace it.
