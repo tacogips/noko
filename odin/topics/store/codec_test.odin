@@ -352,3 +352,120 @@ oversize_input_is_refused_before_allocation :: proc(t: ^testing.T) {
 	testing.expect_value(t, why, tp.Reason.Corrupt)
 	testing.expect_value(t, track.total_allocation_count, i64(0))
 }
+
+permission_pin_sample :: proc(s: ^tp.State, run_id: u64) -> (pin: tp.Permission_Pin) {
+	id := topic("topic:alpha")
+	pin.scope = {
+		device = 1, inode = 2, key = {BOT, id, s.topics[0].revision},
+		generation = 1, run_id = run_id, park = 6,
+	}
+	pin.scope.task_n = u8(copy(pin.scope.task[:], "t-a"))
+	for &c in pin.scope.question {c = '0'}
+	pin.scope.question[len(pin.scope.question) - 15] = '6'
+	for &c in pin.scope.digest {c = 'a'}
+	pin.packet.digest = pin.scope.digest
+	copy(pin.packet.handover[:], "h-00000000000000000000000000000001")
+	copy(pin.packet.request[:], "x-00000000000000000000000000000001")
+	pin.packet.instance[0], pin.packet.park_chain[0], pin.binding[0] = 1, 1, 1
+	pin.version, pin.fence, pin.task_revision = 3, 1, 3
+	return
+}
+
+@(test)
+version_five_round_trip_and_reject_invalid_registrations :: proc(t: ^testing.T) {
+	s := sample(t, context.allocator)
+	if s == nil {return}
+	defer tp.state_free(s)
+	pin := permission_pin_sample(s, 1)
+	request, fresh, registered := tp.permission_register(s, pin)
+	testing.expect_value(t, registered, tp.Reason.None)
+	testing.expect(t, fresh)
+	resolution, projected, resolved := tp.permission_project(s, pin, {7, true})
+	testing.expect_value(t, resolved, tp.Reason.None)
+	testing.expect(t, projected && resolution == request + 1)
+	img, why := encode(s, context.allocator)
+	testing.expect_value(t, why, tp.Reason.None)
+	if why != .None {return}
+	defer delete(img)
+	testing.expect_value(t, img[8], u8(VERSION_PERMISSIONS))
+	back, decoded := decode(img, context.allocator)
+	testing.expect_value(t, decoded, tp.Reason.None)
+	if decoded != .None {return}
+	defer tp.state_free(back)
+	again, encoded := encode(back, context.allocator)
+	testing.expect_value(t, encoded, tp.Reason.None)
+	if encoded != .None {return}
+	defer delete(again)
+	testing.expect(t, string(again) == string(img))
+	page := tp.history(back, pin.scope.key.topic, {BOT, pin.scope.key.topic, request - 1}, 2)
+	testing.expect(t, page.n == 2 && page.events[0].kind == .Permission_Requested &&
+	                  page.permissions[0].answer == {} && page.permissions[1].answer.value)
+	// Forge a retained event's one-based registration reference.
+	row := &s.topics[0]
+	body := HEADER + 21 + 1 + int(row.id.n) + 4 + int(row.title_n) + 36
+	arg := body + 25 * int(request - row.events[0].seq) + 17
+	testing.expect_value(t, img[arg], u8(1))
+	img[arg] = 0
+	reseal(img)
+	_, decoded = decode(img, context.allocator)
+	testing.expect_value(t, decoded, tp.Reason.Corrupt)
+	img[arg] = 1
+	reseal(img)
+	// Downgrade and a forged Boolean with a valid checksum.
+	img[8] = u8(VERSION_TYPED)
+	_, decoded = decode(img, context.allocator)
+	testing.expect_value(t, decoded, tp.Reason.Corrupt)
+	img[8], img[len(img) - 1] = u8(VERSION_PERMISSIONS), 2
+	reseal(img)
+	_, decoded = decode(img, context.allocator)
+	testing.expect_value(t, decoded, tp.Reason.Corrupt)
+	back.permissions[0].resolution = request
+	_, encoded = encode(back, context.allocator)
+	testing.expect_value(t, encoded, tp.Reason.Corrupt)
+}
+
+@(test)
+permission_registry_outlives_ring_and_does_not_use_admission_capacity :: proc(t: ^testing.T) {
+	s := sample(t, context.allocator)
+	if s == nil {return}
+	defer tp.state_free(s)
+	first := permission_pin_sample(s, 1)
+	for n in 1 ..= tp.MAX_PERMISSIONS {
+		_, fresh, why := tp.permission_register(s, permission_pin_sample(s, u64(n)))
+		testing.expect(t, fresh && why == .None)
+	}
+	_, fresh, why := tp.permission_register(s, permission_pin_sample(s, tp.MAX_PERMISSIONS + 1))
+	testing.expect(t, !fresh && why == .Limit)
+	request, again, registered := tp.permission_register(s, first)
+	testing.expect(t, !again && registered == .None && request < s.topics[0].events[0].seq)
+	seq, projected, resolved := tp.permission_project(s, first, {7, false})
+	testing.expect(t, projected && resolved == .None)
+	for n in 0 ..< tp.MAX_RECEIPTS - 1 {
+		r := tp.admit(s, BOT, first.scope.key.topic, first.scope.key, tp.Request_ID(100 + n))
+		testing.expect(t, r.fresh && r.reason == .None)
+	}
+	repeat, duplicate, answer := tp.permission_project(s, first, {7, false})
+	testing.expect(t, !duplicate && answer == .None && repeat == seq && repeat < s.topics[0].events[0].seq)
+	testing.expect(t, tp.state_valid(s))
+}
+
+@(test)
+protect_reserved_permission_sequence_from_other_appends :: proc(t: ^testing.T) {
+	s := sample(t, context.allocator)
+	if s == nil {return}
+	defer tp.state_free(s)
+	pin := permission_pin_sample(s, 1)
+	row := &s.topics[0]
+	row.next_seq = max(tp.Sequence) - 1
+	_, _, why := tp.permission_register(s, pin)
+	testing.expect_value(t, why, tp.Reason.Overflow)
+	row.next_seq -= 1
+	_, fresh, registered := tp.permission_register(s, pin)
+	testing.expect(t, fresh && registered == .None)
+	ad := tp.admit(s, BOT, pin.scope.key.topic, pin.scope.key, 11)
+	testing.expect_value(t, ad.reason, tp.Reason.Overflow)
+	result := tp.apply(s, {bot = BOT, target = pin.scope.key.topic, key = pin.scope.key, op = tp.Pause{}})
+	testing.expect_value(t, result.reason, tp.Reason.Overflow)
+	_, projected, resolved := tp.permission_project(s, pin, {7, false})
+	testing.expect(t, projected && resolved == .None && row.next_seq == max(tp.Sequence))
+}

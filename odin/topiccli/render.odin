@@ -1,6 +1,7 @@
 package topiccli
 
 import tp "../topics"
+import th "../taskhandover"
 import wb "../workboard"
 
 // Bounded output buffer owned by the caller. A write past the end sets over
@@ -92,6 +93,8 @@ KIND_NAMES := [tp.Event_Kind]string {
 	.Archived  = "archived",
 	.Admitted  = "admitted",
 	.Policy_Set = "policy_set",
+	.Permission_Requested = "permission_requested",
+	.Permission_Resolved = "permission_resolved",
 }
 
 // Entries are restricted to bytes that never need escaping.
@@ -323,6 +326,10 @@ render_page :: proc(o: ^Out, req: ^Request, p: ^tp.Page) {
 			out_u64(o, u64(e.revision))
 			out_str(o, `,"arg":`)
 			out_u64(o, e.arg)
+			if e.kind == .Permission_Requested || e.kind == .Permission_Resolved {
+				out_str(o, `,"permission":`)
+				render_permission(o, &p.permissions[i], e.kind)
+			}
 			out_str(o, "}")
 		} else {
 			out_str(o, KIND_NAMES[e.kind])
@@ -332,6 +339,10 @@ render_page :: proc(o: ^Out, req: ^Request, p: ^tp.Page) {
 			out_u64(o, u64(e.revision))
 			out_str(o, "\t")
 			out_u64(o, e.arg)
+			if e.kind == .Permission_Requested || e.kind == .Permission_Resolved {
+				out_str(o, "\t")
+				render_permission(o, &p.permissions[i], e.kind)
+			}
 			out_str(o, "\n")
 		}
 	}
@@ -345,4 +356,33 @@ render_page :: proc(o: ^Out, req: ^Request, p: ^tp.Page) {
 		out_cursor(o, next)
 		out_str(o, "\n")
 	}
+}
+
+@(private)
+render_permission :: proc(o: ^Out, p: ^tp.Permission_Detail, kind: tp.Event_Kind) {
+	out_str(o, `{"task":`)
+	out_quoted(o, string(p.task[:p.task_n]))
+	out_str(o, `,"generation":`)
+	out_u64(o, p.generation)
+	out_str(o, `,"run_id":`)
+	out_u64(o, p.run_id)
+	out_str(o, `,"question_id":`)
+	out_quoted(o, string(p.question[:]))
+	out_str(o, `,"park_revision":`)
+	out_u64(o, p.park)
+	out_str(o, `,"digest":`)
+	out_quoted(o, string(p.digest[:]))
+	out_str(o, `,"policy_revision":`)
+	out_u64(o, u64(p.policy_revision))
+	if kind == .Permission_Requested {
+		out_str(o, `,"prompt":`)
+		out_quoted(o, th.QUESTION_PUBLISH)
+		out_str(o, `,"options":[true,false]`)
+	} else {
+		out_str(o, `,"answer_revision":`)
+		out_u64(o, p.answer.revision)
+		out_str(o, `,"answer":`)
+		out_str(o, "true" if p.answer.value else "false")
+	}
+	out_str(o, "}")
 }

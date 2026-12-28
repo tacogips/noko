@@ -38,6 +38,7 @@ trusted_clock :: proc() -> Clock {
 // performs no IO. Paths are written into caller buffers.
 Host :: struct {
 	data:            rawptr,
+	permission:      proc(data: rawptr, req: Permission_Request, allocator: mem.Allocator) -> Permission_Result,
 	// Open or create the private default store. The caller closes it.
 	open_default:    proc(data: rawptr) -> (fd: i32, ok: bool),
 	// Resolve a path against the invocation directory.
@@ -345,6 +346,9 @@ run_clock :: proc(args: []string, s: Streams, clock: Clock, allocator := context
 
 // Run one topic command with explicit trusted lookups.
 run_host :: proc(args: []string, s: Streams, clock: Clock, host: Host, allocator := context.allocator) -> (o: Outcome) {
+	if len(args) > 0 && args[0] == "permission" {
+		return Outcome{code = run_permission(args[1:], s, host, allocator)}
+	}
 	req, usage := parse(args)
 	switch usage {
 	case .Bad:
@@ -452,4 +456,37 @@ run :: proc(args: []string, s: Streams, allocator := context.allocator) -> int {
 
 process_main :: proc(args: []string) -> int {
 	return run(args, Streams{out_fd = 1, err_fd = 2})
+}
+
+@(private)
+run_permission :: proc(args: []string, streams: Streams, host: Host, a: mem.Allocator) -> int {
+	if len(args) == 1 && args[0] == "--help" {
+		return 0 if write_str(streams.out_fd, PERMISSION_HELP) else 1
+	}
+	req, parsed := parse_permission(args)
+	result := Permission_Result{}
+	if !parsed {
+		result.code = .Usage
+	} else if host.permission != nil {
+		result = host.permission(host.data, req, a)
+	}
+	if result.code == .Ok {
+		buf: [128]u8
+		out := Out{data = buf[:]}
+		out_str(&out, `{"sequence":`)
+		out_u64(&out, u64(result.sequence))
+		out_str(&out, "}\n")
+		if write_all(streams.out_fd, out_bytes(&out)) {return 0}
+		result.code = .Indeterminate
+	}
+	names := [Permission_Code]string{
+		.Ok = "ok", .Unavailable = "unavailable", .Usage = "usage", .Scope = "scope",
+		.Stale = "stale", .Expired = "expired", .Superseded = "superseded",
+		.Cancelled = "cancelled", .Duplicate = "duplicate",
+		.Indeterminate = "indeterminate", .Busy = "busy",
+	}
+	_ = write_str(streams.err_fd, "noko: topic permission ")
+	_ = write_str(streams.err_fd, names[result.code])
+	_ = write_str(streams.err_fd, "\n")
+	return 2 if result.code == .Usage else 1
 }

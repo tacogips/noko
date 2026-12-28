@@ -501,24 +501,27 @@ state_valid_rejects_forged_state :: proc(t: ^testing.T) {
 	mk(t, s, "topic:b", "B")
 	ed(s, "topic:a", Snooze{now = 1, until = 5})
 	testing.expect(t, state_valid(s))
-	saved := s^
+	saved, allocated := state_new()
+	if !testing.expect(t, allocated) {return}
+	defer state_free(saved)
+	saved^ = s^
 	s.topics[0].id.bytes[40] = 'q'
 	testing.expect(t, !state_valid(s))
-	s^ = saved
+	s^ = saved^
 	s.topics[0].deadline = 0
 	testing.expect(t, !state_valid(s))
-	s^ = saved
+	s^ = saved^
 	s.topics[1].pinned = true // pinned after an unpinned topic
 	testing.expect(t, !state_valid(s))
-	s^ = saved
+	s^ = saved^
 	s.topics[0].events[0].seq = 9
 	testing.expect(t, !state_valid(s))
-	s^ = saved
+	s^ = saved^
 	s.receipts[0] = Receipt{1, T("topic:a"), 1}
 	s.n_receipts = 1
 	testing.expect(t, state_valid(s))
 	s.receipts[0].revision = 99
 	testing.expect(t, !state_valid(s))
-	s^ = saved
+	s^ = saved^
 	testing.expect(t, state_valid(s))
 }

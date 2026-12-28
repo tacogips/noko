@@ -246,4 +246,90 @@ example : selects { reqBot := 42, reqTopic := 7, curBot := 43, curTopic := 7, af
 example : selects { reqBot := 42, reqTopic := 7, curBot := 42, curTopic := 8, after := 3 } = none := by
   decide
 
+/-! A permission registration carries one exact Park identity. A resolution
+records only an observed Answer for that identity. The cursor is a read position. -/
+
+structure ParkIdentity where
+  directory : Nat
+  bot : Nat
+  topic : Nat
+  task : Nat
+  generation : Nat
+  run : Nat
+  question : Nat
+  revision : Nat
+  policy : Nat
+  packet : Nat
+  deriving DecidableEq
+
+structure CommittedAnswer where
+  park : ParkIdentity
+  revision : Nat
+  value : Bool
+  deriving DecidableEq
+
+def project (pin : ParkIdentity) (previous evidence : Option CommittedAnswer)
+    (_cursor : Nat) : Option CommittedAnswer :=
+  match previous, evidence with
+  | some recorded, _ => some recorded
+  | none, some observed =>
+      if observed.park = pin ∧ pin.revision < observed.revision then some observed else none
+  | none, none => none
+
+theorem permission_projection_requires_evidence (pin : ParkIdentity)
+    (evidence : Option CommittedAnswer) (answer : CommittedAnswer) (cursor : Nat)
+    (h : project pin none evidence cursor = some answer) :
+    evidence = some answer ∧ answer.park = pin ∧ pin.revision < answer.revision := by
+  cases evidence with
+  | none => simp [project] at h
+  | some observed =>
+    by_cases exactPin : observed.park = pin ∧ pin.revision < observed.revision
+    · have eq : observed = answer := by simpa [project, exactPin] using h
+      subst answer
+      exact ⟨rfl, exactPin⟩
+    · simp [project, exactPin] at h
+
+theorem permission_duplicate_is_inert (pin : ParkIdentity) (previous : CommittedAnswer)
+    (evidence : Option CommittedAnswer) (cursor : Nat) :
+    project pin (some previous) evidence cursor = some previous := by
+  cases evidence <;> rfl
+
+theorem permission_projection_unique (pin : ParkIdentity)
+    (old fresh : Option CommittedAnswer) (answer : CommittedAnswer) (a b : Nat)
+    (h : project pin none old a = some answer) :
+    project pin (project pin none old a) fresh b = some answer := by
+  rw [h, permission_duplicate_is_inert]
+
+theorem permission_cursor_independent (pin : ParkIdentity)
+    (previous evidence : Option CommittedAnswer) (a b : Nat) :
+    project pin previous evidence a = project pin previous evidence b := rfl
+
+/-! Recovery can replace the reserved attempt after an Answer. The original
+Park continues to identify the Answer. A replacement only moves launch
+eligibility along the same ticket to the exact key issued by Recover. -/
+
+structure ReservationKey where
+  identity : Nat
+  ticket : Nat
+  attempt : Nat
+  deriving DecidableEq
+
+def replacement (park live next : ReservationKey) (answered dispatched : Bool) :
+    Option ReservationKey :=
+  if answered = true ∧ dispatched = false ∧ next.identity = park.identity ∧
+     next.ticket = park.ticket ∧ live.attempt < next.attempt then some next else none
+
+theorem permission_replacement_is_exact (park live next accepted : ReservationKey)
+    (answered dispatched : Bool)
+    (h : replacement park live next answered dispatched = some accepted) :
+    answered = true ∧ dispatched = false ∧ accepted.identity = park.identity ∧
+    accepted.ticket = park.ticket ∧ live.attempt < accepted.attempt ∧ accepted = next := by
+  unfold replacement at h
+  split at h
+  · rename_i exactKey
+    injection h with h
+    subst accepted
+    exact ⟨exactKey.1, exactKey.2.1, exactKey.2.2.1, exactKey.2.2.2.1, exactKey.2.2.2.2, rfl⟩
+  · cases h
+
 end TopicCli

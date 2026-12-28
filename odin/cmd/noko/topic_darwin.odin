@@ -63,7 +63,7 @@ TOPIC_STORE_PARTS := [3]cstring{".noko", "nokoapp", "topics"}
 
 @(init)
 topic_host_install :: proc "contextless" () {
-	topiccli.host_install({open_default = topic_open_default, absolute = topic_absolute, repository_root = topic_repository_root})
+	topiccli.host_install({open_default = topic_open_default, absolute = topic_absolute, repository_root = topic_repository_root, permission = topic_permission})
 }
 
 // A directory owned by this user that others cannot write.

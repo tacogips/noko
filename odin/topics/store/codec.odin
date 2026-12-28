@@ -14,6 +14,7 @@ VERSION :: u32(2)
 // Version 3 stays unsupported. Version 4 appends repository metadata to every
 // row and is written only when at least one row has it.
 VERSION_TYPED :: u32(4)
+VERSION_PERMISSIONS :: u32(5)
 HEADER :: 24
 MAX_IMAGE :: 1 << 20
 
@@ -93,7 +94,7 @@ has_typed_rows :: proc(s: ^tp.State) -> bool {
 
 @(private)
 payload :: proc(w: ^Writer, s: ^tp.State) {
-	typed := has_typed_rows(s)
+	typed := s.n_permissions != 0 || has_typed_rows(s)
 	put_u64(w, u64(s.bot))
 	put_u64(w, u64(s.order))
 	put_u8(w, s.n_topics)
@@ -127,6 +128,10 @@ payload :: proc(w: ^Writer, s: ^tp.State) {
 		put_topic(w, &rc.topic)
 		put_u64(w, u64(rc.revision))
 	}
+	if s.n_permissions != 0 {
+		put_u8(w, s.n_permissions)
+		for i in 0 ..< int(s.n_permissions) {put_permission(w, &s.permissions[i])}
+	}
 }
 
 @(private)
@@ -149,7 +154,9 @@ encode :: proc(s: ^tp.State, allocator: mem.Allocator) -> (image: []u8, why: tp.
 	payload(&body, s)
 	head := Writer{buf = buf[:HEADER]}
 	put_bytes(&head, transmute([]u8)string(MAGIC))
-	put_u32(&head, has_typed_rows(s) ? VERSION_TYPED : VERSION)
+	version := VERSION_TYPED if has_typed_rows(s) else VERSION
+	if s.n_permissions != 0 {version = VERSION_PERMISSIONS}
+	put_u32(&head, version)
 	put_u32(&head, u32(count.at))
 	put_u64(&head, checksum(buf[HEADER:]))
 	return buf, .None
@@ -215,7 +222,7 @@ decode :: proc(data: []u8, allocator: mem.Allocator) -> (s: ^tp.State, why: tp.R
 	version := get_u32(&hr)
 	length := int(get_u32(&hr))
 	sum := get_u64(&hr)
-	if version != VERSION && version != VERSION_LEGACY && version != VERSION_TYPED {return nil, .Unsupported}
+	if version != VERSION && version != VERSION_LEGACY && version != VERSION_TYPED && version != VERSION_PERMISSIONS {return nil, .Unsupported}
 	if length != len(data) - HEADER || sum != checksum(data[HEADER:]) {return nil, .Corrupt}
 	st, ok := tp.state_new(allocator)
 	if !ok {return nil, .Out_Of_Memory}
@@ -233,6 +240,13 @@ decode :: proc(data: []u8, allocator: mem.Allocator) -> (s: ^tp.State, why: tp.R
 	}
 	for k in 0 ..< nr {
 		if !decode_receipt(&r, &st.receipts[k]) {return nil, .Corrupt}
+	}
+	if version == VERSION_PERMISSIONS {
+		st.n_permissions = get_u8(&r)
+		if st.n_permissions == 0 || st.n_permissions > tp.MAX_PERMISSIONS {return nil, .Corrupt}
+		for i in 0 ..< int(st.n_permissions) {
+			if !get_permission(&r, &st.permissions[i]) {return nil, .Corrupt}
+		}
 	}
 	if r.bad || r.at != len(data) || !tp.state_valid(st) {return nil, .Corrupt}
 	// A typed header without a typed row is not canonical.
@@ -271,13 +285,14 @@ decode_topic :: proc(r: ^Reader, t: ^tp.Topic, version: u32) -> bool {
 		e.seq = tp.Sequence(get_u64(r))
 		kind := get_u8(r)
 		newest := version == VERSION_LEGACY ? tp.Event_Kind.Admitted : tp.Event_Kind.Policy_Set
+		if version == VERSION_PERMISSIONS {newest = .Permission_Resolved}
 		if kind > u8(newest) {return false}
 		e.kind = tp.Event_Kind(kind)
 		e.revision = tp.Revision(get_u64(r))
 		e.arg = get_u64(r)
 	}
 	if version != VERSION_LEGACY && !decode_policy(r, &t.policy) {return false}
-	if version == VERSION_TYPED && !decode_repository(r, &t.repository) {return false}
+	if version >= VERSION_TYPED && !decode_repository(r, &t.repository) {return false}
 	return !r.bad
 }
 
@@ -328,4 +343,70 @@ decode_receipt :: proc(r: ^Reader, rc: ^tp.Receipt) -> bool {
 	rc.topic = id
 	rc.revision = tp.Revision(get_u64(r))
 	return true
+}
+
+MAX_TOPIC_WIRE :: 1 + size_of(tp.Topic_ID) // includes the length byte
+MAX_ROW_WIRE :: MAX_TOPIC_WIRE + 4 + tp.MAX_TITLE + 2 + 4 * 8 + 2 +
+                tp.MAX_HISTORY * 25 + 4 + 3 * tp.MAX_ENTRIES * (1 + tp.MAX_ENTRY) + 4 + tp.MAX_ROOT
+#assert(HEADER + 21 + tp.MAX_TOPICS * MAX_ROW_WIRE +
+        tp.MAX_RECEIPTS * (16 + MAX_TOPIC_WIRE) + 1 +
+        tp.MAX_PERMISSIONS * (size_of(tp.Permission) + 1) <= MAX_IMAGE)
+
+@(private)
+put_permission :: proc(w: ^Writer, p: ^tp.Permission) {
+	s := &p.pin.scope
+	fields := [10]u64{s.device, s.inode, u64(s.key.bot), u64(s.key.revision), s.generation,
+	                 s.run_id, s.park, p.pin.version, p.pin.fence, p.pin.task_revision}
+	for v in fields {
+		put_u64(w, v)
+	}
+	put_topic(w, &s.key.topic)
+	put_u8(w, s.task_n)
+	put_bytes(w, s.task[:s.task_n])
+	put_bytes(w, s.question[:])
+	put_bytes(w, s.digest[:])
+	put_bytes(w, p.pin.packet.handover[:])
+	put_bytes(w, p.pin.packet.request[:])
+	put_bytes(w, p.pin.packet.instance[:])
+	put_bytes(w, p.pin.packet.park_chain[:])
+	put_bytes(w, p.pin.binding[:])
+	put_u64(w, u64(p.request))
+	put_u64(w, u64(p.resolution))
+	put_u64(w, p.answer.revision)
+	put_u8(w, p.answer.value ? 1 : 0)
+}
+
+@(private)
+get_permission :: proc(r: ^Reader, p: ^tp.Permission) -> bool {
+	s := &p.pin.scope
+	s.device = get_u64(r)
+	s.inode = get_u64(r)
+	s.key.bot = tp.MainBot_ID(get_u64(r))
+	s.key.revision = tp.Revision(get_u64(r))
+	s.generation = get_u64(r)
+	s.run_id = get_u64(r)
+	s.park = get_u64(r)
+	p.pin.version = get_u64(r)
+	p.pin.fence = get_u64(r)
+	p.pin.task_revision = get_u64(r)
+	id, ok := get_topic(r)
+	if !ok {return false}
+	s.key.topic = id
+	s.task_n = get_u8(r)
+	if int(s.task_n) > len(s.task) {return false}
+	copy(s.task[:], take(r, int(s.task_n)))
+	copy(s.question[:], take(r, len(s.question)))
+	copy(s.digest[:], take(r, len(s.digest)))
+	p.pin.packet.digest = s.digest
+	copy(p.pin.packet.handover[:], take(r, len(p.pin.packet.handover)))
+	copy(p.pin.packet.request[:], take(r, len(p.pin.packet.request)))
+	copy(p.pin.packet.instance[:], take(r, len(p.pin.packet.instance)))
+	copy(p.pin.packet.park_chain[:], take(r, len(p.pin.packet.park_chain)))
+	copy(p.pin.binding[:], take(r, len(p.pin.binding)))
+	p.request = tp.Sequence(get_u64(r))
+	p.resolution = tp.Sequence(get_u64(r))
+	p.answer.revision = get_u64(r)
+	value := get_u8(r)
+	p.answer.value = value == 1
+	return !r.bad && value <= 1
 }

@@ -139,7 +139,7 @@ file_ok :: proc(m: Meta, device: u64) -> bool {
 @(private)
 Session :: struct {
 	dir:    i32,
-	device: u64,
+	device, inode: u64,
 	locked: bool,
 }
 
@@ -162,7 +162,7 @@ begin :: proc(dir_fd: i32, exclusive: bool) -> (s: Session, why: tp.Reason) {
 		posix.close(posix.FD(own))
 		return {}, why
 	}
-	return Session{dir = own, device = m.device, locked = true}, .None
+	return Session{dir = own, device = m.device, inode = m.inode, locked = true}, .None
 }
 
 @(private)
@@ -236,7 +236,7 @@ load :: proc(s: ^Session, allocator: mem.Allocator, absent: ^bool = nil) -> (sta
 		if sys_errno()^ == ELOOP {return nil, .Unsafe}
 		return nil, .IO
 	}
-	defer posix.close(posix.FD(fd))
+	defer if fd >= 0 {posix.close(posix.FD(fd))}
 	opened, mok := fd_meta(fd)
 	if !mok || !file_ok(opened, s.device) || opened.inode != before.inode || opened.size != before.size || !acl_private(fd) {
 		return nil, .Unsafe
@@ -250,7 +250,19 @@ load :: proc(s: ^Session, allocator: mem.Allocator, absent: ^bool = nil) -> (sta
 	if !aok || !nok || !nfound || after.size != before.size || named.inode != opened.inode || named.device != opened.device || !file_ok(named, s.device) {
 		return nil, .Unsafe
 	}
-	return decode(buf, allocator)
+	closed := posix.close(posix.FD(fd))
+	fd = -1
+	if closed != .OK {return nil, .IO}
+	state, why = decode(buf, allocator)
+	if why != .None {return nil, why}
+	if state.n_permissions != 0 {
+		bound := &state.permissions[0].pin.scope
+		if bound.device != s.device || bound.inode != s.inode {
+			tp.state_free(state)
+			return nil, .Scope_Mismatch
+		}
+	}
+	return state, .None
 }
 
 @(private)
@@ -271,7 +283,7 @@ cut_here :: proc(f: ^Fault) -> bool {
 // Publish a fully encoded image. Failure before the rename keeps the old
 // image and best-effort discards our stage; later failure is Indeterminate.
 @(private)
-publish :: proc(s: ^Session, image: []u8, opts: Options) -> tp.Reason {
+publish :: proc(s: ^Session, image: []u8, opts: Options, ctx: rawptr = nil, recheck: Permission_Recheck = nil) -> tp.Reason {
 	f := Fault{opts = opts}
 	// A validated private orphan stage from a crashed writer is discarded only
 	// now, after the candidate was fully validated and encoded.
@@ -283,7 +295,7 @@ publish :: proc(s: ^Session, image: []u8, opts: Options) -> tp.Reason {
 	}
 	fd := i32(posix.openat(posix.FD(s.dir), STAGE_NAME, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {return sys_errno()^ == EEXIST ? .Busy : .IO}
-	defer posix.close(posix.FD(fd))
+	defer if fd >= 0 {posix.close(posix.FD(fd))}
 	discard :: proc(s: ^Session) {_ = posix.unlinkat(posix.FD(s.dir), STAGE_NAME, {})}
 	staged, mok := fd_meta(fd)
 	if !mok || !file_ok(staged, s.device) || !acl_private(fd) {discard(s);return .Unsafe}
@@ -293,6 +305,7 @@ publish :: proc(s: ^Session, image: []u8, opts: Options) -> tp.Reason {
 	if posix.fsync(posix.FD(fd)) != .OK {discard(s);return .IO}
 	if r := fullsync(fd); r != .None {discard(s);return r}
 	if cut_here(&f) {discard(s);return .IO}
+	if recheck != nil && !recheck(ctx) {discard(s);return .Stale}
 	named, nfound, nok := named_meta(s.dir, STAGE_NAME)
 	if !nok || !nfound || named.inode != staged.inode || named.device != staged.device || !file_ok(named, s.device) {discard(s);return .Unsafe}
 	if cut_here(&f) {discard(s);return .IO}
@@ -304,7 +317,9 @@ publish :: proc(s: ^Session, image: []u8, opts: Options) -> tp.Reason {
 	if cut_here(&f) {return .Indeterminate}
 	final, final_found, final_ok := named_meta(s.dir, IMAGE_NAME)
 	if !final_ok || !final_found || final.inode != staged.inode || final.size != u64(len(image)) || !file_ok(final, s.device) {return .Indeterminate}
-	return .None
+	closed := posix.close(posix.FD(fd))
+	fd = -1
+	return .None if closed == .OK else .Indeterminate
 }
 
 // Renewed durability barriers before an uncertain commit is confirmed.
@@ -312,11 +327,13 @@ publish :: proc(s: ^Session, image: []u8, opts: Options) -> tp.Reason {
 barrier :: proc(s: ^Session) -> tp.Reason {
 	fd := i32(posix.openat(posix.FD(s.dir), IMAGE_NAME, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return .Indeterminate}
-	defer posix.close(posix.FD(fd))
+	defer if fd >= 0 {posix.close(posix.FD(fd))}
 	m, ok := fd_meta(fd)
 	if !ok || !file_ok(m, s.device) {return .Indeterminate}
 	if posix.fsync(posix.FD(fd)) != .OK || fullsync(fd) != .None || posix.fsync(posix.FD(s.dir)) != .OK {return .Indeterminate}
-	return .None
+	closed := posix.close(posix.FD(fd))
+	fd = -1
+	return .None if closed == .OK else .Indeterminate
 }
 
 // Run a read-only function against the committed state under a shared lock.
@@ -419,11 +436,11 @@ read_scoped_policy :: proc(sess: ^Session, bot: tp.MainBot_ID, id: tp.Topic_ID, 
 
 // Commit candidate state `st` already changed in memory.
 @(private)
-commit :: proc(sess: ^Session, st: ^tp.State, allocator: mem.Allocator, opts: Options) -> tp.Reason {
+commit :: proc(sess: ^Session, st: ^tp.State, allocator: mem.Allocator, opts: Options, ctx: rawptr = nil, recheck: Permission_Recheck = nil) -> tp.Reason {
 	image, why := encode(st, allocator)
 	if why != .None {return why}
 	defer delete(image, allocator)
-	return publish(sess, image, opts)
+	return publish(sess, image, opts, ctx, recheck)
 }
 
 // Apply one edit under the exclusive writer fence.

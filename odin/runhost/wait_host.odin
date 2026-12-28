@@ -65,6 +65,15 @@ answer_one :: proc(s: ^Session, out: ^Report) -> bool {
 	op := rs.Operation.Answer_True if s.req.answer else rs.Operation.Answer_False
 	// Only the crash driver binds a barrier. Nothing is committed yet.
 	hit_barrier(s, .Before_Answer)
+	// The composed caller needs a live source at the Answer commit. A
+	// stop or expiry after its admission cannot consume the pending option.
+	if s.guard != nil && s.guard.root_inode != 0 {
+		sample, lost = current_sample(s)
+		if stop_wins(s, sample, lost) {
+			report_error(out, "stale_question")
+			return false
+		}
+	}
 	adv := advance(s, sample, {event = {op = op, key = q.key}}, lost)
 	switch adv {
 	case .Committed:
