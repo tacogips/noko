@@ -2,11 +2,9 @@
 package recordsprocess
 
 import "base:intrinsics"
-import "base:runtime"
 import "core:c"
 import "core:sys/posix"
 import "core:thread"
-import "core:time"
 import client "../client"
 import service "../client/service"
 import owner "../owner"
@@ -299,7 +297,6 @@ ro_child :: proc(diag: bool) -> Records_Owner_Exit {
 	return .Serve
 }
 
-
 when ODIN_TEST {
 	// Set by tests to run the child in a forked copy without exec.
 	ro_inline: proc(args: []string) -> int
@@ -312,27 +309,9 @@ when ODIN_TEST {
 			if ro_left(d) <= 0 {
 				return false
 			}
-			time.sleep(time.Millisecond)
+			_ = posix.poll(nil, 0, 1)
 		}
 		return true
 	}
 
-}
-
-when #config(RUNHOST_DRIVER, false) || ODIN_TEST {
-	// The driver and Odin test binaries have no CLI dispatcher. They accept only
-	// the exact self-exec arguments, through the same child layout checks.
-	@(init, private)
-	ro_fixture_entry :: proc "contextless"() {
-		args, ok := runtime.args__.([]cstring)
-		if !ok || len(args) < 2 || string(args[1]) != RECORDS_OWNER_MODE {return}
-		context = runtime.default_context()
-		switch {
-		case len(args) == 2:
-			posix._exit(cast(i32)records_owner_main(nil))
-		case len(args) == 3 && string(args[2]) == RECORDS_OWNER_DIAG:
-			diag := [1]string{RECORDS_OWNER_DIAG}
-			posix._exit(cast(i32)records_owner_main(diag[:]))
-		}
-	}
 }

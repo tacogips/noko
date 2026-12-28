@@ -516,3 +516,20 @@ ro_recv :: proc(fd: posix.FD, kind: u8, max_body: int, d: Ro_Deadline, allocator
 
 // ---- directory and lock checks ----
 
+when #config(RUNHOST_DRIVER, false) || ODIN_TEST {
+	// The driver and Odin test binaries have no CLI dispatcher. They accept only
+	// the exact self-exec arguments, through the same child layout checks.
+	@(init, private)
+	ro_fixture_entry :: proc "contextless"() {
+		args, ok := runtime.args__.([]cstring)
+		if !ok || len(args) < 2 || string(args[1]) != RECORDS_OWNER_MODE {return}
+		context = runtime.default_context()
+		switch {
+		case len(args) == 2:
+			posix._exit(cast(i32)records_owner_main(nil))
+		case len(args) == 3 && string(args[2]) == RECORDS_OWNER_DIAG:
+			diag := [1]string{RECORDS_OWNER_DIAG}
+			posix._exit(cast(i32)records_owner_main(diag[:]))
+		}
+	}
+}
