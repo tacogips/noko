@@ -1,7 +1,8 @@
 # Complete catalog inventory at an exact workflow revision
 
-Design for fe4e418cf8e47c1ed20891db08c3be36bdbdc1b0. No earlier design,
-parallel evidence or review findings in this checkout. Keep vendor/raven
+Design for fe4e418cf8e47c1ed20891db08c3be36bdbdc1b0. Revision after
+design review 1 at 98355b39. Only this document changed from the baseline.
+Both P1 findings concern the proposed product changes. Keep vendor/raven
 2b50b167e45c360f27a203ec8fd33de72ce8ee74. No dependency change.
 
 ## Baseline and verdict
@@ -158,6 +159,37 @@ or dummy executable. No legacy provider translation or YAML/TOML expansion
 claimed. Compile the resolved document via candidate.odin with all existing
 question, ID, projection, input and permission checks on write and reload.
 
+### Review P1 concerning command admission
+
+The ordinary candidate profile in odin/catalog/candidate.odin:17–45
+uses odin/planhost/planhost.odin:35–37 with command false. Even valid
+resolved command steps therefore hit Denied/Command at
+odin/flowplan/plan.odin:246–250. The proposed path would yield Invalid_Input
+at prepare_darwin.odin:94–98 and Unauthorized at snapshot_darwin.odin:96–102.
+The existing denial is correct for ordinary candidates.
+
+Add bundle_definition_caps() in odin/planhost/planhost.odin. Copy
+definition_caps() by value and set only command to true. Update the profile
+comment at lines 17–19. In catalog/candidate.odin add a private bundle
+compilation helper that passes this profile to compile_candidate_inputs
+only after canonical tree and reference validation. Use it for every tag 2
+preparation and reload, including edits and restore. Keep candidate_caps()
+for tag 1. Retain open_inputs dependency replacement and unused-permission
+checks. Leave local_caps, runtime_caps and review_caps command-disabled
+and run_caps controlled by its existing arguments. The bundle profile
+authorizes structural inspection only. Release the plan after inspection
+and retain both selection refusals below.
+
+In odin/planhost/planhost_test.odin and odin/catalog/candidate_test.odin
+use a valid noko-plan-2 command step with an absolute argv and no dependencies.
+Require successful compilation and projection under the new profile,
+Denied/Command and a zero plan under the ordinary definition, local,
+runtime and review profiles. Verify the new profile differs in exactly
+one bit. Exercise the actual bundle helper through register, catalog import,
+update, reopen, inventory and restore with a referenced executable and
+context. Missing assets and malformed argv must still fail. With the
+correct pair both selection APIs must refuse before pins, slots or launches.
+
 ## Durable representation and publication
 
 Add odin/catalog/bundle.odin and inventory_darwin.odin. Keep the current
@@ -214,13 +246,34 @@ replaces the entire tree. Apply the shared preparation to import_batch_darwin,
 definition_publish_darwin, definition_cli_darwin:273–287 and
 definition_darwin:291–314 (.odin). For undo, redo and retention_darwin.odin:535
 move or borrow the selected member's complete content through publication.
-Compare canonical bodies as well as roots in cursor consistency checks
-(definition_history_darwin.odin:222, retention_darwin.odin:319). Preserve
-all audit, ownership and expected-version checks. In consolidate_darwin.odin
+Preserve all audit, ownership and expected-version checks. In consolidate_darwin.odin
 lines 154–186 refuse bundle participants before any write until replacement
 semantics cover them. No downgrade to a root-only snapshot. Keep registry
 and comparison document fields restricted to the exact root and release
 remaining snapshot storage, including on moves and errors.
+
+### Review P1 concerning cursor consistency
+
+In odin/catalog/definition_darwin.odin:287–291 plan_definition compares
+only root bytes. Two individually valid snapshots with equal roots can
+carry different assets or storage tags. Both edit_definition and
+preview_definition reach this check at lines 467 and 521. Use one private
+same_content helper in snapshot_darwin.odin at all three comparison sites,
+definition_darwin.odin:291, definition_history_darwin.odin:222 and
+retention_darwin.odin:319. After validating each snapshot independently,
+require equal tags, byte-identical roots and, for tag 2, byte-identical
+canonical bodies B. Exclude the per-publication header because restoring
+identical content changes sequence and commit. Return Corrupt on mismatch
+before preparing an edit, publishing a preview or accepting cursor state.
+
+In odin/catalog/definition_darwin_test.odin construct a restored head and
+its distinct cursor member with equal root bytes. Keep each key, frame and
+digest internally valid. Vary only a non-root file, then separately pair
+tag 1 with tag 2. With valid fences and fresh request IDs require Corrupt
+from preview and edit, zero output and unchanged head, history, receipts
+and audit events. The root-only comparison would accept both. Exercise
+history and retention with the same mismatches. As a positive control
+accept identical tag 2 bodies at different sequences and commits.
 
 Keep the legacy one-file export surface closed for tag 2. Return Unsupported
 on include_source in legacy Detail for bundles, including historical keys,
