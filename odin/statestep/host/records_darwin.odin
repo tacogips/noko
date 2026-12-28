@@ -176,10 +176,11 @@ records_start :: proc(w: ^Work, out: ^Records, dir: posix.FD, path: string, allo
 		if stopped(w) {return STOPPED, false}
 		left := LOCK_WAIT - time.tick_since(start)
 		if left <= 0 {return failed(reason), false}
-		// After a valid lock refusal, keep the last polling interval within
-		// the budget rather than starting a handshake with only a sliver left.
-		if reason == .Busy && left <= LOCK_PAUSE {
-			time.sleep(left)
+		// A retry needs enough time for fork, exec and READY. After a
+		// confirmed lock refusal, reserve that time within the single
+		// acquisition budget. Keep checking for cancellation until expiry.
+		if reason == .Busy && left <= 500 * time.Millisecond {
+			time.sleep(min(left, LOCK_PAUSE))
 			continue
 		}
 		cfg.startup_ms = max(1, int(time.duration_milliseconds(left)))

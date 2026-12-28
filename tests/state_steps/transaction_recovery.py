@@ -1,5 +1,6 @@
 """Cut real records transactions at their owner transport boundary."""
 from contextlib import contextmanager
+import fcntl
 import importlib.util
 import json
 import os
@@ -40,6 +41,15 @@ def stage_driver(root, output):
 ''' + anchor, diff)
     observer.install_observer(stage, observer.SERVICE, "recordsservice", events, diff)
     observer.lifecycle_instrumentation(stage, events, diff)
+    host = observer.HOST / "records_darwin.odin"
+    anchor = "\treason := statestep.Reason.Storage"
+    observer.instrument(stage, host, anchor, anchor + "\n\tobserved_start := start", diff)
+    anchor = "\t\tleft := LOCK_WAIT - time.tick_since(start)\n"
+    observer.instrument(stage, host, anchor, '''		if reason == .Busy && posix.unlink(fmt.ctprintf("%s/late-retry", observer_dir)) == .OK {
+			observed_start = time.tick_add(time.tick_now(), 300 * time.Millisecond - LOCK_WAIT)
+		}
+		left := LOCK_WAIT - time.tick_since(observed_start)
+''', diff)
     (work / "observer.diff").write_text("".join(diff))
     binary = work / "driver"
     argv = ["odin", "build", "odin/runhost/tests/driver", *observer.check_modes.plain(),
@@ -220,6 +230,7 @@ def run(h, scratch, output, families=(tx.QUEUE, tx.SNAPSHOT, tx.INTENT), cuts=("
     if len(families) == 3:
         denied_before_owner(h, binary, scratch, observer, events)
         cancelled_wait(h, binary, scratch, observer, events)
+        late_lock_retry(h, binary, scratch, observer, events)
 
 
 def denied_before_owner(h, binary, scratch, observer, events):
@@ -234,3 +245,19 @@ def denied_before_owner(h, binary, scratch, observer, events):
             h.refused(observer.complete(job), tx.QUEUE, reason)
             h.expect(not observer.event_paths(events, "spawn", job.pid), "authorization refusal starts no records owner")
     h.expect(not any(j.state.iterdir()), "authorization refusal creates no state area")
+
+
+def late_lock_retry(h, binary, scratch, observer, events):
+    b = h.Box(binary, scratch, "late_lock_retry")
+    h.succeeded(b.run(observer.kv(h, "get", "late")), "initialize records before locking")
+    before = tx.rows(b.state)
+    with (b.state / "records" / "records.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        marker = events / "late-retry"
+        marker.touch()
+        with observer.launch(h, b, observer.kv(h, "set", "late", value=1), run_id=8) as job:
+            h.refused(observer.complete(job), "kv-set", "busy")
+            h.expect(not marker.exists(), "observed a valid lock refusal before advancing the clock")
+            h.expect(len(observer.event_paths(events, "spawn", job.pid)) == 1,
+                     "a short remaining budget launches no additional handshake")
+    h.expect(tx.rows(b.state) == before, "exhausted acquisition changed no records")

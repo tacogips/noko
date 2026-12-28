@@ -30,11 +30,12 @@ import sys
 import tempfile
 import traceback
 
-import transactions
-import transaction_recovery
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+# Step combinations also loads this harness directly by file path.
+sys.path.insert(0, str(HERE))
+import transactions
+import transaction_recovery
 
 # The plan writers of the data checks, and through them the command harness.
 _spec = importlib.util.spec_from_file_location("data_checks", ROOT / "tests" / "data_steps" / "check.py")
@@ -604,6 +605,10 @@ def noko_cases(noko, driver, scratch):
 
 
 def one_case(name, binary, scratch, output):
+    if name == "transaction_late_lock_retry":
+        observer, staged, events = transaction_recovery.stage_driver(ROOT, output)
+        transaction_recovery.late_lock_retry(sys.modules[__name__], staged, scratch, observer, events)
+        return
     if name in ("transaction_recovery", "transaction_atomic_receipt"):
         if name == "transaction_atomic_receipt":
             transaction_recovery.run(sys.modules[__name__], scratch, output, (transactions.QUEUE,), ("after",))
