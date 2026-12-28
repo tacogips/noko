@@ -12,10 +12,12 @@ import fr "../flowrun"
 import pxl "../pluginexec/local"
 import px "../pluginexec"
 import pr "../pluginrun"
+import sg "../stepgrant"
 
 @(private)
 Plugin_Session :: struct {
 	home:    string, // owned by s.a
+	policy:  ^Standalone_Plugin_Policy, // lifetime: the invocation, through worker join
 	targets: [fr.MAX_NODES]^pxl.Step_Target, // owned by s.a; nil for other nodes
 }
 
@@ -42,6 +44,8 @@ Plugin_Slot :: struct {
 	home:    string, // lifetime: s.plugin.home
 	dir:     string, // borrows argv, which outlives the call
 	limit:   int,
+	policy:  ^Standalone_Plugin_Policy, // lifetime: the invocation, through worker join
+	binding: [32]u8,
 	seam:    Plugin_Worker_Seam, // zero in production
 	out:     [fr.MAX_RESULT_BYTES]u8,
 }
@@ -83,6 +87,16 @@ plugin_resolve :: proc(s: ^Session, out: ^Report) -> bool {
 		report_error(out, "internal")
 		return false
 	}
+	if s.platform.resolve_plugin == standalone_plugin_callback {
+		run := (^Launch_Run)(s.platform.ctx)
+		policy := &run.standalone.plugin.policy
+		if !standalone_plugin_request(&s.req, policy.target.project) || plan.calls != 0 ||
+		   !standalone_plugin_shape(&s.admitted.handle) {
+			report_error(out, "denied")
+			return false
+		}
+		s.plugin.policy = policy
+	}
 	if s.plugin.home == "" {
 		home, found := os.lookup_env_alloc("HOME", s.a)
 		if !found || !root_spelling_ok(home) {
@@ -98,6 +112,10 @@ plugin_resolve :: proc(s: ^Session, out: ^Report) -> bool {
 		index := fpl.Node_Index(i)
 		view, is_plugin := fpl.plugin(handle, index)
 		if !is_plugin || s.plugin.targets[i] != nil {continue}
+		if s.plugin.policy != nil && !standalone_plugin_view(s.plugin.policy, view) {
+			report_error(out, "denied")
+			return false
+		}
 		target, err := new(pxl.Step_Target, s.a)
 		if err != nil {
 			report_error(out, "out_of_memory")
@@ -127,6 +145,15 @@ plugin_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	if !is_plugin || int(sv.node) >= len(s.plugin.targets) {return false}
 	target := s.plugin.targets[sv.node]
 	if target == nil {return false}
+	if policy := s.plugin.policy; policy != nil {
+		if s.authority != {.Plugin} || !standalone_plugin_view(policy, view) ||
+		   !standalone_plugin_equal(policy.target, target) || len(s.targets) != 1 ||
+		   s.targets[0] != sg.target_value(view.id, target.digest) {
+			return false
+		}
+		seal, ok := session_seal(s, {.Plugin})
+		if !ok || seal != s.binding_fp || seal != policy.seal {return false}
+	}
 	slot := s.steps.plugins[slot_idx]
 	if slot == nil {
 		err: mem.Allocator_Error
@@ -145,6 +172,8 @@ plugin_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	slot.home = s.plugin.home
 	slot.dir = s.req.plugin_dir
 	slot.limit = fr.result_limit(.Plugin, ticket.wave)
+	slot.policy = s.plugin.policy
+	slot.binding = s.binding_fp
 	return true
 }
 
@@ -218,6 +247,24 @@ plugin_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	if fresh.digest != p.target.digest {
 		plugin_fail(job, p, .Changed)
 		return
+	}
+	if policy := p.policy; policy != nil {
+		unique: pxl.Step_Target
+		defer pxl.destroy_step_target(&unique)
+		fresh_refusal := standalone_plugin_fresh(policy.target, env_of, &unique, p.a)
+		if fresh_refusal == .Memory {
+			fr.job_command_lost(job, true)
+			return
+		}
+		if fresh_refusal != .None || !standalone_plugin_equal(policy.target, &fresh) ||
+		   !standalone_plugin_worker_grant(p.dir, p.view.id, fresh.digest, p.binding, policy.seal) {
+			plugin_fail(job, p, .Changed)
+			return
+		}
+		if fr.job_cancelled(job) {
+			fr.job_command_stopped(job)
+			return
+		}
 	}
 	program_digest, digest_ok := digest_of_hex(fresh.facts.executable_digest)
 	if !digest_ok {

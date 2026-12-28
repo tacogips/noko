@@ -5,6 +5,7 @@
 package host
 
 import nr ".."
+import fpl "../../flowplan"
 import fr "../../flowrun"
 import runhost "../../runhost"
 import "core:crypto"
@@ -28,6 +29,8 @@ Hooks :: struct {
 	admitted: proc(ctx: rawptr),
 	// After the execution and before its receipt is read back and exported.
 	after_execute: proc(ctx: rawptr),
+	// After the owner claims a plugin run, before dispatch.
+	claimed: proc(ctx: rawptr),
 }
 
 @(private)
@@ -138,6 +141,9 @@ run_with :: proc(spelling: nr.Spelling, tail: []string, io: IO, hooks: Hooks, fi
 		if failure := load_field(&r, &inputs, f, req.values[option]); failure != .None {
 			return fail(&r, failure, "")
 		}
+	}
+	if .Plugins in req.present {
+		return run_plugin(&r, req, &inputs)
 	}
 	prepared, failure := nr.prepare(req, &inputs, a)
 	if failure != .None {
@@ -391,7 +397,7 @@ cause_of :: proc(name: string) -> nr.Cause {
 }
 
 @(private)
-execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> int {
+execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared, plugin: ^Plugin_Run = nil) -> int {
 	state := string(posix.getenv("NOKO_STATE_DIR"))
 	if len(state) == 0 || !runhost.root_spelling_ok(state) {
 		return fail(r, .Storage, "")
@@ -413,7 +419,7 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 	scratch: Scratch
 	code: int
 	if scratch_stage(&scratch, prepared.source, r.files) {
-		code = execute_staged(r, req, prepared, state, string(scratch.file[:scratch.n]))
+		code = execute_staged(r, req, prepared, state, string(scratch.file[:scratch.n]), plugin)
 	} else {
 		code = fail(r, .Storage, "")
 	}
@@ -427,12 +433,20 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 
 // The run of the staged source at `path`, which the caller owns.
 @(private)
-execute_staged :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared, state, path: string) -> int {
+execute_staged :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared, state, path: string, plugin: ^Plugin_Run) -> int {
 	id := r.hooks.fixed_id if r.hooks.fixed_id != 0 else fresh_id()
 	id_buf: [20]u8
 	id_text := decimal(id_buf[:], id)
-	tail := [7]string{"--store", state, "--run-id", id_text, "--max-steps", "2" if prepared.steps == 2 else "1", path}
-	request, kind := runhost.parse("run", tail[:])
+	tail := [10]string{"--store", state, "--run-id", id_text, "--max-steps", "2" if prepared.steps == 2 else "1", "", "", "", ""}
+	n := 6
+	if plugin != nil {
+		tail[n] = "--plugins"
+		tail[n + 1] = req.values[.Plugins]
+		tail[n + 2] = "--authorize-launch"
+		n += 3
+	}
+	tail[n] = path
+	request, kind := runhost.parse("run", tail[:n + 1])
 	if kind != .Ok {
 		return fail(r, .Storage, "")
 	}
@@ -452,7 +466,20 @@ execute_staged :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared, state,
 	if r.hooks.prepared != nil {
 		r.hooks.prepared(r.hooks.ctx, path, state, id)
 	}
-	report := runhost.standalone_execute(&intent, admit, r, r.a, {ctx = r.hooks.ctx, after_execute = r.hooks.after_execute})
+	hooks := runhost.Standalone_Hooks{ctx = r.hooks.ctx, after_execute = r.hooks.after_execute, claimed = r.hooks.claimed}
+	report: runhost.Standalone_Report
+	if plugin != nil {
+		report = runhost.standalone_plugin_execute(&intent, &plugin.target, plugin.timeout, r.hooks.admitted, r.a, hooks)
+	} else {
+		report = runhost.standalone_execute(&intent, admit, r, r.a, hooks)
+	}
+	return report_result(r, req, prepared.kind, state, id, report)
+}
+
+@(private)
+report_result :: proc(
+	r: ^Run, req: ^nr.Request, kind: fpl.Node_Kind, state: string, id: u64, report: runhost.Standalone_Report,
+) -> int {
 	if !report.confirmed {
 		if report.out_of_memory {
 			return fail(r, .Out_Of_Memory, "")
@@ -503,7 +530,7 @@ execute_staged :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared, state,
 		delete(out, r.a)
 	}
 	bytes := capture.buf[:capture.n] if has_output else nil
-	n, failure := nr.render(outcome, prepared.kind, id, nr.json_output(req), bytes, out, r.a)
+	n, failure := nr.render(outcome, kind, id, nr.json_output(req), bytes, out, r.a)
 	if failure != .None {
 		return fail(r, failure, "")
 	}

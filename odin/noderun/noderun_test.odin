@@ -30,8 +30,15 @@ parse_failures_are_equal_under_both_spellings :: proc(t: ^testing.T) {
 		parsed(t, spelling, {"pass", "--output", "table"}, .Invalid_Option, "output")
 		parsed(t, spelling, {"pass", "--sandbox", "Auto"}, .Invalid_Option, "sandbox")
 		parsed(t, spelling, {"pass", "--sandbox-plugin-max-tier=root"}, .Invalid_Option, "sandbox-plugin-max-tier")
+		parsed(t, spelling, {"demo/send", "--plugins", "/project"}, .Unsupported)
+		parsed(t, spelling, {"demo/send", "--authorize-launch"}, .Unsupported)
 		for o in Option {
 			if o == .Allow_Bin || o == .Deny_Bin {
+				continue
+			}
+			if o == .Authorize_Launch {
+				parsed(t, spelling, {"pass", "--authorize-launch", "--authorize-launch"}, .Duplicate_Option, option_name(o))
+				parsed(t, spelling, {"pass", "--authorize-launch=true"}, .Invalid_Option, option_name(o))
 				continue
 			}
 			value := "json" if o == .Output else "auto" if o == .Sandbox else "read" if o == .Max_Tier else "{}"
@@ -66,6 +73,20 @@ parse_keeps_bin_lists_bytes_and_help_rules :: proc(t: ^testing.T) {
 	}
 	parsed(t, .Rrun, long, .Invalid_Arguments)
 	testing.expect_value(t, parse(.Rrun, long[:MAX_TOKENS], req).failure, Failure.Missing_Id)
+	for spelling in Spelling {
+		tails := [2][6]string{
+			{"demo/send", "--plugins", "/project", "--authorize-launch", "--output", "json"},
+			{"--authorize-launch", "--plugins", "/project", "demo/send", "--output", "json"},
+		}
+		for &tail in tails {
+			testing.expect_value(t, parse(spelling, tail[:], req).failure, Failure.None)
+			testing.expect_value(t, req.id, "demo/send")
+			testing.expect_value(t, req.values[.Plugins], "/project")
+			p, failure := prepare(req, &Inputs{}, context.allocator)
+			defer prepared_destroy(&p)
+			testing.expect_value(t, failure, Failure.Unsupported)
+		}
+	}
 	wide := make([]u8, MAX_TAIL_BYTES + 1)
 	defer delete(wide)
 	for &b in wide {
@@ -223,6 +244,18 @@ rendering_is_sorted_and_all_or_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(dst[:n]), "null\n")
 	n, failure = render(.Completed, .Literal, 1, false, transmute([]u8)source, dst[:4], context.allocator)
 	testing.expect(t, n == 0 && failure == .Execution)
+	for value in ([?]string{"42", "true", "null", "[1,2]", `{"value":42}`}) {
+		n, failure = render(.Completed, .Plugin, 1, false, transmute([]u8)value, dst[:], context.allocator)
+		testing.expect(t, failure == .None && n == len(value) + 1 && string(dst[:n - 1]) == value && dst[n - 1] == '\n')
+	}
+	for invalid in ([?]string{"", "true false", `{"x":1,"x":2}`}) {
+		n, failure = render(.Completed, .Plugin, 1, false, transmute([]u8)invalid, dst[:], context.allocator)
+		testing.expect(t, n == 0 && failure == .Execution)
+	}
+	oversized := make([]u8, MAX_OUTPUT_BYTES + 1)
+	defer delete(oversized)
+	n, failure = render(.Completed, .Plugin, 1, true, oversized, dst[:], context.allocator)
+	testing.expect(t, n == 0 && failure == .Execution)
 	// A pass never publishes bytes that are not one object.
 	for text in ([?]string{"[1]", "seed", `{"a":1} x`}) {
 		n, failure = render(.Completed, .Pass, 1, false, transmute([]u8)text, dst[:], context.allocator)
@@ -269,6 +302,7 @@ every_allocation_failure_is_reported_and_released :: proc(t: ^testing.T) {
 		inputs_destroy(&inputs)
 		if failure == .None {
 			testing.expect(t, limit > 0)
+			plugin_allocations(t)
 			return
 		}
 		testing.expect_value(t, failure, Failure.Out_Of_Memory)
@@ -323,4 +357,60 @@ sleep_and_data_operations_become_a_two_step_plan :: proc(t: ^testing.T) {
 	testing.expect_value(t, vars, Failure.Unsupported)
 	_, misspelled := prepared_for("noko/json-compose", `{"paylod":{}}`, "")
 	testing.expect_value(t, misspelled, Failure.Invalid_Config)
+	plugin_plans(t)
+}
+
+@(private = "file")
+TEST_INTEGRITY :: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+@(private = "file")
+plugin_allocations :: proc(t: ^testing.T) {
+	req := Request{id = "demo/send", present = {.Plugins, .Authorize_Launch}}
+	for limit in 0 ..= 2 {
+		f := Failing{context.allocator, limit}
+		a := mem.Allocator{failing_proc, &f}
+		p, failure := prepare_plugin(&req, &Inputs{}, "1", TEST_INTEGRITY, 100, a)
+		testing.expect_value(t, failure, Failure.None if limit == 2 else Failure.Out_Of_Memory)
+		testing.expect_value(t, p.source == nil, limit < 2)
+		prepared_destroy(&p)
+	}
+	out: [64]u8
+	for limit in 0 ..< 100 {
+		f := Failing{context.allocator, limit}
+		n, failure := render(.Completed, .Plugin, 1, false, transmute([]u8)string(`["ok",null]`), out[:], {failing_proc, &f})
+		if failure == .None {
+			testing.expect_value(t, string(out[:n]), "[\"ok\",null]\n")
+			return
+		}
+		testing.expect_value(t, failure, Failure.Out_Of_Memory)
+		testing.expect_value(t, n, 0)
+	}
+	testing.expect(t, false, "plugin result allocation failure sweep did not finish")
+}
+
+@(private = "file")
+plugin_plans :: proc(t: ^testing.T) {
+	req := Request{id = "demo/send", present = {.Plugins, .Authorize_Launch}}
+	// The shorter manifest cap is already measured in milliseconds.
+	for base in ([2]u64{120000, 2000}) {
+		for asked in ([?]u64{0, 1, 99, 100, 2000, 120000, 120001, max(u64)}) {
+			inputs := Inputs{has_timeout = asked != 0, timeout_ms = asked}
+			got, ok := plugin_timeout(&inputs, base)
+			want := u32(min(asked, base) if asked != 0 else base)
+			testing.expect(t, ok && got == want)
+			p, failure := prepare_plugin(&req, &inputs, "1.0", TEST_INTEGRITY, got, context.allocator)
+			defer prepared_destroy(&p)
+			if !testing.expect_value(t, failure, Failure.None) {continue}
+			plan, diagnostic := fpl.compile(p.source, nil, context.allocator)
+			defer fpl.release(&plan)
+			if !testing.expect_value(t, diagnostic.code, fpl.Code.None) {continue}
+			view, found := fpl.plugin(&plan, 1)
+			testing.expect(t, found && view.timeout_ms == want && !view.repeatable && view.input_as == .Json)
+			testing.expect(t, view.id == req.id && view.version == "1.0" && view.integrity == TEST_INTEGRITY)
+		}
+	}
+	inputs: Inputs
+	defer inputs_destroy(&inputs)
+	testing.expect_value(t, decode_field(&inputs, .Sandbox_Options, transmute([]u8)string(`{"timeoutMs":18446744073709551615}`), context.allocator), Failure.None)
+	testing.expect_value(t, inputs.timeout_ms, max(u64))
 }

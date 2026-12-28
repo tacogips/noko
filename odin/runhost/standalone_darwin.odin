@@ -37,6 +37,7 @@ Standalone_Run :: struct {
 	admit:   Standalone_Admit,
 	ctx:     rawptr,
 	started: bool,
+	plugin:  ^Standalone_Plugin_Run, // lifetime: the caller through execute and drain
 }
 
 @(private)
@@ -49,7 +50,7 @@ standalone_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
 	return s.admit(s.ctx, {
 		bytes_unchanged = launch_file_unchanged(l),
 		root_unchanged = device == l.intent.device && inode == l.intent.inode,
-		no_grant = !req.has_grant && !req.profile_mode && len(req.allow_model) == 0,
+		no_grant = standalone_native_request(&req),
 		cancelled = fr.native_signalled(),
 	})
 }
@@ -57,7 +58,11 @@ standalone_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
 @(private)
 standalone_after_create :: proc(ctx: rawptr) {
 	l := (^Launch_Run)(ctx)
-	if l != nil && l.standalone != nil { l.standalone.started = true }
+	if l == nil || l.standalone == nil { return }
+	l.standalone.started = true
+	if plugin := l.standalone.plugin; plugin != nil && plugin.claimed != nil {
+		plugin.claimed(plugin.ctx)
+	}
 }
 
 @(private)
@@ -83,6 +88,8 @@ Standalone_Hooks :: struct {
 	ctx:           rawptr, // lifetime: the caller's, borrowed for this call only
 	// After the execution and before the receipt is read back. nil in production.
 	after_execute: proc(ctx: rawptr),
+	// After the plugin claim and before dispatch. nil in production.
+	claimed:       proc(ctx: rawptr),
 }
 
 // The process-wide form of the same seam, kept for test builds only until its
@@ -93,12 +100,24 @@ when ODIN_TEST {
 	standalone_after_execute_ctx: rawptr // lifetime: the test that set it
 }
 
+@(private)
+standalone_native_request :: proc(req: ^Request) -> bool {
+	return request_given(req, false) == {} && !req.workflows && req.workflow_dir == "" &&
+	       req.plugin_dir == "" && len(req.allow_model) == 0
+}
+
 standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx: rawptr, a: mem.Allocator, hooks := Standalone_Hooks{}) -> (report: Standalone_Report) {
-	if intent == nil || intent.agents != 0 || intent.req.has_grant || intent.req.profile_mode { return }
+	if intent == nil || intent.agents != 0 || !standalone_native_request(&intent.req) { return }
 	own := Standalone_Run{admit = admit, ctx = ctx}
 	run := Launch_Run{intent = intent, a = a, standalone = &own}
+	return standalone_report(&run, standalone_platform(&run), hooks)
+}
+
+@(private)
+standalone_report :: proc(run: ^Launch_Run, platform: Platform, hooks: Standalone_Hooks) -> (report: Standalone_Report) {
+	intent, own := run.intent, run.standalone
 	out: Report
-	_ = execute(intent.req, standalone_platform(&run), a, &out)
+	_ = execute(intent.req, platform, run.a, &out)
 	report.started = own.started
 	report.out_of_memory = out.kind == .Error && report_code(&out) == "out_of_memory"
 	if !own.started || out.kind != .View_Report || !out.view.has_terminal { return }
@@ -111,7 +130,11 @@ standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx:
 	}
 	receipt, reason := session_read(intent.req.root, intent.req.run_id)
 	if reason != .None { return }
-	header, _, _, decoded := decode_binding(receipt.binding[:])
+	header, _, seal, decoded := decode_binding(receipt.binding[:])
+	if own.plugin != nil &&
+	   (!standalone_plugin_receipt(decoded, seal, own.plugin.policy.seal, out.view.terminal.cause == .Ambiguous) || out.cleanup_failed) {
+		return
+	}
 	status := session_status(receipt)
 	report.receipt = receipt
 	report.confirmed = decoded && status.terminal

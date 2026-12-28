@@ -177,8 +177,8 @@ use_state :: proc(t: ^testing.T, root: string) -> (cstring, bool) {
 }
 
 hooks_for :: proc(s: ^Seen) -> host.Hooks {
-	if s.tag == 2 {return {s, 0, prepared_b, admitted_b, after_b}}
-	return {s, 0, prepared, admitted, after_execute}
+	if s.tag == 2 {return {ctx = s, prepared = prepared_b, admitted = admitted_b, after_execute = after_b}}
+	return {ctx = s, prepared = prepared, admitted = admitted, after_execute = after_execute}
 }
 
 invoke_with :: proc(t: ^testing.T, s: ^Seen, tail: []string, a: mem.Allocator, hooks: host.Hooks, loc := #caller_location) -> int {
@@ -275,6 +275,7 @@ barriers_keep_zero_or_one_create_and_recover :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.created, 1)
 
 	interleave(t, root)
+	grant_free_entry_rejects_other_authority(t, root)
 }
 
 Seen_Snapshot :: struct {
@@ -394,4 +395,20 @@ every_allocation_failure_exits_one :: proc(t: ^testing.T) {
 		testing.expect(t, string(s.out[:]) == "" || string(s.out[:]) == "null\n")
 	}
 	testing.expect(t, false, "allocation failure sweep did not finish")
+}
+
+grant_free_entry_rejects_other_authority :: proc(t: ^testing.T, root: string) {
+	for req in ([3]runhost.Request{
+		{op = .Run, root = root, run_id = 303, plugins = true, plugin_dir = root},
+		{op = .Run, root = root, run_id = 303, workflows = true, workflow_dir = root},
+		{op = .Run, root = root, run_id = 303, commands = true, command_dir = root},
+	}) {
+		intent := runhost.Launch_Intent{req = req}
+		called := false
+		report := runhost.standalone_execute(&intent, proc(ctx: rawptr, facts: runhost.Standalone_Facts) -> bool {
+			(^bool)(ctx)^ = true
+			return true
+		}, &called, context.allocator)
+		testing.expect(t, !called && !report.started && !report.confirmed && !saved(root, 303))
+	}
 }

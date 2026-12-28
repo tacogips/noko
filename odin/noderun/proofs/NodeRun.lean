@@ -99,3 +99,53 @@ example : (run ⟨false, 0⟩ [⟨true, true, true, true, true, true, true, true
 example : project ⟨true, true, true, true, true, .succeeded, false⟩ = .unconfirmed := by decide
 
 end NodeRun
+
+namespace StandalonePlugin
+
+/-- Facts measured under the store owner after checking both names. The
+    session contract also requires a fresh seal on the approved target. -/
+structure OwnerFacts where
+  shape : Bool
+  unchanged : Bool
+  ownerAndAbsent : Bool
+  pluginOnly : Bool
+  freshSeal : Bool
+  cancelled : Bool
+
+def claimAllowed (f : OwnerFacts) : Bool :=
+  f.shape && f.unchanged && f.ownerAndAbsent && f.pluginOnly && f.freshSeal && !f.cancelled
+
+def claim (g : NodeRun.Gate) (f : OwnerFacts) : NodeRun.Gate :=
+  if g.spent then g
+  else ⟨true, if claimAllowed f then g.creates + 1 else g.creates⟩
+
+theorem claim_requires_authority (g : NodeRun.Gate) (f : OwnerFacts)
+    (h : (claim g f).creates ≠ g.creates) : g.spent = false ∧ claimAllowed f = true := by
+  cases hs : g.spent <;> cases hf : claimAllowed f <;> simp [claim, hs, hf] at h ⊢
+
+theorem first_decision_consumes (g : NodeRun.Gate) (f later : OwnerFacts) :
+    claim (claim g f) later = claim g f := by
+  cases hs : g.spent <;> simp [claim, hs]
+
+theorem at_most_one_claim (f : OwnerFacts) : (claim ⟨false, 0⟩ f).creates ≤ 1 := by
+  cases hf : claimAllowed f <;> simp [claim, hf]
+
+def deadline (base : Nat) (request : Option Nat) : Nat :=
+  match request with
+  | none => base
+  | some ms => min base ms
+
+theorem timeout_never_widens (base request : Nat) :
+    deadline base (some request) ≤ base ∧ deadline base (some request) ≤ request :=
+  ⟨Nat.min_le_left _ _, Nat.min_le_right _ _⟩
+
+def project (e : NodeRun.Evidence) (matchingSeal ambiguous : Bool) : NodeRun.Outcome :=
+  if matchingSeal && !ambiguous then NodeRun.project e else .unconfirmed
+
+theorem suppress_wrong_seal (e : NodeRun.Evidence) (ambiguous : Bool) :
+    project e false ambiguous = .unconfirmed := by simp [project]
+
+theorem suppress_ambiguous (e : NodeRun.Evidence) (matchingSeal : Bool) :
+    project e matchingSeal true = .unconfirmed := by simp [project]
+
+end StandalonePlugin
