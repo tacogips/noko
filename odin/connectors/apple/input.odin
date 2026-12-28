@@ -33,10 +33,14 @@ Flag :: enum u8 {
 	New_Label,
 	Time,
 	Enabled,
+	Handle,
+	Uri,
+	Device,
 }
 
 @(private, rodata)
 FLAG_NAMES := [Flag]string {
+	.Handle = "--handle", .Uri = "--uri", .Device = "--device",
 	.Domain = "--domain", .Source = "--source", .Start = "--start", .End = "--end", .First = "--first",
 	.After = "--after", .Account = "--account", .Folder = "--folder", .Id = "--id", .Query = "--query",
 	.Mailbox = "--mailbox", .Title = "--title", .Occurrence = "--occurrence", .Completed = "--completed",
@@ -93,6 +97,14 @@ COMMANDS := [Operation]Command_Row {
 	.Alarms_Update = {"alarms", "update", "alarms_update", {.Label, .New_Label, .Time}, {.Label, .New_Label, .Time}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
 	.Alarms_Toggle = {"alarms", "toggle", "alarms_toggle", {.Label, .Enabled}, {.Label, .Enabled}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
 	.Alarms_Delete = {"alarms", "delete", "alarms_delete", {.Label}, {.Label}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
+	.Notes_Attachments = {"notes", "attachments", "notes_attachments", {.Id}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Attachments_Export = {"attachments", "export", "attachments_export", {.Handle, .To}, {.Handle, .To}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Notifications_List = {"notifications", "list", "notifications_list", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Notifications_Settings = {"notifications", "settings", "notifications_settings", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Notifications_Dismiss = {"notifications", "dismiss", "notifications_dismiss", {.Id}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
+	.Phone_Call = {"phone", "call", "phone_call", {.Uri}, {.Uri}, LIST_TIMEOUT, MAX_OUTPUT, .Send},
+	.Phone_End = {"phone", "end", "phone_end", {.Id}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Phone_Audio = {"phone", "audio", "phone_audio", {.Device}, {.Device}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
 }
 
 // Strings borrow from the arguments, except account, mail_path, to_account and
@@ -109,6 +121,7 @@ Request :: struct {
 	title, name, body, body_file, to:     Maybe(string),
 	label, new_label, alarm_time:         Maybe(string),
 	to_account:                           Maybe(string),
+	handle, uri, device:                  string,
 	to_path:                              []string,
 	value:                                Maybe(bool), // --completed, --read, --flagged or --enabled
 	occurrence:                           Maybe(i64), // milliseconds
@@ -217,7 +230,11 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 		if len(value) == 0 || len(value) > MAX_TEXT || !utf8.valid_string(value) {
 			return r, "A value is 1 to 4096 bytes of UTF-8."
 		}
+		if is_effect_operation(r.op) && strings.contains(value, "\x00") {return r, "A value contains NUL."}
 		switch flag {
+		case .Handle: r.handle = value
+		case .Uri: r.uri = value
+		case .Device: r.device = value
 		case .Domain:
 			if value != "calendar" && value != "reminders" && value != "notes" && value != "mail" && value != "accessibility" {
 				return r, "Choose the domain calendar, reminders, notes, mail or accessibility."
@@ -260,6 +277,11 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 	#partial switch r.op {
 	case .Notes_Create, .Notes_Replace:
 		if (.Body in seen) == (.Body_File in seen) {return r, "Give either --body or --body-file."}
+	case .Phone_Call, .Phone_End:
+		tel := r.uri if r.op == .Phone_Call else r.id.?
+		if !valid_tel(tel) {return r, "Use tel: followed by up to 15 ASCII digits and an optional leading plus."}
+	case .Attachments_Export:
+		if !safe_leaf(r.to.?) {return r, "Use one safe destination basename."}
 	case .Calendar_Update:
 		if (.Start in seen) != (.End in seen) {return r, "Give --start and --end together."}
 		if .Title not_in seen && .Start not_in seen {return r, "Nothing to change. Give --title or --start and --end."}
@@ -301,7 +323,7 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 		if st != .Ok {return r, "That is not a mailbox identifier. See: noko apple mail mailboxes"}
 		r.account, r.mail_path = account, path
 	}
-	if .To in seen {
+	if r.op == .Mail_Move {
 		account, path, st := mailbox_parse(r.to.?, allocator)
 		if st == .Memory {return r, MEMORY_PROBLEM}
 		if st != .Ok {return r, "--to is not a mailbox identifier. See: noko apple mail mailboxes"}
@@ -425,6 +447,7 @@ write_input :: proc(b: ^strings.Builder, r: ^Request) -> bool {
 		o.ok = put(o.b, "]") && o.ok
 	}
 
+	if is_effect_operation(r.op) {return false}
 	o := Object{b, true, put(b, "const input = {")}
 	switch r.op {
 	case .Permissions_Status, .Calendar_Sources, .Calendar_List, .Notes_Accounts, .Mail_Accounts, .Alarms_List:
@@ -511,6 +534,7 @@ write_input :: proc(b: ^strings.Builder, r: ^Request) -> bool {
 		boolean(&o, "value", r.value)
 	case .Alarms_Delete:
 		text(&o, "label", r.label)
+	case .Notes_Attachments ..= .Phone_Audio: return false
 	}
 	#partial switch r.op {
 	case .Calendar_Events, .Reminders_List, .Notes_List, .Notes_Search, .Mail_Messages:

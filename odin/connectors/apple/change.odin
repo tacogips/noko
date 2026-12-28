@@ -26,6 +26,11 @@ NO_APP_TEXT :: bit_set[Operation] {
 	.Mail_Delete,
 	.Notifications_Post,
 	.Alarms_Delete,
+	.Attachments_Export,
+	.Notifications_Settings,
+	.Notifications_Dismiss,
+	.Phone_Call,
+	.Phone_End,
 }
 
 @(private)

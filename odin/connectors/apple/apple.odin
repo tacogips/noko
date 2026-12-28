@@ -61,6 +61,14 @@ Operation :: enum u8 {
 	Alarms_Update,
 	Alarms_Toggle,
 	Alarms_Delete,
+	Notes_Attachments,
+	Attachments_Export,
+	Notifications_List,
+	Notifications_Settings,
+	Notifications_Dismiss,
+	Phone_Call,
+	Phone_End,
+	Phone_Audio,
 }
 
 // The zero value is a failure.
@@ -101,6 +109,7 @@ System :: struct {
 	load:   proc(ctx: rawptr, path: string, limit: int, out: ^[dynamic]u8) -> Run_Status,
 	ctx:    rawptr,
 	decode: Decode,
+	effects: Effect_Adapter,
 	now:    i64, // Unix seconds
 }
 
@@ -114,8 +123,11 @@ Native :: struct {
 
 SYSTEM_PROGRAM :: "/usr/bin/osascript"
 
-native_system :: proc(n: ^Native, now: i64, decode: Decode) -> System {
-	return {run = native_run, probe = native_probe, load = native_load, ctx = n, decode = decode, now = now}
+native_system :: proc(n: ^Native, now: i64, decode: Decode, signed_effects := false) -> System {
+	return {
+		run = native_run, probe = native_probe, load = native_load, ctx = n, decode = decode, now = now,
+		effects = native_effect if signed_effects else nil,
+	}
 }
 
 // The zero value is a failure.

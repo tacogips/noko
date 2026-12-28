@@ -675,10 +675,18 @@ def mail_body(c):
     sjis = "Content-Type: text/plain; charset=shift_jis\nContent-Transfer-Encoding: base64\n\ng2WDWINn"
     attached = ("Content-Type: multipart/mixed; boundary=m\n\n--m\nContent-Type: text/plain\n\nbody\n--m\n"
                 "Content-Type: text/plain\nContent-Disposition: attachment; filename=a.txt\n\nSECRET\n--m--\n")
-    messages = [message(1, jis), message(2, sjis), message(3, attached), message(4, "x", size=30_000_000)]
+    nested = ("Content-Type: multipart/mixed; boundary=outer\n\n"
+              "--outer\nContent-Type: multipart/alternative; boundary=alt\n\n"
+              "--alt\n" + jis + "\n"
+              "--alt\nContent-Type: text/html; charset=utf-8\n\n<p>代替</p>\n--alt--\n"
+              "--outer\nContent-Type: multipart/mixed; boundary=inner\n"
+              "Content-Disposition: attachment; filename=nested.eml\n\n"
+              "--inner\nContent-Type: text/plain\n\nSECRET_NESTED\n--inner--\n--outer--\n")
+    messages = [message(1, jis), message(2, sjis), message(3, attached), message(4, "x", size=30_000_000),
+                message(5, nested)]
     world = {"mail": {"accounts": [{"id": "acct", "name": "a", "type": "imap", "mailboxes": [
         box("Outer", None, [box("Inner", messages=messages)])]}], "local": []}}
-    for number, body in ((1, "\u30c6\u30b9\u30c8"), (2, "\u30c6\u30b9\u30c8"), (3, "body")):
+    for number, body in ((1, "\u30c6\u30b9\u30c8"), (2, "\u30c6\u30b9\u30c8"), (3, "body"), (5, "\u30c6\u30b9\u30c8")):
         got = c.apple("mail", "get", "--id", str(number), world=world)
         observed("SECRET" not in got.out.decode(), "attachment_in_body", "an attachment is in the body")
         equal(got.data(), {"id": str(number), "subject": f"s{number}", "body": body}, f"message {number}")

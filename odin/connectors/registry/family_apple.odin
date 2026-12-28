@@ -41,6 +41,14 @@ apple_operations := [?]Operation {
 	{"alarms_update", .Write, "clock"},
 	{"alarms_toggle", .Write, "clock"},
 	{"alarms_delete", .Delete, "clock"},
+	{"notes_attachments", .Read, "notes_attachments"},
+	{"attachments_export", .Write, "file_export"},
+	{"notifications_list", .Read, "notifications_read"},
+	{"notifications_settings", .Read, "notifications_read"},
+	{"notifications_dismiss", .Delete, "notifications_dismiss"},
+	{"phone_call", .Send, "continuity_call"},
+	{"phone_end", .Write, "continuity_end"},
+	{"phone_audio", .Write, "phone_audio"},
 }
 
 @(private = "file")
