@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -15,7 +16,7 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "2b50b167e45c360f27a203ec8fd33de72ce8ee74"
+PIN = "2d5278b971d9545c1e4438f0f0d148f55b69f032"
 PREVIOUS_PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
 ALIASES = ("raven-ir", "raven-lean", "raven-quint")
@@ -814,6 +815,66 @@ assert not (blocked / '.raven').is_symlink()
         ])
         self.assertIn("nothing to verify under Lost.lean", refused.stderr)
 
+    def test_project_verify_explicit_receipt_replay(self):
+        env = dict(self.env)
+        env.pop("NOKO_RAVEN_DIR", None)
+        installed, active = ROOT / "bin/raven", ROOT / ".raven/raven"
+        receipt = json.loads((ROOT / "bin/.raven-bootstrap.json").read_text())
+        self.assertEqual(receipt["pin"], PIN)
+        self.assertEqual(receipt["checkout"], str(ROOT))
+        for executable in (installed, active):
+            self.assertEqual(digest(executable), receipt["executable"])
+
+        for tool in ("odin", "quint"):
+            executable = Path(self.command("mise", "which", tool, cwd=ROOT, env=env).stdout.strip())
+            self.assertTrue(executable.is_absolute() and os.access(executable, os.X_OK), executable)
+            env[f"RAVEN_TOOL_{tool.upper()}"] = str(executable)
+        evaluators = sorted((Path.home() / ".quint").glob("rust-evaluator-v*"))
+        self.assertTrue(evaluators, "The check HOME is missing the cached Quint Rust evaluator")
+        for evaluator in evaluators:
+            shutil.copytree(evaluator, self.home / ".quint" / evaluator.name)
+
+        model = "odin/webeditor/receipts.qnt"
+        replay = "tests/web_editor/receipt_replay"
+        trace = "tests/web_editor/receipt-crossed-project.itf.json"
+        self.command("git", "init", "-q", env=env)
+        for directory in ("odin/webeditor", replay):
+            shutil.copytree(ROOT / directory, self.project / directory)
+        shutil.copy2(ROOT / trace, self.project / trace)
+
+        config_path = self.project / "raven.json"
+        config = {"version": 1, "models": {model: {"steps": 40}}, "traces": {trace: replay}}
+        config_path.write_text(json.dumps(config))
+        refused = self.command(installed, "verify", "--list", trace, replay, env=env, code=2, log=True)
+        self.assertEqual(refused.stderr.splitlines(), [
+            f"raven: raven.json: {trace}: traces names no replay program: {replay}",
+        ])
+
+        config["replays"] = {replay: {"models": [model]}}
+        config_path.write_text(json.dumps(config))
+        simulation_note = 'note: 1 model was simulated only; "verify" in raven.json adds a model checker'
+        listed = self.command(installed, "verify", "--list", trace, replay, env=env, log=True)
+        self.assertEqual(listed.stdout.splitlines(), [
+            f"build        {replay}",
+            f"model        {model} (simulate 1000x40, 10 runs)",
+            f"replay       {replay} ({model})",
+            f"replay       {replay} (1 checked-in trace)",
+            "raven verify: 4 parts, 0 skipped, 0 unresolved",
+            simulation_note,
+        ])
+        for path in (self.project / ".raven", self.project / "_apalache-out",
+                     Path(env["RAVEN_BUILD_ROOT"])):
+            self.assertFalse(os.path.lexists(path), path)
+
+        checked = self.command(active, "verify", "--jobs", "1", trace, replay, env=env, log=True)
+        for part in (f"build {replay}", f"model {model}", f"replay {replay} ({model})",
+                     f"replay {replay} (1 checked-in trace)"):
+            self.assertRegex(checked.stdout, rf"(?m)^ok +{re.escape(part)} \(\d+(?:\.\d+)? s\)$")
+        self.assertEqual(checked.stdout.splitlines()[-2:], [
+            "raven verify: 4 passed, 0 failed, 0 blocked, 0 unresolved, 0 skipped",
+            simulation_note,
+        ])
+
     def test_noko_project_inventory_refuses_unresolved_sources(self):
         self.assertFalse(os.path.lexists(ROOT / "raven.json"))
         env = dict(self.env)
@@ -827,7 +888,8 @@ assert not (blocked / '.raven').is_symlink()
                               code=1, log=True)
         self.assertRegex(listed.stdout, r"(?m)^raven verify: [1-9]\d* parts?, \d+ skipped, [1-9]\d* unresolved$")
         for finding in (
-            "odin/eventquery/graphql_events.qnt: has init and step but no invariant safe",
+            "odin/eventquery/graphql_events.qnt: has init and step but no invariant safe. "
+            "Set models.odin/eventquery/graphql_events.qnt.invariant in raven.json. Candidate to review: inv",
             "odin/catalog/replay: has no one state machine; say it under replays in raven.json",
             "odin/agentquota/tests: traces that no replay program is known for; say it under traces in raven.json",
             "odin/agentquota/tests/Admission.lean: no directory resolves all its imports",
