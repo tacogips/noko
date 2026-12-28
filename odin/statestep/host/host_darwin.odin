@@ -81,7 +81,6 @@ LOST :: End{o = .Lost}
 @(private)
 Work :: struct {
 	r:          Request,
-	raw:        mem.Allocator, // thread safe; used by the records server thread
 	a:          mem.Allocator, // the latched arena of this call
 	latch:      ^policy.Latch,
 	effect:     statestep.Effect,
@@ -101,7 +100,7 @@ execute :: proc(r: Request, out: []u8, a: mem.Allocator) -> (n: int, o: Outcome)
 	mem.dynamic_arena_init(&arena, a, a)
 	defer mem.dynamic_arena_destroy(&arena)
 	latch := policy.Latch{backing = mem.dynamic_arena_allocator(&arena)}
-	w := Work{r = r, raw = a, a = policy.latch_allocator(&latch), latch = &latch, effect = .Write}
+	w := Work{r = r, a = policy.latch_allocator(&latch), latch = &latch, effect = .Write}
 	end := run(&w)
 	// A store result built while memory ran out may be silently short.
 	if latch.failed && end.o == .Done {end = NO_MEMORY if w.effect == .Read else LOST}

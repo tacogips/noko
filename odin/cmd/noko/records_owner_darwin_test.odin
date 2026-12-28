@@ -2,7 +2,6 @@
 #+build darwin
 package main
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
@@ -11,7 +10,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import client "../../records/client"
-import service "../../records/client/service"
+import process "../../records/process"
 import owner "../../records/owner"
 
 // These tests run real files in a private 0700 directory under the isolated
@@ -20,22 +19,6 @@ import owner "../../records/owner"
 // test executable is not the noko executable. The descriptor setup, the close of
 // every unrelated descriptor and the handshake are the production code.
 // Fixtures are synthetic. No user store, credential or network is touched.
-
-// Set by tests to run the child in a forked copy without exec.
-ro_inline: proc(args: []string) -> int
-ro_test_wait_for_stop: bool
-
-// Force the parent to close the peers and signal stop before the pump proceeds.
-ro_test_await_stop :: proc(stop: ^service.Stop) -> bool {
-	d := ro_deadline(3000)
-	for intrinsics.atomic_load(&stop.flag) == 0 {
-		if ro_left(d) <= 0 {
-			return false
-		}
-		time.sleep(time.Millisecond)
-	}
-	return true
-}
 
 RO_ALL :: client.Permissions{.Get, .List, .Query, .Set, .Delete, .Page}
 
@@ -325,8 +308,8 @@ ro_test_call :: proc(c: ^client.Client, req: client.Request) -> (client.Result, 
 
 @(test)
 records_owner_process_serves_bound_clients_and_persists :: proc(t: ^testing.T) {
-	ro_inline = ro_test_entry
-	defer ro_inline = nil
+	process.ro_inline = ro_test_entry
+	defer process.ro_inline = nil
 	root := ro_test_root(t)
 	defer ro_test_drop(root)
 	b := ro_test_bindings()
@@ -396,11 +379,11 @@ ro_test_immediate_stop :: proc(t: ^testing.T) {
 	bindings := [3]client.Binding{base[0], base[1], {workflow = "wf-extra", allowed = RO_ALL}}
 	cfg := ro_test_config(root, bindings[:])
 	h: Records_Owner
-	previous := ro_test_wait_for_stop
-	ro_test_wait_for_stop = true
-	defer ro_test_wait_for_stop = previous
+	previous := process.ro_test_wait_for_stop
+	process.ro_test_wait_for_stop = true
+	defer process.ro_test_wait_for_stop = previous
 	start := records_owner_start(&h, cfg)
-	ro_test_wait_for_stop = previous
+	process.ro_test_wait_for_stop = previous
 	testing.expect_value(t, start, Records_Owner_Error.None)
 	if start != .None {
 		return
@@ -432,8 +415,8 @@ ro_test_immediate_stop :: proc(t: ^testing.T) {
 
 @(test)
 records_owner_second_owner_and_wrong_principal_fail_before_serving :: proc(t: ^testing.T) {
-	ro_inline = ro_test_entry
-	defer ro_inline = nil
+	process.ro_inline = ro_test_entry
+	defer process.ro_inline = nil
 	root := ro_test_root(t)
 	defer ro_test_drop(root)
 	b := ro_test_bindings()
@@ -477,8 +460,8 @@ records_owner_second_owner_and_wrong_principal_fail_before_serving :: proc(t: ^t
 
 @(test)
 records_owner_parent_refuses_bad_configuration_before_any_child :: proc(t: ^testing.T) {
-	ro_inline = ro_test_entry
-	defer ro_inline = nil
+	process.ro_inline = ro_test_entry
+	defer process.ro_inline = nil
 	root := ro_test_root(t)
 	defer ro_test_drop(root)
 	b := ro_test_bindings()
@@ -518,8 +501,8 @@ records_owner_parent_refuses_bad_configuration_before_any_child :: proc(t: ^test
 
 @(test)
 records_owner_child_stops_when_the_parent_goes_away :: proc(t: ^testing.T) {
-	ro_inline = ro_test_entry
-	defer ro_inline = nil
+	process.ro_inline = ro_test_entry
+	defer process.ro_inline = nil
 	root := ro_test_root(t)
 	defer ro_test_drop(root)
 	b := ro_test_bindings()
@@ -546,12 +529,12 @@ records_owner_child_stops_when_the_parent_goes_away :: proc(t: ^testing.T) {
 records_owner_stop_kills_and_reaps_a_child_that_ignores_the_bound :: proc(t: ^testing.T) {
 	// A fake child that never answers the handshake. The start times out, the
 	// child is killed and reaped, and no descriptor stays open.
-	ro_inline = proc(_: []string) -> int {
+	process.ro_inline = proc(_: []string) -> int {
 		for {
 			time.sleep(20 * time.Millisecond)
 		}
 	}
-	defer ro_inline = nil
+	defer process.ro_inline = nil
 	root := ro_test_root(t)
 	defer ro_test_drop(root)
 	b := ro_test_bindings()
