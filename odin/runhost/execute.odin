@@ -832,7 +832,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// A durable question source and a monitored run (NOKOHST4) keep the
 	// legacy contract: no ceiling, no instance pin.
 	legacy := s.qplan != nil || req.progress.enabled || req.pause_uncertain
-	effective_limit := req.max_steps if legacy else min(req.max_steps, s.admitted.max_issues)
+	effective_limit := launch_issue_limit(req.max_steps, s.admitted.max_issues, legacy, s.effective_values != nil)
 	kind := Binding_Kind.Ordinary
 	if profile_n > 0 {
 		kind = .Profile

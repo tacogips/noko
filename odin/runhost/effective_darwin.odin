@@ -272,6 +272,14 @@ effective_record_matches_at :: proc(host: i32, device: u64, e: ^Effective_Launch
 	return posix.close(posix.FD(fd)) == .OK && n == e.used && string(bytes) == string(e.record[:e.used])
 }
 
+// Effective compilation has already applied the explicit limit and every
+// ceiling. Applying the argv limit again would mask a wrong compiled budget.
+@(private)
+launch_issue_limit :: proc "contextless" (requested, admitted: u32, legacy, bound: bool) -> u32 {
+	if bound {return admitted}
+	return requested if legacy else min(requested, admitted)
+}
+
 // Bind the compilation bytes to the opened file rather than relying on just
 // the path's two metadata reads. The direct route retains normal symlink
 // resolution; the service has already established private source authority.
@@ -285,7 +293,11 @@ effective_source_snapshot :: proc(
 	copy(raw[:], path)
 	flags: posix.O_Flags = {.CLOEXEC, .NONBLOCK}
 	if private_source {flags += {.NOFOLLOW}}
-	fd := i32(posix.open(cstring(raw_data(raw[:])), flags))
+	fd: i32 = -1
+	for _ in 0..=16 {
+		fd = i32(posix.open(cstring(raw_data(raw[:])), flags))
+		if fd >= 0 || rh_errno()^ != EINTR {break}
+	}
 	if fd < 0 {return {status = .Io}}
 	open := true
 	defer if open {close_fd(fd)}

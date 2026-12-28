@@ -267,7 +267,7 @@ prepare_launch :: proc(req: Request, a: mem.Allocator, values: ^Effective_Launch
 	if qplan == nil {
 		intent.plan_revision, intent.plan_instance, intent.max_issues = ad.revision, ad.instance, ad.max_issues
 	}
-	intent.effective = req.max_steps if intent.legacy else min(req.max_steps, intent.max_issues)
+	intent.effective = launch_issue_limit(req.max_steps, intent.max_issues, intent.legacy, values != nil)
 	entry := fr.plan_step_id(plan, plan.entry)
 	if len(entry) <= len(intent.entry) { intent.entry_len = copy(intent.entry[:], entry) }
 	return intent, ""

@@ -581,7 +581,10 @@ def audit_direct_calls():
         "driver_darwin.odin": {
             "posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})": 1,
             "posix.open(cpath, {.WRONLY, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})": 1},
-        "launch_darwin.odin": {"posix.lstat(cstring(raw_data(buf[:])), &s)": 1},
+        # Only the explicitly selected workflow source uses these path calls.
+        # The opened descriptor is checked against the measured source inode.
+        "launch_darwin.odin": {"posix.stat(path_c, &s)": 1, "posix.lstat(path_c, &s)": 1},
+        "effective_darwin.odin": {"posix.open(cstring(raw_data(raw[:])), flags)": 1},
         "session_history_store_darwin.odin": {"posix.lstat(name, &file)": 1, "posix.lstat(directory, &parent)": 1,
                                               "posix.lstat(name, &st)": 1,
                                               "posix.open(name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})": 1},
