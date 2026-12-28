@@ -89,11 +89,16 @@ open_home :: proc(home: string, info: ^posix.stat_t) -> (i32, Decision) {
 
 @(private)
 open_area :: proc(o: ^Owner, create: bool, home_info, dir_info: ^posix.stat_t) -> (i32, Decision) {
-	cur, result := open_home(o.home, home_info)
-	if result != .Ok {return -1, result}
 	name: [33]u8
 	copy(name[:], o.key)
-	for part in ([]cstring{".noko-web-collection", "v1", cstring(&name[0])}) {
+	return open_private_area(o.home, {".noko-web-collection", "v1", cstring(&name[0])}, create, home_info, dir_info)
+}
+
+@(private)
+open_private_area :: proc(home: string, parts: []cstring, create: bool, home_info, dir_info: ^posix.stat_t) -> (i32, Decision) {
+	cur, result := open_home(home, home_info)
+	if result != .Ok {return -1, result}
+	for part in parts {
 		fd := i32(posix.openat(posix.FD(cur), part, DIR_FLAGS))
 		created := false
 		if fd < 0 && posix.errno() == .ENOENT && create {

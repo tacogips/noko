@@ -1,8 +1,9 @@
 // The request loop (W1 to W5) and the choice of reader.
 package connector_web
 
-import "core:bytes"
 import "core:compress/deflate"
+import "core:bytes"
+import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:time"
@@ -69,7 +70,7 @@ Answer :: struct {
 
 // Everything in a is allocated with context.allocator.
 @(private)
-request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^transport.Cancel) -> (a: Answer, http_status: int, st: Status) {
+request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^transport.Cancel, origin := "") -> (a: Answer, http_status: int, st: Status) {
 	current, admitted := admit_url(first)
 	if admitted != .Ok {return {}, 0, admitted}
 	end := time.tick_add(time.tick_now(), o.timeout)
@@ -127,9 +128,17 @@ request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^t
 			next, joined := join_url(current, location)
 			delete(current)
 			if !joined {return {}, 0, .Bad_Redirect}
+			if origin != "" && !explicit_https(next) {
+				delete(next)
+				return {}, 0, .Bad_Redirect
+			}
 			current, admitted = admit_url(next)
 			delete(next)
 			if admitted != .Ok {return {}, 0, admitted}
+			if origin != "" && url_origin(current) != origin {
+				delete(current)
+				return {}, 0, .Bad_Redirect
+			}
 			continue
 		case 200, 203:
 		case:
@@ -141,7 +150,12 @@ request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^t
 		for f in resp.inner.head.fields {
 			switch {
 			case strings.equal_fold(f.name, "content-type") && a.content_type == "":
-				a.content_type = strings.clone(strings.trim(f.value, " \t"))
+				var_err: mem.Allocator_Error
+				a.content_type, var_err = strings.clone(strings.trim(f.value, " \t"))
+				if var_err != nil {
+					answer_destroy(&a)
+					return {}, 0, .Memory
+				}
 			case strings.equal_fold(f.name, "content-encoding"):
 				gzipped |= strings.equal_fold(strings.trim(f.value, " \t"), "gzip")
 			}
@@ -149,7 +163,9 @@ request :: proc(client: ^transport.Client, first: string, o: Options, cancel: ^t
 		if gzipped {
 			a.body, st = inflate(resp.body, o.max_bytes)
 		} else {
-			a.body = bytes.clone(resp.body)
+			var_err: mem.Allocator_Error
+			a.body, var_err = make([]u8, len(resp.body))
+			if var_err != nil {st = .Memory} else {copy(a.body, resp.body)}
 		}
 		if st != .Ok {
 			answer_destroy(&a)

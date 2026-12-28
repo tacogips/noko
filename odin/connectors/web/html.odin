@@ -133,6 +133,7 @@ Html :: struct {
 	code:                 int,
 	code_open:            bool,
 	link:                 Link,
+	visible_only:         bool,
 	href:                 string, // raw attribute value
 	url:                  [MAX_URL]u8,
 	url_n:                int,
@@ -834,7 +835,7 @@ start_element :: proc(h: ^Html, t: ^Tag) {
 	case "a":
 		close_code(h)
 		close_link(h)
-		if .Href in t.has {h.link, h.href = .Wanted, t.value[.Href]}
+		if !h.visible_only && .Href in t.has {h.link, h.href = .Wanted, t.value[.Href]}
 	case "img":
 		if .Alt in t.has {
 			buf: [MAX_FIELD]u8 = ---
@@ -1085,11 +1086,11 @@ chosen_range :: proc(h: ^Html) -> (from, to: int) {
 }
 
 // Strings of the result are allocated with allocator, which should be an arena.
-html_to_text :: proc(input, base: string, max_chars: int, allocator := context.allocator) -> (e: Extract, st: Status) {
+html_to_text :: proc(input, base: string, max_chars: int, allocator := context.allocator, visible_only := false) -> (e: Extract, st: Status) {
 	h, err := new(Html)
 	if err != nil {return {}, .Memory}
 	defer free(h)
-	h.input, h.allocator = input, allocator
+	h.input, h.allocator, h.visible_only = input, allocator, visible_only
 	h.base_n = copy(h.base[:], base)
 	h.links.allocator = allocator
 	h.out.allocator = context.allocator

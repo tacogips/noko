@@ -34,12 +34,21 @@ render_failure :: proc(out: ^strings.Builder, st: Status, http_status: int) {
 
 @(private)
 render_json :: proc(out: ^strings.Builder, r: ^Result) -> Status {
-	data, err := json.marshal(r^)
+	return render_data(out, r^)
+}
+
+@(private)
+render_data :: proc(out: ^strings.Builder, value: $T) -> Status {
+	data, err := json.marshal(value)
 	if err != nil {return .Memory}
 	defer delete(data)
-	strings.write_string(out, "{\"ok\":true,\"data\":")
+	prefix :: "{\"ok\":true,\"data\":"
+	suffix :: "}\n"
+	if len(out.buf) > max(int) - len(data) - len(prefix) - len(suffix) ||
+	   strings.builder_grow(out, len(out.buf) + len(data) + len(prefix) + len(suffix)) != nil {return .Memory}
+	strings.write_string(out, prefix)
 	strings.write_bytes(out, data)
-	strings.write_string(out, "}\n")
+	strings.write_string(out, suffix)
 	return .Ok
 }
 
