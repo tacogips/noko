@@ -1,3 +1,4 @@
+#+test
 package topicjobs_store
 
 import "core:mem"
