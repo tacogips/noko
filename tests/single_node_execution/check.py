@@ -6,6 +6,7 @@ Every process runs with a cleared environment, a private cwd, temp directory
 and state root. Saved sessions are read back by fresh processes. Standard
 library only.
 """
+import importlib.util
 import json
 import os
 import subprocess
@@ -230,6 +231,16 @@ for spelling in SPELLINGS:
     check(len(set(runs()) - before) == 1, "broken pipe session count")
 
 check((CWD / "sentinel").read_bytes() == b"keep", "unrelated file changed")
+policy_path = Path(__file__).resolve().parents[1] / "node_policy/check.py"
+policy_spec = importlib.util.spec_from_file_location("node_policy", policy_path)
+policy = importlib.util.module_from_spec(policy_spec)
+policy_spec.loader.exec_module(policy)
+policy.cases(BIN, BASE / "node-policy")
+barriers_spec = importlib.util.spec_from_file_location("node_policy_barriers", policy_path.with_name("barriers.py"))
+barriers = importlib.util.module_from_spec(barriers_spec)
+barriers_spec.loader.exec_module(barriers)
+barriers.build_and_check(BIN, BASE / "node-policy-verification")
+
 if FAILS:
     sys.exit(f"{len(FAILS)} of {CHECKED} checks failed")
 print(f"single node execution CLI: {CHECKED} checks passed")

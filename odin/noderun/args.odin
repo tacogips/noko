@@ -22,6 +22,8 @@ Failure :: enum u8 {
 	Sandbox_Options,
 	Invalid_Config,
 	Unsupported,
+	Plugin_Denied,
+	Plugin_Tier,
 	Storage,
 	Out_Of_Memory,
 	Cancelled,
@@ -40,6 +42,8 @@ Option :: enum u8 {
 	Deny_Bin,
 	Max_Tier,
 	Output,
+	Plugins,
+	Authorize_Launch,
 }
 
 NODE_HELP :: "Usage: noko node run [arguments]\nOptions: --variables --mock-scenario --config --env --sandbox --sandbox-options --sandbox-allow-plugin-bin --sandbox-deny-plugin-bin --sandbox-plugin-max-tier --output\n"
@@ -77,6 +81,8 @@ option_name :: proc "contextless" (o: Option) -> string {
 	case .Deny_Bin: return "sandbox-deny-plugin-bin"
 	case .Max_Tier: return "sandbox-plugin-max-tier"
 	case .Output: return "output"
+	case .Plugins: return "plugins"
+	case .Authorize_Launch: return "authorize-launch"
 	}
 	return ""
 }
@@ -173,6 +179,17 @@ parse :: proc(spelling: Spelling, tail: []string, req: ^Request) -> Parsed {
 				break
 			}
 		}
+		if name == "authorize-launch" {
+			if attached {
+				return named_failure(.Invalid_Option, name)
+			}
+			if .Authorize_Launch in req.present {
+				return named_failure(.Duplicate_Option, name)
+			}
+			req.present += {.Authorize_Launch}
+			i += 1
+			continue
+		}
 		if attached {
 			if len(value) == 0 {
 				return {failure = .Invalid_Arguments}
@@ -214,6 +231,9 @@ parse :: proc(spelling: Spelling, tail: []string, req: ^Request) -> Parsed {
 	if !req.has_id {
 		return {failure = .Missing_Id}
 	}
+	if (.Plugins in req.present) != (.Authorize_Launch in req.present) {
+		return {failure = .Unsupported}
+	}
 	return {}
 }
 
@@ -226,7 +246,7 @@ exit_code :: proc "contextless" (f: Failure) -> int {
 	switch f {
 	case .None: return 0
 	case .Invalid_Arguments, .Invalid_Option, .Missing_Value, .Duplicate_Option, .Missing_Id: return 2
-	case .Env_Shape, .Sandbox_Options, .Invalid_Config, .Unsupported: return 2
+	case .Env_Shape, .Sandbox_Options, .Invalid_Config, .Unsupported, .Plugin_Denied, .Plugin_Tier: return 2
 	case .Read_Input, .Invalid_Input, .Variables_Not_Object: return 1
 	case .Storage, .Out_Of_Memory, .Cancelled, .Execution, .Write: return 1
 	}
@@ -250,6 +270,8 @@ message :: proc "contextless" (f: Failure, spelling: Spelling) -> string {
 	case .Sandbox_Options: return "INVALID_EXECUTION: invalid sandbox options"
 	case .Invalid_Config: return "INVALID_EXECUTION: invalid config"
 	case .Unsupported: return "INVALID_EXECUTION: unsupported execution request"
+	case .Plugin_Denied: return "INVALID_EXECUTION: plugin executable is denied by policy"
+	case .Plugin_Tier: return "INVALID_EXECUTION: plugin executable exceeds maximum tier"
 	case .Storage: return "node storage unavailable"
 	case .Out_Of_Memory: return "out of memory"
 	case .Cancelled: return "node execution cancelled"

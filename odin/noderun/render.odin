@@ -35,7 +35,7 @@ put_u64 :: proc(o: ^Out, v: u64) {
 
 // Project a confirmed outcome into `dst`. `bytes` is the verified sink output
 // and is read only for a completed run. A literal is always a JSON string.
-// Pass, sleep and data must parse as an object. The result is all or nothing.
+// Pass, sleep and data require an object. Plugin accepts any JSON value. The result is all or nothing.
 render :: proc(
 	outcome: Outcome, kind: fpl.Node_Kind, id: u64, json_mode: bool, bytes: []u8,
 	dst: []u8, a: mem.Allocator,
@@ -46,15 +46,19 @@ render :: proc(
 	doc: Doc
 	defer json_destroy(&doc)
 	has_object := outcome == .Completed && (kind == .Pass || kind == .Sleep || kind == .Data)
-	if has_object {
+	has_json := has_object || outcome == .Completed && kind == .Plugin
+	if has_json {
+		if kind == .Plugin && len(bytes) > MAX_OUTPUT_BYTES {
+			return 0, .Execution
+		}
 		// A data result nests deeper than an input may: templates embed values.
-		depth := ds.MAX_VALUE_DEPTH if kind == .Data else MAX_DEPTH
+		depth := ds.MAX_VALUE_DEPTH if kind == .Data || kind == .Plugin else MAX_DEPTH
 		switch json_parse(&doc, bytes, a, depth) {
 		case .None:
 		case .Invalid, .Limit: return 0, .Execution
 		case .Out_Of_Memory: return 0, .Out_Of_Memory
 		}
-		if doc.nodes[0].kind != .Object {
+		if has_object && doc.nodes[0].kind != .Object {
 			return 0, .Execution
 		}
 	}
@@ -62,7 +66,7 @@ render :: proc(
 	if json_mode {
 		put_text(&o, `{"output":`)
 	}
-	if has_object {
+	if has_json {
 		put_value(&o, &doc, 0)
 	} else if outcome == .Completed && kind == .Literal {
 		put_string(&o, string(bytes))

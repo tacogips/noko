@@ -8,6 +8,7 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import px ".."
+import reg "../../pluginregistry"
 
 // Zero holds nothing. Do not copy. Release with destroy_step_target.
 Step_Target :: struct {
@@ -15,9 +16,18 @@ Step_Target :: struct {
 	program:       string, // the installed file
 	config, state: string, // STORE/config/PLUGIN and STORE/state/PLUGIN
 	digest:        [32]u8,
+	trust:         Step_Trust,
 	// lifetime: every string and slice above lives in arena.
 	arena:         ^mem.Dynamic_Arena, // allocated with allocator, its blocks too
 	allocator:     mem.Allocator,
+}
+
+// Registry authority and confinement facts observed at admission. Trust is
+// excluded from the target digest and must be compared independently.
+Step_Trust :: struct {
+	tiered:  bool,
+	tier:    reg.Tier,
+	backend: px.Backend,
 }
 
 @(private)
@@ -129,7 +139,11 @@ resolve_scratch :: proc(env: Env, want: px.Step_Want, target: ^Step_Target, allo
 		args              = action.args,
 		timeout_seconds   = action.confine.timeout_seconds,
 	}
-	return keep_step(found, target, allocator)
+	refusal := keep_step(found, target, allocator)
+	if refusal == .None {
+		target.trust = {chosen.record.tiered, chosen.record.tier, action.confine.backend}
+	}
+	return refusal
 }
 
 @(private)

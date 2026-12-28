@@ -32,6 +32,7 @@ Inputs :: struct {
 	docs:        [Field]Doc,
 	present:     bit_set[Field; u8],
 	has_timeout: bool,
+	timeout_ms:  u64,
 }
 
 Prepared :: struct {
@@ -63,20 +64,20 @@ input_failure :: proc "contextless" (f: Field) -> Failure {
 }
 
 @(private)
-positive_u64 :: proc "contextless" (s: string) -> bool {
+positive_u64 :: proc "contextless" (s: string) -> (u64, bool) {
 	v: u64
 	for i in 0 ..< len(s) {
 		c := s[i]
 		if c < '0' || c > '9' {
-			return false
+			return 0, false
 		}
 		d := u64(c - '0')
 		if v > (max(u64) - d) / 10 {
-			return false
+			return 0, false
 		}
 		v = v * 10 + d
 	}
-	return v != 0
+	return v, v != 0
 }
 
 // Decode one input and apply its shape rule. `data` is only borrowed.
@@ -115,10 +116,12 @@ decode_field :: proc(in_: ^Inputs, f: Field, data: []u8, a: mem.Allocator) -> Fa
 		}
 		for c := root.child; c >= 0; c = doc.nodes[c].sibling {
 			n := doc.nodes[c]
-			if n.key != "timeoutMs" || n.kind != .Number || !positive_u64(n.text) {
+			timeout, positive := positive_u64(n.text)
+			if n.key != "timeoutMs" || n.kind != .Number || !positive {
 				return .Sandbox_Options
 			}
 			in_.has_timeout = true
+			in_.timeout_ms = timeout
 		}
 	}
 	return .None
@@ -182,6 +185,9 @@ object_empty :: proc(in_: ^Inputs, f: Field) -> bool {
 // Admission after decoding. The plan is generated only for a supported
 // request. No file, scenario or store is touched here.
 prepare :: proc(req: ^Request, in_: ^Inputs, a: mem.Allocator) -> (p: Prepared, failure: Failure) {
+	if .Plugins in req.present || .Authorize_Launch in req.present {
+		return {}, .Unsupported
+	}
 	kind, known := builtin_of(req.id)
 	if !known {
 		return {}, .Unsupported
