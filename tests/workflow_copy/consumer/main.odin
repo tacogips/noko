@@ -38,7 +38,7 @@ import "core:sys/posix"
 
 State :: struct {
 	what, point, destination: string,
-	stale:                    bool,
+	stale, nested:            bool,
 	owned_calls:              int,
 	// Calls of the Boolean callback while the checked one is supplied.
 	legacy_calls:             int,
@@ -73,11 +73,46 @@ head :: proc(data: rawptr) -> wc.Evidence {
 
 owned :: proc(data: rawptr, tree: []wc.Entry) -> bool {
 	(^State)(data).owned_calls += 1
+	if (^State)(data).nested {
+		old := nested_tree("OLD\n", "prior", "old-empty")
+		current := nested_tree("NEW\n", "current", "new-empty")
+		return wc.same_tree(tree, old[:]) || wc.same_tree(tree, current[:])
+	}
 	if len(tree) != 1 {return false}
 	e := tree[0]
 	return e.path == wc.BUNDLE_FILE && e.kind == .File && !e.executable &&
 		(len(e.bytes) == 0 || string(e.bytes) == "OLD\n" || string(e.bytes) == "NEW\n" ||
 			is_repeated(e.bytes, "OLD\n") || is_repeated(e.bytes, "NEW\n"))
+}
+
+EXECUTABLE := [2]u8{0, 255}
+
+nested_tree :: proc(root, asset, empty: string) -> [8]wc.Entry {
+	// The old-only empty directory sorts between the shared directories
+	// and the root definition under both names.
+	return {
+		{path = "a", kind = .Directory},
+		{path = "a.txt", kind = .File, bytes = transmute([]u8)string("sibling")},
+		{path = "a/x", kind = .File, bytes = transmute([]u8)asset},
+		{path = "bin", kind = .Directory},
+		{path = "bin/tool", kind = .File, executable = true, bytes = EXECUTABLE[:]},
+		{path = empty, kind = .Directory},
+		{path = wc.BUNDLE_FILE, kind = .File, bytes = transmute([]u8)root},
+		{path = "zzz", kind = .File},
+	}
+}
+
+path_boundaries :: proc() {
+	long: [4097]u8
+	for &c in long {c = 'x'}
+	// First component is 254 bytes, the next fifteen are 255, and
+	// the last is one byte for the exact 4096-byte boundary.
+	for i in 0 ..< 16 {long[254 + i * 256] = '/'}
+	must(wc.valid_tree_path(string(long[:4096])))
+	must(!wc.valid_tree_path(string(long[:])))
+	must(wc.valid_tree_path(string(long[255:510])))
+	long[510] = 'x'
+	must(!wc.valid_tree_path(string(long[255:511])))
 }
 
 // The checked callback answers what "prove:NAME" named.
@@ -127,7 +162,7 @@ foreign_leaf :: proc(s: ^State) {
 }
 
 // The file of the bundle inside the one stage beside the destination.
-staged_file :: proc(s: ^State) -> cstring {
+staged_file :: proc(s: ^State, leaf := wc.BUNDLE_FILE) -> cstring {
 	cut := strings.last_index_byte(s.destination, '/')
 	parent := s.destination[:cut]
 	stream := posix.opendir(cpath(parent))
@@ -138,7 +173,7 @@ staged_file :: proc(s: ^State) -> cstring {
 		if item == nil {break}
 		name := string(cstring(rawptr(&item.d_name[0])))
 		if strings.has_prefix(name, ".noko-copy-") {
-			return cpath(parent, "/", name, "/bundle/", wc.BUNDLE_FILE)
+			return cpath(parent, "/", name, "/bundle/", leaf)
 		}
 	}
 	must(false)
@@ -205,6 +240,20 @@ observe :: proc(data: rawptr, point: publisher.Point) -> bool {
 	case "flipold":
 		// After the exchange the stage holds the displaced old bundle.
 		flip(staged_file(s), true)
+	case "nested-swap":
+		asset := staged_file(s, "a/x")
+		if point == .Published || point == .Before_Commit {asset = cpath(s.destination, "/a/x")}
+		aside := cpath(s.destination, ".aside")
+		move(asset, aside)
+		put(asset, "current")
+	case "nested-directory":
+		move(staged_file(s, "a"), cpath(s.destination, ".aside"))
+		private_dir(staged_file(s, "a"))
+		put(staged_file(s, "a/x"), "current")
+	case "nested-extra":
+		put(staged_file(s, "a/extra"), "foreign")
+	case "nested-old":
+		flip(staged_file(s, "a/x"), false)
 	case "strand":
 		// A stranger's file in the destination parent, then a failure.
 		put(cpath(s.destination[:strings.last_index_byte(s.destination, '/')], "/unexpected"), "x")
@@ -283,6 +332,10 @@ consume :: proc() {
 	state := State{destination = args[1]}
 	budget := Budget{left = max(int), backing = context.allocator}
 	action := args[2]
+	if strings.has_prefix(action, "nested+") {
+		state.nested = true
+		action = action[len("nested+"):]
+	}
 	if action != "none" {
 		colon := strings.index_byte(action, ':')
 		must(colon > 0)
@@ -293,6 +346,7 @@ consume :: proc() {
 			budget.left, state.what, state.point = n, "", ""
 		}
 		if state.what == "fault" {set_fault(state.point)}
+		if state.what == "limits" {path_boundaries()}
 	}
 	forbidden: [1]publisher.Identity
 	count := 0
@@ -325,6 +379,23 @@ consume :: proc() {
 	case "empty":
 		fresh = nil
 	}
+	nested := nested_tree("NEW\n", "current", "new-empty")
+	if state.nested && state.what == "invalid" {
+		switch state.point {
+		case "order": nested[0], nested[1] = nested[1], nested[0]
+		case "alias":
+			nested[1].path = "A"
+			nested[0], nested[1] = nested[1], nested[0]
+		case "parent": nested[2].path = "a/b/x"
+		case "prefix": nested[2].path = "a.txt/x"
+		case "dot": nested[2].path = "a/.."
+		case "separator": nested[2].path = "a//x"
+		case "other": nested[2].kind = .Other
+		case "mode": nested[0].executable = true
+		case "content": nested[0].bytes = nested[1].bytes
+		case: must(false)
+		}
+	}
 	checked := state.what == "prove"
 	tree := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = fresh}}
 	request := publisher.Request {
@@ -335,6 +406,7 @@ consume :: proc() {
 		forbidden = forbidden[:count],
 		host = {data = &state, head = head, owned = owned, observe = observe},
 	}
+	if state.nested {request.tree = nested[:]}
 	if checked {
 		request.host.owned = claim_all
 		request.host.prove = prove

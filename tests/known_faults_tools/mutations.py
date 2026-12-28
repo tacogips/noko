@@ -94,6 +94,39 @@ def budget(copy):
               copy)
 
 
+def bundle_asset(copy):
+    """Build the real linked CLI, then drive only the independent inventory oracle."""
+    for name in ("ir", "quint-odin"):
+        link = copy / name
+        if not link.is_symlink():
+            link.symlink_to(ROOT / name)
+    builds = copy / ".raven"
+    builds.mkdir(mode=0o700, exist_ok=True)
+    binary = builds / "noko"
+    work = scratch(copy)
+    label = "original" if work.name == "0" else "mutant"
+    logs = Path(os.environ.get("RAVEN_RUN_DIR", str(copy.parent)))
+    build_log = logs / f"workflow-copy-m5-{label}-build.log"
+    code, out = sh(["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,workflowcopy,cliargs",
+                    *check_modes.plain(), f"-out:{binary}"], copy)
+    build_log.write_text(out)
+    print(f"M5 {label} build exit {code}: {build_log}", flush=True)
+    if code != 0:
+        return code, "BUILD FAILED " + out
+    home = work / "home"
+    home.mkdir(mode=0o700)
+    code, out = sh([sys.executable, "-B", "tests/workflow_copy/check.py", "--only", "bundle_asset", binary], copy,
+                   {"TMPDIR": str(work), "TMP": str(work), "TEMP": str(work), "HOME": str(home),
+                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local")})
+    check_log = logs / f"workflow-copy-m5-{label}-oracle.log"
+    check_log.write_text(out)
+    print(f"M5 {label} oracle exit {code}: {check_log}", flush=True)
+    if code != 0 and (code != 1 or "published bundle for exact inventory comparison" not in out.splitlines()
+                      or out.splitlines()[-1] != "AssertionError: bundle mismatch: missing z/sub/asset.bin"):
+        return code, "ORACLE FAILED " + out
+    return code, out
+
+
 # name, file, old, new, check, the text its failure must show
 CONTROLS = [
     ("M1 the runner requires a step", "odin/connectors/gmail/replay/main.odin",
@@ -105,6 +138,9 @@ CONTROLS = [
      "if size > max_bytes - used {", "if false && size > max_bytes - used {", budget, "'521'"),
     ("M4 get ignores the encoded size", "odin/cache/ops_darwin.odin",
      "return bounded(out^, max_bytes)", "return .None", budget, "exit 0 want 1"),
+    ("M5 export drops the last inventory entry", "odin/cmd/noko/workflow_copy_darwin.odin",
+     "tree = tree,", "tree = tree[:len(tree) - 1],", bundle_asset,
+     "AssertionError: bundle mismatch: missing z/sub/asset.bin"),
 ]
 
 
@@ -133,7 +169,7 @@ def main():
             return "%s: the unedited copy fails\n%s" % (name, out[-1500:])
         source.write_text(text.replace(old, new))
         code, out = check(copy)
-        if code == 0 or "BUILD FAILED" in out or "TRACES FAILED" in out or reason not in out:
+        if code == 0 or "BUILD FAILED" in out or "TRACES FAILED" in out or "ORACLE FAILED" in out or reason not in out:
             return "%s: not caught for its reason (rc=%d)\n%s" % (name, code, out[-1500:])
         print("caught " + name, flush=True)
         shutil.rmtree(copy, ignore_errors=True)

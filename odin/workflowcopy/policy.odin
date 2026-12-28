@@ -3,7 +3,7 @@
 // borrowed bytes. It opens nothing, reads no catalog and starts nothing.
 package workflowcopy
 
-// The one file of an exported bundle. The catalog exposes no other durable file.
+// The root definition of an exported bundle.
 BUNDLE_FILE :: "workflow.json"
 MAX_PATH_BYTES :: 1024
 MAX_COMPONENT_BYTES :: 255
@@ -55,6 +55,83 @@ Entry :: struct {
 	kind:       Entry_Kind,
 	executable: bool,
 	bytes:      []u8,
+}
+
+MAX_TREE_ENTRIES :: 512
+MAX_TREE_DEPTH :: 32
+MAX_TREE_PATH :: 4096
+BUNDLE_MAGIC :: "noko-bundle-1"
+BUNDLE_FRAME_BYTES :: 100
+
+valid_component :: proc(part: string) -> bool {
+	if len(part) < 1 || len(part) > MAX_COMPONENT_BYTES || part == "." || part == ".." {return false}
+	for c in transmute([]u8)part {
+		if c < 32 || c > 126 || c == '/' || c == '\\' {return false}
+	}
+	return true
+}
+
+// The offset of the basename, zero for a root entry.
+basename_offset :: proc(path: string) -> int {
+	for i := len(path) - 1; i >= 0; i -= 1 {
+		if path[i] == '/' {return i + 1}
+	}
+	return 0
+}
+
+valid_tree_path :: proc(path: string) -> bool {
+	if len(path) > MAX_TREE_PATH {return false}
+	start, depth := 0, 0
+	for i in 0 ..= len(path) {
+		if i < len(path) && path[i] != '/' {continue}
+		depth += 1
+		if depth > MAX_TREE_DEPTH || !valid_component(path[start:i]) {return false}
+		start = i + 1
+	}
+	return true
+}
+
+@(private)
+fold_equal :: proc(a, b: string) -> bool {
+	if len(a) != len(b) {return false}
+	for i in 0 ..< len(a) {
+		x, y := a[i], b[i]
+		if x >= 'A' && x <= 'Z' {x += 32}
+		if y >= 'A' && y <= 'Z' {y += 32}
+		if x != y {return false}
+	}
+	return true
+}
+
+// Checks the canonical order and explicit ancestry. Returns the body size
+// with bounded arithmetic. The caller accounts for the keyed frame or legacy file.
+tree_body_size :: proc(tree: []Entry) -> (int, bool) {
+	if len(tree) < 1 || len(tree) > MAX_TREE_ENTRIES {return 0, false}
+	size := len(BUNDLE_MAGIC) + 4
+	for e, i in tree {
+		if !valid_tree_path(e.path) || (i > 0 && tree[i - 1].path >= e.path) {return 0, false}
+		base := basename_offset(e.path)
+		parent := base == 0
+		for previous in tree[:i] {
+			if fold_equal(previous.path, e.path) {return 0, false}
+			if base > 0 && previous.path == e.path[:base - 1] && previous.kind == .Directory {parent = true}
+		}
+		if !parent {return 0, false}
+		charge := 10 + len(e.path)
+		switch e.kind {
+		case .File:
+			if len(e.bytes) > MAX_DEFINITION_BYTES {return 0, false}
+			charge += 32 + len(e.bytes)
+		case .Directory:
+			if e.executable || len(e.bytes) != 0 {return 0, false}
+		case .Other:
+			return 0, false
+		}
+		// A legacy singleton can use the full file budget.
+		if charge > MAX_DEFINITION_BYTES + MAX_TREE_PATH + 64 - size {return 0, false}
+		size += charge
+	}
+	return size, true
 }
 
 // Both trees are sorted by path without repeats. Every field and byte matches.
