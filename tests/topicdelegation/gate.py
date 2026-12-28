@@ -14,6 +14,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import native_tests  # noqa: E402
+from turn_proposals import model as turn_model, mutations as turn_mutations  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workboard"
@@ -94,6 +95,9 @@ def main():
     host = ["odin/cmd", "odin/flowrun", "odin/adapter", "vendor/miko"]
     pure = ["odin/workboard/store", "odin/workcli", *host]
     boundary("workboard", "odin/workboard", forbid=pure)
+    boundary("turnproposal", "odin/turnproposal", forbid=[*pure, "odin/workboard", "odin/catalog"])
+    boundary("turnproposal-replay", ROOT / "tests/turn_proposals/replay",
+             require_=["odin/turnproposal", "odin/workboard", "vendor/raven/quint-odin"], forbid=pure)
     boundary("workplan", "odin/workplan", require_=["odin/workboard"], forbid=pure)
     boundary("store", "odin/workboard/store", require_=["odin/workboard", "odin/topics/store"],
              forbid=["odin/workcli", *host])
@@ -164,6 +168,8 @@ def main():
         run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
         controls[mutant] = {"witness": witness, "minimized": str(minimized.relative_to(ROOT))}
 
+    turn_model.check(run, evidence, work)
+
     # Real executables over private stores, debug and optimized.
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         noko, forge = work / f"noko-{mode}", work / f"forge-{mode}"
@@ -174,6 +180,16 @@ def main():
         cuts = work / f"cuts-{mode}"
         run("build-cuts-" + mode, ["odin", "build", TESTS / "cuts", "-vet", f"-o:{mode}", *extra, f"-out:{cuts}"])
         run("cli-" + mode, [sys.executable, "-B", TESTS / "check.py", noko, forge, cuts], env=replay_env)
+        consumer = work / f"turn-catalog-{mode}"
+        run("turn-build-consumer-" + mode, ["odin", "build", ROOT / "tests/definition_edits/consumer", "-vet",
+                                           f"-o:{mode}", *extra, f"-out:{consumer}"])
+        probe = work / f"turn-noko-{mode}"
+        run("turn-build-probe-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", "-vet-packages:main",
+                                        f"-o:{mode}", *extra, "-define:NOKO_CATALOG_DURABILITY_PROBE=true", f"-out:{probe}"])
+        run("turn-cli-" + mode, [sys.executable, "-B", ROOT / "tests/turn_proposals/check.py", "local",
+                                evidence, probe, forge, consumer], env=replay_env)
+        if mode == "none":
+            turn_mutations.check(run, evidence, work, probe, forge, consumer)
 
     summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS, "controls": controls}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))

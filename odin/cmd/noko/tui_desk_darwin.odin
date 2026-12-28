@@ -13,6 +13,7 @@ import runhome "../../runhome"
 import host "../../runhost"
 import runstore "../../runstore"
 import tp "../../topics"
+import turn "../../turnproposal"
 import topicstore "../../topics/store"
 import tui "../../tui"
 import tc "../../tuicontrol"
@@ -48,6 +49,7 @@ Desk_Cli :: struct {
 	ended:   map[u64]bool,
 	// lifetime: owned by tui_desk_main, which frees it after the session.
 	report:  ^host.Report,
+	turn_review: Desk_Turn_Review,
 }
 
 tui_desk_claims :: proc(word: string) -> bool {
@@ -156,6 +158,7 @@ tui_desk_main :: proc(args: []string) -> int {
 			permitted = len(rest) > 0,
 			list = desk_list,
 			detail = desk_detail,
+			clear_detail = desk_clear_turn_review,
 			act = desk_act,
 			command = desk_command,
 			unix_now = desk_unix_now,
@@ -336,6 +339,7 @@ desk_approvals :: proc(cli: ^Desk_Cli, out: ^[dynamic]tui.Desk_Row, a: mem.Alloc
 			created  = p.created_at,
 			// Invalid text would not be shown as it is stored.
 			eligible = p.whole && utf8.valid_string(p.preview),
+			hold_detail = turn.id_valid(p.id),
 		}
 		if _, e := append(out, row); e != nil {return}
 	}
@@ -472,10 +476,48 @@ desk_turn_detail :: proc(id: string, a: mem.Allocator) -> (text: string, ok: boo
 	)
 }
 
+Desk_Turn_Review :: struct {
+	id: [len(turn.ID_PREFIX) + 64]u8,
+	review: [64]u8,
+	topic: wb.Topic_ID,
+	task: wb.Task_ID,
+	version, revision: u64,
+	held: bool,
+}
+
+@(private)
+desk_turn_board :: proc(root: string) -> (string, bool) {
+	path, err := strings.concatenate({root, "/turn-board"}, context.temp_allocator)
+	return path, err == nil
+}
+
+@(private)
+desk_turn_review_detail :: proc(cli: ^Desk_Cli, root, id: string, a: mem.Allocator) -> (string, bool) {
+	path, ok := desk_turn_board(root)
+	if !ok {return "", false}
+	row, err := turn_local_read(path,id)
+	if err != .None || row.proposal.status != .Pending {return "no longer open", false}
+	b := &row.binding
+	if !utf8.valid_string(b.preview) || strings.contains(b.preview,"\x00") {return "it cannot be read", false}
+	topic, topic_ok := wb.topic_make(b.topic)
+	task, task_ok := turn.positive_counter(b.task)
+	version, version_ok := turn.positive_counter(b.board_version)
+	revision, revision_ok := turn.positive_counter(b.task_revision)
+	if !(topic_ok && task_ok && version_ok && revision_ok) {return "it cannot be read", false}
+	detail, shown := desk_join(a, "drone ", b.drone, "\nproposal ", id, "\nreview ", b.review, "\n\n", b.preview)
+	if !shown {return "", false}
+	held := Desk_Turn_Review{topic = topic, task = wb.Task_ID(task), version = u64(version), revision = u64(revision), held = true}
+	copy(held.id[:],id)
+	copy(held.review[:],b.review)
+	cli.turn_review = held
+	return detail, true
+}
+
 @(private = "file")
 desk_approval_detail :: proc(cli: ^Desk_Cli, id: string, a: mem.Allocator) -> (text: string, ok: bool) {
 	buf: [approot.MAX_PATH]u8
 	root := desk_app_root(cli, buf[:]) or_return
+	if turn.id_valid(id) {return desk_turn_review_detail(cli,root,id,a)}
 	proposals, _, _, why := workstore.proposal_list_store(root, desk_unix_now(), a)
 	if why != .None {return "it cannot be read", false}
 	for p in proposals {
@@ -508,8 +550,15 @@ desk_question_detail :: proc(cli: ^Desk_Cli, row: tui.Desk_Row, a: mem.Allocator
 }
 
 @(private = "file")
+desk_clear_turn_review :: proc(user: rawptr) {
+	cli := (^Desk_Cli)(user)
+	cli.turn_review = {}
+}
+
+@(private = "file")
 desk_detail :: proc(user: rawptr, row: tui.Desk_Row, a: mem.Allocator) -> (text: string, ok: bool) {
 	cli := (^Desk_Cli)(user)
+	cli.turn_review = {}
 	switch row.kind {
 	case .Turn: return desk_turn_detail(row.id, a)
 	case .Approval: return desk_approval_detail(cli, row.id, a)
@@ -536,6 +585,23 @@ desk_decide :: proc(cli: ^Desk_Cli, id: string, decision: wb.Proposal_Decision) 
 	buf: [approot.MAX_PATH]u8
 	root, located := desk_app_root(cli, buf[:])
 	if !located {return .Failed}
+	held := cli.turn_review
+	cli.turn_review = {}
+	if turn.id_valid(id) {
+		if !held.held || string(held.id[:]) != id {return .Gone}
+		path, ok := desk_turn_board(root)
+		if !ok {return .Failed}
+		verb: Turn_Verb = .Confirm if decision == .Approve else .Dismiss
+		call := Turn_Call{scope = {verb = verb, store = path, proposal = id, review = string(held.review[:]),
+		                           topic = held.topic, task = held.task, version = held.version, revision = held.revision}}
+		turn_apply(&call)
+		#partial switch call.err {
+		case .None: return .Ok
+		case .Already_Decided, .Not_Found, .Expired, .Invalid_Proposal: return .Gone
+		case .Busy: return .Busy
+		}
+		return .Failed
+	}
 	outcome := workstore.proposal_decide_store(root, id, decision, desk_unix_now())
 	#partial switch outcome.err {
 	case .None: return .Ok

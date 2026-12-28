@@ -53,6 +53,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 import refusal  # noqa: E402
 import owned  # noqa: E402
 import store_snapshot  # noqa: E402
+import check_modes  # noqa: E402
+from turn_proposals.check import concurrent_decisions  # noqa: E402
 from store_snapshot import tree  # noqa: E402
 import race_verdict  # noqa: E402
 from race_verdict import parse  # noqa: E402
@@ -668,6 +670,16 @@ def usage_and_help(binary, label):
 
 def main():
     store_snapshot.controls(RUN)
+    if not REFUSALS_ONLY:
+        turn_forge, turn_catalog = RUN / "turn-forge", RUN / "turn-catalog"
+        for package, binary in ((ROOT / "tests/topicdelegation/forge", turn_forge),
+                                (ROOT / "tests/definition_edits/consumer", turn_catalog)):
+            args = ["odin", "build", package, "-vet", check_modes.tool(), f"-out:{binary}"]
+            with (RUN / (binary.name + "-build.log")).open("w") as log:
+                print(args, file=log, flush=True)
+                result = subprocess.run(args, stdout=log, stderr=subprocess.STDOUT, timeout=1800)
+                print("exit", result.returncode, file=log, flush=True)
+                result.check_returncode()
     for binary in BINARIES:
         label = binary.parent.name
         print(f"== {label}: {binary}", flush=True)
@@ -679,6 +691,7 @@ def main():
         refusals(binary, label)
         expiry(binary, label)
         race(binary, label)
+        concurrent_decisions(RUN, binary, turn_forge, turn_catalog)
     # No host output carried a bearer, a request, a signature or a store path.
     for secret, produced in LEAKS:
         check(secret not in produced, "a bearer token leaked into host output")

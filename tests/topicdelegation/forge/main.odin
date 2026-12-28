@@ -48,6 +48,15 @@ main :: proc() {
 		}
 		return
 	}
+	if len(args) == 4 && args[1] == "sign-wire" {
+		priv, _ := key_of(u8(number(args[2])))
+		wire, err := hex.decode(transmute([]u8)args[3], context.temp_allocator)
+		if err != nil || len(wire) == 0 {fail("wire")}
+		sig: wb.Signature
+		ed25519.sign(&priv, wire, sig[:])
+		fmt.println(string(hex.encode(sig[:], context.temp_allocator)))
+		return
+	}
 	if len(args) < 3 || args[1] != "sign" {fail("usage")}
 	priv, pub := key_of(u8(number(args[2])))
 	req: wb.Request

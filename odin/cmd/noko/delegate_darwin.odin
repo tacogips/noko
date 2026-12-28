@@ -18,6 +18,7 @@ import flowrun "../../flowrun"
 import mc "../../modelconfig"
 import pdfcli "../../pdfcli"
 import wb "../../workboard"
+import turn "../../turnproposal"
 import "base:intrinsics"
 import "base:runtime"
 import "core:crypto"
@@ -52,7 +53,7 @@ Slot :: struct {
 	running:  bool,
 }
 
-@(private = "file")
+@(private)
 out_line :: proc(text: string) -> bool {
 	return pdfcli.write_all(.Out, text)
 }
@@ -315,7 +316,7 @@ usage_message :: proc(u: delegate.Usage) -> string {
 	return "invalid send arguments"
 }
 
-@(private = "file")
+@(private)
 usage_failure :: proc(message: string) -> int {
 	err_line("noko: usage: ", message)
 	err_line("Try: noko send --help")
@@ -324,6 +325,7 @@ usage_failure :: proc(message: string) -> int {
 
 delegate_send_main :: proc(args: []string) -> int {
 	flowrun.native_ignore_sigpipe()
+	if len(args) > 0 && args[0] == "--turn-proposal" {return turn_main(args[1:])}
 	command, usage, unsupported := delegate.parse_send(args)
 	if usage != .None {return usage_failure(usage_message(usage))}
 	switch unsupported {
@@ -402,8 +404,8 @@ now_ms :: proc() -> i64 {
 	return time.to_unix_nanoseconds(time.now()) / 1_000_000
 }
 
-@(private = "file")
-launch :: proc(q: delegate.Launch_Request) -> int {
+@(private)
+launch :: proc(q: delegate.Launch_Request, proposal: ^Turn_Call = nil) -> int {
 	if !adapter.prompt_valid(q.text, "") {return usage_failure("the task text is empty or too long")}
 	route, routed := model_route(q.agent)
 	if !routed {return usage_failure(usage_message(.Unsupported_Agent))}
@@ -497,7 +499,7 @@ launch :: proc(q: delegate.Launch_Request) -> int {
 	if hosted {
 		return send_hosted(&s, h, q, record, launch_data, grant)
 	}
-	return send_direct(&s, h, q, record, launch_data, grant)
+	return send_direct(&s, h, q, record, launch_data, grant, proposal)
 }
 
 @(private = "file")
@@ -542,6 +544,7 @@ send_direct :: proc(
 	record: dstore.Record,
 	l: dstore.Launch,
 	grant: dstore.Launch_Grant,
+	proposal: ^Turn_Call,
 ) -> int {
 	slot: Slot
 	buffer: [64]u8
@@ -556,6 +559,10 @@ send_direct :: proc(
 		}
 		dstore.lock_release(&slot.lock)
 		return launch_topic_refusal(inserted.reason)
+	}
+	if proposal != nil {
+		proposal.admission = turn.Digest(wb.sha256(transmute([]u8)evidence))
+		copy(proposal.drone[:], record.id)
 	}
 	announce(record, q.format)
 	warn_shared(shared, record.working_dir)
@@ -594,6 +601,14 @@ send_direct :: proc(
 	}
 	if r.state != previous {print_progress(r, q.format)}
 	if signalled {return interrupted(id, q.format)}
+	if proposal != nil && r.state == .Completed {
+		if !started || r.cancel_requested || flowrun.darwin_cancelled(nil) {
+			return turn_failure(.Invalid_Proposal)
+		}
+		turn_with_live(proposal, false)
+		if proposal.err != .None {return turn_failure(proposal.err)}
+		return turn_print(proposal)
+	}
 	return print_result(s, r, q.format)
 }
 
