@@ -22,9 +22,15 @@ shipped_table_is_valid :: proc(t: ^testing.T) {
 		testing.expect(t, web_row.any_host && !web_row.local && !web_row.configured_host)
 		testing.expect(t, len(web_row.hosts) == 0 && len(web_row.credential_hosts) == 0)
 		testing.expect(t, web_row.credential_header == "" && web_row.credential_prefix == "")
-		if testing.expect_value(t, len(web_row.operations), 3) {
+		if testing.expect_value(t, len(web_row.operations), 9) {
 			for id, i in ([]string{"fetch", "feed", "collect"}) {
 				testing.expect_value(t, web_row.operations[i], Operation{id, .Read, "public_web"})
+			}
+			for op, i in ([]Operation{
+				{"rest_get", .Read, "public_web"}, {"rest_write", .Write, "web_mutate"}, {"rest_delete", .Delete, "web_mutate"},
+				{"strategy_read", .Read, "public_web"}, {"strategy_save", .Write, "web_strategy_local"}, {"strategy_model", .Send, "web_model_input"},
+			}) {
+				testing.expect_value(t, web_row.operations[3 + i], op)
 			}
 		}
 	}

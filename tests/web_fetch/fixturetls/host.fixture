@@ -1,0 +1,26 @@
+#+build darwin
+package main
+
+import "core:mem/virtual"
+import "core:os"
+import transport "../../connectors/transport"
+import web "../../connectors/web"
+import fixturetls "../../../tests/web_fetch/fixturetls"
+
+@(private)
+web_fixture_main :: proc(args: []string, host: web.Host) -> int {
+	path_buffer: [4096]u8
+	path, err := os.lookup_env(path_buffer[:], "NOKO_WEB_TEST_WIRE")
+	if err != nil || path == "" {return 70}
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {return 70}
+	defer virtual.arena_destroy(&arena)
+	config: fixturetls.Config
+	if !fixturetls.load(path, &config, virtual.arena_allocator(&arena)) {return 70}
+	wire: fixturetls.Wire
+	client: transport.Client
+	defer fixturetls.destroy(&wire)
+	if !fixturetls.open(&wire, &config, &client) {return 70}
+	defer transport.client_close(&client)
+	return web.process_main(args, host, &client)
+}

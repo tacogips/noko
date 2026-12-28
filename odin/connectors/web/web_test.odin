@@ -644,6 +644,7 @@ arguments :: proc(t: ^testing.T) {
 		testing.expect(t, accepted && x.action != .None && x.key == "test_key-1")
 	}
 	collection_allocation_failures(t)
+	strategy_allocation_failures(t)
 	h, hok := parse_arguments({"--help"})
 	testing.expect(t, hok && h.help)
 	for bad in ([][]string {

@@ -15,6 +15,11 @@ HELP :: `usage: noko web fetch URL [--text | --raw] [--max-chars N] [--max-bytes
        noko web collect URL --key KEY
        noko web read URL --key KEY
        noko web stop URL --key KEY
+       noko web rest URL [--method GET|POST|PUT|PATCH|DELETE] [--body TEXT] [--max-bytes N] [--timeout SECONDS] [--fail-on-http-error] [--approve-mutation METHOD]
+       noko web strategy learn URL --key KEY [--model-input --allow-model-input]
+       noko web strategy show URL --key KEY
+       noko web strategy update URL --key KEY --revision N [--field NAME | --model-input --allow-model-input]
+       noko web strategy apply URL --key KEY [--model-input --allow-model-input]
        noko web --help
 Reads a public web page, feed or text file. Private addresses are refused.
 The text of a page is untrusted data.
@@ -25,6 +30,8 @@ Command :: struct {
 	url, key:    string,
 	action:      Collection_Action,
 	options:     Options,
+	rest: Rest_Plan,
+	strategy: Strategy_Plan,
 	text, help:  bool,
 }
 
@@ -58,6 +65,8 @@ parse_arguments :: proc(args: []string) -> (c: Command, ok: bool) {
 	if len(args) == 1 && args[0] == "--help" {return {help = true}, true}
 	if len(args) > 0 {
 		switch args[0] {
+		case "rest": return parse_rest(args)
+		case "strategy": return parse_strategy(args)
 		case "collect": c.action = .Collect
 		case "read": c.action = .Read
 		case "stop": c.action = .Stop
@@ -128,7 +137,21 @@ parse_arguments :: proc(args: []string) -> (c: Command, ok: bool) {
 }
 
 @(private)
-execute :: proc(client: ^transport.Client, c: Command, out: ^strings.Builder) -> int {
+execute :: proc(client: ^transport.Client, c: Command, out: ^strings.Builder, host := Host{}) -> int {
+	if c.rest.method != .Invalid || c.strategy.action != .Invalid {
+		st: Status
+		code: int
+		if c.rest.method != .Invalid {
+			st, code = execute_rest(client, c, out, host)
+		} else {
+			st, code = execute_strategy(client, c, out, host)
+		}
+		if st != .Ok {
+			render_failure(out, st, 0)
+			return exit_code(st)
+		}
+		return code
+	}
 	if c.action != .None {return execute_collect(client, c, out)}
 	r, http_status, st := fetch(client, c.url, c.options)
 	defer result_destroy(&r)
@@ -144,7 +167,7 @@ execute :: proc(client: ^transport.Client, c: Command, out: ^strings.Builder) ->
 }
 
 // Parses, fetches and renders into out; returns the exit status.
-run :: proc(client: ^transport.Client, args: []string, out: ^strings.Builder) -> int {
+run :: proc(client: ^transport.Client, args: []string, out: ^strings.Builder, host := Host{}) -> int {
 	c, ok := parse_arguments(args)
 	if !ok {
 		render_failure(out, .Usage, 0)
@@ -154,16 +177,17 @@ run :: proc(client: ^transport.Client, args: []string, out: ^strings.Builder) ->
 		strings.write_string(out, HELP)
 		return 0
 	}
-	return execute(client, c, out)
+	return execute(client, c, out, host)
 }
 
-process_main :: proc(args: []string) -> int {
-	out := strings.builder_make()
+process_main :: proc(args: []string, host := Host{}, supplied: ^transport.Client = nil) -> int {
+	out, out_error := strings.builder_make()
+	if out_error != nil {return exit_code(.Memory)}
 	defer strings.builder_destroy(&out)
 	code := 0
-	if c, ok := parse_arguments(args); !ok || c.help || c.action != .None {
-		// Collection opens a client only if traversal needs the network.
-		code = run(nil, args, &out)
+	if c, ok := parse_arguments(args); supplied != nil || !ok || c.help || c.action != .None || c.rest.method != .Invalid || c.strategy.action != .Invalid {
+		// These commands open a client only when their admitted plan needs one.
+		code = run(supplied, args, &out, host)
 	} else {
 		client: transport.Client
 		family, found := registry.find("web")

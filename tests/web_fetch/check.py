@@ -441,10 +441,14 @@ def shipped(c):
     equal(sorted(os.listdir(home)), [], "refused collection leaves HOME empty")
 
 
+from strategies import shipped_strategies, web_model_grant, web_rest_bound, web_strategy_reopen  # noqa: E402
+
+
 FETCH_CASES = [page, address_refused, redirect_private, redirects, redirect_limit, upgrade, sizes, time_,
                charsets, types, feeds, marks]
 CASES = [*FETCH_CASES, shipped, index_public_collect, web_collect_checkpoint, collection_bounds,
-         collection_cuts, collection_stop, collection_scope, collection_corruption]
+         collection_cuts, collection_stop, collection_scope, collection_corruption,
+         web_rest_bound, web_strategy_reopen, web_model_grant, shipped_strategies]
 
 
 def run_cases(driver, noko, directory, names=None):
