@@ -488,6 +488,7 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	}
 	remaining, ok := runner_remaining(rn)
 	if !ok {
+		if job.step_timeout_ms != 0 {job.nonlaunch = true}
 		job_complete(job, .Timed_Out, nil)
 		return
 	}
@@ -495,6 +496,7 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 		ctx       = job,
 		requested = job_cancel_requested,
 	}
+	if job.step_timeout_ms != 0 {remaining = min(remaining, job.step_timeout_ms)}
 	if job.turn_ms != 0 {
 		remaining = min(remaining, job.turn_ms)
 	}

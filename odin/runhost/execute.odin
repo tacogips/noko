@@ -38,6 +38,9 @@ Session :: struct {
 	// borrows it in a root.
 	targets:     [dynamic][32]u8,
 	admitted:    Admitted,
+	effective_values: ^Effective_Launch, // borrowed from launch or reopened_effective
+	reopened_effective: Effective_Launch,
+	effective_wait_probed: bool, // used only in the driver build
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
 	source:      []u8, // exact create-path snapshot bytes, freed after staging
 	source_backing: []u8,
@@ -306,7 +309,7 @@ execute_catalog :: proc(req: Request, host: ^Catalog_Host, platform: Platform, a
 execute_with_host :: proc(
 	req: Request, platform: Platform, cat: ^Catalog_Host, a: mem.Allocator, out: ^Report,
 	guard: ^Control_Guard, observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
-	call: ^Call_Frame = nil,
+	call: ^Call_Frame = nil, effective: ^Effective_Launch = nil,
 ) -> int {
 	out^ = {}
 	out.kind = .None
@@ -329,6 +332,7 @@ execute_with_host :: proc(
 	s.guard = guard
 	s.observer = observer
 	s.typed = typed
+	s.effective_values = effective
 	if call != nil {s.calls = {tree = call.tree, frame = call}}
 	s.expected = expected
 	s.root_fd = -1
@@ -400,6 +404,7 @@ cleanup_session :: proc(s: ^Session) -> (released: bool) {
 	if s.calls.frame == nil && s.calls.tree != nil && sync.atomic_load(&s.calls.tree.cleanup_failed) {
 		s.cleanup_failed = true
 	}
+	effective_release(&s.reopened_effective)
 	// The command and step slots are only borrowed by joined workers.
 	command_release(s)
 	container_release(s)
@@ -512,6 +517,7 @@ make_pool :: proc(s: ^Session, start_ms: u64, budget_ms: u64) -> bool {
 	if !fr.effect_pool_create(pool, s.a, s.identity.run_id, start_ms, budget_ms, session_clock_now, &s.clock_ctx, session_clock_sample) {
 		return false
 	}
+	if s.effective_values != nil {effective_configure_pool(s)}
 	return true
 }
 
@@ -570,6 +576,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		}
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
 		ad, acode = admit_source_inputs(s.source, input_view(&s.req.inputs), supplied, s.a)
+	} else if s.effective_values != nil {
+		ad, acode = admit_effective(s.source, s.effective_values, supplied, s.a)
 	} else {
 		if s.calls.frame != nil {
 			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
@@ -785,45 +793,6 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		s.http = h
 		s.http_on = true
 	}
-	if !make_pool(s, now, req.deadline_ms) {
-		report_error(out, "out_of_memory")
-		return
-	}
-	ist := acquire_owner(s)
-	if ist.reason != .None {
-		set_store_error(out, ist.reason, ist.phase)
-		return
-	}
-	idname := id_hex(req.run_id)
-	hname_arr: [18]u8
-	copy(hname_arr[:2], "h-")
-	copy(hname_arr[2:], idname[:])
-	hname := string(hname_arr[:])
-	idname_s := string(idname[:])
-	when RUNHOST_DRIVER {driver_peek(s.root_fd)}
-	host_state := observe_name(s.root_fd, hname)
-	run_state := observe_name(s.root_fd, idname_s)
-	when RUNHOST_DRIVER {st.probe_cut("observed")}
-	// Revalidate authority after the observations and before the first mkdir.
-	bound := st.owner_bound(&s.owner, s.token)
-	authority: Reservation_Authority = .Verified if bound == .None else .Unverified
-	if !reservation_permitted(authority, host_state, run_state) {
-		set_store_error(out, bound if bound != .None else .Stale, .Reserve)
-		return
-	}
-	// Launch only: the one final decision, under the owner, after both absences.
-	if s.platform.before_create != nil && !s.platform.before_create(s.platform.ctx, s.device, s.inode) {
-		report_error(out, "denied")
-		return
-	}
-	host_fd, mreason := make_host_dir(s.root_fd, hname)
-	if mreason != .None {
-		set_store_error(out, mreason, .Reserve)
-		return
-	}
-	s.host_fd = host_fd
-	if s.platform.after_create != nil { s.platform.after_create(s.platform.ctx) }
-	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
 	definition := sha256(s.source)
 	fp := sealed
 	if frame := s.calls.frame; frame != nil && frame.mixed.generation != 0 {
@@ -858,6 +827,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		// The binding's fingerprint field commits the whole typed manifest.
 		fp = http_fp
 	}
+	if s.effective_values != nil {fp = effective_seal_authority(s, fp)}
 	// The plan ceiling (maxIssues) bounds the effective limit and policy.
 	// A durable question source and a monitored run (NOKOHST4) keep the
 	// legacy contract: no ceiling, no instance pin.
@@ -909,7 +879,6 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		report_error(out, "invalid_validate")
 		return
 	}
-	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
 	binding_bytes: [BINDING_BYTES]u8
 	bok: bool
 	// The contract is chosen here once and hashed into the binding header.
@@ -941,6 +910,53 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.binding_bytes = binding_bytes
+	if !make_pool(s, now, req.deadline_ms) {
+		report_error(out, "out_of_memory")
+		return
+	}
+	if s.effective_values != nil {
+		when RUNHOST_DRIVER {st.probe_cut("effective_prelock")}
+		if !effective_prelock(s) {
+			report_error(out, "denied")
+			return
+		}
+	}
+	ist := acquire_owner(s)
+	if ist.reason != .None {
+		set_store_error(out, ist.reason, ist.phase)
+		return
+	}
+	idname := id_hex(req.run_id)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	hname := string(hname_arr[:])
+	idname_s := string(idname[:])
+	when RUNHOST_DRIVER {driver_peek(s.root_fd)}
+	host_state := observe_name(s.root_fd, hname)
+	run_state := observe_name(s.root_fd, idname_s)
+	when RUNHOST_DRIVER {st.probe_cut("observed")}
+	// Revalidate authority after the observations and before the first mkdir.
+	bound := st.owner_bound(&s.owner, s.token)
+	authority: Reservation_Authority = .Verified if bound == .None else .Unverified
+	if !reservation_permitted(authority, host_state, run_state) {
+		set_store_error(out, bound if bound != .None else .Stale, .Reserve)
+		return
+	}
+	// Launch only: the one final decision, under the owner, after both absences.
+	if s.platform.before_create != nil && !s.platform.before_create(s.platform.ctx, s.device, s.inode) {
+		report_error(out, "denied")
+		return
+	}
+	host_fd, mreason := make_host_dir(s.root_fd, hname)
+	if mreason != .None {
+		set_store_error(out, mreason, .Reserve)
+		return
+	}
+	s.host_fd = host_fd
+	if s.platform.after_create != nil { s.platform.after_create(s.platform.ctx) }
+	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
+	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
 	if manifest_n > 0 || profile_n > 0 {
 		// Permanent short lock first, held through create publication; then
 		// the immutable manifest and the required initial empty history.
@@ -1017,6 +1033,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		}
 		catalog_cut(CATALOG_CUT_AFTER_SNAPSHOT)
 	}
+	if e := s.effective_values; e != nil {
+		if r := write_immutable(host_fd, EFFECTIVE_NAME, e.record[:e.used], device); r != .None {
+			set_store_error(out, r, .Stage)
+			return
+		}
+	}
 	if r := write_immutable(host_fd, "binding", binding_bytes[:], device); r != .None {
 		set_store_error(out, r, .Stage)
 		return
@@ -1034,6 +1056,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		catalog_cut(CATALOG_CUT_BEFORE_CREATE)
+	}
+	if s.effective_values != nil && !recheck_plan_material(s) {
+		report_error(out, "corrupt_validate")
+		return
 	}
 	s.binding = {plan = plan, identity = s.identity, contract = contract}
 	result, stamp := st.create(&s.owner, s.token, header, s.binding, s.ws_a)
@@ -1061,6 +1087,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.head = s.ws_a
 	s.scratch = s.ws_b
 	hit_barrier(s, .Before_Initial_Receipt)
+	when RUNHOST_DRIVER {
+		if s.effective_values != nil {st.probe_cut("effective_published")}
+	}
 	if reason := publish_receipt(s); reason != .None {
 		set_store_error(out, reason, .Acknowledge)
 		return
@@ -1130,7 +1159,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		return
 	}
 	ist: st.Status
-	if existing_only || (req.summary && req.op == .Status) {
+	if existing_only || (req.summary && req.op == .Status) || effective_owner_required(s) {
 		ist = acquire_existing_owner(s)
 	} else if history_caller(s.observer, s.guard != nil, req.op) {
 		// Status and resume must not create a lock before a historical record
@@ -1392,6 +1421,15 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
+	bound_values, values_reason := effective_open(s)
+	if values_reason != .None || (bound_values && (s.is_catalog || info.version != .Plan_1 ||
+	   info.kind != .Ordinary || header.deadline_ms != s.effective_values.input.options.deadline_ms ||
+	   info.fingerprint != effective_fingerprint(s.effective_values) || !effective_identity_matches(s))) {
+		mem.zero_slice(source_buf)
+		delete(source_buf, s.a)
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	if summary_allowed(s) {
 		required, code := summary_requires_inputs(s, source_buf[:sn])
 		if required || code != "" {
@@ -1411,6 +1449,8 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
 		ad, acode = admit_source_inputs(source_buf[:sn], input_view(&s.req.inputs), true, s.a)
+	} else if bound_values {
+		ad, acode = admit_effective(source_buf[:sn], s.effective_values, true, s.a)
 	} else if s.calls.frame != nil {
 		ad, acode = admit_bound(source_buf[:sn], s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 	} else {
@@ -1430,7 +1470,8 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		return
 	}
 	// Legacy bindings predate the ceiling and keep their stored limit.
-	if info.version == .Plan_1 && header.limit > s.admitted.max_issues {
+	if (bound_values && header.limit != s.admitted.max_issues) ||
+	   (info.version == .Plan_1 && header.limit > s.admitted.max_issues) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
@@ -1448,6 +1489,14 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	if bound_values && req.has_grant {
+		expected := request_given(&s.req, false)
+		seal, ok := session_seal(s, expected)
+		if !ok || seal != s.effective_values.grant_seal || !effective_grant_matches(s.effective_values, &req.grant) {
+			report_error(out, "denied")
+			return
+		}
+	}
 	if header.commands != fr.plan_versioned(plan) || header.dynamic_items != fr.plan_dynamic(plan) {
 		structural(s, out, "corrupt_validate")
 		return
@@ -1604,8 +1653,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 				} else {
 					value, ok := session_seal(s, given)
 					sealed := fp
+					if e := s.effective_values; e != nil {sealed = e.grant_seal}
 					if s.calls.frame == nil && s.calls.tree != nil {sealed = s.calls.tree.callees.grant}
-					same_seal = ok && value == sealed
+					same_seal = ok && value == sealed && effective_grant_matches(s.effective_values, &req.grant)
 				}
 			}
 		}

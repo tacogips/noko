@@ -13,6 +13,7 @@ Schema_Error :: struct {
 
 @(private)
 Schema :: struct {
+	effective: bool,
 	source, pool: []u8,
 	tape: []Token,
 	extended: bool,
@@ -177,11 +178,12 @@ schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 
 @(private)
 schema_step :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
-	names := []string{"id","nodeId","input","failurePolicy"}
+	names := []string{"id","nodeId","input","failurePolicy","timeoutMs"}
 	f: Fields
-	if !fields(s,i,names[:4 if s.extended else 2],2,&f) {return false}
+	if !fields(s,i,names[:5 if s.effective else 4 if s.extended else 2],2,&f) {return false}
 	id, node, input, policy := f.values[0], f.values[1], f.values[2], f.values[3]
 	if !id_field(s,id) || !id_field(s,node) {return false}
+	if timeout := f.values[4]; timeout != 0 && !positive(s,timeout,86_399_000) {return false}
 	if input != 0 {
 		if !fields(s,input,{"kind","value"},1,&f) || !choice(s,f.values[0],{"incoming","constant","prefix"}) {return false}
 		v := f.values[1]
@@ -337,7 +339,12 @@ schema_parameters :: proc(s: ^Schema, i: u32) -> bool {
 		if s.param_count == 64 {return reject(s,j,.Count_Limit)}
 		f: Fields
 		if !fields(s,j,{"name","type","default"},2,&f) ||
-		   !id_field(s,f.values[0]) || !choice(s,f.values[1],{"text"}) {return false}
+		   !id_field(s,f.values[0]) {return false}
+		if s.effective && s.tape[f.values[1]].kind == .Text && decoded(s,f.values[1]) == "json" {
+			s.param_count += 1
+			continue
+		}
+		if !choice(s,f.values[1],{"text"}) {return false}
 		if f.values[2] != 0 && !text_field(s,f.values[2]) {return false}
 		s.param_count += 1
 	}

@@ -21,7 +21,7 @@ import "core:fmt"
 import "core:mem"
 import "core:sys/posix"
 
-@(private = "file")
+@(private)
 RUN_COMMAND :: "run"
 @(private = "file")
 CALL_COMMAND :: "workflow-call"
@@ -31,7 +31,7 @@ MAX_DIRECT_SOURCES :: directrun.MAX_BINDINGS + 2
 @(private = "file")
 CALL_TICKET :: 1
 
-@(private = "file")
+@(private)
 fail_direct :: proc(exit: int, command, category: string, detail: string = "") -> int {
 	buf: [200]u8
 	line := fmt.bprintf(buf[:], "noko: %s %s%s%s\n", command, category, ": " if detail != "" else "", detail)
@@ -40,13 +40,13 @@ fail_direct :: proc(exit: int, command, category: string, detail: string = "") -
 }
 
 // Inline text is borrowed from argv. File text is owned and wiped.
-@(private = "file")
+@(private)
 Direct_Source :: struct {
 	bytes: []u8,
 	owned: bool,
 }
 
-@(private = "file")
+@(private)
 direct_release_source :: proc(s: ^Direct_Source) {
 	if s.owned && s.bytes != nil {
 		mem.zero_explicit(raw_data(s.bytes), len(s.bytes))
@@ -56,7 +56,7 @@ direct_release_source :: proc(s: ^Direct_Source) {
 }
 
 // A file source, or inline text where `@FILE` names a project file.
-@(private = "file")
+@(private)
 direct_load_source :: proc(command, value: string, file: bool) -> (Direct_Source, int) {
 	path := value
 	if !file {
@@ -218,7 +218,9 @@ direct_run_main :: proc(args: []string) -> int {
 	tail := directrun.delegated_tail(&options, &buf)
 	switch options.route {
 	case .Standalone: return phcli.run_main(tail)
-	case .Durable: return runhost.process_main(RUN_COMMAND, tail)
+	case .Durable:
+		if options.present & directrun.EFFECTIVE_OPTIONS != {} {return direct_effective_run(&options, tail)}
+		return runhost.process_main(RUN_COMMAND, tail)
 	case .Catalog: return direct_catalog_run(&options, tail)
 	case .Named: return named_run_main(&options, tail)
 	}

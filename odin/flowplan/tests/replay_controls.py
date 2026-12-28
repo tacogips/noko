@@ -54,7 +54,7 @@ def main(directory):
          "if !found {return {code=.Denied,denial=.Dependency",
          "if !found && b.n_deps == 0 {return {code=.Denied,denial=.Dependency",
          "result", "denyDependency", "admitted"),
-        ("precedence", ("syntax", "badTail"), "tape.odin",
+        ("precedence", ("syntax", "badTail"), "../launchvalues/tape.odin",
          "if s.depth == 0 {return}", "if s.depth == 0 {s.code = .None; return}",
          "result", "syntax", "missingParent"),
     ]
@@ -65,13 +65,15 @@ def main(directory):
     (base / "replay").mkdir(parents=True)
     (work / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
     # flowplan's local imports, staged outside `originals`.
-    for package in ("odin/agentaccess", "odin/datastep", "odin/statestep", "odin/cachepolicy"):
+    for package in ("odin/agentaccess", "odin/datastep", "odin/statestep", "odin/cachepolicy", "odin/launchvalues"):
         (work / package).mkdir(parents=True)
         for source in (ROOT / package).glob("*.odin"):
             if not source.name.endswith("_test.odin"):
                 (work / package / source.name).write_bytes(source.read_bytes())
     files = [*SOURCE.glob("*.odin"), *SOURCE.glob("replay/*.odin")]
     originals = {p.relative_to(SOURCE): p.read_bytes() for p in files if not p.name.endswith("_test.odin")}
+    tape = Path("../launchvalues/tape.odin")
+    originals[tape] = (SOURCE / tape).read_bytes()
     for rel, payload in originals.items():
         (base / rel).write_bytes(payload)
     for name, key, rel, old, new, field, expected, actual in cases:

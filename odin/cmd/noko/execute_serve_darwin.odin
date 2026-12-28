@@ -13,19 +13,23 @@ import lg "../../launchgate"
 import runhost "../../runhost"
 import rs "../../runtimesession"
 import tr "../../typedrun"
+import dr "../../directrun"
+import lv "../../launchvalues"
 import gql "../../../vendor/odin-graphql/graphql"
 
 EXECUTE_FIELD :: "executeWorkflow"
 EXECUTE_SENTINEL :: "executeUnavailable"
 
-EXECUTE_SERVE_USAGE :: "usage: noko workflow serve --execute-workflow N --workflow-name NAME --workflow-id ID --store ROOT --once [--max-steps K] [--deadline-ms D] [GRANT] FILE\n"
+EXECUTE_SERVE_USAGE :: "usage: noko workflow serve --execute-workflow N --workflow-name NAME --workflow-id ID --store ROOT --once [--max-steps K] [--deadline-ms D] [LAUNCH VALUES] [GRANT] FILE\n"
 EXECUTE_SERVE_HELP :: EXECUTE_SERVE_USAGE + `Serve one authenticated GraphQL executeWorkflow mutation on 127.0.0.1 for the
 saved workflow FILE. N, ROOT, FILE, GRANT and the stdin token are as for
 --launch. NAME and ID are bound to the admitted source digest in ROOT.
 Mutation: executeWorkflow(input: {workflowName: "NAME"}) { workflowExecutionId sessionId status exitCode }
 input.maxSteps may only assert --max-steps and options.entryStep the entry step.
-input.runtimeVariables and input.nodePatch are JSONObject values and must be empty.
-Every other override is refused as UNSUPPORTED before any write.
+LAUNCH VALUES accepts the durable file controls of noko run. The authorized
+request can assert only the exact values supplied by this host.
+Without local bindings, runtimeVariables and nodePatch must be empty.
+Additional unbound overrides are refused before any write.
 `
 
 Execute_Schema :: struct {
@@ -50,6 +54,8 @@ Execute_Host :: struct {
 	name:          string, // borrows argv
 	has_local_max: bool,
 	facts:         tr.Execute_Facts,
+	measurements:  [2]tr.Execute_Measurement,
+	probe_pass:    int,
 	probe_calls:   int,
 	status:        string, // the outcome the probe encodes
 	exit_code:     int,
@@ -59,23 +65,31 @@ Execute_Options :: struct {
 	req:           runhost.Request,
 	name, id:      string,
 	has_local_max: bool,
+	local_values:  dr.Run_Options,
 }
 
 // The tail is the --launch tail with the identity operands after the run ID.
 execute_serve_parse :: proc(tail: []string) -> (opts: Execute_Options, help: bool, ok: bool) {
 	if len(tail) == 2 && tail[0] == "--execute-workflow" && tail[1] == "--help" { return {}, true, true }
-	if len(tail) < 10 || len(tail) > 40 || tail[0] != "--execute-workflow" || tail[2] != "--workflow-name" || tail[4] != "--workflow-id" {
+	if len(tail) < 10 || tail[0] != "--execute-workflow" || tail[2] != "--workflow-name" || tail[4] != "--workflow-id" {
 		return {}, false, false
 	}
 	if !tr.name_valid(tail[3]) || !tr.name_valid(tail[5]) { return {}, false, false }
 	launch: [40]string
-	launch[0], launch[1] = "--launch", tail[1]
-	n := 2 + copy(launch[2:], tail[6:])
+	values: [2 * dr.MAX_BINDINGS + 28]string
+	// A durable argv prefix supplies only the route context for the shared parser.
+	values[0], values[1], values[2], values[3], values[4] = "workflow.json", "--store", tail[7], "--run-id", tail[1]
+	n, v, has_max, split := execute_value_operands(tail, launch[:], values[5:])
+	if !split {return {}, false, false}
 	req, launch_help, launch_ok := launch_serve_parse(launch[:n])
 	if !launch_ok || launch_help { return {}, false, false }
-	opts = {req = req, name = tail[3], id = tail[5]}
-	for tok in tail[9:] {
-		if tok == "--max-steps" { opts.has_local_max = true }
+	opts = {req = req, name = tail[3], id = tail[5], has_local_max = has_max}
+	if v != 0 {
+		parsed, refused := dr.parse_run(values[:5 + v])
+		if refused.code != .None {return {}, false, false}
+		if has_max && parsed.values[.Disable_Default_Loop_Guard] == "true" {return {}, false, false}
+		if has_max {parsed.max_steps = req.max_steps}
+		opts.local_values = parsed
 	}
 	return opts, false, true
 }
@@ -181,12 +195,15 @@ execute_facts :: proc(host: ^Execute_Host, args: gql.Value) -> (f: tr.Execute_Fa
 	}
 	f.runtime_variables = execute_object(input, "runtimeVariables")
 	f.node_patch = execute_object(input, "nodePatch")
-	for field in ([]string{"topic", "instanceIdentity", "disableDefaultLoopGuard", "stallRecovery"}) {
+	for field in ([?]string{"topic", "instanceIdentity", "stallRecovery"}) {
 		if _, has := typed_present(input, field); has { f.unbound = true }
 	}
-	for field in ([]string{"maxConcurrency", "maxLoopIterations", "defaultTimeoutMs"}) {
-		if v, has := typed_present(input, field); has {
-			if v.i <= 0 { f.bad_budget = true } else { f.unbound = true }
+	if host.server.intent.bound_values == nil {
+		if _, has := typed_present(input, "disableDefaultLoopGuard"); has { f.unbound = true }
+		for field in ([?]string{"maxConcurrency", "maxLoopIterations", "defaultTimeoutMs"}) {
+			if v, has := typed_present(input, field); has {
+				if v.i <= 0 { f.bad_budget = true } else { f.unbound = true }
+			}
 		}
 	}
 	if v, has := typed_present(input, "maxSteps"); has {
@@ -222,6 +239,11 @@ execute_probe_resolve :: proc(ctx, principal: rawptr, kind: gql.Op_Kind, field: 
 	)
 	if !built { return {}, .Failed }
 	host.facts = facts
+	if frozen := host.server.intent.bound_values; frozen != nil {
+		measurement, ok := measure_execute_values(args, facts, runhost.effective_options(frozen), arena)
+		if !ok {return {}, .Failed}
+		host.measurements[host.probe_pass] = measurement
+	}
 	host.probe_calls += 1
 	return value, .None
 }
@@ -250,14 +272,22 @@ execute_dispatch :: proc(
 	// completed, cancelled, RESOLVER, INTERNAL
 	replies: [4]gql.Response
 	defer typed_release(replies[:], allocator)
+	host.probe_pass = 0
 	host.status, host.exit_code, _ = tr.execute_status(.Succeeded)
 	replies[0] = typed_probe(&mounted, principal, body, lim, reserve, &host.probe_calls)
 	if replies[0].outcome != .Data { return typed_take(&replies[0]), .None }
 	if !tr.probed_once(host.probe_calls) { return gql.error_response(.Validation, allocator = allocator), .None }
-	if refusal := tr.decide_execute(host.facts); refusal != .None { return typed_refusal(refusal, allocator), .None }
+	first_facts, first := host.facts, host.measurements[0]
+	enabled := server.intent.bound_values != nil
+	refusal := tr.decide_effective_execute(first) if enabled else tr.decide_execute(first_facts)
+	if refusal != .None { return typed_refusal(refusal, allocator), .None }
+	host.probe_pass = 1
 	host.status, host.exit_code, _ = tr.execute_status(.Cancelled)
 	replies[1] = typed_probe(&mounted, principal, body, lim, reserve, &host.probe_calls)
 	if !typed_probe_ok(replies[1], host.probe_calls) { return gql.error_response(.Resource_Limit, allocator = allocator), .None }
+	if enabled && (host.measurements[1] != first || host.facts != first_facts) {
+		return gql.error_response(.Resolver, allocator = allocator), .None
+	}
 	replies[2] = gql.error_response(.Resolver, allocator = reserve)
 	replies[3] = gql.error_response(.Internal, allocator = reserve)
 	if latch.failed || replies[2].body == nil || replies[3].body == nil || !launch_live(rawptr(server)) || !rs.rs_dispatch(&server.session) {
@@ -315,7 +345,21 @@ execute_serve_run :: proc(opts: Execute_Options, start: time.Tick) -> int {
 		launch_serve_close(&host.serve)
 		host.schema = {}
 	}
-	intent, code := runhost.launch_prepare(opts.req, context.allocator)
+	intent: runhost.Launch_Intent
+	code: string
+	frozen: runhost.Effective_Launch
+	defer runhost.effective_release(&frozen)
+	if opts.local_values.present & dr.EFFECTIVE_OPTIONS != {} {
+		local := opts.local_values
+		variables, patches: lv.Document
+		defer lv.release(&variables)
+		defer lv.release(&patches)
+		options, exit := load_launch_options(&local, opts.req, &variables, &patches, context.allocator)
+		if exit != 0 {return exit}
+		intent, code = runhost.launch_prepare_effective(opts.req, options, &frozen, true, context.allocator)
+	} else {
+		intent, code = runhost.launch_prepare(opts.req, context.allocator)
+	}
 	if len(code) != 0 || !runhost.launch_identify(&intent, opts.name, opts.id) {
 		_ = lg.lg_prepare(&host.server.gate, false)
 		return catalog_serve_fail("operands", 1)

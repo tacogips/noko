@@ -5,8 +5,9 @@ package directrun
 
 RUN_HELP_TEXT :: "usage: noko run <workflow-id> [--variables JSON|@FILE] [--variables-file FILE] [--var KEY=VALUE]... [--allow-dependency ID]... [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
 	"       noko run <workflow-file> [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
-	"       noko run <workflow-file> --store ROOT --run-id ID [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
+	"       noko run <workflow-file> --store ROOT --run-id ID [LAUNCH VALUES] [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
 	"       noko run [workflow-id] --store ROOT --run-id ID --catalog-snapshot AUTHORITY/ID/SEQ [--variables JSON|@FILE] [--variables-file FILE] [--var KEY=VALUE]... [--allow-dependency ID]... [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
+	"LAUNCH VALUES are --entry-step ID, --variables JSON|@FILE, --variables-file FILE, --var KEY=VALUE, --node-patch JSON, --max-concurrency N, --max-loop-iterations N, --disable-default-loop-guard[=true|false] and --default-timeout-ms N.\n" +
 	"GRANT is --authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]. A standalone file also takes the provider grants of `noko workflow run`. A name is a registered workflow. A file needs a / or a .json ending.\n"
 
 CALL_HELP_TEXT :: "usage: noko workflow-call <caller-workflow> <target-workflow> --caller-expected AUTHORITY/ID/N --target-expected AUTHORITY/ID/N --store ROOT --run-id ID --timeout-ms N --max-steps N [--variables JSON|@FILE] [--message-json JSON|@FILE | --message-file FILE] [--allow-dependency ID]... [--authorize-launch --claude PATH --workdir DIR --home DIR]\n"
@@ -122,6 +123,7 @@ RUN_OPTIONS :: bit_set[Option]{
 	.Store, .Run_Id, .Catalog_Snapshot, .Max_Steps, .Timeout_Ms, .Deadline_Ms, .Variables, .Variables_File,
 	.Var, .Allow_Dependency, .Claude, .Workdir, .Home, .Model, .Codex, .Antigravity, .Protocol, .Grant_Launcher,
 	.Executable, .Scratch_Root, .Node, .Grant_Model, .Authorize_Launch, .Trusted_Profile,
+	.Entry_Step, .Node_Patch, .Max_Concurrency, .Max_Loop_Iterations, .Disable_Default_Loop_Guard, .Default_Timeout_Ms,
 }
 
 @(private)
@@ -140,9 +142,11 @@ STANDALONE_GRANT :: bit_set[Option]{
 	.Codex, .Antigravity, .Protocol, .Grant_Launcher, .Executable, .Scratch_Root, .Node, .Grant_Model,
 	.Trusted_Profile,
 }
-// Options that only the catalog route binds.
-@(private)
-CATALOG_ONLY :: bit_set[Option]{.Variables, .Variables_File, .Var, .Allow_Dependency}
+EFFECTIVE_ONLY :: bit_set[Option]{.Entry_Step, .Node_Patch, .Max_Concurrency, .Max_Loop_Iterations, .Disable_Default_Loop_Guard, .Default_Timeout_Ms}
+EFFECTIVE_OPTIONS :: EFFECTIVE_ONLY + bit_set[Option]{.Variables, .Variables_File, .Var}
+
+// Restrict the new controls to a durable file launch. Variables remain
+// available to the existing catalog and named routes.
 
 Code :: enum u8 {
 	None,
@@ -291,7 +295,10 @@ scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findin
 		label := OPTION_NAMES[option]
 		honored := option in allowed
 		if option in FLAG_OPTIONS {
-			if attached {return {.Invalid_Argument, label}}
+			if option == .Disable_Default_Loop_Guard && honored {
+				if attached && value != "true" && value != "false" {return {.Invalid_Argument, label}}
+				if !attached {value = "true"}
+			} else if attached {return {.Invalid_Argument, label}}
 		} else if !attached {
 			if i + 1 < len(args) && !(len(args[i + 1]) >= 2 && args[i + 1][:2] == "--") {
 				i += 1
@@ -411,9 +418,16 @@ parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
 	}
 	if o.route == .Standalone || o.route == .Durable {
 		if o.n_positional != 1 {note(&f.facts.missing, &f.missing, "workflow file")}
-		for option in Option {
-			if option in p && option in CATALOG_ONLY {note(&f.facts.unsupported, &f.unsupported, OPTION_NAMES[option])}
-		}
+	}
+	unbound := EFFECTIVE_ONLY if o.route != .Durable else {}
+	if o.route == .Standalone {unbound += EFFECTIVE_OPTIONS}
+	if o.route == .Standalone || o.route == .Durable {unbound += {.Allow_Dependency}}
+	for option in Option {
+		if option in (p & unbound) {note(&f.facts.unsupported, &f.unsupported, OPTION_NAMES[option])}
+	}
+	if o.route == .Durable && o.values[.Disable_Default_Loop_Guard] == "true" &&
+	   (.Max_Steps in p || .Max_Loop_Iterations in p) {
+		note(&f.facts.conflict, &f.conflict, "--disable-default-loop-guard")
 	}
 
 	grant := p & (CLAUDE_GRANT + STANDALONE_GRANT + bit_set[Option]{.Model})
@@ -435,6 +449,11 @@ parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
 	}
 
 	numbers(&o.args, &f, max(u64))
+	if o.route == .Durable {
+		_ = bounded_value(&o.args, &f, .Max_Concurrency, 256)
+		_ = bounded_value(&o.args, &f, .Max_Loop_Iterations, MAX_STEP_BUDGET)
+		_ = bounded_value(&o.args, &f, .Default_Timeout_Ms, MAX_TIMEOUT_MS)
+	}
 	if o.route == .Catalog {
 		key, ok := parse_snapshot(o.values[.Catalog_Snapshot])
 		if !ok {
@@ -513,4 +532,20 @@ delegated_tail :: proc(o: ^Run_Options, buf: ^[MAX_DELEGATED]string) -> []string
 	}
 	if o.route == .Standalone || o.route == .Durable {put(buf, &n, o.positional[0])}
 	return buf[:n]
+}
+
+// Classifies a launch operand for an adapter which already owns its argv
+// prefix. A base option's operand must never be rescanned as a flag.
+launch_option :: proc(arg: string) -> (effective, takes_next: bool) {
+	name := arg
+	attached := false
+	for i in 0..<len(arg) {
+		if arg[i] == '=' {name = arg[:i]; attached = true; break}
+	}
+	for spelling, option in OPTION_NAMES {
+		if name == spelling {
+			return option in EFFECTIVE_OPTIONS, !attached && option not_in FLAG_OPTIONS
+		}
+	}
+	return false, false
 }

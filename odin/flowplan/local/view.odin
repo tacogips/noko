@@ -60,6 +60,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	v.pool = pool
 	p.pool = pool
 	p.n_nodes, p.n_steps, p.entry, p.agents = int(s.nodes), int(s.steps), u32(s.entry), int(s.agents)
+	width := s.max_width if s.max_width != 0 else fr.MAX_CONCURRENCY
 	p.commands = int(s.commands)
 	p.plugins = int(s.plugins)
 	if p.entry >= s.steps {release_view(&v); return v, .Internal}
@@ -151,7 +152,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 					   e.concurrency == 0 || e.concurrency > fr.MAX_CONCURRENCY {release_view(&v); return v, .Internal}
 					from, success := put(&v, d.pointer)
 					if !success {release_view(&v); return v, .Internal}
-					row.succ, row.b, row.conc = .Fanout, u32(e.join), e.concurrency
+					row.succ, row.b, row.conc = .Fanout, u32(e.join), min(e.concurrency, width)
 					row.dynamic_source, row.items_from = true, from
 					if d.dependencies {
 						branch, branch_ok := put(&v, d.branch_id_from)
@@ -182,11 +183,11 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 						   w.count > fp.WINDOW_MAX_ITEMS || w.concurrency == 0 || w.concurrency > fr.MAX_CONCURRENCY {
 							release_view(&v); return v, .Internal
 						}
-						row.succ, row.b, row.conc = .Fanout, u32(e.join), w.concurrency
+						row.succ, row.b, row.conc = .Fanout, u32(e.join), min(w.concurrency, width)
 						break
 					}
 					if !e.wave || u32(e.join) >= s.steps || e.items == 0 || e.items > fr.MAX_ITEMS || e.concurrency == 0 || e.concurrency > fr.MAX_CONCURRENCY || e.concurrency > e.items {release_view(&v); return v, .Internal}
-				row.succ, row.b, row.n_items, row.conc = .Fanout, u32(e.join), e.items, e.concurrency
+				row.succ, row.b, row.n_items, row.conc = .Fanout, u32(e.join), e.items, min(e.concurrency, width)
 				for k in 0 ..< e.items {
 					value, d := fp.item_text(source, st.first, k)
 					if d.code != .None {release_view(&v); return v, .Internal}

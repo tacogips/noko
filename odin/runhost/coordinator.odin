@@ -229,6 +229,10 @@ do_append :: proc(
 		}
 		when RUNHOST_DRIVER {
 			driver_mixed_delivery(s,record)
+			if s.effective_values != nil && record.event.op == .Complete &&
+			   fr.plan_node_kind(s.plan, record.event.key.ticket.step) == .Agent {
+				st.probe_cut("effective_agent_receipt")
+			}
 			cut_point("cut_after_receipt", cut.op, cut.attempt, cut.revision)
 		}
 		switch record.event.op {
@@ -810,6 +814,7 @@ drive :: proc(s: ^Session, out: ^Report) {
 			if job.nonlaunch {
 				outcome = .Internal // proven nonlaunch stays a definite Complete
 			}
+			if timeout := effective_timeout_outcome(s, job); timeout != .None {outcome = timeout}
 			payload: []u8
 			if verified {
 				outcome = .Success
@@ -916,6 +921,10 @@ drive :: proc(s: ^Session, out: ^Report) {
 				continue
 			}
 			when RUNHOST_DRIVER {
+				if s.effective_values != nil && !s.effective_wait_probed {
+					s.effective_wait_probed = true
+					st.probe_cut("effective_wait")
+				}
 				if s.progress_on && s.mon.live.active {
 					cut_point("cut_live_wait", "-", s.mon.live.env.key.attempt, s.head.revision)
 				}
@@ -1167,10 +1176,13 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 			cut_point("cut_before_consume", "-", key.attempt, s.head.revision)
 		}
 	}
+	slot_grant := chosen_grant if chosen_grant != nil else &s.grant
+	effective_grant_ok := kind != .Agent || effective_grant_matches(s.effective_values, slot_grant)
 	sample2, lost2 := current_sample(s)
 	_, rem_ok := fr.remaining_ms(s.head.header.start_ms, sample2.now_ms, s.head.header.deadline_ms)
 	rem_ok = rem_ok && sample2.now_ms >= s.head.last_ms
-	has_auth := step_authority(s, kind, key.ticket.step, s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
+	has_auth := step_authority(s, kind, key.ticket.step, s.has_grant && fr.grant_valid(&s.grant) &&
+		grant_ok && effective_grant_ok)
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&
