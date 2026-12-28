@@ -43,7 +43,7 @@ EES_USAGE_EMIT :: "Usage: noko events emit <source_id> --event-file PATH [--file
 @(private = "file")
 EES_USAGE_SERVE :: "Usage: noko events serve [--limit N] [--dry-run|--read-only] [--mock-scenario PATH]\n" +
 	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n" +
-	"  [--routine-store ROOT]\n" + EES_USAGE_GRANT +
+	"  [--routine-store ROOT] [--source-grants]\n" + EES_USAGE_GRANT +
 	"Cron sources fire while the server runs. With --routine-store the active routines of ROOT fire too.\n"
 
 @(private = "file")
@@ -83,6 +83,7 @@ Ees_Config :: struct {
 Ees_Run :: struct {
 	config: ^Ees_Config,
 	opts:   evs.Options,
+	source_offer: ^Ees_Source_Offer,
 	mock:   bool,
 	mode:   evs.Mode,
 	agents: Ees_Agents,
@@ -717,17 +718,17 @@ ees_exchange :: proc(server: ^Ees_Server, sock: net.TCP_Socket, authority, token
 	ees_send(sock, reply, allocator)
 }
 
-@(private = "file")
 Ees_Stdin :: struct {
 	active:     bool,
 	generation: u64,
+	pending: bool, // control input may still be ready
 	filled:     int,
 	line:       []u8, // MAX_ENV_FRAME_BYTES + 1
 }
 
 // false means an invalid frame. End of input only stops the polling.
 @(private = "file")
-ees_read_stdin :: proc(input: ^Ees_Stdin, allocator: mem.Allocator) -> bool {
+ees_read_stdin :: proc(host: ^Ees_Sources, input: ^Ees_Stdin, allocator: mem.Allocator) -> bool {
 	remaining: int = len(input.line) - input.filled
 	// A zero-length read would look like end of input.
 	if remaining <= 0 {
@@ -747,12 +748,31 @@ ees_read_stdin :: proc(input: ^Ees_Stdin, allocator: mem.Allocator) -> bool {
 		if end < 0 {
 			break
 		}
-		evs.apply_environment_frame(input.line[:end], &input.generation, allocator) or_return
+		evs.apply_environment_frame(input.line[:end], &input.generation, allocator, ees_sources_frame_name, host) or_return
 		rest := input.filled - end - 1
 		copy(input.line[:rest], input.line[end + 1:input.filled])
+		mem.zero_explicit(raw_data(input.line[rest:]), input.filled - rest)
 		input.filled = rest
 	}
 	return input.filled <= evs.MAX_ENV_FRAME_BYTES
+}
+
+// Drain available frames before offering source work or crossing an effect boundary.
+ees_drain_stdin :: proc(host: ^Ees_Sources, input: ^Ees_Stdin, allocator: mem.Allocator) -> bool {
+	input.pending = false
+	for _ in 0 ..< 8 {
+		if !input.active || hookintake.stop_requested() do return true
+		pfd := posix.pollfd{fd = posix.FD(0), events = {.IN}}
+		r := posix.poll(&pfd, 1, 0)
+		if r < 0 {
+			if posix.errno() == .EINTR do continue
+			return false
+		}
+		if r == 0 do return true
+		if !ees_read_stdin(host, input, allocator) do return false
+	}
+	input.pending = input.active
+	return true
 }
 
 ees_on_signal :: proc "c" (_: posix.Signal) {
@@ -767,9 +787,12 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 	}
 	defer virtual.arena_destroy(&request)
 	allocator := virtual.arena_allocator(&request)
-	line := make([]u8, evs.MAX_ENV_FRAME_BYTES + 1, context.allocator)
+	line, line_err := make([]u8, evs.MAX_ENV_FRAME_BYTES + 1, context.allocator)
+	if line_err != nil do return false
 	defer delete(line)
 	input := Ees_Stdin{active = has_stdin, line = line}
+	server.sources.input = &input
+	defer server.sources.input = nil
 	for !server.tracker.stopped && !hookintake.stop_requested() {
 		ees_agents_reap(&server.run.agents)
 		virtual.arena_free_all(&request)
@@ -790,12 +813,12 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 			}
 			continue
 		}
-		if r == 0 {
-			continue
-		}
-		if input.active && pfd[1].revents != {} && !ees_read_stdin(&input, allocator) {
+		if input.active && (input.pending || pfd[1].revents != {}) && !ees_drain_stdin(&server.sources, &input, allocator) {
 			return false
 		}
+		ees_sources_pass(server, allocator)
+		if server.sources.control_failed do return false
+		if server.tracker.stopped || hookintake.stop_requested() do break
 		if pfd[0].revents == {} {
 			continue
 		}
@@ -818,7 +841,7 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	config_guard: Ees_Guard
 	_ = ees_guard_init(&config_guard, allocator)
 	config: Ees_Config
-	if reason := ees_load(&config, &config_guard); reason != "" {
+	if reason := ees_load(&config, &config_guard, opts.source_grants); reason != "" {
 		ees_close(&config)
 		return ees_fail(.Serve, reason)
 	}
@@ -880,6 +903,11 @@ ees_serve_loaded :: proc(config: ^Ees_Config, opts: evs.Options, allocator: mem.
 	defer ees_schedules_close(&server.schedules)
 	if reason, exit := ees_schedules_open(server); exit != 0 {
 		return ees_fail(.Serve, reason, exit) if reason != "" else exit
+	}
+
+	defer ees_sources_close(&server.sources)
+	if !ees_sources_open(&server.sources, &server.run, allocator) {
+		return ees_fail(.Serve, "offline source admission refused")
 	}
 
 	listener, listening := hookintake.listen(0)

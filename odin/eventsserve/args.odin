@@ -39,6 +39,7 @@ Grant_Options :: struct {
 Options :: struct {
 	verb:          Verb,
 	help:          bool,
+	source_grants: bool, // serve only, explicit offline adapter authority
 	read_only:     bool, // --read-only or --dry-run
 	scope:         Scope,
 	output:        string,
@@ -109,7 +110,7 @@ VALUE_NAMES := [Value_Option]string {
 
 @(private)
 is_flag :: proc(arg: string) -> bool {
-	return arg == "--help" || arg == "--read-only" || arg == "--dry-run" || arg == "--authorize-launch"
+	return arg == "--help" || arg == "--read-only" || arg == "--dry-run" || arg == "--authorize-launch" || arg == "--source-grants"
 }
 
 // True when the first operand of an events tail is emit or serve. Option
@@ -264,6 +265,12 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 		case "--read-only", "--dry-run":
 			out.read_only = true
 			continue
+		case "--source-grants":
+			if out.source_grants {
+				return out, {reason = "duplicate option", name = "source-grants"}
+			}
+			out.source_grants = true
+			continue
 		case "--authorize-launch":
 			if out.grant.authorized {
 				return out, {reason = "duplicate option", name = "authorize-launch"}
@@ -319,6 +326,9 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 		return out, {reason = "invalid event command arguments"}
 	}
 	out.verb = .Emit if operands[0] == VERB_NAMES[.Emit] else .Serve
+	if out.verb == .Emit && out.source_grants {
+		return out, {reason = "--source-grants belongs to events serve"}
+	}
 	if out.help {
 		return out, {}
 	}

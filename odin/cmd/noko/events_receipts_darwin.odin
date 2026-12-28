@@ -23,7 +23,6 @@ foreign ees_system {
 	ees_flock :: proc(fd: i32, operation: i32) -> i32 ---
 }
 
-@(private = "file")
 EES_LOG_NAME :: "receipts.jsonl"
 // The size the reader accepts again.
 EES_MAX_LOG :: evs.MAX_LOG_BYTES
@@ -212,6 +211,7 @@ ees_log_open :: proc(
 	guard: ^Ees_Guard,
 	extra := 0, // receipts the caller is about to add
 	existing_only := false,
+	try_once := false,
 ) -> Ees_Done {
 	allocator := ees_guard_allocator(guard)
 	failures := guard.failures
@@ -236,6 +236,7 @@ ees_log_open :: proc(
 	operation := i32(2 | 4) if writer else i32(1 | 4) // LOCK_EX or LOCK_SH with LOCK_NB
 	wait := Ees_Flock{fd = fd, operation = operation, start = time.tick_now(), agents = agents}
 	budget := EES_SERVE_WAIT if mode == .Serve else EES_EMIT_WAIT
+	if try_once do budget = 0
 	if held := ees_lock_wait(ees_flock_ops(&wait), budget); held != .Ok {
 		// A manual command does not repeat itself.
 		return .Log_Failed if held == .Contended && mode == .Emit else held
@@ -599,11 +600,13 @@ ees_launch :: proc(
 		return .Memory if guard.failures != 0 else ees_unsettled(prepared, false)
 	}
 	ees_launch_point(agents, .Prepared)
+	if run.source_offer != nil && !rd_sync(run.config.root_fd) do return .Uncertain
 	// The last look for a stop. Once a byte is written, the line, the start and
 	// any correction are finished.
 	if !evs.launch_may_record(phase, hookintake.stop_requested()) {
 		return .Stopped
 	}
+	if !ees_source_effect(run, log) do return .Stopped
 	// Durable before the child exists, so a redelivery never starts it again.
 	if result := ees_log_write(log); result != .Ok {
 		return ees_unsettled(result, false)
@@ -665,7 +668,6 @@ ees_count_nodes :: proc(d: ^evs.Doc, at: int) -> int {
 // is written and then refuses the whole log. The reader takes every payload that
 // evs.parse admits from outside, so only a document read under a larger limit is
 // refused here.
-@(private = "file")
 ees_payload_readable :: proc(d: ^evs.Doc, payload: int) -> bool {
 	return ees_count_nodes(d, payload) <= evs.MAX_RECEIPT_NODES - EES_ROW_NODES
 }
@@ -710,12 +712,15 @@ ees_process :: proc(
 	}
 	log: Ees_Log
 	writer := run.mode == .Emit || !run.opts.read_only
-	opened := ees_log_open(&log, run.config.root_fd, writer, run.mode, &run.agents, guard, matching)
+	opened := ees_log_open(&log, run.config.root_fd, writer, run.mode, &run.agents, guard, matching, try_once = run.source_offer != nil)
 	log.fault = run.fault
 	defer ees_log_close(&log)
 	if opened != .Ok {
 		// The wait for the log lock also ends on a stop.
 		return items, suppressed, .Stopped if hookintake.stop_requested() else opened
+	}
+	if checked := ees_source_preflight(run, &log, rules, events, envelope, allocator); checked != .Ok {
+		return items, suppressed, checked
 	}
 	readable := false
 	for rule in rules {
@@ -782,12 +787,17 @@ ees_process :: proc(
 		}
 		// A launch appended its own lines.
 		if !launched && plan.append {
+			if !ran && !ees_source_effect(run, &log) do return items, suppressed, .Stopped
 			if result := ees_log_append(&log, guard, receipt); result != .Ok {
 				if !ran && guard.failures != 0 {
 					return items, suppressed, .Memory
 				}
 				return items, suppressed, ees_unsettled(result, ran)
 			}
+		}
+		if run.source_offer != nil && run.source_offer.cp.marker != "" &&
+		   !ees_source_mark(run, receipt.receipt_id, false, allocator) {
+		   return items, suppressed, .Uncertain
 		}
 		append(&log.receipts, receipt)
 		if !ees_log_index(&log, receipt, len(log.receipts) - 1) {

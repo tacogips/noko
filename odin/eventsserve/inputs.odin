@@ -132,7 +132,8 @@ env_key_valid :: proc(key: string) -> bool {
 }
 
 // Accepts a whole frame or nothing. generation moves only on success.
-apply_environment_frame :: proc(line: []u8, generation: ^u64, allocator: runtime.Allocator) -> bool {
+apply_environment_frame :: proc(line: []u8, generation: ^u64, allocator: runtime.Allocator,
+	visit: proc(rawptr, string) = nil, user: rawptr = nil) -> bool {
 	if len(line) > MAX_ENV_FRAME_BYTES {
 		return false
 	}
@@ -151,6 +152,11 @@ apply_environment_frame :: proc(line: []u8, generation: ^u64, allocator: runtime
 		kind := d.nodes[i].kind
 		if !env_key_valid(d.nodes[i].key) || (kind != .String && kind != .Null) {
 			return false
+		}
+	}
+	if visit != nil {
+		for i := d.nodes[values].first; i != 0; i = d.nodes[i].sibling {
+			visit(user, d.nodes[i].key)
 		}
 	}
 	generation^ = u64(given)

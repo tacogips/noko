@@ -16,6 +16,7 @@ At most two jobs run at once.
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -553,9 +554,48 @@ def p17_emit_stopped(scratch, binary):
         services_agent.end(box.record, sys.exception())
 
 
+def recorded_agent_source(scratch, binary):
+    for authorized in (False, True):
+        box = Box(scratch, binary)
+        path = box.events / "events.json"
+        config = json.loads(path.read_bytes())
+        config["sources"] = [{"kind": "webhooky", "id": "hook", "fetch_uuid": "recorded"}]
+        put(path, compact(config))
+        put(box.events / "source-grants.json", compact({
+            "version": 1, "grants": [{"source_id": "hook", "adapter": "webhooky", "account": "private",
+                                      "config_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                                      "recording": "relay.jsonl"}]}))
+        recording = private(box.events / "recordings") / "relay.jsonl"
+        raw = compact({"t": 1, "payload": {"text": "recorded-only input"}}) + "\n"
+        put(recording, raw)
+        argv = ["--source-grants", *(box.grant if authorized else [])]
+        log = box.events / "receipts.jsonl"
+        put(log, "")
+        with log.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with Serving(box, *argv) as server:
+                state_root = box.events / "sources.v1"
+                wait_until("pending relay page", lambda: [
+                    p for p in state_root.iterdir() if len(p.name) == 64])
+                require(not box.starts() and not box.receipts(), "source started before receipt lock")
+                server.terminate()
+        with Serving(box, *argv, "--limit", "1") as server:
+            server.stopped()
+        receipts = box.receipts()
+        expected = "dispatched" if authorized else "failed"
+        require(len(receipts) == 1 and receipts[0]["outcome"]["kind"] == expected, "source agent verdict", receipts)
+        require(len(box.starts()) == int(authorized), "source child count", box.starts())
+        if authorized:
+            require("recorded-only input" in box.starts()[0]["prompt"], "source child prompt", box.starts())
+        with Serving(box, *argv) as server:
+            require(server.request("GET", "/healthz")[0] == 200, "source reopen")
+            server.terminate()
+        require(box.receipts() == receipts and len(box.starts()) == int(authorized), "source replay started a child")
+
+
 CASES = [p1_p4_launch_and_duplicate, p2_no_grant, p3_ceiling, p5_p7_p14_held_run, p6_busy, p8_limit, p9_quiet,
          p10_not_recorded, p11_crash, p12_emit, p13_bad_start, p15_two_rules,
-         p16_stop_loses_nothing, p17_emit_stopped]
+         p16_stop_loses_nothing, p17_emit_stopped, recorded_agent_source]
 
 
 def run_case(case, scratch, binary):
