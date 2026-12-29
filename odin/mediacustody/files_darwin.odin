@@ -173,7 +173,7 @@ preflight :: proc(dir: px.FD, leaves: []Input_Leaf) -> Status {
 	if !valid {return .Refused}
 	for row in leaves {
 		buffer: [256]u8
-		status := transfer(dir, leaf_name(row.leaf, &buffer), u64(info.st_dev), row.input)
+		status := transfer(dir, leaf_name(row.leaf, &buffer), media_device(info.st_dev), row.input)
 		if status != .Ok {return status}
 	}
 	return .Ok

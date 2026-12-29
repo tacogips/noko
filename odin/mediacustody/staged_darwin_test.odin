@@ -100,3 +100,11 @@ source_replacement_rolls_back_owned_staging :: proc(t: ^testing.T) {
 	testing.expect(t, px.fstatat(host, INPUTS, &found, {.SYMLINK_NOFOLLOW}) != .OK && px.errno() == .ENOENT)
 	testing.expect(t, px.fstatat(inputs, "sample", &found, {.SYMLINK_NOFOLLOW}) == .OK)
 }
+
+@(test)
+darwin_device_identity_keeps_high_bit_without_sign_extension :: proc(t: ^testing.T) {
+	for raw in ([4]u32{0x00000001, 0x7fffffff, 0x80000000, 0xffffffff}) {
+		device := transmute(px.dev_t)raw
+		testing.expect_value(t, media_device(device), u64(raw))
+	}
+}
