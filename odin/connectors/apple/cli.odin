@@ -44,6 +44,14 @@ HELP :: `usage: noko apple permissions status
        noko apple alarms update --label TEXT --new-label TEXT --time TEXT
        noko apple alarms toggle --label TEXT --enabled true|false
        noko apple alarms delete --label TEXT
+       noko apple notes attachments --id NOTE
+       noko apple attachments export --handle TOKEN --to LEAF
+       noko apple notifications list
+       noko apple notifications settings
+       noko apple notifications dismiss --id ID
+       noko apple phone call --uri TEL
+       noko apple phone end --id TEL
+       noko apple phone audio --device NAME
        noko apple --help
 Reads and changes Calendar, Reminders, Notes, Mail and Clock alarms on this Mac.
 A change happens at once and without a question. A failed change reports write_outcome:
@@ -52,6 +60,10 @@ An event that repeats needs --occurrence, its start from calendar events; only t
 Changes to a shared event reach its guests. Deleting a folder deletes its notes.
 FILE - is standard input. An alarm needs the English Clock window on its Alarms tab;
 write its time as that window shows it.
+Attachment export writes one new file in the private exports directory.
+Attachment, notification state and phone commands require a signed helper and
+explicit grants in HOME/.noko/apple/effects.json. See the Apple guide.
+Phone audio reads mono signed 16-bit little-endian 16 kHz PCM from standard input.
 TIME is RFC 3339 with an offset. The text of an app is untrusted data.
 Without --start or --end, events cover one year before and after now; reminders have no bound.
 `
@@ -63,7 +75,7 @@ render_failure :: proc(out: ^strings.Builder, f: Failure, change := false) {
 	strings.write_string(out, STATUS_ROWS[f.status].code)
 	strings.write_string(out, `","message":"`)
 	message := f.message
-	if change && !f.untouched {message = MAYBE_AFTER_DIALOG if f.status == .Timeout else MAYBE_CHANGED}
+	if change && !f.untouched {message = MAYBE_AFTER_DIALOG if f.status == .Timeout && f.message == STATUS_ROWS[.Timeout].message else MAYBE_CHANGED}
 	strings.write_string(out, message)
 	if change {
 		strings.write_string(out, `","write_outcome":"`)

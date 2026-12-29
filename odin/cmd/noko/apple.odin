@@ -16,6 +16,6 @@ apple_decode :: proc(body: []u8, content_type: string, allocator: mem.Allocator)
 apple_main :: proc(args: []string) -> int {
 	// lifetime: native outlives system, which is used only in this call.
 	native := apple.Native{program = apple.SYSTEM_PROGRAM, home = os.get_env("HOME", context.temp_allocator)}
-	system := apple.native_system(&native, time.to_unix_seconds(time.now()), apple_decode)
+	system := apple.native_system(&native, time.to_unix_seconds(time.now()), apple_decode, signed_effects = true)
 	return apple.process_main(&system, args)
 }

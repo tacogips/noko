@@ -319,7 +319,7 @@ load_all :: proc(ops: Load_Ops, fd: posix.FD, limit: int, budget: time.Duration,
 // Standard input is borrowed: it is made nonblocking for the transfer and its
 // flags are the caller's again on every exit, also when SIGINT or SIGTERM arrive,
 // which are held back until then. It is never closed.
-@(private = "file")
+@(private)
 load_input :: proc(ops: Load_Ops, fd: posix.FD, limit: int, out: ^[dynamic]u8) -> Run_Status {
 	held, before: posix.sigset_t
 	posix.sigemptyset(&held)
