@@ -32,8 +32,10 @@ import traceback
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.append(str(ROOT / "tests" / "routine"))
-from bound import approve as approve_routine  # noqa: E402
+# Step combinations also loads this harness directly by file path.
+sys.path.insert(0, str(HERE))
+import transactions
+import transaction_recovery
 
 # The plan writers of the data checks, and through them the command harness.
 _spec = importlib.util.spec_from_file_location("data_checks", ROOT / "tests" / "data_steps" / "check.py")
@@ -471,6 +473,14 @@ def process(binary, scratch, output):
     cs.run_jobs(one, cases)
     if Path(binary).name != "noko":
         case_workflow_owner_pid(scratch, output)
+    harness = sys.modules[__name__]
+    for case in transactions.CASES.values():
+        try:
+            case(harness, binary, scratch)
+        except Exception:
+            expect(False, "%s raised %s" % (case.__name__, traceback.format_exc()[-800:]))
+    if Path(binary).name != "noko":
+        transaction_recovery.run(harness, scratch, output)
 
 
 # ---------------------------------------------------------------- records
@@ -534,6 +544,11 @@ class Catalog:
 
 
 def case_routine(noko, scratch):
+    spec = importlib.util.spec_from_file_location("routine_bound", ROOT / "tests" / "routine" / "bound.py")
+    issuer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(issuer)
+    approve_routine = issuer.approve
+
     catalog = Catalog(noko, scratch)
     b = Box(noko, scratch, "routine")
     refused(b.run([seed(), records("c", "routine-create", catalog.create_config())]), "routine-create", "unapproved")
@@ -622,6 +637,19 @@ def noko_cases(noko, driver, scratch):
 
 
 def one_case(name, binary, scratch, output):
+    if name == "transaction_late_lock_retry":
+        observer, staged, events = transaction_recovery.stage_driver(ROOT, output)
+        transaction_recovery.late_lock_retry(sys.modules[__name__], staged, scratch, observer, events)
+        return
+    if name in ("transaction_recovery", "transaction_atomic_receipt"):
+        if name == "transaction_atomic_receipt":
+            transaction_recovery.run(sys.modules[__name__], scratch, output, (transactions.QUEUE,), ("after",))
+        else:
+            transaction_recovery.run(sys.modules[__name__], scratch, output)
+        return
+    if name in transactions.CASES:
+        transactions.CASES[name](sys.modules[__name__], binary, scratch)
+        return
     if name in ("workflow_owner_pid", "workflow_owner_pid_base"):
         case_workflow_owner_pid(scratch, output, name == "workflow_owner_pid_base")
         return

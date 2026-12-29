@@ -70,3 +70,28 @@ only_a_literal_load_action_reads :: proc(t: ^testing.T) {
 	load, _ = check_config(.Page_State, `{"action":"update","pageId":"p"}`, context.allocator)
 	testing.expect(t, !load)
 }
+
+@(test)
+transaction_action_and_coordinates_are_literal :: proc(t: ^testing.T) {
+	Row :: struct {op: Op, source: string, reason: Reason, load: bool}
+	for row in ([]Row{
+		{.Durable_Queue, `{"action":"enqueue","storage":{"memoryId":"chat-memory","nodeId":null},"requestId":"r","value":null}`, .None, false},
+		{.Durable_Queue, `{"action":"consume","storage":{"memoryId":"x"},"requestId":"r","value":null}`, .Config, false},
+		{.Durable_Queue, `{"action":"enqueue","storage":{"memoryId":"x"},"requestId":"r","value":{"a":1,"a":2}}`, .Config, false},
+		{.Durable_Queue, `{"action":"enqueue","storage":{"memoryId":"x"},"requestId":"{{a..b}}","value":null}`, .Template, false},
+		{.Snapshot_Store, `{"action":"load-retained","storage":{"memoryId":"x"},"label":"{{label}}"}`, .None, true},
+		{.Snapshot_Store, `{"action":"{{action}}","storage":{"memoryId":"x"}}`, .Config, false},
+		{.Snapshot_Store, `{"action":"commit","storage":{"memoryId":"x"},"value":0}`, .Config, false},
+		{.Snapshot_Scan, `{"storage":{"memoryId":"{{x}}"}}`, .Config, false},
+		{.Snapshot_Rotate, `{"storage":{"memoryId":"x"},"keep":257}`, .Config, false},
+		{.Write_Intent_Store, `{"action":"clear","storage":{"storeId":"x","scope":"write"},"released":false}`, .Config, false},
+		{.Write_Intent_Store, `{"action":"load","storage":{"storeId":"x","scope":"write","rootDirectory":"/tmp"},"reference":"{{ref}}"}`, .Config, true},
+		{.Write_Intent_Store, `{"action":"load","storage":{"storeId":"x","scope":"write"},"reference":"{{ref}}"}`, .None, true},
+	}) {
+		load, structural := check_config(row.op, row.source, context.allocator)
+		testing.expect_value(t, structural, Reason.None)
+		testing.expect_value(t, load, row.load)
+		reason := check_transaction(row.op, row.source, context.allocator)
+		testing.expectf(t, reason == row.reason, "%s: %v != %v", row.source, reason, row.reason)
+	}
+}

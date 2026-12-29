@@ -72,3 +72,22 @@ the_view_holds_the_authored_step :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, found, 1)
 }
+
+@(test)
+transaction_records_lower_only_exact_actions :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	Row :: struct {op, config: string, want: Code}
+	for row in ([]Row{
+		{"durable-queue", `{"action":"enqueue","storage":{"memoryId":"q"},"requestId":"r","value":null}`, .None},
+		{"durable-queue", `{"action":"enqueue","storage":{"memoryId":"q"},"requestId":"r","value":[{"x":1,"x":2}]}`, .Invalid_Value},
+		{"snapshot-store", `{"action":"load-retained","storage":{"memoryId":"s","nodeId":null},"label":"{{label}}"}`, .None},
+		{"snapshot-store", `{"action":"load","storage":{"memoryId":"s","memoryId":"other"}}`, .Invalid_Value},
+		{"snapshot-scan", `{"storage":{"memoryId":"s"},"maxPages":2}`, .None},
+		{"snapshot-rotate", `{"storage":{"memoryId":"s"},"keep":0}`, .None},
+		{"write-intent-store", `{"action":"stage","storage":{"storeId":"s","scope":"w"},"key":"k","serializedJSON":"{}","selectedReference":null}`, .None},
+		{"write-intent-store", `{"action":"clear","storage":{"storeId":"s","scope":"w","path":"/tmp"},"released":true}`, .Invalid_Value},
+	}) {
+		node := strings.concatenate({`"kind":"records","records":{"op":"noko/`, row.op, `","config":`, row.config, "}"}, context.temp_allocator)
+		testing.expectf(t, code_of(source_of(node)) == row.want, "%s %s", row.op, row.config)
+	}
+}

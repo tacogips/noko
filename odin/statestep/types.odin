@@ -1,4 +1,4 @@
-// Package statestep holds the pure parts of the records step: the 25 operation
+// Package statestep holds the pure parts of the records step: the records operation
 // ids, their effect class, the closed config shape, the fixed failure words,
 // the state allowances and the collection checkpoint
 // (docs/migration/noko-state-steps.md). It reads no file, clock or store.
@@ -13,9 +13,10 @@ Op :: enum u8 {
 	Cache_Configure, Cache_Exchange, Cache_Put, Cache_Get, Cache_Delete, Cache_Prune, Cache_Protect, Cache_Reconcile, Cache_Maintain,
 	Memory_Save, Memory_Update, Memory_Load, Memory_Search,
 	Routine_Create, Routine_Get, Routine_List, Routine_Update_Status, Routine_Complete, Routine_Delete,
+	Durable_Queue, Snapshot_Store, Snapshot_Scan, Snapshot_Rotate, Write_Intent_Store,
 }
 Input_As :: enum u8 {Json, Text}
-Family   :: enum u8 {Kv, Page, Cache, Memory, Routine}
+Family   :: enum u8 {Kv, Page, Cache, Memory, Routine, Queue, Snapshot, Intent}
 Effect   :: enum u8 {Read, Receipt, Write}
 // None is success. Every other value is shown to the user as a fixed word.
 Reason :: enum u8 {
@@ -27,7 +28,7 @@ MAX_CONFIG_BYTES :: 262_144
 MAX_ALLOW        :: 8
 MAX_ALLOW_NAME   :: 512
 
-Allow_Kind :: enum u8 {Kv, Cache, Memory, Maintain}
+Allow_Kind :: enum u8 {Kv, Cache, Memory, Maintain, Queue, Snapshot, Intent}
 Allowance  :: struct {kind: Allow_Kind, name: string}
 
 op_id :: proc "contextless" (op: Op) -> string {
@@ -57,6 +58,11 @@ op_id :: proc "contextless" (op: Op) -> string {
 	case .Routine_Update_Status: return "noko/routine-update-status"
 	case .Routine_Complete:      return "noko/routine-complete"
 	case .Routine_Delete:        return "noko/routine-delete"
+	case .Durable_Queue: return "noko/durable-queue"
+	case .Snapshot_Store: return "noko/snapshot-store"
+	case .Snapshot_Scan: return "noko/snapshot-scan"
+	case .Snapshot_Rotate: return "noko/snapshot-rotate"
+	case .Write_Intent_Store: return "noko/write-intent-store"
 	}
 	return ""
 }
@@ -78,18 +84,23 @@ family_of :: proc "contextless" (op: Op) -> Family {
 	case .Memory_Save, .Memory_Update, .Memory_Load, .Memory_Search: return .Memory
 	case .Routine_Create, .Routine_Get, .Routine_List, .Routine_Update_Status, .Routine_Complete, .Routine_Delete:
 		return .Routine
+	case .Durable_Queue: return .Queue
+	case .Snapshot_Store, .Snapshot_Scan, .Snapshot_Rotate: return .Snapshot
+	case .Write_Intent_Store: return .Intent
 	}
 	return .Kv
 }
 
-// Page_State and Checkpoint are Read only when load is true.
+// load reports a validated literal load action.
 effect_of :: proc "contextless" (op: Op, load: bool) -> Effect {
 	switch op {
 	case .Kv_Get, .Kv_List, .Cache_Get, .Memory_Load, .Memory_Search, .Routine_Get, .Routine_List:
 		return .Read
 	case .Page_State, .Checkpoint:
 		return .Read if load else .Write
-	case .Routine_Create, .Routine_Update_Status, .Routine_Complete, .Routine_Delete:
+	case .Snapshot_Scan: return .Read
+	case .Snapshot_Store, .Write_Intent_Store: return .Read if load else .Receipt
+	case .Routine_Create, .Routine_Update_Status, .Routine_Complete, .Routine_Delete, .Durable_Queue, .Snapshot_Rotate:
 		return .Receipt
 	case .Kv_Set, .Kv_Delete, .Cache_Configure, .Cache_Exchange, .Cache_Put, .Cache_Delete, .Cache_Prune,
 	     .Cache_Protect, .Cache_Reconcile, .Cache_Maintain, .Memory_Save, .Memory_Update:
@@ -155,17 +166,24 @@ allow_name_valid :: proc(kind: Allow_Kind, name: string) -> bool {
 	case .Kv: return true
 	case .Cache: return policy.valid_name(name, MAX_ALLOW_NAME)
 	case .Maintain: return policy.valid_id(name, true)
-	case .Memory:
-		if len(name) > 128 {return false}
-		for c in transmute([]u8)name {
-			switch c {
-			case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '_', '-':
-			case: return false
-			}
-		}
-		return true
+	case .Intent:
+		at := strings.index_byte(name, ':')
+		return at >= 0 && memory_name(name[:at]) && memory_name(name[at+1:])
+	case .Memory, .Queue, .Snapshot: return memory_name(name)
 	}
 	return false
+}
+
+@(private)
+memory_name :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > 128 {return false}
+	for c in transmute([]u8)name {
+		switch c {
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '_', '-':
+		case: return false
+		}
+	}
+	return true
 }
 
 // `KIND:NAME`. The name borrows text.
@@ -178,6 +196,9 @@ parse_allow :: proc(text: string) -> (Allowance, bool) {
 	case "cache": kind = .Cache
 	case "memory": kind = .Memory
 	case "maintain": kind = .Maintain
+	case "queue": kind = .Queue
+	case "snapshot": kind = .Snapshot
+	case "intent": kind = .Intent
 	case: return {}, false
 	}
 	name := text[at+1:]
