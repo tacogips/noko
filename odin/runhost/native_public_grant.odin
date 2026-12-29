@@ -1,6 +1,7 @@
 package runhost
 
 import "core:crypto/sha2"
+import spec "../connectors/googleservice/spec"
 import fpl "../flowplan"
 import "core:strings"
 import "core:time"
@@ -76,10 +77,15 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 		op, view, typed := fpl.native(plan, step.node)
 		if !typed || encoded != .Plugin || s.plan.nodes[step.node].repeatable {return {}, false}
 		switch scoped in view {
-		case fpl.Google_Service_View: return {}, false
+		case fpl.Google_Service_View:
+			if op != .Google_Service || count != 0 || scoped.version != spec.VERSION ||
+			   scoped.operation != grant.connector || scoped.account != grant.account ||
+			   spec.get(scoped.operation).mutation {return {}, false}
 		case fpl.Public_Search_View:
+			if grant.connector != .Invalid {return {}, false}
 			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}
 		case fpl.Public_Page_View:
+			if grant.connector != .Invalid {return {}, false}
 			pages = true
 			page := scoped
 			host, valid := fpl.public_page_authority(page.url)
@@ -114,6 +120,19 @@ native_admit :: proc(s: ^Session) -> bool {
 native_seal :: proc(s: ^Session, legacy: [32]u8) -> [32]u8 {
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
+	if s.native_grant.connector != .Invalid {
+		catalog_launch_hash_text(&hash, "noko-native-connector-grant-1")
+		catalog_launch_hash_text(&hash, spec.get(s.native_grant.connector).qualified)
+		catalog_launch_hash_text(&hash, s.native_grant.account)
+		catalog_launch_hash_text(&hash, s.native_grant.apply)
+		catalog_launch_hash_text(&hash, s.native_grant.confirm)
+		prior := legacy
+		sha2.update(&hash, prior[:])
+		sha2.update(&hash, s.native_identity[:])
+		out: [32]u8
+		sha2.final(&hash, out[:])
+		return out
+	}
 	catalog_launch_hash_text(&hash, "noko-native-grant-1")
 	catalog_launch_hash_number(&hash, u64(s.platform.public_native.version))
 	provider_count: u64

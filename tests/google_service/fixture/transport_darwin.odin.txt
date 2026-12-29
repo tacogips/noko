@@ -27,7 +27,7 @@ fixture_seed :: proc() -> int {
 	token, made := secret.make_secret("fixture-token")
 	if !made {return 1}
 	defer secret.destroy(&token)
-	for role in ([2]string{"writer", "reader"}) {
+	for role in ([4]string{"writer", "reader", "deleter", "admin"}) {
 		subject, s_err := strings.concatenate({"google-service:", role}, context.temp_allocator)
 		if s_err != nil {return 1}
 		grant := auth.Grant{subject = subject, access = token, client_id = "fixture",
@@ -72,10 +72,20 @@ fixture_service_perform :: proc(_: ^transport.Client, request: transport.Request
 	list_projects :: "https://cloudresourcemanager.googleapis.com/v3/projects:search"
 	list_services :: "https://serviceusage.googleapis.com/v1/projects/123456789/services?filter=state%3AENABLED&fields=services%28name%2Cstate%29%2CnextPageToken&pageSize=50"
 	switch request.url {
-	case list_services, list_services + "&pageToken=abc%2B%2F%3D":
+	case list_services, list_services + "&pageToken=abc%2B%2F%3D", list_services + "&pageToken=third":
 		if request.method != .GET {return {}, failed}
 		first := request.url == list_services
-		if !fixture_log(home, "services-first\n" if first else "services-next\n") {return {}, failed}
+		third := request.url == list_services + "&pageToken=third"
+		event := "services-first\n" if first else ("services-third\n" if third else "services-next\n")
+		if !fixture_log(home, event) {return {}, failed}
+		page, path_err := strings.concatenate({home, "/", event[:len(event)-1], ".json"}, context.temp_allocator)
+		if path_err != nil {return {}, failed}
+		if os.exists(page) {
+			body_bytes, read_err := os.read_entire_file(page, context.temp_allocator)
+			if read_err != nil {return {}, failed}
+			return fixture_reply(string(body_bytes))
+		}
+		if third {return {}, failed}
 		json := strings.builder_make(context.temp_allocator)
 		strings.write_string(&json, `{"services":[`)
 		start, end := 0, 50
@@ -114,8 +124,110 @@ fixture_service_perform :: proc(_: ^transport.Client, request: transport.Request
 		if request.method != .GET || !os.exists(created) || !fixture_log(home, "poll-create\n") {return {}, failed}
 		return fixture_reply(`{"name":"operations/create","done":true,"response":{"name":"projects/123/locations/global/keys/key1"}}`)
 	case keys + "/key1":
-		if request.method != .GET || !os.exists(created) || !fixture_log(home, "key\n") {return {}, failed}
+		if !os.exists(created) {return fixture_extended(home, request)}
+		if request.method != .GET || !fixture_log(home, "key\n") {return {}, failed}
 		return fixture_reply(`{"name":"projects/123/locations/global/keys/key1","keyString":"fixture-token","restrictions":{"apiTargets":[{"service":"api.example"}]}}`)
 	}
-	return {}, failed
+	return fixture_extended(home, request)
+}
+
+fixture_extended :: proc(home: string, request: transport.Request) -> (transport.Response, transport.Failure) {
+	failed := transport.Failure{code = .Invalid_Request}
+	state_path, err := strings.concatenate({home, "/resource-state"}, context.temp_allocator)
+	if err != nil {return {}, failed}
+	value, read := os.read_entire_file(state_path, context.temp_allocator)
+	current := string(value) if read == nil else ""
+	body, _ := request.body.([]u8)
+	billing :: "https://cloudbilling.googleapis.com/v1/projects/demo/billingInfo"
+	key :: "https://apikeys.googleapis.com/v2/projects/123/locations/global/keys/key1"
+	project :: "https://cloudresourcemanager.googleapis.com/v3/projects/123"
+	quota :: "https://serviceusage.googleapis.com/v1beta1/projects/123/services/api.example/consumerQuotaMetrics/metric/limits/limit/consumerOverrides"
+	override_name :: "projects/123/services/api.example/consumerQuotaMetrics/metric/limits/limit/consumerOverrides/ov1"
+	event, next, reply := "", "", ""
+
+	switch request.url {
+	case project + ":testIamPermissions":
+		if request.method != .POST || string(body) != `{"permissions":["resourcemanager.projects.get"]}` {return {}, failed}
+		event, reply = "iam-test", `{"permissions":["resourcemanager.projects.get"]}`
+	case "https://serviceusage.googleapis.com/v1beta1/projects/123/services/api.example/consumerQuotaMetrics":
+		if request.method != .GET {return {}, failed}
+		event, reply = "metrics-read", `{"metrics":[{"name":"projects/123/services/api.example/consumerQuotaMetrics/metric","metric":"metric"}]}`
+	case billing:
+		if request.method == .PUT {
+			switch string(body) {
+			case `{"billingAccountName":"billingAccounts/b1"}`: event, next, current = "billing-link", "linked", "linked"
+			case `{"billingAccountName":""}`: event, next, current = "billing-unlink", "unlinked", "unlinked"
+			case: return {}, failed
+			}
+		} else if request.method == .GET {event = "billing-read"} else {return {}, failed}
+		reply = `{"name":"projects/demo/billingInfo","projectId":"demo","billingEnabled":false,"billingAccountName":""}`
+		if current == "linked" {reply = `{"name":"projects/demo/billingInfo","projectId":"demo","billingEnabled":true,"billingAccountName":"billingAccounts/b1"}`}
+	case key, key + "?updateMask=restrictions", key + ":undelete":
+		if request.method == .GET && request.url == key {
+			event = "key-read"
+			reply = `{"name":"projects/123/locations/global/keys/key1","restrictions":{"apiTargets":[{"service":"old.example"}]}}`
+			switch current {
+			case "key-restrict": reply = `{"name":"projects/123/locations/global/keys/key1","restrictions":{"apiTargets":[{"service":"api.example"}]}}`
+			case "key-delete": reply = `{"name":"projects/123/locations/global/keys/key1","deleteTime":"2026-01-01T00:00:00Z"}`
+			}
+		} else {
+			switch {
+			case request.method == .PATCH && request.url == key + "?updateMask=restrictions" &&
+			     string(body) == `{"restrictions":{"apiTargets":[{"service":"api.example"}]}}`: event = "key-restrict"
+			case request.method == .DELETE && request.url == key: event = "key-delete"
+			case request.method == .POST && request.url == key + ":undelete": event = "key-restore"
+			case: return {}, failed
+			}
+			next = event
+			reply = `{"name":"operations/key-change","done":false}`
+		}
+	case "https://apikeys.googleapis.com/v2/operations/key-change":
+		if request.method != .GET || current == "" {return {}, failed}
+		event, reply = "poll-key", `{"name":"operations/key-change","done":true,"response":{"name":"projects/123/locations/global/keys/key1"}}`
+	case project, project + ":undelete":
+		if request.method == .GET && request.url == project {
+			event = "project-read"
+			reply = `{"name":"projects/123","projectId":"demo","state":"ACTIVE"}`
+			if current == "project-delete" {reply = `{"name":"projects/123","projectId":"demo","state":"DELETE_REQUESTED"}`}
+		} else {
+			switch {
+			case request.method == .DELETE && request.url == project: event = "project-delete"
+			case request.method == .POST && request.url == project + ":undelete": event = "project-restore"
+			case: return {}, failed
+			}
+			next = event
+			reply = `{"name":"operations/project-change","done":false}`
+		}
+	case "https://cloudresourcemanager.googleapis.com/v3/operations/project-change":
+		if request.method != .GET || current == "" {return {}, failed}
+		event, reply = "poll-project", `{"name":"operations/project-change","done":true,"response":{"name":"projects/123"}}`
+	case quota, quota + "/ov1", quota + "/ov1?updateMask=overrideValue":
+		if request.method == .GET && request.url == quota {
+			event, reply = "quota-read", `{"overrides":[]}`
+			switch current {
+			case "quota-create", "quota-update":
+				reply = `{"overrides":[{"name":"` + override_name + `","overrideValue":"7"}]}`
+			case "quota-prior":
+				reply = `{"overrides":[{"name":"` + override_name + `","overrideValue":"1"}]}`
+			}
+		} else {
+			switch {
+			case request.method == .POST && request.url == quota && string(body) == `{"overrideValue":"7"}`: event = "quota-create"
+			case request.method == .PATCH && request.url == quota + "/ov1?updateMask=overrideValue" &&
+			     string(body) == `{"overrideValue":"7"}`: event = "quota-update"
+			case request.method == .DELETE && request.url == quota + "/ov1": event = "quota-delete"
+			case: return {}, failed
+			}
+			next = event
+			reply = `{"name":"projects/123/operations/quota-change","done":false}`
+		}
+	case "https://serviceusage.googleapis.com/v1beta1/projects/123/operations/quota-change":
+		if request.method != .GET || current == "" {return {}, failed}
+		event, reply = "poll-quota", `{"name":"projects/123/operations/quota-change","done":true,"response":{"name":"` + override_name + `"}}`
+	case:
+		return {}, failed
+	}
+	if next != "" && os.write_entire_file(state_path, next) != nil {return {}, failed}
+	if !fixture_log(home, event) || !fixture_log(home, "\n") {return {}, failed}
+	return fixture_reply(reply)
 }

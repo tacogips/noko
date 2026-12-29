@@ -1,12 +1,14 @@
 package runhost
 
 import "core:strings"
+import spec "../connectors/googleservice/spec"
 import fpl "../flowplan"
 import sg "../stepgrant"
 
 // Selectors borrow argv. Admission canonicalizes a separate copy.
 Native_Selectors :: struct {
 	search, page: string,
+	connector, apply, confirm: string,
 	authorized: bool,
 }
 
@@ -15,6 +17,8 @@ Native_Grant :: struct {
 	hosts: [fpl.PUBLIC_HOST_LIMIT][253]u8,
 	lengths: [fpl.PUBLIC_HOST_LIMIT]u8,
 	host_count: int,
+	connector: spec.ID,
+	account, apply, confirm: string,
 }
 
 native_host_allowed :: proc(grant: ^Native_Grant, hostname: string) -> bool {
@@ -30,7 +34,22 @@ native_host_allowed :: proc(grant: ^Native_Grant, hostname: string) -> bool {
 
 @(private)
 native_selectors :: proc(sel: Native_Selectors) -> (g: Native_Grant, ok: bool) {
-	if !sel.authorized || (sel.search == "" && sel.page == "") {return {}, false}
+	if !sel.authorized {return {}, false}
+	if sel.connector != "" {
+		if sel.search != "" || sel.page != "" {return {}, false}
+		prefix :: "google-service."
+		if !strings.has_prefix(sel.connector, prefix) {return {}, false}
+		separator := strings.index_byte(sel.connector, '@')
+		if separator <= len(prefix) {return {}, false}
+		operation := spec.select(spec.VERSION, sel.connector[len(prefix):separator])
+		account := sel.connector[separator + 1:]
+		if operation.id == .Invalid || !spec.account_name(account) {return {}, false}
+		if operation.mutation {
+			if !connector_hex(sel.apply, 32) || !connector_hex(sel.confirm, 64) {return {}, false}
+		} else if sel.apply != "" || sel.confirm != "" {return {}, false}
+		return {connector = operation.id, account = account, apply = sel.apply, confirm = sel.confirm}, true
+	}
+	if sel.apply != "" || sel.confirm != "" || (sel.search == "" && sel.page == "") {return {}, false}
 	if sel.search != "" {
 		it := sel.search
 		for item in strings.split_iterator(&it, ",") {
@@ -64,6 +83,16 @@ native_selectors :: proc(sel: Native_Selectors) -> (g: Native_Grant, ok: bool) {
 }
 
 @(private)
+connector_hex :: proc(text: string, size: int) -> bool {
+	if len(text) != size {return false}
+	for i in 0..<size {
+		c := text[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {return false}
+	}
+	return true
+}
+
+@(private)
 native_local_name :: proc(host: string) -> bool {
 	for suffix in ([5]string{".local", ".localhost", ".internal", ".localdomain", ".home.arpa"}) {
 		if strings.has_suffix(host, suffix) {return true}
@@ -92,14 +121,25 @@ native_request_ok :: proc(req: Request) -> bool {
 strip_native :: proc(req: ^Request, rest: []string, buf: ^[32]string) -> ([]string, bool) {
 	claimed := false
 	for arg in rest {
-		if arg == "--public-search" || arg == "--public-page" {claimed = true; break}
+		switch arg {
+		case "--public-search", "--public-page", "--connector-grant", "--connector-apply", "--connector-confirm":
+			claimed = true
+		}
+		if claimed {break}
 	}
 	if !claimed {return rest, true}
 	n := 0
 	for i := 0; i < len(rest); i += 1 {
 		switch rest[i] {
-		case "--public-search", "--public-page":
-			field := &req.native.search if rest[i] == "--public-search" else &req.native.page
+		case "--public-search", "--public-page", "--connector-grant", "--connector-apply", "--connector-confirm":
+			field: ^string
+			switch rest[i] {
+			case "--public-search": field = &req.native.search
+			case "--public-page": field = &req.native.page
+			case "--connector-grant": field = &req.native.connector
+			case "--connector-apply": field = &req.native.apply
+			case "--connector-confirm": field = &req.native.confirm
+			}
 			if field^ != "" || i+1 >= len(rest) || rest[i+1] == "" {return nil, false}
 			field^ = rest[i+1]
 			i += 1

@@ -33,7 +33,8 @@ project_record :: proc(root: json.Object, project: string, secrets: []string, ds
 	if !strings.has_prefix(name, "projects/") {return false}
 	number := name[len("projects/"):]
 	if !safe_identifier(number, secrets) || !safe_identifier(id, secrets) ||
-	   (project != "" && number != project && id != project) {return false}
+	   (project != "" && (number != project &&
+	    (spec.project_operand_valid(.Services_List, project) || id != project))) {return false}
 	for i in 0..<len(number) {
 		if number[i] < '0' || number[i] > '9' {return false}
 	}

@@ -4,6 +4,7 @@ import "core:crypto"
 import "core:crypto/hash"
 import "core:mem"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -15,7 +16,7 @@ import poll "../../connectors/googleservice/poll"
 import reader "../../connectors/googleservice/reader"
 import spec "../../connectors/googleservice/spec"
 import wire "../../connectors/googleservice/wire"
-import writer "../../connectors/googleservice/writer"
+import execution "../../connectors/googleservice/execution"
 import secret "../../connectors/secret"
 import transport "../../connectors/transport"
 
@@ -36,7 +37,7 @@ Service_Mutation :: struct {
 connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	value := input^
 	selection := &value
-	if selection.snapshot != "" || !intent.priority_op(selection.id) {
+	if selection.snapshot != "" || !spec.get(selection.id).mutation {
 		return service_error("noko: google-service: operation unavailable\n", 2)
 	}
 	home := os.get_env("HOME", context.temp_allocator)
@@ -53,15 +54,15 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	key: intent.Key
 	defer mem.zero_explicit(&key, size_of(key))
 	plan: intent.Plan
-	saved: intent.Priority_Plan
+	saved: intent.Durable_Plan
 	id: intent.ID
 	confirmation: intent.Digest
 	if selection.mode != .Plan {
 		if !intent.parse_hex(selection.intent, id[:]) ||
-		   !intent.signing_key_at(dir, false, &key) || !intent.load_priority_at(dir, id, &saved) {
+		   !intent.signing_key_at(dir, false, &key) || !intent.load_durable_at(dir, id, &saved) {
 			return service_error("noko: google-service: invalid intent\n", 2)
 		}
-		view, operands, valid := intent.priority_view(&saved)
+		view, operands, valid := intent.durable_plan_view(&saved)
 		if !valid || view.op != selection.id || view.binding.account != selection.account {return 2}
 		plan = view
 		if selection.mode == .Status {
@@ -71,7 +72,7 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	}
 
 	storage: wire.Storage
-	request, built := writer.build(selection.id, &selection.operands, &storage)
+	request, built := execution.mutation_request(selection.id, &selection.operands, &storage)
 	if !built {return 2}
 	if selection.mode != .Plan {
 		at := time.time_to_unix(time.now()) if selection.mode == .Apply else plan.issued
@@ -101,7 +102,8 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 		deadline = time.tick_add(time.tick_now(), 5 * time.Minute),
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 	}
-	binding, found := google.service_binding(&env, selection.account, .Writer)
+	role := spec.get(selection.id).role
+	binding, found := google.service_binding(&env, selection.account, role)
 	if !found || (selection.mode != .Plan && binding != plan.binding) {return 3}
 	// lifetime: the admission and token are borrowed by synchronous transport only.
 	admission := Service_Admission{env = &env, binding = binding}
@@ -121,7 +123,7 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 	lease, leased := google.service_lease(&env, binding)
 	defer auth.lease_destroy(&lease)
 	if leased != .Ok {return 3}
-	current, same_login := google.service_binding(&env, binding.account, .Writer)
+	current, same_login := google.service_binding(&env, binding.account, role)
 	if !same_login || current.login != binding.login || current.generation != lease.generation ||
 	   (selection.mode != .Plan && current != plan.binding) {return 3}
 	admission.binding = current
@@ -147,8 +149,8 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 		plan, found = intent.sign(id, selection.id, current, {}, fingerprint, request,
 		                          env.now(env.ctx), &key)
 		if !found {return 1}
-		record, encoded := intent.priority_plan_record(&plan, &selection.operands)
-		if !encoded || !intent.save_priority_at(dir, &record) || !service_live(&admission) {return 1}
+		record, encoded := intent.durable_plan_record(&plan, &selection.operands)
+		if !encoded || !intent.save_durable_at(dir, &record) || !service_live(&admission) {return 1}
 		id_bytes: [32]u8
 		digest_bytes: [64]u8
 		id_text, id_ok := intent.format_hex(id[:], id_bytes[:])
@@ -159,7 +161,27 @@ connector_service_mutation :: proc(input: ^spec.Selection) -> int {
 		wire.write(&output, "{\"status\":\"planned\",\"id\":\"", id_text, "\",\"confirmation\":\"",
 		           digest_text, "\",\"operation\":\"", selection.grant, "\",\"account\":\"", selection.account,
 		           "\",\"project\":\"", selection.operands.project, "\",\"service\":\"",
-		           selection.operands.service, "\"}\n")
+		           selection.operands.service, "\"")
+		operands := &selection.operands
+		for field in ([5]spec.Field{.Key, .Metric, .Limit, .Override, .Billing_Account}) {
+			if field not_in operands.fields {continue}
+			value: string
+			#partial switch field {
+			case .Key: value = operands.key
+			case .Metric: value = operands.metric
+			case .Limit: value = operands.limit
+			case .Override: value = operands.override
+			case .Billing_Account: value = operands.billing_account
+			}
+			wire.write(&output, ",\"", spec.field_name(field), "\":\"", value, "\"")
+		}
+		if .Value in operands.fields {
+			digits: [32]u8
+			value, valid := strconv.write_int(digits[:], operands.value, 10)
+			if !valid {return 1}
+			wire.write(&output, ",\"value\":", value)
+		}
+		wire.write(&output, "}\n")
 		if output.failed {return 1}
 		return help_write(string(buffer[:output.used]))
 	}
@@ -218,7 +240,7 @@ mutation_request :: proc(job: ^Service_Mutation, request: wire.Request) -> (tran
 		method = method,
 		url = string(url_bytes[:url.used]), admission = env.admission, cancel = env.cancel,
 		body = transmute([]u8)request.body,
-		headers = {{"Content-Type", "application/json"}} if request.method == .Post else nil,
+		headers = {{"Content-Type", "application/json"}} if request.body != "" else nil,
 		credential = transport.Credential{request.host, "Authorization", "Bearer ", job.lease.access},
 		limits = {body = spec.MAX_BODY_BYTES, error_body = spec.MAX_STATE_BYTES, total = left, attempts = 1},
 	})
@@ -233,15 +255,7 @@ mutation_request :: proc(job: ^Service_Mutation, request: wire.Request) -> (tran
 mutation_fingerprint :: proc(ctx: rawptr) -> (intent.Digest, bool) {
 	job := (^Service_Mutation)(ctx)
 	storage: wire.Storage
-	req, args := wire.Request{}, job.selection.operands
-	built: bool
-	if job.selection.id == .Services_Enable {
-		req, built = reader.build(.Services_Get, &args, &storage)
-	} else {
-		args.fields = {.Project}
-		args.service = ""
-		req, built = reader.build(.Keys_List, &args, &storage)
-	}
+	req, args, built := execution.probe_request(job.selection.id, &job.selection.operands, &storage)
 	if !built {return {}, false}
 	response, ok := mutation_request(job, req)
 	defer transport.response_destroy(&response)
@@ -251,7 +265,7 @@ mutation_fingerprint :: proc(ctx: rawptr) -> (intent.Digest, bool) {
 	if job.selection.id == .Services_Enable {
 		if wire.service_state(response.status, body) != .Disabled {return {}, false}
 		hash.hash_string_to_buffer(.SHA256, "service-disabled", digest[:])
-	} else {
+	} else if job.selection.id == .Keys_Create {
 		if wire.classify(response.status, body) != .Ready {return {}, false}
 		checked: [spec.MAX_OUTPUT_BYTES]u8
 		out := wire.Buffer{data = checked[:]}
@@ -259,6 +273,11 @@ mutation_fingerprint :: proc(ctx: rawptr) -> (intent.Digest, bool) {
 		_, cursor, valid := wire.append_listing(.Keys_List, body, args.project, 0, secrets[:], &out)
 		if !valid || cursor.length != 0 {return {}, false}
 		hash.hash_string_to_buffer(.SHA256, string(checked[:out.used]), digest[:])
+	} else {
+		if wire.classify(response.status, body) != .Ready {return {}, false}
+		fingerprint, valid := wire.mutation_evidence(job.selection.id, &job.selection.operands, &args, body,
+		                                            secret.expose(job.lease.access), "", false)
+		return intent.Digest(fingerprint), valid
 	}
 	return digest, true
 }
@@ -269,6 +288,13 @@ mutation_send :: proc(ctx: rawptr, request: wire.Request) -> bool {
 	response, ok := mutation_request(job, request)
 	defer transport.response_destroy(&response)
 	if !ok || wire.classify(response.status, string(response.body)) != .Ready {return false}
+	if job.selection.id == .Billing_Link || job.selection.id == .Billing_Unlink {
+		args := &job.selection.operands
+		_, valid := wire.mutation_evidence(job.selection.id, args, args, string(response.body),
+		                                   secret.expose(job.lease.access), "", true)
+		if valid {job.reply.status = .Succeeded}
+		return valid
+	}
 	job.reply = wire.operation_reply(string(response.body), "", secret.expose(job.lease.access))
 	return job.reply.status != .Invalid
 }
@@ -279,6 +305,14 @@ finish_mutation :: proc(job: ^Service_Mutation, resumed := false) -> int {
 	name := string(initial.name[:initial.name_len])
 	args := &job.selection.operands
 	env := job.admission.env
+	if name == "" && initial.status == .Succeeded &&
+	   (job.selection.id == .Billing_Link || job.selection.id == .Billing_Unlink) {
+		if !mutation_readback(job, initial) || !service_live(job.admission) ||
+		   !intent.save_receipt_at(job.dir, job.id, job.confirmation, job.key, .Succeeded, "") {
+			return mutation_result(.Unknown)
+		}
+		return mutation_result(.Succeeded)
+	}
 	state, admitted := poll.start(job.selection.id, args.project, name, i64(time.tick_diff({}, time.tick_now())), i64(time.tick_diff({}, env.deadline)))
 	if !admitted || (!resumed && !intent.save_receipt_at(job.dir, job.id, job.confirmation, job.key, .Pending, name)) {
 		return mutation_result(.Unknown)
@@ -331,6 +365,17 @@ mutation_readback :: proc(job: ^Service_Mutation, reply: ^wire.Operation_Reply) 
 		response, ok := mutation_request(job, request)
 		defer transport.response_destroy(&response)
 		return ok && wire.service_state(response.status, string(response.body)) == .Ready
+	}
+	if job.selection.id != .Keys_Create {
+		request, probe, built := execution.probe_request(job.selection.id, &args, &storage)
+		if !built {return false}
+		response, ok := mutation_request(job, request)
+		defer transport.response_destroy(&response)
+		if !ok || wire.classify(response.status, string(response.body)) != .Ready {return false}
+		name := string(reply.resource[:reply.resource_len])
+		_, verified := wire.mutation_evidence(job.selection.id, &args, &probe, string(response.body),
+		                                      secret.expose(job.lease.access), name, true)
+		return verified
 	}
 	prefix_bytes: [spec.MAX_ID_BYTES + len("projects//locations/global/keys/")]u8
 	prefix := wire.Buffer{data = prefix_bytes[:]}

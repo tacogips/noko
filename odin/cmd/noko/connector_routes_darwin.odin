@@ -7,7 +7,6 @@ import "core:time"
 import approot "../../approot"
 import auth "../../connectors/auth"
 import google "../../connectors/google"
-import intent "../../connectors/googleservice/intent"
 import admin "../../connectors/googleservice/admin"
 import policy "../../connectors/googleservice/policy"
 import reader "../../connectors/googleservice/reader"
@@ -106,7 +105,7 @@ google_service_family_help :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode != .Help {return 0, false}
 	flowrun.native_ignore_sigpipe()
 	buffer: [8192]u8
-	NOTICE :: "Project, service, and key discovery, reads, IAM checks, billing reads, and quota lists are available. Service enablement and restricted key creation use confirmation. Other mutations are planned.\n\n"
+	NOTICE :: "Project, service, and key discovery, reads, IAM checks, billing reads, and quota lists are available. Changes require a separate confirmation.\n\n"
 	copy(buffer[:], NOTICE)
 	text, fits := guides.google_service_help(buffer[len(NOTICE):], selection.id)
 	if !fits {return 1, true}
@@ -122,14 +121,39 @@ service_stop :: proc "c" (_: posix.Signal) {
 }
 
 @(private)
+Service_Read_Work :: struct {
+	output: []u8,
+	size: int,
+	deadline: time.Tick,
+	cancel: ^transport.Cancel,
+	live_ctx: rawptr,
+	live: proc(rawptr) -> bool,
+}
+
+@(private)
+service_read_reply :: proc(work: ^Service_Read_Work, text: string) -> int {
+	if work == nil {return help_write(text)}
+	if len(text) > len(work.output) {return 1}
+	work.size = copy(work.output, text)
+	return 0
+}
+
+@(private)
+service_read_error :: proc(work: ^Service_Read_Work, text: string, code: int) -> int {
+	return code if work != nil else service_error(text, code)
+}
+
+@(private)
 Service_Admission :: struct {
 	env: ^google.Env,
 	binding: policy.Binding,
+	work: ^Service_Read_Work,
 }
 
 @(private)
 service_live :: proc(ctx: rawptr) -> bool {
 	job := (^Service_Admission)(ctx)
+	if job.work != nil && (job.work.live == nil || !job.work.live(job.work.live_ctx)) {return false}
 	if transport.cancelled(job.env.cancel) || time.tick_diff(time.tick_now(), job.env.deadline) <= 0 {
 		return false
 	}
@@ -155,7 +179,7 @@ google_service_family_run :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode == .Help {
 		return service_error("noko: google-service: invalid arguments\n", 2), true
 	}
-	if intent.priority_op(selection.id) && selection.mode != .Read {
+	if spec.get(selection.id).mutation && selection.mode != .Read {
 		flowrun.native_ignore_sigpipe()
 		return connector_service_mutation(&selection), true
 	}
@@ -168,8 +192,9 @@ google_service_family_run :: proc(args: []string) -> (int, bool) {
 	return connector_service_read(family, &selection), true
 }
 
-@(private = "file")
-connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Selection) -> int {
+@(private)
+connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Selection, work: ^Service_Read_Work = nil) -> int {
+	if work != nil && (work.live == nil || !work.live(work.live_ctx)) {return 130}
 	// Parsing, exact grant and typed operands were checked before storage.
 	storage: wire.Storage
 	role := spec.get(selection.id).role
@@ -179,7 +204,7 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 	} else {
 		request, built = reader.build(selection.id, &selection.operands, &storage)
 	}
-	if !built {return service_error("noko: google-service: invalid request\n", 2)}
+	if !built {return service_read_error(work, "noko: google-service: invalid request\n", 2)}
 	credential_host := false
 	for host in family.credential_hosts {
 		if host == request.host {credential_host = true; break}
@@ -188,15 +213,17 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 	home := os.get_env("HOME", context.temp_allocator)
 	root_buf: [approot.MAX_PATH]u8
 	root, located := approot.locate(home, .App, root_buf[:])
-	if !located {return service_error("noko: google-service: invalid application root\n", 1)}
+	if !located {return service_read_error(work, "noko: google-service: invalid application root\n", 1)}
 	credentials, joined := strings.concatenate({root, "/credentials"}, context.temp_allocator)
 	if joined != nil {return 1}
 	store, opened := auth.open(credentials, false)
-	if opened != .Ok {return service_error("noko: google-service: account unavailable\n", 3)}
+	if opened != .Ok {return service_read_error(work, "noko: google-service: account unavailable\n", 3)}
 	defer auth.close(&store)
 
-	posix.signal(.SIGINT, service_stop)
-	posix.signal(.SIGTERM, service_stop)
+	if work == nil {
+		posix.signal(.SIGINT, service_stop)
+		posix.signal(.SIGTERM, service_stop)
+	}
 	oauth_hosts := [1]string{"oauth2.googleapis.com"}
 	oauth: transport.Client
 	if transport.client_open(&oauth, {hosts = oauth_hosts[:]}) != .None {return 1}
@@ -206,10 +233,15 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 		deadline = time.tick_add(time.tick_now(), 30 * time.Second),
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 	}
+	if work != nil {
+		env.cancel = work.cancel
+		if time.tick_diff(work.deadline, env.deadline) > 0 {env.deadline = work.deadline}
+		if !work.live(work.live_ctx) {return 130}
+	}
 	binding, found := google.service_binding(&env, selection.account, role)
-	if !found {return service_error("noko: google-service: operation role required\n", 3)}
+	if !found {return service_read_error(work, "noko: google-service: operation role required\n", 3)}
 	// lifetime: borrowed only by synchronous OAuth and service transport calls.
-	admission := Service_Admission{env = &env, binding = binding}
+	admission := Service_Admission{env = &env, binding = binding, work = work}
 	env.admission = {ctx = &admission, allowed = service_live}
 	hosts := [1]string{request.host}
 	client: transport.Client
@@ -269,14 +301,14 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 			if !decoded || !service_live(&admission) {break}
 			decision, next_query := reader.page(&page_state, count, string(cursor.bytes[:cursor.length]), query_buffer[:], request.query)
 			switch decision {
-			case .Invalid: return service_error("noko: google-service: invalid continuation or listing limit exceeded\n", 1)
+			case .Invalid: return service_read_error(work, "noko: google-service: invalid continuation or listing limit exceeded\n", 1)
 			case .More:
 				query = next_query
 				continue
 			case .Complete:
 				wire.write(&aggregate, "]}\n")
 				if !aggregate.failed && service_live(&admission) {
-					return help_write(string(listing_output[:aggregate.used]))
+					return service_read_reply(work, string(listing_output[:aggregate.used]))
 				}
 			}
 			break
@@ -296,19 +328,19 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 			} else {
 				result, decoded = wire.key_result(body, selection.operands.project, selection.operands.key, secrets[:], buffer[:])
 			}
-			if decoded && service_live(&admission) {return help_write(result)}
+			if decoded && service_live(&admission) {return service_read_reply(work, result)}
 			break
 		}
 		if status == .Ready {status = wire.service_state(response.status, body)}
 		if !service_live(&admission) {break}
 		switch status {
-		case .Ready: return help_write("{\"state\":\"ENABLED\"}\n")
-		case .Disabled: return help_write("{\"state\":\"DISABLED\"}\n")
-		case .Throttled: return service_error("noko: google-service: throttled\n", 4)
-		case .Denied: return service_error("noko: google-service: access denied\n", 3)
+		case .Ready: return service_read_reply(work, "{\"state\":\"ENABLED\"}\n")
+		case .Disabled: return service_read_reply(work, "{\"state\":\"DISABLED\"}\n")
+		case .Throttled: return service_read_error(work, "noko: google-service: throttled\n", 4)
+		case .Denied: return service_read_error(work, "noko: google-service: access denied\n", 3)
 		case .Invalid, .Provider_Failure: break
 		}
 	}
-	if transport.cancelled(&service_cancel) {return 130}
-	return service_error("noko: google-service: result unavailable\n", 1)
+	if transport.cancelled(env.cancel) {return 130}
+	return service_read_error(work, "noko: google-service: result unavailable\n", 1)
 }

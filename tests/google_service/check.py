@@ -8,10 +8,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "odin/catalog"))
 import check_modes
+from fixture_fds import fd_env, fixture_fds
 
 SUITE = Path("tests/google_service")
 SERVICE = Path("odin/connectors/googleservice")
@@ -44,7 +47,8 @@ def help_matches(output):
     return operations == HELP_OPERATIONS
 
 
-def run(args, work, log, limit=60, *, shipped=False, journey_home=None):
+def run(args, work, log, limit=60, *, shipped=False, journey_home=None, catalog_fds=(),
+        receipt_cut=None):
     with tempfile.TemporaryDirectory(prefix="child.", dir=work) as scratch:
         child = Path(scratch)
         home = journey_home or child / "home"
@@ -53,21 +57,38 @@ def run(args, work, log, limit=60, *, shipped=False, journey_home=None):
         env = dict(base_env, HOME=str(home), TMPDIR=str(child), TMP=str(child), TEMP=str(child),
                    XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
                    XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"))
+        if catalog_fds:
+            fd_env(env, catalog_fds)
+        if receipt_cut is not None:
+            env["RH_CRASH_POINT"] = f"after_receipt_commit:{receipt_cut}"
         with log.open("wb") as out:
             proc = subprocess.Popen(args, cwd=child, env=env, process_group=0,
+                                    pass_fds=catalog_fds,
                                     stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
-            timed_out = False
+            deadline = time.monotonic() + limit
+            exited = False
             try:
-                proc.wait(timeout=limit)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+                # Keep the group leader waitable until cleanup so its PID
+                # cannot be reused between observing exit and killing descendants.
+                while time.monotonic() < deadline:
+                    if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+                        exited = True
+                        break
+                    time.sleep(0.02)
             finally:
                 # Reap the owned process and kill any descendants still holding its log.
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                status = proc.wait(timeout=10)
+                except PermissionError:
+                    # Darwin can return EPERM when the retained leader is a zombie.
+                    if not exited:
+                        proc.kill()
+                        raise
+                finally:
+                    status = proc.wait(timeout=10)
+            timed_out = not exited
             out.write(f"\nexit={status}, timeout={timed_out}\n".encode())
     print(f"{log} (exit {status}, timeout={timed_out})", flush=True)
     return status, timed_out
@@ -133,7 +154,7 @@ def marker_race(output, scratch):
     return []
 
 
-def shipped_mutations(output, scratch):
+def shipped_mutations(output, scratch, *, workflow_only=False):
     stage = scratch / "staged"
     cmd = stage / "odin/cmd/noko"
     cmd.mkdir(parents=True)
@@ -160,19 +181,63 @@ def shipped_mutations(output, scratch):
     shutil.copy2(ROOT / SUITE / "fixture/transport_darwin.odin.txt", cmd / "fixture_transport_darwin.odin")
     binary = output / "noko-fixture"
     build = output / "noko-fixture-build.log"
-    status, timed_out = run(["odin", "build", cmd, "-vet", "-vet-packages:main",
+    status, timed_out = run(["odin", "build", cmd, "-vet", "-vet-packages:main", "-define:RUNHOST_DRIVER=true",
                              *check_modes.plain(), f"-out:{binary}"],
                             scratch, build, limit=180)
     if status != 0 or timed_out:
         return [str(build)]
 
-    def operation(home, label, args, expected):
+    def operation(home, label, args, expected, *, catalog_fds=(), raw=False, receipt_cut=None):
         log = output / f"{label}.log"
-        status, timed_out = run([binary, *args], scratch, log, shipped=True, journey_home=home)
+        status, timed_out = run([binary, *args], scratch, log, shipped=True,
+                                journey_home=home, catalog_fds=catalog_fds, receipt_cut=receipt_cut)
         data = log.read_bytes()
         if status != expected or timed_out or b"fixture-token" in data:
             raise AssertionError(str(log))
+        if raw:
+            return data.removesuffix(f"\nexit={status}, timeout=False\n".encode())
         return json.loads(data.splitlines()[0]) if data.startswith(b"{") else None
+
+    home = scratch / "stored-workflow"
+    home.mkdir(mode=0o700)
+    for name in ("config", "store", "project", "runs"):
+        (home / name).mkdir(mode=0o700)
+    source = json.dumps({
+        "format": "noko-plan-2", "id": "service-read", "entryStepId": "start",
+        "nodes": [{"id": "start", "kind": "literal", "text": "ready"},
+                  {"id": "read", "kind": "native",
+                   "native": {"op": "google-service.projects.list", "account": "reader"}}],
+        "steps": [{"id": "start", "nodeId": "start"}, {"id": "read", "nodeId": "read"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "read"}}],
+    }, separators=(",", ":")).encode() + b"\n"
+    definition = home / "project/service-read.json"
+    definition.write_bytes(source)
+    definition.chmod(0o600)
+    operation(home, "native-seed", ["fixture-seed"], 0)
+    with fixture_fds(home) as fds:
+        def workflow(label, args, expected=0, receipt_cut=None):
+            return operation(home, "native-" + label, ["workflow", *args], expected,
+                             catalog_fds=fds, raw=True, receipt_cut=receipt_cut)
+
+        workflow("catalog-init", ["catalog", "init"])
+        workflow("register", ["register", definition.name])
+        snapshot = json.loads(workflow("show", ["catalog", "show", "service-read"]))["snapshot"]
+        assert workflow("export", ["catalog", "export", "service-read"]) == source
+        store = ["--store", home / "runs", "--run-id", "1"]
+        grant = ["--authorize-launch", "--connector-grant", "google-service.projects.list@reader"]
+        workflow("interrupt", ["run", *store, "--catalog-snapshot", snapshot, *grant],
+                 expected=42, receipt_cut=1)
+        assert not (home / "transcript").exists()
+        workflow("resume", ["resume", *store, *grant])
+    results = list((home / "runs/h-0000000000000001").glob("r-*"))
+    json_results = [json.loads(data) for result in results
+                    if (data := result.read_bytes()).startswith(b"{")]
+    assert json_results == [{
+        "projects": [{"name": "projects/123", "projectId": "demo", "state": "ACTIVE"}],
+    }]
+    assert (home / "transcript").read_text().splitlines() == ["projects"]
+    if workflow_only:
+        return []
 
     discovery = scratch / "project-discovery"
     operation(discovery, "projects-seed", ["fixture-seed"], 0)
@@ -189,19 +254,99 @@ def shipped_mutations(output, scratch):
     ]}
     assert (discovery / "transcript").read_text().splitlines() == ["projects", "services-first", "services-next"]
 
-    for case, name, events, lost in (
-        ("enable", "services.enable", ["state", "state", "enable", "poll-enable", "state"], False),
-        ("key-create", "keys.create", ["keys", "keys", "create", "poll-create", "key"], False),
-        ("enable-lost", "services.enable", ["state", "state", "enable"], True),
-    ):
+    def service_rows(start, stop, parent="123456789", state="ENABLED"):
+        return [{"name": f"projects/{parent}/services/api{i:03d}.example",
+                 "state": state} for i in range(start, stop)]
+
+    def service_page(rows, cursor=None):
+        payload = {"services": rows}
+        if cursor is not None:
+            payload["nextPageToken"] = cursor
+        return json.dumps(payload)
+
+    first_page = service_page(service_rows(0, 50), "abc+/=")
+    boundary_cases = [
+        ("empty", [service_page([])], []),
+        ("three-short", [service_page(service_rows(0, 1), "abc+/="),
+                         service_page(service_rows(1, 2), "third"),
+                         service_page(service_rows(2, 3))], service_rows(0, 3)),
+        ("full", [first_page, service_page(service_rows(50, 100))], service_rows(0, 100)),
+        ("full-cursor", [first_page, service_page(service_rows(50, 100), "third")], None),
+        ("lost-mask", [service_page([{"name": service_rows(0, 1)[0]["name"]}])], None),
+        ("disabled", [service_page(service_rows(0, 1, state="DISABLED"))], None),
+        ("foreign-last", [first_page, service_page(service_rows(50, 51, parent="987"))], None),
+        ("oversized", [" " * (1 << 20) + service_page([])], None),
+    ]
+    for case, pages, expected_rows in boundary_cases:
+        test_home = scratch / ("services-" + case)
+        operation(test_home, case + "-seed", ["fixture-seed"], 0)
+        labels = ["services-first", "services-next", "services-third"][:len(pages)]
+        for label, page in zip(labels, pages):
+            (test_home / f"{label}.json").write_text(page)
+        result = operation(test_home, "services-" + case, [*listing, "123456789"],
+                           1 if expected_rows is None else 0)
+        assert result == (None if expected_rows is None else
+                          {"filter": "state:ENABLED", "services": expected_rows})
+        assert (test_home / "transcript").read_text().splitlines() == labels
+
+    project = ["--project", "123"]
+    service = [*project, "--service", "api.example"]
+    key = [*project, "--key", "key1"]
+    quota = [*service, "--metric", "metric", "--limit", "limit"]
+    read_home = scratch / "service-reads"
+    operation(read_home, "reads-seed", ["fixture-seed"], 0)
+    read_cases = [
+        ("projects.get", "reader", project, "project-read",
+         {"name": "projects/123", "projectId": "demo", "state": "ACTIVE"}),
+        ("services.get", "reader", service, "state", {"state": "DISABLED"}),
+        ("keys.list", "reader", project, "keys", {"keys": []}),
+        ("keys.get", "reader", key, "key-read",
+         {"name": "projects/123/locations/global/keys/key1",
+          "apiTargets": [{"service": "old.example"}]}),
+        ("iam.test", "reader", [*project, "--permissions", "resourcemanager.projects.get"],
+         "iam-test", {"permissions": ["resourcemanager.projects.get"]}),
+        ("quotas.list", "reader", service, "metrics-read",
+         {"metrics": [{"name": "projects/123/services/api.example/consumerQuotaMetrics/metric",
+                       "metric": "metric"}]}),
+        ("overrides.list", "reader", quota, "quota-read", {"overrides": []}),
+        ("billing.get", "admin", ["--project", "demo"], "billing-read",
+         {"billingEnabled": False, "billingAccountName": ""}),
+    ]
+    for name, role, target, _, expected in read_cases:
+        result = operation(read_home, name, ["connector", "google-service", name,
+                           "--account", role, "--grant", name, *target], 0)
+        assert result == expected, (name, result)
+    assert (read_home / "transcript").read_text().splitlines() == [row[3] for row in read_cases]
+    cases = [
+        ("enable", "services.enable", "writer", service, None, "state", "enable", "poll-enable"),
+        ("key-create", "keys.create", "writer", service, None, "keys", "create", "poll-create"),
+        ("enable-lost", "services.enable", "writer", service, None, "state", "enable", None),
+        ("restrict", "keys.restrict", "writer", [*key, "--service", "api.example"], None, "key-read", "key-restrict", "poll-key"),
+        ("delete-key", "keys.delete", "deleter", key, None, "key-read", "key-delete", "poll-key"),
+        ("restore-key", "keys.restore", "deleter", key, "key-delete", "key-read", "key-restore", "poll-key"),
+        ("delete-project", "projects.delete", "deleter", project, None, "project-read", "project-delete", "poll-project"),
+        ("restore-project", "projects.restore", "deleter", project, "project-delete", "project-read", "project-restore", "poll-project"),
+        ("create-override", "overrides.create", "writer", [*quota, "--value", "7"], None, "quota-read", "quota-create", "poll-quota"),
+        ("update-override", "overrides.update", "writer", [*quota, "--override", "ov1", "--value", "7"], "quota-prior", "quota-read", "quota-update", "poll-quota"),
+        ("delete-override", "overrides.delete", "deleter", [*quota, "--override", "ov1"], "quota-prior", "quota-read", "quota-delete", "poll-quota"),
+        ("link-billing", "billing.link", "admin", ["--project", "demo", "--billing-account", "b1"], None, "billing-read", "billing-link", None),
+        ("unlink-billing", "billing.unlink", "admin", ["--project", "demo"], "linked", "billing-read", "billing-unlink", None),
+    ]
+    for case, name, role, target, initial, read, send, poll in cases:
+        lost = case == "enable-lost"
+        final = "key" if case == "key-create" else read
+        events = [read, read, send, *([poll] if poll else []), *([] if lost else [final])]
         home = scratch / case
         operation(home, case + "-seed", ["fixture-seed"], 0)
+        if initial:
+            (home / "resource-state").write_text(initial)
         if lost:
             (home / "drop-reply").touch()
-        base = ["connector", "google-service", name, "--account", "writer", "--grant", name]
-        target = ["--project", "123", "--service", "api.example"]
+        base = ["connector", "google-service", name, "--account", role, "--grant", name]
         plan = operation(home, case + "-plan", [*base, *target, "--plan"], 0)
         assert plan["status"] == "planned", plan
+        for flag, value in zip(target[::2], target[1::2]):
+            assert plan[flag.removeprefix("--")] == (int(value) if flag == "--value" else value)
         approve = [*base, *target, "--apply", plan["id"], "--confirm", plan["confirmation"]]
         applied = operation(home, case + "-apply", approve, 4 if lost else 0)
         assert applied["status"] == ("outcome_unknown" if lost else "succeeded"), applied
@@ -220,8 +365,8 @@ def main():
     ).strip())
     with tempfile.TemporaryDirectory(prefix="run.", dir=base) as tmp:
         scratch = Path(tmp)
-        if sys.argv[2:] == ["shipped-mutations"]:
-            if failures := shipped_mutations(output, scratch):
+        if sys.argv[2:] in (["shipped-mutations"], ["stored-workflow"]):
+            if failures := shipped_mutations(output, scratch, workflow_only=sys.argv[2] == "stored-workflow"):
                 sys.exit("failed: " + ", ".join(failures))
             return
         if sys.argv[2:] == ["marker-race"]:

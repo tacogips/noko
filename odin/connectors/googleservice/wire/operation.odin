@@ -6,7 +6,7 @@ import "../spec"
 
 Operation_Status :: enum u8 {Invalid, Pending, Failed, Succeeded}
 MAX_OPERATION_NAME_BYTES :: 2 * spec.MAX_ID_BYTES + len("projects//operations/")
-MAX_RESOURCE_NAME_BYTES :: 2 * spec.MAX_ID_BYTES + len("projects//locations/global/keys/")
+MAX_RESOURCE_NAME_BYTES :: MAX_PATH_BYTES
 
 Operation_Reply :: struct {
 	status: Operation_Status,
@@ -54,7 +54,7 @@ operation_reply :: proc(body, expected_name, token: string) -> Operation_Reply {
 	if !response_ok {return {}}
 	if raw_resource, present := response["name"]; present {
 		resource, typed := raw_resource.(json.String)
-		if !typed || len(resource) > len(reply.resource) || !safe_components(resource) ||
+		if !typed || len(resource) > len(reply.resource) || !safe_resource(resource) ||
 		   (token != "" && strings.contains(resource, token)) {return {}}
 		reply.resource_len = copy(reply.resource[:], resource)
 	}
@@ -76,4 +76,20 @@ safe_components :: proc(name: string) -> bool {
 		start = at + 1
 	}
 	return spec.identifier(name[start:])
+}
+
+@(private)
+safe_resource :: proc(name: string) -> bool {
+	if !strings.contains(name, "%") {return safe_components(name)}
+	// Service Usage encodes slashes inside both the metric and limit.
+	// This is a resource identifier only. It can never choose a poll URL.
+	if !strings.has_prefix(name, "projects/") || !strings.contains(name, "/consumerQuotaMetrics/") {return false}
+	for i := 0; i < len(name); i += 1 {
+		c := name[i]
+		if c == '%' {
+			if !strings.has_prefix(name[i:], "%2F") {return false}
+			i += 2
+		} else if c != '/' && !spec.identifier(name[i:i+1]) && c != '.' {return false}
+	}
+	return true
 }

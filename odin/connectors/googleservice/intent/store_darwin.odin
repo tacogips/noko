@@ -197,3 +197,41 @@ load_priority_at :: proc(dir: posix.FD, id: ID, out: ^Priority_Plan) -> bool {
 	out^ = record
 	return true
 }
+
+durable_name :: proc(id: ID, name: ^[41]u8) -> bool {
+	if !priority_name(id, name) {return false}
+	copy(name[32:], ".plan-v2")
+	return true
+}
+
+save_durable_at :: proc(dir: posix.FD, record: ^Durable_Plan) -> bool {
+	if record == nil || !private_marker_dir(dir) {return false}
+	name: [41]u8
+	return durable_name(record.id, &name) &&
+	       publish_private(dir, cstring(&name[0]), (cast(^[size_of(Durable_Plan)]u8)record)[:])
+}
+
+load_durable_at :: proc(dir: posix.FD, id: ID, out: ^Durable_Plan) -> bool {
+	if out == nil {return false}
+	out^ = {}
+	name: [41]u8
+	if !private_marker_dir(dir) || !durable_name(id, &name) {return false}
+	leaf := cstring(&name[0])
+	record: Durable_Plan
+	if read_private(dir, leaf, (cast(^[size_of(Durable_Plan)]u8)&record)[:]) {
+		if record.id != id {return false}
+		out^ = record
+		return true
+	}
+	info: posix.stat_t
+	if posix.fstatat(dir, leaf, &info, {.SYMLINK_NOFOLLOW}) == .OK || posix.errno() != .ENOENT {return false}
+	legacy: Priority_Plan
+	if !load_priority_at(dir, id, &legacy) {return false}
+	plan, operands, decoded := priority_view(&legacy)
+	if !decoded {return false}
+	widened, ok := durable_plan_record(&plan, &operands)
+	if !ok {return false}
+	// The versioned record contains only fixed-width data and copied byte arrays.
+	copy((cast(^[size_of(Durable_Plan)]u8)out)[:], (cast(^[size_of(Durable_Plan)]u8)&widened)[:])
+	return true
+}
