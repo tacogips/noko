@@ -1,0 +1,120 @@
+"""Offline Google Service consumer, mutation control and shipped help."""
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_modes
+
+SUITE = Path("tests/google_service")
+SERVICE = Path("odin/connectors/googleservice")
+SOURCE = SERVICE / "intent/apply.odin"
+GUIDES = Path("odin/guides")
+CONTROL = """before_send := boundary.live(boundary.ctx)
+	if !policy.admitted(expected_op, grant, account, admitted_binding, before_send.binding,
+	                    before_send.cancelled, before_send.monotonic_time, deadline) ||
+	   before_send.monotonic_time < before_consumption.monotonic_time ||
+	   before_send.unix_time < before_consumption.unix_time || before_send.unix_time >= confirmed.expires {
+		return .Outcome_Unknown
+	}
+	"""
+PROBE = b"expected fixture.sends to be 0, got 1"
+
+
+def run(args, work, log, limit=60, *, shipped=False):
+    with tempfile.TemporaryDirectory(prefix="child.", dir=work) as scratch:
+        child = Path(scratch)
+        home = child / "home"
+        home.mkdir(mode=0o700)
+        base_env = ({"PATH": os.defpath} if shipped else os.environ)
+        env = dict(base_env, HOME=str(home), TMPDIR=str(child), TMP=str(child), TEMP=str(child),
+                   XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
+                   XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"))
+        with log.open("wb") as out:
+            proc = subprocess.Popen(args, cwd=child, env=env, process_group=0,
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+            timed_out = False
+            try:
+                proc.wait(timeout=limit)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                # Reap the owned process and kill any descendants still holding its log.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                status = proc.wait(timeout=10)
+            out.write(f"\nexit={status}, timeout={timed_out}\n".encode())
+    print(f"{log} (exit {status}, timeout={timed_out})", flush=True)
+    return status, timed_out
+
+
+def odin_test(path, out, *extra):
+    return ["odin", "test", str(path), "-vet", "-vet-nil-deref", "-vet-uninitialized",
+            "-vet-atomic-access", *check_modes.plain(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+            "-define:ODIN_TEST_THREADS=1", f"-out:{out}", *extra]
+
+
+def mutant(output, scratch):
+    with tempfile.TemporaryDirectory(prefix="mutant.", dir=scratch) as tmp:
+        stage = Path(tmp)
+        for path in (SERVICE, GUIDES):
+            shutil.copytree(ROOT / path, stage / path)
+        staged_tests = stage / SUITE
+        staged_tests.mkdir(parents=True)
+        for source in (ROOT / SUITE).glob("*.odin"):
+            shutil.copy2(source, staged_tests / source.name)
+        source = stage / SOURCE
+        body = source.read_text()
+        if body.count(CONTROL) != 1:
+            raise AssertionError(f"expected one final live recheck in {SOURCE}")
+        source.write_text(body.replace(CONTROL, "", 1))
+        log = output / "mutant.log"
+        status, timed_out = run(
+            odin_test(staged_tests, output / "mutant",
+                      "-define:ODIN_TEST_NAMES=google_service_consumer.live_admission_and_consumption"),
+            scratch, log,
+        )
+        if status != 1 or timed_out or PROBE not in log.read_bytes():
+            raise AssertionError(f"mutant must fail on an observed extra send: {log}")
+        print("final live recheck mutation triggered an extra send", flush=True)
+
+
+def main():
+    output = Path(sys.argv[1]).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    base = Path(subprocess.check_output(
+        [sys.executable, "-B", ROOT / "scripts/odin_paths.py"], cwd=ROOT, text=True, timeout=10,
+    ).strip())
+    with tempfile.TemporaryDirectory(prefix="run.", dir=base) as tmp:
+        scratch = Path(tmp)
+        if sys.argv[2:] == ["mutant"]:
+            mutant(output, scratch)
+            return
+        source = ROOT / SUITE
+        cases = [
+            ("consumer", odin_test(source, output / "consumer")),
+            ("workflow", odin_test(source / "workflow", output / "workflow")),
+            ("family-help", [check_modes.noko(), "connector", "google-service", "--help"]),
+        ]
+        failed = []
+        for label, args in cases:
+            log = output / f"{label}.log"
+            status, timed_out = run(args, scratch, log, shipped=label == "family-help")
+            if status != 0 or timed_out:
+                failed.append(str(log))
+            elif label == "family-help" and b"noko connector google-service projects.list" not in log.read_bytes():
+                failed.append(str(log))
+        mutant(output, scratch)
+        if failed:
+            sys.exit("failed: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()
