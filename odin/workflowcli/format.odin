@@ -80,7 +80,14 @@ write_item :: proc(out: ^strings.Builder, item: Item) {
 
 // Items are already filtered and in catalog order.
 format_list :: proc(items: []Item, output: Output, a: mem.Allocator) -> string {
-	out := strings.builder_make(a)
+	text, _ := format_list_checked(items, output, a)
+	return text
+}
+
+format_list_checked :: proc(items: []Item, output: Output, a: mem.Allocator) -> (string, bool) {
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
+	defer strings.builder_destroy(&out)
 	switch output {
 	case .Text:
 		for item in items {
@@ -117,7 +124,9 @@ format_list :: proc(items: []Item, output: Output, a: mem.Allocator) -> string {
 			strings.write_byte(&out, '\n')
 		}
 	}
-	return strings.to_string(out)
+	if latch.failed {return "", false}
+	text, err := strings.clone(strings.to_string(out), a)
+	return text, err == nil
 }
 
 // scratch should be an arena. ok is false for a source that is not JSON and when

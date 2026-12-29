@@ -220,6 +220,18 @@ package_verified_service :: proc(ctx: rawptr, scope: string) -> (v: pkglocal.Sco
 		taken, err = pkgcli.verified_scope(scope, host.cwd, host.home)
 	}
 	if err != "" {return v, err}
+	return package_scope_evidence(taken)
+}
+
+package_verified_held_service :: proc(ctx: rawptr, scope: string, guard: i32) -> (pkglocal.Scope_Evidence, string) {
+	host := (^Package_Store_Host)(ctx)
+	taken, err := pkgcli.verified_scope_guarded(scope, host.cwd, host.home, guard)
+	if err != "" {return {}, err}
+	return package_scope_evidence(taken)
+}
+
+@(private = "file")
+package_scope_evidence :: proc(taken: pkgcli.Verified_Scope) -> (v: pkglocal.Scope_Evidence, err: string) {
 	packages, failed := make([]pkglocal.Verified_Package, len(taken.packages))
 	if failed != nil {return v, "out of memory"}
 	for p, i in taken.packages {
@@ -287,10 +299,18 @@ package_github_refusal :: proc(result: connector_github.Result) -> string {
 	return text if text != "" else pkglocal.GITHUB_FAILED
 }
 
-package_real_path :: proc(path: string) -> (string, bool) {
+package_real_path :: proc(path: string, missing: ^bool = nil) -> (string, bool) {
+	if missing != nil {missing^ = false}
+	if strings.index_byte(path, 0) >= 0 {return "", false}
+	name, name_error := strings.clone_to_cstring(path, context.temp_allocator)
+	if name_error != nil {return "", false}
 	buf: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(path, context.temp_allocator), raw_data(buf[:])) == nil {return "", false}
-	return strings.clone(string(cstring(raw_data(buf[:])))), true
+	if posix.realpath(name, raw_data(buf[:])) == nil {
+		if missing != nil {missing^ = posix.get_errno() == .ENOENT}
+		return "", false
+	}
+	resolved, copy_error := strings.clone(string(cstring(raw_data(buf[:]))))
+	return resolved, copy_error == nil
 }
 
 // NOKO_DB_PATH wins. Its existing parent is resolved once.

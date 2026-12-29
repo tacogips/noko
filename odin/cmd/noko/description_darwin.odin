@@ -4,10 +4,13 @@ package main
 // Caller-visible definition reads: inspect, usage and status over the private
 // configured catalog. Nothing here writes, initializes or repairs a store.
 
+import "core:mem/virtual"
 import catalog "../../catalog"
 import description "../../workflowdescription"
 import fr "../../flowrun"
 import pdfcli "../../pdfcli"
+import pkglocal "../../pkgstore/local"
+import workflowcli "../../workflowcli"
 
 DESCRIPTION_USAGE :: "usage: noko workflow (inspect|usage|status) ID [--scope auto|user|project] [--working-dir DIR] [--host HOST] [--strict-host] [--output text|json|jsonl] [--structure] [--executable] [--node-patch JSON]\n"
 
@@ -107,7 +110,7 @@ description_main :: proc(args: []string) -> int {
 		return publish_description(request, {}, .Out_Of_Memory)
 	case .Ok:
 	}
-	return registered_description(request)
+	return visible_description(request)
 }
 
 @(private)
@@ -122,13 +125,30 @@ registered_description :: proc(request: description.Request) -> int {
 	owner, open_error := catalog.open(root, .Existing, context.allocator)
 	if open_error != .None { return catalog_exit(open_error) }
 
-	// The host binds the trusted local owner. No request field grants rights.
-	caller := catalog.Caller{principal = "local", read = true, source = true}
-	detail, read_error := catalog.detail_inputs(&owner, caller, request.id, {}, true, {}, context.allocator)
-	defer catalog.release_detail(&detail)
-	if read_error != .None && read_error != .Missing {
+	report, refusal, read_error := describe_registered_owner(&owner, request)
+	defer description.release(&report)
+	if read_error != .None {
 		_ = catalog.close(&owner)
 		return catalog_exit(read_error)
+	}
+	quarantined := owner.quarantined
+	owner_error := catalog.close(&owner)
+	root_closed = true
+	if !catalog_close_root_checked(root) || owner_error != .None || quarantined {
+		_ = pdfcli.write_all(.Err, "noko: workflow description: catalog close failed\n")
+		return 1
+	}
+	return publish_description(request, report, refusal)
+}
+
+@(private = "file")
+describe_registered_owner :: proc(owner: ^catalog.Owner, request: description.Request) -> (description.Report, description.Refusal, catalog.Error) {
+	// The host binds the trusted local owner. No request field grants rights.
+	caller := catalog.Caller{principal = "local", read = true, source = true}
+	detail, read_error := catalog.detail_inputs(owner, caller, request.id, {}, true, {}, context.allocator)
+	defer catalog.release_detail(&detail)
+	if read_error != .None && read_error != .Missing {
+		return {}, .None, read_error
 	}
 	report, refusal := checked_description(request, {read = caller.read, source = caller.source}, {
 		found = read_error == .None,
@@ -141,13 +161,93 @@ registered_description :: proc(request: description.Request) -> int {
 		digest = detail.revision,
 		source = detail.bytes,
 	})
+	return report, refusal, .None
+}
+
+@(private = "file")
+visible_description :: proc(request: description.Request) -> int {
+	prefix :: "noko: workflow description: "
+	access, found := visible_catalog_root(prefix)
+	if found == .Refused {
+		if !access.fallback {default_say(prefix, "catalog unavailable")}
+		return 1
+	}
+	root_open := found == .Ready
+	defer if root_open {catalog_close_root(access.root)}
+	owner: catalog.Owner
+	owner_open := false
+	if root_open {
+		err: catalog.Error
+		owner, err = visible_catalog_open(access, prefix)
+		if err != .None && !(access.fallback && err == .Missing) {return catalog_exit(err)}
+		owner_open = err == .None
+	}
+	defer if owner_open {_ = catalog.close(&owner)}
+
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {return publish_description(request, {}, .Out_Of_Memory)}
+	defer virtual.arena_destroy(&arena)
+	caller := catalog.Caller{principal = "local", read = true, source = true}
+	scope := workflowcli.Scope(request.scope)
+	host: Visible_Workflow_Host
+	{
+		context.allocator = virtual.arena_allocator(&arena)
+		context.temp_allocator = context.allocator
+		if !visible_workflow_init(&host, caller, scope, request.working_dir) {
+			default_say(prefix, VISIBLE_UNAVAILABLE)
+			return 1
+		}
+	}
+	user_present := false
+	if owner_open && scope == .Auto {
+		head, err := catalog.registry_detail(&owner, caller, request.id, false, host.allocator)
+		if err != .None && err != .Missing {return catalog_exit(err)}
+		user_present = err == .None
+		catalog.release_registry_detail(&head, host.allocator)
+	}
+	observed: pkglocal.Visible_Read
+	defer pkglocal.visible_read_destroy(&observed)
+	p, problem := visible_package_lookup(&host, &observed, scope, request.id, user_present)
+	if problem != "" {
+		default_say(prefix, problem)
+		return 1
+	}
+	report: description.Report
+	refusal: description.Refusal
 	defer description.release(&report)
-	// An absent head has no authority to compare. It stays one masked result.
-	quarantined := owner.quarantined
-	owner_error := catalog.close(&owner)
-	root_closed = true
-	if !catalog_close_root_checked(root) || owner_error != .None || quarantined {
-		_ = pdfcli.write_all(.Err, "noko: workflow description: catalog close failed\n")
+	if p != nil {
+		if workflowcli.decide_show(package_workflow_record(p^), scope, host.caller) != .None {
+			return publish_description(request, {}, .Hidden)
+		}
+		adapted := request
+		adapted.scope = .Auto
+		provenance := description.Package_Provenance{p.scope, p.package_name}
+		report, refusal = checked_description(adapted, {caller.read, caller.source}, {
+			found = true, current = true, active = p.active, origin = .Registered,
+			authority = p.authority, bound_authority = p.expected_authority, id = p.id,
+			sequence = p.generation, digest = p.revision, source = p.source, provenance = &provenance,
+		})
+	} else if owner_open {
+		read_error: catalog.Error
+		report, refusal, read_error = describe_registered_owner(&owner, request)
+		if read_error != .None {return catalog_exit(read_error)}
+	} else {
+		default_say(prefix, "catalog unavailable")
+		return 1
+	}
+	closed := true
+	if owner_open {
+		quarantined := owner.quarantined
+		close_state, close_error := catalog.close_checked(&owner)
+		owner_open = close_state == .Retained
+		closed = close_error == .None && !quarantined
+	}
+	if root_open {
+		root_open = false
+		closed = catalog_close_root_checked(access.root) && closed
+	}
+	if !closed {
+		default_say(prefix, "catalog close failed")
 		return 1
 	}
 	return publish_description(request, report, refusal)

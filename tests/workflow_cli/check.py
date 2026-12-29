@@ -19,6 +19,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import native_tests  # noqa: E402
+from package_store.cli import Host, compact, literal, package, write  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -305,6 +306,77 @@ def removed_flags(binary, suffix=""):
     require(not list(job.iterdir()), "a usage refusal created files")
 
 
+def package_visibility(binary, base):
+    host = Host(str(binary), ("package",), base)
+    foreign = base / "foreign-project"
+    foreign.mkdir()
+    configured_db = base / "package-data.sqlite"
+
+    def install(name, ident, cwd=None, scope="project"):
+        source = host.sources / name
+        package(source, name, dict(literal(ident), description="description " + ident))
+        result = host.run("install", str(source), "--scope", scope, cwd=cwd, NOKO_DB_PATH=str(configured_db))
+        require(result[0] == 0 and result[2] == "", result)
+
+    def call(*args, cwd=None, error=None):
+        result = host.run("workflow", *args, cwd=cwd, NOKO_DB_PATH=str(configured_db))
+        if error:
+            require(result[0] == 1 and result[1] == "" and error in result[2] and str(foreign) not in result[2], result)
+        else:
+            require(result[0] == 0 and result[2] == "", result)
+        return result[1]
+
+    install("project", "alpha")
+    install("foreign", "other-project", cwd=foreign)
+    install("shared", "omega", scope="user")
+    host.route = ()
+    write(host.project / "user.json", compact(literal("middle")))
+    call("register", "user.json")
+    require(call("list").splitlines() == ["alpha", "middle", "omega"], "mixed ID order")
+    require(call("list", cwd=foreign).splitlines() == ["middle", "omega", "other-project"], "foreign scope")
+    call("show", "alpha", cwd=foreign, error="unknown workflow")
+    call("show", "other-project", error="unknown workflow")
+    for flags, ids in (
+        (("--scope", "user"), ["omega"]),
+        (("--scope", "project"), ["alpha"]),
+        (("--source", "package"), ["alpha", "omega"]),
+        (("--source", "user"), ["middle"]),
+        (("--package", "shared"), ["omega"]),
+        (("--description", "description alpha"), ["alpha"]),
+        (("ALP", "--activation", "active"), ["alpha"]),
+        (("--activation", "deactivated"), []),
+    ):
+        require(call("list", *flags).splitlines() == ids, flags)
+
+    catalog_db = host.home / ".noko/nokoapp/catalog/store/catalog.sqlite"
+    original = catalog_db.read_bytes()
+    write(host.project / "alpha.json", compact(literal("alpha", "edit")))
+    call("update", "alpha", "alpha.json", error="ownership conflict")
+    call("delete", "alpha", error="ownership conflict")
+    require(catalog_db.read_bytes() == original, "package-only edit changed user heads/history")
+
+    host.route = ("package",)
+    install("across-scopes", "alpha", scope="user")
+    host.route = ()
+    call("show", "alpha", error="ambiguous")
+    call("list", "--source", "user", error="ambiguous")
+    require(json.loads(call("show", "alpha", "--scope", "project", "--output", "json"))["sourcePackage"] == "project",
+            "project disambiguation")
+    require(json.loads(call("show", "alpha", "--scope", "user", "--output", "json"))["sourcePackage"] == "across-scopes",
+            "user disambiguation")
+
+    host.route = ("package",)
+    install("same-scope", "alpha")
+    install("user-collision", "middle")
+    host.route = ()
+    with sqlite3.connect(configured_db) as db:
+        db.execute("UPDATE package_workflows SET active=0 WHERE package_name IN ('same-scope','user-collision')")
+    call("list", "--scope", "project", "--activation", "active", error="ambiguous")
+    call("show", "middle", error="ambiguous")
+    call("delete", "middle", error="ambiguous")
+    require(catalog_db.read_bytes() == original, "collision changed user heads/history")
+
+
 def processes():
     for mode, flags in check_modes.select((("debug", ["-o:none", "-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-{mode}"
@@ -316,6 +388,7 @@ def processes():
                                        f"-out:{consumer}"])
         with ExitStack() as stack:
             scenario(str(binary), str(consumer), stack)
+        package_visibility(binary, RUN / f"packages-{mode}")
         removed_flags(str(binary))
         print(f"process scenario {mode}: ok", flush=True)
     # The design refuses the attached =value spelling with the same message.

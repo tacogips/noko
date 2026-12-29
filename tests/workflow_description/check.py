@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 sys.path.append(str(ROOT / "tests" / "web_editor"))
 from judgments import Verdicts, failed_row, one_summary  # noqa: E402
 from private_scratch import private_scratch  # noqa: E402
+from package_store.cli import Host, compact, literal, package, write  # noqa: E402
 from workflow_process import (  # noqa: E402
     ANY, Checkout, ScriptedChild, ScriptedTests, failures_of, memory_fault, source_line, test_build,
     test_launches, test_run)
@@ -47,7 +48,7 @@ LAYOUT_NAME = "detail_refuses_damaged_layout_inside_its_transaction"
 LAYOUT_TEST = "catalog." + LAYOUT_NAME
 LAYOUT_FILE = "odin/catalog/detail_layout_darwin_test.odin"
 LAYOUT_PACKAGES = ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep",
-                   "definitioncli", "definitionretention", "workflowcli", "statestep", "cachepolicy")
+                   "definitioncli", "definitionretention", "workflowcli", "statestep", "cachepolicy", "stdoutprojection")
 # package, the tests selected at run time (none selects all), the exact count
 SUITES = ((PACKAGE, (), 9), ("odin/catalog", (LAYOUT_TEST,), 1))
 # The literal graph of replay/main.odin, spelled again here.
@@ -363,7 +364,8 @@ def model():
     # Each mutant edits a private copy of the production sources.
     for name, source, before, after, witness, expected in MUTANTS:
         tree = RUN / f"mutant-{name}"
-        for package in ("workflowdescription", "flowplan", "agentaccess", "datastep", "statestep", "cachepolicy"):
+        for package in ("workflowdescription", "flowplan", "agentaccess", "datastep", "statestep",
+                        "cachepolicy", "stdoutprojection"):
             (tree / "odin" / package).mkdir(parents=True)
             for item in sorted((ROOT / "odin" / package).glob("*.odin")):
                 if not item.name.endswith("_test.odin"):
@@ -1101,6 +1103,57 @@ def authorities(binary, stack):
         require(done.returncode == 1 and done.stdout == b"", f"foreign authority was read: {done}")
 
 
+def package_description(binary, base):
+    host = Host(str(binary), ("package",), base)
+    installed, decoy = literal("scoped", "installed"), literal("decoy", "file")
+    source = host.sources / "scoped"
+    package(source, "scoped", installed)
+    host.ok("install", str(source))
+    host.route = ()
+    elsewhere = base / "elsewhere"
+    elsewhere.mkdir()
+    write(elsewhere / "scoped", compact(decoy))
+    write(elsewhere / "scoped.json", FILE_GRAPH)
+
+    def read(verb, *args, code=0, error=None, cwd=elsewhere):
+        result = host.run("workflow", verb, *args, cwd=cwd)
+        require(result[0] == code, result)
+        if error:
+            require(result[1] == "" and error in result[2], result)
+            return
+        return json.loads(result[1])
+
+    for working_dir in ("../project", str(host.project)):
+        args = ("scoped", "--working-dir", working_dir, "--scope", "project", "--output", "json")
+        require(read("inspect", *args) == dict(installed, defaults={}), "inspect working directory")
+        require(read("usage", *args) == dict(installed, defaults={}), "usage working directory")
+    read("inspect", "scoped", "--scope", "user", "--working-dir", "../project", code=1, error="catalog unavailable")
+    read("usage", "scoped", "--scope", "project", code=1, error="catalog unavailable")
+    read("usage", "scoped", "--working-dir", "missing", "--scope", "project",
+         cwd=host.project, code=1, error="catalog unavailable")
+    code, stdout, stderr = host.run("workflow", "inspect", "scoped.json", cwd=elsewhere)
+    require((code, stdout.encode(), stderr) == (0, FILE_LINE, ""), "bare file inspect took the ID route")
+    missing = str(base / "missing")
+    result = host.run("workflow", "status", *args, cwd=elsewhere,
+                      NOKO_CATALOG_CONFIG=missing, NOKO_CATALOG_STORE=missing)
+    require(result[0] == 1 and result[1] == "" and "catalog unavailable" in result[2], result)
+    unfinished = host.home / ".noko/nokoapp/catalog"
+    for folder in (unfinished.parent, unfinished, unfinished / "store"):
+        folder.mkdir(mode=0o700)
+    write(unfinished / "store/catalog.sqlite", b"interrupted", 0o600)
+    read("status", *args, code=1, error="incomplete")
+    require(not (unfinished / "config").exists(), "a read repaired partial catalog state")
+    (unfinished / "store/catalog.sqlite").unlink()
+    with sqlite3.connect(host.database) as db:
+        db.execute("UPDATE package_workflows SET active=0")
+    digest = hashlib.sha256(compact(installed).encode()).hexdigest()
+    status = read("status", *args)
+    require(status == {"id": "scoped", "name": "scoped", "active": False, "revision": 1, "digest": digest,
+                       "sourceKind": "package", "sourceScope": "project", "sourcePackage": "scoped"}, status)
+    for verb in ("inspect", "usage"):
+        read(verb, *args, code=1, error="inactive")
+
+
 def processes():
     for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-{mode}"
@@ -1113,6 +1166,7 @@ def processes():
             flowgraph_routes(job)
             lifecycle(job, runs, durable)
             authorities(binary, stack)
+        package_description(binary, FIXTURES / f"packages-{mode}")
         print(f"process scenario {mode}: ok", flush=True)
 
 

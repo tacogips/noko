@@ -197,3 +197,41 @@ catalog_input_directory :: proc() -> i32 {
 	}
 	return i32(posix.open(".", {.DIRECTORY, .CLOEXEC}, {}))
 }
+
+// The visible join accepts an empty default catalog. A surviving authority or
+// database from a partial catalog still has to pass the normal catalog open.
+@(private = "file")
+catalog_file_absent :: proc(fd: i32, name: cstring) -> bool {
+	s: posix.stat_t
+	return posix.fstatat(posix.FD(fd), name, &s, {.SYMLINK_NOFOLLOW}) != .OK && posix.get_errno() == .ENOENT
+}
+
+visible_catalog_root :: proc(prefix := "noko: workflow: ") -> (Catalog_Access, Catalog_Found) {
+	access, found := catalog_cli_root(.Read, prefix)
+	if found != .Absent {return access, found}
+	// Check both sides because the default probe stops at the first missing
+	// directory. Both checks are existing-only.
+	areas := [2]approot.Area{.Catalog_Config, .Catalog_Store}
+	names := [2]cstring{"catalog.authority", "catalog.sqlite"}
+	for area, i in areas {
+		fd, status := default_area(process_home(), area, false, prefix)
+		if status == .Absent {continue}
+		if status == .Refused {return access, .Refused}
+		absent := catalog_file_absent(fd, names[i])
+		if posix.close(posix.FD(fd)) != .OK || !absent {
+			if prefix != "" {default_say(prefix, "the workflow catalog is incomplete")}
+			return access, .Refused
+		}
+	}
+	return access, .Absent
+}
+
+visible_catalog_open :: proc(access: Catalog_Access, prefix := "noko: workflow: ") -> (catalog.Owner, catalog.Error) {
+	owner, err := catalog_cli_open(access, .Read, prefix)
+	if err == .Missing && access.fallback &&
+	   (!catalog_file_absent(access.root.config_fd, "catalog.authority") ||
+	    !catalog_file_absent(access.root.store_fd, "catalog.sqlite")) {
+		return {}, .Corrupt
+	}
+	return owner, err
+}

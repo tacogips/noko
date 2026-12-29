@@ -76,9 +76,10 @@ class Host:
         self.store = self.project / ".noko" / "packages"
         self.lockfile = self.project / "noko-lock.json"
 
-    def run(self, *args, cwd=None):
+    def run(self, *args, cwd=None, **extra_env):
         env = {"HOME": str(self.home), "TMPDIR": str(self.temporary), "TMP": str(self.temporary),
                "TEMP": str(self.temporary), "PATH": "/usr/bin:/bin"}
+        env.update(extra_env)
         done = subprocess.run([self.binary, *self.route, *args], cwd=cwd or self.project, env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
         return done.returncode, done.stdout.decode(), done.stderr.decode()
@@ -413,11 +414,12 @@ def configured_registry(host):
     host.refused("package dependency cycle", "install", "first", "--local-path", str(cycle))
 
 
-def several(path, ids):
+def several(path, ids, texts=None):
     """One package named multi that declares a workflow directory per ID."""
     if path.exists():
         shutil.rmtree(path)
-    files = [(f"{i}/workflow.json", 0, compact(literal(i, i)).encode()) for i in ids]
+    texts = texts or {}
+    files = [(f"{i}/workflow.json", 0, compact(literal(i, texts.get(i, i))).encode()) for i in ids]
     manifest = {"name": "multi", "version": "1.0.0", "workflowDirectory": ".", "workflows": list(ids)}
     digest = contracts.package_digest(manifest, files)
     manifest["integrity"] = {"algorithm": "sha256", "format": FORMAT, "digest": digest}
@@ -436,6 +438,8 @@ def workflow_choice(host):
     host.ok("install", str(source))
     check(host.workflows() == [("multi", "alpha"), ("multi", "beta")], "every declared workflow is synced")
     host.refused(ambiguous, "run", "multi")
+    host.ok("sync", "--scope", "project")
+    visible_workflow_choice(host)
 
     several(source, ("alpha", "multi"))
     host.ok("install", str(source), "--overwrite")
@@ -443,6 +447,115 @@ def workflow_choice(host):
     done = json.loads(host.ok("run", "multi"))
     definition = compact(literal("multi", "multi")).encode()
     check(done["definition"] == hashlib.sha256(definition).hexdigest(), "the package-named workflow ran")
+
+
+def visible_workflow_choice(host):
+    """Each CLI call restarts the process with the same synced installation."""
+    route = host.route
+    host.route = ()
+    try:
+        for control in (False, True):
+            if control:
+                write(host.project / "control.json", compact(literal("control", "ok")))
+                host.ok("workflow", "register", "control.json", out="control\n")
+                check(json.loads(host.ok("workflow", "show", "control")) == literal("control", "ok"),
+                      "the user catalog control stays visible")
+                run_named_literal(host, "control", "ok")
+            listed = json.loads(host.ok("workflow", "list", "--scope", "project", "--source", "package",
+                                        "--output", "json"))["workflows"]
+            check([row["id"] for row in listed] == ["alpha", "beta"], f"synced IDs: {listed}")
+            for row in listed:
+                ident = row["id"]
+                definition = literal(ident, ident)
+                digest = hashlib.sha256(compact(definition).encode()).hexdigest()
+                check((row["sourceKind"], row["sourceScope"], row["sourcePackage"], row["digest"],
+                       row["sourceStoreRoot"], row["updatedAt"]) ==
+                      ("package", "project", "multi", digest, str(host.store), None), row)
+                shown = json.loads(host.ok("workflow", "show", ident, "--scope", "project", "--output", "json"))
+                check(shown["definition"] == definition and shown["digest"] == digest, shown)
+                inspected = json.loads(host.ok("workflow", "inspect", ident, "--scope", "project", "--output", "json"))
+                check(inspected == dict(definition, defaults={}), inspected)
+                done = run_named_literal(host, ident, ident)
+                check(done["definition"] == digest and done["planRevision"] == digest, done)
+    finally:
+        host.route = route
+
+
+def run_named_literal(host, ident, value):
+    code, stdout, stderr = host.run("run", ident)
+    check(code == 0, f"run {ident}: {code} {stderr!r}")
+    done = json.loads(stdout)
+    sink = {"hash": hashlib.sha256(value.encode()).hexdigest(), "size": str(len(value.encode()))}
+    check(done["terminal"]["cause"] == "succeeded" and done["terminal"]["sink"] == sink and
+          [receipt["output"] for receipt in done["receipts"]] == [sink], done)
+    return done
+
+
+def visible_damage(host):
+    source = host.sources / "multi"
+    several(source, ("alpha", "beta"))
+    host.ok("install", str(source))
+    host.route = ()
+    write(host.project / "control.json", compact(literal("control")))
+    host.ok("workflow", "register", "control.json")
+    before_db = host.database.read_bytes()
+    target = " WHERE workflow_id='alpha'"
+    patched = compact(literal("alpha", "forged")).encode()
+    mutations = (
+        ("DELETE FROM package_sync_state", ()),
+        ("UPDATE package_sync_state SET lock_digest=?", ("1" * 64,)),
+        ("UPDATE package_sync_state SET store_root='/foreign'", ()),
+        ("UPDATE package_workflows SET definition_json=?, content_digest=?" + target,
+         (patched, hashlib.sha256(patched).hexdigest())),
+        ("UPDATE package_workflows SET package_name='other'" + target, ()),
+        ("UPDATE package_workflows SET relative_path='other/workflow.json'" + target, ()),
+        ("DELETE FROM package_workflows WHERE workflow_id='beta'", ()),
+        ("INSERT INTO package_workflows SELECT store_scope,store_root,package_name,package_version,'extra',"
+         "relative_path,definition_json,content_digest,active FROM package_workflows" + target, ()),
+    )
+    runs = host.home / ".noko/nokoapp/runs"
+
+    def evidence():
+        return host.state(), host.database.read_bytes() if host.database.exists() else None
+
+    def refuses():
+        before = evidence()
+        for args in (("run", "alpha"), ("workflow", "show", "alpha"), ("workflow", "inspect", "alpha")):
+            result = host.run(*args)
+            check(result[0] == 1 and result[1] == "" and str(host.base) not in result[2], (args, result))
+        result = host.run("workflow", "list", "--output", "json")
+        check(result[0] == 1 and result[1] == "", result)
+        check(evidence() == before and not runs.exists(), "a refusal repaired storage or reserved a run")
+
+    for sql, values in mutations:
+        with sqlite3.connect(host.database) as db:
+            db.execute(sql, values)
+        refuses()
+        host.database.write_bytes(before_db)
+
+    saved_db = host.database.with_suffix(".saved")
+    host.database.rename(saved_db)
+    refuses()
+    check(not host.database.exists(), "lookup recreated the package database")
+    saved_db.rename(host.database)
+
+    guard = host.store / ".packages.lock"
+    saved = guard.with_suffix(".saved")
+    guard.rename(saved)
+    refuses()
+    check(not guard.exists(), "lookup recreated the store guard")
+    saved.rename(guard)
+    with guard.open("rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refuses()
+    journal = host.store / ".pkg-txn.json"
+    write(journal, b"{}", 0o600)
+    refuses()
+    check(json.loads(host.ok("workflow", "show", "control")) == literal("control"),
+          "an unrelated journal hid a valid user head")
+    run_named_literal(host, "control", "go")
+    journal.unlink()
+    run_named_literal(host, "alpha", "alpha")
 
 
 def commit_without_sync(host):
@@ -503,7 +616,7 @@ def main():
                 archives_and_ephemeral(host)
                 agent(host)
                 for scenario in (configured_registry, workflow_choice, commit_without_sync, unregistered_collisions,
-                                 update_cycle):
+                                 update_cycle, visible_damage):
                     scenario(Host(binary, route, base / scenario.__name__))
             finally:
                 shutil.rmtree(base)

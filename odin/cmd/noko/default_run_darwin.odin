@@ -11,6 +11,8 @@ import directrun "../../directrun"
 import fp "../../flowplan"
 import pdfcli "../../pdfcli"
 import ph "../../planhost"
+import pkglocal "../../pkgstore/local"
+import "core:mem/virtual"
 import runhost "../../runhost"
 import runhome "../../runhome"
 import "core:fmt"
@@ -82,7 +84,6 @@ named_unknown :: proc(owner: ^catalog.Owner, caller: catalog.Caller, name: strin
 }
 
 // catalog_run_begin, waiting while another command holds the default catalog.
-@(private = "file")
 named_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status {
 	start := time.tick_now()
 	delay := 20 * time.Millisecond
@@ -113,38 +114,90 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 		default_no_home_say(RUN_PREFIX)
 		return 2
 	}
-	access, found := catalog_cli_root(.Read, RUN_PREFIX)
-	switch found {
-	case .Ready:
-	case .Absent:
-		default_say(RUN_PREFIX, NO_WORKFLOW_TEXT)
-		return 1
-	case .Refused:
+	access, found := visible_catalog_root(RUN_PREFIX)
+	if found == .Refused {
 		if !access.fallback {default_say(RUN_PREFIX, "catalog unavailable")}
 		return 1
 	}
-	defer catalog_close_root(access.root)
+	root_open := found == .Ready
+	defer if root_open {catalog_close_root(access.root)}
+	owner: catalog.Owner
+	owner_open := false
+	if root_open {
+		err: catalog.Error
+		owner, err = visible_catalog_open(access, RUN_PREFIX)
+		if err != .None && !(access.fallback && err == .Missing) {
+			return 1 if access.fallback && err == .Busy else catalog_exit(err)
+		}
+		owner_open = err == .None
+	}
+	catalog_present := owner_open
+	defer if owner_open {_ = catalog.close(&owner)}
+	caller := catalog.Caller{principal = "local", read = true}
+	detail: catalog.Registry_Detail
+	defer catalog.release_registry_detail(&detail, context.allocator)
+	user_present := false
+	if owner_open {
+		derr: catalog.Error
+		detail, derr = catalog.registry_detail(&owner, caller, name, false, context.allocator)
+		if derr != .None && derr != .Missing {return catalog_exit(derr)}
+		user_present = derr == .None
+	}
 
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {return direct_memory_failure()}
+	defer virtual.arena_destroy(&arena)
+	visible: Visible_Workflow_Host
+	{
+		context.allocator = virtual.arena_allocator(&arena)
+		context.temp_allocator = context.allocator
+		if !visible_workflow_init(&visible, caller, .Auto) {
+			default_say(RUN_PREFIX, VISIBLE_UNAVAILABLE)
+			return 1
+		}
+	}
+	observed: pkglocal.Visible_Read
+	defer pkglocal.visible_read_destroy(&observed)
+	selected, problem := visible_package_lookup(&visible, &observed, .Auto, name, user_present)
+	if problem != "" {
+		default_say(RUN_PREFIX, problem)
+		return 1
+	}
 	token_buf: [256]u8
 	token: string
 	sequence: i64
 	agents: u32
-	{
-		owner, err := catalog_cli_open(access, .Read, RUN_PREFIX)
-		if err != .None {
-			if access.fallback && err == .Missing {
-				default_say(RUN_PREFIX, NO_WORKFLOW_TEXT)
-				return 1
-			}
-			return 1 if access.fallback && err == .Busy else catalog_exit(err)
+	instance: [32]u8
+	if selected != nil {
+		if !selected.active {
+			default_say(RUN_PREFIX, "workflow \"", name, "\" is deactivated")
+			return 1
 		}
-		open := true
-		defer if open {_ = catalog.close(&owner)}
-		caller := catalog.Caller{principal = "local", read = true}
-		detail, derr := catalog.registry_detail(&owner, caller, name, false, context.allocator)
-		if derr == .Missing {return named_unknown(&owner, caller, name)}
-		if derr != .None {return catalog_exit(derr)}
-		delete(detail.head.id, context.allocator)
+		sequence = selected.generation
+		spelled: bool
+		token, spelled = snapshot_token(token_buf[:], {authority = selected.authority, id = selected.id, sequence = sequence})
+		if !spelled {return named_failure(1, "invalid package workflow coordinate")}
+		req, parsed := named_request(home, "1", token, tail)
+		if !parsed {return named_failure(2, "invalid arguments")}
+		if !runhost.catalog_grant_preflight(req) {return named_failure(1, "denied")}
+		plan, diag := ph.open_inputs(selected.source, ph.input_view(&inputs), ph.local_caps(req.has_grant || req.profile_mode), context.allocator)
+		if diag.code != .None {
+			if diag.code == .Denied {return named_failure(1, "denied")}
+			if ph.caller_diagnostic(diag) {return named_failure(2, "invalid input")}
+			return named_failure(1, "invalid package workflow plan")
+		}
+		defer fp.release(&plan)
+		summary, summarized := fp.summary(&plan)
+		if !summarized || summary.id != name || summary.revision != selected.revision {
+			return named_failure(1, "package workflow changed")
+		}
+		agents, instance = summary.agents, summary.instance
+	} else {
+		if !user_present {
+			if owner_open {return named_unknown(&owner, caller, name)}
+			default_say(RUN_PREFIX, NO_WORKFLOW_TEXT)
+			return 1
+		}
 		if !detail.head.active {
 			default_say(RUN_PREFIX, "workflow \"", name, "\" is deactivated; turn it on with: noko workflow activate ", name)
 			return 1
@@ -170,9 +223,15 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 		spelled: bool
 		token, spelled = snapshot_token(token_buf[:], selection.key)
 		finished := catalog.finish(&selection) == .None
-		open = false
-		closed := catalog.close(&owner) == .None
-		if !summarized || !spelled || !finished || !closed {
+		if !summarized || !spelled || !finished {
+			default_say(RUN_PREFIX, "the workflow catalog could not be read")
+			return 1
+		}
+	}
+	if owner_open {
+		close_state, close_error := catalog.close_checked(&owner)
+		owner_open = close_state == .Retained
+		if close_error != .None {
 			default_say(RUN_PREFIX, "the workflow catalog could not be read")
 			return 1
 		}
@@ -183,6 +242,7 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 		return 1
 	}
 
+	catalog_run_pause(CATALOG_RUN_NAMED_PREFLIGHT)
 	n, failure := runhome.reserve(home)
 	if failure.reason != .None {return default_runs_failure(RUN_PREFIX, failure)}
 	digits: [runhome.MAX_NAME]u8
@@ -201,17 +261,18 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 		default_say(RUN_PREFIX, "the run folder path is too long")
 		return 1
 	}
-	request: [directrun.MAX_DELEGATED + 6]string
-	count := copy(request[:], []string{"--store", path, "--run-id", number, "--catalog-snapshot", token})
-	count += copy(request[count:], tail)
-	req, kind := runhost.parse_request("run", request[:count])
-	if kind != .Ok || !req.has_snapshot {
+	req, parsed := named_request(path, number, token, tail)
+	if !parsed {
 		default_say(RUN_PREFIX, "invalid arguments")
 		return 2
 	}
 	if code := direct_add_inputs(o, variables, &req.inputs); code != 0 {return code}
-	begin := named_begin if access.fallback else catalog_run_begin
-	code := direct_catalog_start(access.root, &req, begin)
+	// lifetime: visible and the preflight observation live through release.
+	state := Named_Run_State{
+		access = access, root_open = root_open, catalog_present = catalog_present,
+		visible = &visible, preflight = selected, instance = instance,
+	}
+	code := named_combined_start(&state, &req)
 	if code != 0 {
 		facts, inspected := runhome.inspect(home, n)
 		switch {
@@ -222,5 +283,19 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 			default_say("noko: ", "run ", number, " was not recorded; no step was started")
 		}
 	}
+	return code
+}
+
+@(private = "file")
+named_request :: proc(path, number, token: string, tail: []string) -> (runhost.Request, bool) {
+	request: [directrun.MAX_DELEGATED + 6]string
+	count := copy(request[:], []string{"--store", path, "--run-id", number, "--catalog-snapshot", token})
+	count += copy(request[count:], tail)
+	req, kind := runhost.parse_request("run", request[:count])
+	return req, kind == .Ok && req.has_snapshot
+}
+
+named_failure :: proc(code: int, message: string) -> int {
+	default_say(RUN_PREFIX, message)
 	return code
 }

@@ -13,6 +13,7 @@ output, modes and paths are literals from the design. The first failure prints
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,12 +22,15 @@ import shlex
 import shutil
 import signal
 import stat
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from package_store.cli import compact, literal, several  # noqa: E402
 NOKO = sys.argv[1]
 DRIVER = sys.argv[2]
 SCRATCH = Path(sys.argv[3]).resolve()
@@ -99,7 +103,7 @@ class Box:
         self.cwd = private(self.base / "cwd")
 
     def env(self, home=UNSET, **extra):
-        env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(self.base)}
+        env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(self.base), "TMP": str(self.base), "TEMP": str(self.base)}
         home = str(self.home) if home is UNSET else home
         if home is not None:
             env["HOME"] = home
@@ -417,17 +421,23 @@ os.execv(sys.argv[3], sys.argv[3:])
     check(all(name.encode() in listed for name in names), listed)
 
 
+def wait_stopped(child):
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+        if pid:
+            if not os.WIFSTOPPED(status):
+                child.returncode = os.waitstatus_to_exitcode(status)
+                check(False, "the driver exited instead of stopping", status)
+            return
+        check(time.monotonic() < deadline, "the driver never stopped")
+        time.sleep(0.02)
+
+
 def stopped_then_killed(child):
     """Wait for the driver's SIGSTOP, then kill the process."""
-    deadline = time.monotonic() + TIMEOUT
     try:
-        while True:
-            pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
-            if pid:
-                check(os.WIFSTOPPED(status), "the driver exited instead of stopping", status)
-                break
-            check(time.monotonic() < deadline, "the driver never stopped")
-            time.sleep(0.02)
+        wait_stopped(child)
     finally:
         try:
             os.kill(child.pid, signal.SIGKILL)
@@ -793,6 +803,98 @@ def case_p():
     box.ok("run", "daily.json", "--store", str(store), "--run-id", "1")
     listed = json.loads(box.ok("session", "list", "--store", str(store)))
     check([r["sessionId"] for r in listed] == ["1"], listed)
+
+    package_named_replacement()
+    package_named_races()
+
+
+def package_named_replacement():
+    box = Box("package-replacement")
+    source = box.base / "multi"
+    several(source, ("alpha", "beta"))
+    box.ok("package", "install", str(source))
+    box.ok("package", "sync", "--scope", "project")
+
+    def run(ident, text):
+        result = json.loads(box.ok("run", ident))
+        digest = hashlib.sha256(compact(literal(ident, text)).encode()).hexdigest()
+        sink = {"hash": hashlib.sha256(text.encode()).hexdigest(), "size": str(len(text))}
+        check(result["terminal"]["cause"] == "succeeded" and result["terminal"]["sink"] == sink
+              and result["receipts"][0]["output"] == sink and result["planRevision"] == digest, result)
+        return result
+
+    def evidence(result):
+        number = result["id"]
+        record = journal(box, int(number)).parent
+        frozen = record.parent / f"h-{int(number):016x}"
+        return (box.ok("session", "show", number), (record / "journal").read_bytes(),
+                *((frozen / name).read_bytes() for name in ("source", "binding", "snapshot")))
+
+    alpha = run("alpha", "alpha")
+    beta = run("beta", "beta")
+    original = [evidence(alpha), evidence(beta)]
+    several(source, ("alpha",), {"alpha": "replacement"})
+    box.ok("package", "install", str(source), "--overwrite")
+    newer = run("alpha", "replacement")
+    check(alpha["snapshot"].split("/")[0] != newer["snapshot"].split("/")[0], alpha, newer)
+    box.exits(1, lambda e: b"no workflow" in e, "run", "beta")
+    check(original == [evidence(alpha), evidence(beta)], "replacement rewrote a pinned run")
+    box.ok("package", "remove", "multi")
+    for ident in ("alpha", "beta"):
+        box.exits(1, lambda e: b"no workflow" in e, "run", ident)
+    check(original == [evidence(alpha), evidence(beta)], "removal rewrote a pinned run")
+
+
+def package_named_races():
+    cases = (("replace", "named_preflight_selected"),
+             ("deactivate", "catalog_begin_selected"),
+             ("user-collision", "named_preflight_selected"))
+    for race, point in cases:
+        box = Box(race)
+        source = box.base / "multi"
+        several(source, ("alpha", "beta"))
+        if race == "user-collision":
+            box.register(ident="alpha")
+        else:
+            box.ok("package", "install", str(source))
+        child = box.spawn(["run", "alpha"], binary=DRIVER, RH_PAUSE_POINT=point)
+        guard = box.cwd / ".noko/packages/.packages.lock"
+        try:
+            wait_stopped(child)
+            if race in ("replace", "user-collision"):
+                check(not box.runs(), "preflight reserved a number")
+                several(source, ("alpha",), {"alpha": "later"})
+                box.ok("package", "install", str(source), "--overwrite")
+            else:
+                with guard.open("rb") as fd:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        pass
+                    else:
+                        check(False, "launch released the package guard before create")
+                db_path = box.home / ".noko/noko.db"
+                with sqlite3.connect(db_path) as db:
+                    db.execute("UPDATE package_workflows SET active=0 WHERE workflow_id='alpha'")
+            os.kill(child.pid, signal.SIGCONT)
+            out, err = child.communicate(timeout=TIMEOUT)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stdout.close()
+            child.stderr.close()
+        check(child.returncode == 1 and not out and b"conflict" in err, race, child.returncode, out, err)
+        check(box.runs() == ["1"] and not journal(box, 1).exists(), "the rejected run was committed")
+        with guard.open("rb") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code = box.run("workflow", "status", "alpha", "--scope", "project", "--output", "json")
+        check(code.returncode == 0, code)
+        current = json.loads(code.stdout)
+        check(current["active"] is (race != "deactivate"), current)
+        if race == "deactivate":
+            box.exits(1, lambda e: b"deactivated" in e, "run", "alpha")
+            check(box.runs() == ["1"], "inactive selection reserved a number")
 
 
 CASES = [case_a, case_b, case_c, case_d, case_e, case_f, case_g, case_h, case_i, case_j, case_k, case_l, case_m,

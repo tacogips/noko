@@ -9,10 +9,12 @@ import "core:crypto"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
+import "core:slice"
 import "core:sys/posix"
 import catalog "../../catalog"
 import fr "../../flowrun"
 import pdfcli "../../pdfcli"
+import pkglocal "../../pkgstore/local"
 import workflowcli "../../workflowcli"
 
 @(private = "file")
@@ -192,43 +194,94 @@ current_record :: proc(owner: ^catalog.Owner, caller: catalog.Caller, id: string
 }
 
 @(private = "file")
-run_list :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflowcli.Request, a: mem.Allocator) -> (output: string, code: int) {
-	summaries, err := catalog.registry_summaries(owner, caller, request.has_description, a)
-	if err != .None {
-		return "", catalog_exit(err)
-	}
-	items := make([dynamic]workflowcli.Item, a)
-	for summary in summaries {
-		record := record_of(summary.head.id, summary.head)
-		if request.has_description {
-			_, description, has_description, ok := workflowcli.definition_facts(string(summary.bytes), a)
-			record.description, record.has_description = description, ok && has_description
-		}
-		if workflowcli.matches_list_filter(record, request, context_of(caller)) {
-			append(&items, workflowcli.Item{meta = record, digest = workflow_cli_digest_text(summary.revision, a)})
-		}
-	}
-	return workflowcli.format_list(items[:], request.output, a), 0
+Visible_List_Item :: struct {
+	record: workflowcli.Record_Meta,
+	revision: catalog.Digest,
+	source: []u8,
 }
 
 @(private = "file")
-run_show :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflowcli.Request, a: mem.Allocator) -> (output: string, code: int) {
-	found, err := catalog.registry_detail(owner, caller, request.id, true, a)
-	if err != .None && err != .Missing {
-		return "", catalog_exit(err)
+run_list :: proc(owner: ^catalog.Owner, caller: catalog.Caller, host: ^Visible_Workflow_Host, request: workflowcli.Request, a: mem.Allocator) -> (output: string, code: int) {
+	observed: pkglocal.Visible_Read
+	defer pkglocal.visible_read_destroy(&observed)
+	if problem := visible_package_read(host, &observed, "", false); problem != "" {return "", workflow_cli_say(problem)}
+	summaries: []catalog.Registry_Summary
+	if owner != nil && request.scope == .Auto {
+		err: catalog.Error
+		summaries, err = catalog.registry_summaries(owner, caller, request.has_description, a)
+		if err != .None {return "", catalog_exit(err)}
 	}
+	rows, failed := make([dynamic]Visible_List_Item, 0, len(summaries) + len(observed.rows), a)
+	if failed != nil {return "", workflow_cli_say("Out_Of_Memory")}
+	for summary in summaries {
+		record := record_of(summary.head.id, summary.head)
+		if workflowcli.is_visible(record, request.scope, host.caller) {
+			if _, err := append(&rows, Visible_List_Item{record, summary.revision, summary.bytes}); err != nil {
+				return "", workflow_cli_say("Out_Of_Memory")
+			}
+		}
+	}
+	for p in observed.rows {
+		record := package_workflow_record(p)
+		if workflowcli.is_visible(record, request.scope, host.caller) {
+			if _, err := append(&rows, Visible_List_Item{record, p.revision, p.source}); err != nil {
+				return "", workflow_cli_say("Out_Of_Memory")
+			}
+		}
+	}
+	slice.sort_by(rows[:], proc(a, b: Visible_List_Item) -> bool {return a.record.id < b.record.id})
+	items, items_err := make([dynamic]workflowcli.Item, 0, len(rows), a)
+	if items_err != nil {return "", workflow_cli_say("Out_Of_Memory")}
+	for row, i in rows {
+		record := row.record
+		if i > 0 && rows[i - 1].record.id == record.id {return "", workflow_cli_say(VISIBLE_CONFLICT)}
+		if request.has_description {
+			_, description, has_description, ok := workflowcli.definition_facts(string(row.source), a)
+			if !ok {return "", workflow_cli_say("cannot read workflow description")}
+			record.description, record.has_description = description, has_description
+		}
+		if workflowcli.matches_list_filter(record, request, host.caller) {
+			digest := workflow_cli_digest_text(row.revision, a)
+			if len(digest) != 64 {return "", workflow_cli_say("Out_Of_Memory")}
+			if _, err := append(&items, workflowcli.Item{meta = record, digest = digest}); err != nil {
+				return "", workflow_cli_say("Out_Of_Memory")
+			}
+		}
+	}
+	formatted, ok := workflowcli.format_list_checked(items[:], request.output, a)
+	return formatted, 0 if ok else workflow_cli_say("cannot format workflow list")
+}
+
+@(private = "file")
+run_show :: proc(owner: ^catalog.Owner, caller: catalog.Caller, host: ^Visible_Workflow_Host, request: workflowcli.Request, a: mem.Allocator) -> (output: string, code: int) {
+	found: catalog.Registry_Detail
+	user_present := false
+	if owner != nil && request.scope == .Auto {
+		err: catalog.Error
+		found, err = catalog.registry_detail(owner, caller, request.id, true, a)
+		if err != .None && err != .Missing {return "", catalog_exit(err)}
+		user_present = err == .None
+	}
+	observed: pkglocal.Visible_Read
+	defer pkglocal.visible_read_destroy(&observed)
+	p, problem := visible_package_lookup(host, &observed, request.scope, request.id, user_present)
+	if problem != "" {return "", workflow_cli_say(problem)}
 	record: workflowcli.Record_Meta
-	if err == .None {
+	revision, source := found.revision, found.bytes
+	if p != nil {
+		record, revision, source = package_workflow_record(p^), p.revision, p.source
+	} else if user_present {
 		record = record_of(request.id, found.head)
+	} else if owner == nil {
+		return "", workflow_cli_say("noko: workflow: " + NO_WORKFLOW_TEXT)
 	}
-	if refusal := workflowcli.decide_show(record, request.scope, context_of(caller)); refusal != .None {
+	if refusal := workflowcli.decide_show(record, request.scope, host.caller); refusal != .None {
 		return "", refuse(refusal, request.id, "", a)
 	}
-	item := workflowcli.Item{meta = record, digest = workflow_cli_digest_text(found.revision, a)}
-	result, ok := workflowcli.format_show(item, string(found.bytes), request.output, request.compact, a, a)
-	if !ok {
-		return "", workflow_cli_say("unsupported definition source")
-	}
+	digest := workflow_cli_digest_text(revision, a)
+	if len(digest) != 64 {return "", workflow_cli_say("Out_Of_Memory")}
+	result, ok := workflowcli.format_show({meta = record, digest = digest}, string(source), request.output, request.compact, a, a)
+	if !ok {return "", workflow_cli_say("unsupported definition source")}
 	return result, 0
 }
 
@@ -322,50 +375,61 @@ workflow_cli_main :: proc(args: []string) -> int {
 		source, authored = loaded, id
 	}
 
-	access, found := catalog_cli_root(.Read)
-	if found == .Absent && request.verb == .List {
-		// An absent default catalog lists like an empty one.
-		return 0 if pdfcli.write_all(.Out, workflowcli.format_list(nil, request.output, a)) else 1
+	access, found := visible_catalog_root()
+	if found == .Refused {return 1 if access.fallback else workflow_cli_say("catalog root unavailable")}
+	root_open := found == .Ready
+	defer if root_open {catalog_close_root(access.root)}
+	owner: catalog.Owner
+	owner_open := false
+	if root_open {
+		open_error: catalog.Error
+		owner, open_error = visible_catalog_open(access)
+		if open_error != .None && !(open_error == .Missing && access.fallback) {return catalog_exit(open_error)}
+		owner_open = open_error == .None
 	}
-	if found != .Ready {
-		if found == .Absent {return workflow_cli_say("noko: workflow: " + NO_WORKFLOW_TEXT)}
-		return 1 if access.fallback else workflow_cli_say("catalog root unavailable")
-	}
-	root := access.root
-	defer catalog_close_root(root)
-	owner, open_error := catalog_cli_open(access, .Read)
-	if open_error == .Missing && access.fallback {
-		if request.verb == .List {
-			return 0 if pdfcli.write_all(.Out, workflowcli.format_list(nil, request.output, a)) else 1
-		}
-		return workflow_cli_say("noko: workflow: " + NO_WORKFLOW_TEXT)
-	}
-	if open_error != .None {
-		return catalog_exit(open_error)
-	}
-	defer _ = catalog.close(&owner)
+	defer if owner_open {_ = catalog.close(&owner)}
+	current := &owner if owner_open else nil
 	caller := workflow_cli_caller(request)
+	host: Visible_Workflow_Host
+	if !visible_workflow_init(&host, caller, request.scope) {return workflow_cli_say(VISIBLE_UNAVAILABLE)}
 
 	output: string
 	code: int
 	switch request.verb {
 	case .List:
-		output, code = run_list(&owner, caller, request, a)
+		output, code = run_list(current, caller, &host, request, a)
 	case .Show:
-		output, code = run_show(&owner, caller, request, a)
-	case .Update:
-		output, code = run_update(&owner, caller, request, source, authored, a)
-	case .Delete:
-		output, code = run_delete(&owner, caller, request, a)
+		output, code = run_show(current, caller, &host, request, a)
+	case .Update, .Delete:
+		user_present := false
+		if current != nil {
+			record, err := current_record(current, caller, request.id, a)
+			if err != .None {return storage_refuse(err, request.id, a)}
+			user_present = record.user_owned
+		}
+		observed: pkglocal.Visible_Read
+		defer pkglocal.visible_read_destroy(&observed)
+		p, problem := visible_package_lookup(&host, &observed, .Auto, request.id, user_present)
+		if problem != "" {return workflow_cli_say(problem)}
+		if p != nil {return refuse(.Ownership, request.id, authored, a)}
+		if current == nil {return workflow_cli_say("noko: workflow: " + NO_WORKFLOW_TEXT)}
+		if request.verb == .Update {
+			output, code = run_update(current, caller, request, source, authored, a)
+		} else {
+			output, code = run_delete(current, caller, request, a)
+		}
 	case .Import, .Export:
-		// Routed to workflow_transfer_darwin.odin above.
 	}
-	if code != 0 {
-		return code
+	if code != 0 {return code}
+	if owner_open {
+		quarantined := owner.quarantined
+		close_state, close_error := catalog.close_checked(&owner)
+		owner_open = close_state == .Retained
+		if close_error != .None || quarantined {return workflow_cli_say("catalog did not close cleanly")}
 	}
-	// Nothing is printed for a store that did not close cleanly.
-	if owner.quarantined || catalog.close(&owner) != .None {
-		return workflow_cli_say("catalog did not close cleanly")
+	if root_open {
+		root_open = false
+		if !catalog_close_root_checked(access.root) {return workflow_cli_say("catalog did not close cleanly")}
 	}
 	return 0 if pdfcli.write_all(.Out, output) else 1
 }
