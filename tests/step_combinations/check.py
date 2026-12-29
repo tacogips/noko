@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -596,14 +597,24 @@ def deep_tree(binary, scratch, name):
                chain("deep", [literal("v", "{}"), sleep_node(ms=8000), data_node(), plugin_node(), container_node()]))
     need = {"plugin", "container"}
     plan = env.write(chain("t", [literal("s", "{}"), data_node(), call("w", "mid")]))
-    child = subprocess.Popen(env.argv("run", [*env.options(need, calls=True), plan]), env=env.env(None), cwd=env.root,
+    pause = {"RH_CALL_BARRIER": "1", "RH_PAUSE_POINT": "after_create:3"}
+    child = subprocess.Popen(env.argv("run", [*env.options(need, calls=True), plan]), env=env.env(pause), cwd=env.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
-        ready = wait_for_deep_bindings(env.store, child, time.monotonic() + 600)
+        end = time.monotonic() + 600
+        ready = wait_for_deep_bindings(env.store, child, end)
         expect(ready is not None, name + ": all three bindings appeared before child exit and deadline")
         if ready is not None:
-            time.sleep(1)
-            expect(child.poll() is None, name + ": the grandchild is sleeping")
+            stopped = False
+            while time.monotonic() < end and child.poll() is None:
+                pid, status = os.waitpid(child.pid, os.WNOHANG | os.WUNTRACED)
+                if pid:
+                    stopped = os.WIFSTOPPED(status) and os.WSTOPSIG(status) == signal.SIGSTOP
+                    if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                        child.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                time.sleep(0.05)
+            expect(stopped, name + ": the driver stopped after creating the grandchild")
     finally:
         child.kill()
         child.communicate(timeout=TIMEOUT)

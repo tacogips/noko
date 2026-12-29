@@ -2,6 +2,7 @@
 import hashlib
 import json
 import struct
+import sys
 from pathlib import Path
 
 
@@ -130,3 +131,9 @@ enabled = true
 cli_path = "/trusted/libexec/container"
 allowed_versions = ["1.2.3"]
 ''')
+
+
+if __name__ == "__main__":
+    home = Path(sys.argv[1])
+    write(home)
+    write_tools(home)

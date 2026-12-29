@@ -76,6 +76,9 @@ when RUNHOST_DRIVER {
 	driver_hit_count: [len(Barrier_Point)]int
 
 	@(private)
+	driver_create_pause_count: int
+
+	@(private)
 	driver_note :: proc "contextless" (op: string, dir: i32, name: cstring) {
 		st.probe_note(op, dir, name)
 	}
@@ -120,19 +123,23 @@ when RUNHOST_DRIVER {
 			st.probe_note("dispatch", -1, "/dispatch")
 		}
 		driver_crash_barrier(point)
-		if point == .After_Create && os.get_env_alloc("RH_PAUSE_POINT", context.allocator) == "after_create" {
-			// The test parent resumes or kills this process during cleanup.
-			_ = posix.raise(posix.Signal(posix.SIGSTOP))
+		if point == .After_Create {
+			want := os.get_env_alloc("RH_PAUSE_POINT", context.allocator)
+			defer delete(want, context.allocator)
+			if occur := driver_barrier_occurrence(want, point); occur > 0 {
+				driver_create_pause_count += 1
+				if driver_create_pause_count == occur {
+					// The test parent resumes or kills this process during cleanup.
+					_ = posix.raise(posix.Signal(posix.SIGSTOP))
+				}
+			}
 		}
 	}
 
 	@(private)
-	driver_crash_barrier :: proc(point: Barrier_Point) {
-		want := os.get_env_alloc("RH_CRASH_POINT", context.allocator)
-		if want == "" {
-			return
-		}
-		// Optional ":N" suffix stops at the Nth hit of this point
+	driver_barrier_occurrence :: proc(want: string, point: Barrier_Point) -> int {
+		if want == "" {return 0}
+		// Optional ":N" suffix selects the Nth hit of this point
 		// (1-based), so a crash can target e.g. the agent receipt
 		// rather than an earlier literal receipt.
 		base := want
@@ -141,13 +148,22 @@ when RUNHOST_DRIVER {
 			base = want[:colon]
 			n, ok := parse_small_uint(want[colon + 1:])
 			if !ok {
-				return
+				return 0
 			}
 			occur = n
 		}
 		if base != driver_point_name(point) {
-			return
+			return 0
 		}
+		return occur
+	}
+
+	@(private)
+	driver_crash_barrier :: proc(point: Barrier_Point) {
+		want := os.get_env_alloc("RH_CRASH_POINT", context.allocator)
+		defer delete(want, context.allocator)
+		occur := driver_barrier_occurrence(want, point)
+		if occur == 0 {return}
 		idx := int(point)
 		if idx < 0 || idx >= len(driver_hit_count) {
 			return
