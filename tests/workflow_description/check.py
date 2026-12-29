@@ -941,6 +941,21 @@ def check_reads(job, first):
 
 
 def check_effective_validation(job):
+    def positional_validation(operand, expected):
+        state, tree = job.state(), job.tree()
+        done = job.call("validate", operand)
+        require(job.tree() == tree, f"validate {operand} changed the fixture tree")
+        require(job.state() == state, f"validate {operand} changed catalog tables")
+        actual = (done.returncode, done.stdout, done.stderr)
+        require(actual == expected, f"validate {operand}: expected {expected!r}, got {actual!r}")
+
+    positional_validation("a", (1, b"", b"noko: workflow validate: not found\n"))
+    job.source("a.json", definition("a", "seed"))
+    job.change("import", "a", "a.json")
+    require(job.evidence("a")["active"] is True, "imported a is active")
+    positional_validation("a", (0, b"workflow is valid\n", b""))
+    positional_validation("a..b", (2, b"", b"noko: workflow: usage\n"))
+
     doc = definition("effective", "seed")
     doc["nodes"][1] = {"id": "m", "kind": "agent", "requiredEnvironment": ["Fixture_A"]}
     doc["requiredEnvironment"] = ["FIXTURE_A", "FIXTURE_EMPTY", "FIXTURE_A"]

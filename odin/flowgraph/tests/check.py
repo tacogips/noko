@@ -11,6 +11,7 @@ library only.
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,38 @@ def expect(name, result, code, out, err):
         failures.append(f"{name}: expected {(code, out, err)!r}, got {got!r}")
 
 
+def tree(root):
+    entries = {}
+
+    def visit(path):
+        kind = stat.S_IFMT(path.lstat().st_mode)
+        contents = None
+        if kind == stat.S_IFREG:
+            contents = path.read_bytes()
+        elif kind == stat.S_IFLNK:
+            contents = os.readlink(path)
+        entries[path.relative_to(root)] = (kind, contents)
+        if kind == stat.S_IFDIR:
+            for child in path.iterdir():
+                visit(child)
+
+    visit(root)
+    return entries
+
+
+def validate_without_writes(name, tail, code, err):
+    roots = (RUN_DIR, CWD)
+    before = [tree(root) for root in roots]
+    if os.path.lexists(ENV["HOME"]):
+        failures.append(f"{name}: private HOME existed before validation")
+    expect(name, run(["workflow", *tail]), code, "", err)
+    if os.path.lexists(ENV["HOME"]):
+        failures.append(f"{name}: validation left a private HOME entry")
+    for root, snapshot in zip(roots, before):
+        if not os.path.lexists(root) or tree(root) != snapshot:
+            failures.append(f"{name}: validation changed {root.name} tree")
+
+
 def write(name, text):
     path = FX / name
     path.write_bytes(text if isinstance(text, bytes) else text.encode())
@@ -114,9 +147,14 @@ try:
     if not help_text.startswith(HELP_HEAD) or missing or help_text.count(convert) != 1:
         failures.append(f"help text: missing {missing!r}, convert lines {help_text.count(convert)}")
     for i, tail in enumerate([[], ["-h", "x"], ["--help", "x"], ["inspect"], ["inspect", ""], ["inspect", "-x"],
-                              ["inspect", "--", "x"], ["inspect", "a", "b"], ["validate", "a"],
+                              ["inspect", "--", "x"], ["inspect", "a", "b"], ["validate", "a..b"],
                               ["inspect", MARKER, "--bogus"], [MARKER]]):
-        expect(f"usage{i}", run(["workflow", *tail]), 2, "", "noko: workflow: usage\n")
+        if tail[:1] == ["validate"]:
+            validate_without_writes(f"usage{i}", tail, 2, "noko: workflow: usage\n")
+        else:
+            expect(f"usage{i}", run(["workflow", *tail]), 2, "", "noko: workflow: usage\n")
+    validate_without_writes("validate-without-catalog", ["validate", "a"], 1,
+                            "noko: workflow description: catalog unavailable\n")
 
     # The three real Rust sample shapes.
     linear = ('{"id":"simple","nodes":[{"id":"one","kind":"agent"},{"id":"two","kind":"agent"},'
