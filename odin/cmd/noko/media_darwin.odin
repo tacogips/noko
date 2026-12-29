@@ -24,46 +24,63 @@ Media_CLI :: struct {
 Media_Selection :: struct {
 	config: rh.Media_Config,
 	transcription, synthesis: cfg.Media_Speech_Profile,
-	tool: tool.Admission,
+	admission: tool.Admission,
 	tool_identity: [32]u8,
+	local: tool.Apple_Local_Binding,
 }
 
 @(private)
 media_process_main :: proc(verb: string, tail: []string) -> int {
 	// lifetime: the CLI composition outlives all physically joined workers.
-	adapter := Media_CLI{exchange = speech.native_exchange}
+	adapter := media_native_cli()
 	return rh.media_main(verb, tail, media_cli_adapter(&adapter))
 }
 
 @(private)
+media_native_cli :: proc() -> Media_CLI {
+	return {exchange = speech.native_exchange, tools = {native_observe = tool.apple_local_observe, run = tool.apple_local_run}}
+}
+
+@(private)
 media_cli_adapter :: proc(ctx: ^Media_CLI) -> rh.Media_Adapter {
-	return {version = rh.MEDIA_ADAPTER_VERSION, ctx = ctx, resolve = media_cli_resolve, run = media_cli_work, stop = media_cli_stop}
+	adapter := rh.Media_Adapter{version = rh.MEDIA_ADAPTER_VERSION, ctx = ctx, resolve = media_cli_resolve,
+	                            run = media_cli_work, stop = media_cli_stop}
+	if ctx.tools.native_observe != nil {adapter.renew = media_cli_renew}
+	return adapter
 }
 
 @(private)
 media_cli_resolve :: proc(ctx: rawptr, selector: string, scratch: mem.Allocator) -> (rh.Media_Config, bool) {
 	if ctx == nil {return {}, false}
-	selected, ok := media_cli_config((^Media_CLI)(ctx), selector, scratch)
-	return selected.config, ok
+	selected, outcome := media_cli_config((^Media_CLI)(ctx), selector, scratch)
+	return selected.config, outcome == .Ok
 }
 
 @(private)
-media_cli_config :: proc(cli: ^Media_CLI, selector: string, a: mem.Allocator) -> (Media_Selection, bool) {
+media_cli_renew :: proc(ctx: rawptr, selector: string, expected: [32]u8, scratch: mem.Allocator) -> bool {
+	if ctx == nil || expected == {} {return false}
+	selected, outcome := media_cli_config((^Media_CLI)(ctx), selector, scratch, identity_only = true)
+	return outcome == .Ok && selected.config.identity == expected
+}
+
+@(private)
+media_cli_config :: proc(cli: ^Media_CLI, selector: string, a: mem.Allocator,
+                         work: ^rh.Media_Work = nil, identity_only := false) -> (Media_Selection, rh.Media_Outcome) {
 	home, found := os.lookup_env_alloc("HOME", a)
-	if !found || home == "" {return {}, false}
+	if !found || home == "" {return {}, .Refused}
 	xdg, _ := os.lookup_env_alloc("XDG_CONFIG_HOME", a)
 	location, located := cfg.resolve_config_path(xdg, home, a)
-	if located != .None {return {}, false}
+	if located != .None {return {}, .Refused}
 	document := cfg.admit_config(location, home, a)
-	if document.state != .Valid {return {}, false}
+	if document.state != .Valid {return {}, .Refused}
 	grant, selected := cfg.media_grant(document.root, selector)
-	if !selected {return {}, false}
+	if !selected {return {}, .Refused}
 	out: Media_Selection
 	config := &out.config
 	config.workflow, config.source = grant.workflow, grant.source
 	for name in grant.operations[:grant.n_operations] {
 		switch fp.parse_media_op(name) {
-		case .Invalid: return {}, false
+		case .Invalid: return {}, .Refused
 		case .Video_Frames: config.operations += {.Video_Frames}
 		case .Audio_Segments: config.operations += {.Audio_Segments}
 		case .Speech_To_Text: config.operations += {.Speech_To_Text}
@@ -71,25 +88,25 @@ media_cli_config :: proc(cli: ^Media_CLI, selector: string, a: mem.Allocator) ->
 		}
 	}
 	if config.operations & {.Video_Frames, .Audio_Segments} != {} {
-		admitted, identity, ok := media_cli_tool_config(cli.tools, document.root, home, a)
-		if !ok {return {}, false}
-		out.tool, out.tool_identity = admitted, identity
+		chosen, identity, binding, outcome := media_cli_tool_config(cli.tools, document.root, home, a, work, identity_only)
+		if outcome != .Ok {return {}, outcome}
+		out.admission, out.tool_identity, out.local = chosen, identity, binding
 	}
 	if (.Speech_To_Text in config.operations) != (grant.transcription != "") ||
-	   (.Text_To_Speech in config.operations) != (grant.synthesis != "") {return {}, false}
+	   (.Text_To_Speech in config.operations) != (grant.synthesis != "") {return {}, .Refused}
 	if grant.transcription != "" {
 		row, ok := cfg.media_speech_profile(document.root, grant.transcription, "transcription")
-		if !ok || !speech.valid_profile(media_speech_profile(row)) {return {}, false}
+		if !ok || !speech.valid_profile(media_speech_profile(row)) {return {}, .Refused}
 		out.transcription = row
 	}
 	if grant.synthesis != "" {
 		row, ok := cfg.media_speech_profile(document.root, grant.synthesis, "synthesis")
-		if !ok || !speech.valid_profile(media_speech_profile(row)) {return {}, false}
+		if !ok || !speech.valid_profile(media_speech_profile(row)) {return {}, .Refused}
 		out.synthesis = row
 		config.speech_selector = row.name
 	}
 	input_dir, alloc := strings.concatenate({home, "/.config/noko/media-inputs"}, a)
-	if alloc != nil {return {}, false}
+	if alloc != nil {return {}, .Refused}
 	config.input_dir = input_dir
 	for row, i in grant.inputs[:grant.n_inputs] {
 		role := media.Role.Audio if row.role == "audio" else .Video
@@ -106,7 +123,7 @@ media_cli_config :: proc(cli: ^Media_CLI, selector: string, a: mem.Allocator) ->
 		}
 	}
 	config.identity = media_cli_identity(&out)
-	return out, config.identity != {}
+	return out, .Ok if config.identity != {} else .Refused
 }
 
 @(private)

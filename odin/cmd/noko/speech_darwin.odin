@@ -34,14 +34,15 @@ media_cli_work :: proc(ctx: rawptr, work: ^rh.Media_Work, out: []u8, a: mem.Allo
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, a, a)
 	defer mem.dynamic_arena_destroy(&arena)
-	selection, admitted := media_cli_config(adapter, work.selector, mem.dynamic_arena_allocator(&arena))
-	if !admitted || selection.config.identity != work.config_identity {return 0, .Refused}
+	selection, outcome := media_cli_config(adapter, work.selector, mem.dynamic_arena_allocator(&arena), work)
+	if outcome != .Ok {return 0, outcome}
+	if selection.config.identity != work.config_identity {return 0, .Refused}
 	profile: cfg.Media_Speech_Profile
 	format: speech.Audio_Format
 	text: string
 	#partial switch work.view.op {
 	case .Video_Frames, .Audio_Segments:
-		return 0, media_cli_tool_run(adapter.tools, selection.tool, work, a)
+		return 0, media_cli_tool_run(adapter.tools, selection.admission, &selection.local, work, a)
 	case .Speech_To_Text:
 		profile = selection.transcription
 		format = speech.input_audio_format(work.input)

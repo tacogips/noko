@@ -46,3 +46,34 @@ theorem bounded_custody (used next cap : Nat) (h : used ≤ cap)
     (room : next ≤ cap - used) : used + next ≤ cap := by omega
 
 end MediaSpeech
+
+namespace AppleLocalCustody
+
+def validMeasurement (memory quota period soft hard requestedMiB cpus pids : Nat) : Prop :=
+  memory = requestedMiB * 1048576 ∧ 0 < period ∧ period ≤ 1000000 ∧
+  quota = period * cpus ∧ soft = pids ∧ hard = pids
+
+theorem quota_and_both_limits_match {memory quota period soft hard mib cpus pids : Nat}
+    (h : validMeasurement memory quota period soft hard mib cpus pids) :
+    quota = period * cpus ∧ soft = pids ∧ hard = pids :=
+  h.2.2.2
+
+def canPublish (authorized matchingNonce stopped reaped cleaned : Bool) : Prop :=
+  authorized = true ∧ matchingNonce = true ∧ stopped = true ∧ reaped = true ∧ cleaned = true
+
+theorem reap_does_not_authorize_publication {authorized matchingNonce reaped cleaned : Bool} :
+    ¬ canPublish authorized matchingNonce false reaped cleaned := by
+  intro published
+  cases published.2.2.1
+
+theorem stale_or_unclean_refuses_publication {authorized nonce stopped reaped cleaned : Bool}
+    (bad : nonce = false ∨ cleaned = false) :
+    ¬ canPublish authorized nonce stopped reaped cleaned := by
+  intro published
+  rcases bad with bad | bad
+  · rw [bad] at published
+    cases published.2.1
+  · rw [bad] at published
+    cases published.2.2.2.2
+
+end AppleLocalCustody

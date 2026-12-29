@@ -16,6 +16,7 @@ Media_Adapter :: struct {
 	version: u32,
 	ctx: rawptr,
 	resolve: proc(ctx: rawptr, selector: string, scratch: mem.Allocator) -> (Media_Config, bool),
+	renew: proc(ctx: rawptr, selector: string, expected: [32]u8, scratch: mem.Allocator) -> bool,
 	run: proc(ctx: rawptr, work: ^Media_Work, out: []u8, a: mem.Allocator) -> (int, Media_Outcome),
 	stop: proc(ctx: rawptr, cancel: ^Media_Cancel),
 }
@@ -221,7 +222,9 @@ media_renew :: proc(adapter: Media_Adapter, selector: string, expected: [32]u8, 
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, a, a)
 	defer mem.dynamic_arena_destroy(&arena)
-	configuration, resolved := adapter.resolve(adapter.ctx, selector, mem.dynamic_arena_allocator(&arena))
+	scratch := mem.dynamic_arena_allocator(&arena)
+	if adapter.renew != nil {return adapter.renew(adapter.ctx, selector, expected, scratch)}
+	configuration, resolved := adapter.resolve(adapter.ctx, selector, scratch)
 	return resolved && configuration.identity == expected
 }
 

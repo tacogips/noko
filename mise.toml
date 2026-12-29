@@ -6679,7 +6679,7 @@ run = '''
 set -eu
 d="$RAVEN_RUN_DIR"
 suite=tests/media_speech
-python -B "$suite/unit.py" "$d" flowplan stepgrant mediacustody mediatool speechstep
+python -B "$suite/unit.py" "$d" flowplan stepgrant mediacustody mediatool speechstep configtoml
 python -B "$suite/speech_probe.py" "$d/composition.log" "$d/composition"
 .raven/raven lean prove "$suite/Authority.lean"
 .raven/raven quint check "$suite/authority.qnt"
@@ -6688,6 +6688,11 @@ quint test "$suite/authority.qnt" --match '_run$' --backend rust --seed=12345 --
 quint run "$suite/authority.qnt" --invariant=safe --max-samples=1000 --max-steps=24 --seed=12345 --backend rust --verbosity=1
 noko="$(python -B -c 'import sys; sys.path.insert(0,"scripts"); import check_modes; print(check_modes.noko())')"
 python -B "$suite/cli_refusals.py" "$noko" "$d/cli-refusals.log"
+.raven/raven quint check "$suite/apple_custody.qnt"
+quint test "$suite/apple_custody.qnt" --match '_run$' --backend rust --seed=12345 --out-itf "$d/model/apple-{test}.itf.json"
+quint run "$suite/apple_custody.qnt" --invariant=safe --max-samples=1000 --max-steps=24 --seed=12345 --backend rust --verbosity=1
+python -B "$suite/apple_probe.py" "$d/apple-process.log" "$d/noko-apple-fixture"
+python -B "$suite/apple_helper_check.py" "$d/apple-helper"
 '''
 
 [tasks."verify:container-steps"]

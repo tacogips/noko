@@ -247,3 +247,35 @@ media_apple :: proc(document: ^Table) -> (Media_Apple, bool) {
 	}
 	return out, true
 }
+
+// Native-only opt-in. Test ports and speech-only grants use their existing readers.
+Media_Apple_Local :: struct {
+	cli, helper, kernel, init: [32]u8,
+}
+
+media_apple_local :: proc(document: ^Table) -> (Media_Apple_Local, bool) {
+	apple := media_table(media_table(document, "sandbox"), "apple_container")
+	local := media_table(media_table(document, "media"), "apple_local")
+	if apple == nil || local == nil ||
+	   !known_keys(local, {"enabled", "cli_sha256", "helper_sha256", "kernel_sha256", "init_sha256"}) {
+		return {}, false
+	}
+	for table in ([2]^Table{apple, local}) {
+		value, _ := table_get(table, "enabled")
+		enabled, ok := value.(bool)
+		if !ok || !enabled {return {}, false}
+	}
+	out: Media_Apple_Local
+	for key, i in ([4]string{"cli_sha256", "helper_sha256", "kernel_sha256", "init_sha256"}) {
+		value, present := media_string(local, key, 64)
+		digest, valid := media_digest(value)
+		if !present || !valid {return {}, false}
+		switch i {
+		case 0: out.cli = digest
+		case 1: out.helper = digest
+		case 2: out.kernel = digest
+		case 3: out.init = digest
+		}
+	}
+	return out, true
+}
