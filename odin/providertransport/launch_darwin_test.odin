@@ -1047,20 +1047,25 @@ stop_after_the_pid_exists_reaps_it_even_when_the_worker_is_blocked :: proc(t: ^t
 	@(static) slot: Trust_Slot
 	fx: Fx
 	defer dispose_slot(t, &slot)
-	ctl := Ctl{cancel_after_ns = 30 * MS_TO_NS}
+	ctl := Ctl{cancel_spawned = &slot}
 	h, _, ok := open_slot(t, &ctl, &slot, &fx)
 	if !ok { return }
 	defer release(&h)
-	slot.barrier_ms[.After_Spawn] = 400
+	// The worker publishes its PID before it reaches this hold. The cancel
+	// probe waits for that publication, and the hold lasts through the drain.
+	sync.atomic_store(&slot.job.held[.After_Spawn], 1)
 	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled) { return }
 	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
+	testing.expect(t, ctl.spawned_pid > 0)
 	tm := timing_of(&slot)
 	testing.expect(t, tm.reap_ns > 0 && tm.reap_ns - tm.detect_ns <= TRUST_CLEANUP_NS)
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1)) // the worker missed the bound
+	testing.expect_value(t, sync.atomic_load(&slot.job.done), u32(0))
 	sync.mutex_lock(&slot.mu)
 	live := slot.live
 	sync.mutex_unlock(&slot.mu)
 	testing.expect_value(t, live, c.int(0))
+	sync.atomic_store(&slot.job.held[.After_Spawn], 0)
 	expect_disposed(t, &slot, 2000)
 }
 
