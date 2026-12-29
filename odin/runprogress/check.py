@@ -83,6 +83,10 @@ def main():
             print(name, 'exit', result.returncode, 'log', work / (name + '.log'), flush=True)
             return result
 
+        sys.path.insert(0, str(ROOT / 'tests' / 'attempt_watch'))
+        from miko import verify_miko
+        verify_miko(ROOT, scratch, run, note)
+
         proof_path = PKG / 'proofs' / 'Replacement.lean'
         proof = run('lean-proof', ['mise', 'exec', '--', '.raven/raven', 'lean', 'prove', str(proof_path)],
                     {'RAVEN_LEAN_SRC': str(ROOT)})
@@ -92,6 +96,16 @@ def main():
         code = '\n'.join(l for l in proof_path.read_text().splitlines() if not l.lstrip().startswith('--'))
         note(not re.search(r'\bsorry\b|native_decide|^\s*axiom\s', code, re.M),
              'proof file has no sorry, native_decide or axiom')
+
+        watch_proof_path = PKG / 'proofs' / 'AttemptWatch.lean'
+        watch_proof = run('lean-watch-budget', ['mise', 'exec', '--', '.raven/raven', 'lean', 'prove',
+                                                str(watch_proof_path)], {'RAVEN_LEAN_SRC': str(ROOT)})
+        note(watch_proof.returncode == 0 and re.search(r'axiom audit ok: .*only propext/Classical.choice/Quot.sound',
+                                                      watch_proof.stdout) is not None,
+             'Lean watch budget proof audit')
+        watch_code = '\n'.join(l for l in watch_proof_path.read_text().splitlines() if not l.lstrip().startswith('--'))
+        note(not re.search(r'\bsorry\b|native_decide|^\s*axiom\s', watch_code, re.M),
+             'watch proof has no sorry, native_decide or axiom')
 
         def test(name, target, mode):
             out = scratch / f'test-{name}-{mode}'
@@ -126,6 +140,10 @@ def main():
             ('unsafe-effects', 'replace.odin', 'if !f.effects_safe {return .Unsafe_Effects}', ''),
             ('refusal-mapping', 'outcome.odin', 'case .Provider_Refused: m.outcome = .Refused',
              'case .Provider_Refused: m.outcome = .Failed'),
+            ('watch-root-budget-bypass', 'attempt_watch_budget.odin',
+             'if u64(count) > u64(current.limit) - used {return current, .Root_Limit}', ''),
+            ('watch-dispatch-stamp-bypass', 'attempt_watch_ingress.odin',
+             'slot.stamp != packet.stamp || id == 0', 'id == 0'),
             ('missing-stop', 'replace.odin', 'if !f.stop_confirmed {return .Not_Confirmed}', ''),
         ]
         for name, filename, anchor, mutant in controls:

@@ -105,6 +105,7 @@ cr_expected :: proc(mode: Cr_Mode, op: Operation) -> Status {
 	case .Reconcile, .Loss: return .Prepared if mode == .Paused else .Invalid
 	case .Prompt_Reject: return .Prepared if mode == .Prompt else .Invalid
 	case .Prompt_Retry: return .Stale if mode == .Prompt else .Invalid
+	case .Watch_Meta: return .Invalid
 	}
 	return .Invalid
 }

@@ -200,7 +200,7 @@ cost_add :: proc "contextless" (total: ^i64, start: time.Tick) {
 // Checks byte tags and slot counts; production replay must still check the
 // record's semantic and canonical constraints before accepting it.
 @(private)
-read_record_body :: proc "contextless" (src: []u8, contract := Contract.V1) -> (v: rs.Record, ok: bool) {
+read_record_body :: proc "contextless" (src: []u8, contract := Contract.V1, watch := false) -> (v: rs.Record, ok: bool) {
 	when ODIN_TEST {record_decodes += 1}
 	// Version one histories keep tags 0 to 9 and the monitored tag 12. Tags 10
 	// and 11 are version two only, and version two never carries tag 12.
@@ -208,7 +208,8 @@ read_record_body :: proc "contextless" (src: []u8, contract := Contract.V1) -> (
 	tag := src[96] if len(src) == 1042 else 0
 	known := tag <= u8(rs.Operation.Answer_False) ||
 		(contract == .V2 && (tag == u8(rs.Operation.Reconcile) || tag == u8(rs.Operation.Loss))) ||
-		(contract == .V1 && tag == u8(rs.Operation.Replace_Reserve))
+		(contract == .V1 && (tag == u8(rs.Operation.Replace_Reserve) ||
+	                      (watch && tag == u8(rs.Operation.Watch_Meta))))
 	if len(src) != 1042 || !known ||
 
 	   src[201] > u8(rs.Outcome.Lost) || src[202] > u8(rs.Stop_Reason.Exhausted) ||

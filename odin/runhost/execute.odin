@@ -195,6 +195,11 @@ validate_request :: proc(req: Request) -> bool {
 		return false
 	}
 	if !workflows_request_ok(req) {return false}
+	// The typed and CLI seams must fail closed until a watch binding can be
+	// selected. A watch request never falls through to the unmonitored host.
+	if !watch_request_valid(req) || req.watch != {} || req.watch_grant {
+		return false
+	}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}

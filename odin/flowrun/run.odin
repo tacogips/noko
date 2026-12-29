@@ -96,6 +96,12 @@ Completion :: struct {
 	recovery: bool,
 }
 
+when ODIN_OS == .Darwin {
+	Codex_Steer :: adapter.Codex_Steer
+} else {
+	Codex_Steer :: struct {}
+}
+
 // A stable per-dispatch record owned by the Runner. The worker may write
 // `out`, `n` and `status` and then publish them with job_complete; nothing else.
 Job :: struct {
@@ -123,6 +129,7 @@ Job :: struct {
 	start_state: u32, // atomic Start_State
 	start_sink:  Start_Sink,
 	evidence:    Evidence_Sink, // typed event classes only, set before the worker starts
+	steer:       Codex_Steer, // lifetime: the caller keeps its context through physical join
 	scalars:     Job_Scalars, // written by the worker before job_complete
 	step_timeout_ms: u64, // per-effect cap independent of the stream policy
 	turn_ms:     u64, // per-attempt deadline below the run budget, zero means none
@@ -234,6 +241,7 @@ job_reset_monitor :: proc(job: ^Job, token: u64, sink: Start_Sink) {
 	job.scalars = {}
 	job.start_sink = sink
 	job.evidence = {}
+	job.steer = {}
 	armed := Start_State.Unarmed
 	if sink.emit != nil {
 		armed = .Armed

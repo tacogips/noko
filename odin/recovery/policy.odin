@@ -105,7 +105,7 @@ init :: proc(e: ^Engine, h: rs.Header, p: Policy, first: rs.Key, head_revision, 
 	if e == nil {return .Bad_Target}
 	e^ = {}
 	if !rs.header_valid(h) {return .Bad_Header}
-	if !policy_valid(p) {return .Bad_Policy}
+	if !policy_valid(p) || (h.watch != .Off && (!p.enabled || p.stall_ms != h.stall_ms)) {return .Bad_Policy}
 	if first.identity != h.identity || first.attempt == 0 || first.ticket.run_id != h.identity.run_id ||
 	   first.ticket.serial == 0 {
 		return .Bad_Key

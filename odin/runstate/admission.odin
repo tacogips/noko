@@ -9,6 +9,8 @@ Identity :: struct {
 	definition, policy: [32]u8,
 }
 
+Watch_Mode :: enum u8 {Off, Normal, Window}
+
 // A monitored header is a separate activation mode sealed in the header bytes.
 // Stall handling then belongs to the recovery watchdog and Replace_Reserve is
 // admitted. Legacy headers leave it clear and keep the Stalled freeze.
@@ -17,6 +19,7 @@ Header :: struct {
 	limit: u32,
 	start_ms, deadline_ms, stall_ms: u64,
 	monitored: bool,
+	watch: Watch_Mode,
 	// The explicit one-repair opt-in of a monitored run. It admits Prompt_Reject
 	// and Prompt_Retry and refuses Replace_Reserve.
 	prompt_retry: bool,
@@ -47,6 +50,9 @@ Active :: struct {
 	phase: Active_Phase,
 	reservation_revision, dispatch_revision, last_progress_ms: u64,
 	lost: bool, // a live Loss event was committed for this open dispatch
+	// The prior dispatch of a watch-window worker whose cursor slot remains
+	// started across replacement. Only a reserved replacement carries this.
+	retained_dispatch_revision: u64,
 }
 
 Sample :: struct {
@@ -67,6 +73,8 @@ header_valid :: proc "contextless" (h: Header) -> bool {
 	       h.deadline_ms > 0 && h.deadline_ms <= fc.MAX_DEADLINE_MS &&
 	       h.stall_ms <= fc.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0) &&
 	       (!h.prompt_retry || h.monitored) &&
+	       (h.watch == .Off || (h.watch == .Normal || h.watch == .Window) && h.monitored &&
+	        !h.prompt_retry && h.stall_ms < h.deadline_ms) &&
 	       (!h.commands || !h.monitored && !h.prompt_retry && h.stall_ms == 0) &&
 	       (!h.dynamic_items || h.commands)
 }
@@ -76,13 +84,21 @@ header_valid :: proc "contextless" (h: Header) -> bool {
 worker_slot :: proc "contextless" (
 	h: Header, scheduler: ^fc.Sched, entries: []Active, key: Key, phase: Active_Phase,
 ) -> (index: int, ok: bool) {
+	bound := u32(fc.WINDOW_MAX_ITEMS) if h.watch == .Window else item_limit(h)
+	return worker_slot_with_bound(h, scheduler, entries, key, phase, bound)
+}
+
+@(private)
+worker_slot_with_bound :: proc "contextless" (
+	h: Header, scheduler: ^fc.Sched, entries: []Active, key: Key, phase: Active_Phase, bound: u32,
+) -> (index: int, ok: bool) {
 	t := key.ticket
 	if scheduler == nil || !scheduler.admitted || scheduler.phase != .Running ||
 	   scheduler.run_id != h.identity.run_id || scheduler.limit != h.limit ||
 	   scheduler.live_n > fc.MAX_CONCURRENCY || len(entries) != int(scheduler.live_n) ||
 	   key.identity != h.identity || t.run_id != h.identity.run_id || key.attempt == 0 ||
 	   t.serial == 0 || t.serial > h.limit || t.serial > scheduler.used ||
-	   t.step >= fc.MAX_STEPS || t.wave >= t.serial || t.item >= item_limit(h) ||
+	   t.step >= fc.MAX_STEPS || t.wave >= t.serial || t.item >= bound ||
 	   (t.wave == 0 && t.item != 0) || !fc.sched_is_live(scheduler, t) {
 		return 0, false
 	}

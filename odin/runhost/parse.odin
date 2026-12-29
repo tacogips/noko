@@ -181,6 +181,16 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		req.pause_uncertain = true
 		rest = rest[1:]
 	}
+	if watch_kind, taken := parse_watch(&req, rest); taken {
+		if watch_kind != .Ok {return {}, watch_kind}
+		return req, watch_kind
+	}
+	disabled_buf: [WATCH_TAIL_MAX]string
+	if op == .Run {
+		stripped, ok := strip_watch_disabled(rest, &disabled_buf)
+		if !ok {return {}, .Usage}
+		rest = stripped
+	}
 	prompt_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, options, pok := strip_prompt(op, rest, &prompt_buf)

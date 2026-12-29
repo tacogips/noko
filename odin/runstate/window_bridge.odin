@@ -52,22 +52,8 @@ window_shape :: proc(env: Window_Env) -> (shape: fc.Window_Shape, ok: bool) {
 // live set is kept equal to the active entries, so both must agree.
 @(private)
 window_slot :: proc(s: ^Workspace, key: Key, phase: Active_Phase) -> (index: int, ok: bool) {
-	t := key.ticket
-	h := s.header
-	sc := &s.scheduler
-	if !sc.admitted || sc.phase != .Running || sc.run_id != h.identity.run_id || sc.limit != h.limit ||
-	   sc.live_n > fc.MAX_CONCURRENCY || int(sc.live_n) != s.active_n || s.active_n < 0 || s.active_n > len(s.active) ||
-	   key.identity != h.identity || t.run_id != h.identity.run_id || key.attempt == 0 ||
-	   t.serial == 0 || t.serial > h.limit || t.serial > sc.used || t.step >= fc.MAX_STEPS ||
-	   t.wave >= t.serial || (t.wave == 0 && t.item != 0) || t.item >= fc.WINDOW_MAX_ITEMS ||
-	   !fc.sched_is_live(sc, t) {
-		return 0, false
-	}
-	for i in 0 ..< s.active_n {
-		e := s.active[i]
-		if e.key == key && e.phase == phase {return i, true}
-	}
-	return 0, false
+	if s.active_n < 0 || s.active_n > len(s.active) {return 0, false}
+	return worker_slot_with_bound(s.header, &s.scheduler, s.active[:s.active_n], key, phase, fc.WINDOW_MAX_ITEMS)
 }
 
 // The cache slot that holds this ticket, if any.
@@ -98,15 +84,22 @@ window_sync_ok :: proc(s: ^Workspace, c: ^Window_Cache) -> bool {
 		for j in 0 ..< s.active_n {
 			e := s.active[j]
 			if e.key.ticket != slot.ticket {continue}
-			if found || (e.phase == .Dispatched) != slot.started {return false}
+			retained := e.retained_dispatch_revision != 0
+			if retained && (s.header.watch != .Window || e.phase != .Reserved ||
+			   e.retained_dispatch_revision >= e.reservation_revision) {return false}
+			if found || ((e.phase == .Dispatched) || retained) != slot.started {return false}
 			found = true
 		}
 		if !found {return false}
 	}
 	joins := 0
 	for j in 0 ..< s.active_n {
-		t := s.active[j].key.ticket
-		if t.step == w.join && t.wave == w.id {joins += 1}
+		entry := s.active[j]
+		t := entry.key.ticket
+		if t.step == w.join && t.wave == w.id {
+			if entry.retained_dispatch_revision != 0 {return false}
+			joins += 1
+		}
 	}
 	return joins == s.active_n - busy && joins <= 1 && (joins == 0 || w.joined)
 }
@@ -251,20 +244,19 @@ window_reserve :: proc(s: ^Workspace, c: ^Window_Cache, shape: fc.Window_Shape, 
 
 @(private)
 window_check :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
-	// Windows admit tags 0 to 6 only. The operation bound and the wait refusal
-	// below reject waits, Reconcile, Loss, monitored replacement and prompt
-	// repair before any priority decision and before scratch or cache is touched.
-	if u8(c.op) > u8(Operation.Answer_False) || u8(c.outcome) > u8(Outcome.Lost) ||
+	// Only a watch window admits metadata and replacement. The selected
+	// cursor must still agree with the active entries in window_propose.
+	watch_keyed := s.header.watch == .Window && (c.op == .Watch_Meta || c.op == .Replace_Reserve)
+	if (!watch_keyed && u8(c.op) > u8(Operation.Recover)) || u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
 	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION - 1)) {return 0, .Invalid}
-	// A window has no waits.
-	if c.op == .Park || c.op == .Answer_True || c.op == .Answer_False {return 0, .Invalid}
-	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete {
+	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete || watch_keyed {
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := window_slot(s, c.key, want)
 		if !ok {return 0, .Stale}
 		kind := fc.plan_node_kind(plan, c.key.ticket.step)
+		if watch_keyed && (kind != .Agent || len(c.payload) != 0) {return 0, .Invalid}
 		if c.op == .Complete && c.outcome == .Success && kind == .Fail {return 0, .Invalid}
 		if len(c.payload) != 0 && (c.outcome != .Success || kind != .Agent) {return 0, .Invalid}
 		return i, .Prepared
@@ -401,7 +393,8 @@ window_propose :: proc(
 ) -> (out: Decision) {
 	plan := env.plan
 	if current == nil || scratch == nil || scratch == current || cc == nil || sc == nil || sc == cc ||
-	   plan == nil || !plan.admitted || current.revision == 0 || current.revision > MAX_REVISION {return {}}
+	   plan == nil || !plan.admitted || current.header.watch == .Normal ||
+	   current.revision == 0 || current.revision > MAX_REVISION {return {}}
 	shape, shaped := window_shape(env)
 	if !shaped {return {}}
 	if current.header.identity != expected {return {status = .Rejected_Identity}}
@@ -463,7 +456,22 @@ window_propose :: proc(
 				r.issued_count = u32(s.active_n)
 				for e, j in next[:s.active_n] {r.issued[j] = e.key}
 			}
+		case .Replace_Reserve:
+			old := s.active[i]
+			if revision >= MAX_REVISION - 1 || s.receipts[old.key.ticket.serial-1].disposition != .Absent {
+				return {status = .Stale}
+			}
+			s.highest_attempt += 1
+			key := Key{expected, old.key.ticket, s.highest_attempt}
+			entry := Active{key = key, reservation_revision = r.revision}
+			if sc.opened && key.ticket.wave == sc.cursor.window.id && key.ticket.step == shape.worker {
+				entry.retained_dispatch_revision = old.dispatch_revision
+			}
+			s.active[i] = entry
+			r.issued[0], r.issued_count = key, 1
 		case .Dispatch:
+			retained := s.active[i].retained_dispatch_revision != 0
+			s.active[i].retained_dispatch_revision = 0
 			s.active[i].phase = .Dispatched
 			s.active[i].dispatch_revision = r.revision
 			s.active[i].last_progress_ms = tick.now_ms
@@ -471,10 +479,15 @@ window_propose :: proc(
 			if sc.opened && t.wave != 0 && t.step == shape.worker {
 				slot, found := window_cursor_slot(&sc.cursor.window, t)
 				if !found {return {}}
-				if window_apply(&sc.cursor, t.run_id, Window_Event{op = .Dispatch, ticket = t, slot = slot}) != .Applied {return {}}
+				if retained {
+					if !sc.cursor.window.slots[slot].started {return {}}
+				} else if window_apply(&sc.cursor, t.run_id, Window_Event{op = .Dispatch, ticket = t, slot = slot}) != .Applied {
+					return {}
+				}
 			}
 		case .Progress: s.active[i].last_progress_ms = tick.now_ms
-		case .Park, .Answer_True, .Answer_False, .Replace_Reserve, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry:
+		case .Watch_Meta: // metadata advances the journal only
+		case .Park, .Answer_True, .Answer_False, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry:
 			return {} // refused by window_check
 		case .Complete:
 			if !window_complete(s, sc, env, shape, &r, i, command.payload) {return {}}

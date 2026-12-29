@@ -127,6 +127,11 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		   record.issued[0].ticket != e.key.ticket || record.issued[0].attempt <= e.key.attempt {return false}
 	case .Prompt_Reject, .Prompt_Retry:
 		return false // only the prompt history admits these, through its own check
+	case .Watch_Meta:
+		if contract != .V1 || header.watch == .Off || !canonical_key(e.key, header, revision, pin) ||
+		   record.issued_count != 0 || record.closed_count != 0 || record.terminal != {} {
+			return false
+		}
 	case .Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False, .Reconcile, .Loss:
 		if !canonical_key(e.key, header, revision, pin) {return false}
 	case: return false

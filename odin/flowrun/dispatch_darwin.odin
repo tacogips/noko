@@ -152,6 +152,36 @@ start_accepted :: proc(ctx: rawptr) {
 	}
 }
 
+// The pump borrows this stack binding through the synchronous adapter call.
+// Its token must still match before any callback can reach the slot context.
+@(private)
+steer_job :: proc(ctx: rawptr) -> ^Job {
+	bind := (^Start_Bind)(ctx)
+	if bind == nil || bind.token == 0 || job_token(bind.job) != bind.token {return nil}
+	return bind.job
+}
+
+@(private)
+steer_observed :: proc(ctx: rawptr, binding: adapter.Codex_Steer_Binding) {
+	job := steer_job(ctx)
+	if job != nil && job.steer.observe != nil {job.steer.observe(job.steer.ctx, binding)}
+}
+
+@(private)
+steer_command :: proc(ctx: rawptr, binding: adapter.Codex_Steer_Binding) -> (adapter.Codex_Steer_Command, bool) {
+	job := steer_job(ctx)
+	if job == nil || job.steer.poll == nil || !job_started(job) || job_stop_requested(job) {
+		return {}, false
+	}
+	return job.steer.poll(job.steer.ctx, binding)
+}
+
+@(private)
+steer_result :: proc(ctx: rawptr, binding: adapter.Codex_Steer_Binding, ordinal: u32, result: adapter.Codex_Steer_Result) {
+	job := steer_job(ctx)
+	if job != nil && job.steer.result != nil {job.steer.result(job.steer.ctx, binding, ordinal, result)}
+}
+
 // Authenticates one adapter event for the typed evidence sink. The bind lives on
 // the worker stack with the token the worker began with. Only the class and the
 // text length leave this procedure, and the event is always accepted so that
@@ -302,7 +332,11 @@ run_grant_step :: proc(
 			working_dir     = g.working_dir,
 			env             = env[:],
 		}
-		return adapter.run_codex_step(step, &auth, launch, limits, events, cancel, a), true
+		control: Codex_Steer
+		if job.steer.observe != nil {
+			control = {&bind, steer_observed, steer_command, steer_result}
+		}
+		return adapter.run_codex_step(step, &auth, launch, limits, events, cancel, a, control), true
 	case .Antigravity:
 		if g.standalone.active && !standalone_agy_paths_ok(g.executable, g.working_dir, home) {
 			return {}, false

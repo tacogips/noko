@@ -178,8 +178,15 @@ effect_pool_begin_monitored :: proc(pool: ^Effect_Pool, eff: Effect, grant: ^Gra
 // adapter's empty event sink.
 effect_pool_begin_evidence :: proc(
 	pool: ^Effect_Pool, eff: Effect, grant: ^Grant, sink: Start_Sink, evidence: Evidence_Sink, turn_ms: u64 = 0,
+	steer: Codex_Steer = {},
 ) -> (^Job, bool) {
 	if pool == nil || pool.rn == nil || !grant_valid(grant) || pool.last_token == max(u64) {
+		return nil, false
+	}
+	controlled := steer.observe != nil || steer.poll != nil || steer.result != nil || steer.ctx != nil
+	if controlled && (steer.observe == nil || steer.poll == nil || steer.result == nil ||
+	   grant.route != .Codex || grant.standalone.active || !grant.child_per_dispatch || !grant.effort_medium ||
+	   sink.emit == nil || evidence.emit == nil) {
 		return nil, false
 	}
 	if len(eff.input) > MAX_JOINED_BYTES {
@@ -213,6 +220,7 @@ effect_pool_begin_evidence :: proc(
 		job.eff = eff2
 		job_reset_monitor(job, pool.last_token + 1, sink)
 		job.evidence = evidence
+		job.steer = steer
 		job.turn_ms = turn_ms
 		job.step_timeout_ms = pool.default_step_ms
 		if eff.ticket.step < len(pool.step_timeouts_ms) && pool.step_timeouts_ms[eff.ticket.step] != 0 {

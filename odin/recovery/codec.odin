@@ -11,6 +11,7 @@ import rs "../runstate"
 // freeform responses.
 IMAGE_MAX :: 1 << 18
 IMAGE_MAGIC :: u64(0x3130304743523352)
+WATCH_IMAGE_MAGIC :: u64(0x3130574743523352)
 
 Restore_Status :: enum u8 {Ok, Malformed, Forged, Stale, Wrong_Identity, Bad_Target}
 
@@ -193,9 +194,12 @@ c_attempt :: proc(c: ^Cursor, a: ^Attempt) {
 
 @(private)
 c_engine :: proc(c: ^Cursor, e: ^Engine) {
-	magic := IMAGE_MAGIC
+	magic := WATCH_IMAGE_MAGIC if e.header.watch != .Off else IMAGE_MAGIC
 	c_u64(c, &magic)
-	if !c.write && magic != IMAGE_MAGIC {c.ok = false}
+	if magic != IMAGE_MAGIC && magic != WATCH_IMAGE_MAGIC {
+		c.ok = false
+		return
+	}
 	c_bool(c, &e.ready)
 	c_key(c, &e.first)
 	c_u64(c, &e.header.identity.run_id)
@@ -205,6 +209,11 @@ c_engine :: proc(c: ^Cursor, e: ^Engine) {
 	c_u64(c, &e.header.start_ms)
 	c_u64(c, &e.header.deadline_ms)
 	c_u64(c, &e.header.stall_ms)
+	if magic == WATCH_IMAGE_MAGIC {
+		c_enum(c, &e.header.watch, u8(rs.Watch_Mode.Window))
+		if !c.write {e.header.monitored = true}
+		if e.header.watch == .Off {c.ok = false}
+	}
 	c_bool(c, &e.policy.enabled)
 	c_u64(c, &e.policy.check_ms)
 	c_u64(c, &e.policy.stall_ms)
@@ -253,6 +262,7 @@ validate :: proc(e: ^Engine) -> bool {
 	   !policy_valid(e.policy) || e.digest != policy_digest(e.policy) {
 		return false
 	}
+	if e.header.watch != .Off && (!e.policy.enabled || e.header.stall_ms != e.policy.stall_ms) {return false}
 	if e.attempt_n > MAX_ATTEMPTS || e.receipt_n > MAX_REQUESTS || e.first.identity != e.header.identity ||
 	   e.first.attempt == 0 || e.last_ms < e.header.start_ms {
 		return false
@@ -434,6 +444,21 @@ export :: proc(e: ^Engine, out: []u8) -> (n: int, commitment: [32]u8, ok: bool) 
 // Restore into dst through tmp so a refusal never partially imports. Stale
 // head is reported separately from malformed or forged data.
 restore :: proc(dst, tmp: ^Engine, data: []u8, want: Restore_Expect) -> Restore_Status {
+	return restore_image(dst, tmp, data, want, {}, {})
+}
+
+// Watch images may only open against the authoritative selected watch
+// header and resolved policy, in addition to the selected image commitment.
+restore_watch :: proc(dst, tmp: ^Engine, data: []u8, want: Restore_Expect, header: rs.Header, policy: Policy) -> Restore_Status {
+	if header.watch == .Off || !rs.header_valid(header) || !policy_valid(policy) ||
+	   header.identity != want.identity || !policy.enabled || policy.stall_ms != header.stall_ms {
+		return .Wrong_Identity
+	}
+	return restore_image(dst, tmp, data, want, header, policy)
+}
+
+@(private)
+restore_image :: proc(dst, tmp: ^Engine, data: []u8, want: Restore_Expect, header: rs.Header, policy: Policy) -> Restore_Status {
 	if dst == nil || tmp == nil || dst == tmp {return .Bad_Target}
 	if len(data) == 0 || len(data) > IMAGE_MAX {return .Malformed}
 	tmp^ = {}
@@ -443,7 +468,8 @@ restore :: proc(dst, tmp: ^Engine, data: []u8, want: Restore_Expect) -> Restore_
 		tmp^ = {}
 		return .Malformed
 	}
-	if tmp.header.identity != want.identity {
+	if tmp.header.identity != want.identity || tmp.header.watch != header.watch ||
+	   (header.watch != .Off && (tmp.header != header || tmp.policy != policy)) {
 		tmp^ = {}
 		return .Wrong_Identity
 	}

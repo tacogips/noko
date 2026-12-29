@@ -6,6 +6,7 @@ package runhost
 // one live store owner, and a physical start happens only by consuming a
 // one-use Right minted from that owner's acknowledged Dispatch commit.
 
+import rp "../runprogress"
 import cli "../containercli"
 import crun "../containerrun"
 import statestephost "../statestep/host"
@@ -125,6 +126,8 @@ Request :: struct {
 	profile:       ms.Profile_ID, // Model_Set: --profile ID
 	// Run only. Zero value means no stall policy was requested.
 	progress:      Progress_Request,
+	watch:         rp.Watch_Request,
+	watch_grant, watch_trusted: bool,
 	// Run and Resume only. Selects the durable window mode (window_admit.odin).
 	// Never combined with a progress policy, the version two contract or
 	// catalog selection.
