@@ -28,7 +28,14 @@ native_view_at :: proc(s: ^Session, step: u32) -> (fpl.Native_Op, fpl.Native_Vie
 	handle := &s.admitted.handle
 	row, found := fpl.step(handle, fpl.Step_Index(step))
 	if !found || row.role != .Ordinary || row.route == .Fanout {return .Invalid, nil, false}
-	return fpl.native(handle, row.node)
+	op, view, typed := fpl.native(handle, row.node)
+	if !typed {return .Invalid, nil, false}
+	if home, is_home := view.(fpl.Home_View); is_home {
+		bound, ok := native_bind_home(s, home, s.native_grant.home)
+		if !ok || !fpl.native_home_matches(op, bound.operation) {return .Invalid, nil, false}
+		view = bound
+	}
+	return op, view, true
 }
 
 @(private)
@@ -52,7 +59,7 @@ native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Comman
 	if lost || sample.cancel || !ok || left <= 1 {return {}, false}
 	adapter := s.platform.public_native
 	id, live := adapter.identity(adapter.ctx, op, view)
-	if !live || id == {} {return {}, false}
+	if !live || id == {} || s.native_grant.home != {} && id != s.native_grant.home {return {}, false}
 	grant := s.native_grant
 	if search, is_search := view.(fpl.Public_Search_View); is_search {
 		grant = {}
@@ -91,19 +98,34 @@ native_job_live :: proc(ctx: rawptr) -> bool {
 
 @(private)
 native_work :: proc(ctx: rawptr, job: ^fr.Job) {
+	started := time.tick_now()
 	slot := (^Native_Slot)(ctx)
 	slot.job, slot.token = job, fr.job_token(job)
 	if !native_job_live(slot) {fr.job_command_stopped(job); return}
 	dst: [fr.MAX_RESULT_BYTES]u8
 	defer mem.zero_explicit(&dst, size_of(dst))
 	dispatch := Native_Dispatch{
-		op = slot.op, view = slot.view, grant = &slot.grant, deadline = slot.deadline,
+		op = slot.op, view = slot.view, grant = &slot.grant, started = started, deadline = slot.deadline,
 		live_ctx = slot, live = native_job_live, cancel = &slot.cancel,
 	}
 	n, result := slot.adapter.run(slot.adapter.ctx, &dispatch, dst[:], context.allocator)
-	if !native_job_live(slot) || result == .Stopped {fr.job_command_stopped(job); return}
-	if result == .Ok && n > 0 && n <= fr.result_limit(.Plugin, 0) {
+	if result == .Lost {
+		fr.job_command_lost(job, false)
+		return
+	}
+	live := native_job_live(slot)
+	valid_result := n > 0 && n <= fr.result_limit(.Plugin, 0)
+	if slot.op == .Home_Service && result == .Ok && (!live || !valid_result) {
+		fr.job_command_lost(job, false)
+		return
+	}
+	if !live || result == .Stopped {fr.job_command_stopped(job); return}
+	if result == .Ok && valid_result {
 		fr.job_command_done(job, dst[:n], false)
+		return
+	}
+	if slot.grant.home != {} {
+		fr.job_command_done(job, transmute([]u8)string(`{"reason":"home_assistant_failed"}`), true)
 		return
 	}
 	fr.job_command_done(job, transmute([]u8)string(`{"reason":"public_workflow_failed"}`), true)

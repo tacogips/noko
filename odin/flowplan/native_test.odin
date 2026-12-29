@@ -43,6 +43,8 @@ native_compiler_closed_and_opt_in :: proc(t: ^testing.T) {
 			testing.expect(t, op == .Public_Search && row.query == "example" && row.provider_count == 1)
 		case Public_Page_View:
 			testing.expect(t, op == .Public_Page && row.url == "https://example.org/" && row.timeout_ms == 1000)
+		case Home_View:
+			testing.expect(t, false, "public control returned Home Assistant operands")
 		}
 	}
 }

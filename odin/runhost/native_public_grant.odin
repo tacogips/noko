@@ -20,13 +20,13 @@ Native_Adapter :: struct {
 // Connector-owned state is initialized before the worker starts. The stop
 // callback can access it until the pool has physically joined the worker.
 Native_Cancel :: distinct [8]u64
-Native_Result :: enum u8 {Refused, Ok, Failed, Stopped}
+Native_Result :: enum u8 {Refused, Ok, Failed, Stopped, Lost}
 
 Native_Dispatch :: struct {
 	op: fpl.Native_Op,
 	view: fpl.Native_View,
 	grant: ^Native_Grant,
-	deadline: time.Tick,
+	started, deadline: time.Tick,
 	live_ctx: rawptr,
 	live: proc(ctx: rawptr) -> bool,
 	cancel: ^Native_Cancel,
@@ -59,7 +59,7 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 	if !known || sum.natives == 0 || sum.natives != s.admitted.natives || s.plan == nil ||
 	   s.plan.versioned != int(sum.natives) || s.plan.plugins != 0 {return {}, false}
 	providers: bit_set[fpl.Public_Provider; u8]
-	pages := false
+	pages, home := false, false
 	count: u32
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
@@ -77,21 +77,33 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 		if !typed || encoded != .Plugin || s.plan.nodes[step.node].repeatable {return {}, false}
 		switch scoped in view {
 		case fpl.Public_Search_View:
+			if grant.home != {} {return {}, false}
 			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}
 		case fpl.Public_Page_View:
+			if grant.home != {} {return {}, false}
 			pages = true
 			page := scoped
 			host, valid := fpl.public_page_authority(page.url)
 			if !valid || !native_host_allowed(grant, host) || native_blocked(host, page.blocked_hosts[:page.blocked_count]) {
 				return {}, false
 			}
+		case fpl.Home_View:
+			if grant.home == {} || grant.providers != {} || grant.host_count != 0 ||
+			   !fpl.native_home_matches(op, scoped.operation) {return {}, false}
+			when ODIN_OS == .Darwin {
+				bound, valid := native_bind_home(s, scoped, grant.home)
+				if !valid {return {}, false}
+				view, home = bound, true
+			} else {
+				return {}, false
+			}
 		}
 		id, valid := adapter.identity(adapter.ctx, op, view)
-		if !valid || id == {} {return {}, false}
+		if !valid || id == {} || home && id != grant.home {return {}, false}
 		sha2.update(&hash, id[:])
 		count += 1
 	}
-	if count != sum.natives || providers != grant.providers || pages != (grant.host_count != 0) {
+	if count != sum.natives || providers != grant.providers || pages != (grant.host_count != 0) || home != (grant.home != {}) {
 		return {}, false
 	}
 	sha2.final(&hash, identity[:])
@@ -113,7 +125,12 @@ native_admit :: proc(s: ^Session) -> bool {
 native_seal :: proc(s: ^Session, legacy: [32]u8) -> [32]u8 {
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
-	catalog_launch_hash_text(&hash, "noko-native-grant-1")
+	if s.native_grant.home != {} {
+		catalog_launch_hash_text(&hash, "noko-native-home-assistant-grant-1")
+		sha2.update(&hash, s.native_grant.home[:])
+	} else {
+		catalog_launch_hash_text(&hash, "noko-native-grant-1")
+	}
 	catalog_launch_hash_number(&hash, u64(s.platform.public_native.version))
 	provider_count: u64
 	names := fpl.PUBLIC_PROVIDER_NAMES

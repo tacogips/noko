@@ -14,7 +14,7 @@ import transport "../../connectors/transport"
 // Missing settings leave the authenticated provider unavailable.
 @(private)
 Public_Workflow_Config :: struct {
-	model, account, policy: string,
+	model, account, policy, home_policy: string,
 	approved: bit_set[fp.Public_Credential; u8],
 	allocator: mem.Allocator,
 }
@@ -23,6 +23,7 @@ Public_Workflow_Config :: struct {
 public_workflow_adapter :: proc(cfg: ^Public_Workflow_Config) -> rh.Native_Adapter {
 	a := context.allocator
 	cfg.allocator = a
+	cfg.home_policy = os.get_env(HOME_ASSISTANT_POLICY_ENV, a)
 	cfg.model = os.get_env("NOKO_PUBLIC_SEARCH_MODEL", a)
 	cfg.account = os.get_env("NOKO_PUBLIC_SEARCH_ACCOUNT", a)
 	cfg.policy = os.get_env("NOKO_PUBLIC_SEARCH_POLICY_GENERATION", a)
@@ -42,6 +43,7 @@ public_workflow_config_release :: proc(cfg: ^Public_Workflow_Config) {
 	delete(cfg.model, cfg.allocator)
 	delete(cfg.account, cfg.allocator)
 	delete(cfg.policy, cfg.allocator)
+	delete(cfg.home_policy, cfg.allocator)
 	cfg^ = {}
 }
 
@@ -49,6 +51,10 @@ public_workflow_config_release :: proc(cfg: ^Public_Workflow_Config) {
 public_workflow_identity :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> (id: [32]u8, ok: bool) {
 	cfg := (^Public_Workflow_Config)(ctx)
 	if cfg == nil {return {}, false}
+	if home, typed := view.(fp.Home_View); typed {
+		if !fp.native_home_matches(op, home.operation) {return {}, false}
+		return home_workflow_identity(cfg.home_policy, home)
+	}
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
 	tag := [1]u8{u8(op)}
@@ -120,6 +126,18 @@ public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a:
 	case fp.Public_Page_View:
 		if job.op != .Public_Page {return 0, .Refused}
 		n, code = public.page(view, rights, out, a)
+	case fp.Home_View:
+		if !fp.native_home_matches(job.op, view.operation) || job.grant == nil ||
+		   job.grant.home == {} || job.grant.home != view.grant_digest {return 0, .Refused}
+		written, result := home_workflow_run(cfg.home_policy, job, view, out, a)
+		switch result {
+		case .Ok: return written, .Ok
+		case .Stopped: return 0, .Stopped
+		case .Failed: return 0, .Failed
+		case .Lost: return 0, .Lost
+		case .Refused: return 0, .Refused
+		}
+		return 0, .Refused
 	}
 	switch code {
 	case .Ok: return n, .Ok
