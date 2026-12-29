@@ -955,8 +955,8 @@ python -B "$deps" odin/runhost --require odin/rootresult --require odin/runstore
 python -B "$deps" tests/root_result/native --require odin/rootresult --require odin/runhost
 python -B "$deps" odin/cmd/noko --require odin/runhost
 # Public import boundary: the export surface compiles, every internal name is refused.
-odin build tests/root_result/probe_ok -vet -o:none -out:"$d/probe-ok"
-if odin build tests/root_result/probe_private -vet -o:none -max-error-count:20 -out:"$d/probe-private" > "$d/probe-private.log" 2>&1; then
+odin check tests/root_result/probe_ok -vet
+if odin check tests/root_result/probe_private -vet -max-error-count:20 > "$d/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in root_result_stage Staged_Result wipe_staged session_result_main root_result_recheck Result_Trace trace_reader result_reader session_read_final_check native_result_write; do
@@ -1213,7 +1213,7 @@ for mode in $check_modes; do
 done
 .raven/raven lean prove tests/local_cursor/Route.lean
 .raven/raven quint check tests/local_cursor/Route.qnt
-odin build tests/local_cursor/replay $check_plain -vet -vet-packages:main -out:"$work/replay-check"
+odin check tests/local_cursor/replay -vet -vet-packages:main
 RAVEN_RUNNER=tests/local_cursor/replay .raven/raven quint test tests/local_cursor/Route.qnt safe 100 30 12345
 python -B tests/local_cursor/replay.py
 for mode in $check_modes; do
@@ -1499,8 +1499,8 @@ work="$RAVEN_RUN_DIR"
 quint run odin/modelquery/graphql_models.qnt --main=graphql_models --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 quint test odin/modelquery/graphql_models.qnt --main=graphql_models --match='Test$' --backend rust --seed=12345
 # Public import boundary: the inspect surface compiles, every internal name is refused.
-odin build tests/graphql_models/probe_ok -vet -o:none -out:"$work/models-probe-ok"
-if odin build tests/graphql_models/probe_private -vet -o:none -max-error-count:20 -out:"$work/models-probe-private" > "$work/models-probe-private.log" 2>&1; then
+odin check tests/graphql_models/probe_ok -vet
+if odin check tests/graphql_models/probe_private -vet -max-error-count:20 > "$work/models-probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in model_operation Model_Ctx choice_of snap_ctx adapter_name effort_name step_dispatches render_model_json lock_short resync_named; do
@@ -1779,8 +1779,8 @@ work="$RAVEN_RUN_DIR"
 quint run odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 quint test odin/sessionview/graphql_session_views.qnt --main=graphql_session_views --match='Test$' --backend rust --seed=12345
 # Public import boundary: the view surface compiles, every internal name is refused.
-odin build tests/graphql_session_views/probe_ok -vet -o:none -out:"$work/views-probe-ok"
-if odin build tests/graphql_session_views/probe_private -vet -o:none -max-error-count:20 -out:"$work/views-probe-private" > "$work/views-probe-private.log" 2>&1; then
+odin check tests/graphql_session_views/probe_ok -vet
+if odin check tests/graphql_session_views/probe_private -vet -max-error-count:20 > "$work/views-probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in family_view_of family_view_read progress_view_read progress_manifest_bytes session_stream_reason observe_progress progress_load_chain progress_restore_head Progress_Ctx Progress_State; do
@@ -1913,7 +1913,7 @@ python -B odin/controlsession/rerun_check.py
 # Public import boundary of runhost: the typed entry compiles, every internal name is refused.
 odin build tests/graphql_rerun/consumer -vet -o:none -out:"$work/rerun-consumer"
 "$work/rerun-consumer"
-if odin build tests/graphql_rerun/private -vet -o:none -max-error-count:20 -out:"$work/rerun-private" > "$work/rerun-private.log" 2>&1; then
+if odin check tests/graphql_rerun/private -vet -max-error-count:20 > "$work/rerun-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in rerun_derive_with rerun_guard_admit rerun_class rerun_agrees derive_request_ok derive_run publish_child; do
@@ -2152,7 +2152,7 @@ python -B "$deps" odin/nodecatalog/local --require odin/nodecatalog --forbid odi
 python -B "$deps" odin/cmd/noko --require odin/nodecatalog --require odin/nodecatalog/local
 python -B "$deps" tests/nodecatalog/consumer --require odin/nodecatalog/local --forbid odin/cmd
 # Public import boundary: every private name is refused for that reason.
-if odin build tests/nodecatalog/probe_private -vet -o:none -max-error-count:20 -out:"$d/probe-private" > "$d/probe-private.log" 2>&1; then
+if odin check tests/nodecatalog/probe_private -vet -max-error-count:20 > "$d/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in release_state delete_key; do
@@ -3312,7 +3312,7 @@ python -B "$deps" odin/cmd/noko --require odin/noderun/host --require odin/noder
 # Public import boundary: the consumer runs and every internal name is refused.
 odin build tests/single_node_execution/consumer -vet -o:none -out:"$d/consumer"
 "$d/consumer"
-if odin build tests/single_node_execution/probe_private -vet -o:none -max-error-count:20 -out:"$d/probe-private" > "$d/probe-private.log" 2>&1; then
+if odin check tests/single_node_execution/probe_private -vet -max-error-count:20 > "$d/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in json_parse put_value option_of positive_u64; do
@@ -3574,7 +3574,7 @@ for mode in $check_modes; do
   python -B odin/catalog/check_link.py "$work/noko-routine-fault-$mode"
   python -B tests/routine/check.py "$work/noko-routine-$mode" "$work/noko-routine-fault-$mode"
 done
-if odin build tests/routine/private_probe $check_plain -out:"$work/routine-private-probe" > "$work/private-probe.log" 2>&1; then
+if odin check tests/routine/private_probe > "$work/private-probe.log" 2>&1; then
   echo "the private routine helper is reachable"
   exit 1
 fi
@@ -3992,8 +3992,8 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/runhost --require odin/runstore --require odin/runstate --forbid odin/catalog
 python -B "$deps" odin/runstore --require odin/runstate --forbid odin/runhost --forbid odin/catalog --forbid odin/cmd
 python -B "$deps" "$suite/replay" --require odin/runhost
-odin build "$suite/probe_ok" $check_plain -vet -out:"$work/probe-ok"
-if odin build "$suite/probe_private" $check_plain -vet -max-error-count:20 -out:"$work/probe-private" > "$work/probe-private.log" 2>&1; then
+odin check "$suite/probe_ok" -vet
+if odin check "$suite/probe_private" -vet -max-error-count:20 > "$work/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in observe_name make_host_dir sys_openat sys_lstatat; do
@@ -4268,7 +4268,7 @@ quint run odin/localconfig/profiles.qnt --invariant=safe --max-samples=1000 --ma
 # Public boundary: the surface compiles and private helpers are refused.
 odin build tests/configuration_profiles/consumer $check_plain -vet -out:"$work/profiles-consumer"
 "$work/profiles-consumer"
-if odin build tests/configuration_profiles/probe_private $check_plain -out:"$work/profiles-probe" > "$work/profiles-probe.log" 2>&1; then
+if odin check tests/configuration_profiles/probe_private > "$work/profiles-probe.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in parse_generation catalog_load; do
@@ -4322,7 +4322,7 @@ python -B tests/graphql_configuration_owner/check.py "$work/noko-owner-none" ${c
 # Public boundary: the owner surface works for an importer and helpers stay private.
 odin build tests/graphql_configuration_owner/consumer $check_plain -vet -out:"$work/owner-consumer"
 "$work/owner-consumer"
-if odin build tests/graphql_configuration_owner/probe_private $check_plain -out:"$work/owner-probe" > "$work/owner-probe.log" 2>&1; then
+if odin check tests/graphql_configuration_owner/probe_private > "$work/owner-probe.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in owner_publish owner_step shared_absorb; do
@@ -4364,8 +4364,8 @@ python -B "$deps" odin/modelswitch --forbid odin/providers
 python -B "$deps" odin/localconfig --forbid odin/providers
 python -B "$deps" odin/cmd/noko --require odin/providers --require odin/providers/store
 # Public import boundary: the public surface compiles, every private name is refused.
-odin build tests/providers/probe_ok -vet -o:none -out:"$d/probe-ok"
-if odin build tests/providers/probe_private -vet -o:none -max-error-count:20 -out:"$d/probe-private" > "$d/probe-private.log" 2>&1; then
+odin check tests/providers/probe_ok -vet
+if odin check tests/providers/probe_private -vet -max-error-count:20 > "$d/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in drop_observation reports_match write_snapshot read_snapshot db_open sqlite3_open_v2; do
@@ -4414,8 +4414,8 @@ python -B "$deps" odin/cmd/noko --require odin/modelcatalog --require odin/provi
 # Default model IDs come from the profile table, never from this package.
 if grep -rnE '"(claude|gpt|gemini)-[a-z-]*[0-9]' odin/modelcatalog; then echo "model literal in odin/modelcatalog"; exit 1; fi
 # Public import boundary: the public surface compiles, every private name is refused.
-odin build tests/model_list/probe_ok -vet -o:none -out:"$d/probe-ok"
-if odin build tests/model_list/probe_private -vet -o:none -max-error-count:20 -out:"$d/probe-private" > "$d/probe-private.log" 2>&1; then
+odin check tests/model_list/probe_ok -vet
+if odin check tests/model_list/probe_private -vet -max-error-count:20 > "$d/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in key_order serialized_after serialized_bound write_json_string; do
@@ -4457,8 +4457,8 @@ work="$RAVEN_RUN_DIR"
 .raven/raven quint check odin/sessionsnapshot/graphql_session_snapshot.qnt
 quint run odin/sessionsnapshot/graphql_session_snapshot.qnt --main=graphql_session_snapshot --invariant=inv --max-samples=1000 --max-steps=14 --seed=12345 --backend rust --verbosity=1
 quint test odin/sessionsnapshot/graphql_session_snapshot.qnt --main=graphql_session_snapshot --match='Test$' --backend rust --seed=12345
-odin build tests/graphql_session_snapshot/probe_ok -vet -o:none -out:"$work/snapshot-probe-ok"
-if odin build tests/graphql_session_snapshot/probe_private -vet -o:none -max-error-count:20 -out:"$work/snapshot-probe-private" > "$work/snapshot-probe-private.log" 2>&1; then
+odin check tests/graphql_session_snapshot/probe_ok -vet
+if odin check tests/graphql_session_snapshot/probe_private -vet -max-error-count:20 > "$work/snapshot-probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in confirmed_root_row family_read_open session_read_observed; do
@@ -4525,8 +4525,8 @@ python -B "$pkg/tests/replay_mutants.py" "$work"
 quint run "$pkg/session_directory.qnt" --main=session_directory --max-samples=50 --n-traces=50 --max-steps=14 --seed=12345 --backend rust --verbosity=1 --out-itf "$work/random-{seq}.itf.json"
 for trace in "$work"/random-*.itf.json; do "$work/directory-replay" "$trace" >/dev/null; done
 
-odin build tests/session_directory/probe_ok -vet -o:none -out:"$work/directory-probe-ok"
-if odin build tests/session_directory/probe_private -vet -o:none -max-error-count:20 -out:"$work/directory-probe-private" > "$work/directory-probe-private.log" 2>&1; then
+odin check tests/session_directory/probe_ok -vet
+if odin check tests/session_directory/probe_private -vet -max-error-count:20 > "$work/directory-probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in session_directory_observed directory_confirm directory_scan directory_parse directory_final_check; do
@@ -4577,8 +4577,8 @@ work="$RAVEN_RUN_DIR"
 .raven/raven quint check odin/sessionview/session_activity.qnt
 quint run odin/sessionview/session_activity.qnt --main=session_activity --invariant=inv --max-samples=1000 --max-steps=14 --seed=12345 --backend rust --verbosity=1
 quint test odin/sessionview/session_activity.qnt --main=session_activity --match='Test$' --backend rust --seed=12345
-odin build tests/session_activity/probe_ok -vet -o:none -out:"$work/activity-probe-ok"
-if odin build tests/session_activity/probe_private -vet -o:none -max-error-count:20 -out:"$work/activity-probe-private" > "$work/activity-probe-private.log" 2>&1; then
+odin check tests/session_activity/probe_ok -vet
+if odin check tests/session_activity/probe_private -vet -max-error-count:20 > "$work/activity-probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in utc_event_time progress_stamp_time progress_emit_evidence mon_drain; do
@@ -4770,7 +4770,7 @@ odin build odin/sessionreport/events_replay $check_plain -vet -vet-packages:main
 odin build odin/sessionreport/events_replay $check_plain -vet -vet-packages:main,sessionreport -define:EVENTS_MUTANT=anyattempt -out:"$work/events-replay-anyattempt"
 python -B odin/sessionreport/tests/replay_mutants.py "$work"
 # Public import boundary: the consumers compile, every internal name is refused.
-if odin build tests/session_reports/probe_private -vet -o:none -max-error-count:20 -out:"$work/reports-probe-private" > "$work/reports-probe-private.log" 2>&1; then
+if odin check tests/session_reports/probe_private -vet -max-error-count:20 > "$work/reports-probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in report_collect report_confirm report_read_one report_list report_observe report_project report_export_json report_latest_event Report_Collector session_report_main report_events_read events_decode progress_write_events Events_Join; do
@@ -4867,8 +4867,8 @@ work="$RAVEN_RUN_DIR"
 quint run odin/taskhandover/task_handover.qnt --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/task-replay"
 python -B tests/task_handover_packets/replay_check.py "$work/task-replay"
-odin build tests/task_handover_packets/probe_ok -vet -o:none -out:"$work/task-probe-ok"
-if odin build tests/task_handover_packets/probe_private -vet -o:none -max-error-count:20 -out:"$work/task-probe-private" > "$work/task-probe-private.log" 2>&1; then
+odin check tests/task_handover_packets/probe_ok -vet
+if odin check tests/task_handover_packets/probe_private -vet -max-error-count:20 > "$work/task-probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in task_store_open task_write task_evidence task_session_open task_create_schema task_enroll; do
@@ -5119,7 +5119,7 @@ odin build "$tests/consumer" $check_plain -vet -out:"$work/consumer" > "$work/co
 "$work/consumer" > "$work/consumer.log" 2>&1 || { cat "$work/consumer.log"; echo "failed: consumer, complete log $work/consumer.log"; exit 1; }
 grep -qx "service records consumer ok" "$work/consumer.log"
 # Negative control for private surface. The owner keeps its SQLite API and lock private, so the probe must not compile and the errors must name both symbols.
-if odin build "$tests/private_probe" $check_plain -vet -out:"$work/private-probe" > "$work/private-probe.log" 2>&1; then
+if odin check "$tests/private_probe" -vet > "$work/private-probe.log" 2>&1; then
   cat "$work/private-probe.log"
   echo "private probe compiled, complete log $work/private-probe.log"
   exit 1
