@@ -81,7 +81,7 @@ rows := [ID]Descriptor {
 
 COUNT :: len(rows) - 1
 
-at :: proc(index: int) -> Descriptor {
+at :: proc "contextless" (index: int) -> Descriptor {
 	if index < 0 || index >= COUNT {return {}}
 	return rows[ID(index + 1)]
 }

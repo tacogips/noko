@@ -124,3 +124,24 @@ scope_and_poll :: proc(t: ^testing.T) {
 	retry, _ := poll.next(&state, true, poll.INTERVAL * 2, &storage)
 	testing.expect_value(t, retry, poll.Decision.Unknown)
 }
+
+@(test)
+resource_poll_requires_readback :: proc(t: ^testing.T) {
+	for operation in ([?]spec.ID{.Keys_Create, .Projects_Delete}) {
+		state, ok := poll.start(operation, "p1", "operations/job", 0, poll.LIMIT)
+		testing.expect(t, ok)
+		storage: wire.Storage
+		kind, request := poll.next(&state, true, poll.INTERVAL, &storage)
+		testing.expect_value(t, kind, poll.Decision.Send)
+		if operation == .Keys_Create {
+			testing.expect_value(t, request.host, KEYS)
+			testing.expect_value(t, request.path, "/v2/operations/job")
+		} else {
+			testing.expect_value(t, request.host, RESOURCE)
+			testing.expect_value(t, request.path, "/v3/operations/job")
+		}
+		correlated := state
+		testing.expect_value(t, poll.observe(&state, true, poll.INTERVAL, "operations/job", true, false), poll.Result.Unknown)
+		testing.expect_value(t, poll.observe(&correlated, true, poll.INTERVAL, "operations/job", true, false, true), poll.Result.Complete)
+	}
+}

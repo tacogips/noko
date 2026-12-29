@@ -1,5 +1,19 @@
 package main
 
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+import approot "../../approot"
+import auth "../../connectors/auth"
+import google "../../connectors/google"
+import policy "../../connectors/googleservice/policy"
+import reader "../../connectors/googleservice/reader"
+import secret "../../connectors/secret"
+import wire "../../connectors/googleservice/wire"
+import transport "../../connectors/transport"
+import registry "../../connectors/registry"
+import pdfcli "../../pdfcli"
 import spec "../../connectors/googleservice/spec"
 import flowrun "../../flowrun"
 import guides "../../guides"
@@ -14,9 +28,151 @@ connector_family_help :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode != .Help {return 0, false}
 	flowrun.native_ignore_sigpipe()
 	buffer: [8192]u8
-	NOTICE :: "Google Service operations are unavailable in this build. Planned syntax follows.\n\n"
+	NOTICE :: "Project, service state, and key metadata reads are available. Other operations are planned.\n\n"
 	copy(buffer[:], NOTICE)
 	text, fits := guides.google_service_help(buffer[len(NOTICE):], selection.id)
 	if !fits {return 1, true}
 	return help_write(string(buffer[:len(NOTICE) + len(text)])), true
+}
+
+@(private = "file")
+service_cancel: transport.Cancel
+
+@(private = "file")
+service_stop :: proc "c" (_: posix.Signal) {
+	transport.cancel(&service_cancel)
+}
+
+@(private = "file")
+Service_Admission :: struct {
+	env: ^google.Env,
+	binding: policy.Binding,
+}
+
+@(private = "file")
+service_live :: proc(ctx: rawptr) -> bool {
+	job := (^Service_Admission)(ctx)
+	if transport.cancelled(job.env.cancel) || time.tick_diff(time.tick_now(), job.env.deadline) <= 0 {
+		return false
+	}
+	live, found := google.service_binding(job.env, job.binding.account, job.binding.role)
+	return found && live == job.binding
+}
+
+@(private = "file")
+service_error :: proc(text: string, code: int) -> int {
+	_ = pdfcli.write_all(.Err, text)
+	return code
+}
+
+@(private)
+connector_family_run :: proc(args: []string) -> (int, bool) {
+	if len(args) == 0 || args[0] != spec.FAMILY {return 0, false}
+	family, registered := registry.find(args[0])
+	if !registered {return service_error("noko: google-service: invalid connector registry\n", 1), true}
+	selection, ok := spec.parse(args[1:])
+	if !ok || selection.mode == .Help {
+		return service_error("noko: google-service: invalid arguments\n", 2), true
+	}
+	if (selection.id != .Services_Get && selection.id != .Projects_Get && selection.id != .Keys_Get) ||
+	   selection.mode != .Read {
+		return service_error("noko: google-service: operation unavailable\n", 2), true
+	}
+	flowrun.native_ignore_sigpipe()
+	return connector_service_read(family, &selection), true
+}
+
+@(private = "file")
+connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Selection) -> int {
+	// Parsing, exact grant and typed operands were checked before storage.
+	storage: wire.Storage
+	request, built := reader.build(selection.id, &selection.operands, &storage)
+	if !built {return service_error("noko: google-service: invalid request\n", 2)}
+	credential_host := false
+	for host in family.credential_hosts {
+		if host == request.host {credential_host = true; break}
+	}
+	if !credential_host {return 1}
+	home := os.get_env("HOME", context.temp_allocator)
+	root_buf: [approot.MAX_PATH]u8
+	root, located := approot.locate(home, .App, root_buf[:])
+	if !located {return service_error("noko: google-service: invalid application root\n", 1)}
+	credentials, joined := strings.concatenate({root, "/credentials"}, context.temp_allocator)
+	if joined != nil {return 1}
+	store, opened := auth.open(credentials, false)
+	if opened != .Ok {return service_error("noko: google-service: account unavailable\n", 3)}
+	defer auth.close(&store)
+
+	posix.signal(.SIGINT, service_stop)
+	posix.signal(.SIGTERM, service_stop)
+	oauth_hosts := [1]string{"oauth2.googleapis.com"}
+	oauth: transport.Client
+	if transport.client_open(&oauth, {hosts = oauth_hosts[:]}) != .None {return 1}
+	defer transport.client_close(&oauth)
+	env := google.Env{
+		store = &store, client = &oauth, cancel = &service_cancel,
+		deadline = time.tick_add(time.tick_now(), 30 * time.Second),
+		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
+	}
+	binding, found := google.service_binding(&env, selection.account, .Reader)
+	if !found {return service_error("noko: google-service: reader role required\n", 3)}
+	// lifetime: borrowed only by synchronous OAuth and service transport calls.
+	admission := Service_Admission{env = &env, binding = binding}
+	env.admission = {ctx = &admission, allowed = service_live}
+	hosts := [1]string{request.host}
+	client: transport.Client
+	if transport.client_open(&client, {hosts = hosts[:]}) != .None {return 1}
+	defer transport.client_close(&client)
+	separator := "?" if request.query != "" else ""
+	url, joined_url := strings.concatenate({"https://", request.host, request.path, separator, request.query}, context.temp_allocator)
+	if joined_url != nil {return 1}
+	rejected: u64
+	for attempt in 0..<2 {
+		if !service_live(&admission) {break}
+		lease, leased := google.service_lease(&env, admission.binding, rejected)
+		defer auth.lease_destroy(&lease)
+		if leased != .Ok {break}
+		// A successful refresh may advance the token generation for this login.
+		new_binding, still_bound := google.service_binding(&env, selection.account, .Reader)
+		if !still_bound || new_binding.login != binding.login || new_binding.generation != lease.generation {break}
+		admission.binding = new_binding
+		left := time.tick_diff(time.tick_now(), env.deadline)
+		if left <= 0 {break}
+		response, fault := transport.perform(&client, {
+			method = .GET, url = url, admission = env.admission, cancel = env.cancel,
+			credential = transport.Credential{request.host, family.credential_header, family.credential_prefix, lease.access},
+			limits = {body = spec.MAX_BODY_BYTES, error_body = spec.MAX_STATE_BYTES, total = left, attempts = 1},
+		})
+		defer transport.response_destroy(&response)
+		if !service_live(&admission) || fault.code != .None {break}
+		if response.status == 401 && attempt == 0 {
+			rejected = lease.generation
+			continue
+		}
+		body := string(response.body)
+		status := wire.classify(response.status, body)
+		if status == .Ready && selection.id != .Services_Get {
+			buffer: [spec.MAX_OUTPUT_BYTES]u8
+			secrets := [?]string{secret.expose(lease.access)}
+			result, decoded := "", false
+			if selection.id == .Projects_Get {
+				result, decoded = wire.project_result(body, selection.operands.project, secrets[:], buffer[:])
+			} else {
+				result, decoded = wire.key_result(body, selection.operands.project, selection.operands.key, secrets[:], buffer[:])
+			}
+			if decoded && service_live(&admission) {return help_write(result)}
+			break
+		}
+		if status == .Ready {status = wire.service_state(response.status, body)}
+		if !service_live(&admission) {break}
+		switch status {
+		case .Ready: return help_write("{\"state\":\"ENABLED\"}\n")
+		case .Disabled: return help_write("{\"state\":\"DISABLED\"}\n")
+		case .Throttled: return service_error("noko: google-service: throttled\n", 4)
+		case .Denied: return service_error("noko: google-service: access denied\n", 3)
+		case .Invalid, .Provider_Failure: break
+		}
+	}
+	if transport.cancelled(&service_cancel) {return 130}
+	return service_error("noko: google-service: result unavailable\n", 1)
 }

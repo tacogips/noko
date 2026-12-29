@@ -15,6 +15,7 @@ import auth "../../../odin/connectors/auth"
 import canceller "../../connector_base/canceller"
 import gmail "../../../odin/connectors/gmail"
 import google "../../../odin/connectors/google"
+import spec "../../../odin/connectors/googleservice/spec"
 import registry "../../../odin/connectors/registry"
 import secret "../../../odin/connectors/secret"
 import transport "../../../odin/connectors/transport"
@@ -90,6 +91,10 @@ open_url :: proc(_: rawptr, url: string) -> bool {
 said: strings.Builder
 
 say :: proc(_: rawptr, line: string) {
+	if config.url_file != "" && strings.has_prefix(line, "https://accounts.google.com/") {
+		write_private(config.url_file, line)
+		return
+	}
 	fmt.eprintln(line)
 	if config.say_file == "" {return}
 	sum, st := auth.inspect(&store, google.SERVICE, config.account)
@@ -218,11 +223,26 @@ sha :: proc(text: string) -> string {
 	return strings.to_string(b)
 }
 
-run_lease :: proc() -> int {
+run_lease :: proc(scoped := false) -> int {
 	need, ok := google.need_parse(config.need)
 	if !ok {die("need")}
 	env := environment()
-	lease, st := google.lease(&env, config.account, need, config.rejected)
+	lease: auth.Lease
+	st: google.Status
+	if scoped {
+		role: spec.Role
+		#partial switch need.access {
+		case .Reader: role = .Reader
+		case .Writer: role = .Writer
+		case .Deleter: role = .Deleter
+		case .Admin: role = .Admin
+		}
+		binding, found := google.service_binding(&env, config.account, role)
+		if found {lease, st = google.service_lease(&env, binding, config.rejected)}
+		else {st = .Scope_Missing}
+	} else {
+		lease, st = google.lease(&env, config.account, need, config.rejected)
+	}
 	defer auth.lease_destroy(&lease)
 	text := strings.builder_make()
 	needs := [1]google.Need{need}
@@ -323,6 +343,7 @@ main :: proc() {
 	case "cli":   code = run_cli()
 	case "hold":  code = run_hold()
 	case "lease": code = run_lease()
+	case "service-lease": code = run_lease(true)
 	case "gmail": code = run_gmail()
 	case "put":   code = run_put()
 	case:         die("unknown operation")

@@ -80,7 +80,7 @@ def odin_test(path, out, *extra):
 def mutant(output, scratch):
     with tempfile.TemporaryDirectory(prefix="mutant.", dir=scratch) as tmp:
         stage = Path(tmp)
-        for path in (SERVICE, GUIDES):
+        for path in (SERVICE, GUIDES, Path("odin/connectors/registry")):
             shutil.copytree(ROOT / path, stage / path)
         staged_tests = stage / SUITE
         staged_tests.mkdir(parents=True)
@@ -116,6 +116,8 @@ def main():
         source = ROOT / SUITE
         cases = [
             ("consumer", odin_test(source, output / "consumer")),
+            ("address", odin_test(source, output / "address", "-debug", "-sanitize:address")),
+            ("thread", odin_test(source, output / "thread", "-debug", "-sanitize:thread")),
             ("workflow", odin_test(source / "workflow", output / "workflow")),
             ("family-help", [check_modes.noko(), "connector", "google-service", "--help"]),
         ]
@@ -126,6 +128,19 @@ def main():
             if status != 0 or timed_out:
                 failed.append(str(log))
             elif label == "family-help" and not help_matches(log.read_bytes()):
+                failed.append(str(log))
+        for label, args, expected, diagnostic in (
+            ("wrong-grant", ["services.get", "--account", "demo", "--grant",
+                             "projects.get", "--project", "123", "--service", "api.example"],
+             2, b"noko: google-service: invalid arguments"),
+            ("missing-account", ["keys.get", "--account", "demo", "--grant",
+                                 "keys.get", "--project", "123", "--key", "key1"],
+             3, b"noko: google-service: account unavailable"),
+        ):
+            log = output / f"{label}.log"
+            status, timed_out = run([check_modes.noko(), "connector", "google-service", *args],
+                                    scratch, log, shipped=True)
+            if status != expected or timed_out or diagnostic not in log.read_bytes():
                 failed.append(str(log))
         mutant(output, scratch)
         if failed:

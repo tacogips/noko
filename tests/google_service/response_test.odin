@@ -19,3 +19,37 @@ response_status :: proc(t: ^testing.T) {
 	testing.expect_value(t, wire.operation_status(`{"name":"projects/p1/operations/job","done":true,"response":{}}`, name), wire.Operation_Status.Succeeded)
 	testing.expect_value(t, wire.operation_status(`{"name":"projects/p1/operations/job","done":true,"error":{}}`, name), wire.Operation_Status.Failed)
 }
+
+@(test)
+billing_fingerprint :: proc(t: ^testing.T) {
+	a := `{"name":"projects/p1/billingInfo","projectId":"p1","billingEnabled":true,"billingAccountName":"billingAccounts/b1","meta":{"z":2,"a":1}}`
+	b := `{"meta":{"a":1,"z":2},"billingAccountName":"billingAccounts/b1","billingEnabled":true,"projectId":"p1","name":"projects/p1/billingInfo"}`
+	info, first, ok := wire.billing_info(a, "p1", nil)
+	testing.expect(t, ok && info.enabled)
+	testing.expect_value(t, string(info.account[:info.account_len]), "b1")
+	_, second, reordered := wire.billing_info(b, "p1", nil)
+	testing.expect(t, reordered && first == second)
+	_, _, wrong := wire.billing_info(a, "p2", nil)
+	testing.expect(t, !wrong)
+	_, _, reflected := wire.billing_info(a, "p1", {"b1"})
+	testing.expect(t, !reflected)
+}
+
+@(test)
+redacted_resource_reads :: proc(t: ^testing.T) {
+	a := `{"name":"projects/123/locations/global/keys/k1","keyString":"secret-value","displayName":"ignore","restrictions":{"apiTargets":[{"service":"api.example"}]}}`
+	out: [512]u8
+	result, ok := wire.key_result(a, "123", "k1", {"secret-value"}, out[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, result, "{\"name\":\"projects/123/locations/global/keys/k1\",\"apiTargets\":[{\"service\":\"api.example\"}]}\n")
+	_, reflected := wire.key_result(a, "123", "k1", {"api.example"}, out[:])
+	testing.expect(t, !reflected)
+	_, parent_mismatch := wire.key_result(a, "124", "k1", nil, out[:])
+	testing.expect(t, !parent_mismatch)
+	_, short := wire.key_result(a, "123", "k1", nil, out[:10])
+	testing.expect(t, !short)
+	project, matched := wire.project_result(`{"name":"projects/123","projectId":"p1","state":"ACTIVE","labels":{"ignored":"secret-value"}}`,
+	                                       "p1", {"secret-value"}, out[:])
+	testing.expect(t, matched)
+	testing.expect_value(t, project, "{\"name\":\"projects/123\",\"projectId\":\"p1\",\"state\":\"ACTIVE\"}\n")
+}

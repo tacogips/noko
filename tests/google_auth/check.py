@@ -735,6 +735,39 @@ def refresh_outcomes(c):
     equal(c.summary()[0], "rejected", "state")
 
 
+def service_writer_profile(c):
+    cloud = "https://www.googleapis.com/auth/cloud-platform"
+    args = ("--account", "cloud", "--service", "google-service:writer", "--no-browser")
+    url, out, _ = c.sign_in(*args, account="cloud")
+    equal(url.params["scope"], cloud, "exact writer consent")
+    equal(json.loads(out)["services"], ["google-service:writer"], "bound role")
+
+    sent = len(c.google.requests)
+    out, _ = c.finish(c.start("service-lease", need="google-service:admin", account="cloud"))
+    equal(json.loads(out)["status"], "Scope_Missing", "writer cannot lease for billing")
+    same(len(c.google.requests), sent, "role refusal sends nothing")
+    out, _ = c.finish(c.start("service-lease", need="google-service:writer", account="cloud"))
+    equal(json.loads(out)["status"], "Ok", "writer can lease")
+    same(len(c.google.requests), sent, "cached token")
+
+    initial = c.record_path("cloud").read_bytes()
+    def refresh(request):
+        same(form_pairs(request["body"], "form"),
+             [("grant_type", "refresh_token"), ("refresh_token", EXCHANGED[1]),
+              ("client_id", CLIENT_ID), ("client_secret", CLIENT_SECRET)],
+             "exact role refresh form")
+        return reply(body=json.dumps(
+            {"access_token": "canary-access-2", "expires_in": 3600, "scope": ""}).encode())
+    c.token = refresh
+    c.cli("refresh", "--account", "cloud", code=None, account="cloud")
+    require(c.code != 0, "an empty explicit scope refuses refresh")
+    same(c.record_path("cloud").read_bytes(), initial, "refusal preserves tokens")
+    c.token = lambda _: reply(body=b'{"access_token":"canary-access-2","expires_in":3600}')
+    out, _ = c.cli("refresh", "--account", "cloud", account="cloud")
+    equal(json.loads(out)["services"], ["google-service:writer"], "refresh preserves binding")
+    equal(c.summary("cloud"), ("active", 2, cloud), "refresh rotates tokens once")
+
+
 def refused_seeds(c):
     """A supplied field that cannot become a secret stores nothing, and each
     state is staged as asked."""
@@ -1196,7 +1229,7 @@ def noko_cli(c):
 
 CASES = [sign_in, add_service, wrong_state, second_answer, loopback_only, timeout_and_cancel, slow_connections,
          denied, partial_grant, sign_in_again, nothing_granted, crash_before_store, two_sign_ins,
-         reverse_order_sign_ins, refresh_during_sign_in, one_refresh, refresh_outcomes, missing_scope, several_accounts, revoke_confirmed,
+         reverse_order_sign_ins, refresh_during_sign_in, one_refresh, refresh_outcomes, service_writer_profile, missing_scope, several_accounts, revoke_confirmed,
          revoke_unreachable, replaced_before_revoke, replaced_before_refresh,
          unidentified_records, launcher, gmail_consumer, noko_cli]
 

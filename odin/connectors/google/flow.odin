@@ -262,7 +262,7 @@ token_member :: proc(o: json.Object, name: string) -> (string, bool) {
 
 // The answer of the token endpoint. A sign-in also needs refresh_token and
 // scope. out is filled only for Ok.
-token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens) -> Token_Result {
+token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens, exact_refresh_scope := "") -> Token_Result {
 	out^ = {}
 	if status != 200 && status != 400 && status != 401 {return .Service_Failed}
 	doc: Json
@@ -297,10 +297,12 @@ token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens) -> Tok
 		if !refresh_ok {return .Bad_Response}
 	}
 	scope := ""
-	if sign_in {
+	_, present_scope := root["scope"]
+	if sign_in || exact_refresh_scope != "" && present_scope {
 		scope_ok: bool
 		scope, scope_ok = text_member(root, "scope")
 		if !scope_ok || len(scope) > secret.MAX_BYTES {return .Bad_Response}
+		if exact_refresh_scope != "" && scope != exact_refresh_scope {return .Bad_Response}
 		for i in 0 ..< len(scope) {
 			if scope[i] < 0x20 || scope[i] > 0x7e {return .Bad_Response}
 		}

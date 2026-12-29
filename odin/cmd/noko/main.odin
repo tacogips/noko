@@ -718,6 +718,9 @@ main :: proc() {
 	}
 	// Versioned local connector host; parsing and refusals precede any store or path.
 	if len(args) >= 2 && args[1] == "connector" {
+		when ODIN_OS == .Darwin {
+			if code, handled := connector_family_run(args[2:]); handled {os.exit(code)}
+		}
 		os.exit(connectorhost.process_main(args[2:]))
 	}
 	// Read-only service catalog discovery. It never falls through to agent routing.
