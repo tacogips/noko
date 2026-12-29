@@ -108,28 +108,65 @@ trusted_mode :: proc(uid, gid, mode, kind: u32, trust_admin: bool) -> bool {
 }
 
 @(private)
-version_line :: proc(stdout: string) -> (string, bool) {
-	const_prefix := "container CLI version "
-	if len(stdout) > 4096 || !strings.has_prefix(stdout, const_prefix) {return "", false}
-	text := strings.trim_suffix(stdout[len(const_prefix):], "\n")
-	build := strings.index(text, " (build: ")
-	if build <= 0 || len(text) <= build + len(" (build: ") + 1 || text[len(text) - 1] != ')' {return "", false}
-	for b in transmute([]u8)text[build + len(" (build: "):len(text) - 1] {
-		if b < 0x21 || b >= 0x7f || b == ')' {return "", false}
-	}
-	version := text[:build]
-	parts, run := 0, 0
-	for b in transmute([]u8)version {
-		if b == '.' && run > 0 {parts += 1; run = 0; continue}
-		if b < '0' || b > '9' {return "", false}
-		run += 1
-	}
-	return version, parts == 2 && run > 0
+Apple_Version :: struct {
+	version, build, commit: string,
 }
 
-// Used for fresh admission and compared again immediately before a launch.
-admit :: proc(profile: Profile, policy: Apple_Policy, observed: Observation) -> (Admission, bool) {
-	observed := observed
+@(private)
+apple_version_tuple :: proc(stdout: string) -> (Apple_Version, bool) {
+	prefix :: "container CLI version "
+	marker :: " (build: "
+	if len(stdout) > 4096 || !strings.has_prefix(stdout, prefix) {return {}, false}
+	text := strings.trim_suffix(stdout[len(prefix):], "\n")
+	start := strings.index(text, marker)
+	if start <= 0 || len(text) <= start + len(marker) + 1 || text[len(text) - 1] != ')' {return {}, false}
+	version := text[:start]
+	part_start, parts := 0, 0
+	for byte, i in transmute([]u8)version {
+		if byte == '.' {
+			if i == part_start {return {}, false}
+			part_start = i + 1
+			parts += 1
+			continue
+		}
+		if byte < '0' || byte > '9' || i > part_start && version[part_start] == '0' {return {}, false}
+	}
+	if parts != 2 || part_start == len(version) {return {}, false}
+	suffix := text[start + len(marker):len(text) - 1]
+	separator :: ", commit: "
+	if at := strings.index(suffix, separator); at >= 0 {
+		build, commit := suffix[:at], suffix[at + len(separator):]
+		if build != "debug" && build != "release" {return {}, false}
+		if commit != "unspecified" {
+			if len(commit) != 7 {return {}, false}
+			for byte in transmute([]u8)commit {
+				if !(byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f') {return {}, false}
+			}
+		}
+		return {version, build, commit}, true
+	}
+	for byte in transmute([]u8)suffix {
+		if byte < 0x21 || byte >= 0x7f || byte == ')' || byte == ',' {return {}, false}
+	}
+	return {version, suffix, ""}, true
+}
+
+@(private)
+version_line :: proc(stdout: string) -> (string, bool) {
+	tuple, valid := apple_version_tuple(stdout)
+	return tuple.version, valid
+}
+
+APPLE_LOCAL_VERSION :: "1.8.0"
+
+@(private)
+apple_local_release :: proc(stdout: string) -> bool {
+	tuple, valid := apple_version_tuple(stdout)
+	return valid && tuple == (Apple_Version{APPLE_LOCAL_VERSION, "release", "762220b"})
+}
+
+@(private)
+check_apple_trust :: proc(profile: Profile, policy: Apple_Policy, observed: ^Observation) -> bool {
 	target := profile.target
 	if target.runtime != .Apple_Container || target.cgroup != .Absent ||
 	   !valid_runner_path(target.runner_path) || !valid_image_id(target.image) || !valid_resources(profile.resources) ||
@@ -137,33 +174,53 @@ admit :: proc(profile: Profile, policy: Apple_Policy, observed: Observation) -> 
 	   observed.before != observed.after || observed.before.device == 0 || observed.before.inode == 0 ||
 	   observed.before.size == 0 || observed.before.digest == {} ||
 	   !trusted_mode(observed.before.uid, observed.before.gid, observed.before.mode, 0o100000, policy.trust_admin_group) ||
-	   observed.before.mode & 0o100 == 0 || observed.version_exit != 0 || observed.version_truncated {
-		return {}, false
-	}
+	   observed.before.mode & 0o100 == 0 {return false}
 	i := 0
 	for b, at in transmute([]u8)target.runner_path {
 		if b != '/' {continue}
-		if i >= len(observed.ancestors) {return {}, false}
+		if i >= len(observed.ancestors) {return false}
 		dir := observed.ancestors[i]
 		if dir.path != target.runner_path[:max(1, at)] ||
-		   !trusted_mode(dir.uid, dir.gid, dir.mode, 0o040000, policy.trust_admin_group) {return {}, false}
+		   !trusted_mode(dir.uid, dir.gid, dir.mode, 0o040000, policy.trust_admin_group) {return false}
 		i += 1
 	}
-	if i != len(observed.ancestors) {return {}, false}
-	version, valid := version_line(observed.version_stdout)
-	if !valid || len(policy.versions) == 0 || len(policy.versions) > 32 {return {}, false}
+	return i == len(observed.ancestors)
+}
+
+@(private)
+apple_version_allowed :: proc(policy: Apple_Policy, version: string) -> bool {
+	if len(policy.versions) == 0 || len(policy.versions) > 32 {return false}
 	matches := 0
-	for v in policy.versions {
-		if v == version {matches += 1}
+	for entry in policy.versions {
+		if entry == version {matches += 1}
 	}
-	if matches != 1 || observed.inspected_image != target.image || observed.capability_image != target.image ||
-	   observed.capability_runtime != "apple-container" || observed.capability_mount != GUEST_MOUNT ||
-	   observed.observed_limits != profile.resources || observed.network != "none" ||
-	   observed.rootfs != "read-only" || observed.input_access != "read-only" ||
-	   !valid_capabilities(&observed.capabilities) {
-		return {}, false
-	}
-	root := target.runner_path[:len(target.runner_path) - len("/libexec/container")]
+	return matches == 1
+}
+
+@(private)
+check_apple_version :: proc(policy: Apple_Policy, observed: ^Observation) -> (string, bool) {
+	if observed.version_exit != 0 || observed.version_truncated {return "", false}
+	version, valid := version_line(observed.version_stdout)
+	return version, valid && apple_version_allowed(policy, version)
+}
+
+@(private)
+check_apple_guest :: proc(profile: Profile, observed: ^Observation) -> bool {
+	return observed.inspected_image == profile.target.image && observed.capability_image == profile.target.image &&
+	       observed.capability_runtime == "apple-container" && observed.capability_mount == GUEST_MOUNT &&
+	       observed.observed_limits == profile.resources && observed.network == "none" &&
+	       observed.rootfs == "read-only" && observed.input_access == "read-only" &&
+	       valid_capabilities(&observed.capabilities)
+}
+
+// Used for fresh admission and compared again immediately before a launch.
+admit :: proc(profile: Profile, policy: Apple_Policy, observed: Observation) -> (Admission, bool) {
+	observed := observed
+	if !check_apple_trust(profile, policy, &observed) {return {}, false}
+	version, valid := check_apple_version(policy, &observed)
+	if !valid || !check_apple_guest(profile, &observed) {return {}, false}
+	path := profile.target.runner_path
+	root := path[:len(path) - len("/libexec/container")]
 	return {profile, observed.before, root, version}, true
 }
 
@@ -188,18 +245,23 @@ valid_capabilities :: proc(rows: ^[Capability]Probe_Output) -> bool {
 		case .Demuxers:
 			if !listing_has(row.stdout, {"wav", "mp3", "flac", "ogg", "mov", "matroska", "aac"}, 2) {return false}
 		case .Protocols:
-			input, file, pipe := false, false, false
+			phase := 0
+			file, input_pipe, output_pipe := false, false, false
 			rest := row.stdout
 			for len(rest) != 0 {
 				line := receive_line(&rest)
 				switch strings.trim_space(line) {
-				case "Input:": input = true
-				case "Output:": input = false
-				case "file": file |= input
-				case "pipe": pipe |= input
+				case "Input:":
+					if phase != 0 {return false}
+					phase = 1
+				case "Output:":
+					if phase != 1 {return false}
+					phase = 2
+				case "file": file |= phase == 1
+				case "pipe": input_pipe |= phase == 1; output_pipe |= phase == 2
 				}
 			}
-			if !file || !pipe {return false}
+			if !file || !input_pipe || !output_pipe {return false}
 		}
 	}
 	return true

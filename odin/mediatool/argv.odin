@@ -28,6 +28,8 @@ Options :: struct {
 }
 
 Call :: struct {
+	op: Operation,
+	operands: Options,
 	program: string,
 	stdout_cap, stderr_cap: int,
 	argv: [32]string,
@@ -48,7 +50,8 @@ include :: proc(c: ^Call, args: ..string) {
 // guest invocation. Its read-only mount is set by the admitted engine host.
 build_call :: proc(op: Operation, opt: Options, scratch: ^[256]u8) -> (Call, bool) {
 	if scratch == nil {return {}, false}
-	c := Call{program = FFMPEG, stderr_cap = HEAD_CAP}
+	c := Call{op = op, operands = opt, program = FFMPEG, stderr_cap = HEAD_CAP}
+	if !closed_operands(op, opt) {return {}, false}
 	if op == .Probe {c.program = FFPROBE} else {include(&c, "-nostdin", "-hide_banner", "-nostats")}
 	include(&c, "-protocol_whitelist", "file,pipe", "-format_whitelist", FORMATS)
 	if op == .Frame || op == .Cut {
@@ -93,4 +96,28 @@ build_call :: proc(op: Operation, opt: Options, scratch: ^[256]u8) -> (Call, boo
 		c.stdout_cap = min(MP3_CAP, int(math.ceil(opt.duration * 6000)) + HEAD_CAP)
 	}
 	return c, true
+}
+
+@(private)
+closed_operands :: proc "contextless" (op: Operation, operands: Options) -> bool {
+	used := operands
+	switch op {
+	case .Invalid: return false
+	case .Probe:
+	case .Gray: used.interval, used.samples = 0, 0
+	case .Frame: used.at, used.width = 0, 0
+	case .Silence: used.noise_db, used.silence_min = 0, 0
+	case .Cut: used.at, used.duration = 0, 0
+	}
+	return used == (Options{})
+}
+
+// The native boundary rederives the complete invocation from checked operands.
+@(private)
+closed_call :: proc(call: ^Call) -> bool {
+	if call == nil {return false}
+	scratch: [256]u8
+	expected, built := build_call(call.op, call.operands, &scratch)
+	return built && expected.program == call.program && expected.stdout_cap == call.stdout_cap &&
+	       expected.stderr_cap == call.stderr_cap && expected.count == call.count && expected.argv == call.argv
 }
