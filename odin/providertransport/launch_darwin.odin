@@ -8,8 +8,8 @@ package providertransport
 // slot-owned storage, so it never touches a session after release. The owner
 // only polls in slices of at most 20 ms with a full stop check, and any stop
 // ends in one 100 ms monotonic drain of the exact child PID and the worker. A
-// missed bound is latched and the slot keeps everything until a later
-// supervise proves disposal. The slot is never recycled on a miss.
+// missed bound is latched and any outstanding ownership stays in the slot
+// until a later supervise proves disposal.
 
 import "core:c"
 import "core:sync"
@@ -43,6 +43,7 @@ Launch_Job :: struct {
 	startup_end: i64,
 	prepared_ns: i64,
 	expire_ns:   i64, // atomic
+	guard_drained: bool, // under s.mu, the ready guard completed exact drain
 	thread:     ^thread.Thread,
 	seam:        Spawn_Proc, // package tests only
 	seam_ctx:    rawptr,
@@ -69,6 +70,39 @@ when ODIN_TEST {
 	PRE_SPAWN_ARMED :: u32(2)
 	@(private)
 	PRE_SPAWN_ENTERED :: u32(3)
+	@(private)
+	POST_SPAWN_ARMED :: u32(2)
+	@(private)
+	POST_SPAWN_ENTERED :: u32(3)
+}
+
+@(private)
+Launch_Probe :: enum {
+	Startup_Exchange, After_Spawn_Barrier, Owner_Snapshot, Owner_Wait, Owner_Saw_Done,
+	Guard_Wait, Guard_Drained, Owner_Release, Owner_Draining, Teardown_Drain, Owner_Finish,
+}
+
+@(private)
+launch_probe :: proc(s: ^Trust_Slot, point: Launch_Probe) {
+	when ODIN_TEST {
+		if s.probe != nil { s.probe(s, point) }
+	}
+}
+
+@(private)
+slot_notify :: proc(s: ^Trust_Slot) {
+	sync.atomic_add(&s.progress, sync.Futex(1))
+	sync.futex_broadcast(&s.progress)
+}
+
+// Take the sample before testing the predicate. A transition before the wait
+// then produces a mismatch, and one during it wakes the waiter.
+@(private)
+slot_wait :: proc(s: ^Trust_Slot, sample: sync.Futex, end_ns, limit_ns: i64) -> bool {
+	now := tick_ns()
+	if now >= end_ns { return false }
+	duration := time.Duration(min(end_ns - now, limit_ns))
+	return duration > 0 && sync.futex_wait_with_timeout(&s.progress, u32(sample), duration)
 }
 
 @(private)
@@ -76,8 +110,22 @@ barrier :: proc(s: ^Trust_Slot, point: Barrier) {
 	when LAUNCH_HOOKS {
 		ms := sync.atomic_load(&s.barrier_ms[point])
 		end := tick_ns() + ms * MS_TO_NS
+		acknowledged := false
+		when ODIN_TEST {
+			if point == .After_Spawn {
+				_, acknowledged = sync.atomic_compare_exchange_strong(&s.job.held[point], POST_SPAWN_ARMED, POST_SPAWN_ENTERED)
+				if acknowledged {
+					slot_notify(s)
+				}
+			}
+		}
 		for ms > 0 && tick_ns() < end {
-			_ = c_poll(nil, 0, 1)
+			if acknowledged {
+				sample := sync.atomic_load(&s.progress)
+				slot_wait(s, sample, end, MS_TO_NS)
+			} else {
+				_ = c_poll(nil, 0, 1)
+			}
 		}
 		when ODIN_TEST {
 			if point == .Before_Spawn {
@@ -85,8 +133,14 @@ barrier :: proc(s: ^Trust_Slot, point: Barrier) {
 				_, _ = sync.atomic_compare_exchange_strong(&s.job.held[point], PRE_SPAWN_ARMED, PRE_SPAWN_ENTERED)
 			}
 		}
-		for sync.atomic_load(&s.job.held[point]) != 0 {
-			_ = c_poll(nil, 0, 1)
+		for {
+			sample := sync.atomic_load(&s.progress)
+			if sync.atomic_load(&s.job.held[point]) == 0 { break }
+			if acknowledged {
+				slot_wait(s, sample, tick_ns() + MS_TO_NS, MS_TO_NS)
+			} else {
+				_ = c_poll(nil, 0, 1)
+			}
 		}
 	}
 }
@@ -123,26 +177,39 @@ slot_reap_pid :: proc(s: ^Trust_Slot, pid: c.int, kill: bool) -> Reap {
 	if pid <= 0 { return .Lost }
 	status: c.int
 	r := c_waitpid(pid, &status, WNOHANG)
-	if r == pid { return .Reaped }
+	if r == pid {
+		slot_record_reap(s)
+		return .Reaped
+	}
 	if r < 0 { return .Live if c_errno_loc()^ == EINTR else .Lost }
-	if kill {
+	if kill && s.signaled != pid {
 		if s.timing.kill_ns == 0 { s.timing.kill_ns = tick_ns() }
-		_ = c_kill(pid, SIGKILL) // an error is reconciled by the next exact wait
+		when ODIN_TEST { s.kill_calls += 1 }
+		if c_kill(pid, SIGKILL) == 0 { s.signaled = pid }
 	}
 	return .Live
+}
+
+// Caller holds s.mu. Preserve the actual consuming wait's time.
+@(private)
+slot_record_reap :: proc(s: ^Trust_Slot, draining := true) {
+	s.signaled = 0
+	if draining && s.timing.reap_ns == 0 { s.timing.reap_ns = tick_ns() }
+	when ODIN_TEST { s.reaps += 1 }
 }
 
 // Kills and reaps one owned PID until end_ns. On a miss the supervisor takes
 // the PID and the violation is latched. A lost PID poisons admission.
 @(private)
 slot_drain :: proc(s: ^Trust_Slot, pid: c.int, end_ns: i64) -> bool {
+	retry := false
 	for {
+		sample := sync.atomic_load(&s.progress)
 		sync.mutex_lock(&s.mu)
-		r := slot_reap_pid(s, pid, true)
+		r := .Live if retry && tick_ns() >= end_ns else slot_reap_pid(s, pid, true)
 		switch r {
 		case .Reaped:
 			if s.live == pid { s.live = 0 }
-			if s.timing.reap_ns == 0 { s.timing.reap_ns = tick_ns() }
 		case .Lost:
 			if s.live == pid { s.live = 0 }
 			sync.atomic_store(&s.poisoned, 1)
@@ -154,13 +221,15 @@ slot_drain :: proc(s: ^Trust_Slot, pid: c.int, end_ns: i64) -> bool {
 				sync.atomic_store(&s.violation, 1)
 			}
 		}
+		if r != .Live || s.retained == pid { slot_notify(s) }
 		missed := r == .Live && s.retained == pid
 		sync.mutex_unlock(&s.mu)
 		switch {
 		case r == .Reaped: return true
 		case r == .Lost || missed: return false
 		}
-		_ = c_poll(nil, 0, 1)
+		retry = true
+		slot_wait(s, sample, end_ns, MS_TO_NS)
 	}
 }
 
@@ -231,16 +300,20 @@ free_decide :: proc(retained, live: c.int, job_retained, poisoned, job_idle: boo
 // waited and signaled inside one critical section, so two drainers never wait
 // the same PID twice.
 @(private)
-slot_drain_live :: proc(s: ^Trust_Slot, end_ns: i64) -> bool {
+slot_drain_live :: proc(s: ^Trust_Slot, end_ns: i64, owner_abort := false) -> bool {
+	retry := false
 	for {
+		sample := sync.atomic_load(&s.progress)
 		sync.mutex_lock(&s.mu)
 		pid := s.live
-		reap := slot_reap_pid(s, pid, true) if pid != 0 else .Reaped
+		reap := Reap.Reaped
+		if pid != 0 {
+			reap = .Live if retry && tick_ns() >= end_ns else slot_reap_pid(s, pid, true)
+		}
 		step := drain_decide(pid, reap, tick_ns() >= end_ns)
 		#partial switch step {
 		case .Reaped:
 			s.live = 0
-			if s.timing.reap_ns == 0 { s.timing.reap_ns = tick_ns() }
 		case .Poison:
 			s.live = 0
 			sync.atomic_store(&s.poisoned, 1)
@@ -250,6 +323,18 @@ slot_drain_live :: proc(s: ^Trust_Slot, end_ns: i64) -> bool {
 			s.retained = pid
 			sync.atomic_store(&s.violation, 1)
 		}
+		if step != .Wait {
+			released := false
+			when ODIN_TEST {
+				if owner_abort {
+					// Publish exact drain and the end of the fixture hold in one wakeup.
+					hold := &s.job.held[.After_Spawn]
+					_, released = sync.atomic_compare_exchange_strong(hold, POST_SPAWN_ARMED, 0)
+					if !released { _, released = sync.atomic_compare_exchange_strong(hold, POST_SPAWN_ENTERED, 0) }
+				}
+			}
+			if step != .Idle || released { slot_notify(s) }
+		}
 		clean := s.retained == 0 && sync.atomic_load(&s.poisoned) == 0
 		sync.mutex_unlock(&s.mu)
 		switch step {
@@ -257,7 +342,8 @@ slot_drain_live :: proc(s: ^Trust_Slot, end_ns: i64) -> bool {
 		case .Poison, .Retain: return false
 		case .Wait:
 		}
-		_ = c_poll(nil, 0, 1)
+		retry = true
+		slot_wait(s, sample, end_ns, MS_TO_NS)
 	}
 }
 
@@ -271,6 +357,7 @@ job_reset_locked :: proc(j: ^Launch_Job) {
 	j.startup_end = 0
 	j.prepared_ns = 0
 	sync.atomic_store(&j.expire_ns, 0)
+	j.guard_drained = false
 	j.thread = nil
 	j.seam = nil
 	j.seam_ctx = nil
@@ -294,25 +381,15 @@ job_claim_locked :: proc(s: ^Trust_Slot, require_retained: bool) -> (th: ^thread
 	fd = sync.atomic_exchange(&j.sock, -1)
 	job_reset_locked(j)
 	s.job_retained = false
+	when ODIN_TEST { s.job_claims += 1 }
 	return
 }
 
 // Joins and closes what a claim returned. Never called with s.mu held.
 @(private)
 job_dispose :: proc(th: ^thread.Thread, fd: c.int) {
-	if th != nil {
-		thread.join(th)
-		thread.destroy(th)
-	}
+	if th != nil { thread.destroy(th) } // joins the worker as well as destroying the handle
 	if fd >= 0 { _ = c_close(fd) }
-}
-
-// Marks a non-idle job that its owner could not release in time.
-@(private)
-job_retain :: proc(s: ^Trust_Slot) {
-	sync.mutex_lock(&s.mu)
-	defer sync.mutex_unlock(&s.mu)
-	if sync.atomic_load(&s.job.state) != JOB_IDLE { s.job_retained = true }
 }
 
 // The owner and the worker may both detect a stop. The first one records the
@@ -326,6 +403,7 @@ drain_detect :: proc(s: ^Trust_Slot, j: ^Launch_Job) -> i64 {
 		d = tick_ns()
 		sync.atomic_store(&j.detect_ns, d)
 		s.timing.detect_ns = d
+		slot_notify(s)
 	}
 	return d
 }
@@ -335,12 +413,18 @@ drain_detect :: proc(s: ^Trust_Slot, j: ^Launch_Job) -> i64 {
 @(private)
 job_release :: proc(s: ^Trust_Slot, end_ns: i64) -> bool {
 	j := &s.job
-	if sync.atomic_load(&j.state) == JOB_IDLE { return true }
-	for sync.atomic_load(&j.done) == 0 {
+	for {
+		sample := sync.atomic_load(&s.progress)
+		if sync.atomic_load(&j.state) == JOB_IDLE { return true }
+		if sync.atomic_load(&j.done) != 0 { break }
 		if tick_ns() >= end_ns { return false }
-		_ = c_poll(nil, 0, 1)
+		slot_wait(s, sample, end_ns, MS_TO_NS)
 	}
 	sync.mutex_lock(&s.mu)
+	if s.timing.worker_done_ns > end_ns {
+		sync.mutex_unlock(&s.mu)
+		return false
+	}
 	th, fd, step := job_claim_locked(s, false)
 	sync.mutex_unlock(&s.mu)
 	switch step {
@@ -356,6 +440,12 @@ job_release :: proc(s: ^Trust_Slot, end_ns: i64) -> bool {
 slot_try_free :: proc(s: ^Trust_Slot) -> bool {
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
+	return slot_free_locked(s)
+}
+
+@(private)
+slot_free_locked :: proc(s: ^Trust_Slot) -> bool {
+	if s.owner_finishing { return false }
 	if !free_decide(s.retained, s.live, s.job_retained, sync.atomic_load(&s.poisoned) != 0, sync.atomic_load(&s.job.state) == JOB_IDLE) { return false }
 	sync.atomic_store(&s.busy, 0)
 	return true
@@ -420,6 +510,8 @@ launch_resume :: proc(s: ^Trust_Slot, pid: c.int) -> bool {
 	r := c_waitpid(pid, &status, WNOHANG)
 	if r == pid {
 		s.live = 0 // consumed, never signal again
+		slot_record_reap(s, draining = false)
+		slot_notify(s)
 		return false
 	}
 	return r == 0 && c_kill(pid, SIGCONT) == 0
@@ -473,8 +565,10 @@ launch_start :: proc(s: ^Trust_Slot, j: ^Launch_Job) -> bool {
 	sync.mutex_lock(&s.mu)
 	s.timing.spawn_return_ns = tick_ns()
 	s.live = pid
+	slot_notify(s)
 	sync.mutex_unlock(&s.mu)
 	barrier(s, .After_Spawn)
+	launch_probe(s, .After_Spawn_Barrier)
 	if aborted(j) { return false }
 
 	if !use_seam {
@@ -482,35 +576,43 @@ launch_start :: proc(s: ^Trust_Slot, j: ^Launch_Job) -> bool {
 		if !launch_resume(s, pid) { return false }
 		if !startup_exchange(j, pid) { return false }
 	} else if j.seam_exchange {
+		launch_probe(s, .Startup_Exchange)
 		if !startup_exchange(j, pid) { return false }
 	}
 	if aborted(j) { return false }
 	j.prepared_ns = tick_ns()
 	sync.atomic_store(&j.expire_ns, min(j.startup_end, j.prepared_ns + TRUST_PREPARED_TTL_NS))
 	sync.atomic_store(&j.state, JOB_READY)
+	slot_notify(s)
 	return true
 }
 
 // While ready the worker expires an unused child by itself. Winning the state
 // change decides between the owner's claim and the expiry.
 @(private)
-launch_guard :: proc(s: ^Trust_Slot, j: ^Launch_Job) {
+launch_guard :: proc(s: ^Trust_Slot, j: ^Launch_Job) -> bool {
 	when ODIN_TEST {
 		// Keeps the guard from expiring the child first, until a claim or an abort.
-		for sync.atomic_load(&j.guard_hold) != 0 && sync.atomic_load(&j.state) == JOB_READY && sync.atomic_load(&j.abort) == 0 {
-			_ = c_poll(nil, 0, 1)
+		for {
+			sample := sync.atomic_load(&s.progress)
+			if sync.atomic_load(&j.guard_hold) == 0 || sync.atomic_load(&j.state) != JOB_READY || sync.atomic_load(&j.abort) != 0 { break }
+			slot_wait(s, sample, tick_ns() + MS_TO_NS, MS_TO_NS)
 		}
 	}
-	for sync.atomic_load(&j.state) != JOB_CLAIMED {
-		if sync.atomic_load(&j.abort) != 0 || claim_expired(tick_ns(), sync.atomic_load(&j.expire_ns)) {
+	for {
+		sample := sync.atomic_load(&s.progress)
+		if sync.atomic_load(&j.state) != JOB_READY { return false }
+		expires := sync.atomic_load(&j.expire_ns)
+		if sync.atomic_load(&j.abort) != 0 || claim_expired(tick_ns(), expires) {
 			if _, won := sync.atomic_compare_exchange_strong(&j.state, JOB_READY, JOB_ENDED); won {
 				detect := drain_detect(s, j)
 				invalidate_mark(s, j)
-				_ = slot_drain_live(s, detect + TRUST_CLEANUP_NS)
+				return slot_drain_live(s, detect + TRUST_CLEANUP_NS)
 			}
-			return
+			return false
 		}
-		_ = c_poll(nil, 0, 5)
+		launch_probe(s, .Guard_Wait)
+		slot_wait(s, sample, expires, 5 * MS_TO_NS)
 	}
 }
 
@@ -541,16 +643,26 @@ timing_mark :: proc(s: ^Trust_Slot, field: ^i64, value: i64) {
 @(private)
 launch_worker :: proc(s: ^Trust_Slot) {
 	j := &s.job
+	guard_drained := false
 	if launch_start(s, j) {
-		launch_guard(s, j)
+		guard_drained = launch_guard(s, j)
+		launch_probe(s, .Guard_Drained)
 	} else {
 		detect := drain_detect(s, j)
 		invalidate_mark(s, j)
 		_ = slot_drain_live(s, detect + TRUST_CLEANUP_NS) // a late spawn goes straight to drain
 		sync.atomic_store(&j.state, JOB_ENDED)
 	}
-	timing_mark(s, &s.timing.worker_done_ns, tick_ns())
+	sync.mutex_lock(&s.mu)
+	j.guard_drained = guard_drained
+	done_ns := tick_ns()
+	if detect := sync.atomic_load(&j.detect_ns); detect != 0 && !cleanup_in_time(done_ns, detect + TRUST_CLEANUP_NS) {
+		sync.atomic_store(&s.violation, 1)
+	}
+	s.timing.worker_done_ns = done_ns
 	sync.atomic_store(&j.done, 1)
+	slot_notify(s)
+	sync.mutex_unlock(&s.mu)
 }
 
 // ---------------------------------------------------------------- owner
@@ -571,6 +683,32 @@ Reservation :: struct {
 	seam_exchange: bool, // package tests only
 }
 
+@(private)
+cleanup_in_time :: proc(finished, end_ns: i64) -> bool {
+	return finished <= end_ns
+}
+
+// Last writer for this admission. A miss with no remaining owner can still
+// release the slot. A supervisor cannot publish it before this sample.
+@(private)
+owner_finish :: proc(s: ^Trust_Slot, disposed: bool, end_ns: i64, already_drained := false) -> (ok: bool, returned: i64) {
+	launch_probe(s, .Owner_Finish)
+	sync.mutex_lock(&s.mu)
+	defer sync.mutex_unlock(&s.mu)
+	returned = tick_ns()
+	s.timing.return_ns = returned
+	idle := sync.atomic_load(&s.job.state) == JOB_IDLE
+	free := free_decide(s.retained, s.live, s.job_retained, sync.atomic_load(&s.poisoned) != 0, idle)
+	ok = disposed && free && (already_drained || cleanup_in_time(returned, end_ns))
+	if !ok {
+		if !idle { s.job_retained = true }
+		sync.atomic_store(&s.violation, 1)
+	}
+	s.owner_finishing = false
+	if free { sync.atomic_store(&s.busy, 0) }
+	return
+}
+
 // Drains an unclaimed or failed launch within one 100 ms budget counted from
 // detection. False means a missed bound, retained ownership or a poisoned slot.
 @(private)
@@ -578,28 +716,46 @@ launch_drain_abort :: proc(st: ^State) -> bool {
 	n := &st.native
 	s := n.slot
 	j := &s.job
+	launch_probe(s, .Owner_Release)
+	sync.mutex_lock(&s.mu)
+	s.owner_finishing = true
+	tm := s.timing
+	drained := sync.atomic_load(&j.done) != 0 && s.live == 0 && s.retained == 0 &&
+		sync.atomic_load(&s.poisoned) == 0 && tm.detect_ns > 0 && tm.invalidate_ns >= tm.detect_ns
+	already_drained := drained && n.reservation.active && !n.reservation.transferred &&
+		j.guard_drained && sync.atomic_load(&j.abort) == 0 && tm.reap_ns >= tm.invalidate_ns &&
+		tm.worker_done_ns >= tm.reap_ns && cleanup_in_time(tm.worker_done_ns, tm.detect_ns + TRUST_CLEANUP_NS)
+	sync.mutex_unlock(&s.mu)
+	if drained {
+		disposed := job_release(s, tm.detect_ns + TRUST_CLEANUP_NS)
+		ok, _ := owner_finish(s, disposed, tm.detect_ns + TRUST_CLEANUP_NS, already_drained)
+		if !ok { st.facts.cleanup_failed = true }
+		n.reservation.active = false
+		return ok
+	}
 	detect := drain_detect(s, j)
+	// Revoke a ready reservation here when release wins. Its guard can finish
+	// independently of the reap. An expiry that won the CAS still drains.
+	_, _ = sync.atomic_compare_exchange_strong(&j.state, JOB_READY, JOB_ENDED)
 	sync.atomic_store(&j.abort, 1)
+	slot_notify(s)
 	invalidate_mark(s, j)
 	end := detect + TRUST_CLEANUP_NS
+	launch_probe(s, .Owner_Draining)
 
 	ok := false
 	for {
-		if !slot_drain_live(s, end) { break }
+		sample := sync.atomic_load(&s.progress)
+		if !slot_drain_live(s, end, owner_abort = true) { break }
 		if sync.atomic_load(&j.done) != 0 {
 			ok = job_release(s, end)
 			break
 		}
 		if tick_ns() >= end { break }
-		_ = c_poll(nil, 0, 1)
+		slot_wait(s, sample, end, MS_TO_NS)
 	}
-	ok = ok && slot_try_free(s)
-	timing_mark(s, &s.timing.return_ns, tick_ns())
-	if !ok {
-		job_retain(s)
-		sync.atomic_store(&s.violation, 1)
-		st.facts.cleanup_failed = true
-	}
+	ok, _ = owner_finish(s, ok, end)
+	if !ok { st.facts.cleanup_failed = true }
 	n.reservation.active = false
 	return ok
 }
@@ -637,6 +793,7 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 	j := &s.job
 	sync.mutex_lock(&s.mu)
 	s.timing = Launch_Timing{admit_ns = tick_ns()}
+	s.signaled = 0
 	job_reset_locked(j)
 	j.gen = gen
 	j.startup_end = end_ns
@@ -660,6 +817,8 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 	sync.mutex_unlock(&s.mu)
 
 	for {
+		sample := sync.atomic_load(&s.progress)
+		launch_probe(s, .Owner_Snapshot)
 		if op := check(st); op != .Ok {
 			_ = launch_drain_abort(st)
 			return op
@@ -669,13 +828,19 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 				_ = launch_drain_abort(st)
 				return op
 			}
-			return .Ok
+			if sync.atomic_load(&j.state) == JOB_READY { return .Ok }
 		}
-		if sync.atomic_load(&j.done) != 0 {
+		done := sync.atomic_load(&j.done) != 0
+		if done { launch_probe(s, .Owner_Saw_Done) }
+		detect := sync.atomic_load(&j.detect_ns)
+		if done || (detect != 0 && tick_ns() >= detect + TRUST_CLEANUP_NS) {
 			_ = launch_drain_abort(st)
 			return .Failed
 		}
-		_ = c_poll(nil, 0, c.int(min(max(slice_ms(st), 1), 20)))
+		end := min(end_ns, effective_end(st))
+		if detect != 0 { end = min(end, detect + TRUST_CLEANUP_NS) }
+		launch_probe(s, .Owner_Wait)
+		slot_wait(s, sample, end, 20 * MS_TO_NS)
 	}
 }
 
@@ -690,6 +855,7 @@ launch_claim :: proc(st: ^State) -> Op {
 	s := n.slot
 	j := &s.job
 	if _, won := sync.atomic_compare_exchange_strong(&j.state, JOB_READY, JOB_CLAIMED); !won { return .Failed }
+	slot_notify(s)
 	if claim_expired(tick_ns(), sync.atomic_load(&j.expire_ns)) {
 		if op := check(st); op != .Ok { return op }
 		return .Timeout
@@ -798,7 +964,10 @@ native_acceptance_exchange :: proc(st: ^State, der: []u8) -> (Trust_Verdict, Res
 	defer trust_request_free(req, st.allocator)
 	stop := Trust_Stop{ctx = st, probe = trust_probe, end_ns = effective_end(st)}
 	verdict, op := trust_exchange(n.slot, &n.trust, id, req, stop)
-	if !n.trust.cleanup_ok { st.facts.cleanup_failed = true }
+	if !n.trust.cleanup_ok {
+		st.facts.cleanup_failed = true
+		if op == .Ok { return .Failed, .Launch_Failed }
+	}
 	return verdict, op_status(op)
 }
 
@@ -810,9 +979,15 @@ native_acceptance_stop_child :: proc() -> bool {
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
 	pid := s.live
+	if pid == 0 { return false }
 	status: c.int
-	if pid == 0 || c_waitpid(pid, &status, WNOHANG) != 0 { return false }
-	return c_kill(pid, SIGSTOP) == 0
+	r := c_waitpid(pid, &status, WNOHANG)
+	if r == pid {
+		s.live = 0
+		slot_record_reap(s, draining = s.timing.detect_ns != 0)
+		slot_notify(s)
+	}
+	return r == 0 && c_kill(pid, SIGSTOP) == 0
 }
 
 @(private)

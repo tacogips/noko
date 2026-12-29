@@ -9,7 +9,10 @@ package providertransport
 // the real evaluator on a non certificate only, which must be denied.
 
 import "core:c"
+import "core:sync"
 import "core:testing"
+import "core:time"
+import "../../vendor/odin-http-client/odin/http"
 
 foreign import tsc "system:c"
 
@@ -156,10 +159,10 @@ fixture_handoff_requires_matching_owned_resources :: proc(t: ^testing.T) {
 	slot.retained = 42
 	testing.expect(t, !fixture_handoff_valid(&slot, &ch, got, .Ok))
 	slot.retained = 0
-	slot.poisoned = 1
+	sync.atomic_store(&slot.poisoned, 1)
 	testing.expect(t, !fixture_handoff_valid(&slot, &ch, got, .Ok))
-	slot.poisoned = 0
-	slot.busy = 0
+	sync.atomic_store(&slot.poisoned, 0)
+	sync.atomic_store(&slot.busy, 0)
 	testing.expect(t, !fixture_handoff_valid(&slot, &ch, got, .Ok))
 }
 
@@ -167,7 +170,7 @@ fixture_handoff_requires_matching_owned_resources :: proc(t: ^testing.T) {
 fixture_handoff_valid :: proc(slot: ^Trust_Slot, ch: ^Trust_Child, got: Acquisition, result: Op) -> bool {
 	return result == .Ok && ch.state == .Prepared && got.has_pid && got.has_fd &&
 		got.pid > 0 && got.fd >= 0 && ch.pid == got.pid && ch.fd == got.fd &&
-		slot.busy == 1 && slot.retained == 0 && slot.poisoned == 0
+		sync.atomic_load(&slot.busy) == 1 && slot.retained == 0 && sync.atomic_load(&slot.poisoned) == 0
 }
 
 // The operations every scenario runs through, native here and recorded below.
@@ -246,7 +249,7 @@ fixture_rollback :: proc(sc: Scenario, fx: ^Fixture, result: Op, prior: Maybe(Ac
 	}
 	pid := got.pid if got.has_pid && got.pid > 0 else 0
 	slot := &sc.owners.slot
-	if !contended && slot.busy == 1 && slot.retained == 0 && slot.poisoned == 0 {
+	if !contended && sync.atomic_load(&slot.busy) == 1 && slot.retained == 0 && sync.atomic_load(&slot.poisoned) == 0 {
 		got.has_pid = false
 		cleanup := Trust_Child{state = .Prepared, pid = pid, fd = -1, cleanup_ok = true}
 		if !sc.ops.teardown(sc.ops.ctx, slot, &cleanup) && pid > 0 { recover_retained(slot, pid, sc.ops.drain) }
@@ -259,9 +262,11 @@ fixture_rollback :: proc(sc: Scenario, fx: ^Fixture, result: Op, prior: Maybe(Ac
 		return
 	}
 	spare := &sc.owners.spare
-	if spare.busy != 0 || spare.retained != 0 || spare.poisoned != 0 { return }
+	if sync.atomic_load(&spare.busy) != 0 || spare.retained != 0 || sync.atomic_load(&spare.poisoned) != 0 { return }
 	got.has_pid = false
-	spare.busy, spare.retained, spare.violation = 1, pid, 1
+	sync.atomic_store(&spare.busy, 1)
+	spare.retained = pid
+	sync.atomic_store(&spare.violation, 1)
 	recover_retained(spare, pid, sc.ops.drain)
 }
 
@@ -327,7 +332,7 @@ run_scenario :: proc(sc: Scenario, r: ^Run, req: []u8, window_ms: i64) {
 	r.verdict, r.op = sc.ops.exchange(sc.ops.ctx, slot, &r.ch, req, stop)
 	r.elapsed = tick_ns() - began
 	r.primary = fixture_release_complete(slot, &r.ch, r.ch.cleanup_ok)
-	if !r.primary && slot.busy == 1 && slot.retained == r.pid && slot.poisoned == 0 {
+	if !r.primary && sync.atomic_load(&slot.busy) == 1 && slot.retained == r.pid && sync.atomic_load(&slot.poisoned) == 0 {
 		recover_retained(slot, r.pid, sc.ops.drain)
 	}
 }
@@ -364,8 +369,8 @@ expect_clean :: proc(t: ^testing.T, r: ^Run) {
 	testing.expect_value(t, r.ch.pid, c.int(0))
 	testing.expect(t, r.ch.cleanup_ok)
 	testing.expect(t, r.ch.cleanup_ns <= TRUST_CLEANUP_NS)
-	testing.expect_value(t, r.owners.slot.busy, u32(0))
-	if r.pid > 0 && r.ch.cleanup_ok && r.owners.slot.busy == 0 && r.owners.slot.poisoned == 0 {
+	testing.expect_value(t, sync.atomic_load(&r.owners.slot.busy), u32(0))
+	if r.pid > 0 && r.ch.cleanup_ok && sync.atomic_load(&r.owners.slot.busy) == 0 && sync.atomic_load(&r.owners.slot.poisoned) == 0 {
 		status: c.int
 		result := c_waitpid(r.pid, &status, WNOHANG)
 		err := c_errno_loc()^
@@ -410,6 +415,123 @@ stalled_reply_times_out_and_the_child_is_reaped :: proc(t: ^testing.T) {
 	expect_clean(t, &r)
 }
 
+@(private = "file")
+delay_finished_cleanup :: proc(s: ^Trust_Slot, point: Launch_Probe) {
+	if point == .Owner_Finish { wait_past_cleanup(s) }
+}
+
+@(private = "file")
+delay_owned_pid :: proc(s: ^Trust_Slot, point: Launch_Probe) {
+	if point == .Teardown_Drain { wait_past_cleanup(s) }
+}
+
+@(test)
+cleanup_deadline_includes_the_last_nanosecond :: proc(t: ^testing.T) {
+	d := TRUST_CLEANUP_NS
+	testing.expect(t, cleanup_in_time(d - 1, d))
+	testing.expect(t, cleanup_in_time(d, d))
+	testing.expect(t, !cleanup_in_time(d + 1, d))
+}
+
+@(private = "file")
+expect_late_cleanup :: proc(t: ^testing.T, slot: ^Trust_Slot, ch: ^Trust_Child, fd: c.int) {
+	testing.expect(t, !ch.cleanup_ok)
+	testing.expect_value(t, ch.state, Child_State.Done)
+	testing.expect_value(t, ch.fd, c.int(-1))
+	testing.expect_value(t, ch.pid, c.int(0))
+	testing.expect(t, ch.cleanup_ns > TRUST_CLEANUP_NS)
+	testing.expect_value(t, slot.timing.return_ns - slot.timing.detect_ns, ch.cleanup_ns)
+	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+	testing.expect_value(t, c_fcntl(fd, F_GETFD, 0), c.int(-1))
+
+	// Reuse the descriptor number and verify that repeat teardown cannot close it.
+	next := c_fcntl(0, F_DUPFD_CLOEXEC, fd)
+	if !testing.expect(t, next >= 0) { return }
+	defer _ = c_close(next)
+	testing.expect_value(t, next, fd)
+	testing.expect(t, !trust_teardown(slot, ch))
+	testing.expect(t, c_fcntl(next, F_GETFD, 0) >= 0)
+}
+
+@(test)
+a_stalled_reply_keeps_its_timeout_when_final_cleanup_is_late :: proc(t: ^testing.T) {
+	@(static) slot: Trust_Slot
+	defer dispose_slot(t, &slot)
+	fx := Fixture{behavior = .Stall}
+	ch: Trust_Child
+	trust_child_init(&ch)
+	slot.probe = delay_finished_cleanup
+	if !testing.expect_value(t, trust_prepare(&slot, &ch, launch, &fx), Op.Ok) { return }
+	defer trust_teardown(&slot, &ch)
+	pid, fd := ch.pid, ch.fd
+	req, made, _ := trust_request_make(ID, small(), context.allocator)
+	if !testing.expect(t, made) { return }
+	defer trust_request_free(req, context.allocator)
+	stops: Stops
+	verdict, op := trust_exchange(&slot, &ch, ID, req, {ctx = &stops, probe = probe, end_ns = tick_ns() + 120 * MS_TO_NS})
+	testing.expect(t, op == .Timeout && verdict != .Trusted)
+	expect_late_cleanup(t, &slot, &ch, fd)
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(0))
+	expect_disposal_counts(t, &slot, 1, 0)
+	testing.expect(t, gone(&slot, pid))
+}
+
+@(test)
+acceptance_requires_on_time_cleanup_and_preserves_the_exchange_stop :: proc(t: ^testing.T) {
+	@(static) slots: [3]Trust_Slot
+	for i in 0 ..< len(slots) { acceptance_cleanup_case(t, &slots[i], i) }
+}
+
+@(private = "file")
+acceptance_cleanup_case :: proc(t: ^testing.T, slot: ^Trust_Slot, i: int) {
+	defer dispose_slot(t, slot)
+	no_stop :: proc(_: rawptr) -> bool { return false }
+	now :: proc(_: rawptr) -> i64 { return 0 }
+	h, opened := open(.OpenAi, "", Control{cancelled = no_stop, revoked = no_stop, now_ms = now, end_ms = 120_000})
+	if !testing.expect_value(t, opened, Open_Status.Ok) { return }
+	defer release(&h)
+	fx := Fixture{behavior = .Stall if i == 2 else .Trust}
+	st := state_of(rawptr(h))
+	st.native.slot = slot
+	st.native.launch = launch
+	st.native.launch_ctx = &fx
+	defer trust_teardown(slot, &st.native.trust)
+	if i == 1 { slot.probe = delay_finished_cleanup }
+	if i == 2 { slot.probe = delay_owned_pid }
+	limits := http.Limits{connect = 2 * time.Second, request = 2 * time.Second, idle = 2 * time.Second}
+	if !testing.expect_value(t, reserve_guarded(h, limits), Reserve_Status.Ok) { return }
+	pid, fd := fx.acquired.pid, fx.acquired.fd
+	if i == 2 { st.phase_end = min(st.phase_end, tick_ns() + 120 * MS_TO_NS) }
+	verdict, status := native_acceptance_exchange(st, small()[0])
+	switch i {
+	case 0:
+		testing.expect_value(t, verdict, Trust_Verdict.Trusted)
+		testing.expect_value(t, status, Reserve_Status.Ok)
+		testing.expect(t, st.native.trust.cleanup_ok && !st.facts.cleanup_failed)
+	case 1, 2:
+		testing.expect_value(t, verdict, Trust_Verdict.Failed)
+		testing.expect_value(t, status, Reserve_Status.Timeout if i == 2 else .Launch_Failed)
+		testing.expect(t, st.facts.cleanup_failed)
+		expect_late_cleanup(t, slot, &st.native.trust, fd)
+	case:
+		testing.expect(t, false, "missing acceptance case")
+	}
+	if i == 2 {
+		sync.mutex_lock(&slot.mu)
+		retained, job_retained := slot.retained, slot.job_retained
+		sync.mutex_unlock(&slot.mu)
+		testing.expect_value(t, retained, pid)
+		testing.expect(t, job_retained)
+		testing.expect_value(t, sync.atomic_load(&slot.busy), u32(1))
+		expect_disposal_counts(t, slot, 0, 0)
+		if !expect_disposed(t, slot, 2000) { return }
+		testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+	}
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(0))
+	expect_disposal_counts(t, slot, 1, 1)
+	testing.expect(t, gone(slot, pid))
+}
+
 @(test)
 stalled_send_of_a_large_chain_times_out :: proc(t: ^testing.T) {
 	big, err := make([][]u8, 1, context.temp_allocator)
@@ -442,7 +564,7 @@ each_stop_wins_and_interrupts_the_wait :: proc(t: ^testing.T) {
 		testing.expect(t, r.verdict != .Trusted)
 		testing.expect(t, r.elapsed < 1000 * MS_TO_NS) // nowhere near the window
 		expect_clean(t, &r)
-		if r.owners.slot.busy != 0 || r.owners.slot.poisoned != 0 { break }
+		if sync.atomic_load(&r.owners.slot.busy) != 0 || sync.atomic_load(&r.owners.slot.poisoned) != 0 { break }
 	}
 }
 
@@ -457,7 +579,7 @@ a_stop_at_the_final_check_denies_a_good_answer :: proc(t: ^testing.T) {
 		if r.op == .Ok { probes = at; expect_clean(t, &r); break }
 		testing.expect(t, r.op == .Revoked && r.verdict != .Trusted)
 		expect_clean(t, &r)
-		if r.owners.slot.busy != 0 || r.owners.slot.poisoned != 0 { break }
+		if sync.atomic_load(&r.owners.slot.busy) != 0 || sync.atomic_load(&r.owners.slot.poisoned) != 0 { break }
 	}
 	testing.expect(t, probes > 1) // late stops are the ones that let it through
 }
@@ -470,7 +592,7 @@ bad_replies_and_crashes_fail_closed :: proc(t: ^testing.T) {
 		if !r.primary { break }
 		testing.expectf(t, r.op == .Failed && r.verdict != .Trusted, "behavior %v op %v", b, r.op)
 		expect_clean(t, &r)
-		if r.owners.slot.busy != 0 || r.owners.slot.poisoned != 0 { break }
+		if sync.atomic_load(&r.owners.slot.busy) != 0 || sync.atomic_load(&r.owners.slot.poisoned) != 0 { break }
 	}
 }
 
@@ -487,7 +609,7 @@ real_evaluator_denies_a_non_certificate :: proc(t: ^testing.T) {
 fixture_release_complete :: proc(slot: ^Trust_Slot, ch: ^Trust_Child, teardown_ok: bool) -> bool {
 	return teardown_ok && ch.cleanup_ok && ch.cleanup_ns <= TRUST_CLEANUP_NS &&
 		ch.state == .Done && ch.pid == 0 && ch.fd == -1 &&
-		slot.busy == 0 && slot.retained == 0 && slot.poisoned == 0
+		sync.atomic_load(&slot.busy) == 0 && slot.retained == 0 && sync.atomic_load(&slot.poisoned) == 0
 }
 
 @(test)
@@ -495,15 +617,15 @@ fixture_release_requires_every_ownership_invariant :: proc(t: ^testing.T) {
 	slot: Trust_Slot
 	ch := Trust_Child{state = .Done, fd = -1, cleanup_ok = true}
 	testing.expect(t, fixture_release_complete(&slot, &ch, true))
-	slot.busy = 1
+	sync.atomic_store(&slot.busy, 1)
 	testing.expect(t, !fixture_release_complete(&slot, &ch, true))
-	slot.busy = 0
+	sync.atomic_store(&slot.busy, 0)
 	slot.retained = 42
 	testing.expect(t, !fixture_release_complete(&slot, &ch, true))
 	slot.retained = 0
-	slot.poisoned = 1
+	sync.atomic_store(&slot.poisoned, 1)
 	testing.expect(t, !fixture_release_complete(&slot, &ch, true))
-	slot.poisoned = 0
+	sync.atomic_store(&slot.poisoned, 0)
 	ch.cleanup_ns = TRUST_CLEANUP_NS + 1
 	testing.expect(t, !fixture_release_complete(&slot, &ch, true))
 	ch.cleanup_ns = 0
@@ -516,7 +638,7 @@ finish_explicit_teardown :: proc(sc: Scenario, ch: ^Trust_Child) -> bool {
 	pid := ch.pid
 	teardown_ok := sc.ops.teardown(sc.ops.ctx, slot, ch)
 	primary := fixture_release_complete(slot, ch, teardown_ok)
-	if !primary && pid > 0 && slot.busy == 1 && slot.retained == pid && slot.poisoned == 0 {
+	if !primary && pid > 0 && sync.atomic_load(&slot.busy) == 1 && slot.retained == pid && sync.atomic_load(&slot.poisoned) == 0 {
 		recover_retained(slot, pid, sc.ops.drain)
 	}
 	return primary
@@ -547,10 +669,10 @@ saturation_scenario :: proc(sc: Scenario, fx: ^Fixture) -> (out: Saturation) {
 	out.second = fixture_acquire(sc, &b, fx)
 	if !out.second { return }
 	// Repeated close must not release a later owner's reservation.
-	out.repeat_kept_b = sc.ops.teardown(sc.ops.ctx, slot, &a) && slot.busy == 1
+	out.repeat_kept_b = sc.ops.teardown(sc.ops.ctx, slot, &a) && sync.atomic_load(&slot.busy) == 1
 	out.released_b = finish_explicit_teardown(sc, &b)
 	if !out.released_b { return }
-	out.repeat_b = sc.ops.teardown(sc.ops.ctx, slot, &b) && slot.busy == 0
+	out.repeat_b = sc.ops.teardown(sc.ops.ctx, slot, &b) && sync.atomic_load(&slot.busy) == 0
 	return
 }
 
@@ -578,9 +700,9 @@ launch_failure_and_missing_launcher_release_everything :: proc(t: ^testing.T) {
 	trust_child_init(&ch)
 	testing.expect_value(t, trust_prepare(&slot, &ch, launch, &fx), Op.Failed)
 	testing.expect_value(t, fx.launches, 1)
-	testing.expect(t, ch.state == .Empty && ch.fd == -1 && slot.busy == 0)
+	testing.expect(t, ch.state == .Empty && ch.fd == -1 && sync.atomic_load(&slot.busy) == 0)
 	testing.expect_value(t, trust_prepare(&slot, &ch, nil, nil), Op.Failed)
-	testing.expect_value(t, slot.busy, u32(0))
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(0))
 }
 
 @(private = "file")
@@ -604,7 +726,7 @@ expiry_scenario :: proc(sc: Scenario, fx: ^Fixture, req: []u8) -> (out: Expiry) 
 	_, out.op = sc.ops.exchange(sc.ops.ctx, slot, &ch, req, {ctx = &s, probe = probe, end_ns = tick_ns() + 3 * SECOND_NS})
 	out.stop_calls = s.calls
 	out.primary = fixture_release_complete(slot, &ch, ch.cleanup_ok)
-	if !out.primary && slot.busy == 1 && slot.retained == out.pid && slot.poisoned == 0 {
+	if !out.primary && sync.atomic_load(&slot.busy) == 1 && slot.retained == out.pid && sync.atomic_load(&slot.poisoned) == 0 {
 		recover_retained(slot, out.pid, sc.ops.drain)
 	}
 	return
@@ -633,8 +755,8 @@ expired_reservation_is_refused_and_reaped :: proc(t: ^testing.T) {
 	testing.expect_value(t, got.op, Op.Failed)
 	testing.expect_value(t, got.stop_calls, 0) // no effect happened
 	slot := &expiry_owners.slot
-	testing.expect_value(t, slot.busy, u32(0))
-	if got.primary && slot.poisoned == 0 {
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(0))
+	if got.primary && sync.atomic_load(&slot.poisoned) == 0 {
 		status: c.int
 		result := c_waitpid(got.pid, &status, WNOHANG)
 		err := c_errno_loc()^
@@ -646,9 +768,9 @@ expired_reservation_is_refused_and_reaped :: proc(t: ^testing.T) {
 // retains ownership of the channel and closes it after supervision.
 @(private = "file")
 retain_prepared_fixture :: proc(slot: ^Trust_Slot, ch: ^Trust_Child) -> bool {
-	if ch.state != .Prepared || ch.pid <= 0 || ch.fd < 0 || slot.retained != 0 || slot.busy != 1 || slot.poisoned != 0 { return false }
+	if ch.state != .Prepared || ch.pid <= 0 || ch.fd < 0 || slot.retained != 0 || sync.atomic_load(&slot.busy) != 1 || sync.atomic_load(&slot.poisoned) != 0 { return false }
 	slot.retained = ch.pid
-	slot.violation = 1 // a retained PID is a missed bound, and the latch stays
+	sync.atomic_store(&slot.violation, 1) // a retained PID is a missed bound, and the latch stays
 	ch.pid = 0
 	return true
 }
@@ -662,7 +784,7 @@ fixture_rejects_invalid_child_ownership :: proc(t: ^testing.T) {
 	ch.state = .Prepared
 	ch.fd = 0 // a valid descriptor number must not make a zero PID valid
 	testing.expect(t, !retain_prepared_fixture(&slot, &ch))
-	testing.expect(t, slot.retained == 0 && slot.violation == 0 && ch.pid == 0 && ch.fd == 0)
+	testing.expect(t, slot.retained == 0 && sync.atomic_load(&slot.violation) == 0 && ch.pid == 0 && ch.fd == 0)
 }
 
 // lifetime: these slots persist even if every bounded drain attempt misses.
@@ -688,11 +810,11 @@ native_drain_delay :: proc(ctx: rawptr) { _ = c_poll(nil, 0, 5) }
 @(private = "file")
 drain_pass :: proc(slot: ^Trust_Slot, pid: c.int, count: int, ops: Drain_Ops) -> bool {
 	for _ in 0 ..< count {
-		if slot.busy != 1 || slot.retained != pid || pid <= 0 || slot.poisoned != 0 { return false }
+		if sync.atomic_load(&slot.busy) != 1 || slot.retained != pid || pid <= 0 || sync.atomic_load(&slot.poisoned) != 0 { return false }
 		if ops.probe(ops.ctx, slot) {
-			return slot.busy == 0 && slot.retained == 0 && slot.poisoned == 0
+			return sync.atomic_load(&slot.busy) == 0 && slot.retained == 0 && sync.atomic_load(&slot.poisoned) == 0
 		}
-		if slot.busy != 1 || slot.retained != pid || slot.poisoned != 0 { return false }
+		if sync.atomic_load(&slot.busy) != 1 || slot.retained != pid || sync.atomic_load(&slot.poisoned) != 0 { return false }
 		ops.delay(ops.ctx)
 	}
 	return false
@@ -714,15 +836,15 @@ record_drain :: proc(ctx: rawptr, slot: ^Trust_Slot) -> bool {
 	if r.calls > r.limit || slot.retained != r.pid {
 		r.bad = true
 		slot.retained = 0
-		slot.busy = 1
-		slot.poisoned = 1
-		slot.violation = 1
+		sync.atomic_store(&slot.busy, 1)
+		sync.atomic_store(&slot.poisoned, 1)
+		sync.atomic_store(&slot.violation, 1)
 		return false
 	}
-	if r.calls == r.poison_at { slot.retained = 0; slot.poisoned = 1; slot.violation = 1; return false }
+	if r.calls == r.poison_at { slot.retained = 0; sync.atomic_store(&slot.poisoned, 1); sync.atomic_store(&slot.violation, 1); return false }
 	if r.calls == r.reap_at {
 		slot.retained = 0
-		if !r.leave_busy { slot.busy = 0 }
+		if !r.leave_busy { sync.atomic_store(&slot.busy, 0) }
 		return !r.false_reap
 	}
 	if r.calls != r.eintr_at { r.signals += 1 } // the supervisor signals only after a live wait
@@ -739,7 +861,7 @@ recorded_drain_overrun_is_terminal :: proc(t: ^testing.T) {
 	// lifetime: this test owns r throughout both recorded calls.
 	ops := Drain_Ops{ctx = &r, probe = record_drain, delay = record_delay}
 	testing.expect(t, !drain_pass(&slot, 42, 2, ops))
-	testing.expect(t, r.bad && r.calls == 2 && slot.busy == 1 && slot.retained == 0 && slot.poisoned == 1 && slot.violation == 1)
+	testing.expect(t, r.bad && r.calls == 2 && sync.atomic_load(&slot.busy) == 1 && slot.retained == 0 && sync.atomic_load(&slot.poisoned) == 1 && sync.atomic_load(&slot.violation) == 1)
 	recover_retained(&slot, 42, ops)
 	testing.expect_value(t, r.calls, 2)
 }
@@ -770,9 +892,9 @@ retained_drain_is_bounded_and_preserves_identity :: proc(t: ^testing.T) {
 		recover_retained(&slot, 42, ops)
 		testing.expect(t, !r.bad)
 		if reap_at == 0 {
-			testing.expect(t, r.calls == 601 && slot.busy == 1 && slot.retained == 42)
+			testing.expect(t, r.calls == 601 && sync.atomic_load(&slot.busy) == 1 && slot.retained == 42)
 		} else {
-			testing.expect(t, r.calls == reap_at && slot.busy == 0 && slot.retained == 0)
+			testing.expect(t, r.calls == reap_at && sync.atomic_load(&slot.busy) == 0 && slot.retained == 0)
 		}
 	}
 	slot := Trust_Slot{busy = 1, retained = 42}
@@ -781,7 +903,7 @@ retained_drain_is_bounded_and_preserves_identity :: proc(t: ^testing.T) {
 	ops := Drain_Ops{ctx = &r, probe = record_drain, delay = record_delay}
 	testing.expect(t, !drain_pass(&slot, 42, 200, ops))
 	recover_retained(&slot, 42, ops)
-	testing.expect(t, r.calls == 2 && !r.bad && slot.poisoned == 1 && slot.violation == 1 && slot.retained == 0 && slot.busy == 1)
+	testing.expect(t, r.calls == 2 && !r.bad && sync.atomic_load(&slot.poisoned) == 1 && sync.atomic_load(&slot.violation) == 1 && slot.retained == 0 && sync.atomic_load(&slot.busy) == 1)
 
 	lost_slot := Trust_Slot{busy = 1, retained = 42}
 	lost := Drain_Record{poison_at = 202, limit = 202, pid = 42}
@@ -789,7 +911,7 @@ retained_drain_is_bounded_and_preserves_identity :: proc(t: ^testing.T) {
 	lost_ops := Drain_Ops{ctx = &lost, probe = record_drain, delay = record_delay}
 	testing.expect(t, !drain_pass(&lost_slot, 42, 201, lost_ops))
 	recover_retained(&lost_slot, 42, lost_ops)
-	testing.expect(t, lost.calls == 202 && !lost.bad && lost_slot.busy == 1 && lost_slot.retained == 0 && lost_slot.poisoned == 1 && lost_slot.violation == 1)
+	testing.expect(t, lost.calls == 202 && !lost.bad && sync.atomic_load(&lost_slot.busy) == 1 && lost_slot.retained == 0 && sync.atomic_load(&lost_slot.poisoned) == 1 && sync.atomic_load(&lost_slot.violation) == 1)
 }
 
 @(private = "file")
@@ -810,7 +932,7 @@ retention_scenario :: proc(sc: Scenario, fx: ^Fixture) -> (out: Retention) {
 	}
 	pid := slot.retained
 	reaped := sc.ops.drain.probe(sc.ops.drain.ctx, slot)
-	out.retained = !reaped && slot.retained == pid && slot.busy == 1 && slot.poisoned == 0 && slot.violation == 1
+	out.retained = !reaped && slot.retained == pid && sync.atomic_load(&slot.busy) == 1 && sync.atomic_load(&slot.poisoned) == 0 && sync.atomic_load(&slot.violation) == 1
 	if out.retained {
 		contender := Fixture{fail_launch = true}
 		other: Trust_Child
@@ -818,7 +940,7 @@ retention_scenario :: proc(sc: Scenario, fx: ^Fixture) -> (out: Retention) {
 		result := sc.ops.prepare(sc.ops.ctx, slot, &other, &contender)
 		out.refused = result == .Failed && contender.launches == 0 &&
 			!contender.acquired.has_pid && !contender.acquired.has_fd &&
-			other.pid == 0 && other.fd == -1 && slot.retained == pid && slot.busy == 1
+			other.pid == 0 && other.fd == -1 && slot.retained == pid && sync.atomic_load(&slot.busy) == 1
 		if !out.refused {
 			fixture_rollback(sc, &contender, result, Acquisition{pid = pid, fd = ch.fd, has_pid = true, has_fd = true})
 		}
@@ -843,7 +965,7 @@ unreaped_child_keeps_its_slot_until_reaped :: proc(t: ^testing.T) {
 	testing.expect_value(t, got, Retention{true, true, true, true, true})
 	testing.expect_value(t, retained_fixture.launches, 1)
 	slot := &retained_fixture_owners.slot
-	testing.expect(t, slot.busy == 0 && slot.retained == 0 && slot.violation == 1)
+	testing.expect(t, sync.atomic_load(&slot.busy) == 0 && slot.retained == 0 && sync.atomic_load(&slot.violation) == 1)
 }
 
 // ---------------------------------------------------------------- recorded
@@ -909,7 +1031,7 @@ record_prepare :: proc(ctx: rawptr, slot: ^Trust_Slot, ch: ^Trust_Child, fx: ^Fi
 	rep := r.reports[r.prepares]
 	r.prepares += 1
 	fx.acquired = rep.got
-	if rep.result == .Ok { slot.busy = 1 }
+	if rep.result == .Ok { sync.atomic_store(&slot.busy, 1) }
 	if rep.result == .Ok || rep.got.has_pid || rep.got.has_fd {
 		ch.state, ch.pid, ch.fd, ch.prepared_ns = rep.state, rep.pid, rep.fd, tick_ns()
 	}
@@ -917,8 +1039,8 @@ record_prepare :: proc(ctx: rawptr, slot: ^Trust_Slot, ch: ^Trust_Child, fx: ^Fi
 	case .None:
 	case .Other_Retained: slot.retained = 99
 	case .Same_Retained:  slot.retained = rep.got.pid
-	case .Poisoned:       slot.poisoned = 1
-	case .Released:       slot.busy = 0
+	case .Poisoned:       sync.atomic_store(&slot.poisoned, 1)
+	case .Released:       sync.atomic_store(&slot.busy, 0)
 	}
 	return rep.result
 }
@@ -927,14 +1049,14 @@ record_prepare :: proc(ctx: rawptr, slot: ^Trust_Slot, ch: ^Trust_Child, fx: ^Fi
 @(private = "file")
 record_teardown :: proc(ctx: rawptr, slot: ^Trust_Slot, ch: ^Trust_Child) -> bool {
 	r := (^Harness_Record)(ctx)
-	if r.teardowns == 0 { r.first = {slot.busy, slot.poisoned, slot.retained, ch.pid, ch.fd, ch.state} }
+	if r.teardowns == 0 { r.first = {sync.atomic_load(&slot.busy), sync.atomic_load(&slot.poisoned), slot.retained, ch.pid, ch.fd, ch.state} }
 	r.teardowns += 1
 	if ch.state == .Empty { return true }
 	if ch.state == .Done { return ch.cleanup_ok }
 	if ch.fd >= 0 { note_close(r, ch.fd) }
 	if ch.pid != 0 { note_drain(r, ch.pid) }
 	ch.fd, ch.pid, ch.state, ch.cleanup_ok = -1, 0, .Done, true
-	slot.busy = 0
+	sync.atomic_store(&slot.busy, 0)
 	return true
 }
 
@@ -960,7 +1082,8 @@ record_probe :: proc(ctx: rawptr, slot: ^Trust_Slot) -> bool {
 	if slot != r.spare { return record_drain(&r.retained, slot) }
 	note_drain(r, slot.retained)
 	r.spare_drains += 1
-	slot.retained, slot.busy = 0, 0
+	slot.retained = 0
+	sync.atomic_store(&slot.busy, 0)
 	return true
 }
 
@@ -1050,12 +1173,12 @@ every_caller_rolls_back_exactly_what_it_acquired :: proc(t: ^testing.T) {
 			testing.expect(t, !fx.acquired.has_pid && !fx.acquired.has_fd)
 			slot := &owners.slot
 			switch row.report.conflict {
-			case .Other_Retained: testing.expect(t, slot.busy == 1 && slot.retained == 99)
-			case .Poisoned:       testing.expect(t, slot.busy == 1 && slot.poisoned == 1)
-			case .None, .Released: testing.expect(t, slot.busy == 0 && slot.retained == 0)
+			case .Other_Retained: testing.expect(t, sync.atomic_load(&slot.busy) == 1 && slot.retained == 99)
+			case .Poisoned:       testing.expect(t, sync.atomic_load(&slot.busy) == 1 && sync.atomic_load(&slot.poisoned) == 1)
+			case .None, .Released: testing.expect(t, sync.atomic_load(&slot.busy) == 0 && slot.retained == 0)
 			case .Same_Retained:  testing.expect(t, false)
 			}
-			testing.expect(t, owners.spare.busy == 0 && owners.spare.retained == 0)
+			testing.expect(t, sync.atomic_load(&owners.spare.busy) == 0 && owners.spare.retained == 0)
 		}
 	}
 }
@@ -1090,8 +1213,8 @@ an_unexpected_contender_leaves_the_holder_its_reservation :: proc(t: ^testing.T)
 			testing.expect(t, r.closes == 1 && r.closed[0] == 7)
 			testing.expect(t, r.drains == 1 && r.drained[0] == 42 && r.spare_drains == 0)
 		}
-		testing.expect(t, owners.slot.busy == 0 && owners.slot.retained == 0 && owners.slot.poisoned == 0)
-		testing.expect(t, owners.spare.busy == 0 && owners.spare.retained == 0)
+		testing.expect(t, sync.atomic_load(&owners.slot.busy) == 0 && owners.slot.retained == 0 && sync.atomic_load(&owners.slot.poisoned) == 0)
+		testing.expect(t, sync.atomic_load(&owners.spare.busy) == 0 && owners.spare.retained == 0)
 	}
 }
 
@@ -1108,7 +1231,7 @@ a_retained_child_is_not_supervised_twice :: proc(t: ^testing.T) {
 	ch: Trust_Child
 	testing.expect(t, !fixture_acquire(recorded(&r, &owners), &ch, &fx))
 	testing.expect(t, r.closes == 1 && r.drains == 0 && r.spare_drains == 0 && r.retained.calls == 1)
-	testing.expect(t, owners.slot.busy == 0 && owners.spare.busy == 0 && !fx.acquired.has_pid)
+	testing.expect(t, sync.atomic_load(&owners.slot.busy) == 0 && sync.atomic_load(&owners.spare.busy) == 0 && !fx.acquired.has_pid)
 }
 
 // Descriptor zero is a real descriptor: it is closed like any other.
@@ -1179,9 +1302,9 @@ retention_recovers_or_stays_within_its_probe_bounds :: proc(t: ^testing.T) {
 			testing.expect_value(t, r.retained.signals, row.signals)
 			testing.expect(t, !r.retained.bad && r.closes == 1 && r.closed[0] == 7 && r.spare_drains == 0)
 			slot := &owners.slot
-			testing.expect_value(t, slot.busy, row.busy)
-			testing.expect_value(t, slot.poisoned, row.poisoned)
-			testing.expect_value(t, slot.violation, u32(1)) // latched through release
+			testing.expect_value(t, sync.atomic_load(&slot.busy), row.busy)
+			testing.expect_value(t, sync.atomic_load(&slot.poisoned), row.poisoned)
+			testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1)) // latched through release
 		}
 	}
 }
@@ -1198,5 +1321,5 @@ an_unexpected_contender_is_cleaned_up_without_disturbing_the_retained_child :: p
 	testing.expect_value(t, out, Retention{accepted = true, retained = true, closed = true, primary = true})
 	testing.expect(t, r.closes == 2 && r.closed[0] == 8 && r.closed[1] == 7)
 	testing.expect(t, r.spare_drains == 1 && r.drained[0] == 43 && r.retained.calls == 3)
-	testing.expect(t, owners.slot.busy == 0 && owners.spare.busy == 0 && owners.spare.violation == 1)
+	testing.expect(t, sync.atomic_load(&owners.slot.busy) == 0 && sync.atomic_load(&owners.spare.busy) == 0 && sync.atomic_load(&owners.spare.violation) == 1)
 }

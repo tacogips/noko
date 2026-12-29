@@ -52,14 +52,20 @@ Spawn_Proc :: #type proc(ctx: rawptr, child_fd, parent_fd: c.int) -> (pid: c.int
 Trust_Slot :: struct {
 	busy:      u32,
 	mu:        sync.Mutex, // serializes signal and reap per PID
+	progress:  sync.Futex, // stable across job resets
 	retained:  c.int, // PID kept after a failed teardown
 	live:      c.int, // PID of the launched child while the launch owns it
+	signaled:  c.int, // under mu, exact owned PID after successful SIGKILL, including retention
 	poisoned:  u32, // ownership became unprovable, admission is closed for good
 	violation: u32, // a drain bound was missed
 	job:       Launch_Job,
 	job_retained: bool, // under mu, an owner missed its bound and left the job
+	owner_finishing: bool, // under mu, disposal owns the slot through finalization
 	timing:   Launch_Timing,
 	barrier_ms: [Barrier]i64, // offline acceptance and package tests only
+	probe: proc(s: ^Trust_Slot, point: Launch_Probe), // package tests only
+	probe_ctx: rawptr, // borrowed until the worker is joined, package tests only
+	reaps, job_claims, kill_calls: int, // package tests only, under mu
 }
 
 @(private)
@@ -101,6 +107,10 @@ trust_child_init :: proc(ch: ^Trust_Child) {
 // admission stays closed, and a job its owner gave up on is still disposed of.
 trust_slot_reap :: proc(s: ^Trust_Slot) -> bool {
 	sync.mutex_lock(&s.mu)
+	if s.owner_finishing {
+		sync.mutex_unlock(&s.mu)
+		return false
+	}
 	if sync.atomic_load(&s.busy) == 0 {
 		sync.mutex_unlock(&s.mu)
 		return true
@@ -113,10 +123,12 @@ trust_slot_reap :: proc(s: ^Trust_Slot) -> bool {
 		switch drain_decide(s.retained, slot_reap_pid(s, s.retained, true), false) {
 		case .Reaped:
 			s.retained = 0
+			slot_notify(s)
 		case .Poison:
 			s.retained = 0
 			sync.atomic_store(&s.poisoned, 1)
 			sync.atomic_store(&s.violation, 1)
+			slot_notify(s)
 			lost = true
 		case .Idle, .Retain, .Wait:
 			sync.mutex_unlock(&s.mu)
@@ -128,15 +140,22 @@ trust_slot_reap :: proc(s: ^Trust_Slot) -> bool {
 	// and a live owner's job are refused and stay where they are.
 	if lost || s.job_retained {
 		th, fd, step := job_claim_locked(s, true)
+		if step == .Claim {
+			s.owner_finishing = true
+			sync.mutex_unlock(&s.mu)
+			job_dispose(th, fd)
+			sync.mutex_lock(&s.mu)
+			s.owner_finishing = false
+		}
+		free := !lost && step != .Refuse && slot_free_locked(s)
 		sync.mutex_unlock(&s.mu)
-		job_dispose(th, fd) // nothing to do unless the claim was won
-		return !lost && step != .Refuse && slot_try_free(s)
+		return free
 	}
 	owns_job := sync.atomic_load(&s.job.state) != JOB_IDLE
-	sync.mutex_unlock(&s.mu)
 	// Without a retained PID or an abandoned launch a live owner holds the slot.
-	if had_retained && !owns_job { return slot_try_free(s) }
-	return false
+	free := had_retained && !owns_job && slot_free_locked(s)
+	sync.mutex_unlock(&s.mu)
+	return free
 }
 
 // Reserves the slot and starts the child before any timed session work.
@@ -144,6 +163,10 @@ trust_slot_reap :: proc(s: ^Trust_Slot) -> bool {
 trust_prepare :: proc(s: ^Trust_Slot, ch: ^Trust_Child, launch: Spawn_Proc, lctx: rawptr) -> Op {
 	if launch == nil || ch.state != .Empty || sync.atomic_load(&s.poisoned) != 0 { return .Failed }
 	if _, ok := sync.atomic_compare_exchange_strong(&s.busy, 0, 1); !ok { return .Failed }
+	sync.mutex_lock(&s.mu)
+	s.timing = Launch_Timing{admit_ns = tick_ns()}
+	s.signaled = 0
+	sync.mutex_unlock(&s.mu)
 	sv: [2]c.int
 	if c_socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) < 0 {
 		sync.atomic_store(&s.busy, 0)
@@ -179,12 +202,15 @@ trust_teardown :: proc(s: ^Trust_Slot, ch: ^Trust_Child) -> bool {
 	if ch.state == .Empty { return true }
 	if ch.state == .Done { return ch.cleanup_ok }
 	began := tick_ns()
+	sync.mutex_lock(&s.mu)
+	s.owner_finishing = true
+	s.timing.detect_ns = began // the stop that ends an exchange is detected here
+	sync.mutex_unlock(&s.mu)
 	if ch.fd >= 0 {
 		fd := ch.fd
 		ch.fd = -1
 		_ = c_close(fd)
 	}
-	timing_mark(s, &s.timing.detect_ns, began) // the stop that ends an exchange is detected here
 	timing_mark(s, &s.timing.invalidate_ns, tick_ns())
 	ok := true
 	if ch.pid != 0 {
@@ -192,18 +218,14 @@ trust_teardown :: proc(s: ^Trust_Slot, ch: ^Trust_Child) -> bool {
 		// moves the PID to the slot, a lost PID poisons it, and neither frees it.
 		pid := ch.pid
 		ch.pid = 0
+		launch_probe(s, .Teardown_Drain)
 		ok = slot_drain(s, pid, began + TRUST_CLEANUP_NS)
 	}
 	// A claimed launch also needs its worker gone before the slot is reusable.
 	if ok { ok = job_release(s, began + TRUST_CLEANUP_NS) }
-	if ok { ok = slot_try_free(s) }
-	if !ok && sync.atomic_load(&s.job.state) != JOB_IDLE {
-		job_retain(s) // the supervisor releases it once the worker finishes
-		sync.atomic_store(&s.violation, 1)
-	}
-	ch.cleanup_ns = tick_ns() - began
-	timing_mark(s, &s.timing.return_ns, began + ch.cleanup_ns)
-	ch.cleanup_ok = ok && ch.cleanup_ns <= TRUST_CLEANUP_NS
+	finished, returned := owner_finish(s, ok, began + TRUST_CLEANUP_NS)
+	ch.cleanup_ns = returned - began
+	ch.cleanup_ok = finished
 	ch.state = .Done
 	return ch.cleanup_ok
 }
@@ -270,7 +292,12 @@ trust_exchange :: proc(s: ^Trust_Slot, ch: ^Trust_Child, id: Trust_Id, req: []u8
 			sync.mutex_lock(&s.mu) // the exit wait is serialized with every signal
 			r := c_waitpid(ch.pid, &status, WNOHANG)
 			werr := c_errno_loc()^
-			if r == ch.pid && s.live == ch.pid { s.live = 0 }
+			if r == ch.pid {
+				if s.live == ch.pid { s.live = 0 }
+				// This exact wait precedes the teardown interval.
+				slot_record_reap(s, draining = false)
+				slot_notify(s)
+			}
 			sync.mutex_unlock(&s.mu)
 			if r == ch.pid {
 				ch.pid = 0
