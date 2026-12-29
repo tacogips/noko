@@ -10,6 +10,7 @@ package runhost
 import "core:mem"
 import "core:sys/posix"
 import "core:testing"
+import fp "../flowplan"
 
 @(private = "file")
 LITERAL :: `{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"go"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
@@ -465,4 +466,50 @@ catalog_start_frees_every_allocation_and_releases :: proc(t: ^testing.T) {
 		testing.expect(t, fa.live == 0)
 		testing.expect(t, f.releases == f.begins)
 	}
+}
+
+@(private = "file")
+native_catalog_probe :: proc(ctx: rawptr, d: ^Native_Dispatch, out: []u8, a: mem.Allocator) -> (int, Native_Result) {
+	f := (^Fake_Cat)(ctx)
+	page, ok := d.view.(fp.Public_Page_View)
+	if !ok || d.op != .Public_Page || !d.live(d.live_ctx) || f.releases != 2 ||
+	   page.url != "https://example.org/" || !native_host_allowed(d.grant, "example.org") ||
+	   d.grant.providers != {} {return 0, .Refused}
+	return copy(out, `{"scope":"page","untrusted":true}`), .Ok
+}
+
+@(test)
+native_catalog_requires_an_adapter_and_stays_local :: proc(t: ^testing.T) {
+	source := `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"read","kind":"native","native":{"op":"public.page","url":"https://example.org/"}}],"steps":[{"id":"s","nodeId":"seed"},{"id":"r","nodeId":"read"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"r"}}]}`
+	ad, problem := admit_catalog_source(transmute([]u8)source, {}, false, true, context.allocator)
+	if !testing.expect_value(t, problem, "") {return}
+	defer admitted_release(&ad)
+	tmpl: [posix.PATH_MAX + 1]u8
+	store := fixture_store(t, &tmpl, "/rh-native-XXXXXX")
+	req, syntax := parse_request("run", {"--store", store, "--run-id", "98", "--catalog-snapshot", TOKEN_T3,
+		"--public-page", "example.org", "--authorize-launch"})
+	if !testing.expect_value(t, syntax, Parse_Kind.Ok) {return}
+	f := Fake_Cat{source = transmute([]u8)source, coord = req.snapshot, revision = ad.revision,
+		instance = ad.instance, release_ok = true}
+	host := fake_host(&f)
+	c := Cat_Run_Ctx{cat = &f}
+	p := cat_platform(&c)
+	out: Report
+	testing.expect(t, !catalog_launch_request_valid(req))
+	http: Http_Input
+	testing.expect_value(t, execute_with_host(req, p, &host, context.allocator, &out, nil, typed = &http), 2)
+	testing.expect_value(t, f.begins, 0)
+	testing.expect_value(t, execute_catalog(req, &host, p, context.allocator, &out), 1)
+	testing.expect(t, report_code(&out) == "denied" && f.revals == 0 && f.releases == 1)
+	p.public_native = {fp.PUBLIC_NATIVE_VERSION, &f, proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> ([32]u8, bool) {return [32]u8{0 = 1}, true},
+		native_catalog_probe, proc(ctx: rawptr, state: ^Native_Cancel) {}}
+	code := execute_catalog(req, &host, p, context.allocator, &out)
+	testing.expectf(t, code == 0 && out.kind == .View_Report && out.view.terminal.cause == .Succeeded,
+		"native start exit %d code %s", code, report_code(&out))
+	testing.expect_value(t, f.releases, 2)
+	status, kind := parse_request("status", {"--store", store, "--run-id", "98"})
+	if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
+	p.public_native = {}
+	testing.expect_value(t, execute(status, p, context.allocator, &out), 0)
+	testing.expect(t, out.view.has_snapshot && out.view.receipt_count == 2 && out.view.terminal.cause == .Succeeded)
 }

@@ -192,7 +192,11 @@ catalog_workflow_run :: proc(tail: []string) -> int {
   inputs = ph.input_view(&req.inputs),
  }
  host := runhost.Catalog_Host{ctx = &state, begin = catalog_run_begin, revalidate = catalog_run_revalidate, release = catalog_run_release}
- code := runhost.catalog_main(req, &host)
+ // lifetime: cfg outlives the catalog host and its worker pool.
+ cfg: Public_Workflow_Config
+ adapter := public_workflow_adapter(&cfg)
+ defer public_workflow_config_release(&cfg)
+ code := runhost.catalog_main(req, &host, adapter)
  // The host releases after publication. An early return leaves the abort here.
  if state.opened { _ = catalog_run_release(&state) }
  if state.retained { _ = catalog_run_close_owner(&state) }

@@ -1,0 +1,137 @@
+package runhost
+
+import "core:crypto/sha2"
+import fpl "../flowplan"
+import "core:strings"
+import "core:time"
+import "core:mem"
+
+// An adapter is provided only by the local CLI. identity returns the current
+// nonsecret configuration commitment and validates the slot's credential handle.
+// run borrows this dispatch and its output storage for one physical job.
+Native_Adapter :: struct {
+	version: u32,
+	ctx: rawptr,
+	identity: proc(ctx: rawptr, op: fpl.Native_Op, view: fpl.Native_View) -> ([32]u8, bool),
+	run: proc(ctx: rawptr, work: ^Native_Dispatch, out: []u8, allocator: mem.Allocator) -> (int, Native_Result),
+	cancel: proc(ctx: rawptr, state: ^Native_Cancel),
+}
+
+// Connector-owned state is initialized before the worker starts. The stop
+// callback can access it until the pool has physically joined the worker.
+Native_Cancel :: distinct [8]u64
+Native_Result :: enum u8 {Refused, Ok, Failed, Stopped}
+
+Native_Dispatch :: struct {
+	op: fpl.Native_Op,
+	view: fpl.Native_View,
+	grant: ^Native_Grant,
+	deadline: time.Tick,
+	live_ctx: rawptr,
+	live: proc(ctx: rawptr) -> bool,
+	cancel: ^Native_Cancel,
+}
+
+@(private)
+native_blocked :: proc(host: string, blocks: []string) -> bool {
+	canonical: [253]u8
+	domain, ok := fpl.public_dns_name(host, &canonical)
+	if !ok {return true}
+	for block in blocks {
+		buf: [253]u8
+		name, valid := fpl.public_dns_name(block, &buf, true)
+		if !valid || domain == name {return true}
+		if len(domain) > len(name) && domain[len(domain)-len(name)-1] == '.' && strings.has_suffix(domain, name) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, ok: bool) {
+	adapter := s.platform.public_native
+	if adapter.version != fpl.PUBLIC_NATIVE_VERSION || adapter.identity == nil || adapter.run == nil || adapter.cancel == nil {
+		return {}, false
+	}
+	plan := &s.admitted.handle
+	sum, known := fpl.summary(plan)
+	if !known || sum.natives == 0 || sum.natives != s.admitted.natives || s.plan == nil ||
+	   s.plan.versioned != int(sum.natives) || s.plan.plugins != 0 {return {}, false}
+	providers: bit_set[fpl.Public_Provider; u8]
+	pages := false
+	count: u32
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	for i in 0..<sum.steps {
+		step, found := fpl.step(plan, fpl.Step_Index(i))
+		node, has_node := fpl.node(plan, step.node)
+		if !found || !has_node || step.role != .Ordinary || step.route == .Fanout ||
+		   s.plan.steps[i].node != u32(step.node) {return {}, false}
+		encoded := s.plan.nodes[step.node].kind
+		if node.kind != .Native {
+			if encoded == .Plugin {return {}, false}
+			continue
+		}
+		op, view, typed := fpl.native(plan, step.node)
+		if !typed || encoded != .Plugin || s.plan.nodes[step.node].repeatable {return {}, false}
+		switch scoped in view {
+		case fpl.Public_Search_View:
+			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}
+		case fpl.Public_Page_View:
+			pages = true
+			page := scoped
+			host, valid := fpl.public_page_authority(page.url)
+			if !valid || !native_host_allowed(grant, host) || native_blocked(host, page.blocked_hosts[:page.blocked_count]) {
+				return {}, false
+			}
+		}
+		id, valid := adapter.identity(adapter.ctx, op, view)
+		if !valid || id == {} {return {}, false}
+		sha2.update(&hash, id[:])
+		count += 1
+	}
+	if count != sum.natives || providers != grant.providers || pages != (grant.host_count != 0) {
+		return {}, false
+	}
+	sha2.final(&hash, identity[:])
+	return identity, true
+}
+
+@(private)
+native_admit :: proc(s: ^Session) -> bool {
+	grant, selected := native_selectors(s.req.native)
+	if !selected {return false}
+	id, ok := native_config(s, &grant)
+	if !ok {return false}
+	s.native_grant = grant
+	s.native_identity = id
+	return true
+}
+
+@(private)
+native_seal :: proc(s: ^Session, legacy: [32]u8) -> [32]u8 {
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	catalog_launch_hash_text(&hash, "noko-native-grant-1")
+	catalog_launch_hash_number(&hash, u64(s.platform.public_native.version))
+	provider_count: u64
+	names := fpl.PUBLIC_PROVIDER_NAMES
+	for i in 1..<len(names) {
+		if fpl.Public_Provider(i) in s.native_grant.providers {provider_count += 1}
+	}
+	catalog_launch_hash_number(&hash, provider_count)
+	for name, i in names {
+		if fpl.Public_Provider(i) in s.native_grant.providers {catalog_launch_hash_text(&hash, name)}
+	}
+	catalog_launch_hash_number(&hash, u64(s.native_grant.host_count))
+	for i in 0..<s.native_grant.host_count {
+		catalog_launch_hash_text(&hash, string(s.native_grant.hosts[i][:s.native_grant.lengths[i]]))
+	}
+	prior := legacy
+	sha2.update(&hash, prior[:])
+	sha2.update(&hash, s.native_identity[:])
+	out: [32]u8
+	sha2.final(&hash, out[:])
+	return out
+}

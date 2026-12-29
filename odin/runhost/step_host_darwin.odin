@@ -19,6 +19,7 @@ Step_Hosts :: struct {
 	records: [fr.MAX_CONCURRENCY]^Records_Slot,
 	git:    Git_Host,
 	plugins: [fr.MAX_CONCURRENCY]^Plugin_Slot,
+	native: [fr.MAX_CONCURRENCY]Native_Slot,
 	calls:  [fr.MAX_CONCURRENCY]^Call_Slot,
 }
 
@@ -46,6 +47,7 @@ step_worker :: proc(s: ^Session, slot: int, kind: fr.Node_Kind, key: rs.Key) -> 
 		if !git_prepare(s, slot, key) {return {}, false}
 		return {ctx = s.steps.git.slots[slot], run = git_work}, true
 	case .Plugin:
+		if s.is_native {return native_prepare(s, slot, key.ticket)}
 		if !plugin_prepare(s, slot, key.ticket) {return {}, false}
 		return {ctx = s.steps.plugins[slot], run = plugin_work}, true
 	case .Workflow:

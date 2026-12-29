@@ -258,7 +258,7 @@ effect_pool_stopped :: proc(pool: ^Effect_Pool) -> bool {
 // A zero drain forces at once. The token must be the one the begin returned.
 // The pool flag and every other job stay untouched.
 effect_pool_stop_job :: proc(pool: ^Effect_Pool, job: ^Job, token, drain_ms: u64) -> Stop_Result {
-	if pool == nil || pool.rn == nil {
+	if pool == nil || pool.rn == nil || job == nil || job.owner != pool.rn {
 		return .Bad_Request
 	}
 	return job_request_stop(job, token, pool_now(&pool.rc), drain_ms)

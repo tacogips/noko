@@ -120,7 +120,8 @@ admit_url :: proc(raw: string, allocator := context.allocator) -> (string, Statu
 	}
 	if w.over {return "", .Refused_Url}
 	out, err := strings.clone(string(buf[:w.n]), allocator)
-	return out, .Ok if err == nil else .Memory
+	if err != nil {return "", .Memory}
+	return out, .Ok
 }
 
 @(private)

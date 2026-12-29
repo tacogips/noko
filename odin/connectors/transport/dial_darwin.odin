@@ -136,6 +136,7 @@ connect_to :: proc(ctx: ^Hop_Ctx, a: Address, port: u16, deadline: i64) -> (net.
 @(private)
 dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, http.Error, http.Phase) {
 	ctx := (^Hop_Ctx)(user)
+	if !admission_live(ctx.admission) {return refuse(ctx, .Cancelled, .Cancelled)}
 	a, aok := authority_of(t.tls, t.host, t.port)
 	if !aok {return refuse(ctx, .Invalid_Request, .Invalid_Input)}
 	deadline := now_ns() + i64(l.connect)

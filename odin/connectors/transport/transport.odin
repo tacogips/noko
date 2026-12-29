@@ -168,7 +168,15 @@ normalize :: proc(l: Limits) -> (Limits, bool) {
 	return r, true
 }
 
+// An optional revocable admission check for a synchronous request. The
+// callback and context are borrowed through perform and used on its thread.
+Live_Admission :: struct {
+	ctx: rawptr,
+	allowed: proc(ctx: rawptr) -> bool,
+}
+
 Request :: struct {
+	admission: Live_Admission,
 	method:          http.Method,
 	url:             string, // https://host/path?query; never put a secret here
 	headers:         []http.Field,
@@ -298,6 +306,7 @@ download :: proc(c: ^Client, r: Request, path: string, replace := false, probe: 
 // State of one exchange; also the dialer's and the client callbacks' user.
 @(private)
 Hop_Ctx :: struct {
+	admission: Live_Admission,
 	client:      ^Client,
 	cancel:      ^Cancel,
 	total_end:   i64, // monotonic ns
@@ -326,13 +335,18 @@ now_ns :: proc "contextless" () -> i64 {
 	return time.tick_now()._nsec
 }
 
+@(private)
+admission_live :: proc(a: Live_Admission) -> bool {
+	return a.allowed == nil || a.allowed(a.ctx)
+}
+
 // The clock of the pinned client's guard: it jumps past every deadline once the
 // caller cancelled or the total time ended, so the guard shuts the socket down.
 @(private)
 hop_clock :: proc(user: rawptr) -> i64 {
 	c := (^Hop_Ctx)(user)
 	now := now_ns()
-	if is_cancelled(c.cancel) || now >= c.total_end {return max(i64)}
+	if is_cancelled(c.cancel) || now >= c.total_end || !admission_live(c.admission) {return max(i64)}
 	return now
 }
 
@@ -533,7 +547,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 		}
 	}
 	if r.idempotency_key != "" && !valid_value(r.idempotency_key) {return {}, {code = .Invalid_Request}}
-	if is_cancelled(r.cancel) {return {}, {code = .Cancelled}}
+	if is_cancelled(r.cancel) || !admission_live(r.admission) {return {}, {code = .Cancelled}}
 
 	// The Authorization value is built once and zeroed by the client allocator.
 	credential_value: string
@@ -553,6 +567,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 	ctx.client, ctx.cancel, ctx.limits = c, r.cancel, limits
 	ctx.total_end = now_ns() + i64(limits.total)
 	ctx.gzip, ctx.whole = r.gzip, r.whole
+	ctx.admission = r.admission
 	ctx.file, ctx.stream, ctx.stream_user = file, r.stream, r.stream_user
 	ctx.follow = limits.redirects > 0
 	ctx.repeatable = r.method == .GET || r.method == .HEAD || r.idempotency_key != "" || r.repeatable
@@ -574,7 +589,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 
 		hop_loop: for {
 			failure.hops = hops
-			if is_cancelled(r.cancel) {return fail(failure, .Cancelled, sent)}
+			if is_cancelled(r.cancel) || !admission_live(r.admission) {return fail(failure, .Cancelled, sent)}
 			now := now_ns()
 			if now >= ctx.total_end {return fail(failure, .Timeout, sent)}
 			if file >= 0 && !part_reset(file) {return fail(failure, .File, sent)}

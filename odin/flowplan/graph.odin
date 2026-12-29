@@ -18,6 +18,7 @@ Node_Kind :: enum u8 {
 	Container = 9,
 	Workflow = 10,
 	Git     = 11,
+	Native  = 12,
 }
 Step_Role :: enum u8 {Ordinary, Worker, Join}
 Route_Kind :: enum u8 {Finish, Local, Branch, Fanout}
@@ -144,6 +145,7 @@ node_kind :: proc(s: ^Schema, token: u32) -> Node_Kind {
 	case "container": return .Container
 	case "workflow": return .Workflow
 	case "git": return .Git
+	case "native": return .Native
 	}
 	unreachable()
 }

@@ -1,0 +1,139 @@
+#+build darwin
+package main
+
+import "core:crypto/sha2"
+import "core:mem"
+import "core:os"
+import fp "../../flowplan"
+import rh "../../runhost"
+import public "../../connectors/publicworkflow"
+import secret "../../connectors/secret"
+import transport "../../connectors/transport"
+
+// These nonsecret local settings authorize the named account explicitly.
+// Missing settings leave the authenticated provider unavailable.
+@(private)
+Public_Workflow_Config :: struct {
+	model, account, policy: string,
+	approved: bit_set[fp.Public_Credential; u8],
+	allocator: mem.Allocator,
+}
+
+@(private)
+public_workflow_adapter :: proc(cfg: ^Public_Workflow_Config) -> rh.Native_Adapter {
+	a := context.allocator
+	cfg.allocator = a
+	cfg.model = os.get_env("NOKO_PUBLIC_SEARCH_MODEL", a)
+	cfg.account = os.get_env("NOKO_PUBLIC_SEARCH_ACCOUNT", a)
+	cfg.policy = os.get_env("NOKO_PUBLIC_SEARCH_POLICY_GENERATION", a)
+	if cfg.model != "" && cfg.account != "" && cfg.policy != "" {
+		handle := os.get_env("NOKO_PUBLIC_SEARCH_CREDENTIAL", a)
+		defer delete(handle, a)
+		for name, i in fp.PUBLIC_CREDENTIAL_NAMES {
+			if handle == name {cfg.approved += {fp.Public_Credential(i)}}
+		}
+	}
+	return {fp.PUBLIC_NATIVE_VERSION, cfg, public_workflow_identity, public_workflow_run, public_workflow_cancel}
+}
+
+@(private)
+public_workflow_config_release :: proc(cfg: ^Public_Workflow_Config) {
+	if cfg.allocator.procedure == nil {return}
+	delete(cfg.model, cfg.allocator)
+	delete(cfg.account, cfg.allocator)
+	delete(cfg.policy, cfg.allocator)
+	cfg^ = {}
+}
+
+@(private)
+public_workflow_identity :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> (id: [32]u8, ok: bool) {
+	cfg := (^Public_Workflow_Config)(ctx)
+	if cfg == nil {return {}, false}
+	hash: sha2.Context_256
+	sha2.init_256(&hash)
+	tag := [1]u8{u8(op)}
+	sha2.update(&hash, tag[:])
+	if search, typed := view.(fp.Public_Search_View); typed {
+		authenticated := false
+		for p in search.providers {if p == .OpenRouter_Exa {authenticated = true}}
+		if authenticated {
+			names := fp.PUBLIC_CREDENTIAL_NAMES
+			for text in ([4]string{cfg.account, cfg.model, cfg.policy, names[int(search.credential)]}) {
+				if len(text) > 4096 {return {}, false}
+				length := [2]u8{u8(len(text)>>8), u8(len(text))}
+				sha2.update(&hash, length[:])
+				sha2.update(&hash, transmute([]u8)text)
+			}
+			flag := [1]u8{u8(search.credential in cfg.approved)}
+			sha2.update(&hash, flag[:])
+		}
+	}
+	sha2.final(&hash, id[:])
+	return id, true
+}
+
+@(private)
+public_workflow_secret :: proc(ctx: rawptr, handle: fp.Public_Credential, a: mem.Allocator) -> secret.Secret {
+	cfg := (^Public_Workflow_Config)(ctx)
+	if handle not_in cfg.approved {return nil}
+	names := fp.PUBLIC_CREDENTIAL_NAMES
+	text, exists := os.lookup_env_alloc(names[int(handle)], a)
+	if !exists {return nil}
+	defer {
+		if len(text) != 0 {mem.zero_explicit(raw_data(text), len(text))}
+		delete(text, a)
+	}
+	if len(text) > 8192 || !secret.visible(text) {return nil}
+	token, _ := secret.make_secret(text, a)
+	return token
+}
+
+#assert(size_of(transport.Cancel) <= size_of(rh.Native_Cancel))
+#assert(align_of(transport.Cancel) <= align_of(rh.Native_Cancel))
+
+@(private)
+public_workflow_cancel :: proc(ctx: rawptr, state: ^rh.Native_Cancel) {
+	transport.cancel((^transport.Cancel)(state))
+}
+
+@(private)
+public_workflow_live :: proc(ctx: rawptr) -> bool {
+	job := (^rh.Native_Dispatch)(ctx)
+	return job.live(job.live_ctx)
+}
+
+@(private)
+public_workflow_host :: proc(ctx: rawptr, host: string) -> bool {
+	return rh.native_host_allowed((^rh.Native_Dispatch)(ctx).grant, host)
+}
+
+@(private)
+public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a: mem.Allocator) -> (int, rh.Native_Result) {
+	rights := public.Authority{job, public_workflow_live, public_workflow_host, (^transport.Cancel)(job.cancel), job.deadline}
+	cfg := (^Public_Workflow_Config)(ctx)
+	n: int
+	code: public.Result
+	switch view in job.view {
+	case fp.Public_Search_View:
+		if job.op != .Public_Search {return 0, .Refused}
+		n, code = public.search(view, job.grant.providers, rights, {cfg, public_workflow_secret, cfg.model, cfg.approved}, out, a)
+	case fp.Public_Page_View:
+		if job.op != .Public_Page {return 0, .Refused}
+		n, code = public.page(view, rights, out, a)
+	}
+	switch code {
+	case .Ok: return n, .Ok
+	case .Stopped: return 0, .Stopped
+	case .Failed: return 0, .Failed
+	}
+	return 0, .Refused
+}
+
+@(private)
+public_workflow_process_main :: proc(verb: string, tail: []string) -> int {
+	// lifetime: cfg outlives every worker through process_main's pool join.
+	cfg: Public_Workflow_Config
+	adapter := public_workflow_adapter(&cfg)
+	defer public_workflow_config_release(&cfg)
+	return rh.process_main(verb, tail, state_route_link(), adapter)
+}

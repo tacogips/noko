@@ -5,7 +5,7 @@ import "../agentaccess"
 Summary :: struct {
 	id: string,
 	entry: Step_Index,
-	nodes, steps, edges, parameters, dependencies, agents, commands, plugins: u32,
+	nodes, steps, edges, parameters, dependencies, agents, commands, plugins, natives: u32,
 	max_issues: u32,
 	explicit_limit: bool,
 	revision, instance: [32]u8,
@@ -94,6 +94,7 @@ summary :: proc(p: ^Plan) -> (v: Summary, ok: bool) {
 		if g.nodes[st.node].kind == .Agent {v.agents += 1}
 		if g.nodes[st.node].kind == .Command {v.commands += 1}
 		if g.nodes[st.node].kind == .Plugin {v.plugins += 1}
+		if g.nodes[st.node].kind == .Native {v.natives += 1}
 	}
 	return v,true
 }

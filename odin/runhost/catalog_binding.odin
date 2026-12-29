@@ -7,6 +7,7 @@ package runhost
 
 import rs "../runstate"
 
+BINDING_MAGIC_CATALOG_NATIVE :: "NOKONAT1"
 BINDING_MAGIC_CATALOG :: "NOKOCAT1"
 BINDING_MAGIC_CATALOG_MODEL :: "NOKOCAT2"
 BINDING_MAGIC_CATALOG_PROFILE :: "NOKOCAT3"
@@ -99,11 +100,16 @@ catalog_binding_kind :: proc(bytes: []u8) -> Binding_Kind {
 		return .Invalid
 	}
 	switch string(bytes[:8]) {
-	case BINDING_MAGIC_CATALOG: return .Ordinary
+	case BINDING_MAGIC_CATALOG, BINDING_MAGIC_CATALOG_NATIVE: return .Ordinary
 	case BINDING_MAGIC_CATALOG_MODEL: return .Model
 	case BINDING_MAGIC_CATALOG_PROFILE: return .Profile
 	}
 	return .Invalid
+}
+
+@(private)
+catalog_native_binding :: proc(bytes: []u8) -> bool {
+	return len(bytes) == BINDING_BYTES && string(bytes[:8]) == BINDING_MAGIC_CATALOG_NATIVE
 }
 
 // Envelope decode of the three catalog magics only, with an unmonitored
@@ -116,6 +122,11 @@ decode_binding_catalog :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8,
 	h, b, fp, dok := decode_binding_body(bytes)
 	if !dok || h.monitored {
 		return {}, {}, {}, false
+	}
+	if catalog_native_binding(bytes) {
+		if h.dynamic_items {return {}, {}, {}, false}
+		h.commands = true
+		if !rs.header_valid(h) {return {}, {}, {}, false}
 	}
 	return h, b, fp, true
 }
@@ -130,8 +141,9 @@ binding_kind_any :: proc(bytes: []u8) -> Binding_Kind {
 
 // SHA-256 over the ASCII tag, magic, snapshot bytes, revision, instance and the
 // underlying 32-byte route policy digest, in that order.
-catalog_policy_digest :: proc(kind: Binding_Kind, c: Catalog_Coord, revision, instance, base: [32]u8) -> (out: [32]u8, ok: bool) {
-	magic := catalog_magic(kind)
+catalog_policy_digest :: proc(kind: Binding_Kind, c: Catalog_Coord, revision, instance, base: [32]u8, native := false) -> (out: [32]u8, ok: bool) {
+	if native && kind != .Ordinary {return {}, false}
+	magic := BINDING_MAGIC_CATALOG_NATIVE if native else catalog_magic(kind)
 	if len(magic) != 8 {
 		return {}, false
 	}
@@ -153,8 +165,13 @@ catalog_policy_digest :: proc(kind: Binding_Kind, c: Catalog_Coord, revision, in
 
 // Same fixed layout as every other binding. The header policy must already be
 // the catalog policy.
-build_binding_catalog :: proc(kind: Binding_Kind, header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
-	magic := catalog_magic(kind)
+build_binding_catalog :: proc(kind: Binding_Kind, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, native := false) -> ([BINDING_BYTES]u8, bool) {
+	header := header
+	if native {
+		if kind != .Ordinary || !header.commands || header.monitored || header.dynamic_items || !rs.header_valid(header) {return {}, false}
+		header.commands = false
+	}
+	magic := BINDING_MAGIC_CATALOG_NATIVE if native else catalog_magic(kind)
 	if len(magic) != 8 {
 		return {}, false
 	}
@@ -185,7 +202,7 @@ catalog_binding_policy_rule :: proc(bytes: []u8, snapshot: []u8, revision, insta
 	}
 	for rule in ([2]Access_Rule{.Node_Access_V2, .Locked_V1}) {
 		base := policy_digest(fp, boot, h.limit, h.start_ms, h.deadline_ms, h.stall_ms, rule)
-		want, wok := catalog_policy_digest(kind, c, revision, instance, base)
+		want, wok := catalog_policy_digest(kind, c, revision, instance, base, catalog_native_binding(bytes))
 		if wok && want == h.identity.policy {
 			return rule, true
 		}

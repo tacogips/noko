@@ -23,6 +23,7 @@ kind_rules :: proc "contextless" (k: Node_Kind) -> Kind_Rules {
 	case .Records:        return {input = true, join = true, gated = true, bound = 65536}
 	case .Git:            return {input = true, join = true, gated = true, bound = 65536}
 	case .Plugin:         return {input = true, join = true, gated = true, bound = 65536}
+	case .Native:         return {gated = true, bound = 65536}
 	case .Workflow:       return {input = true, join = true, gated = true, bound = 65536}
 	}
 	return {}
@@ -47,6 +48,7 @@ KIND_NAMES := [?]string{
 	"git",
 	"plugin",
 	"workflow",
+	"native",
 }
 
 @(private)
@@ -59,6 +61,7 @@ schema_kind_member :: proc(s: ^Schema, name: string, value: u32) -> bool {
 	case "records": return schema_records(s, value)
 	case "git": return schema_git(s, value)
 	case "plugin": return schema_plugin(s, value)
+	case "native": return schema_native(s, value)
 	case "workflow": return schema_workflow(s, value)
 	}
 	return false
@@ -74,6 +77,7 @@ lower_kind :: proc(p: ^Preparation, b: ^Backing, node: int, obj: u32) -> Diagnos
 	case .Records: return lower_records(p, b, node, obj)
 	case .Git: return lower_git(p, b, node, obj)
 	case .Plugin: lower_plugin(p, b, node, obj)
+	case .Native: return lower_native(p, b, node, obj)
 	case .Workflow: lower_workflow(p, b, node, obj)
 	}
 	return {}
