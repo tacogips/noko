@@ -16,7 +16,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
+import check_modes
 from schedules.check import Box, agent_workflow, compact, private, require, routine_create, wait_until
 import services_agent
 
@@ -756,7 +758,7 @@ def exercise(root, binary, driver, parent=None, names=()):
 
 
 
-def proofs_and_replay(run, work, check_modes):
+def proofs_and_replay(run, work):
     """Replay each recorded operation and reject both seeded defects."""
     package = ROOT / "odin/topicjobs"
     source = package / "jobs.qnt"

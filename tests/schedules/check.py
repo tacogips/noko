@@ -607,7 +607,7 @@ def main():
                  f"-define:SCHEDULES_MUTANT={mutant}", f"-out:{bad}"])
             run("replay-rejects-" + mutant, [bad, named[rejected]], replay=(named[rejected], field))
 
-        topic_jobs_check.proofs_and_replay(run, work, check_modes)
+        topic_jobs_check.proofs_and_replay(run, work)
 
     def units():
         sources = sorted(PKG.glob("*_test.odin"))
