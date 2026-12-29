@@ -55,6 +55,7 @@ Trust_Slot :: struct {
 	progress:  sync.Futex, // stable across job resets
 	retained:  c.int, // PID kept after a failed teardown
 	live:      c.int, // PID of the launched child while the launch owns it
+	signaled:  c.int, // under mu, exact owned PID after successful SIGKILL, including retention
 	poisoned:  u32, // ownership became unprovable, admission is closed for good
 	violation: u32, // a drain bound was missed
 	job:       Launch_Job,
@@ -164,6 +165,7 @@ trust_prepare :: proc(s: ^Trust_Slot, ch: ^Trust_Child, launch: Spawn_Proc, lctx
 	if _, ok := sync.atomic_compare_exchange_strong(&s.busy, 0, 1); !ok { return .Failed }
 	sync.mutex_lock(&s.mu)
 	s.timing = Launch_Timing{admit_ns = tick_ns()}
+	s.signaled = 0
 	sync.mutex_unlock(&s.mu)
 	sv: [2]c.int
 	if c_socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) < 0 {

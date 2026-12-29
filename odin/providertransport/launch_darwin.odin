@@ -122,7 +122,7 @@ barrier :: proc(s: ^Trust_Slot, point: Barrier) {
 		for ms > 0 && tick_ns() < end {
 			if acknowledged {
 				sample := sync.atomic_load(&s.progress)
-				slot_wait(s, sample, end, ms * MS_TO_NS)
+				slot_wait(s, sample, end, MS_TO_NS)
 			} else {
 				_ = c_poll(nil, 0, 1)
 			}
@@ -182,10 +182,10 @@ slot_reap_pid :: proc(s: ^Trust_Slot, pid: c.int, kill: bool) -> Reap {
 		return .Reaped
 	}
 	if r < 0 { return .Live if c_errno_loc()^ == EINTR else .Lost }
-	if kill {
+	if kill && s.signaled != pid {
 		if s.timing.kill_ns == 0 { s.timing.kill_ns = tick_ns() }
 		when ODIN_TEST { s.kill_calls += 1 }
-		_ = c_kill(pid, SIGKILL) // an error is reconciled by the next exact wait
+		if c_kill(pid, SIGKILL) == 0 { s.signaled = pid }
 	}
 	return .Live
 }
@@ -193,6 +193,7 @@ slot_reap_pid :: proc(s: ^Trust_Slot, pid: c.int, kill: bool) -> Reap {
 // Caller holds s.mu. Preserve the actual consuming wait's time.
 @(private)
 slot_record_reap :: proc(s: ^Trust_Slot, draining := true) {
+	s.signaled = 0
 	if draining && s.timing.reap_ns == 0 { s.timing.reap_ns = tick_ns() }
 	when ODIN_TEST { s.reaps += 1 }
 }
@@ -299,7 +300,7 @@ free_decide :: proc(retained, live: c.int, job_retained, poisoned, job_idle: boo
 // waited and signaled inside one critical section, so two drainers never wait
 // the same PID twice.
 @(private)
-slot_drain_live :: proc(s: ^Trust_Slot, end_ns: i64) -> bool {
+slot_drain_live :: proc(s: ^Trust_Slot, end_ns: i64, owner_abort := false) -> bool {
 	retry := false
 	for {
 		sample := sync.atomic_load(&s.progress)
@@ -322,7 +323,18 @@ slot_drain_live :: proc(s: ^Trust_Slot, end_ns: i64) -> bool {
 			s.retained = pid
 			sync.atomic_store(&s.violation, 1)
 		}
-		if step == .Reaped || step == .Poison || step == .Retain { slot_notify(s) }
+		if step != .Wait {
+			released := false
+			when ODIN_TEST {
+				if owner_abort {
+					// Publish exact drain and the end of the fixture hold in one wakeup.
+					hold := &s.job.held[.After_Spawn]
+					_, released = sync.atomic_compare_exchange_strong(hold, POST_SPAWN_ARMED, 0)
+					if !released { _, released = sync.atomic_compare_exchange_strong(hold, POST_SPAWN_ENTERED, 0) }
+				}
+			}
+			if step != .Idle || released { slot_notify(s) }
+		}
 		clean := s.retained == 0 && sync.atomic_load(&s.poisoned) == 0
 		sync.mutex_unlock(&s.mu)
 		switch step {
@@ -708,16 +720,15 @@ launch_drain_abort :: proc(st: ^State) -> bool {
 	sync.mutex_lock(&s.mu)
 	s.owner_finishing = true
 	tm := s.timing
-	already_drained := n.reservation.active && !n.reservation.transferred &&
-		j.guard_drained && sync.atomic_load(&j.abort) == 0 &&
-		sync.atomic_load(&j.done) != 0 && s.live == 0 && s.retained == 0 &&
-		sync.atomic_load(&s.poisoned) == 0 && tm.detect_ns > 0 &&
-		tm.invalidate_ns >= tm.detect_ns && tm.reap_ns >= tm.invalidate_ns &&
+	drained := sync.atomic_load(&j.done) != 0 && s.live == 0 && s.retained == 0 &&
+		sync.atomic_load(&s.poisoned) == 0 && tm.detect_ns > 0 && tm.invalidate_ns >= tm.detect_ns
+	already_drained := drained && n.reservation.active && !n.reservation.transferred &&
+		j.guard_drained && sync.atomic_load(&j.abort) == 0 && tm.reap_ns >= tm.invalidate_ns &&
 		tm.worker_done_ns >= tm.reap_ns && cleanup_in_time(tm.worker_done_ns, tm.detect_ns + TRUST_CLEANUP_NS)
 	sync.mutex_unlock(&s.mu)
-	if already_drained {
+	if drained {
 		disposed := job_release(s, tm.detect_ns + TRUST_CLEANUP_NS)
-		ok, _ := owner_finish(s, disposed, tm.detect_ns + TRUST_CLEANUP_NS, true)
+		ok, _ := owner_finish(s, disposed, tm.detect_ns + TRUST_CLEANUP_NS, already_drained)
 		if !ok { st.facts.cleanup_failed = true }
 		n.reservation.active = false
 		return ok
@@ -735,14 +746,7 @@ launch_drain_abort :: proc(st: ^State) -> bool {
 	ok := false
 	for {
 		sample := sync.atomic_load(&s.progress)
-		clean := slot_drain_live(s, end)
-		when ODIN_TEST {
-			hold := &j.held[.After_Spawn]
-			if _, released := sync.atomic_compare_exchange_strong(hold, POST_SPAWN_ARMED, 0); !released {
-				if _, entered := sync.atomic_compare_exchange_strong(hold, POST_SPAWN_ENTERED, 0); entered { slot_notify(s) }
-			}
-		}
-		if !clean { break }
+		if !slot_drain_live(s, end, owner_abort = true) { break }
 		if sync.atomic_load(&j.done) != 0 {
 			ok = job_release(s, end)
 			break
@@ -789,6 +793,7 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 	j := &s.job
 	sync.mutex_lock(&s.mu)
 	s.timing = Launch_Timing{admit_ns = tick_ns()}
+	s.signaled = 0
 	job_reset_locked(j)
 	j.gen = gen
 	j.startup_end = end_ns

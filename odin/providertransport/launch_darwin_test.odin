@@ -2101,6 +2101,7 @@ retained_at_deadline_case :: proc(t: ^testing.T, slot: ^Trust_Slot, fx: ^Fx, pro
 	// The exact wait precedes the signal, so an expired deadline always retains.
 	testing.expect(t, !slot_drain_live(slot, 0))
 	testing.expect_value(t, slot.retained, pid)
+	testing.expect_value(t, slot.signaled, pid)
 	testing.expect_value(t, slot.live, c.int(0))
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
 	testing.expect(t, !slot_try_free(slot))
@@ -2108,6 +2109,8 @@ retained_at_deadline_case :: proc(t: ^testing.T, slot: ^Trust_Slot, fx: ^Fx, pro
 	testing.expect_value(t, probe_slot(slot, 2 * SECOND_NS, counted_reap, probes), Verdict.Free)
 	testing.expect(t, gone(slot, pid))
 	testing.expect_value(t, slot.retained, c.int(0))
+	testing.expect_value(t, slot.signaled, c.int(0))
+	testing.expect_value(t, slot.kill_calls, 1)
 	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
 	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(0))
 	return true
