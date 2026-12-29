@@ -374,6 +374,126 @@ class AuditControls(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"registry.dispatch: {name}"):
                     audit.check_appended_dispatch(source, audit.dispatch(source))
 
+    def assert_integrated_routes(self, routes):
+        package = 'if len ( args ) >= 3 && args [ 1 ] == "package"'
+        workflow_package = 'if len ( args ) >= 4 && args [ 1 ] == "workflow" && args [ 2 ] == "package"'
+        package_claim = package + " && pkgcli . claims ( args [ 2 ] )"
+        workflow_package_claim = workflow_package + " && pkgcli . claims ( args [ 3 ] )"
+        validate = 'if len ( args ) >= 3 && args [ 1 ] == "workflow" && args [ 2 ] == "validate"'
+        public_workflow = (
+            'if len ( args ) >= 3 && args [ 1 ] == "workflow" && ( args [ 2 ] == "status" || '
+            'args [ 2 ] == "cancel" || args [ 2 ] == "resume" || args [ 2 ] == "continue" || '
+            'args [ 2 ] == "reconcile" )'
+        )
+        expected = (
+            (21, "351–353 #96e6ae99c07fa4a5", (package + " && package_store_claims ( args [ 2 ] )",),
+             "package_store_main ( args [ 2 : ] )"),
+            (22, "355–357 #7f6cc87211ba33ca", (workflow_package + " && package_store_claims ( args [ 3 ] )",),
+             "package_store_main ( args [ 3 : ] )"),
+            (23, "361–363 #5f3e46446f1f3e59", (package_claim, "if registry_grant_present ( args [ 2 : ] )"),
+             "package_query_main ( args [ 2 : ] )"),
+            (24, "361–364 #fd7386cdfe237e5b", (package_claim,), "pkgcli . process_main ( args [ 2 : ] )"),
+            (25, "366–368 #d1e2b32d413d1f7b", (workflow_package_claim, "if registry_grant_present ( args [ 3 : ] )"),
+             "package_query_main ( args [ 3 : ] )"),
+            (26, "366–369 #c4da828fc4a6c5ff", (workflow_package_claim,), "pkgcli . process_main ( args [ 3 : ] )"),
+            (29, "380–381 #0e063a2ab9ea4d1b", ('if len ( args ) >= 2 && args [ 1 ] == "research"',),
+             "researchcli . process_main ( args [ 2 : ] , research_model , research_read_run )"),
+            (34, "403–404 #623c4c4e70b7f5cf", ('if len ( args ) >= 2 && args [ 1 ] == "serve"',),
+             "webcli . process_main ( args [ 2 : ] )"),
+            (48, "453–454 #a1faebcec568e2ca", ('if len ( args ) >= 2 && args [ 1 ] == "worker"',),
+             "workerhost . process_main ( args [ 2 : ] )"),
+            (91, "562–564 #d92ac6adf560e819", (public_workflow,),
+             "public_workflow_process_main ( args [ 2 ] , args [ 3 : ] )"),
+            (100, "599–600 #3c6bfc7e66898488", (validate, "if description . claims_validation ( args [ 3 : ] )"),
+             "effective_validation_main ( args [ 2 : ] )"),
+            (101, "599–601 #7e92c19008c94cdc", (validate,), "phcli . validate_main ( args [ 3 : ] )"),
+            (129, "706–707 #35163505fc0900d4", ('if len ( args ) >= 2 && args [ 1 ] == "web"',),
+             "web_main ( args [ 2 : ] )"),
+            (133, "719–720 #d804db35f2c6a7da", ('if len ( args ) >= 2 && args [ 1 ] == "service"',),
+             "service_main ( args [ 2 : ] )"),
+        )
+        self.assertEqual(len(routes), 143)
+        for order, span, predicates, expression in expected:
+            route = routes[order - 1]
+            # Check the parsed route before the digest so controls identify the changed behavior.
+            self.assertEqual(route.predicates, predicates, f"dispatch predicate at exit {order}")
+            self.assertEqual(route.exit, expression, f"dispatch expression at exit {order}")
+            self.assertEqual(route.ref, f"{audit.MAIN}:{span}", f"dispatch span at exit {order}")
+        for root, order in (("serve", 34), ("worker", 48), ("service", 133)):
+            self.assertEqual([i for i, route in enumerate(routes, 1) if f"noko {root}" in route.paths], [order])
+        self.assertEqual((routes[-1].line, routes[-1].predicates, routes[-1].exit),
+                         (758, (), "aicli . process_main ( args )"))
+
+    def test_integrated_dispatch_and_reverse_links(self):
+        self.assert_integrated_routes(audit.dispatch(self.sources))
+        reverse = {row["command"]: row for row in self.report["reverse"]["commands"]}
+        for command, orders in (
+            ("noko package", [21, 23, 24]),
+            ("noko workflow package", [22, 25, 26]),
+            ("noko workflow validate", [100, 101]),
+        ):
+            self.assertEqual(reverse[command]["dispatch"], orders, command)
+            self.assertEqual(reverse[command]["status"], "open", command)
+
+    def test_integrated_dispatch_rejects_misrouting(self):
+        self.assert_integrated_routes(audit.dispatch(self.sources))
+        for old, new, diagnostic in (
+            ("package_query_main(args[2:])", "package_query_main(args[3:])", "dispatch expression at exit 23"),
+            ("if description.claims_validation(args[3:])", "if true", "dispatch predicate at exit 100"),
+            ("public_workflow_process_main(args[2], args[3:])",
+             "rh.process_main(args[2], args[3:], state_route_link())", "dispatch expression at exit 91"),
+        ):
+            with self.subTest(changed=old):
+                source = self.edited_sources([(audit.MAIN, old, new)])
+                with self.assertRaisesRegex(AssertionError, diagnostic):
+                    self.assert_integrated_routes(audit.dispatch(source))
+
+    def test_validate_selector_candidates_do_not_attest_a_route(self):
+        capabilities = {row["key"][0]: row["current"] for row in self.report["ledgers"]["capabilities"]}
+        for command, spans in (
+            ("workflow validate", ("599–600 #3c6bfc7e66898488", "599–601 #7e92c19008c94cdc")),
+            ("workflow manifest validate", ("633–635 #a1fae9a1b763df1d",)),
+        ):
+            with self.subTest(command=command):
+                current = capabilities[f"cli:{command}"]
+                self.assertEqual(current["selector_candidates"], [
+                    "parse case label, source odin/workflowdescription/request.odin:100–100 #75784b152c823661",
+                ])
+                self.assertEqual([ref for ref in current["branch_candidates"] if ref.endswith("(literal branch)")],
+                                 [f"{audit.MAIN}:{span} (literal branch)" for span in spans])
+                self.assertIsNone(current["branch"])
+                self.assertEqual(current["positive"], [])
+                self.assertEqual(current["status"], "open")
+
+    def test_gather_witness_remains_linked_to_open_service_obligation(self):
+        path = "tests/data_steps/check.py"
+        spec = audit.WITNESSES["gather-case"]
+        self.assertEqual((spec.path, spec.first, spec.last, spec.sha), (path, 245, 258, "45da07c10de47662"))
+        lines = self.sources.read(path).splitlines(keepends=True)
+        self.assertEqual(audit.digest("".join(lines[244:258])),
+                         "45da07c10de476621290bda45d3c6bda7b73c3d9d1d22ecb1219b6357936ec7f")
+        witness = self.report["witnesses"]["gather-case"]
+        self.assertEqual(witness["result"], "open")
+        self.assertEqual([(entry["task"], entry["aggregate"], entry["selection"])
+                          for entry in witness["task_candidates"]], [("verify:data-steps", True, "literal candidate")])
+        checkbox = ["impl-plans/active/p6-plugin-host-catalog.md", 1162]
+        service = next(row for row in self.report["ledgers"]["service"] if row["key"] == checkbox)
+        self.assertEqual(service["status"], "open")
+        self.assertEqual(service["candidates"], [
+            f"local Gather orders receipts and rejects a changed item at {path}:245–258 #45da07c10de47662",
+            "Gather evaluates runner receipts and rejects inconsistent evidence at "
+            "odin/datastep/gather_test.odin:33–60 #70007bcf5f20253d",
+        ])
+        ordered = """want = '{"context":null,"itemCount":3,"items":[{"id":"a"},{"id":"b"},{"id":"c"}]"""
+        for old, new in (
+            (ordered, ordered.replace('{"id":"a"},{"id":"b"}', '{"id":"b"},{"id":"a"}')),
+            ('"op": "noko/array-gather", "reason": "receipt"', '"op": "noko/array-gather", "reason": "item"'),
+        ):
+            with self.subTest(changed=old):
+                source = self.edited_sources([(path, old, new)])
+                with self.assertRaisesRegex(ValueError, r"stale witness: tests/data_steps/check\.py:245–258"):
+                    audit.witness(source, spec)
+
     def test_cursor_refusal_attests_both_serve_paths(self):
         path = "odin/webcli/webcli_darwin.odin"
         routes = audit.dispatch(self.sources)
