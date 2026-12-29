@@ -7224,6 +7224,10 @@ model=odin/runhost/state_step.qnt
 .raven/raven quint check "$model"
 quint test "$model" --backend rust --match '_run$' --seed=12345
 RAVEN_RUNNER=odin/runhost/state_replay .raven/raven quint test "$model" safe 1000 60 12345
+.raven/raven lean prove tests/state_steps/Transactions.lean
+.raven/raven quint check tests/state_steps/transactions.qnt
+quint test tests/state_steps/transactions.qnt --backend rust --match '_run$' --seed=12345
+quint run tests/state_steps/transactions.qnt --backend rust --invariant safe --max-samples 1000 --max-steps 30 --verbosity=1 --seed=12345
 python -B tests/state_steps/check.py pure "$work/none/consumer" "$scratch"
 python -B tests/state_steps/check.py records "$work/none/driver" "$scratch"
 python -B tests/state_steps/check.py process "$work/none/driver" "$scratch"

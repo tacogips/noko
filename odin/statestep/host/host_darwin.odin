@@ -89,6 +89,7 @@ Work :: struct {
 	input_text: string,
 	scope:      string, // key-value, page state, checkpoint and cache
 	memory_id:  string,
+	tx:         Transaction_Scope,
 }
 
 // Done and Failed fill out[:n]. Lost: a write may have committed. Stopped and
@@ -130,6 +131,7 @@ run :: proc(w: ^Work) -> End {
 	case .Cache: return run_cache(w)
 	case .Memory: return run_memory(w)
 	case .Routine: return run_routine(w)
+	case .Queue, .Snapshot, .Intent: return run_transaction(w)
 	}
 	return failed(.Config)
 }
@@ -207,6 +209,7 @@ prepare :: proc(w: ^Work) -> statestep.Reason {
 	}
 	budget := INPUT_LIMIT
 	switch statestep.family_of(w.r.op) {
+	case .Queue, .Snapshot, .Intent: return prepare_transaction(w)
 	case .Kv:
 		// The record channel renders valueTemplate itself and nothing else.
 	case .Page, .Cache, .Routine:
@@ -225,12 +228,7 @@ prepare :: proc(w: ^Work) -> statestep.Reason {
 		}
 		w.config = object_of(w, members)
 	}
-	load := false
-	if w.r.op == .Page_State || w.r.op == .Checkpoint {
-		action, found := policy.member(w.config, "action")
-		load = found && action.kind == .String && action.text == "load"
-	}
-	w.effect = statestep.effect_of(w.r.op, load)
+	w.effect = statestep.effect_of(w.r.op, statestep.literal_load(w.r.op, w.config))
 	return check_names(w)
 }
 
@@ -278,7 +276,7 @@ check_names :: proc(w: ^Work) -> statestep.Reason {
 			w.memory_id = v.text
 		}
 		if w.memory_id != DEFAULT_MEMORY && !granted(w, .Memory, w.memory_id) {return .Denied}
-	case .Routine:
+	case .Routine, .Queue, .Snapshot, .Intent:
 	}
 	return .None
 }

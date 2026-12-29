@@ -32,6 +32,11 @@ config_members :: proc "contextless" (op: Op) -> string {
 	case .Routine_List:          return "status workflowName limit"
 	case .Routine_Update_Status: return "routineId status"
 	case .Routine_Complete:      return "routineId conditionMet note"
+	case .Durable_Queue:         return "action storage requestId value"
+	case .Snapshot_Store:        return "action storage expectedHead value context maxPayloadBytes label expiresInSeconds retainedLabels"
+	case .Snapshot_Scan:         return "storage pageSize maxPages maxPayloadBytes"
+	case .Snapshot_Rotate:       return "storage keep"
+	case .Write_Intent_Store:    return "action storage key serializedJSON selectedReference reference released"
 	}
 	return ""
 }
@@ -111,9 +116,17 @@ check_config :: proc(op: Op, config: string, a: mem.Allocator) -> (load: bool, r
 		}
 	}
 	if !templates_ok(root) {return false, .Template}
-	if op == .Page_State || op == .Checkpoint {
-		action, has := policy.member(root, "action")
-		load = has && action.kind == .String && action.text == "load"
+	return literal_load(op, root), .None
+}
+
+literal_load :: proc(op: Op, root: policy.Value) -> bool {
+	action, has := policy.member(root, "action")
+	if !has || action.kind != .String {return false}
+	#partial switch op {
+	case .Page_State, .Checkpoint, .Write_Intent_Store:
+		return action.text == "load"
+	case .Snapshot_Store:
+		return action.text == "load" || action.text == "load-retained"
 	}
-	return load, .None
+	return false
 }

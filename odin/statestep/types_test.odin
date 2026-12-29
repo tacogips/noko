@@ -14,7 +14,7 @@ operation_ids_round_trip :: proc(t: ^testing.T) {
 		testing.expect(t, ok && found == op)
 		count += 1
 	}
-	testing.expect_value(t, count, 25)
+	testing.expect_value(t, count, 30)
 	_, ok := op_of("noko/kv-setx")
 	testing.expect(t, !ok)
 }
@@ -49,11 +49,17 @@ effect_table_is_fixed :: proc(t: ^testing.T) {
 		{"noko/routine-update-status", .Receipt, .Receipt},
 		{"noko/routine-complete", .Receipt, .Receipt},
 		{"noko/routine-delete", .Receipt, .Receipt},
+		{"noko/durable-queue", .Receipt, .Receipt},
+		{"noko/snapshot-store", .Receipt, .Read},
+		{"noko/snapshot-scan", .Read, .Read},
+		{"noko/snapshot-rotate", .Receipt, .Receipt},
+		{"noko/write-intent-store", .Receipt, .Read},
 	}
-	testing.expect_value(t, len(rows), 25)
-	for row in rows {
+	testing.expect_value(t, len(rows), 30)
+	for row, ordinal in rows {
 		op, ok := op_of(row.id)
 		if !testing.expectf(t, ok, "unknown id %s", row.id) {continue}
+		testing.expect_value(t, int(op), ordinal)
 		testing.expectf(t, effect_of(op, false) == row.plain, "%s", row.id)
 		testing.expectf(t, effect_of(op, true) == row.loading, "%s loading", row.id)
 	}

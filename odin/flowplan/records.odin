@@ -45,7 +45,11 @@ lower_records :: proc(p: ^Preparation, b: ^Backing, node: int, obj: u32) -> Diag
 	input_as := ss.Input_As.Json
 	if stated := lookup_member(s, records, "inputAs"); stated != 0 && decoded(s, stated) == "text" {input_as = .Text}
 	repeatable := lookup_member(s, records, "repeatable")
-	load, reason := ss.check_config(op, string(s.source[t.start:t.end]), p.allocator)
+	source := string(s.source[t.start:t.end])
+	load, reason := ss.check_config(op, source, p.allocator)
+	if reason == .None && ss.is_transaction(op) {
+		reason = ss.check_transaction(op, source, p.allocator)
+	}
 	#partial switch reason {
 	case .None:
 	case .Out_Of_Memory: return {code = .Out_Of_Memory, phase = .Resolution}
