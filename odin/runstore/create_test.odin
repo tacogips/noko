@@ -109,6 +109,38 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  testing.expect(t, status_watch.reason == .None && opened_watch.digest == watch_stamp.digest)
  _, status_watch = inspect(&owner, token, watch.identity, 0, {})
  testing.expect(t, status_watch.reason == .Corrupt)
+ request := rs.Command{event = {op = .Reserve}}
+ sample := rs.Sample{now_ms = 1}
+ proposed := rs.prepare(b, plan, watch.identity, 1, sample, request, a)
+ if !testing.expect(t, proposed.status == .Prepared) {return}
+ attachment := Digest{0 = 7}
+ row := Watch_Append{evidence = attachment, visit = refuse_initial_watch_test_record}
+ refused, refused_stamp := append_watch(&owner, token, watch_stamp, b, watch_binding,
+                                       sample, request, proposed.record, nil, nil, a, row)
+ testing.expect(t, refused.status.reason == .Corrupt && refused_stamp == {} && b.revision == 1)
+ row.visit = accept_watch_test_reserve
+ row.ctx = &attachment
+ appended, appended_stamp := append_watch(&owner, token, watch_stamp, b, watch_binding,
+                                         sample, request, proposed.record, nil, nil, a, row)
+ if !testing.expect(t, appended.status.reason == .None && appended_stamp.revision == 2) {return}
+ opened_watch, status_watch = inspect_watch(&owner, token, watch, row.visit, row.ctx)
+ testing.expect(t, status_watch.reason == .None && opened_watch.digest == appended_stamp.digest)
+ _, obsolete_stamp := append_watch(&owner, token, watch_stamp, b, watch_binding,
+                                  sample, request, proposed.record, nil, nil, a, row)
+ testing.expect(t, obsolete_stamp == {} && a.revision == 2)
+ replay_buffers, allocated := fixture_workspaces(rs.Workspace, 2)
+ if !testing.expect(t, allocated) {return}
+ defer fixture_free_workspaces(replay_buffers[:], context.allocator)
+ watch_workspace, read_stamp, watch_status := replay_watch(&owner, token, watch, watch_binding,
+                   replay_buffers[0], replay_buffers[1], nil, nil, accept_watch_test_replay, &attachment)
+ if testing.expect(t, watch_status.reason == .None && watch_workspace != nil) {
+  testing.expect(t, watch_workspace^ == a^ && read_stamp.digest == appended_stamp.digest && owner.workspace == a)
+ }
+ wrong_attachment := Digest{0 = 8}
+ watch_workspace, read_stamp, watch_status = replay_watch(&owner, token, watch, watch_binding,
+                   replay_buffers[0], replay_buffers[1], nil, nil, accept_watch_test_replay, &wrong_attachment)
+ testing.expect(t, watch_status.reason == .Corrupt && watch_workspace == nil && read_stamp == {} && owner.workspace == a)
+ invalidate_cursor(&owner)
  mismatch := h.identity
  mismatch.run_id = 8
  rejected, rejected_stamp = create(&owner, token, h, {plan = plan, identity = mismatch}, a)
@@ -445,3 +477,17 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
 
 @(private = "file")
 refuse_initial_watch_test_record :: proc(_: rawptr, _, _, _: Digest, _: rs.Record) -> bool {return false}
+
+
+@(private = "file")
+accept_watch_test_reserve :: proc(ctx: rawptr, _, _: Digest, evidence: Digest, record: rs.Record) -> bool {
+ return evidence == (^Digest)(ctx)^ && record.event.op == .Reserve && record.issued_count == 1
+}
+
+
+@(private = "file")
+accept_watch_test_replay :: proc(ctx: rawptr, before, after: ^rs.Workspace, _, _: Digest, evidence: Digest, record: rs.Record) -> bool {
+ return accept_watch_test_reserve(ctx, {}, {}, evidence, record) &&
+        before.revision == record.expected && after.revision == record.revision && after.active_n == 1 &&
+        after.active[0].key == record.issued[0]
+}

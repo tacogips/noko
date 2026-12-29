@@ -26,7 +26,7 @@ native_pre_sync :: proc "contextless" (fd: i32) -> Reason {
 // only the final record is decoded. Without it, with a cancel callback, or when
 // it does not describe the predecessor of `expected`, every record is decoded.
 @(private)
-prepare_pending :: proc(dir, fd: i32, device: u64, uid: u32, expected_header: rs.Header, expected: Summary, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, sync: Sync_Fn = nil, pin_out: ^Window_Pin = nil, prior: Maybe(Verified_Tail) = nil) -> Reason {
+prepare_pending :: proc(dir, fd: i32, device: u64, uid: u32, expected_header: rs.Header, expected: Summary, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, sync: Sync_Fn = nil, pin_out: ^Window_Pin = nil, prior: Maybe(Verified_Tail) = nil, watch: Watch_Append = {}) -> Reason {
  // This descriptor was already created and verified by this owner. Losing
  // its binding is ambiguity in an in-flight publication, not an initial
  // policy rejection; callers must revoke the owner and cursor.
@@ -39,10 +39,15 @@ prepare_pending :: proc(dir, fd: i32, device: u64, uid: u32, expected_header: rs
  after, found := fd_metadata(fd)
  if !found || !same_inode(before, after) || before.size != after.size {return .Ownership_Lost}
  if expected_header.watch != .Off {
-  if expected.revision != 1 {return .Invalid}
+  visit := watch.visit
+  if expected.revision == 1 {
+   visit = refuse_watch_initial_record
+  } else if visit == nil {
+   return .Invalid
+  }
   image := fd
   head, reason := fold_watch_image_from(after.size, expected_header, read_watch_descriptor, &image,
-                                       refuse_watch_initial_record, nil, cancel, cancel_ctx)
+                                       visit, watch.ctx, cancel, cancel_ctx)
   if reason != .None {return reason}
   if head.revision != expected.revision || head.identity != expected.identity || head.digest != expected.digest {
    return .Corrupt

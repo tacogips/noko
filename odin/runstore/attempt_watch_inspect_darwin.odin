@@ -34,7 +34,7 @@ read_watch_descriptor :: proc(ctx: rawptr, offset: u64, dst: []u8) -> Reason {
 	return reason
 }
 
-@(private = "file")
+@(private)
 inspect_watch_opened :: proc(owner: ^Owner, token: u64, dir, fd: i32, expected: rs.Header,
                             visit: Watch_Image_Visit, ctx: rawptr, cancel: Cancel_Check,
                             cancel_ctx: rawptr) -> (Stamp, Reason) {
