@@ -1,6 +1,7 @@
 # Writing a service connector
 
 Read `docs/migration/noko-connector-base.md` for the invariants. This page is what a connector slice needs.
+See [Connectors](../connectors.md) for user-facing terminology, commands and account setup.
 
 ## The four packages
 
@@ -9,7 +10,10 @@ Read `docs/migration/noko-connector-base.md` for the invariants. This page is wh
 - `odin/connectors/auth`: the one private credential store, with one refresh per account across processes.
 - `odin/connectors/registry`: one `family_<name>.odin` per connector family.
 
-Add your family file and your package `odin/connectors/<name>/`. Do not edit another family's file. The one shared edit is a line per new command word in `odin/cmd/noko/main.odin`.
+Add your family file and your package `odin/connectors/<name>/`. Do not edit another family's file.
+For a new CLI command word, wire the route in `odin/cmd/noko/main.odin`.
+Before advertising a surface, verify its route, handler and authorization with a consumer test.
+Family registration describes operations and their requirements.
 
 ## A family file
 
@@ -185,6 +189,14 @@ The store is `HOME/.noko/nokoapp/credentials`. List the Google accounts with
   and [write guide](noko-gdocs-write.md).
 - `noko calendar` reads and changes Google Calendar with Calendar reader or
   writer access, according to the operation. See the [Calendar guide](noko-calendar.md).
+
+### Google Service (in progress)
+
+`odin/connectors/google` handles shared OAuth, account selection and leases.
+The proposed `odin/connectors/googleservice` package would handle Google Cloud
+operations for the `google-service` family. Discovery lists read and write
+metadata for this family. The current checkout has no executable Google Service
+route. See the [proposed examples](../connectors.md#google-service-in-progress).
 
 ## S3 accounts
 
