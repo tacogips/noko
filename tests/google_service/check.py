@@ -26,6 +26,22 @@ CONTROL = """before_send := boundary.live(boundary.ctx)
 PROBE = b"expected fixture.sends to be 0, got 1"
 
 
+# Exact public help order, independent of the implementation table.
+HELP_OPERATIONS = b"""
+projects.list projects.get services.list services.get keys.list keys.get
+iam.test quotas.list overrides.list services.enable overrides.create
+overrides.update overrides.delete keys.create keys.restrict projects.delete
+projects.restore keys.delete keys.restore billing.get billing.link billing.unlink
+""".split()
+
+
+def help_matches(output):
+    prefix = b"noko connector google-service "
+    operations = [line[len(prefix):].split(b" ", 1)[0]
+                  for line in output.splitlines() if line.startswith(prefix)]
+    return operations == HELP_OPERATIONS
+
+
 def run(args, work, log, limit=60, *, shipped=False):
     with tempfile.TemporaryDirectory(prefix="child.", dir=work) as scratch:
         child = Path(scratch)
@@ -109,7 +125,7 @@ def main():
             status, timed_out = run(args, scratch, log, shipped=label == "family-help")
             if status != 0 or timed_out:
                 failed.append(str(log))
-            elif label == "family-help" and b"noko connector google-service projects.list" not in log.read_bytes():
+            elif label == "family-help" and not help_matches(log.read_bytes()):
                 failed.append(str(log))
         mutant(output, scratch)
         if failed:
