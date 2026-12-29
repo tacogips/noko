@@ -50,6 +50,7 @@ Backing :: struct {
 	gits: [128]Git_Record, // git nodes only
 	plugins: [128]Plugin_Record, // plugin nodes only
 	natives: [128]Native_Record,
+	media_ops: [128]Media_Record,
 	workflows: [128]Workflow_Record, // workflow nodes only
 }
 
@@ -136,6 +137,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 	}
 	err := resolve_graph(p, &b.graph)
 	if err.code == .None {err = check_native_graph(p, b)}
+	if err.code == .None {err = check_media_graph(p, b)}
 	if err.code != .None {
 		codes := [?]Code{.None,.Missing_Entry,.Missing_Node,.Unused_Node,.Missing_Source,.Ambiguous_Route,
 		                 .Invalid_Guard,.Missing_Target,.Role_Conflict,.Invalid_Entry,.Unsupported,

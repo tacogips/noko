@@ -108,6 +108,9 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 		case .Native:
 			if _, _, known := fp.native(source, fp.Node_Index(i)); !known {release_view(&v); return v, .Internal}
 			p.nodes[i].kind = .Plugin
+		case .Media:
+			if _, known := fp.media(source, fp.Node_Index(i)); !known {release_view(&v); return v, .Internal}
+			p.nodes[i].kind = .Plugin
 		}
 	}
 	for i in 0 ..< s.steps {

@@ -19,6 +19,7 @@ import "core:sync"
 Session :: struct {
 	a:           mem.Allocator,
 	platform:    Platform,
+	media:       Media_Session,
 	req:         Request,
 	out:         ^Report,
 	plan:        ^fr.Plan,
@@ -191,7 +192,7 @@ validate_request :: proc(req: Request) -> bool {
 	if !plugin_request_ok(req) {
 		return false
 	}
-	if !workflows_request_ok(req) {return false}
+	if !workflows_request_ok(req) || !media_request_ok(req) {return false}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
@@ -317,7 +318,7 @@ execute_with_host :: proc(
 	out.verb = req.verb
 	out.op = req.op
 	if !validate_request(req) || req.has_snapshot != (cat != nil) ||
-	   req.native != {} && (typed != nil || guard != nil || call != nil) {
+	   (req.native != {} || req.media_grant != "") && (typed != nil || guard != nil || call != nil) {
 		report_error(out, "usage")
 		return 2
 	}
@@ -409,6 +410,7 @@ cleanup_session :: proc(s: ^Session) -> (released: bool) {
 	command_release(s)
 	container_release(s)
 	step_hosts_release(s)
+	mem.dynamic_arena_destroy(&s.media.arena)
 	plugin_release(s)
 	// Every child that borrowed the list is joined.
 	delete(s.targets)
@@ -576,7 +578,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
 		ad, acode = admit_catalog_source(s.source, input_view(&s.req.inputs), supplied, req.native != {}, s.a)
 	} else {
-		if s.calls.frame != nil {
+		if req.media_grant != "" {
+			ad, acode = admit_media_source(s.source, s.a)
+		} else if s.calls.frame != nil {
 			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 		} else {
 			ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a, command = req.commands, workflow = req.workflows)
@@ -640,6 +644,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	if s.is_native && !native_admit(s) {report_error(out, "denied"); return}
 	s.native_live = s.is_native
+	s.media.selected = req.media_grant != ""
+	if s.media.selected && (!arm_signals(s, out) || !media_preflight(s)) {
+		if out.kind != .Error {report_error(out, "denied")}
+		return
+	}
 	// Typed turns give the agent only.
 	if typed && given - {.Agent} != {} {
 		report_error(out, "denied")
@@ -835,6 +844,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
 	definition := sha256(s.source)
 	fp := sealed
+	if s.media.selected {
+		value, staged := media_stage(s, sealed)
+		if !staged {report_error(out, "media_stage_failed"); return}
+		fp = value
+	}
 	if frame := s.calls.frame; frame != nil && frame.mixed.generation != 0 {
 		fp = mixed_claim_hash(frame.mixed,frame.mixed_source,frame.tree.digest,frame.name,sealed)
 	}
@@ -1210,6 +1224,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return
 	}
+	if req.media_grant != "" {
+		kind, version := binding_class(binding_buf[:])
+		if kind != .Ordinary || version != .Plan_1 {report_error(out, "denied"); return}
+	}
 	// An explicit repair never falls through to a legacy or monitored resume.
 	if req.prompt != {} && !binding_is_v5(binding_buf[:]) {
 		report_error(out, "unsupported")
@@ -1417,10 +1435,18 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 			return
 		}
 	}
+	if !media_load_manifest(s, info, derived) {
+		mem.zero_explicit(raw_data(source_buf), len(source_buf))
+		delete(source_buf, s.a)
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	ad: Admitted
 	qplan: ^fr.Plan
 	acode: string
-	if s.is_catalog {
+	if s.media.selected {
+		ad, acode = admit_media_source(source_buf[:sn], s.a)
+	} else if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
 		ad, acode = admit_catalog_source(source_buf[:sn], input_view(&s.req.inputs), true, s.is_native, s.a)
 	} else if s.calls.frame != nil {
@@ -1460,6 +1486,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	if !media_binding_ok(s, fp) {
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	if header.commands != fr.plan_versioned(plan) || header.dynamic_items != fr.plan_dynamic(plan) {
 		structural(s, out, "corrupt_validate")
 		return
@@ -1536,6 +1566,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 		if !native_admit(s) {report_error(out, "denied"); return}
 		seal, ok := session_seal(s, {})
 		if !ok || seal != fp {report_error(out, "denied"); return}
+	}
+	if s.media.selected && req.media_grant != "" && !media_reopen_grant(s) {
+		report_error(out, "denied")
+		return
 	}
 	if is_terminal(s) {
 		if req.op == .Continue {
@@ -1632,7 +1666,15 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 			verdict = native_resume_verdict(req.native != {}, matching, safety)
 			s.native_live = verdict == .Granted
 		}
-		launches := need != {} || plan.calls > 0 || s.is_native
+		if s.media.selected {
+			if verdict != .Granted || req.op != .Resume {
+				report_error(out, "denied")
+				return
+			}
+			verdict = native_resume_verdict(req.media_grant != "", s.media.config.identity != {}, safety)
+			s.media.live = verdict == .Granted
+		}
+		launches := need != {} || plan.calls > 0 || s.is_native || s.media.selected
 		pending := rs.wait_is_pending(s.head)
 		if verdict == .Granted && !safety && !mixed_history(s,out,true) {return}
 		switch resume_gate(req.op, given, verdict, launches, pending, safety) {

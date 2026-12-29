@@ -134,6 +134,27 @@ parse_reconcile_prefix :: proc(rest: []string, args: ^Reconcile_Args) -> (used: 
 }
 
 parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
+	if media_selected(tail) {
+		if len(tail) < 4 || tail[0] != "--store" || (verb != "run" && verb != "resume") {
+			return {}, .Usage
+		}
+		op := Operation.Run if verb == "run" else .Resume
+		selection := Request{op = op}
+		buffer: [40]string
+		rest, ok := strip_media(&selection, tail[4:], buffer[4:])
+		if !ok || selection.media_grant == "" {return {}, .Usage}
+		copy(buffer[:4], tail[:4])
+		req, kind := parse_request_ordinary(verb, buffer[:4 + len(rest)])
+		if kind != .Ok {return {}, .Usage}
+		req.media_grant = selection.media_grant
+		if !media_request_ok(req) {return {}, .Usage}
+		return req, .Ok
+	}
+	return parse_request_ordinary(verb, tail)
+}
+
+@(private)
+parse_request_ordinary :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 	// The durable window flag is claimed here (window_admit.odin). It is the
 	// only hook, and the rewritten tail comes back through this same parser.
 	if win, win_kind, taken := parse_window_flag(verb, tail); taken {

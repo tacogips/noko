@@ -555,6 +555,10 @@ main :: proc() {
 	if len(args) >= 3 && args[1] == "workflow" && description.claims(args[2:]) {
 		os.exit(description_main(args[2:]))
 	}
+	if len(args) >= 4 && args[1] == "workflow" && (args[2] == "run" || args[2] == "resume") &&
+	   args[3] == "--store" && runhost.media_selected(args[4:]) {
+		os.exit(media_process_main(args[2], args[3:]))
+	}
 	// Durable verbs branch before the workflow fallback: status/cancel/
 	// resume always, and run only with a leading --store. Every other
 	// `workflow run` tail (including `run --help` and malformed standalone
