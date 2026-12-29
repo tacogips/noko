@@ -7,6 +7,7 @@ import "core:time"
 import approot "../../approot"
 import auth "../../connectors/auth"
 import google "../../connectors/google"
+import admin "../../connectors/googleservice/admin"
 import policy "../../connectors/googleservice/policy"
 import reader "../../connectors/googleservice/reader"
 import secret "../../connectors/secret"
@@ -28,7 +29,7 @@ connector_family_help :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode != .Help {return 0, false}
 	flowrun.native_ignore_sigpipe()
 	buffer: [8192]u8
-	NOTICE :: "Project, service state, and key metadata reads are available. Other operations are planned.\n\n"
+	NOTICE :: "Project, service, and key discovery, reads, IAM checks, and billing reads are available. Other operations are planned.\n\n"
 	copy(buffer[:], NOTICE)
 	text, fits := guides.google_service_help(buffer[len(NOTICE):], selection.id)
 	if !fits {return 1, true}
@@ -74,8 +75,9 @@ connector_family_run :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode == .Help {
 		return service_error("noko: google-service: invalid arguments\n", 2), true
 	}
-	if (selection.id != .Services_Get && selection.id != .Projects_Get && selection.id != .Keys_Get) ||
-	   selection.mode != .Read {
+	listing := wire.listing_key(selection.id) != ""
+	if (!listing && selection.id != .Services_Get && selection.id != .Projects_Get &&
+	    selection.id != .Keys_Get && selection.id != .IAM_Test && selection.id != .Billing_Get) || selection.mode != .Read {
 		return service_error("noko: google-service: operation unavailable\n", 2), true
 	}
 	flowrun.native_ignore_sigpipe()
@@ -86,7 +88,13 @@ connector_family_run :: proc(args: []string) -> (int, bool) {
 connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Selection) -> int {
 	// Parsing, exact grant and typed operands were checked before storage.
 	storage: wire.Storage
-	request, built := reader.build(selection.id, &selection.operands, &storage)
+	role := spec.get(selection.id).role
+	request, built := wire.Request{}, false
+	if selection.id == .Billing_Get {
+		request, built = admin.build(selection.id, &selection.operands, &storage)
+	} else {
+		request, built = reader.build(selection.id, &selection.operands, &storage)
+	}
 	if !built {return service_error("noko: google-service: invalid request\n", 2)}
 	credential_host := false
 	for host in family.credential_hosts {
@@ -114,8 +122,8 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 		deadline = time.tick_add(time.tick_now(), 30 * time.Second),
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 	}
-	binding, found := google.service_binding(&env, selection.account, .Reader)
-	if !found {return service_error("noko: google-service: reader role required\n", 3)}
+	binding, found := google.service_binding(&env, selection.account, role)
+	if !found {return service_error("noko: google-service: operation role required\n", 3)}
 	// lifetime: borrowed only by synchronous OAuth and service transport calls.
 	admission := Service_Admission{env = &env, binding = binding}
 	env.admission = {ctx = &admission, allowed = service_live}
@@ -123,39 +131,79 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 	client: transport.Client
 	if transport.client_open(&client, {hosts = hosts[:]}) != .None {return 1}
 	defer transport.client_close(&client)
-	separator := "?" if request.query != "" else ""
-	url, joined_url := strings.concatenate({"https://", request.host, request.path, separator, request.query}, context.temp_allocator)
-	if joined_url != nil {return 1}
+	listing := wire.listing_key(selection.id)
+	page_state: reader.Pages
+	listing_output: [spec.MAX_OUTPUT_BYTES]u8
+	aggregate := wire.Buffer{data = listing_output[:]}
+	if listing != "" {wire.write(&aggregate, "{\"", listing, "\":[")}
+	query := request.query
+	query_buffer: [wire.MAX_QUERY_BYTES]u8
 	rejected: u64
-	for attempt in 0..<2 {
+	retried := false
+	for {
+		url_buffer: [wire.MAX_PATH_BYTES + wire.MAX_QUERY_BYTES + 300]u8
+		url := wire.Buffer{data = url_buffer[:]}
+		wire.write(&url, "https://", request.host, request.path)
+		if query != "" {wire.write(&url, "?", query)}
+		if url.failed {break}
 		if !service_live(&admission) {break}
 		lease, leased := google.service_lease(&env, admission.binding, rejected)
 		defer auth.lease_destroy(&lease)
 		if leased != .Ok {break}
 		// A successful refresh may advance the token generation for this login.
-		new_binding, still_bound := google.service_binding(&env, selection.account, .Reader)
+		new_binding, still_bound := google.service_binding(&env, selection.account, role)
 		if !still_bound || new_binding.login != binding.login || new_binding.generation != lease.generation {break}
 		admission.binding = new_binding
 		left := time.tick_diff(time.tick_now(), env.deadline)
 		if left <= 0 {break}
 		response, fault := transport.perform(&client, {
-			method = .GET, url = url, admission = env.admission, cancel = env.cancel,
+			method = .POST if request.method == .Post else .GET,
+			url = string(url_buffer[:url.used]), admission = env.admission, cancel = env.cancel,
+			body = transmute([]u8)request.body,
+			headers = {{"Content-Type", "application/json"}} if request.method == .Post else nil,
 			credential = transport.Credential{request.host, family.credential_header, family.credential_prefix, lease.access},
 			limits = {body = spec.MAX_BODY_BYTES, error_body = spec.MAX_STATE_BYTES, total = left, attempts = 1},
 		})
 		defer transport.response_destroy(&response)
 		if !service_live(&admission) || fault.code != .None {break}
-		if response.status == 401 && attempt == 0 {
+		if response.status == 401 && !retried {
+			retried = true
 			rejected = lease.generation
 			continue
 		}
+		rejected = 0
 		body := string(response.body)
 		status := wire.classify(response.status, body)
+		if status == .Ready && listing != "" {
+			secrets := [?]string{secret.expose(lease.access)}
+			count, cursor, decoded := wire.append_listing(selection.id, body, selection.operands.project,
+			                                            page_state.items, secrets[:], &aggregate)
+			if !decoded || !service_live(&admission) {break}
+			decision, next_query := reader.page(&page_state, count, string(cursor.bytes[:cursor.length]), query_buffer[:])
+			switch decision {
+			case .Invalid: break
+			case .More:
+				query = next_query
+				continue
+			case .Complete:
+				wire.write(&aggregate, "]}\n")
+				if !aggregate.failed && service_live(&admission) {
+					return help_write(string(listing_output[:aggregate.used]))
+				}
+			}
+			break
+		}
 		if status == .Ready && selection.id != .Services_Get {
 			buffer: [spec.MAX_OUTPUT_BYTES]u8
 			secrets := [?]string{secret.expose(lease.access)}
 			result, decoded := "", false
-			if selection.id == .Projects_Get {
+			if selection.id == .Billing_Get {
+				result, decoded = wire.billing_result(body, selection.operands.project, secrets[:], buffer[:])
+			} else if selection.id == .IAM_Test {
+				operands := &selection.operands
+				result, decoded = wire.permissions_result(body, operands.permissions[:operands.permission_count],
+				                                         secrets[:], buffer[:])
+			} else if selection.id == .Projects_Get {
 				result, decoded = wire.project_result(body, selection.operands.project, secrets[:], buffer[:])
 			} else {
 				result, decoded = wire.key_result(body, selection.operands.project, selection.operands.key, secrets[:], buffer[:])

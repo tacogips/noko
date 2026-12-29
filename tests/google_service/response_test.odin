@@ -53,3 +53,47 @@ redacted_resource_reads :: proc(t: ^testing.T) {
 	testing.expect(t, matched)
 	testing.expect_value(t, project, "{\"name\":\"projects/123\",\"projectId\":\"p1\",\"state\":\"ACTIVE\"}\n")
 }
+
+@(test)
+listing_projections :: proc(t: ^testing.T) {
+	out: [512]u8
+	b := wire.Buffer{data = out[:]}
+	first := `{"projects":[{"name":"projects/123","projectId":"p1","state":"ACTIVE","displayName":"ignored"}],"nextPageToken":"next"}`
+	n, token, accepted := wire.append_listing(.Projects_List, first, "", 0, nil, &b)
+	testing.expect(t, accepted && n == 1)
+	testing.expect_value(t, string(token.bytes[:token.length]), "next")
+	at := b.used
+	_, _, bad := wire.append_listing(.Projects_List, `{"projects":[{"name":"projects/125","projectId":"p2","state":"ACTIVE"},false]}`,
+	                                "", n, nil, &b)
+	testing.expect(t, !bad)
+	testing.expect_value(t, b.used, at)
+	_, _, accepted = wire.append_listing(.Projects_List, `{"projects":[{"name":"projects/126","projectId":"p2","state":"DELETE_REQUESTED"}]}`,
+	                                     "", n, nil, &b)
+	testing.expect(t, accepted)
+	testing.expect_value(t, string(out[:b.used]),
+	    `{"name":"projects/123","projectId":"p1","state":"ACTIVE"},{"name":"projects/126","projectId":"p2","state":"DELETE_REQUESTED"}`)
+	service: wire.Buffer = {data = out[:]}
+	_, _, accepted = wire.append_listing(.Services_List, `{"services":[{"name":"projects/123/services/api.example","state":"DISABLED","config":{}}]}`,
+	                                     "123", 0, nil, &service)
+	testing.expect(t, accepted)
+	_, _, accepted = wire.append_listing(.Services_List, `{"services":[{"name":"projects/124/services/api.example","state":"DISABLED"}]}`,
+	                                     "123", 1, nil, &service)
+	testing.expect(t, !accepted)
+}
+
+@(test)
+iam_result_is_requested_subset :: proc(t: ^testing.T) {
+	out: [256]u8
+	requested := [?]string{"resourcemanager.projects.get", "resourcemanager.projects.delete"}
+	result, ok := wire.permissions_result(`{"permissions":["resourcemanager.projects.get"]}`, requested[:], nil, out[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, result, `{"permissions":["resourcemanager.projects.get"]}` + "\n")
+	for invalid in ([?]string{
+		`{"permissions":["unrequested"]}`,
+		`{"permissions":["resourcemanager.projects.get","resourcemanager.projects.get"]}`,
+		`{"permissions":null}`,
+	}) {
+		_, accepted := wire.permissions_result(invalid, requested[:], nil, out[:])
+		testing.expect(t, !accepted)
+	}
+}

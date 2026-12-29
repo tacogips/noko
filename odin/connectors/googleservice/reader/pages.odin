@@ -3,7 +3,7 @@ package google_service_reader
 import "../spec"
 import "../wire"
 
-MAX_CURSOR_BYTES :: 256
+MAX_CURSOR_BYTES :: wire.MAX_CURSOR_BYTES
 
 Pages :: struct {
 	count, items: int,

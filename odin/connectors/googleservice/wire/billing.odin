@@ -47,3 +47,14 @@ billing_info :: proc(body, project: string, secrets: []string) -> (Billing_Info,
 	hash.hash_string_to_buffer(.SHA256, canonical, fingerprint[:])
 	return info, fingerprint, true
 }
+
+billing_result :: proc(body, project: string, secrets: []string, output: []u8) -> (string, bool) {
+	info, _, ok := billing_info(body, project, secrets)
+	if !ok {return "", false}
+	dst := Buffer{data = output[:min(len(output), spec.MAX_OUTPUT_BYTES)]}
+	write(&dst, "{\"billingEnabled\":", "true" if info.enabled else "false", ",\"billingAccountName\":\"")
+	if info.account_len > 0 {write(&dst, "billingAccounts/", string(info.account[:info.account_len]))}
+	write(&dst, "\"}\n")
+	if dst.failed {return "", false}
+	return string(output[:dst.used]), true
+}

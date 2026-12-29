@@ -1,4 +1,5 @@
 """Offline Google Service consumer, mutation control and shipped help."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -102,6 +103,35 @@ def mutant(output, scratch):
         print("final live recheck mutation triggered an extra send", flush=True)
 
 
+def marker_race(output, scratch):
+    source = ROOT / SUITE / "marker_race"
+    executable = output / "marker-race"
+    log = output / "marker-race-build.log"
+    status, timed_out = run(
+        ["odin", "build", source, "-vet", *check_modes.plain(), f"-out:{executable}"],
+        scratch, log,
+    )
+    if status != 0 or timed_out:
+        return [str(log)]
+    shared = scratch / "race"
+    shared.mkdir(mode=0o700)
+
+    def contender(name):
+        log = output / f"marker-race-{name}.log"
+        status, timed_out = run([executable, shared, name], scratch, log, limit=15, shipped=True)
+        return log, status, timed_out
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(contender, ("a", "b")))
+    failures = [str(log) for log, status, timed_out in results if status != 0 or timed_out]
+    if failures:
+        return failures
+    outcomes = [log.read_bytes().splitlines()[0] for log, _, _ in results]
+    if sorted(outcomes) != [b"Already_Consumed", b"Durable"]:
+        return [str(log) for log, _, _ in results]
+    return []
+
+
 def main():
     output = Path(sys.argv[1]).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -110,6 +140,10 @@ def main():
     ).strip())
     with tempfile.TemporaryDirectory(prefix="run.", dir=base) as tmp:
         scratch = Path(tmp)
+        if sys.argv[2:] == ["marker-race"]:
+            if failures := marker_race(output, scratch):
+                sys.exit("failed: " + ", ".join(failures))
+            return
         if sys.argv[2:] == ["mutant"]:
             mutant(output, scratch)
             return
@@ -142,6 +176,7 @@ def main():
                                     scratch, log, shipped=True)
             if status != expected or timed_out or diagnostic not in log.read_bytes():
                 failed.append(str(log))
+        failed.extend(marker_race(output, scratch))
         mutant(output, scratch)
         if failed:
             sys.exit("failed: " + ", ".join(failed))

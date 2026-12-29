@@ -18,58 +18,75 @@ project_result :: proc(body, project: string, secrets: []string, output: []u8) -
 	root, ok := object_open(&doc, body, spec.MAX_BODY_BYTES)
 	defer object_close(&doc)
 	if !ok {return "", false}
+	dst := Buffer{data = output[:min(len(output), spec.MAX_OUTPUT_BYTES)]}
+	if !project_record(root, project, secrets, &dst) {return "", false}
+	write(&dst, "\n")
+	if dst.failed {return "", false}
+	return string(output[:dst.used]), true
+}
+
+@(private)
+project_record :: proc(root: json.Object, project: string, secrets: []string, dst: ^Buffer) -> bool {
 	name, _ := root["name"].(json.String)
 	id, _ := root["projectId"].(json.String)
 	state, _ := root["state"].(json.String)
-	if !strings.has_prefix(name, "projects/") {return "", false}
+	if !strings.has_prefix(name, "projects/") {return false}
 	number := name[len("projects/"):]
 	if !safe_identifier(number, secrets) || !safe_identifier(id, secrets) ||
-	   (number != project && id != project) {return "", false}
+	   (project != "" && number != project && id != project) {return false}
 	for i in 0..<len(number) {
-		if number[i] < '0' || number[i] > '9' {return "", false}
+		if number[i] < '0' || number[i] > '9' {return false}
 	}
-	if state != "ACTIVE" && state != "DELETE_REQUESTED" {return "", false}
-	dst := Buffer{data = output[:min(len(output), spec.MAX_OUTPUT_BYTES)]}
-	write(&dst, "{\"name\":\"", name, "\",\"projectId\":\"", id, "\",\"state\":\"", state, "\"}\n")
-	if dst.failed {return "", false}
-	return string(output[:dst.used]), true
+	if state != "ACTIVE" && state != "DELETE_REQUESTED" {return false}
+	write(dst, "{\"name\":\"", name, "\",\"projectId\":\"", id, "\",\"state\":\"", state, "\"}")
+	return !dst.failed
 }
 
 key_result :: proc(body, project, key: string, secrets: []string, output: []u8) -> (string, bool) {
 	doc: Document
 	root, ok := object_open(&doc, body, spec.MAX_BODY_BYTES)
 	defer object_close(&doc)
-	if !ok || !safe_identifier(project, secrets) || !safe_identifier(key, secrets) {return "", false}
+	if !ok {return "", false}
+	dst := Buffer{data = output[:min(len(output), spec.MAX_OUTPUT_BYTES)]}
+	if !key_record(root, project, key, secrets, &dst) {return "", false}
+	write(&dst, "\n")
+	if dst.failed {return "", false}
+	return string(output[:dst.used]), true
+}
+
+@(private)
+key_record :: proc(root: json.Object, project, key: string, secrets: []string, dst: ^Buffer) -> bool {
+	if !safe_identifier(project, secrets) {return false}
 	name, _ := root["name"].(json.String)
 	name_bytes: [2 * spec.MAX_ID_BYTES + len("projects//locations/global/keys/")]u8
 	expected := Buffer{data = name_bytes[:]}
-	write(&expected, "projects/", project, "/locations/global/keys/", key)
-	if expected.failed || name != string(name_bytes[:expected.used]) {return "", false}
+	write(&expected, "projects/", project, "/locations/global/keys/")
+	if expected.failed || !strings.has_prefix(name, string(name_bytes[:expected.used])) {return false}
+	id := name[expected.used:]
+	if !safe_identifier(id, secrets) || (key != "" && key != id) {return false}
 
-	dst := Buffer{data = output[:min(len(output), spec.MAX_OUTPUT_BYTES)]}
-	write(&dst, "{\"name\":\"", name, "\",\"apiTargets\":[")
+	write(dst, "{\"name\":\"", name, "\",\"apiTargets\":[")
 	if raw, present := root["restrictions"]; present {
 		restrictions, valid := raw.(json.Object)
-		if !valid {return "", false}
+		if !valid {return false}
 		if targets, has_targets := restrictions["apiTargets"]; has_targets {
 			items, valid_items := targets.(json.Array)
-			if !valid_items || len(items) > spec.MAX_PERMISSIONS {return "", false}
+			if !valid_items || len(items) > spec.MAX_PERMISSIONS {return false}
 			seen: [spec.MAX_PERMISSIONS]string
 			for item, i in items {
 				target, valid_target := item.(json.Object)
-				if !valid_target {return "", false}
+				if !valid_target {return false}
 				service, _ := target["service"].(json.String)
-				if !safe_identifier(service, secrets) {return "", false}
+				if !safe_identifier(service, secrets) {return false}
 				for prior in seen[:i] {
-					if prior == service {return "", false}
+					if prior == service {return false}
 				}
 				seen[i] = service
-				if i > 0 {write(&dst, ",")}
-				write(&dst, "{\"service\":\"", service, "\"}")
+				if i > 0 {write(dst, ",")}
+				write(dst, "{\"service\":\"", service, "\"}")
 			}
 		}
 	}
-	write(&dst, "]}\n")
-	if dst.failed {return "", false}
-	return string(output[:dst.used]), true
+	write(dst, "]}")
+	return !dst.failed
 }
