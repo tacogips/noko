@@ -450,6 +450,7 @@ events_main :: proc(args: []string) -> int {
 		return ev_usage(.Init, false)
 	}
 	if args[0] == "schedules" {
+		if len(args) > 1 && args[1] == "topic" {return topic_jobs_main(args[2:])}
 		return schedules_main(args[1:])
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {

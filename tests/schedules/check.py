@@ -571,6 +571,8 @@ def private_scratch():
 
 
 def main():
+    from topic_jobs import check as topic_jobs_check
+
     os.chdir(ROOT)
     scratch = os.environ.get("RAVEN_RUN_DIR")
     if not scratch:
@@ -641,6 +643,8 @@ def main():
                  f"-define:SCHEDULES_MUTANT={mutant}", f"-out:{bad}"])
             run("replay-rejects-" + mutant, [bad, named[rejected]], replay=(named[rejected], field))
 
+        topic_jobs_check.proofs_and_replay(run, work)
+
     def units():
         sources = sorted(PKG.glob("*_test.odin"))
         pure = [name for source in sources for name in declared(source)]
@@ -653,7 +657,10 @@ def main():
             for label, package, names in (
                     ("decisions", "odin/schedulefire", ["schedulefire." + name for name in pure]),
                     ("options", "odin/eventsserve", ["eventsserve.routine_store_belongs_to_serve"]),
-                    ("host", "odin/cmd/noko", ["main." + name for name in host])):
+                    ("host", "odin/cmd/noko", ["main." + name for name in host]),
+                    ("topic-jobs-store", "odin/topicjobs/store", [
+                        "topicjobs_store.codec_refuses_allocation_failures",
+                        "topicjobs_store.codec_rejects_scoped_image_changes"])):
                 binaries.select(f"unit-{label}-{mode}", package, flags, names)
         for mutant, test in UNIT_MUTANTS.items():
             out = run("unit-rejects-" + mutant,
@@ -673,6 +680,11 @@ def main():
             for case in CASES:
                 run_case(case, private(cases / f"{mode}-{case.__name__}"), str(binary))
                 passed(mode, case.__name__)
+        driver = work / "topic-jobs-driver"
+        run("build-topic-jobs-driver", ["odin", "build", "odin/cmd/noko", "-vet", check_modes.tool(), ATTR,
+                                        "-define:TOPIC_JOB_DRIVER=true", f"-out:{driver}"])
+        run("topic-jobs-consumer", [sys.executable, "-B", "tests/topic_jobs/check.py", evidence / "topic-jobs",
+                                   binaries[check_modes.last()], driver])
         mutant = work / "noko-ignore-overlap"
         run("build-noko-ignore-overlap", ["odin", "build", "odin/cmd/noko", check_modes.tool(), ATTR,
                                           "-define:SCHEDULES_MUTANT=ignore_overlap", f"-out:{mutant}"])

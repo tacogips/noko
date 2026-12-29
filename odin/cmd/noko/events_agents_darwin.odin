@@ -95,6 +95,7 @@ Ees_Agents :: struct {
 	executable:  [1100]u8, // this program, NUL terminated
 	slots:       [evs.MAX_AGENT_RUNS]Ees_Slot,
 	tag:         u32, // given to the next spawn
+	job_attempt: ^Topic_Job_Attempt, // borrowed synchronously by the selected offer
 	// Only tests set these.
 	// lifetime: hook_user is owned by the test and outlives the launch.
 	launch_hook:   proc(user: rawptr, point: Ees_Launch_Point),
@@ -336,7 +337,21 @@ ees_agents_spawn :: proc(a: ^Ees_Agents, slot: int, root_fd: i32, r: evs.Agent_R
 	verb: cstring = evs.CHILD_VERB
 	argv := [?]cstring{path, "events", verb, nil}
 	pid: c.int
-	if ees_posix_spawn(&pid, path, &actions, &attr, raw_data(argv[:]), posix.environ) != 0 || pid <= 0 {
+	if a.job_attempt != nil {
+		Spawn :: struct {
+			pid: ^c.int,
+			path: cstring,
+			actions, attr: ^rawptr,
+			argv: [^]cstring,
+		}
+		// The adapter calls this only while the stack arguments are in scope.
+		call := Spawn{&pid, path, &actions, &attr, raw_data(argv[:])}
+		request := r
+		if !topic_job_guard_spawn(a.job_attempt, &request, &call, proc(data: rawptr) -> bool {
+			s := (^Spawn)(data)
+			return ees_posix_spawn(s.pid, s.path, s.actions, s.attr, s.argv, posix.environ) == 0 && s.pid^ > 0
+		}) {return false}
+	} else if ees_posix_spawn(&pid, path, &actions, &attr, raw_data(argv[:]), posix.environ) != 0 || pid <= 0 {
 		return false
 	}
 	a.slots[slot] = {pid = i32(pid), run_id = r.run_id, tag = a.tag}

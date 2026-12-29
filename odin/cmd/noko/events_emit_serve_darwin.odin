@@ -87,6 +87,8 @@ Ees_Run :: struct {
 	mock:   bool,
 	mode:   evs.Mode,
 	agents: Ees_Agents,
+	jobs: Topic_Job_Service,
+	job_attempt: ^Topic_Job_Attempt,
 	fault:  ^Ees_Faults, // test only
 	// Only tests set these: the dispatch of a rule without a catalog.
 	// lifetime: stand_in_user is owned by the test and outlives the run.
@@ -228,9 +230,9 @@ ees_read_fd :: proc(fd: i32, limit: int, private_only: bool, allocator: mem.Allo
 }
 
 // A path given on the command line.
-@(private = "file")
 ees_read_argument :: proc(path: string, private_only: bool, allocator: mem.Allocator) -> ([]u8, bool) {
-	name := strings.clone_to_cstring(path, allocator)
+	name, err := strings.clone_to_cstring(path, allocator)
+	if err != nil {return nil, false}
 	fd := i32(posix.open(name, {.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}, {}))
 	return ees_read_fd(fd, evs.MAX_ENVELOPE_BYTES, private_only, allocator)
 }
@@ -313,7 +315,6 @@ ees_load :: proc(config: ^Ees_Config, guard: ^Ees_Guard, stable := false) -> str
 	return ees_bind_config(config, data, guard)
 }
 
-@(private = "file")
 ees_close :: proc(config: ^Ees_Config) {
 	if config.root_fd >= 0 {
 		_ = posix.close(posix.FD(config.root_fd))
@@ -427,7 +428,6 @@ Ees_Reply :: struct {
 	allow:  string,
 }
 
-@(private = "file")
 ees_error_reply :: proc(status: int, error: string, allocator: mem.Allocator, allow := "") -> Ees_Reply {
 	return {status = status, body = ees_join({`{"error":"`, error, `"}`}, allocator), allow = allow}
 }
@@ -682,7 +682,7 @@ ees_exchange :: proc(server: ^Ees_Server, sock: net.TCP_Socket, authority, token
 		ees_drain(sock)
 		return
 	}
-	admission := evs.admit_request(head, authority, token)
+	admission, is_job := topic_job_http_admit(head, &server.run.jobs, authority, token)
 	if admission.status != 0 {
 		ees_send(sock, ees_error_reply(admission.status, admission.error, allocator, admission.allow), allocator)
 		ees_drain(sock)
@@ -710,7 +710,9 @@ ees_exchange :: proc(server: ^Ees_Server, sock: net.TCP_Socket, authority, token
 		got += n
 	}
 	reply: Ees_Reply
-	if admission.route == .Emit {
+	if is_job {
+		reply = topic_job_service_request(&server.run.jobs, body, allocator)
+	} else if admission.route == .Emit {
 		reply = ees_intake(server, body, allocator)
 	} else {
 		reply = ees_graphql(server, body, allocator)
@@ -796,7 +798,9 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 	for !server.tracker.stopped && !hookintake.stop_requested() {
 		ees_agents_reap(&server.run.agents)
 		virtual.arena_free_all(&request)
+		topic_job_driver_sample(&server.schedules.topic_job)
 		ees_schedules_pass(server, allocator)
+		if !topic_job_driver_step(&server.schedules.topic_job) {return false}
 		if server.tracker.stopped || hookintake.stop_requested() {
 			break
 		}
@@ -836,7 +840,7 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 }
 
 @(private = "file")
-ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
+ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator, selection: Topic_Job_Selection) -> int {
 	// Declared first: config.doc keeps this allocator.
 	config_guard: Ees_Guard
 	_ = ees_guard_init(&config_guard, allocator)
@@ -845,11 +849,11 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 		ees_close(&config)
 		return ees_fail(.Serve, reason)
 	}
-	return ees_serve_loaded(&config, opts, allocator)
+	return ees_serve_loaded(&config, opts, allocator, selection)
 }
 
 // Serves a loaded configuration and closes its descriptor on every path.
-ees_serve_loaded :: proc(config: ^Ees_Config, opts: evs.Options, allocator: mem.Allocator) -> int {
+ees_serve_loaded :: proc(config: ^Ees_Config, opts: evs.Options, allocator: mem.Allocator, selection := Topic_Job_Selection{}) -> int {
 	defer ees_close(config)
 	if opts.mock_scenario != "" && !ees_mock_valid(opts.mock_scenario, allocator) {
 		return ees_fail(.Serve, "invalid mock scenario")
@@ -899,8 +903,18 @@ ees_serve_loaded :: proc(config: ^Ees_Config, opts: evs.Options, allocator: mem.
 	if reason, exit := ees_agents_prepare(&server.run.agents, opts, allocator); exit != 0 {
 		return ees_fail(.Serve, reason, exit) if reason != "" else exit
 	}
+	server.run.jobs.selected = selection
+	job_raw: [32]u8
+	job_hex: [64]u8
+	defer mem.zero_explicit(&job_raw, size_of(job_raw))
+	defer mem.zero_explicit(&job_hex, size_of(job_hex))
+	if !topic_job_service_prepare(&server.run, &job_raw, &job_hex, allocator) ||
+	   server.run.jobs.token == token {
+		return ees_fail(.Serve, "topic job listener refused")
+	}
 	server.schedules.store_fd = -1
 	defer ees_schedules_close(&server.schedules)
+	if !topic_job_driver_open(server) {return ees_fail(.Serve, "topic job clock refused")}
 	if reason, exit := ees_schedules_open(server); exit != 0 {
 		return ees_fail(.Serve, reason, exit) if reason != "" else exit
 	}
@@ -925,18 +939,7 @@ ees_serve_loaded :: proc(config: ^Ees_Config, opts: evs.Options, allocator: mem.
 		return ees_fail(.Serve, "cannot mount the query schema")
 	}
 
-	ready := evs.writer(allocator)
-	defer mem.zero_explicit(raw_data(ready.bytes), len(ready.bytes))
-	evs.put(&ready, `{"ready":true,"host":"127.0.0.1","port":`)
-	evs.put_integer(&ready, i64(listener.port))
-	evs.put(&ready, `,"url":"http://`)
-	evs.put(&ready, hookintake.listener_authority(&listener))
-	evs.put(&ready, `","probe_token":"`)
-	evs.put(&ready, token)
-	evs.put(&ready, "\"}\n")
-	if ready.failed || !ees_write(.Err, string(ready.bytes[:])) {
-		return 1
-	}
+	if !topic_job_ready(&listener, token, server.run.jobs.token, allocator) {return 1}
 
 	loop_ok := ees_loop(server, &listener, token, opts.has_channel)
 	// No new event is accepted while the runs end. Reaching --limit lets them
@@ -960,7 +963,9 @@ events_emit_serve_main :: proc(args: []string) -> int {
 	if len(args) == 1 && args[0] == evs.CHILD_VERB {
 		return events_agent_child_main()
 	}
-	opts, fault := evs.parse_args(args)
+	selection, tail, selected := topic_job_select(args)
+	if !selected {return ees_fail(.Serve, "invalid topic job listener selector", 2)}
+	opts, fault := evs.parse_args(tail)
 	if fault.reason != "" {
 		_ = ees_write(.Err, "noko: error: events: ")
 		_ = ees_write(.Err, fault.reason)
@@ -971,6 +976,7 @@ events_emit_serve_main :: proc(args: []string) -> int {
 		_ = ees_write(.Err, "\n")
 		return 2
 	}
+	if !topic_job_listener_options(selection, opts) {return ees_fail(.Serve, "invalid topic job listener options", 2)}
 	if opts.help {
 		usage := EES_USAGE_EMIT if opts.verb == .Emit else EES_USAGE_SERVE
 		return 0 if ees_write(.Out, usage) else 1
@@ -985,5 +991,5 @@ events_emit_serve_main :: proc(args: []string) -> int {
 		if opts.redispatch != "" do return ees_redispatch(opts, allocator)
 		return ees_emit(opts, allocator)
 	}
-	return ees_serve(opts, allocator)
+	return ees_serve(opts, allocator, selection)
 }

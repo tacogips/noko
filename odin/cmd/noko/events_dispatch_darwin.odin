@@ -302,6 +302,17 @@ Ees_Prepared :: struct {
 	root_ids: [4]u64,
 }
 
+ees_routine_inputs :: proc(events: ^evs.Doc, payload: int, allocator: mem.Allocator) -> ([dynamic]evs.Pair, bool) {
+	pairs := make([dynamic]evs.Pair, allocator)
+	for i := events.nodes[payload].first; i != 0; i = events.nodes[i].sibling {
+		if events.nodes[i].kind != .String {continue}
+		if _, err := append(&pairs, evs.Pair{events.nodes[i].key, events.nodes[i].text}); err != nil {
+			return nil, false
+		}
+	}
+	return pairs, true
+}
+
 ees_dispatch_prepare :: proc(
 	run: ^Ees_Run,
 	rule: Ees_Rule,
@@ -315,16 +326,9 @@ ees_dispatch_prepare :: proc(
 	pairs: [dynamic]evs.Pair
 	inputs: ph.Inputs
 	if rule.routine {
-		// The string members of the payload, offered to the workflow.
-		pairs = make([dynamic]evs.Pair, allocator)
-		for i := events.nodes[envelope.payload].first; i != 0; i = events.nodes[i].sibling {
-			if events.nodes[i].kind != .String {
-				continue
-			}
-			if _, err := append(&pairs, evs.Pair{events.nodes[i].key, events.nodes[i].text}); err != nil {
-				return ees_refused("workflow admission failed")
-			}
-		}
+		ok: bool
+		pairs, ok = ees_routine_inputs(events, envelope.payload, allocator)
+		if !ok {return ees_refused("workflow admission failed")}
 	} else {
 		rendered: bool
 		limits := evs.Template_Limits{bindings = ph.MAX_INPUT_BINDINGS, bytes = ph.MAX_INPUT_BYTES}
@@ -406,6 +410,10 @@ ees_dispatch_prepare :: proc(
 		return ees_refused("workflow admission failed")
 	}
 
+	if attempt := run.job_attempt; attempt != nil &&
+	   !topic_job_dispatch_matches(attempt, workflow, pairs[:], allocator) {
+		return ees_refused("topic job preparation changed")
+	}
 	prepared.inputs, prepared.pairs = inputs, pairs[:]
 	if retained && !ees_retained_plan(&workflow.plan) {
 		return ees_refused("workflow route is unavailable for redispatch")
@@ -430,6 +438,7 @@ ees_dispatch_prepare :: proc(
 	})
 	#partial switch verdict {
 	case .In_Process:
+		if run.job_attempt != nil {return ees_refused("topic job needs an agent launch")}
 		if retained && granted {
 			return ees_refused("local redispatch does not accept a launch grant")
 		}
