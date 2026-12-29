@@ -589,7 +589,7 @@ launch_guard :: proc(s: ^Trust_Slot, j: ^Launch_Job) -> bool {
 	}
 	for {
 		sample := sync.atomic_load(&s.progress)
-		if sync.atomic_load(&j.state) == JOB_CLAIMED { return false }
+		if sync.atomic_load(&j.state) != JOB_READY { return false }
 		expires := sync.atomic_load(&j.expire_ns)
 		if sync.atomic_load(&j.abort) != 0 || claim_expired(tick_ns(), expires) {
 			if _, won := sync.atomic_compare_exchange_strong(&j.state, JOB_READY, JOB_ENDED); won {
@@ -723,6 +723,9 @@ launch_drain_abort :: proc(st: ^State) -> bool {
 		return ok
 	}
 	detect := drain_detect(s, j)
+	// Revoke a ready reservation here when release wins. Its guard can finish
+	// independently of the reap. An expiry that won the CAS still drains.
+	_, _ = sync.atomic_compare_exchange_strong(&j.state, JOB_READY, JOB_ENDED)
 	sync.atomic_store(&j.abort, 1)
 	slot_notify(s)
 	invalidate_mark(s, j)

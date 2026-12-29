@@ -243,10 +243,14 @@ scenario_exclusion :: proc() {
 	defer pt.release(&b)
 	check(pt.reserve(a, LIM) == .Ok, "first reservation")
 	check(pt.reserve(b, LIM) != .Ok, "a second simultaneous reservation is refused")
-	check(pt.unreserve(a), "release")
+	released := pt.unreserve(a)
+	if !released { report() }
+	check(released, "release")
 	check(!pt.unreserve(a), "double release is refused")
 	check(pt.reserve(b, LIM) == .Ok, "the slot is reusable after release")
-	check(pt.unreserve(b), "release again")
+	released = pt.unreserve(b)
+	if !released { report() }
+	check(released, "release again")
 	check(pt.supervise(), "slot free")
 }
 

@@ -1120,7 +1120,7 @@ prompt_stop_case :: proc(t: ^testing.T, slot: ^Trust_Slot) {
 	if !testing.expect_value(t, reserve_guarded(h, LIM), Reserve_Status.Cancelled) { return }
 	tm := timing_of(slot)
 	testing.expect(t, tm.return_ns - tm.detect_ns <= TRUST_CLEANUP_NS + 20 * MS_TO_NS)
-	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(0))
+	testing.expectf(t, sync.atomic_load(&slot.violation) == 0, "prompt stop cleanup timing %v", tm)
 	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(0))
 	testing.expect(t, !st.facts.cleanup_failed)
 	expect_drain_order(t, tm)
@@ -1263,7 +1263,12 @@ schedule_launch :: proc(s: ^Trust_Slot, point: Launch_Probe) {
 				wait_meeting(m, sample, end)
 			}
 		}
-	case .Owner_Snapshot, .Owner_Release, .Owner_Draining, .Teardown_Drain, .Owner_Finish:
+	case .Owner_Draining:
+		if m.schedule == .Owner_First {
+			remaining := timing_of(s).detect_ns + TRUST_CLEANUP_NS - tick_ns()
+			if !await_worker(s, remaining) { sync.atomic_store(&m.failed, 1) }
+		}
+	case .Owner_Snapshot, .Owner_Release, .Teardown_Drain, .Owner_Finish:
 	}
 }
 
@@ -1451,6 +1456,7 @@ reentry_from_a_control_callback_is_refused :: proc(t: ^testing.T) {
 Meet :: struct {
 	arrived: int, // atomic
 	abort:   u32, // atomic
+	progress: sync.Futex,
 }
 
 @(private = "file")
@@ -1459,15 +1465,31 @@ MEET_NS :: 30 * SECOND_NS
 @(private = "file")
 meet :: proc(m: ^Meet, parties: int) -> bool {
 	sync.atomic_add(&m.arrived, 1)
+	notify_meet(m)
 	end := tick_ns() + MEET_NS
-	for sync.atomic_load(&m.arrived) < parties {
-		if sync.atomic_load(&m.abort) != 0 || tick_ns() >= end {
-			sync.atomic_store(&m.abort, 1)
+	for {
+		sample := sync.atomic_load(&m.progress)
+		if sync.atomic_load(&m.arrived) >= parties { return true }
+		if sync.atomic_load(&m.abort) != 0 { return false }
+		remaining := end - tick_ns()
+		if remaining <= 0 {
+			abort_meet(m)
 			return false
 		}
-		_ = c_poll(nil, 0, 1)
+		_ = sync.futex_wait_with_timeout(&m.progress, u32(sample), time.Duration(remaining))
 	}
-	return true
+}
+
+@(private = "file")
+notify_meet :: proc(m: ^Meet) {
+	sync.atomic_add(&m.progress, sync.Futex(1))
+	sync.futex_broadcast(&m.progress)
+}
+
+@(private = "file")
+abort_meet :: proc(m: ^Meet) {
+	sync.atomic_store(&m.abort, 1)
+	notify_meet(m)
 }
 
 @(private = "file")
@@ -1496,7 +1518,7 @@ race :: proc(job: Racer_Job) {
 	ctl := Ctl{cancel_spawned = job.slot if job.stop_on_spawn else nil}
 	h, _, status := bind_slot(&ctl, job.slot, job.fx, REFUSING if job.refuse else context.allocator)
 	if status != .Ok {
-		sync.atomic_store(&job.meet.abort, 1)
+		abort_meet(job.meet)
 		return
 	}
 	defer release(&h)
@@ -1521,7 +1543,7 @@ run_race :: proc(slot: ^Trust_Slot, fx: ^Fx, refuse_thread, refuse_open: int, st
 		threads[i] = thread.create_and_start_with_poly_data(Racer_Job{slot = slot, fx = fx, meet = &m, out = &racers[i], refuse = refuse_open == i + 1, stop_on_spawn = stop_on_spawn}, race)
 		context.allocator = old
 		if threads[i] == nil {
-			sync.atomic_store(&m.abort, 1)
+			abort_meet(&m)
 			break
 		}
 	}
@@ -1741,6 +1763,11 @@ guard_release_case :: proc(t: ^testing.T, slot: ^Trust_Slot, m: ^Launch_Meeting,
 	} else {
 		testing.expect(t, !st.facts.cleanup_failed)
 		expect_clean(t, slot)
+		if schedule == .Owner_First {
+			tm := timing_of(slot)
+			testing.expect(t, tm.worker_done_ns > 0 && tm.worker_done_ns <= tm.kill_ns,
+				"owner's release lets the guard finish before the owner's first signal")
+		}
 	}
 	testing.expect_value(t, sync.atomic_load(&m.failed), u32(0))
 	testing.expect(t, gone(slot, pid))
@@ -1774,7 +1801,7 @@ run_drainers :: proc(slot: ^Trust_Slot, refuse_thread: int) -> (ok: [2]bool, set
 		threads[i] = thread.create_and_start_with_poly_data(Drainer_Job{slot = slot, meet = &m, ok = &ok[i]}, drain_together)
 		context.allocator = old
 		if threads[i] == nil {
-			sync.atomic_store(&m.abort, 1)
+			abort_meet(&m)
 			set_up = false
 			break
 		}
@@ -1850,7 +1877,7 @@ contend :: proc(job: Contender_Job) {
 	ctl: Ctl
 	h, st, status := bind_slot(&ctl, job.slot, job.fx, context.allocator)
 	if status != .Ok {
-		sync.atomic_store(&job.meet.abort, 1)
+		abort_meet(job.meet)
 		return
 	}
 	defer release(&h)
@@ -1945,10 +1972,9 @@ finalization_keeps_the_retained_pid_until_the_owner_publishes_its_result :: proc
 	fx: Fx
 	race := Finish_Race{slot = &slot}
 	defer dispose_slot(t, &slot)
-	// lifetime: race stays in this frame through the contender join and the
-	// synchronous owner teardown. The slot probe is cleared before reuse.
 	slot.probe, slot.probe_ctx = pause_finalization, &race
 	defer { slot.probe, slot.probe_ctx = nil, nil }
+	// lifetime: race stays in this frame through the contender join and synchronous owner teardown.
 	th := thread.create_and_start_with_poly_data(&race, contend_at_finalization)
 	if !testing.expect(t, th != nil) { return }
 	pid, acquired := acquire_child(&slot, &fx, .Live)
