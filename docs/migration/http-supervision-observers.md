@@ -1,6 +1,6 @@
 # Observing HTTP turns and blocked launch cleanup under load
 
-Design for `http-supervision-observers` at `d28a3cdc4eff5e130108bfcef6a420755fa62f31`. Both reproduced failures are fixture errors. The reported historic assertions alone cannot identify which schedule occurred on that machine. No change to production authority, timeouts, transport, pinned dependencies, proofs or gate definitions is needed for these reproductions.
+Design for `http-supervision-observers` at `d28a3cdc4eff5e130108bfcef6a420755fa62f31`. Both reproduced failures are fixture errors. The reported historic assertions alone cannot identify which schedule occurred on that machine. Keep production authority, timeouts, transport behavior, pinned dependencies, proofs and gate logic unchanged. The test hook changes a reviewed source digest in the loopback adapter manifest.
 
 ## Focused baseline
 
@@ -37,9 +37,24 @@ The reviewed rule in `docs/migration/noko-transport-launch.md:152–160` require
 * This works because each local child is the sole producer, has exited and cannot issue another connect, and a completed connection is already queued or owned. A single server thread orders all observation and join publishes it. End the interval independently of expected counts, including zero. Never poll until counts agree. Preserve lines 87, 97, 103–104 exactly, every allocation cut, all denial, stdout, receipt and final path/header/body checks. No synthetic connection on the measured port for synchronization.
 * Add deterministic loopback controls in the consumer checker. Gate serving until a connect-and-close client has exited, then finish the interval and require one accept and zero POSTs. Follow with an empty interval requiring both deltas zero. Gate a complete POST before recording until its sender has closed, then require the request and exact bytes in that interval. Release gates in finally with bounded waits. Include two queued connections to prove draining counts both and the at-most-one predicate rejects that observation. Keep controls separate from product counts. Reapply the delayed-handler schedule to the real allocation sweep. The observed cut must now have delta one even if setup finishes after child exit. Do not hardcode an allocation index as a substitute for the sweep.
 
+## Design review P1 — preserve loopback adapter source verification
+
+The change set includes this design, the four source files above and `tests/provider_transport/loopback_tls/adapter-manifest.json`. Its line 8 pins the current SHA-256 of `odin/providertransport/launch_darwin.odin` to `7fd76348290ed2e365face48c16d0909ecdc544c725c15161687eb89e3c07b6a`. The handshake is test-only but its containing file is a non-test input. The exact-byte invariant in `tests/provider_transport/loopback_tls/check.py:186–206` correctly rejects the edited file with the old pin. The omission was in the design.
+
+After reviewing the launch diff for test-only scope, run the existing generator once from the checkout root in the private environment below. Inspect the entire manifest diff. Commit only the changed digest for that launch file alongside the source. Confirm it equals the new file hash. Investigate any unrelated drift independently. Keep the verifier, generator, other pins, templates, frozen cases and mutation controls intact.
+
+```sh
+mise exec -- python -B tests/provider_transport/loopback_tls/make_manifest.py
+git diff -- tests/provider_transport/loopback_tls/adapter-manifest.json
+shasum -a 256 odin/providertransport/launch_darwin.odin
+mise exec -- python -B -c 'import json, runpy; m = runpy.run_path("tests/provider_transport/loopback_tls/check.py"); m["verify_sources"](json.loads((m["HERE"] / "adapter-manifest.json").read_text()))'
+```
+
+The final command is a focused probe of the real adapter verifier. With edited source and stale manifest it must report digest drift. With the refreshed pin it must exit zero. Record its full log path and exit status. Require the full `loopback/adapter-check` in `tests/provider_transport/gate/run.py:274–286` to pass under `verify:provider-transport` in the coordinator's integration `--all` run. Keep the sealed slice batch unchanged.
+
 ## Evidence and handoff
 
-The four source files named in the two repairs and this design are the change set. No review findings or parallel design were present. Use the inherited internal roots, resolve the build root with `mise exec -- python -B scripts/odin_paths.py` before setting private HOME and TMPDIR/TMP/TEMP, and clean only the private run. Leave ODIN_CHECK_RELEASE unset. For focused development inside that environment with prepared TLS, use a private output directory under .raven and the following commands (use the copied package path for the scheduling probe).
+Use the inherited internal roots, resolve the build root with `mise exec -- python -B scripts/odin_paths.py` before setting private HOME and TMPDIR/TMP/TEMP, and clean only the private run. Leave ODIN_CHECK_RELEASE unset. For focused development inside that environment with prepared TLS, use a private output directory under .raven and the following commands (use the copied package path for the scheduling probe).
 
 ```sh
 mode=$(mise exec -- python -B -c 'from scripts.check_modes import tool; print(tool())')
