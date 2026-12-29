@@ -20,6 +20,7 @@ import runhost "../../runhost"
 import "core:fmt"
 import "core:mem"
 import "core:sys/posix"
+import "core:time"
 
 @(private)
 RUN_COMMAND :: "run"
@@ -57,7 +58,7 @@ direct_release_source :: proc(s: ^Direct_Source) {
 
 // A file source, or inline text where `@FILE` names a project file.
 @(private)
-direct_load_source :: proc(command, value: string, file: bool) -> (Direct_Source, int) {
+direct_load_source :: proc(command, value: string, file: bool, deadline: time.Tick = {}, stop: proc() -> bool = nil) -> (Direct_Source, int) {
 	path := value
 	if !file {
 		if len(value) == 0 || value[0] != '@' {return {bytes = transmute([]u8)value}, 0}
@@ -65,8 +66,18 @@ direct_load_source :: proc(command, value: string, file: bool) -> (Direct_Source
 	}
 	project := catalog_input_directory() if command == RUN_COMMAND else catalog_project_directory()
 	if project < 0 {return {}, fail_direct(1, command, "project root unavailable")}
-	defer _ = posix.close(posix.FD(project))
-	bytes, err := catalog.read_input_file(project, path, nil, context.allocator)
+	bytes, err := catalog.read_input_file(project, path, nil, context.allocator, deadline, stop)
+	closed := posix.close(posix.FD(project)) == .OK
+	if !closed {
+		source := Direct_Source{bytes = bytes, owned = true}
+		direct_release_source(&source)
+		return {}, fail_direct(1, command, "cannot close project root")
+	}
+	if (stop != nil && stop()) || (deadline != {} && time.tick_diff(time.tick_now(), deadline) <= 0) {
+		source := Direct_Source{bytes = bytes, owned = true}
+		direct_release_source(&source)
+		return {}, 1
+	}
 	if err == .Out_Of_Memory {return {}, fail_direct(1, command, "out of memory")}
 	if err != .None {return {}, fail_direct(2, command, "invalid input", "unreadable or unsafe file")}
 	return {bytes = bytes, owned = true}, 0
@@ -214,6 +225,7 @@ direct_run_main :: proc(args: []string) -> int {
 		fr.native_ignore_sigpipe()
 		return 0 if pdfcli.write_all(.Out, directrun.RUN_HELP_TEXT) else 1
 	}
+	if options.route == .Submit {return submit_run(&options)}
 	buf: [directrun.MAX_DELEGATED]string
 	tail := directrun.delegated_tail(&options, &buf)
 	switch options.route {
@@ -223,6 +235,7 @@ direct_run_main :: proc(args: []string) -> int {
 		return runhost.process_main(RUN_COMMAND, tail)
 	case .Catalog: return direct_catalog_run(&options, tail)
 	case .Named: return named_run_main(&options, tail)
+	case .Submit: return 2
 	}
 	return 2
 }

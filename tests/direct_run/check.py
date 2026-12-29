@@ -38,6 +38,7 @@ HOST_TESTS = [
     "main.direct_variables_refuse_non_text",
     "main.direct_routes_precede_the_agent_fallback",
     "main.direct_allocation_failures_refuse_before_any_effect",
+    "main.submit_launch_value_allocation_failures",
     "main.session_allocation_failures_refuse_before_any_effect",
     "main.a_session_report_is_sent_whole_or_not_at_all",
     "main.a_node_report_is_sent_whole_or_not_at_all",
@@ -127,7 +128,9 @@ OUTER = ["odin/cmd", "odin/catalog", "odin/runhost", "odin/planhost", "odin/call
 deps("deps-directrun", "odin/directrun", forbid=["vendor", *OUTER])
 deps("deps-replay", "odin/directrun/replay", ["odin/directrun", "vendor/raven/quint-odin"], OUTER)
 deps("deps-consumer", "odin/directrun/consumer", ["odin/directrun"], OUTER)
-deps("deps-cli", "odin/cmd/noko", ["odin/directrun"])
+deps("deps-cli", "odin/cmd/noko", ["odin/directrun", "odin/serviceclient"])
+deps("deps-submit", "odin/serviceclient", ["odin/launchvalues"],
+     ["odin/cmd", "odin/runhost", "odin/flowapi", "odin/flowrun", "odin/webcli"])
 
 # 2. Private helpers stay private to an external consumer.
 PROBE = RUN / "probes"
@@ -157,13 +160,16 @@ require(aggregate is not None and aggregate[1].count('"verify:direct-run"') == 1
         "the aggregate runs verify:direct-run once")
 
 # 3b. Lean, and no proof hole.
-lean = PKG / "proofs" / "DirectRun.lean"
-ok, text = run("lean", [".raven/raven", "lean", "prove", lean])
-require(ok and "axiom audit ok" in text.lower() and "sorryAx" not in text, "the proof did not pass the axiom audit")
-source = re.sub(r"/-.*?-/", "", lean.read_text(), flags=re.S)
-source = re.sub(r"--[^\n]*", "", source)
-for hole in ("sorry", "axiom", "native_decide", "unsafe", "implemented_by", "extern"):
-    require(not re.search(rf"\b{hole}\b", source), f"proof mentions {hole}")
+for label, lean in (
+    ("lean", PKG / "proofs" / "DirectRun.lean"),
+    ("lean-submit", ROOT / "odin/serviceclient/submit/proofs/Submit.lean"),
+):
+    ok, text = run(label, [".raven/raven", "lean", "prove", lean])
+    require(ok and "axiom audit ok" in text.lower() and "sorryAx" not in text, "the proof did not pass the axiom audit")
+    source = re.sub(r"/-.*?-/", "", lean.read_text(), flags=re.S)
+    source = re.sub(r"--[^\n]*", "", source)
+    for hole in ("sorry", "axiom", "native_decide", "unsafe", "implemented_by", "extern"):
+        require(not re.search(rf"\b{hole}\b", source), f"proof mentions {hole}")
 
 # 4. Native tests and the consumer, both modes, bad memory failing the run.
 for mode in check_modes.select(("none", "speed")):
@@ -195,6 +201,13 @@ if ok:
     except (ValueError, OSError) as exc:
         require(False, f"simulation validation: {exc}")
 
+
+submit_spec = "odin/serviceclient/submit/model.qnt"
+run("raven-quint-submit-check", [".raven/raven", "quint", "check", submit_spec])
+run("quint-submit-named-runs", ["quint", "test", submit_spec, "--match", "_run$", "--backend", "rust",
+                                f"--seed={SEED}", "--out-itf", f"{traces}/submit-{{test}}.itf.json"])
+run("quint-submit-invariant", ["quint", "run", submit_spec, "--invariant=safe", "--max-samples=10000",
+                               "--max-steps=30", f"--seed={SEED}", "--backend", "rust", "--verbosity=1"])
 
 # 6. Replay through production, then mutants that must each diverge.
 def build_replay(label, mode, mutant=None):
