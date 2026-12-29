@@ -553,8 +553,8 @@ def main():
     deps("replay", "tests/web_editor/replay", require=["odin/webeditor"], forbid=outer)
     deps("receipt-replay", RECEIPT_REPLAY, require=["odin/webeditor"], forbid=outer)
 
-    run("private-probe", ["odin", "build", str(Path(PRIVATE_PROBE).parent), *check_modes.plain(), "-vet",
-                          "-max-error-count:20", f"-out:{work}/probe-private"],
+    run("private-probe", ["odin", "check", str(Path(PRIVATE_PROBE).parent), "-vet",
+                          "-max-error-count:20"],
         judged=lambda code, text: private_refusal(code, text, str(ROOT / PRIVATE_PROBE)))
 
     run("lean", [".raven/raven", "lean", "prove", PROOF])

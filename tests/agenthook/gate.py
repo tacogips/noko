@@ -95,8 +95,7 @@ def main():
              forbid=["odin/hookcli", *effects])
 
     # Public import boundary.
-    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", "-max-error-count:40",
-                                  f"-out:{work}/probe-private"], expect_fail=True)
+    probe = run("probe-private", ["odin", "check", TESTS / "probe_private", "-vet", "-max-error-count:40"], expect_fail=True)
     for package, names in PRIVATE_NAMES.items():
         for name in names:
             require(f"'{name}' is not exported by '{package}'" in probe, f"probe did not refuse {name}")

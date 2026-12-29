@@ -129,9 +129,8 @@ def main():
         run(f"mutant-build-{name}", ["odin", "build", tree / "tests/task_transfer/replay", *check_modes.plain(), f"-out:{binary}"])
         need(any(diverges(binary, p) for p in directed), f"mutant {name} survived the witnesses")
 
-    run("probe-public", ["odin", "build", "tests/task_transfer/probe_ok", *check_modes.plain(), "-vet", f"-out:{work / 'probe-ok'}"])
-    out = run("probe-private", ["odin", "build", "tests/task_transfer/probe_private", *check_modes.plain(), "-max-error-count:20",
-                                f"-out:{work / 'probe-private'}"], expect_fail=True)
+    run("probe-public", ["odin", "check", "tests/task_transfer/probe_ok", "-vet"])
+    out = run("probe-private", ["odin", "check", "tests/task_transfer/probe_private", "-max-error-count:20"], expect_fail=True)
     for name in PRIVATE:
         need(f"'{name}' is not exported by 'runhost'" in out, f"private probe {name}")
 

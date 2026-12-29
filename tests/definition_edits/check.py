@@ -64,8 +64,7 @@ def boundaries():
                          "vendor/odin-graphql"])
     run("deps-api", ["python", "-B", DEPS, "odin/definitionapi", "--require", "odin/catalog", "--forbid", "odin/cmd"])
     run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/definitionapi"])
-    out = run("probe-private", ["odin", "build", "tests/definition_edits/probe_private", *check_modes.plain(), "-max-error-count:20",
-                                f"-out:{RUN}/probe-private"], expect=(1,))
+    out = run("probe-private", ["odin", "check", "tests/definition_edits/probe_private", "-max-error-count:20"], expect=(1,))
     for name in ("publish_prepared", "commit_publication", "load_branch", "plan_definition", "record_definition"):
         require(f"'{name}' is not exported by 'catalog'" in out, f"private name {name} was not refused")
 

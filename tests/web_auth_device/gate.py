@@ -87,8 +87,7 @@ def main():
     if links != [f'foreign import sqlite "{HAKO}"']:
         sys.exit(f"the store links something else: {links}")
 
-    refused = run("private-probe", ["odin", "build", f"{TESTS}/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                    f"-out:{work}/probe-private"], fails=True)
+    refused = run("private-probe", ["odin", "check", f"{TESTS}/probe_private", "-vet", "-max-error-count:20"], fails=True)
     for name in PRIVATE:
         if f"'{name}' is not exported by" not in refused:
             sys.exit(f"private probe failed for another reason: {name}")

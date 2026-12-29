@@ -194,7 +194,7 @@ def main():
     boundary("control-replay", TESTS / "control_replay", require_=["odin/research"],
              forbid=["odin/research/store", "odin/researchcli", *host])
 
-    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", f"-out:{work}/probe"],
+    probe = run("probe-private", ["odin", "check", TESTS / "probe_private", "-vet"],
                 expect_fail=True)
     for name in ("open_conn", "gather"):
         require(f"'{name}' is not exported" in probe, f"probe did not refuse {name}")

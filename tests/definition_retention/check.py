@@ -50,8 +50,8 @@ def boundaries():
                                    "odin/definitionretention", "--forbid", "odin/cmd"])
     run("deps-retention-replay", ["python", "-B", edits.DEPS, "tests/definition_retention/replay", "--require",
                                   "odin/definitionretention", "--forbid", "odin/catalog", "--forbid", "odin/cmd"])
-    out = run("probe-retention-private", ["odin", "build", "tests/definition_retention/probe_private", *check_modes.plain(),
-                                          "-max-error-count:20", f"-out:{RUN}/probe-retention"], expect=(1,))
+    out = run("probe-retention-private", ["odin", "check", "tests/definition_retention/probe_private",
+                                          "-max-error-count:20"], expect=(1,))
     for name in PRIVATE:
         require(f"'{name}' is not exported by 'catalog'" in out, f"private name {name} was not refused")
 

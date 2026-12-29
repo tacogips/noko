@@ -105,8 +105,7 @@ for mode in check_modes.select(("none", "speed")):
     if exe:
         ok, out = run(f"consumer-run-{mode}", [exe])
         require(ok and "loopcli consumer ok" in out, f"consumer-{mode} did not report success")
-ok, out = run("private-probe", ["odin", "build", "tests/loop_cli/private_probe", "-o:none",
-                                f"-out:{RUN}/private-probe"], expect=(1,))
+ok, out = run("private-probe", ["odin", "check", "tests/loop_cli/private_probe"], expect=(1,))
 require(ok and "'render' is not exported by 'lc'" in out, "the private probe failed for another reason")
 
 # 3. Lean page law.

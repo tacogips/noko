@@ -169,9 +169,8 @@ def main():
     for source in PKG.glob("*.odin"):
         imports = re.findall(r'^\s*import\s', source.read_text(), re.M)
         require(not imports, f"{source.name} must import nothing")
-    run("probe-ok", ["odin", "build", HERE / "probe_ok", "-vet", "-o:none", f"-out:{work}/probe-ok"])
-    text = run("probe-private", ["odin", "build", HERE / "probe_private", "-o:none", "-max-error-count:30",
-                                 f"-out:{work}/probe-private"], expect_fail=True)
+    run("probe-ok", ["odin", "check", HERE / "probe_ok", "-vet"])
+    text = run("probe-private", ["odin", "check", HERE / "probe_private", "-max-error-count:30"], expect_fail=True)
     for alias, names in (("tc", PRIVATE), ("tui", PRIVATE_TUI)):
         for name in names:
             require(f"'{name}' is not exported by '{alias}'" in text, f"probe did not refuse {name}")

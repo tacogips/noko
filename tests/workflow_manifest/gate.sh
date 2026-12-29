@@ -33,7 +33,7 @@ for mode in $check_modes; do
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,pkgview,pkgcli -o:"$mode" -out:"$work/$mode/noko"
 done
 
-if odin build "$tests/probe_private" $check_plain -vet -max-error-count:20 -out:"$work/probe-private" > "$work/probe-private.log" 2>&1; then
+if odin check "$tests/probe_private" -vet -max-error-count:20 > "$work/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in parse_workflow_args workflow_decode unsupported_key semantic_problem read_manifest_file lacks_algorithm; do
