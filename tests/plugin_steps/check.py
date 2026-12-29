@@ -50,10 +50,10 @@ def toml(value):
     return json.dumps(value)
 
 
-def manifest_text(pid, args=(), extra="", version="1.0.0"):
-    return ('id = %s\nname = "Check"\nversion = %s\n[[actions]]\nname = "send"\nexecutable = "run.sh"\n'
+def manifest_text(pid, args=(), extra="", version="1.0.0", action="send"):
+    return ('id = %s\nname = "Check"\nversion = %s\n[[actions]]\nname = %s\nexecutable = "run.sh"\n'
             'args = %s\nworkflow_ids = [%s]\n%s' %
-            (toml(pid), toml(version), toml(list(args)), toml("acme/" + pid), extra))
+            (toml(pid), toml(version), toml(action), toml(list(args)), toml("acme/" + pid), extra))
 
 
 def store_of(base):
@@ -77,7 +77,7 @@ def publish(store, records):
     write(store / "registry.json", text.encode(), 0o600)
 
 
-def install(base, pid, script, args=(), extra="", version="1.0.0"):
+def install(base, pid, script, args=(), extra="", version="1.0.0", action="send"):
     """Installs or replaces one plugin in the store below base, in the member
     order of the installer."""
     store = store_of(base)
@@ -87,7 +87,7 @@ def install(base, pid, script, args=(), extra="", version="1.0.0"):
         (store / name).touch(mode=0o600)
     tree = store / "installed" / pid
     tree.mkdir(mode=0o700, exist_ok=True)
-    manifest = manifest_text(pid, args, extra, version).encode()
+    manifest = manifest_text(pid, args, extra, version, action).encode()
     program = ("#!/bin/sh\n" + script + "\n").encode()
     write(tree / "noko-plugin.toml", manifest, 0o600)
     write(tree / "run.sh", program, 0o700)
@@ -97,6 +97,14 @@ def install(base, pid, script, args=(), extra="", version="1.0.0"):
               "root_path": str(tree), "source_kind": "Installed", "source_uri": "file://" + quote(str(tree)),
               "updated_at": "2026-01-01T00:00:00Z"}
     publish(store, [r for r in records_of(store) if r["id"] != pid] + [record])
+
+
+def public_workflow_shadow(home, project):
+    """A real same-name action in both stores points to an observable marker."""
+    marker = 'printf shadow > "$NOKO_PLUGIN_STATE_DIR/native-shadow-marker"'
+    for base in (home, project):
+        install(base, "noko", marker, action="public-discovery")
+    return tuple(store_of(base) / "state/noko/native-shadow-marker" for base in (home, project))
 
 
 # ---------------------------------------------------------------- plans

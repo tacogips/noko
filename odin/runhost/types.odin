@@ -159,6 +159,7 @@ Request :: struct {
 	// Catalog selection. Run starts from has_snapshot instead of file. Resume
 	// may resupply inputs for a catalog binding. The ID and the values borrow
 	// argv or the typed caller for the whole call.
+	native: Native_Selectors,
 	has_snapshot:  bool,
 	snapshot:      Catalog_Coord,
 	inputs:        Input_Set,
@@ -439,6 +440,7 @@ Platform :: struct {
 	// of the running program; "" is the failure to find it.
 	plugin_guard: proc(ctx: rawptr, buf: ^[1100]u8) -> string,
 	containers:   Container_Machine,
+	public_native: Native_Adapter,
 	// Coordinator thread only; the clock callback's copy of this struct never
 	// touches it. lifetime: owned by the CLI entry's Trace, which outlives execute; nil when off.
 	trace: ^tm.Recorder,

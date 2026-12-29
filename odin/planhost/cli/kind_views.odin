@@ -49,6 +49,10 @@ write_step_kinds :: proc(out: ^Report, plan: ^fp.Plan, nodes: u32) -> bool {
 			view, known := fp.plugin(plan, fp.Node_Index(i))
 			if !known {return false}
 			kind, op = "plugin", view.id
+		case .Native:
+			tag, _, known := fp.native(plan, fp.Node_Index(i))
+			if !known {return false}
+			kind, op = "native", fp.native_op_name(tag)
 		case .Workflow:
 			view, known := fp.workflow(plan, fp.Node_Index(i))
 			if !known {return false}

@@ -49,6 +49,7 @@ Backing :: struct {
 	records: [128]Records_Record, // records nodes only
 	gits: [128]Git_Record, // git nodes only
 	plugins: [128]Plugin_Record, // plugin nodes only
+	natives: [128]Native_Record,
 	workflows: [128]Workflow_Record, // workflow nodes only
 }
 
@@ -133,7 +134,9 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 	for row,i in m.steps.rows[:m.steps.count] {
 		b.steps[i] = store_id(s,lookup_member(s,row.decl.token,"id"))
 	}
-	if err := resolve_graph(p,&b.graph); err.code != .None {
+	err := resolve_graph(p, &b.graph)
+	if err.code == .None {err = check_native_graph(p, b)}
+	if err.code != .None {
 		codes := [?]Code{.None,.Missing_Entry,.Missing_Node,.Unused_Node,.Missing_Source,.Ambiguous_Route,
 		                 .Invalid_Guard,.Missing_Target,.Role_Conflict,.Invalid_Entry,.Unsupported,
 		                 .Cycle,.Unreachable,.Projection_Limit,.Invalid_Policy,.Count_Limit}

@@ -1,0 +1,110 @@
+#+build darwin
+package runhost
+
+import "core:mem"
+import "core:time"
+import "core:sync"
+import fpl "../flowplan"
+import fr "../flowrun"
+
+@(private)
+Native_Slot :: struct {
+	adapter: Native_Adapter,
+	grant: Native_Grant,
+	cancel: Native_Cancel,
+	gate: sync.Mutex,
+	revoked: bool, // protected by gate
+	op: fpl.Native_Op,
+	view: fpl.Native_View,
+	identity: [32]u8,
+	deadline: time.Tick,
+	job: ^fr.Job, // worker only; borrowed through join
+	token: u64, // worker only
+}
+
+@(private)
+native_view_at :: proc(s: ^Session, step: u32) -> (fpl.Native_Op, fpl.Native_View, bool) {
+	if !s.is_native || !s.admitted.has {return .Invalid, nil, false}
+	handle := &s.admitted.handle
+	row, found := fpl.step(handle, fpl.Step_Index(step))
+	if !found || row.role != .Ordinary || row.route == .Fanout {return .Invalid, nil, false}
+	return fpl.native(handle, row.node)
+}
+
+@(private)
+native_dispatch_allowed :: proc(s: ^Session, step: u32) -> bool {
+	if !s.native_live {return false}
+	if _, _, ok := native_view_at(s, step); !ok {return false}
+	id, valid := native_config(s, &s.native_grant)
+	return valid && id == s.native_identity
+}
+
+@(private)
+native_prepare :: proc(s: ^Session, index: int, ticket: fr.Ticket) -> (fr.Command_Worker, bool) {
+	if ticket.wave != 0 || !native_dispatch_allowed(s, ticket.step) {return {}, false}
+	op, view, known := native_view_at(s, ticket.step)
+	if !known {return {}, false}
+	// Anchor before sampling the integer clock. Converting its remaining
+	// budget to a tick must not give the worker back the fractional millisecond.
+	anchor := time.tick_now()
+	sample, lost := current_sample(s)
+	left, ok := fr.remaining_ms(s.header.start_ms, sample.now_ms, s.header.deadline_ms)
+	if lost || sample.cancel || !ok || left <= 1 {return {}, false}
+	adapter := s.platform.public_native
+	id, live := adapter.identity(adapter.ctx, op, view)
+	if !live || id == {} {return {}, false}
+	grant := s.native_grant
+	if search, is_search := view.(fpl.Public_Search_View); is_search {
+		grant = {}
+		for i in 0..<search.provider_count {grant.providers += {search.providers[i]}}
+	} else {
+		grant.providers = {}
+	}
+	slot := &s.steps.native[index]
+	slot^ = {adapter = adapter, grant = grant, op = op, view = view, identity = id,
+		deadline = time.tick_add(anchor, time.Duration(left-1) * time.Millisecond)}
+	return {ctx = slot, run = native_work, stop = native_stop}, true
+}
+
+@(private)
+native_stop :: proc(ctx: rawptr) {
+	slot := (^Native_Slot)(ctx)
+	sync.mutex_lock(&slot.gate)
+	defer sync.mutex_unlock(&slot.gate)
+	slot.revoked = true
+	slot.adapter.cancel(slot.adapter.ctx, &slot.cancel)
+}
+
+@(private)
+native_job_live :: proc(ctx: rawptr) -> bool {
+	slot := (^Native_Slot)(ctx)
+	sync.mutex_lock(&slot.gate)
+	defer sync.mutex_unlock(&slot.gate)
+	if slot.revoked {return false}
+	if slot.token == 0 || fr.job_token(slot.job) != slot.token || fr.job_cancelled(slot.job) ||
+	   time.tick_diff(time.tick_now(), slot.deadline) <= 0 {return false}
+	id, valid := slot.adapter.identity(slot.adapter.ctx, slot.op, slot.view)
+	allowed := valid && id == slot.identity
+	if !allowed {slot.revoked = true}
+	return allowed
+}
+
+@(private)
+native_work :: proc(ctx: rawptr, job: ^fr.Job) {
+	slot := (^Native_Slot)(ctx)
+	slot.job, slot.token = job, fr.job_token(job)
+	if !native_job_live(slot) {fr.job_command_stopped(job); return}
+	dst: [fr.MAX_RESULT_BYTES]u8
+	defer mem.zero_explicit(&dst, size_of(dst))
+	dispatch := Native_Dispatch{
+		op = slot.op, view = slot.view, grant = &slot.grant, deadline = slot.deadline,
+		live_ctx = slot, live = native_job_live, cancel = &slot.cancel,
+	}
+	n, result := slot.adapter.run(slot.adapter.ctx, &dispatch, dst[:], context.allocator)
+	if !native_job_live(slot) || result == .Stopped {fr.job_command_stopped(job); return}
+	if result == .Ok && n > 0 && n <= fr.result_limit(.Plugin, 0) {
+		fr.job_command_done(job, dst[:n], false)
+		return
+	}
+	fr.job_command_done(job, transmute([]u8)string(`{"reason":"public_workflow_failed"}`), true)
+}

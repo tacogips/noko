@@ -231,6 +231,10 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	native_buf: [32]string
+	stripped_native, native_ok := strip_native(&req, rest, &native_buf)
+	if !native_ok {return {}, .Usage}
+	rest = stripped_native
 	// The order is fixed (docs/migration/noko-step-union.md section 5.5): each
 	// selector decides whether --authorize-launch stays for a later one.
 	workflow_buf: [32]string

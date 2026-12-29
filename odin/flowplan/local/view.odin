@@ -105,6 +105,9 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			if !known {release_view(&v); return v, .Internal}
 			p.nodes[i].repeatable = g.repeatable
 		case .Workflow: p.nodes[i].kind = .Workflow
+		case .Native:
+			if _, _, known := fp.native(source, fp.Node_Index(i)); !known {release_view(&v); return v, .Internal}
+			p.nodes[i].kind = .Plugin
 		}
 	}
 	for i in 0 ..< s.steps {
@@ -210,6 +213,9 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	}
 	// A dynamic fan-out needs versioned records even over old kinds only.
 	p.versioned += p.dynamics
+	if s.natives != 0 && (p.versioned != int(s.natives) || p.plugins != 0) {
+		release_view(&v); return v, .Internal
+	}
 	if !put_question(&v, source) {release_view(&v); return v, .Internal}
 	return v, .None
 }
