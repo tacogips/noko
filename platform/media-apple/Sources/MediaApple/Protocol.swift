@@ -177,7 +177,7 @@ protocol GuestProcess: Sendable {
 func runGuest(
     _ guest: some GuestProcess,
     check: @escaping @Sendable () throws -> Void,
-    recheckFiles: () throws -> Void
+    recheckFiles: @Sendable () throws -> Void
 ) async throws -> UInt32 {
     let result: (UInt32, Bool)
     do {

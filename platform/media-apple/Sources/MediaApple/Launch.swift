@@ -211,7 +211,7 @@ struct NativeGuest: GuestProcess {
         #else
         throw ProtocolError.mismatch
         #endif
-        let kernel = Kernel(path: URL(filePath: copies.path + "/kernel"), platform: .current)
+        let kernel = Kernel(path: URL(filePath: copies.path + "/kernel"), platform: .linuxArm)
         let readOnly = ["ro"]
         let inputOptions = ["ro", "nosuid", "nodev", "noexec"]
         let uid: UInt32 = 65534, gid: UInt32 = 65534
