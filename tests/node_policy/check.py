@@ -222,9 +222,13 @@ def stop_cases(f):
     late.unlink()
     pair = f.state / "pair"
     pair.unlink()
+    # Hold the child until timeout, with room for both shells to start and
+    # report their PIDs on a loaded host. The receipt and reaping assertions
+    # below still require the deadline to stop a live action.
+    (f.config / "hold").touch()
     before, original = f.runs(), f.pids()
     started = time.monotonic()
-    timed = f.run(*f.tail(["--sandbox-options", '{"timeoutMs":100}']))
+    timed = f.run(*f.tail(["--sandbox-options", '{"timeoutMs":1500}']))
     elapsed = time.monotonic() - started
     assert timed.returncode == 1 and elapsed < 8, (timed, elapsed)
     identifier = f.one_new(before)
@@ -237,7 +241,6 @@ def stop_cases(f):
     assert not plugin_steps.cs.left_alive(timed_pids, 3)
     assert not late.exists() and f.no_scratch()
 
-    (f.config / "hold").touch()
     for lose_owner in (False, True):
         pair.unlink()
         before, starts = f.runs(), f.pids()
