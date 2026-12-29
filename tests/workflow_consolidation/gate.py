@@ -89,8 +89,8 @@ def boundaries(work):
     """Internal names stay internal and production adapters hold no fixture identifiers."""
     canned = [name for name in PRODUCTION if FIXTURE_IDS.search((ROOT / name).read_text())]
     need(not canned, f"no fixture identifier in production adapters {canned}")
-    status, out = run(["odin", "build", "tests/workflow_consolidation/probe_private", "-vet", "-o:none",
-                       "-max-error-count:20", f"-out:{work / 'probe-private'}"], work, "probe-private")
+    status, out = run(["odin", "check", "tests/workflow_consolidation/probe_private", "-vet",
+                       "-max-error-count:20"], work, "probe-private")
     need(status != 0, "private probe is rejected", out)
     for package, names in PRIVATE.items():
         for name in names:

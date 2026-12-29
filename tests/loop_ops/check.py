@@ -92,8 +92,7 @@ run("deps-pure", ["python", "-B", DEPS, "odin/loopops", "--require", "odin/loopv
                   "--forbid", "odin/runhost", "--forbid", "odin/loopbaseline", "--forbid", "odin/planhost",
                   "--forbid", "vendor"])
 run("deps-command", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/loopops", "--require", "odin/runhost"])
-ok, out = run("private-probe", ["odin", "build", "tests/loop_ops/private_probe", "-o:none",
-                                f"-out:{RUN}/private-probe"], expect=(1,))
+ok, out = run("private-probe", ["odin", "check", "tests/loop_ops/private_probe"], expect=(1,))
 require(ok and "'parse_json' is not exported by 'lo'" in out, "the private probe failed for another reason")
 
 # 2. Lean decision laws.

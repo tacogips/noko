@@ -108,8 +108,7 @@ def main():
     boundary("cuts", TESTS / "cuts", require_=["odin/workboard/store"], forbid=["odin/workcli", *host])
 
     # Public import boundary. The replay and forge are the accepted consumers.
-    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", "-max-error-count:40",
-                                  f"-out:{work}/probe-private"], expect_fail=True)
+    probe = run("probe-private", ["odin", "check", TESTS / "probe_private", "-vet", "-max-error-count:40"], expect_fail=True)
     for name in PRIVATE:
         require(f"'{name}' is not exported by 'workboard'" in probe, f"probe did not refuse {name}")
     typed = run("negative-name", ["odin", "check", TESTS / "negative/text_as_name.odin", "-file", "-vet"],

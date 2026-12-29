@@ -124,8 +124,8 @@ def boundaries():
         for name in forbidden:
             command += ["--forbid", name]
         run(f"deps-{index}", command)
-    ok, text = run("private-probe", ["odin", "build", "tests/graphdoc_probe_private", "-vet", "-o:none",
-                                     "-max-error-count:20", f"-out:{BUILD}/probe"], expect=(1,))
+    ok, text = run("private-probe", ["odin", "check", "tests/graphdoc_probe_private", "-vet",
+                                     "-max-error-count:20"], expect=(1,))
     for name, package in (("encode_envelope", "graphdoc"), ("request_check", "graphdoc"), ("schema_sdl", "graphdoc"),
                           ("create_service", "flowapi"), ("read_bounded", "flowapi"), ("authorize_root", "flowapi")):
         check(f"'{name}' is not exported by '{package}'" in text, f"private name {package}.{name} was not refused")

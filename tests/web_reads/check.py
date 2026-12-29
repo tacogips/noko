@@ -94,8 +94,8 @@ def main():
     deps("cmd", "odin/cmd/noko", require=["odin/webcli", "odin/webhost", "odin/webreads"])
     deps("replay", REPLAY, require=["odin/webreads"], forbid=outer)
 
-    refused = run("private-probe", ["odin", "build", "tests/web_reads/probe_private", *check_modes.plain(), "-vet",
-                                    "-max-error-count:20", f"-out:{work}/probe-private"], fails=True)
+    refused = run("private-probe", ["odin", "check", "tests/web_reads/probe_private", "-vet",
+                                    "-max-error-count:20"], fails=True)
     for name, package in (("put", "webreads"), ("decimal", "webreads"), ("console_load", "webhost"),
                           ("observe_instance", "webhost"), ("load_source", "webhost")):
         if f"'{name}' is not exported by '{package}'" not in refused and \

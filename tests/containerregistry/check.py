@@ -72,8 +72,7 @@ def boundaries():
     for path in PACKAGE.glob("*.odin"):
         if not path.name.endswith("_test.odin"):
             check(not re.search(r'import[^\n]*"core:(os|sys|c)\b', path.read_text()), f"IO import in {path.name}")
-    _, log = run("odin", "build", "tests/containerregistry/probe_private", "-vet", *check_modes.plain(), "-max-error-count:20",
-                 f"-out:{WORK / 'probe-private'}", expect=1)
+    _, log = run("odin", "check", "tests/containerregistry/probe_private", "-vet", "-max-error-count:20", expect=1)
     for name in ["publish", "lock_registry", "open_root", "parse_document", "render_document"]:
         check(f"'{name}' is not exported by 'containerregistry_store'" in log, f"private name {name}:\n{log}")
 

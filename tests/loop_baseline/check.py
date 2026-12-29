@@ -85,8 +85,7 @@ def boundaries():
     run("deps-findings-consumer", ["python", "-B", DEPS, "tests/loop_baseline/findings_replay", "--require",
                                    "odin/loopbaseline", "--require", "odin/reviewpersist", "--forbid", "odin/runhost",
                                    "--forbid", "odin/runstore", "--forbid", "odin/loopbaseline/store"])
-    text = run("private-probe", ["odin", "build", HERE / "probe_private", "-vet", "-o:none", "-max-error-count:20",
-                                 f"-out:{RUN}/probe"], expect=1)
+    text = run("private-probe", ["odin", "check", HERE / "probe_private", "-vet", "-max-error-count:20"], expect=1)
     for name, owner in (("connect", "loopbaselinestore"), ("build_file", "loopbaselinestore"),
                         ("row_digest", "loopbaselinestore"), ("encode_payload", "loopbaselinestore"),
                         ("execute", "loopbaselinecli"), ("commit_change", "loopbaselinecli")):

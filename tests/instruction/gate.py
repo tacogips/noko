@@ -90,8 +90,7 @@ def main():
     boundary("driver", TESTS / "driver", require_=["odin/sendcli"], forbid=host)
 
     # Public import boundary. The driver, replay and enroll are the accepted consumers.
-    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", "-max-error-count:40",
-                                  f"-out:{work}/probe-private"], expect_fail=True)
+    probe = run("probe-private", ["odin", "check", TESTS / "probe_private", "-vet", "-max-error-count:40"], expect_fail=True)
     for name in PRIVATE:
         require(f"'{name}' is not exported by" in probe, f"probe did not refuse {name}")
     typed = run("negative-id", ["odin", "check", TESTS / "negative/text_as_id.odin", "-file", "-vet"],

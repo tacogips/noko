@@ -142,9 +142,8 @@ def main():
     found = {source.name: sorted(re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M))
              for source in PKG.glob("*.odin")}
     require(found == IMPORTS, f"imports are {found}")
-    run("probe-ok", ["odin", "build", HERE / "probe_ok", "-vet", "-o:none", f"-out:{work}/probe-ok"])
-    text = run("probe-private", ["odin", "build", HERE / "probe_private", "-vet", "-o:none", "-max-error-count:20",
-                                 f"-out:{work}/probe-private"], expect_fail=True)
+    run("probe-ok", ["odin", "check", HERE / "probe_ok", "-vet"])
+    text = run("probe-private", ["odin", "check", HERE / "probe_private", "-vet", "-max-error-count:20"], expect_fail=True)
     for name in PRIVATE:
         # The compiler names the import alias of the probe.
         require(f"'{name}' is not exported by 'input'" in text, f"probe did not refuse {name}")

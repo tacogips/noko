@@ -111,8 +111,7 @@ def main():
             args += ["--forbid", item]
         run(f"deps-{index}", args)
 
-    code, text = run("probe-private", ["odin", "build", HERE / "probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                       f"-out:{work / 'probe'}"], expect=None)
+    code, text = run("probe-private", ["odin", "check", HERE / "probe_private", "-vet", "-max-error-count:20"], expect=None)
     check(code != 0, "private probe must not compile")
     for name in ("mon_usage_pair", "mon_usage_capture", "progress_publish_pair", "Monitor_Claim"):
         check(f"'{name}' is not exported by 'rh'" in text, f"probe refuses {name}")

@@ -51,8 +51,7 @@ def boundaries():
     run("deps-runhost", ["python", "-B", DEPS, "odin/runhost", "--require", "odin/rerunevidence", "--forbid", "odin/cmd"])
     run("deps-replay", ["python", "-B", DEPS, "tests/rerun_blocker/replay", "--require", "odin/rerunevidence",
                         "--require", "vendor/raven/quint-odin", "--forbid", "odin/runhost"])
-    ok, out = run("probe-private", ["odin", "build", "tests/rerun_blocker/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                    f"-out:{SCRATCH}/probe-private"], expect=(1,))
+    ok, out = run("probe-private", ["odin", "check", "tests/rerun_blocker/probe_private", "-vet", "-max-error-count:20"], expect=(1,))
     if ok:
         for name in ("blocked_line", "BLOCKED_LINE_BYTES", "select_disclose", "select_blocker_admitted",
                      "rerun_grant_matches", "rerun_blocked_report"):

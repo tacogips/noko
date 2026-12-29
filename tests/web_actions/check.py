@@ -1268,8 +1268,8 @@ def main():
     deps("replay", REPLAY, require=["odin/webactions"], forbid=["odin/webhost", "vendor"])
 
     # Exit 1 is the compiler's refusal. A signal or another status is not.
-    refused = run("private-probe", ["odin", "build", "tests/web_actions/probe_private", *check_modes.plain(), "-vet",
-                                    "-max-error-count:20", f"-out:{work}/probe-private"], code=1, report=True)
+    refused = run("private-probe", ["odin", "check", "tests/web_actions/probe_private", "-vet",
+                                    "-max-error-count:20"], code=1, report=True)
     require_clean(probe_problems(refused))
 
     run("lean", [".raven/raven", "lean", "prove", PROOF])

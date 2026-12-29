@@ -75,8 +75,7 @@ def boundaries():
     run("deps-consumer", ["python", "-B", DEPS, f"{HERE}/consumer", "--require", PACKAGE, "--forbid",
                           "odin/catalog", "--forbid", "odin/cmd", "--forbid", "vendor"])
     run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", PACKAGE, "--require", "odin/catalog"])
-    out = run("probe-private", ["odin", "build", f"{HERE}/probe_private", *check_modes.plain(), "-max-error-count:20",
-                                f"-out:{RUN}/probe-private"], expect=(1,))
+    out = run("probe-private", ["odin", "check", f"{HERE}/probe_private", "-max-error-count:20"], expect=(1,))
     for name in ("parse_document", "apply_patch", "collect_payloads"):
         require(f"'{name}' is not exported by 'wd'" in out, f"private name {name} was not refused")
 

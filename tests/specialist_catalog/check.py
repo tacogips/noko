@@ -445,8 +445,8 @@ def main():
                                        "-vet-packages:main", f"-o:{mode}", f"-out:{directory}/consumer"])
         binaries[mode] = directory
 
-    log = run("probe-private", ["odin", "build", "tests/specialist_catalog/probe_private", *check_modes.plain(), "-vet",
-                                "-max-error-count:20", f"-out:{RUN}/probe-private"], expect=None)
+    log = run("probe-private", ["odin", "check", "tests/specialist_catalog/probe_private", "-vet",
+                                "-max-error-count:20"], expect=None)
     for name in ("open_bound", "read_leaf", "same_roots", "open_owner"):
         assert f"'{name}' is not exported" in log, (name, log)
 

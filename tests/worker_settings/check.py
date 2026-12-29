@@ -97,8 +97,8 @@ def main():
     deps("consumer", "tests/worker_settings/consumer", require=[PACKAGE], forbid=outer)
     deps("replay", REPLAY, require=[PACKAGE], forbid=outer)
 
-    refused = run("private-probe", ["odin", "build", "tests/worker_settings/probe_private", *check_modes.plain(), "-vet",
-                                    "-max-error-count:20", f"-out:{work}/probe-private"], fails=True)
+    refused = run("private-probe", ["odin", "check", "tests/worker_settings/probe_private", "-vet",
+                                    "-max-error-count:20"], fails=True)
     for name in ("apply", "spawn_all", "worker_main", "Pool_State", "Worker"):
         if f"'{name}' is not exported by 'webworkers'" not in refused:
             sys.exit(f"private probe failed for another reason: {name}")

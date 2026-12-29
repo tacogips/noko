@@ -64,7 +64,7 @@ for mode in $check_modes; do
   "$work/consumer-$mode"
 done
 
-if odin build "$tests/probe_private" $check_plain -vet -max-error-count:20 -out:"$work/probe-private" > "$work/probe-private.log" 2>&1; then
+if odin check "$tests/probe_private" -vet -max-error-count:20 > "$work/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in parse_command parse_json decode_manifest validate_package capture_scope run_init; do
