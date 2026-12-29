@@ -98,6 +98,8 @@ decode_boot_uuid :: proc(buf: []u8) -> (uuid: [16]u8, ok: bool) {
 }
 
 Effect_Pool :: struct {
+	default_step_ms: u64, // configured before any jobs are published
+	step_timeouts_ms: [MAX_STEPS]u64,
 	rn:         ^Runner,
 	rc:         Real_Ctx,
 	a:          mem.Allocator,
@@ -212,6 +214,10 @@ effect_pool_begin_evidence :: proc(
 		job_reset_monitor(job, pool.last_token + 1, sink)
 		job.evidence = evidence
 		job.turn_ms = turn_ms
+		job.step_timeout_ms = pool.default_step_ms
+		if eff.ticket.step < len(pool.step_timeouts_ms) && pool.step_timeouts_ms[eff.ticket.step] != 0 {
+			job.step_timeout_ms = pool.step_timeouts_ms[eff.ticket.step]
+		}
 		if !host_start(&pool.rc, job) {
 			job_retire_monitor(job)
 			job.used = false

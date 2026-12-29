@@ -16,7 +16,7 @@ import tr ".."
 STATE_VARS := [?]string {
 	"operation", "phase", "attempts", "admissions", "starts", "terminals", "replies", "writes", "mode", "rights",
 	"rootCount", "variablesState", "patchState", "priorInvalid", "priorUnbound", "mismatch", "identityEvidence",
-	"decision", "mayPublish",
+	"decision", "mayPublish", "controls",
 	"prefixState", "prefixIntent", "prefixMeasured", "prefixOwner", "prefixRevision",
 	"prefixUnchanged", "prefixSwapped", "prefixDecision", "prefixMode", "prefixRows",
 	"prefixPublished", "prefixRight", "prefixStepStarts",
@@ -75,7 +75,8 @@ Verdict :: enum u8 {
 }
 
 Request :: struct {
-	rerun, rights:    bool,
+	rerun, rights, effective: bool,
+	controls: [tr.Execute_Control]tr.Control_Evidence,
 	roots:            int,
 	variables, patch: Shape,
 	invalid, unbound: bool,
@@ -116,6 +117,7 @@ Observed :: struct {
 	writes:      int,
 	decision:    Verdict,
 	may_publish: bool,
+	controls: [tr.Execute_Control]tr.Control_Evidence,
 	prefix: Prefix_Observed,
 }
 
@@ -155,7 +157,22 @@ OP_NAMES := [?]string{"init", "authenticate", "refuse", "reserveReplies", "admit
 SHAPE_NAMES := [?]string{"absent", "null", "empty", "one", "many", "scalar"}
 PHASE_NAMES := [?]string{"Ready", "Authenticated", "Refused", "Reserved", "Admitted", "Started", "Confirmed", "Answered", "Uncertain", "Released"}
 VERDICT_NAMES := [?]string{"pending", "none", "unauthenticated", "roots", "validation", "unsupported", "resolver", "internal"}
-MODE_NAMES := [?]string{"execute", "rerun"}
+MODE_NAMES := [?]string{"execute", "rerun", "effective"}
+CONTROL_NAMES := [?]string{"omitted", "invalid", "missing", "different", "matches"}
+
+read_controls :: proc(row: q.Record) -> (out: [tr.Execute_Control]tr.Control_Evidence, err: q.Decode_Error) {
+	values := q.expect_list(q.field_value(row, "controls")) or_return
+	if len(values) != len(out) {return {}, fault("wrong control count")}
+	for item, i in values {
+		name := q.expect_string(item) or_return
+		found := false
+		for choice, j in CONTROL_NAMES {
+			if choice == name {out[tr.Execute_Control(i)] = tr.Control_Evidence(j); found = true; break}
+		}
+		if !found {return {}, fault("unknown control evidence")}
+	}
+	return
+}
 
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (action: Action, err: q.Decode_Error) {
 	q.require_exact_fields(row, STATE_VARS[:]) or_return
@@ -177,7 +194,9 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (action: Action, err: 
 	// Other ordinary actions keep the authenticated request.
 	if action.op != .Authenticate { return }
 	r := &action.request
-	r.rerun = (named(row, "mode", MODE_NAMES[:]) or_return) == 1
+	mode := named(row, "mode", MODE_NAMES[:]) or_return
+	r.rerun, r.effective = mode == 1, mode == 2
+	r.controls = read_controls(row) or_return
 	r.rights = flag(row, "rights") or_return
 	r.roots = counted(row, "rootCount") or_return
 	r.variables = Shape(named(row, "variablesState", SHAPE_NAMES[:]) or_return)
@@ -200,6 +219,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (r: Observed, err: q
 	r.writes = counted(row, "writes") or_return
 	r.decision = Verdict(named(row, "decision", VERDICT_NAMES[:]) or_return)
 	r.may_publish = flag(row, "mayPublish") or_return
+	r.controls = read_controls(row) or_return
 	p := &r.prefix
 	p.phase = Prefix_Phase(named(row, "prefixState", []string{"idle", "validated", "invalidated", "selected", "lost", "reopened"}) or_return)
 	p.input.intent = flag(row, "prefixIntent") or_return
@@ -247,10 +267,11 @@ decide :: proc(r: Request) -> Verdict {
 	if r.rerun {
 		refusal = tr.decide_rerun({workflow_equal = true, session_equal = true, step_equal = !r.differs, has_manager = r.unbound, bad_budget = r.invalid})
 	} else {
-		refusal = tr.decide_execute({
+		facts := tr.Execute_Facts{
 			name_equal = !r.differs, bad_object = r.invalid, unbound = r.unbound,
 			runtime_variables = measured(r.variables), node_patch = measured(r.patch),
-		})
+		}
+		refusal = tr.decide_effective_execute({legacy = facts, controls = r.controls}) if r.effective else tr.decide_execute(facts)
 	}
 	switch refusal {
 	case .None:        return .None
@@ -337,6 +358,7 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 	case .Authenticate:
 		if s.phase != .Ready { return false }
 		s.request = action.request
+		s.controls = action.request.controls
 		s.phase = .Authenticated
 		s.attempts += 1
 		s.decision = decide(s.request)
@@ -388,6 +410,7 @@ compare :: proc(s: ^State, expected: Observed, diffs: ^[dynamic]q.Field_Diff) ->
 	ok = q.check_field(diffs, "writes", expected.writes, s.writes) && ok
 	ok = q.check_field(diffs, "decision", expected.decision, s.decision) && ok
 	ok = q.check_field(diffs, "mayPublish", expected.may_publish, s.may_publish) && ok
+	ok = q.check_field(diffs, "controls", expected.controls, s.controls) && ok
 	ok = q.check_field(diffs, "prefixState", expected.prefix.phase, s.prefix.phase) && ok
 	ok = q.check_field(diffs, "prefixIntent", expected.prefix.input.intent, s.prefix.input.intent) && ok
 	ok = q.check_field(diffs, "prefixMeasured", expected.prefix.input.measured, s.prefix.input.measured) && ok

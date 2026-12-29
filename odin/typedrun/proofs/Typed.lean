@@ -376,4 +376,64 @@ theorem at_most_one_reply (c : Counts) (held : ordered c) : c.replies ≤ 1 := b
   unfold ordered at held
   omega
 
+-- Measured controls can discharge only an assertion whose value was compared.
+inductive Control where
+  | omitted | invalid | missing | different | matches
+  deriving DecidableEq
+
+def compared (c : Control) : Bool :=
+  decide (c = .different ∨ c = .matches)
+
+def decideEffective (invalid unbound differs variables patch : Bool)
+    (v p : Control) (controls : List Control) : Refusal :=
+  if invalid || decide (v = .invalid) || decide (p = .invalid) ||
+      controls.contains .invalid then .validation
+  else if unbound || decide (v = .missing) || decide (p = .missing) ||
+      controls.contains .missing || (variables && !compared v) ||
+      (patch && !compared p) then .unsupported
+  else if differs || decide (v = .different) || decide (p = .different) ||
+      controls.contains .different then .resolver
+  else .accept
+
+theorem effective_accept_requires_comparisons (invalid unbound differs variables patch : Bool)
+    (v p : Control) (controls : List Control)
+    (ok : decideEffective invalid unbound differs variables patch v p controls = .accept) :
+    unbound = false ∧ (variables = true → v = .matches) ∧ (patch = true → p = .matches) ∧
+      controls.contains .invalid = false ∧ controls.contains .missing = false ∧
+      controls.contains .different = false := by
+  unfold decideEffective at ok
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  split at ok
+  · contradiction
+  rename_i valid bound equal
+  simp at valid bound equal
+  obtain ⟨_, noInvalid⟩ := valid
+  obtain ⟨⟨⟨⟨⟨unboundFalse, _⟩, _⟩, noMissing⟩, vBound⟩, pBound⟩ := bound
+  obtain ⟨⟨⟨_, vEqual⟩, pEqual⟩, noDifferent⟩ := equal
+  refine ⟨unboundFalse, ?_, ?_, by simpa using noInvalid, by simpa using noMissing, by simpa using noDifferent⟩
+  · intro supplied
+    have h := vBound supplied
+    cases v <;> simp_all [compared]
+  · intro supplied
+    have h := pBound supplied
+    cases p <;> simp_all [compared]
+
+def effectiveIssueLimit (steps authored host requested loops : Nat) : Nat :=
+  min (if requested > 0 then requested else if loops > 0 then steps + loops else host)
+    (min authored host)
+
+theorem effective_issue_limit_bounded (steps authored host requested loops : Nat) :
+    effectiveIssueLimit steps authored host requested loops ≤ authored ∧
+    effectiveIssueLimit steps authored host requested loops ≤ host := by
+  unfold effectiveIssueLimit
+  omega
+
+theorem explicit_step_limit_takes_precedence (steps authored host requested loops : Nat)
+    (positive : requested > 0) :
+    effectiveIssueLimit steps authored host requested loops = min requested (min authored host) := by
+  simp [effectiveIssueLimit, positive]
+
 end Typed

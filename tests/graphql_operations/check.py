@@ -472,7 +472,8 @@ def tool(label, command, expect=0):
     return proc.returncode == expect, text
 
 
-WITNESSES = ["answered", "refused_before_effect", "lost_evidence_has_no_reply", "empty_objects_answered",
+WITNESSES = ["effective_bound", "effective_missing", "effective_invalid", "effective_mismatch", "effective_unrelated",
+             "answered", "refused_before_effect", "lost_evidence_has_no_reply", "empty_objects_answered",
              "null_objects_answered", "variables_member_refused", "patch_member_refused", "many_members_refused",
              "variables_shape_invalid", "patch_shape_invalid", "prior_invalid_kept", "prior_unbound_kept",
              "mismatch_refused", "duplicate_roots_refused", "skipped_root_refused", "denied_refused",
@@ -518,8 +519,9 @@ PREFIX_MUTANTS = [
 def public_boundary():
     """typedrun imports nothing, and its private helpers stay private."""
     package = ROOT / "odin/typedrun"
-    source = (package / "typedrun.odin").read_text()
-    check(not any(line.startswith(("import", "foreign")) for line in source.splitlines()), "typedrun imports something")
+    sources = (p for p in package.glob("*.odin") if not p.name.endswith("_test.odin"))
+    check(not any(line.startswith(("import", "foreign")) for p in sources for line in p.read_text().splitlines()),
+          "typedrun imports something")
     for label, text, expect in [
         ("consumer", "f := tr.Execute_Facts{name_equal = true, node_patch = tr.Object_Field{present = true, is_object = true}}\n"
                      "\tif tr.decide_execute(f) != .None || tr.root_limit(8) != 1 || !tr.probed_once(1) { panic(\"decision\") }", 0),
@@ -568,12 +570,24 @@ def replay_model():
 
     source = (package / "typedrun.odin").read_text()
     runner = (package / "replay/main.odin").read_text()
-    for label, old, new, witness, *fields in [*MUTANTS, *PREFIX_MUTANTS]:
-        if not check(source.count(old) == 1, f"{label}: the mutated text is not unique"):
+    effective = (package / "effective.odin").read_text()
+    effective_mutants = [
+        ("ignore-missing-launch-control", "case .Missing: f.unbound = true", "case .Missing: break",
+         "effective_missing", "decision"),
+        ("ignore-malformed-launch-control", "case .Invalid: f.bad_object = true", "case .Invalid: break",
+         "effective_invalid", "decision"),
+        ("ignore-launch-mismatch", "case .Different: different = true", "case .Different: break",
+         "effective_mismatch", "decision"),
+    ]
+    for label, old, new, witness, *fields in [*MUTANTS, *PREFIX_MUTANTS, *effective_mutants]:
+        edit_effective = old in effective
+        edited = effective if edit_effective else source
+        if not check(edited.count(old) == 1, f"{label}: the mutated text is not unique"):
             continue
         folder = h.RUN / f"mutant-{label}" / "typedrun"
         (folder / "replay").mkdir(parents=True)
-        (folder / "typedrun.odin").write_text(source.replace(old, new))
+        (folder / "typedrun.odin").write_text(source if edit_effective else source.replace(old, new))
+        (folder / "effective.odin").write_text(effective.replace(old, new) if edit_effective else effective)
         vendor = os.path.relpath(ROOT / "vendor/raven/quint-odin", folder / "replay")
         (folder / "replay/main.odin").write_text(runner.replace('"../../../vendor/raven/quint-odin"', f'"{vendor}"'))
         mutant = folder.parent / "replay-mutant"
@@ -738,6 +752,71 @@ def prefix_product_controls(binary):
     tool("prefix-product-restored", [sys.executable, "-B", __file__, "--prefix-oracle", binary])
 
 
+def launch_value_parity(binary, scratch):
+    sys.path.insert(0, str(ROOT / "tests/launch_values"))
+    from cases import (Case, PATCH, VALUES, dispatch_observations, direct_cases,
+                       launch_controls, tree, typed_workflow)
+    direct, expected = direct_cases(binary, scratch, short=True)
+    request = {"input": {"workflowName": "demo", "runtimeVariables": VALUES, "nodePatch": PATCH,
+                         "maxConcurrency": 1, "defaultTimeoutMs": 10000},
+               "options": {"entryStep": "chosen"}}
+
+    def endpoint(case, controls):
+        return ["workflow", "serve", "--execute-workflow", "1", "--workflow-name", "demo",
+                "--workflow-id", "demo-1", "--store", case.store, "--once", *controls,
+                *case.grant(), case.source]
+
+    case = Case(binary, scratch, typed_workflow())
+    _, text, data = serve(binary, endpoint(case, launch_controls()), body(MUTATION, request))
+    assert (data.get("data") or {}).get("run") == {
+        "sessionId": "1", "workflowExecutionId": "1", "status": "completed", "exitCode": 0}, text
+    state = dispatch_observations(case, "GraphQL")
+    assert state["planInstance"] == expected["planInstance"] and state["planRevision"] == expected["planRevision"]
+    assert (case.host() / "instance").read_bytes() == (direct.host() / "instance").read_bytes()
+
+    for label, supplied, control, code in [
+        ("different leaf", {**request["input"], "runtimeVariables": {"prefix": "OTHER", "data": VALUES["data"]}},
+         launch_controls(), "RESOLVER"),
+        ("missing local width", request["input"], launch_controls()[:6] + launch_controls()[8:], "UNSUPPORTED"),
+        ("different width", {**request["input"], "maxConcurrency": 2}, launch_controls(), "RESOLVER"),
+        ("invalid width", {**request["input"], "maxConcurrency": 3}, launch_controls(), "VALIDATION"),
+        ("invalid patch", {**request["input"], "nodePatch": {"shared-agent": {"model": None}}},
+         launch_controls(), "VALIDATION"),
+        ("unrelated", {**request["input"], "topic": ""}, launch_controls(), "UNSUPPORTED"),
+    ]:
+        denied = Case(binary, scratch, typed_workflow())
+        before = tree(denied.root)
+        _, text, data = serve(binary, endpoint(denied, control),
+                              body(MUTATION, {**request, "input": supplied}))
+        assert error_code(data) == code and tree(denied.root) == before, (label, text)
+    variants = [
+        ('mutation($vars: JSONObject = {prefix: "BOUND:", data: {active: false, nest: '
+         '[true, null, -7, {snow: "雪\\n"}]}}) { run: executeWorkflow(input: '
+         '{workflowName: "demo", runtimeVariables: $vars, nodePatch: {}, disableDefaultLoopGuard: false}, '
+         'options: {entryStep: "chosen"}) { ' + PAYLOAD + ' } }', ["--disable-default-loop-guard=false"]),
+        ('mutation { run: executeWorkflow(input: {workflowName: "demo", runtimeVariables: null, nodePatch: null}, '
+         'options: {entryStep: "chosen"}) { ' + PAYLOAD + ' } }', []),
+    ]
+    for query, local_flags in variants:
+        supplied = Case(binary, scratch, typed_workflow())
+        _, text, data = serve(binary, endpoint(supplied, launch_controls() + local_flags), body(query, {}))
+        assert (data.get("data") or {}).get("run", {}).get("status") == "completed", text
+        dispatch_observations(supplied, "coerced assertion")
+
+    duplicate = Case(binary, scratch, typed_workflow())
+    wire = body(MUTATION, request)
+    for marker, replacement, wanted in (
+        ('"active": false', '"active": false, "\\u0061ctive": false', "BAD_REQUEST"),
+        ('-7', '9223372036854775808', "VALIDATION"),
+    ):
+        before = tree(duplicate.root)
+        malformed = wire.replace(marker, replacement, 1)
+        assert malformed != wire
+        _, text, data = serve(binary, endpoint(duplicate, launch_controls()), malformed)
+        assert error_code(data) == wanted and tree(duplicate.root) == before, text
+    return case
+
+
 def run(binaries):
     """Every binary, then the model. Every host is reaped also when a case
     raises; then the streams are scanned and the verdict is given."""
@@ -754,9 +833,12 @@ def run(binaries):
             failed_child(binary, sub, name)
             disconnected_rerun(binary, sub, name)
             object_refusals(binary, sub, name)
+            launch_value_parity(binary, sub)
         public_boundary()
         replay_model()
         prefix_product_controls(binaries[0])
+        from controls import controls as launch_value_controls
+        launch_value_controls(h.RUN, tool)
     finally:
         h.one_shot.close_all()
     for secret, text in h.LEAKS:

@@ -311,7 +311,7 @@ class Check:
         originals = {}
         for sub in ("planhost", "flowplan", "flowrun", "flowcore", "flowgraph", "adapter", "profilemodels", "agentaccess",
                     "agentpolicy", "httpgrant", "httpturns", "turnprofile", "datastep",
-                    "statestep", "cachepolicy", "stdoutprojection"):
+                    "statestep", "cachepolicy", "stdoutprojection", "launchvalues"):
             for path in sorted((ROOT / "odin" / sub).rglob("*.odin")):
                 if path.name.endswith("_test.odin"):
                     continue

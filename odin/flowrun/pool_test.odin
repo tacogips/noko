@@ -212,8 +212,10 @@ worker_thread_publishes_failure_after_dispatch :: proc(t: ^testing.T) {
 	// A successful worker consumes the request before emitting its result.
 	success := fmt.tprintf("%s%s%s%s%s", `#!/bin/sh
 IFS= read -r request || exit 8
+# Keep trailing newlines visible to the comparison.
+remaining=$(/bin/cat && printf '.') || exit 8
 [ "$request" = '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"prompt"}]}}' ] || exit 9
-/bin/cat >/dev/null || exit 8
+[ "$remaining" = . ] || exit 9
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-1","model":"`, grant.model, `"}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-1","result":"callback bytes","total_cost_usd":0.5,"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":2},"modelUsage":{"`, grant.model, `":{"contextWindow":200000}},"stop_reason":"end_turn"}'
 `)

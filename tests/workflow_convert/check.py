@@ -128,7 +128,7 @@ def boundaries():
 
 # The packages a private copy needs beside the package under test.
 DEPENDENCIES = ("odin/workflowcli", "odin/flowplan", "odin/datastep", "odin/agentaccess",
-                "odin/statestep", "odin/cachepolicy")
+                "odin/statestep", "odin/cachepolicy", "odin/stdoutprojection", "odin/launchvalues")
 IMPORT = re.compile(r'^import\s+(?:\w+\s+)?"(\.{1,2}/[^"]+)"', re.M)
 WORKERS = 2
 

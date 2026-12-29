@@ -15,6 +15,7 @@ module typedrun {
   var rootCount: int
   var variablesState: str
   var patchState: str
+  var controls: List[str]
   var priorInvalid: bool
   var priorUnbound: bool
   var mismatch: bool
@@ -49,6 +50,18 @@ module typedrun {
     else if (differs) "resolver"
     else "none"
 
+  pure val omitted = ["omitted", "omitted", "omitted", "omitted", "omitted", "omitted"]
+  pure def compared(e: str): bool = e == "matches" or e == "different"
+
+  pure def decideEffective(variables: str, patch: str, invalid: bool, unbound: bool,
+                           differs: bool, evidence: List[str]): str =
+    if (invalid or wrongShape(variables) or wrongShape(patch) or evidence.indices().exists(i => evidence[i] == "invalid")) "validation"
+    else if (unbound or evidence.indices().exists(i => evidence[i] == "missing") or
+             (hasMembers(variables) and not(compared(evidence[0]))) or
+             (hasMembers(patch) and not(compared(evidence[1])))) "unsupported"
+    else if (differs or evidence.indices().exists(i => evidence[i] == "different")) "resolver"
+    else "none"
+
   action init = all {
     operation' = "init",
     phase' = "Ready",
@@ -76,6 +89,7 @@ module typedrun {
     rootCount' = 0,
     variablesState' = "absent",
     patchState' = "absent",
+    controls' = omitted,
     priorInvalid' = false,
     priorUnbound' = false,
     mismatch' = false,
@@ -90,6 +104,7 @@ module typedrun {
     rootCount' = rootCount,
     variablesState' = variablesState,
     patchState' = patchState,
+    controls' = controls,
     priorInvalid' = priorInvalid,
     priorUnbound' = priorUnbound,
     mismatch' = mismatch,
@@ -125,7 +140,7 @@ module typedrun {
     keepRequest,
   }
 
-  action authenticateWith(kind, granted, roots, variables, patch, invalid, unbound, differs, evidence) = all {
+  action authenticateMeasured(kind, granted, roots, variables, patch, invalid, unbound, differs, evidence, measured) = all {
     phase == "Ready",
     prefixState == "idle",
     operation' = "authenticate",
@@ -141,13 +156,30 @@ module typedrun {
     rootCount' = roots,
     variablesState' = variables,
     patchState' = patch,
+    controls' = measured,
     priorInvalid' = invalid,
     priorUnbound' = unbound,
     mismatch' = differs,
     identityEvidence' = evidence,
-    decision' = decideRequest(granted, roots, variables, patch, invalid, unbound, differs),
+    decision' = if (kind == "effective")
+      decideEffective(variables, patch, invalid, unbound, differs, measured)
+      else decideRequest(granted, roots, variables, patch, invalid, unbound, differs),
     mayPublish' = false,
     keepPrefix,
+  }
+
+  action authenticateWith(kind, granted, roots, variables, patch, invalid, unbound, differs, evidence) =
+    authenticateMeasured(kind, granted, roots, variables, patch, invalid, unbound, differs, evidence, omitted)
+
+  action effective(variables, patch, unbound, measured) =
+    authenticateMeasured("effective", true, 1, variables, patch, false, unbound, false, true, measured)
+
+  action effectiveAny = {
+    nondet variable = Set("omitted", "invalid", "missing", "different", "matches").oneOf()
+    nondet patch = Set("omitted", "invalid", "missing", "different", "matches").oneOf()
+    nondet limit = Set("omitted", "invalid", "missing", "different", "matches").oneOf()
+    nondet unbound = Set(false, true).oneOf()
+    effective("one", "many", unbound, [variable, patch, limit, "omitted", "omitted", "omitted"])
   }
 
   action authenticate = authenticateWith("execute", true, 1, "absent", "absent", false, false, false, true)
@@ -432,6 +464,7 @@ module typedrun {
 
   action step = any {
     authenticateAny,
+    effectiveAny,
     authenticate,
     refuse,
     reserveReplies,
@@ -466,6 +499,27 @@ module typedrun {
     (prefixPublished == 1 and prefixIntent) implies (prefixRows == [0, 1]),
     (prefixState.in(Set("lost", "reopened"))) implies (prefixPublished == 1 and not(prefixRight)),
   }
+
+  run effective_bound_run = init
+    .then(effective("one", "many", false, ["matches", "matches", "matches", "matches", "matches", "matches"]))
+    .then(reserveReplies).then(admitOwner).then(createRun).then(confirmTerminal).then(answerData)
+    .expect(decision == "none" and replies == 1)
+
+  run effective_missing_run = init
+    .then(effective("one", "many", false, ["matches", "matches", "missing", "omitted", "omitted", "omitted"]))
+    .then(refuse).expect(decision == "unsupported" and starts == 0 and writes == 0)
+
+  run effective_invalid_run = init
+    .then(effective("one", "many", false, ["invalid", "missing", "omitted", "omitted", "omitted", "omitted"]))
+    .then(refuse).expect(decision == "validation" and starts == 0 and writes == 0)
+
+  run effective_mismatch_run = init
+    .then(effective("one", "many", false, ["matches", "different", "matches", "omitted", "omitted", "omitted"]))
+    .then(refuse).expect(decision == "resolver" and starts == 0 and writes == 0)
+
+  run effective_unrelated_run = init
+    .then(effective("one", "many", true, ["matches", "matches", "matches", "omitted", "omitted", "omitted"]))
+    .then(refuse).expect(decision == "unsupported" and starts == 0 and writes == 0)
 
   run answered_run = init.then(authenticate).then(reserveReplies).then(admitOwner)
     .then(createRun).then(confirmTerminal).then(answerData).expect(replies == 1)

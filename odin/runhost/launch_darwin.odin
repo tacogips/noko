@@ -22,6 +22,7 @@ import "core:mem"
 import "core:sys/posix"
 import fr "../flowrun"
 import lg "../launchgate"
+import lv "../launchvalues"
 import ms "../modelswitch"
 import tr "../typedrun"
 
@@ -42,6 +43,8 @@ Launch_Intent :: struct {
 	effective:     u32, // min(K, max_issues) for compiled plans, else K
 	entry:         [256]u8, // entry step ID, entry_len 0 when longer
 	entry_len:     int,
+	bound_values: ^Effective_Launch, // borrowed until execution and confirmation finish
+	private_source: bool,
 	identified:    bool, // a typed host bound a workflow name and ID
 	identity:      Identity_Record,
 }
@@ -123,12 +126,14 @@ Launch_Run :: struct {
 }
 
 @(private)
-launch_file_meta :: proc(path: string) -> (device, inode, links, size: u64, uid: u32, mode: u32, ok: bool) {
+launch_file_meta :: proc(path: string, follow := false) -> (device, inode, links, size: u64, uid: u32, mode: u32, ok: bool) {
 	buf: [4096]u8
 	if len(path) == 0 || len(path) >= len(buf) { return }
 	copy(buf[:], path)
 	s: posix.stat_t
-	if posix.lstat(cstring(raw_data(buf[:])), &s) != .OK { return }
+	path_c := cstring(raw_data(buf[:]))
+	err := posix.stat(path_c, &s) if follow else posix.lstat(path_c, &s)
+	if err != .OK { return }
 	return meta_of(s)
 }
 
@@ -200,25 +205,50 @@ launch_snapshot_free :: proc(snap: fr.Snapshot, a: mem.Allocator) {
 // Prepare a read-only intent. The returned code is a fixed CLI error code and
 // is empty on success. Nothing durable is created, no listener or driver runs.
 launch_prepare :: proc(req: Request, a: mem.Allocator) -> (intent: Launch_Intent, code: string) {
-	if req.op != .Run || !validate_request(req) || !root_spelling_ok(req.file) { return {}, "usage" }
-	if !launch_file_private(req.file) { return {}, "denied" }
+	return prepare_launch(req, a, nil, true)
+}
+
+// The caller owns values and must release it even if preparation fails.
+launch_prepare_effective :: proc(
+	req: Request, options: lv.Options, values: ^Effective_Launch, private_source: bool, a: mem.Allocator,
+) -> (Launch_Intent, string) {
+	if values == nil || req.op != .Run || !validate_request(req) {return {}, "usage"}
+	if code := effective_build(values, req, options, a); code != "" {return {}, code}
+	return prepare_launch(req, a, values, private_source)
+}
+
+@(private)
+prepare_launch :: proc(req: Request, a: mem.Allocator, values: ^Effective_Launch, private_source: bool) -> (intent: Launch_Intent, code: string) {
+	if req.op != .Run || !validate_request(req) || (private_source && !root_spelling_ok(req.file)) { return {}, "usage" }
+	if private_source && !launch_file_private(req.file) { return {}, "denied" }
 	root_fd, device, inode, wreason := walk_root(req.root)
 	if wreason != .None { return {}, "io" }
 	defer close_fd(root_fd)
 	if !launch_ids_absent(root_fd, req.run_id) { return {}, "stale" }
-	fdev, finode, _, fsize, _, _, fok := launch_file_meta(req.file)
+	fdev, finode, _, fsize, _, _, fok := launch_file_meta(req.file, !private_source)
 	if !fok { return {}, "io" }
-	snap := fr.native_snapshot(req.file, a)
+	snap := fr.native_snapshot(req.file, a) if values == nil else
+		effective_source_snapshot(req.file, fdev, finode, fsize, private_source, a)
 	switch snap.status {
 	case .Ok:
 	case .Io: return {}, "io"
 	case .Limit: return {}, "limit"
 	case .Out_Of_Memory: return {}, "out_of_memory"
 	}
-	defer launch_snapshot_free(snap, a)
-	if u64(len(snap.bytes)) != fsize { return {}, "io" }
+	defer if values == nil {launch_snapshot_free(snap, a)}
+	if values != nil {values.source = snap}
+	device_after, inode_after, _, size_after, _, _, meta_ok := launch_file_meta(req.file, !private_source)
+	if !meta_ok || fdev != device_after || finode != inode_after || fsize != size_after ||
+	   u64(len(snap.bytes)) != fsize { return {}, "io" }
 	supplied := req.has_grant || req.profile_mode
-	ad, qplan, acode := admit_or_question(snap.bytes, supplied, a)
+	ad: Admitted
+	qplan: ^fr.Plan
+	acode: string
+	if values != nil {
+		ad, acode = admit_effective(snap.bytes, values, supplied, a)
+	} else {
+		ad, qplan, acode = admit_or_question(snap.bytes, supplied, a)
+	}
 	if len(acode) != 0 { return {}, acode }
 	defer {
 		admitted_release(&ad)
@@ -227,16 +257,17 @@ launch_prepare :: proc(req: Request, a: mem.Allocator) -> (intent: Launch_Intent
 	plan := qplan if qplan != nil else admitted_plan(&ad)
 	if (plan.agents > 0) != supplied { return {}, "denied" }
 	commit, cok := launch_grant_commit(req)
-	if !cok { return {}, "denied" }
+	grant := req.grant
+	if !cok || (values != nil && supplied && !effective_grant_matches(values, &grant)) { return {}, "denied" }
 	intent = Launch_Intent {
 		req = req, device = device, inode = inode, file_device = fdev, file_inode = finode, file_size = fsize,
 		digest = sha256(snap.bytes), agents = int(plan.agents), grant_fp = commit,
-		legacy = qplan != nil,
+		legacy = qplan != nil, bound_values = values, private_source = private_source,
 	}
 	if qplan == nil {
 		intent.plan_revision, intent.plan_instance, intent.max_issues = ad.revision, ad.instance, ad.max_issues
 	}
-	intent.effective = req.max_steps if intent.legacy else min(req.max_steps, intent.max_issues)
+	intent.effective = launch_issue_limit(req.max_steps, intent.max_issues, intent.legacy, values != nil)
 	entry := fr.plan_step_id(plan, plan.entry)
 	if len(entry) <= len(intent.entry) { intent.entry_len = copy(intent.entry[:], entry) }
 	return intent, ""
@@ -246,14 +277,18 @@ launch_prepare :: proc(req: Request, a: mem.Allocator) -> (intent: Launch_Intent
 @(private)
 launch_file_unchanged :: proc(l: ^Launch_Run) -> bool {
 	in_ := l.intent
-	dev, ino, links, size, uid, mode, ok := launch_file_meta(in_.req.file)
-	if !ok || dev != in_.file_device || ino != in_.file_inode || size != in_.file_size || links != 1 ||
-	   mode != 0o100600 || uid != u32(posix.geteuid()) || !launch_file_private(in_.req.file) {
+	private_source := in_.bound_values == nil || in_.private_source
+	dev, ino, links, size, uid, mode, ok := launch_file_meta(in_.req.file, !private_source)
+	if !ok || dev != in_.file_device || ino != in_.file_inode || size != in_.file_size ||
+	   (private_source && (links != 1 || mode != 0o100600 || uid != u32(posix.geteuid()) || !launch_file_private(in_.req.file))) {
 		return false
 	}
-	snap := fr.native_snapshot(in_.req.file, l.a)
+	snap := fr.native_snapshot(in_.req.file, l.a) if in_.bound_values == nil else
+		effective_source_snapshot(in_.req.file, dev, ino, size, private_source, l.a)
 	defer launch_snapshot_free(snap, l.a)
-	return snap.status == .Ok && u64(len(snap.bytes)) == in_.file_size && sha256(snap.bytes) == in_.digest
+	if snap.status != .Ok || u64(len(snap.bytes)) != in_.file_size || sha256(snap.bytes) != in_.digest {return false}
+	device_after, inode_after, _, size_after, _, _, meta_ok := launch_file_meta(in_.req.file, !private_source)
+	return meta_ok && device_after == dev && inode_after == ino && size_after == size
 }
 
 // The complete grant, executable digests and readiness still equal the intent.
@@ -269,6 +304,12 @@ launch_grant_unchanged :: proc(l: ^Launch_Run) -> bool {
 launch_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot {
 	l := (^Launch_Run)(ctx)
 	if l == nil || path != l.intent.req.file { return {status = .Io} }
+	if values := l.intent.bound_values; values != nil {
+		bytes, err := make([]u8, len(values.source.bytes), a)
+		if err != nil {return {status = .Out_Of_Memory}}
+		copy(bytes, values.source.bytes)
+		return {status = .Ok, bytes = bytes, backing = bytes}
+	}
 	snap := fr.native_snapshot(path, a)
 	if snap.status != .Ok { return snap }
 	if u64(len(snap.bytes)) != l.intent.file_size || sha256(snap.bytes) != l.intent.digest {
@@ -282,10 +323,10 @@ launch_snapshot :: proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snaps
 launch_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
 	l := (^Launch_Run)(ctx)
 	if l == nil { return false }
+	if l.gate == nil {return launch_revalidate(l, device, inode)}
 	live := l.live == nil || l.live(l.live_ctx)
 	facts := lg.Facts {
-		intent = device == l.intent.device && inode == l.intent.inode && launch_file_unchanged(l) &&
-			launch_grant_unchanged(l) && launch_identity_free(l),
+		intent = launch_revalidate(l, device, inode),
 		owner = true, // the call site holds the live ordinary runstore owner
 		unused = true, // the call site found both entries absent
 		live = live && !fr.native_signalled(),
@@ -306,7 +347,7 @@ launch_signalled :: proc(ctx: rawptr) -> bool {
 @(private)
 launch_after_create :: proc(ctx: rawptr) {
 	l := (^Launch_Run)(ctx)
-	if l == nil || !lg.lg_create(l.gate) { return }
+	if l == nil || l.gate == nil || !lg.lg_create(l.gate) { return }
 	if l.intent != nil && l.intent.identified { launch_identity_persist(l) }
 }
 
@@ -329,12 +370,12 @@ launch_execute :: proc(
 ) -> (report: Launch_Report) {
 	run := Launch_Run{intent = intent, gate = gate, live = live, live_ctx = live_ctx, a = a}
 	out: Report
-	code := execute(intent.req, launch_platform(&run), a, &out)
-	return launch_confirm(intent.req, gate, &out, code)
+	code := execute_with_host(intent.req, launch_platform(&run), nil, a, &out, nil, effective = intent.bound_values)
+	return launch_confirm(intent.req, gate, &out, code, effective = intent if intent.bound_values != nil else nil)
 }
 
 @(private)
-launch_confirm :: proc(req: Request, gate: ^lg.Gate, out: ^Report, exit_code: int, catalog: ^Catalog_Launch_Intent = nil) -> (report: Launch_Report) {
+launch_confirm :: proc(req: Request, gate: ^lg.Gate, out: ^Report, exit_code: int, catalog: ^Catalog_Launch_Intent = nil, effective: ^Launch_Intent = nil) -> (report: Launch_Report) {
 	report.exit_code = exit_code
 	report.committed = gate.ever_committed
 	report.started = gate.starts == 1
@@ -356,6 +397,7 @@ launch_confirm :: proc(req: Request, gate: ^lg.Gate, out: ^Report, exit_code: in
 		   header.limit != catalog.effective || out.view.plan_revision != catalog.revision ||
 		   out.view.plan_instance != catalog.instance { return }
 	}
+	if effective != nil && !effective_confirm(effective, &out.view, &receipt) {return}
 	status := session_status(receipt)
 	if status.session_id != req.run_id || status.revision != out.view.revision { return }
 	waiting := out.view.has_pending

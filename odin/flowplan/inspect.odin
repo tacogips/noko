@@ -6,7 +6,7 @@ Summary :: struct {
 	id: string,
 	entry: Step_Index,
 	nodes, steps, edges, parameters, dependencies, agents, commands, plugins, natives: u32,
-	max_issues: u32,
+	max_issues, max_width: u32,
 	explicit_limit: bool,
 	revision, instance: [32]u8,
 }
@@ -90,6 +90,8 @@ summary :: proc(p: ^Plan) -> (v: Summary, ok: bool) {
 	v.revision,v.instance = b.revision,b.instance
 	v.explicit_limit = g.max_issues != 0
 	v.max_issues = g.max_issues if v.explicit_limit else 256
+	if b.effective_limit != 0 {v.max_issues = b.effective_limit}
+	v.max_width = b.effective_width
 	for st in g.steps[:g.n_steps] {
 		if g.nodes[st.node].kind == .Agent {v.agents += 1}
 		if g.nodes[st.node].kind == .Command {v.commands += 1}
@@ -112,6 +114,13 @@ step :: proc(p: ^Plan, i: Step_Index) -> (Step_View,bool) {
 	st := &b.graph.steps[i]
 	return {material(b.pool,b.steps[i].span),b.steps[i].at,st.node,st.role,st.owner,st.route,
 	        st.first,st.projection,st.value.size,st.advisory.size,st.incoming},true
+}
+
+// The explicit per-step timeout, present only on effective agent steps.
+step_timeout_ms :: proc(p: ^Plan, i: Step_Index) -> u64 {
+	b := backing(p)
+	if b == nil || u32(i) >= b.graph.n_steps {return 0}
+	return u64(b.graph.steps[i].timeout_ms)
 }
 
 edge :: proc(p: ^Plan, i: Edge_Index) -> (Edge_View,bool) {
