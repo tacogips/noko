@@ -6,7 +6,7 @@ import sg "../stepgrant"
 
 // Selectors borrow argv. Admission canonicalizes a separate copy.
 Native_Selectors :: struct {
-	search, page: string,
+	search, page, home: string,
 	authorized: bool,
 }
 
@@ -15,6 +15,7 @@ Native_Grant :: struct {
 	hosts: [fpl.PUBLIC_HOST_LIMIT][253]u8,
 	lengths: [fpl.PUBLIC_HOST_LIMIT]u8,
 	host_count: int,
+	home: [32]u8,
 }
 
 native_host_allowed :: proc(grant: ^Native_Grant, hostname: string) -> bool {
@@ -30,7 +31,19 @@ native_host_allowed :: proc(grant: ^Native_Grant, hostname: string) -> bool {
 
 @(private)
 native_selectors :: proc(sel: Native_Selectors) -> (g: Native_Grant, ok: bool) {
-	if !sel.authorized || (sel.search == "" && sel.page == "") {return {}, false}
+	if !sel.authorized {return {}, false}
+	if sel.home != "" {
+		if sel.search != "" || sel.page != "" || len(sel.home) != 64 {return {}, false}
+		for i in 0..<len(g.home) {
+			hi, hi_ok := hex_nibble(sel.home[2*i])
+			lo, lo_ok := hex_nibble(sel.home[2*i+1])
+			if !hi_ok || !lo_ok {return {}, false}
+			g.home[i] = hi<<4 | lo
+		}
+		if g.home == {} {return {}, false}
+		return g, true
+	}
+	if sel.search == "" && sel.page == "" {return {}, false}
 	if sel.search != "" {
 		it := sel.search
 		for item in strings.split_iterator(&it, ",") {
@@ -87,19 +100,21 @@ native_request_ok :: proc(req: Request) -> bool {
 	return ok
 }
 
-// Only a tail containing one of the two selectors takes this grammar.
+// Only a tail containing a Native selector takes this grammar.
 @(private)
 strip_native :: proc(req: ^Request, rest: []string, buf: ^[32]string) -> ([]string, bool) {
 	claimed := false
 	for arg in rest {
-		if arg == "--public-search" || arg == "--public-page" {claimed = true; break}
+		if arg == "--public-search" || arg == "--public-page" || arg == "--home-assistant-grant" {claimed = true; break}
 	}
 	if !claimed {return rest, true}
 	n := 0
 	for i := 0; i < len(rest); i += 1 {
 		switch rest[i] {
-		case "--public-search", "--public-page":
-			field := &req.native.search if rest[i] == "--public-search" else &req.native.page
+		case "--public-search", "--public-page", "--home-assistant-grant":
+			field := &req.native.home
+			if rest[i] == "--public-search" {field = &req.native.search}
+			if rest[i] == "--public-page" {field = &req.native.page}
 			if field^ != "" || i+1 >= len(rest) || rest[i+1] == "" {return nil, false}
 			field^ = rest[i+1]
 			i += 1

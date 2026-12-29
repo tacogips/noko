@@ -149,7 +149,6 @@ home_workflow_secret :: proc(ctx: rawptr, a: mem.Allocator) -> secret.Secret {
 
 @(private)
 home_workflow_run :: proc(path: string, job: ^rh.Native_Dispatch, view: fp.Home_View, out: []u8, a: mem.Allocator) -> (int, ha.Result) {
-	start := time.tick_now()
 	buf, err := non_zero_make([]u8, 2*1024*1024, a)
 	if err != nil {return 0, .Failed}
 	defer {
@@ -161,6 +160,6 @@ home_workflow_run :: proc(path: string, job: ^rh.Native_Dispatch, view: fp.Home_
 	scratch := mem.arena_allocator(&arena)
 	grant, loaded := home_load_grant(path, view, scratch)
 	if !loaded {return 0, .Refused}
-	rights := ha.Authority{{job.live_ctx, job.live}, (^transport.Cancel)(job.cancel), start, job.deadline}
+	rights := ha.Authority{{job.live_ctx, job.live}, (^transport.Cancel)(job.cancel), job.started, job.deadline}
 	return ha.execute(view, &grant, rights, {nil, home_workflow_secret}, out, scratch, a)
 }

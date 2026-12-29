@@ -1,6 +1,6 @@
 # Home Assistant in a stored workflow
 
-Design only, at `f8ed8bba3e96034086c9a870e95d0f830e59787d`. The public-workflow prerequisite is present. **Implementation needs a scope correction** for six existing files below. The permitted family files alone cannot extend the closed Native binding. Keep implementation open until the coordinator includes those edits or supplies equivalent reviewed hooks upstream. No dependency or submodule change.
+Reviewed against `f8ed8bba3e96034086c9a870e95d0f830e59787d` with the public-workflow prerequisite present. The coordinator's 2026-12-29 scope update authorizes the six shared wiring files below. No dependency or submodule change.
 
 ## Obligation and baseline
 
@@ -12,7 +12,7 @@ The four failures share one first cause. The subsequent gaps below are source fi
 
 ## Required shared wiring
 
-The following paths lie **outside** the current slice list. Include only these integration edits after scope correction. Odin declarations cannot be reopened in another file. A registry init adds metadata only (`odin/connectors/registry/registry.odin:1–4,100–115`). No generated source injection, second parser, disguised page/search request, or test-only dispatch can solve this.
+The coordinator included the following paths in the slice scope. The integration extends the existing Native declarations and routes through the existing parser and dispatch. A registry init adds metadata only (`odin/connectors/registry/registry.odin:1–4,100–115`).
 
 1. `odin/flowplan/native.odin:3–32,57–64,77–88` has two tags, two views, one operand variant and a fixed two-row table. Append four stable tags and descriptors, one Home_Record variant and one Home_View variant. Preserve public tags and version, collision checks and graph restrictions at 91–115. In `odin/flowplan/native_test.odin:41–46` add an explicit failing Home_View arm to the exhaustive public control so it still proves only the two expected views. The five-plan probe and typed consumer below distinguish this repair from accepting arbitrary names.
 2. `odin/runhost/native_grant.odin:7–18,32–34,75–118` requires search or page. Add a home selector and fixed digest to the grant. Recognize exactly one `--home-assistant-grant SHA256` with one `--authorize-launch` in the existing stored run/resume grammar. Require 64 lowercase hex digits, nonzero, no public or legacy powers. Apply identical validation to typed calls. Preserve all current public combinations and stop-only behavior. Test a real stored run and missing, malformed, duplicate, mixed and unused selectors.
@@ -46,6 +46,8 @@ Use `odin/connectors/homeassistant/{execute,response}.odin`. Accept JSON, set JS
 Require 2xx and valid complete JSON. Construct Rust's when/payload.homeAssistant envelope with operation and optional payload.context. Recursively redact token occurrences in decoded keys and strings before label derivation and again across the entire envelope, including context and request echo. Fail closed on collisions or residual secret. No raw response, token or remote error in diagnostics. Use one allocator per owner, check each allocation and append, clean partial results, zero secret and sensitive buffers before release, and publish once. Keep plan, config, slot, cancel state and buffers alive through physical join. Use existing pool and transport cancellation, no detached workers.
 
 For service, after possible send treat disconnect, deadline, cancellation, revocation, unusable reply or unpublishable result as Lost. Preserve this distinction even when the final live check fails after a successful POST. Call fr.job_command_lost(job,false) once as in `runhost/plugin_host_darwin.odin:312` and `flowrun/command.odin:72–81`. Only proven pre-send refusal can count as no launch. Never convert uncertain delivery to generic completed failure or retry. Check actual terminal ambiguity and lack of successful receipt after reopen. Keep existing crash recovery for a consumed start without settlement.
+
+An explicit cancel keeps the canonical `cancelled` terminal cause. Runstate's cancellation guard takes priority over completion, and `freeze` records the dispatched service as uncertain. A dropped reply or process death without a stop request yields `ambiguous`. Both paths preserve the single uncertain attempt and prohibit a replay.
 
 ## Evidence required
 

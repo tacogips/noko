@@ -1,10 +1,10 @@
 package flowplan
 
 // Stable tags shared by the compiler and the explicitly installed host adapter.
-Native_Op :: enum u8 {Invalid, Public_Search, Public_Page}
+Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Home_State, Home_States, Home_Config, Home_Service}
 PUBLIC_NATIVE_VERSION :: 1
 
-Native_View :: union {Public_Search_View, Public_Page_View}
+Native_View :: union {Public_Search_View, Public_Page_View, Home_View}
 
 @(private)
 Native_Record :: struct {
@@ -13,7 +13,7 @@ Native_Record :: struct {
 }
 
 @(private)
-Native_Operands :: union {Public_Record}
+Native_Operands :: union {Public_Record, Home_Record}
 
 @(private)
 Native_Descriptor :: struct {
@@ -21,14 +21,18 @@ Native_Descriptor :: struct {
 	op: Native_Op,
 	schema: proc(^Schema, u32) -> bool,
 	lower: proc(^Schema, u32) -> Native_Operands,
-	view: proc([]u8, ^Native_Operands) -> Native_View,
+	view: proc(^Backing, ^Native_Operands) -> Native_View,
 }
 
 @(private)
-native_descriptors :: proc() -> [2]Native_Descriptor {
+native_descriptors :: proc() -> [6]Native_Descriptor {
 	return {
-		{"public.search", .Public_Search, schema_public_search, lower_public_search, public_search_view},
-		{"public.page", .Public_Page, schema_public_page, lower_public_page, public_page_view},
+		{"public.search", .Public_Search, schema_public_search, lower_public_search, native_search_view},
+		{"public.page", .Public_Page, schema_public_page, lower_public_page, native_page_view},
+		{"homeassistant.state", .Home_State, schema_home, lower_home_native, native_home_view},
+		{"homeassistant.states", .Home_States, schema_home, lower_home_native, native_home_view},
+		{"homeassistant.config", .Home_Config, schema_home, lower_home_native, native_home_view},
+		{"homeassistant.service", .Home_Service, schema_home, lower_home_native, native_home_view},
 	}
 }
 
@@ -83,7 +87,10 @@ native :: proc(plan: ^Plan, index: Node_Index) -> (Native_Op, Native_View, bool)
 	record := &b.natives[index]
 	descriptor, ok := native_descriptor("", record.op)
 	if !ok {return .Invalid, nil, false}
-	view := descriptor.view(b.pool, &record.operands)
+	view := descriptor.view(b, &record.operands)
+	if home, typed := view.(Home_View); typed && !native_home_matches(record.op, home.operation) {
+		return .Invalid, nil, false
+	}
 	return record.op, view, view != nil
 }
 
@@ -112,4 +119,37 @@ check_native_graph :: proc(p: ^Preparation, b: ^Backing) -> Graph_Error {
 		}
 	}
 	return {}
+}
+
+@(private)
+native_search_view :: proc(b: ^Backing, operands: ^Native_Operands) -> Native_View {
+	return public_search_view(b.pool, operands)
+}
+
+@(private)
+native_page_view :: proc(b: ^Backing, operands: ^Native_Operands) -> Native_View {
+	return public_page_view(b.pool, operands)
+}
+
+@(private)
+lower_home_native :: proc(s: ^Schema, obj: u32) -> Native_Operands {
+	return lower_home_record(s, obj)
+}
+
+@(private)
+native_home_view :: proc(b: ^Backing, operands: ^Native_Operands) -> Native_View {
+	row, ok := &operands^.(Home_Record)
+	if !ok {return nil}
+	return home_record_view(b.pool, b.source, row)
+}
+
+native_home_matches :: proc(op: Native_Op, operation: Home_Operation) -> bool {
+	switch op {
+	case .Home_State: return operation == .State
+	case .Home_States: return operation == .States
+	case .Home_Config: return operation == .Config
+	case .Home_Service: return operation == .Service
+	case .Invalid, .Public_Search, .Public_Page: return false
+	}
+	return false
 }

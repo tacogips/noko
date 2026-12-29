@@ -430,13 +430,13 @@ def failures(c):
         require(len(c.server.requests) == before+1 and not c.home_results(i), "bad reply was retried or published")
 
 
-def reopen_lost(c, run, grant, expected_posts):
+def reopen_lost(c, run, grant, expected_posts, *, cause="ambiguous"):
     c.op("resume", run, binary=c.stock)
     c.op("resume", run, *grant)
     c.op("resume", run, *grant)
     view = c.status(run)
-    require(view["terminal"]["cause"] == "ambiguous" and len(view["terminal"]["uncertain"]) == 1,
-            "delivered service without receipt did not remain ambiguous")
+    require(view["terminal"]["cause"] == cause and len(view["terminal"]["uncertain"]) == 1,
+            f"delivered service without receipt lacked the {cause} terminal and one uncertain attempt")
     receipt = sum(int(r["key"][1]) == 1 and r["output"] is not None for r in view["receipts"])
     require(receipt == 0 and len(c.server.requests) == expected_posts, "uncertain service got a receipt or replayed")
     return receipt
@@ -478,7 +478,9 @@ def loss_and_revocation(c, model):
     def cancel(_child):
         c.op("cancel", 6, expected=0)
     c.controlled(6, snapshot, grant, barrier, cancel)
-    reopen_lost(c, 6, grant, 4)
+    # Runstate gives explicit Stop(Cancel) priority and retains its dispatched
+    # ticket as uncertain. Transport loss and process death use Ambiguous.
+    reopen_lost(c, 6, grant, 4, cause="cancelled")
 
 
 def drift(c):
