@@ -15,6 +15,7 @@ import st "../runstore"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 
 @(private)
 driver_import_anchor :: proc() {
@@ -24,6 +25,7 @@ driver_import_anchor :: proc() {
 	_ = os.get_env_alloc
 	_ = posix.getpid
 	_ = strings.index
+	_ = time.tick_now
 }
 
 when RUNHOST_DRIVER {
@@ -154,6 +156,16 @@ when RUNHOST_DRIVER {
 		}
 		driver_hit_count[idx] += 1
 		if driver_hit_count[idx] == occur {
+			// A named cut can wait for evidence from an already-dispatched
+			// sibling while still stopping before the next native start.
+			marker := os.get_env_alloc("RH_CRASH_WAIT_FILE", context.allocator)
+			if marker != "" {
+				start := time.tick_now()
+				for !os.exists(marker) {
+					if time.tick_since(start) >= 30 * time.Second { driver__exit(43) }
+					time.sleep(10 * time.Millisecond)
+				}
+			}
 			driver__exit(42)
 		}
 	}
