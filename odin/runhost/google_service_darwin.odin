@@ -38,11 +38,8 @@ google_service_adapter :: proc(boundary: ^Google_Service_Boundary) -> (Native_Ad
 
 @(private = "file")
 google_service_view :: proc(op: fpl.Native_Op, view: fpl.Native_View) -> bool {
-	// The upstream Native_View currently has only these two public arms.
-	// Neither belongs to this adapter.
-	if _, public_search := view.(fpl.Public_Search_View); public_search {return false}
-	if _, public_page := view.(fpl.Public_Page_View); public_page {return false}
-	return op != .Invalid && view != nil
+	typed, ok := view.(fpl.Google_Service_View)
+	return op == .Google_Service && ok && typed.version == 1 && typed.operation != .Invalid
 }
 
 @(private = "file")

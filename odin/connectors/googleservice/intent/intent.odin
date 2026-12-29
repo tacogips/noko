@@ -16,11 +16,15 @@ Key :: distinct [32]u8
 Context :: struct {
 	source, instance, owner, run, step, ticket: string,
 }
+Preview_Context :: struct {
+	snapshot, source, instance, owner, step: string,
+}
 Plan :: struct {
 	id: ID,
 	op: spec.ID,
 	binding: policy.Binding,
 	workflow: Context,
+	preview: Preview_Context,
 	issued, expires: i64,
 	fingerprint: Digest,
 	confirmation: Digest,
@@ -29,7 +33,8 @@ Plan :: struct {
 sign :: proc(id: ID, op: spec.ID, binding: policy.Binding, workflow: Context,
              fingerprint: Digest, request: wire.Request, now: i64, key: ^Key) -> (Plan, bool) {
 	if now < 0 || now > max(i64) - TTL_SECONDS {return {}, false}
-	plan := Plan{id, op, binding, workflow, now, now + TTL_SECONDS, fingerprint, {}}
+	plan := Plan{id = id, op = op, binding = binding, workflow = workflow, issued = now,
+	             expires = now + TTL_SECONDS, fingerprint = fingerprint}
 	tag, ok := authenticate(&plan, request, key)
 	if !ok {return {}, false}
 	plan.confirmation = tag
@@ -41,7 +46,7 @@ sign :: proc(id: ID, op: spec.ID, binding: policy.Binding, workflow: Context,
 // refetch, by the caller, before attempting durable consumption.
 verify :: proc(plan: ^Plan, expected_op: spec.ID, binding: policy.Binding, workflow: Context,
                request: wire.Request, confirmation: Digest, now: i64, key: ^Key) -> bool {
-	if plan == nil || plan.op != expected_op || plan.binding != binding ||
+	if plan == nil || plan.preview != {} || plan.op != expected_op || plan.binding != binding ||
 	   plan.workflow != workflow || now < plan.issued || now >= plan.expires {
 		return false
 	}
@@ -72,7 +77,17 @@ authenticate :: proc(plan: ^Plan, request: wire.Request, key: ^Key) -> (Digest, 
 	}
 	ctx: hmac.Context
 	hmac.init(&ctx, .SHA256, key[:])
-	frame(&ctx, "noko/google-service/confirmed-plan")
+	if plan.preview == {} {
+		frame(&ctx, "noko/google-service/confirmed-plan")
+	} else {
+		if plan.workflow != {} {return {}, false}
+		frame(&ctx, "noko/google-service/workflow-preview")
+		for field in ([?]string{plan.preview.snapshot, plan.preview.source, plan.preview.instance,
+		                       plan.preview.owner, plan.preview.step}) {
+			if field == "" || len(field) > spec.MAX_ID_BYTES {return {}, false}
+			frame(&ctx, field)
+		}
+	}
 	numbers := [6]u64be{u64be(row.version), u64be(plan.op), u64be(plan.binding.generation),
 	                     u64be(plan.issued), u64be(plan.expires), u64be(request.method)}
 	hmac.update(&ctx, transmute([]u8)numbers[:])

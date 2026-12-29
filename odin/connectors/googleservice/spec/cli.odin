@@ -73,7 +73,10 @@ parse :: proc(args: []string) -> (Selection, bool) {
 	} else if next.mode == .Invalid {return {}, false}
 	if next.mode == .Status || next.snapshot != "" {
 		if next.operands.fields != {} {return {}, false}
-	} else if !valid(row.id, &next.operands) {return {}, false}
+	} else {
+		if !valid(row.id, &next.operands) {return {}, false}
+		if !project_operand_valid(row.id, next.operands.project) {return next, false}
+	}
 	return next, true
 }
 
@@ -95,6 +98,26 @@ account_name :: proc(text: string) -> bool {
 		c := text[index]
 		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {continue}
 		if index == 0 || !(c == '-' || c == '_') {return false}
+	}
+	return true
+}
+
+// Public entry points require the canonical numeric parent on routes whose
+// remote results or poll names echo a project number.
+project_operand_valid :: proc(id: ID, project: string) -> bool {
+	#partial switch id {
+	case .Services_List, .Services_Enable, .Keys_List, .Keys_Get, .Keys_Create,
+	     .Keys_Restrict, .Keys_Delete, .Keys_Restore, .Quotas_List, .Overrides_List,
+	     .Overrides_Create, .Overrides_Update, .Overrides_Delete:
+		if project == "" || len(project) > 19 || project[0] == '0' {return false}
+		value: i64
+		for at in 0..<len(project) {
+			ch := project[at]
+			if ch < '0' || ch > '9' {return false}
+			digit := i64(ch - '0')
+			if value > (max(i64) - digit) / 10 {return false}
+			value = value * 10 + digit
+		}
 	}
 	return true
 }

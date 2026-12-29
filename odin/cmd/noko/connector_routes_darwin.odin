@@ -29,7 +29,7 @@ connector_family_help :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode != .Help {return 0, false}
 	flowrun.native_ignore_sigpipe()
 	buffer: [8192]u8
-	NOTICE :: "Project, service, and key discovery, reads, IAM checks, and billing reads are available. Other operations are planned.\n\n"
+	NOTICE :: "Project, service, and key discovery, reads, IAM checks, billing reads, and quota lists are available. Other operations are planned.\n\n"
 	copy(buffer[:], NOTICE)
 	text, fits := guides.google_service_help(buffer[len(NOTICE):], selection.id)
 	if !fits {return 1, true}
@@ -72,6 +72,9 @@ connector_family_run :: proc(args: []string) -> (int, bool) {
 	family, registered := registry.find(args[0])
 	if !registered {return service_error("noko: google-service: invalid connector registry\n", 1), true}
 	selection, ok := spec.parse(args[1:])
+	if !ok && selection.id != .Invalid && !spec.project_operand_valid(selection.id, selection.operands.project) {
+		return service_error("noko: google-service: use a project number from a separately granted projects.get result (projects/N)\n", 2), true
+	}
 	if !ok || selection.mode == .Help {
 		return service_error("noko: google-service: invalid arguments\n", 2), true
 	}
@@ -133,9 +136,11 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 	defer transport.client_close(&client)
 	listing := wire.listing_key(selection.id)
 	page_state: reader.Pages
+	enabled_names: wire.Enabled_Services
 	listing_output: [spec.MAX_OUTPUT_BYTES]u8
 	aggregate := wire.Buffer{data = listing_output[:]}
-	if listing != "" {wire.write(&aggregate, "{\"", listing, "\":[")}
+	if selection.id == .Services_List {wire.write(&aggregate, "{\"filter\":\"state:ENABLED\",\"", listing, "\":[")}
+	else if listing != "" {wire.write(&aggregate, "{\"", listing, "\":[")}
 	query := request.query
 	query_buffer: [wire.MAX_QUERY_BYTES]u8
 	rejected: u64
@@ -177,11 +182,11 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 		if status == .Ready && listing != "" {
 			secrets := [?]string{secret.expose(lease.access)}
 			count, cursor, decoded := wire.append_listing(selection.id, body, selection.operands.project,
-			                                            page_state.items, secrets[:], &aggregate)
+			                                            page_state.items, secrets[:], &aggregate, &enabled_names, &selection.operands)
 			if !decoded || !service_live(&admission) {break}
-			decision, next_query := reader.page(&page_state, count, string(cursor.bytes[:cursor.length]), query_buffer[:])
+			decision, next_query := reader.page(&page_state, count, string(cursor.bytes[:cursor.length]), query_buffer[:], request.query)
 			switch decision {
-			case .Invalid: break
+			case .Invalid: return service_error("noko: google-service: invalid continuation or listing limit exceeded\n", 1)
 			case .More:
 				query = next_query
 				continue

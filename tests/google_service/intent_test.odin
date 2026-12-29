@@ -145,3 +145,25 @@ resource_poll_requires_readback :: proc(t: ^testing.T) {
 		testing.expect_value(t, poll.observe(&correlated, true, poll.INTERVAL, "operations/job", true, false, true), poll.Result.Complete)
 	}
 }
+
+@(test)
+preview_binds_only_to_real_dispatch :: proc(t: ^testing.T) {
+	binding := policy.Binding{"demo", {0 = 1}, .Admin, 7}
+	args := spec.Operands{fields = {.Project, .Billing_Account}, project = "p1", billing_account = "b1"}
+	storage: wire.Storage
+	request, built := admin.build(.Billing_Link, &args, &storage)
+	if !testing.expect(t, built) {return}
+	key := intent.Key{0 = 1}
+	preview := intent.Preview_Context{"snapshot1", "source1", "instance1", "owner1", "step1"}
+	plan, signed := intent.sign_preview({0 = 9}, .Billing_Link, binding, preview, {0 = 1}, request, 100, &key)
+	if !testing.expect(t, signed) {return}
+	testing.expect(t, !intent.verify(&plan, .Billing_Link, binding, {}, request, plan.confirmation, 100, &key))
+	one, ok := intent.bind_dispatch(&plan, preview, binding, request, plan.confirmation, "r1", "t1", 100, &key)
+	two, changed := intent.bind_dispatch(&plan, preview, binding, request, plan.confirmation, "r1", "t2", 100, &key)
+	testing.expect(t, ok && changed && one != two)
+	_, expired := intent.bind_dispatch(&plan, preview, binding, request, plan.confirmation, "r1", "t1", 400, &key)
+	testing.expect(t, !expired)
+	preview.step = "step2"
+	_, rebound := intent.bind_dispatch(&plan, preview, binding, request, plan.confirmation, "r1", "t1", 100, &key)
+	testing.expect(t, !rebound)
+}

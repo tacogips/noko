@@ -1,6 +1,7 @@
 package google_service_consumer
 
 import "core:testing"
+import spec "../../odin/connectors/googleservice/spec"
 import wire "../../odin/connectors/googleservice/wire"
 
 @(test)
@@ -95,5 +96,48 @@ iam_result_is_requested_subset :: proc(t: ^testing.T) {
 	}) {
 		_, accepted := wire.permissions_result(invalid, requested[:], nil, out[:])
 		testing.expect(t, !accepted)
+	}
+}
+
+@(test)
+enabled_selection_rejects_disabled_and_duplicates :: proc(t: ^testing.T) {
+	out: [512]u8
+	buffer := wire.Buffer{data = out[:]}
+	selection: wire.Enabled_Services
+	enabled :: `{"services":[{"name":"projects/123/services/api.example","state":"ENABLED"}]}`
+	n, _, ok := wire.append_listing(.Services_List, enabled, "123", 0, nil, &buffer, &selection)
+	testing.expect(t, ok && n == 1)
+	for body in ([]string{
+		enabled,
+		`{"services":[{"name":"projects/123/services/api.other","state":"DISABLED"}]}`,
+		`{"services":[{"name":"projects/124/services/api.other","state":"ENABLED"}]}`,
+	}) {
+		start := buffer.used
+		_, _, accepted := wire.append_listing(.Services_List, body, "123", 1, nil, &buffer, &selection)
+		testing.expect(t, !accepted)
+		testing.expect_value(t, buffer.used, start)
+	}
+}
+
+@(test)
+quota_parent_and_value_checks :: proc(t: ^testing.T) {
+	out: [512]u8
+	buffer := wire.Buffer{data = out[:]}
+	operands := spec.Operands{fields = {.Project, .Service, .Metric, .Limit},
+	                          project = "123", service = "api.example", metric = "api.example/a", limit = "limit"}
+	path :: "projects/123/services/api.example/consumerQuotaMetrics/api.example%2Fa/limits/limit/consumerOverrides/ov1"
+	_, _, ok := wire.append_listing(.Overrides_List, `{"overrides":[{"name":"` + path + `","overrideValue":"-1"}]}`,
+	                                "123", 0, nil, &buffer, operands = &operands)
+	testing.expect(t, ok)
+	testing.expect_value(t, string(out[:buffer.used]), `{"name":"` + path + `","overrideValue":"-1"}`)
+	at := buffer.used
+	for bad in ([]string{
+		`{"overrides":[{"name":"` + path + `","overrideValue":"-2"}]}`,
+		`{"overrides":[{"name":"` + path + `","overrideValue":"9223372036854775808"}]}`,
+		`{"overrides":[{"name":"projects/456/services/api.example/consumerQuotaMetrics/api.example%2Fa/limits/limit/consumerOverrides/ov1","overrideValue":"0"}]}`,
+	}) {
+		_, _, accepted := wire.append_listing(.Overrides_List, bad, "123", 1, nil, &buffer, operands = &operands)
+		testing.expect(t, !accepted)
+		testing.expect_value(t, buffer.used, at)
 	}
 }

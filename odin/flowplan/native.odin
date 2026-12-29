@@ -1,10 +1,10 @@
 package flowplan
 
 // Stable tags shared by the compiler and the explicitly installed host adapter.
-Native_Op :: enum u8 {Invalid, Public_Search, Public_Page}
+Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Google_Service}
 PUBLIC_NATIVE_VERSION :: 1
 
-Native_View :: union {Public_Search_View, Public_Page_View}
+Native_View :: union {Public_Search_View, Public_Page_View, Google_Service_View}
 
 @(private)
 Native_Record :: struct {
@@ -13,7 +13,7 @@ Native_Record :: struct {
 }
 
 @(private)
-Native_Operands :: union {Public_Record}
+Native_Operands :: union {Public_Record, Google_Service_Record}
 
 @(private)
 Native_Descriptor :: struct {
@@ -45,7 +45,11 @@ native_descriptor :: proc(name: string, op := Native_Op.Invalid) -> (Native_Desc
 		}
 		if row.name == name || row.op == op {match = row}
 	}
-	return match, match.op != .Invalid
+	if match.op != .Invalid {return match, true}
+	if op == .Google_Service || google_operation(name).id != .Invalid {
+		return {"google-service", .Google_Service, schema_google_service, lower_google_service, google_service_view}, true
+	}
+	return {}, false
 }
 
 native_op_name :: proc(op: Native_Op) -> string {
@@ -99,6 +103,7 @@ check_native_graph :: proc(p: ^Preparation, b: ^Backing) -> Graph_Error {
 		return graph_fault(s, .Unsupported, 0)
 	}
 	seen: [128]bool
+	connector, public: bool
 	for step, i in g.steps[:g.n_steps] {
 		token := p.merged.steps.rows[i].decl.token
 		if step.role != .Ordinary || step.route == .Fanout {return graph_fault(s, .Unsupported, token)}
@@ -107,6 +112,13 @@ check_native_graph :: proc(p: ^Preparation, b: ^Backing) -> Graph_Error {
 		case .Native:
 			if seen[step.node] || b.natives[step.node].op == .Invalid {return graph_fault(s, .Unsupported, token)}
 			seen[step.node] = true
+			if b.natives[step.node].op == .Google_Service {
+				if connector || public {return graph_fault(s, .Unsupported, token)}
+				connector = true
+			} else {
+				if connector {return graph_fault(s, .Unsupported, token)}
+				public = true
+			}
 		case:
 			return graph_fault(s, .Unsupported, token)
 		}

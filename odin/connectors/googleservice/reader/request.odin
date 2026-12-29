@@ -3,6 +3,8 @@ package google_service_reader
 import "../spec"
 import "../wire"
 
+ENABLED_SERVICES_QUERY :: "filter=state%3AENABLED&fields=services%28name%2Cstate%29%2CnextPageToken&pageSize=50"
+
 build :: proc(id: spec.ID, args: ^spec.Operands, storage: ^wire.Storage) -> (wire.Request, bool) {
 	if storage == nil || spec.get(id).role != .Reader || !spec.valid(id, args) {return {}, false}
 	path := wire.Buffer{data = storage.path[:]}
@@ -18,6 +20,8 @@ build :: proc(id: spec.ID, args: ^spec.Operands, storage: ^wire.Storage) -> (wir
 		if id == .Services_Get {
 			wire.write(&path, "/", args.service)
 			query = "fields=state"
+		} else {
+			query = ENABLED_SERVICES_QUERY
 		}
 	case .Keys_List, .Keys_Get:
 		wire.keys_path(&path, args)

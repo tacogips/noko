@@ -76,6 +76,7 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant) -> (identity: [32]u8, o
 		op, view, typed := fpl.native(plan, step.node)
 		if !typed || encoded != .Plugin || s.plan.nodes[step.node].repeatable {return {}, false}
 		switch scoped in view {
+		case fpl.Google_Service_View: return {}, false
 		case fpl.Public_Search_View:
 			for provider_index in 0..<scoped.provider_count {providers += {scoped.providers[provider_index]}}
 		case fpl.Public_Page_View:

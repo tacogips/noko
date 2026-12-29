@@ -114,6 +114,7 @@ public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a:
 	n: int
 	code: public.Result
 	switch view in job.view {
+	case fp.Google_Service_View: return 0, .Refused
 	case fp.Public_Search_View:
 		if job.op != .Public_Search {return 0, .Refused}
 		n, code = public.search(view, job.grant.providers, rights, {cfg, public_workflow_secret, cfg.model, cfg.approved}, out, a)

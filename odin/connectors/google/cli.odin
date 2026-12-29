@@ -41,6 +41,9 @@ SERVICE: gmail, docs, sheets, drive, calendar.
 ACCESS: reader (default), writer, draft, sender, threads, message-box.
 Google Service setup: pass an explicit --account and --no-browser with one
 --service google-service:reader, :writer, :deleter, or :admin.
+Complete sign-in in the running command. The default is 300 seconds
+(--timeout accepts 1-600). If it expires, rerun login and use the fresh link.
+Never paste a callback URL.
 `
 
 @(private)

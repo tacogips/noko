@@ -11,18 +11,26 @@ Cursor :: struct {
 	length: int,
 }
 
+// Tracks enabled service identities across the complete unpublished result.
+Enabled_Services :: struct {
+	names: [spec.MAX_ITEMS][spec.MAX_ID_BYTES]u8,
+	lengths: [spec.MAX_ITEMS]int,
+}
+
 listing_key :: proc(id: spec.ID) -> string {
 	#partial switch id {
 	case .Projects_List: return "projects"
 	case .Services_List: return "services"
 	case .Keys_List: return "keys"
+	case .Quotas_List: return "metrics"
+	case .Overrides_List: return "overrides"
 	}
 	return ""
 }
 
 // Appends validated records to a caller-owned, unpublished aggregate. On
 // refusal the offset is restored so that a partial page cannot be published.
-append_listing :: proc(id: spec.ID, body, project: string, already: int, secrets: []string, dst: ^Buffer) -> (int, Cursor, bool) {
+append_listing :: proc(id: spec.ID, body, project: string, already: int, secrets: []string, dst: ^Buffer, enabled: ^Enabled_Services = nil, operands: ^spec.Operands = nil) -> (int, Cursor, bool) {
 	field := listing_key(id)
 	if field == "" || already < 0 || already > spec.MAX_ITEMS || dst.failed {return 0, {}, false}
 	doc: Document
@@ -52,7 +60,12 @@ append_listing :: proc(id: spec.ID, body, project: string, already: int, secrets
 			#partial switch id {
 			case .Projects_List: accepted = project_record(record, "", secrets, dst)
 			case .Keys_List: accepted = key_record(record, project, "", secrets, dst)
-			case .Services_List: accepted = service_record(record, project, secrets, dst)
+			case .Quotas_List, .Overrides_List: accepted = quota_record(id, record, operands, secrets, dst)
+			case .Services_List:
+				accepted = service_record(record, project, secrets, dst)
+				if accepted && enabled != nil {
+					accepted = remember_enabled(record, project, already + index, enabled)
+				}
 			}
 		}
 		if !accepted || dst.failed {
@@ -75,6 +88,22 @@ service_record :: proc(root: json.Object, project: string, secrets: []string, ds
 	   !safe_identifier(tail[last + len("/services/"):], secrets) {return false}
 	write(dst, "{\"name\":\"", name, "\",\"state\":\"", state, "\"}")
 	return !dst.failed
+}
+
+@(private)
+remember_enabled :: proc(root: json.Object, project: string, index: int, seen: ^Enabled_Services) -> bool {
+	// The parent and service component have already passed service_record.
+	state, _ := root["state"].(json.String)
+	if state != "ENABLED" {return false}
+	name, _ := root["name"].(json.String)
+	service := name[len("projects//services/") + len(project):]
+	for at in 0..<index {
+		if len(service) == seen.lengths[at] && service == string(seen.names[at][:len(service)]) {
+			return false
+		}
+	}
+	seen.lengths[index] = copy(seen.names[index][:], service)
+	return true
 }
 
 // IAM test responses may return only a subset of the exact requested names.

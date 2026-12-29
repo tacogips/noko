@@ -32,7 +32,7 @@ requests :: proc(t: ^testing.T) {
 	expected := [?]Oracle{
 		{"projects.list", .Reader, .Get, RESOURCE, "/v3/projects:search", "", "", {}},
 		{"projects.get", .Reader, .Get, RESOURCE, "/v3/projects/p1", "", "", {.Project}},
-		{"services.list", .Reader, .Get, USAGE, "/v1/projects/p1/services", "", "", {.Project}},
+		{"services.list", .Reader, .Get, USAGE, "/v1/projects/p1/services", "filter=state%3AENABLED&fields=services%28name%2Cstate%29%2CnextPageToken&pageSize=50", "", {.Project}},
 		{"services.get", .Reader, .Get, USAGE, "/v1/projects/p1/services/api.example", "fields=state", "", {.Project, .Service}},
 		{"keys.list", .Reader, .Get, KEYS, KEY_COLLECTION, "", "", {.Project}},
 		{"keys.get", .Reader, .Get, KEYS, KEY_COLLECTION + "/key1", "", "", {.Project, .Key}},
@@ -150,4 +150,23 @@ bounded_pages :: proc(t: ^testing.T) {
 	testing.expect_value(t, state.items, 100)
 	extra, _ := reader.page(&state, 0, "", buffer[:])
 	testing.expect_value(t, extra, reader.Page_Decision.Invalid)
+}
+
+@(test)
+enabled_query_survives_continuations :: proc(t: ^testing.T) {
+	base :: "filter=state%3AENABLED&fields=services%28name%2Cstate%29%2CnextPageToken&pageSize=50"
+	state: reader.Pages
+	buf: [1024]u8
+	first, query := reader.page(&state, 50, "abc+/=", buf[:], base)
+	testing.expect_value(t, first, reader.Page_Decision.More)
+	testing.expect_value(t, query, base + "&pageToken=abc%2B%2F%3D")
+	second, query2 := reader.page(&state, 2, "next", buf[:], base)
+	testing.expect_value(t, second, reader.Page_Decision.More)
+	testing.expect_value(t, query2, base + "&pageToken=next")
+	for project in ([]string{"demo-project", "0", "01", "+1", "9223372036854775808"}) {
+		_, accepted := spec.parse({"services.list", "--account", "demo", "--grant", "services.list", "--project", project})
+		testing.expectf(t, !accepted, "reject invalid project number %q", project)
+	}
+	_, ok := spec.parse({"services.list", "--account", "demo", "--grant", "services.list", "--project", "123456789"})
+	testing.expect(t, ok)
 }

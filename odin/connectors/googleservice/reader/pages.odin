@@ -16,7 +16,7 @@ Page_Decision :: enum u8 {Invalid, Complete, More}
 
 // page records a complete validated response page and returns only the next
 // query value. Provider cursor bytes never become part of public results.
-page :: proc(state: ^Pages, item_count: int, cursor: string, query: []u8) -> (Page_Decision, string) {
+page :: proc(state: ^Pages, item_count: int, cursor: string, query: []u8, base_query := "") -> (Page_Decision, string) {
 	if state == nil || state.finished || state.count < 0 || state.count >= spec.MAX_PAGES ||
 	   state.items < 0 || state.items > spec.MAX_ITEMS || item_count < 0 ||
 	   item_count > spec.MAX_ITEMS - state.items || len(cursor) > MAX_CURSOR_BYTES {
@@ -37,6 +37,7 @@ page :: proc(state: ^Pages, item_count: int, cursor: string, query: []u8) -> (Pa
 		   cursor == string(state.cursors[index][:length]) {return .Invalid, ""}
 	}
 	out := wire.Buffer{data = query}
+	if base_query != "" {wire.write(&out, base_query, "&")}
 	wire.write(&out, "pageToken=")
 	hex := "0123456789ABCDEF"
 	for index in 0..<len(cursor) {
@@ -51,7 +52,7 @@ page :: proc(state: ^Pages, item_count: int, cursor: string, query: []u8) -> (Pa
 			return .Invalid, ""
 		}
 	}
-	if out.failed {return .Invalid, ""}
+	if out.failed || out.used > wire.MAX_QUERY_BYTES {return .Invalid, ""}
 	copy(state.cursors[state.count][:], cursor)
 	state.lengths[state.count] = len(cursor)
 	state.count += 1
