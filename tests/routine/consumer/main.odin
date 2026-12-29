@@ -74,4 +74,5 @@ main :: proc() {
 
 	verdict, _ := routine.project(made.record, 1800000, true, {})
 	expect(verdict == .Start, "due")
+	bound_consumer(root, made.record)
 }

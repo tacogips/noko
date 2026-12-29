@@ -11,7 +11,7 @@ module routine_model {
   type Inp = {
     op: str, cmd: Cmd, req: int, now: int, approved: bool, stored: bool,
     active: int, queued: int, actor: str, auth: bool, scope: str,
-    granted: bool,
+    granted: bool, bound: BoundInput,
   }
 
   type State = {
@@ -35,6 +35,19 @@ module routine_model {
   pure val MAX_U32 = 4294967295
   pure val STEPS = Set(1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60)
 
+  type BoundInput = { operation: str, project: int, actor: str, revision: int, desire: bool, stored: bool }
+  type BoundState = {
+    desire: bool, project: int, grantProject: int, grantActor: str, grantRevision: int,
+    live: bool, serial: int, approvedSerial: int, phase: str, receipt: bool, attempts: int, active: bool, head: int, diagnostic: str,
+  }
+  pure val BOUND_NONE: BoundInput =
+    { operation: "none", project: 1, actor: "local", revision: 1, desire: true, stored: true }
+  pure val BOUND_EMPTY: BoundState = {
+    desire: false, project: 0, grantProject: 0, grantActor: "", grantRevision: 0,
+    live: false, serial: 0, approvedSerial: 0, phase: "empty", receipt: false, attempts: 0, active: true, head: 1, diagnostic: "init",
+  }
+
+  var bound: BoundState
   var inp: Inp
   var s: State
   // Keyed by the caller and its request ID.
@@ -42,7 +55,7 @@ module routine_model {
 
   pure def input(op: str, cmd: Cmd, req: int, now: int): Inp =
     { op: op, cmd: cmd, req: req, now: now, approved: true, stored: true, active: 0, queued: 0,
-      actor: "local", auth: true, scope: "operate", granted: true }
+      actor: "local", auth: true, scope: "operate", granted: true, bound: BOUND_NONE }
 
   pure def rank(scope: str): int =
     if (scope == "admin") 3 else if (scope == "operate") 2 else if (scope == "read") 1 else 0
@@ -101,6 +114,7 @@ module routine_model {
   }
 
   action keep(after: State): bool = all {
+    bound' = bound,
     s' = after,
     receipts' = receipts,
   }
@@ -119,6 +133,7 @@ module routine_model {
       if (decided.outcome != "ok") keep(decided)
       else if (not(i.stored)) keep(refuse(s, "storage"))
       else all {
+        bound' = bound,
         s' = { ...decided, receiptCount: s.receiptCount + 1 },
         receipts' = receipts.put((i.actor, i.req), i.cmd),
       }
@@ -175,10 +190,11 @@ module routine_model {
   action init: bool = all {
     inp' = input("init", NONE, 0, 0),
     s' = EMPTY,
+    bound' = BOUND_EMPTY,
     receipts' = Map(),
   }
 
-  action step: bool = {
+  action ordinaryStep: bool = {
     nondet op = Set("write", "write", "write", "read", "simulate", "finish", "restart").oneOf()
     nondet pick = 0.to(7).oneOf()
     nondet gate = 0.to(11).oneOf()
@@ -219,6 +235,52 @@ module routine_model {
     else restartHost
   }
 
+  pure def boundDecide(b: BoundState, i: BoundInput): BoundState =
+    if (i.operation == "create" and b.phase == "empty")
+      { ...b, desire: i.desire, project: i.project, phase: "pending", diagnostic: "created" }
+    else if (i.operation == "issue")
+      { ...b, live: true, serial: b.serial + 1, grantProject: i.project, grantActor: i.actor, grantRevision: i.revision }
+    else if (i.operation == "revoke") { ...b, live: false }
+    else if (i.operation == "cancel") { ...b, live: false, phase: if (b.phase == "fresh") "settled" else b.phase }
+    else if (i.operation == "crash") { ...b, phase: if (b.phase == "fresh") "settled" else b.phase }
+    else if (i.operation == "advance") { ...b, head: 2 }
+    else if (i.operation == "reactivate") { ...b, active: true }
+    else if (i.operation == "complete")
+      if (b.receipt and i.project == b.project and i.actor == "local" and i.revision == 1)
+        { ...b, diagnostic: "unknown" }
+      else if (b.phase != "pending" or not(b.desire) or not(b.live) or i.actor != "local"
+        or i.project != b.project or i.project != b.grantProject or i.actor != b.grantActor
+        or i.revision != 1 or i.revision != b.grantRevision)
+        { ...b, diagnostic: "denied" }
+      else if (not(i.stored)) { ...b, diagnostic: "rollback" }
+      else { ...b, phase: "fresh", approvedSerial: b.serial, receipt: true, diagnostic: "committed" }
+    else if (i.operation == "toggle" and b.phase == "fresh")
+      if (not(b.live) or b.serial != b.approvedSerial or b.grantProject != b.project or b.grantActor != "local" or b.grantRevision != 1
+          or i.project != b.project or b.head != 1 or not(b.active))
+        { ...b, phase: "settled", diagnostic: "failed" }
+      else { ...b, phase: "settled", live: false, attempts: b.attempts + 1,
+        active: not(i.stored), diagnostic: if (i.stored) "deactivated" else "failed" }
+    else b
+
+  action boundStep(i: BoundInput): bool = all {
+    inp' = { ...input("bound", NONE, 0, 0), bound: i },
+    s' = s,
+    receipts' = receipts,
+    bound' = boundDecide(bound, i),
+  }
+  action step: bool = any {
+    ordinaryStep,
+    {
+      nondet op = Set("create", "issue", "revoke", "cancel", "crash", "advance", "reactivate", "complete", "toggle").oneOf()
+      nondet project = Set(1, 2).oneOf()
+      nondet actor = Set("local", "bob").oneOf()
+      nondet revision = Set(1, 2).oneOf()
+      nondet desire = Bool.oneOf()
+      nondet stored = Bool.oneOf()
+      boundStep({ operation: op, project: project, actor: actor, revision: revision, desire: desire, stored: stored })
+    },
+  }
+
   val inv: bool = and {
     s.present implies s.revision >= 1,
     s.present iff s.owner != "",
@@ -228,6 +290,11 @@ module routine_model {
     s.status == "completed" implies and { s.anchorMs <= s.completedMs, s.completedMs <= s.updatedMs },
     s.status == "completed" and not(s.deleted) implies s.completedMs == s.updatedMs,
     s.receiptCount == receipts.keys().size(),
+    bound.attempts <= 1,
+    bound.receipt implies (bound.approvedSerial > 0 and bound.approvedSerial <= bound.serial),
+    bound.receipt iff (bound.phase == "fresh" or bound.phase == "settled"),
+    bound.attempts > 0 implies bound.receipt,
+    not(bound.active) implies bound.attempts == 1,
   }
 
   // ---- deterministic witnesses ----
@@ -362,4 +429,36 @@ module routine_model {
     .then(probe(1800000, 2, 0))
     .then(send(overlapCmd(1, "concurrent", 0), 2, 2000))
     .then(probe(1800000, MAX_U32, 0))
+  action b(op: str): bool = boundStep({ ...BOUND_NONE, operation: op })
+  run boundSuccessTest = init.then(b("create")).then(b("issue")).then(b("complete")).then(b("toggle"))
+    .expect(bound.diagnostic == "deactivated" and bound.attempts == 1 and not(bound.active))
+  run boundDesireTest = init.then(b("create")).then(b("complete"))
+    .expect(bound.diagnostic == "denied" and not(bound.receipt))
+  run boundProjectTest = init.then(b("create"))
+    .then(boundStep({ ...BOUND_NONE, operation: "issue", project: 2 }))
+    .then(b("complete")).expect(bound.diagnostic == "denied" and not(bound.receipt))
+  run boundOwnerTest = init.then(b("create"))
+    .then(boundStep({ ...BOUND_NONE, operation: "issue", actor: "bob" }))
+    .then(b("complete")).expect(bound.diagnostic == "denied" and not(bound.receipt))
+  run boundRevisionTest = init.then(b("create"))
+    .then(boundStep({ ...BOUND_NONE, operation: "issue", revision: 2 }))
+    .then(b("complete")).expect(bound.diagnostic == "denied" and not(bound.receipt))
+  run boundRevocationTest = init.then(b("create")).then(b("issue")).then(b("complete"))
+    .then(b("revoke")).then(b("toggle")).expect(bound.diagnostic == "failed" and bound.attempts == 0)
+  run boundCancellationTest = init.then(b("create")).then(b("issue")).then(b("cancel"))
+    .then(b("complete")).expect(bound.diagnostic == "denied" and not(bound.receipt))
+  run boundStaleHeadTest = init.then(b("create")).then(b("issue")).then(b("advance"))
+    .then(b("complete")).then(b("toggle")).expect(bound.diagnostic == "failed" and bound.receipt and bound.attempts == 0)
+  run boundRollbackTest = init.then(b("create")).then(b("issue"))
+    .then(boundStep({ ...BOUND_NONE, operation: "complete", stored: false }))
+    .expect(bound.diagnostic == "rollback" and not(bound.receipt))
+  run boundReplayTest = init.then(b("create")).then(b("issue")).then(b("complete")).then(b("toggle"))
+    .then(b("reactivate")).then(b("issue")).then(b("complete")).then(b("toggle"))
+    .expect(bound.diagnostic == "unknown" and bound.attempts == 1 and bound.active)
+  run boundCrashTest = init.then(b("create")).then(b("issue")).then(b("complete"))
+    .then(b("crash")).then(b("complete")).then(b("toggle"))
+    .expect(bound.diagnostic == "unknown" and bound.receipt and bound.attempts == 0)
+  run boundFailureTest = init.then(b("create")).then(b("issue")).then(b("complete"))
+    .then(boundStep({ ...BOUND_NONE, operation: "toggle", stored: false }))
+    .expect(bound.diagnostic == "failed" and bound.receipt and bound.attempts == 1 and bound.active)
 }

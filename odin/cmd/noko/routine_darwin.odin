@@ -19,7 +19,7 @@ import ph "../../planhost"
 import routine "../../routine"
 import routinestore "../../routine/store"
 
-ROUTINE_PRINCIPAL :: "local"
+ROUTINE_PRINCIPAL :: routine.LOCAL_OWNER
 
 ROUTINE_HELP :: `usage: noko routine create --routine-store ROOT --name NAME --task TEXT --workflow ID --catalog-token SNAPSHOT --request-id R (--every Nm | --schedule "*/N * * * *") [--criteria TEXT] [--policy P] [--queue-cap N] [--concurrency-cap N]
        noko routine inspect ID --routine-store ROOT [--active A --queued Q]
@@ -56,6 +56,7 @@ Routine_Args :: struct {
 	id:       string,
 	request:  string,
 	command:  routine.Command,
+	intent:   bool,
 	filter:   routinestore.Filter,
 	simulate: bool,
 	counts:   routine.Counts,
@@ -178,7 +179,7 @@ routine_allowed :: proc(verb: Routine_Verb, flag: string) -> bool {
 	#partial switch verb {
 	case .Create:
 		switch flag {
-		case "--name", "--task", "--workflow", "--catalog-token", "--every", "--schedule", "--criteria", "--policy", "--queue-cap", "--concurrency-cap": return true
+		case "--name", "--task", "--workflow", "--catalog-token", "--every", "--schedule", "--criteria", "--policy", "--queue-cap", "--concurrency-cap", "--deactivate-workflow-on-completion": return true
 		}
 	case .Inspect:
 		return flag == "--active" || flag == "--queued"
@@ -187,7 +188,7 @@ routine_allowed :: proc(verb: Routine_Verb, flag: string) -> bool {
 	case .Set_Overlap_Policy:
 		return flag == "--policy" || flag == "--queue-cap" || flag == "--concurrency-cap" || flag == "--clear"
 	case .Complete:
-		return flag == "--note"
+		return flag == "--note" || flag == "--bound-deactivation" || flag == "--grant-id" || flag == "--catalog-token"
 	}
 	return false
 }
@@ -215,7 +216,7 @@ routine_overlap :: proc(policy_text, queue_cap, concurrency_cap: string, has_pol
 routine_parse :: proc(tail: []string) -> (out: Routine_Args, ok: bool) {
 	if len(tail) == 0 { return }
 	out.verb = routine_verb(tail[0]) or_return
-	FLAGS :: [?]string{"--routine-store", "--request-id", "--expected-revision", "--name", "--task", "--workflow", "--catalog-token", "--every", "--schedule", "--criteria", "--policy", "--queue-cap", "--concurrency-cap", "--active", "--queued", "--status", "--limit", "--note", "--clear"}
+	FLAGS :: [?]string{"--routine-store", "--request-id", "--expected-revision", "--name", "--task", "--workflow", "--catalog-token", "--every", "--schedule", "--criteria", "--policy", "--queue-cap", "--concurrency-cap", "--active", "--queued", "--status", "--limit", "--note", "--clear", "--deactivate-workflow-on-completion", "--bound-deactivation", "--grant-id"}
 	flags := FLAGS
 	values: [len(FLAGS)]string
 	seen: [len(FLAGS)]bool
@@ -231,7 +232,7 @@ routine_parse :: proc(tail: []string) -> (out: Routine_Args, ok: bool) {
 			}
 			if slot < 0 || seen[slot] || !routine_allowed(out.verb, token) { return }
 			seen[slot] = true
-			if token == "--clear" {
+			if token == "--clear" || token == "--deactivate-workflow-on-completion" || token == "--bound-deactivation" {
 				i += 1
 				continue
 			}
@@ -323,6 +324,10 @@ routine_parse :: proc(tail: []string) -> (out: Routine_Args, ok: bool) {
 		c.name, c.task, c.workflow = name, task, workflow
 		snapshot := catalog.cli_snapshot(token) or_return
 		if snapshot.id != workflow { return }
+		_, out.intent = get(flags[:], values[:], seen[:], "--deactivate-workflow-on-completion")
+		if out.intent {
+			if _, valid := routine_bound_token(token); !valid { return }
+		}
 		c.authority, c.sequence = snapshot.authority, snapshot.sequence
 		if has_every {
 			c.step_minutes = routine.parse_every(every) or_return
@@ -344,6 +349,15 @@ routine_parse :: proc(tail: []string) -> (out: Routine_Args, ok: bool) {
 	case .Complete:
 		c.action = .Complete
 		c.note, c.has_note = get(flags[:], values[:], seen[:], "--note")
+		_, bound := get(flags[:], values[:], seen[:], "--bound-deactivation")
+		grant, has_grant := get(flags[:], values[:], seen[:], "--grant-id")
+		token, has_token := get(flags[:], values[:], seen[:], "--catalog-token")
+		if bound != has_grant || bound != has_token { return }
+		if bound {
+			key := routine_bound_token(token) or_return
+			c.mode, c.grant_id = .Bound, grant
+			c.authority, c.workflow, c.sequence = key.authority, key.id, key.sequence
+		}
 	case .Delete:
 		c.action = .Delete
 	}
@@ -407,7 +421,7 @@ routine_offered_names :: proc(offer: Routine_Offer, allocator: mem.Allocator) ->
 
 // A workflow with parameters cannot be selected with empty inputs. It is
 // admitted when the routine offers every value that it requires.
-@(private = "file")
+@(private)
 routine_admit_offered :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, workflow: string, sequence: i64, offer: Routine_Offer) {
 	caller := catalog.Caller{principal = actor, read = true, source = true}
 	detail, failure := catalog.registry_detail(&a.owner, caller, workflow, true, context.allocator, require_complete_file = true)
@@ -439,6 +453,11 @@ routine_admit :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, w
 	owner, err := catalog_cli_open(access, .Read, "noko: routine: ")
 	if err != .None { return }
 	a.owner, a.has_owner = owner, true
+	routine_admit_open(a, actor, authority, workflow, sequence, offer)
+}
+
+@(private)
+routine_admit_open :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, workflow: string, sequence: i64, offer: Routine_Offer) {
 	snapshot := catalog.Snapshot{authority = authority, id = workflow, sequence = sequence}
 	selection, serr := catalog.select_head_plan_inputs(&a.owner, catalog.Caller{principal = actor, read = true}, snapshot, {}, context.allocator)
 	#partial switch serr {
@@ -478,6 +497,15 @@ routine_release_trace :: proc(fault, what: string) {
 	_ = pdfcli.write_all(.Err, "\n")
 }
 
+@(private)
+routine_admission_finish :: proc(a: ^Routine_Admission) -> bool {
+	if !a.has_selection { return true }
+	a.has_selection = false
+	fault := routine_release_fault()
+	routine_release_trace(fault, "selection")
+	return catalog.finish(&a.selection) == .None && fault != "fail-finish"
+}
+
 // Release the selection, the owner and the roots, each once. The selection is
 // consumed whatever finish answers. Only an owner that stays retained is tried
 // again; a failed descriptor release has consumed it. An owner still retained
@@ -487,11 +515,7 @@ routine_release_trace :: proc(fault, what: string) {
 routine_admission_close :: proc(a: ^Routine_Admission) -> (released: bool) {
 	fault := routine_release_fault()
 	released = true
-	if a.has_selection {
-		a.has_selection = false
-		routine_release_trace(fault, "selection")
-		if catalog.finish(&a.selection) != .None || fault == "fail-finish" { released = false }
-	}
+	released = routine_admission_finish(a)
 	if a.has_owner {
 		for attempt in 0 ..< ROUTINE_CLOSE_ATTEMPTS {
 			routine_release_trace(fault, "owner")
@@ -591,7 +615,7 @@ Routine_View :: struct {
 	completed, note, revision:                        string,
 	has_criteria, has_policy, has_completed, has_note: bool,
 	queue_cap, concurrency_cap:                       u32, // 0 is null
-	deleted:                                          bool,
+	deleted, deactivate:                              bool,
 	meta:                                             routine.Metadata, // GraphQL only
 }
 
@@ -602,25 +626,32 @@ routine_time_text :: proc(ms: i64, arena := context.temp_allocator) -> string {
 	return strings.clone(string(out[:]), arena)
 }
 
-// Text borrows the record. Generated text uses the given arena.
-routine_view :: proc(r: routine.Record, arena := context.temp_allocator) -> Routine_View {
+// The text in this projection borrows the record.
+@(private)
+routine_view_fields :: proc(r: routine.Record) -> Routine_View {
 	v := Routine_View {
 		id = r.id, name = r.name, task = r.task, workflow = r.workflow,
 		criteria = r.criteria, has_criteria = r.has_criteria,
 		status = routine_status_name(r.status),
 		policy = routine_policy_name(r.policy), has_policy = r.policy != .None,
-		created = routine_time_text(r.created_ms, arena),
-		updated = routine_time_text(r.updated_ms, arena),
 		note = r.note, has_note = r.has_note,
 		has_completed = r.status == .Completed,
-		revision = fmt.aprintf("%d", r.revision, allocator = arena),
-		schedule = fmt.aprintf("*/%d * * * *", r.step_minutes, allocator = arena),
-		every = fmt.aprintf("%dm", r.step_minutes, allocator = arena),
-		deleted = r.deleted, meta = r.meta,
+		deleted = r.deleted, deactivate = r.deactivate, meta = r.meta,
 	}
-	if v.has_completed { v.completed = routine_time_text(r.completed_ms, arena) }
 	if r.policy == .Queue { v.queue_cap = r.cap }
 	if r.policy == .Concurrent { v.concurrency_cap = r.cap }
+	return v
+}
+
+// Generated text uses the given arena.
+routine_view :: proc(r: routine.Record, arena := context.temp_allocator) -> Routine_View {
+	v := routine_view_fields(r)
+	v.created = routine_time_text(r.created_ms, arena)
+	v.updated = routine_time_text(r.updated_ms, arena)
+	if v.has_completed { v.completed = routine_time_text(r.completed_ms, arena) }
+	v.revision = fmt.aprintf("%d", r.revision, allocator = arena)
+	v.schedule = fmt.aprintf("*/%d * * * *", r.step_minutes, allocator = arena)
+	v.every = fmt.aprintf("%dm", r.step_minutes, allocator = arena)
 	return v
 }
 
@@ -649,7 +680,7 @@ routine_json_string :: proc(b: ^strings.Builder, s: string) {
 	strings.write_byte(b, '"')
 }
 
-@(private = "file")
+@(private)
 routine_json_member :: proc(b: ^strings.Builder, name, value: string, present := true, first := false) {
 	if !first { strings.write_byte(b, ',') }
 	routine_json_string(b, name)
@@ -686,9 +717,10 @@ routine_json_open :: proc(b: ^strings.Builder, v: Routine_View) {
 	routine_json_member(b, "completionNote", v.note, v.has_note)
 	routine_json_member(b, "revision", v.revision)
 	strings.write_string(b, `,"deleted":true` if v.deleted else `,"deleted":false`)
+	if v.deactivate { strings.write_string(b, `,"deactivateWorkflowOnCompletion":true`) }
 }
 
-@(private = "file")
+@(private)
 routine_fail :: proc(e: routine.Error) -> int {
 	_ = pdfcli.write_all(.Err, "noko: routine: ")
 	_ = pdfcli.write_all(.Err, routine_error_name(e))
@@ -696,7 +728,7 @@ routine_fail :: proc(e: routine.Error) -> int {
 	return 1
 }
 
-@(private = "file")
+@(private)
 routine_emit :: proc(b: ^strings.Builder) -> int {
 	strings.write_byte(b, '\n')
 	return 0 if pdfcli.write_all(.Out, strings.to_string(b^)) else 1
@@ -710,6 +742,7 @@ routine_main :: proc(tail: []string) -> int {
 		_ = pdfcli.write_all(.Err, "noko: routine: usage: noko routine --help\n")
 		return 2
 	}
+	if args.intent || args.command.mode == .Bound { return routine_bound_main(args) }
 	b := strings.builder_make()
 	defer strings.builder_destroy(&b)
 	#partial switch args.verb {

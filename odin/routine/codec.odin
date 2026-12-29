@@ -7,6 +7,7 @@ package routine
 // receipts still match. Version 2 appends metadata and requires some.
 VERSION :: u8(1)
 VERSION_METADATA :: u8(2)
+VERSION_BOUND :: u8(3)
 RECORD_MAX :: 32 * 1024
 COMMAND_MAX :: 32 * 1024
 
@@ -89,9 +90,27 @@ put_metadata :: proc "contextless" (w: ^Writer, m: Metadata) {
 	for flag in ([]bool{m.has_instruction, m.has_timezone, m.has_bot_id}) { put_uint(w, u64(flag), 1) }
 }
 
+@(private)
+put_binding :: proc "contextless" (w: ^Writer, b: Project_Binding) {
+	for id in ([]File_Identity{b.project, b.config, b.store}) {
+		put_uint(w, id.device, 8)
+		put_uint(w, id.inode, 8)
+	}
+}
+
+@(private)
+get_binding :: proc "contextless" (r: ^Reader) -> Project_Binding {
+	out: [3]File_Identity
+	for &id in out {
+		id.device = get_uint(r, 8)
+		id.inode = get_uint(r, 8)
+	}
+	return {out[0], out[1], out[2]}
+}
+
 encode_record :: proc "contextless" (r: Record, out: []u8) -> (int, bool) {
 	w := Writer{buf = out, ok = true}
-	put_uint(&w, u64(VERSION_METADATA if metadata_present(r.meta) else VERSION), 1)
+	put_uint(&w, u64(VERSION_BOUND if r.deactivate else VERSION_METADATA if metadata_present(r.meta) else VERSION), 1)
 	for s in ([]string{r.owner, r.id, r.name, r.task, r.workflow, r.criteria, r.note}) { put_string(&w, s) }
 	put_uint(&w, u64(r.has_criteria), 1)
 	put_uint(&w, u64(r.has_note), 1)
@@ -105,6 +124,11 @@ encode_record :: proc "contextless" (r: Record, out: []u8) -> (int, bool) {
 	put_bytes(&w, link.authority[:])
 	put_bytes(&w, link.revision[:])
 	put_bytes(&w, link.instance[:])
+	if r.deactivate {
+		put_uint(&w, u64(Completion_Mode.Intent), 1)
+		put_binding(&w, r.binding)
+		put_uint(&w, u64(metadata_present(r.meta)), 1)
+	}
 	put_metadata(&w, r.meta)
 	return w.n, w.ok
 }
@@ -113,7 +137,7 @@ encode_record :: proc "contextless" (r: Record, out: []u8) -> (int, bool) {
 decode_record :: proc(data: []u8) -> (rec: Record, ok: bool) {
 	d := Reader{buf = data, ok = true}
 	version := get_uint(&d, 1)
-	if version != u64(VERSION) && version != u64(VERSION_METADATA) { return {}, false }
+	if version != u64(VERSION) && version != u64(VERSION_METADATA) && version != u64(VERSION_BOUND) { return {}, false }
 	rec.owner = get_string(&d)
 	rec.id = get_string(&d)
 	rec.name = get_string(&d)
@@ -139,7 +163,14 @@ decode_record :: proc(data: []u8) -> (rec: Record, ok: bool) {
 	copy(rec.link.authority[:], get_bytes(&d, 16))
 	copy(rec.link.revision[:], get_bytes(&d, 32))
 	copy(rec.link.instance[:], get_bytes(&d, 32))
-	if version == u64(VERSION_METADATA) {
+	has_meta := version == u64(VERSION_METADATA)
+	if version == u64(VERSION_BOUND) {
+		if get_uint(&d, 1) != u64(Completion_Mode.Intent) { return {}, false }
+		rec.deactivate = true
+		rec.binding = get_binding(&d)
+		has_meta = get_bool(&d)
+	}
+	if has_meta {
 		rec.instruction = get_string(&d)
 		rec.timezone = get_string(&d)
 		rec.bot_id = get_string(&d)
@@ -155,7 +186,7 @@ decode_record :: proc(data: []u8) -> (rec: Record, ok: bool) {
 // The whole normalized command, including grants and the expected revision.
 encode_command :: proc "contextless" (c: Command, out: []u8) -> (int, bool) {
 	w := Writer{buf = out, ok = true}
-	put_uint(&w, u64(VERSION_METADATA if metadata_present(c.meta) else VERSION), 1)
+	put_uint(&w, u64(VERSION_BOUND if c.mode != .Ordinary else VERSION_METADATA if metadata_present(c.meta) else VERSION), 1)
 	put_uint(&w, u64(c.action), 1)
 	put_string(&w, c.target)
 	put_uint(&w, u64(c.expected), 8)
@@ -169,6 +200,12 @@ encode_command :: proc "contextless" (c: Command, out: []u8) -> (int, bool) {
 	authority := c.authority
 	put_bytes(&w, authority[:])
 	put_uint(&w, u64(c.sequence), 8)
+	if c.mode != .Ordinary {
+		put_uint(&w, u64(c.mode), 1)
+		if c.mode == .Intent { put_binding(&w, c.binding) }
+		if c.mode == .Bound { put_string(&w, c.grant_id) }
+		put_uint(&w, u64(metadata_present(c.meta)), 1)
+	}
 	put_metadata(&w, c.meta)
 	return w.n, w.ok
 }

@@ -20,6 +20,10 @@ def stage(work, name):
     copy = cm.stage(work, name)
     for part in ("data_steps", "state_steps"):
         shutil.copytree(ROOT / "tests" / part, copy / "tests" / part)
+    # check.py uses the independent issuer from the routine fixtures.
+    routine_fixtures = copy / "tests" / "routine"
+    routine_fixtures.mkdir()
+    shutil.copy2(ROOT / "tests" / "routine" / "bound.py", routine_fixtures)
     # The staged check.py files import the check modes from scripts/.
     (copy / "scripts").mkdir()
     shutil.copy(ROOT / "scripts" / "check_modes.py", copy / "scripts" / "check_modes.py")

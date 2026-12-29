@@ -340,3 +340,202 @@ theorem foreign_history_unchanged (calls : List Call) :
     exact ih s (fun d hd => h d (by simp [hd]))
 
 end RoutineProof
+
+namespace BoundCompletion
+
+structure Key where
+  project : Nat
+  owner : Nat
+  routine : Nat
+  revision : Nat
+  request : Nat
+  workflow : Nat
+  sequence : Nat
+  deriving DecidableEq, Repr
+
+structure Grant where
+  key : Key
+  generation : Nat
+  deriving DecidableEq, Repr
+
+structure Completion where
+  grant : Grant
+  time : Nat
+  note : Option Nat
+  deriving DecidableEq, Repr
+
+structure State where
+  grant : Option Grant := none
+  lastGeneration : Nat := 0
+  receipt : Option Completion := none
+  right : Option Completion := none
+  commits : Nat := 0
+  attempts : Nat := 0
+  head : Nat := 1
+  workflow : Nat := 1
+  active : Bool := true
+
+inductive Event where
+  | issue (g : Grant)
+  | revoke
+  | cancel
+  | complete (requested : Grant) (time : Nat) (note : Option Nat) (receiptStored : Bool)
+  | replay
+  | crash
+  | setHead (workflow sequence : Nat) (active : Bool)
+  | toggle (catalogCommit : Bool)
+
+def canComplete (target : Key) (desire : Bool) (s : State) (g : Grant) (stored : Bool) : Prop :=
+  desire = true ∧ g.key = target ∧ s.grant = some g ∧ s.receipt = none ∧ stored = true
+
+instance (target : Key) (desire : Bool) (s : State) (g : Grant) (stored : Bool) :
+    Decidable (canComplete target desire s g stored) := by unfold canComplete; infer_instance
+
+def canToggle (s : State) (c : Completion) : Prop :=
+  s.right = some c ∧ s.grant = some c.grant ∧ s.workflow = c.grant.key.workflow ∧
+    s.head = c.grant.key.sequence ∧ s.active = true
+
+instance (s : State) (c : Completion) : Decidable (canToggle s c) := by
+  unfold canToggle; infer_instance
+
+def step (target : Key) (desire : Bool) (s : State) : Event → State
+  | .issue g =>
+    if g.generation > s.lastGeneration then {s with grant := some g, lastGeneration := g.generation} else s
+  | .revoke => {s with grant := none}
+  | .cancel => {s with grant := none, right := none}
+  | .complete g t n stored =>
+    if canComplete target desire s g stored then
+      let c : Completion := ⟨g, t, n⟩
+      {s with receipt := some c, right := some c, commits := s.commits + 1}
+    else s
+  | .replay => s
+  | .crash => {s with right := none}
+  | .setHead w seq a => {s with workflow := w, head := seq, active := a}
+  | .toggle commit =>
+    match s.right with
+    | none => s
+    | some c =>
+      if canToggle s c then
+        {s with grant := none, right := none, attempts := s.attempts + 1, active := if commit then false else s.active}
+      else {s with right := none}
+
+def history (target : Key) (desire : Bool) (events : List Event) : State :=
+  events.foldl (step target desire) {}
+
+def Safe (target : Key) (s : State) : Prop :=
+  (s.receipt = none → s.commits = 0 ∧ s.attempts = 0) ∧
+  (∀ c, s.receipt = some c → s.commits = 1 ∧ c.grant.key = target) ∧
+  (∀ c, s.right = some c → s.receipt = some c ∧ s.attempts = 0) ∧ s.attempts ≤ 1
+
+theorem safe_empty (target : Key) : Safe target {} := by simp [Safe]
+
+theorem safe_edge (target : Key) (desire : Bool) (s : State) (e : Event) (hs : Safe target s) :
+    Safe target (step target desire s e) := by
+  cases e with
+  | complete g t n stored =>
+    simp only [step]
+    split
+    · rename_i h
+      have counts := hs.1 h.2.2.2.1
+      simp [Safe, counts, h.2.1]
+    · exact hs
+  | toggle commit =>
+    cases h : s.right with
+    | none => simpa [step, h] using hs
+    | some c =>
+      have right := hs.2.2.1 c h
+      have receipt : s.receipt ≠ none := by rw [right.1]; simp
+      simp only [step, h]
+      split
+      · simpa [Safe, receipt, right.2] using hs.2.1
+      · simpa [Safe, receipt] using ⟨hs.2.1, hs.2.2.2⟩
+  | issue g => simp only [step]; split <;> exact hs
+  | revoke | replay | setHead => exact hs
+  | crash | cancel => simpa [step, Safe] using ⟨hs.1, hs.2.1, hs.2.2.2⟩
+
+theorem safe_history (target : Key) (desire : Bool) (events : List Event) :
+    Safe target (history target desire events) := by
+  have preserve (s : State) (h : Safe target s) (es : List Event) :
+      Safe target (es.foldl (step target desire) s) := by
+    induction es generalizing s with
+    | nil => exact h
+    | cons e rest ih => exact ih _ (safe_edge target desire s e h)
+  exact preserve _ (safe_empty target) events
+
+theorem denied_preserves_stores (target : Key) (desire : Bool) (s : State) (g : Grant)
+    (time : Nat) (note : Option Nat) (stored : Bool) (deny : ¬canComplete target desire s g stored) :
+    step target desire s (.complete g time note stored) = s := by simp [step, deny]
+
+theorem attempts_require_unique_matching_commit (target : Key) (desire : Bool) (events : List Event)
+    (commit : Bool) (inc : (step target desire (history target desire events) (.toggle commit)).attempts >
+      (history target desire events).attempts) :
+    let s := history target desire events
+    ∃ c, s.receipt = some c ∧ s.commits = 1 ∧ c.grant.key = target ∧ canToggle s c := by
+  let s := history target desire events
+  have safe := safe_history target desire events
+  change (step target desire s (.toggle commit)).attempts > s.attempts at inc
+  cases h : s.right with
+  | none => simp [step, h] at inc
+  | some c =>
+    by_cases g : canToggle s c
+    · have receipt := (safe.2.2.1 c h).1
+      have found := safe.2.1 c receipt
+      exact ⟨c, receipt, found.1, found.2, g⟩
+    · simp [step, h, g] at inc
+
+theorem attempt_at_most_once (target : Key) (desire : Bool) (events : List Event) :
+    (history target desire events).attempts ≤ 1 := (safe_history target desire events).2.2.2
+
+theorem durable_completion (target : Key) (desire : Bool) (s : State) (c : Completion)
+    (h : s.receipt = some c) (e : Event) : (step target desire s e).receipt = some c := by
+  cases e with
+  | complete => simp [step, canComplete, h]
+  | toggle =>
+    cases q : s.right with
+    | none => simpa [step, q] using h
+    | some d => simp only [step, q]; split <;> exact h
+  | issue g => simp only [step]; split <;> exact h
+  | revoke | cancel | replay | crash | setHead => exact h
+
+theorem completion_survives_history (target : Key) (desire : Bool) (events : List Event) (s : State)
+    (c : Completion) (h : s.receipt = some c) :
+    (events.foldl (step target desire) s).receipt = some c := by
+  induction events generalizing s with
+  | nil => exact h
+  | cons e rest ih => exact ih _ (durable_completion target desire s c h e)
+
+theorem revoked_grant_blocks_effect (target : Key) (desire : Bool) (s : State) (commit : Bool) :
+    let revoked := step target desire s .revoke
+    let after := step target desire revoked (.toggle commit)
+    after.receipt = s.receipt ∧ after.active = s.active ∧ after.attempts = s.attempts := by
+  cases h : s.right <;> simp [step, h, canToggle]
+
+theorem crash_replay_cannot_arm (target : Key) (desire : Bool) (s : State) (c : Completion)
+    (h : s.receipt = some c) (t : Nat) (n : Option Nat) (stored : Bool) :
+    let restarted := step target desire (step target desire s .crash) .replay
+    (step target desire restarted (.complete c.grant t n stored)).right = none := by
+  simp [step, canComplete, h]
+
+theorem changed_only_matching_active_head (target : Key) (desire : Bool) (s : State)
+    (change : s.active = true ∧ (step target desire s (.toggle true)).active = false) :
+    ∃ c, canToggle s c := by
+  cases h : s.right with
+  | none => simp [step, h, change.1] at change
+  | some c =>
+    by_cases g : canToggle s c
+    · exact ⟨c, g⟩
+    · simp [step, h, g, change.1] at change
+
+theorem stale_grant_cannot_be_reissued (target : Key) (desire : Bool) (s : State)
+    (g : Grant) (h : g.generation ≤ s.lastGeneration) :
+    (step target desire (step target desire s .revoke) (.issue g)).grant = none := by
+  simp [step, Nat.not_lt.mpr h]
+
+def witness : Key := ⟨1, 1, 1, 1, 1, 1, 1⟩
+def witnessGrant : Grant := ⟨witness, 1⟩
+
+theorem success_reachable :
+    let final := history witness true [.issue witnessGrant, .complete witnessGrant 2 (some 3) true, .toggle true]
+    final.active = false ∧ final.attempts = 1 ∧ final.receipt = some ⟨witnessGrant, 2, some 3⟩ := by decide
+
+end BoundCompletion

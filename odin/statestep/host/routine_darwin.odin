@@ -147,7 +147,9 @@ routine_view :: proc(b: ^strings.Builder, r: routine.Record) {
 	put(b, `,"completionNote":`)
 	put_optional(b, r.note, r.has_note)
 	put(b, `,"lastRunAt":null,"runCount":0,"sourceId":"`, r.id, `-cron","bindingId":"`, r.id, `-binding"`)
-	put(b, `,"deactivateWorkflowOnCompletion":false,"origin":null,"overlapPolicy":`)
+	put(b, `,"deactivateWorkflowOnCompletion":`)
+	put(b, "true" if r.deactivate else "false")
+	put(b, `,"origin":null,"overlapPolicy":`)
 	put_optional(b, policy_name(r.policy), r.policy != .None)
 	put(b, `,"maxQueuedRuns":`)
 	if r.policy == .Queue && r.cap != 0 {put(b, int_text(digits[:], i64(r.cap)))} else {put(b, "null")}
@@ -342,9 +344,8 @@ create_command :: proc(w: ^Work) -> (c: routine.Command, reason: statestep.Reaso
 	c.timezone, c.has_timezone = text_field(w, "timezone")
 	for source in ([2]policy.Value{w.config, w.input}) {
 		if v, found := policy.member(source, "deactivateWorkflowOnCompletion"); found && v.kind == .Bool {
-			// Deactivation would need a catalog write grant.
+			// Neither source can authorize catalog activation changes.
 			if v.boolean {return c, .Unsupported}
-			break
 		}
 	}
 	return c, .None

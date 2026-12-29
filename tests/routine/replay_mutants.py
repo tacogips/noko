@@ -20,9 +20,17 @@ work = Path(sys.argv[1])
 WITNESSES = [
     "disableReactivate", "overlapSetClear", "terminal", "stale", "retry", "rollback", "refusal",
     "earlyDue", "skip", "replace", "queue", "promotion", "concurrent", "crossOwner", "admission",
+    "boundSuccess", "boundDesire", "boundProject", "boundOwner", "boundRevision", "boundRevocation",
+    "boundCancellation", "boundStaleHead", "boundRollback", "boundReplay", "boundCrash", "boundFailure",
 ]
 # Admission defects built here, from the repository root, beside the task's builds.
-ACCESS_MUTANTS = [("owner", "crossOwner", "outcome"), ("scope", "admission", "outcome")]
+ACCESS_MUTANTS = [
+    ("owner", "crossOwner", "outcome"), ("scope", "admission", "outcome"),
+    ("bound-desire", "boundDesire", "bound.diagnostic"),
+    ("bound-project", "boundProject", "bound.diagnostic"),
+    ("bound-revoked", "boundRevocation", "bound.attempts"),
+    ("bound-replay", "boundReplay", "bound.phase"),
+]
 # mutant, witness, field the mismatch must name
 MUTANTS = [
     ("reactivate", "terminal", "outcome"),
@@ -84,3 +92,15 @@ code, output = replay("routine-replay", mutated)
 require(code == 1 and "STATE_MISMATCH" in output and "revision" in output,
         f"The clean replay must reject a changed expected value (exit {code})\n{output}")
 print("Changed expected value rejected")
+
+
+trace = json.loads((work / "boundSuccessTest.itf.json").read_text())
+final = trace["states"][-1]["bound"]
+require(integer(final["attempts"]) == 1, "The bound success witness must attempt once")
+final["attempts"] = {"#bigint": "0"}
+mutated = work / "mutated-bound-attempts.json"
+mutated.write_text(json.dumps(trace))
+code, output = replay("routine-replay", mutated)
+require(code == 1 and "STATE_MISMATCH" in output and "bound.attempts" in output,
+        f"The clean replay must reject a changed attempt count (exit {code})\n{output}")
+print("Changed bound attempt count rejected")

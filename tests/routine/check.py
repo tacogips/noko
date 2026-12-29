@@ -987,3 +987,29 @@ for column, value, cred in (("status", 1, None), ("owner", "", ("root", "admin")
 require(catalog("list") == CATALOG_BEFORE, "serving changed the catalog")
 require(os.listdir(HOME) == [] and os.listdir(CWD) == [], "routine work wrote HOME or the working directory")
 print("routine acceptance passed")
+
+# Independent owner approval and the private direct CLI protocol.
+from bound import approve as approve_routine, run as run_bound_cases  # noqa: E402
+
+bound_root = new_root("bound-web")
+bound_row = ok(bound_root, *create_args(request=400, token=NEW_HEAD,
+                                      extra=("--every", "30m", "--deactivate-workflow-on-completion")))
+bound_id = bound_row["id"]
+approve_routine(PROJECT, CONFIG, CATALOG, Path(bound_root), bound_id, 1, key(401), NEW_HEAD)
+grant_identity = (CONFIG / "routine-deactivation.grant").stat().st_ino
+require(query_one(bound_root, bound_id)["deactivateWorkflowOnCompletion"] is True, "read opted intent")
+bound_variables = {"input": {"routineId": bound_id}}
+bound_query = document("completeRoutine", "routineId")
+for cred, reason in ((None, "unapproved"), (("root", "admin"), "unapproved"), (("bob", "operate"), "missing")):
+    refusal(bound_root, writes("complete", 401, bound(bound_id, 1)), bound_query, "INVALID_ROUTINE", reason,
+            cred, variables=bound_variables)
+require((CONFIG / "routine-deactivation.grant").stat().st_ino == grant_identity, "GraphQL consulted owner approval")
+previous_tmp = os.environ.get("TMPDIR")
+try:
+    os.environ["TMPDIR"] = str(RUN)
+    run_bound_cases(NOKO, FAULTY)
+finally:
+    if previous_tmp is None:
+        os.environ.pop("TMPDIR", None)
+    else:
+        os.environ["TMPDIR"] = previous_tmp
