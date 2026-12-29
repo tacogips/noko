@@ -87,8 +87,7 @@ for mode in check_modes.select(("none", "speed")):
     run(f"consumer-build-{mode}", ["odin", "build", "tests/doctorstorage/consumer", "-vet", "-vet-packages:main",
                                    f"-o:{mode}", f"-out:{RUN}/consumer-{mode}"])
     run(f"consumer-run-{mode}", [RUN / f"consumer-{mode}"], contains=["doctorstorage consumer ok"])
-run("private-probe", ["odin", "build", "tests/doctorstorage/private_probe", "-o:none",
-                      f"-out:{RUN}/private-probe"], expect=1, contains=["observe_into"])
+run("private-probe", ["odin", "check", "tests/doctorstorage/private_probe"], expect=1, contains=["observe_into"])
 
 # Model, witnesses, production replay and mutants.
 traces = RUN / "traces"

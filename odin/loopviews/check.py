@@ -156,8 +156,7 @@ for mode in check_modes.select(("none", "speed")):
     if built:
         ok, out = run(f"consumer-run-{mode}", [RUN / f"consumer-{mode}"])
         require(ok and "loopviews consumer ok" in out, f"consumer-{mode} did not report success")
-ok, out = run("private-probe", ["odin", "build", "tests/loopviews_consumer/private_probe", "-o:none",
-                                f"-out:{RUN}/private-probe"], expect=(1,))
+ok, out = run("private-probe", ["odin", "check", "tests/loopviews_consumer/private_probe"], expect=(1,))
 require(ok and "node_equal" in out, "the private access probe did not fail on the private name")
 
 # 5. Model.

@@ -429,8 +429,7 @@ def main():
     deps("consumer", "tests/local_web/consumer", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
     deps("replay", "odin/localweb/replay", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
 
-    run("private-probe", ["odin", "build", str(Path(PRIVATE_PROBE).parent), *check_modes.plain(), "-vet",
-                          "-max-error-count:20", f"-out:{work}/probe-private"],
+    run("private-probe", ["odin", "check", str(Path(PRIVATE_PROBE).parent), "-vet", "-max-error-count:20"],
         judged=lambda code, text: private_refusal(code, text, str(ROOT / PRIVATE_PROBE)))
 
     for label, path in (("lean", PROOF), ("lean-bootstrap", BOOTSTRAP_PROOF)):

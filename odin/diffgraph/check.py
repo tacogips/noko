@@ -158,8 +158,7 @@ for mode in check_modes.select(("none", "speed")):
     if built:
         ok, out = run(f"consumer-run-{mode}", [RUN / f"consumer-{mode}"])
         require(ok and "diffgraph consumer ok" in out, f"consumer-{mode} did not report success")
-ok, out = run("private-probe", ["odin", "build", "tests/diffgraph_consumer/private_probe", "-o:none",
-                                f"-out:{RUN}/private-probe"], expect=(1,))
+ok, out = run("private-probe", ["odin", "check", "tests/diffgraph_consumer/private_probe"], expect=(1,))
 require(ok and "private_probe" in out, "the private access probe did not fail on the private name")
 
 # 5. Model: typecheck, witnesses, invariant and simulation.

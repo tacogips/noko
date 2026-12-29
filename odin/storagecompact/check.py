@@ -79,8 +79,7 @@ for mode in check_modes.select(("none", "speed")):
                                f"-out:{RUN}/native-{mode}"], cwd=fixture)
     if not re.search(rf"Finished {NATIVE_TESTS} tests", out):
         sys.exit(f"the native suite did not run exactly {NATIVE_TESTS} tests")
-run("private-probe", ["odin", "build", "tests/storage_compact/private_probe", "-o:none",
-                      f"-out:{RUN}/private-probe"], expect=1, contains=["vacuum"])
+run("private-probe", ["odin", "check", "tests/storage_compact/private_probe"], expect=1, contains=["vacuum"])
 
 # Model, witnesses, production replay and mutants.
 traces = RUN / "traces"
