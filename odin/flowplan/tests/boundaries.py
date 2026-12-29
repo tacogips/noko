@@ -13,6 +13,7 @@ CORE = "odin/flowplan"
 REPLAY = CORE + "/replay"
 RAVEN = "vendor/raven/quint-odin"
 ACCESS = "odin/agentaccess"
+VALUES = "odin/launchvalues"
 DATASTEP = "odin/datastep"
 STATESTEP, CACHEPOLICY = "odin/statestep", "odin/cachepolicy"
 STDOUTPROJECTION = "odin/stdoutprojection"
@@ -58,7 +59,7 @@ def verify():
         command("revision", "git", "rev-parse", "HEAD")
         command("pins", "git", "submodule", "status", "--recursive")
         flags = [arg for path in FORBID for arg in ("--forbid", path)]
-        compiler = {CORE, ACCESS, DATASTEP, STATESTEP, CACHEPOLICY, STDOUTPROJECTION}
+        compiler = {CORE, ACCESS, DATASTEP, STATESTEP, CACHEPOLICY, STDOUTPROJECTION, VALUES}
         for label, entry, expected in (("stdoutprojection", STDOUTPROJECTION, {STDOUTPROJECTION}),
                                        ("compiler", CORE, compiler),
                                        ("replay", REPLAY, compiler | {REPLAY, RAVEN})):

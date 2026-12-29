@@ -54,6 +54,7 @@ Graph_Step :: struct {
 	projection: Projection,
 	value, advisory: Span,
 	incoming: u32,
+	timeout_ms: u32,
 }
 
 @(private)
@@ -438,6 +439,10 @@ resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 	}
 	for row,i in steps {
 		st := &g.steps[i]
+		if timeout := lookup_member(s,row.decl.token,"timeoutMs"); timeout != 0 {
+			if g.nodes[st.node].kind != .Agent {return graph_fault(s,.Unsupported,timeout)}
+			st.timeout_ms = validated_uint(s,timeout)
+		}
 		if input := lookup_member(s,row.decl.token,"input"); input != 0 {
 			if !kind_rules(g.nodes[st.node].kind).input {return graph_fault(s,.Unsupported,input)}
 			tag := decoded(s,lookup_member(s,input,"kind"))

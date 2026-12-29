@@ -81,7 +81,7 @@ recheck_plan_material :: proc(s: ^Session) -> bool {
 	if !s.admitted.has && s.qplan == nil {
 		return false
 	}
-	if !recheck_catalog_snapshot(s) {
+	if !recheck_catalog_snapshot(s) || !effective_record_matches(s) {
 		return false
 	}
 	buf, err := make([]u8, fr.MAX_INPUT_BYTES, s.a)

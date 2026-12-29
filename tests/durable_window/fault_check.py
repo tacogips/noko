@@ -8,8 +8,9 @@ debug and in -o:speed, with no staging define. The driver build
 adds one test-only hook (odin/runhost/driver_darwin.odin): the environment
 variable RH_CRASH_POINT=<point>[:N] makes the process leave with _exit(42) at the
 Nth hit of a named barrier. The window journal reports every cut it commits
-through the same barriers (window_journal.odin hit_barrier), so no new hook is
-needed. Production binaries ignore the variable.
+through the same barriers (window_journal.odin hit_barrier).
+RH_CRASH_WAIT_FILE makes a named cut wait for a fixture publication before
+exiting. Production binaries ignore both variables.
 
 Each cut is a separate private case. The first process crashes at the cut, the
 restart is another process without the variable. Evidence
@@ -56,9 +57,12 @@ def make(label, mode):
     return Case(label, mode, BINS[mode])
 
 
-def crash_run(c, point, occurrence):
+def crash_run(c, point, occurrence, wait_file=None):
     """First process: stops with _exit(42) at the cut. Returns the exit code."""
-    code, out, err = c.noko(c.run_argv(), env_extra={CRASH_ENV: f"{point}:{occurrence}"})
+    env = {CRASH_ENV: f"{point}:{occurrence}"}
+    if wait_file is not None:
+        env["RH_CRASH_WAIT_FILE"] = str(wait_file)
+    code, out, err = c.noko(c.run_argv(), env_extra=env)
     return code, out, err
 
 
@@ -185,10 +189,11 @@ def serial(mode, label, point, occurrence, n=3, join="pass", hold=None, wait_sta
     c = make(label, mode)
     c.control(hold=hold)
     c.write_plan(plan(tokens(n), conc=1 if hold is None else 2, worker="agent", join=join))
-    code, out, err = crash_run(c, point, occurrence)
+    wait_file = c.rec / f"published-{wait_start}" if wait_start is not None else None
+    code, out, err = crash_run(c, point, occurrence, wait_file)
     check(code == cc.CRASH_EXIT, f"[{mode}] {label}: stopped at {point}:{occurrence}: {code} {err!r} {out[:80]!r}")
     if wait_start is not None:
-        check(wait_events(c, None, has_start(wait_start)), f"[{mode}] {label}: the started child published its start")
+        check(has_start(wait_start)(c.events()), f"[{mode}] {label}: the started child published its start")
         c.kill_orphans()
     else:
         quiesce(c, label)

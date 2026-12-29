@@ -130,10 +130,17 @@ def announce(process, secret, refusable=False, seconds=20.0):
     announces. A host that stalls, ends inside the line, writes too much or
     names no usable URL is ended, reaped and closed before this returns. With
     refusable, an end of output without a byte is no failure: the port is None
-    and the caller judges the exit and both streams."""
+    and the caller judges the exit and both streams, even if the child closed
+    stdin before taking the secret."""
     def read(child):
-        child.stdin.write(secret)
-        child.stdin.close()
+        secret_sent = False
+        try:
+            with child.stdin:
+                child.stdin.write(secret)
+            secret_sent = True
+        except BrokenPipeError:
+            if not refusable:
+                raise
         try:
             line = read_line(child.stdout, seconds)
         except NotReady as error:
@@ -143,6 +150,8 @@ def announce(process, secret, refusable=False, seconds=20.0):
         found = URL_LINE.fullmatch(line)
         if found is None or int(found.group(1)) > 65535:
             raise NotReady("not a loopback URL", line)
+        if not secret_sent:
+            raise NotReady("stdin closed before the secret was sent", line)
         return line.decode(), int(found.group(1))
 
     try:

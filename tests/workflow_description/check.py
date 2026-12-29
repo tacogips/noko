@@ -48,7 +48,8 @@ LAYOUT_NAME = "detail_refuses_damaged_layout_inside_its_transaction"
 LAYOUT_TEST = "catalog." + LAYOUT_NAME
 LAYOUT_FILE = "odin/catalog/detail_layout_darwin_test.odin"
 LAYOUT_PACKAGES = ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep",
-                   "definitioncli", "definitionretention", "workflowcli", "statestep", "cachepolicy", "stdoutprojection")
+                   "definitioncli", "definitionretention", "workflowcli", "statestep", "cachepolicy",
+                   "stdoutprojection", "launchvalues")
 # package, the tests selected at run time (none selects all), the exact count
 SUITES = ((PACKAGE, (), 9), ("odin/catalog", (LAYOUT_TEST,), 1))
 # The literal graph of replay/main.odin, spelled again here.
@@ -365,7 +366,7 @@ def model():
     for name, source, before, after, witness, expected in MUTANTS:
         tree = RUN / f"mutant-{name}"
         for package in ("workflowdescription", "flowplan", "agentaccess", "datastep", "statestep",
-                        "cachepolicy", "stdoutprojection"):
+                        "cachepolicy", "stdoutprojection", "launchvalues"):
             (tree / "odin" / package).mkdir(parents=True)
             for item in sorted((ROOT / "odin" / package).glob("*.odin")):
                 if not item.name.endswith("_test.odin"):

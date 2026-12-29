@@ -50,6 +50,26 @@ execute_refusals_are_ordered_and_exact :: proc(t: ^testing.T) {
 			testing.expect_value(t, decide_execute(with), Refusal.Validation)
 		}
 	}
+	full := Object_Field{present = true, is_object = true, members = 1}
+	m := Execute_Measurement{legacy = {name_equal = true, runtime_variables = full, node_patch = full}}
+	testing.expect_value(t, decide_effective_execute(m), Refusal.Unsupported)
+	m.controls[.Variables], m.controls[.Node_Patch] = .Matches, .Matches
+	testing.expect_value(t, decide_effective_execute(m), Refusal.None)
+	for control in Execute_Control {
+		before := m.controls[control]
+		m.controls[control] = .Missing
+		testing.expect_value(t, decide_effective_execute(m), Refusal.Unsupported)
+		m.controls[control] = .Invalid
+		testing.expect_value(t, decide_effective_execute(m), Refusal.Validation)
+		m.controls[control] = .Different
+		testing.expect_value(t, decide_effective_execute(m), Refusal.Resolver)
+		m.legacy.unbound = true
+		testing.expect_value(t, decide_effective_execute(m), Refusal.Unsupported)
+		m.legacy.unbound = false
+		m.controls[control] = before
+	}
+	m.legacy.node_patch = scalar
+	testing.expect_value(t, decide_effective_execute(m), Refusal.Validation)
 	testing.expect_value(t, root_limit(8), 1)
 	testing.expect_value(t, root_limit(1), 1)
 	testing.expect_value(t, root_limit(0), 0)

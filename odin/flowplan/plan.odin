@@ -2,6 +2,7 @@ package flowplan
 
 import "core:mem"
 import "../agentaccess"
+import lv "../launchvalues"
 
 Plan :: distinct rawptr
 Param_Index :: distinct u32
@@ -43,6 +44,7 @@ Backing :: struct {
 	envs: [MAX_PLAN_COMMAND_ENV]Command_Env_Span,
 	n_args, n_env: u32,
 	mode: Plan_Mode,
+	effective_limit, effective_width: u32,
 	sleeps: [128]u32, // sleep nodes: durationMs
 	datas: [128]Data_Record, // data nodes only
 	containers: [128]Container_Record, // container nodes only
@@ -185,12 +187,14 @@ compile_checked :: proc(source: []u8, bindings: []Binding, a: mem.Allocator) -> 
 }
 
 @(private)
-compile_in_mode :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, mode: Plan_Mode) -> (Plan,Diagnostic) {
+compile_in_mode :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, mode: Plan_Mode, effective: ^Effective_Input = nil) -> (Plan,Diagnostic) {
 	if len(source) > 1048576 {return nil,{code=.Limit,phase=.Syntax}}
 	if len(source) == 0 {return nil,{code=.Invalid_Json,phase=.Syntax}}
 	if a.procedure == nil {return nil,{code=.Out_Of_Memory,phase=.Syntax}}
 	d: Diagnostic
-	p, err := prepare(source,bindings,a,&d,mode == .Checked_Window)
+	options: ^lv.Options
+	if effective != nil {options = &effective.options}
+	p, err := prepare(source,bindings,a,&d,mode == .Checked_Window,options)
 	if p == nil {
 		if err.phase == .Out_Of_Memory {return nil,{code=.Out_Of_Memory,phase=.Resolution}}
 		return nil,d
@@ -198,7 +202,9 @@ compile_in_mode :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, mod
 	defer discard(&p)
 	b, alloc_err := new(Backing,a)
 	if alloc_err != nil {return nil,{code=.Out_Of_Memory,phase=.Resolution}}
-	if problem := lower(p,b); problem.code != .None {
+	problem := lower(p,b)
+	if problem.code == .None && effective != nil {problem = lower_effective(p, b, effective)}
+	if problem.code != .None {
 		mem.zero_item(b)
 		free(b,a)
 		return nil,problem

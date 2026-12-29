@@ -803,6 +803,15 @@ def package_grant_refusal(binary, job):
     assert host.state() == before and not (host.home / ".noko/nokoapp/runs").exists(), result
 
 
+def launch_values_acceptance(binary, scratch):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "launch_values"))
+    from cases import direct_cases, independent_step_clocks, timeout_cases, width_cases
+    direct_cases(binary, scratch)
+    width_cases(binary, scratch)
+    timeout_cases(binary, scratch)
+    independent_step_clocks(binary, scratch)
+
+
 def verify(label, binary, scratch):
     job = Path(tempfile.mkdtemp(prefix=label + ".", dir=scratch))
     with ExitStack() as stack:
@@ -819,6 +828,7 @@ def verify(label, binary, scratch):
         catalog_variables(fx)
         calls(fx)
     package_grant_refusal(binary, job / "package-grant")
+    launch_values_acceptance(binary, scratch)
     print(f"direct run {label}: acceptance passed with {fx.run_id} run IDs and {len(fx.starts())} fixture starts")
 
 

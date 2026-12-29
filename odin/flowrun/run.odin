@@ -124,6 +124,7 @@ Job :: struct {
 	start_sink:  Start_Sink,
 	evidence:    Evidence_Sink, // typed event classes only, set before the worker starts
 	scalars:     Job_Scalars, // written by the worker before job_complete
+	step_timeout_ms: u64, // per-effect cap independent of the stream policy
 	turn_ms:     u64, // per-attempt deadline below the run budget, zero means none
 }
 

@@ -986,6 +986,28 @@ class Readiness(unittest.TestCase):
                     self.assertEqual(got.left.err, b"refused")
                     self.assert_reaped(process)
 
+    def test_a_host_can_refuse_before_reading_the_secret(self):
+        for out, failure in (
+                ("", None),
+                ("partial", "end of output"),
+                ("http://127.0.0.1:1/graphql\n", "stdin closed before the secret was sent")):
+            with self.subTest(out=out), Fallback() as keep:
+                process = child(keep, "import sys; sys.stdout.write(sys.argv[1]); "
+                                "sys.stderr.write('refused'); sys.exit(1)", out,
+                                stdin=subprocess.PIPE)
+                self.assertEqual(process.wait(timeout=10), 1)
+                got = owned.announce(process, b"secret\n", refusable=True)
+                self.assertIsNone(got.port)
+                self.assertEqual(got.line, out)
+                if failure is None:
+                    self.assertIsNone(got.failure)
+                    left = owned.settle(process)
+                else:
+                    self.assertIn(failure, got.failure)
+                    left = got.left
+                self.assertEqual((left.code, left.out, left.err), (1, b"", b"refused"))
+                self.assert_reaped(process)
+
     def test_an_announced_host_keeps_what_follows_and_a_failed_exchange_reaps_it(self):
         with Fallback() as keep:
             process = self.host(keep, "http://127.0.0.1:65535/graphql\ntail\n", "sys.exit(0)")
