@@ -7,6 +7,15 @@ RUN_HELP_TEXT :: "usage: noko run <workflow-id> [--variables JSON|@FILE] [--vari
 	"       noko run <workflow-file> [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
 	"       noko run <workflow-file> --store ROOT --run-id ID [LAUNCH VALUES] [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
 	"       noko run [workflow-id] --store ROOT --run-id ID --catalog-snapshot AUTHORITY/ID/SEQ [--variables JSON|@FILE] [--variables-file FILE] [--var KEY=VALUE]... [--allow-dependency ID]... [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
+	"       noko run NAME --endpoint URL --submit-stdin [LAUNCH VALUES] [--max-steps N] [--timeout-ms N] [--output json]\n" +
+	"       noko run NAME --profile-dir P (--remote ALIAS | --selected) --submit-stdin [LAUNCH VALUES] [--max-steps N] [--timeout-ms N] [--output json]\n" +
+	"Submit uses a private pipe from the operator of workflow serve --execute-workflow. Send three LF-terminated lines, then EOF (4096 bytes maximum):\n" +
+	"  execute-v1 NAME URL PID START_SEC START_USEC RUN\n" +
+	"  direct\n" +
+	"  TOKEN\n" +
+	"URL is the announced http://127.0.0.1:PORT/graphql. Use the launch process PID and Darwin start instant, its expected session ID and the same 64 lowercase hex token supplied to the receiver.\n" +
+	"For a saved target replace direct with: saved ALIAS VIEW STATUS_URL INSTANCE GENERATION STATUS_RUN\n" +
+	"Use the saved entry and viewRevision from serve client show. The status and launch endpoints must be separate. Keep the token out of argv and the environment.\n" +
 	"LAUNCH VALUES are --entry-step ID, --variables JSON|@FILE, --variables-file FILE, --var KEY=VALUE, --node-patch JSON, --max-concurrency N, --max-loop-iterations N, --disable-default-loop-guard[=true|false] and --default-timeout-ms N.\n" +
 	"GRANT is --authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]. A standalone file also takes the provider grants of `noko workflow run`. A name is a registered workflow. A file needs a / or a .json ending.\n"
 
@@ -50,6 +59,10 @@ Option :: enum u8 {
 	Supervisor_Mode,
 	No_Supervisor_Mode,
 	Endpoint,
+	Profile_Dir,
+	Remote,
+	Selected,
+	Submit_Stdin,
 	Topic,
 	Auth_Token,
 	Auth_Token_Env,
@@ -92,7 +105,8 @@ OPTION_NAMES := [Option]string {
 	.Mock_Scenario = "--mock-scenario", .Resume_Step_Exec = "--resume-step-exec",
 	.Continue_Session = "--continue-session", .Prompt_Variant = "--prompt-variant",
 	.Supervisor_Mode = "--supervisor-mode", .No_Supervisor_Mode = "--no-supervisor-mode",
-	.Endpoint = "--endpoint", .Topic = "--topic", .Auth_Token = "--auth-token",
+	.Endpoint = "--endpoint", .Profile_Dir = "--profile-dir", .Remote = "--remote",
+	.Selected = "--selected", .Submit_Stdin = "--submit-stdin", .Topic = "--topic", .Auth_Token = "--auth-token",
 	.Auth_Token_Env = "--auth-token-env", .Session_Store = "--session-store", .Artifact_Root = "--artifact-root",
 	.Workflow_Definition_Dir = "--workflow-definition-dir",
 	.Runtime_Environment_File = "--runtime-environment-file", .From_Registry = "--from-registry",
@@ -111,7 +125,7 @@ OPTION_NAMES := [Option]string {
 FLAG_OPTIONS :: bit_set[Option]{
 	.Authorize_Launch, .Trusted_Profile, .Supervisor_Mode, .No_Supervisor_Mode, .From_Registry,
 	.Retry_Failed_Step, .Acknowledge_Interrupted, .Save_Instance, .Attach, .Disable_Default_Loop_Guard,
-	.Allow_Git_Commit, .Allow_Git_Push,
+	.Allow_Git_Commit, .Allow_Git_Push, .Selected, .Submit_Stdin,
 }
 
 // Unported historical families matched by prefix.
@@ -184,7 +198,7 @@ Arguments :: struct {
 
 // Named is a registered workflow by ID alone: the default catalog and run
 // store apply.
-Route :: enum u8 {Standalone, Durable, Catalog, Named}
+Route :: enum u8 {Standalone, Durable, Catalog, Named, Submit}
 
 Run_Options :: struct {
 	using args: Arguments,
@@ -218,6 +232,7 @@ refusal_text :: proc "contextless" (code: Code) -> string {
 Findings :: struct {
 	facts:                                                                Argv_Facts,
 	conflict, unsupported, missing, partial_grant, out_of_range, selection: string,
+	legacy_unsupported, submit_unsupported: string,
 }
 
 @(private)
@@ -255,7 +270,7 @@ help_requested :: proc "contextless" (args: []string) -> bool {
 }
 
 @(private)
-scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findings) -> Refusal {
+scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findings, run := false) -> Refusal {
 	extra_positional := false
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
@@ -282,6 +297,7 @@ scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findin
 		for candidate, key in OPTION_NAMES {
 			if candidate == name {option, known = key, true}
 		}
+		if !run && known && option in (SUBMIT_ROUTE - bit_set[Option]{.Endpoint}) {return {.Unknown, ""}}
 		if !known {
 			prefixed := ""
 			for prefix in REFUSED_PREFIXES {
@@ -289,11 +305,18 @@ scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findin
 			}
 			if prefixed == "" {return {.Unknown, ""}}
 			note(&f.facts.unsupported, &f.unsupported, prefixed)
+			if run && f.legacy_unsupported == "" {f.legacy_unsupported = prefixed}
+			if run && f.submit_unsupported == "" {f.submit_unsupported = prefixed}
 			if !attached && i + 1 < len(args) && len(args[i + 1]) > 0 && args[i + 1][0] != '-' {i += 1}
 			continue
 		}
 		label := OPTION_NAMES[option]
-		honored := option in allowed
+		if run && option not_in RUN_OPTIONS && f.legacy_unsupported == "" {f.legacy_unsupported = label}
+		if run && option not_in SUBMIT_OPTIONS && f.submit_unsupported == "" {f.submit_unsupported = label}
+		// Endpoint and output remain historical refusals unless this scan
+		// actually finds an explicit remote route.
+		remote_only := run && option in SUBMIT_OPTIONS && option not_in allowed
+		honored := option in allowed || remote_only
 		if option in FLAG_OPTIONS {
 			if option == .Disable_Default_Loop_Guard && honored {
 				if attached && value != "true" && value != "false" {return {.Invalid_Argument, label}}
@@ -303,11 +326,12 @@ scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findin
 			if i + 1 < len(args) && !(len(args[i + 1]) >= 2 && args[i + 1][:2] == "--") {
 				i += 1
 				value = args[i]
-			} else if honored {
+			} else if honored && !(remote_only && (option == .Endpoint || option == .Output)) {
 				return {.Missing_Value, label}
 			}
 		}
-		if honored && option not_in FLAG_OPTIONS && len(value) == 0 {return {.Missing_Value, label}}
+		if honored && option not_in FLAG_OPTIONS && len(value) == 0 &&
+		   !(remote_only && (option == .Endpoint || option == .Output)) {return {.Missing_Value, label}}
 		repeatable := option == .Var || option == .Allow_Dependency
 		if option in a.present && !repeatable {note(&f.facts.conflict, &f.conflict, label)}
 		a.present += {option}
@@ -397,16 +421,68 @@ numbers :: proc(a: ^Arguments, f: ^Findings, run_id_limit: u64) {
 	}
 }
 
+@(private)
+SUBMIT_SELECTORS :: bit_set[Option]{.Endpoint, .Remote, .Selected}
+@(private)
+SUBMIT_ROUTE :: SUBMIT_SELECTORS + bit_set[Option]{.Profile_Dir, .Submit_Stdin}
+@(private)
+SUBMIT_OPTIONS :: SUBMIT_ROUTE + EFFECTIVE_OPTIONS + bit_set[Option]{.Output, .Timeout_Ms, .Max_Steps}
+
+@(private)
+submit_admission :: proc(a: ^Arguments, f: ^Findings) -> Refusal {
+	p := a.present
+	selectors := card(p & SUBMIT_SELECTORS)
+	if selectors > 1 || (.Endpoint in p && .Profile_Dir in p) {
+		note(&f.facts.conflict, &f.conflict, "remote selection")
+	}
+	f.unsupported = f.submit_unsupported
+	if .Endpoint in p && .Submit_Stdin not_in p {f.unsupported = f.legacy_unsupported}
+	f.facts.unsupported = f.unsupported != ""
+	if selectors == 0 {note(&f.facts.missing, &f.missing, "remote selection")}
+	if .Endpoint not_in p && .Profile_Dir not_in p {note(&f.facts.missing, &f.missing, "--profile-dir")}
+	if .Submit_Stdin not_in p {note(&f.facts.missing, &f.missing, "--submit-stdin")}
+	if a.n_positional != 1 {note(&f.facts.missing, &f.missing, "workflow name")}
+	if a.n_positional == 1 && !names_workflow(a.positional[0]) {
+		note(&f.facts.bad_snapshot, &f.selection, "workflow name")
+	}
+	if a.values[.Disable_Default_Loop_Guard] == "true" && (.Max_Steps in p || .Max_Loop_Iterations in p) {
+		note(&f.facts.conflict, &f.conflict, "--disable-default-loop-guard")
+	}
+	numbers(a, f, max(u64))
+	effective_numbers(a, f)
+	if .Output in p && a.values[.Output] != "json" {
+		note(&f.facts.bad_snapshot, &f.selection, "--output")
+	}
+	refusal := refuse(f^)
+	if refusal.code == .None && .Endpoint in p && a.values[.Endpoint] == "" {
+		return {.Missing_Value, "--endpoint"}
+	}
+	return refusal
+}
+
+@(private)
+effective_numbers :: proc(a: ^Arguments, f: ^Findings) {
+	_ = bounded_value(a, f, .Max_Concurrency, 256)
+	_ = bounded_value(a, f, .Max_Loop_Iterations, MAX_STEP_BUDGET)
+	_ = bounded_value(a, f, .Default_Timeout_Ms, MAX_TIMEOUT_MS)
+}
+
 parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
 	if help_requested(args) {
 		o.help = true
 		return o, {}
 	}
 	f: Findings
-	refusal = scan(args, RUN_OPTIONS, &o.args, &f)
+	refusal = scan(args, RUN_OPTIONS, &o.args, &f, true)
 	if refusal.code != .None {return o, refusal}
 	if o.n_positional > 1 {return o, {.Invalid_Argument, ""}}
 	p := o.present
+	if p & SUBMIT_ROUTE != {} {
+		o.route = .Submit
+		return o, submit_admission(&o.args, &f)
+	}
+	f.unsupported = f.legacy_unsupported
+	f.facts.unsupported = f.unsupported != ""
 	o.route = .Catalog if .Catalog_Snapshot in p else .Durable if .Store in p else .Standalone
 	if o.route == .Standalone && .Run_Id not_in p && o.n_positional == 1 && names_workflow(o.positional[0]) {
 		o.route = .Named
@@ -450,9 +526,7 @@ parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
 
 	numbers(&o.args, &f, max(u64))
 	if o.route == .Durable {
-		_ = bounded_value(&o.args, &f, .Max_Concurrency, 256)
-		_ = bounded_value(&o.args, &f, .Max_Loop_Iterations, MAX_STEP_BUDGET)
-		_ = bounded_value(&o.args, &f, .Default_Timeout_Ms, MAX_TIMEOUT_MS)
+		effective_numbers(&o.args, &f)
 	}
 	if o.route == .Catalog {
 		key, ok := parse_snapshot(o.values[.Catalog_Snapshot])

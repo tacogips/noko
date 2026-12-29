@@ -281,7 +281,16 @@ profile_current :: proc(p: ^Profile) -> bool {
 
 @(private)
 load_profile :: proc(p: ^Profile, path: string, enroll: bool) -> Error {
-	p^ = {dir = open_profile_dir(path), lock = -1, path = path}
+	return load_profile_until(p, path, enroll, {})
+}
+
+@(private)
+load_profile_until :: proc(p: ^Profile, path: string, enroll: bool, deadline: time.Tick, stop: proc() -> bool = nil) -> Error {
+	deadline := deadline
+	p^ = {dir = -1, lock = -1, path = path}
+	if (stop != nil && stop()) ||
+	   (deadline != {} && time.tick_diff(time.tick_now(), deadline) <= 0) {return .Unavailable}
+	p.dir = open_profile_dir(path)
 	if p.dir < 0 {return .Unsafe}
 	id, valid := identity(p.dir, 0o40700)
 	if !valid {return .Unsafe}
@@ -294,11 +303,11 @@ load_profile :: proc(p: ^Profile, path: string, enroll: bool) -> Error {
 		   !absent(p.dir, KEY_FILE) || !absent(p.dir, INDEX_FILE) {return .Unsafe}
 		return .None
 	}
-	deadline := time.tick_add(time.tick_now(), LIMIT)
+	if deadline == {} {deadline = time.tick_add(time.tick_now(), LIMIT)}
 	for lock_file(p.lock, 2 | 4) != 0 { // LOCK_EX | LOCK_NB
 		err := posix.errno()
 		if err != .EINTR && err != .EWOULDBLOCK {return .Unsafe}
-		if time.tick_diff(time.tick_now(), deadline) <= 0 {return .Unavailable}
+		if time.tick_diff(time.tick_now(), deadline) <= 0 || (stop != nil && stop()) {return .Unavailable}
 		if err == .EWOULDBLOCK {time.sleep(time.Millisecond)}
 	}
 	lock_id, good := identity(p.lock, 0o100600)

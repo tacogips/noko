@@ -2,6 +2,7 @@
 package main
 
 import "core:mem"
+import "core:time"
 import dr "../../directrun"
 import lv "../../launchvalues"
 import rh "../../runhost"
@@ -59,13 +60,14 @@ add_launch_object :: proc(b: ^Launch_Bindings, bytes: []u8, a: mem.Allocator) ->
 }
 
 @(private)
-load_launch_variables :: proc(o: ^dr.Run_Options, out: ^lv.Document, a: mem.Allocator) -> int {
+load_launch_variables :: proc(o: ^dr.Run_Options, out: ^lv.Document, a: mem.Allocator,
+                              deadline: time.Tick, stop: proc() -> bool) -> int {
 	bindings: Launch_Bindings
 	defer release_launch_bindings(&bindings)
 	total := 0
 	for option in ([?]dr.Option{.Variables, .Variables_File}) {
 		if option not_in o.present {continue}
-		source, code := direct_load_source(RUN_COMMAND, o.values[option], option == .Variables_File)
+		source, code := direct_load_source(RUN_COMMAND, o.values[option], option == .Variables_File, deadline, stop)
 		if code != 0 {return code}
 		defer direct_release_source(&source)
 		fits: bool
@@ -74,6 +76,7 @@ load_launch_variables :: proc(o: ^dr.Run_Options, out: ^lv.Document, a: mem.Allo
 		if error := add_launch_object(&bindings, source.bytes, a); error != .None {return launch_option_error(error)}
 	}
 	for pair in o.vars[:o.n_vars] {
+		if (stop != nil && stop()) || (deadline != {} && time.tick_diff(time.tick_now(), deadline) <= 0) {return 1}
 		fits: bool
 		total, fits = dr.add_raw(total, len(pair))
 		if !fits {return launch_option_error(.Limit)}
@@ -121,8 +124,9 @@ load_launch_variables :: proc(o: ^dr.Run_Options, out: ^lv.Document, a: mem.Allo
 }
 
 @(private)
-load_launch_options :: proc(o: ^dr.Run_Options, req: rh.Request, variables, patches: ^lv.Document, a: mem.Allocator) -> (lv.Options, int) {
-	if code := load_launch_variables(o, variables, a); code != 0 {return {}, code}
+load_launch_options :: proc(o: ^dr.Run_Options, req: rh.Request, variables, patches: ^lv.Document, a: mem.Allocator,
+                            deadline: time.Tick = {}, stop: proc() -> bool = nil) -> (lv.Options, int) {
+	if code := load_launch_variables(o, variables, a, deadline, stop); code != 0 {return {}, code}
 	opt := lv.Options{
 		entry = o.values[.Entry_Step], deadline_ms = req.deadline_ms, max_steps = o.max_steps,
 		variables = lv.root(variables),

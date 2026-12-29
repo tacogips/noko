@@ -49,10 +49,11 @@ foreign input_system {
 }
 
 // root is borrowed. The caller owns the returned bytes and must wipe and free them.
-read_input_file :: proc(root: i32, path: string, cancelled: ^u32, a: mem.Allocator) -> ([]u8, Error) {
+read_input_file :: proc(root: i32, path: string, cancelled: ^u32, a: mem.Allocator,
+                        deadline: time.Tick = {}, stop: proc() -> bool = nil) -> ([]u8, Error) {
  if root < 0 || len(path) == 0 || len(path) > 4096 { return nil, .Invalid_Input_File }
  now := time.tick_now()
- guard := Operation_Guard{started = now, last = now, cancelled = cancelled}
+ guard := Operation_Guard{started = now, last = now, cancelled = cancelled, deadline = deadline, stop = stop}
  parent := root
  owned: i32 = -1
  defer if owned >= 0 { _ = posix.close(posix.FD(owned)) }
