@@ -11,6 +11,7 @@ import sys
 
 import check
 from collection import control_observation
+from strategies import control_observation as strategy_observation
 
 sys.path.insert(0, str(check.ROOT / "scripts"))
 import check_modes  # noqa: E402
@@ -29,6 +30,13 @@ CONTROLS = {
     "collect_one_more_link": ("too_large", "ok"),
     "collect_redirect_escape": (("bad_redirect", ("/news/",)), ("ok", ("/news/", "/news/index.html"))),
     "collect_frontier_first": (("ok", 1, 1), ("corrupt", None, None)),
+}
+
+
+STRATEGY_CONTROLS = {
+    "rest_ignore_grant": (("permission_denied", ()), ("ok", (("POST", b"wire"),))),
+    "strategy_ignore_field": (("correction",), ("original",)),
+    "model_ignore_grant": (("permission_denied", 0, 0), ("ok", 1, 1)),
 }
 
 
@@ -79,17 +87,23 @@ def main():
     failed = run("", "clean-after")
     check.require(not failed, f"clean run failed: {failed}")
     script_kept(directory)
-    for name, (clean, faulty) in CONTROLS.items():
+    controls = [(CONTROLS, control_observation), (STRATEGY_CONTROLS, strategy_observation)]
+    for cases, observation in controls:
+        run_controls(directory, drivers[""], cases, observation)
+
+
+def run_controls(directory, clean_driver, cases, observation):
+    for name, (clean, faulty) in cases.items():
         mutant = build(directory, name)
 
         def observe(binary, label):
             run = check.Run(binary, binary, directory / f"{name}-{label}")
-            return control_observation(check.Case(run, name), name)
+            return observation(check.Case(run, name), name)
 
-        check.equal(observe(drivers[""], "clean-before"), clean, name + " clean before")
+        check.equal(observe(clean_driver, "clean-before"), clean, name + " clean before")
         check.equal(observe(mutant, "faulty"), faulty, name + " exact divergence")
-        check.equal(observe(drivers[""], "clean-after"), clean, name + " clean after")
-        print(f"collection mutant {name}: observed {faulty!r}", flush=True)
+        check.equal(observe(clean_driver, "clean-after"), clean, name + " clean after")
+        print(f"mutant {name}: observed {faulty!r}", flush=True)
 
 
 if __name__ == "__main__":

@@ -46,6 +46,8 @@ Status :: enum u8 {
 	Exhausted,
 	Uncertain,
 	Collection_Io,
+	Permission_Denied,
+	Invalid_Sample,
 }
 
 status_name :: proc(s: Status) -> string {
@@ -77,6 +79,8 @@ status_name :: proc(s: Status) -> string {
 	case .Stopped:             return "stopped"
 	case .Exhausted:           return "exhausted"
 	case .Uncertain:           return "uncertain"
+	case .Permission_Denied:   return "permission_denied"
+	case .Invalid_Sample:      return "invalid_sample"
 	case .Collection_Io:       return "io"
 	}
 	return "protocol"
@@ -90,7 +94,7 @@ exit_code :: proc(s: Status) -> int {
 		return 2
 	case .Host_Refused, .Address_Refused:
 		return 3
-	case .Unsupported_Type, .Unsupported_Charset, .Invalid_Feed, .Encoding, .Too_Large, .Unsupported:
+	case .Unsupported_Type, .Unsupported_Charset, .Invalid_Feed, .Encoding, .Too_Large, .Unsupported, .Permission_Denied, .Invalid_Sample:
 		return 4
 	}
 	return 5

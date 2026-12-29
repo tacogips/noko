@@ -296,8 +296,8 @@ execute_collect :: proc(client: ^transport.Client, c: Command, out: ^strings.Bui
 // Fixture entry point requires the existing test transport. Production uses
 // the same parser and executor, with no hooks and no injected clock.
 run_collection_fixture :: proc(client: ^transport.Client, args: []string, out: ^strings.Builder,
-                                controls: Collection_Controls) -> int {
+                                controls: Collection_Controls, host := Host{}) -> int {
 	c, ok := parse_arguments(args)
-	if client == nil || client.options.test == nil || !ok || c.action == .None {return run(client, args, out)}
+	if client == nil || client.options.test == nil || !ok || c.action == .None {return run(client, args, out, host)}
 	return execute_collect(client, c, out, controls)
 }

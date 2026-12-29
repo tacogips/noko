@@ -223,7 +223,7 @@ without_declaration :: proc(input: string) -> string {
 }
 
 // Fills r.records and r.truncated. fetched_at must live as long as r.
-read_feed :: proc(input, base, fetched_at: string, o: Options, r: ^Result, allocator := context.allocator) -> Status {
+read_feed :: proc(input, base, fetched_at: string, o: Options, r: ^Result, allocator := context.allocator, source_order := false) -> Status {
 	text := without_declaration(input)
 	angles := 0
 	for i in 0 ..< len(text) {
@@ -276,7 +276,7 @@ read_feed :: proc(input, base, fetched_at: string, o: Options, r: ^Result, alloc
 		}
 	}
 
-	slice.stable_sort_by(entries[:], newer_first)
+	if !source_order {slice.stable_sort_by(entries[:], newer_first)}
 	since, has_since := o.since.?
 	until, has_until := o.until.?
 	records := make([dynamic]Record, allocator)

@@ -96,28 +96,31 @@ admit_url :: proc(raw: string, allocator := context.allocator) -> (string, Statu
 	}
 
 	if at := strings.index_byte(tail, '#'); at >= 0 {tail = tail[:at]}
-	b := strings.builder_make(0, 8 + len(host) + len(tail) + 1, allocator)
-	strings.write_string(&b, "https://")
+	buf: [3 * MAX_URL + 16]u8 = ---
+	w := Writer_Buf{data = buf[:]}
+	put(&w, "https://")
 	for i in 0 ..< len(host) {
 		c := host[i]
-		strings.write_byte(&b, c >= 'A' && c <= 'Z' ? c + 32 : c)
+		lower := [1]u8{c + 32 if c >= 'A' && c <= 'Z' else c}
+		put(&w, string(lower[:]))
 	}
-	if len(tail) == 0 || tail[0] != '/' {strings.write_byte(&b, '/')}
-	HEX := "0123456789ABCDEF"
+	if len(tail) == 0 || tail[0] != '/' {put(&w, "/")}
+	hex := "0123456789ABCDEF"
 	for i in 0 ..< len(tail) {
 		c := tail[i]
 		switch {
 		case c > 0x7e:
-			strings.write_byte(&b, '%')
-			strings.write_byte(&b, HEX[c >> 4])
-			strings.write_byte(&b, HEX[c & 15])
+			escaped := [3]u8{'%', hex[c >> 4], hex[c & 15]}
+			put(&w, string(escaped[:]))
 		case c == '%' && !(i + 2 < len(tail) && is_hex(tail[i + 1]) && is_hex(tail[i + 2])):
-			strings.write_string(&b, "%25")
+			put(&w, "%25")
 		case:
-			strings.write_byte(&b, c)
+			put(&w, tail[i:i+1])
 		}
 	}
-	return strings.to_string(b), .Ok
+	if w.over {return "", .Refused_Url}
+	out, err := strings.clone(string(buf[:w.n]), allocator)
+	return out, .Ok if err == nil else .Memory
 }
 
 @(private)
