@@ -82,30 +82,34 @@ def stream(provider, text, stop="end", usage=True, tool=False):
     return json.dumps({"id": "bc-1", "result": text}).encode()
 
 
+def request_handler(outer, handler, *, count_in_setup=True):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            if count_in_setup:
+                outer.connections += 1
+            super().setup()
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length", "0"))
+            body = self.rfile.read(n)
+            outer.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+            try:
+                handler(self, outer)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    return H
+
+
 class Server:
     def __init__(self, handler):
         self.requests, self.connections = [], 0
-        outer = self
-
-        class H(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def setup(self):
-                outer.connections += 1
-                super().setup()
-
-            def do_POST(self):
-                n = int(self.headers.get("content-length", "0"))
-                body = self.rfile.read(n)
-                outer.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
-                try:
-                    handler(self, outer)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-
-            def log_message(self, *args):
-                pass
-
+        H = request_handler(self, handler)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()

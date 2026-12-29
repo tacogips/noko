@@ -64,6 +64,13 @@ Barrier :: enum u8 {
 	After_Spawn,
 }
 
+when ODIN_TEST {
+	@(private)
+	PRE_SPAWN_ARMED :: u32(2)
+	@(private)
+	PRE_SPAWN_ENTERED :: u32(3)
+}
+
 @(private)
 barrier :: proc(s: ^Trust_Slot, point: Barrier) {
 	when LAUNCH_HOOKS {
@@ -71,6 +78,12 @@ barrier :: proc(s: ^Trust_Slot, point: Barrier) {
 		end := tick_ns() + ms * MS_TO_NS
 		for ms > 0 && tick_ns() < end {
 			_ = c_poll(nil, 0, 1)
+		}
+		when ODIN_TEST {
+			if point == .Before_Spawn {
+				// Acknowledge entry without restoring a hold the owner released.
+				_, _ = sync.atomic_compare_exchange_strong(&s.job.held[point], PRE_SPAWN_ARMED, PRE_SPAWN_ENTERED)
+			}
 		}
 		for sync.atomic_load(&s.job.held[point]) != 0 {
 			_ = c_poll(nil, 0, 1)
