@@ -100,7 +100,7 @@ DUPLICATES = Counter([
 ])
 # The counted packages of the quick unit script, fixed here and not read from the
 # runner: with the focused names they are the total the task describes.
-PACKAGES = (("runstate", "runstate", 14), ("runhost", "runhost", 50),
+PACKAGES = (("runstate", "runstate", 16), ("runhost", "runhost", 50),
             ("runstore", "runstore", 11), ("flowplan/local", "local", 10))
 UNITS = tuple(f"unit_check ok odin/{package} none {count} tests" for package, _, count in PACKAGES)
 QUICK_TOTAL = sum(count for _, _, count in PACKAGES) + len(NAMES.split(","))

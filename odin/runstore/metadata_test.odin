@@ -2,6 +2,7 @@
 package runstore
 
 import "core:testing"
+import rs "../runstate"
 
 @(test)
 metadata_rejects_unsafe_entries :: proc(t: ^testing.T) {
@@ -24,6 +25,12 @@ metadata_rejects_unsafe_entries :: proc(t: ^testing.T) {
 	testing.expect(t, private_metadata(image, .Image, 1, 42, true))
 	image.size += 1
 	testing.expect(t, !private_metadata(image, .Image, 1, 42, true))
+	watch_max, sized := watch_image_size(rs.MAX_REVISION)
+	image.size = watch_max
+	testing.expect(t, sized && private_metadata(image, .Watch_Image, 1, 42, true))
+	testing.expect(t, !private_metadata(image, .Image, 1, 42, true))
+	image.size += 1
+	testing.expect(t, !private_metadata(image, .Watch_Image, 1, 42, true))
 	dir := lock; dir.mode = 0o040700; dir.links = 2
 	testing.expect(t, private_metadata(dir, .Directory, 1, 42, true))
 	testing.expect(t, same_inode(lock, lock))

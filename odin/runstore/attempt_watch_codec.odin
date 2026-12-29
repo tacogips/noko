@@ -136,28 +136,57 @@ decode_watch_seal :: proc(bytes: []u8, physical_size: u64) -> (u64, Digest, bool
 // state. Only a successful whole-image fold permits exposing that state.
 Watch_Image_Visit :: proc(ctx: rawptr, previous, next, evidence: Digest, record: rs.Record) -> bool
 
-fold_watch_image :: proc(data: []u8, expected: rs.Header, visit: Watch_Image_Visit, ctx: rawptr) -> (Stamp, bool) {
+Watch_Image_Read :: #type proc(ctx: rawptr, offset: u64, dst: []u8) -> Reason
+
+// Read a pinned image through bounded transfers. A caller using a descriptor
+// must revalidate its name, inode and exact size before using the result.
+fold_watch_image_from :: proc(size: u64, expected: rs.Header, read: Watch_Image_Read, read_ctx: rawptr,
+                              visit: Watch_Image_Visit, visit_ctx: rawptr, cancel: Cancel_Check = nil,
+                              cancel_ctx: rawptr = nil) -> (Stamp, Reason) {
 	max_bytes, _ := watch_image_size(rs.MAX_REVISION)
-	if len(data) < HEADER_BYTES + SEAL_BYTES || u64(len(data)) > max_bytes || visit == nil {
-		return {}, false
+	if read == nil || visit == nil || size < HEADER_BYTES + SEAL_BYTES || size > max_bytes {
+		return {}, .Invalid
 	}
-	h, ok := decode_watch_header(data[:HEADER_BYTES])
-	if !ok || h != expected {return {}, false}
-	tail := len(data) - SEAL_BYTES
-	revision, sealed, valid := decode_watch_seal(data[tail:], u64(len(data)))
-	if !valid {return {}, false}
+	if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
+	header: [HEADER_BYTES]u8
+	if reason := read(read_ctx, 0, header[:]); reason != .None {return {}, reason}
+	h, ok := decode_watch_header(header[:])
+	if !ok {return {}, .Corrupt}
+	if h != expected {return {}, .Identity_Mismatch}
+	seal: [SEAL_BYTES]u8
+	if reason := read(read_ctx, size - SEAL_BYTES, seal[:]); reason != .None {return {}, reason}
+	revision, sealed, valid := decode_watch_seal(seal[:], size)
+	if !valid {return {}, .Corrupt}
 	digest: Digest
-	copy(digest[:], data[HEADER_BYTES - size_of(Digest):HEADER_BYTES])
+	copy(digest[:], header[HEADER_BYTES - size_of(Digest):])
 	pin := Window_Pin{window = h.watch == .Window}
 	terminal := false
+	frame: [WATCH_FRAME_BYTES]u8
 	for rev in u64(2) ..= revision {
-		if terminal {return {}, false}
-		offset := HEADER_BYTES + int(rev - 2) * WATCH_FRAME_BYTES
-		next, evidence, record, accepted := scan_watch_frame(data[offset:][:WATCH_FRAME_BYTES], digest, h, rev, &pin)
-		if !accepted || !visit(ctx, digest, next, evidence, record) {return {}, false}
+		if terminal {return {}, .Corrupt}
+		if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
+		offset := HEADER_BYTES + (rev - 2) * WATCH_FRAME_BYTES
+		if reason := read(read_ctx, offset, frame[:]); reason != .None {return {}, reason}
+		next, evidence, record, accepted := scan_watch_frame(frame[:], digest, h, rev, &pin)
+		if !accepted || !visit(visit_ctx, digest, next, evidence, record) {return {}, .Corrupt}
 		digest = next
 		terminal = record.terminal.cause != .None
 	}
-	if digest != sealed || (revision == rs.MAX_REVISION && !terminal) {return {}, false}
-	return {identity = h.identity, revision = revision, digest = digest}, true
+	if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
+	if digest != sealed || (revision == rs.MAX_REVISION && !terminal) {return {}, .Corrupt}
+	return {identity = h.identity, revision = revision, digest = digest}, .None
+}
+
+@(private)
+watch_read_memory :: proc(ctx: rawptr, offset: u64, dst: []u8) -> Reason {
+	data := (^[]u8)(ctx)^
+	if offset > u64(len(data)) || u64(len(dst)) > u64(len(data)) - offset {return .Corrupt}
+	copy(dst, data[int(offset):][:len(dst)])
+	return .None
+}
+
+fold_watch_image :: proc(data: []u8, expected: rs.Header, visit: Watch_Image_Visit, ctx: rawptr) -> (Stamp, bool) {
+	image := data
+	stamp, reason := fold_watch_image_from(u64(len(image)), expected, watch_read_memory, &image, visit, ctx)
+	return stamp, reason == .None
 }

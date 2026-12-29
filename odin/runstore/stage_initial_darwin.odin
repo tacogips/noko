@@ -6,11 +6,15 @@ import rs "../runstate"
 // The caller must create an empty, exclusive private file and verify its size,
 // binding and durability before publishing. This helper grants no authority.
 @(private)
-stage_initial :: proc(fd: i32, header: rs.Header, transfer: Transfer, contract := Contract.V1, mode: Image_Mode = .Normal) -> (summary: Summary, reason: Reason) {
- if fd < 0 || transfer == nil || !format_valid(contract, mode, header.monitored, header.commands) {return {}, .Invalid}
+stage_initial :: proc(fd: i32, header: rs.Header, transfer: Transfer, contract := Contract.V1, mode: Image_Mode = .Normal, watch := false) -> (summary: Summary, reason: Reason) {
+ if fd < 0 || transfer == nil || watch != (header.watch != .Off) ||
+    (!watch && !format_valid(contract, mode, header.monitored, header.commands)) {return {}, .Invalid}
  bytes: [HEADER_BYTES]u8
  ok: bool
- if mode == .Window {
+ if watch {
+  if contract != .V1 || mode != (.Window if header.watch == .Window else Image_Mode.Normal) {return {}, .Invalid}
+  bytes, ok = encode_watch_header(header)
+ } else if mode == .Window {
   bytes, ok = encode_header_version(header, IMAGE_VERSION_WINDOW)
  } else {
   bytes, ok = encode_header(header, contract)

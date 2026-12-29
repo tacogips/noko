@@ -30,13 +30,25 @@ prepare_pending :: proc(dir, fd: i32, device: u64, uid: u32, expected_header: rs
  // This descriptor was already created and verified by this owner. Losing
  // its binding is ambiguity in an in-flight publication, not an initial
  // policy rejection; callers must revoke the owner and cursor.
- if !private_named_binding(dir, fd, "pending", .Image, device, uid) {return .Ownership_Lost}
+ kind := Entry_Kind.Watch_Image if expected_header.watch != .Off else Entry_Kind.Image
+ if !private_named_binding(dir, fd, "pending", kind, device, uid) {return .Ownership_Lost}
  before, ok := fd_metadata(fd)
  if !ok {return .IO}
  if r := (sync != nil ? sync(fd) : native_pre_sync(fd)); r != .None {return r}
- if !private_named_binding(dir, fd, "pending", .Image, device, uid) {return .Ownership_Lost}
+ if !private_named_binding(dir, fd, "pending", kind, device, uid) {return .Ownership_Lost}
  after, found := fd_metadata(fd)
  if !found || !same_inode(before, after) || before.size != after.size {return .Ownership_Lost}
+ if expected_header.watch != .Off {
+  if expected.revision != 1 {return .Invalid}
+  image := fd
+  head, reason := fold_watch_image_from(after.size, expected_header, read_watch_descriptor, &image,
+                                       refuse_watch_initial_record, nil, cancel, cancel_ctx)
+  if reason != .None {return reason}
+  if head.revision != expected.revision || head.identity != expected.identity || head.digest != expected.digest {
+   return .Corrupt
+  }
+  return .None
+ }
  pin: Window_Pin
  if tail, have := prior.?; have && cancel == nil && extends_tail(expected_header, expected, tail) {
   pin = tail.pin
@@ -72,3 +84,7 @@ validate_successor :: proc(fd: i32, size: u64, header: rs.Header, expected: Summ
  if expected.revision == rs.MAX_REVISION && record.terminal.cause == .None {return .Corrupt}
  return .None
 }
+
+
+@(private = "file")
+refuse_watch_initial_record :: proc(_: rawptr, _, _, _: Digest, _: rs.Record) -> bool {return false}

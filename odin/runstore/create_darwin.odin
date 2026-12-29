@@ -10,6 +10,12 @@ create :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, o
  return create_internal(owner, token, header, binding, out, cancel, cancel_ctx)
 }
 
+// Create a watch journal with its distinct wire format. The host must
+// already have sealed and synced the corresponding watch inputs.
+create_watch :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (Commit_Result, Stamp) {
+ return create_internal(owner, token, header, binding, out, cancel, cancel_ctx, watch = true)
+}
+
 // Create a derived run. The checked seed initializer replaces the ordinary
 // entry state and every other step matches create. The seed input is
 // borrowed for the call only.
@@ -21,7 +27,7 @@ create_derived :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Bi
 // Private publication core for create. Package tests inject sync/selection
 // failures through the seams; external callers always get native barriers.
 @(private)
-create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil, seed: ^rs.Seed = nil) -> (result: Commit_Result, stamp: Stamp) {
+create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: Binding, out: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, sync_fn: Sync_Fn = nil, seed: ^rs.Seed = nil, watch := false) -> (result: Commit_Result, stamp: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -30,6 +36,12 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  defer if result.status.reason != .None && out != nil && out != active {mem.zero_explicit(out, size_of(rs.Workspace))}
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if out != nil && out == active {result.status.reason = .Invalid; return}
+ // Validate the explicit format before moving the cursor or reserving the ID.
+ if watch != (header.watch != .Off) ||
+    (watch && (!rs.header_valid(header) || binding.contract != .V1 ||
+               binding.mode != (.Window if header.watch == .Window else Image_Mode.Normal) || seed != nil)) {
+  result.status.reason = .Invalid; return
+ }
  invalidate_cursor(owner)
  if out == nil || binding.plan == nil || binding.identity != header.identity {result.status.reason = .Invalid; return}
  // A successful selection must be installable. Refuse before reserving the
@@ -37,7 +49,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
  // Only the supported format rows exist. A derived seed is a plain version one
  // run, so it never mixes with version two or a window image.
- if !format_valid(binding.contract, binding.mode, header.monitored, header.commands) || (seed != nil && (binding.contract != .V1 || binding.mode != .Normal)) {result.status.reason = .Invalid; return}
+ if !watch && (!format_valid(binding.contract, binding.mode, header.monitored, header.commands) || (seed != nil && (binding.contract != .V1 || binding.mode != .Normal))) {result.status.reason = .Invalid; return}
  created: bool
  if binding.contract == .V2 {
   created = rs.create_v2(out, binding.plan, header)
@@ -55,7 +67,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if reason != .None {result.status.reason = reason; return}
  open := true
  defer if open {_ = owner_close_fd(owner, fd)}
- summary, staged := stage_initial(fd, header, native_transfer, binding.contract, binding.mode)
+ summary, staged := stage_initial(fd, header, native_transfer, binding.contract, binding.mode, watch)
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
@@ -85,7 +97,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  }
  if !found || !same_inode(meta, current) || meta.size != current.size ||
     !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) ||
-    !private_named_binding(dir, i32(pinned), "pending", .Image, owner.root_device, owner.root_uid) {
+    !private_named_binding(dir, i32(pinned), "pending", .Watch_Image if watch else .Image, owner.root_device, owner.root_uid) {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Ownership_Lost; return
  }
  journal_absent := false

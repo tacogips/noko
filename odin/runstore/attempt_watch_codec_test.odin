@@ -2,6 +2,7 @@
 package runstore
 
 import "core:testing"
+import "core:sys/posix"
 import rs "../runstate"
 
 @(test)
@@ -134,9 +135,49 @@ attempt_watch_image_requires_the_selected_attachment :: proc(t: ^testing.T) {
 	copy(image[len(image)-SEAL_BYTES:], seal[:])
 	selection, verified := fold_watch_image(image[:], h, watch_fold_probe, &probe)
 	testing.expect(t, verified && selection.revision == 2 && selection.digest == digest && probe.count == 1)
+	when ODIN_OS == .Darwin {
+		test_watch_descriptor(t, image[:], h, digest, &probe)
+	}
 	probe.evidence[0] ~= 1
 	selection, verified = fold_watch_image(image[:], h, watch_fold_probe, &probe)
 	testing.expect(t, !verified && selection == {})
 	selection, verified = fold_watch_image(image[:len(image)-1], h, watch_fold_probe, &probe)
 	testing.expect(t, !verified && selection == {})
+}
+
+when ODIN_OS == .Darwin {
+	@(private = "file")
+	test_watch_descriptor :: proc(t: ^testing.T, image: []u8, h: rs.Header, digest: Digest, probe: ^Watch_Fold_Probe) {
+		path := [18]u8{'.','r','a','v','e','n','/','a','w','i','-','X','X','X','X','X','X',0}
+		if !testing.expect(t, posix.mkdtemp(&path[0]) != nil) {return}
+		defer posix.rmdir(cstring(&path[0]))
+		root := posix.open(cstring(&path[0]), {.DIRECTORY})
+		if !testing.expect(t, root >= 0) {return}
+		defer posix.close(root)
+		defer posix.unlinkat(root, "owner.lock", {})
+		meta, found := fd_metadata(i32(root))
+		if !testing.expect(t, found) {return}
+		owner: Owner
+		token, acquired := acquire(&owner, i32(root), meta.device, meta.inode)
+		if !testing.expect(t, acquired.reason == .None) {return}
+		defer close(&owner, token)
+		dir, reserved := reserve_directory(&owner, token, h.identity.run_id)
+		if !testing.expect(t, reserved.reason == .None) {return}
+		defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
+		defer posix.close(posix.FD(dir))
+		fd := posix.openat(posix.FD(dir), "journal", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+		if !testing.expect(t, fd >= 0) {return}
+		defer posix.unlinkat(posix.FD(dir), "journal", {})
+		_, written := transfer_all(i32(fd), image, 0, true, native_transfer)
+		closed := posix.close(fd) == .OK
+		if !testing.expect(t, written && closed) {return}
+
+		previous_count := probe.count
+		selected, status := inspect_watch(&owner, token, h, watch_fold_probe, probe)
+		testing.expect(t, status.reason == .None && selected.digest == digest && probe.count == previous_count + 1)
+		probe.evidence[0] ~= 1
+		selected, status = inspect_watch(&owner, token, h, watch_fold_probe, probe)
+		testing.expect(t, status.reason == .Corrupt && selected == {})
+		probe.evidence[0] ~= 1
+	}
 }

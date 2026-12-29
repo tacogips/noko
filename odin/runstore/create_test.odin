@@ -94,6 +94,21 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  testing.expect(t, a.items[0][0] == 0 && a.items[len(a.items)-1][len(a.items[0])-1] == 0)
  info: posix.stat_t
  testing.expect(t, posix.fstatat(root, "0000000000000007", &info, {.SYMLINK_NOFOLLOW}) != .OK)
+ watch := h
+ watch.monitored, watch.watch, watch.stall_ms = true, .Normal, 1
+ rejected, rejected_stamp = create(&owner, token, watch, {plan = plan, identity = h.identity}, a)
+ testing.expect(t, rejected.status.reason == .Invalid && rejected.status.phase == .Validate && rejected_stamp == {})
+ testing.expect(t, posix.fstatat(root, "0000000000000007", &info, {.SYMLINK_NOFOLLOW}) != .OK)
+ watch.identity.run_id = 11
+ watch_binding := Binding{plan = plan, identity = watch.identity}
+ watch_result, watch_stamp := create_watch(&owner, token, watch, watch_binding, b)
+ if !testing.expect(t, watch_result.status.reason == .None && watch_stamp.revision == 1) {return}
+ defer posix.unlinkat(root, "000000000000000b", {.REMOVEDIR})
+ defer posix.unlinkat(root, "000000000000000b/journal", {})
+ opened_watch, status_watch := inspect_watch(&owner, token, watch, refuse_initial_watch_test_record, nil)
+ testing.expect(t, status_watch.reason == .None && opened_watch.digest == watch_stamp.digest)
+ _, status_watch = inspect(&owner, token, watch.identity, 0, {})
+ testing.expect(t, status_watch.reason == .Corrupt)
  mismatch := h.identity
  mismatch.run_id = 8
  rejected, rejected_stamp = create(&owner, token, h, {plan = plan, identity = mismatch}, a)
@@ -427,3 +442,6 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  resolution, resolved = resolve(&owner, token, h.identity, 3, recovered.digest, 4, flipped)
  testing.expect(t, resolution == .Not_Selected && resolved.reason == .None)
 }
+
+@(private = "file")
+refuse_initial_watch_test_record :: proc(_: rawptr, _, _, _: Digest, _: rs.Record) -> bool {return false}
