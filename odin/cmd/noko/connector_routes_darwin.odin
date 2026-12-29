@@ -7,6 +7,7 @@ import "core:time"
 import approot "../../approot"
 import auth "../../connectors/auth"
 import google "../../connectors/google"
+import intent "../../connectors/googleservice/intent"
 import admin "../../connectors/googleservice/admin"
 import policy "../../connectors/googleservice/policy"
 import reader "../../connectors/googleservice/reader"
@@ -19,9 +20,85 @@ import spec "../../connectors/googleservice/spec"
 import flowrun "../../flowrun"
 import guides "../../guides"
 
-// The family help is available before connector execution is enabled.
+@(private)
+Connector_CLI_Family :: struct {
+	id: string,
+	help, run: proc([]string) -> (int, bool),
+}
+
+@(private)
+connector_cli_families: [registry.MAX_FAMILIES]Connector_CLI_Family
+@(private)
+connector_cli_count: int
+@(private)
+connector_cli_invalid: bool
+
+@(private)
+connector_cli_add :: proc "contextless" (family: Connector_CLI_Family) {
+	if connector_cli_count >= len(connector_cli_families) || family.id == "" ||
+	   family.help == nil || family.run == nil {
+		connector_cli_invalid = true
+		return
+	}
+	at := connector_cli_count
+	for at > 0 && connector_cli_families[at - 1].id > family.id {at -= 1}
+	if at > 0 && connector_cli_families[at - 1].id == family.id {
+		connector_cli_invalid = true
+		return
+	}
+	for shift := connector_cli_count; shift > at; shift -= 1 {
+		connector_cli_families[shift] = connector_cli_families[shift - 1]
+	}
+	connector_cli_families[at] = family
+	connector_cli_count += 1
+}
+
+@(init)
+register_google_service_cli :: proc "contextless" () {
+	connector_cli_add({spec.FAMILY, google_service_family_help, google_service_family_run})
+}
+
 @(private)
 connector_family_help :: proc(args: []string) -> (int, bool) {
+	if len(args) == 0 || connector_cli_invalid {return 0, false}
+	for family in connector_cli_families[:connector_cli_count] {
+		if args[0] == family.id {return family.help(args)}
+	}
+	return 0, false
+}
+
+@(private)
+connector_family_run :: proc(args: []string) -> (int, bool) {
+	if len(args) == 0 {return 0, false}
+	for family in connector_cli_families[:connector_cli_count] {
+		if args[0] != family.id {continue}
+		if connector_cli_invalid {return service_error("noko: invalid connector route table\n", 1), true}
+		return family.run(args)
+	}
+	if connector_cli_invalid {
+		if _, registered := registry.find(args[0]); registered {
+			return service_error("noko: invalid connector route table\n", 1), true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+service_http_method :: proc(method: spec.Method) -> (type_of(transport.Request{}.method), bool) {
+	switch method {
+	case .Get: return .GET, true
+	case .Post: return .POST, true
+	case .Patch: return .PATCH, true
+	case .Put: return .PUT, true
+	case .Delete: return .DELETE, true
+	case .Invalid: return {}, false
+	}
+	return {}, false
+}
+
+// The family help is available before connector execution is enabled.
+@(private)
+google_service_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) < 2 || args[0] != spec.FAMILY || args[len(args) - 1] != "--help" {
 		return 0, false
 	}
@@ -29,28 +106,28 @@ connector_family_help :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode != .Help {return 0, false}
 	flowrun.native_ignore_sigpipe()
 	buffer: [8192]u8
-	NOTICE :: "Project, service, and key discovery, reads, IAM checks, billing reads, and quota lists are available. Other operations are planned.\n\n"
+	NOTICE :: "Project, service, and key discovery, reads, IAM checks, billing reads, and quota lists are available. Service enablement and restricted key creation use confirmation. Other mutations are planned.\n\n"
 	copy(buffer[:], NOTICE)
 	text, fits := guides.google_service_help(buffer[len(NOTICE):], selection.id)
 	if !fits {return 1, true}
 	return help_write(string(buffer[:len(NOTICE) + len(text)])), true
 }
 
-@(private = "file")
+@(private)
 service_cancel: transport.Cancel
 
-@(private = "file")
+@(private)
 service_stop :: proc "c" (_: posix.Signal) {
 	transport.cancel(&service_cancel)
 }
 
-@(private = "file")
+@(private)
 Service_Admission :: struct {
 	env: ^google.Env,
 	binding: policy.Binding,
 }
 
-@(private = "file")
+@(private)
 service_live :: proc(ctx: rawptr) -> bool {
 	job := (^Service_Admission)(ctx)
 	if transport.cancelled(job.env.cancel) || time.tick_diff(time.tick_now(), job.env.deadline) <= 0 {
@@ -60,14 +137,14 @@ service_live :: proc(ctx: rawptr) -> bool {
 	return found && live == job.binding
 }
 
-@(private = "file")
+@(private)
 service_error :: proc(text: string, code: int) -> int {
 	_ = pdfcli.write_all(.Err, text)
 	return code
 }
 
 @(private)
-connector_family_run :: proc(args: []string) -> (int, bool) {
+google_service_family_run :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != spec.FAMILY {return 0, false}
 	family, registered := registry.find(args[0])
 	if !registered {return service_error("noko: google-service: invalid connector registry\n", 1), true}
@@ -77,6 +154,10 @@ connector_family_run :: proc(args: []string) -> (int, bool) {
 	}
 	if !ok || selection.mode == .Help {
 		return service_error("noko: google-service: invalid arguments\n", 2), true
+	}
+	if intent.priority_op(selection.id) && selection.mode != .Read {
+		flowrun.native_ignore_sigpipe()
+		return connector_service_mutation(&selection), true
 	}
 	listing := wire.listing_key(selection.id) != ""
 	if (!listing && selection.id != .Services_Get && selection.id != .Projects_Get &&
@@ -161,8 +242,10 @@ connector_service_read :: proc(family: ^registry.Family, selection: ^spec.Select
 		admission.binding = new_binding
 		left := time.tick_diff(time.tick_now(), env.deadline)
 		if left <= 0 {break}
+		method, known_method := service_http_method(request.method)
+		if !known_method {break}
 		response, fault := transport.perform(&client, {
-			method = .POST if request.method == .Post else .GET,
+			method = method,
 			url = string(url_buffer[:url.used]), admission = env.admission, cancel = env.cancel,
 			body = transmute([]u8)request.body,
 			headers = {{"Content-Type", "application/json"}} if request.method == .Post else nil,

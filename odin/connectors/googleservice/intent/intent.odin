@@ -90,7 +90,7 @@ authenticate :: proc(plan: ^Plan, request: wire.Request, key: ^Key) -> (Digest, 
 	}
 	numbers := [6]u64be{u64be(row.version), u64be(plan.op), u64be(plan.binding.generation),
 	                     u64be(plan.issued), u64be(plan.expires), u64be(request.method)}
-	hmac.update(&ctx, transmute([]u8)numbers[:])
+	hmac.update(&ctx, (cast(^[48]u8)&numbers)[:])
 	hmac.update(&ctx, plan.id[:])
 	hmac.update(&ctx, plan.binding.login[:])
 	hmac.update(&ctx, plan.fingerprint[:])
@@ -106,6 +106,6 @@ authenticate :: proc(plan: ^Plan, request: wire.Request, key: ^Key) -> (Digest, 
 @(private)
 frame :: proc(ctx: ^hmac.Context, value: string) {
 	size := [1]u64be{u64be(len(value))}
-	hmac.update(ctx, transmute([]u8)size[:])
+	hmac.update(ctx, (cast(^[8]u8)&size)[:])
 	hmac.update(ctx, transmute([]u8)value)
 }

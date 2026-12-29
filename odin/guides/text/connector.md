@@ -47,8 +47,7 @@ use the fresh sign-in link. Never paste a callback URL.
 granted `projects.get` to find the number in `projects/N`. Use `services.get` to check a
 named service, including disabled state. A missing list entry does not prove it is disabled.
 
-Planned mutation syntax requires a separate confirmation. The operation help identifies
-which commands are available in this build:
+Service enablement and restricted key creation require a separate confirmation:
 
 ```sh
 noko connector google-service services.enable --account cloud-write --grant services.enable --project 123456789 --service api.example --plan

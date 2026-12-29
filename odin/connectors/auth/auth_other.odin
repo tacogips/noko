@@ -44,3 +44,7 @@ acquire :: proc(s: ^Store, a: Acquire) -> (Lease, Status) {
 acquire_with_summary :: proc(s: ^Store, a: Acquire, allocator := context.allocator) -> (Lease, Summary, Status) {
 	return {}, {}, .Unsupported
 }
+
+inspect_indexed :: proc(s: ^Store, service, account, subject: string, allocator := context.allocator) -> (Summary, Status) {
+	return {}, .Unsupported
+}

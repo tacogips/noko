@@ -1,0 +1,121 @@
+// Copied into a staged CLI build only. The production responses below are
+// synthetic and there is no network fallback.
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import approot "../../approot"
+import auth "../../connectors/auth"
+import secret "../../connectors/secret"
+import transport "../../connectors/transport"
+
+fixture_seed :: proc() -> int {
+	home := os.get_env("HOME", context.temp_allocator)
+	app, opened := approot.open(home, .App, true)
+	if opened != .Ready {return 1}
+	defer posix.close(posix.FD(app))
+	root_buf: [approot.MAX_PATH]u8
+	root, located := approot.locate(home, .App, root_buf[:])
+	if !located {return 1}
+	path, err := strings.concatenate({root, "/credentials"}, context.temp_allocator)
+	if err != nil {return 1}
+	store, st := auth.open(path, true)
+	if st != .Ok {return 1}
+	defer auth.close(&store)
+	token, made := secret.make_secret("fixture-token")
+	if !made {return 1}
+	defer secret.destroy(&token)
+	for role in ([2]string{"writer", "reader"}) {
+		subject, s_err := strings.concatenate({"google-service:", role}, context.temp_allocator)
+		if s_err != nil {return 1}
+		grant := auth.Grant{subject = subject, access = token, client_id = "fixture",
+		                   scopes = "https://www.googleapis.com/auth/cloud-platform"}
+		if role == "reader" {grant.scopes = "https://www.googleapis.com/auth/cloud-platform.read-only"}
+		if _, put := auth.put(&store, "google", role, grant); put != .Ok {return 1}
+	}
+	return 0
+}
+
+@(private = "file")
+fixture_reply :: proc(body: string) -> (transport.Response, transport.Failure) {
+	// The mock body is borrowed from immutable literals through the call.
+	return {status = 200, body = transmute([]u8)body}, {}
+}
+
+@(private = "file")
+fixture_log :: proc(home, event: string) -> bool {
+	path, err := strings.concatenate({home, "/transcript"}, context.temp_allocator)
+	if err != nil {return false}
+	fd, opened := os.open(path, {.Write, .Append, .Create}, {.Read_User, .Write_User})
+	if opened != nil {return false}
+	n, write_error := os.write_string(fd, event)
+	closed := os.close(fd)
+	return write_error == nil && n == len(event) && closed == nil
+}
+
+fixture_service_perform :: proc(_: ^transport.Client, request: transport.Request) -> (transport.Response, transport.Failure) {
+	failed := transport.Failure{code = .Invalid_Request}
+	if request.admission.allowed == nil || !request.admission.allowed(request.admission.ctx) ||
+	   request.limits.attempts != 1 || request.limits.redirects != 0 {return {}, failed}
+	credential, ok := request.credential.?
+	if !ok || credential.header != "Authorization" || credential.prefix != "Bearer " ||
+	   secret.expose(credential.value) != "fixture-token" {return {}, failed}
+	home := os.get_env("HOME", context.temp_allocator)
+	token, err1 := strings.concatenate({home, "/enabled"}, context.temp_allocator)
+	created, err2 := strings.concatenate({home, "/created"}, context.temp_allocator)
+	dropped, err3 := strings.concatenate({home, "/drop-reply"}, context.temp_allocator)
+	if err1 != nil || err2 != nil || err3 != nil {return {}, failed}
+	service :: "https://serviceusage.googleapis.com/v1/projects/123/services/api.example"
+	keys :: "https://apikeys.googleapis.com/v2/projects/123/locations/global/keys"
+	list_projects :: "https://cloudresourcemanager.googleapis.com/v3/projects:search"
+	list_services :: "https://serviceusage.googleapis.com/v1/projects/123456789/services?filter=state%3AENABLED&fields=services%28name%2Cstate%29%2CnextPageToken&pageSize=50"
+	switch request.url {
+	case list_services, list_services + "&pageToken=abc%2B%2F%3D":
+		if request.method != .GET {return {}, failed}
+		first := request.url == list_services
+		if !fixture_log(home, "services-first\n" if first else "services-next\n") {return {}, failed}
+		json := strings.builder_make(context.temp_allocator)
+		strings.write_string(&json, `{"services":[`)
+		start, end := 0, 50
+		if !first {start, end = 50, 52}
+		for i in start..<end {
+			if i > start {strings.write_string(&json, ",")}
+			fmt.sbprintf(&json, `{{"name":"projects/123456789/services/api%02d.example","state":"ENABLED"}}`, i)
+		}
+		strings.write_string(&json, `],"nextPageToken":"abc+/="}` if first else "]}")
+		return fixture_reply(strings.to_string(json))
+	case list_projects:
+		if request.method != .GET || !fixture_log(home, "projects\n") {return {}, failed}
+		return fixture_reply(`{"projects":[{"name":"projects/123","projectId":"demo","state":"ACTIVE"}]}`)
+	case service + "?fields=state":
+		if request.method != .GET || !fixture_log(home, "state\n") {return {}, failed}
+		if os.exists(token) {return fixture_reply(`{"state":"ENABLED"}`)}
+		return fixture_reply(`{"state":"DISABLED"}`)
+	case service + ":enable":
+		body, bytes := request.body.([]u8)
+		if request.method != .POST || !bytes || string(body) != "{}" || os.exists(token) ||
+		   !fixture_log(home, "enable\n") || os.write_entire_file(token, "") != nil {return {}, failed}
+		if os.exists(dropped) {return {}, {code = .Cancelled, delivery = .Unknown}}
+		return fixture_reply(`{"name":"projects/123/operations/op","done":false}`)
+	case "https://serviceusage.googleapis.com/v1/projects/123/operations/op":
+		if request.method != .GET || !os.exists(token) || !fixture_log(home, "poll-enable\n") {return {}, failed}
+		return fixture_reply(`{"name":"projects/123/operations/op","done":true,"response":{}}`)
+	case keys:
+		if request.method == .GET && fixture_log(home, "keys\n") {return fixture_reply(`{"keys":[]}`)}
+		body, bytes := request.body.([]u8)
+		if request.method != .POST || !bytes ||
+		   string(body) != `{"restrictions":{"apiTargets":[{"service":"api.example"}]}}` ||
+		   os.exists(created) || !fixture_log(home, "create\n") ||
+		   os.write_entire_file(created, "") != nil {return {}, failed}
+		return fixture_reply(`{"name":"operations/create","done":false}`)
+	case "https://apikeys.googleapis.com/v2/operations/create":
+		if request.method != .GET || !os.exists(created) || !fixture_log(home, "poll-create\n") {return {}, failed}
+		return fixture_reply(`{"name":"operations/create","done":true,"response":{"name":"projects/123/locations/global/keys/key1"}}`)
+	case keys + "/key1":
+		if request.method != .GET || !os.exists(created) || !fixture_log(home, "key\n") {return {}, failed}
+		return fixture_reply(`{"name":"projects/123/locations/global/keys/key1","keyString":"fixture-token","restrictions":{"apiTargets":[{"service":"api.example"}]}}`)
+	}
+	return {}, failed
+}

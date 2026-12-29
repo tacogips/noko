@@ -1,6 +1,7 @@
 """Offline Google Service consumer, mutation control and shipped help."""
 from concurrent.futures import ThreadPoolExecutor
 import os
+import json
 from pathlib import Path
 import shutil
 import signal
@@ -43,11 +44,11 @@ def help_matches(output):
     return operations == HELP_OPERATIONS
 
 
-def run(args, work, log, limit=60, *, shipped=False):
+def run(args, work, log, limit=60, *, shipped=False, journey_home=None):
     with tempfile.TemporaryDirectory(prefix="child.", dir=work) as scratch:
         child = Path(scratch)
-        home = child / "home"
-        home.mkdir(mode=0o700)
+        home = journey_home or child / "home"
+        home.mkdir(mode=0o700, exist_ok=True)
         base_env = ({"PATH": os.defpath} if shipped else os.environ)
         env = dict(base_env, HOME=str(home), TMPDIR=str(child), TMP=str(child), TEMP=str(child),
                    XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
@@ -132,6 +133,85 @@ def marker_race(output, scratch):
     return []
 
 
+def shipped_mutations(output, scratch):
+    stage = scratch / "staged"
+    cmd = stage / "odin/cmd/noko"
+    cmd.mkdir(parents=True)
+    for parent, skip in ((Path("."), "odin"), (Path("odin"), "cmd"), (Path("odin/cmd"), "noko")):
+        for item in (ROOT / parent).iterdir():
+            if item.name != skip and item.name != ".git":
+                (stage / parent / item.name).symlink_to(item)
+    for item in (ROOT / "odin/cmd/noko").iterdir():
+        target = cmd / item.name
+        if item.name in ("connector_mutation_darwin.odin", "connector_routes_darwin.odin"):
+            original = item.read_text()
+            if original.count("transport.perform(") != 1:
+                raise AssertionError(f"expected one transport boundary in {item.name}")
+            target.write_text(original.replace("transport.perform(", "fixture_service_perform("))
+        elif item.name == "main.odin":
+            original = item.read_text()
+            anchor = "main :: proc() {"
+            if original.count(anchor) != 1:
+                raise AssertionError("fixture main anchor")
+            target.write_text(original.replace(anchor, anchor +
+                '\n\tif len(os.args) == 2 && os.args[1] == "fixture-seed" {os.exit(fixture_seed())}'))
+        else:
+            target.symlink_to(item)
+    shutil.copy2(ROOT / SUITE / "fixture/transport_darwin.odin.txt", cmd / "fixture_transport_darwin.odin")
+    binary = output / "noko-fixture"
+    build = output / "noko-fixture-build.log"
+    status, timed_out = run(["odin", "build", cmd, "-vet", "-vet-packages:main",
+                             *check_modes.plain(), f"-out:{binary}"],
+                            scratch, build, limit=180)
+    if status != 0 or timed_out:
+        return [str(build)]
+
+    def operation(home, label, args, expected):
+        log = output / f"{label}.log"
+        status, timed_out = run([binary, *args], scratch, log, shipped=True, journey_home=home)
+        data = log.read_bytes()
+        if status != expected or timed_out or b"fixture-token" in data:
+            raise AssertionError(str(log))
+        return json.loads(data.splitlines()[0]) if data.startswith(b"{") else None
+
+    discovery = scratch / "project-discovery"
+    operation(discovery, "projects-seed", ["fixture-seed"], 0)
+    found = operation(discovery, "projects-list", ["connector", "google-service", "projects.list",
+                      "--account", "reader", "--grant", "projects.list"], 0)
+    assert found["projects"] == [{"name": "projects/123", "projectId": "demo", "state": "ACTIVE"}]
+    listing = ["connector", "google-service", "services.list", "--account", "reader",
+               "--grant", "services.list", "--project"]
+    operation(discovery, "services-text-project", [*listing, "demo"], 2)
+    enabled = operation(discovery, "services-list", [*listing, "123456789"], 0)
+    assert enabled == {"filter": "state:ENABLED", "services": [
+        {"name": f"projects/123456789/services/api{i:02d}.example", "state": "ENABLED"}
+        for i in range(52)
+    ]}
+    assert (discovery / "transcript").read_text().splitlines() == ["projects", "services-first", "services-next"]
+
+    for case, name, events, lost in (
+        ("enable", "services.enable", ["state", "state", "enable", "poll-enable", "state"], False),
+        ("key-create", "keys.create", ["keys", "keys", "create", "poll-create", "key"], False),
+        ("enable-lost", "services.enable", ["state", "state", "enable"], True),
+    ):
+        home = scratch / case
+        operation(home, case + "-seed", ["fixture-seed"], 0)
+        if lost:
+            (home / "drop-reply").touch()
+        base = ["connector", "google-service", name, "--account", "writer", "--grant", name]
+        target = ["--project", "123", "--service", "api.example"]
+        plan = operation(home, case + "-plan", [*base, *target, "--plan"], 0)
+        assert plan["status"] == "planned", plan
+        approve = [*base, *target, "--apply", plan["id"], "--confirm", plan["confirmation"]]
+        applied = operation(home, case + "-apply", approve, 4 if lost else 0)
+        assert applied["status"] == ("outcome_unknown" if lost else "succeeded"), applied
+        operation(home, case + "-replay", approve, 3)
+        checked = operation(home, case + "-status", [*base, "--status", plan["id"]], 4 if lost else 0)
+        assert checked == applied, checked
+        assert (home / "transcript").read_text().splitlines() == events, case
+    return []
+
+
 def main():
     output = Path(sys.argv[1]).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -140,6 +220,10 @@ def main():
     ).strip())
     with tempfile.TemporaryDirectory(prefix="run.", dir=base) as tmp:
         scratch = Path(tmp)
+        if sys.argv[2:] == ["shipped-mutations"]:
+            if failures := shipped_mutations(output, scratch):
+                sys.exit("failed: " + ", ".join(failures))
+            return
         if sys.argv[2:] == ["marker-race"]:
             if failures := marker_race(output, scratch):
                 sys.exit("failed: " + ", ".join(failures))
@@ -177,6 +261,7 @@ def main():
             if status != expected or timed_out or diagnostic not in log.read_bytes():
                 failed.append(str(log))
         failed.extend(marker_race(output, scratch))
+        failed.extend(shipped_mutations(output, scratch))
         mutant(output, scratch)
         if failed:
             sys.exit("failed: " + ", ".join(failed))

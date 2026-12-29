@@ -90,3 +90,21 @@ key_record :: proc(root: json.Object, project, key: string, secrets: []string, d
 	write(dst, "]}")
 	return !dst.failed
 }
+
+// The verification read must identify the new key and contain exactly the
+// approved restrictions. Any other restriction shape is conservatively unknown.
+key_restriction_matches :: proc(body, name, service: string) -> bool {
+	doc: Document
+	root, ok := object_open(&doc, body, spec.MAX_BODY_BYTES)
+	defer object_close(&doc)
+	if !ok {return false}
+	actual, named := root["name"].(json.String)
+	restrictions, restricted := root["restrictions"].(json.Object)
+	if !named || actual != name || !restricted || len(restrictions) != 1 {return false}
+	targets, typed := restrictions["apiTargets"].(json.Array)
+	if !typed || len(targets) != 1 {return false}
+	target, object := targets[0].(json.Object)
+	if !object || len(target) != 1 {return false}
+	allowed, valid := target["service"].(json.String)
+	return valid && allowed == service
+}

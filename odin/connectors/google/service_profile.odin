@@ -46,7 +46,9 @@ profile_role :: proc(access: Access) -> service_spec.Role {
 // auth's acquisition lock before a token is returned or refreshed.
 service_binding :: proc(env: ^Env, account: string, role: service_spec.Role) -> (service_policy.Binding, bool) {
 	if env == nil || env.store == nil || !auth.valid_name(account) {return {}, false}
-	sum, st := auth.inspect(env.store, SERVICE, account)
+	subject := service_subject(role)
+	if subject == "" {return {}, false}
+	sum, st := auth.inspect_indexed(env.store, SERVICE, account, subject)
 	defer auth.summary_destroy(&sum)
 	need, valid := profile_need(sum.subject, sum.scopes)
 	if st != .Ok || !valid || sum.state != .Active || sum.login == {} ||
@@ -62,6 +64,7 @@ service_lease :: proc(env: ^Env, binding: service_policy.Binding, rejected: u64 
 	env.detail, env.code = .Ok, .None
 	a := acquisition(env, binding.account, rejected)
 	a.bound = auth.Login(binding.login)
+	a.indexed_subject = service_subject(binding.role)
 	// lifetime: auth.acquire reads the role before it returns.
 	role := binding.role
 	a.allows_ctx = &role
@@ -71,4 +74,16 @@ service_lease :: proc(env: ^Env, binding: service_policy.Binding, rejected: u64 
 	got, st := auth.acquire(env.store, a)
 	if st == .Conflict {return {}, .Replaced}
 	return got, status_of_acquire(env, st)
+}
+
+@(private)
+service_subject :: proc(role: service_spec.Role) -> string {
+	switch role {
+	case .Reader: return profile_subject(.Reader)
+	case .Writer: return profile_subject(.Writer)
+	case .Deleter: return profile_subject(.Deleter)
+	case .Admin: return profile_subject(.Admin)
+	case .Invalid: return ""
+	}
+	return ""
 }

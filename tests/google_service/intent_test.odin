@@ -64,6 +64,15 @@ live_admission_and_consumption :: proc(t: ^testing.T) {
 	changed_plan := plan
 	changed_plan.fingerprint = {0 = 2}
 	testing.expect(t, !intent.verify(&changed_plan, .Billing_Link, binding, {}, request, plan.confirmation, 100, &key))
+	changed_plan = plan
+	changed_plan.binding.generation += 1
+	testing.expect(t, !intent.verify(&changed_plan, .Billing_Link, changed_plan.binding, {},
+	                                request, plan.confirmation, 100, &key))
+	changed_plan = plan
+	changed_plan.issued += 1
+	changed_plan.expires += 1
+	testing.expect(t, !intent.verify(&changed_plan, .Billing_Link, binding, {},
+	                                request, plan.confirmation, 101, &key))
 
 	fixture := Fixture{binding = binding, fingerprint = {0 = 1}}
 	boundary := intent.Boundary{&fixture, observation, marker, fingerprint, consume, send}

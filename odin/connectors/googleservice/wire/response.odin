@@ -46,37 +46,6 @@ service_state :: proc(status: int, body: string) -> Response_Status {
 	return .Invalid
 }
 
-Operation_Status :: enum u8 {Invalid, Pending, Failed, Succeeded}
-
-// The caller has already pinned the full operation name and origin from the
-// initial response. Even a successful terminal message must carry that name.
-operation_status :: proc(body, expected_name: string) -> Operation_Status {
-	if expected_name == "" {return .Invalid}
-	doc: Document
-	root, ok := object_open(&doc, body, spec.MAX_BODY_BYTES)
-	defer object_close(&doc)
-	if !ok {return .Invalid}
-	name, named := root["name"].(json.String)
-	if !named || name != expected_name {return .Invalid}
-	done, has_done := root["done"]
-	_, has_error := root["error"]
-	_, has_response := root["response"]
-	terminal := false
-	if has_done {
-		done_bool, bool_ok := done.(json.Boolean)
-		if !bool_ok {return .Invalid}
-		terminal = bool(done_bool)
-	}
-	if !terminal {return .Pending if !has_error && !has_response else .Invalid}
-	if has_error == has_response {return .Invalid}
-	if has_error {
-		_, error_ok := root["error"].(json.Object)
-		return .Failed if error_ok else .Invalid
-	}
-	_, response_ok := root["response"].(json.Object)
-	return .Succeeded if response_ok else .Invalid
-}
-
 @(private)
 Document :: struct {
 	bytes: []u8,

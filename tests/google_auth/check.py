@@ -750,6 +750,13 @@ def service_writer_profile(c):
     equal(json.loads(out)["status"], "Ok", "writer can lease")
     same(len(c.google.requests), sent, "cached token")
 
+    index = c.record_path("cloud").with_suffix(".role-v1")
+    original_index = index.read_bytes()
+    index.unlink()
+    out, _ = c.finish(c.start("service-lease", need="google-service:writer", account="cloud"))
+    equal(json.loads(out)["status"], "Scope_Missing", "unpublished index denies lease")
+    same(len(c.google.requests), sent, "missing index sends nothing")
+    install(index, original_index)
     initial = c.record_path("cloud").read_bytes()
     def refresh(request):
         same(form_pairs(request["body"], "form"),
@@ -766,6 +773,13 @@ def service_writer_profile(c):
     out, _ = c.cli("refresh", "--account", "cloud", account="cloud")
     equal(json.loads(out)["services"], ["google-service:writer"], "refresh preserves binding")
     equal(c.summary("cloud"), ("active", 2, cloud), "refresh rotates tokens once")
+    current_index = index.read_bytes()
+    install(index, original_index)
+    out, _ = c.finish(c.start("service-lease", need="google-service:writer", account="cloud"))
+    equal(json.loads(out)["status"], "Scope_Missing", "stale inode denies lease")
+    install(index, current_index)
+    out, _ = c.finish(c.start("service-lease", need="google-service:writer", account="cloud"))
+    equal(json.loads(out)["status"], "Ok", "current index permits the current login")
 
 
 def refused_seeds(c):
@@ -892,7 +906,7 @@ def complete_sign_in(c, account, generation):
 def install(path, text):
     """Puts text in place of the record in one step, private from the start."""
     temporary = path.with_name(".replacement.tmp")
-    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb" if isinstance(text, bytes) else "w") as file:
         file.write(text)
     os.replace(temporary, path)
 
