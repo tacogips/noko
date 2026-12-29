@@ -16,6 +16,9 @@ The first model check downloads Apalache and TLC through Quint. Use
 `mise run test` also checks failure handling. The native Raven commands under ignored bin/ are on the
 mise PATH. Prefix commands with `mise exec --` outside an activated shell.
 
+See [Connectors](docs/connectors.md) for the available service commands and
+Google account setup on macOS. The Google Service connector for Cloud is in progress.
+
 ## Workflow review
 
 Use [the review gate](odin/planhost/review-gate.md) for plans that require a
