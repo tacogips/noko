@@ -41,7 +41,9 @@ MUTANTS = {"share_number": ("RUNHOME_MUTANT", "G"), "hide_unrecorded": ("RUNHOME
            "accept_mode": ("APPROOT_MUTANT", "F")}
 SUMMARY_SOURCE = "odin/runhost/status_summary_darwin.odin"
 REOPEN_SOURCE = "odin/runhost/execute.odin"
-ADMISSION = "\t\tad, acode = admit_source_inputs(source_buf[:sn], input_view(&s.req.inputs), true, s.a)"
+ADMISSION = (
+    "\t\tad, acode = admit_catalog_source(source_buf[:sn], input_view(&s.req.inputs), true, s.is_native, s.a)"
+)
 DIGEST_READ = "if sha256(source_buf[:sn]) != s.identity.definition {"
 SUMMARY_MUTANTS = {
     "summary-disabled": (SUMMARY_SOURCE,
