@@ -1,3 +1,5 @@
+#+test
+#+build darwin
 package homeassistant
 
 // Apple's linker driver ships a sanitizer runtime without the symbol that the Odin

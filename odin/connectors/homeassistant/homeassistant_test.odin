@@ -1,3 +1,4 @@
+#+test
 package homeassistant
 
 import "core:mem"
