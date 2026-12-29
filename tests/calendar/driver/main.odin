@@ -38,6 +38,8 @@ Config :: struct {
 	fixed_now:    i64,    // zero uses the real clock
 	pause_action: string, // cancel or replace on the first fixed-clock pause
 	cancel_after: string, // cancel once this file exists
+
+	expected_api_dials: int, // zero leaves dial counting disabled
 }
 
 Secrets :: struct {
@@ -53,6 +55,7 @@ roots: cert_store.Store
 setup: transport.Test_Setup
 grants: [dynamic]transport.Test_Grant
 pauses: strings.Builder
+api_dials: int
 
 // A callback can end the driver with the watcher running; stop does nothing
 // when there is none.
@@ -90,16 +93,37 @@ open_client :: proc(client: ^transport.Client, service: string) {
 	if code := transport.client_open(client, {hosts = family.hosts, test = &setup}); code != .None {die(transport.code_text(code))}
 }
 
+count_api_dial :: proc(_: rawptr, address: transport.Address, port: u16) {
+	// Both clients dial synchronously in one command. The sign-in grant has a
+	// different port, so a token renewal also fails this check.
+	if address != transport.ipv4(127, 0, 0, 1) || port != grants[1].port {die("unexpected dial")}
+	if api_dials == config.expected_api_dials {
+		api_dials = -1 // A count above the expectation stays at the sentinel.
+	} else if api_dials >= 0 {
+		api_dials += 1
+	}
+}
+
 trust :: proc() {
+	if config.expected_api_dials != 0 {
+		if config.expected_api_dials < 0 || len(config.grants) != 2 {die("dial grants")}
+		token, api := config.grants[0], config.grants[1]
+		max_port :: int(max(u16))
+		if token.host != "oauth2.googleapis.com" || api.host != "www.googleapis.com" ||
+		   token.port <= 0 || token.port > max_port || api.port <= 0 || api.port > max_port ||
+		   token.port == api.port {die("dial grants")}
+	}
 	cert_store.init(&roots)
 	for path in config.roots {
 		pem, err := os.read_entire_file(path, context.allocator)
 		if err != nil || cert_store.append_pem(&roots, pem) != nil {die("roots")}
 	}
 	for g in config.grants {
-		append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+		_, err := append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+		if err != nil {die("grants")}
 	}
 	setup = {grants = grants[:], roots = &roots}
+	if config.expected_api_dials != 0 {setup.dialed = count_api_dial}
 }
 
 // The caller ends the watcher with canceller.stop once the command is over.
@@ -168,6 +192,7 @@ run_command :: proc() -> int {
 	defer strings.builder_destroy(&err)
 	code := calendar.run(&env, &plan, allocator, &out, &err)
 	canceller.stop(&watcher)
+	if api_dials != config.expected_api_dials {die("API dial count")}
 	os.write_string(os.stderr, strings.to_string(err))
 	if _, werr := os.write(os.stdout, out[:]); werr != nil {die("output")}
 	return code
