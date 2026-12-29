@@ -51,6 +51,7 @@ Darwin_Ctx :: struct {
 	a:     mem.Allocator,
 	grant: ^fr.Grant,
 	recs:  [2]Bridge_Rec,
+	conversation: ^fr.Call_Agent_Conversation,
 }
 
 @(private)
@@ -82,7 +83,7 @@ driver_start :: proc(ctx: rawptr, slot: ^local.Slot) -> bool {
 			complete = bridge_complete,
 			ctx      = rawptr(slot),
 		}
-		if !fr.start_agent_worker(&rec.agent) {
+		if !fr.bind_call_worker(d.conversation,&rec.agent) || !fr.start_agent_worker(&rec.agent) {
 			rec.agent = {}
 			rec.slot = nil
 			return false
@@ -98,6 +99,7 @@ driver_join :: proc(ctx: rawptr, slot: ^local.Slot) {
 	for &rec in d.recs {
 		if rec.slot == slot {
 			fr.join_agent_worker(&rec.agent)
+			fr.collect_call_event(d.conversation,&rec.agent)
 			rec.agent = {}
 			rec.slot = nil
 			return

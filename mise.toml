@@ -171,11 +171,11 @@ set -eu
 . scripts/check-modes.sh
 mkdir -p .raven
 work="$RAVEN_RUN_DIR"
-mkdir "$work/ok" "$work/ignore_term" "$work/effort_medium"
+mkdir "$work/ok" "$work/ignore_term" "$work/effort_medium" "$work/conversation_create" "$work/conversation_resume" "$work/conversation_missing" "$work/conversation_conflict" "$work/conversation_wrong"
 odin build vendor/miko/claude/tests/fixture $check_plain -vet -out:"$work/fake claude"
 for mode in $check_modes; do
   odin build vendor/miko/tests/process -vet -o:"$mode" -out:"$work/process"
-  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$work/ok" "$work/ignore_term" "$work/effort_medium"
+  python -c 'import subprocess,sys;subprocess.run(sys.argv[1:],timeout=15,check=True)' "$work/process" "$work/fake claude" "$work/ok" "$work/ignore_term" "$work/effort_medium" "$work/conversation_create" "$work/conversation_resume" "$work/conversation_missing" "$work/conversation_conflict" "$work/conversation_wrong"
   odin build vendor/miko/tests/stream -vet -o:"$mode" -out:"$work/stream"
   "$work/stream"
 done

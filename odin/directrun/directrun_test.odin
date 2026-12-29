@@ -128,6 +128,17 @@ call_requires_bound_distinct_snapshots :: proc(t: ^testing.T) {
 	testing.expect_value(t, o.target_key.id, "b")
 	testing.expect_value(t, o.target_key.sequence, i64(3))
 
+	for option in ([?]Option{.Resume_Step_Exec, .Continue_Session, .Mock_Scenario, .Prompt_Variant}) {
+		argv: [18]string
+		n := copy(argv[:], args)
+		argv[n], argv[n+1] = OPTION_NAMES[option], "selected"
+		call, accepted := parse_workflow_call(argv[:n+2])
+		testing.expect(t, accepted.code == .None && call.values[option] == "selected")
+		testing.expect_value(t, call_code(argv[:n+1]), Code.Missing_Value)
+		argv[n+2] = "--save-conversation"
+		testing.expect_value(t, call_code(argv[:n+3]), Code.None if option == .Prompt_Variant else .Conflict)
+	}
+
 	args[5] = B + "/b/3"
 	testing.expect_value(t, call_code(args), Code.Invalid_Selection)
 	args[5] = A + "/c/3"
@@ -141,7 +152,10 @@ call_requires_bound_distinct_snapshots :: proc(t: ^testing.T) {
 @(test)
 call_refusals :: proc(t: ^testing.T) {
 	testing.expect_value(t, call_code({"a", "b", "--message-json", "1", "--message-file", "f"}), Code.Conflict)
-	testing.expect_value(t, call_code({"a", "b", "--resume-step-exec", "x"}), Code.Unsupported)
+	testing.expect_value(t, call_code({"a", "b", "--resume-step-exec", "x"}), Code.Missing_Required)
+	for resume in ([?]string{"--resume-step-exec", "--continue-session"}) {
+		testing.expect_value(t, call_code({"a", "b", "--mock-scenario=m", resume, "x"}), Code.Conflict)
+	}
 	testing.expect_value(t, call_code({"a", "b", "--var", "k=v"}), Code.Unsupported)
 	testing.expect_value(t, call_code({"a", "b"}), Code.Missing_Required)
 }

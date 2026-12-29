@@ -72,6 +72,20 @@ lookup_member :: proc(s: ^Schema, obj: u32, name: string) -> u32 {
 }
 
 @(private)
+bind_operand_reference :: proc(p: ^Preparation, operand, count: u32) -> Prepare_Error {
+	s := &p.schema
+	value := operand+2 // opening token, sole key, reference value
+	ref := decoded(s,value)
+	for row,j in p.rows[:count] {
+		if material(p.pool,row.name) == ref {
+			p.references[operand] = p.values[j]
+			return {}
+		}
+	}
+	return {phase=.Missing_Parameter,offset=s.tape[value].start}
+}
+
+@(private)
 bind_parameters :: proc(p: ^Preparation, bindings: []Binding, used: u32, effective: ^lv.Options) -> Prepare_Error {
 	s := &p.schema
 	count: u32
@@ -113,6 +127,17 @@ bind_parameters :: proc(p: ^Preparation, bindings: []Binding, used: u32, effecti
 		for i := obj+1; i < s.tape[obj].next; {
 			if s.tape[i].kind != .Key {i += 1; continue}
 			key := decoded(s,i)
+			if key == "promptVariants" {
+				variant_map := i+1
+				for entry := variant_map+1; entry < s.tape[variant_map].next; entry = s.tape[entry+1].next {
+					operand := entry+3 // name, value object, sole operand key, operand
+					if s.tape[operand].kind == .Object {
+						if err := bind_operand_reference(p,operand,count); err.phase != .None {return err}
+					}
+				}
+				i = s.tape[variant_map].next
+				continue
+			}
 			// Inheritance is visited separately. Configs, schemas and typed defaults are literal.
 			if key == "bases" || key == "config" || key == "stdoutSchema" || (effective != nil && key == "parameters") {
 				i = s.tape[i+1].next
@@ -120,16 +145,7 @@ bind_parameters :: proc(p: ^Preparation, bindings: []Binding, used: u32, effecti
 			}
 			if key == "param" {
 				// Schema enforces a single-key object, so i-1 is its open.
-				ref := decoded(s,i+1)
-				found := false
-				for row,j in p.rows[:count] {
-					if material(p.pool,row.name) == ref {
-						p.references[i-1] = p.values[j]
-						found = true
-						break
-					}
-				}
-				if !found {return {phase=.Missing_Parameter,offset=s.tape[i+1].start}}
+				if err := bind_operand_reference(p,i-1,count); err.phase != .None {return err}
 			}
 			i += 1
 		}

@@ -3,6 +3,7 @@ package callstep
 // Bounded conversion of `--variables` and the message into declared text
 // bindings plus the incoming text of the selected step.
 
+import ci "../callinputs"
 import "core:crypto/sha2"
 import "core:mem"
 
@@ -21,7 +22,7 @@ Pair :: struct {
 Inputs :: struct {
 	allocator:    mem.Allocator,
 	pool:         []u8,
-	nodes:        []Node,
+	nodes:        []ci.Node,
 	pairs:        [MAX_BINDINGS]Pair,
 	n_pairs:      int,
 	message:      [MAX_INCOMING]u8,
@@ -56,7 +57,7 @@ release_inputs :: proc(in_: ^Inputs) {
 		delete(in_.pool, a)
 	}
 	if in_.nodes != nil {
-		mem.zero_explicit(raw_data(in_.nodes), len(in_.nodes) * size_of(Node))
+		mem.zero_explicit(raw_data(in_.nodes), len(in_.nodes) * size_of(ci.Node))
 		delete(in_.nodes, a)
 	}
 	mem.zero_explicit(in_, size_of(Inputs))
@@ -64,7 +65,7 @@ release_inputs :: proc(in_: ^Inputs) {
 }
 
 @(private)
-input_error :: proc(e: Json_Error) -> Input_Error {
+input_error :: proc(e: ci.Json_Error) -> Input_Error {
 	switch e {
 	case .None: return .None
 	case .Invalid: return .Invalid_Json
@@ -87,9 +88,9 @@ set_message :: proc(in_: ^Inputs, index: u32) -> Input_Error {
 	case .Array: in_.message_kind = .Array
 	case .Object: in_.message_kind = .Object
 	}
-	w := Writer{out = in_.message[:]}
+	w := ci.Writer{out = in_.message[:]}
 	// A string is decoded once. Every other value keeps its canonical JSON.
-	ok := write(&w, node.text) if node.kind == .String else write_value(&w, in_.nodes, index)
+	ok := ci.write(&w, node.text) if node.kind == .String else ci.write_value(&w, in_.nodes, index)
 	if !ok {return .Incoming_Limit}
 	in_.message_len = w.used
 	return .None
@@ -107,20 +108,20 @@ prepare_inputs :: proc(variables: []u8, has_variables: bool, message: []u8, has_
 	defer if !ok {release_inputs(in_)}
 	in_.pool, err = make([]u8, len(v) + len(m) + 1, a)
 	if err != nil {return nil, .Out_Of_Memory}
-	in_.nodes, err = make([]Node, MAX_NODES, a)
+	in_.nodes, err = make([]ci.Node, ci.MAX_NODES, a)
 	if err != nil {return nil, .Out_Of_Memory}
-	r := Reader{nodes = in_.nodes, pool = in_.pool, count = 1}
+	r := ci.Reader{nodes = in_.nodes, pool = in_.pool, count = 1}
 	root, explicit: u32
 	if has_variables {
 		parsed: bool
-		root, parsed = read_document(&r, v)
-		if !parsed {return nil, input_error(r.err)}
+		root, parsed = ci.read_document(&r, v)
+		if !parsed {return nil, input_error(ci.json_error(&r))}
 		if in_.nodes[root].kind != .Object {return nil, .Not_Object}
 	}
 	if has_message {
 		parsed: bool
-		explicit, parsed = read_document(&r, m)
-		if !parsed {return nil, input_error(r.err)}
+		explicit, parsed = ci.read_document(&r, m)
+		if !parsed {return nil, input_error(ci.json_error(&r))}
 	}
 	member: u32
 	if root != 0 {

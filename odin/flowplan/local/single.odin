@@ -47,6 +47,7 @@ execute_step :: proc(p: ^fp.Plan, ordinal: fp.Step_Index, incoming: string, caps
  if driver.start != nil {check.start = bridge_start}
  if driver.join != nil {check.join = bridge_join}
  if d := selected_preflight(p, ordinal, caps, cfg, check); d.code != .None {return {}, d}
+ if !variant_applies(p,driver.variant,ordinal) {return {}, {code=.Usage,phase=.Execution}}
  if a.procedure == nil {return {}, {code = .Out_Of_Memory, phase = .Execution}}
  // The window form only lowers tagged rows that isolation makes unreachable.
  v, code := make_view(p, a, true)

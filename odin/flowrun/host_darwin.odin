@@ -614,6 +614,9 @@ Agent_Rec :: struct {
 	complete: Agent_Complete,
 	ctx:      rawptr,
 	handle:   rawptr, // host-owned thread record while running
+	persistent: bool,
+	resume_id: string,
+	event: adapter.Call_Vendor_Event,
 }
 
 @(private)
@@ -652,7 +655,7 @@ agent_job_run :: proc(rec: ^Agent_Rec) {
 		ctx       = job,
 		requested = job_cancel_requested,
 	}
-	outcome, launched := run_grant_step(job, g, rec.effect, remaining, cancel, rec.a)
+	outcome, launched := run_grant_step(job, g, rec.effect, remaining, cancel, rec.a, rec)
 	if !launched {
 		rec_complete(rec, .Failed, nil)
 		return

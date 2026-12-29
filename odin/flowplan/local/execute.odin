@@ -14,6 +14,7 @@ Driver :: struct {
  wait: proc(rawptr, u64),
  now_ms: proc(rawptr) -> u64,
  cancelled: proc(rawptr) -> bool,
+ variant: fp.Prompt_Variant,
 }
 Slot :: struct {
  effect: fr.Effect,
@@ -61,12 +62,34 @@ remaining :: proc(slot: ^Slot) -> (u64, bool) {
 }
 
 @(private)
+variant_applies :: proc(plan: ^fp.Plan, selected: fp.Prompt_Variant, only: Maybe(fp.Step_Index) = nil) -> bool {
+ if selected.choice == 0 {return selected == {}}
+ if ordinal, isolated := only.?; isolated && selected.step != ordinal {return false}
+ st, found := fp.step(plan,selected.step)
+ if !found {return false}
+ node, exists := fp.node(plan,st.node)
+ if !exists {return false}
+ _, ok := fp.variant_prompt(plan,selected,selected.step,node.id)
+ return ok
+}
+
+@(private)
 bridge_start :: proc(ctx: rawptr, job: ^fr.Job) -> bool {
  b := (^Bridge)(ctx)
  for &slot in b.slots {
   if slot.used {continue}
-  projected, d := fp.project(b.plan, fp.Step_Index(job.eff.ticket.step), job.eff.input)
-  if d.code != .None || len(projected.first) + len(projected.second) > len(slot.prompt) {return false}
+  ordinal := fp.Step_Index(job.eff.ticket.step)
+  projected: fp.Projected_Input
+  if b.driver.variant.choice != 0 && b.driver.variant.step == ordinal {
+   prompt, ok := fp.variant_prompt(b.plan, b.driver.variant, ordinal, job.eff.node_id)
+   if !ok || job.eff.kind != .Agent {return false}
+   projected.first = prompt
+  } else {
+   base, d := fp.project(b.plan, ordinal, job.eff.input)
+   if d.code != .None {return false}
+   projected = base
+  }
+  if len(projected.first) + len(projected.second) > len(slot.prompt) {return false}
   n := copy(slot.prompt[:], transmute([]u8)projected.first)
   n += copy(slot.prompt[n:], transmute([]u8)projected.second)
   slot.effect, slot.job, slot.owner, slot.used = job.eff, job, b, true
@@ -120,6 +143,7 @@ execute_body :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, dri
  if driver.join != nil {check.join = bridge_join}
  d := preflight(p, caps, cfg, check)
  if d.code != .None {return {}, d}
+ if !variant_applies(p,driver.variant) {return {}, {code=.Usage,phase=.Execution}}
  if a.procedure == nil {return {}, {code=.Out_Of_Memory, phase=.Execution}}
  v, code := make_view(p, a, windows)
  if code != .None {return {}, {code=code, phase=.Execution}}

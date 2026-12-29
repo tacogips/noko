@@ -103,3 +103,31 @@ launch_values_codec_checks_ownership_number_and_kind_boundaries :: proc(t: ^test
 		lv.release(&bad)
 	}
 }
+
+@(test)
+effective_variants_bind_every_authored_operand :: proc(t: ^testing.T) {
+	vars, err := lv.parse(transmute([]u8)string(`{"p":"effective"}`),context.allocator)
+	defer lv.release(&vars)
+	if !testing.expect_value(t,err,lv.Error.None) {return}
+	input := Effective_Input{options={variables=lv.root(&vars),deadline_ms=2000},host_steps=256,host_width=2}
+	for name in VARIANT_NAMES {
+		for member in ([?]string{"prompt","promptTemplate"}) {
+			for operand in ([?][2]string{{`"literal"`,"literal"},{`{"param":"p"}`,"effective"}}) {
+				source := variant_source(name[1],member,operand[0])
+				plan,d := compile_effective(transmute([]u8)source,&input,context.allocator)
+				defer release(&plan)
+				if !testing.expect_value(t,d.code,Code.None) {continue}
+				choice,found := select_prompt_variant(&plan,1,name[0])
+				text,ok := variant_prompt(&plan,choice,1,"n")
+				testing.expect(t,found && ok && text == operand[1])
+			}
+			for replaced in ([?]bool{false,true}) {
+				source := variant_source(name[1],member,`{"param":"absent"}`,replaced)
+				plan,d := compile_effective(transmute([]u8)source,&input,context.allocator)
+				defer release(&plan)
+				testing.expect(t,plan == nil && d.code == .Missing_Parameter)
+				testing.expect_value(t,source[d.at.offset:][:8],`"absent"`)
+			}
+		}
+	}
+}

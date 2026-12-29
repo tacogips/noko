@@ -8,7 +8,8 @@ MAX_DEPENDENCIES :: 64
 MAX_TIMEOUT_MS :: 86_399_000
 MAX_STEP_BUDGET :: 256
 
-HELP_TEXT :: "usage: noko call-step <workflow> <step-id> --expected AUTHORITY/ID/N --store ROOT --run-id ID --timeout-ms N --max-steps N [--variables JSON|@FILE] [--message-json JSON|@FILE | --message-file FILE] [--allow-dependency ID]... [--authorize-launch --claude PATH --workdir DIR --home DIR]\n"
+HELP_TEXT :: "usage: noko call-step <workflow> <step-id> --expected AUTHORITY/ID/N --store ROOT --run-id ID --timeout-ms N --max-steps N [--variables JSON|@FILE] [--message-json JSON|@FILE | --message-file FILE] [--allow-dependency ID]... [--authorize-launch --claude PATH --workdir DIR --home DIR] [--prompt-variant NAME] [--mock-scenario FILE | --resume-step-exec ID --continue-session ID | --save-conversation]\n" +
+	"Each continuation selector may be supplied alone. A saved execution ID has the form call-<run>-<ordinal>-<serial>.\n"
 
 Usage_Code :: enum u8 {
 	None,
@@ -35,11 +36,11 @@ Option :: enum u8 {
 	Claude,
 	Workdir,
 	Home,
-	// Recognized historical options that the native host cannot honor.
 	Mock_Scenario,
 	Resume_Step_Exec,
 	Continue_Session,
 	Prompt_Variant,
+	Save_Conversation,
 }
 
 @(private)
@@ -59,6 +60,7 @@ OPTION_NAMES := [Option]string {
 	.Resume_Step_Exec = "resume-step-exec",
 	.Continue_Session = "continue-session",
 	.Prompt_Variant   = "prompt-variant",
+	.Save_Conversation = "save-conversation",
 }
 
 // Options that the Rust command dropped or the native host never offers.
@@ -157,6 +159,12 @@ parse :: proc(args: []string) -> (o: Options, err: Usage_Error) {
 		}
 		if !known && !dependency {return o, {code = .Unknown}}
 		label := "allow-dependency" if dependency else OPTION_NAMES[option]
+		if option == .Save_Conversation && !dependency {
+			if attached {return o, {code = .Invalid_Argument, name = label}}
+			if option in o.present {return o, {code = .Repeated, name = label}}
+			o.present += {option}
+			continue
+		}
 		if !attached {
 			if i + 1 >= len(args) {return o, {code = .Missing_Value, name = label}}
 			i += 1
@@ -186,8 +194,8 @@ parse :: proc(args: []string) -> (o: Options, err: Usage_Error) {
 	if .Mock_Scenario in o.present && (.Resume_Step_Exec in o.present || .Continue_Session in o.present) {
 		return o, {code = .Conflict, name = "agent resume and mock-scenario"}
 	}
-	for refused in ([?]Option{.Resume_Step_Exec, .Continue_Session, .Mock_Scenario, .Prompt_Variant}) {
-		if refused in o.present {return o, {code = .Unsupported, name = OPTION_NAMES[refused]}}
+	if .Save_Conversation in o.present && card(o.present & {.Mock_Scenario, .Resume_Step_Exec, .Continue_Session}) != 0 {
+		return o, {code = .Conflict, name = "save-conversation and scenario or resume"}
 	}
 
 	for required in ([?]Option{.Expected, .Store, .Run_Id, .Timeout_Ms, .Max_Steps}) {

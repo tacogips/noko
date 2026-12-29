@@ -6,6 +6,7 @@ package callstep
 // input text is stored. Only the fingerprint of the input is kept.
 
 import "core:crypto/sha2"
+import "core:mem"
 import "core:sys/posix"
 import "decide"
 
@@ -151,11 +152,14 @@ sql_run :: proc(db: rawptr, sql: cstring, args: []Arg = nil) -> Error {
 @(private)
 sql_count :: proc(db: rawptr, sql: cstring, args: []Arg = nil) -> (value: i64, err: Error) {
 	stmt := sql_prepare(db, sql, args) or_return
-	defer _ = sqlite3_finalize(stmt)
 	rc := sqlite3_step(stmt)
-	if rc != SQLITE_ROW {return 0, rc == SQLITE_DONE ? Error.Corrupt : sql_status(rc)}
-	if sqlite3_column_type(stmt, 0) != SQLITE_INTEGER {return 0, .Corrupt}
-	return sqlite3_column_int64(stmt, 0), .None
+	if rc == SQLITE_ROW && sqlite3_column_type(stmt,0) == SQLITE_INTEGER {
+		value = sqlite3_column_int64(stmt,0)
+	} else {
+		_ = sqlite3_finalize(stmt)
+		return 0, .Corrupt if rc == SQLITE_ROW || rc == SQLITE_DONE else sql_status(rc)
+	}
+	return value,sql_status(sqlite3_finalize(stmt))
 }
 
 @(private)
@@ -207,12 +211,15 @@ close_store :: proc(db: rawptr) -> Error {
 
 // Open, validate and, for an empty file, create the schema.
 @(private)
-open_store :: proc(root: Store_Root) -> (db: rawptr, err: Error) {
+open_store :: proc(root: Store_Root, mode: Store_Mode = .Ordinary) -> (db: rawptr, err: Error) {
 	if !private_directory(root) || !only_store_files(root.fd) {return nil, .Unsafe_Root}
-	made := posix.openat(posix.FD(root.fd), DATABASE_NAME, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
-	if made >= 0 {
-		_ = posix.fchmod(made, transmute(posix.mode_t)u16(0o600))
-		posix.close(made)
+	if mode != .Existing {
+		made := posix.openat(posix.FD(root.fd), DATABASE_NAME, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+		if made >= 0 {
+			chmod := posix.fchmod(made, transmute(posix.mode_t)u16(0o600))
+			closed := posix.close(made)
+			if chmod != .OK || closed != .OK {return nil, .Storage}
+	}
 	}
 	if !private_database(root.fd) {return nil, .Unsafe_Root}
 	full: [MAX_ROOT_BYTES + 64]u8
@@ -223,7 +230,7 @@ open_store :: proc(root: Store_Root) -> (db: rawptr, err: Error) {
 		if db != nil {_ = sqlite3_close(db)}
 		return nil, sql_status(rc)
 	}
-	err = prepare_schema(db)
+	err = prepare_schema(db, mode)
 	if err != .None {
 		_ = sqlite3_close(db)
 		return nil, err
@@ -232,24 +239,34 @@ open_store :: proc(root: Store_Root) -> (db: rawptr, err: Error) {
 }
 
 @(private)
-prepare_schema :: proc(db: rawptr) -> (err: Error) {
+Store_Mode :: enum u8 {Ordinary, Conversation, Existing}
+
+@(private)
+prepare_schema :: proc(db: rawptr, mode: Store_Mode) -> (err: Error) {
 	// PRAGMA busy_timeout returns a row.
 	_ = sql_count(db, "PRAGMA busy_timeout=2000") or_return
 	sql_run(db, "PRAGMA synchronous=FULL") or_return
 	sql_run(db, "PRAGMA fullfsync=ON") or_return
 	sql_run(db, "PRAGMA trusted_schema=OFF") or_return
-	sql_run(db, "BEGIN IMMEDIATE") or_return
+	sql_run(db, "BEGIN" if mode == .Existing else "BEGIN IMMEDIATE") or_return
 	defer if err != .None {_ = sql_run(db, "ROLLBACK")}
 	app := sql_count(db, "PRAGMA application_id") or_return
 	objects := sql_count(db, "SELECT count(*) FROM sqlite_master") or_return
 	schema := SCHEMA
-	if app == 0 && objects == 0 {
+	if app == 0 && objects == 0 && mode != .Existing {
 		sql_run(db, "PRAGMA application_id=1313555283") or_return
 		sql_run(db, SCHEMA) or_return
 	} else {
 		matching := sql_count(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='receipts' AND CAST(sql AS BLOB)=?1", {transmute([]u8)schema}) or_return
-		if app != 1313555283 || objects != 1 || matching != 1 {return .Corrupt}
+		if app != 1313555283 || (objects != 1 && objects != 2) || matching != 1 {return .Corrupt}
+		if objects == 2 {
+			conversations := CONVERSATION_SCHEMA
+			count := sql_count(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='conversations' AND CAST(sql AS BLOB)=?1",
+				{transmute([]u8)conversations}) or_return
+			if count != 1 {return .Corrupt}
+		}
 	}
+	if mode == .Conversation && objects < 2 {sql_run(db, CONVERSATION_SCHEMA) or_return}
 	return sql_run(db, "COMMIT")
 }
 
@@ -306,9 +323,17 @@ seal :: proc(run_id: u64, binding: []u8, row: Row, output: []u8) -> (out: [32]u8
 
 // Insert the reservation. A run ID is used once for ever.
 @(private)
-store_reserve :: proc(db: rawptr, run_id, ticket: u64, binding: []u8) -> (err: Error) {
+store_reserve :: proc(db: rawptr, run_id, ticket: u64, binding: []u8, conversation: ^Conversation = nil) -> (err: Error) {
 	sql_run(db, "BEGIN IMMEDIATE") or_return
 	defer if err != .None {_ = sql_run(db, "ROLLBACK")}
+	if conversation != nil && conversation.source.id.run != 0 {
+		borrowed: [MAX_OUTPUT]u8
+		defer _ = mem.zero_explicit(raw_data(borrowed[:]), len(borrowed))
+		recheck: Conversation_Source
+		defer _ = mem.zero_explicit(&recheck, size_of(recheck))
+		read_conversation(db, conversation.source.id, conversation.scope, binding, borrowed[:], true, &recheck) or_return
+		if recheck != conversation.source {return .Refused}
+	}
 	existing := sql_count(db, "SELECT count(*) FROM receipts WHERE run_id=?1", {i64(run_id)}) or_return
 	if existing != 0 {return .Reused}
 	row := Row{ticket = ticket, phase = .Reserved}
@@ -321,7 +346,7 @@ store_reserve :: proc(db: rawptr, run_id, ticket: u64, binding: []u8) -> (err: E
 
 // Move one row forward. Only the holder of the ticket and binding can.
 @(private)
-store_advance :: proc(db: rawptr, run_id: u64, binding: []u8, from: Stored_Phase, row: Row, output: []u8) -> (err: Error) {
+store_advance :: proc(db: rawptr, run_id: u64, binding: []u8, from: Stored_Phase, row: Row, output: []u8, conversation: ^Conversation = nil) -> (err: Error) {
 	sql_run(db, "BEGIN IMMEDIATE") or_return
 	defer if err != .None {_ = sql_run(db, "ROLLBACK")}
 	digest := seal(run_id, binding, row, output)
@@ -330,12 +355,15 @@ store_advance :: proc(db: rawptr, run_id: u64, binding: []u8, from: Stored_Phase
 	sql_run(db, "UPDATE receipts SET phase=?1,status=?2,issues=?3,output=?4,seal=?5 WHERE run_id=?6 AND ticket=?7 AND binding=?8 AND phase=?9",
 		{i64(row.phase), i64(row.status), i64(row.issues), value, digest[:], i64(run_id), i64(row.ticket), binding, i64(from)}) or_return
 	if sqlite3_changes(db) != 1 {return .Reused}
+	if conversation != nil && row.phase == .Terminal && row.status == .Completed {
+		write_conversation(db, run_id, conversation, digest) or_return
+	}
 	return sql_run(db, "COMMIT")
 }
 
 // Read one row and verify its seal and full binding.
 @(private)
-store_read :: proc(db: rawptr, run_id: u64, binding: []u8, output: []u8) -> (row: Row, err: Error) {
+store_read :: proc(db: rawptr, run_id: u64, binding: []u8, output: []u8, compare_target_only: bool = false, receipt_seal: ^[32]u8 = nil) -> (row: Row, err: Error) {
 	stmt := sql_prepare(db, "SELECT ticket,binding,phase,status,issues,output,seal FROM receipts WHERE run_id=?1", {i64(run_id)}) or_return
 	defer _ = sqlite3_finalize(stmt)
 	if sqlite3_step(stmt) != SQLITE_ROW {return {}, .Corrupt}
@@ -344,12 +372,19 @@ store_read :: proc(db: rawptr, run_id: u64, binding: []u8, output: []u8) -> (row
 	}
 	if sqlite3_column_type(stmt, 1) != SQLITE_BLOB || sqlite3_column_type(stmt, 6) != SQLITE_BLOB {return {}, .Corrupt}
 	n := int(sqlite3_column_bytes(stmt, 1))
-	if n != len(binding) || string((([^]u8)(sqlite3_column_blob(stmt, 1)))[:n]) != string(binding) {return {}, .Corrupt}
+	if n != len(binding) || n < 34 {return {}, .Corrupt}
+	actual := (([^]u8)(sqlite3_column_blob(stmt, 1)))[:n]
+	// Both bindings have a final framed 32-byte input digest. Continuation
+	// compares the pinned target independently of the source call's message.
+	compare := n-34 if compare_target_only else n
+	if string(actual[:compare]) != string(binding[:compare]) {return {}, .Corrupt}
 	phase := sqlite3_column_int64(stmt, 2)
 	status := sqlite3_column_int64(stmt, 3)
 	issues := sqlite3_column_int64(stmt, 4)
 	if phase < 1 || phase > 3 || status < 0 || status > i64(max(decide.Status)) || issues < 0 || issues > 1 {return {}, .Corrupt}
-	row = {ticket = u64(sqlite3_column_int64(stmt, 0)), phase = Stored_Phase(phase), status = decide.Status(status), issues = u32(issues)}
+	ticket := sqlite3_column_int64(stmt, 0)
+	if ticket <= 0 {return {}, .Corrupt}
+	row = {ticket = u64(ticket), phase = Stored_Phase(phase), status = decide.Status(status), issues = u32(issues)}
 	switch sqlite3_column_type(stmt, 5) {
 	case SQLITE_NULL:
 	case SQLITE_BLOB:
@@ -360,8 +395,9 @@ store_read :: proc(db: rawptr, run_id: u64, binding: []u8, output: []u8) -> (row
 	case:
 		return {}, .Corrupt
 	}
-	digest := seal(run_id, binding, row, output[:row.length])
+	digest := seal(run_id, actual, row, output[:row.length])
 	if sqlite3_column_bytes(stmt, 6) != 32 || string((([^]u8)(sqlite3_column_blob(stmt, 6)))[:32]) != string(digest[:]) {return {}, .Corrupt}
 	if sqlite3_step(stmt) != SQLITE_DONE {return {}, .Corrupt}
+	if receipt_seal != nil {receipt_seal^ = digest}
 	return row, .None
 }

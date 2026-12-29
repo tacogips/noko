@@ -7,10 +7,11 @@ package callstep
 
 import "core:crypto"
 import "core:mem"
+import "core:strings"
 import "decide"
 
 // Test failure points. Production passes the zero value.
-Fault :: enum u8 {None, Reserve_Commit, Issue_Commit, Settle_Commit, Damage_Readback}
+Fault :: enum u8 {None, Reserve_Commit, Issue_Commit, Settle_Commit, Damage_Readback, Close_Readback, Reopen_Readback}
 
 Executed :: struct {
 	status:     decide.Status,
@@ -26,6 +27,10 @@ Executor :: struct {
 	now_ms:    proc(ctx: rawptr) -> u64,
 	cancelled: proc(ctx: rawptr) -> bool,
 	run:       proc(ctx: rawptr, remaining_ms: u64, out: []u8) -> Executed,
+	// live retains the verified catalog through logical issue; release_live
+	// releases it on the invocation thread, before any physical dispatch.
+	live:      proc(ctx: rawptr) -> bool,
+	release_live: proc(ctx: rawptr) -> bool,
 }
 
 // facts.elapsed_ms and facts.cancelled are sampled here from the executor.
@@ -36,6 +41,7 @@ Request :: struct {
 	facts:      decide.Facts,
 	started_ms: u64,
 	fault:      Fault,
+	conversation: ^Conversation,
 }
 
 Outcome :: struct {
@@ -47,6 +53,7 @@ Outcome :: struct {
 	length:     int,
 	buffer:     []u8,
 	allocator:  mem.Allocator,
+	execution:  Execution_ID,
 }
 
 output_bytes :: proc(o: ^Outcome) -> []u8 {
@@ -74,7 +81,7 @@ sample :: proc(req: ^Request, ex: Executor) -> decide.Facts {
 
 coordinate :: proc(request: Request, ex: Executor, a: mem.Allocator) -> (o: Outcome, err: Error) {
 	req := request
-	if req.run_id == 0 || req.run_id > u64(max(i64)) || ex.now_ms == nil || ex.cancelled == nil || ex.run == nil {
+	if req.run_id == 0 || req.run_id > u64(max(i64)) || ex.now_ms == nil || ex.cancelled == nil || ex.run == nil || (ex.live == nil) != (ex.release_live == nil) {
 		return {}, .Refused
 	}
 	encoded: [MAX_BINDING_BYTES]u8
@@ -90,6 +97,13 @@ coordinate :: proc(request: Request, ex: Executor, a: mem.Allocator) -> (o: Outc
 		return o, .None
 	}
 	if early != .Issue {return {verdict = early}, .Refused}
+	if ex.live != nil {
+		if !ex.live(ex.ctx) {return {}, .Refused}
+		if !ex.release_live(ex.ctx) {return {}, .Storage}
+	}
+	if c := req.conversation; c != nil && (req.binding.route != .Agent || !scope_matches_owner(req.root,&c.scope)) {
+		return {}, .Refused
+	}
 
 	// All storage exists before any effect.
 	buffer, alloc_err := make([]u8, 2 * MAX_OUTPUT, a)
@@ -104,10 +118,17 @@ coordinate :: proc(request: Request, ex: Executor, a: mem.Allocator) -> (o: Outc
 	for b in random {ticket = ticket << 8 | u64(b)}
 	ticket = max(ticket & u64(max(i64)), 1)
 
-	db := open_store(req.root) or_return
+	held := false
+	defer if held {_ = ex.release_live(ex.ctx)}
+	if ex.live != nil {
+		held = ex.live(ex.ctx)
+		if !held {return o,.Refused}
+	}
+	mode := Store_Mode.Conversation if req.conversation != nil else .Ordinary
+	db := open_store(req.root,mode) or_return
 	defer if db != nil {_ = close_store(db)}
 	if req.fault == .Reserve_Commit {return o, .Storage}
-	store_reserve(db, req.run_id, ticket, identity) or_return
+	store_reserve(db, req.run_id, ticket, identity, req.conversation) or_return
 	state, reserved := decide.reserve({}, req.binding, ticket)
 	if !reserved {return o, .Refused}
 
@@ -121,6 +142,10 @@ coordinate :: proc(request: Request, ex: Executor, a: mem.Allocator) -> (o: Outc
 		if req.fault == .Issue_Commit {return o, .Storage}
 		store_advance(db, req.run_id, identity, .Reserved, {ticket = ticket, phase = .Issued, issues = 1}, nil) or_return
 		from = .Issued
+		if held {
+			held = false
+			if !ex.release_live(ex.ctx) {return o,.Storage}
+		}
 		now := sample(&req, ex)
 		if now.cancelled {
 			executed.status = .Cancelled
@@ -133,8 +158,26 @@ coordinate :: proc(request: Request, ex: Executor, a: mem.Allocator) -> (o: Outc
 		state, joined = decide.join(state, ticket)
 		if !joined {return o, .Refused}
 	case .Cancelled, .Expired:
+		if held {
+			held = false
+			if !ex.release_live(ex.ctx) {return o,.Storage}
+		}
 	case:
 		return o, .Refused
+	}
+
+	if c := req.conversation; c != nil && executed.status == .Completed {
+		id := vendor_id(&c.event)
+		source := vendor_id(&c.source.event)
+		valid := c.issued.run == req.run_id && c.issued.ordinal == req.binding.ordinal &&
+			c.issued.serial > 0 && c.issued.serial <= req.facts.max_steps && id != "" &&
+			(source == "" || id == source) && executed.has_output &&
+			executed.length >= 0 && executed.length <= len(out)
+		if valid {
+			text := string(out[:executed.length])
+			valid = !strings.contains(text,id) && (source == "" || !strings.contains(text,source))
+		}
+		if !valid {executed = {status=.Failed,issues=executed.issues}}
 	}
 
 	after := sample(&req, ex)
@@ -149,23 +192,32 @@ coordinate :: proc(request: Request, ex: Executor, a: mem.Allocator) -> (o: Outc
 		row.has_output, row.length = true, executed.length
 	}
 	if req.fault == .Settle_Commit {return o, .Storage}
-	store_advance(db, req.run_id, identity, from, row, out[:row.length]) or_return
+	store_advance(db, req.run_id, identity, from, row, out[:row.length], req.conversation) or_return
 	if req.fault == .Damage_Readback {
 		sql_run(db, "UPDATE receipts SET status=0") or_return
 	}
 	closing := db
 	db = nil
-	close_store(closing) or_return
+	closed := close_store(closing)
+	if closed != .None {return o,closed}
+	if req.fault == .Close_Readback {return o,.Storage}
 
 	// Report only what a fresh connection reads back.
-	reopened := open_store(req.root) or_return
+	if req.fault == .Reopen_Readback {return o,.Storage}
+	reopened := open_store(req.root,.Existing) or_return
 	db = reopened
 	stored := store_read(db, req.run_id, identity, readback) or_return
 	if stored != row || string(readback[:stored.length]) != string(out[:row.length]) {return o, .Corrupt}
+	if c := req.conversation; c != nil && row.status == .Completed {
+		confirm_conversation(db,c,identity,readback) or_return
+	}
 	closing = db
 	db = nil
 	close_store(closing) or_return
 
+	if c := req.conversation; c != nil && row.status == .Completed {
+		o.execution = c.issued
+	}
 	o.status, o.issues, o.receipted = stored.status, stored.issues, true
 	o.has_output, o.length = stored.has_output, stored.length
 	copy(out, readback[:stored.length])

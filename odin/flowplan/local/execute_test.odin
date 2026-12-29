@@ -658,3 +658,42 @@ execute_multibyte_parameter_prefix :: proc(t: ^testing.T) {
  defer fp.release(&q)
  testing.expect(t, q == nil && err.code == .Missing_Parameter && err.phase == .Resolution)
 }
+
+@(test)
+variant_projects_only_the_bound_ordinal :: proc(t: ^testing.T) {
+ source :: `{"format":"noko-plan-1","id":"r","entryStepId":"seed",
+ "nodes":[{"id":"seed","kind":"literal","text":"seed"},{"id":"a","kind":"agent","promptVariants":{"chosen":{"prompt":"selected"}}}],
+ "steps":[{"id":"seed","nodeId":"seed"},{"id":"chosen","nodeId":"a","input":{"kind":"constant","value":"base"}},
+ {"id":"alias","nodeId":"a","input":{"kind":"constant","value":"alias"}}],
+ "transitions":[{"fromStepId":"seed","target":{"kind":"local","toStepId":"chosen"}},
+ {"fromStepId":"chosen","target":{"kind":"local","toStepId":"alias"}}]}`
+ plan,d := fp.compile(transmute([]u8)string(source),nil,context.allocator)
+ defer fp.release(&plan)
+ if !testing.expect(t,d.code == .None) {return}
+ selection,found := fp.select_prompt_variant(&plan,1,"chosen")
+ if !testing.expect(t,found) {return}
+ seen: [2]bool
+ start :: proc(ctx: rawptr, slot: ^Slot) -> bool {
+  prompts := (^ [2]bool)(ctx)
+  switch slot.effect.ticket.step {
+  case 1: prompts[0] = slot.effect.input == "selected"
+  case 2: prompts[1] = slot.effect.input == "alias"
+  case: return false
+  }
+  complete(slot,.Ok,transmute([]u8)slot.effect.input)
+  return true
+ }
+ join :: proc(ctx: rawptr, slot: ^Slot) {}
+ grant := fr.Grant{executable="/fixture",working_dir="/work",home="/home"}
+ cfg := fr.Run_Config{run_id=5,max_steps=4,deadline_ms=1000,grant=&grant}
+ driver := Driver{ctx=&seen,start=start,join=join,now_ms=no_clock,variant=selection}
+ caps := fp.Capabilities{roles={.Compute,.Assistant},agent=true}
+ result,reason := execute(&plan,caps,cfg,driver,nil,context.allocator)
+ defer fr.run_result_release(&result)
+ testing.expect(t,reason.code == .None && result.code == .None && seen == [2]bool{true,true})
+ testing.expect_value(t,string(fr.result_bytes(&result)),"alias")
+ seen = {}
+ refused,why := execute_step(&plan,2,"",caps,cfg,driver,nil,context.allocator)
+ defer fr.run_result_release(&refused)
+ testing.expect(t,why.code == .Usage && seen == [2]bool{})
+}
