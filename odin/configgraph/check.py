@@ -94,8 +94,7 @@ for mode in check_modes.select(("none", "speed")):
     if built:
         ok, out = run(f"consumer-run-{mode}", [RUN / f"consumer-{mode}"])
         require(ok and "configuration consumer ok" in out, f"consumer-{mode} did not report success")
-ok, out = run("private-probe", ["odin", "build", "tests/graphql_configuration/consumer/private_probe", "-o:none",
-                                f"-out:{RUN}/private-probe"], expect=(1,))
+ok, out = run("private-probe", ["odin", "check", "tests/graphql_configuration/consumer/private_probe"], expect=(1,))
 require(ok and "not exported" in out and "live" in out and "publish" in out,
         "the private probe did not fail with the visibility diagnostic for both names")
 

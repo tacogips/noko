@@ -255,8 +255,8 @@ for source in production:
         require(fixture not in text, f"{source.name} holds the fixture value {fixture}")
 
 # 2. Private helpers stay inaccessible.
-ok, out = run("private-probe", ["odin", "build", "tests/workflow_copy/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
-                                f"-out:{RUN}/probe-private"], expect=(1,))
+ok, out = run("private-probe", ["odin", "check", "tests/workflow_copy/probe_private", "-vet", "-max-error-count:20"],
+              expect=(1,))
 for name in ("walk", "retire", "restore", "remove_empty", "write_file", "Job"):
     require(f"'{name}' is not exported" in out, f"the private probe did not refuse {name}")
 

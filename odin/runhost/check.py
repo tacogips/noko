@@ -394,7 +394,7 @@ def stage_external_visibility():
         probe_import
         + 'main :: proc() { _ = runhost.process_main; _ = runhost.consume_start; _ = runhost.matches_reply }\n')
     good = stage("visibility-public-probe",
-                 ["odin", "build", ok_dir, collection, "-vet", "-o:none", f"-out:{DISPOSABLE}/probe-ok-bin"])
+                 ["odin", "check", ok_dir, collection, "-vet"])
     leak_dir = DISPOSABLE / "probe-leak"
     leak_dir.mkdir(parents=True, exist_ok=True)
     leak_names = ["advance", "deliver", "do_append", "dispatch_one", "drive",
@@ -414,11 +414,10 @@ def stage_external_visibility():
         probe_import
         + 'main :: proc() {\n' + refs + '\n}\n')
     leak_log = WORK / "visibility-leak-probe.log"
-    print(f"== visibility-leak-probe: odin build {leak_dir}", flush=True)
+    print(f"== visibility-leak-probe: odin check {leak_dir}", flush=True)
     with leak_log.open("w") as fh:
-        r = subprocess.run(["odin", "build", str(leak_dir), collection, "-vet", "-o:none",
-                            f"-max-error-count:{len(leak_names) + 1}",
-                            f"-out:{DISPOSABLE}/probe-leak-bin"],
+        r = subprocess.run(["odin", "check", str(leak_dir), collection, "-vet",
+                            f"-max-error-count:{len(leak_names) + 1}"],
                            stdout=fh, stderr=subprocess.STDOUT, env=ENV, cwd=ROOT)
     refused = private_refusals(r.returncode, leak_log.read_text(), leak_names)
     results.append(("visibility-leak-probe", refused, r.returncode, str(leak_log)))

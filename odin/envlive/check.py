@@ -93,8 +93,8 @@ def main():
     deps("consumer", "tests/environment_live/consumer", require=["odin/envlive"], forbid=outer)
     deps("replay", "odin/envlive/replay", require=["odin/envlive"], forbid=outer)
 
-    refused = run("private-probe", ["odin", "build", "tests/environment_live/probe_private", *check_modes.plain(), "-vet",
-                                    "-max-error-count:20", f"-out:{work}/probe-private"], fails=True)
+    refused = run("private-probe", ["odin", "check", "tests/environment_live/probe_private", "-vet",
+                                    "-max-error-count:20"], fails=True)
     for name in ("Slot", "State", "find"):
         if f"'{name}' is not exported by 'live'" not in refused and f"'{name}' is not exported by 'envlive'" not in refused:
             sys.exit(f"private probe failed for another reason: {name}")
