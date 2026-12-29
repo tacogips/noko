@@ -655,6 +655,7 @@ def deep_tree(binary, scratch, name):
 
 def kill_at_deep_cut(env, need, plan):
     child = None
+    barrier_error = None
     with ExitStack() as parent_ends:
         try:
             with ExitStack() as child_ends:
@@ -669,7 +670,10 @@ def kill_at_deep_cut(env, need, plan):
                     env=env.env({"RH_CUT": f"{event_write},{reply_read}", "RH_CUT_ARM": DEEP_CUT}), cwd=env.root,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
                     pass_fds=(event_write, reply_read))
-            ready = wait_for_deep_cut(env.store, child, event_read, time.monotonic() + 600)
+            try:
+                ready = wait_for_deep_cut(env.store, child, event_read, time.monotonic() + 600)
+            except RuntimeError as error:
+                barrier_error = error
         finally:
             # Hold reply_write open without replying until the driver is reaped.
             if child is not None:
@@ -681,6 +685,10 @@ def kill_at_deep_cut(env, need, plan):
                     child.stderr.close()
                     child.wait(timeout=TIMEOUT)
                     raise
+        if barrier_error is not None:
+            raise RuntimeError(
+                f"{barrier_error}; initial driver rc={child.returncode}, out={out!r}, err={err!r}"
+            ) from barrier_error
         if child.returncode != -signal.SIGKILL:
             raise RuntimeError(f"deep sleep cut: expected SIGKILL, got rc={child.returncode}, out={out!r}, err={err!r}")
     return ready

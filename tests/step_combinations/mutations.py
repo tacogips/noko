@@ -116,9 +116,11 @@ CONTROLS = [
     ("U13 a child borrows the endpoint", "odin/runhost/container_host_darwin.odin",
      "s.container.endpoint = owned\n", "delete(owned, s.a)\n\t\ts.container.endpoint = frame.tree.endpoint\n",
      cm.unit("runhost", "a_child_owns_its_endpoint"), "a_child_owns_its_endpoint"),
+    # Without the root endpoint, the child fails before it can reach the sleep
+    # barrier. Require its workflow failure, since a missed cut alone proves nothing.
     ("U14 the root resolves no engine for a callee", AUTHORITY,
      "root_needs := s.calls.frame == nil && .Container in tree_need(s)", "root_needs := false",
-     case("deep"), "deep: each step once"),
+     case("deep"), '"status":"failed","op":"workflow","reason":"child_internal"'),
     ("U15 mixed tree silently acquires a plugin grant", ADMIT,
      "if given == need {return .Granted}",
      "if given == need || need == (Needs{.Command,.Plugin}) && given == (Needs{.Command}) {return .Granted}",
