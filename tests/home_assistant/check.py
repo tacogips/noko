@@ -97,6 +97,11 @@ def stage(root):
     root.mkdir(mode=0o700)
     shutil.copytree(ROOT / "odin", root / "odin")
     (root / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+    connector = root / "odin/connectors/homeassistant/execute.odin"
+    patch(connector, "scratch: mem.Allocator, allocator: mem.Allocator,",
+          "scratch: mem.Allocator, allocator: mem.Allocator, test: ^transport.Test_Setup,")
+    patch(connector, "transport.client_open(&client, {hosts = hosts[:]}, allocator)",
+          "transport.client_open(&client, {hosts = hosts[:], test = test}, allocator)")
     adapter = root / "odin/cmd/noko/home_assistant_darwin.odin"
     shutil.copy(HERE / "fixture_darwin.odin", adapter.with_name("home_assistant_fixture_darwin.odin"))
     patch(adapter, 'import "core:mem"', 'import "core:mem"\nimport "core:crypto/cert_store"')

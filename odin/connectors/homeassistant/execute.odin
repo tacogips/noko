@@ -46,7 +46,6 @@ still_live :: proc(ctx: rawptr) -> bool {
 execute :: proc(
 	view: fp.Home_View, grant: ^Grant, rights: Authority, credentials: Credential_Source,
 	out: []u8, scratch: mem.Allocator, allocator: mem.Allocator,
-	test: ^transport.Test_Setup = nil,
 ) -> (int, Result) {
 	if grant == nil || rights.admission.allowed == nil || rights.cancel == nil ||
 	   credentials.lookup == nil || len(out) == 0 {return 0, .Refused}
@@ -85,7 +84,7 @@ execute :: proc(
 
 	hosts := [1]string{grant.host}
 	client: transport.Client
-	if transport.client_open(&client, {hosts = hosts[:], test = test}, allocator) != .None {return 0, .Failed}
+	if transport.client_open(&client, {hosts = hosts[:]}, allocator) != .None {return 0, .Failed}
 	defer transport.client_close(&client)
 	if !still_live(&live) {return 0, .Stopped}
 	token := credentials.lookup(credentials.ctx, allocator)
