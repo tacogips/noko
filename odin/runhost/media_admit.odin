@@ -1,9 +1,7 @@
 package runhost
 
-import "core:mem"
 import fp "../flowplan"
 import fr "../flowrun"
-import ph "../planhost"
 import sg "../stepgrant"
 import media "../mediacustody"
 
@@ -44,20 +42,6 @@ media_request_ok :: proc(req: Request) -> bool {
 	return media.valid_name(req.media_grant) && step_modes_ok(req) && req.native == {} &&
 	       !req.has_grant && req.grant == {} && !req.commands && !req.state && !req.plugins && !req.containers &&
 	       !req.git.on && !req.workflows && !req.summary && req.selected == nil
-}
-
-@(private)
-admit_media_source :: proc(source: []u8, a: mem.Allocator) -> (Admitted, string) {
-	caps := fp.Capabilities{roles = {.Compute}, kinds = {.Media}}
-	handle, d := ph.open_inputs(source, {}, caps, a)
-	if d.code != .None {return {}, admit_input_code_text(d)}
-	ad, code := admit_finish(handle, caps, a)
-	if code != "" {return {}, code}
-	if _, ok := media_required(&ad.handle, admitted_plan(&ad)); !ok {
-		admitted_release(&ad)
-		return {}, "denied"
-	}
-	return ad, ""
 }
 
 @(private)

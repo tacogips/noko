@@ -144,8 +144,8 @@ media_grant :: proc(document: ^Table, selector: string) -> (Media_Grant, bool) {
 	if value, found := table_get(row, "inputs"); found {
 		inputs, array := value.(^Array)
 		if !array || inputs == nil || len(inputs.items) > len(g.inputs) {return {}, false}
-		for value, i in inputs.items {
-			input, ok := media_input(value)
+		for item, i in inputs.items {
+			input, ok := media_input(item)
 			if !ok {return {}, false}
 			g.inputs[i] = input
 		}

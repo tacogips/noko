@@ -29,6 +29,7 @@ def main(log_path, binary):
         cmd = [
             "odin", "test", str(ROOT / "odin/cmd/noko"), check_modes.tool(),
             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+            "-define:NOKO_MEDIA_PROCESS_FIXTURES=true",
             "-define:ODIN_TEST_NAMES=main.media_cli_speech_restart,main.media_cli_tools_require_positive_observations",
             "-define:ODIN_TEST_THREADS=1", "-keep-executable", f"-out:{binary}",
         ]
