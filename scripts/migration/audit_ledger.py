@@ -825,9 +825,9 @@ def dispatch(sources):
 
 def check_appended_dispatch(sources, routes):
     for root, order, handler in (
-        ("serve", 32, "webcli . process_main"),
-        ("worker", 46, "workerhost . process_main"),
-        ("service", 130, "service_main"),
+        ("serve", 34, "webcli . process_main"),
+        ("worker", 48, "workerhost . process_main"),
+        ("service", 133, "service_main"),
     ):
         spelling = f"noko {root}"
         matches = [i for i, route in enumerate(routes, 1) if spelling in route.paths]
@@ -1103,7 +1103,7 @@ WITNESSES = {
         'hook guide publishes distinct vendor and intake spellings'),
     'hook-refuse': LineWitness('tests/agenthook/check.py', 188, 198, 'bc8f94e2dba7d8c7',
         'strict dry run refuses missing context and leaves receipts untouched'),
-    'gather-case': LineWitness('tests/data_steps/check.py', 222, 235, '45da07c10de47662',
+    'gather-case': LineWitness('tests/data_steps/check.py', 245, 258, '45da07c10de47662',
         'local Gather orders receipts and rejects a changed item'),
     'gather-unit': LineWitness('odin/datastep/gather_test.odin', 33, 60, '70007bcf5f20253d',
         'Gather evaluates runner receipts and rejects inconsistent evidence'),

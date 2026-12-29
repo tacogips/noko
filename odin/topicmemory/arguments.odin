@@ -34,4 +34,3 @@ Grant_Request :: struct {
 	topic: tp.Topic_ID,
 	revision: tp.Revision,
 }
-

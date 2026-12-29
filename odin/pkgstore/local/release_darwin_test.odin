@@ -66,4 +66,3 @@ registry_fault_cases :: proc(t: ^testing.T) {
 	testing.expectf(t, out.code == 0 && control.calls == 1, "clean registry release: %d %s", out.code, out.err)
 	testing.expect(t, exists(store_file(f, "release")))
 }
-
