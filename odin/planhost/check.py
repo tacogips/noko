@@ -305,14 +305,13 @@ class Check:
         base = work / "odin" / "planhost"
         work.mkdir(parents=True, exist_ok=True)
         (work / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
-        # Copy the full replay closure (replay now drives
-        # flowplan/local.execute through flowrun): planhost, flowplan
-        # (incl. local), flowrun, flowcore, flowgraph, adapter and profilemodels,
-        # non-test sources only, preserving directory shape.
+        # Copy non-test sources in the replay dependency closure, preserving
+        # the layout for relative imports. Replay drives flowplan/local through
+        # flowrun and compiles flowplan's command projection support.
         originals = {}
         for sub in ("planhost", "flowplan", "flowrun", "flowcore", "flowgraph", "adapter", "profilemodels", "agentaccess",
                     "agentpolicy", "httpgrant", "httpturns", "turnprofile", "datastep",
-                    "statestep", "cachepolicy"):
+                    "statestep", "cachepolicy", "stdoutprojection"):
             for path in sorted((ROOT / "odin" / sub).rglob("*.odin")):
                 if path.name.endswith("_test.odin"):
                     continue
