@@ -4772,6 +4772,41 @@ each_stored_kind_has_a_title :: proc(t: ^testing.T) {
 		testing.expectf(t, kind_title(shown) != "", "%v has no title", kind)
 		testing.expectf(t, (kind_title(shown) == "Text") == (kind == .Literal), "%v is shown as %s", kind, kind_title(shown))
 	}
+
+	source: string : `{
+		"format": "noko-plan-2", "id": "readpage", "entryStepId": "start",
+		"nodes": [
+			{"id": "seed", "kind": "literal", "text": "hi"},
+			{"id": "page", "kind": "native", "native": {"op": "public.page", "url": "https://example.org/", "timeoutMs": 1000}}
+		],
+		"steps": [{"id": "start", "nodeId": "seed"}, {"id": "fetch", "nodeId": "page"}],
+		"transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "fetch"}}]
+	}`
+	kept, scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&kept) == nil) {return}
+	defer virtual.arena_destroy(&kept)
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+	graph: Graph
+	if !testing.expect(t, graph_build(&graph, transmute([]u8)source, virtual.arena_allocator(&kept), virtual.arena_allocator(&scratch))) {return}
+	virtual.arena_free_all(&scratch)
+
+	testing.expect_value(t, graph.entry, 0)
+	testing.expect_value(t, graph.problem, "")
+	testing.expect_value(t, graph.world, flowcanvas.Size{w = 528, h = 144})
+	if !testing.expect_value(t, len(graph.edges), 1) {return}
+	testing.expect_value(t, graph.edges[0], flowcanvas.Edge{from = 0, to = 1, back = false})
+	if !testing.expect_value(t, len(graph.steps), 2) {return}
+	start, fetch := graph.steps[0], graph.steps[1]
+	testing.expect_value(t, start, Step{name = "start", kind = .Text, part = .Plain, place = {layer = 0, row = 0, x = 40, y = 40}})
+	testing.expect_value(t, fetch, Step{name = "fetch", kind = .Native, part = .Plain, place = {layer = 1, row = 0, x = 312, y = 40}})
+	testing.expect_value(t, kind_title(start.kind), "Text")
+	testing.expect_value(t, kind_title(fetch.kind), "Native")
+	for dark in ([2]bool{false, true}) {
+		theme := appshell.theme_for(dark)
+		testing.expect_value(t, kind_color(&theme, start.kind), theme.emerald)
+		testing.expect_value(t, kind_color(&theme, fetch.kind), theme.amber)
+	}
 }
 
 // An arrow at an end of either list brings its row back into view without

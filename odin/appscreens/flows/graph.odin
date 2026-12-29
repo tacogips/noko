@@ -27,6 +27,7 @@ step_kind :: proc(node: fp.Node_View) -> Step_Kind {
 	case .Plugin: return .Plugin
 	case .Workflow: return .Workflow
 	case .Git: return .Git
+	case .Native: return .Native
 	case .Agent: return .Reviewer if node.role == .Reviewer else .Agent
 	}
 	return .Text
