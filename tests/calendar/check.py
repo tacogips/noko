@@ -9,6 +9,8 @@ written by hand from the design, RFC 3986 and the wire tests of the Rust
 version. Every secret starts with "canary-"; none may reach output or a file
 other than the credential record. The TLS servers listen on 127.0.0.1 only.
 """
+from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -188,9 +190,14 @@ def error_of(err):
     return json.loads(lines[0])["error"]
 
 
-def failure(err, code, message, what):
+def failure(err, code, message, what, *, pauses_matched=None):
     error = error_of(err)
-    same((error["code"], error["message"]), (code, message), what)
+    pair = (error["code"], error["message"])
+    if pauses_matched is not None:
+        category = next((label for known, label in NOT_REACHED_PAIRS if pair == known), "other")
+        pauses = "matched" if pauses_matched else "mismatched"
+        what = f"{what} ({category}, pauses {pauses})"
+    same(pair, (code, message), what)
 
 
 def paths(server):
@@ -449,21 +456,53 @@ def answer_unread(c):
     same(out, big.decode() + "\n", "65536 bytes")
 
 
+CONNECT_FAILURE = "Google was not reached (connection failed). Nothing was changed."
+TIMEOUT_FAILURE = "Google was not reached (timeout). Nothing was changed."
+CERTIFICATE_FAILURE = "Google was not reached (certificate validation failed). Nothing was changed."
+NOT_REACHED_PAIRS = (
+    (("TEMPORARY", CONNECT_FAILURE), "connect"),
+    (("TEMPORARY", TIMEOUT_FAILURE), "timeout"),
+    (("TEMPORARY", CERTIFICATE_FAILURE), "certificate"),
+)
+
+
+@contextmanager
+def refused_port():
+    # The established client holds its port against ordinary allocation. A
+    # fresh connection has a different tuple and finds no listener there.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            client.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            client.connect(listener.getsockname())
+            peer, _ = listener.accept()
+            with peer:
+                listener.close()
+                yield client.getsockname()[1]
+
+
+def require_refused(port, what):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(2)
+        require(probe.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED, what)
+
+
 def not_reached(c):
     c.put()
-    # Bound but not listening: connections are refused, and no other case can
-    # take the port while the command runs.
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", 0))
-        port = taken.getsockname()[1]
-        _, err = c.noko(port, *CREATE, code=5)
-        failure(err, "TEMPORARY", "Google was not reached (connection failed). Nothing was changed.", "closed port")
-        same(c.pauses(), [500, 1000, 2000], "three retries")
+    with refused_port() as port:
+        require_refused(port, "closed port before command")
+        _, err = c.noko(port, *CREATE, code=5, expected_api_dials=4)
+        require_refused(port, "closed port after command")
+        pauses = c.pauses()
+        retries = [500, 1000, 2000]
+        failure(err, "TEMPORARY", CONNECT_FAILURE, "closed port", pauses_matched=pauses == retries)
+        same(pauses, retries, "three retries")
     api = c.api(leaf="wrong_san")
-    _, err = c.noko(api, *CREATE, code=5)
-    failure(err, "TEMPORARY", "Google was not reached (certificate validation failed). Nothing was changed.",
-            "wrong certificate")
-    same((c.pauses(), api.requests), ([], []), "no retry and no request")
+    _, err = c.noko(api, *CREATE, code=5, expected_api_dials=1)
+    pauses = c.pauses()
+    failure(err, "TEMPORARY", CERTIFICATE_FAILURE, "wrong certificate", pauses_matched=pauses == [])
+    same((pauses, api.requests), ([], []), "no retry and no request")
 
 
 def switched_sign_in(c):
