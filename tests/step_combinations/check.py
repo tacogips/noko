@@ -12,6 +12,7 @@
 The seals are computed by vectors.py. Every HOME, store, repository and state
 directory is private, the engine and the agent are fakes and the only git remote
 is a local directory."""
+from contextlib import ExitStack
 import errno
 import hashlib
 import importlib.util
@@ -20,7 +21,9 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -355,6 +358,51 @@ def wait_for_deep_bindings(store, child, end):
     return None
 
 
+DEEP_CUT = "cut_after_receipt/dispatch/7"
+
+
+def wait_for_deep_cut(store, child, event_read, end):
+    try:
+        ready = wait_for_deep_bindings(store, child, end)
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"initial deep bindings: {error}") from error
+    if ready is None:
+        raise RuntimeError(f"initial deep bindings: no complete sample before exit or deadline (rc={child.poll()})")
+
+    # Root literal/data/call and middle literal/call are dispatches 1–5.
+    # The leaf literal is 6. Its completion is leaf revision 4, then sleep
+    # reserves at 5 and dispatches at 6 with leaf attempt 2.
+    expected = f"ready {child.pid} {DEEP_CUT.replace('/', ' ')} 2 6".encode("ascii").ljust(127) + b"\n"
+    frame = b""
+    while len(frame) < len(expected):
+        remaining = end - time.monotonic()
+        try:
+            if remaining <= 0 or not select.select([event_read], [], [], remaining)[0]:
+                raise RuntimeError(f"deep sleep cut: deadline waiting for frame after bindings, got {frame!r}")
+            chunk = os.read(event_read, len(expected) - len(frame))
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"deep sleep cut: reading frame after {frame!r}: {error}") from error
+        if not chunk:
+            raise RuntimeError(f"deep sleep cut: EOF after {frame!r} (rc={child.poll()})")
+        frame += chunk
+
+    if frame != expected:
+        raise RuntimeError(f"deep sleep cut: frame {frame!r}, expected {expected!r}")
+    rc = child.poll()
+    if rc is not None or time.monotonic() >= end:
+        raise RuntimeError(f"deep sleep cut: exit or deadline after reading {frame!r} (rc={rc})")
+    try:
+        current = live_bindings(store, ready)
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"deep bindings at sleep cut: {error}") from error
+    if current != ready:
+        raise RuntimeError(f"deep bindings at sleep cut: sampled {sorted(ready)}, observed {sorted(current)}")
+    rc = child.poll()
+    if rc is not None or time.monotonic() >= end:
+        raise RuntimeError(f"deep sleep cut: exit or deadline after rechecking bindings (rc={rc})")
+    return ready
+
+
 def stopped_deep_problems(stored, ready, seal):
     """Check the full snapshot against the live sample and independent grant."""
     literal = {key: data for key, data in stored.items() if key.rsplit("/", 1)[-1] == "binding"}
@@ -596,41 +644,82 @@ def deep_tree(binary, scratch, name):
                chain("deep", [literal("v", "{}"), sleep_node(ms=8000), data_node(), plugin_node(), container_node()]))
     need = {"plugin", "container"}
     plan = env.write(chain("t", [literal("s", "{}"), data_node(), call("w", "mid")]))
-    child = subprocess.Popen(env.argv("run", [*env.options(need, calls=True), plan]), env=env.env(None), cwd=env.root,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
-        ready = wait_for_deep_bindings(env.store, child, time.monotonic() + 600)
-        expect(ready is not None, name + ": all three bindings appeared before child exit and deadline")
-        if ready is not None:
-            time.sleep(1)
-            expect(child.poll() is None, name + ": the grandchild is sleeping")
-    finally:
-        child.kill()
-        child.communicate(timeout=TIMEOUT)
+        ready = kill_at_deep_cut(env, need, plan)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        expect(False, f"{name}: initial driver cut failed: {error}")
+        env.close(name)
+        ready = None
     return env, need, ready
+
+
+def kill_at_deep_cut(env, need, plan):
+    child = None
+    with ExitStack() as parent_ends:
+        try:
+            with ExitStack() as child_ends:
+                event_read, event_write = os.pipe()
+                parent_ends.callback(os.close, event_read)
+                child_ends.callback(os.close, event_write)
+                reply_read, reply_write = os.pipe()
+                child_ends.callback(os.close, reply_read)
+                parent_ends.callback(os.close, reply_write)
+                child = subprocess.Popen(
+                    env.argv("run", [*env.options(need, calls=True), plan]),
+                    env=env.env({"RH_CUT": f"{event_write},{reply_read}", "RH_CUT_ARM": DEEP_CUT}), cwd=env.root,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+                    pass_fds=(event_write, reply_read))
+            ready = wait_for_deep_cut(env.store, child, event_read, time.monotonic() + 600)
+        finally:
+            # Hold reply_write open without replying until the driver is reaped.
+            if child is not None:
+                child.kill()
+                try:
+                    out, err = child.communicate(timeout=TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    child.stdout.close()
+                    child.stderr.close()
+                    child.wait(timeout=TIMEOUT)
+                    raise
+        if child.returncode != -signal.SIGKILL:
+            raise RuntimeError(f"deep sleep cut: expected SIGKILL, got rc={child.returncode}, out={out!r}, err={err!r}")
+    return ready
+
+
+def check_deep_marks(env, count, what):
+    marks = env.marks()
+    expect(marks["plugin"] == count and marks["container"] == count, f"{what} {marks!r}")
 
 
 def case_deep(binary, scratch):
     env, need, ready = deep_tree(binary, scratch, "deep")
+    if ready is None:
+        return
     stored = env.snapshot()
     check_stopped_deep(env, need, stored, ready, "deep")
+    check_deep_marks(env, 0, "deep: no effects at the cut")
     refused(env, env.call("resume", *env.options(need), env=OTHER_ENDPOINT), "denied", "deep: another endpoint")
     expect(env.snapshot() == stored, "deep: the refusal at the root writes nothing")
+    check_deep_marks(env, 0, "deep: no effects after denial")
     succeeded(env.call("resume", *env.options(need)), "deep resume")
-    marks = env.marks()
-    expect(marks["plugin"] == 1 and marks["container"] == 1, "deep: each step once %r" % marks)
+    check_deep_marks(env, 1, "deep: each step once")
     env.close("deep")
 
 
 def case_changed(binary, scratch):
     env, need, ready = deep_tree(binary, scratch, "changed")
+    if ready is None:
+        return
     stored = env.snapshot()
     check_stopped_deep(env, need, stored, ready, "changed")
+    check_deep_marks(env, 0, "changed: no effects at the cut")
     plug.install(env.user, "demo", PLUGIN_SCRIPT + " # changed")
     refused(env, env.call("resume", *env.options(need)), "denied", "a plugin changed in a grandchild")
     expect(env.snapshot() == stored, "changed: nothing is written")
+    check_deep_marks(env, 0, "changed: no effects after denial")
     plug.install(env.user, "demo", PLUGIN_SCRIPT)
     succeeded(env.call("resume", *env.options(need)), "changed: restored")
+    check_deep_marks(env, 1, "changed: each step once")
     env.close("changed")
 
 
@@ -797,6 +886,72 @@ def records(driver, scratch):
         env.close(name)
 
 
+def pure_deep_cut(store, full, leaf_binding):
+    def padded(text):
+        return text.ljust(127) + b"\n"
+
+    frame = padded(b"ready 123 cut_after_receipt dispatch 7 2 6")
+
+    def probe(label, chunks, problem=None, *, final_time=0, final_rc=None, after_last_read=None):
+        now, rc = 0, None
+        pending = iter(chunks)
+        ready_chunks = len(chunks)
+
+        def readable(readers, _writers, _errors, timeout):
+            nonlocal now
+            if ready_chunks:
+                return readers, [], []
+            now += timeout
+            return [], [], []
+
+        def read(_fd, count):
+            nonlocal ready_chunks, now, rc
+            chunk = next(pending)
+            ready_chunks -= 1
+            if not ready_chunks:
+                now, rc = final_time, final_rc
+                if after_last_read is not None:
+                    after_last_read()
+            if isinstance(chunk, OSError):
+                raise chunk
+            if len(chunk) > count:
+                raise AssertionError(f"read of {count} bytes cannot return {len(chunk)}")
+            return chunk
+
+        child = SimpleNamespace(pid=123, poll=lambda: rc)
+        with patch.object(time, "monotonic", lambda: now), patch.object(select, "select", readable), \
+                patch.object(os, "read", read):
+            try:
+                ready = wait_for_deep_cut(store, child, 11, 1)
+            except RuntimeError as error:
+                expect(problem is not None and problem in str(error), f"deep cut: {label}: {error}")
+            else:
+                expect(problem is None and ready == full and ready_chunks == 0, f"deep cut: {label}")
+
+    probe("complete bindings without a frame", [], "deadline waiting for frame")
+    for label, wrong in (
+            ("earlier leaf literal", padded(b"ready 123 cut_after_receipt dispatch 6 1 3")),
+            ("wrong PID", padded(b"ready 124 cut_after_receipt dispatch 7 2 6")),
+            ("wrong point", padded(b"ready 123 cut_before_append dispatch 7 2 6")),
+            ("wrong op", padded(b"ready 123 cut_after_receipt completion 7 2 6")),
+            ("wrong occurrence", padded(b"ready 123 cut_after_receipt dispatch 6 2 6")),
+            ("wrong attempt", padded(b"ready 123 cut_after_receipt dispatch 7 1 6")),
+            ("wrong revision", padded(b"ready 123 cut_after_receipt dispatch 7 2 5")),
+            ("bad padding", frame[:-2] + b"\t\n")):
+        probe(label, [wrong], "expected")
+    probe("truncated frame followed by EOF", [frame[:-1], b""], "EOF")
+    probe("read error", [frame[:10], OSError(errno.EIO, "fixture read error")], "fixture read error")
+    probe("exit during the last read", [frame[:10], frame[10:]], "rc=42", final_rc=42)
+    probe("deadline during the last read", [frame[:10], frame[10:]], "deadline after reading", final_time=1)
+    probe("fragmented frame with stable bindings", [frame[:10], frame[10:127], frame[127:]])
+    good = leaf_binding.read_bytes()
+    try:
+        probe("binding lost during the wait", [frame], "completed binding disappeared",
+              after_last_read=leaf_binding.unlink)
+    finally:
+        leaf_binding.write_bytes(good)
+
+
 def pure_deep_poll(scratch):
     with tempfile.TemporaryDirectory(prefix="binding-poll.", dir=scratch) as fixture:
         store = Path(fixture) / "store"
@@ -943,6 +1098,7 @@ def pure_deep_poll(scratch):
             expect(False, "deep poll: the binding symlink was followed")
         leaf_binding.unlink()
         leaf_binding.write_bytes(good)
+        pure_deep_cut(store, full, leaf_binding)
 
         (root / "callees").write_bytes(callees)
         for name, parent, run_id in ((middle_name, bytes(16), 8), (leaf_name, bytes.fromhex(middle_name), 9)):
