@@ -23,6 +23,7 @@ import json
 import os
 import re
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -199,8 +200,8 @@ def spawn(bin_path, argv):
     return p
 
 
-def run(bin_path, argv, timeout=180):
-    r = subprocess.run([bin_path, *argv], capture_output=True, timeout=timeout, env=ENV)
+def run(bin_path, argv, timeout=180, *, cwd=None, env=ENV):
+    r = subprocess.run([bin_path, *argv], capture_output=True, timeout=timeout, cwd=cwd, env=env)
     return r.returncode, r.stdout, r.stderr
 
 
@@ -334,6 +335,46 @@ def reject_sources():
     return r
 
 
+def snapshot(root):
+    """Capture the fixture tree without following symlinks."""
+    entries = {}
+
+    def visit(directory):
+        for path in directory.iterdir():
+            kind = stat.S_IFMT(path.lstat().st_mode)
+            content = None
+            if kind == stat.S_IFLNK:
+                content = os.readlink(path)
+            elif kind == stat.S_IFREG:
+                content = path.read_bytes()
+            elif kind == stat.S_IFDIR:
+                visit(path)
+            entries[path.relative_to(root)] = (kind, content)
+
+    visit(root)
+    return entries
+
+
+def validate_positional_rejects():
+    cases = {
+        "does-not-exist": (1, b"", b"noko: workflow description: catalog unavailable\n"),
+        "a..b": (2, b"", b"noko: workflow: usage\n"),
+    }
+    for mode, b in BINS.items():
+        for operand, want in cases.items():
+            with tempfile.TemporaryDirectory(prefix="validate-positional-", dir=WORK) as directory:
+                root = Path(directory)
+                home, cwd, tmp = (root / name for name in ("home", "wd", "tmp"))
+                for path in (home, cwd, tmp):
+                    path.mkdir(mode=0o700)
+                env = {**ENV, "HOME": str(home), "TMPDIR": str(tmp), "TMP": str(tmp), "TEMP": str(tmp)}
+                before = snapshot(root)
+                got = run(b, ["workflow", "validate", operand], cwd=cwd, env=env)
+                after = snapshot(root)
+                expect(mode, f"validate {operand}", got, want)
+                check(after == before, f"[{mode}] validate {operand} writes nothing")
+
+
 def case_validate_rejects():
     for name, src in reject_sources().items():
         outs = {}
@@ -348,11 +389,8 @@ def case_validate_rejects():
             outs[mode] = err
         if len(outs) > 1:
             check(outs.get("debug") == outs.get("speed"), f"validate reject {name}: same diagnostic in {check_modes.describe(outs)}")
-    # The largest accepted operand and a malformed vs usage argv.
     validate_shape("item-4096", plan(["x" * MAX_TEXT]))
-    for mode, b in BINS.items():
-        code, out, err = run(b, ["workflow", "validate", "does-not-exist"])
-        check(code == 2 and out == b"" and err == b"noko: workflow: usage\n", f"[{mode}] validate positional is usage: {code} {err!r}")
+    validate_positional_rejects()
 
 
 # --- pass-worker runs -----------------------------------------------------------
