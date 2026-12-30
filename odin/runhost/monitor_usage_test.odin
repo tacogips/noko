@@ -9,6 +9,7 @@ import fr "../flowrun"
 import rc "../recovery"
 import rp "../runprogress"
 import rs "../runstate"
+import "core:sync"
 import "core:testing"
 
 @(private = "file")
@@ -73,8 +74,8 @@ monitor_usage_binding_refuses_stale_owner_and_reused_slot :: proc(t: ^testing.T)
 	defer free(other)
 	s.mon = mon
 	s.token = 11
-	job.token = 3
-	other.token = 3
+	sync.atomic_store(&job.token, 3)
+	sync.atomic_store(&other.token, 3)
 	env := Envelope{slot_generation = 2, owner_token = 11, key = usage_key(1)}
 	s.slots[0].in_use = true
 	mon.live.slot, mon.live.job, mon.live.token, mon.live.env = 0, job, 3, env
@@ -91,9 +92,9 @@ monitor_usage_binding_refuses_stale_owner_and_reused_slot :: proc(t: ^testing.T)
 	testing.expect(t, !mon_usage_bound(s, 0, job, stale))
 	testing.expect(t, !mon_usage_bound(s, 0, other, env))
 	testing.expect(t, !mon_usage_bound(s, 1, job, env))
-	job.token = 4 // the slot was begun again
+	sync.atomic_store(&job.token, 4) // the slot was begun again
 	testing.expect(t, !mon_usage_bound(s, 0, job, env))
-	job.token = 3
+	sync.atomic_store(&job.token, 3)
 	s.slots[0].in_use = false
 	testing.expect(t, !mon_usage_bound(s, 0, job, env))
 }
@@ -113,7 +114,7 @@ monitor_usage_capture_checks_route_and_forced_stop :: proc(t: ^testing.T) {
 	s.grant.route = .Claude_Code
 	env := Envelope{key = usage_key(1)}
 	job.owner = rn
-	job.done = 1
+	sync.atomic_store(&job.done, 1)
 	job.verified = true
 	job.status = .Ok
 	job.n = copy(job.out[:], "ok")
@@ -148,7 +149,7 @@ monitor_usage_capture_checks_route_and_forced_stop :: proc(t: ^testing.T) {
 	job.usage.valid = true
 
 	// A forced drain gives no cost authority. The definite end is unreported.
-	job.stop_state = u32(fr.Job_Stop.Forced)
+	sync.atomic_store(&job.stop_state, u32(fr.Job_Stop.Forced))
 	mon_usage_capture(s, job, env, mapped, true, true)
 	testing.expect(t, mon.report.armed && !mon.report.defect && mon.report.cost == rc.Cost{})
 	monitor_usage_checks_existing_only(t)
