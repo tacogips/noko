@@ -9,6 +9,7 @@ package flowrun
 // only inspects the per-job grant bindings and then drains the pool.
 
 import "base:intrinsics"
+import "core:sync"
 import "core:testing"
 import "core:os"
 import "core:fmt"
@@ -132,7 +133,7 @@ agent_worker_rejects_missing_authority :: proc(t: ^testing.T) {
 	missing_owner: Job
 	rec := Agent_Rec{job = &missing_owner, grant = &valid}
 	agent_job_run(&rec)
-	testing.expect(t, missing_owner.done == 1 && missing_owner.status == .Internal && missing_owner.n == 0)
+	testing.expect(t, sync.atomic_load(&missing_owner.done) == 1 && missing_owner.status == .Internal && missing_owner.n == 0)
 
 	no_clock, clock_err := new(Runner)
 	testing.expect(t, clock_err == nil && no_clock != nil)
@@ -141,7 +142,7 @@ agent_worker_rejects_missing_authority :: proc(t: ^testing.T) {
 	missing_clock := Job{owner = no_clock}
 	rec = Agent_Rec{job = &missing_clock, grant = &valid}
 	agent_job_run(&rec)
-	testing.expect(t, missing_clock.done == 1 && missing_clock.status == .Internal && missing_clock.n == 0)
+	testing.expect(t, sync.atomic_load(&missing_clock.done) == 1 && missing_clock.status == .Internal && missing_clock.n == 0)
 
 	for invalid in ([?]Grant{
 		{executable = "relative", working_dir = "/tmp", home = "/tmp", model = "model"},
@@ -152,19 +153,19 @@ agent_worker_rejects_missing_authority :: proc(t: ^testing.T) {
 		g := invalid
 		rec = Agent_Rec{job = &job, grant = &g}
 		agent_job_run(&rec)
-		testing.expect(t, job.done == 1 && job.status == .Internal && job.n == 0)
+		testing.expect(t, sync.atomic_load(&job.done) == 1 && job.status == .Internal && job.n == 0)
 	}
-	owner.stop = 1
+	sync.atomic_store(&owner.stop, 1)
 	cancelled := Job{owner = owner}
 	rec = Agent_Rec{job = &cancelled, grant = &valid}
 	agent_job_run(&rec)
-	testing.expect(t, cancelled.done == 1 && cancelled.status == .Cancelled && cancelled.n == 0)
-	owner.stop = 0
+	testing.expect(t, sync.atomic_load(&cancelled.done) == 1 && cancelled.status == .Cancelled && cancelled.n == 0)
+	sync.atomic_store(&owner.stop, 0)
 	owner.start_ms = 90
 	expired := Job{owner = owner}
 	rec = Agent_Rec{job = &expired, grant = &valid}
 	agent_job_run(&rec)
-	testing.expect(t, expired.done == 1 && expired.status == .Timed_Out && expired.n == 0)
+	testing.expect(t, sync.atomic_load(&expired.done) == 1 && expired.status == .Timed_Out && expired.n == 0)
 }
 
 Worker_Publication :: struct {
@@ -252,7 +253,7 @@ pool_deadline_and_invalid_grant_never_launch :: proc(t: ^testing.T) {
 	job, started := effect_pool_begin(pool, eff, &grant)
 	if !testing.expect(t, started && job != nil) { return }
 	effect_pool_join(pool, job)
-	testing.expect(t, job.handle == nil && job.done == 1 && job.status == .Timed_Out && job.n == 0)
+	testing.expect(t, job.handle == nil && sync.atomic_load(&job.done) == 1 && job.status == .Timed_Out && job.n == 0)
 	data, exists := os.read_entire_file(marker, context.allocator)
 	testing.expect(t, exists != nil)
 	if data != nil { delete(data) }
@@ -402,7 +403,7 @@ a_pool_worker_is_started_and_joined_once :: proc(t: ^testing.T) {
 		job^ = ready
 		if !testing.expect(t, host_start(&rc, job)) {return}
 		host_join(&rc, job)
-		testing.expect(t, job.handle == nil && job.done == 1 && probe.runs == round)
+		testing.expect(t, job.handle == nil && sync.atomic_load(&job.done) == 1 && probe.runs == round)
 		host_join(&rc, job) // nothing left to join
 	}
 

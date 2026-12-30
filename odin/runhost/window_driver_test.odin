@@ -11,6 +11,7 @@ import "base:intrinsics"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
+import "core:sync"
 import "core:testing"
 import local "../flowplan/local"
 import fr "../flowrun"
@@ -166,7 +167,8 @@ wd_session :: proc(t: ^testing.T, fx: ^Wd_Fix, create: bool) -> bool {
 @(private = "file")
 wd_make :: proc(t: ^testing.T, items: string, c: int, agent: bool, limit: u32 = fr.MAX_BUDGET) -> ^Wd_Fix {
 	fx := new(Wd_Fix)
-	fx.agent, fx.now, fx.limit = agent, 1000, limit
+	fx.agent, fx.limit = agent, limit
+	sync.atomic_store(&fx.now, 1000)
 	cc := "1" if c == 1 else "2"
 	worker := WD_AGENT if agent else WD_PASS
 	doc, derr := strings.concatenate([]string{WD_A, worker, WD_B, items, `],"concurrency":`, cc, `,"window":true}}}]}`})

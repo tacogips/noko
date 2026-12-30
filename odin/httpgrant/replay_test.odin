@@ -33,6 +33,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "../adapter"
 import policy "../agentpolicy"
@@ -476,9 +477,9 @@ rp_entry_view :: proc(rp: ^Rp, e: ^Entry, k: int, out: ^Rp_Entry) {
 	// A latched stop of a key that has not charged. A charged settlement has
 	// consumed it and reports it as the cause.
 	out.pending = "none"
-	if e.control.revoked != 0 {
+	if sync.atomic_load(&e.control.revoked) != 0 {
 		out.pending = "revoked"
-	} else if e.control.cancelled != 0 {
+	} else if sync.atomic_load(&e.control.cancelled) != 0 {
 		out.pending = "cancelled"
 	}
 	if e.state == .Settled && e.outcome.charged {
