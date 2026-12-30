@@ -37,7 +37,9 @@ if pkg == "runstate":
                 "--forbid", "odin/cmd", "--forbid", "vendor/raven"],
         deps + [path + "/replay", "--require", path, "--require", "vendor/raven/quint-odin"],
     ])
-for mode in ("none", "speed"):
+sys.path.insert(0, str(Path("scripts").resolve()))
+import check_modes
+for mode in check_modes.select(("none", "speed")):
     commands.append(["odin", "test", path, "-vet", "-o:" + mode,
                      "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                      "-out:" + str(evidence / mode)])
@@ -79,7 +81,9 @@ def verify(out):
         is_audit = command is audit
         print(command, file=out, flush=True)
         try:
-            result = subprocess.run(["mise", "exec", "--", *command], stdout=out,
+            prefix = (["python", "-B", "scripts/migration/formal.py"]
+                      if command[:2] == [".raven/raven", "quint"] or command[0] == "quint" else [])
+            result = subprocess.run(["mise", "exec", "--", *prefix, *command], stdout=out,
                                     stderr=subprocess.STDOUT, env=dict(os.environ, MISE_JOBS="1",
                                     RAVEN_RUNNER=path + "/replay"))
             status = result.returncode

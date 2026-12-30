@@ -3,7 +3,7 @@
 
 Each round runs the workflow noko-completion-plan, then noko-completion-slice for
 every planned slice in its own copy of the checkout, merges what was accepted and
-runs the checks again. Only a plan that its gate accepts as complete ends the loop.
+runs the complete suite only on a nominated final candidate. Only a plan that its gate accepts as complete ends the loop.
 All state is under .raven/completion. A stopped run continues where it was.
 """
 import argparse
@@ -529,7 +529,7 @@ def check_round(state, plan, number):
     folder.mkdir(parents=True, exist_ok=True)
     path = Path(tempfile.mkdtemp(prefix="integration.", dir=folder)) / "report.json"
     say(f"round {number}: {len(graph['known'])} known check roots, {len(graph['missing'])} missing")
-    command = ["mise", "exec", "--", "python", "-B", "scripts/migration/run_checks.py", "--jobs", "4",
+    command = ["mise", "exec", "--", "python", "-B", "scripts/migration/run_checks.py", "--jobs", "2",
                "--integration", head, "--report", str(path)]
     for name in graph["missing"]:
         command += ["--missing", name]
@@ -569,6 +569,50 @@ def check_round(state, plan, number):
         state.pop("suiteReport", None)
     state.update(checks=str(partial_path), knownFailures=terminal["failed"])
     say(f"round {number}: {len(state['knownFailures'])} checks fail")
+
+
+def final_candidate(state, number):
+    """Run the full dependency graph once, then only the test body."""
+    import run_checks as checks
+    head = git("rev-parse", "HEAD")
+    if git("status", "--porcelain"):
+        raise RuntimeError("final candidate must be clean")
+    if state.get("finalAttempt") == head:
+        raise RuntimeError("final candidate already tested, inspect its evidence")
+    import formal
+    formal.ensure_ready(ROOT / ".raven/raven")
+    table = checks.tasks()
+    covered = set(sum(checks.closure(table, checks.complete(table)), []))
+    missing = set(checks.needs(table, "test")) - covered
+    if missing:
+        raise RuntimeError(f"uncovered test dependencies: {sorted(missing)}")
+    state["finalAttempt"] = head
+    state.pop("testBody", None)
+    save(WORK / "state.json", state)
+    check_round(state, {"slices": []}, number)
+    if state.get("knownFailures") or not state.get("suite"):
+        return
+    log = WORK / f"round-{number}" / "test-body.log"
+    root = subprocess.check_output([sys.executable, "-B", "scripts/odin_paths.py"], cwd=ROOT, text=True).strip()
+    with checks.pool.Control() as control, checks.checkout_owner(control), checks.take_slot(control), \
+            tempfile.TemporaryDirectory(dir=root, prefix="run.") as tmp, log.open("wb") as out:
+        if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+            raise RuntimeError("candidate changed before final test body")
+        base = dict(os.environ, MISE_JOBS="1", LEAN_NUM_THREADS="1", NOKO_CHECK_IN_SLOT="1",
+                    NOKO_CHECK_SLOTS=str(checks.slot_directory().resolve()))
+        for key, xdg, default in (("DATA", "XDG_DATA_HOME", ".local/share"),
+                                  ("CACHE", "XDG_CACHE_HOME", ".cache"),
+                                  ("STATE", "XDG_STATE_HOME", ".local/state")):
+            base.setdefault(f"MISE_{key}_DIR", str(Path(base.get(xdg) or Path.home() / default) / "mise"))
+        base.setdefault("ODIN_BUILD_ROOT", str(Path.home() / ".builds/odin"))
+        env = checks.private_environment(tmp, base)
+        code = subprocess.call(["mise", "run", "--jobs", "1", "--skip-deps", "test"],
+                               env=env, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
+        if git("rev-parse", "HEAD") != head or git("status", "--porcelain"):
+            raise RuntimeError("candidate changed during final test body")
+    state["testBody"] = dict(commit=head, exit=code, log=str(log))
+    if code:
+        state["knownFailures"] = ["final test body"]
 
 
 def main():
@@ -615,8 +659,16 @@ def main():
             say("complete: " + plan["summary"])
             return 0
         say(f"round {number}: {', '.join(p['id'] for p in plan['slices'])}")
-        outcomes = run_round(plan, number, args.width)
-        check_round(state, plan, number)
+        if plan.get("readyForFinal") is True:
+            if plan.get("commit") != git("rev-parse", "HEAD") or plan["slices"]:
+                raise RuntimeError("expected a current final candidate without open slices")
+            outcomes = []
+            final_candidate(state, number)
+        else:
+            outcomes = run_round(plan, number, args.width)
+            state["knownFailures"] = sorted(set(state.get("knownFailures", [])) |
+                    {name for row in outcomes for name in row.get("stillFailing", [])})
+            say("scoped checks recorded, full suite deferred to final candidate")
         state["history"].append({"round": number, "summary": plan["summary"], "slices": outcomes,
                                  "gaps": plan.get("gaps", []), "failed": state["knownFailures"]})
         state["round"] = number + 1

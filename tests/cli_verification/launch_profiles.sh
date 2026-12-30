@@ -25,22 +25,22 @@ for mode in $check_modes; do
 done
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/modelswitch/proofs/Modelswitch.lean
 model=odin/modelswitch/profile.qnt
-.raven/raven quint check "$model"
-quint test "$model" --backend rust --match '_run$'
-RAVEN_RUNNER=odin/modelswitch/replay_profile .raven/raven quint test "$model" safe 1000 60 12345
+python -B scripts/migration/formal.py .raven/raven quint check "$model"
+python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$'
+RAVEN_RUNNER=odin/modelswitch/replay_profile python -B scripts/migration/formal.py .raven/raven quint test "$model" safe 1000 60 12345
 odin build odin/modelswitch/replay_profile $check_plain -vet -out:"$work/profile-replay"
 python -B odin/modelswitch/tests/profile_replay_check.py "$work/profile-replay" "$work"
 # Inspection against launch authority: witnesses, Raven safe 1000 60 12345,
 # targeted mutants and the private import probe.
 authority=odin/runhost/profile_authority.qnt
-.raven/raven quint check "$authority"
-quint test "$authority" --backend rust --match '_run$'
+python -B scripts/migration/formal.py .raven/raven quint check "$authority"
+python -B scripts/migration/formal.py quint test "$authority" --backend rust --match '_run$'
 python -B tests/launch_profiles/authority_replay_check.py "$work"
 # Completed earlier runs: view theorem, witnesses, CLI replay and mutants.
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runhost/proofs/ProfileHistory.lean
 history=odin/runhost/profile_history.qnt
 python -B "$deps" tests/launch_profiles/history_replay --require odin/runhost --forbid odin/cmd --forbid odin/aicli
 python -B "$deps" tests/launch_profiles/history_control --require odin/runhost --forbid odin/cmd --forbid odin/aicli
-.raven/raven quint check "$history"
-quint test "$history" --backend rust --match '_run$'
+python -B scripts/migration/formal.py .raven/raven quint check "$history"
+python -B scripts/migration/formal.py quint test "$history" --backend rust --match '_run$'
 python -B tests/launch_profiles/history_replay_check.py "$work"

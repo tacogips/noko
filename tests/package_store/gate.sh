@@ -11,15 +11,15 @@ python -B "$deps" odin/pkgcli --forbid odin/pkgstore --forbid odin/runhost --for
 python -B "$deps" odin/cmd/noko --require odin/pkgstore --require odin/pkgstore/local --require odin/pkgcli
 python -B "$deps" odin/pkgstore/replay --require odin/pkgstore --require vendor/raven/quint-odin --forbid odin/cmd --forbid odin/pkgcli --forbid odin/pkgstore/local
 
-.raven/raven lean prove odin/pkgstore/proofs/Pkgstore.lean
-.raven/raven lean prove odin/pkgregistry/proofs/Acquisition.lean
-.raven/raven quint check odin/pkgregistry/acquisition.qnt
-quint run odin/pkgregistry/acquisition.qnt --invariant=safe --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
-quint test odin/pkgregistry/acquisition.qnt --match='Test$' --backend rust --seed=12345
-.raven/raven quint check odin/pkgstore/model.qnt
-quint run odin/pkgstore/model.qnt --main=model --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
+python -B scripts/migration/formal.py .raven/raven lean prove odin/pkgstore/proofs/Pkgstore.lean
+python -B scripts/migration/formal.py .raven/raven lean prove odin/pkgregistry/proofs/Acquisition.lean
+python -B scripts/migration/formal.py .raven/raven quint check odin/pkgregistry/acquisition.qnt
+python -B scripts/migration/formal.py quint run odin/pkgregistry/acquisition.qnt --invariant=safe --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
+python -B scripts/migration/formal.py quint test odin/pkgregistry/acquisition.qnt --match='Test$' --backend rust --seed=12345
+python -B scripts/migration/formal.py .raven/raven quint check odin/pkgstore/model.qnt
+python -B scripts/migration/formal.py quint run odin/pkgstore/model.qnt --main=model --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/traces"
-quint test odin/pkgstore/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/traces/{test}.itf.json"
+python -B scripts/migration/formal.py quint test odin/pkgstore/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/traces/{test}.itf.json"
 odin build odin/pkgstore/replay $check_plain -vet -vet-packages:main,pkgstore -out:"$work/traces/replay"
 for name in install overwrite missingDependency ci stalePin corrupted update remove checkout sync unsynced syncedRun tempRun; do
   test -s "$work/traces/${name}Test.itf.json"

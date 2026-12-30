@@ -3,7 +3,7 @@
 
 `mise run` rebuilds the shared programs for every check, and macOS kills a program
 that is overwritten while it runs. So the shared builds run first, then each check
-runs with --skip-deps, its own scratch directory and a time limit. Four lock files
+runs with --skip-deps, its own scratch directory and a time limit. Two lock files
 limit the checks of all checkouts of this machine together.
 """
 import argparse
@@ -27,8 +27,8 @@ sys.path[:0] = [str(ROOT / "tests/parallel"), str(ROOT / "scripts")]
 import pool  # noqa: E402
 import run_workflow as rw  # noqa: E402
 
-SLOTS = 4
-# At most four at once is the rule of the handover. Two is the default of the pool.
+SLOTS = 2
+# Include shared builds in the same cross-checkout budget.
 pool.MAX_WORKERS = SLOTS
 PACKAGES = "verify:packages"
 SHARED = ("noko:raven", PACKAGES, "build:noko-check")
@@ -110,6 +110,14 @@ def slot_directory():
     return path
 
 
+@contextmanager
+def heavy_lock(alone=False):
+    """System-kill retries exclude other formal checks and shared builds."""
+    with (slot_directory() / "heavy.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX if alone else fcntl.LOCK_SH)
+        yield
+
+
 def earlier_waiter(folder, ticket):
     """A killed waiter loses its lock even when its ticket is left behind."""
     for path in folder.glob("waiting-*"):
@@ -126,7 +134,7 @@ def earlier_waiter(folder, ticket):
 
 
 def take_slot(control):
-    """Order waiting checks by arrival, retaining the four machine-wide locks."""
+    """Order waiting checks by arrival, retaining the two machine-wide locks."""
     folder = slot_directory()
     prefix = f"waiting-{time.monotonic_ns():020d}-"
     with tempfile.NamedTemporaryFile(dir=folder, prefix=prefix) as ticket:
@@ -270,7 +278,8 @@ def main():
                     commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain"))
                     if args.integration is not None and (commit != args.integration or dirty):
                         raise ValueError("integration did not start on the expected clean revision")
-                    exe = setup["bootstrap"](ROOT)
+                    with take_slot(control), heavy_lock():
+                        exe = setup["bootstrap"](ROOT)
                     raven = setup["placement"](exe, ROOT, prepare=True, local=True)
                     if git("rev-parse", "HEAD") != commit or (not dirty and git("status", "--porcelain")):
                         raise ValueError("checkout revision or cleanliness changed during Raven preparation")
@@ -289,6 +298,7 @@ def run(args, parser, control, raven, started, checkout_wait, *, native=False):
     integration = args.integration is not None
     results, build_seconds = {}, {}
     build_results = {}
+    build_wait = {}
     report_lock = threading.Lock()
     full = args.all
     snapshot = None
@@ -311,7 +321,7 @@ def run(args, parser, control, raven, started, checkout_wait, *, native=False):
                 "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
                 "failed": sorted(n for n, r in results.items() if r["outcome"] != "passed"),
                 "results": dict(sorted(results.items())), "checkoutWaitSeconds": checkout_wait,
-                "wallSeconds": time.monotonic() - started, "buildSeconds": dict(build_seconds),
+                "wallSeconds": time.monotonic() - started, "buildSeconds": dict(build_seconds), "buildQueueSeconds": dict(build_wait),
                 "buildResults": dict(build_results)}
         if status is not None:
             data["runnerExit"] = status
@@ -365,6 +375,12 @@ def run(args, parser, control, raven, started, checkout_wait, *, native=False):
 
     user_dir = Path.home()
     check_env = os.environ.copy()
+    # Resolve before private HOME changes, so all slices share the same cache.
+    check_env["NOKO_CHECK_SLOTS"] = str(slot_directory().resolve())
+    check_env.setdefault("NOKO_FORMAL_CACHE", str(slot_directory().resolve() / "evidence"))
+    check_env["NOKO_CHECK_IN_SLOT"] = "1"
+    check_env["MISE_JOBS"] = "1"
+    check_env["LEAN_NUM_THREADS"] = "1"
     for variable, xdg, default in (
         ("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
         ("MISE_CACHE_DIR", "XDG_CACHE_HOME", ".cache"),
@@ -398,8 +414,10 @@ def run(args, parser, control, raven, started, checkout_wait, *, native=False):
             command = base_command.copy()
             for index, name in enumerate(batch):
                 command += ([":::"] if index else []) + [name]
-            build_started = time.monotonic()
-            with log.open("wb") as out:
+            queued = time.monotonic()
+            with take_slot(control), heavy_lock(), log.open("wb") as out:
+                build_started = time.monotonic()
+                build_wait[filename] = build_started - queued
                 if native:
                     with tempfile.TemporaryDirectory(prefix="run.", dir=resolve_odin_root()) as scratch:
                         try:
@@ -433,6 +451,9 @@ def run(args, parser, control, raven, started, checkout_wait, *, native=False):
             return 0
         odin_root = resolve_odin_root()
         phase_names = set(checks)
+        # Stable priority within the dependency graph. Slow searches start last.
+        checks = sorted(checks, key=lambda name: any(word in name for word in
+                        ("veil", "quint", "lean", "cli-matrix", "step-combinations", "prompt-stress")))
 
         def job(name):
             predecessors = tuple(n for n in needs(table, name) if n in phase_names)

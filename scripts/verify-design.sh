@@ -67,7 +67,12 @@ compare_approval() {
   fi
 }
 if test "$mode" = recheck; then compare_approval; fi
-if RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" .raven/raven lean prove "$work/capture/$proof" > "$work/audit" 2>&1; then
+# Standalone gate fixtures have only the verifier and a Raven executable.
+set -- .raven/raven
+if test -f scripts/migration/formal.py; then
+  set -- python3 -B scripts/migration/formal.py "$@"
+fi
+if RAVEN_LEAN_SRC="${RAVEN_LEAN_SRC:-$PWD}" "$@" lean prove "$work/capture/$proof" > "$work/audit" 2>&1; then
   audit_status=0
 else
   audit_status=$?

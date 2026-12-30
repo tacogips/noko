@@ -20,7 +20,7 @@ if [ -z "$lean" ]; then
   echo "pinned lean from github:leanprover/lean4 is not installed or not executable under $lean_root" >&2
   exit 1
 fi
-.raven/raven quint check odin/runhost/durable_plan.qnt
+python -B scripts/migration/formal.py .raven/raven quint check odin/runhost/durable_plan.qnt
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runhost/proofs/DurablePlan.lean
 python -I -B tests/durable_plan/check_axioms.py "$lean" "$(mktemp -d "$work/durable-axioms.XXXXXXXX")"
 python -I -B tests/durable_plan/check_replay.py "$quint" "$(mktemp -d "$work/durable-replay.XXXXXXXX")"

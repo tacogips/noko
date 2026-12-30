@@ -2,7 +2,7 @@
 
 Use the odin-coding skill for package changes, raven-quint for state machines
 and raven-lean for verified algorithms. Work from a reviewed invariant or theorem,
-implement the smallest change that satisfies it, then run `mise run test`.
+implement the smallest change that satisfies it, then follow the stages below.
 Keep generated traces and binaries under .raven. Check in a minimized failing
 trace under tests when it becomes a regression test.
 
@@ -20,6 +20,56 @@ Use `odin check` alone whenever a build is unnecessary. Use it for type checking
 
 Checks compile with `-o:none`. Only `ODIN_CHECK_RELEASE=1` (`mise run test:release`) adds `-o:speed`.
 Take modes from `scripts/check_modes.py` or `scripts/check-modes.sh`. `mise run verify:check-modes` enforces this.
+
+## When to verify
+
+Check the idea early and the whole project once. Do not run the complete
+`mise run test` after every change.
+
+1. **Design.** For a new or changed state machine, write the Quint model and its
+   invariant, simulate it, then model check it. For a verified algorithm, write
+   the Lean theorem to be proved. Do this before writing the Odin code: a wrong
+   model costs minutes here and a rewrite later.
+2. **While coding.** Run `odin check` on the changed package, its own tests, and
+   the safety or package check named below when it applies.
+3. **When a part is finished.** Run only the models and proofs of that part, for
+   example `raven verify specs/NAME.qnt`, and replay its traces against the real
+   Odin code. `raven verify` without a file belongs to stage 4.
+4. **Final version, before a merge or release.** Run the complete `mise run test`
+   once. Repeat it if anything it checks changes afterwards; a change to prose
+   alone needs no repeat.
+
+An intermediate review runs the checks of the change, not the complete test. Name
+the checks left for stage 4 in the report. If a change reaches shared code, also
+run the tests of the packages that import it.
+
+Use models and proofs where they pay off: several states, concurrency, recovery
+after a crash, and calculations that must be exact. Plain commands, formatting
+and configuration need ordinary tests only.
+
+### Noko verification evidence
+
+Use `python3 -B scripts/migration/formal.py` for individual Lean and Quint
+commands. Keep a model, its transitive imports, the options, tool versions and
+Raven commit together in the evidence key. Cite the result and log. Reuse a
+pass with identical inputs and an intact log. Recheck missing or failed evidence,
+or evidence made stale by a change to covered files. Keep the replay against
+the current Odin consumer separate from model checks.
+
+Use `raven quint verify` for invariants and `raven quint refute` for required
+violations (Rust first). Check `raven veil install --check` for ready. Do not
+clean or reinstall the shared installation. Noko's Raven update belongs to its
+separate worktree. Do not change vendor/raven here. A missing engine leaves
+the gate open. Only after no verdict may a single named model use Java with
+a recorded reason and teardown on exit. Keep every existing invariant, bound,
+negative control and replay.
+
+Limit each search to 180 seconds unless a longer limit is justified and
+recorded. A timeout is no verdict. Never repeat it with the same limits or
+count it as passed. Retry a system kill once in isolation. Run independent
+checks in parallel with at most two heavy jobs across checkouts, long jobs
+last. Reviews read implementation logs first. Do not run a complete test in
+review. Defer the full suite to final integration and cite the deferred gates.
 
 ## Temporary files
 
@@ -87,4 +137,4 @@ Run `mise exec -- python -B scripts/migration/completion.py` from a clean checko
 Run it again to continue a stopped run. State and logs are under `.raven/completion`.
 Reviewers never edit. A gate accepts only the commit that was checked and reviewed.
 Run checks with `scripts/migration/run_checks.py`, which limits all checkouts of a
-machine to four checks at once.
+machine to two heavy checks at once, including shared builds.

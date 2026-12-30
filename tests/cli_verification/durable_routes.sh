@@ -16,9 +16,9 @@ for mode in $check_modes; do
 done
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove tests/durable_routes/Grants.lean
 model=tests/durable_routes/Grants.qnt
-.raven/raven quint check "$model"
-quint test "$model" --backend rust --match '_run$'
-RAVEN_RUNNER=tests/durable_routes/replay .raven/raven quint test "$model" safe 1000 60 12345
+python -B scripts/migration/formal.py .raven/raven quint check "$model"
+python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$'
+RAVEN_RUNNER=tests/durable_routes/replay python -B scripts/migration/formal.py .raven/raven quint test "$model" safe 1000 60 12345
 odin build tests/durable_routes/replay $check_plain -vet -out:"$work/durable-replay"
 python -B tests/durable_routes/replay_check.py "$work/durable-replay" "$work"
 python -B tests/durable_routes/consumer_check.py "$work/consumer" "$work/none/consumer" ${check_release:+"$work/speed/consumer"}

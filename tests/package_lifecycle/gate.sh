@@ -8,11 +8,11 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 tests=tests/package_lifecycle
 python -B "$deps" tests/pkg_registry/replay --require odin/pkgregistry --require vendor/raven/quint-odin --forbid odin/pkgcli --forbid odin/cmd
 
-.raven/raven lean prove odin/pkgregistry/proofs/Removal.lean
-.raven/raven quint check odin/pkgregistry/removal.qnt
-quint run odin/pkgregistry/removal.qnt --main=removal --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
+python -B scripts/migration/formal.py .raven/raven lean prove odin/pkgregistry/proofs/Removal.lean
+python -B scripts/migration/formal.py .raven/raven quint check odin/pkgregistry/removal.qnt
+python -B scripts/migration/formal.py quint run odin/pkgregistry/removal.qnt --main=removal --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/removal"
-quint test odin/pkgregistry/removal.qnt --main=removal --match='Test$' --backend rust --seed=12345 --out-itf "$work/removal/{test}.itf.json"
+python -B scripts/migration/formal.py quint test odin/pkgregistry/removal.qnt --main=removal --match='Test$' --backend rust --seed=12345 --out-itf "$work/removal/{test}.itf.json"
 odin build tests/pkg_registry/replay $check_plain -vet -vet-packages:main,pkgregistry -out:"$work/removal/replay"
 odin build tests/pkg_registry/replay $check_plain -vet -vet-packages:pkgregistry -define:REMOVAL_MUTANT=url -out:"$work/removal/replay-url"
 for name in middle check missing last; do
