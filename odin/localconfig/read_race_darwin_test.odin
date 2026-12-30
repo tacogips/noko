@@ -55,6 +55,7 @@ inspect_admits_one_revision_past_a_writer_at_every_step :: proc(t: ^testing.T) {
 		root := fixture(t, &buf, "/race.XXXXXX")
 		loc := rival_profile(t, root)
 		rival = {loc = loc, at = point, writes = 1, revision = 2}
+		defer rival = {}
 		read_seam = publish_at_step
 		s, r := inspect(&loc)
 		read_seam = nil
@@ -73,6 +74,7 @@ inspect_reports_busy_under_continuous_replacement :: proc(t: ^testing.T) {
 		root := fixture(t, &buf, "/churn.XXXXXX")
 		loc := rival_profile(t, root)
 		rival = {loc = loc, at = point, writes = SETTINGS_READS + 4, revision = 2}
+		defer rival = {}
 		read_seam = publish_at_step
 		_, r := inspect(&loc)
 		read_seam = nil
@@ -124,6 +126,7 @@ inspect_still_refuses_unsafe_files_and_creates_nothing :: proc(t: ^testing.T) {
 		root := fixture(t, &buf, "/unsafe.XXXXXX")
 		loc := rival_profile(t, root)
 		tampering = {kind = kind, root = root, armed = true}
+		defer tampering = {}
 		read_seam = tamper_at_open
 		_, r := inspect(&loc)
 		read_seam = nil
