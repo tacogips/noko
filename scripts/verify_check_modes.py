@@ -67,7 +67,6 @@ EXEMPTIONS = [
     *exempt("tests/window_verification/plan.py", "R1 R2", "builds a plan for the modes it is given"),
     *exempt("tests/native_parity/builds.py", "R1 R2 R3 R4", "release build ownership data; callers pass its mode table"),
     *exempt("scripts/check-workflow-roles.py", "R2", "speed is a provider key there"),
-    *exempt("scripts/migration/verify.py", "R2", "acceptance gate of the migration workflow, outside mise run test"),
 ]
 
 

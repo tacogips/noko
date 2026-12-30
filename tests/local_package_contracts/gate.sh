@@ -19,10 +19,10 @@ if grep -rnE --include='*.odin' --exclude='*_test.odin' 'typed-package|@team/too
   echo "fixture answer in production source"; exit 1
 fi
 
-.raven/raven lean prove odin/pkgview/proofs/Pkgview.lean
-.raven/raven quint check odin/pkgview/model.qnt
-quint run odin/pkgview/model.qnt --main=model --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
-quint test odin/pkgview/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
+python -B scripts/migration/formal.py .raven/raven lean prove odin/pkgview/proofs/Pkgview.lean
+python -B scripts/migration/formal.py .raven/raven quint check odin/pkgview/model.qnt
+python -B scripts/migration/formal.py quint run odin/pkgview/model.qnt --main=model --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
+python -B scripts/migration/formal.py quint test odin/pkgview/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 
 odin build odin/pkgview/replay $check_plain -vet -vet-packages:main,pkgview -out:"$work/replay"
 for mutant in alltags refresh receipt root digest dependency gate earlylimit overwrite lost; do
@@ -32,11 +32,11 @@ python -B "$tests/replay.py" "$work"
 
 # The publish decision: proof, model, witnesses, production replay and a
 # compiled stale-generation bypass that the replay must reject.
-.raven/raven lean prove odin/pkgview/proofs/Publish.lean
-.raven/raven quint check odin/pkgview/publish.qnt
-quint run odin/pkgview/publish.qnt --main=publish --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
+python -B scripts/migration/formal.py .raven/raven lean prove odin/pkgview/proofs/Publish.lean
+python -B scripts/migration/formal.py .raven/raven quint check odin/pkgview/publish.qnt
+python -B scripts/migration/formal.py quint run odin/pkgview/publish.qnt --main=publish --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/publish"
-quint test odin/pkgview/publish.qnt --main=publish --match='Test$' --backend rust --seed=12345 --out-itf "$work/publish/{test}.itf.json"
+python -B scripts/migration/formal.py quint test odin/pkgview/publish.qnt --main=publish --match='Test$' --backend rust --seed=12345 --out-itf "$work/publish/{test}.itf.json"
 odin build tests/package_archive/replay $check_plain -vet -vet-packages:main,pkgview -out:"$work/publish/replay"
 odin build tests/package_archive/replay $check_plain -vet -vet-packages:pkgview -define:PUB_MUTANT=stale -out:"$work/publish/replay-stale"
 for name in success stale destination cancel check unchanged exists interrupted; do

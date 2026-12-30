@@ -121,6 +121,11 @@ Read the pinned agent skill with `.raven/raven skill prompt`. Resolve
 `output=$(.raven/raven home)` before changing HOME. Never hardcode a volume
 path or a checkout hash in commands, tests or reports.
 Read prior design, review, tests and the relevant verification result log on retries.
+Follow AGENTS.md When to verify. For a new or changed machine simulate first
+and model check once. State exact theorems before Odin. During implementation
+use odin check and package tests. Finish with affected proofs and replays only.
+Review logs first and request only missing, failed or stale checks. Preserve the
+command-only gates. Defer the complete test to the final version.
 Work through failures within your assigned role. Only the command and review gates can accept a stage.
 """
 REVIEW_POLICY = 'Review only critical or high-impact issues (P0/P1) in this change. Block only for a concrete, reachable serious failure or direct evidence that a mandatory check can accept broken behavior. Examples include data loss, unsafe resource use, a crash or hang, a significant user-visible regression, a missing core capability, a broken build, a violated invariant or false approval. At design time judge the proposed behavior and checks. Leave implementation evidence to final review. Do not raise minor items, optional suggestions, style, naming, formatting, wording, ordering preferences, speculative risks, extra test permutations or unrelated improvements. A deviation from a plan alone is insufficient. Identify the serious consequence, trigger, evidence and minimum correction for each blocker in one pass. On retry check the fixes and consequential regressions. Approve explicitly when no blockers remain and required checks for this stage pass. Never waive required verification or approval. Review only. Leave product and test edits to the workers. Require evidence tied to the current change. A hypothetical future edit escaping detection or an untested permutation alone is not P0/P1. A verification gap blocks only if a stated mandatory check is absent, broken or demonstrably gives a false result. On re-review, limit findings to unresolved blockers, serious regressions caused by the fix, or newly discovered concrete critical failures.'

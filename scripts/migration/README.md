@@ -185,3 +185,37 @@ affects siblings. The batch record `batch.json` lists each state, workspace,
 bundle, run directory and log. Accepted jobs still await separate integration
 and every workspace is kept. Test with
 `python3 -B -m unittest discover -s scripts/migration -p test_parallel.py -v`.
+
+## Evidence for scoped checks
+
+Follow the four stages in AGENTS.md. From the checkout root, use the same
+arguments and limits for design, implementation and review. For example,
+
+```sh
+mise exec -- python -B scripts/migration/formal.py raven quint verify specs/counter.qnt --invariant safe
+mise exec -- python -B scripts/migration/formal.py raven quint refute odin/connectors/host/model.qnt neverConfirmed --step admitted
+mise exec -- python -B scripts/migration/formal.py .raven/raven lean prove odin/operator/proofs/Operator.lean
+```
+
+Each invocation prints a digest and log path. Read the adjacent result.json
+for input files, options, Raven revision and executable digest, result and
+duration timestamps. Keep the same shared NOKO_CHECK_SLOTS directory across
+checkouts. Its evidence directory holds the index and logs. Pass extra input
+files with repeated `--input PATH` before the command. For an approved longer
+search specify `--seconds N --reason TEXT` there as well. An unchanged timeout
+remains inconclusive. Missing logs invalidate successful evidence. Replay
+checks still build and exercise the current Odin consumer when the simulator
+restores an archived ITF set.
+
+A local preview of Raven can be bound to just one checkout. Its private
+Git directory may contain `noko-formal.json` with the absolute `checkout`
+of a separately built Raven, its full `revision`, the `sha256` of bin/raven
+and the Noko vendor/raven gitlink it `replaces`. The binding expires when
+that gitlink changes. A preview supplies individual checks only. Final
+integration requires the reviewed project pin with Veil ready.
+
+Use `readyForFinal: true` on a plan with no gaps or slices and
+`complete: false`. The coordinator runs the dependency graph including the
+additional Noko gates, then the test body with dependencies already satisfied.
+Review the suite and testBody logs for the same commit before declaring the
+plan complete. An interrupted attempt requires inspection before recovery.

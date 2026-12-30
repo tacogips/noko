@@ -17,8 +17,8 @@ class CheckSlots(unittest.TestCase):
             root = Path(d)
             (root / "waiting-0").touch()
             control = checks.pool.Control()
-            held = [checks.take_slot(control) for _ in range(4)]
-            self.assertEqual(len({h.name for h in held}), 4)
+            held = [checks.take_slot(control) for _ in range(2)]
+            self.assertEqual(len({h.name for h in held}), 2)
             with concurrent.futures.ThreadPoolExecutor(3) as pool:
                 try:
                     waiting = []

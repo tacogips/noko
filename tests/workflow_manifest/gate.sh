@@ -14,10 +14,10 @@ if grep -rnE --include='*.odin' --exclude='*_test.odin' '@owner/example|90015098
   echo "fixture answer in production source"; exit 1
 fi
 
-.raven/raven lean prove "$tests/WorkflowManifest.lean"
-.raven/raven quint check "$tests/model.qnt"
-quint run "$tests/model.qnt" --main=model --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
-quint test "$tests/model.qnt" --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
+python -B scripts/migration/formal.py .raven/raven lean prove "$tests/WorkflowManifest.lean"
+python -B scripts/migration/formal.py .raven/raven quint check "$tests/model.qnt"
+python -B scripts/migration/formal.py quint run "$tests/model.qnt" --main=model --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
+python -B scripts/migration/formal.py quint test "$tests/model.qnt" --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 
 odin build "$tests/replay" $check_plain -vet -vet-packages:main,pkgcli -out:"$work/replay"
 for mutant in basename precedence pin switch output; do

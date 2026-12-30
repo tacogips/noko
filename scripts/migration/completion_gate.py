@@ -97,7 +97,17 @@ def plan_errors(plan, state, table):
     if dirty:
         errors.append("tracked files were edited: " + dirty[:500])
     slices = plan.get("slices") or []
+    if plan.get("readyForFinal") is True:
+        if plan.get("complete") is not False or slices or plan.get("gaps"):
+            errors.append("a final candidate has no pending work and is not yet complete")
+        if state.get("finalAttempt") == head:
+            errors.append("this candidate already has a final test attempt")
+        return errors
     if plan.get("complete") is True:
+        body = state.get("testBody") or {}
+        if (body.get("commit") != head or type(body.get("exit")) is not int or body["exit"] != 0
+                or not Path(body.get("log", "")).is_file()):
+            errors.append("no successful final test body for HEAD")
         from run_checks import closure, complete, passed, result_keys
         suite = state.get("suite")
         if slices:

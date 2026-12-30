@@ -19,6 +19,7 @@ def check():
         script = root / "scripts/migration/verify.py"
         script.parent.mkdir(parents=True)
         shutil.copyfile(here.with_name("verify.py"), script)
+        shutil.copyfile(here.parents[1] / "check_modes.py", root / "scripts/check_modes.py")
         (root / ".raven").mkdir()
         pkg = root / "odin/flowplan"
         pkg.mkdir(parents=True)
@@ -53,15 +54,21 @@ def check():
                 return subprocess.CompletedProcess(args, 0)
 
             output = io.StringIO()
+            envelope = {"input": {"_rielaInput": {"workflowExecutionId": "fixture", "stepId": "verify"}}}
             cwd = Path.cwd()
             try:
-                with mock.patch.object(sys, "argv", [str(script), "flowplan"]), \
+                with mock.patch.dict(os.environ, RIELA_WORKFLOW_EXECUTION_ID="fixture"), \
+                        mock.patch.object(sys, "stdin", io.StringIO(json.dumps(envelope))), \
+                        mock.patch.object(sys, "argv", [str(script), "flowplan"]), \
                         mock.patch.object(subprocess, "run", run), contextlib.redirect_stdout(output):
                     runpy.run_path(str(script))
             finally:
                 os.chdir(cwd)
             passed = case in ("clean", "restore")
-            assert json.loads(output.getvalue()) == {"passed": passed}, case
+            result = json.loads(output.getvalue())
+            assert result["passed"] == passed and result["packageFailed"] != passed, case
+            assert not result["proofFailed"] and result["workflowExecutionId"] == "fixture"
+            assert result["gate"] == "verify" and (root / result["log"]).is_file()
             assert (calls[-1] == calls[0] and len(calls) > 2) if passed else len(calls) == 2, case
             (pkg / "new.odin").unlink(missing_ok=True)
     print("verification input checks passed")

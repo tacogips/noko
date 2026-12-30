@@ -62,7 +62,7 @@ USAGE = {
     "--runtime": P + "--runtime N --store ROOT --once\n",
     "--launch": P + "--launch N --store ROOT --once [--max-steps K] [--deadline-ms D] [GRANT] FILE\n",
     "--execute-workflow": P + "--execute-workflow N --workflow-name NAME --workflow-id ID --store ROOT --once "
-    "[--max-steps K] [--deadline-ms D] [GRANT] FILE\n",
+    "[--max-steps K] [--deadline-ms D] [LAUNCH VALUES] [GRANT] FILE\n",
     "--generation": P + "--generation G --runtime N --store ROOT\n",
     "console": P + "--generation G --runtime N --store ROOT --console PROFILE\n",
     "--session-diff": P + "--session-diff LEFT RIGHT --store ROOT --once\n",

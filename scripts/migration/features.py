@@ -182,6 +182,11 @@ def prompt(feature, role):
         f"Feature {feature}. {cfg['scope']}\n"
         f"The contract is {cfg['doc']}. The proof package is odin/{cfg['package']} with {lean}. "
         "Existing proofs, theorems, designs and other features stay intact. "
+        "Follow AGENTS.md When to verify. Model changed state machines before Odin, simulate then "
+        "verify once, and write theorems for exact algorithms before implementation. During edits "
+        "request odin check and package tests only. At completion use scoped proofs and replay. "
+        "Review the supplied logs first, requesting only missing, failed or stale evidence. "
+        "The complete test is reserved for the final candidate. "
         "Required proof commands are " + "; ".join(" ".join(c) for c in proofs(feature)) + ". "
         "Required verification tasks are " + ", ".join(cfg["tasks"]) + ". "
         f"The task verify:{feature} must run the existing Lean and Quint checks and a scoped "
@@ -597,7 +602,10 @@ def gate(feature, step, run, root=ROOT):
         for argv in commands:
             print(mark(nonce, "$ " + shlex.join(argv)), file=out, flush=True)
             try:
-                code = subprocess.run([*LAUNCH, *argv], cwd=root, stdout=out,
+                prefix = (["python", "-B", "scripts/migration/formal.py"]
+                          if argv[:3] in ([".raven/raven", "lean", "prove"],
+                                          [".raven/raven", "quint", "check"]) else [])
+                code = subprocess.run([*LAUNCH, *prefix, *argv], cwd=root, stdout=out,
                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
             except OSError as error:
                 print(error, file=out)

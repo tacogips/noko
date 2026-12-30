@@ -82,7 +82,7 @@ class FakeRunner:
         self.control = runner.pool.Control()
         self.output = io.StringIO()
         self.path = root / "report.json"
-        self.slot = Mock()
+        self.slot = unittest.mock.MagicMock()
 
     def git(self, command, _):
         return self.head if command == "rev-parse" else self.dirty
@@ -170,7 +170,8 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(report["known"]["all"])
             self.assertTrue(report["all"])
             self.assertEqual(set(report["known"]["results"]), {"verify:k"})
-            self.assertEqual(report["wallSeconds"], 5)
+            self.assertEqual(report["buildQueueSeconds"], {"builds.log": .25})
+            self.assertEqual(report["wallSeconds"], 5.25)
             self.assertEqual(report["buildSeconds"], {"builds.log": 2})
             self.assertEqual(report["results"]["verify:k"]["queueSeconds"], .25)
             self.assertEqual(report["results"]["verify:k"]["executionSeconds"], 1.25)
@@ -385,8 +386,8 @@ class RunnerTests(unittest.TestCase):
         self.assertCountEqual(integrated[:len(legacy_known)], legacy_known)
         self.assertEqual(counts(integrated[len(legacy_known):]), (159, 0))
         self.assertEqual(len(report["known"]["results"]), 131)
-        self.assertEqual((legacy_seconds, report["wallSeconds"]), (660.5, 449.5))
-        print("Round one: checks 419 -> 289, builds 16 -> 8, simulated seconds 660.5 -> 449.5")
+        self.assertEqual((legacy_seconds, report["wallSeconds"]), (661.0, 449.75))
+        print("Round one: checks 419 -> 289, builds 16 -> 8, simulated seconds 661.0 -> 449.75")
 
     def test_current_graph_dispatches(self):
         table = tomllib.loads((runner.ROOT / "mise.toml").read_text())["tasks"]
@@ -479,7 +480,7 @@ class RunnerTests(unittest.TestCase):
                         status, data = task.result(timeout=5)
                         self.assertEqual(status, 0)
                         self.assertEqual(data["checkoutWaitSeconds"], .75)
-                        self.assertEqual(fake.events, ["build:x", "resolve paths", "slot", "verify:k"])
+                        self.assertEqual(fake.events, ["slot", "build:x", "resolve paths", "slot", "verify:k"])
                 with runner.take_checkout_lock(runner.pool.Control(), raven):
                     pass
                 self.assertTrue((raven / "check-runner.lock").is_file())
@@ -649,19 +650,21 @@ class CoordinatorTests(unittest.TestCase):
         no_check = {name: value for name, value in results.items() if name != "verify:check-modes"}
         failed_check = {**results, "verify:check-modes": row("failed", 1)}
         with patch.object(completion_gate, "git", self.git):
-            self.assertEqual(completion_gate.plan_errors(plan, {"suite": suite}, self.table), [])
+            body = {"commit": HEAD, "exit": 0, "log": __file__}
+            self.assertTrue(completion_gate.plan_errors(plan, {"suite": suite}, self.table))
+            self.assertEqual(completion_gate.plan_errors(plan, {"suite": suite, "testBody": body}, self.table), [])
             for bad in (dict(suite, runnerExit=1), dict(suite, results={**no_check, "extra": row()}),
                         dict(suite, results=failed_check), dict(suite, all=1), dict(suite, finished=1),
                         dict(suite, failed=None), dict(suite, results=None), dict(suite, dirty=0),
                         dict(suite, runnerExit=False), dict(suite, results={**results, "extra": row("passed", False)}),
                         dict(suite, results={n: r for n, r in results.items() if n != PACKAGES})):
                 with self.subTest(bad=bad):
-                    self.assertTrue(completion_gate.plan_errors(plan, {"suite": bad}, self.table))
+                    self.assertTrue(completion_gate.plan_errors(plan, {"suite": bad, "testBody": body}, self.table))
             for key in ("commit", "all", "finished", "dirty", "failed", "runnerExit", "results"):
                 self.assertTrue(completion_gate.plan_errors(
-                    plan, {"suite": {k: v for k, v in suite.items() if k != key}}, self.table))
+                    plan, {"suite": {k: v for k, v in suite.items() if k != key}, "testBody": body}, self.table))
             self.dirty = "edited"
-            self.assertTrue(completion_gate.plan_errors(plan, {"suite": suite}, self.table))
+            self.assertTrue(completion_gate.plan_errors(plan, {"suite": suite, "testBody": body}, self.table))
 
 
 def fixture_git(root, *args):

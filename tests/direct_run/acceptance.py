@@ -827,6 +827,12 @@ def verify(label, binary, scratch):
         standalone_and_durable(fx)
         catalog_variables(fx)
         calls(fx)
+        from service_submit.cases import verify as verify_submit
+        fx.publish("demo", workflow("demo", [literal("n", "local collision")], [step("a", "n")], []))
+        fx.root, fx.home = fx.job / "cwd", fx.job / "home"
+        before = fx.effects()
+        verify_submit(binary, scratch, fx)
+        assert fx.effects() == before, "remote submit changed a local run or catalog"
     package_grant_refusal(binary, job / "package-grant")
     launch_values_acceptance(binary, scratch)
     print(f"direct run {label}: acceptance passed with {fx.run_id} run IDs and {len(fx.starts())} fixture starts")

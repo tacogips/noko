@@ -12,8 +12,8 @@ for mode in $check_modes; do
 done
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/modelswitch/proofs/Modelswitch.lean
 model=odin/modelswitch/model.qnt
-.raven/raven quint check "$model"
-quint test "$model" --backend rust --match '_run$'
-RAVEN_RUNNER=odin/modelswitch/replay .raven/raven quint test "$model" safe 1000 60 12345
+python -B scripts/migration/formal.py .raven/raven quint check "$model"
+python -B scripts/migration/formal.py quint test "$model" --backend rust --match '_run$'
+RAVEN_RUNNER=odin/modelswitch/replay python -B scripts/migration/formal.py .raven/raven quint test "$model" safe 1000 60 12345
 odin build odin/modelswitch/replay $check_plain -vet -out:"$work/modelswitch-replay"
 python -B odin/modelswitch/tests/replay_check.py "$work/modelswitch-replay" "$work"

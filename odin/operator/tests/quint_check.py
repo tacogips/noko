@@ -38,6 +38,8 @@ def run(label, cmd, expect=(0,), timeout=1800):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
     cmd = [str(c) for c in cmd]
+    if label in {"raven-quint-check", "quint-named-runs", "quint-invariant"}:
+        cmd = [sys.executable, "-B", "scripts/migration/formal.py", *cmd]
     started = time.monotonic()
     try:
         p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
