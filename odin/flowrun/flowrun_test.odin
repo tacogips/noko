@@ -9,6 +9,7 @@ import "base:runtime"
 import "core:c"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "../adapter"
 
@@ -151,7 +152,7 @@ fake_wait :: proc(ctx: rawptr, ms: u64) {
 // that observed the stop flag.
 fake_join :: proc(ctx: rawptr, job: ^Job) {
 	f := (^Fake)(ctx)
-	if job.done == 0 {
+	if sync.atomic_load(&job.done) == 0 {
 		job_complete(job, .Cancelled, nil)
 	}
 	fake_remove(f, job)
@@ -952,8 +953,8 @@ test_job_complete_never_publishes_oversize :: proc(t: ^testing.T) {
 	job_complete(job, .Ok, big)
 	testing.expect_value(t, job.status, Status.Failed)
 	testing.expect_value(t, job.n, 0)
-	testing.expect_value(t, job.done, u32(1))
-	job.done = 0
+	testing.expect_value(t, sync.atomic_load(&job.done), u32(1))
+	sync.atomic_store(&job.done, 0)
 	job_complete(job, .Ok, big[:MAX_TEXT_BYTES])
 	testing.expect_value(t, job.status, Status.Ok)
 	testing.expect_value(t, job.n, MAX_TEXT_BYTES)
@@ -1411,10 +1412,10 @@ test_real_host_threads_and_descriptors_are_stable :: proc(t: ^testing.T) {
 		job := &rn.jobs[i % len(rn.jobs)]
 		job.owner = rn
 		job.used = true
-		job.done = 0
+		sync.atomic_store(&job.done, 0)
 		testing.expect(t, host_start(&rc, job), "the worker starts")
 		host_join(&rc, job)
-		testing.expect_value(t, job.done, u32(1))
+		testing.expect_value(t, sync.atomic_load(&job.done), u32(1))
 		testing.expect_value(t, job.status, Status.Internal)
 		testing.expect(t, job.handle == nil, "the thread record is destroyed by join")
 		job.used = false
