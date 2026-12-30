@@ -192,13 +192,28 @@ def private_environment(scratch, base):
     home.mkdir(mode=0o700)
     env = dict(base, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                XDG_DATA_HOME=str(home / ".local/share"), XDG_STATE_HOME=str(home / ".local/state"),
-               XDG_CACHE_HOME=str(home / ".cache"), TMPDIR=scratch, TMP=scratch, TEMP=scratch)
-    config = Path(base.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
-    if not base.get("RAVEN_BUILD_ROOT") and config.is_file():
-        # Keep Raven's one placement setting stable across HOME isolation.
+               XDG_CACHE_HOME=str(home / ".cache"), QUINT_HOME=str(home / ".quint"),
+               TMPDIR=scratch, TMP=scratch, TEMP=scratch)
+    user_home = Path.home()
+    config = Path(base.get("XDG_CONFIG_HOME") or user_home / ".config") / "raven/config.toml"
+    config_text = ""
+    if config.is_file():
+        # Keep the configured Raven output and Veil paths stable across HOME isolation.
+        config_text = config.read_text()
         target = home / ".config/raven/config.toml"
         target.parent.mkdir(parents=True)
-        target.write_text(config.read_text().replace("~/", str(Path.home()) + "/"))
+        target.write_text(config_text.replace("~/", str(user_home) + "/"))
+    if "RAVEN_VEIL_HOME" in base:
+        override = base["RAVEN_VEIL_HOME"]
+        if override.startswith("~/"):
+            env["RAVEN_VEIL_HOME"] = str(user_home / override[2:])
+    else:
+        try:
+            veil = tomllib.loads(config_text).get("veil", {})
+        except tomllib.TOMLDecodeError:
+            return env  # Raven reports invalid settings when a command uses them.
+        if isinstance(veil, dict) and "home" not in veil:
+            env["RAVEN_VEIL_HOME"] = str(user_home / ".cache/raven/veil")
     return env
 
 
@@ -375,7 +390,7 @@ def run(args, parser, control, raven, started, checkout_wait, *, native=False):
     if (ROOT / ".raven").is_symlink() and not (
             Path(os.environ.get("XDG_CONFIG_HOME") or user_dir / ".config") / "raven/config.toml").is_file():
         check_env.setdefault("RAVEN_BUILD_ROOT", str(raven.parent))
-    quint_tools = user_dir / ".quint"
+    quint_tools = Path(check_env.get("QUINT_HOME") or user_dir / ".quint").expanduser()
 
     def resolve_odin_root():
         return subprocess.run([sys.executable, "-B", str(ROOT / "scripts/odin_paths.py")], cwd=ROOT,
@@ -454,7 +469,10 @@ def run(args, parser, control, raven, started, checkout_wait, *, native=False):
                     env = private_environment(scratch, check_env)
                     home = Path(env["HOME"])
                     # Reuse installed tools without copying application configuration.
-                    for pattern in ("rust-evaluator-v*", "apalache-dist-*"):
+                    patterns = ["rust-evaluator-v*"]
+                    if "java" in table[name].get("tools", {}):
+                        patterns.append("apalache-dist-*")
+                    for pattern in patterns:
                         for installed in quint_tools.glob(pattern):
                             shutil.copytree(installed, home / ".quint" / installed.name)
                     with log.open("wb") as out:

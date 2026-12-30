@@ -5,12 +5,21 @@ description: Specify transitions in Quint and reproduce ITF divergences in Odin.
 
 Write the invariant independently of the implementation. Record the operation and
 all inputs in the post-state, using op = "init" initially. Check with
-`mise exec -- raven-quint check` and `mise run model`. Add typed dispatch callbacks
+`raven quint check MODEL` and `raven quint verify MODEL --invariant NAME`.
+Check the shared engine with `raven veil install --check`. Verify checks every
+reachable state by default. Keep bounded Rust simulation for replay. Use
+`raven quint refute MODEL NAME` for expected violations. Record the engine,
+state count and bounds. Exit 3 means no verdict. Add typed dispatch callbacks
 in replay and compare every observable after initialization and each action.
 Never populate actual outputs from expected fields. Run `mise run replay` and
 retain the failing ITF path and seed. Use `raven-quint shrink INPUT NEW_FILE` for
 deterministic step failures. Replay the shortened file before and after fixing
 the implementation and keep it as a regression case.
+
+Use `raven quint test --after-replay PROGRAM [ARG...]` when another
+check consumes the generated traces. The consumer reads `RAVEN_TRACE_DIR`
+before Raven removes the successful run's traces. Scope
+`RAVEN_QUINT_KEEP_ALL=1` to runs that need to retain those traces.
 
 For typed models, start from examples/kv_lease/raven.model.json. Map every input
 and observable to its Quint declaration. Run `mise exec -- raven-quint codegen

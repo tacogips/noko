@@ -8,13 +8,25 @@ git submodule update --init --recursive
 mise trust
 mise install
 mise run build:cli
+mise exec -- bin/raven veil install --check
 mise run test
 ```
 
-The first model check downloads Apalache and TLC through Quint. Use
-`mise run verify` for model checking, replay and native proof integration.
+Use a prepared Veil installation. `mise run verify` runs the starter Veil check,
+Rust simulation, native replay and Lean integration.
 `mise run test` also checks failure handling. The native Raven commands under ignored bin/ are on the
 mise PATH. Prefix commands with `mise exec --` outside an activated shell.
+
+Four mise tasks supply Java for their existing Apalache checks:
+
+- `verify:retrieval` and `verify:search-operator` check safety and reachability
+  to depth eight. Their models have reachable version counters that can grow
+  without bound.
+- `verify:search-index` checks the base case and one-step induction from
+  `anywhere`, including a mutation control that inspects the counterexample
+  trace. Veil cannot enumerate the unbounded `Int` set in that initializer.
+- `verify:web-fetch` checks web collection safety to depth eight. Its Veil
+  search reached the time limit.
 
 See [Connectors](docs/connectors.md) for the available service commands and
 Google account setup on macOS. The Google Service connector for Cloud is in progress.
@@ -113,7 +125,7 @@ outcome and prove the bound separately if the application requires it.
 
 ```text
 raven-quint check specs/counter.qnt
-raven-quint verify specs/counter.qnt --backend tlc --invariant safe
+raven-quint verify specs/counter.qnt --invariant safe
 raven-quint simulate specs/counter.qnt safe 10 30 42
 raven-quint test specs/counter.qnt safe 10 30 42
 ```
@@ -129,8 +141,12 @@ names a string field of each ITF state. The first operation must be init.
 Callbacks consume inputs from the current row. The comparator checks the
 independently computed state on every row. Use q.integer for signed 64-bit
 integers including ITF #bigint. Other values are raw Odin JSON unions.
-Set RAVEN_RUNNER to select another runner package. TLC checks the model.
-Replay checks only the sampled executions of the implementation.
+Set `RAVEN_RUNNER` to select another runner package. Veil checks every reachable
+model state. Replay checks the sampled executions against the implementation.
+Use `raven quint refute MODEL INVARIANT` for an expected violation. Raven starts
+with the Rust simulator and tries Veil if simulation finds no violation.
+Exit 3 means the checker produced no verdict. A depth bound passed as
+`--max-steps` to `raven quint verify` selects the legacy Apalache engine.
 
 ## Lean to Odin
 

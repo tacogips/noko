@@ -8,4 +8,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v3
+      - run: mise run build:cli
+      - run: mise exec -- bin/raven veil install
+        env:
+          RAVEN_VEIL_HOME: ${{ runner.temp }}/raven-veil
       - run: mise run test
+        env:
+          RAVEN_VEIL_HOME: ${{ runner.temp }}/raven-veil

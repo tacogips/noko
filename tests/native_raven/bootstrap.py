@@ -16,8 +16,8 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PIN = "2d5278b971d9545c1e4438f0f0d148f55b69f032"
-PREVIOUS_PIN = "e76cd54ea06e16ae5833a13e4af3f0ca466cb51a"
+PIN = "34e8ab5e986db8e4a9298800ff6e6e4bdcc8a4a8"
+PREVIOUS_PIN = "2d5278b971d9545c1e4438f0f0d148f55b69f032"
 OLD = "15dfed5a8bc4a1f932357a1de2b3c5ca445a7133"
 ALIASES = ("raven-ir", "raven-lean", "raven-quint")
 IR_PACKAGE = "examples/gate_controller"

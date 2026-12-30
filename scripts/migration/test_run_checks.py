@@ -37,6 +37,37 @@ def row(outcome="passed", code=0):
     return {"outcome": outcome, "exit": code}
 
 
+class PrivateEnvironmentTests(unittest.TestCase):
+    def test_veil_home_survives_home_isolation(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as directory:
+            root = Path(directory)
+            real_home = root / "user"
+            config = real_home / ".config/raven/config.toml"
+            config.parent.mkdir(parents=True)
+            base = {"XDG_CONFIG_HOME": str(config.parent.parent), "RAVEN_BUILD_ROOT": str(root / "builds"),
+                    "QUINT_HOME": str(real_home / ".quint")}
+            with patch.object(Path, "home", return_value=real_home):
+                scratch = root / "default"
+                scratch.mkdir()
+                env = runner.private_environment(str(scratch), base)
+                self.assertEqual(env["RAVEN_VEIL_HOME"], str(real_home / ".cache/raven/veil"))
+                self.assertEqual(Path(env["QUINT_HOME"]), scratch / "home/.quint")
+
+                config.write_text('[veil]\nhome = "~/configured-veil"\n')
+                scratch = root / "configured"
+                scratch.mkdir()
+                env = runner.private_environment(str(scratch), base)
+                self.assertNotIn("RAVEN_VEIL_HOME", env)
+                copied = Path(env["XDG_CONFIG_HOME"]) / "raven/config.toml"
+                self.assertEqual(tomllib.loads(copied.read_text())["veil"]["home"],
+                                 str(real_home / "configured-veil"))
+
+                scratch = root / "override"
+                scratch.mkdir()
+                env = runner.private_environment(str(scratch), dict(base, RAVEN_VEIL_HOME="~/override-veil"))
+                self.assertEqual(env["RAVEN_VEIL_HOME"], str(real_home / "override-veil"))
+
+
 class FakeRunner:
     def __init__(self, root, table):
         self.root = root
