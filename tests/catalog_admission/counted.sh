@@ -17,9 +17,14 @@ counted() (
     private_root=$(ODIN_BUILD_ROOT="$(cd "$user_tmp" && pwd -P)/odin" python3 -B scripts/odin_paths.py)
     private=$(mktemp -d "$private_root/run.XXXXXXXX")
     trap 'rm -rf "$private"' EXIT
-    mkdir -m 700 "$private/admission-keys"
+    mkdir -m 700 "$private/admission-keys" "$private/home"
+    export HOME="$private/home" XDG_CONFIG_HOME="$private/home/.config"
+    python -B tests/media_speech/speech_fixture.py "$HOME"
+    export NOKO_MEDIA_TEST_HOME="$HOME" NOKO_MEDIA_TOOL_TEST_HOME="$HOME"
+    export NOKO_MEDIA_TEST_TOKEN=offline-fixture-secret
+    unset NOKO_MEDIA_TEST_PHASE
     export TMPDIR="$private" TMP="$private" TEMP="$private"
-    set -- "$@" -define:SERVICEKEY_TEST_ROOT="$private/admission-keys" -define:WORKBOARD_READ_BARRIER=true
+    set -- "$@" -define:SERVICEKEY_TEST_ROOT="$private/admission-keys" -define:WORKBOARD_READ_BARRIER=true -define:NOKO_MEDIA_PROCESS_FIXTURES=true
   fi
   if ! odin test "$pkg" "$@" > "$log" 2>&1; then
     cat "$log"

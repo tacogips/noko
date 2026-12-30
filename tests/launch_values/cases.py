@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import select
+import struct
 from contextlib import closing
 from pathlib import Path
 import subprocess
@@ -456,6 +457,31 @@ def recover_cases(driver, scratch):
         before = tree(case.root)
         again = case.run(["workflow", "resume", *case.base(), *case.grant()])
         assert again.returncode == 0 and tree(case.root) == before, ("completed recovery is idempotent", again)
+        # Terminal resume must check the supplied grant before its early return.
+        case.exe.write_bytes(wrong_grant + b"\n")
+        before = tree(case.root)
+        refused = case.run(["workflow", "resume", *case.base(), *case.grant()])
+        assert (refused.returncode != 0 and b"denied" in refused.stderr and
+                tree(case.root) == before), ("completed recovery refused a changed grant", refused)
+        case.exe.write_bytes(wrong_grant)
+
+        # A canonical zero-input media manifest cannot accompany effective
+        # launch values. Keep the effective record and journal byte-identical.
+        media_dir = case.host() / "media-inputs"
+        media_dir.mkdir(mode=0o700)
+        manifest = media_dir / "manifest"
+        manifest.touch(mode=0o600)
+        root = case.store.stat()
+        owner = hashlib.sha256(b"noko-media-owner-1" + struct.pack("<Q", os.geteuid())).digest()
+        configuration = hashlib.sha256(b"fixture configuration").digest()
+        manifest.write_bytes(b"NOKOMED1" + struct.pack("<QQQ", root.st_dev, root.st_ino, 1) +
+                             owner + hashlib.sha256(source).digest() + pin + configuration + b"\0")
+        before = tree(case.root)
+        refused = case.run(["workflow", "resume", *case.base(), *case.grant()])
+        assert (refused.returncode != 0 and b"corrupt_validate" in refused.stdout + refused.stderr and
+                tree(case.root) == before), ("effective and media records coexist", refused)
+        manifest.unlink()
+        media_dir.rmdir()
 
 
 def expiry_before_issue(driver, scratch):

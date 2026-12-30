@@ -144,6 +144,7 @@ kind_name :: proc "contextless" (k: fpl.Node_Kind) -> string {
 	case .Plugin: return "plugin"
 	case .Workflow: return "workflow"
 	case .Native: return "native"
+	case .Media: return "media"
 	}
 	return ""
 }
@@ -155,7 +156,7 @@ builtin_of :: proc "contextless" (id: string) -> (fpl.Node_Kind, bool) {
 		return .Data, op != .Gather
 	}
 	for k in fpl.Node_Kind {
-		if k != .Agent && k != .Command && k != .Data && k != .Container && k != .Records && k != .Git && k != .Plugin && k != .Workflow && k != .Native && kind_name(k) == id {
+		if k != .Agent && k != .Command && k != .Data && k != .Container && k != .Records && k != .Git && k != .Plugin && k != .Workflow && k != .Native && k != .Media && kind_name(k) == id {
 			return k, true
 		}
 	}

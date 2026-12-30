@@ -15,6 +15,19 @@ import lg "../launchgate"
 import rs "../runstate"
 import st "../runstore"
 
+@(test)
+media_and_effective_are_mutually_exclusive :: proc(t: ^testing.T) {
+	tail := [?]string{"--store", "/unused-media-store", "--run-id", "1", MEDIA_OPTION, "fixture", "/unused-plan"}
+	req, parsed := parse_request("run", tail[:])
+	if !testing.expect_value(t, parsed, Parse_Kind.Ok) {return}
+	testing.expect(t, validate_request(req))
+	out: Report
+	effective: Effective_Launch
+	// The empty platform provides no filesystem or adapter callback.
+	testing.expect_value(t, execute_with_host(req, {}, nil, context.allocator, &out, nil, effective = &effective), 2)
+	testing.expect_value(t, report_code(&out), "usage")
+}
+
 // The view and session extents follow the admission limits that fill them.
 #assert(len(type_of(View{}.active)) == fr.MAX_CONCURRENCY)
 #assert(len(type_of(View{}.receipts)) == fr.MAX_BUDGET)

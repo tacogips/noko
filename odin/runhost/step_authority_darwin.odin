@@ -97,6 +97,7 @@ session_seal :: proc(s: ^Session, given: sg.Needs) -> ([32]u8, bool) {
 // the agent grant. No default, so a new kind does not compile until decided.
 @(private)
 step_authority :: proc(s: ^Session, kind: fr.Node_Kind, step: u32, agent_ok: bool) -> bool {
+	if kind == .Plugin && s.media.selected {return media_dispatch_allowed(s, step)}
 	if kind == .Plugin && s.is_native {return native_dispatch_allowed(s, step)}
 	switch kind {
 	case .Literal, .Pass, .Fail, .Sleep, .Data: return true

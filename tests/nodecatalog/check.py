@@ -368,7 +368,19 @@ def boundaries():
     admitted = sorted(word for word, name in re.findall(r'case "(\w+)": return \.(\w+)', grammar) if word == name.lower())
     runner = re.search(r"Node_Kind :: enum u8 \{(.*?)\}", (ROOT / "odin/flowcore/plan.odin").read_text(), re.S)
     executed = sorted(name.lower() for name in re.findall(r"^\s*(\w+)", re.sub(r"//.*", "", runner[1]).replace(",", "\n"), re.M))
-    require(spelled == admitted == executed, ("kind spellings", spelled, admitted, executed))
+    require(spelled == admitted, ("catalog and compiler kind spellings", spelled, admitted))
+    # The local adapter lowers these typed plan kinds to Plugin execution.
+    # They occupy no distinct flowcore tags and are unavailable standalone.
+    adapters = {"media": "media", "native": "native"}
+    require(sorted(executed + list(adapters)) == admitted, ("execution kind coverage", admitted, executed))
+    view = (ROOT / "odin/flowplan/local/view.odin").read_text()
+    standalone = (ROOT / "odin/noderun/plan.odin").read_text().split("builtin_of ::", 1)[1].split("\n}\n", 1)[0]
+    for kind, accessor in adapters.items():
+        title = kind.title()
+        mapping = rf'case \.{title}:\s+if [^\n]*fp\.{accessor}\(source, fp\.Node_Index\(i\)\)[^\n]*\n\s*p\.nodes\[i\]\.kind = \.Plugin'
+        require(re.search(mapping, view), ("checked Plugin execution mapping", kind))
+        require(f"k != .{title} && kind_name" in standalone or
+                f"k != .{title} && k !=" in standalone, ("standalone exclusion", kind))
     # The kinds add_builtins lists are the built-in ids.
     body = core[core.index("add_builtins ::"):]
     listed = re.search(r"case ([^:]+):\n\s+if !add\(", body)

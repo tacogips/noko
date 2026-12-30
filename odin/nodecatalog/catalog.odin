@@ -94,6 +94,7 @@ kind_id :: proc(kind: fp.Node_Kind) -> string {
 	case .Plugin:  return "plugin"
 	case .Workflow: return "workflow"
 	case .Native: return "native"
+	case .Media: return "media"
 	}
 	return ""
 }

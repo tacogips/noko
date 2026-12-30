@@ -190,3 +190,17 @@ admitted_release :: proc(ad: ^Admitted) {
 	fpl.release(&ad.handle)
 	ad^ = {}
 }
+
+@(private)
+admit_media_source :: proc(source: []u8, a: mem.Allocator) -> (Admitted, string) {
+	caps := fpl.Capabilities{roles = {.Compute}, kinds = {.Media}}
+	handle, d := ph.open_inputs(source, {}, caps, a)
+	if d.code != .None {return {}, admit_input_code_text(d)}
+	ad, code := admit_finish(handle, caps, a)
+	if code != "" {return {}, code}
+	if _, ok := media_required(&ad.handle, admitted_plan(&ad)); !ok {
+		admitted_release(&ad)
+		return {}, "denied"
+	}
+	return ad, ""
+}

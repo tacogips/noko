@@ -636,7 +636,7 @@ def case_nested(binary, scratch):
     env.close("nested")
 
 
-def deep_tree(binary, scratch, name):
+def deep_tree(binary, scratch, name, cut):
     """A root with no permission of its own and a grandchild that needs two.
     Returns the environment, permissions and live binding sample after the cut."""
     env = Env(binary, scratch, name)
@@ -645,8 +645,8 @@ def deep_tree(binary, scratch, name):
     need = {"plugin", "container"}
     plan = env.write(chain("t", [literal("s", "{}"), data_node(), call("w", "mid")]))
     try:
-        ready = kill_at_deep_cut(env, need, plan)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        ready = cut(env, need, plan)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         expect(False, f"{name}: initial driver cut failed: {error}")
         env.close(name)
         ready = None
@@ -694,41 +694,90 @@ def kill_at_deep_cut(env, need, plan):
     return ready
 
 
+def kill_after_deep_create(env, need, plan):
+    pause = {"RH_CALL_BARRIER": "1", "RH_PAUSE_POINT": "after_create:3"}
+    child = subprocess.Popen(
+        env.argv("run", [*env.options(need, calls=True), plan]),
+        env=env.env(pause), cwd=env.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, stdin=subprocess.DEVNULL)
+    try:
+        end = time.monotonic() + 600
+        ready = wait_for_deep_bindings(env.store, child, end)
+        if ready is None:
+            raise RuntimeError(f"deep creation: missing bindings before exit or deadline (rc={child.poll()})")
+        while time.monotonic() < end and child.poll() is None:
+            pid, status = os.waitpid(child.pid, os.WNOHANG | os.WUNTRACED)
+            if pid:
+                if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    raise RuntimeError(f"deep creation: driver exited before SIGSTOP (rc={child.returncode})")
+                if not os.WIFSTOPPED(status) or os.WSTOPSIG(status) != signal.SIGSTOP:
+                    raise RuntimeError(f"deep creation: expected SIGSTOP, got wait status {status}")
+                if live_bindings(env.store, ready) != ready:
+                    raise RuntimeError("deep creation: bindings changed before SIGSTOP")
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError(f"deep creation: no SIGSTOP before exit or deadline (rc={child.poll()})")
+    finally:
+        child.kill()
+        try:
+            out, err = child.communicate(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            child.stdout.close()
+            child.stderr.close()
+            child.wait(timeout=TIMEOUT)
+            raise
+    if child.returncode != -signal.SIGKILL:
+        raise RuntimeError(f"deep creation: expected SIGKILL, got rc={child.returncode}, out={out!r}, err={err!r}")
+    return ready
+
+
 def check_deep_marks(env, count, what):
     marks = env.marks()
     expect(marks["plugin"] == count and marks["container"] == count, f"{what} {marks!r}")
 
 
 def case_deep(binary, scratch):
-    env, need, ready = deep_tree(binary, scratch, "deep")
+    check_deep(binary, scratch, "deep", kill_at_deep_cut)
+    check_deep(binary, scratch, "deep-create", kill_after_deep_create)
+
+
+def check_deep(binary, scratch, name, cut):
+    env, need, ready = deep_tree(binary, scratch, name, cut)
     if ready is None:
         return
     stored = env.snapshot()
-    check_stopped_deep(env, need, stored, ready, "deep")
-    check_deep_marks(env, 0, "deep: no effects at the cut")
-    refused(env, env.call("resume", *env.options(need), env=OTHER_ENDPOINT), "denied", "deep: another endpoint")
-    expect(env.snapshot() == stored, "deep: the refusal at the root writes nothing")
-    check_deep_marks(env, 0, "deep: no effects after denial")
-    succeeded(env.call("resume", *env.options(need)), "deep resume")
-    check_deep_marks(env, 1, "deep: each step once")
-    env.close("deep")
+    check_stopped_deep(env, need, stored, ready, name)
+    check_deep_marks(env, 0, f"{name}: no effects at the cut")
+    refused(env, env.call("resume", *env.options(need), env=OTHER_ENDPOINT), "denied", f"{name}: another endpoint")
+    expect(env.snapshot() == stored, f"{name}: the refusal at the root writes nothing")
+    check_deep_marks(env, 0, f"{name}: no effects after denial")
+    succeeded(env.call("resume", *env.options(need)), f"{name}: resume")
+    check_deep_marks(env, 1, f"{name}: each step once")
+    env.close(name)
 
 
 def case_changed(binary, scratch):
-    env, need, ready = deep_tree(binary, scratch, "changed")
+    check_changed(binary, scratch, "changed", kill_at_deep_cut)
+    check_changed(binary, scratch, "changed-create", kill_after_deep_create)
+
+
+def check_changed(binary, scratch, name, cut):
+    env, need, ready = deep_tree(binary, scratch, name, cut)
     if ready is None:
         return
     stored = env.snapshot()
-    check_stopped_deep(env, need, stored, ready, "changed")
-    check_deep_marks(env, 0, "changed: no effects at the cut")
+    check_stopped_deep(env, need, stored, ready, name)
+    check_deep_marks(env, 0, f"{name}: no effects at the cut")
     plug.install(env.user, "demo", PLUGIN_SCRIPT + " # changed")
-    refused(env, env.call("resume", *env.options(need)), "denied", "a plugin changed in a grandchild")
-    expect(env.snapshot() == stored, "changed: nothing is written")
-    check_deep_marks(env, 0, "changed: no effects after denial")
+    refused(env, env.call("resume", *env.options(need)), "denied", f"{name}: a plugin changed in a grandchild")
+    expect(env.snapshot() == stored, f"{name}: nothing is written")
+    check_deep_marks(env, 0, f"{name}: no effects after denial")
     plug.install(env.user, "demo", PLUGIN_SCRIPT)
-    succeeded(env.call("resume", *env.options(need)), "changed: restored")
-    check_deep_marks(env, 1, "changed: each step once")
-    env.close("changed")
+    succeeded(env.call("resume", *env.options(need)), f"{name}: restored")
+    check_deep_marks(env, 1, f"{name}: each step once")
+    env.close(name)
 
 
 def wave(items, worker, **decl):

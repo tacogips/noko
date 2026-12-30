@@ -67,9 +67,10 @@ from_bits :: proc "contextless" (value: u16) -> (out: Needs, ok: bool) {
 	return out, true
 }
 
-// Git_Push only with Git.
+// Check the in-memory mask itself before converting it to wire bits. bits
+// enumerates defined authorities, so it would silently discard forged holes.
 valid_needs :: proc "contextless" (n: Needs) -> bool {
-	return !(.Git_Push in n) || .Git in n
+	return transmute(u16)n & ~transmute(u16)ALL == 0 && (.Git_Push not_in n || .Git in n)
 }
 
 @(private)
