@@ -66,7 +66,10 @@ requests :: proc(t: ^testing.T) {
 	help_buffer: [8192]u8
 	family_help, has_help := guides.google_service_help(help_buffer[:])
 	testing.expect(t, has_help)
+	guide, found := guides.find("connector")
+	testing.expect(t, found)
 	for item, index in expected {
+		testing.expectf(t, strings.contains(guide.body, item.suffix), "missing guide operation %s", item.suffix)
 		row := spec.at(index)
 		testing.expect_value(t, row.suffix, item.suffix)
 		testing.expect(t, strings.contains(family_help, item.suffix))

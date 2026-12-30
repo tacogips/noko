@@ -1,6 +1,6 @@
 # noko connector
 
-Install and call versioned local connectors. The local host is read-only and offline. It serves
+Use local connectors or opt into Google Service. The local host is read-only and offline. It serves
 the document detect and convert operations and PDF info. Results are untrusted data.
 
 ## Commands
@@ -31,23 +31,36 @@ noko connector google-service services.list --account cloud-read --grant service
 
 ## Notes
 
-Only `activate` takes `--authorize-read`: it grants one file read until TIME, written as
+For local connectors, `activate --authorize-read` grants one file read until TIME, written as
 YYYY-MM-DDTHH:MM:SSZ. Each call prints one JSON object. See `noko connector --help`.
 Exit 0 ok, 1 failure, 2 usage or refusal, 3 stale generation or existing store, 4 unknown write,
 130 cancelled. See also `noko help document`.
 
 Google Service uses the network and requires an explicit account and exact operation grant.
-Set up the reader with
-`noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300`.
-For writer setup, use `--account cloud-write --service google-service:writer` with the same
-browser and timeout flags. Finish in the running command. If it expires, rerun login and
-use the fresh sign-in link. Never paste a callback URL.
+Choose one role per account. Pass the operation name unchanged as `--grant`.
+
+| Role | Operations |
+| --- | --- |
+| reader | `projects.list`, `projects.get`, `services.list`, `services.get`, `keys.list`, `keys.get`, `iam.test`, `quotas.list`, `overrides.list` |
+| writer | `services.enable`, `overrides.create`, `overrides.update`, `keys.create`, `keys.restrict` |
+| deleter | `projects.delete`, `projects.restore`, `keys.delete`, `keys.restore`, `overrides.delete` |
+| admin | `billing.get`, `billing.link`, `billing.unlink` |
+
+Sign in with the role you need. For example, use one of these commands.
+
+```sh
+noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300
+noko google auth login --account cloud-write --service google-service:writer --no-browser --timeout 300
+```
+
+Finish in the running command. If it expires, rerun login and use the fresh sign-in link.
+Never paste a callback URL.
 
 `services.list` lists enabled services only, using a project number. Use independently
 granted `projects.get` to find the number in `projects/N`. Use `services.get` to check a
 named service, including disabled state. A missing list entry does not prove it is disabled.
 
-Service enablement and restricted key creation require a separate confirmation:
+Preview each change with `--plan`. Review the target and effect before confirming it.
 
 ```sh
 noko connector google-service services.enable --account cloud-write --grant services.enable --project 123456789 --service api.example --plan
