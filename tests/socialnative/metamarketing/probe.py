@@ -232,6 +232,25 @@ def exercise(driver, root, ca, server):
     assert launch(plans, approval, file_apply)[0] == "Complete"
     observe([("POST", "/v25.0/act_123/campaigns", PAUSED.encode())])
 
+    for fault in ("pending-synced", "pending-claimed", "record-installed", "head-installed",
+                  "head-committed", "claimed", "accepted", "receipt", "lost-reply"):
+        area = fixture(f"plan-file-{fault}")
+        assert invoke(area, *command) == ["Complete"]
+        permit = approve(area, file_apply)
+        observe([])
+        if fault == "lost-reply":
+            server.config = "lost"
+        try:
+            assert launch(area, permit, file_apply, fault=fault)[0] == "Unknown", fault
+        finally:
+            server.config = "plain"
+        expected = "Complete" if fault == "receipt" else "Unknown"
+        for _ in range(2):
+            assert status(area, permit, file_apply[:5])[0] == expected, fault
+        assert launch(area, permit, file_apply)[0] == expected, fault
+        observe([("POST", "/v25.0/act_123/campaigns", PAUSED.encode())]
+                if fault in ("accepted", "receipt", "lost-reply") else [])
+
     writes = fixture("writer")
     for body in ('{"status":"ACTIVE"}', '{"status":"PAUSED","budget":1}',
                  '{"status":"PAUSED","status":"PAUSED"}', '{"status":{"value":"PAUSED"}}'):

@@ -14,6 +14,7 @@ import auth "../../../../odin/connectors/auth"
 import meta "../../../../odin/connectors/metamarketing"
 import broker "../../../../odin/connectors/metamarketing/broker"
 import spec "../../../../odin/connectors/metamarketing/spec"
+import store "../../../../odin/connectors/intentstore"
 import registry "../../../../odin/connectors/registry"
 import secret "../../../../odin/connectors/secret"
 import social "../../../../odin/connectors/socialauth"
@@ -72,7 +73,7 @@ seed :: proc(env: ^social.Env, file_root: string) {
                kind == .Bearer && secret.expose(received) == "synthetic-token" && expiry == 0
     }
     // The policy encoder requires bytewise lexical order.
-    targets := []string{"", "123", "act_123", "act_123/456", "act_123/campaigns", "me/adaccounts"}
+    targets := []string{"", "123", "act_123/456", "act_123/campaigns", "me/adaccounts"}
     roots := []string{"", file_root}
     for role in ([?]spec.Role{.Reader, .Writer, .Deleter}) {
         alias := "fr" if role == .Reader else "fw" if role == .Writer else "fd"
@@ -81,7 +82,8 @@ seed :: proc(env: ^social.Env, file_root: string) {
         n := 0
         for id in ([?]spec.ID{.Campaigns_List, .Campaign_Delete, .Campaign_Create,
                               .Accounts_List, .Graph_Collect, .Graph_Get, .Plan_Apply,
-                              .Ad_Set_Delete, .Ad_Delete, .Creative_Delete, .Generic_Delete}) {
+                              .Ad_Set_Delete, .Ad_Delete, .Creative_Delete, .Generic_Delete,
+                              spec.resolve("plan.reconcile")}) {
             row := spec.get(id)
             if row.role != role {continue}
             // Keep the insertion order lexical for the canonical policy.
@@ -103,8 +105,48 @@ seed :: proc(env: ^social.Env, file_root: string) {
     }
 }
 
+// The cross-UID probe gives this seeder only the synthetic app directory.
+// Its owner string matches the production CLI's pinned app identity.
+seed_shipping :: proc(argv: []string) {
+    if len(argv) != 2 || !strings.has_suffix(argv[1], "/.noko/nokoapp") {
+        fail("expected private fixture app directory")
+    }
+    arena: mem.Dynamic_Arena
+    mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+    defer mem.dynamic_arena_destroy(&arena)
+    a := mem.dynamic_arena_allocator(&arena)
+    path, path_error := strings.clone_to_cstring(argv[1], a)
+    if path_error != nil {fail("fixture app path")}
+    fd := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+    if fd < 0 {fail("open fixture app")}
+    defer if posix.close(fd) != .OK {fail("close fixture app")}
+    owner_buffer: [100]u8
+    owner := shipping_owner(fd, owner_buffer[:])
+    credential_root, credential_err := strings.concatenate({argv[1], "/credentials"}, a)
+    files, file_err := strings.concatenate({argv[1], "/metamarketing/files"}, a)
+    if credential_err != nil || file_err != nil {fail("fixture app children")}
+    database, opened := auth.open(credential_root, true)
+    if opened != .Ok {fail("fixture shipping store")}
+    defer auth.close(&database)
+    clock := Fixture{now = time.time_to_unix(time.now())}
+    env := social.Env{store = &database, owner = owner, catalog = meta.catalog, scopes_allow = meta.scopes_allow,
+        now = fixture_now, clock_ctx = &clock,
+        gate = {live = fixture_live, active = fixture_live, deadline = time.tick_add(time.tick_now(), 10*time.Second)}}
+    seed(&env, files)
+}
+
+shipping_owner :: proc(fd: posix.FD, buffer: []u8) -> string {
+    info: posix.stat_t
+    if posix.fstat(fd, &info) != .OK || info.st_uid != posix.geteuid() ||
+       u32(transmute(posix._mode_t)info.st_mode) != 0o40700 {
+        fail("fixture app custody")
+    }
+    return fmt.bprintf(buffer, "%d:%d:%d", u32(info.st_uid), u64(info.st_dev), u64(info.st_ino))
+}
+
 main :: proc() {
     if len(os.args) < 2 {fail("fixture arguments")}
+    if os.args[1] == "seed-shipping" {seed_shipping(os.args[1:]); return}
     if os.args[1] == "discover" {
         family, known := registry.find(spec.FAMILY)
         if !known || family.social == nil || len(family.operations) != len(family.social.operations) {fail("registration")}
@@ -131,14 +173,30 @@ main :: proc() {
     defer if posix.close(effects_dir) != .OK {fail("close effects")}
     anchor := open_dir(root, "anchor")
     defer if posix.close(anchor) != .OK {fail("close anchor")}
-    broker_dir := open_dir(root, "broker")
-    defer if posix.close(broker_dir) != .OK {fail("close broker")}
+    shipping := os.args[5] == "dispatch-shipping"
+    broker_dir := posix.FD(-1) if shipping else open_dir(root, "broker")
+    defer if broker_dir >= 0 && posix.close(broker_dir) != .OK {fail("close broker")}
     files := open_dir(root, "files")
     defer if posix.close(files) != .OK {fail("close files")}
-    credential_root, c_error := strings.concatenate({os.args[1], "/credentials"}, a)
+    owner_buffer: [100]u8
+    owner := "fixture-owner"
+    credentials_parent := os.args[1]
+    app_dir := posix.FD(-1)
+    defer if app_dir >= 0 && posix.close(app_dir) != .OK {fail("close fixture app")}
+    if shipping {
+        suffix :: "/metamarketing"
+        if !strings.has_suffix(os.args[1], "/.noko/nokoapp"+suffix) || len(os.args) < 9 {
+            fail("shipping fixture coordinates")
+        }
+        credentials_parent = os.args[1][:len(os.args[1])-len(suffix)]
+        app_dir = open_dir(root, "..")
+        owner = shipping_owner(app_dir, owner_buffer[:])
+    }
+    credential_root, c_error := strings.concatenate({credentials_parent, "/credentials"}, a)
     file_root, f_error := strings.concatenate({os.args[1], "/files"}, a)
     if c_error != nil || f_error != nil {fail("fixture paths")}
     fixture := Fixture{broker_dir = broker_dir, fault = os.args[4], now = 1000}
+    if shipping {fixture.now = time.time_to_unix(time.now())}
     if fixture.fault == "expired" {fixture.now += 300}
     if fixture.fault == "rollback" {fixture.now -= 1}
     if fixture.fault == "plan-age-900" {fixture.now += 900}
@@ -146,7 +204,7 @@ main :: proc() {
     account_store, opened := auth.open(credential_root, os.args[5] == "seed")
     if opened != .Ok {fail("fixture store")}
     defer auth.close(&account_store)
-    env := social.Env{store = &account_store, owner = "fixture-owner",
+    env := social.Env{store = &account_store, owner = owner,
                       catalog = meta.catalog, scopes_allow = meta.scopes_allow,
                       now = fixture_now, clock_ctx = &fixture,
                       gate = {live = fixture_live, active = fixture_live,
@@ -170,8 +228,10 @@ main :: proc() {
 
     proof := os.args[5] == "proof"
     media := os.args[5] == "media-preview"
-    command, parsed := meta.parse(os.args[5:])
+    argv := os.args[8:] if shipping else os.args[5:]
+    command, parsed := meta.parse(argv)
     if !proof && !media && !parsed {fmt.println("Invalid"); return}
+    if shipping && command.id != .Plan_Apply {fail("shipping fixture only dispatches plan.apply")}
     port, valid := strconv.parse_uint(os.args[3], 10)
     if !valid || port == 0 || port > uint(max(u16)) {fail("fixture port")}
     ca, err := os.read_entire_file(os.args[2], a)
@@ -181,11 +241,23 @@ main :: proc() {
     defer cert_store.destroy(&roots)
     if cert_store.append_pem(&roots, ca) != nil {fail("fixture trust")}
     grants := [1]transport.Test_Grant{{host = "graph.facebook.com", address = {127, 0, 0, 1}, port = u16(port)}}
+    // The test transport rejects an invalid endpoint before opening a client.
+    // This makes an authenticated Unsent receipt without a network attempt.
+    if shipping && fixture.fault == "exchange-refused" {grants[0].port = 0}
     setup := transport.Test_Setup{grants = grants[:], roots = &roots,
         resolve = proc(_: rawptr, _: string, _: []transport.Address) -> int {return 0}}
     journal := meta.Journal{dir = anchor, client = {user = &fixture, fixture = fixture_peer},
                            user = &fixture, fault = journal_cut}
     digest := meta.sha("meta-fixture-key")
+    defer mem.zero_explicit(&digest, size_of(digest))
+    if shipping {
+        uid, valid_uid := strconv.parse_u64(os.args[7], 10)
+        if !valid_uid || uid == 0 || uid > u64(max(u32)) || u32(uid) == u32(posix.geteuid()) ||
+           !store.read(root, "effect-key", digest[:]) || digest == {} {
+            fail("shipping fixture broker custody")
+        }
+        journal.client = {socket = os.args[6], uid = u32(uid)}
+    }
     host := meta.Host{auth_env = &env, journal = &journal, dir = effects_dir, files = files,
                       file_root = file_root, key = &digest, test = &setup,
                       effect_fault = effect_cut, fault_user = &fixture}
