@@ -1820,10 +1820,22 @@ def _offers(c):
         yield ("V", "subsequentRefusal", "clearsUnusableState")
 
 
+def _check_axis_ids(row, coverage_id, expected_id, census):
+    _need(type(row) is list and bool(row) and _same(row[0], expected_id),
+          "axisId", _CEREMONY, census)
+    _need(_same(coverage_id, expected_id), "coverageId", _CEREMONY, census)
+
+
+def _check_axis_end(rows, coverage, census):
+    _need(len(rows) == census, "axisCensus", _CEREMONY, census)
+    _need(len(coverage) == census, "coverageId", _CEREMONY, census)
+
+
 def _ceremony_axes(section, coordinates):
     axes = section["axes"]
     rows = section["cases"]
     joined = section["joins"]
+    coverage = section["coverage"]["orderedIds"]
     _need(_same(axes["algorithm"], list(_ALGORITHMS)) and _same(axes["kind"], list(_KINDS)),
           "axisOrder", _CEREMONY)
     _need(_same(axes["tuplePrefixColumns"], ["algorithm", "kind"]), "axisColumns", _CEREMONY)
@@ -1846,7 +1858,8 @@ def _ceremony_axes(section, coordinates):
                                   for atom in leaf), "axisLeaf", _CEREMONY, census)
                     row = _at(rows, census, "axisCensus", _CEREMONY, census)
                     expected_id = "/".join((_CEREMONY, block, algorithm, kind, *leaf))
-                    _need(_same(row[0], expected_id), "axisId", _CEREMONY, census)
+                    _check_axis_ids(row, coverage[census] if census < len(coverage) else None,
+                                    expected_id, census)
                     _need((block == "joined") == (census in coordinates), "rootMembership",
                           _CEREMONY, census)
                     if census in coordinates:
@@ -1860,6 +1873,7 @@ def _ceremony_axes(section, coordinates):
                     census += 1
     _need(census == 1476 and _same(section["coverage"]["countByBlock"], dict(count_by_block)),
           "axisCensus", _CEREMONY, census)
+    _check_axis_end(rows, coverage, census)
     _need(type(joined) is dict and joined.keys() == {c.case.join for c in coordinates.values()},
           "joinMembership", _CEREMONY)
 
@@ -1898,6 +1912,21 @@ def _snapshot(section, row, position, side, census, use):
     return _case_site(f"/tables/snapshots/entries/{index}/{side}")
 
 
+def _check_offer(case, actual, ref, use, i, expected, final):
+    n = case.census
+    actor, cut, offered = expected
+    _need(type(actual) is list and len(actual) == len(_STEP_COLUMNS), "offerColumns",
+          _CEREMONY, n, use=use, position=i)
+    expectation = n if final else _open("reachability")
+    expected_row = [actor, cut, i, i, n, "joinedHistory",
+                    _open("productionAnchors"), offered, expectation]
+    for name, actual_value, expected_value in zip(_STEP_COLUMNS, actual, expected_row):
+        _need(_same(actual_value, expected_value), "offerField",
+              _CEREMONY, n, use=use, position=i, field=name)
+    _need(_same(ref, [actor, cut, i, case.join + "/" + actor + "/" + cut]),
+          "cutRef", _CEREMONY, n, use=use, position=i)
+
+
 def _check_offers(c, steps, refs, use, step_index, input_site, expectation_site):
     expected = tuple(_offers(c))
     case = c.case
@@ -1907,23 +1936,15 @@ def _check_offers(c, steps, refs, use, step_index, input_site, expectation_site)
     _need(type(steps) is list and type(refs) is list, "offerShape", _CEREMONY, n, use=use)
     for i, (actor, cut, offered) in enumerate(expected):
         _need(i < len(steps), "missingOffer", _CEREMONY, n, use=use, position=i)
-        actual = steps[i]
-        _need(type(actual) is list and len(actual) == len(_STEP_COLUMNS), "offerColumns",
-              _CEREMONY, n, use=use, position=i)
-        expectation = n if i == len(expected) - 1 else _open("reachability")
-        expected_row = [actor, cut, i, i, n, "joinedHistory",
-                        _open("productionAnchors"), offered, expectation]
-        for name, actual_value, expected_value in zip(_STEP_COLUMNS, actual, expected_row):
-            _need(_same(actual_value, expected_value), "offerField",
-                  _CEREMONY, n, use=use, position=i, field=name)
-        _need(i < len(refs) and _same(refs[i], [actor, cut, i, case.join + "/" + actor + "/" + cut]),
-              "cutRef", _CEREMONY, n, use=use, position=i)
+        final = i == len(expected) - 1
+        _check_offer(case, steps[i], refs[i] if i < len(refs) else None, use, i,
+                     (actor, cut, offered), final)
         step = f"/tables/stepRows/entries/{step_index}/{i}"
         local = Local(case, i, counts[actor, cut], actor, cut, _case_site(step))
         materialized.append(Offer(
             use, local, _case_site(f"/joins/{case.join.replace('/', '~1')}/cutRefs/{i}"),
             i, i, input_site, _case_site(step + "/6"), offered,
-            expectation_site if type(expectation) is int else _case_site(step + "/8"),
+            expectation_site if final else _case_site(step + "/8"),
             Site(input_site.version, input_site.path + "/variant"), (),
         ))
         counts[actor, cut] += 1
@@ -2455,28 +2476,15 @@ def _retry_observation(section, c, before, after, observation, use):
           "retryObservation", _CEREMONY, c.census, use=use)
 
 
-def _segment(section, c, parent, use):
+def _check_segment_join(c, links, join, use):
     case = c.case
     n = c.census
-    rows = section["cases"]
-    tables = section["tables"]
-    row = rows[n]
-    join = section["joins"][case.join]
-    method, target = _ROUTE[c.route]
-    fields = (
-        (0, case.id), (1, _REFS), (2, "isolated"), (3, n),
-        (4, [method, "/api/v1/auth/" + target]), (5, c.factors), (6, n),
-        (10, "freshRegister" if c.kind == "register" else "freshLogin"),
-    )
-    for column, literal in fields:
-        _need(_same(row[column], literal), "caseField", _CEREMONY, n, use=use,
-              field=_CASE_COLUMNS[column])
     _need(type(join) is dict and join.keys() == {
         "case", "crossFamilyRefs", "cutRefs", "forbid", "predecessorJoins",
         "projectionEvidence", "projectionRefs", "tuple",
     }, "joinFields", _CEREMONY, n, use=use)
     projection = {model: case.join + "/" + model for model in _LINK_ORDER}
-    _need(_same(row[11], [case.join, list(projection.values())]), "caseLinks", _CEREMONY, n, use=use)
+    _need(_same(links, [case.join, list(projection.values())]), "caseLinks", _CEREMONY, n, use=use)
     _need(_same(join["case"], case.id), "joinBacklink", _CEREMONY, n, use=use)
     _need(_same(join["projectionRefs"], projection), "projectionRefs", _CEREMONY, n, use=use)
     _need(_same(join["forbid"], _FORBID), "forbid", _CEREMONY, n, use=use)
@@ -2487,6 +2495,90 @@ def _segment(section, c, parent, use):
         "publicationExactCase": _open("joinedProjections"),
         "publicationRoute": c.route,
     }), "crossFamilyRefs", _CEREMONY, n, use=use)
+
+
+def _check_deficits(c, actual, use):
+    n = c.census
+    expected_deficits = ["syntheticOperands", "wireAndDom", "productionAnchors", "reachability"]
+    if c.route == "signedOut" or c.suffix == "receiptDelayed":
+        expected_deficits.extend(("baselineCounts", "branch"))
+    expected_deficits.append("joinedProjections")
+    _need(_same(actual, [c.case.id, expected_deficits]),
+          "deficits", _CEREMONY, n, use=use)
+    return tuple(_case_site(f"/openItems/deficits/{n}/1/{i}")
+                 for i in range(len(expected_deficits)))
+
+
+def _check_variant(c, joint, input_variant, use):
+    n = c.census
+    variant = _variant(c)
+    _need(type(joint) is dict and type(input_variant) is dict
+          and joint.keys() == input_variant.keys() == variant.keys(),
+          "tupleField", _CEREMONY, n, use=use, field=next(iter(variant)))
+    for name, value in variant.items():
+        _need(_same(joint[name], value) and _same(input_variant[name], value),
+              "tupleField", _CEREMONY, n, use=use, field=name)
+    return variant
+
+
+def _check_case_fields(c, row, use):
+    n = c.census
+    method, target = _ROUTE[c.route]
+    fields = (
+        (0, c.case.id), (1, _REFS), (2, "isolated"), (3, n),
+        (4, [method, "/api/v1/auth/" + target]), (5, c.factors), (6, n),
+        (10, "freshRegister" if c.kind == "register" else "freshLogin"),
+    )
+    for column, literal in fields:
+        _need(_same(row[column], literal), "caseField", _CEREMONY, n, use=use,
+              field=_CASE_COLUMNS[column])
+
+
+# Joined healthy controls transcribed from the pinned ceremony followup table.
+_FOLLOWUP = {
+    "freshRegister": [
+        "newConnectionAndIntent", "freshSyntheticInvitation", "registerOptions",
+        "create", "enrollFinish", "mappedStatusWithoutNext",
+    ],
+    "freshLogin": [
+        "newConnectionAndIntent", "loginOptions", "get", "loginFinish",
+        "mappedStatusAdvisory",
+    ],
+}
+
+
+def _check_followup(followup, control, n, use):
+    login = followup == "freshLogin"
+    ones = {
+        "browserOptionsRequests", "browserFinishRequests", "serverFinishRequests",
+        "finishHandler", "takes", "verificationAttempts", "credentialCommits",
+        "reservations", "inserts", "promotions",
+    }
+    ones.update(("clientNextAcceptances", "counterCommits", "serverNextActivations")
+                if login else ("invitationConsumptions",))
+    expected = {
+        "ordered": _FOLLOWUP[followup],
+        "final": {
+            "binding": "verifiedLogin" if login else "lifecycleOnly",
+            "dispatch": {name: int(name in ones) for name in _DISPATCH_COLUMNS},
+            "grant": [], "hash": "hashB", "intent": "intentB", "status": "advisory",
+        },
+    }
+    _need(_same(control, expected), "followup", _CEREMONY, n, use=use)
+    return tuple(_case_site(f"/tables/followup/{followup}/ordered/{i}")
+                 for i in range(len(expected["ordered"]))) + (
+        _case_site(f"/tables/followup/{followup}/final"),)
+
+
+def _segment(section, c, parent, use):
+    case = c.case
+    n = c.census
+    rows = section["cases"]
+    tables = section["tables"]
+    row = rows[n]
+    join = section["joins"][case.join]
+    _check_case_fields(c, row, use)
+    _check_segment_join(c, row[11], join, use)
 
     setup_entry, setup = _entry(section, section["setups"], "setups", 16, row[3], n, use=use)
     kind_offset = 0 if c.kind == "register" else 1
@@ -2522,33 +2614,16 @@ def _segment(section, c, parent, use):
     cleanup_sites = tuple(_case_site(f"/tables/cleanup/{cleanup}/{i}")
                           for i in range(len(tables["cleanup"][cleanup])))
     followup = row[10]
-    control = tables["followup"][followup]
-    _need(type(control) is dict and control.keys() == {"ordered", "final"},
-          "followup", _CEREMONY, n, use=use)
-    followup_sites = tuple(_case_site(f"/tables/followup/{followup}/ordered/{i}")
-                           for i in range(len(control["ordered"])))
-    followup_sites += (_case_site(f"/tables/followup/{followup}/final"),)
+    followup_sites = _check_followup(followup, tables["followup"].get(followup), n, use)
     deficits = section["openItems"]["deficits"]
-    expected_deficits = ["syntheticOperands", "wireAndDom", "productionAnchors", "reachability"]
-    if c.route == "signedOut" or c.suffix == "receiptDelayed":
-        expected_deficits.extend(("baselineCounts", "branch"))
-    expected_deficits.append("joinedProjections")
-    _need(_same(_at(deficits, n, "deficitIndex", _CEREMONY, n, use=use), [case.id, expected_deficits]),
-          "deficits", _CEREMONY, n, use=use)
-    deficit_sites = tuple(_case_site(f"/openItems/deficits/{n}/1/{i}")
-                          for i in range(len(expected_deficits)))
+    deficit_sites = _check_deficits(c, _at(deficits, n, "deficitIndex", _CEREMONY, n, use=use), use)
 
     input_index, inputs = _entry(section, section["inputs"], "inputs", 1208, n, n, use=use)
     input_site = _case_site(f"/inputs/entries/{input_index}")
     _need(type(inputs) is dict and inputs.keys() == {"algorithm", "finishKind", "variant"}
           and _same(inputs["algorithm"], c.algorithm) and _same(inputs["finishKind"], c.kind),
           "inputAxes", _CEREMONY, n, use=use)
-    variant = _variant(c)
-    for name, value in variant.items():
-        _need(type(join["tuple"]) is dict and type(inputs["variant"]) is dict
-              and join["tuple"].keys() == inputs["variant"].keys() == variant.keys()
-              and _same(join["tuple"][name], value) and _same(inputs["variant"][name], value),
-              "tupleField", _CEREMONY, n, use=use, field=name)
+    variant = _check_variant(c, join["tuple"], inputs["variant"], use)
     expected_index = _DISPATCH_SELECTION[c.route, c.variant][_SUFFIXES.index(c.suffix)]
     expectation_index, observation = _entry(section, section["expectations"], "expectations",
                                             129, n, n, use=use, expected_index=expected_index)

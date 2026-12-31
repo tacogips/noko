@@ -521,6 +521,557 @@ class PinnedControls(Control):
                 self.assertEqual([census._pointer(self.cases, site.path)
                                   for site in (gap.related[0], gap.at, gap.related[1])], [8, 7, 7])
 
+    def _reviewed_occurrences(self):
+        # Join-plan 115–151 gives the four cells, eight route blocks and
+        # two predecessor edges. Build expected paths without census._coordinates.
+        cases = {}
+        paths = {}
+        suffixes = (
+            "complete", "firstLoss", "resumedLoss", "receiptLost", "receiptTruncated",
+            "receiptDelayed", "receiptCancelled", "releaseFailedFull",
+            "firstLossCleanupRetry", "resumedLossCleanupRetry",
+        )
+        family = "ceremony_matrix"
+        for base, algorithm, kind, options, finish in (
+            (1130, "ES256", "register", "registerOptions", "enrollFinish"),
+            (1188, "ES256", "login", "loginOptions", "loginFinish"),
+            (1246, "Ed25519", "register", "registerOptions", "enrollFinish"),
+            (1304, "Ed25519", "login", "loginOptions", "loginFinish"),
+        ):
+            for offset, route, variant, ancestors in (
+                (0, options, "new", ()), (8, finish, "new", (base,)),
+                (18, "mappedStatus", "mapped", (base + 8, base)),
+                (26, "signedOut", "unmapped", ()), (34, "signedOut", "absent", ()),
+                (42, "logoutAck", "mapped", (base + 8, base)),
+                (50, "logoutAck", "absent", ()),
+            ):
+                for i, suffix in enumerate(suffixes if offset == 8 else suffixes[:8]):
+                    n = base + offset + i
+                    cases[n] = census.Case(
+                        f"{family}/joined/{algorithm}/{kind}/{route}/{variant}/{suffix}", n,
+                        f"join/{family}/{route}/{algorithm}/{kind}/{variant}/{suffix}",
+                    )
+                    paths[n] = (n, *ancestors)
+
+        self.assertEqual(len(self.worlds), 232)
+        for root, path in paths.items():
+            world = self.worlds[root - 1130]
+            self.assertEqual(world.root, cases[root])
+            self.assertEqual(len(world.segments), len(path))
+            for depth in range(len(path) - 1, -1, -1):
+                n = path[depth]
+                joins = tuple(cases[i].join for i in path[:depth + 1])
+                use = census.Use(cases[root].join, joins)
+                segment = world.segments[len(path) - 1 - depth]
+                self.assertEqual(segment.case, cases[n])
+                self.assertEqual(segment.use, use)
+                self.assertEqual(segment.parent,
+                                 cases[path[depth + 1]].join if depth + 1 < len(path) else None)
+                yield path, depth, segment, use
+
+    def _rejects_ceremony(self, rule, call, *args, use=None, **site):
+        diagnostic = self.rejects(rule, call, *args, use=use, **site)
+        self.assertEqual(diagnostic.family, "ceremony_matrix")
+        self.assertEqual(diagnostic.use, use)
+
+    def test_each_root_rejects_id_and_coverage_edits_at_the_axis(self):
+        rows = self.section["cases"]
+        ids = self.section["coverage"]["orderedIds"]
+        for path, depth, segment, _ in self._reviewed_occurrences():
+            if depth:
+                continue
+            n = path[0]
+            row = rows[n]
+            expected_id = segment.case.id
+            with self.subTest(census=n):
+                # Leave the duplicate's source row in place. For a transpose
+                # the first changed row is n and n+1 carries its original ID.
+                neighbor = n + 1
+                census._check_axis_ids(row, ids[n], expected_id, n)
+                census._check_axis_ids(rows[neighbor], ids[neighbor], ids[neighbor], neighbor)
+                for changed in (row[1:], [], [rows[n - 1][0], *row[1:]],
+                                [expected_id + "/renamed", *row[1:]]):
+                    self._rejects_ceremony(
+                        "axisId", census._check_axis_ids, changed,
+                        ids[n], expected_id, n, census_index=n
+                    )
+                for replacement in (None, ids[n - 1], expected_id + "/renamed", ids[neighbor]):
+                    self._rejects_ceremony(
+                        "coverageId", census._check_axis_ids, row, replacement,
+                        expected_id, n, census_index=n
+                    )
+                self._rejects_ceremony(
+                    "axisId", census._check_axis_ids, [ids[n - 1], *row[1:]],
+                    ids[n - 1], expected_id, n, census_index=n
+                )
+                # Removing a row shifts the next pair into n. Inserting a
+                # duplicate keeps n valid and fails at the first shifted row.
+                self._rejects_ceremony(
+                    "axisId", census._check_axis_ids, rows[neighbor], ids[neighbor],
+                    expected_id, n, census_index=n
+                )
+                self._rejects_ceremony(
+                    "axisId", census._check_axis_ids, row, ids[n],
+                    ids[neighbor], neighbor, census_index=neighbor
+                )
+                transposed = {n: [ids[neighbor], *row[1:]],
+                              neighbor: [expected_id, *rows[neighbor][1:]]}
+                self._rejects_ceremony(
+                    "axisId", census._check_axis_ids, transposed[n], ids[neighbor],
+                    expected_id, n, census_index=n
+                )
+                self._rejects_ceremony(
+                    "axisId", census._check_axis_ids, transposed[neighbor], expected_id,
+                    ids[neighbor], neighbor, census_index=neighbor
+                )
+        # No row comparisons or ID hashing are repeated for the excess check.
+        self._rejects_ceremony(
+            "axisCensus", census._check_axis_end, rows + rows[-2:], ids, 1476,
+            census_index=1476
+        )
+        self._rejects_ceremony(
+            "coverageId", census._check_axis_end, rows, ids + ids[-2:], 1476,
+            census_index=1476
+        )
+
+    def test_each_occurrence_rejects_citation_link_and_deficit_edits(self):
+        section = self.section
+        citations = (
+            "membership", "externalRows", "commonVocabulary", "acceptance", "commit",
+            "wire", "publication", "intent", "lifecycle", "joins", "joins",
+        )
+        for path, depth, segment, use in self._reviewed_occurrences():
+            n = path[depth]
+            c = self.coordinates[n]
+            row = section["cases"][n]
+            links = row[11]
+            joint = section["joins"][segment.case.join]
+            with self.subTest(root=path[0], census=n):
+                self.assertEqual(tuple(row[1]), citations)
+                for i, citation in enumerate(citations):
+                    for refs in (citations[:i] + citations[i + 1:],
+                                 citations[:i] + (citation,) + citations[i:],
+                                 citations[:i] + ("foreign",) + citations[i + 1:]):
+                        mutant = [row[0], list(refs), *row[2:]]
+                        self._rejects_ceremony(
+                            "caseField", census._check_case_fields, c, mutant, use,
+                            use=use, census_index=n, field="refs"
+                        )
+                reordered = list(citations)
+                reordered[8], reordered[9] = reordered[9], reordered[8]
+                self._rejects_ceremony(
+                    "caseField", census._check_case_fields, c,
+                    [row[0], reordered, *row[2:]], use,
+                    use=use, census_index=n, field="refs"
+                )
+
+                other = section["cases"][n - 1 if n == 1361 else n + 1]
+                projected = [segment.case.join + "/" + model for model in "SHBPV"]
+                self.assertEqual(links, [segment.case.join, projected])
+                for candidate in ([other[11][0], projected],
+                                  [links[0], [projected[1], projected[0], *projected[2:]]],
+                                  [links[0], projected + [projected[-1]]]):
+                    self._rejects_ceremony(
+                        "caseLinks", census._check_segment_join, c, candidate, joint,
+                        use, use=use, census_index=n
+                    )
+                self._rejects_ceremony(
+                    "joinBacklink", census._check_segment_join, c, links,
+                    {**joint, "case": other[0]}, use, use=use, census_index=n
+                )
+                self._rejects_ceremony(
+                    "projectionEvidence", census._check_segment_join, c, links,
+                    {**joint, "projectionEvidence": {"resolved": True}}, use,
+                    use=use, census_index=n
+                )
+                for i in range(len(joint["forbid"])):
+                    forbidden = [*joint["forbid"][:i], *joint["forbid"][i + 1:]]
+                    self._rejects_ceremony(
+                        "forbid", census._check_segment_join, c, links,
+                        {**joint, "forbid": forbidden}, use, use=use, census_index=n
+                    )
+                for model in "SHBPV":
+                    mutation = {**joint["projectionRefs"], model: links[0] + "/unbound"}
+                    self._rejects_ceremony(
+                        "projectionRefs", census._check_segment_join, c, links,
+                        {**joint, "projectionRefs": mutation}, use,
+                        use=use, census_index=n
+                    )
+                for key in ("custodyExactCase", "publicationExactCase", "publicationRoute"):
+                    mutation = {**joint["crossFamilyRefs"], key: None}
+                    self._rejects_ceremony(
+                        "crossFamilyRefs", census._check_segment_join, c, links,
+                        {**joint, "crossFamilyRefs": mutation}, use,
+                        use=use, census_index=n
+                    )
+
+                names = ["syntheticOperands", "wireAndDom", "productionAnchors", "reachability"]
+                if "/signedOut/" in segment.case.id or segment.case.id.endswith("/receiptDelayed"):
+                    names += ["baselineCounts", "branch"]
+                names += ["joinedProjections"]
+                deficit = section["openItems"]["deficits"][n]
+                self.assertEqual(census._check_deficits(c, deficit, use), segment.deficits)
+                self.assertEqual([site.path for site in segment.deficits], [
+                    f"/ceremony_matrix/openItems/deficits/{n}/1/{i}" for i in range(len(names))
+                ])
+                self._rejects_ceremony(
+                    "deficits", census._check_deficits, c, [other[0], names], use,
+                    use=use, census_index=n
+                )
+                for i, name in enumerate(names):
+                    for altered in (names[:i] + names[i + 1:],
+                                    names[:i] + [name] + names[i:],
+                                    names[:i] + ["resolved"] + names[i + 1:]):
+                        self._rejects_ceremony(
+                            "deficits", census._check_deficits, c,
+                            [segment.case.id, altered], use, use=use, census_index=n
+                        )
+                transposed = [names[1], names[0], *names[2:]]
+                self._rejects_ceremony(
+                    "deficits", census._check_deficits, c,
+                    [segment.case.id, transposed], use, use=use, census_index=n
+                )
+                census._check_case_fields(c, row, use)
+                census._check_segment_join(c, links, joint, use)
+
+    def test_each_occurrence_rejects_single_and_compensating_tuple_edits(self):
+        section = self.section
+        keys = (
+            "attemptOrdinals ceremonyDeadlineNs ceremonyID challenge connectionIndex credential "
+            "frameID generation hash incarnation intent invitationDeadlineNs kind offset "
+            "receiptOrdinal requestTicket route sessionDeadlineNs slotIdentity subject"
+        ).split()
+        for path, depth, segment, use in self._reviewed_occurrences():
+            n = path[depth]
+            c = self.coordinates[n]
+            join = section["joins"][segment.case.join]
+            table = section["inputs"]
+            input_variant = table["entries"][table["indexByCase"][n]]["variant"]
+            joint_variant = join["tuple"]
+            self.assertEqual(input_variant.keys(), set(keys))
+            self.assertEqual(joint_variant.keys(), set(keys))
+            for field in keys:
+                with self.subTest(root=path[0], census=n, field=field):
+                    mutated_join = {**joint_variant, field: None}
+                    mutated_input = {**input_variant, field: None}
+                    for actual_join, actual_input in ((mutated_join, input_variant),
+                                                      (joint_variant, mutated_input),
+                                                      (mutated_join, mutated_input)):
+                        self._rejects_ceremony(
+                            "tupleField", census._check_variant,
+                            c, actual_join, actual_input, use, field=field,
+                            use=use, census_index=n
+                        )
+            census._check_variant(c, joint_variant, input_variant, use)
+
+    def test_each_recursive_use_rejects_substituted_parent_and_backlink(self):
+        section = self.section
+        inherited = 0
+        for path, depth, segment, use in self._reviewed_occurrences():
+            if depth == 0:
+                continue
+            inherited += 1
+            n, child = path[depth], path[depth - 1]
+            child_row, parent_row = section["cases"][child], section["cases"][n]
+            parent = use.path[-1]
+            child_join = use.path[-2]
+            c = self.coordinates[child]
+            own_use = census.Use(child_join, (child_join,))
+            join = section["joins"][child_join]
+            self.assertEqual(parent_row[11][0], parent)
+            sibling = section["cases"][n + 1]
+            other_n = 1130 + (n - 1130 + 116) % 232
+            other_world = section["cases"][other_n]
+            with self.subTest(root=path[0], child=child, parent=n):
+                for predecessors in ([], [parent, parent], [sibling[11][0]],
+                                     [other_world[11][0]], [use.root], [child_join]):
+                    self._rejects_ceremony(
+                        "predecessor", census._check_predecessor, c, predecessors,
+                        parent, use=own_use, census_index=child
+                    )
+                # Compensate by moving the parent reference and giving the
+                # substituted join the expected parent's case backlink.
+                alias_join = other_world[11][0]
+                alias_use = census.Use(alias_join, (alias_join,))
+                candidates = {
+                    child_join: {**join, "predecessorJoins": [alias_join]},
+                    alias_join: {**section["joins"][alias_join], "case": parent_row[0]},
+                }
+                self._rejects_ceremony(
+                    "predecessor", census._check_predecessor, c,
+                    candidates[child_join]["predecessorJoins"], parent,
+                    use=own_use, census_index=child
+                )
+                self._rejects_ceremony(
+                    "joinBacklink", census._check_segment_join,
+                    self.coordinates[other_n], other_world[11], candidates[alias_join],
+                    alias_use, use=alias_use, census_index=other_n
+                )
+                census._check_predecessor(c, join["predecessorJoins"], parent)
+                census._check_segment_join(c, child_row[11], join, own_use)
+        self.assertEqual(inherited, 168)
+
+    def test_each_occurrence_keeps_controls_and_pointers_at_its_own_sites(self):
+        section = self.section
+        tables = section["tables"]
+        first_use = {}
+        for path, depth, segment, use in self._reviewed_occurrences():
+            n = path[depth]
+            c = self.coordinates[n]
+            row = section["cases"][n]
+            with self.subTest(root=path[0], census=n):
+                # The referenced steps stay local. Repeated inherited uses
+                # share physical sites and keep separate occurrence records.
+                earlier = first_use.setdefault(n, segment)
+                if earlier is not segment:
+                    self.assertNotEqual(earlier.use, use)
+                    self.assertIsNot(earlier.gaps[0], segment.gaps[0])
+                    for previous, current in zip(earlier.steps, segment.steps, strict=True):
+                        self.assertIsNot(previous, current)
+                        self.assertEqual(previous.local, current.local)
+                        self.assertNotEqual(previous.use, current.use)
+                input_index = section["inputs"]["indexByCase"][n]
+                input_path = f"/ceremony_matrix/inputs/entries/{input_index}"
+                observation_index = section["expectations"]["indexByCase"][n]
+                expectation_path = f"/ceremony_matrix/expectations/entries/{observation_index}"
+                seen = Counter()
+                for i, offer in enumerate(segment.steps):
+                    actor, cut = tables["stepRows"]["entries"][n][i][:2]
+                    local = f"/ceremony_matrix/tables/stepRows/entries/{n}/{i}"
+                    cut_ref = segment.case.join.replace("/", "~1")
+                    self.assertEqual(offer.use, use)
+                    self.assertEqual(offer.local, census.Local(
+                        segment.case, i, seen[actor, cut], actor, cut,
+                        census.Site(census._CASES, local)))
+                    seen[actor, cut] += 1
+                    self.assertEqual(offer.fault, census.Site(census._CASES, local + "/6"))
+                    self.assertEqual(offer.cut_ref, census.Site(
+                        census._CASES, f"/ceremony_matrix/joins/{cut_ref}/cutRefs/{i}"))
+                    self.assertEqual(offer.input, census.Site(census._CASES, input_path))
+                    self.assertEqual(offer.tuple_site,
+                                     census.Site(census._CASES, input_path + "/variant"))
+                    expected_path = local + "/8" if i < len(segment.steps) - 1 else expectation_path
+                    self.assertEqual(offer.expectation, census.Site(census._CASES, expected_path))
+                    for gap, site, name in zip(
+                        offer.obligations[:3],
+                        (offer.fault, offer.cut_ref, offer.expectation),
+                        ("productionBarrierAndFaultOccurrence", "perOccurrenceIdentityRefinement",
+                         "exactObservationAtItsOwnOccurrence"),
+                        strict=True,
+                    ):
+                        self.assertEqual((gap.use, gap.at, gap.position, gap.obligation),
+                                         (use, site, i, name))
+                self.assertTrue(all(gap.use == use for gap in segment.gaps))
+                first_offer_gap = len(segment.setup) + 1
+                offer_gaps = tuple(gap for offer in segment.steps for gap in offer.obligations)
+                self.assertEqual(segment.gaps[first_offer_gap:first_offer_gap + len(offer_gaps)],
+                                 offer_gaps)
+
+                args = (c, segment.parent, use)
+                setup = 13
+                if "/registerOptions/" in segment.case.id:
+                    setup = 9
+                elif "/loginOptions/" in segment.case.id:
+                    setup = 10
+                elif "/enrollFinish/" in segment.case.id:
+                    setup = 0
+                elif "/loginFinish/" in segment.case.id:
+                    setup = 1
+                elif "/mapped/" in segment.case.id:
+                    setup = 14 if "/register/" in segment.case.id else 15
+                sequences = tables["setupSequences"]
+                self.assertEqual(segment.setup[0].path,
+                                 f"/ceremony_matrix/tables/setupSequences/{setup}/0")
+                mutant = list(sequences)
+                mutant[setup] = sequences[setup][1:]
+                self._rejects_ceremony(
+                    "setupSequence", census._segment,
+                    {**section, "tables": {**tables, "setupSequences": mutant}}, *args,
+                    use=use, census_index=n
+                )
+                for column, side, wrong_side in ((7, "before", "after"), (8, "after", "before")):
+                    changed = list(row)
+                    changed[column] = [n, wrong_side]
+                    self._rejects_ceremony(
+                        "snapshotSide", census._snapshot, section, changed, column,
+                        side, n, use, use=use, census_index=n, field=side
+                    )
+
+                cleanup = row[9]
+                steps = tables["cleanup"][cleanup]
+                self.assertEqual(segment.cleanup[-1].path,
+                                 f"/ceremony_matrix/tables/cleanup/{cleanup}/{len(steps) - 1}")
+                edited = {**tables["cleanup"], cleanup: [*steps[:-1], "resolved"]}
+                self._rejects_ceremony(
+                    "cleanup", census._segment,
+                    {**section, "tables": {**tables, "cleanup": edited}}, *args,
+                    use=use, census_index=n
+                )
+
+                key = "freshRegister" if "/register/" in segment.case.id else "freshLogin"
+                control = tables["followup"][key]
+                self.assertEqual(segment.followup[-1].path, f"/ceremony_matrix/tables/followup/{key}/final")
+                ordered = control["ordered"]
+                for altered in (ordered[:-1], [ordered[1], ordered[0], *ordered[2:]]):
+                    self._rejects_ceremony(
+                        "followup", census._check_followup, key,
+                        {**control, "ordered": altered}, n, use, use=use, census_index=n
+                    )
+                final = control["final"]
+                for field in final:
+                    self._rejects_ceremony(
+                        "followup", census._check_followup, key,
+                        {**control, "final": {**final, field: None}}, n, use,
+                        use=use, census_index=n
+                    )
+                for name in final["dispatch"]:
+                    dispatch = {**final["dispatch"], name: 1 - final["dispatch"][name]}
+                    self._rejects_ceremony(
+                        "followup", census._check_followup, key,
+                        {**control, "final": {**final, "dispatch": dispatch}}, n, use,
+                        use=use, census_index=n
+                    )
+                self.assertEqual(census._check_followup(key, control, n, use), segment.followup)
+
+    def test_each_step_rejects_single_actor_cut_and_reference_edits(self):
+        section = self.section
+        steps_table = section["tables"]["stepRows"]
+        for path, depth, segment, use in self._reviewed_occurrences():
+            n = path[depth]
+            self.assertEqual(steps_table["indexByCase"][n], n)
+            steps = steps_table["entries"][n]
+            refs = section["joins"][segment.case.join]["cutRefs"]
+            for i, row in enumerate(steps):
+                expected = (row[0], row[1], row[7])
+                final = i == len(steps) - 1
+                with self.subTest(root=path[0], census=n, position=i):
+                    for column, field in ((0, "actor"), (1, "cut")):
+                        changed = list(row)
+                        changed[column] = "unknown"
+                        self._rejects_ceremony(
+                            "offerField", census._check_offer, segment.case, changed,
+                            refs[i], use, i, expected, final,
+                            use=use, census_index=n, position=i, field=field
+                        )
+                    for column, replacement in ((0, "unknown"), (1, "unknown"), (2, True),
+                                                (3, segment.case.join + "/elsewhere")):
+                        changed_ref = list(refs[i])
+                        changed_ref[column] = replacement
+                        self._rejects_ceremony(
+                            "cutRef", census._check_offer, segment.case, row,
+                            changed_ref, use, i, expected, final,
+                            use=use, census_index=n, position=i
+                        )
+                    census._check_offer(segment.case, row, refs[i], use, i, expected, final)
+
+    def test_each_occurrence_rejects_splices_and_trailing_extras(self):
+        section = self.section
+        table = section["tables"]["stepRows"]
+        for path, depth, segment, use in self._reviewed_occurrences():
+            n = path[depth]
+            c = self.coordinates[n]
+            steps = table["entries"][n]
+            refs = section["joins"][segment.case.join]["cutRefs"]
+            other_n = 1130 + (n - 1130 + 116) % 232
+            other_steps = table["entries"][other_n]
+            first, second = steps[:2]
+            # Independently locate the first excess using the join-plan
+            # segments and suffixes, including the two retry variants.
+            route, _, suffix = segment.case.id.split("/")[-3:]
+            options = route.endswith("Options")
+            finish = route.endswith("Finish")
+            first_loss = suffix.startswith("firstLoss")
+            resumed_loss = suffix.startswith("resumedLoss")
+            failed = suffix == "releaseFailedFull"
+            abort = first_loss or resumed_loss or failed
+            body = 9 if finish else 3 if route == "logoutAck" else 1
+            attempts = 1 if first_loss else 5 if resumed_loss else 2
+            cleanup = (1 if options else 2 if finish else 0) if abort else 0
+            if suffix.endswith("CleanupRetry"):
+                cleanup += 4
+            excess = 6 + body + 1 + attempts + 1 + cleanup + 3 + int(
+                suffix == "receiptCancelled") + int(failed)
+            self.assertEqual(len(steps), excess)
+            args = (use, n, segment.steps[0].input, segment.steps[-1].expectation)
+            with self.subTest(root=path[0], census=n):
+                self._rejects_ceremony(
+                    "offerField", census._check_offers, c,
+                    [second, first, *steps[2:]], [refs[1], refs[0], *refs[2:]], *args,
+                    use=use, census_index=n, position=0, field="actor"
+                )
+                # A stutter has a new ordinal and a matching cut reference
+                # yet repeats launch where the request must occur.
+                stutter = [*first[:2], 1, 1, *first[4:]]
+                stutter_ref = [*refs[0][:2], 1, refs[0][3]]
+                self._rejects_ceremony(
+                    "offerField", census._check_offers, c,
+                    [first, stutter, *steps[1:]], [refs[0], stutter_ref, *refs[1:]], *args,
+                    use=use, census_index=n, position=1, field="actor"
+                )
+                premature = [*first[:7], "refuseAfterLoss", first[8]]
+                self._rejects_ceremony(
+                    "offerField", census._check_offers, c, [premature, *steps[1:]],
+                    refs, *args, use=use, census_index=n, position=0, field="offered"
+                )
+                # The other algorithm uses the same first actor, cut and
+                # ordinals; its first input pointer still identifies its own case.
+                self._rejects_ceremony(
+                    "offerField", census._check_offers, c, other_steps, refs, *args,
+                    use=use, census_index=n, position=0, field="inputRef"
+                )
+                self._rejects_ceremony(
+                    "cutRef", census._check_offers, c, steps, refs[:-1], *args,
+                    use=use, census_index=n, position=excess - 1
+                )
+                for outer_steps, outer_refs in (
+                    (steps + steps[-2:], refs), (steps, refs + refs[-2:]),
+                    (steps + steps[-2:], refs + refs[-2:]),
+                ):
+                    self._rejects_ceremony(
+                        "extraOffer", census._check_offers, c, outer_steps,
+                        outer_refs, *args, use=use, census_index=n, position=excess
+                    )
+
+    def test_all_thirty_two_conflicts_reject_suppression_at_each_counter_site(self):
+        section = self.section
+        tables = section["tables"]
+        snapshots = tables["snapshots"]
+        for start, child_snapshot in ((1206, 21), (1230, 23), (1322, 21), (1346, 23)):
+            for n in range(start, start + 8):
+                world = self.worlds[n - 1130]
+                c = self.coordinates[n]
+                join = section["cases"][n][11][0]
+                use = census.Use(join, (join,))
+                prefix = "/ceremony_matrix/tables/snapshots/entries/"
+                conflict = census._chronology(section, world, c)
+                self.assertEqual(conflict.use, use)
+                self.assertEqual(conflict.previous_after.path, prefix + "1/after/tracked/counterK")
+                self.assertEqual(conflict.next_before.path,
+                                 f"{prefix}{child_snapshot}/before/tracked/counterK")
+                self.assertEqual(conflict.next_after.path,
+                                 f"{prefix}{child_snapshot}/after/tracked/counterK")
+                gap = world.segments[-1].gaps[-1]
+                self.assertEqual((gap.use, gap.kind, gap.obligation, gap.position),
+                                 (use, "Chronology", "counterKConflict", None))
+                self.assertEqual(gap.at, conflict.next_before)
+                self.assertEqual(gap.related, (conflict.previous_after, conflict.next_after))
+                for index, side, value in ((1, "before", 8), (1, "after", 7),
+                                           (child_snapshot, "before", 8), (child_snapshot, "after", 8)):
+                    with self.subTest(census=n, snapshot=index, side=side):
+                        entries = list(snapshots["entries"])
+                        pair = entries[index]
+                        state = pair[side]
+                        entries[index] = {**pair, side: {
+                            **state, "tracked": {**state["tracked"], "counterK": value},
+                        }}
+                        modified = {**section, "tables": {**tables, "snapshots": {
+                            **snapshots, "entries": entries,
+                        }}}
+                        self._rejects_ceremony(
+                            "chronologySites", census._chronology, modified, world, c,
+                            census_index=n, use=use
+                        )
+
     def test_every_occurrence_rejects_step_edits_in_its_own_use(self):
         step_rows = self.section["tables"]["stepRows"]
         for world in self.worlds:
