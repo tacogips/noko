@@ -34,14 +34,19 @@ with only the old `State` in scope, and assignments test the same post-valuation
 against terms computed from pre-bound values. `safe` receives the entire
 valuation.
 
-The authored Lean target states and implements the two-way case correspondence,
-source-state dependency, initialization and conditional path induction. The
-case correspondence includes all five write predicates on every path through
-`applyInput`. `one_step_iff_case_obligations` gives the preservation obligation
-with each branch and its symbolic operands explicit. Discharging
-`OneStepCases` for every branch is open. The conditional reachability theorem
-requires that proof before it can establish universal safety. Coordinator
-execution and independent review of this increment are pending.
+The generated `AccountBinding.lean` proves two-way case correspondence,
+source-state dependency, initialization and conditional path induction.
+The case correspondence includes all five write predicates on every path
+through `applyInput`. `one_step_iff_case_obligations` gives the preservation
+obligations with each branch and its symbolic operands explicit.
+`reachable_safe` in the generated base still takes `OneStep` as a hypothesis.
+
+The separately audited `Join.lean` supplies that hypothesis for the exact
+translated relation. It uses 17 exports from the five preservation
+lanes to prove `production : OneStep`, `production_cases : OneStepCases` and
+`all_safe : ∀ v : Valuation, Reachable v → safe v`. The preservation evidence
+records the audited closure, reviewed revisions and coordinator receipts.
+[Join.lean](Join.lean) · [Recorded evidence](preservation.md#recorded-evidence)
 
 ## Coordinator execution
 
@@ -51,6 +56,9 @@ in order, continuing to proof only after the translation and mapping controls
 exit successfully.
 
 ```sh
+set -eu
+umask 077
+unset RAVEN_LEAN_SRC RAVEN_LEAN_OLEAN LEAN_PATH
 binding=tests/browser_account/proofs/binding
 binding_run=$(mktemp -d .raven/browser-binding.XXXXXXXX)
 
@@ -60,6 +68,7 @@ python3 -B "$binding/translate.py" --lean "$binding_run/AccountBinding.lean" \
 python3 -B -m unittest discover -s "$binding" -p test_translate.py
 
 python3 -B scripts/migration/formal.py \
+  --seconds 180 \
   --input odin/webauth/account_binding.qnt \
   --input "$binding/translate.py" \
   --input "$binding/Semantics.lean.in" \
@@ -68,9 +77,15 @@ python3 -B scripts/migration/formal.py \
   .raven/raven lean prove "$binding_run/AccountBinding.lean"
 ```
 
-Review the axioms printed for the named theorems and require only standard
-Lean axioms. Record the commit, full input and import digests, tool versions
-and Raven revision, command options, final exits, log paths and digests, and
-the proof audit. This is supplementary evidence. The exhaustive Veil gate
-for Slice B retains its existing no-verdict status. The previously specified
-simulations, directed checks, refutations and consumer replay remain separate.
+Review the axioms printed for the named theorems and require only `propext`,
+`Classical.choice` and `Quot.sound`. Record the commit, full input and import
+digests, tool versions and Raven revision, command options, final exits, log
+paths and digests, and the proof audit. Use the reviewed generated source and
+syntax tree as inputs to the assembly recipe.
+[Assembly recipe](preservation.md#coordinator-execution)
+
+The Lean result is supplementary. The original Slice B exhaustive Veil gate
+remains open after its timeout and no verdict. Quint engine definedness and
+correspondence with the current Odin consumer are independent obligations.
+The previously specified simulations, directed checks, refutations, consumer
+replay and migration acceptance gates remain in force.
