@@ -14,7 +14,7 @@ TRACE_BINDING :: `{"argv":{"#bigint":"1"},"caller":{"#bigint":"1"},"runID":{"#bi
 
 @(private = "file")
 trace_row :: proc(index: int, op, fault, result, phase: string, now: u64, held, spent, lost: bool) -> string {
-	return fmt.tprintf(`{"#meta":{"index":%d},"last":{"op":"%s","fault":"%s","time":{"#bigint":"%d"},"grant":%s,"result":"%s"},"s":{"phase":"%s","review":%s,"grant":%s,"layout":"exact","now":{"#bigint":"%d"},"held":%v,"spent":%v,"reply":false,"effects":{"#bigint":"0"},"lost":%v,"approvedRecovery":false}}`,
+	return fmt.tprintf(`{{"#meta":{{"index":%d}},"last":{{"op":"%s","fault":"%s","time":{{"#bigint":"%d"}},"grant":%s,"result":"%s"}},"s":{{"phase":"%s","review":%s,"grant":%s,"layout":"exact","now":{{"#bigint":"%d"}},"held":%v,"spent":%v,"reply":false,"effects":{{"#bigint":"0"}},"lost":%v,"approvedRecovery":false}}}}`,
 		index, op, fault, now, TRACE_BINDING, result, phase, TRACE_BINDING, TRACE_BINDING, now, held, spent, lost)
 }
 
