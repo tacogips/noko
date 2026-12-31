@@ -37,6 +37,14 @@ module owner {
     }
   }
 
+  // Probe an independent lock description and close it without starting
+  // a third modeled incarnation.
+  action probeLock(who: int): bool = all {
+    s.physical,
+    s' = s,
+    last' = event("probeLock", who, absent, if (s.stamp.owner == 0) "Acquired" else "Contended", absent),
+  }
+
   action hostAttach(attached: bool): bool = all {
     s.stamp.owner != 0, s.hostAttached != attached, not(attached) or s.accepting,
     s' = if (attached) s.with("hostAttached", true)
@@ -219,6 +227,12 @@ module owner {
     last' = event("generationBoundary", 0, absent, "Max", absent),
   }
 
+  action stoppedGenerationProbe: bool = all {
+    s.physical, s.stamp.owner != 0, not(s.accepting),
+    s' = s,
+    last' = event("generationBoundary", 0, absent, "Refused", absent),
+  }
+
   action cut(kind: str): bool = all {
     s.stamp.owner != 0,
     not(s.physical) or kind == "expire" or s.processBytes == absent,
@@ -241,10 +255,11 @@ module owner {
   }
 
   action step = any {
-    acquire(1), acquire(2), hostAttach(true), hostAttach(false),
+    acquire(1), acquire(2), probeLock(1), probeLock(2), hostAttach(true), hostAttach(false),
     publish(1, true), publish(2, true), publish(1, false), publish(2, false),
     freeze, submit(0), submit(1), submit(2), submit(3), consume, rotate(true), rotate(false),
     deliver(true), deliver(false), reply, read(1), read(2), changeSelection(1), changeSelection(2), maxGeneration,
+    stoppedGenerationProbe,
     cut("expire"), cut("stop"), cut("crash"), cut("replaceLock"),
     takeAck, publishAck(true), publishAck(false), shutdown(true), shutdown(false),
     renameOpen, readProcess, retireProcess,
@@ -359,9 +374,11 @@ module owner {
     .then(publish(1, true)).expect(safe and s.wire == s.frozen and s.readyBytes == s.frozen.stamp)
     .then(shutdown(true)).expect(safe and s.wire == s.frozen and s.readyBytes == empty)
   run physical_election_history_run = physicalInit.then(acquire(1)).then(acquire(2))
-    .expect(last.result == "Held").then(changeSelection(2)).then(cut("crash")).then(acquire(2))
+    .expect(last.result == "Held").then(probeLock(2)).expect(last.result == "Contended")
+    .then(changeSelection(2)).then(cut("crash")).then(acquire(2))
     .expect(safe and s.stamp.profile == 2 and s.stamp.epoch == 2)
     .then(cut("crash")).then(acquire(1)).expect(safe and last.result == "HistoryLimit" and s.stamp.owner == 0)
+    .then(probeLock(1)).expect(safe and last.result == "Acquired" and s.stamp.owner == 0)
   run physical_max_pending_run = physicalInit.then(acquire(1)).then(hostAttach(true)).then(maxGeneration)
     .then(publish(1, true)).then(freeze).then(submit(0)).then(physicalClaim).then(rotate(true))
     .then(changeSelection(2)).expect(safe and s.stamp.generation == 0 and s.pending == absent and s.readyBytes != empty)
@@ -377,5 +394,14 @@ module owner {
     .then(publish(1, true)).then(freeze).then(submit(0)).then(physicalClaim).then(rotate(true)).then(deliver(true))
     .then(changeSelection(1)).expect(safe and s.accepted == s.frozen and s.stamp.generation == MAX)
     .then(changeSelection(2)).expect(safe and s.accepted == absent and s.stamp.generation == 0)
+
+  run physical_stopped_generation_run = physicalInit.then(acquire(1)).then(maxGeneration).then(cut("stop"))
+    .then(stoppedGenerationProbe).expect(safe and last.result == "Refused" and s.stamp.generation == MAX)
+  run physical_post_submit_takeover_run = physicalRequested.then(cut("crash")).then(acquire(2))
+    .then(hostAttach(true)).then(publish(2, true)).then(physicalClaim)
+    .expect(safe and not(noFence) and s.wire == absent and s.claimed == absent)
+  run physical_pre_submit_takeover_run = physicalOpened.then(cut("crash")).then(acquire(2))
+    .then(hostAttach(true)).then(publish(2, true)).then(submit(0)).then(physicalClaim)
+    .expect(safe and last.result == "Refused" and last.arg == 2 and s.claimed == absent)
 
 }
