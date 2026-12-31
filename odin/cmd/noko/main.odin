@@ -33,6 +33,7 @@ import plugincli "../../plugincli"
 import pkgcli "../../pkgcli"
 import publicturns "../../publicturns"
 import quotacli "../../quotacli"
+import subscriptionargs "subscriptionargs"
 import runhost "../../runhost"
 import topiccli "../../topiccli"
 import workcli "../../workcli"
@@ -740,6 +741,14 @@ main :: proc() {
 	// Read-only service catalog discovery. It never falls through to agent routing.
 	if len(args) >= 2 && args[1] == "service" {
 		os.exit(service_main(args[2:]))
+	}
+	// The subscription leaf and its discovery supplement have exact AI routes.
+	if len(args) >= 2 && args[1] == "ai" {
+		tail := args[2:]
+		if route := subscriptionargs.route(tail); route != .Other {
+			if route == .Leaf {tail = tail[1:]}
+			os.exit(subscription_main(route, tail))
+		}
 	}
 	// Exact `ai quota` never falls through to the AI run parser.
 	if len(args) >= 3 && args[1] == "ai" && args[2] == "quota" {

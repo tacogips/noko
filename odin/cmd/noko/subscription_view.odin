@@ -49,9 +49,16 @@ project :: proc(value: View, storage: []u8) -> ([]u8, bool) {
 	return storage[:size], true
 }
 
-// Shared closed domain diagnostics. Invalid outcomes use the Reader's
-// binding code and cleanup failure takes precedence over the primary code.
-subscription_failure :: proc(code: q.Code, cleanup: q.Cleanup = {}) -> string {
-	if cleanup.lost || cleanup.overrun || cleanup.reap_failed {return qc.code_name(.Cleanup_Failed)}
-	return qc.code_name(code)
+// Shared closed domain diagnostics, including binding for Invalid.
+subscription_failure :: qc.code_name
+
+// Uncertain child cleanup takes precedence on the command surface.
+
+subscription_result_code :: proc(result: qq.Result) -> q.Code {
+	if subscription_cleanup_failed(result.cleanup) {return .Cleanup_Failed}
+	return result.code
+}
+
+subscription_cleanup_failed :: proc(cleanup: q.Cleanup) -> bool {
+	return cleanup.lost || cleanup.overrun || cleanup.reap_failed
 }
