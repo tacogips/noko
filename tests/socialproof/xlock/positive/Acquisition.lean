@@ -1992,8 +1992,8 @@ private theorem flock_rest (pre post : World) (xs : Triple) (a : Actor) (io : Bo
   rw [reduced, select_defined, guardedRecord_iff, beq_iff_eq]
   -- Both state branches keep the same outer record.
   by_cases h : (value == "held") = true
-  · simp only [flockTriple, if_pos h]
-  · simp only [flockTriple, if_neg h]
+  · simp only [flockTriple, ite_eq_left h]
+  · simp only [flockTriple, ite_eq_right h]
 
 private theorem validate_rest (pre post : World) (xs : Triple) (a : Actor) (io : Bool)
     (value : String) :
@@ -2017,8 +2017,8 @@ private theorem validate_rest (pre post : World) (xs : Triple) (a : Actor) (io :
           r.defined && r.value post) = true ↔ _
   rw [reduced, select_defined, guardedRecord_iff, beq_iff_eq]
   by_cases h : (value == "verified") = true
-  · simp only [if_pos h]
-  · simp only [if_neg h]
+  · simp only [ite_eq_left h]
+  · simp only [ite_eq_right h]
 
 -- A source edge has both assignments, the original guard, and no additional
 -- premise about the old event. This equivalence also witnesses enabledness.
