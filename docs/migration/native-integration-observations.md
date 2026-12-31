@@ -473,3 +473,33 @@ The [approval contract](desktop-image-approval.md) describes the separate
 protocol obligations. The real file callback, complete tool and launcher
 integration, read-only mount, signing, notarization and distribution
 remain open. No release operation or complete suite ran in this increment.
+
+## Desktop image file reads, records and output on 2027-01-01
+
+The command tests originally used a 66-digit manifest digest. After
+correcting the fixture and one loop syntax error, 27 tests passed at
+`9fe679914`, including short and long digest refusals
+(`imout1.log`, `imout2.log`, `imout3.log`). This covers pure output
+projection and exit precedence.
+
+The tree walker now calls the held file reader through the synchronous
+adapter. Initially the replacement fixture attempted exclusive creation
+under a finalized 0755 directory, and the allocator injected failures
+on unsized frees while injection was disabled. The repaired controls
+exercise an independently created same-byte replacement and count the
+targeted release failures. All 50 package tests passed at `fd3fb009d`
+(`imbr1.log`, `imbr2.log`).
+
+The passive approval codecs passed 28 tests at `a8fa29326`, including
+the pre-tagged reply opcode refusal (`imwire2.log`). The combined native
+package at `1033a1982` passed 59 tests (`imcombined66a.log`).
+The eight integrated files matched their reviews and the dependency
+closure was unchanged (`imjoin66.log`, `ideps66a.log`). The safety scan
+reported zero issues across 3,827 files, with seven controls passing.
+Check modes passed for 1,588 compiler commands in 1,138 files
+(`safety66a.log`, `modes66a.log`).
+
+The [stage copy design](desktop-image-copy.md) was added at `493feab0f`.
+Private copy, active authorization, supervised tools, launcher and all
+external release evidence remain separate. No credential, signing,
+publication or final suite operation was performed here.
