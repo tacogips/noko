@@ -117,33 +117,43 @@ host_header :: proc(a: ^Authority, port: int) -> lw.Header {
 	return {"Host", fmt.bprintf(a.host[:], "127.0.0.1:%d", port)}
 }
 
-// The headers of one request; a negative `presented` is a client that is not a
-// browser. The returned strings view `a`, which outlives the admission.
-request_headers :: proc(a: ^Authority, port, presented: int) -> (headers: [4]lw.Header, count: int) {
+// A negative `presented` omits the write admission headers. Navigation adds
+// the model's canonical Fetch Metadata tuple. The returned strings may view
+// `a`, which outlives admission and selection.
+request_headers :: proc(a: ^Authority, port, presented: int, navigation: bool) -> (headers: [7]lw.Header, count: int) {
 	headers[0] = host_header(a, port)
-	if presented < 0 {return headers, 1}
-	headers[1] = {"Origin", fmt.bprintf(a.origin[:], "http://127.0.0.1:%d", port)}
-	headers[2] = {"X-Noko-CSRF", token(presented, &a.supplied)}
-	headers[3] = {"Content-Type", "application/json"}
-	return headers, 4
+	count = 1
+	if presented >= 0 {
+		headers[1] = {"Origin", fmt.bprintf(a.origin[:], "http://127.0.0.1:%d", port)}
+		headers[2] = {"X-Noko-CSRF", token(presented, &a.supplied)}
+		headers[3] = {"Content-Type", "application/json"}
+		count = 4
+	}
+	if navigation {
+		headers[count] = {"Sec-Fetch-Mode", "navigate"}
+		headers[count + 1] = {"Sec-Fetch-Dest", "document"}
+		headers[count + 2] = {"Sec-Fetch-Site", "none"}
+		count += 3
+	}
+	return
 }
 
 request :: proc(run: ^Runner, inp: json.Object) {
 	live: [lw.TOKEN_BYTES]u8
-	// lifetime: the header strings view `authority` until `admit` has returned.
+	// lifetime: the header strings view `authority` through document selection.
 	authority: Authority
-	headers, count := request_headers(&authority, integer(inp, "hostPort"), integer(inp, "token"))
+	headers, count := request_headers(&authority, integer(inp, "hostPort"), integer(inp, "token"), flag(inp, "navigation"))
+	gate := lw.Gate{port = u16(run.port), csrf = token(run.generation, &live), peer_loopback = true}
+	method, path := text(inp, "method"), text(inp, "path")
+	mounted := flag(inp, "mounted")
 	scratch: [256]u8
-	admitted, reject := lw.admit(
-		lw.Gate{port = u16(run.port), csrf = token(run.generation, &live), peer_loopback = true},
-		text(inp, "method"),
-		text(inp, "path"),
-		headers[:count],
-		u64(integer(inp, "announced")),
-		scratch[:],
-	)
+	admitted, reject := lw.admit(gate, method, path, headers[:count], u64(integer(inp, "announced")), scratch[:])
 	if reject != .None {
 		run.status, run.code = lw.reject_status(reject)
+		return
+	}
+	if lw.select_document(gate, admitted, method, path, headers[:count], mounted) {
+		run.status, run.code = 200, "console_html"
 		return
 	}
 	reply := lw.reply_for(admitted.action, run.inventory)
@@ -182,12 +192,17 @@ step :: proc(run: ^Runner, inp: json.Object) {
 	case "request":
 		request(run, inp)
 	case "stream":
+		path, method := text(inp, "path"), text(inp, "method")
+		port := integer(inp, "hostPort")
+		// The original auth stream leaves method and Host at noInput defaults.
+		// Reconstruct its admitted POST at the current port.
+		if path == "/api/v1/auth/status" {method, port = "POST", run.port}
 		scratch: [256]u8
 		// lifetime: the header string views `authority` until `admit` has returned.
 		authority: Authority
-		host := [1]lw.Header{host_header(&authority, run.port)}
-		admitted, reject := lw.admit(lw.Gate{port = u16(run.port), peer_loopback = true}, "POST", text(inp, "path"), host[:], 0, scratch[:])
-		if reject != .None {fail("DECODE stream path")}
+		host := [1]lw.Header{host_header(&authority, port)}
+		admitted, reject := lw.admit(lw.Gate{port = u16(run.port), peer_loopback = true}, method, path, host[:], 0, scratch[:])
+		if reject != .None {fail("DECODE stream admission")}
 		if !lw.append_fits(u64(integer(inp, "accumulated")), u64(integer(inp, "announced")), admitted.cap) {
 			run.status, run.code = lw.reject_status(.Body_Too_Large)
 		}
