@@ -643,7 +643,7 @@ ees_source_advance :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 		if reader.mode == .Remote {
 			state.remote_position = cp.remote_candidate
 			state.seen_count = cp.seen_count
-			state.seen_chain = cp.seen_chain
+			state.seen_chain, state.seen_key = cp.seen_chain, cp.seen_key
 			state.credentials = cp.credentials
 			#partial switch reader.remote.descriptor.operation {
 			case .Telegram_Updates, .Discord_Messages, .Slack_History, .Matrix_Sync:

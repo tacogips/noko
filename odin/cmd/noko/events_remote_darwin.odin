@@ -699,7 +699,18 @@ ees_remote_issue :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Check
 	}
 	r.attempt += 1
 	mem.arena_init(&job.arena, storage)
-	job.request = ees_remote_request(host, reader, cp, mem.arena_allocator(&job.arena), job)
+	job_allocator := mem.arena_allocator(&job.arena)
+	job.request = ees_remote_request(host, reader, cp, job_allocator, job)
+	// Decoded checkpoint strings belong to the serve pass. The exchange and
+	// any admission retry keep their original ticket in the job arena.
+	if cp.remote_position.token != "" {
+		token, token_err := strings.clone(cp.remote_position.token, job_allocator)
+		if token_err != nil {
+			ees_remote_job_free(host, r)
+			return false
+		}
+		job.request.ticket.predecessor.token = token
+	}
 	// lifetime: the source owner joins before releasing the stable heap job,
 	// reader slots, credentials, allocator storage or driver state.
 	job.worker = thread.create_and_start_with_poly_data(Ees_Remote_Work{job}, ees_remote_exchange)

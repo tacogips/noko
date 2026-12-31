@@ -341,6 +341,118 @@ events_remote_owner_recovers_log_before_cursor :: proc(t: ^testing.T) {
 		strings.contains(string(settled), `"seen_count":2`))
 }
 
+@(private = "file")
+Source_Log_Contention :: struct {
+	peer: Source_Peer,
+	reader: ^Ees_Remote_Reader, // borrowed during serve
+	checkpoint: string,
+	predecessor: evs.Digest,
+	log_fd: i32,
+	held, unchanged: bool,
+	completed_passes: int,
+}
+
+@(private = "file")
+source_contention_open :: proc(user: rawptr, _: ^Ees_Sources, reader: ^Ees_Reader, _: mem.Allocator) -> (rawptr, bool) {
+	fixture := (^Source_Log_Contention)(user)
+	fixture.reader = &reader.remote
+	return user, true
+}
+
+@(private = "file")
+source_contention_exchange :: proc(user: rawptr, request: evs.Remote_Request) -> evs.Remote_Observation {
+	fixture := (^Source_Log_Contention)(user)
+	return source_peer_exchange(&fixture.peer, request)
+}
+
+@(private = "file")
+source_contention_settled :: proc(state: rawptr, position: evs.Remote_Position) -> bool {
+	fixture := (^Source_Log_Contention)(state)
+	if position.batch != 1 do return true
+	bytes, err := os.read_entire_file(fixture.checkpoint, context.allocator)
+	if err != nil do return false
+	defer delete(bytes)
+	fixture.predecessor = evs.digest_bytes(bytes)
+	fixture.held = ees_source_lock(fixture.log_fd)
+	fixture.unchanged = fixture.held
+	return fixture.held
+}
+
+@(private = "file")
+source_contention_current :: proc(state: rawptr) -> bool {
+	fixture := (^Source_Log_Contention)(state)
+	if !fixture.held do return true
+	job := fixture.reader.job
+	if job == nil || sync.atomic_load(&job.completed) == 0 do return true
+	fixture.completed_passes += 1
+	bytes, err := os.read_entire_file(fixture.checkpoint, context.allocator)
+	if err != nil do return false
+	defer delete(bytes)
+	st: posix.stat_t
+	fixture.unchanged &= evs.digest_bytes(bytes) == fixture.predecessor &&
+		posix.fstat(posix.FD(fixture.log_fd), &st) == .OK && st.st_size == 0
+	if fixture.completed_passes < 3 do return true
+	if !ees_source_lock(fixture.log_fd, 8) do return false
+	fixture.held = false
+	return true
+}
+
+@(test)
+events_remote_owner_holds_completed_page_until_log_unlock :: proc(t: ^testing.T) {
+	box: Source_Box
+	defer source_box_close(&box)
+	if !source_box_open(t, &box) do return
+	a := context.temp_allocator
+	log := fmt.tprintf("%s/receipts.jsonl", box.events)
+	name, err := strings.clone_to_cstring(log, a)
+	if !testing.expect(t, err == nil) do return
+	fd := posix.open(name, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if !testing.expect(t, fd >= 0) do return
+	defer testing.expect(t, posix.close(fd) == .OK)
+
+	// lifetime: the fixture and log fd outlive serve and its joined worker.
+	fixture := Source_Log_Contention{checkpoint = source_test_checkpoint(&box), log_fd = i32(fd)}
+	driver := Ees_Remote_Driver{user = &fixture, open = source_contention_open, exchange = source_contention_exchange,
+		current = source_contention_current, settled = source_contention_settled}
+	if !testing.expect_value(t, source_test_serve(t, &fixture.peer, SOURCE_FRAME, offline_exchange = driver), 0) do return
+	testing.expect(t, fixture.peer.calls == 2 && !fixture.peer.wrong && sync.atomic_load(&fixture.peer.timed_out) == 0)
+	testing.expect(t, fixture.completed_passes == 3 && !fixture.held && fixture.unchanged)
+	receipts, log_err := os.read_entire_file(log, a)
+	testing.expect(t, log_err == nil && strings.count(string(receipts), "\n") == 2 &&
+		strings.count(string(receipts), `"kind":"dispatched"`) == 2)
+	checkpoint, state_err := os.read_entire_file(fixture.checkpoint, a)
+	testing.expect(t, state_err == nil && strings.contains(string(checkpoint), `"position":{"batch":2,"token":"11"}`) &&
+		strings.contains(string(checkpoint), `"seen_count":2`) && !strings.contains(string(checkpoint), `"seen_key":""`))
+}
+
+@(test)
+events_remote_owner_refuses_missing_settled_witness_on_reopen :: proc(t: ^testing.T) {
+	box: Source_Box
+	defer source_box_close(&box)
+	if !source_box_open(t, &box) do return
+	first: Source_Peer
+	if !testing.expect_value(t, source_test_serve(t, &first, SOURCE_FRAME), 0) do return
+	if !testing.expect(t, first.calls == 2 && !first.wrong && sync.atomic_load(&first.timed_out) == 0) do return
+
+	a := context.temp_allocator
+	path := source_test_checkpoint(&box)
+	checkpoint, err := os.read_entire_file(path, a)
+	if !testing.expect(t, err == nil && len(checkpoint) > 65) do return
+	doc, parsed := evs.parse(checkpoint[65:], a, evs.MAX_CONFIG_DEPTH)
+	if !testing.expect(t, parsed) do return
+	key := evs.source_text(&doc, 0, "seen_key")
+	if !testing.expect(t, evs.remote_digest_string(key)) do return
+	slot := evs.digest_text(evs.digest_fields({"inbox"}))
+	witness := fmt.tprintf("%s/sources.v1/seen-%s/%s", box.events, string(slot[:]), key)
+	if !testing.expect(t, os.remove(witness) == nil) do return
+
+	reopened := Source_Peer{phase = 1}
+	testing.expect_value(t, source_test_serve(t, &reopened, SOURCE_FRAME), 1)
+	testing.expect(t, reopened.calls == 0 && sync.atomic_load(&reopened.timed_out) == 0)
+	saved, read_err := os.read_entire_file(path, a)
+	testing.expect(t, read_err == nil && string(saved) == string(checkpoint))
+}
+
 
 @(test)
 events_remote_owner_revokes_while_a_completion_is_in_flight :: proc(t: ^testing.T) {
