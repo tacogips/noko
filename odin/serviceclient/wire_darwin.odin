@@ -25,34 +25,35 @@ Wire :: struct {
 Exchange :: enum { Managed, Poll, Auth }
 
 @(private)
-pause_io :: proc(fd: posix.FD, events: posix.Poll_Event, deadline: time.Tick, stop: proc() -> bool = nil) -> bool {
+pause_io :: proc(fd: posix.FD, events: posix.Poll_Event, deadline: time.Tick, stop: proc() -> bool = nil, live: Live = {}) -> bool {
 	for {
 		left := time.tick_diff(time.tick_now(), deadline)
-		if left <= 0 || (stop != nil && stop()) {return false}
+		if left <= 0 || (stop != nil && stop()) || cancelled(live) {return false}
 		wait := posix.pollfd{fd = fd, events = events}
 		ms := i32(left / time.Millisecond) + 1
-		if stop != nil {ms = min(ms, 20)}
+		cancellable := stop != nil || live.cancelled != nil
+		if cancellable {ms = min(ms, 20)}
 		n := posix.poll(&wait, 1, ms)
-		if n == 0 && stop != nil {continue}
+		if n == 0 && cancellable {continue}
 		if n < 0 && posix.errno() == .EINTR {continue}
 		return n == 1 && (.ERR not_in wait.revents) && (.NVAL not_in wait.revents)
 	}
 }
 
 @(private)
-connect_peer :: proc(fd: posix.FD, port: u16, pin: Pin, deadline: time.Tick, stop: proc() -> bool = nil) -> bool {
-	if (stop != nil && stop()) || !pin_live(pin) || net.set_blocking(net.TCP_Socket(fd), false) != nil {return false}
+connect_peer :: proc(fd: posix.FD, port: u16, pin: Pin, deadline: time.Tick, stop: proc() -> bool = nil, live: Live = {}) -> bool {
+	if cancelled(live) || (stop != nil && stop()) || !pin_live(pin) || net.set_blocking(net.TCP_Socket(fd), false) != nil {return false}
 	address := loopback(port)
 	if posix.connect(fd, (^posix.sockaddr)(&address), size_of(address)) != .OK {
 		err := posix.errno()
 		if err != .EINPROGRESS && err != .EINTR {return false}
-		if !pause_io(fd, {.OUT}, deadline, stop) {return false}
+		if !pause_io(fd, {.OUT}, deadline, stop, live) {return false}
 		error: i32
 		length := posix.socklen_t(size_of(error))
 		if posix.getsockopt(fd, posix.SOL_SOCKET, .ERROR, &error, &length) != .OK ||
 		   length != size_of(error) || error != 0 {return false}
 	}
-	return owns_peer(fd, port, pin, deadline, stop)
+	return owns_peer(fd, port, pin, deadline, stop, live)
 }
 
 @(private)
@@ -76,7 +77,7 @@ guarded_write :: proc(fd: posix.FD, data: []u8, deadline: time.Tick, pin: Pin, g
 	at := 0
 	for at < len(data) {
 		if !live_ok(guard.live) {return .Stale}
-		if !pause_io(fd, {.OUT}, deadline) {return .Unavailable}
+		if !pause_io(fd, {.OUT}, deadline, live = guard.live) {return .Unavailable}
 		p: Profile
 		err := guard_profile(&p, guard, deadline)
 		if err == .None && !live_enter(guard.live) {err = .Stale}
@@ -152,11 +153,11 @@ parse_head :: proc(head: string, status_out: ^int = nil) -> (int, Error) {
 
 // The output borrows wire.reply until the owner's next exchange or reset.
 @(private)
-receive_response :: proc(fd: posix.FD, wire: ^Wire, deadline: time.Tick, stop: proc() -> bool = nil, status: ^int = nil, head_end: ^int = nil) -> (string, Error) {
+receive_response :: proc(fd: posix.FD, wire: ^Wire, deadline: time.Tick, stop: proc() -> bool = nil, status: ^int = nil, head_end: ^int = nil, live: Live = {}) -> (string, Error) {
 	end, start, used := 0, 0, 0
 	for {
 		if used == len(wire.reply) {return "", .Denied}
-		if !pause_io(fd, {.IN}, deadline, stop) {return "", .Unavailable}
+		if !pause_io(fd, {.IN}, deadline, stop, live) {return "", .Unavailable}
 		n := posix.read(fd, &wire.reply[used], uint(len(wire.reply)) - uint(used))
 		if n < 0 && (posix.errno() == .EINTR || posix.errno() == .EAGAIN) {continue}
 		if n < 0 {return "", .Unavailable}
@@ -243,7 +244,8 @@ exchange :: proc(w: ^Wire, kind: Exchange, port: u16, pin: Pin, generation: u64,
 	deadline := time.tick_add(time.tick_now(), LIMIT)
 	stop: proc() -> bool
 	if budget != nil {deadline, stop = budget.deadline, budget.stop}
-	if connect_peer(fd, port, pin, deadline, stop) {
+	live := guard.live if guard != nil else Live{}
+	if connect_peer(fd, port, pin, deadline, stop, live) {
 		err = .None
 		if guard != nil {
 			if budget == nil {
@@ -264,7 +266,7 @@ exchange :: proc(w: ^Wire, kind: Exchange, port: u16, pin: Pin, generation: u64,
 				sent = pin_live(pin) && write_deadline(fd, request, deadline, stop)
 			}
 			if sent {
-				reply, err = receive_response(fd, w, deadline, stop)
+				reply, err = receive_response(fd, w, deadline, stop, live = live)
 				if err == .None && guard != nil && guard.live.current != nil {err = check_guard(guard, deadline)}
 			} else if err == .None {
 				err = .Unavailable

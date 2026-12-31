@@ -7,6 +7,14 @@ import NS "core:sys/darwin/Foundation"
 import ObjC "core:sys/darwin/ObjectiveC"
 import window "../../vendor/emaki/odin/gekko/window"
 
+foreign import desk_system "system:System"
+
+@(private)
+foreign desk_system {
+	@(link_name = "pthread_main_np")
+	desk_main_thread :: proc "c" () -> i32 ---
+}
+
 @(private)
 Desk_Object :: ^NS.Object
 
@@ -42,7 +50,7 @@ desk_form_active: bool // main thread only, including during the modal input tur
 
 @(private)
 native_connection_input :: proc(data: rawptr, w: ^window.Window, fields: []Connection_Field) -> bool {
-	if w == nil || window.native_window(w) == nil || desk_form_active || len(fields) == 0 || len(fields) > 11 {return false}
+	if desk_main_thread() != 1 || w == nil || window.native_window(w) == nil || desk_form_active || len(fields) == 0 || len(fields) > 11 {return false}
 	desk_form_active = true
 	defer desk_form_active = false
 	pool := NS.AutoreleasePool.alloc()->init()

@@ -148,7 +148,8 @@ draw_connections :: proc(s: ^Connections_Scene, v: ^appshell.View, f: ^appshell.
 	} else if !s.hide_detail && view.detail.count != 0 {
 		entry := &view.detail.entries[0]
 		name := sc.name_text_native(&entry.name)
-		msg := fmt.bprintf(line[:], "%s 127.0.0.1:%d · run %d", name, entry.port, entry.run)
+		instance := entry.instance
+		msg := fmt.bprintf(line[:], "%s 127.0.0.1:%d · %s · generation %d · run %d", name, entry.port, string(instance[:]), entry.generation, entry.run)
 		if view.detail.facts.run != 0 {
 			facts := view.detail.facts
 			cause := "running" if facts.cause == .Running else sc.cause_name(facts.cause)
@@ -219,6 +220,10 @@ connections_passkey :: proc(s: ^Connections_Scene, v: ^appshell.View, view: ^Con
 connections_post :: proc(s: ^Connections_Scene, v: ^appshell.View, data: ^Data, op: Connection_Op, key: u64) -> bool {
 	c := (^Connections)(appshell.connection_services(v))
 	if c == nil || s.action_ticket != 0 || connection_is_busy(&data.connections) {return false}
+	if !data.connections.index.observed && (op == .Save || op == .Show || op == .Use || op == .Selected || op == .Remove) {
+		s.note = "Open List to review the current saved connections."
+		return true
+	}
 	if op == .Passkey && !appshell.passkey_available(v, field_text(&s.form, .Origin)) {
 		s.note = "Passkey sign-in is unavailable for this signed app and origin."
 		return true

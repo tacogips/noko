@@ -203,6 +203,13 @@ remove_private :: proc(dir: posix.FD, name: cstring) -> bool {
 	return posix.unlinkat(dir, name, {}) == .OK && sync_fd(dir)
 }
 
+when ODIN_TEST {
+	// The cut simulates an uncertain directory sync after a real rename.
+	// It is thread-local so unrelated writers and production never see it.
+	@(private, thread_local)
+	test_publication_cut: proc(cstring) -> bool
+}
+
 // Caller owns the profile lock. Only this fixed, never-referenced staging
 // name can be removed here. A replaced index is the last publication step.
 @(private)
@@ -219,6 +226,9 @@ replace_private :: proc(dir: posix.FD, name: cstring, data: []u8) -> (File_ID, E
 	if !written || !closed || !named_identity(dir, STAGE_FILE, id) {return {}, .Unsafe}
 	if posix.renameat(dir, STAGE_FILE, dir, name) != .OK {return {}, .Unsafe}
 	committed = true
+	when ODIN_TEST {
+		if test_publication_cut != nil && test_publication_cut(name) {return {}, .Unsafe}
+	}
 	if !sync_fd(dir) || !named_identity(dir, name, id) {return {}, .Unsafe}
 	return id, .None
 }

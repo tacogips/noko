@@ -17,8 +17,13 @@ Live :: struct {
 }
 
 @(private)
+cancelled :: proc(l: Live) -> bool {
+	return l.cancelled != nil && l.cancelled(l.data)
+}
+
+@(private)
 live_ok :: proc(l: Live) -> bool {
-	return (l.current == nil || l.current(l.data)) && (l.cancelled == nil || !l.cancelled(l.data))
+	return !cancelled(l) && (l.current == nil || l.current(l.data))
 }
 
 @(private)
@@ -41,6 +46,7 @@ Entry :: struct {
 }
 
 Result :: struct {
+	observed: bool,
 	revision: u64,
 	count: int,
 	entries: [32]Entry,
@@ -56,12 +62,13 @@ entry_view :: proc(b: ^Binding, selected: Name) -> Entry {
 
 @(private)
 take_view :: proc(out: ^Result, p: ^Profile) {
+	out.observed = true
 	out.revision, out.profile, out.lock, out.incarnation = p.view.revision, p.id, p.lock_id, p.view.incarnation
 }
 
 @(private)
 matches_view :: proc(out: ^Result, p: ^Profile) -> bool {
-	return out.revision == p.view.revision && out.profile == p.id && out.lock == p.lock_id && out.incarnation == p.view.incarnation
+	return out.observed && out.revision == p.view.revision && out.profile == p.id && out.lock == p.lock_id && out.incarnation == p.view.incarnation
 }
 
 name_from_text :: proc(text: string) -> (name: Name, ok: bool) {
@@ -86,6 +93,7 @@ peer_fields :: proc(r: ^Request, auth, pid, auth_pid, user: string) -> bool {
 }
 
 canonical_origin :: proc(origin: string) -> bool {
+	if len(origin) > len(au.Origin{}.buf) {return false}
 	parsed, ok := au.parse_origin(origin)
 	return ok && au.origin_text(&parsed) == origin
 }
@@ -109,6 +117,9 @@ native_remote :: proc(r: Request, origin: string, live: Live, out: ^Result, expe
 		if !ok || canonical != name {return .Usage}
 	}
 	if (r.verb == .Save || (r.verb == .Status && r.selector == .Direct)) && !valid_direct(r.direct) {return .Usage}
+	pinned_choice := r.verb == .Use || r.verb == .Show || r.verb == .Remove || r.verb == .Save ||
+	                 (r.verb == .Status && r.selector != .Direct)
+	if pinned_choice && (expected == nil || !expected.observed) {return .Stale}
 	if r.verb == .Use || r.verb == .Status {
 		if !canonical_origin(origin) || !au.valid_name(r.user) {return .Usage}
 		status_request := r
@@ -121,7 +132,7 @@ native_remote :: proc(r: Request, origin: string, live: Live, out: ^Result, expe
 	err := load_profile(&p, r.profile, false)
 	if err == .None && !live_enter(live) {err = .Stale}
 	if err == .None {
-		if (r.verb == .Remove || r.verb == .Save) && (expected == nil || !matches_view(expected, &p)) {
+		if pinned_choice && (expected == nil || !matches_view(expected, &p)) {
 			err = .Stale
 		} else {
 			err = recover_pending(&p)

@@ -103,11 +103,11 @@ accepted_socket :: proc(pin: Pin, local, remote: Loopback) -> (match, inspectabl
 }
 
 @(private)
-owns_peer :: proc(fd: posix.FD, port: u16, pin: Pin, deadline: time.Tick, stop: proc() -> bool = nil) -> bool {
+owns_peer :: proc(fd: posix.FD, port: u16, pin: Pin, deadline: time.Tick, stop: proc() -> bool = nil, live: Live = {}) -> bool {
 	local, local_ok := socket_address(fd, false)
 	remote, remote_ok := socket_address(fd, true)
 	if !local_ok || !remote_ok || remote.port != u16be(port) {return false}
-	for time.tick_diff(time.tick_now(), deadline) > 0 && (stop == nil || !stop()) {
+	for time.tick_diff(time.tick_now(), deadline) > 0 && (stop == nil || !stop()) && !cancelled(live) {
 		match, valid := accepted_socket(pin, local, remote)
 		if match {return true}
 		if !valid {return false}

@@ -184,6 +184,10 @@ read_status :: proc(r: Request, result: ^Result, origin := "", user := "", live 
 	confirmed, final_reason := managed_status(&wire, &g)
 	if final_reason != .None {return final_reason}
 	if candidate != confirmed {return .Stale}
+	if origin != "" {
+		err = bound_human_status(&wire, &g, origin)
+		if err != .None {return err}
+	}
 
 	err = load_profile(&p, r.profile, false)
 	if err == .None {err = status_current(&p, &g)}

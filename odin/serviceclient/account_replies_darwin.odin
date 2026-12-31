@@ -69,6 +69,19 @@ status_object :: proc(raw, state: string) -> bool {
 }
 
 @(private)
+account_refusal :: proc(raw, code: string) -> bool {
+	if len(raw) > 256 {return false}
+	t := json.make_tokenizer(raw, .JSON)
+	root, fields: u32 = 1, 3
+	if !expect_token(&t, .Open_Brace) || member(&t, {"error"}, &root) != 0 ||
+	   !expect_token(&t, .Open_Brace) {return false}
+	for fields != 0 {
+		if member(&t, {"code", "message"}, &fields) < 0 || plain_token(&t) != code {return false}
+	}
+	return expect_token(&t, .Close_Brace) && end_object(&t)
+}
+
+@(private)
 decode_issued :: proc(reply: Account_Reply, origin: string, passkey: bool, out: ^Human) -> bool {
 	if reply.status != 200 || len(reply.body) > 1024 || !utf8.valid_string(reply.body) {return false}
 	t := json.make_tokenizer(reply.body, .JSON)
@@ -96,7 +109,7 @@ decode_issued :: proc(reply: Account_Reply, origin: string, passkey: bool, out: 
 			}
 		}
 	}
-	if user == "" || !token_valid(token) || !end_object(&t) {return false}
+	if user == "" || !au.valid_digest(token) || !end_object(&t) {return false}
 	out^ = {}
 	copy(out.user[:], user)
 	copy(out.token[:], token)
@@ -133,7 +146,7 @@ decode_device_start :: proc(raw: string, port: u16, out: ^Device_Challenge) -> b
 		case: return false
 		}
 	}
-	if len(code) != wd.CODE_LEN || !token_valid(id) || !token_valid(secret) || !end_object(&t) {return false}
+	if len(code) != wd.CODE_LEN || !au.valid_digest(id) || !au.valid_digest(secret) || !end_object(&t) {return false}
 	for c in code {
 		if !strings.contains_rune("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c) {return false}
 	}
@@ -159,7 +172,7 @@ decode_options :: proc(raw, origin: string, since: time.Tick, out: ^Passkey_Requ
 		switch member(&t, {"ceremonyID", "publicKey"}, &root) {
 		case 0:
 			token := plain_token(&t)
-			if !token_valid(token) {return false}
+			if !au.valid_digest(token) {return false}
 			copy(ceremony[:], token)
 		case 1:
 			if !expect_token(&t, .Open_Brace) {return false}

@@ -9,6 +9,7 @@ import wa "../webauth"
 @(private)
 exact_status :: proc(w: ^Wire, g: ^Read_Guard, origin, token, user: string, verified: ^bool = nil) -> Error {
 	reply, err := account_exchange(w, g, .Status, "", token, "")
+	defer mem.zero_explicit(&w.reply, size_of(w.reply))
 	if err != .None {return err}
 	return .None if reply.status == 200 && reply.cookies == 0 && decode_account_status(reply.body, origin, user, verified) else .Denied
 }
@@ -18,6 +19,7 @@ discard_session :: proc(w: ^Wire, g: ^Read_Guard, origin: string) -> Cleanup {
 	if exact_status(w, g, origin, "", "") != .None {return .Unknown}
 	h := &g.credentials.human
 	reply, err := account_exchange(w, g, .Logout, origin, string(h.token[:]), "{}")
+	defer mem.zero_explicit(&w.reply, size_of(w.reply))
 	if err != .None || reply.status != 200 || reply.cookies != 1 ||
 	   !status_object(reply.body, "signed-out") || !cookie_exact(reply.cookie, "", origin, true) {return .Unknown}
 	return .Confirmed
@@ -53,9 +55,9 @@ collect_device :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollme
 	if err != .None {return {error = err}}
 	challenge: Device_Challenge
 	defer mem.zero_explicit(&challenge, size_of(challenge))
-	if started.status != 200 || started.cookies != 0 || !decode_device_start(started.body, g.request.auth_port, &challenge) {
-		return {error = .Denied}
-	}
+	ready := started.status == 200 && started.cookies == 0 && decode_device_start(started.body, g.request.auth_port, &challenge)
+	mem.zero_explicit(&w.reply, size_of(w.reply))
+	if !ready {return {error = .Denied}}
 	if hooks.device != nil {hooks.device(hooks.data, challenge.code, deadline)}
 	buf: [128]u8
 	defer mem.zero_explicit(&buf, size_of(buf))
@@ -80,12 +82,16 @@ collect_device :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollme
 			return {error = .Stale, cleanup = .Unknown if reply.attempted && !pending else .None}
 		}
 		if fault != .None {return {error = fault, cleanup = .Unknown if reply.attempted else .None}}
-		if reply.status == 410 || reply.status == 401 {return {error = .Denied}}
+		if reply.cookies == 0 && ((reply.status == 410 && account_refusal(reply.body, "expired")) ||
+		   (reply.status == 401 && account_refusal(reply.body, "unauthorized"))) {return {error = .Denied}}
 		if reply.status == 200 && reply.cookies == 0 && status_object(reply.body, "pending") {
+			mem.zero_explicit(&w.reply, size_of(w.reply))
 			next = time.tick_add(time.tick_now(), 5 * time.Second)
 			continue
 		}
-		if !decode_issued(reply, origin, false, &g.credentials.human) {return {error = .Denied, cleanup = .Unknown}}
+		issued := decode_issued(reply, origin, false, &g.credentials.human)
+		mem.zero_explicit(&w.reply, size_of(w.reply))
+		if !issued {return {error = .Denied, cleanup = .Unknown}}
 		return {error = .None}
 	}
 }
@@ -145,9 +151,9 @@ collect_passkey :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollm
 		mem.zero_explicit(&ceremony, size_of(ceremony))
 		mem.zero_explicit(&assertion, size_of(assertion))
 	}
-	if options.status != 200 || options.cookies != 0 || !decode_options(options.body, origin, since, &request, &ceremony) {
-		return {error = .Denied}
-	}
+	ready := options.status == 200 && options.cookies == 0 && decode_options(options.body, origin, since, &request, &ceremony)
+	mem.zero_explicit(&w.reply, size_of(w.reply))
+	if !ready {return {error = .Denied}}
 	err = hooks.assertion(hooks.data, &request, &assertion)
 	if err != .None {return {error = err}}
 	if !assertion_lengths(&assertion) || !live_ok(g.live) || time.tick_diff(time.tick_now(), request.deadline) >= 0 {
@@ -168,14 +174,23 @@ collect_passkey :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollm
 		origin = origin,
 		challenge = request.challenge,
 	}
+	defer mem.zero_explicit(&input, size_of(input))
 	if wa.assertion_client_data(input, mem.arena_allocator(&arena)) != .None {return {error = .Denied}}
 	buf: [lw.AUTH_BODY_MAX]u8
 	defer mem.zero_explicit(&buf, size_of(buf))
 	body, fits := assertion_body(buf[:], string(ceremony[:]), &assertion)
 	if !fits {return {error = .Usage}}
 	reply, finish_err := account_exchange(w, g, .Finish, origin, "", body, request.deadline)
+	defer mem.zero_explicit(&w.reply, size_of(w.reply))
 	if finish_err != .None {return {error = finish_err, cleanup = .Unknown if reply.attempted else .None}}
-	if reply.status != 200 {return {error = .Denied, cleanup = .Unknown if reply.cookies != 0 else .None}}
+	if reply.status != 200 {
+		known := reply.cookies == 0 &&
+		         ((reply.status == 400 && account_refusal(reply.body, "invalid_request")) ||
+		          (reply.status == 401 && account_refusal(reply.body, "unauthorized")) ||
+		          (reply.status == 410 && account_refusal(reply.body, "expired")) ||
+		          (reply.status == 429 && account_refusal(reply.body, "capacity")))
+		return {error = .Denied, cleanup = .None if known else .Unknown}
+	}
 	if !decode_issued(reply, origin, true, &g.credentials.human) {return {error = .Denied, cleanup = .Unknown}}
 	return {error = .None}
 }

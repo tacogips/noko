@@ -102,20 +102,18 @@ account_exchange :: proc(w: ^Wire, g: ^Read_Guard, route: Account_Route, origin,
 	if fd < 0 {return {}, .Unavailable}
 	reply: Account_Reply
 	err: Error = .Unavailable
-	if no_sigpipe(fd) && connect_peer(fd, b.auth_port, b.auth, deadline) {
+	if no_sigpipe(fd) && connect_peer(fd, b.auth_port, b.auth, deadline, live = g.live) {
 		err = guarded_write(fd, w.request[:n], deadline, b.auth, g, &reply.attempted)
 		if err == .None && route == .Finish {
 			err = guarded_write(fd, transmute([]u8)body, deadline, b.auth, g, &reply.attempted)
 		}
 		if err == .None {
 			head_end: int
-			reply.body, err = receive_response(fd, w, deadline, nil, &reply.status, &head_end)
+			after := g^
+			if route == .Start || route == .Poll {after.live.cancelled = nil}
+			reply.body, err = receive_response(fd, w, deadline, nil, &reply.status, &head_end, after.live)
 			if err == .None && reply.status < 200 {err = .Denied}
-			if err == .None {
-				after := g^
-				if route == .Start || route == .Poll {after.live.cancelled = nil}
-				err = check_guard(&after, deadline)
-			}
+			if err == .None {err = check_guard(&after, deadline)}
 			if err == .None && time.tick_diff(time.tick_now(), deadline) >= 0 {err = .Unavailable}
 			if err == .None {account_cookies(string(w.reply[:head_end]), &reply)}
 		}

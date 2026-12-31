@@ -21,6 +21,7 @@ selection_guard_close :: proc(g: ^Selection_Guard) {
 // successful observation and a separate private write would allow an external
 // profile switch to cross that write.
 selection_guard_open :: proc(g: ^Selection_Guard, root: string, revision: i64, name: string, generation: u64) -> bool {
+	if g.held {return false}
 	g^ = {}
 	current: Catalog
 	if root_adopted(root) {

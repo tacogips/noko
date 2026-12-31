@@ -28,7 +28,7 @@ foreign authentication_services {
 @(private)
 native_passkey_available :: proc(user: rawptr, w: ^window.Window, origin: string) -> bool {
 	rp := wa.rp_id_of(origin)
-	if w == nil || window.native_window(w) == nil || !sc.canonical_origin(origin) ||
+	if desk_main_thread() != 1 || w == nil || window.native_window(w) == nil || !sc.canonical_origin(origin) ||
 	   rp == "localhost" || !strings.contains(rp, ".") ||
 	   len(origin) != len("https://") + len(rp) || !strings.has_prefix(origin, "https://") ||
 	   desk_class("ASAuthorizationPlatformPublicKeyCredentialProvider") == nil ||
@@ -70,7 +70,7 @@ passkey_turn: Passkey_Turn
 @(private)
 passkey_anchor :: proc "c" (self: Desk_Object, sel: ObjC.SEL, controller: Desk_Object) -> Desk_Object {
 	context = runtime.default_context()
-	return passkey_turn.anchor if controller == passkey_turn.controller else nil
+	return passkey_turn.anchor if desk_main_thread() == 1 && controller == passkey_turn.controller else nil
 }
 
 @(private)
@@ -85,6 +85,7 @@ load_data :: proc(obj: Desk_Object, dst: []u8) -> int {
 @(private)
 passkey_success :: proc "c" (self: Desk_Object, sel: ObjC.SEL, controller, authorization: Desk_Object) {
 	context = runtime.default_context()
+	if desk_main_thread() != 1 {return}
 	t := &passkey_turn
 	if controller == nil || controller != t.controller || t.ready {return}
 	t.error, t.ready = .Unavailable, true
@@ -105,6 +106,7 @@ passkey_success :: proc "c" (self: Desk_Object, sel: ObjC.SEL, controller, autho
 @(private)
 passkey_failure :: proc "c" (self: Desk_Object, sel: ObjC.SEL, controller, error: Desk_Object) {
 	context = runtime.default_context()
+	if desk_main_thread() != 1 {return}
 	t := &passkey_turn
 	if controller == nil || controller != t.controller || t.ready {return}
 	code := intrinsics.objc_send(int, error, "code")
@@ -189,7 +191,7 @@ retire_passkey :: proc(cancel: bool) {
 @(private)
 native_passkey_take :: proc(user: rawptr, ticket: u64, out: ^sc.Assertion) -> (sc.Error, bool) {
 	t := &passkey_turn
-	if ticket == 0 || ticket != t.ticket {return .Stale, true}
+	if desk_main_thread() != 1 || ticket == 0 || ticket != t.ticket {return .Stale, true}
 	if !t.ready {return .Unavailable, false}
 	err := t.error
 	if err == .None {out^ = t.assertion}
@@ -199,5 +201,5 @@ native_passkey_take :: proc(user: rawptr, ticket: u64, out: ^sc.Assertion) -> (s
 
 @(private)
 native_passkey_cancel :: proc(user: rawptr, ticket: u64) {
-	if ticket != 0 && ticket == passkey_turn.ticket {retire_passkey(true)}
+	if desk_main_thread() == 1 && ticket != 0 && ticket == passkey_turn.ticket {retire_passkey(true)}
 }

@@ -341,15 +341,38 @@ connection_execute :: proc(job: ^Connection_Job) -> sc.Enroll_Result {
 	}
 	result: sc.Result
 	expected: ^sc.Result
-	if r.verb == .Use || r.verb == .Save || r.verb == .Remove {expected = &job.input.expected}
+	if r.verb == .Use || r.verb == .Save || r.verb == .Remove || r.verb == .Show ||
+	   job.input.op == .Selected {expected = &job.input.expected}
 	err := sc.native_remote(r, origin, live, &result, expected)
 	return {error = err, result = result}
+}
+
+@(private)
+connection_after_mutation :: proc(job: ^Connection_Job, result: ^sc.Enroll_Result, out: ^sc.Result) {
+	if result.error != .None || (job.input.op != .Save && job.input.op != .Use && job.input.op != .Remove) {return}
+	path: [approot.MAX_PATH]u8
+	request, err := connection_request(&job.input, path[:])
+	if err == .None {
+		live := sc.Live{
+			data = job, current = connection_current, cancelled = connection_cancelled,
+			enter = connection_enter, leave = connection_leave, enter_cancel = connection_enter_cancel,
+		}
+		request.verb = .List
+		err = sc.native_remote(request, "", live, out)
+	}
+	if err != .None || result.result.revision != out.revision {
+		out^ = {}
+		result.error = .Stale
+		result.result = {}
+	}
 }
 
 @(private)
 connection_work :: proc(job: ^Connection_Job) {
 	c := job.owner
 	result := connection_execute(job)
+	updated: sc.Result
+	connection_after_mutation(job, &result, &updated)
 	profile_current := connection_profile_current(c, &job.input.profile)
 	{
 		sync.mutex_lock(&c.mutex)
@@ -367,7 +390,7 @@ connection_work :: proc(job: ^Connection_Job) {
 				case .List:
 					c.view.index = result.result
 				case .Save, .Use, .Remove:
-					c.view.index = {}
+					c.view.index = updated
 					c.view.detail = result.result
 				case:
 					c.view.detail = result.result
