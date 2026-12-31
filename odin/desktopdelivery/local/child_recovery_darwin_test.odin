@@ -270,6 +270,7 @@ check_inspection_version :: proc(t: ^testing.T, copied: bool) {
 	if !testing.expect_value(t, made, nil) do return
 	defer delete(root)
 	defer testing.expect_value(t, os.remove_all(root), nil)
+	if !testing.expect_value(t, os.chmod(root, os.perm(0o700)), nil) do return
 	file, opened := os.open(root)
 	if !testing.expect_value(t, opened, nil) do return
 	defer testing.expect_value(t, os.close(file), nil)
