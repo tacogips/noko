@@ -192,11 +192,15 @@ main :: proc() {
 	local := os.args[4] == "digest-fixture"
 	observation := os.args[4] == "observe-reader"
 	writer_graphql := os.args[4] == "writer-graphql"
+	attached_inspection := ATTACHED_JOURNAL_FIXTURE && os.args[4] == "inspect-attached-journal"
+	attached_login := ATTACHED_JOURNAL_FIXTURE && os.args[4] == "observe-attached-logins"
+	attached_apply := ATTACHED_JOURNAL_FIXTURE && os.args[4] == "record-attached-cut"
 	command: x.Command
 	reader: x.Reader_Invocation
 	legacy_read := os.args[4] == "graphql" || os.args[4] == "sdk-query" || os.args[4] == "stream"
 	input := fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
-	if !install && !relogin && !initialize_journal && !saved && !local && !observation {
+	if !install && !relogin && !initialize_journal && !saved && !local && !observation &&
+	   !attached_inspection && !attached_login {
 		parsed: bool
 		if legacy_read {
 			reader, parsed = x.reader_parse(os.args[4:], input, a)
@@ -211,7 +215,8 @@ main :: proc() {
 				command.operands = operand
 			}
 		} else {
-			command, parsed = x.parse_input(os.args[4:], input, a)
+			first := 5 if attached_apply else 4
+			command, parsed = x.parse_input(os.args[first:], input, a)
 		}
 		if !parsed {
 			fmt.println(2, "Invalid", 0, false)
@@ -225,6 +230,12 @@ main :: proc() {
 	dir := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if dir < 0 {fail("fixture directory")}
 	defer if posix.close(dir) != .OK {fail("close fixture directory")}
+	when ATTACHED_JOURNAL_FIXTURE {
+		if attached_inspection {
+			attached_inspect(dir, os.args[5:], a)
+			return
+		}
+	}
 	if initialize_journal {
 		if len(os.args) != 5 || input != nil {fail("expected no writer journal operands")}
 		// Prepare only the private journal key, without an account or operation.
@@ -245,6 +256,13 @@ main :: proc() {
 	deadline := time.tick_add(time.tick_now(), 10*time.Second)
 	env := sa.Env{store = &store, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
 		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
+	when ATTACHED_JOURNAL_FIXTURE {
+		if attached_login {
+			if len(os.args) != 5 || input != nil {fail("attached login operands")}
+			attached_login_ids(&env, a)
+			return
+		}
+	}
 	if stream_file_policy {
 		if len(os.args) != 7 || input != nil || !spec.absolute_input_path(os.args[6]) {
 			fail("expected synthetic stream account and absolute sink root")
@@ -336,6 +354,14 @@ main :: proc() {
 	if !saved && command.verb != .Read && !x.open_key(dir, command.verb == .Plan, &key) {fail("fixture journal key")}
 	host := x.Environment{account = &env, origin = command.origin, credential = command.credential,
 		effects = {dir = dir, key = &key, test_transport = &setup, deadline = deadline, live = live, wall_seconds = now, fault = cut}}
+	when ATTACHED_JOURNAL_FIXTURE {
+		if attached_apply {
+			if command.id != .create_post || command.verb != .Apply || command.reconcile ||
+			   command.operands.attachments == nil || fixture_fault == "" {fail("attached cut operands")}
+			attached_cut_dir = dir
+			host.effects.fault = attached_cut
+		}
+	}
 	if saved {
 		run_saved(&host, os.args[5:], a)
 		return

@@ -912,68 +912,9 @@ def uploads(j):
 
 
 def attached(j, reply):
-    chunk = 4 * 1024 * 1024
-    data = (bytes(range(251)) * ((chunk + 97) // 251 + 1))[:chunk + 97]
-    path = j.session / "fixture.png"
-    path.touch(mode=0o600, exist_ok=False)
-    path.write_bytes(data)
-    j.provision("xr", "reader", [(78, "media.status")], ("", "123"))
-    rights = [(18, "create_post"), (54, "finalize_media_upload"),
-              (72, "upload_media"), (73, "append_media_upload"), (77, "media.initialize")]
-    j.provision("xw", "writer", rights, ("", "123"), ("", str(j.session)))
-    args = ("create_post", "--account", "xw", "--grant", "create_post", "--select", "id",
-            "--arguments", compact({"text": "hello", "attachments": [
-                {"kind": "image", "filePath": str(path)}]}), "--read-grant", str(path))
-    for right in ("upload_media", "media.initialize", "append_media_upload", "finalize_media_upload"):
-        args += ("--related-grant", f"{right}@xw")
-    outcome(j.invoke(*args, "--plan"), 2, "Invalid")
-    j.empty()
-    args += ("--reader-account", "xr", "--reader-grant", "media.status")
+    from attached_cases import run_attached
 
-    def inspect(requests):
-        init, first, tail, finalize, publish = requests
-        assert init[:2] == ("POST", "/2/media/upload/initialize")
-        assert json.loads(init[2]) == {"media_type": "image/png", "total_bytes": len(data),
-                                       "media_category": "tweet_image"}
-        for index, segment in enumerate((first, tail)):
-            multipart(segment, "/2/media/upload/123/append", [("segment_index", str(index))],
-                      data[index * chunk:(index + 1) * chunk], "media")
-        assert finalize[:3] == ("POST", "/2/media/upload/123/finalize", b"")
-        assert publish[:2] == ("POST", "/2/tweets")
-        assert json.loads(publish[2]) == {"text": "hello", "media": {"media_ids": ["123"]}}
-
-    pair = approval(j.invoke(*args, "--plan"))
-    j.empty()
-    plan_replies = ({"data": {"id": "123"}}, reply(204, None), reply(204, None),
-                    {"data": {"id": "123"}}, {"data": {"id": "81", "text": "hello"}})
-    j.script(*plan_replies)
-    done = outcome(j.invoke(*args, *pair), 0, "Complete", phases=5, durable=True)
-    assert done[-1] == {"id": "81"}
-    inspect(j.take())
-
-    pending = {"data": {"id": "123", "processing_info": {"state": "pending", "check_after_secs": 1}}}
-    settled = {"data": {"id": "123", "processing_info": {"state": "succeeded"}}}
-    for cut, expected, count, polls, sends in (
-        ("Before_Resolution@4", "Pending", 3, 1, 0),
-        ("After_Resolution@4", "Partial", 4, 1, 0),
-        ("After_Receipt@5", "Complete", 5, 1, 1),
-    ):
-        separate = (*args, "--correlation", cut.replace("@", "-"))
-        pair = approval(j.invoke(*separate, "--plan"))
-        j.empty()
-        j.script(*plan_replies[:3], pending, settled, *plan_replies[4:4+sends])
-        # The apply return is interrupted by the test seam. Reopened durable
-        # evidence, not the interrupted response, supplies the terminal verdict.
-        rows = j.invoke(*separate, *pair, cut=cut)
-        assert rows and int(rows[0].split()[0]) in (0, 1)
-        requests = j.take()
-        assert len(requests) == 4 + polls + sends
-        assert requests[4][:3] == ("GET", "/2/media/upload?media_id=123", b"")
-        status = (*args[:5], "--status", pair[1])
-        receipt, = outcome(j.invoke(*status), 0 if expected == "Complete" else 1, expected,
-                           phases=count, durable=True)
-        assert receipt["acknowledged"] == len(data)
-        j.empty()
+    run_attached(j, reply)
 
 
 def attached_oauth1(j, reply, oauth_nonces):
