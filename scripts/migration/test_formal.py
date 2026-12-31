@@ -28,7 +28,9 @@ class EvidenceTests(unittest.TestCase):
         self.statuses = [0]
         self.trace = None
         self.search = None
-        self.enterContext(patch.dict(os.environ, ODIN_CHECK_RELEASE="", RAVEN_VERIFY_FRESH="", CI="", GITHUB_ACTIONS=""))
+        self.enterContext(patch.dict(os.environ, dict(
+            HOME=str(self.root), PATH=str(self.root), QUINT_HOME=str(self.root / "quint"),
+            ODIN_CHECK_RELEASE="", RAVEN_VERIFY_FRESH="", CI="", GITHUB_ACTIONS=""), clear=True))
         def run(command, limit, log):
             log.write_text("result")
             if self.trace:
@@ -101,6 +103,17 @@ class EvidenceTests(unittest.TestCase):
             before = key()
             c.write_text("second")
             self.assertEqual(len({before, key(), key("other"), key(rev="new"), key(seconds=181)}), 5)
+
+    def test_fresh_pass_does_not_reset_the_consumed_isolated_retry(self):
+        self.search = "fixed"
+        self.statuses = [-9, 0, -9]
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.calls, [False, True])
+        with patch.dict(os.environ, RAVEN_VERIFY_FRESH="1"):
+            self.assertEqual(self.invoke(), -9)
+            self.assertEqual(self.invoke(), -9)
+        self.assertEqual(self.calls, [False, True, False, False])
+        self.assertEqual(self.statuses, [])
 
     def test_interrupted_retry_stays_open(self):
         self.search = "fixed"

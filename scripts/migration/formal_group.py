@@ -226,7 +226,9 @@ def validate_plan(root, config, plan, requirements, selectors, parent=None):
                         if dependency.path not in imports:
                             imports.add(dependency.path)
                             pending.append(dependency.path)
-        if any(part.path not in wanted | imports for part in plan.parts.values()) or plan.skipped:
+        rust_setup = any(kind == "model" for kind, _ in requirements)
+        if any(part.path not in wanted | imports and not (rust_setup and part.kind == "tool" and part.path == "quint")
+               for part in plan.parts.values()) or plan.skipped:
             raise ValueError("unexpected dependency or exclusion in scoped Raven selection")
 
     tasks_path = root / "mise.toml"
@@ -472,6 +474,8 @@ def capture(formal, raven, owner, config, plan):
         for candidate in plan.parts.values():
             if candidate.label == label:
                 continue
+            if candidate.kind == "tool" and candidate.path == "quint" and part.kind == "model":
+                needs[candidate.label] = part_key(candidate.label)
             if candidate.kind in {"build", "model"} and part.kind == "replay":
                 if candidate.path == part.path or candidate.path in part.detail:
                     needs[candidate.label] = part_key(candidate.label)
@@ -681,9 +685,9 @@ def dispatch(formal, gate, groups=GROUPS):
                 # Only a source path can select an individual native part.
                 # A setup part has no such path, so an ambiguous reused setup
                 # must be diagnosed rather than broadening the repair.
-                if any(not (root / path).exists() for path in gaps):
-                    raise ValueError("no safe source selection for Raven repair")
                 repair_paths = repair_selectors(plan, keys, gaps)
+                if any(not (root / path).exists() for path in repair_paths):
+                    raise ValueError("no safe source selection for Raven repair")
                 repair, repair_list, repair_plan = listing(repair_paths, plan)
                 check_drift()
                 reason = "missing executed origin: " + ", ".join(repair_paths)

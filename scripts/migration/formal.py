@@ -418,7 +418,8 @@ def history_status(path):
     row = evidence.read(path)
     if row["state"] == "running":
         raise ValueError(f"search attempt interrupted with unknown outcome: {path}")
-    if row["state"] != "complete" or type(row["exit"]) is not int or type(row["retry"]) is not bool:
+    if (row["state"] != "complete" or type(row["exit"]) is not int or type(row["retry"]) is not bool
+            or type(row.get("retryUsed", row["retry"])) is not bool):
         raise ValueError(f"invalid search history: {path}")
     return row
 
@@ -444,10 +445,12 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
             locks.enter_context(locked(folder / (key + ".lock")))
             if fingerprint_fn()[0] != key:
                 raise ValueError("formal inputs changed while waiting")
+            retry_used = False
             if history:
                 previous = history_status(history)
+                retry_used = bool(previous and previous.get("retryUsed", previous["retry"]))
                 if previous and (previous["exit"] in (3, 124) or
-                                 (previous["exit"] in (-9, 137) and previous["retry"])):
+                                 (previous["exit"] in (-9, 137) and retry_used)):
                     print(f"formal search remains open: {history}", file=sys.stderr)
                     return previous["exit"]
                 if previous and previous["exit"] in (-9, 137) and not retry:
@@ -469,8 +472,9 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
             if traces is not None:
                 command[command.index("--out-itf") + 1] = str(attempt / traces.name)
             if history:
-                evidence.write(history, dict(state="running", retry=retry, log=str(log), started=started),
-                               replace=True)
+                retry_used = retry_used or retry
+                evidence.write(history, dict(state="running", retry=retry, retryUsed=retry_used,
+                                             log=str(log), started=started), replace=True)
             settings = {}
             if separate:
                 settings["separate"] = True
@@ -492,7 +496,8 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
             if separate:
                 streams["stderr"] = evidence.describe(log.with_name("stderr.log"))
             if history:
-                evidence.write(history, dict(state="complete", retry=retry, exit=status, log=str(log),
+                evidence.write(history, dict(state="complete", retry=retry, retryUsed=retry_used,
+                                             exit=status, log=str(log),
                                              streams=streams, started=started, finished=time.time()), replace=True)
             result = {0: "passed", 3: "no verdict", 124: "no verdict", -9: "killed", 137: "killed"}.get(status, "failed")
             final = status
@@ -515,7 +520,7 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
             evidence.write(manifest, row)
             if result == "passed" and reusable:
                 evidence.write(index, {"manifest": evidence.describe(manifest)}, replace=True)
-            if result != "killed" or retry or not history:
+            if result != "killed" or retry_used or not history:
                 return report(row)
             print(f"system kill: retry once alone, first log {log}", file=sys.stderr)
             retry = True
