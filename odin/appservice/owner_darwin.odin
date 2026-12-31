@@ -5,7 +5,6 @@ import "core:crypto"
 import "core:mem"
 import "core:sync"
 import "core:sys/posix"
-import "core:time"
 import approot "../approot"
 import lc "../localconfig"
 
@@ -70,19 +69,56 @@ open_run :: proc(app: posix.FD) -> posix.FD {
 }
 
 @(private)
-read_rendezvous :: proc(dir: posix.FD, name: cstring, kind: u8) -> (r: Rendezvous, status: File_State) {
+read_rendezvous :: proc(dir: posix.FD, name: cstring, kind: u8) -> (Rendezvous, File_State) {
+	return read_rendezvous_sample(dir, name, kind, Owner_Unobserved{}, Owner_Unobserved{})
+}
+
+@(private)
+read_rendezvous_sample :: proc(dir: posix.FD, name: cstring, kind: u8, obs: $O, slot: $S) -> (Rendezvous, File_State) {
+	when O != Owner_Unobserved {
+		owner_note_entry(obs, slot)
+		slot.kind = kind
+	}
 	image: [RECORD_SIZE]u8
-	status = read_record(dir, name, image[:])
-	if status != .Private {return {}, status}
-	parsed, ok := record_decode(&image, kind)
-	return parsed, .Private if ok else .Unsafe
+	status := read_record_sample(dir, name, image[:], obs, slot)
+	when O != Owner_Unobserved {slot.raw_status = status}
+	parsed: Rendezvous
+	if status == .Private {
+		when O != Owner_Unobserved {owner_note_entry(obs, &slot.decoded)}
+		ok: bool
+		parsed, ok = record_decode(&image, kind)
+		when O != Owner_Unobserved {
+			slot.decoded.value = ok
+			owner_note_done(obs, &slot.decoded)
+		}
+		if !ok {status = .Unsafe}
+	}
+	when O != Owner_Unobserved {
+		slot.value, slot.result = parsed, status
+		owner_note_done(obs, slot)
+	}
+	return parsed, status
 }
 
 @(private)
 publish_rendezvous :: proc(dir: posix.FD, name: cstring, kind: u8, r: Rendezvous) -> bool {
+	return publish_rendezvous_sample(dir, name, kind, r, Owner_Unobserved{}, Owner_Unobserved{})
+}
+
+@(private)
+publish_rendezvous_sample :: proc(dir: posix.FD, name: cstring, kind: u8, r: Rendezvous, obs: $O, slot: $S) -> bool {
+	when O != Owner_Unobserved {
+		owner_note_entry(obs, slot)
+		slot.kind, slot.value = kind, r
+	}
 	image: [RECORD_SIZE]u8
 	record_encode(r, kind, &image)
-	return publish_record(dir, name, image[:])
+	published := publish_record_sample(dir, name, image[:], obs, slot)
+	when O != Owner_Unobserved {
+		slot.result = published
+		owner_note_done(obs, slot)
+	}
+	return published
 }
 
 @(private)
@@ -91,259 +127,15 @@ contended :: proc() -> bool {return posix.errno() == .EAGAIN || posix.errno() ==
 @(private)
 Owner_Unobserved :: struct {}
 
-@(private)
-attach_owner :: proc(o: ^Desktop_Owner, deadline: time.Tick) -> Desktop_Election {
-	client := open_lock(o.dir, OPEN_LOCK)
-	if client < 0 {return .Refused}
-	defer {if posix.close(client) != .OK {o.fault = true}}
-	held := false
-	request: Rendezvous
-	for {
-		done, election, echo := attach_attempt(o, client, deadline, &held, &request, Owner_Unobserved{})
-		if echo.nonce != {} {return attach_confirm(o, request, echo, Owner_Unobserved{})}
-		if done {return election}
-		time.sleep(15 * time.Millisecond)
-	}
-}
-
-// A continuation is internal to the caller, never a successful election.
-@(private)
-attach_attempt :: proc(o: ^Desktop_Owner, client: posix.FD, deadline: time.Tick,
-	held: ^bool, request: ^Rendezvous, obs: $O) -> (bool, Desktop_Election, Rendezvous) {
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_deadline.entry != 0
-		obs.order += 1
-		obs.client_deadline.entry = obs.order
-		obs.client_deadline.operand = deadline._nsec
-	}
-	live := open_live(deadline._nsec)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_deadline.completed = obs.order
-		obs.client_deadline.value = live
-	}
-	if !live {return true, .Refused, {}}
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_chain.entry != 0
-		obs.order += 1
-		obs.client_chain.entry = obs.order
-	}
-	chain := owner_chain(o)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_chain.completed = obs.order
-		obs.client_chain.value = chain
-	}
-	if !chain {return true, .Refused, {}}
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_app_lock.entry != 0
-		obs.order += 1
-		obs.client_app_lock.entry = obs.order
-	}
-	app_lock := log_flock(i32(o.lock), 2 | 4)
-	busy := app_lock != 0 && contended()
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_app_lock.completed = obs.order
-		obs.client_app_lock.value = app_lock
-	}
-	when O != Owner_Unobserved {obs.app_contended = busy}
-	if app_lock == 0 {return true, .Elected if request.nonce == {} else .Refused, {}}
-	if !busy {return true, .Refused, {}}
-	if !held^ {
-		when O != Owner_Unobserved {
-			obs.duplicate |= obs.client_serial_lock.entry != 0
-			obs.order += 1
-			obs.client_serial_lock.entry = obs.order
-		}
-		serial_lock := log_flock(i32(client), 2 | 4)
-		held^ = serial_lock == 0
-		serial_busy := !held^ && contended()
-		when O != Owner_Unobserved {
-			obs.order += 1
-			obs.client_serial_lock.completed = obs.order
-			obs.client_serial_lock.value = serial_lock
-		}
-		when O != Owner_Unobserved {obs.serial_contended = serial_busy}
-		if !held^ && !serial_busy {return true, .Refused, {}}
-	}
-	if !held^ {return false, .Refused, {}}
-	st: posix.stat_t
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_pin.entry != 0
-		obs.order += 1
-		obs.client_pin.entry = obs.order
-	}
-	pinned := checked_file(o.dir, OPEN_LOCK, client, &st)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_pin.completed = obs.order
-		obs.client_pin.value = pinned
-	}
-	if !pinned {return true, .Refused, {}}
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_ready.entry != 0
-		obs.order += 1
-		obs.client_ready.entry = obs.order
-	}
-	ready, status := read_rendezvous(o.dir, READY_FILE, 1)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_ready.completed = obs.order
-		obs.client_ready.value = ready
-		obs.client_ready.status = status
-	}
-	if status != .Private || ready.stamp.root != o.pin || ready.lock != o.lock_pin {return false, .Refused, {}}
-	if request.nonce == {} {
-		request^ = ready
-		request.expiry = deadline._nsec
-		crypto.rand_bytes(request.nonce[:])
-		when O != Owner_Unobserved {obs.submission = request^}
-		if request.nonce == {} {return true, .Refused, {}}
-		when O != Owner_Unobserved {
-			obs.duplicate |= obs.client_submit.entry != 0
-			obs.order += 1
-			obs.client_submit.entry = obs.order
-		}
-		published := publish_rendezvous(o.dir, OPEN_FILE, 2, request^)
-		when O != Owner_Unobserved {
-			obs.order += 1
-			obs.client_submit.completed = obs.order
-			obs.client_submit.value = published
-		}
-		if !published {return true, .Refused, {}}
-		return false, .Refused, {}
-	}
-	if request.stamp != ready.stamp || request.incarnation != ready.incarnation {return true, .Refused, {}}
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_reply.entry != 0
-		obs.order += 1
-		obs.client_reply.entry = obs.order
-	}
-	reply, got := read_rendezvous(o.dir, REPLY_FILE, 3)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_reply.completed = obs.order
-		obs.client_reply.value = reply
-		obs.client_reply.status = got
-	}
-	if got != .Private || reply != request^ {return false, .Refused, {}}
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_echo_live.entry != 0
-		obs.order += 1
-		obs.client_echo_live.entry = obs.order
-		obs.client_echo_live.operand = reply.expiry
-	}
-	echo_live := open_live(reply.expiry)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_echo_live.completed = obs.order
-		obs.client_echo_live.value = echo_live
-	}
-	if !echo_live {return false, .Refused, {}}
-	return true, .Refused, reply
-}
-
-@(private)
-attach_confirm :: proc(o: ^Desktop_Owner, request, reply: Rendezvous, obs: $O) -> Desktop_Election {
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_confirm_ready.entry != 0
-		obs.order += 1
-		obs.client_confirm_ready.entry = obs.order
-	}
-	current, status := read_rendezvous(o.dir, READY_FILE, 1)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_confirm_ready.completed = obs.order
-		obs.client_confirm_ready.value = current
-		obs.client_confirm_ready.status = status
-	}
-	if status != .Private || current.stamp != request.stamp || current.incarnation != request.incarnation {return .Refused}
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_confirm_chain.entry != 0
-		obs.order += 1
-		obs.client_confirm_chain.entry = obs.order
-	}
-	chain := owner_chain(o)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_confirm_chain.completed = obs.order
-		obs.client_confirm_chain.value = chain
-	}
-	if !chain {return .Refused}
-	when O != Owner_Unobserved {
-		obs.duplicate |= obs.client_confirm_live.entry != 0
-		obs.order += 1
-		obs.client_confirm_live.entry = obs.order
-		obs.client_confirm_live.operand = reply.expiry
-	}
-	live := open_live(reply.expiry)
-	when O != Owner_Unobserved {
-		obs.order += 1
-		obs.client_confirm_live.completed = obs.order
-		obs.client_confirm_live.value = live
-	}
-	return .Attached if live else .Refused
-}
-
-
 // No window, services or logs have been made when this returns Attached or
 // Refused. Only Elected transfers the owner. The lock is never unlinked.
 desktop_owner_open :: proc(home: string, a: mem.Allocator) -> (^Desktop_Owner, Desktop_Election) {
-	o, err := new(Desktop_Owner, a)
-	if err != nil {return nil, .Refused}
-	o.home, o.allocator = home, a
-	o.app, o.dir, o.lock = -1, -1, -1
-	state := Desktop_Election.Refused
-	defer {if o != nil && state != .Elected {_ = desktop_owner_close(o)}}
-	fd, status := approot.open(home, .App, true)
-	if status != .Ready {return nil, .Refused}
-	o.app = posix.FD(fd)
-	st: posix.stat_t
-	if !dir_meta(o.app, &st) {return nil, .Refused}
-	o.pin = pin_of(&st)
-	o.dir = open_run(o.app)
-	if o.dir < 0 || !dir_meta(o.dir, &st) {return nil, .Refused}
-	o.lock = open_lock(o.dir, APP_LOCK)
-	if o.lock < 0 || !checked_file(o.dir, APP_LOCK, o.lock, &st) {return nil, .Refused}
-	o.lock_pin = pin_of(&st)
-	if !owner_chain(o) {return nil, .Refused}
-	if log_flock(i32(o.lock), 2 | 4) != 0 {
-		if !contended() {return nil, .Refused}
-		out := attach_owner(o, time.tick_add(time.tick_now(), OPEN_LIMIT))
-		if out != .Elected {
-			closed := desktop_owner_close(o)
-			o = nil
-			return nil, out if closed else .Refused
-		}
-		if o.fault {return nil, .Refused}
-	}
-	if !owner_chain(o) {return nil, .Refused}
-	prior, prior_state := read_rendezvous(o.dir, READY_FILE, 1)
-	if prior_state == .Private && (prior.stamp.root != o.pin || prior.lock != o.lock_pin) {return nil, .Refused}
-	// Only the exclusive owner retires old records. A queued old Open is
-	// left for the normal consumer and can only fail the new incarnation.
-	for name in ([3]cstring{READY_FILE, PROCESS_FILE, REPLY_FILE}) {
-		if !retire_record(o.dir, name) {return nil, .Refused}
-	}
-	if file_at(o.dir, OPEN_FILE, &st) == .Unsafe || file_at(o.dir, OPEN_LOCK, &st) == .Unsafe {return nil, .Refused}
-	crypto.rand_bytes(o.owner_id[:])
-	crypto.rand_bytes(o.incarnation[:])
-	if o.owner_id == {} || o.incarnation == {} {return nil, .Refused}
-	if !update_selection(o) {return nil, .Refused}
-	state = .Elected
-	return o, state
+	return owner_open(home, a, Owner_Unobserved{})
 }
 
 // Call after the activation service and all borrowers have joined.
 desktop_owner_close :: proc(o: ^Desktop_Owner) -> bool {
-	if o == nil {return true}
-	ok := !o.fault
-	if o.dir >= 0 {ok = posix.close(o.dir) == .OK && ok}
-	if o.app >= 0 {ok = posix.close(o.app) == .OK && ok}
-	if o.lock >= 0 {ok = posix.close(o.lock) == .OK && ok}
-	free(o, o.allocator)
-	return ok
+	return owner_close(o, Owner_Unobserved{}, Owner_Unobserved{})
 }
 
 desktop_owner_observe :: proc(data: rawptr) -> Desktop_Stamp {
@@ -512,9 +304,7 @@ owner_run :: proc(data: rawptr, stop: ^Signal) -> string {
 			sync.mutex_lock(&o.selection)
 			defer sync.mutex_unlock(&o.selection)
 			if !poll_owner(o) {
-				o.fault = true
-				set_stamp(o, {})
-				signal_stop(stop)
+				owner_poll_failed(o, stop, Owner_Unobserved{})
 				break
 			}
 		}
@@ -522,9 +312,42 @@ owner_run :: proc(data: rawptr, stop: ^Signal) -> string {
 	}
 	sync.mutex_lock(&o.selection)
 	defer sync.mutex_unlock(&o.selection)
+	return owner_exit(o, Owner_Unobserved{})
+}
+
+@(private)
+owner_poll_failed :: proc(o: ^Desktop_Owner, stop: ^Signal, obs: $O) {
+	when O != Owner_Unobserved {
+		obs.poll_failed = true
+		obs.failure_signal_before = signal_stopped(stop)
+	}
+	o.fault = true
 	set_stamp(o, {})
-	released := owner_chain(o) && retire_record(o.dir, READY_FILE)
+	signal_stop(stop)
+	when O != Owner_Unobserved {obs.failure_signal_after = signal_stopped(stop)}
+}
+
+@(private)
+owner_exit :: proc(o: ^Desktop_Owner, obs: $O) -> string {
+	set_stamp(o, {})
+	when O != Owner_Unobserved {
+		obs.exit_fault_before = o.fault
+		owner_note_entry(obs, &obs.exit_chain)
+	}
+	chain := owner_chain(o)
+	when O != Owner_Unobserved {
+		obs.exit_chain.value = chain
+		owner_note_done(obs, &obs.exit_chain)
+	}
+	released := false
+	if chain {
+		when O == Owner_Unobserved {released = retire_record(o.dir, READY_FILE)}
+		else {released = retire_record_observed(o.dir, READY_FILE, obs, &obs.exit_removal)}
+	}
 	o.fault = o.fault || !released
+	when O != Owner_Unobserved {
+		obs.exit_retired, obs.exit_fault_after = released, o.fault
+	}
 	return "desktop-owner" if o.fault else ""
 }
 
@@ -547,7 +370,7 @@ poll_owner :: proc(o: ^Desktop_Owner) -> bool {
 }
 
 @(private)
-poll_take :: proc(o: ^Desktop_Owner, stamp: ^Desktop_Stamp, ack: ^Rendezvous, obs: $O) -> (bool, bool) {
+poll_prefix :: proc(o: ^Desktop_Owner, obs: $O) -> (bool, bool) {
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.poll_chain.entry != 0
 		obs.order += 1
@@ -584,14 +407,26 @@ poll_take :: proc(o: ^Desktop_Owner, stamp: ^Desktop_Stamp, ack: ^Rendezvous, ob
 		obs.poll_selection.value = updated
 	}
 	_ = updated
+	return true, true
+}
+
+// Caller holds state continuously through all mailbox observations.
+@(private)
+poll_attached_stamp :: proc(o: ^Desktop_Owner, stamp: ^Desktop_Stamp) -> bool {
+	if !o.attached {return false}
+	stamp^ = o.stamp
+	return true
+}
+
+@(private)
+poll_take :: proc(o: ^Desktop_Owner, stamp: ^Desktop_Stamp, ack: ^Rendezvous, obs: $O) -> (bool, bool) {
+	more, ok := poll_prefix(o, obs)
+	if !more {return more, ok}
 	sync.mutex_lock(&o.state)
 	defer sync.mutex_unlock(&o.state)
 	when O != Owner_Unobserved {obs.attached = o.attached}
 	when O != Owner_Unobserved {obs.accepted_before = o.accepted}
-	if o.attached {
-		stamp^ = o.stamp
-		ack^ = o.accepted
-	}
+	if poll_attached_stamp(o, stamp) {ack^ = o.accepted}
 	o.accepted = {}
 	when O != Owner_Unobserved {obs.captured_stamp = stamp^}
 	when O != Owner_Unobserved {obs.captured_ack = ack^}
@@ -600,7 +435,24 @@ poll_take :: proc(o: ^Desktop_Owner, stamp: ^Desktop_Stamp, ack: ^Rendezvous, ob
 }
 
 @(private)
+owner_rename :: proc(from_dir: posix.FD, from: cstring, to_dir: posix.FD, to: cstring, obs: $O) -> i32 {
+	when O != Owner_Unobserved {
+		obs.rename_source.dir, obs.rename_source.name = from_dir, owner_name_bytes(from)
+		obs.rename_target.dir, obs.rename_target.name = to_dir, owner_name_bytes(to)
+	}
+	return log_renameat(i32(from_dir), from, i32(to_dir), to)
+}
+
+@(private)
 poll_ready :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, obs: $O) -> (bool, bool) {
+	publish, more, ok := poll_ready_prepare(o, stamp, obs)
+	if !more {return more, ok}
+	return poll_ready_finish(o, publish, obs)
+}
+
+// A true publish marks the reached publication opportunity after the real draw.
+@(private)
+poll_ready_prepare :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, obs: $O) -> (publish, more, ok: bool) {
 	when O != Owner_Unobserved {obs.ready_before = o.ready}
 	if stamp != o.ready.stamp {
 		o.ready = {}
@@ -610,40 +462,49 @@ poll_ready :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, obs: $O) -> (bool, b
 				obs.order += 1
 				obs.ready_retire.entry = obs.order
 			}
-			retired := retire_record(o.dir, READY_FILE)
+			retired: bool
+			when O == Owner_Unobserved {retired = retire_record(o.dir, READY_FILE)}
+			else {retired = retire_record_observed(o.dir, READY_FILE, obs, &obs.ready_removal)}
 			when O != Owner_Unobserved {
 				obs.order += 1
 				obs.ready_retire.completed = obs.order
 				obs.ready_retire.value = retired
 			}
-			return false, retired
+			return false, false, retired
 		}
 		o.ready.stamp, o.ready.incarnation = stamp, o.incarnation
 		o.ready.lock, o.ready.profiles = o.lock_pin, o.profiles
 		o.ready.materialized = o.materialized
 		crypto.rand_bytes(o.ready.challenge[:])
 		when O != Owner_Unobserved {obs.ready_drawn = o.ready}
-		if o.ready.challenge == {} {return false, false}
+		if o.ready.challenge == {} {return false, false, false}
+		return true, true, true
+	}
+	return false, stamp != {}, true
+}
+
+@(private)
+poll_ready_finish :: proc(o: ^Desktop_Owner, publish: bool, obs: $O) -> (bool, bool) {
+	if publish {
+		when O != Owner_Unobserved {owner_note_entry(obs, &obs.ready_publish)}
+		published: bool
+		when O == Owner_Unobserved {published = publish_rendezvous(o.dir, READY_FILE, 1, o.ready)}
+		else {published = publish_rendezvous_sample(o.dir, READY_FILE, 1, o.ready, obs, &obs.ready_write)}
 		when O != Owner_Unobserved {
-			obs.duplicate |= obs.ready_publish.entry != 0
-			obs.order += 1
-			obs.ready_publish.entry = obs.order
-		}
-		published := publish_rendezvous(o.dir, READY_FILE, 1, o.ready)
-		when O != Owner_Unobserved {
-			obs.order += 1
-			obs.ready_publish.completed = obs.order
 			obs.ready_publish.value = published
+			owner_note_done(obs, &obs.ready_publish)
 		}
 		if !published {return false, false}
 	}
-	if stamp == {} {return false, true}
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.ready_reread.entry != 0
 		obs.order += 1
 		obs.ready_reread.entry = obs.order
 	}
-	ready, ready_state := read_rendezvous(o.dir, READY_FILE, 1)
+	ready: Rendezvous
+	ready_state: File_State
+	when O == Owner_Unobserved {ready, ready_state = read_rendezvous(o.dir, READY_FILE, 1)}
+	else {ready, ready_state = read_rendezvous_sample(o.dir, READY_FILE, 1, obs, &obs.ready_read)}
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.ready_reread.completed = obs.order
@@ -698,7 +559,9 @@ poll_ack_publish :: proc(o: ^Desktop_Owner, ack: Rendezvous, obs: $O) -> bool {
 		obs.order += 1
 		obs.ack_publish.entry = obs.order
 	}
-	published := publish_rendezvous(o.dir, REPLY_FILE, 3, ack)
+	published: bool
+	when O == Owner_Unobserved {published = publish_rendezvous(o.dir, REPLY_FILE, 3, ack)}
+	else {published = publish_rendezvous_sample(o.dir, REPLY_FILE, 3, ack, obs, &obs.ack_write)}
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.ack_publish.completed = obs.order
@@ -728,7 +591,9 @@ poll_rename :: proc(o: ^Desktop_Owner, obs: $O) -> (bool, bool) {
 		obs.order += 1
 		obs.process_pre_retire.entry = obs.order
 	}
-	retired := retire_record(o.dir, PROCESS_FILE)
+	retired: bool
+	when O == Owner_Unobserved {retired = retire_record(o.dir, PROCESS_FILE)}
+	else {retired = retire_record_observed(o.dir, PROCESS_FILE, obs, &obs.process_pre_removal)}
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.process_pre_retire.completed = obs.order
@@ -740,7 +605,7 @@ poll_rename :: proc(o: ^Desktop_Owner, obs: $O) -> (bool, bool) {
 		obs.order += 1
 		obs.process_rename.entry = obs.order
 	}
-	renamed := log_renameat(i32(o.dir), OPEN_FILE, i32(o.dir), PROCESS_FILE)
+	renamed := owner_rename(o.dir, OPEN_FILE, o.dir, PROCESS_FILE, obs)
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.process_rename.completed = obs.order
@@ -752,7 +617,9 @@ poll_rename :: proc(o: ^Desktop_Owner, obs: $O) -> (bool, bool) {
 		obs.order += 1
 		obs.process_sync.entry = obs.order
 	}
-	synced := sync_record(o.dir)
+	synced: bool
+	when O == Owner_Unobserved {synced = sync_record(o.dir)}
+	else {synced = sync_record_sample(o.dir, obs, &obs.rename_sync)}
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.process_sync.completed = obs.order
@@ -768,7 +635,10 @@ poll_read :: proc(o: ^Desktop_Owner, obs: $O) -> (Rendezvous, File_State) {
 		obs.order += 1
 		obs.process_read.entry = obs.order
 	}
-	request, decoded := read_rendezvous(o.dir, PROCESS_FILE, 2)
+	request: Rendezvous
+	decoded: File_State
+	when O == Owner_Unobserved {request, decoded = read_rendezvous(o.dir, PROCESS_FILE, 2)}
+	else {request, decoded = read_rendezvous_sample(o.dir, PROCESS_FILE, 2, obs, &obs.process_image)}
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.process_read.completed = obs.order
@@ -785,7 +655,9 @@ poll_consume :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, request: Rendezvou
 		obs.order += 1
 		obs.process_retire.entry = obs.order
 	}
-	retired := retire_record(o.dir, PROCESS_FILE)
+	retired: bool
+	when O == Owner_Unobserved {retired = retire_record(o.dir, PROCESS_FILE)}
+	else {retired = retire_record_observed(o.dir, PROCESS_FILE, obs, &obs.process_removal)}
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.process_retire.completed = obs.order
@@ -812,16 +684,28 @@ poll_consume :: proc(o: ^Desktop_Owner, stamp: Desktop_Stamp, request: Rendezvou
 
 @(private)
 poll_rotate :: proc(o: ^Desktop_Owner, request: Rendezvous, obs: $O) -> bool {
+	if !poll_rotate_prepare(o, request, obs) {return false}
+	return poll_rotate_finish(o, request, obs)
+}
+
+@(private)
+poll_rotate_prepare :: proc(o: ^Desktop_Owner, request: Rendezvous, obs: $O) -> bool {
 	when O != Owner_Unobserved {obs.rotation_before = o.ready}
 	crypto.rand_bytes(o.ready.challenge[:])
 	when O != Owner_Unobserved {obs.rotation_drawn = o.ready}
-	if o.ready.challenge == {} || o.ready.challenge == request.challenge {return false}
+	return o.ready.challenge != {} && o.ready.challenge != request.challenge
+}
+
+@(private)
+poll_rotate_finish :: proc(o: ^Desktop_Owner, request: Rendezvous, obs: $O) -> bool {
 	when O != Owner_Unobserved {
 		obs.duplicate |= obs.rotation_publish.entry != 0
 		obs.order += 1
 		obs.rotation_publish.entry = obs.order
 	}
-	published := publish_rendezvous(o.dir, READY_FILE, 1, o.ready)
+	published: bool
+	when O == Owner_Unobserved {published = publish_rendezvous(o.dir, READY_FILE, 1, o.ready)}
+	else {published = publish_rendezvous_sample(o.dir, READY_FILE, 1, o.ready, obs, &obs.rotation_write)}
 	when O != Owner_Unobserved {
 		obs.order += 1
 		obs.rotation_publish.completed = obs.order
