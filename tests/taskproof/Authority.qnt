@@ -418,7 +418,7 @@ module Authority {
     .then(nominate(1)).then(transfer(1, true, "current", approvalEnd, 0, ttl, approvalEnd, "commit")).expect(reply.refusal == "Writer_Deadline")
     .then(nominate(1)).then(transfer(1, true, "current", issued, -1, ttl, approvalEnd, "commit")).expect(reply.consumed)
     .then(prompt(1, true, true, "current", issued, 0, 10 * second, issued + 10 * second))
-    .then(transfer(1, true, "current", validWall, 10 * second, 10 * second, issued + 10 * second))
+    .then(transfer(1, true, "current", validWall, 10 * second, 10 * second, issued + 10 * second, "commit"))
     .expect(reply.refusal == "Commit_Gate" and reply.consumed and db.reservation)
     .then(nominate(1)).then(transferAt(1, true, "current", validWall, approvalEnd, 1, ttl, approvalEnd, "commit"))
     .expect(reply.refusal == "Final_Deadline" and reply.decision == "None" and db.reservation)
