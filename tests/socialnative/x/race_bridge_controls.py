@@ -1,0 +1,121 @@
+"""Negative controls on copies of evidence captured by the native journey."""
+from dataclasses import replace
+
+import race_oracle
+from race_harness_io import require
+from race_oracle_events import HEADER, SLOT, decode_events
+from race_oracle_files import PREVIEW, RECEIPT, RESOLUTION
+
+
+def rejected(operation):
+    try:
+        operation()
+    except race_oracle.AuditError:
+        return True
+    require(False, "oracle accepted an altered native input")
+
+
+def mutate(raw, slot, field, value):
+    offset = HEADER.size + (slot.index - 1) * SLOT.size
+    changed = bytearray(raw)
+    fields = list(SLOT.unpack_from(raw, offset))
+    require(fields[field] != value, "native mutation left the original event untouched")
+    fields[field] = value
+    SLOT.pack_into(changed, offset, *fields)
+    return bytes(changed)
+
+
+def pair_mutations(run, *, event_files, bindings, fixture, peer, prediction, held_post_ack=None):
+    winner = prediction.winner - 1
+    observer = 1 - winner
+    streams = tuple(decode_events(raw, binding) for raw, binding in zip(event_files, bindings, strict=True))
+    sender, reader = streams[winner], streams[observer]
+
+    def predict(*, files=event_files, inputs=fixture, provider=peer):
+        return race_oracle.audit_pair(event_files=files, bindings=bindings, fixture=inputs, peer=provider)
+
+    def change(label, actor, slot, field, value):
+        altered = list(event_files)
+        altered[actor] = mutate(altered[actor], slot, field, value)
+        run(label, lambda: rejected(lambda: predict(files=tuple(altered))))
+
+    run("swapped-roles", lambda: rejected(lambda: predict(files=event_files[::-1])))
+    change("missing-event", winner, sender.slots[0], 0, 0)
+    inspected = next(event for event in sender.all(9) if event.result == 0)
+    change("wrong-inode", winner, inspected.end, 10, 0)
+    created = next(event for event in sender.all(2) if event.args[0] == RECEIPT)
+    change("uncertain-publication", winner, created.end, 7, 0)
+    (shown,) = reader.all(33)
+    change("wrong-phase", observer, shown.begin, 9, 1 - shown.args[0])
+    (writer_show,) = sender.all(33)
+    change("no-complete-winner", winner, writer_show.begin, 7, 7)
+
+    receipt = fixture.records[RECEIPT]
+    preview = fixture.records[PREVIEW]
+    unrelated = (*receipt.commitments[:2], preview.commitments[2], *receipt.commitments[3:])
+    for name, changed in (
+        ("unrelated-tag", replace(receipt, commitments=unrelated)),
+        ("wrong-parent", replace(receipt, parent_as_tag=preview.commitments[2])),
+    ):
+        inputs = replace(fixture, records={**fixture.records, RECEIPT: changed})
+        run(name, lambda: rejected(lambda: predict(inputs=inputs)))
+
+    (request,) = peer.requests
+    ((connection, accept),) = peer.accepts
+    for label, changed in (
+        ("impossible-peer-order", replace(peer, accepts=((connection, request.reply_ticket),),
+                                         requests=(replace(request, reply_ticket=accept),))),
+        ("second-sender", replace(peer, requests=(request, replace(request, connection=connection + 1)))),
+        ("altered-wire", replace(peer, requests=(replace(request, body=b'{"text":"Different"}'),))),
+    ):
+        run(label, lambda: rejected(lambda: predict(provider=changed)))
+
+    cause = prediction.roles[observer].cause
+    if cause == "busy":
+        (flock,) = reader.all(13)
+        change("io-as-busy", observer, flock.end, 8, 5)
+        change("eintr-as-busy", observer, flock.end, 8, 4)
+    if cause.startswith("short-"):
+        (failed,) = (event for event in reader.all(1) if event.result == 1)
+        change("missing-for-invalid", observer, failed.end, 7, 0)
+    if cause == "outstanding":
+        (resolution,) = (event for event in reader.all(1) if event.args[0] == RESOLUTION)
+        change("missing-resolution-read", observer, resolution.begin, 9, RECEIPT)
+    if cause == "wrong-confirmation":
+        (opened,) = (event for event in reader.all(8) if event.args[1] == 0x01000104)
+        change("io-as-denial", observer, opened.end, 7, -1)
+    if held_post_ack is not None:
+        # Give the early reply an existing ticket and move the acknowledgement
+        # to the old reply ticket. The altered input still accounts for every ticket.
+        altered = replace(peer, requests=(replace(request, reply_ticket=held_post_ack),))
+        inputs = replace(fixture, barrier_tickets=tuple(
+            request.reply_ticket if ticket == held_post_ack else ticket for ticket in fixture.barrier_tickets))
+
+        def early_reply():
+            result = predict(inputs=inputs, provider=altered)
+            race_oracle.verify_control(prediction=result, expected_observer="outstanding",
+                                       winner=prediction.winner, issued_overlap=True)
+
+        run("early-reply", lambda: rejected(early_reply))
+
+
+def terminal_mutations(run, *, prediction, terminals, forbidden):
+    winner = prediction.winner - 1
+    observer = 1 - winner
+    row = prediction.roles[observer]
+    actual = terminals[observer]
+    completed = b'0 Complete 1 true\n{"category":"Complete","phase":1,"confirmed":1,"acknowledged":0,"durable":true}\n'
+    unknown = b'1 Unknown 0 false\n{"category":"Unknown","phase":1,"confirmed":0,"acknowledged":0,"durable":false}\n'
+    if row.header == race_oracle.C:
+        altered = (("unknown-after-settlement", unknown),
+                   ("fabricated-selection", completed + b'{"id":"81"}\n'))
+    elif row.header == race_oracle.U:
+        altered = (("complete-before-receipt", completed),)
+    else:
+        altered = ()
+    # Attribute a sensitivity result only to a raw terminal the oracle accepted.
+    race_oracle.verify_terminal(row=row, terminal=actual, forbidden=forbidden)
+    race_oracle.verify_terminal(row=prediction.roles[winner], terminal=terminals[winner], forbidden=forbidden)
+    for name, output in altered:
+        run(name, lambda: rejected(lambda: race_oracle.verify_terminal(
+            row=row, terminal=replace(actual, stdout=output), forbidden=forbidden)))

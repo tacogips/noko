@@ -12,7 +12,7 @@ from threading import Event
 from time import monotonic_ns
 
 from race_oracle import Binding, Peer, Request
-from race_oracle_events import FILE_SIZE, HEADER
+from race_oracle_events import CAPACITY, FILE_SIZE, HEADER
 
 
 WAIT_SECONDS = 6
@@ -91,22 +91,28 @@ class Hold:
 
 
 class RaceFiles:
-    def __init__(self, stack, work, session, driver, count=2, *, nonce=None):
+    def __init__(self, stack, work, session, driver, count=2, *, parent=None):
         work.mkdir(mode=0o700)
         self.path = session
         self.directory = os.open(session, os.O_RDONLY | os.O_DIRECTORY | OPEN_FLAGS)
         stack.callback(os.close, self.directory)
         self.identity = private_directory(self.directory)
-        image = os.open(driver, os.O_RDONLY | OPEN_FLAGS)
-        stack.callback(os.close, image)
-        self.image = image
+        require(count in (1, 2), "unsupported native actor count")
         self.driver = driver
-        self.binary = self.binary_identity(os.fstat(image))
-        require(stat.S_ISREG(os.fstat(image).st_mode), "driver is not a regular file")
-        with os.fdopen(os.dup(image), "rb") as source:
-            digest = hashlib.file_digest(source, "sha256").digest()
+        if parent is None:
+            self.image = os.open(driver, os.O_RDONLY | OPEN_FLAGS)
+            stack.callback(os.close, self.image)
+            info = os.fstat(self.image)
+            require(stat.S_ISREG(info.st_mode), "driver is not a regular file")
+            self.binary = self.binary_identity(info)
+            with os.fdopen(os.dup(self.image), "rb") as source:
+                digest = hashlib.file_digest(source, "sha256").digest()
+            nonce = secrets.token_bytes(32)
+        else:
+            require(self.identity == parent.identity and driver == parent.driver, "reader uses a different pin")
+            self.image, self.binary = parent.image, parent.binary
+            digest, nonce = parent.bindings[0].binary_sha256, parent.bindings[0].nonce
         self.check_driver()
-        nonce = nonce if nonce is not None else secrets.token_bytes(32)
         invocation_ids = [secrets.token_bytes(32) for _ in range(count)]
         require(len(set(invocation_ids)) == count and all(any(value) for value in (*invocation_ids, nonce)),
                 "invalid invocation bindings")
@@ -195,7 +201,7 @@ class RaceFiles:
             self.check_file(fd, FILE_SIZE)
         data = tuple(self.read_exact(fd, FILE_SIZE) for fd in self.events)
         ticket, = struct.unpack("<Q", self.read_exact(self.ticket, 8))
-        require(ticket <= 2048 * len(data) + 64, "shared ticket exceeds event capacity")
+        require(ticket <= CAPACITY * len(data) + 64, "shared ticket exceeds event capacity")
         return data, ticket
 
 
@@ -248,11 +254,15 @@ class PeerObservation:
 
     def response(self, handler, connection, head_ns, received_ns, received_ticket, length, body,
                  authorization, status, payload):
+        if len(body) > 32768 or len(payload) > 32768:
+            self.fail("race request or response exceeds fixture extent")
+            return None
         fields = ("Host", "Authorization", "Content-Type", "Content-Length")
         item = {
             "connection": connection, "method": handler.command, "authority": handler.headers["Host"],
             "path": handler.path, "content_type": handler.headers.get("Content-Type", ""), "body": body,
             "authorized": authorization == "Bearer synthetic-x" and len(body) == length
+            and handler.headers.get("Content-Length") == str(length)
             and all(len(handler.headers.get_all(name, ())) == 1 for name in fields)
             and handler.headers.get("Transfer-Encoding") is None,
             "head_ns": head_ns, "received_ns": received_ns, "head_ticket": received_ticket,

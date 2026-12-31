@@ -11,6 +11,7 @@ from subprocess import TimeoutExpired
 from time import monotonic_ns
 
 import race_oracle
+from race_bridge_controls import pair_mutations, terminal_mutations
 from race_bridge_inspection import (RECORDS, KINDS, RECORD_BYTES, Inventory, Recipe,
                                     inspect_snapshot, oracle_inventory, unique_json)
 from race_oracle_events import decode_events
@@ -208,10 +209,7 @@ class Fixture:
 
     def reader(self, name, now, *, status):
         with ExitStack() as stack:
-            files = RaceFiles(stack, self.work / name, self.j.session, self.j.driver, 1, nonce=self.recipe.nonce)
-            require(files.identity == self.files.identity
-                    and files.bindings[0].binary_sha256 == self.files.bindings[0].binary_sha256,
-                    "settlement reader and actors use different pins")
+            files = RaceFiles(stack, self.work / name, self.j.session, self.j.driver, 1, parent=self.files)
             args = self.status if status else (*self.args, *self.pair)
             terminal = self.invoke(args, now=now, capability=files.capability(1))
             try:
@@ -315,6 +313,10 @@ class RaceCoordinator:
             # Raw fixture commands and parser errors can contain private values.
             self.failure(sample, stage, type(error).__name__)
         return None
+
+    def mutation(self, sample, name, operation):
+        detected = self.attempt(sample, "mutation-" + name, operation)
+        self.record(sample, "sensitivity", mutation=name, rejected=detected is True)
 
     @staticmethod
     def reset_peer(peer):
@@ -522,6 +524,11 @@ class RaceCoordinator:
                 if name != "unrestricted":
                     self.attempt(sample, "control-prediction", lambda: self.check_control(
                         name, owner, prediction, oracle_fixture, fixture, schedule))
+                self.attempt(sample, "native-evidence-sensitivity", lambda: pair_mutations(
+                    lambda label, operation: self.mutation(sample, label, operation),
+                    event_files=event_files, bindings=fixture.files.bindings, fixture=oracle_fixture,
+                    peer=oracle_peer(peer), prediction=prediction,
+                    held_post_ack=schedule.get("peer_ack_ticket")))
                 if schedule["status"] is not None:
                     self.verify_reader(sample, "held-status", fixture, schedule["status"], oracle_fixture,
                                        schedule["held_prefix"][0], schedule["status_peer"], fixture.recipe.issued)
@@ -545,6 +552,9 @@ class RaceCoordinator:
             settlement = self.attempt(sample, "settlement", lambda: self.settle(sample, fixture, final))
             if prediction is not None:
                 self.attempt(sample, "historical-replacement", lambda: check_prediction(prediction, verdict))
+                self.attempt(sample, "native-terminal-sensitivity", lambda: terminal_mutations(
+                    lambda label, operation: self.mutation(sample, label, operation),
+                    prediction=prediction, terminals=tuple(map(oracle_terminal, terminals)), forbidden=FORBIDDEN))
                 if settlement is not None:
                     self.attempt(sample, "raw-comparison", lambda: race_oracle.verify_pair(
                         prediction=prediction, terminals=tuple(map(oracle_terminal, terminals)),
@@ -675,6 +685,7 @@ class RaceCoordinator:
                     "writer did not reach settlement under the held observer")
             require(hi < schedule["writer_reaped_ticket"] < barrier.release_ticket,
                     "writer not reaped within contender barrier")
+
     @staticmethod
     def check_scheduled(name, owner, terminals, schedule, peer):
         require(schedule is not None, "missing controlled schedule")
@@ -757,12 +768,13 @@ class RaceCoordinator:
                 prediction = None
                 if final is not None and capture_data is not None:
                     (event_file,), tickets = capture_data
-                    inputs = fixture.audit_input(
+                    inputs = self.attempt(name, "fault-binding", lambda: fixture.audit_input(
                         fixture.files, initial, final, initial.records, (now,), (fixture.confirm,),
-                        tickets, fault=True)
-                    prediction = self.attempt(name, "audit", lambda: race_oracle.audit_fault(
-                        event_file=event_file, binding=fixture.files.bindings[0], fixture=inputs,
-                        peer=oracle_peer(peer), fault=cause))
+                        tickets, fault=True))
+                    if inputs is not None:
+                        prediction = self.attempt(name, "audit", lambda: race_oracle.audit_fault(
+                            event_file=event_file, binding=fixture.files.bindings[0], fixture=inputs,
+                            peer=oracle_peer(peer), fault=cause))
                 if prediction is None:
                     self.failure(name, "prediction", "insufficient fault evidence")
                 else:
@@ -771,13 +783,13 @@ class RaceCoordinator:
                 self.attempt(name, "zero-peer", lambda: check_zero_peer(peer))
                 self.attempt(name, "fault-inventory", lambda: require(
                     initial == final, "fault changed authenticated journal"))
+                if prediction is not None:
+                    self.attempt(name, "raw-comparison", lambda: race_oracle.verify_terminal(
+                        row=prediction, terminal=oracle_terminal(terminal), forbidden=FORBIDDEN))
                 if name in ("current-right", "unused-expiry"):
                     exact_terminal(terminal, DENIED, None if name == "current-right" else 0)
                 else:
                     exact_terminal(terminal, UNKNOWN, 0)
-                if prediction is not None:
-                    self.attempt(name, "raw-comparison", lambda: race_oracle.verify_terminal(
-                        row=prediction, terminal=oracle_terminal(terminal), forbidden=FORBIDDEN))
 
     @staticmethod
     def seed_bad_consumed(fixture, name, leaf):
@@ -827,8 +839,11 @@ class RaceCoordinator:
             verdict = historical([[header] for header in headers])
             require(verdict["any"] and not verdict["all"] and verdict["offending_indexes"] == [0],
                     "frozen historical failure lost")
+            trace = {"traceback": [["xmatrix7.py", "<module>", 82], ["probe.py", "main", 312],
+                                   ["xmatrix7.py", "case_only", 78], ["journeys.py", "serious_outcomes", 271]]
+                     } if name == "safe4" else {}
             self.record("xdiag-" + name, "frozen-negative" if name == "safe4" else "historical-reference",
-                        **verdict, binary_sha256=driver, source=source, lines=lines, evidence=extracted)
+                        **verdict, binary_sha256=driver, source=source, lines=lines, evidence=extracted, **trace)
 
     def inspector_pin_control(self, journey, case, work):
         with ExitStack() as stack:

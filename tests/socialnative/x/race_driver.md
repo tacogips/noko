@@ -114,6 +114,11 @@ the two raw apply terminals and both settlement calls against the
 prediction. The original singleton `take`, `write_wire`, and two historical
 header predicates run on the same pair, including on an audit failure.
 The frozen safe4 and attach1 extracts remain insufficient evidence.
+After a successful native audit, the runner requires rejection of altered
+copies of the captured slots, fixture, peer or terminals. The actual
+captured sample is retained as the source of the prediction. A separate
+inspector control passes a foreign pin and omits the nonce on a healthy
+approval, then checks the original authenticated snapshot and zero traffic.
 
 For standalone faults, call `audit_fault(event_file=..., binding=...,
 fixture=..., peer=..., fault=...)`, then `verify_terminal(row=..., terminal=...,
