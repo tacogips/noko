@@ -157,15 +157,16 @@ sheets_preview_seal :: proc(preview: rh.Native_Connector_Preview) -> review.Dige
 sheets_subject :: proc(a: ^Sheets_Account, v: fp.Sheets_View, read_path: string,
                          p: rh.Native_Connector_Preview, request: office.Saved_Request) -> (review.Subject, bool) {
 	id := spec.identity(v.operation)
-	if request.identity != id || request.host != spec.SHEETS_HOST || request.need != a.need ||
-	   request.account != a.account || v.account != a.account || len(request.upload) != 0 ||
-	   request.sink != {} || read_path != v.options[.Input_File] ||
+	if !office.sheets_saved_request_valid(v.operation, request) || request.need != a.need ||
+	   request.account != a.account || v.account != a.account || read_path != v.options[.Input_File] ||
 	   (request.input.file.inode != 0) != (read_path != "") ||
 	   (request.input.parent.inode != 0) != (read_path != "") {return {}, false}
+	mode, checked := office.sheets_saved_value_input(v.operation, request.body, v.options[.Value_Input])
+	if !checked {return {}, false}
 	h: sha2.Context_256
 	sha2.init_256(&h)
 	for value in ([?]string{"noko-native-sheets-request-1", request.host, request.url, read_path,
-	                      v.input_sha256}) {sheets_hash_text(&h, value)}
+	                      v.input_sha256, mode}) {sheets_hash_text(&h, value)}
 	sheets_hash_numbers(&h, {u64(request.method), u64(read_path != ""), u64(len(request.headers))})
 	for header in request.headers {
 		sheets_hash_text(&h, header.name)
@@ -204,7 +205,7 @@ Sheets_Guard :: struct {
 	approval: review.Approval,
 	physical: review.Physical,
 	claimed: review.Claim,
-	claim_attempted, claim_won: bool,
+	claim_attempted, claim_won, lease_issued: bool,
 }
 
 @(private)
@@ -262,6 +263,7 @@ sheets_acquire :: proc(ctx: rawptr, account: string, need: google.Need, rejected
 		auth.lease_destroy(&lease)
 		return {}, .Denied
 	}
+	guard.lease_issued = true
 	return lease, .Ok
 }
 

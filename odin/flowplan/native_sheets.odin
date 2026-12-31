@@ -40,6 +40,7 @@ sheets_selection :: proc(view: Sheets_View, operands: ^[len(spec.Option)]spec.Op
 		operands[n] = {option, value, option == .Confirm_Clear}
 		n += 1
 	}
+	if n != card(view.present) {return {}, false}
 	s := spec.Selection{view.version, view.operation, view.account, operands[:n], view.input_sha256}
 	return s, spec.sheets_selection_valid(s)
 }

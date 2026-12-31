@@ -25,7 +25,7 @@ sheets_prepare :: proc(view: fp.Sheets_View, read_path: string, live: transport.
 	if !valid || read_path != view.options[.Input_File] {return {}, .Invalid_Argument}
 	inputs: office.Inputs
 	if read_path != "" {
-		verified, status := office.read_saved_input(read_path, view.input_sha256, office.INPUT_LIMIT, live, a)
+		verified, status := office.read_saved_input(read_path, view.input_sha256, office.SHEETS_SAVED_INPUT_LIMIT, live, a)
 		if status != .Ok {return {}, status}
 		inputs = verified
 	}
@@ -119,12 +119,13 @@ sheets_physical :: proc(work: rh.Native_Connector_Dispatch) -> review.Physical {
 }
 
 @(private)
-sheets_receipt :: proc(outcome: office.Outcome, complete: bool, bytes: []u8) -> (review.Receipt, rh.Native_Result) {
+sheets_receipt :: proc(id: spec.ID, outcome: office.Outcome, complete: bool, bytes: []u8) -> (review.Receipt, rh.Native_Result) {
 	receipt: review.Receipt
 	switch {
 	case outcome.status == .Ok && complete:
 		receipt.state = .Applied
-		receipt.bytes = u64be(len(bytes))
+		provider, count := office.sheets_saved_receipt_fields(id, bytes)
+		receipt.id, receipt.count, receipt.bytes = provider, u64be(count), u64be(len(bytes))
 		h: sha2.Context_256
 		sha2.init_256(&h)
 		sha2.update(&h, bytes)
@@ -132,6 +133,9 @@ sheets_receipt :: proc(outcome: office.Outcome, complete: bool, bytes: []u8) -> 
 		return receipt, .Ok
 	case outcome.status != .Outcome_Unknown && outcome.http >= 400 && outcome.http < 500:
 		receipt.state = .Rejected
+		return receipt, .Failed
+	case outcome.status == .Transport_Failure && outcome.http == 0:
+		receipt.state = .Not_Sent
 		return receipt, .Failed
 	case outcome.status == .Ok || outcome.http >= 200 && outcome.http < 300:
 		receipt.state = .Accepted_Unread
@@ -217,7 +221,7 @@ sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Al
 	result := rh.Native_Result.Failed
 	if change && state.claim_attempted {
 		if !state.claim_won || !review.dispatch_matches(&reviews, &state.claimed) {return 0, .Lost}
-		receipt, effect := sheets_receipt(outcome, complete, bytes)
+		receipt, effect := sheets_receipt(view.operation, outcome, complete, bytes)
 		if !review.finish(&reviews, &state.claimed, receipt) ||
 		   !review.discard_body(&reviews, state.approval.id, state.subject) {return 0, .Lost}
 		result = effect
@@ -226,7 +230,7 @@ sheets_workflow_dispatch :: proc(work: ^rh.Native_Dispatch, out: []u8, a: mem.Al
 		return 0, .Stopped if !sheets_guard_active(&state) else .Refused
 	} else if outcome.status == .Ok && complete {
 		result = .Ok
-	} else if outcome.status == .Sign_In || outcome.status == .Cancelled {
+	} else if !state.lease_issued && (outcome.status == .Sign_In || outcome.status == .Cancelled) {
 		result = .Refused if sheets_guard_active(&state) else .Stopped
 	}
 	live := result == .Ok && sheets_guard_live(&state)

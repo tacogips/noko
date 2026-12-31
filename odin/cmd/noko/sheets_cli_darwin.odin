@@ -4,7 +4,6 @@ package main
 import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
-import "core:mem"
 import office "../../connectors/googledocs"
 import spec "../../connectors/googledocs/spec"
 import review "../../connectors/productivityreview"
@@ -137,11 +136,13 @@ sheets_cli_preview :: proc(ctx: rawptr, preview: rh.Native_Connector_Preview, op
 	digest, digest_error := hex.encode(subject.request[:], a)
 	if digest_error != nil {return 1}
 	defer delete(digest, a)
+	mode, checked := office.sheets_saved_value_input(view.operation, request.body, view.options[.Value_Input])
+	if !checked {return sheets_cli_denied()}
 	reply := Sheets_Preview_Reply{
 		id = string(id), confirmation = string(confirmation), account = view.account, operation = request.identity.suffix,
 		role = "writer", step = preview.step, method = "PUT" if request.method == .PUT else "POST",
 		spreadsheet = view.options[.Spreadsheet_Id], destination = view.options[.Destination], range = view.options[.Range],
-		title = view.options[.Title], sheet = view.options[.Sheet_Id], value_input = view.options[.Value_Input],
+		title = view.options[.Title], sheet = view.options[.Sheet_Id], value_input = mode,
 		input_sha256 = view.input_sha256, digest = string(digest), body_bytes = len(request.body), expires = approval.expires,
 	}
 	return sheets_write_json(reply)
@@ -184,8 +185,11 @@ sheets_cli_status :: proc(selection: Sheets_CLI_Selection) -> int {
 	account_closed := gmail_workflow_store_close(&account.store)
 	label := sheets_state_text(state)
 	if label == "" || !bound || !review_closed || !account_closed {return sheets_cli_denied()}
-	return sheets_write_json(struct{id, account, operation, state: string, bytes: u64}{
-		selection.status_id, selection.account, row.suffix, label, u64(receipt.bytes),
+	n := 0
+	for n < len(receipt.id) && receipt.id[n] != 0 {n += 1}
+	return sheets_write_json(struct{id, account, operation, state, resource: string, bytes, count: u64}{
+		selection.status_id, selection.account, row.suffix, label, string(receipt.id[:n]),
+		u64(receipt.bytes), u64(receipt.count),
 	})
 }
 
@@ -239,5 +243,12 @@ sheets_workflow_help :: proc(args: []string) -> (int, bool) {
 	   !pdfcli.write_all(.Out, "An input-file requires inputSha256 and --connector-read-grant ABS.\n") {return 1, true}
 	if identity.effect == .Change &&
 	   !pdfcli.write_all(.Out, "Preview must issue --connector-apply ID and --connector-confirm DIGEST before run.\n") {return 1, true}
-	return help_write("Offline examples are in docs/migration/sheets-saved-workflows.md.\n"), true
+	example := fmt.aprintf("Loopback fixture example\nnoko workflow run --store /absolute/test-runs --run-id 11 --catalog-snapshot TOKEN --authorize-launch --connector-grant %s@fixture-sheets",
+		identity.qualified, allocator = a)
+	if example == "" {return 1, true}
+	defer delete(example, a)
+	if !pdfcli.write_all(.Out, example) {return 1, true}
+	if .Input_File in row.required && !pdfcli.write_all(.Out, " --connector-read-grant /absolute/input.json") {return 1, true}
+	if identity.effect == .Change && !pdfcli.write_all(.Out, " --connector-apply ID --connector-confirm DIGEST") {return 1, true}
+	return help_write("\nSee docs/migration/sheets-saved-workflows.md for the fixture definition.\n"), true
 }

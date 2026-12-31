@@ -39,8 +39,8 @@ sheets_saved_rows_match_direct_and_registry :: proc(t: ^testing.T) {
 			if entry.id != command.id {continue}
 			count += 1
 			testing.expect_value(t, entry.effect, .Read if identity.effect == .Read else .Write)
-			testing.expect_value(t, entry.scope, "https://www.googleapis.com/auth/spreadsheets.readonly"
-				if identity.role == .Reader else "https://www.googleapis.com/auth/spreadsheets")
+			scope := "https://www.googleapis.com/auth/spreadsheets.readonly" if identity.role == .Reader else "https://www.googleapis.com/auth/spreadsheets"
+			testing.expect_value(t, entry.scope, scope)
 		}
 		testing.expect_value(t, count, 1)
 	}
@@ -48,4 +48,25 @@ sheets_saved_rows_match_direct_and_registry :: proc(t: ^testing.T) {
 	for id in spec.ID {
 		testing.expect_value(t, spec.sheets_row(id).id != .Invalid, id in seen)
 	}
+}
+
+@(test)
+sheets_saved_batch_formula_mode_and_receipt :: proc(t: ^testing.T) {
+	for value in ([?]string{`{"valueInputOption":"FORMULA"}`, `{"valueInputOption":true}`,
+	                       `{"outer":{"valueInputOption":"RAW"}}`,
+	                       `{"valueInputOption":"RAW","valueInputOption":"USER_ENTERED"}`}) {
+		_, ok := sheets_saved_value_input(.Values_Filter_Update, transmute([]u8)value, "")
+		testing.expect(t, !ok)
+	}
+	raw := `{"valueInputOption":"R\u0041W","data":[]}`
+	mode, ok := sheets_saved_value_input(.Values_Batch_Update, transmute([]u8)raw, "")
+	testing.expect(t, ok)
+	testing.expect_value(t, mode, "RAW")
+	_, wrong := sheets_saved_value_input(.Values_Batch_Update, transmute([]u8)raw, "USER_ENTERED")
+	testing.expect(t, !wrong)
+	result := `{"spreadsheetId":"S","totalUpdatedCells":2,"responses":[{"spreadsheetId":"wrong"}]}`
+	id, count := sheets_saved_receipt_fields(.Values_Batch_Update, transmute([]u8)result)
+	testing.expect_value(t, id[0], 'S')
+	testing.expect_value(t, id[1], 0)
+	testing.expect_value(t, count, 2)
 }
