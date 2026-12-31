@@ -3,6 +3,7 @@
 package main
 
 import "core:crypto/cert_store"
+import "core:crypto/hash"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -14,6 +15,7 @@ import "core:time"
 import ig "../../../../odin/connectors/instagram"
 import host "../../../../odin/connectors/instagram/host"
 import spec "../../../../odin/connectors/instagram/spec"
+import writer "../../../../odin/connectors/instagram/writer"
 import auth "../../../../odin/connectors/auth"
 import sa "../../../../odin/connectors/socialauth"
 import secret "../../../../odin/connectors/secret"
@@ -26,7 +28,7 @@ fail :: proc(what: string) -> ! {
  os.exit(1)
 }
 
-Fixture :: struct {dir: posix.FD, cut: string}
+Fixture :: struct {dir: posix.FD, cut: string, effects: ^soc.Context}
 
 payload :: proc(_: rawptr, root: posix.FD, file: soc.File_Ref, out: []u8) -> bool {
  if strings.contains(file.path, "/") || len(file.path) > 255 {return false}
@@ -129,12 +131,34 @@ main :: proc() {
    return !((^Fixture)(user).cut == "lost" && point == .After_Wire && phase == 1)
   },
  }
+ fixture.effects = &effects
  native := host.Environment{auth_env = &env, effects = &effects, root = dir, root_name = os.args[1],
   user = &fixture, read_file = payload,
   features = proc(_: rawptr, _: ^sa.Binding) -> host.Capabilities {return {oembed = true}}}
+ if fixture.cut == "offset-proof" {native.prior = offset_proof}
  out, alloc_err := make([]u8, spec.REPLY_LIMIT, a)
  if alloc_err != nil {fail("fixture output")}
  result := host.execute(&native, command, {}, {}, out, a)
  fmt.printf("%d %v\n", result.code, result.outcome.category)
  if result.written != 0 {fmt.print(string(out[:result.written]))}
+}
+
+// The scoped peer supplies independent progress for this one synthetic
+// session. The production writer pins and compares the actual file and
+// commits the remainder to its own shared approval and submission.
+offset_proof :: proc(user: rawptr, command: spec.Command, access: soc.Access, generation: soc.Digest,
+                     intent: soc.Intent_ID) -> (writer.Predecessor, bool) {
+ fixture := (^Fixture)(user)
+ _, _, values, _ := spec.parts(command.operands)
+ fixed_id := soc.Intent_ID{0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
+                           0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88}
+ uri :: "https://rupload.facebook.com/ig-api-upload/v26.0/654"
+ if command.operation != .Upload || values.values[.Creation_Id] != "654" ||
+    values.values[.Uri] != uri || values.values[.Offset] != "3" || intent != fixed_id {return {}, false}
+ ref, matched := soc.file_preview(fixture.effects, access, fixture.dir, "offset-video", 8, context.allocator)
+ digest: soc.Digest
+ hash.hash_string_to_buffer(.SHA256, "abcdefgh", digest[:])
+ if matched != .Complete || ref.digest != digest || ref.length != 8 {return {}, false}
+ return {intent = intent, owner = access.owner, generation = generation, operation = .Upload,
+  container = "654", session = uri, file = ref, acknowledged = 3, resumable = true, complete = true}, true
 }

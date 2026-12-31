@@ -1,6 +1,8 @@
 package main
 
 import "core:mem"
+import "core:strings"
+import registry "../../connectors/registry"
 import ig "../../connectors/instagram/spec"
 import host "../../connectors/instagram/host"
 import sa "../../connectors/socialauth"
@@ -26,7 +28,7 @@ instagram_close_host: Instagram_Close_Host = instagram_local_close
 instagram_family_help :: proc(args: []string) -> (int, bool) {
  if len(args) < 3 || args[0] != "instagram" {return 0, false}
  if args[1] == "auth" {return help_write(sa.Auth_Help), true}
- if args[1] == "config" {return help_write("noko connector instagram config validate\n"), true}
+ if args[1] == "config" {return help_write("noko connector instagram config validate [--account ALIAS --role ROLE]\n"), true}
  if args[1] == "doctor" {return help_write("noko connector instagram doctor --offline\n"), true}
  return 2, true
 }
@@ -47,10 +49,25 @@ instagram_family_run :: proc(args: []string) -> (int, bool) {
   if n > 0 && help_write(string(buffer[:n])) != 0 {return 1, true}
   return code, true
  }
+ if len(args) > 3 && args[1] == "config" && args[2] == "validate" {
+  if len(args) != 7 {return 2, true}
+  options := [5]string{"status", args[3], args[4], args[5], args[6]}
+  if _, parsed := sa.parse_auth(.Instagram, options[:]); !parsed {return 2, true}
+  env: host.Environment
+  if !instagram_open(&env, nil, false, context.allocator) {return instagram_unavailable(), true}
+  buffer: [128]u8
+  code, written := sa.run_auth(env.auth_env, .Instagram, options[:], buffer[:])
+  if !instagram_close_host(&env) {return instagram_unavailable(), true}
+  if written > 0 && help_write(string(buffer[:written])) != 0 {return 1, true}
+  return code, true
+ }
  command, parsed := ig.parse(args[1:])
  if !parsed {return service_error("noko: instagram: invalid arguments or exact rights\n", 2), true}
  switch command.mode {
  case .Config, .Doctor:
+  if !instagram_local_catalog_valid() {
+   return service_error("noko: instagram: local catalog validation failed\n", 1), true
+  }
   return help_write("{\"valid\":true,\"check\":\"local operation catalog\"}\n"), true
  case .Snapshot: return instagram_snapshot_preview(&command), true
  case .Read, .Verify, .Preview, .Apply, .Status:
@@ -85,4 +102,23 @@ instagram_execute_cli :: proc(command: ig.Command, preview: [32]u8) -> int {
  if reply.written > 0 && help_write(string(out[:reply.written])) != 0 {return 1}
  if reply.code != 0 && reply.written == 0 {return service_error("noko: instagram: operation refused or incomplete\n", reply.code)}
  return reply.code
+}
+
+@(private)
+instagram_local_catalog_valid :: proc() -> bool {
+ family, found := registry.find("instagram")
+ if !found || family.social == nil || len(family.operations) != len(ig.ROWS) {return false}
+ arena: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&arena)
+ defer mem.dynamic_arena_destroy(&arena)
+ a := mem.dynamic_arena_allocator(&arena)
+ for row, i in ig.ROWS {
+  if family.operations[i].id != row.name || family.social.operations[i].name != row.name ||
+     ig.resolve(row.name) != row.id {return false}
+  args, split := strings.split(row.example, " ", a)
+  if split != nil || len(args) <= 3 {return false}
+  command, parsed := ig.parse(args[3:])
+  if !parsed || command.operation != row.id {return false}
+ }
+ return true
 }

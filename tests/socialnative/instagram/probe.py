@@ -26,6 +26,7 @@ class Peer(BaseHTTPRequestHandler):
                                                  "next": "https://untrusted.invalid"}}},
             "/v26.0/123": {"business_discovery": {"id": "123", "username": "fixture"}},
             "/ig-api-upload/v26.0/456": {"success": True},
+            "/ig-api-upload/v26.0/654": {"success": True},
             "/v26.0/123/media_publish": {"id": "789"},
             "/v26.0/123/subscribed_apps": {"success": True},
         }
@@ -52,6 +53,7 @@ def exercise(driver, root, cert, server):
     files = {
         "create.json": b'{"media_type":"REELS","upload_type":"resumable"}',
         "video": b"abcdefgh",
+        "offset-video": b"abcdefgh",
         "publish.json": b'{"creation_id":"456"}',
     }
     for name, contents in files.items():
@@ -69,8 +71,8 @@ def exercise(driver, root, cert, server):
         status, _, payload = process.stdout.partition("\n")
         return status, json.loads(payload) if payload else None
 
-    def preview(op, operands):
-        code, value = invoke(op, *operands, "--plan")
+    def preview(op, operands, **options):
+        code, value = invoke(op, *operands, "--plan", **options)
         assert code.startswith("0 "), (code, value)
         return value
 
@@ -108,6 +110,10 @@ def exercise(driver, root, cert, server):
               "--upload-account", "up", "--reader-account", "iw", "--reader-grant", "publish.create"]
     approved_upload = preview("upload", upload)
     before = len(server.calls)
+    swapped_container = [("457" if item == "456" else item) for item in upload]
+    assert not invoke("upload", *swapped_container, *apply_args(approved_upload))[0].startswith("0 ")
+    assert not invoke("upload", *upload, *apply_args(approved_upload), login="facebook")[0].startswith("0 ")
+    assert len(server.calls) == before
     (journal / "video").write_bytes(b"ABCDEFGH")
     assert not invoke("upload", *upload, *apply_args(approved_upload))[0].startswith("0 ")
     assert len(server.calls) == before
@@ -117,6 +123,18 @@ def exercise(driver, root, cert, server):
     assert code == "0 Complete" and value["acknowledged"] == 8, (code, value)
     assert server.calls[-1][0:3] == ("POST", "rupload.facebook.com", "/ig-api-upload/v26.0/456")
     assert server.calls[-1][4:] == (b"abcdefgh", "OAuth synthetic-upload", "0", "8")
+
+    offset = ["--input", "offset-video", "--read-grant", "offset-video", "--creation-id", "654",
+              "--uri", "https://rupload.facebook.com/ig-api-upload/v26.0/654", "--offset", "3",
+              "--predecessor", "88" * 16, "--upload-account", "up", "--reader-account", "iw",
+              "--reader-grant", "upload"]
+    offset_approval = preview("upload", offset, fault="offset-proof")
+    count = len(server.calls)
+    assert not invoke("upload", *offset, *apply_args(offset_approval))[0].startswith("0 ")
+    assert len(server.calls) == count
+    code, value = invoke("upload", *offset, *apply_args(offset_approval), fault="offset-proof")
+    assert code == "0 Complete" and value["acknowledged"] == 8, (code, value)
+    assert server.calls[-1][4:] == (b"defgh", "OAuth synthetic-upload", "3", "8")
 
     publish = ["--input", "publish.json", "--read-grant", "publish.json", "--creation-id", "456",
                "--predecessor", approved_upload["intent"], "--reader-account", "iw",
