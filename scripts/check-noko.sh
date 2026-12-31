@@ -22,7 +22,7 @@ python -B scripts/migration/formal.py quint test "$spec" --match '_run$' --backe
 set -- "$work"/*_run.itf.json
 test -s "$1"
 "$work/replay" "$@"
-python scripts/check-replay-mutation.py "$pkg" "$work"
+python -B scripts/check-replay-mutation.py "$pkg" "$work"
 # The ACP worker model is replayed against the same production transitions in
 # its own runner and output directory, so its traces never reach the legacy one.
 if test "$pkg" = odin/adapter; then

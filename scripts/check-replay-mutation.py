@@ -3,9 +3,20 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+
+from trace_refusals import REFUSALS, ROOT, capture
 
 package, directory = sys.argv[1:]
 work = Path(directory)
+refusals = [case for case in REFUSALS if f"odin/{case.package}" == package]
+refusal_results = []
+if refusals:
+    evidence_root = ROOT / ".raven"
+    evidence_root.mkdir(exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix=f"{Path(package).name}-refusals.", dir=evidence_root))
+    print(f"Trace refusal evidence: {evidence}", flush=True)
+    refusal_results = [capture(case, (work / "replay").absolute(), evidence) for case in refusals]
 case, field = {
     "odin/flowgraph": ("success_run", "k"),
     "odin/pdfcli": ("success_run", "publications"),
@@ -55,9 +66,6 @@ if package == "odin/flowgraph":
     cells = work / "mutated-cells.itf.json"
     cells.write_text(json.dumps(original))
     reject(cells, "STATE_MISMATCH", "field cells")
-    invalid = Path(package) / "tests/invalid"
-    reject(invalid / "marker.itf.json", "DECODE")
-    reject(invalid / "edges.itf.json", "STATE_MISMATCH", "field edges")
     row["cells"][0] = not row["cells"][0]
     if row["edges"] == row["edges"][::-1]:
         sys.exit("The successful trace must exercise ordered edges")
@@ -65,14 +73,7 @@ if package == "odin/flowgraph":
     reordered = work / "reordered-edges.itf.json"
     reordered.write_text(json.dumps(original))
     reject(reordered, "STATE_MISMATCH", "field edges")
-if package == "odin/cliargs":
-    invalid = Path(package) / "tests/invalid"
-    reject(invalid / "argv.itf.json", "field argv_equal")
-    reject(invalid / "marker.itf.json", "DECODE")
-if package == "odin/pdfcli":
-    reject(Path(package) / "tests/invalid/marker.itf.json", "DECODE")
 if package == "odin/aicli":
-    reject(Path(package) / "tests/invalid/marker.itf.json", "DECODE")
     # Bad expected values must not be echoed in a mismatch report. Exercise
     # the other enum fields and unsigned operands in an otherwise valid row.
     trace["states"] = trace["states"][:1]
@@ -92,3 +93,6 @@ if package == "odin/aicli":
         path.write_text(json.dumps(trace))
         reject(path, "DECODE")
         record[name] = saved
+
+if not all(refusal_results):
+    sys.exit("Required trace refusal failed")

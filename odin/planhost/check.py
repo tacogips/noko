@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+from trace_refusals import REFUSALS, capture, verdict as refusal_verdict  # noqa: E402
 
 APPROVED = {
     "odin/planhost/design.md": "7f325b764e6f6903c19e4d6645e5f7daa0cdfd07465366eb5da890cb20bd0008",
@@ -224,11 +225,16 @@ class Check:
 
     def stage_replay(self):
         binaries = {}
-        for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
+        for mode, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
             binary = self.work / f"replay-{mode}"
             self.cmd("replay-build", mode, ["odin", "build", PKG / "replay", "-vet", *flags,
                                             f"-out:{binary}"])
             binaries[mode] = binary
+        refusal = next(case for case in REFUSALS if case.package == "planhost")
+        for mode, exe in binaries.items():
+            label = f"{refusal.id}-{mode}"
+            ok = capture(refusal, exe, self.work, label=label, env=self.env)
+            self.note("replay", f"{mode} unchanged inspect dispatch refusal ({self.work / (label + '.json')})", ok)
         directed, random = self.state.get("directed", []), self.state.get("random", [])
         if not directed or not random:
             self.note("replay", "directed and random traces are both required", False)
@@ -257,11 +263,14 @@ class Check:
                 path = self.work / f"{mode}-{label}.itf.json"
                 path.write_text(json.dumps(witness))
                 accepted = surface == "run"
-                code, output = self.cmd("replay", f"{mode}-{label}", [exe, path], expect=0 if accepted else 1)
-                marker = ("Replayed 1 traces (planhost) leaks=0 bad_frees=0" if accepted
-                          else f"{path} step 2 action run kind ACTION_REJECTED")
-                self.note("replay", f"{mode} {label} dispatch boundary",
-                          code == (0 if accepted else 1) and output.splitlines().count(marker) == 1)
+                code, output = self.cmd("replay", f"{mode}-{label}", [exe, path],
+                                        timeout=20, expect=0 if accepted else 1)
+                if accepted:
+                    marker = "Replayed 1 traces (planhost) leaks=0 bad_frees=0"
+                    good = code == 0 and output.splitlines().count(marker) == 1
+                else:
+                    good = refusal_verdict(refusal, path, code, output) is not None
+                self.note("replay", f"{mode} {label} dispatch boundary", good)
 
     def stage_mutants(self):
         """Isolated pristine/mutant/restored replay controls (design.md).
@@ -274,7 +283,7 @@ class Check:
         """
         directed = {p.name[: -len(".itf.json")]: p for p in self.state.get("directed", [])}
         cases = [
-            ("admission-bypass", "denial_run",
+            ("admission-bypass", "denial_run", 1,
              lambda s: s.get("op") == "open" and s.get("fix") == "agent" and s.get("prof") == "nocheck",
              "planhost/planhost.odin",
              "if d = fp.admit(&plan, caps); d.code != .None {",
@@ -282,19 +291,19 @@ class Check:
              [("plan", "", "agent"), ("published", "false", "true"), ("diag", "deniedAgent", ""),
               ("entry", "-1", "0"), ("edges", "", "0>1"), ("stepNodes", "", "0,1"),
               ("nodeUses", "", "1,1"), ("maxIssues", "0", "256"), ("revTag", "", "agent")]),
-            ("swapped-wave-endpoint", "wave_run",
+            ("swapped-wave-endpoint", "wave_run", 1,
              lambda s: s.get("op") == "open" and s.get("fix") == "fanout",
              "planhost/view.odin",
              "dst.edge_to[dst.edge_count] = u32(e.join)",
              "dst.edge_to[dst.edge_count] = u32(e.source)",
              [("edges", "0>1,1>2", "0>1,1>0")]),
-            ("lost-related-location", "rejection_run",
+            ("lost-related-location", "rejection_run", 2,
              lambda s: s.get("op") == "open" and s.get("fix") == "dup",
              "planhost/planhost.odin",
              "\tif d.code != .None {\n\t\treturn nil, d\n\t}",
              "\tif d.code != .None {\n\t\td.has_related = false\n\t\treturn nil, d\n\t}",
              [("hasRelated", "true", "false")]),
-            ("wrong-projected-prompt", "run_boundary_run",
+            ("wrong-projected-prompt", "run_boundary_run", 6,
              lambda s: s.get("op") == "run" and s.get("fix") == "agent",
              "flowplan/execution.odin",
              'case .Incoming: return {incoming,""}, {}',
@@ -311,32 +320,32 @@ class Check:
         originals = {}
         for sub in ("planhost", "flowplan", "flowrun", "flowcore", "flowgraph", "adapter", "profilemodels", "agentaccess",
                     "agentpolicy", "httpgrant", "httpturns", "turnprofile", "datastep",
-                    "statestep", "cachepolicy", "stdoutprojection", "launchvalues"):
+                    "statestep", "cachepolicy", "stdoutprojection", "launchvalues",
+                    "connectors/resend/spec", "connectors/googleservice/spec", "connectors/gcsreader/spec",
+                    "connectors/documentocr/operands", "connectors/documentocr/spec",
+                    "connectors/wrike/admin", "connectors/wrike/operands", "connectors/wrike/reader",
+                    "connectors/wrike/spec", "connectors/wrike/wire", "connectors/wrike/writer",
+                    "authusers/strictjson"):
             for path in sorted((ROOT / "odin" / sub).rglob("*.odin")):
                 if path.name.endswith("_test.odin"):
                     continue
                 rel = Path(sub) / path.relative_to(ROOT / "odin" / sub)
                 dest = work / "odin" / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(path.read_bytes())
                 originals[rel] = path.read_bytes()
+                dest.write_bytes(originals[rel])
+        for asset in ("v1.json", "v1beta3.json"):
+            rel = Path("connectors/documentocr/spec") / asset
+            shutil.copyfile(ROOT / "odin" / rel, work / "odin" / rel)
 
-        def run_replay(label, runner, witness):
-            log = self.work / f"mutants.{label}.log"
-            proc = subprocess.run([str(runner), str(witness)], cwd=ROOT, env=self.env,
-                                  capture_output=True, text=True, timeout=300)
-            output = proc.stdout + proc.stderr
-            log.write_text(f"$ {runner} {witness}\n{output}\nexit {proc.returncode}\n")
-            return proc.returncode, output, log
-
-        for name, trace_name, pred, rel_name, old, new, fields in cases:
+        for name, trace_name, at, pred, rel_name, old, new, fields in cases:
             if trace_name not in directed:
                 self.note("mutants", f"{name}: witness trace {trace_name} missing", False)
                 continue
             doc = json.loads(directed[trace_name].read_text())
             index = next((i for i, s in enumerate(doc["states"]) if pred(s)), None)
-            if index is None:
-                self.note("mutants", f"{name}: no diverging state in {trace_name}", False)
+            if index != at:
+                self.note("mutants", f"{name}: expected witness at step {at} in {trace_name}, found {index}", False)
                 continue
             witness_doc = dict(doc, states=doc["states"][: index + 1])
             witness = work / f"{name}.itf.json"
@@ -352,11 +361,14 @@ class Check:
                 runner = work / f"{name}-{stage}"
                 status, _ = self.cmd("mutants", f"{name}-{stage}-build",
                                      ["odin", "build", base / "replay", "-vet", "-debug",
-                                      f"-out:{runner}"], timeout=600)
+                                      *check_modes.plain(), f"-out:{runner}"], timeout=600)
                 if status != 0:
                     self.note("mutants", f"{name}/{stage}: replay build failed", False)
                     continue
-                rc, output, log = run_replay(f"{name}.{stage}", runner, witness)
+                label = f"{name}.{stage}"
+                log = self.work / f"mutants.{label}.log"
+                rc, output = self.cmd("mutants", label, [runner, witness], timeout=300,
+                                      expect=1 if stage == "mutant" else 0)
                 if stage == "mutant":
                     first = output.splitlines()[0] if output.splitlines() else ""
                     got_fields = [ln.strip() for ln in output.splitlines()
