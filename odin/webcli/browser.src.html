@@ -1,33 +1,36 @@
 <!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang=en>
+<meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
 <title>Noko console</title>
 <style>
-body{max-width:70rem;margin:2rem auto;padding:0 1rem;background:#f3f7f5;color:#192c24;font:1rem/1.5 system-ui}
-main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:1rem}
-section{min-width:0;background:white;border:1px solid #cad8d1;border-radius:.5rem;padding:1rem;margin:.8rem 0;overflow-wrap:anywhere}
-h1,h2,p{margin:0 0 .5rem}h2{font-size:1.15rem}
-button,input,select{font:inherit;max-width:100%}
-select{display:block;width:100%}
-button{cursor:pointer}button:disabled{cursor:default}
-:focus-visible{outline:3px solid #176aa0}
-pre{font:inherit;white-space:pre-wrap}
+body{max-width:70rem;margin:1rem auto;padding:0 .75rem;background:#f3f7f5;color:#192c24;font:1rem/1.5 system-ui;overflow-wrap:anywhere}
+main{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:1rem}
+header,section,button,input,select{background:#fff;border:1px solid #869d91;border-radius:.5rem;color:inherit}
+header,section{padding:1rem;margin-bottom:1rem}
+h1,h2{margin:0 0 .5rem}h1{font-size:1.75rem}h2{font-size:1.15rem}
+p,pre{margin:.5rem 0 0}pre{font:inherit;white-space:pre-wrap}#detail{margin-bottom:.5rem}
+button,input,select{box-sizing:border-box;font:inherit;max-width:100%;padding:.35rem .55rem}
+input,select{display:block;width:100%;margin:.25rem 0 .5rem}
+button{cursor:pointer;margin:.125rem 0}#connect:enabled{background:#14523d;color:#fff}
+:disabled{background:#edf2ef;color:#4c6056;cursor:default;opacity:1}
+:focus-visible{outline:3px solid #176aa0;outline-offset:2px}
+#host,#executions,#receipts,pre{font-variant-numeric:tabular-nums}
 @media(max-width:42rem){main{display:block}}
 </style>
 <header><small>Local · read only</small><h1>Noko console</h1>
-<button id="connect" disabled>Connect</button> <button id="refresh" disabled>Refresh</button> <button id="disconnect" disabled>Disconnect</button>
-<p id="status" role="status">The console script could not start.</p><p id="host"></p></header>
+<button id=connect disabled>Connect</button> <button id=refresh disabled>Refresh</button> <button id=disconnect disabled>Disconnect</button>
+<p id=status role=status>The console script could not start.</p><p id=host></p></header>
 <main><div>
-<section><h2>Service overview</h2><p id="overview"></p></section>
-<section><h2><label for="sources">Workflow sources</label></h2><select id="sources" size="4" disabled></select><p id="sourceResult"></p></section>
+<section><h2>Service overview</h2><p id=overview></p></section>
+<section><h2><label for=sources>Workflow sources</label></h2><select id=sources size=4 disabled></select><p id=sourceResult></p></section>
 <section><h2>Instance</h2>
-<form id="lookup"><label>Known public instance ID <input id="identity" maxlength="128" autocomplete="off" spellcheck="false" disabled></label>
-<button id="find" disabled>Find executions</button> <button id="environment" disabled>Configured names</button></form>
-<p id="executions"></p><label>Execution receipts <select id="receipts" size="4" disabled></select></label></section>
+<form id=lookup><label>Known public instance ID <input id=identity maxlength=128 autocomplete=off spellcheck=false disabled></label>
+<button id=find disabled>Find executions</button> <button id=environment disabled>Configured names</button></form>
+<p id=executions></p><label>Execution receipts <select id=receipts size=4 disabled></select></label></section>
 </div><div>
-<section><h2>Details</h2><pre id="detail" aria-live="polite"></pre><button id="cross" disabled>Cross-check global detail</button></section>
-<section><h2>Capabilities</h2><pre id="support"></pre><p>Restart the host for updated source and receipt snapshots.</p></section>
+<section><h2>Details</h2><pre id=detail aria-live=polite></pre><button id=cross disabled>Cross-check global detail</button></section>
+<section><h2>Capabilities</h2><pre id=support></pre><p>Restart the host to update source and receipt snapshots.</p></section>
 </div></main>
 <script>
 (() => {
@@ -88,17 +91,28 @@ function reduce(s,e) {
 }
 /*replay:end*/
 
+const [connect,refresh,disconnect,statusLine,hostLine,overviewLine,sourceList,sourceLine,
+  lookup,identity,find,environment,executionLine,receiptList,detail,cross,support]=
+  "connect refresh disconnect status host overview sources sourceResult lookup identity find environment executions receipts detail cross support"
+    .split(" ").map(id=>document.getElementById(id));
 const api="/api/v1/", sources=api+"workflows/sources", instances=api+"instances/";
-const reads={
-  overview:["Overview",()=>"/overview",1536],
-  sources:["Sources",()=>sources],
-  definition:["Definition",id=>sources+"/"+id+"/definition"],
-  executions:["Executions",id=>instances+id+"/executions"],
-  scoped:["Scoped detail",(id,r)=>instances+id+"/executions/"+r.sessionId],
-  global:["Global detail",(_,r)=>api+"executions/"+r.sessionId],
-  environment:["Environment",id=>instances+id+"/environment"]
-};
+const executionsPath=id=>instances+id+"/executions";
+// Each read supplies its label, path, result element and optional byte limit.
+const reads=[
+  ["Overview",()=>"/overview",overviewLine,1536],
+  ["Sources",()=>sources,sourceLine],
+  ["Definition",id=>sources+"/"+id+"/definition",detail],
+  ["Executions",executionsPath,executionLine],
+  ["Scoped detail",(id,r)=>executionsPath(id)+"/"+r.sessionId,detail],
+  ["Global detail",(_,r)=>api+"executions/"+r.sessionId,detail],
+  ["Environment",id=>instances+id+"/environment",detail]
+];
+const [overviewRead,sourcesRead,definitionRead,executionsRead,scopedRead,globalRead,environmentRead]=reads;
+const receiptReads=[scopedRead,globalRead];
 const caps=["workflows","instance-actions","workflow-editor","workflow-editor-write","workers","workers-write"];
+const families=[reads.slice(1).map(([name])=>name).join(", "),
+  "Create, start/stop, run, cancel, scoped cancel, reload",
+  "Editor reads","Editor writes","Worker reads","Worker writes"];
 const codes={400:"invalid_request",401:"unauthenticated",403:"forbidden",404:"missing",
   409:"conflict",413:"too_large",503:"unavailable"};
 const messages={none:"Connect to observe the host.",pending:"Reading…",ready:"Connected.",success:"Observed.",
@@ -110,8 +124,10 @@ const label=k=>messages[k] || k.replaceAll("_"," ");
 const bad=(reason="malformed")=>{throw reason;};
 const need=ok=>{if(!ok) bad();};
 const uint=(x,max=18446744073709551615n)=>typeof x==="bigint" && x<=max;
-const decimal=x=>typeof x==="string" && /^[1-9][0-9]{0,19}$/.test(x) && uint(BigInt(x));
-const idOK=x=>typeof x==="string" && /^[\w.-]{1,128}$/.test(x) && ![".",".."].includes(x) && !/^[\da-f]{64}$/i.test(x);
+const isText=x=>typeof x==="string";
+const matches=(x,re)=>isText(x) && re.test(x);
+const decimal=x=>matches(x,/^[1-9][0-9]{0,19}$/) && uint(BigInt(x));
+const idOK=x=>matches(x,/^[\w.-]{1,128}$/) && ![".",".."].includes(x) && !/^[\da-f]{64}$/i.test(x);
 function keys(d,names){
   const ks=names.split(" ");
   need(d && Object.getPrototypeOf(d)===null && Object.keys(d).length===ks.length && ks.every(k=>Object.hasOwn(d,k)));
@@ -165,32 +181,32 @@ function boot(d){
   keys(d,"apiVersion capabilities csrfToken hostKind profile revision server");
   const {server:v,capabilities:c,profile,csrfToken,revision}=d;
   keys(v,"boundPort configuredPort isEnabled restartRequired revision state");
+  const {boundPort,configuredPort,isEnabled,restartRequired}=v;
   need(d.apiVersion==="v1" && d.hostKind==="server" && v.state==="running" &&
-    typeof profile==="string" && /^\w[\w.-]{0,63}$/.test(profile) &&
-    typeof csrfToken==="string" && /^[\da-f]{64}$/.test(csrfToken) && uint(revision) && revision===v.revision &&
-    [v.boundPort,v.configuredPort].every(x=>uint(x,65535n) && x>0n) && typeof v.isEnabled==="boolean" &&
-    v.restartRequired===(!v.isEnabled || v.boundPort!==v.configuredPort) && (revision!==0n || !v.restartRequired));
+    matches(profile,/^\w[\w.-]{0,63}$/) && matches(csrfToken,/^[\da-f]{64}$/) && uint(revision) && revision===v.revision &&
+    [boundPort,configuredPort].every(x=>uint(x,65535n) && x>0n) && typeof isEnabled==="boolean" &&
+    restartRequired===(!isEnabled || boundPort!==configuredPort) && (revision!==0n || !restartRequired));
   rows(c,6,x=>need(caps.includes(x)),x=>caps.indexOf(x));
-  need((!c.includes(caps[3]) || c.includes(caps[2])) && (!c.includes(caps[5]) || c.includes(caps[4])));
-  if(location.origin!=="http://127.0.0.1:"+v.boundPort) bad("wrong_origin");
-  return {binding:{host:csrfToken+"/"+c.join(","),port:v.boundPort,profile,
-    workflows:c.includes(caps[0]),workers:c.includes(caps[4])},c,v};
+  const has=i=>c.includes(caps[i]);
+  need((!has(3) || has(2)) && (!has(5) || has(4)));
+  if(location.origin!=="http://127.0.0.1:"+boundPort) bad("wrong_origin");
+  return {binding:{host:csrfToken+"/"+c.join(","),port:boundPort,profile,workflows:has(0),workers:has(4)},c,v};
 }
 
 const receiptKeys="sessionId sessionRevision status";
 function receipt(r){
   need(decimal(r.sessionId) && decimal(r.sessionRevision) && ["pending","succeeded","failed"].includes(r.status));
 }
-function validate(d,{key,id,r,workflow},profile){
-  if(key==="overview"){
-    keys(d,"activeInstances instances serviceName");
-    need(d.activeInstances===0n && d.instances===0n && d.serviceName==="noko");
-    return "0 instances · 0 active";
-  }
+function validateOverview(d){
+  keys(d,"activeInstances instances serviceName");
+  need(d.activeInstances===0n && d.instances===0n && d.serviceName==="noko");
+  return "0 instances · 0 active";
+}
+function validate(d,{read,id,r,workflow},profile){
   need(d?.profile===profile && d.revision===2n);
   const shape=fields=>keys(d,"profile revision "+fields);
-  switch(key){
-    case "sources":
+  switch(read){
+    case sourcesRead:
       shape("directories discovered projectDirectories repositories");
       for(const k of ["directories","projectDirectories","repositories"]) rows(d[k],0);
       rows(d.discovered,16,x=>{
@@ -198,28 +214,30 @@ function validate(d,{key,id,r,workflow},profile){
         need(idOK(x.sourceId) && x.sourceId===x.workflowId);
       },x=>x.sourceId);
       return d.discovered;
-    case "definition":
+    case definitionRead: {
       shape("sourceId workflowId nodes steps edges");
-      need(d.sourceId===id && d.workflowId===id && uint(d.nodes,128n) &&
-        uint(d.steps,128n) && uint(d.edges,256n) && d.nodes>0n && d.nodes<=d.steps);
-      return `Source ${id}\nWorkflow ${id}\n${d.nodes} nodes · ${d.steps} steps · ${d.edges} edges`;
-    case "executions":
+      const {nodes,steps,edges}=d;
+      need(d.sourceId===id && d.workflowId===id && uint(nodes,128n) &&
+        uint(steps,128n) && uint(edges,256n) && nodes>0n && nodes<=steps);
+      return `Source ${id}\nWorkflow ${id}\n${nodes} nodes · ${steps} steps · ${edges} edges`;
+    }
+    case executionsRead:
       shape("identity executions");
       need(d.identity===id);
       rows(d.executions,16,x=>{keys(x,receiptKeys);receipt(x);},x=>BigInt(x.sessionId));
       return d.executions;
-    case "scoped": case "global":
+    case scopedRead: case globalRead:
       shape("identity workflowId "+receiptKeys);
       receipt(d);
       need(d.identity===id && idOK(d.workflowId) && (!workflow || d.workflowId===workflow) &&
         receiptKeys.split(" ").every(k=>d[k]===r[k]));
       return d;
-    case "environment":
+    case environmentRead:
       shape("identity instanceRevision environmentVariables");
       need(d.identity===id && decimal(d.instanceRevision));
       rows(d.environmentVariables,16,x=>{
         keys(x,"name isSet masked");
-        need(typeof x.name==="string" && /^[A-Za-z_]\w{0,63}$/.test(x.name) &&
+        need(matches(x.name,/^[A-Za-z_]\w{0,63}$/) &&
           x.isSet===true && x.masked==="********");
       },x=>x.name);
       return `Instance ${id} · row revision ${d.instanceRevision}\n`+
@@ -228,68 +246,67 @@ function validate(d,{key,id,r,workflow},profile){
 }
 
 let {s}=reduce(null,null), active, host, sourceRows, receipts, instance, scoped, observed;
-const $=id=>document.getElementById(id);
-const show=(id,text)=>{$(id).textContent=text;};
-const slot=k=>k==="sources"?"sourceResult":["overview","executions"].includes(k)?k:"detail";
+const show=(element,text)=>{element.textContent=text;};
+const deselect=list=>{list.selectedIndex=-1;};
+const disable=(off,...controls)=>{for(const control of controls) control.disabled=off;};
 const receiptText=r=>`${r.sessionId} · rev ${r.sessionRevision} · ${r.status}`;
-function options(id,items=[],format){
-  $(id).replaceChildren(...items.map((r,i)=>new Option(format(r),String(i))));
-  $(id).selectedIndex=-1;
+const findAgain="Find executions again.", awaiting="Awaiting observation.";
+function options(list,items=[],format){
+  list.replaceChildren(...items.map((r,i)=>new Option(format(r),String(i))));
+  deselect(list);
 }
 function clearReceipts(text){
   instance=receipts=scoped=undefined;
-  options("receipts");
-  show("executions",text);
+  options(receiptList);
+  show(executionLine,text);
 }
 function clear(){
   host=sourceRows=observed=undefined;
-  $("identity").value="";
-  options("sources");
-  show("overview","Awaiting observation.");
-  show("sourceResult","Awaiting observation.");
+  identity.value="";
+  options(sourceList);
+  show(overviewLine,awaiting);
+  show(sourceLine,awaiting);
   clearReceipts("Enter a known instance ID.");
-  show("detail","Select a source or execution.");
+  show(detail,"Select a source or execution.");
 }
 function render(result=s.lastResult){
   const available=!!host && s.binding.workflows && ["ready","selected"].includes(s.phase);
-  $("connect").disabled=!!active || !!host || s.phase==="blocked";
-  $("refresh").disabled=!host;
-  $("disconnect").disabled=["cold","blocked"].includes(s.phase);
-  $("sources").disabled=!available || !sourceRows?.length;
-  $("receipts").disabled=!available || !receipts?.length;
-  for(const id of ["find","identity","environment"]) $(id).disabled=!available;
-  $("cross").disabled=!available || !scoped || !!active;
-  show("status",label(result)+(observed?" · Last observation "+observed:s.phase==="blocked"?" · New authorization required.":""));
+  const blocked=s.phase==="blocked";
+  disable(!!(active || host || blocked),connect);
+  disable(!host,refresh);
+  disable(blocked || s.phase==="cold",disconnect);
+  disable(!available || !sourceRows?.length,sourceList);
+  disable(!available || !receipts?.length,receiptList);
+  disable(!available,find,identity,environment);
+  disable(!available || !scoped || !!active,cross);
+  show(statusLine,label(result)+(observed?" · Last observation "+observed:blocked?" · New authorization required.":""));
   const v=host?.v;
-  show("host",v?`Profile ${s.binding.profile} · Bound port ${v.boundPort} · Desired port ${v.configuredPort}
+  show(hostLine,v?`Profile ${s.binding.profile} · Bound port ${v.boundPort} · Desired port ${v.configuredPort}
 (${v.isEnabled?"enabled":"disabled"}) · ${v.revision?"Revision "+v.revision:"Launch defaults (revision 0)"}${v.restartRequired?" · Restart required":""}`:"");
-  const families=[Object.values(reads).slice(1).map(([name])=>name).join(", "),
-    "Create, start/stop, run, cancel, scoped cancel, reload",
-    "Editor reads","Editor writes","Worker reads","Worker writes"];
-  show("support",host?"Host support / Available here\n"+caps.map((k,i)=>
+  show(support,host?"Host support / Available here\n"+caps.map((k,i)=>
     families[i]+" · "+(host.c.includes(k)?k:(i?"Unmounted":"Unsupported"))+
     " · "+(!i && available?"Available":"Unavailable here")).join("\n"):"Connect to observe support.");
 }
-function publish({key,id},data){
-  if(key==="sources"){
+function publish({read,id},data){
+  if(read===sourcesRead){
     sourceRows=data;
-    options("sources",data,x=>x.sourceId);
+    options(sourceList,data,x=>x.sourceId);
     data=data.length ? data.length+" visible sources." : "No visible sources.";
-  }else if(key==="executions"){
+  }else if(read===executionsRead){
     instance=id;receipts=data;
-    options("receipts",data,receiptText);
+    options(receiptList,data,receiptText);
     data=id+" · "+(data.length ? data.length+" receipts." : "No visible executions.");
-  }else if(key==="scoped" || key==="global"){
-    if(key==="scoped") scoped=data;
-    data=`${key==="global"?"Global match · ":""}${data.identity} · Workflow ${data.workflowId}\nSession ${receiptText(data)}`;
+  }else if(receiptReads.includes(read)){
+    if(read===scopedRead) scoped=data;
+    data=`${read===globalRead?"Global match · ":""}${data.identity} · Workflow ${data.workflowId}\nSession ${receiptText(data)}`;
   }
-  show(slot(key),data);
+  show(read[2],data);
 }
 
 function current(t){
   if(active!==t || t.signal.aborted) bad(t.signal.reason || "interrupted");
 }
-async function get(t,path,cap,profile){
+async function get(t,path,cap=15872,profile){
   const r=await fetch(path,{method:"GET",mode:"same-origin",credentials:"omit",redirect:"manual",
     cache:"no-store",referrerPolicy:"no-referrer",signal:t.signal,
     headers:profile?{"X-Noko-Profile":profile}:{}});
@@ -304,10 +321,11 @@ async function get(t,path,cap,profile){
     return code;
   }
   need(/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(r.headers.get("content-type")||""));
-  const length=r.headers.get("content-length");
+  let length=r.headers.get("content-length");
   if(length!==null){
     need(/^\d{1,20}$/.test(length));
-    if(BigInt(length)>BigInt(cap)) bad("oversize");
+    length=BigInt(length);
+    if(length>BigInt(cap)) bad("oversize");
   }
   const reader=r.body.getReader(), bytes=new Uint8Array(cap);
   let n=0;
@@ -318,20 +336,27 @@ async function get(t,path,cap,profile){
     if(value.length>cap-n) bad("oversize");
     bytes.set(value,n);n+=value.length;
   }
-  need(length===null || BigInt(length)===BigInt(n));
+  need(length===null || length===BigInt(n));
   try{return decode(new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,n)));}
   catch{bad();}
 }
 async function bootstrap(t){
   const d=await get(t,api+"bootstrap",1024);
   current(t);
-  if(typeof d==="string") bad(d);
+  if(isText(d)) bad(d);
   return boot(d);
 }
 function update(op,target=0,ticket="none",seen=noBinding,result="none"){
   const next=reduce(s,{op,target,ticket,seen,result});
   s=next.s;
   return next;
+}
+function requireBinding(a,b){
+  if(!same(a,b)) bad("binding_changed");
+}
+function abortActive(){
+  active?.abort();
+  active=undefined;
 }
 
 // A controller is also the never-reused request identity.
@@ -346,30 +371,31 @@ async function run(t,job,home){
     current(t);
     let overview;
     if(home && (s.binding===noBinding || same(s.binding,seen.binding))){
-      const d=await get(t,reads.overview[1](),reads.overview[2]);
+      const [,path,,cap]=overviewRead;
+      const d=await get(t,path(),cap);
       current(t);
-      overview=typeof d==="string"?label(d):validate(d,{key:"overview"});
+      overview=isText(d)?label(d):validateOverview(d);
       const after=await bootstrap(t);
       current(t);
-      if(!same(seen.binding,after.binding)) bad("binding_changed");
+      requireBinding(seen.binding,after.binding);
       seen=after;
     }
     if(observe(seen)==="detail"){
-      const [name,path,cap=15872]=reads[job.key];
+      const {read}=job, [name,path,result,cap]=read;
       const d=await get(t,path(job.id,job.r),cap,seen.binding.profile);
       current(t);
-      const refusal=typeof d==="string", data=refusal?null:validate(d,job,seen.binding.profile);
+      const refusal=isText(d), data=refusal?null:validate(d,job,seen.binding.profile);
       if(!refusal) update("complete",job,"current");
       seen=await bootstrap(t);
       current(t);
       if(refusal){
-        if(!same(s.binding,seen.binding)) bad("binding_changed");
+        requireBinding(s.binding,seen.binding);
         fail(d);
-        if(job.key==="definition") $("sources").selectedIndex=-1;
-        if((d==="missing" || d==="conflict") && ["scoped","global","environment"].includes(job.key))
-          clearReceipts("Find executions again.");
-        else if(job.key==="scoped") $("receipts").selectedIndex=-1;
-        show(slot(job.key),name+" · "+label(d));
+        if(read===definitionRead) deselect(sourceList);
+        if((d==="missing" || d==="conflict") && (receiptReads.includes(read) || read===environmentRead))
+          clearReceipts(findAgain);
+        else if(read===scopedRead) deselect(receiptList);
+        show(result,name+" · "+label(d));
       }else{
         observe(seen);
         if(s.detail.target===job) publish(job,data);
@@ -378,23 +404,23 @@ async function run(t,job,home){
     if(s.binding===noBinding) clear();
     else{
       host=seen;observed=new Date().toLocaleTimeString();
-      if(overview!==undefined) show("overview",overview);
+      if(overview!==undefined) show(overviewLine,overview);
       loadSources=!job && s.binding.workflows;
-      if(!s.binding.workflows) show("sourceResult","Workflow reads unsupported.");
+      if(!s.binding.workflows) show(sourceLine,"Workflow reads unsupported.");
     }
   }catch(err){
     if(active===t){
       const reason=t.signal.aborted?t.signal.reason:err;
       // Only bootstrap throws a refusal. It interrupts even during detail.
       status=refusals.includes(reason)?reason:undefined;
-      fail(!status && typeof reason==="string" && Object.hasOwn(messages,reason)?reason:"interrupted");
+      fail(!status && isText(reason) && Object.hasOwn(messages,reason)?reason:"interrupted");
       clear();
     }
   }finally{
     clearTimeout(timer);
     if(active===t){
-      t.abort();active=undefined;render(status);
-      if(loadSources) begin("select",{key:"sources"});
+      abortActive();render(status);
+      if(loadSources) select(sourcesRead);
     }
   }
 }
@@ -402,54 +428,57 @@ function begin(op,job){
   if(!update(op,job).accepted) return;
   active?.abort();
   if(op==="connect") clear();
-  const key=job?.key;
+  const read=job?.read;
   // Retain the validated scoped receipt as the anchor for a global retry.
-  if(key!=="global") scoped=undefined;
-  show("detail","");
-  if(key==="sources"){sourceRows=undefined;options("sources");}
-  if(key==="executions" || (key==="environment" && job.id!==instance))
+  if(read!==globalRead) scoped=undefined;
+  show(detail,"");
+  if(read===sourcesRead){sourceRows=undefined;options(sourceList);}
+  if(read===executionsRead || (read===environmentRead && job.id!==instance))
     clearReceipts("Find executions for this instance.");
-  if(key!=="definition") $("sources").selectedIndex=-1;
-  if(!["scoped","global"].includes(key)) $("receipts").selectedIndex=-1;
-  if(job) show(slot(key),label("pending"));
-  if(op!=="select") show("overview",label("pending"));
+  if(read!==definitionRead) deselect(sourceList);
+  if(!receiptReads.includes(read)) deselect(receiptList);
+  const home=op!=="select";
+  if(job) show(read[2],messages.pending);
+  if(home) show(overviewLine,messages.pending);
   active=new AbortController();
   render();
-  run(active,job,op!=="select");
+  run(active,job,home);
 }
+const select=(read,id,r,workflow)=>begin("select",{read,id,r,workflow});
 function stop(op){
   update(op);
-  active?.abort();active=undefined;clear();render();
+  abortActive();clear();render();
 }
-$("connect").onclick=()=>begin("connect");
-$("refresh").onclick=()=>begin("refresh",s.target || undefined);
-$("disconnect").onclick=()=>stop("disconnect");
-$("lookup").onsubmit=e=>{
+connect.onclick=()=>begin("connect");
+refresh.onclick=()=>begin("refresh",s.target || undefined);
+disconnect.onclick=()=>stop("disconnect");
+lookup.onsubmit=e=>{
   e.preventDefault();
-  if($("identity").disabled) return;
-  const key=e.submitter?.id==="environment"?"environment":"executions";
-  const id=$("identity").value || (key==="environment"?instance:"");
-  $("identity").value="";
-  if(idOK(id)) return begin("select",{key,id});
+  if(identity.disabled) return;
+  const configured=e.submitter?.id===environment.id;
+  const read=configured?environmentRead:executionsRead;
+  const id=identity.value || (configured?instance:"");
+  identity.value="";
+  if(idOK(id)) return select(read,id);
   // A local refusal retires the selection without sending a request.
-  active?.abort();active=undefined;
+  abortActive();
   s={...retire(s),phase:"ready",target:0,detail:noDetail,lastResult:"invalid_request"};
-  $("sources").selectedIndex=-1;
-  clearReceipts("Find executions again.");
-  show("detail","");
-  show(slot(key),label(s.lastResult));
+  deselect(sourceList);
+  clearReceipts(findAgain);
+  show(detail,"");
+  show(read[2],label(s.lastResult));
   render();
 };
-$("sources").onchange=()=>{
-  const row=sourceRows?.[$("sources").value];
-  if(row) begin("select",{key:"definition",id:row.sourceId});
+sourceList.onchange=()=>{
+  const row=sourceRows?.[sourceList.value];
+  if(row) select(definitionRead,row.sourceId);
 };
-$("receipts").onchange=()=>{
-  const r=receipts?.[$("receipts").value];
-  if(r) begin("select",{key:"scoped",id:instance,r});
+receiptList.onchange=()=>{
+  const r=receipts?.[receiptList.value];
+  if(r) select(scopedRead,instance,r);
 };
-$("cross").onclick=()=>{
-  if(scoped) begin("select",{key:"global",id:scoped.identity,r:scoped,workflow:scoped.workflowId});
+cross.onclick=()=>{
+  if(scoped) select(globalRead,scoped.identity,scoped,scoped.workflowId);
 };
 addEventListener("pagehide",()=>stop("disconnect"));
 addEventListener("pageshow",e=>{if(e.persisted) stop("restore");});
