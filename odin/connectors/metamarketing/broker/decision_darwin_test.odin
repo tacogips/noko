@@ -89,6 +89,14 @@ meta_broker_signed_custody_and_conflict :: proc(t: ^testing.T) {
     cpath, alloc := strings.clone_to_cstring(path, context.allocator)
     if !testing.expect(t, alloc == nil) {return}
     defer delete(cpath)
+    // The broker requires exact owner-only permissions on its state directory.
+    fixture_dir := posix.open(cpath, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+    if !testing.expect(t, fixture_dir >= 0) {return}
+    mode_result := posix.fchmod(fixture_dir, {.IRUSR, .IWUSR, .IXUSR})
+    close_result := posix.close(fixture_dir)
+    mode_ok := testing.expect_value(t, mode_result, posix.result.OK)
+    close_ok := testing.expect_value(t, close_result, posix.result.OK)
+    if !mode_ok || !close_ok {return}
     canonical: [4096]u8
     root := posix.realpath(cpath, raw_data(canonical[:]))
     if !testing.expect(t, root != nil) {return}
