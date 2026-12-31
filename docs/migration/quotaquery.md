@@ -476,7 +476,7 @@ path for fixtures.
    duplicate its on-disk codec. Keep changes to localconfig separately owned
    if a pinned observation helper is needed.
 3. CLI owner implements the parser, shared checked view, CLI project and bounded sinks
-   in separate files, plus exact main dispatch and AI guide pointers.
+   in separate files, plus exact main dispatch for the leaf and query listing.
    Keep quotacli offline and its dependency closure unchanged.
 4. Service owner implements webcli option, webhost cancellation handoff,
    isolated factory, graphql_value and mount/close in cmd/noko. Use the
@@ -538,8 +538,7 @@ the static strings for the program lifetime.
 
 The CLI owner routes exact `noko ai --help --queries` to render_queries
 and solitary `-h` or `--help` on `noko ai subscription-usage` to
-render_query(.Subscription_Usage) before generic AI handling. Advertise
-both paths in new AI guide material alongside the shipped examples.
+render_query(.Subscription_Usage) before generic AI handling.
 The service owner supplies exact `noko serve --help --quota` before the
 generic help shortcut, describing the serve synopsis above, dedicated
 grant, partition and exclusions. These additional help forms are complete
@@ -548,6 +547,14 @@ argv matches. Reject repeats or extra operands on these forms with usage
 Help exits 0 with stdout only on successful delivery. Apply the bounded
 sink failure rules above. No handler may inspect a profile, consume stdin
 or a grant, acquire a sample, bind a listener or dispatch work for help.
+
+Keep the existing guide dispatch in `odin/cmd/noko/main.odin` ahead of
+these routes. `subscription-usage` is a leaf of `ai`. The single AI row
+in `odin/guides/guides.odin` loads `odin/guides/text/ai.md` for both
+`noko help ai` and `noko ai --skill`. Leave that file, its summary, the
+root index and all other guides untouched. Add no guide file or table
+row. Preserve the 57 commands pinned by `odin/guides/guides_test.odin`
+and the one-to-one dispatch check in `tests/help_guides/check.py`.
 
 ### Independent discovery probes
 
@@ -573,7 +580,12 @@ hand independently of the production table and renderer.
   and a synthetic grant pipe open, check unread sentinels, zero dispatches,
   no listener and untouched HOME. Compare historical root aliases, AI,
   offline quota, serve, guides and service family and operation pages
-  against frozen bytes. Require exactly 181 distinct root IDs and 36
+  against frozen bytes. For `noko help ai` and `noko ai --skill`, require
+  exit 0, empty stderr and each stdout equal to the same pre-change AI
+  guide fixture, including front matter and final LF. Pin it independently
+  of the candidate binary and guide files. Require usage 2 and empty stdout
+  for `noko help ai subscription-usage` and `noko ai subscription-usage --skill`.
+  Require exactly 181 distinct root IDs and 36
   disjoint service IDs with no query ID in either.
 
 Retain unchanged `odin/operator` tests including `tests/check.py`,
@@ -588,6 +600,12 @@ acceptance open. The coordinator owns all runs and evidence.
 ## Offline examples and acceptance plan
 
 These examples describe proposed invocations, not executed evidence.
+Inspect the listing, leaf and service help offline without a grant.
+
+    noko ai --help --queries
+    noko ai subscription-usage --help
+    noko serve --help --quota
+
 With private catalog blue, an owned fixture bridge and a fresh matching
 pipe on fd 3 for each launch, request the Muse row above.
 
