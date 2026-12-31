@@ -34,6 +34,10 @@ Task_Run_Successor_Decider :: struct {
 	decide: proc(rawptr, trl.Run_Successor_Proposal, [32]u8) -> Task_Run_Successor_Decision,
 }
 
+// The native rendezvous shares the host's original monotonic deadline.
+Task_Run_Successor_Rendezvous :: proc(rawptr, trl.Run_Successor_Proposal, [32]u8,
+                                     time.Tick, time.Duration) -> Task_Run_Successor_Decision
+
 Task_Run_Successor_Decision :: struct {
 	approved: bool,
 	commitment: [32]u8,
@@ -79,7 +83,7 @@ task_run_successor_expired :: proc(job: ^Task_Run_Job) -> bool {
 task_run_prepare_successor :: proc(host: ^Task_Run_Host, request: Task_Run_Successor_Request,
                                     ticket: tc.Custody_Ticket, job: ^Task_Run_Job, arena: mem.Allocator) -> string {
 	owner := host.decider
-	if host.mode != .Composed || owner.decide == nil || owner.issuer == "" {return TASK_SUCCESSOR_DENIED}
+	if host.mode != .Composed || (owner.decide == nil && host.rendezvous == nil) || owner.issuer == "" {return TASK_SUCCESSOR_DENIED}
 	task, task_error := strings.clone(request.task, arena)
 	session, session_error := strings.clone(request.source, arena)
 	handover, handover_error := strings.clone(request.handover, arena)
@@ -130,7 +134,12 @@ task_run_prepare_successor :: proc(host: ^Task_Run_Host, request: Task_Run_Succe
 		lease_digest = trl.run_successor_lease_digest(job.credential[:]),
 	}
 	job.commitment = trl.run_successor_commitment(&job.proposal)
-	decision := owner.decide(owner.data, job.proposal, job.commitment)
+	decision: Task_Run_Successor_Decision
+	if host.rendezvous != nil {
+		decision = host.rendezvous(owner.data, job.proposal, job.commitment, job.approval_started, job.approval_window)
+	} else {
+		decision = owner.decide(owner.data, job.proposal, job.commitment)
+	}
 	if !tc.successor_explicit_approval(decision.approved, decision.commitment == job.commitment) {return TASK_SUCCESSOR_DENIED}
 
 	sync.mutex_lock(&host.state)

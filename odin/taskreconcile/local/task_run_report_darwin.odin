@@ -296,7 +296,7 @@ run_report_suspended :: proc(database, source: string, clock: proc() -> tr.Insta
 	if source == "" || clock == nil {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
 	w := Writer{db = {allocator = allocator}}
 	if failed := writer_begin(&w, database); failed != "" {
-		_ = writer_end_checked(&w)
+		if !writer_end_checked(&w) {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
 		return {}, .Refused, failed
 	}
 	candidate, disposition, message := report_suspended_in_tx(&w, source, clock, store, gate, selected)

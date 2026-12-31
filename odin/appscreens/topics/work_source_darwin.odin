@@ -40,6 +40,12 @@ work_copy_prompt :: proc(prompt: ^Work_Prompt, a: mem.Allocator) -> bool {
 	steps, allocation := slice.clone(prompt.suffix, a)
 	if allocation != nil {return false}
 	prompt.suffix = steps
+	lines, line_error := slice.clone(prompt.lines, a)
+	if line_error != nil {return false}
+	prompt.lines = lines
+	for &line in lines {
+		if !work_copy_text(&line.value, a) {return false}
+	}
 	for &step in steps {
 		if !work_copy_text(&step, a) {return false}
 	}

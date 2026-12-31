@@ -120,6 +120,7 @@ Work_Prompt :: struct {
 	expires: tr.Instant,
 	budget: int,
 	suffix: []string,
+	lines: []Work_Prompt_Line,
 }
 
 @(private)
@@ -184,7 +185,7 @@ work_open :: proc(local: ^Local_Work, home: string, a: mem.Allocator) -> ^Work_S
 		}
 	}
 	if !workhost.task_run_host_start(&w.host, .Composed, local.observer,
-		{data = w, issuer = "noko-app.local-work", decide = work_decide}) {
+		{data = w, issuer = "noko-app.local-work"}, rendezvous = work_decide) {
 		work_close(w)
 		return nil
 	}
@@ -254,11 +255,10 @@ work_prompt_live :: proc(job: ^Work_Submission) -> bool {
 }
 
 @(private)
-work_decide :: proc(data: rawptr, proposal: trl.Run_Successor_Proposal, commitment: [32]u8) -> workhost.Task_Run_Successor_Decision {
+work_decide :: proc(data: rawptr, proposal: trl.Run_Successor_Proposal, commitment: [32]u8, started: time.Tick, window: time.Duration) -> workhost.Task_Run_Successor_Decision {
 	w := (^Work_State)(data)
 	// The sole submission calls this synchronously. Proposal strings remain
 	// owned by its Work host job until the rendezvous is cleared.
-	tick := time.tick_now()
 	sync.mutex_lock(&w.mutex)
 	job := w.job
 	sync.mutex_unlock(&w.mutex)
@@ -275,7 +275,7 @@ work_decide :: proc(data: rawptr, proposal: trl.Run_Successor_Proposal, commitme
 	suffix, allocation := make([]string, len(steps.items), a)
 	if allocation != nil {return {}}
 	for step, i in steps.items {
-		if step.kind != .String || len(step.text) > WORK_STEP_LABEL_BYTES {return {}}
+		if step.kind != .String || step.text == "" {return {}}
 		suffix[i] = step.text
 	}
 	if suffix[0] != source.resume {return {}}
@@ -283,16 +283,18 @@ work_decide :: proc(data: rawptr, proposal: trl.Run_Successor_Proposal, commitme
 	if copied != nil {return {}}
 	destination, dest_error := strings.clone(proposal.attempt, a)
 	if dest_error != nil {return {}}
+	lines, described := work_prompt_lines(job.row.task, source_attempt, destination, suffix, a)
+	if !described {return {}}
 	sync.mutex_lock(&w.mutex)
 	defer sync.mutex_unlock(&w.mutex)
 	if w.job != job || job.cancelled || job.epoch != work_epoch(w.local) || job.prompted {return {}}
 	job.prompt = {
 		key = job.generation,
 		task = job.row.task, source = source_attempt, destination = destination,
-		next = suffix[0], suffix = suffix, store = job.selection.store, expires = proposal.expires,
+		next = suffix[0], suffix = suffix, lines = lines, store = job.selection.store, expires = proposal.expires,
 		budget = tc.MAX_STEP_VISITS - source.prefix_visits,
 	}
-	job.issued, job.tick, job.window = proposal.issued, tick, min(30 * time.Second, time.Duration(proposal.ttl_nanos))
+	job.issued, job.tick, job.window = proposal.issued, started, window
 	job.prompted, job.commitment = true, commitment
 	decision: workhost.Task_Run_Successor_Decision
 	for !job.cancelled && job.epoch == work_epoch(w.local) && work_prompt_live(job) {
@@ -309,12 +311,66 @@ work_decide :: proc(data: rawptr, proposal: trl.Run_Successor_Proposal, commitme
 }
 
 @(private)
-WORK_STEP_LABEL_BYTES :: 1024
+Work_Prompt_Line :: struct {
+	label, value: string,
+	ordinal: int, // one-based suffix index; repeated chunks have index zero
+}
+
+@(private)
+work_prompt_lines :: proc(task, source, destination: string, suffix: []string, a: mem.Allocator) ->
+	([]Work_Prompt_Line, bool) {
+	lines, allocation := make([dynamic]Work_Prompt_Line, a)
+	if allocation != nil {return nil, false}
+	if !work_prompt_field(&lines, "Task", task) ||
+	   !work_prompt_field(&lines, "Source attempt", source) ||
+	   !work_prompt_field(&lines, "Destination attempt", destination) ||
+	   !work_prompt_field(&lines, "Next step", suffix[0]) {return nil, false}
+	for step, i in suffix {
+		first := len(lines)
+		if !work_prompt_field(&lines, "", step) {return nil, false}
+		lines[first].ordinal = i + 1
+	}
+	return lines[:], true
+}
+
+// Quote identifiers with byte escapes for controls and non-ASCII. Long
+// identifiers remain distinguishable in the scrollable proposal.
+@(private)
+work_prompt_field :: proc(lines: ^[dynamic]Work_Prompt_Line, label, value: string) -> bool {
+	if value == "" {return false}
+	name := label
+	for at := 0; at < len(value); {
+		part: [36]u8
+		n := 0
+		for at < len(value) && n <= len(part) - 4 {
+			byte := value[at]
+			switch {
+			case byte == '\\' || byte == '"':
+				part[n], part[n+1] = '\\', byte
+				n += 2
+			case byte < 0x21 || byte > 0x7e:
+				hex := "0123456789abcdef"
+				part[n], part[n+1], part[n+2], part[n+3] = '\\', 'x', hex[byte >> 4], hex[byte & 15]
+				n += 4
+			case:
+				part[n] = byte
+				n += 1
+			}
+			at += 1
+		}
+		text, allocation := strings.clone(string(part[:n]), lines.allocator)
+		if allocation != nil {return false}
+		if _, error := append(lines, Work_Prompt_Line{label = name, value = text}); error != nil {return false}
+		name = ""
+	}
+	return true
+}
 
 @(private)
 work_result :: proc(data: rawptr, result: workhost.Task_Run_Result) {
 	job := (^Work_Submission)(data)
 	w := job.owner
+	if !work_commit_live(job) {return}
 	code := Work_Result.Refused
 	switch {
 	case result.confirmed && result.receipt.status == .Suspended: code = .Waiting

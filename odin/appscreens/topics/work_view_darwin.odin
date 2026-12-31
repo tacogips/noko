@@ -96,32 +96,31 @@ work_prompt_draw :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame
 		store := fmt.bprintf(numbers[:], "Store  %016x / %016x / %016x", prompt.store.device, prompt.store.directory, prompt.store.file)
 		budget_buf: [80]u8
 		budget := fmt.bprintf(budget_buf[:], "Remaining visit budget  %d", prompt.budget)
-		labels := []string{"Task", "Source attempt", "Destination attempt", "Next step", "Expires"}
-		values := []string{prompt.task, prompt.source, prompt.destination, prompt.next, expiry}
-		head := len(labels) + 2
-		first, end := appshell.list_range(&s.work_list, area, head + len(prompt.suffix), WORK_ROW_HEIGHT)
+		first, end := appshell.list_range(&s.work_list, area, 3 + len(prompt.lines), WORK_ROW_HEIGHT)
 		for i in first ..< end {
 			row := appshell.list_row(&s.work_list, area, WORK_ROW_HEIGHT, i)
 			y := row.top + 20
-			switch {
-			case i == 0: appshell.frame_label(f, store, .Small, x, y, width, v.theme.ink)
-			case i == 1: appshell.frame_label(f, budget, .Body, x, y, width, v.theme.ink)
-			case i < head:
-				appshell.frame_label(f, labels[i-2], .Small, x, y, 132, v.theme.ink_secondary)
-				appshell.frame_label(f, values[i-2], .Body, x + 140, y, width - 140, v.theme.ink)
+			switch i {
+			case 0: appshell.frame_label(f, store, .Small, x, y, width, v.theme.ink)
+			case 1: appshell.frame_label(f, budget, .Body, x, y, width, v.theme.ink)
+			case 2:
+				appshell.frame_label(f, "Expires (UTC)", .Small, x, y, 132, v.theme.ink_secondary)
+				appshell.frame_label(f, expiry, .Body, x + 140, y, width - 140, v.theme.ink)
 			case:
+				line := prompt.lines[i-3]
+				label := line.label
 				ordinal: [32]u8
-				appshell.frame_label(f, fmt.bprintf(ordinal[:], "%d.", i-head+1), .Small, x, y, 52, v.theme.ink_secondary)
-				appshell.frame_label(f, prompt.suffix[i-head], .Body, x + 56, y, width - 56, v.theme.ink)
+				if line.ordinal != 0 {label = fmt.bprintf(ordinal[:], "%d.", line.ordinal)}
+				appshell.frame_label(f, label, .Small, x, y, 132, v.theme.ink_secondary)
+				appshell.frame_label(f, line.value, .Body, x + 140, y, width - 140, v.theme.ink)
 			}
 		}
 		appshell.frame_pop_clip(f)
 	}
 	// Cancel is the first control. No Return or generic Yes handler exists.
 	y := v.area.top + v.area.height - 55
-	if width >= 366 {
-		if work_button(v, f, {x, y, 100, 34}, .Cancel, prompt.key, "Cancel") &&
-		   work_button(v, f, {x + 112, y, 254, 34}, .Allow, prompt.key, "Allow this continuation once") {
+	if work_button(v, f, {x, y, 100, 34}, .Cancel, prompt.key, "Cancel") && width >= 600 && area.height >= 8 * WORK_ROW_HEIGHT {
+		if work_button(v, f, {x + 112, y, 254, 34}, .Allow, prompt.key, "Allow this continuation once") {
 			s.work_drawn = prompt.key
 		}
 	}
@@ -210,7 +209,7 @@ work_event :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> (h
 	}
 	if e.kind == .Scroll && w.open {
 		if w.prompt.key != 0 {
-			return true, appshell.list_scroll(&s.work_list, work_list_area(v, 70), 7 + len(w.prompt.suffix), WORK_ROW_HEIGHT, e)
+			return true, appshell.list_scroll(&s.work_list, work_list_area(v, 70), 3 + len(w.prompt.lines), WORK_ROW_HEIGHT, e)
 		}
 		return true, appshell.list_scroll(&s.work_list, work_list_area(v, 112), len(w.rows), WORK_ROW_HEIGHT, e)
 	}
@@ -249,7 +248,7 @@ work_event :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> (h
 	case .Recover: verb = .Recover
 	case .Request: verb = .Request
 	case .Allow, .Cancel:
-		if key == 0 || key != w.prompt.key || key != s.work_shown {return true, false}
+		if key == 0 || key != w.prompt.key || (kind == .Allow && key != s.work_shown) {return true, false}
 		verb = .Allow if kind == .Allow else .Cancel
 	}
 	if s.work_ticket != 0 {return true, false}

@@ -66,15 +66,18 @@ Task_Run_Host :: struct {
 	interrupted: proc() -> bool,
 	observer: Task_Run_Observer,
 	decider: Task_Run_Successor_Decider,
+	rendezvous: Task_Run_Successor_Rendezvous,
 	instance: [32]u8,
 	closing, worker_done, heartbeat_done: bool,
 	worker, heartbeat: ^thread.Thread,
 	heartbeat_storage: virtual.Arena,
 }
 
-task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}, decider: Task_Run_Successor_Decider = {}, interrupted: proc() -> bool = nil) -> bool {
-	if mode == .Unknown || (decider.decide != nil && (mode != .Composed || decider.issuer == "")) {return false}
-	if decider.decide != nil {
+task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}, decider: Task_Run_Successor_Decider = {}, interrupted: proc() -> bool = nil, rendezvous: Task_Run_Successor_Rendezvous = nil) -> bool {
+	decides := decider.decide != nil || rendezvous != nil
+	if mode == .Unknown || (decides && (mode != .Composed || decider.issuer == "")) ||
+	   (decider.decide != nil && rendezvous != nil) {return false}
+	if decides {
 		instance: [16]u8
 		crypto.rand_bytes(instance[:])
 		if crypto.is_zero_constant_time(instance[:]) == 1 {return false}
@@ -84,7 +87,8 @@ task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observ
 		}
 	}
 	if virtual.arena_init_growing(&host.heartbeat_storage) != nil {return false}
-	host.mode, host.observer, host.decider, host.interrupted = mode, observer, decider, interrupted
+	host.mode, host.observer, host.decider = mode, observer, decider
+	host.interrupted, host.rendezvous = interrupted, rendezvous
 	// lifetime: the host supervisor joins both threads before releasing host.
 	host.worker = thread.create_and_start_with_poly_data(host, task_run_host_worker)
 	if host.worker == nil {

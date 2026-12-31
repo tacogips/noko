@@ -82,7 +82,7 @@ work_panel_rows :: proc(database, after: string, a: mem.Allocator) ->
 		virtual.arena_free_all(&scratch)
 	}
 	db.allocator = a
-	valid := same_file(database, store, a)
+	valid := same_file(database, store, a) && work_panel_close(&db)
 	complete = true
 	if posix.close(posix.FD(store.directory)) != .OK || !valid {return}
 	return out, work_identity(store), len(ids) > len(out), true
@@ -159,6 +159,13 @@ work_panel_start :: proc(database: string, identity: Work_Store_Identity, select
 		AND json_extract(payload_json,'$.id') IS id AND json_extract(payload_json,'$.version') IS version
 		AND json_extract(payload_json,'$.fence') IS fence AND json_extract(payload_json,'$.state') IS state`,
 		{selected.task, selected.version, selected.fence, LOCAL_REPORT_LIMIT})
-	if !found || !same_file(database, store, a) {return {}, false}
+	if !found || !same_file(database, store, a) || !work_panel_close(&db) {return {}, false}
 	return tc.json_parse(payload, a)
+}
+
+@(private)
+work_panel_close :: proc(db: ^Db) -> bool {
+	if db.handle == nil || sqlite3_close(db.handle) != 0 {return false}
+	db.handle = nil
+	return true
 }
