@@ -11,7 +11,17 @@
    can wait on a wrong nonce in this read domain. Attachment requires
    the exact live echo and final revalidation. Reads never consume the
    named reply. Challenge rotation alone does not change selection.
+3. Physical election requires exclusive acquisition and a compatible prior
+   READY pin. A private prior record with a different root or lock pin
+   forbids retirement and transfer. This pin refusal preserves the entire history.
+4. The submitted physical client requires a live deadline and contention
+   on its pinned app.lock. Only disk READY supplies the client-visible
+   stamp. While the lock remains held, missing READY permits a wait for
+   either nonce without consulting REPLY. No client observation restores
+   service authority, delivers work or changes disk state.
 
+This revision of `d2b65ba7` addresses both findings in
+`.riela/formal-owner-fidelity-review.json` in addition to the original pair.
 Both P1 findings in `.riela/incoming/formal-deskphase-one4.json` stand.
 The reviewed `18db90911d6f78f0cab015be5a8efefa55ef6288` and inspected
 `f07acd698ed8b6bd13ed42c78ae32424923fe0f8` have identical
@@ -46,16 +56,63 @@ Disk remains empty. A failed directory sync *after* rename can leave new
 bytes visible (`owner_files_darwin.odin:110–end`, publish_record).
 Record such a cut separately and leave any unmapped result open.
 
-**Only update the free physical arm of acquire.** Set `readyBytes` to
-`empty` alongside existing reply retirement. Keep free exactly owner zero
-and epoch below two, every nextStamp field including persisted profile,
-accepting, fault and retired resets and the lock event unchanged. Effective
-ready is already empty on entry. PROCESS absence and decoded false follow
-from init and the physical death guards. Assert these facts instead of
-adding a reset that could hide a lost PROCESS. Keep frozen, wire,
-submittedAt and expired unchanged. Keep all nonwinning states identical.
-Do not clear bytes on crash, stop, selection invalidation or failed write.
-Retain shutdown's distinct success and failure effects.
+**Physical acquire in priority order** (`owner.qnt:28–46,236–246`).
+Keep the action enabled. Emit `event("lock", who, absent, result, absent)`
+on every branch. Only Elected changes `s`. In native acquisition pin
+the app root, open run, validate and pin app.lock, then validate the
+chain before nonblocking exclusive flock (145–159). On contention only
+a client still without a submitted nonce can return Elected from
+attach_owner and proceed to the same chain recheck (100–102, 167).
+
+1. A nonzero owner gives Held, including during stop and after shutdown.
+   This is the contention cut before the attach loop. With owner zero
+   and epoch at the two-incarnation limit return HistoryLimit before
+   attempting another election. Keep the independent flock probe enabled.
+2. For owner zero and epoch below two, acquire the named lock exclusively,
+   recheck the chain, then inspect prior READY. With the fixed root, define
+   `badPin = s.physical and s.readyBytes != empty and s.readyBytes.lock != s.stamp.lock`.
+   If badPin, return Refused with `s' = s`. Close the contender's descriptors
+   (144, 185–193). No retirement, OPEN inspection, new identity, epoch
+   advance, fault reset or callback occurs. Native controls also vary
+   the prior root alone. Compare device and inode for each pin.
+3. Missing READY or matching pins permit the existing successful path
+   in this domain. Gate both the result and the update on winning.
+   Retire READY, PROCESS, REPLY in that order, check OPEN and OPEN_LOCK,
+   then establish fresh identities and selection. Set readyBytes to empty
+   alongside reply retirement. Keep every nextStamp field including
+   persisted profile and the accepting, fault and retired resets.
+   Effective ready is already empty. PROCESS absence and decoded false
+   follow from init and the physical death guards. Assert both instead
+   of resetting them. Preserve frozen, wire, submittedAt and expired.
+   Native failures after retirement starts need separate disk observations.
+   The earlier pin refusal gives no rollback guarantee for those failures.
+
+For example, `physicalInit → acquire(1) → hostAttach(true) → publish(1,true)
+→ cut("replaceLock") → acquire(2)` ends Refused. Owner remains zero,
+epoch 1, named lock 2, prior READY lock 1. A free probe and retry still
+give Acquired then Refused. Replacing before publication permits election.
+Crash on the same inode permits election even with old private READY.
+Keep bytes on death, stop, selection invalidation and failed pre-rename
+write. Retain shutdown's distinct success and failure effects.
+
+**Historical acquisition and consumption.** Under init keep the original
+free predicate, Elected update and Held fallback. In `replaced_lock_run`
+the second contender still wins on lock 2, attaches the host and publishes.
+Only consume then refuses the lock-1 request and removes wire. Keep
+abstract consume and reply, including `replay_challenge_run` with accepted
+work outstanding. Physical refusal at election never consumes OPEN.
+
+After a physical win, preserve the separate poll order (378–425).
+Check chain and stop, refresh selection, take and clear accepted under
+state, refresh and validate READY, then drain ack before inspecting OPEN.
+Publish only a matching live ack while running. Preserve early exits for
+empty stamp and failed I/O.
+For private OPEN retire any old PROCESS, rename OPEN to PROCESS, sync,
+reread and retire PROCESS before validating the decoded request against
+stamp, incarnation, challenge, lock, profile pin, materialization and
+expiry. Only a valid claim can rotate and publish the challenge before
+pending admission under state. Keep all three claim cuts and original
+submission epoch even on stale refusal. Check zero callbacks there.
 
 ## Client boundary
 
@@ -67,22 +124,53 @@ REPLY echoes A generation 1 nonce 1 challenge 1. READY now has challenge
 `set_stamp/update_selection` (248–272) clear stale mailbox authority,
 and `poll_owner` (378–425) refreshes READY without removing the previous
 REPLY. At read, effective and named READY agree with B generation 2.
-The old Waiting branch (owner.qnt:180–189) sees a wrong nonce, current
+The old Waiting branch (owner.qnt:194–204) sees a wrong nonce, current
 owner readiness and no expiry. It returns Waiting even though the client
 still holds A. In `attach_owner` (92–134), after deadline, chain, flock,
 client lock, private READY and root/lock checks, line 120 refuses the
 submitted request before line 121 reads REPLY. A stale reply on disk is
 an independent observation even when the client never reads it.
 
-**Only narrow the result branch for Waiting.** Keep the read enablement
-`s.reply != absent`, existing Attached expression and precedence, event
-fields, physical identity update, abstract consumption and Refused fallback.
-Use the following condition after Attached fails.
+**Read decision** (`owner.qnt:194–204`). Preserve the sole enablement
+`s.reply != absent` and `event("read", nonce, s.reply, result, absent)`.
+The event records the pre-state image independently of native lookup.
+Under init keep the exact old test for Attached (accepting, ready equals
+stamp, reply bound to ready at current expiry, exact frozen equality and
+matching nonce). Otherwise return Refused. Consume the logical reply
+on either result. Under physicalInit leave `s' = s` on every result.
 
-```quint
-s.physical and nonce != s.reply.nonce and s.ready == s.stamp
-  and not(s.expired) and bound(s.frozen, s.ready, s.expired)
-```
+For a submitted physical probe use the first applicable row below.
+Let D be `s.readyBytes`. The root and serialized client lock are valid
+in this domain. The submitted client retains its original pins.
+In a stable poll the two READY samples and deadline observations agree.
+
+| Physical observation in source order | Result and REPLY lookup |
+| --- | --- |
+| Expired, broken pinned chain (including frozen lock different from named lock), or owner zero | Refused before lookup. Successful nonblocking flock with submitted nonce refuses at 100–102. A non-contention error also refuses. |
+| Owner live, lock contended, client lock validated, D empty | Waiting for either nonce without lookup. |
+| D present but its lock differs from the client pin | Waiting without lookup per 113. This differs from a broken chain. Replacement itself loses the owner and fails earlier. |
+| Pinned D present but `bound(s.frozen, D, s.expired)` false | Refused before lookup on stamp or incarnation mismatch at 120. |
+| Bound D, different probe nonce | Waiting after lookup because the reply fails exact equality. |
+| Bound D, matching nonce and exact live frozen echo | Attached after lookup and successful final checks at 123–125. |
+
+The last two rows rely on the independently required physical invariant
+`s.reply == s.frozen` whenever present. Require explicit equality for
+attachment. Outside these modeled images, a missing or nonexact reply
+falls through to sleep at 131. An unsafe or wrong-root first READY also
+skips lookup. Keep each native status distinct. After an exact live echo,
+reread private READY, compare stamp and incarnation again, recheck chain
+then expiry. Failure there refuses. No extra comparison of the rotated
+challenge or the second record's separate lock field occurs at 124.
+Check OPEN_LOCK identity at 111 before READY. A submitted client already
+holds serialization. Failed validation refuses. Earlier contention for
+serialization at 105–109 skips the body and sleeps at 131.
+
+Use `s.stamp.owner != 0` for process custody of the lock, independently
+of hostAttached, accepting, fault, retired, effective ready and PROCESS
+file presence. Stop (322–331) clears mailbox work. Service exit (369–375)
+attempts READY retirement. Neither closes app.lock (185–193). Crash frees
+it, and replacement also breaks the original chain. Verify actual flock
+through an independent description. Never infer liveness from stale files.
 
 The client owns the original request. The nonce operand probes its
 comparison without mutating frozen, OPEN or REPLY. In this single-request
@@ -103,11 +191,30 @@ fourth native election result or the eventual deadline refusal.
 
 Keep every existing run unchanged. Add these separately named physical
 runs with intermediate expectations, checking safe at the disputed cuts.
-Strengthen safe additively for physical Elected (empty effective and named
-READY, absent PROCESS and reply, no decode), present physical reply
-(equal to frozen), and Waiting (physical read, different nonce, live
-current READY and matching frozen identity, spelling out the identity
-fields independently of bound). No new state, action, guard or input limit.
+Preserve the Attached invariant by stating its readiness obligation
+separately for the two observers (`owner.qnt:268–287`). Always require
+read, exact frozen input and matching argument nonce. Under init retain
+`s.ready == s.stamp and bound(last.input, s.ready, s.expired)` verbatim.
+Under physicalInit require the retained reply equals last.input, owner
+nonzero, unexpired request, nonempty D pinned to the named lock,
+`bound(last.input, D, s.expired)` and D owner and epoch equal the live
+owner and epoch. When effective READY exists its original equality to
+D and stamp still holds. Requiring effective readiness on physical
+attachment even when absent would reject the pre-republish and stopped
+histories below. Keep every service readiness and delivery invariant.
+
+Independently check both directions of the physical read table on enabled
+rows. For Waiting require a physical read, unchanged reply, live owner,
+live deadline and intact client pin, plus either no eligible READY or
+a bound disk identity and different nonce. For both bound outcomes spell
+out nonzero nonce, chain, materialized, live, owner, epoch, lock, profile
+and equal nonzero generation independently of bound. Check present
+physical reply equals frozen even after death. For physical Elected
+require empty effective and named READY, absent PROCESS and reply and
+no decode. For physical lock Refused require owner zero, epoch below two
+and retained mismatched READY. Assert full pre/post preservation on that
+edge in directed expectations and replay. No new state, action, guard
+or input limit.
 
 | New run | Stimulus and required observations |
 | --- | --- |
@@ -118,26 +225,44 @@ fields independently of bound). No new state, action, guard or input limit.
 | physical_read_switch_run | From R switch to B. Check empty effective READY and old named bytes, then republish B. Both read(2) and read(1) refuse with the original reply intact. |
 | physical_read_return_run | From R switch B then A and republish. Check generation 3 against frozen generation 1 with equal profile and epoch. Both nonce probes refuse. |
 | physical_read_expired_run | From R expire with READY unchanged. Both nonce probes refuse and leave REPLY intact. |
+| physical_prior_pin_run | Use the minimal replacement history above. Check both lock pins, Refused, free probe, retry and unchanged epoch and bytes. |
+| physical_prior_records_run | R → submit(0) → cut("replaceLock") → acquire(2). Preserve READY, REPLY and queued OPEN with submittedAt 1. Both reads refuse before lookup. |
+| physical_prior_missing_run | physicalRequested → cut("stop") → shutdown(true) → cut("replaceLock") → acquire(2). Missing READY permits Elected on lock 2. Attach, publish and claim through all three cuts. Only consumption refuses the retained OPEN, with no callback. |
+| physical_read_unpublished_run | R → changeSelection(2). With empty effective ready and disk A, read(2) waits and read(1) attaches. Both look up REPLY. Compare physical_read_switch_run after publication where neither looks it up. |
+| physical_read_stop_run | R → cut("stop"). Probe Contended. With accepting false and disk A, read(2) waits and read(1) attaches after lookup. |
+| physical_read_retired_run | R → cut("stop") → shutdown(true). Probe Contended. READY missing, REPLY retained. Both reads wait without lookup. Expire and both refuse without lookup. |
+| physical_read_retire_fault_run | R → cut("stop") → shutdown(false) with failure before unlink. Require fault, retained READY and contention. Wrong nonce waits and exact attaches after lookup. |
+| physical_read_dead_run | R → cut("crash"). Probe Acquired. Even with matching disk records and unchanged lock pin both reads refuse without lookup. |
 
-Use the same physical history for successive observation probes. Never
+Use the same physical history for successive observation probes. Exercise
+one native loop decision per probe with a local copy of the submitted
+request, varying only its nonce. Release any acquired probe lock. Never
 resume a terminated native client or issue another Open to simulate a
 probe. Include native isolated incarnation mismatch with otherwise equal
 stamp and nonce controls at the client check. Re-election itself removes
 REPLY, so do not enable a read from absent reply to construct that case.
 Require controls that detect restoring either old expression, clearing
 bytes early, always refusing wrong nonce, comparing challenge at read,
-or checking profile alone. Preserve failures and compare the same stimuli
+or checking profile alone. Also detect election on mismatched prior pin,
+retirement before pin validation, unconditional refusal on lock 2,
+use of service readiness for client reads, attachment after lock loss,
+refusal on missing READY while held and lookup before READY validation.
+Count retirement attempts even for absent names. Pair a broken chain
+with a valid chain and mismatched record pin. Change stamp or incarnation
+alone between READY samples and separately expire after exact echo.
+Preserve failures and compare the same stimuli
 before and after, including the first differing field and passing preimage.
 
 ## Scope and evidence
 
 The separate contract editor owns only `tests/deskproof/owner.qnt` for
-this amendment after design review. The seven additions give 44 names
-(23 original plus 14 existing physical plus 7). Preserve the original
-relations and inventory independently, including abstract wrong_nonce_run
+this amendment after independent approval of this revised design.
+The 52 names comprise 23 original, 14
+existing physical, the seven predecessor additions and eight new controls.
+Preserve the original relations and inventory independently, including abstract wrong_nonce_run
 ending Refused and physical_drain_before_claim_run waiting then attaching.
-Keep init, physicalInit, step alternatives, every guard, old safe conjunct,
-event and projection field, fault classes, two contenders and epochs,
+Keep init, physicalInit, step alternatives, every guard, all safe
+obligations as split above, every event and projection field, fault classes, two contenders and epochs,
 lock replacement, A/B/A, MAX and exhaustion, stopped probes, all expiry,
 detach, callback, ack, shutdown, challenge replay and takeover cuts.
 Keep noAttach, noFence and noABA with their original witnesses. No change
@@ -148,7 +273,8 @@ The reported 280533 and 3648189 states describe earlier checks only.
 Preserve the sub-10000 target and report excess without truncation.
 Keep the 91c35e60 owner regression receipt, original, prefix, preimage and
 logs immutable and outside positive discovery (aba_run step 8, s.wire).
-Preserve both new disagreements separately. Retain complete originals,
+Preserve both original disagreements and both review findings separately.
+Retain complete originals,
 seeds and minimized deterministic reproductions under the existing routing
 rules. No historical mismatch counts as a pass.
 
@@ -190,12 +316,13 @@ change, exported test hook or new exact algorithm is proposed.
   READY pins, full stamp and incarnation, exact echo, final READY reread,
   chain and expiry again. Keep 5 s Open, 15 ms client and 25 ms service
   waits. Distinguish poll continuation from final refusal without resending.
-  Check that changing READY between reads prevents attachment.
-* Preserve disputed schedules explicitly. For example, with replaced
-  lock and old private READY, lines 168–169 can refuse before retirement.
-  A selection change before republish can still leave old READY readable.
-  Never claim those states equivalent to successful election or to the
-  republished history. Retain their checks and stop on impossible mappings.
+  Check that changing READY stamp or incarnation between reads prevents
+  attachment. Challenge rotation alone must still allow an exact echo.
+* Include prior-pin refusal, pre-republish, stop, retirement and death
+  in ordinary differential comparison. Record contention, retirement
+  order, lookup and final reread independently of event input. Retain
+  every seeded row even when the client skips lookup. Report any
+  divergence with its prefix and leave the gate open.
 * Require strict typed input-only dispatch, independent init and every
   post-state including last, bytes, counters, calls, faults and cleanup.
   Reject malformed inputs and corrupt each observation to demonstrate
