@@ -1,4 +1,4 @@
-"""Synthetic Python controls for the independent Private_Copy oracle."""
+"""Offline controls for the independent Private_Copy oracle."""
 
 import ctypes
 from dataclasses import replace
@@ -8,9 +8,11 @@ from io import BytesIO
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
+import sys
 from tempfile import TemporaryDirectory
-from unittest import TestCase, mock
+from unittest import TestCase, mock, skipUnless
 import zlib
 
 import private_copy_oracle as oracle
@@ -193,8 +195,12 @@ class SyntheticMetadata:
     def path(self, fd):
         return self.paths[oracle.files.identity(os.fstat(fd))]
 
-    def stat(self, info):
-        return oracle.files.stable(info)
+    def stat(self, fd, leaf=None, *, info=None):
+        current = os.fstat(fd) if leaf is None else oracle.files.lookup(fd, leaf)
+        values = oracle.files.stable(current)
+        if info is not None:
+            oracle.need(values == oracle.files.stable(info), "synthetic descriptor stat")
+        return values
 
     def no_acl(self, fd):
         if self.acl_error:
@@ -290,6 +296,135 @@ class MetadataTests(TestCase):
         with mock.patch.object(self.md, "get", denied):
             with self.assertRaisesRegex(oracle.ReaderError, "absence probe"):
                 oracle._metadata(self.md, self.fd)
+
+
+@skipUnless(sys.platform == "darwin", "requires native Darwin stat and private fixtures")
+class DarwinStatTests(TestCase):
+    def setUp(self):
+        fixture = seed.OfflineSourceFixture()
+        self.addCleanup(fixture.doCleanups)
+        with mock.patch.object(seed, "TEMPLATE", mock.Mock(read_bytes=mock.Mock(return_value=TEMPLATE))):
+            fixture.prepare_fixture(host=True)
+        self.fixture = fixture
+        self.path = fixture.app / "Contents/Info.plist"
+
+    def source(self):
+        f = self.fixture
+        return oracle.hold_source(f.workspace_root, f.store_root, f.build_pin, f.stage_pin, f.tree,
+                                  f.review, canonical_icon=f.icon, ticket=(b"", TICKET))
+
+    def plist_node(self, baseline):
+        return next(node for node in baseline.nodes if node.path == os.fsencode(self.path))
+
+    def test_public_hold_uses_exact_darwin_birth_on_private_file(self):
+        birth = (1_700_000_000, 123_456_789)
+        # Fixture-only setter, independent of the stat structures under test.
+        # attrlist requests only ATTR_CMN_CRTIME, with a single LP64 timespec.
+        attributes = ctypes.create_string_buffer(struct.pack("=HHIIIII", 5, 0, 0x200, 0, 0, 0, 0), 24)
+        value = ctypes.create_string_buffer(struct.pack("=qq", *birth), 16)
+        set_attrs = ctypes.CDLL(None, use_errno=True).fsetattrlist
+        set_attrs.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                              ctypes.c_size_t, ctypes.c_uint]
+        set_attrs.restype = ctypes.c_int
+        with self.path.open("r+b") as fixture_file:
+            result = set_attrs(fixture_file.fileno(), attributes, value, len(value), 0)
+            self.assertEqual(result, 0, os.strerror(ctypes.get_errno()))
+
+        with self.source() as baseline:
+            node = self.plist_node(baseline)
+            md = baseline._metadata
+            info = self.path.lstat()
+            expected = (seed.disk_id(self.path), info.st_mode, info.st_uid, info.st_gid,
+                        info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                        birth, info.st_flags, info.st_gen)
+            self.assertEqual(node.stats, expected)
+            self.assertEqual(md.stat(node.fd), expected)
+            self.assertEqual(md.stat(node.parent, node.leaf), expected)
+            self.assertEqual(md.path(node.fd), os.fsencode(self.path))
+            self.assertEqual(node.raw, seed.DarwinCreationMetadata(self).read_provenance(node.fd))
+            baseline.recheck(deep=True)
+
+    def test_public_recheck_rejects_birth_only_and_malformed_native_values(self):
+        for nsec, reason in ((None, "changed named or held node"),
+                             (-1, "Darwin stat nanoseconds"),
+                             (1_000_000_000, "Darwin stat nanoseconds")):
+            with self.subTest(nsec=nsec), self.source() as baseline:
+                node = self.plist_node(baseline)
+                md = baseline._metadata
+                native_held = md._fstat
+                native_named = md._fstatat
+
+                def change_birth(out):
+                    birth = ctypes.cast(out, ctypes.POINTER(oracle._DarwinStat)).contents.birth
+                    birth.nsec = (birth.nsec + 1) % 1_000_000_000 if nsec is None else nsec
+
+                def held(fd, out):
+                    result = native_held(fd, out)
+                    if result == 0 and fd == node.fd:
+                        change_birth(out)
+                    return result
+
+                def named(parent, leaf, out, flags):
+                    result = native_named(parent, leaf, out, flags)
+                    if result == 0 and nsec is None and (parent, leaf) == (node.parent, node.leaf):
+                        change_birth(out)
+                    return result
+
+                with (mock.patch.object(md, "_fstat", held), mock.patch.object(md, "_fstatat", named),
+                      self.assertRaisesRegex(oracle.ReaderError, reason)):
+                    baseline.recheck()
+                with self.assertRaisesRegex(oracle.ReaderError, "earlier original custody failure"):
+                    baseline.recheck()
+
+    def test_public_recheck_rejects_replacement_between_named_samples(self):
+        f = self.fixture
+        replacement = f.base / "same bytes"
+        shutil.copy2(self.path, replacement)
+        with self.source() as baseline:
+            node = self.plist_node(baseline)
+            md = baseline._metadata
+            native = md._fstatat
+
+            def replace_before_native(parent, leaf, out, flags):
+                if (parent, leaf) == (node.parent, node.leaf):
+                    os.replace(replacement, self.path)
+                return native(parent, leaf, out, flags)
+
+            with mock.patch.object(md, "_fstatat", replace_before_native):
+                with self.assertRaisesRegex(oracle.ReaderError, "Darwin stat fields disagree"):
+                    baseline.recheck()
+            self.assertNotEqual(seed.disk_id(self.path), node.id)
+            self.assertEqual(self.path.read_bytes(), f.plist)
+
+    def test_public_stat_failures_unwind_retained_descriptors(self):
+        for operation in ("fstat", "fstatat"):
+            with self.subTest(operation=operation):
+                def denied(*args):
+                    ctypes.set_errno(errno.EIO)
+                    return -1
+
+                with self.assertRaisesRegex(oracle.ReaderError, f"Darwin {operation} failed"):
+                    with self.source() as baseline:
+                        retained = [item.fd for item in (*baseline.roots, *baseline.nodes)]
+                        with mock.patch.object(baseline._metadata, "_" + operation, denied):
+                            baseline.recheck()
+                for fd in retained:
+                    with self.assertRaises(OSError) as closed:
+                        os.fstat(fd)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+
+    def test_named_stat_is_nofollow_and_rejects_non_leaf_inputs(self):
+        alias = self.fixture.base / "alias"
+        alias.symlink_to(self.path)
+        parent = os.open(self.fixture.base, oracle.OPEN_DIR)
+        self.addCleanup(os.close, parent)
+        md = oracle._DarwinObservation()
+        self.assertEqual(stat.S_IFMT(md.stat(parent, b"alias")[1]), stat.S_IFLNK)
+        for leaf in (b"", b".", b"..", b"alias/extra", b"alias\0extra", b"/alias", "alias"):
+            with self.subTest(leaf=leaf), self.assertRaisesRegex(oracle.ReaderError, "Darwin stat leaf"):
+                md.stat(parent, leaf)
+        with self.assertRaisesRegex(oracle.ReaderError, "Darwin stat descriptor"):
+            md.stat(-2, b"alias")
 
 
 class PayloadTests(TestCase):

@@ -57,6 +57,7 @@ XATTR_LIST_CAP = len(PROVENANCE) + 1 + 128
 ROUTE_ENTRIES = 250_000
 # F_GETPATH is Darwin's fixed 1024-byte pathname query.
 F_GETPATH = 50
+AT_SYMLINK_NOFOLLOW = 0x0020
 OPEN_DIR = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NONBLOCK
 
 INVENTORY = (
@@ -392,10 +393,65 @@ def compare_source(baseline, observed, view, *, observed_member=None):
     compare_stream(baseline.bundle.members, baseline.data, observed.chunks, view, observed_member)
 
 
+class _Timespec(ctypes.Structure):
+    _fields_ = [("sec", ctypes.c_int64), ("nsec", ctypes.c_int64)]
+
+    def parts(self):
+        need(0 <= self.nsec < 1_000_000_000, "Darwin stat nanoseconds")
+        return self.sec, self.nsec
+
+    def nanoseconds(self):
+        sec, nsec = self.parts()
+        return sec * 1_000_000_000 + nsec
+
+
+class _DarwinStat(ctypes.Structure):
+    # Darwin sys/stat.h, __DARWIN_STRUCT_STAT64 on LP64. Keep the entire
+    # output buffer, including fields outside the stable comparison.
+    _fields_ = [
+        ("dev", ctypes.c_int32), ("mode", ctypes.c_uint16), ("nlink", ctypes.c_uint16),
+        ("ino", ctypes.c_uint64), ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32),
+        ("rdev", ctypes.c_int32), ("atime", _Timespec), ("mtime", _Timespec),
+        ("ctime", _Timespec), ("birth", _Timespec), ("size", ctypes.c_int64),
+        ("blocks", ctypes.c_int64), ("blksize", ctypes.c_int32), ("flags", ctypes.c_uint32),
+        ("gen", ctypes.c_uint32), ("lspare", ctypes.c_int32), ("qspare", ctypes.c_int64 * 2),
+    ]
+
+    def stable(self, info):
+        identity = (self.dev & 0xffffffff, self.ino)
+        native = (identity, self.mode, self.uid, self.gid, self.nlink, self.size,
+                  self.mtime.nanoseconds(), self.ctime.nanoseconds(), self.flags, self.gen)
+        python = (files.identity(info), info.st_mode, info.st_uid, info.st_gid,
+                  info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                  getattr(info, "st_flags", None), getattr(info, "st_gen", None))
+        need(all(type(value) is int for value in python[1:]) and native == python,
+             "Darwin stat fields disagree")
+        # CPython exposes birth only as a float on some Darwin versions.
+        return (*native[:8], self.birth.parts(), *native[8:])
+
+
 class _DarwinObservation(files.DarwinMetadata):
     def __init__(self):
         super().__init__()
-        self.fcntl = ctypes.CDLL(None, use_errno=True).fcntl
+        machine = os.uname().machine
+        need(machine in ("arm64", "x86_64") and ctypes.sizeof(ctypes.c_void_p) == 8
+             and ctypes.sizeof(ctypes.c_long) == 8 and ctypes.sizeof(_Timespec) == 16
+             and ctypes.sizeof(_DarwinStat) == 144 and ctypes.alignment(_DarwinStat) == 8
+             and (_DarwinStat.ino.offset, _DarwinStat.mtime.offset, _DarwinStat.ctime.offset,
+                  _DarwinStat.birth.offset, _DarwinStat.size.offset,
+                  _DarwinStat.flags.offset, _DarwinStat.gen.offset) == (8, 48, 64, 80, 96, 116, 120),
+             "unsupported Darwin stat ABI")
+        libc = ctypes.CDLL(None, use_errno=True)
+        # arm64 always uses 64-bit inodes. Darwin x86_64 names that ABI explicitly.
+        suffix = "$INODE64" if machine == "x86_64" else ""
+        out = ctypes.POINTER(_DarwinStat)
+        self._fstat = getattr(libc, "fstat" + suffix)
+        self._fstat.argtypes = [ctypes.c_int, out]
+        self._fstat.restype = ctypes.c_int
+        self._fstatat = getattr(libc, "fstatat" + suffix)
+        self._fstatat.argtypes = [ctypes.c_int, ctypes.c_char_p, out, ctypes.c_int]
+        self._fstatat.restype = ctypes.c_int
+        self.fcntl = libc.fcntl
         # fcntl is variadic on Darwin arm64. Declare only its fixed arguments.
         self.fcntl.argtypes = [ctypes.c_int, ctypes.c_int]
         self.fcntl.restype = ctypes.c_int
@@ -405,11 +461,22 @@ class _DarwinObservation(files.DarwinMetadata):
         need(self.fcntl(fd, F_GETPATH, out) == 0, "F_GETPATH")
         return out.value
 
-    def stat(self, info):
-        need(all(type(getattr(info, key, None)) is int for key in
-                 ("st_birthtime_ns", "st_gen", "st_flags", "st_mtime_ns", "st_ctime_ns")),
-             "Darwin stat precision")
-        return files.stable(info)
+    def stat(self, fd, leaf=None, *, info=None):
+        need(type(fd) is int and 0 <= fd < 2**31, "Darwin stat descriptor")
+        native = _DarwinStat()
+        if leaf is None:
+            if info is None:
+                info = os.fstat(fd)
+            result = self._fstat(fd, ctypes.byref(native))
+            operation = "fstat"
+        else:
+            need(type(leaf) is bytes and files.valid_leaf(leaf) and info is None,
+                 "Darwin stat leaf")
+            info = files.lookup(fd, leaf)
+            result = self._fstatat(fd, leaf, ctypes.byref(native), AT_SYMLINK_NOFOLLOW)
+            operation = "fstatat"
+        need(result == 0, f"Darwin {operation} failed (errno {ctypes.get_errno()})")
+        return native.stable(info)
 
 
 def _attribute_names(metadata, fd, flags):
@@ -495,12 +562,12 @@ def _route(root, metadata):
         for leaf in raw[1:].split(b"/"):
             parent = fd
             _spelled(parent, leaf)
-            before = files.lookup(parent, leaf)
-            need(stat.S_ISDIR(before.st_mode), "route directory kind")
+            before = metadata.stat(parent, leaf)
+            need(stat.S_ISDIR(before[1]), "route directory kind")
             fd = os.open(leaf, OPEN_DIR, dir_fd=parent)
             stack.callback(os.close, fd)
             path += b"/" + leaf
-            need(metadata.stat(os.fstat(fd)) == metadata.stat(before)
+            need(metadata.stat(fd) == before
                  and metadata.path(fd) == path, "route named and held path")
             edges.append((parent, leaf, fd, path))
         info = os.fstat(fd)
@@ -510,14 +577,14 @@ def _route(root, metadata):
         for parent, leaf, child, path in edges:
             _spelled(parent, leaf)
             need(metadata.path(child) == path
-                 and metadata.stat(os.fstat(child)) == metadata.stat(files.lookup(parent, leaf)),
+                 and metadata.stat(child) == metadata.stat(parent, leaf),
                  "changed named or held route")
 
 
 def _root_stats(metadata, fd):
     # Scratch and admitted fixture operations can change the root's entry count
     # and timestamps. Keep identity, owner, mode, flags, generation and birth.
-    values = metadata.stat(os.fstat(fd))
+    values = metadata.stat(fd)
     device_inode, mode, uid, gid, _, _, _, _, birth, flags, generation = values
     return device_inode, mode, uid, gid, birth, flags, generation
 
@@ -545,22 +612,25 @@ class _Node:
 def _node(stack, parent, leaf, path, device, mode, directory, metadata, forbidden=None):
     need(canonical_path(path) == path, "node path")
     kind = stat.S_IFDIR if directory else stat.S_IFREG
+    before = metadata.stat(parent, leaf)
     with files.open_node(parent, leaf, kind, device, metadata.no_acl, mode, private=True) as (fd, info):
         _spelled(parent, leaf)
         need(metadata.path(fd) == path, "node F_GETPATH")
+        need(metadata.stat(fd, info=info) == before, "opened node changed")
         raw = _metadata(metadata, fd, forbidden)
         retained = os.dup(fd)
         stack.callback(os.close, retained)
-        return _Node(retained, parent, leaf, path, info, metadata.stat(info), raw, forbidden)
+    need(metadata.stat(parent, leaf) == metadata.stat(retained) == before, "node changed after metadata")
+    return _Node(retained, parent, leaf, path, info, before, raw, forbidden)
 
 
 def _recheck(node, metadata):
     _spelled(node.parent, node.leaf)
     need(metadata.path(node.fd) == node.path, "changed node path")
-    need(metadata.stat(files.lookup(node.parent, node.leaf)) == metadata.stat(os.fstat(node.fd))
+    need(metadata.stat(node.parent, node.leaf) == metadata.stat(node.fd)
          == node.stats, "changed named or held node")
     need(_metadata(metadata, node.fd, node.forbidden) == node.raw, "changed node provenance")
-    need(metadata.stat(files.lookup(node.parent, node.leaf)) == metadata.stat(os.fstat(node.fd))
+    need(metadata.stat(node.parent, node.leaf) == metadata.stat(node.fd)
          == node.stats, "changed node after metadata")
 
 
