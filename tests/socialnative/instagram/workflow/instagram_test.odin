@@ -1,6 +1,7 @@
 package instagram_workflow_test
 
 import "core:testing"
+import "core:strings"
 import fp "../../../../odin/flowplan"
 import rh "../../../../odin/runhost"
 import spec "../../../../odin/connectors/instagram/spec"
@@ -55,4 +56,37 @@ instagram_disallows_conflicting_saved_cursor_aliases :: proc(t: ^testing.T) {
  plan, diagnostic := fp.compile(transmute([]u8)source, nil, context.allocator)
  defer fp.release(&plan)
  testing.expect(t, diagnostic.code != .None)
+}
+
+@(test)
+instagram_saved_media_target_spellings :: proc(t: ^testing.T) {
+ cases := [?]struct {operands: string, valid: bool}{
+  {`{"login":"instagram","target-account":"123","limit":2}`, true},
+  {`{"login":"instagram","account-id":"123","limit":2}`, true},
+  {`{"login":"instagram","accountId":"123","limit":2}`, true},
+  {`{"target-account":"123","limit":2}`, false},
+  {`{"account-id":"123","limit":2}`, false},
+  {`{"accountId":"123","limit":2}`, false},
+  {`{"login":"instagram","target-account":"123","account-id":"123"}`, false},
+  {`{"login":"instagram","target-account":"123","accountId":"123"}`, false},
+  {`{"login":"instagram","account-id":"123","accountId":"123"}`, false},
+ }
+ for item in cases {
+  source, allocated := strings.concatenate({
+   BEGIN, `{"op":"instagram.media.list","version":1,"account":"ir","operands":`, item.operands, "}", END,
+  }, context.allocator)
+  if !testing.expect(t, allocated == nil) {return}
+  defer delete(source)
+  plan, diagnostic := fp.compile(transmute([]u8)source, nil, context.allocator)
+  defer fp.release(&plan)
+  if !testing.expect_value(t, diagnostic.code == .None, item.valid) || !item.valid {continue}
+  op, scoped, projected := fp.native(&plan, 1)
+  view, typed := scoped.(fp.Instagram_View)
+  if !testing.expect(t, projected && typed && op == .Instagram) {continue}
+  id, login, selection, _ := spec.parts(view.operands)
+  testing.expect_value(t, id, spec.ID.Media_List)
+  testing.expect_value(t, login, spec.Login.Instagram)
+  testing.expect_value(t, selection.values[.Target_Account], "123")
+  testing.expect_value(t, selection.values[.Limit], "2")
+ }
 }

@@ -25,11 +25,29 @@ class Peer(BaseHTTPRequestHandler):
         path = urlsplit(self.path)
         length = int(self.headers.get("Content-Length", 0))
         assert 0 <= length <= 65537, length
-        body = self.rfile.read(length)
-        assert len(body) == length
+        drop_upload = bool(self.server.interrupted_prefix and
+                           path.path == "/ig-api-upload/v26.0/456")
+        observed_length = 3 if drop_upload else length
+        body = self.rfile.read(observed_length)
+        assert len(body) == observed_length
         self.server.calls.append((self.command, self.headers["Host"], path.path,
                                   parse_qs(path.query), body, self.headers["Authorization"],
                                   self.headers.get("offset"), self.headers.get("file_size")))
+        if drop_upload:
+            prefix = self.server.interrupted_prefix
+            fd = os.open(prefix, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as output:
+                assert output.write(body) == 3
+                output.flush()
+                os.fsync(output.fileno())
+            parent = os.open(prefix.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
         records = {
             "/v26.0/123/media": ({"id": "456", "uri": SESSION} if self.command == "POST"
                                 else {"data": [{"id": "7"}]}),
@@ -69,10 +87,10 @@ def exercise(driver, root, cert, server):
         directory = root / name
         directory.mkdir(mode=0o700)
         for leaf, contents in {
-        "create.json": b'{"media_type":"REELS","upload_type":"resumable"}',
-        "video": video,
-        "offset-video": b"abcdefgh",
-        "publish.json": b'{"creation_id":"456"}',
+            "create.json": b'{"media_type":"REELS","upload_type":"resumable"}',
+            "video": video,
+            "offset-video": b"abcdefgh",
+            "publish.json": b'{"creation_id":"456"}',
         }.items():
             fd = os.open(directory / leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as output:
@@ -230,6 +248,36 @@ def exercise(driver, root, cert, server):
         assert invoke("publish.publish", "--status", published["intent"])[0] == "0 Complete"
         assert len(server.calls) == before + 1
 
+    journal = switch_journal("interrupted-upload")
+    created = preview("publish.create", create)
+    assert invoke("publish.create", *create, *apply_args(created))[0] == "0 Complete"
+    first_upload = upload[:]
+    first_upload[first_upload.index("--predecessor") + 1] = created["intent"]
+    interrupted = preview("upload", first_upload)
+    before = len(server.calls)
+    observed = root / "peer-prefix"
+    server.interrupted_prefix = observed
+    try:
+        code, _ = invoke("upload", *first_upload, *apply_args(interrupted))
+        assert code.endswith(" Unknown"), code
+    finally:
+        server.interrupted_prefix = None
+    assert observed.read_bytes() == b"abc"
+    assert server.calls[-1][4:] == (b"abc", "OAuth synthetic-upload", "0", "8")
+    assert len(server.calls) == before + 1
+    for _ in range(2):
+        assert invoke("upload", "--status", interrupted["intent"])[0].endswith(" Unknown")
+    tail = first_upload[:]
+    for flag, value in (("--offset", "3"), ("--predecessor", interrupted["intent"]),
+                        ("--reader-grant", "upload")):
+        tail[tail.index(flag) + 1] = value
+    assert not invoke("upload", *tail, "--plan")[0].startswith("0 ")
+    unconfirmed_publish = publish[:]
+    unconfirmed_publish[unconfirmed_publish.index("--predecessor") + 1] = interrupted["intent"]
+    assert not invoke("publish.publish", *unconfirmed_publish, "--plan")[0].startswith("0 ")
+    assert invoke("upload", *first_upload, *apply_args(interrupted))[0].endswith(" Unknown")
+    assert len(server.calls) == before + 1 and observed.read_bytes() == b"abc"
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -251,6 +299,7 @@ def main():
             server.socket = tls.wrap_socket(server.socket, server_side=True)
             server.calls = []
             server.drop_publish = False
+            server.interrupted_prefix = None
             owner = Thread(target=server.serve_forever)
             owner.start()
             try:
