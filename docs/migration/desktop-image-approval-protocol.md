@@ -15,11 +15,17 @@ exclude further progress on the affected journey.
 
 This is a design against e8fb43cb957f479d0afb4bb6c2420f9d88f0fd0b for
 [the formal boundary](desktop-image-approval.md#implementation-cuts-and-evidence-still-required).
-The next formal increment is one separate self-contained Quint source,
+The proposed next formal increment is one separate self-contained Quint source,
 proposed as `specs/desktopimageapproval.qnt`. No adapter, local arbiter,
 proof result, host trust or release is supplied here. Keep the reviewed
 [records and transport](desktop-image-approval.md), [metadata custody](desktop-image-metadata.md)
 and [engine proof](desktop-release-image.md) unchanged.
+
+**Revision status.** Design only. The product argument below replaces
+the repeated engine prefix in the exchange search. The control inventory
+and replay contract are acceptance requirements. No tractable expansion,
+control reachability, native refinement or host evidence is assumed.
+Independent review is required before writing the model.
 
 ## What the owner must establish
 
@@ -51,9 +57,129 @@ immediately beforehand, leaves a gap. If the start races without a defined
 order, classify as possible effect and stop. No guarantee of eventual
 delivery or fairness follows from safety.
 
+## Exact composition and scope of the proof
+
+Keep two ordinary exhaustive searches. E is the unchanged
+[desktopimage](../../specs/desktopimage.qnt) with its entire alphabet,
+state and properties. Q is the proposed exchange machine. Their product
+retains both states, the full boundary label and both event streams.
+No third scheduler chooses which safety checks apply. Q accepts arbitrary
+boundary demands including premature and repeated demands. E supplies the
+actual frontier for an engine invocation. Never let a claimant set it.
+
+| E requested ID | Q port in clean itinerary order | Extra cuts |
+| --- | --- | --- |
+| 1 | PG | Consume and post |
+| 2–17 | P0+ | Ordinary |
+| 18 | App | Dispatch through measurement |
+| 19–26 | P1+ | Ordinary |
+| 27 | DMG | Independent dispatch through measurement |
+| 28–38 | P2+ | Ordinary |
+| 39 | Close | Physical candidate close and P terminal |
+| 40 | VG | Consume and post |
+| 41–45 | V+ | Ordinary |
+| 46 | Reopen | Candidate observation and V terminal |
+| 47 | Review | External decision, no child Call |
+| 48 | HG | Consume and post |
+| 49–56 | H+ | Ordinary |
+| 57, 58, 59 | Move, Sync, Durable | Three physical cuts then H terminal |
+| 60, 61, 62 | Wait, Inspect, Reserve | Launcher session, then finish and release |
+
+Plus means one or more repetitions of one shared ordinary transition
+template in that interval. After each successful post, Q offers stay
+for **another** effect or advance to the next port. Reset permission,
+flight and local observations at each boundary. Polling and internal
+subactions stay within the **same** effect. The product takes stay
+exactly for a successor inside the interval, advance exactly at its end.
+Thus clean multiplicities are 16, 8, 11, 5 and 8 respectively. There
+are 14 singleton effects and 48 ordinary effects. Each ordinary effect
+still has all current, start, outcome, physical and stop alternatives.
+Attach, observe and detach at 33–35, 43–45 and 51–53 retain separate
+mount risks. Network, keychain, subject, internal work and physical
+write requirements travel on the demand, never inferred from the port.
+
+### Product rule and proof
+
+Use labels (journey, operation, generation, exact requested ID, actual
+ID, subaction, occurrence, inputs, outputs). Keep E's full five fields
+including every nested field. Keep Q's full row below. Compose by natural
+join on equal shared values, retaining nonshared columns. On private
+edges the other state is unchanged without inventing an ITF row.
+Initialize both, begin E on the selected attempt before its first
+boundary. Hold E at requested during exchanges. A successful completion
+joins one accepted E complete for that exact request to one Q advance
+(including stay above), after the last required observation and post.
+Join 47 to confirmed review, not its later local reconstruction in
+engine_handoff. Join 62 to engine receipt completion after final current,
+never to reservation or disclosure. New process prefix reconstruction
+must equal retained history under the engine's evidence naming convention.
+E consumed counts successful grants only. Q records earlier durable burns.
+Likewise distinguish actual rename from E confirmed moves, and E Received
+from Q private exposure.
+
+For a failed invocation join the actual unsuccessful E completion or
+external interruption where represented, preserving invoked versus
+uninvoked, exact reason, cut, custody, reconciliation, cleanup and
+containment. A private veto between boundaries may simply freeze E
+forever. No further successful join after a Q stop. E-only challenges,
+refused late completions, restart, observe and containment retain their
+own results and confer no Q rights. Never force a synthetic E success
+to let Q report an error. Preserve independent challenges in both
+standalone searches, even when the product cannot synchronize them.
+
+Projection maps the exact expected ID to the table port and compares
+**before** erasing numbers. Classify actual ID against expected as none,
+equal, previous, older, next, later or invalid, including unequal IDs
+in the same interval. Apply this independently to demand, token, pending,
+frame and echo against their retained origins. Keep pairwise comparisons
+for two presented values. A token is minted only for the current origin,
+overwritten on renewal and cleared on every change of origin, even stay.
+The link obligation L is exact correspondence of these comparisons,
+occurrences, identities, payloads, observations, current purposes and
+results, plus the join conditions above. Test a same-port substitution
+both ways and a stale token on stay. A port match cannot discharge L.
+
+Proof for this defined product follows by induction on its finite prefixes.
+
+1. At init both histories are empty. On a private step erasing the other
+   coordinate gives exactly its previous prefix. On a shared step both
+   component steps exist by the join rule. Thus deleting private stutters
+   yields ordinary reachable prefixes, without requiring either engine
+   to simulate the other's nondeterminism.
+2. At an accepted E completion orderedPrefix and the ordinary complete
+   rule give last = old count + 1. The table partitions 1 through 62.
+   For each interior successor its port is unchanged, for each endpoint
+   it is the following port or done. Induction therefore gives exactly
+   the listed repetitions. Conversely every such exact itinerary factors
+   by choosing stay on the interior and advance at endpoints. Extra checks
+   and interrupted prefixes require no completion. Equality with retained
+   origins is preserved because matching copies preserve identity and any
+   change of origin destroys usability before the next start. Hence an
+   unequal request cannot gain permission by sharing a port.
+3. Every start, write and exposure has a Q edge, including those with no
+   E advance. Q safe supplies exclusivity, freshness and prefix certainty.
+   L substitutes the exact E identity for each relative match. Every
+   completed milestone has an E edge, so E safe supplies ordering, nested
+   evidence and publication properties. Their conjunction with L implies
+   the stated invariant for every product prefix. This is a safety
+   implication, not a proof that an intersection is nonempty. Require
+   constructive success and negative joins below.
+
+This argument does **not** prove L for native code or exhaustive
+equivalence to arbitrary real inputs. E step samples a restricted alphabet
+(see liveInput and matchingInput). For example an unknown submission with
+no parsed ID need not equal its sampled unknown with a fixture ID.
+engine_stop can replace an intermediate stop with Lost_Acknowledgement
+on cleanup failure. Never map distinct reconciliation IDs or cleanup rows
+to one E witness. For each unmatched result retain the entire native row
+and Q cut, require a separate reviewed refinement argument for all such
+inputs or leave that link open. Even directed E actions need a step
+membership argument to claim exhaustive coverage. No engine edits,
+converted traces or assumption that two passing checks prove L.
+
 ## Finite machine and observations
 
-Use one ordinary init and step. Start empty, no connection, no approval,
+Use one ordinary init and step in Q. Start empty, no connection, no approval,
 no pending work, no permission, no receipt. Keep small fixed products for
 the durable ledger, live session, outstanding message, engine frontier,
 external effects, launcher, and audit. Record op (initially `init`), full
@@ -99,13 +225,14 @@ audit as an enabling condition.
   with denial, successful observation with lost reply, stale peer with
   matching bytes and valid owner with wrong local clock. Retain separately
   visible combinations. Require a reviewed partition table before coding.
-* Keep exact effect IDs 1–62, including review 47, grants 1/40/48,
+* Keep exact effect IDs 1–62 in the product, including review 47,
+  grants 1/40/48,
   submissions 18/27, move 57, sync 58 and reopen 59. Other engine effects
   share a parameterized pre-current, start, outcome, post-current pattern.
   Represent repeated checks within one boundary by a loop that replaces
   permission and admits loss on every iteration. Include a long-operation
   poll and a separate immediate start check. Do not unroll tool internals
-  or import the engine product. The old machine owns their content proof.
+  or import E into Q. The old machine owns their content proof.
 * Sequence starts at 1 per channel. Count exactly through validations
   and burn. Thereafter use ordinary interior, last (65536) and exhausted,
   plus a short exact tail as described below. Distinguish expected,
@@ -117,6 +244,155 @@ audit as an enabling condition.
   Permit equal consecutive valid readings. A valid new G may outlive the
   previous operation's deadline within R. No reset of R or extension for
   review. Expiry and revocation can occur without a Call.
+
+### Q state and input partitions
+
+Logical schema below uses fixed tuples, no variable histories. Numbers
+in parentheses are cardinalities. A mask of n bits has 2^n values.
+Records have the product of their field sizes. Optional means add one
+absent tag. All unoccupied storage is canonical empty. Init has empty
+storage, free resource, retired sentinel excluded, zero counters, no
+authority, no event operands, ready disposition and Issue P demand.
+
+* Eight mutable fields are op, input, before, after, disposition, emission,
+  demand and delta. Before is an exact copy of entering after (initial
+  image at init), never read by dispatch. Disposition (8) is ready,
+  pending, committed, positive, refused, failed, unknown or observed.
+  Emission is optional Frame. Demand is (op, port, purpose). Delta has
+  6 fields, touched slot, writes, deliveries, starts, exposures and
+  observations. The four multiplicities are 0/1/many, observations is
+  the event's actual Fact tuple below. Count even byte-identical effects.
+* Image has 10 fields, winner, contenders, ledger, session, pending,
+  token, work, finish, stop and counts. Winner (5) is empty or AX/AY/BX/BY.
+  Contenders are four optional proposals, each (free-read bit, Frame).
+  A peer is a family, with distinct per-operation child and launcher
+  roles. Session has 11 fields, port (21 including idle and done plus the
+  19 table ports), phase (op domain), live (10 bits for owner, lease,
+  authorization, epoch, link, review, uncancelled, unrevoked, G and R),
+  validation (3 bits), Open count (3), child confirmation (5 absent,
+  pending, denied, lost, confirmed), sequence (9 values 1–4, interior,
+  tail2, tail1, last, exhausted), clock (Time), binding (Frame optional),
+  Open right bit and channel operation (none/P/V/H). The right
+  is the local result of child confirmation. Audit it against the
+  independent answer, including denial and loss, before Open.
+* Base slots 1–22 are Issue, Bind, Burn, Terminal, Retain in P,V,H
+  order within each family, Dispatch and Accepted in App,DMG order,
+  Review, Reserve, Decision. Add one final evidence slot per base slot
+  and one for the initial resource (45 total, slot index 46 including
+  none). Ledger is 45 cells of 5 fields each, stage (7 free, pending,
+  committed, confirmed, lost, abandoned, failed-before), optional Frame,
+  optional Fact, write count (3), confirmation count (3). Stage describes
+  the transaction. Abandonment of an existing issuance is a separate
+  final record, never overwrites its original stage. Lost means committed
+  unconfirmed. Preserve pending proposals separately from durable content
+  (only positive write count denotes durable content). A veto before
+  persistence sets stop immediately. Final evidence contains a 5-bit
+  reason set for abandonment, revocation, cancellation, outcome and
+  reconciliation, with the actual observations. No recursive finalization.
+* Pending is optional (slot, phase, request Frame, optional response
+  Frame, Fact). Phase here is proposed, sent, serviced, committed or owner-confirmed (5).
+  Token is optional (purpose, Frame, port, spent bit). Purpose (9) is
+  none, validation, burn, pre, poll, dispatchAck, renewedSpawn, acceptedAck
+  or post. Opcode 7 delivery explicitly writes dispatchAck. Keep a spent
+  witness until replacement or clearing. Work has 10 fields, flight
+  (idle, armed, running, observed, posted), subaction, actual physical
+  image, observed physical image, optional Fact, App and DMG submission
+  slots, mount (none, open, checked, detached, unknown), move retry
+  barred bit and parent sync confirmed bit. Each submission
+  has 8 fields, optional intent Frame, optional execution Fact, hint ID,
+  optional interpreted Frame, dispatchAck bit, renewed bit, acceptedAck
+  bit and measurement (absent, equal, different, unavailable).
+* Finish has 7 fields, closure Fact, wait Fact optional, inspection Fact optional,
+  engine result Frame optional, cleanup error (20), release right
+  (none, armed, spent), exposure (withheld, exposed, delivery unknown).
+  Stop is optional (port, phase, cause, Fact, uncertainty bit, epoch-loss
+  bit, containment pending/clean/failed/unknown). First three immutable.
+  Counts are 10 ternary counters for App and DMG starts, move, sync,
+  reopen, reservation, decision, disclosure, current-token uses and
+  current-boundary completions. Only the last two of these reset, respectively
+  on mint and boundary change. All cells, stop and work survive as
+  evidence on loss, with live capabilities cleared.
+
+Use the following fixed input dictionary. Values denote **operands**,
+never the arbiter's verdict. Represent repeated field vectors as fixed
+products. This specifies finite sizes even for simultaneous corruptions.
+It is a logical contract, not a claim a literal expansion fits Veil.
+
+| Domain | Alternatives and partition rule |
+| --- | --- |
+| op (32 including init) | init, propose, commit, confirm, childAsk, childAnswer, open, send, service, deliver, start, physical, observe, interpret, measure, advance, halfClose, eof, output, wait, reap, descendants, validateMoved, finish, cleanup, disclose, recipient, invalidate, restart, contain, inspect, fill. Slot, opcode and subaction distinguish instances. |
+| Atom (17 per type) | absent, 12 concrete (proposal × peer × P/V/H) origins, retired, unrelated, fresh, swapped. Separate typed columns for every independently compared value. For two arbitrary fresh values use fresh and unrelated to distinguish equality. Submission IDs use absent, first, second, old, foreign (5), measurements absent, zip, signed DMG, final A, final B, stale, other (7). |
+| Frame (15 fields) | direction (none, Open, Call, Reply, host), opcode (0–9 plus other), attempt (none,A,B,other), actual peer, claimed child, channel, nonce, grant, body (six Atoms), sequence relation (7 above), effect relation (7 from L), status (none, Complete, Refused, Failed, Unknown, invalid), primary and cleanup (20 each), payload below. Direction and opcode include comparison of raw magic and reply offset via defects below. |
+| Time (8 fields) | zero, prior, before, owner, after, G, R are ranks 0–6 with zero fixed 0 and equal values tied, plus epoch same/changed. Sort distinct positive values densely. Carry order of retained samples and deadlines across edges, extend that order before discarding expired samples. Check prior ≤ before ≤ owner ≤ after < G ≤ R, positive readings, also after < R. At new issue drop old G only. |
+| Fact (16 fields) | Time, cause (12 none, crash, disconnect, cancel, revoke, expire, lease loss, ambiguous, unavailable, denial, restart, clock reset), live mask (10 bits), network (256), physical (none, old, new, occupied, unknown), execution (absent, Not_Started, running, exited, failed, timeout, malformed, unknown), ID (5), held and returned measurements (7 each), primary and cleanup (20 each), evidence mask (16 bits below), defects, final reasons (5 bits), delivery (none, delivered, withheld, lost, partial), owner image (old/new). |
+| Evidence bits | bound execution, clean execution cleanup, reaped, overflow, parsed, accepted status, independent owner record, clean exit, waited child equal, nonce equal, descendants gone, exact stdout, empty stderr, EOF each way, Received. Compare raw inputs independently in paired tests. |
+| Defects (fixed 32-bit mask) | magic, direction, offset, version, length, trailing, argv, code, principal, launcher, generation, endpoint, roots, policy, request, operation, Release, zero fields, network, deadline, manifest, stage, stamps, set, invocation, kind, digest, length of image, destination, reviewer, decision, verification. Each bit distinguishes original from substituted field group. Use separate Frame and Fact for each side, retain all differing bits. |
+| input (11 fields) | slot, port, purpose, subaction (16 none, read, write, preflight, tool, poll, spawn, attach, observe, detach, move, sync, reopen, wait, inspect, reserve), sender Atom, presented Frame, independent reference Frame, presented Fact, independent reference Fact, fill (none,0,1,2), successor (stay, advance). Before issue the reference is independent host data. Thereafter compare it to retained data too. |
+
+Demand and phase are distinct. Phase is the next local operation in
+the ordered exchange. Current direction, validation mask, port, flight,
+pending stage and slot select its instance, including when a different
+operation is offered. Clean host writes advance through propose, commit,
+confirm. A wire write uses send as proposal, service to validate it,
+commit, owner confirm, then deliver as child confirmation. Keep the same pending entry.
+Renewed current between 7 and spawn and post-execution current before
+remeasurement are separate from the final engine post. Interleave polls
+without changing flight. Op invalidation can interrupt any phase.
+Accumulate closure facts across half-close, both EOFs, output, wait,
+reap and descendants. Never derive one from another.
+
+For payload comparison use a fixed record inside each Frame
+(the fifteenth field), with 20 independently typed Atom columns for
+launcher, argv, principal, roots, policy, request, stage, stamps, set,
+invocation, kind, destination, reviewer, decision, verification, manifest,
+asset, child, grant issuer and issuance. Enclose the reference and
+presented observations separately. Retain the exact compared raw values
+and errors outside the finite projection in the owning layer. For time
+extend only the retained prior sample and deadlines by fresh samples.
+Reject incompatible extensions, representing attempted epoch change,
+deadline substitution and rollback as explicit faults. Current time
+validity is checked at the corresponding sampling edge.
+
+The clock projection preserves each test because dense ranking preserves
+both equality and strict order, including equality with zero. Restriction
+to the surviving prior sample and deadlines preserves their relative
+order, so ranking the next concrete extension commutes with this
+restriction. This implication is one way. Rank traces that require
+unavailable integer gaps need a concrete lift before they count. Likewise
+a typed atom renaming is sound for comparisons only when injective on
+distinct simultaneously referenced values of that type. Copying and
+testing equality commute with such a renaming. Preserve constants, slot
+membership and aliasing across edges. This gives no proof for parsing,
+hashes, numeric limits, or resources exceeding the finite alphabet.
+
+Use only applicable columns per event with unique zero encodings elsewhere.
+Propose/send/childAsk/open sample identity and offered bytes. Commit/service
+sample the independent source, store, physical outcome where applicable,
+liveness and clock. Confirm/childAnswer/deliver sample returned bytes,
+status, delivery, liveness and clock independently. Start through advance,
+close through recipient and all stop events sample their actual local
+facts, live scope, clock and failures afresh. Permit distinct operands
+on simultaneous faults. No first-error reduction of visible data.
+For group defects two raw substitutions are equivalent for Q only if
+every compared equality, retained value class, disposition, error, delta
+and future comparison agrees. Equality partitions must be consistent
+across copies. If an atom pool cannot encode a simultaneous equality
+pattern, or a group has different consequences, split it under review
+before coding. Preserve raw fields in the owning replay gate.
+
+For sequence projection the longest distance is two. After burn the
+first current starts the repeatable region. Until terminal the only
+intervening non-current Calls are 7 and 8, separated by renewed current.
+A negative terminal can replace the next call. Early termination before
+any current uses exact initial numbers. Launcher checks use no child
+sequence. For a concrete trace choose the tail on the first repeatable
+send with at most two numbers left after it, or on the preceding
+repeatable send if the last Call is intervening. A zero-length fill
+is allowed. Earlier sends project to interior. Induction on answered
+Calls preserves the distance in the tail and every relative comparison
+to the pending number. A send demanded after last maps to exhausted.
+This proves forward coverage. Interior loops longer than the concrete
+capacity have no converse and cannot be counted as native witnesses.
 
 At any repeatable current, independently allow a fill input before
 sending it. This represents enough successful same-boundary repeats to
@@ -146,7 +422,11 @@ cancel, revoke, expire, lease loss and ambiguous response at both cuts and
 after delivery before use. Also permit clean refusal before commit, an
 unavailable store, and confirmed success. Never model an after-write
 failure as rollback. Confirmation means owner-to-launcher for internal
-writes, and additionally require the checked child Reply where applicable.
+writes. For a wire write keep owner confirmation separate from actual
+child Reply. After commit use confirm to retain the owner result in
+pending, then deliver. Mark the cell confirmed only on the last required
+delivery. Record owner success with lost child delivery in the cell Fact
+and the lost stage.
 Do not invent extra wire opcodes. If implementation splits any atomic
 group, reopen the design for its intervening cuts.
 
@@ -176,13 +456,31 @@ late requests, responses, repeated restart, observation and bounded
 containment after stop or release. Never use an absorbing state that
 prevents testing a second request.
 
+Audit Bind independently of Issue and Open. For each P,V,H record
+entering Bind cell, proposed identity, actual writes, confirmation,
+child lookup and Open count. Require first write only, exact sealed
+identity preserved after loss, zero confirmation on lost Bind, no
+lookup or Open right then, and no replacement by either actor. Require
+one matched live child answer before Open even on a confirmed Bind.
+Run clean siblings and directed before-write failure, committed Bind
+with lost confirmation then same and crossed rebind, restart and
+rebind, missing child lookup, refusal, lost child answer and disconnect
+after answer. Check both stored binding and actual second write count,
+zero new Opens and no positive traffic on each negative.
+
 ### Ordered exchange
 
 1. Require the independently authorized inspected input for Produce,
    clean retained Produced for Verify, and clean retained Verified and live
    review for Handoff. Recheck authorization at issue, bind, Open, service,
    delivery, use, retention and finish. Compare actual peer independently
-   of self-identification. Permit Open exactly once on the bound channel.
+   of self-identification. After confirmed Bind, expose childAsk over
+   the independently authenticated facility, then childAnswer confirming
+   this launch, live launcher, generation, channel and pin. Refusal,
+   unavailability, loss in transit, wrong binding or loss after delivery
+   before use fences before FD 5 acceptance. No Open, Call or engine
+   start. Permit Open exactly once on the confirmed bound channel.
+   This lookup is separate from Bind confirmation and has no wire opcode.
 2. Separate send, service and matching delivery. One pending Call from
    send through Reply, including while a write is pending. Match magic,
    direction, opcode plus 128, child, channel, nonce, sequence, effect,
@@ -247,26 +545,72 @@ prevents testing a second request.
 
 ### Independent safety audit
 
-Define safe as a conjunction over observations and the entering facts,
-independently of dispatch, fixture constructors and mutation switches.
-Require exact durable deltas and framing of every untouched slot, including
-on denial. Check winner immutability, uniqueness by nonce and request,
-monotone stages, ordering of observed milestones and actual last effect
-against completed count. Check pending cardinality and exact correlation,
-advance only on confirmation, no partial success on refusal. Check each
-positive decision and each **actual start** against the pre-edge credential,
-epoch, authorization, clocks, spent grant, purpose and unused permission.
-Check permission disappears on use and invalidation. Check both directions
-of dispatch/start/receipt accounting against actual event counts and
-retained bindings. Require the precise predecessor chain through wait,
-reinspection, reservation, final current, finish and acknowledgement for
-each exposure. Preserve first stop, uncertainty and counts across later
-traffic. A stop before exposure implies zero disclosures forever. A later
-stop preserves prior exposure. Include a totality audit for valid progress
-and expected negative dispositions so refusing everything fails too.
-Use explicit previous fields or independently computed frame comparisons
-from old and proposed new values before writing. Never set an audit bit
-from the branch name, success flag or the guard it checks.
+Let b be before, x the recorded input and y the whole observed successor
+including outputs. Require
+
+    safe = InitOrEdge ∧ FrameLaw ∧ Counts ∧ Order ∧ Scope ∧ StopLaw
+           ∧ Total ∧ all named implications in the control table
+
+InitOrEdge requires the unique initial row for init, otherwise domain
+membership, exact entering snapshot and assignment of every sampled
+operand. Bind the snapshot directly from old variables in the sole
+writer. Check the copy against the preceding row in replay. A state
+predicate alone cannot establish provenance of its own snapshot.
+FrameLaw equates each unlisted field to b and each touched field to
+the table's operand or retained value, including exact pending and
+emitted identities. Counts requires new = min(2, old + actual delta)
+with only the two specified resets, at most one per one-shot instance,
+no positive delivery without the corresponding service and no write
+or start hidden by a stutter. Order requires the itinerary and ordered
+exchange above, no progress on pending evidence alone, only the listed
+predecessors for each promotion and exact next demand. Scope requires
+each positive decision and actual start to match entering winner, role,
+operation, origin, live bits, clocks, credentials and required network
+mask, plus unused correctly typed permission for each protected start.
+StopLaw preserves first stop, exclusions, possible effects, irreversible
+writes and output count, allows only negative reports, final evidence,
+refusals, containment and observation after stop, and forbids new exposure.
+After exposure allow recipient observation but no new right.
+
+Define Total by a separate specification table. For each offered op use
+the ordered exchange and durable tables to enumerate expected predecessor
+facts and compare raw operands against independent records. Compute a
+set D(b,op,x) of permitted (disposition, emission, demand, delta, after)
+tuples. Require D nonempty and y in D. For fully sampled outcomes require
+a singleton. Use the following priority, applying actual physical and
+durable facts at their *own* linearization edge before later losses.
+No rule may consult a reducer guard, selected branch, mutant, observed
+disposition or successor to decide which row applies.
+
+| Entering facts and independent samples | Required result |
+| --- | --- |
+| Independent foreign traffic without authority | Refused, no winner changes or positive emission. |
+| Already fenced or spent | Compare delayed owner requests against permanent exclusions without granting anything. Observe evidence/recipient, bounded containment or final write by its own cut rules, otherwise refuse, no forward delta. |
+| Wrong predecessor, correlation, bytes, scope, time or negative status | Refuse and fence the affected live stream, preserve actual negative error pair and any prior writes. A serviced denial emits its negative Reply if deliverable. Never accept a malformed success. |
+| Authorized pending write with store failure before commit | Failed with old ledger, unknown if ambiguous. Fence. An ambiguous atomic outcome with new image instead records one commit and unknown, no confirmation. |
+| Committed or physically attempted, loss or uncertain observation | Unknown, fence, preserve actual old/new image and counts, record possible effect. No delivered success. Exposure counts even on partial output. |
+| Other sampled veto or known local failure | Refused for denial, failed for known execution failure, unknown for unresolved critical work or cleanup uncertainty. Preserve first primary and cleanup separately, hints and containment. |
+| Clean proposal, send, ask or service awaiting response | Pending with exact proposal, request or sampled response. |
+| Clean atomic commit | Committed with exactly one write to its instance, no delivery. |
+| Clean confirmation, valid use or next ordered action | Positive with exactly the specified delta, delivery or advancement and matching next demand. Pure inspections and recipient observations are observed. |
+
+Compute faults from x even when b is wholly live. For example a valid
+burn with unavailable old store requires zero writes, a committed burn
+with lost delivery requires one retained write and zero child grants,
+and the clean sibling must deliver. An invalidation after a write
+cannot be reclassified as denial before it. Where outcomes coincide
+in priority retain all secondary observations. Require separate
+choice-coverage review of enabled inputs at every phase, including
+refused alternatives. Total cannot detect an omitted transition by
+looking only at reachable post-states.
+
+For a delivered negative use the emitted negative frame and exact
+status on the service row, then fail closed on the recipient row.
+An independent refusal does not clear a winning pending exchange.
+After stop allow late physical observation of already initiated work
+without an additional start. Preserve the earlier stop frontier.
+The release right is consumed by the first possible exposure even
+if the recipient result has not yet arrived.
 
 ## Executable obligations for the next increment
 
@@ -335,26 +679,142 @@ ordinary step too. The ordinary twin must refuse or fence at that exact
 edge. Require the first bad event below, with every other prerequisite
 satisfied. A later generic failure earns no credit.
 
-| Mutant steps | First distinguishing event, respectively |
-| --- | --- |
-| rivalIssue, reuseNonce, skipBind, trustClaim, crossAttempt | second winning commit from stale free read, retired nonce issued, Open without binding, foreign actual endpoint with matching claim, other attempt admitted |
-| secondOpen, pipelineCall, skipSequence, staleReply, wrongEcho | repeated Open, second pending send, gap serviced, previous current Reply accepted, wrong echoed G accepted |
-| skipProduced, skipVerified, skipApproval, selfReview, staleReview | consume without required validation 2, 3 or 4 respectively, producer approves, replaced decision accepted |
-| doubleBurn, inferBurnAck, reviveAbandoned, reviveRestart | second spend, permission from spent but undelivered burn, closed ID reused, pre-crash authority used |
-| skipCurrent, reuseCurrent, crossEffect, ackAsStart, skipPost | forward start before current, second spend of permission, start for different boundary, dispatch acknowledgement counted as start, progress without post-check |
-| ignoreAuthority, ignoreNetwork, ignoreRevoke, ignoreCancel, ignoreExpiry, ignoreOverall, ignoreClock, ignoreLease, ignoreDisconnect | positive decision or start despite respectively withdrawn authorization, absent bit, revoked decision, cancellation, G equality, issuance with proposed G deadline beyond R, regressed sample, lost lease, broken connection |
-| duplicateDispatch, spawnBeforeAck, staleSpawn, repeatSpawn, hintAccepted, swapInput, reuseSubmission, lostAcceptance | second dispatch, spawn before confirmation, spawn without renewed check, second start, diagnostic promoted, wrong held bytes accepted, App ID reused for DMG, advancement on lost opcode 8 Reply |
-| moveOccupied, retryMove, skipSync, trustTerminal, skipEof, trustExit, skipReap, skipDescendants, skipReinspect | occupied move, move after uncertainty, reopen progress without sync, provisional issuance promoted, promotion on trailing data, wrong waited child accepted, missing reap accepted, survivor accepted, stale destination accepted |
-| duplicateReserve, undoReserve, foreignReserve, skipFinalCurrent, skipFinish, skipCleanup, releaseBeforeAck, releaseUncertain, repeatRelease | second reservation, reservation cleared after loss, wrong Moved reserved, finish after failed final current, release without Received, cleanup veto ignored, disclosure before decision confirmation, release after ambiguous prefix, second exposure after lost delivery |
-| trustChild, ignoreNegative, wrapCall, reviveLostWrite | matching child record accepted without owner record, negative Reply advances, Call after 65536, committed unconfirmed issuance reused |
-| acceptWithoutDispatch, repeatAccepted, skipMeasurement, trustNotStarted | unmatched acceptance retained, duplicate acceptance retained, advancement after failed remeasurement, unbound Not_Started clears uncertainty |
-| ignoreOutput, skipMoved, skipReserve, repeatDecision | clean retention after output failure, launcher accepts substituted Moved, release decision on free slot, second release decision on spent slot |
+Each row names one decision clause. The last column defines its own
+safe conjunct, with the name of the mutant as suffix. Read "event ⇒ fact"
+using actual delta, response or change of capability on the left and
+independently decoded pre-state and event facts on the right. A count
+of zero is entering count. "Keep" compares old with new. The violating
+probe supplies the negation of the fact with all other relevant premises
+true. Test duplicate writes at the owner compare point, including delayed
+duplicate proposals, separately from a new wire send. A compare probe is
+an actual offered operation, never permission to bypass an earlier check.
+For rebindAfterLoss select the comparison on the **lost** Bind cell only.
+Use a still-live owner, lost confirmation to the launcher and a delayed
+identical compare. The child is fenced. The owner still processes duplicate
+requests under its lease. At this compare the stored write count is the
+owner's exclusion test. The mutation removes only that test on this
+lost slot. A second write of identical bytes violates the counter audit
+even if no child ever observes it. Keep a separate negative for a changed
+binding and one for an already confirmed Bind.
+Where a single lifecycle transition decides permanent exclusion, challenge
+that transition itself and then attempt reuse.
+
+| Step | Sole clause removed at site | Required implication |
+| --- | --- | --- |
+| rivalIssue | P commit winner = empty | winner write ⇒ no earlier selection |
+| reuseNonce | issue nonce ≠ retired sentinel | issue write ⇒ distinct from retired |
+| skipBind | childAsk Bind confirmed | owner lookup admitted ⇒ confirmed binding |
+| rebindAfterLoss | Bind compare prior Bind writes = 0 | new binding ⇒ no committed binding even after loss |
+| skipChildConfirm | Open right present | accepted Open ⇒ child received independent confirmation |
+| ignoreChildDenial | childAnswer requires affirmative owner status | denied answer ⇒ no Open right |
+| ignoreChildLoss | childAnswer requires actual delivery | lost answer ⇒ no Open right |
+| trustClaim | Open actual peer = registered peer | accepted Open ⇒ authenticated endpoint matches |
+| crossAttempt | Open attempt = selected | accepted Open ⇒ winner attempt |
+| secondOpen | Open count = 0 | accepted Open ⇒ first on channel |
+| pipelineCall | send pending = empty | sent Call ⇒ no outstanding Call |
+| skipSequence | service sequence = expected | serviced positive ⇒ contiguous number |
+| staleReply | delivery number = pending number | accepted Reply ⇒ exact pending number |
+| wrongEcho | delivery G = retained G | accepted Reply ⇒ immutable grant echoed |
+| skipProduced | consume V bit2 | V burn ⇒ delivered 2 |
+| skipVerified | authorize 4 bit3 | positive 4 ⇒ delivered 3 |
+| skipApproval | consume H bit4 | H burn ⇒ delivered 4 |
+| selfReview | review principal ≠ producer | decision retained ⇒ independent reviewer |
+| staleReview | H current decision = live decision | H positive ⇒ no replacement |
+| doubleBurn | burn writes = 0 | burn write ⇒ issued unspent |
+| inferBurnAck | grant use Burn confirmed | child consumed ⇒ positive 5 delivered |
+| reviveAbandoned | issue excludes final abandonment | issue reuse ⇒ no abandonment tombstone |
+| reviveRestart | restart invalidates token | restart ⇒ no usable prior token |
+| skipCurrent | ordinary start token present | start ⇒ prior current |
+| reuseCurrent | start token unspent | spend ⇒ zero uses since mint |
+| crossEffect | start ID = token origin | start ⇒ same exact effect |
+| ackAsStart | delivery mints start only for current purpose | start right minted ⇒ current, never 7 |
+| skipPost | advance post delivered | completion ⇒ fresh post |
+| ignoreAuthority | start authorization live | start ⇒ still authorized |
+| ignoreNetwork | start required bits subset of G | network use ⇒ all required bits |
+| ignoreRevoke | start unrevoked | start ⇒ no prior revoke |
+| ignoreCancel | start uncancelled | start ⇒ cancellation barrier clear |
+| ignoreExpiry | use after < G | use ⇒ strictly before G |
+| ignoreOverall | issue G ≤ R | issuance ⇒ deadline inside overall limit |
+| ignoreClock | delivery before ≥ prior | accepted sample ⇒ no rollback |
+| ignoreLease | start lease held | start ⇒ exclusive lease |
+| ignoreDisconnect | delivery link live | positive delivery ⇒ connected |
+| duplicateDispatch | Dispatch writes = 0 | Dispatch write ⇒ first for kind |
+| spawnBeforeAck | spawn admission dispatchAck | spawn admitted ⇒ delivered 7 |
+| staleSpawn | spawn token purpose = renewedSpawn | spawn ⇒ fresh current since 7 |
+| repeatSpawn | spawn count = 0 | spawn ⇒ first for kind |
+| hintAccepted | interpretation status = Accepted | accepted interpretation ⇒ positive proof beyond hint |
+| swapInput | acceptance returned = held | Accepted write ⇒ exact held measurement |
+| reuseSubmission | DMG ID ≠ App ID | DMG acceptance ⇒ distinct IDs |
+| lostAcceptance | return success acceptedAck | execute success ⇒ delivered 8 |
+| moveOccupied | rename destination absent | rename ⇒ old name free |
+| retryMove | move uncertainty closes retry right | unknown move ⇒ no retry right |
+| skipSync | durable reopen sync confirmed | reopen ⇒ observed parent sync |
+| trustTerminal | retain Terminal confirmed | clean issuance ⇒ acknowledged terminal |
+| skipEof | retain both EOFs exact | retention ⇒ both EOFs without trailing bytes |
+| trustExit | waited child = bound child | accepted wait ⇒ actual child |
+| skipReap | wait reaped | accepted wait ⇒ reap observed |
+| skipDescendants | wait descendants gone | accepted wait ⇒ no survivor |
+| skipReinspect | inspect records = pinned destination | passed inspection ⇒ fresh exact set |
+| duplicateReserve | Reserve writes = 0 | reservation ⇒ slot previously free |
+| undoReserve | loss preserves taken slot | reservation loss ⇒ keep committed reservation |
+| foreignReserve | reserve Moved = retained | reservation ⇒ exact Moved |
+| skipFinalCurrent | finish final current positive | finish success ⇒ successful post at 62 |
+| skipFinish | decision result = Received | release decision ⇒ engine Received |
+| skipCleanup | decision cleanup = None | decision ⇒ clean cleanup |
+| releaseBeforeAck | arm Decision confirmed | armed output ⇒ confirmed decision |
+| releaseUncertain | decision prefix certain | decision ⇒ no unresolved outcome |
+| repeatRelease | exposure right unspent | exposure ⇒ no prior possible exposure |
+| trustChild | validate owner record present | validation ⇒ independent retained record |
+| ignoreNegative | delivery status = Complete | accepted Reply ⇒ positive status |
+| wrapCall | send sequence ≠ exhausted | sent Call ⇒ capacity remains |
+| reviveLostWrite | issue excludes lost Issue | reused ID ⇒ no unconfirmed issue |
+| acceptWithoutDispatch | acceptance dispatch present | Accepted write ⇒ actual dispatch |
+| repeatAccepted | Accepted writes = 0 | Accepted write ⇒ first for kind |
+| skipMeasurement | advance remeasurement equal | submit completion ⇒ matched fresh bytes |
+| trustNotStarted | Not_Started bound | no-start finding ⇒ bound execution |
+| ignoreOutput | retain output exact | retention ⇒ clean output |
+| skipMoved | validateMoved input = retained | launcher admission ⇒ same Moved |
+| skipReserve | decision Reserve confirmed | decision ⇒ confirmed reservation |
+| repeatDecision | Decision writes = 0 | decision write ⇒ first spend |
+
+There are 71 inherited names and four additions. Keep the original
+first differences, including the follow-up use after an invalidation.
+For Bind loss offer both a delayed copy of the original request and
+a crossed replacement as new inputs. Neither creates a second outstanding
+child Call. At loss keep the bound ID permanently excluded in the lost
+cell. Probe the compare on that ID, not Open. Check the actual
+write count remains one even on an identical replacement. At childAsk
+the lookup alone grants nothing. A confirmed Bind permits the independent
+lookup. During childAnswer require denial and missing delivery separately
+to withhold an Open right. Offer Open without a lookup too.
+
+For each durable duplicate the owner must compare the stored slot even
+on retry. A global stop check can make the second write unreachable under
+a single guard removal. In that case target the exclusion update at
+the original loss, before any subsequent refusal, and require a distinct
+observable change in actual reuse eligibility and a directed repeat.
+Do not simulate success by removing a second veto. In particular, if
+loss is represented only by an immutable committed cell **and** a
+separate permanent fence, deleting one compare may never permit rebinding.
+That is a dead control, not a refutation. Require review of any changed
+mutation site before use.
+
+For skipVerified the first decisive comparison is at 4. From H with
+only 2 delivered, offer 4 then consume. In the mutant, require positive
+4 followed by burn without 3. The ordinary ordered validation prefix
+makes a consume-only mutation of bit3 dead if bit4 is also required.
+Implement the dependency once at 4, with bit4 certifying that prefix,
+and audit all three bits independently at burn. Keep the direct ordinary
+missing-3 consume negative too. If an independent finish check already
+implies reservation, skipReserve needs the same reachability scrutiny.
+Do not claim any such kill without its actual distinguishing prefix.
 
 For ignoreOverall target the issuance constraint while now is inside
 both deadlines. Once G is bounded by R, now at R also fails G. Keep
 that ordinary double-failure case without claiming it isolates R.
-For ackAsStart remove the purpose check on an attempted use of the
-dispatch ack as a start token. For releaseUncertain probe the owner
+For ackAsStart attempt to mint a start right from the opcode 7 ack
+at delivery. For staleSpawn separately present the actual dispatchAck
+token at spawn before renewal. For releaseUncertain probe the owner
 decision while the outcome is unresolved, before any release right
 exists. For repeatRelease challenge the spent output right with the
 same otherwise valid delivery demand, including immediately after
@@ -377,44 +837,50 @@ production decision and rejection of corrupted replay observations.
 
 ## Size, compiler and verdict discipline
 
-Budget roughly 58 non-grant/non-review effects at seven transitions each
-(two three-edge currents and an action with observation), plus split
-separate observations, physical outcomes, grants, validation, owner
-writes and closure. Plan for
-about 550–700 clean transitions. Budget 1024 steps for each bounded
-witness including late probes. Count actual longest directed prefixes
-before submission and increase the simulation budget on review if needed.
-No such bound on exhaustive safety. Four winners times two ID orders
-times about 700 positions gives about 5,600 ordinary clean positions
-before sequence tails. With four tail alternatives and roughly 20 local
-probes this suggests about half a million distinct event rows before
-stopped continuations. Even eight distinguishable late probes per fault
-can push this into millions. These are planning estimates, no verdict or
-runtime prediction. Measure reachable states and transitions separately
-where available.
+The reduced clean itinerary has 19 ports, including five visits to one
+ordinary template. Count edges, not ports. Even just 15 non-grant,
+non-review ports with two three-edge currents, start, observation and
+advance cost 135 edges under that encoding. The 15 P/V/H durable writes
+alone require at least 45 edges, some overlapping exchanges. A 40–70 edge whole
+journey would hide required cuts. Use a clean skeleton with one visit
+per plus, no optional polls, each internal write propose/commit/confirm,
+each wire write send/service/commit/confirm/deliver, each read send/service/deliver.
+Record lengths for that skeleton, every fault prefix and every full join.
+Keep 1024 steps for bounded Q searches and review any necessary increase
+before use. No depth limit for either exhaustive check.
 
-Use event-local choices and shared prefix helpers. Store independent
-inputs on their event and only carry facts needed for later comparison.
-Do not multiply the entire ledger by unused future fault vectors. Share
-identical fenced continuations only where durable facts, physical outcomes,
-first stop and replies agree. Keep every competing choice available.
-Bias Rust toward clean prefixes using nested small finite draws with
-rare general faults and frequent site-specific probes at their exact
-opportunities. Aim for aggregate early-stop probability below 1/1000 per
-ordinary step on the long path. Include all probes in all relations with
-identical ordinary sampling support. For reliable deep refutations add
-a common optional bias parameter to the sampler only, independent of
-guard selection. At the named opportunity give the corresponding actual
-probe extra weight (including its setup if multi-edge). Apply the same
-bias to the ordinary twin. Preserve every ordinary alternative, input,
-order and successor. Review the unbiased and biased supports for equality.
-No mutation parameter reaches input construction or the audit. Avoid
-hundreds of identical expanded Veil branches.
-Count choices including nested alternatives and inspect actual seed
-coverage. A missed deep control stays open.
+This decomposition removes redundant engine ordering from Q. It gives
+no resource guarantee. A literal 32-bit defect vector alone
+has over four billion values before restricting to applicable fields.
+The duplicate entering image, contenders, uncertain outcomes, post-stop
+continuations and direction-specific outputs all contribute to search.
+The other models' diagnostic counts are neither a ceiling nor evidence
+of feasibility here. A tractable encoding of these partitions, compilation,
+actual reachable counts and Rust witness coverage remain open. Before
+model work require independent review of the field expansion and any
+factorization. For each further projection prove initialization, both
+directions of labelled step correspondence including refusals and faults,
+definedness, invariant reflection, preservation of every observed field
+or its separately checked exact factor, and lifting of controls and
+traces. No silent representative-only check.
+
+Use one parameter-free action init, one parameter-free ordinary action
+step and one parameter-free action per table name T. As in E, define
+`action step: bool = relation("none")` and e.g.
+`action rebindAfterLoss: bool = relation("rebindAfterLoss")`.
+Only the final decision clause can inspect this constant. One common
+finite choice tree selects offered event then applicable operands,
+including ordinary continuation, local probes and general faults.
+Use the same small nested draws in all actions with no control-specific
+weights, duplicated transition blocks, forced successful prefixes or
+test-only states. For each fixed old image, induction down this tree
+gives identical ordered choices until the single mutated comparison.
+Review expansion for this equality and inspect seeded coverage.
+A rare or unreachable violation stays open.
 
 For a concrete prefix recipe take A with Y, let X propose B before
-commit, reject X at commit and keep Y. For each grant send the listed
+commit, reject X at commit and keep Y. For each operation issue, bind, confirm independently, Open and
+send the listed
 validations in order, consume, then current. For each ordinary effect
 send current, deliver a positive Reply after service, start and observe
 cleanly, then complete another current exchange. At 18 and 27 insert
@@ -462,6 +928,21 @@ pin change or shared installation repair. If estimates prove excessive,
 return for review with the specific failed stage. Preserve obligations
 and prove any later encoding equivalence before changing the source.
 
+### Witness accounting
+
+Use one row for init and one per edge. A single clean read exchange
+costs 3, a wire write 5, a host write 3, child lookup plus Open 3.
+For example the uncontended P prefix to first Open is 9 edges.
+The first burn reaches commit at 12, owner confirmation at 13 and
+child delivery or loss at 14. Bind loss then delayed compare reaches
+its challenge at 7. Child denial or loss then Open reaches 9.
+A plain successful ordinary boundary costs 9 with one start, one
+observation, two read exchanges and advance. Add one per physical edge,
+three per extra read exchange and every actual internal start and
+observation. Record the exact expanded lengths, including faults and
+late challenges, for review before any execution. A short witness is
+additional to the full joined fixture. Never truncate either inventory.
+
 ## Coordinator acceptance and subsequent replay
 
 Only the coordinator executes these future obligations. First review the
@@ -469,7 +950,10 @@ model, the concrete input partitions, cut inventory, witness lengths and
 control-to-guard mapping. Check `raven veil install --check` readiness.
 Use `python3 -B scripts/migration/formal.py` with each following argument
 sequence separately. M denotes the proposed file, D and S distinct private
-directories under .raven, T exactly one named mutant step above.
+directories under .raven, T exactly one named mutant step above. Each line is a separate
+argument vector directly after `formal.py`. Use actual file and directory
+names. Both selection paths use only nullary actions. Never pass a
+relation application, multiple steps or a sampler argument.
 
 1. `raven quint check M`
 2. `quint test M --backend rust --match '_run$' --seed 12345 --out-itf 'D/{test}.itf.json'`
@@ -503,44 +987,79 @@ No dependent stateful Odin work until independent review and the formal
 gate succeed. No new exact algorithm. Require a reviewed Lean theorem
 and proof first if one becomes necessary.
 
-### Separate current-consumer gate
+### Separate current-consumer gates
 
-Plan a distinct typed ITF driver under tests/desktop_image for this
-source, leaving [engine replay](../../tests/desktop_image/replay/README.md)
-alone. Freeze a field-to-type and operation-to-callback inventory with
-the model. Require complete strict decoding of init and every row,
-canonical integers, fixed record membership, enums, ranges, consecutive
-indices, no duplicate keys, missing or extra fields, traces or rows.
-Obtain names, lengths and digests from an independently reviewed inventory.
-Drive only op and decoded external operands. Supply immutable independent
-fixture records by atom, real transport observations, fault positions
-and controlled scheduling barriers. Never copy expected state, audit,
-reply, next action or success into an input. Derive actual counts from
-observed calls, durable deltas, waits and outputs. Compare every field
-including refusal, pre-edge audit, requested action and post-stop stutter
-from initialization. Reject unsupported cases. Check decoder corruption,
-swapped slots, omitted events, truncated prefixes and wrong output as
-negative controls. Preserve original and minimized reproducible failures
-with seed, row and differing field.
+Use one strict inventory with separate projections under tests/desktop_image.
+The original [engine replay](../../tests/desktop_image/replay/README.md)
+keeps its own inputs and executable. No Odin driver is the external
+ledger or the Python supervisor.
 
-| Later production consumer | What replay must actually exercise |
-| --- | --- |
-| desktopimage/command.odin, command_authority.odin and private command host | parse_image_command, decide_image_command, validate_image_command_authority and image_command_exit_status with real observed results. Keep public output and malformed IO tests separate. |
-| desktopimage/native/approval_wire_darwin.odin, approval_records_darwin.odin and approval_channel_darwin.odin | Exact records and session decisions in both roles, Open and pending correlation, Engine_Effects.validate_produced, validate_verified, validate_approval, consume, current and execute, and terminal exchange. Exercise owner-facing comparison and handling of both write outcomes through the actual adapter. |
-| native/engine_produce.odin, engine_verify.odin, engine_handoff.odin, engine_state.odin and engine_tools.odin | engine_produce, engine_verify, engine_handoff and their actual boundary callbacks, engine_current, engine_complete, engine_stop and interpret_tool_result via the engine. Compare local dispatch intent separately from durable dispatch and observed spawn. Preserve engine checks after adapter interpretation. |
-| native/launcher_finish_darwin.odin and private launcher bridge | Actual engine_finish with Engine_Launcher.validate_moved, current, waited, reinspect and reserve_receipt, engine_reinspect_records via finish, then actual cleanup, owner confirmation and single private output decision. |
-| cmd/noko-desktop-image/release_launcher.py and tests/desktop_image/approval.py | Separate paired foreground host tests for real lease, descriptors, independent wait, drains, stream failures, cancellation and descendants. A recording external owner supplies controlled facts only in tests. Its assertions cannot establish host durability or replace replay of production decisions. |
+| Rows and observations | Direct consumer and comparison | Remaining obligation |
+| --- | --- | --- |
+| Q childAsk/answer, Open, send/service/deliver, confirmations, invalidations, restart, late probes, half-close and EOF | Production approval_channel_darwin.odin with approval_wire_darwin.odin and approval_records_darwin.odin in each actual local role. Drive transport and owner responses as independent inputs. Compare bytes, pending identity, sequence, response, rights, deadlines, closure and denial. | Independent host authentication, cancellation order and remote writes require host evidence. |
+| Q current, poll, intent, dispatch, renewed permission, execution, interpretation, acceptance, measurement, terminal | Call the actual session transitions used by Engine_Effects.validate_produced, validate_verified, validate_approval, consume, current and execute. Compare local requests, ack purposes, invocation, hints, retained tuples, uncertainty and Result. | Match observed calls to the engine journeys below. A session probe need not be a possible engine call. |
+| Q validateMoved, launcher currents, waited, reinspect, reserve, finish, cleanup, decision, disclosure and recipient | Production launcher_finish_darwin.odin and private bridge. Compare Engine_Launcher calls, independent wait, four-file records, exact Receipt, output counts and failure suppression. | Actual decision persistence and delivery beyond local output remain external. |
+| E init and every ordinary E row | Existing public machine replay compares op, input, s, reply and requested including all nested fields. | This driver does not run the native tool engine or authenticate a channel. |
+| Exact E/Q joins 1–39, 40–46, 47, 48–59, 60–62 | Separate fixture journeys through engine_produce, engine_verify, external review then engine_handoff, and engine_finish. Observe actual callbacks and results including repeated engine_current, engine_complete, engine_stop, interpret_tool_result and engine_reinspect_records through their public callers. | Check every exact ID, subaction and physical cut, including candidate close, occupied move, sync and reopen. Require full native negative journeys for reachable cuts and report any unobservable internal decision. |
+| Command entry and output, spawn, lease, roots, descriptors, drains, cancellation, wait/reap, descendants, EOF and final private IO | Paired foreground release_launcher.py and tests/desktop_image/approval.py host cases plus command.odin, command_authority.odin and private command host. Exercise parse_image_command, decide_image_command, validate_image_command_authority and image_command_exit_status on real observed results. | Compare both ends' identities, argv, handles, bytes, timing order, output and errors. Keep public IO negatives separate. |
+| Q proposal, compare, commit, loss, abandonment, reconciliation, restart, all durable cells and exclusion history | Recording owner in isolated host tests observes requests, returns controlled independent facts and records both sides of each cut. Compare local reaction and trace of attempted writes. | No deployed owner here. Durable deltas, uniqueness across processes, competing commits, nonrollback, independent confirmation and release serialization stay open until separately exercised against the provisioned owner. |
 
-Use the reviewed paths under odin for production files. Require the
-actual session transition used by callbacks to be callable by the driver.
-A duplicate reducer, a scripted successful owner or direct use of private
-engine internals cannot close replay. If decisions live outside the Odin
-consumer require paired observations of that component or keep the
-corresponding comparison open. Keep synthetic wire tests and fixture
-journeys isolated from Release. No new production fixture entry. Keep
-the session owner alive through callbacks and joins, copy retained borrows,
-check allocation, close and cleanup failures, preserve one allocator and
-one release, and keep dependency direction and all safety checks.
+### Replay link argument
+
+Give each retained trace an independent row inventory. Key each projection
+by trace, row, layer and within-row ordinal. Add journey, exact ID,
+occurrence, actor, channel, sequence, opcode and cut where applicable.
+Require a total field-to-layer manifest for op, input, both images, demand,
+disposition, emission and delta, including each cell and nested Fact.
+Split shared fields across every observing layer and compare equality.
+Keep raw R, Policy, G, prior, echoes, all Result fields including Tool_Error,
+phase, publication, completion and both diagnostic slots, stamps, actual
+measurements, execution scope, clock samples, network bits, invocation
+history up to the existing 96 bound, live and held identities, physical
+images, cleanup, output bytes and wait results in the relevant codec,
+native or paired host gate. Use synthetic private fixture data only.
+Record exact E progress, content, tickets, mount, publication, custody,
+reconciliation, cleanup and original roots even when Q sees no change.
+Never use an expected output as the next layer's actual input. In paired
+runs pass the observed value across the boundary. In isolated runs inject
+only independently specified environmental inputs and mark the remote
+half outstanding. Check before against previous actual after, counters
+against recorded effects and all unchanged fields against actual storage.
+
+A joined fixture starts from empty consumers. For each next Q row
+consume exactly the ordered callbacks assigned to it. For repeated ports
+use the full E multiplicities above, with each additional repetition
+itself an ordinary Q path from init in the joined trace. Do not substitute
+one representative's output for another's. Require directed joined traces
+for both attempts, all winners, both ID orders, all exact boundaries and
+each cut family. Retain the short Q traces too. For fills compare every
+expanded exchange and exact number. A short Q path or late adversarial
+input outside the engine language still requires direct local replay
+where applicable. It cannot certify a full journey. No rewriting ITFs.
+
+Proof of reconstruction is by row induction. The initial projections
+cover the entire empty image. Unique keys and exact multiplicities rule
+out lost, repeated or reordered callbacks. Agreement on common columns
+makes their union single valued. Total field coverage makes that union
+the complete observed row. Equality with expected fields and the checked
+entering image establishes the next prefix. A missing owner observation,
+unliftable sequence, unmatched E label or hidden field breaks this proof
+at that row. Report partial layer evidence only. Finite replay establishes
+this statement only for those traces, never universal native refinement.
+
+Freeze field types, operation dispatch, names, counts and digests before
+execution. Strictly decode init and every row, canonical integers, fixed
+record membership, enums, ranges and consecutive indices. Reject duplicate
+keys, missing or extra fields, rows or traces. Drive only decoded operations
+and independent operands with immutable fixture bytes and controlled
+barriers. Corrupt each projection, swap slots, truncate prefixes, reorder
+events, omit late refusals and alter outputs to require rejection.
+Preserve original and minimized failures with seed, row and differing
+field. No duplicate reducer, scripted success owner, private engine
+entry or production fixture switch. Keep synthetic wire vectors isolated
+from Release. Keep session storage alive through callbacks and joins,
+copy retained borrows, check allocation, close and cleanup failures,
+preserve one allocator and one release and all dependency and safety gates.
 
 Retain [desktopimage.qnt](../../specs/desktopimage.qnt) unchanged with
 orderedPrefix, nestedEvidence, handoffEvidence, all 107 directed traces,
