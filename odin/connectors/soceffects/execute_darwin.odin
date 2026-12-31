@@ -68,7 +68,7 @@ execute :: proc(ctx: ^Context, plan: ^Plan, approval: Approval, launch: Digest,
 @(private)
 submission_lock :: proc(ctx: ^Context, id: Intent_ID) -> posix.FD {
 	leaf := record_leaf(id, .Submission_Lock)
-	return store.lock_private(ctx.dir, cstring(&leaf[0]))
+	return store.lock_submission(ctx.dir, cstring(&leaf[0]))
 }
 
 @(private)

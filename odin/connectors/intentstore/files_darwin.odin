@@ -188,9 +188,31 @@ lock_private :: proc(dir: posix.FD, leaf: cstring) -> (locked: posix.FD) {
 	}
 	if !private_directory(dir) {return -1}
 	fd := race_openat(dir, leaf, {.RDWR, .CREAT, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {.IRUSR, .IWUSR})
+	return finish_lock(fd)
+}
+
+// Borrows a private directory and its persistent submission leaf. A successful
+// acquisition transfers one descriptor to the caller, who releases it by closing
+// it. Keep the leaf in place across releases.
+lock_submission :: proc(dir: posix.FD, leaf: cstring) -> (locked: posix.FD) {
+	when RACE_AUDIT {
+		scope := race_begin(.Private_Lock, {0 = 1}, commitment = race_leaf(leaf))
+		defer race_end(scope, i64(locked))
+	}
+	if !private_directory(dir) {return -1}
+	fd := race_openat(dir, leaf, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .NONBLOCK, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd < 0 {
+		if posix.errno() != .EEXIST {return -1}
+		fd = race_openat(dir, leaf, {.RDWR, .NOFOLLOW, .NONBLOCK, .CLOEXEC})
+	}
+	return finish_lock(fd)
+}
+
+@(private)
+finish_lock :: proc(fd: posix.FD) -> posix.FD {
 	if fd < 0 {return -1}
 	if !private_regular(fd, 0) || race_flock(fd, 2 | 4) != 0 {
-		race_close(fd)
+		race_close(fd) // Refusal and uncertain cleanup both return -1.
 		return -1
 	}
 	return fd
