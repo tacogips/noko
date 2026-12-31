@@ -89,13 +89,13 @@ private theorem put_nonowned_I {p : State} {h row : String}
     waterLo, waterHi, ⟨rowA, rowB, slot⟩, stopped⟩
   rcases hashes_cases hh with rfl | rfl
   · have notHeld : ¬ (p.slot.hash = "hashA" ∧ p.slot.phase ≠ "empty") :=
-      fun held => old (by simpa [rowAt] using rowA.mpr held)
+      fun held => old (by simpa [rowAt] using Iff.mpr rowA held)
     rw [show putRow p "hashA" row = { p with rowA := row } by simp [putRow]]
     exact ⟨inc, started, commits, consumed, pendingA, pendingB, work, redLo, redHi,
       waterLo, waterHi, ⟨⟨fun h => (newRow h).elim, fun h => (notHeld h).elim⟩, rowB, slot⟩,
       stopped⟩
   · have notHeld : ¬ (p.slot.hash = "hashB" ∧ p.slot.phase ≠ "empty") :=
-      fun held => old (by simpa [rowAt] using rowB.mpr held)
+      fun held => old (by simpa [rowAt] using Iff.mpr rowB held)
     rw [show putRow p "hashB" row = { p with rowB := row } by simp [putRow]]
     exact ⟨inc, started, commits, consumed, pendingA, pendingB, work, redLo, redHi,
       waterLo, waterHi, ⟨rowA, ⟨fun h => (newRow h).elim, fun h => (notHeld h).elim⟩, slot⟩,
@@ -110,7 +110,7 @@ private theorem delete_unconfirmed_safe {p : State} {hash fault : String}
   · have notLive : p.slot.phase ≠ "live" := by
       intro live
       have nonempty : p.slot.phase ≠ "empty" := by simp [live]
-      have owned : rowAt p hash = "owned" := (owned_at hp hh).mpr ⟨sameHash, nonempty⟩
+      have owned : rowAt p hash = "owned" := Iff.mpr (owned_at hp hh) ⟨sameHash, nonempty⟩
       exact allowed ⟨owned, fun held => by simpa [live] using held.2⟩
     simp [reviveLogoutSafe, post, unchanged, notLive]
   · simp [reviveLogoutSafe, post, unchanged, deleteInput, sameHash]
@@ -133,14 +133,14 @@ private theorem delete_decision_good {p : State} {hash fault : String} (hp : I p
       else unchanged p "logout_unconfirmed"))
   have noHost : i.hostLock ≠ "acquired" := by simp [i, deleteInput, noInput]
   by_cases refuse : blocked
-  · rw [if_pos refuse]
+  · simp only [refuse, ite_true]
     exact quiet_unchanged hp rfl (by simp [setOfList])
       (by simp [reviveLogoutSafe, post, unchanged]) (Or.inl noHost)
-  · rw [if_neg refuse]
+  · simp only [refuse, ite_false]
     by_cases erased : confirmed
-    · rw [if_pos erased]
+    · simp only [erased, ite_true]
       by_cases holdsSlot : held
-      · rw [if_pos holdsSlot]
+      · simp only [holdsSlot, ite_true]
         have nonempty : p.slot.phase ≠ "empty" := by
           have retired : p.slot.phase = "retired" := holdsSlot.2
           simp [retired]
@@ -149,15 +149,16 @@ private theorem delete_decision_good {p : State} {hash fault : String} (hp : I p
             by_cases ha : p.slot.hash = "hashA" <;> simp [eraseOwned, putRow, ha])
           (by simp [setOfList]) (by simp [setOfList])
           (by simp [reviveLogoutSafe, post, emit]) (Or.inl noHost)
-      · rw [if_neg holdsSlot]
+      · simp only [holdsSlot, ite_false]
         have nonowned : rowAt p hash ≠ "owned" := fun owned => refuse ⟨owned, holdsSlot⟩
         have frame : (putRow p hash "absent").stopped = p.stopped := by
           rcases hashes_cases hh with rfl | rfl <;> simp [putRow]
         exact quiet_same_stop (put_nonowned_I hp hh nonowned (by simp)) frame
           (by simp [setOfList]) (by simp [setOfList])
           (by simp [reviveLogoutSafe, post, emit]) (Or.inl noHost)
-    · rw [if_neg erased, if_neg (show ¬ ((held ∧ p.slot.kind = "login") ∧
-          "none" = "reviveLogout") by simp)]
+    · have noRevival : ¬ ((held ∧ p.slot.kind = "login") ∧ "none" = "reviveLogout") := by
+        simp
+      simp only [erased, noRevival, ite_false]
       exact quiet_unchanged hp rfl (by simp [setOfList])
         (delete_unconfirmed_safe hp hh refuse) (Or.inl noHost)
 
@@ -211,7 +212,7 @@ theorem ownerStep_ok : Pres Both ownerStep := by
     simpa [setOfList] using hops
   rcases casesOp with rfl | rfl
   · apply owner_replace_cut hp pins w
-    simpa [sampleOwner] using edge
+    simpa [sampleOwner, noInput] using edge
   · apply owner_observe_cut hp pins w
     simpa [sampleOwner] using edge
 
@@ -226,8 +227,16 @@ theorem idleCut_ok : Pres Both idleCut := by
   exact cut w hw
 
 private def restartedState (p : State) (a b : String) : State :=
-  { p with rowA := a, rowB := b, slot := noSlot, incarnation := 2, owner := "exact",
-    stopped := False, ceremonyA := noCeremony, ceremonyB := noCeremony, work := noWork }
+  { p with
+    rowA := a
+    rowB := b
+    slot := noSlot
+    incarnation := 2
+    owner := "exact"
+    stopped := False
+    ceremonyA := noCeremony
+    ceremonyB := noCeremony
+    work := noWork }
 
 private theorem restarted_I {p : State} {a b : String} (hp : I p)
     (initialIncarnation : p.incarnation = 1) (rowA : a ≠ "owned") (rowB : b ≠ "owned") :
@@ -258,7 +267,8 @@ private theorem restart_post {p : State} {a b e : String} (hp : I p)
   · intro _ notRestart
     exact (notRestart rfl).elim
   · intro stopped
-    exact stopped.elim
+    change False at stopped
+    exact False.elim stopped
   · exact Or.inl (by simp [noInput])
 
 private theorem restart_decision_good {p : State} (hp : I p)
@@ -275,7 +285,7 @@ private theorem restart_decision_good {p : State} (hp : I p)
       (restart_post hp initialIncarnation rowA rowB (e := "none") (by simp [setOfList]))
   · have hash : hashes p.slot.hash := by
       obtain ⟨_, _, _, _, _, _, _, _, _, _, _, ⟨_, _, slot⟩, _⟩ := hp
-      rw [if_neg empty] at slot
+      simp only [empty, ite_false] at slot
       exact slot.2.1
     rcases hashes_cases hash with hashA | hashB
     · have rowB : p.rowB ≠ "owned" := by simpa [rowAt, hashA] using ownedB
@@ -344,17 +354,22 @@ private theorem observe_existing_row_ok {row : String} (nonowned : row ≠ "owne
   obtain ⟨started, guarded⟩ := holds_tested hw
   obtain ⟨_absent, edge⟩ := holds_tested guarded
   have empty : p.slot.phase = "empty" := by
-    by_contra nonempty
-    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, ⟨_, _, slot⟩, _⟩ := hp
-    rw [if_neg nonempty] at slot
-    obtain ⟨_, _, _, _, _, id, began⟩ := slot
-    rw [started] at began
-    simp [setOfList] at began
+    by_cases phase : p.slot.phase = "empty"
+    · exact phase
+    · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, ⟨_, _, slot⟩, _⟩ := hp
+      simp only [phase, ite_false] at slot
+      obtain ⟨_, _, _, _, _, id, began⟩ := slot
+      rw [started] at began
+      simp [setOfList] at began
   have hh : hashes "hashB" := by simp [hashes, setOfList]
   have old : rowAt p "hashB" ≠ "owned" := fun h =>
-    ((owned_at hp hh).mp h).2 empty
-  let i : Input := { noInput with op := "priorRow", hash := "hashB", rawClass := row,
-    population := "room" }
+    (Iff.mp (owned_at hp hh) h).2 empty
+  let i : Input :=
+    { noInput with
+      op := "priorRow"
+      hash := "hashB"
+      rawClass := row
+      population := "room" }
   have cut : Cut p i := by
     apply finish_cut (c := emit (putRow p "hashB" row) "prior_row" "external_row" noEvidence)
     · simp [AccountBinding.decide, observesOwner, i, noInput]
