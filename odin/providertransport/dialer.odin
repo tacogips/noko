@@ -100,7 +100,7 @@ open :: proc(dest: Destination, model: string, ctl: Control, allocator := contex
 	when !NATIVE_SUPPORTED {
 		return nil, .Unsupported
 	}
-	if dest == .None { return nil, .Unknown_Destination }
+	if host_of(dest) == "" { return nil, .Unknown_Destination }
 	if len(model) > MAX_MODEL_BYTES || (dest == .Gemini && !model_valid(model)) { return nil, .Invalid_Model }
 	if ctl.cancelled == nil || ctl.revoked == nil || ctl.now_ms == nil { return nil, .Invalid_Control }
 

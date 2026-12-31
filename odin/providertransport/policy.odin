@@ -15,6 +15,9 @@ Destination :: enum u8 {
 	Gemini,
 	OpenRouter,
 	Cursor_Api,
+	OpenRouter_Decisions,
+	OpenRouter_Extractions,
+	TypeSafe_SystemOne,
 }
 
 PUBLIC_PORT :: 443
@@ -42,8 +45,10 @@ host_of :: proc "contextless" (d: Destination) -> string {
 	case .OpenAi:     return "api.openai.com"
 	case .Anthropic:  return "api.anthropic.com"
 	case .Gemini:     return "generativelanguage.googleapis.com"
-	case .OpenRouter: return "openrouter.ai"
+	case .OpenRouter, .OpenRouter_Decisions, .OpenRouter_Extractions:
+		return "openrouter.ai"
 	case .Cursor_Api: return "api.cursor.com"
+	case .TypeSafe_SystemOne: return "api.typesafe.ai"
 	}
 	return ""
 }
@@ -85,6 +90,9 @@ origin_allowed :: proc "contextless" (d: Destination, origin, model: string) -> 
 	case .Anthropic:  return origin == "/v1/messages"
 	case .OpenRouter: return origin == "/api/v1/chat/completions"
 	case .Cursor_Api: return origin == "/v0/agents"
+	case .OpenRouter_Decisions: return origin == "/api/alpha/decisions"
+	case .OpenRouter_Extractions: return origin == "/api/alpha/extractions"
+	case .TypeSafe_SystemOne: return origin == "/v1/systemone"
 	case .Gemini:
 		if !model_valid(model) { return false }
 		if len(origin) < len(GEMINI_PREFIX) + len(GEMINI_SUFFIX) { return false }

@@ -63,7 +63,7 @@ get_id :: proc "contextless" (b: []u8, kind: u8) -> (id: Trust_Id, ok: bool) {
 	id.generation = u64(get_u32(b[6:])) << 32 | u64(get_u32(b[10:]))
 	id.dest = Destination(b[14])
 	id.attempt = get_u32(b[15:])
-	if id.dest == .None || id.dest > .Cursor_Api { return {}, false }
+	if host_of(id.dest) == "" { return {}, false }
 	return id, true
 }
 
@@ -81,7 +81,7 @@ trust_request_size :: proc "contextless" (certs: [][]u8) -> (n: int, ok: bool) {
 // Encodes the leaf-first chain into buf of exactly trust_request_size bytes.
 trust_request_encode :: proc "contextless" (buf: []u8, id: Trust_Id, certs: [][]u8) -> bool {
 	n, ok := trust_request_size(certs)
-	if !ok || len(buf) != n || id.dest == .None { return false }
+	if !ok || len(buf) != n || host_of(id.dest) == "" { return false }
 	put_id(buf, TRUST_KIND_REQUEST, id)
 	buf[TRUST_ID_BYTES] = u8(len(certs) >> 8)
 	buf[TRUST_ID_BYTES + 1] = u8(len(certs))
