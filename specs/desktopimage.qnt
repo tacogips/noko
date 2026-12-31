@@ -182,12 +182,19 @@ module desktopimage {
     if (state.phase == "active" and state.progress.custody) state.progress.count + 1
     else absent
 
-  action recordEvent(name: str, args: Input, state: State, result: str): bool = all {
-    op' = name,
-    input' = args,
-    s' = state,
-    reply' = result,
-    requested' = nextEffect(state),
+  action recordEvent(name: str, args: Input, state: State, result: str): bool = {
+    val eventName = name
+    val eventInput = args
+    val eventState = state
+    val eventReply = result
+    val eventRequest = nextEffect(eventState)
+    all {
+      op' = eventName,
+      input' = eventInput,
+      s' = eventState,
+      reply' = eventReply,
+      requested' = eventRequest,
+    }
   }
 
   action init: bool = recordEvent("init", emptyInput, initial, "ready")
