@@ -165,7 +165,7 @@ def native(driver, openssl, root):
         (MalformedAppendPeer, (("malformed-append", check_malformed_append),)),
         (Peer, (("append-receipts", check_append_receipts),
                 ("attached", lambda j: attached(j, Reply)),
-                ("attached-oauth1", lambda j: attached_oauth1(j, Reply)))),
+                ("attached-oauth1", lambda j: attached_oauth1(j, Reply, set())))),
     ):
         with TLS_Server(tls) as peer:
             peer.RequestHandlerClass = handler
