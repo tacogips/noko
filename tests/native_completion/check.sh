@@ -18,14 +18,15 @@ cli="$PWD/$check_noko"
 worker="${cli%/*}/noko-storage"
 test -x "$cli"
 test -x "$worker"
-mkdir "$run/home" "$run/author" "$run/gather" "$run/watch" "$run/s3" "$out/work" "$out/gather"
+mkdir "$run/home" "$run/author" "$run/author-fault" "$run/gather" "$run/watch" "$run/s3" "$out/work" "$out/gather"
 export HOME="$run/home"
 unset PYTHONOPTIMIZE
 # Keep feature flags in separate executables so the normal launch cannot depend on any cut.
 odin build tests/providers/replace_store -vet -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -define:PROVIDERS_FAULTS=true -out:"$out/replace"
 python3 -B tests/providers/replace.py "$run" "$cli" "$out/replace"
 
-odin build tests/native_authoring/driver -vet -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -out:"$out/author"
+odin build tests/native_authoring/driver -vet -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -define:AUTHOR_COPY_PUBLICATION_TEST=true -out:"$out/author"
+python3 -B tests/native_authoring/journey.py "$run/author-fault" "$out/author" "$cli" --copy-publication-fault
 python3 -B tests/native_authoring/journey.py "$run/author" "$out/author" "$cli"
 
 odin build odin/cmd/noko-storage -vet -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -define:NOKO_STORAGE_S3_TEST_OBSERVE=true -out:"$out/observed-worker"
