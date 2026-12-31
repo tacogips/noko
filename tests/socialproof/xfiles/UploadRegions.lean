@@ -83,12 +83,12 @@ theorem region_partition (total size index : Nat) (positive : 0 < size)
       min total (start + size) - start = total - start
      else min total (start + size) < total ∧ min total (start + size) - start = size)
   by_cases last : total ≤ start + size
-  · rw [Nat.min_eq_left last, if_pos last]
+  · rw [Nat.min_eq_left last, ite_eq_left last]
     · refine ⟨rfl, inside, Nat.le_refl _, ?_, ?_, rfl, rfl⟩
       · simp [chunkLength, inside, positive, align, Nat.min_eq_left (show total - start ≤ size by omega)]
       · apply (region_exact _ _ _ _).mpr
         exact ⟨inside, Nat.le_refl _, by omega⟩
-  · rw [Nat.min_eq_right (show start + size ≤ total by omega), if_neg last]
+  · rw [Nat.min_eq_right (show start + size ≤ total by omega), ite_eq_right last]
     refine ⟨rfl, by omega, by omega, ?_, ?_, by omega, by omega⟩
     · simp [chunkLength, inside, positive, align, Nat.min_eq_right (show size ≤ total - start by omega)]
     · apply (region_exact _ _ _ _).mpr
@@ -164,7 +164,9 @@ theorem admitted_region_fits (legacyPost : Bool) (kind total offset count stop :
       exact Nat.min_le_right _ _
     · contradiction
   refine ⟨lt, Nat.le_trans below (Nat.le_trans bound (by decide)), capped, ?_⟩
-  cases legacyPost <;> simp [chunk, i64Max] at capped ⊢ <;> omega
+  have framing := Nat.add_le_add_left (Nat.add_le_add_left capped 65536) 65536
+  apply Nat.le_trans framing
+  cases legacyPost <;> decide
 
 /-- "matched" includes durable evidence, file/session identity and ordinal.
 The numeric guard independently requires the exact submitted end. -/
