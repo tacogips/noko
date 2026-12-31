@@ -18,6 +18,8 @@ Hub :: struct {
 	mutex:        sync.Mutex,
 	author_input: Author_Input,
 	// Everything below is guarded by mutex.
+	desktop_input: Desktop_Input,
+	desktop_running: u64,
 	pending:      [MAX_SECTIONS]^Snapshot,
 	health:       [MAX_SECTIONS]Health,
 	health_dirty: Sections,
@@ -64,6 +66,7 @@ hub_create :: proc(env: Env, sources: []Source, a: mem.Allocator) -> (^Hub, bool
 	copy(copied, sources)
 	h.allocator = a
 	h.env = env
+	h.env.desktop_hub = h if env.desktop != nil else nil
 	h.env.authoring_hub = h if env.workflow_authoring else nil
 	h.sources = copied
 	h.count = len(copied)
@@ -79,6 +82,7 @@ hub_destroy :: proc(h: ^Hub) {
 		h.pending[i] = nil
 	}
 	author_input_clear(h)
+	desktop_input_clear(h)
 	a := h.allocator
 	delete(h.sources, a)
 	free(h, a)
@@ -147,6 +151,7 @@ hub_stop :: proc(h: ^Hub) -> (abandoned: int) {
 	if !h.stopped {
 		h.stopped = true
 		author_input_clear(h)
+		desktop_input_clear(h)
 		// hub_post keeps room for the outcome of every accepted action.
 		for h.queued > 0 && h.outcome_count < MAX_ACTIONS {
 			action := h.queue[h.queue_first]
@@ -164,11 +169,17 @@ hub_stop :: proc(h: ^Hub) -> (abandoned: int) {
 
 // The caller holds h.mutex and has room for the outcome.
 @(private)
-push_outcome :: proc(h: ^Hub, action: Action, code: u8) {
+push_outcome :: proc(h: ^Hub, action: Action, code: u8, desktop := Desktop_Outcome{}) {
+	desktop := desktop
+	if action.desktop != {} {
+		desktop.key = action.desktop
+		if desktop.state == .None {desktop.state = .Refused}
+	}
 	h.outcomes[(h.outcome_first + h.outcome_count) % MAX_ACTIONS] = {
 		ticket  = action.ticket,
 		section = action.section,
 		code    = code,
+		desktop = desktop,
 		key     = action.key,
 	}
 	h.outcome_count += 1
@@ -206,17 +217,20 @@ hub_begin_action :: proc(h: ^Hub) -> (action: Action, ok: bool) {
 	h.queue_first = (h.queue_first + 1) % MAX_ACTIONS
 	h.queued -= 1
 	h.running += 1
+	if action.desktop != {} {h.desktop_running = action.ticket}
 	return action, true
 }
 
-hub_finish_action :: proc(h: ^Hub, action: Action, code: u8) {
+hub_finish_action :: proc(h: ^Hub, action: Action, code: u8, desktop := Desktop_Outcome{}) {
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
 	h.running -= 1
+	if h.desktop_running == action.ticket {h.desktop_running = 0}
+	if h.desktop_input.action.ticket == action.ticket {desktop_input_clear(h)}
 	if action.section >= 0 && action.section < MAX_SECTIONS {h.finished[action.section] = action.ticket}
 	// hub_post keeps room for this; the test only matters for a broken caller.
 	if h.outcome_count >= MAX_ACTIONS {return}
-	push_outcome(h, action, code)
+	push_outcome(h, action, code, desktop)
 }
 
 // The next read of every section is full.

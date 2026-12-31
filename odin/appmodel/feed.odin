@@ -103,6 +103,18 @@ read_complete :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft, 
 act_on :: proc(w: ^Worker, h: ^Hub, action: Action, signal: ^appservice.Signal) {
 	code := CODE_UNSUPPORTED
 	i := action.section
+	if action.desktop != {} {
+		out := Desktop_Outcome{state = .Stale}
+		if action.desktop.stamp == desktop_observe(h.env.desktop) {
+			out.state = .Refused
+			if i in w.open && h.sources[i].desktop_act != nil {
+				out = h.sources[i].desktop_act(w.states[i], action, signal)
+			}
+		}
+		hub_finish_action(h, action, code, out)
+		w.soon += {i}
+		return
+	}
 	if i in w.open && h.sources[i].act != nil {
 		code = h.sources[i].act(w.states[i], action, signal)
 	}

@@ -21,6 +21,8 @@ MAX_PERIOD_MS :: 3_600_000
 // home is borrowed and outlives the hub.
 Env :: struct {
 	home: string,
+	desktop: ^Desktop_Runtime, // lifetime: main owns through service shutdown
+	desktop_hub: ^Hub, // assigned by hub_create when desktop is present
 	local_work: rawptr, // optional, owned by the native executable through source shutdown
 	workflow_authoring: bool, // the native app opts in
 	authoring_hub: ^Hub, // set by hub_create, borrowed by the source
@@ -50,6 +52,7 @@ Action :: struct {
 	key:     u64,
 	value:   [ACTION_VALUE_MAX]u8,
 	value_n: u8,
+	desktop: Desktop_Key,
 }
 
 // Posts a bounded value with the action under the same queue lock as hub_post.
@@ -79,6 +82,7 @@ Outcome :: struct {
 	ticket:  u64,
 	section: int,
 	code:    u8,
+	desktop: Desktop_Outcome,
 	key:     u64,
 }
 
@@ -113,6 +117,7 @@ Source :: struct {
 	open:                  proc(env: Env, a: mem.Allocator) -> (state: rawptr, ok: bool),
 	read:                  proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^Draft, problem: ^Problem) -> Read_Status,
 	act:                   proc(state: rawptr, action: Action, stop: ^appservice.Signal) -> (code: u8), // may be nil
+	desktop_act:           proc(state: rawptr, action: Action, stop: ^appservice.Signal) -> Desktop_Outcome,
 	close:                 proc(state: rawptr),
 	visible_ms, hidden_ms: int, // MIN_PERIOD_MS to MAX_PERIOD_MS
 }
