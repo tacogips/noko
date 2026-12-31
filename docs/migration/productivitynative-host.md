@@ -66,6 +66,12 @@ applicable and repeat them on run and resume.
 | Gmail mailbox change | `--connector-target TARGET` and exactly one of `--allow-modify`, `--allow-delete` or `--allow-labels` for the operation |
 | Gmail ingest | `--allow-import` for `import_message` or `--allow-insert` for `insert_message` |
 
+For a saved Gmail digest, pass `--authorize-launch`, `--connector-grant
+gmail.digest@reader`, and `--connector-store-read` on both run and resume.
+Use the account alias in the saved step. Supply the store-read flag once and
+omit approval and mutation rights. Resume requires the original account login
+that was bound to the run. Replacing the login under the same alias denies reopen.
+
 Calendar reads, including `calendar.free_busy`, and other read and local
 output operations take no apply ID or confirmation digest. Use the existing
 Gmail collect, continuation and draft-create commands with their original

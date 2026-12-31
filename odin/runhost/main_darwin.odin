@@ -116,7 +116,9 @@ process_main :: proc(verb: string, tail: []string, links := statestephost.Route_
 		return 2
 	case .Ok:
 	}
-	req.links = links
+	// The routine catalog callback belongs to the records grant. Native
+	// service requests must reach typed validation without a records route.
+	if req.state {req.links = links}
 	platform.public_native = public_native
 	trace: Trace
 	trace_open(&trace, req, &platform)

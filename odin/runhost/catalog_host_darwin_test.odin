@@ -13,6 +13,8 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import fp "../flowplan"
+import "../routine"
+import statestephost "../statestep/host"
 
 @(private = "file")
 LITERAL :: `{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"go"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
@@ -528,6 +530,7 @@ native_catalog_requires_an_adapter_and_stays_local :: proc(t: ^testing.T) {
 Service_Catalog_Fixture :: struct {
 	selected: ^Fake_Cat,
 	op: fp.Native_Op,
+	binding: [32]u8,
 	fresh_binds, compared_binds, launches: int,
 	ticket: Native_Connector_Dispatch,
 	result: Native_Result,
@@ -546,7 +549,7 @@ service_catalog_bind :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View
 	} else {
 		f.compared_binds += 1
 	}
-	return [32]u8{0 = 7}, true
+	return f.binding, true
 }
 
 @(private = "file")
@@ -557,7 +560,7 @@ service_catalog_dispatch :: proc(ctx: rawptr, d: ^Native_Dispatch, out: []u8, _:
 	f := (^Service_Catalog_Fixture)(ctx)
 	if f.selected.releases == 0 || f.launches != 0 || f.fresh_binds < 2 || d.op != f.op ||
 	   !native_service_dispatch_valid(d) || !d.active(d.live_ctx) || !d.live(d.live_ctx) ||
-	   d.service_binding != ([32]u8{0 = 7}) {
+	   d.service_binding != f.binding {
 		return 0, .Refused
 	}
 	if fp.native_productivity_operation(d.op) {
@@ -615,7 +618,7 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 
 		f := Fake_Cat{source = transmute([]u8)source, coord = coord, revision = ad.revision,
 			instance = ad.instance, release_ok = true}
-		fixture := Service_Catalog_Fixture{selected = &f, op = c.op, result = .Ok}
+		fixture := Service_Catalog_Fixture{selected = &f, op = c.op, binding = {0 = 7}, result = .Ok}
 		// lifetime: execute_catalog releases the selection and joins the worker
 		// before it returns, so the platform and adapter fixtures remain borrowed.
 		cat := fake_host(&f)
@@ -673,6 +676,31 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 		testing.expect_value(t, execute(resume, platform, context.allocator, &out), 0)
 		testing.expect(t, out.kind == .View_Report && out.view.receipt_count == 2 && out.view.receipts[1] == before &&
 			fixture.launches == 1 && fixture.fresh_binds == fresh_binds)
+
+		// The CLI supplies a records callback even for a connector resume.
+		// A typed productivity caller must still be refused if it embeds one.
+		route_calls := 0
+		links := statestephost.Route_Link{ctx = &route_calls, with = proc(ctx: rawptr, _: [16]u8, _: string, _: i64,
+			_: string, _: string, data: rawptr, body: proc(rawptr, ^routine.Link)) {
+			(^int)(ctx)^ += 1
+			body(data, nil)
+		}}
+		if fp.native_productivity_operation(c.op) {
+			mixed := resume
+			mixed.links = links
+			testing.expect_value(t, execute(mixed, platform, context.allocator, &out), 2)
+			testing.expect_value(t, report_code(&out), "usage")
+		}
+		compared := fixture.compared_binds
+		testing.expect_value(t, process_main("resume", args[:n], links, platform.public_native), 0)
+		testing.expect(t, fixture.compared_binds > compared && fixture.fresh_binds == fresh_binds &&
+			fixture.launches == 1 && route_calls == 0)
+		if c.selector == "gmail.digest@reader" {
+			fixture.binding[0] = 8
+			testing.expect_value(t, process_main("resume", args[:n], links, platform.public_native), 1)
+			testing.expect_value(t, process_main("resume", args[:4], links, platform.public_native), 1)
+			testing.expect(t, fixture.launches == 1 && fixture.fresh_binds == fresh_binds && route_calls == 0)
+		}
 		if c.selector == "resend.emails.send@writer" {
 			args[3] = "99"
 			second, valid_second := parse_request("run", args[:n+2])
@@ -680,5 +708,22 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 			testing.expect_value(t, execute_catalog(second, &cat, platform, context.allocator, &out), 1)
 			testing.expect(t, report_code(&out) == "denied" && fixture.launches == 1)
 		}
+	}
+}
+
+@(test)
+gmail_digest_cli_resume_rejects_malformed_grants :: proc(t: ^testing.T) {
+	base := []string{"--store", "/private/store", "--run-id", "98", "--authorize-launch", "--connector-grant", "gmail.digest@reader"}
+	for suffix in ([][]string{
+		{},
+		{"--connector-store-read", "--connector-store-read"},
+		{"--connector-store-read", "--allow-send"},
+		{"--connector-store-read", "--connector-apply", SERVICE_TEST_ID, "--connector-confirm", SERVICE_TEST_CONFIRM},
+		{"--connector-store-read", "--state", "/private/state"},
+	}) {
+		args: [16]string
+		n := copy(args[:], base)
+		n += copy(args[n:], suffix)
+		testing.expect_value(t, process_main("resume", args[:n]), 2)
 	}
 }
