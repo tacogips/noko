@@ -716,6 +716,10 @@ process_main :: proc(tail: []string) -> int {
 		if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}
 		return client_main(tail[1:])
 	}
+	if len(tail) > 0 && tail[0] == "--account-console" && !quota_requested(tail) {
+		if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}
+		return account_main(tail[1:])
+	}
 	request, message := parse(tail)
 	if message != "" {return report(message, 2)}
 	if request.command == .Help {
