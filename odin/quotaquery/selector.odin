@@ -59,3 +59,34 @@ source_of :: proc(source: string) -> q.Source {
 	}
 	return .Invalid
 }
+
+// Recognized historical names with no supported bridge route.
+known_vendor :: proc(vendor: string) -> bool {
+	if vendor_route(vendor) != .Invalid { return true }
+	switch vendor {
+	case "cursor", "cursor-acp", "opencode-acp", "pi-rpc", "cursor-api", "openai", "anthropic", "openrouter":
+		return true
+	}
+	return false
+}
+
+PROTOCOL_VERSION :: "1.0"
+
+HELP :: `Read one profile's subscription quota through a locally authorized bridge.
+
+Usage:
+  noko ai subscription-usage --profile-dir ROOT --profile NAME --vendor V --source S --quota-grant-fd N
+      [--protocol-version 1.0] [--executable EXE]
+  noko ai subscription-usage --help
+
+Supported vendor and source pairs:
+  claude-code oauth       codex wham         codex session
+  gemini status          antigravity status
+  muse-acp allowance     kiro-acp text
+
+The inherited grant pipe authorizes one exact profile, vendor and source.
+--executable asserts the absolute bridge path from that grant.
+A successful poll prints one JSON line. A stale sample retains its measured
+values and reset times. Explicitly poll again for a new measurement.
+Use noko ai quota --help to inspect a supplied response offline.
+`

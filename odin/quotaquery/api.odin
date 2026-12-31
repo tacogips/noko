@@ -95,6 +95,7 @@ Owner :: struct {
 	expiry_ms: u64,
 	phase: Phase,
 	cause: q.Code,
+	acquired: q.Outcome,
 	active: int,
 	closing: bool,
 }
