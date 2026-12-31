@@ -337,16 +337,22 @@ attachment_list :: proc(value: json.Value, a: mem.Allocator) -> ([]Attachment, T
 MAIL_KEYS := [?]string{"from", "to", "cc", "subject", "text", "attachments", "inReplyTo", "references"}
 
 mail_parse :: proc(data: []u8, needs_subject: bool, a: mem.Allocator) -> (Mail, Trouble) {
+	return parse_mail(data, needs_subject, false, a)
+}
+
+@(private)
+parse_mail :: proc(data: []u8, needs_subject, reviewed: bool, a: mem.Allocator) -> (Mail, Trouble) {
 	if !utf8.valid_string(string(data)) {return {}, {.Mail_Json, ""}}
 	_, o, ok := gmail.parse_object(data, MAX_MAIL_FILE, a)
 	if !ok {return {}, {.Mail_Json, ""}}
+	if reviewed && len(o) != 4 {return {}, {.Mail_Json, ""}}
 	// The least unknown key, so that the message does not depend on map order.
 	unknown := ""
 	found_unknown := false
 	for key in o {
 		known := false
 		for name in MAIL_KEYS {
-			if key == name {known = true}
+			if key == name {known = !reviewed || key == "from" || key == "to" || key == "subject" || key == "text"}
 		}
 		if !known && (!found_unknown || key < unknown) {unknown, found_unknown = key, true}
 	}
@@ -390,5 +396,6 @@ mail_parse :: proc(data: []u8, needs_subject: bool, a: mem.Allocator) -> (Mail, 
 		m.references, trouble = string_list(value, "references", valid_message_id, a)
 		if trouble.problem != .None {return {}, trouble}
 	}
+	if reviewed && (len(m.to) != 1 || subject == "" || text == "") {return {}, {.Mail_Json, ""}}
 	return m, {}
 }

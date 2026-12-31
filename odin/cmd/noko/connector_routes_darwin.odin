@@ -57,6 +57,11 @@ register_google_service_cli :: proc "contextless" () {
 	connector_cli_add({spec.FAMILY, google_service_family_help, google_service_family_run})
 }
 
+@(init)
+register_gmail_connector_cli :: proc "contextless" () {
+	connector_cli_add({"gmail", connector_gmail_help, connector_gmail_run})
+}
+
 @(private)
 connector_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || connector_cli_invalid {return 0, false}

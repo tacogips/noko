@@ -267,6 +267,7 @@ Call :: struct {
 	// lifetime: upload_run, which outlives the call.
 	budget:  ^Upload_Budget,
 	mime:    int, // bytes of the message in body, which the budget counts
+	review:  ^Reviewed_Send, // lifetime: the caller through transport.perform
 }
 
 // Whether the budget of an upload still allows this call. A call of no session
@@ -315,8 +316,13 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 		if !permit.asked || !permit.granted {return {}, .Refused, .Denied, true}
 	}
 	if env.client == nil {return {}, .Refused, .Unimplemented, true}
+	if c.review != nil && (c.verb != .Post || c.url != REVIEWED_TARGET || c.sending || c.upload ||
+	   c.budget != nil || permit != {} || env.renew != nil || c.review.admission.allowed == nil) {
+		return {}, .Refused, .Denied, true
+	}
+	attempts := 1 if c.review != nil else 2
 	rejected := false
-	for attempt in 0 ..< 2 {
+	for attempt in 0 ..< attempts {
 		env.http, env.reason = 0, .None
 		if !affordable(c) {return {}, .Refused, .Transport, true}
 		if env.renew != nil {
@@ -333,6 +339,11 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 		limits.connect, limits.idle = 30 * time.Second, 30 * time.Second
 		limits.head, limits.total = limit, limit
 		limits.redirects, limits.attempts = 0, 1
+		if c.review != nil {
+			left := time.tick_diff(time.tick_now(), c.review.deadline)
+			if left <= 0 {return {}, .Refused, .Timeout, true}
+			limits.head, limits.total = min(left, 30 * time.Second), min(left, 30 * time.Second)
+		}
 		req := transport.Request {
 			url        = c.url,
 			headers    = c.headers,
@@ -340,6 +351,7 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 			cancel     = env.cancel,
 			credential = transport.Credential{host = write.authority, header = "Authorization", prefix = "Bearer ", value = env.bearer},
 		}
+		if c.review != nil {req.admission = c.review.admission}
 		switch c.verb {
 		case .Post:   req.method = .POST
 		case .Put:    req.method = .PUT
@@ -359,13 +371,13 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 		if failure.code == .Rate_Limited {env.reason = .Rate}
 		o = outcome_of(failure.code, status, failure.delivery)
 		not_sent := failure.code != .None && failure.delivery == .Not_Sent
-		if status == 401 && attempt == 0 && env.renew != nil && affordable(c) {
+		if status == 401 && c.review == nil && attempt == 0 && env.renew != nil && affordable(c) {
 			transport.response_destroy(&answer)
 			rejected = true
 			continue
 		}
 		when MUTANT == "repeat_unknown" {
-			if o == .Unknown && attempt == 0 && !c.upload && !is_cancelled(env) {
+			if o == .Unknown && c.review == nil && attempt == 0 && !c.upload && !is_cancelled(env) {
 				transport.response_destroy(&answer)
 				continue
 			}

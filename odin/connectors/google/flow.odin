@@ -262,7 +262,7 @@ token_member :: proc(o: json.Object, name: string) -> (string, bool) {
 
 // The answer of the token endpoint. A sign-in also needs refresh_token and
 // scope. out is filled only for Ok.
-token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens, exact_refresh_scope := "") -> Token_Result {
+token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens, exact_refresh_scope := "", match_scope_set := false) -> Token_Result {
 	out^ = {}
 	if status != 200 && status != 400 && status != 401 {return .Service_Failed}
 	doc: Json
@@ -302,7 +302,8 @@ token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens, exact_
 		scope_ok: bool
 		scope, scope_ok = text_member(root, "scope")
 		if !scope_ok || len(scope) > secret.MAX_BYTES {return .Bad_Response}
-		if exact_refresh_scope != "" && scope != exact_refresh_scope {return .Bad_Response}
+		if exact_refresh_scope != "" && scope != exact_refresh_scope &&
+		   (!match_scope_set || !same_refresh_scopes(exact_refresh_scope, scope)) {return .Bad_Response}
 		for i in 0 ..< len(scope) {
 			if scope[i] < 0x20 || scope[i] > 0x7e {return .Bad_Response}
 		}
@@ -322,6 +323,21 @@ token_parse :: proc(status: int, body: []u8, sign_in: bool, out: ^Tokens, exact_
 	}
 	out.expires_in = i64(seconds)
 	return .Ok
+}
+
+// The opted-in workflow caller has already checked the exact stored scope
+// set. A server may reorder the words but may not add, drop or duplicate one.
+@(private)
+same_refresh_scopes :: proc(expected, supplied: string) -> bool {
+	if len(expected) != len(supplied) {return false}
+	left, right := expected, supplied
+	for word in strings.split_iterator(&left, " ") {
+		if word == "" || !has_scope(supplied, word) {return false}
+	}
+	for word in strings.split_iterator(&right, " ") {
+		if word == "" || !has_scope(expected, word) {return false}
+	}
+	return true
 }
 
 // What a sign-in saw of the record when it began.

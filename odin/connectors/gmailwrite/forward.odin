@@ -373,7 +373,7 @@ put_quoted :: proc(w: ^Writer, text, from, date, subject, original: string) {
 
 // Memory for what forward_apply only passes through: header values, decoded
 // parts and words. Nothing is freed until scrub_destroy, which zeroes every
-// block before it goes back. It does not resize, which forward_apply never asks.
+// block before it goes back. A resize keeps the previous block for wiping.
 @(private)
 Scrub :: struct {
 	backing: mem.Allocator,
@@ -387,13 +387,17 @@ scrub_allocator :: proc(s: ^Scrub) -> mem.Allocator {
 	procedure :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 		s := (^Scrub)(data)
 		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
+		case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 			if size == 0 {return nil, nil}
 			block, made := mem.alloc_bytes(size, alignment, s.backing, loc)
 			if made != nil {return nil, made}
 			if _, err := append(&s.blocks, block); err != nil {
 				delete(block, s.backing)
 				return nil, .Out_Of_Memory
+			}
+			if old_memory != nil && old_size > 0 {
+				memcpy_size := min(old_size, size)
+				copy(block[:memcpy_size], (cast([^]u8)old_memory)[:memcpy_size])
 			}
 			return block, nil
 		case .Free:

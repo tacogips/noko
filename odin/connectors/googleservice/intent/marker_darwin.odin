@@ -3,15 +3,10 @@ package google_service_intent
 import "core:c"
 import "core:sys/posix"
 
-foreign import libc "system:c"
+import files "../../intentstore"
 
-@(default_calling_convention = "c")
-foreign libc {
-	@(private, link_name = "acl_get_fd_np")
-	marker_acl_get :: proc(fd: posix.FD, kind: c.int) -> rawptr ---
-	@(private, link_name = "acl_free")
-	marker_acl_free :: proc(acl: rawptr) -> c.int ---
-}
+@(private)
+private_marker_dir :: proc(dir: posix.FD) -> bool {return files.private_directory(dir)}
 
 @(private)
 marker_name :: proc(id: ID, name: ^[42]u8) -> bool {
@@ -24,21 +19,6 @@ marker_name :: proc(id: ID, name: ^[42]u8) -> bool {
 	copy(name[32:], ".consumed")
 	name[41] = 0
 	return true
-}
-
-@(private)
-private_marker_dir :: proc(dir: posix.FD) -> bool {
-	info: posix.stat_t
-	if dir < 0 || posix.fstat(dir, &info) != .OK ||
-	   u32(transmute(posix._mode_t)info.st_mode) != 0o040700 || info.st_uid != posix.geteuid() {
-		return false
-	}
-	acl := marker_acl_get(dir, 0x100) // ACL_TYPE_EXTENDED
-	if acl != nil {
-		marker_acl_free(acl)
-		return false
-	}
-	return posix.errno() == .ENOENT
 }
 
 // dir is borrowed from the caller's verified, anchored private application
@@ -68,23 +48,10 @@ consume_at :: proc(dir: posix.FD, id: ID, digest: Digest) -> Consumption {
 		return .Uncertain
 	}
 	bytes := digest
-	written := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && marker_write(fd, bytes[:])
+	written := posix.fchmod(fd, {.IRUSR, .IWUSR}) == .OK && files.write_all(fd, bytes[:])
 	full_sync := transmute(posix.FCNTL_Cmd)i32(51) // Darwin F_FULLFSYNC
 	synced := written && posix.fcntl(fd, full_sync, c.int(0)) == 0
 	closed := posix.close(fd)
 	if !synced || closed != .OK {return .Uncertain}
 	return .Durable if posix.fsync(dir) == .OK else .Uncertain
-}
-
-@(private)
-marker_write :: proc(fd: posix.FD, data: []u8) -> bool {
-	written := 0
-	for written < len(data) {
-		rest := data[written:]
-		count := posix.write(fd, raw_data(rest), uint(len(rest)))
-		if count < 0 && posix.errno() == .EINTR {continue}
-		if count <= 0 || count > len(rest) {return false}
-		written += int(count)
-	}
-	return true
 }

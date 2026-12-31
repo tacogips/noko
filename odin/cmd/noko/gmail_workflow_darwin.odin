@@ -14,17 +14,14 @@ import transport "../../connectors/transport"
 import fp "../../flowplan"
 import rh "../../runhost"
 
-// The collection and draft slices provide these compile-time callbacks.
-// Both launch and recovery compose this same adapter.
+// Launch and recovery must install the same providers and grant checks.
 @(private)
 gmail_workflow_adapter :: proc() -> rh.Native_Gmail_Adapter {
-	adapter := rh.Native_Gmail_Adapter{accepts = gmail_workflow_accepts, binding = gmail_workflow_binding}
-	adapter.collect = gmail_workflow_collect
-	when #defined(gmail_workflow_draft_approval) && #defined(gmail_workflow_draft) {
-		adapter.approval = gmail_workflow_draft_approval
-		adapter.draft = gmail_workflow_draft
+	return {
+		accepts = gmail_workflow_accepts, binding = gmail_workflow_binding,
+		collect = gmail_workflow_collect,
+		approval = gmail_workflow_draft_approval, draft = gmail_workflow_draft,
 	}
-	return adapter
 }
 
 @(private)
@@ -43,7 +40,11 @@ gmail_workflow_registry :: proc(family_id, operation, scope: string, effect: reg
 gmail_workflow_accepts :: proc(_: rawptr, op: fp.Native_Op, view: fp.Gmail_View) -> bool {
 	if !fp.gmail_view_valid(op, view) {return false}
 	if op == .Gmail_Draft_Create {
-		return gmail_workflow_registry("gmail-write", "draft_create", rh.GMAIL_COMPOSE_SCOPE, .Write)
+		role, defined := google.scopes_for({.Gmail, .Draft})
+		return defined && len(role) == 2 &&
+		       (role[0] == rh.GMAIL_READER_SCOPE && role[1] == rh.GMAIL_COMPOSE_SCOPE ||
+		        role[1] == rh.GMAIL_READER_SCOPE && role[0] == rh.GMAIL_COMPOSE_SCOPE) &&
+		       gmail_workflow_registry("gmail-write", "draft_create", rh.GMAIL_COMPOSE_SCOPE, .Write)
 	}
 	name := "collect" if op == .Gmail_Collect else "resume"
 	return gmail_workflow_registry("gmail", name, rh.GMAIL_READER_SCOPE, .Read) &&
@@ -210,6 +211,7 @@ gmail_workflow_lease_at :: proc(home: string, work: ^rh.Native_Gmail_Work, clien
 		cancel = (^transport.Cancel)(work.cancel), deadline = work.deadline,
 		admission = {&policy, gmail_workflow_refresh_allowed}, ctx = &policy,
 		exact_refresh_scope = rh.GMAIL_READER_SCOPE if work.view.operation != .Gmail_Draft_Create else "",
+		refresh_exact_scope_set = work.view.operation == .Gmail_Draft_Create,
 	}
 	pick := google.acquisition(&env, work.view.account, rejected)
 	pick.bound = auth.Login(work.binding.login)

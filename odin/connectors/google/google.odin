@@ -88,6 +88,9 @@ Env :: struct {
 	deadline: time.Tick,
 	// When set, a refresh may omit scope but may not change this exact set.
 	exact_refresh_scope: string,
+	// Reviewed workflows require a refresh response's optional scope field
+	// to preserve the exact scope set of the bound record.
+	refresh_exact_scope_set: bool,
 	now:    proc(ctx: rawptr) -> i64, // Unix seconds
 	open:   proc(ctx: rawptr, url: string) -> bool, // opens the browser; replaced by tests
 	say:    proc(ctx: rawptr, line: string), // one line for the user, without secrets
@@ -661,6 +664,8 @@ refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth
 			return .Failed
 		}
 		exact_scope = g.scopes
+	} else if env.refresh_exact_scope_set {
+		exact_scope = g.scopes
 	}
 	buffer, err := make([]u8, FORM_LIMIT)
 	if err != nil {
@@ -692,7 +697,7 @@ refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth
 	}
 	tokens: Tokens
 	defer tokens_destroy(&tokens)
-	env.detail = token_parse(answer.status, answer.body, false, &tokens, exact_refresh_scope = exact_scope)
+	env.detail = token_parse(answer.status, answer.body, false, &tokens, exact_refresh_scope = exact_scope, match_scope_set = env.refresh_exact_scope_set)
 	#partial switch env.detail {
 	case .Ok:
 	case .Grant_Refused:
