@@ -273,6 +273,17 @@ def check_workflow(binary, home):
         assert not (home / ".noko").exists()
 
 
+def load_inventory(path):
+    inventory = json.loads(path.read_text())
+    assert set(inventory) == set(READS)
+    for entry in inventory.values():
+        assert set(entry) == {"executable", "schemaOnly"}
+        for names in entry.values():
+            assert isinstance(names, list) and len(set(names)) == len(names)
+        assert not set(entry["executable"]).intersection(entry["schemaOnly"])
+    return inventory
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=lambda name: Path(name).resolve(strict=True))
@@ -280,13 +291,7 @@ def main():
                         help="pre-social binary for byte comparisons")
     parser.add_argument("--inventory", type=Path, help="independently authored full family inventory")
     args = parser.parse_args()
-    inventory = json.loads(args.inventory.read_text()) if args.inventory else None
-    if inventory is not None:
-        assert set(inventory) == set(READS)
-        for entry in inventory.values():
-            assert set(entry) == {"executable", "schemaOnly"}
-            assert len(set(entry["executable"])) == len(entry["executable"])
-            assert not set(entry["executable"]).intersection(entry["schemaOnly"])
+    inventory = load_inventory(args.inventory) if args.inventory else None
     with tempfile.TemporaryDirectory(prefix="social-discovery-") as scratch:
         home = Path(scratch).resolve()
         baseline = CLI(args.baseline, home) if args.baseline else None
