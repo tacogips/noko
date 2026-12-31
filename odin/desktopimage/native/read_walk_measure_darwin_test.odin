@@ -149,6 +149,23 @@ read_walk_measure_native_independent_copy :: proc(t: ^testing.T) {
 		pin := &o._copy._nodes[slot]
 		testing.expect(t, node.open && node.fd != pin.fd && held_tree_stable(node.stat, pin.stat))
 	}
+	// Stat the independently held roots instead of deriving the expected
+	// result from the creation pins or the walker's cached stats.
+	roots: [Source_Copy_Slot]dd.Root_ID
+	for slot in ([?]Source_Copy_Slot{.Candidate, .Source, .App}) {
+		stat: posix.stat_t
+		if !testing.expect_value(t, posix.fstat(nodes[slot].fd, &stat), .OK) do return
+		roots[slot] = {u64(u32(stat.st_dev)), u64(stat.st_ino)}
+	}
+	candidate_root, source_root, app_root := roots[.Candidate], roots[.Source], roots[.App]
+	named_app: posix.stat_t
+	if !testing.expect_value(t, posix.fstatat(nodes[.Source].fd, dd.BUNDLE_NAME, &named_app, {.SYMLINK_NOFOLLOW}), .OK) {
+		return
+	}
+	testing.expect_value(t, app_root, dd.Root_ID{u64(u32(named_app.st_dev)), u64(named_app.st_ino)})
+	testing.expect_value(t, candidate_root, o._copy._tree.root_id)
+	testing.expect_value(t, source_root, o._copy._tree.enclosing_pin.identity.id)
+	testing.expect(t, candidate_root != source_root)
 	testing.expect_value(t, source_walk_recheck_checked(&c, &o._copy, &nodes), engine_ok())
 	testing.expect_value(t, s.currents, len(nodes) + 2)
 	testing.expect(t, c.units > units)
@@ -156,7 +173,9 @@ read_walk_measure_native_independent_copy :: proc(t: ^testing.T) {
 	result, files, out := source_walk_measure_checked(&c, &o, &nodes)
 	defer testing.expect_value(t, source_walk_release_files(&files), dd.Error.None)
 	if !testing.expect_value(t, out, engine_ok()) do return
-	testing.expect_value(t, result.root, o._copy._tree.root_id)
+	// The stage-copy root is the app later passed to signing.
+	testing.expect_value(t, result.root, app_root)
+	testing.expect(t, result.root != source_root && result.root != candidate_root)
 	testing.expect(t, result.members == f.stage.members)
 	// Two rechecks per file, six original 1 MiB currents, then the
 	// final complete recheck.
