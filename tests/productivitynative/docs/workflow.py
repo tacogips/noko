@@ -526,6 +526,65 @@ def interruption(j):
         assert j.count() == (before + 1, oauth)
 
 
+def read_result_bounds(j):
+    # The connector adds a newline to the JSON body before enforcing the saved result limit.
+    empty = b'{"documentId":"D1","padding":""}'
+    padding = b"x" * (65_535 - len(empty))
+    exact = empty[:-2] + padding + b'"}'
+    oversized = empty[:-2] + padding + b'y"}'
+    assert len(exact + b"\n") == 65_536
+    assert len(oversized + b"\n") == 65_537
+    read = "document_get"
+    grant = rights(read, "reader")
+    target = "/v1/documents/D1"
+    snapshot = j.register("result-doc", selection(read, "reader", **{"document-id": "D1"}))
+
+    j.api_action = lambda _: reply(body=exact)
+    before, oauth = j.count()
+    j.run(98, grant, snapshot=snapshot)
+    j.wire(before, "GET", target, b"")
+    assert j.count() == (before + 1, oauth)
+    assert j.results(98) == [exact + b"\n"]
+
+    # The direct path confirms that the same provider reply is usable JSON and
+    # yields all 65,537 bytes before the saved workflow's publication check.
+    j.api_action = lambda _: reply(body=oversized)
+    before, oauth = j.count()
+    direct = j.driver_call("run", args=["document", "get", "--account", "reader", "--document-id", "D1"])
+    assert direct == oversized + b"\n"
+    j.wire(before, "GET", target, b"")
+    assert j.count() == (before + 1, oauth)
+
+    before, oauth = j.count()
+    failed = j.run(99, grant, snapshot=snapshot, expected="observe")
+    j.wire(before, "GET", target, b"")
+    assert j.count() == (before + 1, oauth)
+    # Runhost can store failure evidence under r-*. Require its exact bytes so
+    # any provider payload, prefix or extra blob still fails this check.
+    marker = b'{"reason":"service_workflow_failed"}'
+    assert j.results(99) == [marker]
+    assert failed.returncode == 1 and b"x" * 32 not in failed.stdout + failed.stderr
+    status = json.loads(j.run(99, [], verb="status"))
+    literal, effect = status["receipts"]
+    assert literal["key"][1] == "0" and literal["disposition"] == "success"
+    assert effect["key"][1] == "1" and effect["disposition"] == "failure"
+    assert effect["failure"] == "failed" and effect["output"] is None
+    assert status["terminal"]["cause"] == "failed" and status["terminal"]["sink"] is None
+    reported = json.loads(failed.stdout)
+    assert reported["receipts"] == status["receipts"] and reported["terminal"] == status["terminal"]
+
+    j.api_action = lambda _: reply(body=DOC_RESULT)
+    resumed = j.run(99, grant, verb="resume", expected="observe")
+    assert resumed.returncode == 1 and b"x" * 32 not in resumed.stdout + resumed.stderr
+    reopened = json.loads(resumed.stdout)
+    assert reopened["receipts"] == status["receipts"] and reopened["terminal"] == status["terminal"]
+    assert j.results(99) == [marker] and j.count() == (before + 1, oauth)
+
+    j.run(104, grant, snapshot=snapshot)
+    j.wire(before + 1, "GET", target, b"")
+    assert j.results(104) == [DOC_RESULT + b"\n"] and j.count() == (before + 2, oauth)
+
+
 def failure_and_renewal(j):
     op = "document_create"
     snapshot = j.register("faults-doc", selection(op, "writer", title="Change"))
@@ -548,16 +607,7 @@ def failure_and_renewal(j):
         j.run(rid + 1, grant, snapshot=snapshot, expected="denied")
         assert j.count() == (before + 1, oauth)
 
-    # A complete 65,536-byte result includes the connector's final newline.
-    exact = b'{"padding":"' + b"x" * (65_535 - len(b'{"padding":""}')) + b'"}'
-    read = "document_get"
-    read_snapshot = j.register("result-doc", selection(read, "reader", **{"document-id": "D1"}))
-    j.api_action = lambda _: reply(body=exact)
-    j.run(98, rights(read, "reader"), snapshot=read_snapshot)
-    assert j.results(98) == [exact + b"\n"]
-    j.api_action = lambda _: reply(body=exact[:-2] + b'x"}')
-    j.run(99, rights(read, "reader"), snapshot=read_snapshot, expected="observe")
-    assert not j.results(99)
+    read_result_bounds(j)
 
     # One definitive 401 permits a bound renewal with byte-identical submission.
     before, oauth = j.count()
