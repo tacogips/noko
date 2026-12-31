@@ -8,15 +8,53 @@ import "core:time"
 import "../approot"
 
 @(private)
-attach_owner :: proc(o: ^Desktop_Owner, deadline: time.Tick) -> Desktop_Election {
+attach_owner :: proc(o: ^Desktop_Owner, deadline: time.Tick, obs: $O, trials: $T) -> Desktop_Election {
+	when O != Owner_Unobserved {
+		owner_note_entry(obs, &obs.attach_open)
+		obs.attach_open.operand = i64(o.dir)
+		obs.attach_deadline = deadline._nsec
+	}
 	client := open_lock(o.dir, OPEN_LOCK)
+	when O != Owner_Unobserved {
+		obs.attach_open.value = client
+		owner_note_done(obs, &obs.attach_open)
+	}
 	if client < 0 {return .Refused}
-	defer {if posix.close(client) != .OK {o.fault = true}}
+	defer {
+		when O != Owner_Unobserved {
+			owner_note_entry(obs, &obs.attach_close)
+			obs.attach_close.operand = i64(client)
+		}
+		closed := posix.close(client) == .OK
+		if !closed {o.fault = true}
+		when O != Owner_Unobserved {
+			obs.attach_close.value = closed
+			owner_note_done(obs, &obs.attach_close)
+		}
+	}
 	held := false
 	request: Rendezvous
 	for {
-		done, election, echo := attach_attempt(o, client, deadline, &held, &request, Owner_Unobserved{})
-		if echo.nonce != {} {return attach_confirm(o, request, echo, Owner_Unobserved{})}
+		done: bool
+		election: Desktop_Election
+		echo: Rendezvous
+		when O == Owner_Unobserved {
+			done, election, echo = attach_attempt(o, client, deadline, &held, &request, obs)
+			if echo.nonce != {} {return attach_confirm(o, request, echo, obs)}
+		} else {
+			index := obs.attach_count
+			if index < len(trials) {
+				trial := &trials[index]
+				obs.attach_count += 1
+				done, election, echo = attach_attempt(o, client, deadline, &held, &request, trial)
+				if echo.nonce != {} {return attach_confirm(o, request, echo, trial)}
+			} else {
+				// Observation capacity cannot change the real continuation.
+				obs.duplicate = true
+				done, election, echo = attach_attempt(o, client, deadline, &held, &request, Owner_Unobserved{})
+				if echo.nonce != {} {return attach_confirm(o, request, echo, Owner_Unobserved{})}
+			}
+		}
 		if done {return election}
 		time.sleep(15 * time.Millisecond)
 	}
@@ -231,7 +269,7 @@ owner_note_done :: proc(obs: $O, slot: $S) {
 }
 
 @(private)
-owner_open :: proc(home: string, a: mem.Allocator, obs: $O) -> (^Desktop_Owner, Desktop_Election) {
+owner_open :: proc(home: string, a: mem.Allocator, obs: $O, trials: $T) -> (^Desktop_Owner, Desktop_Election) {
 	when O != Owner_Unobserved {owner_note_entry(obs, &obs.allocation)}
 	o, err := new(Desktop_Owner, a)
 	when O != Owner_Unobserved {
@@ -311,7 +349,8 @@ owner_open :: proc(home: string, a: mem.Allocator, obs: $O) -> (^Desktop_Owner, 
 	}
 	if locked != 0 {
 		if !busy {return nil, .Refused}
-		out := attach_owner(o, time.tick_add(time.tick_now(), OPEN_LIMIT))
+		out := attach_owner(o, time.tick_add(time.tick_now(), OPEN_LIMIT), obs, trials)
+		when O != Owner_Unobserved {obs.attach_outcome = out}
 		if out != .Elected {
 			closed: bool
 			when O == Owner_Unobserved {closed = owner_close(o, obs, obs)}
@@ -369,12 +408,9 @@ owner_open :: proc(home: string, a: mem.Allocator, obs: $O) -> (^Desktop_Owner, 
 	}
 	for name, occurrence in ([2]cstring{OPEN_FILE, OPEN_LOCK}) {
 		_ = occurrence
-		when O != Owner_Unobserved {owner_note_entry(obs, &obs.open_check[occurrence])}
-		found := file_at(o.dir, name, &st)
-		when O != Owner_Unobserved {
-			obs.open_check[occurrence].value = found
-			owner_note_done(obs, &obs.open_check[occurrence])
-		}
+		found: File_State
+		when O == Owner_Unobserved {found = file_at(o.dir, name, &st)}
+		else {found = owner_check_election_name(o.dir, name, &st, obs, occurrence)}
 		if found == .Unsafe {return nil, .Refused}
 	}
 	crypto.rand_bytes(o.owner_id[:])
@@ -403,6 +439,17 @@ owner_open :: proc(home: string, a: mem.Allocator, obs: $O) -> (^Desktop_Owner, 
 		obs.transferred = obs.order
 	}
 	return o, state
+}
+
+@(private)
+owner_check_election_name :: proc(dir: posix.FD, name: cstring, st: ^posix.stat_t, obs: $O, occurrence: int) -> File_State {
+	slot := &obs.open_check[occurrence]
+	owner_note_entry(obs, slot)
+	obs.open_operands[occurrence].dir, obs.open_operands[occurrence].name = dir, owner_name_bytes(name)
+	found := file_at(dir, name, st)
+	slot.value = found
+	owner_note_done(obs, slot)
+	return found
 }
 
 @(private)

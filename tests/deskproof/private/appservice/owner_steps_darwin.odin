@@ -1,10 +1,14 @@
 #+build darwin
 package appservice
 
+import "core:fmt"
+import "core:mem"
 import "core:os"
+import "base:runtime"
 import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import approot "../approot"
 import lc "../localconfig"
@@ -93,11 +97,17 @@ Owner_Election :: struct {
 	run_open, lock_open: Owner_Call(posix.FD),
 	flock: Owner_Call(i32),
 	busy: bool,
+	attach_count: int,
+	attach_open: Owner_Call(posix.FD),
+	attach_close: Owner_Call(bool),
+	attach_outcome: Desktop_Election,
+	attach_deadline: i64,
 	prior: Owner_Call(Rendezvous),
 	prior_record: Owner_Read,
 	root_pins, lock_pins: [2]Desktop_Pin,
 	retire: [3]Owner_Retirement,
 	open_check: [2]Owner_Call(File_State),
+	open_operands: [2]Owner_Operand,
 	owner_id, incarnation: [32]u8,
 	draw_owner, draw_incarnation, transferred: u32,
 	close: Owner_Close,
@@ -186,6 +196,12 @@ Owner_Step :: struct {
 }
 
 @(private)
+Owner_Client_Trial :: struct {
+	cut: Owner_Cut,
+	result: Owner_Result,
+}
+
+@(private)
 Owner_History :: struct {
 	home, profiles: string,
 	profile_path: [approot.MAX_PATH]u8,
@@ -210,6 +226,10 @@ Owner_History :: struct {
 	captured: Desktop_Stamp,
 	probe: Owner_Cut,
 	election: Owner_Election,
+	client_trials: [dynamic]Owner_Client_Trial,
+	attach_trials: []Owner_Cut,
+	client_terminal: bool,
+	client_head: Owner_Result,
 }
 
 @(private)
@@ -273,6 +293,10 @@ owner_drop :: proc(h: ^Owner_History) -> bool {
 
 @(private)
 owner_cleanup :: proc(h: ^Owner_History) -> (errors, live: u32) {
+	delete(h.client_trials)
+	h.client_trials = {}
+	delete(h.attach_trials)
+	h.attach_trials = nil
 	if !owner_drop(h) {
 		errors += 1
 		for fd in h.probe.drop.fds {
@@ -408,7 +432,15 @@ owner_lock :: proc(h: ^Owner_History, who: u64) -> Owner_Step {
 	}
 	before, read_before := owner_names(h)
 	if !read_before {return {status = .Failed, field = .Chain}}
-	o, elected := owner_open(h.home, context.allocator, &h.election)
+	if h.attach_trials == nil {
+		// A real continuation waits 15 ms under one five-second deadline.
+		// Overflow is still checked inside the observer without changing Open.
+		capacity :: int(OPEN_LIMIT / (15 * time.Millisecond)) + 3
+		trials, err := make([]Owner_Cut, capacity)
+		if err != nil {return {status = .Failed, field = .Setup}}
+		h.attach_trials = trials
+	}
+	o, elected := owner_open(h.home, context.allocator, &h.election, h.attach_trials)
 	h.o = o
 	after, read_after := owner_names(h)
 	if !read_after {return {status = .Failed, field = .Chain}}
@@ -776,6 +808,7 @@ owner_probe_client :: proc(h: ^Owner_History, deadline: time.Tick,
 
 @(private)
 owner_client_step :: proc(h: ^Owner_History, nonce: i64) -> Owner_Step {
+	if h.client_terminal {return {status = .Unavailable, field = .Client}}
 	if h.serial < 0 || h.submission == {} {return {status = .Failed, field = .Client}}
 	reply, state := read_rendezvous(h.dir, REPLY_FILE, 3)
 	if state != .Private {return {status = .Failed, field = .Client}}
@@ -783,20 +816,29 @@ owner_client_step :: proc(h: ^Owner_History, nonce: i64) -> Owner_Step {
 	request.nonce[0] = u8(nonce)
 	deadline := time.Tick{_nsec = h.submission.expiry}
 	result, ok := owner_probe_client(h, deadline, &request, &h.probe)
-	// Keep the first Waiting; each subsequent call gets new slots. A
-	// physical probe ends before sleeping, a logical caller must terminate.
+	h.client_head = result
+	stored := true
 	for ok && !h.physical && result == .Waiting {
 		time.sleep(15 * time.Millisecond)
-		retry: Owner_Cut
-		result, ok = owner_probe_client(h, deadline, &request, &retry)
+		retry: Owner_Client_Trial
+		result, ok = owner_probe_client(h, deadline, &request, &retry.cut)
+		retry.result = result
+		if stored {
+			_, err := append(&h.client_trials, retry)
+			stored = err == nil
+		}
 	}
-	if !ok {return {status = .Failed, field = .Cleanup}}
-	h.logical_read = !h.physical
+	if !ok || !stored {return {status = .Failed, field = .Client}}
+	h.client_terminal = result != .Waiting
+	if !h.physical {h.logical_read = true}
 	return {status = .Observed, field = .None, result = result, arg = nonce, input = reply}
 }
 
 @(private)
 owner_dispatch :: proc(h: ^Owner_History, op: Owner_Op, arg: i64) -> Owner_Step {
+	clear(&h.client_trials)
+	h.client_head = .None
+	for i in 0 ..< h.election.attach_count {h.attach_trials[i] = {}}
 	h.probe = {}
 	h.election = {}
 	o := h.o
@@ -1202,6 +1244,19 @@ owner_put_retirement :: proc(cur: ^link.Cursor, site: u16, r: ^Owner_Retirement)
 }
 
 @(private)
+owner_put_record_meta :: proc(cur: ^link.Cursor, meta: ^posix.stat_t) {
+	owner_put_pin(cur, pin_of(meta))
+	link.put_be(cur, u32(transmute(posix._mode_t)meta.st_mode))
+	link.put_be(cur, u32(meta.st_uid))
+	link.put_be(cur, u32(meta.st_nlink))
+	link.put_i64(cur, i64(meta.st_size))
+	link.put_i64(cur, i64(meta.st_ctim.tv_sec))
+	link.put_i64(cur, i64(meta.st_ctim.tv_nsec))
+	link.put_i64(cur, i64(meta.st_mtim.tv_sec))
+	link.put_i64(cur, i64(meta.st_mtim.tv_nsec))
+}
+
+@(private)
 owner_put_read :: proc(cur: ^link.Cursor, site: u16, r: ^Owner_Read) {
 	owner_put_site(cur, site, r.entry, r.completed)
 	if r.entry == 0 {return}
@@ -1211,16 +1266,14 @@ owner_put_read :: proc(cur: ^link.Cursor, site: u16, r: ^Owner_Read) {
 	link.put_i64(cur, i64(r.fd))
 	link.put_i64(cur, r.open_error)
 	owner_put_call(cur, site+1, r.checked)
-	owner_put_pin(cur, pin_of(&r.before))
-	link.put_i64(cur, i64(r.before.st_size))
+	owner_put_record_meta(cur, &r.before)
 	owner_put_call(cur, site+2, r.size_ok)
 	link.put_i64(cur, i64(r.total))
 	link.put_i64(cur, i64(r.attempts))
 	if r.total < 0 || r.total > len(r.image) {cur.bad = true; return}
 	link.put_bytes(cur, r.image[:r.total])
 	owner_put_call(cur, site+3, r.post_checked)
-	owner_put_pin(cur, pin_of(&r.after))
-	link.put_i64(cur, i64(r.after.st_size))
+	owner_put_record_meta(cur, &r.after)
 	owner_put_call(cur, site+4, r.stable)
 	owner_put_call(cur, site+5, r.closed)
 	link.put_be(cur, u8(r.raw_status)+1)
@@ -1348,6 +1401,10 @@ owner_put_witness :: proc(cur: ^link.Cursor, h: ^Owner_History, live: Owner_Serv
 	owner_put_call(cur, 113, e.lock_match)
 	owner_put_call(cur, 114, e.selection)
 	link.put_bool(cur, e.busy)
+	owner_put_call(cur, 128, e.attach_open)
+	owner_put_call(cur, 129, e.attach_close)
+	link.put_i64(cur, e.attach_deadline)
+	link.put_be(cur, u8(e.attach_outcome)+1)
 	for pin in e.root_pins {owner_put_pin(cur, pin)}
 	for pin in e.lock_pins {owner_put_pin(cur, pin)}
 	link.put_be(cur, e.draw_owner)
@@ -1363,7 +1420,10 @@ owner_put_witness :: proc(cur: ^link.Cursor, h: ^Owner_History, live: Owner_Serv
 	for file in names {owner_put_file(cur, file)}
 	owner_put_read(cur, 201, &e.prior_record)
 	for &slot, n in e.retire {owner_put_retirement(cur, 210+4*u16(n), &slot)}
-	for slot, n in e.open_check {owner_put_call(cur, 222+u16(n), slot)}
+	for slot, n in e.open_check {
+		owner_put_call(cur, 222+u16(n), slot)
+		if slot.entry != 0 {owner_put_operand(cur, e.open_operands[n])}
+	}
 
 	// Group 3. Private poll regions and actual exit.
 	link.put_be(cur, u16(3))
@@ -1440,6 +1500,30 @@ owner_put_witness :: proc(cur: ^link.Cursor, h: ^Owner_History, live: Owner_Serv
 
 	// Group 5. Client observations distinguish lookup from test setup.
 	link.put_be(cur, u16(5))
+	link.put_be(cur, u16(h.client_head))
+	owner_put_client(cur, c)
+	owner_put_write(cur, 553, &c.fixture_submit)
+	if u64(len(h.client_trials)) > u64(max(u32)) {return false}
+	link.put_be(cur, u32(len(h.client_trials)))
+	for &trial in h.client_trials {
+		if trial.cut.duplicate {return false}
+		link.put_be(cur, u16(trial.result))
+		link.put_be(cur, trial.cut.order)
+		owner_put_client(cur, &trial.cut)
+	}
+	if e.attach_count < 0 || e.attach_count > len(h.attach_trials) {return false}
+	link.put_be(cur, u32(e.attach_count))
+	for i in 0 ..< e.attach_count {
+		trial := &h.attach_trials[i]
+		if trial.duplicate {return false}
+		link.put_be(cur, trial.order)
+		owner_put_client(cur, trial)
+	}
+	return !cur.bad
+}
+
+@(private)
+owner_put_client :: proc(cur: ^link.Cursor, c: ^Owner_Cut) {
 	owner_put_call(cur, 501, c.client_deadline)
 	owner_put_call(cur, 502, c.client_chain)
 	owner_put_call(cur, 503, c.client_app_lock)
@@ -1458,8 +1542,6 @@ owner_put_witness :: proc(cur: ^link.Cursor, h: ^Owner_History, live: Owner_Serv
 	owner_put_read(cur, 527, &c.client_reply_image)
 	owner_put_read(cur, 534, &c.client_confirm_image)
 	owner_put_write(cur, 541, &c.client_write)
-	owner_put_write(cur, 553, &c.fixture_submit)
-	return !cur.bad
 }
 
 @(private)
@@ -1571,7 +1653,13 @@ deskproof_serve :: proc() -> bool {
 	if !owner_home(&server, &home) {return false}
 	h := owner_history(owner_path_text(&home), id.start == .Physical)
 	cleaned := false
-	defer if !cleaned {_, _ = owner_cleanup(&h)}
+	defer if !cleaned {
+		errors, live := owner_cleanup(&h)
+		if errors != 0 || live != 0 {fmt.eprintln("owner abort cleanup", errors, live)}
+	}
+	response, allocated := make([]u8, link.MAX_BODY)
+	if allocated != nil {return false}
+	defer delete(response)
 	previous: Owner_Projection
 	for {
 		req, err := link.next(&server)
@@ -1616,8 +1704,7 @@ deskproof_serve :: proc() -> bool {
 			step = {status = .Failed, field = .Setup}
 		}
 		if step.status == .Observed {
-			reply: [32 * 1024]u8
-			cur := link.Cursor{data = reply[:]}
+			cur := link.Cursor{data = response}
 			names, measured := owner_names(&h)
 			post, live, projected := owner_project(&h, names)
 			input, input_ok := owner_request_symbol(&h, step.input)
@@ -1636,15 +1723,16 @@ deskproof_serve :: proc() -> bool {
 				link.put_bool(&cur, step.called)
 				owner_put_projection(&cur, post)
 				if owner_put_witness(&cur, &h, live, names) {
-					if link.reply(&server, reply[:cur.offset]) != .None {return false}
+					if link.reply(&server, response[:cur.offset]) != .None {return false}
 					previous = post
 					continue
 				}
 			}
 			step = {status = .Failed, field = .Chain}
 		}
-		errors, _ := owner_cleanup(&h)
+		errors, live := owner_cleanup(&h)
 		cleaned = true
+		if live != 0 {fmt.eprintln("owner uncertain releases", live)}
 		owner_send_failure(&server, req, step.status, step.field, errors)
 		return false
 	}
@@ -1865,4 +1953,345 @@ deskproof_owner_split_stale_open_preserves_wire :: proc(t: ^testing.T) {
 		h.probe.process_retire.value && h.probe.claim_live.entry == 0) {return}
 	step = owner_dispatch(&h, .Deliver, 1)
 	testing.expect(t, step.result == .Refused && !step.called && h.o.pending == {} && h.o.accepted == {})
+}
+
+@(private)
+Election_Control :: enum {
+	Missing, Private, Wrong_Root, Wrong_Lock, Malformed, Unsafe_Ready, Unsafe_Process, Unsafe_Reply,
+	Unsafe_Open, Unsafe_Serial, Selection_Fails,
+}
+
+@(private)
+owner_election_fixture :: proc(h: ^Owner_History, control: Election_Control) -> bool {
+	if control == .Missing {return true}
+	seed, elected := desktop_owner_open(h.home, context.allocator)
+	if elected != .Elected || seed == nil {return false}
+	desktop_owner_attached(seed, true)
+	sync.mutex_lock(&seed.selection)
+	ok := poll_owner(seed)
+	ready := seed.ready
+	sync.mutex_unlock(&seed.selection)
+	closed := desktop_owner_close(seed)
+	if !ok || !closed || ready == {} {return false}
+	request := ready
+	request.nonce[0] = 1
+	request.expiry = time.tick_add(time.tick_now(), OPEN_LIMIT)._nsec
+	if !publish_rendezvous(h.dir, PROCESS_FILE, 2, request) ||
+	   !publish_rendezvous(h.dir, REPLY_FILE, 3, request) ||
+	   !publish_rendezvous(h.dir, OPEN_FILE, 2, request) {return false}
+	switch control {
+	case .Missing, .Private: return true
+	case .Wrong_Root:
+		ready.stamp.root.device ~= 1
+		return publish_rendezvous(h.dir, READY_FILE, 1, ready)
+	case .Wrong_Lock:
+		ready.lock.device ~= 1
+		return publish_rendezvous(h.dir, READY_FILE, 1, ready)
+	case .Malformed:
+		image: [RECORD_SIZE]u8
+		record_encode(ready, 1, &image)
+		image[7] = 3
+		return publish_record(h.dir, READY_FILE, image[:])
+	case .Unsafe_Ready, .Unsafe_Process, .Unsafe_Reply, .Unsafe_Open, .Unsafe_Serial:
+		name: cstring
+		#partial switch control {
+		case .Unsafe_Ready: name = READY_FILE
+		case .Unsafe_Process: name = PROCESS_FILE
+		case .Unsafe_Reply: name = REPLY_FILE
+		case .Unsafe_Open: name = OPEN_FILE
+		case .Unsafe_Serial:
+			name = OPEN_LOCK
+			fd := open_lock(h.dir, name)
+			if fd < 0 || posix.close(fd) != .OK {return false}
+		case:
+			return false
+		}
+		if log_renameat(i32(h.dir), name, i32(h.dir), "owner.quarantine") != 0 {return false}
+		return posix.mkdirat(h.dir, name, transmute(posix.mode_t)u16(0o700)) == .OK
+	case .Selection_Fails:
+		fd, status := approot.open(h.home, .Profiles, false)
+		if status != .Ready {return false}
+		dir := posix.FD(fd)
+		moved := log_renameat(fd, lc.CATALOG_NAME, fd, "owner.saved-catalog") == 0
+		blocked := moved && posix.mkdirat(dir, lc.CATALOG_NAME, transmute(posix.mode_t)u16(0o700)) == .OK
+		return posix.close(dir) == .OK && blocked
+	}
+	return false
+}
+
+@(test)
+deskproof_owner_election_retirement_matrix :: proc(t: ^testing.T) {
+	for control in Election_Control {
+		for staged in ([2]bool{false, true}) {
+			path: link.Path
+			if !testing.expect(t, owner_test_home(&path)) {return}
+			h := owner_history(owner_path_text(&path), true)
+			defer {
+				errors, live := owner_cleanup(&h)
+				testing.expect(t, errors == 0 && live == 0)
+				testing.expect(t, os.remove_all(h.home) == nil)
+			}
+			if !testing.expect(t, owner_prepare(&h) && owner_election_fixture(&h, control)) {return}
+			before, sampled := owner_names(&h)
+			if !testing.expect(t, sampled) {return}
+			quarantine: posix.stat_t
+			saved := file_at(h.dir, "owner.quarantine", &quarantine)
+			elected := control == .Missing || control == .Private || control == .Malformed
+			switch staged {
+			case true:
+				step := owner_dispatch(&h, .Lock, 1)
+				if !testing.expect(t, step.status == .Observed && step.result == (.Elected if elected else .Refused)) {return}
+			case false:
+				o, result := desktop_owner_open(h.home, context.allocator)
+				h.o = o
+				if !testing.expect(t, result == (.Elected if elected else .Refused)) {return}
+			}
+			after, measured := owner_names(&h)
+			if !testing.expect(t, measured) {return}
+			retired_count := 3
+			unsafe_at := -1
+			#partial switch control {
+			case .Wrong_Root, .Wrong_Lock: retired_count = 0
+			case .Unsafe_Ready: retired_count, unsafe_at = 0, 0
+			case .Unsafe_Process: retired_count, unsafe_at = 1, 1
+			case .Unsafe_Reply: retired_count, unsafe_at = 2, 2
+			}
+			for name, i in ([3]cstring{READY_FILE, PROCESS_FILE, REPLY_FILE}) {
+				if i < retired_count {testing.expect_value(t, after[i].state, File_State.Missing)}
+				else {testing.expect(t, after[i] == before[i])}
+				if staged {
+					slot := &h.election.retire[i]
+					testing.expect(t, (slot.entry != 0) == (i < retired_count || i == unsafe_at))
+					if slot.entry != 0 {
+						testing.expect(t, slot.operand.name == owner_name_bytes(name) &&
+							(slot.unlink.entry != 0) == (i < retired_count && before[i].state == .Private))
+					}
+				}
+			}
+			testing.expect(t, after[3] == before[3])
+			if saved == .Private {
+				after_quarantine: posix.stat_t
+				testing.expect(t, file_at(h.dir, "owner.quarantine", &after_quarantine) == .Private &&
+					same_inode(&quarantine, &after_quarantine))
+			}
+			if staged {
+				cut := &h.election
+				if control == .Wrong_Root {testing.expect(t, !cut.root_match.value && cut.lock_match.entry == 0)}
+				if control == .Wrong_Lock {testing.expect(t, cut.root_match.value && !cut.lock_match.value && cut.lock_match.entry != 0)}
+				if control == .Malformed {testing.expect(t, cut.prior_record.raw_status == .Private && !cut.prior_record.decoded.value)}
+				if control == .Unsafe_Open {testing.expect(t, cut.open_check[0].value == .Unsafe && cut.open_check[1].entry == 0)}
+				if control == .Unsafe_Serial {testing.expect(t, cut.open_check[1].entry != 0 && cut.open_check[1].value == .Unsafe)}
+				if control == .Selection_Fails {testing.expect(t, cut.selection.entry != 0 && !cut.selection.value && cut.close.freed)}
+			}
+			custody, probed := owner_probe_lock(&h)
+			testing.expect(t, probed && custody == (.Contended if elected else .Acquired))
+		}
+	}
+}
+
+@(private)
+owner_fail_allocation :: proc(_: rawptr, mode: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _: runtime.Source_Code_Location) -> ([]byte, mem.Allocator_Error) {
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {return nil, .Out_Of_Memory}
+	return nil, .Mode_Not_Implemented
+}
+
+@(test)
+deskproof_owner_allocation_refuses_before_custody :: proc(t: ^testing.T) {
+	path: link.Path
+	if !testing.expect(t, owner_test_home(&path)) {return}
+	h := owner_history(owner_path_text(&path), true)
+	defer {
+		errors, live := owner_cleanup(&h)
+		testing.expect(t, errors == 0 && live == 0)
+		testing.expect(t, os.remove_all(h.home) == nil)
+	}
+	if !testing.expect(t, owner_prepare(&h)) {return}
+	allocator := mem.Allocator{owner_fail_allocation, nil}
+	for staged in ([2]bool{false, true}) {
+		o: ^Desktop_Owner
+		election: Desktop_Election
+		cut: Owner_Election
+		if staged {o, election = owner_open(h.home, allocator, &cut, h.attach_trials)}
+		else {o, election = desktop_owner_open(h.home, allocator)}
+		if !testing.expect(t, election == .Refused && o == nil) {
+			_ = desktop_owner_close(o)
+			return
+		}
+		if staged {
+			testing.expect(t, cut.order == 2 && cut.allocation.entry == 1 && cut.allocation.completed == 2 &&
+				!cut.allocation.value && cut.app_open.entry == 0 && cut.close == {})
+		}
+		custody, probed := owner_probe_lock(&h)
+		testing.expect(t, probed && custody == .Acquired)
+	}
+}
+
+@(test)
+deskproof_owner_ready_admission_and_zero_paths :: proc(t: ^testing.T) {
+	path: link.Path
+	if !testing.expect(t, owner_test_home(&path)) {return}
+	h := owner_history(owner_path_text(&path), true)
+	defer {
+		errors, live := owner_cleanup(&h)
+		testing.expect(t, errors == 0 && live == 0)
+		testing.expect(t, os.remove_all(h.home) == nil)
+	}
+	if !testing.expect(t, owner_prepare(&h)) {return}
+	step := owner_dispatch(&h, .Ready, 1)
+	if !testing.expect(t, step.status == .Observed && step.result == .Refused && h.probe.order == 0) {return}
+	if !testing.expect(t, owner_dispatch(&h, .Lock, 1).result == .Elected) {return}
+	_ = owner_dispatch(&h, .Host_Attach, 1)
+	step = owner_dispatch(&h, .Ready, 2)
+	if !testing.expect(t, step.result == .Refused && h.probe.order == 0) {return}
+	step = owner_dispatch(&h, .Ready, -1)
+	// The real draw ran, but the unavailable fault cut cannot publish.
+	if !testing.expect(t, step.status == .Unavailable && step.field == .Ready &&
+		h.probe.ready_drawn.challenge != {} && h.probe.ready_write.entry == 0) {return}
+	st: posix.stat_t
+	testing.expect_value(t, file_at(h.dir, READY_FILE, &st), File_State.Missing)
+}
+
+@(test)
+deskproof_owner_ready_reread_detach_and_exit :: proc(t: ^testing.T) {
+	path: link.Path
+	if !testing.expect(t, owner_test_home(&path)) {return}
+	h := owner_history(owner_path_text(&path), true)
+	defer {
+		errors, live := owner_cleanup(&h)
+		testing.expect(t, errors == 0 && live == 0)
+		testing.expect(t, os.remove_all(h.home) == nil)
+	}
+	if !testing.expect(t, owner_test_boot(t, &h)) {return}
+	step := owner_dispatch(&h, .Ready, -1)
+	if !testing.expect(t, step.result == .Ready && h.probe.ready_write.entry == 0 &&
+		h.probe.ready_read.result == .Private && h.probe.ready_read.value == h.o.ready) {return}
+	_ = owner_dispatch(&h, .Host_Attach, 0)
+	step = owner_dispatch(&h, .Ready, 1)
+	if !testing.expect(t, step.result == .Refused && h.probe.ready_removal.unlink.value &&
+		h.probe.ready_removal.sync.value && h.probe.ready_read.entry == 0 && h.o.ready == {}) {return}
+	step = owner_dispatch(&h, .Ready, 1)
+	if !testing.expect(t, step.result == .Refused && h.probe.ready_removal.entry == 0) {return}
+	_ = owner_dispatch(&h, .Stop, 0)
+	step = owner_dispatch(&h, .Ready, 1)
+	if !testing.expect(t, step.result == .Refused && h.probe.loop_stopped && h.probe.order == 0) {return}
+	step = owner_dispatch(&h, .Shutdown, 0)
+	if !testing.expect(t, step.status == .Unavailable && !h.exited && h.probe.exit_removal.entry == 0) {return}
+	step = owner_dispatch(&h, .Shutdown, 1)
+	if !testing.expect(t, step.result == .Retired && h.exited && h.probe.exit_removal.found.value == .Missing &&
+		h.probe.exit_removal.unlink.entry == 0 && h.probe.exit_removal.sync.entry == 0) {return}
+	step = owner_dispatch(&h, .Shutdown, 1)
+	testing.expect(t, step.status == .Unavailable && h.probe.exit_removal.entry == 0)
+}
+
+@(test)
+deskproof_owner_failed_poll_precedes_retirement :: proc(t: ^testing.T) {
+	for staged in ([2]bool{false, true}) {
+		path: link.Path
+		if !testing.expect(t, owner_test_home(&path)) {return}
+		h := owner_history(owner_path_text(&path), true)
+		defer {
+			errors, live := owner_cleanup(&h)
+			testing.expect(t, errors == 0 && live == 0)
+			testing.expect(t, os.remove_all(h.home) == nil)
+		}
+		if !testing.expect(t, owner_prepare(&h) && owner_dispatch(&h, .Lock, 1).result == .Elected) {return}
+		desktop_owner_attached(h.o, true)
+		mode := transmute(posix.mode_t)u16(0o700)
+		if !testing.expect(t, posix.mkdirat(h.dir, READY_FILE, mode) == .OK) {return}
+		if staged {
+			step := owner_dispatch(&h, .Ready, 1)
+			if !testing.expect(t, step.result == .Refused && h.probe.poll_failed && !h.probe.failure_signal_before &&
+				h.probe.failure_signal_after && h.probe.failure_after.stamp == {} && !h.probe.failure_after.stopping &&
+				h.probe.ready_write.destination.value == .Unsafe && h.probe.ready_write.moved.entry == 0 &&
+				h.probe.ready_write.cleanup.result && h.probe.exit_removal.entry == 0) {return}
+			step = owner_dispatch(&h, .Shutdown, 1)
+			if !testing.expect(t, step.result == .Fault && h.exited && h.probe.exit_fault_before &&
+				h.probe.exit_removal.found.value == .Unsafe && h.probe.exit_removal.unlink.entry == 0) {return}
+		} else {
+			service := desktop_owner_service(h.o)
+			if !testing.expect(t, service.run(service.data, service.signal) == "desktop-owner") {return}
+		}
+		custody, probed := owner_probe_lock(&h)
+		testing.expect(t, probed && custody == .Contended && h.o.fault && signal_stopped(&h.o.signal))
+		testing.expect_value(t, posix.unlinkat(h.dir, READY_FILE, {.REMOVEDIR}), posix.result.OK)
+	}
+}
+
+@(private)
+Owner_Takeover_Control :: struct {
+	home: string,
+	trials: []Owner_Cut,
+	cut: Owner_Election,
+	result: Desktop_Election,
+	closed: bool,
+}
+
+@(private)
+owner_test_takeover :: proc(control: ^Owner_Takeover_Control) {
+	o, result := owner_open(control.home, context.allocator, &control.cut, control.trials)
+	control.result = result
+	control.closed = desktop_owner_close(o)
+}
+
+@(test)
+deskproof_owner_observed_takeover_and_submitted_refusal :: proc(t: ^testing.T) {
+	for submit in ([2]bool{false, true}) {
+		path: link.Path
+		if !testing.expect(t, owner_test_home(&path)) {return}
+		h := owner_history(owner_path_text(&path), true)
+		defer {
+			errors, live := owner_cleanup(&h)
+			testing.expect(t, errors == 0 && live == 0)
+			testing.expect(t, os.remove_all(h.home) == nil)
+		}
+		if !testing.expect(t, owner_prepare(&h) && owner_dispatch(&h, .Lock, 1).result == .Elected) {return}
+		if submit {
+			desktop_owner_attached(h.o, true)
+			if !testing.expect(t, owner_dispatch(&h, .Ready, 1).result == .Ready) {return}
+		}
+		trials, err := make([]Owner_Cut, len(h.attach_trials))
+		if !testing.expect(t, err == nil) {return}
+		defer delete(trials)
+		control := Owner_Takeover_Control{home = h.home, trials = trials}
+		// The fixture and both borrowed buffers remain owned here until join.
+		caller := thread.create_and_start_with_poly_data(&control, owner_test_takeover)
+		if !testing.expect(t, caller != nil) {return}
+		defer if caller != nil {thread.destroy(caller)}
+		limit := time.tick_add(time.tick_now(), 2 * time.Second)
+		seen := false
+		wire: [RECORD_SIZE]u8
+		for time.tick_now()._nsec < limit._nsec {
+			if submit {
+				seen = read_record(h.dir, OPEN_FILE, wire[:]) == .Private
+			} else {
+				fd := posix.openat(h.dir, OPEN_LOCK, {.RDWR, .CLOEXEC, .NOFOLLOW, .NONBLOCK})
+				if fd >= 0 {
+					meta: posix.stat_t
+					pinned := checked_file(h.dir, OPEN_LOCK, fd, &meta)
+					got := log_flock(i32(fd), 2 | 4)
+					seen = pinned && got != 0 && contended()
+					if !testing.expect(t, posix.close(fd) == .OK) {return}
+				}
+			}
+			if seen {break}
+			time.sleep(time.Millisecond)
+		}
+		if !testing.expect(t, seen && owner_drop(&h)) {return}
+		thread.destroy(caller)
+		caller = nil
+		cut := &control.cut
+		if !testing.expect(t, control.closed && !cut.duplicate && cut.busy && cut.attach_count >= 2 &&
+			cut.attach_open.completed < cut.attach_close.entry && cut.attach_close.value &&
+			control.result == (.Refused if submit else .Elected)) {return}
+		last := &trials[cut.attach_count-1]
+		testing.expect(t, last.client_app_lock.entry != 0 && last.client_app_lock.value == 0)
+		if submit {
+			after: [RECORD_SIZE]u8
+			testing.expect(t, cut.retire == {} && cut.close.freed &&
+				read_record(h.dir, OPEN_FILE, after[:]) == .Private && after == wire)
+		} else {
+			testing.expect(t, cut.second_chain.entry > cut.attach_close.completed && cut.transferred != 0)
+			for slot in cut.retire {testing.expect(t, slot.found.value == .Missing && slot.result && slot.unlink.entry == 0)}
+		}
+	}
 }

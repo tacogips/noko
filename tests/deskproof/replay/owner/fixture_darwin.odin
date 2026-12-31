@@ -289,6 +289,8 @@ Native_History :: struct {
 	files: [4]Snapshot,
 	service: Native_Service,
 	selected: app.Desktop_Stamp,
+	claim, ack, decoded: Native_Record,
+	generation: u64,
 	frozen, submission, submitted: Native_Record,
 	frozen_stamp, named_stamp: Stamp,
 	lock_pins: [2]app.Desktop_Pin,
@@ -319,6 +321,12 @@ verify_stop_files :: proc(n: ^Native_Row, run: posix.FD) -> string {
 			return string(name)
 		}
 	}
+	for write in ([?]Native_Write{n.ready_write, n.rotation_write, n.ack_write, n.fixture_submit, n.client.write}) {
+		if write.site == {} {continue}
+		temp := write.temp
+		if posix.fstatat(run, cstring(raw_data(temp[:])), &st, {.SYMLINK_NOFOLLOW}) == .OK ||
+		   posix.errno() != .ENOENT {return "owner.publication.temp_cleanup"}
+	}
 	if !verify_lock_witness(run, "app.lock", n.lock, n.lock_result) {return "owner.app.lock.custody"}
 	if !verify_lock_witness(run, "open.lock", n.serial, n.serial_result) {return "owner.open.lock.custody"}
 	if n.witness_fd < 0 || n.witness_fd > i64(max(i32)) || n.service_fd < -1 || n.service_fd > i64(max(i32)) ||
@@ -326,6 +334,25 @@ verify_stop_files :: proc(n: ^Native_Row, run: posix.FD) -> string {
 	   n.witness_fd == n.client_fd || (n.client_fd >= 0 && n.client_fd == n.service_fd) ||
 	   (n.service_fd >= 0) != (n.lock_result == .Contended) {return "owner.run.descriptions"}
 	return ""
+}
+
+@(private)
+verify_selected_catalog :: proc(n: ^Native_Row, home: string) -> bool {
+	if n.service_fd < 0 {return true}
+	fd, status := approot.open(home, .Profiles, false)
+	if status != .Ready {return false}
+	st: posix.stat_t
+	pinned := posix.fstat(posix.FD(fd), &st) == .OK && wire_pin(&st) == n.profiles &&
+		u32(transmute(posix._mode_t)st.st_mode) == 0o40700 && st.st_uid == posix.geteuid()
+	path_buf: [approot.MAX_PATH]u8
+	path, located := approot.locate(home, .Profiles, path_buf[:])
+	catalog: lc.Catalog
+	observed := located && lc.catalog_observe(path, &catalog) == .None
+	closed := posix.close(posix.FD(fd)) == .OK
+	if !pinned || !closed || !observed || !n.materialized || n.selected.catalog_revision != catalog.revision ||
+	   n.selected.profile != catalog.active.buf || n.selected.profile_n != catalog.active.n {return false}
+	member, found := lc.catalog_find(&catalog, lc.name_string(&catalog.active))
+	return found && n.selected.member_generation == catalog.members[member].generation
 }
 
 @(private)
@@ -437,7 +464,11 @@ verify_election_wire :: proc(n: ^Native_Row, h: ^Native_History, input: Input, r
 		if !next {continue}
 		state := n.files[3].status if i == 0 else (.Missing if n.serial == {} else .Present)
 		want := i64(1) if state == .Missing else i64(2) if state == .Present else i64(0)
-		if call.site.entry <= previous || call.number != want {return "owner.election.open_check"}
+		name := "app.open" if i == 0 else "open.lock"
+		if call.site.entry <= previous || call.number != want ||
+		   n.open_operands[i].dir != dir || !operand_named(n.open_operands[i], name) {
+			return "owner.election.open_check"
+		}
 		next = call.number != 0
 		previous = call.site.done
 	}
@@ -553,6 +584,97 @@ verify_poll_wire :: proc(n: ^Native_Row, h: ^Native_History, input: Input, effec
 			return "shutdown.skipped"
 		}
 	}
+	return ""
+}
+
+@(private)
+verify_native_event :: proc(n: ^Native_Row, h: ^Native_History, input: Input, effect: Effect) -> string {
+	record, echo: Native_Record
+	result := Result.None
+	called := false
+	switch input.op {
+	case .init: return "owner.event.init"
+	case .lock:
+		if n.transferred != 0 {result = .Elected}
+		else if h.who != 0 {result = .Held}
+		else if h.epoch < 2 {result = .Refused}
+		else {result = effect.result} // The independently checked start selects the history-limit word.
+	case .probeLock: result = n.lock_result
+	case .hostAttach:
+		result = .HostAttached if n.service.attached else .Detached
+		if n.service.attached != (input.arg == 1) || (!n.service.attached && (n.service.pending != {} || n.service.accepted != {})) {
+			return "owner.attach.state"
+		}
+	case .ready:
+		result = .Ready if n.ready_read.site != {} && n.ready_read.result == .Private && !n.poll_failed else .Refused
+	case .freeze: result = .Frozen
+	case .submit:
+		record, result = n.submitted, .Submitted
+	case .renameOpen:
+		if n.poll[.Process_Rename].site == {} || !n.rename_sync.flag || n.files[1] != h.files[3] ||
+		   n.files[3].status != .Missing || n.stage != 4 {return "claim.rename.result"}
+		record, result = n.submitted, .Renamed
+	case .readProcess:
+		if n.process_read.site == {} || n.process_read.result != .Private ||
+		   n.process_read.image != h.files[1].image || n.process_read.pin != h.files[1].pin ||
+		   n.decoded != n.process_read.value || n.stage != 5 {return "claim.read.result"}
+		record, result = n.decoded, .Read
+	case .consume:
+		if !n.process_remove.result || n.files[1].status != .Missing {return "claim.retirement.result"}
+		record = n.process_read.value if n.process_read.site != {} else h.decoded
+		claimed := n.poll[.Claim_Live].flag
+		if (n.claim != {}) != claimed || (claimed && (n.claim != record ||
+		    n.poll[.Claim_Live].operand != record.expiry || n.stage != 6)) {return "claim.admission.result"}
+		result = .Claimed if claimed else .Refused
+	case .rotate:
+		if n.rotation_before != h.service.cache || n.stage != 1 ||
+		   (n.rotation_write.site != {} && n.rotation_write.value != n.rotation_drawn) {return "rotation.result"}
+		record = h.claim
+		result = .Pending if n.rotation_write.result && n.pending_after == record && record != {} else .Refused
+	case .deliver:
+		record = h.service.pending
+		called = n.delivery_calls == 1
+		if (called && (n.delivery_input != record || n.delivery_return != (input.arg == 1))) ||
+		   (!called && (n.delivery_input != {} || n.delivery_return)) {return "owner.callback.input"}
+		result = .Delivered if called && n.delivery_return else .Refused
+	case .takeAck:
+		if n.captured_ack == {} || n.ack != n.captured_ack || n.accepted_before != n.captured_ack ||
+		   n.accepted_after != {} || n.service.accepted != {} || n.stage != 2 {return "ack.take.result"}
+		record, result = n.captured_ack, .InFlight
+	case .publishAck, .reply:
+		record = h.ack if input.op == .publishAck else n.captured_ack
+		if n.ack != {} || n.ack_write.site != {} && n.ack_write.value != record {return "ack.publication.result"}
+		result = .Fault if n.poll_failed else .Replied if n.ack_write.result else .Refused
+		if result == .Replied {echo = n.ack_write.value}
+	case .read:
+		if n.files[2].status != .Present || n.files[2] != h.files[2] {return "owner.client.reply_witness"}
+		record, result = packet_record(n.files[2].image), n.client_terminal
+	case .select:
+		if profile_id(n.selected) != u64(input.arg) {return "owner.selection.profile"}
+		result = .Invalidated if n.service.stamp == {} else .Selected
+	case .generationBoundary:
+		if n.stopped {
+			if n.service != h.service || n.generation != h.generation {return "owner.generation.refusal"}
+			result = .Refused
+		} else {
+			if n.generation != max(u64) || n.service.stamp.selection_generation != max(u64) ||
+			   h.service.stamp.selection_generation != 1 || h.frozen != {} {return "owner.generation.boundary"}
+			result = .Max
+		}
+	case .expire:
+		if !n.expired || n.deadline <= 0 {return "owner.expiry"}
+		result = .Cut
+	case .stop:
+		if !n.stopped || !n.service.stopping || n.service.pending != {} || n.service.accepted != {} ||
+		   n.files != h.files {return "owner.stop"}
+		result = .Cut
+	case .crash, .replaceLock: result = .Cut
+	case .shutdown: result = .Retired if n.exit_retired else .Fault
+	}
+	observed, known := wire_request(h, record)
+	echoed, echo_known := wire_request(h, echo)
+	if !known || !echo_known || observed != effect.input || echoed != effect.echoed ||
+	   result != effect.result || called != effect.called {return "owner.event.native"}
 	return ""
 }
 
@@ -734,7 +856,11 @@ verify_native_projection :: proc(s: Site, n: ^Native_Row, h: ^Native_History, op
 		if !valid {first^ = "owner.mailbox.identity"; return false}
 		output[i]^ = request
 	}
+	if field := verify_native_event(n, h, op, effect); field != "" {
+		first^ = field
+		return false
+	}
 	h.files, h.service, h.selected = n.files, n.service, n.selected
+	h.claim, h.ack, h.decoded, h.generation = n.claim, n.ack, n.decoded, n.generation
 	return compare_projection(s, first, "s.native", p, projected)
 }
-

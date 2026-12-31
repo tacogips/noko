@@ -204,13 +204,36 @@ Native_Order :: struct {
 @(private)
 Native_Operand :: struct {dir: i64, name: [42]u8}
 @(private)
+Native_Metadata :: struct {
+	pin: app.Desktop_Pin,
+	mode, uid, links: u32,
+	size, ctime, ctime_ns, mtime, mtime_ns: i64,
+}
+
+@(private)
+native_metadata :: proc(c: ^link.Cursor) -> (m: Native_Metadata) {
+	m.pin = native_pin(c)
+	m.mode, m.uid, m.links = link.get_be(c, u32), link.get_be(c, u32), link.get_be(c, u32)
+	m.size = link.get_i64(c)
+	m.ctime, m.ctime_ns, m.mtime, m.mtime_ns = link.get_i64(c), link.get_i64(c), link.get_i64(c), link.get_i64(c)
+	if m.size < 0 || m.ctime_ns < 0 || m.ctime_ns >= 1_000_000_000 ||
+	   m.mtime_ns < 0 || m.mtime_ns >= 1_000_000_000 {c.bad = true}
+	return
+}
+
+@(private)
+private_metadata :: proc(m: Native_Metadata) -> bool {
+	return m.pin.inode != 0 && m.mode == 0o100600 && m.uid == u32(posix.geteuid()) && m.links == 1
+}
+
+@(private)
 Native_Read :: struct {
 	site: Native_Site,
 	arg: Native_Operand,
 	kind: u8,
 	length, fd, open_error, total, attempts: i64,
 	checked, size_ok, post_checked, stable, close, decode: Native_Call,
-	pin, post_pin: app.Desktop_Pin,
+	pin: app.Desktop_Pin,
 	image: Image,
 	raw, result: Native_File,
 	value: Native_Record,
@@ -384,7 +407,8 @@ native_removal :: proc(c: ^link.Cursor, order: ^Native_Order, code: u16, name: s
 	switch Native_File(r.found.number+1) {
 	case .Missing:
 		if !r.found.has_error || r.found.err != i64(posix.Errno.ENOENT) || !r.result ||
-		   r.pin != {} || r.unlink.site != {} || r.sync.site != {} || r.attempts != 0 {c.bad = true}
+		   r.pin != {} || r.mode != 0 || r.uid != 0 || r.links != 0 || r.size != 0 ||
+		   r.unlink.site != {} || r.sync.site != {} || r.attempts != 0 {c.bad = true}
 	case .Unsafe:
 		if r.result || r.pin != {} || r.unlink.site != {} || r.sync.site != {} || r.attempts != 0 {c.bad = true}
 	case .Private:
@@ -409,16 +433,15 @@ native_read :: proc(c: ^link.Cursor, order: ^Native_Order, code: u16, name: stri
 	r.fd = link.get_i64(c)
 	r.open_error = link.get_i64(c)
 	r.checked = native_call(c, order, code+1, .Flag)
-	r.pin = native_pin(c)
-	size := link.get_i64(c)
+	before := native_metadata(c)
+	r.pin = before.pin
 	r.size_ok = native_call(c, order, code+2, .Flag)
 	r.total = link.get_i64(c)
 	r.attempts = link.get_i64(c)
 	if r.total < 0 || r.total > len(Image) {c.bad = true; return}
 	copy(r.image[:], link.take(c, int(r.total)))
 	r.post_checked = native_call(c, order, code+3, .Flag)
-	r.post_pin = native_pin(c)
-	post_size := link.get_i64(c)
+	after := native_metadata(c)
 	r.stable = native_call(c, order, code+4, .Flag)
 	r.close = native_call(c, order, code+5, .Flag)
 	r.raw = native_file(c)
@@ -434,22 +457,35 @@ native_read :: proc(c: ^link.Cursor, order: ^Native_Order, code: u16, name: stri
 		if r.raw != expected || r.result != expected || r.open_error <= 0 || r.total != 0 ||
 		   r.attempts != 0 || r.checked.site != {} || r.size_ok.site != {} ||
 		   r.post_checked.site != {} || r.stable.site != {} || r.close.site != {} ||
-		   r.decode.site != {} || r.value != {} || r.pin != {} || r.post_pin != {} {c.bad = true}
+		   r.decode.site != {} || r.value != {} || before != {} || after != {} {c.bad = true}
 		return
 	}
 	if r.open_error != 0 || r.checked.site == {} || r.close.site == {} ||
 	   (r.size_ok.site != {}) != r.checked.flag ||
-	   r.size_ok.flag != (r.checked.flag && size == r.length) ||
+	   r.size_ok.flag != (r.checked.flag && before.size == r.length) ||
+	   (r.checked.flag && !private_metadata(before)) || (!r.checked.flag && before != {}) ||
+	   (r.post_checked.flag && !private_metadata(after)) || (!r.post_checked.flag && after != {}) ||
 	   (!r.size_ok.flag && (r.total != 0 || r.attempts != 0)) ||
 	   (r.post_checked.site != {}) != (r.size_ok.flag && r.total == r.length) ||
 	   (r.stable.site != {}) != r.post_checked.flag ||
-	   (r.stable.flag && (r.pin != r.post_pin || size != post_size)) {c.bad = true}
+	   (r.post_checked.flag && r.stable.flag != (before == after)) {c.bad = true}
 	private := r.size_ok.flag && r.stable.flag && r.close.flag
 	if r.raw != (.Private if private else .Unsafe) || (r.decode.site != {}) != private {c.bad = true}
-	decoded := private && valid_record(r.image, kind)
-	if decoded != r.decode.flag || r.result != (.Private if decoded else .Unsafe) {c.bad = true}
-	if decoded && packet_record(r.image) != r.value {c.bad = true}
-	if !private && r.value != {} {c.bad = true}
+	parsed: Native_Record
+	decoded := false
+	if private {
+		image := r.image
+		if matches_kind(&image, kind) && image[249] <= 1 {
+			candidate := packet_record(image)
+			if app.desktop_stamp_valid(candidate.stamp) && candidate.incarnation != {} &&
+			   candidate.challenge != {} && candidate.lock.inode != 0 {
+				parsed = candidate
+				decoded = valid_record(image, kind)
+			}
+		}
+	}
+	if decoded != r.decode.flag || r.result != (.Private if decoded else .Unsafe) ||
+	   parsed != r.value {c.bad = true}
 	return
 }
 
@@ -576,6 +612,14 @@ Client_Site :: enum {
 	Confirm_Ready, Confirm_Chain, Confirm_Live,
 }
 @(private)
+Native_Client :: struct {
+	calls: [Client_Site]Native_Call,
+	app_contended, serial_contended: bool,
+	ready, reply, confirm: Native_Read,
+	write: Native_Write,
+}
+
+@(private)
 Native_Row :: struct {
 	election_order, poll_order: Native_Order,
 	root, run, lock, serial, profiles: app.Desktop_Pin,
@@ -587,6 +631,10 @@ Native_Row :: struct {
 	materialized, stopped: bool,
 	election: [Election_Site]Native_Call,
 	busy: bool,
+	attach_open, attach_close: Native_Call,
+	attach_deadline: i64,
+	attach_outcome: u8,
+	attach_count: u32,
 	root_pins, lock_pins: [2]app.Desktop_Pin,
 	draw_owner, draw_incarnation, transferred: u32,
 	drawn_owner, drawn_incarnation: [32]u8,
@@ -595,6 +643,7 @@ Native_Row :: struct {
 	prior: Native_Read,
 	retirements: [3]Native_Removal,
 	open_check: [2]Native_Call,
+	open_operands: [2]Native_Operand,
 	service: Native_Service,
 	frozen, submission, submitted, claim, ack, decoded: Native_Record,
 	stage: u8,
@@ -618,14 +667,14 @@ Native_Row :: struct {
 	delivery_calls: u32,
 	delivery_return: bool,
 	delivery_input: Native_Record,
-	client: [Client_Site]Native_Call,
-	app_contended, serial_contended: bool,
-	client_ready, client_reply, client_confirm: Native_Read,
-	client_write, fixture_submit: Native_Write,
+	client: Native_Client,
+	client_head, client_terminal: Result,
+	client_retries: u32,
+	fixture_submit: Native_Write,
 }
 
 @(private)
-native_row :: proc(c: ^link.Cursor, n: ^Native_Row) -> string {
+native_row :: proc(c: ^link.Cursor, n: ^Native_Row, input: Input, result: Result, physical: bool) -> string {
 	e, p := &n.election_order, &n.poll_order
 	if link.get_be(c, u16) != 1 {return "owner.witness.chain.group"}
 	e.limit = link.get_be(c, u32)
@@ -649,6 +698,8 @@ native_row :: proc(c: ^link.Cursor, n: ^Native_Row) -> string {
 		call = native_call(c, e, 101+u16(site), payload)
 	}
 	n.busy = link.get_bool(c)
+	n.attach_open, n.attach_close = native_call(c, e, 128, .Number), native_call(c, e, 129, .Flag)
+	n.attach_deadline, n.attach_outcome = link.get_i64(c), link.get_be(c, u8)
 	for &pin in n.root_pins {pin = native_pin(c)}
 	for &pin in n.lock_pins {pin = native_pin(c)}
 	n.draw_owner, n.draw_incarnation, n.transferred = link.get_be(c, u32), link.get_be(c, u32), link.get_be(c, u32)
@@ -665,7 +716,10 @@ native_row :: proc(c: ^link.Cursor, n: ^Native_Row) -> string {
 	for name, i in ([3]string{"app.ready", "app.processing", "app.reply"}) {
 		n.retirements[i] = native_removal(c, e, 210+4*u16(i), name)
 	}
-	for &call, i in n.open_check {call = native_call(c, e, 222+u16(i), .Number)}
+	for &call, i in n.open_check {
+		call = native_call(c, e, 222+u16(i), .Number)
+		if call.site != {} {n.open_operands[i] = native_operand(c)}
+	}
 	if c.bad || !native_complete(e) {return "owner.election.retirement_attempts"}
 	if link.get_be(c, u16) != 3 {return "owner.witness.poll.group"}
 	n.service = native_service(c)
@@ -716,21 +770,111 @@ native_row :: proc(c: ^link.Cursor, n: ^Native_Row) -> string {
 	n.delivery_input = native_record(c, 2)
 	if c.bad || n.delivery_calls > 1 {return "owner.witness.callback"}
 	if link.get_be(c, u16) != 5 {return "owner.witness.client.group"}
-	for &call, site in n.client {
+	n.client_head = get_result(c)
+	n.client = native_client(c, p)
+	n.fixture_submit = native_write(c, p, 553, "app.open", 2)
+	n.client_retries = link.get_be(c, u32)
+	if n.client_retries != 0 && (input.op != .read || physical || n.client_head != .Waiting) {
+		return "owner.client.retry_admission"
+	}
+	n.client_terminal = n.client_head
+	if input.op == .read {
+		request := n.submission
+		request.nonce[0] = u8(input.arg)
+		if !client_trial_agrees(&n.client, n, request, n.client_head) {return "owner.client.head"}
+		for _ in 0 ..< n.client_retries {
+			if c.bad || n.client_terminal != .Waiting {return "owner.client.retry_order"}
+			n.client_terminal = get_result(c)
+			order := Native_Order{limit = link.get_be(c, u32)}
+			trial := native_client(c, &order)
+			if !native_complete(&order) || !client_trial_agrees(&trial, n, request, n.client_terminal) {
+				return "owner.client.retry"
+			}
+		}
+		if n.client_terminal != result || (!physical && result == .Waiting) {
+			return "owner.client.decision"
+		}
+	} else if n.client_head != .None || n.client != {} {return "owner.client.skipped"}
+	n.attach_count = link.get_be(c, u32)
+	if n.attach_outcome < 1 || n.attach_outcome > 3 ||
+	   (n.attach_open.site != {}) != n.busy || (n.attach_deadline > 0) != n.busy ||
+	   (n.attach_close.site != {}) != (n.busy && n.attach_open.number >= 0) ||
+	   (n.attach_count != 0) != (n.attach_close.site != {}) {
+		return "owner.election.attach"
+	}
+	for _ in 0 ..< n.attach_count {
+		if c.bad {return "owner.election.attach"}
+		order := Native_Order{limit = link.get_be(c, u32)}
+		trial := native_client(c, &order)
+		if !native_complete(&order) || trial.calls[.Deadline].operand != n.attach_deadline {
+			return "owner.election.attach"
+		}
+	}
+	if !link.exact(c) || !native_complete(p) {return "owner.witness.client"}
+	return ""
+}
+
+@(private)
+native_client :: proc(c: ^link.Cursor, order: ^Native_Order) -> (trial: Native_Client) {
+	for &call, site in trial.calls {
 		payload := Native_Value.Flag
 		switch site {
 		case .App_Lock, .Serial_Lock: payload = .Number
 		case .Ready, .Reply, .Confirm_Ready: payload = .Record
 		case .Deadline, .Chain, .Pin, .Submit, .Echo_Live, .Confirm_Chain, .Confirm_Live:
 		}
-		call = native_call(c, p, 501+u16(site), payload)
+		call = native_call(c, order, 501+u16(site), payload)
 	}
-	n.app_contended, n.serial_contended = link.get_bool(c), link.get_bool(c)
-	n.client_ready = native_read(c, p, 520, "app.ready", 1)
-	n.client_reply = native_read(c, p, 527, "app.reply", 3)
-	n.client_confirm = native_read(c, p, 534, "app.ready", 1)
-	n.client_write = native_write(c, p, 541, "app.open", 2)
-	n.fixture_submit = native_write(c, p, 553, "app.open", 2)
-	if !link.exact(c) || !native_complete(p) {return "owner.witness.client"}
-	return ""
+	trial.app_contended, trial.serial_contended = link.get_bool(c), link.get_bool(c)
+	trial.ready = native_read(c, order, 520, "app.ready", 1)
+	trial.reply = native_read(c, order, 527, "app.reply", 3)
+	trial.confirm = native_read(c, order, 534, "app.ready", 1)
+	trial.write = native_write(c, order, 541, "app.open", 2)
+	return
+}
+
+@(private)
+client_trial_agrees :: proc(trial: ^Native_Client, row: ^Native_Row, request: Native_Record, result: Result) -> bool {
+	c := &trial.calls
+	if !wire_read_call(c[.Ready], trial.ready, row.client_fd) ||
+	   !wire_read_call(c[.Reply], trial.reply, row.client_fd) ||
+	   !wire_read_call(c[.Confirm_Ready], trial.confirm, row.client_fd) ||
+	   c[.Serial_Lock].site != {} || trial.serial_contended ||
+	   c[.Submit].site != {} || trial.write.site != {} || request.nonce == {} || c[.Deadline].operand != request.expiry {
+		return false
+	}
+	expected: [Client_Site]bool
+	expected[.Deadline] = true
+	expected[.Chain] = c[.Deadline].flag
+	expected[.App_Lock] = expected[.Chain] && c[.Chain].flag
+	expected[.Pin] = expected[.App_Lock] && c[.App_Lock].number != 0 && trial.app_contended
+	expected[.Ready] = expected[.Pin] && c[.Pin].flag
+	eligible := expected[.Ready] && trial.ready.result == .Private &&
+		trial.ready.value.lock == request.lock && trial.ready.value.stamp.root == request.stamp.root
+	matches := eligible && trial.ready.value.stamp == request.stamp && trial.ready.value.incarnation == request.incarnation
+	expected[.Reply] = matches
+	expected[.Echo_Live] = matches && trial.reply.result == .Private && trial.reply.value == request
+	if expected[.Echo_Live] && c[.Echo_Live].operand != request.expiry {return false}
+	expected[.Confirm_Ready] = expected[.Echo_Live] && c[.Echo_Live].flag
+	expected[.Confirm_Chain] = expected[.Confirm_Ready] && trial.confirm.result == .Private &&
+		trial.confirm.value.stamp == request.stamp && trial.confirm.value.incarnation == request.incarnation
+	expected[.Confirm_Live] = expected[.Confirm_Chain] && c[.Confirm_Chain].flag
+	if expected[.Confirm_Live] && c[.Confirm_Live].operand != request.expiry {return false}
+	previous: u32
+	for call, site in trial.calls {
+		if (call.site != {}) != expected[site] {return false}
+		if expected[site] {
+			if call.site.entry <= previous {return false}
+			previous = call.site.done
+		}
+	}
+	if trial.app_contended && (!expected[.App_Lock] || c[.App_Lock].number == 0) {return false}
+	for sample, i in ([3]Native_Read{trial.ready, trial.reply, trial.confirm}) {
+		named := row.files[2 if i == 1 else 0]
+		if sample.result == .Private && (sample.pin != named.pin || sample.image != named.image) {return false}
+	}
+	observed := Result.Refused
+	if expected[.Confirm_Live] && c[.Confirm_Live].flag {observed = .Attached}
+	else if expected[.Ready] && (!eligible || matches && !expected[.Confirm_Ready]) {observed = .Waiting}
+	return result == observed
 }

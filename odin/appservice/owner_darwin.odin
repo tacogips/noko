@@ -130,7 +130,7 @@ Owner_Unobserved :: struct {}
 // No window, services or logs have been made when this returns Attached or
 // Refused. Only Elected transfers the owner. The lock is never unlinked.
 desktop_owner_open :: proc(home: string, a: mem.Allocator) -> (^Desktop_Owner, Desktop_Election) {
-	return owner_open(home, a, Owner_Unobserved{})
+	return owner_open(home, a, Owner_Unobserved{}, Owner_Unobserved{})
 }
 
 // Call after the activation service and all borrowers have joined.

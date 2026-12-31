@@ -522,6 +522,7 @@ bound_rows :: proc(path: string, rows: []State, client: ^link.Client, root: ^lin
 	actual: Projection
 	lock_pin: link.Pin
 	history := Native_History{lock = 1}
+	home := fmt.tprintf("%s/home", string(cstring(raw_data(root[:]))))
 	for row, i in rows {
 		cut^ = {row = u32(i), occurrence = 1, field = "reply.frame"}
 		s := Site{path, i}
@@ -567,9 +568,10 @@ bound_rows :: proc(path: string, rows: []State, client: ^link.Client, root: ^lin
 			}
 		} else {
 			native: Native_Row
-			field = native_row(&cur, &native)
+			field = native_row(&cur, &native, row.input, event.result, id.start == .Physical)
 			input := row.input
 			if field == "" {field = verify_stop_files(&native, run)}
+			if field == "" && !verify_selected_catalog(&native, home) {field = "owner.selection.catalog"}
 			if field == "" {field = verify_election_wire(&native, &history, input, event.result, id.start == .Physical)}
 			if field == "" {field = verify_poll_wire(&native, &history, input, event)}
 			cut.field = field

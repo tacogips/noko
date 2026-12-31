@@ -9,6 +9,7 @@ import "core:thread"
 import "core:time"
 import app "../../../../odin/appservice"
 import approot "../../../../odin/approot"
+import link "../../transport/link"
 
 @(private)
 Test_Service :: struct {
@@ -230,7 +231,9 @@ deskproof_owner_stop_and_retirement :: proc(t: ^testing.T) {
 				testing.expect(t, unsafe_made)
 				return
 			}
+			saved_before := read_snapshot(f.run, "fixture.saved-ready")
 			error_name := run_owner_exit(f.owner)
+			saved_after := read_snapshot(f.run, "fixture.saved-ready")
 			unsafe := read_snapshot(f.run, "app.ready").status
 			removed := posix.unlinkat(f.run, "app.ready", {.REMOVEDIR})
 			restored := posix.renameat(f.run, "fixture.saved-ready", f.run, "app.ready")
@@ -239,6 +242,7 @@ deskproof_owner_stop_and_retirement :: proc(t: ^testing.T) {
 			testing.expect(t, sync_file(f.run))
 			testing.expect_value(t, error_name, "desktop-owner")
 			testing.expect_value(t, unsafe, File_Status.Unsafe)
+			testing.expect(t, saved_before == before_shutdown && saved_after == saved_before)
 			testing.expect(t, read_snapshot(f.run, "app.ready") == before_shutdown)
 			held, probed := contender_held(s, &f)
 			testing.expect(t, probed && held)
@@ -585,5 +589,92 @@ deskproof_owner_independent_read_table :: proc(t: ^testing.T) {
 				testing.expect_value(t, safe_physical_read({.read, nonce}, e, state), result == want)
 			}
 		}
+	}
+}
+
+@(test)
+deskproof_owner_private_snapshot_rejects_aliases :: proc(t: ^testing.T) {
+	s := Site{"deskproof_owner_private_snapshot_rejects_aliases", 0}
+	home_buf: [posix.PATH_MAX]u8
+	home, made := private_home(s, &home_buf)
+	if !testing.expect(t, made) {return}
+	f := Fixture{home = home, allocator = context.allocator, run = -1, lock = 1, physical = true}
+	defer testing.expect(t, cleanup(s, &f))
+	path: [approot.MAX_PATH]u8
+	if !testing.expect(t, setup_profiles(s, &f, &path) && prepare_initial_probe(s, &f)) {return}
+	testing.expect_value(t, read_snapshot(-1, "app.ready").status, File_Status.IO)
+	testing.expect_value(t, read_snapshot(f.run, "app.ready").status, File_Status.Missing)
+	intact: Image
+	intact[0], intact[249] = 9, 1
+	if !testing.expect(t, write_image(f.run, "fixture.witness", intact)) {return}
+	before := read_snapshot(f.run, "fixture.witness")
+	if !testing.expect(t, before.status == .Present && before.image == intact) {return}
+	if !testing.expect(t, posix.symlinkat("fixture.witness", f.run, "app.ready") == .OK) {return}
+	alias := read_snapshot(f.run, "app.ready")
+	testing.expect(t, alias.status == .Unsafe && alias.pin != before.pin)
+	testing.expect(t, read_snapshot(f.run, "fixture.witness") == before)
+	if !testing.expect(t, posix.unlinkat(f.run, "app.ready", {}) == .OK &&
+		posix.linkat(f.run, "fixture.witness", f.run, "app.ready", {}) == .OK) {return}
+	alias = read_snapshot(f.run, "app.ready")
+	testing.expect(t, alias.status == .Unsafe && alias.pin == before.pin)
+	testing.expect_value(t, read_snapshot(f.run, "fixture.witness").status, File_Status.Unsafe)
+	if !testing.expect(t, posix.unlinkat(f.run, "app.ready", {}) == .OK) {return}
+	testing.expect(t, read_snapshot(f.run, "fixture.witness") == before)
+}
+
+@(private)
+missing_retirement_packet :: proc(c: ^link.Cursor, dir: posix.FD) {
+	link.put_be(c, u16(210))
+	link.put_be(c, u32(1))
+	link.put_be(c, u32(4))
+	link.put_i64(c, i64(dir))
+	name: [42]u8
+	copy(name[:], "app.ready")
+	link.put_bytes(c, name[:])
+	link.put_be(c, u16(211))
+	link.put_be(c, u32(2))
+	link.put_be(c, u32(3))
+	link.put_i64(c, 0)
+	link.put_bool(c, true)
+	link.put_i64(c, i64(posix.Errno.ENOENT))
+	link.put_i64(c, 1)
+	metadata: [36]u8
+	link.put_bytes(c, metadata[:])
+	link.put_be(c, u16(212))
+	link.put_be(c, u32(0))
+	link.put_be(c, u32(0))
+	link.put_be(c, u16(213))
+	link.put_be(c, u32(0))
+	link.put_be(c, u32(0))
+	link.put_be(c, u32(0))
+	link.put_bool(c, true)
+}
+
+@(test)
+deskproof_owner_missing_retirement_packet_is_strict :: proc(t: ^testing.T) {
+	s := Site{"deskproof_owner_missing_retirement_packet_is_strict", 0}
+	home_buf: [posix.PATH_MAX]u8
+	home, made := private_home(s, &home_buf)
+	if !testing.expect(t, made) {return}
+	f := Fixture{home = home, allocator = context.allocator, run = -1, lock = 1, physical = true}
+	defer testing.expect(t, cleanup(s, &f))
+	path: [approot.MAX_PATH]u8
+	if !testing.expect(t, setup_profiles(s, &f, &path) && prepare_initial_probe(s, &f)) {return}
+	before := read_snapshot(f.run, "app.ready")
+	if !testing.expect(t, before.status == .Missing) {return}
+	after := read_snapshot(f.run, "app.ready")
+	packet: [160]u8
+	writer := link.Cursor{data = packet[:]}
+	missing_retirement_packet(&writer, f.run)
+	if !testing.expect(t, !writer.bad) {return}
+	for change in ([?]int{-1, 0, 5, 9, 17, 21, 59, 63, 72, 80, 89, 95, 114, writer.offset-1}) {
+		bytes := packet
+		if change >= 0 {bytes[change] ~= 1}
+		reader := link.Cursor{data = bytes[:writer.offset]}
+		order := Native_Order{limit = 4}
+		retirement := native_removal(&reader, &order, 210, "app.ready")
+		valid := link.exact(&reader) && native_complete(&order) &&
+			removal_effect(retirement, before, after, i64(f.run))
+		testing.expect_value(t, valid, change < 0)
 	}
 }
