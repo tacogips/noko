@@ -21,27 +21,32 @@ from that run can launch a product here. Do not repeat ordinary services,
 typed provider tests, packaging or the entire rehearsal to obtain this
 evidence. Keep their existing gates and normal staleness rules.
 
-## Two source identities
+## Three clean commits, two product inputs
 
-1. Keep a clean production reference P. For missing shipped-app observations
-   use a **delivery-only** owner on P, fresh export and real install A.
+1. Freeze ordinary production P0 with its original rehearsal entry and
+   assertions. From P0 make a private acceptance-only commit P_acc containing
+   only the reviewed test owner, helpers and fixed delivery entry below.
+   No product, exporter, release, detector, validation or scheduling changes.
+   For missing shipped-app observations use a **delivery-only** owner on
+   P_acc after the equivalence check below, fresh export and real install A.
    Reuse exact existing early-exit evidence where complete. Exercise missing
    handoff and deliberately invalid launches that must fail before election
    on the real image. Use an offline host without an interactive desktop.
    Never make a valid positive window launch there. Do not infer shipped
    no-argument coverage from help or the fixture.
-2. Prepare a separate clean, reviewed, test-only commit F based on P.
+2. Make F a reviewed direct child of P_acc, with identical harness bytes.
    The only product input delta is the implementation of
    `odin/appshell/desk_darwin.odin::native_desk` and its private event
    source. Keep the factory name and signature. Put the script in that
    package, with no screen imports back into appshell. Keep the existing
    native helpers uncalled. Compare committed blobs, resolved compiler
-   inventories, copied inputs and build arguments for P and F. Require an
+   inventories, copied inputs and build arguments for P_acc and F. Require an
    explicit allowlist for the Desk file and any import closure it actually
    needs. In particular require byte-identical app entry, screen registry,
    Sources, launchers, delivery, Jobs, CLI, worker and storage sources.
    Review test harness changes separately outside the product closure.
-   Never merge the substitute into production or distribute F. No dirty
+   Never merge or distribute either acceptance commit. Ordinary rehearsal
+   and release stay on the production line. No dirty
    overlay, compile define, runtime selector, environment escape, alternate
    main, injected library, installed patch or protocol extension.
 3. Use one focused foreground test owner under
@@ -55,9 +60,10 @@ evidence. Keep their existing gates and normal staleness rules.
    at that path in the acceptance checkout, with a fixed call to the managed
    scenario instead of invoking `command.full_run`. Keep the ordinary
    rehearsal entry and all its assertions intact in the ordinary checkout.
-   Pin and review this test-only entry before freezing P and F, identical
-   for both. Match the exported Desk blob to exactly one of two reviewed
-   hashes before choosing P denials or F scenarios. Reject any other input.
+   Pin this entry and every helper independently of the product snapshot.
+   Match the exported Desk blob to exactly one of two reviewed hashes and
+   its expected revision role before choosing P_acc denials or F scenarios.
+   Reject any other input.
    Never select arbitrary scripts. Keep the exporter, validation and
    scheduling tools unchanged. No shell wrapper or generic exporter child.
    `export.py::run_child` gives only that exact child responsibility for
@@ -77,11 +83,24 @@ assertions, Darwin arm64, physical Odin dev-2026-12 and versioned CLT SDK.
 Keep the complete committed closure, gitlinks, prepared SQLite and TLS,
 SDK stubs, compiler libraries, Apple tool hashes and all existing bounds.
 
-Observe each export first, including native snapshots with the independently
-pinned build-stage driver. An independent reviewer supplies a distinct
+Before approval, run unchanged `export.py --observe` separately on clean
+P0, P_acc and F with no child, each at its own exact `HEAD == --revision`.
+Keep tracked-source cleanliness checks including gitlinks. Use identical
+prepared inputs, independently pinned driver bytes, compiler, SDK and
+Apple tools. Save all three revision-tagged observations and inventories.
+Require byte-identical `source_digest` and `toolchain_digest` for P0 and
+P_acc and identical resolved product inputs. Require the same toolchain
+and only the approved Desk closure delta for F. Stop on any mismatch.
+P0 is the comparison baseline only. Equivalence covers product inputs,
+never revision identity, approvals, image hashes or launch authority.
+
+For each executing revision (P_acc and F) an independent reviewer supplies a distinct
 0600 approval and selector over the exact seven fields HEAD40, ODIN_ROOT,
 CLT_SDK, DRIVER, DRIVER_SHA256, SOURCE_SHA256 and TOOLCHAIN_SHA256.
-Bind scenario and observer digests separately in the evidence. Verify again
+Use its own HEAD40 throughout selection, export, NOKO_DELIVERY_REVISION,
+build and bundle provenance and reports. Never label P_acc results as a
+P0 execution. Bind harness, scenario and observer digests separately in
+the evidence. Verify again
 at handoff and through teardown. Only the exporter supplies the five
 NOKO_DELIVERY values. Keep both snapshot postchecks. Check mode only,
 fixture versions enabled, release unset. Preserve SDK support,
@@ -92,7 +111,8 @@ no source version, `-o:none` and CLI-only version define as checked in
 
 ## One live fixture installation
 
-Use the real `OfflineRun` context in the exact exporter child. Reuse
+For positive and ordinary live-owner cases use the real `OfflineRun`
+context in the exact exporter child with unmodified peers. Reuse
 `command/check.py` helpers individually. Configure build once, review the
 synthetic icon against its independently pinned digest, call `stage` once
 each for A (1.0.0/1) and B (1.1.0/2). Keep denied then authorized build,
@@ -116,7 +136,9 @@ lease and named roots, absolute installed no-argument app, scratch cwd,
 null 0–2, workspace/install/channel/run 3–6, CLOEXEC, process group,
 PID/birth and [bound challenge](../../tests/desktop_delivery/managed/launch-frame.md).
 No stdout protocol. No concurrent invocation, input writes or second
-delivery owner. An owned, joined monitor may call only `request_stop`
+delivery owner. The isolated negative cases below replace only the
+specified parent behavior or its process placement, never add an owner.
+An owned, joined monitor may call only `request_stop`
 on the launcher during launch. Keep five-second startup, three-second
 Stop and existing job, supervisor and IO budgets, including observer time.
 
@@ -181,8 +203,11 @@ breakpoints on the exact Check images for cuts too short to poll. Resolve
 sites against the measured image and loaded address, arm before the
 relevant event (hold the real parent before Ack for app setup), rotate
 sites by phase and resume promptly. Arm child observations while the CLI
-waits for Intent, before releasing the parent from the durable slot cut. No code writes, altered returns,
-injected callbacks, synthetic peers, reparenting or changed wait ownership.
+waits for Intent, before releasing the parent from the durable slot cut.
+No code writes, altered returns, injected callbacks, debugger reparenting
+or changed wait ownership. Synthetic peers are forbidden in all positive
+and live-owner evidence. Only the isolated negative parent below may
+deliberately violate the launch stream. Never substitute the app or CLI.
 Read fixed values at completed operations. Snapshot files while the writer
 is held outside locks, then release. Validate ability to observe the
 sandboxed command and real app without changing host protections, signing,
@@ -224,6 +249,88 @@ owner close, Joined, EOF, exit zero, reap, absent group, final status and
 both profile probes. Require launcher joined/0. A client report, Desk
 transcript or final directory count alone cannot satisfy the table.
 
+## Isolated fault drivers for Cases 5 and 6
+
+Keep the fixed exporter child as foreground supervisor. For each injected
+case it starts and waits for one fixed, reviewed Python helper under
+`tests/desktop_delivery/managed/` with the same isolation and sandbox
+boundaries. Select only a closed case ID from the committed matrix.
+The helper alone creates a fresh sacrificial OfflineRun, builds, stages,
+installs and holds the lease. The supervisor owns the enclosing scratch,
+observers and evidence only. Never pass it lease, product or channel
+descriptors. No helper on the ordinary path. Never promote a fault run
+to positive, reconciliation or release evidence.
+
+**Parent refusal versus receiver refusal.** First submit bad selections
+to unchanged `OfflineRun.launch` and count zero execs. Separately start
+with the exact authorized selection. In the single-use fault helper only,
+bind a test subclass to the helper's private `launcher_session.Channel`
+before launch. Keep `Product.execute`, socketpair creation by the actual
+parent, spawn, peer credentials, pin/status checks, clock, cut callbacks,
+wait and fence handling intact. Override outbound send for one declared
+fault after serialization. No proxy, product hook or on-disk launcher
+edit. Require one injection at the expected phase, then retire the run.
+
+* Starting from the real Launch bytes, change only the selected field.
+  Use another private root ID, an earlier canonical state from the same
+  installation with the same slot shape, or a prior nonzero transaction.
+  For stale A with Previous occupied, compare the two returns to A in
+  A→B→A→B→A, retaining both sequences and receipts.
+  Separately corrupt magic, type or length, truncate header or body,
+  replay an earlier Launch, or answer a fresh Challenge with a previous
+  Ack. Keep replay bytes in memory only from an earlier exchange in the
+  same helper on F after clean release and fresh approval. For Ack
+  faults complete normal Launch and Challenge checks.
+  On unexpected Challenge for a bad Launch stop without Ack and fail the
+  case. A later binding mismatch in the parent cannot satisfy the veto.
+* Predeclare the receiver cut and expected fault per mutation. Capture
+  actual installed exec, bytes received, decode, identity, status/receipt
+  or challenge rejection in `generation_handshake`, exit, reap, group
+  absence, profile and effect deltas. Distinguish an early parser failure
+  from a reached stale-receipt comparison. Use P_acc only for guaranteed
+  pre-election denials. Keep any exchange capable of election on F.
+
+**Stream cuts.** Index each fault by channel, direction, frame, phase and
+byte offset. On NOKOLCH1 split the serialized Launch, Ack or Stop at a
+reviewed interior offset, loop over actual nonblocking send counts to
+that boundary, then withhold the suffix, resume for a fragmentation
+control, or shut down the writer for EOF. For backpressure constrain
+parent SO_SNDBUF, hold the reader before consumption and attempt bounded
+small writes of that frame only. Record effective capacity, request,
+return, errno, cumulative sent and consumed bytes and remaining deadline.
+Require actual EAGAIN for would-block and a positive short syscall for
+short-write credit. A deliberate split proves only prefix delivery.
+Close the parent endpoint at a measured drain barrier before terminal
+send for missing-terminal loss. Distinguish peer loss from failed local
+close and require independent observation of each claimed failure.
+
+The app→CLI Intent travels on a separate desktop socket. On F hold the
+real CLI before its read, observe `slot_flush` → `generation_flush` →
+`desktop_flush` around the actual write, and sample `write_at`, phase,
+return and errno before retry. At a confirmed partial or blocked flush
+have the fault parent close FD 5's peer, observe the app latch loss,
+release the reader and account for every subsequent write and admission.
+Also cut loss independently during drain and hold physical departure
+past Stop grace for unconfirmed join, then release and observe cleanup.
+Never pad the stream, forge syscall results or count FD 5 pressure as
+worker pressure. A small frame may fit completely even with reads held.
+Qualify each required short IO, backpressure and close-failure mechanism
+before relying on it. If the host cannot produce the actual condition,
+leave that row open for separate design review. Preserve native seam
+tests independently.
+
+**Actual parent death.** Use a dedicated helper with unchanged OfflineRun
+and Channel. Subscribe before starting it. At each designated barrier
+flush the pre-cut evidence, verify the direct helper PID/birth and app
+parent pair, SIGKILL only that helper and wait for its exact signal
+status. The supervisor must observe parent loss, app refusal or drain,
+all descendant exits, group disappearance and both lock probes. Keep
+the inherited run description with the app until exit. Never reacquire
+the lease, adopt wait ownership, relaunch, reconcile or infer Joined.
+Keep outer custody through physical departure and exporter postchecks.
+Missing descendants, ambiguous exit or failed cleanup leave the case
+open. Retain the signal result separately from the supervisor verdict.
+
 ## Cases and reuse
 
 For each case freeze an expected vector of app exec, election, Ready,
@@ -231,7 +338,7 @@ review, reserve, enqueue, desktop exec, Intent, admitted, dispatch, result,
 terminal and reap counts before execution. Distinguish zero from unobserved.
 Use separate counters for setup, storage, readback and teardown.
 
-Run reversible cases on the same live F owner. Use fresh launches and
+Run ordinary reversible cases on the same live F owner. Use fresh launches and
 approvals after each clean release. Never reset a fence, clone metadata
 or repair drift by hand to share builds. Order destructive cases last.
 Where an irreversible fault destroys continuity, use a separate fresh
@@ -314,12 +421,18 @@ Keep run, workspace and install custody until every owned child is gone.
 
 ## Small increments and verdict
 
-First review the fixture diff, owner entry, observations and rejection
-fixtures. Qualify the external barriers and process accounting before
-expensive builds. Next exercise the offscreen event script with the loose
-pair. Then freeze approved inputs, obtain missing production denials and
-run F's positive table, attachment, compatibility, recovery and fault
-matrix. Reuse measured inputs and evidence only when identical and intact.
+1. Review P0→P_acc custody and fault helpers, F's Desk-only diff, expected
+   vectors and Case 7 rejection fixtures. Keep ordinary detectors intact.
+2. Qualify process accounting, external barriers, real socket cuts and
+   parent-death supervision on disposable controls before expensive builds.
+   Exercise the loose offscreen pair. Controls give no installed credit.
+3. Freeze commits, compare the three observations and obtain separate
+   approvals. Collect missing P_acc denials and F's positive table first.
+4. Continue the live F attachment, compatibility and recovery matrix.
+   Run destructive and injected cases separately, then apply Case 7 to
+   copies of the measured evidence. Require independent review of all rows.
+
+Reuse measured inputs and evidence only when identical and intact.
 Keep one complete log path and final exit per foreground command, checked
 commit, approval identities, case inventory, observer loss counts, exporter
 postchecks and teardown in private evidence outside disposable scratch.
