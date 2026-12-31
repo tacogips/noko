@@ -8,13 +8,14 @@ import os
 from pathlib import Path
 import selectors
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 
 TESTS = Path(__file__).resolve().parents[1]
-OK, ACCEPTED, CONFLICT = 0, 1, 6
+OK, ACCEPTED, MISSING, CONFLICT, UNCERTAIN = 0, 1, 5, 6, 9
 
 SOURCE = (
     '{"format":"noko-local-v1","id":"native-demo","entryStepId":"choose",'
@@ -308,14 +309,66 @@ def check(fixture):
                       "durable_winner_unchanged": True}), flush=True)
 
 
+def check_uncertain_copy(f):
+    f.env["NOKO_TEST_UNSYNCED_COPY"] = "native-demo"
+    f.answer(SOURCE)
+    source = SOURCE.encode("utf-8")
+    project = f.profile.stat()
+    expected = b"noko-editor-copy-v1\n" + struct.pack("<QQQ", project.st_dev, project.st_ino, 0)
+    expected += b"".join(struct.pack("<Q", len(part)) + part
+                         for part in (b"default", b"native-demo", source, source))
+    reopened = "The copy reopened at the expected initial revision. Durability is unknown."
+
+    with f.session("uncertain-copy-after-source-inspection") as app:
+        f.register(app)
+        app.click("source", "native-demo")
+        app.click("describe", "Describe synthetic changelog")
+        app.click("generate", code=ACCEPTED)
+        app.state("ready")
+        app.click("save")
+        inspected = app.click("inspect")
+        assert inspected["inspected"] and not inspected["uncertain"]
+        assert "The document reopened with the expected identity and exact bytes." in inspected["labels"]
+        assert f.source.read_bytes() == source and not f.copy.exists()
+
+        published = app.click("copy saved", code=UNCERTAIN)
+        assert published["uncertain"] and not published["inspected"]
+        assert "Publication is visible but its durability is unknown. Inspect it before continuing." in published["labels"]
+        assert "Inspect publication" in published["labels"] and reopened not in published["labels"]
+        assert f.source.read_bytes() == source and f.copy.read_bytes() == expected
+        assert not f.copy.with_suffix(".stage").exists()
+        assert app.click("copy saved", code=-1)["panels"] == 0
+
+        # A failed inspection must leave the copy unverified. Restore the same
+        # record so the next explicit Inspect can verify the initial revision.
+        held = f.copy.with_suffix(".held")
+        f.copy.rename(held)
+        missing = app.click("inspect", code=MISSING)
+        assert missing["uncertain"] and not missing["inspected"]
+        assert "The source or editable copy is missing." in missing["labels"]
+        assert reopened not in missing["labels"]
+        assert f.source.read_bytes() == source and held.read_bytes() == expected
+        held.rename(f.copy)
+
+        verified = app.click("inspect")
+        assert verified["inspected"] and verified["uncertain"] and reopened in verified["labels"]
+        assert app.click("copy saved", code=-1)["panels"] == 0
+        assert f.source.read_bytes() == source and f.copy.read_bytes() == expected
+        assert len(f.starts()) == 1
+
+
 def main():
-    if len(sys.argv) != 4:
-        raise SystemExit("usage: journey.py PRIVATE_SCRATCH OFFSCREEN_DRIVER NOKO")
-    scratch, driver, noko = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+    args = sys.argv[1:]
+    fault = args[-1:] == ["--copy-publication-fault"]
+    if fault:
+        args.pop()
+    if len(args) != 3:
+        raise SystemExit("usage: journey.py PRIVATE_SCRATCH OFFSCREEN_DRIVER NOKO [--copy-publication-fault]")
+    scratch, driver, noko = (Path(arg).resolve(strict=True) for arg in args)
     assert scratch.is_dir() and not scratch.stat().st_mode & 0o077
     fixture = Fixture(scratch, str(driver), str(noko))
     try:
-        check(fixture)
+        (check_uncertain_copy if fault else check)(fixture)
     finally:
         (fixture.root / "fixture/closed").touch(mode=0o600)
         assert wait(fixture.custody_released, bool), "fixture process custody remained live"

@@ -17,6 +17,9 @@ Author_Admission :: struct {
 Author_Session :: distinct rawptr
 
 @(private)
+AUTHOR_COPY_PUBLICATION_TEST :: #config(AUTHOR_COPY_PUBLICATION_TEST, false)
+
+@(private)
 Author_Owner :: struct {
 	editor: ^Editor,
 	slot: int,
@@ -154,8 +157,15 @@ author_copy :: proc(session: ^Author_Session, source: string, using_expected: we
 	if locked != .Ok {return locked}
 	defer close_fd(project)
 	if s.uncertain {return .Uncertain}
+	when AUTHOR_COPY_PUBLICATION_TEST {
+		// The offscreen authoring driver opts in on a private fixture. Use the
+		// editor's existing interruption point, after rename and before sync.
+		original_fault := s.editor.fault
+		if string(posix.getenv("NOKO_TEST_UNSYNCED_COPY")) == source {s.editor.fault = .Stop_Published}
+	}
 	request := we.Request{revision = we.small(string(expected[:]))}
 	status := op_copy(s.editor, project, source, &request, nil)
+	when AUTHOR_COPY_PUBLICATION_TEST {s.editor.fault = original_fault}
 	if status == .Uncertain {
 		s.uncertain = true
 		s.copy_publication = {source = we.small(source), source_revision = expected}

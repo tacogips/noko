@@ -87,7 +87,7 @@ author_build :: proc(v: ^appshell.View, f: ^appshell.Frame, d: ^Author_View) {
 		d.source.n > 0 && d.description != "" && d.proposal.state == .None && (!d.revise || d.loaded))
 	if d.copy_uncertain {
 		author_button(f, v, d, 24, 536, 176, "Inspect publication", .Inspect)
-		if d.inspected {author_label(f, v, 601, "The copy reopened at the expected initial revision. Durability is unknown.")}
+		if d.copy_inspected {author_label(f, v, 601, "The copy reopened at the expected initial revision. Durability is unknown.")}
 		return
 	}
 	p := &d.proposal
@@ -109,8 +109,8 @@ author_build :: proc(v: ^appshell.View, f: ^appshell.Frame, d: ^Author_View) {
 	}
 	if p.state == .Saved {
 		author_button(f, v, d, 24, 536, 176, "Inspect publication", .Inspect)
-		author_button(f, v, d, 208, 536, 180, "Create editable copy", .Copy, enabled = can_change && !d.revise && d.inspected && p.editable)
-		if d.inspected {
+		author_button(f, v, d, 208, 536, 180, "Create editable copy", .Copy, enabled = can_change && !d.revise && d.document_inspected && p.editable)
+		if d.document_inspected {
 			author_label(f, v, 601, "The exact document reopened. Durability is unknown." if p.uncertain else "The document reopened with the expected identity and exact bytes.")
 		}
 	}

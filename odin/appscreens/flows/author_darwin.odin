@@ -45,7 +45,8 @@ AUTHOR_CHOICES :: 2 * pv.MAX_VIEW_MODELS
 Author_View :: struct {
 	stamp: u64,
 	profile: Author_Profile,
-	open, writable, revise, loaded, copy_missing, approved, inspected, copy_uncertain: bool,
+	open, writable, revise, loaded, copy_missing, approved, document_inspected: bool,
+	copy_uncertain, copy_inspected: bool,
 	project, executable, description: string,
 	instance: pv.Text,
 	providers: [pv.MAX_VIEW_MODELS]Author_Choice,
@@ -82,7 +83,7 @@ author_reset_draft :: proc(a: ^Author) {
 	wh.author_discard(&a.session)
 	wh.author_detach_drafter(&a.session)
 	if a.drafter.user != nil {da.draft_agent_close(&a.drafter)}
-	a.view.proposal, a.view.inspected = {}, false
+	a.view.proposal, a.view.document_inspected = {}, false
 }
 
 @(private)
@@ -242,16 +243,16 @@ author_operate :: proc(a: ^Author, op: Author_Op, index: int, text: string) -> w
 		return .Ok
 	}
 	if op == .Inspect {
-		if a.view.copy_uncertain {
+		if v.copy_uncertain {
 			status := wh.author_reopen_copy(&a.session)
-			v.inspected = status == .Ok
+			v.copy_inspected = status == .Ok
 			return status
 		}
 		status := wh.author_reopen(&a.session)
-		v.inspected = status == .Ok
+		v.document_inspected = status == .Ok
 		return status
 	}
-	if v.proposal.uncertain || a.view.copy_uncertain {return .Uncertain}
+	if v.proposal.uncertain || v.copy_uncertain {return .Uncertain}
 	switch op {
 	case .Project: return author_project(a, text)
 	case .Grant:
@@ -279,11 +280,11 @@ author_operate :: proc(a: ^Author, op: Author_Op, index: int, text: string) -> w
 		if !v.writable {return .Denied}
 		target := v.head.source_revision
 		if !v.copy_missing || !v.revise {
-			if v.revise || v.proposal.state != .Saved || !v.inspected {return .Conflict}
+			if v.revise || v.proposal.state != .Saved || !v.document_inspected {return .Conflict}
 			target = v.proposal.revision
 		}
 		status := wh.author_copy(&a.session, we.text(&v.source), target)
-		a.view.copy_uncertain = status == .Uncertain
+		v.copy_uncertain, v.copy_inspected = status == .Uncertain, false
 		if status == .Ok && v.revise {
 			head, loaded := wh.author_head(&a.session, we.text(&v.source), we.text(&v.node))
 			v.head, v.loaded, v.copy_missing = head, loaded == .Ok, false
@@ -312,7 +313,7 @@ author_operate :: proc(a: ^Author, op: Author_Op, index: int, text: string) -> w
 	case .Save:
 		status := wh.author_save(&a.session, v.proposal.revision, v.head if v.revise else wh.Author_Head{})
 		v.proposal = wh.author_view(&a.session)
-		v.inspected = false
+		v.document_inspected = false
 		return status
 	case .Discard: author_reset_draft(a)
 	case .Open, .Close, .Inspect: return .Invalid

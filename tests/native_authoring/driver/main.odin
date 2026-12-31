@@ -137,13 +137,20 @@ drive :: proc(s: ^kit.Session, user: rawptr) -> int {
 		data, have := appmodel.model_data(&shell.model, "flows", flows.Data)
 		if !have {return 7}
 		d := &data.author
+		labels, label_err := make([]string, shell.frame.label_count, context.temp_allocator)
+		if label_err != nil {return 8}
+		for label, i in shell.frame.labels[:shell.frame.label_count] {
+			labels[i] = label.text
+		}
 		result := struct {
 			code, panels, models, selected: int,
 			state, problem: string,
 			open, approved, loaded, copy_missing, inspected, uncertain: bool,
 			counter: u64,
+			labels: []string,
 		}{code, input.calls, d.model_count, d.model, we.draft_state_text(d.proposal.state), d.problem,
-			d.open, d.approved, d.loaded, d.copy_missing, d.inspected, d.proposal.uncertain || d.copy_uncertain, d.head.counter}
+			d.open, d.approved, d.loaded, d.copy_missing, d.copy_inspected if d.copy_uncertain else d.document_inspected,
+			d.proposal.uncertain || d.copy_uncertain, d.head.counter, labels}
 		if !kit.emit(result, context.temp_allocator) {return 8}
 	}
 	return 9
