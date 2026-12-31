@@ -45,8 +45,8 @@ DRIVE_HELP := [?]Saved_Help_Row{
 	{"permissions_get", "reader", "read", "file-id permission-id", "", "\"file-id\":\"F\",\"permission-id\":\"P\""},
 	{"comments_list", "reader", "read", "file-id [page-size page-token page-all max-pages]", "", "\"file-id\":\"F\""},
 	{"comments_get", "reader", "read", "file-id comment-id", "", "\"file-id\":\"F\",\"comment-id\":\"C\""},
-	{"replys_list", "reader", "read", "file-id comment-id [page-size page-token page-all max-pages]", "", "\"file-id\":\"F\",\"comment-id\":\"C\""},
-	{"replys_get", "reader", "read", "file-id comment-id reply-id", "", "\"file-id\":\"F\",\"comment-id\":\"C\",\"reply-id\":\"R\""},
+	{"replies_list", "reader", "read", "file-id comment-id [page-size page-token page-all max-pages]", "", "\"file-id\":\"F\",\"comment-id\":\"C\""},
+	{"replies_get", "reader", "read", "file-id comment-id reply-id", "", "\"file-id\":\"F\",\"comment-id\":\"C\",\"reply-id\":\"R\""},
 	{"revisions_list", "reader", "read", "file-id [page-size page-token page-all max-pages]", "", "\"file-id\":\"F\""},
 	{"revisions_get", "reader", "read", "file-id revision-id", "", "\"file-id\":\"F\",\"revision-id\":\"V\""},
 	{"revisions_download", "reader", "read", "file-id revision-id [max-bytes output overwrite]", "--connector-create-grant PATH for output. Drive replacement also needs --connector-overwrite-grant PATH.", "\"file-id\":\"F\",\"revision-id\":\"V\""},
@@ -64,9 +64,9 @@ DRIVE_HELP := [?]Saved_Help_Row{
 	{"comments_create", "writer", "change", "file-id content", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"content\":\"Fixture\""},
 	{"comments_update", "writer", "change", "file-id comment-id confirm-comment-id content", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"confirm-comment-id\":\"C\",\"content\":\"Fixture\""},
 	{"comments_delete", "writer", "delete", "file-id comment-id confirm-comment-id", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"confirm-comment-id\":\"C\""},
-	{"replys_create", "writer", "change", "file-id comment-id content [action]", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"content\":\"Fixture\""},
-	{"replys_update", "writer", "change", "file-id comment-id reply-id confirm-reply-id content", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"reply-id\":\"R\",\"confirm-reply-id\":\"R\",\"content\":\"Fixture\""},
-	{"replys_delete", "writer", "delete", "file-id comment-id reply-id confirm-reply-id", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"reply-id\":\"R\",\"confirm-reply-id\":\"R\""},
+	{"replies_create", "writer", "change", "file-id comment-id content [action]", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"content\":\"Fixture\""},
+	{"replies_update", "writer", "change", "file-id comment-id reply-id confirm-reply-id content", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"reply-id\":\"R\",\"confirm-reply-id\":\"R\",\"content\":\"Fixture\""},
+	{"replies_delete", "writer", "delete", "file-id comment-id reply-id confirm-reply-id", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"comment-id\":\"C\",\"reply-id\":\"R\",\"confirm-reply-id\":\"R\""},
 	{"revisions_update", "writer", "change", "file-id revision-id confirm-revision-id keep-forever and/or publish", "Review with --plan --snapshot TOKEN --step STEP. Launch with --connector-apply ID --connector-confirm DIGEST.", "\"file-id\":\"F\",\"revision-id\":\"V\",\"confirm-revision-id\":\"V\",\"keep-forever\":true"},
 }
 
