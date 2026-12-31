@@ -264,12 +264,17 @@ def read_cases(suite, tester):
             c.seed(scopes)
             c.api_peer = c.api(direct.answer(response))
             if idx == 0:
-                listed = c.cli(["connector", "calendar", "--help", "--operations"]).decode().splitlines()
-                check(set(listed) == {"calendars", "events", "event", "free_busy", "create", "update", "delete",
+                listing = c.cli(["connector", "calendar", "--help", "--operations"])
+                listed = re.findall(r"^  noko\.connector\.calendar\.(\S+)  ", listing.decode(), re.MULTILINE)
+                check(len(listed) == 10 and set(listed) == {"calendars", "events", "event", "free_busy", "create", "update", "delete",
                                       "raw_read", "raw_write", "raw_delete"}, "all ten saved operations discoverable")
+                blocks = []
                 for word in listed:
                     help_ = c.cli(["connector", "calendar", word, "--help", "--operation"])
-                    check(f"calendar.{word}".encode() in help_ and b"Operands:" in help_, "exact operation help")
+                    check(f"--connector-grant calendar.{word}@fixture".encode() in help_
+                          and b"    fields:  " in help_, "exact operation help")
+                    blocks.append(help_)
+                check(listing == b"".join(blocks), "listing contains only individual Calendar help blocks")
             token = c.register(op, operands)
             c.review(op, token, ok=False)
             c.workflow(op, 11, token, ok=False, grant=f"calendar.delete@{ACCOUNT}")

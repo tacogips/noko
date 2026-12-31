@@ -341,10 +341,14 @@ def journey(c, row):
 
 def parser_denials(c):
     listed = c.cli("connector", "sheets", "--help", "--operations").decode()
-    require(listed.splitlines() == ["sheets." + row.op for row in ROWS], "help lists all 17 Sheets operations")
+    ids = re.findall(r"^  (noko\.\S+)  ", listed, re.MULTILINE)
+    require(ids == ["noko.connector.sheets." + row.op for row in ROWS], "help lists all 17 Sheets operations")
+    blocks = []
     for row in ROWS:
         help_text = c.cli("connector", "sheets", row.op, "--help", "--operation").decode()
-        require(f"sheets.{row.op}@" in help_text, "help shows the concrete selector")
+        require(f"--connector-grant sheets.{row.op}@fixture" in help_text, "help shows the concrete selector")
+        blocks.append(help_text)
+    require(listed == "".join(blocks), "listing contains exactly the 17 individual help blocks")
     invalid = [
         plan("values_clear", dict(A1, **{"confirm-range": "Tab!B1"})),
         plan("spreadsheet_get", {}, version="1"),
