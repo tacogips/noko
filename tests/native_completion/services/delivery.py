@@ -2,6 +2,7 @@
 
 from collections import Counter
 import filecmp
+import hashlib
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ def load(name, source):
 help_fixture = load("delivery_help", "core/check_help.py")
 api = load("delivery_stage", "build_stage/check.py")
 command = load("delivery_command", "command/check.py")
+from launcher_receipt import MAX_RECORD  # noqa: E402
 
 
 def sandbox_command(path, binary, blocked=None):
@@ -39,6 +41,43 @@ def sandbox_command(path, binary, blocked=None):
     path.write_text('#!/bin/sh\nexec ' + shlex.join(args) + ' "$@"\n')
     path.chmod(0o700)
     return path
+
+
+def record_stage_sidecar(path, staged, measured_roles):
+    """Keep the bounded decoder input and independent facts in the rehearsal log."""
+    pin = staged["bundle_pin"]
+    evidence = {
+        "bundle_pin": pin,
+        "version": staged["version"],
+        "build_number": staged["build_number"],
+        "tree_digest": staged["tree_digest"],
+        "roles": {role: {"name": api.ROLES[role], "length": length, "sha256": digest.hex()}
+                  for role, (length, digest) in measured_roles.items()},
+    }
+    try:
+        with open(path, "rb", opener=lambda leaf, flags: os.open(
+                leaf, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_mode != (stat.S_IFREG | 0o600) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid()):
+                raise ValueError("bundle record is not a private regular file")
+            record = stream.read(MAX_RECORD + 1)
+        evidence["record_length"] = len(record)
+        if len(record) > MAX_RECORD:
+            raise ValueError("bundle record exceeds the read bound")
+        evidence["record_hex"] = record.hex()
+        if command.bundle_roles(record, pin) != measured_roles:
+            raise ValueError("bundle record roles differ from measured staged images")
+        if record[-32:].hex() != staged["tree_digest"]:
+            raise ValueError("bundle record tree digest differs from the native stage result")
+    except (OSError, ValueError) as error:
+        evidence.update(result="refused", error=str(error))
+        raise
+    else:
+        evidence["result"] = "matched"
+        return record
+    finally:
+        print("Native stage sidecar " + json.dumps(evidence, sort_keys=True), flush=True)
 
 
 class CheckedRun(command.OfflineRun):
@@ -79,7 +118,7 @@ class CheckedRun(command.OfflineRun):
             if args[0] == "build":
                 self.verify_build(args, json.loads(outcome[1])["build_pin"])
             elif args[0] == "stage":
-                self.verify_stage(args[2], json.loads(outcome[1])["bundle_pin"])
+                self.verify_stage(args[2], json.loads(outcome[1]))
         return outcome
 
     def verify_build(self, args, pin):
@@ -98,8 +137,9 @@ class CheckedRun(command.OfflineRun):
             api.stage_controls(self.setup.stage_driver, self.env, self.api_work, copy,
                                [generation, digest, icon, api.digest(icon.read_bytes())])
 
-    def verify_stage(self, build_pin, bundle_pin):
+    def verify_stage(self, build_pin, staged):
         version, number, build = self.generations[build_pin]
+        bundle_pin = staged["bundle_pin"]
         generation, digest = bundle_pin.split(":")
         workspace = self.path / "workspace"
         box = workspace / ("stage-" + generation)
@@ -107,10 +147,14 @@ class CheckedRun(command.OfflineRun):
         assert {entry.name for entry in box.iterdir()} == {"Noko.app", "bundle.record"}
         assert stat.S_IMODE(app.lstat().st_mode) == 0o755
         assert all(member.lstat().st_nlink == 1 for member in app.rglob("*") if member.is_file())
-        for role in api.ROLES:
-            member = app / "Contents/MacOS" / role
-            assert filecmp.cmp(build / role, member, shallow=False), role
-            api.inspect_image(member.read_bytes())
+        measured_roles = {}
+        for role, name in enumerate(api.ROLES):
+            member = app / "Contents/MacOS" / name
+            assert filecmp.cmp(build / name, member, shallow=False), name
+            image = member.read_bytes()
+            api.inspect_image(image)
+            measured_roles[role] = (len(image), hashlib.sha256(image).digest())
+            del image
         icon = app / "Contents/Resources/NokoAppIcon.icns"
         api.inspect_icon(icon.read_bytes())
         info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
@@ -121,12 +165,17 @@ class CheckedRun(command.OfflineRun):
         assert b"Allocation" in refused.stderr.split()
         inspected = self.driver("inspect", workspace, generation, digest)
         assert inspected.stdout == f"{version} {number}\n".encode("ascii")
+        assert (staged["version"], staged["build_number"]) == (version, number)
+        sidecar = box / "bundle.record"
+        record = record_stage_sidecar(sidecar, staged, measured_roles)
         if number == 1:
             inspect_root = self.path / "api-install"
             inspect_root.mkdir(mode=0o700)
             relocated = inspect_root / "Noko.app"
             shutil.copytree(app, relocated)
-            shutil.copy2(box / "bundle.record", inspect_root / ("bundle-" + generation))
+            relocated_record = inspect_root / ("bundle-" + generation)
+            relocated_record.write_bytes(record)
+            shutil.copystat(sidecar, relocated_record)
             api.inspect_controls(self.setup.stage_driver, self.env, workspace, inspect_root,
                                  (generation, digest), relocated)
         assert build_pin not in self.staged
