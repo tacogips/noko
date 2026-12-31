@@ -30,6 +30,8 @@ def exercise(case):
             return Response(drop=True)
         if reply[0] == "reject":
             return Response.json({"secret": API_KEY}, 403)
+        if reply[0] == "partial-http":
+            return Response.json({"id": "unconfirmed"}, 206)
         if req.target == "/emails":
             return Response.json({"id": "sent-id", "Echo": "fixture%2Fkey-CANARY",
                                   "New": {"Mixed-Case": [True, 9, "known-safe"]}}, 202)
@@ -93,6 +95,10 @@ def exercise(case):
     assert json.loads(case.api.requests()[-1].body) == {"scheduled_at": scheduled}
     assert [req.method for req in case.api.requests()[-3:]] == ["GET", "GET", "PATCH"]
     assert all(req.bearer == "Bearer read-fixture" for req in case.api.requests()[-3:-1])
+    count = len(case.all_requests())
+    repeated = json.loads(case.operation("emails.update", "writer", *args, *apply, code=4))
+    assert repeated["state"] == "outcome_unknown" and len(case.all_requests()) == count
+    assert json.loads(case.operation("emails.update", "writer", "--status", apply[1]))["ids"] == ["scheduled-id"]
     stale = approve(case, "emails.update", args)
     previous_schedule[0] = "2027-01-15T08:03:00Z"
     case.operation("emails.update", "writer", *args, *stale, code=3)
@@ -108,6 +114,9 @@ def exercise(case):
         [email() | {"headers": {"X-Header": "bad\nvalue"}}],
         [email() | {"from": "different@example.com"}],
         [email() | {"attachments": [{"filename": "secret", "path": "https://other.test/"}]}],
+        [email() | {"attachments": [{"filename": "bad.txt", "content": "!!!!"}]}],
+        [email() | {"scheduled_at": "2027-01-15T09:02:00+00:60"}],
+        [email() | {"scheduled_at": "2027-01-15T08:02:00.000"}],
         b'[{"from":"from@example.com","from":"from@example.com","to":"to@example.com","subject":"s","text":"x"}]',
         b'[{"from":"from@example.com","to":"to@example.com","subject":"s","text":"x","overflow":9223372036854775808}]',
     ):
@@ -120,6 +129,25 @@ def exercise(case):
     large = writer_args(case, "emails.batch", [email(["to@example.com"] * 50)] + [email()] * 99)
     large_apply = approve(case, "emails.batch", large)
     assert len(json.loads(case.operation("emails.batch", "writer", *large, *large_apply))["ids"]) == 100
+
+    scheduled_body = compact(email() | {"scheduled_at": scheduled,
+                                      "attachments": [{"filename": "fixture.txt", "content": "Zg=="}]})
+    args = writer_args(case, "emails.send", scheduled_body)
+    apply = approve(case, "emails.send", args)
+    assert json.loads(case.operation("emails.send", "writer", *args, *apply))["ids"] == ["sent-id"]
+    assert case.api.requests()[-1].body == scheduled_body
+
+    for variant, expected_state, code in (
+        ("reject", "auth_rejected", 1),
+        ("partial-http", "outcome_unknown", 4),
+    ):
+        reply[0] = variant
+        apply = approve(case, "emails.send", args)
+        count = len(case.api.requests())
+        result = json.loads(case.operation("emails.send", "writer", *args, *apply, code=code))
+        assert result["state"] == expected_state and result["ids"] == []
+        assert json.loads(case.operation("emails.send", "writer", "--status", apply[1], code=code)) == result
+        assert len(case.api.requests()) == count + 1
 
     for variant, expected_ids in (("partial", ["observed-first", ""]), ("ambiguous", ["", ""])):
         reply[0] = variant
@@ -138,6 +166,26 @@ def exercise(case):
     case.operation("emails.send", "writer", "--status", apply[1], code=4)
     case.operation("emails.send", "writer", *args, *apply, code=4)
     assert len(case.api.requests()) == count + 1
+
+    keyed = writer_args(case, "emails.send", email(), "--idempotency-key", "lost-key")
+    lost = approve(case, "emails.send", keyed)
+    count = len(case.api.requests())
+    case.operation("emails.send", "writer", *keyed, *lost, code=4)
+    assert len(case.api.requests()) == count + 1
+    assert case.api.requests()[-1].key == "lost-key"
+    fresh = approve(case, "emails.send", keyed)
+    refused = json.loads(case.operation("emails.send", "writer", *keyed, *fresh, code=1))
+    assert refused["state"] == "pre_send_failure"
+    assert json.loads(case.operation("emails.send", "writer", "--status", lost[1], code=4))["state"] == "outcome_unknown"
+    assert len(case.api.requests()) == count + 1
+
+    unsynced = approve(case, "emails.send", args)
+    count = len(case.api.requests())
+    case.operation("emails.send", "writer", *args, *unsynced, code=4,
+                   env={"NOKO_RESEND_FIXTURE_FAIL_SYNC": "claim"})
+    case.operation("emails.send", "writer", "--status", unsynced[1], code=4)
+    case.operation("emails.send", "writer", *args, *unsynced, code=4)
+    assert len(case.api.requests()) == count
 
     got_request = threading.Event()
     release = threading.Event()

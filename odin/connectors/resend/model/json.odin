@@ -17,12 +17,21 @@ Document :: struct {
 // including on failure. The caller retains the original wire bytes.
 open :: proc(doc: ^Document, text: string, limit: int) -> (json.Value, bool) {
 	if len(text) == 0 || len(text) > limit || !utf8.valid_string(text) || !valid_tokens(text) {return nil, false}
-	bytes, err := make([]byte, min(128 * 1024 * 1024, max(4096, 32 * len(text))))
-	if err != nil {return nil, false}
-	doc.bytes = bytes
-	mem.arena_init(&doc.arena, bytes)
-	value, parsed := json.parse(text, .JSON, true, mem.arena_allocator(&doc.arena))
-	return value, parsed == nil
+	MAX_ARENA :: 128 * 1024 * 1024
+	size := max(4096, 32 * min(len(text), MAX_ARENA / 32))
+	for {
+		bytes, err := make([]byte, size)
+		if err != nil {return nil, false}
+		doc.bytes = bytes
+		mem.arena_init(&doc.arena, bytes)
+		value, parsed := json.parse(text, .JSON, true, mem.arena_allocator(&doc.arena))
+		if parsed == nil {return value, true}
+		close(doc)
+		// A compact nested object can use more than 32 bytes of arena per
+		// input byte. Retry only arena exhaustion and keep the same ceiling.
+		if parsed != .Out_Of_Memory || size == MAX_ARENA {return nil, false}
+		size = min(2 * size, MAX_ARENA)
+	}
 }
 
 close :: proc(doc: ^Document) {

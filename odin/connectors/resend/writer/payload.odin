@@ -177,14 +177,46 @@ recipients :: proc(value: json.Value, allowed: []string) -> (int, bool) {
 @(private)
 schedule :: proc(s: string, now: i64, cap: int) -> bool {
 	if cap <= 0 || now <= 0 || now > max(i64) - i64(cap) {return false}
-	tt, n := time.iso8601_to_time_utc(s)
-	if n == 0 || n != len(s) {return false}
-	unix := time.time_to_unix(tt)
-	return unix > now && unix <= now + i64(cap)
+	unix, valid := scheduled_time(s)
+	return valid && unix > now && unix <= now + i64(cap)
+}
+
+// The provider and local input both use an explicit RFC 3339 offset.
+scheduled_time :: proc(s: string) -> (i64, bool) {
+	if len(s) < 20 || len(s) > 35 || s[10] != 'T' && s[10] != 't' {return 0, false}
+	zone := 19
+	if s[zone] == '.' {
+		zone += 1
+		first_digit := zone
+		for zone < len(s) && s[zone] >= '0' && s[zone] <= '9' {zone += 1}
+		if zone == first_digit {return 0, false}
+	}
+	switch len(s) - zone {
+	case 1:
+		if s[zone] != 'Z' && s[zone] != 'z' {return 0, false}
+	case 6:
+		if s[zone] != '+' && s[zone] != '-' || s[zone+3] != ':' {return 0, false}
+		_, hour := spec.decimal(s[zone+1:zone+3], 23)
+		_, minute := spec.decimal(s[zone+4:], 59)
+		if !hour || !minute {return 0, false}
+	case:
+		return 0, false
+	}
+	local, offset, n := time.iso8601_to_time_and_offset(s)
+	if n != len(s) {return 0, false}
+	// Apply the offset in seconds so it cannot overflow the nanosecond clock.
+	nanos := time.time_to_unix_nano(local)
+	seconds := nanos / 1_000_000_000
+	if nanos % 1_000_000_000 < 0 {seconds -= 1}
+	return seconds - i64(offset) * 60, true
 }
 
 @(private)
 inline_content :: proc(s: string) -> bool {
 	n, err := base64.decoded_len(s, options = {.Strict})
-	return err == nil && n > 0
+	if err != nil || n == 0 {return false}
+	for c in transmute([]u8)strings.trim_right(s, "=") {
+		if base64.DEC_TABLE[c] < 0 {return false}
+	}
+	return true
 }

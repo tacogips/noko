@@ -258,7 +258,10 @@ write_command :: proc(host: ^Host, session: ^account.Session, args: ^spec.Select
 				grant = args.grant, intent = args.intent}
 			historical := writer.status(dir, session, &status_args)
 			defer writer.result_destroy(&historical)
-			if historical.state != .Invalid && historical.state != .Planned {return {status = .Outcome_Unknown}}
+			if historical.state != .Invalid && historical.state != .Planned {
+				repeated := writer.Result{state = .Outcome_Unknown}
+				return write_result(&repeated)
+			}
 			return {status = .Denied}
 		}
 		current, found := update_state(host, session, &state_reader, args)
@@ -459,10 +462,10 @@ update_state :: proc(host: ^Host, session, current: ^account.Session, args: ^spe
 	value, valid := model.open(&doc, string(bytes), spec.MAX_BODY)
 	object, obj := value.(json.Object)
 	scheduled := model.text(object, "scheduled_at")
-	parsed, n := time.iso8601_to_time_utc(scheduled)
+	unix, parsed := writer.scheduled_time(scheduled)
 	if !valid || !obj || model.text(object, "id") != args.target ||
-				model.text(object, "last_event") != "scheduled" || n != len(scheduled) || n == 0 ||
-				time.time_to_unix(parsed) <= account.wall_now(current.env) {return {}, false}
+				model.text(object, "last_event") != "scheduled" || !parsed ||
+				unix <= account.wall_now(current.env) {return {}, false}
 	binding := update_binding(current)
 	fingerprint := storage.frame_hash("resend/update-state/v1", args.target, scheduled, "scheduled", string(binding[:]))
 	return {fingerprint, current, account.session_live}, account.session_live(current) && account.session_live(session)

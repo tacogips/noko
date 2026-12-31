@@ -102,7 +102,7 @@ answer :: proc(response: []u8, status_code: int, credential: string, args: ^spec
 		result.state = .Rejected
 		return result
 	}
-	if status_code < 200 || status_code >= 300 {return result}
+	if status_code < 200 || status_code >= 300 || status_code == 206 {return result}
 	doc: model.Document
 	defer model.close(&doc)
 	value, valid := model.open(&doc, string(response), spec.MAX_BODY)
