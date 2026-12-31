@@ -39,6 +39,7 @@ Driver :: struct {
 	request: window.Resident_Request,
 	live: bool,
 	code: int,
+	profile_change: i64, // revision returned by the last profile command
 }
 
 Probe :: struct {
@@ -138,9 +139,11 @@ Frame :: struct {
 	revision, acted, failures: u64,
 	active: int,
 	pixels: u64,
+	profile_name: string,
+	profile_revision, profile_change: i64,
 }
 
-emit_frame :: proc(sh: ^appshell.Shell, want_pixels: bool) -> bool {
+emit_frame :: proc(d: ^Driver, sh: ^appshell.Shell, want_pixels: bool) -> bool {
 	pixels, err := appshell.shell_capture(sh, WIDTH, HEIGHT, 1)
 	if err != .None {return false}
 	defer paint.release(&pixels)
@@ -168,8 +171,20 @@ emit_frame :: proc(sh: ^appshell.Shell, want_pixels: bool) -> bool {
 	}
 	health, _ := appmodel.model_health(&sh.model, topics.SCREEN.source.id)
 	if health == nil {return false}
-	frame := Frame{labels, targets[:], appmodel.model_revision(&sh.model, topics.SCREEN.source.id),
-		health.acted, health.failures, sh.active, digest}
+	frame := Frame{
+		labels = labels, targets = targets[:], active = sh.active, pixels = digest,
+		revision = appmodel.model_revision(&sh.model, topics.SCREEN.source.id),
+		acted = health.acted, failures = health.failures,
+	}
+	if d.probe && sh.active == TOPICS {
+		// Report the profile from the snapshot used for this frame. Reading the
+		// catalog again here would acknowledge before the screen sees the change.
+		if data, ok := appmodel.model_data(&sh.model, topics.SCREEN.source.id, topics.Data); ok && data.profile.known {
+			frame.profile_name = strings.trim_right(string(data.profile.name[:]), "\x00")
+			frame.profile_revision = data.profile.revision
+		}
+		frame.profile_change = d.profile_change
+	}
 	return kit.emit(frame, context.temp_allocator)
 }
 
@@ -222,12 +237,12 @@ control :: proc(d: ^Driver, sh: ^appshell.Shell, verb, arg: string) -> bool {
 		d.request.hooks.visibility(nil, d.request.user, .Visible)
 	case "frame", "pixels":
 	case:
-		return d.probe && inject(sh, verb, arg)
+		return d.probe && inject(d, sh, verb, arg)
 	}
 	return true
 }
 
-inject :: proc(sh: ^appshell.Shell, verb, arg: string) -> bool {
+inject :: proc(d: ^Driver, sh: ^appshell.Shell, verb, arg: string) -> bool {
 	switch verb {
 	case "hold": sync.atomic_store_explicit(&faults.hold, true, .Release)
 	case "held": return sync.sema_wait_with_timeout(&faults.entered, 7 * time.Second)
@@ -241,7 +256,9 @@ inject :: proc(sh: ^appshell.Shell, verb, arg: string) -> bool {
 	case "fail-row":
 		sync.atomic_store_explicit(&faults.failure, -len("Last retained history entry"), .Release)
 	case "profile":
-		return switch_profile(sh.model.hub.env.home, arg)
+		revision, ok := switch_profile(sh.model.hub.env.home, arg)
+		if !ok {return false}
+		d.profile_change = revision
 	case "fill":
 		// Only a probe uses unsupported actions to fill real outcome capacity.
 		for i in 0..<appmodel.MAX_ACTIONS {
@@ -255,29 +272,33 @@ inject :: proc(sh: ^appshell.Shell, verb, arg: string) -> bool {
 
 // A probe uses the same native profile owner as Settings. It never changes
 // the HOME-based topic store.
-switch_profile :: proc(home, name: string) -> bool {
-	if name != "default" && name != "other" {return false}
+switch_profile :: proc(home, name: string) -> (i64, bool) {
+	if name != "default" && name != "other" {return 0, false}
 	observation: profiles.Observed
 	profiles.observe(home, &observation)
 	if observation.state == .Absent {
-		if profiles.bootstrap(home, &observation) != .None {return false}
+		if profiles.bootstrap(home, &observation) != .None {return 0, false}
 		profiles.observe(home, &observation)
 	}
-	if observation.state != .Ready {return false}
+	if observation.state != .Ready {return 0, false}
 	buffer: [4096]u8
 	root, located := profiles.root(home, buffer[:])
-	if !located {return false}
+	if !located {return 0, false}
 	next: lc.Catalog
 	active := profiles.active_name(&observation)
 	current := &observation.catalog
-	want, found := lc.catalog_find(current, name)
+	_, found := lc.catalog_find(current, name)
 	if !found {
 		if lc.catalog_change(root, {op = .Create, expected_revision = current.revision, expected_profile = active, name = name}, &next) != .None {
-			return false
+			return 0, false
 		}
 		observation.catalog = next
-	} else if want >= 0 && active == name {return true}
-	return lc.catalog_change(root, {op = .Switch, expected_revision = current.revision, expected_profile = active, name = name}, &next) == .None
+	} else if active == name {return current.revision, true}
+	if lc.catalog_change(root, {op = .Switch, expected_revision = current.revision,
+		expected_profile = profiles.active_name(&observation), name = name}, &next) != .None {
+		return 0, false
+	}
+	return next.revision, true
 }
 
 script :: proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr) -> window.Result {
@@ -286,7 +307,7 @@ script :: proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window
 	d.menu = d.open
 	d.request = turn({phase = .Idle}, sh)
 	d.live = d.request.action == .Open
-	if !d.live || !emit_frame(sh, false) {return {failure = .Init_Rejected}}
+	if !d.live || !emit_frame(d, sh, false) {return {failure = .Init_Rejected}}
 	for {
 		free_all(context.temp_allocator)
 		buffer: [128]u8
@@ -307,11 +328,14 @@ script :: proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window
 			break
 		}
 		verb, _, arg := strings.partition(line, " ")
-		if !control(d, sh, verb, arg) {break}
+		if !control(d, sh, verb, arg) {
+			fmt.eprintln("Topics controller command failed:", verb)
+			break
+		}
 		// A click is routed against the presented frame from the preceding
 		// reply. The turn then takes the feed and applies real outcomes.
 		if d.live {_ = turn({phase = .Live}, sh)}
-		if !emit_frame(sh, verb == "pixels") {break}
+		if !emit_frame(d, sh, verb == "pixels") {break}
 	}
 	fmt.eprintln("Topics controller failed to complete the Desk lifecycle")
 	d.code = 1

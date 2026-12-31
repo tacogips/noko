@@ -5,7 +5,7 @@ Only the separate probe process injects faults. All processes are owned and
 reaped here. Clocked schedules use the existing private fixture listener.
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 from hashlib import sha256
 import json
@@ -246,6 +246,10 @@ class Screen:
 
     def wait(self, label):
         return self.until(lambda f: label in f["labels"], f"label missing: {label}")
+
+    def wait_profile(self, name, revision):
+        return self.until(lambda f: (f["profile_name"], f["profile_revision"]) == (name, revision),
+                          f"Topics did not present profile {name} at catalog revision {revision}")
 
     def target(self, kind, identity=None):
         targets = self.frame["targets"]
@@ -534,9 +538,41 @@ def normal(root, driver, world, drone, memory_show):
 
 
 def hold_selection(session, tab, subject):
-    session.command("hold")
-    session.choose(tab, key(subject))
+    frame = session.command("hold")
+    require(not any(t["kind"] == BACK for t in frame["targets"]), "hold requires a fresh detail selection")
+    labels(session.choose(tab, key(subject)), "Reading detail…")
+    session.target(BACK)
     session.command("held")
+
+
+def profile_restore(session):
+    # A live profile switch fences the held request even when the next profile
+    # reaches the same HOME store. Switching back cannot restore old pixels.
+    hold_selection(session, MEMORY_TAB, SIDE)
+    prior = session.frame["profile_revision"]
+    other = session.command("profile other")["profile_change"]
+    require(other > prior, "profile switch did not advance the catalog")
+    session.command("release")
+    cleared(session.wait(UNAVAILABLE), MEMORY)
+    cleared(session.wait_profile("other", other), MEMORY)
+
+    restored = session.command("profile default")["profile_change"]
+    require(restored > other, "switching back did not advance the catalog")
+    session.command("refresh")
+    frame = session.wait_profile("default", restored)
+    labels(frame, "Upkeep history")
+    cleared(frame, MEMORY)
+    # Recovery requires a new click against the exact restored profile frame.
+    session.choose(MEMORY_TAB, key(SIDE))
+    session.wait(MEMORY)
+    cleared(session.choose(BACK), MEMORY)
+
+
+def move_drone_topic(database, drone, old_topic, new_topic):
+    with closing(sqlite3.connect(database)) as db, db:
+        require(db.execute("UPDATE drones SET topic=? WHERE id=? AND topic=?",
+                           (new_topic, drone, old_topic)).rowcount == 1,
+                "failed to move the fixture drone between topics", old_topic, new_topic)
 
 
 def probes(root, driver, world, drone):
@@ -615,15 +651,15 @@ def probes(root, driver, world, drone):
         finally:
             image.write_bytes(original)
 
-        # A live profile switch fences the request even when the next profile
-        # reaches the same HOME store. Switching back cannot restore old pixels.
-        hold_selection(session, MEMORY_TAB, SIDE)
-        session.command("profile other")
-        session.command("release")
-        cleared(session.wait(UNAVAILABLE), MEMORY)
-        session.command("profile default")
-        session.command("refresh")
-        cleared(session.wait("Upkeep history"), MEMORY)
+        rows = world.jobs("history", "--limit", PAGE)["items"]
+        require(rows, "restored job image has no CLI history")
+        first = rows[0]
+        session.choose(HISTORY, key(SIDE))
+        session.wait(f"Sequence {first['sequence']}, occurrence {first['occurrence']}")
+        cleared(session.choose(BACK), "Sequence ")
+        require(image.read_bytes() == original, "read modified the restored job image")
+
+        profile_restore(session)
 
         # Real CLI pause while an old response is held before policy admission.
         hold_selection(session, MEMORY_TAB, SIDE)
@@ -632,6 +668,9 @@ def probes(root, driver, world, drone):
         cleared(session.wait(UNAVAILABLE), MEMORY)
         session.command("close")
         cleared(session.command("open"), MEMORY)
+        paused = session.wait("Resume topic")
+        require(not any(t["kind"] == MEMORY_TAB for t in paused["targets"]),
+                "a paused topic offered a new memory read")
         world.policy = world.policy_edit("resume", world.policy)
         session.command("refresh")
         session.wait("Upkeep history")
@@ -643,18 +682,18 @@ def probes(root, driver, world, drone):
         drones = world.box.home / APP / "drones"
         database = drones / "drones.db"
         hold_selection(session, 3, drone)
+        move_drone_topic(database, drone, SIDE, NEIGHBOR)
         try:
-            with sqlite3.connect(database) as db:
-                require(db.execute("UPDATE drones SET topic=? WHERE id=?", (NEIGHBOR, drone)).rowcount == 1,
-                        "failed to inject a crossed topic")
             session.command("release")
             cleared(session.wait(UNAVAILABLE), f"Drone  {drone}", "Placement  local")
         finally:
-            with sqlite3.connect(database) as db:
-                db.execute("UPDATE drones SET topic=? WHERE id=?", (SIDE, drone))
+            move_drone_topic(database, drone, NEIGHBOR, SIDE)
         session.command("refresh")
         session.until(lambda f: any(t["kind"] == 3 and t["key"] == key(drone) for t in f["targets"]),
                       "restored drone row was not observed")
+        session.choose(3, key(drone))
+        receipt(session, drone, world.drone(drone))
+        cleared(session.choose(BACK), f"Drone  {drone}", "Placement  local")
         hold_selection(session, 3, drone)
         moved = drones.with_name("drones-displaced")
         drones.rename(moved)
