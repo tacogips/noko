@@ -292,14 +292,28 @@ native_mount_detach_requires_verified_and_independent_disappearance :: proc(t: ^
 	before.sample, after.sample = 30, 31
 	e := fixture_exec(f, &inv)
 	r := tool_mount_after_detach(&inv, owned, verified, verified, e, before, after, true)
-	testing.expect(t, r.execution_error == .None && r.evidence_error == .None && !r.recovery_required)
+	testing.expect(t, r.call == inv.id && r.may_have_started && !r.recovery_required, "Complete")
+	testing.expect(t, r.execution_error == .None && r.evidence_error == .None, "Complete")
 	testing.expect_value(t, r.receipt.detached, owned.attachment)
-	testing.expect_value(t, r.disappearance, Detach_Observation{owned.attachment, f.mount.mountpoint_id, true, true})
+	complete := Detach_Observation{owned.attachment, f.mount.mountpoint_id, true, true}
+	testing.expect_value(t, r.disappearance, complete)
+
+	// The public interpreter requires each independent fact, even when the
+	// other fact and every execution and identity check are satisfied.
+	for unmounted in ([2]bool{false, true}) {
+		partial := complete
+		partial.unmounted, partial.device_detached = unmounted, !unmounted
+		receipt, interpretation := interpret_tool_result(&inv, e, {detach = partial})
+		testing.expectf(t, receipt == (Tool_Receipt{}) && interpretation == .Recovery_Required,
+			"Unilateral observation: unmounted=%v device_detached=%v receipt=%v error=%v",
+			partial.unmounted, partial.device_detached, receipt, interpretation)
+	}
 
 	Fault :: enum {
 		No_Verification, Wrong_Verification, Readers, Wrong_Vector, Before_Changed, After_Unavailable,
-		Wrong_Directory, Still_Mounted, Still_Associated, Replaced, Whole_Lingers, Volume_Lingers, Partition_Lingers,
-		Node_Alias, Failed_Exit, Authority, Timeout, Cleanup, Not_Started,
+		Wrong_Directory, Still_Mounted, Still_Associated, Replaced, Mountpoint_ID_Alias, Whole_Lingers,
+		Volume_Lingers, Partition_Lingers, Node_Alias, Failed_Exit, Authority, Timeout, Cleanup, Not_Started,
+		Unknown_With_No_Post, Wrong_Child_Call,
 	}
 	for fault in Fault {
 		early, late, execution := before, after, e
@@ -316,14 +330,24 @@ native_mount_detach_requires_verified_and_independent_disappearance :: proc(t: ^
 			early.associations = rows[:]
 		case .After_Unavailable: late.coverage = .Unavailable
 		case .Wrong_Directory: late.directory.id.inode += 1
-		case .Still_Mounted: late.directory.state = .Private_Empty_Held
+		case .Still_Mounted:
+			late.directory.state = .Private_Empty_Held
+			late.associations, late.devices = rows[:], devices[:]
 		case .Still_Associated:
-			rows[0].mounted = false
-			rows[0].mountpoint = ""
+			// The image-to-device association lingers without a mountpoint
+			// claim. Isolate it from lingering device-node evidence.
+			rows[0] = {
+				image = f.mount.image,
+				device = f.mount.device, device_id = f.mount.device_id,
+				volume_device = f.mount.volume_device, volume_device_id = f.mount.volume_device_id,
+			}
 			late.associations = rows[:]
 		case .Replaced:
 			rows[1].mountpoint = f.mount.mountpoint
-			late.associations = rows[:]
+			late.associations = rows[1:]
+		case .Mountpoint_ID_Alias:
+			rows[1].mountpoint_id = f.mount.mountpoint_id
+			late.associations = rows[1:]
 		case .Whole_Lingers: late.devices = devices[:1]
 		case .Volume_Lingers: late.devices = devices[1:2]
 		case .Partition_Lingers: late.devices = devices[2:3]
@@ -335,19 +359,40 @@ native_mount_detach_requires_verified_and_independent_disappearance :: proc(t: ^
 		case .Timeout: execution.state = .Timed_Out
 		case .Cleanup: execution.cleanup_clean = false
 		case .Not_Started: execution.state = .Not_Started
+		case .Unknown_With_No_Post:
+			execution.state = .Unknown
+			late.coverage = .Unavailable
+		case .Wrong_Child_Call: execution.invocation = owned.attachment.invocation
 		}
 		r = tool_mount_after_detach(&detach, owned, retained, supplied, execution, early, late, closed)
-		testing.expectf(t, r.receipt == (Tool_Receipt{}) && r.recovery_required, "%v", fault)
-		#partial switch fault {
+		want := complete
+		want_execution, want_evidence := Tool_Error.None, Tool_Error.Recovery_Required
+		switch fault {
+		case .No_Verification, .Wrong_Verification, .Readers, .Wrong_Vector:
+		case .Before_Changed, .After_Unavailable, .Wrong_Directory, .Still_Mounted:
+			want = {}
 		case .Still_Associated, .Whole_Lingers, .Volume_Lingers, .Partition_Lingers, .Node_Alias:
-			testing.expect(t, r.disappearance.unmounted && !r.disappearance.device_detached)
-		case .Replaced:
-			testing.expect(t, !r.disappearance.unmounted && !r.disappearance.device_detached)
-		case .Failed_Exit, .Authority, .Timeout, .Cleanup, .Not_Started:
-			testing.expect(t, r.disappearance.unmounted && r.disappearance.device_detached)
-			testing.expect(t, r.execution_error != .None && r.evidence_error == .None)
-		case:
+			want.device_detached = false
+		case .Replaced, .Mountpoint_ID_Alias:
+			want.unmounted, want.device_detached = false, false
+		case .Failed_Exit, .Not_Started: want_execution, want_evidence = .Failed, .None
+		case .Authority: want_execution, want_evidence = .Authority, .None
+		case .Timeout: want_execution, want_evidence = .Timeout, .None
+		case .Cleanup: want_execution, want_evidence = .Recovery_Required, .None
+		case .Unknown_With_No_Post:
+			want = {}
+			want_execution = .Recovery_Required
+		case .Wrong_Child_Call: want_execution, want_evidence = .Identity, .None
 		}
+		testing.expectf(t, r.call == inv.id && r.may_have_started == (fault != .Not_Started),
+			"%v: call=%v may_have_started=%v", fault, r.call, r.may_have_started)
+		testing.expectf(t, r.receipt == (Tool_Receipt{}) && r.recovery_required,
+			"%v: receipt=%v recovery_required=%v", fault, r.receipt, r.recovery_required)
+		testing.expectf(t, r.disappearance == want,
+			"%v: disappearance=%v expected=%v", fault, r.disappearance, want)
+		testing.expectf(t, r.execution_error == want_execution && r.evidence_error == want_evidence,
+			"%v: execution=%v expected=%v evidence=%v expected=%v",
+			fault, r.execution_error, want_execution, r.evidence_error, want_evidence)
 	}
 }
 
