@@ -179,6 +179,7 @@ x_account_upload_audience_requires_exact_oauth1_phase :: proc(t: ^testing.T) {
 	token, signed := sign_oauth1(&wire, bundle, 1000, context.allocator)
 	if !testing.expect(t, signed) {return}
 	defer secret.destroy(&token)
+	testing.expect(t, secret.visible(secret.expose(token)))
 	wire.credential = soc.Credential{wire.authority, "Authorization", "OAuth ", token}
 	_, valid := soc.wire_digest(&wire)
 	testing.expect(t, valid)
@@ -187,8 +188,9 @@ x_account_upload_audience_requires_exact_oauth1_phase :: proc(t: ^testing.T) {
 	testing.expect(t, !unsafe)
 	wire.credential = nil
 	wire.target = "/1.1/media/upload.json?command=STATUS&media_id=72"
-	_, mismatched := sign_oauth1(&wire, bundle, 1000, context.allocator)
-	testing.expect(t, !mismatched)
+	rejected, mismatched := sign_oauth1(&wire, bundle, 1000, context.allocator)
+	defer secret.destroy(&rejected)
+	testing.expect(t, !mismatched && rejected == nil)
 }
 
 @(test)
@@ -205,8 +207,42 @@ x_account_oauth1_signs_duplicates_form_plus_and_escaped_path :: proc(t: ^testing
 	header, signed := oauth1_signed_header(&wire, bundle, 1000, "fixture-nonce", context.allocator)
 	if !testing.expect(t, signed) {return}
 	defer secret.destroy(&header)
-	testing.expect(t, strings.has_suffix(secret.expose(header), `oauth_signature="FJvr0%2B7%2BjnUpbu3bQpGcm3IM2V0%3D"`))
+	value := secret.expose(header)
+	expected :: `oauth_consumer_key="fixture-client",oauth_nonce="fixture-nonce",` +
+		`oauth_signature_method="HMAC-SHA1",oauth_timestamp="1000",oauth_token="fixture-token",` +
+		`oauth_version="1.0",oauth_signature="FJvr0%2B7%2BjnUpbu3bQpGcm3IM2V0%3D"`
+	testing.expect_value(t, value, expected)
+	testing.expect(t, secret.visible(value))
+	testing.expect(t, !strings.contains(value, "OAuth "))
+	testing.expect(t, !strings.contains(value, "fixture-cs") && !strings.contains(value, "fixture-ts"))
 	wire.target = "/2/fixture?oauth_%6Eonce=spoof"
-	_, duplicate := oauth1_signed_header(&wire, bundle, 1000, "fixture-nonce", context.allocator)
-	testing.expect(t, !duplicate)
+	rejected, duplicate := oauth1_signed_header(&wire, bundle, 1000, "fixture-nonce", context.allocator)
+	defer secret.destroy(&rejected)
+	testing.expect(t, !duplicate && rejected == nil)
+}
+
+@(test)
+x_account_oauth1_rejects_invalid_signing_inputs :: proc(t: ^testing.T) {
+	bundle, copied := secret.make_secret("fixture-client:fixture-cs:fixture-token:fixture-ts")
+	if !testing.expect(t, copied) {return}
+	defer secret.destroy(&bundle)
+	malformed, made := secret.make_secret("fixture-client:fixture-cs:fixture-token")
+	if !testing.expect(t, made) {return}
+	defer secret.destroy(&malformed)
+	valid := soc.Wire{method = .POST, authority = "api.twitter.com", target = "/2/tweets"}
+	wrong_audience := valid
+	wrong_audience.authority = "outside.example"
+	sealed := valid
+	sealed.sealed_target = bundle
+	for fixture in ([?]struct {name: string, wire: ^soc.Wire, bundle: secret.Secret, clock: i64}{
+		{"zero clock", &valid, bundle, 0},
+		{"negative clock", &valid, bundle, -1},
+		{"malformed bundle", &valid, malformed, 1000},
+		{"wrong audience", &wrong_audience, bundle, 1000},
+		{"sealed target", &sealed, bundle, 1000},
+	}) {
+		rejected, signed := sign_oauth1(fixture.wire, fixture.bundle, fixture.clock, context.allocator)
+		defer secret.destroy(&rejected)
+		testing.expect(t, !signed && rejected == nil, fixture.name)
+	}
 }

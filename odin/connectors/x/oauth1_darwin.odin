@@ -197,13 +197,13 @@ oauth1_signed_header :: proc(wire: ^soc.Wire, bundle: secret.Secret, now: i64, n
 	header := fixed_scratch(8192, allocator)
 	defer wipe_buffer(&header)
 	for pair, i in oauth {
-		if i != 0 {put(&header, ", ")}
+		if i != 0 {put(&header, ",")}
 		put(&header, pair.name)
 		put(&header, "=\"")
 		escaped(&header, pair.value)
 		put(&header, "\"")
 	}
-	put(&header, ", oauth_signature=\"")
+	put(&header, ",oauth_signature=\"")
 	escaped(&header, string(signature))
 	put(&header, "\"")
 	if header.failed {return nil, false}
