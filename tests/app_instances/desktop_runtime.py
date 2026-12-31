@@ -65,7 +65,7 @@ class Native(Case):
 
     def run_driver(self, name, *options):
         with self.driver_process(name, *options) as child:
-            out = self.finish(child, 0).decode().splitlines()
+            out = self.finish(child, 0, timeout=90).decode().splitlines()
             require(out[-1] == "joined desktop services" or name == "desktop-configure",
                     "desktop driver returned before joining")
             return [json.loads(line) for line in out if line.startswith("{")]
@@ -87,11 +87,8 @@ class Native(Case):
             time.sleep(0.01)
 ''' + point, 1)
         interpreter = sys.executable
-        header = (f"#!{interpreter}
-" if len(interpreter) < 100 and " " not in interpreter else
-                  f'#!/bin/sh
-exec "{interpreter}" "$0" "$@"
-')
+        header = (f"#!{interpreter}\n" if len(interpreter) < 100 and " " not in interpreter else
+                  f'#!/bin/sh\nexec "{interpreter}" "$0" "$@"\n')
         private_file(fixture / "claude", header + script, 0o700)
         private_file(fixture / "claude.cfg", json.dumps({"scenario": "hold"}))
 

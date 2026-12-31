@@ -20,28 +20,31 @@ def private(path):
 
 
 def invoke(env, exe, args, *, cwd, pass_fds=(), expected=0):
-    result = subprocess.run(
-        [str(exe), *map(str, args)],
-        env=env,
-        cwd=cwd,
-        pass_fds=pass_fds,
-        capture_output=True,
-        timeout=180,
-        check=False,
-    )
+    timed_out = False
+    with subprocess.Popen(
+        [str(exe), *map(str, args)], env=env, cwd=cwd, pass_fds=pass_fds,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=180)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            child.kill()
+            stdout, stderr = child.communicate(timeout=10)
+        status = child.returncode
     visible = ["<input>" if i > 0 and args[i - 1] == "--param" else str(arg)
                for i, arg in enumerate(args)]
     log = next(path for i in range(1000) if not (path := cwd / f"command-{i:03d}.log").exists())
     log.write_bytes((f"{exe.name} {visible!r}\n").encode()
-                    + result.stdout.replace(b"one=two", b"<input>")
-                    + result.stderr.replace(b"one=two", b"<input>")
-                    + f"\n[exit {result.returncode}]\n".encode())
-    print(f"{exe.name} {visible!r} exit {result.returncode} {log}", flush=True)
-    if result.returncode != expected:
-        diagnostic = result.stderr.decode(errors="replace").replace("one=two", "<input>")
+                    + stdout.replace(b"one=two", b"<input>")
+                    + stderr.replace(b"one=two", b"<input>")
+                    + f"\n[exit {status}, timeout {timed_out}]\n".encode())
+    print(f"{exe.name} {visible!r} exit {status} {log}", flush=True)
+    if status != expected:
+        diagnostic = stderr.decode(errors="replace").replace("one=two", "<input>")
         print(diagnostic, end="", file=sys.stderr, flush=True)
-    require(result.returncode == expected, "unexpected native command exit")
-    return result.stdout
+    require(not timed_out and status == expected, "unexpected native command exit")
+    return stdout
 
 
 def run(driver, noko, scratch):
@@ -130,8 +133,8 @@ def run(driver, noko, scratch):
             require(desktop_pin.read_bytes() == pin.read_bytes(), "desktop resolved other input bytes")
             require(len(list(runs.iterdir())) >= 2, "desktop and oracle should have separate stores")
             wave = dict(seed, id="wave")
-            wave["nodes"] += [{"id": "worker", "kind": "pass"}, {"id": "join", "kind": "pass"}]
-            wave["steps"] += [{"id": "worker", "nodeId": "worker"}, {"id": "join", "nodeId": "join"}]
+            wave["nodes"] = seed["nodes"] + [{"id": "worker", "kind": "pass"}, {"id": "join", "kind": "pass"}]
+            wave["steps"] = seed["steps"] + [{"id": "worker", "nodeId": "worker"}, {"id": "join", "nodeId": "join"}]
             wave["transitions"] = [{"fromStepId": "s", "target": {
                 "kind": "fanout", "targetStepId": "worker", "joinStepId": "join",
                 "fanoutDecl": {"items": ["left", "right"], "concurrency": 2},

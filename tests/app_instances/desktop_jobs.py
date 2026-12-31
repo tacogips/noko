@@ -123,8 +123,8 @@ class Case:
         p.log_path.write_bytes(repr(p.args).encode() + b"\n" + data + f"\n[exit {p.returncode}]\n".encode())
         print(f"exit {p.returncode} {p.log_path}", flush=True)
 
-    def finish(self, p, expect):
-        out, _ = p.communicate(timeout=16)
+    def finish(self, p, expect, timeout=16):
+        out, _ = p.communicate(timeout=timeout)
         data = p.prefix + out
         self.record(p, data)
         require(p.returncode == expect, f"expected exit {expect}, see {p.log_path}")
