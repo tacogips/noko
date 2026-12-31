@@ -18,8 +18,13 @@ SAMPLES = 20000
 NAMES = ("bounded_used", "bounded_init", "bounded_step")
 IDENT = r"[A-Za-z_][A-Za-z_0-9]*"
 WEAK_FACT = " and (s.head.exists implies s.head.gen != s.sh.gen)"
-RESULT = re.compile(rf"(holds|violated) ({IDENT}): (veil|rust)(?:, ([1-9][0-9]*) states)?(?:, seed ([0-9]+))?")
+DECIMAL = r"(?:0|[1-9][0-9]*)"
+RESULT = re.compile(rf"(holds|violated) ({IDENT}): (veil|simulator), ([1-9][0-9]*) (state|states)"
+                    rf"(?:, seed ({DECIMAL}))?")
 STATE = re.compile(r"^\[State ([0-9]+)\][ \t]*", re.M)
+WIRE_HEADER = re.compile(rf"\[State ({DECIMAL})\]")
+ASSIGNMENT = re.compile(rf"({IDENT}) = (.+)")
+WIRE_VALUE = re.compile(rf'"(?:\\.|[^"\\])*"|-?{DECIMAL}|true|false|Rec\(|List\(|, |\)')
 
 
 def sha(path):
@@ -132,16 +137,20 @@ def stage(source, original, root, source_root, module, init, step, depth):
     staged_source = root / rel
     harness = staged_source.with_name("bounded.qnt")
     with harness.open("x") as out:
-        out.write(f'module bounded {{\n'
-                  f'  import {module}.* from "./{rel.stem}"\n'
-                  f'  var bounded_used: int\n'
-                  f"  action bounded_init = all {{ {init}, bounded_used' = 0 }}\n"
-                  f"  action bounded_step = all {{ bounded_used < {depth}, {step}, bounded_used' = bounded_used + 1 }}\n"
-                  f'}}\n')
+        out.write(harness_text(module, rel.stem, init, step, depth))
     files[harness] = sha(harness)
     staged = Staged(root, staged_source, harness, files, originals)
     staged.check()
     return staged
+
+
+def harness_text(module, stem, init, step, depth):
+    return (f'module bounded {{\n'
+            f'  import {module}.* from "./{stem}"\n'
+            f'  var bounded_used: int\n'
+            f"  action bounded_init = all {{ {init}, bounded_used' = 0 }}\n"
+            f"  action bounded_step = all {{ bounded_used < {depth}, {step}, bounded_used' = bounded_used + 1 }}\n"
+            f'}}\n')
 
 
 def integer(value):
@@ -237,24 +246,106 @@ def printed_state(text):
 
 
 def witness(text, depth, variables, *, allow_projection=False):
+    """Decode the existing inline JSON/ITF or plain record witness format."""
     matches = list(STATE.finditer(text))
-    if not matches or any(match[1] != str(i) for i, match in enumerate(matches)):
+    if not matches or matches[0].start() != 0 or any(match[1] != str(i) for i, match in enumerate(matches)):
         raise ValueError("missing or unordered witness states")
     if len(matches) - 1 > depth:
         raise ValueError("witness exceeds the requested bound")
     states = []
     for i, match in enumerate(matches):
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        state = printed_state(text[match.end():end].strip())
+        states.append(printed_state(text[match.end():end].strip()))
+    check_witness(states, variables, allow_projection)
+    return states
+
+
+def check_witness(states, variables, allow_projection):
+    expected = {*variables, "bounded_used"}
+    for index, state in enumerate(states):
         if not isinstance(state, dict):
             raise ValueError("witness state must be a record")
         fields = set(state) - {"#meta"}
-        if (fields != {*variables, "bounded_used"} and
-                not (allow_projection and "bounded_used" in fields and fields <= {*variables, "bounded_used"})):
+        if (fields != expected and
+                not (allow_projection and "bounded_used" in fields and fields <= expected)):
             raise ValueError("witness state does not match the model variables")
-        if integer(state["bounded_used"]) != i:
+        if integer(state["bounded_used"]) != index:
             raise ValueError("witness counter did not start at zero and increment consecutively")
-        states.append(state)
+
+
+def assignment_value(text):
+    """Consume Raven's exact value delimiters, including Rec's alternating keys and values."""
+    position = 0
+
+    def take():
+        nonlocal position
+        token = WIRE_VALUE.match(text, position)
+        if token is None:
+            raise ValueError("unsupported or incomplete Quint assignment value")
+        position = token.end()
+        return token[0]
+
+    def parse(start, depth):
+        if depth > 256:
+            raise ValueError("Quint assignment value exceeds the printer nesting limit")
+        if start in ("Rec(", "List("):
+            record = start == "Rec("
+            result = {} if record else []
+            token = take()
+            if token == ")":
+                return result
+            while True:
+                if record:
+                    if not token.startswith('"'):
+                        raise ValueError("unpaired Quint record key")
+                    key = json.loads(token)
+                    if key in result:
+                        raise ValueError("duplicate Quint field")
+                    if take() != ", ":
+                        raise ValueError("unpaired Quint record key")
+                    result[key] = parse(take(), depth + 1)
+                else:
+                    result.append(parse(token, depth + 1))
+                separator = take()
+                if separator == ")":
+                    return result
+                if separator != ", ":
+                    raise ValueError("invalid Quint value delimiter")
+                token = take()
+        if start.startswith('"'):
+            return json.loads(start)
+        if start in ("true", "false"):
+            return start == "true"
+        if re.fullmatch(rf"-?{DECIMAL}", start):
+            return int(start)
+        raise ValueError("unsupported Quint assignment value")
+
+    value = parse(take(), 0)
+    if position != len(text):
+        raise ValueError("trailing Quint assignment value data")
+    return value
+
+
+def assignment_witness(lines, depth, variables, *, allow_projection=False):
+    states = []
+    for line in lines:
+        header = WIRE_HEADER.fullmatch(line)
+        if header:
+            if header[1] != str(len(states)) or (states and not states[-1]):
+                raise ValueError("missing or unordered witness states")
+            if len(states) > depth:
+                raise ValueError("witness exceeds the requested bound")
+            states.append({})
+            continue
+        field = ASSIGNMENT.fullmatch(line)
+        if field is None or not states:
+            raise ValueError("expected an ordered witness state header or assignment")
+        if field[1] in states[-1]:
+            raise ValueError("duplicate Quint assignment")
+        states[-1][field[1]] = assignment_value(field[2])
+    if not states or not states[-1]:
+        raise ValueError("missing or incomplete witness states")
+    check_witness(states, variables, allow_projection)
     return states
 
 
@@ -375,31 +466,209 @@ class Case:
         return judge_native(self, execution, cwd)
 
 
+RETRIEVAL_GOALS = {
+    "neverPublish": ("publish", "Ok"), "neverReturn": ("search", "Ok"),
+    "neverRevoked": (None, "Denied"), "neverInterrupted": ("publish", "Interrupted"),
+    "neverStale": (None, "Stale"),
+}
+SEARCH_GOALS = {
+    "neverPublish": ("publish", "Ok"), "neverBoth": ("publish", "Ok"),
+    "neverBusy": (None, "Busy"), "neverDenied": (None, "Denied"), "neverStale": (None, "Stale"),
+    "neverSource": (None, "Source"), "neverInterrupted": (None, "Interrupted"),
+}
+INDEX_STEP_USES = ("nth in advance, replaceAt in advance, nth in bump, replaceAt in bump, "
+                   "nth in syncVerdict, nth in eligible, nth in readVerdict, nth in doQuery")
+SEARCH_USES = "replaceAt in setw, nth in advance, nth in anyReq, nth in moved, nth in rows"
+REVIEWED_WALKS = (
+    ("odin/retrieval/model.qnt", "model", "init", "safe", {"safe"},
+     "nth in step, replaceAt in advance, nth in advance, replaceAt in clear"),
+    ("odin/retrieval/model.qnt", "model", "init", "reachable", RETRIEVAL_GOALS,
+     "nth in step, replaceAt in advance, nth in advance, replaceAt in clear"),
+    ("odin/searchcli/model.qnt", "model", "init", "safe", {"safe"}, SEARCH_USES + ", nth in safe"),
+    ("odin/searchcli/model.qnt", "model", "init", "reachable", SEARCH_GOALS, SEARCH_USES),
+    ("odin/searchindex/model.qnt", "model", "init", "safe", {"inductive"},
+     INDEX_STEP_USES + ", nth in has, nth in safe, nth in framedState"),
+    ("odin/searchindex/model.qnt", "model", "anywhere", "safe", {"inductive"},
+     "nth in framedState, nth in has, " + INDEX_STEP_USES + ", nth in safe"),
+    ("odin/searchindex/weak.qnt", "model", "anywhere", "reachable", {"inductive"},
+     "nth in framedState, nth in has, " + INDEX_STEP_USES + ", nth in safe"),
+    ("odin/connectors/webcollect/collect.qnt", "collect", "init", "safe", {"safe"},
+     "nth in pending, nth in dispose, replaceAt in dispose, nth in commit, nth in safe"),
+)
+WEAK_SOURCE = "odin/searchindex/weak.qnt"
+VERIFY_DIAGNOSTIC = "raven: engine veil (default): checks every reachable state"
+FALLBACK_DIAGNOSTIC = "raven: engine veil (refute fallback): checks every reachable state"
+EXIT3_DIAGNOSTICS = (
+    "raven: no verdict: Quint did not report a verdict (quint verify exit 3)",
+    "raven: --backend tlc also visits every reachable state (needs Java)",
+)
+
+
+def literal_walk(case, module):
+    """Prove an empty walk for the subset of modules containing only literal declarations."""
+    declaration = re.compile(rf'(?:(import) ({IDENT}) \. \* from ("[^"]+")|'
+                             rf"(action|pure val|val) ({IDENT}) = (?:true|false|-? ?{DECIMAL})) ")
+    primary = {}
+    for path in case.staged.files:
+        if path == case.staged.harness:
+            continue
+        tokens = " ".join(token[0] for token in model_tokens(path.read_bytes().decode("utf-8")))
+        body = re.fullmatch(rf"module ({IDENT}) \{{ (.*)\}}", tokens)
+        if not body or (path == case.staged.source and body[1] != module):
+            return False
+        names = {}
+        offset = 0
+        while offset < len(body[2]):
+            match = declaration.match(body[2], offset)
+            if match is None:
+                return False
+            if match[1]:
+                imported = Path(json.loads(match[3]))
+                if imported.suffix != ".qnt":
+                    imported = Path(str(imported) + ".qnt")
+                target = Path(os.path.normpath(path.parent / imported))
+                if imported.is_absolute() or target not in case.staged.files or target == case.staged.harness:
+                    return False
+            else:
+                kind, name = match[4], match[5]
+                if name in names:
+                    return False
+                names[name] = kind
+            offset = match.end()
+        if path == case.staged.source:
+            primary = names
+    return (primary.get(case.init) == primary.get(case.action) == "action"
+            and primary.get(case.invariant) in ("val", "pure val"))
+
+
+def native_selection(case):
+    staged = case.staged
+    staged.check()
+    rel = staged.source.relative_to(staged.root)
+    if (str(rel) != case.logical_source or staged.harness != staged.source.with_name("bounded.qnt")
+            or staged.source not in staged.files or staged.harness not in staged.files):
+        raise ValueError("staged source and harness do not match the native case")
+    if (case.expect not in ("safe", "reachable") or type(case.depth) is not int or case.depth < 0
+            or (case.expect == "reachable" and case.depth == 0)
+            or not all(re.fullmatch(IDENT, name) for name in (case.init, case.action, case.invariant))):
+        raise ValueError("invalid native request selectors or bound")
+    source = staged.source.read_bytes()
+    tokens = model_tokens(source.decode("utf-8"))
+    if len(tokens) < 2 or tokens[0][0] != "module" or not re.fullmatch(IDENT, tokens[1][0]):
+        raise ValueError("missing staged source module")
+    module = tokens[1][0]
+    if staged.harness.read_bytes() != harness_text(module, rel.stem, case.init, case.action, case.depth).encode():
+        raise ValueError("staged harness differs from the requested selectors or bound")
+    if case.variables != original_variables(staged.source, module):
+        raise ValueError("witness variables differ from the staged source")
+
+    checkout = Path(__file__).resolve().parents[1]
+    original = next(iter(staged.originals), None)
+    weak = case.logical_source == WEAK_SOURCE
+    known = any(case.logical_source == row[0] for row in REVIEWED_WALKS)
+    if known:
+        expected = checkout / ("odin/searchindex/model.qnt" if weak else rel)
+        if original != expected:
+            raise ValueError("unrecognized origin for the reviewed native source")
+        data = expected.read_bytes()
+        if weak:
+            needle = WEAK_FACT.encode()
+            if data.count(needle) != 1 or data.replace(needle, b"") != source:
+                raise ValueError("weak source must delete exactly the reviewed conjunct")
+        elif source != data:
+            raise ValueError("staged native source differs from its reviewed origin")
+
+    if case.artifact and not (weak and case.suite == "search-index" and case.depth == 1
+                              and case.step == "quint-induction-control"):
+        raise ValueError("invalid native control artifact request")
+    for path, selected_module, init, expect, properties, uses in REVIEWED_WALKS:
+        if ((path, selected_module, init, expect, "step")
+                == (case.logical_source, module, case.init, case.expect, case.action)
+                and case.invariant in properties):
+            return uses
+    if not known and literal_walk(case, module):
+        return ""
+    raise ValueError("no reviewed definedness diagnostic for the staged native selection")
+
+
+def native_command(case, execution):
+    argv = execution["argv"]
+    if (not isinstance(argv, list) or len(argv) < 4 or not all(isinstance(arg, str) for arg in argv)
+            or argv != list(case.argv)):
+        raise ValueError("actual native argv differs from the case")
+    if (case.endpoint is not None or execution.get("endpoint") is not None or case.prepare_env is not None
+            or case.seconds != NATIVE_SECONDS or type(execution["seconds"]) is not int
+            or execution["seconds"] != NATIVE_SECONDS):
+        raise ValueError("native request requires a null endpoint and 180 seconds")
+    executable, harness = argv[0], argv[3]
+    for path in (executable, harness):
+        if not Path(path).is_absolute() or path != os.path.normpath(path) or path.startswith("//"):
+            raise ValueError("native argv requires canonical absolute executable and harness paths")
+    # The evidence executor authenticates the original stage on reuse. Its
+    # private case carries the original argv and the current checked bytes.
+    relative = case.staged.harness.relative_to(case.staged.root)
+    if not harness.endswith("/" + str(relative)):
+        raise ValueError("native argv uses the wrong harness path")
+    common = ["--main", "bounded", "--init", "bounded_init", "--step", "bounded_step"]
+    if case.expect == "safe":
+        expected = [executable, "quint", "verify", harness, *common, "--invariant", case.invariant]
+    else:
+        expected = [executable, "quint", "refute", harness, case.invariant, *common,
+                    "--seed", str(SEED), "--sim-samples", str(SAMPLES), "--sim-steps", str(case.depth)]
+    if argv != expected:
+        raise ValueError("native argv differs from the exact requested options")
+
+
+def state_types(states, input_name, status_name, *, projected=False):
+    for state in states:
+        for name in ("cur", "prev", input_name):
+            if (name in state or not projected) and not isinstance(state.get(name), dict):
+                raise ValueError("witness state does not match the original variable types")
+        if ((input_name in state and not isinstance(state[input_name].get("op"), str))
+                or ((status_name in state or not projected) and not isinstance(state.get(status_name), str))):
+            raise ValueError("witness state does not match the original variable types")
+
+
 def check_endpoint(case, states):
+    input_name, status_name = ("input", "decision") if case.suite == "web-fetch" else ("inp", "status")
+    state_types(states, input_name, status_name)
     if case.init == "init":
         first = states[0]
-        input_name, status_name = ("input", "decision") if case.suite == "web-fetch" else ("inp", "status")
-        if first[input_name]["op"] != "init" or first[status_name] != "Ok" or first["prev"] != first["cur"]:
+        if (first[input_name]["op"] != "init" or first[status_name] != "Ok"
+                or itf_value(first["prev"]) != itf_value(first["cur"])):
             raise ValueError("witness did not begin at the original initializer")
-    if case.suite not in ("retrieval", "search-operator") or case.expect != "reachable":
+    if case.expect != "reachable":
         return
+    goals = {"retrieval": RETRIEVAL_GOALS, "search-operator": SEARCH_GOALS}.get(case.suite, {})
+    if case.invariant not in goals:
+        raise ValueError("unknown suite and witness goal")
     state = states[-1]
-    op, status = state["inp"]["op"], state["status"]
-    goal = case.invariant
-    if goal == "neverPublish":
-        violated = op == "publish" and status == "Ok"
-    elif goal == "neverReturn":
-        violated = op == "search" and status == "Ok" and len(state["cur"]["shown"]) > 0
-    elif goal == "neverBoth":
-        violated = op == "publish" and status == "Ok" and len(state["cur"]["shown"]) == 3
-    elif goal == "neverInterrupted" and case.suite == "retrieval":
-        violated = op == "publish" and status == "Interrupted"
-    else:
-        expected_status = {"neverRevoked": "Denied", "neverBusy": "Busy", "neverDenied": "Denied",
-                           "neverStale": "Stale", "neverSource": "Source", "neverInterrupted": "Interrupted"}
-        violated = status == expected_status[goal]
+    op, status = goals[case.invariant]
+    violated = (op is None or state[input_name]["op"] == op) and state[status_name] == status
+    if case.invariant in ("neverReturn", "neverBoth"):
+        shown = state["cur"].get("shown")
+        if not isinstance(shown, list):
+            raise ValueError("witness shown field must be a list")
+        violated = violated and (len(shown) == 3 if case.invariant == "neverBoth" else bool(shown))
     if not violated:
         raise ValueError("witness endpoint does not violate the named property")
+
+
+def check_projected_control(states):
+    # A missing variable can require the separate Rust artifact. Any present
+    # variable must still agree with every control check it can substantiate.
+    state_types(states, "inp", "status", projected=True)
+    first, second = states
+    if (("inp" in first and first["inp"]["op"] != "init")
+            or ("status" in first and first["status"] != "Ok")):
+        raise ValueError("control did not start in the weakened frame")
+    frames = [state[name] for state, name in ((first, "cur"), (first, "prev"), (second, "prev")) if name in state]
+    for frame in frames:
+        if not (frame["head"]["exists"] is True and frame["sh"]["on"] is True
+                and integer(frame["head"]["gen"]) == integer(frame["sh"]["gen"])):
+            raise ValueError("control did not start in the weakened frame")
+    if frames and any(itf_value(frame) != itf_value(frames[0]) for frame in frames[1:]):
+        raise ValueError("control witness has an inconsistent predecessor")
 
 
 def verdict(result, why):
@@ -407,87 +676,121 @@ def verdict(result, why):
                 seed=None, state_count=None, witness_depth=None, artifacts={})
 
 
-def judge_native(case, execution, cwd):
-    """Judge the separated, closed logs and record the raw status independently."""
-    if execution["launch_error"] or execution["cleanup"] != "complete" or execution.get("cancelled"):
-        return verdict("failed", "launch, cleanup or cancellation failure")
-    try:
-        stdout = Path(execution["stdout"]).read_text()
-        stderr = Path(execution["stderr"]).read_text()
-    except (OSError, UnicodeError) as error:
-        return verdict("failed", f"cannot read complete native logs: {error}")
-    if not stdout.endswith("\n") and stdout:
-        return verdict("failed", "truncated stdout")
-    lines = stdout.splitlines()
-    result_lines = [line for line in lines if re.match(r"^\s*(holds|violated)\b", line)]
-    if re.search(r"(?m)^\s*(holds|violated)\b", stderr):
-        return verdict("failed", "result on stderr")
-    # Definedness and runtime failures cannot establish an expected verdict,
-    # even if a partial search printed a familiar result.
-    if re.search(r"(?im)^\s*(?:error[: ]|panic[: ]|fatal[: ]|traceback\b)|"
-                 r"\bundefined (?:value|operator|expression)|partial operator.{0,90}(?:fail|undefined)|"
-                 r"segmentation fault|command not found|not installed", stderr):
-        return verdict("failed", "native engine reported a failure")
-    if execution["timeout"]:
-        return verdict("failed" if result_lines else "no verdict", "native timeout")
-    code = execution["exit"]
-    if code == -9 and not result_lines:
-        return verdict("killed", "native process killed")
-    if code == 3 and not result_lines and re.search(r"\b(?:veil|rust)\b", stderr, re.I):
-        return verdict("no verdict", "native engine returned no verdict")
-    result = RESULT.fullmatch(lines[-1]) if lines and len(result_lines) == 1 else None
-    if result is None or (code not in (0, 1)):
-        return verdict("failed", "missing matching final native result")
-    polarity, invariant, engine, count, result_seed = result.groups()
-    if (invariant != case.invariant or (polarity == "holds" and (engine != "veil" or not count))
-            or (engine == "veil" and (not count or result_seed is not None))):
-        return verdict("failed", "wrong native property, engine or count")
-    diagnostics = [line for line in stderr.splitlines() if re.search(r"\b(?:veil|rust)\b", line, re.I)]
-    if not diagnostics or not any(re.search(rf"\b{engine}\b", line, re.I) for line in diagnostics):
-        return verdict("failed", "missing matching engine diagnostic")
-    if engine == "rust" and any(re.search(r"\bveil\b", line, re.I) for line in diagnostics):
-        return verdict("failed", "Veil ran alongside a Rust witness")
-    prefix = "\n".join(lines[:-1])
-    if re.search(r"(?im)^\s*(?:error[: ]|panic[: ]|fatal[: ]|traceback\b)|"
-                 r"segmentation fault|partial operator.{0,90}(?:fail|undefined)", prefix):
-        return verdict("failed", "native stdout reported a failure")
-    if case.expect == "safe" and any(re.search(r"\brust\b", line, re.I) for line in diagnostics):
-        return verdict("failed", "Rust diagnostic in an automatic Veil verification")
-    seeds = re.findall(r"\bseed\s*[:=]?\s*([0-9]+)\b", prefix + "\n" + stderr, re.I)
-    if result_seed:
-        seeds.append(result_seed)
-    if engine == "rust" and (not seeds or set(seeds) != {str(SEED)}):
-        return verdict("failed", "missing or mismatched Rust seed")
-    expected = "holds" if case.expect == "safe" else "violated"
-    if (polarity == expected) != (code == 0):
-        return verdict("failed", "native status disagrees with result")
+def wire_lines(data, channel):
+    text = data.decode("utf-8")
+    if text and not text.endswith("\n"):
+        raise ValueError(f"truncated {channel}")
+    if re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", text):
+        raise ValueError(f"control character in native {channel}")
+    return text.split("\n")[:-1]
 
+
+def decode_native_transcript(case, stdout, stderr, code, *, timeout=False):
+    """Judge the two pinned wire streams without materializing a control artifact."""
+    uses = native_selection(case)
+    refute = case.expect == "reachable"
+    suffix = f", and that {uses} have a value" if uses else ""
+    simulation = (f"raven: engine simulator (refute): seed {SEED}, {SAMPLES} samples, "
+                  f"{case.depth} steps, 4 threads")
+    miss = f"raven: no violation in {SAMPLES} samples, which proves nothing; checking every reachable state with veil"
+    veil = [simulation, miss, FALLBACK_DIAGNOSTIC + suffix] if refute else [VERIFY_DIAGNOSTIC + suffix]
+
+    lines = wire_lines(stdout, "stdout")
+    diagnostics = wire_lines(stderr, "stderr")
+    result_line = re.compile(r"^\s*(holds|violated)\b")
+    if any(result_line.match(line) for line in diagnostics):
+        raise ValueError("result on stderr")
+    failure = re.compile(r"^\s*(?:error[: ]|panic[: ]|fatal[: ]|traceback\b)|"
+                         r"\bundefined (?:value|operator|expression)|"
+                         r"segmentation fault|command not found|not installed", re.I)
+    if any(failure.search(line) for line in diagnostics):
+        raise ValueError("native engine reported a failure")
+    if timeout:
+        if lines or diagnostics != veil:
+            raise ValueError("native timeout without complete Veil dispatch evidence")
+        return verdict("no verdict", "native timeout"), []
+    if code == -9 and not any(result_line.match(line) for line in lines):
+        return verdict("killed", "native process killed"), []
+    if code == 3 and not lines and diagnostics == [*veil, *EXIT3_DIAGNOSTICS]:
+        # Raven uses this report for unknown status too. The dispatcher
+        # requires a confirmed timeout before it can use a parent search.
+        return verdict("no verdict", "native engine returned no verdict"), []
+
+    result = RESULT.fullmatch(lines[-1]) if lines else None
+    if result is None or code not in (0, 1) or sum(bool(result_line.match(line)) for line in lines) != 1:
+        raise ValueError("missing matching final native result")
+    polarity, invariant, engine, count, inflection, result_seed = result.groups()
+    if invariant != case.invariant:
+        raise ValueError("wrong native property")
+    if inflection != ("state" if count == "1" else "states"):
+        raise ValueError("wrong native state count inflection")
+    if engine == "simulator":
+        if not refute or polarity != "violated":
+            raise ValueError("simulator is invalid for this native request or result")
+        if result_seed != str(SEED):
+            raise ValueError("missing or mismatched Rust seed")
+        if diagnostics != [simulation]:
+            if len(diagnostics) > 1 and diagnostics[0] == simulation:
+                raise ValueError("unexpected diagnostics alongside a Rust witness")
+            raise ValueError("mismatched simulator diagnostic seed, samples, steps or threads")
+    elif result_seed is not None or diagnostics != veil:
+        raise ValueError("wrong Veil seed or definedness diagnostic sequence")
+    expected = "violated" if refute else "holds"
+    if (polarity == expected) != (code == 0):
+        raise ValueError("native status disagrees with result")
+
+    states = []
     depth = None
-    artifacts = {}
     status = "passed" if code == 0 else "failed"
-    try:
-        if polarity == "violated":
-            states = witness(prefix, case.depth, case.variables, allow_projection=bool(case.artifact))
-            depth = len(states) - 1
-            if case.artifact and code == 0:
-                if depth != 1:
-                    raise ValueError("control endpoint must be one transition from the initial frame")
-                if any(set(case.variables) - state.keys() for state in states):
-                    status = "artifact needed"
-                else:
-                    target = cwd / case.artifact.name
-                    project_control(states, case.variables, target)
-                    artifacts[target.name] = str(target)
+    state_count = int(count)
+    if polarity == "violated":
+        control = case.logical_source == WEAK_SOURCE
+        projection = control and bool(case.artifact) and code == 0
+        states = assignment_witness(lines[:-1], case.depth, case.variables, allow_projection=projection)
+        depth = len(states) - 1
+        if state_count != len(states):
+            raise ValueError("native violation state count disagrees with witness")
+        if control:
+            if depth != 1:
+                raise ValueError("control endpoint must be one transition from the initial frame")
+            if projection and any(set(case.variables) - state.keys() for state in states):
+                check_projected_control(states)
+                status = "artifact needed"
             else:
-                check_endpoint(case, states)
-        elif STATE.search(prefix):
-            raise ValueError("unexpected states alongside holds")
-    except (ValueError, KeyError, TypeError, OSError) as error:
-        return verdict("failed", str(error))
+                control_states([{key: itf_value(value) for key, value in state.items() if key != "bounded_used"}
+                                for state in states], case.variables)
+        else:
+            check_endpoint(case, states)
+    elif lines[:-1]:
+        raise ValueError("unexpected stdout prefix alongside holds")
 
     out = verdict(status, f"{polarity} {invariant}")
-    return dict(out, engine=engine, seed=SEED if engine == "rust" else None,
-                state_count=int(count) if count else None, witness_depth=depth, artifacts=artifacts)
+    return dict(out, engine="rust" if engine == "simulator" else engine,
+                seed=SEED if engine == "simulator" else None,
+                state_count=state_count, witness_depth=depth), states
+
+
+def judge_native(case, execution, cwd):
+    """Judge the separated, closed logs and record the raw status independently."""
+    try:
+        if (execution["launch_error"] is not None or execution["cleanup"] != "complete"
+                or execution["cancelled"] is not None or execution.get("logComplete") is False):
+            raise ValueError("launch, cleanup, log or cancellation failure")
+        code, timeout = execution["exit"], execution["timeout"]
+        if (type(code) is not int or type(timeout) is not bool
+                or execution["signal"] != (-code if code < 0 else None)):
+            raise ValueError("missing or inconsistent process status")
+        native_command(case, execution)
+        stdout = Path(execution["stdout"]).read_bytes()
+        stderr = Path(execution["stderr"]).read_bytes()
+        judged, states = decode_native_transcript(case, stdout, stderr, code, timeout=timeout)
+        if case.artifact and judged["accepted"]:
+            target = cwd / case.artifact.name
+            project_control(states, case.variables, target)
+            judged["artifacts"][target.name] = str(target)
+        return judged
+    except (ValueError, KeyError, TypeError, OSError, RecursionError) as error:
+        return verdict("failed", str(error))
 
 
 def judge_rust_artifact(case, execution, cwd):
