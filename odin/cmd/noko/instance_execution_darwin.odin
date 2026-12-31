@@ -15,6 +15,8 @@ import "core:mem"
 import "core:strconv"
 import "core:strings"
 import host "../../instancehost"
+import app "../../appmodel"
+import il "../../instanceexecution/local"
 
 INSTANCE_HELP_RELOAD :: `usage: noko instance reload --store ROOT --profile P --scope user|project --identity I --if-revision R --definition FILE
 Select the definition run will execute. FILE is an absolute private file with the
@@ -30,7 +32,8 @@ example: noko instance reload --store /private/store --profile local --scope use
 
 INSTANCE_HELP_RUN :: `usage: noko instance run --store ROOT --profile P --scope user|project --identity I --if-revision R [--wait] [[--max-steps N] [--deadline-ms N] GRANT]
 Run the selected definition in the foreground and print its confirmed session.
-The command waits with or without --wait. It exits 0 for completed and 1 for
+The command admits one active execution per instance and waits with or without
+--wait. It exits 0 for completed and 1 for
 failed or cancelled. A definition with agent nodes needs a GRANT and one without
 refuses it. An agent node has full access unless the workflow or a node setting
 states a level.
@@ -167,9 +170,13 @@ Call :: struct {
 	workflow:  ins.Text,
 	source:    []u8, // borrowed candidate (Reload)
 	applied:   []u8, // Reload: the patched source, freed by reload_instance
+	desktop: ^Instance_Desktop_Run, // lifetime: borrowed by the foreground command
+	desktop_run_root: string, // lifetime: borrowed only while drive_agent is on stack
+	desktop_session: u64,
+	desktop_created: bool,
 	launch_model: string, // Run: owned copy of the chosen model, freed by run_instance
-	// One more than a listing shows: a reservation without a journal is skipped.
-	rows:      [INSTANCE_EXECUTION_LIMIT + 1]ins.Execution,
+	// A pending reservation without a journal is skipped.
+	rows:      [INSTANCE_EXECUTION_LIMIT + x.MAX_CONCURRENT]ins.Execution,
 	count:     int,
 	requested: bool,
 	status:    x.Phase,
@@ -228,6 +235,7 @@ visit_reload :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 @(private = "file")
 fit_run :: proc(ctx: rawptr, p: ^ins.Key_View, decision: x.Decision) -> string {
 	call := (^Call)(ctx)
+	if call.desktop != nil {return fit_desktop_run(call, p, decision)}
 	applied, refusal := instance_apply_settings(p.source, p.configuration, p.row.env.count > 0, context.allocator)
 	defer delete(applied.source)
 	switch {
@@ -306,7 +314,7 @@ visit_list :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 		return {}
 	}
 	#reverse for &item in p.history {
-		if call.count == call.req.limit + 1 { break }
+		if call.count == call.req.limit + x.MAX_CONCURRENT { break }
 		if item.retired { continue }
 		call.rows[call.count] = item
 		call.count += 1
@@ -357,7 +365,13 @@ reload_instance :: proc(call: ^Call, b: ^strings.Builder) -> int {
 @(private = "file")
 drive_agent :: proc(ctx: rawptr, store, root: string, record: x.Record, source: []u8) -> (rh.Pinned_End, string) {
 	call := (^Call)(ctx)
-	return instance_launch_execute(store, root, record.session, source, record.selected, call.req.launch)
+	live: rh.Launch_Live_Proc
+	if call.desktop != nil {
+		live = desktop_create_live
+		call.desktop_run_root, call.desktop_session = root, record.session
+	}
+	defer call.desktop_run_root = ""
+	return instance_launch_execute(store, root, record.session, source, record.selected, call.req.launch, live, call)
 }
 
 @(private = "file")
@@ -504,4 +518,103 @@ instance_execution_main :: proc(target: ins.Target, req: Instance_Execution_Requ
 		return 1
 	}
 	return code
+}
+
+// The private command adapter supplies the already authenticated owner and
+// original deadline to these synchronous callbacks. No desktop flag is public.
+Instance_Desktop_Run :: struct {
+	choice: app.Desktop_Choice,
+	home: string, // the invocation HOME, pinned by the authenticated owner
+	user: rawptr,
+	alive: proc(user: rawptr) -> bool,
+	prepare, reserved: proc(user: rawptr, record: x.Record) -> bool,
+	// Revalidates the configured routes and models against the admitted choice.
+	models_current: proc(user: rawptr, launch: ^rh.Request) -> bool,
+}
+
+@(private = "file")
+desktop_create_live :: proc(ctx: rawptr) -> bool {
+	call := (^Call)(ctx)
+	d := call.desktop
+	if d == nil || !d.alive(d.user) {return false}
+	// The runhost calls this hook from its cooperative polling loop as
+	// well as the create guard. After creation, its dispatch guard owns
+	// executable and route pin checks.
+	if call.desktop_created {return true}
+	if rh.pinned_journaled(call.desktop_run_root, call.desktop_session) {
+		call.desktop_created = true
+		return true
+	}
+	if d.models_current != nil && !d.models_current(d.user, &call.req.launch) {return false}
+	review: il.Review
+	digest, ok := il.grant_commitment(d.home, &d.choice.instance, &call.req.launch, &review)
+	return ok && digest == d.choice.grant && d.alive(d.user)
+}
+
+@(private = "file")
+fit_desktop_run :: proc(call: ^Call, p: ^ins.Key_View, decision: x.Decision) -> string {
+	d := call.desktop
+	workspace, err := make([]u8, INSTANCE_SETTINGS_ARENA)
+	if err != nil {return "Resource"}
+	defer {
+		mem.zero_explicit(raw_data(workspace), len(workspace))
+		delete(workspace)
+	}
+	arena: mem.Arena
+	mem.arena_init(&arena, workspace)
+	review: il.Review
+	target := il.Target{root = call.target.root, binding = d.choice.instance, home = d.home}
+	if why := il.fit_review(&target, p, decision.record, &call.req.launch, call.req.has_launch, &review, mem.arena_allocator(&arena)); why != "" {
+		return why
+	}
+	if review.choice.preview != d.choice.preview || review.choice.grant != d.choice.grant ||
+	   (call.req.has_launch && d.models_current != nil && !d.models_current(d.user, &call.req.launch)) {return "Stale"}
+	if call.req.launch.has_grant {
+		model, clone_err := strings.clone(call.req.launch.grant.model)
+		if clone_err != nil {return "Resource"}
+		call.launch_model = model
+		call.req.launch.grant.model = model
+	}
+	return ""
+}
+
+// Parses the original public tail. The caller owns peer checks, private
+// frame verification and the two durable acknowledgement phases.
+instance_desktop_execute :: proc(target: ins.Target, args: []string, desktop: ^Instance_Desktop_Run, hooks: Instance_Hooks = {}) -> host.Result {
+	if desktop == nil || desktop.alive == nil || !desktop.alive(desktop.user) {return {failure = "Denied"}}
+	choice := &desktop.choice
+	b := &choice.instance
+	scope := "user" if target.scope == .User else "project"
+	if len(args) < 13 || args[0] != "instance" || args[2] != "--store" || args[3] != target.root ||
+	   args[4] != "--profile" || args[5] != target.profile || args[6] != "--scope" || args[7] != scope {
+		return {failure = "InvalidInput"}
+	}
+	req, parsed := instance_execution_parse(instance_execution_verb(args[1]), args[8:])
+	if !parsed {return {failure = "InvalidInput"}}
+	if il.argv_digest(args) != choice.operation || target.profile != app.desktop_string(&b.profile) ||
+	   target.scope != ins.Scope(b.scope) || req.identity != app.desktop_string(&b.identity) ||
+	   req.expected != b.revision || b.root.inode == 0 || (b.scope != .User && b.scope != .Project) ||
+	   b.birth.revision == {} || b.birth.instance == {} || choice.preview == {} {
+		return {failure = "Stale"}
+	}
+	if req.verb == .Reload && choice.mode == .Instance_Reload {
+		to := il.Target{root = target.root, binding = b^, home = desktop.home}
+		return {failure = il.reload_desktop(to, args, req.definition, choice, desktop.user, desktop.alive)}
+	}
+	if req.verb != .Run || args[12] != "--wait" || (choice.mode != .Instance_Run && choice.mode != .Instance_Concurrent) ||
+	   choice.active_count > x.MAX_CONCURRENT || choice.grant == {} {return {failure = "Denied"}}
+	call, err := new(Call)
+	if err != nil {return {failure = "Resource"}}
+	defer free(call)
+	call.target, call.req, call.desktop = target, req, desktop
+	call.req.launch.root = target.root
+	defer delete(call.launch_model)
+	guard := host.Desktop_Run{
+		binding = il.locked_binding(b^), next = choice.next_session,
+		sessions = choice.active_sessions, count = int(choice.active_count),
+		concurrent = choice.mode == .Instance_Concurrent,
+		user = desktop.user, alive = desktop.alive, prepare = desktop.prepare, reserved = desktop.reserved,
+	}
+	agent: host.Drive_Agent = drive_agent if req.has_launch else nil
+	return host.run_desktop(target, req.identity, &guard, call, fit_run, agent, {ctx = hooks.ctx, journaled = hooks.journaled})
 }

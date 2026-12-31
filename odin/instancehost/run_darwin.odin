@@ -192,13 +192,15 @@ Run_Call :: struct {
 	terminal: rh.Pinned_Terminal,
 	run_root: string,
 	result: Result,
+	desktop: ^Desktop_Run, // lifetime: borrowed by the synchronous foreground call
 	source: []u8,
 }
 
 @(private)
 authorized :: proc(call: ^Run_Call) -> bool {
 	return root_matches(call.target.root, call.pin) &&
-		(!call.local || guard_ok(call.guard, call.proposal.subject.profile))
+		(!call.local || guard_ok(call.guard, call.proposal.subject.profile)) &&
+		(call.desktop == nil || desktop_alive(call.desktop))
 }
 
 @(private)
@@ -210,7 +212,18 @@ issued :: proc(call: ^Run_Call, stage: Stage) -> bool {
 visit_reserve :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	call := (^Run_Call)(ctx)
 	c, retired := decision_context(p, call.proposal.record.session)
-	d := x.decide(c, {op = .Run, expected = call.expected})
+	request := x.Request{op = .Run, expected = call.expected}
+	d := x.decide(c, request)
+	if call.desktop != nil {
+		frozen := call.desktop
+		cohort := active_cohort(p)
+		if !authorized(call) || !desktop_matches(frozen.binding, p) || p.next != frozen.next ||
+		   cohort.sessions != frozen.sessions || cohort.count != frozen.count || cohort.inconsistent {
+			call.result.failure = "Stale"
+			return {}
+		}
+		if frozen.concurrent {d = x.decide_overlap(c, request, .Concurrent_Run, cohort)}
+	}
 	if call.local {
 		if !subject_matches(call.proposal.subject, p) || !authorized(call) {
 			call.result.failure = "Stale"
@@ -247,6 +260,13 @@ visit_reserve :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 		call.result.failure = "Stale"
 		return {}
 	}
+	if call.desktop != nil {
+		guard := call.desktop
+		if !authorized(call) || !guard.prepare(guard.user, d.record) || !authorized(call) {
+			call.result.failure = "AdmissionInterrupted"
+			return {}
+		}
+	}
 	call.result.record = d.record
 	return {effect = d.effect, record = d.record}
 }
@@ -259,6 +279,12 @@ visit_owned :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	   !subject_matches(call.proposal.subject, p) ||
 	   (call.request.op == .Start && (!authorized(call) || !p.selection.present ||
 	   p.selection.revision != call.result.record.revision || string(p.source) != string(call.source)))) {
+		call.result.failure = "Stale"
+		return {}
+	}
+	if call.desktop != nil && (!rq.matches(call.result.record, c.target) ||
+	   (call.request.op == .Start && (retired || !authorized(call) || !desktop_matches(call.desktop.binding, p) ||
+	     string(p.source) != string(call.source)))) {
 		call.result.failure = "Stale"
 		return {}
 	}
@@ -358,6 +384,18 @@ drive :: proc(call: ^Run_Call, agent: Drive_Agent = nil) {
 	if root == "" {
 		call.result.failure = "Indeterminate"
 		return
+	}
+	if call.desktop != nil {
+		guard := call.desktop
+		if !guard.reserved(guard.user, record) {
+			// Publication may have won while the acknowledgement was lost.
+			call.result.failure = "Indeterminate"
+			return
+		}
+		if !authorized(call) {
+			abandon(call, root, "AdmissionInterrupted")
+			return
+		}
 	}
 	if !create_session(call.target.root, call.pin, record.session) {
 		abandon(call, root, "IO")

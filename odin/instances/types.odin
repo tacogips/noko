@@ -82,6 +82,7 @@ Operation :: struct {
 	configuration:      json.Value,
 	admit:              Admission_Proc, // replaces definition and permits rebinding
 	admit_ctx:          rawptr,
+	remove_if_idle:     bool, // desktop removal checks all reservations under the writer
 	pin:                ^Root_Pin, // the store identity frozen at launch
 }
 
@@ -260,6 +261,7 @@ operation_ok :: proc "contextless" (op: Operation) -> bool {
 	identity := public_id(op.identity)
 	writes := op.verb == .Create || op.verb == .Update
 	if op.configuration != nil && !writes { return false }
+	if op.remove_if_idle && op.verb != .Remove { return false }
 	if op.expectation == .Implicit && !writes && op.verb != .Remove { return false }
 	if !d.env_patch_ok(op.env) || (len(op.env) > 0 && op.verb != .Create && op.verb != .Update) { return false }
 	label := op.display_name == "" if op.keep_name else public_label(op.display_name)

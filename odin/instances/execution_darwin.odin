@@ -43,6 +43,7 @@ Key_View :: struct {
 	row:       Instance,
 	selection: x.Selection,
 	source:    []u8, // selected bytes, borrowed
+	root_fd: i32, // borrowed pinned store descriptor for relative observation
 	configuration: string, // stored document, borrowed, empty for none
 	history:   []Execution,
 	next:      u64, // zero when sessions are exhausted
@@ -100,8 +101,12 @@ execution_transact :: proc(
 	if write {
 		if locked := lock_writer(dir); locked != .None { return locked }
 	}
-	image := read_image(dir, device, allocator) or_return
-	defer delete(image, allocator)
+	// The transaction reads private settings and environment values. The
+	// allocator wrapper scrubs the image and the decoded row backing.
+	backing := allocator
+	scrub := mem.Allocator{procedure = wiping, data = &backing}
+	image := read_image(dir, device, scrub) or_return
+	defer delete(image, scrub)
 	db: rawptr
 	defer if db != nil {
 		closed := sqlite3_close(db)
@@ -109,7 +114,7 @@ execution_transact :: proc(
 		_ = closed
 	}
 	version := 2
-	rows, rows_err := make([dynamic]Row, 0, 0, allocator)
+	rows, rows_err := make([dynamic]Row, 0, 0, scrub)
 	if rows_err != nil { return .Resource }
 	defer delete(rows)
 	if image != nil {
@@ -119,7 +124,7 @@ execution_transact :: proc(
 	history, history_err := make([dynamic]Execution, 0, 0, allocator)
 	if history_err != nil { return .Resource }
 	defer delete(history)
-	p := Key_View{next = 1}
+	p := Key_View{next = 1, root_fd = dir}
 	want := Text{}
 	want, _ = text_make(identity)
 	key_profile, _ := text_make(target.profile)
@@ -141,9 +146,9 @@ execution_transact :: proc(
 		}
 	}
 	source: []u8
-	defer delete(source, allocator)
+	defer delete(source, scrub)
 	if has_executions(version) {
-		p.selection, source = db_selection(db, &key_profile, target.scope, &want, allocator) or_return
+		p.selection, source = db_selection(db, &key_profile, target.scope, &want, scrub) or_return
 		db_history(db, &key_profile, target.scope, &want, &history) or_return
 		last := db_last_session(db) or_return
 		p.next = last + 1 if last < x.MAX_SESSION else 0
@@ -238,6 +243,15 @@ db_add_executions :: proc(db: rawptr) -> bool {
 // the selected source that no longer matches the new binding.
 @(private)
 db_rebind :: proc(db: rawptr, profile: ^Text, scope: Scope, identity: ^Text, allocator: mem.Allocator) -> Error {
+	execution_idle(db, profile, scope, identity, allocator) or_return
+	stmt, ok := db_keyed(db, "DELETE FROM selections WHERE profile=?1 AND scope=?2 AND identity=?3", profile, scope, identity)
+	if !ok { return .IO }
+	defer sqlite3_finalize(stmt)
+	return .None if sqlite3_step(stmt) == SQLITE_DONE else .IO
+}
+
+@(private)
+execution_idle :: proc(db: rawptr, profile: ^Text, scope: Scope, identity: ^Text, allocator: mem.Allocator) -> Error {
 	history, err := make([dynamic]Execution, 0, 0, allocator)
 	if err != nil { return .Resource }
 	defer delete(history)
@@ -245,10 +259,7 @@ db_rebind :: proc(db: rawptr, profile: ^Text, scope: Scope, identity: ^Text, all
 	for item in history {
 		if !item.retired && x.active(item.record.phase) { return .Busy }
 	}
-	stmt, ok := db_keyed(db, "DELETE FROM selections WHERE profile=?1 AND scope=?2 AND identity=?3", profile, scope, identity)
-	if !ok { return .IO }
-	defer sqlite3_finalize(stmt)
-	return .None if sqlite3_step(stmt) == SQLITE_DONE else .IO
+	return .None
 }
 
 // A statement whose first three parameters are the key.

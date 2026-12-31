@@ -5,6 +5,13 @@ package main
 // The local instance commands over a real private store, the real engine and
 // its journals. Run with ODIN_TEST_THREADS=1 and a private TMPDIR.
 
+import app "../../appmodel"
+import roots "../../approot"
+import lc "../../localconfig"
+import pv "../../providers"
+import providers "../../providers/store"
+import il "../../instanceexecution/local"
+import host "../../instancehost"
 import ins "../../instances"
 import x "../../instanceexecution"
 import rh "../../runhost"
@@ -38,7 +45,7 @@ exec_definition :: proc(t: ^testing.T, path, data: string) {
 }
 
 @(private = "file")
-exec_fixture :: proc(t: ^testing.T) -> Exec_Fixture {
+exec_fixture :: proc(t: ^testing.T, initial := EXEC_FIRST) -> Exec_Fixture {
 	base := posix.getenv("TMPDIR")
 	if base == nil { testing.fail_now(t, "TMPDIR is required") }
 	resolved: [1024]u8
@@ -50,7 +57,7 @@ exec_fixture :: proc(t: ^testing.T) -> Exec_Fixture {
 	f := Exec_Fixture{{fmt.tprintf("%s/store", dir), "local", .User}, fmt.tprintf("%s/plan.json", dir)}
 	root := strings.clone_to_cstring(f.target.root, context.temp_allocator)
 	testing.expect(t, posix.mkdir(root, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
-	exec_definition(t, f.definition, EXEC_FIRST)
+	exec_definition(t, f.definition, initial)
 	r := ins.execute(f.target, {verb = .Create, identity = "nightly", workflow = "report", display_name = "Nightly", definition = f.definition})
 	testing.expect_value(t, r.error, ins.Error.None)
 	ins.result_release(&r)
@@ -485,4 +492,312 @@ instance_executions_skip_a_reservation_without_a_journal :: proc(t: ^testing.T) 
 	testing.expect_value(t, failure, "Corrupt")
 	// Listing wrote, repaired and released nothing.
 	exec_expect_image(t, f, started, true)
+}
+
+@(private = "file")
+Desktop_Probe :: struct {
+	f: Exec_Fixture,
+	t: ^testing.T,
+	home: string,
+	prepared, reserved: int,
+	deny_prepare, withhold_start: bool,
+	pair_ok: bool,
+	prepared_record: x.Record,
+}
+
+@(private = "file")
+desktop_fixture_target :: proc(f: Exec_Fixture) -> il.Target {
+	to := il.Target{root = f.target.root}
+	to.binding.profile, _ = app.desktop_text(f.target.profile)
+	to.binding.identity, _ = app.desktop_text("nightly")
+	pin: ins.Root_Pin
+	visit :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
+		target := (^il.Target)(ctx)
+		target.binding.revision = p.row.revision
+		target.binding.birth = {p.row.binding.revision, p.row.binding.instance}
+		target.binding.selected, target.binding.selection_revision = p.selection.present, p.selection.revision
+		target.binding.digests = {p.selection.digests.revision, p.selection.digests.instance}
+		return {}
+	}
+	if ins.execution_transact(f.target, "nightly", false, &pin, &to, visit) != .None {return {}}
+	to.binding.root = {pin.device, pin.inode}
+	return to
+}
+
+@(private = "file")
+desktop_fixture_preview :: proc(t: ^testing.T, f: Exec_Fixture, mode: app.Desktop_Mode, operands: []string = nil) -> il.Review {
+	target := desktop_fixture_target(f)
+	slots: [40]string
+	digits: [24]u8
+	tail := il.command_tail(&target, mode, operands, &slots, &digits)
+	review: il.Review
+	testing.expect_value(t, il.preview(target, mode, operands, tail, &review), "")
+	return review
+}
+
+@(private = "file")
+desktop_fixture_run :: proc(probe: ^Desktop_Probe, choice: app.Desktop_Choice, operands: []string = nil,
+	hooks: Instance_Hooks = {}) -> host.Result {
+	target := il.Target{root = probe.f.target.root, binding = choice.instance}
+	slots: [40]string
+	digits: [24]u8
+	tail := il.command_tail(&target, choice.mode, operands, &slots, &digits)
+	d := Instance_Desktop_Run{
+		choice = choice, home = probe.home, user = probe,
+		alive = proc(user: rawptr) -> bool {return true},
+		prepare = proc(user: rawptr, record: x.Record) -> bool {
+			p := (^Desktop_Probe)(user)
+			p.prepared += 1
+			p.prepared_record = record
+			run := fmt.tprintf("%s/run-%d", p.f.target.root, record.session)
+			testing.expect(p.t, !rh.pinned_journaled(run, record.session))
+			return !p.deny_prepare
+		},
+		reserved = proc(user: rawptr, record: x.Record) -> bool {
+			p := (^Desktop_Probe)(user)
+			p.reserved += 1
+			p.pair_ok = record == p.prepared_record
+			// Intervening ordinary CLI attempts already see the reservation.
+			_, why, _ := exec_run(p.f)
+			testing.expect_value(p.t, why, "Busy")
+			target_before_start := desktop_fixture_target(p.f)
+			args: [40]string
+			decimal: [24]u8
+			reload_tail := il.command_tail(&target_before_start, .Instance_Reload, {p.f.definition}, &args, &decimal)
+			preview: il.Review
+			testing.expect_value(p.t, il.preview(target_before_start, .Instance_Reload, {p.f.definition}, reload_tail, &preview), "Busy")
+			root := fmt.tprintf("%s/run-%d", p.f.target.root, record.session)
+			st: posix.stat_t
+			path := strings.clone_to_cstring(root, context.temp_allocator)
+			testing.expect(p.t, posix.lstat(path, &st) != .OK && posix.errno() == .ENOENT)
+			return !p.withhold_start
+		},
+	}
+	return instance_desktop_execute(probe.f.target, tail, &d, hooks)
+}
+
+@(private = "file")
+desktop_ref :: proc(f: Exec_Fixture, record: x.Record) -> app.Instance_Run {
+	binding := desktop_fixture_target(f).binding
+	binding.revision, binding.selection_revision, binding.selected = record.revision, record.revision, true
+	binding.digests = {record.selected.revision, record.selected.instance}
+	return {binding, record.session}
+}
+
+@(test)
+instance_desktop_barriers_preserve_the_exact_reservation :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	reload := desktop_fixture_preview(t, f, .Instance_Reload, {f.definition})
+	probe := Desktop_Probe{f = f, t = t}
+	result := desktop_fixture_run(&probe, reload.choice, {f.definition})
+	testing.expect_value(t, result.failure, "")
+	testing.expect_value(t, probe.prepared + probe.reserved, 0)
+
+	review := desktop_fixture_preview(t, f, .Instance_Run)
+	probe.deny_prepare = true
+	result = desktop_fixture_run(&probe, review.choice)
+	testing.expect(t, !result.owned && result.failure == "AdmissionInterrupted")
+	testing.expect(t, probe.prepared == 1 && probe.reserved == 0)
+	probe.deny_prepare, probe.withhold_start = false, true
+	result = desktop_fixture_run(&probe, review.choice)
+	testing.expect(t, result.owned && result.failure == "Indeterminate" && result.record.session == 1)
+	testing.expect(t, probe.prepared == 2 && probe.reserved == 1 && probe.pair_ok)
+	ref := desktop_ref(f, result.record)
+	_, state := il.observe_session(f.target.root, ref, nil, nil)
+	testing.expect_value(t, state, il.Session_State.Pending)
+	state = il.recover_session(f.target.root, ref, nil, nil)
+	testing.expect_value(t, state, il.Session_State.Indeterminate)
+	_, why, _ := exec_run(f)
+	testing.expect_value(t, why, "Busy")
+
+	proof := proc(user: rawptr, run: app.Instance_Run) -> bool {
+		probe := (^Desktop_Probe)(user)
+		return probe.reserved == 1 && run.session == probe.prepared_record.session
+	}
+	testing.expect_value(t, il.recover_session(f.target.root, ref, proof, &probe), il.Session_State.Settled)
+	probe.withhold_start = false
+	result = desktop_fixture_run(&probe, review.choice)
+	testing.expect(t, !result.owned && result.failure == "Stale")
+	next := desktop_fixture_preview(t, f, .Instance_Run)
+	result = desktop_fixture_run(&probe, next.choice)
+	testing.expect(t, result.owned && result.failure == "" && result.record.phase == .Completed && result.record.session == 2)
+	ref = desktop_ref(f, result.record)
+	_, state = il.observe_session(f.target.root, ref, nil, nil)
+	testing.expect_value(t, state, il.Session_State.Ready)
+	alien := ref
+	alien.binding.profile, _ = app.desktop_text("other")
+	_, state = il.observe_session(f.target.root, alien, nil, nil)
+	testing.expect_value(t, state, il.Session_State.Stale)
+	alien = ref
+	alien.binding.digests.instance[0] ~= 1
+	_, state = il.observe_session(f.target.root, alien, nil, nil)
+	testing.expect_value(t, state, il.Session_State.Stale)
+}
+
+@(test)
+instance_desktop_reload_refuses_a_swapped_file :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	probe := Desktop_Probe{f = f, t = t}
+	review := desktop_fixture_preview(t, f, .Instance_Reload, {f.definition})
+	old := strings.clone_to_cstring(f.definition, context.temp_allocator)
+	keep := strings.clone_to_cstring(fmt.tprintf("%s.kept", f.definition), context.temp_allocator)
+	if !testing.expect(t, posix.rename(old, keep) == 0) {return}
+	exec_definition(t, f.definition, EXEC_FIRST)
+	result := desktop_fixture_run(&probe, review.choice, {f.definition})
+	testing.expect_value(t, result.failure, "Stale")
+	testing.expect(t, !desktop_fixture_target(f).binding.selected)
+	_, why, _ := exec_run(f)
+	testing.expect_value(t, why, "Unselected")
+}
+
+@(private = "file")
+Overlap_Probe :: struct {
+	f: Exec_Fixture,
+	t: ^testing.T,
+	first, second, third: x.Record,
+}
+
+@(private = "file")
+desktop_while_third_runs :: proc(user: rawptr) {
+	p := (^Overlap_Probe)(user)
+	target := desktop_fixture_target(p.f)
+	slots: [40]string
+	digits: [24]u8
+	tail := il.command_tail(&target, .Instance_Concurrent, nil, &slots, &digits)
+	review: il.Review
+	testing.expect_value(p.t, il.preview(target, .Instance_Concurrent, nil, tail, &review), "Busy")
+}
+
+@(private = "file")
+desktop_while_second_runs :: proc(user: rawptr) {
+	p := (^Overlap_Probe)(user)
+	f, t := p.f, p.t
+	probe := Desktop_Probe{f = f, t = t}
+	old := desktop_fixture_target(f).binding.digests
+	exec_definition(t, f.definition, EXEC_SECOND)
+	review := desktop_fixture_preview(t, f, .Instance_Reload, {f.definition})
+	testing.expect(t, review.choice.active_count == 2 && review.choice.active_sessions == [3]u64{1, 2, 0})
+	reload := desktop_fixture_run(&probe, review.choice, {f.definition})
+	testing.expect_value(t, reload.failure, "")
+	bound := desktop_fixture_target(f).binding
+	testing.expect(t, bound.revision == 1 && bound.digests != old)
+	third := desktop_fixture_preview(t, f, .Instance_Concurrent)
+	out := desktop_fixture_run(&probe, third.choice, hooks = {ctx = p, journaled = desktop_while_third_runs})
+	testing.expect(t, out.owned && out.failure == "" && out.record.session == 3 && out.record.phase == .Failed)
+	p.third = out.record
+	ref := desktop_ref(f, p.first)
+	testing.expect_value(t, il.stop_session(f.target.root, ref), il.Session_State.Requested)
+	testing.expect_value(t, il.stop_session(f.target.root, ref), il.Session_State.Requested)
+}
+
+@(private = "file")
+desktop_while_first_runs :: proc(user: rawptr) {
+	p := (^Overlap_Probe)(user)
+	probe := Desktop_Probe{f = p.f, t = p.t}
+	_, why, _ := exec_run(p.f)
+	testing.expect_value(p.t, why, "Busy")
+	second := desktop_fixture_preview(p.t, p.f, .Instance_Concurrent)
+	p.first = {session = 1, revision = 1,
+		selected = {second.choice.instance.digests.revision, second.choice.instance.digests.instance},
+		phase = .Running}
+	out := desktop_fixture_run(&probe, second.choice, hooks = {ctx = p, journaled = desktop_while_second_runs})
+	testing.expect(p.t, out.owned && out.failure == "" && out.record.session == 2 && out.record.phase == .Completed)
+	p.second = out.record
+}
+
+@(test)
+instance_desktop_overlaps_reload_and_stops_an_older_session :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	_, why, _ := exec_reload(f)
+	testing.expect_value(t, why, "")
+	probe := Desktop_Probe{f = f, t = t}
+	overlap := Overlap_Probe{f = f, t = t}
+	review := desktop_fixture_preview(t, f, .Instance_Run)
+	out := desktop_fixture_run(&probe, review.choice, hooks = {ctx = &overlap, journaled = desktop_while_first_runs})
+	testing.expect(t, out.owned && out.failure == "" && out.record.session == 1 && out.record.phase == .Cancelled)
+	testing.expect(t, out.record.selected == overlap.second.selected && out.record.selected != overlap.third.selected)
+	for record in ([3]x.Record{out.record, overlap.second, overlap.third}) {
+		ref := desktop_ref(f, record)
+		read, state := il.observe_session(f.target.root, ref, nil, nil)
+		testing.expect_value(t, state, il.Session_State.Ready)
+		testing.expect_value(t, read, record)
+		testing.expect_value(t, il.stop_session(f.target.root, ref), il.Session_State.Settled)
+	}
+}
+
+@(private = "file")
+DESKTOP_AGENT_PLAN :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"},{"id":"a","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"},{"id":"t","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}`
+
+@(test)
+instance_desktop_previews_grants_and_runs_offline_agent :: proc(t: ^testing.T) {
+	f := exec_fixture(t, DESKTOP_AGENT_PLAN)
+	_, why, _ := exec_reload(f)
+	if !testing.expect_value(t, why, "") {return}
+	home := f.definition[:len(f.definition) - len("/plan.json")]
+	if !testing.expect_value(t, roots.admit(home, .Profiles, true), roots.Status.Ready) {return}
+	profiles_buf: [roots.MAX_PATH]u8
+	profiles, _ := roots.locate(home, .Profiles, profiles_buf[:])
+	catalog: lc.Catalog
+	if !testing.expect_value(t, lc.catalog_change(profiles, {.Create, 0, "default", "local"}, &catalog), lc.Catalog_Reason.None) {return}
+	loc, found := lc.catalog_locator(profiles, "local")
+	if !testing.expect_value(t, found, lc.Catalog_Reason.None) {return}
+	model := fmt.tprintf("offline-%d", posix.getpid())
+	model_text, _ := pv.text_make(model)
+	id, _ := pv.text_make("offline-agent")
+	add := pv.Command{op = .Add, grant = {.Add}, id = id, driver = .Claude_Code, has_custom = true}
+	add.custom.count, add.custom.items[0] = 1, model_text
+	store, err := new(pv.Snapshot)
+	if !testing.expect(t, err == nil) {return}
+	defer free(store)
+	if !testing.expect_value(t, providers.mutate(&loc, "local", &add, {}, store), pv.Reason.None) {return}
+
+	executable := fmt.tprintf("%s/claude", home)
+	program := fmt.tprintf(`#!/bin/sh
+IFS= read -r input || exit 1
+printf 'invoked\n' >> "$0.calls"
+printf '%%s\n' '{"type":"system","subtype":"init","session_id":"fixture","model":"%s","permissionMode":"bypassPermissions"}'
+printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture","result":"offline","total_cost_usd":0.5,"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}'
+`, model)
+	exec_definition(t, executable, program)
+	ck := strings.clone_to_cstring(executable, context.temp_allocator)
+	if !testing.expect(t, posix.chmod(ck, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	work, private := fmt.tprintf("%s/work", home), fmt.tprintf("%s/private", home)
+	for dir in ([2]string{work, private}) {
+		name := strings.clone_to_cstring(dir, context.temp_allocator)
+		if !testing.expect(t, posix.mkdir(name, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	}
+	probe := Desktop_Probe{f = f, t = t, home = home}
+	grants := [2][]string{
+		{"--authorize-launch", "--claude", executable, "--workdir", work, "--home", private, "--model", model},
+		{"--authorize-launch", "--workdir", work, "--default-profile", "claude", "--profile", "claude", executable, private, "--grant-model", model},
+	}
+	for operands, i in grants {
+		target := desktop_fixture_target(f)
+		target.home = home
+		slots: [40]string
+		digits: [24]u8
+		args := il.command_tail(&target, .Instance_Run, operands, &slots, &digits)
+		review: il.Review
+		if !testing.expect_value(t, il.preview(target, .Instance_Run, operands, args, &review), "") {return}
+		testing.expect(t, review.count == 1 && review.access[0].access.source == .Default &&
+			review.access[0].access.level == .Danger_Full_Access && review.profiles == 1)
+		testing.expect_value(t, pv.text_of(&review.models[0].model), model)
+		testing.expect(t, review.choice.grant != {} && review.choice.next_session == u64(i+1))
+		if i == 0 {
+			kept := strings.clone_to_cstring(fmt.tprintf("%s.keep", executable), context.temp_allocator)
+			if !testing.expect(t, posix.rename(ck, kept) == 0) {return}
+			exec_definition(t, executable, program)
+			if !testing.expect(t, posix.chmod(ck, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+			stale := desktop_fixture_run(&probe, review.choice, operands)
+			testing.expect(t, !stale.owned && stale.failure == "Stale" && probe.prepared == 0)
+			if !testing.expect_value(t, il.preview(target, .Instance_Run, operands, args, &review), "") {return}
+		}
+		out := desktop_fixture_run(&probe, review.choice, operands)
+		testing.expect(t, out.owned && out.record.phase == .Completed && out.record.session == u64(i+1), out.failure)
+	}
+	calls := fmt.tprintf("%s.calls", executable)
+	data, read_err := os.read_entire_file(calls, context.allocator)
+	defer delete(data)
+	testing.expect(t, read_err == nil)
+	testing.expect_value(t, string(data), "invoked\ninvoked\n")
 }

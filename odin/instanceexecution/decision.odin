@@ -119,12 +119,17 @@ refuse :: proc "contextless" (reason: Reason) -> Decision {
 
 // A denial has no effect, so the store has nothing to apply.
 decide :: proc "contextless" (c: Context, r: Request) -> Decision {
+	return decide_with_policy(c, r, false)
+}
+
+@(private)
+decide_with_policy :: proc "contextless" (c: Context, r: Request, overlap: bool) -> Decision {
 	if !c.authorized { return refuse(.Denied) }
 	switch r.op {
 	case .Reload:
 		if !c.live { return refuse(.Not_Found) }
 		if r.expected != c.row { return refuse(.Stale) }
-		if c.held.session != 0 { return refuse(.Busy) }
+		if !overlap && c.held.session != 0 { return refuse(.Busy) }
 		if !c.selection.present && r.candidate != c.birth { return refuse(.Mismatch) }
 		next := Selection{present = true, revision = c.row, digests = r.applied}
 		if next == c.selection { return {selection = next} }
@@ -132,7 +137,7 @@ decide :: proc "contextless" (c: Context, r: Request) -> Decision {
 	case .Run:
 		if !c.live { return refuse(.Not_Found) }
 		if r.expected != c.row { return refuse(.Stale) }
-		if c.held.session != 0 { return refuse(.Busy) }
+		if !overlap && c.held.session != 0 { return refuse(.Busy) }
 		if !c.selection.present || c.selection.revision != c.row { return refuse(.Unselected) }
 		if c.next == 0 || c.next >= MAX_SESSION { return refuse(.Exhausted) }
 		return {effect = .Reserve, record = {session = c.next, revision = c.row, selected = c.selection.digests, phase = .Starting}}

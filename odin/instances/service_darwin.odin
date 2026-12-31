@@ -257,6 +257,13 @@ execute :: proc(target: Target, op: Operation, allocator := context.allocator) -
 		return
 	}
 
+	if op.remove_if_idle && effect == .Tombstone && has_executions(version) {
+		key, _ := text_make(op.identity)
+		profile, _ := text_make(target.profile)
+		r.error = execution_idle(db, &profile, target.scope, &key, allocator)
+		if r.error != .None {return}
+	}
+
 	// Admission follows the existence and revision checks and precedes any write.
 	incompatible := false
 	if op.admit != nil && (effect == .Install || rebind) {
