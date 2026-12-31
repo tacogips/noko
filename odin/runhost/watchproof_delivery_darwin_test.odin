@@ -2,8 +2,11 @@
 #+test
 package runhost
 
+import "base:intrinsics"
 import "core:os"
+import "core:strings"
 import "core:fmt"
+import "core:log"
 import "core:time"
 import "core:sys/posix"
 import "core:testing"
@@ -34,7 +37,15 @@ Delivery_Fixture :: struct {
 }
 
 @(private = "file")
-delivery_now :: proc(ctx: rawptr) -> (u64, bool) {return (^Delivery_Fixture)(ctx).now, true}
+delivery_time :: proc(f: ^Delivery_Fixture) -> u64 {
+	return intrinsics.atomic_load_explicit(&f.now, .Acquire)
+}
+@(private = "file")
+delivery_set_time :: proc(f: ^Delivery_Fixture, now: u64) {
+	intrinsics.atomic_store_explicit(&f.now, now, .Release)
+}
+@(private = "file")
+delivery_now :: proc(ctx: rawptr) -> (u64, bool) {return delivery_time((^Delivery_Fixture)(ctx)), true}
 @(private = "file")
 delivery_boot :: proc(_: rawptr) -> ([16]u8, bool) {return DELIVERY_BOOT, true}
 @(private = "file")
@@ -65,10 +76,21 @@ delivery_close :: proc(t: ^testing.T, f: ^Delivery_Fixture) {
 }
 
 @(private = "file")
-delivery_open :: proc(t: ^testing.T, f: ^Delivery_Fixture, root: string, grant: fr.Grant = {}) -> bool {
+delivery_open :: proc(t: ^testing.T, f: ^Delivery_Fixture, root: string, grant: fr.Grant = {},
+                       capped: bool = false) -> bool {
 	a := context.allocator
 	source, shaped := wp.plan_source(f.source[:], 3, 2, false)
-	if !testing.expect(t, shaped && wp.open_normal_plan(&f.plan, source, a)) {return false}
+	if !testing.expect(t, shaped) {return false}
+	if capped {
+		with_limit, replaced := strings.replace_all(string(source), `"nodeId":"work"}`,
+		                                       `"nodeId":"work","timeoutMs":8000}`, context.temp_allocator)
+		if !testing.expect(t, replaced && len(with_limit) <= len(f.source)) {
+			return false
+		}
+		n := copy(f.source[:], with_limit)
+		source = f.source[:n]
+	}
+	if !testing.expect(t, wp.open_normal_plan(&f.plan, source, a)) {return false}
 	s, err := new(Session, a)
 	if !testing.expect(t, err == nil) {return false}
 	f.s = s
@@ -154,7 +176,7 @@ delivery_keyed :: proc(f: ^Delivery_Fixture, line: ^Watch_Lineage, op: rc.Op) ->
 	if op != .Claim && op != .Tick && op != .Nudge_Result && line.engine.attempt_n != 0 {
 		req.seq = line.engine.attempts[line.engine.attempt_n - 1].last_seq + 1
 	}
-	p := Watch_Proposal{input = {sample = {now_ms = f.now}, route = f.s.watch.current.route, request = req}}
+	p := Watch_Proposal{input = {sample = {now_ms = delivery_time(f)}, route = f.s.watch.current.route, request = req}}
 	p.input.session.state = line.session
 	if line.session == .Live_Conversational {p.input.session.bound = line.epoch}
 	return p
@@ -163,14 +185,14 @@ delivery_keyed :: proc(f: ^Delivery_Fixture, line: ^Watch_Lineage, op: rc.Op) ->
 @(private = "file")
 delivery_started :: proc(t: ^testing.T, f: ^Delivery_Fixture) -> (rs.Key, bool) {
 	s := f.s
-	f.now = 1
+	delivery_set_time(f, 1)
 	if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return {}, false}
 	seed := rs.active_view(s.head)[0].key
-	f.now = 2
+	delivery_set_time(f, 2)
 	if !testing.expect_value(t, delivery_advance(f, .Dispatch, seed), Adv.Committed) {return {}, false}
-	f.now = 3
+	delivery_set_time(f, 3)
 	if !testing.expect_value(t, delivery_advance(f, .Complete, seed, .Success), Adv.Committed) {return {}, false}
-	f.now = 4
+	delivery_set_time(f, 4)
 	if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return {}, false}
 	key := rs.active_view(s.head)[0].key
 	line := watch_line(s.watch.current, key.ticket)
@@ -178,7 +200,7 @@ delivery_started :: proc(t: ^testing.T, f: ^Delivery_Fixture) -> (rs.Key, bool) 
 	_, text, valid := watch_input(s, key)
 	if !testing.expect(t, valid) {return {}, false}
 
-	f.now = 5
+	delivery_set_time(f, 5)
 	claim := delivery_keyed(f, line, .Claim)
 	claim.input.assembly = ref_of(transmute([]u8)text)
 	req := &claim.input.request
@@ -204,7 +226,7 @@ delivery_started :: proc(t: ^testing.T, f: ^Delivery_Fixture) -> (rs.Key, bool) 
 	line = watch_line(s.watch.current, key.ticket)
 	if !testing.expect(t, line != nil && ring_started(&live.ring, live.token)) {return {}, false}
 
-	f.now = 6
+	delivery_set_time(f, 6)
 	start := delivery_keyed(f, line, .Start)
 	if !testing.expect_value(t, delivery_advance(f, .Watch_Meta, key, p = start), Adv.Committed) {return {}, false}
 	live.started = true
@@ -226,7 +248,7 @@ delivery_heartbeat :: proc(t: ^testing.T, f: ^Delivery_Fixture, key: rs.Key, bin
 	line = watch_line(f.s.watch.current, key.ticket)
 	return testing.expect(t, line != nil && line.sequence == 0 && line.engine.revision == 4 &&
 	                      line.engine.attempts[0].last_progress_ms == 6 &&
-	                      line.engine.attempts[0].last_heartbeat_ms == f.now)
+	                      line.engine.attempts[0].last_heartbeat_ms == delivery_time(f))
 }
 
 @(private = "file")
@@ -284,7 +306,7 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 		   !testing.expect(t, !watch_collect_output(s, 0, line, max(u64)), "collection rejected forward gap") ||
 		   !testing.expect(t, live.producer_seq == 0 && live.pending_progress == 0 && line.sequence == 0) {return}
 		before := s.stamp
-		f.now = 14
+		delivery_set_time(f, 14)
 		if !testing.expect_value(t, delivery_advance(f, .Complete, key, .Lost), Adv.Committed) {return}
 		testing.expect(t, s.stamp.revision == before.revision + 1 && s.stamp.digest != before.digest &&
 		                  s.head.terminal.cause == .Ambiguous && watch_frozen_outstanding(s, key) &&
@@ -304,13 +326,13 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 			if !delivery_open(t, f, root) {return}
 			key, started := delivery_started(t, f)
 			if !started {return}
-			f.now = 10
+			delivery_set_time(f, 10)
 			if !delivery_heartbeat(t, f, key, 17) {return}
 			s := f.s
 			w := s.watch
 			line := watch_line(w.current, key.ticket)
 			if !testing.expect(t, line != nil) {return}
-			f.now = 2006
+			delivery_set_time(f, 2006)
 			p, tick := delivery_tick(f, line)
 			if !testing.expect(t, tick.committed && tick.effect.kind == .Send_Nudge) {return}
 			command := rs.Command{event = {op = .Watch_Meta, key = key}}
@@ -369,11 +391,11 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 				s.head, s.stamp = head, stamp
 				s.scratch = &workspaces[1] if head == &workspaces[0] else &workspaces[0]
 				w.current, w.provisional = w.provisional, w.current
-				refused, _ := st.recover_watch(&s.owner, s.token, stale, head, s.binding, {now_ms = f.now},
+				refused, _ := st.recover_watch(&s.owner, s.token, stale, head, s.binding, {now_ms = delivery_time(f)},
 				                               {}, s.scratch, {})
 				if !testing.expect_value(t, refused.status.reason, st.Reason.Stale) {return}
 				if !is_terminal(s) {
-					if !testing.expect_value(t, watch_recover(s, {now_ms = f.now}, false), Adv.Committed) ||
+					if !testing.expect_value(t, watch_recover(s, {now_ms = delivery_time(f)}, false), Adv.Committed) ||
 					   !testing.expect_value(t, s.head.terminal.cause, rs.Cause.Ambiguous) {return}
 				}
 				if !testing.expect(t, w.current.budget.nudges == want_charge && w.live[0].mail.command.ordinal == 0) {return}
@@ -400,18 +422,18 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 			w := s.watch
 			live := &w.live[0]
 			binding := ad.Codex_Steer_Binding(17)
-			f.now = 10
+			delivery_set_time(f, 10)
 			if !delivery_heartbeat(t, f, key, binding) {return}
 			line := watch_line(w.current, key.ticket)
 			if !testing.expect(t, line != nil) {return}
-			f.now = 2006
+			delivery_set_time(f, 2006)
 			p, tick := delivery_tick(f, line)
 			if !testing.expect(t, tick.committed && tick.effect.kind == .Send_Nudge) ||
 			   !testing.expect_value(t, delivery_advance(f, .Watch_Meta, key, p = p), Adv.Committed) {return}
 			line = watch_line(w.current, key.ticket)
 			if !testing.expect(t, line != nil && line.pending == tick.effect.ordinal && w.current.budget.nudges == 1) {return}
 			ordinal := tick.effect.ordinal
-			due := min(watch_add_ms(f.now, w.input.policy.grace_ms), live.expiry)
+			due := min(watch_add_ms(delivery_time(f), w.input.policy.grace_ms), live.expiry)
 			if !testing.expect(t, due == 4006 && watch_send(&live.mail, {binding, ordinal, due, DELIVERY_PROMPT}, live.producer_seq)) {return}
 			live.nudge, live.due_ms = ordinal, due
 			_, wrong := watch_command(live, binding + 1)
@@ -424,9 +446,9 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 			}
 			callbacks := [?]ad.Codex_Steer_Result{.Delivered, .Failed, .Unknown}
 			wants := [?]rc.Nudge_Result{.Failed, .Unknown, .Delivered, .Failed, .Unknown}
-			f.now = due
+			delivery_set_time(f, due)
 			if scenario >= 2 {
-				f.now = 2007
+				delivery_set_time(f, 2007)
 				watch_output(live, live.token, .Output, 1)
 				watch_delivery(live, binding + 1, ordinal, .Unknown)
 				watch_delivery(live, binding, ordinal + 1, .Unknown)
@@ -447,9 +469,9 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 				if !testing.expect(t, line != nil && line.sequence == watermark &&
 				                   line.engine.nudges[0][0].state == .Answered &&
 				                   !watch_delivery_resolved(live, line, 0)) {return}
-				f.now = 2008
+				delivery_set_time(f, 2008)
 			}
-			result, watermark := watch_result(live, ordinal, f.now >= due)
+			result, watermark := watch_result(live, ordinal, delivery_time(f) >= due)
 			if !testing.expect(t, result == wants[scenario] && watermark == live.producer_seq) {return}
 			settle := delivery_keyed(f, line, .Nudge_Result)
 			settle.input.request.ordinal, settle.input.request.nudge = ordinal, result
@@ -477,37 +499,156 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 }
 
 @(private = "file")
-DELIVERY_PEER :: `#!/bin/sh
-expect_method() {
-    IFS= read -r request || exit 81
-    case "$request" in *\"method\":\"$1\"*) ;; *) exit 82;; esac
-}
-[ "$1" = app-server ] || exit 83
-expect_method initialize
-printf '%s\n' '{"id":1,"result":{}}'
-expect_method initialized
-expect_method thread/start
-printf '%s\n' '{"id":2,"result":{"thread":{"id":"fixture-thread"},"sandbox":"read-only","approvalPolicy":"never"}}'
-expect_method turn/start
-printf '%s\n' '{"id":3,"result":{"turn":{"id":"fixture-turn","status":"inProgress"}}}' \
-    '{"method":"item/reasoning/textDelta","params":{"threadId":"fixture-thread","itemId":"reasoning","delta":"started"}}'
-expect_method turn/interrupt
-printf '%s\n' '{"id":4,"result":{}}' \
-    '{"method":"turn/completed","params":{"turn":{"id":"fixture-turn","status":"interrupted"},"threadId":"fixture-thread"}}'
-while IFS= read -r request; do :; done
+DELIVERY_PEER :: `import json
+import os
+from pathlib import Path
+import signal
+import sys
+
+root = Path(__file__).resolve().parent
+
+def mark(name):
+    (root / name).touch(mode=0o600, exist_ok=False)
+
+def receive(method):
+    line = sys.stdin.readline(65537)
+    assert line.endswith("\n") and len(line) <= 65536
+    msg = json.loads(line)
+    assert msg["method"] == method
+    if method == "initialized":
+        assert "id" not in msg
+    else:
+        assert type(msg["id"]) is int
+    return msg
+
+def send(msg):
+    print(json.dumps(msg, separators=(",", ":")), flush=True)
+
+def result(request, value):
+    send({"id": request["id"], "result": value})
+
+def main():
+    mark("Exec")
+    assert len(sys.argv) == 4 and sys.argv[1] == "app-server"
+    model, mode = sys.argv[2:]
+    home = Path(os.environ["HOME"])
+    work = root / "work"
+    assert Path.cwd() == work
+    assert home.is_absolute() and home.is_dir() and home.resolve() == home
+    assert home.parent == work / "home"
+    assert os.environ["HOME"] == os.environ["CODEX_HOME"] == os.environ["TMPDIR"]
+    assert set(os.environ) <= {"HOME", "CODEX_HOME", "TMPDIR", "LC_ALL",
+                               "__CF_USER_TEXT_ENCODING"}
+    init = receive("initialize")
+    assert init["params"]["clientInfo"]["name"] == "miko"
+    mark("Initialize")
+    if mode == "malformed":
+        result(init, {"codexHome": []})
+        mark("Malformed")
+        if sys.stdin.readline(65537):
+            mark("Initialized")
+        return
+    result(init, {"codexHome": str(home)})
+    receive("initialized")
+    mark("Initialized")
+    thread_id, turn_id = f"thread-{os.getpid()}", f"turn-{os.getpid()}"
+    thread = receive("thread/start")
+    config = thread["params"]
+    assert config["cwd"] == str(work) and config["model"] == model
+    assert config["ephemeral"] is True
+    assert config["sandbox"] == "read-only" and config["approvalPolicy"] == "never"
+    assert config["config"]["web_search"] == "disabled" and config["config"]["mcp_servers"] == {}
+    result(thread, {"thread": {"id": thread_id}, "sandbox": "read-only",
+                    "approvalPolicy": "never"})
+    mark("Thread")
+    turn = receive("turn/start")
+    config = turn["params"]
+    assert config["threadId"] == thread_id and config["model"] == model and config["effort"] == "medium"
+    assert len(config["input"]) == 1 and config["input"][0]["type"] == "text"
+    result(turn, {"turn": {"id": turn_id, "status": "inProgress"}})
+    mark("Turn")
+    interrupt = receive("turn/interrupt")
+    assert interrupt["params"] == {"threadId": thread_id, "turnId": turn_id}
+    mark("Interrupt")
+    result(interrupt, {})
+    mark("Ack")
+    send({"method": "turn/completed", "params": {"threadId": thread_id,
+          "turn": {"id": turn_id, "status": "interrupted"}}})
+    mark("Terminal")
+    assert sys.stdin.readline(65537) == ""
+    mark("Eof")
+
+signal.alarm(9)
+try:
+    main()
+except Exception:
+    sys.exit(80)
 `
 
 @(private = "file")
-delivery_grant :: proc(t: ^testing.T, root: string) -> (fr.Grant, bool) {
-	// The grant borrows temporary strings for the enclosing test. Its fixed
-	// local executable is the only process the guest can start.
+Delivery_Peer_Flag :: enum {Exec, Initialize, Malformed, Initialized, Thread, Turn, Interrupt, Ack, Terminal, Eof}
+@(private = "file")
+Delivery_Peer_Flags :: bit_set[Delivery_Peer_Flag]
+
+@(private = "file")
+delivery_peer_flags :: proc(root: string) -> (flags: Delivery_Peer_Flags) {
+	for flag in Delivery_Peer_Flag {
+		if os.exists(fmt.tprintf("%s/%v", root, flag)) {flags += {flag}}
+	}
+	return
+}
+
+@(private = "file")
+delivery_physical_root :: proc(t: ^testing.T, name: ^[posix.PATH_MAX + 1]u8) -> string {
+	tmp := os.get_env_alloc("TMPDIR", context.allocator)
+	defer delete(tmp)
+	tmp_buf, resolved: [posix.PATH_MAX]u8
+	if !testing.expect(t, len(tmp) > 0 && tmp[0] == '/' && len(tmp) < len(tmp_buf), "set private TMPDIR") {
+		return ""
+	}
+	copy(tmp_buf[:], tmp)
+	canonical := posix.realpath(cstring(raw_data(tmp_buf[:])), raw_data(resolved[:]))
+	scratch := os.get_env_alloc("NOKO_WATCHPROOF_SCRATCH", context.allocator)
+	defer delete(scratch)
+	if !testing.expect(t, canonical != nil && dir_owned_ok(string(canonical), true) &&
+	                   (scratch == string(canonical) || has_dir_prefix(scratch, string(canonical))) &&
+	                   dir_owned_ok(scratch, true), "watchproof scratch must be private and canonical under TMPDIR") {
+		return ""
+	}
+	return delivery_root(t, name)
+}
+
+@(private = "file")
+delivery_private_dir :: proc(t: ^testing.T, path: cstring) -> bool {
+	return testing.expect(t, posix.mkdir(path, transmute(posix.mode_t)u16(0o700)) == .OK,
+	                      "create private delivery directory")
+}
+
+@(private = "file")
+delivery_grant :: proc(t: ^testing.T, root: string, malformed: bool) -> (fr.Grant, bool) {
+	// The grant borrows fixture strings until the pool is joined.
 	exe, work := fmt.tprintf("%s/peer", root), fmt.ctprintf("%s/work", root)
-	home := fmt.ctprintf("%s/work/home", root)
-	if !testing.expect(t, os.write_entire_file_from_string(exe, DELIVERY_PEER,
-	                   {.Read_User, .Write_User, .Execute_User}) == nil) ||
-	   !testing.expect(t, posix.mkdir(work, transmute(posix.mode_t)u16(0o700)) == .OK) ||
-	   !testing.expect(t, posix.mkdir(home, transmute(posix.mode_t)u16(0o700)) == .OK) {return {}, false}
-	return fr.watch_codex_grant(exe, string(work), string(home), fmt.tprintf("fixture-%d", posix.getpid()), true, true)
+	home := fmt.ctprintf("%s/home", work)
+	python := os.get_env_alloc("NOKO_WATCHPROOF_PYTHON", context.allocator)
+	defer delete(python)
+	if !testing.expect(t, canonical_path_ok(python) && python != "/usr/bin/python3" &&
+	                   !strings.has_prefix(python, "/Library/Developer/CommandLineTools/") &&
+	                   !strings.has_prefix(python, "/Applications/Xcode"),
+	                   "set NOKO_WATCHPROOF_PYTHON to the resolved project sys.executable") {
+		return {}, false
+	}
+	quoted, _ := strings.replace_all(python, "'", "'\"'\"'", context.temp_allocator)
+	if !testing.expect(t, len(quoted) != 0) {return {}, false}
+	model := fmt.tprintf("fixture-%d", posix.getpid())
+	mode := "malformed" if malformed else "valid"
+	wrapper := fmt.tprintf(`#!/bin/sh
+exec /usr/bin/env -i HOME="$HOME" CODEX_HOME="$CODEX_HOME" TMPDIR="$HOME" LC_ALL=C '%s' -IB "$0.py" "$@" %s %s
+`, quoted, model, mode)
+	if !delivery_private_dir(t, work) || !delivery_private_dir(t, home) ||
+	   !testing.expect(t, os.write_entire_file_from_string(exe, wrapper, {.Read_User, .Write_User, .Execute_User}) == nil) ||
+	   !testing.expect(t, os.write_entire_file_from_string(fmt.tprintf("%s.py", exe), DELIVERY_PEER,
+	                                                     {.Read_User, .Write_User}) == nil) {return {}, false}
+	return fr.watch_codex_grant(exe, string(work), string(home), model, true, true)
 }
 
 @(private = "file")
@@ -519,67 +660,180 @@ delivery_projection :: proc(s: ^Session, job: ^fr.Job, joined: Watch_Joined, liv
 }
 
 @(private = "file")
-Delivery_Join_Case :: enum {Replace, Expire, Freeze}
+Delivery_Join_Case :: enum {Replace, Expire, Freeze, Uncapped, Malformed, Grant_Refusals}
+
+@(private = "file")
+delivery_report_peer_failure :: proc(t: ^testing.T, root: string, s: ^Session, job: ^fr.Job) {
+	ready := fr.effect_job_ready(job)
+	stop := fr.job_stop_source(job)
+	if ready {
+		fr.effect_pool_join(s.pool, job)
+		s.slots[0] = {}
+	}
+	nonlaunch := ready && job.nonlaunch
+	status := job.status if ready else fr.Status.Internal
+	scalars := job.scalars if ready else fr.Job_Scalars{}
+	window_drive_close_pool(s)
+	testing.expectf(t, false, "offline peer milestones=%v ready=%v nonlaunch=%v stop=%v status=%v scalars=%v",
+	                delivery_peer_flags(root), ready, nonlaunch, stop, status, scalars)
+}
+
+@(private = "file")
+delivery_refuse_grants :: proc(t: ^testing.T, root: string, s: ^Session, key: rs.Key) {
+	grant := s.grant
+	alternative := fmt.ctprintf("%s/substitute", grant.working_dir)
+	if !delivery_private_dir(t, alternative) {return}
+	before := s.stamp
+	for variant in ([4]string{"equal", "inverted", "substituted", "untrusted"}) {
+		s.grant, s.req.watch_trusted = grant, true
+		switch variant {
+		case "equal": s.grant.home = grant.working_dir
+		case "inverted": s.grant.home, s.grant.working_dir = grant.working_dir, grant.home
+		case "substituted":
+			s.grant.home = string(alternative)
+			digest, valid := watch_plan_grant(s.plan, s.grant, true)
+			if !testing.expect(t, valid && digest != s.watch.input.manifest.grant) {return}
+		case "untrusted": s.req.watch_trusted = false
+		}
+		if !testing.expect(t, !watch_dispatch(s, key) && s.stamp == before && !s.slots[0].in_use &&
+		                   s.slots[0].job == nil && s.pool.last_token == 0 &&
+		                   delivery_peer_flags(root) == {}, variant) {return}
+	}
+}
 
 @(private = "file")
 delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	name: [posix.PATH_MAX + 1]u8
-	root := delivery_root(t, &name)
+	root := delivery_physical_root(t, &name)
 	if root == "" {return}
 	defer testing.expect(t, os.remove_all(root) == nil)
-	grant, valid := delivery_grant(t, root)
+	store := fmt.ctprintf("%s/store", root)
+	if !delivery_private_dir(t, store) {return}
+	grant, valid := delivery_grant(t, root, scenario == .Malformed)
 	if !testing.expect(t, valid) {return}
 	f, err := new(Delivery_Fixture)
 	if !testing.expect(t, err == nil) {return}
 	defer delivery_close(t, f)
-	if !delivery_open(t, f, root, grant) {return}
+	capped := scenario != .Uncapped
+	if !delivery_open(t, f, string(store), grant, capped) {return}
 	s := f.s
 	s.pool, err = new(fr.Effect_Pool, s.a)
+	// lifetime: the enclosing test owns f, the grant and the ring through pool close.
 	if !testing.expect(t, err == nil &&
 	                   fr.effect_pool_create(s.pool, s.a, s.identity.run_id, 0, s.header.deadline_ms,
 	                                         now_ctx = f, now_checked = delivery_now)) {return}
-	f.now = 1
+	watch_copy_step_limits(s, &f.plan.typed)
+	delivery_set_time(f, 1)
 	if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return}
-	f.now = 2
+	delivery_set_time(f, 2)
 	if !testing.expect(t, watch_dispatch(s, rs.active_view(s.head)[0].key)) {return}
-	f.now = 4
+	delivery_set_time(f, 4)
 	if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return}
 	key := rs.active_view(s.head)[0].key
-	f.now = 5
-	if !testing.expect(t, watch_dispatch(s, key)) {return}
+	delivery_set_time(f, 5)
+	if scenario == .Grant_Refusals {delivery_refuse_grants(t, root, s, key); return}
+	if !testing.expect(t, watch_dispatch(s, key), "select agent Dispatch") {return}
 	job, live := s.slots[0].job, &s.watch.live[0]
+	dispatch, active := watch_active(s.head, key)
+	step_ms := u64(8000) if capped else 0
+	if !testing.expect(t, !is_terminal(s) && active && dispatch.phase == .Dispatched && s.head.last_ms == 5 &&
+	                   s.slots[0].env.key == key && watch_slot_matches(s, 0) && job != nil && live.token != 0 &&
+	                   s.slots[0].right.spent, "dispatch selected with a matching occupied slot and spent right") ||
+	   !testing.expect(t, s.header.deadline_ms == 20000 && s.pool.step_timeouts_ms[key.ticket.step] == step_ms &&
+	                   job.step_timeout_ms == step_ms &&
+	                   live.expiry == (8005 if capped else 20000), "dispatch sample and independent expiry") {
+		return
+	}
+
 	limit := time.tick_now()
-	for !ring_started(&live.ring, live.token) && !fr.effect_job_ready(job) &&
-	    time.tick_since(limit) < 3 * time.Second {
+	if scenario == .Malformed {
+		for !fr.effect_job_ready(job) && time.tick_since(limit) < 3 * time.Second {time.sleep(time.Millisecond)}
+		if !fr.effect_job_ready(job) {delivery_report_peer_failure(t, root, s, job); return}
+		fr.effect_pool_join(s.pool, job)
+		s.slots[0] = {}
+		flags := delivery_peer_flags(root)
+		testing.expectf(t, flags == {.Exec, .Initialize, .Malformed}, "malformed negotiation milestones=%v", flags)
+		testing.expectf(t, !job.nonlaunch && !job.scalars.turn_ran && !ring_started(&live.ring, live.token) &&
+		                   !live.started && fr.job_token(job) == 0 &&
+		                   fr.job_stop_source(job) == .None && job.status != .Ok,
+		                   "malformed initialization status=%v nonlaunch=%v stop=%v scalars=%v",
+		                   job.status, job.nonlaunch, fr.job_stop_source(job), job.scalars)
+		return
+	}
+
+	turn := fmt.tprintf("%s/Turn", root)
+	for !fr.effect_job_ready(job) && time.tick_since(limit) < 3 * time.Second {
+		if ring_started(&live.ring, live.token) && os.exists(turn) {break}
 		time.sleep(time.Millisecond)
 	}
-	if !testing.expect(t, ring_started(&live.ring, live.token), "offline peer reached the active turn") {return}
-	f.now = 6
-	if !testing.expect(t, watch_poll_slot(s, 0) && live.started) {return}
-	// Consume the binding notice if it is queued. Rerun policy uses the
-	// same stop independently of whether the notice has been selected.
-	if !testing.expect(t, watch_poll_slot(s, 0)) {return}
-	f.now = 2006
-	if !testing.expect(t, watch_poll_slot(s, 0)) {return}
-	for _ in 0 ..< 3 {
-		if live.fenced {break}
-		// A queued binding notice or output can win the first poll.
-		f.now = max(f.now + 1, live.next_tick)
-		if !testing.expect(t, watch_poll_slot(s, 0)) {return}
+	if !ring_started(&live.ring, live.token) || !os.exists(turn) || fr.effect_job_ready(job) {
+		delivery_report_peer_failure(t, root, s, job)
+		return
 	}
-	if !testing.expect(t, live.fenced && live.stop_requested && fr.job_stop_source(job) == .Job) {return}
+	if !testing.expect_value(t, delivery_peer_flags(root), Delivery_Peer_Flags{.Exec, .Initialize, .Initialized, .Thread, .Turn}) ||
+	   !testing.expect(t, fr.job_started(job) && !live.started, "ring activation precedes selected Start") {return}
+	delivery_set_time(f, 6)
+	before_start := s.stamp.revision
+	if !testing.expect(t, watch_poll_slot(s, 0) && live.started && s.stamp.revision == before_start + 1) {return}
+	line := watch_line(s.watch.current, key.ticket)
+	a := -1
+	if line != nil {a = mon_attempt(&line.engine, key)}
+	if !testing.expect(t, a >= 0 && line.engine.attempts[a].start_ms == 6 &&
+	                   line.engine.attempts[a].last_progress_ms == 6 &&
+	                   line.engine.attempts[a].launches == 1 && line.session == .Absent,
+	                   "selected Start at sample 6") {return}
+
+	for !fr.effect_job_ready(job) && time.tick_since(limit) < 3 * time.Second {
+		binding, notice, _ := watch_binding_live(live)
+		if binding != 0 && notice == .Live_Conversational {break}
+		time.sleep(time.Millisecond)
+	}
+	binding, notice, watermark := watch_binding_live(live)
+	if binding == 0 || notice != .Live_Conversational || fr.effect_job_ready(job) {
+		delivery_report_peer_failure(t, root, s, job)
+		return
+	}
+	delivery_set_time(f, 10)
+	if !testing.expect(t, watermark == 0 && watch_poll_slot(s, 0) && s.stamp.revision == before_start + 2 &&
+	                   live.session == .Live_Conversational, "select the worker's binding notice") {return}
+	line = watch_line(s.watch.current, key.ticket)
+	if !testing.expect(t, line != nil && line.session == .Live_Conversational && line.sequence == 0 &&
+	                   line.engine.attempts[a].last_heartbeat_ms == 10 &&
+	                   line.engine.attempts[a].last_progress_ms == 6 && live.producer_seq == 0,
+	                   "binding heartbeat does not advance stalled progress") {return}
+	delivery_set_time(f, 2006)
+	if !testing.expect(t, watch_poll_slot(s, 0) && s.stamp.revision == before_start + 3 &&
+	                   s.head.last_ms == 2006 && live.fenced && live.stop_requested &&
+	                   !fr.effect_pool_stopped(s.pool) && fr.job_stop_source(job) == .None,
+	                   "stall Tick fences and requests the job drain") {return}
+	line = watch_line(s.watch.current, key.ticket)
+	if !testing.expect(t, line != nil && line.engine.attempts[a].phase == .Stopping &&
+	                   line.engine.attempts[a].stop == .Stall && line.engine.attempts[a].plan == .Rerun &&
+	                   line.engine.attempts[a].last_progress_ms == 6 &&
+	                   s.watch.current.budget.nudges == 0 && s.watch.current.budget.replacements == 0,
+	                   "selected Rerun stop with no debit or progress") {return}
 	stopped := watch_join_stamp(s, 0)
+	// A drain request becomes a job stop only once the worker observes its deadline.
+	delivery_set_time(f, 2006 + min(s.watch.input.policy.check_ms, PROGRESS_DRAIN_CAP_MS))
 	limit = time.tick_now()
-	for !fr.effect_job_ready(job) && time.tick_since(limit) < 5 * time.Second {
-		time.sleep(time.Millisecond)
-	}
-	if !testing.expect(t, fr.effect_job_ready(job)) {return}
-	if !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.Unknown) {return}
+	for !fr.effect_job_ready(job) && time.tick_since(limit) < 5 * time.Second {time.sleep(time.Millisecond)}
+	if !fr.effect_job_ready(job) {delivery_report_peer_failure(t, root, s, job); return}
+	flags := delivery_peer_flags(root)
+	if !testing.expectf(t, flags == {.Exec, .Initialize, .Initialized, .Thread, .Turn, .Interrupt, .Ack, .Terminal, .Eof},
+	                    "interrupted peer milestones=%v", flags) ||
+	   !testing.expect(t, !job.nonlaunch && job.status == .Cancelled && job.scalars.cleanup == .Succeeded &&
+	                   fr.job_stop_source(job) == .Job && !fr.effect_pool_stopped(s.pool),
+	                   "peer exited and cleaned up with a job-scoped stop") ||
+	   !testing.expect(t, job.used && fr.job_token(job) == stopped.token && watch_slot_matches(s, 0)) ||
+	   !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.Unknown) {return}
 	fr.effect_pool_join(s.pool, job)
 	s.slots[0] = {}
-	if !testing.expect(t, fr.joined_watch_interruption(job, stopped.token, stopped.env.dispatch_revision,
+	if !testing.expect(t, !job.used && job.handle == nil && fr.job_token(job) == 0 && !s.slots[0].in_use &&
+	                   fr.joined_watch_interruption(job, stopped.token, stopped.env.dispatch_revision,
 	                   key.ticket, stopped.route), "physical join retired the interrupted peer") ||
 	   !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.None_Outstanding) {return}
+	log.infof("offline peer milestones=%v ring_active=true start_selected=true binding_selected=true " +
+	          "stall_selected=true job_stop=true exited=true pool_joined=true slot_retired=true", flags)
 
 	for field in ([6]string{"spent", "token", "route", "owner", "epoch", "ring"}) {
 		hostile := stopped
@@ -625,9 +879,9 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 
 	// Positive settlement crosses the same host boundary as watch_settle
 	// after it has retired the pool job and mapped its real receipt.
-	line := watch_line(s.watch.current, key.ticket)
+	line = watch_line(s.watch.current, key.ticket)
 	if !testing.expect(t, line != nil) {return}
-	f.now += 1
+	delivery_set_time(f, delivery_time(f) + 1)
 	p := delivery_keyed(f, line, .Stop_Confirmed)
 	p.input.request.seq = 0
 	p.input.session = {}
@@ -636,7 +890,8 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	mapped := delivery_projection(s, job, stopped, live)
 	cost, verdict := watch_joined_cost(s, job, key, mapped, false)
 	before := s.stamp
-	if !testing.expect_value(t, verdict, Monitor_Verdict.Settle) {return}
+	if !testing.expect_value(t, verdict, Monitor_Verdict.Settle) ||
+	   !testing.expect_value(t, cost, rc.Cost{}) {return}
 	if scenario == .Freeze {
 		delivery_joined_suffix(t, f, key, job, stopped, live)
 		return
@@ -645,7 +900,7 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 		// A valid proposal at expiry-1 is still subject to the final
 		// pre-selection resample. The actual clock supplies expiry.
 		p.input.sample.now_ms = live.expiry - 1
-		f.now = live.expiry
+		delivery_set_time(f, live.expiry)
 	}
 	if !testing.expect(t, watch_confirm_stop(s, line, p.input, cost, verdict, job, stopped, live)) {return}
 	if scenario == .Expire {
@@ -667,8 +922,8 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	                   stamp.revision == s.stamp.revision && stamp.identity == s.stamp.identity) {return}
 	s.head, s.scratch, s.stamp = head, &f.readback[0][1] if head == &f.readback[0][0] else &f.readback[0][0], stamp
 	s.watch.current, s.watch.provisional = s.watch.provisional, s.watch.current
-	f.now += 1
-	if !testing.expect_value(t, watch_recover(s, {now_ms = f.now}, false), Adv.Committed) {return}
+	delivery_set_time(f, delivery_time(f) + 1)
+	if !testing.expect_value(t, watch_recover(s, {now_ms = delivery_time(f)}, false), Adv.Committed) {return}
 	line = watch_line(s.watch.current, key.ticket)
 	if !testing.expect(t, line != nil && line.key.ticket == rotated.ticket && line.key.attempt > rotated.attempt) {return}
 	entry, found := watch_active(s.head, line.key)
@@ -694,11 +949,11 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 		w := s.watch
 		line := watch_line(w.current, key.ticket)
 		if !testing.expect(t, line != nil) {return}
-		f.now = 2006
+		delivery_set_time(f, 2006)
 		tick, proposed := delivery_tick(f, line)
 		if !testing.expect(t, proposed.committed && proposed.effect.kind == .Stop_Attempt) ||
 		   !testing.expect_value(t, delivery_advance(f, .Watch_Meta, key, p = tick), Adv.Committed) {return}
-		f.now = 2007
+		delivery_set_time(f, 2007)
 		line = watch_line(w.current, key.ticket)
 		if !testing.expect(t, line != nil) {return}
 		stop := delivery_keyed(f, line, .Stop_Confirmed)
@@ -786,6 +1041,21 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 	watchproof_delivery_joined_suffix :: proc(t: ^testing.T) {
 		delivery_joined_case(t, .Freeze)
 	}
+
+	@(test)
+	watchproof_delivery_uncapped_dispatch :: proc(t: ^testing.T) {
+		delivery_joined_case(t, .Uncapped)
+	}
+
+	@(test)
+	watchproof_delivery_malformed_negotiation :: proc(t: ^testing.T) {
+		delivery_joined_case(t, .Malformed)
+	}
+
+	@(test)
+	watchproof_delivery_physical_grant_refusals :: proc(t: ^testing.T) {
+		delivery_joined_case(t, .Grant_Refusals)
+	}
 }
 
 // Replay the private take boundary against the trace. The ordinary CLI
@@ -811,12 +1081,12 @@ take_steps: for raw, step in trace.states {
 		switch a.op {
 		case "Heartbeat":
 			if a.outcome != "session_open" {continue}
-			f.now = a.at
+			delivery_set_time(f, a.at)
 			if !delivery_heartbeat(t, f, key, binding) {return}
 		case "Tick":
 			if ordinal != 0 || a.slot != 0 || a.outcome != "Nudge" ||
 			   a.cancelled || a.lost || live.session != .Live_Conversational {continue}
-			f.now = a.at
+			delivery_set_time(f, a.at)
 			line := watch_line(w.current, key.ticket)
 			if !testing.expect(t, line != nil) {return}
 			p, tick := delivery_tick(f, line)
@@ -832,7 +1102,7 @@ take_steps: for raw, step in trace.states {
 			                              live.producer_seq)) {return}
 		case "Take":
 			take_checks += 1
-			f.now = a.at
+			delivery_set_time(f, a.at)
 			got, taken := watch_command(live, binding if a.binding == variant else 0)
 			if taken {
 				takes += 1
