@@ -76,13 +76,20 @@ theorem meter_rows (rows : List Cost) : meter rows = clipped (rawMeter rows) := 
         simp [meter, empty, uncovered, finalRows, rawMeter, sound_cons, rawRows, ih,
           clipped, plus, raw, cap_add, Bool.and_left_comm, Bool.and_assoc, Bool.and_comm]
 
--- Status decoding recognizes completed, failed, cancelled, and suspended.
+inductive OutcomeStatus where
+  | completed | failed | cancelled | suspended | unavailable
+
+def terminalOutcome : OutcomeStatus → Bool
+  | .completed | .failed | .cancelled | .suspended => true
+  | .unavailable => false
+
 -- A malformed costs field is distinct from the three absent-cost encodings.
 inductive CostSource where
   | absent | null | array (rows : List Cost) | malformed
 
 structure Attempt where
   boundOutcome : Bool
+  outcomeStatus : OutcomeStatus
   costs : CostSource
   settled : Bool
   executions : List Cost
@@ -90,7 +97,7 @@ structure Attempt where
 
 def sourceRows (a : Attempt) : Option (List Cost) :=
   let fallback := if a.settled then some a.executions else none
-  match (if a.boundOutcome then a.costs else .absent) with
+  match (if a.boundOutcome && terminalOutcome a.outcomeStatus then a.costs else .absent) with
   | .absent | .null | .array [] => fallback
   | .array (c :: cs) => some (c :: cs)
   | .malformed => none
@@ -527,9 +534,19 @@ def readCost : List Nat → Option (Cost × List Nat)
     some (⟨id, value⟩, rest)
   | _ => none
 
+def decodeOutcome (n : Nat) : Option OutcomeStatus :=
+  match n with
+  | 0 => some .completed
+  | 1 => some .failed
+  | 2 => some .cancelled
+  | 3 => some .suspended
+  | 4 => some .unavailable
+  | _ => none
+
 def readAttempt : List Nat → Option (Attempt × List Nat)
-  | bound :: source :: settled :: timed :: elapsed :: n :: tail => do
+  | bound :: status :: source :: settled :: timed :: elapsed :: n :: tail => do
     let boundOutcome ← decodeBit bound
+    let outcomeStatus ← decodeOutcome status
     let isSettled ← decodeBit settled
     let duration ← optional timed elapsed
     let (costs, rest) ← readRows readCost n tail
@@ -543,7 +560,7 @@ def readAttempt : List Nat → Option (Attempt × List Nat)
     match rest with
     | m :: xs => do
       let (executions, leftover) ← readRows readCost m xs
-      some (⟨boundOutcome, measureSource, isSettled, executions, duration⟩, leftover)
+      some (⟨boundOutcome, outcomeStatus, measureSource, isSettled, executions, duration⟩, leftover)
     | [] => none
   | _ => none
 
@@ -608,8 +625,9 @@ def stripProposals : Nat → List Nat → Option (List Proposal × List Nat) :=
     | [] => none)
 
 def observe : List Nat → Option (List Nat)
-  -- 0: attempt count, then attempts (bound, source 0 absent / 1 null /
-  -- 2 array / 3 invalid, settled, timed, ms, cost count + triples,
+  -- 0: attempt count, then attempts (bound, outcome status 0 completed /
+  -- 1 failed / 2 cancelled / 3 suspended / 4 unavailable, source 0 absent /
+  -- 1 null / 2 array / 3 invalid, settled, timed, ms, cost count + triples,
   -- execution count + triples). Triple: id (0 empty), presence, value.
   -- Result: token known/value, wall known/value.
   | 0 :: n :: xs => do
@@ -719,19 +737,19 @@ end TaskproofAccounting
 open TaskproofAccounting
 
 -- taskproof vectors
-theorem vector_meter_repeat : observe [0, 1, 1, 2, 1, 1, 0, 3, 1, 1, 7, 1, 1, 2, 2, 1, 4, 0] = some [1, 6, 1, 0] := by decide
-theorem vector_meter_missing_last : observe [0, 1, 1, 2, 1, 1, 0, 3, 1, 1, 7, 1, 0, 0, 2, 1, 4, 0] = some [0, 4, 1, 0] := by decide
-theorem vector_meter_missing_replaced : observe [0, 1, 1, 2, 1, 1, 0, 2, 1, 0, 0, 1, 1, 2, 0] = some [1, 2, 1, 0] := by decide
-theorem vector_meter_empty_id : observe [0, 1, 1, 2, 1, 1, 0, 2, 0, 1, 7, 1, 1, 2, 0] = some [0, 2, 1, 0] := by decide
-theorem vector_meter_saturated_two_attempts : observe [0, 2, 1, 2, 1, 1, 0, 1, 1, 1, 18446744073709551615, 0, 1, 2, 1, 1, 0, 1, 1, 1, 1, 0] = some [1, 18446744073709551615, 1, 0] := by decide
-theorem vector_meter_prior_cost_preferred : observe [0, 1, 1, 2, 1, 1, 4, 1, 1, 1, 2, 1, 1, 1, 9] = some [1, 2, 1, 4] := by decide
-theorem vector_meter_fallback_absent : observe [0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 1, 9] = some [1, 9, 1, 0] := by decide
-theorem vector_meter_fallback_null : observe [0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 9] = some [1, 9, 1, 0] := by decide
-theorem vector_meter_fallback_empty : observe [0, 1, 1, 2, 1, 1, 0, 0, 1, 1, 1, 9] = some [1, 9, 1, 0] := by decide
-theorem vector_meter_unsettled_fallback : observe [0, 1, 1, 2, 0, 1, 0, 0, 1, 1, 1, 9] = some [0, 0, 0, 0] := by decide
-theorem vector_meter_invalid_cost_source : observe [0, 1, 1, 3, 1, 1, 0, 0, 1, 1, 1, 9] = some [0, 0, 1, 0] := by decide
-theorem vector_meter_suspended_missing_time : observe [0, 2, 1, 2, 1, 0, 0, 1, 1, 1, 8, 0, 1, 2, 1, 1, 9, 1, 1, 1, 4, 0] = some [1, 12, 0, 9] := by decide
-theorem vector_meter_unbound_outcome : observe [0, 1, 0, 2, 1, 1, 0, 1, 1, 1, 8, 1, 1, 1, 4] = some [1, 4, 1, 0] := by decide
+theorem vector_meter_repeat : observe [0, 1, 1, 0, 2, 1, 1, 0, 3, 1, 1, 7, 1, 1, 2, 2, 1, 4, 0] = some [1, 6, 1, 0] := by decide
+theorem vector_meter_missing_last : observe [0, 1, 1, 0, 2, 1, 1, 0, 3, 1, 1, 7, 1, 0, 0, 2, 1, 4, 0] = some [0, 4, 1, 0] := by decide
+theorem vector_meter_missing_replaced : observe [0, 1, 1, 0, 2, 1, 1, 0, 2, 1, 0, 0, 1, 1, 2, 0] = some [1, 2, 1, 0] := by decide
+theorem vector_meter_empty_id : observe [0, 1, 1, 0, 2, 1, 1, 0, 2, 0, 1, 7, 1, 1, 2, 0] = some [0, 2, 1, 0] := by decide
+theorem vector_meter_saturated_two_attempts : observe [0, 2, 1, 0, 2, 1, 1, 0, 1, 1, 1, 18446744073709551615, 0, 1, 0, 2, 1, 1, 0, 1, 1, 1, 1, 0] = some [1, 18446744073709551615, 1, 0] := by decide
+theorem vector_meter_prior_cost_preferred : observe [0, 1, 1, 0, 2, 1, 1, 4, 1, 1, 1, 2, 1, 1, 1, 9] = some [1, 2, 1, 4] := by decide
+theorem vector_meter_fallback_absent : observe [0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 9] = some [1, 9, 1, 0] := by decide
+theorem vector_meter_fallback_null : observe [0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 9] = some [1, 9, 1, 0] := by decide
+theorem vector_meter_fallback_empty : observe [0, 1, 1, 0, 2, 1, 1, 0, 0, 1, 1, 1, 9] = some [1, 9, 1, 0] := by decide
+theorem vector_meter_unsettled_fallback : observe [0, 1, 1, 4, 2, 0, 1, 0, 0, 1, 1, 1, 9] = some [0, 0, 0, 0] := by decide
+theorem vector_meter_invalid_cost_source : observe [0, 1, 1, 0, 3, 1, 1, 0, 0, 1, 1, 1, 9] = some [0, 0, 1, 0] := by decide
+theorem vector_meter_suspended_missing_time : observe [0, 2, 1, 3, 2, 1, 0, 0, 1, 1, 1, 8, 0, 1, 0, 2, 1, 1, 9, 1, 1, 1, 4, 0] = some [1, 12, 0, 9] := by decide
+theorem vector_meter_unbound_outcome : observe [0, 1, 0, 0, 2, 1, 1, 0, 1, 1, 1, 8, 1, 1, 1, 4] = some [1, 4, 1, 0] := by decide
 theorem vector_headroom_fit : observe [1, 0, 9223372036854775805, 0, 9223372036854775805, 0, 0] = some [0, 0, 9223372036854775806, 0, 9223372036854775806] := by decide
 theorem vector_headroom_version_one_short : observe [1, 0, 9223372036854775806, 0, 9223372036854775805, 0, 0] = some [3, 0, 9223372036854775806, 0, 9223372036854775805] := by decide
 theorem vector_headroom_fence_one_short : observe [1, 0, 9223372036854775805, 0, 9223372036854775806, 0, 0] = some [3, 0, 9223372036854775805, 0, 9223372036854775806] := by decide
