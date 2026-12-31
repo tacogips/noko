@@ -3,6 +3,7 @@
 #+build darwin
 package imagenative
 
+import di ".."
 import dd "../../desktopdelivery"
 import "core:strings"
 import "core:testing"
@@ -12,20 +13,52 @@ open2_request_hex :: "14ea476e655f70e90efe62bbb79f8e086d121c1beb3d47fce8ab46b53a
 @(private = "file")
 open2_manifest_hex :: "3c00000000000000000000000000000000000000000000000000000000000000"
 @(private = "file")
-open2_build_hex :: "0f000000000000000000000000000000:3300000000000000000000000000000000000000000000000000000000000000"
+open2_build_hex :: "0f000000000000000000000000000000:" +
+	"3300000000000000000000000000000000000000000000000000000000000000"
 @(private = "file")
-open2_bundle_hex :: "100000000000000000000000000000:3400000000000000000000000000000000000000000000000000000000000000"
+open2_bundle_hex :: "10000000000000000000000000000000:" +
+	"3400000000000000000000000000000000000000000000000000000000000000"
 @(private = "file")
 open2_executable :: "/fixture/bin/noko-desktop-image"
 @(private = "file")
 open2_argv_at :: 9 + 2 * 16
+@(private = "file")
+open2_frame_capacity :: len(approval_vector_open_handoff) + 1
+
+#assert(len(open2_build_hex) == 97 && len(open2_bundle_hex) == 97)
+#assert(len(open2_request_hex) == 64 && len(open2_manifest_hex) == 64)
+#assert(open2_argv_at + 32 == len(approval_vector_envelope))
+#assert(len(approval_vector_open_produce) < open2_frame_capacity)
+#assert(len(approval_vector_open_verify) < open2_frame_capacity)
 
 @(private = "file")
 Open2_Fixture :: struct {
 	argv: [8]string,
 	original: Open_Original,
-	buffer: [4096]u8,
+	buffer: [open2_frame_capacity]u8,
 	size: int,
+}
+
+// Synthetic stage observations retained separately from the presented R.
+@(private = "file")
+open2_inspected_stage :: proc() -> dd.Bundle {
+	stage := dd.Bundle{
+		build_digest = {0 = 0x33},
+		version = "1.2.3",
+		build_number = 10,
+		members = {
+			{"Contents", .Directory, .App, 0o755, 0, {}},
+			{"Contents/Info.plist", .Plist, .App, 0o644, 0xb, {0 = 0x28}},
+			{"Contents/MacOS", .Directory, .App, 0o755, 0, {}},
+			{"Contents/MacOS/noko", .Executable, .CLI, 0o755, 0x17, {0 = 0x29}},
+			{"Contents/MacOS/noko-app", .Executable, .App, 0o755, 0x18, {0 = 0x2a}},
+			{"Contents/MacOS/noko-storage", .Executable, .Storage, 0o755, 0x19, {0 = 0x2b}},
+			{"Contents/Resources", .Directory, .App, 0o755, 0, {}},
+			{"Contents/Resources/NokoAppIcon.icns", .Icon, .App, 0o644, 0xc, {0 = 0x2c}},
+		},
+	}
+	copy(stage.tree_digest[:], transmute([]u8)string(approval_vector_tree))
+	return stage
 }
 
 @(private = "file")
@@ -59,11 +92,17 @@ open2_fixture :: proc(t: ^testing.T, f: ^Open2_Fixture, op: Engine_Operation) ->
 	o.argv = f.argv[:argc]
 	copy(o.argv_digest[:], transmute([]u8)digest)
 	o.request_bytes, o.policy_bytes = approval_vector_request, approval_vector_policy
-	o.policy_pin = dd.digest_bytes(transmute([]u8)string(approval_vector_policy))
+	policy_pin :: "\xd3\x74\x3b\xe5\xc4\xdc\xaa\xa2\xe7\xcd\xb3\xe4\x94\x1d\x1f\x6b\x92\x6f\x59\x09\x4e\x9a\x54\xcd\x78\x69\x78\xf2\x14\xab\x59\xe3"
+	copy(o.policy_pin[:], transmute([]u8)string(policy_pin))
 	grant, ge := approval_decode(Engine_Grant, transmute([]u8)grant_bytes)
 	request, re := approval_decode(Approval_Request, transmute([]u8)o.request_bytes)
-	if !testing.expect(t, ge == .None && re == .None) do return false
-	o.grant, o.stage = grant, request.stage
+	grant_ok := testing.expect_value(t, ge, dd.Error.None)
+	request_ok := testing.expect_value(t, re, dd.Error.None)
+	if !grant_ok || !request_ok do return false
+	o.grant, o.stage = grant, open2_inspected_stage()
+	stage_ok := testing.expect_value(t, o.stage, request.stage)
+	policy_ok := testing.expect_value(t, o.policy_pin, request.policy)
+	if !stage_ok || !policy_ok do return false
 	if op != .Produce {
 		produced, pe := approval_decode(Approval_Produced, transmute([]u8)string(approval_vector_produced))
 		if !testing.expect_value(t, pe, dd.Error.None) do return false
@@ -72,22 +111,36 @@ open2_fixture :: proc(t: ^testing.T, f: ^Open2_Fixture, op: Engine_Operation) ->
 	if op == .Handoff {
 		verified, ve := approval_decode(Approval_Verified, transmute([]u8)string(approval_vector_verified))
 		approval, ae := approval_decode(Engine_Approval, transmute([]u8)string(approval_vector_approval))
-		if !testing.expect(t, ve == .None && ae == .None) do return false
+		verify_ok := testing.expect_value(t, ve, dd.Error.None)
+		approval_ok := testing.expect_value(t, ae, dd.Error.None)
+		if !verify_ok || !approval_ok do return false
 		o.verified, o.approval = verified, approval
 	}
 
-	f.size = copy(f.buffer[:], transmute([]u8)vector)
+	f.size = len(vector)
+	if !testing.expect(t, len(approval_vector_envelope) <= f.size && f.size < len(f.buffer)) do return false
+	copy(f.buffer[:f.size], transmute([]u8)vector)
 	copy(f.buffer[:8], transmute([]u8)string("NOKOIMA2"))
-	copy(f.buffer[open2_argv_at:], transmute([]u8)digest)
-	return true
+	copy(f.buffer[open2_argv_at:open2_argv_at+32], transmute([]u8)digest)
+
+	actual := f.argv
+	command, parsed := di.parse_image_command(actual[1:argc])
+	if !testing.expect(t, parsed) do return false
+	testing.expect_value(t, dd.Digest(command.request), o.grant.request)
+	testing.expect_value(t, dd.Digest(command.manifest), o.grant.manifest)
+	_, decoded := approval_profile2_decode(Approval_Profile2_Open, string(f.buffer[:f.size]))
+	if !testing.expect_value(t, decoded, dd.Error.None) do return false
+	_, projected := project_open2(string(f.buffer[:f.size]), actual[:argc], false, o)
+	return testing.expect_value(t, projected, dd.Error.None)
 }
 
 @(private = "file")
 open2_expect_error :: proc(t: ^testing.T, payload: string, actual: []string,
-                           original: ^Open_Original, expected: dd.Error, dry_present := false) {
+                           original: ^Open_Original, expected: dd.Error, dry_present := false,
+                           loc := #caller_location) {
 	projection, err := project_open2(payload, actual, dry_present, original)
-	testing.expect_value(t, err, expected)
-	testing.expect_value(t, projection, Approval_Projection{})
+	testing.expect_value(t, err, expected, loc = loc)
+	testing.expect_value(t, projection, Approval_Projection{}, loc = loc)
 }
 
 @(test)
@@ -198,6 +251,13 @@ approval_open2_rejects_argv_and_dry_presence_before_reading_payload :: proc(t: ^
 		changed = o^
 		changed.argv = nil
 		open2_expect_error(t, payload, f.argv[:argc], &changed, .Pin)
+
+		// Preserve argv shape while denying a noncanonical request pin.
+		actual = f.argv
+		actual[argc-1] = "0000000000000000000000000000000000000000000000000000000000000000"
+		open2_expect_error(t, payload, actual[:argc], o, .Invalid)
+		actual[argc-1] = "14EA" + open2_request_hex[4:]
+		open2_expect_error(t, payload, actual[:argc], o, .Invalid)
 	}
 }
 
@@ -229,6 +289,12 @@ approval_open2_rejects_profile_scope_and_record_boundaries :: proc(t: ^testing.T
 		bytes = f.buffer
 		bytes[open2_argv_at] ~= 1
 		open2_expect_error(t, string(bytes[:f.size]), args, o, .Pin)
+		bytes = f.buffer
+		for &byte in bytes[open2_argv_at:open2_argv_at+32] do byte = 0
+		open2_expect_error(t, string(bytes[:f.size]), args, o, .Record)
+		bytes = f.buffer
+		bytes[open2_argv_at+32] = 0 // invalid Engine_Operation
+		open2_expect_error(t, string(bytes[:f.size]), args, o, .Record)
 		for offset in ([?]int{9, 25}) { // first bytes of channel and child
 			bytes = f.buffer
 			bytes[offset] ~= 1
@@ -390,8 +456,28 @@ approval_open2_rejects_inactive_priors_and_each_retained_handoff_binding :: proc
 	}
 	changed.verified.record.grant.nonce[0] ~= 0x80
 	changed.approval.verification = changed.verified.record.grant.nonce
-	bytes: [4096]u8
+	bytes: [open2_frame_capacity]u8
 	n, err := approval_profile2_encode(bytes[:], changed)
 	if !testing.expect_value(t, err, dd.Error.None) do return
 	open2_expect_error(t, string(bytes[:n]), handoff.argv, &handoff, .Pin)
+}
+
+@(test)
+approval_open2_rejects_a_valid_open_for_the_other_six_word_operation :: proc(t: ^testing.T) {
+	v, h: Open2_Fixture
+	if !open2_fixture(t, &v, .Verify) || !open2_fixture(t, &h, .Handoff) {
+		return
+	}
+	for fixture in ([?]^Open2_Fixture{&v, &h}) {
+		other := &h if fixture == &v else &v
+		// Simulate a registration with the wrong verb and otherwise matching
+		// retained value. Matching the envelope must still reach the command
+		// authority validator, which compares the parsed verb to the grant.
+		original := fixture.original
+		original.argv = other.original.argv
+		original.argv_digest = other.original.argv_digest
+		bytes := fixture.buffer
+		copy(bytes[open2_argv_at:open2_argv_at+32], original.argv_digest[:])
+		open2_expect_error(t, string(bytes[:fixture.size]), other.original.argv, &original, .Authority)
+	}
 }
