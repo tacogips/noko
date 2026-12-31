@@ -42,9 +42,9 @@ theorem base64url_stream_length (bytes sextets remaining : Nat)
     sextets + (if remaining = 0 then 0 else 1) = base64urlLength bytes := by
   unfold base64urlLength
   by_cases empty : remaining = 0
-  · rw [if_pos empty, Nat.add_zero]
+  · rw [ite_eq_left empty, Nat.add_zero]
     omega
-  · rw [if_neg empty]
+  · rw [ite_eq_right empty]
     omega
 
 theorem base64url_capacity_iff (bytes digits : Nat) :
@@ -114,9 +114,9 @@ theorem identity_successor_iff (last maximum issued : Nat) :
     checkedIdentity last maximum = some issued ↔
       issued = last + 1 ∧ 0 < issued ∧ issued ≤ maximum := by
   by_cases room : last < maximum
-  · simp only [checkedIdentity, if_pos room, Option.some.injEq]
+  · simp only [checkedIdentity, ite_eq_left room, Option.some.injEq]
     omega
-  · rw [checkedIdentity, if_neg room]
+  · rw [checkedIdentity, ite_eq_right room]
     constructor
     · intro rejected
       cases rejected
@@ -183,7 +183,7 @@ theorem auth_frame_fit_iff (maximum cap head body : Nat) :
     exact append_sum_fits_iff head cap body maximum
   · have noHead : checkedAppend 0 cap head maximum = none := by
       have refused : ¬ (0 ≤ cap ∧ cap ≤ maximum ∧ head ≤ cap - 0) := by omega
-      simp [checkedAppend, refused]
+      rw [checkedAppend, ite_eq_right refused]
     rw [stageAuthFrame, noHead]
     constructor
     · intro rejected
@@ -255,6 +255,13 @@ def registrationOptionsBytes (widths : List Nat) (escapedName timeoutDigits : Na
   registrationFixedBytes + base64urlLength 32 + base64urlLength 32 + base64urlLength 16 +
     timeoutDigits + 2 * escapedName + exclusionEntries widths + 2 * (widths.length - 1)
 
+-- Reducing the lengths of the fixed JSON literals needs extra recursion depth.
+set_option maxRecDepth 4096 in
+private theorem registration_fixed_bound :
+    registrationFixedBytes + base64urlLength 32 + base64urlLength 32 +
+      base64urlLength 16 ≤ 1024 := by
+  decide
+
 /-- At most 32 credentials, at most 1364 bytes per encoded ID, and at most
 200 escaped bytes per 100-byte control-free stored name. The timeout is a
 positive signed-64 decimal. This envelope includes both exclusion lists. -/
@@ -262,8 +269,7 @@ theorem registration_options_fit (widths : List Nat) (escapedName timeoutDigits 
     (count : widths.length ≤ 32) (ids : ∀ width ∈ widths, width ≤ 1364)
     (nameBound : escapedName ≤ 200) (timeoutBound : timeoutDigits ≤ 19) :
     registrationOptionsBytes widths escapedName timeoutDigits ≤ authBodyLimit := by
-  have fixed : registrationFixedBytes + base64urlLength 32 + base64urlLength 32 +
-      base64urlLength 16 ≤ 1024 := by decide
+  have fixed := registration_fixed_bound
   have entries := exclusion_entries_bound widths ids
   unfold registrationOptionsBytes authBodyLimit
   omega
