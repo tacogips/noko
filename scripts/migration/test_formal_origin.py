@@ -30,7 +30,7 @@ class NativeOriginTests(unittest.TestCase):
         (self.root / "A.lean").write_text("theorem a : True := trivial\n")
         (self.root / "B.lean").write_text("theorem b : True := trivial\n")
         (self.root / "M.qnt").write_text(
-            "module M { run sample_run = true }\nmodule Other {}\n")
+            "module M { run helper(x) = x\n run sample_run = helper(true) }\nmodule Other {}\n")
         self.commands = []
         self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root / "home"), "NOKO_FORMAL_CACHE": str(self.store),

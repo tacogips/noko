@@ -918,6 +918,51 @@ assert not (blocked / '.raven').is_symlink()
         ):
             self.assertIn(f"unresolved   {finding}", listed.stdout.splitlines())
 
+    def test_noko_configured_inventory_covers_the_repository(self):
+        # A list is routing evidence, never a proof verdict. Exercise the
+        # real manifest alongside the unconfigured negative control above.
+        with self.temporary_migration_path():
+            import formal_group
+            from formal_gates import DIRECT_ROUTES, LIBRARY_ROUTES, MODELS, RUNTIME_REPLAYS
+            env = dict(os.environ)
+            env.pop("NOKO_RAVEN_DIR", None)
+            result = self.command(ROOT / "bin/raven", "verify", "--list", ".", cwd=ROOT, env=env)
+            log = self.base / "inventory.log"
+            log.write_text(result.stdout)
+            plan = formal_group.parse_list(log)
+            config = formal_group.config_at(ROOT, True)
+            formal_group.validate_plan(ROOT, config, plan, (".",), (".",))
+            self.assertTrue(plan.native)
+            self.assertEqual(set(plan.skipped), DIRECT_ROUTES.keys() | LIBRARY_ROUTES.keys())
+            self.assertEqual(set(config["skip"]), DIRECT_ROUTES.keys())
+            sources = self.command("git", "ls-files", "-z", "*.lean", "*.qnt", cwd=ROOT, env=env)
+            tracked = set(sources.stdout.rstrip("\0").split("\0"))
+            found = {part.path for part in plan.parts.values() if part.kind in {"proof", "definitions", "model"}}
+            self.assertFalse(tracked - found, sorted(tracked - found))
+            for name, required in MODELS.items():
+                self.assertEqual({**{k: required[k] for k in ("main", "init", "step", "samples")},
+                                  **config["models"][name]}, required)
+            self.assertEqual({part.path for part in plan.parts.values() if part.kind == "replay"
+                              and "inputs" not in config["replays"].get(part.path, {})}, RUNTIME_REPLAYS)
+            for label in (
+                "model tests/google_service/intent.qnt (simulate 1000x24)",
+                "replay examples/counter_declarative (1 checked-in trace)",
+                "replay examples/kv_lease (1 checked-in trace)",
+                "replay odin/catalog/replay (odin/catalog/model.qnt)",
+                "replay tests/task_command/run_replay (7 checked-in traces)",
+                "replay tests/web_editor/receipt_replay (odin/webeditor/receipts.qnt)",
+                "replay tests/web_editor/receipt_replay (1 checked-in trace)",
+            ):
+                self.assertIn(label, plan.parts)
+
+    @contextmanager
+    def temporary_migration_path(self):
+        sys.path.insert(0, str(ROOT / "scripts/migration"))
+        try:
+            yield
+        finally:
+            sys.path.pop(0)
+
     def test_builds_run_replacements(self):
         # Execute the pin's identity-change cases against Noko's installed CLI too.
         import runpy

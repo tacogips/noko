@@ -14,7 +14,7 @@ import time
 import tomllib
 
 import formal_evidence as evidence
-from formal_gates import GROUPS, MODELS
+from formal_gates import DIRECT_ROUTES, GROUPS, LIBRARY_REASON, LIBRARY_ROUTES, MODELS, RUNTIME_REPLAYS
 
 
 LIST_TOTAL = re.compile(r"raven verify: (\d+) parts?, (\d+) skipped, (\d+) unresolved")
@@ -423,20 +423,28 @@ def validate_plan(root, config, plan, requirements, selectors, parent=None):
 
     tasks_path = root / "mise.toml"
     tasks = tomllib.loads(tasks_path.read_text())["tasks"] if plan.skipped else {}
+    mandatory = set(tasks.get("test", {}).get("depends", ()))
     for path, reason in plan.skipped.items():
-        if config.get("skip", {}).get(path) != reason:
+        if path in LIBRARY_ROUTES and reason == LIBRARY_REASON and path not in config.get("skip", {}):
+            owner = LIBRARY_ROUTES[path]
+        elif (path in DIRECT_ROUTES and config.get("skip", {}).get(path) == reason
+              and reason.startswith(DIRECT_ROUTES[path] + " ")):
+            owner = DIRECT_ROUTES[path]
+        else:
             raise ValueError(f"unreviewed Raven exclusion: {path}: {reason}")
-        owners = set(re.findall(r"(?:test|verify|replay):[\w-]+", reason))
-        if not owners or not owners <= tasks.keys():
-            raise ValueError(f"Raven exclusion requires an existing direct gate: {path}")
-        if any(under(part.path, path) for part in plan.parts.values()):
+        if owner not in mandatory or not tasks.get(owner, {}).get("run"):
+            raise ValueError(f"Raven exclusion requires a mandatory direct gate: {path}: {owner}")
+        # Library notices describe the package itself. Its model and its
+        # nested Lean proofs still have to run in the group.
+        if any((part.path == path if path in LIBRARY_ROUTES else under(part.path, path))
+               for part in plan.parts.values()):
             raise ValueError(f"Raven exclusion overlaps a grouped part: {path}")
     for part in plan.parts.values():
         if part.kind not in {"tool", "setup"} and not (root / part.path).exists():
             raise ValueError(f"missing Raven part input: {part.path}")
         if part.kind in {"replay", "build"}:
             replay = config.get("replays", {}).get(part.path, {})
-            if "inputs" not in replay:
+            if "inputs" not in replay and not (plan.native and part.path in RUNTIME_REPLAYS):
                 raise ValueError(f"replay runtime inputs are unknown: {part.path}")
 
     counts = Counter(part.path for part in plan.parts.values() if part.kind == "model")
@@ -888,7 +896,9 @@ def model_recipe(raven, part, model, path):
         if depth == 0 and token == "module" and len(tail) == 2 and tail[1] == "{":
             active = tail[0]
             names[active] = []
-        if depth == 1 and token == "run" and tail and active in names:
+        # A parameterized run is a helper, not an independently runnable
+        # witness. Match the declaration test in Raven's formal/scan.odin.
+        if depth == 1 and token == "run" and tail and tail[1:] != ["("] and active in names:
             names[active].append(tail[0])
         if token == "{":
             depth += 1

@@ -1,5 +1,41 @@
 # Pin Raven project verification
 
+## Current checkout
+
+Noko pins Raven `9fb5bc05` and supplies the project routes in
+[`raven.json`](../../raven.json). Use `bin/raven verify --list .` to inspect
+the planned operations and reuse estimates. A listed model with a simulation
+still needs its separate invariant or refutation gate where one is specified.
+Run `bin/raven veil install --check` before those gates. Keep the machine's
+shared installation intact. The starter examples use `bin/raven verify --starter`.
+
+The project inventory test checks every tracked Quint and Lean source,
+including the local import roots, plus the replay routes for saved traces.
+The remaining special inputs have mandatory owners in
+[`formal_gates.py`](../../scripts/migration/formal_gates.py).
+
+| Inputs | Required check |
+| --- | --- |
+| Seven malformed or divergent traces | The five owning package tests require each exact first refusal. |
+| Six historical mutant traces | `verify:trace-archive` checks oracle disagreement, shrinking, and the Lean and native controls. |
+| Runstore | `test:runstore` stages release-fault instrumentation and tests both refusals on the normal binary. |
+| Container registry and GraphQL document | Their verification tasks create per-trace fixtures and exercise the mutant programs. |
+| Local configuration | `verify:localconfig` selects the normal or fault-enabled binary and checks the rejected mutants. |
+| Two launch profile readers | `verify:cli-matrix` stages the earlier reader and resets private profile and history fixtures. |
+| HTTP grant and usage route libraries | `verify:http-models` and `test:usage-route` run the package tests. Their proofs and models remain in the inventory. |
+
+Programs with private filesystem activity retain Raven's native runtime
+classification. Fourteen use a private directory under `TMPDIR` in project
+mode because Raven clears `RAVEN_RUN_DIR`. Ordinary invocations still use the
+named run directory. Only trace-only consumers declare empty runtime inputs.
+Keep replay artifacts and logs under the configured Raven output root.
+
+The final `mise run test` uses the formal dispatcher to bind reuse to an
+intact execution log. During development select the changed package and the
+owning model, proof and replay. Reviewers use the logs before running anything.
+
+## Historical investigation
+
 Design for Noko `73ce3cfb1b9b70fc855fb9cbf534ad400d215d3c`. No previous design or review findings were present.
 
 ## What failed

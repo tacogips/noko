@@ -1,0 +1,1757 @@
+{
+  "version": 1,
+  "time": {
+    "limit": 180
+  },
+  "models": {
+    "odin/aicli/aicli.qnt": {
+      "main": "aicli",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 60,
+      "traces": 100
+    },
+    "odin/cliargs/cliargs.qnt": {
+      "main": "cliargs",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 60,
+      "traces": 100
+    },
+    "odin/eventquery/graphql_events.qnt": {
+      "invariant": "inv"
+    },
+    "odin/flowgraph/flowgraph.qnt": {
+      "main": "flowgraph",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 60,
+      "traces": 100
+    },
+    "odin/loopbaseline/baseline.qnt": {
+      "invariant": "inv"
+    },
+    "odin/loopbaseline/findings.qnt": {
+      "invariant": "inv"
+    },
+    "odin/modelcatalog/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/modelconfig/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/modelquery/graphql_models.qnt": {
+      "invariant": "inv"
+    },
+    "odin/noderun/model.qnt": {
+      "invariant": "invariant"
+    },
+    "odin/pdfcli/outline.qnt": {
+      "main": "pdfoutline",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 3
+    },
+    "odin/pdfcli/pdfcli.qnt": {
+      "main": "pdfcli",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 60,
+      "traces": 100
+    },
+    "odin/pkgpublish/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/pkgregistry/removal.qnt": {
+      "invariant": "inv"
+    },
+    "odin/pkgstore/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/pkgview/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/pkgview/publish.qnt": {
+      "invariant": "inv"
+    },
+    "odin/planhost/model.qnt": {
+      "main": "model",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 12345,
+      "samples": 1000,
+      "steps": 40,
+      "traces": 100
+    },
+    "odin/providers/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/publicsessions/public_sessions.qnt": {
+      "invariant": "inv"
+    },
+    "odin/records/service_records.qnt": {
+      "invariant": "inv"
+    },
+    "odin/routine/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/runhost/session_events.qnt": {
+      "invariant": "inv"
+    },
+    "odin/sessiondirectory/session_directory.qnt": {
+      "invariant": "inv"
+    },
+    "odin/sessionreport/log_events.qnt": {
+      "invariant": "inv"
+    },
+    "odin/sessionreport/session_reports.qnt": {
+      "invariant": "inv"
+    },
+    "odin/sessionsnapshot/graphql_session_snapshot.qnt": {
+      "invariant": "inv"
+    },
+    "odin/sessionview/graphql_session_views.qnt": {
+      "invariant": "inv"
+    },
+    "odin/sessionview/session_activity.qnt": {
+      "invariant": "inv"
+    },
+    "odin/specialist/matrix.qnt": {
+      "invariant": "inv"
+    },
+    "odin/specialist/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/specialist/service.qnt": {
+      "invariant": "inv"
+    },
+    "odin/specialistcatalog/model.qnt": {
+      "invariant": "inv"
+    },
+    "odin/taskhandover/answer_task.qnt": {
+      "invariant": "inv"
+    },
+    "odin/taskhandover/task_handover.qnt": {
+      "invariant": "inv"
+    },
+    "specs/itf_showcase.qnt": {
+      "init": "init",
+      "step": "step_",
+      "invariant": "bounded",
+      "samples": 8,
+      "traces": 8,
+      "steps": 5,
+      "seed": 11
+    },
+    "tests/agent_usage_settlement/Settlement.qnt": {
+      "invariant": "invariant"
+    },
+    "tests/google_service/intent.qnt": {
+      "invariant": "safety",
+      "steps": 24,
+      "seed": 1
+    },
+    "tests/node_policy/standalone_plugin.qnt": {
+      "invariant": "invariant"
+    },
+    "tests/root_result/RootResult.qnt": {
+      "invariant": "invariant"
+    },
+    "tests/run_identity/RunIdentity.qnt": {
+      "invariant": "inv"
+    },
+    "tests/session_commands/session_commands.qnt": {
+      "invariant": "inv"
+    },
+    "tests/session_maintenance/session_maintenance.qnt": {
+      "invariant": "inv"
+    },
+    "tests/task_command/RunCustody.qnt": {
+      "main": "RunCustody",
+      "init": "init",
+      "step": "step",
+      "invariant": "safe",
+      "runs": "_run$",
+      "seed": 5162887,
+      "samples": 50,
+      "steps": 40,
+      "traces": 50
+    },
+    "tests/usage_route/UsageRoute.qnt": {
+      "invariant": "invariant"
+    },
+    "tests/workflow_manifest/model.qnt": {
+      "invariant": "inv"
+    },
+    "tests/workflow_usage/WorkflowUsage.qnt": {
+      "invariant": "invariant"
+    }
+  },
+  "replays": {
+    "examples/counter_declarative": {
+      "models": [
+        "specs/counter.qnt"
+      ],
+      "inputs": []
+    },
+    "examples/kv_lease": {
+      "models": [
+        "specs/kv_lease.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/adapter/acpreplay": {
+      "inputs": []
+    },
+    "odin/adapter/replay": {
+      "models": [
+        "odin/adapter/adapter.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/agenthook/replay": {
+      "inputs": []
+    },
+    "odin/agentpolicy/replay": {
+      "models": [
+        "odin/agentpolicy/model.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/agentquota/replay": {
+      "models": [
+        "odin/agentquota/model.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/agentusage/replay": {
+      "models": [
+        "odin/agentusage/model.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/aicli/replay": {
+      "models": [
+        "odin/aicli/aicli.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/anydoc/replay": {
+      "inputs": []
+    },
+    "odin/appmodel/replay": {
+      "models": [
+        "odin/appmodel/feed.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/appscreens/fence/replay": {
+      "models": [
+        "odin/appscreens/fence/ask.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/appscreens/timeline/decide/replay": {
+      "models": [
+        "odin/appscreens/timeline/decide/follow.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/appshell/decide/replay": {
+      "models": [
+        "odin/appshell/decide/confirm.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/authusers/replay": {
+      "inputs": []
+    },
+    "odin/cachepolicy/replay": {
+      "inputs": []
+    },
+    "odin/callstep/replay": {
+      "inputs": []
+    },
+    "odin/catalog/replay": {
+      "models": [
+        "odin/catalog/model.qnt"
+      ]
+    },
+    "odin/cliargs/replay": {
+      "models": [
+        "odin/cliargs/cliargs.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/configadmin/replay": {
+      "models": [
+        "odin/configadmin/configadmin.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,configadmin",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/configgraph/replay": {
+      "flags": [
+        "-define:LOCALCONFIG_FAULTS=true"
+      ]
+    },
+    "odin/connectors/calendar/replay": {
+      "models": [
+        "odin/connectors/calendar/change.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/connectors/gmail/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "odin/connectors/host/replay": {
+      "inputs": []
+    },
+    "odin/consoleview/replay": {
+      "inputs": []
+    },
+    "odin/containerops/replay": {
+      "inputs": []
+    },
+    "odin/controlsession/replay": {
+      "models": [
+        "odin/controlsession/controlsession.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,controlsession",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/controlsession/replay_rerun": {
+      "models": [
+        "odin/controlsession/rerun.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,controlsession",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/diffgraph/replay": {
+      "models": [
+        "odin/diffgraph/diffgraph.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,diffgraph",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/directrun/replay": {
+      "inputs": []
+    },
+    "odin/doctorstorage/replay": {
+      "inputs": []
+    },
+    "odin/documentcli/replay": {
+      "inputs": []
+    },
+    "odin/envlive/replay": {
+      "models": [
+        "odin/envlive/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/eventhistory/replay": {
+      "models": [
+        "odin/eventhistory/model.qnt"
+      ],
+      "flags": [
+        "-custom-attribute:raven_checked,raven_wrap",
+        "-vet",
+        "-vet-packages:main,eventpolicy"
+      ],
+      "inputs": []
+    },
+    "odin/eventquery/replay": {
+      "models": [
+        "odin/eventquery/graphql_events.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,eventquery"
+      ],
+      "inputs": []
+    },
+    "odin/eventschedules/replay": {
+      "models": [
+        "odin/eventschedules/schedules.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,eventschedules",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/eventsserve/agents_replay": {
+      "models": [
+        "odin/eventsserve/agents.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/eventsserve/redispatch_replay": {
+      "models": [
+        "odin/eventsserve/redispatch.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/eventsserve/replay": {
+      "models": [
+        "odin/eventsserve/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/eventsserve/sources_replay": {
+      "models": [
+        "odin/eventsserve/sources.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/eventstore/policy/reconcile_replay": {
+      "models": [
+        "odin/eventstore/policy/reconcile.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,eventstore_policy",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/eventstore/policy/replay": {
+      "models": [
+        "odin/eventstore/policy/ledger.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,eventstore_policy",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/eventvalidation/replay": {
+      "models": [
+        "odin/eventvalidation/eventvalidation.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/flowapi/replay": {
+      "inputs": []
+    },
+    "odin/flowgraph/replay": {
+      "models": [
+        "odin/flowgraph/flowgraph.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/flowplan/replay": {
+      "inputs": []
+    },
+    "odin/flowrun/replay": {
+      "inputs": []
+    },
+    "odin/flowrun/review_replay": {
+      "models": [
+        "odin/flowrun/review_gate.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/flowrun/window_replay": {
+      "inputs": []
+    },
+    "odin/gcsweep/replay": {
+      "inputs": []
+    },
+    "odin/gitfinalize/replay": {
+      "inputs": []
+    },
+    "odin/gitstep/replay": {
+      "inputs": []
+    },
+    "odin/graphmanagercli/replay": {
+      "models": [
+        "odin/graphmanagercli/graphmanagercli.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,graphmanagercli",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/hookintake/policy/replay": {
+      "inputs": []
+    },
+    "odin/instanceexecution/replay": {
+      "models": [
+        "odin/instanceexecution/model.qnt"
+      ],
+      "flags": [
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/instances/patchreplay": {
+      "inputs": []
+    },
+    "odin/instances/replay": {
+      "inputs": []
+    },
+    "odin/instruction/replay": {
+      "inputs": []
+    },
+    "odin/knowledge/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "odin/knowledgecli/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "odin/launchgate/replay": {
+      "models": [
+        "odin/launchgate/launchgate.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,launchgate",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/localconfig/owner_replay": {
+      "models": [
+        "odin/localconfig/owner.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,localconfig",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/localconfig/profiles_replay": {
+      "inputs": []
+    },
+    "odin/localweb/replay": {
+      "models": [
+        "odin/localweb/web.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/loopviews/replay": {
+      "models": [
+        "odin/loopviews/loopviews.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,loopviews",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/managerpolicy/legacy_replay": {
+      "models": [
+        "odin/managerpolicy/legacy.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,managerpolicy",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/managerpolicy/replay": {
+      "models": [
+        "odin/managerpolicy/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,managerpolicy",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/memory/replay": {
+      "inputs": []
+    },
+    "odin/memory/retention_replay": {
+      "inputs": []
+    },
+    "odin/memoryrecords/replay": {
+      "inputs": []
+    },
+    "odin/memoryrecords/versions_replay": {
+      "inputs": []
+    },
+    "odin/modelcatalog/replay": {
+      "models": [
+        "odin/modelcatalog/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/modelconfig/replay": {
+      "models": [
+        "odin/modelconfig/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/modelquery/replay": {
+      "models": [
+        "odin/modelquery/graphql_models.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,modelquery"
+      ],
+      "inputs": []
+    },
+    "odin/modelswitch/replay": {
+      "inputs": []
+    },
+    "odin/modelswitch/replay_profile": {
+      "inputs": []
+    },
+    "odin/nodecatalog/replay": {
+      "inputs": []
+    },
+    "odin/noderun/replay": {
+      "models": [
+        "odin/noderun/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/occurrence/replay": {
+      "models": [
+        "odin/occurrence/occurrence.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,occurrence",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/partialbudget/replay": {
+      "inputs": []
+    },
+    "odin/pdfcli/outline_replay": {
+      "models": [
+        "odin/pdfcli/outline.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/pdfcli/replay": {
+      "models": [
+        "odin/pdfcli/pdfcli.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/pdfinspect/replay": {
+      "inputs": []
+    },
+    "odin/pdfwrite/replay": {
+      "inputs": []
+    },
+    "odin/pkgpublish/replay": {
+      "models": [
+        "odin/pkgpublish/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,pkgpublish"
+      ],
+      "inputs": []
+    },
+    "odin/pkgstore/replay": {
+      "models": [
+        "odin/pkgstore/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,pkgstore"
+      ],
+      "inputs": []
+    },
+    "odin/pkgview/replay": {
+      "models": [
+        "odin/pkgview/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,pkgview"
+      ],
+      "inputs": []
+    },
+    "odin/placement/lease_replay": {
+      "models": [
+        "odin/placement/lease.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,placement"
+      ],
+      "inputs": []
+    },
+    "odin/placement/replay": {
+      "inputs": []
+    },
+    "odin/planhost/replay": {
+      "models": [
+        "odin/planhost/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/pluginexec/replay": {
+      "inputs": []
+    },
+    "odin/pluginregistry/lifecycle_replay": {
+      "inputs": []
+    },
+    "odin/pluginregistry/replay": {
+      "inputs": []
+    },
+    "odin/providers/replay": {
+      "models": [
+        "odin/providers/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/publicconsole/replay": {
+      "models": [
+        "odin/publicconsole/publicconsole.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/publicsessions/replay": {
+      "models": [
+        "odin/publicsessions/public_sessions.qnt"
+      ],
+      "flags": [
+        "-thread-count:1",
+        "-vet",
+        "-vet-packages:main,publicsessions"
+      ],
+      "inputs": []
+    },
+    "odin/quotacli/replay": {
+      "inputs": []
+    },
+    "odin/records/replay": {
+      "models": [
+        "odin/records/service_records.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,records"
+      ],
+      "inputs": []
+    },
+    "odin/recovery/replay": {
+      "inputs": []
+    },
+    "odin/rerunevidence/replay": {
+      "models": [
+        "odin/rerunevidence/rerunevidence.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,rerunevidence",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/retrieval/replay": {
+      "inputs": []
+    },
+    "odin/routine/replay": {
+      "models": [
+        "odin/routine/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,routine"
+      ],
+      "inputs": []
+    },
+    "odin/runhost/command_replay": {
+      "inputs": []
+    },
+    "odin/runhost/container_replay": {
+      "inputs": []
+    },
+    "odin/runhost/data_replay": {
+      "inputs": []
+    },
+    "odin/runhost/library_replay": {
+      "inputs": []
+    },
+    "odin/runhost/plugin_replay": {
+      "inputs": []
+    },
+    "odin/runhost/prompt_replay": {
+      "models": [
+        "odin/runhost/prompt_receipt.qnt"
+      ]
+    },
+    "odin/runhost/prompt_turns_replay": {
+      "inputs": []
+    },
+    "odin/runhost/replay": {
+      "inputs": []
+    },
+    "odin/runhost/state_replay": {
+      "inputs": []
+    },
+    "odin/runprogress/replay": {
+      "inputs": []
+    },
+    "odin/runstate/dynamic_replay": {
+      "models": [
+        "odin/runstate/dynamic_wave.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/runstate/family_replay": {
+      "inputs": []
+    },
+    "odin/runstate/prompt_replay": {
+      "inputs": []
+    },
+    "odin/runstate/reconcile_replay": {
+      "inputs": []
+    },
+    "odin/runstate/replay": {
+      "models": [
+        "odin/runstate/model.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/runstate/review_replay": {
+      "inputs": []
+    },
+    "odin/runstate/review_targets_replay": {
+      "inputs": []
+    },
+    "odin/runstate/wait_replay": {
+      "inputs": []
+    },
+    "odin/runtimesession/replay": {
+      "models": [
+        "odin/runtimesession/runtimesession.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,runtimesession",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/sandbox/replay": {
+      "models": [
+        "odin/sandbox/machine.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/schedulefire/replay": {
+      "models": [
+        "odin/schedulefire/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/searchcli/replay": {
+      "inputs": []
+    },
+    "odin/searchindex/replay": {
+      "models": [
+        "odin/searchindex/model.qnt"
+      ],
+      "inputs": []
+    },
+    "odin/servicekeys/replay": {
+      "inputs": []
+    },
+    "odin/servingadmission/replay": {
+      "inputs": []
+    },
+    "odin/sessiondiff/replay": {
+      "models": [
+        "odin/sessiondiff/sessiondiff.qnt"
+      ],
+      "flags": [
+        "-custom-attribute:raven_checked,raven_wrap",
+        "-vet",
+        "-vet-packages:main,sessiondiff"
+      ],
+      "inputs": []
+    },
+    "odin/sessiondirectory/replay": {
+      "models": [
+        "odin/sessiondirectory/session_directory.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,sessiondirectory"
+      ],
+      "inputs": []
+    },
+    "odin/sessionreport/events_replay": {
+      "models": [
+        "odin/sessionreport/log_events.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,sessionreport"
+      ],
+      "inputs": []
+    },
+    "odin/sessionreport/replay": {
+      "models": [
+        "odin/sessionreport/session_reports.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,sessionreport"
+      ],
+      "inputs": []
+    },
+    "odin/sessionsnapshot/replay": {
+      "models": [
+        "odin/sessionsnapshot/graphql_session_snapshot.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,sessionsnapshot"
+      ],
+      "inputs": []
+    },
+    "odin/sessionview/activityreplay": {
+      "models": [
+        "odin/sessionview/session_activity.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,sessionview"
+      ],
+      "inputs": []
+    },
+    "odin/sessionview/replay": {
+      "models": [
+        "odin/sessionview/graphql_session_views.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,sessionview"
+      ],
+      "inputs": []
+    },
+    "odin/stepgrant/replay": {
+      "inputs": []
+    },
+    "odin/storage/replay": {
+      "models": [
+        "odin/storage/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,storage",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/storagecompact/replay": {
+      "inputs": []
+    },
+    "odin/topiccli/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "odin/topics/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "odin/typedrun/replay": {
+      "inputs": []
+    },
+    "odin/verification/question_replay": {
+      "inputs": []
+    },
+    "odin/voice/replay": {
+      "inputs": []
+    },
+    "odin/webauth/replay": {
+      "models": [
+        "odin/webauth/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "odin/workboard/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "odin/workcontrol/replay": {
+      "models": [
+        "odin/workcontrol/workcontrol.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,workcontrol",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/workdetail/replay": {
+      "models": [
+        "odin/workdetail/workdetail.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,workdetail,runtimesession",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/workflowcall/replay": {
+      "inputs": []
+    },
+    "odin/workflowcopy/replay": {
+      "inputs": []
+    },
+    "odin/workgraph/replay": {
+      "models": [
+        "odin/workgraph/workgraph.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,workgraph",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "odin/workplan/replay": {
+      "inputs": []
+    },
+    "replay": {
+      "models": [
+        "specs/counter.qnt"
+      ],
+      "inputs": []
+    },
+    "tests/answer_cross/replay": {
+      "inputs": []
+    },
+    "tests/app_instances/create_replay": {
+      "models": [
+        "odin/appscreens/settings/create.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/attempt_watch/replay": {
+      "inputs": [],
+      "models": [
+        "tests/attempt_watch/budget.qnt"
+      ]
+    },
+    "tests/board_operations/replay": {
+      "models": [
+        "odin/workboard/board_ops.qnt"
+      ],
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "tests/boardlinks/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "tests/catalog_admission/replay": {
+      "inputs": []
+    },
+    "tests/catalog_durable/replay": {
+      "inputs": []
+    },
+    "tests/catalog_lifecycle/replay": {
+      "inputs": []
+    },
+    "tests/claim_transfer/replay": {
+      "models": [
+        "odin/eventstore/policy/claim.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,eventstore_policy",
+        "-custom-attribute:raven_checked,raven_wrap"
+      ],
+      "inputs": []
+    },
+    "tests/codex_route/replay": {
+      "inputs": []
+    },
+    "tests/definition_cli/replay": {
+      "models": [
+        "tests/definition_cli/DefinitionCli.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/definition_edits/replay": {
+      "models": [
+        "tests/definition_edits/DefinitionEdit.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/definition_history/replay": {
+      "models": [
+        "tests/definition_history/DefinitionHistory.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/definition_retention/replay": {
+      "models": [
+        "tests/definition_retention/Retention.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/derived_finalize/replay": {
+      "inputs": []
+    },
+    "tests/durable_plan/replay": {
+      "inputs": []
+    },
+    "tests/durable_routes/replay": {
+      "inputs": []
+    },
+    "tests/durable_window/clock_replay": {
+      "inputs": []
+    },
+    "tests/durable_window/replay": {
+      "inputs": []
+    },
+    "tests/graphql_catalog_roots/replay": {
+      "inputs": []
+    },
+    "tests/graphql_console_inventory/replay": {
+      "inputs": []
+    },
+    "tests/graphql_definition_contracts/replay": {
+      "models": [
+        "tests/graphql_definition_contracts/Publication.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/graphql_dispatch/replay": {
+      "models": [
+        "tests/graphql_dispatch/dispatch.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/graphql_public_catalog/replay": {
+      "inputs": []
+    },
+    "tests/graphql_public_config/replay": {
+      "models": [
+        "tests/graphql_public_config/public_config.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/graphql_runtime_catalog/replay": {
+      "inputs": []
+    },
+    "tests/graphql_session_mutations/replay": {
+      "inputs": []
+    },
+    "tests/graphql_web_host/replay": {
+      "models": [
+        "tests/graphql_web_host/graphql.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/instance_graphql_legacy/replay": {
+      "inputs": []
+    },
+    "tests/itf": {
+      "models": [
+        "specs/itf_showcase.qnt"
+      ],
+      "inputs": []
+    },
+    "tests/knowledge_operations/replay": {
+      "models": [
+        "tests/knowledge_operations/model.qnt"
+      ],
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "tests/knowledgecli/source_replay": {
+      "models": [
+        "odin/knowledgecli/sources.qnt"
+      ],
+      "flags": [
+        "-define:KNOWLEDGECLI_SOURCE_REPLAY=true",
+        "-vet",
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "tests/local_cursor/replay": {
+      "inputs": []
+    },
+    "tests/local_web/bootstrap_replay": {
+      "models": [
+        "odin/localweb/bootstrap.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/loop_cli/replay": {
+      "inputs": []
+    },
+    "tests/loop_ops/replay": {
+      "inputs": []
+    },
+    "tests/memory_defaults/replay": {
+      "inputs": []
+    },
+    "tests/mesh_drone_ops/replay": {
+      "inputs": []
+    },
+    "tests/meshlocal/replay": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true",
+        "-define:MESH_FAULTS=true"
+      ]
+    },
+    "tests/notion_write/replay": {
+      "models": [
+        "odin/connectors/notion/checkpoint.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/operator_gaps/replay": {
+      "models": [
+        "odin/workflowcli/transfer.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/package_archive/replay": {
+      "models": [
+        "odin/pkgview/publish.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,pkgview"
+      ],
+      "inputs": []
+    },
+    "tests/pkg_registry/replay": {
+      "models": [
+        "odin/pkgregistry/removal.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,pkgregistry"
+      ],
+      "inputs": []
+    },
+    "tests/plugin_owner_policy/replay_consent": {
+      "inputs": []
+    },
+    "tests/progress_cuts/replay": {
+      "inputs": []
+    },
+    "tests/protocol_routes/replay": {
+      "models": [
+        "tests/protocol_routes/Route.qnt"
+      ],
+      "inputs": []
+    },
+    "tests/rerun_blocker/replay": {
+      "models": [
+        "tests/rerun_blocker/Blocker.qnt"
+      ],
+      "flags": [
+        "-custom-attribute:raven_checked,raven_wrap",
+        "-vet",
+        "-vet-packages:main,rerunevidence"
+      ],
+      "inputs": []
+    },
+    "tests/research/control_replay": {
+      "models": [
+        "tests/research/control.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/research/page_replay": {
+      "models": [
+        "tests/research/page.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/research/replay": {
+      "models": [
+        "odin/research/research.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/research_mesh/policy_replay": {
+      "models": [
+        "tests/research_mesh/source_policy.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/research_mesh/replay": {
+      "inputs": []
+    },
+    "tests/run_identity/replay": {
+      "models": [
+        "tests/run_identity/RunIdentity.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/service_manifest/replay": {
+      "inputs": []
+    },
+    "tests/session_activity_delivery/replay": {
+      "inputs": []
+    },
+    "tests/session_commands/replay": {
+      "models": [
+        "tests/session_commands/session_commands.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/session_events/replay": {
+      "models": [
+        "odin/runhost/session_events.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main"
+      ],
+      "inputs": []
+    },
+    "tests/session_maintenance/replay": {
+      "models": [
+        "tests/session_maintenance/session_maintenance.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/sessionhandover/model": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "tests/standalone_profiles/replay": {
+      "inputs": []
+    },
+    "tests/task_command/run_replay": {
+      "models": [
+        "tests/task_command/RunCustody.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/terminal_control/replay": {
+      "inputs": []
+    },
+    "tests/terminal_input/replay": {
+      "inputs": []
+    },
+    "tests/topic_jobs/replay": {
+      "models": [
+        "odin/topicjobs/jobs.qnt"
+      ],
+      "flags": [
+        "-custom-attribute:raven_checked,raven_wrap",
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/topic_permissions/replay": {
+      "models": [
+        "odin/topiccli/permission.qnt"
+      ],
+      "inputs": []
+    },
+    "tests/topic_policy/replay": {
+      "inputs": []
+    },
+    "tests/topicdelegation/replay": {
+      "inputs": []
+    },
+    "tests/tui_list/replay": {
+      "inputs": []
+    },
+    "tests/tui_topics/replay": {
+      "inputs": []
+    },
+    "tests/turn_proposals/replay": {
+      "models": [
+        "odin/turnproposal/turn_proposal.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/web_actions/replay": {
+      "models": [
+        "odin/webactions/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/web_auth_device/replay": {
+      "models": [
+        "odin/webdevice/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/web_editor/receipt_replay": {
+      "models": [
+        "odin/webeditor/receipts.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/web_editor/replay": {
+      "models": [
+        "odin/webeditor/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/web_fetch/replay": {
+      "models": [
+        "odin/connectors/webcollect/collect.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,collection_transition,webcollect"
+      ],
+      "inputs": []
+    },
+    "tests/web_reads/replay": {
+      "models": [
+        "odin/webreads/reads.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/workdeliverables/model": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    },
+    "tests/worker_settings/replay": {
+      "models": [
+        "odin/webworkers/model.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/workflow_activation/replay": {
+      "inputs": []
+    },
+    "tests/workflow_cli/replay": {
+      "models": [
+        "odin/workflowcli/workflowcli.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/workflow_consolidation/replay": {
+      "inputs": []
+    },
+    "tests/workflow_draft/replay": {
+      "models": [
+        "odin/webeditor/drafts.qnt"
+      ],
+      "flags": [
+        "-vet"
+      ],
+      "inputs": []
+    },
+    "tests/workflow_manifest/replay": {
+      "models": [
+        "tests/workflow_manifest/model.qnt"
+      ],
+      "flags": [
+        "-vet",
+        "-vet-packages:main,pkgcli"
+      ],
+      "inputs": []
+    },
+    "tests/workflow_register/replay": {
+      "inputs": []
+    },
+    "tests/workhandover/model": {
+      "flags": [
+        "-define:NOKO_RAVEN_SCRATCH=true"
+      ]
+    }
+  },
+  "traces": {
+    "odin/adapter/tests": "odin/adapter/replay",
+    "odin/agentpolicy/replay/tests": "odin/agentpolicy/replay",
+    "odin/agentquota/tests": "odin/agentquota/replay",
+    "odin/agentusage/replay/tests": "odin/agentusage/replay",
+    "odin/catalog/tests": "odin/catalog/replay",
+    "odin/sessiondiff/tests": "odin/sessiondiff/replay",
+    "tests/board_operations/regressions": "tests/board_operations/replay",
+    "tests/dynamic_fanout": "odin/runstate/dynamic_replay",
+    "tests/event_reply_reads": "odin/eventhistory/replay",
+    "tests/instance_agents/traces": "odin/instanceexecution/replay",
+    "tests/instance_execution/traces": "odin/instanceexecution/replay",
+    "tests/knowledge_operations/regressions": "tests/knowledge_operations/replay",
+    "tests/knowledgecli/regressions": "tests/knowledgecli/source_replay",
+    "tests/notion_write/regression": "tests/notion_write/replay",
+    "tests/prompt_receipt/regressions": "odin/runhost/prompt_replay",
+    "tests/protocol_routes/regressions": "tests/protocol_routes/replay",
+    "tests/regression/counter_cap_mutant.itf.json": "examples/counter_declarative",
+    "tests/regression/kv_keep_expired_mutant.itf.json": "examples/kv_lease",
+    "tests/rerun_blocker/traces": "tests/rerun_blocker/replay",
+    "tests/research/page-exclusive-regression.itf.json": "tests/research/page_replay",
+    "tests/research_mesh/regressions": "tests/research_mesh/policy_replay",
+    "tests/searchindex/regression": "odin/searchindex/replay",
+    "tests/task_command/custody_regressions/early-send.itf.json": "tests/task_command/run_replay",
+    "tests/task_command/custody_regressions/successor-changed-host.itf.json": "tests/task_command/run_replay",
+    "tests/task_command/custody_regressions/successor-double-spend.itf.json": "tests/task_command/run_replay",
+    "tests/task_command/custody_regressions/successor-entry-zero.itf.json": "tests/task_command/run_replay",
+    "tests/task_command/custody_regressions/successor-expired-publication.itf.json": "tests/task_command/run_replay",
+    "tests/task_command/custody_regressions/successor-inferred-grant.itf.json": "tests/task_command/run_replay",
+    "tests/task_command/custody_regressions/successor-uncertain-reissue.itf.json": "tests/task_command/run_replay",
+    "tests/topic_jobs/generation.itf.json": "tests/topic_jobs/replay",
+    "tests/topic_jobs/second-decision.itf.json": "tests/topic_jobs/replay",
+    "tests/topic_permissions/replay": "tests/topic_permissions/replay",
+    "tests/web_editor/receipt-crossed-project.itf.json": "tests/web_editor/receipt_replay",
+    "tests/web_fetch/replay": "tests/web_fetch/replay"
+  },
+  "lean": {
+    "tests/prompt_route/proofs/PromptRoute.lean": {
+      "root": "odin/runprogress/proofs"
+    }
+  },
+  "skip": {
+    "odin/aicli/tests/invalid/marker.itf.json": "test:aicli via scripts/check-replay-mutation.py requires exit 1 with step 0 init DECODE for phase.",
+    "odin/cliargs/tests/invalid/argv.itf.json": "test:cliargs via scripts/check-replay-mutation.py requires exit 1 with step 0 init STATE_MISMATCH for argv_len and argv_equal.",
+    "odin/cliargs/tests/invalid/marker.itf.json": "test:cliargs via scripts/check-replay-mutation.py requires exit 1 with step 1 push DECODE for an unknown argument.",
+    "odin/containerregistry/replay/main.odin": "verify:container-registry provisions a fresh CR_FIXTURE, restricted HOME and executable search path for each trace, including the instrumented fault cases.",
+    "odin/flowgraph/tests/invalid/edges.itf.json": "test:flowgraph via scripts/check-replay-mutation.py requires exit 1 with step 1 load STATE_MISMATCH for the missing accepted self-loop in edges.",
+    "odin/flowgraph/tests/invalid/marker.itf.json": "test:flowgraph via scripts/check-replay-mutation.py requires exit 1 with step 0 init DECODE for phase.",
+    "odin/graphdoc/replay/main.odin": "verify:graphql-document stages the generated workflow under GRAPHDOC_FIXTURE and checks the mutations against it.",
+    "odin/localconfig/replay/main.odin": "verify:localconfig selects separate normal and fault-enabled binaries per witness and requires rejection of both mutant counterexamples.",
+    "odin/pdfcli/tests/invalid/marker.itf.json": "test:pdfcli via scripts/check-replay-mutation.py requires exit 1 with step 0 init DECODE for phase.",
+    "odin/planhost/tests/read_dispatch.itf.json": "test:planhost via odin/planhost/check.py requires exit 1 with step 2 run ACTION_REJECTED for inspect before dispatch.",
+    "odin/runstore/replay/main.odin": "test:runstore stages this program with release-fault instrumentation, requires both refusals on the unarmed build and replays the seeded and directed late-failure cases under mutation controls.",
+    "tests/launch_profiles/history_replay/main.odin": "verify:cli-matrix stages the previous reader and resets HISTORY_FIXTURES per worker for the history replay and its refusal controls.",
+    "tests/launch_profiles/replay/main.odin": "verify:cli-matrix stages the previous reader and PROFILE_FIXTURES for the launch authority replay and its refusal controls.",
+    "tests/regression/gate_arming_overflow.itf.json": "verify:trace-archive requires gate.arming_overflow native +255 tick.",
+    "tests/regression/gate_no_fault_latch.itf.json": "verify:trace-archive requires gate.no_fault_latch Tick clears Fault.",
+    "tests/regression/gate_open_above_threshold.itf.json": "verify:trace-archive requires gate.open_above_threshold missing pressure guard.",
+    "tests/regression/rate_limiter_lean_mutant.itf.json": "verify:trace-archive requires rate_limiter.lean strict compiled Lean fit.",
+    "tests/regression/rate_limiter_odin_mutant.itf.json": "verify:trace-archive requires rate_limiter.odin strict Odin fit.",
+    "tests/regression/rate_limiter_quint_mutant.itf.json": "verify:trace-archive requires rate_limiter.quint corrupt Quint consumed."
+  }
+}
