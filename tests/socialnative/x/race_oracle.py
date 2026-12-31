@@ -14,7 +14,10 @@ two separate +301 calls. Always collect historical_predicates and the
 independent scheduled controls, including on an integrated sample failure.
 
 Use audit_fault(*, event_file, binding, fixture, peer, fault) for separate
-zero-send fixtures. It returns one Row, checked by verify_terminal.
+zero-send fixtures. Use audit_status(*, event_file, binding, fixture, peer)
+for an operand-free reader in a held prefix or at settlement. Both return
+a Row, checked by verify_terminal. For audit_status, the inventory is the
+same independently inspected snapshot before and after the reader.
 """
 
 from collections import defaultdict, deque
@@ -113,6 +116,7 @@ class Prediction:
     winner: int
     inventory: tuple
     issued: int
+    bounds: tuple
 
 
 @dataclass(frozen=True)
@@ -255,8 +259,8 @@ class _Process:
         ordered(*ops)
         return ops
 
-    def enter(self, missing_grant=False):
-        admission = self.one(22, (3, 18))
+    def enter(self, missing_grant=False, *, verb=3):
+        admission = self.one(22, (verb, 18))
         bind = self.one(23, (18, 18, 1, 1))
         require(admission.begin.ticket < bind.begin.ticket and bind.end.ticket < admission.end.ticket,
                 "account bind outside init_operation")
@@ -268,6 +272,8 @@ class _Process:
             return admission
         require(bind.result == 0 and admission.result == COMPLETE, "account bind or admission failed")
         self.pred(31, optional=True)
+        if verb == 4:
+            return admission
         plan = self.pred(30)
         clock = only(self.s.all(24), "approval clock missing or duplicated")
         read_clock = self.files.read(clock, self.f.clock)
@@ -370,13 +376,39 @@ class _Process:
 
     def _reopen(self, consumed):
         preview = self.read(PREVIEW)
+        ordered(consumed.scope, *self.checks(8, 9, 10), preview.scope)
+        previous = self._status_preview(preview)
+        repeated = self.read(CONSUMED)
+        ordered(previous, repeated.scope)
+        require(repeated.state == "verified", "verified Consumed regressed")
+        return self._recover(repeated)
+
+    def _status_preview(self, preview):
         require(preview.state == "verified", "status preview unreadable")
         self._identity(preview, self.f.initial, self.f.records[PREVIEW].leaf)
-        repeated = self.read(CONSUMED)
-        require(repeated.state == "verified", "verified Consumed regressed")
+        checks = self.checks(11, 12)
+        ordered(preview.scope, *checks)
+        return checks[-1]
+
+    def status(self):
+        admission = self.enter(verb=4)
+        preview = self.read(PREVIEW)
+        previous = self._status_preview(preview)
+        consumed = self.read(CONSUMED)
+        ordered(admission, preview.scope)
+        ordered(previous, consumed.scope)
+        if consumed.state == "missing":
+            action = self.read(ACTION)
+            ordered(consumed.scope, action.scope)
+            require(action.state == "missing", "unused status is not isolated")
+            return Row("status-before-consume", UNSENT, 0)
+        require(consumed.state == "verified", "unreadable Consumed at separate status")
+        row = self._recover(consumed)
+        return Row("status-" + row.cause, row.header, row.phase)
+
+    def _recover(self, consumed):
         action = self.read(ACTION)
-        ordered(consumed.scope, *self.checks(8, 9, 10), preview.scope, *self.checks(11, 12),
-                repeated.scope, *self.checks(13, 14), self.anchor(1, CONSUMED), action.scope)
+        ordered(consumed.scope, *self.checks(13, 14), self.anchor(1, CONSUMED), action.scope)
         self.decisive = action
         if action.state in ("missing", "short"):
             return Row(action.state + "-action", U, 0)
@@ -414,7 +446,7 @@ class _Process:
                 # Unrelated outer resource cleanup may follow Show.
                 if op.code != 18 or any(op is access.close for access in self.locks):
                     ordered(op, show)
-        project = self.pred(29, int(row.selected), optional=not row.frame)
+        project = None if row.cause.startswith("status-") else self.pred(29, int(row.selected), optional=not row.frame)
         if project is not None and row.frame:
             ordered(show, project)
         self._authorization(row, show if row.frame else None, project)
@@ -489,6 +521,10 @@ class _Process:
                     and all(op.args == (5, 2, 1, 1, 18, 3) for op in inside[1:])
                     and any(op.end.ticket < self.s.all(28)[-1].begin.ticket for op in inside[1:]),
                     "transport authorization missing or not scoped to the wire")
+        elif row.cause.startswith("status-"):
+            require(tuple(op.args for op in shared) == (_AUTH_STATUS, _AUTH_STATUS),
+                    "standalone status authorization sequence")
+            ordered(shared[0], *(access.scope for _, access in self.reads), shared[1], show)
         elif len(self.reads) > 2:
             require(tuple(op.args for op in shared) == (_AUTH_APPLY, _AUTH_STATUS, _AUTH_STATUS),
                     "status authorization sequence")
@@ -693,7 +729,9 @@ def audit_pair(*, event_files, bindings, fixture, peer):
     graph = _tickets(fixture, streams, (accept, request.head_ticket, request.reply_ticket))
     observed = _pair_edges(graph, winner, observer, rows[observer_index], _unique_request(peer, winner, graph))
     return Prediction(tuple(rows[i] if i == winner_index else observed for i in range(2)),
-                      winner_index + 1, tuple(sorted(fixture.final.items())), fixture.issued)
+                      winner_index + 1, tuple(sorted(fixture.final.items())), fixture.issued,
+                      tuple((min(slot.ticket for slot in stream.slots),
+                             max(slot.ticket for slot in stream.slots)) for stream in streams))
 
 
 def audit_fault(*, event_file, binding, fixture, peer, fault):
@@ -738,6 +776,36 @@ def audit_fault(*, event_file, binding, fixture, peer, fault):
         else:
             raise AuditError("unknown fault control")
         row = Row(fault, U, 0)
+    actor.finish(row)
+    return row
+
+
+def audit_status(*, event_file, binding, fixture, peer):
+    """Audit an isolated status reader on an independently held inventory.
+
+    The expected record commitments can describe absent future records.
+    Only records present in the snapshot may have successful reads. Missing
+    here requires absence throughout the held snapshot, unlike a racing
+    apply, whose Missing is adjudicated against the other actor's intervals.
+    """
+    stream = decode_events(event_file, binding)
+    require(binding.role == 1 and len(fixture.directory_fd) == 1 and
+            set(fixture.records) == set(_RECORDS) and fixture.initial == fixture.final,
+            "status fixture snapshot or binding")
+    _empty_peer(peer)
+    _tickets(fixture, (stream,), ()).check()
+    actor = _Process(stream, fixture)
+    row = actor.status()
+    for kind, access in actor.reads:
+        leaf = fixture.resolution if kind == RESOLUTION else fixture.records[kind].leaf
+        if access.state == "verified":
+            entry = fixture.initial.get(leaf)
+            require(entry is not None and entry.fingerprint == fixture.records[kind].fingerprint,
+                    "status read disagrees with held authenticated snapshot")
+            actor._identity(access, fixture.initial, leaf)
+        else:
+            require(access.state == "missing" and leaf not in fixture.initial,
+                    "unexpected status read or content changed in held snapshot")
     actor.finish(row)
     return row
 
@@ -828,3 +896,85 @@ def historical_predicates(stdout):
             "offendingIndices": [i for i, header in enumerate(headers)
                                  if header not in (b"0 Complete 1 true", b"2 Denied 0 false")],
             "missingIndices": missing}
+
+
+def historical_extract(raw, *, name):
+    """Validate an exact safe diagnostic extract; it cannot certify the wire."""
+    prefix = b"observation 0 Complete 0 true\n" if name == "safe4" else b""
+    index = {"safe4": 271, "attach1": 261}.get(name)
+    require(index is not None, "unknown historical extract")
+    expected = prefix + (
+        b"observation 1 Unknown 0 false\n"
+        b"observation 0 Complete 1 true\n"
+        b"peer serious_outcomes pending 0 unexpected 0 methods ['POST'] paths ['/2/tweets']\n"
+        + f"case index {index}\n".encode("ascii")
+        + b"diagnostic result AssertionError\n"
+    )
+    require(raw == expected, "historical diagnostic extract differs")
+    headers = [line.removeprefix(b"observation ") for line in raw.splitlines()
+               if line.startswith(b"observation ")][-2:]
+    historical = historical_predicates(headers)
+    require(historical["any"] is True and historical["all"] is False
+            and historical["offendingIndices"] == [0], "historical predicate self-check failed")
+    return {"historical": historical, "take": "singleton observed", "write_wire": "untested",
+            "failureIndex": index, "classification": "insufficient evidence"}
+
+
+def verify_control(*, prediction, expected_observer, winner, issued_overlap=None):
+    """Verify an independently scheduled clean pair without consulting stdout.
+
+    Barrier acknowledgements, physical exit, and exact before/after prefix
+    inventory remain fixture-harness inputs. This check cannot infer a
+    schedule from identical headers. Call after audit_pair, before output.
+    """
+    require(winner in (1, 2) and winner == prediction.winner and len(prediction.roles) == 2,
+            "control did not assign the expected winner")
+    observer = prediction.roles[2 - winner]
+    require(observer.cause == expected_observer, "control did not reach the expected causal branch")
+    if issued_overlap is not None:
+        require(observer.issued_overlap is issued_overlap, "control POST was not held through the decisive read")
+    return observer
+
+
+@dataclass(frozen=True)
+class Hold:
+    """Peer or callback barrier observations from the same closed fixture."""
+    acknowledged: int
+    observer_reaped: int
+    released: int
+    before: dict
+    after: dict
+
+
+def verify_hold(*, prediction, fixture, hold, checkpoint):
+    """Audit an observer reaped under an unchanged ordinary winner prefix.
+
+    Use the independently acquired before/after inventory, including unrelated
+    leaves. All three barrier tickets must have been booked in the same
+    fixture. Distinct short/verified in-write and intentionally late
+    observers use audit_pair's causal rows rather than this ordinary hold.
+    """
+    checkpoints = {
+        "Before_Consume": ("busy", ()),
+        "After_Consume": ("missing-action", (CONSUMED,)),
+        "After_Action_Claim": ("missing-claim", (CONSUMED, ACTION)),
+        "After_Phase_Claim@1": ("outstanding", (CONSUMED, ACTION, CLAIM)),
+        "Before_Wire@1": ("outstanding", (CONSUMED, ACTION, CLAIM)),
+        "Held_POST": ("outstanding", (CONSUMED, ACTION, CLAIM)),
+        "After_Receipt@1": ("verified-receipt", (CONSUMED, ACTION, CLAIM, RECEIPT)),
+    }
+    require(checkpoint in checkpoints, "unknown ordinary hold")
+    expected, kinds = checkpoints[checkpoint]
+    row = verify_control(prediction=prediction, expected_observer=expected,
+                         winner=prediction.winner, issued_overlap=checkpoint == "Held_POST")
+    begin, end = prediction.bounds[2 - prediction.winner]
+    require({hold.acknowledged, hold.observer_reaped, hold.released} <= set(fixture.barrier_tickets)
+            and hold.acknowledged < begin <= end < hold.observer_reaped < hold.released,
+            "observer did not execute and reap during the acknowledged hold")
+    inventory = dict(fixture.initial)
+    leaves = {fixture.records[kind].leaf for kind in kinds} | {fixture.submission}
+    if ACTION in kinds:
+        leaves.add(fixture.resource)
+    inventory.update((leaf, fixture.final[leaf]) for leaf in leaves)
+    require(hold.before == hold.after == inventory, "ordinary hold prefix or missing suffix differs")
+    return row

@@ -60,6 +60,33 @@ class Record:
     parent_as_tag: bytes
 
 
+def _framed_digest(*fields):
+    digest = sha256()
+    for field in fields:
+        digest.update(len(field).to_bytes(8, "little"))
+        digest.update(field)
+    return digest.hexdigest().encode("ascii")
+
+
+def fixture_leaves(preview_prefix):
+    """Reconstruct the private fixture coordinates from canonical Preview bytes."""
+    require(type(preview_prefix) is bytes and len(preview_prefix) == RECORD_SIZE - 32,
+            "preview prefix extent")
+    intent = preview_prefix[12:28].hex().encode("ascii")
+    shared = (bytes((1,)) + bytes(7), preview_prefix[44:76], preview_prefix[140:172])
+    action = _framed_digest(b"noko.social.action.v1", *shared, preview_prefix[172:204])
+    resource = _framed_digest(b"noko.social.resource.v1", *shared)
+    leaves = {kind: b"social-v1-" + intent + b"-" + str(kind).encode("ascii")
+              for kind in (PREVIEW, CONSUMED, CLAIM, RECEIPT, RESOLUTION, 7)}
+    for kind in (CLAIM, RECEIPT, RESOLUTION):
+        leaves[kind] += b"00000001"
+    leaves[ACTION] = b"social-action-v1-" + action + preview_prefix[28:44].hex().encode("ascii")
+    leaves["clock"] = b"x-time-" + intent
+    leaves["resource"] = b"social-lock-v1-" + resource
+    leaves["submission"] = leaves.pop(7)
+    return leaves
+
+
 def record_evidence(*, nonce, leaf, expected_prefix, observed, key):
     """Compare packed record fields and authenticate the independently read leaf.
 
@@ -84,6 +111,7 @@ def record_evidence(*, nonce, leaf, expected_prefix, observed, key):
             and int.from_bytes(observed[405:407], "little") <= 512, "one-phase record coordinates")
     if kind == RECEIPT:
         require(observed[405:409] == b"\x02\x0081", "receipt correlation differs from selected post")
+    require(leaf == fixture_leaves(expected_prefix)[kind], "authenticated record is on the wrong leaf")
     data = {
         2: observed[12:28], 3: observed[204:236], 4: tag,
         5: observed[268:300], 6: observed[108:140], 7: observed[300:332],
@@ -346,6 +374,14 @@ class FileAudit:
             access.directory_sync = self.sync_dir(scope)
             ordered(record_checks[-1] if record_checks else read_open, synced, access.close, access.directory_sync)
             access.state = "verified"
+        checks_by_site = {op.args[0]: op for op in checks}
+        if 9 in checks_by_site:
+            ordered(checks_by_site[9], access.close)
+        if 10 in checks_by_site:
+            ordered(access.close, checks_by_site[10])
+        if access.state == "verified" and {9, 10, 11} <= checks_by_site.keys():
+            ordered(synced, checks_by_site[9], access.close, checks_by_site[10],
+                    access.directory_sync, checks_by_site[11])
         # Both ABI forms carry the same information: explicit skips or
         # absence downstream of the observed short-circuit.
         require(all(row in expected for row in values)
