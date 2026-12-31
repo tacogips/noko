@@ -191,10 +191,13 @@ def decode_events(raw, binding):
 
 def _synchronous_scopes(slots):
     stack = []
+    previous_index = 0
     for slot in sorted(slots, key=lambda item: item.ticket):
         # Transport callbacks can be published from outside the invocation thread.
         if slot.code in (34, 35) and slot.scope == 0:
             continue
+        require(slot.index > previous_index, "synchronous reservation order")
+        previous_index = slot.index
         if slot.stage == 2:
             require(stack and stack.pop() == slot.op, "overlapping synchronous scopes")
         require(slot.scope == (stack[-1] if stack else 0), "not the nearest enclosing scope")
@@ -216,7 +219,9 @@ def _descriptors(stream, operations):
     opens = {}
     for op in stream.all(8):
         fd_id = op.begin.op if op.result >= 0 else 0
-        require(op.end.fd_id == fd_id and op.begin.fd_id == 0 and op.args[0] == directory_fd,
+        owner = operations[op.begin.scope]
+        require(op.end.fd_id == fd_id and op.begin.fd_id == 0 and op.args[0] == directory_fd
+                and op.begin.commitment == owner.begin.commitment,
                 "open descriptor lifetime")
         require((3 <= op.result <= 0x7fffffff and op.result != directory_fd and op.errno == 0)
                 or (op.result == -1 and op.errno > 0),
@@ -231,6 +236,14 @@ def _descriptors(stream, operations):
         parent = operations.get(op.begin.scope)
         borrowed_dir = op.code in (9, 11) and parent.code == 6
         stdout = op.code == 15 and parent is None
+        if op.code in {9, 12, 13, 14, 17, 18, 19}:
+            require((op.result == 0 and op.errno == 0) or (op.result == -1 and op.errno > 0),
+                    "invalid syscall result or errno")
+        if op.code in {15, 16}:
+            require((0 <= op.result <= op.args[1] and op.errno == 0)
+                    or (op.result == -1 and op.errno > 0), "invalid payload result or errno")
+        if op.code == 9 and op.result < 0:
+            require(not any(op.data), "failed fstat reported metadata")
         require(fd_id == op.end.fd_id, "descriptor lifetime changed")
         if op.code == 19 or borrowed_dir:
             require(fd_id == 0 and op.args[0] == directory_fd, "operation on wrong pinned directory")
