@@ -73,6 +73,7 @@ register_productivity_connector_cli :: proc "contextless" () {
 @(private)
 connector_family_help :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 {return 0, false}
+	if registry.social_family(args[0]) != .Invalid {return connector_service_help(args)}
 	if !connector_cli_invalid {
 		for family in connector_cli_families[:connector_cli_count] {
 			if args[0] != family.id {continue}
@@ -87,6 +88,7 @@ connector_family_help :: proc(args: []string) -> (int, bool) {
 @(private)
 connector_family_run :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 {return 0, false}
+	if registry.social_family(args[0]) != .Invalid {return connector_social_run(args), true}
 	for family in connector_cli_families[:connector_cli_count] {
 		if args[0] != family.id {continue}
 		if connector_cli_invalid {return service_error("noko: invalid connector route table\n", 1), true}

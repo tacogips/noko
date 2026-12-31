@@ -101,7 +101,7 @@ valid_host :: proc "contextless" (s: string) -> bool {
 }
 
 @(private)
-table_validate :: proc(t: ^Table) -> Registry_Error {
+table_validate :: proc "contextless" (t: ^Table) -> Registry_Error {
 	if t.overflow {return .Too_Many}
 	for f, i in t.rows[:t.n] {
 		if f == nil || !valid_id(f.id) || f.title == "" {return .Bad_Id}
@@ -129,6 +129,7 @@ table_validate :: proc(t: ^Table) -> Registry_Error {
 		}
 		if !f.configured_host && (len(f.credential_hosts) == 0) != (f.credential_header == "") {return .Bad_Host}
 		if len(f.operations) == 0 {return .Bad_Operation}
+		if !social_metadata_valid(f) {return .Bad_Operation}
 		for op, j in f.operations {
 			if op.id == "" || op.scope == "" {return .Bad_Operation}
 			for other in f.operations[:j] {
@@ -144,7 +145,7 @@ validate :: proc() -> Registry_Error {
 }
 
 @(private)
-table_find :: proc(t: ^Table, id: string) -> (^Family, bool) {
+table_find :: proc "contextless" (t: ^Table, id: string) -> (^Family, bool) {
 	if table_validate(t) != .None {return nil, false}
 	for f in t.rows[:t.n] {
 		if f.id == id {return f, true}

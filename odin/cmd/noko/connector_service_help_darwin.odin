@@ -4,12 +4,14 @@ import "core:slice"
 import "core:strings"
 import flowrun "../../flowrun"
 import operator "../../operator"
+import registry "../../connectors/registry"
 
 // Called by the registered connector help dispatcher before the family legacy
 // handlers. An extension request is resolved entirely from static metadata.
 @(private)
 connector_service_help :: proc(args: []string) -> (int, bool) {
 	if len(args) < 2 {return 0, false}
+	if registry.social_family(args[0]) != .Invalid {return connector_social_help(args)}
 	prefix: string
 	switch args[0] {
 	case "wrike": prefix = "noko.connector.wrike."

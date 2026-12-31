@@ -141,3 +141,14 @@ and `--connector-confirm`. Repeat applicable secondary rights on resume.
 Use `noko gdocs --help`, `noko calendar --help` and `noko gmail --help` for
 direct commands. See `docs/connectors/saved-google-productivity.md` for
 definitions, secondary rights and recovery examples.
+
+## Native social, video, advertising and analytics
+
+Use `noko help connector FAMILY` for setup and `noko connector FAMILY --help --operations`
+for the executable operation list. Each operation has separate offline help at
+`noko connector FAMILY OP --help --operation`.
+
+The native families are `x`, `youtube`, `thread`, `instagram`, `tiktok-business`,
+`google-marketing`, `google-analytics`, and `meta-marketing`. Use the exact account
+and operation grant shown by family and operation help. See
+`docs/connectors/social-native-discovery.md` for discovery, saved effects and status.
