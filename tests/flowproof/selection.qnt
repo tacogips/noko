@@ -113,7 +113,10 @@ module selection {
     val expected = canonicalGrant(row)
     and {
       g.arm == expected.arm, g.operation == row, g.account == "saved",
-      g.readerAccount == expected.readerAccount, g.readerRight == expected.readerRight,
+      // Resend's saved view has no reader alias; the approval binds it.
+      if (row == update) g.readerAccount != "" and g.readerAccount != g.account
+      else g.readerAccount == expected.readerAccount,
+      g.readerRight == expected.readerRight,
       g.readPath == expected.readPath, g.storageAccount == expected.storageAccount,
       g.bucketRight == expected.bucketRight, g.objectRight == expected.objectRight,
       g.listRight == expected.listRight, g.payment == expected.payment,
@@ -159,17 +162,19 @@ module selection {
   }
 
   pure def hostProbe(a: Input): Observation = {
-    val g = parse(a.saved, a.variant)
-    val authorized = g.confirmation != "changed" and a.variant != "changed_file" and a.sequence == 1
+    val parsed = parse(a.saved, a.variant)
+    val g = if (parsed.arm == "None") canonicalGrant(a.saved) else parsed
+    val matched = structuralMatch(a.saved, g)
+    val authorized = matched and g.confirmation != "changed" and a.variant != "changed_file"
+      and a.sequence == 1 and (a.saved != update or g.readerAccount == "reader")
     val current = authorized and a.variant != "foreign_run" and a.variant != "other_step" and a.variant != "not_fresh"
     val left = if (not(current)) 0 else if (a.variant == "budget_one") 1
       else if (a.variant == "long_mail_budget") 600002 else 2
     val prepared = left > 1
     val budget = if (not(prepared)) 0 else if (left > 600001 and Set(draft, send).contains(a.saved))
       600000 else left - 1
-    { ...noProbe, grant: if (g.arm == "None") canonicalGrant(a.saved) else g,
-      parseKind: "Ok", structural: "Matched",
-      binding: if (authorized) "Accepted" else "Refused",
+    { ...noProbe, grant: g, parseKind: "Ok", structural: if (matched) "Matched" else "Mismatch",
+      binding: if (not(matched)) "" else if (authorized) "Accepted" else "Refused",
       preparation: if (not(authorized)) "" else if (prepared) "Prepared" else "Refused",
       remainingMs: left, budgetMs: budget, anchoredBeforeSample: current,
       workerEntries: if (prepared) 1 else 0 }
@@ -241,8 +246,10 @@ module selection {
 
   pure def hostVariants(row: str, seq: int): Set[str] =
     if (seq == 2) Set("exact")
-    else if (row == batch or row == update)
-      Set("exact", "changed_confirmation", "changed_file", "foreign_run", "other_step", "not_fresh", "budget_one")
+    else if (row == batch or row == update) {
+      val common = Set("exact", "changed_confirmation", "changed_file", "foreign_run", "other_step", "not_fresh", "budget_one")
+      if (row == update) common.union(Set("other_reader_account")) else common
+    }
     else if (row == draft or row == send)
       Set("exact", "changed_confirmation", "changed_file", "foreign_run", "other_step",
           "not_fresh", "budget_one", "long_mail_budget")
@@ -349,7 +356,7 @@ module selection {
     accepts implies and {
       rightArm, g.operation == saved, g.account == "saved",
       if (saved == wrike) g.readerAccount == "reader" and g.readerRight == "tasks.list"
-      else if (saved == update) g.readerAccount == "reader" and g.readerRight == "emails.get"
+      else if (saved == update) Set("reader", "other-reader").contains(g.readerAccount) and g.readerRight == "emails.get"
       else if (saved == ocr) g.readerAccount == "reader" and g.readerRight == "operations.get"
       else g.readerAccount == "" and g.readerRight == "",
       g.readPath == (if (Set(batch, update).contains(saved)) "input" else ""),
@@ -362,11 +369,24 @@ module selection {
     }
   }
 
+  val readerBindingSafe = {
+    val substituted = saved == update and inp.selector == update and inp.variant == "other_reader_account"
+    if (substituted) and {
+      observed.parseKind == "Ok", observed.structural == "Matched",
+      observed.grant.readerAccount == "other-reader", observed.grant.readerRight == "emails.get",
+      if (inp.op == "host") observed.binding == "Refused" else observed.binding == "",
+      observed.preparation == "", observed.guardResult == "", observed.workerEntries == 0,
+    } else true
+  }
+
   val safe = and {
-    loweringSafe, acceptedOperands,
+    loweringSafe, acceptedOperands, readerBindingSafe,
     if (observed.parseKind == "Usage") observed.grant.arm == "None" and observed.structural == "" else true,
     if (inp.op == "guard") (observed.guardResult == "Accepted") == (inp.variant == "exact") else true,
     if (inp.op == "host" and observed.remainingMs <= 1) observed.workerEntries == 0 and observed.budgetMs == 0 else true,
+    if (observed.binding == "Refused") observed.preparation == "" and observed.workerEntries == 0 else true,
+    if (saved == update and (observed.binding == "Accepted" or observed.guardResult == "Accepted"))
+      observed.grant.readerAccount == "reader" else true,
     observed.workerEntries >= 0 and observed.workerEntries <= 1,
     (observed.workerEntries == 1) == (observed.preparation == "Prepared"),
     if (observed.workerEntries > 0) observed.parseKind == "Ok" and observed.structural == "Matched"
@@ -393,6 +413,10 @@ module selection {
     .then(selectRow(selectionInput(update, "native", "saved", 1)))
     .then(probe(probeInput("selector", update, update, "exact", 1))).expect(safe and observed.structural == "Matched")
     .then(probe(probeInput("selector", update, update, "wrong_reader_right", 1))).expect(safe and not(noSecondaryMatch))
+    .then(probe(probeInput("selector", update, update, "other_reader_account", 1)))
+    .expect(safe and observed.structural == "Matched" and observed.binding == "")
+    .then(probe(probeInput("host", update, update, "other_reader_account", 1)))
+    .expect(safe and observed.structural == "Matched" and observed.binding == "Refused" and observed.workerEntries == 0)
 
   run ticket_run = init
     .then(selectRow(selectionInput(wrike, "native", "saved", 1)))

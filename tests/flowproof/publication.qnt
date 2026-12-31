@@ -14,7 +14,7 @@ module publication {
   pure val resultSync = "after_result_sync"
 
   type Input = { op: str, family: str, contender: str, seconds: int, confirmation: str,
-                 reply: str, barrier: str, reader: str }
+                 reply: str, barrier: str, reader: str, isolatedStatus: bool }
   type Key = { owner: str, ordinal: int, serial: str, wave: int, item: int }
   type Journal = { started: bool, literalReceipt: bool, followingReceipt: bool,
                    activeKey: Key, staged: bool, receiptKey: Key, disposition: str,
@@ -33,7 +33,7 @@ module publication {
   type Transition = { nextState: State, nextReply: Reply }
 
   pure val noInput: Input = { op: "init", family: "", contender: "", seconds: 0,
-    confirmation: "", reply: "", barrier: "", reader: "" }
+    confirmation: "", reply: "", barrier: "", reader: "", isolatedStatus: false }
   pure val noKey: Key = { owner: "", ordinal: 0, serial: "", wave: 0, item: 0 }
   pure val journalEmpty: Journal = { started: false, literalReceipt: false, followingReceipt: false,
     activeKey: noKey, staged: false, receiptKey: noKey, disposition: "", nativeOutput: "",
@@ -200,10 +200,15 @@ module publication {
 
   pure def statusView(s: State, seconds: int): Reply = {
     val ev = s.evidence
-    val familyState = if (s.claim.owner == "" and not(freshAt(seconds)) and Set(wrike, draft).contains(s.family))
-      "expired" else ev.familyState
-    val code = if (s.family == draft) 0 else if (familyState == "outcome_unknown") 4
-      else if (familyState == "expired") 3 else 0
+    val familyState = if (s.claim.owner != "") ev.familyState
+      else if (s.family == draft and seconds < 0) "unavailable"
+      else if (s.family == draft and seconds >= 300) "expired"
+      else if (s.family == wrike and not(freshAt(seconds))) "expired"
+      else ev.familyState
+    // Gmail's unavailable tag denotes intent.Unavailable. The CLI emits an
+    // error and exits 3 without emitting a JSON status for that result.
+    val code = if (familyState == "unavailable") 3 else if (s.family == draft) 0
+      else if (familyState == "outcome_unknown") 4 else if (familyState == "expired") 3 else 0
     { ...noReply, exitCode: code, decision: "status", familyState: familyState,
       statusExit: code, firstId: ev.firstId, secondId: ev.secondId, slots: ev.slots }
   }
@@ -321,10 +326,17 @@ module publication {
     },
   }
 
+  // Expired Gmail status discards .body-v1. Use an independently created
+  // unused approval for a nonzero Gmail status clock before any claim.
+  action statusAt(seconds: int): bool = {
+    val isolated = st.family == draft and st.claim.owner == "" and seconds != 0
+    act({ ...observeInput("family_status", "", seconds, "", ""), isolatedStatus: isolated })
+  }
+
   action chooseObservation = any {
     {
       nondet seconds = (if (st.claim.owner == "") times else Set(0)).oneOf()
-      act(observeInput("family_status", "", seconds, "", ""))
+      statusAt(seconds)
     },
     {
       nondet op = Set("workflow_status", "restart").oneOf()
@@ -371,8 +383,31 @@ module publication {
     else true,
   }
 
+  val familyStatusSafe =
+    if (inp.op == "family_status") and {
+      answer.exitCode == answer.statusExit, answer.decision == "status",
+      inp.isolatedStatus == (st.family == draft and st.claim.owner == "" and inp.seconds != 0),
+      if (st.claim.owner != "") and {
+        answer.familyState == st.evidence.familyState,
+        answer.firstId == st.evidence.firstId, answer.secondId == st.evidence.secondId,
+        answer.slots == st.evidence.slots,
+        answer.statusExit == (if (st.family != draft and answer.familyState == "outcome_unknown") 4 else 0),
+      } else and {
+        times.contains(inp.seconds), answer.firstId == "", answer.secondId == "", answer.slots == 0,
+        if (st.family == draft) and {
+          if (inp.seconds == -1) answer.familyState == "unavailable" and answer.statusExit == 3
+          else if (inp.seconds == 300) answer.familyState == "expired" and answer.statusExit == 0
+          else answer.familyState == "ready" and answer.statusExit == 0,
+        } else if (st.family == wrike) and {
+          if (Set(-1, 300).contains(inp.seconds)) answer.familyState == "expired" and answer.statusExit == 3
+          else answer.familyState == "planned" and answer.statusExit == 0,
+        } else Set(batch, update).contains(st.family) and answer.familyState == "planned" and answer.statusExit == 0,
+      },
+    } else not(inp.isolatedStatus)
+
   val safe = and {
     st.approved == families.contains(st.family),
+    familyStatusSafe,
     (st.claim.owner == "") == (st.claim.key == noKey),
     if (st.claim.owner == "") not(st.claim.exact) and st.wire.requests == 0 and
       Set("", "ready", "planned").contains(st.evidence.familyState)
@@ -466,11 +501,15 @@ module publication {
   action approveWrike = act(approvalInput(wrike, ""))
   action approveBatch = act(approvalInput(batch, ""))
   action approveDraft = act(approvalInput(draft, ""))
-  action statusAtIssue = act(observeInput("family_status", "", 0, "", ""))
+  action statusAtIssue = statusAt(0)
   action attemptB = act(invokeInput("attempt", "B", 0, "exact", "", "", ""))
   action resumeA = act(invokeInput("resume", "A", 0, "exact", "", "", ""))
 
   run claim_run = init.then(approveWrike)
+    .then(statusAt(-1)).expect(safe and answer.familyState == "expired" and answer.statusExit == 3)
+    .then(statusAtIssue).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAt(299)).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAt(300)).expect(safe and answer.familyState == "expired" and answer.statusExit == 3)
     .then(act(invokeInput("attempt", "A", 0, "exact", "", "after_claim", "")))
     .expect(safe and answer.exitCode == 42 and st.wire.requests == 0 and st.claim.key == st.journalA.activeKey)
     .then(statusAtIssue).expect(safe and answer.statusExit == 4 and answer.familyState == "outcome_unknown")
@@ -491,6 +530,10 @@ module publication {
     .then(resumeA).expect(safe and not(noPendingCommit))
 
   run staged_run = init.then(approveBatch)
+    .then(statusAt(-1)).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAtIssue).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAt(299)).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAt(300)).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
     .then(act(invokeInput("attempt", "A", 0, "exact", "full_202", resultSync, "")))
     .expect(safe and answer.exitCode == 42 and st.journalA.activeKey == st.claim.key and st.journalA.staged)
     .then(statusAtIssue).expect(safe and answer.statusExit == 0 and answer.familyState == "accepted_pending")
@@ -510,11 +553,19 @@ module publication {
     .then(resumeA).expect(safe and not(noPartialEvidence))
 
   run stale_run = init.then(act(approvalInput(update, "original")))
+    .then(statusAt(-1)).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAtIssue).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAt(299)).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
+    .then(statusAt(300)).expect(safe and answer.familyState == "planned" and answer.statusExit == 0)
     .then(act(invokeInput("attempt", "A", 0, "exact", "", "", "changed")))
     .expect(safe and answer.exitCode == 1 and st.wire.liveGets == 1)
     .then(statusAtIssue).expect(safe and not(noStaleRead))
 
   run draft_run = init.then(approveDraft)
+    .then(statusAt(-1)).expect(safe and inp.isolatedStatus and answer.familyState == "unavailable" and answer.statusExit == 3)
+    .then(statusAtIssue).expect(safe and not(inp.isolatedStatus) and answer.familyState == "ready" and answer.statusExit == 0)
+    .then(statusAt(299)).expect(safe and inp.isolatedStatus and answer.familyState == "ready" and answer.statusExit == 0)
+    .then(statusAt(300)).expect(safe and inp.isolatedStatus and answer.familyState == "expired" and answer.statusExit == 0)
     .then(act(invokeInput("attempt", "A", 0, "exact", "", "draft_dial", "")))
     .expect(safe and answer.exitCode == 42 and st.claim.key == st.journalA.activeKey)
     .then(statusAtIssue).expect(safe and answer.statusExit == 0 and answer.familyState == "outcome_unknown")
