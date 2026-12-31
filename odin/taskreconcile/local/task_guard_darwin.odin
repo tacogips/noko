@@ -225,7 +225,7 @@ revalidate_live_guard :: proc(db: ^Db, owner: Run_Owner, row: Task_Row, observat
 	matched := one_integer(db, `SELECT json_extract(payload_json,'$.policyInterrupt') IS ?4 FROM work_evidence
 		WHERE task_id=?1 AND session_id=?2 AND json_extract(payload_json,'$.attemptId') IS ?3
 		AND json_extract(payload_json,'$.kind') IS 'workflow'`, {owner.task, owner.session, owner.attempt, pin}) or_return
-	if matched != 1 || !verify_guard_prefix(db, owner, progress.ordinal) {return {}, false}
+	if matched != 1 || !verify_guard_prefix(db, owner, progress.ordinal, MAX_DESCENDANTS + 1) {return {}, false}
 	task := tc.json_parse(row.payload, db.allocator) or_return
 	attempt, found := latest_attempt(db, owner.task) or_return
 	if !found || attempt.id != owner.attempt || attempt.session != owner.session ||
@@ -261,10 +261,10 @@ revalidate_live_guard :: proc(db: ^Db, owner: Run_Owner, row: Task_Row, observat
 }
 
 @(private)
-verify_guard_prefix :: proc(db: ^Db, owner: Run_Owner, expected: u64) -> bool {
+verify_guard_prefix :: proc(db: ^Db, owner: Run_Owner, expected: u64, session_limit := tc.MAX_STEP_VISITS + 1) -> bool {
 	sessions := text_rows(db, "SELECT session_id FROM workflow_runtime_snapshots WHERE root_session_id=?1 ORDER BY session_id",
-		{owner.session}, MAX_DESCENDANTS + 1) or_return
-	if len(sessions) == 0 || len(sessions) > MAX_DESCENDANTS + 1 {return false}
+		{owner.session}, session_limit) or_return
+	if len(sessions) == 0 {return false}
 	root_found := false
 	total: u64
 	for id in sessions {

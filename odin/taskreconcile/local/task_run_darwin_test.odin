@@ -537,10 +537,11 @@ run_policy_report_gate_order_and_store_reopen :: proc(t: ^testing.T) {
 	defer virtual.arena_destroy(&arena_storage)
 	context.allocator = virtual.arena_allocator(&arena_storage)
 
-	for fixture in ([]struct{second, third, task_state: string, ambiguous: bool}{
-		{"accepted", "accepted", "succeeded", false},
-		{"accepted", "rejected", "needsDecision", false},
-		{"accepted", "accepted", "needsDecision", true},
+	for fixture in ([]struct{third, task_state: string, ambiguous, human: bool}{
+		{"accepted", "succeeded", false, false},
+		{"accepted", "needsDecision", false, true},
+		{"rejected", "needsDecision", false, false},
+		{"accepted", "needsDecision", true, false},
 	}) {
 		f := fixture_open(t)
 		defer fixture_close(f)
@@ -548,6 +549,9 @@ run_policy_report_gate_order_and_store_reopen :: proc(t: ^testing.T) {
 		policy_fixture_task(t, db, "{}", `{"gates":[
 			{"id":"a","stepId":"one","required":true},{"id":"b","stepId":"one","required":true}],
 			"verification":[],"acceptance":[],"requiresHumanAccept":false}`)
+		if fixture.human {
+			execute_one(t, db, "UPDATE work_tasks SET payload_json=json_set(payload_json,'$.completion.requiresHumanAccept',json('true')) WHERE id='done'")
+		}
 		owner, failure := run_admit(db, request(t, db, "done", "projection", TTL_NANOS), NOW)
 		if !testing.expect(t, failure == "", failure) {return}
 		deliver_fixture(t, db, owner, NOW)
@@ -557,7 +561,7 @@ run_policy_report_gate_order_and_store_reopen :: proc(t: ^testing.T) {
 			writer := Db{allocator = context.allocator}
 			defer db_close(&writer)
 			testing.expect(t, db_open(&writer, db, OPEN_READWRITE))
-			for evidence in ([][3]string{{"z-first", "a", "rejected"}, {"y-second", "b", fixture.second}, {"a-last", "a", fixture.third}}) {
+			for evidence in ([][3]string{{"z-first", "a", "rejected"}, {"y-second", "b", "accepted"}, {"a-last", "a", fixture.third}}) {
 				testing.expect(t, run(&writer, `INSERT INTO work_evidence VALUES(?1,?2,?3,
 					json_object('kind','gate','payload',json_object('gateId',?4,'stepId','one',
 					'stepExecutionId','first','decision',?5,'blockingFindingCount',0)))`,
@@ -579,8 +583,12 @@ run_policy_report_gate_order_and_store_reopen :: proc(t: ^testing.T) {
 		if fixture.task_state == "needsDecision" {
 			before := settlement_rows(t, db)
 			testing.expect_value(t, decide_task(db, {task = "done", principal = "operator", decision_id = "gate-consent",
-				expected = 3, choice = .Accept}, NOW), "completion is not satisfied")
-			testing.expect_value(t, settlement_rows(t, db), before)
+				expected = 3, choice = .Accept}, NOW), "" if fixture.human else "completion is not satisfied")
+			if fixture.human {
+				testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_tasks WHERE id='done' AND state='succeeded' AND version=4 AND fence=2"), 1)
+			} else {
+				testing.expect_value(t, settlement_rows(t, db), before)
+			}
 		}
 	}
 }
@@ -692,7 +700,8 @@ run_policy_convergence_only_rerun_counts_every_judgment :: proc(t: ^testing.T) {
 		f := fixture_open(t)
 		defer fixture_close(f)
 		db := f.database
-		policy_fixture_task(t, db, `{"onViolation":"warn","convergence":{"maxGateVisits":1}}`, HUMAN_COMPLETION)
+		policy_fixture_task(t, db, `{"onViolation":"warn","convergence":{"maxGateVisits":1}}`,
+			`{"gates":[{"id":"g","stepId":"one","required":true}],"verification":[],"acceptance":[],"requiresHumanAccept":true}`)
 		owner, failure := run_admit(db, request(t, db, "done", "converge", TTL_NANOS), NOW)
 		if !testing.expect(t, failure == "", failure) {return}
 		deliver_fixture(t, db, owner, NOW)
