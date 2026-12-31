@@ -582,6 +582,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		hide_passkey(sh)
 		return {action = .Close}
 	case .Quit:
+		appservice.desktop_owner_stop(sh.owner)
 		hide_passkey(sh)
 		return {action = .Quit}
 	}

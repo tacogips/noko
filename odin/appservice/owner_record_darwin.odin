@@ -86,5 +86,5 @@ record_decode :: proc(image: ^[RECORD_SIZE]u8, kind: u8) -> (r: Rendezvous, ok: 
 @(private)
 open_live :: proc(expiry: i64) -> bool {
 	now := time.tick_now()._nsec
-	return expiry > now && u64(expiry) - u64(now) <= u64(OPEN_LIMIT)
+	return now >= 0 && expiry > now && u64(expiry) - u64(now) <= u64(OPEN_LIMIT)
 }

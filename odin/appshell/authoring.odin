@@ -30,7 +30,7 @@ view_author_panel :: proc(v: ^View, request: Author_Panel, a: mem.Allocator) -> 
 
 view_post_authoring :: proc(v: ^View, verb: u8, key: u64, text: string) -> (u64, bool) {
 	if !view_current(v) {return 0, false}
-	ticket, ok := appmodel.hub_post_authoring(v.shell.model.hub, v.section, verb, key, text)
+	ticket, ok := appmodel.hub_post_authoring(v.shell.model.hub, v.section, verb, key, text, v.selection)
 	if !ok {v.shell.refused += {v.section}}
 	return ticket, ok
 }

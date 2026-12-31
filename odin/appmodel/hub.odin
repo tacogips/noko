@@ -195,12 +195,13 @@ push_outcome :: proc(h: ^Hub, action: Action, code: u8, desktop := Desktop_Outco
 
 // False when there is no room or after hub_stop: an accepted action always gets
 // one outcome.
-hub_post :: proc(h: ^Hub, section: int, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
+hub_post :: proc(h: ^Hub, section: int, verb: u8, key: u64, expected := Desktop_Stamp{}) -> (ticket: u64, ok: bool) {
 	if section < 0 || section >= h.count {return 0, false}
 	{
 		sync.mutex_lock(&h.mutex)
 		defer sync.mutex_unlock(&h.mutex)
-		if h.stopped || h.next_ticket == max(u64) {return 0, false}
+		stamp := desktop_observe(h.env.desktop)
+		if h.stopped || h.next_ticket == max(u64) || (expected != {} && stamp != expected) {return 0, false}
 		used := h.queued + h.running + h.outcome_count
 		when MUTANT == "queue_room" {
 			used = h.queued
@@ -208,7 +209,7 @@ hub_post :: proc(h: ^Hub, section: int, verb: u8, key: u64) -> (ticket: u64, ok:
 		if used >= h.room || h.queued >= MAX_ACTIONS {return 0, false}
 		h.next_ticket += 1
 		ticket = h.next_ticket
-		h.queue[(h.queue_first + h.queued) % MAX_ACTIONS] = {ticket = ticket, section = section, verb = verb, key = key, selection = desktop_observe(h.env.desktop)}
+		h.queue[(h.queue_first + h.queued) % MAX_ACTIONS] = {ticket = ticket, section = section, verb = verb, key = key, selection = stamp}
 		h.queued += 1
 	}
 	appservice.signal_notify(&h.signal)

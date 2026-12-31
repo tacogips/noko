@@ -107,7 +107,8 @@ read_complete :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft, 
 act_on :: proc(w: ^Worker, h: ^Hub, action: Action, signal: ^appservice.Signal) {
 	code := CODE_UNSUPPORTED
 	i := action.section
-	if h.env.desktop != nil && (action.selection == {} || action.selection != desktop_observe(h.env.desktop)) {
+	if h.env.desktop != nil && (action.selection == {} || action.selection != h.worker_selection ||
+	   action.selection != desktop_observe(h.env.desktop)) {
 		hub_finish_action(h, action, CODE_STOPPED, {state = .Stale} if action.desktop != {} else Desktop_Outcome{})
 		return
 	}
@@ -141,6 +142,7 @@ hub_run :: proc(data: rawptr, signal: ^appservice.Signal) -> string {
 		stamp := desktop_observe(h.env.desktop)
 		if stamp != h.worker_selection {
 			h.worker_selection = stamp
+			hub_invalidate_selection(h)
 			for i in 0 ..< h.count {
 				if i in w.open {
 					if reset := h.sources[i].selection_changed; reset != nil {

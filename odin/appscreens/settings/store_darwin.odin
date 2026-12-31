@@ -161,6 +161,13 @@ Desktop_Settings :: struct {
 	runtime: ^appmodel.Desktop_Runtime,
 }
 
+// The native Settings desktop_act binding can recover the reader from its
+// wrapped Source state during Process composition.
+@(private)
+desktop_settings_reader :: proc(state: rawptr) -> ^Reader {
+	return (^Desktop_Settings)(state).reader
+}
+
 @(private = "file")
 desktop_settings_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 	r, ok := source_open(env, a)
@@ -176,7 +183,7 @@ desktop_settings_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, b
 
 @(private = "file")
 desktop_settings_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	return source_read((^Desktop_Settings)(state).reader, full, stop, draft, problem)
+	return source_read(desktop_settings_reader(state), full, stop, draft, problem)
 }
 
 @(private = "file")
@@ -218,7 +225,7 @@ profile_action :: proc(data: rawptr) -> bool {
 // generation changes. Keep the profile-create readback and fence counters.
 @(private = "file")
 native_selection_changed :: proc(state: rawptr) {
-	r := (^Desktop_Settings)(state).reader
+	r := desktop_settings_reader(state)
 	connection_cancel(r.connections, true)
 	r.target = {}
 	r.last.catalog_revision = -1 // force a publication with a fresh reader fence

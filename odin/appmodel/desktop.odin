@@ -143,7 +143,7 @@ hub_post_desktop :: proc(h: ^Hub, section: int, key: Desktop_Key, value: []u8 = 
 	{
 		sync.mutex_lock(&h.mutex)
 		defer sync.mutex_unlock(&h.mutex)
-		if h.stopped || h.next_ticket == max(u64) ||
+		if h.stopped || h.next_ticket == max(u64) || key.stamp != desktop_observe(h.env.desktop) ||
 		   h.queued + h.running + h.outcome_count >= h.room ||
 		   (len(input) != 0 && h.desktop_input.data != nil) {return 0, false}
 		action := Action{ticket = h.next_ticket + 1, section = section, verb = key.verb, key = key.target, desktop = key, selection = key.stamp}
@@ -169,7 +169,8 @@ hub_take_desktop :: proc(h: ^Hub, action: Action) -> []u8 {
 	if h == nil || action.ticket == 0 || action.desktop.stamp != desktop_observe(h.env.desktop) {return nil}
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
-	if h.desktop_input.action != action || h.desktop_running != action.ticket {return nil}
+	if h.desktop_input.action != action || h.desktop_running != action.ticket ||
+	   action.desktop.stamp != desktop_observe(h.env.desktop) {return nil}
 	data := h.desktop_input.data
 	h.desktop_input = {}
 	return data
@@ -179,4 +180,14 @@ hub_release_desktop :: proc(h: ^Hub, data: []u8) {
 	if len(data) == 0 {return}
 	mem.zero_explicit(raw_data(data), len(data))
 	delete(data, h.allocator)
+}
+
+// The shell calls this as soon as it observes retirement. An input that
+// already moved belongs to its Source, which still has to check admission.
+hub_invalidate_selection :: proc(h: ^Hub) {
+	sync.mutex_lock(&h.mutex)
+	defer sync.mutex_unlock(&h.mutex)
+	stamp := desktop_observe(h.env.desktop)
+	if h.desktop_input.action.selection != stamp {desktop_input_clear(h)}
+	if h.author_input.action.selection != stamp {author_input_clear(h)}
 }

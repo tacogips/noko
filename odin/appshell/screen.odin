@@ -108,7 +108,7 @@ view_acted :: proc(v: ^View) -> u64 {
 // active, the shell draws one more frame, whose Shown lets the screen ask again.
 view_post :: proc(v: ^View, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
 	if !view_current(v) {return 0, false}
-	ticket, ok = appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
+	ticket, ok = appmodel.hub_post(v.shell.model.hub, v.section, verb, key, v.selection)
 	if !ok {v.shell.refused += {v.section}}
 	return
 }

@@ -121,6 +121,11 @@ choose_path :: proc(file: bool, a: mem.Allocator) -> (string, bool) {
 	if intrinsics.objc_send(NS.Integer, panel, "runModal") != 1 {return "", false}
 	url := intrinsics.objc_send(Desk_Obj, panel, "URL")
 	if url == nil || !intrinsics.objc_send(bool, url, "isFileURL") {return "", false}
+	host := intrinsics.objc_send(Desk_Obj, url, "host")
+	if host != nil {
+		bytes := intrinsics.objc_send(cstring, host, "UTF8String")
+		if bytes == nil || (string(bytes) != "" && string(bytes) != "localhost") {return "", false}
+	}
 	path := intrinsics.objc_send(cstring, url, "fileSystemRepresentation")
 	if path == nil {return "", false}
 	text := string(path)

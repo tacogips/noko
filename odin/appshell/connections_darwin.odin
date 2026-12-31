@@ -24,7 +24,7 @@ connection_services :: proc(v: ^View) -> rawptr {
 
 connection_post :: proc(v: ^View, verb: u8, key: u64, handle: []u8) -> (u64, bool) {
 	if !view_current(v) {return 0, false}
-	ticket, ok := appmodel.hub_post_value(v.shell.model.hub, v.section, verb, key, handle)
+	ticket, ok := appmodel.hub_post_value(v.shell.model.hub, v.section, verb, key, handle, v.selection)
 	if !ok {v.shell.refused += {v.section}}
 	return ticket, ok
 }

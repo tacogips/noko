@@ -35,6 +35,7 @@ shell_selection :: proc(sh: ^Shell) -> bool {
 	stamp := appmodel.desktop_observe(runtime)
 	if stamp == sh.selection {return false}
 	sh.selection = stamp
+	appmodel.hub_invalidate_selection(sh.model.hub)
 	drop_content(sh)
 	cancel_passkey(sh)
 	for i in 0 ..< sh.count {send_event(sh, i, {kind = .Hidden})}
