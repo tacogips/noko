@@ -17,10 +17,13 @@ import "spec"
 
 @(private = "file")
 account_fixture_submit :: proc(t: ^testing.T, env: ^sa.Env, root: posix.FD, args: []string,
-                               policy: string, access, refresh: secret.Secret, proof: Account_Proof) -> int {
+                               policy: string, access, refresh: secret.Secret, proof: Account_Proof,
+                               expected_output := "", uppercase_signature := false) -> int {
+	// The account packet uses lowercase hex, unlike X URL percent escapes.
+	alphabet := "0123456789ABCDEF" if uppercase_signature else "0123456789abcdef"
 	sig: [128]u8
 	for byte, i in proof.signature {
-		sig[2*i], sig[2*i+1] = HEX[byte >> 4], HEX[byte & 15]
+		sig[2*i], sig[2*i+1] = alphabet[byte >> 4], alphabet[byte & 15]
 	}
 	data: [4096]u8
 	packet := fmt.bprintf(data[:], "{{\"policy\":\"%s\",\"access-token\":\"%s\",\"refresh-token\":\"%s\",\"expires-at\":\"%d\",\"valid-until\":\"%d\",\"signature\":\"%s\"}}",
@@ -34,7 +37,21 @@ account_fixture_submit :: proc(t: ^testing.T, env: ^sa.Env, root: posix.FD, args
 	out: [256]u8
 	code, n := account_auth_at(env, args, root, pipes[0], out[:], context.allocator)
 	testing.expect(t, n > 0 && !strings.contains(string(out[:n]), "synthetic-token"))
+	if expected_output != "" {testing.expect_value(t, string(out[:n]), expected_output)}
 	return code
+}
+
+@(test)
+x_account_private_login_requires_authorization :: proc(t: ^testing.T) {
+	args := [?]string{"login", "--role", "writer", "--account", "fixture"}
+	out: [256]u8
+	env := sa.Env{
+		gate = {live = proc(_: rawptr) -> bool {return false}, active = proc(_: rawptr) -> bool {return true},
+			deadline = time.tick_add(time.tick_now(), 30*time.Second)},
+	}
+	code, n := account_auth_at(&env, args[:], -1, -1, out[:], context.allocator)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, string(out[:n]), "authorization required\n")
 }
 
 @(test)
@@ -99,8 +116,20 @@ x_account_private_login_refresh_and_revoke :: proc(t: ^testing.T) {
 	proof := Account_Proof{expires_at = 1300, valid_until = 1150}
 	seal := account_attestation_digest(.Login, canonical, {}, one, refresh, proof)
 	ed25519.sign(&key, seal[:], proof.signature[:])
-	testing.expect_value(t, account_fixture_submit(t, &env, dir, login[:], canonical, two, refresh, proof), 1)
-	if !testing.expect_value(t, account_fixture_submit(t, &env, dir, login[:], canonical, one, refresh, proof), 0) {return}
+	testing.expect_value(t, account_fixture_submit(t, &env, -1, login[:], canonical, one, refresh, proof,
+	                                               "private X verifier unavailable\n"), 1)
+	refused_output: [256]u8
+	refused_code, refused_n := account_auth_at(&env, login[:], dir, dir, refused_output[:], context.allocator)
+	testing.expect_value(t, refused_code, 2)
+	testing.expect_value(t, string(refused_output[:refused_n]), "private X input required\n")
+	testing.expect_value(t, account_fixture_submit(t, &env, dir, login[:], canonical, one, refresh, proof,
+	                                               "invalid\n", uppercase_signature = true), 2)
+	testing.expect_value(t, account_fixture_submit(t, &env, dir, login[:], canonical, two, refresh, proof, "conflict\n"), 1)
+	absent, rejected := sa.observe(&env, .X_Writer, "fixture")
+	defer auth.summary_destroy(&absent)
+	testing.expect_value(t, rejected, auth.Status.Absent)
+	if !testing.expect_value(t, account_fixture_submit(t, &env, dir, login[:], canonical, one, refresh, proof,
+	                                                   "ok\n"), 0) {return}
 	before, observed := sa.observe(&env, .X_Writer, "fixture")
 	defer auth.summary_destroy(&before)
 	if !testing.expect_value(t, observed, auth.Status.Ok) {return}
