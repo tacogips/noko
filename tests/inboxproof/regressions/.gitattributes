@@ -1,0 +1,5 @@
+# The reviewed SHA-256 values cover the original ITF bytes and every log terminator.
+/v1/** -text
+/v1/transcripts/*.log.baseline whitespace=-blank-at-eof
+# The original Odin compiler diagnostics include trailing spaces in source excerpts.
+/v1/transcripts/iprun1-original.log.baseline whitespace=-blank-at-eof,-blank-at-eol

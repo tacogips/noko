@@ -1,0 +1,390 @@
+<checkout>/odin/webhost/bootstrap_test.odin(20:2) Warning: Declaration of 'reader' may cause a stack overflow due to its type 'Editor' having a size of 2858296 bytes 
+	reader := Editor{grant = {profile = "team"}} 
+	^~~~~^ 
+<checkout>/odin/researchcli/run_darwin_test.odin(178:14) Warning: 'rival_fixture' may still refer to the stack memory of the local variable 'f' after the procedure returns 
+	rival_test, rival_fixture, rival_runs = t, &f, 0 
+	            ^~~~~~~~~~~~^ 
+	Suggestion: Clear it before the procedure returns, e.g. 'defer rival_fixture = nil' 
+<checkout>/odin/runhost/catalog_edges_darwin_test.odin(245:49) Warning: itoa is deprecated: Use strconv.write_int() instead 
+	... strconv.itoa(id_buf[:], int(run_id)), EDGE_TOKEN_W, &f, grant,  ... 
+	            ^~~^ 
+<checkout>/odin/runhost/catalog_edges_darwin_test.odin(261:48) Warning: itoa is deprecated: Use strconv.write_int() instead 
+	... strconv.itoa(id_buf[:], EDGE_FIRST_RUN + len(wrong)), EDGE_TOKE ... 
+	            ^~~^ 
+<checkout>/odin/researchcli/run_darwin_test.odin(250:14) Warning: 'rival_fixture' may still refer to the stack memory of the local variable 'f' after the procedure returns 
+	... val_test, rival_fixture, rival_runs, rival_version = t, &f, 0, 0 
+	              ^~~~~~~~~~~~^ 
+	Suggestion: Clear it before the procedure returns, e.g. 'defer rival_fixture = nil' 
+<checkout>/odin/publicturns/publicturns_test.odin(305:3) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/runhost/catalog_edges_darwin_test.odin(275:58) Warning: itoa is deprecated: Use strconv.write_int() instead 
+	... strconv.itoa(mon_buf[:], int(mon_id)), "--catalog-snapshot", ED ... 
+	            ^~~^ 
+<checkout>/odin/publicturns/publicturns_test.odin(316:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/cmd/noko/events_agents_darwin_test.odin(248:2) Warning: It is unsafe to return 'items' from a procedure, as it may refer to the stack memory of the local variable 'guard' 
+	return 
+	^~~~~^ 
+	The address of 'guard' is taken at <checkout>/odin/cmd/noko/events_agents_darwin_test.odin(247:83) 
+	The call to 'ees_process' at <checkout>/odin/cmd/noko/events_agents_darwin_test.odin(247:19) returns its parameter 'guard' in its result 'items' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(351:3) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/cachecli/run_darwin_test.odin(308:3) Warning: 'refusal.inner' may still refer to the stack memory of the local variable 'arena' after the procedure returns 
+	refusal.inner = allocator 
+	^~~~~~^ 
+	The address of 'arena' is taken at <checkout>/odin/cachecli/run_darwin_test.odin(306:44) 
+	The call to 'mem.dynamic_arena_allocator' at <checkout>/odin/cachecli/run_darwin_test.odin(306:15) returns its parameter 'a' in '.data' of its result 
+	Suggestion: Clear it before the procedure returns, e.g. 'defer refusal.inner = {}' 
+<checkout>/odin/runstore/acquire_test.odin(221:2) Warning: Declaration of 'workspace' may cause a stack overflow due to its type 'Workspace' having a size of 499616 bytes 
+	workspace: rs.Workspace 
+	^~~~~~~~^ 
+<checkout>/odin/publicturns/publicturns_test.odin(372:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(439:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(457:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/researchcli/run_darwin_test.odin(372:14) Warning: 'rival_fixture' may still refer to the stack memory of the local variable 'f' after the procedure returns 
+	rival_test, rival_fixture, rival_runs, rival_task = t, &f, 0, 0 
+	            ^~~~~~~~~~~~^ 
+	Suggestion: Clear it before the procedure returns, e.g. 'defer rival_fixture = nil' 
+<checkout>/odin/publicturns/publicturns_test.odin(474:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(486:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(500:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(518:3) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(547:3) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/cmd/noko/events_agents_darwin_test.odin(431:2) Warning: It is unsafe to return 'items' from a procedure, as it may refer to the stack memory of the local variable 'guard' 
+	return 
+	^~~~~^ 
+	The address of 'guard' is taken at <checkout>/odin/cmd/noko/events_agents_darwin_test.odin(430:72) 
+	The call to 'ees_process' at <checkout>/odin/cmd/noko/events_agents_darwin_test.odin(430:19) returns its parameter 'guard' in its result 'items' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(561:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/runhost/catalog_edges_darwin_test.odin(458:49) Warning: itoa is deprecated: Use strconv.write_int() instead 
+	... strconv.itoa(id_buf[:], EDGE_FIRST_RUN + 1000 + at), EDGE_TOKEN ... 
+	            ^~~^ 
+<checkout>/odin/publicturns/publicturns_test.odin(596:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(625:3) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(655:2) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/appservice/appservice_test.odin(746:6) Warning: 'start_in(t, r, service(&p, "one", .Never))' may keep a reference to the stack memory of the local variable 'p' after the procedure returns 
+	if !start_in(t, r, service(&p, "one", .Never)) {return 0, false} 
+	    ^~~~~~~^ 
+	The call to 'service' returns its parameter 'p' in '.data' of its result 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/publicturns/publicturns_test.odin(829:6) Warning: 'rig_reset(&g)' may keep a reference to the stack memory of the local variable 'g' after the procedure returns 
+	rig_reset(&g) 
+	^~~~~~~~^ 
+	The call to 'rig_reset' stores its parameter 'gate' in 'g_rig.gate' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/appservice/appservice_test.odin(1373:6) Warning: 'start_in(t, &c.rig, service(&held, "held", .Never))' may keep a reference to the stack memory of the local variable 'held' after the procedure returns 
+	if !start_in(t, &c.rig, service(&held, "held", .Never)) {return} 
+	    ^~~~~~~^ 
+	The call to 'service' returns its parameter 'p' in '.data' of its result 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+<checkout>/odin/cmd/noko/workflow_transfer_darwin_test.odin(1877:15) Warning: 'discover("/", path, sources, mem.Allocator{held_proc, &held})' may keep a reference to the stack memory of the local variable 'held' after the procedure returns 
+	... ostic = discover("/", path, sources, mem.Allocator{held_proc, & ... 
+	            ^~~~~~~^ 
+	The call to 'discover' stores its parameter 'a' in memory reached through its parameter 'sources' 
+	Suggestion: If this is intended, make it explicit with a conversion to 'rawptr' or 'uintptr', or a 'transmute' 
+ld: warning: ignoring duplicate libraries: '<checkout>/vendor/hako/.raven/libhako_sqlite.a'
+[INFO ] --- [2026-12-31 07:19:41] Starting test runner with 1 thread.
+[INFO ] --- [2026-12-31 07:19:41] The random seed sent to every test is: 432657702633416. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-12-31 07:19:41] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-12-31 07:19:41] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+[INFO ] --- [2026-12-31 07:19:41] Test #0 main.inboxproof_itf_inventory changed state to Running.
+inboxproof inventory reply/named/race_run.itf.json 17
+inboxproof inventory reply/named/repair_run.itf.json 17
+inboxproof inventory reply/named/cancel_run.itf.json 14
+inboxproof inventory reply/named/lost_run.itf.json 16
+inboxproof inventory reply/named/prefix_run.itf.json 18
+inboxproof inventory reply/named/prune_run.itf.json 15
+inboxproof inventory reply/sim/0.itf.json 61
+inboxproof inventory reply/sim/1.itf.json 61
+inboxproof inventory reply/sim/2.itf.json 61
+inboxproof inventory reply/sim/3.itf.json 61
+inboxproof inventory reply/sim/4.itf.json 61
+inboxproof inventory reply/sim/5.itf.json 61
+inboxproof inventory reply/sim/6.itf.json 61
+inboxproof inventory reply/sim/7.itf.json 61
+inboxproof inventory reply/sim/8.itf.json 61
+inboxproof inventory reply/sim/9.itf.json 61
+inboxproof inventory reply/sim/10.itf.json 61
+inboxproof inventory reply/sim/11.itf.json 61
+inboxproof inventory reply/sim/12.itf.json 61
+inboxproof inventory reply/sim/13.itf.json 61
+inboxproof inventory reply/sim/14.itf.json 61
+inboxproof inventory reply/sim/15.itf.json 61
+inboxproof inventory reply/sim/16.itf.json 61
+inboxproof inventory reply/sim/17.itf.json 61
+inboxproof inventory reply/sim/18.itf.json 61
+inboxproof inventory reply/sim/19.itf.json 61
+inboxproof inventory reply/sim/20.itf.json 61
+inboxproof inventory reply/sim/21.itf.json 61
+inboxproof inventory reply/sim/22.itf.json 61
+inboxproof inventory reply/sim/23.itf.json 61
+inboxproof inventory reply/sim/24.itf.json 61
+inboxproof inventory reply/sim/25.itf.json 61
+inboxproof inventory reply/sim/26.itf.json 61
+inboxproof inventory reply/sim/27.itf.json 61
+inboxproof inventory reply/sim/28.itf.json 61
+inboxproof inventory reply/sim/29.itf.json 61
+inboxproof inventory reply/sim/30.itf.json 61
+inboxproof inventory reply/sim/31.itf.json 61
+inboxproof inventory reply/sim/32.itf.json 61
+inboxproof inventory reply/sim/33.itf.json 61
+inboxproof inventory reply/sim/34.itf.json 61
+inboxproof inventory reply/sim/35.itf.json 61
+inboxproof inventory reply/sim/36.itf.json 61
+inboxproof inventory reply/sim/37.itf.json 61
+inboxproof inventory reply/sim/38.itf.json 61
+inboxproof inventory reply/sim/39.itf.json 61
+inboxproof inventory reply/sim/40.itf.json 61
+inboxproof inventory reply/sim/41.itf.json 61
+inboxproof inventory reply/sim/42.itf.json 61
+inboxproof inventory reply/sim/43.itf.json 61
+inboxproof inventory reply/sim/44.itf.json 61
+inboxproof inventory reply/sim/45.itf.json 61
+inboxproof inventory reply/sim/46.itf.json 61
+inboxproof inventory reply/sim/47.itf.json 61
+inboxproof inventory reply/sim/48.itf.json 61
+inboxproof inventory reply/sim/49.itf.json 61
+inboxproof inventory reply/sim/50.itf.json 61
+inboxproof inventory reply/sim/51.itf.json 61
+inboxproof inventory reply/sim/52.itf.json 61
+inboxproof inventory reply/sim/53.itf.json 61
+inboxproof inventory reply/sim/54.itf.json 61
+inboxproof inventory reply/sim/55.itf.json 61
+inboxproof inventory reply/sim/56.itf.json 61
+inboxproof inventory reply/sim/57.itf.json 61
+inboxproof inventory reply/sim/58.itf.json 61
+inboxproof inventory reply/sim/59.itf.json 61
+inboxproof inventory reply/sim/60.itf.json 61
+inboxproof inventory reply/sim/61.itf.json 61
+inboxproof inventory reply/sim/62.itf.json 61
+inboxproof inventory reply/sim/63.itf.json 61
+inboxproof inventory reply/sim/64.itf.json 61
+inboxproof inventory reply/sim/65.itf.json 61
+inboxproof inventory reply/sim/66.itf.json 61
+inboxproof inventory reply/sim/67.itf.json 61
+inboxproof inventory reply/sim/68.itf.json 61
+inboxproof inventory reply/sim/69.itf.json 61
+inboxproof inventory reply/sim/70.itf.json 61
+inboxproof inventory reply/sim/71.itf.json 61
+inboxproof inventory reply/sim/72.itf.json 61
+inboxproof inventory reply/sim/73.itf.json 61
+inboxproof inventory reply/sim/74.itf.json 61
+inboxproof inventory reply/sim/75.itf.json 61
+inboxproof inventory reply/sim/76.itf.json 61
+inboxproof inventory reply/sim/77.itf.json 61
+inboxproof inventory reply/sim/78.itf.json 61
+inboxproof inventory reply/sim/79.itf.json 61
+inboxproof inventory reply/sim/80.itf.json 61
+inboxproof inventory reply/sim/81.itf.json 61
+inboxproof inventory reply/sim/82.itf.json 61
+inboxproof inventory reply/sim/83.itf.json 61
+inboxproof inventory reply/sim/84.itf.json 61
+inboxproof inventory reply/sim/85.itf.json 61
+inboxproof inventory reply/sim/86.itf.json 61
+inboxproof inventory reply/sim/87.itf.json 61
+inboxproof inventory reply/sim/88.itf.json 61
+inboxproof inventory reply/sim/89.itf.json 61
+inboxproof inventory reply/sim/90.itf.json 61
+inboxproof inventory reply/sim/91.itf.json 61
+inboxproof inventory reply/sim/92.itf.json 61
+inboxproof inventory reply/sim/93.itf.json 61
+inboxproof inventory reply/sim/94.itf.json 61
+inboxproof inventory reply/sim/95.itf.json 61
+inboxproof inventory reply/sim/96.itf.json 61
+inboxproof inventory reply/sim/97.itf.json 61
+inboxproof inventory reply/sim/98.itf.json 61
+inboxproof inventory reply/sim/99.itf.json 61
+inboxproof inventory relay/named/fragment_run.itf.json 21
+inboxproof inventory relay/named/pending_run.itf.json 24
+inboxproof inventory relay/named/promotion_run.itf.json 25
+inboxproof inventory relay/named/collision_run.itf.json 18
+inboxproof inventory relay/named/room_run.itf.json 6
+inboxproof inventory relay/sim/0.itf.json 61
+inboxproof inventory relay/sim/1.itf.json 61
+inboxproof inventory relay/sim/2.itf.json 61
+inboxproof inventory relay/sim/3.itf.json 61
+inboxproof inventory relay/sim/4.itf.json 61
+inboxproof inventory relay/sim/5.itf.json 61
+inboxproof inventory relay/sim/6.itf.json 61
+inboxproof inventory relay/sim/7.itf.json 61
+inboxproof inventory relay/sim/8.itf.json 61
+inboxproof inventory relay/sim/9.itf.json 61
+inboxproof inventory relay/sim/10.itf.json 61
+inboxproof inventory relay/sim/11.itf.json 61
+inboxproof inventory relay/sim/12.itf.json 61
+inboxproof inventory relay/sim/13.itf.json 61
+inboxproof inventory relay/sim/14.itf.json 61
+inboxproof inventory relay/sim/15.itf.json 61
+inboxproof inventory relay/sim/16.itf.json 61
+inboxproof inventory relay/sim/17.itf.json 61
+inboxproof inventory relay/sim/18.itf.json 61
+inboxproof inventory relay/sim/19.itf.json 61
+inboxproof inventory relay/sim/20.itf.json 61
+inboxproof inventory relay/sim/21.itf.json 61
+inboxproof inventory relay/sim/22.itf.json 61
+inboxproof inventory relay/sim/23.itf.json 61
+inboxproof inventory relay/sim/24.itf.json 61
+inboxproof inventory relay/sim/25.itf.json 61
+inboxproof inventory relay/sim/26.itf.json 61
+inboxproof inventory relay/sim/27.itf.json 61
+inboxproof inventory relay/sim/28.itf.json 61
+inboxproof inventory relay/sim/29.itf.json 61
+inboxproof inventory relay/sim/30.itf.json 61
+inboxproof inventory relay/sim/31.itf.json 61
+inboxproof inventory relay/sim/32.itf.json 61
+inboxproof inventory relay/sim/33.itf.json 61
+inboxproof inventory relay/sim/34.itf.json 61
+inboxproof inventory relay/sim/35.itf.json 61
+inboxproof inventory relay/sim/36.itf.json 61
+inboxproof inventory relay/sim/37.itf.json 61
+inboxproof inventory relay/sim/38.itf.json 61
+inboxproof inventory relay/sim/39.itf.json 61
+inboxproof inventory relay/sim/40.itf.json 61
+inboxproof inventory relay/sim/41.itf.json 61
+inboxproof inventory relay/sim/42.itf.json 61
+inboxproof inventory relay/sim/43.itf.json 61
+inboxproof inventory relay/sim/44.itf.json 61
+inboxproof inventory relay/sim/45.itf.json 61
+inboxproof inventory relay/sim/46.itf.json 61
+inboxproof inventory relay/sim/47.itf.json 61
+inboxproof inventory relay/sim/48.itf.json 61
+inboxproof inventory relay/sim/49.itf.json 61
+inboxproof inventory relay/sim/50.itf.json 61
+inboxproof inventory relay/sim/51.itf.json 61
+inboxproof inventory relay/sim/52.itf.json 61
+inboxproof inventory relay/sim/53.itf.json 61
+inboxproof inventory relay/sim/54.itf.json 61
+inboxproof inventory relay/sim/55.itf.json 61
+inboxproof inventory relay/sim/56.itf.json 61
+inboxproof inventory relay/sim/57.itf.json 61
+inboxproof inventory relay/sim/58.itf.json 61
+inboxproof inventory relay/sim/59.itf.json 61
+inboxproof inventory relay/sim/60.itf.json 61
+inboxproof inventory relay/sim/61.itf.json 61
+inboxproof inventory relay/sim/62.itf.json 61
+inboxproof inventory relay/sim/63.itf.json 61
+inboxproof inventory relay/sim/64.itf.json 61
+inboxproof inventory relay/sim/65.itf.json 61
+inboxproof inventory relay/sim/66.itf.json 61
+inboxproof inventory relay/sim/67.itf.json 61
+inboxproof inventory relay/sim/68.itf.json 61
+inboxproof inventory relay/sim/69.itf.json 61
+inboxproof inventory relay/sim/70.itf.json 61
+inboxproof inventory relay/sim/71.itf.json 61
+inboxproof inventory relay/sim/72.itf.json 61
+inboxproof inventory relay/sim/73.itf.json 61
+inboxproof inventory relay/sim/74.itf.json 61
+inboxproof inventory relay/sim/75.itf.json 61
+inboxproof inventory relay/sim/76.itf.json 61
+inboxproof inventory relay/sim/77.itf.json 61
+inboxproof inventory relay/sim/78.itf.json 61
+inboxproof inventory relay/sim/79.itf.json 61
+inboxproof inventory relay/sim/80.itf.json 61
+inboxproof inventory relay/sim/81.itf.json 61
+inboxproof inventory relay/sim/82.itf.json 61
+inboxproof inventory relay/sim/83.itf.json 61
+inboxproof inventory relay/sim/84.itf.json 61
+inboxproof inventory relay/sim/85.itf.json 61
+inboxproof inventory relay/sim/86.itf.json 61
+inboxproof inventory relay/sim/87.itf.json 61
+inboxproof inventory relay/sim/88.itf.json 61
+inboxproof inventory relay/sim/89.itf.json 61
+inboxproof inventory relay/sim/90.itf.json 61
+inboxproof inventory relay/sim/91.itf.json 61
+inboxproof inventory relay/sim/92.itf.json 61
+inboxproof inventory relay/sim/93.itf.json 61
+inboxproof inventory relay/sim/94.itf.json 61
+inboxproof inventory relay/sim/95.itf.json 61
+inboxproof inventory relay/sim/96.itf.json 61
+inboxproof inventory relay/sim/97.itf.json 61
+inboxproof inventory relay/sim/98.itf.json 61
+inboxproof inventory relay/sim/99.itf.json 61
+inboxproof inventory complete 211 12391
+[INFO ] --- [2026-12-31 07:19:42] Test #0 main.inboxproof_itf_inventory changed state to Successful.
+[INFO ] --- [2026-12-31 07:19:42] Test #1 main.inboxproof_itf_rejects_invalid_actions changed state to Running.
+[INFO ] --- [2026-12-31 07:19:42] Test #1 main.inboxproof_itf_rejects_invalid_actions changed state to Successful.
+
+Finished 2 tests in 345.645ms. All tests were successful.
+
+[INFO ] --- [2026-12-31 07:19:42] Starting test runner with 1 thread.
+[INFO ] --- [2026-12-31 07:19:42] The random seed sent to every test is: 432658166542500. Set with -define:ODIN_TEST_RANDOM_SEED=n.
+[INFO ] --- [2026-12-31 07:19:42] Memory tracking is enabled. Tests will log their memory usage if there's an issue.
+[INFO ] --- [2026-12-31 07:19:42] < Final Mem/ Total Mem> <  Peak Mem> (#Free/Alloc) :: [package.test_name]
+[INFO ] --- [2026-12-31 07:19:42] Test #0 main.inboxproof_replay changed state to Running.
+chat-test
+inboxproof replay reply/named/race_run.itf.json 17
+chat-test
+inboxproof replay reply/named/repair_run.itf.json 17
+chat-test
+inboxproof replay reply/named/cancel_run.itf.json 14
+chat-test
+inboxproof replay reply/named/lost_run.itf.json 16
+chat-test
+inboxproof replay reply/named/prefix_run.itf.json 18
+chat-test
+[ERROR] --- [2026-12-31 07:19:43] [events_inboxproof_reply_observe_darwin_test.odin:289:inboxproof_reply_compare()] reply/named/prune_run.itf.json row 11 prune field journalSettled expected false actual true
+[ERROR] --- [2026-12-31 07:19:43] [events_inboxproof_darwin_test.odin:372:inboxproof_replay()] inboxproof replay failed at reply/named/prune_run.itf.json
+[INFO ] --- [2026-12-31 07:19:43] Test #0 main.inboxproof_replay changed state to Failed.
+
+Finished 1 test in 1.488016s. The test failed.
+ - main.inboxproof_replay 	reply/named/prune_run.itf.json row 11 prune field journalSettled expected false actual true
+
