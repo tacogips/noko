@@ -529,16 +529,26 @@ def result(request, value):
 
 def main():
     mark("Exec")
-    assert len(sys.argv) == 4 and sys.argv[1] == "app-server"
-    model, mode = sys.argv[2:]
-    home = Path(os.environ["HOME"])
+    if sys.argv[3:] != ["app-server"]:
+        mark("Bad_Args")
+        return 80
+    model, mode = sys.argv[1:3]
     work = root / "work"
-    assert Path.cwd() == work
-    assert home.is_absolute() and home.is_dir() and home.resolve() == home
-    assert home.parent == work / "home"
-    assert os.environ["HOME"] == os.environ["CODEX_HOME"] == os.environ["TMPDIR"]
-    assert set(os.environ) <= {"HOME", "CODEX_HOME", "TMPDIR", "LC_ALL",
-                               "__CF_USER_TEXT_ENCODING"}
+    if Path.cwd() != work or not private_dir(work):
+        mark("Bad_Workdir")
+        return 80
+    # The launcher injects HOME and CODEX_HOME. The shell, Python locale
+    # initialization and Darwin may supply their own bookkeeping entries.
+    env = os.environ
+    home = Path(env.get("HOME", ""))
+    allowed = {"HOME", "CODEX_HOME", "PWD", "SHLVL", "_", "LC_CTYPE",
+               "__CF_USER_TEXT_ENCODING"}
+    if (set(env) - allowed or not home.is_absolute() or home.parent != work / "home"
+            or not env.get("HOME") == env.get("CODEX_HOME") == str(home) or home.resolve() != home
+            or not private_dir(home.parent) or not private_dir(home)):
+        mark("Bad_Environment")
+        return 80
+    mark("Inputs")
     init = receive("initialize")
     assert init["params"]["clientInfo"]["name"] == "miko"
     mark("Initialize")
@@ -578,17 +588,32 @@ def main():
     assert sys.stdin.readline(65537) == ""
     mark("Eof")
 
+def private_dir(path):
+    try:
+        info = path.stat()
+        return path.is_dir() and info.st_uid == os.geteuid() and info.st_mode & 0o777 == 0o700
+    except OSError:
+        return False
+
 signal.alarm(9)
 try:
-    main()
+    status = main()
 except Exception:
+    mark("Rejected")
     sys.exit(80)
+sys.exit(status)
 `
 
 @(private = "file")
-Delivery_Peer_Flag :: enum {Exec, Initialize, Malformed, Initialized, Thread, Turn, Interrupt, Ack, Terminal, Eof}
+Delivery_Peer_Flag :: enum {
+	Wrapper, Exec, Bad_Args, Bad_Workdir, Bad_Environment, Inputs, Initialize, Malformed,
+	Initialized, Thread, Turn, Interrupt, Ack, Terminal, Eof, Rejected,
+}
 @(private = "file")
 Delivery_Peer_Flags :: bit_set[Delivery_Peer_Flag]
+
+@(private = "file")
+DELIVERY_ACTIVE_FLAGS :: Delivery_Peer_Flags{.Wrapper, .Exec, .Inputs, .Initialize, .Initialized, .Thread, .Turn}
 
 @(private = "file")
 delivery_peer_flags :: proc(root: string) -> (flags: Delivery_Peer_Flags) {
@@ -615,13 +640,34 @@ delivery_physical_root :: proc(t: ^testing.T, name: ^[posix.PATH_MAX + 1]u8) -> 
 	                   dir_owned_ok(scratch, true), "watchproof scratch must be private and canonical under TMPDIR") {
 		return ""
 	}
-	return delivery_root(t, name)
+	root := delivery_root(t, name)
+	if root != "" && !delivery_check_mode(t, root, 0o040700) {
+		testing.expect(t, os.remove_all(root) == nil)
+		return ""
+	}
+	return root
+}
+
+@(private = "file")
+delivery_check_mode :: proc(t: ^testing.T, path: string, expected: u32) -> bool {
+	_, _, _, _, uid, mode, ok := launch_file_meta(path)
+	return testing.expect(t, canonical_path_ok(path) && ok && uid == u32(posix.geteuid()) &&
+	                      mode == expected, "fixture path must be canonical and have the required owner and mode")
 }
 
 @(private = "file")
 delivery_private_dir :: proc(t: ^testing.T, path: cstring) -> bool {
 	return testing.expect(t, posix.mkdir(path, transmute(posix.mode_t)u16(0o700)) == .OK,
-	                      "create private delivery directory")
+	                      "create private delivery directory") && delivery_check_mode(t, string(path), 0o040700)
+}
+
+@(private = "file")
+delivery_codesign :: proc(t: ^testing.T, root: string, command: []string, stage: string) -> bool {
+	env := [2]string{fmt.tprintf("HOME=%s", root), "PATH=/usr/bin:/bin"}
+	state, stdout, stderr, err := os.process_exec({command = command, env = env[:], working_dir = root}, context.allocator)
+	defer delete(stdout)
+	defer delete(stderr)
+	return testing.expectf(t, err == nil && state.success, "fixture signature %s failed (exit=%d)", stage, state.exit_code)
 }
 
 @(private = "file")
@@ -642,12 +688,20 @@ delivery_grant :: proc(t: ^testing.T, root: string, malformed: bool) -> (fr.Gran
 	model := fmt.tprintf("fixture-%d", posix.getpid())
 	mode := "malformed" if malformed else "valid"
 	wrapper := fmt.tprintf(`#!/bin/sh
-exec /usr/bin/env -i HOME="$HOME" CODEX_HOME="$CODEX_HOME" TMPDIR="$HOME" LC_ALL=C '%s' -IB "$0.py" "$@" %s %s
+umask 077
+set -C
+: > "${0%%/*}/Wrapper" || exit 80
+exec '%s' -IB "$0.py" %s %s "$@"
 `, quoted, model, mode)
+	source := fmt.tprintf("%s.py", exe)
 	if !delivery_private_dir(t, work) || !delivery_private_dir(t, home) ||
 	   !testing.expect(t, os.write_entire_file_from_string(exe, wrapper, {.Read_User, .Write_User, .Execute_User}) == nil) ||
-	   !testing.expect(t, os.write_entire_file_from_string(fmt.tprintf("%s.py", exe), DELIVERY_PEER,
-	                                                     {.Read_User, .Write_User}) == nil) {return {}, false}
+	   !testing.expect(t, os.write_entire_file_from_string(source, DELIVERY_PEER, {.Read_User, .Write_User}) == nil) ||
+	   !delivery_check_mode(t, source, 0o100600) ||
+	   !delivery_codesign(t, root, {"/usr/bin/codesign", "--verify", "--strict", python}, "interpreter verification") ||
+	   !delivery_codesign(t, root, {"/usr/bin/codesign", "--sign", "-", "--timestamp=none", exe}, "wrapper signing") ||
+	   !delivery_codesign(t, root, {"/usr/bin/codesign", "--verify", "--strict", exe}, "wrapper verification") ||
+	   !delivery_check_mode(t, exe, 0o100700) {return {}, false}
 	return fr.watch_codex_grant(exe, string(work), string(home), model, true, true)
 }
 
@@ -660,12 +714,16 @@ delivery_projection :: proc(s: ^Session, job: ^fr.Job, joined: Watch_Joined, liv
 }
 
 @(private = "file")
-Delivery_Join_Case :: enum {Replace, Expire, Freeze, Uncapped, Malformed, Grant_Refusals}
+Delivery_Join_Case :: enum {Replace, Expire, Freeze, Uncapped, Malformed, Grant_Refusals, Expired_Worker}
 
 @(private = "file")
-delivery_report_peer_failure :: proc(t: ^testing.T, root: string, s: ^Session, job: ^fr.Job) {
+delivery_report_peer_failure :: proc(t: ^testing.T, root: string, s: ^Session, job: ^fr.Job, phase: string) {
 	ready := fr.effect_job_ready(job)
 	stop := fr.job_stop_source(job)
+	flags := delivery_peer_flags(root)
+	active := ring_started(&s.watch.live[0].ring, s.watch.live[0].token)
+	start_selected := s.watch.live[0].started
+	binding_selected := s.watch.live[0].session == .Live_Conversational
 	if ready {
 		fr.effect_pool_join(s.pool, job)
 		s.slots[0] = {}
@@ -674,8 +732,36 @@ delivery_report_peer_failure :: proc(t: ^testing.T, root: string, s: ^Session, j
 	status := job.status if ready else fr.Status.Internal
 	scalars := job.scalars if ready else fr.Job_Scalars{}
 	window_drive_close_pool(s)
-	testing.expectf(t, false, "offline peer milestones=%v ready=%v nonlaunch=%v stop=%v status=%v scalars=%v",
-	                delivery_peer_flags(root), ready, nonlaunch, stop, status, scalars)
+	testing.expectf(t, false, "offline peer wait=%s milestones=%v ready=%v nonlaunch=%v stop=%v status=%v scalars=%v " +
+	                "ring_active=%v start_selected=%v binding_selected=%v pool_closed=true",
+	                phase, flags, ready, nonlaunch, stop, status, scalars, active, start_selected, binding_selected)
+}
+
+@(private = "file")
+delivery_expired_worker :: proc(t: ^testing.T, f: ^Delivery_Fixture, root: string, key: rs.Key) {
+	s := f.s
+	kind, input, valid := watch_input(s, key)
+	if !testing.expect(t, valid && kind == .Agent && watch_grant_matches(s)) {return}
+	effect := fr.Effect{
+		ticket = key.ticket, kind = kind, input = input, access = effect_access(s.rule, s.plan, key.ticket.step),
+		step_id = fr.plan_step_id(s.plan, key.ticket.step), node_id = fr.plan_node_id(s.plan, key.ticket.step),
+	}
+	// Exercise the worker's own entry check at equality, independently of
+	// the coordinator's earlier Dispatch time check.
+	delivery_set_time(f, s.header.start_ms + s.header.deadline_ms)
+	job, started := fr.effect_pool_begin(s.pool, effect, &s.grant)
+	if !testing.expect(t, started && job != nil, "create the expired pool worker") {return}
+	limit := time.tick_now()
+	for !fr.effect_job_ready(job) && time.tick_since(limit) < 3 * time.Second {time.sleep(time.Millisecond)}
+	if !fr.effect_job_ready(job) {
+		delivery_report_peer_failure(t, root, s, job, "expired worker")
+		return
+	}
+	fr.effect_pool_join(s.pool, job)
+	testing.expect(t, job.step_timeout_ms == 8000 && job.status == .Timed_Out && job.nonlaunch &&
+	                  fr.job_stop_source(job) == .None && fr.job_token(job) == 0 &&
+	                  !job.scalars.turn_ran && delivery_peer_flags(root) == {},
+	                  "worker expiry precedes wrapper execution")
 }
 
 @(private = "file")
@@ -717,11 +803,10 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	capped := scenario != .Uncapped
 	if !delivery_open(t, f, string(store), grant, capped) {return}
 	s := f.s
-	s.pool, err = new(fr.Effect_Pool, s.a)
 	// lifetime: the enclosing test owns f, the grant and the ring through pool close.
-	if !testing.expect(t, err == nil &&
-	                   fr.effect_pool_create(s.pool, s.a, s.identity.run_id, 0, s.header.deadline_ms,
-	                                         now_ctx = f, now_checked = delivery_now)) {return}
+	// Runner remaining time and job drain use Host.now_ms. Use the production
+	// wiring so both it and Host.sample read the same logical clock.
+	if !testing.expect(t, window_drive_open_pool(s), "open the production Watch effect pool") {return}
 	watch_copy_step_limits(s, &f.plan.typed)
 	delivery_set_time(f, 1)
 	if !testing.expect_value(t, delivery_advance(f, .Reserve), Adv.Committed) {return}
@@ -732,6 +817,7 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	key := rs.active_view(s.head)[0].key
 	delivery_set_time(f, 5)
 	if scenario == .Grant_Refusals {delivery_refuse_grants(t, root, s, key); return}
+	if scenario == .Expired_Worker {delivery_expired_worker(t, f, root, key); return}
 	if !testing.expect(t, watch_dispatch(s, key), "select agent Dispatch") {return}
 	job, live := s.slots[0].job, &s.watch.live[0]
 	dispatch, active := watch_active(s.head, key)
@@ -740,24 +826,32 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	                   s.slots[0].env.key == key && watch_slot_matches(s, 0) && job != nil && live.token != 0 &&
 	                   s.slots[0].right.spent, "dispatch selected with a matching occupied slot and spent right") ||
 	   !testing.expect(t, s.header.deadline_ms == 20000 && s.pool.step_timeouts_ms[key.ticket.step] == step_ms &&
-	                   job.step_timeout_ms == step_ms &&
-	                   live.expiry == (8005 if capped else 20000), "dispatch sample and independent expiry") {
+	                   job.step_timeout_ms == step_ms) {
 		return
 	}
+	remaining, in_time := fr.runner_remaining(job.owner)
+	checked_now, clock_ok := job.owner.host.sample(job.owner.host.ctx)
+	if !testing.expectf(t, clock_ok && checked_now == 5 && in_time && remaining == 19995 &&
+	                    live.expiry == (8005 if capped else 20000) && job.turn_ms == live.expiry - checked_now,
+	                    "dispatch deadline sample=%d clock_ok=%v run_remaining=%d in_time=%v turn_ms=%d expiry=%d",
+	                    checked_now, clock_ok, remaining, in_time, job.turn_ms, live.expiry) {return}
 
 	limit := time.tick_now()
 	if scenario == .Malformed {
 		for !fr.effect_job_ready(job) && time.tick_since(limit) < 3 * time.Second {time.sleep(time.Millisecond)}
-		if !fr.effect_job_ready(job) {delivery_report_peer_failure(t, root, s, job); return}
+		if !fr.effect_job_ready(job) {delivery_report_peer_failure(t, root, s, job, "malformed negotiation"); return}
 		fr.effect_pool_join(s.pool, job)
 		s.slots[0] = {}
 		flags := delivery_peer_flags(root)
-		testing.expectf(t, flags == {.Exec, .Initialize, .Malformed}, "malformed negotiation milestones=%v", flags)
-		testing.expectf(t, !job.nonlaunch && !job.scalars.turn_ran && !ring_started(&live.ring, live.token) &&
-		                   !live.started && fr.job_token(job) == 0 &&
-		                   fr.job_stop_source(job) == .None && job.status != .Ok,
-		                   "malformed initialization status=%v nonlaunch=%v stop=%v scalars=%v",
-		                   job.status, job.nonlaunch, fr.job_stop_source(job), job.scalars)
+		negotiation_rejected := flags == {.Wrapper, .Exec, .Inputs, .Initialize, .Malformed} &&
+		                        !job.nonlaunch && !job.scalars.turn_ran && !ring_started(&live.ring, live.token) &&
+		                        !live.started && fr.job_token(job) == 0 &&
+		                        fr.job_stop_source(job) == .None && job.status == .Failed
+		if testing.expectf(t, negotiation_rejected,
+		                   "malformed initialization milestones=%v pool_joined=true status=%v nonlaunch=%v stop=%v scalars=%v",
+		                   flags, job.status, job.nonlaunch, fr.job_stop_source(job), job.scalars) {
+			log.infof("malformed initialization milestones=%v status=%v pool_joined=true", flags, job.status)
+		}
 		return
 	}
 
@@ -767,10 +861,10 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 		time.sleep(time.Millisecond)
 	}
 	if !ring_started(&live.ring, live.token) || !os.exists(turn) || fr.effect_job_ready(job) {
-		delivery_report_peer_failure(t, root, s, job)
+		delivery_report_peer_failure(t, root, s, job, "activation")
 		return
 	}
-	if !testing.expect_value(t, delivery_peer_flags(root), Delivery_Peer_Flags{.Exec, .Initialize, .Initialized, .Thread, .Turn}) ||
+	if !testing.expect_value(t, delivery_peer_flags(root), DELIVERY_ACTIVE_FLAGS) ||
 	   !testing.expect(t, fr.job_started(job) && !live.started, "ring activation precedes selected Start") {return}
 	delivery_set_time(f, 6)
 	before_start := s.stamp.revision
@@ -790,7 +884,7 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	}
 	binding, notice, watermark := watch_binding_live(live)
 	if binding == 0 || notice != .Live_Conversational || fr.effect_job_ready(job) {
-		delivery_report_peer_failure(t, root, s, job)
+		delivery_report_peer_failure(t, root, s, job, "binding")
 		return
 	}
 	delivery_set_time(f, 10)
@@ -814,17 +908,23 @@ delivery_joined_case :: proc(t: ^testing.T, scenario: Delivery_Join_Case) {
 	                   "selected Rerun stop with no debit or progress") {return}
 	stopped := watch_join_stamp(s, 0)
 	// A drain request becomes a job stop only once the worker observes its deadline.
-	delivery_set_time(f, 2006 + min(s.watch.input.policy.check_ms, PROGRESS_DRAIN_CAP_MS))
+	drain_until := u64(2006) + min(s.watch.input.policy.check_ms, PROGRESS_DRAIN_CAP_MS)
+	if !testing.expect_value(t, job.stop_until, drain_until) {return}
+	delivery_set_time(f, drain_until - 1)
+	if !testing.expect(t, !fr.job_stop_requested(job) && !fr.effect_job_ready(job),
+	                   "drain is still open one millisecond before expiry") {return}
+	delivery_set_time(f, drain_until)
 	limit = time.tick_now()
 	for !fr.effect_job_ready(job) && time.tick_since(limit) < 5 * time.Second {time.sleep(time.Millisecond)}
-	if !fr.effect_job_ready(job) {delivery_report_peer_failure(t, root, s, job); return}
+	if !fr.effect_job_ready(job) {delivery_report_peer_failure(t, root, s, job, "interrupt and exit"); return}
 	flags := delivery_peer_flags(root)
-	if !testing.expectf(t, flags == {.Exec, .Initialize, .Initialized, .Thread, .Turn, .Interrupt, .Ack, .Terminal, .Eof},
-	                    "interrupted peer milestones=%v", flags) ||
-	   !testing.expect(t, !job.nonlaunch && job.status == .Cancelled && job.scalars.cleanup == .Succeeded &&
-	                   fr.job_stop_source(job) == .Job && !fr.effect_pool_stopped(s.pool),
-	                   "peer exited and cleaned up with a job-scoped stop") ||
-	   !testing.expect(t, job.used && fr.job_token(job) == stopped.token && watch_slot_matches(s, 0)) ||
+	if flags != DELIVERY_ACTIVE_FLAGS + {.Interrupt, .Ack, .Terminal, .Eof} ||
+	   job.nonlaunch || job.status != .Cancelled || job.scalars.cleanup != .Succeeded ||
+	   fr.job_stop_source(job) != .Job || fr.effect_pool_stopped(s.pool) {
+		delivery_report_peer_failure(t, root, s, job, "clean job-scoped interruption")
+		return
+	}
+	if !testing.expect(t, job.used && fr.job_token(job) == stopped.token && watch_slot_matches(s, 0)) ||
 	   !testing.expect_value(t, delivery_projection(s, job, stopped, live).effects, rc.Effects_State.Unknown) {return}
 	fr.effect_pool_join(s.pool, job)
 	s.slots[0] = {}
@@ -1055,6 +1155,11 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 	@(test)
 	watchproof_delivery_physical_grant_refusals :: proc(t: ^testing.T) {
 		delivery_joined_case(t, .Grant_Refusals)
+	}
+
+	@(test)
+	watchproof_delivery_worker_deadline_precedes_exec :: proc(t: ^testing.T) {
+		delivery_joined_case(t, .Expired_Worker)
 	}
 }
 
