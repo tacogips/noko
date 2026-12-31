@@ -653,6 +653,174 @@ class PinnedControls(Control):
         self.assertEqual(census.inspect(_read_blobs(self.directory)),
                          census.Invalid("independentComparisonIncomplete"))
 
+    def test_parent_inventory_rejects_compensating_ordered_id_edits(self):
+        family = census._CEREMONY
+        coverage = self.section["coverage"]
+        ids = coverage["orderedIds"]
+        rows = self.section["cases"]
+        altered = {**self.section, "cases": [rows[1], rows[0], *rows[2:]],
+                   "coverage": {**coverage, "orderedIds": [ids[1], ids[0], *ids[2:]]}}
+        report = self.rejects("idDigest", census._parent_census, {**self.cases, family: altered})
+        self.assertEqual(report.family, family)
+        self.assertEqual(rows[0][0], ids[0])
+        self.assertEqual(self.publication[44503][1][0], census._PUBLICATION_CASE.id)
+
+    def test_parent_inventory_rejects_credit_and_status_mutations(self):
+        for family, field, value in (
+            (census._CEREMONY, "creditForIncompleteRows", False),
+            (census._CUSTODY, "observationCredit", 1),
+            (census._HEAD, "credited", True),
+            (census._INSTALLED, "zeroCreditUntilOutstandingLiteralsAndReachabilityReviewed", 1),
+            (census._PUBLICATION, "executionCredit", 1),
+            (census._PUBLICATION, "reportedStatus", "complete"),
+        ):
+            with self.subTest(family=family, field=field):
+                section = self.cases[family]
+                altered = {**section, "coverage": {**section["coverage"], field: value}}
+                report = self.rejects("coverageMarker", census._parent_census,
+                                      {**self.cases, family: altered}, field=field)
+                self.assertEqual(report.family, family)
+
+    def test_parent_inventory_resolves_local_references_in_each_family(self):
+        head = self.cases[census._HEAD]
+        publication = self.cases[census._PUBLICATION]
+        for family, section, row, column, value, compare in (
+            (census._CEREMONY, self.section, self.section["cases"][0], 10, "missing",
+             census._ceremony_inventory),
+            (census._CUSTODY, self.cases[census._CUSTODY], self.cases[census._CUSTODY]["cases"][0],
+             6, True, census._custody_inventory),
+            (census._HEAD, head, head["cases"]["rows"][0], 3, "missing", census._head_inventory),
+            (census._INSTALLED, self.cases[census._INSTALLED], self.cases[census._INSTALLED]["cases"][0],
+             4, "missing", census._installed_inventory),
+            (census._PUBLICATION, publication, self.publication[0][1], 8, -1,
+             census._publication_inventory),
+        ):
+            with self.subTest(family=family):
+                edited = [*row[:column], value, *row[column + 1:]]
+                field = census._CASE_COLUMNS[column]
+                if family == census._HEAD:
+                    cases = section["cases"]
+                    args = ({**section, "cases": {**cases, "rows": [edited, *cases["rows"][1:]]}},)
+                elif family == census._PUBLICATION:
+                    coord, _, route, shard, physical = self.publication[0]
+                    args = (section, [(coord, edited, route, shard, physical), *self.publication[1:]])
+                else:
+                    args = ({**section, "cases": [edited, *section["cases"][1:]]},)
+                report = self.rejects("inventoryReference", compare, *args, census_index=0, field=field)
+                self.assertEqual(report.family, family)
+
+    def test_parent_inventory_preserves_named_controls_and_open_deficits(self):
+        open_items = self.section["openItems"]
+        gates = open_items["gates"]
+        altered = {**self.section, "openItems": {**open_items, "gates": [*gates[:-1], gates[0]]}}
+        self.rejects("inventoryControl", census._ceremony_inventory, altered, field="gates")
+
+        custody = self.cases[census._CUSTODY]
+        items = custody["openItems"]
+        allocation = items["allocation"]
+        first, *rest = allocation["frontiers"]
+        altered = {**custody, "openItems": {**items, "allocation": {
+            **allocation, "frontiers": [{**first, "occurrence": 0}, *rest],
+        }}}
+        self.rejects("allocationFrontierMarker", census._custody_inventory, altered,
+                     position=0, field="occurrence")
+        self.assertEqual(rest[0]["occurrence"], ["open", "allocation"])
+
+        head = self.cases[census._HEAD]
+        items = head["open_items"]
+        wire = items["wire"]
+        positions = wire["affected_ordered_id_indices"]
+        altered = {**head, "open_items": {**items, "wire": {
+            **wire, "affected_ordered_id_indices": [positions[0], positions[0], *positions[2:]],
+        }}}
+        self.rejects("inventoryDeficit", census._head_inventory, altered, position=1, field="wire")
+
+        installed = self.cases[census._INSTALLED]
+        observations = installed["expectations"]
+        rows = list(observations["rows"])
+        script = observations["byCase"]["installed_matrix/wireScriptByte"]
+        clean = observations["byCase"]["installed_matrix/wireClean"]
+        rows[script] = rows[clean]
+        self.rejects("wireControls", census._installed_inventory,
+                     {**installed, "expectations": {**observations, "rows": rows}}, census_index=1)
+        self.assertEqual(observations["rows"][script][4][1:4], [False, "styleApplies", True])
+
+    def test_parent_inventory_requires_distinct_publication_dictionaries(self):
+        publication = self.cases[census._PUBLICATION]
+        tables = publication["tables"]
+        columns = publication["dictionaryColumns"]
+        self.rejects("publicationDictionaryColumns", census._publication_dictionaries,
+                     {**publication, "dictionaryColumns": {**columns, "operationSteps": columns["steps"]}})
+        for name, field, bad_index in (("steps", "prefixes", len(tables["prefixes"])),
+                                       ("operationSteps", "stepLiterals", len(tables["stepLiterals"])),
+                                       ("operationSteps", "operationSteps", len(tables["operationExpectations"]))):
+            with self.subTest(field=field):
+                first, *rest = tables[name]
+                bad = {"prefixes": [bad_index, *first[1:]],
+                       "stepLiterals": [[bad_index], first[-1]],
+                       "operationSteps": [first[0], bad_index]}[field]
+                altered = {**publication, "tables": {**tables, name: [bad, *rest]}}
+                self.rejects("inventoryReference", census._publication_dictionaries, altered,
+                             census_index=0, field=field)
+        census._publication_dictionaries(publication)
+
+    def test_parent_inventory_checks_both_publication_link_index_domains(self):
+        family = census._PUBLICATION
+        publication = self.cases[family]
+        joins = publication["joins"]
+        self.assertEqual(len(joins), 49094)
+        for altered in (joins[:-1], [*joins, joins[-1]]):
+            report = self.rejects("publicationLinks", census._publication_rows,
+                                  {**publication, "joins": altered})
+            self.assertEqual(report.family, family)
+        coord, row, route, shard, physical = self.publication[44503]
+        link = joins[row[11]]
+        self.assertEqual((physical, row[11], link["clean"], link["pairedSide"]), (37, 48847, 44503, 44469))
+        for field, value, rule in (
+            ("pairedSide", 44503, "publicationJoinTarget"),
+            ("clean", 48847, "publicationJoinTarget"),
+            ("cuts", len(publication["tables"]["joinCuts"]), "publicationJoinTarget"),
+            ("projectionRows", [], "publicationJoinMarker"),
+        ):
+            with self.subTest(field=field):
+                self.rejects(rule, census._publication_link, self.publication, coord, row,
+                             {**link, field: value}, 44503, publication["tables"], False,
+                             census_index=44503, field=field)
+        census._publication_link(self.publication, coord, row, link, 44503, publication["tables"], False)
+        cases = publication["cases"]
+        event_rows = cases[route][shard]
+        edited = [*row[:-1], event_rows[physical - 1][11]]
+        altered = {**publication, "cases": {**cases, route: {
+            **cases[route], shard: [*event_rows[:physical], edited, *event_rows[physical + 1:]],
+        }}}
+        self.rejects("publicationLink", census._publication_rows, altered, census_index=37)
+
+    def test_parent_inventory_checks_publication_layer_and_open_index_coverage(self):
+        publication = self.cases[census._PUBLICATION]
+        coverage = publication["coverage"]
+        layers = coverage["layers"]
+        base = layers["base"]
+        ids = base["orderedIds"]
+        altered = {**publication, "coverage": {**coverage, "layers": {
+            **layers, "base": {**base, "orderedIds": [ids[1], ids[0], *ids[2:]]},
+        }}}
+        self.rejects("publicationLayers", census._publication_inventory, altered,
+                     self.publication, field="base")
+        altered = {**publication, "coverage": {**coverage, "layers": {
+            **layers, "base": {**base, "orderedIdsSha256": layers["busy"]["orderedIdsSha256"]},
+        }}}
+        self.rejects("publicationLayerDigest", census._publication_inventory, altered,
+                     self.publication, field="base")
+
+        open_indices = coverage["openItemCaseIndices"]
+        scope = open_indices["scopeFreeze"]
+        altered = {**publication, "coverage": {**coverage, "openItemCaseIndices": {
+            **open_indices, "scopeFreeze": scope[:-1],
+        }}}
+        self.rejects("inventoryDeficit", census._publication_inventory, altered,
+                     self.publication, field="openItemCaseIndices")
+        self.assertEqual((scope[0], scope[-1]), (0, 49093))
+
     def test_publication_observation_checks_all_sixteen_columns(self):
         family = "publication_matrix"
         publication = self.cases[family]

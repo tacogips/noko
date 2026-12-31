@@ -1006,11 +1006,14 @@ def _publication_rows(section):
                 _need(coord[:2] == (route, event), "publicationShard", _PUBLICATION, physical)
                 link = row[11]
                 record = _at(joins, link, "publicationLink", _PUBLICATION, physical)
-                _need(link not in link_ids and _same(record["setupRef"], row[3])
-                      and _same(record["stepRef"], row[6]), "publicationLink",
+                _need(link not in link_ids and type(record) is dict
+                      and _same(record.get("setupRef"), row[3])
+                      and _same(record.get("stepRef"), row[6]), "publicationLink",
                       _PUBLICATION, physical)
                 link_ids.add(link)
                 step = _at(steps, row[6], "publicationSteps", _PUBLICATION, physical)
+                _need(type(step) is list and len(step) == (2 if event in axes["operationPlans"] else 3),
+                      "publicationSteps", _PUBLICATION, physical)
                 _at(expectations, step[-1], "publicationExpectation", _PUBLICATION, physical)
                 _need(len(index) < 49094, "rowCount", _PUBLICATION, physical)
                 index.append((coord, row, route, event, physical))
@@ -1062,7 +1065,451 @@ def _parent_census(cases):
     _need(len(installed["joins"]) == 46, "installedJoins", _INSTALLED)
     wire_ids = {"installed_matrix/" + name for name in ("wireClean", "wireScriptByte", "wireStyleByte")}
     _need(wire_ids <= seen, "wireControls", _INSTALLED)
+    _parent_coverage(cases, layouts)
+    _ceremony_inventory(ceremony)
+    _custody_inventory(custody)
+    _head_inventory(head)
+    _installed_inventory(installed)
+    _publication_inventory(publication, publication_index)
     return publication_index
+
+
+def _parent_coverage(cases, layouts):
+    # The assembly pins the exact control descriptions and unresolved literals.
+    # Compare the declared counts and credit separately from the byte check.
+    metadata = (
+        ("countByBlock", {"caseCount": 1476, "joinCount": 232, "creditForIncompleteRows": 0,
+                         "status": "open"}),
+        ("countsByBlock", {"countedCompleteCases": 0, "observationCredit": 0, "gateStatus": "open"}),
+        ("rows_by_block", {"credited": 0, "row_count": 4462,
+                           "status": "classification_only_cases_open"}),
+        ("counts", {"acceptanceEvidence": "absent", "status": "open",
+                    "zeroCreditUntilOutstandingLiteralsAndReachabilityReviewed": True}),
+        (None, {"executionCredit": 0, "reportedStatus": "authored-coordinates-only"}),
+    )
+    for (family, _, _, _, digest), (rows, _, _), (blocks, markers) in zip(_FAMILIES, layouts, metadata):
+        coverage = cases[family]["coverage"]
+        for field, expected in markers.items():
+            _need(_same(coverage.get(field), expected), "coverageMarker", family, field=field)
+        if blocks is not None:
+            counts = Counter(row[0].split("/", 2)[1] for row in rows)
+            if family == _INSTALLED:
+                counts["wire"] = sum(counts.pop(name, 0)
+                                     for name in ("wireClean", "wireScriptByte", "wireStyleByte"))
+            _need(_same(coverage.get(blocks), dict(counts)), "coverageBlocks", family, field=blocks)
+        if family == _CEREMONY:
+            declared = coverage["orderedIdsDigest"]["hex"]
+        elif family == _CUSTODY:
+            declared = coverage["orderedIdsDigest"]["value"]
+        elif family == _HEAD:
+            declared = coverage.get("ordered_ids_sha256")
+        else:
+            declared = coverage.get("orderedIDsSHA256" if family == _INSTALLED else "orderedIdsSha256")
+        _need(_same(declared, digest), "coverageDigest", family)
+
+
+def _inventory_key(table, key, family, census, field):
+    _need(type(table) is dict and type(key) is str and key in table,
+          "inventoryReference", family, census, field=field)
+    return table[key]
+
+
+def _inventory_refs(refs, table, family, census, field="refs"):
+    _need(type(refs) is list and bool(refs), "inventoryReference", family, census, field=field)
+    for ref in refs:
+        _inventory_key(table, ref, family, census, field)
+
+
+def _inventory_indices(indices, size, family, field, *, count=None):
+    _need(type(indices) is list and (count is None or len(indices) == count),
+          "inventoryDeficit", family, field=field)
+    previous = -1
+    for position, index in enumerate(indices):
+        _need(type(index) is int and previous < index < size,
+              "inventoryDeficit", family, position=position, field=field)
+        previous = index
+
+
+def _inventory_join(joins, linked, key, row, family, census):
+    join = _inventory_key(joins, key, family, census, "links")
+    _need(type(join) is dict and _same(join.get("case"), row[0]) and key not in linked,
+          "inventoryJoin", family, census, field="links")
+    linked.add(key)
+    return join
+
+
+def _ceremony_inventory(section):
+    tables, joins, items = (section[key] for key in ("tables", "joins", "openItems"))
+    linked = set()
+    deficits = items["deficits"]
+    _need(type(deficits) is list and len(deficits) == 1476, "inventoryDeficit", _CEREMONY)
+    for n, row in enumerate(section["cases"]):
+        _inventory_refs(row[1], section["references"], _CEREMONY, n)
+        _inventory_key(section["fixtures"], row[2], _CEREMONY, n, "fixture")
+        _need(_same(row[3], n) and _same(row[6], n), "inventoryReference", _CEREMONY, n)
+        _, setup = _entry(section, section["setups"], "setups", 16, n, n, use=None)
+        _at(tables["setupSequences"], setup[0], "inventoryReference", _CEREMONY, n, field="setup")
+        _entry(section, section["inputs"], "inputs", 1208, n, n, use=None)
+        _entry(section, section["expectations"], "expectations", 129, n, n, use=None)
+        _entry(section, tables["stepRows"], "stepRows", 1476, n, n, use=None)
+        _snapshot(section, row, 7, "before", n, None)
+        _snapshot(section, row, 8, "after", n, None)
+        _inventory_key(tables["cleanup"], row[9], _CEREMONY, n, "cleanup")
+        _inventory_key(tables["followup"], row[10], _CEREMONY, n, "followup")
+        link = row[11]
+        if type(link) is list:
+            _need(len(link) == 2, "inventoryJoin", _CEREMONY, n, field="links")
+            join = _inventory_join(joins, linked, link[0], row, _CEREMONY, n)
+            _need(_same(join.get("projectionEvidence"), {"open": "joinedProjections"}),
+                  "inventoryJoin", _CEREMONY, n, field="links")
+        else:
+            _need(type(link) is dict and set(link) == {"inapplicable"},
+                  "inventoryJoin", _CEREMONY, n, field="links")
+        case_id, markers = deficits[n]
+        required = ["syntheticOperands", "wireAndDom", "productionAnchors", "reachability"]
+        _need(_same(case_id, row[0]) and type(markers) is list and markers[:4] == required
+              and all(type(marker) is str for marker in markers)
+              and len(set(markers)) == len(markers)
+              and ("joinedProjections" in markers) == (type(link) is list),
+              "inventoryDeficit", _CEREMONY, n)
+        _inventory_refs(markers, items["definitions"], _CEREMONY, n, "deficits")
+    _need(len(linked) == len(joins) == 232, "inventoryJoin", _CEREMONY)
+    _need(_same(items.get("gates"), [
+        "externalCaseReviewAndAssembly", "bindingExhaustiveVerdict", "productionAndTypedReplay",
+        "packedViewJavaScriptCore", "packedViewHeadless", "joinedNative", "assetReproduction",
+        "installedAcceptance", "packageAndImporter", "fatalBadMemory", "addressSanitizer",
+        "threadSanitizer", "safety", "packageBoundaries", "checkModes", "migrationLedger",
+        "webDefaultAndRelease", "finalIntegration",
+    ]), "inventoryControl", _CEREMONY, field="gates")
+
+
+def _custody_inventory(section):
+    inputs, expectations, joins = (section[key] for key in ("inputs", "expectations", "joins"))
+    steps, sequences = inputs["steps"], inputs["sequences"]
+    snapshots = expectations["snapshots"]
+    for field, lists in (("setup", section["setups"]), ("steps", sequences)):
+        for position, sequence in enumerate(lists):
+            _need(type(sequence) is list, "inventoryReference", _CUSTODY, position, field=field)
+            for step in sequence:
+                _at(steps, step, "inventoryReference", _CUSTODY, position, field=field)
+    # Validate shared sublookups once, even when many cases reuse a sequence.
+    for position, step in enumerate(steps):
+        _need(type(step) is list and len(step) == 9, "inventoryDictionary", _CUSTODY,
+              position, field="steps")
+        _at(inputs["operands"], step[4], "inventoryReference", _CUSTODY, position, field="operands")
+        _at(expectations["observations"], step[8], "inventoryReference", _CUSTODY,
+            position, field="observations")
+    for position, observation in enumerate(expectations["observations"]):
+        _need(type(observation) is list and len(observation) == 17,
+              "inventoryDictionary", _CUSTODY, position, field="observations")
+        _at(expectations["counts"], observation[11], "inventoryReference", _CUSTODY,
+            position, field="counts")
+        _at(snapshots, observation[15], "inventoryReference", _CUSTODY, position, field="snapshots")
+    for position, fixture in enumerate(section["fixtures"]):
+        for index in fixture["world"]:
+            _at(snapshots, index, "inventoryReference", _CUSTODY, position, field="world")
+    linked = set()
+    join_cases = []
+    for n, row in enumerate(section["cases"]):
+        _inventory_refs(row[1], section["references"]["clauses"], _CUSTODY, n)
+        for column, table in ((2, section["fixtures"]), (3, section["setups"]), (4, inputs["routes"]),
+                              (6, sequences), (7, snapshots), (8, snapshots),
+                              (9, sequences), (10, sequences)):
+            _at(table, row[column], "inventoryReference", _CUSTODY, n, field=_CASE_COLUMNS[column])
+        link = row[11]
+        _need(type(link) is list and bool(link), "inventoryJoin", _CUSTODY, n, field="links")
+        if link[0] != "inapplicable":
+            join = _inventory_join(joins, linked, link[0], row, _CUSTODY, n)
+            _need(_same(link[1:], [["open", "join"]]) and _same(join.get("joinState"), "open"),
+                  "inventoryJoin", _CUSTODY, n, field="links")
+            join_cases.append(n)
+            sections = {"setup": section["setups"][row[3]], "steps": sequences[row[6]],
+                        "cleanup": sequences[row[9]]}
+            for position, cut in enumerate(join["cuts"]):
+                _need(type(cut) is list and len(cut) == 5 and _same(cut[4], ["open", "join"]),
+                      "inventoryJoin", _CUSTODY, n, position=position, field="cuts")
+                sequence = _inventory_key(sections, cut[0], _CUSTODY, n, "cuts")
+                _at(sequence, cut[1], "inventoryJoin", _CUSTODY, n, field="cuts")
+        else:
+            _need(len(link) == 3 and _same(link[1], "joins") and type(link[2]) is str,
+                  "inventoryJoin", _CUSTODY, n, field="links")
+    _need(len(linked) == len(joins) == 430, "custodyJoins", _CUSTODY)
+    items = section["openItems"]
+    _need(_same(items["join"].get("caseIndices"), join_cases), "inventoryDeficit", _CUSTODY, field="join")
+    item_counts = {
+        "anchors": (2680, 1651), "applicability": (3663, 539), "clock": (4331, None),
+        "combined": (61, 3878), "dom": (2663, None), "family": (0, 4331), "join": (430, None),
+        "native": (0, 4331), "restart": (66, 22), "return": (2110, 2221),
+        "synthetic": (4331, None), "wire": (3057, 1080),
+    }
+    _need(items.keys() == item_counts.keys() | {"allocation"}, "inventoryDeficit", _CUSTODY)
+    for field, (direct, review) in item_counts.items():
+        item = items[field]
+        _inventory_indices(item.get("caseIndices"), 4331, _CUSTODY, field, count=direct)
+        if review is not None:
+            _inventory_indices(item.get("reviewCaseIndices"), 4331, _CUSTODY, field, count=review)
+    for field, count in (("finishDeficits", 64), ("ownershipDeficits", 91), ("pinDeficits", 561)):
+        entries = items["applicability"].get(field)
+        _need(type(entries) is list and len(entries) == count, "inventoryDeficit", _CUSTODY, field=field)
+    for n, frontier in enumerate(items["allocation"]["frontiers"]):
+        for field in ("allocationCount", "faultCaseIds", "fixture", "healthyCaseId", "occurrence"):
+            _need(_same(frontier.get(field), ["open", "allocation"]), "allocationFrontierMarker",
+                  _CUSTODY, position=n, field=field)
+        _inventory_refs(frontier["refs"], section["references"]["clauses"], _CUSTODY, n)
+    _need(_same(section["coverage"].get("negativeReviewControls"), [
+        "missingRow", "duplicateRow", "relabeledId", "rowReorder", "wrongField", "wrongPrefix",
+        "swappedOrder", "wrongLock", "extraRow", "staleReference", "wrongOwner", "wrongDebtHash",
+        "bystanderDeletion", "unobservedLossInferred", "restorationClearsLoss", "missingProducer",
+        "duplicateConsumption", "prematureRefusal", "allocatedSiteWithoutAuthority",
+    ]), "inventoryControl", _CUSTODY)
+    _need(_same(section.get("status"), "open"), "coverageMarker", _CUSTODY, field="status")
+
+
+def _head_inventory(section):
+    expectations = section["expectations"]
+    links = {key: set() for key in section["joins"]}
+    for n, row in enumerate(section["cases"]["rows"]):
+        _inventory_refs(row[1], section["references"], _HEAD, n)
+        for column, table in ((2, section["fixtures"]), (3, section["setups"]["rows"]),
+                              (4, section["routes"]["rows"]), (7, expectations["snapshots"]),
+                              (8, expectations["snapshots"]), (9, expectations["cleanup"]),
+                              (10, expectations["followups"])):
+            _inventory_key(table, row[column], _HEAD, n, _CASE_COLUMNS[column])
+        for step in row[6]:
+            _need(type(step) is list and len(step) == 9 and type(step[4]) is int,
+                  "inventoryDictionary", _HEAD, n, field="steps")
+            _inventory_key(section["inputs"]["rows"], str(step[4]), _HEAD, n, "inputs")
+            _inventory_key(expectations["rows"], step[8], _HEAD, n, "expectations")
+        link = row[11]
+        if link.get("tag") != "inapplicable":
+            key, index = link.get("join"), link.get("case_step_index")
+            candidates = _inventory_key(links, key, _HEAD, n, "links")
+            step = _at(row[6], index, "inventoryJoin", _HEAD, n, field="links")
+            _need(_same(link.get("cut"), step[1])
+                  and _same(link.get("projection_rows"), {"item": "tuple_join", "tag": "open"}),
+                  "inventoryJoin", _HEAD, n, field="links")
+            candidates.add((row[0], index))
+    for key, join in section["joins"].items():
+        candidates = join["head_candidates"]
+        _need(len(candidates) == len(links[key]) and
+              all(type(row) is list and len(row) == 2 and type(row[0]) is str and type(row[1]) is int
+                  and (row[0], row[1]) in links[key] for row in candidates)
+              and len({tuple(row) for row in candidates}) == len(candidates),
+              "inventoryJoin", _HEAD, field="head_candidates")
+    _need(len(links) == 7 and sum(map(len, links.values())) == 61, "inventoryJoin", _HEAD)
+    open_counts = {"cleanup": 4462, "closed_census": 2496, "gates": 1, "logout_request": 201,
+                   "opaque_payloads": 934, "positive_body": 154, "precedence": 2781, "rate_setup": 12,
+                   "reachable_setup": 612, "route_literals": 936, "small_caps": 30, "timer": 34,
+                   "tuple_join": 74, "wire": 4462}
+    items = section["open_items"]
+    _need(items.keys() == open_counts.keys(), "inventoryDeficit", _HEAD, field="open_items")
+    for field, count in open_counts.items():
+        _inventory_indices(items[field].get("affected_ordered_id_indices"), 4462, _HEAD, field,
+                           count=count)
+    _need(_same(section["coverage"].get("review_controls"), [
+        "omitted_id", "duplicate_id", "unexpected_id", "reordered_id", "modified_digest",
+        "omitted_axis_variant", "dangling_reference", "unreviewed_literal_given_credit",
+    ]), "inventoryControl", _HEAD)
+
+
+def _installed_inventory(section):
+    items, joins, expectations = (section[key] for key in ("openItems", "joins", "expectations"))
+    linked = set()
+    _need(len(items["byCase"]) == len(section["inputs"]["operandsByCase"])
+          == len(expectations["byCase"]) == 850, "inventoryDictionary", _INSTALLED)
+    for n, row in enumerate(section["cases"]):
+        _inventory_refs(row[1], section["references"], _INSTALLED, n)
+        for column, table in ((2, section["fixtures"]), (3, section["setups"]), (4, section["routes"]),
+                              (7, expectations["snapshots"]), (8, expectations["snapshots"]),
+                              (9, expectations["cleanup"]), (10, expectations["followups"])):
+            _inventory_key(table, row[column], _INSTALLED, n, _CASE_COLUMNS[column])
+        case_id = row[0]
+        _inventory_key(section["inputs"]["operandsByCase"], case_id, _INSTALLED, n, "inputs")
+        index = _inventory_key(expectations["byCase"], case_id, _INSTALLED, n, "expectations")
+        observation = _at(expectations["rows"], index, "inventoryReference", _INSTALLED, n,
+                          field="expectations")
+        markers = _inventory_key(items["byCase"], case_id, _INSTALLED, n, "deficits")
+        _inventory_refs(markers, items, _INSTALLED, n, "deficits")
+        _need("byCase" not in markers and len(set(markers)) == len(markers),
+              "inventoryDeficit", _INSTALLED, n)
+        if case_id.startswith(_INSTALLED + "/joined/"):
+            _need(_same(row[11], [case_id]) and "projectionRows" in markers,
+                  "inventoryJoin", _INSTALLED, n, field="links")
+            join = _inventory_join(joins, linked, case_id, row, _INSTALLED, n)
+            _need(all(_same(cut[2:], ["open:projectionRows"]) for cut in join["cuts"]),
+                  "inventoryJoin", _INSTALLED, n, field="links")
+            _inventory_key(expectations["cutObservations"], case_id, _INSTALLED, n, "cutObservations")
+        else:
+            _need(any(_same(row[11], [["na", "joinLedger", reason]]) for reason in
+                      ("noLifecyclePublicationJoin", "joinCoveredByIndependentJoinedRows")),
+                  "inventoryJoin", _INSTALLED, n, field="links")
+        if n < 3:
+            script, style, csp = ((True, True, "none"), (False, True, "script-src"),
+                                  (True, False, "style-src"))[n]
+            _need(_same(row[10], "wire") and _same(observation[4], [
+                "scriptExecutes", script, "styleApplies", style, "cspViolation", csp,
+                "parseSucceeds", True, "blankAsSoleEvidence", False,
+            ]), "wireControls", _INSTALLED, n)
+            _need(_same(markers, ["installedPins", "hostQualification", "wireGeometry",
+                                  "packedControls", "responseLiterals", "barrierHooks"]),
+                  "inventoryDeficit", _INSTALLED, n, field="wire")
+    _need(len(linked) == 46, "installedJoins", _INSTALLED)
+
+
+def _publication_dictionaries(section):
+    tables = section["tables"]
+    columns = section["dictionaryColumns"]
+    marker_names = {
+        "absenceLocks", "allocationSites", "authorityAtFailure", "branchMetadata",
+        "cleanupCombination", "combinedPrecedence", "dom", "faultAnchors", "fixtureBytes",
+        "fullThenInvalidation", "issuedHashReachability", "operationBranch", "projectionRows",
+        "rawSyntax", "receiptBranch", "releaseSite", "scopeFreeze",
+    }
+    _need(section["openItems"].keys() == marker_names, "inventoryDeficit",
+          _PUBLICATION, field="openItems")
+    _need(_same(columns.get("steps"), ["prefixTableIndex", "orderedTargetStepLiteralIndices",
+                                     "expectationIndex"])
+          and _same(columns.get("operationSteps"), ["orderedStepLiteralIndices",
+                                                    "operationExpectationIndex"])
+          and _same(columns.get("operationExpectations"), ["result", "counts", "invariants", "openItems"])
+          and _same(columns.get("expectations"), list(_PUBLICATION_OBSERVATION)),
+          "publicationDictionaryColumns", _PUBLICATION)
+    for name, size in (("caseReferences", 4), ("cleanup", 96), ("factors", 12432), ("followup", 3),
+                       ("joinCuts", 2662), ("operationExpectations", 38), ("operationSteps", 223),
+                       ("prefixes", 41), ("routes", 23), ("snapshots", 157), ("stepLiterals", 1104),
+                       ("steps", 30378)):
+        _need(type(tables[name]) is list and len(tables[name]) == size,
+              "publicationDictionaryCount", _PUBLICATION, field=name)
+    _need(type(section["expectations"]) is list and len(section["expectations"]) == 15203,
+          "publicationDictionaryCount", _PUBLICATION, field="expectations")
+    for n, refs in enumerate(tables["caseReferences"]):
+        _inventory_refs(refs, section["references"], _PUBLICATION, n)
+    for field, steps, expectations in (
+        ("steps", tables["steps"], section["expectations"]),
+        ("operationSteps", tables["operationSteps"], tables["operationExpectations"]),
+    ):
+        for n, step in enumerate(steps):
+            _need(type(step) is list and len(step) == (3 if field == "steps" else 2)
+                  and type(step[-2]) is list, "publicationDictionary", _PUBLICATION, n, field=field)
+            if field == "steps":
+                _at(tables["prefixes"], step[0], "inventoryReference", _PUBLICATION, n, field="prefixes")
+            for literal in step[-2]:
+                _at(tables["stepLiterals"], literal, "inventoryReference", _PUBLICATION, n,
+                    field="stepLiterals")
+            _at(expectations, step[-1], "inventoryReference", _PUBLICATION, n, field=field)
+    for field, expectations in (("expectations", section["expectations"]),
+                                ("operationExpectations", tables["operationExpectations"])):
+        for n, expectation in enumerate(expectations):
+            _need(type(expectation) is list and len(expectation) == len(columns[field]),
+                  "publicationDictionary", _PUBLICATION, n, field=field)
+            markers = expectation[-1]
+            _need(type(markers) is list and 0 < len(markers) < len(marker_names),
+                  "inventoryDeficit", _PUBLICATION, n, field=field)
+            _inventory_refs(markers, section["openItems"], _PUBLICATION, n, field)
+            _need(len(markers) == len(set(markers)) and "scopeFreeze" not in markers,
+                  "inventoryDeficit", _PUBLICATION, n, field=field)
+
+
+def _publication_link(index, coord, row, link, n, tables, operation):
+    # Embedded links address the sorted census, while row[11] addresses joins.
+    route, event, side, *tail = coord
+    other = {"after": "before", "before": "after"}[side]
+    absence = event.startswith("absence-")
+    clean = (route, event, side, "clean") if operation else (
+        route, "absence-clean" if absence else "clean", side, *tail,
+    )
+    for field, expected in (("pairedSide", (route, event, other, *tail)),
+                            ("clean", clean)):
+        target = _at(index, link.get(field), "publicationJoinTarget", _PUBLICATION, n, field=field)
+        _need(target[0] == expected, "publicationJoinTarget", _PUBLICATION, n, field=field)
+    _need(_same(link.get("projectionRows"), ["open", "projectionRows"]),
+          "publicationJoinMarker", _PUBLICATION, n, field="projectionRows")
+    if absence:
+        _need(_same(link.get("relatedDesign"), "absence-only-variant"), "publicationJoinMarker",
+              _PUBLICATION, n, field="relatedDesign")
+    if event.startswith("receipt-"):
+        _need(_same(link.get("receiptVariant"), event.split("-")[1]), "publicationJoinMarker",
+              _PUBLICATION, n, field="receiptVariant")
+    operand = link.get("tuple")
+    _need(type(operand) is list and len(operand) == (3 if operation else 6)
+          and _same(operand[0], row[2]) and (not operation or _same(operand[1], event)),
+          "publicationJoinTarget", _PUBLICATION, n, field="tuple")
+    if operation:
+        _need(type(link.get("cuts")) is list and bool(link["cuts"]),
+              "publicationJoinTarget", _PUBLICATION, n, field="cuts")
+        prior = link.get("priorSendAbort")
+        if event == "cleanupDelete":
+            target = _at(index, prior, "publicationJoinTarget", _PUBLICATION, n, field="priorSendAbort")
+            _need(target[0] == (route, "ownerLoss", "before", "first", "full"),
+                  "publicationJoinTarget", _PUBLICATION, n, field="priorSendAbort")
+        else:
+            _need(_same(prior, ["inapplicable", "join", "not cleanup retry"]),
+                  "publicationJoinMarker", _PUBLICATION, n, field="priorSendAbort")
+    else:
+        _at(tables["joinCuts"], link.get("cuts"), "publicationJoinTarget", _PUBLICATION, n, field="cuts")
+    if event.startswith("busy-") and side == "after":
+        _need(_same(link.get("reachableBusyBefore"), link["pairedSide"]),
+              "publicationJoinTarget", _PUBLICATION, n, field="reachableBusyBefore")
+    else:
+        _need("reachableBusyBefore" not in link, "publicationJoinTarget", _PUBLICATION, n,
+              field="reachableBusyBefore")
+
+
+def _publication_inventory(section, index):
+    _publication_dictionaries(section)
+    tables, coverage, joins = (section[key] for key in ("tables", "coverage", "joins"))
+    operation_plans = section["axes"]["operationPlans"]
+    layers = {name: [] for name in ("absence", "base", "boundary", "busy", "operation", "receipt", "sendExtra")}
+    marker_indices = {name: [] for name in section["openItems"]}
+    references = (
+        (1, tables["caseReferences"]), (2, section["fixtures"]), (3, section["setups"]),
+        (4, tables["routes"]), (7, tables["snapshots"]), (8, tables["snapshots"]),
+        (9, tables["cleanup"]), (10, tables["followup"]),
+    )
+    for n, (coord, row, _, event, _) in enumerate(index):
+        for column, table in references:
+            _at(table, row[column], "inventoryReference", _PUBLICATION, n, field=_CASE_COLUMNS[column])
+        operation = event in operation_plans
+        factors = _at(tables["factors"], row[5], "inventoryReference", _PUBLICATION, n, field="factors")
+        _need(type(factors) is list and len(factors) == 8 and type(factors[0]) is str
+              and factors[0] in layers and (factors[0] == "operation") == operation
+              and len(coord) == (4 if operation else 5) and coord[2] in ("after", "before")
+              and _same([factors[1], factors[3], factors[4]], [coord[2], coord[-1], event])
+              and (operation or _same(factors[2], coord[3])),
+              "publicationFactors", _PUBLICATION, n)
+        layers[factors[0]].append(row[0])
+        _publication_link(index, coord, row, joins[row[11]], n, tables, operation)
+        if operation:
+            expectation = tables["operationExpectations"][tables["operationSteps"][row[6]][-1]]
+        else:
+            expectation = section["expectations"][tables["steps"][row[6]][-1]]
+        for marker in expectation[-1]:
+            marker_indices[marker].append(n)
+        marker_indices["scopeFreeze"].append(n)
+    layer_sizes = {"absence": 544, "base": 3808, "boundary": 616, "busy": 1564,
+                   "operation": 394, "receipt": 280, "sendExtra": 41888}
+    declared_layers = coverage["layers"]
+    _need(declared_layers.keys() == layer_sizes.keys(), "publicationLayers", _PUBLICATION)
+    for layer, size in layer_sizes.items():
+        declared = declared_layers[layer]
+        _need(len(layers[layer]) == size and _same(declared.get("scheduledIds"), size)
+              and _same(declared.get("orderedIds"), layers[layer]),
+              "publicationLayers", _PUBLICATION, field=layer)
+        digest = hashlib.sha256()
+        for case_id in layers[layer]:
+            digest.update(case_id.encode("ascii") + b"\n")
+        _need(_same(declared.get("orderedIdsSha256"), digest.hexdigest()),
+              "publicationLayerDigest", _PUBLICATION, field=layer)
+    for field in ("faultAnchors", "projectionRows", "rawSyntax", "scopeFreeze"):
+        _need(len(marker_indices.get(field, ())) == 49094, "inventoryDeficit", _PUBLICATION, field=field)
+    _need(_same(coverage.get("openItemCaseIndices"), marker_indices),
+          "inventoryDeficit", _PUBLICATION, field="openItemCaseIndices")
+    controls = coverage["negativeReviewControls"]
+    _need(type(controls) is list and all(type(control) is list and len(control) == 2 for control in controls)
+          and _same([control[0] for control in controls], [
+              "omission", "duplicate", "relabel", "swappedSide", "wrongLock", "wrongPrefix",
+              "extraRow", "staleReference",
+          ]), "inventoryControl", _PUBLICATION)
 
 
 _ALGORITHMS = ("ES256", "Ed25519")
