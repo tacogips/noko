@@ -502,10 +502,12 @@ delivery_grant :: proc(t: ^testing.T, root: string) -> (fr.Grant, bool) {
 	// The grant borrows temporary strings for the enclosing test. Its fixed
 	// local executable is the only process the guest can start.
 	exe, work := fmt.tprintf("%s/peer", root), fmt.ctprintf("%s/work", root)
+	home := fmt.ctprintf("%s/work/home", root)
 	if !testing.expect(t, os.write_entire_file_from_string(exe, DELIVERY_PEER,
 	                   {.Read_User, .Write_User, .Execute_User}) == nil) ||
-	   !testing.expect(t, posix.mkdir(work, transmute(posix.mode_t)u16(0o700)) == .OK) {return {}, false}
-	return fr.watch_codex_grant(exe, string(work), root, fmt.tprintf("fixture-%d", posix.getpid()), true, true)
+	   !testing.expect(t, posix.mkdir(work, transmute(posix.mode_t)u16(0o700)) == .OK) ||
+	   !testing.expect(t, posix.mkdir(home, transmute(posix.mode_t)u16(0o700)) == .OK) {return {}, false}
+	return fr.watch_codex_grant(exe, string(work), string(home), fmt.tprintf("fixture-%d", posix.getpid()), true, true)
 }
 
 @(private = "file")
