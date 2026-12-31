@@ -6936,39 +6936,38 @@ run = [
   "python -B tests/tracearchive/check.py",
 ]
 
+[tasks."verify:completion-controls"]
+description = "Run the mandatory offline native completion control suites once"
+run = "python -IB tests/native_completion/controls.py"
+
 [tasks."verify:completion-desktop"]
-depends = ["build:noko-check"]
+depends = ["build:noko-check", "verify:completion-controls"]
 run = [
   "python -IB tests/native_completion/launch.py desktop",
-  "python -IB tests/native_completion/test_launch.py",
 ]
 
 [tasks."verify:completion-productivity"]
-depends = ["build:noko-check"]
+depends = ["build:noko-check", "verify:completion-controls"]
 run = [
   "python -IB tests/native_completion/launch.py productivity",
-  "python -IB tests/native_completion/test_launch.py",
 ]
 
 [tasks."verify:completion-social"]
-depends = ["build:noko-check"]
+depends = ["build:noko-check", "verify:completion-controls"]
 run = [
   "python -IB tests/native_completion/launch.py social",
-  "python -IB tests/native_completion/test_launch.py",
 ]
 
 [tasks."verify:completion-services"]
-depends = ["build:noko-check"]
+depends = ["build:noko-check", "verify:completion-controls"]
 run = [
   "python -IB tests/native_completion/launch.py services",
-  "python -IB tests/native_completion/test_launch.py",
 ]
 
 [tasks."release:completion-rehearsal"]
-depends = ["build:noko-check"]
+depends = ["build:noko-check", "verify:completion-controls"]
 run = [
   "python -IB tests/native_completion/launch.py rehearsal",
-  "python -IB tests/native_completion/test_launch.py",
 ]
 
 [tasks."verify:completion-journeys"]

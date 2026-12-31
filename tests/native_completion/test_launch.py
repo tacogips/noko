@@ -13,16 +13,28 @@ import tempfile
 import time
 import tomllib
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
+with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+    import check_modes
+
 SUITE = Path("tests/native_completion")
 PYTHON = Path(sys.executable).resolve(strict=True)
 SELECTOR = "NOKO_COMPLETION_APPROVAL_SHA256"
-MODE = "ODIN_CHECK_RELEASE"
+MODE = check_modes.VARIABLE
 HEAD = "a" * 40
 SYSTEM = "/usr/bin:/bin"
 ARM64 = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(24)
+CONTROLS = "verify:completion-controls"
+CONTROL_FILES = (
+    "test_launch.py",
+    "social/test_social.py",
+    "social/test_x_sandbox.py",
+    "services/test_ordinary_services.py",
+    "social/test_inventory.py",
+)
 TASKS = {
     "verify:completion-desktop": "desktop",
     "verify:completion-productivity": "productivity",
@@ -45,9 +57,8 @@ class TaskGraph(unittest.TestCase):
         for name, scope in TASKS.items():
             with self.subTest(task=name):
                 self.assertEqual(tasks[name], {
-                    "depends": ["build:noko-check"],
-                    "run": [f"python -IB tests/native_completion/launch.py {scope}",
-                            "python -IB tests/native_completion/test_launch.py"],
+                    "depends": ["build:noko-check", CONTROLS],
+                    "run": [f"python -IB tests/native_completion/launch.py {scope}"],
                 })
                 self.assertEqual(tasks["test"]["depends"].count(name), int(scope != "rehearsal"))
                 other_tasks = [task for task, details in tasks.items() if task != name
@@ -59,6 +70,70 @@ class TaskGraph(unittest.TestCase):
         self.assertEqual(tasks["test:release"]["run"], "mise run test")
         self.assertEqual(tasks["build:noko-check"]["depends"],
                          ["builds:prepare", "build:hako-sqlite", "build:http-tls"])
+
+    def test_shared_controls_have_one_task_owner(self):
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
+        command = f"python -IB {SUITE / 'controls.py'}"
+        self.assertEqual(tasks[CONTROLS]["run"], command)
+        owners = [name for name, details in tasks.items()
+                  if str(SUITE / "controls.py") in str(details.get("run", ""))]
+        self.assertEqual(owners, [CONTROLS])
+        for details in tasks.values():
+            for file in CONTROL_FILES:
+                self.assertNotIn(str(SUITE / file), str(details.get("run", "")))
+
+
+class ControlLauncher(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.launcher = self.root / "controls.py"
+        shutil.copyfile(ROOT / SUITE / self.launcher.name, self.launcher)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        for file in CONTROL_FILES:
+            path = self.root / file
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(
+                "import unittest\n"
+                "class Passing(unittest.TestCase):\n"
+                "    def test_pass(self):\n"
+                f"        print({file!r})\n"
+            )
+
+    def invoke(self):
+        return subprocess.run([PYTHON, "-IB", self.launcher], cwd=self.root, text=True,
+                              env={"HOME": str(self.home), "PATH": SYSTEM, "LC_ALL": "C",
+                                   "PYTHONPATH": "/poison", "PYTHONOPTIMIZE": "2"},
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+
+    def test_every_required_suite_runs_once(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual([line for line in result.stdout.splitlines() if line in CONTROL_FILES],
+                         list(CONTROL_FILES))
+
+    def test_missing_suite_refuses_before_running_any_fixture(self):
+        missing = CONTROL_FILES[-1]
+        (self.root / missing).unlink()
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"missing required control suite: {missing}", result.stdout)
+        self.assertNotIn("Running ", result.stdout)
+
+    def test_empty_failed_or_skipped_suite_refuses(self):
+        fixture = self.root / CONTROL_FILES[0]
+        case = "import unittest\nclass Broken(unittest.TestCase):\n    def test_break(self):\n"
+        for source, diagnostic in (
+            ("# no cases\n", "no control cases"),
+            (case + "        self.fail('fixture failed')\n", "all 1 control cases must pass"),
+            (case + "        self.skipTest('fixture skipped')\n", "all 1 control cases must pass"),
+        ):
+            with self.subTest(source=source):
+                fixture.write_text(source)
+                result = self.invoke()
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(diagnostic, result.stdout)
+                self.assertIn(str(fixture), result.stdout)
 
 
 RECORDER = r'''
@@ -339,7 +414,9 @@ class LaunchFixture(unittest.TestCase):
                 result = self.invoke(scope, **{SELECTOR: "discard even malformed"})
                 self.assertEqual(result.returncode, 0, result.stdout)
                 scope_event, = self.records(scope)
-                pair = [self.root / ".raven/check" / name for name in ("noko", "noko-storage")]
+                with patch.dict(os.environ, {}, clear=True):
+                    cli = self.root / check_modes.noko().relative_to(ROOT)
+                pair = [cli, cli.with_name("noko-storage")]
                 self.assertEqual(scope_event["argv"], (["--ordinary"] if scope == "services" else [])
                                  + [str(item) for item in pair])
                 env = scope_event["env"]
@@ -362,8 +439,12 @@ class LaunchFixture(unittest.TestCase):
 
     def test_release_services_and_rehearsal_have_exactly_one_frozen_export(self):
         digest, _ = self.pin()
+        with patch.dict(os.environ, {MODE: "1"}, clear=True):
+            release_cli = self.root / check_modes.noko().relative_to(ROOT)
         for scope, mode in (("services", "1"), ("rehearsal", "")):
             with self.subTest(scope=scope):
+                with patch.dict(os.environ, {MODE: mode}, clear=True):
+                    expected_flag = check_modes.tool()
                 result = self.invoke(scope, **{SELECTOR: digest, MODE: mode})
                 self.assertEqual(result.returncode, 0, result.stdout)
                 launched = self.receipt(scope, 0)
@@ -396,24 +477,32 @@ class LaunchFixture(unittest.TestCase):
                         ("odin/cmd/noko-desktop-delivery", "tests/desktop_delivery/command/sibling"),
                         (command, sibling)):
                     self.assertEqual(build["argv"], [
-                        "build", package, "-o:" + ("speed" if mode else "none"),
+                        "build", package, expected_flag,
                         "-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access",
                         "-custom-attribute:raven_checked,raven_wrap", "-out:" + output,
                     ])
                     self.assertNotIn(SELECTOR, build["env"])
         services, = self.records("services")
         self.assertEqual(services["argv"],
-                         ["--ordinary", str(self.root / ".raven/bin/noko"),
-                          str(self.root / ".raven/bin/noko-storage")])
+                         ["--ordinary", str(release_cli), str(release_cli.with_name("noko-storage"))])
         self.assertEqual(services["env"][MODE], "1")
         self.assertEqual(len(self.records("export")), 2)
         self.assertEqual(len(self.records("build")), 4)
         self.unchanged_pair()
 
     def test_entry_rejects_filters_ambient_approval_and_bad_mode_before_children(self):
+        with patch.dict(os.environ, {MODE: "1"}, clear=True):
+            release_label = check_modes.last()
+        for value in (release_label, "0"):
+            with self.subTest(mode=value), patch.dict(os.environ, {MODE: value}, clear=True):
+                with self.assertRaises(SystemExit) as rejected:
+                    check_modes.release()
+                self.assertEqual(rejected.exception.code, 2)
+                result = self.invoke("social", **{MODE: value})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(b"ODIN_CHECK_RELEASE must be 1, or unset or empty", result.stdout)
         for key, value in (("NOKO_SOCIAL_CASES", ""), ("NOKO_SOCIAL_CASES", "x-probe"),
-                           ("NOKO_DELIVERY_SOURCE", ""), ("NOKO_COMPLETION_OTHER", ""),
-                           (MODE, "speed"), (MODE, "0")):
+                           ("NOKO_DELIVERY_SOURCE", ""), ("NOKO_COMPLETION_OTHER", "")):
             with self.subTest(key=key, value=value):
                 self.assertNotEqual(self.invoke("social", **{key: value}).returncode, 0)
         self.assertNotEqual(self.invoke("services", "--observe").returncode, 0)
