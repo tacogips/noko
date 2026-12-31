@@ -6,7 +6,6 @@ import "core:c"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
-import "core:time"
 import tr "../../connectors/transport"
 import relay "../../connectors/webhooky"
 import sch "../../eventschedules"
@@ -138,6 +137,7 @@ Ees_Relay_Options :: struct {
 	existing_position: bool, // a checkpoint (pending or settled) already exists
 	test: ^tr.Test_Setup, // consulted only in test builds
 	test_deadline: ^bool, // borrowed through close and read between exchanges
+	test_seconds: ^i64, // borrowed through close and set between synchronous calls
 }
 
 @(private = "file")
@@ -248,7 +248,19 @@ ees_relay_registration_open :: proc(s: ^Ees_Relay_State) -> bool {
 // lock, before recovery or any exchange. The driver table alone cannot admit.
 ees_relay_open :: proc(opt: Ees_Relay_Options, a: mem.Allocator) -> (rawptr, bool) {
 	when !ODIN_TEST {
-		if opt.test != nil || opt.test_deadline != nil do return nil, false
+		if opt.test != nil || opt.test_deadline != nil || opt.test_seconds != nil do return nil, false
+	} else {
+		if opt.test_seconds != nil {
+			if opt.test == nil || len(opt.test.grants) != 1 || opt.test.roots == nil ||
+			   opt.descriptor.operation != .Relay_Verify {
+				return nil, false
+			}
+			grant := opt.test.grants[0]
+			if grant.host != "relay.test" || grant.address != ([4]u8{127, 0, 0, 1}) ||
+			   grant.port == 0 || grant.plain || opt.descriptor.binding.endpoint != "https://relay.test" {
+				return nil, false
+			}
+		}
 	}
 	if !ees_relay_descriptor_valid(opt.descriptor) || opt.store == nil ||
 	   opt.store.lock < 0 || opt.binding != opt.store.binding || !ees_checkpoint_current(opt.store) {
@@ -264,7 +276,10 @@ ees_relay_open :: proc(opt: Ees_Relay_Options, a: mem.Allocator) -> (rawptr, boo
 	if !relay.supervisor_open(&s.session, opt.descriptor.binding.endpoint, opt.descriptor.fetch_uuid, test, a) {
 		return nil, false
 	}
-	when ODIN_TEST {s.session.test_deadline = opt.test_deadline}
+	when ODIN_TEST {
+		s.session.test_deadline = opt.test_deadline
+		s.session.test_seconds = opt.test_seconds
+	}
 	if opt.descriptor.operation == .Relay_Verify {
 		base: posix.stat_t
 		if !hook_policy.valid_id(opt.instance) || opt.base_fd < 0 ||
@@ -805,7 +820,7 @@ ees_relay_prepare_tx :: proc(s: ^Ees_Relay_State, db: rawptr, request: evs.Remot
 		return .Publish if existing.checksum == sum && existing.prior == prior &&
 		                   existing.token == observation.token && existing.wire == wire else .Denied
 	}
-	now := time.to_unix_nanoseconds(time.now()) / i64(time.Second)
+	now := relay.supervisor_seconds(&s.session)
 	if now <= 0 || now > max(i64)-relay.REPLAY_SECONDS ||
 	   hook.recheck(&hook.Record{stamp = s.draft.stamp}, {now, true}, relay.SKEW, relay.request_cancelled(request)) != .None {
 		return .Denied

@@ -21,6 +21,7 @@ Supervisor :: struct {
 	connected, terminal: bool,
 	notice: Notice,
 	test_deadline: ^bool, // consulted only between exchanges in test builds
+	test_seconds: ^i64, // borrowed test clock, stable during synchronous calls
 }
 
 // A canonical HTTPS DNS origin. No path, even a trailing slash, is part
@@ -237,7 +238,7 @@ observe :: proc(s: ^Supervisor, request: evs.Remote_Request, data: []u8, credent
 	binding := request.descriptor.binding
 	wire, token: string
 	if request.descriptor.operation == .Relay_Verify {
-		now := time.to_unix_nanoseconds(time.now()) / i64(time.Second)
+		now := supervisor_seconds(s)
 		result: Verify_Result
 		wire, token, evidence^, result = verify(&record, reg, request.descriptor.frame_authority,
 			{now, now > 0}, binding.include_fetched, request_cancelled(request), credential, scratch, output)
@@ -278,4 +279,12 @@ observe :: proc(s: ^Supervisor, request: evs.Remote_Request, data: []u8, credent
 	items[0].envelope = wire
 	out.result, out.token, out.events = .Page, token, items
 	return
+}
+
+// The same clock feeds verification and the owner's transactional recheck.
+supervisor_seconds :: proc(s: ^Supervisor) -> i64 {
+	when ODIN_TEST {
+		if s.test_seconds != nil do return s.test_seconds^
+	}
+	return time.to_unix_nanoseconds(time.now()) / i64(time.Second)
 }
