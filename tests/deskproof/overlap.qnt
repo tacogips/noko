@@ -260,6 +260,60 @@ module overlap {
     },
   }
 
+  // Reconstruct both Run successors from the recorded preimage and request.
+  // Neither the reported verdicts nor the callback bits authorize this append.
+  val runSuccessor = last.op == "Run" implies {
+    val before = last.before
+    val historical = query(before, "Run", "Concurrent_Run", before.row, last.target, 0)
+    val policy = query(before, "Run", "Concurrent_Run", before.row, before.nextId, 0)
+    val guardMatches = last.arg == 0 or frozenAdmission == admission(before)
+    val writer = if (guardMatches) policy else "Stale"
+    val historicalReserve = historical == "Reserve"
+    val writerReserve = writer == "Reserve"
+    val physicalSuccess = lockedWriter and writerReserve
+    val rows = before.rows.append(entry(before.nextId, before.row, before.selected, "Starting"))
+    val appended = before.with("rows", rows).with("nextId", before.nextId + 1)
+      .with("count", rows.select(active).length()).with("held", before.nextId)
+    val expected = if (lockedWriter) (if (writerReserve) appended else before)
+      else if (historicalReserve) appended else before
+    and {
+      if (last.arg == 0) last.target == before.nextId
+      else last.arg == 1 and frozen != 0 and last.target == frozen,
+      last.reason == (if (historicalReserve) "None" else historical),
+      last.effect == (if (historicalReserve) "Reserve" else "None"),
+      not(last.first), last.physical == "None",
+      last.policy == policy, last.writer == writer,
+      last.fit == physicalSuccess, last.prepare == physicalSuccess,
+      last.reserved == physicalSuccess, last.create == physicalSuccess,
+      c == expected,
+      writerReserve implies historicalReserve,
+      historicalReserve and writer == "Stale" implies and {
+        last.arg == 1, before.nextId == frozen, before.selected != frozenAdmission.selected,
+      },
+    }
+  }
+
+  val frozenCapture = and {
+    if (frozen == 0) frozenAdmission == noAdmission
+    else and {
+      frozen == 1, frozenAdmission.nextId == 1,
+      frozenAdmission.row == 1, frozenAdmission.selectedRev == 1,
+      Set(1, 2).contains(frozenAdmission.selected),
+      frozenAdmission.count == 0, frozenAdmission.sessions == [],
+    },
+    last.op == "freezeTwo" implies and {
+      c == last.before, frozen == last.target, frozenAdmission == admission(last.before),
+    },
+  }
+
+  val equalReload = last.op == "Reload" implies {
+    val before = last.before
+    val eligible = before.authorized and before.live and validProjection(before)
+      and not(before.rows.indices().exists(i => before.rows[i].phase == "Starting"))
+    (eligible and last.target == before.selected and before.selectedRev == before.row) implies
+      (c == before and last == ev("Reload", before.selected, 0, before, "None", false))
+  }
+
   val noFull = not(fullSeen)
   val noRace = not(raceSeen)
   action twoRunning = init.then(reserve(false)).then(target("Start", 1, 0))
@@ -309,4 +363,49 @@ module overlap {
     .then(probe(20, 0)).expect(last.reason == "Exhausted")
     .then(probe(21, 0)).expect(last.reason == "Exhausted")
     .then(probe(22, 0)).expect(safe and last.effect == "Reserve")
+
+  pure val emptyB = base.with("selected", 2)
+  pure def firstStarting(selection: int): Context =
+    base.with("selected", selection).with("rows", [entry(1, 1, selection, "Starting")])
+      .with("nextId", 2).with("count", 1).with("held", 1)
+
+  def hasCapture(selection: int): bool =
+    frozen == 1 and frozenAdmission == admission(base.with("selected", selection))
+  def observedEqualReload(selection: int): bool =
+    equalReload and last.op == "Reload" and last.target == selection
+      and last.reason == "None" and last.effect == "None"
+  val equalReloadOfB = observedEqualReload(2) and c == emptyB and hasCapture(1)
+  val frozenARefusedOnB = safe and runSuccessor and hasCapture(1) and last.before == emptyB
+    and last.op == "Run" and last.target == 1 and last.arg == 1
+    and last.reason == "None" and last.effect == "Reserve"
+    and last.policy == "Reserve" and last.writer == "Stale"
+    and not(last.fit) and not(last.prepare) and not(last.reserved) and not(last.create)
+  val physicalReserve = safe and runSuccessor and lockedWriter and last.op == "Run" and last.writer == "Reserve"
+
+  action recorded109Prefix = probe(1, 3).then(slotProbe(2)).then(freeze)
+    .expect(frozenCapture and hasCapture(1))
+    .then(target("Settle", 3, 2)).then(target("Cancel", 4, 0)).then(target("Cancel", 4, 0))
+    .then(reload(2)).then(reload(2)).expect(equalReloadOfB)
+    .then(target("Cancel", 4, 0)).then(target("Cancel", 2, 0))
+    .then(reload(2)).expect(equalReloadOfB).then(reserve(true))
+
+  run physical_109_prefix_run = physicalInit.then(recorded109Prefix)
+    .expect(frozenARefusedOnB and lockedWriter and c == emptyB)
+  run equal_a_run = physicalInit.then(freeze).then(reload(1))
+    .expect(observedEqualReload(1) and c == base and hasCapture(1))
+    .then(reserve(true)).expect(physicalReserve and last.arg == 1 and hasCapture(1) and c == firstStarting(1))
+  run repeated_b_run = physicalInit.then(freeze).then(reload(2)).then(reload(2)).expect(equalReloadOfB)
+    .then(reserve(true)).expect(frozenARefusedOnB and lockedWriter and c == emptyB)
+  run captured_b_run = physicalInit.then(reload(2)).then(freeze).expect(frozenCapture and hasCapture(2))
+    .then(reserve(true)).expect(physicalReserve and last.arg == 1 and hasCapture(2) and c == firstStarting(2))
+  run fresh_b_after_refusal_run = physicalInit.then(freeze).then(reload(2)).then(reserve(true))
+    .expect(frozenARefusedOnB and lockedWriter and c == emptyB)
+    .then(reserve(false)).expect(physicalReserve and last.arg == 0
+      and last.before == emptyB and hasCapture(1) and c == firstStarting(2))
+
+  // Export explicitly as historical .baseline diagnostics outside _run$ discovery.
+  run historical_109_min = init.then(freeze).then(reload(2)).then(reserve(true))
+    .expect(frozenARefusedOnB and not(lockedWriter) and c == firstStarting(2))
+  run historical_109_prefix = init.then(recorded109Prefix)
+    .expect(frozenARefusedOnB and not(lockedWriter) and c == firstStarting(2))
 }
