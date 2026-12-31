@@ -35,7 +35,7 @@ content digests.
 The source export contains the reviewed tracked tree, its vendored source and
 the prepared Hako SQLite archive and HTTP TLS package at their existing
 in-tree import paths. Export Soko at
-`10d55f2f41fc92ea4d7319364c2d5d9b7e1368f5`, the revision required by the
+`2596ef557673c1391ce557dfe8f5ee01d1c991be`, the revision required by the
 reviewed delivery contract and the existing storage build task. A checkout
 whose gitlink differs needs an explicitly approved prepared input before it
 can supply the acceptance build. The trusted launcher verifies the source
