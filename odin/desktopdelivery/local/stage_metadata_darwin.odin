@@ -159,74 +159,15 @@ stage_seal_metadata :: proc(workspace: ^Workspace, parent: posix.FD, leaf: cstri
 
 @(private)
 load_stage_metadata :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, cleanup: ^dd.Error) -> (Stage_Creation, dd.Error) {
-	store := workspace.metadata_store
-	if store == nil do return {}, .None
-	if !directory_current(store) do return {}, .Identity
-	buffer: [64]u8
-	name := pin_name("stage-metadata-", pin.generation, &buffer)
-	_, exists, err := named_install(store.fd, name)
-	if err != .None || !exists do return {}, err
-	fd, node, opened := open_install_node(store.fd, name, FILE_MODE | 0o400, store.id.device, cleanup)
-	if opened != .None do return {}, opened
-	bytes: [STAGE_METADATA_SIZE]u8
-	ok := node.stat.st_size == len(bytes) && read_install(fd, bytes[:], 0)
-	last, named := verify_install_node(store.fd, name, fd, FILE_MODE | 0o400, store.id.device)
-	if posix.close(fd) != .OK {
-		cleanup^ = .IO
-		return {}, .IO
-	}
-	if !ok || !named || !same_node(node, last) || !directory_current(store) do return {}, .Identity
-	payload_end :: STAGE_METADATA_SIZE - len(dd.Digest{})
-	sum := record_digest(bytes[:payload_end])
-	if string(bytes[:len(STAGE_METADATA_MAGIC)]) != STAGE_METADATA_MAGIC ||
-	   string(bytes[payload_end:]) != string(sum[:]) {
-		return {}, .Identity
-	}
-	wire := Record_Wire{data = bytes[len(STAGE_METADATA_MAGIC):payload_end], reading = true, ok = true}
-	id: dd.Root_ID
-	pinned: dd.Bundle_Pin
-	creation: Stage_Creation
-	wire_stage_metadata(&wire, &id, &pinned, &creation)
-	if !wire.ok || wire.offset != len(wire.data) || id != workspace.directory.id || pinned != pin do return {}, .Identity
-	return creation, .None
+	return load_stage_metadata_impl(workspace, pin, cleanup, nil, false, close_install_read_checked)
 }
 
 @(private)
 verify_stage_tree :: proc(parent: posix.FD, leaf: cstring, device: u64, creation: ^Stage_Creation, cleanup: ^dd.Error) -> dd.Error {
-	if leaf == nil || !valid_leaf(string(leaf)) do return .Invalid
-	return verify_stage_node(parent, leaf, DIR_MODE | 0o755, device, creation, cleanup, -1)
+	return verify_stage_tree_impl(parent, leaf, device, creation, cleanup, nil, false, close_install_read_checked)
 }
 
 @(private)
 verify_stage_node :: proc(parent: posix.FD, leaf: cstring, mode: u16, device: u64, creation: ^Stage_Creation, cleanup: ^dd.Error, member: int) -> dd.Error {
-	fd, node, err := open_install_node(parent, leaf, mode, device, cleanup)
-	if err != .None do return err
-	if !stage_metadata_matches(node, creation.nodes[member+1]) {
-		err = .Identity
-	} else if mode & TYPE_MASK == DIR_MODE {
-		names: [dd.BUNDLE_MEMBER_COUNT]cstring
-		expected: u16
-		for part, i in install_layout {
-			if part.parent != member do continue
-			names[i] = part.name
-			expected |= member_bit(i)
-		}
-		listed, status := list_install(fd, names[:], cleanup)
-		err = status
-		if err == .None && listed != expected do err = .Membership
-		if err == .None {
-			for part, i in install_layout {
-				if part.parent != member do continue
-				err = verify_stage_node(fd, part.name, part.mode, device, creation, cleanup, i)
-				if err != .None do break
-			}
-		}
-	}
-	last, named := verify_install_node(parent, leaf, fd, mode, device)
-	if !named || !same_node(node, last) do err = .Identity
-	if posix.close(fd) != .OK {
-		cleanup^ = .IO
-		if err == .None do err = .IO
-	}
-	return err
+	return verify_stage_node_impl(parent, leaf, mode, device, creation, cleanup, member, nil, false, close_install_read_checked)
 }
