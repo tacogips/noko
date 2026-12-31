@@ -174,19 +174,27 @@ theorem init_establishes (v : Valuation) (h : Init v) : I v.s ∧ safe v := by
 -- Every case, including refusals and stutters, is still owed this obligation.
 -- It is intentionally a proposition, with no inhabitant assumed by the target.
 def OneStep : Prop :=
-  ∀ v w, I v.s → Step v w → I w.s ∧ safe w
+  ∀ (v w : Valuation), I v.s → Step v w → I w.s ∧ safe w
+
+-- Keep the action abstract while elaborating its dependent branch argument.
+private def CasePreservation (action : Action) (v w : Valuation) : Prop :=
+  ∀ (branch : Branch action), I v.s → CaseHolds w action branch → I w.s ∧ safe w
 
 def OneStepCases : Prop :=
-  ∀ v w (branch : Branch (step v.s)), I v.s →
-    CaseHolds w (step v.s) branch → I w.s ∧ safe w
+  ∀ (v w : Valuation), CasePreservation (step v.s) v w
 
-theorem one_step_iff_case_obligations : OneStep ↔ OneStepCases := by
+private theorem preservation_iff_cases (action : Action) (v w : Valuation) :
+    (I v.s → Holds w action → I w.s ∧ safe w) ↔ CasePreservation action v w := by
   constructor
-  · intro preserve v w branch invariant caseHolds
-    exact preserve v w invariant ((step_iff_cases v w).mpr ⟨branch, caseHolds⟩)
-  · intro preserve v w invariant edge
-    obtain ⟨branch, caseHolds⟩ := (step_iff_cases v w).mp edge
-    exact preserve v w branch invariant caseHolds
+  · intro preserve branch invariant caseHolds
+    exact preserve invariant ((holds_iff_case w action).mpr ⟨branch, caseHolds⟩)
+  · intro preserve invariant edge
+    obtain ⟨branch, caseHolds⟩ := (holds_iff_case w action).mp edge
+    exact preserve branch invariant caseHolds
+
+theorem one_step_iff_case_obligations : OneStep ↔ OneStepCases :=
+  ⟨fun preserve v w => (preservation_iff_cases (step v.s) v w).mp (preserve v w),
+   fun preserve v w => (preservation_iff_cases (step v.s) v w).mpr (preserve v w)⟩
 
 inductive Reachable : Valuation → Prop where
   | start {v} : Init v → Reachable v
