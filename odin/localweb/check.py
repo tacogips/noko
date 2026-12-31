@@ -39,6 +39,7 @@ INDUCTION_DESIGN = "docs/migration/browser-console-induction.md"
 BROWSER_MODEL = "odin/localweb/browser.qnt"
 BROWSER_ASSET = "tests/local_web/browser_asset.py"
 BROWSER_REPLAY = "tests/local_web/browser_replay.py"
+BROWSER_PRIOR = "tests/local_web/browser_prior.py"
 MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 DRAFT_RECOVERY = ("webhost.editor_draft_launch_recovery", "webhost.editor_draft_save_recovery")
 TESTS = {
@@ -76,7 +77,7 @@ TESTS = {
                 "browser_transport_fails_before_publication_and_recovers",
                 "browser_transport_resumes_partial_send_and_bounds_stalls",
                 "browser_transport_refuses_a_late_terminal_chunk",
-                "browser_public_serve_mount_and_shutdown"],
+                "browser_public_serve_mount_and_shutdown", "browser_graph_fixture_matches_probe_contract"],
     "serviceclient": ["accepted_descriptor_matches_only_its_process", "decodes_exact_responses", "poll_request_is_exact",
                       "ticket_compares_revision_incarnation_and_binding", "index_rename_decides_pending_session_recovery",
                       "native_account_requests_keep_account_and_device_headers_separate",
@@ -471,7 +472,12 @@ def omitted(run, label, replay, traces, vectors):
             sys.exit(f"the full verdict accepts an omitted {kind} comparison of {label}")
 
 
-def formal(run, label, command, inputs=()):
+def formal(run, label, command, inputs=(), *, prior_work=None, seconds=180):
+    if prior_work is not None:
+        if inputs:
+            sys.exit("browser prior commands cannot have additional inputs")
+        return run(label, ["python3", "-B", BROWSER_PRIOR, prior_work, "--seconds", str(seconds),
+                           "--reuse-only", *command])
     extra = [arg for path in inputs for arg in ("--input", path)]
     return run(label, ["python3", "-B", FORMAL, *extra, *command])
 
@@ -491,19 +497,20 @@ def audit_induction(text):
             sys.exit(f"Lean induction theorem {name} depends on an unexpected axiom")
 
 
-def named_traces(run, label, model, directory):
-    directory.mkdir()
+def named_traces(run, label, model, directory, *, prior_work=None):
+    directory.mkdir(mode=0o700 if prior_work is not None else 0o777)
     formal(run, label, ["quint", "test", model, f"--main={Path(model).stem}", "--match=_run$",
-                        "--backend", "rust", "--seed=12345", "--out-itf", directory / "{test}.itf.json"])
+                        "--backend", "rust", "--seed=12345", "--out-itf", directory / "{test}.itf.json"],
+           prior_work=prior_work)
 
 
-def simulate(run, label, model, invariant, steps, directory=None):
+def simulate(run, label, model, invariant, steps, directory=None, *, prior_work=None):
     command = ["quint", "run", model, f"--main={Path(model).stem}", f"--invariant={invariant}",
                "--max-samples=1000", f"--max-steps={steps}", "--seed=12345", "--backend", "rust", "--verbosity=1"]
     if directory is not None:
-        directory.mkdir()
+        directory.mkdir(mode=0o700 if prior_work is not None else 0o777)
         command += ["--n-traces=1000", "--out-itf", directory / "{seq}.itf.json"]
-    formal(run, label, command)
+    formal(run, label, command, prior_work=prior_work)
 
 
 def trace_inventory(directory, names):
@@ -526,15 +533,16 @@ def count_trace_rows(paths, rows, *, each=None):
     print(f"counted {len(paths)} traces and {total} states in {paths[0].parent}", flush=True)
 
 
-def browser_formal_and_replay(run, work, browser_search_options):
+def browser_formal_and_replay(run, work, prior_work):
     """Check the additive models and run the current packed reducer in system JSC."""
     if not browser_mutations_match(Path(BROWSER_MODEL).read_text()):
         sys.exit("browser mutation invariants or actions differ from the reviewed inventory")
     for model, stem, invariant, steps in ((STEP_MODEL, "web-step", "preserved", 30),
                                            (BROWSER_MODEL, "browser", "safe", 60)):
-        formal(run, stem + "-check", [".raven/raven", "quint", "check", model])
-        simulate(run, stem + "-simulation", model, invariant, steps, work / (stem + "-simulated"))
-        named_traces(run, stem + "-runs", model, work / (stem + "-directed"))
+        prior = prior_work if model == BROWSER_MODEL else None
+        formal(run, stem + "-check", [".raven/raven", "quint", "check", model], prior_work=prior)
+        simulate(run, stem + "-simulation", model, invariant, steps, work / (stem + "-simulated"), prior_work=prior)
+        named_traces(run, stem + "-runs", model, work / (stem + "-directed"), prior_work=prior)
 
     step_runs = re.findall(r"(?m)^  run (\w+_run) =", Path(STEP_MODEL).read_text())
     step_negatives = re.findall(r"(?m)^  val (never\w+):", Path(STEP_MODEL).read_text())
@@ -546,20 +554,22 @@ def browser_formal_and_replay(run, work, browser_search_options):
     run("veil-ready", [".raven/raven", "veil", "install", "--check"], timeout=180,
         judged=lambda code, text: code == 0 and len(re.findall(r"(?m)^ready\b.*$", text)) == 1)
     step_inputs = (MODEL, CORRESPONDENCE, INDUCTION_PROOF)
-    for model, invariant, states, negatives, inputs, options in (
-        (STEP_MODEL, "preserved", 2035, [(name, ()) for name in STEP_NEGATIVES], step_inputs, ()),
+    for model, invariant, states, negatives, inputs, prior in (
+        (STEP_MODEL, "preserved", 2035, [(name, ()) for name in STEP_NEGATIVES], step_inputs, None),
         (BROWSER_MODEL, "safe", 2556, [(name, ("--step", action)) for name, action, _ in BROWSER_NEGATIVES],
-         (), browser_search_options),
+         (), prior_work),
     ):
         # formal.py checks cached evidence and the named verdict. Also require the full Veil state count.
         stem = Path(model).stem
         text = formal(run, f"verify-{stem}-{invariant}",
-                      [*options, ".raven/raven", "quint", "verify", model, "--invariant", invariant], inputs)
+                      [".raven/raven", "quint", "verify", model, "--invariant", invariant], inputs,
+                      prior_work=prior, seconds=179 if prior is not None else 180)
         if f"holds {invariant}: veil, {states} states" not in text.splitlines():
             sys.exit(f"{model}: expected Veil to exhaust all {states} states")
         for name, step in negatives:
             formal(run, f"refute-{stem}-{name}",
-                   [*options, ".raven/raven", "quint", "refute", model, name, *step], inputs)
+                   [".raven/raven", "quint", "refute", model, name, *step], inputs,
+                   prior_work=prior, seconds=179 if prior is not None else 180)
 
     # The replay checks both directories, every row, and the pinned first divergences.
     run("browser-jsc-replay", ["python3", "-B", BROWSER_REPLAY, "--directed", work / "browser-directed",
@@ -572,14 +582,20 @@ def main():
     # before a solver started. The three completed browser searches used 179s.
     prior_budget = os.environ.get("NOKO_BROWSER_REUSE_SECONDS")
     if prior_budget not in (None, "179"):
-        sys.exit("NOKO_BROWSER_REUSE_SECONDS must be unset or 179 for prior browser search evidence")
-    browser_search_options = ("--seconds", prior_budget, "--reuse-only") if prior_budget else ()
+        sys.exit("NOKO_BROWSER_REUSE_SECONDS must be unset or 179 for prior browser evidence")
+    if prior_budget:
+        from local_web.browser_prior import reviewed_mode
+        try:
+            reviewed_mode()
+        except ValueError as error:
+            sys.exit(f"browser prior: {error}")
     check_judgments()
     if not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     os.chdir(ROOT)
     run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve(strict=True)
     work = Path(tempfile.mkdtemp(prefix="web.", dir=run_dir))
+    prior_work = work if prior_budget else None
     check_line_endings(work)
     logs = Path(tempfile.mkdtemp(prefix="web-bootstrap-logs.", dir=ROOT / ".raven"))
     print("logs", logs, flush=True)
@@ -670,9 +686,9 @@ def main():
         run(f"consumer-{mode}", [f"{work}/consumer-{mode}"], record=CONSUMER_RECORD)
 
     traces = work / "traces"
-    formal(run, "quint-check", [".raven/raven", "quint", "check", MODEL])
-    named_traces(run, "quint-runs", MODEL, traces)
-    simulate(run, "quint-invariant", MODEL, "safe", 30)
+    formal(run, "quint-check", [".raven/raven", "quint", "check", MODEL], prior_work=prior_work)
+    named_traces(run, "quint-runs", MODEL, traces, prior_work=prior_work)
+    simulate(run, "quint-invariant", MODEL, "safe", 30, prior_work=prior_work)
     print("unbounded web.safe remains NO VERDICT (w-veil2.log, exit 124 at 180s)", flush=True)
     witnesses = trace_inventory(traces, (f"{name}_run" for name in RUNS))
     count_trace_rows(witnesses, WEB_TRACE_ROWS)
@@ -748,7 +764,7 @@ def main():
         trace = live / f"{witness}_run.itf.json"
         run(f"mutant-{name}", [exe, trace], divergence=divergence_line(trace, row, field))
 
-    browser_formal_and_replay(run, work, browser_search_options)
+    browser_formal_and_replay(run, work, prior_work)
 
     binaries = []
     for mode, option in MODES.items():
