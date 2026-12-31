@@ -209,6 +209,7 @@ Operation :: enum u8 {
 	Serve_Client_Use,
 	Serve_Client_Remove,
 	Serve_Client_Status,
+	Connector, // shared by every connector row; Entry.index identifies its position
 }
 
 Group :: enum u8 {
@@ -250,6 +251,7 @@ Group :: enum u8 {
 	Search_Index,
 	Routine,
 	Service,
+	Connector,
 }
 
 Effect :: enum u8 {
@@ -276,6 +278,7 @@ Grant :: enum u8 {
 	Loopback_Store_Launch,
 	// A read of one private directory that still needs a grant frame on an inherited descriptor.
 	Store_Read,
+	Connector_Operation, // exact capability in Entry.grant_text
 }
 
 Result :: enum u8 {
@@ -289,6 +292,7 @@ Result :: enum u8 {
 
 Entry :: struct {
 	op:        Operation,
+	index:     int, // position in discovery, independent of the operation kind
 	id:        string, // qualified, stable, independent of label and order
 	group:     Group,
 	label:     string,
@@ -298,6 +302,7 @@ Entry :: struct {
 	effect:    Effects,
 	effect_in: string,
 	grant:     Grant,
+	grant_text: string, // exact operation grant for a connector
 	condition: string,
 	offline:   string,
 	limit:     string,
@@ -349,6 +354,7 @@ GROUP_TITLES := [Group]string {
 	.Search_Index = "local persistent search index (one explicit private index directory; derived, rebuildable, no network, no provider)",
 	.Routine  = "local routine registry (records intent; active routines fire only under noko events serve --routine-store)",
 	.Service  = "local service catalog (read-only declarations and availability; never launches or writes)",
+	.Connector = "Connector operations (explicit account and exact operation grant)",
 }
 
 // Shared fields of the storage entries. The argv text equals the storagecli help lines.
@@ -1421,21 +1427,28 @@ TABLE := #partial [Operation]Entry {
 
 // Number of shipped entries.
 count :: proc "contextless" () -> int {
-	return len(Operation)
+	return int(Operation.Connector) + connector_count()
 }
 
-// Entry by position, by value. ok is false for any index out of range.
-// Document operations are a projection of the connector catalog, the only
-// production source of their IDs, usage text, effects and limits.
+// Entry by position, by value. ok is false for out-of-range indices or
+// invalid connector metadata. The connector suffix shares a single kind.
 at :: proc "contextless" (index: int) -> (e: Entry, ok: bool) {
-	if index < 0 || index >= len(Operation) {
+	if index < 0 || index >= count() {
 		return {}, false
 	}
-	op := Operation(index)
-	if op >= .Document_Detect && op <= .Document_Convert {
-		return project(op, index - int(Operation.Document_Detect))
+	if index >= int(Operation.Connector) {
+		e, ok = connector_at(index - int(Operation.Connector))
+	} else {
+		op := Operation(index)
+		if op >= .Document_Detect && op <= .Document_Convert {
+			e, ok = project(op, index - int(Operation.Document_Detect))
+		} else {
+			e, ok = with_catalog(with_window(TABLE[op])), true
+		}
 	}
-	return with_catalog(with_window(TABLE[op])), true
+	if !ok {return {}, false}
+	e.index = index
+	return e, true
 }
 
 // The catalog resume form follows the ordinary and window forms, so catalog

@@ -25,7 +25,8 @@ FIELDS :: 11
 MAX_LINE :: 4096
 // The modeled table size. Storage rows and the rows from INDEX_FIRST up to the
 // work additions, and the service rows, record their whole limit. The others record excerpts.
-COUNT :: 159
+COUNT :: 181
+CONNECTOR_FIRST :: 159
 SERVICE_FIRST :: 149
 WORKER_LAST :: 118
 STORAGE_FIRST :: 119
@@ -216,6 +217,8 @@ boundaries :: proc() -> bool {
 	}
 	worker, worker_ok := operator.at(WORKER_LAST)
 	keys, keys_ok := operator.at(151)
+	managed, managed_ok := operator.at(CONNECTOR_FIRST - 1)
+	first, first_ok := operator.at(CONNECTOR_FIRST)
 	last, last_ok := operator.at(COUNT - 1)
 	reconcile, reconcile_ok := operator.at(148)
 	discover, discover_ok := operator.at(SERVICE_FIRST)
@@ -223,7 +226,15 @@ boundaries :: proc() -> bool {
 	_, past := operator.at(COUNT)
 	_, beyond := operator.at(COUNT + 1)
 	_, before := operator.at(-1)
-	return worker_ok && int(worker.op) == WORKER_LAST && last_ok && int(last.op) == COUNT - 1 && last.op == .Serve_Client_Status && keys_ok && keys.op == .Service_Key_List && serve_ok && serve.op == .Service_Serve && reconcile_ok && reconcile.op == .Workflow_Reconcile && discover_ok && discover.op == .Service_Discover && !past && !beyond && !before
+	return worker_ok && int(worker.op) == WORKER_LAST &&
+	       managed_ok && managed.index == 158 && managed.op == .Serve_Client_Status &&
+	       first_ok && first.index == CONNECTOR_FIRST && first.op == .Connector &&
+	       first.id == "noko.connector.google-service.projects.list" &&
+	       last_ok && last.index == COUNT - 1 && last.op == .Connector &&
+	       last.id == "noko.connector.google-service.billing.unlink" &&
+	       keys_ok && keys.op == .Service_Key_List && serve_ok && serve.op == .Service_Serve &&
+	       reconcile_ok && reconcile.op == .Workflow_Reconcile && discover_ok && discover.op == .Service_Discover &&
+	       !past && !beyond && !before
 }
 
 replay_file :: proc(path: string) -> bool {
@@ -269,13 +280,23 @@ replay_file :: proc(path: string) -> bool {
 		if e.id != s.id {
 			return mismatch(path, i + 1, "id")
 		}
-		if int(e.op) != s.ordinal {
+		if e.index != s.ordinal {
 			return mismatch(path, i + 1, "ordinal")
+		}
+		if int(e.op) != min(s.ordinal, CONNECTOR_FIRST) {
+			return mismatch(path, i + 1, "operation kind")
 		}
 		if s.group != "*" && reflect.enum_string(e.group) != s.group {
 			return mismatch(path, i + 1, "group")
 		}
-		if s.grant != "*" && reflect.enum_string(e.grant) != s.grant {
+		grant := reflect.enum_string(e.grant)
+		if e.op == .Connector {
+			if e.grant != .Connector_Operation {
+				return mismatch(path, i + 1, "connector grant kind")
+			}
+			grant = e.grant_text
+		}
+		if s.grant != "*" && grant != s.grant {
 			return mismatch(path, i + 1, "grant")
 		}
 		if s.effects != "*" && effects_csv(e.effect) != s.effects {

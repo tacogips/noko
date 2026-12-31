@@ -105,7 +105,17 @@ google_service_family_help :: proc(args: []string) -> (int, bool) {
 	if !ok || selection.mode != .Help {return 0, false}
 	flowrun.native_ignore_sigpipe()
 	buffer: [8192]u8
-	NOTICE :: "Project, service, and key discovery, reads, IAM checks, billing reads, and quota lists are available. Changes require a separate confirmation.\n\n"
+	NOTICE :: "Google Service Connector\n\n" +
+		"Use an explicit account with the required role and pass the exact operation as --grant.\n" +
+		"services.list lists enabled services only. For a project number, use the numeric part of\n" +
+		"the projects/N result from a separately granted projects.get. Use services.get to check a named service's state.\n" +
+		"Preview changes with --plan. Apply with the reviewed intent ID and digest and the same operands.\n" +
+		"Use --status ID with the same operation, account and grant to reconcile a saved intent.\n\n" +
+		"Sign in with the role you need, for example:\n" +
+		"  noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300\n" +
+		"  noko google auth login --account cloud-write --service google-service:writer --no-browser --timeout 300\n" +
+		"Finish in the running command. On expiry, rerun login and use the fresh sign-in link.\n" +
+		"Never paste a callback URL.\n\n"
 	copy(buffer[:], NOTICE)
 	text, fits := guides.google_service_help(buffer[len(NOTICE):], selection.id)
 	if !fits {return 1, true}

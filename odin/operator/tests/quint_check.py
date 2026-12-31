@@ -74,7 +74,8 @@ run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples
 
 NAMED = ["topic", "generation", "occurrence", "diff", "events", "models", "cancel", "resume", "continue_host", "local_continue", "status", "lineage",
          "worker", "storage", "reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy",
-         "workflow_reconcile", "service", "key_list", "key_list_miss", "client", "near_miss", "near_miss_added", "invalid_index"]
+         "workflow_reconcile", "service", "key_list", "key_list_miss", "client", "near_miss", "near_miss_added", "invalid_index",
+         "connector_1", "connector_2", "connector_3", "connector_4"]
 FIELDS = ["op", "key", "idx", "hit", "id", "ordinal", "group", "grant", "effects", "result", "bound"]
 
 
@@ -122,7 +123,7 @@ for name in NAMED:
 # 2. Witness requirements: reject a trace set that no longer covers each case.
 CONTROL_FX = "Reads_Store,Writes_Store,Launches,Listens"
 # Named table boundaries, authored apart from the model and production.
-COUNT = 159
+COUNT = 181
 READS = "Reads_Store"
 EDITS = "Reads_Store,Writes_Store"
 SERVES = "Reads_Store,Writes_Store,Listens"
@@ -203,6 +204,50 @@ ROWS = [
     ("noko.serve.client.remove", 157, "Managed", "Profile_Write", "Reads_Profile,Writes_Profile", "Json", "one binding"),
     ("noko.serve.client.status", 158, "Managed", "Loopback", "Reads_Profile,Network", "Json",
      "four exchanges, 5 seconds per exchange, 64 KiB response"),
+    ("noko.connector.google-service.projects.list", 159, "Connector", "projects.list", "Reads_Store,Writes_Store,Network", "Json",
+     "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.projects.get", 160, "Connector", "projects.get", "Reads_Store,Writes_Store,Network", "Json",
+     "30 seconds; 1 MiB response body; 64 KiB JSON output"),
+    ("noko.connector.google-service.services.list", 161, "Connector", "services.list", "Reads_Store,Writes_Store,Network", "Json",
+     "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.services.get", 162, "Connector", "services.get", "Reads_Store,Writes_Store,Network", "Json",
+     "30 seconds; 1 MiB response body; 64 KiB JSON output"),
+    ("noko.connector.google-service.keys.list", 163, "Connector", "keys.list", "Reads_Store,Writes_Store,Network", "Json",
+     "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.keys.get", 164, "Connector", "keys.get", "Reads_Store,Writes_Store,Network", "Json",
+     "30 seconds; 1 MiB response body; 64 KiB JSON output"),
+    ("noko.connector.google-service.iam.test", 165, "Connector", "iam.test", "Reads_Store,Writes_Store,Network", "Json",
+     "32 distinct permissions; 30 seconds; 1 MiB response body; 64 KiB JSON output"),
+    ("noko.connector.google-service.quotas.list", 166, "Connector", "quotas.list", "Reads_Store,Writes_Store,Network", "Json",
+     "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.overrides.list", 167, "Connector", "overrides.list", "Reads_Store,Writes_Store,Network", "Json",
+     "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.services.enable", 168, "Connector", "services.enable", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.overrides.create", 169, "Connector", "overrides.create", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.overrides.update", 170, "Connector", "overrides.update", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.overrides.delete", 171, "Connector", "overrides.delete", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.keys.create", 172, "Connector", "keys.create", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.keys.restrict", 173, "Connector", "keys.restrict", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.projects.delete", 174, "Connector", "projects.delete", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.projects.restore", 175, "Connector", "projects.restore", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.keys.delete", 176, "Connector", "keys.delete", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.keys.restore", 177, "Connector", "keys.restore", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.billing.get", 178, "Connector", "billing.get", "Reads_Store,Writes_Store,Network", "Json",
+     "30 seconds; 1 MiB response body; 64 KiB JSON output"),
+    ("noko.connector.google-service.billing.link", 179, "Connector", "billing.link", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
+    ("noko.connector.google-service.billing.unlink", 180, "Connector", "billing.unlink", "Reads_Store,Writes_Store,Network", "Json",
+     "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"),
 ]
 for row in ROWS:
     full = dict(zip(FIELDS[4:], row))

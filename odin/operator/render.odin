@@ -8,6 +8,7 @@ package operator
 Writer :: struct {
 	buf:   []u8,
 	total: int,
+	invalid: bool,
 }
 
 @(private)
@@ -71,6 +72,9 @@ render_entry :: proc "contextless" (w: ^Writer, e: Entry) {
 	field(w, "effect:  ", e.effect_in)
 	field(w, "auth:    ", e.condition)
 	field(w, "offline: ", e.offline)
+	if e.op == .Connector {
+		field(w, "limit:   ", e.limit)
+	}
 }
 
 @(private)
@@ -79,7 +83,11 @@ render_all :: proc "contextless" (w: ^Writer) {
 	last := Group.Pdf
 	first := true
 	for i in 0 ..< count() {
-		e, _ := at(i)
+		e, ok := at(i)
+		if !ok {
+			w.invalid = true
+			return
+		}
 		if first || e.group != last {
 			put(w, "\n")
 			put(w, group_title(e.group))
@@ -111,6 +119,7 @@ render_operation :: proc "contextless" (qualified_id: string, storage: []u8) -> 
 root_size :: proc "contextless" () -> int {
 	w := Writer{}
 	render_all(&w)
+	if w.invalid {return 0}
 	return w.total
 }
 
@@ -119,7 +128,7 @@ root_size :: proc "contextless" () -> int {
 render_root :: proc "contextless" (storage: []u8) -> (out: []u8, ok: bool) {
 	w := Writer{buf = storage}
 	render_all(&w)
-	if w.total > len(storage) {
+	if w.invalid || w.total > len(storage) {
 		return nil, false
 	}
 	return storage[:w.total], true

@@ -7,6 +7,7 @@ package main
 // by hand from the three source lists.
 
 import operator "../../operator"
+import connectors "../../connectors/registry"
 import flowapi "../../flowapi"
 import runhost "../../runhost"
 import rs "../../runtimesession"
@@ -55,14 +56,15 @@ JOIN_ROWS := [?]Join_Row {
 
 @(test)
 production_join_places_every_added_operation :: proc(t: ^testing.T) {
-	testing.expect_value(t, operator.count(), JOIN_FIRST + len(JOIN_ROWS))
+	testing.expect_value(t, JOIN_FIRST + len(JOIN_ROWS), 159)
+	testing.expect_value(t, operator.count(), 181)
 	for row, i in JOIN_ROWS {
 		at, at_ok := operator.at(JOIN_FIRST + i)
 		testing.expectf(t, at_ok && at.id == row.id && at.group == row.group, "ordinal %d holds %q in %v", JOIN_FIRST + i, at.id, at.group)
 		found, found_ok := operator.lookup(row.id)
-		testing.expectf(t, found_ok && int(found.op) == JOIN_FIRST + i, "%q resolves to %v", row.id, found.op)
+		testing.expectf(t, found_ok && found.index == JOIN_FIRST + i && int(found.op) == JOIN_FIRST + i, "%q resolves to %v", row.id, found.op)
 	}
-	_, past := operator.at(JOIN_FIRST + len(JOIN_ROWS))
+	_, past := operator.at(181)
 	_, before := operator.at(-1)
 	_, near := operator.lookup("noko.work.reconcile")
 	testing.expect(t, !past && !before && !near)
@@ -70,6 +72,36 @@ production_join_places_every_added_operation :: proc(t: ^testing.T) {
 	root := make([]u8, operator.ROOT_BUF_CAP, context.temp_allocator)
 	_, fits := operator.render_root(root)
 	testing.expect(t, fits, "the joined root help exceeds its buffer")
+}
+
+@(test)
+production_join_google_service_catalog_matches_registered_operations :: proc(t: ^testing.T) {
+	Expected :: struct {grant: string, effect: connectors.Effect}
+	expected := [22]Expected{
+		{"projects.list", .Read}, {"projects.get", .Read}, {"services.list", .Read},
+		{"services.get", .Read}, {"keys.list", .Read}, {"keys.get", .Read},
+		{"iam.test", .Read}, {"quotas.list", .Read}, {"overrides.list", .Read},
+		{"services.enable", .Write}, {"overrides.create", .Write}, {"overrides.update", .Write},
+		{"overrides.delete", .Delete}, {"keys.create", .Write}, {"keys.restrict", .Write},
+		{"projects.delete", .Delete}, {"projects.restore", .Write}, {"keys.delete", .Delete},
+		{"keys.restore", .Write}, {"billing.get", .Read}, {"billing.link", .Write}, {"billing.unlink", .Write},
+	}
+	family, registered := connectors.find("google-service")
+	if !registered || len(family.operations) != len(expected) {
+		testing.fail_now(t, "Google Service must register exactly 22 operations")
+	}
+	for row, i in expected {
+		operation := family.operations[i]
+		testing.expectf(t, operation.id == row.grant && operation.scope == row.grant && operation.effect == row.effect,
+			"connector registration differs for %s", row.grant)
+		id := fmt.tprintf("noko.connector.google-service.%s", row.grant)
+		entry, at_ok := operator.at(159 + i)
+		found, lookup_ok := operator.lookup(id)
+		testing.expectf(t, at_ok && lookup_ok && entry == found && entry.index == 159 + i &&
+			entry.group == .Connector && entry.op == .Connector && entry.id == id &&
+			entry.grant == .Connector_Operation && entry.grant_text == row.grant,
+			"operator selection differs for %s", row.grant)
+	}
 }
 
 @(test)

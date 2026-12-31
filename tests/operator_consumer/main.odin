@@ -163,7 +163,8 @@ OCCURRENCE_ORDINAL :: GENERATION_ORDINAL + 1
 // Installed loopback hosts and local continue are appended at 101 to 107.
 SERVE_ORDINAL :: 101
 BASE_COUNT :: 108
-TOTAL_COUNT :: 159
+PRIOR_COUNT :: 159
+TOTAL_COUNT :: 181
 WORKER_ORDINAL :: 115
 STORAGE_ORDINAL :: 119
 STORAGE_COUNT :: 5
@@ -344,7 +345,7 @@ main :: proc() {
 	expect(rc_ok && rc.id == "noko.workflow.reconcile" && rc.group == .Durable && rc.grant == .Store_Write, "workflow reconcile entry at %d", WORKFLOW_RECONCILE_ORDINAL)
 	expect(rc_ok && rc.effect == {.Reads_Store, .Writes_Store} && int(rc.op) == WORKFLOW_RECONCILE_ORDINAL, "workflow reconcile effects or ordinal")
 	expect(rc_ok && WORKFLOW_RECONCILE_ORDINAL == 148 && WORKFLOW_RECONCILE_ORDINAL + 1 == SERVICE_ORDINAL, "workflow reconcile does not precede the service commands")
-	expect(SERVICE_ORDINAL + SERVICE_COUNT == 151 && 151 == TOTAL_COUNT - 8, "managed list follows service commands")
+	expect(SERVICE_ORDINAL + SERVICE_COUNT == 151 && 151 == PRIOR_COUNT - 8, "managed list follows service commands")
 	keys, keys_ok := operator.at(151)
 	expect(keys_ok && keys.label == "list managed grants without tokens" && keys.syntax == "noko service key list --keys DIR", "managed list syntax and label")
 	expect(keys_ok && keys.example == `noko service key list --keys "$KEYS"` && keys.example2 == "", "managed list examples")
@@ -487,7 +488,7 @@ main :: proc() {
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	expect(operator.count() == TOTAL_COUNT && SERVE_ORDINAL == OCCURRENCE_ORDINAL + 1 && SERVE_ORDINAL == 101, "total %d", operator.count())
 	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[BASE_COUNT - 1] == "noko.workflow.continue", "last base ID")
-	// The extension: exact address, position and public effect, then uniqueness across all 159.
+	// The extension: exact address, position and public effect, then uniqueness across all 181.
 	expect(WORKER_ORDINAL == BASE_COUNT + 7 && WORKER_ORDINAL + 4 == STORAGE_ORDINAL, "worker entries do not precede storage")
 	expect(operator.group_title(.Worker) == "offline worker placement (private local batches and enrolled loopback peers; native header classification with no provider)", "worker group title")
 	last_entry, last_ok := operator.at(118)
@@ -508,6 +509,27 @@ main :: proc() {
 		expect(!hit, "truncated %q matched", row.id)
 		all_ids[row.index] = row.id
 	}
+	expect(BASE_COUNT + len(EXTENSION) == PRIOR_COUNT, "legacy prefix must end at 158")
+	connector_grants := [22]string{
+		"projects.list", "projects.get", "services.list", "services.get", "keys.list", "keys.get",
+		"iam.test", "quotas.list", "overrides.list", "services.enable", "overrides.create", "overrides.update",
+		"overrides.delete", "keys.create", "keys.restrict", "projects.delete", "projects.restore",
+		"keys.delete", "keys.restore", "billing.get", "billing.link", "billing.unlink",
+	}
+	for grant, i in connector_grants {
+		ordinal := PRIOR_COUNT + i
+		id := strings.concatenate({"noko.connector.google-service.", grant}, context.temp_allocator)
+		all_ids[ordinal] = id
+		connector, at_ok := operator.at(ordinal)
+		found, lookup_ok := operator.lookup(id)
+		expect(at_ok && lookup_ok && connector == found && connector.id == id && connector.index == ordinal,
+		       "connector selection at %d", ordinal)
+		expect(connector.op == .Connector && int(connector.op) == 159 && connector.group == .Connector &&
+		       connector.grant == .Connector_Operation && connector.grant_text == grant &&
+		       connector.effect == {.Reads_Store, .Writes_Store, .Network} && connector.result == .Json,
+		       "connector metadata at %d", ordinal)
+	}
+
 	for id, i in all_ids {
 		for other in all_ids[i + 1:] {
 			expect(id != other, "duplicate %q", id)
@@ -554,7 +576,7 @@ main :: proc() {
 	buf := make([]u8, size)
 	out, ok := operator.render_root(buf)
 	expect(ok && len(out) == size, "exact storage must render")
-	// Each of the 159 blocks appears once, in static order.
+	// Each of the 181 blocks appears once, in static order.
 	cursor := 0
 	for id in all_ids {
 		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)

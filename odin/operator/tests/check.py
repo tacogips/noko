@@ -1090,12 +1090,103 @@ check(WANT_IDS[:152] == CLIENT_PREFIX_IDS and WANT_IDS[152:] == CLIENT_TAIL_IDS
       and len(set(WANT_IDS)) == 159, "seven fresh service client IDs after the pinned prefix")
 
 
+GOOGLE_SERVICE_GROUP = "Connector operations (explicit account and exact operation grant)"
+GOOGLE_SERVICE_COMMAND = "noko connector google-service "
+# Independent order, authority and argv oracle. The final column is the bound class for each operation.
+GOOGLE_SERVICE = [
+    ("projects.list", "reader", "Search for projects", "", "", "page"),
+    ("projects.get", "reader", "Read a project", "--project PROJECT", "demo-project", "read"),
+    ("services.list", "reader", "List enabled services for a project number", "--project NUMBER", "123456789", "page"),
+    ("services.get", "reader", "Read service state", "--project PROJECT --service SERVICE", "demo-project api.example", "read"),
+    ("keys.list", "reader", "List API key metadata", "--project NUMBER", "123456789", "page"),
+    ("keys.get", "reader", "Read API key metadata", "--project NUMBER --key KEY", "123456789 demo-key", "read"),
+    ("iam.test", "reader", "Test explicit IAM permissions", "--project PROJECT --permissions PERMISSIONS",
+     "demo-project resourcemanager.projects.get", "iam"),
+    ("quotas.list", "reader", "List service quota metrics", "--project NUMBER --service SERVICE", "123456789 api.example", "page"),
+    ("overrides.list", "reader", "List quota overrides", "--project NUMBER --service SERVICE --metric METRIC --limit LIMIT",
+     "123456789 api.example api.example/requests per-day", "page"),
+    ("services.enable", "writer", "Enable a service", "--project NUMBER --service SERVICE", "123456789 api.example", "change"),
+    ("overrides.create", "writer", "Create a quota override",
+     "--project NUMBER --service SERVICE --metric METRIC --limit LIMIT --value VALUE",
+     "123456789 api.example api.example/requests per-day 20", "change"),
+    ("overrides.update", "writer", "Update a quota override",
+     "--project NUMBER --service SERVICE --metric METRIC --limit LIMIT --override OVERRIDE --value VALUE",
+     "123456789 api.example api.example/requests per-day demo-override 20", "change"),
+    ("overrides.delete", "deleter", "Delete a quota override",
+     "--project NUMBER --service SERVICE --metric METRIC --limit LIMIT --override OVERRIDE",
+     "123456789 api.example api.example/requests per-day demo-override", "change"),
+    ("keys.create", "writer", "Create a restricted API key", "--project NUMBER --service SERVICE", "123456789 api.example", "change"),
+    ("keys.restrict", "writer", "Change API key restrictions", "--project NUMBER --service SERVICE --key KEY",
+     "123456789 api.example demo-key", "change"),
+    ("projects.delete", "deleter", "Delete a project", "--project PROJECT", "demo-project", "change"),
+    ("projects.restore", "deleter", "Restore a project", "--project PROJECT", "demo-project", "change"),
+    ("keys.delete", "deleter", "Delete an API key", "--project NUMBER --key KEY", "123456789 demo-key", "change"),
+    ("keys.restore", "deleter", "Restore an API key", "--project NUMBER --key KEY", "123456789 demo-key", "change"),
+    ("billing.get", "admin", "Read project billing information", "--project PROJECT", "demo-project", "read"),
+    ("billing.link", "admin", "Link a billing account", "--project PROJECT --billing-account BILLING_ACCOUNT",
+     "demo-project demo-billing", "change"),
+    ("billing.unlink", "admin", "Unlink a billing account", "--project PROJECT", "demo-project", "change"),
+]
+GOOGLE_LIMITS = {
+    "page": "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output",
+    "read": "30 seconds; 1 MiB response body; 64 KiB JSON output",
+    "iam": "32 distinct permissions; 30 seconds; 1 MiB response body; 64 KiB JSON output",
+    "change": "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output",
+}
+GOOGLE_MUTATION = " (--plan | --apply ID --confirm DIGEST)"
+GOOGLE_NOTICE = (
+    "Google Service Connector\n\n"
+    "Use an explicit account with the required role and pass the exact operation as --grant.\n"
+    "services.list lists enabled services only. For a project number, use the numeric part of\n"
+    "the projects/N result from a separately granted projects.get. Use services.get to check a named service's state.\n"
+    "Preview changes with --plan. Apply with the reviewed intent ID and digest and the same operands.\n"
+    "Use --status ID with the same operation, account and grant to reconcile a saved intent.\n\n"
+    "Sign in with the role you need, for example:\n"
+    "  noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300\n"
+    "  noko google auth login --account cloud-write --service google-service:writer --no-browser --timeout 300\n"
+    "Finish in the running command. On expiry, rerun login and use the fresh sign-in link.\n"
+    "Never paste a callback URL.\n\n"
+)
+prefix_ids = WANT_IDS[:]
+google_bounds = {}
+google_help = {}
+accounts = {"reader": "cloud-read", "writer": "cloud-write", "deleter": "cloud-delete", "admin": "cloud-admin"}
+for suffix, role, label, operands, example_values, kind in GOOGLE_SERVICE:
+    ident = f"noko.connector.google-service.{suffix}"
+    lead = f"{GOOGLE_SERVICE_COMMAND}{suffix} --account NAME --grant {suffix}"
+    flags = operands.split()[::2]
+    example = f"{GOOGLE_SERVICE_COMMAND}{suffix} --account {accounts[role]} --grant {suffix}"
+    example += "".join(f" {flag} {value}" for flag, value in zip(flags, example_values.split(), strict=True))
+    syntax = lead + (f" {operands}" if operands else "")
+    family_syntax = lead + "".join(f" {flag} VALUE" for flag in flags)
+    effect = "reads the private credential store; may save a refreshed credential; sends bounded Google requests"
+    if kind == "change":
+        syntax += GOOGLE_MUTATION
+        family_syntax += GOOGLE_MUTATION
+        example += " --plan"
+        effect = "uses private credentials and intent records; may save a refreshed credential; sends at most one confirmed change"
+    google_help[suffix] = f"{family_syntax}\n  {label}\n"
+    if kind == "change":
+        google_help[suffix] += f"  Reconcile with {lead} --status ID\n"
+    condition = f"current Google Service {role} account and exact grant shown in syntax"
+    ROWS.append((GOOGLE_SERVICE_GROUP, ident, label, syntax, [example], effect, condition, GOOGLE_SERVICE_COMMAND + "--help"))
+    google_bounds[ident] = GOOGLE_LIMITS[kind]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(prefix_ids) == 159 and WANT_IDS[:159] == prefix_ids and len(WANT_IDS) == len(set(WANT_IDS)) == 181
+      and WANT_IDS[158:160] == ["noko.serve.client.status", "noko.connector.google-service.projects.list"]
+      and WANT_IDS[180] == "noko.connector.google-service.billing.unlink",
+      "exact connector suffix at 159 through 180, after all legacy operations")
+
+
 def block(row):
     _, ident, label, syntax, examples, effect, auth, offline = row
     text = f"  {ident}  {label}\n    syntax:  {syntax}\n"
     for example in examples:
         text += f"    example: {example}\n"
-    return text + f"    effect:  {effect}\n    auth:    {auth}\n    offline: {offline}\n"
+    text += f"    effect:  {effect}\n    auth:    {auth}\n    offline: {offline}\n"
+    if ident in google_bounds:
+        text += f"    limit:   {google_bounds[ident]}\n"
+    return text
 
 
 def expected_index():
@@ -1125,6 +1216,8 @@ def structural(data):
     for field in (b"    syntax:  ", b"    effect:  ", b"    auth:    ", b"    offline: "):
         if data.count(field) != len(WANT_IDS):
             return field.decode()
+    if data.count(b"    limit:   ") != len(GOOGLE_SERVICE):
+        return "connector limit"
     if data.count(b"    example: ") != EXAMPLE_COUNT:
         return "example"
     return None
@@ -1226,6 +1319,17 @@ check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "root help wrote HOME or
 check(b"/Users" not in EXPECTED and b"/Volumes" not in EXPECTED and b"/tmp" not in EXPECTED,
       "index must not hold machine paths")
 check(CANARY.encode() not in EXPECTED, "index must not echo the environment")
+
+# Family help and every leaf go through the command entrypoint with held-open stdin
+# and an empty private HOME. Match the complete bytes and fail on any scratch effect.
+before_connector_help = tree(SCRATCH)
+for args, rows in (
+        (["--help"], "".join(google_help.values())),
+        *(([suffix, "--help"], answer) for suffix, answer in google_help.items())):
+    proc = run(["connector", "google-service", *args])
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == (GOOGLE_NOTICE + rows).encode(),
+          f"Google Service help {args}: status or bytes differ")
+check(tree(SCRATCH) == before_connector_help, "Google Service help changed the scratch tree")
 
 # --------------------------------------------------------------------------
 # 2. Mutation controls: the checkers must reject each defect.

@@ -65,9 +65,29 @@ module discovery {
     // Service catalog commands at 149 and 150, followed by managed key inventory.
     "noko.service.discover", "noko.service.serve", "noko.service.key.list",
     "noko.serve.client.enroll", "noko.serve.client.save", "noko.serve.client.list", "noko.serve.client.show",
-    "noko.serve.client.use", "noko.serve.client.remove", "noko.serve.client.status"
+    "noko.serve.client.use", "noko.serve.client.remove", "noko.serve.client.status",
+    "noko.connector.google-service.projects.list", "noko.connector.google-service.projects.get",
+    "noko.connector.google-service.services.list", "noko.connector.google-service.services.get",
+    "noko.connector.google-service.keys.list", "noko.connector.google-service.keys.get",
+    "noko.connector.google-service.iam.test", "noko.connector.google-service.quotas.list",
+    "noko.connector.google-service.overrides.list", "noko.connector.google-service.services.enable",
+    "noko.connector.google-service.overrides.create", "noko.connector.google-service.overrides.update",
+    "noko.connector.google-service.overrides.delete", "noko.connector.google-service.keys.create",
+    "noko.connector.google-service.keys.restrict", "noko.connector.google-service.projects.delete",
+    "noko.connector.google-service.projects.restore", "noko.connector.google-service.keys.delete",
+    "noko.connector.google-service.keys.restore", "noko.connector.google-service.billing.get",
+    "noko.connector.google-service.billing.link", "noko.connector.google-service.billing.unlink"
   ]
-  pure val COUNT = 159
+  pure val COUNT = 181
+  pure val CONNECTOR_FIRST = 159
+  pure val CONNECTOR_GRANTS = [
+    "projects.list", "projects.get", "services.list", "services.get",
+    "keys.list", "keys.get", "iam.test", "quotas.list",
+    "overrides.list", "services.enable", "overrides.create", "overrides.update",
+    "overrides.delete", "keys.create", "keys.restrict", "projects.delete",
+    "projects.restore", "keys.delete", "keys.restore", "billing.get",
+    "billing.link", "billing.unlink"
+  ]
   // Named segment starts. Each segment ends where the next begins.
   pure val STORAGE_FIRST = 119
   pure val RECONCILE_AT = 124
@@ -112,6 +132,7 @@ module discovery {
     else if (i == 152 or i == 153 or i == 156 or i == 157) "Profile_Write"
     else if (i == 154 or i == 155) "None"
     else if (i == 158) "Loopback"
+    else if (i >= CONNECTOR_FIRST and i < COUNT) nth(CONNECTOR_GRANTS, i - CONNECTOR_FIRST)
     else "*"
 
   pure def effectsAt(i: int): str =
@@ -141,6 +162,7 @@ module discovery {
     else if (i == 153 or i == 156 or i == 157) "Reads_Profile,Writes_Profile"
     else if (i == 154 or i == 155) "Reads_Profile"
     else if (i == 158) "Reads_Profile,Network"
+    else if (i >= CONNECTOR_FIRST and i < COUNT) "Reads_Store,Writes_Store,Network"
     else "*"
 
   pure def resultAt(i: int): str =
@@ -213,12 +235,17 @@ module discovery {
     else if (i == 155 or i == 157) "one binding"
     else if (i == 156) "one selected name"
     else if (i == 158) "four exchanges, 5 seconds per exchange, 64 KiB response"
+    else if (i == 159 or i == 161 or i == 163 or i == 166 or i == 167) "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"
+    else if (i == 165) "32 distinct permissions; 30 seconds; 1 MiB response body; 64 KiB JSON output"
+    else if ((i >= 168 and i <= 177) or i == 179 or i == 180) "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"
+    else if (i >= CONNECTOR_FIRST and i < COUNT) "30 seconds; 1 MiB response body; 64 KiB JSON output"
     else "*"
 
   // The scope tag: which host or command family the entry belongs to.
   pure def groupAt(i: int): str =
     if (i == 149 or i == 150) "Service"
-    else if (i >= KEY_LIST_AT and i < COUNT) "Managed"
+    else if (i >= KEY_LIST_AT and i < CONNECTOR_FIRST) "Managed"
+    else if (i >= CONNECTOR_FIRST and i < COUNT) "Connector"
     else if (i == 98) "Topic"
     else if (i == 99) "Generation"
     else if (i == 100) "Events"
@@ -290,7 +317,9 @@ module discovery {
     "noko.routine", "noko.routine.", "noko.routine.serve ", "NOKO.ROUTINE.SERVE",
     "noko.service", "noko.service.", "noko.service.discover ", "noko.service.serve ",
     "NOKO.SERVICE.DISCOVER", "NOKO.SERVICE.SERVE",
-    "noko.service.key.list ", "NOKO.SERVICE.KEY.LIST"
+    "noko.service.key.list ", "NOKO.SERVICE.KEY.LIST",
+    "noko.connector.google-service", "noko.connector.google-service.projects.list ",
+    "noko.connector.google-service.PROJECTS.LIST"
   ))
 
   action step: bool = any {
@@ -413,13 +442,21 @@ module discovery {
     },
     find("noko.serve.client.enroll") == 152,
     find("noko.serve.client.status") == 158,
-    (hit and ordinal >= 152) implies and {
+    (hit and ordinal >= 152 and ordinal < CONNECTOR_FIRST) implies and {
       group == "Managed", result == "Json", bound != "*",
       effects == (if (ordinal == 152) "Reads_Profile,Writes_Profile,Network"
         else if (ordinal == 154 or ordinal == 155) "Reads_Profile"
         else if (ordinal == 158) "Reads_Profile,Network" else "Reads_Profile,Writes_Profile"),
       grant == (if (ordinal == 154 or ordinal == 155) "None"
         else if (ordinal == 158) "Loopback" else "Profile_Write"),
+    },
+    length(CONNECTOR_GRANTS) == COUNT - CONNECTOR_FIRST,
+    find("noko.connector.google-service.projects.list") == CONNECTOR_FIRST,
+    find("noko.connector.google-service.billing.unlink") == COUNT - 1,
+    (hit and ordinal >= CONNECTOR_FIRST) implies and {
+      group == "Connector", result == "Json", bound != "*",
+      grant == nth(CONNECTOR_GRANTS, ordinal - CONNECTOR_FIRST),
+      effects == "Reads_Store,Writes_Store,Network",
     },
   }
 
@@ -691,7 +728,8 @@ module discovery {
     .then(lookupKey("noko.serve.client")).expect(not(hit) and safe)
     .then(lookupKey("noko.serve.client.status ")).expect(not(hit) and safe)
     .then(lookupKey("NOKO.SERVE.CLIENT.STATUS")).expect(not(hit) and safe)
-    .then(selectIdx(159)).expect(not(hit) and safe)
+    .then(selectIdx(159)).expect(hit and ordinal == 159 and id == "noko.connector.google-service.projects.list" and safe)
+    .then(selectIdx(COUNT)).expect(not(hit) and safe)
 
   run near_miss_run = init
     .then(lookupKey("noko.workflow.serve.session")).expect(not(hit) and ordinal == -1 and safe)
@@ -764,4 +802,59 @@ module discovery {
     .then(selectIdx(108)).expect(hit and ordinal == 108 and id == "noko.service.key.issue" and safe)
     .then(selectIdx(107)).expect(hit and ordinal == 107 and safe)
     .then(selectIdx(0)).expect(hit and id == "noko.cli.version" and safe)
+
+  run connector_1_run = init
+    .then(lookupKey("noko.connector.google-service.projects.list")).expect(row(159, "noko.connector.google-service.projects.list", "Connector", "projects.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(159)).expect(row(159, "noko.connector.google-service.projects.list", "Connector", "projects.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.projects.get")).expect(row(160, "noko.connector.google-service.projects.get", "Connector", "projects.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(selectIdx(160)).expect(row(160, "noko.connector.google-service.projects.get", "Connector", "projects.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.services.list")).expect(row(161, "noko.connector.google-service.services.list", "Connector", "services.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(161)).expect(row(161, "noko.connector.google-service.services.list", "Connector", "services.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.services.get")).expect(row(162, "noko.connector.google-service.services.get", "Connector", "services.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(selectIdx(162)).expect(row(162, "noko.connector.google-service.services.get", "Connector", "services.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.keys.list")).expect(row(163, "noko.connector.google-service.keys.list", "Connector", "keys.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(163)).expect(row(163, "noko.connector.google-service.keys.list", "Connector", "keys.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.keys.get")).expect(row(164, "noko.connector.google-service.keys.get", "Connector", "keys.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(selectIdx(164)).expect(row(164, "noko.connector.google-service.keys.get", "Connector", "keys.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service")).expect(not(hit) and safe)
+    .then(lookupKey("noko.connector.google-service.projects.list ")).expect(not(hit) and safe)
+    .then(lookupKey("noko.connector.google-service.PROJECTS.LIST")).expect(not(hit) and safe)
+
+  run connector_2_run = init
+    .then(lookupKey("noko.connector.google-service.iam.test")).expect(row(165, "noko.connector.google-service.iam.test", "Connector", "iam.test", "Reads_Store,Writes_Store,Network", "Json", "32 distinct permissions; 30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(selectIdx(165)).expect(row(165, "noko.connector.google-service.iam.test", "Connector", "iam.test", "Reads_Store,Writes_Store,Network", "Json", "32 distinct permissions; 30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.quotas.list")).expect(row(166, "noko.connector.google-service.quotas.list", "Connector", "quotas.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(166)).expect(row(166, "noko.connector.google-service.quotas.list", "Connector", "quotas.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.overrides.list")).expect(row(167, "noko.connector.google-service.overrides.list", "Connector", "overrides.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(167)).expect(row(167, "noko.connector.google-service.overrides.list", "Connector", "overrides.list", "Reads_Store,Writes_Store,Network", "Json", "10 pages, 100 items; 30 seconds; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.services.enable")).expect(row(168, "noko.connector.google-service.services.enable", "Connector", "services.enable", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(168)).expect(row(168, "noko.connector.google-service.services.enable", "Connector", "services.enable", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.overrides.create")).expect(row(169, "noko.connector.google-service.overrides.create", "Connector", "overrides.create", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(169)).expect(row(169, "noko.connector.google-service.overrides.create", "Connector", "overrides.create", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.overrides.update")).expect(row(170, "noko.connector.google-service.overrides.update", "Connector", "overrides.update", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(170)).expect(row(170, "noko.connector.google-service.overrides.update", "Connector", "overrides.update", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+
+  run connector_3_run = init
+    .then(lookupKey("noko.connector.google-service.overrides.delete")).expect(row(171, "noko.connector.google-service.overrides.delete", "Connector", "overrides.delete", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(171)).expect(row(171, "noko.connector.google-service.overrides.delete", "Connector", "overrides.delete", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.keys.create")).expect(row(172, "noko.connector.google-service.keys.create", "Connector", "keys.create", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(172)).expect(row(172, "noko.connector.google-service.keys.create", "Connector", "keys.create", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.keys.restrict")).expect(row(173, "noko.connector.google-service.keys.restrict", "Connector", "keys.restrict", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(173)).expect(row(173, "noko.connector.google-service.keys.restrict", "Connector", "keys.restrict", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.projects.delete")).expect(row(174, "noko.connector.google-service.projects.delete", "Connector", "projects.delete", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(174)).expect(row(174, "noko.connector.google-service.projects.delete", "Connector", "projects.delete", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.projects.restore")).expect(row(175, "noko.connector.google-service.projects.restore", "Connector", "projects.restore", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(175)).expect(row(175, "noko.connector.google-service.projects.restore", "Connector", "projects.restore", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.keys.delete")).expect(row(176, "noko.connector.google-service.keys.delete", "Connector", "keys.delete", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(176)).expect(row(176, "noko.connector.google-service.keys.delete", "Connector", "keys.delete", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+
+  run connector_4_run = init
+    .then(lookupKey("noko.connector.google-service.keys.restore")).expect(row(177, "noko.connector.google-service.keys.restore", "Connector", "keys.restore", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(177)).expect(row(177, "noko.connector.google-service.keys.restore", "Connector", "keys.restore", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.billing.get")).expect(row(178, "noko.connector.google-service.billing.get", "Connector", "billing.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(selectIdx(178)).expect(row(178, "noko.connector.google-service.billing.get", "Connector", "billing.get", "Reads_Store,Writes_Store,Network", "Json", "30 seconds; 1 MiB response body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.billing.link")).expect(row(179, "noko.connector.google-service.billing.link", "Connector", "billing.link", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(179)).expect(row(179, "noko.connector.google-service.billing.link", "Connector", "billing.link", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(lookupKey("noko.connector.google-service.billing.unlink")).expect(row(180, "noko.connector.google-service.billing.unlink", "Connector", "billing.unlink", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
+    .then(selectIdx(180)).expect(row(180, "noko.connector.google-service.billing.unlink", "Connector", "billing.unlink", "Reads_Store,Writes_Store,Network", "Json", "300-second plan; at most 150 polls in five minutes; 1 MiB per body; 64 KiB JSON output"))
 }
