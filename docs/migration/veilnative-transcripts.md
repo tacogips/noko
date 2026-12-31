@@ -10,13 +10,27 @@ A parse failure leaves the obligation open even at exit 0.
 This refines [the bounded verification contract](veilnative.md) for Raven
 `9fb5bc05a5e8e5299daec843e15e59b1f72c0258` from
 `.riela/incoming/raven-commit`. The producer references below are to the
-supplied `raven-check.odin`. Limit a later implementation to the native
-transcript judge and value decoder in `scripts/local_quint_native.py` and
-offline cases in `tests/retrieval/test_native_quint_cases.py`. Keep the
-public case, attempt and error interfaces. No new search, scheduler, wrapper,
-receipt, history, shared tooling, model, proof or replay change follows from
-this design. All 18 obligations, preflights, mutations, overlap, historical
-comparisons, artifact checks and integration gates still apply.
+supplied `raven-check.odin` and `raven-verdict.odin`. This revision responds
+to F1–F4 in `formal-bounded-diagnostics-review.json` against `01070272`.
+After independent approval limit implementation to these files and purposes.
+
+* `scripts/local_quint_native.py` owns native request validation, transcript
+  judgement and value decoding.
+* `scripts/migration/formal_cases.py` may adapt native rejudgement and
+  continuation validation only, including private helpers for those checks.
+* `tests/retrieval/test_native_quint_cases.py` and
+  `scripts/migration/test_formal_cases.py` cover offline compatibility and
+  rejection. In `tests/retrieval/test_parallel_quint.py` adjust only the
+  native wire assertions in RealParallelVerification.
+
+Keep the public interfaces, other probes, raw child judges, scheduler,
+slots, locks, publication, immutable receipts, history and retry rules.
+Leave all shared fingerprint algorithms, covered files, hash comparisons,
+versions and schemas intact. Changed judge and driver bytes naturally change
+`Case.inputs().implementation` and `execution.drivers`. Never substitute old
+digests, rekey history or bypass invalidation. No other tooling, model, proof
+or replay edits. All 18 obligations, preflights, mutations, overlap,
+historical comparisons, artifact checks and integration gates still apply.
 
 Both incoming failures stop at `RESULT.fullmatch`. Fixing that alone leaves
 two independent failures. The diagnostic filter never sees the word
@@ -47,9 +61,65 @@ is Raven's internal `REFUTE_THREADS = 4`. Do not add it to Noko's argv.
 Keep the native endpoint null and the limit 180 seconds. Neither printed
 options nor a trace can replace the recorded request.
 
+These bounds describe the production obligations in `veilnative.md`.
+Keep the general typed API for other probes, including depth-zero verify,
+option changes and fresh overlap purposes. Validate against their actual
+request and generated harness. Never infer a different bound from a label.
+
+### Original command on first judgement and reuse (F1)
+
+1. On launch `formal_cases.run_attempt` materializes `case.command(cwd)`.
+   `run_phase` owns the actual vector in the closed row. For every native
+   judgement require `execution["argv"]` as a nonempty list of strings.
+   Compare every token, including absolute selected Raven and H, against
+   the independently constructed form above and the bound case vector.
+   Check row seconds too. Never default an absent vector to `case.argv`.
+   Native commands have no output-path rewrite. Read endpoint from the
+   case at first judgement and also check the persisted null on reuse.
+2. On native cache reuse and both kinds of continuation, first require
+   the existing immutable receipt at `receipt_path`, intact manifest via
+   `store.origin`, matching history, intent and `store.key(row["inputs"])`
+   equal to the original key. Require the referenced file to be that
+   attempt's `result.json`, with matching key, retry and endpoint in
+   `intent.json`. Retain full record equality on reuse and
+   unique parent key plus combined log hash, `parent_row` field, tool,
+   revision and implementation comparisons on continuation. Retain the
+   existing version-2 evaluator comparison with the version-3 manifest.
+   Keep complete stream, preflight, product and rejudged field comparisons.
+3. Recover the exact physical vector **from that original manifest**.
+   Its case inputs store normalized argv, not another physical path.
+   Require the expected absolute executable, matching recorded Raven
+   executable identity and tool digest. Derive the harness relative path
+   from the checked staged closure and sibling `bounded.qnt`. Require its
+   exact `<stage>/` form in the original logical vector. Remove that exact
+   relative suffix from the recorded absolute H to recover the old stage
+   root lexically. Reject dot segments, alternate spellings and
+   wrong directories. Expand only the designated stage operands. Require
+   exact equality of the expanded vector to the raw row, of the normalized
+   vector to the independently built native request and original case argv,
+   and of the normalized tail after the executable to `inputs.execution.argv`.
+   Require 180 seconds in the native row, logical case and execution.
+   Validate the original preflight vectors the same way, in order, with
+   the same executable and stage root for source and harness. Preserve the
+   recorded empty preflight for direct probes that requested none. Never
+   drop a requested phase. Only the authenticated row binds the old root
+   when scratch is gone. Never read old scratch or compare its random name
+   to the new one. Check current staged bytes and logical paths separately.
+4. Only then bind a private native case for `rejudge` with that validated
+   original argv and preflight, original purpose, null endpoint, 180 s,
+   empty reason and no child authorization, installation or environment
+   hooks. Keep the current checked staging for content and scratch for
+   product reconstruction. Use the validated origin paths for command
+   comparison. A continuation parent must be a suite case. Never use
+   child Java or Rust argv as the parent request or trust a self-comparison
+   with the row. Leave child dispatch and original Java endpoint restoration
+   separate. Any discrepancy blocks reuse or continuation without changing
+   the original row or resetting a search budget.
+
 ## Complete stream grammar
 
-Decode complete UTF-8 streams separately. Match entire LF-terminated lines,
+Decode complete UTF-8 streams separately from bytes without universal
+newline translation. Match entire LF-terminated lines,
 case and punctuation included. Reject missing final newlines, stray control
 characters, extra lines, banners, trailing data and any unconsumed prefix.
 Never strip arbitrary text or merge channels to find a verdict. The grammar
@@ -79,9 +149,10 @@ duplicates or omissions before crediting members.
 `simulator` in both places before recording engine `rust`, seed 42. Use
 engine `veil` and null result seed for both Veil paths. Keep the initial
 simulation options in the raw evidence. Record N as `state_count`. Require
-the simulator count to equal the number of printed states including init.
-Veil reports explored states, which can exceed the trace length. Require a
-positive count and never derive witness depth from that total.
+the count on **every violation** to equal the number of printed states
+including init. In `quint_verdict` both engines use `len(trace)` here.
+Only Veil holds uses positive `exploredStates`. Never derive witness depth
+from the result line.
 
 ```text
 S  raven: engine simulator (refute): seed 42, 20000 samples, D steps, 4 threads
@@ -98,19 +169,43 @@ A miss alone supplies no verdict. Reject duplicates even if identical,
 reordering, missing M, a hit followed by fallback, bare Veil on refute,
 simulation on verify, other engine lines and conflicting option echoes.
 
+### Definedness evidence (F4, open)
+
 `veil_automatic` appends to V or F, on the same line, optionally
 `, and that U have a value` and then optionally
 `; set fold uses Veil's iteration order`. U is the nonempty list of wrapper
-uses joined by `, `. Permit either suffix alone or both once in that order.
-Match only reviewed use spellings from the pinned producer or captured
-fixtures, with no arbitrary diagnostic tail. This announces definedness
-checks. An undefined value or failed check remains fatal. The supplied
-source constructs F directly but delegates V to `formal.choose` and U to
-`formal.wrapper`. V is corroborated by
+uses joined by `, `. These describe checks, never a verdict. The set-fold
+literal is fixed in the producer. List `foldl` alone does not establish
+set iteration. The supplied source constructs F directly but delegates V
+to `formal.choose` and U to `formal.wrapper`. V is corroborated by
 `tests/deskproof/regressions/handoff/physicalInit/prefix.log.baseline`.
-That combined baseline is no bounded pass. Confirm V and any additional
-use spellings against pinned separate streams before acceptance. Unknown
-forms stay open.
+That combined baseline gives no bounded credit.
+
+The incoming directory here contains `raven-check.odin`,
+`raven-verdict.odin` and `raven-guards.txt`, but no `veil*.odin`,
+`choose` or `wrapper` implementation. The guard excerpts show generated
+`raven_defined` expressions and verdict tests, with no use-label mapping.
+Both frozen attempts stop on simulator hits. Consequently the evidenced
+allowlist for nonempty U is currently empty. **Keep F4 and implementation
+approval open.** Do not infer that U is absent on these searches.
+
+| Source under odin | Uses to trace from init, step and the selected predicate |
+| --- | --- |
+| retrieval/model.qnt | pend indexing and replaceAt, arg % 2 |
+| searchcli/model.qnt | world list indexing and replaceAt, arg % 2 |
+| searchindex/model.qnt and weak deletion | indexing, replaceAt, a % 2 and b % 2, including anywhere for step and control |
+| connectors/webcollect/collect.qnt | ledger and page-related list reads, ledger replaceAt |
+
+Before implementation, inspect the missing pinned producer definitions,
+including traversal, guard elimination, label conversion, ordering and
+deduplication. Record the exact resulting alternatives per harness and
+property here, including whether omission is possible. Require full-line
+membership on V and F, including the fold suffix only where produced and
+only last. Exercise each emitted alternative against separate pinned streams.
+Reject invented labels, extra punctuation, omissions, repetitions and
+reordering outside that set. Source operators, generic identifier patterns
+and diagnostic substrings cannot supply wire labels. An undefined value or
+failed check remains fatal.
 
 ## Trace and endpoint
 
@@ -167,14 +262,55 @@ stderr, duplicate or malformed results anywhere, status/polarity disagreement,
 missing evidence, partial operator errors, undefinedness, panic, traceback,
 crash, unavailable tools or infrastructure failures even with exit 0.
 Exit 1 in the table is a contrary verdict and blocks acceptance. Exit 2
-is usage/configuration failure. Preserve the existing no-result timeout,
-confirmed kill and exit-3 handling, including no timeout repeat and only one
-isolated system-kill retry. Recognize S as the simulator search diagnostic
-when assessing an otherwise genuine no-verdict report. A result with a
-timeout or exit 3, or broken evidence, cannot authorize another engine.
-The separate Java authorization in `formal_cases.continuation` also looks for
-literal `rust` and `veil` on refute. Leave that gate closed if its evidence
-is absent. Never rewrite logs or relax the shared check.
+is usage/configuration failure. Preserve no timeout repeat, including when
+logs are damaged, and the single isolated retry for a confirmed system kill.
+Neither a kill nor cancellation authorizes fallback.
+
+### Evidence for a continuation (F2)
+
+Use one strict native diagnostic parser for judgement and for the search
+check in `formal_cases.continuation`. Replace its literal engine word scan.
+Require empty stdout, successful preflight as requested, intact closed logs,
+complete cleanup and a rejudged unaccepted native `no verdict` on the exact
+original suite case. For verify require V. For refute require exactly S, M,
+F in order, with D from the parent (literal `1 steps` for the weak control).
+Only this full sequence shows the Rust miss followed by Veil dispatch.
+The word `rust` is absent on this path. A bare S, S plus M, or an engine
+mentioned only inside an error cannot authorize Java.
+
+* For a supervisor-confirmed timeout require just that complete diagnostic
+  sequence. Preserve the actual final status and timeout cleanup signal.
+  A timeout before that sequence remains undecided and cannot authorize
+  another engine. Never classify a timeout kill as an isolated retry.
+* For ordinary exit 3 require a further explicit, reviewed inconclusive
+  search report. In `veil_automatic` the `.No_Verdict` branch calls
+  `report_quint_error` then prints exactly
+  `raven: --backend tlc also visits every reachable state (needs Java)`.
+  Require the complete report and final hint. The hint alone proves
+  nothing. For the no-error unknown-status branch with nonempty output,
+  no message and inner exit 3, the reason is
+  `Quint did not report a verdict (quint verify exit 3)` after
+  `raven: no verdict: `. Cover that exact sequence as a synthetic wire
+  case. Do not generalize to arbitrary Quint messages, exit numbers or
+  free text. This branch alone cannot distinguish malformed status from
+  search exhaustion. Keep ambiguous reports ineligible for dispatch.
+  Use a confirmed timeout for positive continuation fixtures where the
+  exit-3 reason cannot be substantiated. Retain exit-3 controls separately.
+
+Reject any result, trace fragment, missing or contradictory status, extra
+diagnostic, unavailable, disabled or skipped engine, malformed output,
+compile/build error, missing count, infrastructure failure, undefined value
+or inability to establish definedness. Raven also returns 3 on these paths.
+Its `.Undefined` branch writes a trace to stderr. Never discard those lines.
+Keep the independent case-specific authorization, native key and log hash,
+reason, installation checks, endpoint, argv, teardown and bind retry gates.
+Retain 180 s ordinarily and the documented 600 s step and 300 s control
+exceptions only for the corresponding depth-one anywhere Java children.
+The Rust artifact continuation instead requires rejudged `artifact needed`
+on a decisive native exit 0 without timeout. Neither route supplies credit
+for the other.
+
+### Compatibility controls (F3)
 
 Keep every existing offline assertion and its failure reason. The synthetic
 `1 states`, `engine veil: automatic`, count-free `rust, seed 42` and
@@ -185,8 +321,31 @@ mutating a valid pinned pair so each reaches the intended check. Retain
 sink/attempt equality, reuse invalidation, timeout, kill, authorization,
 bound, weak-frame and overlap controls. Do not add a production fixture mode.
 
+In NativeCases the Python stream writer currently runs a different command
+and `supervise` returns no argv. Use a private fake executable selected as
+Raven and invoke the exact case command through the real runner. Capture
+that actual vector and limit at dispatch as `run_phase` does. Never label
+a Python `-c` invocation as the native command. In FormalCases use pinned
+diagnostics and assignment blocks even for projected controls. Preserve
+instant probes, call counts, historical and compact fingerprints, bind
+conflict evidence and real exit-1 artifact checks. Exercise genuine timeout
+and exit-3 shapes separately, including refute fallback at depth one.
+Cover new scratch roots on warm reuse and both child paths. Independently
+corrupt or omit actual argv, executable, harness, normalized record,
+preflight, receipt, key, parent association and diagnostics. Assert no
+unearned reuse and no child launch, including after replacing a parent
+vector with the child's command.
+
+In RealParallelVerification independently match the full safe and
+neverReturn result lines with correct singular/plural counts and exact
+row totals. Require wire `simulator` and seed 42 for stored `rust`, or
+wire `veil` without a seed for stored `veil`. Keep the negative safe
+assertion, two fresh overlapping groups, separate cwd and logs, exits,
+depth, endpoint, cleanup, output snapshot and all cheap and live checks.
+
 Add offline cases for every table row, singular and plural, both Veil
-suffixes, explored count larger than the trace, both observed assignment
+suffixes once evidenced, mismatched violation counts on both engines,
+large explored counts on holds, both observed assignment
 shapes, nested empty lists, escaped strings and large integers. Mutate one
 field at a time across request, diagnostics, result, state, final exit and
 cleanup. Include missing and conflicting seeds, wrong samples/steps/threads,
