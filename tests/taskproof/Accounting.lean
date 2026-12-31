@@ -69,11 +69,12 @@ theorem meter_rows (rows : List Cost) : meter rows = clipped (rawMeter rows) := 
   | cons c cs ih =>
     by_cases empty : c.id = 0
     · simp [meter, empty, finalRows, rawMeter, sound_cons, ih, clipped]
-    · by_cases covered : later c.id cs = true
-      · simp [meter, empty, covered, finalRows, rawMeter, sound_cons, ih, clipped]
+    · have nonempty : (c.id == 0) = false := beq_eq_false_iff_ne.mpr empty
+      by_cases covered : later c.id cs = true
+      · simp [meter, nonempty, covered, finalRows, rawMeter, sound_cons, ih, clipped]
       · have uncovered : later c.id cs = false := by
           cases h : later c.id cs <;> simp_all
-        simp [meter, empty, uncovered, finalRows, rawMeter, sound_cons, rawRows, ih,
+        simp [meter, nonempty, uncovered, finalRows, rawMeter, sound_cons, rawRows, ih,
           clipped, plus, raw, cap_add, Bool.and_left_comm, Bool.and_assoc, Bool.and_comm]
 
 inductive OutcomeStatus where
@@ -116,7 +117,7 @@ def tokenSpec (attempts : List Attempt) : Count := attempts.foldr (fun a n => ra
 theorem meter_exact (attempts : List Attempt) : tokens attempts = clipped (tokenSpec attempts) := by
   have attempt_eq (a : Attempt) : measureAttempt a = clipped (rawAttempt a) := by
     unfold measureAttempt rawAttempt
-    cases h : sourceRows a <;> simp [h, meter_rows, clipped, unknown, cap, U]
+    cases sourceRows a <;> simp [meter_rows, clipped, unknown, cap, U]
   induction attempts with
   | nil => rfl
   | cons a xs ih =>
@@ -155,7 +156,7 @@ theorem rawRows_value (rows : List Cost) : (rawRows rows).value = rawValue rows 
 theorem perm_value {xs ys : List Cost} (p : xs.Perm ys) : rawValue xs = rawValue ys := by
   induction p with
   | nil => rfl
-  | cons c _ ih => simp [rawValue, ih]
+  | cons c _ ih => exact congrArg (fun n => tokenValue c + n) ih
   | swap a b cs => simp [rawValue, Nat.add_left_comm]
   | trans _ _ ih₁ ih₂ => exact ih₁.trans ih₂
 
@@ -174,7 +175,9 @@ theorem retains_value {xs ys : List Cost} (h : Retains xs ys) : rawValue xs ≤ 
 theorem append_value (xs ys : List Cost) : rawValue (xs ++ ys) = rawValue xs + rawValue ys := by
   induction xs with
   | nil => simp [rawValue]
-  | cons c cs ih => simp [rawValue, ih, Nat.add_assoc]
+  | cons c cs ih =>
+    change tokenValue c + rawValue (cs ++ ys) = (tokenValue c + rawValue cs) + rawValue ys
+    rw [ih, Nat.add_assoc]
 
 theorem meter_monotone (old next matched added : List Cost)
     (knownOld : (meter old).known = true) (knownNext : (meter next).known = true)
@@ -198,8 +201,9 @@ theorem history_usage_monotone (old next : List Attempt) (ordered : UsageOrder o
     (tokens old).value ≤ (tokens next).value := by
   induction ordered with
   | nil => exact Nat.le_refl _
-  | cons h _ ih =>
-    simp only [tokens, List.foldr_cons, plus] at ih ⊢
+  | @cons a b xs ys h _ ih =>
+    change cap ((measureAttempt a).value + (tokens xs).value) ≤
+      cap ((measureAttempt b).value + (tokens ys).value)
     unfold cap
     omega
 
@@ -291,13 +295,13 @@ def refusal (a : Admission) : Nat :=
   else if a.exceeded then 14 else if a.missing then 15 else if !a.rerun then 10 else 0
 
 theorem exhausted_before_missing (a : Admission)
-    (run : a.runnable = true) (matches : a.versionMatches = true)
+    (run : a.runnable = true) («matches» : a.versionMatches = true)
     (valid : a.validCounters = true) (busy : a.busy = false)
     (reservation : a.reserved = false) (cancel : a.cancelled = false)
     (deps : a.dependencies = true) (placement : a.localPlacement = true)
     (phase : a.candidate = true) (policy : a.validity = 0)
     (spent : a.exceeded = true) : refusal a = 14 := by
-  simp [refusal, run, matches, valid, busy, reservation, cancel, deps, placement, phase, policy, spent]
+  simp [refusal, run, «matches», valid, busy, reservation, cancel, deps, placement, phase, policy, spent]
 
 structure Counters where
   version : Int
@@ -447,7 +451,7 @@ theorem fresh_clearance (fixed : Bool) (needed : List Required) (rows : List Jud
         j.stepId = g.stepId ∧ j.execution = e.id ∧ e.hasOutput = true ∧ e.accepted = true := by
     cases hj : latestJudgment rows g.gate <;> cases he : latestExecution roots g true <;>
       simp [matchedLatest, hj, he, and_assoc]
-  simp [clears, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, match_spec, and_assoc]
+  simp [clears, Bool.and_eq_true, List.all_eq_true, match_spec, and_assoc]
 
 theorem historical_clearance (fixed : Bool) (needed : List Required)
     (rows : List Judgment) (roots : List Execution) :
@@ -735,6 +739,11 @@ def observe : List Nat → Option (List Nat)
 end TaskproofAccounting
 
 open TaskproofAccounting
+
+-- Keep the literal vector format consumed by vectors.py. If deciding the
+-- closed equality gets stuck on sort/dedup, normalize it with proof-producing cbv.
+local macro_rules
+  | `(tactic| decide) => `(tactic| first | decide +kernel | (cbv <;> rfl))
 
 -- taskproof vectors
 theorem vector_meter_repeat : observe [0, 1, 1, 0, 2, 1, 1, 0, 3, 1, 1, 7, 1, 1, 2, 2, 1, 4, 0] = some [1, 6, 1, 0] := by decide
