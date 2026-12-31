@@ -2,19 +2,20 @@ package youtube_spec
 
 import "core:strings"
 
-Mode :: enum u8 {Invalid, Get, Plan, Apply, Status, Reconcile}
+Mode :: enum u8 {Invalid, Get, Plan, Apply, Status}
 Command :: struct {
 	id: ID,
 	operands: Operands,
 	mode: Mode,
-	account, reader, reader_grant, related, read_grant: string,
+	account, reader, reader_grant, related_operation, related_account, read_grant: string,
 	intent, confirm, asserted_channel, asserted_privacy, correlation: string,
 	snapshot, step: string,
 }
 
 parse :: proc(args: []string) -> (Command, bool) {
 	if len(args) == 0 {return {}, false}
-	cmd := Command{id = resolve(args[0])}
+	local := "subscriptions" if args[0] == "list" else args[0]
+	cmd := Command{id = resolve(local)}
 	row := get(cmd.id)
 	if row.id == .Invalid {return {}, false}
 	if row.effect == .Read {cmd.mode = .Get}
@@ -47,7 +48,9 @@ parse :: proc(args: []string) -> (Command, bool) {
 		case "--scope": scope = value
 		case "--reader-account": cmd.reader = value
 		case "--reader-grant": cmd.reader_grant = value
-		case "--related-grant": cmd.related = value
+		case "--related-grant":
+			cmd.related_operation, _, cmd.related_account = strings.partition(value, "@")
+			if cmd.related_operation != "videos" || !account_name(cmd.related_account) {return {}, false}
 		case "--read-grant": cmd.read_grant = value
 		case "--expected-channel": channel = value
 		case "--confirm-account": cmd.asserted_channel = value
@@ -56,12 +59,11 @@ parse :: proc(args: []string) -> (Command, bool) {
 		case "--snapshot": cmd.snapshot = value
 		case "--step": cmd.step = value
 		case "--correlation": cmd.correlation = value
-		case "--apply", "--status", "--reconcile":
+		case "--apply", "--status":
 			if cmd.mode != .Invalid {return {}, false}
 			switch flag {
 			case "--apply": cmd.mode = .Apply
 			case "--status": cmd.mode = .Status
-			case "--reconcile": cmd.mode = .Reconcile
 			}
 			cmd.intent = value
 		case "--channel-id":
@@ -87,7 +89,7 @@ parse :: proc(args: []string) -> (Command, bool) {
 			query.count += 1
 		}
 	}
-	if !identifier(cmd.account) || grant != row.name || cmd.mode == .Invalid {return {}, false}
+	if !account_name(cmd.account) || grant != row.name || cmd.mode == .Invalid {return {}, false}
 	if (cmd.snapshot != "") != (cmd.step != "") {return {}, false}
 	if cmd.snapshot != "" {
 		return cmd, cmd.mode == .Plan && query == {} && channel == "" && id == "" && privacy == "" &&
@@ -96,24 +98,23 @@ parse :: proc(args: []string) -> (Command, bool) {
 			cmd.correlation == ""
 	}
 	if row.role == .Reader {
-		if scope != "" || cmd.reader != "" || cmd.reader_grant != "" || cmd.related != "" || cmd.mode != .Get ||
+		if scope != "" || cmd.reader != "" || cmd.reader_grant != "" || (cmd.related_operation != "" || cmd.related_account != "") || cmd.mode != .Get ||
 		   channel != "" || id != "" || privacy != "" || name != "" || language != "" || media != "" ||
 		   title != "" || description != "" || cmd.confirm != "" || cmd.asserted_channel != "" ||
 		   cmd.asserted_privacy != "" || cmd.correlation != "" {return {}, false}
 	} else {
 		if scope != "force-ssl" || cmd.mode == .Get {return {}, false}
-		if cmd.mode == .Status || cmd.mode == .Reconcile {
-			return cmd, cmd.mode == .Status && channel == "" && id == "" && privacy == "" && name == "" &&
+		if cmd.mode == .Status {
+			return cmd, channel == "" && id == "" && privacy == "" && name == "" &&
 				language == "" && media == "" && title == "" && description == "" &&
 				file == "" && cmd.read_grant == "" && cmd.confirm == "" && cmd.reader == "" &&
-				cmd.reader_grant == "" && cmd.related == "" &&
+				cmd.reader_grant == "" && cmd.related_operation == "" && cmd.related_account == "" &&
 				cmd.asserted_channel == "" && cmd.asserted_privacy == "" && cmd.correlation == ""
 		}
-		if !identifier(cmd.reader) || cmd.reader == cmd.account || cmd.reader_grant != "channels" {return {}, false}
+		if !account_name(cmd.reader) || cmd.reader == cmd.account || cmd.reader_grant != "channels" {return {}, false}
 		if cmd.id == .Video_Privacy || cmd.id == .Caption_Upload {
-			right, _, account := strings.partition(cmd.related, "@")
-			if right != "videos" || account != cmd.reader {return {}, false}
-		} else if cmd.related != "" {return {}, false}
+			if cmd.related_operation != "videos" || cmd.related_account != cmd.reader {return {}, false}
+		} else if (cmd.related_operation != "" || cmd.related_account != "") {return {}, false}
 		if cmd.id == .Video_Upload {
 			if !identifier(cmd.correlation) {return {}, false}
 		} else if cmd.correlation != "" {return {}, false}
@@ -135,7 +136,7 @@ parse :: proc(args: []string) -> (Command, bool) {
 	case .Delete: cmd.operands = Delete{channel, id}
 	case .Video_Privacy: cmd.operands = Privacy{channel, id, privacy}
 	case .Caption_Upload: cmd.operands = Caption{channel, id, name, language, media, {path = file}}
-	case .Video_Upload: cmd.operands = Upload{channel, title, description, media, {path = file}}
+	case .Video_Upload: cmd.operands = Upload{channel, title, description, media, cmd.correlation, {path = file}}
 	}
 	return cmd, validate(cmd.id, cmd.operands) == .OK
 }
@@ -175,4 +176,67 @@ target_of :: proc(value: Operands) -> string {
 	case Caption: return v.video_id
 	}
 	return ""
+}
+
+account_name :: proc(value: string) -> bool {
+	if len(value) == 0 || len(value) > 64 {return false}
+	for c, i in transmute([]byte)value {
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {continue}
+		if i == 0 || c != '-' && c != '_' {return false}
+	}
+	return true
+}
+
+AUTH_HELP :: `noko connector youtube auth login --account ALIAS --role reader|writer --scope readonly|force-ssl --policy LEAF
+  Choose --oauth-client-file LEAF for interactive consent. The command prints the consent URL for manual opening.
+  Or import using --access-token-file LEAF --expires-at UNIX_SECONDS, --token-json-file LEAF, or --saved-token-file LEAF.
+  Login accepts --no-open and --timeout SECONDS (1–600). All leaves are private files in the Noko app root.
+noko connector youtube auth status|refresh|logout --account ALIAS --role reader|writer
+  Status and logout operate on the local grant. Refresh contacts Google and fences any old approvals.
+`
+
+GUIDE :: `YouTube Data API v3
+
+Use separate reader and writer aliases with owner-approved policies. Reader operations require readonly.
+Writes require --scope force-ssl, --expected-channel ID, --reader-account ALIAS and --reader-grant channels.
+Caption and privacy also require --related-grant videos@ALIAS for the same reader.
+Input files use paths relative to the private Noko app root and require an exact --read-grant PATH.
+
+Preview with --plan. Apply the same operands with --apply ID --confirm DIGEST --confirm-account ID.
+Video privacy additionally requires --confirm-status private|unlisted|public. Upload starts private and uses an explicit --correlation ID.
+Inspect local evidence using OP --account ALIAS --grant OP --scope force-ssl --status ID. Status authority requires the empty policy target and root.
+After an uncertain delivery use status before authorizing any further work.
+` + AUTH_HELP
+
+// Recheck typed callers at the adapter boundary, including saved dispatch.
+command_valid :: proc(cmd: Command) -> bool {
+	row := get(cmd.id)
+	if row.id == .Invalid || !account_name(cmd.account) || cmd.snapshot != "" || cmd.step != "" {return false}
+	if cmd.mode == .Status {
+		return row.role == .Writer && len(cmd.intent) == 32 && cmd.confirm == "" && cmd.reader == "" &&
+		       cmd.reader_grant == "" && cmd.related_operation == "" && cmd.related_account == "" && cmd.read_grant == "" &&
+		       cmd.asserted_channel == "" && cmd.asserted_privacy == "" && cmd.correlation == ""
+	}
+	if validate(cmd.id, cmd.operands) != .OK || file_of(cmd.operands).path != cmd.read_grant {return false}
+	if row.role == .Reader {
+		return cmd.mode == .Get && cmd.intent == "" && cmd.confirm == "" && cmd.reader == "" &&
+		       cmd.reader_grant == "" && cmd.related_operation == "" && cmd.related_account == "" && cmd.asserted_channel == "" &&
+		       cmd.asserted_privacy == "" && cmd.correlation == ""
+	}
+	if cmd.mode != .Apply && cmd.mode != .Plan || !account_name(cmd.reader) ||
+	   cmd.reader == cmd.account || cmd.reader_grant != "channels" {return false}
+	if cmd.id == .Video_Privacy || cmd.id == .Caption_Upload {
+		if cmd.related_operation != "videos" || cmd.related_account != cmd.reader {return false}
+	} else if (cmd.related_operation != "" || cmd.related_account != "") {return false}
+	if cmd.id == .Video_Upload {
+		upload, typed := cmd.operands.(Upload)
+		if !typed || cmd.correlation != upload.correlation {return false}
+	} else if cmd.correlation != "" {return false}
+	if cmd.mode == .Plan {
+		return cmd.intent == "" && cmd.confirm == "" && cmd.asserted_channel == "" && cmd.asserted_privacy == ""
+	}
+	privacy := ""
+	if value, ok := cmd.operands.(Privacy); ok {privacy = value.privacy}
+	return len(cmd.intent) == 32 && len(cmd.confirm) == 64 &&
+	       cmd.asserted_channel == channel_of(cmd.operands) && cmd.asserted_privacy == privacy
 }

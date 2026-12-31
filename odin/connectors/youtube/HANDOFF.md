@@ -6,8 +6,9 @@ route selects a profile explicitly. Its commands never confer operation
 rights. Ordered query pairs are equality-sensitive.
 
 Saved query operands use an ordered object with the provider parameter
-names. Collect uses an `input` file reference. Writes use the CLI operand
-names (including `expected-channel`) with `input` a checked file reference
+names. The historical `list` selector uses the canonical `subscriptions`
+grant. Collect uses an `input` file reference. Writes use lower camel case
+operand names (including `expectedChannel`) with `input` a checked file reference
 for uploads. The explicit writer profile encodes force-ssl for saved
 steps. Each writer additionally requires a separately authorized
 `channels` reader grant and caption/privacy require a `videos` related

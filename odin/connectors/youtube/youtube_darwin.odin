@@ -97,8 +97,7 @@ bind_right :: proc(call: ^Call, id: spec.ID, account, target, root: string,
 @(private)
 call_open :: proc(call: ^Call, host: ^Host, cmd: spec.Command, allocator: mem.Allocator) -> bool {
 	row := spec.get(cmd.id)
-	if host == nil || host.accounts == nil || row.id == .Invalid ||
-	   cmd.mode != .Status && spec.validate(cmd.id, cmd.operands) != .OK {return false}
+	if host == nil || host.accounts == nil || row.id == .Invalid || !spec.command_valid(cmd) {return false}
 	call.host, call.cmd, call.ctx = host, cmd, host.effects
 	call.ctx.user = call
 	call.ctx.authorize = authorize
@@ -142,10 +141,9 @@ call_open :: proc(call: ^Call, host: ^Host, cmd: spec.Command, allocator: mem.Al
 		if cmd.reader_grant != "channels" || cmd.reader == cmd.account ||
 		   !bind_right(call, .Channels, cmd.reader, channel, "", reader_limits, allocator) {return false}
 		if cmd.id == .Caption_Upload || cmd.id == .Video_Privacy {
-			operation, _, account := strings.partition(cmd.related, "@")
-			if operation != "videos" || account != cmd.reader ||
+			if cmd.related_operation != "videos" || cmd.related_account != cmd.reader ||
 			   !bind_right(call, .Videos, cmd.reader, target, "", reader_limits, allocator) {return false}
-		} else if cmd.related != "" {return false}
+		} else if cmd.related_operation != "" || cmd.related_account != "" {return false}
 		for i in 1..<call.count {
 			other := sa.binding_identity(&call.bindings[i])
 			if identity.issuer != other.issuer || identity.subject != other.subject {return false}
@@ -155,7 +153,7 @@ call_open :: proc(call: ^Call, host: ^Host, cmd: spec.Command, allocator: mem.Al
 		family = .YouTube, operation = u16(row.id),
 		owner = commitment({"noko.youtube.owner.v1", host.accounts.owner, cmd.account, identity.issuer, identity.subject}),
 		rights = commitment({"noko.youtube.rights.v1", row.name, cmd.account, cmd.reader, cmd.reader_grant,
-			cmd.related, cmd.read_grant, spec.channel_of(cmd.operands), target, cmd.correlation}),
+			cmd.related_operation, cmd.related_account, cmd.read_grant, spec.channel_of(cmd.operands), target, cmd.correlation}),
 		generation = generation(call),
 	}
 	return true
@@ -332,8 +330,9 @@ run :: proc(host: ^Host, cmd: spec.Command, out: []u8, allocator: mem.Allocator)
 	case .Status:
 		id: fx.Intent_ID
 		if !decode_hex(cmd.intent, id[:]) {return 2, {category = .Invalid}}
-		return fx.status(&call.ctx, call.access, id, out, allocator)
-	case .Invalid, .Reconcile: return 2, {category = .Invalid}
+		code, result := fx.status(&call.ctx, call.access, id, out, allocator)
+		return render_resource(code, result, out)
+	case .Invalid: return 2, {category = .Invalid}
 	}
 	return 2, {category = .Invalid}
 }

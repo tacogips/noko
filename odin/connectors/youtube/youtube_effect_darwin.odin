@@ -110,7 +110,7 @@ initial_wire :: proc(call: ^Call, allocator: mem.Allocator) -> (fx.Wire, bool) {
 			id: string, status: struct {privacyStatus: string},
 		}{value.video_id, {value.privacy}}, allocator = allocator)
 	case spec.Caption:
-		wire.target = "/upload/youtube/v3/captions?part=snippet&uploadType=multipart"
+		wire.target = "/upload/youtube/v3/captions?uploadType=multipart&part=snippet"
 		metadata, metadata_error := json.marshal(struct {
 			snippet: struct {videoId, name, language: string},
 		}{{value.video_id, value.name, value.language}}, allocator = allocator)
@@ -130,14 +130,15 @@ initial_wire :: proc(call: ^Call, allocator: mem.Allocator) -> (fx.Wire, bool) {
 		wire.prefix, wire.suffix = transmute([]byte)prefix, transmute([]byte)suffix
 		wire.file, wire.region = &s.file, {0, s.ref.length}
 	case spec.Upload:
-		wire.target = "/upload/youtube/v3/videos?part=snippet,status&uploadType=resumable"
+		wire.target = "/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
 		wire.body, encoded = json.marshal(struct {
 			snippet: struct {title, description: string},
 			status: struct {privacyStatus: string},
 		}{{value.title, value.description}, {"private"}}, allocator = allocator)
 		length := fmt.aprintf("%d", s.ref.length, allocator = allocator)
 		if length == "" {return {}, false}
-		headers[1], headers[2] = {"X-Upload-Content-Type", value.media_type}, {"X-Upload-Content-Length", length}
+		headers[0].value = "application/json; charset=UTF-8"
+		headers[1], headers[2] = {"X-Upload-Content-Length", length}, {"X-Upload-Content-Type", value.media_type}
 		wire.headers = headers
 	case spec.Query, spec.Collect: return {}, false
 	}
@@ -169,12 +170,41 @@ materialize :: proc(user: rawptr, ordinal: u32, recipe: fx.Phase, prior: ^fx.Out
 }
 
 @(private)
+session_query :: proc(text: string) -> bool {
+	remaining := text
+	has_id, has_protocol: bool
+	for part in strings.split_iterator(&remaining, "&") {
+		key, delimiter, value := strings.partition(part, "=")
+		if delimiter == "" || value == "" || strings.contains(value, ";") {return false}
+		switch key {
+		case "upload_id":
+			if has_id {return false}
+			has_id = true
+		case "upload_protocol":
+			if has_protocol || value != "resumable" {return false}
+			has_protocol = true
+		case: return false
+		}
+	}
+	return has_id
+}
+
+@(private)
 match :: proc(user: rawptr, ordinal: u32, _: fx.Phase, wire: ^fx.Wire,
                reply: ^fx.Response, allocator: mem.Allocator) -> fx.Receipt {
 	call := (^Call)(user)
 	s := &call.session
 	id := call.cmd.id
 	evidence := commitment({"noko.youtube.reply.v1", string(reply.body)})
+	if reply.status == 401 || reply.status == 403 {
+		root, parsed := fx.decode_json(string(reply.body), fx.json_bounds(64*1024), allocator)
+		code := member_node(member_node(root, "error"), "code")
+		if parsed == .Valid && code.kind == .Number &&
+		   (reply.status == 401 && code.text == "401" || reply.status == 403 && code.text == "403") {
+			return {.Rejected, wire.correlation, evidence, 0}
+		}
+		return {}
+	}
 	if id == .Video_Upload && ordinal == 1 {
 		location, count := transport.header_counted(reply, "Location")
 		target, pinned := fx.upload_target(.YouTube, location, spec.get(id).path)
@@ -182,8 +212,7 @@ match :: proc(user: rawptr, ordinal: u32, _: fx.Phase, wire: ^fx.Wire,
 		query := target[len(spec.get(id).path)+1:]
 		// The URL is a capability. Keep it only in the live call and
 		// commit its fingerprint in the durable predecessor.
-		if !strings.has_prefix(query, "upload_id=") || len(query) <= len("upload_id=") ||
-		   strings.contains_any(query, "&;") {return {}}
+		if !session_query(query) {return {}}
 		s.url, pinned = secret.make_secret(target)
 		if !pinned {return {}}
 		s.session_digest = commitment({"noko.youtube.session.v1", target})
@@ -245,18 +274,89 @@ approval_leaf :: proc(id: fx.Intent_ID) -> [48]u8 {
 }
 
 @(private)
-load_approval :: proc(call: ^Call) -> (fx.Approval, bool) {
+Preview_Record :: struct {
+	issued: i64le,
+	length: u64le,
+	state, wire, digest, identity: fx.Digest,
+}
+
+@(private)
+load_approval :: proc(call: ^Call) -> (fx.Approval, Preview_Record, bool) {
 	r: fx.Approval
+	record: Preview_Record
 	if !decode_hex(call.cmd.intent, r.id[:]) || !decode_hex(call.cmd.confirm, r.confirm[:]) {
-		return {}, false
+		return {}, {}, false
 	}
 	leaf := approval_leaf(r.id)
-	issued: i64le
-	if !store.read(call.ctx.dir, cstring(&leaf[0]), mem.ptr_to_bytes(&issued)) ||
-	   issued <= 0 || issued > i64le(max(i64)-fx.APPROVAL_SECONDS) {return {}, false}
-	r.issued = i64(issued)
+	if !store.read(call.ctx.dir, cstring(&leaf[0]), mem.ptr_to_bytes(&record)) ||
+	   record.issued <= 0 || record.issued > i64le(max(i64)-fx.APPROVAL_SECONDS) ||
+	   record.state == {} || record.wire == {} {return {}, {}, false}
+	r.issued = i64(record.issued)
 	r.expires = r.issued + fx.APPROVAL_SECONDS
-	return r, true
+	return r, record, true
+}
+
+@(private)
+build_plan :: proc(call: ^Call, record: Preview_Record, preview: fx.Digest,
+                   input: ^fx.File_Ref, allocator: mem.Allocator) -> (fx.Plan, bool) {
+	s := &call.session
+	o := call.cmd.operands
+	f := spec.file_of(o)
+	limit := spec.get(call.cmd.id).bounds.file
+	length := u64(record.length)
+	if f.path != "" {
+		if length == 0 || length > limit || record.digest == {} || record.identity == {} ||
+		   f.length != 0 && (f.length != length || f.sha256 != record.digest) {return {}, false}
+		input^ = {f.path, length, record.digest, record.identity}
+	} else if length != 0 || record.digest != {} || record.identity != {} {return {}, false}
+	rows := 1
+	if call.cmd.id == .Video_Upload {rows += int((length-1)/spec.CHUNK_BYTES+1)}
+	s.phase_count = u32(rows)
+	phases, err := make([]fx.Phase, rows, allocator)
+	if err != nil {return {}, false}
+	name := spec.get(call.cmd.id).name
+	wire, state := record.wire, record.state
+	phases[0] = {.Exact, false, wire, commitment({"noko.youtube.reply-shape.v1", name})}
+	for i in 1..<rows {
+		ordinal := u64le(i+1)
+		phases[i] = {.From_Predecessor, false,
+			commitment({"noko.youtube.region.v1", string(input.digest[:]), string(mem.ptr_to_bytes(&ordinal))}),
+			commitment({"noko.youtube.range-reply.v1", string(mem.ptr_to_bytes(&ordinal))})}
+	}
+	target, channel := spec.target_of(o), spec.channel_of(o)
+	resource := commitment({"noko.youtube.resource.v1", channel, target})
+	action := commitment({"noko.youtube.action.v1", name, channel, target, call.cmd.correlation})
+	payload: fx.Digest
+	#partial switch typed in o {
+	case spec.Privacy:
+		action = commitment({"noko.youtube.visibility.v1", channel, target, typed.privacy})
+		payload = commitment({typed.privacy})
+	case spec.Caption:
+		action = commitment({"noko.youtube.caption.v1", channel, target, typed.language, typed.name})
+		payload = commitment({typed.language, typed.name, typed.media_type, typed.file.path})
+	case spec.Upload:
+		payload = commitment({typed.title, typed.description, typed.media_type, typed.file.path, typed.correlation})
+	}
+	plan := fx.Plan{access = call.access, resource = resource, action = action, preview = preview,
+		operands = commitment({"noko.youtube.plan.v1", string(state[:]), string(wire[:]), string(payload[:])}),
+		phases = phases, user = call, materialize = materialize, match = match}
+	if length != 0 {plan.files = ([^]fx.File_Ref)(input)[:1]}
+	return plan, true
+}
+
+@(private)
+launch_record :: proc(call: ^Call, id: fx.Intent_ID, launch: fx.Digest) -> (fx.Digest, bool) {
+	leaf := approval_leaf(id)
+	copy(leaf[:], "yt-launch--")
+	if launch != {} {
+		local := launch
+		state := store.create_once(call.ctx.dir, cstring(&leaf[0]), local[:])
+		if state == .Durable {return local, true}
+		if state != .Exists {return {}, false}
+	}
+	stored: fx.Digest
+	ok := store.read(call.ctx.dir, cstring(&leaf[0]), stored[:])
+	return stored, ok && stored != {} && (launch == {} || launch == stored)
 }
 
 @(private)
@@ -276,10 +376,17 @@ effect :: proc(call: ^Call, preview, launch: fx.Digest, out: []u8, allocator: me
 	if privacy, ok := call.cmd.operands.(spec.Privacy); ok && call.cmd.mode == .Apply &&
 	   privacy.privacy != call.cmd.asserted_privacy {return 2, {category = .Denied}}
 	approval: fx.Approval
+	approved_record: Preview_Record
 	if call.cmd.mode == .Apply {
 		loaded: bool
-		approval, loaded = load_approval(call)
+		approval, approved_record, loaded = load_approval(call)
 		if !loaded {return 2, {category = .Denied}}
+		prior_input: fx.File_Ref
+		prior_plan, built := build_plan(call, approved_record, preview, &prior_input, a)
+		if !built {return 2, {category = .Denied}}
+		if _, unused := fx.check_approval(&call.ctx, &prior_plan, approval, {}, true); !unused {
+			return 2, {category = .Denied}
+		}
 	}
 	if file.path != "" {
 		category: fx.Category
@@ -303,49 +410,27 @@ effect :: proc(call: ^Call, preview, launch: fx.Digest, out: []u8, allocator: me
 	if !checked {return 1, {category = .Unsent}}
 	wire_seal, valid := fx.wire_digest(&s.initial)
 	if !valid {return 1, {category = .Invalid}}
-	rows := 1
-	if call.cmd.id == .Video_Upload {
-		rows += int((s.ref.length-1)/spec.CHUNK_BYTES+1)
-	}
-	s.phase_count = u32(rows)
-	phases, err := make([]fx.Phase, rows, a)
-	if err != nil {return 1, {category = .Unsent}}
-	name := spec.get(call.cmd.id).name
-	phases[0] = {.Exact, false, wire_seal, commitment({"noko.youtube.reply-shape.v1", name})}
-	for i in 1..<rows {
-		ordinal := u64le(i+1)
-		phases[i] = {.From_Predecessor, false,
-			commitment({"noko.youtube.region.v1", string(s.ref.digest[:]), string(mem.ptr_to_bytes(&ordinal))}),
-			commitment({"noko.youtube.range-reply.v1", string(mem.ptr_to_bytes(&ordinal))})}
-	}
-	target := spec.target_of(call.cmd.operands)
-	channel := spec.channel_of(call.cmd.operands)
-	resource := commitment({"noko.youtube.resource.v1", channel, target})
-	action := commitment({"noko.youtube.action.v1", name, channel, target, call.cmd.correlation})
-	if privacy, ok := call.cmd.operands.(spec.Privacy); ok {
-		action = commitment({"noko.youtube.visibility.v1", channel, target, privacy.privacy})
-	}
-	inputs := [1]fx.File_Ref{s.ref}
+	record := Preview_Record{length = u64le(s.ref.length), state = state, wire = wire_seal,
+		digest = s.ref.digest, identity = s.ref.identity}
+	input: fx.File_Ref
+	plan, built := build_plan(call, record, preview, &input, a)
+	if !built {return 1, {category = .Unsent}}
 	files := [1]^fx.Checked_File{&s.file}
-	plan := fx.Plan{access = call.access, resource = resource, action = action, preview = preview,
-		operands = commitment({"noko.youtube.plan.v1", string(state[:]), string(wire_seal[:])}),
-		phases = phases, user = call, materialize = materialize, match = match}
-	if s.ref.length != 0 {plan.files, plan.pinned = inputs[:], files[:]}
+	if s.ref.length != 0 {plan.pinned = files[:]}
 	if call.cmd.mode == .Apply {
-		code, result = fx.execute(&call.ctx, &plan, approval, launch, out, allocator)
-		if result.category == .Complete && result.correlation_len != 0 {
-			extra: [560]u8
-			line := fmt.bprintf(extra[:], "{\"resourceId\":\"%s\"}\n", string(result.correlation[:result.correlation_len]))
-			if len(line) > len(out)-result.written {return 1, result}
-			result.written += copy(out[result.written:], line)
+		record.issued = approved_record.issued
+		if approved_record != record {return 2, {category = .Denied}}
+		if preview != {} {
+			if _, saved := launch_record(call, approval.id, launch); !saved {return 1, {category = .Unsent}}
 		}
-		return code, result
+		code, result = fx.execute(&call.ctx, &plan, approval, launch, out, allocator)
+		return render_resource(code, result, out)
 	}
 	approval, result.category = fx.issue(&call.ctx, &plan)
 	if result.category != .Complete {return 1, result}
 	leaf := approval_leaf(approval.id)
-	issued := i64le(approval.issued)
-	if store.create_once(call.ctx.dir, cstring(&leaf[0]), mem.ptr_to_bytes(&issued)) != .Durable {
+	record.issued = i64le(approval.issued)
+	if store.create_once(call.ctx.dir, cstring(&leaf[0]), mem.ptr_to_bytes(&record)) != .Durable {
 		return 1, {category = .Unsent}
 	}
 	visibility := ""
@@ -354,14 +439,28 @@ effect :: proc(call: ^Call, preview, launch: fx.Digest, out: []u8, allocator: me
 	wire_hex, state_hex, resource_hex: [64]u8
 	encode_hex(wire_hex[:], wire_seal[:])
 	encode_hex(state_hex[:], state[:])
-	encode_hex(resource_hex[:], resource[:])
+	encode_hex(resource_hex[:], plan.resource[:])
 	summary: [512]u8
 	line := fmt.bprintf(summary[:], "{\"operation\":\"%s\",\"scope\":\"force-ssl\",\"visibility\":\"%s\",\"phases\":%d,\"wire\":\"%s\",\"state\":\"%s\",\"targetFingerprint\":\"%s\",\"fileBytes\":%d}\n",
-		name, visibility, rows, string(wire_hex[:]), string(state_hex[:]), string(resource_hex[:]), s.ref.length)
+		spec.get(call.cmd.id).name, visibility, len(plan.phases), string(wire_hex[:]), string(state_hex[:]), string(resource_hex[:]), s.ref.length)
 	if len(line) > len(out)-256 {return 1, {category = .Unsent}}
 	n := copy(out, line)
 	written, rendered := fx.render_approval(out[n:], approval)
 	if !rendered {return 1, {category = .Unsent}}
 	result.written = n + written
 	return 0, result
+}
+
+@(private)
+render_resource :: proc(code: int, result: fx.Outcome, out: []byte) -> (int, fx.Outcome) {
+	result := result
+	if result.category == .Complete && result.durable && result.correlation_len != 0 {
+		correlation := string(result.correlation[:result.correlation_len])
+		if !spec.identifier(correlation) {return 1, result}
+		extra: [560]byte
+		line := fmt.bprintf(extra[:], "{\"resourceId\":\"%s\"}\n", correlation)
+		if len(line) > len(out)-result.written {return 1, result}
+		result.written += copy(out[result.written:], line)
+	}
+	return code, result
 }

@@ -34,8 +34,9 @@ Row :: struct {
 	result: Selection,
 	syntax, example: string,
 }
+@(rodata)
 ROWS := [11]Row{
-	{.List, "list", "noko.connector.youtube.list", .Reader, .Read, .Query, "/youtube/v3/subscriptions", {RESPONSE_BYTES, 0, 1}, .Json, "--part PART [--mine true]", "--part snippet --mine true"},
+	{.List, "subscriptions", "noko.connector.youtube.subscriptions", .Reader, .Read, .Query, "/youtube/v3/subscriptions", {RESPONSE_BYTES, 0, 1}, .Json, "--part PART [--mine true]", "--part snippet --mine true"},
 	{.Videos, "videos", "noko.connector.youtube.videos", .Reader, .Read, .Query, "/youtube/v3/videos", {RESPONSE_BYTES, 0, 1}, .Json, "--part PART --id ID[,ID...]", "--part snippet --id firstvideo1"},
 	{.Channels, "channels", "noko.connector.youtube.channels", .Reader, .Read, .Query, "/youtube/v3/channels", {RESPONSE_BYTES, 0, 1}, .Json, "--part PART [--mine true]", "--part snippet --mine true"},
 	{.Playlist_Items, "playlist-items", "noko.connector.youtube.playlist-items", .Reader, .Read, .Query, "/youtube/v3/playlistItems", {RESPONSE_BYTES, 0, 1}, .Json, "--part PART --playlistId ID", "--part snippet --playlistId LL"},
@@ -67,7 +68,7 @@ Caption :: struct {
 	file: FileRef,
 }
 Upload :: struct {
-	expected_channel, title, description, media_type: string,
+	expected_channel, title, description, media_type, correlation: string,
 	file: FileRef,
 }
 Operands :: union #no_nil {Query, Collect, Insert, Delete, Privacy, Caption, Upload}
@@ -111,7 +112,7 @@ query_key :: proc(id: ID, key: string) -> bool {
 	switch key {
 	case "part", "fields", "prettyPrint": return true
 	case "maxResults", "pageToken": return id != .Captions
-	case "id": return id != .Playlist_Items
+	case "id": return true
 	case "mine": return id == .List || id == .Channels
 	case "channelId", "forChannelId", "myRecentSubscribers", "mySubscribers", "order": return id == .List
 	case "chart", "regionCode", "videoCategoryId", "myRating", "hl": return id == .Videos || key == "hl" && id == .Channels
@@ -138,7 +139,7 @@ query_valid :: proc(id: ID, query: Query) -> bool {
 			if query.pairs[j].key == pair.key {return false}
 		}
 		if pair.key == "maxResults" {
-			if _, ok := bounded_decimal(pair.value, 50); !ok {return false}
+			if _, ok := bounded_decimal(pair.value, 50); !ok && pair.value != "0" {return false}
 		}
 		if id == .Videos && pair.key == "id" {
 			rest := pair.value
@@ -206,7 +207,7 @@ validate :: proc(id: ID, value: Operands) -> Diagnostic {
 	case Upload:
 		if id == .Video_Upload && identifier(v.expected_channel) && text_valid(v.title, 100) &&
 		   len(v.description) <= 5000 && utf8.valid_string(v.description) && !strings.contains(v.description, "\x00") &&
-		   media_type(v.media_type) && file_valid(v.file, row.bounds.file) {return .OK}
+		   media_type(v.media_type) && identifier(v.correlation) && file_valid(v.file, row.bounds.file) {return .OK}
 	}
 	return .Operand
 }

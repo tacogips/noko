@@ -196,7 +196,7 @@ liked :: proc(c: ^Collection, cutoff: i64) -> bool {
 	cursor := ""
 	for {
 		page: mem.Dynamic_Arena
-		mem.dynamic_arena_init(&page, c.a, c.a)
+		mem.dynamic_arena_init(&page)
 		defer mem.dynamic_arena_destroy(&page)
 		a := mem.dynamic_arena_allocator(&page)
 		params := [4]spec.Pair{{"part", "snippet,contentDetails"}, {"playlistId", "LL"}, {"maxResults", "50"}, {"pageToken", cursor}}
