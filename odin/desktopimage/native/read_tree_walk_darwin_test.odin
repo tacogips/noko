@@ -4,6 +4,7 @@
 package imagenative
 
 import "core:mem"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
@@ -34,7 +35,7 @@ Walk_Test_Fault :: enum { None, Identity, Size, Digest, Forgery, Loader, Primary
 
 @(private = "file")
 Walk_Test_Fixture :: struct {
-	root: Create_Test_Fixture,
+	path: [1024]u8,
 	enclosing: posix.FD,
 	pins: Held_Tree_Pins,
 	stage: dd.Bundle,
@@ -44,23 +45,50 @@ Walk_Test_Fixture :: struct {
 }
 
 @(private = "file")
+read_walk_fixture_open_root :: proc(t: ^testing.T, f: ^Walk_Test_Fixture) -> bool {
+	base := posix.getenv("TMPDIR")
+	if !testing.expect(t, base != nil, "Use the coordinator's private TMPDIR") do return false
+	prefix := string(base)
+	suffix :: "/noko held walk.XXXXXXXX"
+	if !testing.expect(t, len(prefix) + len(suffix) < len(f.path)) do return false
+	copy(f.path[:], prefix)
+	copy(f.path[len(prefix):], suffix)
+	made := posix.mkdtemp(raw_data(f.path[:]))
+	if !testing.expect(t, made != nil, "private walk root creation") {
+		f.path[0] = 0
+		return false
+	}
+	f.pins.root = posix.open(made, HELD_METADATA_OPEN_DIR)
+	if !testing.expect(t, f.pins.root >= 0, "private walk root open") do return false
+	st: posix.stat_t
+	if !testing.expect_value(t, posix.fstat(f.pins.root, &st), .OK) do return false
+	f.pins.root_id = held_metadata_identity(st).id
+	// Exercise the outer listing's unrelated-entry path with a FIFO sibling.
+	return testing.expect_value(t, posix.mkfifoat(f.pins.root, "z-fifo", transmute(posix.mode_t)u16(0o600)), .OK)
+}
+
+@(private = "file")
 read_walk_fixture_make :: proc(
 	t: ^testing.T, f: ^Walk_Test_Fixture, ticket: image.App_Ticket_Layout,
 	phase := Held_Tree_Phase.Final, fault := Walk_Test_Fault.None, large := false,
 ) -> bool {
-	f.enclosing = -1
-	if !create_test_open(t, &f.root) do return false
+	f.enclosing, f.pins.root = -1, -1
+	if !read_walk_fixture_open_root(t, f) do return false
 	f.layout = {ticket = ticket}
 	f.phase = phase
-	f.pins = {
-		root = f.root.root, root_id = f.root.scope.root, enclosing = "held",
-		run = f.root.scope.run, attempt = f.root.scope.attempt, request = f.root.scope.request,
+	f.pins.enclosing = "held"
+	f.pins.run[0], f.pins.attempt[0], f.pins.request[0] = 1, 2, 3
+	scope := Held_Metadata_Scope{
+		run = f.pins.run, attempt = f.pins.attempt, request = f.pins.request,
+		root = f.pins.root_id, parent = f.pins.root_id, slot = f.pins.enclosing, kind = .Directory,
 	}
-	scope := f.root.scope
-	scope.slot, scope.parent, scope.kind = f.pins.enclosing, f.pins.root_id, .Directory
 	parent, pin, failure := read_walk_fixture_create(f.pins.root, f.pins.root, scope)
 	f.enclosing, f.pins.enclosing_pin = parent, pin
-	if !testing.expect(t, failure == {} && parent >= 0) do return false
+	if !testing.expectf(t, failure == {} && parent >= 0,
+	                    "enclosing creation: primary=%v cleanup=%v entry_may_exist=%v",
+	                    failure.primary, failure.cleanup, failure.entry_may_exist) {
+		return false
+	}
 	if ticket == .Attribute {
 		f.layout.attribute_path, f.layout.attribute_name = image.APP_SEAL_PATH, WALK_TEST_TICKET
 		if phase == .Final do f.pins.ticket = {mode = .Measure}
@@ -81,42 +109,55 @@ read_walk_fixture_make :: proc(
 		fd_parent := parent if slot == .App else fds[spec.parent]
 		scope.parent = pin.identity.id if slot == .App else f.pins.members[spec.parent].identity.id
 		scope.kind = .Directory if spec.kind == .Directory else .File
-		path, joined := strings.concatenate({"held/Noko.app", "/" if slot != .App else "", spec.path}, context.allocator)
-		if !testing.expect_value(t, joined, nil) do return false
+		path, joined := strings.concatenate({f.pins.enclosing, "/", dd.BUNDLE_NAME,
+		                                    "/" if spec.path != "" else "", spec.path}, context.allocator)
+		if !testing.expectf(t, joined == nil, "scope allocation at %v: %v", slot, joined) do return false
 		scope.slot = path
 		fd, created, failed := read_walk_fixture_create(f.pins.root, fd_parent, scope)
 		delete(path, context.allocator)
 		fds[slot] = fd
-		if !testing.expect(t, failed == {} && fd >= 0) do return false
+		if !testing.expectf(t, failed == {} && fd >= 0,
+		                    "member creation at %v: primary=%v cleanup=%v entry_may_exist=%v",
+		                    slot, failed.primary, failed.cleanup, failed.entry_may_exist) {
+			return false
+		}
 		node := &f.pins.members[slot]
 		node^ = {policy = .Creation_Pin, identity = created.identity, creation = created}
+		if spec.kind == .Directory do continue
 
 		mach := WALK_TEST_MACH
 		mach[26] = u32le(int(slot))
 		if slot == .CLI && fault == .Loader do mach[17] = 0x72737521
 		bytes := mem.slice_to_bytes(mach[:]) if spec.kind == .Executable else transmute([]u8)spec.path
-		if spec.kind != .Directory {
-			if !testing.expect(t, read_walk_write(fd, bytes)) do return false
-			node.content = {u64(len(bytes)), dd.digest_bytes(bytes)}
-			if slot == .CLI && large {
-				for &byte in f.scratch do byte = 0
-				copy(f.scratch, bytes)
-				if !testing.expect_value(t, posix.ftruncate(fd, posix.off_t(len(f.scratch))), .OK) do return false
-				node.content = {u64(len(f.scratch)), dd.digest_bytes(f.scratch)}
-			}
-			if slot == .Plist && fault == .Forgery {
-				copy(f.scratch, bytes)
-				f.scratch[0] ~= 1
-				node.content.digest = dd.digest_bytes(f.scratch[:len(bytes)])
-			}
+		if !testing.expectf(t, read_walk_write(fd, bytes), "payload write at %v", slot) do return false
+		node.content = {u64(len(bytes)), dd.digest_bytes(bytes)}
+		if slot == .CLI && large {
+			for &byte in f.scratch do byte = 0
+			copy(f.scratch, bytes)
+			if !testing.expect_value(t, posix.ftruncate(fd, posix.off_t(len(f.scratch))), .OK) do return false
+			node.content = {u64(len(f.scratch)), dd.digest_bytes(f.scratch)}
+		}
+		if slot == .Plist && fault == .Forgery {
+			copy(f.scratch, bytes)
+			f.scratch[0] ~= 1
+			node.content.digest = dd.digest_bytes(f.scratch[:len(bytes)])
 		}
 
-		if !testing.expect_value(t, posix.fchmod(fd, transmute(posix.mode_t)spec.mode), .OK) do return false
+		mode := posix.fchmod(fd, transmute(posix.mode_t)spec.mode)
+		if !testing.expectf(t, mode == .OK, "file mode at %v: %v", slot, mode) do return false
 		if slot == .Seal && ticket == .Attribute && phase == .Final {
 			content := "inert xattr ticket"
 			set := read_walk_fixture_setxattr(i32(fd), WALK_TEST_TICKET, raw_data(content), uint(len(content)), 0, 0)
 			if !testing.expect_value(t, set, 0) do return false
 		}
+	}
+
+	// Exclusive creation requires every immediate parent to remain 0700.
+	// Apply the walk's final modes after capturing all real creation pins.
+	for spec, slot in HELD_TREE_LAYOUT {
+		if spec.kind != .Directory do continue
+		mode := posix.fchmod(fds[slot], transmute(posix.mode_t)spec.mode)
+		if !testing.expectf(t, mode == .OK, "directory mode at %v: %v", slot, mode) do return false
 	}
 
 	slots := [?]Held_Tree_Slot{.Contents, .Plist, .MacOS, .CLI, .Main, .Storage, .Resources, .Icon}
@@ -157,7 +198,8 @@ read_walk_write :: proc(fd: posix.FD, input: []u8) -> bool {
 read_walk_fixture_destroy :: proc(t: ^testing.T, f: ^Walk_Test_Fixture) {
 	if f.enclosing >= 0 do testing.expect_value(t, posix.close(f.enclosing), .OK)
 	if f.scratch != nil do testing.expect_value(t, delete(f.scratch, context.allocator), nil)
-	create_test_close(t, &f.root)
+	if f.pins.root >= 0 do testing.expect_value(t, posix.close(f.pins.root), .OK)
+	if f.path[0] != 0 do testing.expect_value(t, os.remove_all(string(cstring(raw_data(f.path[:])))), nil)
 }
 
 @(private = "file")
@@ -319,7 +361,10 @@ read_walk_app_legacy_parity_and_callback_expiry :: proc(t: ^testing.T) {
 			f.pins.members[.App].identity.id, &f.stage, f.layout, f.phase, &f.pins,
 			{&s, read_walk_observer}, context.allocator)
 		defer held_tree_destroy(&legacy)
-		if !testing.expect_value(t, legacy_failure, Held_Tree_Failure{}) do return
+		if !testing.expectf(t, legacy_failure == {}, "legacy walk at %v/%v: %v",
+		                    variant.ticket, variant.phase, legacy_failure) {
+			return
+		}
 		calls := s.calls
 		read_walk_init(&f, &s, &c)
 		name: [len(WALK_TEST_TICKET)]u8
@@ -329,7 +374,10 @@ read_walk_app_legacy_parity_and_callback_expiry :: proc(t: ^testing.T) {
 		}
 		got, failure := read_walk_test_app(&s)
 		defer held_tree_destroy(&got)
-		if !testing.expect_value(t, failure, Held_Tree_Failure{}) do return
+		if !testing.expectf(t, failure == {}, "checked walk at %v/%v: %v",
+		                    variant.ticket, variant.phase, failure) {
+			return
+		}
 		testing.expect(t, got.phase == variant.phase && got.count == legacy.count && got.members == legacy.members &&
 		                  got.final_digest == legacy.final_digest && got.final == legacy.final && got.mount_pins == {})
 		testing.expect(t, s.calls == calls && s.samples > 0 && s.latch == engine_ok())
@@ -339,6 +387,48 @@ read_walk_app_legacy_parity_and_callback_expiry :: proc(t: ^testing.T) {
 		for bytes, role in got.executables {
 			testing.expect(t, len(bytes) == size_of(WALK_TEST_MACH) && slice.equal(bytes, legacy.executables[role]))
 		}
+	}
+}
+
+@(test)
+read_walk_app_refuses_mismatched_containing_pins :: proc(t: ^testing.T) {
+	f: Walk_Test_Fixture
+	ready := read_walk_fixture_make(t, &f, .Separate_File)
+	defer read_walk_fixture_destroy(t, &f)
+	if !ready do return
+
+	saved := f.pins
+	s: Walk_Test_Script
+	c: Read_Checks
+	Pin_Fault :: enum { Enclosing_Slot, Member_Parent, Member_Creation_Identity }
+	for fault in ([?]Pin_Fault{
+		.Enclosing_Slot, .Member_Parent, .Member_Creation_Identity,
+	}) {
+		f.pins = saved
+		switch fault {
+		case .Enclosing_Slot:
+			f.pins.enclosing_pin.binding.slot = saved.members[.App].creation.binding.slot
+		case .Member_Parent:
+			f.pins.members[.Contents].creation.binding.parent = saved.enclosing_pin.identity.id
+		case .Member_Creation_Identity:
+			f.pins.members[.Contents].creation.identity = saved.members[.App].creation.identity
+		}
+
+		read_walk_init(&f, &s, &c)
+		got, failure := read_walk_test_app(&s)
+		testing.expectf(t, failure.primary == .Pin, "containing pin %v: %v", fault, failure)
+		read_walk_expect_empty(t, &got, failure, {primary = .Pin})
+		if !testing.expect(t, s.samples > 0 && s.calls == 0 && s.result_allocations == 0 &&
+		                     !c.stopped && s.latch == engine_ok()) {
+			return
+		}
+
+		last := s.samples
+		read_walk_init(&f, &s, &c)
+		s.stop_at = last + 1
+		got, failure = read_walk_test_app(&s)
+		read_walk_expect_empty(t, &got, failure, {primary = .Pin})
+		testing.expect(t, s.samples == last && s.calls == 0 && !c.stopped && s.latch == engine_ok())
 	}
 }
 
