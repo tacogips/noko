@@ -639,17 +639,17 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 		out: Report
 		foreign_args := []string{"--store", store, "--run-id", "98", "--authorize-launch", "--connector-grant",
 			"resend.domains.get@foreign", "--catalog-snapshot", TOKEN_T3}
-		foreign, foreign_ok := parse_request("run", foreign_args)
+		other_request, foreign_ok := parse_request("run", foreign_args)
 		if !testing.expect_value(t, foreign_ok, Parse_Kind.Ok) {return}
 		if len(c.rights) != 0 {
 			// The original operation's rights are surplus on a Resend domain read.
 			mixed := req
-			mixed.native.connector = foreign.native.connector
+			mixed.native.connector = other_request.native.connector
 			testing.expect_value(t, execute_catalog(mixed, &cat, platform, context.allocator, &out), 2)
 			testing.expect_value(t, report_code(&out), "usage")
 			testing.expect_value(t, f.begins, 0)
 		}
-		testing.expect_value(t, execute_catalog(foreign, &cat, platform, context.allocator, &out), 1)
+		testing.expect_value(t, execute_catalog(other_request, &cat, platform, context.allocator, &out), 1)
 		testing.expect(t, report_code(&out) == "denied" && f.begins == 1 && f.releases == 1 &&
 			fixture.fresh_binds == 0 && fixture.launches == 0)
 		if c.op == .Drive {
