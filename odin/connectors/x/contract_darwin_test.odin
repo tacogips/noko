@@ -1,5 +1,6 @@
 package x
 
+import "base:runtime"
 import "core:mem"
 import "core:testing"
 import sa "../socialauth"
@@ -188,7 +189,11 @@ x_input_preflights_the_full_lookup_id_capacity :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-Input_Fault_Allocator :: struct {backing: mem.Allocator, calls, fail_at: int}
+Input_Fault_Allocator :: struct {
+	backing: mem.Allocator,
+	calls, fail_at: int,
+	failed_at: runtime.Source_Code_Location,
+}
 
 @(private = "file")
 input_fault_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
@@ -197,7 +202,10 @@ input_fault_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignmen
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 		fault.calls += 1
-		if fault.calls == fault.fail_at {return nil, .Out_Of_Memory}
+		if fault.calls == fault.fail_at {
+			fault.failed_at = loc
+			return nil, .Out_Of_Memory
+		}
 	}
 	return fault.backing.procedure(fault.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
@@ -209,23 +217,111 @@ x_input_does_not_publish_partial_carriers_on_allocation_failure :: proc(t: ^test
 		"--related-grant", "digest.persist-state@reader", "--read-grant", "/fixture/state.json",
 		"--create-grant", "/fixture/state.json"}
 
-	allocations := 0
+	allocations, scan_allocations, preflight_allocations := 0, 0, 0
 	{
 		scratch: mem.Dynamic_Arena
 		mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
 		defer mem.dynamic_arena_destroy(&scratch)
 		counter := Input_Fault_Allocator{backing = mem.dynamic_arena_allocator(&scratch)}
+		bounds := soc.json_bounds(spec.MAX_LOCAL_INPUT)
+		bounds.members, bounds.nodes = spec.MAX_LOCAL_INPUT, spec.MAX_LOCAL_INPUT
+		if !testing.expect_value(t, soc.preflight_json(raw, bounds, {input_fault_alloc, &counter}), soc.JSON_Result.Valid) {return}
+		scan_allocations = counter.calls
+		counter.calls = 0
+		if !testing.expect_value(t, preflight_input_json(raw, {input_fault_alloc, &counter}, true), soc.JSON_Result.Valid) {return}
+		preflight_allocations = counter.calls
+		counter.calls = 0
 		command, valid := parse_input(argv, transmute([]u8)raw, {input_fault_alloc, &counter})
-		if !testing.expect(t, valid && command.verb == .Plan) {return}
+		if !testing.expect(t, valid && command.verb == .Plan && len(command.related) == 1 &&
+			len(command.read_grants) == 1 && len(command.create_grants) == 1) {return}
 		allocations = counter.calls
 	}
+	if !testing.expect(t, scan_allocations > 0 && preflight_allocations > scan_allocations &&
+		allocations > preflight_allocations+3) {return}
 	for at in 1..=allocations {
+		stage := "digest envelope"
+		switch {
+		case at <= scan_allocations: stage = "structural JSON preflight"
+		case at <= preflight_allocations: stage = "canonical key preflight"
+		case at == allocations-2: stage = "related grants"
+		case at == allocations-1: stage = "read grants"
+		case at == allocations: stage = "create grants"
+		}
 		scratch: mem.Dynamic_Arena
 		mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
 		defer mem.dynamic_arena_destroy(&scratch)
-		fault := Input_Fault_Allocator{backing = mem.dynamic_arena_allocator(&scratch), fail_at = at}
-		command, valid := parse_input(argv, transmute([]u8)raw, {input_fault_alloc, &fault})
-		testing.expect(t, !valid && command.id == .Invalid && command.related == nil &&
-			command.read_grants == nil && command.create_grants == nil)
+		// The test heap also checks that rollback frees earlier grant copies.
+		for backing, i in ([?]mem.Allocator{mem.dynamic_arena_allocator(&scratch), context.allocator}) {
+			fault := Input_Fault_Allocator{backing = backing, fail_at = at}
+			command, valid := parse_input(argv, transmute([]u8)raw, {input_fault_alloc, &fault})
+			testing.expectf(t, fault.calls >= at && !valid && command.id == .Invalid && command.related == nil &&
+				command.read_grants == nil && command.create_grants == nil &&
+				command.operands.local.source == nil && command.operands.local.mode == nil,
+				"stdin allocation %d/%d (%s, backing %d, %v) published a command or was not reached",
+				at, allocations, stage, i, fault.failed_at)
+		}
+	}
+}
+
+@(test)
+x_input_refuses_inline_collect_after_any_allocation_failure :: proc(t: ^testing.T) {
+	raw :: `{"opti\u006fns":{"mode":"look\u0075p","ids":[]},"context":{"e\u0301":null}}`
+	argv := []string{"collect", "--account", "reader", "--grant", "collect", "--select", "payload",
+		"--arguments", `{"inpu\u0074": ` + raw + `}`}
+	allocations := 0
+	for at := 0; at <= allocations; at += 1 {
+		fault := Input_Fault_Allocator{backing = context.allocator, fail_at = at}
+		command, valid := parse_input(argv, nil, {input_fault_alloc, &fault})
+		if at == 0 {
+			inline, ok := command.operands.local.source.(spec.Inline_Local_Input)
+			mode, typed := command.operands.local.mode.(spec.Collect_Input_Mode)
+			if !testing.expect(t, valid && command.id == .collect && command.verb == .Read &&
+				ok && string(inline) == raw && typed && mode.mode == .Lookup && mode.empty_lookup && fault.calls > 0) {return}
+			allocations = fault.calls
+			continue
+		}
+		testing.expectf(t, fault.calls >= at && !valid && command.id == .Invalid &&
+			command.operands.local.source == nil && command.operands.local.mode == nil,
+			"inline collect allocation %d/%d (%v) published a command or was not reached", at, allocations, fault.failed_at)
+	}
+}
+
+@(test)
+x_input_refuses_file_carriers_after_any_allocation_failure :: proc(t: ^testing.T) {
+	ref := spec.File_Ref{path = "/fixture/first.png", length = 42, sha256 = {0 = 1}}
+	reference :: `{"pa\u0074h":"/fixture/first.png","length":42,"sha256":"0100000000000000000000000000000000000000000000000000000000000000"}`
+	attachment :: `[{"kind":"image","filePath":"/fixture/first.png","altText":"Exampl\u0065"}]`
+	for stage in ([?]string{"file reference", "attachments"}) {
+		allocations := 0
+		for at := 0; at <= allocations; at += 1 {
+			scratch: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
+			defer mem.dynamic_arena_destroy(&scratch)
+			fault := Input_Fault_Allocator{backing = mem.dynamic_arena_allocator(&scratch), fail_at = at}
+			a := mem.Allocator{input_fault_alloc, &fault}
+			if stage == "file reference" {
+				decoded, valid := decode_file_reference(reference, a)
+				if at == 0 {
+					if !testing.expect(t, valid && decoded == ref) {return}
+				} else {
+					testing.expectf(t, fault.calls >= at && !valid && decoded == {},
+						"%s allocation %d/%d (%v) published a carrier or was not reached", stage, at, allocations, fault.failed_at)
+				}
+			} else {
+				decoded, valid := decode_attachments(attachment, {ref}, a)
+				if at == 0 {
+					if !testing.expect(t, valid && len(decoded) == 1) {return}
+					testing.expect_value(t, decoded[0].ref, ref)
+					testing.expect_value(t, decoded[0].alt, Maybe(string)("Example"))
+				} else {
+					testing.expectf(t, fault.calls >= at && !valid && decoded == nil,
+						"%s allocation %d/%d (%v) published a carrier or was not reached", stage, at, allocations, fault.failed_at)
+				}
+			}
+			if at == 0 {
+				if !testing.expect(t, fault.calls > 0) {return}
+				allocations = fault.calls
+			}
+		}
 	}
 }

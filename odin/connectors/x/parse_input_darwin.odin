@@ -15,9 +15,11 @@ append_input_path :: proc(paths: ^[MAX_FILE_RIGHTS]string, used: ^int, path: str
 	return true
 }
 
-// Parse bounded prepared bytes without doing I/O. The live CLI continues to
-// use parse. A parsed local command is available to offline consumers but
-// cannot be used at the current execution or saved workflow entrances.
+// Foreground CLI seam for collect/digest. The host admits argv and supplies
+// bounded stdin bytes or nil for inline --arguments, then keeps both owners
+// alive through lane-specific option decoding and binding. Grant slices use
+// the caller's allocator. Legacy CLI, execution and saved workflow admission
+// remain at their existing entrances.
 parse_input :: proc(argv: []string, input: []u8, a: mem.Allocator) -> (Command, bool) {
 	if len(argv) == 0 {return {}, false}
 	id := spec.resolve(argv[0])
@@ -113,6 +115,12 @@ parse_input :: proc(argv: []string, input: []u8, a: mem.Allocator) -> (Command, 
 		if action != .Read_State && action != .Persist_State && (read_count != 0 || create_count != 0) {return {}, false}
 		if action == .Read_State && create_count != 0 {return {}, false}
 	}
+	published := false
+	defer if !published {
+		delete(cmd.related, a)
+		delete(cmd.read_grants, a)
+		delete(cmd.create_grants, a)
+	}
 	if related_count != 0 {
 		cloned, failure := slice.clone(related[:related_count], a)
 		if failure != nil {return {}, false}
@@ -128,5 +136,6 @@ parse_input :: proc(argv: []string, input: []u8, a: mem.Allocator) -> (Command, 
 		if failure != nil {return {}, false}
 		cmd.create_grants = cloned
 	}
+	published = true
 	return cmd, true
 }

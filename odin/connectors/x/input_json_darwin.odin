@@ -11,6 +11,36 @@ import strict "../../authusers/strictjson"
 // normalized keys are temporary and never replace keys in the input.
 INPUT_KEY_WORK :: 32 * 1024 * 1024
 
+// The shared preflight and strict parser use allocation APIs that can
+// recover or discard an error internally. Observe those failures through
+// scratch teardown and check the result before publishing a carrier.
+@(private)
+Input_Allocations :: struct {
+	backing: mem.Allocator,
+	failed: bool,
+}
+
+@(private)
+input_allocate :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+                       old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	allocations := (^Input_Allocations)(data)
+	bytes, err := allocations.backing.procedure(allocations.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if size > 0 && (err != nil || bytes == nil) {allocations.failed = true}
+	case .Resize, .Resize_Non_Zeroed:
+		// The runtime can fall back to allocating when resize is unsupported.
+		if size > 0 && err != .Mode_Not_Implemented && (err != nil || bytes == nil) {allocations.failed = true}
+	}
+	return bytes, err
+}
+
+@(private)
+input_allocator :: proc(allocations: ^Input_Allocations) -> mem.Allocator {
+	if allocations.backing.procedure == nil {return allocations.backing}
+	return {input_allocate, allocations}
+}
+
 @(private)
 canonical_input_key :: proc(key: string, a: mem.Allocator) -> (string, soc.JSON_Result) {
 	ascii := true
@@ -88,23 +118,33 @@ preflight_input_json :: proc(raw: string, a: mem.Allocator, local: bool = false)
 		bounds.members = spec.MAX_LOCAL_INPUT
 		bounds.nodes = spec.MAX_LOCAL_INPUT
 	}
-	result := soc.preflight_json(raw, bounds, a)
+	allocations := Input_Allocations{backing = a}
+	checked := input_allocator(&allocations)
+	result := soc.preflight_json(raw, bounds, checked)
+	if allocations.failed {return .Memory}
 	if result != .Valid {return result}
-	scratch: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch, a, a)
-	defer mem.dynamic_arena_destroy(&scratch)
-	tokens := json.make_tokenizer(raw, .JSON, true)
-	first, err := json.get_token(&tokens)
-	if err != nil {return .Invalid}
-	work := INPUT_KEY_WORK
-	return check_input_keys(&tokens, first, &work, bounds.members, mem.dynamic_arena_allocator(&scratch))
+	{
+		scratch: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&scratch, checked, checked)
+		defer mem.dynamic_arena_destroy(&scratch)
+		tokens := json.make_tokenizer(raw, .JSON, true)
+		first, err := json.get_token(&tokens)
+		if err != nil {return .Invalid}
+		work := INPUT_KEY_WORK
+		result = check_input_keys(&tokens, first, &work, bounds.members, mem.dynamic_arena_allocator(&scratch))
+	}
+	return .Memory if allocations.failed else result
 }
 
 @(private)
 decode_input_json :: proc(raw: string, a: mem.Allocator) -> (soc.JSON_Node, bool) {
 	if preflight_input_json(raw, a) != .Valid {return {}, false}
 	// The original JSON spelling, including byte-distinct keys, is used.
-	return strict.parse(raw, a)
+	// The tree borrows the caller's arena. The wrapper lives only for the call.
+	allocations := Input_Allocations{backing = a}
+	root, ok := strict.parse(raw, input_allocator(&allocations))
+	if !ok || allocations.failed {return {}, false}
+	return root, true
 }
 
 // Called only after preflight. The returned token and value span borrow raw.

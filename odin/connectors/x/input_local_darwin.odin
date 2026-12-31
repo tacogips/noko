@@ -128,14 +128,16 @@ digest_input_mode :: proc(raw: string, a: mem.Allocator) -> (spec.Local_Mode, bo
 // payload validation, then compare the frozen discriminator before binding.
 decode_local_input :: proc(id: spec.ID, raw: string, a: mem.Allocator) -> (spec.Local_Input, bool) {
 	if id != .collect && id != .digest || preflight_input_json(raw, a, true) != .Valid {return {}, false}
+	allocations := Input_Allocations{backing = a}
+	checked := input_allocator(&allocations)
 	scratch: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch, a, a)
-	defer mem.dynamic_arena_destroy(&scratch)
+	mem.dynamic_arena_init(&scratch, checked, checked)
 	tmp := mem.dynamic_arena_allocator(&scratch)
 	mode: spec.Local_Mode
 	ok: bool
 	if id == .collect {mode, ok = collect_input_mode(raw, tmp)} else {mode, ok = digest_input_mode(raw, tmp)}
-	if !ok {return {}, false}
+	mem.dynamic_arena_destroy(&scratch)
+	if !ok || allocations.failed {return {}, false}
 	return {source = spec.Inline_Local_Input(raw), mode = mode}, true
 }
 
@@ -145,17 +147,24 @@ decode_local_arguments :: proc(id: spec.ID, inline: string, input: []u8, a: mem.
 	if (inline == "") == (input == nil) {return {}, false}
 	if input != nil {return decode_local_input(id, string(input), a)}
 	if preflight_input_json(inline, a) != .Valid {return {}, false}
-	scratch: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch, a, a)
-	defer mem.dynamic_arena_destroy(&scratch)
-	tmp := mem.dynamic_arena_allocator(&scratch)
-	tokens := json.make_tokenizer(inline, .JSON, true)
-	opener, err := json.get_token(&tokens)
-	if err != nil || opener.kind != .Open_Brace {return {}, false}
-	key, token, raw, ok := next_input_member(&tokens, tmp)
-	if !ok || key != "input" || token.kind != .Open_Brace {return {}, false}
-	end, end_err := json.get_token(&tokens)
-	if end_err != nil || end.kind != .Close_Brace {return {}, false}
+	allocations := Input_Allocations{backing = a}
+	checked := input_allocator(&allocations)
+	raw: string
+	{
+		scratch: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&scratch, checked, checked)
+		defer mem.dynamic_arena_destroy(&scratch)
+		tmp := mem.dynamic_arena_allocator(&scratch)
+		tokens := json.make_tokenizer(inline, .JSON, true)
+		opener, err := json.get_token(&tokens)
+		if err != nil || opener.kind != .Open_Brace {return {}, false}
+		key, token, span, ok := next_input_member(&tokens, tmp)
+		if !ok || key != "input" || token.kind != .Open_Brace {return {}, false}
+		end, end_err := json.get_token(&tokens)
+		if end_err != nil || end.kind != .Close_Brace {return {}, false}
+		raw = span
+	}
+	if allocations.failed {return {}, false}
 	return decode_local_input(id, raw, a)
 }
 
