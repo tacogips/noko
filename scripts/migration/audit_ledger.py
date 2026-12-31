@@ -914,9 +914,9 @@ def dispatch(sources):
 
 def check_appended_dispatch(sources, routes):
     for root, order, handler in (
-        ("serve", 36, "webcli . process_main"),
-        ("worker", 50, "workerhost . process_main"),
-        ("service", 138, "service_main"),
+        ("serve", 37, "webcli . process_main"),
+        ("worker", 51, "workerhost . process_main"),
+        ("service", 141, "service_main"),
     ):
         spelling = f"noko {root}"
         matches = [i for i, route in enumerate(routes, 1) if spelling in route.paths]
@@ -928,15 +928,20 @@ def check_appended_dispatch(sources, routes):
 
     # The private supervisor must precede public dispatch. The S3 listener
     # must win over the existing S3 command without shadowing it.
+    desktop = [i for i, route in enumerate(routes, 1) if "noko __desktop-job" in route.paths]
+    require(desktop == [3] and routes[2].predicates == (
+        "when ODIN_OS == . Darwin", 'if len ( args ) >= 2 && args [ 1 ] == "__desktop-job"')
+        and routes[2].exit == "desktop_job_main ( args [ 2 : ] )",
+        "registry.dispatch: private desktop job selection or exit changed")
     supervisors = [i for i, route in enumerate(routes, 1)
                    if "SERVICE_CHILD_SUPERVISOR" in " ".join(route.predicates)]
-    require(supervisors == [3] and routes[2].paths == () and routes[2].predicates == (
+    require(supervisors == [4] and routes[3].paths == () and routes[3].predicates == (
         "when ODIN_OS == . Darwin", "if len ( args ) >= 2 && args [ 1 ] == SERVICE_CHILD_SUPERVISOR")
-        and routes[2].exit == "service_child_owner ( args [ 2 : ] )",
+        and routes[3].exit == "service_child_owner ( args [ 2 : ] )",
         "registry.dispatch: service child supervisor selection or exit changed")
     for suffix, order, size, target in (
-        (" serve", 124, 4, "storage_s3_serve_main"),
-        ("", 125, 3, "storage_s3_main"),
+        (" serve", 127, 4, "storage_s3_serve_main"),
+        ("", 128, 3, "storage_s3_main"),
     ):
         spelling = f"noko storage s3{suffix}"
         matches = [i for i, route in enumerate(routes, 1) if spelling in route.paths]
@@ -950,7 +955,7 @@ def check_appended_dispatch(sources, routes):
     # These spans cover complete scoped paths from verb selection through
     # execution. They do not count as historical runtime evidence.
     for path, procedures in (
-        ("odin/cmd/noko/service_main.odin", (("service_main", 13, 88, "784a99e664deca3e"),)),
+        ("odin/cmd/noko/service_main.odin", (("service_main", 13, 91, "1f239d68c4cd9f0c"),)),
         ("odin/cmd/noko/service_child_darwin.odin", (("service_child_owner", 27, 36, "2772e3c79a24eec7"),)),
         ("odin/cmd/noko/storage_s3_serve_darwin.odin", (("storage_s3_serve_main", 21, 43, "8ea30e42388964e3"),)),
         ("odin/cmd/noko/service_key_darwin.odin", (
@@ -1235,13 +1240,13 @@ WITNESSES = {
         'direct Versions grammar admits Before_Snapshot'),
     'cursor-token': LineWitness('odin/definitioncli/parse.odin', 68, 71, '7e57a0daaf1f9b5a',
         'option spelling'),
-    'cursor-parse': LineWitness('odin/cmd/noko/definition_cli_darwin.odin', 976, 984, 'c1b08b80d7caf7d4',
+    'cursor-parse': LineWitness('odin/cmd/noko/definition_cli_darwin.odin', 989, 997, 'c1b08b80d7caf7d4',
         'direct handler parses versions'),
-    'cursor-run': LineWitness('odin/cmd/noko/definition_cli_darwin.odin', 582, 608, 'eb67ddc3129dd595',
+    'cursor-run': LineWitness('odin/cmd/noko/definition_cli_darwin.odin', 595, 621, 'eb67ddc3129dd595',
         'select listed cursor and build exclusive page'),
-    'cursor-serve': LineWitness('odin/webcli/webcli_darwin.odin', 172, 185, '77e4a1601db41c90',
+    'cursor-serve': LineWitness('odin/webcli/webcli_darwin.odin', 173, 187, '6bae7dff183bda88',
         'serve refuses the cursor option'),
-    'cursor-entry': LineWitness('odin/webcli/webcli_darwin.odin', 695, 703, '5452026f4e2e2d51',
+    'cursor-entry': LineWitness('odin/webcli/webcli_darwin.odin', 703, 711, '1fe7540b8f2401cd',
         'serve client and ordinary serve report cursor usage before execution'),
     'cursor-page': LineWitness('tests/definition_cli/check.py', 180, 181, '3da5673cd74a1707',
         'next page and empty oldest page'),
