@@ -173,16 +173,27 @@ At review supply base64url RFC822 bytes with `--raw -`. Compute
 The older names describe products and tiers. Select a concrete saved
 operation within the corresponding destination.
 
-| Former discovery names | Saved destination |
-| --- | --- |
-| `google-docs-gateway-read`, `google-docs-gateway-write` | `docs` reader, writer |
-| `google-sheet-gateway-read`, `google-sheet-gateway-write` | `sheets` reader, writer |
-| `google-drive-gateway-read`, `google-drive-gateway-write` | `drive` reader, writer |
-| `noko/google-calendar-read`, `noko/google-calendar-write` | `calendar` reader, writer |
-| `gmail-gateway-read`, `gmail-gateway-reader` | `gmail` reader |
-| `gmail-gateway-draft`, `gmail-gateway-sender` | `gmail` draft, sender |
-| `gmail-collect`, `gmail-digest` | `gmail.collect`, `gmail.digest` |
-| `noko/gmail-threads`, `noko/gmail-message-box` | `gmail` mailbox and ingest operations |
+| Retained spelling | Official binding | Package / action | Former executable | Saved destination |
+| --- | --- | --- | --- | --- |
+| `google-docs-gateway-read` | `noko/google-docs-read` | `google-documents / docs-read` | `noko-google-docs-reader` | `docs` reader |
+| `google-docs-gateway-write` | `noko/google-docs-write` | `google-documents / docs-write` | `noko-google-docs-writer` | `docs` writer |
+| `google-sheet-gateway-read` | `noko/google-sheet-read` | `google-documents / sheet-read` | `noko-google-sheet-reader` | `sheets` reader |
+| `google-sheet-gateway-write` | `noko/google-sheet-write` | `google-documents / sheet-write` | `noko-google-sheet-writer` | `sheets` writer |
+| `google-drive-gateway-read` | `noko/google-drive-read` | `google-documents / drive-read` | `noko-google-drive-reader` | `drive` reader |
+| `google-drive-gateway-write` | `noko/google-drive-write` | `google-documents / drive-write` | `noko-google-drive-writer` | `drive` writer |
+| | `noko/google-calendar-read` | `google-calendar / read` | `noko-google-calendar-reader` | `calendar` reader |
+| | `noko/google-calendar-write` | `google-calendar / write` | `noko-google-calendar-writer` | `calendar` writer |
+| `gmail-gateway-read`, `gmail-gateway-reader` | `noko/gmail-read` | `gmail / read` | `noko-gmail-reader` | `gmail` reader |
+| `gmail-gateway-draft` | `noko/gmail-draft` | `gmail / draft` | `noko-gmail-draft` | `gmail` draft |
+| `gmail-gateway-sender` | `noko/gmail-send` | `gmail / send` | `noko-gmail-sender` | `gmail` sender |
+| `gmail-collect` | `noko/gmail-collect` | `gmail / collect` | `noko-gmail-reader` | `gmail.collect` |
+| `gmail-digest` | `noko/gmail-digest` | `gmail / digest` | `noko-gmail-reader` | `gmail.digest` |
+| | `noko/gmail-threads` | `gmail / threads` | `noko-gmail-threads` | `gmail` mailbox |
+| | `noko/gmail-message-box` | `gmail / message-box` | `noko-gmail-message-box` | `gmail` import and insert |
+
+The historical Gmail digest declared `kv:read` and `kv:write`. Use
+`--connector-store-read` with the saved Gmail digest and the original
+account, login, query and page size.
 
 The original Gmail message get workflow returns the saved projection with
 `data.id`, `data.threadId` and `data.snippet`. Use
