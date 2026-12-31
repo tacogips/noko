@@ -23,10 +23,10 @@ module owner {
 
   action acquire(who: int): bool = {
     val free = s.stamp.owner == 0 and s.stamp.epoch < 2
-    val next = { owner: who, epoch: s.stamp.epoch + 1, lock: s.stamp.lock,
+    val nextStamp = { owner: who, epoch: s.stamp.epoch + 1, lock: s.stamp.lock,
                  generation: 1, profile: 1, challenge: 1 }
     all {
-      s' = if (free) s.with("stamp", next).with("accepting", true) else s,
+      s' = if (free) s.with("stamp", nextStamp).with("accepting", true) else s,
       last' = event("lock", who, absent, if (free) "Elected" else "Held", absent),
     }
   }
@@ -74,10 +74,10 @@ module owner {
 
   action rotate(written: bool): bool = {
     val ok = written and s.accepting and s.ready == s.stamp and bound(s.claimed, s.stamp, s.expired)
-    val next = s.stamp.with("challenge", 2)
+    val nextStamp = s.stamp.with("challenge", 2)
     all {
       s.claimed != absent,
-      s' = if (ok) s.with("stamp", next).with("ready", next).with("claimed", absent).with("pending", s.claimed)
+      s' = if (ok) s.with("stamp", nextStamp).with("ready", nextStamp).with("claimed", absent).with("pending", s.claimed)
         else s.with("claimed", absent).with("ready", empty).with("accepting", false),
       last' = event("rotate", if (written) 1 else 0, s.claimed, if (ok) "Pending" else "Refused", absent),
     }
@@ -124,13 +124,13 @@ module owner {
     val changed = s.stamp.profile != profile
     val gen = if (not(changed)) s.stamp.generation
       else if (s.stamp.generation == MAX) 0 else s.stamp.generation + 1
-    val next = s.stamp.with("profile", profile).with("generation", gen)
+    val nextStamp = s.stamp.with("profile", profile).with("generation", gen)
     all {
       s.stamp.owner != 0, s.accepting, s.stamp.generation != 0,
       // A/B/A remains distinguishable. Further switches in this finite history
       // use the explicit exhaustion boundary, never a recycled generation.
       not(changed) or s.stamp.generation < 3 or s.stamp.generation == MAX,
-      s' = if (changed) s.with("stamp", next).with("ready", empty)
+      s' = if (changed) s.with("stamp", nextStamp).with("ready", empty)
              .with("claimed", absent).with("pending", absent).with("accepted", absent) else s,
       last' = event("select", profile, absent, if (gen == 0) "Invalidated" else "Selected", absent),
     }

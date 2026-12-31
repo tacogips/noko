@@ -124,7 +124,7 @@ module overlap {
       .with("label", if (op == "Cancel") arg else r.label)
     all {
       c' = if (decision == "Update") refresh(c.with("rows",
-        c.rows.foldl([], (rs, item) => rs.append(if (item.id == id) replacement else item)))) else c,
+        c.rows.foldl([], (rs, rowItem) => rs.append(if (rowItem.id == id) replacement else rowItem)))) else c,
       last' = ev(op, id, arg, c, decision, op == "Cancel" and decision == "Update"),
       frozen' = frozen, fullSeen' = fullSeen, raceSeen' = raceSeen,
     }

@@ -1,13 +1,13 @@
 // One launcher ticket and one lock-local review. Binding tags stand for full
 // equality at the adapter boundary; the clock values are raw nanoseconds.
 module approval {
-  type Binding = { argv: int, caller: int, run: int, nonce: int, verified: bool,
+  type Binding = { argv: int, caller: int, runID: int, nonce: int, verified: bool,
                    root: int, verb: str, sequence: int, source: int, desired: int,
                    transaction: int, review: int }
   type Event = { op: str, grant: Binding, fault: str, time: int, result: str }
   pure val WINDOW = 600000000000
   pure val DEADLINE = 800000000000
-  pure val base: Binding = { argv: 1, caller: 1, run: 1, nonce: 1, verified: true,
+  pure val base: Binding = { argv: 1, caller: 1, runID: 1, nonce: 1, verified: true,
                             root: 1, verb: "Upgrade", sequence: 1, source: 1, desired: 3,
                             transaction: 1, review: 1 }
   pure def expected(verb: str): Binding = base.with("verb", verb)
@@ -15,7 +15,7 @@ module approval {
   pure def edit(g: Binding, fault: str): Binding =
     if (fault == "argv") g.with("argv", 2)
     else if (fault == "caller") g.with("caller", 2)
-    else if (fault == "run") g.with("run", 2)
+    else if (fault == "run") g.with("runID", 2)
     else if (fault == "nonce") g.with("nonce", 0)
     else if (fault == "unverified") g.with("verified", false)
     else if (fault == "root") g.with("root", 2)

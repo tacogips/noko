@@ -217,13 +217,13 @@ module Authority {
     val rows = db.accepted.append(stepName)
     val short = ordered.length() == 1
     val wrote = allowed and cut != "failed_report"
-    val next = if (not(wrote)) db
+    val nextValue = if (not(wrote)) db
       else if (first and not(short)) { ...db, registration: "publishing", accepted: rows, cursor: 4 }
       else settled(db, rows)
     all {db.claim, not(short) or first,
       apply({ ...in0, op: "save", actor: actor, compose: compose, ordinal: ordinal, stepName: stepName,
         wall: validWall, cut: cut },
-        next,
+        nextValue,
         if (wrote) { ...host, effect: host.restored + 4,
           sinks: if ((short or not(first)) and cut == "commit") 1 else 0 } else host,
         if (not(allowed)) denied("Cursor") else if (cut == "failed_report") response("Rolled_Back")
@@ -261,7 +261,7 @@ module Authority {
     apply({ ...in0, op: "human_finish" },
       { ...db, phase: "needsDecision", version: 6, fence: 4, durableStatus: "Completed", humanResult: 1 },
       host, response("Committed"))}
-  action cross: bool = all {host.mode == "human",
+  action crossBoundary: bool = all {host.mode == "human",
     apply({ ...in0, op: "successor_with_human", binding: "human" }, db, host, pureRefusal("Grant"))}
 
   action pick = { nondet m = Set("recovery", "gate", "transfer", "single", "budget", "human").oneOf() configure(m) }
@@ -322,7 +322,7 @@ module Authority {
       transferAt(1, true, "current", validWall, approvalEnd, 1, ttl, approvalEnd, "commit")},
     all {host.mode == "gate" and db.phase == "scheduled",
       transferAt(1, true, "current", validWall, issued, 1, ttl, approvalEnd, "commit")},
-    reopen, observe, humanCases, humanFinish, cross, all {host.mode == "gate", humanStart("successor")}
+    reopen, observe, humanCases, humanFinish, crossBoundary, all {host.mode == "gate", humanStart("successor")}
   }
 
   val safe = and {
@@ -495,7 +495,7 @@ module Authority {
     .then(deliver(1)).then(enter(1, true, "next")).then(save(1, true, 0, "next", "commit"))
     .expect(db.receipt == 1 and db.accepted == ["next"] and host.effect == 7 and host.sinks == 1 and safe)
   run cross_run = init.then(configure("gate")).then(nominate(1)).then(humanStart("successor")).expect(not(noCross) and safe)
-  run cross_reverse_run = init.then(configure("human")).then(humanDecision("human")).then(cross)
+  run cross_reverse_run = init.then(configure("human")).then(humanDecision("human")).then(crossBoundary)
     .expect(reply.decision == "Grant" and host.entries == 0 and safe)
   run root_run = init.then(configure("human")).then(humanDecision("machine"))
     .expect(reply.refusal == "Rerun_Required").then(humanDecision("human"))

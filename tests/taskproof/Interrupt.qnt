@@ -98,15 +98,15 @@ module Interrupt {
   action checkpoint(op: str, wall: int, tick: int, stored: int): bool = {
     val refusal = leaseStop(state, wall)
     val writing = op == "progress" or op == "nested"
-    val next = decideSample(state, wall, tick, stored, op == "sample")
+    val nextValue = decideSample(state, wall, tick, stored, op == "sample")
     all {Set("queued", "running").contains(state.stage),
       if (writing) state.stage == "running" and state.ordinal == 0 else true,
       apply({ ...in0, op: op, wall: wall, tick: tick, stored: stored },
         if (refusal != "") state
-        else if (writing and next.pin == noPin and wall >= state.anchorWall)
-          { ...next, ordinal: 1, anchorWall: wall, anchorTick: tick, idle: 0 }
-        else next,
-        if (refusal != "") refused(refusal) else if (next.pin != noPin) acknowledged("Interrupted")
+        else if (writing and nextValue.pin == noPin and wall >= state.anchorWall)
+          { ...nextValue, ordinal: 1, anchorWall: wall, anchorTick: tick, idle: 0 }
+        else nextValue,
+        if (refusal != "") refused(refusal) else if (nextValue.pin != noPin) acknowledged("Interrupted")
           else if (writing and wall < state.anchorWall) refused("Progress_Changed")
           else acknowledged("Checked"))}
   }

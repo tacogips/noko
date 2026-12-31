@@ -122,11 +122,11 @@ module History {
   }
   pure def spec(c: Config, entries: List[Row]): Output = {
     val sound = if (c.ledgerSound) entries else []
-    val indices = sound.indices()
+    val ordinals = sound.indices()
     val acceptance = c.mode != "candidate" and c.roots == "e" and
       (if (c.needsH) Set("g", "h") else Set("g")).forall(g =>
-        indices.exists(i => sound.nth(i).gate == g and sound.nth(i).verdict == "accepted" and
-          not(indices.exists(j => j > i and sound.nth(j).gate == g))))
+        ordinals.exists(i => sound.nth(i).gate == g and sound.nth(i).verdict == "accepted" and
+          not(ordinals.exists(j => j > i and sound.nth(j).gate == g))))
     finish(c, sound, specCount(sound, "g"), specCount(sound, "h"), acceptance)
   }
 
@@ -136,7 +136,7 @@ module History {
   pure val edges = Set("disabled", "zero", "below", "equal", "over", "unknown", "maximum", "overflow")
   pure def bounded(kind: str): bool = kind == "wall" or kind == "stall"
   pure def scalar(kind: str, edge: str): Output = {
-    val enabled = edge != "disabled"
+    val canApply = edge != "disabled"
     val ceiling = if (bounded(kind)) maxMs else maxCount
     val limit = if (edge == "zero") 0 else if (edge == "maximum") ceiling else
       if (edge == "overflow") ceiling + 1 else 2
@@ -146,9 +146,9 @@ module History {
         else if (edge == "maximum") ceiling else if (edge == "zero") 0 else 1
     }
     val supported = limit <= ceiling and not(kind == "stall" and limit == 0)
-    val trip = enabled and supported and
+    val trip = canApply and supported and
       (if (kind == "visits") observation.value > limit else observation.value >= limit)
-    val missing = enabled and supported and not(observation.known)
+    val missing = canApply and supported and not(observation.known)
     { ...empty, violations: if (trip) [kind] else [], missing: if (missing) [kind] else [],
       refusal: if (not(supported)) "Guard_Unsupported" else if (trip) "Guard_Exhausted"
         else if (missing) "Guard_Evidence_Unavailable" else "" }
