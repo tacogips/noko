@@ -73,9 +73,10 @@ check_trace :: proc(path, observation: string, a: mem.Allocator) -> bool {
 		return fail(d, "envelope", "unexpected variables or row count")
 	}
 	wire: Wire_Total
+	draft: Draft_Trace
 	for row, index in rows {
 		d.step = index
-		if !compare_row(row, actual[index], &wire, d) do return false
+		if !compare_row(row, actual[index], &wire, &draft, d) do return false
 	}
 	return true
 }
@@ -114,7 +115,7 @@ read_document :: proc(path: string, d: Difference) -> (json.Object, [32]u8, bool
 	return doc, digest, true
 }
 
-compare_row :: proc(expected, observation: json.Value, wire: ^Wire_Total, d: Difference) -> bool {
+compare_row :: proc(expected, observation: json.Value, wire: ^Wire_Total, draft: ^Draft_Trace, d: Difference) -> bool {
 	row, row_ok := expected.(json.Object)
 	got, got_ok := observation.(json.Object)
 	if !row_ok || !got_ok || len(row) != 4 || len(got) != 6 do return fail(d, "row", "invalid fields")
@@ -146,7 +147,7 @@ compare_row :: proc(expected, observation: json.Value, wire: ^Wire_Total, d: Dif
 		family, _ := st["family"].(json.String)
 		seconds, seconds_ok := bigint(inp["seconds"])
 		if op != "family_status" || family != "gmail.draft_create" || !seconds_ok ||
-		   !draft_clock_status(clock, seconds, &observed_answer, d) {
+		   !draft_clock_status(clock, seconds, draft, &observed_answer, d) {
 			return fail(d, "clock", "invalid explicit Gmail status evidence")
 		}
 	} else if _, is_null := clock.(json.Null); !is_null {
@@ -157,13 +158,8 @@ compare_row :: proc(expected, observation: json.Value, wire: ^Wire_Total, d: Dif
 	if wrike_commit, exists := raw["wrikeCommit"]; exists && !check_wrike_commit(wrike_commit, d) {
 		return fail(d, "st.claim.key", "committed Wrike receipt does not match its authenticated dispatch")
 	}
-	if physical, exists := raw["gmailClaim"]; exists && !draft_claim_matches(physical, d) {
-		return fail(d, "st.claim.key", "authenticated Gmail dispatch differs from physical journal")
-	}
-	if _, timed := raw["unsupportedClock"].(json.Integer); timed {
-		return fail(d, "inp.seconds", "live Gmail workflow ran at real time; explicit invocation clock unavailable")
-	}
-	return true
+	observed_state, _ := got["st"].(json.Object)
+	return check_draft_row(op, inp, raw, observed_state, observed_answer, draft, d)
 }
 
 Field :: struct {
