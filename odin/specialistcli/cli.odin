@@ -176,7 +176,7 @@ LEAF_OPTIONS := [Leaf]bit_set[Option] {
 		.Evidence,
 	},
 	.Execute   = LAUNCH_OPTIONS,
-	.Serve     = LAUNCH_OPTIONS + {.Once, .Cursor, .Limit, .Mock_Scenario, .Mock_Workflow, .Transport_Config, .Classifier, .Workflow, .Specialist_Config, .Variables},
+	.Serve     = LAUNCH_OPTIONS + {.Once, .Cursor, .Limit, .Mock_Scenario, .Mock_Workflow, .Transport_Config, .Classifier, .Workflow, .Specialist_Config, .Variables, .Tracker_Policy},
 }
 
 // Values borrow argv. An empty id means the leaf takes none.
