@@ -282,7 +282,6 @@ approval_result_fields :: proc(c: ^Approval_Cursor, value: Approval_Result) -> A
 @(private)
 approval_open_fields :: proc(c: ^Approval_Cursor, value: Approval_Open) -> Approval_Open {
 	o := value
-	approval_literal(c, "NOKOIMA1")
 	if approval_uint(c, u8(1)) != 1 do c.bad = true
 	o.channel = approval_fixed(c, o.channel)
 	o.child = approval_fixed(c, o.child)
@@ -330,7 +329,6 @@ approval_open_fields :: proc(c: ^Approval_Cursor, value: Approval_Open) -> Appro
 @(private)
 approval_exchange_header :: proc(c: ^Approval_Cursor, opcode: ^Approval_Opcode,
                                  channel, child, nonce: ^dd.ID, sequence: ^u32, effect: ^di.Effect, reply: bool) {
-	approval_literal(c, "NOKOIMA1")
 	tag := u8(opcode^)
 	if !c.reading && tag >= 128 do c.bad = true
 	if reply do tag |= 128
@@ -439,9 +437,12 @@ approval_fields :: proc(c: ^Approval_Cursor, v: $T) -> T {
 	else when T == Engine_Approval do return approval_approval_fields(c, v)
 	else when T == Approval_Moved do return approval_moved_fields(c, v)
 	else when T == Approval_Receipt do return approval_receipt_fields(c, v)
-	else when T == Approval_Open do return approval_open_fields(c, v)
-	else when T == Approval_Call do return approval_call_fields(c, v)
-	else when T == Approval_Reply do return approval_reply_fields(c, v)
+	else when T == Approval_Open || T == Approval_Call || T == Approval_Reply {
+		approval_literal(c, "NOKOIMA1")
+		when T == Approval_Open do return approval_open_fields(c, v)
+		else when T == Approval_Call do return approval_call_fields(c, v)
+		else do return approval_reply_fields(c, v)
+	}
 	else when T == Approval_Result do return approval_result_fields(c, v)
 	else do #assert(false, "unsupported image approval record")
 }
