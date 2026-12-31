@@ -21,6 +21,7 @@ x_digest_fixture_approval_has_two_frames :: proc(t: ^testing.T) {
 	defer testing.expect(t, os.remove_all(path) == nil)
 	name, allocated := strings.clone_to_cstring(path, a)
 	if !testing.expect(t, allocated == nil) {return}
+	if !testing.expect(t, posix.chmod(name, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
 	dir := posix.open(name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if !testing.expect(t, dir >= 0) {return}
 	defer testing.expect(t, posix.close(dir) == .OK)
