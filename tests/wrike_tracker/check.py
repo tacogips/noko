@@ -634,6 +634,11 @@ def uncertain_cases(binary):
         assert j.serve()["deliveries"] == []
         assert j.events()[0]["state"] == "uncertain"
         assert j.serve()["deliveries"] == [] and len(j.remote.writes) == 1
+        again = j.events()[0]
+        assert again["eventId"] == first["eventId"] and again["state"] == "uncertain"
+        with contextlib.closing(sqlite3.connect(j.db)) as db:
+            assert db.execute("SELECT * FROM specialist_tracker_mappings").fetchall() == [
+                ("other", HOST, TENANT, FOLDER, REMOTE, "other-event")]
 
 
 def private_schema_and_sync_failure(binary):

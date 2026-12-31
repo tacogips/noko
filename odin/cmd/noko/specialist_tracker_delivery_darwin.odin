@@ -265,8 +265,13 @@ tracker_deliver :: proc(c: ^Tracker_CLI) -> (string, host.Status) {
 		if tracker_verify_now(c) < 0 {return "", .Delivery_Fence}
 		id := string(r.id[:r.id_size])
 		status = host.tracker_delivered(c.store, c.lease, c.scope, current, id)
-		if status == .Conflict && current.state == "delivering" {
-			return "", host.tracker_failure(c.store, c.lease, c.scope, current, "uncertain")
+		if status == .Conflict {
+			// A receipt cannot take a remote ID from another task. Rechecking
+			// that receipt leaves the same event pending without a second write.
+			if current.state == "uncertain" {return "", .Ok}
+			if current.state == "delivering" {
+				return "", host.tracker_failure(c.store, c.lease, c.scope, current, "uncertain")
+			}
 		}
 		return current.id if status == .Ok else "", status
 	case .Pre_Send:

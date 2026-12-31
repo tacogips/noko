@@ -297,7 +297,8 @@ tracker_delivered :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scop
 	if e.operation == "ownership" {
 		n, ok := execute(db, "INSERT OR IGNORE INTO specialist_tracker_mappings VALUES(?1,?2,?3,?4,?5,?6)",
 			scope.task, scope.host, scope.tenant, scope.folder, id, e.id)
-		if !ok || n != 1 {return finish(db, .Conflict)}
+		if !ok {return finish(db, .Store_Failed)}
+		if n != 1 {return finish(db, .Conflict)}
 	} else if e.remote != id {return finish(db, .Delivery_Fence)}
 	if status := tracker_move(db, e, "delivered", false, lease.generation, e.observed); status != .Ok {
 		return finish(db, status)
