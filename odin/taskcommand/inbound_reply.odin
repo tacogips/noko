@@ -65,7 +65,7 @@ inbound_parse :: proc(id, source: string, arena, scratch: mem.Allocator) -> (Inb
 	a := mem.Allocator{inbound_allocate, &output}
 	context.allocator = mem.Allocator{inbound_allocate, &temporary}
 	root, parsed := json_parse_internal(source, a, true)
-	if output.failed {return {}, .Out_Of_Memory}
+	if output.failed || temporary.failed {return {}, .Out_Of_Memory}
 	if !parsed || root.kind != .Object {return {}, .Malformed}
 	if _, formatted := json_get(root, "format"); formatted {return {}, .Ordinary}
 	graph, ok := inbound_graph(root, id, a)
