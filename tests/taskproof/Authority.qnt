@@ -23,6 +23,10 @@ module Authority {
   var host: Host
   var reply: Reply
 
+  pure val predecessorRows = ["prefix0", "prefix1"]
+  pure val handoverRows = ["handover"]
+  pure val signedPrefix = predecessorRows.concat(handoverRows)
+  pure val restoredSourceValue = 3
   pure val second = 1000000000
   pure val issued = 100 * second
   pure val ttl = 40 * second
@@ -40,7 +44,7 @@ module Authority {
     {store: 1, host: 1, sourceId: 1, answer: 1, manifest: 1, destination: actor,
       issuer: 1, instance: 1, ticket: actor, slot: actor - 1, generation: 2,
       commitment: actor, nonce: actor, lease: actor, suffix: ["next", "last"],
-      prefixVisits: 3, suffixVisits: 2}
+      prefixVisits: signedPrefix.length(), suffixVisits: 2}
   pure def slot(actor: int): Slot =
     {approval: false, token: false, frozen: proposal(actor), expiresAt: 0, leaseTtl: 0}
   pure def cleared(s: Slot): Slot = { ...s, approval: false, token: false, expiresAt: 0, leaseTtl: 0 }
@@ -85,13 +89,13 @@ module Authority {
   pure def published(o: Durable): Durable =
     { ...o, phase: "suspended/waiting", version: 3, fence: 2, reports: 1, release: true,
       durableStatus: "Suspended"}
-  pure def transferred(o: Durable, actor: int): Durable =
+  pure def transferred(o: Durable, actor: int, prefix: int): Durable =
     { ...o, phase: "running", version: 5, fence: 3, generation: 2, registration: "queued",
       reservation: false, sourceSpent: true, nonceSpent: true, claim: true, winner: actor,
-      durableStatus: "Running", cursor: 3 }
+      durableStatus: "Running", cursor: prefix }
   pure def settled(o: Durable, accepted: List[str]): Durable =
     { ...o, phase: "succeeded", version: 6, fence: 4, registration: "settled",
-      claim: false, durableStatus: "Completed", accepted: accepted, cursor: 3 + accepted.length(), receipt: 1 }
+      claim: false, durableStatus: "Completed", accepted: accepted, cursor: o.cursor + 1, receipt: 1 }
   pure def expired(s: Host, at: int): bool = s.expired or at >= 200 * second
 
   action init = all {input' = in0, db' = initial, host' = emptyHost, reply' = noReply}
@@ -158,11 +162,11 @@ module Authority {
     val finalLive = finalWall >= wall and finalWall < s.expiresAt and finalWall < wall + leaseTtl
     val allowed = gate and finalLive
     val consumed = setSlot(host, actor, cleared(s))
-    val moved = { ...consumed, restored: 3 }
+    val moved = { ...consumed, restored: restoredSourceValue }
     all {Set("gate", "transfer", "single", "recovery").contains(host.mode) and db.version >= 4,
       apply({ ...in0, op: "transfer", actor: actor, binding: change, signature: signature,
         wall: wall, finalWall: finalWall, elapsed: elapsed, ttl: leaseTtl, approvalEnd: expiry, cut: cut },
-        if (allowed and cut != "rollback" and cut != "unknown_empty") transferred(db, actor) else db,
+        if (allowed and cut != "rollback" and cut != "unknown_empty") transferred(db, actor, s.frozen.prefixVisits) else db,
         if (not(allowed) or cut == "rollback") consumed
         else if (cut == "unknown_empty") { ...wipe(consumed), uncertain: true }
         else if (cut == "unknown") { ...wipe(moved), uncertain: true }
@@ -218,7 +222,7 @@ module Authority {
     val short = ordered.length() == 1
     val wrote = allowed and cut != "failed_report"
     val nextValue = if (not(wrote)) db
-      else if (first and not(short)) { ...db, registration: "publishing", accepted: rows, cursor: 4 }
+      else if (first and not(short)) { ...db, registration: "publishing", accepted: rows, cursor: db.cursor + 1 }
       else settled(db, rows)
     all {db.claim, not(short) or first,
       apply({ ...in0, op: "save", actor: actor, compose: compose, ordinal: ordinal, stepName: stepName,
@@ -336,7 +340,7 @@ module Authority {
     db.claim implies db.version == 5 and db.registration != "settled" and db.receipt == 0,
     db.receipt == 1 implies db.phase == "succeeded" and not(db.claim) and host.entries == 1,
     db.accepted == [] or db.accepted == ["next"] or db.accepted == ["next", "last"],
-    db.sourceSpent implies db.cursor == 3 + db.accepted.length(),
+    db.sourceSpent implies db.cursor == predecessorRows.length() + 1 + db.accepted.length(),
     db.registration == "publishing" implies db.accepted == ["next"] and db.durableStatus == "Running",
     db.sourceSpent implies host.restored == 3,
     db.accepted.length() > 0 implies host.effect == host.restored + 4 and host.entries == 1,
