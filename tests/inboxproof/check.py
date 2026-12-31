@@ -321,7 +321,7 @@ def stage():
     require(openssl is not None, "system OpenSSL is unavailable for loopback TLS")
     evidence = Path(tempfile.mkdtemp(prefix="inboxproof-", dir=output_root(raven)))
     print(f"Inbox proof evidence: {evidence}", flush=True)
-    modes = dispatch.check_modes.select(("none", "speed"))
+    modes = dispatch._policy()["modes"]
     producers = ledger.formal_plan()
     with tempfile.TemporaryDirectory(prefix="run.", dir=build_dir(ROOT)) as raw:
         scratch = Path(raw)

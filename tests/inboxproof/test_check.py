@@ -142,13 +142,15 @@ class InboxTranscripts(unittest.TestCase):
     def test_native_plan_uses_whole_corpus_exactly_and_restores(self):
         with tempfile.TemporaryDirectory() as raw, patch.dict(os.environ, {"ODIN_CHECK_RELEASE": "1"}):
             directory = Path(raw).resolve()
+            modes = dispatch._policy()["modes"]
+            self.assertEqual(modes, ["none", dispatch.check_modes.last()])
             commands, mutations = check.native_plan(directory / "evidence", directory / "scratch",
-                                                    ("none", "speed"), Path(sys.executable), {})
+                                                    modes, Path(sys.executable), {})
             owner = dispatch.Dispatch(directory / "evidence", checkout=check.ROOT, owner="unit",
                                       revision="unit", inputs=(Path(check.__file__).resolve(),),
                                       producers=ledger.formal_plan(), commands=commands, mutations=mutations)
             table = {entry.label: entry for entry in commands}
-            for mode in ("none", "speed"):
+            for mode in modes:
                 self.assertIn(f"-o:{mode}", table[f"{mode}-build"].argv)
                 self.assertIn(native_tests.STATE_LOG, table[f"{mode}-build"].argv)
                 self.assertEqual(len(table[f"{mode}-reply"].tests), 13)

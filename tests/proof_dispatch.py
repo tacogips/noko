@@ -190,7 +190,7 @@ def _policy():
     _require(release in ("", "1") and fresh in ("", "0", "1"), "invalid check mode or freshness")
     hosted = any(os.environ.get(key, "").lower() in {"1", "true"} for key in ("CI", "GITHUB_ACTIONS"))
     modes = list(check_modes.select(("none", "speed")))
-    return {"modes": modes, "fresh": "speed" in modes or fresh == "1" or hosted}
+    return {"modes": modes, "fresh": check_modes.release() or fresh == "1" or hosted}
 
 
 def _flags(argv, flag):
