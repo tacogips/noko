@@ -98,6 +98,7 @@ model_help_selects_its_text :: proc(t: ^testing.T) {
 		{{"list", "--help"}, MODEL_LIST_HELP},
 		{{"show", "x", "-h"}, MODEL_SHOW_HELP},
 		{{"refresh", "--route", "codex", "--help"}, MODEL_REFRESH_HELP},
+		{{"refresh", "pricing", "--help"}, MODEL_PRICING_HELP},
 		{{"default", "set", "--help"}, MODEL_DEFAULT_HELP},
 	}
 	for c in cases {
@@ -105,7 +106,7 @@ model_help_selects_its_text :: proc(t: ^testing.T) {
 		testing.expectf(t, ok, "%v was not helped", c.args)
 		testing.expect_value(t, text, c.want)
 	}
-	for text in ([]string{MODEL_HELP, MODEL_LIST_HELP, MODEL_SHOW_HELP, MODEL_REFRESH_HELP, MODEL_DEFAULT_HELP}) {
+	for text in ([]string{MODEL_HELP, MODEL_LIST_HELP, MODEL_SHOW_HELP, MODEL_REFRESH_HELP, MODEL_PRICING_HELP, MODEL_DEFAULT_HELP}) {
 		testing.expect(t, strings.has_prefix(text, "usage: noko model "))
 		testing.expect_value(t, strings.count(text, "usage: "), 1)
 	}
