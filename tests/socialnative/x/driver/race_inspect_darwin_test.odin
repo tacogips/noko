@@ -86,21 +86,56 @@ when journal.RACE_AUDIT {
 			testing.expect(t, e[.Receipt].state == .Missing && e[.Resolution].state == .Missing &&
 				e[.Submission].state == .Verified && e[.Resource].state == .Verified)
 
-			out := strings.builder_make(a)
+			out, out_err := strings.builder_make(a)
+			if !testing.expectf(t, out_err == nil, "inspection builder: %v", out_err) {return}
 			defer strings.builder_destroy(&out)
-			if !testing.expect(t, race_inspect_json(&after, &out, a) == nil) {return}
+			marshal_err := race_inspect_json(&after, &out, a)
+			if !testing.expectf(t, marshal_err == nil, "marshal post-Claim inspection: %v", marshal_err) {return}
 			line := strings.to_string(out)
 			testing.expect(t, !strings.contains(line, fixture.intent) && !strings.contains(line, string(confirm)))
 			wire: struct {
 				version: int,
 				records: struct {Preview, Claim, Receipt: string},
-				entries: struct {Claim, Receipt: struct {fingerprint: string, commitments: []string}},
+				bindings: struct {intent, confirmation: string},
+				entries: struct {Claim, Receipt: struct {
+					fingerprint: string,
+					commitments: []string,
+					metadata: soc.X_Race_Inspect_Metadata,
+					fields: struct {ordinal: u32, prefix: string},
+				}},
 			}
-			if !testing.expect(t, json.unmarshal_string(line, &wire, allocator = a) == nil) {return}
+			decode_err := json.unmarshal_string(line, &wire, allocator = a)
+			if !testing.expectf(t, decode_err == nil, "decode post-Claim inspection: %v", decode_err) {return}
 			testing.expect(t, wire.version == 1 && wire.records.Preview == "Verified" &&
 				wire.records.Claim == "Verified" && wire.records.Receipt == "Missing")
+			testing.expect_value(t, wire.entries.Claim.metadata, e[.Claim].metadata)
+			testing.expect_value(t, wire.entries.Claim.fields.ordinal, u32(1))
 			testing.expect(t, len(wire.entries.Claim.fingerprint) == 64 && len(wire.entries.Claim.commitments) == 11 &&
 				wire.entries.Receipt.fingerprint == "" && len(wire.entries.Receipt.commitments) == 0)
+			prefix, prefix_err := hex.encode(e[.Claim].fields.prefix[:], a)
+			if !testing.expectf(t, prefix_err == nil, "encode expected Claim prefix: %v", prefix_err) {return}
+			testing.expect_value(t, wire.entries.Claim.fields.prefix, string(prefix))
+			intent, intent_err := hex.encode(before.intent[:], a)
+			confirmation, confirmation_err := hex.encode(before.confirmation[:], a)
+			if !testing.expectf(t, intent_err == nil && confirmation_err == nil,
+				"encode expected bindings: intent=%v confirmation=%v", intent_err, confirmation_err) {return}
+			testing.expect_value(t, wire.bindings.intent, string(intent))
+			testing.expect_value(t, wire.bindings.confirmation, string(confirmation))
+		})
+	}
+
+	@(test)
+	x_race_inspector_reports_json_output_exhaustion :: proc(t: ^testing.T) {
+		race_test_fixture(t, proc(t: ^testing.T, fixture: ^Race_Test_Fixture, a: mem.Allocator) {
+			approval := fixture.apply.approval
+			view, inspected := soc.x_race_inspect(fixture.dir, approval.id, approval.confirm, INSPECT_TEST_NONCE, nil)
+			if !testing.expect(t, inspected && view.entries[.Preview].state == .Verified) {return}
+			// A fixed builder is enough for the opening brace, then fails on the next write.
+			bytes: [1]u8
+			out := strings.builder_from_bytes(bytes[:])
+			err := race_inspect_json(&view, &out, a)
+			testing.expectf(t, err == mem.Allocator_Error.Out_Of_Memory, "marshal to short buffer: %v", err)
+			testing.expect_value(t, strings.to_string(out), "{")
 		})
 	}
 
@@ -121,6 +156,25 @@ when journal.RACE_AUDIT {
 			seen := partial.entries[.Consumed]
 			testing.expect(t, before.entries[.Consumed].state == .Invalid && seen.state == .Partial &&
 				seen.has_metadata && seen.metadata.size == 0 && seen.fingerprint == {} && seen.commitments == {})
+			out, out_err := strings.builder_make(a)
+			if !testing.expectf(t, out_err == nil, "inspection builder: %v", out_err) {return}
+			defer strings.builder_destroy(&out)
+			marshal_err := race_inspect_json(&partial, &out, a)
+			if !testing.expectf(t, marshal_err == nil, "marshal partial inspection: %v", marshal_err) {return}
+			wire: struct {entries: struct {Consumed, Receipt: json.Object}}
+			decode_err := json.unmarshal_string(strings.to_string(out), &wire, allocator = a)
+			if !testing.expectf(t, decode_err == nil, "decode partial inspection: %v", decode_err) {return}
+			consumed := wire.entries.Consumed
+			_, has_metadata := consumed["metadata"].(json.Object)
+			state, named := consumed["state"].(string)
+			testing.expect(t, has_metadata && named && state == "Partial")
+			record_fields := [?]string{"fingerprint", "commitments", "parent_as_tag", "fields"}
+			for field in record_fields {
+				_, present := consumed[field]
+				testing.expectf(t, !present, "Partial entry contains %s", field)
+			}
+			_, missing_has_metadata := wire.entries.Receipt["metadata"]
+			testing.expect(t, !missing_has_metadata)
 
 			// Form the real Consumed coordinates from the production Preview.
 			// The unchanged Preview tag cannot authenticate the changed bytes.

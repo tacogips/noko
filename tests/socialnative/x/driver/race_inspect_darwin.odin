@@ -2,6 +2,7 @@ package main
 
 import "core:encoding/hex"
 import "core:encoding/json"
+import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -12,6 +13,7 @@ import "../../../../odin/connectors/x"
 
 _ :: hex
 _ :: json
+_ :: fmt
 _ :: mem
 _ :: os
 _ :: strings
@@ -36,9 +38,12 @@ when journal.RACE_AUDIT {
 		mem.dynamic_arena_init(&arena, a, a)
 		defer mem.dynamic_arena_destroy(&arena)
 		scratch := mem.dynamic_arena_allocator(&arena)
-		out := strings.builder_make(scratch)
-		if race_inspect_json(&view, &out, scratch) != nil ||
-		   !journal.write_all(posix.STDOUT_FILENO, transmute([]u8)strings.to_string(out)) ||
+		out, alloc_err := strings.builder_make(scratch)
+		if alloc_err != nil {fail(fmt.tprintf("race inspection buffer allocation: %v", alloc_err))}
+		if err := race_inspect_json(&view, &out, scratch); err != nil {
+			fail(fmt.tprintf("race inspection JSON: %v", err))
+		}
+		if !journal.write_all(posix.STDOUT_FILENO, transmute([]u8)strings.to_string(out)) ||
 		   !journal.write_all(posix.STDOUT_FILENO, {'\n'}) {
 			fail("race inspection output")
 		}
@@ -81,18 +86,22 @@ when journal.RACE_AUDIT {
 	Race_Inspect_Row :: struct {
 		leaf: string,
 		state: soc.X_Race_Inspect_State,
-		metadata: ^soc.X_Race_Inspect_Metadata `json:",omitempty"`,
+		// The JSON encoder unwraps optional values and omits absent ones.
+		metadata: Maybe(soc.X_Race_Inspect_Metadata) `json:",omitempty"`,
 		fingerprint: string `json:",omitempty"`,
 		commitments: []string `json:",omitempty"`,
 		parent_as_tag: string `json:",omitempty"`,
-		fields: ^Race_Inspect_Record_Fields `json:",omitempty"`,
+		fields: Maybe(Race_Inspect_Record_Fields) `json:",omitempty"`,
 	}
 
 	@(private = "file")
-	race_inspect_hex :: proc(d: soc.Digest, a: mem.Allocator) -> (string, mem.Allocator_Error) {
+	race_inspect_hex :: proc(d: soc.Digest, a: mem.Allocator) -> (string, json.Marshal_Error) {
 		d := d
 		encoded, err := hex.encode(d[:], a)
-		return string(encoded), err
+		// Preserve a nil union on success. Converting the enum directly can
+		// wrap its zero value as a tagged Allocator_Error.
+		if err != nil {return "", err}
+		return string(encoded), nil
 	}
 
 	@(private)
@@ -109,7 +118,6 @@ when journal.RACE_AUDIT {
 			},
 			entries: struct {Preview, Consumed, Action, Claim, Receipt, Resolution, Clock, Submission, Resource: Race_Inspect_Row},
 		}
-		fields: [soc.X_Race_Inspect_Leaf]Race_Inspect_Record_Fields
 		commitments: [soc.X_Race_Inspect_Leaf][11]string
 		rows := [?]^Race_Inspect_Row{&wire.entries.Preview, &wire.entries.Consumed, &wire.entries.Action,
 			&wire.entries.Claim, &wire.entries.Receipt, &wire.entries.Resolution,
@@ -118,7 +126,7 @@ when journal.RACE_AUDIT {
 			row := rows[int(which)]
 			row.leaf = race_inspect_hex(entry.leaf, a) or_return
 			row.state = entry.state
-			if entry.has_metadata {row.metadata = &entry.metadata}
+			if entry.has_metadata {row.metadata = entry.metadata}
 			if entry.state != .Verified {continue}
 			row.fingerprint = race_inspect_hex(entry.fingerprint, a) or_return
 			if which > .Resolution {continue}
@@ -128,14 +136,14 @@ when journal.RACE_AUDIT {
 			row.commitments = commitments[which][:]
 			row.parent_as_tag = race_inspect_hex(entry.parent_as_tag, a) or_return
 			f := entry.fields
-			fields[which] = {kind = f.kind, family = f.family, operation = f.operation, ordinal = f.ordinal,
+			fields := Race_Inspect_Record_Fields{kind = f.kind, family = f.family, operation = f.operation, ordinal = f.ordinal,
 				phases = f.phases, issued = f.issued, expires = f.expires, issued_tick = f.issued_tick,
 				category = f.category, acknowledged = f.acknowledged}
-			row.fields = &fields[which]
-			row.fields.correlation = race_inspect_hex(f.correlation, a) or_return
-			row.fields.resource = race_inspect_hex(f.resource, a) or_return
-			row.fields.action = race_inspect_hex(f.action, a) or_return
-			row.fields.prefix = race_inspect_hex(f.prefix, a) or_return
+			fields.correlation = race_inspect_hex(f.correlation, a) or_return
+			fields.resource = race_inspect_hex(f.resource, a) or_return
+			fields.action = race_inspect_hex(f.action, a) or_return
+			fields.prefix = race_inspect_hex(f.prefix, a) or_return
+			row.fields = fields
 		}
 		wire.version = 1
 		e := &wire.entries
