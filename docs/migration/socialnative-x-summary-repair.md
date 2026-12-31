@@ -2,8 +2,10 @@
 
 ## Evidence and invariant
 
-The integrated fixture at `4f5db710` has the same relevant shape as this
-checkout at `511d94c1`. The tail of `.riela/incoming/xdiag-stream2.log`
+At `c309641c` the three production templates below still use single
+literal braces. The [saved stream contract](socialnative-x-saved-stream.md)
+and `saved_oauth_and_stream` still require the count and stop summary.
+The tail of `.riela/incoming/xdiag-stream2.log`
 records one GET to `/2/tweets/sample/stream`, no pending or unexpected
 requests, and `saved Ok` followed by one 51-byte frame flagged for a missing
 brace (`%!(MISSING CLOSE BRACE)`). The assertion stopped the journey.
@@ -67,43 +69,50 @@ dependency, parser, fallback string, postprocessing or diagnostic filter.
   8,000,000-byte local input ceiling, unchanged. No new smaller public
   minimum, new status admission rule or changes to shared `soc.status`.
 
-## Other format strings and the negative control
+## Completed prerequisite and retained controls
 
-Inspection of complete calls, including multiline arguments, in the X
-connector, host, CLI, registry and X fixtures found two further affected
-templates. Both are in `odin/connectors/x/write_graphql_darwin_test.odin`
-in `x_writer_rules_graphql_explicit_null_is_invalid` (218 and 222).
-A malformed document could satisfy the rejection check before testing
-null. Use these template contents in the existing quoted and raw strings
-respectively, or spell out the eight expected documents as plain literals
-without fmt.
+The P1 in `.riela/incoming/native-x-summary-review.json` applies to
+`37e4df13`. Malformed templates could pass the negative test on syntax
+alone. Repairing only the documents exposed eight real failures in one
+test. With a valid sibling body, optional-null conversion discarded each
+supplied null and lowering returned `.Valid`.
 
-```text
-mutation {{updateStreamRules(%s,%s:null){{sent}}}}
-{{"query":"mutation M($v:%s){{updateStreamRules(%s,%s:$v){{sent}}}}","variables":{{"v":null}}}}
-```
+* `8563901a` replaced both templates in
+  `odin/connectors/x/write_graphql_darwin_test.odin` with checked
+  `strings.concatenate` calls. The GraphQL and JSON delimiters are literal
+  data. Each pair shares the same prefix and suffix and varies only the
+  argument value or the value of the supplied variable member.
+* `80e54011` implemented the reviewed [writer null contract](socialnative-x-writer-null.md).
+  In `write_graphql_darwin.odin`, `write_variable` retains member presence
+  and `write_argument` distinguishes a missing optional reference from
+  a supplied null. For the resolved `.update_stream_rules` root,
+  `lower_write_input` rejects literal and supplied variable nulls before
+  `write_arg_value`. Other roots and native JSON retain their own rules.
 
-Each GraphQL selection and each JSON object needs its own escaped pair.
-Keep `v.body`, `variable_body`, `v.kind` and `v.name` as data. In particular
-`deleteJSON:"{}"` and its JSON-quoted form `deleteJSON:\"{}\"` retain
-single braces. Preserve the quote escaping and `addJSON:"[]"` sibling.
-Plain documents, expected bytes, builder writes and strings passed through
-`%s` are never reinterpreted as templates.
+The supplied `.riela/incoming/xnullu2.log` reports 79 passing
+`connectors/x` tests and no failed packages. It records no process exit
+status. This is prior evidence for the completed prerequisite only.
+Leave the writer, its tests and all paired controls unchanged in this
+summary repair.
 
-Compare generated documents with independently spelled exact literals
-before lowering. For example, the addJSON pair must be
+In `x_writer_rules_graphql_explicit_null_is_invalid` retain both literal
+and declared-variable forms for every row. All eight nulls must be
+`.Invalid`. All eight replacements must be `.Valid` and build the exact
+POST to `/2/tweets/search/stream/rules` with the indicated suffix and body.
 
-```text
-mutation {updateStreamRules(deleteJSON:"{}",addJSON:null){sent}}
-{"query":"mutation M($v:String){updateStreamRules(deleteJSON:\"{}\",addJSON:$v){sent}}","variables":{"v":null}}
-```
+| Argument | Valid sibling | Replacement | Query suffix | Body |
+| --- | --- | --- | --- | --- |
+| addJSON (String) | `deleteJSON:"{}"` | `"[]"` | empty | `{"add":[],"delete":{}}` |
+| deleteJSON (String) | `addJSON:"[]"` | `"{}"` | empty | `{"add":[],"delete":{}}` |
+| dryRun (Boolean) | `addJSON:"[]"` | `false` | `?dry_run=false` | `{"add":[]}` |
+| deleteAll (Boolean) | `addJSON:"[]"` | `false` | `?delete_all=false` | `{"add":[]}` |
 
-Keep all eight `.Invalid` assertions for literal and variable null across
-addJSON/deleteJSON (String) and dryRun/deleteAll (Boolean). Keep positive
-omitted-argument controls with valid sibling bodies. If valid framing
-exposes optional-null acceptance in `write_arg_value`, record the failing
-control separately and leave it open for the lowering repair. Do not
-change the parser, omit a case or accept malformed syntax as evidence.
+Preserve the independent `x_writer_rules_graphql_omitted_optional_variables_stay_absent`
+POST and exact body checks, missing-member and alias cases, native
+optional-null controls and all bounds in the writer contract. A syntax
+error cannot stand in for null rejection.
+
+## Other format strings
 
 The multiline preview metadata in `integration_preview_darwin.odin:17`,
 account packet in `account_darwin_test.odin:29` and X media attachment
