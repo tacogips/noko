@@ -2,6 +2,7 @@ package connector_calendar
 
 import "core:crypto/sha2"
 import "core:mem"
+import "core:mem/virtual"
 import "core:strings"
 import "core:time"
 import auth "../auth"
@@ -246,47 +247,58 @@ saved_receipt :: proc(p: ^Prepared_Saved, output: []u8, a: mem.Allocator) -> (re
 
 // Private preview metadata. Expose affected fields and recognizable event
 // details, including invitees and notification settings, with JSON escaping.
-saved_summary :: proc(p: ^Prepared_Saved, a: mem.Allocator) -> ([]u8, bool) {
-	if p == nil {return nil, false}
-	if p.plan.body == nil {return nil, true}
-	root, st := argument(string(p.plan.body), a)
-	if st != .Ok {return nil, false}
+// The caller owns the returned array and releases it with delete.
+saved_summary :: proc(p: ^Prepared_Saved, a: mem.Allocator) -> ([dynamic]u8, bool) {
+	if p == nil {return {}, false}
+	if p.plan.body == nil {return {}, true}
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil {return {}, false}
+	defer virtual.arena_destroy(&scratch)
+	root, st := argument(string(p.plan.body), virtual.arena_allocator(&scratch))
+	if st != .Ok {return {}, false}
 	out: [dynamic]u8
 	out.allocator = a
+	if !write_saved_summary(&out, &root) {
+		delete(out)
+		return {}, false
+	}
+	return out, true
+}
+
+@(private)
+write_saved_summary :: proc(out: ^[dynamic]u8, root: ^Value) -> bool {
 	if root.kind != .Object {
-		if _, err := append(&out, ..transmute([]u8)string("  Body is a JSON value.\n")); err != nil {return nil, false}
-		return out[:], true
+		return put(out, "  Body is a JSON value.\n")
 	}
 	for &field in root.members {
-		if _, err := append(&out, ..transmute([]u8)string("  ")); err != nil {return nil, false}
-		if json_write(&out, {kind = .String, text = field.key}, nil) != .None {return nil, false}
-		if _, err := append(&out, ':', ' '); err != nil {return nil, false}
+		if !put(out, "  ") {return false}
+		if json_write(out, {kind = .String, text = field.key}, nil) != .None {return false}
+		if !put(out, ": ") {return false}
 		switch field.key {
 		case "summary", "start", "end", "recurrence", "status", "visibility", "sendUpdates", "sendNotifications",
 		     "conferenceData", "transparency", "guestsCanInviteOthers", "guestsCanModify", "guestsCanSeeOtherGuests":
-			if json_write(&out, field.value, nil) != .None {return nil, false}
+			if json_write(out, field.value, nil) != .None {return false}
 		case "attendees":
 			if field.value.kind != .Array {
-				if json_write(&out, field.value, nil) != .None {return nil, false}
+				if json_write(out, field.value, nil) != .None {return false}
 				break
 			}
-			if _, err := append(&out, '['); err != nil {return nil, false}
+			if !put(out, "[") {return false}
 			for &member, i in field.value.members {
 				if i != 0 {
-					if _, err := append(&out, ','); err != nil {return nil, false}
+					if !put(out, ",") {return false}
 				}
 				address, ok := json_string(&member.value, "email")
 				if !ok {address = "(email omitted)"}
-				if json_write(&out, {kind = .String, text = address}, nil) != .None {return nil, false}
+				if json_write(out, {kind = .String, text = address}, nil) != .None {return false}
 			}
-			if _, err := append(&out, ']'); err != nil {return nil, false}
+			if !put(out, "]") {return false}
 		case:
-			if _, err := append(&out, ..transmute([]u8)string("(included)")); err != nil {return nil, false}
+			if !put(out, "(included)") {return false}
 		}
-		if _, err := append(&out, '\n'); err != nil {return nil, false}
+		if !put(out, "\n") {return false}
 	}
-	// safety: the caller's arena owns the dynamic buffer.
-	return out[:], true
+	return true
 }
 
 saved_bytes_digest :: proc(bytes: []u8) -> (digest: review.Digest) {

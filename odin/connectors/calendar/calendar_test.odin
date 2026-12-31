@@ -8,6 +8,7 @@ import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import transport "../transport"
+import spec "spec"
 
 @(private = "file")
 ROOT :: "https://www.googleapis.com/calendar/v3/"
@@ -521,6 +522,7 @@ failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: in
 
 @(test)
 failed_allocations :: proc(t: ^testing.T) {
+	check_saved_summary_allocations(t)
 	arena: virtual.Arena
 	a := open_arena(t, &arena)
 	defer virtual.arena_destroy(&arena)
@@ -540,4 +542,82 @@ failed_allocations :: proc(t: ^testing.T) {
 		testing.expectf(t, st == .Memory && p.url == "" && p.body == nil, "allocation %d: %v", n, st)
 	}
 	testing.expect(t, false, "never succeeded")
+}
+
+// The test runner tracks leaks, but does not check sizes passed to free or resize.
+@(private = "file")
+Summary_Allocations :: struct {
+	backing: mem.Allocator,
+	sizes: map[rawptr]int,
+	bad_sizes: int,
+}
+
+@(private = "file")
+summary_checked_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Summary_Allocations)(data)
+	#partial switch mode {
+	case .Free, .Resize, .Resize_Non_Zeroed:
+		if old != nil {
+			want, known := s.sizes[old]
+			if !known || old_size != want {s.bad_sizes += 1}
+		}
+	}
+	bytes, err := s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+	if err != nil {return bytes, err}
+	#partial switch mode {
+	case .Free:
+		delete_key(&s.sizes, old)
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if old != nil {delete_key(&s.sizes, old)}
+		if bytes != nil {s.sizes[raw_data(bytes)] = size}
+	}
+	return bytes, nil
+}
+
+@(private = "file")
+check_saved_summary_allocations :: proc(t: ^testing.T) {
+	cases := []struct{body, want: string}{
+		{`{"summary":"a\nb","attendees":[{"email":"a@example.test"},{}],"description":"private"}`,
+			`  "attendees": ["a@example.test","(email omitted)"]` + "\n" +
+			`  "description": (included)` + "\n" + `  "summary": "a\nb"` + "\n"},
+		{`["raw",0]`, "  Body is a JSON value.\n"},
+		{`{}`, ""},
+		{"", ""},
+	}
+	arena: virtual.Arena
+	a := open_arena(t, &arena)
+	defer virtual.arena_destroy(&arena)
+	for c in cases {
+		selection := spec.Selection{id = .Raw_Write}
+		selection.args[.Method] = "PATCH"
+		selection.args[.Path] = "calendars/primary/events/e"
+		selection.args[.Access] = "write"
+		selection.args[.Body] = c.body
+		prepared, st := prepare_saved(selection, "work", a)
+		if !testing.expect_value(t, st, Status.Ok) {continue}
+		frozen, fst := freeze_saved(&prepared, a)
+		if !testing.expect_value(t, fst, Status.Ok) {continue}
+
+		completed := false
+		for n in 1 ..< 64 {
+			s := Summary_Allocations{backing = context.allocator}
+			defer delete(s.sizes)
+			f := Failing{backing = {summary_checked_proc, &s}, fail_at = n}
+			details, ok := saved_summary(&frozen, {failing_proc, &f})
+			if f.calls < n {
+				testing.expect(t, ok, "summary succeeds when no allocation is refused")
+				testing.expect_value(t, string(details[:]), c.want)
+				testing.expect_value(t, len(s.sizes), 1 if c.want != "" else 0)
+				completed = true
+			} else {
+				testing.expectf(t, !ok && cap(details) == 0, "allocation %d returned a partial summary", n)
+				testing.expect_value(t, len(s.sizes), 0)
+			}
+			delete(details)
+			testing.expect_value(t, s.bad_sizes, 0)
+			testing.expect_value(t, len(s.sizes), 0)
+			if completed {break}
+		}
+		testing.expect(t, completed, "summary allocation sweep never succeeded")
+	}
 }

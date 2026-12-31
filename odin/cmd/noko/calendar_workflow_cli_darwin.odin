@@ -170,8 +170,9 @@ calendar_review_at :: proc(home: string, v: fp.Calendar_View, preview: rh.Native
 	subject.operation = fmt.aprintf("calendar.%s", spec.get(v.selection.id).name, allocator = allocator)
 	frozen, frozen_st := cal.freeze_saved(&prepared, allocator)
 	if frozen_st != .Ok {return calendar_workflow_error("Cannot freeze request.", 2)}
-	details, summarized := cal.saved_summary(&frozen, allocator)
+	details, summarized := cal.saved_summary(&frozen, context.allocator)
 	if !summarized {return calendar_workflow_error("Cannot summarize request.", 2)}
+	defer delete(details)
 	if !calendar_account_current(home, &store, v, sum.login) {return calendar_workflow_error("Account changed.", 3)}
 	if !calendar_preview_current(preview.snapshot) {return calendar_workflow_error("Snapshot changed.", 3)}
 	r: cal.Review_Store
@@ -189,7 +190,7 @@ calendar_review_at :: proc(home: string, v: fp.Calendar_View, preview: rh.Native
 		"Body bytes: %d\nBody SHA-256: %s\nRequest SHA-256: %s\n%s" +
 		"ID: %s\nConfirmation: %s\nExpires: %d\n",
 		subject.operation, v.account, method, uri, len(body), cal.review_hex(body_digest[:], body_hex[:]),
-		cal.review_hex(p.frozen[:], request_hex[:]), string(details), cal.review_hex(p.id[:], id_hex[:]),
+		cal.review_hex(p.frozen[:], request_hex[:]), string(details[:]), cal.review_hex(p.id[:], id_hex[:]),
 		cal.review_hex(p.confirmation[:], confirm_hex[:]), i64(p.expires), allocator = allocator)
 	if text == "" {return calendar_workflow_error("Review could not be rendered.", 1)}
 	return help_write(text)
