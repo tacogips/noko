@@ -20,6 +20,13 @@ Separate armed checkpoint, stamped reply file, SQLite claim and attempt, receipt
 
 - Arm → witness → reserve → project Dispatched(session) → activate → fence → optional issue → settle → seen → save. Race the other owner before and after reserve. Same binding returns Duplicate with the same ID and no custody, changed binding Conflict, live recovery Busy. Unknown admission requires lookup. Witness alone with no receipt can admit afresh. A recorded receipt without its matching claim blocks dispatch (Unrecorded).
 - `safe` requires every issue to have a unique committed active owner, current authority, exact projection and committed uncertain attempt with session = attempt and generation 1. Count callback entry and observed POST separately. Cancellation before issue can prevent a write. Cancellation after issue cannot undo it. Confirmed/Refused give Delivered/Rejected only with matching ticket and successful settlement. Lost, stale or interrupted fenced work recovers Uncertain even with zero POSTs. Recovery of exact projected reserved/active work without attempt gives No_Effect. Recovery never issues. Require at most one POST and one exact projection, including after repeated reopen.
+- Compare claim release and proof settlement independently. The trace's `proof`
+  describes custody of a fenced attempt. Its `Settled` means that the owner
+  can no longer issue a send. The `journalSettled` field records the physical
+  proof bit, which is true only for Delivered and Rejected. Uncertain releases
+  the owner but retains a proof with bit zero. No_Effect has no attempt or
+  proof. Observe both fields through the independent reader, including on
+  recovery and after pruning.
 - Follow `ees_reply_status` at lines 286–296. Released Delivered, Rejected, No_Effect and Uncertain map to Ok. Storage Unknown maps to Uncertain and blocks progress unless reconciled. Busy, Quota and Denied map to Busy, Full and Stopped. Cursor promotion requires terminal evidence at handoff, exact log and seen chain, all matches, no marker and no remaining head. A seen file ahead of its index is reusable only for the exact armed head. Preserve historical facts after prune.
 - Prune via admission of a different receipt in the same origin. Compare age 2591999, 2592000 and 2592001 seconds using delivered_at for delivered and terminal_at for rejected/no_effect. Require released generation 1, terminal snapshot and matching settled proof or proven absence of attempt per `inbound_receipt_darwin.odin:319–374`. Pending and uncertain survive. Test prune between settlement and checkpoint, then reopen with the old log. No fresh send. Preserve 65536 claims per origin, 128 steps, 8000000-byte values, 4096-byte text and Discord's 2000-character cap.
 

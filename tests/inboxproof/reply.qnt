@@ -9,7 +9,9 @@ module reply {
     open: bool, blocked: str, armed: bool, witness: str,
     claim: str, session: int, generation: int, owner: int,
     log: str, logId: int, attempt: int, attemptGeneration: int,
-    outcome: str, proof: str, terminalSnapshot: bool, issuePhase: str,
+    // proof tracks custody of a fenced attempt through terminal release.
+    // journalSettled is the independent workflow_attempt_proofs.settled bit.
+    outcome: str, proof: str, journalSettled: bool, terminalSnapshot: bool, issuePhase: str,
     seen: str, seenChecked: bool, cursor: str, otherReceipt: bool,
     admittedId: int, projections: int, callbacks: int, posts: int,
     promotions: int, rival: str, repaired: bool, issueAuthorized: bool, handoffProven: bool
@@ -30,6 +32,9 @@ module reply {
   // Custody, effect and cursor history are checked independently of retained
   // database rows, including after deletion. Counters saturate at two.
   val safe = and {
+    s.journalSettled iff Set("Delivered", "Rejected").contains(s.outcome),
+    s.journalSettled implies s.claim == "Released" and s.proof == "Settled" and s.attempt != 0,
+    s.outcome == "Uncertain" implies not(s.journalSettled) and s.attempt == s.session and s.attempt != 0,
     s.projections <= 1,
     s.callbacks <= 1,
     s.posts <= s.callbacks,
@@ -63,7 +68,7 @@ module reply {
     s' = {
       open: true, blocked: "", armed: false, witness: absent,
       claim: absent, session: 0, generation: 0, owner: 0, log: absent, logId: 0,
-      attempt: 0, attemptGeneration: 0, outcome: absent, proof: absent,
+      attempt: 0, attemptGeneration: 0, outcome: absent, proof: absent, journalSettled: false,
       terminalSnapshot: false, issuePhase: absent, seen: absent, seenChecked: false, cursor: "Prior",
       otherReceipt: false, admittedId: 0, projections: 0, callbacks: 0, posts: 0,
       promotions: 0, rival: "", repaired: false, issueAuthorized: false, handoffProven: false
@@ -239,7 +244,8 @@ module reply {
 
   pure def released(image: State, outcome: str): State = {
     ...image, owner: 0, claim: "Released", outcome: outcome, terminalSnapshot: true,
-    issuePhase: absent, proof: if (image.attempt == 0) absent else "Settled"
+    issuePhase: absent, proof: if (image.attempt == 0) absent else "Settled",
+    journalSettled: image.attempt != 0 and (outcome == "Delivered" or outcome == "Rejected")
   }
 
   action settle(completion: str, ticket: str, write: str): bool = {
@@ -366,6 +372,7 @@ module reply {
       else if (ageClass == "Equal") retention else retention + 1
     val eligible = terminal and s.generation == 1 and age >= retention
       and Set("Delivered", "Rejected", "No_Effect").contains(s.outcome)
+      and (s.journalSettled or (s.outcome == "No_Effect" and s.attempt == 0))
     val count = if (room == "Full") claimLimit else claimLimit - 1
     val admitted = count - (if (eligible) 1 else 0) < claimLimit
     val committed = admitted and write != "Old"
@@ -377,7 +384,7 @@ module reply {
         0,
         if (committed and eligible) {
           ...s, otherReceipt: true, claim: absent, session: 0, generation: 0,
-          attempt: 0, attemptGeneration: 0, outcome: absent, proof: absent, terminalSnapshot: false,
+          attempt: 0, attemptGeneration: 0, outcome: absent, proof: absent, journalSettled: false, terminalSnapshot: false,
           blocked: if (write == "Commit") "" else "Storage"
         } else {
           ...s, otherReceipt: committed,
@@ -507,7 +514,7 @@ module reply {
     .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
     .then(issue("Current")).then(transport("Cancelled")).expect(s.callbacks == 1 and s.posts == 0)
     .then(crash("Keep")).then(reopen)
-    .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "Uncertain")
+    .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "Uncertain" and not(s.journalSettled))
     .then(crash("Keep")).then(reopen)
     .expect(safe and not(noSilentFence) and s.callbacks == 1 and s.posts == 0)
 
@@ -516,7 +523,7 @@ module reply {
     .then(issue("Current")).then(transport("Current"))
     .then(settle("Lost", exact, "Old")).expect(row.result == "Uncertain" and s.proof == "Unsettled")
     .then(crash("Keep")).then(reopen).expect(row.result == "Uncertain" and s.posts == 1)
-    .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "Uncertain")
+    .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "Uncertain" and not(s.journalSettled))
     .then(crash("Keep")).then(reopen)
     .then(prune("Equal", "Room", "Commit"))
     .expect(safe and not(noLost) and s.session == 1 and s.posts == 1)
@@ -524,7 +531,7 @@ module reply {
   run prefix_run = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
     .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
     .then(issue("Current")).then(transport("Current")).then(settle("Refused", exact, "Commit"))
-    .then(seen(exact, "Commit")).expect(row.result == "Published" and s.cursor == "Prior")
+    .then(seen(exact, "Commit")).expect(row.result == "Published" and s.cursor == "Prior" and s.journalSettled)
     .then(crash("Keep")).then(reopen).expect(not(noSeenGap))
     .then(seen(conflict, "Commit")).expect(row.result == "Unrecorded" and not(s.seenChecked))
     .then(seen(exact, "Commit")).expect(row.result == "Reused")
