@@ -115,3 +115,34 @@ fences. The report is copied by value. All borrowed data ends at return.
 The adapter uses the frozen Gmail binding from admission for the first lease,
 refresh, transport and the local checkpoint. There is no origin or preparation
 change for D.
+
+## Reviewed draft adapter
+
+The Darwin composition installs `gmail_workflow_draft_approval` and
+`gmail_workflow_draft` in `gmail_workflow_effects()`. Preserve these fields
+when merging the collection callback. The Gmail connector family uses the
+shared `connector_cli_add` table. Its exact verbs are listed above.
+
+`connectors/gmailwrite.prepare_reviewed` takes at most 64 KiB of exact mail
+bytes. It returns one frozen JSON request owned by the supplied allocator.
+Wipe and free the original slice after use. The Darwin
+`gmailwrite.send_reviewed` borrows those bytes, the bearer and the admission
+callback for one synchronous POST. Call it from the physical worker after
+durable exclusive consumption. The caller retains the cancellation, live
+authority and receipt obligations. Its outcome carries a bounded, copied
+draft ID only for a checked response.
+
+The typed records in `connectors/gmailwrite/intent` bind the version, exact
+request digest and length, role scopes, saved catalog identity, step,
+account, login and private directory identities. The dispatch marker binds
+the policy seal and physical ticket, including run directory device and
+inode. The receipt authenticates the result against that exact marker.
+An expired or consumed preview can still authenticate a saved run, while
+fresh admission requires the current time and the intact, unused request.
+
+The transport fixture sits in the command test file and supplies only
+loopback TLS clients. `tests/catalogparity/gmail_workflow.py` drives the
+installed CLI and that test fixture. The external Odin consumer in
+`tests/catalogparity/gmail_native` exercises the public draft preparation
+and authenticated storage APIs. The coordinator runs these tests and the
+existing direct Gmail, Google Service and workflow gates.

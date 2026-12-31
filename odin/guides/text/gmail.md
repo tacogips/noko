@@ -144,3 +144,41 @@ noko workflow run --store "$ROOT" --run-id 2 --catalog-snapshot "$RESUME_SNAPSHO
 Only uncommitted reads may recur. A completed checkpoint returns zero new
 pages without a Gmail request or OAuth refresh. These workflow grants authorize
 no draft, send or mailbox change.
+
+## Reviewed workflow drafts
+
+Use a Google account signed in for `gmail:draft` with exactly the Gmail
+readonly and compose scopes. A stored workflow's `gmail.draft_create` step
+names that account and the lowercase SHA-256 of the exact mail JSON bytes
+in `mailSha256`.
+
+Send the mail JSON to the preview on stdin. Its four fields are `from`,
+`to` (an array with one recipient), `subject` and `text`.
+
+```sh
+noko connector gmail draft_create --account drafter --grant draft_create \
+  --plan --snapshot "$SNAPSHOT" --step draft --mail - < mail.json
+```
+
+Review the supplied mail and confirm its hash against the preview. The
+preview returns an approval ID, confirmation digest, frozen request digest
+and expiry. Apply the approval within five minutes using a fresh run ID.
+
+```sh
+noko workflow run --store "$RUNS" --run-id 42 --catalog-snapshot "$SNAPSHOT" \
+  --authorize-launch --connector-grant gmail.draft_create@drafter \
+  --connector-apply "$APPROVAL" --connector-confirm "$CONFIRMATION"
+```
+
+For the same run, use `workflow resume` with the same store, run ID and
+authorization options. Omit `--catalog-snapshot` on resume.
+
+```sh
+noko connector gmail draft_create --account drafter --grant draft_create \
+  --status "$APPROVAL"
+```
+
+Status uses local evidence and reports `ready`, `expired`, `created`,
+`rejected` or `outcome_unknown`. Check Gmail Drafts before approving another
+creation after `outcome_unknown`. Each approval permits one draft creation.
+This workflow surface has no send operation.
