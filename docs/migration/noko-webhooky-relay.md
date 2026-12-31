@@ -160,12 +160,14 @@ odin test odin/connectors/webhooky -o:none -vet -vet-nil-deref -vet-uninitialize
 python3 -B tests/eventrelay/loopback.py -- \
   odin test odin/cmd/noko -o:none -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access \
   -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 \
-  -define:ODIN_TEST_NAMES=main.event_relay_descriptor_gate,main.event_relay_tls_stream,main.event_relay_tls_limits_and_cancel,main.event_relay_signed_reopen \
+  -define:ODIN_TEST_NAMES=main.event_relay_descriptor_gate,main.event_relay_tls_stream,main.event_relay_tls_limits_and_cancel,main.event_relay_signed_open_pins_registration,main.event_relay_signed_reopen \
   -out:"$RAVEN_RUN_DIR/eventrelay-native"
 ```
 
 The loopback runner creates an ephemeral CA and verifies the exact
 subscription count alongside the Odin assertions. The fixture uses the
 production upgrade, connector, registration, replay and settlement
-entry points. Full serve dispatch, seen-index recovery and unchanged v1
-journeys require the integrated serve owner and its separate checks.
+entry points. The signed registration control checks the exact scope and
+file hash and refuses a symlink substituted for the registration directory.
+It makes no relay connection. Full serve dispatch, seen-index recovery and
+unchanged v1 journeys require the integrated serve owner and its separate checks.

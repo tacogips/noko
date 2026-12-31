@@ -286,6 +286,45 @@ event_relay_tls_limits_and_cancel :: proc(t: ^testing.T) {
 }
 
 @(test)
+event_relay_signed_open_pins_registration :: proc(t: ^testing.T) {
+	f: Relay_Fixture
+	started := relay_fixture_start(t, &f)
+	defer relay_fixture_stop(&f)
+	if !testing.expect(t, started) do return
+	driver := ees_relay_driver()
+	d := relay_fixture_descriptor("registration-control", .Relay_Verify)
+	wrong_scope := d
+	wrong_scope.scope = "other-scope"
+	// Install the correctly hashed fixture bytes at the alternate address.
+	// The registration body still names fixture-scope.
+	if !relay_fixture_registration(t, &f, &wrong_scope, "svix-v1") do return
+	if !relay_fixture_registration(t, &f, &d, "svix-v1") do return
+	wrong_hash := d
+	wrong_hash.registration_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+	for invalid in ([?]evs.Remote_Descriptor{wrong_scope, wrong_hash}) {
+		state, opened := ees_relay_open(relay_fixture_options(&f, invalid), f.a)
+		if state != nil do testing.expect(t, driver.close(state))
+		if !testing.expect(t, !opened && state == nil) do return
+	}
+
+	opt := relay_fixture_options(&f, d)
+	state, opened := ees_relay_open(opt, f.a)
+	if !testing.expect(t, opened) do return
+	defer testing.expect(t, driver.close(state))
+	testing.expect(t, driver.current(state))
+
+	base := posix.FD(f.base)
+	if !testing.expect(t, posix.renameat(base, "registrations", base, "original-registrations") == .OK) do return
+	if !testing.expect(t, posix.symlinkat("original-registrations", base, "registrations") == .OK) do return
+	testing.expect(t, !driver.current(state))
+	r := relay_fixture_request(&f, state, d)
+	testing.expect_value(t, driver.recover(state, r).result, evs.Remote_Result.Invalid)
+	reopened, admitted := ees_relay_open(opt, f.a)
+	if reopened != nil do testing.expect(t, driver.close(reopened))
+	testing.expect(t, !admitted && reopened == nil)
+}
+
+@(test)
 event_relay_signed_reopen :: proc(t: ^testing.T) {
 	for profile in ([]string{"svix-v1", "timestamp-body-v1"}) {
 		f: Relay_Fixture
@@ -308,7 +347,7 @@ event_relay_signed_reopen :: proc(t: ^testing.T) {
 			if profile == "svix-v1" {
 				if !testing.expect(t, ees_relay_test_seed_quota(state, false)) do return
 				testing.expect_value(t, ees_relay_prepare(state, r, out), Ees_Relay_Prepare.Hold)
-				testing.expect(t, ees_relay_test_replay_count_is(state, "100000"))
+				testing.expect(t, ees_relay_test_replay_count_is(state, 100_000))
 				testing.expect_value(t, driver.recover(state, r).result, evs.Remote_Result.Idle)
 				if !testing.expect(t, ees_relay_test_seed_quota(state, true)) do return
 			}
@@ -336,11 +375,14 @@ event_relay_signed_reopen :: proc(t: ^testing.T) {
 		testing.expect_value(t, recovered.events[0].envelope, out.events[0].envelope)
 		testing.expect(t, !driver.settled(state, {1, "wrong-position"}))
 		r.ticket.predecessor = {1, recovered.token}
-		// Exercise the real owner checkpoint writer before clearing the matching
-		// replay handoff. The owner integration owns remote cursor encoding.
-		prefix := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		cp := Ees_Checkpoint{position = {offset = 1, generation = 1, token = recovered.token, prefix = prefix}}
+		// Write the owner's remote position before clearing the matching handoff.
+		f.reader.store.remote, f.reader.store.operation = true, .Relay_Verify
+		fingerprint := evs.digest_text(evs.digest_fields({"fixture-credentials"}))
+		cp := Ees_Checkpoint{remote_position = r.ticket.predecessor, credentials = string(fingerprint[:])}
 		if !testing.expect(t, ees_checkpoint_save(&f.host, &f.reader.store, cp, r.allocator)) do return
+		loaded, valid := ees_checkpoint(&f.reader.store, r.allocator)
+		if !testing.expect(t, valid) do return
+		testing.expect_value(t, loaded.remote_position, r.ticket.predecessor)
 		testing.expect(t, driver.close(state))
 		state = nil
 
@@ -364,6 +406,6 @@ event_relay_signed_reopen :: proc(t: ^testing.T) {
 			testing.expect_value(t, changed.result, evs.Remote_Result.Invalid)
 		}
 		// A colliding Svix ID or wrong original Host must leave no new key.
-		when ODIN_TEST {testing.expect(t, ees_relay_test_replay_count_is(state, "1"))}
+		when ODIN_TEST {testing.expect(t, ees_relay_test_replay_count_is(state, 1))}
 	}
 }

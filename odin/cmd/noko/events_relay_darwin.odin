@@ -409,6 +409,16 @@ relay_expect :: proc(db: rawptr, sql: cstring, want: string) -> bool {
 	return relay_sql_finalize(stmt) == 0 && ok
 }
 
+// SQLite returns INTEGER for numeric pragmas and aggregates.
+@(private = "file")
+relay_expect_int :: proc(db: rawptr, sql: cstring, want: i64) -> bool {
+	stmt, rc := relay_prepare_sql(db, sql, {})
+	if rc != 0 do return false
+	ok := relay_sql_step(stmt) == RELAY_SQL_ROW && relay_sql_type(stmt, 0) == 1 &&
+	      relay_sql_int(stmt, 0) == want && relay_sql_step(stmt) == RELAY_SQL_DONE
+	return relay_sql_finalize(stmt) == 0 && ok
+}
+
 @(private = "file")
 ees_relay_db_current :: proc(s: ^Ees_Relay_State) -> bool {
 	store := s.options.store
@@ -485,10 +495,10 @@ ees_relay_db_open :: proc(s: ^Ees_Relay_State, initializing := false) -> rawptr 
 		if relay_exec(db, sql) != 0 do return nil
 	}
 	if !relay_expect(db, "PRAGMA journal_mode", "delete") ||
-	   !relay_expect(db, "PRAGMA synchronous", "2") ||
-	   !relay_expect(db, "PRAGMA fullfsync", "1") ||
-	   !relay_expect(db, "PRAGMA foreign_keys", "1") ||
-	   !relay_expect(db, "PRAGMA trusted_schema", "0") {
+	   !relay_expect_int(db, "PRAGMA synchronous", 2) ||
+	   !relay_expect_int(db, "PRAGMA fullfsync", 1) ||
+	   !relay_expect_int(db, "PRAGMA foreign_keys", 1) ||
+	   !relay_expect_int(db, "PRAGMA trusted_schema", 0) {
 		return nil
 	}
 	ok = true
@@ -872,10 +882,10 @@ when ODIN_TEST {
 	}
 
 	@(private)
-	ees_relay_test_replay_count_is :: proc(state: rawptr, count: string) -> bool {
+	ees_relay_test_replay_count_is :: proc(state: rawptr, count: i64) -> bool {
 		db := ees_relay_db_open((^Ees_Relay_State)(state))
 		if db == nil do return false
-		ok := relay_expect(db, "SELECT count(*) FROM replay", count)
+		ok := relay_expect_int(db, "SELECT count(*) FROM replay", count)
 		return relay_sql_close(db) == 0 && ok
 	}
 }
