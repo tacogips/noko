@@ -30,48 +30,73 @@ source_token :: proc(s: string) -> bool {
 	return s != "" && len(s) <= MAX_SOURCE_TOKEN && strings.index_byte(s, 0) < 0
 }
 
+// Normalizes one checked chat message object. A valid filtered message returns
+// an empty event. The record lane uses a nil descriptor and keeps its wire IDs.
+normalize_chat :: proc(d: ^Doc, node: int, binding: Source_Binding, now: i64, a: runtime.Allocator,
+	remote: ^Remote_Descriptor = nil) -> (out: Remote_Event, ok: bool) {
+	if d.nodes[node].kind != .Object || d.nodes[node].count != 7 ||
+	   source_text(d, node, "platform") != SOURCE_NAMES[binding.adapter] {
+		return {}, false
+	}
+	channel := source_text(d, node, "channel")
+	id := source_text(d, node, "message_id")
+	author := source_text(d, node, "author_id")
+	if !source_token(channel) || !source_token(id) || !source_token(author) ||
+	   (binding.channel != "" && binding.channel != channel) {
+		return {}, false
+	}
+	_ = member_of_kind(d, node, "text", .String) or_return
+	bot := member(d, node, "author_is_bot") or_return
+	if d.nodes[bot].kind != .True && d.nodes[bot].kind != .False do return {}, false
+	mentions := member_of_kind(d, node, "mentions", .Array) or_return
+	mentioned := false
+	for item := d.nodes[mentions].first; item != 0; item = d.nodes[item].sibling {
+		if d.nodes[item].kind != .String do return {}, false
+		mentioned |= d.nodes[item].text == binding.bot
+	}
+	if remote != nil && !remote_has_channel(remote^, channel) do return {}, true
+	if (binding.ignore_bots && d.nodes[bot].kind == .True) || (binding.ignore_self && author == binding.bot) ||
+	   (binding.require_mention && !mentioned) {
+		return {}, true
+	}
+	payload := writer(a, MAX_ENVELOPE_BYTES)
+	render(d, node, &payload)
+	if payload.failed do return {}, false
+	route := Remote_Route{channel, id}
+	qualified := remote != nil && binding.adapter == .Telegram && len(remote.channels) > 1
+	event_id := chat_event_id(binding.id, route, qualified, a) or_return
+	envelope := source_envelope(binding.id, event_id, now, string(payload.bytes[:]), a) or_return
+	return {envelope, route}, true
+}
+
+chat_event_id :: proc(source: string, route: Remote_Route, qualified: bool, a: runtime.Allocator) -> (string, bool) {
+	suffix := route.message_id
+	hash: [64]u8
+	if qualified {
+		hash = digest_text(digest_fields({"noko.events.chat-route.v1", route.channel, route.message_id}))
+		suffix = string(hash[:])
+	}
+	value, err := strings.concatenate({source, ":", suffix}, a)
+	return value, err == nil
+}
+
 @(private)
 record_chat :: proc(d: ^Doc, binding: Source_Binding, page: ^Source_Page, now: i64, a: runtime.Allocator) -> bool {
 	messages := member_of_kind(d, 0, "messages", .Array) or_return
 	if d.nodes[messages].count > MAX_SOURCE_MESSAGES do return false
 	for node := d.nodes[messages].first; node != 0; node = d.nodes[node].sibling {
-		if d.nodes[node].kind != .Object || d.nodes[node].count != 7 ||
-		   source_text(d, node, "platform") != SOURCE_NAMES[binding.adapter] {
-			return false
+		event := normalize_chat(d, node, binding, now, a) or_return
+		if event.envelope != "" {
+			if _, err := append(&page.events, event.envelope); err != nil do return false
 		}
-		channel := source_text(d, node, "channel")
-		id := source_text(d, node, "message_id")
-		author := source_text(d, node, "author_id")
-		if !source_token(channel) || !source_token(id) || !source_token(author) ||
-		   (binding.channel != "" && binding.channel != channel) {
-			return false
-		}
-		_ = member_of_kind(d, node, "text", .String) or_return
-		bot := member(d, node, "author_is_bot") or_return
-		if d.nodes[bot].kind != .True && d.nodes[bot].kind != .False do return false
-		mentions := member_of_kind(d, node, "mentions", .Array) or_return
-		mentioned := false
-		for item := d.nodes[mentions].first; item != 0; item = d.nodes[item].sibling {
-			if d.nodes[item].kind != .String do return false
-			mentioned |= d.nodes[item].text == binding.bot
-		}
-		if (binding.ignore_bots && d.nodes[bot].kind == .True) || (binding.ignore_self && author == binding.bot) ||
-		   (binding.require_mention && !mentioned) {
-			continue
-		}
-		payload := writer(a, MAX_ENVELOPE_BYTES)
-		render(d, node, &payload)
-		event_id, err := strings.concatenate({binding.id, ":", id}, a)
-		if payload.failed || err != nil do return false
-		envelope := source_envelope(binding.id, event_id, now, string(payload.bytes[:]), a) or_return
-		if _, append_err := append(&page.events, envelope); append_err != nil do return false
 	}
 	return true
 }
 
-@(private)
-record_matrix :: proc(d: ^Doc, binding: Source_Binding, page: ^Source_Page, initial: bool, now: i64, a: runtime.Allocator) -> bool {
-	payload := member_of_kind(d, 0, "payload", .Object) or_return
+// Normalizes joined rooms from one sync object into the caller's page.
+normalize_matrix :: proc(d: ^Doc, payload: int, binding: Source_Binding, page: ^Source_Page, initial: bool,
+	now: i64, a: runtime.Allocator, remote: ^Remote_Descriptor = nil) -> bool {
+	if d.nodes[payload].kind != .Object do return false
 	rooms, present := member(d, payload, "rooms")
 	if !present do return true
 	if d.nodes[rooms].kind != .Object do return false
@@ -88,10 +113,12 @@ record_matrix :: proc(d: ^Doc, binding: Source_Binding, page: ^Source_Page, init
 	slice.sort_by(ordered, proc(i, j: Node) -> bool { return i.key < j.key })
 	for room in ordered {
 		if !source_token(room.key) || room.kind != .Object do return false
+		if remote != nil && !remote_has_channel(remote^, room.key) do continue
 		room_node := member(d, join, room.key) or_return
 		timeline, exists := member(d, room_node, "timeline")
 		if !exists do continue
 		if d.nodes[timeline].kind != .Object do return false
+		if remote != nil && !initial && source_bool(d, timeline, "limited") do return false
 		events := member_of_kind(d, timeline, "events", .Array) or_return
 		index := 0
 		for event := d.nodes[events].first; event != 0; event = d.nodes[event].sibling {
@@ -177,7 +204,12 @@ recording_page :: proc(line: []u8, binding: Source_Binding, since: string, now: 
 	}
 	page.next = source_text(&d, 0, "next")
 	if !source_token(page.next) || page.next == since do return {}, false
-	valid := record_matrix(&d, binding, &page, since == "", now, a) if binding.adapter == .Matrix else
-		record_chat(&d, binding, &page, now, a)
+	valid: bool
+	if binding.adapter == .Matrix {
+		payload := member_of_kind(&d, 0, "payload", .Object) or_return
+		valid = normalize_matrix(&d, payload, binding, &page, since == "", now, a)
+	} else {
+		valid = record_chat(&d, binding, &page, now, a)
+	}
 	return page, valid
 }

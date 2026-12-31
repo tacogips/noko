@@ -4,6 +4,7 @@ package eventsserve
 
 import "base:runtime"
 import "core:strings"
+import "core:mem"
 
 MAX_ENV_FRAME_BYTES :: 65536
 MAX_ENV_VALUES :: 256
@@ -134,6 +135,49 @@ env_key_valid :: proc(key: string) -> bool {
 // Accepts a whole frame or nothing. generation moves only on success.
 apply_environment_frame :: proc(line: []u8, generation: ^u64, allocator: runtime.Allocator,
 	visit: proc(rawptr, string) = nil, user: rawptr = nil) -> bool {
+	return environment_frame(line, generation, allocator, visit, user, nil)
+}
+
+// The visitor sees a complete, validated generation. It must consume it
+// transactionally. The values and decoded strings expire on return.
+Environment_Visitor :: #type proc(rawptr, u64, []Environment_Value) -> bool
+
+Environment_Value :: struct {
+	name, value: string,
+	is_null: bool,
+}
+
+apply_environment_values :: proc(line: []u8, generation: ^u64, allocator: runtime.Allocator,
+	visit: Environment_Visitor, user: rawptr) -> bool {
+	if visit == nil do return false
+	backing := allocator
+	return environment_frame(line, generation, {environment_wipe_alloc, &backing}, nil, user, visit)
+}
+
+@(private)
+environment_wipe_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	a := (^mem.Allocator)(data)^
+	#partial switch mode {
+	case .Free:
+		if old != nil do mem.zero_explicit(old, old_size)
+	case .Resize, .Resize_Non_Zeroed:
+		if old != nil {
+			fresh, err := a.procedure(a.data, .Alloc, size, alignment, nil, 0, loc)
+			if err != nil do return nil, err
+			copy(fresh, ([^]byte)(old)[:min(old_size, size)])
+			mem.zero_explicit(old, old_size)
+			_, _ = a.procedure(a.data, .Free, 0, alignment, old, old_size, loc)
+			return fresh, nil
+		}
+	case:
+	}
+	return a.procedure(a.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private)
+environment_frame :: proc(line: []u8, generation: ^u64, allocator: runtime.Allocator,
+	visit: proc(rawptr, string), user: rawptr, checked: Environment_Visitor) -> bool {
 	if len(line) > MAX_ENV_FRAME_BYTES {
 		return false
 	}
@@ -153,6 +197,16 @@ apply_environment_frame :: proc(line: []u8, generation: ^u64, allocator: runtime
 		if !env_key_valid(d.nodes[i].key) || (kind != .String && kind != .Null) {
 			return false
 		}
+	}
+	if checked != nil {
+		entries: [MAX_ENV_VALUES]Environment_Value
+		count := 0
+		for i := d.nodes[values].first; i != 0; i = d.nodes[i].sibling {
+			node := d.nodes[i]
+			entries[count] = {node.key, node.text, node.kind == .Null}
+			count += 1
+		}
+		if !checked(user, u64(given), entries[:count]) do return false
 	}
 	if visit != nil {
 		for i := d.nodes[values].first; i != 0; i = d.nodes[i].sibling {

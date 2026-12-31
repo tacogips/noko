@@ -2,11 +2,13 @@
 package main
 
 import "core:mem"
+import "core:c"
 import "core:mem/virtual"
 import "core:strings"
 import "core:slice"
 import "core:sys/posix"
 import "core:time"
+import catalog "../../catalog"
 import sch "../../eventschedules"
 import evs "../../eventsserve"
 import hookintake "../../hookintake"
@@ -16,6 +18,8 @@ EES_SOURCE_FLAGS :: posix.O_Flags{.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}
 
 Ees_Reader :: struct {
 	binding: evs.Source_Binding,
+	mode: evs.Source_Mode,
+	remote: Ees_Remote_Reader,
 	relative: string, // watch directory or path below recordings
 	rules: string, // JSON of ordered rule identities
 	names: [dynamic]string, // relevant runtime frame names, borrowed from config
@@ -35,6 +39,7 @@ Ees_Quiet_Event :: struct {
 Ees_Sources :: struct {
 	allocator: mem.Allocator,
 	config: ^Ees_Config,
+	remote: Ees_Remote_Owner,
 	grants, events: posix.stat_t,
 	grant_digest, batch_digest: evs.Digest,
 	dir: i32,
@@ -87,7 +92,6 @@ ees_source_open_path :: proc(root: i32, path: string, directory: bool) -> (i32, 
 	}
 }
 
-@(private = "file")
 ees_source_snapshot :: proc(root: i32, name: cstring, a: mem.Allocator) -> (data: []u8, info: posix.stat_t, ok: bool) {
 	fd := i32(posix.openat(posix.FD(root), name, EES_SOURCE_FLAGS, {}))
 	if fd < 0 do return
@@ -103,7 +107,6 @@ ees_source_snapshot :: proc(root: i32, name: cstring, a: mem.Allocator) -> (data
 	return
 }
 
-@(private = "file")
 ees_source_authority_names :: proc(host: ^Ees_Sources) -> bool {
 	root := host.config.root_fd
 	current, found := ees_open_directory(host.config.root)
@@ -138,16 +141,25 @@ ees_sources_authorized :: proc(host: ^Ees_Sources) -> bool {
 	return grant_ok && rd_same_snapshot(grant_id, host.grants) && evs.digest_bytes(grants) == host.grant_digest
 }
 
-ees_sources_close :: proc(host: ^Ees_Sources) {
+ees_sources_close :: proc(host: ^Ees_Sources) -> bool {
+	ok := ees_remote_close(host)
 	for &source in host.readers {
 		ees_watch_close(&source.watch)
 		ees_recording_close(&source.recording)
 		delete(source.store.data, host.allocator)
 		delete(source.quiet_seen)
-		if source.store.lock >= 0 do _ = posix.close(posix.FD(source.store.lock))
+		if source.store.lock >= 0 {
+			ok = (posix.close(posix.FD(source.store.lock)) == .OK) && ok
+			source.store.lock = -1
+		}
 	}
 	delete(host.readers)
-	if host.dir >= 0 do _ = posix.close(posix.FD(host.dir))
+	host.readers = nil
+	if host.dir >= 0 {
+		ok = (posix.close(posix.FD(host.dir)) == .OK) && ok
+		host.dir = -1
+	}
+	return ok
 }
 
 @(private = "file")
@@ -164,17 +176,17 @@ ees_source_component :: proc(path: string) -> string {
 @(private = "file")
 ees_source_path_conflict :: proc(a, b: string) -> bool {
 	if a == "" || b == "" do return false
-	if a == b do return true
+	if strings.equal_fold(a, b) do return true
 	shorter, longer := a, b
 	if len(a) > len(b) do shorter, longer = b, a
-	return len(shorter) < len(longer) && strings.has_prefix(longer, shorter) && longer[len(shorter)] == '/'
+	return len(shorter) < len(longer) && strings.equal_fold(longer[:len(shorter)], shorter) && longer[len(shorter)] == '/'
 }
 
 @(private = "file")
 ees_source_watch_allowed :: proc(path: string) -> bool {
 	if !evs.source_relative(path) do return false
 	component := ees_source_component(path)
-	reserved := [?]string{"recordings", "sources.v1", "redispatch.v1", "events.json", "source-grants.json", "receipts.jsonl", "runs"}
+	reserved := [?]string{"recordings", "sources.v1", "redispatch.v1", "events.json", "source-grants.json", "reply-grants.json", "registrations", "inbound-accounts.v1", "receipts.jsonl", "runs"}
 	for name in reserved {
 		if strings.equal_fold(component, name) do return false
 	}
@@ -269,14 +281,23 @@ ees_sources_bind :: proc(host: ^Ees_Sources, grants: ^evs.Doc, a, scratch: mem.A
 		}
 		if at < 0 do return false
 		descriptor := source_nodes[at]
-		reader := Ees_Reader{binding = {id = id, adapter = adapter}, store = {lock = -1, dir = -1}}
+		reader := Ees_Reader{
+			binding = {id = id, adapter = adapter}, store = {lock = -1, dir = -1},
+			remote = {account_lock = -1, reservation = -1},
+		}
+		live := false
+		if _, found := evs.member(grants, row, "operation"); found {
+			if !host.remote.enabled || adapter == .File_Change do return false
+			reader.mode, live = .Remote, true
+		}
 		if adapter == .File_Change {
+			reader.mode = .Watch
 			reader.relative = evs.source_text(grants, row, "path")
 			if grants.nodes[row].count != 4 || !ees_source_watch_allowed(reader.relative) ||
 			   evs.source_text(&c.doc, descriptor, "path") != reader.relative {
 			   return false
 			}
-		} else {
+		} else if !live {
 			recording := evs.source_text(grants, row, "recording")
 			account := evs.source_text(grants, row, "account")
 			if grants.nodes[row].count != 5 || !evs.source_relative(recording) ||
@@ -302,15 +323,33 @@ ees_sources_bind :: proc(host: ^Ees_Sources, grants: ^evs.Doc, a, scratch: mem.A
 		}
 		evs.put(&rules, "]")
 		if rules.failed do return false
-		if !has_rule || evs.source_bool(&c.doc, descriptor, "paused") do continue
+		if !has_rule || evs.source_bool(&c.doc, descriptor, "paused") {
+			if live do return false
+			continue
+		}
 		reader.rules = string(rules.bytes[:])
 		extra := ees_source_descriptor(&reader, &c.doc, descriptor, a) or_return
+		if live {
+			remote := evs.remote_grant(grants, row, &c.doc, descriptor, reader.binding, reader.names[:], a) or_return
+			reader.binding = remote.binding
+			reader.remote.descriptor = remote
+			reader.remote.driver = host.remote.drivers[remote.operation]
+			reader.store.remote, reader.store.operation = true, remote.operation
+			for &prior in host.readers {
+				if ees_source_path_conflict(prior.binding.cursor, reader.binding.cursor) ||
+				   (prior.mode == .Remote && !ees_remote_disjoint(prior.remote.descriptor, remote)) {
+					return false
+				}
+			}
+			if _, append_err := append(&host.readers, reader); append_err != nil do return false
+			continue
+		}
 		fd, found := ees_source_open_path(c.root_fd, reader.relative, adapter == .File_Change)
 		if found != .Ok do return false
 		st_ok := posix.fstat(posix.FD(fd), &reader.input_info) == .OK
 		if posix.close(posix.FD(fd)) != .OK || !st_ok do return false
 		for prior in host.readers {
-			if ees_same_file(prior.input_info, reader.input_info) || ees_source_path_conflict(prior.binding.cursor, reader.binding.cursor) {
+			if (prior.mode != .Remote && ees_same_file(prior.input_info, reader.input_info)) || ees_source_path_conflict(prior.binding.cursor, reader.binding.cursor) {
 				return false
 			}
 		}
@@ -322,8 +361,10 @@ ees_sources_bind :: proc(host: ^Ees_Sources, grants: ^evs.Doc, a, scratch: mem.A
 	return true
 }
 
-ees_sources_open :: proc(host: ^Ees_Sources, run: ^Ees_Run, a: mem.Allocator) -> bool {
-	host^ = {dir = -1, allocator = context.allocator, config = run.config, read_only = run.opts.read_only}
+ees_sources_open :: proc(host: ^Ees_Sources, run: ^Ees_Run, a: mem.Allocator, drivers := Ees_Remote_Drivers{}) -> bool {
+	host^ = {dir = -1, allocator = context.allocator, config = run.config, read_only = run.opts.read_only,
+		remote = {enabled = run.opts.remote_sources, replies = run.opts.chat_replies, base_fd = -1, account_dir = -1, drivers = drivers}}
+	if host.remote.enabled && !ees_remote_pin_base(host) do return false
 	if !run.opts.source_grants do return true
 	root := run.config.root_fd
 	scratch: virtual.Arena
@@ -339,16 +380,29 @@ ees_sources_open :: proc(host: ^Ees_Sources, run: ^Ees_Run, a: mem.Allocator) ->
 	host.batch_digest = evs.digest_fields({string(config_digest[:]), string(host.grant_digest[:])})
 	d := evs.parse(raw, a, evs.MAX_CONFIG_DEPTH) or_return
 	version := evs.member_of_kind(&d, 0, "version", .Number) or_return
-	if d.nodes[0].kind != .Object || d.nodes[0].count != 2 || d.nodes[version].text != "1" ||
+	if d.nodes[0].kind != .Object || d.nodes[0].count != 2 || d.nodes[version].text != ("2" if host.remote.enabled else "1") ||
 	   !ees_sources_bind(host, &d, a, temp) {
 	   return false
 	}
+	if host.remote.enabled {
+		remote := false
+		for reader in host.readers {
+			remote ||= reader.mode == .Remote
+		}
+		if !remote do return false
+	}
 	if len(host.readers) == 0 do return true
-	if !host.read_only && posix.mkdirat(posix.FD(root), "sources.v1", {.IRUSR, .IWUSR, .IXUSR}) != .OK &&
+	if !host.read_only && !host.remote.enabled && posix.mkdirat(posix.FD(root), "sources.v1", {.IRUSR, .IWUSR, .IXUSR}) != .OK &&
 	   posix.errno() != .EEXIST {
 	   return false
 	}
-	host.dir, _ = ees_source_open_path(root, "sources.v1", true)
+	if host.remote.enabled && !host.read_only do return ees_sources_authorized(host)
+	return ees_sources_open_state(host)
+}
+
+ees_sources_open_state :: proc(host: ^Ees_Sources) -> bool {
+	root := host.config.root_fd
+	if host.dir < 0 do host.dir, _ = ees_source_open_path(root, "sources.v1", true)
 	if host.dir < 0 {
 		if !host.read_only do return false
 		st: posix.stat_t
@@ -356,14 +410,20 @@ ees_sources_open :: proc(host: ^Ees_Sources, run: ^Ees_Run, a: mem.Allocator) ->
 	} else if posix.fstat(posix.FD(host.dir), &host.dir_info) != .OK || (!host.read_only && !rd_sync(root)) {
 		return false
 	}
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil do return false
+	defer virtual.arena_destroy(&scratch)
 	for &reader in host.readers {
 		virtual.arena_free_all(&scratch)
-		if !ees_checkpoint_open(host, &reader, temp) do return false
-		cp := ees_checkpoint(&reader.store, temp) or_return
-		batch := evs.digest_text(host.batch_digest)
+		a := virtual.arena_allocator((^virtual.Arena)(rawptr(&scratch)))
+		if reader.mode == .Remote && host.read_only do continue
+		if !ees_checkpoint_open(host, &reader, a) do return false
+		cp := ees_checkpoint(&reader.store, a) or_return
+		batch := evs.digest_text(host.remote.batch_digest if reader.mode == .Remote else host.batch_digest)
 		if !ees_checkpoint_shape(&reader, &cp) do return false
+		if reader.mode == .Remote && !ees_remote_open_state(host, &reader, &cp, a) do return false
 		if cp.batch != "" && (cp.batch != string(batch[:]) || cp.rules != reader.rules ||
-		   !ees_source_page_valid(&reader, &cp, temp)) {
+		   !ees_source_page_valid(&reader, &cp, a)) {
 			return false
 		}
 	}
@@ -392,8 +452,12 @@ ees_source_effect :: proc(run: ^Ees_Run, log: ^Ees_Log) -> bool {
 		ees_sources_fence(host)
 		authorized = false
 	}
-	input_current := ees_watch_current(host, reader) if reader.binding.adapter == .File_Change else
-		ees_recording_current(host, reader)
+	input_current: bool
+	switch reader.mode {
+	case .Watch: input_current = ees_watch_current(host, reader)
+	case .Recording: input_current = ees_recording_current(host, reader)
+	case .Remote: input_current = ees_remote_current(host, reader, current.a)
+	}
 	return evs.source_allowed(authorized && input_current && ees_checkpoint_current(&reader.store) &&
 		ees_source_log_current(log, host.config.root_fd), hookintake.stop_requested())
 }
@@ -409,6 +473,9 @@ ees_source_preflight :: proc(run: ^Ees_Run, log: ^Ees_Log, rules: []Ees_Rule, d:
 	offer := run.source_offer
 	if offer == nil do return .Ok
 	if !ees_source_effect(run, log) do return .Stopped
+	if offer.reader.mode == .Remote {
+		if remote := ees_remote_preflight(run, log, envelope, a); remote != .Ok do return remote
+	}
 	marker := offer.cp.marker
 	marker_found := marker == ""
 	has_duplicate := false
@@ -432,7 +499,6 @@ ees_source_preflight :: proc(run: ^Ees_Run, log: ^Ees_Log, rules: []Ees_Rule, d:
 	return .Ok
 }
 
-@(private = "file")
 ees_source_run_head :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) -> Ees_Done {
 	host := &server.sources
 	rendered := cp.events[cp.head]
@@ -465,11 +531,16 @@ ees_source_run_head :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_C
 	}
 	items, suppressed, done := ees_process(&server.run, server.run.config.rules[:], &d, envelope, rendered, &guard)
 	if done != .Ok do return done
-	fresh := host.read_only && suppressed && len(items) == 0
+	fresh := reader.mode == .Remote || (host.read_only && suppressed && len(items) == 0)
 	for item in items {
 		fresh |= !item.duplicate
 	}
 	if !host.read_only && !rd_sync(host.config.root_fd) do return .Uncertain
+	if reader.mode == .Remote {
+		witness := ees_remote_witness(host, reader, cp, envelope, items[:], a)
+		if witness != .Ok do return witness
+		cp.armed = false
+	}
 	cp.head += 1
 	if !ees_source_advance(host, reader, cp, a) do return .Uncertain
 	if host.read_only && !remembered do append(&reader.quiet_seen, quiet)
@@ -486,7 +557,11 @@ ees_sources_pass :: proc(server: ^Ees_Server, a: mem.Allocator) {
 	reader := &host.readers[host.next]
 	store := &host.readers[evs.source_checkpoint_slot(host.next)].store
 	host.next = (host.next + 1) % len(host.readers)
-	if reader.disabled || (reader.due != {} && time.tick_since(reader.due) < time.Second) do return
+	if reader.disabled {
+		ees_remote_reap_cancelled(host, &reader.remote)
+		return
+	}
+	if reader.mode != .Remote && reader.due != {} && time.tick_since(reader.due) < time.Second do return
 	if !ees_source_authority_names(host) {
 		ees_sources_fence(host)
 		return
@@ -496,9 +571,13 @@ ees_sources_pass :: proc(server: ^Ees_Server, a: mem.Allocator) {
 		ees_source_disable(reader)
 		return
 	}
+	if reader.mode == .Remote {
+		ees_remote_pass(server, reader, &cp, a)
+		return
+	}
 	if host.input != nil && host.input.pending do return
 	if cp.batch == "" {
-		result := ees_watch_pass(host, reader, &cp, a) if reader.binding.adapter == .File_Change else
+		result := ees_watch_pass(host, reader, &cp, a) if reader.mode == .Watch else
 			ees_recording_pass(host, reader, &cp, a)
 		if result == .Invalid do ees_source_disable(reader)
 		if result == .Idle do reader.due = time.tick_now()
@@ -516,7 +595,7 @@ ees_sources_pass :: proc(server: ^Ees_Server, a: mem.Allocator) {
 		ees_sources_fence(host)
 		return
 	}
-	if reader.binding.adapter != .File_Change {
+	if reader.mode == .Recording {
 		verified := ees_recording_verify(host, reader, cp.candidate)
 		if verified == .Invalid do ees_source_disable(reader)
 		if verified != .Ready do return
@@ -536,45 +615,66 @@ ees_sources_pass :: proc(server: ^Ees_Server, a: mem.Allocator) {
 
 Ees_Observation :: enum { Idle, More, Ready, Invalid }
 
-@(private = "file")
 ees_sources_fence :: proc(host: ^Ees_Sources) {
 	host.fenced = true
 	for &reader in host.readers {
+		ees_remote_cancel(&reader.remote)
 		ees_watch_close(&reader.watch)
 		ees_recording_close(&reader.recording)
 	}
-	_ = ees_write(.Err, "noko: events serve: offline source authority changed\n")
+	_ = ees_write(.Err, "noko: events serve: source authority changed\n" if host.remote.enabled else
+		"noko: events serve: offline source authority changed\n")
 }
 
 ees_source_disable :: proc(reader: ^Ees_Reader) {
 	reader.disabled = true
+	ees_remote_cancel(&reader.remote)
 	ees_watch_close(&reader.watch)
 	ees_recording_close(&reader.recording)
-	_ = ees_write(.Err, "noko: events serve: offline source suspended\n")
+	_ = ees_write(.Err, "noko: events serve: remote source suspended\n" if reader.mode == .Remote else
+		"noko: events serve: offline source suspended\n")
 }
 
-@(private = "file")
 ees_source_advance :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) -> bool {
 	state := cp^
 	if evs.source_commit_allowed(len(cp.events) - cp.head, cp.marker != "") {
 		state = {position = cp.candidate}
-		if reader.binding.adapter == .File_Change do reader.due = time.tick_now()
+		if reader.mode == .Watch do reader.due = time.tick_now()
+		if reader.mode == .Remote {
+			state.remote_position = cp.remote_candidate
+			state.seen_count = cp.seen_count
+			state.seen_chain = cp.seen_chain
+			state.credentials = cp.credentials
+			#partial switch reader.remote.descriptor.operation {
+			case .Telegram_Updates, .Discord_Messages, .Slack_History, .Matrix_Sync:
+				reader.due, reader.remote.wait = time.tick_now(), time.Second
+			}
+		}
 	}
-	return ees_checkpoint_save(host, &reader.store, state, a)
+	if reader.mode == .Remote && !ees_remote_recheck(host, reader, a) do return false
+	if !ees_checkpoint_save(host, &reader.store, state, a) do return false
+	if reader.mode == .Remote && state.batch == "" && reader.remote.driver.settled != nil {
+		return reader.remote.driver.settled(reader.remote.state, state.remote_position)
+	}
+	return true
 }
 
 // Reject unreadable output and conflicting repetitions across the entire page
 // before recording the pending batch or executing its first rule.
-@(private = "file")
 ees_source_page_valid :: proc(reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) -> bool {
 	Entry :: struct { id, content: evs.Digest }
 	entries, err := make([]Entry, len(cp.events), a)
 	if err != nil do return false
+	scratch: virtual.Arena
+	if virtual.arena_init_growing(&scratch) != nil do return false
+	defer virtual.arena_destroy(&scratch)
 	for text, i in cp.events {
-		d := evs.parse(transmute([]u8)text, a, evs.MAX_CONFIG_DEPTH - 1) or_return
+		virtual.arena_free_all(&scratch)
+		temp := virtual.arena_allocator(&scratch)
+		d := evs.parse(transmute([]u8)text, temp, evs.MAX_CONFIG_DEPTH - 1) or_return
 		e := evs.envelope_full(&d) or_return
 		if evs.admit_envelope(e, reader.binding.id, len(text)) != .Ok || !ees_payload_readable(&d, e.payload) do return false
-		content := evs.source_content(&d, e, reader.binding.adapter == .Matrix, a) or_return
+		content := evs.source_content(&d, e, reader.binding.adapter == .Matrix, temp) or_return
 		entries[i] = {evs.digest_fields({e.event_id}), content}
 	}
 	slice.sort_by(entries, proc(x, y: Entry) -> bool {
@@ -595,4 +695,275 @@ ees_source_log_current :: proc(log: ^Ees_Log, root: i32) -> bool {
 		posix.fstatat(posix.FD(root), EES_LOG_NAME, &named, {.SYMLINK_NOFOLLOW}) == .OK &&
 		sch.file_admitted(ees_meta(opened)) && rd_same_snapshot(opened, named) &&
 		ees_same_file(opened, log.snapshot) && opened.st_size == posix.off_t(log.size)
+}
+
+Ees_Stdin :: struct {
+	active:     bool,
+	generation: u64,
+	pending: bool, // control input may still be ready
+	filled:     int,
+	line:       []u8, // MAX_ENV_FRAME_BYTES + 1
+}
+
+// false means an invalid frame. End of input only stops the polling.
+@(private = "file")
+ees_read_stdin :: proc(host: ^Ees_Sources, input: ^Ees_Stdin, allocator: mem.Allocator) -> bool {
+	remaining: int = len(input.line) - input.filled
+	// A zero-length read would look like end of input.
+	if remaining <= 0 {
+		return false
+	}
+	n := posix.read(posix.FD(0), raw_data(input.line[input.filled:]), c.size_t(remaining))
+	if n < 0 {
+		return posix.errno() == .EINTR || posix.errno() == .EAGAIN
+	}
+	if n == 0 {
+		input.active = false
+		return input.filled == 0
+	}
+	input.filled += int(n)
+	for {
+		end := strings.index_byte(string(input.line[:input.filled]), '\n')
+		if end < 0 {
+			break
+		}
+		if host.remote.enabled {
+			evs.apply_environment_values(input.line[:end], &input.generation, allocator, ees_remote_frame, host) or_return
+		} else {
+			evs.apply_environment_frame(input.line[:end], &input.generation, allocator, ees_sources_frame_name, host) or_return
+		}
+		rest := input.filled - end - 1
+		copy(input.line[:rest], input.line[end + 1:input.filled])
+		mem.zero_explicit(raw_data(input.line[rest:]), input.filled - rest)
+		input.filled = rest
+	}
+	return input.filled <= evs.MAX_ENV_FRAME_BYTES
+}
+
+// Drain available frames before offering source work or crossing an effect boundary.
+ees_drain_stdin :: proc(host: ^Ees_Sources, input: ^Ees_Stdin, allocator: mem.Allocator) -> bool {
+	input.pending = false
+	for _ in 0 ..< 8 {
+		if !input.active || hookintake.stop_requested() do return true
+		pfd := posix.pollfd{fd = posix.FD(0), events = {.IN}}
+		r := posix.poll(&pfd, 1, 0)
+		if r < 0 {
+			if posix.errno() == .EINTR do continue
+			return false
+		}
+		if r == 0 {
+			input.pending = host.remote.enabled && input.filled != 0
+			return true
+		}
+		if !ees_read_stdin(host, input, allocator) do return false
+	}
+	input.pending = input.active
+	return true
+}
+
+ees_initial_remote_frame :: proc(host: ^Ees_Sources, input: ^Ees_Stdin, a: mem.Allocator) -> bool {
+	start := time.tick_now()
+	for !hookintake.stop_requested() && time.tick_since(start) < EES_REMOTE_START_MS*time.Millisecond {
+		pfd := posix.pollfd{fd = posix.FD(0), events = {.IN}}
+		r := posix.poll(&pfd, 1, 50)
+		if r < 0 {
+			if posix.errno() == .EINTR do continue
+			return false
+		}
+		if r > 0 && !ees_drain_stdin(host, input, a) do return false
+		if host.remote.has_credentials && !input.pending do return true
+		if !input.active do return false
+	}
+	return false
+}
+
+
+ees_remote_decode_digest :: proc(text: string) -> (digest: evs.Digest, ok: bool) {
+	if !evs.remote_digest_string(text) do return
+	for i in 0 ..< len(digest) {
+		a, b := text[i*2], text[i*2+1]
+		high := a - '0' if a <= '9' else a - 'a' + 10
+		low := b - '0' if b <= '9' else b - 'a' + 10
+		digest[i] = high << 4 | low
+	}
+	return digest, true
+}
+
+ees_remote_page_valid :: proc(reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) -> bool {
+	if !ees_source_page_valid(reader, cp, a) || len(cp.routes) != len(cp.events) ||
+	   len(cp.semantics) != len(cp.events) || cp.batch == "" {
+		return false
+	}
+	descriptor := reader.remote.descriptor
+	for text, i in cp.events {
+		d := evs.parse(transmute([]u8)text, a, evs.MAX_CONFIG_DEPTH-1) or_return
+		e := evs.envelope_full(&d) or_return
+		digest := evs.source_content(&d, e, descriptor.operation == .Matrix_Sync, a) or_return
+		hash := evs.digest_text(digest)
+		if cp.semantics[i] != string(hash[:]) || !ees_remote_payload_safe(&reader.remote, &d, text) do return false
+		route := cp.routes[i]
+		switch descriptor.operation {
+		case .Telegram_Updates, .Discord_Messages, .Slack_History:
+			if !ees_remote_route_valid(&descriptor, &d, e, route, a) do return false
+		case .Matrix_Sync:
+			room := evs.source_text(&d, e.payload, "room_id")
+			if route != {} || !evs.remote_has_channel(descriptor, room) ||
+			   evs.source_text(&d, e.payload, "since") != cp.remote_candidate.token {
+				return false
+			}
+		case .Relay_Stream, .Relay_Verify:
+			if route != {} do return false
+		case .None:
+			return false
+		}
+	}
+	return !ees_remote_reflects(&reader.remote, cp.remote_candidate.token)
+}
+
+@(private = "file")
+ees_remote_route_valid :: proc(descriptor: ^evs.Remote_Descriptor, d: ^evs.Doc, e: evs.Envelope,
+	route: evs.Remote_Route, a: mem.Allocator) -> bool {
+	if !evs.remote_has_channel(descriptor^, route.channel) || !evs.remote_token(route.message_id) ||
+	   evs.source_text(d, e.payload, "channel") != route.channel ||
+	   evs.source_text(d, e.payload, "message_id") != route.message_id {
+		return false
+	}
+	#partial switch descriptor.operation {
+	case .Telegram_Updates:
+		if !evs.remote_signed_decimal(route.message_id) do return false
+	case .Discord_Messages:
+		id := evs.remote_decimal(route.message_id) or_return
+		if id == 0 do return false
+	case .Slack_History:
+		_, valid := evs.remote_slack_compare(route.message_id, route.message_id)
+		if !valid do return false
+	}
+	normalized := evs.normalize_chat(d, e.payload, descriptor.binding, e.occurred_at, a, descriptor) or_return
+	id := evs.chat_event_id(e.source_id, route, descriptor.operation == .Telegram_Updates && len(descriptor.channels) > 1, a) or_return
+	return e.event_id == id && normalized.envelope != "" && normalized.route == route
+}
+
+@(private = "file")
+ees_remote_reflects :: proc(r: ^Ees_Remote_Reader, text: string) -> bool {
+	for credential in r.credentials[:r.secret_count] {
+		if credential.name == "WEBHOOKY_BASE_URL" do continue
+		if strings.contains(text, credential.value) do return true
+	}
+	return false
+}
+
+@(private = "file")
+ees_remote_payload_safe :: proc(r: ^Ees_Remote_Reader, d: ^evs.Doc, rendered: string) -> bool {
+	if ees_remote_reflects(r, rendered) do return false
+	for node in d.nodes {
+		if ees_remote_reflects(r, node.key) || ees_remote_reflects(r, node.text) do return false
+	}
+	return true
+}
+
+ees_remote_reply_named :: proc(host: ^Ees_Sources) -> bool {
+	if !host.remote.replies do return true
+	named: posix.stat_t
+	return posix.fstatat(posix.FD(host.config.root_fd), "reply-grants.json", &named, {.SYMLINK_NOFOLLOW}) == .OK &&
+		rd_same_snapshot(host.remote.reply_info, named)
+}
+
+// The registration address uses the relay identity without its content hash.
+// C uses the same instance and descriptor for signature and replay binding.
+ees_remote_registration_id :: proc(host: ^Ees_Sources, reader: ^Ees_Reader) -> [64]u8 {
+	d := &reader.remote.descriptor
+	return evs.digest_text(evs.digest_fields({"noko.events.relay-registration.v1", host.remote.base, d.binding.id,
+		d.binding.account, d.binding.endpoint, d.fetch_uuid, evs.REMOTE_OPERATIONS[d.operation], d.scope, d.frame_authority}))
+}
+
+@(private = "file")
+ees_remote_registration_fd :: proc(host: ^Ees_Sources, reader: ^Ees_Reader) -> (dir: i32, key: [65]u8, ok: bool) {
+	if reader.remote.descriptor.operation != .Relay_Verify do return -1, {}, false
+	fd, found := ees_source_open_path(host.remote.base_fd, "registrations", true)
+	if found != .Ok do return -1, {}, false
+	name := ees_remote_registration_id(host, reader)
+	copy(key[:], name[:])
+	if !ees_remote_no_acl(fd) {
+		_ = posix.close(posix.FD(fd))
+		return -1, {}, false
+	}
+	return fd, key, true
+}
+
+ees_remote_registration :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, a: mem.Allocator,
+	pin := false) -> (reg: hookintake.Registration, ok: bool) {
+	dir, key := ees_remote_registration_fd(host, reader) or_return
+	name := cstring(&key[0])
+	fd := i32(posix.openat(posix.FD(dir), name, EES_SOURCE_FLAGS, {}))
+	if fd < 0 {
+		_ = posix.close(posix.FD(dir))
+		return
+	}
+	buf: [hookintake.MAX_REGISTRATION_BYTES]u8
+	defer mem.zero_explicit(&buf, size_of(buf))
+	info: posix.stat_t
+	stable := posix.fstat(posix.FD(fd), &info) == .OK && sch.file_admitted(ees_meta(info)) &&
+		ees_remote_no_acl(fd) && info.st_size > 0 && info.st_size <= len(buf)
+	read := 0
+	if stable {
+		for read < int(info.st_size) {
+			n := posix.read(posix.FD(fd), raw_data(buf[read:]), c.size_t(int(info.st_size) - read))
+			if n < 0 && posix.errno() == .EINTR do continue
+			if n <= 0 do break
+			read += int(n)
+		}
+		stable = read == int(info.st_size) && ees_file_eof(fd) && ees_file_stable(dir, name, fd, info)
+	}
+	file_closed := posix.close(posix.FD(fd)) == .OK
+	dir_closed := posix.close(posix.FD(dir)) == .OK
+	if !stable || !file_closed || !dir_closed || (!pin && !rd_same_snapshot(reader.remote.registration_info, info)) do return
+	hash := evs.digest_text(evs.digest_bytes(buf[:read]))
+	d := &reader.remote.descriptor
+	if string(hash[:]) != d.registration_sha256 do return
+	instance := string(key[:64])
+	result, err := hookintake.decode_registration(buf[:read], {instance, d.binding.id, d.scope}, a)
+	if err != .None do return
+	if pin do reader.remote.registration_info = info
+	return result, true
+}
+
+ees_remote_pin_registration :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, a: mem.Allocator) -> bool {
+	if !hookintake.frame_config_valid({reader.remote.descriptor.frame_authority, 32768}) do return false
+	reg := ees_remote_registration(host, reader, a, pin = true) or_return
+	hookintake.registration_wipe(&reg)
+	return true
+}
+
+ees_remote_registration_current :: proc(host: ^Ees_Sources, reader: ^Ees_Reader) -> bool {
+	dir, key := ees_remote_registration_fd(host, reader) or_return
+	named: posix.stat_t
+	file := cstring(&key[0])
+	ok := posix.fstatat(posix.FD(dir), file, &named, {.SYMLINK_NOFOLLOW}) == .OK &&
+		rd_same_snapshot(named, reader.remote.registration_info) && ees_remote_private_named(dir, file)
+	return posix.close(posix.FD(dir)) == .OK && ok
+}
+
+
+Ees_Remote_Catalog_Files :: struct {
+	device, inode, config_device, config_inode: u64,
+	database, authority: posix.stat_t,
+}
+
+ees_remote_catalog_files :: proc(root: catalog.Verified_Root, files: ^Ees_Remote_Catalog_Files) -> bool {
+	files.device, files.inode = root.device, root.inode
+	files.config_device, files.config_inode = root.config_device, root.config_inode
+	return posix.fstatat(posix.FD(root.store_fd), "catalog.sqlite", &files.database, {.SYMLINK_NOFOLLOW}) == .OK &&
+		sch.file_admitted(ees_meta(files.database)) &&
+		posix.fstatat(posix.FD(root.config_fd), "catalog.authority", &files.authority, {.SYMLINK_NOFOLLOW}) == .OK &&
+		sch.file_admitted(ees_meta(files.authority))
+}
+
+ees_remote_catalog_current :: proc(files: ^Ees_Remote_Catalog_Files) -> bool {
+	access, found := catalog_cli_root(.Read, "")
+	if found != .Ready do return false
+	next: Ees_Remote_Catalog_Files
+	ok := ees_remote_catalog_files(access.root, &next) && files.device == next.device && files.inode == next.inode &&
+		files.config_device == next.config_device && files.config_inode == next.config_inode &&
+		rd_same_snapshot(files.database, next.database) && rd_same_snapshot(files.authority, next.authority)
+	return catalog_close_root_checked(access.root) && ok
 }

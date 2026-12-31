@@ -39,7 +39,8 @@ Grant_Options :: struct {
 Options :: struct {
 	verb:          Verb,
 	help:          bool,
-	source_grants: bool, // serve only, explicit offline adapter authority
+	source_grants: bool, // serve only, explicit source authority
+	remote_sources, chat_replies: bool,
 	read_only:     bool, // --read-only or --dry-run
 	scope:         Scope,
 	output:        string,
@@ -110,7 +111,7 @@ VALUE_NAMES := [Value_Option]string {
 
 @(private)
 is_flag :: proc(arg: string) -> bool {
-	return arg == "--help" || arg == "--read-only" || arg == "--dry-run" || arg == "--authorize-launch" || arg == "--source-grants"
+	return arg == "--help" || arg == "--read-only" || arg == "--dry-run" || arg == "--authorize-launch" || arg == "--source-grants" || arg == "--remote-sources" || arg == "--chat-replies"
 }
 
 // True when the first operand of an events tail is emit or serve. Option
@@ -271,6 +272,14 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 			}
 			out.source_grants = true
 			continue
+		case "--remote-sources":
+			if out.remote_sources do return out, {reason = "duplicate option", name = "remote-sources"}
+			out.remote_sources = true
+			continue
+		case "--chat-replies":
+			if out.chat_replies do return out, {reason = "duplicate option", name = "chat-replies"}
+			out.chat_replies = true
+			continue
 		case "--authorize-launch":
 			if out.grant.authorized {
 				return out, {reason = "duplicate option", name = "authorize-launch"}
@@ -329,8 +338,14 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 	if out.verb == .Emit && out.source_grants {
 		return out, {reason = "--source-grants belongs to events serve"}
 	}
+	if out.verb == .Emit && (out.remote_sources || out.chat_replies) {
+		return out, {reason = "remote options belong to events serve"}
+	}
 	if out.help {
 		return out, {}
+	}
+	if !remote_options_valid(out) {
+		return out, {reason = "remote sources require source grants, stdin and ordinary serve"}
 	}
 	if out.verb == .Emit && .Routine_Store in seen {
 		return out, {reason = "--routine-store belongs to events serve"}
@@ -361,4 +376,13 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 		return out, {reason = "incomplete launch grant"}
 	}
 	return out, {}
+}
+
+
+// Also used by the loaded serve entry.
+remote_options_valid :: proc(o: Options) -> bool {
+	if o.chat_replies && !o.remote_sources do return false
+	if !o.remote_sources do return true
+	return o.verb == .Serve && o.source_grants && o.has_channel && o.channel == CHANNEL_STDIN &&
+		o.mock_scenario == "" && o.event_file == "" && o.file == "" && o.redispatch == "" && o.retry_key == ""
 }
