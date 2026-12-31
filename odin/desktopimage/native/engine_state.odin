@@ -207,13 +207,17 @@ engine_stop :: proc(r: ^Engine_Run, outcome: Engine_Outcome, boundary_failure :=
 		case .Authority: stop = .Custody_Lost
 		}
 	}
+	// Compute the model's stop on a copy. Commit the terminal row only once
+	// cleanup has reported whether custody can be relinquished.
+	stopped := r.machine
 	if stop != .Invalid {
-		_ = di.step(&r.machine, stop)
+		_ = di.step(&stopped, stop)
 	} else {
-		_ = engine_commit(&r.machine, e, projected)
+		_ = engine_commit(&stopped, e, projected)
 	}
-	before := di.snapshot(r.machine)
+	before := di.snapshot(stopped)
 	if before.s.progress.consumed == 0 && o.status != .Unknown && o.cleanup == .None {
+		r.machine = stopped
 		r.result.row, r.result.outcome = before, o
 		return r.result
 	}
@@ -226,9 +230,16 @@ engine_stop :: proc(r: ^Engine_Run, outcome: Engine_Outcome, boundary_failure :=
 	if engine_bad(cleanup) {
 		if o.cleanup == .None do o.cleanup = cleanup.cleanup if cleanup.cleanup != .None else cleanup.primary
 		o.status = .Unknown
+		if before.s.phase != .Recovery {
+			// Cleanup uncertainty fences the attempt without claiming the
+			// outstanding effect itself (e.g. a submission) had an unknown result.
+			stopped = r.machine
+			_ = di.step(&stopped, .Lost_Acknowledgement)
+		}
 	} else if before.s.phase == .Recovery {
-		_ = di.step(&r.machine, .Contain, {outcome = {completion = .Clean}})
+		_ = di.step(&stopped, .Contain, {outcome = {completion = .Clean}})
 	}
+	r.machine = stopped
 	if before.s.phase == .Recovery do o.status = .Unknown
 	r.result.row, r.result.outcome = di.snapshot(r.machine), o
 	return r.result
@@ -239,7 +250,9 @@ engine_complete :: proc(r: ^Engine_Run, outcome: Engine_Outcome) -> (bool, Engin
 	if engine_bad(outcome) do return false, engine_stop(r, outcome)
 	if o := engine_current(r); engine_bad(o) {
 		#partial switch r.boundary.step {
-		case .Move, .App_Accept, .Dmg_Accept:
+		case .Move, .App_Accept, .Dmg_Accept,
+		     .Attach_Production, .Attach_Candidate, .Attach_Copy,
+		     .Detach_Production, .Detach_Candidate, .Detach_Copy:
 			return false, engine_stop(r, {.Unknown, o.primary, o.cleanup})
 		}
 		return false, engine_stop(r, o)

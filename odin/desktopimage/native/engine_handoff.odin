@@ -120,6 +120,27 @@ engine_unconfirmed_move :: proc(o: Engine_Outcome) -> Engine_Result {
 	return {outcome = failure}
 }
 
+@(private)
+engine_reinspect_records :: proc(input: ^Engine_Input, moved: Engine_Moved, records: Engine_Records) -> Engine_Outcome {
+	if o := engine_records(records, true); engine_bad(o) do return o
+	if records.set != moved.set do return engine_refuse(.Stale)
+	image := engine_measurement(records.set.image)
+	version := input.authority.request.version
+	checksum, checksum_error := di.image_checksum(version, input.asset, image)
+	if checksum_error != .None do return engine_refuse(checksum_error)
+	if string(records.checksum) != string(checksum.bytes[:checksum.size]) do return engine_refuse(.Record)
+	manifest, manifest_error := di.decode_image_manifest(records.manifest, input.grant.manifest, input.authority, input.stage)
+	if manifest_error != .None do return engine_refuse(manifest_error)
+	if manifest.observations.image != image || manifest.observations.asset != input.asset ||
+	   manifest.submissions != moved.verified.produced.submissions {
+		return engine_refuse(.Stale)
+	}
+	cask, cask_error := dd.render_cask(.Planned_DMG, {version = version, digest = image.digest, finalized = true}, input.allocator)
+	if cask_error != .None do return {.Failed, cask_error, .None}
+	defer delete(cask, input.allocator)
+	return engine_ok() if string(records.cask) == cask else engine_refuse(.Stale)
+}
+
 // Launcher-only completion. The launcher must retain the original grant,
 // validate the exact child issuance and quarantine on any incomplete result.
 engine_finish :: proc(input: ^Engine_Input, launcher: ^Engine_Launcher, moved: Engine_Moved) -> Engine_Result {
@@ -156,10 +177,7 @@ engine_finish :: proc(input: ^Engine_Input, launcher: ^Engine_Launcher, moved: E
 		case .Launcher_Reinspect:
 			records: Engine_Records
 			records, o = f.reinspect(f.data, moved)
-			if !engine_bad(o) {
-				o = engine_records(records, true)
-				if !engine_bad(o) && records.set != moved.set do o = engine_refuse(.Stale)
-			}
+			if !engine_bad(o) do o = engine_reinspect_records(input, moved, records)
 		case .Receipt:
 			o = f.reserve_receipt(f.data, moved, exit)
 		}

@@ -27,6 +27,10 @@ Engine_Test :: struct {
 	stage_code, signed_code: [dd.Role][27]u32le,
 	members: [di.MAX_FINAL_MEMBERS]di.Inventory_Member,
 	step, cancel_at: di.Effect,
+	mount_fence_at: di.Effect,
+	mount_effect_executed: bool,
+	mount_effect_checks: int,
+	outer_sign_failure, cleanup_failure: Engine_Outcome,
 	now: u64,
 	fault: Engine_Test_Fault,
 	replace_at: di.Effect,
@@ -46,6 +50,7 @@ Engine_Test :: struct {
 	trace: [96]Tool_Intent,
 	trace_count, moves, cleanups: int,
 	cleanup_request: Engine_Cleanup_Request,
+	cleanup_was_mounted: bool,
 }
 
 engine_test_init :: proc(f: ^Engine_Test, allocator: mem.Allocator) {
@@ -128,6 +133,11 @@ engine_test_current :: proc(data: rawptr, b: Engine_Boundary) -> (Engine_Grant, 
 	f.step = b.step
 	if b.step == f.cancel_at do return {}, 0, engine_refuse(.Cancelled)
 	if !f.consumed[b.grant.operation] || b.grant != f.input.grant do return {}, 0, engine_refuse(.Authority)
+	if b.step == f.mount_fence_at && f.mount_effect_executed {
+		f.mount_effect_checks += 1
+		// Let the tool's own post-exit fence and measurement fence pass.
+		if f.mount_effect_checks == 3 do return {}, 0, {.Failed, .IO, .None}
+	}
 	return b.grant, f.now, engine_ok()
 }
 
@@ -162,12 +172,17 @@ engine_test_preflight :: proc(data: rawptr, b: Engine_Boundary, request: Engine_
 	return pre, engine_ok()
 }
 
-engine_test_execute :: proc(data: rawptr, _: Engine_Boundary, inv: ^Tool_Invocation) -> (Tool_Execution, Tool_Observation, Engine_Outcome) {
+engine_test_execute :: proc(data: rawptr, b: Engine_Boundary, inv: ^Tool_Invocation) -> (Tool_Execution, Tool_Observation, Engine_Outcome) {
 	f := cast(^Engine_Test)data
 	f.trace[f.trace_count] = inv.intent
 	f.trace_count += 1
 	words, count := tool_argv(inv)
 	if count < 2 || words[0] != inv.executable.path do return {}, {}, engine_refuse(.Invalid)
+	if b.step == .Sign_Outer && f.outer_sign_failure != {} {
+		execution := fixture_exec(&f.tools, inv, "")
+		execution.state = .Not_Started
+		return execution, {}, f.outer_sign_failure
+	}
 	o: Tool_Observation
 	response := ""
 	#partial switch inv.intent.action {
@@ -189,11 +204,13 @@ engine_test_execute :: proc(data: rawptr, _: Engine_Boundary, inv: ^Tool_Invocat
 	case .Attach:
 		response = FAKE_ATTACH_XML
 		f.mounted = true
+		if b.step == f.mount_fence_at do f.mount_effect_executed = true
 		o.mount = f.tools.mount
 		f.cleanup_request.attachment, _ = interpret_attachment(inv, transmute([]u8)response, o.mount)
 	case .Detach:
 		if f.fault != .Detach {
 			f.mounted = false
+			if b.step == f.mount_fence_at do f.mount_effect_executed = true
 			o.detach = {inv.attachment, inv.attachment.mountpoint_id, true, true}
 		}
 	case:
@@ -354,6 +371,8 @@ engine_test_effects :: proc(f: ^Engine_Test) -> Engine_Effects {
 			f := cast(^Engine_Test)d
 			f.cleanups += 1
 			f.cleanup_request = c
+			f.cleanup_was_mounted = f.mounted
+			if f.cleanup_failure != {} do return f.cleanup_failure
 			if c.attachment != {} do f.mounted = false
 			return engine_ok()
 		},
