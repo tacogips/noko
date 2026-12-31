@@ -42,8 +42,9 @@ private_command_path :: proc(s: Site, run: posix.FD) -> bool {
 	base := string(cstring(raw_data(resolved[:])))
 	path := string(cstring(raw_data(kernel_path[:])))
 	n := len(base)
+	leaf := path[strings.last_index_byte(path, '/')+1:]
 	if n <= 1 || len(path) <= n || path[:n] != base || path[n] != '/' ||
-	   !strings.has_prefix(path[strings.last_index_byte(path, '/')+1:], "run.") {
+	   !strings.has_prefix(leaf, "run.") || len(leaf) == len("run.") {
 		return fail(s, "command.runPath", "private launcher run under TMPDIR", path)
 	}
 	return true
@@ -55,6 +56,18 @@ private_command_path :: proc(s: Site, run: posix.FD) -> bool {
 // launcher to preview and recover, and the launcher owns removal of the run.
 prepare_command_cut :: proc(run: posix.FD, previous, current, target: dd.Bundle_Pin) -> bool {
 	s := Site{"foreground launcher recovery cut", 0}
+	if run < 0 {return fail(s, "command.runDescriptor", "nonnegative leased descriptor", run)}
+	pins := [3]dd.Bundle_Pin{previous, current, target}
+	for pin, i in pins {
+		if pin.generation == {} || pin.digest == {} {
+			return fail(s, "command.pin", "nonempty generation and digest", pin)
+		}
+		for prior in pins[:i] {
+			if pin.generation == prior.generation {
+				return fail(s, "command.pin", "distinct generation", pin)
+			}
+		}
+	}
 	if !private_command_path(s, run) {return false}
 	locked := held(s, run) or_return
 	if !same(s, "command.runLease", true, locked) {return false}

@@ -21,6 +21,8 @@ Session :: struct {
 	ticket: dd.Grant,
 	argv: u64,
 	verb: Verb,
+	history: History,
+	dispatched: bool,
 }
 
 @(private)
@@ -64,21 +66,9 @@ seed_pinned :: proc(s: Site, f: ^Fixture, verb: Verb, previous, current, target:
 	}
 	if verb == .Upgrade {return {verb = .Install, expect = a.state, bundle = target}, true}
 	if verb == .Rollback {return {verb = .Rollback, expect = a.state, bundle = previous}, true}
-	const_tx :: dd.ID{0 = 9}
-		old_current := file_id(f.root_fd, "Noko.app")
+	old_current := file_id(f.root_fd, "Noko.app")
 	old_previous := file_id(f.root_fd, ".delivery-previous")
-	f.stop_from = old_current
-	cut := seed_install(s, f, a.state, target, u64(const_tx[0])) or_return
-	f.stop_from = {}
-	if !same(s, "cut.primary", dd.Error.Cancelled, cut.primary) ||
-	   !same(s, "cut.publication", dd.Publication.Recovery_Required, cut.publication) ||
-	   !same(s, "cut.receipt", a.state, cut.state) ||
-	   !same(s, "cut.transaction", const_tx, cut.transaction) ||
-	   !same(s, "cut.candidate", old_current, file_id(f.root_fd, ".delivery-candidate")) ||
-	   !same(s, "cut.retiredPrevious", old_previous, file_id(f.root_fd, ".delivery-retired-previous")) {
-		return {}, false
-	}
-	r := dd.Request{verb = .Recover, expect = a.state, transaction = cut.transaction}
+	r := interrupt_upgrade(s, f, a.state, target, 9) or_return
 	if verb == .Complete {
 		step, _, ok := native_preview(s, f, r)
 		if !ok {return {}, false}
@@ -94,6 +84,27 @@ seed_pinned :: proc(s: Site, f: ^Fixture, verb: Verb, previous, current, target:
 		}
 	}
 	return r, true
+}
+
+// Build the interrupted preimage by cancelling an ordinary install after its
+// swap. The retained receipt and the saved journal must describe the same cut.
+@(private)
+interrupt_upgrade :: proc(s: Site, f: ^Fixture, state: dd.State, target: dd.Bundle_Pin, serial: u64) -> (dd.Request, bool) {
+	old_current := file_id(f.root_fd, "Noko.app")
+	old_previous := file_id(f.root_fd, ".delivery-previous")
+	f.stop_from = old_current
+	cut, ok := seed_install(s, f, state, target, serial)
+	f.stop_from = {}
+	if !ok ||
+	   !same(s, "cut.primary", dd.Error.Cancelled, cut.primary) ||
+	   !same(s, "cut.publication", dd.Publication.Recovery_Required, cut.publication) ||
+	   !same(s, "cut.receipt", state, cut.state) ||
+	   !same(s, "cut.transaction", tag_id(serial), cut.transaction) ||
+	   !same(s, "cut.candidate", old_current, file_id(f.root_fd, ".delivery-candidate")) ||
+	   !same(s, "cut.retiredPrevious", old_previous, file_id(f.root_fd, ".delivery-retired-previous")) {
+		return {}, false
+	}
+	return {verb = .Recover, expect = state, transaction = cut.transaction}, true
 }
 
 @(private)
@@ -228,7 +239,7 @@ alter :: proc(r: ^dd.Request, g: ^dd.Grant, snapshot: ^dd.Snapshot, f: Fault, ar
 	case .fenced: snapshot.fenced = true
 	case .aliased: snapshot.slots[.Candidate] = snapshot.slots[.Current]
 	case .foreign_tree: snapshot.slots[.Retired_Current] = {{snapshot.state.root.device, 987654321}, pin(4)}
-	case .exact, .conflict, .positive, .negative, .lost, .regressed:
+	case .exact, .conflict, .positive, .negative, .lost, .regressed, .peer, .wire:
 	}
 }
 
@@ -237,20 +248,29 @@ decide :: proc(s: Site, q: ^Session, i: Input, g: dd.Grant, argv: u64) -> (resul
 	r, candidate, snapshot, arg_tag := q.request, g, q.snapshot, argv
 	alter(&r, &candidate, &snapshot, i.fault, &arg_tag)
 	b := project_grant(q, candidate, arg_tag)
-	if i.op == .acquire && i.fault == .conflict {
+	if q.history == .Reviewed && (i.fault == .fenced || i.fault == .aliased) {
+		return .Invalid, b, fail(s, "acquire.layout", "installer observation of the exact physical preimage",
+			"external fixture can only edit the abstract Snapshot for this layout")
+	}
+	if i.fault == .conflict && (i.op == .acquire || (i.op == .consume && !q.p.spent)) {
 		result := conflict_probe(s, q) or_return
 		return result, b, true
 	}
-	snapshot.now = i.time
 	if i.fault == .interrupted && snapshot.journal == {} {
-		cut := snapshot
-		cut.now = LIVE
-		intent, d := dd.decide(q.request, cut, q.ticket)
-		if d == .Allow && intent.change.effect == .Write_Intent {
-			snapshot.journal = intent.intent
-		}
+		recovery := interrupt_upgrade(s, q.f, q.request.expect, pin(3), 10) or_return
+		_, _, ok := native_preview(s, q.f, recovery)
+		if !ok {return .Invalid, b, false}
+		snapshot = q.f.snapshot
+		if !same(s, "interrupted.journal.transaction", recovery.transaction, snapshot.journal.transaction) ||
+		   !check_records(s, snapshot) {return .Invalid, b, false}
+		q.snapshot = snapshot
 	}
+	snapshot.now = i.time
 	step, d := dd.decide(r, snapshot, candidate)
+	if i.fault == .argv {
+		return .Invalid, b, fail(s, "last.result", "launcher argv rejection before installer acquisition",
+			fmt.tprintf("installer policy=%v with no argv input", result_of(d, step)))
+	}
 	// A completed recovery is read-only in the policy. The Darwin adapter
 	// still checks the full grant when an apply invocation supplies one.
 	if i.op == .acquire {
@@ -265,8 +285,7 @@ decide :: proc(s: Site, q: ^Session, i: Input, g: dd.Grant, argv: u64) -> (resul
 		}
 		// These faults are representable by the public installer inputs. A
 		// refusal must also survive the real lock, adapter and receipt path.
-		if d != .Allow && i.fault != .interrupted && i.fault != .fenced &&
-		   i.fault != .aliased {
+		if d != .Allow && i.fault != .fenced && i.fault != .aliased {
 			if !native_refusal(s, q, r, candidate, d, i) {return .Invalid, b, false}
 		}
 	}
@@ -396,6 +415,8 @@ observe_consume :: proc(a: ^Attempt, grant: dd.Grant) -> dd.Error {
 		return .Authority
 	}
 	q.p.spent = q.f.last_nonce == grant.nonce
+	q.p.attempts += 1
+	q.p.accepted_at = q.last.input.time
 	q.p.phase = .Attempt
 	q.last.result = .Attempted
 	for {
@@ -410,12 +431,18 @@ observe_consume :: proc(a: ^Attempt, grant: dd.Grant) -> dd.Error {
 		if a.next == len(a.rows) || a.rows[a.next].last.input.op == .release {return .Authority}
 		s.step = a.next
 		i := a.rows[a.next].last.input
-		if !dispatch(s, q, i) {
+		if !advance(s, q, a.rows[a.next]) {
 			a.failed = true
 			return .Authority
 		}
 		if i.op == .effect {
 			a.effect = true
+			if q.history == .Reviewed {
+				a.failed = true
+				_ = fail(s, "effect.cut", "same-history first effect before receipt publication",
+					"local.apply cannot pause at that cut")
+				return .Authority
+			}
 			return .None if q.last.result == .Allow else .Authority
 		}
 	}
@@ -436,42 +463,25 @@ apply_attempt :: proc(site: Site, q: ^Session, rows: []Row, next: ^int) -> bool 
 	count, leases := q.f.consumes, q.f.acquires
 	out := local.apply(&q.f.root, &q.f.workspace, q.request, &g)
 	q.f.attempt = nil
-	if a.failed {return false}
-	if !same(s, "consume.count", count + 1, q.f.consumes) ||
+	if !same(s, "consume.cleanup", dd.Error.None, out.cleanup) ||
+	   !same(s, "consume.count", count + 1, q.f.consumes) ||
 	   !same(s, "consume.nonce", g.nonce, q.f.last_nonce) ||
 	   !same(s, "consume.acquireCount", leases + 1, q.f.acquires) ||
-	   !same(s, "consume.releaseCount", q.f.acquires, q.f.releases) ||
-	   !same(s, "consume.cleanup", dd.Error.None, out.cleanup) {return false}
+	   !same(s, "consume.releaseCount", q.f.acquires, q.f.releases) {return false}
 	next^ = a.next
 	if a.effect {s.step = a.next}
 	after := inventory(q.f)
-	if !a.effect || q.last.result != .Allow {
+	if a.failed || !a.effect || q.last.result != .Allow {
 		if !same(s, "consume.refusal", dd.Error.Authority, out.primary) ||
 		   !same(s, "consume.refused.inventory", a.before, after) ||
 		   !same(s, "consume.refused.recordIdentity", a.record, file_id(q.f.root_fd, ".delivery-control/state")) ||
 		   !same(s, "consume.refused.publication", dd.Publication.Recovery_Required if q.snapshot.journal != {} else dd.Publication.Unchanged, out.publication) ||
 		   !same(s, "consume.refused.receipt", q.request.expect, out.state) ||
 		   !same(s, "consume.refused.decision", dd.Decision.Unauthorized, out.decision) {return false}
+		if a.failed {return false}
 		if a.effect {
-			// Reopen the refused attempt with the same action inputs after
-			// returning from consume. The second invocation may observe the
-			// new root, layout or deadline, but must never consume again.
-			i := rows[s.step].last.input
-			r, candidate, snapshot, argv := q.request, q.ticket, q.snapshot, q.argv
-			alter(&r, &candidate, &snapshot, i.fault, &argv)
-			#partial switch q.last.result {
-			case .Stale:
-				if !native_refusal(s, q, r, candidate, .Stale, i) {return false}
-			case .Unauthorized:
-				if !native_refusal(s, q, r, candidate, .Unauthorized, i) {return false}
-			case .Recovery_Required:
-				if i.fault == .foreign_tree {
-					result := foreign_probe(s, q, r, candidate) or_return
-					if !same(s, "effect.foreign", q.last.result, result) {return false}
-				}
-			}
-			next^ += 1
-			return compare_row(s, q, rows[s.step])
+			return fail(s, "effect.revalidation", "native first-effect authorization in the attempted install",
+				"consume callback returned Authority before the installer reached that cut")
 		}
 		return true
 	}
@@ -520,13 +530,16 @@ apply_attempt :: proc(site: Site, q: ^Session, rows: []Row, next: ^int) -> bool 
 	}
 	q.last.result, q.p.phase = .Applied, .Applied
 	q.p.effects += 1
+	q.p.accepted_at = q.last.input.time
+	q.p.inode_changes += 1
+	q.last.publication = out.publication
 	q.p.approved_recovery = q.verb == .Recover && out.state.current == q.request.expect.current
 	next^ += 1
 	return compare_row(s, q, rows[s.step])
 }
 
 @(private)
-replay :: proc(path: string, rows: []Row) -> bool {
+replay :: proc(path: string, rows: []Row, history: History) -> bool {
 	f: Fixture
 	s := Site{path, 0}
 	if !fixture_open(s, &f) {
@@ -534,7 +547,7 @@ replay :: proc(path: string, rows: []Row) -> bool {
 		return false
 	}
 	context.user_ptr = &f
-	q := Session{f = &f, p = {review = BASE, grant = BASE}}
+	q := Session{f = &f, history = history, p = {review = BASE, grant = BASE, physical = rows[0].state.physical}}
 	ok := replay_steps(path, rows, &q)
 	cleaned := fixture_close(s, &f)
 	return ok && cleaned
@@ -545,12 +558,10 @@ replay_steps :: proc(path: string, rows: []Row, q: ^Session) -> bool {
 	for n := 0; n < len(rows); {
 		s := Site{path, n}
 		i := rows[n].last.input
-		if q.p.phase != .Done || i != q.last.input {
-			if !dispatch(s, q, i) {return false}
-			if i.op == .consume && q.last.result == .Allow {
-				if !apply_attempt(s, q, rows, &n) {return false}
-				continue
-			}
+		if !advance(s, q, rows[n]) {return false}
+		if q.dispatched && i.op == .consume && q.last.result == .Allow {
+			if !apply_attempt(s, q, rows, &n) {return false}
+			continue
 		}
 		if !compare_row(s, q, rows[n]) {return false}
 		n += 1
@@ -559,21 +570,60 @@ replay_steps :: proc(path: string, rows: []Row, q: ^Session) -> bool {
 }
 
 @(private)
+advance :: proc(s: Site, q: ^Session, row: Row) -> bool {
+	// Historical traces lack the discriminator. Done enables only stutter
+	// there. Reviewed traces also enable outerRelease from Done.
+	q.dispatched = q.p.phase != .Done if q.history == .Historical else row.dispatched
+	if q.dispatched {return dispatch(s, q, row.last.input)}
+	return q.p.phase == .Done || fail(s, "dispatched", "stutter only after Done", q.p.phase)
+}
+
+@(private)
 compare_row :: proc(s: Site, q: ^Session, row: Row) -> bool {
-	q.p.held = held(s, q.f.parent_fd) or_return
-	return same(s, "last.result", row.last.result, q.last.result) &&
-		compare_binding(s, "last.grant", row.last.grant, q.last.grant) &&
-		compare_binding(s, "s.grant", row.state.grant, q.p.grant) &&
-		compare_binding(s, "s.review", row.state.review, q.p.review) &&
-		same(s, "s.phase", row.state.phase, q.p.phase) &&
-		same(s, "s.layout", row.state.layout, q.p.layout) &&
-		same(s, "s.now", row.state.now, q.p.now) &&
-		same(s, "s.held", row.state.held, q.p.held) &&
-		same(s, "s.spent", row.state.spent, q.p.spent) &&
-		same(s, "s.reply", row.state.reply, q.p.reply) &&
-		same(s, "s.lost", row.state.lost, q.p.lost) &&
-		same(s, "s.effects", row.state.effects, q.p.effects) &&
-		same(s, "s.approvedRecovery", row.state.approved_recovery, q.p.approved_recovery)
+	locked := held(s, q.f.parent_fd) or_return
+	if q.p.physical {
+		if !same(s, "outer.lock", q.p.outer, locked) {return false}
+	} else {
+		q.p.held = locked
+	}
+	if !same(s, "last.input", row.last.input, q.last.input) ||
+	   !same(s, "last.result", row.last.result, q.last.result) ||
+	   !compare_binding(s, "last.grant", row.last.grant, q.last.grant) ||
+	   !compare_binding(s, "s.grant", row.state.grant, q.p.grant) ||
+	   !compare_binding(s, "s.review", row.state.review, q.p.review) ||
+	   !same(s, "s.phase", row.state.phase, q.p.phase) ||
+	   !same(s, "s.layout", row.state.layout, q.p.layout) ||
+	   !same(s, "s.now", row.state.now, q.p.now) ||
+	   !same(s, "s.held", row.state.held, q.p.held) ||
+	   !same(s, "s.spent", row.state.spent, q.p.spent) ||
+	   !same(s, "s.reply", row.state.reply, q.p.reply) ||
+	   !same(s, "s.lost", row.state.lost, q.p.lost) ||
+	   !same(s, "s.effects", row.state.effects, q.p.effects) ||
+	   !same(s, "s.approvedRecovery", row.state.approved_recovery, q.p.approved_recovery) {return false}
+	if q.history == .Historical {return true}
+	return compare_reviewed(s, row, q)
+}
+
+@(private)
+compare_reviewed :: proc(s: Site, row: Row, q: ^Session) -> bool {
+	want, got := row.state, q.p
+	return same(s, "dispatched", row.dispatched, q.dispatched) &&
+		same(s, "last.actor", row.last.actor, q.last.actor) &&
+		same(s, "last.primary", row.last.primary, q.last.primary) &&
+		same(s, "last.cleanup", row.last.cleanup, q.last.cleanup) &&
+		same(s, "last.publication", row.last.publication, q.last.publication) &&
+		same(s, "s.physical", want.physical, got.physical) &&
+		same(s, "s.outer", want.outer, got.outer) &&
+		same(s, "s.checked", want.checked, got.checked) &&
+		same(s, "s.acceptedAt", want.accepted_at, got.accepted_at) &&
+		same(s, "s.snapshotAt", want.snapshot_at, got.snapshot_at) &&
+		same(s, "s.grantAt", want.grant_at, got.grant_at) &&
+		same(s, "s.attempts", want.attempts, got.attempts) &&
+		same(s, "s.acquisitions", want.acquisitions, got.acquisitions) &&
+		same(s, "s.releases", want.releases, got.releases) &&
+		same(s, "s.journal", want.journal, got.journal) &&
+		same(s, "s.receipt", want.receipt, got.receipt) &&
+		same(s, "s.inodeChanges", want.inode_changes, got.inode_changes)
 }
 
 @(private)
@@ -594,9 +644,9 @@ compare_binding :: proc(s: Site, name: string, a, b: Binding) -> bool {
 
 @(private)
 dispatch :: proc(s: Site, q: ^Session, i: Input) -> bool {
-	actual := Event{input = i, grant = q.p.grant}
+	actual := Event{input = i, grant = q.p.grant, publication = .Unchanged}
 	phase := q.p.phase
-	if i.op != .clock && i.time < q.p.now {
+	if i.op != .clock && !q.p.physical && i.time < q.p.now {
 		return fail(s, "last.time", "monotonic action input", i.time)
 	}
 	switch i.op {
@@ -616,7 +666,34 @@ dispatch :: proc(s: Site, q: ^Session, i: Input) -> bool {
 		if phase != .Initial || i.time != q.p.now {return fail(s, "last.preview", "initial preview", i)}
 		actual.result = preview(s, q, i.verb) or_return
 		actual.grant = q.p.review
+	case .outerAcquire, .outerRelease:
+		releasing := i.op == .outerRelease
+		if !q.p.physical || q.p.outer != releasing || q.p.held || i.time != q.p.now ||
+		   phase != (.Done if releasing else .Preview) {
+			return fail(s, "outer.action", "physical outer lease transition", i)
+		}
+		if flock(i32(q.f.parent_fd), 8 if releasing else 2 | 4) != 0 {
+			return fail(s, "outer.flock", "successful outer lease transition", posix.errno())
+		}
+		q.p.outer = !releasing
+		actual.result = .Released if releasing else .Held
+		if !releasing {actual.grant = q.p.review}
+	case .validateWire:
+		return fail(s, "wire.validation", "launcher ticket predicate with actual ordered argv",
+			"read_ticket is private to the delivery command")
+	case .sampleGrant:
+		return fail(s, "grant.sample", "actual installer grant sample under custody",
+			"install_grant_matches is private and does not expose its raw sample")
+	case .acquireConflict, .consumeConflict:
+		return fail(s, "competitor.custody", "competing apply inside the same held installer lease",
+			"public apply acquires and releases in one call")
+	case .publishReceipt:
+		return fail(s, "receipt.publication", "receipt cut of the same installer invocation",
+			"public apply returns after publication and cleanup")
 	case .acquire:
+		if q.p.physical {
+			return fail(s, "installer.acquire", "installer lease after native wire validation", "wire validation unavailable")
+		}
 		if phase != .Preview {return fail(s, "last.acquire", Phase.Preview, phase)}
 		if i.fault != .conflict && flock(i32(q.f.parent_fd), 2 | 4) != 0 {
 			return fail(s, "custody.acquire", "exclusive run lock", posix.errno())
@@ -625,6 +702,11 @@ dispatch :: proc(s: Site, q: ^Session, i: Input) -> bool {
 		if !ok {return false}
 		actual.result, actual.grant = result, submitted
 		q.p.grant, q.p.layout, q.p.now = submitted, i.fault, i.time
+		if i.fault != .conflict {
+			q.p.acquisitions += 1
+			q.p.snapshot_at = i.time
+		}
+		if result == .Allow || result == .Complete {q.p.accepted_at = i.time}
 		q.p.phase = .Denied
 		#partial switch result {
 		case .Allow: q.p.phase = .Lease
@@ -655,6 +737,8 @@ dispatch :: proc(s: Site, q: ^Session, i: Input) -> bool {
 		}
 		q.p.now, q.p.reply, q.p.lost = i.time, actual.result == .Positive, i.fault == .lost
 		q.p.phase = .Positive if q.p.reply else .Denied
+		if q.p.reply {q.p.accepted_at = i.time}
+		if !q.p.reply {actual.primary = .Authority}
 	case .effect:
 		if phase != .Positive {return fail(s, "last.effect", Phase.Positive, phase)}
 		result, submitted, ok := decide(s, q, i, q.ticket, q.argv)
@@ -675,6 +759,7 @@ dispatch :: proc(s: Site, q: ^Session, i: Input) -> bool {
 			return fail(s, "custody.release", "released run lock", posix.errno())
 		}
 		actual.result, q.p.phase = .Released, .Done
+		q.p.releases += 1
 	}
 	q.last = actual
 	return true

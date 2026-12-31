@@ -9,6 +9,7 @@ import "core:mem/virtual"
 import "core:os"
 import "core:reflect"
 import "core:strconv"
+import dd "../../../../odin/desktopdelivery"
 
 @(private)
 Site :: struct {path: string, step: int}
@@ -31,14 +32,17 @@ Verb :: enum {Upgrade, Rollback, Recover, Complete, Install}
 Fault :: enum {
 	exact, argv, caller, run, nonce, unverified, root, verb, sequence, source, pin,
 	desired, transaction, review, conflict, incompatible, interrupted, fenced, aliased,
-	foreign_tree, positive, negative, lost, regressed,
+	foreign_tree, positive, negative, lost, regressed, peer, wire,
 }
 @(private)
-Op :: enum {init, preview, acquire, consume, reply, effect, clock, release}
+Op :: enum {
+	init, preview, acquire, consume, reply, effect, clock, release, outerAcquire,
+	validateWire, acquireConflict, consumeConflict, sampleGrant, publishReceipt, outerRelease,
+}
 @(private)
 Result :: enum {
 	None, Preview, Complete, Allow, Busy, Recovery_Required, Stale, Unauthorized,
-	Mismatch, Attempted, Spent, Positive, Applied, Released, Malformed, Invalid,
+	Mismatch, Attempted, Spent, Positive, Applied, Released, Malformed, Invalid, Held, Validated, Published,
 }
 @(private)
 Phase :: enum {Initial, Preview, Lease, ReadOnly, Done, Denied, Attempt, Positive, Applied}
@@ -51,9 +55,26 @@ Binding :: struct {
 }
 
 @(private)
-Input :: struct {op: Op, fault: Fault, time: u64, verb: Verb}
+Argv :: [3][2]u8
+
 @(private)
-Event :: struct {input: Input, grant: Binding, result: Result}
+ORIGINAL_ARGV :: Argv{{'u', 'p'}, {'A', 0}, {'B', 0}}
+@(private)
+CHANGED_ARGV :: Argv{{'u', 'p'}, {'B', 0}, {'A', 0}}
+
+@(private)
+Input :: struct {op: Op, fault: Fault, time: u64, verb: Verb, argv: Argv}
+@(private)
+Actor :: enum {Holder, Competitor}
+@(private)
+Event :: struct {
+	input: Input,
+	grant: Binding,
+	result: Result,
+	actor: Actor,
+	primary, cleanup: dd.Error,
+	publication: dd.Publication,
+}
 @(private)
 Projection :: struct {
 	phase: Phase,
@@ -61,9 +82,14 @@ Projection :: struct {
 	layout: Fault,
 	now, effects: u64,
 	held, spent, reply, lost, approved_recovery: bool,
+	physical, outer, checked: bool,
+	accepted_at, snapshot_at, grant_at: u64,
+	attempts, acquisitions, releases, journal, receipt, inode_changes: u64,
 }
 @(private)
-Row :: struct {last: Event, state: Projection}
+Row :: struct {last: Event, state: Projection, dispatched: bool}
+@(private)
+History :: enum {Historical, Reviewed}
 
 @(private)
 DEADLINE :: 800_000_000_000
@@ -99,7 +125,12 @@ enum_field :: proc(s: Site, o: json.Object, key: string, $T: typeid) -> (decoded
 
 @(private)
 natural :: proc(s: Site, o: json.Object, key: string, lo, hi: u64) -> (decoded: u64, success: bool) {
-	wrap := object(s, key, o[key], 1) or_return
+	return natural_value(s, key, o[key], lo, hi)
+}
+
+@(private)
+natural_value :: proc(s: Site, key: string, value: json.Value, lo, hi: u64) -> (decoded: u64, success: bool) {
+	wrap := object(s, key, value, 1) or_return
 	v := field(s, wrap, "#bigint", json.String) or_return
 	n, ok := strconv.parse_u64(v, 10)
 	buf: [24]u8
@@ -131,13 +162,15 @@ binding :: proc(s: Site, name: string, v: json.Value) -> (decoded: Binding, succ
 @(private)
 valid_input :: proc(i: Input) -> bool {
 	switch i.op {
-	case .init, .release: return i.fault == .exact
+	case .init, .release, .outerAcquire, .outerRelease, .sampleGrant, .publishReceipt: return i.fault == .exact
 	case .preview: return i.fault == .exact && i.verb != .Install
 	case .acquire: return i.fault <= .foreign_tree
 	case .consume: return i.fault == .exact || i.fault == .review || i.fault == .conflict
 	case .reply: return i.fault >= .positive && i.fault <= .lost
 	case .effect: return i.fault == .exact || i.fault == .root || i.fault == .foreign_tree
 	case .clock: return i.fault == .regressed
+	case .acquireConflict, .consumeConflict: return i.fault == .conflict
+	case .validateWire: return i.fault == .exact || i.fault == .peer || i.fault == .wire
 	}
 	return false
 }
@@ -145,19 +178,48 @@ valid_input :: proc(i: Input) -> bool {
 @(private)
 valid_time :: proc(t: u64) -> bool {
 	switch t {
-	case 0, LIVE-1, LIVE, DEADLINE-1, DEADLINE, DEADLINE+1: return true
+	case 0, LIVE-1, LIVE, LIVE+1, DEADLINE-1, DEADLINE, DEADLINE+1: return true
 	}
 	return false
 }
 
 @(private)
-decode_row :: proc(s: Site, v: json.Value) -> (decoded: Row, success: bool) {
-	o := object(s, "row", v, 3) or_return
+decode_argv :: proc(s: Site, l: json.Object, op: Op) -> (decoded: Argv, success: bool) {
+	items := field(s, l, "argv", json.Array) or_return
+	if op != .validateWire {
+		return {}, same(s, "last.argv.length", 0, len(items))
+	}
+	if !same(s, "last.argv.length", 3, len(items)) {return {}, false}
+	argv: Argv
+	for item, n in items {
+		part, ok := item.(json.Array)
+		if !ok || len(part) != (2 if n == 0 else 1) {
+			return {}, fail(s, "last.argv.member", "two-byte verb and one-byte operands", item)
+		}
+		for value, b in part {
+			byte_value := natural_value(s, "last.argv.byte", value, 0, 255) or_return
+			argv[n][b] = u8(byte_value)
+		}
+	}
+	if argv != ORIGINAL_ARGV && argv != CHANGED_ARGV {
+		return {}, fail(s, "last.argv", "reviewed ordered byte vectors", argv)
+	}
+	fault := enum_field(s, l, "fault", Fault) or_return
+	if fault != .exact && argv != ORIGINAL_ARGV {
+		return {}, fail(s, "last.argv", ORIGINAL_ARGV, argv)
+	}
+	return argv, true
+}
+
+@(private)
+decode_row :: proc(s: Site, v: json.Value, history: History) -> (decoded: Row, success: bool) {
+	reviewed := history == .Reviewed
+	o := object(s, "row", v, 4 if reviewed else 3) or_return
 	meta := object(s, "row.#meta", o["#meta"], 1) or_return
 	index := field(s, meta, "index", json.Integer) or_return
 	if !same(s, "row.#meta.index", i128(s.step), i128(index)) {return {}, false}
-	l := object(s, "last", o["last"], 5) or_return
-	p := object(s, "s", o["s"], 11) or_return
+	l := object(s, "last", o["last"], 10 if reviewed else 5) or_return
+	p := object(s, "s", o["s"], 23 if reviewed else 11) or_return
 	last_grant := binding(s, "last.grant", l["grant"]) or_return
 	i := Input{
 		op = enum_field(s, l, "op", Op) or_return,
@@ -167,11 +229,13 @@ decode_row :: proc(s: Site, v: json.Value) -> (decoded: Row, success: bool) {
 	// The preview action has exactly one argument. Every other binding is an
 	// observation of the session or of a fault applied to its submitted grant.
 	if i.op == .preview {i.verb = last_grant.verb}
-	if !valid_input(i) || (s.step == 0) != (i.op == .init) || !valid_time(i.time) {
+	if reviewed {i.argv = decode_argv(s, l, i.op) or_return}
+	if !valid_input(i) || (s.step == 0) != (i.op == .init) || !valid_time(i.time) ||
+	   (!reviewed && (i.op > .release || i.time == LIVE+1)) {
 		return {}, fail(s, "last.input", "approval action with a valid input", i)
 	}
-	return {
-		last = {i, last_grant, enum_field(s, l, "result", Result) or_return},
+	row := Row{
+		last = {input = i, grant = last_grant, result = enum_field(s, l, "result", Result) or_return},
 		state = {
 			phase = enum_field(s, p, "phase", Phase) or_return,
 			review = binding(s, "s.review", p["review"]) or_return,
@@ -185,11 +249,31 @@ decode_row :: proc(s: Site, v: json.Value) -> (decoded: Row, success: bool) {
 			lost = bool(field(s, p, "lost", json.Boolean) or_return),
 			approved_recovery = bool(field(s, p, "approvedRecovery", json.Boolean) or_return),
 		},
-	}, true
+	}
+	if reviewed {
+		row.dispatched = bool(field(s, o, "dispatched", json.Boolean) or_return)
+		row.last.actor = enum_field(s, l, "actor", Actor) or_return
+		row.last.primary = enum_field(s, l, "primary", dd.Error) or_return
+		row.last.cleanup = enum_field(s, l, "cleanup", dd.Error) or_return
+		row.last.publication = enum_field(s, l, "publication", dd.Publication) or_return
+		row.state.physical = bool(field(s, p, "physical", json.Boolean) or_return)
+		row.state.outer = bool(field(s, p, "outer", json.Boolean) or_return)
+		row.state.checked = bool(field(s, p, "checked", json.Boolean) or_return)
+		row.state.accepted_at = natural(s, p, "acceptedAt", 0, DEADLINE+1) or_return
+		row.state.snapshot_at = natural(s, p, "snapshotAt", 0, DEADLINE+1) or_return
+		row.state.grant_at = natural(s, p, "grantAt", 0, DEADLINE+1) or_return
+		row.state.attempts = natural(s, p, "attempts", 0, 1) or_return
+		row.state.acquisitions = natural(s, p, "acquisitions", 0, 1) or_return
+		row.state.releases = natural(s, p, "releases", 0, 1) or_return
+		row.state.journal = natural(s, p, "journal", 0, 1) or_return
+		row.state.receipt = natural(s, p, "receipt", 0, 1) or_return
+		row.state.inode_changes = natural(s, p, "inodeChanges", 0, 1) or_return
+	}
+	return row, true
 }
 
 @(private)
-decode_root :: proc(s: Site, v: json.Value) -> (decoded: json.Array, success: bool) {
+decode_root :: proc(s: Site, v: json.Value, history: ^History) -> (decoded: json.Array, success: bool) {
 	o := object(s, "trace", v, 3) or_return
 	meta := object(s, "#meta", o["#meta"], 6) or_return
 	format := field(s, meta, "format", json.String) or_return
@@ -202,12 +286,21 @@ decode_root :: proc(s: Site, v: json.Value) -> (decoded: json.Array, success: bo
 	   !same(s, "#meta.source", "tests/deskproof/approval.qnt", string(source)) ||
 	   !same(s, "#meta.status", "ok", string(status)) {return nil, false}
 	vars := field(s, o, "vars", json.Array) or_return
-	if len(vars) != 2 {return nil, fail(s, "vars", "[last,s] in either order", vars)}
-	a, a_ok := vars[0].(json.String)
-	b, b_ok := vars[1].(json.String)
-	if !a_ok || !b_ok || !((a == "last" && b == "s") || (a == "s" && b == "last")) {
-		return nil, fail(s, "vars", "[last,s] in either order", vars)
+	seen: bit_set[enum {Last, State, Dispatch}]
+	for value in vars {
+		name, ok := value.(json.String)
+		if !ok {return nil, fail(s, "vars", "variable names", value)}
+		old := seen
+		switch name {
+		case "last": seen += {.Last}
+		case "s": seen += {.State}
+		case "dispatched": seen += {.Dispatch}
+		case: return nil, fail(s, "vars", "approval variables", name)
+		}
+		if seen == old {return nil, fail(s, "vars", "unique variables", name)}
 	}
+	if !({.Last, .State} <= seen) {return nil, fail(s, "vars", "last and s", vars)}
+	history^ = .Reviewed if .Dispatch in seen else .Historical
 	items := field(s, o, "states", json.Array) or_return
 	if len(items) == 0 {return nil, fail(s, "states.length", "at least init", 0)}
 	return items, true
@@ -236,13 +329,14 @@ check_bytes :: proc(path: string, data: []byte, allocator: mem.Allocator) -> boo
 	root, err := json.parse(data, .JSON, true, allocator)
 	if err != nil {return fail(s, "JSON", json.Error.None, err)}
 	defer json.destroy_value(root, allocator)
-	items := decode_root(s, root) or_return
+	history: History
+	items := decode_root(s, root, &history) or_return
 	rows, alloc_err := make([]Row, len(items), allocator)
 	if alloc_err != nil {return fail(s, "states.allocate", "allocated rows", alloc_err)}
 	defer delete(rows, allocator)
 	for item, n in items {
 		s.step = n
-		rows[n] = decode_row(s, item) or_return
+		rows[n] = decode_row(s, item, history) or_return
 	}
-	return replay(path, rows)
+	return replay(path, rows, history)
 }

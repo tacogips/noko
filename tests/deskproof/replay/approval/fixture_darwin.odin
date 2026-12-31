@@ -33,6 +33,7 @@ Fixture :: struct {
 	acquires, releases, consumes: int,
 	last_nonce: dd.ID,
 	attempt: ^Attempt,
+	consume_probe: proc(^Fixture, dd.Grant) -> dd.Error,
 	stop_from: dd.Root_ID,
 }
 
@@ -172,6 +173,7 @@ fixture_consume :: proc(user: rawptr, g: dd.Grant) -> dd.Error {
 	f.last_nonce = g.nonce
 	f.consumes += 1
 	if f.attempt != nil {return observe_consume(f.attempt, g)}
+	if f.consume_probe != nil {return f.consume_probe(f, g)}
 	if f.refuse_consume {return .Authority}
 	return .None
 }
