@@ -438,7 +438,11 @@ def denied_writes(j):
         os.link(held, path)
         j.run(72, grant, snapshot=snapshot, expected="denied")
     finally:
+        # rename(2) is a no-op when both names already point at the same
+        # inode. Drop the test link before restoring the approved file.
+        path.unlink(missing_ok=True)
         os.replace(held, path)
+    assert path.stat().st_nlink == 1 and not held.exists()
     assert j.count() == (before, oauth)
     j.status(op, approval, account="reader", expected="denied")
     j.status("document_create", approval, expected="denied")
