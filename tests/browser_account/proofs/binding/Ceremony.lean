@@ -339,7 +339,7 @@ private theorem taken_state_I {p q : State} {i : Input}
   apply install_work_I hq running
   simp only [workInvariant]
   rw [ite_eq_right (show "taken" ≠ "idle" by simp)]
-  exact ⟨hid, kind, inc, used, Or.inl ⟨Or.inl rfl, fresh⟩, by simp⟩
+  exact ⟨hid, kind, inc, used, Or.inl ⟨Or.inl True.intro, fresh⟩, by simp⟩
 
 private theorem take_decision_good {p : State} {i : Input}
     (hp : I p) (running : Running p) (op : i.op = "take") (seen : observesOwner i)
@@ -475,7 +475,7 @@ private theorem checked_state_I {p : State} (hp : I p) (running : Running p)
   apply install_work_I hp running
   simp only [workInvariant]
   rw [ite_eq_right (show "checked" ≠ "idle" by simp)]
-  exact ⟨id, kind, inc, used, Or.inl ⟨Or.inr rfl, fresh⟩, by simp⟩
+  exact ⟨id, kind, inc, used, Or.inl ⟨Or.inr True.intro, fresh⟩, by simp⟩
 
 private theorem verify_decision_good {p : State} {i : Input}
     (hp : I p) (running : Running p) (op : i.op = "verify") (taken : p.work.phase = "taken")
