@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Gate for the loopback web host (`noko serve`), run by `verify:web-bootstrap`.
 
-Run through `.raven/raven builds run` so RAVEN_RUN_DIR names private scratch.
+Run through `.raven/raven builds run` so RAVEN_RUN_DIR names gate scratch.
+CLI acceptance uses a separate private run directory under ODIN_BUILD_ROOT.
 Stages: package boundaries, private import probe, public consumer, Lean proof,
 counted native tests, Quint witnesses and invariant, production replay with
 targeted mutants, and real CLI acceptance. Every stage is a foreground command
@@ -9,11 +10,13 @@ with a complete log. Each package's test binary is built once per mode and its
 tests are selected at run time. A replay counts only the traces and vectors it
 compared, and a mutant counts only by its own first divergence.
 """
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -453,6 +456,31 @@ def journey_record(modes):
     return "\n".join(["ok harness controls", *(f"ok {mode} {case}" for mode in modes for case in CLI_CASES)])
 
 
+@contextmanager
+def cli_fixtures():
+    """Own the CLI fixture tree until all synthetic homes and children are done."""
+    try:
+        resolved = subprocess.run(["python3", "-B", "scripts/odin_paths.py"], cwd=ROOT,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if resolved.returncode:
+            raise OSError(resolved.stderr.strip() or f"odin_paths.py exited {resolved.returncode}")
+        parent = Path(resolved.stdout.removesuffix("\n"))
+        # Service-key custody checks every ancestor below /, even above the 0700 run.
+        for directory in (parent, *parent.parents[:-1]):
+            entry = directory.lstat()
+            if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid not in (0, os.geteuid())
+                    or entry.st_mode & 0o022):
+                raise OSError(f"unsafe directory {directory} (uid {entry.st_uid}, "
+                              f"mode {stat.S_IMODE(entry.st_mode):04o})")
+        run_dir = tempfile.TemporaryDirectory(prefix="run.", dir=parent)
+    except OSError as error:
+        sys.exit(f"CLI fixtures require an ODIN_BUILD_ROOT with trusted, non-group/other-writable "
+                 f"ancestors: {error}")
+
+    with run_dir as directory:
+        yield Path(directory)
+
+
 def web_rows(proof):
     return [",".join(row) for row in re.findall(r"^#guard (\w+) (\d+) (\d+) (\d+) == (true|false)$", proof, re.M)]
 
@@ -773,10 +801,9 @@ def main():
                              "-vet-packages:main,operator,webcli,webhost,webconfig,localweb", option,
                              f"-out:{work}/{mode}/noko"])
         binaries.append(work / mode / "noko")
-    fixtures = work / "cli"
-    fixtures.mkdir()
-    print(run("cli", ["python", "-B", "tests/local_web/cli.py", fixtures, *binaries],
-              record=journey_record(MODES)), end="")
+    with cli_fixtures() as fixtures:
+        print(run("cli", ["python", "-B", "tests/local_web/cli.py", fixtures, *binaries],
+                  record=journey_record(MODES)), end="")
     print("web-bootstrap gate ok; logs", logs)
 
 
