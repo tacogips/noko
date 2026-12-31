@@ -362,25 +362,7 @@ release_decode_evidence :: proc(bytes: []u8, workspace: dd.Root_ID, pin: dd.Bund
 release_open_stage :: proc(workspace: ^Workspace, e: ^Release_Source_Expected,
                             r: ^Release_Source_Read, creation: ^Stage_Creation,
                             allocator: mem.Allocator) -> ([]u8, dd.Error) {
-	fd, manifest, outcome := open_staged(workspace, e.bundle, allocator)
-	r.cleanup = first_error(r.cleanup, outcome.cleanup)
-	if outcome.primary != .None || r.cleanup != .None {
-		if fd >= 0 && posix.close(fd) != .OK do r.cleanup = .IO
-		if manifest != nil do delete(manifest, allocator)
-		return nil, outcome.primary
-	}
-	held, ok := verify_install_node(r.stage_box.parent, release_node_leaf(&r.stage_box), fd, r.stage_box.mode, e.workspace.id.device)
-	err := dd.Error.Identity
-	if ok && same_node(held, r.stage_box.node) {
-		err = release_readback(&r.bundle_record, manifest)
-		if err == .None do err = verify_stage_tree(fd, dd.BUNDLE_NAME, e.workspace.id.device, creation, &r.cleanup)
-	}
-	if posix.close(fd) != .OK do r.cleanup = .IO
-	if err != .None || r.cleanup != .None {
-		delete(manifest, allocator)
-		return nil, err
-	}
-	return manifest, .None
+	return release_open_stage_impl(workspace, e, r, creation, allocator, nil, false, release_revalidation_close)
 }
 
 @(private = "file")
@@ -398,43 +380,7 @@ release_member_content :: proc(kind: dd.Member_Kind, bytes: []u8, bundle: ^dd.Bu
 release_revalidate :: proc(r: ^Release_Source_Read, e: ^Release_Source_Expected, creation: ^Stage_Creation,
                             build_bytes, manifest, evidence: []u8, out: ^Release_Source,
                             lease: Release_Source_Lease) -> dd.Error {
-	if err := release_box_names(r); err != .None || r.cleanup != .None do return err
-	if err := release_reopen(&r.build_record, build_bytes, &r.cleanup); err != .None || r.cleanup != .None do return err
-	if err := release_reopen(&r.bundle_record, manifest, &r.cleanup); err != .None || r.cleanup != .None do return err
-
-	// Reload the named evidence and verify both its bytes and every creation
-	// pin before the final walk. Retain the initial descriptor until cleanup.
-	node: Release_Source_Node
-	err := release_open_node(&node, r.evidence.parent, release_node_leaf(&r.evidence), r.evidence.mode,
-	                         e.workspace.id.device, &r.cleanup)
-	if err != .None do return err
-	reloaded: [STAGE_METADATA_SIZE]u8
-	if !same_node(node.node, r.evidence.node) || !release_node_current(&r.evidence) ||
-	   node.node.stat.st_size != len(reloaded) {
-		err = .Identity
-	} else {
-		err = read_exact(node.fd, reloaded[:], 0)
-		if err == .None {
-			pins, parsed := release_decode_evidence(reloaded[:], e.workspace.id, e.bundle)
-			if parsed != .None || pins != creation^ || !slice.equal(reloaded[:], evidence) ||
-			   !release_node_current(&node) {err = .Identity}
-		}
-	}
-	release_close_node(&node, &r.cleanup)
-	if err != .None || r.cleanup != .None do return err
-
-	for part, i in install_layout {
-		if part.kind == .Directory do continue
-		if err = release_reopen(&r.app[i+1], out.files[i], &r.cleanup); err != .None || r.cleanup != .None do return err
-		if part.kind == .Executable {
-			if err = release_reopen(&r.images[part.role], out.files[i], &r.cleanup); err != .None do return err
-		}
-		if r.cleanup != .None do return .None
-	}
-	err = verify_stage_tree(r.stage_box.fd, dd.BUNDLE_NAME, e.workspace.id.device, creation, &r.cleanup)
-	if err != .None || r.cleanup != .None do return err
-	if err = lease.current(lease.data); err != .None do return err
-	return release_nodes_current(r)
+	return release_revalidate_impl(r, e, creation, build_bytes, manifest, evidence, out, lease, nil, false, release_revalidation_close)
 }
 
 @(private = "file")
