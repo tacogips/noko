@@ -8,6 +8,6 @@ run_case googlemarketing-probe driver_probe googlemarketing-driver "$suite/googl
 googlemarketing_cli() {
     build_once googlemarketing-driver "$suite/googlemarketing/driver" &&
         logged "$case_name" clean_env "$python" -B "$suite/googlemarketing/cli_probe.py" \
-            "$cli" "$bin/googlemarketing-driver" --work-root "$run"
+            "$cli" "$built" --work-root "$run"
 }
 run_case googlemarketing-cli googlemarketing_cli

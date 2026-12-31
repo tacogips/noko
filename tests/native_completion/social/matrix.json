@@ -1,0 +1,275 @@
+{
+  "cases": {
+    "cli-units": {
+      "source": "odin/cmd/noko",
+      "names": [
+        "main.social_cli_routes_saved_x_preview_and_foreground_meta_broker",
+        "main.social_workflow_cli_selects_registered_head_before_preview",
+        "main.social_workflow_cli_refuses_preview_overrides_and_wrong_arms"
+      ],
+      "flags": [
+        "-vet-packages:main"
+      ]
+    },
+    "plan-units": {
+      "source": "odin/flowplan",
+      "names": [
+        "flowplan.native_x_saved_post_ids_borrow_owned_plan_storage",
+        "flowplan.native_social_saved_arm_owns_operands_and_round_trips",
+        "flowplan.native_social_saved_schema_refuses_duplicate_unknown_and_reused_sources",
+        "flowplan.native_social_saved_compile_releases_each_failed_allocation"
+      ],
+      "flags": []
+    },
+    "host-units": {
+      "source": "odin/runhost",
+      "names": [
+        "runhost.native_social_file_grants_follow_the_selected_family_root",
+        "runhost.native_social_catalog_dispatch_resume_and_lost_reply",
+        "runhost.native_social_all_family_selectors_use_the_closed_arm",
+        "runhost.native_social_selectors_refuse_mixed_and_surplus_argv"
+      ],
+      "flags": []
+    },
+    "claims-units": {
+      "source": "odin/connectors/soceffects",
+      "names": [
+        "soc_effects.saved_binding_inspects_unused_and_consumed_approval",
+        "soc_effects.meta_review_recovers_exact_anchor_and_allows_one_successor",
+        "soc_effects.meta_review_never_adjudicates_durable_unsent",
+        "soc_effects.instagram_locked_inspection_rejects_invalid_receipt",
+        "soc_effects.attempt_projection_matches_independent_framing",
+        "soc_effects.meta_review_binds_unknown_receipt_and_reopens_verified_effect",
+        "soc_effects.meta_review_preserves_direct_receipt_and_status_format",
+        "soc_effects.x_processing_status_folds_only_verified_receipt_parented_resolution",
+        "soc_effects.x_processing_reopen_rejects_wrong_resolution_and_keeps_terminal_semantics",
+        "soc_effects.x_processing_recovery_charges_status_budget_before_dial",
+        "soc_effects.x_processing_preserves_v1_claim_parented_stop_on_resolution"
+      ],
+      "flags": []
+    },
+    "claims-probe": {
+      "driver": "soceffects-driver",
+      "source": "tests/soceffects/driver",
+      "flags": []
+    },
+    "registry-units": {
+      "source": "odin/connectors/registry",
+      "names": [
+        "connector_registry.shipped_table_is_valid",
+        "connector_registry.bad_tables_grant_nothing"
+      ],
+      "flags": []
+    },
+    "auth-units": {
+      "source": "tests/socialauth",
+      "names": [
+        "socialauth_consumer.google_loopback_and_private_token_inspection",
+        "socialauth_consumer.google_role_codes_are_disjoint",
+        "socialauth_consumer.eight_bound_auth_journeys",
+        "socialauth_consumer.refresh_replacement_and_index_fences",
+        "socialauth_consumer.canonical_policy_and_cli_preflight"
+      ],
+      "flags": []
+    },
+    "consumer-units": {
+      "source": "tests/socialnative/consumer",
+      "names": [
+        "socialnative_consumer.social_projection_joins_the_production_registry",
+        "socialnative_consumer.social_discovery_excludes_aliases_and_schema_only_names"
+      ],
+      "flags": []
+    },
+    "frozen-discovery": {},
+    "x-probe": {
+      "driver": "x-driver",
+      "source": "tests/socialnative/x/driver",
+      "flags": []
+    },
+    "x-processing-tls": {
+      "source": "odin/connectors/soceffects",
+      "names": [
+        "soc_effects.x_processing_tls_sends_suffix_only_after_live_resolution"
+      ],
+      "flags": [
+        "-define:NOKO_X_PROCESSING_TLS_TEST=true"
+      ]
+    },
+    "x-reader-units": {
+      "source": "odin/connectors/x/reader_probe",
+      "names": [
+        "reader_probe.reader_probe_installs_and_binds_reader_policy"
+      ],
+      "flags": []
+    },
+    "x-reader-probe": {
+      "driver": "x-reader-driver",
+      "source": "odin/connectors/x/reader_probe",
+      "flags": []
+    },
+    "youtube-probe": {
+      "driver": "youtube-driver",
+      "source": "tests/socialnative/youtube",
+      "flags": []
+    },
+    "thread-units": {
+      "source": "tests/socialnative/thread/spec",
+      "names": [
+        "thread_spec_test.intents_keep_parameter_order_and_escape_plus",
+        "thread_spec_test.reader_paths_and_bounds",
+        "thread_spec_test.creation_form_checks_ranges_and_secondary_rights",
+        "thread_spec_test.protected_pkce_and_raw_webhook_verification"
+      ],
+      "flags": []
+    },
+    "thread-probe": {
+      "driver": "thread-driver",
+      "source": "tests/socialnative/thread/driver",
+      "flags": []
+    },
+    "thread-cli": {},
+    "thread-refusals": {},
+    "instagram-units": {
+      "source": "tests/socialnative/instagram",
+      "names": [
+        "instagram_test.instagram_specs_examples_and_grants",
+        "instagram_test.instagram_nested_graph_queries",
+        "instagram_test.instagram_writer_schema_and_scope",
+        "instagram_test.instagram_webhook_raw_body_and_unknown_fields"
+      ],
+      "flags": []
+    },
+    "instagram-saved-units": {
+      "source": "tests/socialnative/instagram/workflow",
+      "names": [
+        "instagram_workflow_test.instagram_saved_read_lowers_and_checks_exact_rights",
+        "instagram_workflow_test.instagram_saved_mutation_checks_file_and_yes",
+        "instagram_workflow_test.instagram_disallows_conflicting_saved_cursor_aliases"
+      ],
+      "flags": []
+    },
+    "instagram-probe": {
+      "driver": "instagram-driver",
+      "source": "tests/socialnative/instagram/peer",
+      "flags": []
+    },
+    "instagram-tls": {
+      "names": [
+        "main.instagram_direct_vocabulary",
+        "main.instagram_private_signed_imports_and_lease",
+        "main.instagram_private_webhook_challenge_and_decode",
+        "main.instagram_private_feature_binding",
+        "main.instagram_private_upload_continuation",
+        "main.instagram_private_upload_range_boundaries"
+      ]
+    },
+    "tiktok-saved-units": {
+      "source": "tests/socialnative/tiktokbusiness/saved",
+      "names": [
+        "tiktokbusiness_saved_test.tiktokbusiness_saved_compiler_lowers_and_checks_assertions",
+        "tiktokbusiness_saved_test.tiktokbusiness_saved_compiler_refuses_duplicate_and_surplus_operands"
+      ],
+      "flags": []
+    },
+    "tiktok-probe": {
+      "driver": "tiktok-driver",
+      "source": "tests/socialnative/tiktokbusiness/driver",
+      "flags": []
+    },
+    "googlemarketing-units": {
+      "source": "tests/socialnative/googlemarketing/driver",
+      "names": [
+        "googlemarketing_fixture.registration_and_scope_inventory"
+      ],
+      "flags": []
+    },
+    "googlemarketing-probe": {
+      "driver": "googlemarketing-driver",
+      "source": "tests/socialnative/googlemarketing/driver",
+      "flags": []
+    },
+    "googlemarketing-cli": {
+      "driver": "googlemarketing-driver",
+      "source": "tests/socialnative/googlemarketing/driver",
+      "flags": []
+    },
+    "googleanalytics-units": {
+      "source": "tests/socialnative/googleanalytics",
+      "names": [
+        "googleanalytics_consumer.googleanalytics_discovery",
+        "googleanalytics_consumer.googleanalytics_wire_and_negative_grammar",
+        "googleanalytics_consumer.googleanalytics_graphql_preflight",
+        "googleanalytics_consumer.googleanalytics_every_discovery_example_is_a_typed_request"
+      ],
+      "flags": []
+    },
+    "googleanalytics-saved-units": {
+      "source": "tests/socialnative/googleanalytics/saved",
+      "names": [
+        "googleanalytics_saved_consumer.googleanalytics_saved_native_and_grant",
+        "googleanalytics_saved_consumer.googleanalytics_saved_literal_refusals"
+      ],
+      "flags": []
+    },
+    "googleanalytics-probe": {
+      "driver": "googleanalytics-driver",
+      "source": "tests/socialnative/googleanalytics/driver",
+      "flags": []
+    },
+    "metamarketing-probe": {
+      "driver": "metamarketing-driver",
+      "source": "tests/socialnative/metamarketing/driver",
+      "flags": []
+    },
+    "service-consumer-units": {
+      "source": "tests/serviceworkflow/consumer",
+      "names": [
+        "serviceworkflow_consumer.service_extension_keeps_exact_ids_examples_and_ordinals",
+        "serviceworkflow_consumer.service_extension_rejects_aliases_and_core_ids"
+      ],
+      "flags": []
+    },
+    "service-discovery": {},
+    "wrike-workflow": {
+      "driver": "service-fixture",
+      "source": "odin/cmd/noko",
+      "flags": [
+        "-vet-packages:main",
+        "-define:RUNHOST_DRIVER=true",
+        "-define:NOKO_WRIKE_OFFLINE=true",
+        "-define:NOKO_RESEND_FIXTURE=true",
+        "-define:DOCUMENT_OCR_OFFLINE_FIXTURE=true"
+      ]
+    },
+    "resend-workflow": {
+      "driver": "service-fixture",
+      "source": "odin/cmd/noko",
+      "flags": [
+        "-vet-packages:main",
+        "-define:RUNHOST_DRIVER=true",
+        "-define:NOKO_WRIKE_OFFLINE=true",
+        "-define:NOKO_RESEND_FIXTURE=true",
+        "-define:DOCUMENT_OCR_OFFLINE_FIXTURE=true"
+      ]
+    },
+    "documentocr-workflow": {
+      "driver": "service-fixture",
+      "source": "odin/cmd/noko",
+      "flags": [
+        "-vet-packages:main",
+        "-define:RUNHOST_DRIVER=true",
+        "-define:NOKO_WRIKE_OFFLINE=true",
+        "-define:NOKO_RESEND_FIXTURE=true",
+        "-define:DOCUMENT_OCR_OFFLINE_FIXTURE=true"
+      ]
+    }
+  },
+  "sha256": {
+    "tests/native_completion/social/105cbf63.json": "a5d47e8d60a255901db3f9d9296f96c398585890f65ebcb622d75bf047ca6fa4",
+    "tests/native_completion/social/inventory.json": "9096ffc146fb570e2879ec7e4be1b74b0f9b86feed9e2a29a37f787450d5e482",
+    "tests/native_completion/services/8d5ef35f.json": "e0b78eb09cab64d94bb0758492bc5b382c01194b74b2fe89a78d8dab5f0914e6",
+    "odin/connectors/x/reader_probe/probe.py": "947283af9f6f69b753d56353b2b36bf4dd953b2a0e83b184ea119015fffb69e7",
+    "odin/connectors/soceffects/processing_tls_fixture.py": "ad92c3e7d5f9dd6353bf46364214d7d04334d801aba6c25e50050898a34ca4a7",
+    "odin/connectors/instagram/tests/offline.py": "b08dec67113063f85ebb55db577c73c0b90bf516c0efedd9f6454a51787b1d5b"
+  }
+}

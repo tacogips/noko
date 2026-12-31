@@ -19,7 +19,12 @@ PY
 logged() (
     label=$1
     shift
+    if [ "$phase" = plan ]; then
+        printf '%s\t%s\n' "$case_name" "$label" >>"$evidence/dispatch.tsv"
+        exit
+    fi
     log="$evidence/logs/$label.log"
+    [ ! -e "$log" ] || exit 1
     status=0
     printf 'Native social %s\n' "$label"
     "$@" </dev/null >"$log" 2>&1 || status=$?
@@ -33,14 +38,23 @@ logged() (
 run_case() {
     case_name=$1
     shift
-    registered="$registered $case_name"
+    if [ "$phase" = plan ]; then
+        case " $registered " in
+            *" $case_name "*) echo "Duplicate social case: $case_name" >&2; exit 1 ;;
+        esac
+        registered="$registered $case_name"
+    fi
     case " $requested " in
         *" $case_name "*) ;;
         *) [ -z "$requested" ] || return 0 ;;
     esac
     work="$run/cases/$case_name"
-    mkdir "$work"
-    mkdir "$work/home" "$work/tmp"
+    if [ "$phase" = plan ]; then
+        printf '%s\n' "$case_name" >>"$evidence/planned-cases"
+        ( "$@" ) || verdict=1
+        return
+    fi
+    mkdir "$work" "$work/home" "$work/tmp"
     if ( "$@" ); then
         status=0
     else
@@ -52,6 +66,8 @@ run_case() {
 
 clean_env() {
     /usr/bin/env -i "PATH=$PATH" "HOME=$work/home" "TMPDIR=$work/tmp" "TMP=$work/tmp" "TEMP=$work/tmp" \
+        "XDG_CONFIG_HOME=$work/home/.config" "XDG_DATA_HOME=$work/home/.local/share" \
+        "XDG_STATE_HOME=$work/home/.local/state" "XDG_CACHE_HOME=$work/home/.cache" \
         LC_ALL=C NO_COLOR=1 OTEL_SDK_DISABLED=true "$@"
 }
 
@@ -67,33 +83,66 @@ unit_fixture() (
     fixture "$@"
 )
 
+build_plan() {
+    # Identical build environment for every consumer. Keep selectors, linker
+    # overrides, provider variables and shell startup files out of the build.
+    /usr/bin/env -i "PATH=$PATH" "HOME=$run/home" "TMPDIR=$run" "TMP=$run" "TEMP=$run" \
+        LC_ALL=C NO_COLOR=1 "$python" -IB "$support/builds.py" "$evidence" "$odin" "$cli" "$worker" "$@"
+}
+
 compile() {
     target=$1
     package=$2
     mode=$3
     shift 3
-    logged "$target-build" odin build "$package" "-o:$mode" -vet -vet-nil-deref \
-        -vet-uninitialized -vet-atomic-access -custom-attribute:raven_checked,raven_wrap \
-        "$@" "-out:$bin/$target"
+    set -- build "$package" "-o:$mode" -debug -vet -vet-nil-deref \
+        -vet-uninitialized -vet-atomic-access -custom-attribute:raven_checked,raven_wrap "$@"
+    if [ "$phase" = plan ]; then
+        build_plan register "$target" "$@" || return
+        built="$bin/$target"
+    else
+        built=$(build_plan use "$target" "$@") || return
+    fi
+}
+
+compile_units() {
+    unit_target=$1
+    shift
+    source=$1
+    shift
+    optimization=$1
+    shift
+    compile "$unit_target" "$source" "$optimization" -build-mode:test \
+        -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 \
+        -define:ODIN_TEST_LOG_STATE_CHANGES=true "$@"
+}
+
+record_selection() {
+    if [ "$phase" = plan ]; then
+        printf '%s\t%s\t%s\n' "$@" >>"$evidence/planned-selections.tsv"
+    else
+        printf '%s\t%s\t%s\n' "$@" >>"$evidence/selections.tsv"
+    fi
 }
 
 units() {
     profile=$1
-    package=$2
+    unit_package=$2
     count=$3
     names=$4
     shift 4
     unit_status=0
     runner="$PWD/tests/native_tests.py"
-    for mode in $check_modes; do
-        target="$case_name-$mode"
-        cwd="$work/$mode"
-        mkdir "$cwd" || return 1
-        if [ "$package" = odin/runhost ]; then mkdir "$cwd/.raven" || return 1; fi
-        if compile "$target" "$package" "$mode" -build-mode:test \
-            -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 \
-            -define:ODIN_TEST_LOG_STATE_CHANGES=true "$@"; then
-            logged "$target" unit_fixture "$cwd" "$profile" "$runner" "$bin/$target" "$count" "$names" || unit_status=1
+    for unit_mode in $check_modes; do
+        target="$case_name-$unit_mode"
+        cwd="$work/$unit_mode"
+        if [ "$phase" = execute ]; then
+            mkdir "$cwd" || return 1
+            if [ "$unit_package" = odin/runhost ]; then mkdir "$cwd/.raven" || return 1; fi
+        fi
+        if compile_units "$target" "$unit_package" "$unit_mode" "$@"; then
+            record_selection "$target" "$count" "$names" || return 1
+            logged "$target" unit_fixture "$cwd" "$profile" "$runner" "$built" "$count" "$names" || unit_status=1
         else
             unit_status=1
         fi
@@ -101,26 +150,24 @@ units() {
     return "$unit_status"
 }
 
-# Probes sharing a driver share its build, including its reported failure.
-build_once() (
+# The plan binds all consumers of a driver to the same recipe and result.
+build_once() {
     artifact=$1
-    package=$2
+    driver_package=$2
     shift 2
-    receipt="$evidence/$artifact-build.status"
-    if [ -f "$receipt" ]; then
-        read -r status <"$receipt" || exit 1
-    else
-        status=0
-        compile "$artifact" "$package" "$check_tool" "$@" || status=$?
-        printf '%s\n' "$status" >"$receipt" || exit 1
-    fi
-    exit "$status"
-)
+    compile "$artifact" "$driver_package" "$check_tool" "$@"
+}
 
 driver_probe() {
-    artifact=$1
-    package=$2
+    driver_label=$1
+    driver_source=$2
     shift 2
-    build_once "$artifact" "$package" &&
-        logged "$case_name" fixture "$loopback" "$@"
+    build_once "$driver_label" "$driver_source" || return
+    # Preserve existing probe signatures, substituting the canonical producer.
+    for arg do
+        shift
+        if [ "$arg" = "$bin/$driver_label" ]; then arg=$built; fi
+        set -- "$@" "$arg"
+    done
+    logged "$case_name" fixture "$loopback" "$@"
 }

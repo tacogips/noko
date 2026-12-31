@@ -12,7 +12,7 @@ service_workflow() {
     build_once service-fixture odin/cmd/noko -vet-packages:main -define:RUNHOST_DRIVER=true \
         -define:NOKO_WRIKE_OFFLINE=true -define:NOKO_RESEND_FIXTURE=true \
         -define:DOCUMENT_OCR_OFFLINE_FIXTURE=true &&
-        logged "$case_name" fixture "$loopback" "$probe" "$bin/service-fixture" "$@"
+        logged "$case_name" fixture "$loopback" "$probe" "$built" "$@"
 }
 
 run_case wrike-workflow service_workflow tests/wrike/workflow.py

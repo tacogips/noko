@@ -1,0 +1,450 @@
+"""Offline controls for the social matrix, build custody and peer dispatch."""
+from collections import Counter
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+SUPPORT = HERE.relative_to(ROOT)
+MATRIX = json.loads((HERE / "matrix.json").read_text())
+X_TLS = "odin/connectors/soceffects/processing_tls_fixture.py"
+X_READER = "odin/connectors/x/reader_probe/probe.py"
+IG_TLS = "odin/connectors/instagram/tests/offline.py"
+X_TEST = "soc_effects.x_processing_tls_sends_suffix_only_after_live_resolution"
+READER_TEST = "reader_probe.reader_probe_installs_and_binds_reader_policy"
+IG_TESTS = (
+    "main.instagram_direct_vocabulary",
+    "main.instagram_private_signed_imports_and_lease",
+    "main.instagram_private_webhook_challenge_and_decode",
+    "main.instagram_private_feature_binding",
+    "main.instagram_private_upload_continuation",
+    "main.instagram_private_upload_range_boundaries",
+)
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+coverage = load("social_coverage", HERE / "coverage.py")
+builds = load("social_builds", HERE / "builds.py")
+instagram = load("social_instagram", HERE / "instagram_tls.py")
+reader = load("reader_probe", ROOT / X_READER)
+
+
+def report(names):
+    lines = [f"Test #{i} {name} changed state to Successful." for i, name in enumerate(names)]
+    count = len(names)
+    summary = ("1 test", "The test was") if count == 1 else (f"{count} tests", "All tests were")
+    return "\n".join([*lines, f"Finished {summary[0]} in 1ms. {summary[1]} successful.", ""])
+
+
+class PeerControls(unittest.TestCase):
+    def test_pinned_inventory_and_real_peer_sources(self):
+        for name, digest in MATRIX["sha256"].items():
+            with self.subTest(name=name):
+                self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), digest)
+
+    def test_reader_redacts_untrusted_child_diagnostics(self):
+        secret = "SYNTHETIC-DO-NOT-FORWARD"
+        for stderr, detail in (
+            ("fixture auth open 12\n", " during auth open (auth.Status 12)"),
+            ("fixture auth login 0", " during auth login (auth.Status 0)"),
+            (f"fixture auth open {secret}", ""),
+            (f"fixture auth open 2\n{secret}", ""),
+            (f"{secret}\nfixture auth open 2", ""),
+            ("fixture auth login 1111", ""),
+            ("fixture auth other 4", ""),
+        ):
+            with self.subTest(stderr=stderr):
+                failure = subprocess.CalledProcessError(1, [secret], output=secret, stderr=stderr)
+                with patch.object(reader.subprocess, "run", side_effect=failure) as run:
+                    with self.assertRaises(AssertionError) as caught:
+                        reader.exercise(secret, secret, secret, SimpleNamespace(server_port=4321))
+                self.assertEqual(str(caught.exception), "reader fixture setup exited 1" + detail)
+                self.assertTrue(caught.exception.__suppress_context__)
+                self.assertEqual(run.call_args.kwargs["timeout"], 15)
+        with patch.object(reader.subprocess, "run", side_effect=subprocess.TimeoutExpired([secret], 15)):
+            with self.assertRaisesRegex(AssertionError, r"^reader fixture setup exceeded 15 seconds$"):
+                reader.exercise(secret, secret, secret, SimpleNamespace(server_port=4321))
+
+    def test_instagram_requires_clean_report_and_peer_exit(self):
+        good = report(IG_TESTS)
+        arguments = ["/private scratch", "/path to/odin", "/path to/python", ",".join(IG_TESTS), "-debug", "-o:none"]
+        for output, status, success in (
+            (good, 0, True), ("", 0, False), (good, 4, False),
+            (good.replace(IG_TESTS[0], "main.unrelated"), 0, False),
+            (good.replace(IG_TESTS[0], IG_TESTS[1]), 0, False),
+            (good.replace("All tests were successful.", "1 test failed."), 0, False),
+        ):
+            with self.subTest(status=status, output=output):
+                done = subprocess.CompletedProcess([], status, output.encode())
+                with patch.object(instagram.subprocess, "run", return_value=done) as run, contextlib.redirect_stdout(io.StringIO()):
+                    if success:
+                        instagram.main(arguments)
+                    else:
+                        with self.assertRaises(instagram.Rejected):
+                            instagram.main(arguments)
+                self.assertEqual(run.call_args.args[0], [
+                    "/path to/python", "-B", IG_TLS, "/private scratch", "/path to/odin",
+                    "-debug", "-o:none", "-define:ODIN_TEST_LOG_STATE_CHANGES=true",
+                ])
+
+
+class BuildControls(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="social builds ")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        (self.root / "bin").mkdir()
+        (self.root / "logs").mkdir()
+        (self.root / "commands.tsv").write_text("command\texit\tlog\n")
+        self.package = self.root / "package"
+        self.package.mkdir()
+        self.recipe = ["build", str(self.package), "-o:none"]
+        self.owner = builds.Builds(self.root, "/fake Odin", "/cli", "/worker")
+        self.inputs = self.root / "prepared.a"
+        self.inputs.write_bytes(b"archive")
+        mock = patch.object(self.owner, "inputs", side_effect=lambda: builds.file_identity(self.inputs))
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def prepare(self):
+        self.owner.register("first", self.recipe)
+        self.owner.register("second", self.recipe)
+        self.owner.seal()
+
+    @staticmethod
+    def successful_build(argv, **_options):
+        output = Path(argv[-1].removeprefix("-out:"))
+        output.write_text("#!/bin/sh\nexit 0\n")
+        output.chmod(0o700)
+        return subprocess.CompletedProcess(argv, 0)
+
+    def test_one_producer_for_exact_recipe_and_distinct_optimization(self):
+        self.owner.register("first", self.recipe)
+        self.owner.register("second", self.recipe)
+        speed = [*self.recipe[:-1], "-o:speed"]
+        self.owner.register("speed", speed)
+        self.owner.seal()
+        with patch.object(builds.subprocess, "run", side_effect=self.successful_build) as compiler, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.owner.use("first", self.recipe), 0)
+            self.assertEqual(self.owner.use("second", self.recipe), 0)
+            self.assertEqual(self.owner.use("speed", speed), 0)
+            self.owner.complete()
+        self.assertEqual(compiler.call_count, 2)
+        self.assertEqual(output.getvalue().splitlines(), [
+            str(self.root / "bin/first"), str(self.root / "bin/first"), str(self.root / "bin/speed"),
+        ])
+
+    def test_failed_or_partial_producer_is_never_retried(self):
+        for exit_code, emit in ((9, True), (0, False), (-signal.SIGTERM, True)):
+            with self.subTest(exit_code=exit_code, emit=emit):
+                # Each subtest models a new invocation with an empty bin and logs.
+                self.owner.plan.unlink(missing_ok=True)
+                (self.root / "logs/first-build.log").unlink(missing_ok=True)
+                self.prepare()
+
+                def fail(argv, **options):
+                    if emit:
+                        self.successful_build(argv, **options)
+                    return subprocess.CompletedProcess(argv, exit_code)
+
+                with patch.object(builds.subprocess, "run", side_effect=fail) as compiler:
+                    self.assertNotEqual(self.owner.use("first", self.recipe), 0)
+                    self.assertNotEqual(self.owner.use("second", self.recipe), 0)
+                self.assertEqual(compiler.call_count, 1)
+                self.assertFalse((self.root / "bin/first").exists())
+                with self.assertRaises(ValueError):
+                    self.owner.complete()
+
+    def test_input_drift_invalidates_restored_inputs_and_published_output(self):
+        self.prepare()
+        with patch.object(builds.subprocess, "run", side_effect=self.successful_build) as compiler:
+            self.assertEqual(self.owner.use("first", self.recipe), 0)
+            original = self.inputs.read_bytes()
+            self.inputs.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "input drift"):
+                self.owner.use("second", self.recipe)
+            self.inputs.write_bytes(original)
+            with self.assertRaisesRegex(ValueError, "already invalidated"):
+                self.owner.complete()
+        self.assertEqual(compiler.call_count, 1)
+
+    def test_replaced_artifact_refused_before_reuse_and_at_completion(self):
+        self.prepare()
+        with patch.object(builds.subprocess, "run", side_effect=self.successful_build):
+            self.assertEqual(self.owner.use("first", self.recipe), 0)
+        output = self.root / "bin/first"
+        backup = output.with_name("same-bytes")
+        shutil.copy2(output, backup)
+        os.replace(backup, output)
+        with self.assertRaisesRegex(ValueError, "executable drift"):
+            self.owner.use("second", self.recipe)
+        with self.assertRaisesRegex(ValueError, "already invalidated"):
+            self.owner.complete()
+
+
+PEERS = (
+    "tests/soceffects/probe.py", "tests/socialnative/x/probe.py", X_READER,
+    "tests/socialnative/youtube/probe.py", "tests/socialnative/thread/thread_probe.py",
+    "tests/socialnative/thread/thread_cli.py", str(SUPPORT / "thread_refusals.py"),
+    "tests/socialnative/instagram/probe.py", "tests/socialnative/tiktokbusiness/probe.py",
+    "tests/socialnative/googlemarketing/probe.py", "tests/socialnative/googlemarketing/cli_probe.py",
+    "tests/socialnative/googleanalytics/googleanalytics_probe.py", "tests/socialnative/metamarketing/probe.py",
+    str(SUPPORT / "frozen.py"), "tests/serviceworkflow/discovery.py",
+    "tests/wrike/workflow.py", "tests/resend/workflow.py", "tests/documentocr/workflow.py",
+    X_TLS, IG_TLS,
+)
+
+
+@unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "macOS Seatbelt required for the actual shell entry")
+class LauncherControls(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="social launcher ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.trace = self.root / "trace.jsonl"
+        self.case_dirs = self.root / "private builds"
+        self.evidence = self.root / "private evidence"
+        self.tools = self.root / "pinned tools"
+        self.tools.mkdir()
+        (self.tools / "python3").symlink_to(sys.executable)
+        self.cli = self.put("pair/noko", "#!/bin/sh\nexit 0\n", executable=True)
+        self.worker = self.put("pair/noko-storage", "#!/bin/sh\nexit 0\n", executable=True)
+        shutil.copytree(HERE, self.root / SUPPORT, ignore=shutil.ignore_patterns("__pycache__"))
+        files = ["tests/native_completion/social.sh", "tests/native_tests.py",
+                 "scripts/check-modes.sh", "scripts/odin_paths.py", *MATRIX["sha256"]]
+        for file in files:
+            self.put(file, (ROOT / file).read_bytes())
+        for entry in MATRIX["cases"].values():
+            if "source" in entry:
+                (self.root / entry["source"]).mkdir(parents=True, exist_ok=True)
+        self.put("vendor/hako/.raven/libhako_sqlite.a", "synthetic SQLite")
+        self.put("vendor/odin-http-client/.raven/tls/http.odin", "synthetic TLS")
+        (self.root / "toolchain/core").mkdir(parents=True)
+        self.put("pinned tools/odin", self.fake_odin(), executable=True)
+        for peer in PEERS:
+            self.peer(peer)
+
+    def put(self, name, contents, executable=False):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents if isinstance(contents, bytes) else contents.encode())
+        if executable:
+            path.chmod(0o700)
+        return path
+
+    def recorder(self):
+        return f"""
+import json, os, sys
+from pathlib import Path
+import signal, subprocess
+def record(kind, argv):
+    with open({str(self.trace)!r}, 'a') as trace:
+        trace.write(json.dumps([kind, argv, os.getcwd(), sorted(os.environ)]) + '\\n')
+"""
+
+    def fake_odin(self, failure=""):
+        binary = ("#!/usr/bin/env python3\n" + self.recorder() + """
+record('native', sys.argv)
+names = sys.argv[1].removeprefix('-tests:').split(',')
+for i, name in enumerate(names):
+    print(f'Test #{i} {name} changed state to Successful.')
+tail = 'test in 1ms. The test was' if len(names) == 1 else 'tests in 1ms. All tests were'
+print(f'Finished {len(names)} {tail} successful.')
+""")
+        return "#!/usr/bin/env python3\n" + self.recorder() + f"""
+if sys.argv[1] == 'root':
+    print({str(self.root / "toolchain")!r})
+    sys.exit(0)
+if sys.argv[1] == 'version':
+    print('recording Odin')
+    sys.exit(0)
+record('compile', sys.argv[1:])
+assert sys.argv[1] == 'build'
+output = Path(next(flag.removeprefix('-out:') for flag in sys.argv if flag.startswith('-out:')))
+output.write_text({binary!r})
+output.chmod(0o700)
+if output.name == 'googlemarketing-driver':
+    {failure or 'pass'}
+"""
+
+    def peer(self, peer, suffix=None):
+        if suffix is None:
+            suffix = ""
+            if peer == X_TLS:
+                suffix = "sys.exit(subprocess.run(sys.argv[1:]).returncode)"
+            if peer == X_READER:
+                suffix = "assert Path('.raven').is_dir()"
+            if peer == IG_TLS:
+                suffix = f"print({report(IG_TESTS)!r}, end='')"
+        body = self.recorder() + f"record({peer!r}, sys.argv)\n" + suffix + "\n"
+        path = self.put(peer, body)
+        # Synthetic scripts can record invocations in the private copy. The
+        # repository's reviewed control pins are independently checked above.
+        if peer in MATRIX["sha256"]:
+            matrix = self.root / SUPPORT / "matrix.json"
+            data = json.loads(matrix.read_text())
+            data["sha256"][peer] = hashlib.sha256(path.read_bytes()).hexdigest()
+            matrix.write_text(json.dumps(data))
+
+    def launch(self, selected=None, release=None, worker=None):
+        env = {
+            "PATH": f"{self.tools}:/usr/bin:/bin",
+            "ODIN_BUILD_ROOT": str(self.case_dirs),
+            "RAVEN_OUTPUT_DIR": str(self.evidence),
+            "PYTHONOPTIMIZE": "2",
+            "PYTHONPATH": "/poisoned-import",
+            "ODIN_TEST_NAMES": "other.synthetic_test",
+            "HTTPS_PROXY": "http://synthetic-invalid",
+            "NOKO_INSTAGRAM_TEST_PORT": "1",
+        }
+        if selected is not None:
+            env["NOKO_SOCIAL_CASES"] = selected
+        if release is not None:
+            env["ODIN_CHECK_RELEASE"] = release
+        return subprocess.run(
+            ["/bin/sh", "-eu", "tests/native_completion/social.sh", self.cli, worker or self.worker],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=300,
+        )
+
+    def records(self):
+        return [json.loads(line) for line in self.trace.read_text().splitlines()] if self.trace.exists() else []
+
+    def check_exit(self, result, expected):
+        evidence, = self.evidence.glob("native-social.*")
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        self.assertEqual((evidence / "exit-status").read_text(), f"{expected}\n")
+        self.assertIn(str(evidence), result.stdout)
+        self.assertEqual(list(self.case_dirs.glob("*/run.*")), [])
+        self.assertEqual(self.cli.read_text(), "#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.worker.read_text(), "#!/bin/sh\nexit 0\n")
+        return evidence
+
+    def test_unselected_ordinary_launch_records_all_cases_and_exact_invocations(self):
+        evidence = self.check_exit(self.launch(), 0)
+        self.assertFalse((evidence / "bin").exists())
+        observed = self.records()
+        counts = Counter(kind for kind, *_ in observed)
+        self.assertEqual({peer: counts[peer] for peer in PEERS}, dict.fromkeys(PEERS, 1))
+        self.assertEqual(counts["native"], 17)
+        self.assertEqual(set(counts), set(PEERS) | {"native", "compile"})
+        compiled = [args for kind, args, *_ in observed if kind == "compile"]
+        self.assertEqual(len(compiled), 28)
+        outputs = Counter(Path(args[-1].removeprefix("-out:")).name for args in compiled)
+        self.assertEqual(outputs["service-fixture"], 1)
+        self.assertEqual(outputs["googlemarketing-driver"], 1)
+        self.assertTrue(all("-o:none" in args and "-o:speed" not in args for args in compiled))
+        for _, _, _, env in observed:
+            self.assertTrue({"ODIN_TEST_NAMES", "HTTPS_PROXY", "NOKO_INSTAGRAM_TEST_PORT",
+                             "PYTHONOPTIMIZE", "PYTHONPATH"}.isdisjoint(env))
+        self.check_new_invocations(observed, evidence, ["none"])
+
+    def check_new_invocations(self, observed, evidence, modes):
+        tls = [(args, cwd) for kind, args, cwd, _ in observed if kind == X_TLS]
+        ig = [(args, cwd) for kind, args, cwd, _ in observed if kind == IG_TLS]
+        strict, = [(args, cwd) for kind, args, cwd, _ in observed if kind == X_READER]
+        strict_args, strict_cwd = strict
+        self.assertEqual(strict_args, [str(self.root / X_READER), "--driver", str(evidence / "bin/x-reader-driver")])
+        self.assertTrue(strict_cwd.endswith("/cases/x-reader-probe"))
+        self.assertEqual(len(tls), len(modes))
+        self.assertEqual(len(ig), len(modes))
+        for mode, (tls_args, tls_cwd), (ig_args, ig_cwd) in zip(modes, tls, ig, strict=True):
+            self.assertEqual(Path(tls_args[0]), Path(X_TLS))
+            self.assertEqual(tls_args[1:], [str(self.tools / "python3"), "-B", "tests/native_tests.py",
+                                           str(evidence / f"bin/x-processing-tls-{mode}"), "1", X_TEST])
+            self.assertEqual(Path(tls_cwd), self.root)
+            self.assertEqual(Path(ig_cwd), self.root)
+            self.assertEqual(Path(ig_args[0]), Path(IG_TLS))
+            self.assertTrue(ig_args[1].endswith(f"/cases/instagram-tls/{mode}"))
+            self.assertEqual(ig_args[2:], [str(self.tools / "odin"), "-debug", f"-o:{mode}", "-vet-packages:main",
+                                           "-custom-attribute:raven_checked,raven_wrap",
+                                           "-define:ODIN_TEST_LOG_STATE_CHANGES=true"])
+        selections = coverage.rows(evidence / "selections.tsv")
+        for mode in modes:
+            self.assertIn([f"x-reader-units-{mode}", "1", READER_TEST], selections)
+            self.assertIn([f"instagram-tls-{mode}", "6", ",".join(IG_TESTS)], selections)
+            self.assertTrue(any(row[0] == f"claims-units-{mode}" and row[1] == "11" for row in selections))
+
+    def test_release_diagnostic_modes_add_speed_and_keep_single_strict_driver(self):
+        selected = "claims-units x-processing-tls x-reader-units x-reader-probe instagram-tls"
+        evidence = self.check_exit(self.launch(selected, "1"), 0)
+        observed = self.records()
+        compiled = [args for kind, args, *_ in observed if kind == "compile"]
+        self.assertEqual(Counter(flag for args in compiled for flag in args if flag.startswith("-o:")),
+                         {"-o:none": 3, "-o:speed": 4})
+        self.assertEqual(sum("-define:NOKO_X_PROCESSING_TLS_TEST=true" in row for row in compiled), 2)
+        self.check_new_invocations(observed, evidence, ["none", "speed"])
+
+    def test_omitted_case_equal_count_substitution_duplicate_wrong_mode_and_changed_inventory(self):
+        cases = [
+            (SUPPORT / "x.sh", "run_case x-reader-probe x_reader_probe", ""),
+            (SUPPORT / "x.sh", X_TEST, "soc_effects.unrelated"),
+            (SUPPORT / "x.sh", "run_case x-reader-probe x_reader_probe",
+             "run_case x-reader-probe x_reader_probe\nrun_case x-reader-probe x_reader_probe"),
+            (SUPPORT / "x.sh", '"$unit_mode" -define:NOKO_X_PROCESSING_TLS_TEST=true',
+             '"speed" -define:NOKO_X_PROCESSING_TLS_TEST=true'),
+            (SUPPORT / "inventory.json", '"ga_channel_group"', '"wrong_group"'),
+        ]
+        for file, needle, replacement in cases:
+            with self.subTest(file=file, needle=needle):
+                current = (self.root / file).read_text()
+                self.assertIn(needle, current)
+                self.put(file, current.replace(needle, replacement, 1))
+                self.check_exit(self.launch(), 1)
+                self.assertEqual(self.records(), [])
+                self.put(file, current)
+                shutil.rmtree(self.evidence)
+
+    def test_bad_sibling_and_invalid_selectors_refuse_before_dispatch(self):
+        other = self.put("other/noko-storage", "#!/bin/sh\nexit 0\n", executable=True)
+        for result in (self.launch(worker=other), self.launch(""), self.launch("x-probe x-probe")):
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.records(), [])
+
+    def test_failure_and_signal_are_not_overwritten_by_later_success(self):
+        self.peer("tests/socialnative/googlemarketing/probe.py", "os.kill(os.getpid(), signal.SIGTERM)")
+        selected = "googlemarketing-probe googlemarketing-cli"
+        evidence = self.check_exit(self.launch(selected), 1)
+        rows = coverage.rows(evidence / "cases.tsv")
+        self.assertEqual(rows, [["case", "exit"], ["googlemarketing-probe", "143"], ["googlemarketing-cli", "0"]])
+        self.assertEqual(sum(kind == "compile" for kind, *_ in self.records()), 1)
+
+    def test_reused_failed_build_never_reaches_either_consumer(self):
+        self.put("pinned tools/odin", self.fake_odin("sys.exit(19)"), executable=True)
+        selected = "googlemarketing-probe googlemarketing-cli"
+        evidence = self.check_exit(self.launch(selected), 1)
+        self.assertEqual([kind for kind, *_ in self.records()], ["compile"])
+        log = evidence / "logs/googlemarketing-driver-build.log"
+        self.assertTrue(log.read_text().endswith("\nExit status: 19\n"))
+
+    def test_peer_drift_and_forged_empty_instagram_success_refuse(self):
+        self.peer(IG_TLS, "pass")
+        evidence = self.check_exit(self.launch("instagram-tls"), 1)
+        self.assertTrue((evidence / "logs/instagram-tls-none.log").read_text().endswith("\nExit status: 1\n"))
+        shutil.rmtree(self.evidence)
+        self.peer(X_READER, f"Path({str(self.root / X_READER)!r}).write_text('changed')")
+        evidence = self.check_exit(self.launch("x-reader-probe"), 1)
+        self.assertTrue(json.loads((evidence / "build-plan.json").read_text())["invalid"])
+
+
+if __name__ == "__main__":
+    unittest.main()
