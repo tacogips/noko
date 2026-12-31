@@ -161,15 +161,20 @@ def status(case, operation, approval, code=0):
 
 def exercise(case):
     j = Journey(case)
-    help_text = case.command("--help", "--operations").decode().splitlines()
-    identifiers = help_text[::2]
-    assert len(identifiers) == len(set(identifiers)) == 16
-    for identifier, syntax in zip(identifiers, help_text[1::2]):
+    listing = case.command("--help", "--operations").decode()
+    help_text = listing.splitlines()
+    identifiers = [line.split()[0] for line in help_text if line.startswith("  noko.")]
+    syntaxes = [line.removeprefix("    syntax:  ") for line in help_text if line.startswith("    syntax:  ")]
+    assert len(identifiers) == len(set(identifiers)) == len(syntaxes) == 16
+    details = []
+    for identifier, syntax in zip(identifiers, syntaxes, strict=True):
         operation = identifier.removeprefix("noko.connector.resend.")
         assert identifier == "noko.connector.resend." + operation
         assert syntax.startswith(f"noko connector resend {operation} ")
         detail = case.command(operation, "--help", "--operation").decode()
         assert identifier in detail and syntax in detail
+        details.append(detail)
+    assert "".join(details) == listing
     assert not case.all_requests()
     case.login(writer_policy(case), API_KEY)
     operation = "emails.send"

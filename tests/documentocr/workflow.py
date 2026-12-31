@@ -484,7 +484,7 @@ def test(f):
     saved = Saved(f)
     operations = saved.call("connector", FAMILY, "--help", "--operations", raw=True).decode().splitlines()
     prefix = f"noko.connector.{FAMILY}."
-    ids = [line[len(prefix):] for line in operations if line.startswith(prefix)]
+    ids = [line.split()[0].removeprefix(prefix) for line in operations if line.startswith("  noko.")]
     assert ids == [BASE + "list", BASE + "dataset.listDocuments", GET_OPERATION, PROCESS, VERSION_PROCESS,
                    BASE + "batchProcess", BASE + "processorVersions.batchProcess", DELETE]
     operation = saved.call("connector", FAMILY, PROCESS, "--help", "--operation", raw=True)
