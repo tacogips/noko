@@ -16,6 +16,9 @@ MAX_URL :: 4096
 MAX_FIELD :: 16384
 MAX_BYTES :: 8_000_000
 MAX_CHARS :: 200_000
+MAX_REDIRECTS :: 10
+MAX_TIMEOUT_SECONDS :: 120
+MAX_FEED_ITEMS :: 200
 
 Status :: enum u8 {
 	Ok,
@@ -111,7 +114,7 @@ Options :: struct {
 }
 
 default_options :: proc() -> Options {
-	return {max_bytes = 2_000_000, max_chars = 20_000, redirects = 10, timeout = 20 * time.Second, limit = 20}
+	return {max_bytes = 2_000_000, max_chars = 20_000, redirects = MAX_REDIRECTS, timeout = 20 * time.Second, limit = 20}
 }
 
 Record :: struct {

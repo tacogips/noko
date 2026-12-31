@@ -1,12 +1,14 @@
 # noko service
 
-Discover the services of this build and issue short access keys for managed loopback hosts.
+Discover the services and connector effects of this build and issue short access keys for managed loopback hosts.
 
 ## Commands
 
 ```text
 noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]
+noko service effects --profile inspect|reader [--scope discover|read ...] [--id ID]
 noko service serve --once --root DIR --profile inspect|reader
+noko service serve --once --root DIR --profile inspect|reader --effects
 noko service key issue --keys DIR --instance I --generation G --scope S ... --ttl T --out FILE
 noko service key inspect --keys DIR --id ID
 noko service key revoke --keys DIR --id ID
@@ -17,11 +19,36 @@ noko service key list --keys DIR
 
 ```sh
 noko service discover --profile reader
+noko service effects --profile inspect --id web.rest_write
+noko service effects --profile reader --scope discover --id web.fetch
 noko service key inspect --keys "$KEYS" --id "$ID"
 noko service key list --keys "$KEYS"
 ```
 
 ## Notes
+
+`effects` compares shipped CLI routes. It returns one JSON object with rows in ID order.
+`inspect` lists public Web descriptions and deferred marketing status. `reader` also lists
+the document and PDF routes. Repeated `--scope` options narrow visibility. A list containing
+only `read` returns no rows because visibility requires `discover`. An exact hidden ID is
+refused as denied. An absent ID is refused as unknown.
+
+Each row lists the CLI forms, inputs, outputs, effects, required grants, platform, bounds and
+any local persistence. `routeSupported` describes a shipped route on this platform.
+`serviceInvocation` is always false. Reading a description never lends a private directory,
+authorizes public network access, signs in, approves a mutation or permits model input.
+For example `web.rest_write` displays POST, PUT and PATCH as separate operations and reports
+`separate_approval_required` for each.
+
+On Darwin, `serve --effects` checks that the absolute root is user-owned and group and
+other users lack write access. It serves the same comparison to one authenticated IPv4 loopback request. This mode needs no service
+index or installed connector. Pass 64 fresh lowercase hex digits and a newline on stdin,
+then close stdin. Keep the bearer private. POST JSON to the announced URL with the exact
+Host, the same HTTP Origin if supplied, and the bearer in the Authorization header.
+The listener lasts five seconds. The only query root in this mode is `connectorEffects`.
+A request body can contain
+`{"query":"{connectorEffects(id:\"web.rest_write\"){rows{id operations{id effect reason}}}}"}`.
+The original `serve` syntax uses `serviceManifest`.
 
 `key issue` writes a secret token to FILE: keep it private and never print it. `revoke` is final.
 `key list` reads a private initialized DIR and returns a JSON array of up to 4096 grants sorted by public ID.

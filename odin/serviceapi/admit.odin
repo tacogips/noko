@@ -125,9 +125,9 @@ hex_val :: proc "contextless" (c: u8) -> (v: u32, ok: bool) {
 // one 0xFF byte, which the document pass treats as inert text inside a string or
 // comment and as a syntax error anywhere else.
 @(private)
-decode_json_string :: proc(raw: string, allocator: mem.Allocator) -> (out: []u8, g: Gate) {
+decode_json_string :: proc(raw: string, allocator: mem.Allocator) -> (owner: []u8, decoded: int, g: Gate) {
 	buf, err := make([]u8, len(raw), allocator)
-	if err != nil {return nil, .Out_Of_Memory}
+	if err != nil {return nil, 0, .Out_Of_Memory}
 	n := 0
 	i := 0
 	for i < len(raw) {
@@ -140,7 +140,7 @@ decode_json_string :: proc(raw: string, allocator: mem.Allocator) -> (out: []u8,
 		}
 		if i + 1 >= len(raw) {
 			delete(buf, allocator)
-			return nil, .Bad_Request
+			return nil, 0, .Bad_Request
 		}
 		e := raw[i + 1]
 		i += 2
@@ -157,14 +157,14 @@ decode_json_string :: proc(raw: string, allocator: mem.Allocator) -> (out: []u8,
 		case 'u':
 			if i + 4 > len(raw) {
 				delete(buf, allocator)
-				return nil, .Bad_Request
+				return nil, 0, .Bad_Request
 			}
 			cp: u32
 			for k in 0 ..< 4 {
 				h, ok := hex_val(raw[i + k])
 				if !ok {
 					delete(buf, allocator)
-					return nil, .Bad_Request
+					return nil, 0, .Bad_Request
 				}
 				cp = cp << 4 | h
 			}
@@ -172,44 +172,44 @@ decode_json_string :: proc(raw: string, allocator: mem.Allocator) -> (out: []u8,
 			r = u8(cp) if cp < 0x80 else 0xFF
 		case:
 			delete(buf, allocator)
-			return nil, .Bad_Request
+			return nil, 0, .Bad_Request
 		}
 		buf[n] = r
 		n += 1
 	}
-	return buf[:n], .Ok
+	return buf, n, .Ok
 }
 
 // Find the one "query" member of the request object and decode it into allocator
 // memory. A repeated member, a non string value or a malformed shape is refused.
 @(private)
-extract_query :: proc(body: string, allocator: mem.Allocator) -> (query: []u8, g: Gate) {
+extract_query :: proc(body: string, allocator: mem.Allocator) -> (owner: []u8, decoded: int, g: Gate) {
 	i := 0
 	skip_space(body, &i)
-	if i >= len(body) || body[i] != '{' {return nil, .Bad_Request}
+	if i >= len(body) || body[i] != '{' {return nil, 0, .Bad_Request}
 	i += 1
 	skip_space(body, &i)
 	found := false
 	raw_query: string
-	if i < len(body) && body[i] == '}' {return nil, .Bad_Request}
+	if i < len(body) && body[i] == '}' {return nil, 0, .Bad_Request}
 	for {
 		skip_space(body, &i)
 		key, ok := raw_string(body, &i)
-		if !ok {return nil, .Bad_Request}
+		if !ok {return nil, 0, .Bad_Request}
 		skip_space(body, &i)
-		if i >= len(body) || body[i] != ':' {return nil, .Bad_Request}
+		if i >= len(body) || body[i] != ':' {return nil, 0, .Bad_Request}
 		i += 1
 		skip_space(body, &i)
 		if key == "query" {
-			if found {return nil, .Bad_Request}
+			if found {return nil, 0, .Bad_Request}
 			found = true
 			raw_query, ok = raw_string(body, &i)
-			if !ok {return nil, .Bad_Request}
+			if !ok {return nil, 0, .Bad_Request}
 		} else if skipped := skip_value(body, &i, 1); skipped != .Ok {
-			return nil, skipped
+			return nil, 0, skipped
 		}
 		skip_space(body, &i)
-		if i >= len(body) {return nil, .Bad_Request}
+		if i >= len(body) {return nil, 0, .Bad_Request}
 		if body[i] == ',' {
 			i += 1
 			continue
@@ -218,10 +218,10 @@ extract_query :: proc(body: string, allocator: mem.Allocator) -> (query: []u8, g
 			i += 1
 			break
 		}
-		return nil, .Bad_Request
+		return nil, 0, .Bad_Request
 	}
 	skip_space(body, &i)
-	if i != len(body) || !found {return nil, .Bad_Request}
+	if i != len(body) || !found {return nil, 0, .Bad_Request}
 	return decode_json_string(raw_query, allocator)
 }
 
@@ -357,8 +357,8 @@ MAX_FIELDS :: 64
 // Admit one request body. The decoded query lives in allocator memory only during
 // this call.
 admit_body :: proc(body: []byte, max_fields: int, allocator: mem.Allocator) -> Gate {
-	query, g := extract_query(string(body), allocator)
+	query, decoded, g := extract_query(string(body), allocator)
 	if g != .Ok {return g}
 	defer delete(query, allocator)
-	return scan_document(string(query), max_fields)
+	return scan_document(string(query[:decoded]), max_fields)
 }

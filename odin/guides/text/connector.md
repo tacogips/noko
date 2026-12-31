@@ -88,3 +88,10 @@ Resume uses the saved snapshot and never repeats a started change. Use the conne
 status command to check the effect after an interruption. Status can continue polling
 a saved operation after the approval expires. If the service reply was lost before Noko
 could save an operation identifier, status reports `outcome_unknown`.
+
+
+Use `noko service effects --profile reader --id noko.document.detect` to compare the direct
+document CLI with the activated connector form. The comparison shows the shipped release caps
+and the required private-directory grant. The installed invocation still requires its own
+activation for the store ID, release pin, generation, exact file digest, byte caps and expiry.
+The comparison opens no installation and conveys no directory access.

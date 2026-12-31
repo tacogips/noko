@@ -86,7 +86,7 @@ parse_rest :: proc(args: []string) -> (Command, bool) {
 			p.max_bytes, ok = bounded(value, 1, MAX_BYTES)
 		case .Timeout:
 			seconds: int
-			seconds, ok = bounded(value, 1, 120)
+			seconds, ok = bounded(value, 1, MAX_TIMEOUT_SECONDS)
 			p.timeout = time.Duration(seconds) * time.Second
 		}
 		if !ok {return {}, false}

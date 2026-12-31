@@ -3,6 +3,7 @@ package webcollect
 import "core:strings"
 
 SOURCE_LIMIT :: 160
+KEY_LIMIT :: 32
 URL_LIMIT :: 192
 ALIAS :: "index.html"
 
@@ -28,7 +29,7 @@ segment :: proc(s: string) -> bool {
 }
 
 valid_key :: proc(key: string) -> bool {
-	if len(key) < 1 || len(key) > 32 || key[0] < 'a' || key[0] > 'z' {return false}
+	if len(key) < 1 || len(key) > KEY_LIMIT || key[0] < 'a' || key[0] > 'z' {return false}
 	for i in 1..<len(key) {
 		switch key[i] {
 		case 'a'..='z', '0'..='9', '-', '_':

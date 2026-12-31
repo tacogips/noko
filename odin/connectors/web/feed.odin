@@ -7,11 +7,8 @@ import "core:slice"
 import "core:strings"
 import "core:time"
 
-@(private)
 MAX_ENTRIES :: 1000
-@(private)
 MAX_ANGLES :: 200_000
-@(private)
 XML_LEVELS :: 64
 
 @(private)

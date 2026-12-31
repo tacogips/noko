@@ -14,6 +14,8 @@ service_main :: proc(args: []string) -> int {
 	if len(args) > 0 && args[0] == "serve" {return service_serve_main(args[1:])}
 	// Managed loopback grants. Its own exact parser owns every later word.
 	if len(args) > 0 && args[0] == "key" {return service_key_main(args[1:])}
+	if len(args) > 0 && args[0] == "effects" {return service_effects_main(args[1:])}
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {return service_effects_root_help()}
 	if len(args) == 0 || args[0] != "discover" {return service_usage()}
 	profile := ""
 	id := ""

@@ -9,6 +9,9 @@ import registry "../registry"
 import transport "../transport"
 import collection "../webcollect"
 
+COLLECT_TIMEOUT_SECONDS :: 40
+COLLECT_REQUEST_SECONDS :: 2
+
 @(private)
 Collection_Action :: enum u8 { None, Collect, Read, Stop }
 
@@ -176,7 +179,7 @@ collect_loop :: proc(w: ^Collection_Work, cmd: Command, c: ^Collection_Context, 
 		left := time.tick_diff(start, c.invocation_end)
 		if left <= 0 || (c.cancel != nil && sync.atomic_load(&c.cancel.flag) != 0) {return .Timeout, 0}
 		if !collection.dispatch(&w.state, entry.ticket, &dispatched) {return .Conflict, 0}
-		c.request_end = time.tick_add(start, min(left, 2 * time.Second))
+		c.request_end = time.tick_add(start, min(left, COLLECT_REQUEST_SECONDS * time.Second))
 		if st := collection.unlock(&w.owner); st != .Ok {return collection_status(st), 0}
 
 		if !reach_collection(c, .After_Admission) {return .Timeout, 0}
@@ -267,7 +270,7 @@ collect_command :: proc(client: ^transport.Client, cmd: Command, out: ^strings.B
 collect_with_home :: proc(client: ^transport.Client, cmd: Command, out: ^strings.Builder,
                            controls: Collection_Controls, source: collection.Source, home: string) -> (Status, int) {
 	c := Collection_Context{controls = controls, client = client, cancel = controls.cancel}
-	c.invocation_end = time.tick_add(clock(&c), 40 * time.Second)
+	c.invocation_end = time.tick_add(clock(&c), COLLECT_TIMEOUT_SECONDS * time.Second)
 	w, alloc := new(Collection_Work)
 	if alloc != nil {return .Memory, 0}
 	defer free(w)

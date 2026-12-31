@@ -18,7 +18,7 @@ BODY_BYTES :: 16 * 1024
 DEPTH :: 7 // the engine measures the whole resolved value: manifest(1) rows(2) row(3) arguments(4) arg(5) choices(6) text(7)
 SELECTIONS :: 64
 RESPONSE_BYTES :: 256 * 1024
-MAX_ID_BYTES :: 256
+MAX_ID_BYTES :: sm.EFFECT_ID_BYTES
 SCOPE_NAMES_MAX :: 16
 
 limits :: proc "contextless" () -> gql.Limits {
@@ -54,7 +54,12 @@ Schema_Storage :: struct {
 // One authenticated channel. The profile name and ceiling are fixed by the launcher
 // and never come from a request. The catalog and profile string are borrowed and must
 // outlive the Api. Keep the Api at one address while it is in use.
+Api_Mode :: enum u8 { None, Manifest, Effects }
+
 Api :: struct {
+	mode: Api_Mode,
+	effects: ^sm.Effects,
+	effects_schema: Effects_Schema,
 	catalog:   ^sm.Catalog,
 	profile:   string,
 	ceiling:   sm.Scopes,
@@ -69,6 +74,7 @@ init :: proc(api: ^Api, catalog: ^sm.Catalog, profile: string) -> bool {
 	api^ = {}
 	ceiling, ok := sm.profile_ceiling(profile)
 	if catalog == nil || !ok {return false}
+	api.mode = .Manifest
 	api.catalog, api.profile, api.ceiling = catalog, profile, ceiling
 	schema_init(&api.schema)
 	return true
@@ -189,7 +195,9 @@ decide_rows :: proc(api: ^Api, req: sm.Request, allocator: mem.Allocator) -> (ro
 authorize :: proc(host, who: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value) -> gql.Decision {
 	api := cast(^Api)host
 	if api == nil || who == nil || who != principal(api) {return .Deny}
-	if kind != .Query || field != ROOT_FIELD {return .Deny}
+	if kind != .Query {return .Deny}
+	if api.mode == .Effects {return authorize_effects(api, field, args)}
+	if field != ROOT_FIELD {return .Deny}
 	req, ok := parse_request(args)
 	if !ok {return .Deny}
 	rows, err := decide_rows(api, req, context.allocator)
@@ -357,8 +365,19 @@ transport_execute :: proc(ctx, who: rawptr, body: []byte, _: gql.Limits, allocat
 
 @(private)
 execute_with :: proc(api: ^Api, who: rawptr, body: []byte, lim: gql.Limits, allocator: mem.Allocator) -> (gql.Response, gql.Exec_Error) {
-	if api == nil || api.catalog == nil || who == nil || who != principal(api) {
+	if api == nil || who == nil || who != principal(api) {
 		return refuse(.Unauthenticated, .None, allocator)
+	}
+	schema: gql.Schema
+	switch api.mode {
+	case .None:
+		return refuse(.Unauthenticated, .None, allocator)
+	case .Manifest:
+		if api.catalog == nil {return refuse(.Unauthenticated, .None, allocator)}
+		schema = api.schema.schema
+	case .Effects:
+		if api.effects == nil {return refuse(.Unauthenticated, .None, allocator)}
+		schema = api.effects_schema.schema
 	}
 	if len(body) > lim.body_bytes {return refuse(.Resource_Limit, .Body_Bytes, allocator)}
 	switch admit_body(body, lim.selections, allocator) {
@@ -371,7 +390,7 @@ execute_with :: proc(api: ^Api, who: rawptr, body: []byte, lim: gql.Limits, allo
 	case .Selections: return refuse(.Resource_Limit, .Selections, allocator)
 	case .Out_Of_Memory: return {}, .Out_Of_Memory
 	}
-	server, err := gql.mount(api.schema.schema, authorize, rawptr(api), lim)
+	server, err := gql.mount(schema, authorize, rawptr(api), lim)
 	if err != .None {return refuse(.Internal, .None, allocator)}
 	return gql.execute_single_json(&server, who, body, lim, allocator)
 }

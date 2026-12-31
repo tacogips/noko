@@ -42,17 +42,39 @@ run_handler :: proc(tag: catalog.Handler, name: string, input: []u8, out_cap: u6
 	when ODIN_TEST {
 		if handler_probe != nil {handler_probe.calls[tag] += 1}
 	}
+	entry := handler_entry(tag)
+	if entry == nil {return {status = .Handler_Failed}}
+	return entry(name, input, out_cap, a)
+}
+
+@(private)
+Handler_Entry :: #type proc(name: string, input: []u8, out_cap: u64, a: runtime.Allocator) -> Handler_Result
+
+@(private)
+handler_entry :: proc(tag: catalog.Handler) -> Handler_Entry {
 	switch tag {
-	case .Anydoc_Detect:
-		return bounded(handle_detect(name, input, a), out_cap)
-	case .Anydoc_Convert:
-		// Conversion bounds its Markdown, not the encoded object.
-		return handle_convert(name, input, out_cap, a)
-	case .Pdf_Info:
-		return bounded(handle_pdf(input, a), out_cap)
-	case .None:
+	case .Anydoc_Detect: return dispatch_detect
+	case .Anydoc_Convert: return handle_convert
+	case .Pdf_Info: return dispatch_pdf
+	case .None: return nil
 	}
-	return {status = .Handler_Failed}
+	return nil
+}
+
+// The capability comparison checks the exact linked handler tag without
+// opening a store or obtaining a grant.
+handler_available :: proc(tag: catalog.Handler) -> bool {
+	return handler_entry(tag) != nil
+}
+
+@(private)
+dispatch_detect :: proc(name: string, input: []u8, out_cap: u64, a: runtime.Allocator) -> Handler_Result {
+	return bounded(handle_detect(name, input, a), out_cap)
+}
+
+@(private)
+dispatch_pdf :: proc(_: string, input: []u8, out_cap: u64, a: runtime.Allocator) -> Handler_Result {
+	return bounded(handle_pdf(input, a), out_cap)
 }
 
 // Metadata results are bounded by the effective cap on their canonical bytes, before

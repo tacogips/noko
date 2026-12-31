@@ -107,12 +107,24 @@ service_serve_run :: proc(opts: Service_Serve_Options, start: time.Tick) -> int 
 	_ = service_alarm(SERVICE_SERVE_BACKSTOP_SECONDS)
 
 	svc: sm.Service
-	if code := service_serve_load(opts.root, &svc); code != "" {return service_refuse(code)}
+	storage: Service_Effects_Storage
+	effects: sm.Effects
 	defer sm.close_service(&svc)
 
 	serve: Service_Serve
 	defer mem.zero_explicit(&serve, size_of(serve))
-	if !sapi.init(&serve.api, &svc.catalog, opts.profile) {return service_refuse("profile")}
+	if opts.effects {
+		root, rerr := local.open_root(opts.root)
+		if rerr != .None {return service_refuse("root")}
+		local.close_root(&root)
+		err: sm.Error
+		effects, err = service_effects_build(&storage, .Darwin)
+		if err != .None {return service_refuse("effect_catalog")}
+		if !sapi.init_effects(&serve.api, &effects, opts.profile) {return service_refuse("profile")}
+	} else {
+		if code := service_serve_load(opts.root, &svc); code != "" {return service_refuse(code)}
+		if !sapi.init(&serve.api, &svc.catalog, opts.profile) {return service_refuse("profile")}
+	}
 	if !catalog_serve_secret(&serve.token) {return service_refuse("secret")}
 
 	listener, port, lerr := transport.listen(0)

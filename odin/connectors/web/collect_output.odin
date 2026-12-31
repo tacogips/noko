@@ -4,7 +4,6 @@ import "core:strconv"
 import "core:strings"
 import collection "../webcollect"
 
-@(private)
 COLLECT_WIRE :: 4096
 
 @(private)

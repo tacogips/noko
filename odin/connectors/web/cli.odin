@@ -112,11 +112,11 @@ parse_arguments :: proc(args: []string) -> (c: Command, ok: bool) {
 		#partial switch flag {
 		case .Max_Chars: c.options.max_chars, valid = bounded(value, 1, MAX_CHARS)
 		case .Max_Bytes: c.options.max_bytes, valid = bounded(value, 1, MAX_BYTES)
-		case .Redirects: c.options.redirects, valid = bounded(value, 0, 10)
-		case .Limit:     c.options.limit, valid = bounded(value, 1, 200)
+		case .Redirects: c.options.redirects, valid = bounded(value, 0, MAX_REDIRECTS)
+		case .Limit:     c.options.limit, valid = bounded(value, 1, MAX_FEED_ITEMS)
 		case .Timeout:
 			seconds: int
-			seconds, valid = bounded(value, 1, 120)
+			seconds, valid = bounded(value, 1, MAX_TIMEOUT_SECONDS)
 			c.options.timeout = time.Duration(seconds) * time.Second
 		case .Since, .Until:
 			t: i64
@@ -138,7 +138,12 @@ parse_arguments :: proc(args: []string) -> (c: Command, ok: bool) {
 
 @(private)
 execute :: proc(client: ^transport.Client, c: Command, out: ^strings.Builder, host := Host{}) -> int {
-	if c.rest.method != .Invalid || c.strategy.action != .Invalid {
+	route := command_route(c)
+	switch route {
+	case .Collect, .Read, .Stop:
+		return execute_collect(client, c, out)
+	case .Rest_Get, .Rest_Post, .Rest_Put, .Rest_Patch, .Rest_Delete,
+	     .Strategy_Show, .Strategy_Apply, .Strategy_Learn, .Strategy_Update, .Model_Apply, .Model_Learn, .Model_Update:
 		st: Status
 		code: int
 		if c.rest.method != .Invalid {
@@ -151,19 +156,23 @@ execute :: proc(client: ^transport.Client, c: Command, out: ^strings.Builder, ho
 			return exit_code(st)
 		}
 		return code
-	}
-	if c.action != .None {return execute_collect(client, c, out)}
-	r, http_status, st := fetch(client, c.url, c.options)
-	defer result_destroy(&r)
-	if st == .Ok {
-		if c.text {
-			render_text(out, &r)
-		} else {
-			st = render_json(out, &r)
+	case .Fetch, .Feed:
+		r, http_status, st := fetch(client, c.url, c.options)
+		defer result_destroy(&r)
+		if st == .Ok {
+			if c.text {
+				render_text(out, &r)
+			} else {
+				st = render_json(out, &r)
+			}
 		}
+		if st != .Ok {render_failure(out, st, http_status)}
+		return exit_code(st)
+	case .None:
+		render_failure(out, .Usage, 0)
+		return exit_code(.Usage)
 	}
-	if st != .Ok {render_failure(out, st, http_status)}
-	return exit_code(st)
+	return exit_code(.Unsupported)
 }
 
 // Parses, fetches and renders into out; returns the exit status.

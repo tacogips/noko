@@ -4,7 +4,7 @@ package main
 //
 // One authenticated loopback GraphQL read of the service catalog compiled from the
 // private root DIR. This file holds the platform independent part, the argument
-// grammar and the entry. The listener and the request loop are in
+// grammar, effects mode selection and the entry. The listener and the request loop are in
 // service_serve_darwin.odin. Argument errors exit 2 before any file is opened, any
 // stdin is read or anything binds. Refusals exit 1 and print a fixed code only.
 
@@ -14,6 +14,15 @@ import "core:strings"
 import "core:time"
 
 SERVICE_SERVE_USAGE :: "usage: noko service serve --once --root DIR --profile inspect|reader\n"
+SERVICE_SERVE_EFFECTS_USAGE :: "usage: noko service serve --once --root DIR --profile inspect|reader --effects\n"
+
+service_effects_root_help :: proc() -> int {
+	return help_write(
+		"usage: noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]\n" +
+		SERVICE_EFFECTS_USAGE + SERVICE_SERVE_USAGE + SERVICE_SERVE_EFFECTS_USAGE +
+		"See noko service key --help for managed loopback grants.\n")
+}
+
 SERVICE_ROOT_MAX :: 1024
 SERVICE_SERVE_RUN_NS :: i64(5) * 1_000_000_000
 SERVICE_SERVE_BACKSTOP_SECONDS :: 6
@@ -36,16 +45,21 @@ Service_Serve_Options :: struct {
 	root:    string, // borrowed from argv
 	profile: string, // borrowed from argv, one of the local profiles
 	ceiling: sm.Scopes,
+	effects: bool,
 }
 
 // Match the borrowed tail. The grammar is `--once`, `--root DIR` and `--profile NAME`,
-// each exactly once in any order. Any other word, a repeat, a missing or option shaped
+// each exactly once in any order, and optional `--effects` once. Any other word, a repeat, a missing or option shaped
 // operand, a relative root or an unknown profile is invalid.
 service_serve_parse :: proc(tail: []string) -> (opts: Service_Serve_Options, ok: bool) {
 	once, has_root, has_profile := false, false, false
 	i := 0
 	for i < len(tail) {
 		switch tail[i] {
+		case "--effects":
+			if opts.effects {return {}, false}
+			opts.effects = true
+			i += 1
 		case "--once":
 			if once {return {}, false}
 			once = true
@@ -77,8 +91,18 @@ service_serve_parse :: proc(tail: []string) -> (opts: Service_Serve_Options, ok:
 
 // Entry for argv after `service serve`.
 service_serve_main :: proc(tail: []string) -> int {
+	if len(tail) == 2 && ((tail[0] == "--effects" && tail[1] == "--help") ||
+	                     (tail[0] == "--help" && tail[1] == "--effects")) {
+		return help_write(SERVICE_SERVE_EFFECTS_USAGE)
+	}
 	opts, ok := service_serve_parse(tail)
 	if !ok {
+		for arg in tail {
+			if arg == "--effects" {
+				_ = pdfcli.write_all(.Err, SERVICE_SERVE_EFFECTS_USAGE)
+				return 2
+			}
+		}
 		_ = pdfcli.write_all(.Err, SERVICE_SERVE_USAGE)
 		return 2
 	}
