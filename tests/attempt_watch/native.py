@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import select
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -83,7 +84,13 @@ class Case:
         config_path.chmod(0o600)
         self.model = json.loads(config_path.read_text())["model"]
         self.peer = self.root / "peer"
-        self.peer.write_text(f"#!{Path(sys.executable).resolve()} -I\n" + PEER)
+        # A resolved Python installation may be on a volume with spaces.
+        # The kernel splits a shebang on whitespace, even inside quotes.
+        source = self.peer.with_suffix(".py")
+        source.write_text(PEER)
+        source.chmod(0o600)
+        interpreter = shlex.quote(str(Path(sys.executable).resolve()))
+        self.peer.write_text(f'#!/bin/sh\nexec {interpreter} -IB "$0.py" "$@"\n')
         self.peer.chmod(0o700)
         self.plan = self.root / "workflow.json"
         self.plan.write_text(json.dumps(make_plan(items, window)))
@@ -113,8 +120,12 @@ class Case:
             argv += [str(self.plan)]
         return argv
 
-    def spawn(self, binary, verb, grant=False, extra=None, fds=()):
-        return subprocess.Popen(self.argv(binary, verb, grant), cwd=self.root,
+    def spawn(self, binary, verb, grant=False, extra=None, fds=(), *, driver=False):
+        argv = self.argv(binary, verb, grant)
+        if driver:
+            # The host driver dispatches the verb directly, without the CLI family.
+            del argv[1]
+        return subprocess.Popen(argv, cwd=self.root,
                                 env={**self.env, **(extra or {})}, pass_fds=fds,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
@@ -161,7 +172,7 @@ class Case:
         try:
             cfg = {"RH_CUT": f"{emit_end},{reply_end}",
                    "RH_CUT_ARM": f"cut_after_append/{operation}/{occurrence}"}
-            with self.spawn(driver, "run", extra=cfg, fds=(emit_end, reply_end)) as proc:
+            with self.spawn(driver, "run", extra=cfg, fds=(emit_end, reply_end), driver=True) as proc:
                 try:
                     deadline = time.monotonic() + WAIT
                     frame = b""
