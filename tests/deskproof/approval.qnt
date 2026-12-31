@@ -4,7 +4,8 @@ module approval {
   type Binding = { argv: int, caller: int, runID: int, nonce: int, verified: bool,
                    root: int, verb: str, sequence: int, source: int, desired: int,
                    transaction: int, review: int }
-  type Event = { op: str, grant: Binding, fault: str, time: int, result: str, argv: List[List[int]], actor: str }
+  type Event = { op: str, grant: Binding, fault: str, time: int, result: str, argv: List[List[int]], actor: str,
+                 primary: str, cleanup: str, publication: str }
   pure val WINDOW = 600000000000
   pure val DEADLINE = 800000000000
   pure val base: Binding = { argv: 1, caller: 1, runID: 1, nonce: 1, verified: true,
@@ -28,7 +29,8 @@ module approval {
     else if (fault == "review") g.with("review", 2)
     else g
   pure def event(op: str, grant: Binding, fault: str, time: int, result: str): Event =
-    { op: op, grant: grant, fault: fault, time: time, result: result, argv: [], actor: "Holder" }
+    { op: op, grant: grant, fault: fault, time: time, result: result, argv: [], actor: "Holder",
+      primary: "None", cleanup: "None", publication: "Unchanged" }
   pure def ticketLive(t: int): bool = t > 0 and t < DEADLINE and DEADLINE - t <= WINDOW
   pure def decision(want: Binding, g: Binding, layout: str, time: int): str =
     if (layout == "conflict") "Busy"
@@ -50,7 +52,8 @@ module approval {
 
   type Session = { phase: str, review: Binding, grant: Binding, held: bool, layout: str, now: int,
            spent: bool, reply: bool, effects: int, lost: bool, approvedRecovery: bool, physical: bool, outer: bool, checked: bool,
-           acceptedAt: int, attempts: int, acquisitions: int, releases: int }
+           acceptedAt: int, snapshotAt: int, grantAt: int, attempts: int, acquisitions: int, releases: int,
+           journal: int, receipt: int, inodeChanges: int }
   var s: Session
   var last: Event
   var dispatched: bool
@@ -59,7 +62,7 @@ module approval {
     { phase: "Initial", review: base, grant: base, held: false, layout: "exact", now: 0,
       spent: false, reply: false, effects: 0, lost: false, approvedRecovery: false,
       physical: physical, outer: false, checked: false, acceptedAt: 0, attempts: 0,
-      acquisitions: 0, releases: 0 }
+      acquisitions: 0, releases: 0, snapshotAt: 0, grantAt: 0, journal: 0, receipt: 0, inodeChanges: 0 }
   action init = all { s' = initial(false), last' = event("init", base, "exact", 0, "None"), dispatched' = true }
   action physicalInit = all { s' = initial(true), last' = event("init", base, "exact", 0, "None"), dispatched' = true }
 
@@ -108,7 +111,8 @@ module approval {
     val g = edit(s.review, fault)
     val verdict = decision(s.review, g, fault, time)
     val clockOK = acceptedClock(s.acceptedAt, time)
-    val result = if (s.physical and not(clockOK) and verdict == "Allow") "Unauthorized" else verdict
+    val result = if (s.physical and not(clockOK) and Set("Allow", "Complete").contains(verdict))
+      "Unauthorized" else verdict
     val held = result != "Busy"
     all {
       s.phase == "Preview", not(s.physical) or (s.outer and s.checked),
@@ -117,9 +121,23 @@ module approval {
         else if (result == "Complete") "ReadOnly" else if (result == "Busy") "Done" else "Denied")
                 .with("held", held).with("grant", g).with("layout", fault).with("now", time)
         .with("acceptedAt", if (clockOK and (result == "Allow" or result == "Complete")) time else s.acceptedAt)
-        .with("acquisitions", if (held) s.acquisitions + 1 else s.acquisitions),
+        .with("acquisitions", if (held) s.acquisitions + 1 else s.acquisitions)
+        .with("snapshotAt", if (held) time else 0),
       dispatched' = true,
       last' = event("acquire", g, fault, time, result),
+    }
+  }
+
+  // The installer grant sample follows the snapshot sample, before launcher send.
+  action sampleGrant(time: int): bool = {
+    val ok = acceptedClock(s.acceptedAt, time)
+    all {
+      s.physical, s.phase == "Lease", s.held, s.grantAt == 0,
+      s' = if (ok) s.with("grantAt", time).with("acceptedAt", time).with("now", time)
+        else s.with("phase", "Denied").with("now", time),
+      dispatched' = true,
+      last' = event("sampleGrant", s.grant, "exact", time, if (ok) "Validated" else "Unauthorized")
+        .with("primary", if (ok) "None" else "Authority"),
     }
   }
 
@@ -131,6 +149,7 @@ module approval {
     val ok = s.phase == "Lease" and s.held and not(s.spent) and result == "Allow"
     all {
       s.held, s.physical or time >= s.now, s.phase == "Lease" or s.spent,
+      not(s.physical) or s.grantAt != 0,
       s' = if (ok) s.with("phase", "Attempt").with("spent", true).with("now", time)
         .with("attempts", s.attempts + 1).with("acceptedAt", time)
         else if (s.spent) s.with("now", time)
@@ -148,7 +167,9 @@ module approval {
       s' = s.with("phase", if (positive) "Positive" else "Denied").with("reply", positive).with("now", time)
         .with("lost", answer == "lost").with("acceptedAt", if (positive) time else s.acceptedAt),
       dispatched' = true,
-      last' = event("reply", s.grant, answer, time, if (positive) "Positive" else "Unauthorized"),
+      last' = event("reply", s.grant, answer, time, if (positive) "Positive" else "Unauthorized")
+        .with("primary", if (positive) "None" else "Authority")
+        .with("publication", if (positive) "Unchanged" else "Recovery_Required"),
     }
   }
 
@@ -162,9 +183,12 @@ module approval {
       s.phase == "Positive", s.physical or time >= s.now,
       s' = s.with("phase", if (ok) "Applied" else "Denied").with("now", time)
         .with("effects", if (ok) 1 else 0).with("acceptedAt", if (ok) time else s.acceptedAt)
+        .with("journal", if (ok) 1 else s.journal).with("inodeChanges", if (ok) 1 else s.inodeChanges)
         .with("approvedRecovery", ok and s.review.verb == "Recover" and s.review.source == 1),
       dispatched' = true,
-      last' = event("effect", g, fault, time, if (ok) "Applied" else result),
+      last' = event("effect", g, fault, time, if (ok) "Applied" else result)
+        .with("primary", if (ok) "None" else if (result == "Unauthorized") "Authority" else result)
+        .with("publication", if (ok) "In_Progress" else "Recovery_Required"),
     }
   }
 
@@ -173,6 +197,13 @@ module approval {
     s' = s,
     dispatched' = true,
     last' = event("clock", s.grant, "regressed", time, "Unauthorized"),
+  }
+
+  action publishReceipt: bool = all {
+    s.physical, s.phase == "Applied", s.held, s.journal == 1, s.receipt == 0,
+    s' = s.with("receipt", 1).with("journal", 0),
+    dispatched' = true,
+    last' = event("publishReceipt", s.grant, "exact", s.now, "Published").with("publication", "Committed"),
   }
 
   action release: bool = all {
@@ -191,7 +222,7 @@ module approval {
   action stutter: bool = all { s.phase == "Done", s' = s, last' = last, dispatched' = false }
 
   action step = any {
-    outerAcquire, outerRelease, compete("acquireConflict"), compete("consumeConflict"),
+    outerAcquire, outerRelease, compete("acquireConflict"), compete("consumeConflict"), publishReceipt,
     {
       nondet t = times.oneOf()
       any {
@@ -211,7 +242,7 @@ module approval {
     {
       nondet t = times.oneOf()
       any { consume(t, "exact"), consume(t, "review"), consume(t, "conflict"),
-            effect("exact", t), effect("root", t), effect("foreign", t), regressedClock(t) }
+            effect("exact", t), effect("root", t), effect("foreign", t), regressedClock(t), sampleGrant(t) }
     },
     {
       nondet answer = Set("positive", "negative", "lost").oneOf()
@@ -227,6 +258,10 @@ module approval {
     s.attempts == (if (s.spent) 1 else 0),
     s.physical and s.held implies (s.outer and s.checked),
     s.acceptedAt == 0 or ticketLive(s.acceptedAt),
+    s.physical and s.grantAt != 0 implies
+      (ticketLive(s.snapshotAt) and ticketLive(s.grantAt) and s.snapshotAt <= s.grantAt and s.grantAt <= s.acceptedAt),
+    s.effects == 0 implies (s.journal == 0 and s.receipt == 0 and s.inodeChanges == 0),
+    s.receipt != 0 implies (s.effects == 1 and s.journal == 0),
     last.op == "validateWire" and last.result == "Unauthorized" implies
       (not(s.checked) and not(s.held) and s.acquisitions == 0 and s.attempts == 0),
     last.actor == "Competitor" implies s.held and last.result == "Busy",
@@ -299,7 +334,7 @@ module approval {
   run foreign_run = positive.then(effect("foreign", LIVE)).expect(safe and last.result == "Recovery_Required" and s.effects == 0)
   action physicalUpgrade = physicalInit.then(preview("Upgrade")).then(outerAcquire)
   action physicalTicket = physicalUpgrade.then(validateWire("exact", originalArgv, LIVE))
-  action physicalLease = physicalTicket.then(acquire("exact", LIVE + 1))
+  action physicalLease = physicalTicket.then(acquire("exact", LIVE + 1)).then(sampleGrant(LIVE + 1))
   run physical_argv_binding_run = physicalUpgrade.then(validateWire("exact", changedArgv, LIVE))
     .expect(safe and last.result == "Unauthorized" and s.outer and s.acquisitions == 0 and s.attempts == 0)
     .then(outerRelease).expect(safe and not(s.outer) and s.effects == 0)
@@ -307,7 +342,7 @@ module approval {
     .expect(safe and s.held and s.acquisitions == 1 and s.attempts == 0)
     .then(compete("consumeConflict")).expect(safe and s.held and s.attempts == 0)
     .then(consume(LIVE + 1, "exact")).then(response("positive", LIVE + 1)).then(effect("exact", LIVE + 1))
-    .expect(safe and s.effects == 1 and s.attempts == 1).then(release).then(outerRelease)
+    .expect(safe and s.effects == 1 and s.attempts == 1).then(publishReceipt).then(release).then(outerRelease)
     .then(stutter).expect(safe and not(dispatched) and s.releases == 1)
   run physical_pre_attempt_regression_run = physicalLease.then(consume(LIVE, "exact"))
     .expect(safe and s.phase == "Denied" and s.attempts == 0 and s.acceptedAt == LIVE + 1)
@@ -321,5 +356,15 @@ module approval {
     .then(effect("exact", LIVE)).expect(safe and s.phase == "Denied" and s.spent and s.effects == 0)
   run physical_snapshot_regression_run = physicalUpgrade.then(validateWire("exact", originalArgv, LIVE + 1))
     .then(acquire("exact", LIVE)).expect(safe and last.result == "Unauthorized" and s.held and s.attempts == 0)
+
+  run physical_grant_regression_run = physicalTicket.then(acquire("exact", LIVE + 1)).then(sampleGrant(LIVE))
+    .expect(safe and s.phase == "Denied" and s.snapshotAt == LIVE + 1 and s.grantAt == 0 and not(s.spent))
+  run physical_expiry_after_reply_run = physicalLease.then(consume(LIVE + 1, "exact"))
+    .then(response("positive", DEADLINE - 1)).then(effect("exact", DEADLINE))
+    .expect(safe and s.spent and s.effects == 0 and last.publication == "Recovery_Required")
+  run physical_recover_complete_run = physicalInit.then(preview("Complete")).then(outerAcquire)
+    .then(validateWire("exact", originalArgv, LIVE)).then(acquire("exact", LIVE))
+    .expect(safe and last.result == "Complete" and s.attempts == 0 and s.effects == 0 and s.receipt == 0)
+    .then(release).then(outerRelease).expect(safe and s.releases == 1 and not(s.outer))
 
 }
