@@ -45,12 +45,13 @@ Held_Observer :: struct {
 	allocator: mem.Allocator,
 	mounted: bool,
 	retained: Held_File_Observation,
+	// lifetime: checked workers borrow the caller's stationary latch until released.
+	checks: ^Read_Checks,
 }
 
 @(private = "file")
 held_observer_finish :: proc(working: ^Held_Observer, tree: ^Held_Tree, failure: Held_Tree_Failure) -> (Held_Tree, Held_Tree_Failure) {
-	result := failure
-	if destroy_held_file(&working.retained) != .None && result.cleanup == .None do result.cleanup = .IO
+	result := held_observer_release(working, failure)
 	if result != {} {
 		held_tree_destroy(tree)
 		return {}, result
@@ -58,6 +59,13 @@ held_observer_finish :: proc(working: ^Held_Observer, tree: ^Held_Tree, failure:
 	owned := tree^
 	tree^ = {}
 	return owned, {}
+}
+
+@(private)
+held_observer_release :: proc(working: ^Held_Observer, failure: Held_Tree_Failure) -> Held_Tree_Failure {
+	result := failure
+	if destroy_held_file(&working.retained) != .None && result.cleanup == .None do result.cleanup = .IO
+	return result
 }
 
 @(private = "file")
@@ -78,10 +86,11 @@ held_observer_error :: proc(err: Held_File_Error) -> dd.Error {
 @(private = "file")
 held_observer_read :: proc(
 	fd: posix.FD, parent: posix.FD, request: Held_File_Request, allocator: mem.Allocator,
-	out: ^Held_File_Observation,
+	out: ^Held_File_Observation, $checked: bool, c: ^Read_Checks,
 ) -> (failure: Held_Tree_Failure) {
 	input := request
 	if input.ticket.mode == .Required {
+		if !read_tree_progress(checked, c, 1) do return {primary = .Invalid}
 		scratch, allocation := new(Held_Metadata_Scratch, allocator)
 		if allocation != nil do return {primary = .Allocation}
 		input.ticket_scratch = scratch
@@ -89,9 +98,21 @@ held_observer_read :: proc(
 	status: Held_File_Error
 	detail: Held_File_Failure
 	if input.ticket.mode == .Required {
-		out^, status = observe_held_file_with_ticket(parent, fd, input, input.ticket.name, allocator, &detail)
+		if !read_tree_progress(checked, c, 0) {
+			status = .Invalid
+		} else {
+			when checked {
+				out^, status = read_ticket_file(c, parent, fd, input, input.ticket.name, allocator, &detail)
+			} else {
+				out^, status = observe_held_file_with_ticket(parent, fd, input, input.ticket.name, allocator, &detail)
+			}
+		}
 	} else {
-		out^, status = observe_held_file(parent, fd, input, allocator, &detail)
+		when checked {
+			out^, status = read_file(c, parent, fd, input, allocator, &detail)
+		} else {
+			out^, status = observe_held_file(parent, fd, input, allocator, &detail)
+		}
 	}
 	if status == .Cleanup {
 		failure = {held_observer_error(detail.primary), .IO}
@@ -110,16 +131,30 @@ held_observer_read :: proc(
 held_observer_file :: proc(data: rawptr, request: Held_Tree_File_Request) -> (Held_Tree_File_Observation, Held_Tree_Failure) {
 	working := (^Held_Observer)(data)
 	if working == nil do return {}, {primary = .Invalid}
-	if destroy_held_file(&working.retained) != .None do return {}, {cleanup = .IO}
+	return held_observer_file_impl(working, request, false, nil)
+}
+
+@(private)
+held_observer_file_impl :: proc(
+	working: ^Held_Observer, request: Held_Tree_File_Request, $checked: bool, c: ^Read_Checks,
+) -> (Held_Tree_File_Observation, Held_Tree_Failure) {
+	if released := held_observer_release(working, {}); released != {} do return {}, released
 
 	if request.parent < 0 || request.leaf == nil || request.scope.kind != .File ||
 	   request.max_bytes == 0 || request.max_bytes != held_tree_limit(request.kind) ||
 	   request.mode > 0o777 {
 		return {}, {primary = .Invalid}
 	}
-	leaf := string(request.leaf)
-	if len(leaf) == 0 || len(leaf) > 255 || leaf == "." || leaf == ".." ||
-	   strings.index_byte(leaf, '/') >= 0 || request.scope.slot[strings.last_index_byte(request.scope.slot, '/') + 1:] != leaf {
+	// Inspect at most one name's worth of bytes, even on invalid input.
+	name := ([^]u8)(request.leaf)
+	length := 0
+	for length <= 255 && name[length] != 0 do length += 1
+	if length == 0 || length > 255 do return {}, {primary = .Invalid}
+	leaf := string(name[:length])
+	slot := request.scope.slot
+	start := len(slot) - length
+	if leaf == "." || leaf == ".." || strings.index_byte(leaf, '/') >= 0 ||
+	   start < 0 || (start > 0 && slot[start - 1] != '/') || slot[start:] != leaf {
 		return {}, {primary = .Invalid}
 	}
 	if request.id != request.identity.id || request.id.device != request.scope.parent.device {
@@ -155,38 +190,46 @@ held_observer_file :: proc(data: rawptr, request: Held_Tree_File_Request) -> (He
 	if input.ticket.mode == .Required && input.ticket_check.mode != .Pinned do return {}, {primary = .Pin}
 
 	parent_stat: posix.stat_t
-	if err := held_tree_fd_stat(request.parent, &parent_stat); err != .None do return {}, {primary = err}
+	if err := held_tree_fd_stat_impl(request.parent, &parent_stat, checked, c); err != .None do return {}, {primary = err}
 	if !posix.S_ISDIR(parent_stat.st_mode) || held_tree_identity(parent_stat).id != input.parent_id {
 		return {}, {primary = .Identity}
 	}
 	// The walker enforces one owner throughout the app. A mount app can
 	// belong to root or euid regardless of the mounted root's owner.
+	if !read_tree_progress(checked, c, 0) || !read_tree_progress(checked, c, 1) do return {}, {primary = .Invalid}
 	input.uid = parent_stat.st_uid
 	if input.uid != posix.geteuid() && (!working.mounted || input.uid != 0) do return {}, {primary = .Identity}
+	if !read_tree_progress(checked, c, 0) do return {}, {primary = .Invalid}
 
 	node: Held_Tree_Node
-	failure := Held_Tree_Failure{
-		primary = held_tree_open_node(&node, request.parent, request.leaf, false,
-			input.mode, request.id, input.uid, input.max_length),
+	failure: Held_Tree_Failure
+	when checked {
+		node, failure = read_tree_open_node(c, request.parent, request.leaf, false,
+			input.mode, request.id, input.uid, input.max_length)
+	} else {
+		failure.primary = held_tree_open_node(&node, request.parent, request.leaf, false,
+			input.mode, request.id, input.uid, input.max_length)
 	}
-	if failure.primary == .None {
+	if failure == {} {
 		if held_tree_identity(node.stat) != request.identity {
 			failure.primary = .Identity
 		} else {
-			failure = held_observer_read(node.fd, request.parent, input, working.allocator, &working.retained)
+			failure = held_observer_read(node.fd, request.parent, input, working.allocator, &working.retained, checked, c)
 		}
 	}
+	// Close even on veto or cleanup-only failure. A failed close is final.
 	if node.open && posix.close(node.fd) != .OK && failure.cleanup == .None do failure.cleanup = .IO
 
 	if failure == {} {
 		pin := working.retained.pin
 		if pin.id != request.id || pin.parent != input.parent_id || pin.stamp != held_file_stamp(node.stat) {
 			failure.primary = .Identity
+		} else if !read_tree_progress(checked, c, 0) {
+			failure.primary = .Invalid
 		} else {
 			// lifetime: the walker consumes this borrow before the next callback or return.
 			return {pin.id, pin.content.length, pin.content.digest, working.retained.bytes}, {}
 		}
 	}
-	if destroy_held_file(&working.retained) != .None && failure.cleanup == .None do failure.cleanup = .IO
-	return {}, failure
+	return {}, held_observer_release(working, failure)
 }
