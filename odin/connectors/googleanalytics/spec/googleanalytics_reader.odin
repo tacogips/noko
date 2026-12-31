@@ -230,7 +230,7 @@ READER_ROWS := [?]Row{
 	 "--parent RESOURCE [--page VALUE]", "google-analytics ga_search_ads360_links --account demo --grant ga_search_ads360_links --parent properties/123", true},
 	{76, "ga_search_change_history_events", "noko.connector.google-analytics.ga_search_change_history_events", "gaSearchChangeHistoryEvents", .Reader, .Read, .Admin_Beta, .POST,
 	 "{account}:searchChangeHistoryEvents", "accounts/{account}", []Argument{{"account", .Resource, true}, {"request", .Json, true}}, .Object, "GAChangeHistorySearchResult", "", {0, MAX_REPLY},
-	 "--account RESOURCE --request JSON", "google-analytics ga_search_change_history_events --account demo --grant ga_search_change_history_events --account accounts/123 --request '{}'", true},
+	 "--target-account RESOURCE --request JSON", "google-analytics ga_search_change_history_events --account demo --grant ga_search_change_history_events --target-account accounts/123 --request '{}'", true},
 	{77, "ga_sk_ad_network_conversion_value_schema", "noko.connector.google-analytics.ga_sk_ad_network_conversion_value_schema", "gaSKAdNetworkConversionValueSchema", .Reader, .Read, .Admin_Alpha, .GET,
 	 "{name}", "properties/{property}/dataStreams/{dataStream}/sKAdNetworkConversionValueSchema/{schema}", []Argument{{"name", .Resource, true}}, .Object, "GASKAdNetworkConversionValueSchema", "", {0, MAX_REPLY},
 	 "--name RESOURCE", "google-analytics ga_sk_ad_network_conversion_value_schema --account demo --grant ga_sk_ad_network_conversion_value_schema --name properties/123/dataStreams/123/sKAdNetworkConversionValueSchema/123", true},

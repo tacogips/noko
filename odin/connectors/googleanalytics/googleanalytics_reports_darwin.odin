@@ -1,0 +1,151 @@
+package googleanalytics
+
+import "core:mem"
+import "core:strconv"
+import strict "../../authusers/strictjson"
+import effects "../soceffects"
+import secret "../secret"
+import social "../socialauth"
+import spec "spec"
+
+@(private)
+REPORT_PAGES :: 100
+
+@(private)
+Report :: struct {
+	enabled, seen: bool,
+	remaining: u64,
+	offset, limit, count: u64,
+	request, first: strict.Node,
+	rows: [dynamic]strict.Node,
+	pages: [REPORT_PAGES]effects.Digest,
+	page_count: int,
+}
+
+@(private)
+supports_offset :: proc(row: spec.Row) -> bool {
+	switch row.field {
+	case "gaRunReport", "gaQueryAudienceExport", "gaQueryAudienceList", "gaQueryReportTask",
+	     "gaRunAccountAccessReport", "gaRunPropertyAccessReport": return true
+	}
+	return false
+}
+
+@(private)
+natural :: proc(node: strict.Node) -> (u64, bool) {
+	if node.kind != .Number && node.kind != .String do return 0, false
+	if node.text == "" do return 0, false
+	for c in node.text {
+		if c < '0' || c > '9' do return 0, false
+	}
+	return strconv.parse_u64(node.text)
+}
+
+@(private)
+setup_report :: proc(w: ^Work) -> bool {
+	if !supports_offset(w.row) do return true
+	request, valid := effects.decode_json(string(w.wire.body), effects.json_bounds(spec.MAX_DOCUMENT), w.scratch)
+	if valid != .Valid || request.kind != .Object do return false
+	report := &w.report
+	report.enabled, report.remaining, report.request = true, spec.MAX_REPLY, request
+	if offset, found := strict.member(request, "offset"); found && offset.kind != .Null {
+		value, parsed := natural(offset)
+		if !parsed do return false
+		report.offset = value
+	}
+	if limit, found := strict.member(request, "limit"); found && limit.kind != .Null {
+		value, parsed := natural(limit)
+		if !parsed || value == 0 do return false
+		report.limit = value
+	}
+	rows, err := make([dynamic]strict.Node, 0, 0, w.scratch)
+	if err != nil do return false
+	report.rows = rows
+	return true
+}
+
+@(private)
+report_wire :: proc(w: ^Work, cursor: string, a: mem.Allocator) -> (effects.Wire, bool) {
+	report := &w.report
+	if cursor == "" do return w.wire, !report.seen
+	offset, parsed := strconv.parse_u64(cursor)
+	if !report.seen || !parsed || offset != report.offset do return {}, false
+	// Allocate in the request arena because authorization checks borrow the
+	// exact current wire until the page is published.
+	_ = a
+	keys, key_error := make([]string, len(report.request.keys)+1, w.scratch)
+	items, items_error := make([]strict.Node, len(keys), w.scratch)
+	raw, raw_error := make([]u8, spec.MAX_DOCUMENT, w.scratch)
+	number, number_error := make([]u8, 20, w.scratch)
+	if key_error != nil || items_error != nil || raw_error != nil || number_error != nil do return {}, false
+	n := copy(keys, report.request.keys)
+	copy(items, report.request.items)
+	position := n
+	for key, i in keys[:n] {
+		if key == "offset" do position = i
+	}
+	if position == n do n += 1
+	keys[position] = "offset"
+	items[position] = {kind = .Number, text = strconv.write_uint(number, offset, 10)}
+	json := strict.Node{kind = .Object, keys = keys[:n], items = items[:n]}
+	writer := Writer{bytes = raw}
+	if !json_value(&writer, json, w.scratch) do return {}, false
+	w.wire.body = raw[:writer.n]
+	w.wire.limits.body = report.remaining
+	return w.wire, true
+}
+
+@(private)
+report_page :: proc(w: ^Work, reply: ^effects.Response, a: mem.Allocator) -> (effects.Page, bool) {
+	r := &w.report
+	if u64(len(reply.body)) > r.remaining do return {}, false
+	r.remaining -= u64(len(reply.body))
+	// Keep all tree storage until the final projection has been staged.
+	root, valid := response_node(reply, w.scratch)
+	if !valid || !redact_node(&root, secret.expose(social.lease_secret(&w.lease)), w.scratch) do return {}, false
+	total, has_count := strict.member(root, "rowCount")
+	rows, has_rows := strict.member(root, "rows")
+	if !has_count && !has_rows && !r.seen {
+		return render_page(w, root, a)
+	}
+	count, number := natural(total)
+	if !has_count || !number || (has_rows && rows.kind != .Array) || (r.seen && count != r.count) do return {}, false
+	n := u64(len(rows.items))
+	if (n > 0 && r.offset >= count) || (r.offset < count && (n == 0 || n > count-r.offset)) ||
+	   (r.limit != 0 && n > r.limit) || r.page_count >= len(r.pages) {
+		return {}, false
+	}
+	fingerprint_buffer, allocated := make([]u8, spec.MAX_REPLY, a)
+	if allocated != nil do return {}, false
+	fingerprint := Writer{bytes = fingerprint_buffer}
+	if has_rows && !json_value(&fingerprint, rows, a) do return {}, false
+	id := digest({string(fingerprint_buffer[:fingerprint.n])})
+	for prior in r.pages[:r.page_count] {
+		if prior == id do return {}, false
+	}
+	r.pages[r.page_count] = id
+	r.page_count += 1
+	if !r.seen {
+		r.first, r.count, r.seen = root, count, true
+	}
+	if appended, err := append(&r.rows, ..rows.items); err != nil || appended != len(rows.items) do return {}, false
+	r.offset += n
+	if r.offset >= r.count {
+		for key, i in r.first.keys {
+			if key == "rows" do r.first.items[i] = {kind = .Array, items = r.rows[:]}
+		}
+		return render_page(w, r.first, a)
+	}
+	buffer, err := make([]u8, 20, a)
+	if err != nil do return {}, false
+	return {next = strconv.write_uint(buffer, r.offset, 10), items = n}, true
+}
+
+@(private)
+read_work :: proc(w: ^Work, allocator: mem.Allocator) -> effects.Outcome {
+	pages := 1
+	if w.report.enabled do pages = REPORT_PAGES
+	result, _ := effects.read_pages(&w.ctx, w.access, "", {pages, spec.MAX_REPLY, 0, effects.MAX_CURSOR},
+		read_wire, decode_page, allocator)
+	return result
+}

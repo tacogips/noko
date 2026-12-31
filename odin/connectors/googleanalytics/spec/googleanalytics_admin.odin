@@ -123,7 +123,7 @@ ADMIN_ROWS := [?]Row{
 	{269, "ga_provision_account_ticket", "noko.connector.google-analytics.ga_provision_account_ticket", "gaProvisionAccountTicket", .Admin, .Write, .Admin_Alpha, .POST,
 	 "accounts:provisionAccountTicket", "", []Argument{{"body", .Json, true}}, .Object, "JSON", "", {0, MAX_REPLY},
 	 "--body JSON", "google-analytics ga_provision_account_ticket --account demo --grant ga_provision_account_ticket --body '{}' --plan", true},
-	{270, "ga_submit_user_deletion", "noko.connector.google-analytics.ga_submit_user_deletion", "gaSubmitUserDeletion", .Admin, .Write, .Admin_Alpha, .POST,
+	{270, "ga_submit_user_deletion", "noko.connector.google-analytics.ga_submit_user_deletion", "gaSubmitUserDeletion", .Admin, .Delete, .Admin_Alpha, .POST,
 	 "{name}:submitUserDeletion", "properties/{id}", []Argument{{"name", .Resource, true}, {"body", .Json, true}}, .Object, "JSON", "", {0, MAX_REPLY},
 	 "--name RESOURCE --body JSON", "google-analytics ga_submit_user_deletion --account demo --grant ga_submit_user_deletion --name properties/123 --body '{}' --plan", true},
 	{271, "ga_update_account_access_binding", "noko.connector.google-analytics.ga_update_account_access_binding", "gaUpdateAccountAccessBinding", .Admin, .Write, .Admin_Alpha, .PATCH,

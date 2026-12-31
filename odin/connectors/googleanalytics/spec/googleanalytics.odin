@@ -1,6 +1,7 @@
 package spec
 
 import "core:strings"
+import "core:unicode/utf8"
 
 FAMILY :: "google-analytics"
 VERSION :: 1
@@ -150,9 +151,9 @@ resource_matches :: proc(value, pattern: string) -> bool {
 }
 
 safe_text :: proc(text: string, limit: int) -> bool {
-	if len(text) == 0 || len(text) > limit do return false
+	if len(text) == 0 || len(text) > limit || !utf8.valid_string(text) do return false
 	for c in text {
-		if c < 32 || (c >= 127 && c <= 159) || c == 0xfffd do return false
+		if c < 32 || (c >= 127 && c <= 159) do return false
 	}
 	return true
 }
