@@ -22,6 +22,7 @@ Pinned_Run :: struct {
 	// Called once, after the journal and its first receipt are published and
 	// before any dispatch.
 	journaled:          proc(ctx: rawptr),
+	live:               Launch_Live_Proc, // optional foreground custody check
 }
 
 // What the saved state of one run confirms.
@@ -95,6 +96,17 @@ pinned_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
 	if point == .After_Create && run.journaled != nil { run.journaled(run.ctx) }
 }
 
+@(private)
+pinned_signalled :: proc(ctx: rawptr) -> bool {
+	run := (^Pinned_Context)(ctx).run
+	return (run.live != nil && !run.live(run.ctx)) || fr.native_signalled()
+}
+
+@(private)
+pinned_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
+	return !pinned_signalled(ctx)
+}
+
 // Run the saved bytes to a settled state and report only confirmed evidence.
 pinned_execute :: proc(run: Pinned_Run, a: mem.Allocator) -> Pinned_End {
 	revision, instance, ok := pinned_digests(run.source, a)
@@ -104,6 +116,10 @@ pinned_execute :: proc(run: Pinned_Run, a: mem.Allocator) -> Pinned_End {
 	platform.ctx = &state
 	platform.snapshot = pinned_snapshot
 	platform.barrier = pinned_barrier
+	if run.live != nil {
+		platform.signalled = pinned_signalled
+		platform.before_create = pinned_before_create
+	}
 	req := Request{op = .Run, verb = operation_name(.Run), root = run.root, run_id = run.run_id,
 		file = "selected", max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
 	out: Report
@@ -218,4 +234,12 @@ cancel_request :: proc(root: string, run_id: u64, selected: Maybe(Plan_Pin), pla
 	code := report_code(&out)
 	if len(code) >= 4 && code[:4] == "busy" { return .Unavailable }
 	return .Failed
+}
+
+// Checked journal presence for a desktop link. A decoded, committed running
+// journal can be shown while the terminal outcome remains unresolved.
+desktop_pinned_receipt :: proc(root: string, id: u64, pin: Plan_Pin) -> (Pinned_Terminal, bool) {
+	why: st.Reason
+	terminal := pinned_confirm(root, id, pin, nil, nil, &why)
+	return terminal, why == .None || why == .Incomplete
 }

@@ -283,11 +283,12 @@ when ODIN_TEST {
 // The one confirmed read. The optional observer is private and synchronous. It
 // sees each validated frame and its data counts only when this returns None.
 @(private)
-session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr, typed := false, allow_catalog := false) -> (projection: Receipt_Data, reason: st.Reason) {
+session_read_observed :: proc(root: string, id: u64, observe: st.Observer, observe_ctx: rawptr, typed := false, allow_catalog := false, exact_catalog: ^Desktop_Catalog_Pin = nil) -> (projection: Receipt_Data, reason: st.Reason) {
  if id == 0 {return {}, .Invalid}
- root_fd, device, _, rr := walk_root(root)
+ root_fd, device, inode, rr := walk_root(root)
  if rr != .None {return {}, rr}
  defer close_fd(root_fd)
+ if exact_catalog != nil && (exact_catalog.device != device || exact_catalog.inode != inode) {return {}, .Identity_Mismatch}
  name: [18]u8
  copy(name[:2], "h-")
  hex := id_hex(id)
@@ -313,6 +314,11 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  receipt, info, pair_reason := session_pair_verified(host, device, &check, id, allow_catalog)
  if pair_reason != .None {return {}, pair_reason}
  defer session_check_release(&check)
+ if exact_catalog != nil {
+  key, decoded := catalog_snapshot_decode(check.catalog_snapshot[:check.catalog_n])
+  if !decoded || key != exact_catalog.key || check.catalog_revision != exact_catalog.plan.revision ||
+     check.pin_bytes != exact_catalog.plan.instance {return {}, .Identity_Mismatch}
+ }
  header := info.header
  contract := check.contract
  fingerprint := info.fingerprint
@@ -351,4 +357,19 @@ session_mismatch_reason :: proc(selected: rs.Header, summary: st.Summary, header
   if summary.revision > receipt.revision {return .Stale}
  }
  return .Bad_Result
+}
+
+// The exact binding of a reserved default desktop run. Recovery never infers
+// ownership from the default run number on its own.
+Desktop_Catalog_Pin :: struct {
+ device, inode: u64,
+ key: Catalog_Coord,
+ plan: Plan_Pin,
+}
+
+desktop_catalog_receipt :: proc(root: string, id: u64, pin: Desktop_Catalog_Pin) -> (Pinned_Terminal, bool) {
+ pin := pin
+ receipt, reason := session_read_observed(root, id, nil, nil, allow_catalog = true, exact_catalog = &pin)
+ if reason != .None {return {end = .Unconfirmed}, false}
+ return {pinned_end(receipt.terminal.cause), receipt.terminal.cause, receipt.revision, receipt.chain}, true
 }

@@ -122,6 +122,8 @@ Launch_Run :: struct {
 	catalog:    ^Catalog_Launch_Intent,
 	observe:    Catalog_Launch_Observe,
 	observe_ctx: rawptr,
+	journaled: proc(ctx: rawptr),
+	journaled_ctx: rawptr,
 	dispatches, joined_results: int,
 	standalone: ^Standalone_Run, // set by standalone_execute only, same frame
 }

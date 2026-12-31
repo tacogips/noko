@@ -4,10 +4,7 @@ package runhost
 import "core:crypto/sha2"
 import "core:mem"
 import "core:sys/posix"
-import fr "../flowrun"
 import lg "../launchgate"
-import ms "../modelswitch"
-import sg "../stepgrant"
 
 // Kept at a stable address by the launch server. Request strings borrow
 // immutable argv. The separate commitments also detect drift in borrowed views.
@@ -99,32 +96,18 @@ catalog_launch_store_bound :: proc(intent: ^Catalog_Launch_Intent) -> bool {
 
 // The caller owns the preview bytes through admission. Only digest values
 // and limits survive the read-only preparation.
-catalog_launch_admit :: proc(intent: ^Catalog_Launch_Intent, sel: Catalog_Selected, a: mem.Allocator) -> bool {
+catalog_launch_admit :: proc(intent: ^Catalog_Launch_Intent, sel: Catalog_Selected, a: mem.Allocator,
+	review_out: ^Catalog_Launch_Review = nil) -> bool {
+	if review_out != nil {review_out^ = {}}
 	req := &intent.req
 	if intent.admitted || !catalog_launch_unchanged(intent) || !catalog_coordinates_match(sel.coord, req.snapshot) ||
 	   !catalog_source_bounded(sel.source) { return false }
-	supplied := req.has_grant || req.profile_mode
-	ad, code := admit_source_inputs(sel.source, input_view(&req.inputs), supplied, a)
-	if code != "" { return false }
-	defer admitted_release(&ad)
-	if !catalog_admission_matches(&ad, sel.coord.id, sel.source, sel.revision, sel.instance) { return false }
-	plan := admitted_plan(&ad)
-	apply_access_rule(plan, ACCESS_CREATE_RULE)
-	if fr.plan_versioned(plan) && !versioned_request_ok(req^, false) { return false }
-	if sg.admit_run(plan_needs(plan), request_given(req, false)) != .Granted { return false }
-	if req.has_grant && fr.grant_access_check(plan, &req.grant).refused { return false }
-	if req.profile_mode {
-		pgrants: [ms.MAX_PROFILES]Profile_Grant
-		grants: [ms.MAX_PROFILES]fr.Grant
-		if !profile_preflight(req^, &pgrants, &grants) { return false }
-		for i in 0 ..< req.profile_count {
-			if fr.grant_access_check(plan, &grants[i]).refused { return false }
-		}
-	}
-	intent.revision, intent.instance = ad.revision, ad.instance
-	intent.max_issues = ad.max_issues
-	intent.effective = min(req.max_steps, ad.max_issues)
+	review, ok := catalog_launch_preflight(req^, sel, a)
+	if !ok {return false}
+	intent.revision, intent.instance = review.revision, review.instance
+	intent.max_issues, intent.effective = review.max_issues, review.max_steps
 	intent.admitted = true
+	if review_out != nil {review_out^ = review}
 	return true
 }
 
@@ -141,14 +124,15 @@ catalog_launch_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
 	return lg.lg_catalog_commit(run.gate, base, facts)
 }
 
-// Count acknowledged dispatches and the staged agent result, which the
-// ordinary coordinator observes only after the physical worker join.
-when RUNHOST_DRIVER {
-	@(private)
-	catalog_launch_driver_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
-		run := (^Launch_Run)(ctx)
-		if point == .After_Dispatch { run.dispatches += 1 }
-		if point == .After_Result_Sync { run.joined_results += 1 }
+// Reports only after the initial receipt is published. The application checks
+// the durable binding again before treating this observation as a run link.
+@(private)
+catalog_launch_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
+	run := (^Launch_Run)(ctx)
+	if point == .After_Create && run.journaled != nil {run.journaled(run.journaled_ctx)}
+	when RUNHOST_DRIVER {
+		if point == .After_Dispatch {run.dispatches += 1}
+		if point == .After_Result_Sync {run.joined_results += 1}
 		driver_barrier(ctx, point)
 	}
 }
@@ -156,16 +140,18 @@ when RUNHOST_DRIVER {
 catalog_launch_execute :: proc(
 	intent: ^Catalog_Launch_Intent, host: ^Catalog_Host, gate: ^lg.Gate,
 	live: Launch_Live_Proc, live_ctx: rawptr, observe: Catalog_Launch_Observe, observe_ctx: rawptr, a: mem.Allocator,
+	journaled: proc(ctx: rawptr) = nil, journaled_ctx: rawptr = nil,
 ) -> Launch_Report {
 	if intent == nil || !intent.admitted || gate == nil || observe == nil || !catalog_host_complete(host) { return {} }
-	run := Launch_Run{catalog = intent, gate = gate, live = live, live_ctx = live_ctx, observe = observe, observe_ctx = observe_ctx, a = a}
+	run := Launch_Run{catalog = intent, gate = gate, live = live, live_ctx = live_ctx, observe = observe, observe_ctx = observe_ctx, a = a,
+		journaled = journaled, journaled_ctx = journaled_ctx}
 	if gate.phase != .Published || gate.rights != 1 || !gate.borrow || !gate.authenticated ||
 	   !gate.admitted || gate.stop || gate.claimed || launch_signalled(&run) ||
 	   !catalog_launch_unchanged(intent) { return {} }
 	platform := launch_platform(&run)
 	platform.snapshot = nil
 	platform.before_create = catalog_launch_before_create
-	when RUNHOST_DRIVER { platform.barrier = catalog_launch_driver_barrier }
+	if RUNHOST_DRIVER || journaled != nil {platform.barrier = catalog_launch_barrier}
 	out: Report
 	code := execute_catalog(intent.req, host, platform, a, &out)
 	report := launch_confirm(intent.req, gate, &out, code, intent)
