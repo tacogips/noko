@@ -1284,8 +1284,8 @@ module desktopimageapproval {
   pure def key(operation: int, operand: int): int = operation * 65536 + operand
   pure def keyOf(inputChoice: InputClass): int = key(inputChoice.offered, inputChoice.sampled)
   pure def keyInput(code: int): InputClass = pick(code / 65536, code % 65536)
-  pure def keysIf(condition: bool, keys: Set[int]): Set[int] =
-    if (condition) keys else Set()
+  pure def keysIf(condition: bool, selectedKeysOnlyHere: Set[int]): Set[int] =
+    if (condition) selectedKeysOnlyHere else Set()
   pure def at(operation: int, operand: int): int = key(operation, operand)
   pure def cleanAt(operation: int): int = at(operation, clean)
   pure def siteKey(operation: int): int = at(operation, siteOperand(operation))
