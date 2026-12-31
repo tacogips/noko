@@ -120,6 +120,12 @@ observe_store :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
 	p := &o.view
 	p^ = {authorized = c.authorized, live = c.live, row = c.row, next = c.next,
 		held = c.held.session, count = cohort.count, selected_rev = c.selection.revision}
+	if !c.authorized || !c.live || c.birth != o.store.plans[0] ||
+	   ins.text_string(&view.row.identity) != IDENTITY || view.row.scope != o.store.target.scope ||
+	   ins.text_string(&view.row.profile) != o.store.target.profile || ins.text_string(&view.row.binding.workflow) != WORKFLOW {
+		o.problem = "store.authority"
+		return {}
+	}
 	if len(view.history) > len(p.rows) {
 		o.problem = "store.history.length"
 		return {}
@@ -139,12 +145,19 @@ observe_store :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
 		}
 	}
 	p.length = len(view.history)
+	grants := FIXTURE_GRANTS
+	active_sessions: [x.MAX_CONCURRENT]u64
+	active_count: int
+	starting := false
+	previous: u64
 	for &item, i in view.history {
 		record := item.record
-		if record.session == 0 || record.session > u64(len(o.store.grants)) {
+		if record.session <= previous || record.session >= c.next ||
+		   record.session > u64(len(o.store.grants)) {
 			o.problem = "store.history.session"
 			return {}
 		}
+		previous = record.session
 		label := ins.text_string(&item.reason)
 		p.rows[i] = {
 			id = record.session, revision = record.revision, phase = record.phase, retired = item.retired,
@@ -153,6 +166,30 @@ observe_store :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
 			grant = o.store.grants[record.session - 1],
 			label = 0 if label == "" else 1 if label == CANCEL_LABEL else max(u64),
 		}
+		r := p.rows[i]
+		if r.retired || r.plan < 1 || r.plan > len(SOURCES) || r.instance != r.plan + 10 ||
+		   r.grant != grants[r.plan - 1] || r.label > 1 {
+			o.problem = "store.history.payload"
+			return {}
+		}
+		if x.active(record.phase) {
+			if active_count >= len(active_sessions) {
+				o.problem = "store.cohort.capacity"
+				return {}
+			}
+			active_sessions[active_count] = record.session
+			active_count += 1
+			starting = starting || record.phase == .Starting
+		}
+	}
+	if cohort.sessions != active_sessions || cohort.count != active_count ||
+	   cohort.starting != starting || (active_count == 0 && c.held != {}) {
+		o.problem = "store.cohort.fold"
+		return {}
+	}
+	if active_count > 0 && c.held.session != active_sessions[active_count - 1] {
+		o.problem = "store.cohort.held"
+		return {}
 	}
 	if o.image != nil {
 		o.image^ = capture_image(view)
@@ -238,16 +275,27 @@ change :: proc(s: Site, store: ^Store, input: Input) -> (decision: x.Decision, s
 	d, c := call.decision, call.ctx
 	if input.op == .Reload && d.reason == .None {
 		want := selection(store, input.target, c.row)
-		if !same(s, "reload.selection", want, d.selection) {return {}, false}
+		expected := x.Decision{selection = want, effect = .Select if want != c.selection else .None}
+		if !same(s, "reload.decision", expected, d) {return {}, false}
 	}
 	// Signal and an equal-terminal retry return an exact record even though
 	// the store publishes nothing. Check the payload independently of the effect.
 	if d.effect == .Signal || (input.op == .Settle && d.reason == .None && d.effect == .None) {
-		if !same(s, "target.record", c.target, d.record) {return {}, false}
+		expected := x.Decision{effect = .Signal if input.op == .Cancel else .None, record = c.target}
+		if !same(s, "target.decision", expected, d) {return {}, false}
 	}
-	if d.reason != .None {
-		if !same(s, "refusal.record", x.Record{}, d.record) ||
-		   !same(s, "refusal.selection", x.Selection{}, d.selection) {return {}, false}
+	if d.effect == .Update {
+		next := c.target
+		#partial switch input.op {
+		case .Start: next.phase = .Running
+		case .Cancel: next.phase = .Cancelling
+		case .Settle: next.phase = .Completed if input.arg == 1 else .Cancelled
+		}
+		expected := x.Decision{effect = .Update, record = next, first = input.op == .Cancel}
+		if !same(s, "target.update", expected, d) {return {}, false}
+	}
+	if d.reason != .None && !same(s, "change.refused.decision", x.Decision{reason = d.reason}, d) {
+		return {}, false
 	}
 	return d, true
 }
@@ -311,6 +359,51 @@ read_image_fd :: proc(fd: posix.FD) -> ([]byte, u64) {
 unchanged_image :: proc(s: Site, store: ^Store, before: Image) -> bool {
 	after := read_image(s, store) or_return
 	defer delete(after.bytes)
+	return same_image(s, before, after)
+}
+
+@(private)
+same_image :: proc(s: Site, before, after: Image) -> bool {
 	return same(s, "store.image.inode", before.inode, after.inode) &&
 		(bytes.equal(before.bytes, after.bytes) || fail(s, "store.image.bytes", "unchanged image", "different bytes"))
+}
+
+@(private)
+different_image :: proc(s: Site, before, after: Image) -> bool {
+	return (!bytes.equal(before.bytes, after.bytes) ||
+		fail(s, "store.image.bytes", "new published bytes", "unchanged bytes")) &&
+		(before.inode != after.inode ||
+		fail(s, "store.image.inode", "atomic replacement", after.inode))
+}
+
+@(private)
+changed_image :: proc(s: Site, store: ^Store, before: Image) -> bool {
+	after := read_image(s, store) or_return
+	defer delete(after.bytes)
+	return different_image(s, before, after)
+}
+
+@(private)
+append_projection :: proc(before: Projection, store: ^Store, record: x.Record) -> Projection {
+	after := before
+	grants := FIXTURE_GRANTS
+	plan := digest_id(record.selected.revision, store.plans, true)
+	after.rows[after.length] = {id = record.session, revision = record.revision,
+		plan = plan, instance = digest_id(record.selected.instance, store.plans, false),
+		grant = grants[plan - 1], phase = record.phase}
+	after.length += 1
+	after.next += 1
+	refold(&after)
+	return after
+}
+
+@(private)
+refold :: proc(p: ^Projection) {
+	p.count, p.held = 0, 0
+	for row in p.rows[:p.length] {
+		if x.active(row.phase) {
+			p.count += 1
+			p.held = row.id
+		}
+	}
 }

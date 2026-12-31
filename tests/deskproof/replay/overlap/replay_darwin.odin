@@ -7,12 +7,18 @@ import host "../../../../odin/instancehost"
 import ins "../../../../odin/instances"
 
 @(private)
-replay :: proc(path: string, states: []State) -> bool {
-	s := Site{path, 0}
+replay :: proc(path: string, states: []State, physical: bool, failure: ^Failure = nil) -> bool {
+	s := Site{path = path, failure = failure}
+	if len(states) == 0 {return fail(s, "states.length", "at least init", 0)}
+	for state, i in states {
+		s.step = i
+		if !same(s, "lockedWriter", physical, state.locked_writer) {return false}
+	}
+	s.step = 0
 	dir: [4096]u8
 	root := open_fixture(s, &dir) or_return
 	store: Store
-	ok := init_store(s, &store, root) && replay_steps(path, states, &store)
+	ok := init_store(s, &store, root) && replay_steps(s, states, &store, physical)
 	// This is the directory returned by mkdtemp, never the caller's TMPDIR.
 	cleaned := close_fixture(s, root)
 	return ok && cleaned
@@ -20,7 +26,7 @@ replay :: proc(path: string, states: []State) -> bool {
 
 @(private)
 History :: struct {
-	path: string,
+	site: Site,
 	states: []State,
 	store: ^Store,
 	frozen: host.Desktop_Run,
@@ -30,13 +36,15 @@ History :: struct {
 }
 
 @(private)
-replay_steps :: proc(path: string, states: []State, store: ^Store) -> bool {
-	if len(states) == 0 {return false}
-	s := Site{path, 0}
-	base := freeze(s, store) or_return
-	h := History{path = path, states = states, store = store, locked_writer = states[0].locked_writer,
-		frozen_admission = project_admission(store, base)}
-	h.frozen_admission.next = 0
+BASE_PROJECTION :: Projection{authorized = true, live = true, row = 1, next = 1, selected = 1, selected_rev = 1}
+
+@(private)
+replay_steps :: proc(s: Site, states: []State, store: ^Store, physical: bool) -> bool {
+	base := BASE_PROJECTION
+	initial := observe(s, store) or_return
+	if !compare_projection(s, "init", base, initial) {return false}
+	h := History{site = s, states = states, store = store, locked_writer = physical,
+		frozen_admission = {row = base.row, selected = base.selected, selected_rev = base.selected_rev}}
 	return walk(&h, 0)
 }
 
@@ -52,7 +60,8 @@ project_admission :: proc(store: ^Store, guard: host.Desktop_Run) -> Frozen_Admi
 @(private)
 walk :: proc(h: ^History, start: int) -> bool {
 	for i in start ..< len(h.states) {
-		s := Site{h.path, i}
+		s := h.site
+		s.step = i
 		want := h.states[i]
 		input := want.event.input
 		store := h.store
@@ -61,14 +70,13 @@ walk :: proc(h: ^History, start: int) -> bool {
 		if input.op != .probe && !compare_projection(s, "last.before", want.event.before, before) {
 			return false
 		}
+		if !legal_action(s, h, before, input) {return false}
 		actual := Event{input = input, before = before}
 		d: x.Decision
 		mutated := false
 		switch input.op {
 		case .init:
 		case .freezeTwo:
-			if !same(s, "freeze.nextId", input.target, before.next) ||
-			   !same(s, "freeze.previous", u64(0), h.frozen.next) {return false}
 			h.frozen = admission(store.pin, current)
 			if !same(s, "freeze.root", store.pin, h.frozen.binding.root) ||
 			   !same(s, "freeze.birth", store.plans[0], h.frozen.binding.birth) ||
@@ -80,14 +88,13 @@ walk :: proc(h: ^History, start: int) -> bool {
 		case .slotProbe:
 			c := current.ctx
 			d = x.decide_overlap(c, {op = .Run, expected = c.row}, .Concurrent_Run, current.cohort)
-			if d.effect == .Reserve {
-				record := x.Record{session = c.next, revision = c.row, phase = .Starting,
-					selected = c.selection.digests}
-				if !same(s, "slots.reserve.record", record, d.record) {return false}
-			}
+			want := x.Decision{effect = .Reserve,
+				record = {session = c.next, revision = c.row, phase = .Starting, selected = c.selection.digests}}
+			if !same(s, "slots.policy.decision", want, d) {return false}
 			actual.physical = physical_probe(s, int(input.target)) or_return
 		case .Run:
 			historical, policy := run_queries(current, input.target)
+			if !check_run_queries(s, current, input.target, historical, policy) {return false}
 			actual.reason, actual.effect, actual.first = historical.reason, historical.effect, historical.first
 			actual.run.policy = verdict(policy)
 			if historical.reason == .Busy && before.length == 3 {
@@ -105,7 +112,9 @@ walk :: proc(h: ^History, start: int) -> bool {
 			mutated = writer.effect == .Reserve
 			if !h.locked_writer && historical.effect == .Reserve && !mutated {
 				if !unchanged_image(s, store, image) ||
-				   !compare_event(h, s, actual) {return false}
+				   !compare_event(h, s, actual) ||
+				   !compare_projection(s, "run.abstract_successor", want.current,
+					append_projection(before, store, historical.record)) {return false}
 				// The old abstract schedule cannot advance with this frozen
 				// authority. Report the unresolved native post-state.
 				return fail(s, "run.abstract_native_correspondence", verdict(historical), verdict(writer))
@@ -122,7 +131,50 @@ walk :: proc(h: ^History, start: int) -> bool {
 			actual.reason, actual.effect, actual.first = d.reason, d.effect, d.first
 		}
 		if !mutated && !unchanged_image(s, store, image) {return false}
-		if !compare_step(h, s, actual) {return false}
+		native := before
+		switch d.effect {
+		case .Select:
+			native.selected, native.selected_rev = input.target, before.row
+		case .Update:
+			for &row in native.rows[:native.length] {
+				if row.id == input.target {
+					row.phase = d.record.phase
+					if d.first {row.label = 1}
+				}
+			}
+			refold(&native)
+		case .None, .Reserve, .Release, .Signal:
+		}
+		if d.effect == .Select || d.effect == .Update {
+			if !changed_image(s, store, image) {return false}
+		}
+		// Native Run publication is checked at reserved under a fresh lock,
+		// before any suffix or host teardown can alter the successor.
+		expected := &native if input.op != .Run else nil
+		if !compare_step(h, s, actual, expected) {return false}
+	}
+	return true
+}
+
+@(private)
+legal_action :: proc(s: Site, h: ^History, before: Projection, input: Input) -> bool {
+	if !valid_input(s, input) {return false}
+	#partial switch input.op {
+	case .probe, .slotProbe:
+		return same(s, "probe.frozen", u64(0), h.frozen.next) &&
+			compare_projection(s, "probe.base", BASE_PROJECTION, before)
+	case .freezeTwo:
+		return same(s, "freeze.previous", u64(0), h.frozen.next) &&
+			same(s, "freeze.nextId", u64(1), before.next) &&
+			same(s, "freeze.nextId", before.next, input.target)
+	case .Run:
+		if input.arg == 1 {
+			return (h.frozen.next != 0 || fail(s, "run.frozen", "captured admission", 0)) &&
+				same(s, "run.input.nextId", h.frozen.next, input.target)
+		}
+		return (before.next <= 3 || before.count == x.MAX_CONCURRENT ||
+			fail(s, "run.fresh.enabled", "next <= 3 or full cohort", before.next)) &&
+			same(s, "run.input.nextId", before.next, input.target)
 	}
 	return true
 }
@@ -139,7 +191,8 @@ Run_Step :: struct {
 replay_create :: proc(data: rawptr, observed: Run_Observation) -> bool {
 	pending := (^Run_Step)(data)
 	h := pending.history
-	s := Site{h.path, pending.step}
+	s := h.site
+	s.step = pending.step
 	actual := pending.event
 	actual.run = observed
 	actual.run.policy = pending.event.run.policy
@@ -177,9 +230,10 @@ compare_event :: proc(h: ^History, s: Site, actual: Event) -> bool {
 }
 
 @(private)
-compare_step :: proc(h: ^History, s: Site, actual: Event) -> bool {
+compare_step :: proc(h: ^History, s: Site, actual: Event, native: ^Projection = nil) -> bool {
 	if !compare_event(h, s, actual) {return false}
 	after := observe(s, h.store) or_return
+	if native != nil && !compare_projection(s, "store.successor", native^, after) {return false}
 	if !compare_projection(s, "c", h.states[s.step].current, after) {return false}
 	h.previous = actual
 	return true
@@ -286,9 +340,11 @@ probe :: proc(s: Site, store: ^Store, input: Input) -> (projection: Projection, 
 	r := x.Request{op = .Run, expected = 1 if input.arg == 0 else 0}
 	d := x.decide_overlap(c, r, mode, cohort)
 	if d.effect == .Reserve {
-		record := x.Record{session = p.next, revision = p.row,
-			selected = c.selection.digests, phase = .Starting}
-		if !same(s, "probe.reserve.record", record, d.record) {return {}, {}, false}
+		want := x.Decision{effect = .Reserve,
+			record = {session = p.next, revision = p.row, selected = c.selection.digests, phase = .Starting}}
+		if !same(s, "probe.reserve.decision", want, d) {return {}, {}, false}
+	} else if !same(s, "probe.refused.decision", x.Decision{reason = d.reason}, d) {
+		return {}, {}, false
 	}
 	return p, d, true
 }

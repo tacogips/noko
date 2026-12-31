@@ -36,7 +36,7 @@ TWO_SLOTS :: `,{"#meta":{"index":2},"c":` + BASE + SLOT_HISTORY + SLOT_PREFIX +
 
 @(test)
 overlap_itf_checks_physical_capacity_and_rejects_tampering :: proc(t: ^testing.T) {
-	s := Site{"native ITF fixture", 0}
+	s := Site{path = "native ITF fixture", step = 0}
 	buf: [4096]byte
 	dir, ok := open_fixture(s, &buf)
 	if !testing.expect(t, ok) {return}
@@ -55,7 +55,7 @@ overlap_itf_checks_physical_capacity_and_rejects_tampering :: proc(t: ^testing.T
 
 @(test)
 overlap_frozen_next_loser_cannot_mutate_published_reservation :: proc(t: ^testing.T) {
-	s := Site{"native frozen reservation", 0}
+	s := Site{path = "native frozen reservation", step = 0}
 	buf: [4096]byte
 	root, ok := open_fixture(s, &buf)
 	if !testing.expect(t, ok) {return}
@@ -87,7 +87,7 @@ overlap_frozen_next_loser_cannot_mutate_published_reservation :: proc(t: ^testin
 
 @(test)
 overlap_cancel_and_terminal_retry_preserve_peer_and_first_label :: proc(t: ^testing.T) {
-	s := Site{"native cancel and settle", 0}
+	s := Site{path = "native cancel and settle", step = 0}
 	buf: [4096]byte
 	root, ok := open_fixture(s, &buf)
 	if !testing.expect(t, ok) {return}
@@ -136,7 +136,7 @@ STARTING :: `{"authorized":true,"count":{"#bigint":"1"},"held":{"#bigint":"1"},"
 
 @(test)
 overlap_physical_itf_observes_publication_and_creation_and_rejects_tampering :: proc(t: ^testing.T) {
-	s := Site{"physical overlap ITF", 0}
+	s := Site{path = "physical overlap ITF", step = 0}
 	buf: [4096]byte
 	dir, ok := open_fixture(s, &buf)
 	if !testing.expect(t, ok) {return}
@@ -192,7 +192,7 @@ overlap_physical_itf_observes_publication_and_creation_and_rejects_tampering :: 
 @(test)
 overlap_frozen_full_and_selection_refusals_preserve_store_image :: proc(t: ^testing.T) {
 	for full in ([2]bool{true, false}) {
-		s := Site{"native overlap frozen controls", 0}
+		s := Site{path = "native overlap frozen controls", step = 0}
 		buf: [4096]byte
 		root, ok := open_fixture(s, &buf)
 		if !testing.expect(t, ok) {return}
@@ -291,7 +291,7 @@ overlap_recorded_101_keeps_historical_query_and_physical_writer_distinct :: proc
 						observed, observed, observed, observed}},
 			}
 		}
-		testing.expect(t, replay("recorded101 physical" if physical else "recorded101 historical", states[:]))
+		testing.expect(t, replay("recorded101 physical" if physical else "recorded101 historical", states[:], physical))
 	}
 }
 
@@ -314,7 +314,7 @@ overlap_selection_drift_replays_physical_history_and_leaves_abstract_difference_
 			event = {input = {.Run, 1, 1}, before = b, effect = .Reserve,
 				run = {policy = .Reserve, writer = .Stale}}},
 	}
-	testing.expect(t, replay("physical same-next selection drift", states[:]))
+	testing.expect(t, replay("physical same-next selection drift", states[:], true))
 
 	for &state in states {state.locked_writer = false}
 	// The original abstract query advances on Reserve. The native replay
@@ -324,12 +324,12 @@ overlap_selection_drift_replays_physical_history_and_leaves_abstract_difference_
 	states[3].current.count = 1
 	states[3].current.held = 1
 	states[3].current.next = 2
-	testing.expect(t, !replay("abstract same-next selection drift", states[:]))
+	testing.expect(t, !replay("abstract same-next selection drift", states[:], false))
 }
 
 @(test)
 overlap_recorded_109_same_next_requires_the_live_selection :: proc(t: ^testing.T) {
-	s := Site{"recorded109 same-next selection drift", 0}
+	s := Site{path = "recorded109 same-next selection drift", step = 0}
 	buf: [4096]byte
 	root, ok := open_fixture(s, &buf)
 	if !testing.expect(t, ok) {return}
@@ -340,15 +340,24 @@ overlap_recorded_109_same_next_requires_the_live_selection :: proc(t: ^testing.T
 	if !testing.expect(t, captured) {return}
 
 	s.step = 7
+	a_image, imaged := read_image(s, &store)
+	if !testing.expect(t, imaged) {return}
+	defer delete(a_image.bytes)
 	reload, applied := change(s, &store, {op = .Reload, target = 2})
 	if !testing.expect(t, applied) {return}
 	testing.expect_value(t, reload.effect, x.Effect.Select)
+	testing.expect(t, changed_image(s, &store, a_image))
+	b_image, imaged_b := read_image(s, &store)
+	if !testing.expect(t, imaged_b) {return}
+	defer delete(b_image.bytes)
 	for step in ([2]int{8, 11}) {
 		s.step = step
 		equal, handled := change(s, &store, {op = .Reload, target = 2})
 		if !testing.expect(t, handled) {return}
 		testing.expect_value(t, equal.reason, x.Reason.None)
 		testing.expect_value(t, equal.effect, x.Effect.None)
+		testing.expect_value(t, equal, x.Decision{selection = selection(&store, 2, 1)})
+		testing.expect(t, unchanged_image(s, &store, b_image))
 	}
 
 	s.step = 12
@@ -386,4 +395,52 @@ overlap_recorded_109_same_next_requires_the_live_selection :: proc(t: ^testing.T
 	after, reopened = observe(s, &store)
 	if !testing.expect(t, reopened) {return}
 	testing.expect(t, compare_projection(s, "c", want, after))
+}
+
+@(test)
+overlap_strict_wire_rejects_noncanonical_fields_and_binds_init_mode :: proc(t: ^testing.T) {
+	s := Site{path = "strict overlap wire"}
+	buf: [4096]byte
+	dir, ok := open_fixture(s, &buf)
+	if !testing.expect(t, ok) {return}
+	defer testing.expect(t, close_fixture(s, dir))
+	path := fmt.tprintf("%s/full_run.itf.json", dir)
+	text :: ITF_HEADER + INIT + THREE_SLOTS + TWO_SLOTS + ` ]}`
+	if !testing.expect(t, os.write_entire_file(path, text, {.Read_User, .Write_User}) == nil) {return}
+	testing.expect(t, check_trace(path, context.allocator))
+	testing.expect(t, check_trace_mode(path, context.allocator, false))
+
+	mutations := [?]struct {from, to, field: string, step: int}{
+		{`"index":0`, `"index":18446744073709551616`, "state.#meta.index", 0},
+		{`"index":2`, `"index":1`, "state.#meta.index", 2},
+		{`"nextId":{"#bigint":"1"}`, `"nextId":{"#bigint":"01"}`, "nextId", 0},
+		{`"nextId":{"#bigint":"1"}`, `"nextId":{"#bigint":"18446744073709551616"}`, "nextId", 0},
+		{`"count":{"#bigint":"0"}`, `"count":{"#bigint":"-0"}`, "count", 0},
+		{`"authorized":true`, `"authorized":true,"\u0061uthorized":true`, "JSON", 0},
+		{`"frozen","frozenAdmission"`, `"frozen","frozen"`, "vars[1] frozen occurrences", 0},
+		{`"create":false`, `"unknown":false`, "create", 0},
+		{`"op":"slotProbe","physical":"Busy","reason":"None","target":{"#bigint":"3"}`,
+		 `"op":"slotProbe","physical":"Busy","reason":"None","target":{"#bigint":"1"}`, "last.input", 1},
+	}
+	for mutation in mutations {
+		changed, replaced := strings.replace(text, mutation.from, mutation.to, 1)
+		if !testing.expect(t, replaced) {return}
+		defer delete(changed)
+		if !testing.expect(t, os.write_entire_file(path, changed, {.Read_User, .Write_User}) == nil) {return}
+		failure: Failure
+		testing.expect(t, !check_file(path, context.allocator, .Historical, &failure))
+		testing.expect_value(t, failure.step, mutation.step)
+		testing.expect_value(t, string(failure.field[:failure.length]), mutation.field)
+	}
+
+	physical, replaced := strings.replace_all(text, `"lockedWriter":false`, `"lockedWriter":true`)
+	if !testing.expect(t, replaced) {return}
+	defer delete(physical)
+	if !testing.expect(t, os.write_entire_file(path, physical, {.Read_User, .Write_User}) == nil) {return}
+	testing.expect(t, !check_trace(path, context.allocator))
+	testing.expect(t, check_trace_mode(path, context.allocator, true))
+	failure: Failure
+	testing.expect(t, !check_file(path, context.allocator, .Historical, &failure))
+	testing.expect_value(t, failure.step, 0)
+	testing.expect_value(t, string(failure.field[:failure.length]), "lockedWriter")
 }
