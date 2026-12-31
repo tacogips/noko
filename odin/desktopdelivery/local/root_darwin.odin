@@ -33,6 +33,23 @@ foreign delivery_libc {
 // Move these owners by clearing the source. Use and close them by pointer.
 Workspace :: struct {
 	directory: Directory,
+	authority: Workspace_Authority,
+	inputs: Build_Inputs,
+}
+
+// The trusted launcher supplies these callbacks for one synchronous operation.
+// consume runs under the stable workspace lock and must verify the caller/run,
+// request and root, check freshness, and consume a one-use nonce. nil refuses.
+Workspace_Authority :: struct {
+	data: rawptr,
+	consume: proc(data: rawptr, workspace: dd.Root_ID, request: dd.Request) -> dd.Error,
+	cancelled: proc(data: rawptr) -> bool,
+}
+
+workspace_authorize :: proc(workspace: ^Workspace, authority: Workspace_Authority) -> dd.Error {
+	if workspace == nil || !directory_current(&workspace.directory) || authority.consume == nil do return .Authority
+	workspace.authority = authority
+	return .None
 }
 Root :: struct {
 	directory: Directory,
