@@ -4,7 +4,7 @@
 // ever shown and HOME must be a private folder directly in the given scratch
 // folder.
 //
-// usage: driver pixels|real|busy|records|session SCRATCH
+// usage: driver pixels|real|busy|records|session|catalog-desktop|catalog-seed SCRATCH
 package main
 
 import "core:fmt"
@@ -37,7 +37,7 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|real|busy|records|session SCRATCH")}
+	if len(args) != 2 && !(len(args) == 5 && (args[0] == "catalog-readback" || args[0] == "catalog-readback-refused")) {return fail("usage: driver pixels|real|busy|records|session|catalog-desktop|catalog-seed SCRATCH")}
 	home := string(posix.getenv("HOME"))
 	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
 		fmt.eprintfln("driver: HOME refused: %v", why)
@@ -46,6 +46,10 @@ run :: proc(args: []string) -> int {
 	switch args[0] {
 	case "pixels": return pixels()
 	case "real": return real(home)
+	case "catalog-desktop": return catalog_desktop(home, args[1])
+	case "catalog-seed": return catalog_desktop_seed(home)
+	case "catalog-readback": return catalog_desktop_readback(home, args[2], args[3], args[4], .Completed)
+	case "catalog-readback-refused": return catalog_desktop_readback(home, args[2], args[3], args[4], .None)
 	case "busy": return busy(home)
 	case "records": return records()
 	case "session": return kit.session_control({LIVE}, home, args[1])
