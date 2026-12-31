@@ -637,10 +637,21 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 		req, parsed := parse_request("run", args[:n+2])
 		if !testing.expect(t, parsed == .Ok) {return}
 		out: Report
-		refused := req
-		refused.native.connector = "resend.domains.get@foreign"
-		testing.expect_value(t, execute_catalog(refused, &cat, platform, context.allocator, &out), 1)
-		testing.expect(t, report_code(&out) == "denied" && fixture.fresh_binds == 0 && fixture.launches == 0)
+		foreign_args := []string{"--store", store, "--run-id", "98", "--authorize-launch", "--connector-grant",
+			"resend.domains.get@foreign", "--catalog-snapshot", TOKEN_T3}
+		foreign, foreign_ok := parse_request("run", foreign_args)
+		if !testing.expect_value(t, foreign_ok, Parse_Kind.Ok) {return}
+		if len(c.rights) != 0 {
+			// The original operation's rights are surplus on a Resend domain read.
+			mixed := req
+			mixed.native.connector = foreign.native.connector
+			testing.expect_value(t, execute_catalog(mixed, &cat, platform, context.allocator, &out), 2)
+			testing.expect_value(t, report_code(&out), "usage")
+			testing.expect_value(t, f.begins, 0)
+		}
+		testing.expect_value(t, execute_catalog(foreign, &cat, platform, context.allocator, &out), 1)
+		testing.expect(t, report_code(&out) == "denied" && f.begins == 1 && f.releases == 1 &&
+			fixture.fresh_binds == 0 && fixture.launches == 0)
 		if c.op == .Drive {
 			// A well-formed grant for another sink must fail before family binding.
 			swapped := req
@@ -666,13 +677,18 @@ native_service_catalog_dispatch_and_terminal_resume_use_the_original_grant :: pr
 
 		resume, resume_ok := parse_request("resume", args[:n])
 		if !testing.expect(t, resume_ok == .Ok) {return}
+		fresh_binds := fixture.fresh_binds
+		foreign_resume, foreign_resume_ok := parse_request("resume", foreign_args[:len(foreign_args)-2])
+		if !testing.expect_value(t, foreign_resume_ok, Parse_Kind.Ok) {return}
+		testing.expect_value(t, execute(foreign_resume, platform, context.allocator, &out), 1)
+		testing.expect_value(t, report_code(&out), "denied")
+		testing.expect(t, fixture.launches == 1 && fixture.fresh_binds == fresh_binds)
 		if c.selector == "resend.emails.send@writer" {
 			swapped := resume
 			swapped.native.confirm = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 			testing.expect_value(t, execute(swapped, platform, context.allocator, &out), 1)
 			testing.expect_value(t, report_code(&out), "denied")
 		}
-		fresh_binds := fixture.fresh_binds
 		testing.expect_value(t, execute(resume, platform, context.allocator, &out), 0)
 		testing.expect(t, out.kind == .View_Report && out.view.receipt_count == 2 && out.view.receipts[1] == before &&
 			fixture.launches == 1 && fixture.fresh_binds == fresh_binds)

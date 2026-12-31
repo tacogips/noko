@@ -492,12 +492,9 @@ native_meta_instagram_saved_dispatch_and_resume_offline :: proc(t: ^testing.T) {
 	}) {
 		sync.atomic_store(&meta_instagram_saved_dispatches, 0)
 		sync.atomic_store(&meta_instagram_saved_lost, fixture.lost)
-		parent, configured := os.lookup_env_alloc("TMPDIR", context.allocator)
-		defer delete(parent)
-		if !testing.expect(t, configured && len(parent) > 0 && parent[0] == '/', "run with a private TMPDIR") {return}
-		store, created := os.make_directory_temp(parent, "rh-meta-ig-*", context.allocator)
-		if !testing.expect(t, created == nil) {return}
-		defer delete(store)
+		tmpl: [posix.PATH_MAX + 1]u8
+		store := fixture_store(t, &tmpl, "/rh-meta-ig-XXXXXX")
+		if !testing.expect(t, store != "") {return}
 		defer testing.expect(t, os.remove_all(store) == nil)
 		source, err := strings.concatenate({
 			`{"format":"noko-plan-2","id":"social","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"provider","kind":"native","native":`,
@@ -547,8 +544,20 @@ native_meta_instagram_saved_dispatch_and_resume_offline :: proc(t: ^testing.T) {
 		testing.expect_value(t, execute_catalog(stale, &cat, platform, context.allocator, &out), 1)
 		testing.expect_value(t, sync.atomic_load(&meta_instagram_saved_dispatches), 0)
 
-		_ = execute_catalog(run, &cat, platform, context.allocator, &out)
-		if !testing.expect(t, sync.atomic_load(&meta_instagram_saved_dispatches) == 1 && f.begins == f.closes) {return}
+		if fixture.selector == "instagram.media.list@ir" {
+			// An authorized run must refuse a shared store before dispatch.
+			if !testing.expect(t, os.chmod(store, os.perm(0o750)) == nil) {return}
+			testing.expect_value(t, execute_catalog(run, &cat, platform, context.allocator, &out), 1)
+			testing.expect_value(t, report_code(&out), "policy_acquire")
+			testing.expect_value(t, sync.atomic_load(&meta_instagram_saved_dispatches), 0)
+			testing.expect_value(t, f.closes, f.begins)
+			if !testing.expect(t, os.chmod(store, os.perm(0o700)) == nil) {return}
+		}
+		exit := execute_catalog(run, &cat, platform, context.allocator, &out)
+		dispatches := sync.atomic_load(&meta_instagram_saved_dispatches)
+		if !testing.expectf(t, dispatches == 1 && f.begins == f.closes,
+			"%s exit %d code %s dispatches %d catalog begins %d closes %d",
+			fixture.selector, exit, report_code(&out), dispatches, f.begins, f.closes) {return}
 		wrong = resume
 		wrong.native.connector = fixture.wrong
 		testing.expect_value(t, execute(wrong, platform, context.allocator, &out), 1)
