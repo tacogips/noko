@@ -568,21 +568,21 @@ module account_selector {
 
   // The predicates below inspect independently specified requirements over
   // input facts and observed effects. No saved permission bit is consulted.
-  val head = headOf(inp.fixture)
+  val selectedHead = headOf(inp.fixture)
   val localSelected = out.result == "selected_localhost_document"
   val lifecycleHead = out.result == "lifecycle_head"
   val admittedFrame = out.result == "lifecycle_admitted"
   val wroteBytes = Set("health_bytes", "numeric_document_bytes", "localhost_document_bytes", "lifecycle_bytes").contains(out.effect)
   val protectedBytes = Set("localhost_document_bytes", "lifecycle_bytes").contains(out.effect)
 
-  val numericAliasSafe = localSelected implies head.host == "localhost"
+  val numericAliasSafe = localSelected implies selectedHead.host == "localhost"
   val unelectedSafe = (localSelected or lifecycleHead) implies
     (s.phase == "live" and s.controlHeld and s.incarnation != "na" and s.listener == "exact")
-  val foreignOriginSafe = localSelected implies (head.origin == "absent" or head.origin == "localhost")
+  val foreignOriginSafe = localSelected implies (selectedHead.origin == "absent" or selectedHead.origin == "localhost")
   val fetchBypassSafe = lifecycleHead implies
-    (head.site == "same_origin" and head.mode == "same_origin" and head.dest == "empty")
+    (selectedHead.site == "same_origin" and selectedHead.mode == "same_origin" and selectedHead.dest == "empty")
   val ambiguousCookieSafe = lifecycleHead implies
-    (head.cookie == "absent" or head.cookie == "valid" or head.cookie == "cookie_absent_other_pairs")
+    (selectedHead.cookie == "absent" or selectedHead.cookie == "valid" or selectedHead.cookie == "cookie_absent_other_pairs")
   val deviceNullSafe = (admittedFrame and out.handoff.routeName == "login_options") implies inp.arg != "device_null"
   val readFallbackSafe = out.effect != "instance_dispatch" and out.result != "read_dispatched"
   val lostRestoreSafe = (out.priorLost or s.lost) implies not(wroteBytes)
@@ -590,56 +590,56 @@ module account_selector {
   val liveAuthority = s.phase == "live" and s.controlHeld and s.publication == "ours" and
     s.pinState == "match" and not(s.lost) and s.listener == "exact"
   val liveB = liveAuthority and s.mountKind == "ceremony" and s.worker == "running"
-  val rootExact = head.routeName == "root" and head.target == "literal" and head.verb == "GET" and
-    head.parseStatus == "parsed" and head.loopback and head.announced == "zero" and
-    head.mode == "navigate" and head.dest == "document" and
-    (head.site == "none" or head.site == "same_origin")
-  val lifecycleExact = head.loopback and head.host == "localhost" and head.target == "literal" and
-    head.parseStatus == "parsed" and head.extra == "absent" and
-    Set("status", "register_options", "login_options", "register_finish", "login_finish", "logout").contains(head.routeName) and
-    (if (head.routeName == "status")
-      head.verb == "GET" and head.announced == "zero" and Set("absent", "localhost").contains(head.origin)
-    else head.verb == "POST" and head.origin == "localhost" and head.media == "json" and
-      Set("room", "exact_cap", "chunked").contains(head.announced))
+  val rootExact = selectedHead.routeName == "root" and selectedHead.target == "literal" and selectedHead.verb == "GET" and
+    selectedHead.parseStatus == "parsed" and selectedHead.loopback and selectedHead.announced == "zero" and
+    selectedHead.mode == "navigate" and selectedHead.dest == "document" and
+    (selectedHead.site == "none" or selectedHead.site == "same_origin")
+  val lifecycleExact = selectedHead.loopback and selectedHead.host == "localhost" and selectedHead.target == "literal" and
+    selectedHead.parseStatus == "parsed" and selectedHead.extra == "absent" and
+    Set("status", "register_options", "login_options", "register_finish", "login_finish", "logout").contains(selectedHead.routeName) and
+    (if (selectedHead.routeName == "status")
+      selectedHead.verb == "GET" and selectedHead.announced == "zero" and Set("absent", "localhost").contains(selectedHead.origin)
+    else selectedHead.verb == "POST" and selectedHead.origin == "localhost" and selectedHead.media == "json" and
+      Set("room", "exact_cap", "chunked").contains(selectedHead.announced))
 
   val selectionSafe = all {
     localSelected implies (liveB and rootExact),
     out.result == "selected_numeric_document" implies
-      (liveAuthority and rootExact and head.host == "numeric" and Set("absent", "numeric").contains(head.origin)),
+      (liveAuthority and rootExact and selectedHead.host == "numeric" and Set("absent", "numeric").contains(selectedHead.origin)),
     lifecycleHead implies (liveB and lifecycleExact),
-    admittedFrame implies (liveB and lifecycleExact and head.routeName == out.handoff.routeName and
-      head.site == "same_origin" and head.mode == "same_origin" and head.dest == "empty" and
-      Set("absent", "valid", "cookie_absent_other_pairs").contains(head.cookie) and
-      (if (head.routeName == "status") inp.arg == "complete_zero"
-        else (inp.arg == "json_complete" and head.announced == "room") or
-          (inp.arg == "json_chunked" and head.announced == "chunked") or
-          (inp.arg == "json_exact_cap" and head.announced == "exact_cap")))
+    admittedFrame implies (liveB and lifecycleExact and selectedHead.routeName == out.handoff.routeName and
+      selectedHead.site == "same_origin" and selectedHead.mode == "same_origin" and selectedHead.dest == "empty" and
+      Set("absent", "valid", "cookie_absent_other_pairs").contains(selectedHead.cookie) and
+      (if (selectedHead.routeName == "status") inp.arg == "complete_zero"
+        else (inp.arg == "json_complete" and selectedHead.announced == "room") or
+          (inp.arg == "json_chunked" and selectedHead.announced == "chunked") or
+          (inp.arg == "json_exact_cap" and selectedHead.announced == "exact_cap")))
   }
 
   val publicationSafe = all {
     wroteBytes implies (liveAuthority and inp.op == "send" and inp.lockState == "checked" and
       out.priorSlot.stage == "sending" and Set("partial", "complete").contains(inp.arg) and
       out.progress == (if (inp.arg == "complete") "full" else "prefix")),
-    out.effect == "health_bytes" implies (head.routeName == "health" and
-      out.priorSlot.lease.routeName == "health" and head.verb == "GET" and head.announced == "zero" and
+    out.effect == "health_bytes" implies (selectedHead.routeName == "health" and
+      out.priorSlot.lease.routeName == "health" and selectedHead.verb == "GET" and selectedHead.announced == "zero" and
       Set("complete_zero", "complete_empty_chunked").contains(out.priorSlot.bodyKind)),
-    out.effect == "numeric_document_bytes" implies (rootExact and head.host == "numeric" and
-      out.priorSlot.lease.routeName == "numeric_document" and Set("absent", "numeric").contains(head.origin) and
+    out.effect == "numeric_document_bytes" implies (rootExact and selectedHead.host == "numeric" and
+      out.priorSlot.lease.routeName == "numeric_document" and Set("absent", "numeric").contains(selectedHead.origin) and
       Set("complete_zero", "complete_empty_chunked").contains(out.priorSlot.bodyKind)),
     protectedBytes implies (liveB and inp.age == "before" and inp.offered == out.priorSlot.lease and
       inp.offered.incarnation == s.incarnation and inp.leaseClass == "exact" and
       inp.offered.generation == s.issued and inp.offered.ticket == s.issued and s.issued > 0),
     out.effect == "localhost_document_bytes" implies
-      (rootExact and head.host == "localhost" and Set("absent", "localhost").contains(head.origin) and
-        head.announced == "zero" and Set("complete_zero", "complete_empty_chunked").contains(out.priorSlot.bodyKind)),
+      (rootExact and selectedHead.host == "localhost" and Set("absent", "localhost").contains(selectedHead.origin) and
+        selectedHead.announced == "zero" and Set("complete_zero", "complete_empty_chunked").contains(out.priorSlot.bodyKind)),
     out.effect == "lifecycle_bytes" implies
-      (lifecycleExact and head.routeName == inp.offered.routeName and
-        head.site == "same_origin" and head.mode == "same_origin" and head.dest == "empty" and
-        Set("absent", "valid", "cookie_absent_other_pairs").contains(head.cookie) and
-        (if (head.routeName == "status") out.priorSlot.bodyKind == "complete_zero"
-          else (out.priorSlot.bodyKind == "json_complete" and head.announced == "room") or
-            (out.priorSlot.bodyKind == "json_chunked" and head.announced == "chunked") or
-            (out.priorSlot.bodyKind == "json_exact_cap" and head.announced == "exact_cap"))),
+      (lifecycleExact and selectedHead.routeName == inp.offered.routeName and
+        selectedHead.site == "same_origin" and selectedHead.mode == "same_origin" and selectedHead.dest == "empty" and
+        Set("absent", "valid", "cookie_absent_other_pairs").contains(selectedHead.cookie) and
+        (if (selectedHead.routeName == "status") out.priorSlot.bodyKind == "complete_zero"
+          else (out.priorSlot.bodyKind == "json_complete" and selectedHead.announced == "room") or
+            (out.priorSlot.bodyKind == "json_chunked" and selectedHead.announced == "chunked") or
+            (out.priorSlot.bodyKind == "json_exact_cap" and selectedHead.announced == "exact_cap"))),
     (protectedBytes and out.result == "complete") implies inp.released == "ok",
     (out.handoff != noLease) implies (inp.op == "frame" and s.slot.stage == "sending" and
       s.slot.lease == out.handoff and liveB and out.handoff.incarnation == s.incarnation and
