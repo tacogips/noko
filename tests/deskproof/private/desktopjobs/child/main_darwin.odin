@@ -30,7 +30,7 @@ publish :: proc(dir: i32, temporary, name: cstring, data: []u8) -> bool {
 		n := posix.write(fd, raw_data(data[at:]), uint(len(data)-at))
 		if n < 0 && posix.errno() == .EINTR {continue}
 		if n <= 0 {break}
-		at += n
+		at += int(n)
 	}
 	closed := posix.close(fd) == .OK
 	return closed && at == len(data) && fs.rename_exclusive(dir, temporary, dir, name)
@@ -93,7 +93,7 @@ alive :: proc(user: rawptr) -> bool {
 prepare :: proc(user: rawptr, row: x.Record) -> bool {
 	p := (^Probe)(user)
 	if !gate(p, "before-prepare") {return false}
-	entered := wh.now_ms()
+	entered := wh.now_ms() if p.physical else 0
 	accepted := desk.child_prepare(p.child, row.session, row.revision, {row.selected.revision, row.selected.instance})
 	record_callback(p, .Prepare, row.session, entered, accepted)
 	return accepted && gate(p, "prepared-received") && alive(user)
@@ -102,7 +102,7 @@ prepare :: proc(user: rawptr, row: x.Record) -> bool {
 reserved :: proc(user: rawptr, row: x.Record) -> bool {
 	p := (^Probe)(user)
 	if !gate(p, "reserved") {return false}
-	entered := wh.now_ms()
+	entered := wh.now_ms() if p.physical else 0
 	accepted := desk.child_start(p.child, row.session, row.revision, {row.selected.revision, row.selected.instance})
 	record_callback(p, .Reserved, row.session, entered, accepted)
 	return accepted && gate(p, "start-received") && alive(user)

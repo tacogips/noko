@@ -1477,7 +1477,7 @@ read_exact :: proc(dir: i32, name: cstring, output: []u8) -> (wh.Desktop_File, b
 		n := posix.read(fd, raw_data(output[at:]), uint(len(output)-at))
 		if n < 0 && posix.errno() == .EINTR {continue}
 		if n <= 0 {break}
-		at += n
+		at += int(n)
 	}
 	extra: u8
 	end := false
