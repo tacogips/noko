@@ -826,3 +826,35 @@ ordinary, AddressSanitizer and ThreadSanitizer modes with Odin nightly
 child oracle covered 79 overlay sources (`icustor75a.log`). Dependency
 checks (`ideps75a.log`, `iloc75a.log`), safety (`safety75a.log`) and
 check modes (`modes75a.log`) passed. Final integration remains open.
+
+## Passive tree and trace checks on 2027-01-01
+
+At `9efaf8bb6` the eleven files matched their reviewed revisions
+(`ival76a.log`). The app and mount readers combine traversal and
+independent file observation under one progress check (`2e4c85098`).
+Checked stage inspection (`53e944e93`) retains the distinction between
+absent evidence and a tree with creation provenance. Checked release
+observations (`3748385ac`) retain the member and build comparisons.
+W now validates a bounded ITF envelope, its digest, row order and audit
+continuity (`62cf1d1e7`). None of these helpers initiates a release.
+
+Initial failures included a zero size hint triggering the fixture's
+cleanup fault, treating a missing evidence file as an attribute-free
+tree, and synthetic rows exceeding the trace byte cap. The corrections
+retain fault injection, check refusal when provenance requires evidence
+and exercise the exact row and byte caps. See `imreadpair1.log`,
+`imstagetree1.log`, `imwtrace1.log` and the corresponding corrected
+logs `imreadpair2.log`, `imstagetree2.log` and `imwtrace2.log`.
+All 22 W controls passed. Their inputs are unchanged on the joint
+revision (`iwre76.log`). Held directory validation and native W
+comparison are still open.
+
+The joint revision passed 218 native image tests and 95 delivery tests
+in each of the ordinary, AddressSanitizer and ThreadSanitizer runs.
+See `imjoin76a.log`, `ilocal76a.log`, `imasan76a.log`, `imtsan76a.log`,
+`ilasan76a.log` and `iltsan76a.log`. The isolated child oracle passed
+with 83 files verified before and after (`icustor76a.log`). Dependency
+checks (`ideps76a.log`, `iloc76a.log`), safety (`safety76a.log`) and
+check modes (`modes76a.log`) passed. The direct copy measurement above
+remains scoped to its own revision. Higher level checked release reads,
+the active protocol and final integration still need separate evidence.
