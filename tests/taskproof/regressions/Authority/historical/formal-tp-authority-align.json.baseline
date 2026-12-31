@@ -1,0 +1,88 @@
+{
+  "summary": "Aligned the Authority replay with the 18-field ITF input and strengthened native signature, transfer, cursor and publication evidence. The production consumer passed Odin check. Native replay, regression tests and mutation gates remain unverified.",
+  "commit": "34d94de54039cb61154ca1031a03bfd122618d5c",
+  "commits": [
+    "52846f268added10b365833e3d7c4e141175f9f6",
+    "34d94de54039cb61154ca1031a03bfd122618d5c"
+  ],
+  "changedFiles": [
+    "tests/taskproof/replay/authority/authority_darwin_test.odin",
+    "tests/taskproof/replay/authority/execute_darwin.odin",
+    "tests/taskproof/replay/authority/fixture_darwin.odin",
+    "tests/taskproof/replay/authority/projection_darwin.odin",
+    "tests/taskproof/replay/authority/replay_darwin.odin",
+    "tests/taskproof/replay/authority/trace_darwin.odin",
+    "tests/taskproof/replay/authority/transfer_darwin.odin"
+  ],
+  "newTests": [
+    "authority.authority_signed_transfer_refusals_preserve_custody",
+    "authority.authority_final_receipt_cut_preserves_ordered_prefix"
+  ],
+  "outOfScope": [
+    "Production, model, proof, shared replay inventory, mutation tooling and dependency changes.",
+    "Runtime replay, native tests, safety checks, formal execution and final integration belong to the coordinator."
+  ],
+  "discrepancies": [
+    {
+      "case": "recover after answer",
+      "sequence": [
+        "init",
+        "configure(recovery)",
+        "suspend(true, commit)",
+        "answer",
+        "recover(true, 100000000001)"
+      ],
+      "model": "Authority.qnt:122\u2013134 allows the sequence and expects Observed with exit 5.",
+      "native": "task_run_report_darwin.odin:322 and :417\u2013425 require the report task to still be waiting at the published version and fence. After the answer moves it to scheduled 4/2, the API returns Refused with task suspended report could not be verified. Replay preserves Refused/Pending_Refused and reports the mismatch if this sequence occurs."
+    },
+    {
+      "case": "transfer proposal generation",
+      "model": "Authority.qnt binds generation as a separately substitutable proposal value.",
+      "native": "Run_Successor_Proposal has no generation field. The writer derives destination generation 2. The existing gate witness presents a different source-revision commitment. The new signed transfer regression checks an altered generation directly at native delivery."
+    },
+    {
+      "case": "publication registration",
+      "model": "Authority.qnt projects publishing after the accepted nonfinal ordinal.",
+      "native": "The native registration stays delivered during intermediate saves. Terminal settlement commits publishing in a separate transaction before recording the final execution and receipt. The failed-report cut verifies that marker and compares all other captured durable fields, including the snapshot and ordered execution rows."
+    },
+    {
+      "case": "receipt resend control",
+      "native": "run_observe_successor returns a verified receipt and has no result sink. The existing RESEND_BLOCKER in tests/taskproof/controls.py remains open. The native positive sink test uses workhost.invoke."
+    }
+  ],
+  "evidence": {
+    "originalFailureLog": "/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/itprauthority/.riela/evidence/Authority.log",
+    "originalFailure": "bindings_run-3.itf.json row 0 input.fields expected 17 actual 18",
+    "producerSeed": 12345,
+    "localProductsInspected": {
+      "directedTraces": 25,
+      "directedRows": 228,
+      "randomSamples": 2,
+      "rowsPerRandomSample": 61
+    },
+    "verification": [
+      {
+        "argv": [
+          "odin",
+          "check",
+          "tests/taskproof/replay",
+          "-vet",
+          "-vet-nil-deref",
+          "-vet-uninitialized",
+          "-vet-atomic-access",
+          "-vet-packages:main,authority"
+        ],
+        "exitStatus": 0,
+        "completeLog": "/Users/taco/noko-recovery-20261227-0838.1rUWluyB/finish-20261231/itprauthority/.riela/verification/formal-tp-authority-final-check.log"
+      }
+    ]
+  },
+  "coordinatorActions": [
+    "At the reported commit, replay the retained bindings_run-3.itf.json with the Authority one-trace entry point first. Then run the accepted Authority corpus of 25 directed traces and 1,000 seed-12345 random traces in every required mode.",
+    "Run the entire authority native test package in the private fixture environment with fatal bad-memory checks. Confirm both new named regressions, the existing stale-human and live-sink regressions, and the existing workhost expired-slot control.",
+    "Run the pinned Authority mutation controls and catalog durability witnesses. Record the exact first mismatch for each mutant and leave the resend obligation open until a reviewed production mutation and native sink path exist.",
+    "If the post-answer recovery sequence occurs, retain its first divergence and send it to the model and production owners for a scope decision. Reuse intact same-input formal evidence and record native results with final status and complete logs.",
+    "Run the safety and final integration gates when their reviewed prerequisites are met."
+  ],
+  "trackedTreeClean": true
+}
