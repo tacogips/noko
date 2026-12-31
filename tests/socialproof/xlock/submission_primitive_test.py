@@ -12,7 +12,7 @@ import unittest
 from submission_itf import Row, Trace, TraceCommitment, sha256
 from submission_itf_types import INITIAL_INPUT, INITIAL_STATE, Input, TraceError
 from submission_primitive_evidence import (
-    encode, private_directory, retained, seal_file, verify_capture,
+    collection_pin, encode, private_directory, retained, seal_file, verify_capture,
 )
 from submission_primitive_projection import compare, declaration, observe
 from submission_witness_io import FRAME, STAGES, new_file
@@ -144,6 +144,22 @@ def symlink_capture():
 
 
 class PrimitiveProjectionTest(unittest.TestCase):
+    def test_collection_pin_requires_exact_audited_darwin_link_delta(self):
+        empty = [17, 91, 0o40700, 501, 2, 64]
+        occupied = [*empty[:4], 3, 96]
+        for schedule, before, after in (("reverse", empty, occupied),
+                                         ("disappear", occupied, empty),
+                                         ("ordinary", occupied, occupied)):
+            with self.subTest(schedule=schedule):
+                self.assertEqual(collection_pin(before, after, schedule), tuple(after))
+                for index in range(5):
+                    for difference in (-1, 1):
+                        changed = after.copy()
+                        changed[index] += difference
+                        with self.assertRaisesRegex(TraceError, "directory changed custody"):
+                            collection_pin(before, changed, schedule)
+
+
     def test_private_seal_rejects_post_capture_edit_and_missing_evidence(self):
         blobs, _, plan, binding, *_ = symlink_capture()
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:

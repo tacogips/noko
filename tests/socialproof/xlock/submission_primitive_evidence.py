@@ -275,6 +275,17 @@ def parent_calls(record, trial, directory_fd, leaf, file_pin):
     return calls
 
 
+def collection_pin(before, after, schedule):
+    # The Darwin directory's link count changes by the audited entry delta.
+    # inventories() has already validated the exact before and after names.
+    # A creator adds one, disappear unlinks one, both refusals retain all.
+    initial, final = stat_tuple(before), stat_tuple(after)
+    delta = 1 if schedule == "reverse" else -1 if schedule == "disappear" else 0
+    require(initial[:4] == final[:4] and initial[4] > 0 and final[4] > 0
+            and final[4] == initial[4] + delta, "primitive directory changed custody")
+    return final
+
+
 def timeline_order(trial, record, protocol, calls, binding_digest, timeline):
     schedule, actor = trial[3:]
     def frame(role, stage):
@@ -322,9 +333,7 @@ def timeline_order(trial, record, protocol, calls, binding_digest, timeline):
     pin = timeline[-2]
     require(type(pin) is list and len(pin) == 3 and pin[0] == "collection-pin",
             "primitive missing directory collection pin")
-    final_directory = stat_tuple(pin[2])
-    require(final_directory[:5] == stat_tuple(record["directory"])[:5],
-            "primitive directory changed custody")
+    final_directory = collection_pin(record["directory"], pin[2], schedule)
     expected += [["collection-pin", final_directory], inventory("final")]
     last_ns = last_ticket = 0
     for entry, wanted in zip(timeline, expected):
