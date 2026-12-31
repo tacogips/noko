@@ -130,4 +130,5 @@ SCREEN :: appshell.Screen {
 	destroy = screen_destroy,
 	build = screen_build,
 	event = screen_event,
+	passkey_ready = screen_passkey_ready,
 }

@@ -28,9 +28,12 @@ connection_post :: proc(v: ^View, verb: u8, key: u64, handle: []u8) -> (u64, boo
 	return ticket, ok
 }
 
+// Main-thread only. Readiness belongs to a ticket and remains set until take
+// or cancel retires it. The provider owns the result until take copies it.
 Passkey_Desk :: struct {
 	available: proc(rawptr, ^window.Window, string) -> bool,
 	start: proc(rawptr, ^window.Window, ^sc.Passkey_Request) -> u64,
+	ready: proc(rawptr, u64) -> bool,
 	take: proc(rawptr, u64, ^sc.Assertion) -> (sc.Error, bool),
 	cancel: proc(rawptr, u64),
 }
@@ -41,17 +44,38 @@ passkey_available :: proc(v: ^View, origin: string) -> bool {
 }
 
 passkey_start :: proc(v: ^View, request: ^sc.Passkey_Request) -> u64 {
-	d := &v.shell.desk
-	if d.passkey.start == nil || d.passkey.take == nil || d.passkey.cancel == nil {return 0}
-	return d.passkey.start(d.user, v.shell.win, request)
+	sh := v.shell
+	d := &sh.desk
+	if v.section != sh.active || sh.passkey_ticket != 0 || sh.screens[v.section].passkey_ready == nil ||
+	   d.passkey.start == nil || d.passkey.ready == nil || d.passkey.take == nil || d.passkey.cancel == nil {return 0}
+	sh.passkey_ticket = d.passkey.start(d.user, sh.win, request)
+	return sh.passkey_ticket
 }
 
 passkey_take :: proc(v: ^View, ticket: u64, assertion: ^sc.Assertion) -> (sc.Error, bool) {
-	d := &v.shell.desk
-	return d.passkey.take(d.user, ticket, assertion)
+	sh := v.shell
+	if v.section != sh.active || ticket == 0 || ticket != sh.passkey_ticket {return .Stale, true}
+	err, ready := sh.desk.passkey.take(sh.desk.user, ticket, assertion)
+	if ready {sh.passkey_ticket = 0}
+	return err, ready
 }
 
 passkey_cancel :: proc(v: ^View, ticket: u64) {
-	d := &v.shell.desk
-	if ticket != 0 && d.passkey.cancel != nil {d.passkey.cancel(d.user, ticket)}
+	if v.section == v.shell.active && ticket == v.shell.passkey_ticket {cancel_passkey(v.shell)}
+}
+
+@(private)
+cancel_passkey :: proc(sh: ^Shell) {
+	ticket := sh.passkey_ticket
+	if ticket == 0 {return}
+	sh.passkey_ticket = 0
+	sh.desk.passkey.cancel(sh.desk.user, ticket)
+}
+
+@(private)
+deliver_passkey :: proc(sh: ^Shell) {
+	ticket := sh.passkey_ticket
+	if ticket == 0 || !sh.desk.passkey.ready(sh.desk.user, ticket) {return}
+	view := view_of(sh, sh.active)
+	if sh.screens[sh.active].passkey_ready(sh.states[sh.active], &view, ticket) {sh.dirty = true}
 }

@@ -246,11 +246,12 @@ connection_ask_passkey :: proc(data: rawptr, request: ^sc.Passkey_Request, out: 
 	c.assertion_ready = false
 	connection_leave(data)
 	connection_notify(c)
-	for time.tick_diff(time.tick_now(), request.deadline) > 0 {
+	for {
 		{
 			sync.mutex_lock(&c.mutex)
 			defer sync.mutex_unlock(&c.mutex)
 			if c.cancelled || c.detached || c.closed {return .Stale}
+			if time.tick_diff(time.tick_now(), request.deadline) <= 0 {return .Denied}
 			if c.assertion_ready {
 				err := c.passkey_result
 				if err == .None {out^ = c.assertion}
@@ -263,7 +264,6 @@ connection_ask_passkey :: proc(data: rawptr, request: ^sc.Passkey_Request, out: 
 		}
 		time.sleep(25 * time.Millisecond)
 	}
-	return .Denied
 }
 
 @(private)

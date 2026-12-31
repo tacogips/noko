@@ -9,6 +9,7 @@ import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
@@ -121,6 +122,7 @@ Connection_Test_Peer :: struct {
 	thread: ^thread.Thread,
 	port: u16,
 	cause: string, // immutable fixture text
+	short_passkey: bool,
 	stopped, denied: bool,
 	reads, leaked: int,
 	hold: bool,
@@ -158,9 +160,24 @@ connection_test_peer_exchange :: proc(p: ^Connection_Test_Peer, socket: net.TCP_
 				length = value
 			}
 		}
+		if length == -1 && p.short_passkey && strings.has_prefix(head, "GET ") {length = 0}
 		if length < 0 || len(body) > length {return}
 		if len(body) != length {continue}
 		intrinsics.atomic_add(&p.reads, 1)
+		if p.short_passkey {
+			reply: string
+			switch {
+			case strings.has_prefix(head, "GET /api/v1/auth/status HTTP/1.1\r\n"):
+				reply = `{"status":"signed-out","user":null,"method":"passkey","origin":"http://localhost:8787"}`
+			case strings.has_prefix(head, "POST /api/v1/auth/login/options HTTP/1.1\r\n"):
+				reply = `{"ceremonyID":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","publicKey":{"allowCredentials":[],"challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","rpId":"localhost","timeout":2000,"userVerification":"required"}}`
+			case: return
+			}
+			answer: [512]u8
+			response := fmt.bprintf(answer[:], "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(reply), reply)
+			_, _ = net.send_tcp(socket, transmute([]u8)response)
+			return
+		}
 		if strings.contains(head, "\r\nCookie:") || strings.contains(head, "\r\nOrigin:") {
 			intrinsics.atomic_add(&p.leaked, 1)
 		}
@@ -200,7 +217,7 @@ connection_test_peer_run :: proc(p: ^Connection_Test_Peer) {
 }
 
 @(private)
-connection_test_peer_open :: proc(p: ^Connection_Test_Peer, cause: string) -> bool {
+connection_test_peer_open :: proc(p: ^Connection_Test_Peer, cause: string, short_passkey := false) -> bool {
 	listener, err := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 	if err != nil {return false}
 	endpoint, bound := net.bound_endpoint(listener)
@@ -208,7 +225,8 @@ connection_test_peer_open :: proc(p: ^Connection_Test_Peer, cause: string) -> bo
 		net.close(listener)
 		return false
 	}
-	p^ = {listener = listener, port = u16(endpoint.port), cause = cause}
+	p^ = {listener = listener, port = u16(endpoint.port), cause = cause, short_passkey = short_passkey}
+	// lifetime: the calling fixture owns p until connection_test_peer_close joins.
 	p.thread = thread.create_and_start_with_poly_data(p, connection_test_peer_run)
 	if p.thread == nil {
 		net.close(listener)
@@ -235,8 +253,10 @@ Connection_Test_Desk :: struct {
 	user_handle: au.Id,
 	mode: enum {Good, Cancel, Wrong_Origin, Bad_Signature, Hold},
 	counter: u32,
-	starts, cancels: int,
-	ticket: u64,
+	starts, takes, cancels, late: int,
+	ui_thread: int,
+	wrong_thread: bool,
+	ticket, active, ready, queued: u64,
 	request: sc.Passkey_Request,
 }
 
@@ -257,17 +277,44 @@ connection_test_form :: proc(user: rawptr, w: ^window.Window, fields: []appshell
 @(private)
 connection_test_sign_start :: proc(user: rawptr, w: ^window.Window, input: ^sc.Passkey_Request) -> u64 {
 	d := (^Connection_Test_Desk)(user)
+	d.wrong_thread |= sync.current_thread_id() != d.ui_thread
 	d.starts += 1
 	d.ticket += 1
+	d.active = d.ticket
+	d.ready = d.ticket if d.mode != .Hold else 0
 	d.request = input^
 	return d.ticket
 }
 
 @(private)
+connection_test_sign_ready :: proc(user: rawptr, ticket: u64) -> bool {
+	d := (^Connection_Test_Desk)(user)
+	d.wrong_thread |= sync.current_thread_id() != d.ui_thread
+	return ticket != 0 && d.active == ticket && d.ready == ticket
+}
+
+@(private)
+connection_test_pump :: proc(user: rawptr, wait_ms: int) -> bool {
+	d := (^Connection_Test_Desk)(user)
+	d.wrong_thread |= sync.current_thread_id() != d.ui_thread
+	if d.queued != 0 {
+		if d.queued == d.active {
+			d.ready = d.queued
+		} else {
+			d.late += 1
+		}
+		d.queued = 0
+	}
+	return true
+}
+
+@(private)
 connection_test_sign_take :: proc(user: rawptr, ticket: u64, out: ^sc.Assertion) -> (sc.Error, bool) {
 	d := (^Connection_Test_Desk)(user)
-	if ticket != d.ticket {return .Stale, true}
-	if d.mode == .Hold {return .Unavailable, false}
+	d.takes += 1
+	if !connection_test_sign_ready(user, ticket) {return .Unavailable, false}
+	d.active, d.ready = 0, 0
+	defer mem.zero_explicit(&d.request, size_of(d.request))
 	if d.mode == .Cancel {return .Denied, true}
 	origin := au.origin_text(&d.request.origin)
 	if d.mode == .Wrong_Origin {origin = "https://different.example"}
@@ -284,7 +331,9 @@ connection_test_sign_take :: proc(user: rawptr, ticket: u64, out: ^sc.Assertion)
 @(private)
 connection_test_sign_cancel :: proc(user: rawptr, ticket: u64) {
 	d := (^Connection_Test_Desk)(user)
-	if d.ticket == ticket {
+	d.wrong_thread |= sync.current_thread_id() != d.ui_thread
+	if d.active == ticket {
+		d.active, d.ready = 0, 0
 		d.cancels += 1
 		mem.zero_explicit(&d.request, size_of(d.request))
 	}
@@ -303,12 +352,19 @@ connection_test_state :: proc(r: ^Connection_Test_Rig) -> ^Screen_State {
 }
 
 @(private)
-connection_test_feed :: proc(t: ^testing.T, r: ^Connection_Test_Rig) {
+connection_test_read :: proc(r: ^Connection_Test_Rig) -> (appmodel.Read_Status, bool) {
 	snapshot, draft, ready := appmodel.snapshot_begin(r.hub)
-	if !testing.expect(t, ready) {return}
+	if !ready {return .Failed, false}
 	problem: appmodel.Problem
-	status := reader_read(r.reader, false, nil, &draft, &problem)
+	status := SCREEN.source.read(r.reader, false, nil, &draft, &problem)
 	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
+	return status, true
+}
+
+@(private)
+connection_test_feed :: proc(t: ^testing.T, r: ^Connection_Test_Rig) {
+	_, ready := connection_test_read(r)
+	if !testing.expect(t, ready) {return}
 	_ = appshell.shell_turn({phase = .Live}, r.sh)
 }
 
@@ -342,14 +398,16 @@ connection_test_rig :: proc(r: ^Connection_Test_Rig, c: ^Connections, fake: ^Con
 	if !opened {return false}
 	reader, ready := source_open({home = c.home, connections = c}, context.allocator)
 	if !ready {appmodel.hub_destroy(hub); return false}
+	fake.ui_thread = sync.current_thread_id()
 	desk := appshell.Desk{
 		user = fake,
 		connection_input = connection_test_form,
 		passkey = {
 			available = proc(user: rawptr, w: ^window.Window, origin: string) -> bool {return true},
-			start = connection_test_sign_start, take = connection_test_sign_take, cancel = connection_test_sign_cancel,
+			start = connection_test_sign_start, ready = connection_test_sign_ready,
+			take = connection_test_sign_take, cancel = connection_test_sign_cancel,
 		},
-		pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
+		pump = connection_test_pump,
 		config = {title = "Noko", width = 1380, height = 840},
 	}
 	shell, created := appshell.shell_create({SCREEN}, hub, desk, context.allocator)

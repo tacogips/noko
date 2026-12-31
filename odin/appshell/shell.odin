@@ -68,6 +68,7 @@ Shell :: struct {
 	theme:         Theme,
 	active:        int,
 	win:           ^window.Window, // lifetime: set by on_init, cleared by on_close
+	passkey_ticket: u64, // owned by the active screen, main thread only
 	painter:       paint.Painter,
 	host:          paint.Host, // lifetime: lives in the shell from Open until Ended
 	scene:         ui.Window,
@@ -143,6 +144,7 @@ shell_create :: proc(screens: []Screen, hub: ^appmodel.Hub, desk: Desk, a: mem.A
 // After shell_run returned.
 shell_destroy :: proc(sh: ^Shell) {
 	if sh == nil {return}
+	cancel_passkey(sh)
 	for i in 0 ..< sh.count {
 		sh.screens[i].destroy(sh.states[i], sh.allocator)
 	}
@@ -190,10 +192,16 @@ drop_content :: proc(sh: ^Shell) {
 
 // Leaving a screen hides its prompt, as hiding the window does.
 @(private)
+hide_active :: proc(sh: ^Shell) {
+	send_event(sh, sh.active, {kind = .Hidden})
+	cancel_passkey(sh)
+}
+
+@(private)
 set_active :: proc(sh: ^Shell, section: int) {
 	if section == sh.active || section < 0 || section >= sh.count {return}
 	drop_content(sh)
-	send_event(sh, sh.active, {kind = .Hidden})
+	hide_active(sh)
 	sh.active = section
 	sh.dirty = true
 }
@@ -307,7 +315,7 @@ on_close :: proc(host: ^paint.Host, w: ^window.Window, reason: window.Reason) {
 	sh := (^Shell)(host.user)
 	sh.win = nil
 	appmodel.hub_set_visible(sh.model.hub, false)
-	send_event(sh, sh.active, {kind = .Hidden})
+	hide_active(sh)
 }
 
 // The same drawing the window does, without a window.
@@ -417,11 +425,17 @@ shell_run :: proc(sh: ^Shell) -> window.Result {
 	sh.published = sh.candidate
 	sh.menu_stale, sh.menu_unsent = false, false
 	result := sh.desk.run(sh.desk.user, shell_turn, sh)
+	hide_passkey(sh)
 	sh.desk.detach(sh.desk.user, handle)
 	sh.attached = false
 	if result.failure == .None && sh.last_result.failure != .None {return sh.last_result}
 	if result.failure == .None {desk_result(&result, sh.desk_failure)}
 	return result
+}
+
+@(private)
+hide_passkey :: proc(sh: ^Shell) {
+	if sh.passkey_ticket != 0 {hide_active(sh)}
 }
 
 @(private)
@@ -468,6 +482,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 	sh := (^Shell)(user)
 	phase := decide_phase(event.phase)
 	if phase == .Ended {
+		hide_passkey(sh)
 		sh.last_result = event.result
 		if event.result.failure != .None {set_failure(sh, event.result.failure)}
 		// A drain timeout leaves the frame resources to the retained session.
@@ -524,9 +539,13 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		sh.dirty = true
 	}
 	menu_publish(sh)
-	if phase == .Live {request_redraw(sh)}
 	act, left := decide.decide_turn(phase, sh.intents)
 	sh.intents = left
+	if phase == .Live {
+		// The provider result is independent of snapshot and paint changes.
+		if act != .Close && act != .Quit {deliver_passkey(sh)}
+		request_redraw(sh)
+	}
 	switch act {
 	case .Wait:
 	case .Open:
@@ -534,8 +553,10 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 	case .Focus:
 		if sh.win != nil {_ = window.request_focus(sh.win)}
 	case .Close:
+		hide_passkey(sh)
 		return {action = .Close}
 	case .Quit:
+		hide_passkey(sh)
 		return {action = .Quit}
 	}
 	return {action = .Wait}

@@ -8,10 +8,14 @@ import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/darwin"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import appmodel "../../appmodel"
+import appshell "../../appshell"
 import approot "../../approot"
 import au "../../authusers"
 import users "../../authusers/local"
@@ -277,6 +281,88 @@ connection_test_disable_user :: proc(t: ^testing.T, account_root, user: string) 
 	       testing.expect_value(t, users.revoke_user(&store, user), users.Error.None)
 }
 
+@(private)
+connection_test_hold_passkey :: proc(t: ^testing.T, rig: ^Connection_Test_Rig, desk: ^Connection_Test_Desk) -> bool {
+	desk.mode = .Hold
+	starts, takes := desk.starts, desk.takes
+	if !connection_test_post(t, rig, .Passkey) {return false}
+	if _, held := connection_test_wait(t, rig, .Passkey); !held {return false}
+	connection_test_frame(t, rig)
+	return testing.expect(t, desk.starts == starts + 1 && desk.takes == takes && desk.active != 0 &&
+		!rig.sh.dirty && !rig.sh.shown_pending, "present one pending prompt and settle the frame")
+}
+
+@(private)
+Connection_Test_Read :: struct {
+	rig: ^Connection_Test_Rig,
+	status: appmodel.Read_Status,
+	read: bool,
+	thread_id: int,
+}
+
+@(private)
+connection_test_read_once :: proc(probe: ^Connection_Test_Read) {
+	probe.thread_id = sync.current_thread_id()
+	probe.status, probe.read = connection_test_read(probe.rig)
+}
+
+@(private)
+connection_test_deliver_passkey :: proc(t: ^testing.T, rig: ^Connection_Test_Rig, desk: ^Connection_Test_Desk) -> bool {
+	view := appshell.View{shell = rig.sh}
+	revision := appshell.view_revision(&view, ID)
+	probe := Connection_Test_Read{rig = rig}
+	// lifetime: this call owns the probe and borrows the rig through the join.
+	worker := thread.create_and_start_with_poly_data(&probe, connection_test_read_once)
+	if !testing.expect(t, worker != nil) {return false}
+	thread.destroy(worker)
+	if !testing.expect(t, probe.read && probe.status == .Unchanged && probe.thread_id != desk.ui_thread,
+		"the separate reader thread must publish nothing while the prompt is held") {return false}
+	takes := desk.takes
+	desk.queued = desk.active
+	_ = appshell.shell_turn({phase = .Live}, rig.sh)
+	return testing.expect(t, desk.takes == takes + 1 && desk.active == 0 && !desk.wrong_thread &&
+		appshell.view_revision(&view, ID) == revision && !rig.sh.dirty,
+		"consume the result on the UI thread with no new snapshot or frame")
+}
+
+@(private)
+connection_test_retire_passkey :: proc(t: ^testing.T, rig: ^Connection_Test_Rig, desk: ^Connection_Test_Desk, profile: string, prior: []u8) -> bool {
+	if !connection_test_hold_passkey(t, rig, desk) {return false}
+	closed_ticket := desk.active
+	takes, cancels, late := desk.takes, desk.cancels, desk.late
+	_ = appshell.shell_turn({phase = .Ended}, rig.sh)
+	if !testing.expect(t, desk.cancels == cancels + 1 && !connection_test_state(rig).connections.opened,
+		"ending the resident window must cancel the held prompt immediately") {return false}
+	deadline := time.tick_add(time.tick_now(), 3 * time.Second)
+	for rig.reader.connections.worker != nil && time.tick_diff(time.tick_now(), deadline) > 0 {
+		connection_test_feed(t, rig)
+		time.sleep(10 * time.Millisecond)
+	}
+	if !testing.expect(t, rig.reader.connections.worker == nil, "close must settle before the ceremony deadline") {return false}
+
+	short: Connection_Test_Peer
+	if !testing.expect(t, connection_test_peer_open(&short, "", short_passkey = true)) {return false}
+	defer connection_test_peer_close(&short)
+	auth_port, auth_pid := desk.auth_port, desk.auth_pid
+	desk.auth_port, desk.auth_pid = short.port, int(posix.getpid())
+	defer {desk.auth_port, desk.auth_pid = auth_port, auth_pid}
+	connection_test_fields(t, rig)
+	if !connection_test_hold_passkey(t, rig, desk) {return false}
+	timeout_ticket := desk.active
+	desk.mode, desk.queued = .Cancel, closed_ticket
+	_ = appshell.shell_turn({phase = .Live}, rig.sh)
+	if !testing.expect(t, desk.active == timeout_ticket && desk.late == late + 1 && desk.takes == takes,
+		"a cancellation callback from the closed window cannot answer the new prompt") {return false}
+	expired, done := connection_test_wait(t, rig, .Done, 5 * time.Second)
+	if !done || !testing.expect(t, expired.error == .Denied && desk.cancels == cancels + 2 && desk.active == 0,
+		"the advertised ceremony deadline retires the held prompt") {return false}
+	desk.queued = timeout_ticket
+	_ = appshell.shell_turn({phase = .Live}, rig.sh)
+	return testing.expect(t, desk.late == late + 2 && desk.takes == takes && !desk.wrong_thread &&
+		intrinsics.atomic_load(&short.reads) == 2, "late callbacks must send no finish request") &&
+		connection_test_unchanged_index(t, profile, prior)
+}
+
 when CONNECTION_TEST_NOKO != "" {
 	@(test)
 	native_connections_mounted_journey :: proc(t: ^testing.T) {
@@ -390,12 +476,17 @@ when CONNECTION_TEST_NOKO != "" {
 
 		fake.service_port, fake.reference, fake.name = b.port, TEST_REF_B, "peer-b"
 		connection_test_fields(t, &rig)
-		for mode in ([?]type_of(fake.mode){.Wrong_Origin, .Bad_Signature, .Cancel}) {
+		for mode in ([?]type_of(fake.mode){.Wrong_Origin, .Bad_Signature}) {
 			fake.mode = mode
 			if !connection_test_post(t, &rig, .Passkey) {return}
 			refused, ended := connection_test_wait(t, &rig, .Done)
 			if !ended || !testing.expect(t, refused.error != .None) {return}
 		}
+		if !connection_test_hold_passkey(t, &rig, &fake) {return}
+		fake.mode = .Cancel
+		if !connection_test_deliver_passkey(t, &rig, &fake) {return}
+		cancelled_prompt, prompt_done := connection_test_wait(t, &rig, .Done, 3 * time.Second)
+		if !prompt_done || !testing.expect_value(t, cancelled_prompt.error, sc.Error.Denied) {return}
 		fake.mode, fake.counter = .Good, 1
 		if !connection_test_post(t, &rig, .Passkey) {return}
 		stale, finished := connection_test_wait(t, &rig, .Done)
@@ -411,13 +502,15 @@ when CONNECTION_TEST_NOKO != "" {
 		defer mem.zero_explicit(raw_data(prior), len(prior))
 		if !connection_test_switch(t, home, .Create, "other") {return}
 		connection_test_fields(t, &rig)
-		fake.mode, fake.counter = .Hold, 2
+		fake.counter = 2
 		before_cancel := fake.cancels
-		if !connection_test_post(t, &rig, .Passkey) {return}
-		if _, held := connection_test_wait(t, &rig, .Passkey); !held {return}
+		if !connection_test_hold_passkey(t, &rig, &fake) {return}
+		before_take := fake.takes
 		if !connection_test_switch(t, home, .Switch, "other") {return}
+		fake.mode, fake.queued = .Good, fake.active
 		connection_test_frame(t, &rig)
-		if !testing.expect(t, fake.cancels == before_cancel + 1 && !connection_test_state(&rig).connections.opened) {return}
+		if !testing.expect(t, fake.cancels == before_cancel + 1 && fake.takes == before_take &&
+			!connection_test_state(&rig).connections.opened) {return}
 		if !connection_test_unchanged_index(t, profile, prior) {return}
 		if !connection_test_switch(t, home, .Switch, "default") {return}
 		deadline := time.tick_add(time.tick_now(), 6 * time.Second)
@@ -426,6 +519,8 @@ when CONNECTION_TEST_NOKO != "" {
 			time.sleep(10 * time.Millisecond)
 		}
 		if !testing.expect(t, c.worker == nil) {return}
+		connection_test_fields(t, &rig)
+		if !connection_test_retire_passkey(t, &rig, &fake, profile, prior) {return}
 		connection_test_fields(t, &rig)
 		fake.mode = .Good
 
@@ -439,7 +534,9 @@ when CONNECTION_TEST_NOKO != "" {
 		if !connection_count_rows(t, account_root, "sessions.db", "SELECT count(*) FROM web_auth_sessions", session_count) {return}
 		fake.counter = 3
 		intrinsics.atomic_store(&b.denied, false)
-		if !connection_test_post(t, &rig, .Passkey) {return}
+		if !connection_test_hold_passkey(t, &rig, &fake) {return}
+		fake.mode = .Good
+		if !connection_test_deliver_passkey(t, &rig, &fake) {return}
 		passkey, passkey_done := connection_test_wait(t, &rig, .Done)
 		if !passkey_done || !testing.expect(t, passkey.error == .None && passkey.detail.facts.cause == .Failed) {return}
 		if !connection_test_finish_once(t, host.port, user, 4) {return}

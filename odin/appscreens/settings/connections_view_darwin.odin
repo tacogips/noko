@@ -187,17 +187,19 @@ connections_dismiss :: proc(s: ^Connections_Scene, v: ^appshell.View, disconnect
 }
 
 @(private)
-connections_passkey :: proc(s: ^Connections_Scene, v: ^appshell.View, view: ^Connection_View) {
+connections_passkey :: proc(s: ^Connections_Scene, v: ^appshell.View, view: ^Connection_View, completion: u64 = 0) {
 	c := (^Connections)(appshell.connection_services(v))
 	if c == nil {return}
 	request: sc.Passkey_Request
 	defer mem.zero_explicit(&request, size_of(request))
-	if view.phase != .Passkey || !connection_passkey_offer(c, view.serial, &request) {
+	if view.phase != .Passkey || view.serial != s.submitted ||
+	   !connection_passkey_offer(c, view.serial, &request) {
 		appshell.passkey_cancel(v, s.ticket)
 		s.ticket = 0
 		return
 	}
-	if s.offer != view.serial {
+	if completion == 0 && s.offer != view.serial {
+		appshell.passkey_cancel(v, s.ticket)
 		s.offer = view.serial
 		s.ticket = appshell.passkey_start(v, &request)
 		if s.ticket == 0 {
@@ -205,7 +207,7 @@ connections_passkey :: proc(s: ^Connections_Scene, v: ^appshell.View, view: ^Con
 			return
 		}
 	}
-	if s.ticket != 0 {
+	if completion != 0 && completion == s.ticket && s.offer == view.serial {
 		assertion: sc.Assertion
 		defer mem.zero_explicit(&assertion, size_of(assertion))
 		err, ready := appshell.passkey_take(v, s.ticket, &assertion)
@@ -214,6 +216,20 @@ connections_passkey :: proc(s: ^Connections_Scene, v: ^appshell.View, view: ^Con
 			s.ticket = 0
 		}
 	}
+}
+
+@(private)
+screen_passkey_ready :: proc(state: rawptr, v: ^appshell.View, ticket: u64) -> bool {
+	s := &((^Screen_State)(state)).connections
+	if !s.opened || ticket != s.ticket {return false}
+	data, ready := data_of(v)
+	if !ready || data.connections.profile != s.profile {
+		connections_dismiss(s, v, true)
+		s.opened = false
+		return true
+	}
+	connections_passkey(s, v, &data.connections, ticket)
+	return false
 }
 
 @(private)

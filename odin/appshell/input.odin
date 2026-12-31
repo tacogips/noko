@@ -162,6 +162,6 @@ hook_visibility :: proc(w: ^window.Window, user: rawptr, visibility: window.Visi
 		appmodel.hub_set_visible(sh.model.hub, false)
 	case .Hidden:
 		appmodel.hub_set_visible(sh.model.hub, false)
-		send_event(sh, sh.active, {kind = .Hidden})
+		hide_active(sh)
 	}
 }

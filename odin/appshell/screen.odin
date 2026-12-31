@@ -28,6 +28,9 @@ Screen :: struct {
 	build:   proc(state: rawptr, v: ^View, f: ^Frame),
 	event:   proc(state: rawptr, v: ^View, e: Event) -> (redraw: bool),
 	menu:    proc(state: rawptr, v: ^View, m: ^Menu), // may be nil
+	// A completion for the active screen's current Desk ticket. Runs on the
+	// main thread after the desktop pump and model updates.
+	passkey_ready: proc(state: rawptr, v: ^View, ticket: u64) -> (redraw: bool), // may be nil
 	// The id of another source whose data or health build reads, "" for none. A
 	// change of it rebuilds this screen while it is active.
 	uses:    string,

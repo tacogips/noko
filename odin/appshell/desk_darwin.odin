@@ -62,7 +62,10 @@ run :: proc(
 native_desk :: proc() -> Desk {
 	return Desk {
 		connection_input = native_connection_input,
-		passkey = {native_passkey_available, native_passkey_start, native_passkey_take, native_passkey_cancel},
+		passkey = {
+			available = native_passkey_available, start = native_passkey_start,
+			ready = native_passkey_ready, take = native_passkey_take, cancel = native_passkey_cancel,
+		},
 		attach = attach,
 		update = update,
 		detach = detach,

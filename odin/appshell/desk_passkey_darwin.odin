@@ -88,7 +88,8 @@ passkey_success :: proc "c" (self: Desk_Object, sel: ObjC.SEL, controller, autho
 	if desk_main_thread() != 1 {return}
 	t := &passkey_turn
 	if controller == nil || controller != t.controller || t.ready {return}
-	t.error, t.ready = .Unavailable, true
+	t.error = .Unavailable
+	defer t.ready = true
 	credential := intrinsics.objc_send(Desk_Object, authorization, "credential")
 	cls := desk_class("ASAuthorizationPlatformPublicKeyCredentialAssertion")
 	if cls == nil || credential == nil || !intrinsics.objc_send(bool, credential, "isKindOfClass:", cls) {return}
@@ -144,6 +145,7 @@ make_passkey_delegate :: proc() -> bool {
 
 @(private)
 native_passkey_start :: proc(user: rawptr, w: ^window.Window, input: ^sc.Passkey_Request) -> u64 {
+	if desk_main_thread() != 1 {return 0}
 	t := &passkey_turn
 	origin := au.origin_text(&input.origin)
 	if t.controller != nil || t.next == max(u64) || time.tick_diff(time.tick_now(), input.deadline) <= 0 ||
@@ -186,6 +188,11 @@ retire_passkey :: proc(cancel: bool) {
 	if cancel {intrinsics.objc_send(nil, controller, "cancel")}
 	intrinsics.objc_send(nil, controller, "release")
 	intrinsics.objc_send(nil, anchor, "release")
+}
+
+@(private)
+native_passkey_ready :: proc(user: rawptr, ticket: u64) -> bool {
+	return desk_main_thread() == 1 && ticket != 0 && ticket == passkey_turn.ticket && passkey_turn.ready
 }
 
 @(private)
