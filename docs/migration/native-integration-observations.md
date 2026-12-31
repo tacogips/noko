@@ -631,3 +631,37 @@ The test counts describe distinct snapshots with overlapping coverage.
 No authority, live execution, signing, release or host acceptance follows
 from these tests. The approval model, work cuts, passive read integration
 and deployment gates remain open.
+
+## Source inventory, interrupted reads and passive pins on 2027-01-01
+
+Source admission at `4f0dade94` requires a separately inspected
+baseline. The first, second and final reads compare against it before
+using a result. The passive file and ticket checks at `9345e637c`
+passed 119 tests (`imreadfile1.log`). Internal metadata polling and
+real authority still need their own checks. The primitive Profile 2
+codecs at `d1e1aaa21` handle the seven fixed-width pin records.
+
+The earlier codec and source branches still had the signal expectation
+failure (`impins1.log`, `imreadbaseline1.log`). On top of `90f613cca`
+all nine reviewed files matched the combined inputs and 145 tests passed
+at `300b9cc63` (`imcross71.log`, `imjoined71.log`). The same source
+at `cfcac7cef` passed 145 tests each under the address and thread
+sanitizers (`ijoin71c.log`, `imasan71.log`, `imtsan71.log`).
+The later changes through `b73fefd05` preserved the Odin sources, test
+settings, compiler pin and dependency closure (`ideps70.log`, `ideps71.log`).
+
+The [private copy fixture](../../tests/desktop_image/private-copy-consumer.md)
+now requires the mandatory inventory. Its independent Python observer
+first passed 23 synthetic tests but assumed CPython on Darwin exposed
+integer birth nanoseconds. The actual interpreter exposes only floating
+birth seconds. The revised observer at `c28fb7341` reads seconds and
+nanoseconds from native descriptor and no-follow name observations.
+All 28 tests passed including private Darwin fixtures
+(`imporacle1.log`, `imdarwinstat70.log`, `imporacle2.log`, `ijoin71d.log`).
+
+The [child fixture design](../../tests/desktop_image/child-custody-fixture.md)
+specifies separate checks for the observer, captures and cleanup
+(`ijoin71e.log`). Safety found no issues in 3,866 files with seven
+passing controls. Check modes covered 1,588 commands in 1,142 files
+(`safety71e.log`, `modes71e.log`). The independent worker, full
+controlled journeys and live host checks remain open.
