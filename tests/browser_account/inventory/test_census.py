@@ -8,8 +8,10 @@ The harness never locates or exports Git objects.
 
 from collections import Counter
 import argparse
+import hashlib
 import json
 import os
+import re
 import stat
 import unittest
 from unittest.mock import patch
@@ -77,6 +79,19 @@ class Boundary(Control):
         ):
             with self.subTest(raw=raw):
                 self.rejects("canonicalBytes", census._canonical_ledger, value, raw)
+
+    def test_cases_and_joins_reject_the_layout_token_in_public_comparison(self):
+        token = b'{"historicalReferences":{"verificationElapsedSeconds":180.885}}\n'
+        for version in (census._CASES, census._JOINS):
+            # Supply only the pinned versions reached before the numeric check.
+            cases = b"{}\n"
+            raw = {census._CASES: cases, version: token}
+            pins = tuple((site, len(data), hashlib.sha256(data).hexdigest())
+                         for site, data in raw.items())
+            families = () if version == census._JOINS else census._FAMILIES
+            with self.subTest(version=version), patch.object(census, "_PINS", pins), \
+                    patch.object(census, "_FAMILIES", families):
+                self.assertEqual(census.inspect(raw), census.Invalid("number"))
 
     def test_pointer_checks_type_escape_index_and_bounds_before_lookup(self):
         obj = {"~1": [41], "/": 42, "": 43}
@@ -149,8 +164,12 @@ class PinnedControls(Control):
         cls.ledger = census._decode(raw[census._JOINS])
         census._canonical_ledger(cls.ledger, raw[census._JOINS])
         cls.spans = census._source_spans(cls.ledger, raw)
-        cls.directed = census._decode(raw[census._ADVERSARIAL])
-        cls.layout = census._decode(raw[census._MODEL_LAYOUT])
+        cls.directed_raw = raw[census._ADVERSARIAL]
+        cls.layout_raw = raw[census._MODEL_LAYOUT]
+        directed = census._decode_directed(cls.directed_raw)
+        layout = census._decode_layout(cls.layout_raw)
+        cls.directed, cls.directed_history = directed.tree, directed.history
+        cls.layout, cls.layout_history = layout.tree, layout.history
         cls.publication = census._parent_census(cls.cases)
         cls.section = cls.cases[census._CEREMONY]
         cls.coordinates = {c.census: c for c in census._coordinates()}
@@ -445,6 +464,225 @@ class PinnedControls(Control):
             **source, "vectors": {**source["vectors"], "missingFetch_run": edited},
         }}
         self.rejects("directedSelectorFacts", census._directed_facts, candidate, self.layout)
+
+    def test_each_directed_timing_token_rejects_its_own_spelling_change(self):
+        raw = self.directed_raw
+        # Skip quoted strings while locating the original, unconverted number
+        # spans in source order. Repeated spellings get separate byte edits.
+        tokens = re.finditer(rb'"(?:[^"\\]|\\.)*"|(-?\d+\.\d+)', raw)
+        spans = [match.span(1) for match in tokens if match.group(1) is not None]
+        self.assertEqual(len(spans), 77)
+        self.assertEqual(len({timing.site for timing in self.directed_history}), 77)
+        for timing, (start, end) in zip(self.directed_history, spans, strict=True):
+            with self.subTest(site=timing.site.path):
+                self.assertEqual(timing.site.version, census._ADVERSARIAL)
+                self.assertEqual(raw[start:end], timing.token.ascii)
+                self.assertEqual(census._pointer(self.directed, timing.site.path), timing.token)
+                changed = raw[:end] + b"0" + raw[end:]
+                self.rejects("number", census._decode_directed, changed)
+
+    def test_directed_timing_rejects_substitutions_moves_and_extra_tokens(self):
+        raw = self.directed_raw
+        member = b'"seconds": 3.36,'
+        second = b'"seconds": 2.975,'
+        self.assertEqual(raw.count(member), 1)
+        self.assertEqual(raw.count(second), 1)
+        # Replace both spans without matching a replacement again.
+        earlier, between_and_later = raw.split(member, 1)
+        between, later = between_and_later.split(second, 1)
+        swapped = earlier + second + between + member + later
+        controls = (
+            (raw.replace(member, b'"seconds": 336e-2,', 1), "number"),
+            (raw.replace(member, b'"seconds": "3.36",', 1), "number"),
+            (raw.replace(member, b'"seconds": 3,', 1), "number"),
+            (raw.replace(member, b"", 1), "number"),
+            (raw.replace(member, member + member, 1), "duplicateKey"),
+            (swapped, "number"),
+            (raw.replace(b'"assetControls": {', b'"assetControls": {"unused": [3.36],', 1), "number"),
+            (raw.replace(b'"incarnation": 1,', b'"incarnation": 3.36,', 1), "number"),
+            (raw.replace(member, b'"seconds": /*0*/ 3.36,', 1), "encoding"),
+        )
+        for i, (candidate, rule) in enumerate(controls):
+            with self.subTest(control=i):
+                self.assertNotEqual(candidate, raw)
+                self.rejects(rule, census._decode_directed, candidate)
+        self.rejects("directedLeafType", census._leaf, "int",
+                     census._TimingToken(b"3.36"))
+
+    def test_layout_retains_one_separate_timing_site_and_the_no_verdict(self):
+        site = census.Site(census._MODEL_LAYOUT, "/models/2/historicalReferences/verificationElapsedSeconds")
+        token = census._TimingToken(b"180.885")
+        self.assertEqual(self.layout_history, (census._Timing(site, token),))
+        self.assertEqual(census._pointer(self.layout, site.path), token)
+        references = self.layout["models"][2]["historicalReferences"]
+        self.assertEqual(self.layout["models"][2]["key"], "B")
+        self.assertIsNone(references["recordedStateCount"])
+        self.assertIs(type(references["recordedExit"]), int)
+        self.assertEqual(references["recordedExit"], 1)
+        self.assertEqual(references["recordedVerdict"], "no verdict")
+
+    def test_layout_rejects_timing_drift_at_its_own_decoder(self):
+        raw = self.layout_raw
+        member = b'"verificationElapsedSeconds": 180.885,'
+        self.assertEqual(raw.count(member), 1)
+        for replacement in (b"180.886", b"180.8850", b"180885e-3", b"180", b'"180.885"'):
+            with self.subTest(token=replacement):
+                self.rejects("number", census._decode_layout,
+                             raw.replace(member, b'"verificationElapsedSeconds": ' + replacement + b","))
+        absent = raw.replace(member, b"")
+        other_model = b'"historicalReferences": {'
+        semantic_array = b'"comparisonOrder": ['
+        controls = (
+            (absent, "number"),
+            (absent.replace(other_model, other_model + member, 1), "number"),
+            (raw.replace(other_model, other_model + member, 1), "number"),
+            (raw.replace(semantic_array, semantic_array + b"180.885,", 1), "number"),
+            (b'{"models":{"2":{"key":"B","historicalReferences":{"verificationElapsedSeconds":180.885}}}}',
+             "number"),
+            (raw.replace(member, member + member, 1), "duplicateKey"),
+            (raw.replace(b'"recordedExit": 1,', b'"recordedExit": true,', 1), "layoutHistory"),
+        )
+        for i, (candidate, rule) in enumerate(controls):
+            with self.subTest(control=i):
+                self.assertNotEqual(candidate, raw)
+                self.rejects(rule, census._decode_layout, candidate)
+
+    def test_dispatch_columns_must_keep_reviewed_order(self):
+        tables = self.section["tables"]
+        columns = tables["dispatchColumns"]
+        altered = [columns[1], columns[0], *columns[2:]]
+        report = self.rejects("dispatchColumns", census._worlds,
+                              {**self.section, "tables": {**tables, "dispatchColumns": altered}})
+        self.assertEqual(report.family, "ceremony_matrix")
+
+    def test_dispatch_table_rejects_each_wrong_count_and_marker_replacement(self):
+        entries = self.section["expectations"]["entries"]
+        columns = self.section["tables"]["dispatchColumns"]
+        for entry, observation in enumerate(entries):
+            actual = observation["dispatch"]
+            site = census._case_site(f"/expectations/entries/{entry}/dispatch")
+            for column in columns:
+                value = actual[column]
+                replacements = (value + 1, {"open": "baselineCounts"}) if type(value) is int else (0, 1)
+                for replacement in replacements:
+                    with self.subTest(entry=entry, column=column, replacement=replacement):
+                        report = self.rejects("dispatch", census._check_dispatch, entry, site,
+                                              {**actual, column: replacement}, None, None,
+                                              position=entry, field=column)
+                        self.assertEqual(report.family, "ceremony_matrix")
+                        self.assertIsNone(report.census)
+                        self.assertIsNone(report.use)
+
+    def test_dispatch_table_reports_shape_and_value_failures_at_physical_entries(self):
+        entries = self.section["expectations"]["entries"]
+        marker = "browserOptionsRequests"
+        nonjoined = entries[2]["dispatch"]
+        self.assertEqual(nonjoined[marker], {"open": "baselineCounts"})
+        known_zero = entries[87]["dispatch"]
+        known_two = entries[48]["dispatch"]
+        self.assertEqual(known_two[marker], 2)
+        controls = (
+            (2, {**nonjoined, marker: {"open": "branch"}}, marker),
+            (2, {**nonjoined, marker: {"open": "baselineCounts", "extra": None}}, marker),
+            (87, {**known_zero, "extra": 0}, None),
+            (87, [0] * 21, None),
+            (87, {key: val for key, val in known_zero.items() if key != marker}, marker),
+            (87, {**known_zero, marker: False}, marker),
+            (87, {**known_zero, marker: 2**32}, marker),
+            (48, {**known_two, marker: 1}, marker),
+            (48, {**known_two, "instanceDispatch": 1, marker: 1}, marker),
+        )
+        for entry, actual, field in controls:
+            with self.subTest(entry=entry, field=field, actual=actual):
+                changed = list(entries)
+                changed[entry] = {**entries[entry], "dispatch": actual}
+                report = self.rejects("dispatch", census._check_dispatch_table, changed,
+                                      position=entry, field=field)
+                self.assertEqual(report.family, "ceremony_matrix")
+
+    def test_dispatch_selection_rejects_wrong_entries_in_every_use(self):
+        table = self.section["expectations"]
+        for world in self.worlds:
+            for segment in world.segments:
+                n = segment.case.census
+                selected = table["indexByCase"][n]
+                wrong = 98 if selected == 87 else 87
+                choices = list(table["indexByCase"])
+                choices[n] = wrong
+                altered = {**self.section, "expectations": {**table, "indexByCase": choices}}
+                with self.subTest(census=n, use=segment.use):
+                    report = self.rejects("dispatchIndex", census._segment, altered, self.coordinates[n],
+                                          segment.parent, segment.use, use=segment.use, census_index=n)
+                    self.assertEqual(report.family, "ceremony_matrix")
+        n = 1222
+        segment = self.first
+        for wrong in (False, -1, 129):
+            choices = list(table["indexByCase"])
+            choices[n] = wrong
+            altered = {**self.section, "expectations": {**table, "indexByCase": choices}}
+            self.rejects("entryIndex", census._segment, altered, self.coordinates[n],
+                         segment.parent, segment.use, census_index=n, field="expectations")
+
+    def test_dispatch_values_keep_occurrence_diagnostics_for_local_and_inherited_uses(self):
+        table = self.section["expectations"]
+        for n, root, entry, field, value in (
+            (1222, 1222, 87, "CReads", 1),
+            (1203, 1203, 112, "clientNextAcceptances", 0),
+            (1196, 1206, 107, "takes", {"open": "baselineCounts"}),
+        ):
+            world = self.worlds[root - 1130]
+            segment = next(segment for segment in world.segments if segment.case.census == n)
+            entries = list(table["entries"])
+            observation = entries[entry]
+            entries[entry] = {**observation, "dispatch": {**observation["dispatch"], field: value}}
+            altered = {**self.section, "expectations": {**table, "entries": entries}}
+            with self.subTest(census=n, use=segment.use):
+                report = self.rejects("dispatch", census._segment, altered, self.coordinates[n],
+                                      segment.parent, segment.use, use=segment.use, census_index=n,
+                                      field=field)
+                self.assertEqual(report.family, "ceremony_matrix")
+
+    def test_delayed_dispatch_markers_and_compensating_swaps_remain_distinct(self):
+        table = self.section["expectations"]
+        entries = table["entries"]
+        marker = "clientNextAcceptances"
+        at = census._case_site("/expectations/entries/111/dispatch")
+        actual = entries[111]["dispatch"]
+        for n, other in ((1201, 1317), (1317, 1201)):
+            segment = self.worlds[n - 1130].segments[-1]
+            twin = self.worlds[other - 1130].segments[-1]
+            with self.subTest(census=n):
+                c = self.coordinates[n]
+                self.assertEqual(table["indexByCase"][n], 111)
+                self.assertEqual(len(segment.deficits), 7)
+                self.assertIs(entries[111]["view"]["acceptsNext"], False)
+                self.assertEqual(actual["serverNextActivations"], 1)
+                self.assertEqual(actual["promotions"], 1)
+                typed = dict(census._check_dispatch(111, at, actual, c, segment.use))
+                self.assertEqual(typed[marker], census._BaselineOpen())
+                self.assertEqual(typed["promotions"], census._Count(1))
+                for replacement in (0, 1, {"open": "branch"}):
+                    self.rejects("dispatch", census._check_dispatch, 111, at,
+                                 {**actual, marker: replacement}, c, segment.use,
+                                 use=segment.use, census_index=n, field=marker)
+                self.assertEqual(census._segment(self.section, self.coordinates[other],
+                                                twin.parent, twin.use), twin)
+        self.assertEqual([table["indexByCase"][n] for n in (1199, 1200, 1202, 1203, 1222)],
+                         [110, 110, 110, 112, 87])
+        self.assertEqual(entries[112]["dispatch"][marker], 1)
+        self.assertEqual(entries[112]["dispatch"]["serverNextActivations"], 0)
+        self.assertEqual(entries[112]["dispatch"]["promotions"], 0)
+        self.assertTrue(all(value == 0 for value in entries[87]["dispatch"].values()))
+
+        swapped = list(entries)
+        swapped[110], swapped[111] = swapped[111], swapped[110]
+        choices = [111 if i == 110 else 110 if i == 111 else i for i in table["indexByCase"]]
+        edited = {**self.section, "expectations": {**table, "entries": swapped, "indexByCase": choices}}
+        for n in (1199, 1201, 1317):
+            segment = self.worlds[n - 1130].segments[-1]
+            self.rejects("dispatchIndex", census._segment, edited, self.coordinates[n],
+                         segment.parent, segment.use, use=segment.use, census_index=n)
+        self.rejects("dispatch", census._check_dispatch_table, swapped, position=110, field=marker)
 
 
 if __name__ == "__main__":

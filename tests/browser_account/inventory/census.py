@@ -26,6 +26,42 @@ class Site:
 
 
 @dataclass(frozen=True, slots=True)
+class _TimingToken:
+    ascii: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _Timing:
+    site: Site
+    token: _TimingToken
+
+
+@dataclass(frozen=True, slots=True)
+class _Directed:
+    tree: dict
+    history: tuple[_Timing, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Layout:
+    tree: dict
+    history: tuple[_Timing, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Count:
+    value: int
+
+
+@dataclass(frozen=True, slots=True)
+class _BaselineOpen:
+    pass
+
+
+_Dispatch = tuple[tuple[str, _Count | _BaselineOpen], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Span:
     version: Version
     first: int
@@ -162,10 +198,14 @@ def _integer(text):
 
 
 def _decode(raw):
+    return _decode_object(raw, _invalid_number)
+
+
+def _decode_object(raw, parse_float):
     _need(not raw.startswith(b"\xef\xbb\xbf"), "encoding")
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object,
-                           parse_float=_invalid_number, parse_constant=_invalid_number,
+                           parse_float=parse_float, parse_constant=_invalid_number,
                            parse_int=_integer)
     except (UnicodeError, ValueError, RecursionError):
         raise _Mismatch(Invalid("encoding")) from None
@@ -186,6 +226,7 @@ _CASES = Version(_INVENTORY + "cases.json", _ASSEMBLY)
 _JOINS = Version(_INVENTORY + "joins.json", _FIRST_LEDGER)
 _PLAN = Version(_INVENTORY + "join-plan.md", _JOIN_PLAN)
 _CENSUS_PLAN = Version(_INVENTORY + "census-plan.md", _DESIGN)
+_CENSUS_ADDENDUM = Version(_CENSUS_PLAN.path, "bd99f896c446eb87dfe5f7af5c7b122e8dfb5367")
 _ADVERSARIAL = Version(_INVENTORY + "adversarial.json", _DIRECTED)
 _MODEL_LAYOUT = Version(_INVENTORY + "models.json", "754fd57cd8c028a9769308f3c1349f7dd767082f")
 
@@ -234,7 +275,109 @@ _SOURCE_PINS = (
 )
 _PINS = _SOURCE_PINS + (
     (_JOINS, 92909, "ac05ad07ab09698ba138bc39db330a97387930eff76329b9bacffc37c5a02c05"),
+    (_CENSUS_ADDENDUM, 41306, "19d9fec206943c861d1582c51176ac65ab8b13551871adb134a4f1b702676db0"),
 )
+
+# Historical timing sites from the reviewed addendum. String path components
+# name object members, while integer components name array positions.
+_DIRECTED_REFUTATIONS = (
+    (("B", "pairs"), ("historicalRefutation", "seconds"), (
+        "repeatCeremony 3.36 doubleRedeem 2.975 equalDeadline 2.862 "
+        "equalInvitation 2.792 changedSubject 2.805 staleCount 2.75 "
+        "cookieReentry 2.724 registerLogin 2.731 reuseSlot 2.713 "
+        "wrapSlot 2.729 evictLive 2.728 reviveLogout 3.383"
+    )),
+    (("S", "pairs"), ("historicalRefutation", "seconds"), (
+        "numericAlias 2.467 unelected 2.393 foreignOrigin 2.475 "
+        "fetchBypass 2.406 ambiguousCookie 2.417 deviceNull 2.414 "
+        "readFallback 2.423 lostRestore 2.655"
+    )),
+    (("V", "pairs"), ("historicalRefutation", "elapsedSeconds"), (
+        "skipScrub 2.574 autoPrompt 2.367 badLists 2.365 "
+        "missingHandle 2.204 omitTicket 2.141 lateSuccess 1.985 "
+        "retainRevoked 1.972 partialRender 2.003 statusAdopt 1.977"
+    )),
+    (("H", "observations", "refutations"), ("elapsedSeconds",), (
+        "afterReturn 2.114 staleGeneration 2.446 doubleLoan 2.169 "
+        "prematureClose 2.19 earlyFree 2.683 skipLogout 2.215"
+    )),
+    (("P", "mutations"), ("historicalRefutation", "elapsedSeconds"), (
+        "invertLocks 2.806 skipFence 2.451 staleImage 2.451 "
+        "retiredSend 3.09 resumeRevoked 2.5 pendingLoss 2.352 "
+        "resetAge 2.365 earlyNext 2.324 failedRelease 2.313 "
+        "orphanAbort 2.316 wrongDelete 2.355"
+    )),
+)
+_DIRECTED_STEPS = (
+    ("B", "1.806 3.136 1.852 2.279 - 10.092", "180.885"),
+    ("S", "1.457 2.412 1.574 1.819 - 6.85", "98.321"),
+    ("V", "1.355 2.086 1.485 1.667 - 4.545", "34.623"),
+    ("H", "1.52 2.042 1.313 1.485 1.528 6.236", "38.483"),
+    ("P", "1.574 2.692 1.571 1.872 - 4.894", "111.673"),
+)
+_LAYOUT_TIMINGS = {("models", 2, "historicalReferences", "verificationElapsedSeconds"): b"180.885"}
+
+
+def _directed_timing_sites():
+    expected = {}
+    for prefix, suffix, text in _DIRECTED_REFUTATIONS:
+        words = text.split()
+        for name, token in zip(words[::2], words[1::2], strict=True):
+            expected[(*prefix, name, *suffix)] = token.encode("ascii")
+    steps = "check nominal disabled mutant prefix sim".split()
+    for model, tokens, last in _DIRECTED_STEPS:
+        for step, token in zip(steps, tokens.split(), strict=True):
+            if token != "-":
+                expected[model, "observations", "steps", step, "elapsedSeconds"] = token.encode("ascii")
+        parent, member = (
+            ("historicalVeil", "duration") if model == "P" else ("originalVeil", "elapsedSeconds")
+        )
+        expected[model, "observations", parent, member] = last.encode("ascii")
+    _need(len(expected) == 77, "number")
+    return expected
+
+
+def _decode_timing(raw, version, expected):
+    tree = _decode_object(raw, lambda text: _TimingToken(text.encode("ascii")))
+    history = []
+
+    def walk(node, path):
+        if type(node) is _TimingToken:
+            _need(expected.get(path) == node.ascii, "number")
+            pointer = "".join("/" + str(part).replace("~", "~0").replace("/", "~1") for part in path)
+            history.append(_Timing(Site(version, pointer), node))
+        elif type(node) is dict:
+            for key, child in node.items():
+                walk(child, (*path, key))
+        elif type(node) is list:
+            for index, child in enumerate(node):
+                walk(child, (*path, index))
+
+    walk(tree, ())
+    # The JSON decoder rejects duplicate keys and each typed path is visited once.
+    _need(len(history) == len(expected), "number")
+    return tree, tuple(history)
+
+
+def _decode_directed(raw):
+    tree, history = _decode_timing(raw, _ADVERSARIAL, _directed_timing_sites())
+    veil = _pointer(tree, "/P/observations/historicalVeil")
+    _need(type(veil) is dict and _same(veil.get("seconds"), 180), "number")
+    return _Directed(tree, history)
+
+
+def _decode_layout(raw):
+    tree, history = _decode_timing(raw, _MODEL_LAYOUT, _LAYOUT_TIMINGS)
+    models = tree["models"]
+    model = models[2]
+    references = model["historicalReferences"]
+    # The matched typed path already requires the array and enclosing objects.
+    _need(_same(model.get("key"), "B")
+          and "recordedStateCount" in references and references["recordedStateCount"] is None
+          and _same(references.get("recordedExit"), 1)
+          and _same(references.get("recordedVerdict"), "no verdict"), "layoutHistory")
+    return _Layout(tree, history)
+
 
 # Assembly section order, row counts, authoring revisions and hashes.
 _FAMILIES = (
@@ -732,7 +875,7 @@ def _ceremony_axes(section, coordinates):
           "joinMembership", _CEREMONY)
 
 
-def _entry(section, table, name, size, ref, census):
+def _entry(section, table, name, size, ref, census, *, expected_index=None, use=None):
     _need(type(table) is dict and table.keys() == {"entries", "indexByCase", "table"}
           and _same(table["table"], name), "tableTag", _CEREMONY, census, field=name)
     choices = table["indexByCase"]
@@ -741,7 +884,10 @@ def _entry(section, table, name, size, ref, census):
           and type(values) is list and len(values) == size, "tableCount",
           _CEREMONY, census, field=name)
     index = _at(choices, ref, "casePosition", _CEREMONY, census, field=name)
-    return index, _at(values, index, "entryIndex", _CEREMONY, census, field=name)
+    _need(type(index) is int and 0 <= index < size, "entryIndex", _CEREMONY, census, field=name)
+    if expected_index is not None:
+        _need(index == expected_index, "dispatchIndex", _CEREMONY, census, use=use)
+    return index, values[index]
 
 
 def _case_site(pointer):
@@ -851,6 +997,106 @@ _DISPATCH_COLUMNS = (
     "inserts deletes promotions serverNextActivations clientNextAcceptances ordinaryFallback "
     "CReads CWrites GraphQL workerDispatch instanceDispatch"
 ).split()
+_DISPATCH_GROUPS = (
+    ("000000000000000000000", (3, 5, 6, 7, 8, 9, 18, 22, 23, 42, 43, 44, 73, 74, 75, 76, 77,
+                             79, 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 98, 99, 100, 101, 102,
+                             116, 119, 120, 122, 123, 124)),
+    ("000000000000100000000", (115, 118)),
+    ("000000000000110000000", (117, 121)),
+    ("000000000001000000000", (78, 81, 103, 104, 105, 106)),
+    ("001??0000000000000000", (19, 21, 125)),
+    ("011100000000000000000", (27,)),
+    ("011110000000000000000", (26,)),
+    ("011111000000000000000", (24, 25, 28, 29, 30, 34, 40, 127, 128)),
+    ("011111101000000000000", (32,)),
+    ("011111101100000000000", (64,)),
+    ("011111101110000000000", (68,)),
+    ("011111101110110000000", (110,)),
+    ("011111101110111000000", (1, 107)),
+    ("01111110111011?000000", (111,)),
+    ("011111101111000000000", (65, 66, 67, 69, 70, 108, 109, 113, 114)),
+    ("011111101111001000000", (112,)),
+    ("011111101????00000000", (41,)),
+    ("01111110?110111000000", (126,)),
+    ("011111110000000000000", (31,)),
+    ("011111110100000000000", (57,)),
+    ("011111110110000000000", (61,)),
+    ("011111110110100000000", (0, 91, 94)),
+    ("011111110111000000000", (58, 59, 60, 62, 63, 92, 93, 95, 96, 97)),
+    ("011111110????00000000", (38,)),
+    ("011???000000000000000", (37, 39)),
+    ("022222110??0?00000000", (35,)),
+    ("02222?110??0?00000000", (33,)),
+    ("0?0000000000000000000", (20,)),
+    ("100000000000000000000", (4, 13, 14, 15, 16, 17)),
+    ("200000000000000000000", (48, 49)),
+    ("?00000000000000000000", (2,)),
+    ("??????????0?000000000", (46, 51, 53, 55, 56)),
+    ("??????????????0000000", (10, 11, 12, 36, 45, 47, 50, 52, 54, 71, 72)),
+)
+_DISPATCH_BY_ENTRY = {entry: vector for vector, entries in _DISPATCH_GROUPS for entry in entries}
+_OPTIONS_DISPATCH = (87, 88, 89, 87, 87, 87, 87, 90)
+_DISPATCH_SELECTION = {
+    ("registerOptions", "new"): _OPTIONS_DISPATCH,
+    ("loginOptions", "new"): _OPTIONS_DISPATCH,
+    ("enrollFinish", "new"): (91, 92, 93, 94, 94, 94, 94, 95, 96, 97),
+    ("loginFinish", "new"): (107, 108, 109, 110, 110, 111, 110, 112, 113, 114),
+    ("mappedStatus", "mapped"): (98, 99, 100, 87, 87, 87, 87, 101),
+    ("signedOut", "unmapped"): (87, 99, 100, 87, 87, 87, 87, 102),
+    ("signedOut", "absent"): (87, 99, 100, 87, 87, 87, 87, 102),
+    ("logoutAck", "mapped"): (103, 104, 105, 103, 103, 103, 103, 106),
+    ("logoutAck", "absent"): (87, 99, 100, 87, 87, 87, 87, 102),
+}
+
+
+def _check_dispatch(entry: int, at: Site, actual: object,
+                    coordinate: _Coordinate | None, use: Use | None) -> _Dispatch:
+    n = None if coordinate is None else coordinate.census
+    position = entry if coordinate is None else None
+    _need(at == _case_site(f"/expectations/entries/{entry}/dispatch") and type(actual) is dict,
+          "dispatch", _CEREMONY, n, use=use, position=position)
+    values = []
+    for column, symbol in zip(_DISPATCH_COLUMNS, _DISPATCH_BY_ENTRY[entry], strict=True):
+        expected = _open("baselineCounts") if symbol == "?" else int(symbol)
+        _need(column in actual and _same(actual[column], expected),
+              "dispatch", _CEREMONY, n, use=use, position=position, field=column)
+        value = _BaselineOpen() if symbol == "?" else _Count(actual[column])
+        values.append((column, value))
+    _need(len(actual) == len(_DISPATCH_COLUMNS), "dispatch", _CEREMONY, n, use=use, position=position)
+    return tuple(values)
+
+
+def _check_dispatch_table(entries):
+    _need(sum(len(group) for _, group in _DISPATCH_GROUPS) == 129
+          and _DISPATCH_BY_ENTRY.keys() == set(range(129)), "dispatchCoverage", _CEREMONY)
+    for entry, observation in enumerate(entries):
+        dispatch = observation.get("dispatch") if type(observation) is dict else None
+        _check_dispatch(entry, _case_site(f"/expectations/entries/{entry}/dispatch"),
+                        dispatch, None, None)
+
+
+def _check_route_dispatch(c, observation, dispatch, use):
+    if c.finish:
+        registration = c.kind == "register"
+        complete = not c.aborted
+        counts = {
+            "takes": 1, "verificationAttempts": 1, "credentialCommits": 1,
+            "invitationConsumptions": int(registration), "counterCommits": int(not registration),
+            "reservations": 1, "inserts": 1, "deletes": int(c.aborted),
+            "promotions": int(complete), "serverNextActivations": int(complete and not registration),
+        }
+        _need(_same(observation["decision"], "Complete") == complete,
+              "dispatchDecision", _CEREMONY, c.census, use=use)
+    elif c.route == "logoutAck" and c.variant == "mapped":
+        counts = {"deletes": 1}
+    else:
+        return
+    for column, value in dispatch:
+        if column in counts:
+            _need(value == _Count(counts[column]), "dispatch", _CEREMONY, c.census,
+                  use=use, field=column)
+
+
 _JOINED_CITATIONS = (
     ("membership", _M, _M_HASH, 208, 211),
     ("externalRows", _R, _R_HASH, 159, 177),
@@ -997,15 +1243,14 @@ def _segment(section, c, parent, use):
               and join["tuple"].keys() == inputs["variant"].keys() == variant.keys()
               and _same(join["tuple"][name], value) and _same(inputs["variant"][name], value),
               "tupleField", _CEREMONY, n, use=use, field=name)
-    expectation_index, observation = _entry(section, section["expectations"], "expectations", 129, n, n)
+    expected_index = _DISPATCH_SELECTION[c.route, c.variant][_SUFFIXES.index(c.suffix)]
+    expectation_index, observation = _entry(section, section["expectations"], "expectations",
+                                            129, n, n, expected_index=expected_index, use=use)
     expectation_site = _case_site(f"/expectations/entries/{expectation_index}")
+    _need(type(observation) is dict, "dispatch", _CEREMONY, n, use=use)
     _need(_same(observation["prefix"], variant["offset"]), "expectationPrefix", _CEREMONY, n, use=use)
-    _need(type(observation["dispatch"]) is dict
-          and observation["dispatch"].keys() == set(tables["dispatchColumns"])
-          and len(observation["dispatch"]) == 21
-          and all(type(value) is int and 0 <= value < 1 << 32
-                  for value in observation["dispatch"].values()),
-          "dispatch", _CEREMONY, n, use=use)
+    dispatch_site = Site(expectation_site.version, expectation_site.path + "/dispatch")
+    dispatch = _check_dispatch(expectation_index, dispatch_site, observation.get("dispatch"), c, use)
     _need(_same(observation["exactHttpAndDom"], _open("wireAndDom"))
           and _same(observation["lockLeaseAndCreditObservations"], _open("productionAnchors")),
           "observationOpen", _CEREMONY, n, use=use)
@@ -1028,6 +1273,7 @@ def _segment(section, c, parent, use):
               }), "independentReceipt", _CEREMONY, n, use=use)
     if c.retry:
         _retry_observation(section, c, before, after, observation, use)
+    _check_route_dispatch(c, observation, dispatch, use)
     step_index, steps = _entry(section, tables["stepRows"], "stepRows", 1476, row[6], n)
     offers = _check_offers(c, steps, join["cutRefs"], use, step_index, input_site, expectation_site)
     gaps = _local_gaps(c, use, offers, setup_sites, before, after, followup_sites)
@@ -1151,6 +1397,7 @@ def _worlds(section):
     _need(Counter(len(world.segments[-1].deficits) for world in worlds) == {5: 148, 7: 84},
           "deficitTotals", _CEREMONY)
     _need(len(conflicts) == 32, "chronologyTotal", _CEREMONY)
+    _check_dispatch_table(section["expectations"]["entries"])
     return tuple(worlds), tuple(conflicts)
 
 
@@ -1854,8 +2101,10 @@ def _compare_pinned(raw):
     spans = _source_spans(ledger, raw)
     publication_index = _parent_census(cases)
     worlds, _ = _worlds(cases[_CEREMONY])
-    _first_ledger(cases, ledger, spans, _decode(raw[_ADVERSARIAL]), _decode(raw[_MODEL_LAYOUT]),
-                  publication_index, worlds[_FIRST - 1130].segments[-1])
+    directed = _decode_directed(raw[_ADVERSARIAL])
+    layout = _decode_layout(raw[_MODEL_LAYOUT])
+    _first_ledger(cases, ledger, spans, directed.tree, layout.tree, publication_index,
+                  worlds[_FIRST - 1130].segments[-1])
 
 
 def inspect(blobs: Mapping[Version, bytes]) -> Invalid:
