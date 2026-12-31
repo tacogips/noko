@@ -296,6 +296,7 @@ read_build_arguments :: proc(r: ^Record_Reader, role: dd.Role, mode: dd.Build_Mo
 	entries, vet := ROLE_SOURCE, ROLE_VET
 	fixed := [?]string{
 		"build", entries[role], "-target:darwin_arm64", "-minimum-os-version:14.0", "-thread-count:1",
+		"-no-rpath", "-extra-linker-flags:-Wl,-no_source_version",
 		"-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access", vet[role],
 		"-o:speed" if mode == .Release else "-o:none",
 	}

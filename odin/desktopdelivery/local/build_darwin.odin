@@ -285,6 +285,7 @@ compiler_invocations :: proc(workspace: ^Workspace, source, toolchain: ^Director
 		output := join_path(box.fd, leaves[role], &path)
 		if output == "" do return nil, .Bounds, .None
 		flags := [?]string{exe, "build", entries[role], "-target:darwin_arm64", "-minimum-os-version:14.0", "-thread-count:1",
+			"-no-rpath", "-extra-linker-flags:-Wl,-no_source_version",
 			"-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access", vet[role],
 			"-o:speed" if build.mode == .Release else "-o:none", fmt.bprintf(out_flags[role][:], "-out:%s", output)}
 		copy(argvs[role][:], flags[:])
