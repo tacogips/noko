@@ -39,7 +39,7 @@ media_mime :: proc(path: string, attached: bool) -> string {
 		}
 	} else {
 		for pair in ([?][2]string{
-			{"pjpeg", "image/pjpeg"}, {"bmp", "image/bmp"}, {"tif", "image/tiff"}, {"tiff", "image/tiff"},
+			{"pjpeg", "image/jpeg"}, {"bmp", "image/bmp"}, {"tif", "image/tiff"}, {"tiff", "image/tiff"},
 			{"srt", "application/x-subrip"}, {"vtt", "text/vtt"},
 		}) {
 			if strings.equal_fold(ext, pair[0]) {return pair[1]}

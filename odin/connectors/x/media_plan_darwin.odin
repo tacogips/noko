@@ -350,6 +350,20 @@ media_action :: proc(state: ^Media_Operation) -> (soc.Digest, soc.Digest) {
 		if o.correlation == "" {
 			frame(&h, param_text(o, "text"))
 			for file in state.files[:state.file_count] {frame(&h, file.ref.path)}
+			if o.id == .upload_media {
+				// A new standalone upload may deliberately change bytes or
+				// upload parameters. The segment fence applies only to APPEND.
+				frame_bytes(&h, state.files[0].ref.sha256[:])
+				frame(&h, param_text(o, "mediaCategory"))
+				frame(&h, param_text(o, "mediaType"))
+				if shared, exists := spec.value(o, "shared").(bool); exists {
+					frame_number(&h, 1 if shared else 2)
+				} else {frame_number(&h, 0)}
+				if owners, exists := spec.value(o, "additionalOwners").([]string); exists {
+					frame_number(&h, u64(len(owners)) + 1)
+					for owner in owners {frame(&h, owner)}
+				} else {frame_number(&h, 0)}
+			}
 		}
 	}
 	return resource, finish(&h)
