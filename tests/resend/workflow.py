@@ -267,9 +267,11 @@ def interruptions(case):
     case.login(writer_policy(case), API_KEY)
     reply = [Response.json({"id": "interruption-message"}, 202)]
     case.api.reply = lambda _: reply[0]
+    # The literal commits a receipt but stages no blob. The native result
+    # reaches the first result sync and the second receipt commit.
     for rid, cut, expected_before in (
         (1, "after_receipt_commit:1", 0),
-        (2, "after_result_sync:2", 1),
+        (2, "after_result_sync", 1),
         (3, "after_receipt_commit:2", 1),
     ):
         if rid == 1:
@@ -283,11 +285,32 @@ def interruptions(case):
         if rid == 2:
             # The family receipt and the staged blob do not prove a host commit.
             assert status(case, "emails.send", approval)["ids"] == ["interruption-message"]
+            j.assert_value(rid, state="accepted_pending", ids=["interruption-message"])
+            staged = json.loads(j.workflow("status", rid))
+            assert staged["terminal"] is None
+            active, = staged["active"]
+            assert active["phase"] == "dispatched" and active["key"][1] == "1"
+            assert [(r["key"][1], r["disposition"]) for r in staged["receipts"]] == [("0", "success")]
             j.workflow("resume", rid, right, expected="denied")
             report = j.workflow("status", rid)
-            assert json.loads(report.splitlines()[0])["terminal"]["cause"] == "ambiguous"
+            recovered = json.loads(report.splitlines()[0])
+            assert recovered["terminal"]["cause"] == "ambiguous"
+            assert recovered["terminal"]["uncertain"] == [active["key"]]
+            assert recovered["terminal"]["sink"] is None
+            uncertain, = (r for r in recovered["receipts"] if r["key"] == active["key"])
+            assert uncertain["disposition"] == "uncertain" and uncertain["output"] is None
         else:
-            j.workflow("resume", rid, right)
+            if rid == 3:
+                committed = json.loads(j.workflow("status", rid))
+                assert committed["active"] == [] and committed["terminal"]["cause"] == "succeeded"
+                literal, native = committed["receipts"]
+                assert literal["key"][1] == "0" and native["key"][1] == "1"
+                assert native["disposition"] == "success" and native["output"] is not None
+                assert committed["terminal"]["decisive"] == native["key"]
+                j.workflow("resume", rid, expected="denied")
+            resumed = json.loads(j.workflow("resume", rid, right))
+            if rid == 3:
+                assert resumed["terminal"] == committed["terminal"] and resumed["receipts"] == committed["receipts"]
             j.assert_value(rid, state="accepted_pending", ids=["interruption-message"])
         assert len(case.api.requests()) == before + 1
 

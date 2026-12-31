@@ -348,11 +348,13 @@ def correlated_loss(binary):
 
 
 def interruptions(binary):
+    # The literal commits a receipt but stages no blob. The native result
+    # reaches the first result sync and the second receipt commit.
     cases = (
         ("before-launch", {"RH_CRASH_POINT": "after_receipt_commit:1"}, "planned", 0),
         ("after-claim", {"NOKO_WRIKE_TEST_CUT": "after_claim"}, "outcome_unknown", 0),
         ("after-receipt", {"NOKO_WRIKE_TEST_CUT": "after_receipt"}, "completed", 1),
-        ("before-host-commit", {"RH_CRASH_POINT": "after_result_sync:2"}, "completed", 1),
+        ("before-host-commit", {"RH_CRASH_POINT": "after_result_sync"}, "completed", 1),
         ("after-host-commit", {"RH_CRASH_POINT": "after_receipt_commit:2"}, "completed", 1),
     )
 
@@ -372,6 +374,20 @@ def interruptions(binary):
             assert j.used(approval).exists() == (name != "before-launch")
             saved = j.status("tasks.create", "edit", approval, expected=4 if state == "outcome_unknown" else 0)
             assert saved["state"] == state
+            if name in ("before-host-commit", "after-host-commit"):
+                at_cut = j.workflow("status", 1, result=True)
+                assert j.results(1) == [DONE]
+                if name == "before-host-commit":
+                    assert at_cut["terminal"] is None
+                    active, = at_cut["active"]
+                    assert active["phase"] == "dispatched" and active["key"][1] == "1"
+                    assert [(r["key"][1], r["disposition"]) for r in at_cut["receipts"]] == [("0", "success")]
+                else:
+                    assert at_cut["active"] == [] and at_cut["terminal"]["cause"] == "succeeded"
+                    literal, native = at_cut["receipts"]
+                    assert literal["key"][1] == "0" and native["key"][1] == "1"
+                    assert native["disposition"] == "success" and native["output"] is not None
+                    assert at_cut["terminal"]["decisive"] == native["key"]
             j.workflow("resume", 1, expected=1)
             if name == "before-launch":
                 replacement = j.register("interrupt", "tasks.create", "edit", CREATE | {"title": "replacement"},
@@ -384,12 +400,18 @@ def interruptions(binary):
             elif name == "after-host-commit":
                 resumed = j.workflow("resume", 1, *right, result=True)
                 assert resumed["terminal"]["cause"] == "succeeded" and j.results(1) == [DONE]
+                assert resumed["terminal"] == at_cut["terminal"] and resumed["receipts"] == at_cut["receipts"]
                 assert peer.count() == sends
             else:
                 j.workflow("resume", 1, *right, expected=1)
                 outcome = j.workflow("status", 1, result=True)
                 assert outcome["terminal"]["cause"] == "ambiguous" and len(outcome["terminal"]["uncertain"]) == 1
-                if name != "before-host-commit":
+                if name == "before-host-commit":
+                    assert outcome["terminal"]["uncertain"] == [active["key"]]
+                    assert outcome["terminal"]["sink"] is None
+                    uncertain, = (r for r in outcome["receipts"] if r["key"] == active["key"])
+                    assert uncertain["disposition"] == "uncertain" and uncertain["output"] is None
+                else:
                     assert j.results(1) == []
                 assert peer.count() == sends
             j.workflow("run", 3, *right, snapshot=snapshot, expected=1)
