@@ -22,15 +22,22 @@ else is refused with `task is not runnable`.
 * Compose resolves a whole `{{name}}` string against session variables. Dotted
   paths and partial substitution are not evaluated by compose. Select, batch
   and transform use the built-in data-step template and pointer rules.
-* A task with a budget, convergence or inactivity guard or a non-local
-  placement is refused. `guard.handover` is projected but not acted on.
-* A completed attempt of a task with a gate, verification, acceptance rule,
-  human acceptance or finding settles as `needsDecision`. Gates are not
-  evaluated and `gateResults` is empty.
-* A failed or interrupted attempt leaves the task `needsDecision`, or `failed`
-  when `director.humanEscalation.escalateOnGuardViolation` is false.
-* The lease is renewed before every step. `heartbeatMs` is validated and no
-  separate timer runs.
+* Supported budgets, convergence limits and local inactivity rules are listed
+  in the embedded task guide. Non-local placement and unsupported guard
+  fields are refused. `guard.handover` is projected without additional guard
+  actions.
+* Required-gate reports consume independent judgments for the exact task,
+  session and executions. Native production of fresh independent judgments
+  remains open. The offline pipe fixture establishes consumer evidence only.
+  Verification or acceptance declarations outside the required-gate path
+  retain the narrower completion behavior of the existing plain runner.
+* The configured director workflow is a reference. A bounded child dispatch,
+  its separate grant and budget, and handling for stale or cancelled replies
+  remain open. NeedsDecision stays an operator action.
+* Guarded settlements distinguish the session status from the task decision
+  and preserve the proven violation. The active Compose executor renews
+  before steps. Bounded selectors can poll and renew while running, and the
+  host supervises queued leases.
 * An owner that lost its lease leaves the attempt for
   `task reconcile --expired-leases`. A dead owner with a pending cancellation
   stays open because reconciliation refuses it.
@@ -50,7 +57,16 @@ else is refused with `task is not runnable`.
   transitions. The historical materializer's other workflow validation is not
   repeated.
 
-## Not covered by tests
+## Offline acceptance
+
+`enforcement.py` adds real CLI admission, preview, convergence history and
+budget refusals to `process.py`. `native_work.py` adds offscreen Local Work
+Start, the foreground pipe barrier, ordered judgment consumption, live
+guard receipts and rollback/recovery. Existing historical, signed
+suspension, successor and loopback tests remain separate. These additions
+are authored coverage pending execution on the integrated commit.
+
+## Remaining coverage
 
 * Command tests use synthetic schemas, workflows and packets. The historical
   fixture is hand written in the serialized shape of the Rust records. No
@@ -72,5 +88,3 @@ else is refused with `task is not runnable`.
   on a fenced attempt, is expected to fail until the recovery moves into
   `decide_darwin.odin`. The decision writes are repeated in
   `tasks_darwin.odin` until then.
-* `run` settlement uses its own narrower completion rule in
-  `tasks_darwin.odin`, not the evidence evaluation of `decide --accept`.

@@ -162,7 +162,7 @@ state_wait :: proc(sh: ^appshell.Shell, desired: string) -> bool {
 
 drive :: proc(sh: ^appshell.Shell, trace: ^Trace) -> int {
 	fmt.println("ready")
-	prompt, previous: u64
+	prompt, previous, start_key: u64
 	for _ in 0..<128 {
 		buf: [64]u8
 		command, ok := read_command(buf[:])
@@ -175,6 +175,14 @@ drive :: proc(sh: ^appshell.Shell, trace: ^Trace) -> int {
 		case "open": kind = 16
 		case "back": kind = 17
 		case "start": kind = 21
+		case "capture start":
+			_, key, found := button_wait(sh, 21)
+			if !found {return 1}
+			start_key = key
+		case "post start":
+			if start_key == 0 {return 1}
+			_, posted := appmodel.hub_post(sh.model.hub, 0, 21, start_key)
+			if !posted {return 1}
 		case "recover": kind = 22
 		case "request": kind = 23
 		case "allow": kind = 24
