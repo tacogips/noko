@@ -958,3 +958,26 @@ The release-boundary overlay, dependency comparison, safety and check
 modes passed (`icustor79q.log`, `ideps79q.log`, `safety79q.log`,
 `modes79q.log`). This leaves the other link families, current-consumer
 replays, authenticated host and real release evidence open.
+
+## Checked source, copied files and walk on 2027-01-01
+
+At `73df30fff` the ten files in these slices match the independently
+reviewed revisions (`ival80a.log`). They add private, passive checked
+paths for locked source reads (`c5870c88c`), held copy observation and
+reopening (`6e0ef8010`) and independent walk measurement (`59d850f69`).
+The initial walk test compared a measured app to the enclosing tree
+(`imwalkmeasure1.log`). Its correction uses independent descriptor stats
+for all three directories and a separate no-follow named app lookup.
+The production comparison was unchanged. The respective package logs
+`imlockbridge1.log`, `imcopyobs1.log` and `imwalkmeasure2.log` cover 250,
+246 and 249 tests on the isolated changes.
+
+All 264 integrated tests passed in plain, address and thread runs
+(`imjoin80a.log`, `im80aaddress.log`, `im80athread.log`). The dependency
+closure matched the prior one and release-boundary controls, safety and
+mode checks passed (`ideps80a.log`, `icustor80a.log`, `safety80a.log`,
+`modes80a.log`). The three subsequent changes through `bf4fdd6c4` are
+reviewed designs only (`ival80b.log`). They cover the [approval inventory](../../tests/desktop_image/approval-replay.md),
+[static channel comparisons](desktop-image-channel.md) and
+[first native W measurement](../../tests/desktop_image/work-measure.md).
+They do not activate checked writes, grant authority or close a replay.
