@@ -1,141 +1,160 @@
-# Native coverage for the six inherited ITF files
+# Native replay of inherited ITF regressions
 
-Keep all eight paths in `tests/regression` unchanged. Give each path an owner,
-a positive execution and a discriminating negative. Count a replay only when
-the named implementation consumed every row successfully. Record a killed
-mutant, a malformed input and an expected disagreement separately. No archive
-result establishes a Noko product property.
+Keep all eight Noko files unchanged. Acceptance requires the clean controls
+and the specific faults below. A successful clean replay alone cannot kill a
+mutant. The deliberately corrupted recording must fail even on clean code.
+These checks establish regression sensitivity only. They establish no Noko
+product property, proof, extraction correctness or model coverage.
 
-## Provenance and limits
+## Provenance and ownership
 
 Noko commit `fd7752153b53df3c8dc0e35cf6eb846ee6ae0aff` introduced all eight
-blobs together, with Raven gitlink `561398ef087c0f6076bf57aaf73889389c5277ab`.
-Use that tree's exact paths and blob IDs below as the review baseline. Pin
-the full IDs in the test inventory so execution needs no Git history.
-The gate source blob `167e7c86756e23d319956b34ce2b665b64fde9c2` is unchanged.
-The ITF source strings identify upstream harnesses. Neither harness, the
-limiter implementations nor the originating mutation scripts were found in
-local Noko history. The old gitlink alone does not identify the producer
-revision, command, seed or mutation. Do not infer those from a filename.
+with Raven gitlink `561398ef087c0f6076bf57aaf73889389c5277ab`. The gate source
+blob was `167e7c86756e23d319956b34ce2b665b64fde9c2`. The coordinator confirmed
+byte equality at every corresponding path in **current** Raven
+`9fb5bc05a5e8e5299daec843e15e59b1f72c0258`. This identifies a matching
+replay contract without asserting the historical generation command or seed.
+Use that pin's `tests/stage7_extract_quint.py` (GATE_MUTATIONS,
+REPLAY_MUTATIONS, native_mutant) and `tests/stage5_contract.py` (lean_env,
+shrink_and_check and the three oracle controls) as the specifications.
 
-HEAD pins `9fb5bc05a5e8e5299daec843e15e59b1f72c0258`. Its Git object and
-full vendor sources are unavailable here. The runtime link points outside
-this checkout. The coordinator must establish the exact pin, native binary
-identity and local runtime before execution. The CLI expectations below come
-from the checked-in callers and supplied reference sources. No run is claimed.
+Require a small offline Noko test `python3 -B tests/tracearchive/check.py`
+alongside the unchanged Stage 3 gate. Run all six targets below every time.
+Target IDs are local to this check. Each row defines the **only** permitted
+positive-only Raven exclusion for that exact file. Use the ID and fault
+column together as its nonempty `raven.json` skip reason. Require the check
+to validate this mapping and emit exactly one completed verdict per ID.
 
-| Stem before .itf.json | Git blob prefix | Rows | Required observation, zero-based |
-|---|---|---:|---|
-| gate_arming_overflow | 168772a0 | 7 | Update(Tick,101) at 6 accepts and advances arm_ticks from 0 to 1 |
-| gate_no_fault_latch | 982fa91f | 7 | Sense(65000) at 2 enters Fault once, Update(Tick,0) at 6 rejects and stays Fault |
-| gate_open_above_threshold | 7cb14249 | 5 | Update(Tick,101) at 4 accepts, ticks reach 3, mode stays Arming at threshold 100 |
-| rate_limiter_lean_mutant | d92e01fd | 14 | Consume(0) at 13 fits exactly, rejected stays 0 |
-| rate_limiter_odin_mutant | d92e01fd | 14 | Same bytes, independent path and execution |
-| rate_limiter_quint_mutant | 18d021de | 2 | Consume(1) at 1 rejects, recorded consumed is incorrectly 1 |
+| Exact Noko path | Blob prefix | Rows | Target ID | Required fault |
+|---|---|---:|---|---|
+| tests/regression/gate_arming_overflow.itf.json | 168772a0 | 7 | gate.arming_overflow | native +255 tick |
+| tests/regression/gate_no_fault_latch.itf.json | 982fa91f | 7 | gate.no_fault_latch | Tick clears Fault |
+| tests/regression/gate_open_above_threshold.itf.json | 7cb14249 | 5 | gate.open_above_threshold | missing pressure guard |
+| tests/regression/rate_limiter_odin_mutant.itf.json | d92e01fd | 14 | rate_limiter.odin | strict Odin fit |
+| tests/regression/rate_limiter_lean_mutant.itf.json | d92e01fd | 14 | rate_limiter.lean | strict compiled Lean fit |
+| tests/regression/rate_limiter_quint_mutant.itf.json | 18d021de | 2 | rate_limiter.quint | corrupt Quint consumed |
 
-## One test owner, two execution paths
+Keep two exact positive `traces` routes, with Stage 3 still mandatory.
 
-Add `tests/tracearchive/check.py` as a required offline test invoked by the
-coordinator alongside Stage 3. Enumerate the six exact regular files once,
-reject symlinks, missing/extra inventory, duplicate paths, digest or row
-drift. Account for counter and KV separately below. Never deduplicate by
-content. A new fixture needs review. Keep identity checks outside the row
-runners so temporary prefixes and altered controls exercise real semantics.
-Require exact per-path completion counts in multi-file and individual runs.
+| Exact Noko path | Blob prefix | Replay directory | Stage 3 target |
+|---|---|---|---|
+| tests/regression/counter_cap_mutant.itf.json | 3df214a2 | examples/counter_declarative | counter_cap |
+| tests/regression/kv_keep_expired_mutant.itf.json | c2cff70d | examples/kv_lease | kv_keep_expired |
 
-**Gate adapter.** Build `tests/tracearchive/gate` as an Odin main importing
-the pinned quint-odin decoder and `examples/gate_controller` with
-`-custom-attribute:raven_checked,raven_wrap`. Use the strict ITF reader and
-field diagnostics as in `examples/kv_lease/main.odin`. Reset state per file.
-Require source `specs/gate_controller_spec.qnt`, exact vars and records,
-consecutive metadata indices and steps, known tagged sums and empty tuple
-units. Decode last independently of st. Start with Init(i32), allow another
-Init at row 1 of the arming trace. Dispatch Init, Sense(u16), Step(Event),
-Update({ev,pressure}) and Margin to init, sense, step, update and margin.
-Map Event_ and Mode_ by exact enum names. Compare NoResult for Init/Sense,
-Accepted(bool) for Step/Update (false is a result), Headroom(i32) for Margin.
-Compare all of st (mode, pressure, threshold, arm_ticks u8, faults u32),
-prev_mode and prev_faults from the pre-state (Closed/0 initially), and
-faulted=false on these checked operations. Guard arithmetic before execution.
-Fault mode is distinct from arithmetic failure. The third file says
-`status=violation` but records a safe state. Require all three clean runs
-to exit 0. No overflow or unsafe opening is visible in the clean rows.
+Pin full blob IDs from the introduction tree in the inventory. Compare
+regular file bytes to the pin and run on the Noko inputs. Reject symlinks,
+missing, extra or duplicate Noko entries, digest or row drift and content
+deduplication. Preserve metadata including gate_open_above_threshold's
+`status=violation`. Validate envelope, source, vars, indices, tags, units,
+ranges and bookkeeping separately from driver comparisons. Keep the limiter
+last_kind/last_arg, previous counters and tokens, and budget/reset checks.
+Apply identity checks outside the runner so prefixes and tampering reach it.
 
-In private copies of the example build three independent test variants.
-Change the tick increment to 2, make Fault+Tick leave Fault for Closed
-while returning false, or remove only the Arming tick pressure guard.
-Require exactly one intended edit per variant. Expect first STATE_MISMATCH
-at the table's final Update with respectively arm_ticks 1 vs 2, mode Fault
-vs Closed, Arming vs Open (expected vs actual). These new sensitivity tests
-make no claim about the original edits or checked overflow detection.
+## Isolated builds
 
-**Limiter archive.** No Noko limiter program matches `specs/rate_limiter.qnt`.
-Use a separate test-only Odin executable in `tests/tracearchive/rate` with
-the same strict decoder. Implement only the witnessed zero-capacity domain,
-reject anything outside it. Validate all eleven vars, row indices and
-u32 values before narrowing. Init(0) starts all four fields at zero.
-Refill(1 or 4294967295) leaves tokens capped at zero. Consume(0, 1 or
-4294967295 as a single argument) fits iff the argument is zero. On fit add
-the amount to consumed, otherwise increment rejected, saturating counters.
-Reset(()) clears tokens and counters. Keep capacity zero throughout.
-Compare tokens, capacity, consumed and rejected after every operation.
-Check last_kind and last_arg against the tag and payload (reset uses 0),
-prev_tokens, prev_consumed and prev_rejected against pre-state, and
-budget_used starting at 0, resetting to 0 on Reset and incrementing otherwise.
-Run both long files clean. For each, change the fit predicate from <= to <
-in a test build and require only rejected 0 vs 1 at step 13 Consume.
-This measures the same boundary twice and supplies no independent Lean oracle.
+Use only authenticated local inputs from the pin. The review snapshot under
+`.riela/reference/upstream` is data. Never execute it or import stage modules.
+Copy only needed regular sources into a private run preserving relative
+paths, including quint-odin, both example trees, specs and transitive imports
+(including specs/extracted/gate_controller.qnt), bindings, proof and mutation
+helper. Require the actual pinned `tests/rl_mutate.py` referenced by Stage 5,
+which is absent from the review subset. Verify tool and runtime identity.
+Missing inputs or link failures leave the check open. Disable update modes,
+use trusted absolute tools and separate output/library directories. Never
+write through links, edit upstream, regenerate fixtures or change runtime
+scripts. Do not invoke whole stages or append unrelated tests.
 
-For the short file require structural equality with the first two rows and
-envelope of the long trace after accounting for **only** states[1].consumed
-changing from {"#bigint":"0"} to JSON integer 1. Replay that unmodified
-long prefix successfully. Require the original short file to exit 1 with
-only consumed expected 1 actual 0 at step 1 Consume, rejected=1 on both
-sides. Keep that exit visible. Never route it as a passing replay.
+For each clean replay directory below require
+`raven quint check-codegen DIR/raven.model.json` to exit 0. Run each binary
+directly as `BIN ABSOLUTE_NOKO_ITF`, one file per process. Require all setup
+commands and clean controls to exit 0. Record each child's raw stdout,
+stderr, argv and exit before evaluating it. Require exit **1** and exactly
+the first mismatch below for each negative, including path, zero-based step,
+action, kind and full field differences. A wrong pair, extra diff, earlier
+failure, parse error, initialization exit 4, signal, timeout or unexpected
+success fails the parent. Only the complete matrix returns 0.
 
-The original contract is stronger. See `fd775215:quint-odin/contract.odin`
-and the transition contract in `.riela/reference/raven.md`. To claim it,
-require authenticated matching upstream specs, `examples/rate_limiter`,
-`proofs/RateLimiter.lean`, compiled bindings, clean and separate mutant
-builds and the original driver. Decode once, evolve both states independently,
-require exact CONTRACT_DIVERGENCE pairs and pair-tagged field diffs.
-Odin-only requires ODIN != QUINT and ODIN != LEAN, Lean-only requires
-LEAN != QUINT and ODIN != LEAN, the short file requires ODIN != QUINT
-and LEAN != QUINT only. Keep original proof, reachability and mutation
-claims open until reproduced. Never substitute two copies of the test oracle.
+### Stage 7 gate_controller
+
+Use `DIR=examples/gate_controller/replay` and
+`ATTR=-custom-attribute:raven_checked,raven_wrap`. Run
+`odin check DIR -vet ATTR` and `odin build DIR -out:BIN -o:none ATTR`
+with substitutions for clean and each private variant. Use the pinned
+generated decoder and main, comparing all five state fields, result,
+prev_mode, prev_faults and faulted on every step. Allow the second Init.
+Clean must pass all three files individually and together. For each ID
+apply exactly one Stage 7 substitution in its own gate_controller.odin,
+verify the complete diff and require `kind STATE_MISMATCH` on Update.
+
+* `arming_overflow` changes `min(ticks + 1, ARM_TICKS)` to
+  `min(ticks + 255, ARM_TICKS)`. Step 6 Tick at 101 gives
+  `field st.arm_ticks: expected 1 actual 3`. From zero the mutant clamps
+  to three. This observation does not prove arithmetic overflow.
+* `no_fault_latch` extends `if ev == .Reset {` with `|| ev == .Tick`.
+  After Sense(65000), step 6 Tick at 0 gives
+  `field st.mode: expected Fault actual Closed` and
+  `field result: expected Accepted(false) actual Accepted(true)`.
+* `open_above_threshold` removes only
+  `&& safe_to_open(s.pressure, s.threshold)` from the ARM_TICKS guard.
+  Step 4 Tick at 101 with threshold 100 gives
+  `field st.mode: expected Arming actual Open`.
+
+### Stage 5 rate_limiter
+
+Use `DIR=examples/rate_limiter`. For each Lean build set
+`RAVEN_LEAN_OUT=OUT`, `RAVEN_LEAN_LIB=raven_rl`, `RAVEN_LEAN_PACKAGE=main`,
+`RAVEN_LEAN_BINDINGS=examples/rate_limiter/lean_bindings.gen.odin` and
+`RAVEN_LEAN_BIN=OUT/verify`. Use dot-free relative module directories
+inside the private tree. Build clean with
+`raven lean build proofs/RateLimiter.lean examples/rate_limiter`.
+Require clean verify to pass both long files separately and together.
+The pinned contract decodes once, advances independent Odin and compiled
+Lean states and compares tokens, capacity, consumed and rejected.
+
+* For Odin only, build against the clean library with
+  `odin build examples/rate_limiter -o:none -out:BAD -define:RAVEN_RL_MUTANT=true`
+  plus the single argument `-extra-linker-flags:-L"ABS" -Wl,-rpath,"ABS"`
+  where ABS is the absolute clean output directory.
+* For Lean only, use `python3 -B tests/rl_mutate.py lean-semantics rl/MutantSemantics.lean`
+  and `raven lean build rl/MutantSemantics.lean examples/rate_limiter`
+  with a separate OUT and ordinary Odin. Check the semantics-only change
+  from ≤ to < and the linked library identity. Keep the independent
+  lean-full proof rejection separate from this executable control.
+* For Quint only use **clean** verify on the original short file. Require
+  equality to the long trace's two-state prefix except states[1].consumed
+  changing from `{"#bigint":"0"}` to integer 1. Run that intact prefix
+  successfully first. Stage 5's fresh `rl_mutate.py quint` boundary case
+  is distinct from this saved input. Never repair the saved recording.
+
+Require `kind CONTRACT_DIVERGENCE` and the exact line suffix following
+`oracles diverged: ` below. Forbid the third pair anywhere. Require the
+single field per listed pair in order, with expected → actual values
+(Lean supplies expected against Odin).
+
+| Target | Step | Exact pairs | Pair-tagged differences |
+|---|---|---|---|
+| rate_limiter.odin | 13 Consume(0) | ODIN != QUINT, ODIN != LEAN | rejected 0→1, 0→1 |
+| rate_limiter.lean | 13 Consume(0) | LEAN != QUINT, ODIN != LEAN | rejected 0→1, 1→0 |
+| rate_limiter.quint | 1 Consume(1) | ODIN != QUINT, LEAN != QUINT | consumed 1→0, 1→0, rejected stays 1 |
 
 ## Raw Raven integration
 
-Use one project verification group for compatible parts. Keep exact file
-routes to `examples/counter_declarative` and `examples/kv_lease` for their
-own positive regressions. Probe the gate adapter with the raw pinned
-`raven verify --list` in an isolated project preserving relative paths,
-then select its three exact files together with `verify --fresh --jobs 1`
-if the plan resolves them. Require one real build, sorted checked-in argv,
-no unrelated generated model, no skipped, blocked or unresolved selection,
-and fail propagation on a corrupted field. Reuse the grouped clean execution
-when equivalent. Otherwise run the built adapter directly and report the
-discovery gap. Direct `RAVEN_RUNNER=tests/tracearchive/gate raven quint replay`
-also requires the correct build attributes. Prefer the explicit binary when
-the default build lacks them. Root `replay/main.odin` handles counter op,
-amount and value only.
+Saved replay passes files to a positive-only runner. It cannot assert a
+specific mutant or expected failure. Never invert its status or use an
+always-success wrapper. Introduce exclusions only atomically with mandatory
+local coverage. Require exact equality of the six reasons, six named checks
+and six observed results. Refuse directory skips, globs, stale reasons,
+missing checks or unowned files. Otherwise leave discovery unresolved.
+Preserve original raw discovery errors and child logs alongside later runs.
 
-Emaki demonstrates exact traces keys, Gekko replay inputs. Declare
-`inputs: []` only for pure argv readers. In the supplied verify_config and
-verify_steps sources, traces maps a path to a replay directory and a saved
-replay invokes that binary with part.files. There is no expected-failure
-field. A custom non-importing main needs real discovered models. Import
-discovery alone does not establish model-free registration. Do not attach a
-dummy model, rely on an empty target or map the directory wholesale.
-
-Keep the limiter checks direct and isolated. For raw discovery, inventory
-the full project as well as the selected group. If the CLI cannot represent
-standalone tests or expected failures, leave those exact paths unresolved
-and full-project acceptance open. Require upstream support for standalone
-test selection and exact negative expectations before moving those cases
-into project mode. Recheck raw listing, actual argv, altered input, missing
-runner and nonzero child propagation on upgrade. A filtered run cannot
-certify the unfiltered command. Never skip files or rewrite CLI results.
+Require raw `raven verify --list` over the full project and the selected
+positive routes. Verify exact ownership, no unexpected skips or unresolved
+paths, real builds, sorted file argv and no unrelated model selection.
+Run `raven verify --fresh --jobs 1 tests/regression`
+as one positive group. Require exit 0 and both runs. Check corrupted fields,
+missing runner and nonzero propagation in isolation. Preserve raw failures
+including unsupported selection. A filtered pass cannot certify full-project
+verification. Neither raw success nor the local matrix alone closes the gate.
 
 ## Acceptance and custody
 
@@ -169,8 +188,8 @@ certify the unfiltered command. Never skip files or rewrite CLI results.
 * Coordinator owns execution, two heavy jobs globally, long jobs last.
   Require Veil ready, Rust first, formal.py for individual verify/refute
   and proofs, 180 seconds per search, no repeat of a timeout, one isolated
-  retry of a system kill. Only one named native no-verdict model may use
-  justified Java with teardown. Missing engines leave gates open. Record
+  retry of a system kill. No Java fallback for this work. Missing engines
+  leave gates open. Record
   reviewed commit, exact argv, inputs and transitive hashes, options, tools,
   Raven pin, per-path verdicts, final statuses and complete log paths.
   Reuse only identical passing evidence with intact logs. Track current
