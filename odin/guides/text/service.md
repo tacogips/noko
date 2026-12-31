@@ -73,13 +73,9 @@ the reader ceiling and explicit read authorization on every call. Use
 `noko service child --help` for syntax. The service catalog continues to
 advertise external rows as declarations, including this child.
 
-Use a trusted native `noko-service-list` for your Mac's architecture. The
-maintainer can build it separately from reviewed source.
-
-```sh
-cc -std=c11 -O2 -Wall -Wextra -Wl,-adhoc_codesign \
-  odin/cmd/noko-service-list/main.c -o /path/to/noko-service-list
-```
+Use a trusted native `noko-service-list` for your Mac's architecture. See
+the [service child operations guide](../../../docs/operations/service-child.md)
+for the maintainer build and Darwin host qualification procedures.
 
 Obtain the expected SHA-256 from the trusted distribution or separately
 review and verify the build. Verify the executable against that digest
@@ -109,12 +105,11 @@ repeatable valueless `verbose` flag descriptor. Invocation sends no optional
 flags and gives the helper EOF on stdin. Seatbelt confines the private
 copy to its fixed read operation.
 
-Darwin support is specific to a native macOS build and architecture pair.
-The list helper reads its compiled operation names. The Seatbelt profile gives
-dyld read-only access to the literal root directory for relative opens and
-explicitly denies the three directory-enumeration syscalls. Each descendant
-still requires its own authorization. An independently verified helper digest
-is required even on a qualified host.
+Invocation requires native arm64 on macOS build `26A425` and an
+independently verified helper digest. Other hosts can inspect the binding.
+The helper reads its compiled operation names. Seatbelt lets dyld open the
+literal root directory for relative reads and denies directory enumeration.
+Each descendant still requires its own authorization.
 
 A successful receipt includes the selection, both parent origins, the
 child and entry digests, the handler version and the checked result.
@@ -127,52 +122,3 @@ read authorization or owner approval is missing or invalid.
 means the CLI could not establish a successful result after a possible
 start. There is no automatic retry. `cleanup` reports a failure releasing
 the private staging material.
-
-### Maintainer validation for the Darwin list helper
-
-The Darwin list helper is limited to native arm64 on build `26A425`.
-Inspection, locked admission and profile rendering check the build and
-architecture. Other hosts can inspect the binding, but cannot invoke
-the helper. A new OS build requires its own qualification.
-
-Record `/usr/bin/sw_vers -buildVersion` and `/usr/bin/uname -m` on each
-native validation host. Review the kernel's enumeration interfaces for that
-exact build and ABI, including legacy interfaces such as
-`getdirentriesattr`. A successful launch alone does not qualify a host.
-
-Use an isolated candidate build with only
-the candidate pair provisionally listed. Build the CLI and host tests with
-the pinned Odin compiler, then run the offline driver in a private scratch
-directory.
-
-```sh
-. scripts/check-modes.sh
-work="$PWD/.raven/dyld-validation"
-mkdir -p "$work"
-odin build odin/cmd/noko $check_plain -vet -vet-nil-deref -vet-uninitialized \
-  -vet-atomic-access -out:"$work/noko"
-odin build odin/cmd/noko -build-mode:test $check_plain -vet -vet-nil-deref \
-  -vet-uninitialized -vet-atomic-access -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
-  -define:ODIN_TEST_THREADS=1 -out:"$work/host-tests"
-"$work/host-tests" -tests:service_child_profile_uses_literal_rules
-TMPDIR="$work" python3 -B tests/catalogparity/service_child.py \
-  "$work/noko" "$work/host-tests"
-```
-
-On a native build or architecture outside the reviewed set, run the driver
-with `--unsupported` using binaries for that architecture. The driver
-requires unavailable, preserves denial and stale-selection precedence,
-and observes zero wrapper starts and helper entries. For a candidate pair,
-the default driver requires the original shipped list, rejected-profile
-entry counts, and exact status items from the separate, digest-pinned
-directory probe. It also runs the identical probe bytes with `--fixed`,
-empty environment and EOF under the unconfined test harness. Require a successful root open. The controls for
-`getdirentries`, `getdirentries64`, `getattrlistbulk` and ordinary
-directory iteration must each return at least one entry. The additional
-legacy `getdirentriesattr` control on this build and volume must return
-`ENOTSUP` outside the profile. Inside the profile, every enumeration
-probe, including the legacy call, must return a permission error.
-An unsupported operation never counts as a denial. The profile also
-denies `searchfs`. An incomplete control or uncovered ABI operation
-leaves the pair unqualified. Keep the commands, complete logs, exit
-statuses and reviewed commit with the qualification evidence.
