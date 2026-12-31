@@ -75,23 +75,6 @@ task_run_execute :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 	}
 	if run.guard.failure != "" {return task_run_failure(REPORT_FAILED, run.guard.failure)}
 
-	if live_guard && !run.guard.root_running {
-		if !task_run_check_signal(run) {return task_run_interrupted(run, live_guard)}
-		// An overdue dequeued job has custody but has entered no step.
-		// Establish its empty running prefix through the normal writer.
-		since, delay := time.tick_now(), TASK_RUN_BUSY_BACKOFF
-		for {
-			record := trl.Run_Record{session = run.owner.session, status = .Running}
-			failure, rolled_back := trl.run_record_checked(database, run.owner, record, task_run_wall(run), arena)
-			if rolled_back && task_run_retry(failure, since, task_run_lease_window(run), &delay, run.interrupted) {continue}
-			if failure == tc.run_refusal_message(.Cancellation_Pending) {return task_run_cancelled(run)}
-			if failure == tc.run_refusal_message(.Lease_Lost) {return task_run_failure(failure)}
-			if failure != "" {return task_run_failure(REPORT_FAILED, failure)}
-			run.guard.root_running = true
-			break
-		}
-	}
-
 	execution_failed := end == .Broken
 
 	if execution_failed {
@@ -154,16 +137,18 @@ task_run_execute :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 	for {
 		if publishing && !task_run_check_signal(run) {return task_run_interrupted(run, live_guard)}
 		observation: ^trl.Run_Guard_Observation
+		sample: ^trl.Run_Guard_Measurement
 		if publishing && run.guard.policy.active {
 			// Refresh wall usage during unwind and on a proven busy retry.
 			// A hard limit reached here takes precedence over a stalled stop.
 			task_run_guard_sample(run)
-			observation = &run.guard.observation
+			sample = &run.guard.measurement
+			if live_guard {observation = &run.guard.observation}
 		}
 		unsettled: string
 		pre_record_stop: tc.Run_Refusal
 		receipt, unsettled, pre_record_stop = trl.run_settle(database, run.owner, task_run_wall(run), arena, final_record,
-			guard = observation, live_guard = live_guard)
+			guard = observation, unwind_sample = sample)
 		if task_run_retry(unsettled, since, window, &delay, run.interrupted if publishing else nil) {
 			if !publishing || time.tick_since(since) < window {continue}
 		}

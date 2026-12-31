@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Run the policy's local CLI cases in fresh private stores."""
 import argparse
+from datetime import datetime
 import json
+import os
 from pathlib import Path
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests" / "task_command"))
 import process as work  # noqa: E402
@@ -100,10 +103,75 @@ def convergence_without_judgments(cli, evidence, budget):
     work.need(store.sql("SELECT generation FROM work_attempts") == [(1,)], "unverifiable rerun added attempt")
 
 
+def live_interruption(probe, evidence, limit, action, failure, state, violation):
+    home, store = work.run_store(
+        f"live-{violation}-{action}", probe,
+        [work.chain("guarded", work.compose("prefix", {"value": 1}), work.compose("late", {"value": 2}))],
+        guard={"onViolation": action, "lease": {"ttlMs": 60000, "heartbeatMs": 1000}, **limit},
+    )
+    prefix = [{"value": 1}]
+    with work.held_work(probe, home.env, "work-second-result", ["task", *RUN]) as (child, control):
+        attempt, session = store.sql("SELECT attempt_id,session_id FROM work_attempts")[0]
+        work.check_session(store, session, "running", prefix)
+        header, rows = work.session_rows(store, session)
+        progress, = store.sql("SELECT json_extract(payload_json,'$.policyProgress.last') FROM work_evidence "
+                              "WHERE json_extract(payload_json,'$.kind')='workflow'")[0]
+        wall = "budget" in limit
+        anchor = datetime.fromisoformat(header["createdAt"] if wall else progress).timestamp()
+        milliseconds = limit["budget"]["maxWallClockMs"] if wall else limit["inactivity"]["stallTimeoutMs"]
+        deadline = anchor + (milliseconds + 1) / 1000
+        remaining = deadline - time.time()
+        work.need(remaining <= 6, "guard deadline outside the fixture window")
+        if remaining > 0:
+            time.sleep(remaining)
+        expires, = store.sql("SELECT expires_at FROM work_leases WHERE state='active'")[0]
+        work.need(datetime.fromisoformat(expires).timestamp() - time.time() > 10, "fixture lost lease headroom")
+        os.write(control, b"R")
+        code, out, err = work.finished(child)
+        (evidence / f"{home.path.name}.json").write_text(
+            work.compact({"argv": ["noko", "task", *RUN], "exitStatus": code, "stdout": out, "stderr": err}) + "\n",
+            encoding="utf-8",
+        )
+    expected = {"taskId": "task-1", "attemptId": attempt, "sessionId": session, "status": "failed", "taskState": state}
+    work.need(code == 1 and err == "" and out.count("\n") == 1 and out.endswith("\n")
+              and json.loads(out) == expected, "live guard receipt")
+    for _ in range(2):
+        root = work.check_session(store, session, "failed", prefix)
+        work.need(root["failureKind"] == failure, root)
+        work.need(work.session_rows(store, session)[1] == rows, "late output replaced the prefix")
+        work.need(work.task_row(store) == (state, 3, 2), "guard settlement counters")
+        saved = work.run_attempt(store, "reconciled", "settled", 2)
+        execution = json.loads(bytes(rows[0][2]))["executionId"]
+        work.need(saved["outcome"] == {"sessionStatus": "failed", "failureKind": failure, "gateResults": [],
+                                      "costs": [{"stepExecutionId": execution, "backend": "local", "diagnostics": []}]},
+                  "guard outcome")
+        work.need(store.sql("SELECT fence,state,credential_digest FROM work_leases") == [(1, "released", None)],
+                  "released lease")
+        work.need(store.sql("SELECT phase FROM workflow_session_claims") == [("released",)], "released claim")
+        records = [(identity, json.loads(raw)) for identity, raw in
+                   store.sql("SELECT id,payload_json FROM work_evidence WHERE session_id=? ORDER BY rowid", (session,))]
+        work.need([value["kind"] for _, value in records] ==
+                  ["placement", "workflow", "guardViolation", "sessionOutcome"], records)
+        work.need(records[1][1]["registration"] == "settled", "guard registration")
+        guard_id, observed = records[2]
+        work.need(observed["code"] == violation and observed["progressOrdinal"] == 1
+                  and observed["attemptId"] == attempt and observed["sessionId"] == session, observed)
+        decisions = [json.loads(raw) for raw, in store.sql("SELECT payload_json FROM work_decisions ORDER BY rowid")]
+        work.need([d["kind"]["kind"] for d in decisions] == (["start", "stop"] if state == "failed" else ["start"]),
+                  decisions)
+        if state == "failed":
+            stop = decisions[-1]
+            work.need(stop["id"] == f"decision-report-{attempt}" and stop["producer"] == "system"
+                      and stop["caused_by"] == [guard_id] and stop["attempt_id"] == attempt, stop)
+        for table in ("work_decision_applications", "work_pending_reservations"):
+            work.need(store.sql(f"SELECT count(*) FROM {table}") == [(0,)], table)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     parser.add_argument("evidence", type=Path)
+    parser.add_argument("--probe", type=Path, help="CLI with NOKO_CATALOG_DURABILITY_PROBE enabled")
     args = parser.parse_args()
     cli = args.cli.resolve(strict=True)
     evidence = args.evidence.resolve()
@@ -113,6 +181,13 @@ def main():
         attempt_budget(cli, evidence, limit)
     for budget in (False, True):
         convergence_without_judgments(cli, evidence, budget)
+    if args.probe is not None:
+        probe = args.probe.resolve(strict=True)
+        live_interruption(probe, evidence, {"budget": {"maxWallClockMs": 4000}}, "warn",
+                          "budgetExceeded", "failed", "wallClockBudget")
+        idle = {"inactivity": {"stallTimeoutMs": 4000, "monitorIntervalMs": 10, "heartbeatBackends": ["local"]}}
+        live_interruption(probe, evidence, idle, "fail", "stalled", "failed", "inactivity")
+        live_interruption(probe, evidence, idle, "askDirector", "stalled", "needsDecision", "inactivity")
     print("native task policy CLI cases passed")
 
 

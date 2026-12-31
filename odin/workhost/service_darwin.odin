@@ -166,23 +166,20 @@ task_run_renew :: proc(run: ^Task_Run) -> bool {
 
 @(private = "file")
 task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := false) -> bool {
-	if !task_run_checkpoint(run, selector) {return false}
+	if selector && task_run_selector_stop(run) {return false}
 	if record.session == run.owner.session && (record.status == .Completed || record.status == .Failed) {
-		if run.has_final_record {return false}
+		if run.has_final_record || !task_run_checkpoint(run) {return false}
 		run.final_record = record
 		run.has_final_record = true
 		return true
 	}
+	if run.guard.policy.active {
+		pending := record
+		return task_run_check_signal(run) && task_run_guard_check(run, record = &pending)
+	}
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
-		started := time.Tick{}
-		progress_at: tr.Instant
-		progress: ^tr.Instant
-		if run.guard.policy.active && record.payload != "" {
-			started = task_run_tick(run)
-			progress = &progress_at
-		}
-		failure, rolled_back := trl.run_record_checked(run.database, run.owner, record, task_run_wall(run), run.arena, progress_at = progress)
+		failure, rolled_back := trl.run_record_checked(run.database, run.owner, record, task_run_wall(run), run.arena)
 		if rolled_back && task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {
 			if !task_run_checkpoint(run, selector) {return false}
 			continue
@@ -190,10 +187,6 @@ task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := fals
 		held := task_run_held(run, failure)
 		if !held && run.stop != .Cancellation_Pending &&
 		   (!rolled_back || (record.payload != "" && run.stop == .Lease_Lost)) {run.late_result = true}
-		if held {
-			if progress != nil {task_run_guard_progress(run, started, progress_at)}
-			if record.session == run.owner.session && record.status == .Running {run.guard.root_running = true}
-		}
 		return held
 	}
 }

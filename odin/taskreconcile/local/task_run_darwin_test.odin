@@ -625,7 +625,8 @@ run_policy_live_wall_stop_is_atomic_with_prefix_and_stop_decision :: proc(t: ^te
 	testing.expect(t, stale_error != "" && receipt == {})
 	testing.expect_value(t, settlement_rows(t, db), prefix)
 	execute_one(t, db, "CREATE TRIGGER refuse_guard BEFORE UPDATE ON work_tasks WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'guard rollback'); END")
-	receipt, aborted, _ := run_settle(db, owner, at, guard = &observation)
+	aborted: string
+	receipt, aborted, _ = run_settle(db, owner, at, guard = &observation)
 	testing.expect(t, aborted != "" && receipt == {})
 	testing.expect_value(t, settlement_rows(t, db), prefix)
 	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_decisions WHERE json_extract(payload_json,'$.kind.kind')='stop'"), 0)
@@ -648,7 +649,8 @@ run_policy_live_wall_stop_is_atomic_with_prefix_and_stop_decision :: proc(t: ^te
 		WHERE json_extract(payload_json,'$.kind') IN ('ownerLoss','leaseLost')`), 0)
 	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_pending_reservations"), 0)
 	before := settlement_rows(t, db)
-	receipt, repeated, _ := run_settle(db, owner, at, guard = &observation)
+	repeated: string
+	receipt, repeated, _ = run_settle(db, owner, at, guard = &observation)
 	testing.expect(t, repeated != "" && receipt == {})
 	testing.expect_value(t, settlement_rows(t, db), before)
 }
@@ -810,17 +812,17 @@ run_policy_live_inactivity_checks_lease_cancel_and_ask_director :: proc(t: ^test
 			at = later(NOW, TTL_NANOS)
 			want = .Lease_Lost
 		}
-		receipt, failure, refusal := run_settle(db, owner, at, guard = &observed)
+		receipt, settle_error, refusal := run_settle(db, owner, at, guard = &observed)
 		testing.expect_value(t, refusal, want)
 		if want == .None {
-			testing.expect_value(t, failure, "")
+			testing.expect_value(t, settle_error, "")
 			testing.expect_value(t, receipt.status, tc.Session_Status.Failed)
 			testing.expect_value(t, receipt.failure, "stalled")
 			testing.expect_value(t, receipt.task_state, "needsDecision")
 			testing.expect_value(t, integer(t, db, `SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id='child'
 				AND json_extract(header_json,'$.status')='cancelled'`), 1)
 		} else {
-			testing.expect(t, failure != "" && receipt == {})
+			testing.expect(t, settle_error != "" && receipt == {})
 			testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_leases WHERE state='active'"), 1)
 			testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_evidence WHERE json_extract(payload_json,'$.kind')='sessionOutcome'`), 0)
 		}

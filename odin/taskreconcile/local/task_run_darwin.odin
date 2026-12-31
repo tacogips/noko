@@ -531,7 +531,10 @@ issue_handover :: proc(db: ^Db, owner: Run_Owner, task_payload, stamp: string) -
 run_settle :: proc(database: string, owner: Run_Owner, fallback_now: tr.Instant, allocator := context.allocator, final_record: ^Run_Record = nil, guard: ^Run_Guard_Observation = nil, unwind_sample: ^Run_Guard_Measurement = nil) -> (Run_Receipt, string, tc.Run_Refusal) {
 	// A failed COMMIT or disappearing process must not leave a stopped marker
 	// that incorrectly asserts the outcome was never attempted.
-	if (guard != nil && (final_record != nil || owner.successor != nil)) || (guard == nil && unwind_sample != nil) {return {}, REGISTRATION_UNVERIFIED, .None}
+	if guard != nil && (final_record != nil || owner.successor != nil) {return {}, REGISTRATION_UNVERIFIED, .None}
+	if unwind_sample != nil && guard == nil && (final_record == nil || !owner.policy.active || owner.successor != nil) {
+		return {}, REGISTRATION_UNVERIFIED, .None
+	}
 	publishing := false
 	if final_record != nil || guard != nil {
 		marked, failure := begin_run_publication(database, owner, fallback_now, allocator)
@@ -586,6 +589,10 @@ settle_transaction :: proc(w: ^Writer, owner: Run_Owner, fallback_now: tr.Instan
 		if !valid {return {}, REGISTRATION_UNVERIFIED, .None}
 		if final_record != nil {
 			if !run_guard_unlatched(db, owner) {return {}, POLICY_EVIDENCE_UNVERIFIED, .None}
+			if unwind_sample != nil {
+				progress, checked := read_run_guard_progress(db, owner)
+				if !checked || progress.ordinal != unwind_sample.ordinal {return {}, POLICY_EVIDENCE_UNVERIFIED, .None}
+			}
 			record := final_record^
 			valid_result := (record.status == .Completed && record.failure == "") ||
 			                (record.status == .Failed && record.failure != "")
@@ -644,6 +651,12 @@ settle_in_tx :: proc(db: ^Db, owner: Run_Owner, now: tr.Instant, final_record: ^
 		policy, revalidated := revalidate_live_guard(db, owner, row, guard^, now, unwind_sample)
 		if !revalidated {return {}, POLICY_EVIDENCE_UNVERIFIED}
 		assessment, progress = policy, guard.progress.ordinal
+		if owner.policy.max_wall_ms.enabled {
+			sample, matched := guard_unwind_measurement(guard^, unwind_sample)
+			if !matched {return {}, POLICY_EVIDENCE_UNVERIFIED}
+			elapsed := merge_guard_clock(sample.wall_ms, elapsed_ms(now, guard.progress.created))
+			if !pin_guard_wall_usage(db, owner, elapsed) {return {}, db_message(db)}
+		}
 		decision = tc.settle_live_guard(facts, assessment)
 		if decision.settlement.refusal != .None {return {}, tc.run_refusal_message(decision.settlement.refusal)}
 		if decision.failure_kind == "" {return {}, POLICY_EVIDENCE_UNVERIFIED}
@@ -662,7 +675,7 @@ settle_in_tx :: proc(db: ^Db, owner: Run_Owner, now: tr.Instant, final_record: ^
 	outcome, built := outcome_of(db, session.payloads, name, kind)
 	if !built {return {}, db_message(db)}
 	if guard == nil {
-		decision, assessment, projected, progress, broken = report_settlement(db, owner, row, facts, outcome, now)
+		decision, assessment, projected, progress, broken = report_settlement(db, owner, row, facts, outcome, now, unwind_sample)
 		if broken != "" {return {}, broken}
 	} else {
 		task, parsed := tc.json_parse(row.payload, db.allocator)

@@ -19,3 +19,19 @@ Required gate decisions come from independent judgments recorded for the task an
 Read both `status` and `taskState` in the JSON receipt. A completed session exits 0 and can leave the task in `needsDecision`. A live guard interruption settles a failed session and exits 1. Hard limits stop under every action. Monitored inactivity under `fail` stops the task. Under `warn` it allows bounded progress and records a violation that blocks clearance. Under `askDirector` a live inactivity interruption leaves `needsDecision` for an operator. A configured director workflow supplies no launch grant.
 
 Use `noko task decide ID --accept --expected-version V` to supply human consent when the recorded conditions are clear. Use `--rerun` with the current version to authorize a full rerun. Start still checks the prior attempt and budget. If ownership expires during a run, inspect with `noko task reconcile --expired-leases --dry-run` before applying the existing expired-lease reconciliation rules. After an uncertain result, inspect the task and attempt before taking another action.
+
+The Local Work host checks guard measurements against the current lease and
+committed progress in the store. It checks a pending execution result in the
+same transaction that would save it. A late guarded result leaves the committed
+prefix and its witness intact. Lease renewal does not reset inactivity.
+When a configured guard needs clock evidence, an unavailable measurement
+prevents completion clearance even if the workflow returns a completed session.
+
+The offline CLI acceptance can hold a completed second step before its result
+is saved. Run the existing policy cases with the durability-probe CLI to check
+hard wall exhaustion under `warn` and monitored inactivity under `fail` and
+`askDirector`.
+
+```sh
+python3 -B odin/taskcommand/tests/enforcement_cli.py "$CLI" "$FRESH_EVIDENCE_DIR" --probe "$CLI_PROBE"
+```

@@ -150,7 +150,7 @@ Guard_Case :: struct {
 WALL_LIMIT :: `"budget":{"maxWallClockMs":50,"maxTotalTokens":100}`
 IDLE_LIMIT :: `"inactivity":{"stallTimeoutMs":50,"monitorIntervalMs":10,"heartbeatBackends":["local"]}`
 
-fixture_guard_case :: proc(t: ^testing.T, which: Guard_Case, stopped_ms: i64 = 0) {
+fixture_guard_case :: proc(t: ^testing.T, which: Guard_Case, stopped_ms: i64 = 0, tick := fixture_tick, wall := fixture_wall) {
 	storage: virtual.Arena
 	if !testing.expect(t, virtual.arena_init_growing(&storage) == nil) {return}
 	defer virtual.arena_destroy(&storage)
@@ -165,7 +165,7 @@ fixture_guard_case :: proc(t: ^testing.T, which: Guard_Case, stopped_ms: i64 = 0
 	barrier := Guard_Barrier{hold_entry = which.hold_entry, hold_output = which.hold_output,
 		second_entry_ms = 49, stopped_ms = stopped_ms}
 	observer := Task_Run_Observer{data = &barrier, entry = fixture_entry, notify = fixture_notify}
-	if !testing.expect(t, task_run_host_start(&host, .Foreground, observer, clock = {fixture_wall, fixture_tick})) {return}
+	if !testing.expect(t, task_run_host_start(&host, .Foreground, observer, clock = {wall, tick})) {return}
 	defer task_run_host_join(&host)
 	job := fixture_submit(t, &host, database)
 	if job == nil {return}
@@ -188,7 +188,7 @@ fixture_guard_case :: proc(t: ^testing.T, which: Guard_Case, stopped_ms: i64 = 0
 		testing.expect_value(t, fixture_read(t, database, `SELECT count(*) FROM workflow_runtime_payloads
 			WHERE json_type(CAST(payload AS TEXT),'$.tokens')='integer' AND json_extract(CAST(payload AS TEXT),'$.tokens')=0`), which.executions)
 	}
-	if which.action == "warn" && which.task_state == "needsDecision" {
+	if which.task_state == "needsDecision" && which.status == .Completed {
 		refused := trl.decide_task(database, {task = "task-1", principal = "fixture", decision_id = "fixture-accept",
 			expected = 3, choice = .Accept}, fixture_wall(), allocator = context.allocator)
 		testing.expect_value(t, refused, tc.refusal_message(.Completion_Unmet))
@@ -342,4 +342,74 @@ wall_exhaustion_after_executor_stop_keeps_completed_receipt :: proc(t: ^testing.
 	task_run_host_join(&host)
 	testing.expect(t, held)
 	fixture_result(t, database, result, .Completed, "", "failed", 2, 1, 1)
+}
+
+fixture_regressing_tick :: proc() -> time.Tick {
+	if sync.atomic_load(&fixture_ms) >= 50 {return {}}
+	return fixture_tick()
+}
+
+@(test)
+regressed_clock_cannot_clear_a_completed_guarded_report :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fixture_clock_lock)
+	defer sync.mutex_unlock(&fixture_clock_lock)
+	fixture_guard_case(t, {"warn", IDLE_LIMIT + `,"budget":{"maxWallClockMs":100}`,
+		"chain", false, 0, 2, 49, .Completed, "", "needsDecision", 2, 2, 0, 0},
+		stopped_ms = 50, tick = fixture_regressing_tick)
+}
+
+fixture_constant_wall :: proc() -> tr.Instant {
+	return tr.from_unix_nanos(TEST_EPOCH)
+}
+
+@(test)
+monotonic_wall_budget_binds_at_report_when_wall_clock_does_not_advance :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fixture_clock_lock)
+	defer sync.mutex_unlock(&fixture_clock_lock)
+	fixture_guard_case(t, {"warn", WALL_LIMIT, "chain", false, 0, 2, 49,
+		.Completed, "", "failed", 2, 2, 1, 1}, stopped_ms = 50, wall = fixture_constant_wall)
+}
+
+@(test)
+writer_counts_a_live_proposal_before_accepting_the_pending_result :: proc(t: ^testing.T) {
+	sync.mutex_lock(&fixture_clock_lock)
+	defer sync.mutex_unlock(&fixture_clock_lock)
+	storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&storage) == nil) {return}
+	defer virtual.arena_destroy(&storage)
+	context.allocator = virtual.arena_allocator(&storage)
+	database, directory := fixture_db(t)
+	defer fixture_cleanup(t, directory)
+	if database == "" || !fixture_task(t, database, `{"onViolation":"warn","budget":{"maxProposals":1}}`, "chain", false) {return}
+	sync.atomic_store(&fixture_ms, 0)
+	host: Task_Run_Host
+	barrier := Guard_Barrier{hold_output = 2}
+	observer := Task_Run_Observer{data = &barrier, entry = fixture_entry, notify = fixture_notify}
+	if !testing.expect(t, task_run_host_start(&host, .Foreground, observer, clock = {fixture_wall, fixture_tick})) {return}
+	defer task_run_host_join(&host)
+	job := fixture_submit(t, &host, database)
+	if job == nil {return}
+	held := fixture_await(&barrier)
+	if held {
+		handle := fixture_open(t, database, 2)
+		if handle != nil {
+			_, inserted := fixture_exec(handle, `INSERT INTO work_decisions(id,task_id,session_id,payload_json)
+				SELECT 'proposal',task_id,session_id,json_object('id','proposal','task_id',task_id,'attempt_id',attempt_id,
+					'producer','human','kind',json_object('kind','proposeWorkflowChange','proposal',json('{}')),
+					'reason','fixture','caused_by',json('[]'),'created_at','2027-01-15T08:00:00Z')
+				FROM work_attempts`)
+			testing.expect(t, inserted)
+			testing.expect_value(t, fixture_close_sqlite(handle), i32(0))
+		}
+	}
+	fixture_release(&barrier)
+	result := task_run_job_wait(&host, job)
+	defer task_run_job_destroy(job, context.allocator)
+	task_run_host_join(&host)
+	testing.expect(t, held)
+	testing.expect_value(t, barrier.entries, 2)
+	fixture_result(t, database, result, .Failed, "budgetExceeded", "failed", 1, 1, 1)
+	testing.expect_value(t, fixture_read(t, database, `SELECT count(*) FROM work_evidence
+		WHERE json_extract(payload_json,'$.code')='proposalBudget'
+		AND json_extract(payload_json,'$.progressOrdinal')=1`), 1)
 }

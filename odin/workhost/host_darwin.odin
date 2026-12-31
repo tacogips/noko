@@ -197,7 +197,6 @@ task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, suppli
 	job.run = {task_id = task_id, database = db_path, plan = work.plan, policy = work.policy, arena = arena, foreground = host.mode == .Foreground, signing = &job.signing, observer = host.observer, interrupted = host.interrupted}
 	if !successor {
 		job.run.clock = host.clock
-		job.run.guard.task = task
 	}
 	task_run_notify(&job.run, "prepared")
 	return ""
@@ -482,7 +481,7 @@ task_run_host_deliver :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 	}
 	// Measure the queue interval before taking custody. The writer still
 	// checks the credentials, lease and cancellation before any publication.
-	task_run_guard_dequeued(run)
+	if run.guard.policy.active {task_run_guard_sample(run)}
 	for {
 		// Renewal and delivery cannot overlap for this ticket.
 		run.renewed = time.tick_now()

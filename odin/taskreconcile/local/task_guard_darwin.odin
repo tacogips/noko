@@ -106,8 +106,8 @@ guard_interrupt_pin :: proc(db: ^Db, sample: Run_Guard_Measurement, at: tr.Insta
 	if stamp == "" || sample.ordinal > tc.MAX_STEP_VISITS {return "", false}
 	return one_text(db, `SELECT json_object('at',?1,'ordinal',?2,
 		'wallKnown',?3,'wallBits',?4,'idleKnown',?5,'idleBits',?6)`,
-		{stamp, i64(sample.ordinal), i64(sample.wall_ms.known), transmute(i64)sample.wall_ms.value,
-			i64(sample.idle_ms.known), transmute(i64)sample.idle_ms.value})
+		{stamp, i64(sample.ordinal), i64(sample.wall_ms.known), i64(sample.wall_ms.value),
+			i64(sample.idle_ms.known), i64(sample.idle_ms.value)})
 }
 
 @(private = "file")
@@ -121,8 +121,7 @@ pin_guard_interrupt :: proc(db: ^Db, owner: Run_Owner, sample: Run_Guard_Measure
 
 @(private)
 merge_guard_clock :: proc(measured, persisted: tc.Count_Fact) -> tc.Count_Fact {
-	if !measured.known || !persisted.known {return {value = persisted.value}}
-	return {known = true, value = max(measured.value, persisted.value)}
+	return {known = measured.known && persisted.known, value = max(measured.value, persisted.value)}
 }
 
 @(private)
@@ -141,9 +140,10 @@ live_guard_facts :: proc(db: ^Db, owner: Run_Owner, task: tc.Json, progress: Run
 		idle_ms = merge_guard_clock(sample.idle_ms, elapsed_ms(now, progress.last_progress)),
 	}
 	if policy.max_proposals.enabled {
-		decisions := policy_decisions(db, owner.task, owner.session) or_return
-		counted := tc.assess_run({task_id = owner.task, task = task, decisions = decisions,
-			prior_count = {known = true}}, .Candidate, db.allocator)
+		decisions := tc.Acceptance_Input{task_id = owner.task, task = task, prior_count = {known = true}}
+		policy_decisions(db, owner.task, owner.session, &decisions) or_return
+		counted := tc.assess_run(decisions, .Candidate, db.allocator)
+		if counted.validity != .Valid {return {}, false}
 		input.live.current.proposals = counted.prior.proposals
 	}
 	return tc.assess_run(input, .Live, db.allocator), true
@@ -183,6 +183,9 @@ guard_checkpoint_in_tx :: proc(w: ^Writer, database: string, owner: Run_Owner, s
 	if !assessed || assessment.validity != .Valid {return {}, POLICY_EVIDENCE_UNVERIFIED, .None}
 	facts := tc.Settle_Facts{running = seen.running, lease = seen.lease, status = .Running, version = seen.row.version, fence = seen.row.fence}
 	decision := tc.settle_live_guard(facts, assessment)
+	if refusal := decision.settlement.refusal; refusal != .None && refusal != .Not_Terminal {
+		return {}, tc.run_refusal_message(refusal), refusal
+	}
 	interrupt := decision.settlement.refusal == .None && decision.failure_kind != ""
 	if interrupt {
 		session, verified := load_session(db, owner.session)
@@ -232,32 +235,58 @@ revalidate_live_guard :: proc(db: ^Db, owner: Run_Owner, row: Task_Row, observat
 	   attempt.generation != owner.generation {return {}, false}
 	_ = policy_attempt(db, owner.task, attempt) or_return
 	input := task_policy_facts(db, owner.task, task, owner.session, {}, .Live) or_return
-	// Prior proposal usage excludes the current session; live facts then fold
-	// its proposals once. Other decisions (including human rerun) stay scoped
-	// to their own session.
 	if owner.policy.max_proposals.enabled {
-		prior, allocation := make([]tc.Row_Text, len(input.decisions), db.allocator)
-		if allocation != nil {return {}, false}
-		count := 0
-		for decision_row in input.decisions {
-			if decision_row.session != owner.session {prior[count] = decision_row; count += 1}
-		}
-		input.decisions = prior[:count]
+		policy_decisions(db, owner.task, owner.session, &input, exclude = true) or_return
 	}
-	prior := tc.assess_run(input, .Candidate, db.allocator).prior
+	candidate := tc.assess_run(input, .Candidate, db.allocator)
+	if candidate.validity != .Valid {return {}, false}
+	prior := candidate.prior
 	// Verify the same observation could interrupt at its captured time before
 	// permitting a harder cause reached during unwind to take precedence.
 	first := live_guard_facts(db, owner, task, progress, observation.measurement, observation.observed_at, prior) or_return
 	if first.validity != .Valid || (!first.hard_limit && len(first.violations) == 0) {return {}, false}
 	if !first.hard_limit && first.policy.action == .Warn {return {}, false}
-	sample := observation.measurement
-	if unwind_sample != nil {
-		if unwind_sample.ordinal != sample.ordinal {return {}, false}
-		if unwind_sample.wall_ms.known && unwind_sample.wall_ms.value >= sample.wall_ms.value {sample.wall_ms = unwind_sample.wall_ms}
-		if unwind_sample.idle_ms.known && unwind_sample.idle_ms.value >= sample.idle_ms.value {sample.idle_ms = unwind_sample.idle_ms}
-	}
+	sample, matched_unwind := guard_unwind_measurement(observation, unwind_sample)
+	if !matched_unwind {return {}, false}
 	current := live_guard_facts(db, owner, task, progress, sample, now, prior) or_return
 	return current, current.validity == .Valid
+}
+
+@(private)
+guard_unwind_measurement :: proc(observation: Run_Guard_Observation, unwind: ^Run_Guard_Measurement) -> (Run_Guard_Measurement, bool) {
+	sample := observation.measurement
+	if unwind != nil {
+		if unwind.ordinal != sample.ordinal {return {}, false}
+		sample.wall_ms = merge_guard_clock(sample.wall_ms, unwind.wall_ms)
+		sample.idle_ms = merge_guard_clock(sample.idle_ms, unwind.idle_ms)
+	}
+	return sample, true
+}
+
+@(private)
+pin_guard_wall_usage :: proc(db: ^Db, owner: Run_Owner, elapsed: tc.Count_Fact) -> bool {
+	return run(db, `UPDATE work_evidence SET payload_json=json_set(payload_json,
+			'$.policyWallUsage',json_array(?4,printf('%llu',?5)))
+		WHERE task_id=?1 AND session_id=?2 AND json_extract(payload_json,'$.attemptId') IS ?3
+		AND json_extract(payload_json,'$.kind') IS 'workflow'
+		AND json_type(payload_json,'$.policyWallUsage') IS NULL`,
+		{owner.task, owner.session, owner.attempt, i64(elapsed.known), i64(elapsed.value)}, 1)
+}
+
+@(private)
+stored_guard_wall_usage :: proc(db: ^Db, task, session, attempt: string, facts: ^tc.Session_Facts) -> bool {
+	rows := text_rows(db, `SELECT json_extract(payload_json,'$.policyWallUsage') FROM work_evidence
+		WHERE task_id=?1 AND session_id=?2 AND json_extract(payload_json,'$.kind') IS 'workflow'
+		AND json_extract(payload_json,'$.attemptId') IS ?3
+		AND json_type(payload_json,'$.policyWallUsage') IS NOT NULL`, {task, session, attempt}, 1) or_return
+	if len(rows) == 0 {return true}
+	value := tc.json_parse(rows[0], db.allocator) or_return
+	if value.kind != .Array || len(value.items) != 2 {return false}
+	known := tc.counter_of(value.items[0]) or_return
+	if value.items[1].kind != .String || known > 1 {return false}
+	elapsed := tc.version_of(value.items[1].text) or_return
+	facts.timed, facts.duration_ms = known == 1, elapsed
+	return true
 }
 
 @(private)

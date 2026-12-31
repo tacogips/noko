@@ -85,12 +85,15 @@ policy_tuple :: proc(db: ^Db, text: string, width: int) -> (out_result: []tc.Jso
 }
 
 @(private)
-policy_decisions :: proc(db: ^Db, task, session: string) -> (out_result: []tc.Row_Text, success: bool) {
+policy_decisions :: proc(db: ^Db, task, session: string, input: ^tc.Acceptance_Input, exclude := false) -> bool {
 	texts := text_rows(db, `SELECT json_array(d.id,d.payload_json,COALESCE(d.session_id,''),
-		COALESCE((SELECT a.attempt_id FROM work_attempts a JOIN work_evidence e ON e.session_id=a.session_id AND e.task_id=a.task_id
+		'' || COALESCE((SELECT json_array(a.attempt_id,a.session_id,
+			CASE WHEN json_type(a.payload_json,'$.launch.reservedAt') IS 'text'
+			THEN json_extract(a.payload_json,'$.launch.reservedAt') ELSE '' END)
+		FROM work_attempts a JOIN work_evidence e ON e.session_id=a.session_id AND e.task_id=a.task_id
 		WHERE a.session_id=d.session_id AND a.task_id=d.task_id AND a.generation=1
-		AND json_extract(a.payload_json,'$.entry.kind') IS 'start'
-		AND CASE WHEN json_valid(e.payload_json) THEN
+		AND CASE WHEN json_valid(a.payload_json) AND json_valid(e.payload_json) THEN
+			json_extract(a.payload_json,'$.entry.kind') IS 'start' AND
 			json_extract(e.payload_json,'$.kind') IS 'workflow'
 			AND json_extract(e.payload_json,'$.custody') IS json_extract(a.payload_json,'$.custody')
 			AND json_type(e.payload_json,'$.custody') IS 'object'
@@ -98,18 +101,26 @@ policy_decisions :: proc(db: ^Db, task, session: string) -> (out_result: []tc.Ro
 			AND json_extract(e.payload_json,'$.startDecisionId') IS d.id
 		ELSE 0 END
 		GROUP BY a.attempt_id HAVING count(*)=1),''))
-		FROM work_decisions d WHERE d.task_id=?1 AND (?2='' OR d.session_id=?2) ORDER BY d.id`, {task, session},
-		tc.MAX_STEP_VISITS + 1 if session != "" else max(int)) or_return
+		FROM work_decisions d WHERE d.task_id=?1
+		AND (?2='' OR (d.session_id IS ?2)=?3) ORDER BY d.id`, {task, session, i64(!exclude)},
+		tc.MAX_STEP_VISITS + 1 if session != "" && !exclude else max(int)) or_return
 	out, allocation := make([]tc.Row_Text, len(texts), db.allocator)
-	if allocation != nil {return nil, false}
+	if allocation != nil {return false}
+	bindings, binding_error := make([]tc.Runner_Start_Binding, len(texts), db.allocator)
+	if binding_error != nil {return false}
+	count := 0
 	for text, i in texts {
 		fields := policy_tuple(db, text, 4) or_return
-		out[i] = {id = fields[0].text, payload = fields[1].text, session = fields[2].text}
+		out[i] = {id = fields[0].text, payload = fields[1].text}
 		if fields[3].text != "" {
-			out[i].runner_start = {decision_id = out[i].id, task_id = task, attempt_id = fields[3].text, session_id = out[i].session}
+			bound := policy_tuple(db, fields[3].text, 3) or_return
+			bindings[count] = {decision_id = out[i].id, task_id = task, attempt_id = bound[0].text,
+				session_id = bound[1].text, row_session = fields[2].text, created_at = bound[2].text}
+			count += 1
 		}
 	}
-	return out, true
+	input.decisions, input.runner_starts = out, bindings[:count]
+	return true
 }
 
 @(private)
@@ -150,8 +161,8 @@ task_policy_facts :: proc(db: ^Db, task: string, stored: tc.Json, session: strin
 			input.current = session_facts(db, session, tc.MAX_STEP_VISITS if phase == .Report || input.fresh_projection else max(int))
 		}
 	}
-	if supported && policy.max_proposals.enabled {
-		input.decisions = policy_decisions(db, task, "") or_return
+	if supported && policy.max_proposals.enabled && phase != .Live {
+		policy_decisions(db, task, "", &input) or_return
 	}
 	convergence := policy.max_visits.enabled || policy.max_rounds.enabled
 	if supported && (policy.max_wall_ms.enabled || policy.max_tokens.enabled || convergence) {
@@ -178,6 +189,9 @@ task_policy_facts :: proc(db: ^Db, task: string, stored: tc.Json, session: strin
 			last_generation = generation
 			if policy.max_wall_ms.enabled || policy.max_tokens.enabled {
 				prior[i].stored = session_facts(db, fields[1].text)
+				if policy.max_wall_ms.enabled && evidence {
+					stored_guard_wall_usage(db, task, fields[1].text, fields[0].text, &prior[i].stored) or_return
+				}
 			}
 		}
 		input.prior = prior
@@ -187,7 +201,7 @@ task_policy_facts :: proc(db: ^Db, task: string, stored: tc.Json, session: strin
 }
 
 @(private)
-report_settlement :: proc(db: ^Db, owner: Run_Owner, row: Task_Row, facts: tc.Settle_Facts, outcome: string, now: tr.Instant) -> (tc.Policy_Settlement, tc.Policy_Assessment, bool, u64, string) {
+report_settlement :: proc(db: ^Db, owner: Run_Owner, row: Task_Row, facts: tc.Settle_Facts, outcome: string, now: tr.Instant, sample: ^Run_Guard_Measurement) -> (tc.Policy_Settlement, tc.Policy_Assessment, bool, u64, string) {
 	if facts.status != .Completed && facts.status != .Failed {
 		return {settlement = tc.settle(facts)}, {}, false, 0, ""
 	}
@@ -222,15 +236,37 @@ report_settlement :: proc(db: ^Db, owner: Run_Owner, row: Task_Row, facts: tc.Se
 	input, loaded := task_policy_facts(db, owner.task, task, owner.session, parsed, .Report)
 	if !loaded {return {}, {}, false, 0, db_message(db)}
 	progress := u64(len(input.current.executions))
+	elapsed: tc.Count_Fact
 	if policy.active {
 		stored, checked := read_run_guard_progress(db, owner)
 		if !checked || !input.current.loaded || !verify_guard_prefix(db, owner, stored.ordinal) {
 			return {}, {}, false, 0, POLICY_EVIDENCE_UNVERIFIED
 		}
-		elapsed := elapsed_ms(now, stored.created)
-		input.current.timed, input.current.duration_ms = elapsed.known, elapsed.value
+		if policy.max_wall_ms.enabled {
+			elapsed = elapsed_ms(now, stored.created)
+			if sample != nil {elapsed = merge_guard_clock(sample.wall_ms, elapsed)}
+			// Fold the lower bound even if one clock is unavailable. Restore
+			// the missing fact before deciding whether the report can clear.
+			input.current.timed, input.current.duration_ms = true, elapsed.value
+			if !pin_guard_wall_usage(db, owner, elapsed) {return {}, {}, false, 0, db_message(db)}
+		}
 		progress = stored.ordinal
 	}
 	assessment := tc.assess_run(input, .Report, db.allocator)
+	if assessment.validity == .Valid && policy.active {
+		missing: bit_set[tc.Missing_Policy_Fact]
+		if policy.max_wall_ms.enabled && !elapsed.known {missing += {.Wall_Clock}}
+		if policy.monitors_local && sample != nil && !sample.idle_ms.known {missing += {.Inactivity}}
+		if missing != {} {
+			for fact in assessment.missing {missing += {fact}}
+			ordered, allocation := make([]tc.Missing_Policy_Fact, card(missing), db.allocator)
+			if allocation != nil {return {}, {}, false, 0, POLICY_EVIDENCE_UNVERIFIED}
+			at := 0
+			for fact in tc.Missing_Policy_Fact {
+				if fact in missing {ordered[at] = fact; at += 1}
+			}
+			assessment.missing = ordered
+		}
+	}
 	return tc.settle_with_policy(facts, assessment), assessment, true, progress, ""
 }

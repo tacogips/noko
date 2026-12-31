@@ -37,6 +37,22 @@ accept_clear :: proc(db: ^Db, task: string, row: ^Task_Row, attempt: ^Attempt_Ro
 			ELSE 0 END`, {task, attempt.session})
 		if !checked {return false, db_message(db)}
 		if corrupt != 0 {return false, ""}
+		if policy.max_wall_ms.enabled {
+			if !stored_guard_wall_usage(db, task, attempt.session, attempt.id, &input.current) {
+				return false, POLICY_EVIDENCE_UNVERIFIED
+			}
+		}
+		if policy.monitors_local || policy.max_wall_ms.enabled {
+			unknown, readable := one_integer(db, `SELECT count(*) FROM work_evidence
+				WHERE task_id=?1 AND session_id=?2 AND CASE WHEN json_valid(payload_json) THEN
+					json_extract(payload_json,'$.kind') IS 'guardEvidenceUnavailable'
+					AND json_extract(payload_json,'$.attemptId') IS ?3
+					AND ((?4=1 AND json_extract(payload_json,'$.fact') IS 'inactivity')
+					OR (?5=1 AND json_extract(payload_json,'$.fact') IS 'wallClock')) ELSE 0 END`,
+				{task, attempt.session, attempt.id, i64(policy.monitors_local), i64(policy.max_wall_ms.enabled)})
+			if !readable {return false, db_message(db)}
+			if unknown != 0 {return false, ""}
+		}
 	} else if !policy.active {
 		input.task = typed
 		return tc.acceptance_clear(input, db.allocator), ""
