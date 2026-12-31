@@ -23,7 +23,7 @@ wp_drain_issue :: proc(t: ^testing.T, f: ^Watchproof_Fixture, item: u32) -> (rs.
 
 @(private = "file")
 wp_drain_limit :: proc(t: ^testing.T, count: u32, window: bool) {
-	maximum := fr.WINDOW_MAX_ITEMS if window else fr.MAX_ITEMS
+	maximum: u32 = fr.WINDOW_MAX_ITEMS if window else fr.MAX_ITEMS
 	if !testing.expect(t, count >= 2 && count <= maximum) {return}
 	buf: [posix.PATH_MAX + 1]u8
 	root := wp_root(t, &buf)
