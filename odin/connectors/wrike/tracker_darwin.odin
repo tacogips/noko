@@ -123,7 +123,9 @@ tracker_visit :: proc(ctx: rawptr, row: json.Object, token: string) -> bool {
 		scan.fingerprint = digest(text)
 	}
 
-	description := wire.member(row, "description")
+	raw, present := row["description"]
+	description, text := raw.(json.String)
+	if present && !text && !wire.null(raw) {return false}
 	current := strings.index(description, scan.current)
 	legacy := strings.index(description, scan.legacy)
 	if current < 0 && legacy < 0 {return true}
