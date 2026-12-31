@@ -46,7 +46,10 @@ DocumentOCR_Record :: struct {
 documentocr_operation :: proc(name: string, version: spec.Version) -> spec.Descriptor {
 	prefix :: spec.FAMILY + "."
 	if !strings.has_prefix(name, prefix) {return {}}
-	return spec.resolve(version, name[len(prefix):])
+	operation := name[len(prefix):]
+	row := spec.resolve(version, operation)
+	if row.operation != operation {return {}}
+	return row
 }
 
 @(private)

@@ -104,8 +104,12 @@ documentocr_ticket :: proc(d: Native_Connector_Dispatch, preview: [32]u8) -> ([3
 // has selected this family and issued its current native dispatch.
 documentocr_work :: proc(owner: DocumentOCR_Boundary, view: fpl.DocumentOCR_View, grant: ^DocumentOCR_Grant,
                          dispatch: ^Native_Dispatch, output: []u8, allocator: mem.Allocator) -> (int, Native_Result) {
-	if owner.invoke == nil || dispatch == nil || dispatch.live == nil || dispatch.active == nil || dispatch.cancel == nil ||
-	   !documentocr_grant(view, grant) || len(output) == 0 {return 0, .Refused}
+	if owner.invoke == nil || grant == nil || len(output) == 0 || !native_service_dispatch_valid(dispatch) ||
+	   dispatch.op != .DocumentOCR {return 0, .Refused}
+	selected, typed := dispatch.view.(fpl.DocumentOCR_View)
+	authorized, granted := dispatch.grant.service.(DocumentOCR_Grant)
+	if !typed || !granted || selected != view || authorized != grant^ ||
+	   !documentocr_grant(view, grant) {return 0, .Refused}
 	if !dispatch.active(dispatch.live_ctx) || !dispatch.live(dispatch.live_ctx) ||
 	   time.tick_diff(time.tick_now(), dispatch.deadline) <= 0 {return 0, .Stopped}
 	preview, valid := documentocr_preview_digest(dispatch.connector.preview)

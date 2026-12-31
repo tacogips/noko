@@ -346,9 +346,18 @@ def reads(f, saved):
         count = len(f.api.requests)
         saved.workflow("run", rid, *rights, "--allow-paid", snapshot=snapshot, expected=(1, 2))
         if native["version"] == "v1beta3":
-            saved.workflow("run", rid, *grant(native | {"version": "v1"}), snapshot=snapshot, expected=1)
+            oauth = len(f.oauth.requests)
+            storage = len(f.storage.requests)
+            v1 = grant(native | {"version": "v1"})
+            saved.workflow("run", rid, *v1, snapshot=snapshot, expected=2)
+            saved.workflow("run", rid, *v1, "--connector-version", "v1", snapshot=snapshot, expected=2)
+            saved.workflow("run", rid, *grant(native | {"op": native["op"].lower()}),
+                           snapshot=snapshot, expected=2)
+            saved.workflow("run", rid, *grant(native | {"account": "list"}), snapshot=snapshot, expected=1)
+            assert (len(f.api.requests), len(f.oauth.requests), len(f.storage.requests)) == (count, oauth, storage)
         f.api_action = lambda req: answer(response)
-        saved.workflow("run", rid, *rights, snapshot=snapshot)
+        run = saved.workflow("run", rid, *rights, snapshot=snapshot)
+        assert run["terminal"]["cause"] == "succeeded"
         req = f.api.requests[-1]
         assert (req["method"], req["path"]) == (method, path)
         assert (json.loads(req["body"]) if method == "POST" else req["body"]) == payload
@@ -362,6 +371,31 @@ def reads(f, saved):
     saved.workflow("run", 23, *grant(native), snapshot=snapshot, expected=1)
     assert f.api.requests[-1]["path"] == f"/v1/{OPERATION}"
     assert not any("name" in r for r in saved.results(23))
+
+    paged = node(dataset, "dataset", "v1beta3", processor="scanner", allPages=True, pageLimit="2",
+                 body='{"pageSize":2,"filter":"state=LABELED","returnTotalSize":true}')
+    snapshot = saved.register("saved-dataset-pages", paged)
+    rights = grant(paged)
+    body = {"pageSize": 2, "filter": "state=LABELED", "returnTotalSize": True}
+    pages = [{"nextPageToken": "second"}, {"totalSize": 0}]
+
+    def dataset_page(req):
+        requested = json.loads(req["body"])
+        if requested == body:
+            return answer(pages[0])
+        assert requested == body | {"pageToken": "second"}, requested
+        return answer(pages[1])
+
+    f.api_action = dataset_page
+    count = len(f.api.requests)
+    saved.workflow("run", 24, *rights, snapshot=snapshot)
+    calls = f.api.requests[count:]
+    assert [(req["method"], req["path"]) for req in calls] == [
+        ("POST", f"/v1beta3/{PROCESSOR}/dataset:listDocuments")] * 2
+    assert [json.loads(req["body"]) for req in calls] == [body, body | {"pageToken": "second"}]
+    assert saved.results(24) == [pages]
+    saved.workflow("resume", 24, *rights)
+    assert saved.results(24) == [pages] and len(f.api.requests) == count + 2
 
 
 def deletion(f, saved):

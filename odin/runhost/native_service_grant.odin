@@ -70,7 +70,7 @@ native_service_selector :: proc(sel: Native_Selectors, name, account: string) ->
 	case ocr.FAMILY:
 		version := ocr.Version.V1 if rights.version == "" else ocr.version_parse(rights.version)
 		row := ocr.resolve(version, operation)
-		if row.operation != operation {return nil, false}
+		if row.id == .Invalid || row.operation != operation {return nil, false}
 		grant := DocumentOCR_Grant{
 			operation = row.id, version = version, account = account, apply = sel.apply, confirmation = sel.confirm,
 			paid = rights.ocr_paid, reader_account = rights.ocr_reader, reader_grant = rights.ocr_reader_grant,

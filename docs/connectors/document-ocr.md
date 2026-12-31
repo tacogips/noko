@@ -125,7 +125,9 @@ noko workflow resume --store "$RUNS" --run-id 21 --authorize-launch \
 Take `INTENT` and `CONFIRM` from the preview's `id` and `confirm`.
 The snapshot supplies all operands. Use `--version v1beta3` on the snapshot
 preview and `--connector-version v1beta3` on run and resume for beta nodes.
-Omission selects `v1`. Process and batch writers require `--allow-paid`
+Omission selects `v1`. A beta-only operation with that selection is a usage
+error (exit 2). Use the exact case shown in the operation table for the
+saved operation and its grant. Process and batch writers require `--allow-paid`
 at all three stages. Dataset deletion requires a deleter approval.
 Saved reads use the same exact operation and account grant and API selection,
 with no preview, apply, confirmation or paid switches.

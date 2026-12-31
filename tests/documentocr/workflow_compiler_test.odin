@@ -49,6 +49,8 @@ saved_documentocr_refuses_malformed_fields_atomically :: proc(t: ^testing.T) {
 		OCR_PROCESS + `,"operationId":"surplus"`,
 		`"op":"google-document-ocr.projects.locations.processors.dataset.listDocuments","account":"reader","version":"v1beta3","project":"demo","location":"us","processor":"scanner","allPages":true,"body":"{\"pageToken\":\"other\"}"`,
 		`"op":"google-document-ocr.projects.locations.processors.dataset.listDocuments","account":"reader","version":"v1","project":"demo","location":"us","processor":"scanner"`,
+		`"op":"google-document-ocr.projects.locations.processors.dataset.listdocuments","account":"reader","version":"v1beta3","project":"demo","location":"us","processor":"scanner"`,
+		`"op":"google-document-ocr.documentai.projects.locations.processors.dataset.listDocuments","account":"reader","version":"v1beta3","project":"demo","location":"us","processor":"scanner"`,
 	}) {
 		authored, err := strings.concatenate({OCR_SOURCE_BEGIN, fields, OCR_SOURCE_END}, context.allocator)
 		if !testing.expect(t, err == nil) {return}
@@ -91,8 +93,8 @@ saved_documentocr_compile_failures_release_the_owner :: proc(t: ^testing.T) {
 	if !testing.expect(t, diagnostic.code == .None && baseline.live == 0 && baseline.attempts > 0) {return}
 	for attempt in 1..=baseline.attempts {
 		failure := OCR_Compile_Allocations{fail_at = attempt}
-		result, diagnostic := fp.compile(source, nil, {procedure = ocr_compile_allocator, data = &failure})
-		testing.expect(t, result == nil && diagnostic.code == .Out_Of_Memory)
+		result, failed := fp.compile(source, nil, {procedure = ocr_compile_allocator, data = &failure})
+		testing.expect(t, result == nil && failed.code == .Out_Of_Memory)
 		fp.release(&result)
 		testing.expect_value(t, failure.live, 0)
 	}
