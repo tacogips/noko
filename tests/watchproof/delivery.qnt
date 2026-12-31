@@ -1,9 +1,11 @@
 module delivery {
   import prefix.* from "./prefix"
 
+  // engineSeq counts selected engine requests since Claim. Request IDs
+  // also include the initial engine revision and Claim itself.
   type Slot = { index: int, key: Key, phase: str, owner: int, epoch: int,
     claim: int, token: int, binding: int, right: str, start: int, producer: int,
-    collected: int, engineSeq: int, progress: int, heartbeat: int, fenced: bool,
+    collected: int, engineSeq: int, progress: int, heartbeat: int, session: str, fenced: bool,
     jobStop: bool, joined: bool }
   type Input = { op: str, slot: int, key: Key, now: int, owner: int, epoch: int,
     grant: int, binding: int, ordinal: int, seq: int, token: int, route: int,
@@ -32,9 +34,11 @@ module delivery {
   pure def low(a: int, b: int): int = if (a < b) a else b
   pure def left(now: int, end: int): int = if (now < end) end - now else 0
   pure def addMs(now: int, delay: int): int = now + low(delay, maxMs - now)
+  pure def wakeDelay(x: State, now: int, due: int): int =
+    low(left(now, x.runEnd), if (now < due) low(checkMs, due - now) else checkMs)
   pure def emptySlot(idx: int): Slot = { index: idx, key: noKey, phase: "empty", owner: 0,
     epoch: 0, claim: 0, token: 0, binding: 0, right: "none", start: 0, producer: 0,
-    collected: 0, engineSeq: 0, progress: 0, heartbeat: 0, fenced: false, jobStop: false, joined: false }
+    collected: 0, engineSeq: 0, progress: 0, heartbeat: 0, session: "Absent", fenced: false, jobStop: false, joined: false }
   pure def input(op: str, now: int): Input = { op: op, slot: -1, key: noKey, now: now,
     owner: 0, epoch: 0, grant: 0, binding: 0, ordinal: 0, seq: 0, token: 0, route: 0,
     outcome: "none", digest: "none", lost: false, cancelled: false, missing: "none",
@@ -61,16 +65,22 @@ module delivery {
   pure def bound(op: str, x: State, t: Slot, now: int): Input =
     { ...input(op, now), key: t.key, slot: t.index, owner: t.owner, epoch: t.epoch,
       grant: x.grant, binding: t.binding, token: t.token, ordinal: x.ordinal, route: 1 }
-  pure def freeze(x: State, outcome: str): State = {
-    val q = record(x, row("Stop", noKey, x.now))
+  pure def freezeWith(x: State, outcome: str, e: Row): State = {
+    val q = record(x, e)
     { ...q, term: outcome, frozenRev: q.head.rev, effect: "None",
       mailbox: "Empty", provisional: "none",
       outstanding: x.slots.foldl(Set(), (a, t) =>
         if (t.right == "spent" and not(t.joined)) a.union(Set(t.key)) else a) }
   }
+  pure def freeze(x: State, outcome: str): State =
+    freezeWith(x, outcome, row("Stop", noKey, x.now))
+  pure def lastSelected(h: Head): int =
+    h.rows.foldl(0, (at, e) => if (e.sample > at) e.sample else at)
+  pure def priorityRow(x: State, op: str, lost: bool): Row =
+    row(op, noKey, if (lost) lastSelected(x.head) else x.now)
   pure def priority(x: State, now: int, lost: bool, cancelled: bool): str =
     if (cancelled) "Cancelled"
-    else if (lost or now < x.now or now >= x.runEnd) "Timeout"
+    else if (lost or now < lastSelected(x.head) or now >= x.runEnd) "Timeout"
     else "None"
   pure def expired(x: State, now: int): bool = now >= x.stepEnd
   pure def noAuthority(x: State, why: str): State =
@@ -112,7 +122,7 @@ module delivery {
     val epoch = s.head.rev + 1
     val x = if (grant != s.grant or t.owner != s.owner or not(s.cursor))
       noAuthority(s, "Grant")
-      else putSlot(record(sample(s, at), dispatchRow(t.key, at, epoch)),
+      else putSlot(record(sample(s, at), { ...dispatchRow(t.key, at, epoch), engineId: t.engineSeq + 2 }),
         { ...t, phase: "dispatched", epoch: epoch, claim: at })
     all {
       s.term == "None", t.phase == "reserved",
@@ -142,8 +152,9 @@ module delivery {
     val t = s.slots[idx]
     val deadline = if (s.clipped) low(s.runEnd, addMs(t.claim, stepMs)) else s.runEnd
     val q = if (idx == 0) { ...s, stepEnd: deadline } else s
-    val x = putSlot(record(sample(q, at), startRow(t.key, at, t.epoch)),
-      { ...t, phase: "started", start: at, engineSeq: 1, progress: at, heartbeat: at })
+    val e = { ...startRow(t.key, at, t.epoch), engineId: t.engineSeq + 3 }
+    val x = putSlot(record(sample(q, at), e),
+      { ...t, phase: "started", start: at, engineSeq: t.engineSeq + 1, progress: at, heartbeat: at })
     all {
       s.term == "None", t.phase == "dispatched", t.right == "spent",
       publishStep(if (idx == 0) { ...x, nextTick: addMs(at, checkMs), delay: checkMs } else x,
@@ -164,8 +175,8 @@ module delivery {
 
   action complete(idx: int, at: int): bool = {
     val t = s.slots[idx]
-    val e = { ...row("Complete", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 1,
-      usageId: t.engineSeq + 2, route: 1, session: 1, cost: "reported", units: idx }
+    val e = { ...row("Complete", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 3,
+      usageId: t.engineSeq + 4, route: 1, cost: "reported", units: idx }
     val x = record(sample(s, at), e)
     all {
       s.term == "None", t.phase == "started", idx != 0 or s.pending == 0,
@@ -195,13 +206,8 @@ module delivery {
     val verdict = ingressDecision(t, i)
     val q = sample(s, at)
     val x = if (messageKind == "collection_gap" and i.seq > t.collected + 1)
-      freeze({ ...q, evidence: false }, "Ambiguous")
-      else if (verdict == "Liveness") {
-        val e = { ...row("Heartbeat", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 1 }
-        val u = { ...t, producer: i.seq, collected: i.seq, heartbeat: at, engineSeq: t.engineSeq + 1 }
-        val v = putSlot(record(q, e), u)
-        { ...v, status: verdict }
-      } else if (verdict == "Progress")
+      freezeWith({ ...q, evidence: false }, "Ambiguous", row("Complete", t.key, at))
+      else if (verdict == "Progress")
         putSlot({ ...q, status: verdict }, { ...t, producer: i.seq })
       else { ...q, status: verdict }
     all {
@@ -210,9 +216,26 @@ module delivery {
     }
   }
 
+  // The binding notice selects a keyed heartbeat. It is outside the output
+  // ring, so it moves the engine ID and liveness time without consuming a producer event.
+  action openSession(at: int): bool = {
+    val t = s.slots[0]
+    val e = { ...row("Heartbeat", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 3, route: 1, session: 1 }
+    val q = putSlot(record(sample(s, at), e),
+      { ...t, heartbeat: at, session: "Live_Conversational", engineSeq: t.engineSeq + 1 })
+    val delay = wakeDelay(q, at, addMs(t.progress, stallMs))
+    all {
+      s.term == "None", t.phase == "started", not(t.fenced), t.session == "Absent",
+      at >= s.now, at < s.runEnd, t.collected == t.producer,
+      publishStep({ ...q, delay: delay, nextTick: addMs(at, delay) },
+        { ...bound("Heartbeat", s, t, at), outcome: "session_open" })
+    }
+  }
+
   action collect(at: int): bool = {
     val t = s.slots[0]
-    val e = { ...row("Progress", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 1 }
+    val e = { ...row("Progress", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 3, route: 1,
+      session: if (t.session == "Live_Conversational") 1 else 0 }
     val q = putSlot(record(sample(s, at), e),
       { ...t, collected: t.producer, engineSeq: t.engineSeq + 1, progress: at, heartbeat: at })
     all {
@@ -224,30 +247,34 @@ module delivery {
   }
 
   pure def claimNudge(x: State, t: Slot): State = {
-    val e = { ...row("Nudge", t.key, x.now), epoch: t.epoch, engineId: t.engineSeq + 1 }
+    val e = { ...row("Nudge", t.key, x.now), epoch: t.epoch, engineId: t.engineSeq + 3, route: 1, session: 1 }
     val q = putSlot(record(x, e), { ...t, engineSeq: t.engineSeq + 1 })
+    val delay = wakeDelay(x, x.now, addMs(x.now, graceMs))
     { ...q, ordinal: 1, pending: 1, nudge: "Claimed", claim: x.now,
       due: low(addMs(x.now, graceMs), x.stepEnd), effect: "Send_Nudge",
-      delay: checkMs, nextTick: addMs(x.now, checkMs), provisional: "none" }
+      delay: delay, nextTick: addMs(x.now, delay), provisional: "none" }
   }
   pure def stopAttempt(x: State, t: Slot, mode: str): State = {
-    val e = { ...row("Stop_Attempt", t.key, x.now), epoch: t.epoch, engineId: t.engineSeq + 1 }
+    val e = { ...row("Stop_Attempt", t.key, x.now), epoch: t.epoch, engineId: t.engineSeq + 3 }
     val q = putSlot(record(x, e), { ...t, phase: "stopping", fenced: true,
       jobStop: true, engineSeq: t.engineSeq + 1 })
-    { ...q, nextMode: mode, effect: "Stop_Attempt", reason: "Stall" }
+    val delay = low(checkMs, x.runEnd - x.now)
+    { ...q, nextMode: mode, effect: "Stop_Attempt", reason: "Stalled",
+      delay: delay, nextTick: addMs(x.now, delay) }
   }
   pure def tick(x: State, t: Slot, i: Input): State = {
     val p = priority(x, i.now, i.lost, i.cancelled)
     val q = sample(x, i.now)
     val timer = if (x.nudge == "Delivered") addMs(x.delivered, graceMs) else addMs(t.progress, stallMs)
-    val delay = if (i.now < timer) low(checkMs, timer - i.now) else checkMs
-    if (p != "None") freeze(q, p)
-    else if (expired(x, i.now) and x.pending == 0) freeze(q, "Timeout")
-    else if (t.fenced or x.pending > 0 or i.now < x.nextTick) q
+    val delay = wakeDelay(x, i.now, timer)
+    if (p != "None")
+      freezeWith(q, p, priorityRow(q, if (p == "Cancelled" or i.lost) "Stop" else "Poll", i.lost))
+    else if (t.fenced or x.pending > 0 or i.now < x.nextTick or expired(x, i.now)) q
     else if (x.nudge == "Failed") stopAttempt(q, t, "Rerun")
     else if (i.now < timer) { ...q, delay: delay, nextTick: addMs(i.now, checkMs) }
     else if (x.nudge == "Delivered") stopAttempt(q, t, "Handover")
-    else if (x.ordinal > 0 or i.outcome == "Rerun") stopAttempt(q, t, "Rerun")
+    else if (t.session == "Absent") stopAttempt(q, t, "Rerun")
+    else if (x.ordinal > 0) stopAttempt(q, t, "Handover")
     else if (i.outcome == "Stage") { ...q, provisional: "candidate", stagedRev: x.head.rev + 1, stagedDigest: "previous", status: "Staged" }
     else claimNudge(q, t)
   }
@@ -262,6 +289,17 @@ module delivery {
     }
   }
 
+  action joinedTimeout(at: int): bool = {
+    val t = s.slots[0]
+    val e = { ...row("Complete", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 3, route: 1, cost: "absent", usageId: t.engineSeq + 4 }
+    val q = putSlot(sample(s, at), { ...t, joined: true })
+    all {
+      s.term == "None", t.phase == "started", s.pending == 0,
+      expired(s, at), at < s.runEnd, at >= s.now,
+      publishStep(freezeWith(q, "Timeout", e), { ...bound("Complete", s, t, at), outcome: "Timeout", terminalReceipt: true, cleanupOK: true })
+    }
+  }
+
   action selectNudge(at: int, digest: str, ack: bool): bool = {
     val t = s.slots[0]
     val q = sample(s, at)
@@ -271,7 +309,8 @@ module delivery {
       s.term == "None", s.provisional != "none", at >= s.now,
       publishStep({ ...x, cursor: ack and selectedCandidate, lostAck: not(ack), stagedDigest: digest,
         provisional: "none", effect: if (ack and selectedCandidate) "Send_Nudge" else "None",
-        status: if (ack and selectedCandidate) "Applied" else "Unknown" },
+        status: if (ack and selectedCandidate) "Applied" else "Unknown",
+        reason: if (ack and selectedCandidate) "None" else "Unknown_Commit" },
         { ...bound("Select", s, t, at), digest: digest, outcome: if (ack) "ack" else "lost_ack" })
     }
   }
@@ -295,9 +334,10 @@ module delivery {
       provisional: "none", mailbox: "Empty", result: "None" }
     val p = priority(s, at, lost, cancelled)
     val x = if (s.term != "None") q
-      else if (p != "None") freeze(q, p)
+      else if (p != "None")
+        freezeWith(q, p, priorityRow(q, if (p == "Cancelled" or lost) "Stop" else "Poll", lost))
       else if (s.slots.foldl(false, (b, t) => b or t.phase == "started" or t.phase == "dispatched"))
-        freeze(q, "Ambiguous")
+        freezeWith(q, "Ambiguous", row("Recover", noKey, at))
       else q
     all {
       s.reopens < 2, not(s.lostAck) or s.readCount == 2,
@@ -350,16 +390,18 @@ module delivery {
     val t = s.slots[0]
     val outcome = if (s.result != "None") s.result
       else if (s.mailbox == "Taken") "Unknown" else "Failed"
-    val e = { ...row("Nudge_Result", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 1 }
+    val e = { ...row("Nudge_Result", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 3, route: 1, session: 1 }
     val q = putSlot(record(sample(s, at), e), { ...t, engineSeq: t.engineSeq + 1,
       fenced: outcome == "Unknown", jobStop: outcome == "Unknown" })
+    val delay = if (outcome == "Unknown" or s.nudge == "Answered") 1
+      else wakeDelay(s, at, if (outcome == "Delivered") addMs(at, graceMs) else addMs(t.progress, stallMs))
     val x = { ...q, pending: 0, mailbox: "Empty", result: "None", receipts: s.receipts + 1,
       status: if (outcome == "Unknown") "Latched" else if (s.nudge == "Answered") "Superseded" else "Applied",
       nudge: if (s.nudge == "Answered") "Answered" else outcome,
       cause: if (outcome == "Unknown") "Uncertain" else "None",
       effect: if (outcome == "Unknown") "Stop_Attempt" else "None",
       delivered: if (outcome == "Delivered") at else 0,
-      delay: checkMs, nextTick: addMs(at, checkMs) }
+      delay: delay, nextTick: addMs(at, delay) }
     all {
       s.term == "None", at >= s.now, s.pending > 0, s.mailbox != "Empty", t.collected == t.producer,
       (timeout and at >= s.due) or (not(timeout) and s.result != "None" and t.collected >= s.watermark),
@@ -401,19 +443,20 @@ module delivery {
     val funded = debit(s.head, limit, cap, "Replace_Reserve", 1) == "Applied"
     val replacing = ok and not(expired(s, selectedAt)) and funded
     val kind = if (replacing) "Replace_Reserve" else "Watch_Meta"
-    val e = { ...row(kind, t.key, selectedAt), epoch: t.epoch, route: 1, session: 1,
-      teardown: ok, engineId: t.engineSeq + 1, usageId: if (ok) t.engineSeq + 2 else 0,
+    val e = { ...row(kind, t.key, selectedAt), epoch: t.epoch, route: 1,
+      teardown: ok, engineId: t.engineSeq + 3, usageId: if (ok) t.engineSeq + 4 else 0,
       cost: if (ok) "absent" else "unknown" }
     val charged = e.kind == "Replace_Reserve" and tamper != "charge_stripped"
     val validDebit = charged == (e.kind == "Replace_Reserve")
+    val closed = { ...row("Complete", t.key, selectedAt), epoch: t.epoch }
     val x = if (not(validDebit)) noAuthority(q, "Corrupt")
       else if (not(ok)) { ...record(q, e), status: "Denied", reason: "Teardown" }
       else if (expired(s, selectedAt))
-        freeze(putSlot(record(q, e), { ...t, phase: "confirmed", joined: true }), "Timeout")
+        freezeWith(putSlot(record(q, e), { ...t, phase: "confirmed", joined: true }), "Timeout", closed)
       else if (not(funded))
         freeze(putSlot(record(q, e), { ...t, phase: "confirmed", joined: true }), "Step_Limit")
       else putSlot(record(q, e), { ...emptySlot(0), key: workerKey(t.key.item, t.key.attempt + 1),
-        owner: s.owner, phase: "reserved" })
+        owner: s.owner, phase: "reserved", engineSeq: t.engineSeq + 3 })
     all {
       s.term == "None", t.phase == "stopping", s.status != "Denied", selectedAt >= at,
       publishStep(x, { ...i, selectedAt: selectedAt, outcome: tamper })
@@ -477,7 +520,11 @@ module delivery {
     s.slots.foldl(true, (ok, t) => ok and t.collected <= t.producer and t.progress <= t.heartbeat and
       (t.right != "spent" or (s.launches.contains(t.key) and hasAuthority(s, t))) and
       (t.start == 0 or countEpoch(s.head, "Start", t.key, t.epoch) == 1)),
+    s.slots.foldl(true, (ok, t) => ok and
+      ((t.session == "Live_Conversational") == (countEpoch(s.head, "Heartbeat", t.key, t.epoch) == 1))),
     s.head.rows.foldl(true, (ok, e) => ok and
+      (e.kind != "Heartbeat" or (rowAuthorized(s.head, e) and e.route == 1 and e.session == 1)) and
+      (e.kind != "Nudge" or priorHeartbeat(s.head, e)) and
       ((e.kind != "Start" and e.kind != "Nudge" and e.kind != "Nudge_Result") or rowAuthorized(s.head, e)) and
       (e.kind != "Replace_Reserve" or (e.teardown and e.usageId == e.engineId + 1))),
     (s.mailbox == "Published" or s.mailbox == "Taken") implies s.pending == 1 and s.head.n == 1,
@@ -532,6 +579,7 @@ module delivery {
     all { s.head.i == 2, start(0, 6) },
   }
   action secondStep = any {
+    all { s.lane == "Clock", openSession(6) },
     all { s.slots[0].phase == "started", reserveAgent(1, 1, 7) },
     all { s.head.i == 3, dispatch(1, 8, s.grant) },
     all { s.head.i == 3, launch(1, 8, "receipt") },
@@ -551,14 +599,18 @@ module delivery {
           ingress("Output", 14, "gap"), ingress("Output", 14, "collection_gap"),
           ingress("Output", 14, "current"),
         } },
-        all { s.slots[0].producer == 1, any { collect(14), ingress("Heartbeat", 15, "current") } },
+        all { s.slots[0].producer == 1, collect(14) },
+        all { s.slots[0].collected == 1, ingress("Heartbeat", 15, "current") },
+        all { s.slots[0].collected == 1, openSession(15) },
       } },
     },
   }
   action deliveryStep = all {
     s.lane == "Answer" or s.lane == "Uncertain", s.head.i == 3,
     any {
-      all { s.slots[1].phase == "started" and s.ordinal == 0, poll(2006, "Nudge", false, false) },
+      all { s.slots[1].phase == "started", openSession(10) },
+      all { s.slots[1].phase == "started" and s.ordinal == 0 and s.slots[0].session == "Live_Conversational",
+        poll(2006, "Nudge", false, false) },
       all { s.now == 2006, publish(2006, "owner") },
       all { s.now == 2006, take(2006, "matching") },
       all { s.now <= 2007, s.mailbox == "Taken", s.slots[0].producer == 0, ingress("Output", 2007, "current") },
@@ -586,7 +638,9 @@ module delivery {
   action selectionStep = all {
     s.lane == "Select", s.slots[1].phase == "started",
     any {
-      all { s.ordinal == 0 and s.cursor and s.provisional == "none", poll(2006, "Stage", false, false) },
+      openSession(10),
+      all { s.ordinal == 0 and s.cursor and s.provisional == "none" and s.slots[0].session == "Live_Conversational",
+        poll(2006, "Stage", false, false) },
       orphan(2006), selectNudge(2006, "candidate", false), selectNudge(2006, "previous", false),
       all { s.lostAck, any { readHead(2006, "candidate"), readHead(2006, "previous") } },
       all { not(s.cursor) or s.reopens == 1 or s.provisional == "candidate", reopen(2006, false, false) },
@@ -613,8 +667,11 @@ module delivery {
   action freezeStep = all {
     s.lane == "Freeze", s.head.i == 3, s.slots[0].phase == "started",
     any {
-      all { s.slots[1].phase == "started" and s.ordinal == 0 and s.now <= 2006, poll(2006, "Stage", false, false) },
-      all { s.slots[1].phase == "started" and s.ordinal == 0 and s.now <= 2006, poll(2006, "Nudge", false, false) },
+      all { s.slots[1].phase == "started", openSession(10) },
+      all { s.slots[1].phase == "started" and s.ordinal == 0 and s.now <= 2006 and
+        s.slots[0].session == "Live_Conversational", poll(2006, "Stage", false, false) },
+      all { s.slots[1].phase == "started" and s.ordinal == 0 and s.now <= 2006 and
+        s.slots[0].session == "Live_Conversational", poll(2006, "Nudge", false, false) },
       all { s.now <= 2006, poll(2006, "Nudge", false, true) },
       publish(2006, "cancel"), all { s.term == "None", poll(20000, "Nudge", false, false) },
       suffix(2007, "matching"), suffix(2007, "foreign"), suffix(2007, "corrupt"),
@@ -633,8 +690,9 @@ module delivery {
       all { s.now == 9, poll(8, "Nudge", false, false) },
       all { s.now == 9, poll(1006, "Nudge", true, false) },
       all { s.now == 9, poll(20000, "Nudge", true, true) },
-      all { s.now == 9, ingress("Heartbeat", 1006, "current") },
+      all { s.now == 9, openSession(1006) },
       all { s.now == 1006 and s.slots[0].heartbeat == 1006, poll(2006, "Nudge", false, false) },
+      all { s.now == 8005 or s.now == 8006, joinedTimeout(s.now) },
     },
   }
 
@@ -654,6 +712,9 @@ module delivery {
   action bStart = reserveAgent(1, 1, 7).expect(safe).then(dispatch(1, 8, s.grant).expect(safe))
     .then(launch(1, 8, "receipt").expect(safe)).then(start(1, 9).expect(safe))
   action both = aReserved.then(aStart).then(bStart)
+  action bothLive = both.then(openSession(10)).expect(safe and s.head.rev == 10 and
+    s.slots[0].progress == 6 and s.slots[0].producer == 0 and s.slots[0].collected == 0)
+  action clockSeed = aReserved.then(aStart).then(openSession(6).expect(safe)).then(bStart)
 
   action reuse = begin("Epoch", true).then(aReserved).then(rotate(0, 4)).expect(safe and s.head.i == 2)
     .then(dispatch(0, 5, 1)).expect(safe and s.reason == "Grant")
@@ -670,7 +731,9 @@ module delivery {
     .then(ingress("Output", 14, "current")).expect(safe and s.status == "Progress" and s.slots[0].producer == 1)
     .then(collect(14)).expect(safe and s.slots[0].progress == 14 and s.slots[0].engineSeq == 2)
     .then(ingress("Heartbeat", 15, "current"))
-    .expect(safe and s.status == "Liveness" and s.slots[0].progress == 14 and s.slots[0].heartbeat == 15)
+    .expect(safe and s.status == "Liveness" and s.slots[0].producer == 1 and s.slots[0].collected == 1)
+    .then(openSession(15))
+    .expect(safe and s.slots[0].progress == 14 and s.slots[0].heartbeat == 15 and s.slots[0].collected == 1)
   run Epoch_collection_gap_run = reuse.then(ingress("Output", 14, "collection_gap"))
     .expect(safe and not(s.evidence) and s.term == "Ambiguous" and s.slots[0].collected == 0)
   run Epoch_dispatch_rights_run = begin("Epoch", true).then(aReserved).then(rotate(0, 4).expect(safe))
@@ -688,8 +751,8 @@ module delivery {
   action output = ingress("Output", 2007, "current").expect(safe and s.status == "Progress")
   action progress = collect(2007).expect(safe and s.nudge == "Answered" and s.pending == 1)
   action reply(outcome: str): bool = callback(2008, outcome, "matching").expect(safe and s.watermark == 1)
-  action answerStart = begin("Answer", true).then(both).then(nudge).then(publishNudge).then(takeNudge)
-  action uncertainStart = begin("Uncertain", true).then(both).then(nudge).then(publishNudge)
+  action answerStart = begin("Answer", true).then(bothLive).then(nudge).then(publishNudge).then(takeNudge)
+  action uncertainStart = begin("Uncertain", true).then(bothLive).then(nudge).then(publishNudge)
 
   run Answer_run = answerStart.then(take(2006, "matching")).expect(safe and s.effect == "None")
     .then(output).then(complete(1, 2007)).expect(safe and s.pending == 1 and s.units == 1)
@@ -719,17 +782,17 @@ module delivery {
   run Uncertain_pending_tick_run = uncertainStart.then(poll(3006, "Nudge", false, false))
     .expect(safe and s.pending == 1 and s.head.n == 1 and s.effect == "None" and s.nextTick == 3006)
 
-  action staged = begin("Select", true).then(both)
+  action staged = begin("Select", true).then(bothLive)
     .then(poll(2006, "Stage", false, false)).expect(safe and s.provisional == "candidate" and s.head.n == 0)
   action reopenTwice = reopen(2006, false, false).expect(safe and s.term == "Ambiguous")
     .then(reopen(2006, false, false).expect(safe))
   run Select_run = staged.then(selectNudge(2006, "candidate", false))
-    .expect(safe and s.status == "Unknown" and not(s.cursor) and s.head.n == 1 and s.effect == "None")
+    .expect(safe and s.status == "Unknown" and s.reason == "Unknown_Commit" and not(s.cursor) and s.head.n == 1 and s.effect == "None")
     .then(readHead(2006, "candidate").expect(safe and s.status == "Observed"))
     .then(readHead(2006, "candidate").expect(safe and s.status == "Observed"))
     .then(reopenTwice).expect(safe and selection)
   run Select_predecessor_run = staged.then(selectNudge(2006, "previous", false))
-    .expect(safe and s.status == "Unknown" and not(s.cursor) and s.head.n == 0)
+    .expect(safe and s.status == "Unknown" and s.reason == "Unknown_Commit" and not(s.cursor) and s.head.n == 0)
     .then(readHead(2006, "previous").expect(safe and s.status == "Observed"))
     .then(readHead(2006, "previous").expect(safe and s.status == "Observed"))
     .then(reopenTwice).expect(safe and s.head.n == 0 and s.takes.size() == 0)
@@ -756,7 +819,7 @@ module delivery {
     .then(ordinary(10, "Cancelled", true, true))
     .expect(safe and s.status == "Cancelled" and s.reason == "Unknown" and s.head.r == 0)
 
-  action freezeStart = begin("Freeze", true).then(both)
+  action freezeStart = begin("Freeze", true).then(bothLive)
   run Freeze_run = freezeStart.then(poll(2006, "Nudge", false, true).expect(safe))
     .then(suffix(2007, "matching")).expect(safe and frozen)
     .then(suffix(2007, "matching")).expect(safe and s.reason == "Corrupt" and s.units == 7)
@@ -823,18 +886,19 @@ module delivery {
     .expect(safe and s.status == "Denied" and s.reason == "Teardown" and s.head.r == 0 and s.slots[0].key == workerKey(0, 1))
 
 
-  action clippedClock = begin("Clock", true).then(both)
-  action openClock = begin("Clock", false).then(both)
+  action clippedClock = begin("Clock", true).then(clockSeed)
+  action openClock = begin("Clock", false).then(clockSeed)
   action claimTimeout = uncertainStart
   action claimTaken = uncertainStart.then(takeNudge)
   run Clock_regression_run = clippedClock.then(poll(8, "Nudge", false, false))
-    .expect(safe and s.term == "Timeout")
+    .expect(safe and s.term == "Timeout" and s.head.rows[s.head.rev - 1] == row("Poll", noKey, 8))
   run Clock_lost_run = clippedClock.then(poll(1006, "Nudge", true, false))
-    .expect(safe and s.term == "Timeout")
+    .expect(safe and s.term == "Timeout" and s.head.rows[s.head.rev - 1] == row("Stop", noKey, 9))
   run Clock_cancel_expiry_run = clippedClock.then(poll(20000, "Nudge", true, true))
-    .expect(safe and s.term == "Cancelled" and s.remainingRun == 0)
-  run Clock_heartbeat_run = clippedClock.then(ingress("Heartbeat", 1006, "current"))
-    .expect(safe and s.status == "Liveness" and s.slots[0].progress == 6 and s.slots[0].heartbeat == 1006)
+    .expect(safe and s.term == "Cancelled" and s.remainingRun == 0 and
+      s.head.rows[s.head.rev - 1] == row("Stop", noKey, 9))
+  run Clock_heartbeat_run = begin("Clock", true).then(both).then(openSession(1006))
+    .expect(safe and s.status == "Applied" and s.slots[0].progress == 6 and s.slots[0].heartbeat == 1006)
     .then(nudge).expect(safe and s.claim == 2006)
   run Clock_delivery_clipped_run = clippedClock.then(poll(7006, "Nudge", false, false))
     .expect(safe and s.due == 8005 and s.remainingStep == 999 and s.claim == 7006)
@@ -855,15 +919,21 @@ module delivery {
   run Clock_step_before_run = clippedClock.then(poll(8004, "Nudge", false, false))
     .expect(safe and s.term == "None" and s.remainingStep == 1 and s.due == 8005)
   run Clock_step_equal_run = clippedClock.then(poll(8005, "Nudge", false, false))
-    .expect(safe and s.term == "Timeout" and s.remainingStep == 0)
+    .expect(safe and s.term == "None" and s.status == "Idle" and s.head.rev == 10 and s.remainingStep == 0)
+    .then(joinedTimeout(s.now)).expect(safe and s.term == "Timeout" and s.head.rev == 11 and s.remainingStep == 0)
   run Clock_step_after_run = clippedClock.then(poll(8006, "Nudge", false, false))
-    .expect(safe and s.term == "Timeout" and s.remainingStep == 0)
+    .expect(safe and s.term == "None" and s.status == "Idle" and s.head.rev == 10 and s.remainingStep == 0)
+    .then(joinedTimeout(s.now)).expect(safe and s.term == "Timeout" and s.head.rev == 11 and s.remainingStep == 0)
   run Clock_run_before_run = openClock.then(poll(19999, "Nudge", false, false))
     .expect(safe and s.term == "None" and s.remainingRun == 1 and s.due == 20000)
   run Clock_run_equal_run = openClock.then(poll(20000, "Nudge", false, false))
     .expect(safe and s.term == "Timeout" and s.remainingRun == 0)
   run Clock_run_after_run = openClock.then(poll(20001, "Nudge", false, false))
     .expect(safe and s.term == "Timeout" and s.remainingRun == 0)
+  run Clock_absent_session_run = begin("Clock", true).then(both)
+    .then(poll(2006, "Nudge", false, false))
+    .expect(safe and s.slots[0].session == "Absent" and s.head.n == 0 and
+      s.nextMode == "Rerun" and s.effect == "Stop_Attempt")
   run Clock_claim_before_run = claimTimeout.then(take(4005, "matching"))
     .expect(safe and s.effect == "Take" and s.pending == 1)
   run Clock_claim_equal_run = claimTimeout.then(take(4006, "matching"))

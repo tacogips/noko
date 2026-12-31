@@ -1,14 +1,14 @@
 module refill {
   import prefix.* from "./prefix"
 
-  type Slot = { index: int, key: Key, epoch: int, phase: str, engineId: int, lineUnits: int }
+  type Slot = { index: int, key: Key, epoch: int, phase: str, engineId: int, lineUnits: int, session: str }
   type Input = { op: str, slot: int, key: Key, at: int, value: int, mode: str,
     cost: str, route: int, session: int, teardown: bool, engineId: int,
     lane: str, size: int, width: int, limit: int, tamper: str }
   type State = {
     lane: str, mode: str, size: int, width: int, limit: int, cap: int,
     source: str, next: int, done: Set[int], dropped: Set[int], slots: List[Slot],
-    joined: bool, outputs: List[int], openedAt: int, openingRoom: int, batch: int,
+    joined: bool, joinActive: Key, joinRevision: int, outputs: List[int], openedAt: int, openingRoom: int, batch: int,
     head: Head, status: str, reason: str, term: str, reopens: int,
     launched: int, pending: int, reported: int, unreported: int, zero: int,
     activeUnits: int, retiredUnits: int, overflow: bool, suffix: Set[Key]
@@ -19,7 +19,7 @@ module refill {
   pure val maxU64 = 18446744073709551615
   pure def low(a: int, b: int): int = if (a < b) a else b
   pure def free(index: int): Slot =
-    { index: index, key: noKey, epoch: 0, phase: "empty", engineId: 0, lineUnits: 0 }
+    { index: index, key: noKey, epoch: 0, phase: "empty", engineId: 0, lineUnits: 0, session: "Absent" }
   pure def blank(op: str, at: int): Input =
     { op: op, slot: -1, key: noKey, at: at, value: 0, mode: "none", cost: "none",
       route: 0, session: 0, teardown: false, engineId: 0,
@@ -27,7 +27,7 @@ module refill {
   pure val fresh: State =
     { lane: "none", mode: "Normal", size: 3, width: 2, limit: 4, cap: 1,
       source: "empty", next: 0, done: Set(), dropped: Set(), slots: [free(0), free(1)],
-      joined: false, outputs: [], openedAt: 0, openingRoom: 0, batch: 0,
+      joined: false, joinActive: noKey, joinRevision: 0, outputs: [], openedAt: 0, openingRoom: 0, batch: 0,
       head: emptyHead, status: "Idle", reason: "None", term: "None", reopens: 0,
       launched: 0, pending: 0, reported: 0, unreported: 0, zero: 0,
       activeUnits: 0, retiredUnits: 0, overflow: false, suffix: Set() }
@@ -38,7 +38,7 @@ module refill {
     { ...x, head: selectCandidate(x.head, e, "candidate", true), status: "Prepared", reason: "None" }
   pure def settleRow(kind: str, t: Slot, at: int, cost: str, units: int): Row =
     { ...row(kind, t.key, at), epoch: t.epoch, engineId: t.engineId + 1,
-      route: 1, session: 1, teardown: kind != "Complete",
+      route: 1, teardown: kind != "Complete",
       usageId: if (cost == "unknown") 0 else t.engineId + 2, cost: cost, units: units }
   pure def stop(x: State, cause: str, at: int): State =
     { ...x, head: selectCandidate(x.head, row("Stop", noKey, at), "candidate", true), status: "Prepared",
@@ -81,7 +81,7 @@ module refill {
     val short = s.mode == "Normal" and boundary and schedulerRoom(s) < b
     val key = workerKey(s.next, 1)
     val idx = nextSlot(s)
-    val t = { ...free(idx), key: key, phase: "reserved" }
+    val t = { ...free(idx), key: key, phase: "reserved", engineId: 1 }
     val x = if (live(s) == s.width or (short and live(s) > 0))
       { ...s, status: "Idle", reason: "None" }
       else if (short) stop(s, "Step_Limit", at)
@@ -104,13 +104,14 @@ module refill {
     val t = s.slots[idx]
     val epoch = if (op == "Dispatch") s.head.rev + 1 else t.epoch
     val start = op == "Start"
-    val e = if (start) { ...startRow(t.key, at, epoch), engineId: t.engineId + 1 } else dispatchRow(t.key, at, epoch)
+    val operation = if (start) startRow(t.key, at, epoch) else dispatchRow(t.key, at, epoch)
+    val e = { ...operation, engineId: t.engineId + 1 }
     val q = reserve(s, e)
     all {
       s.term == "None",
       (op == "Dispatch" and t.phase == "reserved") or (op == "Start" and t.phase == "dispatched"),
       publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, epoch: epoch,
-        phase: if (start) "started" else "dispatched", engineId: if (start) e.engineId else t.engineId }),
+        phase: if (start) "started" else "dispatched", engineId: e.engineId }),
         launched: s.launched + (if (start) 1 else 0), pending: s.pending + (if (start) 1 else 0) },
         { ...blank(op, at), key: t.key, slot: idx })
     }
@@ -146,7 +147,7 @@ module refill {
     val retiredFits = fits(s.retiredUnits, t.lineUnits + unitsIn(e))
     val x = if (e.usageId > 0 and not(pairMatches(e, pairedUsage(e, tamper)))) reject(s, "Corrupt")
       else if (not(lineFits)) { ...reject(s, "Usage_Overflow"), status: "Invalid" }
-      else if (not(retiredFits)) { ...reject(s, "Retired_Add"), overflow: true }
+      else if (not(retiredFits)) reject(s, "Retired_Add")
       else {
         val q = closedCost(reserve(s, e), e)
         { ...q, slots: s.slots.replaceAt(idx, free(idx)), done: s.done.union(Set(t.key.item)),
@@ -166,14 +167,28 @@ module refill {
   action complete(idx: int, cost: str, units: int, at: int): bool =
     completeWith(idx, cost, units, at, "none")
 
+  action openSession(idx: int, at: int): bool = {
+    val t = s.slots[idx]
+    val e = { ...row("Heartbeat", t.key, at), epoch: t.epoch, engineId: t.engineId + 1,
+      route: 1, session: 1 }
+    val q = reserve(s, e)
+    all {
+      s.term == "None", t.phase == "started", t.session == "Absent",
+      s.head.rows.foldl(true, (ok, old) => ok and old.sample <= at),
+      publishStep({ ...q, slots: s.slots.replaceAt(idx,
+        { ...t, engineId: e.engineId, session: "Live_Conversational" }) },
+        { ...blank("Heartbeat", at), key: t.key, slot: idx, engineId: e.engineId, route: 1, session: 1 })
+    }
+  }
+
   action nudge(idx: int, at: int): bool = {
     val t = s.slots[idx]
     val verdict = debit(s.head, s.limit, s.cap, "Nudge", 1)
     val x = if (verdict == "Applied") reserve(s, { ...row("Nudge", t.key, at),
-      epoch: t.epoch, engineId: t.engineId + 1 })
+      epoch: t.epoch, engineId: t.engineId + 1, route: 1, session: 1 })
       else stop(s, "Step_Limit", at)
     all {
-      s.term == "None", s.head.n == 0, s.slots[idx].phase == "started",
+      s.term == "None", s.head.n == 0, t.phase == "started", t.session == "Live_Conversational",
       publishStep({ ...x, reason: verdict, slots: x.slots.replaceAt(idx,
         { ...t, engineId: t.engineId + (if (verdict == "Applied") 1 else 0) }) },
         { ...blank("Tick", at), slot: idx, key: t.key, mode: "Nudge" })
@@ -182,7 +197,7 @@ module refill {
 
   action receipt(idx: int, at: int): bool = {
     val t = s.slots[idx]
-    val e = { ...row("Nudge_Result", t.key, at), epoch: t.epoch, engineId: t.engineId + 1 }
+    val e = { ...row("Nudge_Result", t.key, at), epoch: t.epoch, engineId: t.engineId + 1, route: 1, session: 1 }
     val q = reserve(s, e)
     all {
       s.term == "None", s.slots[idx].phase == "started",
@@ -198,6 +213,8 @@ module refill {
     all {
       s.term == "None", s.slots[idx].phase == "started",
       t.key.attempt == 1,
+      (mode == "Rerun" and t.session == "Absent") or
+        (mode == "Handover" and t.session == "Live_Conversational" and countKey(s.head, "Nudge_Result", t.key) == 1),
       publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, phase: mode, engineId: t.engineId + 1 }) },
         { ...blank("Tick", at), slot: idx, key: t.key, mode: mode })
     }
@@ -228,16 +245,17 @@ module refill {
 
   action join(at: int): bool = {
     val key = joinKey(s)
-    val x = if (s.joined) reject(s, "Duplicate_Join")
-      else if (not(allDone(s))) { ...s, status: "Idle", reason: "None" }
+    val x = if (s.joined or not(allDone(s))) { ...s, status: "Idle", reason: "None" }
       else if (debit(s.head, s.limit, s.cap, "Reserve", 1) != "Applied")
         stop(s, "Step_Limit", at)
       else {
         val q = reserve(s, reserveRow(key, at))
-        { ...q, joined: true, outputs: range(0, s.size).foldl([], (a, i) => a.append(i)) }
+        { ...q, joined: true, joinActive: key, joinRevision: q.head.rev,
+          outputs: range(0, s.size).foldl([], (a, i) => a.append(i)) }
       }
     all {
       s.source == "done", s.term == "None",
+      (s.next == s.size or live(s) == s.width),
       publishStep(x, { ...blank("Join", at), key: key })
     }
   }
@@ -257,22 +275,38 @@ module refill {
     else if (e.kind == "Complete") a.exclude(Set(e.key))
     else if (e.kind == "Replace_Reserve") a.exclude(Set(e.key)).union(Set(workerKey(e.key.item, 2)))
     else a)
+  // Pure joins live in the scheduler's active set outside the worker cursor.
+  pure def selectedJoin(h: Head, initial: Key): Key =
+    h.rows.foldl(noKey, (k, e) =>
+      if ((e.kind == "Reserve" and e.key == initial) or
+        (e.kind == "Recover" and e.key.serial == initial.serial)) e.key else k)
+  pure def joinReservationRevision(h: Head, key: Key): int =
+    range(0, h.rev).foldl(0, (revision, i) => if (h.rows[i].key == key and
+      (h.rows[i].kind == "Reserve" or h.rows[i].kind == "Recover")) i + 1 else revision)
   pure def replay(x: State): State =
     { ...x, launched: countKind(x.head, "Start"), done: rowDone(x.head),
       next: x.head.rows.foldl(0, (a, e) => a + (if (e.kind == "Reserve" and e.key.item >= 0) 1 else 0)),
       joined: countKey(x.head, "Reserve", joinKey(x)) == 1,
+      joinActive: selectedJoin(x.head, joinKey(x)),
+      joinRevision: joinReservationRevision(x.head, selectedJoin(x.head, joinKey(x))),
       outputs: if (countKey(x.head, "Reserve", joinKey(x)) == 1) range(0, x.size) else [],
       pending: countKind(x.head, "Start") - totalSettled(x.head, "reported") - totalSettled(x.head, "absent") - x.suffix.size(),
       reported: totalSettled(x.head, "reported") + x.suffix.size(), unreported: totalSettled(x.head, "absent"),
       zero: x.head.rows.foldl(0, (a, e) => a + (if (e.cost == "reported" and e.units == 0) 1 else 0)),
-      activeUnits: x.slots.foldl(0, (a, t) => a + t.lineUnits),
-      retiredUnits: historySum(x.head) + 7 * x.suffix.size() - x.slots.foldl(0, (a, t) => a + t.lineUnits) }
+      activeUnits: x.slots.foldl(0, (a, t) => a + t.lineUnits) + 7 * x.suffix.size(),
+      retiredUnits: historySum(x.head) - x.slots.foldl(0, (a, t) => a + t.lineUnits) }
 
   action reopen(at: int): bool = {
     val q = replay(s)
+    val rotate = q.term == "None" and q.joinActive != noKey
+    val key = { ...q.joinActive, attempt: q.joinActive.attempt + 1 }
+    val x = if (rotate) {
+      val h = selectCandidate(q.head, row("Recover", key, at), "candidate", true)
+      { ...q, head: h, joinActive: key, joinRevision: h.rev }
+    } else q
     all {
       s.reopens < 2, live(s) == 0,
-      publishStep({ ...q, reopens: s.reopens + 1, status: "Reopened", reason: "None" }, blank("Reopen", at))
+      publishStep({ ...x, reopens: s.reopens + 1, status: "Reopened", reason: "None" }, blank("Reopen", at))
     }
   }
 
@@ -282,8 +316,11 @@ module refill {
     val x = if (op == "Complete") reject(s, "Stale")
       else if (exact) { ...s, status: "Idle", reason: "None" }
       else { ...s, status: "Conflict", reason: "Usage_Conflict" }
+    val lastId = s.head.rows.foldl(0, (last, e) =>
+      if (e.key == key and e.usageId > last) e.usageId
+      else if (e.key == key and e.engineId > last) e.engineId else last)
     all {
-      countKey(s.head, "Start", key) == 1,
+      countKey(s.head, "Start", key) == 1, id > lastId,
       publishStep(x, { ...blank(op, at), key: key, engineId: id, value: units, cost: "reported" })
     }
   }
@@ -299,6 +336,17 @@ module refill {
     s.joined == (countKey(s.head, "Reserve", joinKey(s)) == 1),
     countKey(s.head, "Reserve", joinKey(s)) <= 1,
     s.joined implies (allDone(s) and s.outputs == range(0, s.size)),
+    s.joinActive == selectedJoin(s.head, joinKey(s)),
+    s.joined == (s.joinActive != noKey),
+    s.joined implies (s.joinActive.serial == joinKey(s).serial and s.joinActive.item == -2 and
+      s.joinActive.attempt == 1 + countKind(s.head, "Recover") and
+      s.joinRevision == joinReservationRevision(s.head, s.joinActive)),
+    s.slots.foldl(true, (ok, t) => ok and
+      ((t.session == "Live_Conversational") == (countEpoch(s.head, "Heartbeat", t.key, t.epoch) == 1))),
+    s.head.rows.foldl(true, (ok, e) => ok and
+      (e.kind != "Heartbeat" or (countEpoch(s.head, "Dispatch", e.key, e.epoch) == 1 and e.route == 1 and e.session == 1)) and
+      (e.kind != "Nudge" or priorHeartbeat(s.head, e)) and
+      (e.kind != "Recover" or (e.key.item == -2 and e.issuedCount == 0 and e.epoch == 0))),
     s.done.forall(i => i >= 0 and i < s.next),
     s.term == "None" implies s.dropped == Set(),
     s.term != "None" implies s.dropped == historyLive(s.head).fold(Set(), (a, k) =>
@@ -319,7 +367,7 @@ module refill {
     s.head.rows.foldl(true, (ok, e) => ok and
       (e.kind != "Reserve" or countKey(s.head, "Reserve", e.key) == 1) and
       (e.kind != "Start" or countKey(s.head, "Start", e.key) == 1) and
-      (e.usageId == 0 or (e.engineId + 1 == e.usageId and e.route == 1 and e.session == 1)) and
+      (e.usageId == 0 or (e.engineId + 1 == e.usageId and e.route == 1 and e.session == 0)) and
       (e.kind != "Replace_Reserve" or (e.usageId > 0 and e.teardown)) and
       (e.usageId == 0 or countKey(s.head, "Start", e.key) == 1)),
   }
@@ -333,6 +381,7 @@ module refill {
     s.head.i == 3 and s.head.n == 1 and not(s.joined) and schedulerRoom(s) == 1
   def pair = s.reopens == 2 and s.reported == 2 and s.zero == 1 and
     s.retiredUnits == 7 and s.pending == 0 and s.outputs == [0, 1] and
+    s.head.rev == 14 and s.joinRevision == 14 and s.joinActive.attempt == 3 and
     s.head.rows.foldl([], (a, e) => if (e.cost == "reported") a.append(e.key.item) else a) == [1, 0]
   def neverPartial = not(partial)
   def neverLast = not(last)
@@ -389,7 +438,7 @@ module refill {
   action lastStep = all {
     s.lane == "Last", initialReady, s.next >= 2,
     any {
-      complete(1, "reported", 0, 10),
+      complete(1, "reported", 0, 10), openSession(0, 10),
       all { s.done == Set(1), issue(2006) },
       all { s.done == Set(1), nudge(0, 2006) },
     },
@@ -397,13 +446,13 @@ module refill {
   action insideStep = all {
     s.lane == "Inside", s.next == 1,
     any {
-      nudge(0, 2006), all { s.head.n == 1, issue(2007) },
+      openSession(0, 10), nudge(0, 2006), all { s.head.n == 1, issue(2007) },
     },
   }
   action capStep = all {
     s.lane == "Cap", initialReady, s.next == 2,
     any {
-      stall(0, "Rerun", 2006), nudge(1, 2009), receipt(1, 2010),
+      openSession(1, 10), stall(0, "Rerun", 2006), nudge(1, 2009), receipt(1, 2010),
       all { countKind(s.head, "Nudge_Result") == 1, stall(1, "Handover", 4010) },
       all { s.slots[0].phase != "started", s.slots[1].phase != "started", replace(0, 4011) },
       all { s.slots[0].phase != "started", s.slots[1].phase != "started", replace(1, 4011) },
@@ -415,6 +464,7 @@ module refill {
       all { s.next >= initialWorkers, issue(11) },
       all { s.width == 1 and s.next == 2, worker("Dispatch", 0, 12) },
       all { s.width == 1 and s.next == 2, worker("Start", 0, 13) },
+      all { s.width == 2 and s.done.size() == 0, openSession(0, 10) },
       all { s.width == 2 and initialReady and s.done.size() == 0, nudge(0, 2006) },
       receipt(0, 2007),
       all { s.next >= initialWorkers, complete(0, "reported", 7, 2010) },
@@ -430,8 +480,8 @@ module refill {
       { nondet tamper = pairTampering.oneOf() completeWith(0, "reported", 7, 10, tamper) },
       all { allDone(s), join(11) },
       all { s.joined, reopen(12) },
-      all { s.reopens == 2, late("Usage", workerKey(0, 1), 4, 7, 13) },
-      all { s.reopens == 2, late("Usage", workerKey(0, 1), 4, 8, 13) },
+      all { s.reopens == 2, late("Usage", workerKey(0, 1), 6, 7, 13) },
+      all { s.reopens == 2, late("Usage", workerKey(0, 1), 6, 8, 13) },
     },
   }
   action oldStep = all {
@@ -440,7 +490,7 @@ module refill {
       stall(0, "Rerun", 2006), replace(0, 2007),
       all { s.head.r == 1, worker("Dispatch", 0, 2008) },
       all { s.head.r == 1, worker("Start", 0, 2009) },
-      all { s.slots[0].key == workerKey(0, 2), late("Complete", workerKey(0, 1), 6, 0, 2010) },
+      all { s.slots[0].key == workerKey(0, 2) and s.slots[0].phase == "started", late("Complete", workerKey(0, 1), 9, 0, 2010) },
     },
   }
   action overflowStep = all {
@@ -454,13 +504,13 @@ module refill {
   action frozenUsage(idx: int, at: int): bool = {
     val t = s.slots[idx]
     val x = if (s.suffix.contains(t.key)) reject(s, "Corrupt")
-      else { ...s, suffix: s.suffix.union(Set(t.key)), retiredUnits: s.retiredUnits + 7,
+      else { ...s, suffix: s.suffix.union(Set(t.key)), activeUnits: s.activeUnits + 7,
         pending: s.pending - 1, reported: s.reported + 1, status: "Accounted", reason: "None" }
     all {
       s.term == "Cancelled", t.phase == "started", s.dropped.contains(t.key.item),
       s.suffix.size() == 0 or s.suffix.contains(t.key),
-      publishStep(x, { ...blank("Frozen_Usage", at), key: t.key, slot: idx, engineId: t.engineId + 2,
-        route: 1, session: 1, teardown: true, cost: "reported", value: 7 })
+      publishStep(x, { ...blank("Frozen_Usage", at), key: t.key, slot: idx, engineId: t.engineId + 1,
+        route: 1, teardown: true, cost: "reported", value: 7 })
     }
   }
   action suffixStep = all {
@@ -506,7 +556,8 @@ module refill {
 
   run Partial_join_once_run = begin("Partial", "Normal", 3, 2, 5).then(both).then(bDone)
     .then(third).then(thirdDone).then(aDone).then(join(2011)).expect(safe and s.joined)
-    .then(join(2011)).expect(safe and s.reason == "Duplicate_Join" and s.head.i == 5)
+    .then(join(2011)).expect(safe and s.status == "Idle" and s.reason == "None" and
+      s.head.i == 5 and s.head.rev == 16 and s.joinRevision == 16 and s.joinActive == joinKey(s))
 
   run Partial_short_run = begin("Partial", "Normal", 3, 2, 3).then(both).then(bDone)
     .then(issue(13)).expect(safe and s.status == "Idle" and s.next == 2)
@@ -530,15 +581,15 @@ module refill {
     .expect(safe and s.head.i == 5 and s.next == 4 and s.openingRoom == 3)
 
   run Last_run = begin("Last", "Normal", 3, 2, 4).then(both).then(bDone)
-    .then(nudge(0, 2006)).expect(safe and s.head.n == 1)
+    .then(openSession(0, 10).expect(safe)).then(nudge(0, 2006)).expect(safe and s.head.n == 1)
     .then(issue(2006)).expect(safe and last)
 
   run Last_issue_first_run = begin("Last", "Normal", 3, 2, 4).then(both).then(bDone)
-    .then(issue(2006)).expect(safe and s.head.i == 4)
+    .then(openSession(0, 10).expect(safe)).then(issue(2006)).expect(safe and s.head.i == 4)
     .then(nudge(0, 2006)).expect(safe and s.reason == "Root_Limit" and s.term == "Step_Limit" and s.head.n == 0)
 
   action inside(limit: int): bool = begin("Inside", "Normal", 2, 2, limit).then(seed).then(first)
-    .then(nudge(0, 2006).expect(safe and s.head.n == 1 and s.batch == 2 and s.openedAt == 0))
+    .then(openSession(0, 10).expect(safe)).then(nudge(0, 2006).expect(safe and s.head.n == 1 and s.batch == 2 and s.openedAt == 0))
   run Last_inside_group_run = inside(4).then(issue(2007))
     .expect(safe and s.next == 2 and s.head.i == 3 and s.openingRoom == 3 and s.openedAt == 0)
   run Last_inside_group_spent_run = inside(3).then(issue(2007))
@@ -546,7 +597,7 @@ module refill {
       s.reason == "Root_Limit" and s.term == "Step_Limit")
 
   action capRace = begin("Cap", "Normal", 2, 2, 6).then(both)
-    .then(stall(0, "Rerun", 2006).expect(safe))
+    .then(openSession(1, 10).expect(safe)).then(stall(0, "Rerun", 2006).expect(safe))
     .then(nudge(1, 2009).expect(safe)).then(receipt(1, 2010).expect(safe))
     .then(stall(1, "Handover", 4010).expect(safe))
   run Last_rerun_first_run = capRace.then(replace(0, 4011)).expect(safe and s.head.r == 1)
@@ -555,7 +606,7 @@ module refill {
     .then(replace(0, 4011)).expect(safe and s.reason == "Restart_Cap" and s.term == "Timeout" and s.head.r == 1)
 
   run Join_run = begin("Join", "Window", 2, 2, 4).then(both)
-    .then(nudge(0, 2006).expect(safe)).then(receipt(0, 2007).expect(safe))
+    .then(openSession(0, 10).expect(safe)).then(nudge(0, 2006).expect(safe)).then(receipt(0, 2007).expect(safe))
     .then(complete(1, "reported", 0, 2009).expect(safe)).then(aDone)
     .then(join(2011)).expect(safe and joinBlocked)
 
@@ -564,7 +615,7 @@ module refill {
   run Join_exact_run = begin("Join", "Window", 2, 2, 4).then(both).then(bDone).then(aDone)
     .then(join(2011)).expect(safe and s.joined and s.head.i == 4)
   run Join_surplus_run = begin("Join", "Window", 2, 2, 5).then(both)
-    .then(nudge(0, 2006).expect(safe)).then(receipt(0, 2007).expect(safe))
+    .then(openSession(0, 10).expect(safe)).then(nudge(0, 2006).expect(safe)).then(receipt(0, 2007).expect(safe))
     .then(complete(1, "reported", 0, 2009).expect(safe)).then(aDone)
     .then(join(2011)).expect(safe and s.joined and used(s.head) == 5)
   run Join_empty_run = begin("Join", "Window", 0, 1, 2).then(seed)
@@ -585,13 +636,19 @@ module refill {
   action twice = reopen(12).expect(safe and s.reopens == 1).then(reopen(12).expect(safe and s.reopens == 2))
   run Pair_run = pairStart.then(bDone).then(complete(0, "reported", 7, 10).expect(safe))
     .then(join(11).expect(safe)).then(twice).expect(safe and pair)
+  run Pair_reserved_join_recovery_run = pairStart.then(bDone).then(complete(0, "reported", 7, 10).expect(safe))
+    .then(join(11)).expect(safe and s.head.rev == 12 and s.joinActive == joinKey(s))
+    .then(reopen(12)).expect(safe and s.head.rev == 13 and s.joinRevision == 13 and
+      s.joinActive == { ...joinKey(s), attempt: 2 } and s.head.i == 4 and used(s.head) == 4 and live(s) == 0)
+    .then(join(12)).expect(safe and s.status == "Idle" and s.head.rev == 13 and s.joinActive.attempt == 2)
+    .then(reopen(12)).expect(safe and pair and used(s.head) == 4)
   run Pair_reverse_run = pairStart.then(complete(0, "reported", 7, 10).expect(safe)).then(bDone)
     .then(join(11).expect(safe)).then(twice)
     .expect(safe and s.reported == 2 and s.zero == 1 and s.retiredUnits == 7 and s.pending == 0 and s.outputs == [0, 1])
   run Pair_usage_duplicates_run = pairStart.then(bDone).then(complete(0, "reported", 7, 10).expect(safe))
     .then(join(11).expect(safe)).then(twice)
-    .then(late("Usage", workerKey(0, 1), 4, 7, 13)).expect(safe and s.status == "Idle")
-    .then(late("Usage", workerKey(0, 1), 4, 8, 13)).expect(safe and s.status == "Conflict" and s.reason == "Usage_Conflict")
+    .then(late("Usage", workerKey(0, 1), 6, 7, 13)).expect(safe and s.status == "Idle")
+    .then(late("Usage", workerKey(0, 1), 6, 8, 13)).expect(safe and s.status == "Conflict" and s.reason == "Usage_Conflict")
   action refusedPair(tamper: str): bool = completeWith(0, "reported", 7, 10, tamper)
     .expect(safe and s.reason == "Corrupt" and s.pending == 2 and s.head.rev == 9)
   run Pair_mismatched_delta_run = pairStart
@@ -601,20 +658,22 @@ module refill {
   run Pair_old_key_run = begin("Old", "Normal", 2, 2, 6).then(both)
     .then(stall(0, "Rerun", 2006).expect(safe)).then(replace(0, 2007).expect(safe))
     .then(worker("Dispatch", 0, 2008).expect(safe)).then(worker("Start", 0, 2009).expect(safe))
-    .then(late("Complete", workerKey(0, 1), 6, 0, 2010))
+    .then(late("Complete", workerKey(0, 1), 9, 0, 2010))
     .expect(safe and s.reason == "Stale" and s.unreported == 1 and s.pending == 2 and s.slots[0].key.attempt == 2)
   run Pair_retired_overflow_run = begin("Overflow", "Normal", 2, 2, 4).then(both)
     .then(complete(1, "reported", maxU64, 10).expect(safe and s.retiredUnits == maxU64))
     .then(complete(0, "reported", 1, 11))
-    .expect(safe and s.reason == "Retired_Add" and s.overflow and s.pending == 1 and s.retiredUnits == maxU64)
+    .expect(safe and s.status == "Refused" and s.reason == "Retired_Add" and not(s.overflow) and
+      s.pending == 1 and s.reported == 1 and s.retiredUnits == maxU64 and s.head.rev == 10)
   run Pair_unknown_pending_run = begin("Overflow", "Normal", 2, 2, 4).then(both)
     .then(complete(0, "unknown", 0, 11)).expect(safe and s.pending == 2 and s.reported == 0)
 
   run Pair_duplicate_suffix_run = begin("Suffix", "Window", 2, 2, 4).then(both)
     .then(cancel(10).expect(safe)).then(frozenUsage(0, 11))
-    .expect(safe and s.status == "Accounted" and s.pending == 1 and s.retiredUnits == 7)
+    .expect(safe and s.status == "Accounted" and s.pending == 1 and s.activeUnits == 7 and s.retiredUnits == 0)
     .then(frozenUsage(0, 11)).expect(safe and s.reason == "Corrupt").then(twice)
-    .expect(safe and s.term == "Cancelled" and s.suffix.size() == 1 and s.head.rev == 10)
+    .expect(safe and s.term == "Cancelled" and s.suffix.size() == 1 and s.head.rev == 10 and
+      s.activeUnits == 7 and s.retiredUnits == 0 and s.pending == 1 and s.reported == 1)
 
   action line = begin("Line", "Normal", 2, 2, 6).then(both)
     .then(stall(0, "Rerun", 2006).expect(safe)).then(replaceCost(0, 2007, "reported", maxU64))

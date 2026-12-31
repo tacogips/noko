@@ -19,7 +19,7 @@ module prefix {
   pure def dispatchRow(key: Key, sample: int, epoch: int): Row =
     { ...row("Dispatch", key, sample), epoch: epoch }
   pure def startRow(key: Key, sample: int, epoch: int): Row =
-    { ...row("Start", key, sample), epoch: epoch, engineId: 1 }
+    { ...row("Start", key, sample), epoch: epoch, engineId: 3 }
 
   pure val emptyHead: Head = { rev: 0, i: 0, n: 0, r: 0, rows: [] }
 
@@ -48,6 +48,11 @@ module prefix {
     h.rows.foldl(0, (a, e) => a + (if (e.kind == kind and e.key == key) 1 else 0))
   pure def countEpoch(h: Head, kind: str, key: Key, epoch: int): int =
     h.rows.foldl(0, (a, e) => a + (if (e.kind == kind and e.key == key and e.epoch == epoch) 1 else 0))
+
+  pure def priorHeartbeat(h: Head, claim: Row): bool =
+    h.rows.foldl(false, (found, e) => found or
+      (e.kind == "Heartbeat" and e.key == claim.key and e.epoch == claim.epoch and
+        e.engineId < claim.engineId))
 
   // The fold counts issued keys by row kind. Compare it to the live scalar
   // ledger and also to the independently recorded Reserve.issued_count sum.

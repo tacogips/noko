@@ -154,6 +154,69 @@ engine, failed retired add or overflow flag across lines. Include maxima
 8/254, 256, cap and nudge 32, attempts 33, invalid counts and saturated time
 in native boundary vectors. Representative model values never replace limits.
 
+### Native trace alignment
+
+* A selected Start leaves the watch session Absent. The Codex binding notice
+  selects a keyed Heartbeat in Watch_Meta at the current dispatch epoch.
+  This advances the engine request ID and heartbeat time and leaves the
+  output watermark and progress time unchanged. Delivery records this
+  notice as `Heartbeat` with `outcome = "session_open"`. The Epoch
+  ingress liveness probe remains a separate `watch_admit` call.
+  `Answer_run` and `Join_run` each select the notice before the Tick at
+  2006. `Clock_absent_session_run` exercises the same stall with the
+  session still Absent and requires a rerun stop with zero nudge debit.
+  Compare the underlying selected metadata and the proposed engine effect.
+* A duplicate join claim at the scheduler seam is another Reserve request.
+  `Partial_join_once_run` requires Idle, the same selected head and one
+  charge. The pure join remains an active Reserved key even with an empty
+  worker cursor. `Pair_run` and `Pair_reserved_join_recovery_run` require
+  a selected Recover row on each reopen, stable ticket serial and ordered
+  outputs, fresh attempt, new reservation revision, zero dispatch epoch
+  and no scheduler or watch debit. In native replay the Recover record has
+  the rotated key in `issued[0]`. Its issued count describes the recovery
+  wave. The model's `issuedCount` records the scheduler debit and is zero
+  on that row. Model journal revisions and positive dispatch epochs count
+  from the header at zero. Native journal revisions count from one, and
+  modeled attempt numbers represent per-ticket generations. Engine IDs
+  are per-line request IDs, with initialization at one and the initial
+  Claim and Start at two and three.
+* Delivery Tick first arbitrates against the scheduler. Cancellation
+  selects Stop(Cancel). Clock loss selects Stop(Clock_Lost) with time pinned
+  at the previous selected sample. When both hold, Cancel wins and the
+  time remains pinned. A regressed reading or run expiry with a valid clock
+  selects Poll/Timeout at the supplied sample. A step expiry blocks the
+  engine Tick. The equal and after cases require a separate joined definite
+  Timeout completion and its absence-of-cost receipt. A scheduler terminal
+  row maps to the host's `Committed`, including when the engine did not run.
+  Before the check, at a step expiry, or with an outstanding delivery, the
+  no-row Tick leaves the host wake schedule alone. An engine Idle Tick can
+  report a shorter delay hint while the host schedules another full check.
+* Select separates the candidate from the selected head. A staged Tick and
+  digest read select zero rows. Lost acknowledgement returns host
+  `Unknown` with store reason `Unknown_Commit` and invalidates the cursor.
+  On the successor branch the nudge debit is durable and the caller has no
+  send authority. On the predecessor branch the debit remains absent.
+  Inspect the selected prefix on both reads and rebuild with a fresh cursor.
+  An open dispatch makes the first mandatory Recover select Ambiguous and
+  the next reopen observes the frozen head. The before-selection cancellation
+  branch selects the cancellation row against the predecessor.
+* Usage paired with a selected Complete or Stop_Confirmed carries the same
+  unbound session scalar as the joined decision. A refused retired addition
+  leaves both the selected totals and the overflow flag unchanged. A selected
+  active plus retired aggregate can still report overflow. A frozen suffix
+  settles a retained outstanding line, so its cost remains in the active-line
+  aggregate through readback and both reopens. Its engine Usage ID is the
+  next ID on that line. Test a duplicate physical suffix as a corrupt read.
+
+The existing public Delivery runner needs separate dispatch for the session
+notice and the ingress probe, scheduler priority before engine Tick, and the
+private delivery, evidence-ring and selection operations. The Refill runner
+needs to dispatch Heartbeat and distinguish the Watch_Meta engine operation
+in its row comparison. It also needs to refresh the active key map after
+Recover and decode the rotated key from the record's issued array. The
+retired-line fresh-ID Usage cases exercise the recovery engine's historical
+decision. The host has retired that line by the time Pair reopens.
+
 ## Phase 2 — after proof acceptance
 
 * Add `tests/watchproof/replay/main.odin`. Decode inputs only. Compile the
