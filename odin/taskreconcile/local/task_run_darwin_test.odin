@@ -452,3 +452,370 @@ run_store_rechecks_tree_scope_placement_and_budget :: proc(t: ^testing.T) {
 	_, admitted := run_admit(database, prepared, NOW)
 	testing.expect_value(t, admitted, "")
 }
+
+@(private = "file")
+policy_fixture_task :: proc(t: ^testing.T, db: string, guard_patch, completion: string) {
+	writer := Db{allocator = context.allocator}
+	defer db_close(&writer)
+	testing.expect(t, db_open(&writer, db, OPEN_READWRITE))
+	testing.expect(t, run(&writer, `UPDATE work_tasks SET payload_json=json_patch(payload_json,
+		json_object('intentId','i','dependsOn',json('[]'),'title','fixture','instruction','fixture',
+		'guard',json_patch(json('{"onViolation":"fail","lease":{"ttlMs":60000,"heartbeatMs":15000}}'),json(?1)),
+		'completion',json(?2),'director',json('{"deterministic":{
+			"rerunOnAdapterFailure":false,"rerunOnNodeTimeout":false,"rerunOnInactivity":false,"recoverOnGateRejection":false,"handoverOnInactivity":false},
+			"humanEscalation":{"escalateOnGuardViolation":true}}'),
+		'trigger',json('{"kind":"manual"}'))) WHERE id='done'`, {guard_patch, completion}, 1), writer.failed)
+}
+
+@(private = "file")
+PLAIN_COMPLETION :: `{"gates":[],"verification":[],"acceptance":[],"requiresHumanAccept":false}`
+@(private = "file")
+HUMAN_COMPLETION :: `{"gates":[],"verification":[],"acceptance":[],"requiresHumanAccept":true}`
+
+@(private = "file")
+policy_record_prefix :: proc(t: ^testing.T, db: string, owner: Run_Owner, at: tr.Instant, execution := "first") {
+	payload, allocation := strings.concatenate({`{"executionId":"`, execution,
+		`","backend":"local","stepId":"one","status":"completed","acceptedOutput":{"value":1}}`})
+	if !testing.expect(t, allocation == nil) {return}
+	testing.expect_value(t, run_record(db, owner, {session = owner.session, status = .Running, payload = payload}, at), "")
+}
+
+@(private = "file")
+policy_complete :: proc(t: ^testing.T, db: string, owner: Run_Owner, at: tr.Instant) -> Run_Receipt {
+	testing.expect_value(t, run_mark_stopped(db, owner, at), "")
+	record := Run_Record{session = owner.session, status = .Completed}
+	receipt, failure, refusal := run_settle(db, owner, at, final_record = &record)
+	testing.expect_value(t, failure, "")
+	testing.expect_value(t, refusal, tc.Run_Refusal.None)
+	return receipt
+}
+
+@(test)
+run_policy_spent_attempt_and_measured_zero_tokens :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+	f := fixture_open(t)
+	defer fixture_close(f)
+	db := f.database
+	policy_fixture_task(t, db, `{"budget":{"maxAttempts":1,"maxTotalTokens":1,"maxProposals":1}}`, HUMAN_COMPLETION)
+
+	start := request(t, db, "done", "first", TTL_NANOS)
+	owner, failure := run_admit(db, start, NOW)
+	if !testing.expect(t, failure == "", failure) {return}
+	testing.expect(t, owner.policy.active)
+	competing := request(t, db, "done", "competing", TTL_NANOS)
+	competing.expected_version = 2
+	_, competing_failure := run_admit(db, competing, NOW)
+	testing.expect(t, competing_failure != "")
+	deliver_fixture(t, db, owner, NOW)
+	policy_record_prefix(t, db, owner, NOW)
+	receipt := policy_complete(t, db, owner, NOW)
+	testing.expect_value(t, receipt.status, tc.Session_Status.Completed)
+	testing.expect_value(t, receipt.task_state, "needsDecision")
+	testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_attempts WHERE
+		json_extract(payload_json,'$.outcome.costs[0].totalTokens') IS 0`), 1)
+	testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_evidence
+		WHERE json_extract(payload_json,'$.kind') IS 'guardEvidenceUnavailable'`), 0)
+	testing.expect_value(t, decide_task(db, {task = "done", principal = "operator", decision_id = "rerun-policy",
+		expected = 3, choice = .Rerun}, NOW), "")
+	before := settlement_rows(t, db)
+	rerun := request(t, db, "done", "second", TTL_NANOS)
+	rerun.expected_version = 4
+	refused, exhausted := run_admit(db, rerun, NOW)
+	testing.expect_value(t, refused.ticket, 0)
+	testing.expect_value(t, exhausted, "task guard exhausted")
+	testing.expect_value(t, settlement_rows(t, db), before)
+	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_attempts"), 1)
+}
+
+@(test)
+run_policy_report_gate_order_and_store_reopen :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+
+	for fixture in ([]struct{second, third, task_state: string, ambiguous: bool}{
+		{"accepted", "accepted", "succeeded", false},
+		{"accepted", "rejected", "needsDecision", false},
+		{"accepted", "accepted", "needsDecision", true},
+	}) {
+		f := fixture_open(t)
+		defer fixture_close(f)
+		db := f.database
+		policy_fixture_task(t, db, "{}", `{"gates":[
+			{"id":"a","stepId":"one","required":true},{"id":"b","stepId":"one","required":true}],
+			"verification":[],"acceptance":[],"requiresHumanAccept":false}`)
+		owner, failure := run_admit(db, request(t, db, "done", "projection", TTL_NANOS), NOW)
+		if !testing.expect(t, failure == "", failure) {return}
+		deliver_fixture(t, db, owner, NOW)
+		policy_record_prefix(t, db, owner, NOW)
+		if fixture.ambiguous {policy_record_prefix(t, db, owner, NOW)}
+		{
+			writer := Db{allocator = context.allocator}
+			defer db_close(&writer)
+			testing.expect(t, db_open(&writer, db, OPEN_READWRITE))
+			for evidence in ([][3]string{{"z-first", "a", "rejected"}, {"y-second", "b", fixture.second}, {"a-last", "a", fixture.third}}) {
+				testing.expect(t, run(&writer, `INSERT INTO work_evidence VALUES(?1,?2,?3,
+					json_object('kind','gate','payload',json_object('gateId',?4,'stepId','one',
+					'stepExecutionId','first','decision',?5,'blockingFindingCount',0)))`,
+					{evidence[0], owner.task, owner.session, evidence[1], evidence[2]}, 1), writer.failed)
+			}
+		}
+		receipt := policy_complete(t, db, owner, NOW)
+		testing.expect_value(t, receipt.task_state, fixture.task_state)
+		testing.expect_value(t, receipt.status, tc.Session_Status.Completed)
+		testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_evidence WHERE json_extract(payload_json,'$.kind')='gate'`), 3)
+		testing.expect_value(t, integer(t, db, `SELECT json_array_length(payload_json,'$.outcome.gateResults') FROM work_attempts`),
+			0 if fixture.ambiguous else 3)
+		if !fixture.ambiguous {
+			testing.expect_value(t, integer(t, db, `SELECT
+				json_extract(payload_json,'$.outcome.gateResults[0].decision')='rejected'
+				AND json_extract(payload_json,'$.outcome.gateResults[1].gateId')='b'
+				AND json_extract(payload_json,'$.outcome.gateResults[2].gateId')='a' FROM work_attempts`), 1)
+		}
+		if fixture.task_state == "needsDecision" {
+			before := settlement_rows(t, db)
+			testing.expect_value(t, decide_task(db, {task = "done", principal = "operator", decision_id = "gate-consent",
+				expected = 3, choice = .Accept}, NOW), "completion is not satisfied")
+			testing.expect_value(t, settlement_rows(t, db), before)
+		}
+	}
+}
+
+@(test)
+run_policy_live_wall_stop_is_atomic_with_prefix_and_stop_decision :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+	f := fixture_open(t)
+	defer fixture_close(f)
+	db := f.database
+	policy_fixture_task(t, db, `{"onViolation":"askDirector","budget":{"maxWallClockMs":50}}`, PLAIN_COMPLETION)
+	owner, failure := run_admit(db, request(t, db, "done", "interrupt", TTL_NANOS), NOW)
+	if !testing.expect(t, failure == "", failure) {return}
+	deliver_fixture(t, db, owner, NOW)
+	policy_record_prefix(t, db, owner, NOW)
+	early, early_error, _ := run_guard_checkpoint(db, owner, {ordinal = 1, wall_ms = {known = true, value = 49}},
+		later(NOW, 49 * tc.NANOS_PER_MILLI))
+	testing.expect_value(t, early_error, "")
+	testing.expect(t, !early.interrupt)
+	at := later(NOW, 50 * tc.NANOS_PER_MILLI)
+	late := Run_Record{session = owner.session, status = .Running,
+		payload = `{"executionId":"late","stepId":"one","backend":"local","status":"completed"}`}
+	observation, checkpoint_error, _ := run_guard_checkpoint(db, owner,
+		{ordinal = 1, wall_ms = {known = true, value = 50}}, at, record = &late)
+	if !testing.expect(t, checkpoint_error == "" && observation.interrupt, checkpoint_error) {return}
+	testing.expect_value(t, run_mark_stopped(db, owner, at), "")
+	prefix := settlement_rows(t, db)
+	stale := observation
+	stale.progress.ordinal = 0
+	receipt, stale_error, _ := run_settle(db, owner, at, guard = &stale)
+	testing.expect(t, stale_error != "" && receipt == {})
+	testing.expect_value(t, settlement_rows(t, db), prefix)
+	execute_one(t, db, "CREATE TRIGGER refuse_guard BEFORE UPDATE ON work_tasks WHEN NEW.state='failed' BEGIN SELECT RAISE(ABORT,'guard rollback'); END")
+	receipt, aborted, _ := run_settle(db, owner, at, guard = &observation)
+	testing.expect(t, aborted != "" && receipt == {})
+	testing.expect_value(t, settlement_rows(t, db), prefix)
+	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_decisions WHERE json_extract(payload_json,'$.kind.kind')='stop'"), 0)
+	execute_one(t, db, "DROP TRIGGER refuse_guard")
+	receipt, failure, _ = run_settle(db, owner, at, guard = &observation)
+	if !testing.expect(t, failure == "", failure) {return}
+	testing.expect_value(t, receipt.status, tc.Session_Status.Failed)
+	testing.expect_value(t, receipt.failure, "budgetExceeded")
+	testing.expect_value(t, receipt.task_state, "failed")
+	testing.expect_value(t, tc.run_exit_code(receipt.status, receipt.failure, false, false, false), 1)
+	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM workflow_runtime_executions"), 1)
+	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_leases WHERE state='released' AND credential_digest IS NULL"), 1)
+	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM workflow_session_claims WHERE phase='released'"), 1)
+	testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_decisions d JOIN work_evidence e
+		ON e.id=json_extract(d.payload_json,'$.caused_by[0]')
+		WHERE d.id='decision-report-attempt-interrupt' AND json_extract(d.payload_json,'$.producer')='system'
+		AND json_extract(d.payload_json,'$.kind.kind')='stop' AND json_array_length(d.payload_json,'$.caused_by')=1
+		AND json_extract(e.payload_json,'$.code')='wallClockBudget'`), 1)
+	testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_evidence
+		WHERE json_extract(payload_json,'$.kind') IN ('ownerLoss','leaseLost')`), 0)
+	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_pending_reservations"), 0)
+	before := settlement_rows(t, db)
+	receipt, repeated, _ := run_settle(db, owner, at, guard = &observation)
+	testing.expect(t, repeated != "" && receipt == {})
+	testing.expect_value(t, settlement_rows(t, db), before)
+}
+
+@(test)
+run_policy_warn_retained_after_progress_and_renewal :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+	f := fixture_open(t)
+	defer fixture_close(f)
+	db := f.database
+	policy_fixture_task(t, db, `{"onViolation":"warn","inactivity":{"stallTimeoutMs":50,"monitorIntervalMs":10,
+		"heartbeatBackends":["local"]}}`, PLAIN_COMPLETION)
+	owner, failure := run_admit(db, request(t, db, "done", "warn", TTL_NANOS), NOW)
+	if !testing.expect(t, failure == "", failure) {return}
+	deliver_fixture(t, db, owner, NOW)
+	policy_record_prefix(t, db, owner, NOW)
+	at := later(NOW, 50 * tc.NANOS_PER_MILLI)
+	testing.expect_value(t, run_renew(db, owner, TTL_NANOS, at), "")
+	sample := Run_Guard_Measurement{ordinal = 1, idle_ms = {known = true, value = 50}}
+	for _ in 0 ..< 2 {
+		observed, problem, _ := run_guard_checkpoint(db, owner, sample, at)
+		testing.expect_value(t, problem, "")
+		testing.expect(t, !observed.interrupt)
+	}
+	policy_record_prefix(t, db, owner, at, "second")
+	_, old_sample, _ := run_guard_checkpoint(db, owner, sample, at)
+	testing.expect(t, old_sample != "")
+	receipt := policy_complete(t, db, owner, at)
+	testing.expect_value(t, receipt.status, tc.Session_Status.Completed)
+	testing.expect_value(t, receipt.task_state, "needsDecision")
+	testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_evidence
+		WHERE json_extract(payload_json,'$.code') IS 'inactivity' AND json_extract(payload_json,'$.progressOrdinal') IS 1`), 1)
+	testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_decisions"), 1)
+	testing.expect_value(t, decide_task(db, {task = "done", principal = "operator", decision_id = "warn-consent",
+		expected = 3, choice = .Accept}, at), "completion is not satisfied")
+}
+
+@(test)
+run_policy_convergence_only_rerun_counts_every_judgment :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+
+	for visits in 0 ..< 3 {
+		f := fixture_open(t)
+		defer fixture_close(f)
+		db := f.database
+		policy_fixture_task(t, db, `{"onViolation":"warn","convergence":{"maxGateVisits":1}}`, HUMAN_COMPLETION)
+		owner, failure := run_admit(db, request(t, db, "done", "converge", TTL_NANOS), NOW)
+		if !testing.expect(t, failure == "", failure) {return}
+		deliver_fixture(t, db, owner, NOW)
+		policy_record_prefix(t, db, owner, NOW)
+		{
+			writer := Db{allocator = context.allocator}
+			defer db_close(&writer)
+			testing.expect(t, db_open(&writer, db, OPEN_READWRITE))
+			for judgment in 0 ..< visits {
+				testing.expect(t, run(&writer, `INSERT INTO work_evidence VALUES('fixture-gate-'||?1,?2,?3,
+					json_object('kind','gate','payload',json_object('gateId','g','stepId','one','stepExecutionId','first',
+					'decision',?4,'blockingFindingCount',0)))`, {i64(judgment), owner.task, owner.session,
+					"accepted" if judgment == 0 else "rejected"}, 1), writer.failed)
+			}
+		}
+		settled := policy_complete(t, db, owner, NOW)
+		testing.expect_value(t, settled.task_state, "needsDecision")
+		testing.expect_value(t, decide_task(db, {task = "done", principal = "operator", decision_id = "convergence-rerun",
+			expected = 3, choice = .Rerun}, NOW), "")
+		before := settlement_rows(t, db)
+		next := request(t, db, "done", "converge-next", TTL_NANOS)
+		next.expected_version = 4
+		rerun, message := run_admit(db, next, NOW)
+		switch visits {
+		case 0:
+			testing.expect_value(t, message, "task guard evidence unavailable")
+		case 1:
+			testing.expect_value(t, message, "")
+			testing.expect_value(t, rerun.generation, 2)
+		case 2:
+			testing.expect_value(t, message, "task guard exhausted")
+		}
+		if visits != 1 {testing.expect_value(t, settlement_rows(t, db), before)}
+	}
+}
+
+@(test)
+run_policy_queue_interruption_and_report_have_distinct_session_status :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+
+	for queue in ([]bool{true, false}) {
+		f := fixture_open(t)
+		defer fixture_close(f)
+		db := f.database
+		policy_fixture_task(t, db, `{"onViolation":"warn","budget":{"maxWallClockMs":50}}`, PLAIN_COMPLETION)
+		owner, failure := run_admit(db, request(t, db, "done", "status", TTL_NANOS), NOW)
+		if !testing.expect(t, failure == "", failure) {return}
+		at := later(NOW, 50 * tc.NANOS_PER_MILLI)
+		receipt: Run_Receipt
+		if queue {
+			deliver_fixture(t, db, owner, at)
+			observed, stopped, _ := run_guard_checkpoint(db, owner, {wall_ms = {known = true, value = 50}}, at)
+			if !testing.expect(t, stopped == "" && observed.interrupt, stopped) {return}
+			testing.expect_value(t, run_mark_stopped(db, owner, at), "")
+			receipt, failure, _ = run_settle(db, owner, at, guard = &observed)
+			testing.expect_value(t, failure, "")
+			testing.expect_value(t, receipt.status, tc.Session_Status.Failed)
+			testing.expect_value(t, receipt.failure, "budgetExceeded")
+			testing.expect_value(t, integer(t, db, "SELECT count(*) FROM workflow_runtime_executions"), 0)
+		} else {
+			deliver_fixture(t, db, owner, NOW)
+			policy_record_prefix(t, db, owner, NOW)
+			receipt = policy_complete(t, db, owner, at)
+			testing.expect_value(t, receipt.status, tc.Session_Status.Completed)
+			testing.expect_value(t, receipt.failure, "")
+			testing.expect_value(t, integer(t, db, "SELECT count(*) FROM workflow_runtime_executions"), 1)
+		}
+		testing.expect_value(t, receipt.task_state, "failed")
+		testing.expect_value(t, tc.run_exit_code(receipt.status, receipt.failure, false, false, false), 1 if queue else 0)
+		testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_decisions WHERE json_extract(payload_json,'$.kind.kind')='stop'"), 1)
+	}
+}
+
+@(test)
+run_policy_live_inactivity_checks_lease_cancel_and_ask_director :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil) {return}
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+	for mode in ([]string{"askDirector", "cancel", "expired"}) {
+		f := fixture_open(t)
+		defer fixture_close(f)
+		db := f.database
+		policy_fixture_task(t, db, `{"onViolation":"askDirector","inactivity":{"stallTimeoutMs":50,"monitorIntervalMs":10,
+			"heartbeatBackends":["local"]}}`, PLAIN_COMPLETION)
+		owner, failure := run_admit(db, request(t, db, "done", "decision", TTL_NANOS), NOW)
+		if !testing.expect(t, failure == "", failure) {return}
+		deliver_fixture(t, db, owner, NOW)
+		testing.expect_value(t, run_record(db, owner, {session = owner.session, status = .Running}, NOW), "")
+		testing.expect_value(t, run_child(db, owner, "child", owner.session, "w", NOW), "")
+		testing.expect_value(t, run_record(db, owner, {session = "child", status = .Running,
+			payload = `{"executionId":"child-first","stepId":"one","backend":"local","status":"completed"}`}, NOW), "")
+		at := later(NOW, 50 * tc.NANOS_PER_MILLI)
+		observed, stopped, _ := run_guard_checkpoint(db, owner, {ordinal = 1, idle_ms = {known = true, value = 50}}, at)
+		if !testing.expect(t, stopped == "" && observed.interrupt, stopped) {return}
+		testing.expect_value(t, run_mark_stopped(db, owner, at), "")
+		want := tc.Run_Refusal.None
+		switch mode {
+		case "cancel":
+			execute_one(t, db, "INSERT INTO work_cancellations VALUES('session-decision',1,0,'cancel')")
+			want = .Cancellation_Pending
+		case "expired":
+			at = later(NOW, TTL_NANOS)
+			want = .Lease_Lost
+		}
+		receipt, failure, refusal := run_settle(db, owner, at, guard = &observed)
+		testing.expect_value(t, refusal, want)
+		if want == .None {
+			testing.expect_value(t, failure, "")
+			testing.expect_value(t, receipt.status, tc.Session_Status.Failed)
+			testing.expect_value(t, receipt.failure, "stalled")
+			testing.expect_value(t, receipt.task_state, "needsDecision")
+			testing.expect_value(t, integer(t, db, `SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id='child'
+				AND json_extract(header_json,'$.status')='cancelled'`), 1)
+		} else {
+			testing.expect(t, failure != "" && receipt == {})
+			testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_leases WHERE state='active'"), 1)
+			testing.expect_value(t, integer(t, db, `SELECT count(*) FROM work_evidence WHERE json_extract(payload_json,'$.kind')='sessionOutcome'`), 0)
+		}
+		testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_decisions WHERE json_extract(payload_json,'$.kind.kind')='stop'"), 0)
+		testing.expect_value(t, integer(t, db, "SELECT count(*) FROM work_pending_reservations"), 0)
+	}
+}
