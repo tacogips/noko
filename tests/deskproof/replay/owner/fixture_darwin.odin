@@ -285,19 +285,33 @@ select_profile :: proc(s: Site, f: ^Fixture, arg: int) -> (result: Result, succe
 selection_callback :: proc(_: rawptr) -> bool {return true}
 
 @(private)
+Client_Custody :: struct {
+	root, run, serial: app.Desktop_Pin,
+	dir: i64,
+}
+
+@(private)
 Native_History :: struct {
 	files: [4]Snapshot,
 	service: Native_Service,
-	selected: app.Desktop_Stamp,
+	selected, captured: app.Desktop_Stamp,
 	claim, ack, decoded: Native_Record,
 	generation: u64,
 	frozen, submission, submitted: Native_Record,
+	frozen_image: Image,
+	client: Client_Custody,
+	projection: Projection,
 	frozen_stamp, named_stamp: Stamp,
 	lock_pins: [2]app.Desktop_Pin,
 	identities: [2]Identity,
 	epoch, who, lock, challenge, submitted_at: u64,
 	deadline, expired_at: i64,
-	expired, retired, exited, fault, logical_read: bool,
+	service_fd: i64,
+	profiles: app.Desktop_Pin,
+	incarnation: [32]u8,
+	stage: u8,
+	decode: Native_File,
+	expired, retired, exited, fault, logical_read, logical_terminal, materialized, stopped: bool,
 }
 
 @(private)
@@ -329,6 +343,10 @@ verify_stop_files :: proc(n: ^Native_Row, run: posix.FD) -> string {
 	}
 	if !verify_lock_witness(run, "app.lock", n.lock, n.lock_result) {return "owner.app.lock.custody"}
 	if !verify_lock_witness(run, "open.lock", n.serial, n.serial_result) {return "owner.open.lock.custody"}
+	if n.frozen != {} && n.frozen.lock != n.lock {
+		old, old_pinned := lock_stat(run, "deskproof-old.lock")
+		if !old_pinned || old != n.frozen.lock {return "owner.app.lock.prior_pin"}
+	}
 	if n.witness_fd < 0 || n.witness_fd > i64(max(i32)) || n.service_fd < -1 || n.service_fd > i64(max(i32)) ||
 	   n.client_fd < -1 || n.client_fd > i64(max(i32)) || n.witness_fd == n.service_fd ||
 	   n.witness_fd == n.client_fd || (n.client_fd >= 0 && n.client_fd == n.service_fd) ||
@@ -673,6 +691,12 @@ verify_native_event :: proc(n: ^Native_Row, h: ^Native_History, input: Input, ef
 	}
 	observed, known := wire_request(h, record)
 	echoed, echo_known := wire_request(h, echo)
+	if input.op == .read {
+		if !known || observed != effect.input {return "last.input"}
+		if result != effect.result {return "last.result"}
+		if !echo_known || echoed != effect.echoed {return "last.echoed"}
+		if called != effect.called {return "last.called"}
+	}
 	if !known || !echo_known || observed != effect.input || echoed != effect.echoed ||
 	   result != effect.result || called != effect.called {return "owner.event.native"}
 	return ""
@@ -707,9 +731,119 @@ wire_stamp :: proc(h: ^Native_History, r: Native_Record) -> (Stamp, bool) {
 }
 
 @(private)
+verify_native_submit :: proc(n: ^Native_Row, h: ^Native_History, fault: int) -> string {
+	image := open_image(h.frozen_image, 0, n.deadline)
+	original := packet_record(image)
+	if h.submission != {} && original != h.submission || n.submission != original {
+		return "owner.submit.continuity"
+	}
+	queued := open_image(h.frozen_image, fault, n.deadline)
+	w := n.fixture_submit
+	if h.frozen == {} || n.deadline <= 0 || !w.result || w.arg.dir != n.witness_fd ||
+	   h.files[3].status != .Missing || n.files[3].status != .Present ||
+	   w.image != queued || n.files[3].image != queued {
+		return "owner.submit.image"
+	}
+	expected := packet_record(queued)
+	if n.submitted != expected || w.value != expected || n.submitted_at != h.epoch {
+		return "owner.submit.fault_operand"
+	}
+	return ""
+}
+
+@(private)
+verify_client_custody :: proc(n: ^Native_Row, h: ^Native_History) -> string {
+	if n.client_fd < 0 || n.client_fd != h.client.dir || n.root != h.client.root || n.run != h.client.run {
+		return "owner.client.directory"
+	}
+	if n.serial != h.client.serial || n.serial_result != .Contended {return "owner.client.serial"}
+	return ""
+}
+
+@(private)
+verify_physical_read :: proc(n: ^Native_Row, h: ^Native_History, nonce: int) -> string {
+	if n.files != h.files {return "owner.client.files"}
+	if n.frozen != h.frozen || n.submission != h.submission || n.submitted != h.submitted ||
+	   n.submitted_at != h.submitted_at || h.submission == {} {
+		return "owner.client.submission"
+	}
+	if n.expired != h.expired || n.expired_at != h.expired_at || n.deadline != h.deadline ||
+	   h.deadline <= 0 || h.submission.expiry != h.deadline {return "owner.client.deadline"}
+	if n.service != h.service || n.service_fd != h.service_fd || n.selected != h.selected ||
+	   n.captured != h.captured || n.generation != h.generation || n.stopped != h.stopped ||
+	   n.incarnation != h.incarnation || n.profiles != h.profiles || n.materialized != h.materialized ||
+	   n.claim != h.claim || n.ack != h.ack || n.decoded != h.decoded ||
+	   n.stage != h.stage || n.decode != h.decode ||
+	   n.retired != h.retired || n.exited != h.exited || n.last_fault != h.fault {
+		return "owner.client.state"
+	}
+	held := h.who != 0
+	if n.lock_result != (.Contended if held else .Acquired) {return "owner.client.app_lock.custody"}
+	reply := h.files[2]
+	original := open_image(h.frozen_image, 0, h.deadline)
+	original[7] = 3
+	if reply.status != .Present || reply.image != original {return "owner.client.reply_witness"}
+
+	// Use the independently sampled files and custody to prescribe the entire
+	// path. A different short circuit can produce the same terminal word.
+	trial := &n.client
+	live := !h.expired
+	chain := live && h.frozen.lock == n.lock
+	read_ready := chain && held
+	ready := h.files[0]
+	record := packet_record(ready.image) if ready.status == .Present else Native_Record{}
+	eligible := read_ready && ready.status == .Present &&
+		record.stamp.root == h.client.root && record.lock == h.frozen.lock
+	bound := eligible && record.stamp == h.submission.stamp && record.incarnation == h.submission.incarnation
+	request := h.submission
+	request.nonce[0] = u8(nonce)
+	exact := bound && packet_record(reply.image) == request
+	result := Result.Refused
+	if exact {result = .Attached}
+	else if read_ready && (!eligible || bound) {result = .Waiting}
+	expected := [Client_Site]bool{
+		.Deadline = true, .Chain = live, .App_Lock = chain, .Serial_Lock = false, .Pin = read_ready, .Submit = false,
+		.Ready = read_ready, .Reply = bound, .Echo_Live = exact,
+		.Confirm_Ready = exact, .Confirm_Chain = exact, .Confirm_Live = exact,
+	}
+	fields := CLIENT_FIELD
+	for call, site in trial.calls {
+		if (call.site != {}) != expected[site] || call.has_error {return fields[site]}
+		if site == .App_Lock && trial.app_contended != read_ready {return fields[site]}
+		if !expected[site] {continue}
+		valid := false
+		switch site {
+		case .Deadline: valid = call.flag == live && call.operand == h.deadline
+		case .Chain: valid = call.flag == chain
+		case .App_Lock: valid = call.number == (-1 if held else 0)
+		case .Pin, .Confirm_Chain: valid = call.flag
+		case .Ready: valid = client_named_read(trial.ready, ready, 1)
+		case .Reply: valid = client_named_read(trial.reply, reply, 3)
+		case .Confirm_Ready: valid = client_named_read(trial.confirm, ready, 1)
+		case .Echo_Live, .Confirm_Live: valid = call.flag && call.operand == h.deadline
+		case .Submit, .Serial_Lock:
+		}
+		if !valid {return fields[site]}
+	}
+	if n.client_head != result || n.client_terminal != result {return "owner.client.decision"}
+	return ""
+}
+
+@(private)
 verify_native_projection :: proc(s: Site, n: ^Native_Row, h: ^Native_History, op: Input, effect: Effect, physical: bool,
 	projected: Projection, first: ^string) -> bool {
 	saved_files := h.files
+	if h.frozen != {} {
+		if field := verify_client_custody(n, h); field != "" {first^ = field; return false}
+	}
+	if op.op == .read {
+		if physical {
+			if field := verify_physical_read(n, h, op.arg); field != "" {first^ = field; return false}
+		} else if h.logical_terminal {
+			first^ = "owner.client.logical_terminal"
+			return false
+		}
+	}
 	if op.op == .replaceLock {
 		if h.lock != 1 || n.lock == h.lock_pins[0] || n.lock_result != .Acquired || !n.drop.freed {
 			first^ = "owner.lock.replacement"
@@ -757,31 +891,19 @@ verify_native_projection :: proc(s: Site, n: ^Native_Row, h: ^Native_History, op
 	if n.files[0].status == .Missing {h.named_stamp = {}}
 	if op.op == .freeze {
 		if h.frozen != {} || n.frozen == {} || n.files[0].status != .Present ||
-		   n.frozen != packet_record(n.files[0].image) || n.serial_result != .Contended {
+		   n.files[0] != saved_files[0] || n.frozen != packet_record(n.files[0].image) ||
+		   n.frozen.stamp.root != n.root || n.frozen.lock != n.lock || n.client_fd < 0 ||
+		   n.serial == {} || n.serial_result != .Contended {
 			first^ = "owner.freeze.image"
 			return false
 		}
 		h.frozen, h.frozen_stamp = n.frozen, h.named_stamp
+		h.frozen_image = n.files[0].image
+		h.client = {n.root, n.run, n.serial, n.client_fd}
 	}
 	if h.frozen != n.frozen {first^ = "owner.freeze.continuity"; return false}
 	if op.op == .submit {
-		w := n.fixture_submit
-		if !w.result || w.arg.dir != n.witness_fd || w.image != n.files[3].image ||
-		   saved_files[3].status != .Missing || n.submission.expiry != n.deadline || n.deadline <= 0 ||
-		   n.submission.stamp != n.frozen.stamp || n.submission.incarnation != n.frozen.incarnation ||
-		   n.submission.challenge != n.frozen.challenge || n.submission.lock != n.frozen.lock ||
-		   n.submission.profiles != n.frozen.profiles || n.submission.materialized != n.frozen.materialized {
-			first^ = "owner.submit.image"
-			return false
-		}
-		expected := n.submission
-		if op.arg == 1 {expected.lock.device ~= 1}
-		if op.arg == 2 {expected.materialized = !expected.materialized}
-		if op.arg == 3 {expected.expiry = 1}
-		if n.submitted != expected || w.value != expected || n.submitted_at != h.epoch {
-			first^ = "owner.submit.fault_operand"
-			return false
-		}
+		if field := verify_native_submit(n, h, op.arg); field != "" {first^ = field; return false}
 		h.submission, h.submitted, h.submitted_at = n.submission, n.submitted, h.epoch
 	} else if n.fixture_submit.site != {} || h.submission != n.submission || h.submitted != n.submitted {
 		first^ = "owner.submit.continuity"
@@ -817,7 +939,7 @@ verify_native_projection :: proc(s: Site, n: ^Native_Row, h: ^Native_History, op
 		first^ = "owner.selection.retained"
 		return false
 	}
-	if op.op == .read && !physical {h.logical_read = true}
+	if op.op == .read && !physical {h.logical_read, h.logical_terminal = true, true}
 	p := Projection{
 		stamp = {h.who, h.epoch, h.lock, n.selected.selection_generation, profile_id(n.selected), h.challenge},
 		accepting = h.epoch == 0 || h.who != 0 && !n.stopped, physical = physical,
@@ -862,7 +984,12 @@ verify_native_projection :: proc(s: Site, n: ^Native_Row, h: ^Native_History, op
 		first^ = field
 		return false
 	}
+	if physical && op.op == .read && !compare_projection(s, first, "s.read", h.projection, p) {return false}
+	if !compare_projection(s, first, "s.native", p, projected) {return false}
+	h.projection = p
 	h.files, h.service, h.selected = n.files, n.service, n.selected
 	h.claim, h.ack, h.decoded, h.generation = n.claim, n.ack, n.decoded, n.generation
-	return compare_projection(s, first, "s.native", p, projected)
+	h.captured, h.stage, h.decode, h.service_fd = n.captured, n.stage, n.decode, n.service_fd
+	h.incarnation, h.profiles, h.materialized, h.stopped = n.incarnation, n.profiles, n.materialized, n.stopped
+	return true
 }

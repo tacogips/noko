@@ -616,6 +616,15 @@ Client_Site :: enum {
 	Confirm_Ready, Confirm_Chain, Confirm_Live,
 }
 @(private)
+CLIENT_FIELD :: [Client_Site]string{
+	.Deadline = "owner.client.deadline", .Chain = "owner.client.chain",
+	.App_Lock = "owner.client.app_lock", .Serial_Lock = "owner.client.serial_lock",
+	.Pin = "owner.client.pin", .Ready = "owner.client.ready", .Submit = "owner.client.submit",
+	.Reply = "owner.client.reply", .Echo_Live = "owner.client.echo_live",
+	.Confirm_Ready = "owner.client.confirm_ready", .Confirm_Chain = "owner.client.confirm_chain",
+	.Confirm_Live = "owner.client.confirm_live",
+}
+@(private)
 Native_Client :: struct {
 	calls: [Client_Site]Native_Call,
 	app_contended, serial_contended: bool,
@@ -775,31 +784,7 @@ native_row :: proc(c: ^link.Cursor, n: ^Native_Row, input: Input, result: Result
 	n.delivery_input = native_record(c, 2)
 	if c.bad || n.delivery_calls > 1 {return "owner.witness.callback"}
 	if link.get_be(c, u16) != 5 {return "owner.witness.client.group"}
-	n.client_head = get_result(c)
-	n.client = native_client(c, p)
-	n.fixture_submit = native_write(c, p, 553, "app.open", 2)
-	n.client_retries = link.get_be(c, u32)
-	if n.client_retries != 0 && (input.op != .read || physical || n.client_head != .Waiting) {
-		return "owner.client.retry_admission"
-	}
-	n.client_terminal = n.client_head
-	if input.op == .read {
-		request := n.submission
-		request.nonce[0] = u8(input.arg)
-		if !client_trial_agrees(&n.client, n, request, n.client_head) {return "owner.client.head"}
-		for _ in 0 ..< n.client_retries {
-			if c.bad || n.client_terminal != .Waiting {return "owner.client.retry_order"}
-			n.client_terminal = get_result(c)
-			order := Native_Order{limit = link.get_be(c, u32)}
-			trial := native_client(c, &order)
-			if !native_complete(&order) || !client_trial_agrees(&trial, n, request, n.client_terminal) {
-				return "owner.client.retry"
-			}
-		}
-		if n.client_terminal != result || (!physical && result == .Waiting) {
-			return "owner.client.decision"
-		}
-	} else if n.client_head != .None || n.client != {} {return "owner.client.skipped"}
+	if field := native_client_witness(c, n, p, input, result, physical); field != "" {return field}
 	n.attach_count = link.get_be(c, u32)
 	if n.attach_outcome < 1 || n.attach_outcome > 3 ||
 	   (n.attach_open.site != {}) != n.busy || (n.attach_deadline > 0) != n.busy ||
@@ -816,6 +801,47 @@ native_row :: proc(c: ^link.Cursor, n: ^Native_Row, input: Input, result: Result
 		}
 	}
 	if !link.exact(c) || !native_complete(p) {return "owner.witness.client"}
+	return ""
+}
+
+@(private)
+native_client_witness :: proc(c: ^link.Cursor, n: ^Native_Row, p: ^Native_Order, input: Input, result: Result, physical: bool) -> string {
+	if len(c.data) > link.MAX_BODY {return "owner.witness.client"}
+	if input.op == .read && p.used != {} {return "owner.client.foreign_cut"}
+	n.client_head = get_result(c)
+	n.client = native_client(c, p)
+	n.fixture_submit = native_write(c, p, 553, "app.open", 2)
+	n.client_retries = link.get_be(c, u32)
+	if n.client_retries != 0 && (input.op != .read || physical || n.client_head != .Waiting) {
+		return "owner.client.retry_admission"
+	}
+	// Every retry needs its result, order limit and all 16 numbered slots,
+	// including skipped sites. The remaining frame bounds the count.
+	MIN_RETRY :: 2 + 4 + 16 * (2 + 4 + 4)
+	if c.bad || u64(n.client_retries) > u64((len(c.data)-c.offset)/MIN_RETRY) {
+		return "owner.witness.client"
+	}
+	n.client_terminal = n.client_head
+	if input.op == .read {
+		request := n.submission
+		request.nonce[0] = u8(input.arg)
+		if n.fixture_submit.site != {} {return "owner.client.submit"}
+		if !native_complete(p) || !client_trial_agrees(&n.client, n, request, n.client_head, p.limit) {
+			return "owner.client.head"
+		}
+		for _ in 0 ..< n.client_retries {
+			if c.bad || n.client_terminal != .Waiting {return "owner.client.retry_order"}
+			n.client_terminal = get_result(c)
+			order := Native_Order{limit = link.get_be(c, u32)}
+			trial := native_client(c, &order)
+			if c.bad || !native_complete(&order) || !client_trial_agrees(&trial, n, request, n.client_terminal, order.limit) {
+				return "owner.client.retry"
+			}
+		}
+		if n.client_terminal != result || (!physical && result == .Waiting) {
+			return "owner.client.decision"
+		}
+	} else if n.client_head != .None || n.client != {} {return "owner.client.skipped"}
 	return ""
 }
 
@@ -839,7 +865,7 @@ native_client :: proc(c: ^link.Cursor, order: ^Native_Order) -> (trial: Native_C
 }
 
 @(private)
-client_trial_agrees :: proc(trial: ^Native_Client, row: ^Native_Row, request: Native_Record, result: Result) -> bool {
+client_trial_agrees :: proc(trial: ^Native_Client, row: ^Native_Row, request: Native_Record, result: Result, limit: u32) -> bool {
 	c := &trial.calls
 	if !wire_read_call(c[.Ready], trial.ready, row.client_fd) ||
 	   !wire_read_call(c[.Reply], trial.reply, row.client_fd) ||
@@ -869,10 +895,11 @@ client_trial_agrees :: proc(trial: ^Native_Client, row: ^Native_Row, request: Na
 	for call, site in trial.calls {
 		if (call.site != {}) != expected[site] {return false}
 		if expected[site] {
-			if call.site.entry <= previous {return false}
+			if call.site.entry != previous+1 {return false}
 			previous = call.site.done
 		}
 	}
+	if previous != limit {return false}
 	if trial.app_contended && (!expected[.App_Lock] || c[.App_Lock].number == 0) {return false}
 	for sample, i in ([3]Native_Read{trial.ready, trial.reply, trial.confirm}) {
 		named := row.files[2 if i == 1 else 0]
@@ -882,4 +909,21 @@ client_trial_agrees :: proc(trial: ^Native_Client, row: ^Native_Row, request: Na
 	if expected[.Confirm_Live] && c[.Confirm_Live].flag {observed = .Attached}
 	else if expected[.Ready] && (!eligible || matches && !expected[.Confirm_Ready]) {observed = .Waiting}
 	return result == observed
+}
+
+// Match a reached read to the independent stopped-row snapshot in both
+// directions. The generic decoder still recognizes native failures.
+@(private)
+client_named_read :: proc(sample: Native_Read, named: Snapshot, kind: u8) -> bool {
+	if sample.site == {} || sample.kind != kind {return false}
+	switch named.status {
+	case .Missing:
+		return sample.result == .Missing && sample.pin == {} && sample.image == {} && sample.value == {}
+	case .Present:
+		return sample.result == .Private && sample.raw == .Private && sample.total == len(Image) &&
+			sample.pin == named.pin && sample.image == named.image && sample.value == packet_record(named.image)
+	case .Unsafe, .Short, .Oversized, .IO, .Changed:
+		return false
+	}
+	return false
 }
