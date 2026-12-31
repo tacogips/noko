@@ -44,7 +44,7 @@ module desktopimagework {
   pure val recordOld = 5
   pure val observeChange = 8
   pure val synced = 9
-  pure val append = 10
+  pure val appendChange = 10
   pure val seal = 11
   pure val admitExtra = 12
 
@@ -69,8 +69,8 @@ module desktopimagework {
   pure val completeTest = 9
   pure val crossTest = 10
 
-  pure def edge(enter: Cursor, letter: Input, next: Cursor, replyCode: int, changeCode: int): Row = {
-    audit: enter, input: letter, state: next,
+  pure def edge(enter: Cursor, letter: Input, edgeSuccessor: Cursor, replyCode: int, changeCode: int): Row = {
+    audit: enter, input: letter, state: edgeSuccessor,
     output: { reply: replyCode, change: changeCode },
   }
 
@@ -142,7 +142,7 @@ module desktopimagework {
     else if (offeredOp == "sync" and phaseBefore == 6 and sampleOffered == 0)
       advancePhase(before, offer, 7, synced)
     else if (offeredOp == "post" and mayAppend)
-      edge(before, offer, { ...before, prefix: before.prefix + 1, phase: 0 }, accepted, append)
+      edge(before, offer, { ...before, prefix: before.prefix + 1, phase: 0 }, accepted, appendChange)
     else if (offeredOp == "cross" and mayCross) retain(before, offer, accepted)
     else if (offeredOp == "freeze" and maySeal) advancePhase(before, offer, 8, seal)
     else if (offeredOp == "use" and phaseBefore == 8 and sampleOffered == 0)
@@ -329,9 +329,9 @@ module desktopimagework {
     )
   }
 
-  pure def expectedRow(entered: Cursor, item: Input, count: int, cut: int, halted: bool,
+  pure def expectedRow(entered: Cursor, expectedInput: Input, count: int, cut: int, halted: bool,
                       replyValue: int, changeValue: int): Row = {
-    audit: entered, input: item,
+    audit: entered, input: expectedInput,
     state: { operation: entered.operation, prefix: count, phase: cut, stopped: halted },
     output: { reply: replyValue, change: changeValue },
   }
@@ -341,35 +341,35 @@ module desktopimagework {
     val beforePhase = entry.phase
     val alreadyStopped = entry.stopped
     val kind = recordedInput.op
-    val variant = recordedInput.sample
-    val clean = variant == 0
+    val auditSample = recordedInput.sample
+    val clean = auditSample == 0
     val fullCount = (entry.operation == 1 and beforeCount == 3)
       or (entry.operation == 2 and beforeCount == 2)
       or (entry.operation == 3 and beforeCount == 4)
     val completeImage = beforePhase >= 3 and beforePhase <= 5
     val actualReport = (kind == "observe" and completeImage) or (kind == "sync" and beforePhase == 6)
     val noKnowledge = actualReport and (
-      (kind == "observe" and variant == 4) or (kind == "sync" and variant == 2))
+      (kind == "observe" and auditSample == 4) or (kind == "sync" and auditSample == 2))
     val reportedFailure = actualReport and (
-      (kind == "observe" and (variant == 1 or variant == 2)) or (kind == "sync" and variant == 1))
+      (kind == "observe" and (auditSample == 1 or auditSample == 2)) or (kind == "sync" and auditSample == 1))
     val afterVeto = if (beforePhase == 1) 0 else beforePhase
     val revoked = if (beforePhase == 1) 3 else 0
 
     if (kind == "init") {
       { audit: emptyCursor, input: initialInput, state: emptyCursor, output: initialOutput }
     } else if (kind == "bind") {
-      val selected = if (variant < 3) variant + 1 else variant - 2
+      val selected = if (auditSample < 3) auditSample + 1 else auditSample - 2
       {
         audit: entry, input: recordedInput,
-        state: { operation: selected, prefix: 0, phase: 0, stopped: variant > 2 },
-        output: { reply: if (variant > 2) 2 else 1, change: 1 },
+        state: { operation: selected, prefix: 0, phase: 0, stopped: auditSample > 2 },
+        output: { reply: if (auditSample > 2) 2 else 1, change: 1 },
       }
     } else if (kind == "stop") {
-      val stoppedDisposition = if (clean) 3 else if (variant == 3) 4 else 5
+      val stoppedDisposition = if (clean) 3 else if (auditSample == 3) 4 else 5
       expectedRow(entry, recordedInput, beforeCount, afterVeto, true, stoppedDisposition, revoked)
     } else if (kind == "physical" and beforePhase == 2) {
-      val outcome = if (variant < 3) variant else variant - 3
-      val forgotten = variant > 2
+      val outcome = if (auditSample < 3) auditSample else auditSample - 3
+      val forgotten = auditSample > 2
       val physicalReply = if (forgotten) 4 else if (alreadyStopped) 6 else 1
       expectedRow(entry, recordedInput, beforeCount, outcome + 3, alreadyStopped or forgotten,
         physicalReply, outcome + 5)
