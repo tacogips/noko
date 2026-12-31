@@ -545,7 +545,7 @@ def main():
     scenario("login", login_swap, update)
     scenario("race", dual_claim, update)
     for mode in ("claim", "lost", "oversize", "journal", "literal"):
-        scenario(mode, cuts, update)
+        scenario(mode, cuts, update, mode)
 
 
 if __name__ == "__main__":
