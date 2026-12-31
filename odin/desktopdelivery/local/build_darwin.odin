@@ -61,6 +61,18 @@ has_pinned_version :: proc(output: string) -> bool {
 	switch output[len(ODIN_BUILD_VERSION)] {
 	case '\n': return len(output) == len(ODIN_BUILD_VERSION)+1
 	case ':', ' ': return strings.index_byte(output[:len(output)-1], '\n') < 0
+	case '-':
+		nightly :: "-nightly"
+		tail := output[len(ODIN_BUILD_VERSION):len(output)-1]
+		if !strings.has_prefix(tail, nightly) do return false
+		tail = tail[len(nightly):]
+		if len(tail) == 0 do return true
+		if len(tail) < 8 || len(tail) > 41 || tail[0] != ':' do return false
+		for i in 1..<len(tail) {
+			b := tail[i]
+			if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') do return false
+		}
+		return true
 	case: return false
 	}
 }

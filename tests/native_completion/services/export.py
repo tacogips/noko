@@ -648,6 +648,10 @@ def run_child(argv, env, root, stage_driver):
     return result if result >= 0 else 128 - result
 
 
+def _has_pinned_version(output):
+    return re.fullmatch(rb"odin version dev-2026-12(?:[: ][^\n]*|-nightly(?::[0-9a-f]{7,40})?)?\n", output) is not None
+
+
 def handoff(args, run, root):
     env = child_environment(run)
     driver = run / "snapshot-driver"
@@ -681,8 +685,7 @@ def handoff(args, run, root):
     version_env = {**env, "ODIN_ROOT": str(toolchain), "SDKROOT": str(toolchain / "sdk"),
                    "PATH": f"{toolchain / 'bin'}:/usr/bin:/bin", "MACOSX_DEPLOYMENT_TARGET": "14.0"}
     version = run_probe([toolchain / "odin", "version"], version_env, run, timeout=30)
-    require(re.fullmatch(rb"odin version dev-2026-12(?:[: ][^\n]*)?\n", version),
-            "expected the pinned Odin dev-2026-12 compiler")
+    require(_has_pinned_version(version), "expected the pinned Odin dev-2026-12 compiler")
 
     child_env = {**env, "NOKO_DELIVERY_SOURCE": str(source), "NOKO_DELIVERY_TOOLCHAIN": str(toolchain),
                  "NOKO_DELIVERY_REVISION": args.revision, "NOKO_DELIVERY_SOURCE_DIGEST": source_pin,

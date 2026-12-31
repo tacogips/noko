@@ -1,9 +1,13 @@
 """Focused tests for the offline delivery exporter."""
 
+from contextlib import contextmanager, redirect_stdout
 import hashlib
+from io import StringIO
+import json
 import os
 from pathlib import Path
 import struct
+from subprocess import CompletedProcess
 import sys
 import tempfile
 import unittest
@@ -19,6 +23,13 @@ VALGRIND_MEMBERS = {
                     f'import "base:intrinsics"\n\n{name}_fixture :: 1\n').encode()
     for name in ("callgrind", "helgrind", "memcheck", "valgrind")
 }
+NIGHTLY_VERSIONS = (
+    b"odin version dev-2026-12-nightly\n",
+    b"odin version dev-2026-12-nightly:709b1cf\n",
+    b"odin version dev-2026-12-nightly:abcdef0\n",
+    b"odin version dev-2026-12-nightly:abcdef01\n",
+    b"odin version dev-2026-12-nightly:0123456789abcdef0123456789abcdef01234567\n",
+)
 
 
 class ExportTests(unittest.TestCase):
@@ -281,6 +292,136 @@ reexported-libraries: ['\/System\/Library\/Frameworks\/Example.framework\/Versio
                         export.handoff(args, run, self.root)
                     probe.assert_not_called()
                     child.assert_not_called()
+
+    def test_pinned_version_byte_grammar(self):
+        accepted = (
+            b"odin version dev-2026-12\n",
+            b"odin version dev-2026-12:\n",
+            b"odin version dev-2026-12:legacy\n",
+            b"odin version dev-2026-12 \n",
+            b"odin version dev-2026-12 legacy\n",
+            b"odin version dev-2026-12:\x00\xff\r\t\n",
+            b"odin version dev-2026-12 \x00\xff\r\t\n",
+            *NIGHTLY_VERSIONS,
+        )
+        rejected = (
+            b"", b"odin version dev-2026-12", b"odin version dev-2026-12\r\n",
+            b"odin version dev-2026-12\tlegacy\n", b"odin version dev-2026-12x\n",
+            b"odin version dev-2026-12\n\n", b"odin version dev-2026-12:old\nextra\n",
+            b"odin version dev-2026-12 old\nextra\n",
+            b"odin version dev-2026-12-nightly:\n",
+            b"odin version dev-2026-12-nightly:abcdef\n",
+            b"odin version dev-2026-12-nightly:0123456789abcdef0123456789abcdef012345678\n",
+            b"odin version dev-2026-12-nightly:Abcdef0\n",
+            b"odin version dev-2026-12-nightly:abcdefg\n",
+            b"odin version dev-2026-12-nightly:abcdef\xff\n",
+            b"odin version dev-2026-12-nightly:abcdef:\n",
+            b"odin version dev-2026-12-nightly abcdef0\n",
+            b"odin version dev-2026-11-nightly:abcdef0\n",
+            b"odin version dev-2025-12-nightly:abcdef0\n",
+            b"odin version dev-2026-12-Nightly\n",
+            b"odin version dev-2026-12-nightly-extra\n",
+            b"odin version dev-2026-12-nigh\ntly\n",
+            b"odin version dev-2026-12-nightly:abc\ndef0\n",
+            *(line[:-1] + tail for line in NIGHTLY_VERSIONS[:2] for tail in
+              (b" \n", b"\t\n", b"\0\n", b"\r\n", b"", b"\n\n", b"\nextra\n", b"\nextra")),
+        )
+        for expected, outputs in ((True, accepted), (False, rejected)):
+            for output in outputs:
+                with self.subTest(output=output):
+                    self.assertIs(export._has_pinned_version(output), expected)
+
+    @contextmanager
+    def handoff_fixture(self, stdout, *, mutated=False, status=0, stderr=b"", observe=False):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            run = Path(directory)
+            prefix = run.relative_to(self.root)
+            arm = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(24)
+            driver = self.write(prefix / "driver", arm + b"snapshot-driver")
+            image = self.write(prefix / "compiler/odin", arm + (b"changed" if mutated else b""))
+            for library in export.LIBRARIES:
+                self.write(prefix / "compiler" / library, arm)
+            # Stand in for the snapshot driver. Bind the fixture toolchain pin
+            # to the staged compiler bytes, independently of its version response.
+            source_pin = "a" * 64
+            toolchain_pin = hashlib.sha256(arm).hexdigest()
+            args = SimpleNamespace(stage_driver=driver, stage_driver_digest=hashlib.sha256(driver.read_bytes()).hexdigest(),
+                                   revision="1" * 40, odin_root=image.parent, hako=driver, tls=run,
+                                   sdk=run, observe=observe, source_digest=None if observe else source_pin,
+                                   toolchain_digest=None if observe else toolchain_pin,
+                                   child=[] if observe else ["/usr/bin/true"])
+            version = MagicMock(return_value=CompletedProcess([], status, stdout, stderr))
+
+            def probe(command, **kwargs):
+                self.assertEqual(command[:len(export.SANDBOX)], list(export.SANDBOX))
+                executable, verb, *operands = command[len(export.SANDBOX):]
+                if verb == "snapshot":
+                    self.assertEqual(executable, run / "snapshot-driver")
+                    tree, = operands
+                    if tree == run / "source":
+                        pin = source_pin
+                    else:
+                        self.assertEqual(tree, run / "toolchain")
+                        pin = hashlib.sha256((tree / "odin").read_bytes()).hexdigest()
+                    return CompletedProcess(command, 0, pin.encode("ascii") + b"\n", b"")
+                return version(executable, verb, *operands, **kwargs)
+
+            with (patch.object(export, "TrackedSource"), patch.object(export, "CompilerInputs"),
+                  patch.object(export, "stage_sdk"), patch.object(export, "apple_link_manifest", return_value=b"{}\n"),
+                  patch.object(export.subprocess, "run", side_effect=probe) as subprocess_run,
+                  patch.object(export, "run_child", return_value=0) as child):
+                yield args, run, version, child, subprocess_run
+
+    def test_handoff_probes_the_pinned_compiler_and_launches_for_each_nightly_version(self):
+        for output in NIGHTLY_VERSIONS:
+            with self.subTest(output=output), self.handoff_fixture(output) as (args, run, version, child, probes):
+                self.assertEqual(export.handoff(args, run, self.root), 0)
+                toolchain = run / "toolchain"
+                version.assert_called_once()
+                self.assertEqual(version.call_args.args, (toolchain / "odin", "version"))
+                self.assertEqual(version.call_args.kwargs["cwd"], run)
+                self.assertEqual(version.call_args.kwargs["timeout"], 30)
+                self.assertEqual(version.call_args.kwargs["env"]["ODIN_ROOT"], str(toolchain))
+                verbs = [call.args[0][len(export.SANDBOX) + 1] for call in probes.call_args_list]
+                self.assertEqual(verbs, ["snapshot", "snapshot", "version", "snapshot", "snapshot"])
+                child.assert_called_once()
+                argv, env, cwd, driver = child.call_args.args
+                self.assertEqual((argv, cwd, driver), (args.child, self.root, args.stage_driver))
+                self.assertEqual(env["NOKO_DELIVERY_SOURCE_DIGEST"], args.source_digest)
+                self.assertEqual(env["NOKO_DELIVERY_TOOLCHAIN_DIGEST"], args.toolchain_digest)
+
+    def test_handoff_rejects_changed_compiler_bytes_before_same_version_can_be_probed(self):
+        with self.handoff_fixture(NIGHTLY_VERSIONS[1], mutated=True) as (args, run, version, child, _):
+            with self.assertRaisesRegex(export.ExportError, "toolchain snapshot differs"):
+                export.handoff(args, run, self.root)
+            version.assert_not_called()
+            child.assert_not_called()
+
+    def test_handoff_observes_without_a_version_probe_or_delivery_child(self):
+        with self.handoff_fixture(NIGHTLY_VERSIONS[1], observe=True) as (args, run, version, child, probes):
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(export.handoff(args, run, self.root), 0)
+            self.assertEqual(json.loads(output.getvalue()), {
+                "revision": args.revision, "source_digest": "a" * 64,
+                "toolchain_digest": hashlib.sha256((run / "toolchain/odin").read_bytes()).hexdigest(),
+                "apple_link_tools": {},
+            })
+            self.assertEqual(probes.call_count, 2)
+            version.assert_not_called()
+            child.assert_not_called()
+
+    def test_handoff_refuses_failed_noisy_or_malformed_version_probes(self):
+        for status, stderr, stdout, message in (
+            (7, b"", NIGHTLY_VERSIONS[1], "version exited 7:"),
+            (0, b"diagnostic\n", NIGHTLY_VERSIONS[1], "version exited 0: diagnostic"),
+            (0, b"", b"odin version dev-2026-12-nightly:709b1cf\x00\n", "expected the pinned Odin"),
+        ):
+            with (self.subTest(status=status, stderr=stderr, stdout=stdout),
+                  self.handoff_fixture(stdout, status=status, stderr=stderr) as (args, run, version, child, _)):
+                with self.assertRaisesRegex(export.ExportError, message):
+                    export.handoff(args, run, self.root)
+                version.assert_called_once()
+                child.assert_not_called()
 
     def test_arm64_probe_refuses_wrong_slice(self):
         arm = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(24)
