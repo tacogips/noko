@@ -89,9 +89,9 @@ module publication {
   pure def report(s: State, reply: Reply): Transition =
     { nextState: s, nextReply: reply }
 
-  pure def journalStarted(): Journal = { ...journalEmpty, started: true, literalReceipt: true }
+  pure val journalStarted: Journal = { ...journalEmpty, started: true, literalReceipt: true }
 
-  pure def withDispatched(owner: str): Journal = { ...journalStarted(), activeKey: nativeKey(owner) }
+  pure def withDispatched(owner: str): Journal = { ...journalStarted, activeKey: nativeKey(owner) }
 
   pure def ambiguous(j: Journal, adapter: str): Journal =
     { ...j, activeKey: noKey, receiptKey: j.activeKey, disposition: "uncertain",
@@ -172,7 +172,7 @@ module publication {
     if (a.confirmation != "exact" or not(freshAt(a.seconds)) or s.claim.owner != ""
       or journal(s, a.contender).started) denyAttempt(s, a)
     else if (a.barrier == beforeNative)
-      report(withJournal(s, a.contender, journalStarted()), result(42, "interrupted"))
+      report(withJournal(s, a.contender, journalStarted), result(42, "interrupted"))
     else issue(s, a)
 
   pure def reopen(s: State, a: Input): Transition = {

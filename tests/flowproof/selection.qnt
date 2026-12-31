@@ -98,14 +98,14 @@ module selection {
 
   // Wrike's reader pair is optional in grammar but exact in the saved view.
   // Different valid accounts or absolute paths also survive syntax checking.
-  pure def parse(row: str, variant: str): Grant = {
+  pure def parse(row: str, variation: str): Grant = {
     val g = canonicalGrant(row)
-    if (variant == "exact" or variant == "changed_file") g
-    else if (variant == "other_account") { ...g, account: "other" }
-    else if (variant == "changed_confirmation") { ...g, confirmation: "changed" }
-    else if (variant == "omit_wrike_reader") { ...g, readerAccount: "", readerRight: "" }
-    else if (variant == "other_reader_account") { ...g, readerAccount: "other-reader" }
-    else if (variant == "other_read_path") { ...g, readPath: "other-input" }
+    if (variation == "exact" or variation == "changed_file") g
+    else if (variation == "other_account") { ...g, account: "other" }
+    else if (variation == "changed_confirmation") { ...g, confirmation: "changed" }
+    else if (variation == "omit_wrike_reader") { ...g, readerAccount: "", readerRight: "" }
+    else if (variation == "other_reader_account") { ...g, readerAccount: "other-reader" }
+    else if (variation == "other_read_path") { ...g, readPath: "other-input" }
     else emptyGrant
   }
 
@@ -180,7 +180,7 @@ module selection {
     observed' = noProbe, draftBeforeSend' = false, previousExact' = false,
   }
 
-  action select(a: Input): bool = {
+  action selectRow(a: Input): bool = {
     val node = pick(a)
     val selected = pin(a, node)
     val draftSeen = inp.op == "select" and saved == draft and preview.gmail
@@ -200,7 +200,7 @@ module selection {
   action probe(a: Input): bool = {
     val result = if (a.op == "selector") selectorProbe(a)
       else if (a.op == "guard") guardProbe(a) else hostProbe(a)
-    val cross = draftBeforeSend and inp.op == "select" and a.op == "selector"
+    val draftCross = draftBeforeSend and inp.op == "select" and a.op == "selector"
       and a.saved == send and a.selector == draft and a.variant == "exact"
     val consecutive = inp.saved == a.saved and inp.op == a.op and inp.variant == "exact"
     val priorMatch = consecutive and inp.selector == a.selector and observed.structural == "Matched"
@@ -209,15 +209,15 @@ module selection {
       or (priorGuard and a.op == "guard" and a.variant == "nonzero_item")
     all {
       inp' = a, saved' = saved, lowered' = lowered, preview' = preview,
-      observed' = result, draftBeforeSend' = cross, previousExact' = prior,
+      observed' = result, draftBeforeSend' = draftCross, previousExact' = prior,
     }
   }
 
   pure def selectionInput(row: str, location: str, coordinate: str, seq: int): Input =
     { ...initialInput, op: "select", saved: row, location: location, coordinate: coordinate, sequence: seq }
 
-  pure def probeInput(op: str, row: str, selector: str, variant: str, seq: int): Input =
-    { ...initialInput, op: op, saved: row, selector: selector, variant: variant, sequence: seq }
+  pure def probeInput(op: str, row: str, selector: str, variation: str, seq: int): Input =
+    { ...initialInput, op: op, saved: row, selector: selector, variant: variation, sequence: seq }
 
   pure def selectorDefects(row: str): Set[str] = {
     val common = Set("other_account", "duplicate_right", "extra_right")
@@ -253,7 +253,7 @@ module selection {
     nondet location = Set("native", "literal").oneOf()
     nondet coordinate = (if (location == "literal") Set("saved") else Set("saved", "foreign")).oneOf()
     nondet seq = (if (location == "native" and coordinate == "saved") Set(1, 2) else Set(1)).oneOf()
-    select(selectionInput(row, location, coordinate, seq))
+    selectRow(selectionInput(row, location, coordinate, seq))
   }
 
   action chooseProbe = all {
@@ -262,11 +262,11 @@ module selection {
       nondet kind = (if (serviceRows.contains(saved)) Set("selector", "guard", "host")
         else if (saved == draft) Set("selector", "host") else Set("selector")).oneOf()
       nondet row = (if (kind == "selector") selectorRows else Set(saved)).oneOf()
-      nondet variant = (if (kind == "guard") guardVariants(saved)
+      nondet variation = (if (kind == "guard") guardVariants(saved)
         else if (kind == "host") hostVariants(saved, preview.sequence)
         else if (row == saved) selectorDefects(row).union(Set("exact"))
         else Set("exact")).oneOf()
-      probe(probeInput(kind, saved, row, variant, preview.sequence))
+      probe(probeInput(kind, saved, row, variation, preview.sequence))
     },
   }
 
@@ -293,7 +293,7 @@ module selection {
     exactProbe,
     inspectSelection,
     all { saved == draft, preview.gmail,
-          select(selectionInput(send, "native", "saved", preview.sequence)) },
+          selectRow(selectionInput(send, "native", "saved", preview.sequence)) },
     all { draftBeforeSend, inp.op == "select",
           probe(probeInput("selector", send, draft, "exact", preview.sequence)) },
     all { saved == update, inp.op == "selector", inp.variant == "exact", observed.structural == "Matched",
@@ -385,22 +385,22 @@ module selection {
   val noStorageBoundary = not(storageProbe(inp) and previousExact and observed.parseKind == "Usage")
 
   run scope_run = init
-    .then(select(selectionInput(draft, "native", "saved", 1))).expect(safe and preview.gmail)
-    .then(select(selectionInput(send, "native", "saved", 1))).expect(safe and preview.service)
+    .then(selectRow(selectionInput(draft, "native", "saved", 1))).expect(safe and preview.gmail)
+    .then(selectRow(selectionInput(send, "native", "saved", 1))).expect(safe and preview.service)
     .then(probe(probeInput("selector", send, draft, "exact", 1))).expect(safe and not(noScopeSplit))
 
   run secondary_run = init
-    .then(select(selectionInput(update, "native", "saved", 1)))
+    .then(selectRow(selectionInput(update, "native", "saved", 1)))
     .then(probe(probeInput("selector", update, update, "exact", 1))).expect(safe and observed.structural == "Matched")
     .then(probe(probeInput("selector", update, update, "wrong_reader_right", 1))).expect(safe and not(noSecondaryMatch))
 
   run ticket_run = init
-    .then(select(selectionInput(wrike, "native", "saved", 1)))
+    .then(selectRow(selectionInput(wrike, "native", "saved", 1)))
     .then(probe(probeInput("guard", wrike, wrike, "exact", 1))).expect(safe and observed.guardResult == "Accepted")
     .then(probe(probeInput("guard", wrike, wrike, "nonzero_item", 1))).expect(safe and not(noTicketRefusal))
 
   run storage_run = init
-    .then(select(selectionInput(ocr, "native", "saved", 1)))
+    .then(selectRow(selectionInput(ocr, "native", "saved", 1)))
     .then(probe(probeInput("selector", ocr, ocr, "exact", 1))).expect(safe and observed.structural == "Matched")
     .then(probe(probeInput("selector", ocr, ocr, "duplicate_storage", 1))).expect(safe and not(noStorageBoundary))
 }
