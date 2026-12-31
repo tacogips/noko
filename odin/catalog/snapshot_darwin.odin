@@ -120,10 +120,14 @@ read_snapshot_frame :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator) -> (Load
 @(private)
 read_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, validate_worker := true) -> (Loaded_Snapshot, Error) {
  if !validate_worker { return read_snapshot_frame(o,key,a) }
- scratch: mem.Dynamic_Arena
- mem.dynamic_arena_init(&scratch,a,a)
- defer mem.dynamic_arena_destroy(&scratch)
- snapshot, _, err := load_definition(o,key,{},a,mem.dynamic_arena_allocator(&scratch),true)
+ scratch: Definition_Scratch
+ arena := definition_scratch_open(&scratch,a)
+ defer _ = definition_scratch_close(&scratch)
+ snapshot, _, err := load_definition(o,key,{},a,arena,true)
+ if !definition_scratch_close(&scratch) {
+  if err == .None { release_snapshot(&snapshot) }
+  return {}, .Out_Of_Memory
+ }
  return snapshot, err
 }
 
@@ -159,10 +163,10 @@ load_definition :: proc(o: ^Owner, key: Snapshot, inputs: host.Inputs, a, arena:
 // inbound selection, while inspect and detail can take their numeric view.
 @(private)
 load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.Plan = nil, inputs: host.Inputs = {}, view: ^host.View = nil) -> (Loaded_Snapshot, Error) {
- scratch: mem.Dynamic_Arena
- mem.dynamic_arena_init(&scratch,a,a)
- defer mem.dynamic_arena_destroy(&scratch)
- result, definition, err := load_definition(o,key,inputs,a,mem.dynamic_arena_allocator(&scratch))
+ scratch: Definition_Scratch
+ arena := definition_scratch_open(&scratch,a)
+ defer _ = definition_scratch_close(&scratch)
+ result, definition, err := load_definition(o,key,inputs,a,arena)
  if err != .None { return {}, err }
  success := false
  defer if !success { release_snapshot(&result) }
@@ -173,8 +177,9 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
   if view != nil {
    if e := project_definition(&definition,view); e != .None { return {}, e }
   }
-  if admitted != nil { admitted^, definition.plan = definition.plan, nil }
  }
+ if !definition_scratch_close(&scratch) { return {}, .Out_Of_Memory }
+ if admitted != nil { admitted^, definition.plan = definition.plan, nil }
  success = true
  return result, .None
 }
