@@ -1,7 +1,7 @@
 # noko workflow
 
-Register, version, run and serve workflows. The catalog actions work on your registered workflows,
-the file actions never start anything, and the run actions use a private run store.
+Catalog actions manage registered workflows. File actions never start runs.
+Runs use a private store.
 
 ## Commands
 
@@ -104,6 +104,5 @@ only reports; with --dir it writes the converted definitions into that directory
 outside every source folder. It opens no catalog and starts no agent.
 Exit 0 success, 1 failure, 2 usage. See `noko help run`, `noko help session`, `noko help package`.
 
-On macOS, a newly finished workflow can run due storage retention after its
-normal report when you have enabled standing consent for the user or project
-scope. See `noko help gc` for the consent commands and interval settings.
+On macOS, after reporting completion, a workflow can apply due retention
+with standing user or project consent. See `noko help gc` for consent and intervals.

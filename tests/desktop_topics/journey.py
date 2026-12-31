@@ -403,12 +403,19 @@ def suggestions(session, world, kind, tab):
     for row in rows:
         heading = f"Suggestion {row['suggestion']}, feedback {row['feedback']}, occurrence {row['occurrence']}"
         frame = session.wait(heading)
-        labels(frame, f"Workflow  {row['workflow']}",
+        # A page can contain several suggestions. Match every field to its
+        # own heading, including the three lines of its digest.
+        lines = frame["labels"]
+        require(lines.count(heading) == 1, "ambiguous suggestion heading", heading)
+        first = lines.index(heading) + 1
+        last = next((i for i in range(first, len(lines)) if lines[i].startswith("Suggestion ")), len(lines))
+        detail = lines[first:last]
+        labels({"labels": detail}, f"Workflow  {row['workflow']}",
                f"Queue (cap {row['beforeCap']}) → Skip (cap {row['afterCap']})",
                f"Base {row['base']}, policy {row['revision']}, generation {row['generation']}")
-        start = next((i for i, line in enumerate(frame["labels"]) if line.startswith("Digest  ")), None)
-        require(start is not None, "digest missing")
-        digest_rows = frame["labels"][start:start+3]
+        starts = [i for i, line in enumerate(detail) if line.startswith("Digest  ")]
+        require(len(starts) == 1, "missing or ambiguous digest", heading)
+        digest_rows = detail[starts[0]:starts[0]+3]
         require("".join(digest_rows).removeprefix("Digest  ") == row["digest"], "wrong digest", digest_rows)
     require({label for label in session.frame["labels"] if label.startswith("Suggestion ")} == expected_heads,
             "suggestions contained another subject or page", kind)
