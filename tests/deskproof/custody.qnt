@@ -7,7 +7,9 @@ module custody {
   type Seal = { workspace: int, bundle: int, store: int, node: Pin, sibling: Pin }
   type Record = { version: int, node: Pin, sibling: Pin, ready: Set[int],
                   removed: Set[int], pending: int, complete: bool }
-  type Event = { op: str, arg: str, first: Read, second: Read, index: int, result: str }
+  type Inventory = { control: Pin, state: Pin, root: Pin, sibling: Pin, members: List[Pin] }
+  type Event = { op: str, arg: str, first: Read, second: Read, index: int, result: str,
+                 primary: str, cleanup: str, codec: str, bytes: int, observed: Inventory }
   pure val unused: Stamp = { tag: 0, digest: 0 }
   pure val absent: Stamp = { tag: 1, digest: 0 }
   pure def digest(n: int): Stamp = { tag: 2, digest: n }
@@ -30,26 +32,52 @@ module custody {
   pure def valid(p: Pin): bool =
     if (p.inode == 0) p.stamp == unused
     else p.stamp == absent or (p.stamp.tag == 2 and p.stamp.digest != 0)
+  pure val noInventory: Inventory = { control: nil, state: nil, root: nil, sibling: nil, members: [] }
+  pure def layout(rootStamp: Stamp): Inventory =
+    { control: { inode: 20, stamp: absent }, state: { inode: 21, stamp: absent },
+      root: node.with("stamp", rootStamp), sibling: sibling,
+      members: [1, 2, 3, 4, 5, 6, 7, 8].map(i => { inode: 30 + i, stamp: absent }) }
+  pure def allAbsent(inv: Inventory): bool = and {
+    inv.control.stamp == absent, inv.state.stamp == absent, inv.root.stamp == absent,
+    inv.sibling.stamp == absent, inv.members.length() == 8,
+    inv.members.indices().forall(i => inv.members[i].stamp == absent),
+  }
   pure def event(op: str, arg: str, index: int, result: str): Event =
-    { op: op, arg: arg, first: noRead, second: noRead, index: index, result: result }
+    { op: op, arg: arg, first: noRead, second: noRead, index: index, result: result,
+      primary: "None", cleanup: "None", codec: "None", bytes: 0, observed: noInventory }
 
-  var s: { domain: str, seal: Seal, source: Pin, sourceSibling: Pin, destination: Pin, installedSibling: Pin,
+  type Custody = { domain: str, seal: Seal, source: Pin, sourceSibling: Pin, destination: Pin, installedSibling: Pin,
            slot: str, stagePublished: bool, placement: List[Pin], stored: Record, staged: Record, save: str, exists: Set[int],
-           opened: bool, synced: bool, sawResume: bool, substituted: bool, blocked: bool }
+           opened: bool, synced: bool, sawResume: bool, substituted: bool, blocked: bool, physical: bool,
+           installed: Inventory, creations: int, leaseAcquires: int, leaseReleases: int }
+  var s: Custody
   var last: Event
+  var dispatched: bool
 
-  action init = all {
-    s' = { domain: "None", seal: missing, source: nil, sourceSibling: nil, destination: nil, installedSibling: nil,
-           placement: [nil, nil], slot: "None", stagePublished: false, stored: blank, staged: blank, save: "None", exists: Set(),
-           opened: false, synced: false, sawResume: false, substituted: false, blocked: false },
-    last' = event("init", "", 0, "None"),
+  pure def initial(physical: bool): Custody =
+    { domain: "None", seal: missing, source: nil, sourceSibling: nil, destination: nil, installedSibling: nil,
+      placement: [nil, nil], slot: "None", stagePublished: false, stored: blank, staged: blank, save: "None",
+      exists: Set(), opened: false, synced: false, sawResume: false, substituted: false, blocked: false,
+      physical: physical, installed: noInventory, creations: 0, leaseAcquires: 0, leaseReleases: 0 }
+  action init = all { s' = initial(false), last' = event("init", "", 0, "None"), dispatched' = true }
+  action physicalInit = all { s' = initial(true), last' = event("init", "", 0, "None"), dispatched' = true }
+
+  // A malformed stamp is an input to the codec, separate from hashing bytes.
+  action validateStamp(stamp: Stamp): bool = all {
+    s.domain == "None",
+    s' = s,
+    dispatched' = true,
+    last' = event("validateStamp", "", stamp.tag, if (valid(node.with("stamp", stamp))) "Valid" else "Record")
+      .with("first", present.with("digest", stamp.digest)),
   }
 
   action observe(kind: str, a: Read, b: Read): bool = {
     val stamp = read(a, b)
     all {
       s.domain == "None",
+      not(s.physical) or ((a.length <= 0 or a.digest != 0) and (b.length <= 0 or b.digest != 0)),
       s' = s,
+      dispatched' = true,
       last' = event("observe", kind, stamp.tag, if (stamp == unused) "Identity" else "Observed")
         .with("first", a).with("second", b),
     }
@@ -71,6 +99,7 @@ module custody {
       s.domain == "None",
       s' = if (ok) s.with("domain", kind).with("seal", se).with("source", src).with("sourceSibling", sib)
         .with("slot", "Stage") else s,
+      dispatched' = true,
       last' = event("sealRead", evidence, if (kind == "StageRoot") 0 else 1, if (ok) "Pinned" else "Identity"),
     }
   }
@@ -80,6 +109,7 @@ module custody {
     all {
       s.slot == "Stage", not(s.stagePublished),
       s' = s.with("stagePublished", ok),
+      dispatched' = true,
       last' = event("stagePublish", "", store, if (ok) "Published" else "Identity"),
     }
   }
@@ -90,6 +120,7 @@ module custody {
     all {
       s.slot == "Stage", s.destination == nil, s.stagePublished or s.seal == missing,
       s' = if (stamp != unused) s.with("destination", p).with("slot", kind) else s,
+      dispatched' = true,
       last' = event("create", kind, p.inode, if (stamp != unused) "Created" else "Identity")
         .with("first", a).with("second", b),
     }
@@ -100,19 +131,54 @@ module custody {
     val pins = if (s.destination == nil) observed else s.destination
     val domain = if (s.slot != "None") s.domain else "Installed"
     all {
-      s.stored == blank, (s.slot == "None" or s.slot == "Candidate"),
+      not(s.physical), s.stored == blank, (s.slot == "None" or s.slot == "Candidate"),
       s' = s.with("domain", domain).with("slot", "Installed").with("opened", true)
         .with("destination", pins).with("installedSibling", sibling).with("placement", [pins, nil])
         .with("exists", members.union(Set(9)))
         .with("stored", blank.with("version", version).with("node", pins).with("sibling", sibling)
           .with("ready", members)),
+      dispatched' = true,
       last' = event("inventory", "", version, "Ready"),
+    }
+  }
+
+  // The install and the reread of converted bytes have independent outcomes.
+  // Conversion only changes the encoded format and leaves live inode evidence intact.
+  action installV3(observed: Inventory): bool = {
+    val expected = if (s.slot == "Candidate")
+      layout(absent).with("root", s.destination).with("sibling", s.sourceSibling) else layout(observed.root.stamp)
+    val ok = observed == expected and valid(observed.root) and observed.root.stamp != unused
+    val inventoryRecord = blank.with("version", 3).with("node", observed.root)
+      .with("sibling", observed.sibling).with("ready", members)
+    val outcome = if (ok) s.with("domain", "Installed").with("slot", "Installed").with("opened", true)
+      .with("installed", observed).with("destination", observed.root).with("installedSibling", observed.sibling)
+      .with("placement", [observed.root, nil]).with("stored", inventoryRecord)
+      .with("exists", members.union(Set(9))).with("creations", 11) else s
+    all {
+      s.physical, s.stored == blank, s.slot == "None" or s.slot == "Candidate",
+      s' = outcome.with("leaseAcquires", s.leaseAcquires + 1).with("leaseReleases", s.leaseReleases + 1),
+      dispatched' = true,
+      last' = event("installV3", "", 3, if (ok) "Installed" else "Identity")
+        .with("primary", if (ok) "None" else "Identity").with("observed", observed),
+    }
+  }
+
+  action legacyStatus(version: int, observed: Inventory): bool = {
+    val ok = allAbsent(observed) and observed == s.installed
+    val legacy = s.stored.with("version", version).with("node", s.stored.node.with("stamp", absent))
+    all {
+      s.physical, s.opened, s.slot == "Installed", s.stored.version == 3, version == 1 or version == 2,
+      s' = s.with("stored", legacy).with("opened", ok).with("blocked", not(ok)),
+      dispatched' = true,
+      last' = event("legacyStatus", "", version, if (ok) "Ready" else "Identity")
+        .with("primary", if (ok) "None" else "Identity").with("observed", observed),
     }
   }
 
   action swap: bool = all {
     s.slot == "Installed", s.opened, s.save == "None",
     s' = s.with("slot", "Retired").with("placement", [s.placement[1], s.placement[0]]),
+    dispatched' = true,
     last' = event("swap", "", 0, "Retired"),
   }
 
@@ -137,6 +203,7 @@ module custody {
       else if (kind == "complete") (s.stored.pending != 0 and s.synced and not(s.exists.contains(s.stored.pending)))
       else s.stored.version < 3,
       s' = if (ok) s.with("save", "PendingFile").with("staged", update.with("version", 3)) else s,
+      dispatched' = true,
       last' = event("save", kind, if (authority) update.pending else -1,
         if (ok) "PendingFile" else if (not(authority)) "Unauthorized" else "Identity"),
     }
@@ -152,6 +219,7 @@ module custody {
         else if (phase == "Renamed") s.with("stored", s.staged).with("staged", blank)
           .with("save", "None").with("synced", false)
         else s.with("save", nextPhase),
+      dispatched' = true,
       last' = event(if (phase == "PendingFile") "fileSync" else if (phase == "FileSynced") "rename" else "directorySync",
         "", s.staged.pending, if (wasExact) "Published" else "Identity"),
     }
@@ -160,6 +228,7 @@ module custody {
   action crash: bool = all {
     s.opened, s.stored.version != 0,
     s' = s.with("opened", false).with("synced", false),
+    dispatched' = true,
     last' = event("crash", s.save, s.stored.pending, "Closed"),
   }
 
@@ -168,14 +237,20 @@ module custody {
     val pendingFile = s.save == "PendingFile" or s.save == "FileSynced"
     val ok = not(pendingFile) and codec == "exact"
       and observedExact(disk, s.destination, s.installedSibling, s.exists, s.slot)
-    val result = if (pendingFile) "Recovery_Required" else if (codec != "exact") "Record"
+    val codecResult = if (codec == "exact") "None" else "Record"
+    val physicalBounds = s.physical and codec == "oversized" and not(pendingFile)
+    val result = if (physicalBounds) "Bounds" else if (pendingFile) "Recovery_Required" else if (codec != "exact") "Record"
       else if (not(ok)) "Identity"
       else if (disk.pending != 0 and not(s.exists.contains(disk.pending))) "Partial" else "Reopened"
     all {
       not(s.opened), s.stored.version != 0,
       s' = if (ok) s.with("opened", true).with("stored", disk).with("save", "None").with("staged", blank)
         else s.with("blocked", true),
-      last' = event("reopen", codec, disk.pending, result),
+      dispatched' = true,
+      last' = event("reopen", codec, disk.pending, result)
+        .with("codec", if (pendingFile or physicalBounds) "NotRead" else codecResult)
+        .with("primary", if (ok) "None" else result)
+        .with("bytes", if (codec == "oversized") 4097 else if (codec == "exact" and disk.version == 3) 3408 else 0),
     }
   }
 
@@ -185,6 +260,7 @@ module custody {
       not(s.opened), s.slot == "Installed", s.stored.version > 0, s.stored.version < 3, s.save == "None",
       s.destination.stamp == absent,
       s' = s.with("destination", changed).with("placement", [changed, nil]),
+      dispatched' = true,
       last' = event("legacyDrift", "absentToPresent", 0, "Changed"),
     }
   }
@@ -200,6 +276,7 @@ module custody {
       s' = s.with("substituted", true)
         .with("installedSibling", if (kind == "sibling") s.installedSibling.with("inode", 12) else s.installedSibling)
         .with("destination", changed).with("placement", [nil, changed]),
+      dispatched' = true,
       last' = event("substitute", kind, s.stored.pending, "Changed"),
     }
   }
@@ -214,6 +291,7 @@ module custody {
         else s.with("exists", s.exists.exclude(Set(index)))
           .with("placement", if (index == 9) [nil, nil] else s.placement)
           .with("sawResume", resumed),
+      dispatched' = true,
       last' = event("unlink", if (s.exists.contains(index)) "present" else "absent", index,
         if (not(wasExact)) "Identity" else if (s.exists.contains(index)) "Unlinked" else "AlreadyAbsent"),
     }
@@ -222,6 +300,7 @@ module custody {
   action parentSync: bool = all {
     s.opened, not(s.blocked), s.save == "None", exact, s.stored.pending != 0, not(s.exists.contains(s.stored.pending)),
     s' = s.with("synced", true),
+    dispatched' = true,
     last' = event("parentSync", "", s.stored.pending, "Synced"),
   }
 
@@ -230,7 +309,15 @@ module custody {
     present.with("names", "extra"), noRead.with("probe", "value"), present.with("digest", 0),
     present.with("digest", 2)]
 
+  action stutter: bool = all {
+    s.stored.complete or s.blocked, s' = s, last' = last, dispatched' = false,
+  }
+
   action step = any {
+    validateStamp(digest(0)), validateStamp(absent), validateStamp(digest(1)),
+    installV3(layout(absent)), installV3(layout(digest(1))),
+    installV3(layout(absent).with("root", s.destination).with("sibling", s.sourceSibling)),
+    legacyStatus(1, s.installed), legacyStatus(2, s.installed),
     {
       nondet i = 0.to(10).oneOf()
       any { observe("Control", classes[i], classes[i]), observe("State", classes[i], present) }
@@ -256,10 +343,18 @@ module custody {
       }
     },
     unlink, parentSync,
-    all { s.stored.complete or s.blocked, s' = s, last' = last },
+    stutter,
   }
 
   val safe = and {
+    s.leaseAcquires == s.leaseReleases,
+    last.op == "legacyStatus" and last.result == "Ready" implies allAbsent(last.observed),
+    last.op == "installV3" and last.primary == "None" implies
+      (s.creations == 11 and s.stored.version == 3 and s.installed == last.observed),
+    last.op == "reopen" and last.result == "Bounds" implies
+      (s.physical and last.bytes == 4097 and last.codec == "NotRead"),
+    s.physical and s.slot == "Retired" and not(s.exists.contains(9)) implies
+      (s.placement[1] == nil and s.stored.node.inode != 0),
     valid(s.stored.node), valid(s.stored.sibling), valid(s.destination),
     s.stored.removed.subseteq(s.stored.ready),
     s.stored.removed.intersect(s.exists) == Set(),
@@ -345,4 +440,27 @@ module custody {
     .then(observe("Control", classes[8], classes[8])).expect(last.result == "Identity")
     .then(observe("Control", classes[9], classes[9])).expect(last.result == "Identity")
     .then(observe("Control", classes[1], classes[10])).expect(safe and last.result == "Identity")
+  action physicalAbsent = physicalInit.then(installV3(layout(absent)))
+    .expect(safe and s.stored.version == 3 and s.creations == 11 and allAbsent(s.installed))
+  run physical_absent_to_present_run = physicalAbsent.then(legacyStatus(2, layout(absent)))
+    .expect(safe and s.stored.version == 2 and last.primary == "None")
+    .then(swap).then(savePending).expect(safe and s.stored.version == 3 and s.stored.pending == 8)
+    .then(substitute("present")).then(unlink).expect(safe and not(noSubstitution) and s.exists.contains(8))
+    .then(stutter).expect(safe and not(dispatched) and last.result == "Identity")
+  run physical_present_legacy_refusal_run = physicalInit.then(installV3(layout(digest(1))))
+    .expect(safe and last.primary == "None").then(legacyStatus(2, layout(digest(1))))
+    .expect(safe and last.primary == "Identity" and s.stored.version == 2 and s.stored.node.stamp == absent)
+  run physical_legacy_v1_run = physicalAbsent.then(legacyStatus(1, layout(absent))).then(crash).then(reopen("exact"))
+    .expect(safe and last.primary == "None" and s.stored.version == 1)
+    .then(save("upgrade", false)).expect(safe and last.result == "Unauthorized" and s.stored.version == 1)
+  run physical_record_bounds_run = physicalAbsent.then(crash).then(reopen("truncated"))
+    .expect(safe and last.primary == "Record" and last.codec == "Record")
+    .then(reopen("trailing")).expect(safe and last.primary == "Record" and last.codec == "Record")
+    .then(reopen("oversized")).expect(safe and last.primary == "Bounds" and last.codec == "NotRead")
+  run physical_canonical_record_run = physicalAbsent.then(crash).then(reopen("exact"))
+    .expect(safe and last.bytes == 3408 and last.primary == "None" and s.installed == layout(absent))
+  run physical_zero_stamp_run = physicalInit.then(validateStamp(digest(0)))
+    .expect(safe and last.result == "Record")
+    .then(observe("Control", present, present)).expect(safe and last.result == "Observed" and last.index == 2)
+
 }
