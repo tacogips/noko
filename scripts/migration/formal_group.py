@@ -351,7 +351,7 @@ def capture(formal, raven, owner, config, plan):
     revision = formal.selected_revision(owner)
     code = formal.drivers(Path(__file__), Path(__file__).with_name("formal_gates.py"))
     common = dict(version=1, cwd=str(root.resolve()), ravenRevision=revision, raven=formal.file_input(raven),
-                  stdin="devnull", stream="Raven stdout and stderr", settings=formal.raven_settings(), driver=code)
+                  stdin="devnull", stream="Raven stdout and stderr", settings=formal.raven_settings("verify", "lean"), driver=code)
     variants = model_settings(config, plan)
     tool_inputs = {}
     trees = {}

@@ -128,14 +128,16 @@ def raven_config():
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
 
 
-def raven_settings():
+def raven_settings(*sections):
     path = raven_config()
-    return digest(path) if path.is_file() else None
+    if not path.is_file():
+        return {}
+    config = tomllib.loads(path.read_text())
+    return {section: config[section] for section in sections if section in config}
 
 
 def veil_inputs():
-    config = raven_config()
-    settings = tomllib.loads(config.read_text()).get("veil", {}) if config.is_file() else {}
+    settings = raven_settings("veil").get("veil", {})
     directory = Path(os.environ.get("RAVEN_VEIL_HOME") or settings.get("home") or
                      Path.home() / ".cache/raven/veil").expanduser().absolute()
     files = {}
@@ -218,7 +220,9 @@ def fingerprint(argv, spec, timeout, raven, revision, extra=(), *, stream="merge
             tools["veil"] = veil_inputs()
     record = dict(version=2, files=files, argv=list(argv), executable=actual, seconds=timeout,
                   raven=revision, tools=tools, env=opts, stream=stream, stdin="devnull",
-                  cwd=str(Path.cwd().resolve()), settings=raven_settings(), drivers=drivers())
+                  cwd=str(Path.cwd().resolve()),
+                  settings=raven_settings("veil") if search else raven_settings("lean") if lean else {},
+                  drivers=drivers())
     run_dir = os.environ.get("RAVEN_RUN_DIR")
     if run_dir and lean:
         capture = (Path(run_dir) / "capture").resolve()

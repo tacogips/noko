@@ -159,6 +159,18 @@ class EvidenceTests(unittest.TestCase):
                                         history_folder=authority), 124)
         self.assertEqual(self.statuses, [])
 
+    def test_unrelated_project_config_and_empty_directories_do_not_change_direct_key(self):
+        proof = self.root / "Good.lean"
+        proof.write_text("theorem t : True := trivial\n")
+        with patch.object(formal, "ROOT", self.root):
+            def key():
+                return formal.fingerprint(["lean", "prove", str(proof)], proof, 180,
+                                          Path(__file__), "r")[0]
+            before = key()
+            (self.root / "raven.json").write_text('{"version":1,"skip":{"Elsewhere.lean":"Other check"}}')
+            (self.root / "empty").mkdir()
+            self.assertEqual(before, key())
+
     def test_generated_lean_keys_require_the_same_source_and_template(self):
         proof = self.root / "Prompt.lean"
         template = self.root / "Vectors.lean.in"
