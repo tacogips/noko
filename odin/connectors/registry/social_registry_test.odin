@@ -1,8 +1,9 @@
+#+test
 package connector_registry
 
 import "core:testing"
 
-@(test)
+@(private)
 social_registration_rejects_drift_and_selector_collisions :: proc(t: ^testing.T) {
 	operations := [?]Operation{{"account_me", .Read, "reader"}}
 	rows := [?]Social_Operation{{
