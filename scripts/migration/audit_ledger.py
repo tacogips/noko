@@ -825,9 +825,9 @@ def dispatch(sources):
 
 def check_appended_dispatch(sources, routes):
     for root, order, handler in (
-        ("serve", 34, "webcli . process_main"),
-        ("worker", 48, "workerhost . process_main"),
-        ("service", 133, "service_main"),
+        ("serve", 35, "webcli . process_main"),
+        ("worker", 49, "workerhost . process_main"),
+        ("service", 136, "service_main"),
     ):
         spelling = f"noko {root}"
         matches = [i for i, route in enumerate(routes, 1) if spelling in route.paths]

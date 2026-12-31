@@ -386,51 +386,62 @@ class AuditControls(unittest.TestCase):
             'args [ 2 ] == "reconcile" )'
         )
         expected = (
-            (21, "351–353 #96e6ae99c07fa4a5", (package + " && package_store_claims ( args [ 2 ] )",),
+            (8, "286–288 #fdfbbcf436cf81a7", ('when ODIN_OS == . Darwin',
+             'if len ( args ) >= 2 && args [ 1 ] == "connector"',
+             'if code , handled := connector_family_help ( args [ 2 : ] ) ; handled'), "code"),
+            (22, "356–358 #96e6ae99c07fa4a5", (package + " && package_store_claims ( args [ 2 ] )",),
              "package_store_main ( args [ 2 : ] )"),
-            (22, "355–357 #7f6cc87211ba33ca", (workflow_package + " && package_store_claims ( args [ 3 ] )",),
+            (23, "360–362 #7f6cc87211ba33ca", (workflow_package + " && package_store_claims ( args [ 3 ] )",),
              "package_store_main ( args [ 3 : ] )"),
-            (23, "361–363 #5f3e46446f1f3e59", (package_claim, "if registry_grant_present ( args [ 2 : ] )"),
+            (24, "366–368 #5f3e46446f1f3e59", (package_claim, "if registry_grant_present ( args [ 2 : ] )"),
              "package_query_main ( args [ 2 : ] )"),
-            (24, "361–364 #fd7386cdfe237e5b", (package_claim,), "pkgcli . process_main ( args [ 2 : ] )"),
-            (25, "366–368 #d1e2b32d413d1f7b", (workflow_package_claim, "if registry_grant_present ( args [ 3 : ] )"),
+            (25, "366–369 #fd7386cdfe237e5b", (package_claim,), "pkgcli . process_main ( args [ 2 : ] )"),
+            (26, "371–373 #d1e2b32d413d1f7b", (workflow_package_claim, "if registry_grant_present ( args [ 3 : ] )"),
              "package_query_main ( args [ 3 : ] )"),
-            (26, "366–369 #c4da828fc4a6c5ff", (workflow_package_claim,), "pkgcli . process_main ( args [ 3 : ] )"),
-            (29, "380–381 #0e063a2ab9ea4d1b", ('if len ( args ) >= 2 && args [ 1 ] == "research"',),
+            (27, "371–374 #c4da828fc4a6c5ff", (workflow_package_claim,), "pkgcli . process_main ( args [ 3 : ] )"),
+            (30, "385–386 #0e063a2ab9ea4d1b", ('if len ( args ) >= 2 && args [ 1 ] == "research"',),
              "researchcli . process_main ( args [ 2 : ] , research_model , research_read_run )"),
-            (34, "403–404 #623c4c4e70b7f5cf", ('if len ( args ) >= 2 && args [ 1 ] == "serve"',),
+            (35, "408–409 #623c4c4e70b7f5cf", ('if len ( args ) >= 2 && args [ 1 ] == "serve"',),
              "webcli . process_main ( args [ 2 : ] )"),
-            (48, "453–454 #a1faebcec568e2ca", ('if len ( args ) >= 2 && args [ 1 ] == "worker"',),
+            (49, "458–459 #a1faebcec568e2ca", ('if len ( args ) >= 2 && args [ 1 ] == "worker"',),
              "workerhost . process_main ( args [ 2 : ] )"),
-            (91, "562–564 #d92ac6adf560e819", (public_workflow,),
+            (92, "563–565 #344cfe3357b0c7e7", (
+                'if len ( args ) >= 4 && args [ 1 ] == "workflow" && ( args [ 2 ] == "run" || '
+                'args [ 2 ] == "resume" ) && args [ 3 ] == "--store" && runhost . media_selected ( args [ 4 : ] )',),
+             "media_process_main ( args [ 2 ] , args [ 3 : ] )"),
+            (93, "571–573 #d92ac6adf560e819", (public_workflow,),
              "public_workflow_process_main ( args [ 2 ] , args [ 3 : ] )"),
-            (100, "599–600 #3c6bfc7e66898488", (validate, "if description . claims_validation ( args [ 3 : ] )"),
+            (102, "608–609 #3c6bfc7e66898488", (validate, "if description . claims_validation ( args [ 3 : ] )"),
              "effective_validation_main ( args [ 2 : ] )"),
-            (101, "599–601 #7e92c19008c94cdc", (validate,), "phcli . validate_main ( args [ 3 : ] )"),
-            (129, "706–707 #35163505fc0900d4", ('if len ( args ) >= 2 && args [ 1 ] == "web"',),
+            (103, "608–610 #7e92c19008c94cdc", (validate,), "phcli . validate_main ( args [ 3 : ] )"),
+            (131, "715–716 #35163505fc0900d4", ('if len ( args ) >= 2 && args [ 1 ] == "web"',),
              "web_main ( args [ 2 : ] )"),
-            (133, "719–720 #d804db35f2c6a7da", ('if len ( args ) >= 2 && args [ 1 ] == "service"',),
+            (134, "724–726 #2c45b290afe0b52b", ('if len ( args ) >= 2 && args [ 1 ] == "connector"',
+             'when ODIN_OS == . Darwin', 'if code , handled := connector_family_run ( args [ 2 : ] ) ; handled'), "code"),
+            (135, "724–728 #b5e440356a60c10d", ('if len ( args ) >= 2 && args [ 1 ] == "connector"',),
+             "connectorhost . process_main ( args [ 2 : ] )"),
+            (136, "731–732 #d804db35f2c6a7da", ('if len ( args ) >= 2 && args [ 1 ] == "service"',),
              "service_main ( args [ 2 : ] )"),
         )
-        self.assertEqual(len(routes), 143)
+        self.assertEqual(len(routes), 146)
         for order, span, predicates, expression in expected:
             route = routes[order - 1]
             # Check the parsed route before the digest so controls identify the changed behavior.
             self.assertEqual(route.predicates, predicates, f"dispatch predicate at exit {order}")
             self.assertEqual(route.exit, expression, f"dispatch expression at exit {order}")
             self.assertEqual(route.ref, f"{audit.MAIN}:{span}", f"dispatch span at exit {order}")
-        for root, order in (("serve", 34), ("worker", 48), ("service", 133)):
+        for root, order in (("serve", 35), ("worker", 49), ("service", 136)):
             self.assertEqual([i for i, route in enumerate(routes, 1) if f"noko {root}" in route.paths], [order])
         self.assertEqual((routes[-1].line, routes[-1].predicates, routes[-1].exit),
-                         (758, (), "aicli . process_main ( args )"))
+                         (770, (), "aicli . process_main ( args )"))
 
     def test_integrated_dispatch_and_reverse_links(self):
         self.assert_integrated_routes(audit.dispatch(self.sources))
         reverse = {row["command"]: row for row in self.report["reverse"]["commands"]}
         for command, orders in (
-            ("noko package", [21, 23, 24]),
-            ("noko workflow package", [22, 25, 26]),
-            ("noko workflow validate", [100, 101]),
+            ("noko package", [22, 24, 25]),
+            ("noko workflow package", [23, 26, 27]),
+            ("noko workflow validate", [102, 103]),
         ):
             self.assertEqual(reverse[command]["dispatch"], orders, command)
             self.assertEqual(reverse[command]["status"], "open", command)
@@ -438,10 +449,14 @@ class AuditControls(unittest.TestCase):
     def test_integrated_dispatch_rejects_misrouting(self):
         self.assert_integrated_routes(audit.dispatch(self.sources))
         for old, new, diagnostic in (
-            ("package_query_main(args[2:])", "package_query_main(args[3:])", "dispatch expression at exit 23"),
-            ("if description.claims_validation(args[3:])", "if true", "dispatch predicate at exit 100"),
+            ("connector_family_help(args[2:])", "connector_family_run(args[2:])", "dispatch predicate at exit 8"),
+            ("media_process_main(args[2], args[3:])", "media_process_main(args[2], args[4:])",
+             "dispatch expression at exit 92"),
+            ("connector_family_run(args[2:])", "connector_family_help(args[2:])", "dispatch predicate at exit 134"),
+            ("package_query_main(args[2:])", "package_query_main(args[3:])", "dispatch expression at exit 24"),
+            ("if description.claims_validation(args[3:])", "if true", "dispatch predicate at exit 102"),
             ("public_workflow_process_main(args[2], args[3:])",
-             "rh.process_main(args[2], args[3:], state_route_link())", "dispatch expression at exit 91"),
+             "rh.process_main(args[2], args[3:], state_route_link())", "dispatch expression at exit 93"),
         ):
             with self.subTest(changed=old):
                 source = self.edited_sources([(audit.MAIN, old, new)])
@@ -451,8 +466,8 @@ class AuditControls(unittest.TestCase):
     def test_validate_selector_candidates_do_not_attest_a_route(self):
         capabilities = {row["key"][0]: row["current"] for row in self.report["ledgers"]["capabilities"]}
         for command, spans in (
-            ("workflow validate", ("599–600 #3c6bfc7e66898488", "599–601 #7e92c19008c94cdc")),
-            ("workflow manifest validate", ("633–635 #a1fae9a1b763df1d",)),
+            ("workflow validate", ("608–609 #3c6bfc7e66898488", "608–610 #7e92c19008c94cdc")),
+            ("workflow manifest validate", ("642–644 #a1fae9a1b763df1d",)),
         ):
             with self.subTest(command=command):
                 current = capabilities[f"cli:{command}"]
