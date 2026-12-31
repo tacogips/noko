@@ -57,6 +57,9 @@ class Binding:
     binary_sha256: bytes
     device: int
     inode: int
+    # Parent-selected semantics for binary_sha256. Both grammars use the
+    # frozen v1 byte layout. The producer's events cannot select a grammar.
+    lock_grammar: int = 1
 
 
 @dataclass(frozen=True)
@@ -124,11 +127,13 @@ class Stream:
 
 def decode_events(raw, binding):
     """Decode one reaped event area against its independent parent Binding."""
+    require(type(binding.lock_grammar) is int and binding.lock_grammar in (1, 2),
+            "unsupported submission lock grammar")
     require(type(raw) is bytes and len(raw) == FILE_SIZE, "event file extent")
     (magic, version, role, nonce, invocation, digest, device, inode,
      count, invalid, seal, padding) = HEADER.unpack_from(raw)
     require((magic, version) == (b"NXRAUD01", 1), "event ABI")
-    require(Binding(role, nonce, invocation, digest, device, inode) == binding,
+    require(Binding(role, nonce, invocation, digest, device, inode, binding.lock_grammar) == binding,
             "foreign event binding")
     require(role in (1, 2) and ZERO not in (nonce, invocation, digest)
             and 0 <= device <= 0xffffffff and inode > 0, "invalid binding")

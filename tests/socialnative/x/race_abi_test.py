@@ -1,6 +1,7 @@
 """Regression vectors for the packed Darwin ABI emitted by intentstore."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
@@ -13,6 +14,10 @@ from race_oracle_files import (
 
 BINDING = Binding(1, b"n" * 32, b"i" * 32, b"b" * 32, 9, 12)
 UID, DIRECTORY, FD = 501, 3, 7
+SUBMISSION_CREATE = (0x01000B06, 0o600, 0)
+SUBMISSION_EXISTS = (0x01000B06, 0o600, 17)
+SUBMISSION_LOOKUP = (0x01000106, 0, 0)
+EXCLUSIVE_BINDING = replace(BINDING, lock_grammar=2)
 
 
 class Capture:
@@ -155,6 +160,137 @@ def mutate(raw, index, field, value):
 
 
 class RaceABITest(unittest.TestCase):
+    def lock_capture(self, attempts, *, kind=1, flock_errno=0, open_first=False,
+                     skip_regular=False, extra=False, closes=1):
+        capture = Capture()
+        leaf = commitment(BINDING.nonce, 1, b"social-v1-69696969696969696969696969696969-7")
+        opened = any(not row[2] for row in attempts)
+        acquired = opened and not flock_errno
+        with capture.span(40):
+            with capture.span(5, (kind,), result=FD if acquired else -1, tag=leaf):
+                if not open_first:
+                    capture.metadata()
+                for flags, mode, error in attempts:
+                    attempt = capture.open(leaf, flags, mode, error=error)
+                    if not error:
+                        fd = attempt
+                if open_first:
+                    capture.metadata()
+                if opened:
+                    if not skip_regular:
+                        capture.metadata(fd=fd, size=0)
+                    capture.call(13, (FD, 6), fd=fd, result=-1 if flock_errno else 0, errno=flock_errno)
+                    if not acquired:
+                        for _ in range(closes):
+                            capture.call(18, (FD,), fd=fd)
+                if extra:
+                    capture.call(22, (0, 0))
+            if acquired:
+                for _ in range(closes):
+                    capture.call(18, (FD,), fd=fd)
+        return capture, leaf
+
+    def audit_lock(self, raw, fixture, leaf):
+        stream = decode_events(raw, EXCLUSIVE_BINDING)
+        scope, = stream.all(5)
+        return FileAudit(stream, fixture).locks(scope, leaf)
+
+    def test_exclusive_lock_keeps_each_open_result_and_owns_only_the_success(self):
+        for attempts in ((SUBMISSION_CREATE,), (SUBMISSION_EXISTS, SUBMISSION_LOOKUP)):
+            with self.subTest(attempts=attempts):
+                capture, leaf = self.lock_capture(attempts)
+                access = self.audit_lock(capture.raw(), capture.fixture, leaf)
+                self.assertEqual(access.state, "held")
+                self.assertEqual(tuple(op.errno for op in access.lock_opens), tuple(row[2] for row in attempts))
+                self.assertEqual(access.opened, access.lock_opens[-1])
+                for use in (access.stat, access.flock, access.close):
+                    self.assertEqual(use.begin.fd_id, access.opened.begin.op)
+                if len(attempts) == 2:
+                    first = access.lock_opens[0]
+                    self.assertEqual((first.result, first.end.fd_id), (-1, 0))
+
+    def test_exclusive_lock_distinguishes_open_refusals(self):
+        for attempts, errnos, state in (
+            (((0x01000B06, 0o600, 2),), (2,), "lock-open-io"),
+            (((0x01000B06, 0o600, 62),), (62,), "lock-open-io"),
+            ((SUBMISSION_EXISTS, (0x01000106, 0, 2)), (17, 2), "lock-open-io"),
+            ((SUBMISSION_EXISTS, (0x01000106, 0, 17)), (17, 17), "lock-open-io"),
+            ((SUBMISSION_EXISTS, (0x01000106, 0, 62)), (17, 62), "lock-symlink"),
+        ):
+            with self.subTest(attempts=attempts):
+                capture, leaf = self.lock_capture(attempts)
+                access = self.audit_lock(capture.raw(), capture.fixture, leaf)
+                self.assertEqual(access.state, state)
+                self.assertEqual(tuple(op.errno for op in access.lock_opens), errnos)
+                self.assertEqual(access.opened.errno, errnos[-1])
+                self.assertIsNone(access.close)
+                self.assertIsNone(access.flock)
+
+    def test_exclusive_lock_rejects_missing_extra_and_illegal_fallback(self):
+        for label, attempts in (
+            ("no exclusive open", ()),
+            ("only existing open", (SUBMISSION_LOOKUP,)),
+            ("missing fallback", (SUBMISSION_EXISTS,)),
+            ("duplicated exclusive open", (SUBMISSION_EXISTS, SUBMISSION_EXISTS, SUBMISSION_LOOKUP)),
+            ("duplicated fallback", (SUBMISSION_EXISTS, (0x01000106, 0, 2), SUBMISSION_LOOKUP)),
+            ("reversed opens", ((0x01000106, 0, 2), SUBMISSION_CREATE)),
+            ("fallback after ENOENT", ((0x01000B06, 0o600, 2), SUBMISSION_LOOKUP)),
+            ("fallback after success", (SUBMISSION_CREATE, (0x01000106, 0, 2))),
+        ):
+            with self.subTest(label=label):
+                capture, leaf = self.lock_capture(attempts)
+                with self.assertRaises(AuditError):
+                    self.audit_lock(capture.raw(), capture.fixture, leaf)
+        for options in ({"open_first": True}, {"skip_regular": True}, {"extra": True}):
+            with self.subTest(options=options):
+                capture, leaf = self.lock_capture((SUBMISSION_EXISTS, SUBMISSION_LOOKUP), **options)
+                with self.assertRaises(AuditError):
+                    self.audit_lock(capture.raw(), capture.fixture, leaf)
+        capture, leaf = self.lock_capture(((0x01000306, 0o600, 0),), kind=2)
+        self.assertEqual(self.audit_lock(capture.raw(), capture.fixture, leaf).state, "held")
+        capture, leaf = self.lock_capture((SUBMISSION_EXISTS, SUBMISSION_LOOKUP), kind=2)
+        with self.assertRaises(AuditError):
+            self.audit_lock(capture.raw(), capture.fixture, leaf)
+
+    def test_exclusive_lock_rejects_mutated_operands_and_lifetimes(self):
+        capture, leaf = self.lock_capture((SUBMISSION_EXISTS, SUBMISSION_LOOKUP), flock_errno=35)
+        raw = capture.raw()
+        access = self.audit_lock(raw, capture.fixture, leaf)
+        self.assertEqual(access.state, "busy")
+        first, lookup = access.lock_opens
+        stream = decode_events(raw, EXCLUSIVE_BINDING)
+        directory = stream.all(9)[0]
+        for slot, field, value in (
+            (first.begin, 9, DIRECTORY + 1), (lookup.begin, 9, DIRECTORY + 1),
+            (first.begin, 10, 0x01000306), (lookup.begin, 10, 0x01000306),
+            (first.begin, 11, 0o644), (lookup.begin, 11, 0o600),
+            (first.begin, 15, b"f" * 32), (lookup.begin, 15, b"f" * 32),
+            (first.end, 4, first.begin.op), (first.end, 8, 2),
+            (lookup.end, 4, first.begin.op), (lookup.end, 8, 17),
+            (lookup.begin, 3, 1), (directory.end, 10, 99),
+            (access.flock.begin, 10, 2), (access.stat.begin, 4, first.begin.op),
+        ):
+            with self.subTest(slot=slot.index, field=field), self.assertRaises(AuditError):
+                self.audit_lock(mutate(raw, slot.index, field, value), capture.fixture, leaf)
+        renamed = raw
+        for op in (access.scope, first, lookup):
+            renamed = mutate(renamed, op.begin.index, 15, b"f" * 32)
+        with self.assertRaisesRegex(AuditError, "^open leaf, flags or directory$"):
+            self.audit_lock(renamed, capture.fixture, leaf)
+        for flock_errno in (0, 35):
+            with self.subTest(flock_errno=flock_errno):
+                capture, leaf = self.lock_capture((SUBMISSION_EXISTS, SUBMISSION_LOOKUP), flock_errno=flock_errno)
+                raw = capture.raw()
+                access = self.audit_lock(raw, capture.fixture, leaf)
+                broken = mutate(mutate(raw, access.close.end.index, 7, -1), access.close.end.index, 8, 5)
+                with self.assertRaisesRegex(AuditError, "missing, duplicated or failed close"):
+                    self.audit_lock(broken, capture.fixture, leaf)
+                for closes in (0, 2):
+                    capture, leaf = self.lock_capture((SUBMISSION_EXISTS, SUBMISSION_LOOKUP),
+                                                      flock_errno=flock_errno, closes=closes)
+                    with self.assertRaisesRegex(AuditError, "missing, duplicated or failed close"):
+                        self.audit_lock(capture.raw(), capture.fixture, leaf)
+
     def publication(self, *, exists=False):
         capture = Capture()
         with capture.span(40):

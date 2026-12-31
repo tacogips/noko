@@ -23,6 +23,13 @@ The native evidence binds operands at the call sites that own them:
 approval coordinates under shared apply, authority and wire under each
 authorization, and matched evidence under the authenticated receipt.
 The earlier offline witness format binds operands inside predicate spans.
+
+For the exclusive-create submission binary, the caller must set
+Binding(..., lock_grammar=2) when binding the independently pinned
+binary_sha256. Use the same selection for the pair, fault, and status
+invocations of that binary. The packed header and slots are still ABI v1.
+Only a dedicated preexisting-lock control passes preexisting_submission=True
+to audit_pair, with a preserved initial submission entry.
 """
 
 from collections import defaultdict, deque
@@ -56,8 +63,9 @@ class Fixture:
 
     records maps kind to Record from record_evidence for the expected leaves.
     initial/final map leaf commitment to Entry, including unrelated evidence.
-    clock/submission/resource/resolution are leaf commitments. confirmation
-    holds the domain-4 operand commitments in role order. The runner pins
+    clock/submission/resource/resolution are leaf commitments. The submission
+    commitment is derived from the independently authenticated Preview intent.
+    confirmation holds the domain-4 operand commitments in role order. The runner pins
     the directory and verifies a closed, isolated process/peer topology with
     no outstanding descriptors from setup, replacement or other writers.
     ticket_count is the final atomic counter. barrier_tickets are independently
@@ -129,6 +137,7 @@ class Prediction:
     inventory: tuple
     issued: int
     bounds: tuple
+    submission_creator: int | None = None
 
 
 @dataclass(frozen=True)
@@ -199,6 +208,8 @@ class _Process:
         self.s, self.f = stream, fixture
         self.files = FileAudit(stream, fixture)
         self.size = _record_size(fixture)
+        require(stream.binding.lock_grammar == 1 or self.size == NATIVE_RECORD_SIZE,
+                "exclusive submission grammar requires native evidence")
         self.native = NativeEvidence(stream, fixture, self.files) if self.size == NATIVE_RECORD_SIZE else None
         self.apply_scope = self.status_scope = self.reopen_scope = self.exchange = None
         self.reads, self.creates, self.locks = [], [], []
@@ -391,7 +402,8 @@ class _Process:
             return Row("busy", U, 0)
         if lock.state != "held":
             failed = lock.flock if lock.flock is not None else lock.opened
-            raise AuditError(f"role {self.role} submission {lock.state} (errno {failed.errno})")
+            initial = f", exclusive create errno {lock.lock_opens[0].errno}" if len(lock.lock_opens) == 2 else ""
+            raise AuditError(f"role {self.role} submission {lock.state} (errno {failed.errno}{initial})")
         ready = self.pred(26, scope=self.apply_scope)
         if not self.s.all(2):
             fresh, = self.elapsed("expired")
@@ -727,7 +739,7 @@ def _record_size(fixture):
     return entry.metadata.size
 
 
-def _validate_fixture(f, bindings, *, fault=None, snapshot=False):
+def _validate_fixture(f, bindings, *, fault=None, snapshot=False, preexisting_submission=False):
     require(len(f.directory_fd) == len(f.now) == len(f.confirmation) == len(bindings)
             and all(type(fd) is int and fd >= 3 for fd in f.directory_fd)
             and f.uid >= 0 and f.issued > 0 and f.expires - f.issued == 300
@@ -789,10 +801,13 @@ def _validate_fixture(f, bindings, *, fault=None, snapshot=False):
     else:
         # The integrated journey may already hold the persistent resource
         # lock inode from a prior submission. It must remain byte-identical.
-        forbidden = new | {f.resolution, f.submission}
+        forbidden = new | {f.resolution}
+        if not preexisting_submission:
+            forbidden.add(f.submission)
         if size == LEGACY_RECORD_SIZE:
             forbidden.add(f.resource)
-        require(not set(f.initial) & forbidden and preview[2] in f.confirmation
+        require((f.submission in f.initial) == preexisting_submission
+                and not set(f.initial) & forbidden and preview[2] in f.confirmation
                 and {records[PREVIEW].leaf, f.clock} <= f.initial.keys()
                 and set(f.final) == set(f.initial) | new | {f.submission, f.resource}
                 and all(f.final[leaf] == entry for leaf, entry in f.initial.items()),
@@ -921,16 +936,33 @@ def _pair_edges(graph, winner, observer, row, request):
     return row
 
 
-def audit_pair(*, event_files, bindings, fixture, peer):
+def _submission_creation(graph, actors, preexisting):
+    attempts = [(actor.role, lock.lock_opens[0]) for actor in actors for lock in actor.locks
+                if lock.scope.args == (1,)]
+    creators = [(role, attempt) for role, attempt in attempts if attempt.result >= 0]
+    if preexisting:
+        require(not creators, "exclusive creation of a pinned preexisting submission lock")
+        return None
+    role, creation = only(creators, "absent submission lock needs exactly one exclusive creation")
+    created = graph.inside(creation, "exclusive submission creation")
+    for _, attempt in attempts:
+        if attempt is not creation:
+            graph.edge(created, graph.inside(attempt, "submission EEXIST lookup"))
+    return role
+
+
+def audit_pair(*, event_files, bindings, fixture, peer, preexisting_submission=False):
     """Classify the unique winner and observer before either stdout is read."""
     require(len(event_files) == len(bindings) == 2
             and tuple(binding.role for binding in bindings) == (1, 2), "submission order")
     a, b = bindings
-    require((a.nonce, a.binary_sha256, a.device, a.inode) ==
-            (b.nonce, b.binary_sha256, b.device, b.inode)
+    require((a.nonce, a.binary_sha256, a.device, a.inode, a.lock_grammar) ==
+            (b.nonce, b.binary_sha256, b.device, b.inode, b.lock_grammar)
             and a.invocation != b.invocation, "pair bindings")
+    require(type(preexisting_submission) is bool and (not preexisting_submission or a.lock_grammar == 2),
+            "preexisting submission control requires exclusive grammar")
     streams = tuple(decode_events(raw, binding) for raw, binding in zip(event_files, bindings))
-    _validate_fixture(fixture, bindings)
+    _validate_fixture(fixture, bindings, preexisting_submission=preexisting_submission)
     actors = tuple(_Process(stream, fixture) for stream in streams)
     rows = tuple(actor.apply() for actor in actors)
     require(all(row.cause != "unused-expiry" for row in rows), "expiry belongs to its separate control")
@@ -944,11 +976,13 @@ def audit_pair(*, event_files, bindings, fixture, peer):
     request = only(peer.requests, "missing or duplicate request")
     _, accept = only(peer.accepts, "missing or extra connection")
     graph = _tickets(fixture, streams, (accept, request.head_ticket, request.reply_ticket))
+    creator = _submission_creation(graph, actors, preexisting_submission) if a.lock_grammar == 2 else None
     observed = _pair_edges(graph, winner, observer, rows[observer_index], _unique_request(peer, winner, graph))
     return Prediction(tuple(rows[i] if i == winner_index else observed for i in range(2)),
                       winner_index + 1, tuple(sorted(fixture.final.items())), fixture.issued,
                       tuple((min(slot.ticket for slot in stream.slots),
-                             max(slot.ticket for slot in stream.slots)) for stream in streams))
+                             max(slot.ticket for slot in stream.slots)) for stream in streams),
+                      submission_creator=creator)
 
 
 def audit_fault(*, event_file, binding, fixture, peer, fault):
@@ -967,6 +1001,8 @@ def audit_fault(*, event_file, binding, fixture, peer, fault):
         require(row.cause == fault, "expiry was not the actual refusal")
         if actor.native:
             actor._identity(actor.locks[0], fixture.initial, fixture.submission)
+        if binding.lock_grammar == 2:
+            require(len(actor.locks[0].lock_opens) == 2, "exclusive creation in preserved expiry inventory")
     else:
         clock = actor.enter()
         previous = actor._preview(clock, False)
@@ -979,6 +1015,8 @@ def audit_fault(*, event_file, binding, fixture, peer, fault):
             lock = actor.lock(1)
             ordered(consumed.scope, lock.scope)
             require(lock.state == fault, "different lock failure")
+            if binding.lock_grammar == 2:
+                require(len(lock.lock_opens) == 2, "exclusive creation in preserved fault inventory")
             if fault == "lock-unsafe-mode":
                 actor._identity(lock, fixture.initial, fixture.submission)
             else:

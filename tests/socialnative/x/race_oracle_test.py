@@ -31,6 +31,7 @@ ZERO = bytes(32)
 READ_CLOCK = 0x1000104
 READ_RECORD = READ_CLOCK | 2
 OPEN_LOCK = READ_RECORD | 0x200
+OPEN_LOCK_EXCLUSIVE = 0x01000B06
 CREATE = 0x1000B01
 _INHERITED_FDS, _OTHER_FDS = (3, 4), (13, 14)
 _DIRECTORY_ID = (9, 12)
@@ -305,14 +306,21 @@ class Trace:
             if state == "verified":
                 self.record_fields(kind)
 
-    def lock(self, kind, result="held", *, open_errno=0, open_first=False):
+    def lock(self, kind, result="held", *, open_errno=0, open_first=False, creates=None):
         leaf = self.sample.leaves["submission" if kind == 1 else "resource"]
         # Each locked descriptor stays live across later journal operations.
         number = 8 if kind == 1 else 9
         with self.span(5, result=number if result == "held" else -1, args=(kind,), tag=leaf):
             if not open_first:
                 self.directory()
-            fd = self.open(leaf, OPEN_LOCK, 0o600, number=number, error=open_errno)
+            if kind == 1 and self.binding.lock_grammar == 2:
+                existing = self.role != self.sample.creator if creates is None else not creates
+                fd = self.open(leaf, OPEN_LOCK_EXCLUSIVE, 0o600, number=number,
+                               error=17 if existing else open_errno)
+                if existing:
+                    fd = self.open(leaf, READ_RECORD, number=number, error=open_errno)
+            else:
+                fd = self.open(leaf, OPEN_LOCK, 0o600, number=number, error=open_errno)
             if open_first:
                 self.directory()
             if open_errno:
@@ -589,11 +597,16 @@ class Trace:
 
 
 class Sample:
-    def __init__(self, branch="busy", winner=1, *, fault=None, contender_lock=None):
+    def __init__(self, branch="busy", winner=1, *, fault=None, contender_lock=None,
+                 lock_grammar=1, creator=None, preexisting_submission=False):
         self.counter = 0
         self.barrier_tickets = []
-        self.bindings = tuple(Binding(role, _NONCE, bytes([role]) * 32, b"x" * 32, *_DIRECTORY_ID)
+        digest = b"y" * 32 if lock_grammar == 2 else b"x" * 32
+        self.bindings = tuple(Binding(role, _NONCE, bytes([role]) * 32, digest, *_DIRECTORY_ID,
+                                      lock_grammar=lock_grammar)
                               for role in (1, 2))
+        self.preexisting_submission = preexisting_submission
+        self.creator = None if preexisting_submission or fault else winner if creator is None else creator
         self.contender_lock = contender_lock or {}
         self.traces = tuple(Trace(self, i) for i in (1, 2))
         self.peer = Peer(4444, (), (), 0, 0)
@@ -613,6 +626,8 @@ class Sample:
             leaf = self.leaves[name]
             entries[leaf] = self.entry(leaf, len(payload), fingerprint(payload))
         initial = {self.leaves[name]: entries[self.leaves[name]] for name in (PREVIEW, "clock", "key")}
+        if preexisting_submission:
+            initial[self.leaves["submission"]] = entries[self.leaves["submission"]]
         assertion = [wire_commitment(4, self.tag(PREVIEW))] * (1 if fault else 2)
         now = _EXPIRES + 1 if fault == "unused-expiry" else _NOW
         win, obs = self.traces[winner - 1], self.traces[2 - winner]
@@ -675,10 +690,13 @@ class Sample:
     def entry(self, leaf, size, digest, mode=0o100600):
         return Entry(Metadata(9, self.inodes[leaf], mode, 501, 1, size), digest)
 
-    def audit(self, *, fixture=None, peer=None, bindings=None, files=None):
+    def audit(self, *, fixture=None, peer=None, bindings=None, files=None, preexisting_submission=None):
+        if preexisting_submission is None:
+            preexisting_submission = self.preexisting_submission
         return audit_pair(event_files=files if files is not None else tuple(t.data() for t in self.traces),
                           bindings=bindings if bindings is not None else self.bindings,
-                          fixture=fixture or self.fixture, peer=peer or self.peer)
+                          fixture=fixture or self.fixture, peer=peer or self.peer,
+                          preexisting_submission=preexisting_submission)
 
     def reader(self, branch, inventory, *, now=_NOW, reapply=False, chunks=None):
         self.counter = 0
@@ -724,7 +742,167 @@ def mutate(trace, code, stage, *, occurrence=0, field=7, value=None, parent=None
     trace.slots[index] = slot[:field] + (value,) + slot[field + 1:]
 
 
+def move_tickets(sample, moved, *, before):
+    """Reschedule cross-role evidence while preserving reservation IDs."""
+    moved = set(moved)
+    tickets = [n for n in range(1, sample.counter + 1) if n not in moved]
+    offset = tickets.index(before)
+    tickets[offset:offset] = sorted(moved)
+    new = {old: n for n, old in enumerate(tickets, 1)}
+    for trace in sample.traces:
+        trace.slots = [(slot[0], new[slot[1]], *slot[2:]) for slot in trace.slots]
+    sample.fixture = replace(sample.fixture, barrier_tickets=tuple(new[t] for t in sample.fixture.barrier_tickets))
+    request, = sample.peer.requests
+    sample.peer = replace(sample.peer, accepts=tuple((connection, new[t]) for connection, t in sample.peer.accepts),
+                          requests=(replace(request, head_ticket=new[request.head_ticket],
+                                            reply_ticket=new[request.reply_ticket]),))
+
+
+def submission_openings(trace):
+    stream = decode_events(trace.data(), trace.binding)
+    scope = next(op for op in stream.all(5) if op.args == (1,))
+    return stream.within(scope, code=8)
+
+
 class RaceOracleTest(unittest.TestCase):
+    def test_exclusive_grammar_is_selected_by_pinned_binary(self):
+        historic, exclusive = Sample(), Sample(lock_grammar=2)
+        self.assertIsNone(historic.audit().submission_creator)
+        self.assertEqual(exclusive.audit().submission_creator, 1)
+        for sample, version in ((historic, 2), (exclusive, 1)):
+            with self.subTest(version=version), self.assertRaises(AuditError):
+                sample.audit(bindings=tuple(replace(b, lock_grammar=version) for b in sample.bindings))
+        with self.assertRaisesRegex(AuditError, "^pair bindings$"):
+            exclusive.audit(bindings=(exclusive.bindings[0], replace(exclusive.bindings[1], lock_grammar=1)))
+        for version in (0, 3, True):
+            with self.subTest(version=version), self.assertRaisesRegex(AuditError, "unsupported submission lock grammar"):
+                exclusive.audit(bindings=tuple(replace(b, lock_grammar=version) for b in exclusive.bindings))
+        with self.assertRaisesRegex(AuditError, "^foreign event binding$"):
+            exclusive.audit(bindings=tuple(replace(b, binary_sha256=b"z" * 32) for b in exclusive.bindings))
+        with self.assertRaisesRegex(AuditError, "^foreign event binding$"):
+            exclusive.audit(files=tuple(trace.data() for trace in reversed(exclusive.traces)))
+
+    def test_exclusive_pair_directed_creation_and_lookup(self):
+        for winner in (1, 2):
+            for branch in ("busy", "stale-missing", "verified-receipt"):
+                with self.subTest(winner=winner, branch=branch):
+                    sample = Sample(branch, winner, lock_grammar=2)
+                    prediction = sample.audit()
+                    self.assertEqual(prediction.submission_creator, winner)
+                    verify_control(prediction=prediction, expected_observer=branch, winner=winner)
+            with self.subTest(winner=winner, branch="preexisting"):
+                sample = Sample(winner=winner, lock_grammar=2, preexisting_submission=True)
+                prediction = sample.audit()
+                self.assertIsNone(prediction.submission_creator)
+                verify_control(prediction=prediction, expected_observer="busy", winner=winner)
+                with self.assertRaisesRegex(AuditError, "unexpected effect"):
+                    sample.audit(preexisting_submission=False)
+                leaf = sample.fixture.submission
+                old = sample.fixture.initial[leaf]
+                changed = replace(old, metadata=replace(old.metadata, inode=old.metadata.inode + 100))
+                with self.assertRaisesRegex(AuditError, "replacement"):
+                    sample.audit(fixture=replace(sample.fixture, initial={**sample.fixture.initial, leaf: changed}))
+
+    def test_exclusive_creator_can_lose_flock_with_overlapping_opens(self):
+        for winner in (1, 2):
+            with self.subTest(winner=winner):
+                sample = Sample(winner=winner, lock_grammar=2, creator=3 - winner)
+                holder, creator = sample.traces[winner - 1], sample.traces[2 - winner]
+                lookup, _ = submission_openings(holder)
+                create, = submission_openings(creator)
+                with self.assertRaisesRegex(AuditError, "^impossible causal order$"):
+                    sample.audit()
+                move_tickets(sample, (s[1] for s in creator.slots if s[1] <= create.begin.ticket),
+                             before=lookup.begin.ticket)
+                lookup, _ = submission_openings(holder)
+                create, = submission_openings(creator)
+                self.assertLess(create.begin.ticket, lookup.begin.ticket)
+                self.assertLess(lookup.end.ticket, create.end.ticket)
+                prediction = sample.audit()
+                self.assertEqual(prediction.submission_creator, creator.role)
+                verify_control(prediction=prediction, expected_observer="busy", winner=winner)
+
+    def test_exclusive_pair_rejects_forged_busy_and_stale_acquisition(self):
+        for winner in (1, 2):
+            for branch, location in (("busy", "before-flock"), ("busy", "after-close"),
+                                     ("stale-missing", "before-close")):
+                with self.subTest(winner=winner, branch=branch, location=location):
+                    sample = Sample(branch, winner, lock_grammar=2)
+                    holder, observer = sample.traces[winner - 1], sample.traces[2 - winner]
+                    held = decode_events(holder.data(), holder.binding)
+                    flock = held.all(13)[0]
+                    release = next(op for op in held.all(18) if op.begin.fd_id == flock.begin.fd_id)
+                    if location == "before-flock":
+                        move_tickets(sample, (s[1] for s in observer.slots), before=flock.begin.ticket)
+                    else:
+                        stream = decode_events(observer.data(), observer.binding)
+                        scope, = stream.all(5)
+                        before = held.all(33)[0].begin.ticket if location == "after-close" else release.begin.ticket
+                        move_tickets(sample, (s[1] for s in observer.slots if s[1] >= scope.begin.ticket), before=before)
+                    with self.assertRaisesRegex(AuditError, "^impossible causal order$"):
+                        sample.audit()
+
+    def test_exclusive_pair_rejects_open_errors_and_conflicting_creation(self):
+        for winner in (1, 2):
+            for errno in (2, 5, 35):
+                with self.subTest(winner=winner, errno=errno):
+                    sample = Sample(winner=winner, lock_grammar=2, contender_lock={"open_errno": errno})
+                    with self.assertRaisesRegex(AuditError, rf"role {3 - winner} submission lock-open-io "
+                                                           rf"\(errno {errno}, exclusive create errno 17\)"):
+                        sample.audit()
+            with self.subTest(winner=winner, error="first-open ENOENT"):
+                sample = Sample(winner=winner, lock_grammar=2, contender_lock={"creates": True, "open_errno": 2})
+                with self.assertRaisesRegex(AuditError, rf"role {3 - winner} submission lock-open-io \(errno 2\)"):
+                    sample.audit()
+            with self.subTest(winner=winner, error="two exclusive creations"):
+                sample = Sample(winner=winner, lock_grammar=2, contender_lock={"creates": True})
+                with self.assertRaisesRegex(AuditError, "exactly one exclusive creation"):
+                    sample.audit()
+            for creator, message in ((0, "exactly one"), (winner, "pinned preexisting")):
+                with self.subTest(winner=winner, creator=creator):
+                    sample = Sample(winner=winner, lock_grammar=2, creator=creator)
+                    fixture = sample.fixture
+                    if creator:
+                        leaf = fixture.submission
+                        fixture = replace(fixture, initial={**fixture.initial, leaf: fixture.final[leaf]})
+                    with self.assertRaisesRegex(AuditError, message):
+                        sample.audit(fixture=fixture, preexisting_submission=bool(creator))
+
+            sample = Sample("stale-missing", winner, lock_grammar=2)
+            observer = sample.traces[2 - winner]
+            mutate(observer, 8, 2, parent=(4, (_RECORD_SIZE,)), field=8, value=2)
+            with self.assertRaisesRegex(AuditError, "uncertain or misreported publication"):
+                sample.audit()
+
+    def test_exclusive_pair_binds_both_opens_to_the_inspected_inode(self):
+        for winner in (1, 2):
+            with self.subTest(winner=winner):
+                sample = Sample(winner=winner, lock_grammar=2)
+                observer = sample.traces[2 - winner]
+                with self.assertRaisesRegex(AuditError, "different directory descriptor than its inherited pin"):
+                    sample.audit(fixture=replace(sample.fixture, directory_fd=tuple(reversed(_INHERITED_FDS))))
+                mutate(observer, 9, 2, parent=(7, (8, 0)), field=10, value=199)
+                with self.assertRaisesRegex(AuditError, "pinned inode or metadata mismatch"):
+                    sample.audit()
+
+    def test_exclusive_fault_and_status_entry_points(self):
+        for fault in ("missing-grant", "unused-expiry", "lock-unsafe-mode", "lock-symlink",
+                      "truncated-consumed", "bad-consumed-mac"):
+            with self.subTest(fault=fault):
+                sample = Sample(fault=fault, lock_grammar=2)
+                trace = sample.traces[0]
+                row = audit_fault(event_file=trace.data(), binding=trace.binding, fixture=sample.fixture,
+                                  peer=sample.peer, fault=fault)
+                self.assertEqual(row.cause, fault)
+        sample = Sample("verified-receipt", lock_grammar=2)
+        for reapply in (False, True):
+            with self.subTest(reapply=reapply):
+                trace, fixture = sample.reader("verified-receipt", sample.fixture.final,
+                                               now=_NOW + 301, reapply=reapply)
+                row = audit_status(event_file=trace.data(), binding=trace.binding, fixture=fixture,
+                                   peer=Peer(4444, (), (), 0, 0), reapply=reapply)
+                self.assertEqual(row.phase, 1)
+
     def test_native_pair_rejects_same_inode_with_wrong_inherited_descriptor(self):
         for winner in (1, 2):
             sample = Sample(winner=winner)

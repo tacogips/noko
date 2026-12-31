@@ -16,6 +16,7 @@ NOFOLLOW, CLOEXEC, NONBLOCK = 0x100, 0x1000000, 4
 READ_CLOCK = NOFOLLOW | CLOEXEC | NONBLOCK
 READ_RECORD = READ_CLOCK | 2
 OPEN_LOCK = READ_RECORD | 0x200
+OPEN_LOCK_EXCLUSIVE = OPEN_LOCK | 0x800
 CREATE = NOFOLLOW | CLOEXEC | 0x200 | 0x800 | 1
 
 
@@ -156,6 +157,7 @@ class FileAccess:
     flock: object = None
     state: str = ""
     directory_sync: object = None
+    lock_opens: tuple = ()
 
 
 class FileAudit:
@@ -246,11 +248,26 @@ class FileAudit:
 
     def open(self, scope, leaf, flags, mode):
         opened = self.one(scope, 8)
-        # The driver opens its own directory fd and checks it against the
-        # parent's inherited pin. The parent and child fd numbers may differ.
+        self._open_operands(opened, leaf, flags, mode)
+        return opened
+
+    def _open_operands(self, opened, leaf, flags, mode):
         require(opened.begin.commitment == leaf and opened.args == (self.stream.directory_fd, flags, mode),
                 "open leaf, flags or directory")
-        return opened
+
+    def _submission_opens(self, scope, leaf):
+        role = self.stream.binding.role
+        require(self.stream.directory_fd == self.fixture.directory_fd[role - 1],
+                "exclusive submission used a different directory descriptor than its inherited pin")
+        opens = self.nested(scope, 8, recursive=False)
+        require(bool(opens), "missing exclusive submission open")
+        first = opens[0]
+        self._open_operands(first, leaf, OPEN_LOCK_EXCLUSIVE, 0o600)
+        fallback = (first.result, first.errno) == (-1, EEXIST)
+        require(len(opens) == 1 + fallback, "submission lookup must occur exactly once iff exclusive create returned EEXIST")
+        if fallback:
+            self._open_operands(opens[1], leaf, READ_RECORD, 0)
+        return tuple(self.take(opened) for opened in opens)
 
     def sync_dir(self, scope):
         synced = self.one(scope, 19)
@@ -281,14 +298,17 @@ class FileAudit:
 
     def locks(self, scope, leaf):
         self.take(scope)
-        opened = self.open(scope, leaf, OPEN_LOCK, 0o600)
-        access = FileAccess(scope, opened)
+        exclusive = self.stream.binding.lock_grammar == 2 and scope.args == (1,)
+        opens = self._submission_opens(scope, leaf) if exclusive else (self.open(scope, leaf, OPEN_LOCK, 0o600),)
+        opened = opens[-1]
+        access = FileAccess(scope, opened, lock_opens=opens)
         directory = self.one(scope, 6)
         self.directory(directory)
-        ordered(directory, opened)
+        ordered(directory, *opens)
         if opened.result < 0:
             require(scope.result == -1, "failed lock open reported acquired")
-            access.state = "lock-symlink" if opened.errno == ELOOP else "lock-open-io"
+            symlink = opened.errno == ELOOP and (not exclusive or len(opens) == 2)
+            access.state = "lock-symlink" if symlink else "lock-open-io"
             self.complete(scope)
             return access
         access.close = self.fd(opened, 18)
