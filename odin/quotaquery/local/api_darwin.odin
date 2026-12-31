@@ -62,6 +62,7 @@ Table :: struct {
 	rows: [MAX_ROWS]Row,
 	latest: qq.Poll,
 	latest_attempt: Attempt,
+	latest_cancelled: bool,
 	cleanup_uncertain: bool,
 	invalid: q.Code,
 	stopped: bool,

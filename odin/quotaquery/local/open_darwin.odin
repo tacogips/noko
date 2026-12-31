@@ -8,18 +8,30 @@ import q "../../agentquota"
 import lc "../../localconfig"
 import qq ".."
 
+foreign import libc "system:c"
+foreign libc {
+	@(private, link_name = "getentropy")
+	epoch_entropy :: proc "c" (output: rawptr, size: uint) -> i32 ---
+}
+
 @(private)
 epoch_mutex: sync.Mutex
 @(private)
 last_epoch: u64
 
 @(private)
-next_epoch :: proc() -> u64 {
+next_epoch :: proc() -> (u64, q.Code) {
 	sync.mutex_lock(&epoch_mutex)
 	defer sync.mutex_unlock(&epoch_mutex)
-	if last_epoch == max(u64) {return 0}
+	if last_epoch == 0 {
+		seed: u64
+		if epoch_entropy(&seed, size_of(seed)) != 0 {return 0, .Temporary}
+		// Namespace a process's sequence independently of previous launches.
+		last_epoch = seed & u64(max(i64))
+	}
+	if last_epoch == max(u64) {return 0, .Exhausted}
 	last_epoch += 1
-	return last_epoch
+	return last_epoch, .Ok
 }
 
 @(private)
@@ -161,8 +173,8 @@ open_table :: proc(table: ^Table, options: Open_Options) -> q.Code {
 	if check.code != .Ok {return check.code}
 	if code := startup_time(table, options.attempt); code != .Ok {return code}
 
-	epoch := next_epoch()
-	if epoch == 0 {return .Exhausted}
+	epoch, reserved := next_epoch()
+	if reserved != .Ok {return reserved}
 	if code := qq.init(&table.owner, epoch, system_clock()); code != .Ok {return code}
 	table.epoch, table.mode = epoch, options.mode
 	return .Ok

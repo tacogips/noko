@@ -57,6 +57,7 @@ state_locked :: proc(d: ^Decision) -> q.Code {
 	t := d.table
 	if d.op == .Validate || d.op == .Publish {
 		if code := original_attempt_locked(d); code != .Ok {return code}
+		if t.latest_cancelled {return .Cancelled}
 	}
 	if t.stopped {return .Cancelled}
 	if t.invalid != .Invalid {return t.invalid}
@@ -130,7 +131,10 @@ accept_catalog :: proc(raw: rawptr, current: ^lc.Catalog) {
 			remaining = min(remaining, d.attempt.deadline_ms - now)
 		}
 		d.poll, d.code = qq.select_poll(&t.owner, d.row.selector, &binding, remaining)
-		if d.code == .Ok {t.latest, t.latest_attempt = d.poll, d.attempt}
+		if d.code == .Ok {
+			t.latest, t.latest_attempt = d.poll, d.attempt
+			t.latest_cancelled = false
+		}
 	case .Publish:
 		fence := qq.Fence{
 			authority_epoch = t.epoch,
@@ -193,8 +197,6 @@ observe :: proc(d: ^Decision) -> q.Code {
 	if _, code := decision_time(d); code != .Ok {return recheck_state(d, code)}
 	observed := lc.catalog_observe_locked(root, t.root_pin.fd, accept_catalog, d)
 	if observed == .Close_Failed {
-		// A successful begin may already hold a ticket despite failed close.
-		if d.op == .Begin && d.code == .Ok {qq.cancel(&t.owner, d.poll)}
 		sync.mutex_lock(&t.mutex)
 		t.cleanup_uncertain = true
 		sync.mutex_unlock(&t.mutex)
@@ -303,7 +305,13 @@ publish :: proc(table: ^Table, poll: qq.Poll, outcome: q.Outcome, attempt: Attem
 }
 
 cancel :: proc(table: ^Table, poll: qq.Poll) -> bool {
-	return table != nil && table.epoch != 0 && qq.cancel(&table.owner, poll)
+	if table == nil || table.epoch == 0 {return false}
+	sync.mutex_lock(&table.mutex)
+	defer sync.mutex_unlock(&table.mutex)
+	if poll.owner_epoch != table.epoch || table.latest != poll || table.latest_cancelled {return false}
+	table.latest_cancelled = true
+	qq.cancel(&table.owner, poll)
+	return true
 }
 
 stop :: proc(table: ^Table) {
