@@ -9,6 +9,23 @@ import "core:testing"
 import dd "../../../odin/desktopdelivery"
 import local "../../../odin/desktopdelivery/local"
 
+foreign import fixture_libc "system:c"
+@(default_calling_convention = "c")
+foreign fixture_libc {
+	@(link_name = "flistxattr")
+	fixture_list_xattrs :: proc(fd: i32, names: rawptr, size: uint, flags: i32) -> int ---
+	@(link_name = "fgetxattr")
+	fixture_get_xattr :: proc(fd: i32, name: cstring, value: rawptr, size: uint, position: u32, flags: i32) -> int ---
+	@(link_name = "fsetxattr")
+	fixture_set_xattr :: proc(fd: i32, name: cstring, value: rawptr, size: uint, position: u32, flags: i32) -> i32 ---
+	@(link_name = "fremovexattr")
+	fixture_remove_xattr :: proc(fd: i32, name: cstring, flags: i32) -> i32 ---
+	@(link_name = "acl_get_fd_np")
+	fixture_get_acl :: proc(fd, kind: i32) -> rawptr ---
+	@(link_name = "acl_free")
+	fixture_free_acl :: proc(acl: rawptr) -> i32 ---
+}
+
 CALLER :: dd.ID{0 = 1}
 RUN :: dd.ID{0 = 2}
 PIN_A :: dd.Bundle_Pin{dd.ID{0 = 3}, dd.Digest{0 = 4}}
@@ -217,6 +234,34 @@ file_byte :: proc(parent: posix.FD, name: cstring) -> int {
 	return int(bytes[0])
 }
 
+// Report object observations only if the first copy returned an identity error.
+// The test still asserts the original outcome and the durable candidate state.
+diagnose_copy_node :: proc(t: ^testing.T, parent: posix.FD, name: cstring, is_directory: bool) {
+	named, opened: posix.stat_t
+	if posix.fstatat(parent, name, &named, {.SYMLINK_NOFOLLOW}) != .OK {
+		testing.expectf(t, false, "%s named stat failed: %v", name, posix.errno())
+		return
+	}
+	flags := posix.O_Flags{.NOFOLLOW, .CLOEXEC, .NONBLOCK}
+	if is_directory do flags += {.DIRECTORY}
+	fd := posix.openat(parent, name, flags)
+	if !testing.expectf(t, fd >= 0, "%s open failed: %v", name, posix.errno()) do return
+	defer testing.expect(t, posix.close(fd) == .OK)
+	testing.expect(t, posix.fstat(fd, &opened) == .OK)
+	attrs := fixture_list_xattrs(i32(fd), nil, 0, 0)
+	attr_errno := posix.errno()
+	provenance := fixture_get_xattr(i32(fd), "com.apple.provenance", nil, 0, 0, 0)
+	acl := fixture_get_acl(i32(fd), 0x100) // ACL_TYPE_EXTENDED
+	acl_errno := posix.errno()
+	acl_present := acl != nil
+	if acl_present do testing.expect_value(t, fixture_free_acl(acl), 0)
+	testing.expectf(t, false,
+		"first copy refused at %s (named/open device %v/%v, inode %v/%v, mode %o/%o, uid %v/%v, flags %x/%x, named/open ctime %v/%v, xattr bytes %v errno %v, provenance bytes %v, ACL present %v errno %v)",
+		name, named.st_dev, opened.st_dev, named.st_ino, opened.st_ino, named.st_mode, opened.st_mode,
+		named.st_uid, opened.st_uid, named.st_flags, opened.st_flags, named.st_ctim, opened.st_ctim,
+		attrs, attr_errno, provenance, acl_present, acl_errno)
+}
+
 @(test)
 native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing.T) {
 	base := posix.getenv("TMPDIR")
@@ -256,6 +301,13 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	defer testing.expect_value(t, local.root_close(&root), .None)
 	empty := dd.State{root = id(dst)}
 	first := dd.Request{verb = .Install, expect = empty, bundle = PIN_A}
+	plan, preview := local.install_preview(&root, &ws, first)
+	testing.expect_value(t, preview.primary, .None)
+	testing.expect(t, plan.preview_count >= 2)
+	testing.expect_value(t, plan.preview[0].effect, .Write_Intent)
+	testing.expect_value(t, plan.preview[1], dd.Change{
+		effect = .Copy_Candidate, destination = .Candidate, before_source = {pin = PIN_A},
+	})
 	g := request_grant(t, &root, &ws, &first, 1)
 	testing.expect_value(t, file_inode(dst, ".delivery-control"), 0)
 	testing.expect_value(t, local.apply(&root, &ws, first, nil).primary, .Authority)
@@ -266,6 +318,18 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	// preparation records scratch identity, so a fresh owner can recover it.
 	f.cancel_on_copy = true
 	cancelled := local.apply(&root, &ws, first, &g)
+	if cancelled.primary == .Identity {
+		diagnose_copy_node(t, dst, ".delivery-control", true)
+		if file_inode(dst, ".delivery-control/state") == 0 {
+			if file_inode(dst, ".delivery-control/.pending") != 0 {
+				diagnose_copy_node(t, dst, ".delivery-control/.pending", false)
+			}
+		} else {
+			diagnose_copy_node(t, dst, ".delivery-control/state", false)
+			diagnose_copy_node(t, wsfd, "gen a/Noko.app", true)
+			if file_inode(dst, ".delivery-candidate") != 0 do diagnose_copy_node(t, dst, ".delivery-candidate", true)
+		}
+	}
 	testing.expect_value(t, cancelled.primary, .Cancelled)
 	testing.expect_value(t, cancelled.publication, .Recovery_Required)
 	testing.expect_value(t, cancelled.transaction, g.transaction)
@@ -401,6 +465,7 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	testing.expect_value(t, file_inode(dst, "unrelated"), unrelated)
 
 	native_refuse_changed_source_mode(t, wsfd, dst, &ws, &root, &f, removed.state)
+	native_refuse_staged_xattr(t, wsfd, dst, &ws, &root, &f, removed.state)
 	native_recover_committed_retirement(t, dst, &ws, &root, &f, removed.state)
 	testing.expect_value(t, file_inode(profile, "private"), sentinel)
 	testing.expect_value(t, file_byte(profile, "private"), 77)
@@ -436,6 +501,46 @@ native_refuse_changed_source_mode :: proc(
 	root^ = fixture_root(t, dst, ws, f)
 	recover := dd.Request{verb = .Recover, expect = empty, transaction = grant.transaction}
 	recovery_grant := request_grant(t, root, ws, &recover, 15)
+	recovered := local.apply(root, ws, recover, &recovery_grant)
+	testing.expect_value(t, recovered.primary, .None)
+	testing.expect_value(t, recovered.state, empty)
+	testing.expect_value(t, recovered.publication, .Unchanged)
+	testing.expect_value(t, file_inode(dst, ".delivery-candidate"), 0)
+}
+
+// The same staged inode and manifest pin still fail the native object check if
+// a resource outside the manifest is added as an extended attribute.
+native_refuse_staged_xattr :: proc(
+	t: ^testing.T, wsfd, dst: posix.FD, ws: ^local.Workspace, root: ^local.Root, f: ^Fixture, empty: dd.State,
+) {
+	request := dd.Request{verb = .Install, expect = empty, bundle = PIN_A}
+	grant := request_grant(t, root, ws, &request, 17)
+	gen := posix.openat(wsfd, "gen a", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, gen >= 0) do return
+	defer testing.expect(t, posix.close(gen) == .OK)
+	app := posix.openat(gen, "Noko.app", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, app >= 0) do return
+	defer testing.expect(t, posix.close(app) == .OK)
+	if !testing.expect_value(t, fixture_list_xattrs(i32(app), nil, 0, 0), 0) do return
+	attribute :: "local.noko.fixture"
+	value: u8 = 1
+	if !testing.expect_value(t, fixture_set_xattr(i32(app), attribute, &value, 1, 0, 2), 0) do return // XATTR_CREATE
+	rejected := local.apply(root, ws, request, &grant)
+	testing.expect_value(t, fixture_remove_xattr(i32(app), attribute, 0), 0)
+	testing.expect_value(t, rejected.primary, .Identity)
+	testing.expect_value(t, rejected.publication, .Recovery_Required)
+	testing.expect_value(t, rejected.transaction, grant.transaction)
+	testing.expect_value(t, rejected.state, empty)
+	testing.expect(t, f.seen[17])
+	testing.expect(t, .Candidate in rejected.remaining)
+	testing.expect_value(t, file_inode(dst, "Noko.app"), 0)
+	testing.expect_value(t, file_inode(dst, ".delivery-candidate"), 0)
+	testing.expect_value(t, file_inode(gen, "Noko.app"), id(app).inode)
+
+	testing.expect_value(t, local.root_close(root), .None)
+	root^ = fixture_root(t, dst, ws, f)
+	recover := dd.Request{verb = .Recover, expect = empty, transaction = grant.transaction}
+	recovery_grant := request_grant(t, root, ws, &recover, 18)
 	recovered := local.apply(root, ws, recover, &recovery_grant)
 	testing.expect_value(t, recovered.primary, .None)
 	testing.expect_value(t, recovered.state, empty)
