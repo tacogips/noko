@@ -64,9 +64,6 @@ module generation {
   // The event contract is computed from the pre-state, outside the decision
   // branch's guard. The model checker never uses the mutable comparison skip
   // in this contract. Retain only this edge verdict, not a second state history.
-  pure def available(x: Session): bool =
-    x.life == 0 and ((not(x.fenced) and not(x.lost)) or x.reconciled)
-
   action record(op: str, arg: int, input: int, observed: int, decision: str,
                 after: Session, authorized: bool): bool = {
     val freeze = (op == "approve" or op == "approveUnreviewed") and decision == "Approved"
@@ -75,11 +72,15 @@ module generation {
       and after.childStarted == s.childStarted
     val keepPrefix = after.phase >= s.phase and
       (s.route == 0 or after.route == s.route) and (not(s.childStarted) or after.childStarted)
+    val restartHistory = if (freeze)
+      after.fresh == (s.life == 0 and s.fenced and s.reconciled and s.owner != 0
+        and after.owner != s.owner)
+      else after.fresh == s.fresh
     all {
       s' = after,
       last' = {
         op: op, arg: arg, input: input, observed: observed, decision: decision,
-        contract: authorized and (freeze or (keepPin and keepPrefix))
+        contract: authorized and restartHistory and (freeze or (keepPin and keepPrefix))
           and ((decision != "Refused" and decision != "Indeterminate") or keepEffects)
           and (s.life == 0 or (not(freeze) and after.installed == s.installed))
           and (not(s.fenced) or after.fenced or freeze)
@@ -94,6 +95,19 @@ module generation {
   pure def accepted(observed: int, omitted: int): bool =
     observed == 0 or observed == omitted
 
+  pure val custodyPhase = 44
+  pure val sessionFence = 45
+  pure val recoveryReview = 46
+  pure val incumbentCustody = 47
+  pure val recoveryNeeded = 48
+
+  // Check physical release first. After join, an unresolved fence still
+  // bars admission even though the previous product has been reaped.
+  pure def releaseVeto(x: Session): int =
+    if (x.life == 1 or x.life == 2) custodyPhase
+    else if ((x.fenced or x.lost) and not(x.reconciled)) sessionFence
+    else 0
+
   pure def approvalFault(x: Session, wanted: int, fault: int): int =
     if (fault != 0) fault
     else if (x.drift != 0) x.drift
@@ -104,15 +118,17 @@ module generation {
 
   action approve(who: int, wanted: int, fault: int, omitted: int): bool = {
     val seen = approvalFault(s, wanted, fault)
-    val ok = available(s) and accepted(seen, omitted)
+    val ok = accepted(releaseVeto(s), omitted) and accepted(seen, omitted)
+      and Set(1, 2).contains(who)
     record(if (fault == 1) "approveUnreviewed" else "approve", who, wanted, seen,
       if (ok) "Approved" else "Refused",
       if (ok) initial.with("installed", s.installed).with("pin", wanted)
         .with("owner", who).with("phase", 1).with("life", 1)
-        .with("fresh", s.reconciled and s.owner != who)
+        .with("fresh", s.fenced and s.reconciled and s.owner != 0 and s.owner != who)
       else s,
-      not(ok) or (s.life == 0 and (not(s.fenced) or s.reconciled) and seen == 0 and wanted == s.installed
-        and current(s.installed) != 0 and (who == 1 or who == 2)))
+      not(ok) or (s.life == 0 and (not(s.fenced) or s.reconciled)
+        and (not(s.lost) or s.reconciled) and fault == 0 and s.drift == 0
+        and wanted == s.installed and current(s.installed) != 0 and (who == 1 or who == 2)))
   }
 
   pure def cut(phase: int): str =
@@ -150,22 +166,32 @@ module generation {
   pure def inputFault(phase: int, fault: int): bool =
     if (Set(1, 3, 4, 5, 6, 8, 9).contains(phase)
       and Set(2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 34, 37, 40, 41, 42, 43).contains(fault)) true
+        25, 26, 27, 28, 29, 30, 40, 41, 42, 43).contains(fault)) true
     else if (phase == 2) Set(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
       30, 31, 34, 38, 39).contains(fault)
-    else if (phase == 4) Set(32, 33).contains(fault)
+    else if (phase == 3) fault == 34
+    else if (phase == 4) Set(32, 33, 34, 37).contains(fault)
+    else if (Set(5, 6, 8).contains(phase)) Set(34, 37).contains(fault)
     else if (phase == 7) fault == 35
-    else if (phase == 9) fault == 36
+    else if (phase == 9) Set(34, 36, 37).contains(fault)
     else if (phase >= 10) Set(25, 28, 36).contains(fault)
     else false
 
   pure def stopping(x: Session, fence: bool): Session =
     x.with("life", 2).with("fenced", x.fenced or fence)
 
+  // One synchronized same-session veto, including an observed owner loss.
+  // The physical observation is separate and never read under enqueue locks.
+  pure def forwardVeto(x: Session): int =
+    if (x.lost) 19
+    else if (x.fenced) sessionFence
+    else if (x.life != 1) custodyPhase
+    else 0
+
   action advance(arg: int, fault: int, omitted: int): bool = {
-    val seen = if (s.lost) 19 else if (s.drift != 0) s.drift else fault
-    val live = s.life == 1 and not(s.fenced)
-    val passes = live and s.pin != 0 and accepted(seen, omitted)
+    val veto = forwardVeto(s)
+    val seen = if (s.phase != 7 and s.drift != 0) s.drift else fault
+    val passes = accepted(veto, omitted) and s.pin != 0 and accepted(seen, omitted)
     val electRefused = s.phase == 3 and arg == 2
     val attached = passes and s.phase == 3 and arg == 1
     val ioFailed = flush(s.phase) and arg == 3
@@ -182,12 +208,13 @@ module generation {
       else if (s.phase == 5) Set(1, 2).contains(arg)
       else if (flush(s.phase)) Set(0, 1, 2, 3).contains(arg)
       else arg == 0,
-      record(cut(s.phase), arg, fault, seen, outcome,
+      record(cut(s.phase), arg, fault, if (veto != 0) veto else seen, outcome,
         if (attached) stopping(s, true).with("attached", true)
         else if (ok) s.with("phase", nextPhase(s.phase, arg))
           .with("route", if (s.phase == 5) arg else s.route)
-        else stopping(s, seen != 0 or (live and ioFailed)),
-        not(ok or attached) or (live and not(s.lost) and seen == 0
+        else stopping(s, seen != 0 or (veto == 0 and ioFailed)),
+        not(ok or attached) or (s.life == 1 and not(s.fenced) and not(s.lost)
+          and fault == 0 and (s.phase == 7 or s.drift == 0)
           and current(s.pin) != 0 and s.pin == s.installed and s.owner != 0))
     }
   }
@@ -200,6 +227,8 @@ module generation {
   // Other independent failures can be injected directly at consuming cuts.
   action disturb(fault: int): bool = all {
     s.life != 3, s.drift == 0, physicalFaults.contains(fault),
+    fault != 34 or s.phase >= 2,
+    fault != 37 or s.phase >= 4,
     record("disturb", fault, 0, fault, "Changed", s.with("drift", fault), true)
   }
 
@@ -233,39 +262,49 @@ module generation {
       if (s.phase == 19) s.with("childStarted", true) else s, true)
   }
 
-  action finish(how: int): bool = {
-    val clean = how == 1 and not(s.fenced) and not(s.lost) and not(s.attached)
-      and s.drift == 0
+  action finishWithOmission(how: int, omitted: int): bool = {
+    val clean = how == 1 and (not(s.fenced) or omitted == sessionFence)
+      and not(s.lost) and not(s.attached) and accepted(s.drift, omitted)
     all {
       s.life == 2, Set(0, 1, 2, 3).contains(how),
       record("join", how, 0, s.drift,
         if (how == 0) "NotStopped" else if (clean) "Joined" else "ReconcileRequired",
         if (how == 0) stopping(s, true)
         else s.with("life", if (clean) 0 else 3).with("fenced", not(clean)),
-        not(clean) or (how == 1 and not(s.attached) and not(s.lost)))
+        not(clean) or (s.life == 2 and how == 1 and not(s.attached) and not(s.lost)
+          and not(s.fenced) and s.drift == 0))
     }
   }
+  action finish(how: int): bool = finishWithOmission(how, 0)
 
   // A fresh, explicit reconciliation is allowed only after physical join
   // (or idle inspection). It grants no authority and leaves the old pin.
-  action reconcile(reviewed: bool, incumbentGone: bool): bool = {
-    val ok = reviewed and (not(s.attached) or incumbentGone)
-      and (s.life == 3 or (s.life == 0 and s.drift != 0))
+  action reconcileWithOmission(reviewed: bool, incumbentGone: bool, omitted: int): bool = {
+    val ok = (reviewed or omitted == recoveryReview)
+      and (not(s.attached) or incumbentGone or omitted == incumbentCustody)
+      and (s.life == 3 or s.life == 0 or omitted == custodyPhase)
+      and (s.life == 3 or s.drift != 0 or omitted == recoveryNeeded)
     record("reconcile", if (reviewed) 1 else 0, if (incumbentGone) 1 else 0, s.drift,
       if (ok) "Reconciled" else "Refused",
-      if (ok) s.with("life", 0).with("drift", 0).with("reconciled", s.pin != 0)
+      if (ok) s.with("life", 0).with("drift", 0)
+        .with("reconciled", s.fenced and s.pin != 0)
       else s,
-      not(ok) or ((s.life == 3 or s.life == 0) and (not(s.attached) or incumbentGone)))
+      not(ok) or (reviewed and (not(s.attached) or incumbentGone)
+        and (s.life == 3 or (s.life == 0 and s.drift != 0))))
   }
+  action reconcile(reviewed: bool, incumbentGone: bool): bool =
+    reconcileWithOmission(reviewed, incumbentGone, 0)
 
-  action deliver(write: bool): bool = {
-    val ok = available(s) and s.drift == 0
+  action deliverWithOmission(write: bool, omitted: int): bool = {
+    val ok = accepted(releaseVeto(s), omitted) and accepted(s.drift, omitted)
       and (write or s.installed < 4)
     record(if (write) "inputWrite" else "install", s.installed, 0, s.drift,
       if (ok) "Accepted" else "Refused",
       if (ok and not(write)) s.with("installed", s.installed + 1) else s,
-      not(ok) or (s.life == 0 and (not(s.fenced) or s.reconciled)))
+      not(ok) or (s.life == 0 and (not(s.fenced) or s.reconciled)
+        and (not(s.lost) or s.reconciled) and s.drift == 0 and (write or s.installed < 4)))
   }
+  action deliver(write: bool): bool = deliverWithOmission(write, 0)
 
   // An independently resolved managed or ambiguous entry without the owner
   // handoff can attempt startup, but it cannot enter election.
@@ -293,7 +332,7 @@ module generation {
       s.life == 1, s.drift == 0,
       nondet fault = 2.to(43).oneOf()
       inputFault(s.phase, fault),
-      advance(if (flush(s.phase)) 1 else 0, fault, 0)
+      advance(if (s.phase == 5) 2 else if (flush(s.phase)) 1 else 0, fault, 0)
     },
     all {
       nondet fault = physicalFaults.oneOf()
@@ -310,7 +349,9 @@ module generation {
   val safe = and {
     last.contract,
     (s.life == 0 or s.life == 3 or s.phase > 0),
+    (s.life != 3 or s.fenced),
     (not(s.lost) or s.fenced),
+    (not(s.reconciled) or (s.life == 0 and s.fenced and s.pin != 0)),
     (not(s.attached) or (s.phase == 3 and s.life != 1)),
     (not(s.childStarted) or s.phase == 19),
     (not(s.phase == 19) or matchEffect(s, false, "IntentSent"))
@@ -342,7 +383,8 @@ module generation {
   action fullWrite = advance(1, 0, 0)
   action installedA = init.then(deliver(false))
   action electedA = installedA.then(approve(1, 1, 0, 0)).then(advanceExact).then(advanceExact).then(advanceExact)
-  action queuedA = electedA.then(advanceExact).then(advance(1, 0, 0)).then(advanceExact).then(advanceExact)
+  action selectedA = electedA.then(advanceExact).then(advance(1, 0, 0)).then(advanceExact)
+  action queuedA = selectedA.then(advanceExact)
   action atStartQueue = advanceExact.then(advanceExact).then(advanceExact).then(fullWrite).then(advanceExact).then(fullWrite)
   action startFromQueue = atStartQueue.then(advanceExact).then(fullWrite).then(observeChildStart)
 
@@ -354,15 +396,27 @@ module generation {
     .then(advanceExact).expect(safe and s.fenced and s.phase == 4 and last.observed == 28)
   run queued_cli_replacement_refusal_run =
     queuedA.then(disturb(26)).then(advanceExact).expect(safe and queuedCliReplacementRefusal)
+  run drift_before_enqueue_run = selectedA.then(disturb(26)).then(advanceExact)
+    .expect(safe and last.op == "enqueue" and last.observed == 0 and last.decision == "Accepted"
+      and s.phase == 8 and s.drift == 26 and not(s.fenced))
+    .then(advanceExact).expect(safe and queuedCliReplacementRefusal)
+  run loss_before_enqueue_run = selectedA.then(loseOwner).then(advanceExact)
+    .expect(safe and last.op == "enqueue" and last.observed == 19 and last.decision == "Refused"
+      and s.phase == 7 and s.fenced)
   run stale_rollback_refusal_run = electedA.then(drain).then(finish(1))
     .then(deliver(false)).then(deliver(false)).then(approve(1, 1, 0, 0))
     .expect(safe and staleRollbackRefusal)
   run lost_owner_fence_run = queuedA.then(atStartQueue).then(advanceExact).then(advance(0, 0, 0))
     .then(loseOwner).then(fullWrite).expect(safe and lostOwnerFence)
   run fresh_restart_run = electedA.then(loseOwner).then(finish(2)).then(reconcile(true, true))
+    .expect(safe and s.reconciled and s.fenced and s.lost)
     .then(deliver(false)).then(approve(2, 2, 0, 0)).then(advanceExact).then(advanceExact).then(advanceExact)
     .then(advanceExact).then(advance(2, 0, 0)).then(advanceExact).then(startFromQueue)
     .expect(safe and freshRestart)
+  run idle_reconcile_is_not_restart_run = electedA.then(drain).then(finish(1)).then(disturb(2))
+    .then(reconcile(true, true)).expect(safe and last.decision == "Reconciled" and not(s.reconciled))
+    .then(deliver(false)).then(approve(2, 2, 0, 0))
+    .expect(safe and last.decision == "Approved" and not(s.fresh))
   run attached_denies_jobs_run = installedA.then(approve(1, 1, 0, 0)).then(advanceExact).then(advanceExact)
     .then(advance(1, 0, 0)).expect(safe and s.attached and last.decision == "Attached")
     .then(deliver(false)).expect(safe and s.installed == 1 and last.decision == "Refused")
@@ -394,24 +448,32 @@ module generation {
   // omission nor use a reachability witness as its test predicate.
   pure def controlCut(k: int): int =
     if (k == 1) 0
-    else if (Set(11, 12, 13, 14, 15, 16, 17, 19, 31, 38, 39).contains(k)) 2
-    else if (Set(23, 27, 32, 33).contains(k)) 4
+    else if (Set(11, 12, 13, 14, 15, 16, 17, 19, 31, 34, 38, 39).contains(k)) 2
+    else if (Set(23, 27, 32, 33, 37).contains(k)) 4
     else if (k == 26) 8
     else if (k == 35) 7
     else if (k == 36) 9
     else 1
 
-  action controlAt(k: int, target: int): bool = any {
+  action controlPrefix(target: int): bool = any {
     all { s.installed == 0, deliver(false) },
-    all {
-      s.installed == 1, s.phase == 0,
-      approve(1, 1, if (target == 0) k else 0, if (target == 0) k else 0)
-    },
+    all { target > 0, s.installed == 1, s.phase == 0, approve(1, 1, 0, 0) },
     all {
       s.phase > 0, s.phase < target,
       advance(if (s.phase == 5) 2 else if (flush(s.phase) and s.phase != 17) 1 else 0, 0, 0)
-    },
-    all { s.phase == target, target > 0, advance(if (flush(target)) 1 else 0, k, k) }
+    }
+  }
+
+  action controlAt(k: int, target: int): bool = any {
+    controlPrefix(target),
+    all { target == 0, s.installed == 1, s.phase == 0, approve(1, 1, k, k) },
+    all { target > 0, s.phase == target, advance(if (flush(target)) 1 else 0, k, k) }
+  }
+
+  action pendingInodeControl(k: int): bool = any {
+    controlPrefix(18),
+    all { s.phase == 18, s.drift == 0, disturb(k) },
+    all { s.phase == 18, s.drift == k, advance(1, 0, k) }
   }
 
   action control(k: int): bool = controlAt(k, controlCut(k))
@@ -458,11 +520,86 @@ module generation {
   action omit_storage = control(41)
   action omit_icon = control(42)
   action omit_plist = control(43)
+  action omit_pending_app_inode = pendingInodeControl(23)
+  action omit_pending_cli_inode = pendingInodeControl(26)
   action omit_pending_app_metadata = controlAt(25, 18)
   action omit_pending_cli_metadata = controlAt(28, 18)
   action omit_pending_job_time = controlAt(36, 18)
   action omit_rollback_state = any {
     all { s.installed < 3, deliver(false) },
     all { s.installed == 3, approve(1, 1, 0, 5) }
+  }
+
+  // Drive the real shutdown and recovery actions to the negative cuts.
+  action drainingControl = any {
+    controlPrefix(4),
+    all { s.phase == 4, drain }
+  }
+  action unjoinedControl = any {
+    drainingControl,
+    all { s.life == 2, not(s.fenced), finish(0) }
+  }
+  action lostControl(target: int): bool = any {
+    controlPrefix(target),
+    all { s.phase == target, loseOwner }
+  }
+  action lostAndJoinedControl = any {
+    lostControl(4),
+    all { s.lost, finish(2) }
+  }
+
+  action omit_lost_owner = any {
+    lostControl(7),
+    all { s.phase == 7, s.lost, advance(0, 0, 19) }
+  }
+  action omit_fenced_advance = any {
+    unjoinedControl,
+    all { s.life == 2, s.fenced, advance(0, 0, sessionFence) }
+  }
+  action omit_fenced_approval = any {
+    lostAndJoinedControl,
+    all { s.life == 3, s.fenced, approve(2, 1, 0, sessionFence) }
+  }
+  action omit_unjoined_approval = any {
+    unjoinedControl,
+    all { s.life == 2, s.fenced, approve(2, 1, 0, custodyPhase) }
+  }
+  action omit_unjoined_delivery = any {
+    unjoinedControl,
+    all { s.life == 2, s.fenced, deliverWithOmission(false, custodyPhase) }
+  }
+  action omit_delivery_drift = any {
+    controlPrefix(0),
+    all { s.installed == 1, disturb(2) },
+    all { s.drift == 2, deliverWithOmission(false, 2) }
+  }
+  action omit_join_fence = any {
+    unjoinedControl,
+    all { s.life == 2, s.fenced, finishWithOmission(1, sessionFence) }
+  }
+  action omit_join_drift = any {
+    drainingControl,
+    all { s.life == 2, disturb(23) },
+    all { s.life == 2, s.drift == 23, finishWithOmission(1, 23) }
+  }
+  action omit_reconcile_review = any {
+    lostAndJoinedControl,
+    all { s.life == 3, reconcileWithOmission(false, true, recoveryReview) }
+  }
+  action omit_reconcile_incumbent = any {
+    controlPrefix(3),
+    all { s.phase == 3, advance(1, 0, 0) },
+    all { s.attached, finish(1) },
+    all { s.life == 3, s.attached, reconcileWithOmission(true, false, incumbentCustody) }
+  }
+  action omit_reconcile_clean_idle = any {
+    controlPrefix(0),
+    all { s.installed == 1, reconcileWithOmission(true, true, recoveryNeeded) }
+  }
+  action omit_reconcile_unjoined = any {
+    unjoinedControl,
+    all { s.life == 2, s.fenced, disturb(23) },
+    all { s.life == 2, s.fenced, s.drift == 23,
+      reconcileWithOmission(true, true, custodyPhase) }
   }
 }

@@ -30,12 +30,35 @@ A and B share the same protocol and differ in both role digests. For each role t
 | 29–34 | ordered member evidence, successful status cleanup, resolved app path, selected CLI path, CLI seal, pre-exec app descriptor continuity |
 | 35–40 | same-session queued stamp, job time, original CLI descriptor continuity, managed classification, required launch handoff, retained stage sidecars |
 | 41–43 | storage, icon, plist |
+| 44–45 | forward cut blocked by the custody phase or by the latched session fence |
 
-`life` records available (0), held (1), stopping and still held (2), or joined awaiting reconciliation (3). `lost` and `fenced` stay latched in the old session through reconciliation. `reconciled` permits a newly reviewed launch after physical join, while the old authority stays fenced. `fresh` tags the witness where a different owner takes over after reconciliation. `attached` prevents release of incumbent custody. `last.decision` records the cutoff result and `last.contract` is the pre/post edge obligation used by `safe`. A refusal after possible delivery is indeterminate. Receipt of a fully transmitted Start frame can be observed after loss.
+`life` records available (0), held (1), stopping and still held (2), or joined awaiting reconciliation (3). A clean release requires affirmative join and acknowledgement, no attachment, no fence or loss, and no remaining drift. A NOT_STOPPED outcome retains custody. Reconciliation requires independent review, physical join or idle drift, and independent confirmation of incumbent release after attachment. `lost` and `fenced` stay latched in the old session through reconciliation. `reconciled` marks release of a previously fenced session and permits delivery or a newly approved launch without resuming that old session. Independent idle inspection can clear drift after a clean join without setting `reconciled`. `fresh` records a distinct owner approved after the prior owner's fence and reconciliation. `noFreshRestart` requires that new owner to complete a child start. `last.decision` records the cutoff result and `last.contract` is the independent pre/post edge obligation used by `safe`. A refusal after possible delivery is indeterminate. Receipt of a fully transmitted Start frame can be observed after loss.
 
 `phase` is the successful prefix. `effects(s)` decodes one-bit counts for exec, election, sibling publication, selection, Catalog reservation, pending ticket, slot, spawn, Intent, both acknowledgements and each frame's first and last bytes. `childStarted` is a separate observation. Cut selection and Catalog reservation are independent, as are pending publication, taking a slot and process spawn. Durable Intent and child reservation ordering remain covered by the existing handoff model. A replay consumer must apply event arguments and independent fixture observations before comparing its actual decisions, frozen observations, custody and effects after init and every action.
 
-The comparison projection preserves the equality result for each guarded field, including one isolated failure per comparison. For simultaneous mismatches, a representative failing observation suffices for the authority decision because the guard requires all applicable comparisons and a detected failure latches the fence. A pre-detection name restoration with changed identity, metadata or generation retains a mismatch. A fast cut uses the continued exclusive-custody and pinned-name observation from the reviewed design. It assumes a detectable custody or pin change for persistent storage or installation drift between full status checks. Exercise failure of that physical assumption separately in the native fixture. Full status failure and cleanup failure are independently injectable at status cuts. Individual partial flushes remain interleavable with loss and substitution, but once any bytes have been written the exact byte count has no further effect on the generation decision. This model follows one representative job per launch, with repeating successful jobs projected onto the same admission and send cuts. It keeps no per-attempt history or clock counter. Native tests still need actual process and descriptor identity, repeated jobs and one-use review, IO and frame parsing, byte/clock bounds and positive loose-mode classification.
+The in-lock `enqueue` cut at phase 7 consumes the synchronized same-session veto and the queued stamp. Physical drift introduced after the early checks is retained in `s.drift`. If there is no synchronized veto or stamp mismatch, enqueue publishes Pending and the service-thread `beforeSlot` check consumes the drift at phase 8, before any Slot effect. A `loseOwner` event synchronously latches the veto, so loss before enqueue refuses pending publication even with matching files.
+
+The comparison projection preserves the equality result for each guarded field, including one isolated failure per comparison. For simultaneous mismatches, a representative failing observation suffices for the authority decision because the guard requires all applicable comparisons and a detected failure latches the fence. A pre-detection name restoration with changed identity, metadata or generation retains a mismatch. The queue and flush cuts use the continued exclusive-custody and pinned-name observation from the reviewed design. They assume a detectable custody or pin change for persistent storage or installation drift between full status checks. Exercise failure of that physical assumption separately in the native fixture. Full status failure and cleanup failure are independently injectable at status cuts. Individual partial flushes remain interleavable with loss and substitution, but once any bytes have been written the exact byte count has no further effect on the generation decision. This model follows one representative job per launch, with repeating successful jobs projected onto the same admission and send cuts. It keeps no per-attempt history or clock counter. Native tests still need actual process and descriptor identity, repeated jobs and one-use review, IO and frame parsing, byte/clock bounds and positive loose-mode classification.
+
+## Negative control cuts
+
+The healthy prefix executes ordinary transitions. Each control bypasses one rejection at the target transition and must violate the unchanged `safe` contract there. The phase in the table is the pre-event phase.
+
+| Omission | Cut and expected unsafe effect |
+| --- | --- |
+| `original_app` | Challenge at phase 2 after app exec. Accept a running app whose original descriptor fails pre-exec continuity. |
+| `original_cli` | First sibling at phase 4. Accept a selected CLI whose original descriptor fails continuity before sibling publication. |
+| `pending_app_inode`, `pending_cli_inode` | Final Start Ack flush at phase 18 after a partial send. Replace one named image with a byte-identical inode and incorrectly complete the frame. The existing metadata and job-time controls use the same flush cut with their own observations. |
+| `lost_owner` | Enqueue at phase 7 after `loseOwner`. Ignore the synchronized owner-loss veto and publish Pending. |
+| `fenced_advance` | First sibling at phase 4 after drain and NOT_STOPPED. Ignore the synchronized fence and publish the sibling. |
+| `fenced_approval` | After loss and physical join, before reconciliation. Ignore the unresolved fence and approve a new session. |
+| `unjoined_approval`, `unjoined_delivery` | After drain and NOT_STOPPED. Skip the physical-release veto and approve or change the install while it remains held. |
+| `delivery_drift` | Between install A and launch. Accept install mutation despite drift during idle custody. |
+| `join_fence`, `join_drift` | Confirmed join after NOT_STOPPED, or after clean drain followed by an app inode change. Treat the join as clean despite the fence or drift. |
+| `reconcile_review` | After owner loss and physical join. Reconcile without independent review. |
+| `reconcile_incumbent` | After attaching and reaping the attached process. Reconcile without confirming incumbent release. |
+| `reconcile_clean_idle` | With a clean idle install and no recovery outstanding. Accept reconciliation with no qualifying observation. |
+| `reconcile_unjoined` | After NOT_STOPPED with independent app inode drift. Reconcile before physical join. |
 
 ## Coordinator commands
 
@@ -59,7 +82,7 @@ for omission in history clean current previous state receipt run workspace insta
   caller parent child frame nonce deadline clock lease channel tree contents macos \
   app_inode app_bytes app_metadata cli_inode cli_bytes cli_metadata members cleanup \
   app_path cli_path seal original_app stamp job_time original_cli classification handoff \
-  sidecar storage icon plist pending_app_metadata pending_cli_metadata pending_job_time rollback_state
+  sidecar storage icon plist pending_app_inode pending_cli_inode pending_app_metadata +  pending_cli_metadata pending_job_time rollback_state lost_owner fenced_advance fenced_approval +  unjoined_approval unjoined_delivery delivery_drift join_fence join_drift reconcile_review +  reconcile_incumbent reconcile_clean_idle reconcile_unjoined
 do
   python3 -B scripts/migration/formal.py raven quint refute "$model" safe --step "omit_$omission" || exit $?
 done
