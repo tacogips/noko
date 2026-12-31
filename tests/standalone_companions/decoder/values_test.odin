@@ -3,7 +3,6 @@
 package decoder
 
 import "core:testing"
-import companion "../../../odin/companion"
 
 @(test)
 syntactically_valid_alternate_values :: proc(t: ^testing.T) {

@@ -19,11 +19,12 @@ zero_member :: proc(member: companion.Member) -> bool {
 }
 
 zero_manifest :: proc(manifest: companion.Manifest) -> bool {
-	if manifest != companion.Manifest{} do return false
-	for field in [7]string{
+	if manifest != (companion.Manifest{}) do return false
+	fields := [7]string{
 		manifest.raw, manifest.version, manifest.commit, manifest.build_sha256,
 		manifest.target, manifest.floor, manifest.team,
-	} {
+	}
+	for field in fields {
 		if raw_data(field) != nil do return false
 	}
 	for member in manifest.members {
@@ -49,7 +50,8 @@ expect_manifest :: proc(t: ^testing.T, fixture: Fixture, raw: string, got: compa
 
 	cursor := len(MAGIC) + 1
 	header := [6]string{got.version, got.commit, got.build_sha256, got.target, got.floor, got.team}
-	for want, i in [6]string{"1.2.3", COMMIT, fixture.build, "darwin-arm64", "14.0", "FIXTURE001"} {
+	expected_header := [6]string{"1.2.3", COMMIT, fixture.build, "darwin-arm64", "14.0", "FIXTURE001"}
+	for want, i in expected_header {
 		expect_span(t, raw, cursor, header[i], want, fixture.name)
 		cursor += len(want) + 1
 	}
@@ -88,8 +90,9 @@ frozen_manifests_decode_all_fields :: proc(t: ^testing.T) {
 
 @(test)
 borrowed_views_survive_interleaved_calls :: proc(t: ^testing.T) {
-	for fixture, i in FIXTURES {
-		other := FIXTURES[(i + 1) % len(FIXTURES)]
+	fixtures := FIXTURES
+	for fixture, i in fixtures {
+		other := fixtures[(i + 1) % len(fixtures)]
 		first_owner, second_owner, equal_owner: [2048]u8
 		first := string(first_owner[:copy(first_owner[:], fixture.raw)])
 		second := string(second_owner[:copy(second_owner[:], other.raw)])

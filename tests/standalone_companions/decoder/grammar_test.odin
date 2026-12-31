@@ -23,7 +23,8 @@ truncations_and_suffixes :: proc(t: ^testing.T) {
 		n := copy(buffer[:], fixture.raw)
 		duplicate_len := copy(buffer[n:], last_row)
 		expect_rejection(t, fixture.name, "duplicate final row", string(buffer[:n + duplicate_len]), .Trailing)
-		for suffix in [4]string{"junk\n", " \n", "\n\n", "manifest.v1\n"} {
+		suffixes := [4]string{"junk\n", " \n", "\n\n", "manifest.v1\n"}
+		for suffix in suffixes {
 			suffix_len := copy(buffer[n:], suffix)
 			expect_rejection(t, fixture.name, "LF-terminated suffix", string(buffer[:n + suffix_len]), .Trailing)
 		}
