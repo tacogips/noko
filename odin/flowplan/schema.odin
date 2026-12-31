@@ -15,6 +15,7 @@ Schema_Error :: struct {
 @(private)
 Schema :: struct {
 	effective: bool,
+	watched: bool,
 	source, pool: []u8,
 	tape: []Token,
 	stdout_schema_scratch: ^sp.Schema_Scratch,
@@ -192,7 +193,8 @@ schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 schema_step :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 	names := []string{"id","nodeId","input","failurePolicy","timeoutMs"}
 	f: Fields
-	if !fields(s,i,names[:5 if s.effective else 4 if s.extended else 2],2,&f) {return false}
+	timeouts := s.effective || (s.watched && s.extended)
+	if !fields(s,i,names[:5 if timeouts else 4 if s.extended else 2],2,&f) {return false}
 	id, node, input, policy := f.values[0], f.values[1], f.values[2], f.values[3]
 	if !id_field(s,id) || !id_field(s,node) {return false}
 	if timeout := f.values[4]; timeout != 0 && !positive(s,timeout,86_399_000) {return false}

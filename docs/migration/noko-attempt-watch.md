@@ -46,6 +46,8 @@ Use distinct eight-byte bindings NOKOAW01 and NOKOAW02 (ordinary and window). Ad
 
 **Witness A.** Extend parse_progress_test, window_admit_test and tests/run_progress with the full command, defaults, both strategies, zero caps, invalid pairs/fields, typed bypasses, swapped input and changed resume grant. Today the positives fail admission. Require successful create and identical resolved policy after reopen, zero launches on denial and all old refusals.
 
+Watched admission accepts an optional `timeoutMs` on an agent step in the extended plan formats. The value is a JSON integer from 1 through 86,399,000 milliseconds. Normal and window watch bindings recompile the pinned source with the same admission rules for resume, status and cancellation. Per-step time and the remaining root deadline both constrain a launch.
+
 ## B. Make ownership and journal selection per attempt
 
 **Product gap.** `progress_binding.odin:31–62` owns one engine head, Live and ring. `progress_store_darwin.odin:168–211,438–500` restores one chain and initializes only the first issued key. `progress_drive_darwin.odin:295–335` resets shared storage. `coordinator.odin:785,881–905,1057–1072,1254–1305` routes one worker. `runstore/monitor.odin:151–172,359–372` uses one attempt allowance and image. Reusing this state would overwrite siblings or apply an earlier ticket's receipts to the next step.

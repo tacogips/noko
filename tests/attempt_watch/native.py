@@ -177,13 +177,17 @@ class Case:
     def cut(self, driver, operation, occurrence):
         return self.at_cut(driver, "cut_after_append", operation, occurrence)
 
-    def at_cut(self, driver, point, operation, occurrence, *, clock=None, resume=False, before_reply=None):
+    def at_cut(self, driver, point, operation, occurrence, *, clock=None, resume=False,
+               before_reply=None, verb="run"):
         read_end, emit_end = os.pipe()
         reply_end, write_end = os.pipe()
         try:
-            cfg = {"RH_CUT": f"{emit_end},{reply_end}",
+            # Clock replies are elapsed offsets from this run's sealed start.
+            cfg = {"RH_STORE": str(self.store), "RH_RUN_ID": "7",
+                   "RH_CUT": f"{emit_end},{reply_end}",
                    "RH_CUT_ARM": f"{point}/{operation}/{occurrence}"}
-            with self.spawn(driver, "run", extra=cfg, fds=(emit_end, reply_end), driver=True) as proc:
+            with self.spawn(driver, verb, grant=verb == "resume", extra=cfg,
+                            fds=(emit_end, reply_end), driver=True) as proc:
                 try:
                     deadline = time.monotonic() + WAIT
                     frame = b""
@@ -278,6 +282,44 @@ def check_denial(case, cli, rc, view, cause, launched=1, pending=1, unreported=0
     case.check_exits(launched)
 
 
+def check_step_timeout_admission(root, cli):
+    cases = (
+        ("zero", "0", 1),
+        ("negative", "-1", 1),
+        ("overflow", "86399001", 1),
+        ("fraction", "8000.0", 1),
+        ("exponent", "8e3", 1),
+        ("text", '"8000"', 1),
+        ("null", "null", 1),
+        ("duplicate", '8000, "timeoutMs": 8000', 1),
+        ("non-agent", "8000", 0),
+    )
+    for name, value, step in cases:
+        case = Case(root, f"timeout-invalid-{name}")
+        plan = make_plan(0, False)
+        plan["steps"][step]["timeoutMs"] = "TIMEOUT"
+        case.plan.write_text(json.dumps(plan).replace('"TIMEOUT"', value))
+        rc, _ = case.run(cli, "run")
+        require(rc != 0 and (case.root / "run.stderr").read_text() ==
+                "noko: workflow run: invalid_plan\n", f"unexpected admission for {name}")
+        require(not any(case.store.iterdir()), "invalid step timeout touched the store")
+        case.check_exits(0)
+
+    for window in (False, True):
+        case = Case(root, f"timeout-unwatched-{window}", items=2, window=window, step_timeout_ms=8000)
+        args = [str(cli), "workflow", "run", "--store", str(case.store), "--run-id", "7"]
+        if window:
+            args.append("--durable-window")
+        args += ["--max-steps", "40", "--deadline-ms", "20000", str(case.plan)]
+        with subprocess.Popen(args, cwd=case.root, env=case.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            rc, _ = case.finish(proc, "run")
+        require(rc != 0 and (case.root / "run.stderr").read_text() ==
+                "noko: workflow run: invalid_plan\n", "ordinary run admitted a step timeout")
+        require(not any(case.store.iterdir()), "ordinary step timeout touched the store")
+        case.check_exits(0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=lambda p: Path(p).resolve(strict=True))
@@ -289,6 +331,7 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="native-watch-", dir=args.scratch))
     print(f"watch logs: {root}", flush=True)
 
+    check_step_timeout_admission(root, args.cli)
     nudge = Case(root, "nudge", "nudge")
     nudge_view = succeeded(nudge, args.cli, 1)
     require(len(nudge.milestones("steered")) == 1 and nudge_view["watch"]["nudges"] == "1",
@@ -386,6 +429,17 @@ def main():
     expiry_over_budget = Case(root, "expiry-over-budget", "rerun", step_timeout_ms=8000, max_steps=2)
     rc, view = expiry_over_budget.at_cut(args.driver, "watch_after_join", "-", 1, clock=12000)
     check_denial(expiry_over_budget, args.cli, rc, view, "timeout", pending=0, unreported=1)
+
+    resumed_expiry = Case(root, "resumed-step-expiry", "rerun", step_timeout_ms=8000)
+    resumed_expiry.cut(args.driver, "reserve", 2)
+    resumed_expiry.check_exits(0)
+    rc, view = resumed_expiry.at_cut(args.driver, "watch_after_join", "-", 1, clock=12000,
+                                     verb="resume", before_reply=lambda: resumed_expiry.check_exits(1))
+    check_denial(resumed_expiry, args.cli, rc, view, "timeout", pending=0, unreported=1)
+
+    timed_window = Case(root, "timed-window-cancel", "cancel-refill", items=10, window=True,
+                        step_timeout_ms=86399000)
+    cancel_during_refill(timed_window, args.cli)
 
     frozen = Case(root, "selection-frozen", "rerun")
     rc, view = frozen.at_cut(args.driver, "cut_before_append", "replace", 1, clock=20000,

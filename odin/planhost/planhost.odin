@@ -74,11 +74,19 @@ open_checked :: proc(source: []u8, bindings: []fp.Binding, caps: fp.Capabilities
 	return open_in_mode(source, bindings, caps, a, true)
 }
 
+// The watch binding opts into authored agent step deadlines. Capabilities and
+// ownership follow the same admission path as open and open_checked.
+open_watched :: proc(source: []u8, caps: fp.Capabilities, window: bool, a: mem.Allocator) -> (fp.Plan, fp.Diagnostic) {
+	return open_in_mode(source, nil, caps, a, window, watched = true)
+}
+
 @(private)
-open_in_mode :: proc(source: []u8, bindings: []fp.Binding, caps: fp.Capabilities, a: mem.Allocator, checked: bool) -> (fp.Plan, fp.Diagnostic) {
+open_in_mode :: proc(source: []u8, bindings: []fp.Binding, caps: fp.Capabilities, a: mem.Allocator, checked: bool, watched := false) -> (fp.Plan, fp.Diagnostic) {
 	plan: fp.Plan
 	d: fp.Diagnostic
-	if checked {
+	if watched {
+		plan, d = fp.compile_watched(source, checked, a)
+	} else if checked {
 		plan, d = fp.compile_checked(source, bindings, a)
 	} else {
 		plan, d = fp.compile(source, bindings, a)

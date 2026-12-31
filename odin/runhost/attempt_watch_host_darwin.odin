@@ -144,7 +144,7 @@ watch_create :: proc(s: ^Session) {
 	mode := rs.Watch_Mode.Normal
 	if req.durable_window {
 		var_code: fr.Code
-		var_pin, var_code = window_admit_run(s.source, req, s.a)
+		var_pin, var_code = window_admit_run_in_mode(s.source, req, s.a, watched = true)
 		if var_code != .None {report_error(out, fr.code_text(var_code)); return}
 		owned, ok := local.window_owner_view(&var_pin.owner)
 		if !ok {report_error(out, "internal"); return}
@@ -154,7 +154,7 @@ watch_create :: proc(s: ^Session) {
 		limit = window_effective_limit(req.max_steps, var_pin.max_issues)
 		mode = .Window
 	} else {
-		admitted, code := admit_source(s.source, true, s.a)
+		admitted, code := admit_watched_source(s.source, s.a)
 		if code != "" {report_error(out, code); return}
 		s.admitted = admitted
 		plan = admitted_plan(&s.admitted)
@@ -265,7 +265,7 @@ watch_reopen :: proc(s: ^Session, binding_bytes: [BINDING_BYTES]u8, readback: ^W
 	m := w.input.manifest
 	if mode == .Window {
 		code: fr.Code
-		pin, code = window_pin_open(source[:n], true, s.a)
+		pin, code = window_pin_open_in_mode(source[:n], true, s.a, watched = true)
 		if code != .None {report_error(out, fr.code_text(code)); return}
 		view, ok := local.window_owner_view(&pin.owner)
 		if !ok || m.compiler != pin.revision || m.instance != pin.instance ||
@@ -276,7 +276,7 @@ watch_reopen :: proc(s: ^Session, binding_bytes: [BINDING_BYTES]u8, readback: ^W
 		plan, s.window_plan = view.plan, view.plan
 		window_view = view
 	} else {
-		admitted, code := admit_source(source[:n], true, s.a)
+		admitted, code := admit_watched_source(source[:n], s.a)
 		if code != "" {report_error(out, code); return}
 		s.admitted = admitted
 		plan = admitted_plan(&s.admitted)
@@ -353,13 +353,13 @@ watch_cancel_binding :: proc(s: ^Session, binding: []u8) -> bool {
 	n, reason := read_private_file(s.host_fd, "source", source, 0, s.device)
 	if reason != .None || sha256(source[:n]) != input.header.identity.definition {return false}
 	if input.header.watch == .Window {
-		pin, code := window_pin_open(source[:n], true, s.a)
+		pin, code := window_pin_open_in_mode(source[:n], true, s.a, watched = true)
 		if code != .None {return false}
 		defer window_pin_release(&pin)
 		if pin.revision != input.manifest.compiler || pin.instance != input.manifest.instance ||
 		   watch_window_commitment(&pin) != input.manifest.window_pin {return false}
 	} else {
-		plan, code := admit_source(source[:n], true, s.a)
+		plan, code := admit_watched_source(source[:n], s.a)
 		if code != "" {return false}
 		defer admitted_release(&plan)
 		if plan.revision != input.manifest.compiler || plan.instance != input.manifest.instance {return false}

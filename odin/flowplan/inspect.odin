@@ -116,7 +116,7 @@ step :: proc(p: ^Plan, i: Step_Index) -> (Step_View,bool) {
 	        st.first,st.projection,st.value.size,st.advisory.size,st.incoming},true
 }
 
-// The explicit per-step timeout, present only on effective agent steps.
+// The explicit per-step timeout of a watched or effective agent step.
 step_timeout_ms :: proc(p: ^Plan, i: Step_Index) -> u64 {
 	b := backing(p)
 	if b == nil || u32(i) >= b.graph.n_steps {return 0}

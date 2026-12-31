@@ -191,15 +191,21 @@ compile_checked :: proc(source: []u8, bindings: []Binding, a: mem.Allocator) -> 
 	return compile_in_mode(source,bindings,a,.Checked_Window)
 }
 
+// Watched runs use authored defaults and may specify agent step timeouts.
+// The window flag selects the same checked window syntax as compile_checked.
+compile_watched :: proc(source: []u8, window: bool, a: mem.Allocator) -> (Plan,Diagnostic) {
+	return compile_in_mode(source,nil,a,.Checked_Window if window else .Legacy,watched=true)
+}
+
 @(private)
-compile_in_mode :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, mode: Plan_Mode, effective: ^Effective_Input = nil) -> (Plan,Diagnostic) {
+compile_in_mode :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, mode: Plan_Mode, effective: ^Effective_Input = nil, watched := false) -> (Plan,Diagnostic) {
 	if len(source) > 1048576 {return nil,{code=.Limit,phase=.Syntax}}
 	if len(source) == 0 {return nil,{code=.Invalid_Json,phase=.Syntax}}
 	if a.procedure == nil {return nil,{code=.Out_Of_Memory,phase=.Syntax}}
 	d: Diagnostic
 	options: ^lv.Options
 	if effective != nil {options = &effective.options}
-	p, err := prepare(source,bindings,a,&d,mode == .Checked_Window,options)
+	p, err := prepare(source,bindings,a,&d,mode == .Checked_Window,options,watched)
 	if p == nil {
 		if err.phase == .Out_Of_Memory {return nil,{code=.Out_Of_Memory,phase=.Resolution}}
 		return nil,d

@@ -85,7 +85,8 @@ admit_code_text :: proc(c: fpl.Code) -> string {
 // bindings. The diagnostic is returned unchanged. The caller owns a successful
 // plan.
 @(private)
-admit_checked_plan :: proc(source: []u8, agent_cap: bool, a: mem.Allocator) -> (fpl.Plan, fpl.Diagnostic) {
+admit_checked_plan :: proc(source: []u8, agent_cap: bool, a: mem.Allocator, watched := false) -> (fpl.Plan, fpl.Diagnostic) {
+	if watched {return ph.open_watched(source, ph.local_caps(agent_cap), true, a)}
 	return ph.open_checked(source, nil, ph.local_caps(agent_cap), a)
 }
 
@@ -99,6 +100,16 @@ admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator, command := fal
 	if d.code != .None {
 		return {}, admit_code_text(d.code)
 	}
+	return admit_finish(handle, caps, a)
+}
+
+// Creation validates the launch grant. Stored opens verify the watch binding
+// and source, then check fresh launch authority separately before any effect.
+@(private)
+admit_watched_source :: proc(source: []u8, a: mem.Allocator) -> (Admitted, string) {
+	caps := ph.run_caps(true, false)
+	handle, d := ph.open_watched(source, caps, false, a)
+	if d.code != .None {return {}, admit_code_text(d.code)}
 	return admit_finish(handle, caps, a)
 }
 

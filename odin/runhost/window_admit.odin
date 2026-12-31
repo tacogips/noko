@@ -227,7 +227,12 @@ window_projection_ok :: proc(pin: ^Window_Pin) -> bool {
 // builds the owner and the projection. No bindings, so plan defaults only. A
 // failure returns a zero pin with nothing left allocated.
 window_pin_open :: proc(source: []u8, agent_cap: bool, a: mem.Allocator) -> (pin: Window_Pin, code: fr.Code) {
-	plan, d := admit_checked_plan(source, agent_cap, a)
+	return window_pin_open_in_mode(source, agent_cap, a, false)
+}
+
+@(private)
+window_pin_open_in_mode :: proc(source: []u8, agent_cap: bool, a: mem.Allocator, watched: bool) -> (pin: Window_Pin, code: fr.Code) {
+	plan, d := admit_checked_plan(source, agent_cap, a, watched)
 	if d.code != .None {
 		return {}, window_plan_code(d.code)
 	}
@@ -265,6 +270,11 @@ window_authority_ok :: proc(agents: u32, has_grant: bool, grant: fr.Grant) -> bo
 // grant bit as the agent capability, projection and authority. Nothing durable
 // is touched. The caller owns the pin on success.
 window_admit_run :: proc(source: []u8, req: Request, a: mem.Allocator) -> (pin: Window_Pin, code: fr.Code) {
+	return window_admit_run_in_mode(source, req, a, false)
+}
+
+@(private)
+window_admit_run_in_mode :: proc(source: []u8, req: Request, a: mem.Allocator, watched: bool) -> (pin: Window_Pin, code: fr.Code) {
 	if req.op != .Run || !window_request_valid(req) || !req.durable_window {
 		return {}, .Usage
 	}
@@ -274,7 +284,7 @@ window_admit_run :: proc(source: []u8, req: Request, a: mem.Allocator) -> (pin: 
 			return {}, .Denied
 		}
 	}
-	pin, code = window_pin_open(source, req.has_grant, a)
+	pin, code = window_pin_open_in_mode(source, req.has_grant, a, watched)
 	if code != .None {
 		return {}, code
 	}
