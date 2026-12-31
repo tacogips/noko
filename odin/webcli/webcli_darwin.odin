@@ -128,6 +128,7 @@ Request :: struct {
 	editor:  webhost.Editor_Grant, // root borrows argv; empty without a mount
 	draft:   Draft_Config, // agent is empty without one
 	profile_dir: string, // borrows argv; empty without a configuration grant
+	quota_fd: i32, // zero without the dedicated quota mode
 	graphql_public: bool,
 	graphql_write:  bool,
 	graphql_console: bool, // the read-only console roots
@@ -182,6 +183,7 @@ client_before_snapshot :: proc(tail: []string) -> bool {
 // tail is argv after `serve`. A nonempty message is a usage error.
 parse :: proc(tail: []string) -> (request: Request, message: string) {
 	request = {command = .Host, profile = "default", port = 8787}
+	if quota_requested(tail) {return parse_quota(tail, request)}
 	if client_before_snapshot(tail) {return request, BEFORE_SNAPSHOT_ERROR}
 	if len(tail) > 0 && (len(tail[0]) == 0 || tail[0][0] != '-') {
 		help: string
@@ -567,6 +569,7 @@ device_config :: proc() -> (root: string, ok: bool) {
 
 @(private)
 run_host :: proc(home: string, request: Request) -> int {
+	if request.quota_fd != 0 {return run_quota(home, request)}
 	settings, chosen := settings_config(request.profile)
 	if !chosen {return report("key settings must name the selected profile", 2)}
 	device_root, rooted := device_config()
@@ -627,7 +630,7 @@ run_host :: proc(home: string, request: Request) -> int {
 		if !opened {return report("cannot mount the GraphQL schema", 1)}
 		adapter.ctx = ctx
 	}
-	switch webhost.serve(
+	return serve_exit(webhost.serve(
 		home,
 		request.profile,
 		request.port,
@@ -644,7 +647,12 @@ run_host :: proc(home: string, request: Request) -> int {
 		settings,
 		device_root,
 		drafter,
-	) {
+	))
+}
+
+@(private)
+serve_exit :: proc(result: webhost.Serve_Error) -> int {
+	switch result {
 	case .None: return 0
 	case .State: return report("private server state is unavailable", 1)
 	case .Entropy: return report("random generation failed", 1)
@@ -695,15 +703,19 @@ run_probe :: proc(home: string, target: webhost.Probe_Target) -> int {
 process_main :: proc(tail: []string) -> int {
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
-	if len(tail) > 0 && tail[0] == "client" {
+	if len(tail) > 0 && tail[0] == "client" && !quota_requested(tail) {
 		if client_before_snapshot(tail) {return report(BEFORE_SNAPSHOT_ERROR, 2)}
 		return client_main(tail[1:])
 	}
 	request, message := parse(tail)
 	if message != "" {return report(message, 2)}
 	if request.command == .Help {
+		if request.help == QUOTA_HELP {return quota_help()}
 		if !write_all(1, request.help) {return report("writing the result failed", 1)}
 		return 0
+	}
+	if request.quota_fd != 0 && !quota_environment_clear() {
+		return report("quota serve excludes environment resource grants", 2)
 	}
 	home := string(posix.getenv("HOME"))
 	if len(home) == 0 || home[0] != '/' {return report("HOME must be an absolute directory", 1)}

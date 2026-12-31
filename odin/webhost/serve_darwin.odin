@@ -65,6 +65,22 @@ on_stop :: proc "c" (sig: posix.Signal) {
 	intrinsics.atomic_store(&stop_requested, 1)
 }
 
+// The quota launcher arms shutdown before reading the inherited pipe. serve
+// carries the same latch through bind, dispatch and teardown in that mode.
+serve_stop_arm :: proc() -> bool {
+	intrinsics.atomic_store(&stop_requested, 0)
+	ignore := cast(proc "c" (posix.Signal))posix.SIG_IGN
+	failed := cast(proc "c" (posix.Signal))posix.SIG_ERR
+	pipe := posix.signal(.SIGPIPE, ignore)
+	interrupt := posix.signal(.SIGINT, on_stop)
+	terminate := posix.signal(.SIGTERM, on_stop)
+	return pipe != failed && interrupt != failed && terminate != failed
+}
+
+serve_stopping :: proc() -> bool {
+	return intrinsics.atomic_load(&stop_requested) != 0
+}
+
 @(private)
 Phase :: enum u8 {
 	Head,
@@ -590,6 +606,8 @@ advance :: proc(host: ^Host, c: ^Connection) -> bool {
 		}
 		return consume_body(host, c, chunk[:n])
 	case .Reply:
+		if c.graphql && host.graphql.process_read &&
+		   (serve_stopping() || connection_expired(c) || !publication_live(host.state, host.record)) {return true}
 		return flush_reply(c)
 	case .Waiting:
 		// Not polled. profile_progress owns this connection.
@@ -772,15 +790,19 @@ serve :: proc(
 ) -> (result: Serve_Error) {
 	// serve owns an opened GraphQL context from here on, on every return.
 	mounted_graphql := graphql
-	defer graphql_close(&mounted_graphql, allocator)
+	defer _ = graphql_close(&mounted_graphql, allocator)
 	if announce == nil || !lw.profile_valid(profile) || (graphql.handle != nil && graphql.limit == nil) {return .State}
 	if store.root != "" && (!ins.path_ok(store.root) || !ins.public_id(profile)) {return .State}
 	if device_root != "" && !ins.path_ok(device_root) {return .Device}
-	ignore := posix.SIG_IGN
-	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
-	intrinsics.atomic_store(&stop_requested, 0)
-	posix.signal(.SIGINT, on_stop)
-	posix.signal(.SIGTERM, on_stop)
+	if graphql.process_read {
+		if graphql.ctx == nil || graphql.handle == nil || graphql.close_checked == nil ||
+		   graphql.open != nil || graphql.config != (Graphql_Config{profile = profile}) ||
+		   profile_dir != "" || device_root != "" || store != {} || console != {} ||
+		   writes != {} || editor != {} || workers != {} || auth != {} || settings != {} ||
+		   drafter != {} || serve_stopping() {return .State}
+	} else {
+		_ = serve_stop_arm()
+	}
 
 	// Console grants are validated before bind and publication.
 	grant: wr.Grant
@@ -832,16 +854,19 @@ serve :: proc(
 	host.bearer = probe_token
 	record := lw.render_record(record_buf[:], int(posix.getpid()), host.port, string(probe_token[:]))
 
-	cache, cached := envlive.create(envlive.CAPACITY_MAX, max(u64), allocator)
-	if !cached {return .Control}
-	defer envlive.destroy(&cache)
 	control: Control
 	control_reset(&control)
-	// Bound before readiness. A second owner or a leftover entry is refused.
-	if !control_open(&control, state, profile) && (store.root != "" || workers.enabled || settings.enabled) {return .Control}
+	defer envlive.destroy(&control.cache)
 	defer control_close(&control)
-	control.cache, control.store, control.profile = cache, store, profile
-	control.state, control.record = state, transmute([]u8)record
+	if !graphql.process_read {
+		cache, cached := envlive.create(envlive.CAPACITY_MAX, max(u64), allocator)
+		if !cached {return .Control}
+		control.cache = cache
+		// Bound before readiness. A second owner or a leftover entry is refused.
+		if !control_open(&control, state, profile) && (store.root != "" || workers.enabled || settings.enabled) {return .Control}
+		control.store, control.profile = store, profile
+		control.state, control.record = state, transmute([]u8)record
+	}
 	host.record = transmute([]u8)record
 
 	// An editor root mounts one private project for this process only.
@@ -874,6 +899,7 @@ serve :: proc(
 	}
 	defer device_close(host.device)
 
+	if graphql.process_read && serve_stopping() {return .State}
 	if !publish(state, transmute([]u8)record) {return .Publish}
 
 	line_buf: [64]u8
@@ -890,7 +916,7 @@ serve :: proc(
 	// Then the socket goes, so a later client sees no host.
 	control_close(&control)
 	// No callback can run now, so the mounted context goes before the publication.
-	graphql_close(&mounted_graphql, allocator)
+	if !graphql_close(&mounted_graphql, allocator) && result == .None {result = .Cleanup}
 	host.graphql.ctx = nil
 	device_close(host.device)
 	host.device = nil

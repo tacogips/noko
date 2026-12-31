@@ -7,6 +7,7 @@ package webhost
 
 import "core:mem"
 import "core:sys/posix"
+import "core:time"
 import lw "../localweb"
 import wr "../webreads"
 
@@ -79,6 +80,9 @@ Graphql_Config :: struct {
 	console: Console_Config,
 }
 
+// Observed on the serving thread, without consuming socket input.
+Graphql_Liveness :: enum { Stale, Live, Stop, Peer, Deadline }
+
 // Borrowed for one call. attempt is Dispatched and grants store entries only
 // through the decisions of odin/localweb.
 Graphql_Request :: struct {
@@ -92,6 +96,10 @@ Graphql_Request :: struct {
 	grants:   Graphql_Grants,
 	live:     proc(live_ctx: rawptr) -> bool, // this publication is current
 	live_ctx: rawptr,
+	process_read: bool, // the dedicated quota process mount
+	check: proc(ctx: rawptr) -> Graphql_Liveness,
+	check_ctx: rawptr,
+	remaining_ms: u64, // remaining request budget sampled before dispatch
 	catalog_config: string, // as in Graphql_Config
 	console:        Console_Config, // as in Graphql_Config
 }
@@ -110,12 +118,49 @@ Graphql :: struct {
 	close:  proc(ctx: rawptr, allocator: mem.Allocator),
 	ctx:    rawptr, // nil until open succeeds
 	config: Graphql_Config,
+	process_read: bool, // quota-only, with shutdown armed before grant intake
+	close_checked: proc(ctx: rawptr, allocator: mem.Allocator) -> bool,
 }
 
 // Release the context once. A second call does nothing.
-graphql_close :: proc(adapter: ^Graphql, allocator: mem.Allocator) {
-	if adapter.ctx != nil && adapter.close != nil {adapter.close(adapter.ctx, allocator)}
+graphql_close :: proc(adapter: ^Graphql, allocator: mem.Allocator) -> bool {
+	ctx := adapter.ctx
 	adapter.ctx = nil
+	if ctx == nil {return true}
+	if adapter.close_checked != nil {return adapter.close_checked(ctx, allocator)}
+	if adapter.close != nil {adapter.close(ctx, allocator)}
+	return true
+}
+
+@(private)
+Graphql_Connection :: struct {
+	host: ^Host,
+	connection: ^Connection,
+	state: Graphql_Liveness,
+}
+
+@(private)
+graphql_connection_check :: proc(ctx: rawptr) -> Graphql_Liveness {
+	guard := (^Graphql_Connection)(ctx)
+	if guard.state == .Live {guard.state = graphql_connection_state(guard)}
+	return guard.state
+}
+
+@(private)
+graphql_connection_state :: proc(guard: ^Graphql_Connection) -> Graphql_Liveness {
+	if serve_stopping() {return .Stop}
+	fd := posix.pollfd{fd = posix.FD(guard.connection.socket)}
+	// An empty event mask reports transport failures without reading bytes.
+	// Framing completion and a peer that only closes its write half are legal.
+	n := posix.poll(&fd, 1, 0)
+	if n < 0 && posix.errno() != .EINTR {return .Peer}
+	if fd.revents & {.HUP, .ERR, .NVAL} != {} {return .Peer}
+	socket_error: i32
+	size: posix.socklen_t = size_of(socket_error)
+	if posix.getsockopt(fd.fd, posix.SOL_SOCKET, .ERROR, &socket_error, &size) != .OK ||
+	   size != size_of(socket_error) || socket_error != 0 {return .Peer}
+	if connection_expired(guard.connection) {return .Deadline}
+	return .Live if graphql_live(guard.host) else .Stale
 }
 
 @(private)
@@ -166,10 +211,29 @@ graphql_answer :: proc(host: ^Host, c: ^Connection) -> bool {
 		catalog_config = host.graphql.config.catalog_config,
 		console        = host.graphql.config.console,
 	}
+	guard := Graphql_Connection{host = host, connection = c, state = .Live}
+	if host.graphql.process_read {
+		elapsed := time.tick_diff(c.started, deadline_now())
+		// Round down the remaining budget. No native entry for an expired frame.
+		limit := time.Duration(lw.READ_LIMIT_MS) * time.Millisecond
+		if elapsed < 0 || elapsed > limit - time.Millisecond {return read_timeout(c)}
+		left := (limit - elapsed) / time.Millisecond
+		request.process_read = true
+		request.check, request.check_ctx = graphql_connection_check, &guard
+		request.remaining_ms = u64(left)
+	}
 	body, ok := host.graphql.handle(&request, host.allocator)
 	defer {
 		mem.zero_explicit(raw_data(body), len(body))
 		delete(body, host.allocator)
+	}
+	if request.process_read {
+		switch graphql_connection_check(&guard) {
+		case .Live:
+		case .Peer: return true
+		case .Deadline: return read_timeout(c)
+		case .Stop, .Stale: ok = false
+		}
 	}
 	if !ok {
 		respond(c, gate_reply(503, UNAVAILABLE))

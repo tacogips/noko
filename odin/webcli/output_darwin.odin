@@ -20,6 +20,7 @@ RESTORE_TRIES :: 4
 @(private)
 Output_Ops :: struct {
 	user:      rawptr,
+	budget:    time.Duration, // zero uses the ordinary output budget
 	get_flags: proc(user: rawptr, fd: i32) -> (flags: c.int, ok: bool),
 	set_flags: proc(user: rawptr, fd: i32, flags: c.int) -> (err: posix.Errno),
 	write:     proc(user: rawptr, fd: i32, data: []u8) -> (wrote: int, err: posix.Errno),
@@ -35,21 +36,23 @@ Send :: #type proc(ops: Output_Ops, fd: i32, data: []u8) -> bool
 // offered what is left after the refused write, never more.
 @(private = "file")
 send_all :: proc(ops: Output_Ops, fd: i32, data: []u8) -> bool {
+	budget := ops.budget
+	if budget == 0 {budget = OUTPUT_BUDGET}
 	done := 0
 	for done < len(data) {
-		if ops.elapsed(ops.user) >= OUTPUT_BUDGET {return false}
+		if ops.elapsed(ops.user) >= budget {return false}
 		wrote, err := ops.write(ops.user, fd, data[done:])
 		switch {
 		case wrote > 0: done += wrote
 		case wrote < 0 && err == .EINTR:
 		case wrote < 0 && err == .EAGAIN:
 			// poll counts whole milliseconds, so a smaller rest has expired.
-			left := OUTPUT_BUDGET - ops.elapsed(ops.user)
+			left := budget - ops.elapsed(ops.user)
 			if left < time.Millisecond || !ops.ready(ops.user, fd, left) {return false}
 		case: return false
 		}
 	}
-	return ops.elapsed(ops.user) < OUTPUT_BUDGET
+	return ops.elapsed(ops.user) < budget
 }
 
 // Writes what the descriptor takes at once. A refusal or an interrupt ends it.
