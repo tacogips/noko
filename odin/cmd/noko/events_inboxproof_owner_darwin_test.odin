@@ -161,8 +161,11 @@ inboxproof_owner_projection_sync_images :: proc(t: ^testing.T) {
 		copy(id.value[:], "session-11111111111111111111111111111111")
 		session := rh.inbound_session_id(&id)
 		digest := evs.receipt_id("hook", "event", "r1")
+		// Receipt equality after reopen uses the canonical envelope from ingress.
+		envelope, rendered := evs.source_envelope("hook", "event", 1, "{}", a)
+		if !testing.expect(t, rendered) do return
 		receipt := evs.Receipt{source_id = "hook", event_id = "event", rule_id = "r1", receipt_id = string(digest[:]),
-			envelope = `{"source_id":"hook","event_id":"event","occurred_at":1,"payload":{}}`}
+			envelope = envelope}
 		head := Ees_Reply_Head{run = &box.run}
 		job := Ees_Reply_Run{head = &head, log = &log, guard = &guard, receipt = receipt}
 		fault := Ees_Faults{fail_append = 1}
@@ -191,14 +194,75 @@ inboxproof_owner_projection_sync_images :: proc(t: ^testing.T) {
 		}
 		if want != .Uncertain do continue
 		log = {fd = -1}
-		if !testing.expect_value(t, ees_log_open(&log, root, true, .Serve, &box.run.agents, &guard, try_once = true), Ees_Done.Ok) do return
+		if !testing.expect_value(t, ees_log_open(&log, root, true, .Serve, &box.run.agents, &guard, existing_only = true, try_once = true), Ees_Done.Ok) do return
+		if !testing.expect(t, len(log.receipts) == 1 && !log.needs_lf && guard.failures == 0) do return
+		prior := log.receipts[0]
+		testing.expect_value(t, evs.receipt_key(prior), evs.receipt_key(receipt))
+		testing.expect_value(t, prior.receipt_id, receipt.receipt_id)
+		testing.expect_value(t, prior.envelope, receipt.envelope)
+		testing.expect_value(t, prior.detail, session)
 		log.test_projection = {receipt_id = receipt.receipt_id, sync = .Reuse_Log}
 		_, refused := ees_reply_write_projection(&job, id, a)
 		testing.expect(t, refused == .Unrecorded && log.test_projection.hits == 1)
-		_, reused := ees_reply_write_projection(&job, id, a)
+		refused_raw, _, refused_present := ees_source_snapshot(root, EES_LOG_NAME, a)
+		testing.expect(t, refused_present && string(refused_raw) == string(raw))
+		recovered, reused := ees_reply_write_projection(&job, id, a)
 		if !testing.expect_value(t, reused, Ees_Done.Ok) do return
+		testing.expect_value(t, log.test_projection.hits, 1)
+		testing.expect_value(t, recovered.detail, session)
+		testing.expect(t, log.fd < 0)
 		again, _, unchanged := ees_source_snapshot(root, EES_LOG_NAME, a)
 		testing.expect(t, unchanged && string(again) == string(raw))
+	}
+}
+
+@(test)
+inboxproof_owner_projection_refuses_changed_evidence :: proc(t: ^testing.T) {
+	box: Ees_Box
+	if !ees_box_open(t, &box) do return
+	defer ees_box_close(&box)
+	a := virtual.arena_allocator(&box.arena)
+	guard: Ees_Guard
+	_ = ees_guard_init(&guard, a)
+	root := box.config.root_fd
+	log := Ees_Log{fd = -1}
+	defer testing.expect(t, ees_log_close(&log))
+	if !testing.expect_value(t, ees_log_open(&log, root, true, .Serve, &box.run.agents, &guard, try_once = true), Ees_Done.Ok) do return
+
+	id: rh.Inbound_ID
+	copy(id.value[:], "session-11111111111111111111111111111111")
+	digest := evs.receipt_id("hook", "event", "r1")
+	envelope, rendered := evs.source_envelope("hook", "event", 1, "{}", a)
+	if !testing.expect(t, rendered) do return
+	receipt := evs.Receipt{source_id = "hook", event_id = "event", rule_id = "r1",
+		receipt_id = string(digest[:]), envelope = envelope}
+	head := Ees_Reply_Head{run = &box.run}
+	job := Ees_Reply_Run{head = &head, log = &log, guard = &guard, receipt = receipt}
+	if _, written := ees_reply_write_projection(&job, id, a); !testing.expect_value(t, written, Ees_Done.Ok) do return
+	raw, _, present := ees_source_snapshot(root, EES_LOG_NAME, a)
+	if !testing.expect(t, present) do return
+	if !testing.expect_value(t, ees_log_open(&log, root, true, .Serve, &box.run.agents, &guard, existing_only = true, try_once = true), Ees_Done.Ok) do return
+
+	log.test_projection = {receipt_id = receipt.receipt_id, sync = .Reuse_Log}
+	Evidence :: enum { Envelope, Source, Session }
+	for change in Evidence {
+		job.receipt = receipt
+		wanted := id
+		switch change {
+		case .Envelope:
+			job.receipt.envelope, rendered = evs.source_envelope("hook", "event", 1, `{"changed":true}`, a)
+		case .Source:
+			// Keep the receipt ID and canonical envelope to isolate the key check.
+			job.receipt.source_id = "other"
+		case .Session:
+			wanted.value[len(wanted.value)-1] = '2'
+		}
+		if !testing.expect(t, rendered) do return
+		_, refused := ees_reply_write_projection(&job, wanted, a)
+		if !testing.expect(t, refused == .Unrecorded, fmt.tprintf("changed %v: got %v", change, refused)) do return
+		testing.expect_value(t, log.test_projection.hits, 0)
+		again, _, read := ees_source_snapshot(root, EES_LOG_NAME, a)
+		testing.expect(t, read && string(again) == string(raw))
 	}
 }
 
