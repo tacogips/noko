@@ -1,0 +1,9 @@
+Usage: noko serve --profile SERVICE --profile-dir ROOT --graphql-quota-fd N --port 0
+
+Serve the subscriptionUsage query on authenticated loopback POST /graphql.
+SERVICE is the explicit web partition. ROOT is the absolute private profile
+catalog. The query's profile is an explicitly delegated quota subject.
+--graphql-quota-fd N (3..2147483647) consumes a matching inherited private
+pipe grant for SERVICE at startup. A web bearer alone grants no quota read.
+This mode excludes public GraphQL, writer, store, editor, auth-root, console,
+catalog and other resource grants, including grant settings in the environment.
