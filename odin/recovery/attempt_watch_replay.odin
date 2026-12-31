@@ -3,7 +3,7 @@ package recovery
 import rs "../runstate"
 
 WATCH_REPLAY_MAGIC :: u64(0x3257524743523352)
-WATCH_REPLAY_BYTES :: 8 * (1 + 64 + 2 + 2 + 19 + 1 + 1 + 5 + 2)
+WATCH_REPLAY_BYTES :: 8 * (1 + 64 + 2 + 2 + 19 + 1 + 1 + 5 + 4 + 4)
 
 // Scalars needed to replay one decision at the selected scheduler prefix.
 // The selected Workspace supplies the scheduler and active keys separately.
@@ -16,8 +16,10 @@ Watch_Replay_Input :: struct {
 	route: u32,
 	retry_delay_ms: u64,
 	assembly: rs.Ref,
+	parent_input: [32]u8,
 	observed: bool,
 	observed_ms: u64,
+	producer_first, producer_count: u64,
 }
 
 @(private)
@@ -29,9 +31,14 @@ watch_replay_input_valid :: proc(input: Watch_Replay_Input) -> bool {
 	}
 	if input.assembly != {} && (input.request.op != .Claim || input.assembly.hash == {} ||
 	   u64(input.assembly.size) != input.request.final_bytes) {return false}
+	if input.parent_input != {} && input.request.op != .Claim {return false}
 	if input.observed {
 		if input.request.op != .Progress || input.observed_ms > u64(max(i64)) {return false}
 	} else if input.observed_ms != 0 {return false}
+	if input.request.op == .Progress {
+		if (input.producer_first == 0) != (input.producer_count == 0) ||
+		   (input.producer_count != 0 && input.producer_count - 1 > max(u64) - input.producer_first) {return false}
+	} else if input.producer_first != 0 || input.producer_count != 0 {return false}
 	return (input.session.state == .Live_Conversational) == (input.session.bound != 0)
 }
 
@@ -54,8 +61,11 @@ c_watch_replay_input :: proc(c: ^Cursor, input: ^Watch_Replay_Input) {
 	c_u64(c, &input.retry_delay_ms)
 	c_u32(c, &input.assembly.size)
 	c_hash(c, &input.assembly.hash)
+	c_hash(c, &input.parent_input)
 	c_bool(c, &input.observed)
 	c_u64(c, &input.observed_ms)
+	c_u64(c, &input.producer_first)
+	c_u64(c, &input.producer_count)
 }
 
 encode_watch_input :: proc(value: Watch_Replay_Input) -> (out: [WATCH_REPLAY_BYTES]u8, ok: bool) {

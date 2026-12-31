@@ -13,8 +13,10 @@ Watch_Lineage :: struct {
 	key: rs.Key,
 	epoch, sequence: u64,
 	pending: u32,
+	session: rc.Session_State,
 	suffix_settled: bool,
 	image: rs.Ref,
+	assembly: st.Digest,
 	engine: rc.Engine,
 }
 
@@ -32,6 +34,8 @@ Watch_Fold :: struct {
 	engine_revision: u64,
 	observed: sv.Event_Time,
 	collect: Report_Collector,
+	observe: st.Observer,
+	observe_ctx: rawptr,
 	lines: [fr.MAX_CONCURRENCY]Watch_Lineage,
 	next, paired: rc.Engine,
 	image, scratch: [rc.IMAGE_MAX]u8,
@@ -191,9 +195,17 @@ watch_fold_keyed :: proc(f: ^Watch_Fold, before: ^rs.Workspace, r: rs.Record, c:
 	if !ok || (input.session.state == .Live_Conversational &&
 	   (input.session.bound != epoch || f.route != u32(fr.Grant_Route.Codex) + 1)) {return false}
 	req := input.request
+	if req.op == .Heartbeat {
+		if !(line.session == .Absent && input.session.state == .Live_Conversational ||
+		     line.session == .Live_Conversational && input.session.state == .Ended) {return false}
+	} else if req.op != .Complete && req.op != .Stop_Confirmed && input.session.state != line.session {return false}
+	if req.op == .Progress && (input.producer_first != line.sequence + 1 ||
+	   input.producer_count != c.sequence - line.sequence) {return false}
 	if req.id != line.engine.revision + 1 || input.retry_delay_ms != 0 {return false}
 	if req.op == .Claim {
 		assembly := input.assembly
+		parent := line.assembly if line.engine.next == .Handover else st.Digest{}
+		if input.parent_input != parent || (line.engine.next == .Handover && parent == {}) {return false}
 		if assembly.hash == {} || req.input_rev != receipt_get_le(assembly.hash[:8]) | 1 ||
 		   req.auth != watch_auth(f.route, before.revision, before.header.limit, req, c.key, req.input_rev) {return false}
 	} else if req.op == .Tick && input.session.state == .Live_Conversational {
@@ -201,7 +213,7 @@ watch_fold_keyed :: proc(f: ^Watch_Fold, before: ^rs.Workspace, r: rs.Record, c:
 		if a < 0 || req.auth != watch_auth(f.route, before.revision, before.header.limit,
 		                                 req, c.key, line.engine.attempts[a].input_rev) {return false}
 	}
-	if line.pending != 0 && input.request.op != .Progress && input.request.op != .Nudge_Result {return false}
+	if line.pending != 0 && req.op != .Progress && req.op != .Nudge_Result && req.op != .Heartbeat {return false}
 	if input.request.op == .Nudge_Result && input.request.ordinal != line.pending {return false}
 	result := rc.replay_watch_input(&line.engine, &f.next, before, input)
 	if !result.committed || c.decision != watch_decision_code(result) {return false}
@@ -234,9 +246,13 @@ watch_fold_keyed :: proc(f: ^Watch_Fold, before: ^rs.Workspace, r: rs.Record, c:
 		engine = &f.paired
 	}
 	if c.engine_after != engine.revision || !watch_image_match(f, engine, c.after) {return false}
+	if req.op == .Heartbeat {line.session = input.session.state}
 	if result.effect.kind == .Send_Nudge {line.pending = result.effect.ordinal}
 	if input.request.op == .Nudge_Result {line.pending = 0}
-	if input.request.op == .Claim {f.attempts += 1}
+	if input.request.op == .Claim {
+		line.assembly = input.assembly.hash
+		f.attempts += 1
+	}
 	f.receipts += engine.receipt_n - line.engine.receipt_n
 	f.engine_revision = engine.revision
 	if input.request.op == .Progress {
@@ -289,12 +305,14 @@ watch_fold_record :: proc(ctx: rawptr, before, after: ^rs.Workspace, predecessor
 	}
 	record := r
 	report_observe(&f.collect, r.revision, successor, &record)
+	if f.observe != nil {f.observe(f.observe_ctx, r.revision, successor, &record)}
 	if f.collect.overflow {return false}
 	for i in 0 ..< r.issued_count {
 		key := r.issued[i]
 		if r.event.op == .Recover || r.event.op == .Replace_Reserve {
 			if line := watch_line(f, key.ticket); line != nil {
 				line.key, line.epoch, line.sequence = key, r.revision, 0
+				line.session = .Absent
 			}
 		}
 	}

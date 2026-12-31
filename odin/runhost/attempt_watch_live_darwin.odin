@@ -16,6 +16,8 @@ Watch_Mailbox :: struct {
 	command: ad.Codex_Steer_Command,
 	result: ad.Codex_Steer_Result,
 	result_after: u64,
+	opened, ended: bool,
+	open_after, end_after: u64,
 	taken, revoked: bool,
 }
 
@@ -24,6 +26,7 @@ Watch_Live :: struct {
 	ring: Evidence_Ring,
 	ingress: rp.Watch_Ingress_Stamp,
 	observed: sv.Event_Time,
+	session: rc.Session_State,
 	mail: Watch_Mailbox,
 	token, producer_seq, pending_progress, next_tick, due_ms, expiry: u64,
 	nudge: u32,
@@ -60,6 +63,11 @@ watch_observe :: proc(ctx: rawptr, binding: ad.Codex_Steer_Binding) {
 	if binding == 0 && m.command.ordinal != 0 && !m.taken && m.result == .None {
 		m.result, m.result_after = .Failed, live.ring.seq
 	}
+	if binding != 0 && !m.opened {
+		m.opened, m.open_after = true, live.ring.seq
+	} else if binding == 0 && m.opened && !m.ended {
+		m.ended, m.end_after = true, live.ring.seq
+	}
 	m.binding = binding
 }
 
@@ -86,11 +94,14 @@ watch_delivery :: proc(ctx: rawptr, binding: ad.Codex_Steer_Binding, ordinal: u3
 }
 
 @(private)
-watch_binding_live :: proc(m: ^Watch_Mailbox) -> ad.Codex_Steer_Binding {
+watch_binding_live :: proc(live: ^Watch_Live) -> (ad.Codex_Steer_Binding, rc.Session_State, u64) {
+	m := &live.mail
 	sync.mutex_lock(&m.mutex)
 	defer sync.mutex_unlock(&m.mutex)
-	if m.revoked {return 0}
-	return m.binding
+	binding := m.binding if !m.revoked else ad.Codex_Steer_Binding(0)
+	if live.session == .Absent && m.opened {return binding, .Live_Conversational, m.open_after}
+	if live.session == .Live_Conversational && m.ended {return binding, .Ended, m.end_after}
+	return binding, live.session, max(u64)
 }
 
 @(private)

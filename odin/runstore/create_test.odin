@@ -140,6 +140,28 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  watch_workspace, read_stamp, watch_status = replay_watch(&owner, token, watch, watch_binding,
                    replay_buffers[0], replay_buffers[1], nil, nil, accept_watch_test_replay, &wrong_attachment)
  testing.expect(t, watch_status.reason == .Corrupt && watch_workspace == nil && read_stamp == {} && owner.workspace == a)
+ // Installing the replayed prefix opens no dispatch right. The same
+ // selected reservation must rotate through the recovery-only append.
+ reopened, rebuilt, rebuilt_status := rebuild_watch(&owner, token, watch, watch_binding,
+                    replay_buffers[0], replay_buffers[1], nil, nil, accept_watch_test_replay, &attachment)
+ if !testing.expect(t, rebuilt_status.reason == .None && reopened != nil && owner.recovery_required) {return}
+ scratch := replay_buffers[0] if reopened == replay_buffers[1] else replay_buffers[1]
+ reserved := reopened.active[0].key
+ dispatch := rs.Command{event = {op = .Dispatch, key = reserved}}
+ ready := rs.prepare(reopened, plan, watch.identity, rebuilt.revision, sample, dispatch, scratch)
+ if !testing.expect(t, ready.status == .Prepared) {return}
+ premature, permission := append_watch(&owner, token, rebuilt, reopened, watch_binding,
+                                        sample, dispatch, ready.record, nil, nil, scratch, row)
+ testing.expect(t, premature.status.reason == .Invalid && permission == {} && owner.recovery_required)
+ recovered := rs.prepare(reopened, plan, watch.identity, rebuilt.revision, sample, {event = {op = .Recover}}, scratch)
+ if !testing.expect(t, recovered.status == .Prepared) {return}
+ rotated_key := recovered.record.issued[0]
+ if !testing.expect(t, rotated_key.ticket == reserved.ticket && rotated_key.attempt > reserved.attempt) {return}
+ expect_recover := Watch_Append{evidence = attachment, visit = accept_watch_test_recover_chain, ctx = &attachment}
+ rotated, rotated_stamp := recover_watch(&owner, token, rebuilt, reopened, watch_binding, sample,
+                                         recovered, scratch, expect_recover)
+ testing.expect(t, rotated.status.reason == .None && rotated_stamp.revision == 3 && !owner.recovery_required &&
+                  scratch.active[0].key == rotated_key && scratch.scheduler.used == reopened.scheduler.used)
  invalidate_cursor(&owner)
  mismatch := h.identity
  mismatch.run_id = 8
@@ -490,4 +512,11 @@ accept_watch_test_replay :: proc(ctx: rawptr, before, after: ^rs.Workspace, _, _
  return accept_watch_test_reserve(ctx, {}, {}, evidence, record) &&
         before.revision == record.expected && after.revision == record.revision && after.active_n == 1 &&
         after.active[0].key == record.issued[0]
+}
+
+
+@(private)
+accept_watch_test_recover_chain :: proc(ctx: rawptr, _, _: Digest, evidence: Digest, record: rs.Record) -> bool {
+ return evidence == (^Digest)(ctx)^ &&
+        (record.revision == 2 && record.event.op == .Reserve || record.revision == 3 && record.event.op == .Recover)
 }

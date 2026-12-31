@@ -61,7 +61,14 @@ def main():
         send({"method": "item/agentMessage/delta", "params": {
             **scope, "itemId": "answer", "delta": value}})
 
-    if case["mode"] == "nudge":
+    if case["mode"] == "handover" and Path("stopped").exists():
+        assert text.startswith("begin")
+        assert "Noko handover v1" in text and "Workspace summary unavailable." in text
+        assert case["prompt"] not in text and str(Path.cwd()) not in text
+        mark("handover")
+        delta("finished")
+        done("completed")
+    elif case["mode"] in ("nudge", "handover"):
         steer = receive("turn/steer")
         assert steer["id"] == 5
         assert steer["params"] == {
@@ -70,8 +77,15 @@ def main():
         }
         mark("steered")
         result(steer, {"turnId": turn_id})
-        delta("finished")
-        done("completed")
+        if case["mode"] == "handover":
+            interrupt = receive("turn/interrupt")
+            assert interrupt["id"] == 4 and interrupt["params"] == scope
+            result(interrupt, {})
+            Path("stopped").touch(exist_ok=False)
+            done("interrupted")
+        else:
+            delta("finished")
+            done("completed")
     elif case["mode"] == "cancel" or (
         (case["mode"] == "rerun" or case["mode"] == "replace-item" and item == "8")
         and not Path("stopped").exists()

@@ -10,6 +10,9 @@ Watch_Readback :: struct {
 	run: ^Report_Run,
 	stamp: ^Report_Stamp,
 	view: Session_View,
+	receipt: Receipt_Data,
+	observe: st.Observer,
+	observe_ctx: rawptr,
 	reason: st.Reason,
 	logs: bool,
 }
@@ -59,6 +62,7 @@ watch_read_selected :: proc(s: ^Session, source: []u8, validate: st.Window_Valid
 		return .Bad_Result
 	}
 	w := s.watch
+	w.current.observe, w.current.observe_ctx = read.observe, read.observe_ctx
 	head, summary, status := st.committed_watch_replay(s.root_fd, s.header, s.binding, s.ws_a, s.ws_b,
 		result_reader, &s.result_ctx, watch_fold_record, w.current, session_read_final_check, check, validate, w.window)
 	if status.reason != .None {return status.reason}
@@ -101,6 +105,6 @@ watch_read_selected :: proc(s: ^Session, source: []u8, validate: st.Window_Valid
 		observed = f.observed.present, observed_ms = f.observed.ms,
 	}
 	if receipt.terminal.cause != .None {v.terminal = cause_name(receipt.terminal.cause)}
-	read.view = v
+	read.view, read.receipt = v, receipt
 	return .None
 }

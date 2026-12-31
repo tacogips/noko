@@ -109,7 +109,7 @@ class Case:
             argv += ["--max-steps", "40", "--deadline-ms", "20000", "--stall-recovery",
                      "--stall-check-interval-seconds", "1", "--stall-threshold-seconds",
                      ("8" if self.items and self.mode != "replace-item" else "2"), "--stall-nudge-grace-seconds", "2",
-                     "--stall-strategy", ("nudge" if self.mode == "nudge" else "rerun"),
+                     "--stall-strategy", ("nudge" if self.mode in ("nudge", "handover") else "rerun"),
                      "--stall-max-handover-restarts", "1",
                      "--stall-nudge-prompt", self.prompt]
         if grant or verb == "run":
@@ -216,11 +216,18 @@ def main():
     print(f"watch logs: {root}", flush=True)
 
     nudge = Case(root, "nudge", "nudge")
-    succeeded(nudge, args.cli, 1)
-    require(len(nudge.milestones("steered")) == 1, "missing acknowledged steer")
+    nudge_view = succeeded(nudge, args.cli, 1)
+    require(len(nudge.milestones("steered")) == 1 and nudge_view["watch"]["nudges"] == "1",
+            "missing acknowledged steer or selected charge")
+    handover = Case(root, "handover", "handover")
+    handover_view = succeeded(handover, args.cli, 2)
+    require(handover_view["watch"]["nudges"] == "1" and handover_view["watch"]["restarts"] == "1" and
+            len(handover.milestones("handover")) == 1,
+            "handover did not use the charged fresh turn and redacted input")
     rerun = Case(root, "rerun", "rerun")
-    succeeded(rerun, args.cli, 2)
-    require(len(rerun.milestones("interrupted")) == 1, "missing definitive stop")
+    rerun_view = succeeded(rerun, args.cli, 2)
+    require(len(rerun.milestones("interrupted")) == 1 and rerun_view["watch"]["restarts"] == "1",
+            "missing definitive stop or selected replacement debit")
 
     for name, count, window in (("static", 4, False), ("window", 10, True)):
         case = Case(root, name, items=count, window=window)

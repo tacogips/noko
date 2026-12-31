@@ -7,7 +7,13 @@ import rs "../runstate"
 
 @(private)
 watch_joined_cost :: proc(s: ^Session, job: ^fr.Job, key: rs.Key, mapped: rp.Mapped, verified: bool) -> (rc.Cost, Monitor_Verdict) {
-	snap, copied := fr.watch_job_usage_copy(job, key.ticket)
+	snap: fr.Usage_Snapshot
+	copied := false
+	if verified {
+		snap, copied = fr.job_usage_copy(job, key.ticket)
+	} else if mapped.effects == .None_Outstanding {
+		snap, copied = fr.watch_job_usage_copy(job, key.ticket)
+	}
 	if copied && snap.route != s.grant.route {return {}, .Bad_Cost}
 	return monitor_usage_decide({
 		snapshot = copied, required = verified && !fr.job_stop_requested(job),
@@ -38,14 +44,16 @@ watch_settle :: proc(s: ^Session, job: ^fr.Job) -> bool {
 	// A ready result can arrive in the same batch as an acknowledgement
 	// and output. Commit both first, in producer order, before retiring
 	// the token. The next round still services the sibling.
-	if !live.fenced && (live.nudge != 0 || watch_output_pending(live)) {return true}
+	_, notice, _ := watch_binding_live(live)
+	if !live.fenced && (live.nudge != 0 || watch_output_pending(live) || notice != live.session) {return true}
 	key := s.slots[i].env.key
 	fr.effect_pool_join(s.pool, job)
 	when RUNHOST_DRIVER {cut_point("watch_after_join", "-", key.attempt, s.head.revision)}
 	s.slots[i] = {}
 	sample, lost := current_sample(s)
 	if stop_wins(s, sample, lost) {
-		return watch_ok(watch_advance(s, sample, {event = {op = .Poll}}, lost))
+		if !watch_ok(watch_advance(s, sample, {event = {op = .Poll}}, lost)) {return false}
+		return watch_frozen_account(s, job, key, live)
 	}
 	mapped := rp.map_job(job.scalars)
 	verified := job.n > 0 && job.n <= fr.MAX_TEXT_BYTES && fr.job_verified(job) && fr.text_valid(job.out[:job.n])
@@ -86,7 +94,9 @@ watch_settle :: proc(s: ^Session, job: ^fr.Job) -> bool {
 	if !result.committed || result.status != .Applied {report_error(s.out, "internal_validate"); return false}
 	p := Watch_Proposal{input = in_}
 	watch_pair_usage(&p, result, cost, verdict)
-	return watch_ok(watch_advance(s, sample, command, false, p))
+	if !watch_ok(watch_advance(s, sample, command, false, p)) {return false}
+	if is_terminal(s) {return watch_frozen_account(s, job, key, live)}
+	return true
 }
 
 @(private)

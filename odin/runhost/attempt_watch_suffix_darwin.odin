@@ -162,16 +162,24 @@ watch_terminal_drain :: proc(s: ^Session) -> bool {
 		         env.slot_generation == env.dispatch_revision
 		fr.effect_pool_join(s.pool, job)
 		s.slots[i] = {}
-		if !bound || !live.started || live.nudge != 0 {continue}
-		mapped := rp.map_job(job.scalars)
-		if mapped.effects != .None_Outstanding {continue}
-		cost, verdict := watch_joined_cost(s, job, env.key, mapped, false)
-		if verdict != .Settle {continue}
-		row := Watch_Settlement{key = env.key, cost = cost, evidence = rp.job_scalars(job.scalars)}
-		if reason := watch_suffix_select(s, row); reason != .None {
-			set_store_error(s.out, reason, .Acknowledge)
-			return false
-		}
+		if bound && !watch_frozen_account(s, job, env.key, live) {return false}
+	}
+	return true
+}
+
+@(private)
+watch_frozen_account :: proc(s: ^Session, job: ^fr.Job, key: rs.Key, live: ^Watch_Live) -> bool {
+	if !live.started || live.nudge != 0 || !is_terminal(s) {return true}
+	if line := watch_line(s.watch.current, key.ticket); line == nil || line.key != key || line.suffix_settled {return true}
+	mapped := rp.map_job(job.scalars)
+	if mapped.effects != .None_Outstanding {return true}
+	cost, verdict := watch_joined_cost(s, job, key, mapped, false)
+	if verdict == .Bad_Cost {set_store_error(s.out, .Corrupt, .Validate); return false}
+	if verdict != .Settle {return true}
+	row := Watch_Settlement{key = key, cost = cost, evidence = rp.job_scalars(job.scalars)}
+	if reason := watch_suffix_select(s, row); reason != .None {
+		set_store_error(s.out, reason, .Acknowledge)
+		return false
 	}
 	return true
 }

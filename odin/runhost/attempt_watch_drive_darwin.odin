@@ -7,6 +7,7 @@ import rc "../recovery"
 import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
+import sr "../sessionreport"
 
 @(private)
 watch_ok :: proc(a: Adv) -> bool {return a == .Committed || a == .Idle || a == .Frozen}
@@ -42,7 +43,15 @@ watch_handover :: proc(s: ^Session, old: rc.Attempt, input: string, count: u32) 
 	bput_u64(&b, u64(old.nudges))
 	bput(&b, "\nRestarts: ")
 	bput_u64(&b, u64(count))
-	bput(&b, "\nAttempt status: stalled, stopped, joined.\nWorkspace summary unavailable.\n")
+	bput(&b, "\nAttempt status: stalled, stopped, joined.")
+	if report := report_find(&s.watch.current.collect, old.key); report != nil && report.recent.n != 0 {
+		bput(&b, "\nRecent event classes:")
+		for i in 0 ..< report.recent.n {
+			bput(&b, " ")
+			bput(&b, sr.event_class_name(report.recent.items[i]))
+		}
+	}
+	bput(&b, "\nWorkspace summary unavailable.\n")
 	return string(s.watch.assembly[:b.n]), b.ok
 }
 
@@ -75,6 +84,7 @@ watch_dispatch :: proc(s: ^Session, key: rs.Key) -> bool {
 		                  input_rev = rev, final_bytes = u64(len(input))}
 		req.auth = watch_auth(w.current.route, s.head.revision, s.header.limit, req, key, rev)
 		proposal.input = {request = req, sample = sample, route = w.current.route, assembly = ref_of(transmute([]u8)input)}
+		if line.engine.next == .Handover {proposal.input.parent_input = line.assembly}
 		result := rc.replay_watch_input(&line.engine, &w.current.next, s.head, proposal.input)
 		if !result.committed || result.status != .Applied {report_error(s.out, "denied"); return false}
 		effect = result.effect
@@ -175,13 +185,9 @@ watch_poll_slot :: proc(s: ^Session, i: int) -> bool {
 	attempt := line.engine.attempts[a]
 	event := rs.Event{op = .Watch_Meta, key = key}
 	req := rc.Request{id = line.engine.revision + 1, key = key, seq = attempt.last_seq + 1}
-	binding := watch_binding_live(&live.mail)
-	in_ := rc.Watch_Replay_Input{sample = sample, route = w.current.route}
-	if binding != 0 {
-		// Only the selected dispatch epoch is replayable. The opaque
-		// provider binding stays in the mailbox and is never written.
-		in_.session = {state = .Live_Conversational, bound = s.slots[i].env.dispatch_revision}
-	}
+	binding, notice, notice_after := watch_binding_live(live)
+	in_ := rc.Watch_Replay_Input{sample = sample, route = w.current.route, session = {state = live.session}}
+	if live.session == .Live_Conversational {in_.session.bound = s.slots[i].env.dispatch_revision}
 	delivery := rc.Nudge_Result.None
 	watermark := max(u64)
 	if !live.started {
@@ -191,7 +197,7 @@ watch_poll_slot :: proc(s: ^Session, i: int) -> bool {
 		delivery, watermark = watch_result(live, live.nudge,
 			sample.now_ms >= live.due_ms || sample.now_ms >= live.expiry)
 	}
-	if req.op == .None && !watch_collect_output(s, i, line, watermark) {
+	if req.op == .None && !watch_collect_output(s, i, line, min(watermark, notice_after)) {
 		// Evidence loss leaves an open dispatch. A Lost completion fences
 		// the entire run and the pool drains before the caller can return.
 		return watch_ok(watch_advance(s, sample, {event = {op = .Complete, key = key, outcome = .Lost}}, false))
@@ -201,12 +207,19 @@ watch_poll_slot :: proc(s: ^Session, i: int) -> bool {
 		req.op, req.progress = .Progress, .Output
 		seq, event.op = live.pending_progress, .Progress
 		in_.observed, in_.observed_ms = live.observed.present, live.observed.ms
+		in_.producer_first, in_.producer_count = line.sequence + 1, seq - line.sequence
 	}
-	if req.op == .None && delivery != .None && live.pending_progress == 0 && live.producer_seq >= watermark {
+	if req.op == .None && delivery != .None && watermark <= notice_after &&
+	   live.pending_progress == 0 && live.producer_seq >= watermark {
 		req = {id = req.id, key = key, op = .Nudge_Result, ordinal = live.nudge, nudge = delivery}
 	}
+	if req.op == .None && notice != live.session && live.pending_progress == 0 && live.producer_seq >= notice_after {
+		req.op = .Heartbeat
+		in_.session = {state = notice}
+		if notice == .Live_Conversational {in_.session.bound = s.slots[i].env.dispatch_revision}
+	}
 	if req.op == .None {
-		if sample.now_ms < live.next_tick || live.nudge != 0 || sample.now_ms >= live.expiry ||
+		if notice != live.session || sample.now_ms < live.next_tick || live.nudge != 0 || sample.now_ms >= live.expiry ||
 		   fr.effect_job_ready(s.slots[i].job) {return true}
 		req = {id = req.id, op = .Tick}
 		if in_.session.state == .Live_Conversational {
@@ -232,6 +245,7 @@ watch_poll_slot :: proc(s: ^Session, i: int) -> bool {
 	if !watch_ok(watch_advance(s, sample, {event = event}, false, {input = in_, sequence = seq})) {return false}
 	if is_terminal(s) {return true}
 	if req.op == .Start {live.started = true}
+	if req.op == .Heartbeat {live.session = in_.session.state}
 	if req.op == .Progress {live.pending_progress = 0}
 	if req.op == .Nudge_Result {
 		watch_delivery_clear(&live.mail)

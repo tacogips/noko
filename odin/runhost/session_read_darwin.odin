@@ -305,6 +305,11 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  if er != .None {return {}, er}
  defer close_fd(rfd)
  check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes, pin_fd = -1}
+ if watch_binding_mode(binding[:]) != .Off {
+  read := Watch_Readback{check = &check, observe = observe, observe_ctx = observe_ctx}
+  r := watch_read_projection(&read, id, context.allocator)
+  return read.receipt, r
+ }
  receipt, info, pair_reason := session_pair_verified(host, device, &check, id, allow_catalog)
  if pair_reason != .None {return {}, pair_reason}
  defer session_check_release(&check)
