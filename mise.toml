@@ -2830,10 +2830,13 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
+. scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 python -B tests/apple_effects/check.py "$d/effects"
 python -B tests/apple_effects/mutants.py "$d/mutants" --clean-host "$d/effects/fixture-bin/noko"
 python -B tests/apple_effects/faults.py "$d/publication-faults"
+unset PYTHONOPTIMIZE
+python -B tests/apple_effects/companion_cases.py "$d/companion" --fixture-bin "$d/effects/fixture-bin" --shipped "$PWD/$check_noko"
 '''
 
 [tasks."verify:notion-read"]
@@ -3348,11 +3351,16 @@ python -B tests/plugin_local_lifecycle/check.py "$scratch" "$work/noko-none" ${c
 
 [tasks."verify:voice-input-lifecycle"]
 description = "Verify noko voice devices and listen: package boundaries, Lean proofs, Quint replay with targeted mutants, native tests, and real debug and speed executables with an offline fixture helper"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
 python -B tests/voice/check.py
+. scripts/check-modes.sh
+cli="$PWD/$check_noko"
+scratch="$RAVEN_RUN_DIR/voice-capture"
+mkdir -m 700 "$scratch"
+python -EB tests/voice_capture/check.py --noko "$cli" --noko-storage "${cli%/*}/noko-storage" --scratch "$scratch"
 '''
 
 [tasks."verify:single-node-execution"]
@@ -6431,6 +6439,11 @@ if [ -n "$check_release" ]; then
 fi
 python -B "$suite/check.py" "$d/cli" "$d/noko-debug" "${check_release:+$d/noko-speed}"
 python -B "$suite/mutations.py" "$d/mutations" "$d/none"
+mkdir -m 700 "$d/send-output"
+odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -vet-nil-deref -vet-uninitialized -vet-atomic-access -o:"$check_tool" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES=main.delegate_send_reports_incomplete_jsonl_through_launch -out:"$d/send-output-tests"
+odin build tests/topicdelegation/forge -vet -o:"$check_tool" -out:"$d/send-output-forge"
+odin build tests/definition_edits/consumer -vet -o:"$check_tool" -out:"$d/send-output-catalog"
+python -EB tests/completion_output/send.py "$d/send-output" "$PWD/$check_noko" "$d/send-output-tests" "$d/send-output-forge" "$d/send-output-catalog"
 '''
 
 [tasks."verify:research-mesh"]
@@ -6906,6 +6919,8 @@ for mode in $check_modes; do
   python -B tests/app_shell/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
 python -B tests/app_shell/mutants.py "$d/mutants" "$d/$check_tool"
+mkdir -m 700 "$d/help-output"
+python -EB tests/completion_output/help.py "$root/$check_noko" "$d/$check_tool/noko-app" "$d/help-output"
 '''
 
 [tasks."verify:replay-scratch"]
@@ -6976,6 +6991,9 @@ for mode in $check_modes; do
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
 python -B tests/app_topics/mutants.py "$d/mutants" "$d/$check_tool"
+scratch=$(mktemp -d "$d/topic-feedback.XXXXXXXX")
+odin build tests/topic_work_feedback/driver -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access -o:"$check_tool" -define:NOKO_CATALOG_DURABILITY_PROBE=true -out:"$d/topic-feedback-driver"
+TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch" python -EB tests/topic_work_feedback/journey.py "$root/$check_noko" "$d/topic-feedback-driver" "$d/topic-feedback-evidence"
 '''
 
 [tasks."verify:app-workflows"]
