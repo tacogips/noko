@@ -797,7 +797,7 @@ def representative (x : PairState) (label : Label) : PairState :=
     let g := generationClass x.s.generation
     canonicalPair x.s.phase g (if x.s.phase = "published" then g else x.s.record) "empty"
 
-private theorem classes (g : Int) (positive : 0 < g) :
+private theorem classes (g : Int) (_positive : 0 < g) :
     LifecycleGeneration (generationClass g) ∧ 0 < generationClass g ∧
     (generationClass g = 1 ↔ g = 1) ∧ (generationClass g = 2 ↔ g = 2) ∧
     (generationClass g = 99 ↔ g = 99) ∧
@@ -816,13 +816,41 @@ private theorem lifecycle_record (s : State) (shape : Shape s) :
     PhaseRecord s.phase g record ∧ (record = 0 ↔ s.record = 0) ∧
     (record = g ↔ s.record = s.generation) ∧
     (record = 99 ↔ s.record = 99) ∧ (record = g + 1 ↔ s.record = s.generation + 1) := by
-  obtain ⟨_, positive, _, _, at99, next99⟩ := classes s.generation shape.1
-  rcases shape.2.2.2 with ⟨published, own⟩ | ⟨replaced, successorRecord⟩ | ⟨phase, retained⟩
-  · simp [PhaseRecord, published, own, at99]
-    omega
-  · simp [PhaseRecord, replaced, successorRecord, eq_comm, at99, next99] <;> omega
-  · rcases phase with stopped | bound | stopping <;> rcases retained with zero | replacement <;>
-      simp_all [PhaseRecord, eq_comm] <;> omega
+  have originalPositive : 0 < s.generation := shape.1
+  obtain ⟨_, classPositive, _, _, at99, next99⟩ := classes s.generation originalPositive
+  dsimp only
+  by_cases published : s.phase = "published"
+  · have own : s.record = s.generation := by simpa [PhaseRecord, published] using shape.2.2.2
+    rw [if_pos published]
+    refine ⟨Or.inl ⟨published, rfl⟩, ?_, ?_, ?_, ?_⟩
+    · rw [own]
+      omega
+    · exact ⟨fun _ => own, fun _ => rfl⟩
+    · simpa only [own] using at99
+    · rw [own]
+      omega
+  · have phaseRecord := shape.2.2.2
+    have retained : s.record = 0 ∨ s.record = 99 := by
+      rcases phaseRecord with ⟨phase, _⟩ | ⟨_, replacement⟩ | ⟨_, kept⟩
+      · exact False.elim (published phase)
+      · exact Or.inr replacement
+      · exact kept
+    rw [if_neg published]
+    refine ⟨?_, Iff.rfl, ?_, Iff.rfl, ?_⟩
+    · rcases phaseRecord with ⟨phase, _⟩ | replacement | kept
+      · exact False.elim (published phase)
+      · exact Or.inr (Or.inl replacement)
+      · exact Or.inr (Or.inr kept)
+    · rcases retained with zero | replacement
+      · rw [zero]
+        omega
+      · rw [replacement]
+        exact ⟨fun h => (at99.mp h.symm).symm, fun h => (at99.mpr h.symm).symm⟩
+    · rcases retained with zero | replacement
+      · rw [zero]
+        omega
+      · rw [replacement]
+        exact ⟨fun h => (next99.mp h.symm).symm, fun h => (next99.mpr h.symm).symm⟩
 
 private theorem representative_lifecycle (x : PairState) (shape : Shape x.s) :
     LifecycleBase (canonicalPair x.s.phase (generationClass x.s.generation)
@@ -896,56 +924,21 @@ private theorem ordinary_projects (x : PairState) (method path : String)
 
 def replyOf (x : PairState) : Reply := ⟨x.s.status, x.s.code⟩
 
-theorem row_reply (x : PairState) (label : Label) (shape : Shape x.s) (domain : Choices label) :
-    replyOf (advance x label) = replyOf (advance (representative x label) label) := by
-  cases label with
-  | send method path offset token announced =>
-    have lhs := ordinary_exact x method path offset token announced domain
-    have rhs := ordinary_exact (representative x (.send method path offset token announced))
-      method path offset token announced domain
-    change Reply.mk (expected x.s (input_send x.s x.inp method path (x.s.port + offset) token announced)).status
-      (expected x.s (input_send x.s x.inp method path (x.s.port + offset) token announced)).code =
-      Reply.mk (expected _ _).status (expected _ _).code
-    rw [lhs, rhs, ordinary_projects x method path offset token announced domain]
-  | send_root method path offset announced mounted navigation =>
-    have lhs := root_exact x method path offset announced mounted navigation domain
-    have rhs := root_exact (representative x (.send_root method path offset announced mounted navigation))
-      method path offset announced mounted navigation domain
-    change Reply.mk (expected x.s (input_send_root x.s x.inp method path (x.s.port + offset)
-        announced mounted navigation)).status
-      (expected x.s (input_send_root x.s x.inp method path (x.s.port + offset)
-        announced mounted navigation)).code = Reply.mk (expected _ _).status (expected _ _).code
-    rw [lhs, rhs]
-  | probe =>
-    obtain ⟨_, absentEq, ownEq, _, _⟩ := lifecycle_record x.s shape
-    change ((if x.s.phase = "published" then generationClass x.s.generation else x.s.record) = 0 ↔
-      x.s.record = 0) at absentEq
-    change ((if x.s.phase = "published" then generationClass x.s.generation else x.s.record) =
-      generationClass x.s.generation ↔ x.s.record = x.s.generation) at ownEq
-    by_cases absent : x.s.record = 0 <;>
-      by_cases own : x.s.phase = "published" ∧ x.s.record = x.s.generation <;>
-      simp [replyOf, advance, action_probe, representative, canonicalPair, absentEq, ownEq, absent, own]
-  | bind wanted ok => rfl
-  | publish ok => rfl
-  | stream accumulated incoming => rfl
-  | stream_root incoming => rfl
-  | expire elapsed => rfl
-  | change found => rfl
-  | replace => rfl
-  | stop => rfl
-  | exit_host => rfl
-
 -- The independently written field updates also cover frames and the complete
 -- recorded input. In particular, request and stream labels do not collapse.
 def frameState (s : State) (label : Label) (reply : Reply) : State :=
   let replied := { s with status := reply.status, code := reply.code }
   match label with
   | .bind wanted ok =>
-    { replied with phase := if ok then "bound" else "stopped", requested := wanted,
+    { replied with
+      phase := if ok then "bound" else "stopped"
+      requested := wanted
       port := if ok then (if wanted = 0 then 4100 else wanted) else 0 }
   | .publish ok =>
-    { replied with phase := if ok then "published" else "stopped",
-      port := if ok then s.port else 0, record := if ok then s.generation else s.record }
+    { replied with
+      phase := if ok then "published" else "stopped"
+      port := if ok then s.port else 0
+      record := if ok then s.generation else s.record }
   | .change found => { replied with inventory := found }
   | .replace => { replied with phase := "replaced", record := 99 }
   | .stop => { replied with phase := "stopping", record := if s.record = s.generation then 0 else s.record }
@@ -956,11 +949,22 @@ def recorded (port : Int) : Label → Input
   | .bind wanted ok => { noInput with op := "bind", requested := wanted, assigned := 4100, ok := ok }
   | .publish ok => { noInput with op := "publish", ok := ok }
   | .send method path offset token announced =>
-    { noInput with op := "request", method := method, path := path, hostPort := port + offset,
-      token := token, announced := announced }
+    { noInput with
+      op := "request"
+      method := method
+      path := path
+      hostPort := port + offset
+      token := token
+      announced := announced }
   | .send_root method path offset announced mounted navigation =>
-    { noInput with op := "request", method := method, path := path, hostPort := port + offset,
-      announced := announced, mounted := mounted, navigation := navigation }
+    { noInput with
+      op := "request"
+      method := method
+      path := path
+      hostPort := port + offset
+      announced := announced
+      mounted := mounted
+      navigation := navigation }
   | .stream accumulated incoming =>
     { noInput with op := "stream", path := "/api/v1/auth/status", accumulated := accumulated, announced := incoming }
   | .stream_root incoming =>
@@ -1000,16 +1004,10 @@ theorem step_decision (x : PairState) (label : Label) (domain : Choices label) :
   cases label with
   | send method path offset token announced =>
     have exactReply := ordinary_exact x method path offset token announced domain
-    change Reply.mk
-      (expected x.s (input_send x.s x.inp method path (x.s.port + offset) token announced)).status
-      (expected x.s (input_send x.s x.inp method path (x.s.port + offset) token announced)).code = _
-    rw [exactReply] <;> rfl
+    exact congrArg (fun r : Reply => Reply.mk r.status r.code) exactReply
   | send_root method path offset announced mounted navigation =>
     have exactReply := root_exact x method path offset announced mounted navigation domain
-    change Reply.mk
-      (expected x.s (input_send_root x.s x.inp method path (x.s.port + offset) announced mounted navigation)).status
-      (expected x.s (input_send_root x.s x.inp method path (x.s.port + offset) announced mounted navigation)).code = _
-    rw [exactReply] <;> rfl
+    exact congrArg (fun r : Reply => Reply.mk r.status r.code) exactReply
   | stream accumulated incoming =>
     by_cases fits : accumulated + incoming ≤ 65536 <;>
       simp [replyOf, decision, lifeReply, advance, action_stream, capOf, fits]
@@ -1020,14 +1018,35 @@ theorem step_decision (x : PairState) (label : Label) (domain : Choices label) :
     by_cases timeout : elapsed ≥ 15000 <;>
       simp [replyOf, decision, lifeReply, advance, action_expire, timeout]
   | probe =>
-    by_cases absent : x.s.record = 0 <;> by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation <;>
-      simp [replyOf, decision, lifeReply, advance, action_probe, absent, live]
+    simp only [replyOf, decision, lifeReply, advance, action_probe]
+    by_cases absent : x.s.record = 0
+    · simp only [if_pos absent]
+    · by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation
+      · simp only [if_neg absent, if_pos live]
+      · simp only [if_neg absent, if_neg live]
   | bind wanted ok => cases ok <;> rfl
   | publish ok => cases ok <;> rfl
   | change found => rfl
   | replace => rfl
   | stop => rfl
   | exit_host => rfl
+
+theorem row_reply (x : PairState) (label : Label) (shape : Shape x.s) (domain : Choices label) :
+    replyOf (advance x label) = replyOf (advance (representative x label) label) := by
+  rw [step_decision x label domain, step_decision (representative x label) label domain]
+  cases label with
+  | send method path offset token announced =>
+    exact ordinary_projects x method path offset token announced domain
+  | probe =>
+    let r := representative x .probe
+    have facts := (lifecycle_record x.s shape).2
+    have absent : r.s.record = 0 ↔ x.s.record = 0 := facts.1
+    have live : (r.s.phase = "published" ∧ r.s.record = r.s.generation) ↔
+        (x.s.phase = "published" ∧ x.s.record = x.s.generation) :=
+      and_congr Iff.rfl facts.2.1
+    change lifeReply x.s .probe = lifeReply r.s .probe
+    simp only [lifeReply, absent, live]
+  | _ => rfl
 
 theorem row_frame (x : PairState) (label : Label) :
     (advance x label).s = frameState x.s label (replyOf (advance x label)) ∧
@@ -1036,9 +1055,12 @@ theorem row_frame (x : PairState) (label : Label) :
   | bind wanted ok => cases ok <;> exact ⟨rfl, rfl⟩
   | publish ok => cases ok <;> exact ⟨rfl, rfl⟩
   | probe =>
-    by_cases absent : x.s.record = 0 <;>
-      by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation <;>
-      simp [advance, action_probe, input_probe, recorded, frameState, replyOf, absent, live]
+    simp only [advance, action_probe]
+    by_cases absent : x.s.record = 0
+    · simp only [if_pos absent] <;> exact ⟨rfl, rfl⟩
+    · by_cases live : x.s.phase = "published" ∧ x.s.record = x.s.generation
+      · simp only [if_neg absent, if_pos live] <;> exact ⟨rfl, rfl⟩
+      · simp only [if_neg absent, if_neg live] <;> exact ⟨rfl, rfl⟩
   | _ => exact ⟨rfl, rfl⟩
 
 theorem previous_reply_irrelevant (x : PairState) (label : Label) (oldInput : Input)
@@ -1050,11 +1072,9 @@ theorem previous_reply_irrelevant (x : PairState) (label : Label) (oldInput : In
   have old := row_frame before label
   have new := row_frame x label
   have equalReply : replyOf (advance before label) = replyOf (advance x label) := by
-    rw [step_decision before label domain, step_decision x label domain]
-    cases label <;> rfl
+    rw [step_decision before label domain, step_decision x label domain] <;> cases label <;> rfl
   have stateEq : (advance before label).s = (advance x label).s := by
-    rw [old.1, new.1, equalReply]
-    cases label <;> rfl
+    rw [old.1, new.1, equalReply] <;> cases label <;> rfl
   have inputEq : (advance before label).inp = (advance x label).inp := old.2.trans new.2.symm
   generalize advance before label = left at stateEq inputEq ⊢
   generalize advance x label = right at stateEq inputEq ⊢
@@ -1103,8 +1123,7 @@ private theorem empty_from_row (x : PairState) (label : Label) (domain : Choices
         (replyOf (advance x (.send method path offset token announced))).code x.s.inventory
       rw [status, code]
       simpa only [inventory] using rowEmpty
-    · have table := step_decision x (.send method path offset token announced) domain
-      have nonempty := ordinary_empty x.s.generation "present" method path offset token announced
+    · have nonempty := ordinary_empty x.s.generation "present" method path offset token announced
       have irrelevant : ordinaryReply x.s.generation x.s.inventory method path offset token announced =
           ordinaryReply x.s.generation "present" method path offset token announced := by
         simp [ordinaryReply, overview]
@@ -1129,7 +1148,7 @@ private theorem empty_from_row (x : PairState) (label : Label) (domain : Choices
     exact rowEmpty
   | _ =>
     rw [table]
-    simp [decision, lifeReply, EmptyReply] <;> repeat' split <;> simp_all
+    simp only [decision, lifeReply, EmptyReply] <;> repeat' split <;> simp_all
 
 private theorem original_shape (x : PairState) (label : Label) (shape : Shape x.s)
     (domain : Choices label) (guard : enabled x label) : Shape (advance x label).s := by
@@ -1176,7 +1195,7 @@ theorem row_lifting (x : PairState) (label : Label) (h : Inv x)
           (advance x (.send_root method path offset announced mounted navigation)).s.port := by
       change ConsoleInput (recorded r.s.port (.send_root method path offset announced mounted navigation)) r.s.port ↔
         ConsoleInput (recorded x.s.port (.send_root method path offset announced mounted navigation)) x.s.port
-      simp [ConsoleInput, recorded, host]
+      simp only [ConsoleInput, recorded, host]
     have status := congrArg Reply.status same
     have code := congrArg Reply.code same
     change ConsoleReply
