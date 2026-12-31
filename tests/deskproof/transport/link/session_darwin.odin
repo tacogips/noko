@@ -117,6 +117,7 @@ Parent_Fds :: struct {
 	// Zero denotes absent. The caller owns all supplied descriptors.
 	approval: [6]px.FD,
 	stdout, stderr, peer: px.FD,
+	// Nil requests read readiness. Empty interests omit the socket for this poll.
 	interests: proc(data: rawptr) -> px.Poll_Event,
 	service: Poll_Hook,
 	service_data: rawptr,
@@ -231,12 +232,16 @@ wire_setup :: proc(fd: px.FD, writer: bool) -> bool {
 @(private)
 poll_io :: proc(fd: px.FD, want: px.Poll_Event, end: u64, parent: ^Parent_Fds) -> Error {
 	fds := [2]px.pollfd{{fd = fd, events = want}, {}}
-	count: px.nfds_t = 1
-	if parent != nil && parent.service != nil {
-		fds[1] = {fd = parent.peer, events = {.IN}}
-		count = 2
-	}
 	for {
+		count: px.nfds_t = 1
+		if parent != nil && parent.service != nil {
+			interests := px.Poll_Event{.IN}
+			if parent.interests != nil do interests = parent.interests(parent.service_data)
+			if interests != {} {
+				fds[1] = {fd = parent.peer, events = interests}
+				count = 2
+			}
+		}
 		ms, err := remaining(end)
 		if err != .None {
 			return err
@@ -508,17 +513,28 @@ approval_layout :: proc(parent: ^Parent_Fds, root: Pin) -> bool {
 	   (parent.approval[4] == 0) != (parent.approval[5] == 0) {
 		return false
 	}
+	used: [11]px.FD
+	reserved := [?]px.FD{RECORD_FD, PROJECTION_FD, parent.stdout, parent.stderr, parent.peer}
+	copy(used[:], reserved[:])
+	for fd in used[:4] {
+		if fd == parent.peer do return false
+	}
 	for fd, i in parent.approval {
 		if i >= 4 && fd == 0 do continue
+		for previous in used[:5+i] {
+			if fd == previous do return false
+		}
+		used[5+i] = fd
 		st: px.stat_t
-		if fd < 3 || fd == parent.peer || px.fstat(fd, &st) != {} {
+		if fd < 3 || px.fstat(fd, &st) != {} {
 			return false
 		}
 		if i == 2 {
 			if !px.S_ISSOCK(st.st_mode) {
 				return false
 			}
-		} else if !px.S_ISDIR(st.st_mode) || (i == 3 && native_pin(st) != root) {
+		} else if !px.S_ISDIR(st.st_mode) || !private_mode(st) ||
+		          transmute(u16)st.st_mode & 0o777 != 0o700 || (i == 3 && native_pin(st) != root) {
 			return false
 		}
 	}
@@ -549,17 +565,9 @@ launch_actions :: proc(client: ^Client, a, attr: ^rawptr, in_fd, out_fd: px.FD, 
 	layout := [12]px.FD{-1, client.parent.stdout, client.parent.stderr, -1, -1, -1, -1, -1, -1,
 	                    PROJECTION_FD, in_fd, out_fd}
 	if p.id.lane == .Approval {
-		if client.parent.service == nil {
-			return .Parent
-		}
 		for fd, i in client.parent.approval {
-			if fd < 3 {
-				return .Parent
-			}
-			layout[i+3] = fd
+			if fd != 0 do layout[i+3] = fd
 		}
-	} else if client.parent.service != nil || client.parent.approval != {} {
-		return .Parent
 	}
 	if client.parent.stdout < 3 || client.parent.stderr < 3 do return .Path
 	logs: [2]px.stat_t
@@ -709,6 +717,13 @@ open_channels :: proc(client: ^Client, end: u64) -> Error {
 	}
 	client.image, err = verify_open_image(&p.sibling, true, 0, end)
 	if err != .None do return err
+	parent := &client.parent
+	if p.id.lane == .Approval {
+		if !approval_layout(parent, p.root.pin) do return .Parent
+		client.parent_armed = true
+	} else if parent.service != nil || parent.interests != nil || parent.peer != 0 || parent.approval != {} {
+		return .Parent
+	}
 	to_child, from_child: [2]px.FD
 	if px.pipe(&to_child) != {} do return .Spawn
 	ch.output = to_child[1]

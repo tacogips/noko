@@ -95,6 +95,8 @@ Control :: enum u8 {
 	Late_EOF, Bad_Close, Child_Leak, Bad_Build, Bad_Record, Allocation,
 	Replay, Pipeline, Dirty, Exit_Before_Drain, Expired_Checkpoint, Bad_Projection,
 	Short_Reply, Oversize_Reply, Broken_Pipe, Peer_Allocation, Parent_Service,
+	Build_Descriptors, Unpaired_Build_Descriptors, Duplicate_Parent_Fd,
+	Reserved_Parent_Fd, Wrong_Run_Pin, Unsafe_Parent_Mode, Parent_Service_Refusal,
 }
 
 @(private)
@@ -203,7 +205,13 @@ control_mount :: proc(path: ^Path, target: px.FD) -> bool {
 }
 
 @(private)
-Control_Service :: struct { fd: px.FD, used: bool }
+Control_Service :: struct { fd: px.FD, enabled, used: bool }
+
+@(private)
+control_interests :: proc(data: rawptr) -> px.Poll_Event {
+	service := cast(^Control_Service)data
+	return {.IN} if service != nil && service.enabled else {}
+}
 
 @(private)
 control_service :: proc(data: rawptr, events: px.Poll_Event, end: u64) -> Error {
@@ -284,11 +292,16 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	if variant == .Bad_Record do return testing.expect_value(t, bind_err, .Record)
 	if !testing.expect_value(t, bind_err, .None) do return false
 
-	parent := Parent_Fds{service = control_service}
-	pins := control_path(root, "")
-	dir := px.open(cstring(raw_data(pins[:])), {.DIRECTORY, .CLOEXEC})
-	if !testing.expect(t, dir >= 3) do return false
-	defer testing.expect_value(t, close_fd(&dir), .None)
+	parent := Parent_Fds{service = control_service, interests = control_interests}
+	dirs := [?]string{"/workspace", "/install", "", "/source", "/toolchain"}
+	held: [len(dirs)]px.FD
+	for &fd in held do fd = -1
+	defer for &fd in held do testing.expect_value(t, close_fd(&fd), .None)
+	for leaf, i in dirs {
+		path := control_path(root, leaf)
+		held[i] = px.open(cstring(raw_data(path[:])), {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
+		if !testing.expect(t, held[i] >= 3, leaf) do return false
+	}
 	sockets: [2]px.FD
 	if !testing.expect(t, px.socketpair(.UNIX, .STREAM, {}, &sockets) == {}) do return false
 	defer for &fd in sockets do testing.expect_value(t, close_fd(&fd), .None)
@@ -299,8 +312,22 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	}
 	service := Control_Service{fd = sockets[0]}
 	parent.peer = sockets[0]
-	if variant == .Parent_Service do parent.service_data = &service
-	parent.approval = {dir, dir, sockets[1], dir, 0, 0}
+	parent.service_data = &service
+	parent.approval = {held[0], held[1], sockets[1], held[2], 0, 0}
+	bad_parent := true
+	#partial switch variant {
+	case .Unpaired_Build_Descriptors: parent.approval[4] = held[3]
+	case .Duplicate_Parent_Fd: parent.approval[1] = held[0]
+	case .Reserved_Parent_Fd: parent.approval[3] = RECORD_FD
+	case .Wrong_Run_Pin: parent.approval[3] = held[3]
+	case .Unsafe_Parent_Mode:
+		if !testing.expect(t, px.fchmod(held[0], transmute(px.mode_t)u16(0o755)) == {}) do return false
+	case:
+		bad_parent = false
+		if variant == .Build_Descriptors {
+			parent.approval[4], parent.approval[5] = held[3], held[4]
+		}
+	}
 	out, log_err := control_log(root, "/stdout")
 	if !testing.expect_value(t, log_err, .None) do return false
 	defer testing.expect_value(t, close_fd(&out), .None)
@@ -316,13 +343,18 @@ control_parent :: proc(t: ^testing.T, root: string, variant: Control) -> bool {
 	if variant == .Bad_Projection do return testing.expect(t, open_err == .Record && client.pid == 0)
 	// Successful projection validation transfers this descriptor to open.
 	projection_fd = -1
+	if bad_parent {
+		e := client_evidence(&client)
+		return testing.expect(t, open_err == .Parent && e.first == .Parent && e.pid == 0 &&
+		                      !e.reaped && e.cleanup_count == 0 && client.wire.buf == nil)
+	}
 	if variant == .Allocation || variant == .Bad_Build {
 		expect := Error.Allocate if variant == .Allocation else .Digest
 		return testing.expect(t, open_err == expect && client.pid == 0 && client.wire.buf == nil)
 	}
 	if !testing.expect_value(t, open_err, .None) do return false
 	if !testing.expect_value(t, close_fd(&sockets[1]), .None) do return false
-	ok := control_exchange(t, &client, variant)
+	ok := control_exchange(t, &client, variant, &service)
 	return ok && testing.expect_value(t, service.used, variant == .Parent_Service)
 }
 
@@ -335,7 +367,7 @@ control_log :: proc(root, leaf: string) -> (px.FD, Error) {
 }
 
 @(private)
-control_exchange :: proc(t: ^testing.T, client: ^Client, variant: Control) -> bool {
+control_exchange :: proc(t: ^testing.T, client: ^Client, variant: Control, service: ^Control_Service) -> bool {
 	for i in 0..<2 {
 		now, err := now_ms()
 		if !testing.expect_value(t, err, .None) {
@@ -344,12 +376,18 @@ control_exchange :: proc(t: ^testing.T, client: ^Client, variant: Control) -> bo
 		req := [3]u8{1, 0, 0} if i == 0 else [3]u8{2, 0, 1}
 		end := now+STEP_MS
 		if (variant == .Stuck || variant == .Expired_Checkpoint) && i == 1 do end = now+200
+		service.enabled = i == 1 && (variant == .Parent_Service || variant == .Parent_Service_Refusal)
 		body, exchange_err := exchange(client, u32(i), req[:], end)
 		if variant == .Peer_Allocation {
 			e := abort(client)
 			return testing.expect(t, i == 0 && exchange_err == .EOF && e.reaped && !e.forced)
 		}
 		if i == 1 {
+			if variant == .Parent_Service_Refusal {
+				e := abort(client)
+				return testing.expect(t, exchange_err == .Parent && e.first == .Parent && e.reaped &&
+				                      !e.forced && !e.uncertain && px.WIFEXITED(e.status) && px.WEXITSTATUS(e.status) == 0)
+			}
 			expect := Error.None
 			#partial switch variant {
 			case .Stuck: expect = .Timeout
@@ -367,6 +405,16 @@ control_exchange :: proc(t: ^testing.T, client: ^Client, variant: Control) -> bo
 		}
 		if !testing.expect(t, exchange_err == .None && len(body) == 37 && body[36] == u8(i)) {
 			return false
+		}
+		if variant == .Expired_Checkpoint && i == 1 {
+			for {
+				ms, remaining_err := remaining(end)
+				if remaining_err == .Timeout do break
+				if px.poll(nil, 0, ms) < 0 && px.errno() != .EINTR do return false
+			}
+			checkpoint_err := checkpoint(client)
+			e := abort(client)
+			return testing.expect(t, checkpoint_err == .Timeout && e.first == .Timeout && e.reaped && !e.uncertain)
 		}
 		if !testing.expect_value(t, checkpoint(client), .None) {
 			return false
@@ -438,7 +486,8 @@ private_link_sessions :: proc(t: ^testing.T) {
 			return
 		}
 		case_root := string(name)
-		dirs := [?]string{"/home", "/scratch", "/config", "/data", "/state", "/cache"}
+		dirs := [?]string{"/home", "/scratch", "/config", "/data", "/state", "/cache",
+		                 "/workspace", "/install", "/source", "/toolchain"}
 		for leaf in dirs {
 			path := control_path(case_root, leaf)
 			if !testing.expect(t, os.mkdir(path_text(&path), transmute(os.Permissions)u32(0o700)) == nil) {
@@ -452,6 +501,13 @@ private_link_sessions :: proc(t: ^testing.T) {
 			return
 		}
 	}
+}
+
+@(private)
+control_child_directory :: proc(fd: px.FD, leaf: cstring) -> bool {
+	held, named: px.stat_t
+	return px.fstat(fd, &held) == {} && px.S_ISDIR(held.st_mode) && private_mode(held) &&
+	       px.fstatat(6, leaf, &named, {.SYMLINK_NOFOLLOW}) == {} && native_pin(held) == native_pin(named)
 }
 
 @(private)
@@ -557,6 +613,10 @@ control_close :: proc(server: ^Server, scenario: Control) -> Error {
 deskproof_session :: proc(t: ^testing.T) {
 	scenario, err := control_scenario()
 	if !testing.expect_value(t, err, .None) do return
+	if !testing.expect(t, control_child_directory(3, "workspace") && control_child_directory(4, "install")) do return
+	if scenario == .Build_Descriptors {
+		if !testing.expect(t, control_child_directory(7, "source") && control_child_directory(8, "toolchain")) do return
+	}
 	server: Server
 	if scenario == .Peer_Allocation {
 		now, clock_err := now_ms()
@@ -573,10 +633,14 @@ deskproof_session :: proc(t: ^testing.T) {
 		if !testing.expect(t, recv_err == .None && !req.closing && req.index == u32(i)) {
 			return
 		}
-		if scenario == .Parent_Service && i == 1 {
-			byte := [1]u8{0x52}
+		if (scenario == .Parent_Service || scenario == .Parent_Service_Refusal) && i == 1 {
+			byte := [1]u8{0x52 if scenario == .Parent_Service else 0x51}
 			if !testing.expect(t, px.write(5, raw_data(byte[:]), 1) == 1) do return
 			n, parent_err := wire_read(5, byte[:], server.wire.step)
+			if scenario == .Parent_Service_Refusal {
+				testing.expect(t, n == 0 && parent_err == .None)
+				return
+			}
 			if !testing.expect(t, n == 1 && parent_err == .None && byte[0] == 0x53) do return
 		}
 		if scenario == .Stuck && i == 1 {
@@ -606,6 +670,12 @@ deskproof_session :: proc(t: ^testing.T) {
 		}
 		err = control_fragment(&server, body[:]) if scenario == .Fragmented else reply(&server, body[:])
 		if !testing.expect_value(t, err, .None) {
+			return
+		}
+		if scenario == .Expired_Checkpoint && i == 1 {
+			byte: [1]u8
+			n, read_err := wire_read(server.wire.input, byte[:], server.wire.step)
+			testing.expect(t, n == 0 && read_err == .None)
 			return
 		}
 	}
