@@ -192,13 +192,20 @@ collection_fault :: proc(user: rawptr, point: soc.Fault, ordinal: u32) -> bool {
 collection_wall :: proc(user: rawptr) -> i64 {return collection_now(user).seconds}
 
 @(private)
+collection_owner_request :: proc(request: Collect_Read_Request) -> bool {
+	return request.kind == .account_me && request.ids == nil && request.query == "" &&
+	       request.start_time == "" && request.end_time == "" && request.since_id == "" &&
+	       request.next_token == "" && request.page_size == 0 &&
+	       request.projection.fields == nil && request.projection.root_alias == ""
+}
+
+@(private)
 collection_read :: proc(user: rawptr, binding: Collect_Binding, request: Collect_Read_Request,
                           a: mem.Allocator) -> (Collect_Read_Report, soc.Category) {
 	turn := cast(^Collect_Invocation)user
 	if !collection_current(turn) || binding.generation != generation_digest(&turn.primary, nil) {
 		return {}, .Denied
 	}
-	cmd := collection_read_command(turn.command, request)
 	env := turn.env^
 	env.invocation = nil
 	env.effects.user, env.effects.live, env.effects.authorize = turn, proc(user: rawptr) -> bool {
@@ -207,10 +214,16 @@ collection_read :: proc(user: rawptr, binding: Collect_Binding, request: Collect
 	env.effects.wall_seconds, env.effects.fault = collection_wall, collection_fault
 	report: Read_Report
 	status: soc.Category
-	if request.kind == .search_posts {
-		report, status = reader_collection_page(&env, cmd, request.next_token, &turn.budget, a)
-	} else {
-		report, status = reader_read(&env, cmd, &turn.budget, a)
+	#partial switch request.kind {
+	case .account_me:
+		if !collection_owner_request(request) {return {}, .Invalid}
+		report, status = reader_collection_owner(&env, collection_read_command(turn.command, request), &turn.budget, a)
+	case .posts:
+		report, status = reader_read(&env, collection_read_command(turn.command, request), &turn.budget, a)
+	case .search_posts:
+		report, status = reader_collection_page(&env, collection_read_command(turn.command, request), request.next_token, &turn.budget, a)
+	case:
+		return {}, .Invalid
 	}
 	return collection_read_report(request.kind, &report, status, a,
 		{turn.caches[0].file.root.root >= 0, turn.caches[1].file.root.root >= 0})

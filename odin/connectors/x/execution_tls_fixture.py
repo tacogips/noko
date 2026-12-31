@@ -55,6 +55,19 @@ LOOKUP = "/2/tweets?ids=42,43" + "".join(
 ITEM = {"id": "42", "text": "unselected"}
 
 
+COLLECTION_OWNER = "/2/users/me?user.fields=id%2Cname%2Cusername"
+COLLECTION_SUFFIX = LOOKUP[len("/2/tweets?ids=42,43"):]
+COLLECTION_LOOKUP = "/2/tweets?ids=42" + COLLECTION_SUFFIX
+COLLECTION_AUTHOR = ("/2/tweets/search/recent?query=from%3Aa&max_results=25"
+                     "&start_time=2026-01-02T00%3A00%3A00Z&end_time=2026-01-03T00%3A00%3A00Z"
+                     + COLLECTION_SUFFIX)
+OWNER = {"data": {"id": "9", "username": "Owner"}}
+COLLECTION_ROW = {"id": "42", "text": "Hi", "created_at": "2026-01-02T12:00:00Z"}
+
+
+def collection_get(target, reply):
+    return ("GET", target, b"", reply, "reader")
+
 def summary(**counters):
     return {"meta": {"summary": counters}}
 
@@ -77,6 +90,19 @@ CASES = {
         ("POST", RULES, ADD, 302, "writer"),
         ("POST", "/2/tweets/search/stream/rules?dry_run=false", ADD, summary(created=1), "writer"),
         ("POST", "/2/tweets/search/stream/rules", ADD, summary(created=1), "writer"),
+    ],
+    "collection-owner": [
+        collection_get(COLLECTION_OWNER, OWNER),
+        collection_get(COLLECTION_LOOKUP, {"data": [COLLECTION_ROW]}),
+        collection_get(COLLECTION_OWNER, OWNER),
+        collection_get(COLLECTION_AUTHOR, {"data": [COLLECTION_ROW | {"author_id": "7"}],
+                                          "meta": {"result_count": 1},
+                                          "includes": {"users": [{"id": "7", "username": "a"}]}}),
+        collection_get(COLLECTION_OWNER, {"data": {"id": "9", "username": "other"}}),
+        collection_get(COLLECTION_OWNER, b'{"data":'),
+        collection_get(COLLECTION_OWNER, {"errors": [{"title": "partial"}]}),
+        collection_get(COLLECTION_OWNER, {"data": {"id": "8", "username": "Owner"}}),
+        collection_get(COLLECTION_OWNER, OWNER),
     ],
     "posts": [
         ("GET", LOOKUP, b"", {"data": [ITEM, {"id": "43", "text": "hidden"}],
@@ -120,7 +146,10 @@ class Peer(BaseHTTPRequestHandler):
         if reply is None:
             self.connection.shutdown(socket.SHUT_RDWR)
             return
-        code, payload = (reply, b"") if isinstance(reply, int) else (200, compact(reply))
+        if isinstance(reply, int):
+            code, payload = reply, b""
+        else:
+            code, payload = 200, reply if isinstance(reply, bytes) else compact(reply)
         self.send_response(code)
         if code == 302:
             self.send_header("Location", "https://api.x.com/no-redirect")
@@ -168,5 +197,5 @@ def main(case, command):
 
 if __name__ == "__main__":
     if len(sys.argv) < 3 or sys.argv[1] not in CASES:
-        raise SystemExit("usage: execution_tls_fixture.py {repost,durability,validation,posts} test-command...")
+        raise SystemExit("usage: execution_tls_fixture.py {repost,durability,validation,posts,collection-owner} test-command...")
     main(sys.argv[1], sys.argv[2:])

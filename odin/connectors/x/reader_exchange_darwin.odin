@@ -177,9 +177,48 @@ reader_take_lease :: proc(op: ^Operation) -> bool {
 	return true
 }
 
+@(private)
+Reader_Purpose :: enum {Ordinary, Collection_Owner}
+
+@(private)
+reader_prepare_wire :: proc(op: ^Operation, budget: ^Reader_Budget, history: string,
+                            purpose: Reader_Purpose) -> soc.Category {
+	cmd := &op.command
+	host := authority(op.env.origin)
+	wire, built := reader_wire(cmd.operands, host, history, op.allocator)
+	if !built {return .Invalid}
+	if purpose == .Collection_Owner {
+		right := right_of(.account_me)
+		if !op.main.valid || cmd.verb != .Read || cmd.id != .account_me || cmd.operands.id != .account_me ||
+		   cmd.primary != spec.operation_right(.account_me) || op.main.need.right != right || op.main.need.grant != right ||
+		   spec.validate(.account_me, cmd.operands) != .Valid || cmd.operands.select_fields.count != 1 ||
+		   cmd.operands.select_fields.fields[0] != "id" || history != "" || host == "" ||
+		   wire.authority != host || wire.method != .GET || wire.credential != nil || wire.developer_token != nil ||
+		   wire.sealed_target != nil || len(wire.body) != 0 || wire.file != nil ||
+		   len(wire.prefix) != 0 || len(wire.suffix) != 0 {
+			return .Invalid
+		}
+		// Credential attachment and sealing must see the exact collection target.
+		wire.target = "/2/users/me?user.fields=id%2Cname%2Cusername"
+	}
+	wire.limits.body = min(budget.bytes, wire.limits.body)
+	wire.limits.error_body = min(budget.bytes, wire.limits.error_body)
+	if !attach_credential(op, &wire) {return .Denied}
+	seal, valid := soc.wire_digest(&wire)
+	if !valid {return .Invalid}
+	op.wire, op.seal = wire, seal
+	return .Complete
+}
+
 // Read exactly the operands of the independently bound reader operation.
 // The report and its response-derived strings live in the caller arena.
 read_one :: proc(op: ^Operation, budget: ^Reader_Budget, a: mem.Allocator, history: string = "", cursor_limit: int = spec.MAX_CURSOR_BYTES) -> (Read_Report, soc.Category) {
+	return read_one_for(op, budget, a, history, cursor_limit, .Ordinary)
+}
+
+@(private)
+read_one_for :: proc(op: ^Operation, budget: ^Reader_Budget, a: mem.Allocator, history: string,
+                     cursor_limit: int, purpose: Reader_Purpose) -> (Read_Report, soc.Category) {
 	if op == nil || op.env == nil || budget == nil || op.command.verb != .Read ||
 	   op.command.id == .following_timeline {return {}, .Invalid}
 	if budget.requests == 0 || budget.bytes == 0 {return {}, .Partial}
@@ -188,19 +227,13 @@ read_one :: proc(op: ^Operation, budget: ^Reader_Budget, a: mem.Allocator, histo
 	if time.tick_diff(deadline, ctx.deadline) > 0 {ctx.deadline = deadline}
 	if !live(op) || transport.cancelled(ctx.cancel) || time.tick_diff(time.tick_now(), ctx.deadline) <= 0 ||
 	   !authorize(op, {point = .Read, access = op.main_access}) || !reader_take_lease(op) {return {}, .Denied}
-	wire, built := reader_wire(op.command.operands, authority(op.env.origin), history, op.allocator)
-	if !built {return {}, .Invalid}
-	wire.limits.body = min(budget.bytes, wire.limits.body)
-	wire.limits.error_body = min(budget.bytes, wire.limits.error_body)
-	if !attach_credential(op, &wire) {return {}, .Denied}
-	seal, valid := soc.wire_digest(&wire)
-	if !valid {return {}, .Invalid}
-	op.wire, op.seal = wire, seal
+	if category := reader_prepare_wire(op, budget, history, purpose); category != .Complete {return {}, category}
+	limits := op.wire.limits
 	state := Reader_Exchange{op = op, a = a, cursor_limit = cursor_limit, history = history}
 	ctx.user, ctx.live, ctx.authorize = &state, reader_exchange_live, reader_exchange_authorize
 	ctx.wall_seconds, ctx.fault = reader_exchange_wall, reader_exchange_fault
 	budget.requests -= 1
-	outcome, _ := soc.read_pages(&ctx, op.main_access, "", {1, wire.limits.body, 100, cursor_limit},
+	outcome, _ := soc.read_pages(&ctx, op.main_access, "", {1, limits.body, 100, cursor_limit},
 		reader_exchange_build, reader_exchange_decode, op.allocator)
 	if state.received_bytes > budget.bytes {
 		budget.bytes = 0
@@ -210,7 +243,7 @@ read_one :: proc(op: ^Operation, budget: ^Reader_Budget, a: mem.Allocator, histo
 		budget.bytes -= state.received_bytes
 	} else {
 		// The pager does not expose bytes for a rejected transport.
-		budget.bytes -= max(wire.limits.body, wire.limits.error_body)
+		budget.bytes -= max(limits.body, limits.error_body)
 	}
 	usage := Reader_Usage{1, state.received_bytes}
 	if outcome.confirmed != 1 {
@@ -245,6 +278,18 @@ reader_init :: proc(op: ^Operation, env: ^Environment, command: Command, a: mem.
 // This entrance binds a foreground reader command with no local capabilities.
 reader_read :: proc(env: ^Environment, command: Command, budget: ^Reader_Budget,
                      a: mem.Allocator) -> (Read_Report, soc.Category) {
+	return reader_read_for(env, command, budget, a, .Ordinary)
+}
+
+@(private)
+reader_collection_owner :: proc(env: ^Environment, command: Command, budget: ^Reader_Budget,
+                                  a: mem.Allocator) -> (Read_Report, soc.Category) {
+	return reader_read_for(env, command, budget, a, .Collection_Owner)
+}
+
+@(private)
+reader_read_for :: proc(env: ^Environment, command: Command, budget: ^Reader_Budget,
+                        a: mem.Allocator, purpose: Reader_Purpose) -> (Read_Report, soc.Category) {
 	scratch: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&scratch, a, a)
 	defer mem.dynamic_arena_destroy(&scratch)
@@ -253,7 +298,7 @@ reader_read :: proc(env: ^Environment, command: Command, budget: ^Reader_Budget,
 	if category := reader_init(&op, env, command, mem.dynamic_arena_allocator(&scratch)); category != .Complete {
 		return {}, category
 	}
-	return read_one(&op, budget, a)
+	return read_one_for(&op, budget, a, "", spec.MAX_CURSOR_BYTES, purpose)
 }
 
 // The collection lane checks its checkpoint, owner and ordered related

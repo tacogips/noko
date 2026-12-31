@@ -13,7 +13,7 @@ import tempfile
 from dataclasses import dataclass
 from threading import Lock, Thread
 
-from journeys import exercise_full
+from journeys import COLLECTION_JOURNEYS, Journey, exercise_full
 
 
 @dataclass(frozen=True)
@@ -277,6 +277,8 @@ def main():
     cli.add_argument("--driver", required=True, type=lambda path: str(Path(path).resolve()))
     cli.add_argument("--noko", type=lambda path: str(Path(path).resolve()))
     cli.add_argument("--work-root", type=Path)
+    cli.add_argument("--collection-journey", choices=COLLECTION_JOURNEYS,
+                     help="run one collection journey independently")
     cli.add_argument("--openssl", default="/usr/bin/openssl",
                      type=lambda path: str(Path(path).resolve(strict=True)))
     args = cli.parse_args()
@@ -301,6 +303,11 @@ def main():
             runner = Thread(target=peer.serve_forever)
             runner.start()
             try:
+                if args.collection_journey:
+                    name = args.collection_journey
+                    COLLECTION_JOURNEYS[name](Journey(args.driver, root / name, cert, peer, driver_call))
+                    print(f"X {name} assertions complete")
+                    return
                 exercise(args.driver, session, cert, peer)
                 exercise_full(args.driver, root, cert, peer, driver_call, Reply)
                 if args.noko:

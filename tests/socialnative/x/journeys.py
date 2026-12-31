@@ -504,28 +504,6 @@ def read_and_local(j):
         assert (method, parsed.path, body) == ("GET", path, b"")
         assert {k: actual[k] for k in query} == query, name
 
-    collect = ("collect", "--account", "xr", "--grant", "collect", "--select", "payload")
-    related = ("--related-grant", "account_me@xr", "--related-grant", "posts@xr")
-    options = {"mode": "lookup", "expectedAccount": "9", "expectedHandle": "owner",
-               "ids": ["42", "43"], "maxPosts": 1}
-    data = {"version": "1", "context": {"n": 1}, "options": options}
-    duplicate = data | {"options": options | {"ids": ["42", "42"]}}
-    outcome(j.invoke(*collect, *related, data=duplicate), 2, "Invalid")
-    j.empty()
-    j.script({"data": {"id": "8", "username": "Owner"}})
-    outcome(j.invoke(*collect, *related, data=data), 2, "Denied")
-    assert [urlsplit(target).path for _, target, _, _ in j.take()] == ["/2/users/me"]
-    j.script({"data": {"id": "9", "username": "Owner"}},
-             {"data": [{"id": "42", "text": "Hi", "created_at": "2026-01-02T12:00:00Z"}]})
-    selected, = outcome(j.invoke(*collect, *related, data=data), 0, "Complete")
-    payload = selected.get("payload", selected)
-    assert payload["complete"] is False and payload["pendingIds"] == ["43"]
-    assert payload["deferredIds"] == ["43"]
-    assert [urlsplit(target).path for _, target, _, _ in j.take()] == ["/2/users/me", "/2/tweets"]
-    empty = data | {"options": options | {"ids": []}}
-    outcome(j.invoke(*collect, data=empty), 0, "Complete")
-    j.empty()
-
     digest = ("digest", "--account", "xr", "--grant", "digest", "--select", "payload",
               "--related-grant", "digest.no-digest-output@xr")
     source = {"operation": "no-digest-output",
@@ -576,6 +554,92 @@ def legacy_reader(j, reply):
     assert len(j.take()) == 1
 
 
+COLLECTION_OWNER = ("GET", "/2/users/me?user.fields=id%2Cname%2Cusername", b"")
+COLLECTION_PAGE_FIELDS = (
+    "&tweet.fields=id%2Ctext%2Cauthor_id%2Ccreated_at%2Clang%2Cpublic_metrics%2Centities"
+    "%2Cattachments%2Creferenced_tweets"
+    "&expansions=author_id%2Cattachments.media_keys%2Creferenced_tweets.id%2Creferenced_tweets.id.author_id"
+    "&user.fields=id%2Cname%2Cusername%2Ccreated_at%2Cdescription%2Clocation%2Curl%2Cverified"
+    "%2Cprofile_image_url%2Cpublic_metrics"
+    "&media.fields=media_key%2Ctype%2Curl%2Cpreview_image_url%2Calt_text%2Cwidth%2Cheight%2Cduration_ms"
+)
+LOOKUP_OPTIONS = {"mode": "lookup", "expectedAccount": "9", "expectedHandle": "owner",
+                  "ids": ["42", "43"], "maxPosts": 1}
+
+
+def collection_args(account, page):
+    return ("collect", "--account", account, "--grant", "collect", "--select", "payload",
+            "--related-grant", f"account_me@{account}", "--related-grant", f"{page}@{account}")
+
+
+def provision_lookup(j):
+    rights = [(10, "collect"), (1, "account_me"), (2, "posts")]
+    page_targets = ("", framed("noko.x.policy-target.v1", 2, "42"),
+                    framed("noko.x.policy-target.v1", 2, "42", "43"))
+    j.provision("xm", "reader", rights, page_targets)
+    j.provision("xr", "reader", rights, (*page_targets,
+                framed("noko.x.collection-target.v1", 1, "42", 0),
+                framed("noko.x.collection-target.v1", 2, "42", "43", 0)))
+
+
+def owner_refusal(j, args, data, *, subject="9", handle="other"):
+    j.script({"data": {"id": subject, "username": handle}})
+    lines = j.invoke(*args, data=data)
+    assert [request[:3] for request in j.take()] == [COLLECTION_OWNER]
+    output = outcome(lines, 2, "Denied", phases=0, durable=False)
+    for selected in output:
+        assert selected["ok"] is False
+        assert set(selected["data"]) == {"cacheStatus"}
+
+
+def lookup_collection(j):
+    provision_lookup(j)
+    args = collection_args("xr", "posts")
+    data = {"version": "1", "context": {"n": 1}, "options": LOOKUP_OPTIONS}
+
+    outcome(j.invoke(*collection_args("xm", "posts"), data=data), 2, "Denied", phases=0, durable=False)
+    j.empty()
+    duplicate = data | {"options": LOOKUP_OPTIONS | {"ids": ["42", "42"]}}
+    outcome(j.invoke(*args, data=duplicate), 2, "Invalid")
+    j.empty()
+    policy_file = j.session / "x-local-xr.json"
+    policy_file.touch(mode=0o600, exist_ok=False)
+    policy_file.write_text(compact({"version": "1", "rights": ["collect"], "inputBytes": 4096,
+                                    "outputBytes": 4096, "seconds": 30}))
+    empty = data | {"options": LOOKUP_OPTIONS | {"ids": []}}
+    outcome(j.invoke(*args[:7], data=empty), 0, "Complete")
+    j.empty()
+    owner_refusal(j, args, data)
+
+    posts = [{"id": "42", "text": "Hi", "created_at": "2026-01-02T12:00:00Z"},
+             {"id": "43", "text": "Second", "created_at": "2026-01-02T12:01:00Z"}]
+    for maximum, ids, rows in ((1, "42", posts[:1]), (2, "42,43", posts[::-1])):
+        j.script({"data": {"id": "9", "username": "Owner"}}, {"data": rows})
+        selected, = outcome(j.invoke(*args, data=data | {"options": LOOKUP_OPTIONS | {"maxPosts": maximum}}),
+                            0, "Complete", phases=0, durable=False)
+        requests = j.take()
+        assert [request[:3] for request in requests] == [
+            COLLECTION_OWNER, ("GET", "/2/tweets?ids=" + ids + COLLECTION_PAGE_FIELDS, b"")]
+        assert parse_qs(urlsplit(requests[1][1]).query, strict_parsing=True)["ids"] == [ids]
+        assert selected["ok"] is True
+        payload = selected["data"]
+        assert payload["context"] == {"n": 1}
+        deferred = ["43"] if maximum == 1 else []
+        assert payload["accountId"] == "9" and payload["complete"] is (maximum == 2)
+        assert payload["requestedIds"] == payload["returnedIds"] == ids.split(",")
+        assert payload["deferredIds"] == payload["pendingIds"] == deferred
+        assert payload["failures"] == []
+        assert payload["posts"] == [
+            {"id": row["id"], "text": row["text"], "createdAt": row["created_at"],
+             "_fetched_at": "2026-01-03T12:00:00Z", "_account_id": "9"} for row in rows]
+
+
+def lookup_owner_subject(j):
+    provision_lookup(j)
+    owner_refusal(j, collection_args("xr", "posts"), {"version": "1", "options": LOOKUP_OPTIONS},
+                  subject="8", handle="Owner")
+
+
 def author_checkpoint(j):
     query = "from:a OR from:b"
     rights = [(1, "account_me"), (3, "search_posts"), (10, "collect")]
@@ -585,18 +649,15 @@ def author_checkpoint(j):
                 (*page_targets, collection_target, framed("noko.x.policy-target.v1", 3, "from:a")))
     j.provision("xm", "reader", rights, page_targets)
 
-    def collect_args(account):
-        return ("collect", "--account", account, "--grant", "collect", "--select", "payload",
-                "--related-grant", f"account_me@{account}", "--related-grant", f"search_posts@{account}")
-
     opts = {"expectedHandle": "owner", "authorHandles": ["a", "b"],
             "earliest": "2026-01-01T00:00:00Z",
             "start": "2026-01-02T00:00:00Z", "end": "2026-01-03T00:00:00Z", "maxPages": 1}
-    outcome(j.invoke(*collect_args("xm"), data={"version": "1", "options": opts}),
+    outcome(j.invoke(*collection_args("xm", "search_posts"), data={"version": "1", "options": opts}),
             2, "Denied", phases=0, durable=False)
     j.empty()
 
-    args = collect_args("xr")
+    args = collection_args("xr", "search_posts")
+    owner_refusal(j, args, {"version": "1", "options": opts})
     owner = {"data": {"id": "9", "username": "Owner"}}
     includes = {"users": [{"id": "7", "username": "a"}, {"id": "8", "username": "b"}]}
     rows = [{"id": "42", "text": "kept", "author_id": "7", "created_at": "2026-01-02T12:00:00Z"},
@@ -608,11 +669,15 @@ def author_checkpoint(j):
         j.script(owner, response)
         selected, = outcome(j.invoke(*args, data={"version": "1", "options": options}),
                             0, "Complete", phases=0, durable=False)
-        account, search = j.take()
-        assert (account[0], urlsplit(account[1]).path, account[2]) == ("GET", "/2/users/me", b"")
-        target = urlsplit(search[1])
-        assert (search[0], target.path, search[2]) == ("GET", "/2/tweets/search/recent", b"")
-        actual = parse_qs(target.query, strict_parsing=True)
+        requests = j.take()
+        encoded_query = "from%3Aa%20OR%20from%3Ab" if expected_query == query else "from%3Aa"
+        target = "/2/tweets/search/recent?query=" + encoded_query + "&max_results=25"
+        if expected_cursor is not None:
+            target += "&next_token=page%2B%2F%3D"
+        target += "&start_time=2026-01-02T00%3A00%3A00Z&end_time=2026-01-03T00%3A00%3A00Z"
+        assert [request[:3] for request in requests] == [
+            COLLECTION_OWNER, ("GET", target + COLLECTION_PAGE_FIELDS, b"")]
+        actual = parse_qs(urlsplit(requests[1][1]).query, strict_parsing=True)
         assert actual["query"] == [expected_query]
         assert actual.get("next_token") == (None if expected_cursor is None else [expected_cursor])
         assert selected["ok"] is True
@@ -622,7 +687,11 @@ def author_checkpoint(j):
 
     first = turn(opts, page)
     checkpoint = first["checkpoint"]
-    assert sorted(post["id"] for post in first["posts"]) == ["42", "43"]
+    assert checkpoint["page_count"] == 1 and first["failures"] == []
+    assert sorted((post["id"], post["author"]["username"], post["createdAt"])
+                  for post in first["posts"]) == [
+                      ("42", "a", "2026-01-02T12:00:00Z"), ("43", "b", "2026-01-02T12:01:00Z")]
+    assert all("created_at" not in post for post in first["posts"])
     assert checkpoint["pending_scan"]["next_token"] == cursor and first["complete"] is False
     resumed = opts | {"previous": checkpoint}
     cycle = turn(resumed, page, cursor)
@@ -1174,18 +1243,27 @@ def saved_oauth_and_stream(j, reply, oauth_nonces):
     private_file(closed_output, selected)
 
 
+COLLECTION_JOURNEYS = {
+    "lookup": lookup_collection,
+    "author": author_checkpoint,
+    "lookup-owner-subject": lookup_owner_subject,
+}
+
+
 def exercise_full(driver, root, cert, peer, call, reply):
     oauth_nonces = set()
     for name, use in (
         ("writer-matrix", writer_matrix), ("writer-graphql", writer_graphql),
         ("irreversible", lambda j: serious_outcomes(j, reply)),
         ("rules", lambda j: rule_validation(j, reply, oauth_nonces)), ("read-local", read_and_local),
-        ("legacy-reader", lambda j: legacy_reader(j, reply)), ("author", author_checkpoint),
+        ("legacy-reader", lambda j: legacy_reader(j, reply)),
+        ("lookup", lookup_collection), ("author", author_checkpoint),
         ("stream", lambda j: stream_controls(j, reply)), ("multipart", uploads),
         ("attached", lambda j: attached(j, reply)),
         ("attached-oauth1", lambda j: attached_oauth1(j, reply, oauth_nonces)),
         ("digest-backends", digest_backends),
         ("saved", saved_peer), ("saved-selectors-stream", lambda j: saved_oauth_and_stream(j, reply, oauth_nonces)),
+        ("lookup-owner-subject", lookup_owner_subject),
     ):
         journey = Journey(driver, root / name, cert, peer, call)
         use(journey)
