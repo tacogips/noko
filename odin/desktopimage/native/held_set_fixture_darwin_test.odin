@@ -62,6 +62,15 @@ held_set_test_stat :: proc(t: ^testing.T, fd: posix.FD) -> Held_File_Stamp {
 	}
 }
 
+held_set_test_advance_mtime :: proc(fd: posix.FD, previous: Held_File_Stamp) -> bool {
+	// Keep mtime after birth so Darwin cannot backdate the creation time.
+	// Advance by whole seconds so the change survives coarse timestamp resolution.
+	latest := max(previous.created.tv_sec, previous.modified.tv_sec)
+	if latest > max(type_of(latest)) - 2 do return false
+	times := [2]posix.timespec{{0, posix.UTIME_OMIT}, {latest + 2, 0}}
+	return posix.futimens(fd, &times) == .OK
+}
+
 @(private = "file")
 held_set_test_creation :: proc(
 	t: ^testing.T, f: ^Held_Set_Test_Fixture, fd: posix.FD,
@@ -71,11 +80,8 @@ held_set_test_creation :: proc(
 	m := &f.material
 	binding := Held_Metadata_Binding{m.run, m.attempt, m.request, root, parent, {}, kind}
 	copy(binding.slot[:], slot)
-	stamp: Held_Metadata_Stamp
-	when ODIN_TEST {
-		// Existing independent raw ACL/dual-xattr oracle, shared only in tests.
-		stamp = held_meta_test_raw_stamp(t, fd)
-	}
+	// Existing independent raw ACL and dual-xattr oracle.
+	stamp := held_meta_test_raw_stamp(t, fd)
 	return {binding, {stat.id, stat.generation, stat.created}, stamp}
 }
 
@@ -93,6 +99,7 @@ held_set_test_pin_file :: proc(
 	t: ^testing.T, fd: posix.FD, leaf: string, pin: ^Held_Set_File, digest: dd.Digest,
 ) -> Engine_File {
 	st := held_set_test_stat(t, fd)
+	testing.expect(t, pin.creation.identity == (Held_Metadata_Identity{st.id, st.generation, st.created}), leaf)
 	pin.local_pin = Held_File_Pin{
 		parent = pin.creation.binding.parent, id = st.id, content = {u64(st.length), digest},
 		stamp = st, provenance = pin.creation.stamp, binding = pin.creation.binding, ticket_mode = .No_Ticket,
@@ -155,10 +162,6 @@ held_set_test_init :: proc(t: ^testing.T, f: ^Held_Set_Test_Fixture, at: Engine_
 	for i in 0 ..< len(image) - len("last block") do image[i] = u8(i % 256)
 	copy(image[len(image) - len("last block"):], "last block")
 	if !testing.expect(t, held_set_test_write(f.image, string(image[:]))) do return false
-	// Freeze an older modification time so a later rewrite is distinguishable
-	// even on a filesystem with one-second timestamp precision.
-	times := [2]posix.timespec{{1_700_000_000, 0}, {1_700_000_000, 0}}
-	if !testing.expect_value(t, posix.futimens(f.image, &times), .OK) do return false
 	image_digest := dd.Digest{
 		0xb0, 0xf2, 0x52, 0x37, 0x0a, 0xcf, 0x0f, 0xed, 0x2b, 0xc1, 0x69, 0x2d, 0x5a, 0x68, 0x34, 0xc2,
 		0xef, 0x7c, 0x30, 0x68, 0x59, 0xa6, 0x2d, 0xb3, 0x8a, 0xb6, 0x08, 0xdc, 0x22, 0x9a, 0x7c, 0xb5,
@@ -194,7 +197,11 @@ held_set_test_init :: proc(t: ^testing.T, f: ^Held_Set_Test_Fixture, at: Engine_
 	}
 	e.root.stat, e.parent_stat = held_set_test_stat(t, f.root), held_set_test_stat(t, f.parent)
 	e.material = m^
-	return true
+	// Prove the unmutated inputs reach descriptor observation before any
+	// negative test can treat a preparation failure as its expected refusal.
+	plan: Held_Set_Plan
+	prepared := held_set_prepare(m, e, &plan)
+	return testing.expect_value(t, prepared, .None)
 }
 
 held_set_test_destroy :: proc(t: ^testing.T, f: ^Held_Set_Test_Fixture) {

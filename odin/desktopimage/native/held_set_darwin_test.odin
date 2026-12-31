@@ -28,6 +28,7 @@ Held_Set_Test_Allocator :: struct {
 	material: ^Held_Set_Material,
 	evidence: ^Held_Set_Evidence,
 	change_fd: posix.FD,
+	change_stamp: Held_File_Stamp,
 	changed: bool,
 }
 
@@ -47,7 +48,8 @@ held_set_test_allocator :: proc(
 				fault.changed = true
 			} else if fault.change_fd >= 0 {
 				changed: u8 = 0xfe
-				fault.changed = posix.pwrite(fault.change_fd, &changed, 1, posix.off_t(HELD_SET_TEST_IMAGE_SIZE - 1)) == 1
+				fault.changed = posix.pwrite(fault.change_fd, &changed, 1, posix.off_t(HELD_SET_TEST_IMAGE_SIZE - 1)) == 1 &&
+				                held_set_test_advance_mtime(fault.change_fd, fault.change_stamp)
 			}
 		}
 		if fault.allocations == fault.fail_alloc do return nil, .Out_Of_Memory
@@ -110,6 +112,40 @@ held_set_observes_all_locations_and_owns_sidecars :: proc(t: ^testing.T) {
 		testing.expect_value(t, destroy_held_set(&out), .None)
 		testing.expect_value(t, fault.frees, fault.allocations)
 	}
+}
+
+@(test)
+held_set_requires_current_image_stat_with_original_creation_pin :: proc(t: ^testing.T) {
+	f: Held_Set_Test_Fixture
+	ready := held_set_test_init(t, &f, .Copy)
+	defer held_set_test_destroy(t, &f)
+	if !ready do return
+	baseline, status := observe_held_set(f.parent, f.root, &f.material, &f.evidence, context.allocator)
+	defer testing.expect_value(t, destroy_held_set(&baseline), .None)
+	if !testing.expect_value(t, status, Held_Set_Failure{}) do return
+
+	creation := f.evidence.image.creation
+	previous := f.evidence.image.local_pin.stamp
+	if !testing.expect(t, held_set_test_advance_mtime(f.image, previous)) do return
+	current := held_set_test_stat(t, f.image)
+	if !testing.expect(t, current.modified.tv_sec > previous.modified.tv_sec) ||
+	   !testing.expect_value(t, Held_Metadata_Identity{current.id, current.generation, current.created}, creation.identity) ||
+	   !testing.expect_value(t, held_meta_test_raw_stamp(t, f.image), creation.stamp) {
+		return
+	}
+	out, err := observe_held_set(f.parent, f.root, &f.material, &f.evidence, context.allocator)
+	held_set_expect_denial(t, &out, err, {primary = .Identity})
+
+	// The fixture owner explicitly authorizes only the new stat. The original
+	// creation witness, content, names and operation material stay pinned.
+	f.evidence.image.local_pin.stamp = current
+	out, err = observe_held_set(f.parent, f.root, &f.material, &f.evidence, context.allocator)
+	defer testing.expect_value(t, destroy_held_set(&out), .None)
+	if !testing.expect_value(t, err, Held_Set_Failure{}) do return
+	view, read := held_set_records(&out)
+	testing.expect_value(t, read, .None)
+	testing.expect_value(t, view.set, f.material.expected)
+	testing.expect_value(t, string(view.checksum), HELD_SET_TEST_SUM)
 }
 
 @(test)
@@ -293,7 +329,10 @@ held_set_rejects_rewrite_of_first_member_during_last_allocation :: proc(t: ^test
 	ready := held_set_test_init(t, &f, .Sealed)
 	defer held_set_test_destroy(t, &f)
 	if !ready do return
-	fault := Held_Set_Test_Allocator{backing = context.allocator, mutate_on = 3, change_fd = f.image, fail_free = 1}
+	fault := Held_Set_Test_Allocator{
+		backing = context.allocator, mutate_on = 3, change_fd = f.image,
+		change_stamp = f.evidence.image.local_pin.stamp, fail_free = 1,
+	}
 	// lifetime: The allocator borrows the image descriptor and fault state until return.
 	out, err := observe_held_set(f.parent, f.root, &f.material, &f.evidence, {held_set_test_allocator, &fault})
 	held_set_expect_denial(t, &out, err, {.Identity, .IO})
