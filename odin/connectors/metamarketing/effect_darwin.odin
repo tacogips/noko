@@ -216,7 +216,7 @@ render_preview :: proc(out: []u8, effect: ^Effect, approval: effects.Approval) -
     file := &effect.input.file
     file_digest := hex(file.digest[:], file_text[:]) if file.path != "" else ""
     text := fmt.bprintf(buffer[:],
-        `{"target":"%s","account":"%s","status":"%s","phase":"%s","payloadSha256":"%s","fileSha256":"%s","fileBytes":%d,"liability":0}`+"\n",
+        `{{"target":"%s","account":"%s","status":"%s","phase":"%s","payloadSha256":"%s","fileSha256":"%s","fileBytes":%d,"liability":0}}`+"\n",
         effect.input.path, effect.input.account, effect.input.confirmation.status,
         "delete" if effect.input.method == .DELETE else "postPaused",
         hex(digest[:], digest_text[:]), file_digest, file.length)

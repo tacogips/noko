@@ -557,7 +557,7 @@ render_receipt :: proc(out: []u8, code: int, receipt: effects.Outcome) -> (int, 
 	receipt := receipt
 	w := Writer{bytes = out}
 	summary: [192]u8
-	put(&w, fmt.bprintf(summary[:], "{\"category\":\"%v\",\"phase\":%d,\"confirmed\":%d,\"durable\":%v",
+	put(&w, fmt.bprintf(summary[:], "{{\"category\":\"%v\",\"phase\":%d,\"confirmed\":%d,\"durable\":%v",
 		receipt.category, receipt.phase, receipt.confirmed, receipt.durable))
 	if receipt.intent != {} {
 		put(&w, ",\"intent\":\"")

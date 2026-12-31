@@ -452,7 +452,7 @@ effect_with_file :: proc(call: ^Call, preview, launch: fx.Digest, out: []u8,
 	encode_hex(state_hex[:], state[:])
 	encode_hex(resource_hex[:], plan.resource[:])
 	summary: [512]u8
-	line := fmt.bprintf(summary[:], "{\"operation\":\"%s\",\"scope\":\"force-ssl\",\"visibility\":\"%s\",\"phases\":%d,\"wire\":\"%s\",\"state\":\"%s\",\"targetFingerprint\":\"%s\",\"fileBytes\":%d}\n",
+	line := fmt.bprintf(summary[:], "{{\"operation\":\"%s\",\"scope\":\"force-ssl\",\"visibility\":\"%s\",\"phases\":%d,\"wire\":\"%s\",\"state\":\"%s\",\"targetFingerprint\":\"%s\",\"fileBytes\":%d}}\n",
 		spec.get(call.cmd.id).name, visibility, len(plan.phases), string(wire_hex[:]), string(state_hex[:]), string(resource_hex[:]), s.ref.length)
 	if len(line) > len(out)-256 {return 1, {category = .Unsent}}
 	n := copy(out, line)
@@ -469,7 +469,7 @@ render_resource :: proc(code: int, result: fx.Outcome, out: []byte) -> (int, fx.
 		correlation := string(result.correlation[:result.correlation_len])
 		if !spec.identifier(correlation) {return 1, result}
 		extra: [560]byte
-		line := fmt.bprintf(extra[:], "{\"resourceId\":\"%s\"}\n", correlation)
+		line := fmt.bprintf(extra[:], "{{\"resourceId\":\"%s\"}}\n", correlation)
 		if len(line) > len(out)-result.written {return 1, result}
 		result.written += copy(out[result.written:], line)
 	}

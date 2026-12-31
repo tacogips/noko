@@ -218,7 +218,7 @@ cas :: proc(client: Client, expected, next: Head) -> bool {
     quoted: [80]u8
     buffer: [256]u8
     text := fmt.bprintf(buffer[:],
-        `{"operation":"compareAndSetHead","schema":1,"expected":%s,"next":"%s"}`,
+        `{{"operation":"compareAndSetHead","schema":1,"expected":%s,"next":"%s"}}`,
         encode_optional(&old, quoted[:]), string(new.bytes[:new.length]))
     observed, accepted, valid := request(client, text)
     return valid && accepted && observed == new
@@ -313,7 +313,7 @@ handle_locked :: proc(dir: posix.FD, root: effects.JSON_Node, op: string, out: [
     }
     quoted: [80]u8
     response: [128]u8
-    rendered := fmt.bprintf(response[:], `{"ok":%t,"head":%s}`, accepted, encode_optional(&current, quoted[:]))
+    rendered := fmt.bprintf(response[:], `{{"ok":%t,"head":%s}}`, accepted, encode_optional(&current, quoted[:]))
     if len(out) < len(rendered) {return 0, false}
     return copy(out, rendered), true
 }

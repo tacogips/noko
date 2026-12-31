@@ -121,7 +121,7 @@ make_read_wire :: proc(id: spec.ID, operands: spec.Operands, token, app_secret: 
 			ids, ok := text_list(scratch[:], list.selection.ids[:list.selection.count])
 			if !ok {return {}, false}
 			filter: [len(scratch)+32]u8
-			param(&b, "filtering", fmt.bprintf(filter[:], "{\"%s\":%s}", row.id_key, ids))
+			param(&b, "filtering", fmt.bprintf(filter[:], "{{\"%s\":%s}}", row.id_key, ids))
 		}
 	}
 	if paging.page != 0 {
@@ -143,7 +143,7 @@ make_update_wire :: proc(id: spec.ID, operands: spec.Operands, token: sec.Secret
 	if row.role != .Writer || spec.validate(id, operands) != .Ok || len(body) < 256 {return {}, false}
 	input := update_value(operands)
 	extra := ",\"allow_partial_success\":false" if id == .Adgroups_Status_Update else ""
-	payload := fmt.bprintf(body, "{\"advertiser_id\":\"%s\",\"operation_status\":\"%s\",\"%s\":[\"%s\"]%s}",
+	payload := fmt.bprintf(body, "{{\"advertiser_id\":\"%s\",\"operation_status\":\"%s\",\"%s\":[\"%s\"]%s}}",
 		input.advertiser, input.status, row.id_key, input.resource, extra)
 	return {method = .POST, authority = spec.HOST, target = row.path, body = transmute([]u8)payload,
 		headers = post_headers[:], limits = wire_limits(), transient_attempts = spec.ATTEMPTS,

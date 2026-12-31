@@ -65,7 +65,7 @@ read :: proc(ctx: ^effects.Context, access: effects.Access, id: spec.ID, input: 
     prefix: [256]u8
     head, tail := "", "\n"
     if state.collect {
-        head = fmt.bprintf(prefix[:], "{\"pages\":%d,\"bytes\":%d,\"itemCount\":%d,\"items\":[",
+        head = fmt.bprintf(prefix[:], "{{\"pages\":%d,\"bytes\":%d,\"itemCount\":%d,\"items\":[",
                            result.confirmed, state.bytes, count)
         tail = "]}\n"
     }

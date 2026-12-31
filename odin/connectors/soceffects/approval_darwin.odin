@@ -118,7 +118,7 @@ render_approval :: proc(out: []u8, approval: Approval) -> (int, bool) {
 	hex_write(id[:], approval.id[:])
 	hex_write(confirm[:], approval.confirm[:])
 	local: [256]u8
-	text := fmt.bprintf(local[:], "{\"intent\":\"%s\",\"confirm\":\"%s\",\"issued\":%d,\"expires\":%d}\n",
+	text := fmt.bprintf(local[:], "{{\"intent\":\"%s\",\"confirm\":\"%s\",\"issued\":%d,\"expires\":%d}}\n",
 		string(id[:]), string(confirm[:]), approval.issued, approval.expires)
 	if len(text) > len(out) {return 0, false}
 	return copy(out, text), true

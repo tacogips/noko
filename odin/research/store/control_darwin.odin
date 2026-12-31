@@ -209,9 +209,9 @@ pending_attempts :: proc(root: string, owner: u64, ref: rs.Thread_Ref, after: Ma
 @(private)
 decision_json :: proc(buf: []u8, op: Operation, thread, attempt: string, revision: i64) -> string {
 	if op == .Cancel {
-		return fmt.bprintf(buf, `{"thread_ref":"%s","attempt":"%s","revision":%d,"outcome":"cancelled"}`, thread, attempt, revision)
+		return fmt.bprintf(buf, `{{"thread_ref":"%s","attempt":"%s","revision":%d,"outcome":"cancelled"}}`, thread, attempt, revision)
 	}
-	return fmt.bprintf(buf, `{"thread_ref":"%s","revision":%d,"outcome":"removed"}`, thread, revision)
+	return fmt.bprintf(buf, `{{"thread_ref":"%s","revision":%d,"outcome":"removed"}}`, thread, revision)
 }
 
 // Receipt input commits to the target and the winning revision. A lookup

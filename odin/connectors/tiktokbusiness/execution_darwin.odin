@@ -473,7 +473,7 @@ render_receipt :: proc(out: []u8, receipt: fx.Outcome) -> int {
 	if receipt.correlation_len > len(receipt.correlation) {return 0}
 	b := Buffer{data = out}
 	scratch: [192]u8
-	status := fmt.bprintf(scratch[:], "{\"category\":\"%v\",\"phase\":%d,\"confirmed\":%d,\"durable\":%v,\"request_id\":",
+	status := fmt.bprintf(scratch[:], "{{\"category\":\"%v\",\"phase\":%d,\"confirmed\":%d,\"durable\":%v,\"request_id\":",
 		receipt.category, receipt.phase, receipt.confirmed, receipt.durable)
 	add(&b, status)
 	quoted(&b, string(receipt.correlation[:receipt.correlation_len]))

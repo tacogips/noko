@@ -543,7 +543,7 @@ preview_text :: proc(out: []u8, work: ^Work, p: ^effects.Plan, approval: effects
 	confirm, fingerprint, target: [64]u8
 	value := spec.unpack(work.cmd.operands)
 	local: [768]u8
-	text := fmt.bprintf(local[:], `{"operation":"%s","apply":"%s","intent":"%s","confirm":"%s","expires":%d,"phases":%d,"targetFingerprint":"%s","requestFingerprint":"%s","budgetMicros":"%s","paid":%v}`,
+	text := fmt.bprintf(local[:], `{{"operation":"%s","apply":"%s","intent":"%s","confirm":"%s","expires":%d,"phases":%d,"targetFingerprint":"%s","requestFingerprint":"%s","budgetMicros":"%s","paid":%v}}`,
 		work.row.name, encode_hex(approval.id[:], id[:]), string(id[:]),
 		encode_hex(approval.confirm[:], confirm[:]), approval.expires, len(p.phases),
 		encode_hex(p.resource[:], target[:]), encode_hex(p.operands[:], fingerprint[:]), value[.Budget_Micros], work.cmd.rights.paid)
@@ -799,7 +799,7 @@ render_receipt :: proc(code: int, result: effects.Outcome, out: []u8) -> (int, R
 	for c in transmute([]u8)correlation {
 		if c == '"' || c == 92 || c < ' ' || c >= 127 {return 1, {o, {}}}
 	}
-	text := fmt.bprintf(scratch[:], `{"intent":"%s","category":"%v","phase":%d,"confirmed":%d,"durable":%v,"correlation":"%s"}`,
+	text := fmt.bprintf(scratch[:], `{{"intent":"%s","category":"%v","phase":%d,"confirmed":%d,"durable":%v,"correlation":"%s"}}`,
 		encode_hex(o.intent[:], id[:]), o.category, o.phase, o.confirmed, o.durable, correlation)
 	n, rendered := copy_line(out, text)
 	if !rendered {return 1, {o, {}}}

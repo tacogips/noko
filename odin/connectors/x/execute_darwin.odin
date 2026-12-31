@@ -480,7 +480,7 @@ execute :: proc(env: ^Environment, command: Command, out: []u8,
 			hex_target: [64]u8
 			digest_hex(plan.resource, &hex_target)
 			metadata: [240]u8
-			block := fmt.bprintf(metadata[:], "{\"operation\":\"%s\",\"phases\":1,\"requestSha256\":\"%s\",\"resourceSha256\":\"%s\"}\n",
+			block := fmt.bprintf(metadata[:], "{{\"operation\":\"%s\",\"phases\":1,\"requestSha256\":\"%s\",\"resourceSha256\":\"%s\"}}\n",
 				spec.get(command.id).name, string(hex_seal[:]), string(hex_target[:]))
 			if len(block) > len(out) - n {return 1, {category = .Unsent}}
 			n += copy(out[n:], block)

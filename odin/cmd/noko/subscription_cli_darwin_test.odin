@@ -223,7 +223,7 @@ subscription_cli_polls_only_its_authorized_binding :: proc(t: ^testing.T) {
 		digits, comma, _ := strings.partition(rest, ",")
 		ms, parsed := strconv.parse_int(digits, 10)
 		if !testing.expect(t, found_receipt != "" && comma == "," && parsed && i64(ms) >= start && i64(ms) <= finish) {continue}
-		wanted := fmt.tprintf(`{"vendor":"muse-acp","status":"available","sample":{"route":"muse","source":"allowance","observed_ms":%d,"received_ms":%d,"freshness":"fresh","any_limit_hit":false,"earliest_reset_ms":null,"windows":[{"name":"five_hour","duration_seconds":18000,"used_percent":40000000,"remaining_percent":60000000,"hit":false,"reset_ms":null,"expired":null},{"name":"seven_day","duration_seconds":604800,"used_percent":75000000,"remaining_percent":25000000,"hit":false,"reset_ms":null,"expired":null}],"credits":null},"headroom":{"remaining_numerator":25000000,"remaining_denominator":100000000,"rate_limited":false,"reset_ms":null}}` + "\n", ms, ms)
+		wanted := fmt.tprintf(`{{"vendor":"muse-acp","status":"available","sample":{{"route":"muse","source":"allowance","observed_ms":%d,"received_ms":%d,"freshness":"fresh","any_limit_hit":false,"earliest_reset_ms":null,"windows":[{{"name":"five_hour","duration_seconds":18000,"used_percent":40000000,"remaining_percent":60000000,"hit":false,"reset_ms":null,"expired":null}},{{"name":"seven_day","duration_seconds":604800,"used_percent":75000000,"remaining_percent":25000000,"hit":false,"reset_ms":null,"expired":null}}],"credits":null}},"headroom":{{"remaining_numerator":25000000,"remaining_denominator":100000000,"rate_limited":false,"reset_ms":null}}}}` + "\n", ms, ms)
 		testing.expect_value(t, value, wanted)
 	}
 

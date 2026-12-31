@@ -172,7 +172,7 @@ show :: proc(out: []u8, result: Outcome) -> (int, Outcome) {
 	}
 	if out != nil {
 		scratch: [256]u8
-		text := fmt.bprintf(scratch[:], "{\"category\":\"%v\",\"phase\":%d,\"confirmed\":%d,\"acknowledged\":%d,\"durable\":%v}\n",
+		text := fmt.bprintf(scratch[:], "{{\"category\":\"%v\",\"phase\":%d,\"confirmed\":%d,\"acknowledged\":%d,\"durable\":%v}}\n",
 			result.category, result.phase, result.confirmed, result.acknowledged, result.durable)
 		if len(text) > len(out) {return 1, result}
 		result := result

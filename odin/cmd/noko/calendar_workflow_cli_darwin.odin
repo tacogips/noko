@@ -58,7 +58,7 @@ calendar_workflow_help :: proc(args: []string) -> (int, bool) {
 		if help_write(" ") != 0 || help_write(name) != 0 {return 1, true}
 		if key not_in row.required && help_write(" (optional)") != 0 {return 1, true}
 	}
-	example := fmt.aprintf("\nOffline fixture native object:\n{\"op\":\"calendar.%s\",\"version\":1,\"account\":\"%s\",\"operands\":%s}\n",
+	example := fmt.aprintf("\nOffline fixture native object:\n{{\"op\":\"calendar.%s\",\"version\":1,\"account\":\"%s\",\"operands\":%s}}\n",
 		row.name, account, CALENDAR_EXAMPLES[row.id])
 	defer delete(example)
 	if example == "" || help_write(example) != 0 {return 1, true}
