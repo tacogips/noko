@@ -74,3 +74,52 @@ part of the record after a repair.
 The integrated safety scan found zero issues in 3,712 files and passed
 all seven controls. The check-mode gate covered 1,079 files and 1,587
 compile commands. Final integration and release checks remain open.
+
+## Google Marketing and bounded search on 2027-01-01
+
+At `d15a09a2b`, the Google Marketing CLI can prepare an offline login
+packet and inspect the decision before creating the output. Preparation
+uses the granted files. It neither opens a browser nor contacts Google.
+A live OAuth exchange still requires a separate grant and user action.
+
+The reviewed Google Marketing tree at `04947e6b` passed 10 package tests
+and the two registry tests. In `gmp-gate2.log` the CLI, shared command
+tests and driver unit passed. The offline server probe expected the wrong
+synthetic client identity. After correcting that fixture alone, the probe
+passed in `gmp-gate3.log`. These checks use local synthetic accounts.
+They establish neither live credentials nor Google consent. The independent
+review found no P0 or P1 issue in the preparation change.
+
+A separate direct run of all 690 command tests failed 15 cases. That run
+did not provide the dedicated process fixtures. The designated social,
+relay, chat and event-origin harnesses subsequently passed their affected
+cases. Private desktop command inventory, subscription setup and the
+saved Instagram adapter remain separate from this preparation result.
+
+The bounded driver at `20178147` uses the Raven producer pinned at
+`9fb5bc05`. Its three deterministic groups passed 28, 36 and 21 cases.
+On actual model inputs, the Rust simulator produced these required
+counterexamples within eight transitions. The counts include the initial
+state. The logs and input keys remain with the private run.
+
+| Package | Rule and observed states | Evidence |
+| --- | --- | --- |
+| retrieval | neverReturn 7, neverRevoked 5, neverInterrupted 4, neverStale 8 | `bounded-ret2.log` |
+| searchcli | neverBoth 9, neverBusy 7, neverDenied 3, neverStale 7, neverSource 9, neverInterrupted 6 | `bounded-cli2.log` |
+
+The two earlier `neverPublish` runs retain their failed receipts.
+An offline read of each original transcript found a nine-state witness
+in `bnd-analysis1.log`. It grants no verification or replay credit.
+
+For web collection the first run reported 28,381 states and exited zero.
+It failed its input identity check. The before and after manifests
+differed by one newly generated checker pair and two removed pairs.
+The original rejection stands. With the changed full tool fingerprint,
+`bounded-web3.log` recorded a separate accepted Veil result for `safe`
+at 28,381 states, input key
+`e801828bc2c5562ca1fefa8ce905fbc46ce252bc0d2888d8bf0cd16a125f430a`.
+All remaining model, replay and final integration obligations stay open.
+
+The integrated Odin safety scan covered 3,720 files with zero findings.
+All seven safety controls passed. Check-mode validation covered 1,087
+files and 1,587 compiler commands, with 16 contract cases and 32 controls.
