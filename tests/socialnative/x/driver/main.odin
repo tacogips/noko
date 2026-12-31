@@ -253,13 +253,8 @@ main :: proc() {
 			fail("fixture race directory pin")
 		}
 		if race_inspection {
-			// TODO: Remove this guard when the independent inspector lands.
-			when false {
-				race_inspect(dir, os.args[5:], a)
-				return
-			} else {
-				fail("fixture race inspector unavailable")
-			}
+			race_inspect(dir, os.args[5:], a)
+			return
 		}
 		if race.fds[.Event] != 0 {
 			if attached_apply || writer_graphql || command.id != .create_post ||
