@@ -45,12 +45,21 @@ inspection_worker_rejects_late_page_and_retains_pending_selection :: proc(t: ^te
 	defer inspect_release(v.page)
 	defer inspect_join(&v.worker)
 	if !testing.expect(t, inspect_load(&v, .Agents)) {return}
-	inspect_poll(&v, 1)
-	if !testing.expect(t, sync.sema_wait_with_timeout(&gate.entered, INSPECT_WAIT)) {return}
+	startup := time.tick_now()
+	for v.pending && time.tick_since(startup) < INSPECT_WAIT {
+		inspect_poll(&v, 1)
+		if v.pending {time.sleep(time.Millisecond)}
+	}
+	if !testing.expect(t, !v.pending && sync.sema_wait_with_timeout(&gate.entered, INSPECT_WAIT)) {return}
 
 	// One read in flight, one queued, one unsent. The last selection wins.
 	inspect_load(&v, .Plugins)
-	inspect_poll(&v, 2)
+	startup = time.tick_now()
+	for v.pending && time.tick_since(startup) < INSPECT_WAIT {
+		inspect_poll(&v, 2)
+		if v.pending {time.sleep(time.Millisecond)}
+	}
+	if !testing.expect(t, !v.pending) {return}
 	inspect_load(&v, .Workflows)
 	inspect_poll(&v, 3)
 	testing.expect(t, v.pending && v.page == nil)
