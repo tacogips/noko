@@ -246,7 +246,7 @@ connection_ask_passkey :: proc(data: rawptr, request: ^sc.Passkey_Request, out: 
 	c.assertion_ready = false
 	connection_leave(data)
 	connection_notify(c)
-	for time.tick_diff(time.tick_now(), request.deadline) < 0 {
+	for time.tick_diff(time.tick_now(), request.deadline) > 0 {
 		{
 			sync.mutex_lock(&c.mutex)
 			defer sync.mutex_unlock(&c.mutex)
@@ -271,7 +271,7 @@ connection_passkey_offer :: proc(c: ^Connections, id: u64, out: ^sc.Passkey_Requ
 	sync.mutex_lock(&c.mutex)
 	defer sync.mutex_unlock(&c.mutex)
 	if c.closed || c.detached || c.cancelled || c.view.phase != .Passkey ||
-	   c.view.serial != id || c.assertion_ready || time.tick_diff(time.tick_now(), c.passkey.deadline) >= 0 {return false}
+	   c.view.serial != id || c.assertion_ready || time.tick_diff(time.tick_now(), c.passkey.deadline) <= 0 {return false}
 	out^ = c.passkey
 	return true
 }
@@ -281,7 +281,7 @@ connection_passkey_answer :: proc(c: ^Connections, id: u64, err: sc.Error, asser
 	sync.mutex_lock(&c.mutex)
 	defer sync.mutex_unlock(&c.mutex)
 	if c.closed || c.detached || c.cancelled || c.view.phase != .Passkey ||
-	   c.view.serial != id || c.assertion_ready || time.tick_diff(time.tick_now(), c.passkey.deadline) >= 0 {return}
+	   c.view.serial != id || c.assertion_ready || time.tick_diff(time.tick_now(), c.passkey.deadline) <= 0 {return}
 	if err == .None && assertion != nil {c.assertion = assertion^}
 	c.passkey_result, c.assertion_ready = err, true
 }
@@ -427,7 +427,7 @@ connection_snapshot :: proc(c: ^Connections, profile: Connection_Profile) -> Con
 	}
 	out := c.view
 	out.profile, out.available = profile, profile.available
-	if out.phase == .Device {out.seconds = max(0, int(time.tick_diff(c.deadline, time.tick_now()) / time.Second))}
+	if out.phase == .Device {out.seconds = max(0, int(time.tick_diff(time.tick_now(), c.deadline) / time.Second))}
 	return out
 }
 

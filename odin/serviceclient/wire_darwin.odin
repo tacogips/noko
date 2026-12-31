@@ -84,7 +84,7 @@ guarded_write :: proc(fd: posix.FD, data: []u8, deadline: time.Tick, pin: Pin, g
 		n: int
 		retry := false
 		if err == .None {
-			if pin_live(pin) && time.tick_diff(time.tick_now(), deadline) < 0 {
+			if pin_live(pin) && time.tick_diff(time.tick_now(), deadline) > 0 {
 				n = int(posix.write(fd, raw_data(data[at:]), uint(len(data)) - uint(at)))
 				if n < 0 {retry = posix.errno() == .EINTR || posix.errno() == .EAGAIN}
 				if n > 0 {attempted^ = true}

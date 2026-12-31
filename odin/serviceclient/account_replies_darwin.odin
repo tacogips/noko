@@ -201,5 +201,5 @@ decode_options :: proc(raw, origin: string, since: time.Tick, out: ^Passkey_Requ
 	}
 	if !end_object(&t) {return false}
 	out.origin, _ = au.parse_origin(origin)
-	return time.tick_diff(time.tick_now(), out.deadline) < 0
+	return time.tick_diff(time.tick_now(), out.deadline) > 0
 }

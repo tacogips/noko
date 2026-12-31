@@ -69,8 +69,8 @@ collect_device :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollme
 			return {error = .Stale}
 		}
 		now := time.tick_now()
-		if time.tick_diff(now, deadline) >= 0 {return {error = .Denied}}
-		wait := min(time.tick_diff(next, now), time.tick_diff(deadline, now))
+		if time.tick_diff(now, deadline) <= 0 {return {error = .Denied}}
+		wait := min(time.tick_diff(now, next), time.tick_diff(now, deadline))
 		if wait > 0 {
 			time.sleep(min(wait, 50 * time.Millisecond))
 			continue
@@ -156,7 +156,7 @@ collect_passkey :: proc(w: ^Wire, g: ^Read_Guard, origin: string, hooks: Enrollm
 	if !ready {return {error = .Denied}}
 	err = hooks.assertion(hooks.data, &request, &assertion)
 	if err != .None {return {error = err}}
-	if !assertion_lengths(&assertion) || !live_ok(g.live) || time.tick_diff(time.tick_now(), request.deadline) >= 0 {
+	if !assertion_lengths(&assertion) || !live_ok(g.live) || time.tick_diff(time.tick_now(), request.deadline) <= 0 {
 		return {error = .Denied}
 	}
 	// Strict JSON parsing uses only owned, bounded scratch and the same

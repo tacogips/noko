@@ -146,7 +146,7 @@ make_passkey_delegate :: proc() -> bool {
 native_passkey_start :: proc(user: rawptr, w: ^window.Window, input: ^sc.Passkey_Request) -> u64 {
 	t := &passkey_turn
 	origin := au.origin_text(&input.origin)
-	if t.controller != nil || t.next == max(u64) || time.tick_diff(time.tick_now(), input.deadline) >= 0 ||
+	if t.controller != nil || t.next == max(u64) || time.tick_diff(time.tick_now(), input.deadline) <= 0 ||
 	   !native_passkey_available(user, w, origin) || !make_passkey_delegate() {return 0}
 	rp := desk_string(wa.rp_id_of(origin))
 	if rp == nil {return 0}

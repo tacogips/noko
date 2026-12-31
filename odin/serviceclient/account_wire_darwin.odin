@@ -96,8 +96,8 @@ account_exchange :: proc(w: ^Wire, g: ^Read_Guard, route: Account_Route, origin,
 	if !fits {return {}, .Usage}
 	if route != .Finish {n += copy(w.request[n:], body)}
 	deadline := time.tick_add(time.tick_now(), LIMIT)
-	if expires != {} && time.tick_diff(expires, deadline) < 0 {deadline = expires}
-	if !live_ok(g.live) || time.tick_diff(time.tick_now(), deadline) >= 0 {return {}, .Stale}
+	if expires != {} && time.tick_diff(expires, deadline) > 0 {deadline = expires}
+	if !live_ok(g.live) || time.tick_diff(time.tick_now(), deadline) <= 0 {return {}, .Stale}
 	fd := posix.socket(.INET, .STREAM, posix.Protocol(0))
 	if fd < 0 {return {}, .Unavailable}
 	reply: Account_Reply
@@ -114,7 +114,7 @@ account_exchange :: proc(w: ^Wire, g: ^Read_Guard, route: Account_Route, origin,
 			reply.body, err = receive_response(fd, w, deadline, nil, &reply.status, &head_end, after.live)
 			if err == .None && reply.status < 200 {err = .Denied}
 			if err == .None {err = check_guard(&after, deadline)}
-			if err == .None && time.tick_diff(time.tick_now(), deadline) >= 0 {err = .Unavailable}
+			if err == .None && time.tick_diff(time.tick_now(), deadline) <= 0 {err = .Unavailable}
 			if err == .None {account_cookies(string(w.reply[:head_end]), &reply)}
 		}
 	}

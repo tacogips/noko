@@ -97,7 +97,7 @@ connection_test_rest :: proc(port: u16, route, headers: string, buf: []u8) -> (s
 	used := 0
 	for used < len(request) {
 		event := posix.pollfd{fd = fd, events = {.OUT}}
-		if time.tick_diff(time.tick_now(), deadline) >= 0 || posix.poll(&event, 1, 30) < 0 {return "", false}
+		if time.tick_diff(time.tick_now(), deadline) <= 0 || posix.poll(&event, 1, 30) < 0 {return "", false}
 		if .OUT not_in event.revents {continue}
 		n := posix.write(fd, raw_data(request[used:]), uint(len(request)) - uint(used))
 		if n <= 0 {return "", false}
@@ -106,7 +106,7 @@ connection_test_rest :: proc(port: u16, route, headers: string, buf: []u8) -> (s
 	used = 0
 	for used < len(buf) {
 		event := posix.pollfd{fd = fd, events = {.IN}}
-		if time.tick_diff(time.tick_now(), deadline) >= 0 || posix.poll(&event, 1, 30) < 0 {return "", false}
+		if time.tick_diff(time.tick_now(), deadline) <= 0 || posix.poll(&event, 1, 30) < 0 {return "", false}
 		if event.revents & {.IN, .HUP} == {} {continue}
 		n := posix.read(fd, &buf[used], uint(len(buf)) - uint(used))
 		if n < 0 {return "", false}
@@ -416,7 +416,7 @@ when CONNECTION_TEST_NOKO != "" {
 		if !connection_test_unchanged_index(t, profile, prior) {return}
 		if !connection_test_switch(t, home, .Switch, "default") {return}
 		deadline := time.tick_add(time.tick_now(), 6 * time.Second)
-		for c.worker != nil && time.tick_diff(time.tick_now(), deadline) < 0 {
+		for c.worker != nil && time.tick_diff(time.tick_now(), deadline) > 0 {
 			connection_test_feed(t, &rig)
 			time.sleep(10 * time.Millisecond)
 		}
@@ -446,7 +446,7 @@ when CONNECTION_TEST_NOKO != "" {
 		defer intrinsics.atomic_store(&a.hold, false)
 		if !connection_test_post(t, &rival, .Direct) {return}
 		hold_deadline := time.tick_add(time.tick_now(), 3 * time.Second)
-		for intrinsics.atomic_load(&a.reads) == reads_a && time.tick_diff(time.tick_now(), hold_deadline) < 0 {
+		for intrinsics.atomic_load(&a.reads) == reads_a && time.tick_diff(time.tick_now(), hold_deadline) > 0 {
 			time.sleep(5 * time.Millisecond)
 		}
 		if !testing.expect(t, intrinsics.atomic_load(&a.reads) > reads_a) {return}
@@ -498,7 +498,7 @@ when CONNECTION_TEST_NOKO != "" {
 		defer intrinsics.atomic_store(&b.hold, false)
 		if !connection_test_post(t, &rig, .Passkey) {return}
 		switched_by := time.tick_add(time.tick_now(), 6 * time.Second)
-		for intrinsics.atomic_load(&b.reads) == at_b && time.tick_diff(time.tick_now(), switched_by) < 0 {
+		for intrinsics.atomic_load(&b.reads) == at_b && time.tick_diff(time.tick_now(), switched_by) > 0 {
 			connection_test_feed(t, &rig)
 			time.sleep(15 * time.Millisecond)
 		}
@@ -507,7 +507,7 @@ when CONNECTION_TEST_NOKO != "" {
 		connection_test_frame(t, &rig)
 		intrinsics.atomic_store(&b.hold, false)
 		switched_by = time.tick_add(time.tick_now(), 6 * time.Second)
-		for c.worker != nil && time.tick_diff(time.tick_now(), switched_by) < 0 {
+		for c.worker != nil && time.tick_diff(time.tick_now(), switched_by) > 0 {
 			connection_test_feed(t, &rig)
 			time.sleep(15 * time.Millisecond)
 		}

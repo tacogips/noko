@@ -51,7 +51,7 @@ connection_test_account_start :: proc(t: ^testing.T, home, account_root, device_
 	deadline := time.tick_add(time.tick_now(), 8 * time.Second)
 	buf: [64]u8
 	used := 0
-	for used < len(buf) && time.tick_diff(time.tick_now(), deadline) < 0 {
+	for used < len(buf) && time.tick_diff(time.tick_now(), deadline) > 0 {
 		ready, available := os.pipe_has_data(reader_pipe)
 		if available != nil {break}
 		if !ready {time.sleep(5 * time.Millisecond); continue}
@@ -137,7 +137,7 @@ connection_test_peer_exchange :: proc(p: ^Connection_Test_Peer, socket: net.TCP_
 	buf: [1024]u8
 	defer mem.zero_explicit(&buf, size_of(buf))
 	used := 0
-	for used < len(buf) && time.tick_diff(time.tick_now(), deadline) < 0 {
+	for used < len(buf) && time.tick_diff(time.tick_now(), deadline) > 0 {
 		event := posix.pollfd{fd = fd, events = {.IN}}
 		polled := posix.poll(&event, 1, 20)
 		if polled == 0 {continue}
@@ -178,7 +178,7 @@ connection_test_peer_exchange :: proc(p: ^Connection_Test_Peer, socket: net.TCP_
 		}
 		held_until := time.tick_add(time.tick_now(), 6 * time.Second)
 		for intrinsics.atomic_load(&p.hold) && !intrinsics.atomic_load(&p.stopped) &&
-		    time.tick_diff(time.tick_now(), held_until) < 0 {time.sleep(15 * time.Millisecond)}
+		    time.tick_diff(time.tick_now(), held_until) > 0 {time.sleep(15 * time.Millisecond)}
 
 		status := "200 OK"
 		if intrinsics.atomic_load(&p.denied) {status, reply = "403 Forbidden", "{}"}
@@ -388,7 +388,7 @@ connection_test_post :: proc(t: ^testing.T, r: ^Connection_Test_Rig, op: Connect
 @(private)
 connection_test_wait :: proc(t: ^testing.T, r: ^Connection_Test_Rig, phase: Connection_Phase, duration := 12 * time.Second) -> (Connection_View, bool) {
 	deadline := time.tick_add(time.tick_now(), duration)
-	for time.tick_diff(time.tick_now(), deadline) < 0 {
+	for time.tick_diff(time.tick_now(), deadline) > 0 {
 		connection_test_feed(t, r)
 		c := r.reader.connections
 		view := connection_snapshot(c, connection_profile(&r.reader.last, &r.reader.target))
