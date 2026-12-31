@@ -250,7 +250,7 @@ connector_wrike_run :: proc(args: []string) -> (int, bool) {
 		if inspected != .Ok {return wrike_error("account unavailable", 3), true}
 		if selection.mode == .Account_Status {
 			login_hex: [32]u8
-			return help_write(fmt.tprintf("{\"state\":\"%s\",\"role\":\"%s\",\"host\":\"%s\",\"login\":\"%s\",\"generation\":%d}\n",
+			return help_write(fmt.tprintf("{{\"state\":\"%s\",\"role\":\"%s\",\"host\":\"%s\",\"login\":\"%s\",\"generation\":%d}}\n",
 				wrike_account_state(state), spec.role_name(binding.policy.role), binding.policy.host, wrike.hex(binding.auth.login[:], login_hex[:]),
 				binding.auth.generation)), true
 		}
@@ -302,7 +302,7 @@ wrike_account_state :: proc(state: auth.State) -> string {
 
 @(private = "file")
 wrike_print_generation :: proc(generation: u64) -> int {
-	return help_write(fmt.tprintf("{\"generation\":%d}\n", generation))
+	return help_write(fmt.tprintf("{{\"generation\":%d}}\n", generation))
 }
 
 @(private)
@@ -322,9 +322,9 @@ wrike_receipt_text :: proc(r: ^wrike.Receipt) -> string {
 	case .Already_Consumed: state = "already_consumed"
 	case .Stopped: state = "stopped"
 	}
-	if r.id_size == 0 {return fmt.tprintf("{\"state\":\"%s\"}\n", state)}
+	if r.id_size == 0 {return fmt.tprintf("{{\"state\":\"%s\"}}\n", state)}
 	if r.id_size < 0 || r.id_size > len(r.id) || !spec.identifier(string(r.id[:r.id_size])) {return ""}
-	return fmt.tprintf("{\"state\":\"%s\",\"id\":\"%s\"}\n", state, string(r.id[:r.id_size]))
+	return fmt.tprintf("{{\"state\":\"%s\",\"id\":\"%s\"}}\n", state, string(r.id[:r.id_size]))
 }
 
 @(private)

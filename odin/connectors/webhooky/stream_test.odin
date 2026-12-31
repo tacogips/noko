@@ -99,7 +99,7 @@ webhooky_verification_uses_original_frame_and_inclusive_clock :: proc(t: ^testin
 	now: i64 = 1_700_000_000
 	authority := "127.0.0.1:8443"
 	for profile in ([?]string{hook.PROFILE_SVIX, hook.PROFILE_TIMESTAMP_BODY}) {
-		registration := fmt.tprintf(`{"instance":"fixture","source":"relay","scope":"private","kind":"hook","profile":"%s","key":"AAECAwQFBgcICQoLDA0ODw=="}`, profile)
+		registration := fmt.tprintf(`{{"instance":"fixture","source":"relay","scope":"private","kind":"hook","profile":"%s","key":"AAECAwQFBgcICQoLDA0ODw=="}}`, profile)
 		reg, err := hook.decode_registration(transmute([]u8)registration, {"fixture", "relay", "private"}, a)
 		if !testing.expect_value(t, err, hook.Error.None) do return
 		defer hook.registration_wipe(&reg)
@@ -122,7 +122,7 @@ webhooky_verification_uses_original_frame_and_inclusive_clock :: proc(t: ^testin
 			{0, authority, "private", "hook", false, true, true, false, false, .Filtered},
 			{0, authority, "private", "hook", true, false, true, false, false, .Verified},
 		}) {
-			body := fmt.tprintf(`{"instance":"fixture","source":"relay","scope":"%s","kind":"%s","t":7,"fetched":%s,"payload":{"z":2,"a":1}}`,
+			body := fmt.tprintf(`{{"instance":"fixture","source":"relay","scope":"%s","kind":"%s","t":7,"fetched":%s,"payload":{{"z":2,"a":1}}}}`,
 				c.scope, c.kind, "true" if c.inner else "false")
 			record, read := relay_signed_case(&reg, now+c.skew, body, c.host, c.outer, c.change_body, c.omit_signature, a)
 			if !testing.expect_value(t, read, Record_Result.Record) do return

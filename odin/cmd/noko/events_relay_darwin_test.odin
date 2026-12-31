@@ -95,7 +95,7 @@ relay_fixture_stop :: proc(f: ^Relay_Fixture) {
 @(private = "file")
 relay_fixture_registration :: proc(t: ^testing.T, f: ^Relay_Fixture, d: ^evs.Remote_Descriptor,
                                     profile: string) -> bool {
-	registration := fmt.tprintf(`{"instance":"fixture","source":"relay","scope":"fixture-scope","kind":"hook","profile":"%s","key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}`, profile)
+	registration := fmt.tprintf(`{{"instance":"fixture","source":"relay","scope":"fixture-scope","kind":"hook","profile":"%s","key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}}`, profile)
 	digest := evs.digest_text(evs.digest_bytes(transmute([]u8)registration))
 	hex := evs.digest_text(ees_relay_registration_id("fixture", d^))
 	hash, err := strings.clone(string(digest[:]), virtual.arena_allocator(&f.arena))
