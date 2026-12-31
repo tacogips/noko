@@ -12,6 +12,13 @@ review :: proc(ctx: ^Context, access: Access, id: Intent_ID, proof: Proof_Source
 	}
 	auth := Authorization{point = .Reconcile, access = access, intent = id}
 	if !allowed(ctx, auth) {return 3, {out = {category = .Denied}}}
+	// Check ownership before creating a lock leaf. The locked path reads
+	// the preview again before using any authenticated coordinates.
+	preview, state := record_read(ctx, record_leaf(id, .Preview), .Preview)
+	if state == .Missing || (state == .Verified && (preview.id != id || !belongs(&preview, access))) {
+		return 3, {out = {category = .Denied}}
+	}
+	if state == .Invalid {return render_review(out, {out = {category = .Unknown, intent = id}})}
 	lock := submission_lock(ctx, id)
 	if lock < 0 {return render_review(out, {out = {category = .Unknown, intent = id}})}
 	result := review_locked(ctx, auth, proof)

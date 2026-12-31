@@ -70,6 +70,12 @@ inspect_upload :: proc(ctx: ^Context, access: Access, id: Intent_ID, user: rawpt
                        inspect: Upload_Inspection, allocator: mem.Allocator) -> bool {
 	auth := Authorization{point = .Status, access = access, intent = id}
 	if !instagram_upload(access) || id == {} || inspect == nil || !allowed(ctx, auth) {return false}
+	preview, state := record_read(ctx, record_leaf(id, .Preview), .Preview)
+	if state != .Verified || preview.id != id || !belongs(&preview, access) {return false}
+	// Every real claim is written with an existing submission lock.
+	// Keep failed inspection of an unused approval free of lock creation.
+	_, claimed := record_read(ctx, record_leaf(id, .Claim, 1), .Claim)
+	if claimed != .Verified {return false}
 	lock := submission_lock(ctx, id)
 	if lock < 0 {return false}
 	ok := inspect_upload_locked(ctx, auth, user, inspect, allocator)
