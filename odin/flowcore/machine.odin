@@ -44,8 +44,8 @@ Wave :: struct {
 	batch_start, batch_end: u32,
 	batch_open:             bool,
 	status:                 [MAX_ITEMS]Item,
-	dynamic_items:          bool, // dynamic_sched.odin; never uses batch_* or status
-	next, done:             u32, // linear dynamic waves only
+	dynamic_items:          bool, // linear dynamic waves never use batch_* or status
+	next, done:             u32, // linear waves (dynamic or refilling static)
 	dependencies, has_losses: bool,
 	failure_policy: Failure_Policy,
 	pending: u32,
@@ -67,6 +67,7 @@ Sched :: struct {
 	live_n:    u32,
 	joins:     u32, // joins made ready; never more than one per wave
 	has_final: bool,
+	refill_static: bool, // selected at creation by the static watch journal
 	dependencies: Dependency_History,
 }
 
@@ -180,6 +181,7 @@ sched_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 	w := &s.wave
 	if w.dependencies {return dependency_issue(s)}
 	if w.dynamic_items {return dynamic_issue(s)}
+	if s.refill_static {return static_refill_issue(s)}
 	if w.batch_open {
 		idx, found := lowest_pending(w)
 		if !found {
@@ -239,7 +241,7 @@ sched_settle_success :: proc "contextless" (s: ^Sched, t: Ticket, r: Route) -> b
 	}
 	w := &s.wave
 	if w.dependencies {return dependency_success(s, t)}
-	if w.dynamic_items {dynamic_settled(s, t); return true}
+	if w.dynamic_items || s.refill_static {dynamic_settled(s, t); return true}
 	sched_remove_live(s, t)
 	w.status[t.item] = .Done
 	if all_done(w) {

@@ -127,6 +127,7 @@ create :: proc(out: ^Workspace, plan: ^fc.Plan, header: Header) -> bool {
 	if header.dynamic_items != fc.plan_dynamic(plan) {return false}
 	scheduler, ok := fc.sched_init(plan, header.identity.run_id, header.limit)
 	if !ok {return false}
+	scheduler.refill_static = header.watch == .Normal
 	out^ = {header = header, revision = 1, last_ms = header.start_ms, scheduler = scheduler}
 	return true
 }

@@ -1,9 +1,7 @@
 package flowcore
 
-// The dynamic wave of the single-writer scheduler (design section 7). A free
-// slot takes the next item at once. Nothing here reads or writes the batch
-// fields or the eight status cells of a static wave.
-// proofs/DynamicWave.lean states the invariants of these three procedures.
+// Linear waves use the next index and the count of settled tickets.
+// proofs/DynamicWave.lean covers the dynamic wave (design section 7).
 
 // The dynamic form of settling a Fanout route. Zero items make the join ready at
 // once.
@@ -33,6 +31,29 @@ dynamic_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 		finish(s, .Step_Limit)
 		return {}, false
 	}
+	return linear_wave_issue(s)
+}
+
+// Static watch keeps the legacy funding rule for each contiguous group.
+// When the next group is affordable a free slot can start it while an earlier
+// index is live. Otherwise let earlier work settle before latching Step_Limit.
+@(private)
+static_refill_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
+	w := &s.wave
+	if w.next >= w.n || s.live_n >= w.c {return {}, false}
+	if w.next % w.c == 0 {
+		room := s.limit - s.used if s.used <= s.limit else 0
+		if room < min(w.c, w.n - w.next) {
+			if s.live_n == 0 {finish(s, .Step_Limit)}
+			return {}, false
+		}
+	}
+	return linear_wave_issue(s)
+}
+
+@(private)
+linear_wave_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
+	w := &s.wave
 	s.used += 1
 	t = Ticket{run_id = s.run_id, serial = s.used, step = w.worker, wave = w.id, item = w.next}
 	w.next += 1
