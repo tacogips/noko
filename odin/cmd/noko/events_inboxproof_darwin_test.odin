@@ -285,7 +285,7 @@ when NOKO_INBOXPROOF {
 	}
 
 	@(private = "file")
-	inboxproof_load_itf :: proc(t: ^testing.T, root: string, spec: Inboxproof_Trace, a: mem.Allocator) -> (int, bool) {
+	inboxproof_load_itf :: proc(t: ^testing.T, root: string, spec: Inboxproof_Trace, a: mem.Allocator, replay := false) -> (int, bool) {
 		path, err := strings.concatenate({root, "/", spec.relative}, a)
 		if !testing.expect(t, err == nil) do return 0, false
 		name, valid := inboxproof_path(path, a)
@@ -330,7 +330,53 @@ when NOKO_INBOXPROOF {
 			if !testing.expectf(t, index_err == nil && index == i, "%s row %d: invalid ITF index", spec.relative, i) do return 0, false
 			if decode := inboxproof_itf_row(state, spec.model, i); !testing.expectf(t, decode == nil, "%s row %d: %v", spec.relative, i, decode) do return 0, false
 		}
+		if replay {
+			switch spec.model {
+			case "reply":
+				if !inboxproof_replay_reply(t, spec.relative, &trace, a) do return 0, false
+			case "relay":
+				if !inboxproof_replay_relay(t, spec.relative, &trace, a) do return 0, false
+			case:
+				return 0, false
+			}
+		}
 		return len(trace.states), true
+	}
+
+	@(test)
+	inboxproof_replay :: proc(t: ^testing.T) {
+		root := ees_env("NOKO_INBOXPROOF_ITF")
+		mutant := ees_env("NOKO_INBOXPROOF_MUTANT")
+		target: string
+		switch mutant {
+		case "":
+		case "duplicate_send":  target = "reply/named/lost_run.itf.json"
+		case "early_promotion": target = "reply/named/prefix_run.itf.json"
+		case "dropped_pending": target = "relay/named/pending_run.itf.json"
+		case:
+			testing.expect(t, false, "unknown inboxproof mutant")
+			return
+		}
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
+		defer virtual.arena_destroy(&arena)
+		paths: [211]Inboxproof_Trace
+		if !inboxproof_inventory(t, root, &paths, virtual.arena_allocator(&arena)) do return
+		completed, rows := 0, 0
+		for spec in paths {
+			if target != "" && spec.relative != target do continue
+			scratch: virtual.Arena
+			if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) do return
+			defer virtual.arena_destroy(&scratch)
+			n, ok := inboxproof_load_itf(t, root, spec, virtual.arena_allocator(&scratch), true)
+			if !testing.expectf(t, ok, "inboxproof replay failed at %s", spec.relative) do return
+			completed += 1
+			rows += n
+			fmt.println("inboxproof replay", spec.relative, n)
+		}
+		if !testing.expectf(t, target == "", "inboxproof control survived: %s", mutant) do return
+		if !testing.expect_value(t, completed, len(paths)) do return
+		fmt.println("inboxproof replay complete", completed, rows)
 	}
 
 	// Preflight only. Its accounting is separate from any production replay.
