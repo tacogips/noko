@@ -70,7 +70,7 @@ theorem finish_cut {p : State} {i : Input} {c : Change}
 
 theorem post_owner_unobserved {p : State} {i : Input} {c : Change}
     (h : ¬ observesOwner i) : (post p i c).observed.owner = c.observed.owner := by
-  simp only [post, if_pos h]
+  simp only [post, ite_eq_left h]
 
 theorem post_owner_ordinary {p : State} {i : Input} {c : Change}
     (h : observesOwner i) (op : i.op ≠ "observeOwner") :
@@ -124,8 +124,8 @@ theorem rowAt_putRow_other {p : State} {h k : String} (row : String)
 theorem sample_frame (p : State) (i : Input) :
     sampleInvitationTime p i = { p with inviteAge := (sampleInvitationTime p i).inviteAge } := by
   by_cases h : ¬ samplesInvitation p i ∨ i.inviteTime = "clock_failure"
-  · simp only [sampleInvitationTime, if_pos h] <;> cases p <;> rfl
-  · simp only [sampleInvitationTime, if_neg h] <;> cases p <;> rfl
+  · simp only [sampleInvitationTime, ite_eq_left h] <;> cases p <;> rfl
+  · simp only [sampleInvitationTime, ite_eq_right h] <;> cases p <;> rfl
 
 theorem sample_I {p : State} {i : Input} (hp : I p) : I (sampleInvitationTime p i) := by
   rw [sample_frame p i]
@@ -321,11 +321,11 @@ private theorem loss_state (p : State) (hp : I p) : I (latchOwnerLoss p).after :
       simp [he, setOfList] at project
     have retired : I (retire (cancelWork p)) := retire_I cancelled nonempty
     -- Retirement changes only the slot, so the stopped update commutes with it.
-    simpa only [latchOwnerLoss, emit, if_pos project, retire] using
+    simpa only [latchOwnerLoss, emit, ite_eq_left project, retire] using
       (stop_I retired rfl rfl rfl (by simp [retire]) (by simp [retire]))
   · have phase : p.slot.phase ≠ "live" ∧ p.slot.phase ≠ "provisional" := by
       simpa [setOfList] using project
-    simpa only [latchOwnerLoss, emit, if_neg project] using
+    simpa only [latchOwnerLoss, emit, ite_eq_right project] using
       (stop_I cancelled rfl rfl rfl phase.2 phase.1)
 
 private theorem loss_events (w : Valuation) (result : w.result = "authority_lost")
@@ -360,7 +360,7 @@ theorem observed_pin_loss_cut {p : State} {i : Input} (hp : I p)
   have h : i.op = "observeOwner" ∧ i.rawClass ≠ "exact" := ⟨op, loss⟩
   apply finish_cut (c := latchOwnerLoss sampled)
   · rw [decide_pin (Or.inr op)]
-    simp only [pinDecision, if_pos h]
+    simp only [pinDecision, ite_eq_left h] <;> rfl
   · rw [← post_observeOwner_frame (latchOwnerLoss sampled) seen op]
     exact loss_ok (owner_I i.rawClass hp) seen
 
@@ -370,7 +370,7 @@ theorem ordinary_cut {p : State} {i : Input} (hp : I p)
     (next : ¬ (observesOwner i ∧ p.owner ≠ "exact") → Cut p i) : Cut p i := by
   by_cases loss : observesOwner i ∧ p.owner ≠ "exact"
   · exact finish_cut (c := latchOwnerLoss p)
-      (by simp only [AccountBinding.decide, if_neg notPin, if_pos loss])
+      (by simp only [AccountBinding.decide, ite_eq_right notPin, ite_eq_left loss])
       (loss_ok hp loss.1)
   · exact next loss
 
