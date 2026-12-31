@@ -109,7 +109,16 @@ frozen_oracle_rejections :: proc(t: ^testing.T) {
 	for &b in repeated do b = 'x'
 	repeated[len(repeated) - 1] = ' '
 	set_anchors := [3]string{" voice 1\n", " apple 1\n", " both 1\n"}
-	for fixture, i in FIXTURES {
+	fixtures := FIXTURES
+	apple, both := fixtures[1], fixtures[2]
+	// Compare independent literal path rows. The host metadata may differ.
+	testing.expect(t, apple.count == 10 && both.count == 14)
+	for i in 0 ..< 10 {
+		testing.expectf(t, apple.rows[i].member.path == both.rows[i].member.path,
+		                "apple/both: member path differs at row %d", i + 1)
+	}
+	testing.expect(t, both.rows[10].member.path == "libexec")
+	for fixture, i in fixtures {
 		for original in ORACLE_EDITS {
 			if original.only != .Invalid && fixture.selection != .Both && fixture.selection != original.only {
 				continue
@@ -126,7 +135,9 @@ frozen_oracle_rejections :: proc(t: ^testing.T) {
 		expect_edit(t, fixture, {"set_unknown", set_anchor, " neither 1\n", .Set, .Invalid})
 		expect_edit(t, fixture, {"set before protocol", set_anchor, " - 0\n", .Set, .Invalid})
 		other_set := " both 1\n" if fixture.selection != .Both else " voice 1\n"
-		expect_edit(t, fixture, {"set_membership_mismatch", set_anchor, other_set, .Path, .Invalid})
+		// Apple to Both exhausts the member prefix before libexec.
+		want: companion.Decode_Status = .Missing if fixture.selection == .Apple else .Path
+		expect_edit(t, fixture, {"set_membership_mismatch", set_anchor, other_set, want, .Invalid})
 
 		bin_start := strings.index(fixture.raw, BIN_ROW)
 		if !testing.expect(t, bin_start >= 0) do continue
