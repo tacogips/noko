@@ -43,7 +43,8 @@ public_workflow_adapter :: proc(cfg: ^Public_Workflow_Config) -> rh.Native_Adapt
 	connector, ready := rh.google_service_adapter(&cfg.connector_boundary)
 	if ready {cfg.connector = connector}
 	return {
-		version = fp.PUBLIC_NATIVE_VERSION, gmail = gmail_workflow_adapter(), ctx = cfg, identity = public_workflow_identity,
+		version = fp.PUBLIC_NATIVE_VERSION, gmail = gmail_workflow_adapter(),
+		services = service_workflow_adapter(), ctx = cfg, identity = public_workflow_identity,
 		run = public_workflow_run, cancel = public_workflow_cancel, connector_approval = connector_native_approval,
 	}
 }
@@ -62,7 +63,11 @@ public_workflow_config_release :: proc(cfg: ^Public_Workflow_Config) {
 public_workflow_identity :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> (id: [32]u8, ok: bool) {
 	cfg := (^Public_Workflow_Config)(ctx)
 	if cfg == nil {return {}, false}
-	if fp.gmail_operation(op) {return {}, false}
+	if fp.gmail_operation(op) || fp.native_service_operation(op) {return {}, false}
+	switch _ in view {
+	case fp.Wrike_View, fp.Resend_View, fp.DocumentOCR_View, fp.Gmail_View: return {}, false
+	case fp.Public_Search_View, fp.Public_Page_View, fp.Home_View, fp.Google_Service_View:
+	}
 	if _, typed := view.(fp.Google_Service_View); typed {
 		if op != .Google_Service || cfg.connector.identity == nil {return {}, false}
 		return cfg.connector.identity(cfg.connector.ctx, op, view)
@@ -131,12 +136,14 @@ public_workflow_host :: proc(ctx: rawptr, host: string) -> bool {
 
 @(private)
 public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a: mem.Allocator) -> (int, rh.Native_Result) {
+	if job == nil || job.grant == nil || job.grant.service != nil ||
+	   fp.native_service_operation(job.op) || job.live == nil || job.cancel == nil {return 0, .Refused}
 	rights := public.Authority{job, public_workflow_live, public_workflow_host, (^transport.Cancel)(job.cancel), job.deadline}
 	cfg := (^Public_Workflow_Config)(ctx)
 	n: int
 	code: public.Result
 	switch view in job.view {
-	case fp.Gmail_View:
+	case fp.Gmail_View, fp.Wrike_View, fp.Resend_View, fp.DocumentOCR_View:
 		return 0, .Refused
 	case fp.Google_Service_View:
 		if cfg == nil || cfg.connector.run == nil {return 0, .Refused}

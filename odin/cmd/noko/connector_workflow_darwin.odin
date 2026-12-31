@@ -93,7 +93,7 @@ connector_native_identity :: proc(view: fp.Google_Service_View, expected: policy
 @(private)
 connector_native_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a: mem.Allocator) -> (int, rh.Native_Result) {
 	view, typed := job.view.(fp.Google_Service_View)
-	if !typed || job.op != .Google_Service || job.grant == nil || view.version != spec.VERSION ||
+	if !typed || job.op != .Google_Service || job.grant == nil || job.grant.service != nil || view.version != spec.VERSION ||
 	   job.grant.connector != view.operation || job.grant.account != view.account ||
 	   job.cancel == nil || job.live == nil || !job.live(job.live_ctx) {return 0, .Refused}
 	row := spec.get(view.operation)
@@ -193,7 +193,7 @@ connector_workflow_plan :: proc(input: ^spec.Selection) -> int {
 @(private)
 connector_native_approval :: proc(view: fp.Google_Service_View, grant: ^rh.Native_Grant, pinned: rh.Native_Connector_Preview,
                                   fresh: bool) -> ([32]u8, bool) {
-	if grant == nil || view.operation != grant.connector || view.account != grant.account ||
+	if grant == nil || grant.service != nil || view.operation != grant.connector || view.account != grant.account ||
 	   view.version != spec.VERSION || !spec.get(view.operation).mutation {return {}, false}
 	id: intent.ID
 	confirmation: intent.Digest
