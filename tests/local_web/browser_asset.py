@@ -269,10 +269,11 @@ def negative_controls():
 
     def rejects(expected, action, *args):
         nonlocal count
+        expected_messages = (expected,) if isinstance(expected, str) else expected
         try:
             action(*args)
         except ValueError as error:
-            require(str(error) == expected, f"control expected {expected!r}, got {str(error)!r}")
+            require(str(error) in expected_messages, f"control expected {expected!r}, got {str(error)!r}")
             count += 1
         else:
             raise ValueError(f"control accepted invalid input: {expected}")
@@ -327,7 +328,8 @@ def negative_controls():
     invalid(pairs, output=packed + b"<style>p{color:red}</style>\n")
     invalid(pairs, output=packed.replace(b"<script>", b"<script type=text/javascript>"))
     invalid(pairs, output=packed.replace(b"</script>", b"</SCRIPT>"))
-    invalid("packed browser: unexpected HTML element",
+    # HTMLParser can report the nested style as an opening tag or as title text.
+    invalid(("packed browser: unexpected HTML element", "packed browser: malformed or ambiguous HTML text"),
             output=packed.replace(b"<title>Noko</title>", b"<title><style>p{}</style></title>").replace(
                 b"<style>body {color:black}</style>", b""))
     for tag in (b'<img src="https://example.invalid">', b'<base href="/">', b'<link rel=stylesheet href=x>'):
