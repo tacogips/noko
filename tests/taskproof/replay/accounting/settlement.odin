@@ -15,7 +15,7 @@ clearance :: proc(c: ^Cursor, out: ^Fields, arena: mem.Allocator) -> bool {
 	for &gate in required {
 		row := take(c, 2) or_return
 		if row[0] == 0 || row[1] == 0 {return false}
-		raw := formatted(arena, `{"id":"%d","stepId":"%d","required":true}`, row[0], row[1]) or_return
+		raw := formatted(arena, `{{"id":"%d","stepId":"%d","required":true}}`, row[0], row[1]) or_return
 		gate = tc.json_parse(raw, arena) or_return
 	}
 	rows := read_judgments(c, arena) or_return

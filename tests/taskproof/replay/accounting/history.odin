@@ -28,11 +28,11 @@ read_judgments :: proc(c: ^Cursor, arena: mem.Allocator) -> (value_out: []Judgme
 gate_json :: proc(row: Judgment, arena: mem.Allocator) -> (value_out: tc.Json, ok: bool) {
 	findings, note := "", ""
 	if row.finding != 0 {
-		findings = formatted(arena, `{"id":"%d","severity":"high","message":"fixture"}`, row.finding) or_return
+		findings = formatted(arena, `{{"id":"%d","severity":"high","message":"fixture"}}`, row.finding) or_return
 	} else if row.verdict == 1 || row.verdict == 2 {
 		note = formatted(arena, `"%s"`, tc.BLOCKING_IDENTITIES_NOTE) or_return
 	}
-	raw := formatted(arena, `{"gateId":"%d","stepId":"%d","stepExecutionId":"%d","decision":"%s","severityCounts":{"high":%d,"medium":0,"low":0},"blockingFindings":[%s],"residualRisks":[],"diagnostics":[%s]}`,
+	raw := formatted(arena, `{{"gateId":"%d","stepId":"%d","stepExecutionId":"%d","decision":"%s","severityCounts":{{"high":%d,"medium":0,"low":0}},"blockingFindings":[%s],"residualRisks":[],"diagnostics":[%s]}}`,
 		row.gate, row.step, row.execution, VERDICTS[row.verdict], int(findings != ""), findings, note) or_return
 	return tc.json_parse(raw, arena)
 }
@@ -79,8 +79,8 @@ root_json :: proc(id, step: u64, completed, output, met: bool, arena: mem.Alloca
 	if id != 0 {id_text = formatted(arena, "%d", id) or_return}
 	if step != 0 {step_text = formatted(arena, "%d", step) or_return}
 	value := "null"
-	if output {value = formatted(arena, `{"loopGate":{"acceptance":{"met":%t}}}`, met) or_return}
-	raw := formatted(arena, `{"executionId":"%s","stepId":"%s","status":"%s","acceptedOutput":%s}`,
+	if output {value = formatted(arena, `{{"loopGate":{{"acceptance":{{"met":%t}}}}}}`, met) or_return}
+	raw := formatted(arena, `{{"executionId":"%s","stepId":"%s","status":"%s","acceptedOutput":%s}}`,
 		id_text, step_text, status, value) or_return
 	return tc.json_parse(raw, arena)
 }
@@ -136,7 +136,7 @@ convergence_task :: proc(visits, rounds: tc.Policy_Limit, arena: mem.Allocator) 
 	visit_limit, round_limit := "null", "null"
 	if visits.enabled {visit_limit = formatted(arena, "%d", visits.limit) or_return}
 	if rounds.enabled {round_limit = formatted(arena, "%d", rounds.limit) or_return}
-	raw := formatted(arena, `{"guard":{"onViolation":"warn","convergence":{"maxGateVisits":%s,"maxRepeatedFindingRounds":%s}}}`, visit_limit, round_limit) or_return
+	raw := formatted(arena, `{{"guard":{{"onViolation":"warn","convergence":{{"maxGateVisits":%s,"maxRepeatedFindingRounds":%s}}}}}}`, visit_limit, round_limit) or_return
 	return tc.json_parse(raw, arena)
 }
 

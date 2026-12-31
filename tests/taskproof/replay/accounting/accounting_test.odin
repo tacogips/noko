@@ -49,3 +49,23 @@ abstract_projection_transitions :: proc(t: ^testing.T) {
 	input[1] = 0
 	testing.expect_value(t, check_vector("projection-denial", {1, input, unchanged}), 0)
 }
+
+@(test)
+native_accounting_numeric_boundaries :: proc(t: ^testing.T) {
+	min_magnitude :: u64(max(i64)) + 1
+	largest :: max(u64)
+	// Admission must refuse the minimum signed fence and preserve both counters.
+	admit := []u64{1, 0, u64(max(i64)) - 2, 1, min_magnitude, 1, 1}
+	testing.expect_value(t, check_vector("minimum-fence", {1, admit, {3, 0, u64(max(i64)) - 2, 1, min_magnitude}}), 0)
+
+	// Binding a gate to a completed execution preserves all 64 bits of its IDs.
+	clear := []u64{4, 1, 1, 1, largest, 1, 1, largest, 1, largest, 0, 0,
+		1, largest, 1, 1, 1, 1}
+	testing.expect_value(t, check_vector("maximum-clearance-ids", {1, clear, {1}}), 0)
+
+	// Same-code violations are ordered numerically and duplicate pairs collapse.
+	project := []u64{5, 2, 0, 0, 1, 1, 0, 0, 0,
+		4, 3, largest, 3, 10, 3, 2, 3, largest, 0}
+	expected := []u64{2, 0, 0, 3, 3, 2, 3, 10, 3, largest, 0}
+	testing.expect_value(t, check_vector("maximum-projection-id", {1, project, expected}), 0)
+}

@@ -64,9 +64,9 @@ costs_of :: proc(c: ^Cursor, execution: bool, arena: mem.Allocator) -> (value_ou
 		if f[0] != 0 {id = formatted(arena, "%d", f[0]) or_return}
 		raw: string
 		if p.enabled {
-			raw = formatted(arena, `{"%s":"%s","%s":%d}`, id_key, id, value_key, p.limit) or_return
+			raw = formatted(arena, `{{"%s":"%s","%s":%d}}`, id_key, id, value_key, p.limit) or_return
 		} else {
-			raw = formatted(arena, `{"%s":"%s"}`, id_key, id) or_return
+			raw = formatted(arena, `{{"%s":"%s"}}`, id_key, id) or_return
 		}
 		row = tc.json_parse(raw, arena) or_return
 	}
@@ -116,7 +116,7 @@ attempts :: proc(c: ^Cursor, out: ^Fields, arena: mem.Allocator) -> bool {
 	if f[1] > 1 || f[2] > 1 {return false}
 	limit := optional(f[4], f[5]) or_return
 	status := "failed" if f[1] == 1 else "completed"
-	outcome := tc.json_parse(formatted(arena, `{"sessionStatus":"%s"}`, status) or_return, arena) or_return
+	outcome := tc.json_parse(formatted(arena, `{{"sessionStatus":"%s"}}`, status) or_return, arena) or_return
 	input := tc.Acceptance_Input{
 		task_id = TASK, outcome = outcome, prior_count = {f[2] == 1, f[3]},
 		current = {loaded = true, status = status, failure_kind = "adapterFailure"},
@@ -175,10 +175,10 @@ proposals :: proc(c: ^Cursor, out: ^Fields, arena: mem.Allocator) -> bool {
 			switch row[0] {
 			case 0, 1:
 				kind := `"kind":"proposeWorkflowChange","proposal":{}` if row[0] == 0 else `"kind":"accept"`
-				raw = formatted(arena, `{"id":"%s","task_id":"%s","attempt_id":"%s","producer":"human","kind":{%s},"reason":"fixture","caused_by":[],"created_at":"now"}`,
+				raw = formatted(arena, `{{"id":"%s","task_id":"%s","attempt_id":"%s","producer":"human","kind":{{%s}},"reason":"fixture","caused_by":[],"created_at":"now"}}`,
 					id, TASK, attempt, kind) or_return
 			case 2, 3:
-				raw = formatted(arena, `{"id":"%s","task_id":"%s","attempt_id":"%s","producer":"runner","kind":{"kind":"start"},"created_at":"now"}`,
+				raw = formatted(arena, `{{"id":"%s","task_id":"%s","attempt_id":"%s","producer":"runner","kind":{{"kind":"start"}},"created_at":"now"}}`,
 					id, TASK, attempt) or_return
 				session := "session-prior" if partition == 0 else "session-current"
 				bound_session := session if row[0] == 2 else "foreign"
@@ -198,6 +198,7 @@ proposals :: proc(c: ^Cursor, out: ^Fields, arena: mem.Allocator) -> bool {
 }
 
 // Format fixed fixture templates with bounded scalar substitutions.
+// Odin fmt reserves braces for placeholders. Double literal JSON braces.
 @(private)
 formatted :: proc(arena: mem.Allocator, format: string, args: ..any) -> (value_out: string, ok: bool) {
 	buffer: [1024]byte
@@ -209,7 +210,7 @@ formatted :: proc(arena: mem.Allocator, format: string, args: ..any) -> (value_o
 
 @(private)
 task_budget :: proc(key: string, limit: u64, retry: bool, arena: mem.Allocator) -> (value_out: tc.Json, ok: bool) {
-	raw := formatted(arena, `{"guard":{"onViolation":"warn","budget":{"%s":%d}},"director":{"deterministic":{"rerunOnAdapterFailure":%t}}}`, key, limit, retry) or_return
+	raw := formatted(arena, `{{"guard":{{"onViolation":"warn","budget":{{"%s":%d}}}},"director":{{"deterministic":{{"rerunOnAdapterFailure":%t}}}}}}`, key, limit, retry) or_return
 	return tc.json_parse(raw, arena)
 }
 
