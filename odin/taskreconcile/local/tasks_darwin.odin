@@ -128,9 +128,15 @@ Task_Row :: struct {
 @(private)
 task_row :: proc(db: ^Db, id: string) -> (row: Task_Row, found, ok: bool) {
 	stmt := prepare(db, "SELECT version,fence,state,payload_json,COALESCE(json_extract(payload_json,'$.id') IS id AND json_extract(payload_json,'$.version') IS version AND json_extract(payload_json,'$.fence') IS fence AND json_extract(payload_json,'$.state') IS state,0) FROM work_tasks WHERE id=?1", {id}) or_return
-	defer _ = sqlite3_finalize(stmt)
+	finalized := false
+	defer if !finalized {_ = sqlite3_finalize(stmt)}
 	rc := sqlite3_step(stmt)
-	if rc == STEP_DONE {return {}, false, true}
+	if rc == STEP_DONE {
+		close := sqlite3_finalize(stmt)
+		finalized = true
+		if close != 0 {db_note(db)}
+		return {}, false, close == 0
+	}
 	if rc != STEP_ROW {
 		db_note(db)
 		return
@@ -141,6 +147,11 @@ task_row :: proc(db: ^Db, id: string) -> (row: Task_Row, found, ok: bool) {
 	row.payload = column_string(db, stmt, 3) or_return
 	agrees := column_integer(stmt, 4) or_return
 	row.consistent = agrees == 1
+	done := sqlite3_step(stmt)
+	close := sqlite3_finalize(stmt)
+	finalized = true
+	if close != 0 || (done != STEP_DONE && done != STEP_ROW) {db_note(db)}
+	if close != 0 || done != STEP_DONE {return {}, false, false}
 	return row, true, true
 }
 
@@ -153,10 +164,16 @@ Attempt_Row :: struct {
 
 @(private)
 latest_attempt :: proc(db: ^Db, task: string) -> (row: Attempt_Row, found, ok: bool) {
-	stmt := prepare(db, "SELECT attempt_id,session_id,state,payload_json,generation,COALESCE(superseded_by_fence,-1),COALESCE(launch_phase,'') FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1", {task}) or_return
-	defer _ = sqlite3_finalize(stmt)
+	stmt := prepare(db, "SELECT attempt_id,session_id,state,payload_json,generation,COALESCE(superseded_by_fence,-1),COALESCE(launch_phase,'') FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC,attempt_id DESC LIMIT 1", {task}) or_return
+	finalized := false
+	defer if !finalized {_ = sqlite3_finalize(stmt)}
 	rc := sqlite3_step(stmt)
-	if rc == STEP_DONE {return {}, false, true}
+	if rc == STEP_DONE {
+		close := sqlite3_finalize(stmt)
+		finalized = true
+		if close != 0 {db_note(db)}
+		return {}, false, close == 0
+	}
 	if rc != STEP_ROW {
 		db_note(db)
 		return
@@ -168,6 +185,11 @@ latest_attempt :: proc(db: ^Db, task: string) -> (row: Attempt_Row, found, ok: b
 	row.generation = column_integer(stmt, 4) or_return
 	row.superseded_by_fence = column_integer(stmt, 5) or_return
 	row.launch_phase = column_string(db, stmt, 6) or_return
+	done := sqlite3_step(stmt)
+	close := sqlite3_finalize(stmt)
+	finalized = true
+	if close != 0 || (done != STEP_DONE && done != STEP_ROW) {db_note(db)}
+	if close != 0 || done != STEP_DONE {return {}, false, false}
 	return row, true, true
 }
 
@@ -176,7 +198,7 @@ latest_attempt :: proc(db: ^Db, task: string) -> (row: Attempt_Row, found, ok: b
 // has no finding. Anything else is left for `decide --accept`, which evaluates
 // the recorded evidence.
 @(private)
-accept_clear :: proc(db: ^Db, task: string, row: ^Task_Row, attempt: ^Attempt_Row) -> (admitted, ok: bool) {
+plain_accept_clear :: proc(db: ^Db, task: string, row: ^Task_Row, attempt: ^Attempt_Row) -> (admitted, ok: bool) {
 	plain := one_integer(db, `SELECT COALESCE(json_array_length(?1,'$.completion.gates'),0)=0 AND COALESCE(json_array_length(?1,'$.completion.verification'),0)=0 AND COALESCE(json_array_length(?1,'$.completion.acceptance'),0)=0 AND json_extract(?1,'$.guard.budget') IS NULL AND json_extract(?1,'$.guard.convergence') IS NULL AND json_extract(?1,'$.guard.inactivity') IS NULL AND COALESCE(json_extract(?2,'$.outcome.sessionStatus')='completed',0)`, {row.payload, attempt.payload}) or_return
 	findings := has_table(db, "work_findings") or_return
 	if findings {

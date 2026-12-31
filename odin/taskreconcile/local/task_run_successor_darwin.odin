@@ -254,7 +254,7 @@ write_successor_transfer :: proc(w: ^Writer, request: Run_Request, owner: Run_Ow
 successor_completion_allowed :: proc(db: ^Db, row: Task_Row, task: string) -> (allowed: bool, ok: bool) {
 	observed := row
 	completed := Attempt_Row{payload = `{"outcome":{"sessionStatus":"completed"}}`}
-	clear := accept_clear(db, task, &observed, &completed) or_return
+	clear := plain_accept_clear(db, task, &observed, &completed) or_return
 	automatic := one_integer(db, `SELECT COALESCE(json_type(?1,'$.completion'),'null') IN ('object','null')
 		AND COALESCE(json_type(?1,'$.completion.requiresHumanAccept'),'null') IN ('false','null')
 		AND COALESCE(json_type(?1,'$.completion.gates'),'null') IN ('array','null')

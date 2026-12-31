@@ -147,47 +147,63 @@ column_integer :: proc(stmt: rawptr, col: i32) -> (value: i64, ok: bool) {
 
 // Exactly one TEXT value.
 @(private)
-one_text :: proc(db: ^Db, sql: cstring, args: []Arg = nil) -> (value: string, ok: bool) {
+one_text :: proc(db: ^Db, sql: cstring, args: []Arg = nil) -> (out_result: string, success: bool) {
 	stmt := prepare(db, sql, args) or_return
-	defer _ = sqlite3_finalize(stmt)
+	finalized := false
+	defer if !finalized {_ = sqlite3_finalize(stmt)}
 	rc := sqlite3_step(stmt)
 	if rc != STEP_ROW {
 		if rc != STEP_DONE {db_note(db)}
 		return "", false
 	}
-	value = column_string(db, stmt, 0) or_return
-	return value, sqlite3_step(stmt) == STEP_DONE
+	value := column_string(db, stmt, 0) or_return
+	rc = sqlite3_step(stmt)
+	close := sqlite3_finalize(stmt)
+	finalized = true
+	if close != 0 || (rc != STEP_DONE && rc != STEP_ROW) {db_note(db)}
+	if close != 0 || rc != STEP_DONE {return "", false}
+	return value, true
 }
 
 @(private)
-one_integer :: proc(db: ^Db, sql: cstring, args: []Arg = nil) -> (value: i64, ok: bool) {
+one_integer :: proc(db: ^Db, sql: cstring, args: []Arg = nil) -> (out_result: i64, success: bool) {
 	stmt := prepare(db, sql, args) or_return
-	defer _ = sqlite3_finalize(stmt)
+	finalized := false
+	defer if !finalized {_ = sqlite3_finalize(stmt)}
 	rc := sqlite3_step(stmt)
 	if rc != STEP_ROW {
 		if rc != STEP_DONE {db_note(db)}
 		return 0, false
 	}
-	value = column_integer(stmt, 0) or_return
-	return value, sqlite3_step(stmt) == STEP_DONE
+	value := column_integer(stmt, 0) or_return
+	rc = sqlite3_step(stmt)
+	close := sqlite3_finalize(stmt)
+	finalized = true
+	if close != 0 || (rc != STEP_DONE && rc != STEP_ROW) {db_note(db)}
+	if close != 0 || rc != STEP_DONE {return 0, false}
+	return value, true
 }
 
 // The first column of every row, all TEXT.
 @(private)
-text_rows :: proc(db: ^Db, sql: cstring, args: []Arg = nil) -> (rows: []string, ok: bool) {
+text_rows :: proc(db: ^Db, sql: cstring, args: []Arg = nil, limit := max(int)) -> (out_result: []string, success: bool) {
 	stmt := prepare(db, sql, args) or_return
-	defer _ = sqlite3_finalize(stmt)
-	list := make([dynamic]string, db.allocator)
+	finalized := false
+	defer if !finalized {_ = sqlite3_finalize(stmt)}
+	list, allocation := make([dynamic]string, db.allocator)
+	if allocation != nil {return nil, false}
 	for {
 		rc := sqlite3_step(stmt)
-		if rc == STEP_DONE {return list[:], true}
-		if rc != STEP_ROW {
-			db_note(db)
-			return nil, false
-		}
+		if rc == STEP_DONE {break}
+		if rc != STEP_ROW {db_note(db); return nil, false}
+		if len(list) >= limit {return nil, false}
 		value := column_string(db, stmt, 0) or_return
-		if _, err := append(&list, value); err != nil {return nil, false}
+		if count, err := append(&list, value); count != 1 || err != nil {return nil, false}
 	}
+	close := sqlite3_finalize(stmt)
+	finalized = true
+	if close != 0 {db_note(db); return nil, false}
+	return list[:], true
 }
 
 @(private)

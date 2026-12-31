@@ -124,50 +124,70 @@ witness_of :: proc(db: ^Db, payloads: []string) -> string {
 }
 
 @(private)
-load_session :: proc(db: ^Db, id: string) -> (out: Session, ok: bool) {
-	stmt := prepare(db, `SELECT json_extract(header_json,'$.sessionId'), json_extract(header_json,'$.rootSessionId'), json_extract(header_json,'$.status'), json_extract(header_json,'$.updatedAt'), json_extract(header_json,'$._rielaExecutionWitness'), json_extract(header_json,'$._rielaExecutionCount') FROM workflow_runtime_snapshots WHERE session_id=?1`, {id}) or_return
-	defer _ = sqlite3_finalize(stmt)
+load_session :: proc(db: ^Db, id: string, max_executions := max(int)) -> (out_result: Session, success: bool) {
+	stmt := prepare(db, `SELECT json_extract(header_json,'$.sessionId'),json_extract(header_json,'$.rootSessionId'),
+		json_extract(header_json,'$.status'),json_extract(header_json,'$.updatedAt'),
+		json_extract(header_json,'$._rielaExecutionWitness'),json_extract(header_json,'$._rielaExecutionCount')
+		FROM workflow_runtime_snapshots WHERE session_id=?1 AND root_session_id IS json_extract(header_json,'$.rootSessionId')`, {id}) or_return
+	header_finalized := false
+	defer if !header_finalized {_ = sqlite3_finalize(stmt)}
 	if rc := sqlite3_step(stmt); rc != STEP_ROW {
 		if rc != STEP_DONE {db_note(db)}
-		return
+		return {}, false
 	}
-	stored :=column_string(db, stmt, 0) or_return
-	out.root = column_string(db, stmt, 1) or_return
-	out.status = column_string(db, stmt, 2) or_return
-	updated := column_string(db, stmt, 3) or_return
+	stored := column_string(db, stmt, 0) or_return
+	root := column_string(db, stmt, 1) or_return
+	status := column_string(db, stmt, 2) or_return
+	stamp := column_string(db, stmt, 3) or_return
 	witness := column_string(db, stmt, 4) or_return
 	count := column_integer(stmt, 5) or_return
-	if len(witness) != 64 || stored != id {return}
-	switch out.status {
+	if rc := sqlite3_step(stmt); rc != STEP_DONE {
+		if rc != STEP_ROW {db_note(db)}
+		return {}, false
+	}
+	header_status := sqlite3_finalize(stmt)
+	header_finalized = true
+	if header_status != 0 {db_note(db); return {}, false}
+	if len(witness) != 64 || stored != id || count < 0 || count > i64(max_executions) {return {}, false}
+	switch status {
 	case "created", "running", "suspended", "completed", "failed", "cancelled":
 	case:
-		return
+		return {}, false
 	}
-	out.updated = tr.parse_rfc3339(updated) or_return
+	updated := tr.parse_rfc3339(stamp) or_return
+	actual := one_integer(db, "SELECT count(*) FROM workflow_runtime_executions WHERE session_id=?1", {id}) or_return
+	if actual != count {return {}, false}
 
-	rows := prepare(db, "SELECT e.ordinal,e.payload_sha256,CAST(p.payload AS TEXT) FROM workflow_runtime_executions e LEFT JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256 WHERE e.session_id=?1 ORDER BY e.ordinal", {id}) or_return
-	defer _ = sqlite3_finalize(rows)
-	payloads, payload_allocation := make([dynamic]string, db.allocator)
-	digests, digest_allocation := make([dynamic]string, db.allocator)
-	if payload_allocation != nil || digest_allocation != nil {return}
-	for {
+	rows := prepare(db, `SELECT e.ordinal,e.payload_sha256,CAST(p.payload AS TEXT) FROM workflow_runtime_executions e
+		LEFT JOIN workflow_runtime_payloads p ON p.root_session_id=e.root_session_id AND p.sha256=e.payload_sha256
+		WHERE e.session_id=?1 AND e.root_session_id=?2 ORDER BY e.ordinal`, {id, root}) or_return
+	rows_finalized := false
+	defer if !rows_finalized {_ = sqlite3_finalize(rows)}
+	payloads, payload_allocation := make([]string, int(count), db.allocator)
+	digests, digest_allocation := make([]string, int(count), db.allocator)
+	if payload_allocation != nil || digest_allocation != nil {return {}, false}
+	for i in 0 ..< int(count) {
 		rc := sqlite3_step(rows)
-		if rc == STEP_DONE {break}
 		if rc != STEP_ROW {
-			db_note(db)
-			return
+			if rc != STEP_DONE {db_note(db)}
+			return {}, false
 		}
 		ordinal := column_integer(rows, 0) or_return
 		digest := column_string(db, rows, 1) or_return
 		payload := column_string(db, rows, 2) or_return
-		if ordinal != i64(len(payloads)) || len(digest) != 64 || digest_hex(db, payload) != digest {return}
-		if valid := one_integer(db, "SELECT json_valid(?1)", {payload}) or_return; valid != 1 {return}
-		if n, err := append(&payloads, payload); n != 1 || err != nil {return}
-		if n, err := append(&digests, digest); n != 1 || err != nil {return}
+		if ordinal != i64(i) || len(digest) != 64 || digest_hex(db, payload) != digest {return {}, false}
+		if valid := one_integer(db, "SELECT json_valid(?1)", {payload}) or_return; valid != 1 {return {}, false}
+		payloads[i], digests[i] = payload, digest
 	}
-	out.payloads, out.digests = payloads[:], digests[:]
-	if count != i64(len(payloads)) || witness_of(db, out.payloads) != witness {return}
-	return out, true
+	if rc := sqlite3_step(rows); rc != STEP_DONE {
+		if rc != STEP_ROW {db_note(db)}
+		return {}, false
+	}
+	rows_status := sqlite3_finalize(rows)
+	rows_finalized = true
+	if rows_status != 0 {db_note(db); return {}, false}
+	if witness_of(db, payloads) != witness {return {}, false}
+	return {root = root, status = status, updated = updated, payloads = payloads, digests = digests}, true
 }
 
 // Writes the terminal header and retires what a terminal save retires.
@@ -244,25 +264,29 @@ cancel_child :: proc(db: ^Db, id: string, session: ^Session, now: tr.Instant) ->
 end_descendants :: proc(db: ^Db, root: string, now: tr.Instant) -> bool {
 	waves := has_table(db, "workflow_local_fanout_waves") or_return
 	rooted := text_rows(db, "SELECT session_id FROM workflow_runtime_snapshots WHERE root_session_id=?1 AND session_id<>?1 ORDER BY session_id", {root}) or_return
-	seen := make(map[string]bool, 16, db.allocator)
-	seen[root] = true
-	pending := make([dynamic]string, db.allocator)
-	append(&pending, root)
+	seen, seen_error := make(map[string]bool, 16, db.allocator)
+	pending, pending_error := make([dynamic]string, db.allocator)
+	if seen_error != nil || pending_error != nil {return false}
+	if _, err := map_insert(&seen, root, true); err != nil {return false}
+	if count, err := append(&pending, root); count != 1 || err != nil {return false}
 	for len(pending) > 0 {
 		parent := pop(&pending)
-		children := make([dynamic]string, db.allocator)
+		children, allocation := make([dynamic]string, db.allocator)
+		if allocation != nil {return false}
 		parented := text_rows(db, "SELECT session_id FROM workflow_runtime_snapshots WHERE parent_session_id=?1 ORDER BY session_id", {parent}) or_return
-		append(&children, ..parented)
-		if parent == root {append(&children, ..rooted)}
+		if count, err := append(&children, ..parented); count != len(parented) || err != nil {return false}
+		if parent == root {
+			if _, err := append(&children, ..rooted); err != nil {return false}
+		}
 		if waves {
 			branches := text_rows(db, "SELECT json_extract(b.value,'$.reservation.childSessionId') FROM workflow_local_fanout_waves w, json_each(w.wave_json,'$.branches') b WHERE w.parent_session_id=?1 ORDER BY w.rowid, b.key", {parent}) or_return
-			append(&children, ..branches)
+			if _, err := append(&children, ..branches); err != nil {return false}
 		}
 		for id in children {
 			if id in seen {continue}
 			// seen also holds the root itself.
 			if len(seen) > MAX_DESCENDANTS {return false}
-			seen[id] = true
+			if _, err := map_insert(&seen, id, true); err != nil {return false}
 			admitted := one_integer(db, "SELECT count(*) FROM workflow_runtime_snapshots WHERE session_id=?1", {id}) or_return
 			if admitted == 0 {continue}
 			child := load_session(db, id) or_return
@@ -272,7 +296,7 @@ end_descendants :: proc(db: ^Db, root: string, now: tr.Instant) -> bool {
 				cancel_child(db, id, &child, now) or_return
 			}
 			release_claims(db, id) or_return
-			append(&pending, id)
+			if _, err := append(&pending, id); err != nil {return false}
 		}
 	}
 	return true
@@ -289,11 +313,28 @@ reconcile_fenced :: proc(db: ^Db, task, session, state: string) -> bool {
 // The outcome of one ended session with its costs, one entry per execution.
 @(private)
 outcome_of :: proc(db: ^Db, payloads: []string, status, failure_json: string) -> (outcome: string, ok: bool) {
-	costs := "[]"
-	for payload in payloads {
-		costs = one_text(db, "SELECT json_insert(?1,'$[#]',json_patch('{}',json_object('stepExecutionId',json_extract(?2,'$.executionId'),'backend',json_extract(?2,'$.backend'),'totalTokens',CASE WHEN json_extract(?2,'$.tokens')>=0 THEN json_extract(?2,'$.tokens') END,'durationMs',CASE WHEN json_extract(?2,'$.durationMs')>=0 THEN json_extract(?2,'$.durationMs') END,'diagnostics',json('[]'))))", {costs, payload}) or_return
+	costs, allocation := strings.builder_make(db.allocator)
+	if allocation != nil || !tc.json_write_part(&costs, "[") {return "", false}
+	for payload, i in payloads {
+		cost := one_text(db, `SELECT json_patch('{}',json_object(
+			'stepExecutionId',json_extract(?1,'$.executionId'),'backend',json_extract(?1,'$.backend'),
+			'totalTokens',CASE WHEN json_extract(?1,'$.tokens')>=0 THEN json_extract(?1,'$.tokens') END,
+			'durationMs',CASE WHEN json_extract(?1,'$.durationMs')>=0 THEN json_extract(?1,'$.durationMs') END,
+			'diagnostics',json('[]')))`, {payload}) or_return
+		if i > 0 && !tc.json_write_part(&costs, ",") {return "", false}
+		if !tc.json_write_part(&costs, cost) {return "", false}
 	}
-	return one_text(db, "SELECT json_object('sessionStatus',?1,'failureKind',json(?2),'gateResults',json('[]'),'costs',json(?3))", {status, failure_json, costs})
+	if !tc.json_write_part(&costs, "]") {return "", false}
+	return one_text(db, "SELECT json_object('sessionStatus',?1,'failureKind',json(?2),'gateResults',json('[]'),'costs',json(?3))",
+		{status, failure_json, strings.to_string(costs)})
+}
+
+// Preserve the exact assessed order and keep the rest of the candidate intact.
+@(private)
+outcome_gate_results :: proc(db: ^Db, outcome: string, results: []tc.Json) -> (string, bool) {
+	gates := tc.json_text({kind = .Array, items = results}, false, db.allocator)
+	if gates == "" {return "", false}
+	return one_text(db, "SELECT json_set(?1,'$.gateResults',json(?2))", {outcome, gates})
 }
 
 @(private)

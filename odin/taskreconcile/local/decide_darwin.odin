@@ -16,123 +16,36 @@ Decide_Input :: struct {
 	choice:                       tc.Choice,
 }
 
+// Human authorization comes from completion evidence read by this writer.
 @(private = "file")
-Attempt_Row :: struct {
-	id, session, state, payload:     string,
-	generation, superseded_by_fence: i64,
-}
-
-@(private = "file")
-latest_attempt :: proc(db: ^Db, task: string) -> (row: Attempt_Row, found, ok: bool) {
-	stmt := prepare(db, "SELECT attempt_id,session_id,state,payload_json,generation,COALESCE(superseded_by_fence,-1) FROM work_attempts WHERE task_id=?1 ORDER BY generation DESC LIMIT 1", {task}) or_return
-	defer _ = sqlite3_finalize(stmt)
-	rc := sqlite3_step(stmt)
-	if rc == STEP_DONE {return {}, false, true}
-	if rc != STEP_ROW {
-		db_note(db)
-		return
-	}
-	row.id = column_string(db, stmt, 0) or_return
-	row.session = column_string(db, stmt, 1) or_return
-	row.state = column_string(db, stmt, 2) or_return
-	row.payload = column_string(db, stmt, 3) or_return
-	row.generation = column_integer(stmt, 4) or_return
-	row.superseded_by_fence = column_integer(stmt, 5) or_return
-	return row, true, true
-}
-
-// The verified stored session. A missing or unverifiable one is not loaded.
-@(private = "file")
-session_facts :: proc(db: ^Db, id: string) -> (out: tc.Session_Facts) {
-	for table in ([]string{"workflow_runtime_snapshots", "workflow_runtime_executions", "workflow_runtime_payloads"}) {
-		present, ok := has_table(db, table)
-		if !ok || !present {return}
-	}
-	session, loaded := load_session(db, id)
-	if !loaded {return}
-	executions := make([]tc.Json, len(session.payloads), db.allocator)
-	for payload, i in session.payloads {
-		parsed, ok := tc.json_parse(payload, db.allocator)
-		if !ok {return}
-		executions[i] = parsed
-	}
-	header, read := one_text(db, "SELECT json_array(COALESCE(json_extract(header_json,'$.createdAt'),''),COALESCE(json_extract(header_json,'$.failureKind'),'')) FROM workflow_runtime_snapshots WHERE session_id=?1", {id})
-	if !read {return}
-	fields, parsed := tc.json_parse(header, db.allocator)
-	if !parsed || len(fields.items) != 2 {return}
-	out = {loaded = true, status = session.status, failure_kind = fields.items[1].text, executions = executions}
-	created, timed := tr.parse_rfc3339(fields.items[0].text)
-	if timed && !tr.before(session.updated, created) {
-		seconds := session.updated.seconds - created.seconds
-		nanos := i64(session.updated.nanos) - i64(created.nanos)
-		if nanos < 0 {
-			seconds -= 1
-			nanos += tr.NANOS_PER_SECOND
-		}
-		out.timed, out.duration_ms = true, u64(seconds * 1000 + nanos / 1_000_000)
-	}
-	return
-}
-
-// Rows of a query whose single column is a JSON array of texts.
-@(private = "file")
-tuples :: proc(db: ^Db, sql: cstring, args: []Arg, width: int) -> (rows: [][]tc.Json, ok: bool) {
-	texts := text_rows(db, sql, args) or_return
-	out := make([][]tc.Json, len(texts), db.allocator)
-	for text, i in texts {
-		row := tc.json_parse(text, db.allocator) or_return
-		if len(row.items) != width {return}
-		out[i] = row.items
-	}
-	return out, true
-}
-
-// Whether completion and guard evidence admit a human acceptance.
-@(private = "file")
-accept_clear :: proc(db: ^Db, task: string, row: ^Task_Row, attempt: ^Attempt_Row) -> (admitted: bool, message: string) {
+accept_clear :: proc(db: ^Db, task: string, row: ^Task_Row, attempt: ^Attempt_Row) -> (bool, string) {
 	stored, parsed := tc.json_parse(row.payload, db.allocator)
 	if !parsed {return false, "invalid task payload"}
 	typed, decoded := tc.decode_record(stored, .Task, db.allocator)
 	if !decoded {return false, "invalid task payload"}
-	observed, valid := tc.json_parse(attempt.payload, db.allocator)
-	if !valid {return false, ""}
-	input := tc.Acceptance_Input{task_id = task, task = typed}
-	input.outcome, _ = tc.json_get(observed, "outcome")
-
-	read: bool
-	if present, ok := has_table(db, "work_evidence"); !ok {
-		return false, db_message(db)
-	} else if present {
-		input.evidence, read = text_rows(db, "SELECT payload_json FROM work_evidence WHERE task_id=?1 AND session_id=?2 AND json_extract(payload_json,'$.kind') IN ('gate','verification') ORDER BY rowid", {task, attempt.session})
-		if !read {return false, db_message(db)}
+	observed, bound := policy_attempt(db, task, attempt^)
+	if !bound {return false, ""}
+	outcome, _ := tc.json_get(observed, "outcome")
+	input, read := task_policy_facts(db, task, stored, attempt.session, outcome, .Human)
+	if !read {return false, db_message(db)}
+	policy, supported := tc.run_policy(stored)
+	if !supported {return false, ""}
+	if input.fresh_projection {
+		corrupt, checked := one_integer(db, `SELECT count(*) FROM work_evidence
+			WHERE task_id=?1 AND session_id=?2 AND CASE WHEN json_valid(payload_json) THEN
+			json_extract(payload_json,'$.kind') IS 'sessionOutcome' AND json_extract(payload_json,'$.gateHistory') IS 'corrupt'
+			ELSE 0 END`, {task, attempt.session})
+		if !checked {return false, db_message(db)}
+		if corrupt != 0 {return false, ""}
+	} else if !policy.active {
+		input.task = typed
+		return tc.acceptance_clear(input, db.allocator), ""
 	}
-	if present, ok := has_table(db, "work_findings"); !ok {
-		return false, db_message(db)
-	} else if present {
-		rows, listed := tuples(db, "SELECT json_array(id,payload_json) FROM work_findings WHERE task_id=?1 ORDER BY id", {task}, 2)
-		if !listed {return false, db_message(db)}
-		input.findings = make([]tc.Row_Text, len(rows), db.allocator)
-		for fields, i in rows {input.findings[i] = {fields[0].text, fields[1].text}}
-	}
-
-	current, earlier := tc.acceptance_needs(typed)
-	if current {
-		input.current = session_facts(db, attempt.session)
-		decisions, listed := tuples(db, "SELECT json_array(id,payload_json) FROM work_decisions WHERE task_id=?1 ORDER BY id", {task}, 2)
-		if !listed {return false, db_message(db)}
-		input.decisions = make([]tc.Row_Text, len(decisions), db.allocator)
-		for fields, i in decisions {input.decisions[i] = {fields[0].text, fields[1].text}}
-		attempts, attempts_read := tuples(db, "SELECT json_array(COALESCE(attempt_id,''),session_id,COALESCE(payload_json,'')) FROM work_attempts WHERE task_id=?1 AND session_id<>?2 ORDER BY generation,attempt_id", {task, attempt.session}, 3)
-		if !attempts_read {return false, db_message(db)}
-		input.prior = make([]tc.Prior_Attempt, len(attempts), db.allocator)
-		for fields, i in attempts {
-			input.prior[i] = {id = fields[0].text, session = fields[1].text, payload = fields[2].text}
-			if earlier {input.prior[i].stored = session_facts(db, fields[1].text)}
-		}
-	}
-	// A statement that failed while reading evidence is a store error.
-	if db.failed != "" {return false, db.failed}
-	return tc.acceptance_clear(input, db.allocator), ""
+	assessment := tc.assess_run(input, .Human, db.allocator)
+	facts := assessment.completion
+	return assessment.validity == .Valid && len(assessment.missing) == 0 &&
+		len(assessment.violations) == 0 && facts.completed && facts.gates_clear &&
+		facts.verifications_clear && facts.findings_clear && facts.criteria_clear, ""
 }
 
 decide_task :: proc(database: string, input: Decide_Input, now: tr.Instant, allocator := context.allocator) -> (message: string) {
