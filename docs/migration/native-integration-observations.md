@@ -563,3 +563,32 @@ files and seven passing controls. Check modes passed for 1,588 commands
 in 1,140 files (`safety68b.log`, `modes68b.log`). The [creation evidence
 design](desktop-image-creation-evidence.md) records the missing continuity
 guarantees across processes. No real image production or signing ran.
+
+## Held files, tool preflight and signal handling on 2027-01-01
+
+The Darwin held-set reader at `64ddf64a3` passed 71 tests after the
+fixture began capturing its pins after setting timestamps. The original
+failure and negative observations remain in `imset1.log` and `imset2.log`.
+All five files matched review at `ad528bc09`. All 92 integrated tests
+passed and the package dependency closure stayed unchanged
+(`imset69.log`, `imjoin69a.log`, `ideps69a.log`).
+
+Tool preflight at `94b98c7ca` checks the held executable and operands,
+Darwin filesystem identity and the original evidence for release parents.
+The filesystem and parent-metadata failures are in `imtoolpre1.log` and
+`imtoolpre2.log`. All 67 tests passed in `imtoolpre3.log`. Integration
+at `89790d79f` matched the four reviewed files, kept the dependency
+closure and passed 100 native tests (`imtools69.log`, `imjoin69b.log`,
+`ideps69b.log`).
+
+The signal decision at `787a0a34d` retained earlier cancellation and
+timeout errors. The 102 passing tests in `imsigorder1.log` cover the
+same package, dependency sources and settings as `9c7296703`. The two
+files matched review (`isigjoin69.log`). Safety found no issues in 3,853
+files with seven passing controls. Check modes covered 1,588 commands
+in 1,140 files (`safety69b.log`, `modes69b.log`).
+
+The [evidence transfer](desktop-image-evidence-binding.md) and
+[bounded read](desktop-image-bounded-reads.md) designs leave their
+approval and refinement obligations open. These checks provide no
+authority to invoke live tools, create a release or sign an image.
