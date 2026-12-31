@@ -62,7 +62,8 @@ preflight :: proc(g: ^lw.Account_Guard, arg: string) -> (lw.Account_Result, bool
 }
 
 route :: proc(g: ^lw.Account_Guard, arg, host: string) -> (lw.Account_Result, bool) {
-	headers := [5]lw.Header{{"Host", "127.0.0.1:4100"}}
+	headers: [5]lw.Header
+	headers[0] = {"Host", "127.0.0.1:4100"}
 	switch host {
 	case "numeric":
 	case "localhost": headers[0].value = "localhost:4100"
