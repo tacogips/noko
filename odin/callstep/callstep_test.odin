@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import ci "../callinputs"
 import "decide"
 
 @(private = "file")
@@ -62,18 +63,25 @@ refusals_keep_their_precedence :: proc(t: ^testing.T) {
 	}
 	_, e := parsed("--message-json", "1", "--message-file", "f", "--mock-scenario", "m")
 	testing.expect_value(t, e.code, Usage_Code.Conflict)
-	for selector in ([]string{"--resume-step-exec", "--continue-session"}) {
-		_, e = parsed("--mock-scenario", "m", selector, "x")
-		testing.expect_value(t, e.code, Usage_Code.Conflict)
-		_, e = parsed(selector, "x")
-		testing.expect_value(t, e.code, Usage_Code.Unsupported)
+	for option in ([?]Option{.Resume_Step_Exec, .Continue_Session, .Mock_Scenario, .Prompt_Variant}) {
+		flag := fmt.tprintf("--%s", OPTION_NAMES[option])
+		argv: [32]string
+		n := copy(argv[:], BASE[:])
+		argv[n], argv[n+1] = flag, "x"
+		o, accepted := parse(argv[:n+2])
+		testing.expect(t, accepted.code == .None && o.values[option] == "x")
+		_, e = parse(argv[:n+1])
+		testing.expect_value(t, e.code, Usage_Code.Missing_Value)
+		_, e = parsed("--save-conversation", flag, "x")
+		testing.expect_value(t, e.code, Usage_Code.None if option == .Prompt_Variant else .Conflict)
+		if option == .Resume_Step_Exec || option == .Continue_Session {
+			_, e = parsed("--mock-scenario", "m", flag, "x")
+			testing.expect_value(t, e.code, Usage_Code.Conflict)
+		}
 	}
-	for name in ([]string{"mock-scenario", "prompt-variant"}) {
-		option := "--mock-scenario" if name == "mock-scenario" else "--prompt-variant"
-		_, e = parsed(option, "x")
-		testing.expect_value(t, e.code, Usage_Code.Unsupported)
-		testing.expect_value(t, e.name, name)
-	}
+	o, accepted := parsed("--resume-step-exec=call-1-0-1", "--continue-session=1", "--prompt-variant=name")
+	testing.expect(t, accepted.code == .None && o.values[.Continue_Session] == "1" &&
+		o.values[.Resume_Step_Exec] == "call-1-0-1" && o.values[.Prompt_Variant] == "name")
 	for partial in ([][]string{{"--authorize-launch"}, {"--claude", "/c"}, {"--authorize-launch", "--claude", "/c", "--home", "/h"}}) {
 		_, e = parsed(..partial)
 		testing.expect_value(t, e.code, Usage_Code.Partial_Grant)
@@ -149,8 +157,8 @@ malformed_and_excessive_inputs_are_refused :: proc(t: ^testing.T) {
 	refused(t, "", `0.1234567890123456`, .Number)
 	refused(t, "", `1e301`, .Number)
 
-	deep: [2 * (MAX_DEPTH + 1)]u8
-	for i in 0 ..< MAX_DEPTH + 1 {deep[i], deep[len(deep) - 1 - i] = '[', ']'}
+	deep: [2 * (ci.MAX_DEPTH + 1)]u8
+	for i in 0 ..< ci.MAX_DEPTH + 1 {deep[i], deep[len(deep) - 1 - i] = '[', ']'}
 	refused(t, "", string(deep[:]), .Depth)
 
 	long := make([]u8, MAX_INCOMING + 3, context.temp_allocator)

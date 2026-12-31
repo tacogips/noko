@@ -28,7 +28,7 @@ Schema :: struct {
 	nodes, steps: [512]Declaration,
 	transitions: [256]Transition_Ref,
 	node_count, step_count, edge_count, param_count, dependency_count: u32,
-	environment_count: u32,
+	environment_count, variant_count: u32,
 	question_count: u32, // boolean question declarations across every layer
 }
 
@@ -151,10 +151,10 @@ schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 	}
 	f: Fields
 	if !s.commands {used = 7 if s.extended else 4}
-	names[used] = "requiredEnvironment"
-	if !fields(s,i,names[:used+1],2,&f) {return false}
-	environment := f.values[used]
-	f.values[used] = 0
+	names[used], names[used+1] = "requiredEnvironment", "promptVariants"
+	if !fields(s,i,names[:used+2],2,&f) {return false}
+	environment, variants := f.values[used], f.values[used+1]
+	f.values[used], f.values[used+1] = 0, 0
 	if environment != 0 && !schema_environment(s,environment) {return false}
 	id, kind, text, sandbox := f.values[0], f.values[1], f.values[2], f.values[3]
 	placement, role, deps := f.values[4], f.values[5], f.values[6]
@@ -180,6 +180,10 @@ schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
 		} else if !choice(s,role,{"compute"}) {return false}
 	}
 	if deps != 0 && !dependencies(s,deps) {return false}
+	if variants != 0 {
+		if decoded(s,kind) != "agent" {return reject(s,variants-1,.Unsupported)}
+		if !schema_variants(s,variants) {return false}
+	}
 	row^ = {decoded(s,id),s.tape[id].start,i}
 	return true
 }

@@ -19,7 +19,8 @@ RUN_HELP_TEXT :: "usage: noko run <workflow-id> [--variables JSON|@FILE] [--vari
 	"LAUNCH VALUES are --entry-step ID, --variables JSON|@FILE, --variables-file FILE, --var KEY=VALUE, --node-patch JSON, --max-concurrency N, --max-loop-iterations N, --disable-default-loop-guard[=true|false] and --default-timeout-ms N.\n" +
 	"GRANT is --authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]. A standalone file also takes the provider grants of `noko workflow run`. A name is a registered workflow. A file needs a / or a .json ending.\n"
 
-CALL_HELP_TEXT :: "usage: noko workflow-call <caller-workflow> <target-workflow> --caller-expected AUTHORITY/ID/N --target-expected AUTHORITY/ID/N --store ROOT --run-id ID --timeout-ms N --max-steps N [--variables JSON|@FILE] [--message-json JSON|@FILE | --message-file FILE] [--allow-dependency ID]... [--authorize-launch --claude PATH --workdir DIR --home DIR]\n"
+CALL_HELP_TEXT :: "usage: noko workflow-call <caller-workflow> <target-workflow> --caller-expected AUTHORITY/ID/N --target-expected AUTHORITY/ID/N --store ROOT --run-id ID --timeout-ms N --max-steps N [--variables JSON|@FILE] [--message-json JSON|@FILE | --message-file FILE] [--allow-dependency ID]... [--authorize-launch --claude PATH --workdir DIR --home DIR] [--prompt-variant NAME] [--mock-scenario FILE | --resume-step-exec ID --continue-session ID | --save-conversation]\n" +
+	"Each continuation selector may be supplied alone. A saved execution ID has the form call-<run>-<ordinal>-<serial>.\n"
 
 Option :: enum u8 {
 	// Values the native routes honor.
@@ -51,11 +52,13 @@ Option :: enum u8 {
 	Grant_Model,
 	Authorize_Launch,
 	Trusted_Profile,
-	// Recognized historical options that the native hosts cannot honor.
+	// Call-only selectors.
 	Mock_Scenario,
 	Resume_Step_Exec,
 	Continue_Session,
 	Prompt_Variant,
+	Save_Conversation,
+	// Other route options and historical refusals.
 	Supervisor_Mode,
 	No_Supervisor_Mode,
 	Endpoint,
@@ -103,7 +106,7 @@ OPTION_NAMES := [Option]string {
 	.Executable = "--executable", .Scratch_Root = "--scratch-root", .Node = "--node", .Grant_Model = "--grant-model",
 	.Authorize_Launch = "--authorize-launch", .Trusted_Profile = "--trusted-profile",
 	.Mock_Scenario = "--mock-scenario", .Resume_Step_Exec = "--resume-step-exec",
-	.Continue_Session = "--continue-session", .Prompt_Variant = "--prompt-variant",
+	.Continue_Session = "--continue-session", .Prompt_Variant = "--prompt-variant", .Save_Conversation = "--save-conversation",
 	.Supervisor_Mode = "--supervisor-mode", .No_Supervisor_Mode = "--no-supervisor-mode",
 	.Endpoint = "--endpoint", .Profile_Dir = "--profile-dir", .Remote = "--remote",
 	.Selected = "--selected", .Submit_Stdin = "--submit-stdin", .Topic = "--topic", .Auth_Token = "--auth-token",
@@ -125,7 +128,7 @@ OPTION_NAMES := [Option]string {
 FLAG_OPTIONS :: bit_set[Option]{
 	.Authorize_Launch, .Trusted_Profile, .Supervisor_Mode, .No_Supervisor_Mode, .From_Registry,
 	.Retry_Failed_Step, .Acknowledge_Interrupted, .Save_Instance, .Attach, .Disable_Default_Loop_Guard,
-	.Allow_Git_Commit, .Allow_Git_Push, .Selected, .Submit_Stdin,
+	.Allow_Git_Commit, .Allow_Git_Push, .Selected, .Submit_Stdin, .Save_Conversation,
 }
 
 // Unported historical families matched by prefix.
@@ -144,6 +147,7 @@ RUN_OPTIONS :: bit_set[Option]{
 CALL_OPTIONS :: bit_set[Option]{
 	.Caller_Expected, .Target_Expected, .Store, .Run_Id, .Timeout_Ms, .Max_Steps, .Variables, .Message_Json,
 	.Message_File, .Allow_Dependency, .Claude, .Workdir, .Home, .Authorize_Launch,
+	.Mock_Scenario, .Resume_Step_Exec, .Continue_Session, .Prompt_Variant, .Save_Conversation,
 }
 
 @(private)
@@ -373,6 +377,9 @@ scan :: proc(args: []string, allowed: bit_set[Option], a: ^Arguments, f: ^Findin
 	}
 	if .Mock_Scenario in p && (.Resume_Step_Exec in p || .Continue_Session in p) {
 		note(&f.facts.conflict, &f.conflict, "agent resume and --mock-scenario")
+	}
+	if !run && .Save_Conversation in p && card(p & {.Mock_Scenario, .Resume_Step_Exec, .Continue_Session}) != 0 {
+		note(&f.facts.conflict, &f.conflict, "--save-conversation and scenario or resume")
 	}
 	if .Timeout_Ms in p && .Deadline_Ms in p {
 		note(&f.facts.conflict, &f.conflict, "--timeout-ms and --deadline-ms")

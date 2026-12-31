@@ -36,7 +36,7 @@ RUN.mkdir(mode=0o700)
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 SEED = "12345"
 DECIDE_TESTS = 3
-CALLSTEP_TESTS = 12
+CALLSTEP_TESTS = 14
 RUNS = ["success", "refusal", "stale", "reuse", "cancel", "expiry"]
 MUTANTS = {
     "entry_substitution": "refusal",
@@ -122,7 +122,8 @@ def deps(label, package, require_list=(), forbid=()):
 OUTER = ["odin/cmd", "odin/catalog", "odin/flowrun", "odin/flowplan", "odin/planhost", "odin/adapter", "odin/runhost",
          "vendor/miko"]
 deps("deps-decide", "odin/callstep/decide", forbid=["vendor/hako", "vendor/raven", *OUTER])
-deps("deps-callstep", "odin/callstep", ["odin/callstep/decide"], OUTER)
+deps("deps-callinputs", "odin/callinputs", forbid=["odin/callstep", "vendor", *OUTER[:-1]])
+deps("deps-callstep", "odin/callstep", ["odin/callstep/decide", "odin/callinputs"], OUTER)
 deps("deps-replay", "odin/callstep/replay", ["odin/callstep/decide", "vendor/raven/quint-odin"], ["vendor/hako", *OUTER])
 deps("deps-consumer", "odin/callstep/consumer", ["odin/callstep", "odin/callstep/decide"], OUTER)
 deps("deps-cli", "odin/cmd/noko", ["odin/callstep", "odin/callstep/decide"])
@@ -191,6 +192,9 @@ for mode in check_modes.select(("none", "speed")):
     require(ok and re.search(rf"Finished {DECIDE_TESTS} tests", text), f"decide {mode}: expected {DECIDE_TESTS} tests")
     fixtures = SCRATCH / f"native-{mode}"
     fixtures.mkdir(mode=0o700)
+    ok, text = run(f"unit-callinputs-{mode}", ["odin", "test", "odin/callinputs", *flags,
+                                                   f"-out:{RUN}/callinputs-{mode}"])
+    require(ok and re.search(r"Finished 3 tests", text), f"callinputs {mode}: expected 3 tests")
     ok, text = run(f"unit-callstep-{mode}", ["odin", "test", "odin/callstep", *flags,
                                              f"-define:CALLSTEP_TEST_ROOT={fixtures}", f"-out:{RUN}/callstep-{mode}"])
     require(ok and re.search(rf"Finished {CALLSTEP_TESTS} tests", text), f"callstep {mode}: expected {CALLSTEP_TESTS} tests")

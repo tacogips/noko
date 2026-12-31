@@ -109,6 +109,9 @@ Step_Run :: struct {
 	incoming: string,
 	caps:     fp.Capabilities,
 	cfg:      fr.Run_Config,
+	prepared: ^Prepared_Call,
+	pins: Call_Pins,
+	conversation: ^callstep.Conversation,
 }
 
 @(private = "file")
@@ -118,11 +121,29 @@ step_clock :: proc(ctx: rawptr) -> u64 {return phcli.step_now_ms()}
 step_stopped :: proc(ctx: rawptr) -> bool {return phcli.step_cancelled()}
 
 @(private = "file")
+step_live :: proc(ctx: rawptr) -> bool {return lock_call_pins(&(^Step_Run)(ctx).pins)}
+
+@(private = "file")
+step_release_live :: proc(ctx: rawptr) -> bool {return unlock_call_pins(&(^Step_Run)(ctx).pins)}
+
+@(private = "file")
 step_execute :: proc(ctx: rawptr, remaining_ms: u64, out: []u8) -> callstep.Executed {
 	run := (^Step_Run)(ctx)
 	cfg := run.cfg
 	cfg.deadline_ms = remaining_ms
-	result, diagnostic := phcli.execute_selected(run.plan, run.ordinal, run.incoming, run.caps, cfg, context.allocator)
+	result: fr.Run_Result
+	diagnostic: fp.Diagnostic
+	conversation := call_agent_context(run.conversation,run.cfg.run_id,run.ordinal,run.prepared)
+	defer mem.zero_explicit(&conversation,size_of(conversation))
+	active := &conversation if run.conversation != nil else nil
+	if run.prepared.scenario != nil {
+		bridge: Scenario_Driver
+		result, diagnostic = local.execute_step(run.plan,run.ordinal,run.incoming,run.caps,cfg,
+			script_driver(&bridge,run.prepared),nil,context.allocator)
+	} else {
+		result, diagnostic = phcli.execute_selected(run.plan,run.ordinal,run.incoming,run.caps,cfg,context.allocator,run.prepared.variant,active)
+	}
+	capture_call_event(run.conversation,active)
 	if diagnostic.code != .None {return {status = .Failed}}
 	defer fr.run_result_release(&result)
 	done := callstep.Executed{status = .Failed, issues = result.used}
@@ -141,6 +162,7 @@ step_execute :: proc(ctx: rawptr, remaining_ms: u64, out: []u8) -> callstep.Exec
 }
 
 call_step_main :: proc(args: []string) -> int {
+	started := phcli.step_now_ms()
 	options, usage := callstep.parse(args)
 	if usage.code != .None {return fail_call(2, usage_category(usage.code), usage.name)}
 	if options.help {
@@ -150,8 +172,7 @@ call_step_main :: proc(args: []string) -> int {
 	if !key_ok {return fail_call(2, "invalid selection", "expected snapshot")}
 	if key.id != options.workflow {return fail_call(2, "invalid selection", "workflow does not match expected snapshot")}
 
-	// One monotonic deadline covers input, selection, issue and join.
-	started := phcli.step_now_ms()
+	// The command-entry deadline covers input, selection, issue and join.
 	if !phcli.step_arm() {return fail_call(1, "signals unavailable")}
 	defer phcli.step_disarm()
 
@@ -224,6 +245,14 @@ call_step_main :: proc(args: []string) -> int {
 		return fail_call(1, "denied")
 	}
 
+	prepared, prepare_exit := prepare_call("call-step", &selection.plan, ordinal, true, {
+		variant = options.values[.Prompt_Variant], scenario = options.values[.Mock_Scenario],
+		execution = options.values[.Resume_Step_Exec], session = options.values[.Continue_Session],
+		save = .Save_Conversation in options.present,
+	})
+	if prepare_exit != 0 {return prepare_exit}
+	defer release_prepared_call(&prepared)
+	if !catalog_run_roots_apart(root, options.values[.Store]) {return fail_call(1, "receipt store refused")}
 	store := catalog_directory(options.values[.Store])
 	if store < 0 {return fail_call(1, "receipt store refused")}
 	defer _ = posix.close(posix.FD(store))
@@ -249,6 +278,12 @@ call_step_main :: proc(args: []string) -> int {
 		route     = route,
 		input     = callstep.fingerprint(inputs, options.dependencies[:options.n_dependencies]),
 	}
+	store_root := callstep.Store_Root{fd=store,path=options.values[.Store]}
+	conversation: callstep.Conversation
+	defer callstep.wipe_conversation(&conversation)
+	active, conversation_exit := prepare_call_conversation("call-step",&prepared,store_root,binding,nil,cfg.grant,&conversation)
+	if conversation_exit != 0 {return conversation_exit}
+	binding.input = callstep.selector_fingerprint(binding.input,prepared.input)
 	facts := decide.Facts {
 		run_right       = true, // the local command line holds the Run right
 		admitted        = true,
@@ -263,10 +298,11 @@ call_step_main :: proc(args: []string) -> int {
 		plan_max        = summary.max_issues,
 		timeout_ms      = options.timeout_ms,
 	}
-	run := Step_Run{plan = &selection.plan, ordinal = ordinal, incoming = callstep.incoming(inputs), caps = runtime, cfg = cfg}
-	executor := callstep.Executor{ctx = &run, now_ms = step_clock, cancelled = step_stopped, run = step_execute}
+	run := Step_Run{plan = &selection.plan, ordinal = ordinal, incoming = callstep.incoming(inputs), caps = runtime, cfg = cfg, prepared = &prepared, conversation = active, pins = {root = root, target = &selection, inputs = declared}}
+	executor := callstep.Executor{ctx = &run, now_ms = step_clock, cancelled = step_stopped, run = step_execute, live = step_live, release_live = step_release_live}
 	outcome, call_err := callstep.coordinate({
-		root = {fd = store, path = options.values[.Store]},
+		root = store_root,
+		conversation = active,
 		run_id = options.run_id,
 		binding = binding,
 		facts = facts,
@@ -290,7 +326,7 @@ call_step_main :: proc(args: []string) -> int {
 	case .Cancelled: return fail_call(130, "cancelled")
 	case .Timed_Out: return fail_call(124, "timed out")
 	}
-	line, line_ok := callstep.report_line(options.run_id, outcome.status, outcome.has_output, callstep.output_bytes(&outcome), context.allocator)
+	line, line_ok := callstep.report_line(options.run_id, outcome.status, outcome.has_output, callstep.output_bytes(&outcome), context.allocator, outcome.execution)
 	if !line_ok {return fail_call(1, "output failed")}
 	written := pdfcli.write_all(.Out, string(line))
 	mem.zero_explicit(raw_data(line), len(line))

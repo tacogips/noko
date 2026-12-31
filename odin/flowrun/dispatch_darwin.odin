@@ -186,6 +186,7 @@ grant_level :: proc(auth: ^adapter.Authorization, level: agent.Access_Level) -> 
 // failure (child creation, path validation) returns launched = false.
 run_grant_step :: proc(
 	job: ^Job, g: ^Grant, eff: Effect, remaining: u64, cancel: agent.Cancel, a: mem.Allocator,
+	call: ^Agent_Rec = nil,
 ) -> (outcome: adapter.Step_Outcome, launched: bool) {
 	// A typed HTTP turn job settles in turn_job and never reaches a local
 	// launcher. Refuse it here, before any child or path exists.
@@ -194,6 +195,10 @@ run_grant_step :: proc(
 	}
 	// A standalone grant accepts exactly its bound node. Nothing is created
 	// or launched for any other effect.
+	if call != nil && call.persistent && (g.route != .Claude_Code || eff.kind != .Agent ||
+	   eff.ticket != job.eff.ticket || eff.ticket.run_id != job.owner.run_id) {
+		return {}, false
+	}
 	if !standalone_effect_ok(g, eff) {
 		return {}, false
 	}
@@ -285,6 +290,9 @@ run_grant_step :: proc(
 		}
 		env := [2]agent.Env_Entry{{"HOME", home}, {"PATH", CHILD_PATH}}
 		launch := adapter.Launch{on_start = start, executable = g.executable, working_dir = g.working_dir, env = env[:]}
+		if call != nil && call.persistent {
+			return adapter.run_claude_call(step,&auth,launch,limits,cancel,a,call.resume_id,&call.event),true
+		}
 		return adapter.run_claude_step(step, &auth, launch, limits, events, cancel, a), true
 	case .Codex:
 		if !adapter.validate_codex_paths(g.executable, g.working_dir, home) {

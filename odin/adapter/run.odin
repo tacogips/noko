@@ -9,6 +9,7 @@ package adapter
 
 import "core:mem"
 import "core:time"
+import "core:strings"
 import "core:unicode/utf8"
 import agent "../../vendor/miko/agent"
 
@@ -313,6 +314,7 @@ run_step_core :: proc(
 	configure: proc(rawptr, u64) = nil,
 	configure_ctx: rawptr = nil,
 	entry := Entry.Plain,
+	vendor_event: ^Call_Vendor_Event = nil,
 ) -> Step_Outcome {
 	r: Run
 	r.inner = driver
@@ -402,6 +404,21 @@ run_step_core :: proc(
 		auth.state = .Spent
 	}
 
+	if vendor_event != nil {
+		vendor_event^ = {}
+		id := out.result.vendor_session_id
+		if reason == .None {
+			if len(id) == 0 || len(id) > len(vendor_event.bytes) || strings.contains(out.result.result_text,id) {
+				reason = .Contract_Violation
+				if len(out.result.result_text) != 0 {
+					mem.zero_explicit(raw_data(out.result.result_text),len(out.result.result_text))
+				}
+			} else {
+				vendor_event.length = u16(copy(vendor_event.bytes[:],id))
+			}
+		}
+		if len(id) != 0 {mem.zero_explicit(raw_data(id),len(id))}
+	}
 	o := build_outcome(&r, reason, report, out)
 	// Copy the facts before agent.free_outcome. A turn that never reached the core
 	// stays uncaptured, so a zero value is never read as a completed turn.

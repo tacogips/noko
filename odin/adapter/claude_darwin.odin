@@ -35,3 +35,29 @@ run_claude_step :: proc(
 	if step.route != .Claude_Code { driver = {} }
 	return run_step(driver, step, auth, launch, limits, Clock{}, sink, cancel, a)
 }
+
+// A catalog call opts in to a persistent Claude turn. Only its worker sees the
+// bounded continuation identifier and receives the successful event.
+run_claude_call :: proc(
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	cancel: agent.Cancel,
+	a: mem.Allocator,
+	resume_id: string,
+	event: ^Call_Vendor_Event,
+) -> Step_Outcome {
+	if step.route != .Claude_Code || event == nil {
+		return {reason=.Contract_Violation,category=reason_category(.Contract_Violation)}
+	}
+	resolved, _ := resolve_limits(limits)
+	opts := claude.Options{
+		timeout_ms = min(resolved.deadline_ms,MAX_DEADLINE_MS)+CLAUDE_BACKSTOP_MS,
+		max_frame_bytes = CLAUDE_FRAME_BYTES,
+		max_turn_bytes = CLAUDE_TURN_BYTES,
+		conversation = {.Create if resume_id == "" else .Resume,resume_id},
+	}
+	return run_step_core(agent.run_turn,claude.driver(&opts),step,auth,launch,limits,Clock{},agent.Event_Sink{},cancel,a,
+		vendor_event=event)
+}

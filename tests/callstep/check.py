@@ -23,6 +23,8 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fd_env, fixture_fds  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+from call_inputs.cases import verify as verify_call_inputs  # noqa: E402
 
 ZERO_AUTHORITY_KEY = "%032x"
 
@@ -208,7 +210,9 @@ def refusals(fx):
     for argv in (base(run="900"), fx.argv("calls", "c", run="900"), base("--message-json", '"other"', run="900")):
         fx.refused(argv, 1, "run ID already used")
     for extra in (["--mock-scenario", "m.json"], ["--prompt-variant", "short"], ["--prompt-variant", "missing"],
-                  ["--resume-step-exec", "x"], ["--continue-session", "unknown"], ["--supervisor-mode"],
+                  ["--resume-step-exec", "x"], ["--continue-session", "unknown"], ["--save-conversation"]):
+        fx.refused(base(*extra), 2, "invalid input")
+    for extra in (["--supervisor-mode"],
                   ["--workflow-definition-dir", "d"], ["--session-store", "d"], ["--artifact-root", "d"],
                   ["--output=json"], ["--sandbox", "x"], ["--container", "x"], ["--config", "x"], ["--env", "x"]):
         fx.refused(base(*extra), 2, "unsupported option")
@@ -388,6 +392,7 @@ def verify(label, binary, scratch):
         lifecycle(fx)
         agent(fx)
         output_failure(fx)
+        verify_call_inputs(fx)
     print(f"callstep {label}: acceptance passed with {fx.run_id} run IDs and {len(fx.starts())} fixture starts")
 
 

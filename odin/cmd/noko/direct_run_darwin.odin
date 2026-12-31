@@ -253,6 +253,7 @@ Direct_Bridge :: struct {
 	a:       mem.Allocator,
 	grant:   ^fr.Grant,
 	workers: [fr.MAX_CONCURRENCY]Direct_Worker,
+	conversation: ^fr.Call_Agent_Conversation,
 }
 
 @(private = "file")
@@ -283,7 +284,7 @@ direct_start :: proc(ctx: rawptr, slot: ^local.Slot) -> bool {
 			complete = direct_complete,
 			ctx      = rawptr(slot),
 		}
-		if !fr.start_agent_worker(&worker.agent) {
+		if !fr.bind_call_worker(bridge.conversation,&worker.agent) || !fr.start_agent_worker(&worker.agent) {
 			worker = {}
 			return false
 		}
@@ -298,6 +299,7 @@ direct_join :: proc(ctx: rawptr, slot: ^local.Slot) {
 	for &worker in bridge.workers {
 		if worker.slot == slot {
 			fr.join_agent_worker(&worker.agent)
+			fr.collect_call_event(bridge.conversation,&worker.agent)
 			worker = {}
 			return
 		}
@@ -315,6 +317,9 @@ Call_Run :: struct {
 	facts:       directrun.Call_Facts,
 	state:       directrun.State,
 	identity:    directrun.Digest,
+	prepared:    ^Prepared_Call,
+	pins:        Call_Pins,
+	conversation: ^callstep.Conversation,
 }
 
 @(private = "file")
@@ -322,6 +327,12 @@ call_clock :: proc(ctx: rawptr) -> u64 {return phcli.step_now_ms()}
 
 @(private = "file")
 call_stopped :: proc(ctx: rawptr) -> bool {return phcli.step_cancelled()}
+
+@(private = "file")
+call_live :: proc(ctx: rawptr) -> bool {return lock_call_pins(&(^Call_Run)(ctx).pins)}
+
+@(private = "file")
+call_release_live :: proc(ctx: rawptr) -> bool {return unlock_call_pins(&(^Call_Run)(ctx).pins)}
 
 @(private = "file")
 receipt_status :: proc "contextless" (s: directrun.Status) -> decide.Status {
@@ -356,10 +367,21 @@ call_execute :: proc(ctx: rawptr, remaining_ms: u64, out: []u8) -> callstep.Exec
 	started := phcli.step_now_ms()
 	result: fr.Run_Result
 	diagnostic: fp.Diagnostic
-	if run.has_message {
-		result, diagnostic = phcli.execute_selected(run.plan, run.entry, run.incoming, run.caps, cfg, context.allocator)
+	conversation := call_agent_context(run.conversation,run.cfg.run_id,run.entry,run.prepared)
+	defer mem.zero_explicit(&conversation,size_of(conversation))
+	active := &conversation if run.conversation != nil else nil
+	if run.prepared.scenario != nil {
+		bridge: Scenario_Driver
+		driver := script_driver(&bridge,run.prepared)
+		if run.has_message {
+			result, diagnostic = local.execute_step(run.plan,run.entry,run.incoming,run.caps,cfg,driver,nil,context.allocator)
+		} else {
+			result, diagnostic = local.execute(run.plan,run.caps,cfg,driver,nil,context.allocator)
+		}
+	} else if run.has_message {
+		result, diagnostic = phcli.execute_selected(run.plan, run.entry, run.incoming, run.caps, cfg, context.allocator, run.prepared.variant, active)
 	} else {
-		bridge := Direct_Bridge{a = context.allocator, grant = cfg.grant}
+		bridge := Direct_Bridge{a = context.allocator, grant = cfg.grant, conversation = active}
 		driver := local.Driver{
 			ctx       = &bridge,
 			start     = direct_start,
@@ -367,11 +389,13 @@ call_execute :: proc(ctx: rawptr, remaining_ms: u64, out: []u8) -> callstep.Exec
 			wait      = fr.darwin_wait,
 			now_ms    = fr.darwin_now_ms,
 			cancelled = fr.darwin_cancelled,
+			variant   = run.prepared.variant,
 		}
 		observations: local.Observations
 		result, diagnostic = local.execute(run.plan, run.caps, cfg, driver, &observations, context.allocator)
 	}
 
+	capture_call_event(run.conversation,active)
 	done: callstep.Executed
 	status := directrun.Status.Failed
 	length := 0
@@ -445,6 +469,7 @@ call_inputs :: proc(o: ^directrun.Call_Options) -> (^callstep.Inputs, int) {
 }
 
 workflow_call_main :: proc(args: []string) -> int {
+	started := phcli.step_now_ms()
 	o, refusal := directrun.parse_workflow_call(args)
 	if refusal.code != .None {return fail_direct(2, CALL_COMMAND, directrun.refusal_text(refusal.code), refusal.name)}
 	if o.help {
@@ -452,8 +477,7 @@ workflow_call_main :: proc(args: []string) -> int {
 		return 0 if pdfcli.write_all(.Out, directrun.CALL_HELP_TEXT) else 1
 	}
 
-	// One monotonic deadline covers input, selection, issue and join.
-	started := phcli.step_now_ms()
+	// The command-entry deadline covers input, selection, issue and join.
 	if !phcli.step_arm() {return fail_direct(1, CALL_COMMAND, "signals unavailable")}
 	defer phcli.step_disarm()
 
@@ -478,12 +502,13 @@ workflow_call_main :: proc(args: []string) -> int {
 	defer if opened {_ = catalog.close(&owner)}
 	reader := catalog.Caller{principal = "local", read = true}
 
-	// The caller is verified first and its pin ends once it is recorded.
+	// Keep both pins through settlement and all physical joins.
 	caller_selection, caller_err := catalog.select_head_plan(&owner, reader, call_snapshot(o.caller_key), context.allocator)
 	if code = call_selection_failure(caller_err, "caller"); code != 0 {return code}
 	caller := directrun.Identity{key = o.caller_key, revision = caller_selection.revision, instance = caller_selection.instance}
 	caller_match := caller_selection.key.id == o.caller_key.id && caller_selection.key.sequence == o.caller_key.sequence
-	if catalog.finish(&caller_selection) != .None {return fail_direct(1, CALL_COMMAND, "cleanup failed")}
+	caller_finished := false
+	defer if !caller_finished {_ = catalog.finish(&caller_selection)}
 
 	selection, select_err := catalog.select_head_plan_inputs(&owner, reader, call_snapshot(o.target_key), declared, context.allocator)
 	if code = call_selection_failure(select_err, "target"); code != 0 {return code}
@@ -532,6 +557,18 @@ workflow_call_main :: proc(args: []string) -> int {
 		}
 	}
 
+	prepared, prepare_exit := prepare_call(CALL_COMMAND, &selection.plan, summary.entry, has_message, {
+		variant = o.values[.Prompt_Variant], scenario = o.values[.Mock_Scenario],
+		execution = o.values[.Resume_Step_Exec], session = o.values[.Continue_Session],
+		save = .Save_Conversation in o.present,
+	})
+	if prepare_exit != 0 {return prepare_exit}
+	defer release_prepared_call(&prepared)
+	if !has_message {
+		if d := local.check_call(&selection.plan,runtime,cfg); d.code != .None {
+			return fail_direct(1,CALL_COMMAND,"denied")
+		}
+	}
 	if !catalog_run_roots_apart(root, o.values[.Store]) {return fail_direct(1, CALL_COMMAND, "receipt store refused")}
 	store := catalog_directory(o.values[.Store])
 	if store < 0 {return fail_direct(1, CALL_COMMAND, "receipt store refused")}
@@ -549,7 +586,22 @@ workflow_call_main :: proc(args: []string) -> int {
 	if summary.agents > 0 {route = .Agent}
 
 	target := directrun.Identity{key = o.target_key, revision = selection.revision, instance = selection.instance}
-	identity := directrun.call_fingerprint(caller, target, callstep.fingerprint(inputs, o.dependencies[:o.n_dependencies]))
+	store_root := callstep.Store_Root{fd=store,path=o.values[.Store]}
+	binding := decide.Binding{
+		authority=o.target_key.authority,workflow=o.target_key.id,sequence=o.target_key.sequence,
+		revision=selection.revision,instance=selection.instance,step=step.id,ordinal=u32(summary.entry),node=node.id,route=route,
+	}
+	caller_binding := decide.Binding{
+		authority=o.caller_key.authority,workflow=o.caller_key.id,sequence=o.caller_key.sequence,
+		revision=caller_selection.revision,instance=caller_selection.instance,
+	}
+	conversation: callstep.Conversation
+	defer callstep.wipe_conversation(&conversation)
+	active, conversation_exit := prepare_call_conversation(CALL_COMMAND,&prepared,store_root,binding,&caller_binding,cfg.grant,&conversation)
+	if conversation_exit != 0 {return conversation_exit}
+	input_digest := callstep.selector_fingerprint(callstep.fingerprint(inputs,o.dependencies[:o.n_dependencies]),prepared.input)
+	identity := directrun.call_fingerprint(caller,target,input_digest)
+	binding.input = identity
 	facts := directrun.Call_Facts{
 		run_right          = true, // the local command line holds the Run right
 		caller_live        = true, // selection refuses a head that is not live
@@ -579,23 +631,14 @@ workflow_call_main :: proc(args: []string) -> int {
 		cfg         = cfg,
 		facts       = facts,
 		identity    = identity,
+		prepared    = &prepared,
+		conversation = active,
+		pins        = {root = root, target = &selection, caller = &caller_selection, inputs = declared},
 	}
 	reserved: bool
 	run.state, reserved = directrun.reserve({}, identity, CALL_TICKET)
 	if !reserved {return fail_direct(1, CALL_COMMAND, "denied")}
 
-	binding := decide.Binding{
-		authority = o.target_key.authority,
-		workflow  = o.target_key.id,
-		sequence  = o.target_key.sequence,
-		revision  = selection.revision,
-		instance  = selection.instance,
-		step      = step.id,
-		ordinal   = u32(summary.entry),
-		node      = node.id,
-		route     = route,
-		input     = identity,
-	}
 	receipt_facts := decide.Facts{
 		run_right       = facts.run_right,
 		admitted        = facts.target_admitted,
@@ -610,9 +653,10 @@ workflow_call_main :: proc(args: []string) -> int {
 		plan_max        = facts.plan_max,
 		timeout_ms      = facts.timeout_ms,
 	}
-	executor := callstep.Executor{ctx = &run, now_ms = call_clock, cancelled = call_stopped, run = call_execute}
+	executor := callstep.Executor{ctx = &run, now_ms = call_clock, cancelled = call_stopped, run = call_execute, live = call_live, release_live = call_release_live}
 	outcome, call_err := callstep.coordinate({
-		root = {fd = store, path = o.values[.Store]},
+		root = store_root,
+		conversation = active,
 		run_id = o.run_id,
 		binding = binding,
 		facts = receipt_facts,
@@ -630,7 +674,10 @@ workflow_call_main :: proc(args: []string) -> int {
 		return fail_direct(1, CALL_COMMAND, "receipt storage failed")
 	}
 	finished = true
-	if catalog.finish(&selection) != .None {return fail_direct(1, CALL_COMMAND, "cleanup failed")}
+	finish_target := catalog.finish(&selection)
+	caller_finished = true
+	finish_caller := catalog.finish(&caller_selection)
+	if finish_target != .None || finish_caller != .None {return fail_direct(1, CALL_COMMAND, "cleanup failed")}
 
 	exit := 1
 	#partial switch outcome.status {
@@ -642,7 +689,7 @@ workflow_call_main :: proc(args: []string) -> int {
 	if !outcome.receipted {
 		return fail_direct(exit, CALL_COMMAND, "cancelled" if outcome.status == .Cancelled else "timed out")
 	}
-	line, line_ok := callstep.report_line(o.run_id, outcome.status, outcome.has_output, callstep.output_bytes(&outcome), context.allocator)
+	line, line_ok := callstep.report_line(o.run_id, outcome.status, outcome.has_output, callstep.output_bytes(&outcome), context.allocator, outcome.execution)
 	if !line_ok {return fail_direct(1, CALL_COMMAND, "output failed")}
 	written := pdfcli.write_all(.Out, string(line))
 	mem.zero_explicit(raw_data(line), len(line))

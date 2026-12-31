@@ -62,3 +62,8 @@ preflight :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, host: 
  if _, status := fp.question(p); status != .Absent {return {code=.Unsupported, phase=.Graph}}
  return {}
 }
+
+// Whole-plan validation before a catalog call reserves a receipt.
+check_call :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config) -> fp.Diagnostic {
+ return preflight(p,caps,cfg,fr.Host{now_ms=no_clock,start=bridge_start,join=bridge_join})
+}

@@ -1,4 +1,4 @@
-package callstep
+package callinputs
 
 // A small bounded JSON reader for call inputs. It rejects duplicate decoded
 // keys at every depth, lossy numbers, NUL, lone surrogates, trailing data and
@@ -20,7 +20,6 @@ Node :: struct {
 
 Json_Error :: enum u8 {None, Invalid, Duplicate_Key, Depth, Count, Number}
 
-@(private)
 Reader :: struct {
 	src:          []u8,
 	pos:          int,
@@ -244,7 +243,6 @@ read_value :: proc(r: ^Reader, depth: int) -> (u32, bool) {
 }
 
 // Read one complete document. Nodes are appended after any earlier document.
-@(private)
 read_document :: proc(r: ^Reader, src: []u8) -> (u32, bool) {
 	if !utf8.valid_string(string(src)) {return 0, fail(r, .Invalid)}
 	r.src, r.pos = src, 0
@@ -255,13 +253,11 @@ read_document :: proc(r: ^Reader, src: []u8) -> (u32, bool) {
 	return root, true
 }
 
-@(private)
 Writer :: struct {
 	out:  []u8,
 	used: int,
 }
 
-@(private)
 write :: proc(w: ^Writer, s: string) -> bool {
 	if len(s) > len(w.out) - w.used {return false}
 	copy(w.out[w.used:], s)
@@ -269,7 +265,6 @@ write :: proc(w: ^Writer, s: string) -> bool {
 	return true
 }
 
-@(private)
 write_string :: proc(w: ^Writer, s: string) -> bool {
 	hex := "0123456789abcdef"
 	write(w, `"`) or_return
@@ -295,7 +290,6 @@ write_string :: proc(w: ^Writer, s: string) -> bool {
 }
 
 // Compact text with object keys in byte order at every depth.
-@(private)
 write_value :: proc(w: ^Writer, nodes: []Node, index: u32) -> bool {
 	node := nodes[index]
 	switch node.kind {
@@ -328,3 +322,5 @@ write_value :: proc(w: ^Writer, nodes: []Node, index: u32) -> bool {
 	}
 	return false
 }
+
+json_error :: proc(r: ^Reader) -> Json_Error {return r.err}

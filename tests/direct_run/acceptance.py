@@ -31,6 +31,7 @@ sys.path.append(str(ROOT / "tests" / "command_steps"))
 from children import reap  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 from package_store.cli import Host, package  # noqa: E402
+from call_inputs.cases import verify as verify_call_inputs  # noqa: E402
 
 FAILING_APPEND = str(ROOT / "tests" / "command_steps" / "failing_append.py")
 REQUEST_KEY = "%032x"
@@ -317,7 +318,7 @@ def help_and_dispatch(fx):
 def unsupported_and_conflicts(fx):
     fx.write("cwd", "plain.json", PLAIN)
     flags = (["--mock-scenario", "m"], ["--resume-step-exec", "x"], ["--continue-session", "x"],
-             ["--prompt-variant", "v"], ["--supervisor-mode"], ["--endpoint", "u"], ["--session-store", "d"],
+             ["--prompt-variant", "v"], ["--save-conversation"], ["--supervisor-mode"], ["--endpoint", "u"], ["--session-store", "d"],
              ["--stall-timeout-ms", "1"], ["--output", "jsonl"])
     for extra in flags:
         fx.refused(["run", "plain.json", *extra])
@@ -827,6 +828,7 @@ def verify(label, binary, scratch):
         standalone_and_durable(fx)
         catalog_variables(fx)
         calls(fx)
+        verify_call_inputs(fx)
         from service_submit.cases import verify as verify_submit
         fx.publish("demo", workflow("demo", [literal("n", "local collision")], [step("a", "n")], []))
         fx.root, fx.home = fx.job / "cwd", fx.job / "home"

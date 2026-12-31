@@ -39,6 +39,8 @@ Backing :: struct {
 	n_deps, n_params: u32,
 	environment: [MAX_ENVIRONMENT_NAMES]Span,
 	n_environment: u32,
+	variants: [MAX_PROMPT_VARIANTS]Prompt_Variant_Record,
+	n_variants: u32,
 	commands: [128]Command_Record, // command nodes only
 	args: [MAX_PLAN_COMMAND_ARGS]Span,
 	envs: [MAX_PLAN_COMMAND_ENV]Command_Env_Span,
@@ -125,6 +127,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 			role := lookup_member(s,obj,"role")
 			b.roles[i] = .Reviewer if role != 0 && decoded(s,role) == "reviewer" else .Assistant
 			b.access[i] = node_access(p,row)
+			lower_variants(p,b,obj,Node_Index(i))
 		}
 		if node_kind(s,obj) == .Command {
 			b.access[i] = node_access(p,row)
