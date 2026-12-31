@@ -540,13 +540,25 @@ run_digest :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 		env.reason = .Not_Collected
 		return .Invalid
 	}
-	store, st := store_open(path, false)
+	store: Store
+	st: Status
+	if env.live == nil {
+		store, st = store_open(path, false)
+	} else {
+		if !collection_live(env) {return .Cancelled}
+		store, st = store_open_flags(path, OPEN_READONLY | OPEN_NOFOLLOW, false, env, time.Duration(env.deadline._nsec))
+	}
 	if st != .Ok {return st}
-	defer store_close(&store)
+	defer if store.db != nil {store_close(&store)}
 	key := collection_key(env.ctx.principal, req, context.temp_allocator)
 	if key == "" {return .Storage}
 	c, found, lst := store_load(&store, key, context.allocator)
 	if lst != .Ok {return lst}
+	closed := store_close_checked(&store)
+	if !closed {
+		collection_destroy(&c)
+		return .Storage
+	}
 	if !found {
 		env.reason = .Not_Collected
 		return .Invalid
@@ -556,6 +568,7 @@ run_digest :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	// rendered, the envelope counted.
 	text, dst := digest_within(&c, MAX_OUTPUT - len(DIGEST_HEAD) - len("}"), context.temp_allocator)
 	if dst != .Ok {return dst}
+	if env.live != nil && !collection_live(env) {return .Cancelled}
 	strings.write_string(out, DIGEST_HEAD)
 	strings.write_string(out, text)
 	strings.write_byte(out, '}')

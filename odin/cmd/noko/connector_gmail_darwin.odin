@@ -40,7 +40,9 @@ connector_gmail_action :: proc(operation: string) -> bool {
 @(private)
 connector_gmail_help :: proc(args: []string) -> (int, bool) {
 	if len(args) < 2 || args[0] != "gmail" {return 0, false}
-	if connector_gmail_action(args[1]) {return gmail_action_workflow_help(args)}
+	if connector_gmail_action(args[1]) || (len(args) == 3 && args[1] == "--help" && args[2] == "--operations") {
+		return gmail_action_workflow_help(args)
+	}
 	tail := args[1:]
 	if len(tail) == 2 && tail[0] == "draft_create" {tail = tail[1:]}
 	if len(tail) != 1 || (tail[0] != "--help" && tail[0] != "-h") {return 0, false}

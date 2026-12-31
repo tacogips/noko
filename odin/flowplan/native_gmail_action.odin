@@ -1,6 +1,7 @@
 package flowplan
 
 import "core:mem"
+import "core:slice"
 import ga "../connectors/gmail/spec"
 
 // Strings borrow the admitted plan. No runtime right is stored in this view.
@@ -55,7 +56,7 @@ schema_gmail_action :: proc(s: ^Schema, obj: u32) -> bool {
 	if !fields(s, obj, GMAIL_ACTION_FIELDS[:], 4, &top) ||
 	   !positive(s, top.values[1], ga.VERSION) ||
 	   !schema_gmail_account(s, top.values[2]) ||
-	   !fields(s, top.values[3], ga.NAMES[:], 0, &operands) {return false}
+	   !fields(s, top.values[3], slice.enumerated_array(&ga.NAMES), 0, &operands) {return false}
 	view := Gmail_Action_View{version = ga.VERSION, operation = gmail_action_operation(decoded(s, top.values[0])),
 		account = decoded(s, top.values[2])}
 	for opt in ga.Option {

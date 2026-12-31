@@ -54,3 +54,35 @@ gmail_action_view_rights :: proc(g: ^Gmail_Action_Grant, v: fp.Gmail_Action_View
 	defer mem.dynamic_arena_destroy(&arena)
 	return ga.target_matches(v.operation, v.selection, g.target, mem.dynamic_arena_allocator(&arena))
 }
+
+@(private)
+gmail_action_value_option :: proc(sel: ^Native_Selectors, flag: string) -> ^string {
+	if flag == "--connector-target" {return &sel.services.target}
+	return nil
+}
+
+@(private)
+gmail_action_switch :: proc(flag: string) -> (Productivity_Allowance, bool) {
+	switch flag {
+	case "--connector-store-read": return .None, true
+	case "--allow-send": return .Send, true
+	case "--allow-modify": return .Modify, true
+	case "--allow-delete": return .Delete, true
+	case "--allow-labels": return .Labels, true
+	case "--allow-import": return .Import, true
+	case "--allow-insert": return .Insert, true
+	}
+	return .None, false
+}
+
+@(private)
+gmail_action_take_switch :: proc(sel: ^Native_Selectors, allowance: Productivity_Allowance) -> bool {
+	if allowance == .None {
+		if sel.services.store_read {return false}
+		sel.services.store_read = true
+	} else {
+		if sel.services.allowance != .None {return false}
+		sel.services.allowance = allowance
+	}
+	return true
+}

@@ -183,7 +183,7 @@ native_value_option :: proc(sel: ^Native_Selectors, flag: string) -> ^string {
 	case "--reader-grant": return &sel.services.ocr_reader_grant
 	case "--storage-account": return &sel.services.storage_account
 	}
-	return nil
+	return gmail_action_value_option(sel, flag)
 }
 
 @(private)

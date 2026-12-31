@@ -1,8 +1,6 @@
 // Closed source grammar for saved Gmail actions.
 package gmail_action_spec
 
-import "core:strings"
-
 VERSION :: 1
 FAMILY :: "gmail"
 
@@ -177,12 +175,12 @@ LIMITS := [Option]int{
 	.Process_For_Calendar = 5,
 }
 
-get :: proc(id: ID) -> Row {
+get :: proc "contextless" (id: ID) -> Row {
 	if int(id) >= len(ROWS) {return {}}
 	return ROWS[id]
 }
 
-resolve :: proc(name: string) -> ID {
+resolve :: proc "contextless" (name: string) -> ID {
 	if name == "" {return .Invalid}
 	for row in ROWS {
 		if row.name == name {return row.id}
@@ -190,8 +188,8 @@ resolve :: proc(name: string) -> ID {
 	return .Invalid
 }
 
-qualified :: proc(name: string) -> ID {
+qualified :: proc "contextless" (name: string) -> ID {
 	prefix :: FAMILY + "."
-	if !strings.has_prefix(name, prefix) {return .Invalid}
+	if len(name) <= len(prefix) || name[:len(prefix)] != prefix {return .Invalid}
 	return resolve(name[len(prefix):])
 }
