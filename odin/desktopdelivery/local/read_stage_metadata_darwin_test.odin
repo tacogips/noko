@@ -151,15 +151,15 @@ stage_metadata_checked_optional_lookup_and_bad_evidence :: proc(t: ^testing.T) {
 	absent, missing := load_stage_metadata_checked(&f.owner, f.pin, &io)
 	testing.expect(t, absent == {} && missing == {} && trace.ticks == 0)
 	missing_pin := f.pin
-	missing_pin.generation[0] ^= 2
+	missing_pin.generation[0] = 3
 	absent, missing = load_stage_metadata_checked(&f.workspace, missing_pin, &io)
 	testing.expect(t, absent == {} && missing == {} && trace.ticks > 0)
 
 	// The expected pin differs while the record name and all filesystem checks pass.
 	wrong_pin := f.pin
-	wrong_pin.digest[0] ^= 2
-	absent, bad := load_stage_metadata_checked(&f.workspace, wrong_pin, &io)
-	testing.expect(t, absent == {} && bad == {primary = .Identity})
+	wrong_pin.digest[0] = 3
+	rejected, bad := load_stage_metadata_checked(&f.workspace, wrong_pin, &io)
+	testing.expect(t, rejected == {} && bad == {primary = .Identity})
 	ticks := trace.ticks
 	absent, bad = load_stage_metadata_checked(&f.workspace, f.pin, &io)
 	testing.expect(t, absent == {} && bad == {primary = .Identity} && trace.ticks == ticks)
@@ -212,7 +212,7 @@ stage_metadata_checked_tree_refusals :: proc(t: ^testing.T) {
 
 	for i in 0..<len(f.creation.nodes) {
 		changed := f.creation
-		changed.nodes[i].id.inode ^= 1
+		changed.nodes[i].id.inode += 1
 		progress = read_progress_begin({&trace, stage_read_tick})
 		bad = verify_stage_tree_checked(d.fd, dd.BUNDLE_NAME, d.id.device, &changed, &io)
 		testing.expect_value(t, bad, Read_IO_Failure{primary = .Identity})
@@ -262,7 +262,7 @@ stage_metadata_checked_close_failure_stops_and_unwinds :: proc(t: ^testing.T) {
 	for primary in ([?]dd.Error{.None, .Identity, .Timeout}) {
 		trace = {}
 		changed := f.creation
-		if primary == .Identity do changed.nodes[2].id.inode ^= 1 // Info.plist.
+		if primary == .Identity do changed.nodes[2].id.inode += 1 // Info.plist.
 		if primary == .Timeout {
 			trace.stop_at = first_close_ticks // Final tick before the first close.
 			trace.stop_error = .Timeout
