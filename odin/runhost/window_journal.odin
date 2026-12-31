@@ -405,7 +405,7 @@ journal_install :: proc(j: ^Window_Journal, successor: st.Stamp, op: rs.Operatio
 	case .Dispatch: hit_barrier(s, .After_Dispatch)
 	case .Complete: hit_barrier(s, .After_Receipt_Commit)
 	case .Park, .Answer_True, .Answer_False, .Poll, .Progress, .Stop, .Recover:
-	case .Replace_Reserve, .Prompt_Reject, .Prompt_Retry: // monitored-only, journal_validate never lets one commit
+	case .Replace_Reserve, .Prompt_Reject, .Prompt_Retry, .Watch_Meta: // legacy window journal refuses these
 	case .Reconcile, .Loss: // version two only, no window journal carries them
 	}
 	return .Committed

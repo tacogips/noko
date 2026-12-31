@@ -37,7 +37,7 @@ AUDIT = re.compile(r"axiom audit ok: .*\([0-9]+ declarations, [1-9][0-9]* theore
                    r"only propext/Classical.choice/Quot.sound\)")
 PROC = re.compile(r"\s*([A-Za-z_]\w*)\s*::\s*proc\(t: \^testing\.T\)")
 QUICK_UNIT = tuple(f"unit_check ok odin/{package} none {count} tests" for package, count in
-                   (("runstate", 14), ("runhost", 50), ("runstore", 11), ("flowplan/local", 10)))
+                   (("runstate", 16), ("runhost", 50), ("runstore", 11), ("flowplan/local", 10)))
 
 
 # Reviewed independently of the counted child's source discovery.

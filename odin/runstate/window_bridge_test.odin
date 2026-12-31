@@ -911,3 +911,93 @@ window_cache_lifetime_is_explicit_and_repeatable :: proc(t: ^testing.T) {
 	window_cache_release(b)
 	testing.expect(t, a.data == nil && b.data == nil && window_cache_item(b, 253) == nil)
 }
+
+@(test)
+attempt_watch_window_metadata_replays_without_moving_progress :: proc(t: ^testing.T) {
+	fx := wb_fixture(WB_AGENT, 2, 2)
+	if !testing.expect(t, fx != nil) {return}
+	defer wb_free_fixture(fx)
+	g := wb_rig(fx, 8)
+	if !testing.expect(t, g != nil) {return}
+	defer wb_rig_free(g)
+	g.h.watch, g.h.monitored, g.h.stall_ms = .Window, true, 1000
+	if !testing.expect(t, create(g.cur, fx.plan, g.h)) {return}
+
+	source := wb_do(g, wb_cmd(.Reserve)).record.issued[0]
+	if !testing.expect(t, wb_do(g, wb_cmd(.Dispatch, source)).status == .Prepared) {return}
+	testing.expect(t, wb_do(g, wb_cmd(.Watch_Meta, source)).status == .Invalid)
+	if !testing.expect(t, wb_do(g, wb_cmd(.Complete, source, .Success)).status == .Prepared) {return}
+	left := wb_do(g, wb_cmd(.Reserve)).record.issued[0]
+	right := wb_do(g, wb_cmd(.Reserve)).record.issued[0]
+	if !testing.expect(t, wb_do(g, wb_cmd(.Dispatch, left)).status == .Prepared) {return}
+	testing.expect(t, wb_do(g, wb_cmd(.Watch_Meta, right)).status == .Stale)
+	if !testing.expect(t, wb_do(g, wb_cmd(.Dispatch, right)).status == .Prepared) {return}
+	forged := left
+	forged.ticket.item = right.ticket.item
+	testing.expect(t, wb_do(g, wb_cmd(.Watch_Meta, forged)).status == .Stale)
+
+	old_active, old_cursor := g.cur.active, g.cc.cursor
+	head := g.cur.revision
+	meta := wb_do(g, wb_cmd(.Watch_Meta, right))
+	testing.expect(t, meta.status == .Prepared && meta.record.revision == head + 1)
+	testing.expect(t, meta.record.issued_count == 0 && meta.record.closed_count == 0)
+	testing.expect(t, g.cur.active == old_active && g.cc.cursor == old_cursor)
+
+	replayer := wb_replayer()
+	if !testing.expect(t, replayer != nil) {return}
+	defer wb_replayer_free(replayer)
+	replayed, cache, ok := wb_replay(replayer, g, g.count)
+	testing.expect(t, ok && wb_same(g.cur, g.cc, replayed, cache))
+
+	cancel := wb_do(g, wb_cmd(.Watch_Meta, left), true)
+	testing.expect(t, cancel.status == .Prepared && cancel.record.event.op == .Stop && cancel.record.terminal.cause == .Cancelled)
+}
+
+@(test)
+attempt_watch_window_replacement_retains_high_index_and_issue :: proc(t: ^testing.T) {
+	fx := wb_fixture(WB_AGENT, 10, 2)
+	if !testing.expect(t, fx != nil) {return}
+	defer wb_free_fixture(fx)
+	g := wb_rig(fx, 16)
+	if !testing.expect(t, g != nil) {return}
+	defer wb_rig_free(g)
+	g.h.watch, g.h.monitored, g.h.stall_ms = .Window, true, 1000
+	if !testing.expect(t, create(g.cur, fx.plan, g.h)) {return}
+	source, issued := wb_issue(g, true)
+	if !testing.expect(t, issued && wb_do(g, wb_cmd(.Complete, source, .Success)).status == .Prepared) {return}
+	for i in 0 ..< u32(9) {
+		key, started := wb_issue(g, true)
+		if !testing.expect(t, started && key.ticket.item == i) {return}
+		if !testing.expect(t, wb_do(g, wb_cmd(.Complete, key, .Success, wb_payload(g, .Plain, i))).status == .Prepared) {return}
+	}
+	old, started := wb_issue(g, true)
+	if !testing.expect(t, started && old.ticket.item == 9) {return}
+	cursor := g.cc.cursor
+	moved := wb_do(g, wb_cmd(.Replace_Reserve, old))
+	if !testing.expect(t, moved.status == .Prepared && moved.record.issued_count == 1) {return}
+	replacement := moved.record.issued[0]
+	testing.expect(t, replacement.ticket == old.ticket && replacement.attempt > old.attempt)
+	testing.expect(t, cursor == g.cc.cursor && g.cur.scheduler.used == cursor.used)
+	testing.expect(t, wb_do(g, wb_cmd(.Complete, old, .Success, wb_payload(g, .Plain, 9))).status == .Stale)
+
+	replayer := wb_replayer()
+	if !testing.expect(t, replayer != nil) {return}
+	defer wb_replayer_free(replayer)
+	replayed, cache, ok := wb_replay(replayer, g, g.count)
+	testing.expect(t, ok && wb_same(g.cur, g.cc, replayed, cache))
+
+	rotated := wb_do(g, wb_cmd(.Recover))
+	if !testing.expect(t, rotated.status == .Prepared && rotated.record.issued_count == 1) {return}
+	fresh := rotated.record.issued[0]
+	testing.expect(t, fresh.ticket == old.ticket && fresh.attempt > replacement.attempt)
+	testing.expect(t, wb_do(g, wb_cmd(.Dispatch, replacement)).status == .Stale)
+	if !testing.expect(t, wb_do(g, wb_cmd(.Dispatch, fresh)).status == .Prepared) {return}
+	testing.expect(t, cursor == g.cc.cursor && g.cur.scheduler.used == cursor.used)
+	if !testing.expect(t, wb_do(g, wb_cmd(.Complete, fresh, .Success, wb_payload(g, .Plain, 9))).status == .Prepared) {return}
+	testing.expect(t, wb_do(g, wb_cmd(.Complete, fresh, .Success, wb_payload(g, .Plain, 9))).status == .Stale)
+	_, joined := wb_issue(g, false)
+	testing.expect(t, joined)
+	testing.expect_value(t, string(input_view(g.cur)), `["r000","r001","r002","r003","r004","r005","r006","r007","r008","r009"]`)
+	replayed, cache, ok = wb_replay(replayer, g, g.count)
+	testing.expect(t, ok && wb_same(g.cur, g.cc, replayed, cache))
+}

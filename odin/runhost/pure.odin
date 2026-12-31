@@ -267,16 +267,21 @@ build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fing
 	if !ok {
 		return {}, false
 	}
+	return binding_envelope(magic, enc, boot, fingerprint), true
+}
+
+@(private)
+binding_envelope :: proc(magic: string, encoded: [st.HEADER_BYTES]u8, boot: [16]u8, fingerprint: [32]u8) -> (out: [BINDING_BYTES]u8) {
 	bt := boot
 	fpp := fingerprint
-	out: [BINDING_BYTES]u8
+	enc := encoded
 	copy(out[:8], magic)
 	copy(out[8:8 + st.HEADER_BYTES], enc[:])
 	copy(out[152:168], bt[:])
 	copy(out[168:200], fpp[:])
 	digest := sha256(out[:200])
 	copy(out[200:], digest[:])
-	return out, true
+	return out
 }
 
 decode_binding :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {

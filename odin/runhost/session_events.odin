@@ -144,6 +144,7 @@ event_kind_name :: proc "contextless" (o: rs.Operation) -> string {
 	case .Loss: return "loss"
 	case .Prompt_Reject: return "prompt_reject"
 	case .Prompt_Retry: return "prompt_retry"
+	case .Watch_Meta: return "watch_meta"
 	}
 	return "reserve"
 }

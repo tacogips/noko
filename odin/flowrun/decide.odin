@@ -315,3 +315,21 @@ scan :: proc(args: []string, standalone: bool) -> (req: Request, code: Code) {
 agy_name_ok :: proc "contextless" (s: string) -> bool {
 	return len(s) >= 5 && s[len(s) - 4:] == "/agy"
 }
+
+// Construct the explicit durable Codex watch grant without entering the
+// standalone grammar. Filesystem placement and plan access are checked at
+// admission and at the fresh child boundary.
+watch_codex_grant :: proc(executable, workdir, home, model: string, authorized, trusted: bool) -> (Grant, bool) {
+	if !authorized || !trusted {return {}, false}
+	grant := Grant{
+		executable = executable,
+		working_dir = workdir,
+		home = home,
+		model = model,
+		route = .Codex,
+		effort_medium = true,
+		child_per_dispatch = true,
+	}
+	if !grant_valid(&grant) {return {}, false}
+	return grant, true
+}

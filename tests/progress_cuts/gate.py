@@ -45,6 +45,36 @@ CONTROLS = [
 ]
 
 
+def watch_budget_replay(run, note, work):
+    target = ROOT / 'tests' / 'attempt_watch'
+    model = target / 'budget.qnt'
+    note(run('watch-quint-check', ['quint', 'typecheck', model]).returncode == 0, 'watch budget Quint types')
+    directed = work / 'watch-directed'
+    seeded = work / 'watch-seeded'
+    directed.mkdir()
+    seeded.mkdir()
+    r = run('watch-quint-directed', ['quint', 'test', model, '--backend', 'typescript',
+                                     '--match', '_run$', f'--seed={SEED}', '--out-itf',
+                                     directed / '{test}.itf.json'])
+    witnesses = [directed / (name + '.itf.json') for name in
+                 ('last_unit_run', 'handover_first_run', 'rerun_first_run')]
+    note(r.returncode == 0 and all(p.is_file() for p in witnesses), 'watch budget directed witnesses')
+    r = run('watch-quint-seeded', ['quint', 'run', model, '--backend', 'typescript', '--invariant', 'safe',
+                                   '--max-samples', TRACES, '--n-traces', TRACES, '--max-steps', DEPTH,
+                                   '--seed', SEED, '--out-itf', seeded / '{seq}.itf.json'])
+    corpus = sorted(seeded.glob('*.itf.json'))
+    note(r.returncode == 0 and len(corpus) == TRACES, f'watch budget seeded corpus (seed {SEED})')
+    binary = work / 'watch-budget-replay'
+    built = run('watch-budget-replay-build', ['odin', 'build', target / 'replay', '-vet', check_modes.tool(),
+                                             f'-out:{binary}'])
+    if not note(built.returncode == 0, 'watch budget replay build'):
+        return
+    traces = witnesses + corpus
+    r = run('watch-budget-replay', [binary, *traces])
+    note(r.returncode == 0 and f'Replayed {len(traces)} traces (attemptwatchbudget)' in r.stdout
+         and 'leaks=0 bad_frees=0' in r.stdout, 'watch budget production replay')
+
+
 def main():
     os.chdir(ROOT)
     if not os.environ.get('RAVEN_RUN_DIR'):
@@ -154,6 +184,8 @@ def main():
     r = run('deps-replay', deps + ['tests/progress_cuts/replay', '--require', 'odin/runhost',
                                    '--require', 'odin/runprogress'])
     note(r.returncode == 0, 'replay imports the public packages')
+
+    watch_budget_replay(run, note, work)
 
     (work / 'result.json').write_text(json.dumps({'seed': SEED, 'traces': len(names), 'failures': failures}))
     if failures:

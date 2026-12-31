@@ -41,7 +41,7 @@ except ModuleNotFoundError as absent:
 ROOT = Path(__file__).resolve().parents[2]
 # package directory, Odin package name, count of window tests
 PACKAGES = (
-    ("odin/runstate", "runstate", 14),
+    ("odin/runstate", "runstate", 16),
     ("odin/runhost", "runhost", 50),
     ("odin/runstore", "runstore", 11),
     ("odin/flowplan/local", "local", 10),

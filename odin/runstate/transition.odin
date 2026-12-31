@@ -205,17 +205,17 @@ settle :: proc(s: ^Workspace, plan: ^fc.Plan, r: ^Record, index: int, data: []u8
 	return true
 }
 
-// Strict set: tags 0 to 14. Anything else, including a forged enum value, is
+// Strict set: tags 0 to 14, plus tag 15 for a watch. Anything else, including a forged enum value, is
 // unknown. Each mode still refuses the tags it does not admit: Reconcile and
 // Loss need a version two run, Replace_Reserve a monitored run without prompt
 // repair and the two prompt edges a prompt repair header.
-operation_known :: proc "contextless" (op: Operation) -> bool {
-	return u8(op) <= u8(Operation.Prompt_Retry)
+operation_known :: proc "contextless" (op: Operation, watch := false) -> bool {
+	return u8(op) <= u8(Operation.Prompt_Retry) || (watch && op == .Watch_Meta)
 }
 
 @(private)
 check_command :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
-	if !operation_known(c.op) || u8(c.outcome) > u8(Outcome.Lost) ||
+	if !operation_known(c.op, s.header.watch == .Normal) || u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
 	// Monitored (tag 12) and version two (tags 10, 11) never mix.
 	if s.pause_uncertain && (s.header.monitored || c.op == .Replace_Reserve) {return 0, .Invalid}
@@ -241,11 +241,15 @@ check_command :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -
 		} else if !wait_may_answer(s, c.key) {return 0, .Stale}
 		return i, .Prepared
 	}
-	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete || c.op == .Replace_Reserve {
+	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete || c.op == .Replace_Reserve || c.op == .Watch_Meta {
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, want)
 		// A lost effect supplies no output and no progress.
 		if !ok || (want == .Dispatched && s.active[i].lost) || !dependency_live(s, plan, c.key.ticket, s.active[i].reservation_revision) {return 0, .Stale}
+		if c.op == .Watch_Meta && (len(c.payload) != 0 || c.key.ticket.step >= u32(plan.n_steps) ||
+		   fc.plan_node_kind(plan, c.key.ticket.step) != .Agent) {
+			return 0, .Invalid
+		}
 		if want == .Dispatched && c.key.ticket.wave != 0 && s.mixed.source.ticket.serial != 0 &&
 		   !mixed_live_dispatch(s,plan,s.active[i]) {return 0, .Stale}
 		if c.op == .Complete && c.outcome == .Success && !mixed_output_valid(s,plan,c.key,c.payload) {return 0, .Invalid}
@@ -279,7 +283,7 @@ propose :: proc(
 	sample: Sample, command: Command, scratch: ^Workspace, replay: bool,
 ) -> Decision {
 	if current == nil || scratch == nil || scratch == current || plan == nil || !plan.admitted ||
-	   current.revision == 0 || current.revision > MAX_REVISION {return {}}
+	   current.header.watch == .Window || current.revision == 0 || current.revision > MAX_REVISION {return {}}
 	if current.header.identity != expected {return {status = .Rejected_Identity}}
 	if revision != current.revision {return {status = .Rejected_Revision}}
 	if current.terminal.cause != .None {return {status = .Frozen}}
@@ -364,7 +368,7 @@ propose :: proc(
 				old := s.active[i]
 				high := s.highest_attempt + 1
 				if s.receipts[old.key.ticket.serial-1].disposition != .Absent {return {status = .Stale}}
-				if high > u64(s.header.limit) + MAX_REPLACEMENTS || revision >= MAX_REVISION-1 {
+				if (s.header.watch == .Off && high > u64(s.header.limit) + MAX_REPLACEMENTS) || revision >= MAX_REVISION-1 {
 					return {status = .Idle}
 				}
 				key := Key{expected, old.key.ticket, high}
@@ -382,6 +386,7 @@ propose :: proc(
 			if command.key.ticket.wave != 0 && s.mixed.source.ticket.serial != 0 &&
 			   !mixed_dispatch(s,plan,s.active[i]) {return {}}
 		case .Progress: s.active[i].last_progress_ms = tick.now_ms
+		case .Watch_Meta: // metadata advances the journal only
 		case .Park: s.wait = Wait{phase = .Pending, park = command.key, revision = r.revision}
 		case .Answer_True, .Answer_False:
 			s.wait.phase = .Answered

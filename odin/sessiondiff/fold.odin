@@ -327,7 +327,7 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 			   rec.event.key != f.park {return false}
 			if _, ok := live_row(f, rec.event.key, .Reserved); !ok {return false}
 			f.wait = .Answered
-		case .Stop, .Poll, .Replace_Reserve, .Prompt_Reject, .Prompt_Retry:
+		case .Stop, .Poll, .Replace_Reserve, .Prompt_Reject, .Prompt_Retry, .Watch_Meta:
 			// Replace_Reserve, Prompt_Reject and Prompt_Retry are monitored-only;
 			// this reader accepts no monitored runs.
 			return false

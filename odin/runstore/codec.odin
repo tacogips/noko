@@ -52,7 +52,7 @@ format_valid :: proc "contextless" (contract: Contract, mode: Image_Mode, monito
 // Encode only validated metadata of a normal image. The default is the exact
 // version-one layout. A version two header is never monitored.
 encode_header :: proc (h: rs.Header, contract := Contract.V1) -> (out: [HEADER_BYTES]u8, ok: bool) {
-	if !format_valid(contract, .Normal, h.monitored, h.commands) {return {}, false}
+	if h.watch != .Off || !format_valid(contract, .Normal, h.monitored, h.commands) {return {}, false}
 	version := wire_version(contract)
 	if h.monitored {version = HEADER_VERSION_MONITORED}
 	if h.commands {version = HEADER_VERSION_COMMAND}
@@ -66,17 +66,17 @@ encode_header :: proc (h: rs.Header, contract := Contract.V1) -> (out: [HEADER_B
 @(private)
 encode_header_version :: proc (h: rs.Header, version: u16) -> (out: [HEADER_BYTES]u8, ok: bool) {
 	if version == IMAGE_VERSION_NORMAL {return encode_header(h)}
-	if version != IMAGE_VERSION_WINDOW || h.monitored || h.commands {return {}, false}
+	if version != IMAGE_VERSION_WINDOW || h.monitored || h.commands || h.watch != .Off {return {}, false}
 	return encode_header_wire(h, header_magic(.V1), u64(version))
 }
 
 @(private)
-encode_header_wire :: proc (h: rs.Header, magic: string, wire: u64) -> (out: [HEADER_BYTES]u8, ok: bool) {
+encode_header_wire :: proc (h: rs.Header, magic: string, wire: u64, frame_bytes := FRAME_BYTES) -> (out: [HEADER_BYTES]u8, ok: bool) {
 	// The normal and window headers cannot preserve a prompt repair receipt.
 	if !rs.header_valid(h) || h.prompt_retry {return {}, false}
 	copy(out[0:8], transmute([]u8)magic)
 	put_le(out[8:10], wire)
-	put_le(out[10:12], FRAME_BYTES)
+	put_le(out[10:12], u64(frame_bytes))
 	put_le(out[12:20], h.identity.run_id)
 	for b, i in h.identity.definition {out[20+i] = b}
 	for b, i in h.identity.policy {out[52+i] = b}
@@ -126,6 +126,13 @@ decode_header_row :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, mo
 	}
 	digest := hash_bytes(bytes[:112])
 	for b, i in digest {if b != bytes[112+i] {return {}, {}, {}, false}}
+	read_header_body(bytes, &h)
+	if !rs.header_valid(h) {return {}, {}, {}, false}
+	return h, contract, mode, true
+}
+
+@(private)
+read_header_body :: proc "contextless" (bytes: []u8, h: ^rs.Header) {
 	h.identity.run_id = get_le(bytes[12:20])
 	copy(h.identity.definition[:], bytes[20:52])
 	copy(h.identity.policy[:], bytes[52:84])
@@ -133,8 +140,6 @@ decode_header_row :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, mo
 	h.start_ms = get_le(bytes[88:96])
 	h.deadline_ms = get_le(bytes[96:104])
 	h.stall_ms = get_le(bytes[104:112])
-	if !rs.header_valid(h) {return {}, {}, {}, false}
-	return h, contract, mode, true
 }
 
 encode_seal :: proc (revision: u64, digest: Digest, contract := Contract.V1) -> (out: [SEAL_BYTES]u8, ok: bool) {
@@ -148,14 +153,23 @@ encode_seal :: proc (revision: u64, digest: Digest, contract := Contract.V1) -> 
 }
 
 decode_seal :: proc (bytes: []u8, physical_size: u64, contract := Contract.V1) -> (revision: u64, digest: Digest, ok: bool) {
-	if len(bytes) != SEAL_BYTES || !contract_known(contract) || string(bytes[:8]) != seal_magic(contract) {return 0, {}, false}
-	r := get_le(bytes[8:16])
-	expected_size, valid := image_size(r)
+	if len(bytes) != SEAL_BYTES {return 0, {}, false}
+	rev := get_le(bytes[8:16])
+	expected_size, valid := image_size(rev)
 	if !valid || physical_size != expected_size {return 0, {}, false}
+	return decode_seal_body(bytes, contract)
+}
+
+@(private)
+decode_seal_body :: proc(bytes: []u8, contract: Contract) -> (u64, Digest, bool) {
+	if len(bytes) != SEAL_BYTES || !contract_known(contract) || string(bytes[:8]) != seal_magic(contract) {
+		return 0, {}, false
+	}
 	hash := hash_bytes(bytes[:48])
 	for b, i in hash {if b != bytes[48+i] {return 0, {}, false}}
+	digest: Digest
 	copy(digest[:], bytes[16:48])
-	return r, digest, true
+	return get_le(bytes[8:16]), digest, true
 }
 
 // Check the envelope and chain digest before any record body is interpreted.

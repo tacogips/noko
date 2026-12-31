@@ -35,6 +35,7 @@ when RUNHOST_DRIVER {
 			.Replace_Reserve = "replace",
 			.Prompt_Reject = "prompt_reject",
 			.Prompt_Retry = "prompt_retry",
+			.Watch_Meta = "watch_meta",
 		}
 		for op in rs.Operation {
 			testing.expect_value(t, cut_op_name(op), expected[op])

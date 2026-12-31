@@ -174,7 +174,7 @@ report_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^r
 	// Neither record settles an execution. A lost dispatch stays open. A
 	// reconciled one is closed as uncertain by the terminal receipt.
 	case .Loss, .Reconcile:
-	case .Reserve, .Progress, .Stop, .Poll, .Recover, .Park, .Answer_True, .Answer_False:
+	case .Reserve, .Progress, .Stop, .Poll, .Recover, .Park, .Answer_True, .Answer_False, .Watch_Meta:
 	}
 }
 

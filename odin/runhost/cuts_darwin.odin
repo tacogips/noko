@@ -295,6 +295,7 @@ when RUNHOST_DRIVER {
 		case .Loss: return "loss"
 		case .Prompt_Reject: return "prompt_reject"
 		case .Prompt_Retry: return "prompt_retry"
+		case .Watch_Meta: return "watch_meta"
 		}
 		unreachable()
 	}

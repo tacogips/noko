@@ -53,6 +53,9 @@ Operation :: enum u8 {
 	Reconcile = 10, Loss = 11, Replace_Reserve = 12,
 	Prompt_Reject = 13,
 	Prompt_Retry = 14,
+	// Keyed observation without a scheduler effect. Only a watch journal
+	// may select it, with its accompanying evidence commitment.
+	Watch_Meta = 15,
 }
 Outcome :: enum u8 {None, Success, Failed, Internal, Out_Of_Memory, Cancelled, Timeout, Lost}
 Stop_Reason :: enum u8 {None, Cancel, Clock_Lost, Internal, Out_Of_Memory, Exhausted}

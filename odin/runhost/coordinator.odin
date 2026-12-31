@@ -241,7 +241,7 @@ do_append :: proc(
 		case .Complete: hit_barrier(s, .After_Receipt_Commit)
 		case .Park: hit_barrier(s, .After_Park)
 		case .Answer_True, .Answer_False: hit_barrier(s, .After_Answer)
-		case .Poll, .Progress, .Stop, .Recover, .Replace_Reserve, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry:
+		case .Poll, .Progress, .Stop, .Recover, .Replace_Reserve, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry, .Watch_Meta:
 		}
 		return .Committed, result
 	}

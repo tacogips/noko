@@ -74,7 +74,7 @@ append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, 
 // reach it through append/recover, which enforce the Recover/Exhausted
 // guards and the takeover recovery fence.
 @(private)
-append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, window: Window_Validate = nil, window_ctx: rawptr = nil) -> (result: Commit_Result, successor: Stamp) {
+append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding, sample: rs.Sample, command: rs.Command, record: rs.Record, reader: Result_Reader, ctx: rawptr, scratch: ^rs.Workspace, recovery: bool, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, select_fn: Select_Fn = nil, window: Window_Validate = nil, window_ctx: rawptr = nil, watch: Watch_Append = {}) -> (result: Commit_Result, successor: Stamp) {
  result.status.phase = .Validate
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
@@ -82,8 +82,14 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Workspace))}
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
- if binding.plan == nil || binding.plan != owner.plan || (binding.mode == .Window) != (window != nil) ||
-    !format_valid(binding.contract, binding.mode, current.header.monitored, current.header.commands) {result.status.reason = .Invalid; return}
+ watched := current.header.watch != .Off
+ if watched != (watch.visit != nil) || binding.plan == nil || binding.plan != owner.plan ||
+    (binding.mode == .Window) != (window != nil) ||
+    (watched && (current.header.watch != .Normal || binding.mode != .Normal || binding.contract != .V1)) ||
+    (!watched && !format_valid(binding.contract, binding.mode, current.header.monitored, current.header.commands)) {
+  result.status.reason = .Invalid; return
+ }
+ kind := Entry_Kind.Watch_Image if watched else Entry_Kind.Image
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
  if owner.recovery_required && !recovery && !(command.event.op == .Stop && command.event.reason == .Clock_Lost) {result.status.reason = .Invalid; return}
  // The binding, the workspace and the image must all name one contract.
@@ -97,7 +103,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  if opened.reason != .None {result.status = opened; return}
  defer if result.status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
  defer owner_release_fd(owner, dir)
- source, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
+ source, reason := open_selected_image(dir, owner.root_device, owner.root_uid, kind)
  if reason != .None {result.status.reason = reason; return}
  defer owner_release_fd(owner, source)
  // Only an ordinary window append on the very cursor that verified it.
@@ -106,9 +112,19 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
     tail.header == current.header && tail.summary.mode == binding.mode && tail.summary.contract == binding.contract {
   known = tail
  }
- header, selected, pin, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx, known)
- if valid != .None {result.status.reason = valid; return}
- if header != current.header || selected.mode != binding.mode || selected.contract != binding.contract {result.status.reason = .Identity_Mismatch; return}
+ header := current.header
+ selected: Summary
+ pin: Window_Pin
+ if watched {
+  observed, why := inspect_watch_opened(owner, token, dir, source, header, accept_watch_envelope, nil, cancel, cancel_ctx)
+  if why != .None {result.status.reason = why; return}
+  selected = {identity = observed.identity, revision = observed.revision, digest = observed.digest, mode = binding.mode}
+ } else {
+  valid: Reason
+  header, selected, pin, valid = validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx, known)
+  if valid != .None {result.status.reason = valid; return}
+  if header != current.header || selected.mode != binding.mode || selected.contract != binding.contract {result.status.reason = .Identity_Mismatch; return}
+ }
  if reason = compare_head(stamp, selected); reason != .None {result.status.reason = reason; return}
  if window != nil {
   reason = validate_window_transition(current, binding, record, window, window_ctx, scratch)
@@ -118,7 +134,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  if reason != .None {result.status.reason = reason; return}
  meta, ok := fd_metadata(source)
  if !ok {result.status.reason = .IO; return}
- if reason = cleanup_pending(dir, source, owner.root_device, owner.root_uid, owner, token, stamp.identity.run_id, true); reason != .None {
+ if reason = cleanup_pending(dir, source, owner.root_device, owner.root_uid, owner, token, stamp.identity.run_id, true, kind); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }
@@ -127,7 +143,13 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  if created != .None {result.status.reason = created; return}
  writer_open := true
  defer if writer_open {_ = owner_close_fd(owner, fd)}
- summary, staged := stage_append(source, fd, meta.size, selected, record, native_transfer, cancel, cancel_ctx, Scanned{header, pin})
+ summary: Summary
+ staged: Reason
+ if watched {
+  summary, staged = stage_watch_append(source, fd, header, stamp, binding.mode, record, watch.evidence, cancel, cancel_ctx)
+ } else {
+  summary, staged = stage_append(source, fd, meta.size, selected, record, native_transfer, cancel, cancel_ctx, Scanned{header, pin})
+ }
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
@@ -136,7 +158,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  // are the ones the selection above matched against the selected image.
  prior: Maybe(Verified_Tail)
  if tail, have := known.?; have && tail.summary == selected && tail.pin == pin {prior = tail}
- if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx, pin_out = &candidate_pin, prior = prior); reason != .None {
+ if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx, pin_out = &candidate_pin, prior = prior, watch = watch); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }
@@ -160,8 +182,8 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  }
  if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) || !pinned_ok || !same_inode(candidate, pinned_meta) || candidate.size != pinned_meta.size ||
     !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) ||
-    !private_named_binding(dir, source, "journal", .Image, owner.root_device, owner.root_uid) ||
-    !private_named_binding(dir, i32(pinned), "pending", .Image, owner.root_device, owner.root_uid) {
+    !private_named_binding(dir, source, "journal", kind, owner.root_device, owner.root_uid) ||
+    !private_named_binding(dir, i32(pinned), "pending", kind, owner.root_device, owner.root_uid) {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Ownership_Lost; return
  }
  // Cancellation is sampled until publication starts; once renameat is
