@@ -66,7 +66,9 @@ exchange_refresh :: proc(env: ^Env, g: ^auth.Grant, out: ^auth.Refreshed, exact_
 	defer transport.response_destroy(&answer.inner)
 	if answer.failed != .None {
 		env.code = answer.failed
-		if approved == nil && answer.sent_unknown {return .Rejected}
+		// A lost reply or a success head with an unreadable body may
+		// hide a rotation. Fence the social binding in either case.
+		if approved == nil && (answer.sent_unknown || answer.status == 200) {return .Rejected}
 		when MUTANT == "network_rejects" {
 			return .Rejected
 		}

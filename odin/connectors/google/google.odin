@@ -76,7 +76,7 @@ Status :: enum u8 {
 Post_Result :: struct {
 	failed:       transport.Code,
 	sent_unknown: bool,
-	status:       int,
+	status:       int,  // received HTTP status, even if the body failed
 	body:         []u8, // borrowed from inner, or from the scripted answer
 	inner:        transport.Response,
 }
@@ -218,7 +218,7 @@ post_transport :: proc(env: ^Env, url: string, form: []u8) -> Post_Result {
 	)
 	if f.code != .None {
 		transport.response_destroy(&resp)
-		return {failed = f.code, sent_unknown = f.delivery == .Unknown}
+		return {failed = f.code, sent_unknown = f.delivery == .Unknown, status = f.status}
 	}
 	return {status = resp.status, body = resp.body, inner = resp}
 }
