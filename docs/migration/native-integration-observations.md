@@ -297,3 +297,42 @@ dispatch barriers. These use a private fixture helper. At `6c5308457`
 the safety check reported zero findings in 3,770 files, all seven
 controls passed and the check-mode gate covered 1,587 compile commands
 (`safety60.log`, `modes60.log`).
+
+## Managed application and image model on 2027-01-01
+
+At `81aebd4ab` the managed application passed independent review after
+the launch buttons were exercised in actual views. The first attempt to
+run the new Flows test failed to compile because two local names shadowed
+outer bindings. After the test-only rename, the five affected packages
+passed 121 tests in total (`gb-unit1.log`, `gb-flows2.log`). The settings
+journey needed the check CLI. Once prepared, all 24 tests passed
+(`expair1.log`, `gset-unit2.log`). See `gb-check1.log`, `gset-check1.log`,
+`gw-check4.log` and the 17 application tests in `gapp-unit7.log`.
+
+The launcher held both [incumbent lock paths](managed-incumbent.md)
+to the same release policy. Its 13 new custody cases, 23 prior cases,
+30 record controls and legacy and metadata refusals passed in
+`inclaunch1.log`. Removing either lock probe independently triggered
+the premature release assertion in `incmut1.log`. The current consumer
+passed nine tests, rejected 61 faults and matched 61,216 rows across
+1,019 traces in `genrep3.log`. An attachment without verified incumbent
+identity still cannot authorize automatic release. Native staging,
+fresh installation and full product acceptance remain separate.
+
+At `f179be513` the [desktop image model](desktop-image-prestate.md)
+retained all 84,620 decoded rows from 107 directed and 1,000 random
+traces and the same six violation witnesses (`image3.log`,
+`image-cmp1.log`, `image-negcmp1.log`). The previous compiler failure
+is retained in `image-pos1.log`. Veil checked 15,507 states in
+`image-pos2.log`. The alias checker passed nine tests in
+`imgalias-t1.log`. The independent comparison covered 57 observations
+in 29 families, using the emitted transition relation, raw values and
+rendered observations. A direct duplicate completion used a different
+keychain flag from the ordinary action. Both forms refused the event and
+kept the pending request. See `img-lowering.json`, `imgcmp4.log` and
+`imgvariant.log`. The model prerequisite passed independent review.
+Native replay, production and release are still open.
+
+At `81e1b4737` the integrated safety scanner found no issues across
+3,771 files, all seven Odin controls passed and the check-mode gate
+covered 1,587 commands (`safety61.log`, `modes61.log`).
