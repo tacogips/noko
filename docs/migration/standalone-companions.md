@@ -22,6 +22,10 @@ signing, installation or passing evidence is claimed.
    no partial inventory or WAV becomes a successful result. Preserve prior
    committed output and report any uncertain effect. Every acquired resource
    has one owner through completion, cancellation and failure.
+   For each suspended spawn, every attempt to send SIGCONT requires a
+   verified current guest and an open launch decision. Denial closes that
+   decision permanently, including during cleanup. Only a successful
+   resume permits protocol traffic or graceful shutdown.
 
 ## What is missing
 
@@ -241,6 +245,45 @@ The trusted operator controls the selected executable and private HOME.
 A hostile owner replacing the executable before invocation or restoring
 all private state is outside this local trust boundary.
 
+### Suspended child ownership
+
+Apply this order to standalone storage `Child`, voice `Process` (both
+inventory and listen) and Apple `Effect_Child`. Track successful resume
+separately from PID ownership, elapsed time and verification success.
+
+1. Check admission before spawn. Spawn suspended in a new group led by
+   the child. Storage must add group creation and suspension to its
+   close-on-exec flags before using negative PID signals. Never signal
+   the caller's group. On spawn failure close acquired descriptors only.
+2. On success immediately record the owned positive PID and group with
+   `resumed = false`, before any fallible parent setup. Finish descriptor
+   setup, verify the live guest and recheck bindings, applicable authority,
+   deadline and cancellation. Only the launch owner may then issue one
+   SIGCONT to that PID. Set `resumed` only on success, before handing off
+   for exchange. A failed signal is terminal. Never retry it in teardown.
+3. On any pre-resume failure, including close or nonblocking setup failure,
+   mismatch, uncertainty, expiry or cancellation, forbid transfer and
+   immediately issue SIGKILL to the owned group then directly to the
+   leader, attempting both even if the first fails. No SIGTERM, grace
+   interval, SIGCONT, protocol shutdown or drain wait. Close all remaining
+   ends once and reap the exact leader. A failed close cannot skip reaping.
+   After successful resume retain each role's normal stop, drain, escalation
+   and join rules. Cleanup never issues SIGCONT.
+4. Finish group signaling before collecting the leader. Retry interrupted
+   waits within existing cleanup limits even after cancellation. Record
+   signal, close and wait failures. Only a matching terminal wait confirms
+   reap. Invalidate signal targets on reap or loss of ownership, never
+   signal a reused ID, and make repeated cleanup harmless. Surface
+   unconfirmed cleanup as failure without claiming reap or changing an
+   uncertain dispatch to a proven refusal.
+
+In `storagecli/child_darwin.odin` cover partial setup in `spawn_worker_with`
+and finish verification before `run_darwin.odin` enters `exchange_reply`.
+In `voice/helper_darwin.odin` complete failed-start cleanup inside
+`spawn_helper` since both callers return immediately on error. Bypass
+`end_helper`'s normal TERM grace for a suspended child. Keep ordinary
+unsuspended paths distinct from denied suspended launches.
+
 ### Voice
 
 Preserve [capture](completion-voice.md) and [lifecycle](noko-voice-input-lifecycle.md).
@@ -266,6 +309,16 @@ boundaries. Resolve only the sealed sibling of the real host. Retain tree
 depth 12 and 1024-entry limits, exact executable, strict static and live
 checks, suspended launch, signed parent and private pipes before accepting
 a request. Preserve deadlines, wire limits and all existing helper verbs.
+
+Correct the existing Apple path for ordinary and standalone use.
+In `helper_darwin.odin`, add the resume flag to `Effect_Child`. Keep
+`helper_start` as the sole resume site after `live_helper` and the final
+launch checks. In `effects_darwin.odin`, preserve `native_effect`'s call
+to `helper_stop` even on failed start. Branch there on ownership and
+successful resume before graceful shutdown. Remove the unconditional
+SIGCONT and reserve the 300 ms TERM grace for resumed children only.
+Keep `helper_finish`'s successful reap terminal. Report stream closure
+and confirmed reap separately, retaining the unreaped diagnostic.
 
 The owner independently checks the intended arm64 CDHash and signer
 against trusted build evidence and inspection. With users stopped, the
@@ -308,6 +361,18 @@ unknown. Never retry. No claim that revocation undoes an effect already sent.
 
 ## Execution slices and proof boundaries
 
+The first independent task is the fixture oracle in step 1. Write literal
+expected paths, kinds, modes and canonical manifest bytes for each set,
+one-field rejection vectors and the ordered launch observations below
+under `tests/standalone_companions/`. Derive them from this contract
+without importing the producer, receiver or Odin decisions. This needs
+no signing, model execution or runtime changes. It supplies expectations
+only. After review, specify both models independently. The coordinator
+must establish each model's positive and negative obligations before
+its dependent Odin work. The existing Apple teardown repair can proceed
+after the launch gate alone, against the existing Apple fixture, before
+kit integration. Keep standalone integration in step 4 order.
+
 1. Freeze the table, malformed vectors and independent fixture oracle in
    `tests/standalone_companions/`. Specify `odin/companion/publication.qnt`
    before implementing the transaction. Model two attempts, one destination,
@@ -324,6 +389,14 @@ unknown. Never retry. No claim that revocation undoes an effect already sent.
    `currentAtDispatch`, `currentAtDisclosure`, `atMostOneCommit`,
    `noFallback` and `ownedUntilReaped`. Include post bypass of companion
    discovery only. Refute guest-swap acceptance and stale-grant commit.
+   Distinguish suspended, verified but suspended, resumed, denied pending
+   cleanup, reaped and unconfirmed. Observe signal attempts and outcomes
+   separately, including cleanup, group and PID kills and terminal wait.
+   Include setup failure, cancellation after verification, failed resume,
+   lost wait and repeated stop. Check that denial cannot enter grace or
+   resume and that confirmed cleanup requires the matching reap. Refute
+   a cleanup-only SIGCONT after mismatch even with zero requests. Witness
+   both denied cleanup and a successful verified launch through reap.
    Keep finite domains explicit and verify all reachable states of each
    abstraction. Record init, operation and all inputs in post-state.
 3. Implement pure decoding, matching and publication transitions with
@@ -386,6 +459,28 @@ proves filesystem durability, signing, native permission or physical IO.
   A to B to A, changed and reused pins, denied old rights and no automatic
   replay. Independently count launches, resumes, requests, effects and
   disclosures. Require zero downstream actions after each refusal point.
+* For each role, use a fixture-only recorder at the actual spawn, signal,
+  grace, transfer, close and wait calls, including all cleanup paths.
+  Collect ordered targets, arguments and results outside the child and
+  compare with the frozen oracle. Keep production descriptor sets intact.
+  Pair this with a fixture entry marker before protocol handling. A clean
+  run must show one suspended spawn, matching live check, one successful
+  PID SIGCONT, entry and one terminal reap. Missing observations fail.
+* Preserve the Apple `tests/apple_effects/check.py` before-launch swap
+  and APP_UNAVAILABLE exit 5. Force a distinct signed guest between the
+  last static check and spawn and require proof it was spawned suspended
+  and rejected live. Separately replace the path after suspended spawn
+  before rebinding. Exercise both races for all roles. An earlier refusal
+  cannot satisfy a post-spawn case. Require group SIGKILL then PID SIGKILL,
+  closed streams, one matching terminal reap and no surviving child.
+  Require zero SIGCONT attempts, TERM, grace, entry markers, grant or
+  request bytes, effects and disclosures. Endpoint silence alone cannot
+  establish this. Repeat for setup failure, expiry and cancellation before
+  resume. For injected resume failure allow exactly one failed verified
+  attempt and no retry. Inject interrupted waits and unconfirmed cleanup
+  separately. Require explicit failure on lost confirmation. Restore the
+  old teardown SIGCONT in a mutant and require failure on that signal
+  even if the guest never reaches its endpoint.
 * Reuse `tests/voice_capture` synthetic input inventory, exact ordered
   CLI lines, empty list, nondefault UID with spaces, omitted UID and both
   processing choices. Test unknown UID, lost device, malformed frames,
