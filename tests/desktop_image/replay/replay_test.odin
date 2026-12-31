@@ -65,7 +65,7 @@ complete_trace_includes_initial_refusal_and_successor :: proc(t: ^testing.T) {
 every_coordinate_detects_divergence :: proc(t: ^testing.T) {
 	source := fixture()
 	Change :: struct { before, after: string }
-	for change in [?]Change{
+	for change in ([?]Change{
 		{`"op":"init"`, `"op":"observe"`},
 		{`"reply":"ready"`, `"reply":"observed"`},
 		{`"observed":{"#bigint":"0"},"binding":{"#bigint":"0"}`, `"observed":{"#bigint":"3"},"binding":{"#bigint":"0"}`},
@@ -73,7 +73,7 @@ every_coordinate_detects_divergence :: proc(t: ^testing.T) {
 		{`"requested":{"#bigint":"2"}`, `"requested":{"#bigint":"3"}`},
 		{`"reply":"refused"`, `"reply":"accepted"`},
 		{`"last":{"#bigint":"1"}`, `"last":{"#bigint":"2"}`},
-	} {
+	}) {
 		bad, replaced := strings.replace_all(source, change.before, change.after, context.temp_allocator)
 		testing.expect(t, replaced)
 		testing.expectf(t, replay_text(bad, 4) == 1, "comparison for %s", change.before)
@@ -84,7 +84,7 @@ every_coordinate_detects_divergence :: proc(t: ^testing.T) {
 strict_itf_rejects_extra_duplicate_missing_and_mistyped_fields :: proc(t: ^testing.T) {
 	source := fixture()
 	Change :: struct { before, after: string }
-	for change in [?]Change{
+	for change in ([?]Change{
 		{`"format":"ITF"`, `"format":"ITF","format":"ITF"`},
 		{`"vars":[`, `"extra":false,"vars":[`},
 		{`["input","op"`, `["op","input"`},
@@ -106,7 +106,7 @@ strict_itf_rejects_extra_duplicate_missing_and_mistyped_fields :: proc(t: ^testi
 		{`"op":"complete"`, `"op":"tool"`},
 		{`"outcome":"clean"`, `"outcome":"none"`}, // Invalid for complete.
 		{`"detaches":{"#bigint":"0"}`, `"detaches":{"#bigint":"4"}`},
-	} {
+	}) {
 		bad, replaced := strings.replace_all(source, change.before, change.after, context.temp_allocator)
 		testing.expect(t, replaced)
 		testing.expectf(t, replay_text(bad, 4) == 2, "strict decode for %s", change.after)

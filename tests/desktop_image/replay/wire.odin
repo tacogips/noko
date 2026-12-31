@@ -5,6 +5,7 @@ import image "../../../odin/desktopimage"
 import q "../../../vendor/raven/quint-odin"
 
 OPERATIONS :: [image.Operation]string {
+	.Invalid = "",
 	.Init = "init", .Begin = "begin", .Complete = "complete", .Crash = "crash",
 	.Lost_Acknowledgement = "lostAcknowledgement", .Cancel = "cancel",
 	.Custody_Lost = "custodyLost", .Expired = "expired", .Restart = "restart",
@@ -14,11 +15,13 @@ COMPLETIONS :: [image.Completion]string {
 	.None = "none", .Clean = "clean", .Failed = "failed", .Unknown = "unknown",
 }
 REPLIES :: [image.Reply]string {
+	.Invalid = "",
 	.Ready = "ready", .Started = "started", .Accepted = "accepted", .Refused = "refused",
 	.Observed = "observed", .Recovery = "recovery", .Contained = "contained",
 	.Failed = "failed", .Unknown = "unknown",
 }
 PHASES :: [image.Phase]string {
+	.Invalid = "",
 	.Idle = "idle", .Active = "active", .Failed = "failed", .Refused = "refused", .Recovery = "recovery", .Received = "received",
 }
 MOUNTS :: [image.Mount_Status]string {
@@ -207,9 +210,9 @@ decode_trace :: proc(root: q.Json_Value, row_count: int) -> (decoded: q.Json_Arr
 	if !meta_ok || format != "ITF" || status != "ok" do return nil, fault("trace.#meta")
 	vars, vars_ok := lookup(o, "vars").(q.Json_Array)
 	if !vars_ok || len(vars) != len(VARS) do return nil, fault("trace.vars")
-	for item, i in vars {
-		name, is_text := item.(string)
-		if !is_text || name != VARS[i] do return nil, fault("trace.vars")
+	for expected, i in VARS {
+		name, is_text := vars[i].(string)
+		if !is_text || name != expected do return nil, fault("trace.vars")
 	}
 	rows, rows_ok := lookup(o, "states").(q.Json_Array)
 	if !rows_ok || len(rows) == 0 || len(rows) != row_count do return nil, fault("trace.states row count")

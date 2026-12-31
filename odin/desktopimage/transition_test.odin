@@ -4,8 +4,8 @@ import "core:testing"
 
 @(test)
 release_receipts :: proc(t: ^testing.T) {
-	for attempt in [2]Attempt{.A, .B} {
-		for id in [2]Submission_ID{.A, .B} {
+	for attempt in ([2]Attempt{.A, .B}) {
+		for id in ([2]Submission_ID{.A, .B}) {
 			m := prefix(t, .Receipt, attempt, id)
 			row := snapshot(m)
 			s := row.s
@@ -63,11 +63,11 @@ invalid_commands_are_disabled :: proc(t: ^testing.T) {
 @(test)
 disabled_completions_record_refusals :: proc(t: ^testing.T) {
 	m := prefix(t, .None)
-	for r in [?]Request{{.A, .None}, {.B, .Produce_Grant}, {.A, .Build_Argv}} {
-		before := snapshot(m)
+	for r in ([?]Request{{.A, .None}, {.B, .Produce_Grant}, {.A, .Build_Argv}}) {
+		pre := snapshot(m)
 		outcome := Outcome{completion = .Unknown, observed = .Changed_Bytes}
 		testing.expect(t, complete(&m, r, outcome))
-		testing.expect_value(t, snapshot(m), Row{.Complete, {r, outcome}, before.s, .Refused, .Produce_Grant})
+		testing.expect_value(t, snapshot(m), Row{.Complete, {r, outcome}, pre.s, .Refused, .Produce_Grant})
 	}
 	m = prefix(t, .Sign_Outer)
 	before := snapshot(m)
@@ -82,7 +82,7 @@ disabled_completions_record_refusals :: proc(t: ^testing.T) {
 every_boundary_fences_failed_and_uncertain_invocations :: proc(t: ^testing.T) {
 	for number in 1 ..= int(Effect.Receipt) {
 		e := Effect(number)
-		for result in [2]Completion{.Failed, .Unknown} {
+		for result in ([2]Completion{.Failed, .Unknown}) {
 			m := prefix(t, Effect(number - 1))
 			pre := snapshot(m)
 			r := Request{.A, e}
@@ -111,19 +111,23 @@ every_boundary_fences_failed_and_uncertain_invocations :: proc(t: ^testing.T) {
 source_and_keychain_disagreements_stop_before_later_effects :: proc(t: ^testing.T) {
 	for n in 1 ..= int(Effect.Private_Copy) {
 		e := Effect(n)
-		for foreign in [2]bool{false, true} {
+		for foreign_source in ([2]bool{false, true}) {
 			m := prefix(t, Effect(n - 1))
 			o := callback(e)
-			if foreign {o.observed = .B} else {o.binding = .Absent}
+			if foreign_source {
+				o.observed = .B
+			} else {
+				o.binding = .Absent
+			}
 			testing.expect(t, complete(&m, {.A, e}, o))
 			row := snapshot(m)
 			testing.expectf(t, row.reply == .Refused && row.requested == .None &&
 				row.s.progress.stopped_at == e && row.s.progress.last == Effect(n - 1) &&
 				row.s.publication.receipt_attempt == .None,
-				"source observation at %v with foreign=%v", e, foreign)
+				"source observation at %v with foreign=%v", e, foreign_source)
 		}
 	}
-	for e in [?]Effect{.Sign_Storage, .Sign_Cli, .Sign_Main, .Sign_Outer, .App_Accept, .Sign_Dmg, .Dmg_Accept} {
+	for e in ([?]Effect{.Sign_Storage, .Sign_Cli, .Sign_Main, .Sign_Outer, .App_Accept, .Sign_Dmg, .Dmg_Accept}) {
 		m := prefix(t, Effect(u8(e) - 1))
 		o := callback(e)
 		o.explicit_keychain = false
@@ -148,7 +152,7 @@ mount_recovery_and_move_quarantine :: proc(t: ^testing.T) {
 	row := snapshot(m)
 	testing.expect(t, row.reply == .Refused && row.s.phase == .Recovery && row.s.mounted.status == .Unknown)
 
-	for e in [?]Effect{.Observe_Production, .Observe_Candidate, .Observe_Copy} {
+	for e in ([?]Effect{.Observe_Production, .Observe_Candidate, .Observe_Copy}) {
 		m = prefix(t, Effect(u8(e) - 1))
 		o = callback(e)
 		o.observed = .Frozen_App_B
@@ -214,7 +218,7 @@ mount_recovery_and_move_quarantine :: proc(t: ^testing.T) {
 @(test)
 post_staple_bytes_and_review_remain_bound :: proc(t: ^testing.T) {
 	Case :: struct { e: Effect, wrong_observed, wrong_binding: Evidence }
-	for c in [?]Case{
+	for c in ([?]Case{
 		{.Measure_Final, .Signed_Image, .Absent},
 		{.Checksum, .Signed_Image, .A},
 		{.Candidate_Reopen, .Changed_Bytes, .A},
@@ -224,7 +228,7 @@ post_staple_bytes_and_review_remain_bound :: proc(t: ^testing.T) {
 		{.Cask, .Signed_Image, .A},
 		{.Durable_Reopen, .Stapled_Image_A, .B},
 		{.Launcher_Reinspect, .Signed_Image, .A},
-	} {
+	}) {
 		m := prefix(t, Effect(u8(c.e) - 1))
 		pre := snapshot(m).s
 		outcome := Outcome{.Clean, c.wrong_observed, c.wrong_binding, false}

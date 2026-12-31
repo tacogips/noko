@@ -5,6 +5,7 @@ import "core:testing"
 // Independent fixture effects for generation A, with app submission ID A.
 // B changes generation and byte classes independently of the app ticket ID.
 A_CALLBACKS :: [Effect]Outcome {
+	.None = {},
 	.Produce_Grant = {.Clean, .A, .Approved_Effects, false},
 	.Build_Argv = {.Clean, .A, .Reviewed_Build, false},
 	.Darwin_Stage = {.Clean, .A, .Stage_Bytes, false},
@@ -70,7 +71,8 @@ A_CALLBACKS :: [Effect]Outcome {
 }
 
 callback :: proc(e: Effect, attempt: Attempt = .A, app_id: Submission_ID = .A) -> Outcome {
-	o := A_CALLBACKS[e]
+	callbacks := A_CALLBACKS
+	o := callbacks[e]
 	if attempt == .B {
 		#partial switch o.observed {
 		case .A: o.observed = .B
@@ -99,7 +101,9 @@ prefix :: proc(t: ^testing.T, end: Effect, attempt: Attempt = .A, app_id: Submis
 		row := snapshot(m)
 		if !testing.expectf(t, row.op == .Complete && row.input == {r, outcome} &&
 			row.reply == .Accepted && row.s.progress.count == u8(e) && row.s.progress.last == e,
-			"completed row for %v: %v", e, row) do break
+			"completed row for %v: %v", e, row) {
+			break
+		}
 	}
 	return m
 }
