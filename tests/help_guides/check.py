@@ -119,6 +119,14 @@ def dispatch_problems(main_text, texts):
     code = code_of(main_text)
     dispatched = {w for w in re.findall(r'args\[1\] == "([^"]+)"', code) if not w.startswith("-")} - {"help"}
     problems = []
+    # The app starts this exact private child with inherited descriptors.
+    # Keep its dispatch under test and reject accidental public documentation.
+    child = "__desktop-job"
+    if child not in dispatched:
+        problems.append("missing desktop child dispatch")
+    if child in WORDS or any(child in text for text in texts.values()):
+        problems.append("private desktop child advertised in public help")
+    dispatched.discard(child)
     for what, other in (("expected words", set(WORDS)), ("guide files", set(texts) - {"noko"})):
         for word in sorted(dispatched - other):
             problems.append(f"dispatched {word} is missing from the {what}")
@@ -213,6 +221,10 @@ def run(noko, work):
                   (0, by_help.stdout, b""), f"{word} --skill equals help {word}", shown(by_skill))
 
     root = call("help")
+    check(b"__desktop-job" not in root.stdout, "desktop child is not a public command")
+    for args in (("help", "__desktop-job"), ("__desktop-job", "--help"), ("__desktop-job", "--skill")):
+        result = call(*args)
+        check(result.returncode == 2 and not result.stdout, f"private child refuses {args}", shown(result))
     check(root.returncode == 0 and root.stderr == b"" and root.stdout.startswith(b"---\nname: noko\n"),
           "help", shown(root))
     for args in (("help", "--help"), ("help", "-h"), ("--skill",)):
@@ -234,7 +246,7 @@ def run(noko, work):
 
     forms = set()
     for text in texts.values():
-        for tail in re.findall(r"(?<![\w-])noko((?: [a-z-]+)+? --help)(?![\w-])", text):
+        for tail in re.findall(r"(?<![\w-])noko((?: [a-z-]+)+? --help(?: --effects)?)(?![\w-])", text):
             forms.add(tuple(tail.split()))
     check(len(forms) >= 20, "at least 20 help forms are named", len(forms))
     with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
@@ -332,6 +344,13 @@ def controls(work):
 
     main_text, texts = MAIN.read_text(), guide_texts()
     check(not dispatch_problems(main_text, texts), "the unchanged main.odin agrees")
+    hidden = main_text.replace('"__desktop-job"', '"__unexpected-child"')
+    found = dispatch_problems(hidden, texts)
+    check("missing desktop child dispatch" in found and any("__unexpected-child" in p for p in found),
+          "private dispatch is exact", found)
+    leaked = {**texts, "noko": texts["noko"] + "\n__desktop-job\n"}
+    check("private desktop child advertised in public help" in dispatch_problems(main_text, leaked),
+          "leaked desktop child is detected")
     seeded = main_text + '\n\tif len(args) >= 2 && args[1] == "zzcommand" {}\n'
     problems = dispatch_problems(seeded, texts)
     check(any("zzcommand" in problem for problem in problems), "new_command is noticed", problems)
