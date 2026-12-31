@@ -315,6 +315,9 @@ slot_wait :: proc(j: ^Jobs, i: int) {
 		request_stop(j, s)
 		slot_block(j, i)
 	case .Exited:
+		// A child can leave its admission frame between poll and waitpid.
+		// Accept buffered evidence without releasing any further ack.
+		slot_messages(j, i, true)
 		if !wh.desktop_channel_close(&s.channel) {j.close_failed = true; s.failed = true}
 		s.pid, s.last.pid, s.last.reaped, s.last.wait_status = 0, 0, true, wait
 		s.last.busy = false
