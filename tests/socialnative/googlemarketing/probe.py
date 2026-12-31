@@ -217,6 +217,15 @@ def probe(driver, directory, ca, server):
     assert run(status)[4]["correlation"] == "customers/123/campaigns/45"
     assert run(args + confirm + approval_flags(approval))[0] == 2
     assert run(args + confirm + approval_flags(approve(args)))[0:2] == (1, "Unknown")
+    short = command(CAMPAIGN, "ads-writer", fields.replace("paused", "short-output"), "writer-dev")
+    short_approval = approve(short)
+    budget_input = request_body["mutateOperations"][0]["campaignBudgetOperation"]["create"]
+    campaign_input = request_body["mutateOperations"][1]["campaignOperation"]["create"]
+    budget_input["name"], campaign_input["name"] = "short-output budget", "short-output"
+    short_run = run(short + confirm + approval_flags(short_approval), mode="short",
+                    replies=[reply(campaign_reply)], expected=[exchange("POST", ADS, url, request_body, "123")])
+    assert short_run[:4] == (1, "Complete", 1, 1) and short_run[4] is None
+    assert run(command(CAMPAIGN, "ads-writer") + ["--status", short_approval["intent"]])[0] == 0
 
     resources = [
         ("campaigns", "campaigns", "45"), ("campaign-budgets", "campaignBudgets", "45"),

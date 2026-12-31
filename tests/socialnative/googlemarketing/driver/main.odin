@@ -66,7 +66,7 @@ seed :: proc(env: ^soc.Env, profile: soc.Profile, alias: string, kind: soc.Crede
 	}
 	policy := soc.Policy{
 		version = soc.POLICY_VERSION, profile = profile, origin = origin, credential = kind, account = alias,
-		owner = "fixture", issuer = "https://accounts.google.com", subject = "fixture-subject", client = "fixture-client",
+		owner = env.owner, issuer = "https://accounts.google.com", subject = "fixture-subject", client = "fixture-client",
 		scopes = soc.profile_info(profile).scopes if kind == .Bearer else "",
 		rights = rights[:count], targets = targets[:], roots = {""}, limits = {spec.REQUEST_BYTES, spec.RESPONSE_BYTES, 0, 3, 120},
 	}
@@ -86,16 +86,18 @@ main :: proc() {
 	if f.cut == "rollback" {f.now = 999}
 	deadline := time.tick_add(time.tick_now(), 12*time.Second)
 	mode := os.args[5]
-	credentials, allocated := strings.concatenate({os.args[1], "/accounts"})
+	production_seed := mode == "seed-native"
+	suffix := "/.noko/nokoapp/credentials" if production_seed else "/accounts"
+	credentials, allocated := strings.concatenate({os.args[1], suffix})
 	if allocated != nil {die("fixture directory allocation")}
 	defer delete(credentials)
-	accounts, opened := auth.open(credentials, mode == "seed")
+	accounts, opened := auth.open(credentials, mode == "seed" || production_seed)
 	if opened != .Ok {die("fixture credentials open")}
 	defer auth.close(&accounts)
-	env := soc.Env{store = &accounts, owner = "fixture", catalog = marketing.catalog,
+	env := soc.Env{store = &accounts, owner = (marketing.OWNER if production_seed else "fixture"), catalog = marketing.catalog,
 		scopes_allow = marketing.scopes_allow, now = clock, clock_ctx = &f,
 		gate = {&f, alive, alive, deadline}, provider = {verify = verify}}
-	if mode == "seed" {
+	if mode == "seed" || production_seed {
 		family, registered := registry.find(spec.FAMILY)
 		if !registered || family == nil || family.social == nil || len(family.social.operations) != 42 {
 			die("native Google Marketing registration inventory")
@@ -171,7 +173,8 @@ main :: proc() {
 	out, alloc := make([]u8, spec.RESPONSE_BYTES + 1)
 	if alloc != nil {die("fixture output allocation")}
 	defer delete(out)
-	code, result := marketing.run(&host, command, coordinate, launch, out, context.allocator)
+	sink := out[:8] if mode == "short" else out
+	code, result := marketing.run(&host, command, coordinate, launch, sink, context.allocator)
 	o := result.outcome
 	fmt.printf("%d %v %d %d %v\n", code, o.category, o.phase, o.confirmed, o.durable)
 	_ = intent.write_all(posix.FD(1), out[:o.written])

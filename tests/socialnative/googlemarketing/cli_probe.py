@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -27,7 +28,7 @@ OPERATIONS |= {"analytics-data." + name for name in ("metadata", "run-report", "
 OPERATIONS |= {"search-console." + name for name in ("sites", "search-analytics", "inspect")}
 
 
-def probe(binary, home):
+def probe(binary, driver, home):
     cli = CLI(binary, home)
     prefix = ("connector", "google-marketing")
     listing = cli.call(*prefix, "--help", "--operations")
@@ -59,7 +60,7 @@ def probe(binary, home):
         cli = CLI(binary, home, fds)
         cli.call("workflow", "catalog", "init")
         cases = [
-            ("campaign", "google-ads.campaigns.create", "writer",
+            ("campaign", "google-ads.campaigns.create", "ads-writer",
              {"customerId": "123", "name": "pause", "budgetMicros": 1250000}, True),
             ("report", "analytics-data.run-report", "data",
              {"property": "123", "requestJson": {"metrics": [{"name": "activeUsers"}]}}, True),
@@ -81,15 +82,30 @@ def probe(binary, home):
             if good:
                 assert json.loads(result)["id"] == name
         assert not (home / ".noko").exists()
+        (home / ".noko").mkdir(mode=0o700)
+        (home / ".noko" / "nokoapp").mkdir(mode=0o700)
+        subprocess.run([driver, home, "-", "1", "none", "seed-native"], check=True, timeout=15, cwd=home,
+                       env={"HOME": str(home), "TMPDIR": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        snapshot = json.loads(cli.call("workflow", "catalog", "show", "campaign"))["snapshot"]
+        op = "google-ads.campaigns.create"
+        preview = (*prefix, op, "--account", "ads-writer", "--grant", op, "--snapshot", snapshot,
+                   "--step", "effect", "--plan", "--allow-paid", "--related-grant", op + "@writer-dev")
+        # The stored step chooses the exact profile. Invalid account aliases and
+        # operand overrides are refused before any endpoint can be reached.
+        cli.call(*preview, "--customer-id", "456", codes=(2,))
+        assert not (home / ".noko" / "nokoapp" / "googlemarketing").exists()
+        admitted = json.loads(cli.call(*preview))
+        assert admitted["budgetMicros"] == "1250000" and admitted["paid"] is True
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("noko", type=Path)
+    parser.add_argument("driver", type=Path)
     parser.add_argument("--work-root", type=Path, required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="googlemarketing-cli-", dir=args.work_root.resolve()) as home:
-        probe(args.noko.resolve(strict=True), Path(home).resolve())
+        probe(args.noko.resolve(strict=True), args.driver.resolve(strict=True), Path(home).resolve())
 
 
 if __name__ == "__main__":
