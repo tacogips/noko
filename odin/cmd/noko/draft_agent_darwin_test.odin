@@ -2,6 +2,8 @@
 #+build darwin
 package main
 
+import draftagent "../../webhost/draftagent"
+
 // The private folders of a draft turn: what is removed, what is left, and that a
 // left folder is reported and never answers. No agent is started.
 //
@@ -233,8 +235,8 @@ refuse_work_folder :: proc(path: string) -> bool {
 ID :: "0123456789abcdef0123456789abcdef"
 
 @(private = "file")
-draft_fixture_agent :: proc(base: string) -> Draft_Agent {
-	return Draft_Agent {
+draft_fixture_agent :: proc(base: string) -> draftagent.Draft_Agent {
+	return draftagent.Draft_Agent {
 		base = base,
 		home = base,
 		executable = "/usr/bin/true",
@@ -266,9 +268,9 @@ draft_folders_keep_what_they_did_not_make :: proc(t: ^testing.T) {
 	testing.expect_value(t, draft_presence(under), Presence.Unknown)
 
 	d := draft_fixture_agent(base)
-	s := Draft_Slot{allocator = context.allocator}
-	defer draft_slot_free(&s)
-	testing.expect_value(t, draft_folders(&d, &s, ID), Draft_Folders.Unavailable)
+	s := draftagent.Draft_Slot{allocator = context.allocator}
+	defer draftagent.draft_slot_free(&s)
+	testing.expect_value(t, draftagent.draft_folders(&d, &s, ID), draftagent.Draft_Folders.Unavailable)
 	testing.expect_value(t, draft_presence(marker), Presence.Present)
 }
 
@@ -283,15 +285,15 @@ draft_folders_report_a_failed_removal :: proc(t: ^testing.T) {
 
 	d := draft_fixture_agent(base)
 	d.create = refuse_work_folder
-	clean := Draft_Slot{allocator = context.allocator}
-	defer draft_slot_free(&clean)
-	testing.expect_value(t, draft_folders(&d, &clean, ID), Draft_Folders.Unavailable)
+	clean := draftagent.Draft_Slot{allocator = context.allocator}
+	defer draftagent.draft_slot_free(&clean)
+	testing.expect_value(t, draftagent.draft_folders(&d, &clean, ID), draftagent.Draft_Folders.Unavailable)
 	if !testing.expect_value(t, draft_presence(folder), Presence.Absent) {return}
 
 	d.remove = refuse_removal
-	left := Draft_Slot{allocator = context.allocator}
-	defer draft_slot_free(&left)
-	testing.expect_value(t, draft_folders(&d, &left, ID), Draft_Folders.Retained)
+	left := draftagent.Draft_Slot{allocator = context.allocator}
+	defer draftagent.draft_slot_free(&left)
+	testing.expect_value(t, draftagent.draft_folders(&d, &left, ID), draftagent.Draft_Folders.Retained)
 	testing.expect_value(t, draft_presence(folder), Presence.Present)
 }
 
@@ -305,14 +307,14 @@ draft_probe_reports_a_retained_folder :: proc(t: ^testing.T) {
 	if !testing.expect(t, fits) {return}
 	d := draft_fixture_agent(base)
 
-	message, exit := draft_probe(&d, ID)
+	message, exit := draftagent.draft_probe(&d, ID)
 	testing.expect_value(t, message, "")
 	testing.expect_value(t, exit, 0)
 	if !testing.expect_value(t, draft_presence(folder), Presence.Absent) {return}
 
 	d.remove = refuse_removal
-	message, exit = draft_probe(&d, ID)
-	testing.expect_value(t, message, DRAFT_RETAINED)
+	message, exit = draftagent.draft_probe(&d, ID)
+	testing.expect_value(t, message, draftagent.DRAFT_RETAINED)
 	testing.expect_value(t, exit, 1)
 	testing.expect_value(t, draft_presence(folder), Presence.Present)
 }
@@ -330,12 +332,12 @@ draft_turn_that_keeps_its_folder_never_answers :: proc(t: ^testing.T) {
 	// Clean success: the folder goes and the answer is returned.
 	clean, clean_fits := draft_path(clean_buf[:], base, "clean")
 	if !testing.expect(t, clean_fits && flowrun.create_child(clean)) {return}
-	s := Draft_Slot{folder = clean, remove = flowrun.remove_child}
+	s := draftagent.Draft_Slot{folder = clean, remove = flowrun.remove_child}
 	s.turn.result = answered()
-	draft_settle(&s)
+	draftagent.draft_settle(&s)
 	testing.expect(t, !s.retained)
 	testing.expect_value(t, draft_presence(s.folder), Presence.Absent)
-	outcome, answer, reason := draft_outcome(&s.turn.result, s.retained, context.allocator)
+	outcome, answer, reason := draftagent.draft_outcome(&s.turn.result, s.retained, context.allocator)
 	testing.expect_value(t, answer, "{}")
 	testing.expect(t, outcome == .Answered && reason == "")
 	delete(answer)
@@ -346,26 +348,26 @@ draft_turn_that_keeps_its_folder_never_answers :: proc(t: ^testing.T) {
 	if !testing.expect(t, tree_open(&tree, base, "deep")) {return}
 	// lifetime: the deep slot borrows the first tree.base bytes of tree.buf,
 	// which no descent or removal changes while the slot is used.
-	deep := Draft_Slot{folder = string(tree.buf[:tree.base]), remove = flowrun.remove_child}
+	deep := draftagent.Draft_Slot{folder = string(tree.buf[:tree.base]), remove = flowrun.remove_child}
 	for _ in 0 ..< 18 {
 		if !testing.expect(t, tree_descend(&tree)) {return}
 	}
 
 	refused_folder, refused_fits := draft_path(refused_buf[:], base, "refused")
 	if !testing.expect(t, refused_fits && flowrun.create_child(refused_folder)) {return}
-	refused := Draft_Slot{folder = refused_folder, remove = refuse_removal}
+	refused := draftagent.Draft_Slot{folder = refused_folder, remove = refuse_removal}
 	// A process cleanup that failed leaves even a removable folder alone.
 	busy_folder, busy_fits := draft_path(busy_buf[:], base, "busy")
 	if !testing.expect(t, busy_fits && flowrun.create_child(busy_folder)) {return}
-	busy := Draft_Slot{folder = busy_folder, remove = flowrun.remove_child}
+	busy := draftagent.Draft_Slot{folder = busy_folder, remove = flowrun.remove_child}
 
-	for slot in ([]^Draft_Slot{&deep, &refused, &busy}) {
+	for slot in ([]^draftagent.Draft_Slot{&deep, &refused, &busy}) {
 		slot.turn.result = answered()
 		if slot == &busy {slot.turn.result.facts.cleanup_failed = true}
-		draft_settle(slot)
+		draftagent.draft_settle(slot)
 		testing.expect(t, slot.retained, slot.folder)
 		testing.expect_value(t, draft_presence(slot.folder), Presence.Present)
-		got, text, why := draft_outcome(&slot.turn.result, slot.retained, context.allocator)
+		got, text, why := draftagent.draft_outcome(&slot.turn.result, slot.retained, context.allocator)
 		testing.expect(t, got == .Failed && text == "")
 		testing.expect_value(t, why, "cleanup_failed")
 	}
@@ -418,7 +420,7 @@ draft_base_publishes_only_after_both_releases :: proc(t: ^testing.T) {
 	// Made on the first call and reused by the later ones.
 	for fail in ([][2]bool{{false, false}, {true, false}, {false, true}, {true, true}, {false, false}}) {
 		releases := Draft_Releases{fail = fail}
-		path, ok := draft_base(home, context.allocator, draft_faulted_release, &releases)
+		path, ok := draftagent.draft_base(home, context.allocator, draft_faulted_release, &releases)
 		clean := !fail[0] && !fail[1]
 		testing.expectf(t, ok == clean, "ok %v with %v", ok, fail)
 		testing.expect_value(t, path, want if clean else "")
@@ -451,7 +453,7 @@ draft_base_releases_what_it_opened :: proc(t: ^testing.T) {
 	if !testing.expect(t, os.write_entire_file(drafts, "in the way") == nil) {return}
 	for fail in ([]bool{false, true}) {
 		releases := Draft_Releases{fail = {fail, false}}
-		path, ok := draft_base(home, context.allocator, draft_faulted_release, &releases)
+		path, ok := draftagent.draft_base(home, context.allocator, draft_faulted_release, &releases)
 		testing.expect(t, !ok && path == "")
 		delete(path)
 		testing.expect_value(t, releases.calls, 1)
@@ -464,7 +466,7 @@ draft_base_releases_what_it_opened :: proc(t: ^testing.T) {
 	// lifetime: draft_path terminated drafts inside drafts_buf.
 	if !testing.expect(t, posix.chmod(cstring(raw_data(drafts_buf[:])), {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP}) == .OK) {return}
 	releases := Draft_Releases{}
-	path, ok := draft_base(home, context.allocator, draft_faulted_release, &releases)
+	path, ok := draftagent.draft_base(home, context.allocator, draft_faulted_release, &releases)
 	testing.expect(t, !ok && path == "")
 	delete(path)
 	testing.expect_value(t, releases.calls, 2)

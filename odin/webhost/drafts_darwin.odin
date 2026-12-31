@@ -87,7 +87,7 @@ drafts_stop :: proc(e: ^Editor) {
 }
 
 @(private)
-drafts_advance :: proc(e: ^Editor) {
+drafts_advance :: proc(e: ^Editor, judge: proc(e: ^Editor, slot: int, answer: string, user: rawptr) -> we.Checked = nil, user: rawptr = nil) {
 	d := &e.drafts
 	if d.agent.poll == nil {return}
 	for slot in 0 ..< d.store.capacity {
@@ -96,13 +96,22 @@ drafts_advance :: proc(e: ^Editor) {
 		if outcome == .Running {continue}
 		checked := we.Checked{state = .Failed, reason = reason}
 		if outcome == .Answered && d.store.drafts[slot].state == .Running {
-			source := we.text(&d.store.drafts[slot].source)
-			document, found := we.extract_document(answer)
-			checked = draft_judge(e, source, document) if found else draft_rejected(ISSUE_NO_DOCUMENT)
+			if judge != nil {
+				checked = judge(e, slot, answer, user)
+			} else {
+				checked = draft_answer(e, slot, answer)
+			}
 		}
 		delete(answer, e.allocator)
 		if !we.draft_finish(&d.store, slot, checked) {delete(checked.document, e.allocator)}
 	}
+}
+
+@(private)
+draft_answer :: proc(e: ^Editor, slot: int, answer: string) -> we.Checked {
+	source := we.text(&e.drafts.store.drafts[slot].source)
+	document, found := we.extract_document(answer)
+	return draft_judge(e, source, document) if found else draft_rejected(ISSUE_NO_DOCUMENT)
 }
 
 @(private)
@@ -187,38 +196,58 @@ draft_start :: proc(e: ^Editor, request: ^we.Draft_Request, out: ^strings.Builde
 	project, locked := editor_lock(e)
 	if locked != .Ok {return locked}
 	defer close_fd(project)
-	if state := draft_source_state(project, source); state != .Missing {return state}
-	slot, room := we.draft_room(&d.store)
-	if room != .Ok {return room}
-	id, minted := new_token()
-	if !minted {return .Unavailable}
-	prompt, built := we.draft_prompt(source, request.values[.Description], e.allocator)
-	if !built {return .Unavailable}
+	slot, status := draft_start_locked(e, project, source, request.values[.Description], request.values[.Model])
+	if status == .Accepted {we.draft_body(out, &d.store.drafts[slot])}
+	return status
+}
+
+@(private)
+draft_start_locked :: proc(e: ^Editor, project: i32, source, description, model: string, gate := Author_Admission{}) -> (int, we.Status) {
+	if state := draft_source_state(project, source); state != .Missing {return -1, state}
+	prompt, built := we.draft_prompt(source, description, e.allocator)
+	if !built {return -1, .Unavailable}
 	defer delete(prompt, e.allocator)
-	launch := Draft_Launch{slot, string(id[:]), prompt, request.values[.Model]}
-	if started := d.agent.start(d.agent.user, &launch); started != .Ok {return started}
+	return draft_launch(e, source, prompt, model, gate)
+}
+
+@(private)
+draft_launch :: proc(e: ^Editor, source, prompt, model: string, gate := Author_Admission{}) -> (int, we.Status) {
+	d := &e.drafts
+	if d.agent.start == nil {return -1, .No_Agent}
+	slot, room := we.draft_room(&d.store)
+	if room != .Ok {return -1, room}
+	if d.store.serial == max(u64) {return -1, .Unavailable}
+	id, minted := new_token()
+	if !minted {return -1, .Unavailable}
+	if gate.check != nil && !gate.check(gate.user) {return -1, .Denied}
+	launch := Draft_Launch{slot, string(id[:]), prompt, model}
+	if started := d.agent.start(d.agent.user, &launch); started != .Ok {return -1, started}
 	we.draft_begin(&d.store, slot, id, source)
-	we.draft_body(out, &d.store.drafts[slot])
-	return .Accepted
+	return slot, .Accepted
 }
 
 @(private)
 draft_edit :: proc(e: ^Editor, slot: int, request: ^we.Draft_Request, out: ^strings.Builder) -> we.Status {
+	status := draft_edit_document(e, slot, request.values[.Expected_Revision], request.values[.Document])
+	if status == .Ok {we.draft_body(out, &e.drafts.store.drafts[slot])}
+	return status
+}
+
+@(private)
+draft_edit_document :: proc(e: ^Editor, slot: int, expected, document: string) -> we.Status {
 	store := &e.drafts.store
-	document := request.values[.Document]
 	if !we.document_text_ok(document) {return .Invalid}
 	// A stale edit is refused before anything is compiled.
 	// we.draft_edit applies the same guard again when it takes the judgment.
 	current := &store.drafts[slot]
 	if (current.state != .Ready && current.state != .Rejected) ||
-	   string(current.revision[:]) != request.values[.Expected_Revision] {return .Conflict}
+	   string(current.revision[:]) != expected {return .Conflict}
 	checked := draft_judge(e, we.text(&store.drafts[slot].source), document)
-	status := we.draft_edit(store, slot, request.values[.Expected_Revision], checked)
+	status := we.draft_edit(store, slot, expected, checked)
 	if status != .Ok {
 		delete(checked.document, e.allocator)
 		return status
 	}
-	we.draft_body(out, &store.drafts[slot])
 	return .Ok
 }
 
@@ -285,14 +314,21 @@ publish_source :: proc(e: ^Editor, project: i32, source: string, document: []u8)
 @(private)
 draft_save :: proc(e: ^Editor, slot: int, request: ^we.Draft_Request, out: ^strings.Builder) -> we.Status {
 	store := &e.drafts.store
-	d := &store.drafts[slot]
 	if status := we.draft_save_check(store, slot, request.values[.Expected_Revision]); status != .Ok {return status}
 	project, locked := editor_lock(e)
 	if locked != .Ok {return locked}
 	defer close_fd(project)
+	status := draft_save_locked(e, project, slot)
+	if status == .Ok {we.draft_body(out, &store.drafts[slot])}
+	return status
+}
+
+@(private)
+draft_save_locked :: proc(e: ^Editor, project: i32, slot: int) -> we.Status {
+	store := &e.drafts.store
+	d := &store.drafts[slot]
 	status, visible := publish_source(e, project, we.text(&d.source), d.document)
 	if visible {we.draft_saved(store, slot)}
-	if status == .Ok {we.draft_body(out, d)}
 	return status
 }
 

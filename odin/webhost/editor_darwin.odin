@@ -440,7 +440,7 @@ op_copy :: proc(e: ^Editor, project: i32, source: string, request: ^we.Request, 
 	record := we.Record{e.device, e.inode, 0, e.grant.profile, source, base, base}
 	published := publish_copy(e, project, record, true)
 	if published != .Ok {return published}
-	we.copy_body(out, source, revision, we.copy_revision(e.grant.profile, source, base, 0, base))
+	if out != nil {we.copy_body(out, source, revision, we.copy_revision(e.grant.profile, source, base, 0, base))}
 	return .Ok
 }
 
@@ -485,7 +485,7 @@ op_settings :: proc(e: ^Editor, project: i32, request: ^we.Request, change: we.C
 		revision = we.copy_revision(e.grant.profile, source, record.base, counter, changed)
 		asset = we.asset_revision(node, changed[after.lo:after.hi])
 	}
-	we.settings_body(out, source, node, choice, revision, asset)
+	if out != nil {we.settings_body(out, source, node, choice, revision, asset)}
 	return .Ok
 }
 
