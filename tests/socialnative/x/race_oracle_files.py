@@ -416,7 +416,7 @@ class FileAudit:
         ordered(directory, scope, *self.stream.all(22))
         return access
 
-    def driver_output(self, *, required, expected_size=None):
+    def driver_output(self, *, required, expected_size=None, separate_lf=None):
         """Account for writes made by fixture_write_output after the invocation."""
         writes = tuple(self.take(op) for op in self.stream.all(15) if not op.begin.scope)
         require(bool(writes) == required, "missing or unexpected driver stdout writes")
@@ -439,6 +439,7 @@ class FileAudit:
             offset += chunk.result
         total = sum(op.result for op in writes if op.result > 0)
         require(offset == size and expected_size in (None, total), "incomplete driver stdout")
+        require(separate_lf is None or trailer == separate_lf, "driver stdout newline write shape")
         ordered(*writes)
         write_ids = {op.begin.op for op in writes}
         require(all(op.end.ticket < writes[0].begin.ticket for op in self.stream.operations
@@ -459,6 +460,7 @@ class FileAudit:
             ordered(intent, raw_scope)
             access = self.private_read(raw_scope, leaf, CLOCK_SIZE)
             access.scope = scope
+            self.complete(scope)
             return access
 
         require(scope.code == 1 and scope.begin.commitment == leaf and scope.args == (kind, RECORD_SIZE)

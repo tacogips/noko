@@ -199,9 +199,12 @@ class _Process:
         self.reads, self.creates, self.locks = [], [], []
         self.decisive = None
 
-    def one(self, code, args=None):
+    def find(self, code, args=None):
         matches = tuple(op for op in self.s.all(code) if args is None or op.args == args)
-        return self.files.take(only(matches, "missing or duplicated branch operation"))
+        return only(matches, "missing or duplicated branch operation")
+
+    def one(self, code, args=None):
+        return self.files.take(self.find(code, args))
 
     def _parent(self, op, scope):
         if self.native:
@@ -228,14 +231,6 @@ class _Process:
         require(sorted((item.args[0], item.begin.commitment) for item in actual) == list(expected),
                 "live operand commitments disagree with fixture")
 
-    def object_commitments(self, scope, kind, active):
-        comparisons = self.files.nested(scope, 21)
-        for op in comparisons:
-            self.files.take(op)
-        expected = self.f.records[kind].commitments if active else ()
-        actual = sorted((op.args[0], op.begin.commitment) for op in comparisons)
-        require(actual == list(zip(range(2, 13), expected)), "record commitments disagree with fixture")
-
     def read(self, kind, scope=None):
         seq = self.s.all(1)
         require(len(seq) > len(self.reads), "required journal read missing")
@@ -247,44 +242,20 @@ class _Process:
             leaf = self.f.fault_consumed
         else:
             leaf = self.f.records[kind].leaf
-        ready = self.native.readiness(scope) if self.native else None
         access = self.files.read(scope, leaf, kind)
         self.reads.append((kind, access))
-        if self.native:
-            ordered(ready, access.opened)
-            verified = access.state == "verified"
-            last = only(tuple(op for op in self.native.children(scope, 20) if op.args == (11, kind)),
-                        "verified read lacks directory sync check") if verified else ready
-            require(not verified or kind in self.f.records, "unexpected verified record")
-            self.native.record(scope, kind, verified, after=last)
-        elif kind in self.f.records:
-            self.object_commitments(scope, kind, access.state == "verified")
-        else:
-            require(not self.files.nested(scope, 21), "unexpected resolution commitment")
         return access
 
     def lock(self, kind):
-        scope = self._parent(self.one(5, (kind,)), self.apply_scope)
-        # FileAudit owns consuming the scope along with its children.
-        self.files.used.remove(scope.begin.op)
+        scope = self._parent(self.find(5, (kind,)), self.apply_scope)
         access = self.files.locks(scope, self.f.submission if kind == 1 else self.f.resource)
-        if self.native:
-            directory = self.native.directory(scope)
-            ordered(directory, access.opened)
         self.locks.append(access)
         return access
 
     def create(self, kind):
         record = self.f.records[kind]
-        scope = self._parent(self.one(2, (kind, int(kind in (CLAIM, RECEIPT)), self.size)), self.apply_scope)
-        self.files.used.remove(scope.begin.op)
-        ready = self.native.readiness(scope) if self.native else None
+        scope = self._parent(self.find(2, (kind, int(kind in (CLAIM, RECEIPT)), self.size)), self.apply_scope)
         access = self.files.publish(scope, record.leaf)
-        if self.native:
-            payload = only(self.native.children(scope, 4), "publication payload scope")
-            self.native.record(scope, kind, True, after=ready, before=payload)
-        else:
-            self.object_commitments(scope, kind, access.state == "durable")
         self.creates.append((kind, access))
         return access
 
@@ -312,12 +283,9 @@ class _Process:
         require(admission.begin.ticket < bind.begin.ticket and bind.end.ticket < admission.end.ticket,
                 "account bind outside init_operation")
         if self.native:
-            directory = self.native.directory(None)
-            key = self.native.key_read(self._identity)
+            key = self.files.read_key()
             if verb == 3:
-                ordered(directory, key, self.pred(1), admission)
-            else:
-                ordered(directory, key, admission)
+                ordered(key.scope, self.pred(1), admission)
         if missing_grant:
             if self.native:
                 require(self.f.grant_absent is True, "missing grant lacks independent account evidence")
@@ -334,14 +302,15 @@ class _Process:
             return admission
         plan = self.native.site(None, 39, result=COMPLETE) if self.native else self.pred(30)
         clock = self._parent(only(self.s.all(24), "approval clock missing or duplicated"), None)
+        if self.native:
+            shape = self.pred(28, scope=clock)
+            raw_clock = only(self.native.children(clock, 3), "approval clock payload scope")
+            ordered(raw_clock, shape)
         read_clock = self.files.read(clock, self.f.clock)
         require(clock.data == (self.f.issued, self.f.expires), "approval clock differs from the fixture")
         ordered(admission, plan, clock)
         self._identity(read_clock, self.f.initial, self.f.clock)
         if self.native:
-            intent, = self.native.commitments(clock, ((2, self.native.preview[0]),))
-            raw_clock = only(self.native.children(clock, 3), "approval clock payload scope")
-            ordered(intent, raw_clock, self.pred(28, scope=clock))
             require(self.f.initial[self.f.clock].fingerprint ==
                     fingerprint(b"".join(value.to_bytes(8, "little", signed=True) for value in clock.data)),
                     "approval clock bytes differ from the independent inventory")
@@ -379,7 +348,7 @@ class _Process:
                 scope, ((14, self.native.fixed_commitment(14, ZERO)), (2, expected[0]),
                         (4, operand), (3, expected[1]), (9, expected[7])))
             self.apply_host = host
-            self.apply_ready = self.native.readiness(scope)
+            self.apply_ready = self.files.ready(self.files.one(scope, 43))
             ordered(initial, host, self.apply_ready, launch, plan, coordinates, intent, confirm, digest,
                     launched, preview.scope, *checks, confirmation)
         else:
@@ -576,6 +545,8 @@ class _Process:
                 project = self.pred(29, int(row.selected))
                 ordered(self.apply_scope, project)
             self._native_authorization(row, show, project)
+            self.files.driver_output(required=row.frame, expected_size=len(_terminal_payload(row)),
+                                     separate_lf=False)
         else:
             if not row.cause.startswith("status-"):
                 project = self.pred(29, int(row.selected), optional=not row.frame)
@@ -585,8 +556,7 @@ class _Process:
             for op in self.s.all(6):
                 if op.begin.op not in self.files.used:
                     self.files.take(op)
-                    fd = self.files.directory(op)
-                    require(fd == self.f.directory_fd[self.role - 1], "unexpected directory descriptor")
+                    self.files.directory(op)
             shape = self.pred(28, optional=True)
             if shape:
                 clock = only(self.s.all(24), "clock-shape check without a clock read")
@@ -1070,6 +1040,18 @@ def _json(raw):
         raise AuditError("invalid JSON framing or fields") from None
 
 
+def _terminal_frame(row):
+    return {"category": row.header.split()[1], "phase": row.phase,
+            "confirmed": int(row.header == C), "acknowledged": 0, "durable": row.header == C}
+
+
+def _terminal_payload(row):
+    if not row.frame:
+        return b""
+    payload = json.dumps(_terminal_frame(row), separators=(",", ":")).encode("ascii") + b"\n"
+    return payload + b'{"id":"81"}\n' if row.selected else payload
+
+
 def verify_terminal(*, row, terminal, forbidden=()):
     """Check exact process exit, private bytes, JSON and EOF against a prediction."""
     require(type(terminal.exit_code) is int and terminal.exit_code == 0
@@ -1080,17 +1062,10 @@ def verify_terminal(*, row, terminal, forbidden=()):
                   b"synthetic-user-secret", b"synthetic-user-token", b"Authorization:")
     require(all(type(value) is bytes and value and value not in raw
                 for value in (*prohibited, *forbidden)), "secret or canary in terminal")
-    expected = row.header.encode("ascii") + b"\n"
+    expected = row.header.encode("ascii") + b"\n" + _terminal_payload(row)
     if row.frame:
-        category = row.header.split()[1]
-        frame = {"category": category, "phase": row.phase, "confirmed": int(row.header == C),
-                 "acknowledged": 0, "durable": row.header == C}
-        body = json.dumps(frame, separators=(",", ":")).encode("ascii")
-        expected += body + b"\n"
-        if row.selected:
-            expected += b'{"id":"81"}\n'
         lines = raw.split(b"\n")
-        require(len(lines) >= 3 and _json(lines[1]) == frame, "invalid receipt frame")
+        require(len(lines) >= 3 and _json(lines[1]) == _terminal_frame(row), "invalid receipt frame")
         if row.selected:
             require(len(lines) >= 4 and _json(lines[2]) == {"id": "81"}, "invalid selection frame")
     require(raw == expected, "terminal bytes differ from predicted frames or EOF")

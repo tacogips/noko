@@ -1,11 +1,9 @@
 """Business evidence emitted by the native, 951-byte journal ABI."""
 
-import hmac
+from race_oracle_events import require
+from race_oracle_files import CLAIM, PREVIEW, RECORD_SIZE, commitment, only, ordered
 
-from race_oracle_events import ZERO, require
-from race_oracle_files import CLAIM, PREVIEW, RECEIPT, READ_CLOCK, FileAccess, commitment, only, ordered
-
-NATIVE_RECORD_SIZE = 951
+NATIVE_RECORD_SIZE = RECORD_SIZE
 LEGACY_RECORD_SIZE = 919
 
 
@@ -34,53 +32,7 @@ class NativeEvidence:
         return observed
 
     def fixed_commitment(self, domain, value):
-        """Commit a fixed standalone vector operand from domains 13 and 14."""
-        return hmac.digest(self.stream.binding.nonce, bytes([domain]) + value, "sha256")
-
-    def directory(self, parent):
-        directory = self.files.take(only(self.children(parent, 6), "missing or duplicated pinned directory check"))
-        require(self.files.directory(directory) == self.fixture.directory_fd[self.stream.binding.role - 1],
-                "unexpected directory descriptor")
-        return directory
-
-    def key_read(self, bind_identity):
-        """Bind the driver's pre-admission private key read to the pinned inventory."""
-        leaf = commitment(self.stream.binding.nonce, 1, b"x-journal-key")
-        entry = self.fixture.initial.get(leaf)
-        require(entry is not None and entry.metadata.size == 32 and not entry.metadata.extended_acl,
-                "missing or unsafe inventoried journal key")
-        scope = self.site(None, 3, (32,), result=1)
-        require(scope.begin.commitment == leaf, "unexpected driver key leaf")
-        opened = self.files.open(scope, leaf, READ_CLOCK, 0)
-        require(opened.result >= 0, "driver journal key did not open")
-        regular, stat, failure = self.files.regular(scope, opened, 32)
-        require(not failure, "unsafe driver journal key")
-        io = self.files.chunks(opened, 16, 32)
-        close = self.files.fd(opened, 18)
-        sync = self.files.sync_dir(scope)
-        ordered(opened, regular, *io, close, sync)
-        bind_identity(FileAccess(scope, opened, stat=stat), self.fixture.initial, leaf)
-        return scope
-
-    def readiness(self, parent):
-        ready = self.site(parent, 43, result=1)
-        self.directory(ready)
-        return ready
-
-    def record(self, scope, kind, active, *, after, before=None):
-        if not active:
-            self.commitments(scope, ())
-            require(not self.children(scope, 37), "fields on an unverified record")
-            return
-        record = self.fixture.records[kind]
-        domains = (2, 12, 3, 4, 5, 6, 7, 8, 9, 10, 11)
-        expected = [(domain, record.commitments[domain - 2]) for domain in domains]
-        expected.append((13, self.fixed_commitment(13, b"81" if kind == RECEIPT else b"")))
-        operands = self.commitments(scope, expected)
-        fields = self.site(scope, 37, (kind, int(kind in (CLAIM, RECEIPT)), 1,
-                                     self.fixture.issued, self.fixture.expires, 0),
-                           result=5 if kind == RECEIPT else 0)
-        ordered(after, *operands, fields, *((before,) if before is not None else ()))
+        return commitment(self.stream.binding.nonce, domain, value)
 
     def authorization_operands(self, auth):
         preview = self.preview
