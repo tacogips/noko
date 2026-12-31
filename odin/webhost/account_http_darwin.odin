@@ -180,14 +180,14 @@ account_admit_head :: proc(host: ^Account_Host, wire: ^Account_Wire, end: int, f
 		status = status, method = head.method, target = head.target, headers = head.headers[:head.count],
 		announced = head.length, peer_loopback = wire.loopback,
 	}, host.document.body != "", scratch[:])
-	switch result {
-	case .selected_health, .selected_numeric_document:
+	if result == .selected_health || result == .selected_numeric_document {
 		wire.document = result == .selected_numeric_document
 		wire.chunked, wire.phase = head.chunked, .Body
 		if head.chunked && wire.used == end && !account_continue(host, wire, &head) {return true}
 		return account_feed_frame(host, wire, wire.head[end:wire.used])
-	case .disabled, .authority_lost: return true
-	case: account_error_reply(host, wire, account_head_error(result))
+	}
+	if result != .disabled && result != .authority_lost {
+		account_error_reply(host, wire, account_head_error(result))
 	}
 	return true
 }
