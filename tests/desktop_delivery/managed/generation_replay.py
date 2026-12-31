@@ -379,11 +379,14 @@ def compare(expected, actual, previous):
     for key, want in wanted.items():
         if got[key] != want:
             differences[key] = [want, got[key]]
-    if actual.op in PHASES[1:] or actual.op in ("join", "untrustedEntry", "loseOwner"):
+    join_without_loss = actual.op == "join" and previous is not None and not previous.state["lost"]
+    if actual.op in PHASES[1:] or join_without_loss or actual.op in ("untrustedEntry", "loseOwner"):
         # These operations report the consuming comparison verbatim. Approval
         # summarizes receipt mismatch as Current or exact state while the guard
         # can return Previous first. Delivery/reconcile report their own veto
         # even when the model records a separate physical observation.
+        # A lost join's full observation can independently fail the channel
+        # check while ITF records its separate persistent drift observation.
         fault = FAULTS[expected.observed]
         if actual.fault != fault:
             differences["fault"] = [fault, actual.fault]

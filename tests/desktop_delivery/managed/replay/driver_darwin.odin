@@ -59,6 +59,9 @@ apply :: proc(r: ^Replay, event: Event, row: int) -> Outcome {
 	   status_carries(code, r.installed) {
 		damage(&observed, code)
 	}
+	if view.lost && (event.op >= .Exec || event.op == .Join) {
+		observed.names.channel_live = false
+	}
 	out := Outcome{observed = code}
 	switch event.op {
 	case .Init:
