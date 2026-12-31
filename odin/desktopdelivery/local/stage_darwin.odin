@@ -152,16 +152,29 @@ inspect_tree :: proc(parent: posix.FD, app: cstring, bundle: ^dd.Bundle) -> (dd.
 	return identity(tree.dirs[.App].stat), .None
 }
 
+@(private)
+// The caller owns the result. The validated version still borrows its record.
+clone_inspected_version :: proc(version: string, allocator: mem.Allocator) -> (string, dd.Error) {
+	kept, allocation := strings.clone(version, allocator)
+	// The nil allocator can return no storage without an error.
+	if allocation != nil || kept == "" do return "", .Allocation
+	if kept != version {
+		delete(kept, allocator)
+		return "", .Allocation
+	}
+	return kept, .None
+}
+
 // Inspect a single application leaf against independently pinned canonical
-// manifest bytes. The returned version borrows allocator storage. Application
-// contents are never executed. Use this on both sides of the installer's copy.
+// manifest bytes. The caller owns the version in the supplied allocator.
+// Use this on both sides of the installer's copy without executing the app.
 inspect_at :: proc(parent: posix.FD, app: cstring, manifest: []u8, pin: dd.Bundle_Pin, allocator: mem.Allocator) -> (dd.Bundle, dd.Root_ID, dd.Outcome) {
 	bundle, err := parse_bundle_record(manifest, pin)
 	if err != .None do return {}, {}, refusal(err)
 	id, inspected := inspect_tree(parent, app, &bundle)
 	if inspected != .None do return {}, {}, refusal(inspected)
-	kept, allocation := strings.clone(bundle.version, allocator)
-	if allocation != nil do return {}, {}, refusal(.Allocation)
+	kept, allocation := clone_inspected_version(bundle.version, allocator)
+	if allocation != .None do return {}, {}, refusal(allocation)
 	bundle.version = kept
 	return bundle, id, refusal(.None)
 }
@@ -235,21 +248,21 @@ open_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem.Al
 	return box.fd, manifest, refusal(.None)
 }
 
+// Inspect a staged generation. The caller owns the version in the supplied allocator.
 inspect_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem.Allocator) -> (dd.Bundle, dd.Outcome) {
 	fd, bytes, outcome := open_staged(workspace, pin, context.allocator)
 	if outcome.primary != .None || outcome.cleanup != .None do return {}, outcome
+	defer delete(bytes)
 	bundle, err := parse_bundle_record(bytes, pin)
 	closed := close_fd(fd)
 	if err != .None || closed != .None {
-		delete(bytes)
 		outcome = refusal(err)
 		outcome.cleanup = closed
 		if err == .None do outcome.decision = .Recovery_Required
 		return {}, outcome
 	}
-	version, allocation := strings.clone(bundle.version, allocator)
-	delete(bytes)
-	if allocation != nil do return {}, refusal(.Allocation)
+	version, allocation := clone_inspected_version(bundle.version, allocator)
+	if allocation != .None do return {}, refusal(allocation)
 	bundle.version = version
 	return bundle, refusal(.None)
 }

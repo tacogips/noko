@@ -253,3 +253,128 @@ when ODIN_ARCH == .arm64 {
 		check_delivery_recovery(t, true)
 	}
 }
+
+@(private = "file")
+inspect_out_of_memory :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		(^int)(data)^ += 1
+		return nil, .Out_Of_Memory
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+@(private = "file")
+check_inspection_version :: proc(t: ^testing.T, copied: bool) {
+	root, made := os.make_directory_temp("", "delivery-inspect-*", context.allocator)
+	if !testing.expect_value(t, made, nil) do return
+	defer delete(root)
+	defer testing.expect_value(t, os.remove_all(root), nil)
+	file, opened := os.open(root)
+	if !testing.expect_value(t, opened, nil) do return
+	defer testing.expect_value(t, os.close(file), nil)
+	fd := posix.FD(os.fd(file))
+	st: posix.stat_t
+	if !testing.expect(t, posix.fstat(fd, &st) == .OK) do return
+	workspace, bound := workspace_open(fd, identity(st))
+	if !testing.expect_value(t, bound, dd.Error.None) do return
+	defer testing.expect_value(t, workspace_close(&workspace), dd.Error.None)
+
+	pin := dd.Bundle_Pin{generation = {0 = 1}}
+	leaf: [64]u8
+	stage_path := fmt.tprintf("%s/%s", root, pin_name("stage-", pin.generation, &leaf))
+	app_path := fmt.tprintf("%s/%s", stage_path, dd.BUNDLE_NAME)
+	copy_path := fmt.tprintf("%s/Copied.app", root)
+	if !testing.expect_value(t, os.make_directory(stage_path, os.perm(0o700)), nil) ||
+	   !testing.expect_value(t, os.make_directory(app_path, os.perm(0o700)), nil) ||
+	   !testing.expect_value(t, os.chmod(app_path, os.perm(0o755)), nil) {return}
+	if copied {
+		if !testing.expect_value(t, os.make_directory(copy_path, os.perm(0o700)), nil) ||
+		   !testing.expect_value(t, os.chmod(copy_path, os.perm(0o755)), nil) {return}
+	}
+	icon_storage: [64 * 1024]u8
+	icon := custody_icon(icon_storage[:])
+	if !testing.expect(t, valid_icon(icon)) do return
+	image := CUSTODY_MACHO
+	expected := dd.Bundle{version = "1.2.3-rc.7+inspection", build_number = 42, members = BUNDLE_LAYOUT, build_digest = {0 = 1}}
+	plist_storage: [4096]u8
+	plist := render_plist(expected.version, expected.build_number, plist_storage[:])
+	for &member in expected.members {
+		path := fmt.tprintf("%s/%s", app_path, member.name)
+		duplicate := fmt.tprintf("%s/%s", copy_path, member.name)
+		mode := os.perm(int(member.mode))
+		if member.kind == .Directory {
+			if !testing.expect_value(t, os.make_directory(path, os.perm(0o700)), nil) do return
+			if copied && !testing.expect_value(t, os.make_directory(duplicate, os.perm(0o700)), nil) do return
+		} else {
+			bytes := mem.slice_to_bytes(image[:])
+			if member.kind == .Icon do bytes = icon
+			if member.kind == .Plist do bytes = transmute([]u8)plist
+			member.length, member.digest = u64(len(bytes)), hash_bytes(bytes)
+			if !testing.expect_value(t, os.write_entire_file(path, bytes), nil) do return
+			if copied && !testing.expect_value(t, os.copy_file(duplicate, path), nil) do return
+		}
+		if !testing.expect_value(t, os.chmod(path, mode), nil) do return
+		if copied && !testing.expect_value(t, os.chmod(duplicate, mode), nil) do return
+	}
+	expected.tree_digest = tree_digest(&expected)
+	record_storage: [4096]u8
+	record := write_bundle_record(record_storage[:], pin.generation, &expected)
+	if !testing.expect(t, len(record) > 0) do return
+	pin.digest = hash_bytes(record)
+	record_path := fmt.tprintf("%s/%s", stage_path, BUNDLE_RECORD)
+	if !testing.expect_value(t, os.write_entire_file(record_path, record), nil) ||
+	   !testing.expect_value(t, os.chmod(record_path, os.perm(0o600)), nil) {return}
+	copy_id: dd.Root_ID
+	if copied {
+		copy_stat, err := named_stat(fd, "Copied.app")
+		if !testing.expect_value(t, err, dd.Error.None) do return
+		copy_id = identity(copy_stat)
+	}
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	owned := mem.tracking_allocator(&tracker)
+	oom_calls := 0
+	// lifetime: the allocator callbacks finish before the counter and tracker expire.
+	for allocator, i in ([?]mem.Allocator{mem.nil_allocator(), {inspect_out_of_memory, &oom_calls}, owned}) {
+		bundle: dd.Bundle
+		id: dd.Root_ID
+		outcome: dd.Outcome
+		if copied {
+			bundle, id, outcome = inspect_at(fd, "Copied.app", record, pin, allocator)
+		} else {
+			bundle, outcome = inspect_staged(&workspace, pin, allocator)
+		}
+		if i < 2 {
+			testing.expect_value(t, outcome, dd.Outcome{decision = .Malformed, primary = .Allocation, publication = .Unchanged})
+			testing.expect_value(t, bundle, dd.Bundle{})
+			testing.expect_value(t, id, dd.Root_ID{})
+			continue
+		}
+		// Overwrite the caller-owned manifest before checking the copied app's result.
+		for &byte in record do byte = 0
+		testing.expect_value(t, outcome, dd.Outcome{decision = .Allow, publication = .Unchanged})
+		testing.expect_value(t, bundle, expected)
+		testing.expect_value(t, id, copy_id)
+		testing.expect_value(t, len(tracker.allocation_map), 1)
+		entry, owns_version := tracker.allocation_map[rawptr(raw_data(bundle.version))]
+		if testing.expect(t, owns_version) {
+			testing.expect_value(t, entry.size, len(expected.version))
+			delete(bundle.version, allocator)
+		}
+	}
+	testing.expect_value(t, oom_calls, 1)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+}
+
+@(test)
+inspect_staged_requires_an_owned_exact_version :: proc(t: ^testing.T) {
+	check_inspection_version(t, false)
+}
+
+@(test)
+inspect_at_requires_an_owned_exact_version_after_copy :: proc(t: ^testing.T) {
+	check_inspection_version(t, true)
+}
