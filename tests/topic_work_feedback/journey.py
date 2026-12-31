@@ -80,8 +80,8 @@ def private_subdir(home, name):
     return str(root)
 
 
-def seed(name, cli, flow=None):
-    home, store = work.run_store(name, cli, [flow or work.work_suspension_flow()])
+def seed(name, cli, flow=None, *, plan=None):
+    home, store = work.run_store(name, cli, [flow or work.work_suspension_flow()], plan=plan or {})
     config, cache, data, state, temporary = (private_subdir(home, name) for name in ("config", "cache", "data", "state", "tmp"))
     home.env.update(XDG_CONFIG_HOME=config, XDG_CACHE_HOME=cache, XDG_DATA_HOME=data,
                     XDG_STATE_HOME=state, TMPDIR=temporary, TMP=temporary, TEMP=temporary)
@@ -683,13 +683,20 @@ def edit_fallthrough(cli, driver, evidence):
     with launch(driver, home, evidence, "unrelated-edit") as (desk, _):
         desk.until(lambda f: any(t["key"] == key for t in targets(f, TOPIC)))
         desk.click(TOPIC, key=key)
-        desk.button(PAUSE)
+        active = desk.button(PAUSE)
+        label(active, "topic:side, active")
         desk.command("defer-outcome")
         offset = len(desk.outcomes)
-        desk.click(PAUSE)
-        desk.outcome(offset, key, DONE)
-        desk.button(RESUME)
-        assert not notice(desk.current, "The topic is paused.")
+        clicked = desk.click(PAUSE, key=key)
+        assert clicked["click"] == {"kind": PAUSE, "key": key}
+        pause = desk.outcome(offset, key, DONE)
+        # The held outcome leaves the editor pending even after the real
+        # paused row is published. Resume returns only after delivery.
+        pending = desk.until(lambda f: f["presented"] and f["acted"] >= pause["ticket"])
+        label(pending, "topic:side, paused")
+        assert not targets(pending, PAUSE) and not targets(pending, RESUME)
+        assert not notice(pending, "The topic is paused.")
+        assert pending["body_pixels"] != active["body_pixels"]
         desk.open()
         start_key = targets(desk.button(START), START)[0]["key"]
         desk.command(f"code {BUSY}")
@@ -697,7 +704,7 @@ def edit_fallthrough(cli, driver, evidence):
         offset = len(desk.outcomes)
         desk.click(START)
         desk.command("held")
-        desk.command("outcome exact")
+        assert desk.command("outcome exact")["replayed"] == pause["ticket"]
         label(desk.command("frame"), QUEUED)
         desk.command("release")
         desk.outcome(offset, start_key, BUSY)
@@ -705,12 +712,47 @@ def edit_fallthrough(cli, driver, evidence):
         desk.button(BACK)
         desk.click(BACK)
         paused = desk.button(RESUME)
+        label(paused, "topic:side, paused")
         label(paused, "The topic is paused.")
         offset = len(desk.outcomes)
-        desk.click(RESUME)
-        desk.outcome(offset, key, DONE)
-        label(desk.button(PAUSE), "The topic is active.")
+        desk.click(RESUME, key=key)
+        resumed = desk.outcome(offset, key, DONE)
+        active = desk.until(lambda f: f["presented"] and f["acted"] >= resumed["ticket"] and targets(f, PAUSE))
+        label(active, "topic:side, active")
+        label(active, "The topic is active.")
         no_job(desk.current)
+    assert work.run_rows(store) == before
+
+
+def edit_selection(cli, driver, evidence):
+    home, store = seed("edit-selection", cli)
+    topic_setup(home, "topic", "create", "side")
+    key = topic_key("topic:side")
+    general = topic_key("topic:general")
+    before = work.run_rows(store)
+    with launch(driver, home, evidence, "edit-selection") as (desk, _):
+        desk.until(lambda f: f["presented"] and any(t["key"] == key for t in targets(f, TOPIC)))
+        desk.click(TOPIC, key=key)
+        desk.button(PAUSE)
+        desk.command("hold-act")
+        offset = len(desk.outcomes)
+        desk.click(PAUSE, key=key)
+        desk.command("held")
+        other = desk.click(TOPIC, key=general)
+        label(other, "topic:general, active")
+        assert not targets(other, PAUSE) and not targets(other, RESUME)
+        desk.command("release")
+        pause = desk.outcome(offset, key, DONE)
+        other = desk.button(PAUSE)
+        label(other, "topic:general, active")
+        assert [t["key"] for t in targets(other, PAUSE)] == [general]
+        assert not notice(other, "The topic is paused.")
+        desk.click(TOPIC, key=key)
+        side = desk.until(lambda f: f["presented"] and f["acted"] >= pause["ticket"] and targets(f, RESUME))
+        label(side, "topic:side, paused")
+        assert [t["key"] for t in targets(side, RESUME)] == [key]
+        assert not notice(side, "The topic is paused.")
+        no_job(side)
     assert work.run_rows(store) == before
 
 
@@ -730,9 +772,10 @@ def independent_controls(cli, driver, evidence):
         no_job(frame)
     assert work.run_rows(store) == before
 
-    home, store = seed("foreground", cli, work.chain("alpha", work.ECHO))
+    home, store = seed("foreground", cli, work.chain("alpha", work.ECHO), plan=work.SEEDED)
     receipt = work.receipt(home, 0)
     work.check_committed_run(store, "completed", "succeeded", got=receipt)
+    work.check_session(store, receipt["sessionId"], "completed", [work.ECHO_OUTPUT])
     work.refused(home, store, ("run", "task-1"), "task is not runnable")
     (evidence / "foreground.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
 
@@ -745,7 +788,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="noko-topic-feedback-", dir=os.environ["TMPDIR"]) as tmp:
         work.BASE = Path(tmp).resolve()
         for case in (queue_capacity, outcome_cases, submission_failure, consent_refusal,
-                     revoke, complete, edit_fallthrough, independent_controls):
+                     revoke, complete, edit_fallthrough, independent_controls, edit_selection):
             case(cli, driver, evidence)
     print(f"Topics Local Work feedback passed. Logs: {evidence}")
 
