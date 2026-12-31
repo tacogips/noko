@@ -3,6 +3,7 @@ package history
 
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import tc "../../../../odin/taskcommand"
 
 @(private)
@@ -23,7 +24,11 @@ names :: proc(s: Site, values: []tc.Guard_Violation, allocator: mem.Allocator) -
 	if err != nil {return nil, fail(s, "violations", "allocated projection", err)}
 	for v, i in values {
 		name := tc.GUARD_CODE_NAMES[v.code]
-		if v.gate_id != "" {name = fmt.aprintf("%s:%s", name, v.gate_id, allocator = allocator)}
+		if v.gate_id != "" {
+			allocation: mem.Allocator_Error
+			name, allocation = strings.concatenate({name, ":", v.gate_id}, allocator)
+			if allocation != nil {return nil, fail(s, "violations", "allocated gate violation", allocation)}
+		}
 		out[i] = name
 	}
 	return out, true
@@ -57,16 +62,18 @@ gate_json :: proc(j: Judgment, allocator: mem.Allocator) -> string {
 	// The caller validates every input string against the finite alphabet.
 	findings := "[]"
 	if j.finding != "" {
-		findings = fmt.aprintf(`[{"id":"%s","severity":"high","message":"fixture"}]`, j.finding, allocator = allocator)
+		findings = fmt.aprintf(`[{{"id":"%s","severity":"high","message":"fixture"}}]`, j.finding, allocator = allocator)
 	}
 	note := `["blocking finding identities unavailable"]` if j.finding == "" && j.verdict != "accepted" else "[]"
-	return fmt.aprintf(`{"gateId":"%s","stepId":"%s","stepExecutionId":"%s","decision":"%s","severityCounts":{"high":%d,"medium":0,"low":0,"informational":0},"blockingFindings":%s,"evidenceRefs":[],"residualRisks":[],"diagnostics":%s}`,
+	return fmt.aprintf(`{{"gateId":"%s","stepId":"%s","stepExecutionId":"%s","decision":"%s","severityCounts":{{"high":%d,"medium":0,"low":0,"informational":0}},"blockingFindings":%s,"evidenceRefs":[],"residualRisks":[],"diagnostics":%s}}`,
 		j.gate, j.step, j.execution, j.verdict, int(j.finding != ""), findings, note, allocator = allocator)
 }
 
 @(private)
 refusal_name :: proc(r: tc.Run_Refusal) -> string {
-	return "" if r == .None else fmt.tprintf("%v", r)
+	if r == .None {return ""}
+	name, _ := fmt.enum_value_to_string(r)
+	return name
 }
 
 @(private)
@@ -94,9 +101,11 @@ convergence_counts :: proc(s: Site, input: tc.Acceptance_Input, phase: tc.Policy
                             bound: int, out: ^Output, allocator: mem.Allocator) -> bool {
 	facts := input
 	for n in 1 ..= bound {
-		task := fmt.aprintf(`{"guard":{"onViolation":"warn","convergence":{"maxGateVisits":%d,"maxRepeatedFindingRounds":%d}}}`,
+		task := fmt.aprintf(`{{"guard":{{"onViolation":"warn","convergence":{{"maxGateVisits":%d,"maxRepeatedFindingRounds":%d}}}}}}`,
 			n - 1, n, allocator = allocator)
-		facts.task = tc.json_parse(task, allocator) or_return
+		probe, parsed := tc.json_parse(task, allocator)
+		if !parsed {return fail(s, "convergence.probe.policy", "valid JSON", task)}
+		facts.task = probe
 		seen := tc.assess_run(facts, phase, allocator)
 		same(s, "convergence.probe.validity", tc.Policy_Validity.Valid, seen.validity) or_return
 		for v in seen.violations {
@@ -139,7 +148,7 @@ assess :: proc(s: Site, facts: tc.Acceptance_Input, phase: tc.Policy_Phase, base
 		if choice.refusal == .Completion_Unmet {
 			out.refusal = "Acceptance_Not_Clear"
 		} else if choice.refusal != .None {
-			out.refusal = fmt.aprintf("%v", choice.refusal, allocator = allocator)
+			out.refusal, _ = fmt.enum_value_to_string(choice.refusal)
 		}
 		out.state = tc.effect_state(choice.effect) if out.clear else base.phase
 	case: return {}, fail(s, "assessment.phase", "Candidate, Report or Human", phase)

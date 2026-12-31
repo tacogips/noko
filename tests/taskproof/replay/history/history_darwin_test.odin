@@ -1,8 +1,11 @@
+#+build darwin
 package history
 
 import "core:mem"
 import "core:os"
 import "core:testing"
+import tc "../../../../odin/taskcommand"
+import local "../../../../odin/taskreconcile/local"
 
 @(test)
 taskproof_history_first_and_reopened_report :: proc(t: ^testing.T) {
@@ -10,8 +13,8 @@ taskproof_history_first_and_reopened_report :: proc(t: ^testing.T) {
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
-	s := Site{"History/native-first", 0}
-	w := Replay{phase = "init"}
+	s := Site{path = "History/native-first"}
+	w: Replay
 	defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
 	if !testing.expect(t, init_store(&w.store, s, a)) {return}
 	if !testing.expect(t, advance(&w, s, {op = "select", fixture = "first"})) {return}
@@ -28,7 +31,9 @@ taskproof_history_first_and_reopened_report :: proc(t: ^testing.T) {
 	testing.expect_value(t, w.durable.phase, "needsDecision")
 	testing.expect_value(t, w.durable.version, 3)
 	testing.expect_value(t, w.durable.fence, 2)
-	testing.expect_value(t, len(w.durable.output.missing), 1)
+	if testing.expect_value(t, len(w.durable.output.missing), 1) {
+		testing.expect_value(t, w.durable.output.missing[0], "convergence")
+	}
 	testing.expect(t, advance(&w, s, {op = "reopen"}))
 	testing.expect(t, advance(&w, s, {op = "reopen"}))
 }
@@ -39,8 +44,8 @@ taskproof_history_ordered_report_rollback :: proc(t: ^testing.T) {
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
-	s := Site{"History/native-rollback", 0}
-	w := Replay{phase = "init"}
+	s := Site{path = "History/native-rollback"}
+	w: Replay
 	defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
 	if !testing.expect(t, init_store(&w.store, s, a)) {return}
 	rows, err := make([dynamic]Judgment, 0, 3, a)
@@ -65,7 +70,134 @@ taskproof_history_ordered_report_rollback :: proc(t: ^testing.T) {
 	testing.expect_value(t, w.durable.phase, "running")
 	testing.expect_value(t, w.durable.version, 2)
 	testing.expect_value(t, w.durable.fence, 1)
-	testing.expect(t, advance(&w, s, {op = "reopen"}))
+	if !testing.expect(t, advance(&w, s, {op = "reopen"})) {return}
+
+	// The cut restored the stopped registration. The same owner can publish
+	// once with the trigger gone, preserving the evidence insertion order.
+	receipt, failure, refusal := settle(&w)
+	if !testing.expect_value(t, failure, "") || !testing.expect_value(t, refusal, tc.Run_Refusal.None) {return}
+	testing.expect(t, check_receipt(s, w.owner, receipt))
+	task, read := read_task(w.store, s)
+	if !testing.expect(t, read) {return}
+	testing.expect_value(t, task.phase, "succeeded")
+	testing.expect_value(t, task.version, 3)
+	testing.expect_value(t, task.fence, 2)
+	output, projected := report_projection(&w, s, task)
+	if !testing.expect(t, projected) {return}
+	if testing.expect_value(t, len(output.rows), len(ordered)) {
+		for row, i in ordered {testing.expect_value(t, output.rows[i], row)}
+	}
+	testing.expect_value(t, output.visits_g, 2)
+	testing.expect_value(t, output.visits_h, 1)
+}
+
+@(test)
+taskproof_history_registered_rerun_commit_and_veto :: proc(t: ^testing.T) {
+	for operation in ([2]string{"rollback", "commit"}) {
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+		defer mem.dynamic_arena_destroy(&arena)
+		a := mem.dynamic_arena_allocator(&arena)
+		s := Site{path = operation}
+		w: Replay
+		defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
+		if !testing.expect(t, init_replay(&w, s, a)) {return}
+		if !testing.expect(t, advance(&w, s, {op = "select", fixture = "single"})) {return}
+		if !testing.expect(t, advance(&w, s, {op = "append", row = {"g", "e", "review", "accepted", ""}})) {return}
+		if !testing.expect(t, advance(&w, s, {op = "assess"})) {return}
+		testing.expect_value(t, w.result.refusal, "")
+		testing.expect_value(t, w.result.visits_g, 1)
+		if !testing.expect(t, advance(&w, s, {op = operation})) {return}
+		if operation == "commit" {
+			testing.expect_value(t, w.owner.generation, 2)
+			testing.expect_value(t, w.durable.phase, "running")
+			testing.expect_value(t, w.durable.version, 5)
+			testing.expect_value(t, w.durable.fence, 3)
+			testing.expect_value(t, w.durable.output.visits_g, 1)
+		} else {
+			testing.expect_value(t, w.owner.ticket, 0)
+			testing.expect_value(t, w.durable.phase, "scheduled")
+			testing.expect_value(t, w.durable.version, 4)
+			testing.expect_value(t, w.durable.fence, 2)
+		}
+		testing.expect(t, advance(&w, s, {op = "reopen"}))
+	}
+}
+
+@(test)
+taskproof_history_human_acceptance_uses_persisted_judgment :: proc(t: ^testing.T) {
+	for example in ([2]struct{fixture: string, row: Judgment, clear: bool}{
+		{"human", {"g", "e", "review", "rejected", "A"}, false},
+		{"human_clear", {"g", "e", "review", "accepted", ""}, true},
+	}) {
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+		defer mem.dynamic_arena_destroy(&arena)
+		a := mem.dynamic_arena_allocator(&arena)
+		s := Site{path = example.fixture}
+		w: Replay
+		defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
+		if !testing.expect(t, init_replay(&w, s, a)) {return}
+		if !testing.expect(t, advance(&w, s, {op = "select", fixture = example.fixture})) {return}
+		if !testing.expect(t, advance(&w, s, {op = "append", row = example.row})) {return}
+		if !testing.expect(t, advance(&w, s, {op = "assess"})) {return}
+		testing.expect_value(t, w.result.clear, example.clear)
+		testing.expect_value(t, w.result.refusal, "" if example.clear else "Acceptance_Not_Clear")
+		if !testing.expect(t, advance(&w, s, {op = "commit"})) {return}
+		testing.expect_value(t, w.durable.phase, "needsDecision")
+		testing.expect_value(t, w.durable.version, 3)
+		testing.expect_value(t, w.durable.fence, 2)
+		if !testing.expect(t, advance(&w, s, {op = "reopen"})) {return}
+		if example.clear {
+			// The model observes clearance. This control also submits a real
+			// Accept to prove that the writer can consume the same input rows.
+			failure := local.decide_task(w.store.path, {
+				task = w.owner.task, principal = "fixture", decision_id = "accept",
+				expected = 3, choice = .Accept,
+			}, NOW, a)
+			if !testing.expect_value(t, failure, "") {return}
+			task, read := read_task(w.store, s)
+			if !testing.expect(t, read) {return}
+			testing.expect_value(t, task.phase, "succeeded")
+			testing.expect_value(t, task.version, 4)
+			testing.expect_value(t, task.fence, 2)
+		}
+	}
+}
+
+@(test)
+taskproof_history_scalar_fixture_boundaries :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	a := mem.dynamic_arena_allocator(&arena)
+	for example, index in ([?]struct{kind, edge, refusal: string, violation, missing: bool}{
+		{"attempt", "maximum", "Guard_Exhausted", true, false},
+		{"attempt", "overflow", "Guard_Unsupported", false, false},
+		{"token", "unknown", "Guard_Exhausted", true, true},
+		{"wall", "maximum", "Guard_Exhausted", true, false},
+		{"wall", "overflow", "Guard_Unsupported", false, false},
+		{"proposal", "over", "Guard_Exhausted", true, false},
+		{"proposal", "maximum", "Guard_Exhausted", true, false},
+		{"visits", "equal", "", false, false},
+		{"visits", "over", "Guard_Exhausted", true, false},
+		{"rounds", "zero", "Guard_Exhausted", true, false},
+		{"rounds", "unknown", "Guard_Exhausted", true, true},
+		{"stall", "maximum", "Guard_Exhausted", true, false},
+		{"monitor", "equal", "", false, false},
+		{"monitor", "over", "Guard_Unsupported", false, false},
+	}) {
+		s := Site{path = "History/native-scalar", row = index}
+		actual, ok := scalar(s, {op = "scalar", kind = example.kind, edge = example.edge}, a)
+		if !testing.expectf(t, ok, "%s/%s yields a native assessment", example.kind, example.edge) {continue}
+		testing.expect_value(t, actual.refusal, example.refusal)
+		if testing.expect_value(t, len(actual.violations), int(example.violation)) && example.violation {
+			testing.expect_value(t, actual.violations[0], example.kind)
+		}
+		if testing.expect_value(t, len(actual.missing), int(example.missing)) && example.missing {
+			testing.expect_value(t, actual.missing[0], example.kind)
+		}
+	}
 }
 
 @(test)
@@ -74,8 +206,8 @@ taskproof_history_prior_last_and_binding :: proc(t: ^testing.T) {
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
-	s := Site{"History/native-prior-last", 0}
-	w := Replay{phase = "init"}
+	s := Site{path = "History/native-prior-last"}
+	w: Replay
 	defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
 	if !testing.expect(t, init_store(&w.store, s, a)) {return}
 	if !testing.expect(t, advance(&w, s, {op = "select", fixture = "prior_last"})) {return}
@@ -104,8 +236,8 @@ taskproof_history_persisted_repeat_and_root_binding :: proc(t: ^testing.T) {
 		mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 		defer mem.dynamic_arena_destroy(&arena)
 		a := mem.dynamic_arena_allocator(&arena)
-		s := Site{"History/native-root-binding", 0}
-		w := Replay{phase = "init"}
+		s := Site{path = example.name}
+		w: Replay
 		defer if w.store.dir != "" {testing.expect_value(t, os.remove_all(w.store.dir), nil)}
 		if !testing.expect(t, init_store(&w.store, s, a)) {return}
 		rows, err := make([dynamic]Judgment, 0, 3, a)

@@ -34,13 +34,13 @@ scalar_guard :: proc(kind: string) -> (value_out: Scalar_Guard, success: bool) {
 @(private)
 prior_cost :: proc(id, costs: string, a: mem.Allocator) -> tc.Prior_Attempt {
 	return {id = id, session = id, payload = fmt.aprintf(
-		`{"id":"%s","sessionId":"%s","taskId":"t","outcome":{"sessionStatus":"suspended","costs":%s}}`,
+		`{{"id":"%s","sessionId":"%s","taskId":"t","outcome":{{"sessionStatus":"suspended","costs":%s}}}}`,
 		id, id, costs, allocator = a)}
 }
 
 @(private)
 cost_row :: proc(value: u64, a: mem.Allocator) -> string {
-	return fmt.aprintf(`[{"stepExecutionId":"e","totalTokens":%d}]`, value, allocator = a)
+	return fmt.aprintf(`[{{"stepExecutionId":"e","totalTokens":%d}}]`, value, allocator = a)
 }
 
 @(private)
@@ -70,7 +70,7 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 		if edge != "disabled" {
 			extra := ""
 			if kind == "stall" {extra = `,"monitorIntervalMs":1,"heartbeatBackends":["local"]`}
-			source = fmt.aprintf(`{"guard":{"onViolation":"warn","%s":{"%s":%d%s}}}`,
+			source = fmt.aprintf(`{{"guard":{{"onViolation":"warn","%s":{{"%s":%d%s}}}}}}`,
 				guard.section, guard.limit, limit, extra, allocator = a)
 		}
 	} else {
@@ -83,7 +83,7 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 			case "over": interval = 51
 			case: return {}, fail(s, "input.edge", "monitor interval edge", edge)
 			}
-			source = fmt.aprintf(`{"guard":{"onViolation":"warn","inactivity":{"stallTimeoutMs":50,"monitorIntervalMs":%d,"heartbeatBackends":["local"]}}}`, interval, allocator = a)
+			source = fmt.aprintf(`{{"guard":{{"onViolation":"warn","inactivity":{{"stallTimeoutMs":50,"monitorIntervalMs":%d,"heartbeatBackends":["local"]}}}}}}`, interval, allocator = a)
 		case "cost":
 			kind = "token"
 			source = `{"guard":{"onViolation":"warn","budget":{"maxTotalTokens":7}}}`
@@ -94,7 +94,9 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 		}
 		guard, _ = scalar_guard(kind)
 	}
-	input.task = tc.json_parse(source, a) or_return
+	task, parsed := tc.json_parse(source, a)
+	if !parsed {return {}, fail(s, "scalar.policy", "valid JSON", source)}
+	input.task = task
 	if operation.kind == "cost" {
 		switch edge {
 		case "last":
@@ -150,7 +152,7 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 			}
 			for i in 0 ..< int(count) {
 				id := fmt.aprintf("proposal-%d", i, allocator = a)
-				decisions[i] = {id, fmt.aprintf(`{"id":"%s","task_id":"t","attempt_id":"a",%s}`,
+				decisions[i] = {id, fmt.aprintf(`{{"id":"%s","task_id":"t","attempt_id":"a",%s}}`,
 					id, PROPOSAL_KIND, allocator = a)}
 			}
 			if !known {decisions[int(count)] = {"missing", "{}"}}
@@ -171,16 +173,20 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 			b, err := make([dynamic]string, 0, 4, a)
 			if err != nil {return {}, fail(s, "scalar.history", "allocated rows", err)}
 			if !known && kind == "rounds" {
-				if _, push := append(&b, gate_json({"g","e","review","rejected",""}, a)); push != nil {return {}, false}
+				if _, push := append(&b, gate_json({"g","e","review","rejected",""}, a)); push != nil {
+					return {}, fail(s, "scalar.history", "allocated unknown judgment", push)
+				}
 			}
 			for _ in 0 ..< int(count) + int(kind == "rounds" && count == 0) {
 				row := Judgment{"g","e","review","accepted",""}
 				if kind == "rounds" && count != 0 {row.verdict, row.finding = "rejected", "A"}
-				if _, push := append(&b, gate_json(row, a)); push != nil {return {}, false}
+				if _, push := append(&b, gate_json(row, a)); push != nil {
+					return {}, fail(s, "scalar.history", "allocated judgment", push)
+				}
 			}
 			list := join_json(b[:], a) or_return
 			priors[0] = {id = "a", session = "a", payload = fmt.aprintf(
-				`{"id":"a","sessionId":"a","taskId":"t","outcome":{"sessionStatus":"completed","gateResults":%s}}`, list, allocator = a)}
+				`{{"id":"a","sessionId":"a","taskId":"t","outcome":{{"sessionStatus":"completed","gateResults":%s}}}}`, list, allocator = a)}
 			input.prior = priors[:1]
 			if !known && kind == "visits" {
 				priors[1] = {id = "b", session = "b", payload = "{}"}
@@ -205,16 +211,18 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 	if len(observed.violations) > 0 {
 		same(s, "scalar.violation.count", 1, len(observed.violations)) or_return
 		same(s, "scalar.violation.code", guard.code, observed.violations[0].code) or_return
-		out.violations = make([]string, 1, a) or_else nil
-		if out.violations == nil {return {}, false}
-		out.violations[0] = kind
+		values, allocation := make([]string, 1, a)
+		if allocation != nil {return {}, fail(s, "scalar.violation", "allocated projection", allocation)}
+		values[0] = kind
+		out.violations = values
 	}
 	if len(observed.missing) > 0 {
 		same(s, "scalar.missing.count", 1, len(observed.missing)) or_return
 		same(s, "scalar.missing.fact", guard.missing, observed.missing[0]) or_return
-		out.missing = make([]string, 1, a) or_else nil
-		if out.missing == nil {return {}, false}
-		out.missing[0] = kind
+		values, allocation := make([]string, 1, a)
+		if allocation != nil {return {}, fail(s, "scalar.missing", "allocated projection", allocation)}
+		values[0] = kind
+		out.missing = values
 	}
 	return out, true
 }

@@ -88,11 +88,11 @@ select_fixture :: proc(w: ^Replay, s: Site, name: string) -> bool {
 	w.fixture, w.name = f, name
 	a := w.store.allocator
 	budget := ""
-	if f.budget != 0 {budget = fmt.aprintf(`,"budget":{"maxAttempts":%d}`, f.budget, allocator = a)}
-	guard := fmt.aprintf(`{"onViolation":"warn","lease":{"ttlMs":60000,"heartbeatMs":15000},"convergence":{"maxGateVisits":%d,"maxRepeatedFindingRounds":2}%s}`,
+	if f.budget != 0 {budget = fmt.aprintf(`,"budget":{{"maxAttempts":%d}}`, f.budget, allocator = a)}
+	guard := fmt.aprintf(`{{"onViolation":"warn","lease":{{"ttlMs":60000,"heartbeatMs":15000}},"convergence":{{"maxGateVisits":%d,"maxRepeatedFindingRounds":2}}%s}}`,
 		f.visits, budget, allocator = a)
 	second := `,{"id":"h","stepId":"review","required":true}` if f.needs_h else ""
-	completion := fmt.aprintf(`{"gates":[{"id":"g","stepId":"review","required":true}%s],"verification":[],"acceptance":[],"requiresHumanAccept":false}`,
+	completion := fmt.aprintf(`{{"gates":[{{"id":"g","stepId":"review","required":true}}%s],"verification":[],"acceptance":[],"requiresHumanAccept":false}}`,
 		second, allocator = a)
 	exec_sql(w.store, s, `UPDATE work_tasks SET payload_json=json_set(payload_json,'$.guard',json(?1),'$.completion',json(?2))`,
 		guard, completion) or_return
@@ -118,7 +118,7 @@ select_fixture :: proc(w: ^Replay, s: Site, name: string) -> bool {
 		same(s, "setup.admission.disposition", tc.Admission_Disposition.Committed, disposition) or_return
 		w.owner = owner
 		if f.prior {set_list(w, s, "[]") or_return}
-		same(s, "setup.delivery", "", local.run_deliver(w.store.path, owner, CREDENTIAL, LAUNCH, NOW, a)) or_return
+		same(s, "setup.delivery", "", local.run_deliver(w.store.path, owner, owner.credential, owner.launch_token, NOW, a)) or_return
 		execution_ids := [2]string{"e", ""}
 		switch f.roots {
 		case "": execution_ids[0] = ""
@@ -127,7 +127,7 @@ select_fixture :: proc(w: ^Replay, s: Site, name: string) -> bool {
 		}
 		for id in execution_ids {
 			if id == "" {break}
-			payload := fmt.aprintf(`{"executionId":"%s","backend":"local","stepId":"review","status":"completed","acceptedOutput":{"value":1}}`,
+			payload := fmt.aprintf(`{{"executionId":"%s","backend":"local","stepId":"review","status":"completed","acceptedOutput":{{"value":1}}}}`,
 				id, allocator = a)
 			same(s, "setup.execution", "", local.run_record(w.store.path, owner,
 				{session = owner.session, status = .Running, payload = payload}, NOW, a)) or_return
@@ -145,6 +145,7 @@ select_fixture :: proc(w: ^Replay, s: Site, name: string) -> bool {
 			same(s, "setup.human.error", "", failure) or_return
 			same(s, "setup.human.refusal", tc.Run_Refusal.None, refusal) or_return
 			same(s, "setup.human.state", "needsDecision", receipt.task_state) or_return
+			check_receipt(s, w.owner, receipt) or_return
 		}
 	}
 	w.durable = read_task(w.store, s) or_return
@@ -220,6 +221,16 @@ mark_stopped :: proc(w: ^Replay, s: Site) -> bool {
 }
 
 @(private)
+check_receipt :: proc(s: Site, owner: local.Run_Owner, receipt: local.Run_Receipt) -> bool {
+	return same(s, "report.receipt.task", owner.task, receipt.task) &&
+		same(s, "report.receipt.attempt", owner.attempt, receipt.attempt) &&
+		same(s, "report.receipt.session", owner.session, receipt.session) &&
+		same(s, "report.receipt.status", tc.Session_Status.Completed, receipt.status) &&
+		same(s, "report.receipt.exit", tc.EXIT_SUCCESS,
+			tc.run_exit_code(receipt.status, receipt.failure, false, false, receipt.handover != ""))
+}
+
+@(private)
 settle :: proc(w: ^Replay) -> (local.Run_Receipt, string, tc.Run_Refusal) {
 	final := local.Run_Record{session = w.owner.session, status = .Completed}
 	return local.run_settle(w.store.path, w.owner, NOW, w.store.allocator, final_record = &final)
@@ -238,7 +249,9 @@ observe_result :: proc(w: ^Replay, s: Site, phase: tc.Policy_Phase) -> bool {
 report_projection :: proc(w: ^Replay, s: Site, task: Snapshot) -> (value_out: Output, success: bool) {
 	store, a := w.store, w.store.allocator
 	out := Output{state = task.phase, clear = task.phase == "succeeded"}
-	attempt := read_json(store, s, "SELECT payload_json FROM work_attempts WHERE session_id='session'") or_return
+	payload := query(store, s, "SELECT payload_json FROM work_attempts WHERE session_id='session'", true) or_return
+	attempt, parsed := tc.json_parse(payload, a)
+	if !parsed {return {}, fail(s, "durable.attempt", "valid attempt JSON", payload)}
 	outcome := json_member(attempt, "outcome")
 	same(s, "durable.outcome.status", "completed", json_text(outcome, "sessionStatus")) or_return
 	status, failure, error := local.run_session_state(store.path, w.owner.session, a)
@@ -254,7 +267,18 @@ report_projection :: proc(w: ^Replay, s: Site, task: Snapshot) -> (value_out: Ou
 		if fact == "gateEvidence" {expected_history = "corrupt"}
 	}
 	same(s, "durable.outcome.gateHistory", expected_history, json_text(evidence, "gateHistory")) or_return
-	out.rows = gate_rows(s, json_member(outcome, "gateResults").items, a) or_return
+	gates := json_member(outcome, "gateResults")
+	same(s, "durable.outcome.gateResults.kind", tc.Json_Kind.Array, gates.kind) or_return
+	out.rows = gate_rows(s, gates.items, a) or_return
+	costs := json_member(outcome, "costs")
+	same(s, "durable.outcome.costs.kind", tc.Json_Kind.Array, costs.kind) or_return
+	executions := read_json(store, s, `SELECT json_group_array(json_extract(payload,'$.executionId')) FROM (
+		SELECT CAST(p.payload AS TEXT) AS payload FROM workflow_runtime_executions e JOIN workflow_runtime_payloads p
+		ON e.root_session_id=p.root_session_id AND e.payload_sha256=p.sha256 WHERE e.session_id='session' ORDER BY e.ordinal)`) or_return
+	same(s, "durable.outcome.costs.count", len(executions.items), len(costs.items)) or_return
+	for execution, i in executions.items {
+		same(s, "durable.outcome.cost.execution", execution.text, json_text(costs.items[i], "stepExecutionId")) or_return
+	}
 	violations := read_json(store, s, `SELECT json_group_array(code) FROM (
 		SELECT json_extract(payload_json,'$.code') || COALESCE(':' || json_extract(payload_json,'$.gateId'),'') code
 		FROM work_evidence WHERE session_id='session' AND json_extract(payload_json,'$.kind')='guardViolation' ORDER BY rowid)`) or_return
@@ -278,18 +302,20 @@ report_projection :: proc(w: ^Replay, s: Site, task: Snapshot) -> (value_out: Ou
 		(SELECT count(*) FROM work_attempts WHERE session_id='session' AND state='reconciled' AND superseded_by_fence=(SELECT fence FROM work_tasks WHERE id='t')),
 		(SELECT count(*) FROM work_leases WHERE session_id='session' AND state='active'),
 		(SELECT count(*) FROM workflow_session_claims WHERE session_id='session' AND phase='active'),
+		(SELECT count(*) FROM work_leases WHERE session_id='session' AND state='released' AND credential_digest IS NULL),
+		(SELECT count(*) FROM workflow_session_claims WHERE session_id='session' AND phase='released'),
+		(SELECT count(*) FROM work_evidence WHERE session_id='session' AND json_extract(payload_json,'$.registration')='settled'),
 		(SELECT count(*) FROM work_decisions WHERE session_id='session' AND json_extract(payload_json,'$.kind.kind')='stop'))`) or_return
-	if len(control.items) != 5 {return {}, fail(s, "durable.close", "five counts", control)}
-	for name, i in ([4]string{"outcome", "reconciled", "active_lease", "active_claim"}) {
-		same(s, fmt.tprintf("durable.%s.count", name), "1" if i < 2 else "0", control.items[i].text) or_return
+	if len(control.items) != 8 {return {}, fail(s, "durable.close", "eight counts", control)}
+	for name, i in ([7]string{"outcome", "reconciled", "active_lease", "active_claim", "released_lease", "released_claim", "settled_registration"}) {
+		expected := "0" if i == 2 || i == 3 else "1"
+		same(s, fmt.tprintf("durable.%s.count", name), expected, control.items[i].text) or_return
 	}
-	stop_count := tc.counter_of(control.items[4]) or_return
+	stop_count := tc.counter_of(control.items[7]) or_return
 	if stop_count > 1 {return {}, fail(s, "durable.stop.count", "0 or 1", stop_count)}
 	out.stop = stop_count == 1
 	// Reassess the persisted outcome as one historical row, including all
 	// repeated gate results in their saved order.
-	payload := tc.json_text(attempt, false, a)
-	if payload == "" {return {}, fail(s, "durable.attempt", "serialized attempt", payload)}
 	prior := [1]tc.Prior_Attempt{{id = w.owner.attempt, session = w.owner.session, payload = payload}}
 	facts := tc.Acceptance_Input{task_id = "t", prior = prior[:], prior_count = {true, 1}}
 	convergence_counts(s, facts, .Candidate, len(w.rows), &out, a) or_return
@@ -306,9 +332,14 @@ apply_write :: proc(w: ^Replay, s: Site, rollback: bool) -> bool {
 		req := request(w.store, s, w.durable.version) or_return
 		gate: local.Run_Commit_Gate
 		expected := ""
+		reached_gate := false
 		if rollback {
 			// Veto after the writer inserts admission rows, before COMMIT.
-			gate.enter = proc(_: rawptr) -> bool {return false}
+			gate = {data = &reached_gate, enter = proc(data: rawptr) -> bool {
+				// lifetime: run_admit_registered invokes the gate synchronously.
+				(cast(^bool)data)^ = true
+				return false
+			}}
 			expected = "task run host is closed"
 		}
 		if w.result.refusal != "" {
@@ -318,7 +349,8 @@ apply_write :: proc(w: ^Replay, s: Site, rollback: bool) -> bool {
 		}
 		owner, message, disposition := local.run_admit_registered(db, req, NOW, gate, a)
 		same(s, "admission.error", expected, message) or_return
-		if expected != "" {
+		same(s, "admission.commit_gate", rollback && w.result.refusal == "", reached_gate) or_return
+		if message != "" {
 			same(s, "admission.disposition", tc.Admission_Disposition.Rolled_Back, disposition) or_return
 			same(s, "admission.ticket", u64(0), owner.ticket) or_return
 		} else {
@@ -334,18 +366,14 @@ apply_write :: proc(w: ^Replay, s: Site, rollback: bool) -> bool {
 		receipt, error, refusal := settle(w)
 		if rollback {
 			exec_sql(w.store, s, "DROP TRIGGER fixture_abort") or_return
-			if !strings.contains(error, "history fixture rollback") {
-				return fail(s, "rollback.report.error", "history fixture rollback", error)
-			}
+			same(s, "rollback.report.error", "work store error: history fixture rollback", error) or_return
 			same(s, "rollback.report.refusal", tc.Run_Refusal.None, refusal) or_return
 			same(s, "rollback.report.receipt", local.Run_Receipt{}, receipt) or_return
 		} else {
 			same(s, "report.error", "", error) or_return
 			same(s, "report.refusal", tc.Run_Refusal.None, refusal) or_return
 			same(s, "report.receipt.state", w.result.state, receipt.task_state) or_return
-			same(s, "report.receipt.status", tc.Session_Status.Completed, receipt.status) or_return
-			same(s, "report.receipt.exit", tc.EXIT_SUCCESS,
-				tc.run_exit_code(receipt.status, receipt.failure, false, false, receipt.handover != "")) or_return
+			check_receipt(s, w.owner, receipt) or_return
 			applied = true
 		}
 	case .Human:
@@ -408,7 +436,8 @@ advance :: proc(w: ^Replay, s: Site, input: Input) -> bool {
 	case "report":
 		if w.phase == "first_running" {
 			a := w.store.allocator
-			same(s, "delivery.error", "", local.run_deliver(w.store.path, w.owner, CREDENTIAL, LAUNCH, NOW, a)) or_return
+			same(s, "delivery.error", "", local.run_deliver(w.store.path, w.owner,
+				w.owner.credential, w.owner.launch_token, NOW, a)) or_return
 			same(s, "session.running", "", local.run_record(w.store.path, w.owner,
 				{session = w.owner.session, status = .Running}, NOW, a)) or_return
 			mark_stopped(w, s) or_return
@@ -433,23 +462,32 @@ advance :: proc(w: ^Replay, s: Site, input: Input) -> bool {
 	return fail(s, "input.op", fmt.tprintf("operation valid in %s", w.phase), input.op)
 }
 
+@(private)
+init_replay :: proc(w: ^Replay, s: Site, allocator: mem.Allocator) -> bool {
+	init_store(&w.store, s, allocator) or_return
+	w.durable = read_task(w.store, s) or_return
+	w.baseline = w.durable
+	rows, allocation := make([dynamic]Judgment, 0, 3, allocator)
+	if allocation != nil {return fail(s, "rows", "allocated input ledger", allocation)}
+	w.rows, w.phase = rows, "init"
+	return true
+}
+
 // check_trace borrows the decoded trace. The caller owns the Trace, while this
 // invocation owns its private SQLite file and the arena for native projections.
 check_trace :: proc(path: string, trace: ^q.Trace, allocator: mem.Allocator) -> bool {
 	s := Site{path = path}
 	if trace == nil || len(trace.states) == 0 {return fail(s, "states", "nonempty trace", "absent")}
+	if meta, present := trace.meta.?; present {s.seed, _ = q.record_get(meta, "seed")}
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	a := mem.dynamic_arena_allocator(&arena)
-	w := Replay{phase = "init"}
-	defer if w.store.dir != "" { _ = os.remove_all(w.store.dir) }
-	init_store(&w.store, s, a) or_return
-	w.durable = read_task(w.store, s) or_return
-	w.baseline = w.durable
-	varr, alloc := make([dynamic]Judgment, 0, 3, a)
-	if alloc != nil {return fail(s, "rows", "allocated input ledger", alloc)}
-	w.rows = varr
+	w: Replay
+	defer if w.store.dir != "" {
+		_ = same(s, "sqlite.directory.cleanup", os.Error(nil), os.remove_all(w.store.dir))
+	}
+	init_replay(&w, s, a) or_return
 	for row, i in trace.states {
 		s.row = i
 		r := record(s, "state", row, 7) or_return
@@ -472,6 +510,6 @@ check_trace :: proc(path: string, trace: ^q.Trace, allocator: mem.Allocator) -> 
 		compare_snapshot(s, r, "durable", task) or_return
 	}
 	cleanup := os.remove_all(w.store.dir)
-	w.store.dir = "" if cleanup == nil else w.store.dir
+	w.store.dir = ""
 	return same(s, "sqlite.directory.cleanup", os.Error(nil), cleanup)
 }

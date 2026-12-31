@@ -27,6 +27,8 @@ foreign sqlite {
 	@(private)
 	sqlite3_column_text :: proc "c" (stmt: rawptr, col: i32) -> rawptr ---
 	@(private)
+	sqlite3_column_bytes :: proc "c" (stmt: rawptr, col: i32) -> i32 ---
+	@(private)
 	sqlite3_errmsg :: proc "c" (db: rawptr) -> cstring ---
 }
 
@@ -68,43 +70,57 @@ query :: proc(store: Store, s: Site, sql: string, read: bool, args: ..string) ->
 	flags := (read_only if read else read_write) | no_follow
 	rc := sqlite3_open_v2(path, &db, flags, nil)
 	if rc != 0 || db == nil {
-		if db != nil { _ = sqlite3_close(db) }
-		return "", fail(s, "sqlite.open", 0, rc)
+		_ = fail(s, "sqlite.open", 0, rc)
+		if db != nil { _ = same(s, "sqlite.close", i32(0), sqlite3_close(db)) }
+		return "", false
 	}
 	rc = sqlite3_prepare_v2(db, statement, -1, &stmt, nil)
 	ok := rc == 0 && stmt != nil
 	if ok {
+		empty: u8
+		transient := rawptr(uintptr(max(uint)))
 		for value, i in args {
-			arg, allocation := strings.clone_to_cstring(value, a)
-			if allocation != nil || len(value) > int(max(i32)) {
+			if i >= int(max(i32)) || len(value) > int(max(i32)) {
+				_ = fail(s, "sqlite.bind", "parameter index and length fit i32", [2]int{i, len(value)})
 				ok = false
 				break
 			}
-			if sqlite3_bind_text(stmt, i32(i+1), rawptr(arg), i32(len(value)), rawptr(uintptr(max(uint)))) != 0 {
+			arg := rawptr(raw_data(value)) if len(value) != 0 else rawptr(&empty)
+			if sqlite3_bind_text(stmt, i32(i+1), arg, i32(len(value)), transient) != 0 {
 				ok = false
 				break
 			}
 		}
 	}
-	result: string
+	native: []u8
+	step_status: i32
 	if ok && read {
-		if sqlite3_step(stmt) == 100 {
-			column := sqlite3_column_text(stmt, 0)
+		step_status = sqlite3_step(stmt)
+		if step_status == 100 {
+			column := cast([^]u8)sqlite3_column_text(stmt, 0)
 			if column != nil {
+				// The next step invalidates this column. Copy it before stepping.
+				size := int(sqlite3_column_bytes(stmt, 0))
 				allocation: mem.Allocator_Error
-				result, allocation = strings.clone(string(cstring(column)), a)
+				native, allocation = make([]u8, size, a)
 				ok = allocation == nil
+				if ok {copy(native, column[:size])}
 			} else {ok = false}
 		} else {ok = false}
 	}
-	if ok {ok = sqlite3_step(stmt) == 101}
+	if ok {
+		step_status = sqlite3_step(stmt)
+		ok = step_status == 101
+	}
 	if !ok { _ = fail(s, sql, "one successful statement", string(sqlite3_errmsg(db))) }
 	finalized := sqlite3_finalize(stmt)
 	closed := sqlite3_close(db)
-	if finalized != 0 || closed != 0 {
+	// Finalize returns the last step error after a failed execution.
+	if (finalized != 0 && finalized != step_status) || closed != 0 {
 		return "", fail(s, "sqlite.cleanup", [2]i32{}, [2]i32{finalized, closed})
 	}
-	return result, ok
+	if !ok {return "", false}
+	return string(native), true
 }
 
 @(private)
@@ -221,6 +237,9 @@ DURABLE_QUERIES :: [?]string{
 	"SELECT json_group_array(json(r)) FROM (SELECT json_array(root_session_id,parent_sha256,child_sha256) r FROM workflow_runtime_payload_refs ORDER BY root_session_id,parent_sha256,child_sha256)",
 	"SELECT json_group_array(json(r)) FROM (SELECT json_array(invocation_key,root_session_id,payload_sha256,role) r FROM workflow_nested_invocation_refs ORDER BY rowid)",
 	"SELECT json_group_array(json(r)) FROM (SELECT json_array(session_id,attempt_id,owner,settled) r FROM workflow_attempt_proofs ORDER BY session_id,attempt_id)",
+	"SELECT json_group_array(json(r)) FROM (SELECT json_array(session_id,terminal_at,outcome) r FROM workflow_inbound_receipt_state ORDER BY session_id)",
+	"SELECT json_group_array(json(r)) FROM (SELECT json_array(parent_session_id,wave_json) r FROM workflow_local_fanout_waves ORDER BY rowid)",
+	"SELECT json_group_array(json(r)) FROM (SELECT json_array(child_session_id) r FROM workflow_local_fanout_child_claims ORDER BY child_session_id)",
 }
 
 @(private)

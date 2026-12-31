@@ -8,11 +8,16 @@ import q "../../../../vendor/raven/quint-odin"
 Site :: struct {
 	path: string,
 	row: int,
+	seed: q.Value,
 }
 
 @(private)
 fail :: proc(s: Site, field: string, expected, actual: any) -> bool {
-	fmt.eprintf("%s row %d field %s expected %v actual %v\n", s.path, s.row, field, expected, actual)
+	if s.seed != nil {
+		fmt.eprintf("%s seed %v row %d field %s expected %v actual %v\n", s.path, s.seed, s.row, field, expected, actual)
+	} else {
+		fmt.eprintf("%s row %d field %s expected %v actual %v\n", s.path, s.row, field, expected, actual)
+	}
 	return false
 }
 
