@@ -225,6 +225,8 @@ overlapping_children_keep_their_own_retirement_and_cancel :: proc(t: ^testing.T)
 	handle_a = nil
 	testing.expect_value(t, hold_a.outcome, q.Outcome{code = .Superseded})
 	testing.expect_value(t, hold_b.outcome, q.Outcome{code = .Superseded})
+	expect_reaped(t, root, "a")
+	expect_reaped(t, root, "b")
 
 	held := Hold{owner = &owner, poll = select(t, &owner, &a), marker = marker(root, "a")}
 	assert(os.remove(held.marker) == nil)
@@ -240,6 +242,7 @@ overlapping_children_keep_their_own_retirement_and_cancel :: proc(t: ^testing.T)
 	sync.sema_post(&held.release)
 	thread.destroy(handle)
 	testing.expect_value(t, held.outcome, q.Outcome{code = .Cancelled})
+	if launched { expect_reaped(t, root, "a") }
 
 	p = select(t, &owner, &c)
 	out := query.supervise(&owner, p, {check = live}, context.allocator)

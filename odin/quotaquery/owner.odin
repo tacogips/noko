@@ -109,11 +109,12 @@ time_check_locked :: proc(o: ^Owner, deadline: u64) -> (u64, q.Code) {
 @(private)
 stop_poll_locked :: proc(o: ^Owner, cause: q.Code) -> bool {
 	if o.phase == .Idle || o.phase == .Stopped || o.phase == .Consumed { return false }
-	if o.phase == .Ready {
+	if o.phase == .Ready || cause == .Superseded {
 		q.revoke(&o.reader)
 	} else {
 		q.cancel(&o.reader, o.poll.ticket)
 	}
+	if cause == .Superseded { o.binding = {} }
 	o.phase, o.cause, o.acquired = .Stopped, cause, {}
 	return true
 }

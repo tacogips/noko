@@ -64,6 +64,7 @@ publish :: proc(o: ^Owner, p: Poll, acquired: q.Outcome, fence: Fence) -> Result
 		result = {code = cause, cleanup = result.cleanup}
 	}
 	q.revoke(&o.reader)
+	if cause == .Superseded { o.binding = {} }
 	o.phase, o.cause, o.acquired = .Consumed, result.code, {}
 	return result
 }

@@ -74,12 +74,12 @@ PROTOCOL_VERSION :: "1.0"
 
 HELP :: `Read one profile's subscription quota through a locally authorized bridge.
 
-Usage:
+Usage
   noko ai subscription-usage --profile-dir ROOT --profile NAME --vendor V --source S --quota-grant-fd N
       [--protocol-version 1.0] [--executable EXE]
   noko ai subscription-usage --help
 
-Supported vendor and source pairs:
+Supported vendor and source pairs
   claude-code oauth       codex wham         codex session
   gemini status          antigravity status
   muse-acp allowance     kiro-acp text

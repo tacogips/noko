@@ -2,8 +2,10 @@ package quotaquery_consumer
 
 import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import q "../../agentquota"
@@ -44,9 +46,10 @@ fixture :: proc(t: ^testing.T, root, file, route, source, body: string) -> strin
 [ "$#" -eq 3 ] && [ "$1" = quota-read ] && [ "$2" = %s ] && [ "$3" = %s ] || exit 90
 [ "$HOME" = "$PWD" ] && [ "$PATH" = /usr/bin:/bin ] || exit 91
 if IFS= read -r unexpected; then exit 92; fi
+printf '%%s\n' "$$" > "%s.pid"
 printf 'x' >> "%s.launched"
 %s
-`, route, source, file, body)
+`, route, source, file, file, body)
 	err := os.write_entire_file(path, script, {.Read_User, .Write_User, .Execute_User})
 	testing.expect_value(t, err, nil)
 	assert(err == nil)
@@ -73,4 +76,20 @@ fence :: proc(p: query.Poll) -> query.Fence {
 
 marker :: proc(root, name: string) -> string {
 	return fmt.tprintf("%s/%s.launched", root, name)
+}
+
+// Signal zero only tests existence. The PID comes from this test's own bridge.
+expect_reaped :: proc(t: ^testing.T, root, name: string) {
+	file := fmt.tprintf("%s/%s.pid", root, name)
+	data, err := os.read_entire_file(file, context.temp_allocator)
+	if !testing.expect(t, err == nil) { return }
+	id, ok := strconv.parse_int(strings.trim_space(string(data)), 10)
+	if !testing.expect(t, ok && id > 1 && id <= int(max(i32))) { return }
+	pid := posix.pid_t(id)
+	leader := posix.kill(pid, posix.Signal(0))
+	leader_error := posix.errno()
+	testing.expect(t, leader == .FAIL && leader_error == .ESRCH)
+	group := posix.killpg(pid, posix.Signal(0))
+	group_error := posix.errno()
+	testing.expect(t, group == .FAIL && group_error == .ESRCH)
 }

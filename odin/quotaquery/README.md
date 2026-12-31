@@ -1,11 +1,10 @@
 # Subscription quota query core
 
-The core imports `agentquota` and the Odin standard library. It does not
-open or interpret a local grant pipe, receive a remote request, or choose
-a provider executable. Only the local issuer supplies a binding. The CLI
+The core imports `agentquota` and the Odin standard library. The local
+issuer supplies a binding and selects the authorized executable. The CLI
 and isolated service adapters handle syntax, authentication and output.
 
-The integration surface is:
+Use the following operations.
 
 - `selector(profile, route, source)` validates an exact profile and pair.
   `vendor_route`, `vendor_name`, `source_of` and `profile_name` map the
@@ -35,7 +34,7 @@ The integration surface is:
   identical successful result releases the already staged bytes to their
   original sink.
 
-Do not perform I/O or invoke hosts under the owner or Reader lock. The host
+Run I/O and host observations outside the owner and Reader locks. The host
 may hold the catalog observation lock while publishing. The clock must
 be bounded and must never acquire a catalog or host lock. On an invalid
 request do not revoke another selection. A trusted observation that the
@@ -48,7 +47,7 @@ invalid syntax. `PROTOCOL_VERSION` and `HELP` provide the native leaf's
 version and help text for the CLI dispatcher.
 
 For example, a launcher that supplies a private grant on fd 3 for blue
-and a synthetic Muse fixture can invoke:
+and a synthetic Muse fixture can use the command below.
 
 ```sh
 noko ai subscription-usage --profile-dir "$ROOT" --profile blue --vendor muse-acp --source allowance --quota-grant-fd 3
@@ -62,8 +61,7 @@ while retaining its measured values. Poll again explicitly to refresh.
 
 The isolated service factory owns its local grant and observes the catalog
 before selection, during supervision and again under the catalog lock
-for publication. A matching request never mounts configuration resources.
-At the final fence pass the earlier of the transport and poll deadlines.
+for publication. The isolated service mounts only the quota root. At the final fence pass the earlier of the transport and poll deadlines.
 A consuming caller also compares the entire returned result with its
 staged candidate, enforces transport liveness through handoff and reports
 cleanup uncertainty independently of the primary failure.
