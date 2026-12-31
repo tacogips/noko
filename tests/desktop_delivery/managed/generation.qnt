@@ -331,8 +331,10 @@ module generation {
     all {
       s.life == 1, s.drift == 0,
       nondet fault = 2.to(43).oneOf()
-      inputFault(s.phase, fault),
-      advance(if (s.phase == 5) 2 else if (flush(s.phase)) 1 else 0, fault, 0)
+      all {
+        inputFault(s.phase, fault),
+        advance(if (s.phase == 5) 2 else if (flush(s.phase)) 1 else 0, fault, 0)
+      }
     },
     all {
       nondet fault = physicalFaults.oneOf()
