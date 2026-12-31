@@ -1,0 +1,2 @@
+approval trace=argv_binding_run.itf.json step=2 field=last.result expected=Unauthorized actual=Allow
+deskproof approval: failed trace 0 at argv_binding_run.itf.json
