@@ -64,7 +64,7 @@ get :: proc "contextless" (id: ID) -> Descriptor {
 
 resolve :: proc "contextless" (version: Version, name: string) -> Descriptor {
 	suffix := name
-	if len(name) >= len("documentai.") && name[:len("documentai.")] == "documentai." {suffix = name[len("documentai."):]} 
+	if len(name) >= len("documentai.") && name[:len("documentai.")] == "documentai." {suffix = name[len("documentai."):]}
 	for row in rows {
 		if row.id != .Invalid && row.operation == suffix &&
 		   (version == .V1beta3 || (version == .V1 && !row.only_beta)) {return row}
