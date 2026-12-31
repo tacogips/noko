@@ -187,3 +187,24 @@ authenticate :: proc(ctx: ^Context, record: ^Record) {
 	record.magic = {'N', 'O', 'K', 'O', 'S', 'O', 'C', VERSION}
 	record.tag = mac(record, ctx.key)
 }
+
+@(private)
+attempt_of :: proc(claim: ^Record) -> Attempt {
+	return {claim.family, u16(claim.operation), claim.owner, claim.generation,
+		claim.id, u32(claim.ordinal), claim.launch, claim.plan, claim.wire, claim.tag}
+}
+
+@(private)
+meta_plan_apply :: proc(access: Access) -> bool {
+	return access.family == .Meta_Marketing && access.operation == 24
+}
+
+@(private)
+instagram_upload :: proc(access: Access) -> bool {
+	return access.family == .Instagram && access.operation == 41
+}
+
+@(private)
+claim_projection_required :: proc(access: Access) -> bool {
+	return meta_plan_apply(access) || instagram_upload(access)
+}

@@ -243,3 +243,82 @@ upload_target :: proc(family: Family, location, expected_path: string) -> (strin
 	   query + 1 == len(target) {return "", false}
 	return target, true
 }
+
+ATTEMPT_DOMAIN :: string("noko.social.attempt.v1")
+ATTEMPT_BYTES :: 11 * 8 + len(ATTEMPT_DOMAIN) + 3 * 8 + 6 * len(Digest{}) + len(Intent_ID{})
+
+@(private)
+valid_attempt :: proc(a: Attempt) -> bool {
+	return a.family >= .X && a.family <= .Meta_Marketing && a.operation != 0 &&
+		a.ordinal > 0 && a.ordinal <= MAX_PHASES && a.intent != {} &&
+		a.owner != {} && a.generation != {} && a.plan != {} && a.wire != {} && a.tag != {}
+}
+
+// Write A atomically with respect to a short or invalid caller buffer.
+attempt_encode :: proc(out: []u8, attempt: Attempt) -> (int, bool) {
+	if len(out) < ATTEMPT_BYTES || !valid_attempt(attempt) {return 0, false}
+	a := attempt
+	family, operation, ordinal := u64le(a.family), u64le(a.operation), u64le(a.ordinal)
+	fields := [?][]u8{
+		transmute([]u8)ATTEMPT_DOMAIN,
+		(cast(^[8]u8)&family)[:], (cast(^[8]u8)&operation)[:],
+		a.owner[:], a.generation[:], a.intent[:], (cast(^[8]u8)&ordinal)[:],
+		a.launch[:], a.plan[:], a.wire[:], a.tag[:],
+	}
+	at := 0
+	for field in fields {
+		n := u64le(len(field))
+		at += copy(out[at:], (cast(^[8]u8)&n)[:])
+		at += copy(out[at:], field)
+	}
+	return at, true
+}
+
+// Read an exact A from the broker's signed decision tuple.
+attempt_decode :: proc(encoded: []u8) -> (Attempt, bool) {
+	if len(encoded) != ATTEMPT_BYTES {return {}, false}
+	domain: [len(ATTEMPT_DOMAIN)]u8
+	a: Attempt
+	family, operation, ordinal: u64le
+	fields := [?][]u8{
+		domain[:], (cast(^[8]u8)&family)[:], (cast(^[8]u8)&operation)[:],
+		a.owner[:], a.generation[:], a.intent[:], (cast(^[8]u8)&ordinal)[:],
+		a.launch[:], a.plan[:], a.wire[:], a.tag[:],
+	}
+	at := 0
+	for field in fields {
+		n: u64le
+		copy((cast(^[8]u8)&n)[:], encoded[at:at+8])
+		if n != u64le(len(field)) {return {}, false}
+		at += 8 + copy(field, encoded[at+8:at+8+len(field)])
+	}
+	if string(domain[:]) != ATTEMPT_DOMAIN || family > u64le(Family.Meta_Marketing) ||
+	   operation > u64le(max(u16)) || ordinal > MAX_PHASES {return {}, false}
+	a.family, a.operation, a.ordinal = Family(family), u16(operation), u32(ordinal)
+	if !valid_attempt(a) {return {}, false}
+	return a, true
+}
+
+attempt_digest :: proc(attempt: Attempt) -> Digest {
+	encoded: [ATTEMPT_BYTES]u8
+	n, ok := attempt_encode(encoded[:], attempt)
+	if !ok {return {}}
+	h: hash.Context
+	hash.init(&h, .SHA256)
+	hash.update(&h, encoded[:n])
+	return finish(&h)
+}
+
+// Only final statuses have an evidence digest. The broker authenticates
+// audit custody and the shared executor recomputes E before publication.
+decision_evidence :: proc(attempt: Digest, status: Decision_Status, audit: Digest) -> Digest {
+	if attempt == {} || audit == {} || (status != .Effect && status != .No_Effect) {return {}}
+	attempt, audit := attempt, audit
+	h: hash.Context
+	hash.init(&h, .SHA256)
+	text_frame(&h, "noko.meta.evidence.v1")
+	frame(&h, attempt[:])
+	text_frame(&h, "effect" if status == .Effect else "noEffect")
+	frame(&h, audit[:])
+	return finish(&h)
+}

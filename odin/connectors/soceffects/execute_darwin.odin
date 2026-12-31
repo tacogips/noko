@@ -122,6 +122,10 @@ execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authoriza
 	   !anchor(ctx, .Claim, &claim) || !cut(ctx, .After_Phase_Claim, auth.phase) {
 		return progress, {}
 	}
+	if claim_projection_required(auth.access) &&
+	   (ctx.post_claim == nil || !allowed(ctx, auth) || !ctx.post_claim(ctx.user, attempt_of(&claim))) {
+		return progress, {}
+	}
 	state, decision = phase.advance(state, {state.id, .Durable_Claim, .Invalid})
 	if decision != .Submit {return progress, {}}
 	if !cut(ctx, .Before_Wire, auth.phase) {return progress, {}}
