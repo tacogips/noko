@@ -417,15 +417,15 @@ def refusals_and_cuts(h):
         require(f.history() == [], f"{mode}: target acquired a session")
         f.record(before=baseline, after=tree(f.store), dispatches=0)
 
-    for mode in ("cut_reserve", "cut_start", "cut_journal", "cut_terminal", "cut_settle"):
+    for mode in ("cut_reserve", "cut_created", "cut_start", "cut_journal", "cut_terminal", "cut_settle"):
         f = Fixture(h, mode).prepared()
         before = tree(f.store)
         f.drive(mode, want=75)
         require("Busy" in f.instance("run", "--if-revision", "1", want=1), f"{mode}: unresolved custody lost")
         require(f.history("neighbor", "project") == [], f"{mode}: neighbor receipt")
-        if mode in {"cut_reserve", "cut_start"}:
+        if mode in {"cut_reserve", "cut_created", "cut_start"}:
             require(f.history() == [], f"{mode}: CLI cannot confirm a journal")
-            require((f.store / "run-1").is_dir() == (mode == "cut_start"), f"{mode}: recorded stage")
+            require((f.store / "run-1").is_dir() == (mode in {"cut_created", "cut_start"}), f"{mode}: recorded stage")
             f.events(1, 0, 2, want=1)
         else:
             require([row["status"] for row in f.history()] == ["running"], f"{mode}: active reservation retained")

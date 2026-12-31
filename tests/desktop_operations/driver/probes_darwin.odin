@@ -69,8 +69,10 @@ before :: proc(ctx: rawptr, stage: host.Stage) {
 	case .Reserve:
 		if p.mode == "quit_before_reserve" || p.mode == "stale_root" || p.mode == "stale_profile" ||
 		   p.mode == "stale_revision" || p.mode == "changed_number" || p.mode == "changed_reload" {pause_probe(p)}
-	case .Start:
+	case .Create:
 		if p.mode == "cut_reserve" {os.exit(75)}
+	case .Start:
+		if p.mode == "cut_created" {os.exit(75)}
 	case .Engine:
 		if p.mode == "cut_start" {os.exit(75)}
 		if p.mode == "quit_after_start" {pause_probe(p)}
@@ -164,7 +166,7 @@ Probe_Line :: struct {
 probe_run :: proc(mode, home: string) -> int {
 	mode_ok := false
 	for allowed in ([?]string{"quit_owned", "quit_held", "quit_before_reserve", "quit_after_start",
-		"duplicate", "cut_reserve", "cut_start", "cut_journal", "cut_terminal", "cut_settle", "lookups", "pages", "changed_chain", "expired",
+		"duplicate", "cut_reserve", "cut_created", "cut_start", "cut_journal", "cut_terminal", "cut_settle", "lookups", "pages", "changed_chain", "expired",
 		"stale_profile", "stale_root", "stale_revision", "changed_number", "changed_reload",
 		"manual_stop", "manual_quit", "quit_replaced_root", "allocation", "completion_first",
 		"stale_selection", "denied_grant", "switch_profile", "unsupported_settings"}) {
@@ -203,7 +205,7 @@ probe_run :: proc(mode, home: string) -> int {
 		appmodel.hub_destroy(hub)
 		return fail("start probe feed")
 	}
-	cut := mode == "cut_reserve" || mode == "cut_start" || mode == "cut_journal" ||
+	cut := mode == "cut_reserve" || mode == "cut_created" || mode == "cut_start" || mode == "cut_journal" ||
 		mode == "cut_terminal" || mode == "cut_settle"
 	// A cut has to exit from its observation. Timing out here cannot pass.
 	ready := sync.sema_wait_with_timeout(&p.ready, WAIT)

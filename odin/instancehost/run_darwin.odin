@@ -42,7 +42,7 @@ Guard :: struct {
 	check: proc(ctx: rawptr, profile: Profile) -> bool,
 }
 
-Stage :: enum u8 { Reserve, Start, Engine, Terminal, Settle }
+Stage :: enum u8 { Reserve, Start, Engine, Terminal, Settle, Create }
 
 Hooks :: struct {
 	ctx: rawptr,
@@ -399,6 +399,9 @@ drive :: proc(call: ^Run_Call, agent: Drive_Agent = nil) {
 			return
 		}
 	}
+	// Observe the reservation before the session directory exists. Start
+	// remains the separate boundary immediately before the store update.
+	if call.hooks.before != nil {call.hooks.before(call.hooks.ctx, .Create)}
 	if !create_session(call.target.root, call.pin, record.session) {
 		abandon(call, root, "IO")
 		return
