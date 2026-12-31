@@ -192,6 +192,44 @@ reexported-libraries: ['\/System\/Library\/Frameworks\/Example.framework\/Versio
         with self.assertRaisesRegex(export.ExportError, "escapes"):
             list(export.sdk_members(sdk, {"Escape"}))
 
+    def stage_sdk_with_implicit_libraries(self, *, include_math):
+        clt = self.root / "CLT"
+        sdk = clt / "SDKs/MacOSX26.0.sdk"
+        self.write(sdk / "SDKSettings.json", json.dumps({
+            "SupportedTargets": {"macosx": {"Archs": ["arm64"], "ValidDeploymentTargets": ["14.0"]}},
+        }).encode())
+        self.write(sdk / "SDKSettings.plist", b"<plist/>")
+        # The canonical entry must come from alias resolution.
+        canonical = self.write(sdk / "usr/lib/libSystem.B.tbd", b"system")
+        (canonical.parent / "libSystem.tbd").symlink_to(canonical.name)
+        (canonical.parent / "libc.tbd").symlink_to("libSystem.tbd")
+        if include_math:
+            (canonical.parent / "libm.tbd").symlink_to("libSystem.tbd")
+        self.write(sdk / "usr/lib/libUnused.tbd", b"unused")
+        toolchain = self.root / "toolchain"
+        inputs = export.CompilerInputs(None, self.root / "source", self.root / "odin", toolchain, None, None)
+        target = toolchain / "sdk"
+        # The temporary fixture cannot satisfy Apple installation ownership.
+        with (patch.object(export, "CLT", clt),
+              patch.object(export, "apple_path", side_effect=lambda path: path.resolve(strict=True))):
+            export.stage_sdk(sdk, target, inputs.system)
+        return target / "usr/lib", canonical
+
+    def test_stage_sdk_copies_implicit_library_aliases_and_canonical_stub(self):
+        staged, canonical = self.stage_sdk_with_implicit_libraries(include_math=True)
+        self.assertEqual({path.name for path in staged.iterdir()},
+                         {"libc.tbd", "libm.tbd", "libSystem.tbd", "libSystem.B.tbd"})
+        inodes = {canonical.stat().st_ino}
+        for path in staged.iterdir():
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(path.read_bytes(), canonical.read_bytes())
+            inodes.add(path.stat().st_ino)
+        self.assertEqual(len(inodes), 5)
+
+    def test_stage_sdk_refuses_missing_implicit_math_stub(self):
+        with self.assertRaisesRegex(export.ExportError, r"^SDK is missing linker stub for m$"):
+            self.stage_sdk_with_implicit_libraries(include_math=False)
+
     def test_wrong_head_and_soko_gitlink_close_preflight(self):
         head = "1" * 40
         with patch.object(export.TrackedSource, "git", return_value=b"/different\n"):

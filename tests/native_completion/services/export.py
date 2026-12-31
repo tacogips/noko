@@ -354,7 +354,8 @@ class CompilerInputs:
         self.hako = hako
         self.tls = tls
         self.copied = set()
-        self.system = {"c", "System"}
+        # The Darwin link requires these even without a literal foreign import.
+        self.system = {"c", "m", "System"}
 
     def put(self, tree, relative):
         relative = safe_relative(relative)
