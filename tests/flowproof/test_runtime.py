@@ -234,7 +234,10 @@ class PairingTests(unittest.TestCase):
         args = ("commit", "none", "model", self.product["manifest"], binaries)
         with patch.object(runtime.secrets, "token_hex", return_value="nonce"):
             _, current = runtime.selection_invocation(*args)
-            _, mode = runtime.selection_invocation("commit", "speed", *args[2:])
+            with patch.dict(os.environ, {runtime.check_modes.VARIABLE: "1"}):
+                release_mode = runtime.check_modes.last()
+            self.assertNotEqual(release_mode, args[1])
+            _, mode = runtime.selection_invocation("commit", release_mode, *args[2:])
             changed = dict(binaries, replay=dict(binaries["replay"], inode=3))
             _, binary = runtime.selection_invocation(*args[:-1], changed)
         with patch.object(runtime.secrets, "token_hex", return_value="stale"):
