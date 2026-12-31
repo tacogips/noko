@@ -112,8 +112,8 @@ deskproof_serve :: proc() -> bool {
 	if primary != .None {
 		// A successfully decoded ticket precedes launcher_environment. The
 		// latter reads the kernel path of the same inherited descriptor.
-		fmt.eprintf("approval launch open_session primary=%v ticketBracket=%v environment=%v runLeaf=%s acquired=%v consumed=%v\n",
-			primary, ticket_ok, dir_ok, leaf, s.acquired, s.consumed)
+		fmt.eprintf("approval launch open_session primary=%v ticketBracket=%v before=%d ticket=%d after=%d deadline=%d environment=%v runLeaf=%s acquired=%v consumed=%v\n",
+			primary, ticket_ok, before, accepted, after, s.ticket.deadline, dir_ok, leaf, s.acquired, s.consumed)
 	}
 	cleanup := u32(0)
 	if local.root_close(&s.root) != .None do cleanup += 1
