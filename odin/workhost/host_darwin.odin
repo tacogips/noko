@@ -10,6 +10,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import tc "../taskcommand"
+import tr "../taskreconcile"
 import trl "../taskreconcile/local"
 
 RUN_HOST_CLOSED :: "task run host is closed"
@@ -56,6 +57,13 @@ Task_Run_Entry :: struct {
 	ordinal: int,
 }
 
+// Clocks are optional and must remain safe to call from the admission,
+// execution and heartbeat threads until the host joins.
+Task_Run_Clock :: struct {
+	wall: proc() -> tr.Instant,
+	monotonic: proc() -> time.Tick,
+}
+
 Task_Run_Host :: struct {
 	state: sync.Mutex,
 	changed: sync.Cond,
@@ -65,6 +73,7 @@ Task_Run_Host :: struct {
 	mode: tc.Run_Host_Mode,
 	interrupted: proc() -> bool,
 	observer: Task_Run_Observer,
+	clock: Task_Run_Clock,
 	decider: Task_Run_Successor_Decider,
 	rendezvous: Task_Run_Successor_Rendezvous,
 	instance: [32]u8,
@@ -73,7 +82,7 @@ Task_Run_Host :: struct {
 	heartbeat_storage: virtual.Arena,
 }
 
-task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}, decider: Task_Run_Successor_Decider = {}, interrupted: proc() -> bool = nil, rendezvous: Task_Run_Successor_Rendezvous = nil) -> bool {
+task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observer: Task_Run_Observer = {}, decider: Task_Run_Successor_Decider = {}, interrupted: proc() -> bool = nil, rendezvous: Task_Run_Successor_Rendezvous = nil, clock: Task_Run_Clock = {}) -> bool {
 	decides := decider.decide != nil || rendezvous != nil
 	if mode == .Unknown || (decides && (mode != .Composed || decider.issuer == "")) ||
 	   (decider.decide != nil && rendezvous != nil) {return false}
@@ -89,6 +98,7 @@ task_run_host_start :: proc(host: ^Task_Run_Host, mode: tc.Run_Host_Mode, observ
 	if virtual.arena_init_growing(&host.heartbeat_storage) != nil {return false}
 	host.mode, host.observer, host.decider = mode, observer, decider
 	host.interrupted, host.rendezvous = interrupted, rendezvous
+	host.clock = clock
 	// lifetime: the host supervisor joins both threads before releasing host.
 	host.worker = thread.create_and_start_with_poly_data(host, task_run_host_worker)
 	if host.worker == nil {
@@ -180,11 +190,15 @@ task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, suppli
 		claim = claim, credential = string(job.credential[:]), launch_token = "" if successor else string(job.launch_token[:]),
 		expected_version = work.version, ttl_nanos = work.policy.ttl_nanos, heartbeat_nanos = work.policy.heartbeat_nanos,
 		prepared_task = task, workflows = pins,
-		ticket = ticket.id, slot = ticket.slot, mode = host.mode, clock = task_run_now,
+		ticket = ticket.id, slot = ticket.slot, mode = host.mode, clock = task_run_now if successor || host.clock.wall == nil else host.clock.wall,
 	}
 	if !successor {ed25519.private_key_public_bytes(&job.signing, job.request.report_key[:])}
 	job.variables = variables
 	job.run = {task_id = task_id, database = db_path, plan = work.plan, policy = work.policy, arena = arena, foreground = host.mode == .Foreground, signing = &job.signing, observer = host.observer, interrupted = host.interrupted}
+	if !successor {
+		job.run.clock = host.clock
+		job.run.guard.task = task
+	}
 	task_run_notify(&job.run, "prepared")
 	return ""
 }
@@ -374,8 +388,10 @@ task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Req
 				job.run.owner, message, disposition = trl.run_admit_successor(job.run.database, job.request,
 					&job.proposal, job.grant, {data = &gate, enter = task_run_enter_successor_commit, live = task_run_successor_commit_live}, job.run.arena)
 			} else {
+				anchor := task_run_tick(&job.run)
 				job.run.owner, message, disposition = trl.run_admit_registered(job.run.database, job.request,
-					task_run_now(), {data = &gate, enter = task_run_enter_commit}, job.run.arena)
+					task_run_wall(&job.run), {data = &gate, enter = task_run_enter_commit}, job.run.arena)
+				if disposition == .Committed {task_run_guard_start(&job.run, anchor)}
 			}
 			if message != trl.OWNER_BUSY || disposition != .Rolled_Back || gate.held {break}
 			task_run_notify(&job.run, "writer-busy")
@@ -451,6 +467,22 @@ task_run_host_worker :: proc(host: ^Task_Run_Host) {
 task_run_host_deliver :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 	run := &job.run
 	since, delay := time.tick_now(), TASK_RUN_BUSY_BACKOFF
+	scratch: virtual.Arena
+	if run.guard.policy.active {
+		if virtual.arena_init_growing(&scratch) != nil {
+			return task_run_failure("cannot allocate task guard scratch")
+		}
+		// lifetime: only this synchronous delivery uses scratch. Its
+		// pointer is cleared before the delivery frame ends.
+		run.guard.scratch = &scratch
+	}
+	defer if run.guard.scratch != nil {
+		run.guard.scratch = nil
+		virtual.arena_destroy(&scratch)
+	}
+	// Measure the queue interval before taking custody. The writer still
+	// checks the credentials, lease and cancellation before any publication.
+	task_run_guard_dequeued(run)
 	for {
 		// Renewal and delivery cannot overlap for this ticket.
 		run.renewed = time.tick_now()
@@ -462,7 +494,7 @@ task_run_host_deliver :: proc(job: ^Task_Run_Job) -> Task_Run_Result {
 			failure = trl.run_deliver_successor(run.database, run.owner, run.arena)
 		} else {
 			failure = trl.run_deliver(run.database, run.owner, job.request.credential,
-				job.request.launch_token, task_run_now(), run.arena)
+				job.request.launch_token, task_run_wall(run), run.arena)
 		}
 		if task_run_retry(failure, since, TASK_RUN_BUSY_WINDOW, &delay, run.interrupted) {continue}
 		if failure == tc.run_refusal_message(.Cancellation_Pending) {return task_run_cancelled(run)}
@@ -504,7 +536,7 @@ task_run_host_heartbeat :: proc(host: ^Task_Run_Host) {
 
 			now := time.tick_now()
 			failure := trl.run_renew(job.run.database, job.run.owner, job.run.policy.ttl_nanos,
-				task_run_now(), allocator, queued = true)
+				task_run_wall(&job.run), allocator, queued = true)
 			if failure == "" {task_run_notify(&job.run, "queued-renewed")}
 			virtual.arena_free_all(&host.heartbeat_storage)
 

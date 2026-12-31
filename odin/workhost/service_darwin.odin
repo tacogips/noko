@@ -44,6 +44,8 @@ Task_Run :: struct {
 	interrupted: proc() -> bool,
 	signing: ^ed25519.Private_Key,
 	observer: Task_Run_Observer,
+	clock: Task_Run_Clock,
+	guard: Task_Run_Guard,
 	stop:     tc.Run_Refusal, // why this owner may no longer write
 	selector_stopped: bool, // includes renewal failures without a specific refusal
 	// The strings borrow arena until synchronous settlement and its retries end.
@@ -55,6 +57,7 @@ Task_Run_End :: enum u8 {
 	Completed,
 	Suspended,
 	Not_Converging,
+	Guard_Interrupted,
 	Broken, // an execution error, an interruption, a cancellation or a lost lease
 }
 
@@ -150,8 +153,11 @@ task_run_renew :: proc(run: ^Task_Run) -> bool {
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
 		started := time.tick_now()
-		failure := trl.run_renew(run.database, run.owner, run.policy.ttl_nanos, task_run_now(), run.arena)
-		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {continue}
+		failure := trl.run_renew(run.database, run.owner, run.policy.ttl_nanos, task_run_wall(run), run.arena)
+		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {
+			if !task_run_checkpoint(run) {return false}
+			continue
+		}
 		if !task_run_held(run, failure) {return false}
 		run.renewed = started
 		return true
@@ -160,7 +166,7 @@ task_run_renew :: proc(run: ^Task_Run) -> bool {
 
 @(private = "file")
 task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := false) -> bool {
-	if selector && task_run_selector_stop(run) {return false}
+	if !task_run_checkpoint(run, selector) {return false}
 	if record.session == run.owner.session && (record.status == .Completed || record.status == .Failed) {
 		if run.has_final_record {return false}
 		run.final_record = record
@@ -169,14 +175,25 @@ task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := fals
 	}
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
-		failure, rolled_back := trl.run_record_checked(run.database, run.owner, record, task_run_now(), run.arena)
-		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {
-			if selector && task_run_selector_stop(run) {return false}
+		started := time.Tick{}
+		progress_at: tr.Instant
+		progress: ^tr.Instant
+		if run.guard.policy.active && record.payload != "" {
+			started = task_run_tick(run)
+			progress = &progress_at
+		}
+		failure, rolled_back := trl.run_record_checked(run.database, run.owner, record, task_run_wall(run), run.arena, progress_at = progress)
+		if rolled_back && task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {
+			if !task_run_checkpoint(run, selector) {return false}
 			continue
 		}
 		held := task_run_held(run, failure)
 		if !held && run.stop != .Cancellation_Pending &&
 		   (!rolled_back || (record.payload != "" && run.stop == .Lease_Lost)) {run.late_result = true}
+		if held {
+			if progress != nil {task_run_guard_progress(run, started, progress_at)}
+			if record.session == run.owner.session && record.status == .Running {run.guard.root_running = true}
+		}
 		return held
 	}
 }
@@ -185,7 +202,8 @@ task_run_record :: proc(run: ^Task_Run, record: trl.Run_Record, selector := fals
 task_run_child :: proc(run: ^Task_Run, child, parent, workflow: string) -> bool {
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
-		failure := trl.run_child(run.database, run.owner, child, parent, workflow, task_run_now(), run.arena)
+		if !task_run_checkpoint(run) {return false}
+		failure := trl.run_child(run.database, run.owner, child, parent, workflow, task_run_wall(run), run.arena)
 		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {continue}
 		return task_run_held(run, failure)
 	}
@@ -201,7 +219,7 @@ task_run_execution :: proc(run: ^Task_Run, execution, step: string, status: tc.S
 		encoded[2 * i] = hex[b >> 4]
 		encoded[2 * i + 1] = hex[b & 15]
 	}
-	now := task_run_now()
+	now := task_run_wall(run)
 	stamp: [tr.TIMESTAMP_BYTES]u8
 	out, err := strings.builder_make(run.arena)
 	if err != nil {return}
@@ -223,6 +241,8 @@ task_run_execution :: proc(run: ^Task_Run, execution, step: string, status: tc.S
 	tc.json_write_string(&out, tc.SESSION_STATUS_NAMES[status]) or_return
 	tc.json_write_part(&out, `,"stepId":`) or_return
 	tc.json_write_string(&out, step) or_return
+	// These in-process operations cannot reach a provider.
+	if run.guard.policy.max_tokens.enabled {tc.json_write_part(&out, `,"tokens":0`) or_return}
 	tc.json_write_part(&out, "}") or_return
 	return strings.to_string(out), true
 }
@@ -251,6 +271,13 @@ task_run_name :: proc(run: ^Task_Run, session, separator, step: string, use: int
 // Runs one session from the entry step to its end. handover is the record of a
 // suspension.
 task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, variables: ^tc.Variables) -> (end: Task_Run_End, handover: string) {
+	end, handover = task_run_walk(run, session, workflow, entry, variables)
+	if run.guard.interrupted {return .Guard_Interrupted, ""}
+	return
+}
+
+@(private = "file")
+task_run_walk :: proc(run: ^Task_Run, session, workflow: string, entry: int, variables: ^tc.Variables) -> (Task_Run_End, string) {
 	if !task_run_record(run, {session = session, status = .Running}) {return .Broken, ""}
 	flow := run.plan[workflow].workflow
 	uses, uses_err := make([]int, len(flow.steps), run.arena)
@@ -262,7 +289,8 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 		   !tc.successor_entry_allowed(run.suffix[ordinal].text, flow.steps[at].id, flow.steps[at].node.kind == .Compose)) {return .Broken, ""}
 		step := flow.steps[at]
 		run.visits += 1
-		if run.visits > tc.MAX_STEP_VISITS || !task_run_renew(run) {return .Broken, ""}
+		if run.visits > tc.MAX_STEP_VISITS || !task_run_checkpoint(run) ||
+		   !task_run_renew(run) || !task_run_checkpoint(run) {return .Broken, ""}
 		uses[at] += 1
 		execution, named := task_run_name(run, session, ":", step.id, uses[at])
 		if !named {return .Broken, ""}
@@ -272,6 +300,8 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 				step = step.id, fence = run.owner.fence, ticket = run.owner.ticket, ordinal = ordinal,
 			})
 		}
+		// An entry observer may have held the worker across a deadline.
+		if !task_run_checkpoint(run) {return .Broken, ""}
 		output_text: string
 		staged: tc.Variables
 		data: tc.Data_Result
@@ -298,7 +328,7 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 			if run.owner.successor != nil {trl.task_run_durability_boundary("work-successor-entry")}
 			task_run_notify(run, "compose-entered")
 			composed, ok := tc.compose(step.node.payload, variables, run.arena)
-			if !ok || composed.kind != .Object {return .Broken, ""}
+			if !task_run_checkpoint(run) || !ok || composed.kind != .Object {return .Broken, ""}
 			if run.owner.successor != nil {trl.task_run_durability_boundary("work-successor-result")}
 			output_text = tc.json_text(composed, true, run.arena)
 			if output_text == "" {return .Broken, ""}
@@ -353,6 +383,7 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 			if run.foreground && run.visits == 2 {trl.task_run_durability_boundary("work-second-result")}
 		}
 
+		task_run_notify(run, "result-ready")
 		recorded := task_run_record(run, record, selector)
 		if selector {
 			if !tc.publish_data(variables, &staged, data, true, run.stop, recorded) {return .Broken, ""}
@@ -371,6 +402,7 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 			child_end, asked := task_run_session(run, child, step.call.workflow, first, &inner)
 			switch child_end {
 			case .Completed:
+				if !task_run_checkpoint(run) {return .Broken, ""}
 				if !tc.run_merge_variables(variables, tc.variables_object(&inner)) {return .Broken, ""}
 			case .Suspended:
 				if !task_run_record(run, {session = session, handover = asked, status = .Suspended}) {return .Broken, ""}
@@ -378,8 +410,8 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 			case .Not_Converging:
 				if !task_run_record(run, {session = session, failure = tc.LOOP_NOT_CONVERGING, status = .Failed}) {return .Broken, ""}
 				return .Not_Converging, ""
-			case .Broken:
-				return .Broken, ""
+			case .Guard_Interrupted, .Broken:
+				return child_end, ""
 			}
 		}
 		at = tc.forward_step(flow, at)
@@ -391,10 +423,11 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 @(private = "file")
 task_run_suspend :: proc(run: ^Task_Run, record: trl.Run_Record, variables: ^tc.Variables) -> bool {
 	variables_text := tc.json_text(tc.variables_object(variables), true, run.arena)
-	if variables_text == "" || !task_run_check_signal(run) {return false}
+	if variables_text == "" {return false}
 	delay := TASK_RUN_BUSY_BACKOFF
 	for {
-		failure := trl.run_suspend_signed(run.database, run.owner, record, variables_text, run.signing, task_run_now(), run.arena)
+		if !task_run_check_signal(run) || !task_run_guard_check(run) {return false}
+		failure := trl.run_suspend_signed(run.database, run.owner, record, variables_text, run.signing, task_run_wall(run), run.arena)
 		if task_run_retry(failure, run.renewed, task_run_lease_window(run), &delay, run.interrupted) {continue}
 		if !task_run_held(run, failure) {
 			run.late_result = run.stop != .Cancellation_Pending
