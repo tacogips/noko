@@ -16,28 +16,36 @@ and a model pass says nothing about today's Odin consumer.
    commands, including existing formal prefixes. Route at the call site,
    once, retaining cwd, environment, stdin, pipes and failure propagation.
    Do not intercept PATH globally or rewrite scheduler or validation code.
-2. For a standalone gate select the union of its compatible paths. For a
-   combined scope union requests before starting consumers. From each project
-   root use the selected binary's `verify --list PATH...` to reconcile the
-   expected parts and dependencies, then **one** `verify --jobs 1 PATH...`.
-   Use `.` for the complete project. Deduplicate identical requirements only.
-   Require the exact expected inventory including variants, freshness checks
-   and imports. Reject empty, unresolved, unexpected exclusions, ambiguous
-   results or unsupported output. Listing alone supplies no pass.
-3. Give the final task a common project prerequisite after native setup,
-   ordered before all consuming gates. Have the coordinator pass its immutable
-   receipt to children. Each child checks membership and current inputs,
-   reads the matching evidence and runs remaining checks. A standalone child
-   without that context requests its own scope. Fail a stale final context.
-   Never infer coverage from a parent name, environment flag or exit alone.
-   Keep all task dependencies, generated gate contracts and independent
-   checks. No per-file prove loop after project verification.
+2. Each gate requests its own compatible paths, standalone and in integration.
+   Union paths within one request per project before its consumers run.
+   Deduplicate identical requirements only. From the project root use the
+   selected binary's `verify --list PATH...` to reconcile every part,
+   variant, freshness check, dependency, import and exclusion, then one
+   `verify --jobs 1 PATH...` for that scope. Reject empty, unresolved,
+   unexpected, ambiguous or unsupported results. Listing supplies no pass.
+   A direct-only gate makes no group request.
+3. Put the single full-project request (`--list .` then `--jobs 1 .` through
+   the same dispatcher) in the existing `[tasks.test]` **run body**, after
+   dependencies and alongside the explicit serial starter. Keep the dependency
+   graph unchanged. In ordinary mise the dependencies have already run.
+   In `completion.py:final_candidate`, `run_checks.py:complete` selects the
+   integration checks, each with private settings and `--skip-deps`. Only
+   after a successful round does the coordinator run the body with
+   `mise run --jobs 1 --skip-deps test`. Neither route needs a new task,
+   sibling ordering, shared HOME or a receipt passed by the scheduler.
+   Independent requests share only validated evidence under locks. A gate
+   never waits for a future project pass. The body performs current project
+   discovery even on a warm checkout. It must propagate project failure.
+   The existing dependency results and the body must all pass for final
+   acceptance. Running the body alone cannot certify the independent gates
+   or direct exclusions. Preserve generated contracts, candidate checks
+   and all gate-specific controls. No per-file prove loop after the project.
 4. Preserve the legacy four-step check explicitly as `verify --starter`
    wherever mise's bare verify relied on starter behavior, including the
    serial test entry. Keep its build prerequisites, negative suite, IR
-   extractions and olean checks. Give project verification its own explicit
-   target. Adding root `raven.json` changes bare verify semantics. Coordinate
-   that landing with the inventory owner. Preserve the four specific
+   extractions and olean checks. Adding root `raven.json` changes bare verify
+   semantics. Coordinate that landing with the inventory owner. Preserve
+   the four specific
    unresolved diagnostics in `tests/native_raven/bootstrap.py` on an isolated
    unconfigured fixture and require complete reviewed coverage on configured
    Noko. Until then only resolved scoped groups can pass. Final stays open.
@@ -75,14 +83,50 @@ checked and reviewed commit only.
   under their existing process owners. Require the original status and
   diagnostic predicates including file and location where checked. A crash,
   unrelated error or unexpected success cannot satisfy a control.
-- Model owners supply the version 1 mappings. Follow `emaki.json` arrays
-  for distinct runs, matches and seeds, and `gekko.json` for named verify,
-  refute and replay flags. Preserve every main, init, step, invariant,
-  pattern, seed, sample, step and trace count, witness and ordering constraint.
-  Expand loops including extra seeds. Explicit seed also affects refutation.
-  Keep separate requests where defaults differ. Never translate simulation
-  steps to verification `--max-steps`. Use automatic Veil with definedness
-  and Rust-first refutation. Require the named violation for each refute.
+- Model owners use version 1 `models` entries for compatible simulation
+  and named runs only. Follow the distinct match arrays for
+  `odin/rich_codec/codec.qnt` and seed variants for `odin/markup/markup.qnt`
+  in `emaki.json`. Use `gekko.json` for replay input and flag syntax only.
+  Reject `verify`, `refute` and `engine` in every Noko model object, including
+  array elements. Reject duplicate JSON keys. Before executing any selection
+  (including dot and fresh), reject any listed Check, Refute or search
+  setup such as a Java warm-up. As shown by `verify_config.odin` and
+  `verify_steps.odin`, configured searches run automatically. There is no
+  switch to suppress them. A simulation-only notice is expected.
+- Keep each invariant search and required violation in the direct table
+  under its original gate. For example, the mise search for
+  `specs/counter.qnt` still requires `safe`. Preserve exact argument grouping,
+  main, init, step, invariant, pattern, seed, sample, step and trace counts,
+  witnesses and ordering. Expand loops including extra seeds. Preserve
+  omitted defaults separately (simulation seed 12345, refutation seed 42)
+  and any explicit refutation seed. Never convert simulation steps to a
+  search bound. Use individual `formal.py` requests for native
+  `raven quint verify` (automatic Veil with definedness) and
+  `raven quint refute` (Rust first, require the named violation). Keep
+  separately owned bounded checks and their controls intact. Inventory
+  simulation and search on the same file as distinct obligations.
+- Keep **all** mode-dependent replays direct in both modes, including
+  their builds, trace generation where consumed directly, mutations and
+  comparisons. For example, `tests/topic_policy/check.py` uses
+  `check_modes.tool()` for clean and mutant builds and checks the retention
+  failure and shrink. `tests/web_editor/check.py:receipt_evidence` uses
+  `plain()`, exact witness sizes, seeded rows, the crossed-project fixture
+  and a separate vectors invocation. The bootstrap receipt replay fixture
+  demonstrates discovery and a narrower replay. It cannot replace this gate. Use the original
+  Python or shell helper. Unset or empty selects one `-o:none`. With
+  `ODIN_CHECK_RELEASE=1`, tool selects `-o:speed`, plain supplies no mode
+  flag and matrices retain every selected entry. Reject invalid values.
+  Bind the mode choice and effective flags to the consumer evidence.
+- Raven Build always supplies `-o:none` and its IR attribute before adding
+  flags (`verify_steps.odin`). Admit only builds identical in both policies.
+  Reject additional `-o:` options in effective `RAVEN_ODIN_FLAGS`,
+  `odin_flags` or replay flags before launch (check-modes rule R6).
+  Never strip or override a requested mode. For automatically discovered
+  direct programs and their fixtures use exact reasoned `skip` paths with
+  named gate coverage. Keep required decoder, binding and extraction checks
+  separately accounted for. Reject overlap in the expanded plan, including
+  implicit builds or duplicate trace generation. If separation cannot be
+  expressed, leave the inventory open.
 - Group a replay only if its build flags and invocation accept Raven's
   per-model ITF arguments and sorted fixture batch. Declare all runtime
   inputs, using an empty list only for trace-only readers. Keep incompatible
@@ -96,7 +140,8 @@ checked and reviewed commit only.
 ## Evidence and recovery
 
 Keep one versioned SHA-256 record per operation, independent of group order
-and containing scope. Hash canonical structured data with ordered argv,
+and enclosing scope. Key on the part command, recording the group selection
+separately. Hash canonical structured data with ordered argv,
 actual executable and subcommand, cwd, stream policy, stdin, expectation,
 limits, engine, effective settings and relevant environment including search
 paths, loader, locale and tool overrides. Include Raven revision and binary,
@@ -111,14 +156,56 @@ runtime reads forbid reuse. Normalize only proven interchangeable private
 destinations and byte-checked captures, retaining filenames, import resolution
 and path-sensitive diagnostics. Keep the actual argv in the attempt log.
 
-Use the existing key lock and atomic index replacement. Recompute under lock,
-after waiting and after execution. Reject drift. Link each grouped request
-to its exact inventory entry, config variant, command, group exit and full
-log. Distinguish aggregate exit from individual verdicts. Never invent child
-statuses. Require a retained original matching pass and intact logs for
-reported reuse. If missing, invalidate only affected evidence and request
-scoped fresh repair before accepting it. Never treat an unverified native
-hit as repair. Keep direct and grouped ownership disjoint.
+### Binding a native pass to a log
+
+Use the existing key locks and atomic index replacement. For a group take
+a checkout project lock before discovery. Acquire operation locks in stable
+key order after listing and hold all locks through publication. Use the same lock order on every path.
+Recompute after waiting, under lock and after execution. Reject drift.
+Keep direct and grouped ownership disjoint.
+
+1. Keep an immutable attempt for the complete Raven invocation. Index each
+   uniquely identified **executed** pass by its Noko operation key. Point
+   to the attempt, exact list and execution records, variant, dependency
+   keys, effective command, aggregate exit and full captured group log with
+   its digest. Publish only after the entire group passes. The log is the
+   original Raven transcript for that group. `verify-store/v1` holds records,
+   input descriptions and optional products or oleans, with no passing child
+   transcripts. Never invent child statuses, log paths or output.
+2. For a reused part require both the current successful group record and
+   an independently validated executed origin under the identical key.
+   Recheck the origin manifest, inventory, successful verdict, complete log
+   and required product digests. Link directly to that origin. A reuse
+   transcript cannot become an origin. If only aggregate reuse counts are
+   available, zero reused establishes execution for the successful plan.
+   With mixed counts require valid prior origins for every possibly reused
+   part and mint no new origins for ambiguous rows. Never infer execution
+   from list predictions, timings or order. Reject inconsistent counts.
+3. Before an ordinary run, compare the list's reuse candidates with those
+   origins. Include unresolved gaps recorded on the preceding attempt. If
+   reporting is aggregate only and a mix of hits and executions is possible,
+   include every part without a valid origin. For a hit lacking evidence
+   (including out-of-band passes or a lost log), plan repair by **path**,
+   never by store entry.
+   Union the smallest selectable source paths covering the gaps, list that
+   selection and enumerate its entire closure including sibling variants
+   and imports. Require every member to be within the requested reviewed
+   group and safe to repeat. Record the reason and full expansion. Execute
+   one `verify --fresh --jobs 1 PATH...` for that closure, requiring no
+   reuse. This deliberately reruns all its members. Retain unaffected
+   origins outside it. If it equals the request, use fresh on the original
+   selection as the single group run. Otherwise re-list and run the original
+   scope once normally, checking the repaired origins. Never silently widen
+   repair to dot. No store inspection, copying, deletion or selective
+   eviction. A damaged group log affects every origin relying on it.
+4. If a hit without evidence first appears during execution, fail closed
+   and record the affected paths for the next preflight. Likewise record
+   the ambiguous set if mixed reporting prevents proving a new execution.
+   No retry within a failed invocation. Unrepresentable closure, failed
+   repair, drift or missing evidence leaves the gate open. Mandatory fresh
+   runs execute the whole requested plan directly with zero reuse and
+   bypass direct pass hits too. Set `--fresh` for release and hosted CI
+   and honor `RAVEN_VERIFY_FRESH=1`. Freshness never resets search history.
 
 Persist immutable attempts with times, final status or signal, cleanup result,
 complete log paths, lengths and hashes, and a manifest of products. Preserve
@@ -133,11 +220,17 @@ The coordinator owns both global heavy slots across checkouts. Use one
 worker per granted slot, long jobs last. Require ready from
 `raven veil install --check` without installation or cleanup. Enforce 180 s
 wall time per search. Raven's CPU plus elapsed time report is insufficient.
-Keep searches direct under the existing watchdog unless native per-search
-enforcement and attribution are available. Persist timeout and kill history
-by search inputs and limits across scopes, wrappers and fresh runs. Never
-repeat a timed-out search unchanged. Retry a system kill once alone. Missing
-engine, interruption or no verdict leaves the gate open. Only a named native
+Keep searches direct under the existing watchdog. Use a durable search
+record under the shared evidence authority, locked by semantic search inputs
+and limits independently of pass indices, scratch paths, wrappers, scope
+and freshness. Consult it before launch and persist no verdict (124 or 3)
+or kill (-9 or 137) before releasing the lock. Reserve the single exclusive
+retry durably before launching it through `budget(True)`. An interrupted
+attempt with unknown outcome stays open. Missing pass logs cannot grant
+another search attempt after timeout or exhausted retry.
+Never repeat a timed-out search unchanged. Retry a system kill once alone.
+Missing engine, interruption or no verdict leaves the gate open. Only a
+named native
 no-verdict case may use separately justified Java with recorded reason and
 teardown. Leave local_quint migration to its owner. Preserve private run
 directories resolved before HOME changes, traces and binaries under
@@ -145,11 +238,36 @@ directories resolved before HOME changes, traces and binaries under
 
 ## Acceptance for the coordinator
 
-Extend `scripts/migration/test_formal.py` with recording doubles and isolated
-fixtures. Assert one group per project, overlapping gates and concurrent
-requests sharing work, scoped then final reuse, explicit starter and fresh
-behavior, and zero duplicate direct launches. Compare expanded old and new
-obligations in both directions. Exercise changed imports, flags, tools,
+For later private offline checks extend `scripts/migration/test_formal.py`
+using its patched runner and budget recorder. Resolve the Odin build root
+before changing HOME, create a private run directory there and redirect
+HOME, TMPDIR, TMP, TEMP, slot locks and evidence there. Use a fixture checkout
+with its own Raven output, fake tools, logs and traces. Reject unexpected
+processes. Exercise the production dispatcher with recorded list and run
+streams, synthetic files and controlled statuses. Clean only that run.
+
+- Read the actual mise table and compute `complete` and `closure` without
+  launching tasks. Assert all test dependencies covered. Model standalone,
+  reversed overlapping gates in separate homes, concurrent identical
+  requests and the final body after successful checks. Assert scoped argv,
+  one dot run only in the body, explicit serial starter, no sibling handoff,
+  no duplicate direct launches and failure propagation.
+- Inject forbidden keys in later variants and a surprise search in list
+  output. Require zero group executions. Exercise direct success, wrong
+  violation, readiness failure, timeout then changed wrapper and fresh scope,
+  and two kills. Assert no unchanged timeout relaunch and budget sequence
+  shared then exclusive for kills, including restart after the retry.
+- Record a cold scoped execution then a warm dot hit. Remove or truncate
+  the origin log, simulate an external hit and check the exact fresh path
+  union including two variants and a dependency. Assert no unrelated fresh
+  work. Reject unexpected hits, ambiguous mixed counts without origins,
+  unsafe closure, failed repair and reuse during mandatory fresh execution.
+- Record both helper forms for unset, empty, release and invalid settings.
+  Assert exact direct build argv and mode counts, distinct consumer keys,
+  retained mutant and vector calls and rejection of duplicate mode flags.
+
+Compare expanded old and new obligations in both directions. Exercise
+changed imports, flags, tools,
 templates, seeds, missing variants, mixed group failure, drift, corrupt logs
 and traces, output parity, wrong diagnostics, timeout persistence and the
 single isolated retry. Change only Odin and require current replay against
