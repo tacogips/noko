@@ -33,17 +33,30 @@ class BrowserPriorTests(unittest.TestCase):
         self.work = self.run_dir / "web.fixture"
         for path in (self.slots, self.history, self.folder, self.installed, self.run_dir, self.work):
             path.mkdir(mode=0o700)
+        self.git_dir = root / "git-metadata"
+        self.git_dir.mkdir()
+        self.revision = prior.RAVEN_REVISION
+        tools = root / "tools"
+        tools.mkdir()
+        evaluator = tools / "evaluator"
+        veil = tools / "veil"
+        evaluator.mkdir()
+        veil.mkdir()
         self.enterContext(patch.dict(os.environ, {
             "NOKO_BROWSER_REUSE_SECONDS": "179", "RAVEN_RUN_DIR": str(self.run_dir),
-            "NOKO_CHECK_SLOTS": str(self.slots), "PATH": str(root),
+            "NOKO_CHECK_SLOTS": str(self.slots), "PATH": str(tools),
+            "QUINT_HOME": str(evaluator), "RAVEN_VEIL_HOME": str(veil),
+            "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
         }, clear=True))
         self.enterContext(patch.object(formal, "ROOT", self.checkout))
-        self.enterContext(patch.object(prior, "reviewed_checkout"))
+        self.enterContext(patch.object(formal, "git", side_effect=self.fixture_git))
         self.enterContext(patch.object(formal.subprocess, "Popen", side_effect=AssertionError("launched a process")))
-        raven = self.checkout / prior.RAVEN
-        raven.parent.mkdir()
-        raven.write_bytes(b"fixture")
-        quint = root / "quint"
+        self.raven_link = (self.checkout / prior.RAVEN).parent
+        self.raven = tools / "raven"
+        self.raven.write_bytes(b"fixture")
+        self.raven_link.symlink_to(tools)
+        self.enterContext(patch.object(prior, "RAVEN_HASH", evidence.digest(self.raven)))
+        quint = tools / "quint"
         quint.write_bytes(b"fixture")
         quint.chmod(0o700)
         for name in (*prior.SOURCE_HASHES, prior.SIBLING):
@@ -51,10 +64,22 @@ class BrowserPriorTests(unittest.TestCase):
             model.parent.mkdir(parents=True, exist_ok=True)
             model.write_bytes((ROOT / name).read_bytes())
 
-        self.manifest_file = self.installed / f"manifest-{evidence.key({})}.json"
-        self.manifest_file.write_bytes(b"{}")
-        self.manifest_file.chmod(0o600)
-        self.reference = dict(format=formal.toolhash.VERSION, sha256=evidence.digest(self.manifest_file))
+        # Install manifests for the two empty tool inputs in the fake store.
+        reference = formal.toolhash.manifest(self.installed, dict(
+            version=formal.toolhash.VERSION, kind="quint-evaluator", view="evaluators", files={}, links={},
+        ))
+        self.manifest_file = self.installed / f"manifest-{reference['sha256']}.json"
+        formal.toolhash.manifest(self.installed, dict(
+            version=formal.toolhash.VERSION, kind="veil", view="search", files={}, links={},
+            root=str(veil), resolved=str(veil),
+        ))
+
+    def fixture_git(self, directory, *args):
+        self.assertEqual(directory, self.checkout)
+        if args == ("rev-parse", "--absolute-git-dir"):
+            return str(self.git_dir)
+        self.assertEqual(args, ("rev-parse", "HEAD:vendor/raven"))
+        return self.revision
 
     def prepare(self, name, *, exact=False, publish=True):
         reviewed = next(command for command in prior.COMMANDS if command.name == name)
@@ -63,15 +88,7 @@ class BrowserPriorTests(unittest.TestCase):
             self.destination.mkdir(mode=0o700)
         self.tail = reviewed.tail(self.work)
         req = origin.request(self.tail, self.destination, None)
-        raven = dict(resolved=str(prior.RAVEN_PATH), sha256=prior.RAVEN_HASH)
-        inputs = dict(
-            version=3, argv=req.command, seconds=reviewed.seconds, raven=prior.RAVEN_REVISION,
-            files={name: dict(resolved=name, sha256=digest)
-                   for name, digest in dict(prior.SOURCE_HASHES, **{prior.SIBLING: prior.SIBLING_HASH}).items()},
-            executable=dict(raven) if req.argv[0] != "quint" else req.actual,
-            tools=dict(raven=raven, evaluator=self.reference), distributions={}, env={}, settings={},
-            drivers=origin.PINS, stream="merged", stdin="devnull", cwd=str(self.checkout),
-        )
+        _, inputs = prior.read_only_fingerprint(req, self.folder)
         previous = deepcopy(inputs)
         del previous["files"][prior.SIBLING]
         if name in ("quint-check", "browser-check"):
@@ -82,7 +99,7 @@ class BrowserPriorTests(unittest.TestCase):
         self.command = replace(reviewed, current=evidence.key(inputs), predecessor=evidence.key(previous))
         self.enterContext(patch.object(prior, "COMMANDS", (self.command,)))
         self.scan = self.enterContext(patch.object(prior, "read_only_fingerprint",
-                                                  return_value=(self.command.current, self.inputs)))
+                                                  wraps=prior.read_only_fingerprint))
         self.req = req
         self.chosen_inputs = inputs if exact else previous
         key = evidence.key(self.chosen_inputs)
@@ -189,9 +206,64 @@ class BrowserPriorTests(unittest.TestCase):
         self.prepare("quint-check")
         with self.admit() as (_, receipt, row):
             self.assertEqual(receipt["seconds"], 180)
+            self.assertEqual(receipt["ravenPlacement"], {"current": str(self.raven), "prior": prior.RAVEN})
             self.assertEqual(row["inputs"]["executable"]["resolved"], prior.RAVEN)
             self.assertEqual(row["inputs"]["tools"]["raven"]["resolved"], prior.RAVEN)
             self.assertEqual(row["argv"][0], str(self.checkout / prior.RAVEN))
+
+    def test_same_raven_bytes_at_another_path_do_not_match_the_current_key(self):
+        self.prepare("browser-check", exact=True)
+        other = self.raven.parent.with_name("other-tools")
+        other.mkdir()
+        (other / "raven").write_bytes(self.raven.read_bytes())
+        self.raven_link.unlink()
+        self.raven_link.symlink_to(other)
+        with patch.object(origin, "index_snapshot", wraps=origin.index_snapshot) as snapshot:
+            self.refuse("unreviewed current fingerprint")
+            snapshot.assert_not_called()
+
+    def test_raven_placement_bytes_revision_and_preview_are_checked(self):
+        self.prepare("browser-check")
+        preview = self.git_dir / "noko-formal.json"
+        preview.symlink_to(self.git_dir / "missing")
+        self.refuse("forbids Raven previews")
+        preview.unlink()
+        self.revision = "unreviewed"
+        self.refuse("Raven revision changed")
+        self.revision = prior.RAVEN_REVISION
+        original = self.raven.read_bytes()
+        self.raven.write_bytes(b"changed Raven")
+        self.refuse("Raven binary or placement changed")
+        self.raven.unlink()
+        self.raven.mkdir()
+        self.refuse("Raven binary or placement changed")
+        self.raven_link.unlink()
+        self.raven_link.mkdir()
+        (self.raven_link / "raven").write_bytes(original)
+        self.refuse("build directory must be a symlink")
+        inside = self.checkout / "tools"
+        self.raven_link.rename(inside)
+        self.raven_link.symlink_to(inside)
+        self.refuse("Raven binary or placement changed")
+        self.scan.assert_not_called()
+
+    def test_raven_retargeted_during_restore_removes_restored_traces(self):
+        self.prepare("quint-runs")
+        other = self.raven.parent.with_name("other-tools")
+        other.mkdir()
+        (other / "raven").write_bytes(self.raven.read_bytes())
+        original_restore = prior.restore_from_index
+
+        def restore_and_retarget(*args):
+            original_restore(*args)
+            self.raven_link.unlink()
+            self.raven_link.symlink_to(other)
+
+        before = self.store_snapshot()
+        with patch.object(prior, "restore_from_index", side_effect=restore_and_retarget) as restore:
+            self.refuse("unreviewed current fingerprint")
+            restore.assert_called_once()
+        self.assertEqual(before, self.store_snapshot())
 
     def test_miss_does_not_launch_or_write(self):
         self.prepare("quint-check", publish=False)
