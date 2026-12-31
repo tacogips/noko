@@ -44,11 +44,20 @@ theorem holds_applyInput_iff (p : State) (i : Input) (w : Valuation) :
     ((¬ samplesInvitation p i ∨ invitationTimeAtLeast p.inviteAge i.inviteTime) ∧
       w = post p i c)
   constructor
-  · cases w with
+  · intro hw
+    cases w with
     | mk s inp result effect observed =>
-      rintro ⟨guard, rfl, rfl, rfl, rfl, rfl⟩
-      exact ⟨guard, rfl⟩
-  · rintro ⟨guard, rfl⟩
+      change
+        (¬ samplesInvitation p i ∨ invitationTimeAtLeast p.inviteAge i.inviteTime) ∧
+        s = c.after ∧ inp = i ∧ result = c.result ∧ effect = c.effect ∧
+        observed = (post p i c).observed at hw
+      obtain ⟨guard, hs, hi, hr, he, ho⟩ := hw
+      refine ⟨guard, ?_⟩
+      change Valuation.mk s inp result effect observed =
+        Valuation.mk c.after i c.result c.effect (post p i c).observed
+      rw [hs, hi, hr, he, ho]
+  · rintro ⟨guard, hw⟩
+    rw [hw]
     exact ⟨guard, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem finish_cut {p : State} {i : Input} {c : Change}
@@ -61,25 +70,25 @@ theorem finish_cut {p : State} {i : Input} {c : Change}
 
 theorem post_owner_unobserved {p : State} {i : Input} {c : Change}
     (h : ¬ observesOwner i) : (post p i c).observed.owner = c.observed.owner := by
-  simp only [post, h, if_true]
+  simp only [post, if_pos h]
 
 theorem post_owner_ordinary {p : State} {i : Input} {c : Change}
     (h : observesOwner i) (op : i.op ≠ "observeOwner") :
     (post p i c).observed.owner = p.owner := by
   have seen : ¬ ¬ observesOwner i := fun hn => hn h
-  simp only [post, seen, op, if_false]
+  simp only [post, seen, op, ite_false]
 
 theorem post_owner_observed {p : State} {i : Input} {c : Change}
     (h : observesOwner i) (op : i.op = "observeOwner") :
     (post p i c).observed.owner = i.rawClass := by
   have seen : ¬ ¬ observesOwner i := fun hn => hn h
-  simp only [post, seen, op, if_false, if_true]
+  simp only [post, seen, op, ite_false, ite_true]
 
 theorem post_observeOwner_frame {p : State} {i : Input} (c : Change)
     (h : observesOwner i) (op : i.op = "observeOwner") :
     post { p with owner := i.rawClass } i c = post p i c := by
   have seen : ¬ ¬ observesOwner i := fun hn => hn h
-  simp only [post, seen, op, if_false, if_true]
+  simp only [post, seen, op, ite_false, ite_true]
 
 theorem ids_cases {id : String} (h : ids id) : id = "A" ∨ id = "B" := by
   simpa [ids, setOfList] using h
@@ -114,8 +123,9 @@ theorem rowAt_putRow_other {p : State} {h k : String} (row : String)
 -- Invite age is the only field touched even when the eventual decision refuses.
 theorem sample_frame (p : State) (i : Input) :
     sampleInvitationTime p i = { p with inviteAge := (sampleInvitationTime p i).inviteAge } := by
-  by_cases h : ¬ samplesInvitation p i ∨ i.inviteTime = "clock_failure" <;>
-    simp only [sampleInvitationTime, h, if_true, if_false] <;> cases p <;> rfl
+  by_cases h : ¬ samplesInvitation p i ∨ i.inviteTime = "clock_failure"
+  · simp only [sampleInvitationTime, if_pos h] <;> cases p <;> rfl
+  · simp only [sampleInvitationTime, if_neg h] <;> cases p <;> rfl
 
 theorem sample_I {p : State} {i : Input} (hp : I p) : I (sampleInvitationTime p i) := by
   rw [sample_frame p i]
@@ -150,8 +160,8 @@ private theorem work_slot_frame (p : State) (s : Slot) (hw : workInvariant p)
     workInvariant { p with slot := s } := by
   unfold workInvariant at hw ⊢
   by_cases idle : p.work.phase = "idle"
-  · simpa only [idle, if_true] using hw
-  · simp only [idle, if_false] at hw ⊢
+  · simpa only [idle, ite_true] using hw
+  · simp only [idle, ite_false] at hw ⊢
     obtain ⟨id, kind, inc, used, order, reserved⟩ := hw
     refine ⟨id, kind, inc, used, order, ?_⟩
     intro hr
@@ -172,7 +182,7 @@ theorem retire_I {p : State} (hp : I p) (hne : p.slot.phase ≠ "empty") : I (re
     waterLo, waterHi, ?_, ?_⟩
   · exact work_slot_frame p { p.slot with phase := "retired" } work
       (fun h => (hne h).elim)
-  · simp only [hne, if_false] at slot
+  · simp only [hne, ite_false] at slot
     obtain ⟨_, hash, current, positive, bounded, history⟩ := slot
     have a : p.rowA = "owned" ↔ p.slot.hash = "hashA" := by simpa [hne] using rowA
     have b : p.rowB = "owned" ↔ p.slot.hash = "hashB" := by simpa [hne] using rowB
@@ -194,7 +204,7 @@ theorem retire_I {p : State} (hp : I p) (hne : p.slot.phase ≠ "empty") : I (re
 theorem erase_row {p : State} (hp : I p) (hne : p.slot.phase ≠ "empty") :
     rowAt (eraseOwned p) p.slot.hash = "absent" := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, ⟨_, _, slot⟩, _⟩ := hp
-  simp only [hne, if_false] at slot
+  simp only [hne, ite_false] at slot
   have hh : hashes p.slot.hash := slot.2.1
   rcases hashes_cases hh with ha | hb
   · simp [eraseOwned, rowAt, putRow, ha]
@@ -203,7 +213,7 @@ theorem erase_row {p : State} (hp : I p) (hne : p.slot.phase ≠ "empty") :
 theorem erase_I {p : State} (hp : I p) (hne : p.slot.phase ≠ "empty") : I (eraseOwned p) := by
   rcases hp with ⟨inc, started, commits, consumed, pendingA, pendingB, work, redLo, redHi,
     waterLo, waterHi, ⟨rowA, rowB, slot⟩, stopped⟩
-  simp only [hne, if_false] at slot
+  simp only [hne, ite_false] at slot
   have frame : workInvariant { p with slot := noSlot } :=
     work_slot_frame p noSlot work (fun _ => rfl)
   rcases hashes_cases slot.2.1 with ha | hb
@@ -274,7 +284,7 @@ theorem good_of_events {w : Valuation} (hp : I w.s) (e : Events w) : Good w := b
         w.s.slot.lease.incarnation = w.s.incarnation) := by
     by_cases h : w.s.slot.phase = "empty"
     · exact Or.inl h
-    · simp only [h, if_false] at slot
+    · simp only [h, ite_false] at slot
       obtain ⟨_, _, current, positive, bounded, _⟩ := slot
       exact Or.inr ⟨positive, bounded, current⟩
   have cleanup : w.s.stopped →
@@ -308,13 +318,14 @@ private theorem loss_state (p : State) (hp : I p) : I (latchOwnerLoss p).after :
   by_cases project : setOfList ["live", "provisional"] p.slot.phase
   · have nonempty : p.slot.phase ≠ "empty" := by
       intro he
-      simpa [he, setOfList] using project
+      simp [he, setOfList] at project
     have retired : I (retire (cancelWork p)) := retire_I cancelled nonempty
-    simpa only [latchOwnerLoss, emit, project, if_true] using
+    -- Retirement changes only the slot, so the stopped update commutes with it.
+    simpa only [latchOwnerLoss, emit, if_pos project, retire] using
       (stop_I retired rfl rfl rfl (by simp [retire]) (by simp [retire]))
   · have phase : p.slot.phase ≠ "live" ∧ p.slot.phase ≠ "provisional" := by
       simpa [setOfList] using project
-    simpa only [latchOwnerLoss, emit, project, if_false] using
+    simpa only [latchOwnerLoss, emit, if_neg project] using
       (stop_I cancelled rfl rfl rfl phase.2 phase.1)
 
 private theorem loss_events (w : Valuation) (result : w.result = "authority_lost")
@@ -340,7 +351,7 @@ theorem loss_ok {p : State} {i : Input}
 theorem decide_pin {p : State} {i : Input}
     (h : i.op = "replaceOwner" ∨ i.op = "observeOwner") :
     AccountBinding.decide p i "none" = pinDecision p i := by
-  simp only [AccountBinding.decide, h, if_true]
+  simp only [AccountBinding.decide, h, ite_true]
 
 theorem observed_pin_loss_cut {p : State} {i : Input} (hp : I p)
     (op : i.op = "observeOwner") (seen : observesOwner i) (loss : i.rawClass ≠ "exact") :
@@ -349,7 +360,7 @@ theorem observed_pin_loss_cut {p : State} {i : Input} (hp : I p)
   have h : i.op = "observeOwner" ∧ i.rawClass ≠ "exact" := ⟨op, loss⟩
   apply finish_cut (c := latchOwnerLoss sampled)
   · rw [decide_pin (Or.inr op)]
-    simp only [pinDecision, h, if_true, sampled]
+    simp only [pinDecision, if_pos h]
   · rw [← post_observeOwner_frame (latchOwnerLoss sampled) seen op]
     exact loss_ok (owner_I i.rawClass hp) seen
 
@@ -359,7 +370,7 @@ theorem ordinary_cut {p : State} {i : Input} (hp : I p)
     (next : ¬ (observesOwner i ∧ p.owner ≠ "exact") → Cut p i) : Cut p i := by
   by_cases loss : observesOwner i ∧ p.owner ≠ "exact"
   · exact finish_cut (c := latchOwnerLoss p)
-      (by simp only [AccountBinding.decide, notPin, loss, if_false, if_true])
+      (by simp only [AccountBinding.decide, if_neg notPin, if_pos loss])
       (loss_ok hp loss.1)
   · exact next loss
 
