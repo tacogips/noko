@@ -239,15 +239,93 @@ typed observation of the real published Jobs and screen results at a
 stable event barrier. Never call into a stopped process or read mutable
 fields racing a writer. Use the published immutable model on its owning
 turn and Jobs after synchronized publication, or stop all writers at a
-known completed publication for external inspection. Cross-check the
-four dispatch/result pairs at the runhost coordinator's After_Dispatch
-and After_Result_Sync barriers against the persisted steps. The CLI is
+known completed publication for external inspection. The CLI is
 the desktop worker here. Do not assume four process execs or invoke
 `worker __child` directly. No RUNHOST_DRIVER.
 Capture authenticated Stop, hub stop, owner stop, drain, supervisor join,
 owner close, Joined, EOF, exit zero, reap, absent group, final status and
 both profile probes. Require launcher joined/0. A client report, Desk
 transcript or final directory count alone cannot satisfy the table.
+
+### Four committed wave steps
+
+Keep the exact `tests/app_workflows/desktop.py` input. After initial
+publication and the child's Admitted send, measure exactly four
+`dispatch_*` / `result_*` pairs in that CLI. In
+`odin/runhost/coordinator.odin::do_append` observe the canonical record
+after successful store append, head and stamp update and successful
+`publish_receipt`. Count `After_Dispatch` only for Dispatch and
+`After_Receipt_Commit` only for Complete with outcome Success. Capture
+the caller's record and committed stamp at each site. The barrier tag
+alone carries no step key. Require one matching Dispatched entry at its
+dispatch revision and exactly one matching successful closure on Complete.
+Never reconstruct live cuts from final status or driver counters.
+
+Bind both rows and the independent journal read to the original launch,
+CLI PID/birth, desktop ticket, slot and binding, reserved Default_Run
+number and root device/inode, Catalog authority/id/sequence and plan
+revision/instance. Match record and key identity (run_id, definition,
+policy), ticket run_id and the full key below. The five columns in each
+key are serial, step index, wave, item and attempt. Hash the exact UTF-8
+bytes shown inside the code spans, without a newline.
+
+| Pair suffix | Authored step | Key | Output bytes | Size |
+| --- | --- | --- | --- | --- |
+| seed | s (literal) | [1,0,0,0,1] | `seed fixture` | 12 |
+| left | worker (pass) | [2,1,1,0,2] | `left` | 4 |
+| right | worker (pass) | [3,1,1,1,3] | `right` | 5 |
+| join | join (pass) | [4,2,0,0,4] | `["left","right"]` | 16 |
+
+Require dispatch then receipt for each row in table order. The static
+wave issues the lowest pending item first and `dispatch_one` completes
+each unrecorded kind inline before returning to the scheduler. This
+order is specific to this input and implementation. Match strictly
+increasing committed revisions across the eight observations to the
+actual journal events, allowing intervening reservations. Match each
+closure's ticket, attempt, revision, disposition, failure and output to
+the corresponding persisted receipt. Require revision equal to the
+Complete record revision, disposition `success`, failure `none` and
+output size and SHA-256 equal to the table's reference.
+
+After join check `workflow status` against `runhost/report.odin` with
+canonical bounded decimal strings before normalization. Require the
+same id, definition, policy, snapshot, planRevision and planInstance,
+used and highest_attempt both 4, empty active, and exactly those four
+receipts in ticket order with key, revision, disposition, failure and
+output `size` and `hash`. Require terminal cause `succeeded`, decisive join
+key, empty uncertain and sink equal to the join output. Observe terminal
+confirmation in `launch_confirm` after the join cut and before Finished. The
+join Complete already freezes the terminal at that same revision.
+Match top-level revision and digest to the final stamp and the revision
+and chain from a successful exact-pin `desktop_catalog_receipt` read
+with succeeded cause. Obtain step fields and sink from the journal and
+status. Keep the separate matching sessionId, workflowId and status read.
+
+**Zero staged results for wave.** `flowcore.kind_traits` leaves recorded
+and evidence clear for Literal and Pass. `runstate.record_payload`
+returns ok with needed false even though `close_entry` persists an
+output reference. Require explicit zero counts for `stage_result` calls
+and `After_Result_Sync` hits under loss-free observation covering the
+entire run, plus zero result blobs (`r-*` under its pinned `h-IDHEX`
+directory) on independent readback. Keep the separate storage continuity
+blob. Missing coverage cannot establish zero.
+
+For real staged paths retain the independent `After_Result_Sync`
+obligation. When the canonical proposal requires payload bytes, including
+applicable failure evidence, require successful `stage_result` and that
+barrier before crediting the append, with the same key, size, hash and
+verified blob bytes. Observe subsequent resampling and actual
+commit separately. A superseded proposal can leave an inert blob.
+Sync never proves receipt publication and a receipt cannot prove sync.
+Keep all existing staging, interruption and recovery controls separate.
+
+In Case 7 also reject substituted or extra sync cuts, nonzero or missing
+zero counts, stray wave blobs, pre-publication cuts, unrelated appends,
+cross-paired worker items, altered attempts, revisions, hashes or sizes,
+and reordered pairs even with fresh ordinals. Reject missing sync on a
+required staged path. Keep independently retained pins and capture digest
+outside the rows, strict framing and all existing bounds. Exercise
+mutations on copies only. Synthetic controls confer no native credit.
 
 ## Isolated fault drivers for Cases 5 and 6
 
