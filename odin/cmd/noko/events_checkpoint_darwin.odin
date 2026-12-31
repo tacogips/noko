@@ -419,6 +419,7 @@ ees_remote_verify_recovery :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: 
 	r.attempt += 1
 	request := ees_remote_request(host, reader, cp, a)
 	page := r.driver.recover(r.state, request)
+	if !ees_remote_controls_current(host, reader, a) do return
 	if page.ticket != request.ticket {
 		ees_source_disable(reader)
 		return

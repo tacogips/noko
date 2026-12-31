@@ -458,8 +458,10 @@ ees_source_effect :: proc(run: ^Ees_Run, log: ^Ees_Log) -> bool {
 	case .Recording: input_current = ees_recording_current(host, reader)
 	case .Remote: input_current = ees_remote_current(host, reader, current.a)
 	}
-	return evs.source_allowed(authorized && input_current && ees_checkpoint_current(&reader.store) &&
-		ees_source_log_current(log, host.config.root_fd), hookintake.stop_requested())
+	current_files := authorized && input_current && ees_checkpoint_current(&reader.store) &&
+		ees_source_log_current(log, host.config.root_fd)
+	if reader.mode == .Remote && !ees_remote_controls_current(host, reader, current.a) do return false
+	return evs.source_allowed(current_files, hookintake.stop_requested())
 }
 
 ees_source_mark :: proc(run: ^Ees_Run, id: string, mark: bool, a: mem.Allocator) -> bool {
@@ -755,6 +757,7 @@ ees_drain_stdin :: proc(host: ^Ees_Sources, input: ^Ees_Stdin, allocator: mem.Al
 			input.pending = host.remote.enabled && input.filled != 0
 			return true
 		}
+		if (pfd.revents & {.ERR, .NVAL}) != {} do return false
 		if !ees_read_stdin(host, input, allocator) do return false
 	}
 	input.pending = input.active

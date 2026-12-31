@@ -504,12 +504,21 @@ ees_remote_current :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, a: mem.Alloc
 	return current == r.pins
 }
 
-ees_remote_recheck :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, a: mem.Allocator) -> bool {
+// The loop's poll can predate a completed exchange or a durable write.
+// Only the owner drains frames, including frames received during validation.
+ees_remote_controls_current :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, a: mem.Allocator) -> bool {
+	if host.control_failed do return false
 	if host.input == nil || !ees_drain_stdin(host, host.input, a) {
 		host.control_failed = true
 		return false
 	}
-	return ees_sources_authorized(host) && ees_remote_current(host, reader, a)
+	return !host.input.pending && !host.fenced && !reader.disabled && !hookintake.stop_requested()
+}
+
+ees_remote_recheck :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, a: mem.Allocator) -> bool {
+	if !ees_remote_controls_current(host, reader, a) do return false
+	current := ees_sources_authorized(host) && ees_remote_current(host, reader, a)
+	return ees_remote_controls_current(host, reader, a) && current
 }
 
 ees_remote_origin :: proc(run: ^Ees_Run) -> (origin: Ees_Remote_Origin, ok: bool) {
@@ -538,12 +547,9 @@ ees_remote_origin :: proc(run: ^Ees_Run) -> (origin: Ees_Remote_Origin, ok: bool
 ees_remote_reply_current :: proc(run: ^Ees_Run, origin: Ees_Remote_Origin) -> bool {
 	current := ees_remote_origin(run) or_return
 	offer := run.source_offer
-	if offer.host.input != nil && !ees_drain_stdin(offer.host, offer.host.input, offer.a) {
-		offer.host.control_failed = true
-	}
 	return current.ticket == origin.ticket && current.route == origin.route &&
 		current.semantic == origin.semantic && current.grant_digest == origin.grant_digest && current.reply_digest == origin.reply_digest &&
-		ees_sources_authorized(offer.host) && ees_remote_current(offer.host, offer.reader, offer.a)
+		ees_remote_recheck(offer.host, offer.reader, offer.a)
 }
 
 // Borrows the admitted secret slots during the current checked offer. The
@@ -567,7 +573,7 @@ ees_remote_worker_cancelled :: proc(user: rawptr) -> bool {
 	host, reader := job.host, job.reader
 	control := posix.pollfd{fd = posix.FD(0), events = {.IN}}
 	polled := posix.poll(&control, 1, 0) if job.stdin_active else 0
-	cancel := polled < 0 || (polled > 0 && .IN in control.revents) ||
+	cancel := polled < 0 || (polled > 0 && (control.revents & {.IN, .ERR, .NVAL}) != {}) ||
 		!ees_remote_catalog_current(&reader.remote.catalog_files) || !ees_source_authority_names(host) || !ees_remote_base_current(host) ||
 		!ees_remote_locks_current(host, reader) || !ees_remote_reply_named(host)
 	if reader.remote.descriptor.operation == .Relay_Verify {
@@ -759,6 +765,11 @@ ees_remote_pass :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Check
 		ees_remote_reap_cancelled(host, r)
 		return
 	}
+	if !ees_remote_controls_current(host, reader, a) {
+		ees_remote_cancel(r)
+		ees_remote_reap_cancelled(host, r)
+		return
+	}
 	if cp.batch != "" {
 		if !r.recovered && r.descriptor.operation == .Relay_Verify {
 			if r.wait > 0 && time.tick_since(reader.due) < r.wait do return
@@ -775,6 +786,7 @@ ees_remote_pass :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Check
 			thread.destroy(job.worker)
 			job.worker = nil
 		}
+		if !ees_remote_controls_current(host, reader, a) do ees_remote_cancel(r)
 		if sync.atomic_load(&job.cancel) == 0 {
 			if !ees_remote_accept(server, reader, cp, job.result, job.request.ticket, a) do return
 		} else if cp.baseline_issued && cp.remote_position.batch == 0 {
@@ -796,7 +808,10 @@ ees_remote_pass :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Check
 		r.recovered = result.result == .Idle || result.result == .Page
 		return
 	}
-	if ees_remote_ready_for_poll(host, reader, cp) && !ees_remote_issue(host, reader, cp, a) do ees_source_disable(reader)
+	if ees_remote_ready_for_poll(host, reader, cp) && ees_remote_controls_current(host, reader, a) &&
+	   !ees_remote_issue(host, reader, cp, a) {
+		ees_source_disable(reader)
+	}
 }
 
 @(private = "file")
@@ -831,6 +846,7 @@ ees_remote_pending :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Ch
 		ees_source_disable(reader)
 		return
 	}
+	if !ees_remote_controls_current(host, reader, a) do return
 	if known {
 		cp.head += 1
 		if !ees_source_advance(host, reader, cp, a) do ees_source_disable(reader)
@@ -852,6 +868,9 @@ ees_remote_accept :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: ^Ees_Che
 	ticket: evs.Remote_Ticket, a: mem.Allocator) -> bool {
 	host := &server.sources
 	r := &reader.remote
+	if !ees_remote_controls_current(host, reader, a) {
+		return false
+	}
 	if len(result.evidence) > 8*1024*1024 || (len(result.evidence) != 0 &&
 	   (r.descriptor.operation != .Relay_Verify || result.result != .Page)) {
 		ees_source_disable(reader)

@@ -20,6 +20,8 @@ SOURCE_CONFIG :: `{"sources":[{"id":"inbox","kind":"telegram","base_url":"https:
 SOURCE_WORKFLOW :: `{"format":"noko-local-v1","id":"fixture","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"hi"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 @(private = "file")
 SOURCE_FRAME :: "{\"generation\":7,\"values\":{\"FIXTURE_TOKEN\":\"123:synthetic_test_only\"}}\n"
+@(private = "file")
+SOURCE_REVOKE :: "{\"generation\":8,\"values\":{\"FIXTURE_TOKEN\":null}}\n"
 
 @(private = "file")
 SOURCE_ENV_KEYS := [?]string{"HOME", "XDG_CONFIG_HOME", "TMPDIR", "NOKO_CATALOG_CONFIG", "NOKO_CATALOG_CONFIG_FD",
@@ -98,6 +100,7 @@ Source_Peer :: struct {
 	log: string,
 	control: i32,
 	wrong: bool,
+	wrote_control: bool, // read after the exchange joins
 	timed_out, finished: u32,
 }
 
@@ -157,8 +160,8 @@ source_peer_exchange :: proc(user: rawptr, a: evs.Remote_Request) -> evs.Remote_
 	}
 	result.events, result.result = events, .Page
 	if peer.phase == 5 {
-		revoke := "{\"generation\":8,\"values\":{\"FIXTURE_TOKEN\":null}}\n"
-		if !rd_write(peer.control, transmute([]u8)revoke) do peer.wrong = true
+		peer.wrote_control = rd_write(peer.control, transmute([]u8)string(SOURCE_REVOKE))
+		if !peer.wrote_control do peer.wrong = true
 	}
 	return result
 }
@@ -199,7 +202,7 @@ source_watchdog :: proc(watch: Source_Watchdog) {
 
 @(private = "file")
 source_test_serve :: proc(t: ^testing.T, peer: ^Source_Peer, frame: string, dry := false, wait_ms := 8000,
-		offline_exchange: Ees_Remote_Driver = {}) -> int {
+		offline_exchange: Ees_Remote_Driver = {}, keep_control_open := false) -> int {
 	hookintake.stop_clear()
 	defer hookintake.stop_clear()
 	old := posix.dup(posix.FD(0))
@@ -208,10 +211,11 @@ source_test_serve :: proc(t: ^testing.T, peer: ^Source_Peer, frame: string, dry 
 	fds: [2]posix.FD
 	if !testing.expect(t, posix.pipe(&fds) == .OK) do return -1
 	written := rd_write(i32(fds[1]), transmute([]u8)frame)
+	keep_writer := peer.phase == 5 || keep_control_open
+	defer if keep_writer do testing.expect(t, posix.close(fds[1]) == .OK)
 	write_closed := true
-	if peer.phase == 5 {
+	if keep_writer {
 		peer.control = i32(fds[1])
-		defer _ = posix.close(fds[1])
 	} else {
 		write_closed = posix.close(fds[1]) == .OK
 	}
@@ -459,13 +463,78 @@ events_remote_owner_revokes_while_a_completion_is_in_flight :: proc(t: ^testing.
 	box: Source_Box
 	defer source_box_close(&box)
 	if !source_box_open(t, &box) do return
-	peer := Source_Peer{phase = 5}
-	if !testing.expect_value(t, source_test_serve(t, &peer, SOURCE_FRAME, wait_ms = 4000), 0) do return
-	testing.expect(t, peer.calls == 2 && !peer.wrong)
+	fixture := Source_Control_Cut{peer = {phase = 5}, checkpoint = source_test_checkpoint(&box)}
+	// lifetime: serve joins the exchange before the fixture or pipe writer ends.
+	driver := Ees_Remote_Driver{user = &fixture, open = source_peer_open, exchange = source_control_cut_exchange,
+		settled = source_control_cut_settled}
+	if !testing.expect_value(t, source_test_serve(t, &fixture.peer, SOURCE_FRAME, wait_ms = 4000, offline_exchange = driver), 0) do return
+	testing.expect(t, fixture.peer.calls == 2 && !fixture.peer.wrong)
+	testing.expect(t, fixture.peer.wrote_control)
 	testing.expect(t, !os.exists(fmt.tprintf("%s/receipts.jsonl", box.events)))
-	cp, err := os.read_entire_file(source_test_checkpoint(&box), context.temp_allocator)
+	cp, err := os.read_entire_file(fixture.checkpoint, context.temp_allocator)
 	testing.expect(t, err == nil && strings.contains(string(cp), `"position":{"batch":1,"token":"10"}`) &&
 		strings.contains(string(cp), `"seen_count":0`))
+	testing.expect(t, err == nil && fixture.baseline != {} && evs.digest_bytes(cp) == fixture.baseline)
+}
+
+@(private = "file")
+Source_Control_Cut :: struct {
+	peer: Source_Peer,
+	checkpoint: string,
+	baseline: evs.Digest,
+	ready, wrote: bool,
+}
+
+@(private = "file")
+source_control_cut_exchange :: proc(user: rawptr, request: evs.Remote_Request) -> evs.Remote_Observation {
+	return source_peer_exchange(&(^Source_Control_Cut)(user).peer, request)
+}
+
+@(private = "file")
+source_control_cut_settled :: proc(state: rawptr, position: evs.Remote_Position) -> bool {
+	if position.batch != 1 do return true
+	fixture := (^Source_Control_Cut)(state)
+	data, err := os.read_entire_file(fixture.checkpoint, context.allocator)
+	if err != nil do return false
+	defer delete(data)
+	fixture.baseline = evs.digest_bytes(data)
+	return true
+}
+
+@(private = "file")
+source_control_cut_admit :: proc(state: rawptr, result: evs.Remote_Observation) -> Ees_Done {
+	fixture := (^Source_Control_Cut)(state)
+	fixture.ready = len(result.events) != 0
+	return .Ok
+}
+
+@(private = "file")
+source_control_cut_current :: proc(state: rawptr) -> bool {
+	fixture := (^Source_Control_Cut)(state)
+	if fixture.ready && !fixture.wrote {
+		// This runs during the final authority check after admission. A poll
+		// that preceded this check cannot see the invalid credential value.
+		bad := "{\"generation\":8,\"values\":{\"FIXTURE_TOKEN\":false}}\n"
+		fixture.wrote = rd_write(fixture.peer.control, transmute([]u8)bad)
+	}
+	return true
+}
+
+@(test)
+events_remote_owner_drains_late_invalid_control_before_checkpoint :: proc(t: ^testing.T) {
+	box: Source_Box
+	defer source_box_close(&box)
+	if !source_box_open(t, &box) do return
+	fixture := Source_Control_Cut{checkpoint = source_test_checkpoint(&box)}
+	// lifetime: serve joins the exchange before the fixture or pipe writer ends.
+	driver := Ees_Remote_Driver{user = &fixture, open = source_peer_open, exchange = source_control_cut_exchange,
+		current = source_control_cut_current, admit = source_control_cut_admit, settled = source_control_cut_settled}
+	testing.expect_value(t, source_test_serve(t, &fixture.peer, SOURCE_FRAME, offline_exchange = driver, keep_control_open = true), 1)
+	testing.expect(t, fixture.peer.calls == 2 && !fixture.peer.wrong && fixture.ready && fixture.wrote)
+	testing.expect(t, sync.atomic_load(&fixture.peer.timed_out) == 0)
+	testing.expect(t, !os.exists(fmt.tprintf("%s/receipts.jsonl", box.events)))
+	cp, err := os.read_entire_file(fixture.checkpoint, context.temp_allocator)
+	testing.expect(t, err == nil && fixture.baseline != {} && evs.digest_bytes(cp) == fixture.baseline)
 }
 
 @(private = "file")

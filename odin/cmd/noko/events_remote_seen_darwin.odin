@@ -268,6 +268,7 @@ ees_remote_preflight :: proc(run: ^Ees_Run, log: ^Ees_Log, e: evs.Envelope, a: m
 		if key.source == e.source_id && key.event == e.event_id do return .Log_Failed
 	}
 	if !ees_log_sync(log) || !rd_sync(run.config.root_fd) do return .Uncertain
+	if !ees_remote_controls_current(offer.host, reader, a) do return .Stopped
 	cp.armed, cp.log_generation = true, generation
 	return .Ok if ees_checkpoint_save(offer.host, &reader.store, cp^, a) else .Uncertain
 }
@@ -373,7 +374,6 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 	generation, valid_log := ees_remote_log_id(&log, a)
 	if !valid_log do return .Uncertain
 	if cp.log_generation != generation || !ees_log_sync(&log) || !rd_sync(root) do return .Uncertain
-	if !ees_remote_recheck(host, reader, a) do return .Uncertain
 	w := evs.writer(a, EES_REMOTE_WITNESS_MAX)
 	evs.put(&w, "0000000000000000000000000000000000000000000000000000000000000000\n")
 	evs.put(&w, `{"version":1,"batch":`)
@@ -410,7 +410,7 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 		evs.put(&w, "]")
 	}
 	evs.put(&w, "]}")
-	if w.failed || !ees_log_close(&log) do return .Uncertain
+	if w.failed || !ees_remote_recheck(host, reader, a) || !ees_log_close(&log) do return .Uncertain
 	hash := evs.digest_text(evs.digest_bytes(w.bytes[65:]))
 	copy(w.bytes[:64], hash[:])
 	key := ees_remote_event_key(reader, e.event_id)
