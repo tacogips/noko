@@ -192,19 +192,20 @@ theorem draw_prefix_bound (bytes : List Nat) (acc bound : Nat)
 theorem draw_eight_in_unit_interval (bytes : List Nat) (len : bytes.length = 8)
     (hb : ∀ n ∈ bytes, n < 256) : bytes.foldl foldByte 0 < 18446744073709551616 := by
   have h := draw_prefix_bound bytes 0 1 (by decide) hb
-  simpa [len] using h
+  rw [len] at h
+  exact h
 
 -- Digest computes its cursor on object rows before date/cursor filters and
 -- truncation. Numeric value is distinct from source spelling and missing ID.
 def signedCeiling : Nat := 9223372036854775807
 def directCeiling : Nat := 340282366920938463463374607431768211455
 
-def idStep (limit prefix digit : Nat) : Option Nat :=
-  if digit < 10 ∧ digit ≤ limit ∧ prefix ≤ (limit - digit) / 10
-  then some (prefix * 10 + digit) else none
+def idStep (limit acc digit : Nat) : Option Nat :=
+  if digit < 10 ∧ digit ≤ limit ∧ acc ≤ (limit - digit) / 10
+  then some (acc * 10 + digit) else none
 
-theorem id_step_exact (limit prefix digit : Nat) (digitValid : digit < 10) :
-    idStep limit prefix digit = some (prefix * 10 + digit) ↔ prefix * 10 + digit ≤ limit := by
+theorem id_step_exact (limit acc digit : Nat) (digitValid : digit < 10) :
+    idStep limit acc digit = some (acc * 10 + digit) ↔ acc * 10 + digit ≤ limit := by
   unfold idStep
   split
   · rename_i fits

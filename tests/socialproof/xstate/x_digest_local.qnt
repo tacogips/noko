@@ -21,7 +21,7 @@ module x_digest_local {
   var noStale: bool
 
   pure def intent(x: State, w: int): Intent = if (w == 1) x.left else x.right
-  pure def put(x: State, w: int, a: Intent): State =
+  pure def setIntent(x: State, w: int, a: Intent): State =
     if (w == 1) { ...x, left: a } else { ...x, right: a }
   pure def cursor(w: int): int = if (w == 1) 42 else 43
 
@@ -42,40 +42,40 @@ module x_digest_local {
       if (i.fixture == "empty") { ...x, status: "empty" }
       else if (i.fixture == "denied" or i.fixture == "bad_output" or i.fixture == "corrupt" or i.fixture == "sidecar")
         { ...x, status: i.fixture }
-      else put({ ...x, status: "planned" }, w, { phase: "approved", prior: x.version, oldCursor: x.disk, generation: x.generation })
+      else setIntent({ ...x, status: "planned" }, w, { phase: "approved", prior: x.version, oldCursor: x.disk, generation: x.generation })
     } else if (i.op == "claim" and a.phase == "approved" and x.lock == 0) {
       if (i.fixture == "valid" and a.generation == x.generation and (stale or a.prior == x.version))
-        put({ ...x, lock: w, status: "claimed" }, w, { ...a, phase: "claimed" })
-      else put({ ...x, status: "denied" }, w, { ...a, phase: "spent" })
+        setIntent({ ...x, lock: w, status: "claimed" }, w, { ...a, phase: "claimed" })
+      else setIntent({ ...x, status: "denied" }, w, { ...a, phase: "spent" })
     } else if (i.op == "stage" and x.lock == w and a.phase == "claimed")
-      put({ ...x, status: "staged" }, w, { ...a, phase: "staged" })
+      setIntent({ ...x, status: "staged" }, w, { ...a, phase: "staged" })
     else if (i.op == "replace" and prepared(x, i)) {
       // The lock protects this compare and replacement. Recheck generation
       // here even if claim and stage both saw a valid approval.
       if ((stale or a.prior == x.version) and a.generation == x.generation)
-        put({ ...x, version: x.version + 1, disk: cursor(w), commits: x.commits + 1, swaps: x.swaps + 1,
+        setIntent({ ...x, version: x.version + 1, disk: cursor(w), commits: x.commits + 1, swaps: x.swaps + 1,
           receipt: 0, published: 0, status: "uncertain" }, w, { ...a, phase: "replaced" })
-      else put({ ...x, lock: 0, status: "denied" }, w, { ...a, phase: "spent" })
+      else setIntent({ ...x, lock: 0, status: "denied" }, w, { ...a, phase: "spent" })
     } else if (i.op == "cancel" and x.lock == w and Set("claimed", "staged").contains(a.phase))
-      put({ ...x, lock: 0, status: "cancelled" }, w, { ...a, phase: "spent" })
+      setIntent({ ...x, lock: 0, status: "cancelled" }, w, { ...a, phase: "spent" })
     else if (i.op == "cut" and x.lock == w and Set("claimed", "staged", "replaced").contains(a.phase)) {
       // Directory or transaction durability was unconfirmed at the cut.
       // The crash seam supplies the old or new physical image on reopen.
       val visible = if (i.fixture == "old_image" and a.phase == "replaced")
         { ...x, version: a.prior, disk: a.oldCursor, commits: a.prior }
       else x
-      put({ ...visible, status: "uncertain" }, w, { ...a, phase: "cut" })
+      setIntent({ ...visible, status: "uncertain" }, w, { ...a, phase: "cut" })
     }
     else if (i.op == "sync" and x.lock == w and a.phase == "replaced") {
       if (i.fixture == "valid" and a.generation == x.generation)
-        put({ ...x, lock: 0, receipt: w, status: "complete" }, w, { ...a, phase: "spent" })
-      else put({ ...x, status: "uncertain" }, w, { ...a, phase: "cut" })
+        setIntent({ ...x, lock: 0, receipt: w, status: "complete" }, w, { ...a, phase: "spent" })
+      else setIntent({ ...x, status: "uncertain" }, w, { ...a, phase: "cut" })
     } else if (i.op == "reopen" and x.lock == w and a.phase == "cut") {
       if (i.fixture != "matching" or a.generation != x.generation) { ...x, status: "uncertain" }
       else if (x.version == a.prior and x.disk == a.oldCursor)
-        put({ ...x, lock: 0, status: "no_effect" }, w, { ...a, phase: "spent" })
+        setIntent({ ...x, lock: 0, status: "no_effect" }, w, { ...a, phase: "spent" })
       else if (x.version == a.prior + 1 and x.disk == cursor(w))
-        put({ ...x, lock: 0, receipt: w, status: "complete" }, w, { ...a, phase: "spent" })
+        setIntent({ ...x, lock: 0, receipt: w, status: "complete" }, w, { ...a, phase: "spent" })
       else { ...x, status: "uncertain" }
     } else if (i.op == "publish" and i.fixture == "valid" and x.receipt == w and a.generation == x.generation)
       { ...x, published: w, status: "complete" }

@@ -35,7 +35,8 @@ module x_collect_author {
   pure def sealed(x: State, i: Input): bool =
     regular(x, i) and i.cursor == 0 and x.scan != "suffix"
 
-  pure def history(x: State) = (x.scan, x.token, x.seen, x.stagedMax, x.sinceId, x.complete, x.recent)
+  pure def history(x: State): (str, int, Set[int], int, int, bool, Set[int]) =
+    (x.scan, x.token, x.seen, x.stagedMax, x.sinceId, x.complete, x.recent)
 
   pure def openTurn(x: State, i: Input): State = {
     val started = { ...x, turns: x.turns + 1 }
