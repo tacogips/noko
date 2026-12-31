@@ -336,3 +336,41 @@ Native replay, production and release are still open.
 At `81e1b4737` the integrated safety scanner found no issues across
 3,771 files, all seven Odin controls passed and the check-mode gate
 covered 1,587 commands (`safety61.log`, `modes61.log`).
+
+## Private paired delivery and image replay on 2027-01-01
+
+The sidecar evidence harness passed its nine fixtures (`exside2.log`).
+In the physical checkout at `e0ecd89e2`, the first observation
+correctly refused the group-writable ancestor of the external compiler
+directory. The next used a private root with 922 byte-identical
+compiler inputs. Neither volume permissions nor the refusal changed.
+See `extool1-inventory.json`, `exobs2.log` and the independent review
+of selector digest
+`b4d68d5d65fa60451849420ffd472eeb6b5a696cf7a801ff07e67036144e688b`.
+
+All eight commands in the approved offline run exited zero. The receipt
+digest was `a95a90d95a77edaed5d3580430e63e53b4222015811ccab7aaf5a158653fa666`.
+Independent inspection matched the six distinct binary digests and
+lengths in the two unmodified 738-byte sidecars for 1.0.0 generation 1
+and 1.1.0 generation 2. Private install, interrupted-copy recovery,
+upgrade, rollback, return and uninstall reached sequence five with
+profile data preserved. See `exrun1.log`, `exdigest1.log` and
+`exreceipt1.json`. The reviewed run covers pre-election exits only.
+Real managed launch and workflow execution remain open.
+
+The desktop image state machine and Darwin source reader passed their
+component tests. Compiler dependency inspection exposed test sources
+in the production closure. After restricting seven sources to test
+builds at `4dd6eede8`, both package checks passed (`ideps62c.log`,
+`lsdeps62c.log`). The delivery, local reader, image and replay packages
+passed 6, 29, 8 and 3 tests respectively (`imunit62.log`, `imprt3.log`).
+The rebuilt consumer matched all five coordinates on 84,620 rows
+in 107 directed and 1,000 simulated traces. Both input inventories
+were unchanged (`imrun2.log`, `imgalias3.json`, `image3.json`).
+The image producer, release verifier, final custody and distribution
+gates remain open. The browser launch gate has a reviewed design only.
+
+At `951632e56` the safety scan found zero issues in 3,783 files and
+passed all seven controls. The check-mode audit covered 1,587 commands
+(`safety62c.log`, `modes62c.log`). This is an integration checkpoint,
+not a full test or release verdict.
