@@ -71,8 +71,7 @@ class Fixture:
                 log.write_bytes(b"timeout (child killed and reaped)\n" + (error.stdout or b"") + (error.stderr or b""))
                 raise
         log.write_bytes(f"exit={child.returncode}\n".encode() + child.stdout + child.stderr)
-        allowed = expected if isinstance(expected, tuple) else (expected,)
-        require(child.returncode in allowed, f"{args[:2]} exit {child.returncode}, wanted {allowed}: {log}")
+        require(child.returncode == expected, f"{args[:2]} exit {child.returncode}, wanted {expected}: {log}")
         return child.stdout, child.stderr
 
     def workflow(self, *args, expected=0):
@@ -142,16 +141,18 @@ def schemas_and_grants(f):
         ("send", [{"op": "gmail.send", "account": "drafter"}]),
     ):
         path = f.save(name, definition(name, *operands))
-        f.workflow("register", path.name, expected=(1, 2, 3))
+        f.workflow("register", path.name, expected=1)
     duplicate = definition("duplicate", read_op()).replace(b'"q":', b'"q":"in:all","q":')
-    f.workflow("register", f.save("duplicate", duplicate).name, expected=(1, 2, 3))
+    f.workflow("register", f.save("duplicate", duplicate).name, expected=1)
     f.register("defaults", definition("defaults", {"op": "gmail.collect", "account": "reader", "q": "é" * 2048}))
 
     pinned = f.register("mailbox", definition("mailbox", read_op()))
     for grant in ((), CONTINUE, DRAFT, ("--authorize-launch", "--connector-grant", "gmail.collect@other"),
                   ("--authorize-launch", "--connector-grant", "google-service.projects.list@reader"),
                   ("--authorize-launch", "--public-page", "example.org")):
-        out, err = f.start(99, pinned, grant, expected=(1, 2, 3))
+        out, err = f.start(99, pinned, grant, expected=1)
+        if grant:
+            require(out == b"" and b": denied" in err, f"wrong authority decision: {grant}")
         require_effects(err)
         require(b"fixture-binding" not in err, f"structural or local denial inspected credentials: {grant}")
     for tail in (
@@ -161,7 +162,7 @@ def schemas_and_grants(f):
     ):
         f.start(99, pinned, tail, expected=2)
     f.workflow("run", "--store", f.runs, "--run-id", 99, *COLLECT, pinned[1], expected=2)
-    f.workflow("run", "--store", f.runs, "--run-id", 99, "--catalog-snapshot", pinned[0], *COLLECT, expected=(1, 3))
+    f.workflow("run", "--store", f.runs, "--run-id", 99, "--catalog-snapshot", pinned[0], *COLLECT, expected=1)
     require(list(f.runs.iterdir()) == [], "denial created run files")
     return pinned
 
@@ -169,13 +170,13 @@ def schemas_and_grants(f):
 def recover(f, original):
     _, err = f.start(1, original, COLLECT, cut="after_create", expected=42)
     require_effects(err)
-    for grant, login in (((), "A"), (COLLECT, "B"), (CONTINUE, "A")):
-        _, err = f.durable("resume", 1, *grant, login=login, expected=(1, 2, 3))
+    for grant, login in (((), "A"), (COLLECT, "B"), (COLLECT, ""), (CONTINUE, "A")):
+        _, err = f.durable("resume", 1, *grant, login=login, expected=1)
         require_effects(err)
 
     replacement = f.register("mailbox", definition("mailbox", read_op(q="in:all")), overwrite=True)
     require(replacement[0] != original[0], "catalog replacement did not advance head")
-    f.workflow("run", "--store", f.runs, "--run-id", 98, "--catalog-snapshot", original[0], *COLLECT, expected=(1, 3))
+    f.workflow("run", "--store", f.runs, "--run-id", 98, "--catalog-snapshot", original[0], *COLLECT, expected=1)
     _, err = f.durable("resume", 1, *COLLECT)
     require_effects(err, "collect")
     require(f.status(1)["snapshot"] == original[0], "recovery used the mutable catalog head")
@@ -200,7 +201,7 @@ def recover(f, original):
 
     _, err = f.start(3, current, COLLECT, cut="after_result_sync", expected=42)
     require_effects(err, "collect")
-    _, err = f.durable("resume", 3, *COLLECT, expected=(0, 1))
+    _, err = f.durable("resume", 3, *COLLECT, expected=1)
     require_effects(err)
     terminal = f.status(3)["terminal"]
     require(terminal["cause"] == "ambiguous" and len(terminal["uncertain"]) == 1,
@@ -226,9 +227,9 @@ def draft_admission(f):
             "draft result included an unexpected projection")
     _, err = f.durable("resume", 10, *DRAFT)
     require_effects(err)
-    _, err = f.start(11, pinned, DRAFT, mode="lost", expected=(0, 1))
+    _, err = f.start(11, pinned, DRAFT, mode="lost", expected=1)
     require_effects(err, "draft")
-    _, err = f.durable("resume", 11, *DRAFT, expected=(0, 1))
+    _, err = f.durable("resume", 11, *DRAFT, expected=1)
     require_effects(err)
     require(f.status(11)["terminal"]["cause"] == "ambiguous", "lost draft reply did not stay uncertain")
     require(not any(b"d-fixture" in data for data in f.results(11).values()), "lost reply fabricated a draft receipt")
