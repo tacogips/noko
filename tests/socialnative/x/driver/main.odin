@@ -74,27 +74,72 @@ verify :: proc(_: rawptr, expected: sa.Identity, kind: sa.Credential_Kind,
 
 setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: []sa.Right,
                      targets: []string = {"", "a/b"}, roots: []string = {""},
-                     origin: sa.Origin = .X, kind: sa.Credential_Kind = .Bearer) {
-	raw := FIXTURE_OAUTH1 if kind == .OAuth1 else "synthetic-x"
-	token, allocated := secret.make_secret(raw)
-	if !allocated {fail("allocate fixture token")}
-	defer secret.destroy(&token)
+                     origin: sa.Origin = .X, kind: sa.Credential_Kind = .Bearer,
+                     relogin: bool = false) {
 	scopes := "tweet.read users.read"
 	if role == .X_Writer {
 		scopes = "bookmark.write dm.write follows.write like.write list.write mute.write tweet.read tweet.write users.read"
 	} else if role == .X_App {
 		scopes = "tweet.write"
 	}
-	expiry := fixture_now + 1000 if kind == .Bearer else 0
 	issuer := "https://api.twitter.com" if origin == .Twitter else "https://api.x.com"
 	policy := sa.Policy{version = 1, profile = role, origin = origin, credential = kind,
 		account = account, owner = "local", issuer = issuer, subject = "9", client = "fixture",
 		scopes = scopes, rights = rights, targets = targets, roots = roots,
 		limits = {request_bytes = 512 * 1024 * 1024, file_bytes = 512 * 1024 * 1024,
 			response_bytes = 1024 * 1024 * 1024, requests = 5005, seconds = 86400}}
-	_, status := sa.login(env, policy, {subject = "9", scopes = scopes, client_id = "fixture",
-		access = token, expires_at = expiry}, {})
-	if status != .Ok {fail("install fixture login")}
+	if diagnostic := login_fixture_account(env, policy, relogin); diagnostic != "" {fail(diagnostic)}
+}
+
+login_fixture_account :: proc(env: ^sa.Env, policy: sa.Policy, relogin: bool) -> string {
+	raw := FIXTURE_OAUTH1 if policy.credential == .OAuth1 else "synthetic-x"
+	token, allocated := secret.make_secret(raw)
+	if !allocated {return "allocate fixture token"}
+	defer secret.destroy(&token)
+	expiry := fixture_now + 1000 if policy.credential == .Bearer else 0
+	grant := auth.Grant{subject = policy.subject, scopes = policy.scopes, client_id = policy.client,
+		access = token, expires_at = expiry}
+	if relogin {return relogin_fixture_account(env, policy, grant)}
+	_, status := sa.login(env, policy, grant, {})
+	if status != .Ok {return "install fixture login"}
+	return ""
+}
+
+relogin_fixture_account :: proc(env: ^sa.Env, policy: sa.Policy, grant: auth.Grant) -> string {
+	before, seen := sa.observe(env, policy.profile, policy.account)
+	defer auth.summary_destroy(&before)
+	if seen != .Ok || before.state != .Active || before.login == {} ||
+	   before.generation == 0 || before.expires_at <= fixture_now {return "observe active fixture login"}
+	expected_policy, encoded := sa.policy_encode(policy, env.catalog)
+	if encoded != .Ok {return "encode fixture relogin policy"}
+	defer delete(expected_policy)
+	if before.policy != expected_policy {return "fixture relogin policy changed"}
+	observed := auth.Observed{before.state, before.generation, before.login}
+
+	// The create-only path must conflict even with the same policy.
+	_, duplicate := sa.login(env, policy, grant, {})
+	if duplicate != .Conflict {return "duplicate fixture provision must conflict"}
+	unchanged, checked := sa.observe(env, policy.profile, policy.account)
+	defer auth.summary_destroy(&unchanged)
+	if checked != .Ok || unchanged != before {return "duplicate fixture provision changed account"}
+
+	generation, status := sa.login(env, policy, grant, observed)
+	if status != .Ok || generation == 0 || generation - 1 != observed.generation {
+		return "replace observed fixture login"
+	}
+	after, replaced := sa.observe(env, policy.profile, policy.account)
+	defer auth.summary_destroy(&after)
+	if replaced != .Ok || after.state != .Active || after.generation != generation ||
+	   after.login == {} || after.login == observed.login || after.expires_at != grant.expires_at ||
+	   after.subject != before.subject || after.scopes != before.scopes ||
+	   after.policy != expected_policy {return "verify replaced fixture login"}
+
+	_, stale := sa.login(env, policy, grant, observed)
+	if stale != .Conflict {return "stale fixture observation must conflict"}
+	current, reopened := sa.observe(env, policy.profile, policy.account)
+	defer auth.summary_destroy(&current)
+	if reopened != .Ok || current != after {return "stale fixture observation changed account"}
+	return ""
 }
 
 fixture_stream_sink :: proc(_: rawptr, selected: string) -> bool {
@@ -140,6 +185,7 @@ main :: proc() {
 	fixture_fault = os.get_env("NOKO_X_DRIVER_CUT", a)
 	fixture_closed_sink = os.get_env("NOKO_X_DRIVER_CLOSED_SINK", a) == "1"
 	install := os.args[4] == "setup" || os.args[4] == "provision"
+	relogin := os.args[4] == "relogin-stale-fixture"
 	initialize_journal := os.args[4] == "init-writer-journal"
 	saved := os.args[4] == "saved"
 	local := os.args[4] == "digest-fixture"
@@ -149,7 +195,7 @@ main :: proc() {
 	reader: x.Reader_Invocation
 	legacy_read := os.args[4] == "graphql" || os.args[4] == "sdk-query" || os.args[4] == "stream"
 	input := fixture_input(x.READER_SDK_BYTES if legacy_read else spec.MAX_LOCAL_INPUT, a)
-	if !install && !initialize_journal && !saved && !local && !observation {
+	if !install && !relogin && !initialize_journal && !saved && !local && !observation {
 		parsed: bool
 		if legacy_read {
 			reader, parsed = x.reader_parse(os.args[4:], input, a)
@@ -198,6 +244,12 @@ main :: proc() {
 	deadline := time.tick_add(time.tick_now(), 10*time.Second)
 	env := sa.Env{store = &store, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
 		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
+	if relogin {
+		if len(os.args) != 5 || input != nil {fail("expected no stale-login fixture operands")}
+		setup_account(&env, "xw", .X_Writer, {{sa.Operation(spec.ID.create_post), "create_post"}},
+			{""}, {""}, relogin = true)
+		return
+	}
 	if observation {
 		if len(os.args) != 6 {fail("expected fixture observation alias")}
 		record, observed := sa.observe(&env, .X_Reader, os.args[5])

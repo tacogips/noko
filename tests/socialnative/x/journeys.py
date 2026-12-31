@@ -242,8 +242,12 @@ def serious_outcomes(j, reply):
     stale = (*args, "--correlation", "stale-login")
     pair = approval(j.invoke(*stale, "--plan"))
     j.empty()
-    j.provision("xw", "writer", [(case.id, case.name)])
+    assert j.invoke("relogin-stale-fixture") == []
+    j.empty()
     outcome(j.invoke(*stale, *pair), 2, "Denied", phases=0)
+    j.empty()
+    ungranted = next(v for v in VECTORS if v.id == 19)
+    outcome(j.invoke(*ungranted.argv(), "--plan"), 2, "Denied", phases=0, durable=False)
     j.empty()
 
     competing = (*args, "--correlation", "concurrent")
