@@ -72,7 +72,7 @@ sheets_saved_request_valid :: proc(id: spec.ID, request: Saved_Request) -> bool 
 // A complete checked result may supply a provider ID and a count. Only
 // known top-level fields are eligible for the private durable receipt.
 sheets_saved_receipt_fields :: proc(id: spec.ID, body: []u8) -> ([128]u8, u64) {
-	t := json.make_tokenizer(string(body), .JSON)
+	t := json.make_tokenizer(string(body), .JSON, parse_integers = true)
 	depth := 0
 	last: json.Token
 	text_id: [128]u8

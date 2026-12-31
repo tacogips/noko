@@ -69,4 +69,16 @@ sheets_saved_batch_formula_mode_and_receipt :: proc(t: ^testing.T) {
 	testing.expect_value(t, id[0], 'S')
 	testing.expect_value(t, id[1], 0)
 	testing.expect_value(t, count, 2)
+	copy_id, copy_count := sheets_saved_receipt_fields(.Sheet_Copy, transmute([]u8)`{"sheetId":42}`)
+	testing.expect_value(t, string(copy_id[:2]), "42")
+	testing.expect_value(t, copy_id[2], 0)
+	testing.expect_value(t, copy_count, 0)
+	for invalid in ([?]string{
+		`{"totalUpdatedCells":"1"}`, `{"totalUpdatedCells":1.5}`, `{"totalUpdatedCells":-1}`,
+		`{"totalUpdatedCells":18446744073709551616}`, `{"totalUpdatedCells":1,"totalUpdatedCells":1}`,
+		`{"responses":[{"totalUpdatedCells":1}]}`,
+	}) {
+		_, invalid_count := sheets_saved_receipt_fields(.Values_Batch_Update, transmute([]u8)invalid)
+		testing.expect_value(t, invalid_count, 0)
+	}
 }
