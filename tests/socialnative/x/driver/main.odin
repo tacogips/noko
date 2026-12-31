@@ -75,7 +75,7 @@ verify :: proc(_: rawptr, expected: sa.Identity, kind: sa.Credential_Kind,
 setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: []sa.Right,
                      targets: []string = {"", "a/b"}, roots: []string = {""},
                      origin: sa.Origin = .X, kind: sa.Credential_Kind = .Bearer,
-                     relogin: bool = false) {
+                     relogin: bool = false, file_bytes: u64 = 512 * 1024 * 1024) {
 	scopes := "tweet.read users.read"
 	if role == .X_Writer {
 		scopes = "bookmark.write dm.write follows.write like.write list.write mute.write tweet.read tweet.write users.read"
@@ -86,7 +86,7 @@ setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: [
 	policy := sa.Policy{version = 1, profile = role, origin = origin, credential = kind,
 		account = account, owner = "local", issuer = issuer, subject = "9", client = "fixture",
 		scopes = scopes, rights = rights, targets = targets, roots = roots,
-		limits = {request_bytes = 512 * 1024 * 1024, file_bytes = 512 * 1024 * 1024,
+		limits = {request_bytes = 512 * 1024 * 1024, file_bytes = file_bytes,
 			response_bytes = 1024 * 1024 * 1024, requests = 5005, seconds = 86400}}
 	if diagnostic := login_fixture_account(env, policy, relogin); diagnostic != "" {fail(diagnostic)}
 }
@@ -184,7 +184,8 @@ main :: proc() {
 	}
 	fixture_fault = os.get_env("NOKO_X_DRIVER_CUT", a)
 	fixture_closed_sink = os.get_env("NOKO_X_DRIVER_CLOSED_SINK", a) == "1"
-	install := os.args[4] == "setup" || os.args[4] == "provision"
+	stream_file_policy := os.args[4] == "provision-stream-file"
+	install := os.args[4] == "setup" || os.args[4] == "provision" || stream_file_policy
 	relogin := os.args[4] == "relogin-stale-fixture"
 	initialize_journal := os.args[4] == "init-writer-journal"
 	saved := os.args[4] == "saved"
@@ -244,6 +245,14 @@ main :: proc() {
 	deadline := time.tick_add(time.tick_now(), 10*time.Second)
 	env := sa.Env{store = &store, owner = "local", catalog = x.account_catalog, scopes_allow = x.account_scopes_allow,
 		now = now, gate = {live = live, active = live, deadline = deadline}, provider = {verify = verify}}
+	if stream_file_policy {
+		if len(os.args) != 7 || input != nil || !spec.absolute_input_path(os.args[6]) {
+			fail("expected synthetic stream account and absolute sink root")
+		}
+		setup_account(&env, os.args[5], .X_Reader, {{sa.Operation(spec.ID.stream_sample), "stream.sample"}},
+			{""}, {"", os.args[6]}, file_bytes = 1024 * 1024 * 1024)
+		return
+	}
 	if relogin {
 		if len(os.args) != 5 || input != nil {fail("expected no stale-login fixture operands")}
 		setup_account(&env, "xw", .X_Writer, {{sa.Operation(spec.ID.create_post), "create_post"}},

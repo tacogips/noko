@@ -4,7 +4,9 @@ from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
 import json
+import os
 import re
+import stat
 from urllib.parse import parse_qs, urlsplit
 
 from oauth1_oracle import check_reference_vector, verify_fixture_header
@@ -976,7 +978,7 @@ def saved_peer(j):
     j.empty()
 
 
-def saved_oauth_and_stream(j, oauth_nonces):
+def saved_oauth_and_stream(j, reply, oauth_nonces):
     case = next(case for case in VECTORS if case.id == 48)
     j.provision("xt", "writer-twitter", [(48, "hide_reply")], ("", case.target))
     j.provision("xr", "reader", [(16, "stream.sample")])
@@ -1002,17 +1004,174 @@ def saved_oauth_and_stream(j, oauth_nonces):
     assert j.invoke("saved", "resume", *base, pair[1], pair[3], *choices) == ["saved Lost"]
     j.empty()
 
-    stream, _ = private_definition(j.session, "stored-stream", {
+    def sample_get():
+        request, = j.take()
+        assert (request[0], urlsplit(request[1]).path, request[2]) == (
+            "GET", "/2/tweets/sample/stream", b"")
+
+    def private_file(path, expected):
+        info = path.lstat()
+        assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+        assert info.st_uid == os.geteuid() and info.st_nlink == 1
+        assert path.read_bytes() == expected
+        return info.st_dev, info.st_ino, info.st_mtime_ns
+
+    def fences():
+        found = {}
+        for path in j.session.glob("x-stream-*"):
+            assert re.fullmatch(r"x-stream-[0-9a-f]{64}", path.name)
+            found[path.name] = private_file(path, bytes.fromhex(path.name.removeprefix("x-stream-")))
+        return found
+
+    sample = {
         "op": "x.stream.sample", "version": 1, "account": "xr",
-        "operands": {"select": "id", "maxEvents": 1, "durationSeconds": 5}})
+        "operands": {"select": "id", "maxEvents": 1, "durationSeconds": 5}}
+    stream, _ = private_definition(j.session, "stored-stream", sample)
     flags = (stream.name, 1, 13, "xr", "stream.sample")
-    j.script(b'{"data":{"id":"42"}}\n')
-    lines = j.invoke("saved", "fresh", *flags)
-    assert json.loads(lines[0]) == {"id": "42"} and lines[-1] == "0 1 Exhausted"
-    request, = j.take()
-    assert request[0] == "GET" and urlsplit(request[1]).path == "/2/tweets/sample/stream"
-    assert j.invoke("saved", "resume", *flags) == ["1 0 Refused"]
+    assert j.invoke("saved", "fresh", *flags) == ["saved Refused"]
     j.empty()
+    assert fences() == {}
+
+    frame = b'{"data":{"id":"42"}}\n'
+    selected = b'{"id":"42"}\n'
+    j.script(frame)
+    assert j.invoke("saved", "reader-fixture", *flags, "--expect-dials", 1) == [
+        selected.decode().rstrip("\n"), "0 1 Exhausted"]
+    sample_get()
+    reader_fence = fences()
+    assert len(reader_fence) == 1
+    assert j.invoke("saved", "reader-fixture", *flags, "--expect-dials", 0) == ["1 0 Refused"]
+    j.empty()
+    assert fences() == reader_fence
+    for bad_flags in (
+        (stream.name, 2, 13, "xr", "stream.sample"),
+        (stream.name, 1, 14, "xr", "stream.sample"),
+        (stream.name, 1, 13, "xn", "stream.sample"),
+        (stream.name, 1, 13, "xr", "stream.filtered"),
+        (*flags, "11" * 16, "22" * 32),
+        (*flags, "--selectors", "api.x.com", "bearer"),
+    ):
+        assert j.invoke("saved", "reader-fixture", *bad_flags, "--expect-dials", 0) == ["saved Refused"]
+        j.empty()
+        assert fences() == reader_fence
+
+    sink = j.session.resolve(strict=True) / "stream-sink"
+    sink.mkdir(mode=0o700)
+    assert j.invoke("provision-stream-file", "xn", sink) == []
+    j.provision("xl", "reader", [(16, "stream.sample")], roots=("", str(sink)))
+    j.empty()
+
+    def native(name, run, output, *, account="xn", events=1, seconds=5):
+        literal = sample | {"account": account, "operands": sample["operands"] | {
+            "output": str(output), "maxEvents": events, "durationSeconds": seconds}}
+        definition, _ = private_definition(j.session, name, literal)
+        return definition.name, 1, run, account, "stream.sample"
+
+    def call_stream(mode, args, *grants, dials=0, **options):
+        create = tuple(value for path in grants for value in ("--connector-create-grant", path))
+        return j.invoke("saved", mode, *args, *create, "--expect-dials", dials, **options)
+
+    output = sink / "selected.ndjson"
+    positive = native("native-stream", 14, output)
+    assert call_stream("reader-fixture", flags, output) == ["saved Refused"]
+    j.empty()
+    assert fences() == reader_fence and not os.path.lexists(output)
+    wrong = sink / "wrong.ndjson"
+    outside = j.session / "ungranted.ndjson"
+    existing = sink / "existing.ndjson"
+    existing.touch(mode=0o600, exist_ok=False)
+    existing.write_bytes(b"existing sink\n")
+    existing_id = private_file(existing, b"existing sink\n")
+    link = sink / "linked.ndjson"
+    link.symlink_to(existing.name)
+    link_id = link.lstat()
+    denied = [
+        ("fresh", positive, (), "Refused"),
+        ("fresh", flags, (output,), "Refused"),
+        ("fresh", native("relative-stream", 15, "selected.ndjson"), (output,), "Refused"),
+        ("fresh", positive, (wrong,), "Refused"),
+        ("fresh", positive, (output, wrong), "Refused"),
+        ("fresh", (*positive[:3], "xr", positive[4]), (output,), "Refused"),
+        ("fresh", (*positive[:4], "stream.filtered"), (output,), "Refused"),
+        ("preview", positive, (output,), "Refused"),
+        ("fresh", native("no-root-stream", 16, outside), (outside,), "Refused"),
+        ("fresh", native("low-capacity-stream", 17, output, account="xl"), (output,), "Refused"),
+        ("fresh", native("occupied-stream", 18, existing), (existing,), "Lost"),
+        ("fresh", native("symlink-stream", 19, link), (link,), "Lost"),
+    ]
+    for index, limits in enumerate(
+            ({"events": 0}, {"events": 1001}, {"seconds": 0}, {"seconds": 86401})):
+        denied.append(("fresh", native(f"invalid-stream-{index}", 20 + index, output, **limits),
+                       (output,), "Refused"))
+    for mode, args, grants, result in denied:
+        got = call_stream(mode, args, *grants)
+        assert got == [f"saved {result}"], (mode, args, grants, got)
+        j.empty()
+        assert fences() == reader_fence
+        assert not os.path.lexists(outside)
+        assert set(sink.iterdir()) == {existing, link}
+        assert private_file(existing, b"existing sink\n") == existing_id
+        after_link = link.lstat()
+        assert (after_link.st_dev, after_link.st_ino, after_link.st_mode) == (
+            link_id.st_dev, link_id.st_ino, link_id.st_mode)
+        assert link.readlink().as_posix() == existing.name
+
+    assert call_stream("fresh", positive, output, cut="Saved_Stream_Stale_Ticket") == ["saved Refused"]
+    j.empty()
+    assert fences() == reader_fence and not os.path.lexists(output)
+
+    j.script(frame)
+    assert call_stream("fresh", positive, output, dials=1) == [
+        "saved Ok", '{"count":1,"stop":"Exhausted"}']
+    sample_get()
+    output_id = private_file(output, selected)
+    native_fences = fences()
+    assert len(native_fences.keys() - reader_fence.keys()) == 1
+    assert all(native_fences[key] == value for key, value in reader_fence.items())
+    # No host publication is recorded by the driver. The file and fence alone
+    # cannot publish a result or authorize another execution of this ticket.
+    assert call_stream("resume", positive, output) == ["saved Lost"]
+    j.empty()
+    assert private_file(output, selected) == output_id and fences() == native_fences
+
+    # Both ends of the operand bounds reach the real post-fence send gate.
+    for run, events, seconds in ((24, 1, 1), (25, 1000, 86400)):
+        cut_output = sink / f"cut-{run}.ndjson"
+        cut_args = native(f"cut-stream-{run}", run, cut_output, events=events, seconds=seconds)
+        before = fences()
+        assert call_stream("fresh", cut_args, cut_output, cut="Saved_Stream_Before_Get") == ["saved Lost"]
+        j.empty()
+        after = fences()
+        assert len(after.keys() - before.keys()) == 1 and not os.path.lexists(cut_output)
+        assert all(after[key] == value for key, value in before.items())
+        assert call_stream("resume", cut_args, cut_output) == ["saved Lost"]
+        j.empty()
+        assert fences() == after and not os.path.lexists(cut_output)
+
+    # Valid JSON of exactly the frame ceiling is accepted, and the same
+    # frame with one extra byte cannot produce a selected line.
+    head, tail = b'{"data":{"id":"42","text":"', b'"}}'
+    for extra, expected in (
+        (0, ["saved Ok", '{"count":1,"stop":"Exhausted"}']),
+        (1, ["saved Lost"]),
+    ):
+        boundary = sink / f"frame-{extra}.ndjson"
+        boundary_args = native(f"frame-stream-{extra}", 26 + extra, boundary)
+        frame_bytes = head + b"a" * (1024 * 1024 + extra - len(head) - len(tail)) + tail
+        j.script(reply(200, frame_bytes + b"\n"))
+        assert call_stream("fresh", boundary_args, boundary, dials=1) == expected
+        sample_get()
+        if extra:
+            assert not os.path.lexists(boundary)
+        else:
+            private_file(boundary, selected)
+
+    closed_output = sink / "closed.ndjson"
+    closed_args = native("closed-stream", 28, closed_output, events=2)
+    j.script(frame + b'{"data":{"id":"43"}}\n')
+    assert call_stream("fresh", closed_args, closed_output, dials=1, closed=True) == ["saved Lost"]
+    sample_get()
+    private_file(closed_output, selected)
 
 
 def exercise_full(driver, root, cert, peer, call, reply):
@@ -1026,7 +1185,7 @@ def exercise_full(driver, root, cert, peer, call, reply):
         ("attached", lambda j: attached(j, reply)),
         ("attached-oauth1", lambda j: attached_oauth1(j, reply, oauth_nonces)),
         ("digest-backends", digest_backends),
-        ("saved", saved_peer), ("saved-selectors-stream", lambda j: saved_oauth_and_stream(j, oauth_nonces)),
+        ("saved", saved_peer), ("saved-selectors-stream", lambda j: saved_oauth_and_stream(j, reply, oauth_nonces)),
     ):
         journey = Journey(driver, root / name, cert, peer, call)
         use(journey)
