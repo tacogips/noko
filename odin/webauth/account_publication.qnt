@@ -502,12 +502,19 @@ module account_publication {
     terminal,
   }
 
+  // Cleanup is authorized by the reserved deletion key and pinned database.
+  pure def isProtectedCut(observation: Observation): bool =
+    observation.bytes > 0 or (observation.durable != "none" and observation.durable != "cleanup")
+
+  pure def revocationSafeAtCut(observation: Observation, fact: str): bool =
+    isProtectedCut(observation) implies fact != "revoked"
+
   // These obligations read observations at the effect cut, not routeFence
   // or any recorded permission. A loss recorded while excluded is ordered
   // after this cut; one already pending on entry is ordered before it.
   val wrote = effect.bytes > 0
   val mutated = effect.durable != "none"
-  val protectedCut = wrote or (mutated and effect.durable != "cleanup")
+  val protectedCut = isProtectedCut(effect)
   val invertLocksSafe =
     s.locks == planLocks(s.route, s.work).slice(0, s.locks.length())
   val skipFenceSafe = protectedCut implies all {
@@ -524,7 +531,7 @@ module account_publication {
   }
   val staleImageSafe = protectedCut implies not(imageFacts.contains(s.fact))
   val retiredSendSafe = wrote implies (not(s.retired) or s.route == "logoutAck")
-  val resumeRevokedSafe = wrote implies s.fact != "revoked"
+  val resumeRevokedSafe = revocationSafeAtCut(effect, s.fact)
   val pendingLossSafe = protectedCut implies not(s.enteredAfterLoss)
   val resetAgeSafe = (s.work == "send" and wrote) implies
     (s.age == effect.priorAge and s.sendAge == effect.priorSendAge and s.age == s.sendAge)
@@ -585,13 +592,17 @@ module account_publication {
     .then(stageFrame("ok")).expect(s.work == "send" and s.offset == 0 and safe)
   action mappedReady = init.then(selectRoute("mappedStatus", "second", "mapped"))
     .then(stageFrame("ok")).expect(s.slotState == "live" and s.nextState == "empty" and safe)
+  // Check the invariant with revocation at both observed durable cuts, without
+  // changing the nominal inputs recorded for replay.
   action finishInserted(routeName: str): bool =
     init.then(selectRoute(routeName, "first", "na"))
       .then(beginAttempt).then(storeCut).then(attemptEffect("ok"))
-      .expect(effect.durable == "commit" and s.committed and not(s.issuedRow) and safe)
+      .expect(effect.durable == "commit" and s.committed and not(s.issuedRow) and safe and
+        not(revocationSafeAtCut(effect, "revoked")))
       .then(releaseLocks("ok")).expect(s.work == "insert")
       .then(beginAttempt).then(storeDatabaseCut).then(attemptEffect("ok"))
-      .expect(effect.durable == "insert" and s.slotState == "provisional" and safe)
+      .expect(effect.durable == "insert" and s.slotState == "provisional" and safe and
+        not(revocationSafeAtCut(effect, "revoked")))
       .then(releaseLocks("ok")).expect(s.work == "stage" and s.issuedRow)
   action loginReady = finishInserted("loginFinish").then(stageFrame("ok"))
     .expect(s.nextState == "pending" and s.offset == 0 and safe)
@@ -687,7 +698,8 @@ module account_publication {
     .then(releaseLocks("error")).expect(result == "CleanupPending" and s.nextState == "empty" and safe)
   run stageFailure_run = cleanupReady.expect(s.offset == 0 and s.committed and s.nextState == "empty" and safe)
   run cleanupRetry_run = cleanupBusy.then(beginAttempt).then(onlyDatabaseCut).then(attemptEffect("ok"))
-    .expect(effect.hash == "issued" and not(s.issuedRow) and s.bystanderRow and safe)
+    .expect(effect.hash == "issued" and not(s.issuedRow) and s.bystanderRow and safe and
+      effect.durable == "cleanup" and revocationSafeAtCut(effect, "revoked"))
     .then(releaseLocks("ok")).expect(result == "Aborted" and s.debtHash == "none" and safe)
   run cleanupFailed_run = cleanupReady.then(beginAttempt).then(onlyDatabaseCut).then(attemptEffect("dbSubstituted"))
     .expect(result == "FenceRefused" and effect.hash == "none" and s.issuedRow and safe)
