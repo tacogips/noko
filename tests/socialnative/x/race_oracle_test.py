@@ -13,10 +13,11 @@ from race_oracle import (
     audit_fault, audit_pair, audit_status, historical_extract, historical_pair, historical_predicates,
     verify_control, verify_hold, verify_pair, verify_terminal,
 )
+from race_oracle_business import NativeEvidence
 from race_oracle_events import decode_events
 from race_oracle_files import (
     ACTION, CLAIM, CONSUMED, PREVIEW, RECEIPT, RESOLUTION,
-    Entry, FileAudit, Metadata, commitment, fingerprint, record_evidence,
+    Entry, FileAudit, Metadata, fingerprint, record_evidence,
 )
 
 
@@ -31,7 +32,9 @@ READ_CLOCK = 0x1000104
 READ_RECORD = READ_CLOCK | 2
 OPEN_LOCK = READ_RECORD | 0x200
 CREATE = 0x1000B01
-_DIR_FD, _FILE_FD = 3, 7
+_CHILD_FDS, _PARENT_FDS = (3, 4), (13, 14)
+_DIRECTORY_ID = (9, 12)
+_FILE_FD = 7
 
 # Packed soceffects.Record, split before the authentication tag.
 _RECORD_PREFIX = Struct("<8sBBH16s16s" + "32s" * 10 + "qqqIIQBH512s")
@@ -146,7 +149,8 @@ class Trace:
         self.role = role
         self.slots = []
         self.stack = []
-        self.binding = Binding(role, _NONCE, bytes([role]) * 32, b"x" * 32, 9, 12)
+        self.binding = sample.bindings[role - 1]
+        self.directory_fd = _CHILD_FDS[role - 1]
         self.now = _NOW
 
     def slot(self, code, stage, *, result=0, errno=0, args=(), tag=ZERO, fd=0, op=None):
@@ -220,18 +224,19 @@ class Trace:
                 self.auth(args, direct=True)
 
     def directory(self):
-        with self.span(6, result=1, args=(_DIR_FD,)):
-            self.call(9, args=(_DIR_FD,), data=(9, 12, 0o40700, 501, 2, 512))
+        fd = self.directory_fd
+        with self.span(6, result=1, args=(fd,)):
+            self.call(9, args=(fd,), data=(*_DIRECTORY_ID, 0o40700, 501, 2, 512))
             self.point(10, args=(4, 0o40700, 0o40700))
             self.point(10, args=(1, 501, 501))
-            self.call(11, args=(_DIR_FD, 0x100), errno=2)
+            self.call(11, args=(fd, 0x100), errno=2)
 
     def ready(self):
         with self.span(43, result=1):
             self.directory()
 
     def open(self, leaf, flags, mode=0, *, number=_FILE_FD, error=0):
-        return self.call(8, args=(_DIR_FD, flags, mode), tag=leaf, result=-1 if error else number,
+        return self.call(8, args=(self.directory_fd, flags, mode), tag=leaf, result=-1 if error else number,
                          errno=error, opens=not error)
 
     def regular(self, fd, leaf, size, *, number=_FILE_FD, measured=None, mode=0o100600):
@@ -258,7 +263,7 @@ class Trace:
             self.regular(fd, leaf, size)
             self.call(16, fd=fd, args=(_FILE_FD, size, 0), result=size)
             self.close(fd)
-            self.call(19, args=(_DIR_FD,))
+            self.call(19, args=(self.directory_fd,))
 
     def record_fields(self, kind):
         # soceffects.race_record emits fields in this order, including the
@@ -295,21 +300,23 @@ class Trace:
             self.close(fd)
             self.point(20, args=(10, kind))
             if state == "verified":
-                self.call(19, args=(_DIR_FD,))
+                self.call(19, args=(self.directory_fd,))
             self.point(20, args=(11, kind), result=1 if state == "verified" else -1)
             if state == "verified":
                 self.record_fields(kind)
 
-    def lock(self, kind, result="held"):
+    def lock(self, kind, result="held", *, open_errno=0, open_first=False):
         leaf = self.sample.leaves["submission" if kind == 1 else "resource"]
         # Each locked descriptor stays live across later journal operations.
         number = 8 if kind == 1 else 9
         with self.span(5, result=number if result == "held" else -1, args=(kind,), tag=leaf):
-            self.directory()
-            if result == "symlink":
-                self.open(leaf, OPEN_LOCK, 0o600, error=62)
+            if not open_first:
+                self.directory()
+            fd = self.open(leaf, OPEN_LOCK, 0o600, number=number, error=open_errno)
+            if open_first:
+                self.directory()
+            if open_errno:
                 return
-            fd = self.open(leaf, OPEN_LOCK, 0o600, number=number)
             self.regular(fd, leaf, 0, number=number, mode=0o100644 if result == "unsafe" else 0o100600)
             if result != "unsafe":
                 self.call(13, fd=fd, args=(number, 6), result=0 if result == "held" else -1,
@@ -345,7 +352,7 @@ class Trace:
                 self.point(44, args=(4,))
                 self.close(fd)
                 self.point(44, args=(5,))
-                self.call(19, args=(_DIR_FD,))
+                self.call(19, args=(self.directory_fd,))
                 self.point(44, args=(6,))
 
     def fresh(self, *, success=1):
@@ -383,7 +390,7 @@ class Trace:
         complete = int(category == 5)
         self.point(33, args=(phase, complete, 0, complete), result=category)
 
-    def output(self, category, phase, *, selected=False, status=False):
+    def output(self, category, phase, *, selected=False, status=False, chunks=None):
         if not status:
             self.predicate(29, value=int(selected))
         if selected:
@@ -393,7 +400,9 @@ class Trace:
         # fmt.println writes the outer header. fixture_write_output traces
         # only the LF-terminated payload, including a selected result.
         payload = _HEADERS["winner" if selected else name].split(b"\n", 1)[1]
-        self.call(15, args=(1, len(payload), 0), result=len(payload))
+        writes = ((len(payload), 0, len(payload), 0),) if chunks is None else chunks
+        for remaining, offset, result, errno in writes:
+            self.call(15, args=(1, remaining, offset), result=result, errno=errno)
 
     def status_observer(self, branch):
         with self.span(41):
@@ -438,10 +447,10 @@ class Trace:
             else:
                 self.predicate(24, 1)
 
-    def status(self, branch):
+    def status(self, branch, *, chunks=None):
         self.enter(verb=4)
         run_to_completion(self.status_observer(branch))
-        self.output(*status_outcome(branch), status=True)
+        self.output(*status_outcome(branch), status=True, chunks=chunks)
 
     def observe(self, branch, *, before_lock=None):
         run_to_completion(self.observation(branch, before_lock=before_lock))
@@ -474,7 +483,10 @@ class Trace:
     def observe_lock(self, branch):
         failure = {"busy": "busy", "lock-unsafe-mode": "unsafe", "lock-symlink": "symlink"}
         if branch in failure:
-            self.lock(1, failure[branch])
+            options = self.sample.contender_lock if branch == "busy" else {}
+            if branch == "lock-symlink":
+                options = {"open_errno": 62}
+            self.lock(1, failure[branch], **options)
             return 7
         fd = self.lock(1)
         self.predicate(26)
@@ -568,15 +580,21 @@ class Trace:
             if watcher:
                 watcher()
             reply = self.sample.ticket()
-            self.sample.peer = Peer(4444, ((1, accept),),
-                                    (Request(1, request, reply, "POST", "api.x.com", "/2/tweets",
-                                             "application/json", _BODY, True, 200, _RESPONSE),), 0, 0)
+            peer = self.sample.peer
+            connection = len(peer.accepts) + 1
+            observed = Request(connection, request, reply, "POST", "api.x.com", "/2/tweets",
+                               "application/json", _BODY, True, 200, _RESPONSE)
+            self.sample.peer = replace(peer, accepts=(*peer.accepts, (connection, accept)),
+                                       requests=(*peer.requests, observed))
 
 
 class Sample:
-    def __init__(self, branch="busy", winner=1, *, fault=None):
+    def __init__(self, branch="busy", winner=1, *, fault=None, contender_lock=None):
         self.counter = 0
         self.barrier_tickets = []
+        self.bindings = tuple(Binding(role, _NONCE, bytes([role]) * 32, b"x" * 32, *_DIRECTORY_ID)
+                              for role in (1, 2))
+        self.contender_lock = contender_lock or {}
         self.traces = tuple(Trace(self, i) for i in (1, 2))
         self.peer = Peer(4444, (), (), 0, 0)
         names = names_for_intent()
@@ -595,7 +613,8 @@ class Sample:
             leaf = self.leaves[name]
             entries[leaf] = self.entry(leaf, len(payload), fingerprint(payload))
         initial = {self.leaves[name]: entries[self.leaves[name]] for name in (PREVIEW, "clock", "key")}
-        assertion = [commitment(_NONCE, 4, self.tag(PREVIEW))] * (1 if fault else 2)
+        assertion = [wire_commitment(4, self.tag(PREVIEW))] * (1 if fault else 2)
+        now = _EXPIRES + 1 if fault == "unused-expiry" else _NOW
         win, obs = self.traces[winner - 1], self.traces[2 - winner]
         if fault:
             self.records = {PREVIEW: self.records[PREVIEW]}
@@ -617,8 +636,7 @@ class Sample:
                     if fault == "bad-consumed-mac":
                         malformed += bytes((raw[-1] ^ 1,))
                     initial[leaf] = self.entry(leaf, len(malformed), fingerprint(malformed))
-                if fault == "unused-expiry":
-                    win.now = _EXPIRES + 1
+                win.now = now
                 win.observe(fault)
             entries = dict(initial)
         elif branch == "stale-missing":
@@ -631,13 +649,13 @@ class Sample:
             obs.observe(branch, before_lock=publish_while_missing_is_held)
         else:
             if branch == "wrong-confirmation":
-                assertion[obs.role - 1] = commitment(_NONCE, 4, _WRONG_CONFIRM)
+                assertion[obs.role - 1] = wire_commitment(4, _WRONG_CONFIRM)
                 obs.observe(branch)
             win.win(branch, obs)
             if branch == "verified-receipt":
                 obs.observe(branch)
-        self.fixture = Fixture(501, (_DIR_FD,) * len(assertion), _NOW, _EXPIRES,
-                               tuple(t.now for t in self.traces[:len(assertion)]), _TICK,
+        self.fixture = Fixture(501, _PARENT_FDS[:len(assertion)], _NOW, _EXPIRES,
+                               (now,) * len(assertion), _TICK,
                                self.records, initial, entries, tuple(assertion), self.leaves["clock"],
                                self.leaves["submission"], self.leaves["resource"],
                                self.leaves[RESOLUTION], self.counter, tuple(self.barrier_tickets),
@@ -659,8 +677,22 @@ class Sample:
 
     def audit(self, *, fixture=None, peer=None, bindings=None, files=None):
         return audit_pair(event_files=files if files is not None else tuple(t.data() for t in self.traces),
-                          bindings=bindings if bindings is not None else tuple(t.binding for t in self.traces),
+                          bindings=bindings if bindings is not None else self.bindings,
                           fixture=fixture or self.fixture, peer=peer or self.peer)
+
+    def reader(self, branch, inventory, *, now=_NOW, reapply=False, chunks=None):
+        self.counter = 0
+        trace = Trace(self, 1)
+        trace.now = now
+        if reapply:
+            trace.observe(branch)
+        else:
+            trace.status(branch, chunks=chunks)
+        fixture = replace(self.fixture, initial=inventory, final=inventory,
+                          directory_fd=_PARENT_FDS[:1], now=(now,),
+                          confirmation=(wire_commitment(4, self.tag(PREVIEW)),),
+                          ticket_count=self.counter, barrier_tickets=())
+        return trace, fixture
 
 
 _HEADERS = {
@@ -694,8 +726,8 @@ def mutate(trace, code, stage, *, occurrence=0, field=7, value=None, parent=None
 
 class RaceOracleTest(unittest.TestCase):
     def test_native_files_consume_reservations_with_an_independent_parent_pin(self):
-        # The inherited pin and the descriptor opened by the child identify the
-        # same directory even when their numeric descriptor values differ.
+        # Role-ordered parent handles and child handles use separate numbers.
+        # Every directory fstat identifies the same pinned device and inode.
         for branch, fault in (
             ("busy", None), ("stale-missing", None), ("short-consumed", None), ("short-action", None),
             ("short-claim", None), ("short-receipt", None), ("outstanding", None),
@@ -705,12 +737,16 @@ class RaceOracleTest(unittest.TestCase):
         ):
             with self.subTest(branch=branch, fault=fault):
                 sample = Sample(branch, fault=fault)
-                fixture = replace(sample.fixture, directory_fd=(13,) if fault else (13, 13))
-                for trace in sample.traces[:len(fixture.directory_fd)]:
+                fixture = sample.fixture
+                for trace, pin in zip(sample.traces, fixture.directory_fd):
                     stream = decode_events(trace.data(), trace.binding)
+                    self.assertEqual(stream.directory_fd, _CHILD_FDS[trace.role - 1])
+                    self.assertEqual(pin, _PARENT_FDS[trace.role - 1])
+                    self.assertNotEqual(stream.directory_fd, pin)
                     files = FileAudit(stream, fixture)
                     files.read_key()
                     for clock in stream.all(24):
+                        NativeEvidence(stream, fixture, files).site(clock, 30, (28, 0), result=1)
                         files.read(clock, fixture.clock)
                     for read in stream.all(1):
                         kind, extent = read.args
@@ -721,38 +757,45 @@ class RaceOracleTest(unittest.TestCase):
                         files.locks(lock, leaf)
                     for create in stream.all(2):
                         files.publish(create, sample.leaves[create.args[0]])
-                    writes = files.driver_output(required=fault != "missing-grant")
-                    if writes:
+                    required = fault != "missing-grant"
+                    size = 0
+                    if required:
                         show, = stream.all(33)
                         phase, _, _, _ = show.args
                         terminal = {
                             (1, 0): "denial", (5, 1): "winner" if trace.role == 1 and not fault
                             else "verified-receipt", (7, 0): "u0", (7, 1): "u1",
                         }[show.result, phase]
-                        self.assertEqual(sum(write.result for write in writes),
-                                         len(_HEADERS[terminal].split(b"\n", 1)[1]))
+                        size = len(_HEADERS[terminal].split(b"\n", 1)[1])
+                    files.driver_output(required=required, expected_size=size, separate_lf=False)
 
         sample = Sample("verified-receipt")
-        for branch in ("unused", "outstanding", "verified-receipt"):
+        final = sample.fixture.final
+        before_receipt = {leaf: entry for leaf, entry in final.items() if leaf != sample.leaves[RECEIPT]}
+        for branch, inventory in (("unused", sample.fixture.initial), ("outstanding", before_receipt),
+                                  ("verified-receipt", final)):
             with self.subTest(status=branch):
-                trace = Trace(sample, 1)
-                trace.status(branch)
+                trace, fixture = sample.reader(branch, inventory)
                 stream = decode_events(trace.data(), trace.binding)
-                files = FileAudit(stream, sample.fixture)
+                files = FileAudit(stream, fixture)
                 files.read_key()
                 for read in stream.all(1):
                     kind = read.args[0]
                     files.read(read, sample.leaves[kind], kind)
                 terminal = "u1" if branch == "outstanding" else branch
-                files.driver_output(required=True, expected_size=len(_HEADERS[terminal].split(b"\n", 1)[1]))
+                files.driver_output(required=True, expected_size=len(_HEADERS[terminal].split(b"\n", 1)[1]),
+                                    separate_lf=False)
 
         sample = Sample("stale-missing")
+        sample.audit()
         observer = sample.traces[1]
         mutate(observer, 44, 3, args=(1,), value=1)
         stream = decode_events(observer.data(), observer.binding)
         create, = stream.all(2)
         with self.assertRaisesRegex(AuditError, "uncertain or misreported publication"):
             FileAudit(stream, sample.fixture).publish(create, sample.leaves[CONSUMED])
+        with self.assertRaisesRegex(AuditError, "uncertain or misreported publication"):
+            sample.audit()
 
     def test_clean_rows_both_ways(self):
         cases = (
@@ -804,17 +847,14 @@ class RaceOracleTest(unittest.TestCase):
             ("verified-receipt", f.final, 5, 1, "status-verified-receipt"),
         ):
             with self.subTest(branch=branch):
-                sample.counter = 0
-                status = Trace(sample, 1)
-                status.status(branch)
-                fixture = replace(f, initial=baseline, final=baseline, directory_fd=(_DIR_FD,),
-                                  ticket_count=sample.counter, barrier_tickets=())
+                status, fixture = sample.reader(branch, baseline)
                 row = audit_status(event_file=status.data(), binding=status.binding,
                                    fixture=fixture, peer=Peer(4444, (), (), 0, 0))
                 self.assertEqual((row.cause, row.phase), (expected, phase))
                 self.assertEqual(status_outcome(branch), (category, phase))
                 terminal = "u1" if branch == "outstanding" else branch
                 verify_terminal(row=row, terminal=Terminal(0, _HEADERS[terminal], b""))
+
     def test_native_fault_shapes_are_distinct_from_overlap(self):
         for fault, header, frame in (
             ("missing-grant", D, False), ("unused-expiry", D, True),
@@ -834,26 +874,36 @@ class RaceOracleTest(unittest.TestCase):
                     audit_fault(event_file=trace.data(), binding=trace.binding,
                                 fixture=sample.fixture, peer=sample.peer, fault=wrong)
 
+        sample = Sample(fault="missing-grant")
+        trace = sample.traces[0]
+        with self.assertRaisesRegex(AuditError, "^missing grant lacks independent account evidence$"):
+            audit_fault(event_file=trace.data(), binding=trace.binding, peer=sample.peer,
+                        fixture=replace(sample.fixture, grant_absent=False), fault="missing-grant")
+        mutate(trace, 23, 2, value=0)
+        with self.assertRaisesRegex(AuditError, "^wrong current-grant refusal$"):
+            audit_fault(event_file=trace.data(), binding=trace.binding, fixture=sample.fixture,
+                        peer=sample.peer, fault="missing-grant")
+
     def test_audit_rejects_single_event_mutations_despite_same_outputs(self):
         cases = (
-            ("busy", 1, 13, 2, 0, 8, 5, "non-contention"),  # EIO in place of EWOULDBLOCK
-            ("busy", 1, 13, 2, 0, 8, 4, "non-contention"),  # EINTR
+            ("busy", 1, 13, 2, 0, 8, 5, r"^role 2 submission flock-io \(errno 5\)$"),
+            ("busy", 1, 13, 2, 0, 8, 4, r"^role 2 submission flock-io \(errno 4\)$"),
             ("busy", 1, 13, 1, 0, 10, 2, "exclusive nonblocking"),
             ("busy", 1, 8, 2, 0, 8, 5, "incorrectly classified"),  # Consumed ENOENT -> EIO
             ("busy", 0, 2, 2, 0, 7, 0, "not durable"),
-            ("busy", 0, 18, 2, -1, 7, -1, "failed close"),
+            ("busy", 0, 18, 2, -1, 7, -1, "^invalid syscall result or errno$"),
             ("busy", 1, 33, 3, 0, 9, 1, "branch operation"),  # false phase
             ("busy", 0, 34, 3, 0, 9, 4445, "wrong dial endpoint"),
             ("busy", 0, 35, 3, 0, 5, 34, "branch operation"),  # second dial
             ("busy", 0, 9, 2, 0, 10, 99, "inode or metadata"),  # approval clock inode
-            ("busy", 0, 24, 2, 0, 9, _NOW - 1, "clock differs"),
+            ("busy", 0, 24, 2, 0, 9, _NOW - 1, "^unverified approval clock$"),
             ("busy", 0, 21, 3, 0, 15, b"b" * 32, "live operand commitments"),
             ("wrong-confirmation", 1, 21, 3, 0, 15, b"b" * 32, "live operand commitments"),
             ("short-action", 1, 1, 2, -1, 7, 0, "summary disagrees"),
             ("short-action", 1, 9, 2, -1, 10, 200, "different or unsafe inode"),
-            ("verified-receipt", 1, 21, 3, 0, 15, b"z" * 32, "commitments disagree"),
+            ("verified-receipt", 1, 21, 3, 0, 15, b"z" * 32, "^record commitment order, count or operand$"),
             ("outstanding", 1, 1, 1, -1, 9, RECEIPT, "read leaf, kind or extent"),
-            ("wrong-confirmation", 1, 30, 3, 0, 7, 1, "predicate disagrees"),
+            ("wrong-confirmation", 1, 30, 3, 0, 7, 1, "^scoped business result disagrees with fixture$"),
         )
         for branch, actor, code, stage, occurrence, field, value, reason in cases:
             with self.subTest(branch=branch, code=code, stage=stage, field=field, value=value):
@@ -871,6 +921,100 @@ class RaceOracleTest(unittest.TestCase):
                        value=value, parent=parent, args=args)
                 with self.assertRaisesRegex(AuditError, reason):
                     sample.audit()
+
+    def test_native_failed_close_and_approval_clock_bytes(self):
+        sample = Sample()
+        sample.audit()
+        winner = sample.traces[0]
+        mutate(winner, 18, 2, occurrence=-1, value=-1)
+        mutate(winner, 18, 2, occurrence=-1, field=8, value=5)
+        with self.assertRaisesRegex(AuditError, "^missing, duplicated or failed close$"):
+            sample.audit()
+
+        sample = Sample()
+        clock = sample.fixture.clock
+        initial, final = dict(sample.fixture.initial), dict(sample.fixture.final)
+        initial[clock] = final[clock] = replace(initial[clock],
+                                               fingerprint=fingerprint(Struct("<qq").pack(_NOW - 1, _EXPIRES)))
+        fixture = replace(sample.fixture, initial=initial, final=final)
+        with self.assertRaisesRegex(AuditError, "^approval clock bytes differ from the independent inventory$"):
+            sample.audit(fixture=fixture)
+        mutate(sample.traces[0], 21, 3, field=15, value=wire_commitment(2, bytes(16)),
+               parent=(24, ()), args=(2,))
+        with self.assertRaisesRegex(AuditError, "^clock read for different intent$"):
+            sample.audit()
+
+    def test_native_lock_open_order_and_pinned_directory(self):
+        sample = Sample()
+        sample.audit()
+        observer = sample.traces[1]
+        lock_parent = (5, (1,))
+        with self.subTest(evidence="lock operated on the parent handle"):
+            mutate(observer, 8, 1, field=9, value=_PARENT_FDS[1], parent=lock_parent)
+            with self.assertRaisesRegex(AuditError, "^open descriptor lifetime$"):
+                sample.audit()
+            mutate(observer, 8, 1, field=9, value=_CHILD_FDS[1], parent=lock_parent)
+            sample.audit()
+        with self.subTest(evidence="directory fstat reported another inode"):
+            directory = (6, (_CHILD_FDS[1],))
+            mutate(observer, 9, 2, field=10, value=_DIRECTORY_ID[1] + 1, parent=directory)
+            with self.assertRaisesRegex(AuditError, "^fstat on unpinned directory$"):
+                sample.audit()
+        with self.subTest(evidence="lock opened before directory validation"):
+            sample = Sample(contender_lock={"open_first": True})
+            with self.assertRaisesRegex(AuditError, "^impossible synchronous operation order$"):
+                sample.audit()
+        for winner in (1, 2):
+            with self.subTest(evidence="lock open ENOENT before flock", winner=winner):
+                sample = Sample(winner=winner, contender_lock={"open_errno": 2})
+                with self.assertRaisesRegex(AuditError, rf"^role {3 - winner} submission lock-open-io \(errno 2\)$"):
+                    sample.audit()
+
+        sample = Sample()
+        fixture = sample.fixture
+        leaf = fixture.resource
+        resource = fixture.final[leaf]
+        initial = {**fixture.initial, leaf: resource}
+        sample.audit(fixture=replace(fixture, initial=initial))
+        initial[leaf] = replace(resource, metadata=replace(resource.metadata, inode=200))
+        with self.assertRaisesRegex(AuditError, "^unexpected effect, replacement or changed prior evidence$"):
+            sample.audit(fixture=replace(fixture, initial=initial))
+
+    def test_native_stdout_extent_and_newline_write_shape(self):
+        sample = Sample("verified-receipt")
+        size = len(_HEADERS["verified-receipt"].split(b"\n", 1)[1])
+        peer = Peer(4444, (), (), 0, 0)
+        for chunks, reason in (
+            (((size, 0, -1, 4), (size, 0, 8, 0), (size - 8, 8, size - 8, 0)), None),
+            (((size - 1, 0, size - 1, 0),), "^incomplete driver stdout$"),
+            (((size + 1, 0, size + 1, 0),), "^incomplete driver stdout$"),
+            (((size, 0, 8, 0), (size - 8, 7, size - 8, 0)), "^driver stdout offset or remaining count$"),
+            (((size - 1, 0, size - 1, 0), (1, 0, 1, 0)), "^driver stdout newline write shape$"),
+        ):
+            with self.subTest(chunks=chunks):
+                trace, fixture = sample.reader("verified-receipt", sample.fixture.final, chunks=chunks)
+                if reason is None:
+                    row = audit_status(event_file=trace.data(), binding=trace.binding, fixture=fixture, peer=peer)
+                    verify_terminal(row=row, terminal=Terminal(0, _HEADERS["verified-receipt"], b""))
+                else:
+                    with self.assertRaisesRegex(AuditError, reason):
+                        audit_status(event_file=trace.data(), binding=trace.binding, fixture=fixture, peer=peer)
+
+    def test_native_settled_status_and_identical_reapply(self):
+        sample = Sample("verified-receipt")
+        peer = Peer(4444, (), (), 0, 0)
+        for reapply, cause in ((False, "status-verified-receipt"), (True, "verified-receipt")):
+            with self.subTest(reapply=reapply):
+                trace, fixture = sample.reader("verified-receipt", sample.fixture.final,
+                                               now=_NOW + 301, reapply=reapply)
+                row = audit_status(event_file=trace.data(), binding=trace.binding, fixture=fixture,
+                                   peer=peer, reapply=reapply)
+                self.assertEqual(row.cause, cause)
+                verify_terminal(row=row, terminal=Terminal(0, _HEADERS["verified-receipt"], b""))
+                if reapply:
+                    with self.assertRaisesRegex(AuditError, r"^settled reapply needs the separate \+301 clock$"):
+                        audit_status(event_file=trace.data(), binding=trace.binding,
+                                     fixture=replace(fixture, now=(_NOW + 299,)), peer=peer, reapply=True)
 
     def test_seal_layout_and_ticket_failures(self):
         sample = Sample()
@@ -898,12 +1042,14 @@ class RaceOracleTest(unittest.TestCase):
             with self.subTest(winners=count):
                 sample = Sample("verified-receipt")
                 sample.counter = 0
+                sample.peer = Peer(4444, (), (), 0, 0)
                 sample.traces = tuple(Trace(sample, role) for role in (1, 2))
                 for trace in sample.traces:
                     if count == 0:
                         trace.observe("verified-receipt")
                     else:
                         trace.win("verified-receipt", None)
+                self.assertEqual(len(sample.peer.requests), count)
                 with self.assertRaisesRegex(AuditError, "no unique winner"):
                     sample.audit(fixture=replace(sample.fixture, ticket_count=sample.counter))
 
