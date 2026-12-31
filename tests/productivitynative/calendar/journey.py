@@ -453,12 +453,19 @@ def races_and_cuts(suite, tester):
                 future.result()
         check(len(c.requests()) == 1, "one exclusive approval winner across processes")
         c.status("update", approval, "Applied")
-        outcomes = [subprocess.run([c.job.binary, "session", "result", str(rid), "--store", str(c.job.runs)],
-                                   env=c.job.bare_env, capture_output=True, timeout=30) for rid in (40, 41)]
-        for p in outcomes:
-            private(p)
-        check(sum(p.returncode == 0 and p.stdout == b'{"id":"E"}\n' for p in outcomes) == 1,
+        # The session exporter refuses native effects even when the workflow
+        # succeeded. Bind the exact stored bytes to the winner's sink instead.
+        expected = b'{"id":"E"}\n'
+        results = {rid: [file.read_bytes() for file in c.job.host(rid).glob("r-*")] for rid in (40, 41)}
+        winners = [rid for rid, blobs in results.items() if blobs == [expected]]
+        check(len(winners) == 1 and sum(map(len, results.values())) == 1,
               "only the physical winner can publish the checked successful result")
+        c.result(winners[0], expected)
+        loser, = results.keys() - set(winners)
+        denied = subprocess.run([c.job.binary, "session", "result", str(loser), "--store", str(c.job.runs)],
+                                env=c.job.bare_env, capture_output=True, timeout=30)
+        private(denied)
+        check(denied.returncode != 0 and not denied.stdout, "the losing update cannot export a result")
     with Case(suite, tester, "after-sync-during-submission") as c:
         c.seed(direct.WRITER)
         arrived = threading.Event()
