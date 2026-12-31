@@ -110,9 +110,15 @@ def rollback_cases(c, old, old_pin, new, new_pin):
     original = persisted(c)
     events = c.events()
 
-    def unavailable(host):
+    def unavailable(host, *, attachments_granted=True):
         refused(c.run("notifications", "list", host=host), "APP_UNAVAILABLE", 5)
-        refused(c.run("notes", "attachments", "--id", c.note, host=host), "APP_UNAVAILABLE", 5)
+        # A removed grant must fail before helper selection. Generations one
+        # and two exercise the stale helper with a valid attachment grant.
+        attachment = c.run("notes", "attachments", "--id", c.note, host=host)
+        if attachments_granted:
+            refused(attachment, "APP_UNAVAILABLE", 5)
+        else:
+            refused(attachment, "PERMISSION_DENIED", 4)
         require(c.events() == events and persisted(c) == original,
                 "rejected helper reached fixture state or opened the attachment key")
 
@@ -152,8 +158,10 @@ def rollback_cases(c, old, old_pin, new, new_pin):
     events = c.events()
     c.hash = old_pin
     c.policy([READ], generation=3)
-    unavailable(new)
+    unavailable(new, attachments_granted=False)
     c.host = old
+    refused(c.run("notes", "attachments", "--id", c.note), "PERMISSION_DENIED", 4)
+    require(c.events() == events and persisted(c) == original, "rollback restored a revoked attachment grant")
     delivered(c, ["a", "b"])
     refused(c.run("notifications", "dismiss", "--id", "a"), "PERMISSION_DENIED", 4, "not_dispatched")
     reopened = json.loads((c.private / "effects.json").read_bytes())
