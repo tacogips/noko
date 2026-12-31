@@ -99,13 +99,14 @@ reviewed_intent_keeps_authenticated_evidence :: proc(t: ^testing.T) {
 	racing, signed_race := intent.sign(race_id, subject, intent.storage_at(dir), body, 1000, &key)
 	if !testing.expect(t, signed_race && intent.save(dir, &racing, &key, body)) {return}
 	gate: sync.Sema
-	// lifetime: workers borrow gate, body, key and plan until both handles join.
 	calls := [2]Consume_Call{
 		{dir = dir, plan = &racing, key = &key, physical = physical, body = body, gate = &gate},
 		{dir = dir, plan = &racing, key = &key, physical = other, body = body, gate = &gate},
 	}
+	// lifetime: this scope owns calls, gate, body, key and plan until both workers join.
 	first := thread.create_and_start_with_poly_data(&calls[0], consume_worker)
 	if !testing.expect(t, first != nil) {return}
+	// lifetime: the second call and its borrowed inputs outlive thread.destroy below.
 	second := thread.create_and_start_with_poly_data(&calls[1], consume_worker)
 	if !testing.expect(t, second != nil) {
 		sync.sema_post(&gate)

@@ -52,7 +52,7 @@ inspect_add :: proc(p: ^Inspect_Page, text: string, target := tc.Inspect_Key{}, 
 	variable: [INSPECT_TEXT]u8
 	n := inspect_escape(variable[:], text)
 	cloned, err := strings.clone(string(variable[:n]), p.allocator)
-	if err != nil {
+	if err != nil || len(cloned) != n {
 		p.allocation_failed = true
 		return false
 	}

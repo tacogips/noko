@@ -149,6 +149,7 @@ list :: proc(c: ^codec.Connection, scope: Scope, directory: string, empty: bool,
 	   !spec.key_valid(directory, true) {return nil, false}
 	items, err := make([dynamic]Object, 0, scope.limits.objects, allocator)
 	if err != nil {return nil, false}
+	defer delete(items)
 	pager: transport.Pager
 	transport.pager_open(&pager, scope.limits.pages, scope.limits.list_bytes)
 	defer transport.pager_close(&pager)
@@ -193,7 +194,9 @@ list :: proc(c: ^codec.Connection, scope: Scope, directory: string, empty: bool,
 		case .Done:
 			if !codec.live(c) {return nil, false}
 			slice.sort_by(items[:], object_less)
-			return items[:], true
+			objects, copy_err := slice.clone(items[:], allocator)
+			if copy_err != nil || len(objects) != len(items) {return nil, false}
+			return objects, true
 		case .More:
 			token = strings.clone(next, allocator) or_else ""
 			if token == "" {return nil, false}

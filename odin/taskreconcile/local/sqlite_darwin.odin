@@ -2,6 +2,7 @@
 package reconcilestore
 
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 
@@ -192,6 +193,7 @@ text_rows :: proc(db: ^Db, sql: cstring, args: []Arg = nil, limit := max(int)) -
 	defer if !finalized {_ = sqlite3_finalize(stmt)}
 	list, allocation := make([dynamic]string, db.allocator)
 	if allocation != nil {return nil, false}
+	defer delete(list)
 	for {
 		rc := sqlite3_step(stmt)
 		if rc == STEP_DONE {break}
@@ -203,7 +205,9 @@ text_rows :: proc(db: ^Db, sql: cstring, args: []Arg = nil, limit := max(int)) -
 	close := sqlite3_finalize(stmt)
 	finalized = true
 	if close != 0 {db_note(db); return nil, false}
-	return list[:], true
+	rows, err := slice.clone(list[:], db.allocator)
+	if err != nil || len(rows) != len(list) {return nil, false}
+	return rows, true
 }
 
 @(private)

@@ -39,8 +39,10 @@ telegram_mentions :: proc(d: ^evs.Doc, entities: int, text: string, a: runtime.A
 	count := d.nodes[entities].count
 	bounds, bounds_err := make([]Mention_Bounds, count, a)
 	if bounds_err != nil do return nil, false
+	defer delete(bounds, a)
 	points, points_err := make([dynamic]Mention_Point, 0, 2 * count, a)
 	if points_err != nil do return nil, false
+	defer delete(points)
 	i := 0
 	for node := d.nodes[entities].first; node != 0; node = d.nodes[node].sibling {
 		bound := &bounds[i]
@@ -77,16 +79,22 @@ telegram_mentions :: proc(d: ^evs.Doc, entities: int, text: string, a: runtime.A
 		}
 		if units == point.units do point.bound^ = at
 	}
-	mentions, err := make([dynamic]string, 0, count, a)
-	if err != nil do return nil, false
+	// Only a subset of entities become mentions. Size the result exactly.
+	valid := 0
+	for &bound in bounds {
+		if bound.start >= 0 && bound.stop > bound.start do bound.id = text[bound.start:bound.stop]
+		if bound.id != "" do valid += 1
+	}
+	mentions, err := make([]string, valid, a)
+	if err != nil || len(mentions) != valid do return nil, false
+	next := 0
 	for bound in bounds {
-		mention := bound.id
-		if bound.start >= 0 && bound.stop > bound.start do mention = text[bound.start:bound.stop]
-		if mention != "" {
-			if _, append_err := append(&mentions, mention); append_err != nil do return nil, false
+		if bound.id != "" {
+			mentions[next] = bound.id
+			next += 1
 		}
 	}
-	return mentions[:], true
+	return mentions, true
 }
 
 @(private)
