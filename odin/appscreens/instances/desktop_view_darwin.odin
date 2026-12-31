@@ -118,7 +118,7 @@ draw_desktop_detail :: proc(s: ^Screen_State, v: ^shell.View, f: ^shell.Frame, d
 	}
 	shell.frame_label(f, version, .Small, x0, panel.top + 35, width, v.theme.ink_secondary)
 	rt := app.hub_env(v.shell.model.hub).desktop
-	if s.desktop.ticket == 0 && rt != nil && rt.launch != nil {
+	if s.desktop.ticket == 0 && app.desktop_launch_ready(rt) {
 		if d.binding.selected {
 			draw_desktop_button(f, v, x0, panel.top + 42, 78, DESK_RUN, d.generation, "Run")
 			draw_desktop_button(f, v, x0+84, panel.top + 42, 146, DESK_CONCURRENT, d.generation, "Run concurrently")
@@ -194,8 +194,10 @@ draw_desktop_review :: proc(s: ^Screen_State, v: ^shell.View, f: ^shell.Frame, d
 	if begin > 0 {draw_desktop_button(f, v, x0, y, 72, DESK_PREV_ACCESS, u64(max(begin-3, 0)), "Previous")}
 	if begin+3 < total {draw_desktop_button(f, v, x0+78, y, 72, DESK_NEXT_ACCESS, u64(begin+3), "Next")}
 	draw_desktop_button(f, v, x0+156, y, 86, DESK_DISMISS, d.preview_id, "Back")
-	button := "Authorize launch once" if review.choice.mode != .Instance_Reload else "Apply for future runs"
-	draw_desktop_button(f, v, x0+248, y, 190, DESK_AUTHORIZE, d.preview_id, button)
+	if app.desktop_launch_ready(app.hub_env(v.shell.model.hub).desktop) {
+		button := "Authorize launch once" if review.choice.mode != .Instance_Reload else "Apply for future runs"
+		draw_desktop_button(f, v, x0+248, y, 190, DESK_AUTHORIZE, d.preview_id, button)
+	}
 }
 
 @(private)
@@ -289,6 +291,7 @@ desktop_click :: proc(s: ^Screen_State, v: ^shell.View, data: ^Data, t: shell.Ta
 		return desktop_post(s, v, key)
 	case DESK_AUTHORIZE, DESK_DISMISS:
 		if t.key == 0 || d.preview_id != t.key {return false}
+		if t.kind == DESK_AUTHORIZE && !app.desktop_launch_ready(app.hub_env(v.shell.model.hub).desktop) {return false}
 		verb := DESKTOP_AUTHORIZE if t.kind == DESK_AUTHORIZE else DESKTOP_DISMISS
 		key := desktop_key(d, verb, t.key, d.binding.revision)
 		if verb == DESKTOP_AUTHORIZE && (d.review.profiles > 0 || d.review.choice.mode == .Instance_Concurrent) {
@@ -298,7 +301,8 @@ desktop_click :: proc(s: ^Screen_State, v: ^shell.View, data: ^Data, t: shell.Ta
 		}
 		return desktop_post(s, v, key)
 	case DESK_RUN, DESK_CONCURRENT, DESK_RELOAD, DESK_AGENT_RUN, DESK_AGENT_CONCURRENT:
-		if d.preview_id != 0 || t.key != d.generation {return false}
+		if d.preview_id != 0 || t.key != d.generation ||
+		   !app.desktop_launch_ready(app.hub_env(v.shell.model.hub).desktop) {return false}
 		return pick_desktop_input(s, v, d, t.kind)
 	}
 	return false
@@ -410,7 +414,8 @@ review_instance_offer :: proc(state: rawptr, v: ^shell.View, key: app.Desktop_Ke
 	s := (^Screen_State)(state)
 	data, ok := data_of(v)
 	if !ok || s.desktop.ticket != 0 || !desktop_current(s, v, key, key.target) || key.verb != DESKTOP_AUTHORIZE ||
-	   data.desktop.binding.revision != key.expected_revision {return false}
+	   data.desktop.binding.revision != key.expected_revision ||
+	   !app.desktop_launch_ready(app.hub_env(v.shell.model.hub).desktop) {return false}
 	if confirm_desktop_launch(v, &data.desktop) && desktop_current(s, v, key, key.target) {return true}
 	rt := app.hub_env(v.shell.model.hub).desktop
 	if rt != nil {

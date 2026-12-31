@@ -138,6 +138,13 @@ desktop_managed_ready :: proc(runtime: ^Desktop_Runtime) -> bool {
 	       runtime.managed_before_reserve != nil && runtime.managed_launch != nil && runtime.managed_abandon != nil
 }
 
+// Callback wiring only. Admission still checks the current selection and stop signal.
+desktop_launch_ready :: proc(runtime: ^Desktop_Runtime) -> bool {
+	if runtime == nil {return false}
+	if runtime.managed {return desktop_managed_ready(runtime)}
+	return runtime.launch != nil
+}
+
 desktop_generation_request_valid :: proc(request: Desktop_Generation_Request) -> bool {
 	return request.session != {} && request.serial != 0
 }

@@ -16,6 +16,7 @@ import appshell "../../appshell"
 import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
 import jobs "../../desktopjobs"
+import dl "../../desktoplaunch"
 import execution "../../instanceexecution"
 import local "../../instanceexecution/local"
 import instances "../../instances"
@@ -1702,6 +1703,8 @@ Rig :: struct {
 	sh:     ^appshell.Shell,
 	// Not zero: the read this many reads from now is refused its snapshot.
 	refuse_in: int,
+	// Supply a configured model row in the draft for button rendering.
+	desktop_model: bool,
 }
 
 // A second section that only fills the shared action queue.
@@ -1783,6 +1786,17 @@ feed :: proc(r: ^Rig, broken := false) -> (status: appmodel.Read_Status, ok: boo
 	if broken {draft.allocator = {failing_proc, &memory}}
 	problem: appmodel.Problem
 	status = reader_read(r.reader, false, nil, &draft, &problem)
+	if r.desktop_model && status == .Published {
+		data := (^Data)(draft.data)
+		if len(data.models) == 0 {
+			models, err := make([]dl.Choice, 1, draft.allocator)
+			if err == nil {
+				data.models = models
+			} else {
+				status = .Failed
+			}
+		}
+	}
 	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
 	turn(r)
 	return status, true
@@ -2801,6 +2815,9 @@ desktop_source_case :: proc(user: rawptr, home: string) {
 	desk := appshell.Desk{
 		user = &probe, config = {title = "Noko", width = 1380, height = 840},
 		pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
+		author_panel = proc(user: rawptr, panel: appshell.Author_Panel, a: mem.Allocator) -> (string, bool) {
+			return "", panel.title == "Run concurrently" && panel.accept == "Authorize launch once"
+		},
 		choose_file = proc(user: rawptr, purpose: appshell.File_Purpose, allocator: mem.Allocator) -> (string, bool) {
 			p := (^Desktop_Desk_Probe)(user)
 			if purpose != .Definition {return "", false}
@@ -2868,6 +2885,7 @@ desktop_source_case :: proc(user: rawptr, home: string) {
 	press(&r, APPLY_X, APPLY_Y)
 	testing.expect_value(t, hub.queued, 1)
 	testing.expect_value(t, desktop_source_work(&r), appmodel.Desktop_State.Completed)
+	r.desktop_model = true
 	if !fed(t, &r, .Published) {return}
 	data = model_data_of(&r)
 	testing.expect_value(t, probe.launches, 1)
@@ -2877,7 +2895,7 @@ desktop_source_case :: proc(user: rawptr, home: string) {
 	testing.expect_value(t, data.desktop.binding.digests.instance, reviewed.instance)
 	testing.expect_value(t, data.desktop.preview_id, 0)
 	testing.expect_value(t, target.root, fmt.tprintf("%s%s", home, FOLDER))
-	instance_generation_actions(t, &r, definition)
+	instance_generation_actions(t, &r)
 }
 
 @(test)
@@ -2909,16 +2927,20 @@ instance_generation_probe :: proc(user: rawptr) -> ^Instance_Generation_Probe {
 
 @(private = "file")
 instance_generation_post :: proc(t: ^testing.T, r: ^Rig, p: ^Instance_Generation_Probe, key: appmodel.Desktop_Key,
-	input: []u8 = nil, offer: jobs.Offer = {}) -> appmodel.Desktop_State {
+	input: []u8 = nil, offer: jobs.Offer = {}, from_view := false) -> appmodel.Desktop_State {
 	posted: bool
-	if offer.start != nil {
+	if from_view {
+		posted = true
+	} else if offer.start != nil {
 		p.ticket, posted = appmodel.hub_post(r.hub, 0, 30, offer.view.serial, key.stamp)
 	} else {
 		p.ticket, posted = appmodel.hub_post_desktop(r.hub, 0, key, input = input)
 	}
 	if !testing.expect(t, posted) {return .None}
 	action, queued := appmodel.hub_begin_action(r.hub)
-	if !testing.expect(t, queued && action.ticket == p.ticket) {return .None}
+	if !testing.expect(t, queued && (from_view || action.ticket == p.ticket)) {return .None}
+	p.ticket = action.ticket
+	if from_view {testing.expect_value(t, action.desktop, key)}
 	out := offer.start(offer.user, action.ticket, key, p.stop) if offer.start != nil else
 		SCREEN.source.desktop_act(r.reader, action, p.stop)
 	appmodel.hub_finish_action(r.hub, action, appmodel.CODE_UNSUPPORTED, out)
@@ -2926,10 +2948,28 @@ instance_generation_post :: proc(t: ^testing.T, r: ^Rig, p: ^Instance_Generation
 	return out.state
 }
 
+@(private = "file")
+instance_generation_target :: proc(r: ^Rig, kind: u8, key: u64) -> (ui.Rect, bool) {
+	for command in ui.window_commands(&r.sh.scene) {
+		if command.kind == .Target && u64(command.id) == (u64(kind)<<56 | key) {
+			return command.rect, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file")
+instance_generation_click :: proc(t: ^testing.T, r: ^Rig, kind: u8, key: u64) -> bool {
+	rect, found := instance_generation_target(r, kind, key)
+	if !testing.expectf(t, found, "missing target %d / %d", kind, key) {return false}
+	press(r, f64(rect.left + rect.width/2), f64(rect.top + rect.height/2))
+	return true
+}
+
 // Reuse the real private instance selected by the ordinary desktop test.
 // The offer callback is the same one Settings uses after its review.
 @(private = "file")
-instance_generation_actions :: proc(t: ^testing.T, r: ^Rig, definition: string) {
+instance_generation_actions :: proc(t: ^testing.T, r: ^Rig) {
 	d := &r.reader.desktop
 	runtime := d.runtime
 	saved := runtime^
@@ -2985,6 +3025,31 @@ instance_generation_actions :: proc(t: ^testing.T, r: ^Rig, definition: string) 
 		runtime^ = saved
 	}
 
+	// The bound grant picker and the draft model make both agent controls
+	// eligible without starting a provider or supplying a grant.
+	state_of(r).desktop.ui.choose_grant = proc(user: rawptr, v: ^appshell.View, stamp: appmodel.Desktop_Stamp, a: mem.Allocator) -> ([]u8, bool) {
+		return nil, false
+	}
+	ordinary, before_reserve := runtime.launch, runtime.managed_before_reserve
+	wiring := [?]struct {managed, complete, ordinary, want: bool}{
+		{true, false, true, false},
+		{false, true, true, true},
+		{false, true, false, false},
+		{true, true, false, true},
+	}
+	for mode, i in wiring {
+		runtime.managed = mode.managed
+		runtime.managed_before_reserve = before_reserve if mode.complete else nil
+		runtime.launch = ordinary if mode.ordinary else nil
+		r.sh.dirty = true
+		draw(t, r)
+		for kind in ([?]u8{DESK_RUN, DESK_CONCURRENT, DESK_RELOAD, DESK_AGENT_RUN, DESK_AGENT_CONCURRENT}) {
+			_, found := instance_generation_target(r, kind, d.published.generation)
+			testing.expectf(t, found == mode.want, "Instances launch readiness case %d for target %d", i, kind)
+		}
+	}
+	runtime.launch = ordinary
+
 	key := desktop_key(&d.published, DESKTOP_PREVIEW_RUN, d.published.generation, d.published.binding.revision)
 	{
 		stop: appservice.Signal
@@ -3015,22 +3080,31 @@ instance_generation_actions :: proc(t: ^testing.T, r: ^Rig, definition: string) 
 		p.cut, p.request = c.cut, {session = {0 = 73}, serial = u64(i+1)}
 		if c.cut == .Bad_Request {p.request.serial = 0}
 		p.previews, p.selects, p.commits, p.launches, p.abandons = 0, 0, 0, 0, 0
-		verb := DESKTOP_PREVIEW_RUN
+		verb, kind := DESKTOP_PREVIEW_RUN, DESK_RUN
 		p.mode = .Instance_Run
-		input: []u8
-		operands: [posix.PATH_MAX+1]u8
-		if c.cut == .Concurrent {verb, p.mode = DESKTOP_PREVIEW_CONCURRENT, .Instance_Concurrent}
+		if c.cut == .Concurrent {verb, kind, p.mode = DESKTOP_PREVIEW_CONCURRENT, DESK_CONCURRENT, .Instance_Concurrent}
 		if c.cut == .Reload {
-			verb, p.mode = DESKTOP_PREVIEW_RELOAD, .Instance_Reload
-			n := copy(operands[:len(operands)-1], definition)
-			input = operands[:n+1]
+			verb, kind, p.mode = DESKTOP_PREVIEW_RELOAD, DESK_RELOAD, .Instance_Reload
 		}
 		key = desktop_key(&d.published, verb, d.published.generation, d.published.binding.revision)
-		if !testing.expect_value(t, instance_generation_post(t, r, &p, key, input), appmodel.Desktop_State.Committed) {return}
+		from_view := c.cut == .Settings || c.cut == .Concurrent || c.cut == .Reload
+		if from_view {
+			runtime.launch = nil
+			r.sh.dirty = true
+			draw(t, r)
+			if !instance_generation_click(t, r, kind, d.published.generation) {return}
+		}
+		if !testing.expect_value(t, instance_generation_post(t, r, &p, key, from_view = from_view), appmodel.Desktop_State.Committed) {return}
 		if !fed(t, r, .Published) {return}
 		testing.expect_value(t, p.previews, 1)
 		key = desktop_key(&d.published, DESKTOP_AUTHORIZE, d.published.preview_id, d.published.binding.revision)
 		p.review = d.published.review.choice
+		if from_view {
+			draw(t, r)
+			_, authorize := instance_generation_target(r, DESK_AUTHORIZE, key.target)
+			_, dismiss := instance_generation_target(r, DESK_DISMISS, key.target)
+			testing.expect(t, authorize && dismiss && p.launches == 0)
+		}
 		offer: jobs.Offer
 		if c.cut == .Settings {
 			seen := jobs.offer_snapshot(&registry, p.stamp)
@@ -3038,10 +3112,20 @@ instance_generation_actions :: proc(t: ^testing.T, r: ^Rig, definition: string) 
 			offer, taken = jobs.offer_take(&registry, seen.serial, key)
 			if !testing.expect(t, taken) {return}
 		}
-		before_reserve := runtime.managed_before_reserve
-		if c.cut == .Missing {runtime.managed_before_reserve = nil}
-		if c.cut == .Reload {runtime.launch = nil}
-		out := instance_generation_post(t, r, &p, key, offer = offer)
+		if c.cut == .Missing {
+			draw(t, r)
+			runtime.managed_before_reserve = nil
+			if !instance_generation_click(t, r, DESK_AUTHORIZE, key.target) {return}
+			testing.expect_value(t, r.hub.queued, 0)
+			r.sh.dirty = true
+			draw(t, r)
+			_, authorize := instance_generation_target(r, DESK_AUTHORIZE, key.target)
+			_, dismiss := instance_generation_target(r, DESK_DISMISS, key.target)
+			testing.expect(t, !authorize && dismiss)
+		}
+		authorize_from_view := c.cut == .Concurrent || c.cut == .Reload
+		if authorize_from_view && !instance_generation_click(t, r, DESK_AUTHORIZE, key.target) {return}
+		out := instance_generation_post(t, r, &p, key, offer = offer, from_view = authorize_from_view)
 		runtime.managed_before_reserve = before_reserve
 		testing.expect_value(t, out, c.want)
 		testing.expect_value(t, [4]int{p.selects, p.commits, p.launches, p.abandons}, c.counts)

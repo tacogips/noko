@@ -169,6 +169,7 @@ desktop_controls_build :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell
 	current := c.key == d.key && c.stamp == catalog_view_stamp(v) && c.key.stamp == c.stamp
 	free := c.ticket == 0 && !c.modal
 	available := free && !d.unresolved
+	launch_ready := appmodel.desktop_launch_ready(v.shell.model.hub.env.desktop)
 	heading := "Choose a workflow or preview a file."
 	if selected {
 		buf: [180]u8
@@ -194,7 +195,7 @@ desktop_controls_build :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell
 		case .Activation:
 			desktop_control(v, f, a, 1, "Activate revision", .Activate, available)
 		case .Run:
-			desktop_control(v, f, a, 1, "Authorize launch once", .Authorize, available && !c.input_dirty)
+			desktop_control(v, f, a, 1, "Authorize launch once", .Authorize, available && !c.input_dirty && launch_ready)
 		}
 		desktop_control(v, f, a, 2, "Discard preview", .Discard, available)
 	} else {
@@ -202,8 +203,7 @@ desktop_controls_build :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell
 		desktop_control(v, f, a, 2, "Preview file", .Preview_File, available && catalog_adapters.choose_file != nil && !c.input_dirty)
 		desktop_control(v, f, a, 3, "Preview catalog revision", .Preview_Revision, available && selected && !c.input_dirty)
 		desktop_control(v, f, a, 4, "Activate", .Preview_Activation, available && selected)
-		rt := v.shell.model.hub.env.desktop
-		desktop_control(v, f, a, 5, "Run", .Preview_Run, available && selected && !c.input_dirty && rt.launch != nil)
+		desktop_control(v, f, a, 5, "Run", .Preview_Run, available && selected && !c.input_dirty && launch_ready)
 		desktop_control(v, f, a, 6, "Configured agents", .Agents, available && selected && catalog_adapters.agents != nil)
 		desktop_control(v, f, a, 7, "Add default agent" if c.agent_count == 0 else "Add agent profile",
 			.Add_Agent, available && current && len(d.agents) > 0 && c.agent_count < 3 &&
@@ -586,7 +586,7 @@ catalog_click :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) ->
 		if row.key == 0 {return false}
 		verb = .Preview_Activation
 	case .Preview_Run:
-		if row.key == 0 || c.input_dirty {return false}
+		if row.key == 0 || c.input_dirty || !appmodel.desktop_launch_ready(v.shell.model.hub.env.desktop) {return false}
 		ok: bool
 		bytes, ok = catalog_grant_payload(c, a)
 		if !ok {return false}
@@ -613,7 +613,7 @@ catalog_click :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) ->
 			if !accepted {return false}
 			verb = .Activate
 		case .Authorize:
-			if d.kind != .Run {return false}
+			if d.kind != .Run || !appmodel.desktop_launch_ready(v.shell.model.hub.env.desktop) {return false}
 			if !review_catalog_offer(s, v, {d.key.stamp, d.key.section_generation, u8(Desktop_Verb.Authorize), d.key.target, d.key.expected_revision}) {
 				verb = .Discard
 				guarded = false
@@ -656,7 +656,8 @@ review_catalog_offer :: proc(state: rawptr, v: ^appshell.View, key: appmodel.Des
 	s := (^Screen_State)(state)
 	data, ready := data_of(v)
 	if !ready || !s.catalog.open || s.catalog.input_dirty || s.catalog.key != data.desktop.key ||
-	   data.desktop.kind != .Run || !same_desktop_selection(key, data.desktop.key) {return false}
+	   data.desktop.kind != .Run || !same_desktop_selection(key, data.desktop.key) ||
+	   !appmodel.desktop_launch_ready(v.shell.model.hub.env.desktop) {return false}
 	accepted := catalog_review_panel(&s.catalog, v, &data.desktop, "Review local workflow launch",
 		"Authorize launch once", v.shell.allocator)
 	if !accepted {invalidate_catalog_offer(v, &data.desktop)}

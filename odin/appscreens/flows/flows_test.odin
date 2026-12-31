@@ -21,6 +21,10 @@ import pkgcli "../../pkgcli"
 import pkglocal "../../pkgstore/local"
 import fp "../../flowplan"
 import runhome "../../runhome"
+import webhost "../../webhost"
+import ww "../../webworkers"
+import screenprofiles "../profiles"
+import settings "../settings"
 import flowcanvas "canvas"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
@@ -4934,27 +4938,93 @@ catalog_generation_seed :: proc(t: ^testing.T, home: string) -> bool {
 
 @(private = "file")
 catalog_generation_post :: proc(t: ^testing.T, hub: ^appmodel.Hub, state: rawptr, key: appmodel.Desktop_Key,
-	stop: ^appservice.Signal, offer: jobs.Offer, ticket: ^u64) -> appmodel.Desktop_State {
+	stop: ^appservice.Signal, offer: jobs.Offer, ticket: ^u64, from_view := false) -> appmodel.Desktop_State {
 	posted: bool
-	if offer.start != nil {
+	if from_view {
+		posted = true
+	} else if offer.start != nil {
 		// Settings consumes the offer and starts it with the Settings action's ticket.
-		ticket^, posted = appmodel.hub_post(hub, 0, 30, offer.view.serial, key.stamp)
+		ticket^, posted = appmodel.hub_post(hub, 1, settings.LOCAL_START, offer.view.serial, key.stamp)
 	} else {
 		ticket^, posted = appmodel.hub_post_desktop(hub, 0, key)
 	}
 	if !testing.expect(t, posted) {return .None}
 	action, queued := appmodel.hub_begin_action(hub)
-	if !testing.expect(t, queued && action.ticket == ticket^) {return .None}
+	if !testing.expect(t, queued && (from_view || action.ticket == ticket^)) {return .None}
+	ticket^ = action.ticket
 	out: appmodel.Desktop_Outcome
 	if offer.start != nil {
+		if from_view {
+			testing.expect(t, action.section == 1 && action.verb == settings.LOCAL_START && action.key == offer.view.serial && action.selection == key.stamp)
+		}
 		out = offer.start(offer.user, action.ticket, key, stop)
 	} else {
+		testing.expect_value(t, action.desktop, key)
 		out = SCREEN.source.desktop_act(state, action, stop)
 	}
 	appmodel.hub_finish_action(hub, action, appmodel.CODE_UNSUPPORTED, out)
-	model := appmodel.Model{hub = hub}
-	_, _ = appmodel.model_outcome(&model)
+	if !from_view {
+		model := appmodel.Model{hub = hub}
+		_, _ = appmodel.model_outcome(&model)
+	}
 	return out.state
+}
+
+@(private = "file")
+catalog_generation_target :: proc(r: ^Rig, kind: u8, key: u64) -> (ui.Rect, bool) {
+	for command in ui.window_commands(&r.sh.scene) {
+		if command.kind == .Target && u64(command.id) == (u64(kind)<<56 | key) {
+			return command.rect, true
+		}
+	}
+	return {}, false
+}
+
+@(private = "file")
+catalog_generation_click :: proc(t: ^testing.T, r: ^Rig, kind: u8, key: u64) -> bool {
+	rect, found := catalog_generation_target(r, kind, key)
+	if !testing.expectf(t, found, "missing target %d / %d", kind, key) {return false}
+	press(r, f64(rect.left + rect.width/2), f64(rect.top + rect.height/2))
+	return true
+}
+
+@(private = "file")
+catalog_generation_read :: proc(t: ^testing.T, r: ^Rig, state: rawptr, stop: ^appservice.Signal) -> bool {
+	for _ in 0..<20 {
+		snapshot, draft, begun := appmodel.snapshot_begin(r.hub)
+		if !testing.expect(t, begun) {return false}
+		problem: appmodel.Problem
+		status := SCREEN.source.read(state, false, stop, &draft, &problem)
+		appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
+		turn(r)
+		if status != .More {return testing.expect(t, status == .Published || status == .Unchanged)}
+	}
+	return testing.expect(t, false, "the private catalog read did not settle")
+}
+
+// A real Settings view reads Jobs with offline profile and worker inputs.
+@(private = "file")
+catalog_generation_settings :: proc(t: ^testing.T, r: ^Rig, runtime: ^appmodel.Desktop_Runtime, home: string, offer: jobs.Offer_View) -> bool {
+	store := settings.Store{
+		observe = proc(user: rawptr, home: string, out: ^screenprofiles.Observed) {out^ = {state = .Absent}},
+		legacy = proc(user: rawptr, home: string) -> bool {return false},
+		workers = proc(user: rawptr, home: string, session: ^webhost.Workers_Session) -> (ww.Snapshot, webhost.Workers_Fault) {
+			return {}, .Not_Running
+		},
+	}
+	reader, opened := settings.reader_open(store, home, context.allocator)
+	if !testing.expect(t, opened) {return false}
+	defer settings.reader_close(reader)
+	settings.reader_attach_local(reader, {runtime = runtime})
+	snapshot, draft, begun := appmodel.snapshot_begin(r.hub)
+	if !testing.expect(t, begun) {return false}
+	problem: appmodel.Problem
+	status := settings.reader_read(reader, false, nil, &draft, &problem)
+	appmodel.read_complete(r.hub, 1, snapshot, draft, status, problem)
+	if !testing.expect_value(t, status, appmodel.Read_Status.Published) {return false}
+	turn(r)
+	if !testing.expect(t, appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})) {return false}
+	return draw(t, r) && catalog_generation_click(t, r, settings.KIND_LOCAL_START, offer.serial)
 }
 
 // Keep these cases in the counted Workflows test. Each action goes through
@@ -5019,7 +5089,7 @@ catalog_generation_actions :: proc(t: ^testing.T) {
 			testing.expect(p.t, !p.in_commit && request == p.request)
 		},
 	}
-	hub, made_hub := appmodel.hub_create({home = home, desktop = &runtime}, {SCREEN.source}, context.allocator)
+	hub, made_hub := appmodel.hub_create({home = home, desktop = &runtime}, {SCREEN.source, settings.SCREEN.source}, context.allocator)
 	if !testing.expect(t, made_hub) {return}
 	defer appmodel.hub_destroy(hub)
 	state, opened := SCREEN.source.open(hub.env, context.allocator)
@@ -5071,19 +5141,79 @@ catalog_generation_actions :: proc(t: ^testing.T) {
 			testing.expect(p.t, p.cut == .Ordinary && !p.in_commit && admission.ticket == p.ticket && stop == p.stop)
 			return {state = .Refused}
 		}
-		if c.cut == .Settings {runtime.launch = nil}
 		key.stamp, key.section_generation, key.verb = p.stamp, u64(i+2), u8(Desktop_Verb.Preview_Run)
-		if !testing.expect_value(t, catalog_generation_post(t, hub, state, key, &stop, {}, &p.ticket), appmodel.Desktop_State.Pending) {return}
+		from_view := c.cut == .Settings
+		view_rig: Rig
+		defer if view_rig.sh != nil {appshell.shell_destroy(view_rig.sh)}
+		if from_view {
+			desk := appshell.Desk{
+				config = {title = "Noko", width = 1380, height = 840},
+				pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
+				author_panel = proc(user: rawptr, panel: appshell.Author_Panel, a: mem.Allocator) -> (string, bool) {
+					return "", panel.title == "Review local workflow launch" && panel.accept == "Authorize launch once"
+				},
+			}
+			sh, made := appshell.shell_create({SCREEN, settings.SCREEN}, hub, desk, context.allocator)
+			if !testing.expect(t, made) {return}
+			view_rig = {hub = hub, sh = sh}
+			hub.worker_selection = p.stamp
+			if !catalog_generation_read(t, &view_rig, state, &stop) || !draw(t, &view_rig) ||
+			   !catalog_generation_click(t, &view_rig, KIND_WORKFLOW, target) {return}
+			show, queued := appmodel.hub_begin_action(hub)
+			if !testing.expect(t, queued && show.verb == VERB_SHOW) {return}
+			appmodel.hub_finish_action(hub, show, SCREEN.source.act(state, show, &stop))
+			if !catalog_generation_read(t, &view_rig, state, &stop) || !draw(t, &view_rig) ||
+			   !catalog_generation_click(t, &view_rig, KIND_DESKTOP, u64(Desktop_Control.Open)) {return}
+			// Continue the same source cursor after driving the earlier cases directly.
+			state_of(&view_rig).catalog.generation = key.section_generation - 1
+			ordinary, before_reserve := runtime.launch, runtime.managed_before_reserve
+			wiring := [?]struct {managed, complete, ordinary, want: bool}{
+				{true, false, true, false},
+				{false, true, true, true},
+				{false, true, false, false},
+				{true, true, false, true},
+			}
+			for mode, i in wiring {
+				runtime.managed = mode.managed
+				runtime.managed_before_reserve = before_reserve if mode.complete else nil
+				runtime.launch = ordinary if mode.ordinary else nil
+				sh.dirty = true
+				if !draw(t, &view_rig) {return}
+				_, has_run := catalog_generation_target(&view_rig, KIND_DESKTOP, u64(Desktop_Control.Preview_Run))
+				testing.expectf(t, has_run == mode.want, "Workflows launch readiness case %d", i)
+				_, has_back := catalog_generation_target(&view_rig, KIND_DESKTOP, u64(Desktop_Control.Back))
+				testing.expect(t, has_back)
+			}
+			if !catalog_generation_click(t, &view_rig, KIND_DESKTOP, u64(Desktop_Control.Preview_Run)) {return}
+		}
+		if !testing.expect_value(t, catalog_generation_post(t, hub, state, key, &stop, {}, &p.ticket, from_view), appmodel.Desktop_State.Pending) {return}
 		testing.expect_value(t, p.previews, 1 if runtime.managed else 0)
 		key.verb = u8(Desktop_Verb.Authorize)
 		offer: jobs.Offer
 		if c.cut == .Settings {
 			view := jobs.offer_snapshot(&registry, key.stamp)
+			if !testing.expect(t, view.serial != 0 && view.key == key && p.launches == 0) {return}
+			turn(&view_rig)
+			if !catalog_generation_read(t, &view_rig, state, &stop) || !draw(t, &view_rig) {return}
+			_, has_authorize := catalog_generation_target(&view_rig, KIND_DESKTOP, u64(Desktop_Control.Authorize))
+			if !testing.expect(t, has_authorize && p.launches == 0) {return}
+			abandon := runtime.managed_abandon
+			runtime.managed_abandon = nil
+			if !catalog_generation_click(t, &view_rig, KIND_DESKTOP, u64(Desktop_Control.Authorize)) {return}
+			testing.expect_value(t, hub.queued, 0)
+			view_rig.sh.dirty = true
+			if !draw(t, &view_rig) {return}
+			_, has_authorize = catalog_generation_target(&view_rig, KIND_DESKTOP, u64(Desktop_Control.Authorize))
+			_, has_discard := catalog_generation_target(&view_rig, KIND_DESKTOP, u64(Desktop_Control.Discard))
+			testing.expect(t, !has_authorize && has_discard)
+			runtime.managed_abandon = abandon
+			if !catalog_generation_settings(t, &view_rig, &runtime, home, view) {return}
 			taken: bool
 			offer, taken = jobs.offer_take(&registry, view.serial, key)
 			if !testing.expect(t, taken) {return}
 		}
-		out := catalog_generation_post(t, hub, state, key, &stop, offer, &p.ticket)
+		out := catalog_generation_post(t, hub, state, key, &stop, offer, &p.ticket, from_view)
+		if from_view {turn(&view_rig)}
 		testing.expect_value(t, out, c.want)
 		testing.expect_value(t, [5]int{p.selects, p.commits, p.reserves, p.launches, p.abandons}, c.counts)
 		testing.expect(t, s.desktop.choice == {} && s.desktop.grant == nil && s.desktop.offer == 0)
