@@ -68,7 +68,11 @@ execute_locked :: proc(ctx: ^Context, plan: ^Plan, preview: ^Record, auth: Autho
 		prior = results
 	}
 	defer delete(prior, allocator)
-	if !files_ready(ctx, plan, auth) || !fresh(ctx, preview) || !cut(ctx, .Before_Consume, 0) {return {category = .Unsent, intent = preview.id}}
+	if !files_ready(ctx, plan, auth) {return {category = .Unsent, intent = preview.id}}
+	if !fresh(ctx, preview) {
+		return {category = .Denied if auth.access.family == .X else .Unsent, intent = preview.id}
+	}
+	if !cut(ctx, .Before_Consume, 0) {return {category = .Unsent, intent = preview.id}}
 	consumed := child(preview, .Consumed, 0, preview.tag)
 	consumed.launch = auth.launch
 	if record_create(ctx, record_leaf(preview.id, .Consumed), &consumed) != .Durable ||

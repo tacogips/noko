@@ -251,7 +251,7 @@ init_operation :: proc(op: ^Operation, env: ^Environment, command: Command, allo
 		return .Denied
 	}
 	op.expected_actor = identity.subject
-	if spec.actor_required(cmd.id) {
+	if cmd.verb != .Status && spec.actor_required(cmd.id) {
 		reader_right := right_of(.account_me)
 		op.actor, status = sa.bind(env.account, {profile = .X_Reader, origin = env.origin, credential = .Bearer,
 			account = cmd.reader_account, right = reader_right, grant = reader_right,
@@ -554,8 +554,17 @@ read_operation :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8) -> (int, so
 	op.main_lease, status = sa.lease(op.env.account, &op.main)
 	if status != .Ok {return 2, {category = .Denied}}
 	if !attach_credential(op, &op.wire) {return 2, {category = .Denied}}
-	result, _ := soc.read_pages(ctx, op.main_access, "", {1, op.wire.limits.body, 100, spec.MAX_CURSOR_BYTES},
+	validation := op.command.primary == spec.secondary_right(.Rules_Validate)
+	bounds := soc.Read_Bounds{1, op.wire.limits.body, 1 if validation else 100, spec.MAX_CURSOR_BYTES}
+	pages, items := soc.read_pages(ctx, op.main_access, "", bounds,
 		read_build, read_decode, op.allocator)
+	result := pages
+	if validation {
+		// The accepted page and its summary item are read evidence. A
+		// validation POST never confirms a mutation phase.
+		result.confirmed = 0
+		if pages.confirmed == 0 || items == 0 {return exit_code(result.category), result}
+	}
 	if result.category != .Complete && result.category != .Partial {return exit_code(result.category), result}
 	if len(op.projected) == 0 || len(op.projected) > len(out) {return 1, result}
 	result.written = copy(out, op.projected)
