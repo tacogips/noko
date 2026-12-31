@@ -131,6 +131,7 @@ types := [?]gql.Type_Def{
 
 	{name = "TaskConnection", kind = .Object, fields = connection_fields[:]},
 	{name = "PageInfo", kind = .Object, fields = page_info_fields[:]},
+	{name = "InstantRangeInput", kind = .Input_Object, inputs = instant_range_fields[:]},
 	{name = "ScopeInput", kind = .Input_Object, inputs = scope_fields[:]},
 	{name = "PageInput", kind = .Input_Object, inputs = page_fields[:]},
 	{name = "TaskStatus", kind = .Enum, values = statuses[:]},
@@ -146,6 +147,11 @@ connection_fields := [?]gql.Field_Def{
 page_info_fields := [?]gql.Field_Def{
 	{"resultCount", gql.ty_nn("Int")},
 	{"nextPageToken", gql.ty("String")},
+}
+@(private)
+instant_range_fields := [?]gql.Input_Field{
+	{name = "end", type = gql.ty("String")},
+	{name = "start", type = gql.ty("String")},
 }
 @(private)
 scope_fields := [?]gql.Input_Field{
@@ -213,5 +219,5 @@ query_roots := [?]gql.Root{
 	{"folder", id_args[:], gql.ty("Folder"), resolve_query},
 	{"attachments", attachment_args[:], gql.ty_nn_list_nn_items("Attachment"), resolve_query},
 	{"attachment", id_args[:], gql.ty("Attachment"), resolve_query},
-	{"attachmentDownload", download_args[:], gql.ty("DownloadedFile!"), resolve_query},
+	{"attachmentDownload", download_args[:], gql.ty_nn("DownloadedFile"), resolve_query},
 }

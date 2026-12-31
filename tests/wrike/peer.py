@@ -37,8 +37,8 @@ def entry(op, kind, name, *, items=None, pages=None, limit=1024 * 1024, sink=Non
     return right
 
 
-def row(name, **fields):
-    return {"id": name, "accountId": TENANT, **fields}
+def row(identifier, **fields):
+    return {"id": identifier, "accountId": TENANT, **fields}
 
 
 class Peer:

@@ -47,6 +47,10 @@ def main(binary):
                                      dates={"duration": 3}, parentIds=["F"])]}
         if path == "/api/v4/folders/F/tasks":
             assert query["pageSize"] in (["100"], ["1000"])
+            if mode["reply"] == "range":
+                assert not form and len(query["updatedDate"]) == 1
+                assert json.loads(query["updatedDate"][0]) == {"start": "2026-10-01T00:00:00Z",
+                                                              "end": "2026-10-31T23:59:59Z"}
             parent = "OTHER" if mode["reply"] == "wrong-folder" else "F"
             if query.get("nextPageToken") == ["page2"]:
                 return 200, {"data": [row("P2", title="second", parentIds=["F"])],
@@ -142,6 +146,12 @@ def main(binary):
         assert cli.wrike("query-file", query_file, *grants)["data"]["task"] == {"id": "T"}
 
         assert len(cli.op("tasks.list", "read", "--folder-id", "F")["data"]["tasks"]["nodes"]) == 2
+        mode["reply"] = "range"
+        ranged = cli.wrike("query", '{ tasks(scope: {folderId:"F"}, updatedDate: '
+                           '{start:"2026-10-01T00:00:00Z", end:"2026-10-31T23:59:59Z"}) { nodes { id } } }',
+                           "--account", "read", "--grant", "tasks.list")
+        assert ranged == {"data": {"tasks": {"nodes": [{"id": "T"}, {"id": "P2"}]}}}
+        mode["reply"] = "normal"
         page = cli.op("tasks.list", "read", "--folder-id", "F", "--page-size", "1000")["data"]["tasks"]
         assert len(page["nodes"]) == 1 and page["pageInfo"]["nextPageToken"] == "page2"
         for scenario in ("wrong-folder", "cursor-cycle"):

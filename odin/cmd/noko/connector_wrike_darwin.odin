@@ -222,6 +222,11 @@ connector_wrike_run :: proc(args: []string) -> (int, bool) {
 		valid := false
 		p, login, valid = wrike_login_args(posix.FD(root), &selection, a)
 		if !valid {return wrike_error("invalid account policy or login settings"), true}
+		if selection.seen[.Token_File] {
+			raw, read := wrike.read_input(posix.FD(root), selection.options[.Token_File], spec.MAX_TOKEN_RECORD, true, a)
+			if !read {return wrike_error("token record refused", 3), true}
+			login.token_record = string(raw)
+		}
 		login.policy = &p
 	}
 	defer {
@@ -390,15 +395,11 @@ wrike_login_args :: proc(root: posix.FD, s: ^spec.Selection, a: mem.Allocator) -
 	expected, joined := strings.concatenate({"https://", p.host, "/api/v4"}, a)
 	if joined != nil || base != "" && base != expected {return {}, {}, false}
 	if p.kind == .Token {
-		if s.seen[.Token_File] {
-			raw, read = wrike.read_input(root, s.options[.Token_File], spec.MAX_TOKEN_RECORD, true, a)
-			if !read {return {}, {}, false}
-			r.token_record = string(raw)
-		} else {
+		if !s.seen[.Token_File] {
 			r.token = s.options[.Access_Token]
 			if r.token == "" {r.token = wrike_setting("WRIKE_ACCESS_TOKEN", "WRIKE_GATEWAY_ACCESS_TOKEN", a)}
+			if r.token == "" {return {}, {}, false}
 		}
-		if r.token == "" && r.token_record == "" {return {}, {}, false}
 	} else {
 		if s.seen[.Token_File] || s.seen[.Access_Token] {return {}, {}, false}
 		port_text := wrike_setting("WRIKE_OAUTH_CALLBACK_PORT", "WRIKE_GATEWAY_OAUTH_CALLBACK_PORT", a)

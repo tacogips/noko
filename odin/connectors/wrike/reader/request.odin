@@ -73,8 +73,8 @@ build :: proc(r: Request, cursor: string, page_size: int, allocator: mem.Allocat
 		wire.put(&p, "/", resource, "/", r.target.id)
 		if r.op == .Attachments_Download {wire.put(&p, "/download")}
 	}
-	q, b: wire.Buffer
-	q.data.allocator, b.data.allocator = allocator, allocator
+	q: wire.Buffer
+	q.data.allocator = allocator
 	if page_size > 0 {
 		number: [12]u8
 		wire.pair(&q, "pageSize", strconv.write_int(number[:], i64(page_size), 10))
@@ -96,7 +96,14 @@ build :: proc(r: Request, cursor: string, page_size: int, allocator: mem.Allocat
 	}) {
 		if flag, set := param.value.?; set {wire.pair(&q, param.key, "true" if flag else "false")}
 	}
-	if f.start != "" {wire.pair(&b, "start", f.start)}
-	if f.end != "" {wire.pair(&b, "end", f.end)}
-	return string(p.data[:]), string(q.data[:]), string(b.data[:]), !p.failed && !q.failed && !b.failed
+	if f.start != "" || f.end != "" {
+		range_input := struct {
+			start: string `json:",omitempty"`,
+			end: string `json:",omitempty"`,
+		}{f.start, f.end}
+		encoded, err := json.marshal(range_input, {}, allocator)
+		if err != nil {return "", "", "", false}
+		wire.pair(&q, "updatedDate", string(encoded))
+	}
+	return string(p.data[:]), string(q.data[:]), "", !p.failed && !q.failed
 }

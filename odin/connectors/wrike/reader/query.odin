@@ -83,7 +83,8 @@ decode_request :: proc(op: spec.ID, args: gql.Value, tenant: string) -> (Request
 	r.filters = {
 		status = arg(args, "status").s, importance = arg(args, "importance").s,
 		title = arg(args, "title").s, permalink = arg(args, "permalink").s,
-		metadata = arg(args, "metadata").s, start = arg(args, "start").s, end = arg(args, "end").s,
+		metadata = arg(args, "metadata").s, start = arg(arg(args, "updatedDate"), "start").s,
+		end = arg(arg(args, "updatedDate"), "end").s,
 		created_date = arg(args, "createdDate").s, sub_tasks = boolean(args, "subTasks"),
 		descendants = boolean(args, "descendants"), deleted = boolean(args, "deleted"),
 		versions = boolean(args, "versions"), with_urls = boolean(args, "withUrls"),
