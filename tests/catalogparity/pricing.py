@@ -56,7 +56,7 @@ def sandbox(port=0):
                '(deny mach-lookup (global-name "com.apple.mDNSResponderHelper")) '
                '(deny mach-lookup (global-name "com.apple.networkd"))')
     if port:
-        profile += f' (allow network-outbound (remote tcp "127.0.0.1:{port}"))'
+        profile += f' (allow network-outbound (remote tcp "localhost:{port}"))'
     return [SANDBOX, "-p", profile]
 
 
