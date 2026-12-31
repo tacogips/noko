@@ -3,6 +3,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:sys/posix"
 import "core:time"
 import "../../../../odin/connectors/x"
 import spec "../../../../odin/connectors/x/spec"
@@ -24,7 +25,9 @@ digest_fixture_authorize :: proc(user: rawptr, check: x.Digest_Check) -> bool {
 
 // An external local-state consumer with a fixed, exact synthetic policy.
 // No auth store or transport is opened on this branch.
-digest_fixture :: proc(root: x.File_Root, argv: []string, raw: []u8, a: mem.Allocator) {
+digest_fixture :: proc(root: x.File_Root, argv: []string, raw: []u8, a: mem.Allocator,
+                       sink: ^os.File = nil) {
+	output := sink if sink != nil else os.stdout
 	if len(argv) < 4 || len(raw) == 0 {fail("expected fixture action, mode and digest arguments")}
 	right: spec.Right
 	switch argv[0] {
@@ -40,7 +43,7 @@ digest_fixture :: proc(root: x.File_Root, argv: []string, raw: []u8, a: mem.Allo
 	if argv[1] == "kv" {settings.backend, settings.scope = "kv", "x-fixture"}
 	cmd, parsed := x.parse_input(argv[2:], raw, a)
 	if !parsed {
-		fmt.println(2, "Invalid", 0, false)
+		fmt.fprintln(output, 2, "Invalid", 0, false)
 		return
 	}
 	input, valid := x.digest_input(string(raw), a)
@@ -57,7 +60,7 @@ digest_fixture :: proc(root: x.File_Root, argv: []string, raw: []u8, a: mem.Allo
 		expected: x.State_Target = x.State_File{"state.json"}
 		if argv[1] == "kv" {expected = x.KV_State{"kv", "x-digest", "x-fixture", "digest-state"}}
 		if !resolved || target != expected {
-			fmt.println(2, "Denied", 0, false)
+			fmt.fprintln(output, 2, "Denied", 0, false)
 			return
 		}
 		policy.path, policy.capability.target = backing, expected
@@ -92,6 +95,6 @@ digest_fixture :: proc(root: x.File_Root, argv: []string, raw: []u8, a: mem.Allo
 	case .Complete: code = 0
 	case .Invalid, .Denied: code = 2
 	}
-	fmt.println(code, result.category, result.confirmed, result.durable)
-	if n > 0 {fmt.println(string(out[:n]))}
+	fmt.fprintln(output, code, result.category, result.confirmed, result.durable)
+	if !fixture_write_output(posix.FD(os.fd(output)), out[:n]) {fail("fixture digest output")}
 }
