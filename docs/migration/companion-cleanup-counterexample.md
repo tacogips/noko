@@ -5,7 +5,7 @@
 current binding may remove it. Removal leaves scratch absent. Preservation
 leaves it equal to the input. Uncertainty and creator crash forfeit authority
 even if binding is current. See [design](standalone-companions.md)
-and [publication obligations](../../tests/standalone_companions/publication.md).
+and [publication obligations](https://github.com/tacogips/noko/blob/788ce386327507bcaefa5c25691be5d4f2ca5174/tests/standalone_companions/publication.md).
 
 **Decision.** Keep the failed positive gate open at Noko
 `331e1ea9e0eb84cf9b2a3622cf324e3ac3917a6c`. Escalate the inconsistent
@@ -32,7 +32,7 @@ owner 0, no foreign entry or rename, all attempt flags false. First retains
 ordinary admission and build A from state 1. The cleanup event's build is
 `none`. Only its input disagrees.
 
-In [publication.qnt](../../odin/companion/publication.qnt) lines 260–274,
+In [publication.qnt](https://github.com/tacogips/noko/blob/788ce386327507bcaefa5c25691be5d4f2ca5174/odin/companion/publication.qnt) lines 260–274,
 `a = attempt(1)` reads state 2. Partial is owned, refusal definite and
 bypass false. Removal is authorized. The spread changes only the next
 attempt. The separate `note` takes `a.scratch` from state 2. Through

@@ -350,5 +350,3 @@ finish_export :: proc(run: ^Effect_Run, length: int) -> ([]u8, Failure) {
 	if status != .Ok {return nil, effect_failure(status)}
 	return encode(true, run.allocator)
 }
-
-
