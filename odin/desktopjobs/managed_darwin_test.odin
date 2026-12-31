@@ -127,9 +127,9 @@ managed_jobs_refuse_missing_or_foreign_binding_before_sibling_resolution :: proc
 	supervisor: as.Supervisor
 	missing, opened := open_elected_managed(nil, &runtime, &supervisor, {}, context.allocator)
 	testing.expect(t, missing == nil && !opened && runtime.jobs == nil)
-	foreign := j.managed
-	foreign.session[0] ~= 1
-	table, bound := open_managed_pinned(j.home, {}, j.authority, foreign, context.allocator, {})
+	wrong_binding := j.managed
+	wrong_binding.session[0] ~= 1
+	table, bound := open_managed_pinned(j.home, {}, j.authority, wrong_binding, context.allocator, {})
 	testing.expect(t, table == nil && !bound && f.full_reads == 0)
 	f.drift_read = 1
 	table, bound = open_managed_pinned(j.home, {}, j.authority, j.managed, context.allocator, {})
@@ -154,11 +154,11 @@ managed_jobs_publish_only_a_matching_one_use_cursor :: proc(t: ^testing.T) {
 	managed_abandon(&j, catalog)
 	request, admitted := managed_select(&j, .Instance_Reload, f.stamp)
 	if !testing.expect(t, admitted) {return}
-	foreign := request
-	foreign.session[0] ~= 1
+	wrong_request := request
+	wrong_request.session[0] ~= 1
 	testing.expect(t, launch(&j, ad, nil).state == .Refused)
 	testing.expect(t, launch_managed(&j, ad, {}, nil).state == .Refused)
-	testing.expect(t, launch_managed(&j, ad, foreign, nil).state == .Refused)
+	testing.expect(t, launch_managed(&j, ad, wrong_request, nil).state == .Refused)
 	guard := j.managed.guard
 	j.managed.guard = nil
 	testing.expect(t, launch(&j, ad, nil).state == .Refused)
