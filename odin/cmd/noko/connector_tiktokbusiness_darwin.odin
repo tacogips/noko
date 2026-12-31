@@ -147,7 +147,8 @@ tiktokbusiness_display :: proc(n: int, result: fx.Outcome, out: []u8, closed: bo
 	case .Complete: return 0
 	case .Invalid: return tiktokbusiness_error(2)
 	case .Denied: return tiktokbusiness_error(3)
-	case .Partial, .Rejected, .Pending, .Unknown: return tiktokbusiness_error(4)
+	case .Rejected: return service_error("noko: tiktok-business: provider rejected the request\n", 4)
+	case .Partial, .Pending, .Unknown: return tiktokbusiness_error(4)
 	case .Unsent: return tiktokbusiness_error(1)
 	}
 	return tiktokbusiness_error(1)

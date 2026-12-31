@@ -100,7 +100,7 @@ Operands :: union {
 	Advertiser_List, Advertiser_Get, Campaigns, Adgroups, Ads, Report, Report_File,
 	Campaign_Update, Adgroup_Update, Ad_Update,
 }
-Diagnostic :: enum u8 {Ok, Operation, Target, Selection, Page, Report, File, Update}
+Diagnostic :: enum u8 {Invalid, Ok, Operation, Target, Selection, Page, Report, File, Update}
 
 decimal_id :: proc(s: string) -> bool {
 	if len(s) == 0 || len(s) > ID_LIMIT || s[0] < '1' || s[0] > '9' {return false}
