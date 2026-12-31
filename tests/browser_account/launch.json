@@ -480,7 +480,9 @@
     "tests/browser_account/replay/test_replay.py": {
       "replay": "tests/browser_account/replay.py"
     },
-    "tests/browser_account/test_gate.py": {},
+    "tests/browser_account/test_gate.py": {
+      "check_modes": "scripts/check_modes.py"
+    },
     "tests/device_approve/journey.py": {},
     "tests/local_web/browser_asset.py": {
       "browser_replay": "tests/local_web/browser_replay.py"
