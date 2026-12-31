@@ -4,6 +4,8 @@ package connector_google
 
 import "core:slice"
 import "core:strings"
+import ocr_policy "../documentocr/policy"
+import gcs "../gcsreader/spec"
 import service_policy "../googleservice/policy"
 
 Service :: enum u8 {
@@ -13,6 +15,8 @@ Service :: enum u8 {
 	Drive,
 	Calendar,
 	Google_Service,
+	Document_OCR,
+	Storage,
 }
 
 Access :: enum u8 {
@@ -102,6 +106,8 @@ SERVICE_NAMES := [Service]string {
 	.Drive    = "drive",
 	.Calendar = "calendar",
 	.Google_Service = "google-service",
+	.Document_OCR = "google-document-ocr",
+	.Storage = "google-storage",
 }
 
 @(private)
@@ -120,6 +126,11 @@ ACCESS_NAMES := [Access]string {
 cloud_reader := [?]string{service_policy.READ_SCOPE}
 @(private)
 cloud_effect := [?]string{service_policy.WRITE_SCOPE}
+
+@(private)
+ocr_scope := [?]string{ocr_policy.CLOUD_SCOPE}
+@(private)
+storage_scope := [?]string{gcs.SCOPE}
 
 // The scopes that Google is asked for. False for a pair without a row.
 scopes_for :: proc(n: Need) -> ([]string, bool) {
@@ -147,6 +158,10 @@ scopes_for :: proc(n: Need) -> ([]string, bool) {
 		case .Reader: return drive_reader[:], true
 		case .Writer: return drive_writer[:], true
 		}
+	case .Document_OCR:
+		if n.access == .Reader || n.access == .Writer || n.access == .Deleter {return ocr_scope[:], true}
+	case .Storage:
+		if n.access == .Reader {return storage_scope[:], true}
 	case .Google_Service:
 		#partial switch n.access {
 		case .Reader: return cloud_reader[:], true
@@ -167,7 +182,7 @@ need_parse :: proc(text: string) -> (Need, bool) {
 	if colon := strings.index_byte(text, ':'); colon >= 0 {name, role = text[:colon], text[colon + 1:]}
 	for service_name, service in SERVICE_NAMES {
 		if service_name != name {continue}
-		if service == .Google_Service && strings.index_byte(text, ':') < 0 {return {}, false}
+		if (service == .Google_Service || is_policy_service(service)) && strings.index_byte(text, ':') < 0 {return {}, false}
 		for access_name, access in ACCESS_NAMES {
 			if access_name != role {continue}
 			n := Need{service, access}
@@ -249,7 +264,7 @@ all_held :: proc(held, wanted: []string) -> bool {
 // What a token with these scopes can do. Permission to write stays the
 // connector's own check.
 allows :: proc(granted: string, n: Need) -> bool {
-	if n.service == .Google_Service {return false}
+	if n.service == .Google_Service || is_policy_service(n.service) {return false}
 	wanted, ok := scopes_for(n)
 	if !ok {return false}
 	for scope in wanted {
@@ -276,6 +291,7 @@ union_scopes :: proc(held: string, needs: []Need, allocator := context.allocator
 		rest = rest[end + 1:]
 	}
 	for need in needs {
+		if is_policy_service(need.service) {return "", false}
 		wanted, ok := scopes_for(need)
 		if !ok {return "", false}
 		for scope in wanted {

@@ -12,6 +12,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import auth "../auth"
+import bound_policy "../documentocr/policy"
 import secret "../secret"
 import transport "../transport"
 
@@ -81,6 +82,8 @@ Post_Result :: struct {
 
 // Borrowed pointers only; one thread.
 Env :: struct {
+	policy_owner: bound_policy.Owner,
+	login_policy: ^bound_policy.Policy,
 	store:  ^auth.Store,
 	client: ^transport.Client,
 	cancel: ^transport.Cancel, // may be nil
@@ -142,6 +145,7 @@ Sign_In :: struct {
 	seen:           Seen, // scopes owned
 	requested:      string, // owned
 	profile:        string, // static role spelling
+	bound_policy:   ^bound_policy.Policy,
 	expected:       [len(ALL_NEEDS)]Need,
 	expected_count: int,
 	listener:       Listener,
@@ -305,7 +309,31 @@ signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
 	if o.config == nil {return .No_Client}
 	read: bool
 	existing: string
-	s.seen, read = read_seen(env, o.account, &existing)
+	if len(o.needs) == 1 && is_policy_service(o.needs[0].service) {
+		approved := env.login_policy
+		s.profile = policy_subject(o.needs[0])
+		if approved == nil || s.profile == "" || !o.no_browser ||
+		   approved.account != o.account || approved.owner != env.policy_owner ||
+		   approved.client != o.config.client_id || bound_policy.subject_for(approved^) != s.profile ||
+		   approved.canonical == "" {return .Scope_Missing}
+		s.bound_policy = approved
+		sum, st := auth.inspect(env.store, SERVICE, o.account, include_policy = true)
+		defer auth.summary_destroy(&sum)
+		if st != .Absent {
+			if st != .Ok || sum.subject != s.profile || sum.policy == "" || sum.login == {} {return .Scope_Missing}
+			s.seen = {state = sum.state, generation = sum.generation, login = sum.login}
+			existing = sum.subject
+		}
+		scope, _ := scopes_for(o.needs[0])
+		requested, err := strings.clone(scope[0])
+		if err != nil {return .Memory}
+		s.requested = requested
+		expect_need(s, o.needs[0])
+		read = true
+	} else {
+		for n in o.needs {if is_policy_service(n.service) {return .Scope_Missing}}
+		s.seen, read = read_seen(env, o.account, &existing)
+	}
 	if !read {return .Store_Failed}
 	for n in o.needs {
 		if n.service != .Google_Service {continue}
@@ -315,7 +343,7 @@ signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
 		}
 	}
 	if s.seen.state != .Absent && s.profile != existing {return .Scope_Missing}
-	if !plan_request(s, o.needs) {return .Memory}
+	if s.bound_policy == nil && !plan_request(s, o.needs) {return .Memory}
 
 	bound, listening := listener_open(&s.listener, o.config.port)
 	if !listening {return .Listen_Failed}
@@ -495,6 +523,10 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 		tokens_destroy(&s.tokens)
 		return .Nothing_Granted
 	}
+	if s.bound_policy != nil && !verify_policy_identity(s.env, s.bound_policy^, s.tokens.access, s.tokens.scopes) {
+		tokens_destroy(&s.tokens)
+		return .Bad_Response
+	}
 	sorted, ok := union_scopes(s.tokens.scopes, nil)
 	if !ok {
 		tokens_destroy(&s.tokens)
@@ -582,6 +614,7 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 		refresh_key    = s.tokens.refresh_key,
 		client_private = config.client_private,
 		expires_at     = s.expires_at,
+		policy         = s.bound_policy.canonical if s.bound_policy != nil else "",
 	}
 	// Built before the record is written, so that a shortage of memory keeps the
 	// earlier sign-in and a saved sign-in is always reported whole.
@@ -598,7 +631,13 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 		generation, st := auth.put(env.store, SERVICE, s.account, grant, observed = observed)
 		#partial switch st {
 		case .Ok:
-			if s.profile != "" {
+			if s.bound_policy != nil {
+				current, checked := auth.inspect_indexed(env.store, SERVICE, s.account, s.profile)
+				defer auth.summary_destroy(&current)
+				if checked != .Ok || current.state != .Active || current.generation != generation ||
+				   current.login == {} || current.subject != s.profile || current.policy != grant.policy ||
+				   current.scopes != scopes {return .Changed}
+			} else if s.profile != "" {
 				profile: string
 				current, read := read_seen(env, s.account, &profile)
 				defer delete(current.scopes)
@@ -609,6 +648,7 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 			published = true
 			return len(out.missing) > 0 ? .Partial : .Ok
 		case .Conflict:
+			if s.bound_policy != nil {return .Changed}
 			now, read := read_seen(env, s.account)
 			if !read {return .Unsaved}
 			defer delete(now.scopes)
@@ -658,7 +698,20 @@ refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth
 	env.detail, env.code = .Ok, .None
 	exact_scope := env.exact_refresh_scope
 	if exact_scope != "" && exact_scope != g.scopes {return .Failed}
-	if strings.has_prefix(g.subject, "google-service:") {
+	approved: bound_policy.Policy
+	policy_memory: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&policy_memory)
+	defer mem.dynamic_arena_destroy(&policy_memory)
+	if g.policy != "" {
+		decoded, ok := bound_policy.decode(g.policy, env.policy_owner, mem.dynamic_arena_allocator(&policy_memory))
+		need, valid := need_parse(g.subject)
+		if !ok || !valid || decoded.canonical != g.policy || decoded.client != g.client_id ||
+		   bound_policy.subject_for(decoded) != g.subject || policy_scope(need) != g.scopes {
+			env.detail = .Bad_Response
+			return .Failed
+		}
+		approved, exact_scope = decoded, g.scopes
+	} else if strings.has_prefix(g.subject, "google-service:") {
 		if _, valid := profile_need(g.subject, g.scopes); !valid {
 			env.detail = .Bad_Response
 			return .Failed
@@ -708,6 +761,10 @@ refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth
 	expires_at, timed := expiry_after(now, tokens.expires_in)
 	if !timed {
 		env.detail = .Bad_Response // the record is left as it is
+		return .Failed
+	}
+	if g.policy != "" && !verify_policy_identity(env, approved, tokens.access, exact_scope) {
+		env.detail = .Bad_Response
 		return .Failed
 	}
 	out.access, tokens.access = tokens.access, nil

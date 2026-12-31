@@ -25,6 +25,7 @@ Request :: struct {
 	needs:       [MAX_SERVICES]Need,
 	need_count:  int,
 	client_file: string,
+	policy_file: string,
 	no_browser:  bool,
 	timeout:     int, // seconds
 }
@@ -41,6 +42,8 @@ SERVICE: gmail, docs, sheets, drive, calendar.
 ACCESS: reader (default), writer, draft, sender, threads, message-box.
 Google Service setup: pass an explicit --account and --no-browser with one
 --service google-service:reader, :writer, :deleter, or :admin.
+Document OCR and Google Storage require an explicit role and --policy FILE at login.
+Use the same --service and --account for bound status, refresh, logout and revoke.
 Complete sign-in in the running command. The default is 300 seconds
 (--timeout accepts 1-600). If it expires, rerun login and use the fresh link.
 Never paste a callback URL.
@@ -54,6 +57,7 @@ Option :: enum u8 {
 	No_Browser,
 	Timeout,
 	Confirm,
+	Policy_File,
 }
 
 @(private)
@@ -64,15 +68,16 @@ OPTION_NAMES := [Option]string {
 	.No_Browser  = "--no-browser",
 	.Timeout     = "--timeout",
 	.Confirm     = "--confirm-account",
+	.Policy_File = "--policy",
 }
 
 @(private)
 allowed_options :: proc(v: Verb) -> bit_set[Option] {
 	switch v {
-	case .Login:    return {.Account, .Service, .Client_File, .No_Browser, .Timeout}
+	case .Login:    return {.Account, .Service, .Client_File, .No_Browser, .Timeout, .Policy_File}
 	case .Status, .Refresh, .Logout:
-		return {.Account}
-	case .Revoke:   return {.Account, .Confirm}
+		return {.Account, .Service}
+	case .Revoke:   return {.Account, .Confirm, .Service}
 	case .Help, .Accounts:
 	}
 	return {}
@@ -131,6 +136,8 @@ cli_parse :: proc(args: []string) -> (r: Request, ok: bool) {
 			r.need_count += 1
 		case .Client_File:
 			r.client_file = value
+		case .Policy_File:
+			r.policy_file = value
 		case .Timeout:
 			for c in value {
 				if c < '0' || c > '9' {return r, false}
@@ -143,11 +150,17 @@ cli_parse :: proc(args: []string) -> (r: Request, ok: bool) {
 		case .No_Browser:
 		}
 	}
+	bound := false
 	for need in r.needs[:r.need_count] {
+		if is_policy_service(need.service) {bound = true}
 		if need.service == .Google_Service && (.Account not_in seen || r.need_count != 1 || !r.no_browser) {
 			return r, false
 		}
 	}
+	if bound {
+		if r.need_count != 1 || .Account not_in seen ||
+		   r.verb == .Login && (!r.no_browser || r.policy_file == "") {return r, false}
+	} else if r.policy_file != "" || r.verb != .Login && r.need_count != 0 {return r, false}
 	if r.verb == .Revoke && (.Account not_in seen || confirm != r.account) {return r, false}
 	return r, true
 }
@@ -238,6 +251,9 @@ write_needs_list :: proc(out: ^strings.Builder, needs: []Need) -> bool {
 @(private)
 write_services :: proc(out: ^strings.Builder, scopes: string, subject := "") -> bool {
 	if need, ok := profile_need(subject, scopes); ok {return write_needs_list(out, {need})}
+	if need, ok := need_parse(subject); ok && is_policy_service(need.service) && scopes == policy_scope(need) {
+		return write_needs_list(out, {need})
+	}
 	held: [len(ALL_NEEDS)]Need
 	n := 0
 	for need in ALL_NEEDS {
@@ -270,6 +286,10 @@ account_line :: proc(out: ^strings.Builder, status, account, scopes: string, mis
 	write_json_string(out, status) or_return
 	append_text(out, `,"account":`) or_return
 	write_json_string(out, account) or_return
+	if need, ok := need_parse(subject); ok && is_policy_service(need.service) {
+		append_text(out, `,"role":`) or_return
+		write_json_string(out, subject) or_return
+	}
 	append_text(out, `,"services":`) or_return
 	write_services(out, scopes, subject) or_return
 	append_text(out, `,"missing":`) or_return
@@ -351,6 +371,8 @@ accounts_line :: proc(env: ^Env, out: ^strings.Builder, names: []string) -> bool
 // config is needed for Login only.
 cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strings.Builder) -> int {
 	needs := r.needs[:r.need_count]
+	bound := r.need_count == 1 && is_policy_service(r.needs[0].service)
+	if bound && r.verb != .Login {return policy_lifecycle(env, r, out, err)}
 	switch r.verb {
 	case .Help:
 		start := len(out.buf)
@@ -364,7 +386,7 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 		defer result_destroy(&result)
 		st := sign_in(env, {account = r.account, needs = needs, config = config, no_browser = r.no_browser, timeout = time.Duration(r.timeout) * time.Second}, &result)
 		if st != .Ok && st != .Partial {return report(err, st, r.account, needs, env.unidentified)}
-		written := write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at, profile_subject(r.needs[0].access) if r.need_count == 1 && r.needs[0].service == .Google_Service else "")
+		written := write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at, profile_subject(r.needs[0].access) if r.need_count == 1 && r.needs[0].service == .Google_Service else policy_subject(r.needs[0]) if bound else "")
 		if st == .Partial {
 			text := strings.builder_make(context.temp_allocator)
 			message(&text, st, r.account, result.missing)

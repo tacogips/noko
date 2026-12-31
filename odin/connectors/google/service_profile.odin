@@ -87,3 +87,24 @@ service_subject :: proc(role: service_spec.Role) -> string {
 	}
 	return ""
 }
+
+is_policy_service :: proc "contextless" (service: Service) -> bool {
+	return service == .Document_OCR || service == .Storage
+}
+
+policy_subject :: proc "contextless" (need: Need) -> string {
+	if need.service == .Storage && need.access == .Reader {return "google-storage:reader"}
+	if need.service != .Document_OCR {return ""}
+	#partial switch need.access {
+	case .Reader: return "google-document-ocr:reader"
+	case .Writer: return "google-document-ocr:writer"
+	case .Deleter: return "google-document-ocr:deleter"
+	}
+	return ""
+}
+
+policy_scope :: proc(need: Need) -> string {
+	if policy_subject(need) == "" {return ""}
+	scopes, valid := scopes_for(need)
+	return scopes[0] if valid else ""
+}
