@@ -148,6 +148,9 @@ calendar_review_visit :: proc(ctx: rawptr, preview: rh.Native_Connector_Preview,
 
 @(private)
 calendar_review_at :: proc(home: string, v: fp.Calendar_View, preview: rh.Native_Connector_Preview) -> int {
+	if !calendar_preview_shape(preview) || !fp.calendar_view_valid(v) {
+		return calendar_workflow_error("Snapshot refused.", 3)
+	}
 	a: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&a)
 	defer mem.dynamic_arena_destroy(&a)

@@ -31,11 +31,12 @@ schema_calendar :: proc(s: ^Schema, obj: u32) -> bool {
 	f, operands: Fields
 	if !fields(s, obj, {"op", "version", "account", "operands"}, 4, &f) ||
 	   !positive(s, f.values[1], cal.VERSION) || !literal_text(s, f.values[2], 64) ||
-	   !fields(s, f.values[3], slice.enumerated_array(&cal.NAMES), 0, &operands) {return false}
+	   !fields(s, f.values[3], slice.enumerated_array(&cal.NAMES)[1:], 0, &operands) {return false}
 	v := Calendar_View{version = cal.VERSION, account = decoded(s, f.values[2])}
 	v.selection.id = calendar_operation(decoded(s, f.values[0]))
 	for _, key in cal.NAMES {
-		token := operands.values[int(key)]
+		if key == .Invalid {continue}
+		token := operands.values[int(key) - 1]
 		if token == 0 {continue}
 		if !literal_text(s, token, cal.MAX_BODY if key == .Body else cal.MAX_URL) {return false}
 		v.selection.args[key] = decoded(s, token)
@@ -52,6 +53,7 @@ lower_native_calendar :: proc(s: ^Schema, obj: u32) -> Native_Operands {
 	}
 	operands := lookup_member(s, obj, "operands")
 	for name, i in cal.NAMES {
+		if i == .Invalid {continue}
 		if token := lookup_member(s, operands, name); token != 0 {
 			record.args[i] = token_span(s.tape[token])
 		}

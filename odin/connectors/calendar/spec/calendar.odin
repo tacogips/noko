@@ -12,7 +12,7 @@ MAX_URL :: 8192
 MAX_BODY :: 65536
 
 ID :: enum u8 {Invalid, Calendars, Events, Event, Free_Busy, Create, Update, Delete, Raw_Read, Raw_Write, Raw_Delete}
-Option :: enum u8 {Calendar, Event, Body, Method, Path, Access}
+Option :: enum u8 {Invalid, Calendar, Event, Body, Method, Path, Access}
 Role :: enum u8 {Invalid, Reader, Writer}
 Effect :: enum u8 {Invalid, Read, Write, Delete}
 
@@ -24,7 +24,7 @@ Row :: struct {
 }
 
 @(rodata)
-NAMES := [Option]string{.Calendar = "calendar", .Event = "id", .Body = "body", .Method = "method", .Path = "path", .Access = "access"}
+NAMES := [Option]string{.Invalid = "", .Calendar = "calendar", .Event = "id", .Body = "body", .Method = "method", .Path = "path", .Access = "access"}
 
 @(private, rodata)
 ROWS := #partial [ID]Row{
@@ -95,6 +95,7 @@ raw_path_valid :: proc(given: string, suffix_bytes: int) -> bool {
 	n := len(BASE) + suffix_bytes
 	for {
 		segment, slash, rest := strings.partition(path, "/")
+		if n == len(BASE) + suffix_bytes && strings.index_byte(segment, ':') >= 0 {return false}
 		size := segment_size(segment)
 		if size == 0 {return false}
 		n += size + len(slash)

@@ -284,12 +284,45 @@ review_receipt_tag :: proc(s: ^Review_Store, claim: ^Calendar_Claim, data: ^revi
 @(private)
 review_receipt_valid :: proc(r: review.Receipt) -> bool {
 	switch r.state {
-	case .Applied: return r.result != {} && r.bytes != 0 && r.bytes <= CHANGE_LIMIT && r.count == 1
+	case .Applied:
+		if r.result == {} || r.bytes == 0 || r.bytes > CHANGE_LIMIT || r.count != 1 {return false}
+		padding := false
+		for c in r.id {
+			if c == 0 {
+				padding = true
+				continue
+			}
+			if padding || !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+				return false
+			}
+		}
+		return true
 	case .Rejected, .Not_Sent, .Unknown: return r.result == {} && r.bytes == 0 && r.count == 0 && r.id == {}
 	case .Accepted_Unread: return r.result == {} && r.bytes == 0 && r.count == 1 && r.id == {}
 	case .Unavailable, .Ready, .Expired, .Pending, .Partial: return false
 	}
 	return false
+}
+
+@(private)
+review_read_receipt :: proc(s: ^Review_Store, p: ^Review_Plan, claim: ^Calendar_Claim) -> (review.Receipt, bool) {
+	leaf: Review_Leaf
+	record: Calendar_Receipt
+	if !files.read(s.dir, review_leaf(p.id, ".receipt", &leaf), (cast(^[size_of(record)]u8)&record)[:]) ||
+	   !review_receipt_valid(record.data) || !review_equal(record.tag, review_receipt_tag(s, claim, &record.data)) {
+		return {}, false
+	}
+	return record.data, true
+}
+
+// Check only a result the host already has. The receipt cannot supply the
+// result bytes or authorize a new submission.
+review_result_matches :: proc(s: ^Review_Store, p: ^Review_Plan, physical: review.Physical, output: []u8) -> bool {
+	claim, ok := review_claim_load(s, p)
+	if !ok || claim.physical != physical {return false}
+	receipt, authenticated := review_read_receipt(s, p, &claim)
+	return authenticated && receipt.state == .Applied && u64(receipt.bytes) == u64(len(output)) &&
+	       review_equal(receipt.result, saved_bytes_digest(output))
 }
 
 review_finish :: proc(s: ^Review_Store, p: ^Review_Plan, physical: review.Physical, data: review.Receipt) -> bool {
@@ -298,7 +331,9 @@ review_finish :: proc(s: ^Review_Store, p: ^Review_Plan, physical: review.Physic
 	record := Calendar_Receipt{data = data}
 	record.tag = review_receipt_tag(s, &claim, &record.data)
 	leaf: Review_Leaf
-	return files.publish(s.dir, review_leaf(p.id, ".receipt", &leaf), (cast(^[size_of(record)]u8)&record)[:])
+	if !files.publish(s.dir, review_leaf(p.id, ".receipt", &leaf), (cast(^[size_of(record)]u8)&record)[:]) {return false}
+	checked, authenticated := review_read_receipt(s, p, &claim)
+	return authenticated && checked == data
 }
 
 review_status :: proc(s: ^Review_Store, p: ^Review_Plan, now: i64) -> (review.State, review.Receipt) {
@@ -306,13 +341,9 @@ review_status :: proc(s: ^Review_Store, p: ^Review_Plan, now: i64) -> (review.St
 	if !review_unused(s, p) {
 		claim, valid := review_claim_load(s, p)
 		if !valid || !review_discard_body(s, p) {return .Unknown, {}}
-		leaf: Review_Leaf
-		record: Calendar_Receipt
-		if !files.read(s.dir, review_leaf(p.id, ".receipt", &leaf), (cast(^[size_of(record)]u8)&record)[:]) ||
-		   !review_receipt_valid(record.data) || !review_equal(record.tag, review_receipt_tag(s, &claim, &record.data)) {
-			return .Unknown, {}
-		}
-		return record.data.state, record.data
+		record, authenticated := review_read_receipt(s, p, &claim)
+		if !authenticated {return .Unknown, {}}
+		return record.state, record
 	}
 	if now >= i64(p.expires) && review_discard_body(s, p) {return .Expired, {}}
 	if review_current(p, now) {
@@ -336,8 +367,6 @@ review_recovery_valid :: proc(s: ^Review_Store, p: ^Review_Plan) -> bool {
 	leaf: Review_Leaf
 	name := review_leaf(p.id, ".receipt", &leaf)
 	if review_absent(s.dir, name) {return true}
-	record: Calendar_Receipt
-	return files.read(s.dir, name, (cast(^[size_of(record)]u8)&record)[:]) &&
-	       review_receipt_valid(record.data) &&
-	       review_equal(record.tag, review_receipt_tag(s, &claim, &record.data))
+	_, authenticated := review_read_receipt(s, p, &claim)
+	return authenticated
 }

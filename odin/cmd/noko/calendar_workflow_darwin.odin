@@ -51,11 +51,16 @@ calendar_summary_valid :: proc(v: fp.Calendar_View, s: auth.Summary) -> bool {
 }
 
 @(private)
+calendar_preview_shape :: proc(preview: rh.Native_Connector_Preview) -> bool {
+	return rh.catalog_coord_valid(preview.snapshot) && rh.catalog_id_valid(preview.step) &&
+	       preview.source != {} && preview.instance != {}
+}
+
+@(private)
 calendar_subject :: proc(v: fp.Calendar_View, preview_: rh.Native_Connector_Preview, request, binding: review.Digest) -> review.Subject {
 	preview := preview_
 	coord := preview.snapshot
-	if !rh.catalog_coord_valid(coord) || !rh.catalog_id_valid(preview.step) || preview.source == {} ||
-	   preview.instance == {} || binding == {} || request == {} {return {}}
+	if !calendar_preview_shape(preview) || binding == {} || request == {} {return {}}
 	seq := u64be(coord.sequence)
 	seal := calendar_commitment("noko/productivity/calendar/preview/v1", coord.id, preview.step,
 		string(preview.snapshot.authority[:]), string((cast(^[8]u8)&seq)[:]), string(preview.source[:]), string(preview.instance[:]))
@@ -93,7 +98,7 @@ calendar_workflow_bind :: proc(v: fp.Calendar_View, g: ^rh.Calendar_Grant, previ
 
 @(private)
 calendar_bind_at :: proc(home: string, v: fp.Calendar_View, g: ^rh.Calendar_Grant, preview: rh.Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
-	if !rh.calendar_matches(g, v) {return {}, false}
+	if !calendar_preview_shape(preview) || !rh.calendar_matches(g, v) {return {}, false}
 	if _, valid := cal.saved_registry(v.selection); !valid {return {}, false}
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)
@@ -336,7 +341,9 @@ calendar_dispatch_at :: proc(home: string, d: ^rh.Native_Dispatch, dst: []u8, a:
 		case result.http >= 300:
 			receipt.state = .Rejected
 		}
-		if !cal.review_finish(&reviews, &p, physical, receipt) || !cal.review_close(&reviews) {return 0, .Lost}
+		if !cal.review_finish(&reviews, &p, physical, receipt) ||
+		   receipt.state == .Applied && !cal.review_result_matches(&reviews, &p, physical, out[:]) ||
+		   !cal.review_close(&reviews) {return 0, .Lost}
 		if receipt.state == .Unknown || receipt.state == .Accepted_Unread {return 0, .Lost}
 	}
 	root_live := gmail_workflow_store_live(&store, home)
