@@ -481,20 +481,109 @@ path for fixtures.
 4. Service owner implements webcli option, webhost cancellation handoff,
    isolated factory, graphql_value and mount/close in cmd/noko. Use the
    shared view and query API. Never import provider drivers into transport.
-5. Discovery owner adds `noko.ai.subscription-usage` with Reads_Profile,
-   Reads_Local, Launches, explicit launch grant, Json, correct limits and
-   help-only offline alternative. Document the service mode in serve help.
-   Keep `noko.ai.quota` ordinal 72, None grant and its offline group intact.
-   Append after all 181 existing positions. Operation.Connector is a shared
-   kind at 159. Bound its dynamic range to the 22
-   connector entries in count/at, then project the new distinct operation
-   at 181. Preserve document projections, Entry.index, existing lookup,
-   rendering, root aliases and all prior oracle rows. Extend strict Odin,
-   Python and discovery model expectations additively with the new tail.
+5. Discovery owner supplies the independent typed query projection, renderer,
+   help text and package tests below. CLI and service owners wire the help
+   paths once. Discovery metadata confers no authority.
 6. Independent integration owns private bridge fixtures, importing harness,
    CLI/HTTP comparisons, negative controls and evidence. Coordinate shared
    registration files once. Keep existing validation and scheduling tools,
    vendor pins, proof inputs and baseline expectations intact.
+
+### Independent subscription query discovery
+
+Freeze both integrated catalogs. Core `operator.count()` stays 181,
+`at(181)` fails, and 159..180 remain the 22 Google Service rows.
+Keep `noko.ai.quota` at 72 in .Quota with .None and its stdin contract.
+The separate `service_count()` stays 36. Relative `service_at(0..35)`
+retains absolute Entry.index 181..216 in Wrike 12, Resend 16, OCR 8
+order. Preserve Operation, Group, connector ranges, document projections,
+all lookups, root aliases, guide bytes, legacy help and both service help
+forms byte for byte. Neither catalog gains a row. Allocate no global
+ordinal, including 217. Keep the productivity operation listings separate.
+
+In `odin/operator/query_routes.odin` define a pure, allocation-free API
+with no new imports. Use a separate `Query_ID :: enum u8 {Invalid,
+Subscription_Usage}` and `Query_Group :: enum u8 {Invalid,
+Subscription_Queries}`. A comparable Query_Entry has key Query_ID, group
+Query_Group, id string, effect Effects, grant Grant, result Result and
+string fields label, syntax, example, effect_in, condition, offline and
+limit. It has no Operation or Entry.index. One private literal row owns
+the static strings for the program lifetime.
+
+* `query_count() -> int` returns 1. `query_at(i: int) -> (Query_Entry, bool)`
+  accepts only relative position 0. `query_by_id(key: Query_ID)` and
+  `query_lookup(id: string)` return the same pair for .Subscription_Usage
+  and exact bytes `noko.ai.subscription-usage` respectively. Every miss
+  returns an empty value and false. Never cast a position to a key.
+* Use .Subscription_Queries, label `read subscription usage as JSON`,
+  exactly {.Reads_Profile, .Reads_Local, .Launches}, .Launch and .Json.
+  Use the full CLI synopsis above and the Muse CLI example below.
+  The grant is specific to the inherited pipe. Generic AI launch flags
+  never suffice. Use these literal field values in the indicated order.
+
+  | Field | Value |
+  | --- | --- |
+  | effect_in | `reads profile and local files and launches one authorized bridge` |
+  | condition | `--quota-grant-fd N (3..2147483647) requires a matching inherited private pipe grant. For isolated service mode see noko serve --help --quota` |
+  | offline | `noko ai subscription-usage --help` |
+  | limit | `grant 65536 bytes in 1000 ms, attempt up to 10000 ms subject to earlier deadlines, max age 300000 ms, sample 4096 bytes, value 8192 bytes, output 1000 ms` |
+* `render_query(key: Query_ID, storage: []u8) -> ([]u8, bool)` emits
+  one LF-terminated block using the existing two-space ID/label layout
+  and field spacing, in order syntax, example, effect, auth, offline,
+  limit. Include the serve pointer in auth. Use Writer and field directly.
+  `render_queries(storage: []u8) -> ([]u8, bool)` emits exactly
+  `Subscription queries:\n` followed by that block once. Size before
+  writing. Success borrows caller storage until reuse. Invalid key or
+  insufficient space returns nil, false with no partial output.
+
+The CLI owner routes exact `noko ai --help --queries` to render_queries
+and solitary `-h` or `--help` on `noko ai subscription-usage` to
+render_query(.Subscription_Usage) before generic AI handling. Advertise
+both paths in new AI guide material alongside the shipped examples.
+The service owner supplies exact `noko serve --help --quota` before the
+generic help shortcut, describing the serve synopsis above, dedicated
+grant, partition and exclusions. These additional help forms are complete
+argv matches. Reject repeats or extra operands on these forms with usage
+2 before fallback. Keep plain AI, serve and guide responses unchanged.
+Help exits 0 with stdout only on successful delivery. Apply the bounded
+sink failure rules above. No handler may inspect a profile, consume stdin
+or a grant, acquire a sample, bind a listener or dispatch work for help.
+
+### Independent discovery probes
+
+Item 6 owns both new consumers. Pin expected fields and output bytes by
+hand independently of the production table and renderer.
+
+* `tests/quotaquery/consumer` imports operator and the CLI owner's pure
+  parser externally. Assert both
+  group and key, all fields, exact equality through all three accesses,
+  and example acceptance by the production leaf parser without execution.
+  Reject positions −1, 1, 72, 181, 216, 217 and max(int), zero and
+  unknown keys, empty, unqualified, case-folded, padded, prefix, suffix
+  and embedded-NUL IDs. Require all 181 core and 36 service IDs to miss
+  query lookup and the query ID to miss both old lookups and renderers.
+  Check both new renderers with empty, one-short, exact and larger guarded
+  buffers, bad keys, returned lengths, unchanged guards and no published
+  prefix. Require exactly one ID and no duplicate registration.
+* `tests/quotaquery/discovery.py BIN` drives the shipped CLI in the private
+  harness below. Compare literal listing, both leaf aliases and serve
+  supplement, including final LF, status and empty stderr. Strip only the
+  group heading and require equality with leaf help. Check duplicate,
+  mixed grant and trailing argument refusals with empty stdout. Hold stdin
+  and a synthetic grant pipe open, check unread sentinels, zero dispatches,
+  no listener and untouched HOME. Compare historical root aliases, AI,
+  offline quota, serve, guides and service family and operation pages
+  against frozen bytes. Require exactly 181 distinct root IDs and 36
+  disjoint service IDs with no query ID in either.
+
+Retain unchanged `odin/operator` tests including `tests/check.py`,
+`tests/operator_consumer`, the production registry join, discovery model,
+proofs and replay. Keep `tests/serviceworkflow/consumer` and
+`tests/serviceworkflow/discovery.py` including registration and denials
+as separate required integration gates. Add independent query discovery
+model expectations for exact membership, disjointness and rendering
+without extending the old domains. Missing integrated inputs leave
+acceptance open. The coordinator owns all runs and evidence.
 
 ## Offline examples and acceptance plan
 
