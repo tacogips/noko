@@ -185,7 +185,7 @@ connector_gmail_save :: proc(view: fp.Gmail_View, preview: rh.Native_Connector_P
 	confirmation, request: [64]u8
 	line: [768]u8
 	return help_write(fmt.bprintf(line[:],
-		"{\"account\":\"%s\",\"operation\":\"draft_create\",\"step\":\"%s\",\"mailSha256\":\"%s\",\"requestSha256\":\"%s\",\"expiresAt\":%d,\"id\":\"%s\",\"confirmation\":\"%s\"}\n",
+		"{{\"account\":\"%s\",\"operation\":\"draft_create\",\"step\":\"%s\",\"mailSha256\":\"%s\",\"requestSha256\":\"%s\",\"expiresAt\":%d,\"id\":\"%s\",\"confirmation\":\"%s\"}}\n",
 		view.account, preview.step, view.mail_sha256, intent.hex_encode(plan.request[:], request[:]), i64(plan.expires),
 		intent.hex_encode(id[:], id_text[:]), intent.hex_encode(plan.confirmation[:], confirmation[:])))
 }
@@ -229,9 +229,9 @@ connector_gmail_status :: proc(selection: Gmail_Draft_Selection) -> int {
 	line: [512]u8
 	if state == .Created {
 		return help_write(fmt.bprintf(line[:],
-			"{\"account\":\"%s\",\"operation\":\"draft_create\",\"id\":\"%s\",\"status\":\"%s\",\"draftId\":\"%s\"}\n",
+			"{{\"account\":\"%s\",\"operation\":\"draft_create\",\"id\":\"%s\",\"status\":\"%s\",\"draftId\":\"%s\"}}\n",
 			selection.account, id, label, string(receipt.id[:int(receipt.length)])))
 	}
-	return help_write(fmt.bprintf(line[:], "{\"account\":\"%s\",\"operation\":\"draft_create\",\"id\":\"%s\",\"status\":\"%s\"}\n",
+	return help_write(fmt.bprintf(line[:], "{{\"account\":\"%s\",\"operation\":\"draft_create\",\"id\":\"%s\",\"status\":\"%s\"}}\n",
 		selection.account, id, label))
 }
