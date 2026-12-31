@@ -1,0 +1,483 @@
+namespace XAcquisition
+
+-- These are normalization lemmas for the checked expressions above. A triple
+-- supplies the exact list-length premise of the local fragment.
+inductive Actor where
+  | one | two | child
+
+def Actor.id : Actor → Int
+  | .one => 1
+  | .two => 2
+  | .child => 3
+
+structure Triple where
+  one : Caller
+  two : Caller
+  child : Caller
+
+def Triple.pick (xs : Triple) : Actor → Caller
+  | .one => xs.one
+  | .two => xs.two
+  | .child => xs.child
+
+def Triple.asList (xs : Triple) : List Caller := [xs.one, xs.two, xs.child]
+
+def Triple.put (xs : Triple) (a : Actor) (x : Caller) : Triple :=
+  match a with
+  | .one => { xs with one := x }
+  | .two => { xs with two := x }
+  | .child => { xs with child := x }
+
+def shaped (s : State) (xs : Triple) : State := { s with callers := xs.asList }
+
+def withCallers (w : World) (xs : Triple) : World := { w with state := shaped w.state xs }
+
+def argInt (x : Int) : Expr Γ .int := Expr.int x
+
+def actorBool (a : Actor) (b : Bool) : Args [] [("a", .int), ("io", .bool)] :=
+  .cons (argInt a.id) (.cons (Expr.bool b) .nil)
+
+def actorStr (a : Actor) (s : String) : Args [] [("a", .int), ("error", .str), ("badFallback", .bool)] :=
+  .cons (argInt a.id) (.cons (Expr.str s) (.cons (Expr.bool false) .nil))
+
+def closeArgs (a : Actor) (ok forceBusy : Bool) :
+    Args [] [("a", .int), ("ok", .bool), ("forceBusy", .bool)] :=
+  .cons (argInt a.id) (.cons (Expr.bool ok) (.cons (Expr.bool forceBusy) .nil))
+
+instance (d : Decl .action params .action) (args : Args [] params) (pre post : World) :
+    Decidable (Step d args pre post) :=
+  inferInstanceAs (Decidable (((d.run args pre).defined && (d.run args pre).value post) = true))
+
+def eventOf (op : String) (actor : Int) (value : String) (slot : Int := -1) : Input :=
+  ⟨op, actor, value, slot, 0, 0, false⟩
+
+def HasAcquisition (w : World) : Prop :=
+  let x := q_acquisition.body.eval (worldEnv w)
+  (x.defined && x.value) = true
+
+instance (w : World) : Decidable (HasAcquisition w) :=
+  inferInstanceAs (Decidable
+    (((q_acquisition.body.eval (worldEnv w)).defined &&
+      (q_acquisition.body.eval (worldEnv w)).value) = true))
+
+def callerValue (s : State) (a : Int) : Eval .caller :=
+  q_caller.body.eval (.cons ⟨s, true⟩ (.cons ⟨a, true⟩ .nil))
+
+theorem caller_slots (s : State) (xs : Triple) (a : Actor) :
+    callerValue (shaped s xs) a.id = ⟨xs.pick a, true⟩ := by
+  cases a <;> rfl
+
+theorem update_slots (s : State) (xs : Triple) (a : Actor) (c : Caller) :
+    q_update.body.eval (.cons ⟨shaped s xs, true⟩ (.cons ⟨a.id, true⟩ (.cons ⟨c, true⟩ .nil))) =
+      ⟨shaped s (xs.put a c), true⟩ := by
+  cases a <;> rfl
+
+theorem advance_clears_cause (s : State) (xs : Triple) (a : Actor) (stage : String) :
+    q_advance.body.eval
+      (.cons ⟨shaped s xs, true⟩ (.cons ⟨a.id, true⟩ (.cons ⟨stage, true⟩ .nil))) =
+      ⟨shaped s (xs.put a { xs.pick a with stage := stage, cause := "" }), true⟩ := by
+  cases a <;> rfl
+
+theorem cleanup_frame (s : State) (xs : Triple) (a : Actor) (why : String) :
+    q_cleanup.body.eval
+      (.cons ⟨shaped s xs, true⟩ (.cons ⟨a.id, true⟩ (.cons ⟨why, true⟩ .nil))) =
+      ⟨shaped s (xs.put a { xs.pick a with stage := "cleanup", cause := why }), true⟩ := by
+  cases a <;> rfl
+
+def matchesOpponent (who other : Caller) (via : String) : Bool :=
+  other.hold == via && who.fd == other.fd
+
+def opposingView (xs : Triple) (a : Actor) (via : String) : Bool :=
+  match a with
+  | .one => matchesOpponent xs.one xs.two via || matchesOpponent xs.one xs.child via
+  | .two => matchesOpponent xs.two xs.one via || matchesOpponent xs.two xs.child via
+  | .child => matchesOpponent xs.child xs.one via || matchesOpponent xs.child xs.two via
+
+-- Keep all three source indices in the expansion. Each case checks the
+-- actor exclusion, both operand fields, and both other indices.
+theorem opposing_slots (s : State) (xs : Triple) (a : Actor) (via : String) :
+    q_opposing.body.eval
+      (.cons ⟨shaped s xs, true⟩ (.cons ⟨a.id, true⟩ (.cons ⟨via, true⟩ .nil))) =
+    ⟨opposingView xs a via, true⟩ := by
+  cases a <;>
+    simp [q_opposing, q_callers, q_caller, q_idle, q_u0, q_outcome, Expr.quant, Expr.set,
+      Expr.call, Args.eval, Args.defined, Refs.select, Expr.bin, Bin.apply, Expr.var, Ref.read,
+      Expr.field, Fields.state_callers, Fields.caller_hold, Fields.caller_fd, Expr.ite,
+      Expr.length, Expr.nth, Expr.int, Expr.str, getAt, inBounds, shaped, Triple.asList,
+      Actor.id, opposingView, matchesOpponent, List.any, List.all, List.map]
+
+def flockValue (xs : Triple) (a : Actor) (io : Bool) : String :=
+  if io then "EIO"
+  else if opposingView xs a "live" then "EWOULDBLOCK"
+  else if opposingView xs a "uncertain" then "unprovedConflict" else "held"
+
+def flockTriple (xs : Triple) (a : Actor) (value : String) : Triple :=
+  if value == "held" then
+    xs.put a { xs.pick a with stage := "files", hold := "live" }
+  else
+    xs.put a { xs.pick a with stage := "cleanup", cause := value }
+
+def flockPost (s : State) (xs : Triple) (a : Actor) (io : Bool) : World :=
+  let value := flockValue xs a io
+  ⟨shaped s (flockTriple xs a value), eventOf "flock" a.id value⟩
+
+theorem boolImp (p q : Bool) :
+    (!p || q) = true ↔ (p = true → q = true) := by
+  cases p <;> cases q <;> decide
+
+-- Unfold only semantic rules and the declarations called in this fragment.
+-- Tokens and source chunk proofs are independent of these reductions.
+macro "reduceAcquisition" : tactic =>
+  `(tactic| simp [
+      q_flock, q_validate, q_opposing, q_cleanup, q_advance, q_at, q_record, q_event,
+      q_update, q_caller, q_callers, q_idle, q_u0, q_outcome, q_acquisition,
+      Step, Decl.run, worldEnv, argInt, actorBool, HasAcquisition,
+      Expr.call, Args.eval, Args.defined, Refs.select, Expr.block, Block.eval,
+      Expr.bin, Bin.apply, Expr.var, Ref.read, Expr.quant, Expr.set, Expr.ite,
+      Expr.field, Expr.nth, Expr.length, Expr.replaceAt, Expr.record, Entry.make,
+      Expr.allBlock, Expr.andBlock, Expr.guard, Expr.assignState, Expr.assignInput,
+      Expr.group, Expr.str, Expr.int, Expr.bool, getAt, putAt, inBounds,
+      Fields.state_callers, Fields.caller_stage, Fields.caller_fd, Fields.caller_hold,
+      Fields.caller_cause, Fields.input_actor, Fields.input_op, Fields.input_value,
+      Fields.input_ok, Fields.input_slot, Fields.input_wall, Fields.input_tick,
+      Actor.id, shaped, withCallers, Triple.asList, Triple.pick, Triple.put,
+      eventOf, flockPost, flockTriple, flockValue, opposingView, matchesOpponent,
+      List.all, List.any, List.map, List.foldl, decide_eq_true_eq,
+      boolImp, beq_iff_eq, bne_iff_ne, Bool.and_eq_true] at *)
+
+-- A source edge has both assignments, the original guard, and no additional
+-- premise about the old event. This equivalence also witnesses enabledness.
+theorem flock_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) :
+    Step q_flock (actorBool a io) (withCallers pre xs) post ↔
+      (xs.pick a).stage = "flock" ∧
+        post.state = (flockPost pre.state xs a io).state ∧
+        post.input = (flockPost pre.state xs a io).input := by
+  cases io
+  · cases live : opposingView xs a "live" <;>
+      cases uncertain : opposingView xs a "uncertain" <;>
+      cases a <;> reduceAcquisition <;> simp_all
+  · cases a <;> reduceAcquisition
+
+theorem validate_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) (value : String)
+    (observed : value = (if io then "metadataIO" else if pre.state.leaf == "unsafe" then "unsafe" else "verified")) :
+    Step q_validate (actorBool a io) (withCallers pre xs) post ↔
+      (xs.pick a).stage = "validate" ∧
+        post.state = shaped pre.state
+          (xs.put a (if value == "verified" then { xs.pick a with stage := "flock", cause := "" }
+            else { xs.pick a with stage := "cleanup", cause := value })) ∧
+        post.input = eventOf "validate" a.id value := by
+  subst value
+  by_cases h : pre.state.leaf = "unsafe" <;>
+    cases a <;> cases io <;> reduceAcquisition <;> simp_all
+
+theorem validate_clears_cause (pre post : World) (xs : Triple) (a : Actor)
+    (safeMetadata : pre.state.leaf ≠ "unsafe")
+    (edge : Step q_validate (actorBool a false) (withCallers pre xs) post) :
+    callerValue post.state a.id =
+      ⟨{ xs.pick a with stage := "flock", cause := "" }, true⟩ := by
+  have observed : "verified" =
+      (if false then "metadataIO" else if pre.state.leaf == "unsafe" then "unsafe" else "verified") := by
+    simp [safeMetadata]
+  have h := (validate_edge pre post xs a false "verified" observed).mp edge
+  rw [h.2.1, caller_slots]
+  cases a <;> rfl
+
+theorem flock_event_acquisition (s : State) (xs : Triple) (a : Actor) (value : String) :
+    HasAcquisition ⟨shaped s xs, eventOf "flock" a.id value⟩ ↔
+      ((xs.pick a).cause = "EWOULDBLOCK" → opposingView xs a "live" = true) := by
+  cases a <;> reduceAcquisition
+
+theorem cleanup_preserves_opposing (xs : Triple) (a : Actor) (why via : String) :
+    opposingView (xs.put a { xs.pick a with stage := "cleanup", cause := why }) a via =
+      opposingView xs a via := by
+  cases a <;> rfl
+
+theorem flock_held_cause (xs : Triple) (a : Actor)
+    (empty : (xs.pick a).cause = "") :
+    ((flockTriple xs a "held").pick a).cause = "" := by
+  cases a <;> exact empty
+
+theorem flock_held_or_conflict (xs : Triple) (a : Actor) (io : Bool)
+    (empty : (xs.pick a).cause = "") :
+    (((flockTriple xs a (flockValue xs a io)).pick a).cause = "EWOULDBLOCK" →
+      opposingView (flockTriple xs a (flockValue xs a io)) a "live" = true) ∧
+    (flockValue xs a io = "held" →
+      ((flockTriple xs a "held").pick a).stage = "files" ∧
+        ((flockTriple xs a "held").pick a).hold = "live" ∧
+        ((flockTriple xs a "held").pick a).cause = "") := by
+  cases io
+  · cases live : opposingView xs a "live"
+    · cases uncertain : opposingView xs a "uncertain" <;>
+        cases a <;> simp_all [flockValue, flockTriple, Triple.put, Triple.pick]
+    · simp [flockValue, live, flockTriple, cleanup_preserves_opposing]
+  · cases a <;> simp_all [flockValue, flockTriple, Triple.put, Triple.pick]
+
+theorem flock_acquisition (pre post : World) (xs : Triple) (a : Actor) (io : Bool)
+    (empty : (xs.pick a).cause = "")
+    (edge : Step q_flock (actorBool a io) (withCallers pre xs) post) :
+    HasAcquisition post := by
+  have h := ((flock_edge pre post xs a io).mp edge).2
+  cases post with
+  | mk s e =>
+    change s = (flockPost pre.state xs a io).state ∧
+      e = (flockPost pre.state xs a io).input at h
+    obtain ⟨hs, he⟩ := h
+    subst s
+    subst e
+    exact (flock_event_acquisition pre.state (flockTriple xs a (flockValue xs a io))
+      a (flockValue xs a io)).mpr (flock_held_or_conflict xs a io empty).1
+
+theorem flock_event_conflict (xs : Triple) (a : Actor) (io : Bool) :
+    flockValue xs a io = "EWOULDBLOCK" ↔ io = false ∧ opposingView xs a "live" = true := by
+  cases io
+  · cases hl : opposingView xs a "live" <;>
+      cases hu : opposingView xs a "uncertain" <;> simp [flockValue, *]
+  · simp [flockValue]
+
+theorem initial_acquisition (pre : World) :
+    Step q_init .nil pre
+      ⟨(q_initial.body.eval .nil).value, eventOf "init" 0 ""⟩ ∧
+    HasAcquisition ⟨(q_initial.body.eval .nil).value, eventOf "init" 0 ""⟩ := by
+  constructor
+  · rfl
+  · decide
+
+end XAcquisition
+
+namespace XAcquisition
+namespace Examples
+
+-- Concrete worlds are explicit witnesses. The assertions below independently
+-- check each world against the actual typed action, with both primed variables.
+def idleCaller : Caller := ⟨"idle", 0, 0, "none", "", ⟨"Unknown", 0, false, false⟩, false⟩
+
+def initialWorld : World :=
+  ⟨⟨[idleCaller, idleCaller, idleCaller], "unconfigured", 0, 0,
+    ["missing", "missing", "missing", "missing"], 0, 0, 0, "", "", false, false⟩,
+    eventOf "init" 0 ""⟩
+
+def configure (w : World) (leaf : String) : World :=
+  ⟨{ w.state with leaf := leaf }, eventOf "fixture" 0 leaf⟩
+
+def changeCaller (w : World) (a : Actor) (f : Caller → Caller) (event : Input) : World :=
+  ⟨{ w.state with callers := putAt (f (getAt idleCaller w.state.callers (a.id - 1).toNat))
+      w.state.callers (a.id - 1).toNat }, event⟩
+
+def entered (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "applyPreview" })
+    { eventOf "enter" a.id "apply" with wall := 299, tick := 299 }
+
+def previewed (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "readApply" })
+    { eventOf "preview" a.id "apply" with ok := true }
+
+def missing (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "directory" }) (eventOf "readApply" a.id "missing" 0)
+
+def directoryPinned (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "exclusive", dir := 1 })
+    (eventOf "directory" a.id "pinned")
+
+def created (w : World) (a : Actor) : World :=
+  let next := { w with state := { w.state with leaf := "safe", creator := a.id } }
+  changeCaller next a (fun x => { x with stage := "validate", fd := 1 })
+    (eventOf "exclusive" a.id "created")
+
+def existsAlready (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "lookup" }) (eventOf "exclusive" a.id "EEXIST")
+
+def opened (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "validate", fd := 1 }) (eventOf "lookup" a.id "opened")
+
+def validated (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "flock", cause := "" })
+    (eventOf "validate" a.id "verified")
+
+def locked (w : World) (a : Actor) : World :=
+  changeCaller w a (fun x => { x with stage := "files", hold := "live" })
+    (eventOf "flock" a.id "held")
+
+def rejected (w : World) (a : Actor) (cause : String) : World :=
+  changeCaller w a (fun x => { x with stage := "cleanup", cause := cause })
+    (eventOf "flock" a.id cause)
+
+def closedBusy (w : World) (a : Actor) (oldCause : String) (ok : Bool) : World :=
+  changeCaller w a (fun x => { x with stage := "done", cause := "Busy", dir := 0, fd := 0,
+    hold := "none", result := idleCaller.result })
+    { eventOf "closeRejected" a.id oldCause with ok := ok }
+
+abbrev start := configure initialWorld "absent"
+abbrev oneEntry := entered start .one
+abbrev onePreview := previewed oneEntry .one
+abbrev oneMissing := missing onePreview .one
+abbrev oneDirectory := directoryPinned oneMissing .one
+abbrev oneCreate := created oneDirectory .one
+abbrev oneValidate := validated oneCreate .one
+abbrev oneHeld := locked oneValidate .one
+abbrev twoEntry := entered oneHeld .two
+abbrev twoPreview := previewed twoEntry .two
+abbrev twoMissing := missing twoPreview .two
+abbrev twoDirectory := directoryPinned twoMissing .two
+abbrev twoExists := existsAlready twoDirectory .two
+abbrev twoOpen := opened twoExists .two
+abbrev twoValidate := validated twoOpen .two
+abbrev twoConflict := rejected twoValidate .two "EWOULDBLOCK"
+
+def enterArgs (a : Actor) : Args [] [("a", .int), ("kind", .str)] :=
+  .cons (argInt a.id) (.cons (Expr.str "apply") .nil)
+
+def previewArgs (a : Actor) :
+    Args [] [("a", .int), ("kind", .str), ("admitted", .bool)] :=
+  .cons (argInt a.id) (.cons (Expr.str "apply") (.cons (Expr.bool true) .nil))
+
+def readArgs (a : Actor) : Args [] [("a", .int), ("site", .str), ("probe", .str)] :=
+  .cons (argInt a.id) (.cons (Expr.str "readApply") (.cons (Expr.str "ok") .nil))
+
+def directoryArgs (a : Actor) : Args [] [("a", .int), ("trusted", .bool)] :=
+  .cons (argInt a.id) (.cons (Expr.bool true) .nil)
+
+inductive Prefix : World → Prop where
+  | init : Step q_init .nil initialWorld initialWorld → Prefix initialWorld
+  | extend {params : Ctx} {d : Decl .action params .action} {pre post : World}
+      (args : Args [] params) : Prefix pre → Step d args pre post → Prefix post
+
+theorem initialized : Prefix initialWorld := .init (by decide)
+theorem configured : Prefix start :=
+  .extend (d := q_fixture) (.cons (Expr.str "absent") .nil) initialized (by decide)
+theorem one_entered : Prefix oneEntry :=
+  .extend (d := q_enter) (enterArgs .one) configured (by decide)
+theorem one_previewed : Prefix onePreview :=
+  .extend (d := q_preview) (previewArgs .one) one_entered (by decide)
+theorem one_read_missing : Prefix oneMissing :=
+  .extend (d := q_read) (readArgs .one) one_previewed (by decide)
+theorem one_directory_pinned : Prefix oneDirectory :=
+  .extend (d := q_directory) (directoryArgs .one) one_read_missing (by decide)
+theorem one_created : Prefix oneCreate :=
+  .extend (d := q_exclusive) (actorStr .one "created") one_directory_pinned (by decide)
+theorem one_validated : Prefix oneValidate :=
+  .extend (d := q_validate) (actorBool .one false) one_created (by decide)
+theorem one_held_enabled : Step q_flock (actorBool .one false) oneValidate oneHeld := by decide
+theorem one_held : Prefix oneHeld :=
+  .extend (d := q_flock) (actorBool .one false) one_validated one_held_enabled
+theorem two_entered : Prefix twoEntry :=
+  .extend (d := q_enter) (enterArgs .two) one_held (by decide)
+theorem two_previewed : Prefix twoPreview :=
+  .extend (d := q_preview) (previewArgs .two) two_entered (by decide)
+theorem two_read_missing : Prefix twoMissing :=
+  .extend (d := q_read) (readArgs .two) two_previewed (by decide)
+theorem two_directory_pinned : Prefix twoDirectory :=
+  .extend (d := q_directory) (directoryArgs .two) two_read_missing (by decide)
+theorem two_exists : Prefix twoExists :=
+  .extend (d := q_exclusive) (actorStr .two "EEXIST") two_directory_pinned (by decide)
+theorem two_opened : Prefix twoOpen :=
+  .extend (d := q_lookup) (actorBool .two false) two_exists (by decide)
+theorem two_validated : Prefix twoValidate :=
+  .extend (d := q_validate) (actorBool .two false) two_opened (by decide)
+theorem two_conflict_enabled : Step q_flock (actorBool .two false) twoValidate twoConflict := by decide
+theorem two_conflicted : Prefix twoConflict :=
+  .extend (d := q_flock) (actorBool .two false) two_validated two_conflict_enabled
+
+theorem held_satisfies_acquisition : HasAcquisition oneHeld := by decide
+theorem conflict_satisfies_acquisition : HasAcquisition twoConflict := by decide
+theorem normal_close_enabled :
+    Step q_closeRejected (closeArgs .two true false) twoConflict
+      (closedBusy twoConflict .two "EWOULDBLOCK" true) := by decide
+theorem normal_close_satisfies_acquisition :
+    HasAcquisition (closedBusy twoConflict .two "EWOULDBLOCK" true) := by decide
+
+-- Additional enabled local examples in the opposite orientation and with the
+-- child as the actor. Prefix proofs in this increment cover the ordinary
+-- acquisition paths above. The nested scheduling prefix belongs to step 2.
+def ready : Caller := { idleCaller with stage := "flock", dir := 1, fd := 1 }
+def parent : Caller := { ready with stage := "beforeConsume", hold := "live" }
+def localReady (xs : Triple) : World := withCallers (configure initialWorld "safe") xs
+def twoReady := localReady ⟨idleCaller, ready, idleCaller⟩
+def oneContended := localReady ⟨ready, parent, idleCaller⟩
+def childContended :=
+  let w := localReady ⟨parent, idleCaller, ready⟩
+  { w with state := { w.state with nestedParent := 1 } }
+def uncertainContended :=
+  localReady ⟨{ parent with stage := "done", hold := "uncertain", cause := "releaseIO" },
+    ready, idleCaller⟩
+
+theorem two_held_enabled : Step q_flock (actorBool .two false) twoReady (locked twoReady .two) := by decide
+theorem one_conflict_enabled :
+    Step q_flock (actorBool .one false) oneContended
+      (rejected oneContended .one "EWOULDBLOCK") := by decide
+theorem child_conflict_enabled :
+    Step q_flock (actorBool .child false) childContended
+      (rejected childContended .child "EWOULDBLOCK") := by decide
+theorem uncertain_conflict_enabled :
+    Step q_flock (actorBool .two false) uncertainContended
+      (rejected uncertainContended .two "unprovedConflict") := by decide
+
+-- The following controls use the original predicate on each exceptional
+-- transition. Their predecessor proofs use only the ordinary fragment.
+theorem stepArbitraryFallback_prefix : Prefix oneDirectory := one_directory_pinned
+
+def fallbackPost : World :=
+  changeCaller oneDirectory .one (fun x => { x with stage := "lookup" })
+    (eventOf "exclusive" 1 "ENOENT")
+
+theorem stepArbitraryFallback_edge :
+    Step q_exclusive (.cons (argInt 1) (.cons (Expr.str "ENOENT") (.cons (Expr.bool true) .nil)))
+      oneDirectory fallbackPost := by decide
+theorem stepArbitraryFallback_rejected : ¬ HasAcquisition fallbackPost := by decide
+
+abbrev ioRejected := rejected oneValidate .one "EIO"
+
+theorem stepIOAsBusy_prefix : Prefix ioRejected :=
+  .extend (d := q_flock) (actorBool .one true) one_validated (by decide)
+theorem stepIOAsBusy_edge :
+    Step q_closeRejected (closeArgs .one true true) ioRejected
+      (closedBusy ioRejected .one "EIO" true) := by decide
+theorem stepIOAsBusy_rejected :
+    ¬ HasAcquisition (closedBusy ioRejected .one "EIO" true) := by decide
+
+theorem stepBusyCloseIO_prefix : Prefix twoConflict := two_conflicted
+theorem stepBusyCloseIO_guard : (callerValue twoConflict.state 2).value.cause = "EWOULDBLOCK" := rfl
+theorem stepBusyCloseIO_edge :
+    Step q_closeRejected (closeArgs .two false true) twoConflict
+      (closedBusy twoConflict .two "EWOULDBLOCK" false) := by decide
+theorem stepBusyCloseIO_rejected :
+    ¬ HasAcquisition (closedBusy twoConflict .two "EWOULDBLOCK" false) := by decide
+
+-- Review sensitivity control. This is an enabled local predecessor with the
+-- empty-cause premise removed. It is not asserted to be reachable.
+def staleCause := localReady ⟨{ ready with cause := "EWOULDBLOCK" },
+  idleCaller, idleCaller⟩
+theorem stale_cause_edge :
+    Step q_flock (actorBool .one false) staleCause (locked staleCause .one) := by decide
+theorem stale_cause_rejected : ¬ HasAcquisition (locked staleCause .one) := by decide
+
+end Examples
+
+#print axioms caller_slots
+#print axioms update_slots
+#print axioms advance_clears_cause
+#print axioms cleanup_frame
+#print axioms opposing_slots
+#print axioms flock_edge
+#print axioms validate_clears_cause
+#print axioms flock_acquisition
+#print axioms flock_event_conflict
+#print axioms initial_acquisition
+#print axioms Examples.one_held_enabled
+#print axioms Examples.two_conflict_enabled
+#print axioms Examples.one_conflict_enabled
+#print axioms Examples.two_held_enabled
+#print axioms Examples.child_conflict_enabled
+#print axioms Examples.uncertain_conflict_enabled
+#print axioms Examples.stepArbitraryFallback_prefix
+#print axioms Examples.stepArbitraryFallback_edge
+#print axioms Examples.stepArbitraryFallback_rejected
+#print axioms Examples.stepIOAsBusy_prefix
+#print axioms Examples.stepIOAsBusy_edge
+#print axioms Examples.stepIOAsBusy_rejected
+#print axioms Examples.stepBusyCloseIO_prefix
+#print axioms Examples.stepBusyCloseIO_edge
+#print axioms Examples.stepBusyCloseIO_rejected
+#print axioms Examples.stale_cause_edge
+#print axioms Examples.stale_cause_rejected
+
+end XAcquisition

@@ -1,0 +1,538 @@
+import Std
+
+set_option maxRecDepth 4096
+set_option maxHeartbeats 1000000
+
+namespace XAcquisition
+
+structure Result where
+  category : String
+  phase : Int
+  durable : Bool
+  selected : Bool
+  deriving DecidableEq, Inhabited
+
+structure Caller where
+  stage : String
+  dir : Int
+  fd : Int
+  hold : String
+  cause : String
+  result : Result
+  again : Bool
+  deriving DecidableEq, Inhabited
+
+structure State where
+  callers : List Caller
+  leaf : String
+  creator : Int
+  nestedParent : Int
+  records : List String
+  consumer : Int
+  sender : Int
+  attempts : Int
+  reply : String
+  peer : String
+  host : Bool
+  hostPublished : Bool
+  deriving DecidableEq, Inhabited
+
+structure Input where
+  op : String
+  actor : Int
+  value : String
+  slot : Int
+  wall : Int
+  tick : Int
+  ok : Bool
+  deriving DecidableEq, Inhabited
+
+structure World where
+  state : State
+  input : Input
+  deriving DecidableEq
+
+inductive Ty where
+  | int | str | bool | result | caller | state | input | action
+  | list (elem : Ty)
+  | set (elem : Ty)
+
+abbrev Ty.Val : Ty → Type
+  | .int => Int
+  | .str => String
+  | .bool => Bool
+  | .result => Result
+  | .caller => Caller
+  | .state => State
+  | .input => Input
+  | .action => World → Bool
+  | .list t | .set t => List t.Val
+
+def Ty.fallback : (t : Ty) → t.Val
+  | .int => 0
+  | .str => ""
+  | .bool => false
+  | .result => default
+  | .caller => default
+  | .state => default
+  | .input => default
+  | .action => fun _ => false
+  | .list _ | .set _ => []
+
+def Ty.tokens : Ty → List String
+  | .int => ["int"]
+  | .str => ["str"]
+  | .bool | .action => ["bool"]
+  | .result => ["Result"]
+  | .caller => ["Caller"]
+  | .state => ["State"]
+  | .input => ["Input"]
+  | .list t => ["List", "["] ++ t.tokens ++ ["]"]
+  | .set t => ["Set", "["] ++ t.tokens ++ ["]"]
+
+-- Names are part of a reference's index. A reference renders the name of
+-- the very slot it reads. The generator never supplies lookup semantics.
+abbrev Ctx := List (String × Ty)
+
+inductive Ref : Ctx → (String × Ty) → Type where
+  | here : Ref (b :: Γ) b
+  | there : Ref Γ b → Ref (other :: Γ) b
+
+structure Eval (t : Ty) where
+  value : t.Val
+  defined : Bool := true
+
+inductive Env : Ctx → Type where
+  | nil : Env []
+  | cons (value : Eval b.2) (rest : Env Γ) : Env (b :: Γ)
+
+def Ref.read : Ref Γ b → Env Γ → Eval b.2
+  | .here, .cons x _ => x
+  | .there r, .cons _ rest => r.read rest
+
+inductive Refs : Ctx → Ctx → Type where
+  | nil : Refs Γ []
+  | cons : Ref Γ b → Refs Γ Δ → Refs Γ (b :: Δ)
+
+def Refs.select : Refs Γ Δ → Env Γ → Env Δ
+  | .nil, _ => .nil
+  | .cons r rs, env => .cons (r.read env) (rs.select env)
+
+structure Code where
+  tokens : List String
+  power : Nat := 100
+  valid : Bool := true
+
+def Code.admits (c : Code) (p : Nat) : Bool :=
+  c.valid && decide (p ≤ c.power)
+
+structure Expr (Γ : Ctx) (t : Ty) where
+  code : Code
+  eval : Env Γ → Eval t
+
+def Expr.var {b : String × Ty} (r : Ref Γ b) : Expr Γ b.2 :=
+  ⟨⟨[b.1], 100, true⟩, r.read⟩
+
+def Expr.str (x : String) : Expr Γ .str :=
+  ⟨⟨["\"" ++ x ++ "\""], 100, !(x.toList.any fun c => c == '"' || c == '\\' || c == '\n')⟩,
+    fun _ => ⟨x, true⟩⟩
+
+def Expr.int (x : Int) : Expr Γ .int :=
+  ⟨⟨if x < 0 then ["-", toString x.natAbs] else [toString x.natAbs], 100, true⟩,
+    fun _ => ⟨x, true⟩⟩
+
+def Expr.bool (x : Bool) : Expr Γ .bool :=
+  ⟨⟨[if x then "true" else "false"], 100, true⟩, fun _ => ⟨x, true⟩⟩
+
+def Expr.group (x : Expr Γ t) : Expr Γ t :=
+  ⟨⟨["("] ++ x.code.tokens ++ [")"], 100, x.code.valid⟩, x.eval⟩
+
+def Expr.ite (c : Expr Γ .bool) (x y : Expr Γ t) : Expr Γ t :=
+  ⟨⟨["if", "("] ++ c.code.tokens ++ [")"] ++ x.code.tokens ++ ["else"] ++ y.code.tokens,
+    0, c.code.valid && x.code.valid && y.code.valid⟩,
+    fun env =>
+      let test := c.eval env
+      ⟨if test.value then (x.eval env).value else (y.eval env).value,
+        test.defined && (if test.value then (x.eval env).defined else (y.eval env).defined)⟩⟩
+
+inductive Bin : Ty → Ty → Ty → Type where
+  | strEq : Bin .str .str .bool
+  | strNe : Bin .str .str .bool
+  | intEq : Bin .int .int .bool
+  | intNe : Bin .int .int .bool
+  | boolEq : Bin .bool .bool .bool
+  | le : Bin .int .int .bool
+  | lt : Bin .int .int .bool
+  | ge : Bin .int .int .bool
+  | gt : Bin .int .int .bool
+  | sub : Bin .int .int .int
+  | conj : Bin .bool .bool .bool
+  | disj : Bin .bool .bool .bool
+  | implies : Bin .bool .bool .bool
+
+def Bin.syntax : Bin l r t → String × Nat
+  | .strEq | .intEq | .boolEq => ("==", 40)
+  | .strNe | .intNe => ("!=", 40)
+  | .le => ("<=", 50)
+  | .lt => ("<", 50)
+  | .ge => (">=", 50)
+  | .gt => (">", 50)
+  | .sub => ("-", 60)
+  | .conj => ("and", 30)
+  | .disj => ("or", 20)
+  | .implies => ("implies", 10)
+
+def Bin.apply : Bin l r t → l.Val → r.Val → t.Val
+  | .strEq, a, b => a == b
+  | .strNe, a, b => a != b
+  | .intEq, a, b => a == b
+  | .intNe, a, b => a != b
+  | .boolEq, a, b => a == b
+  | .le, a, b => decide (a ≤ b)
+  | .lt, a, b => decide (a < b)
+  | .ge, a, b => decide (a ≥ b)
+  | .gt, a, b => decide (a > b)
+  | .sub, a, b => a - b
+  | .conj, a, b => a && b
+  | .disj, a, b => a || b
+  | .implies, a, b => !a || b
+
+def Expr.bin (op : Bin l r t) (x : Expr Γ l) (y : Expr Γ r) : Expr Γ t :=
+  let (token, p) := op.syntax
+  ⟨⟨x.code.tokens ++ [token] ++ y.code.tokens, p,
+      x.code.admits p && y.code.admits (p + 1)⟩,
+    fun env => ⟨op.apply (x.eval env).value (y.eval env).value,
+      (x.eval env).defined && (y.eval env).defined⟩⟩
+
+def Expr.not (x : Expr Γ .bool) : Expr Γ .bool :=
+  ⟨⟨["not", "("] ++ x.code.tokens ++ [")"], 100, x.code.valid⟩,
+    fun env => ⟨!(x.eval env).value, (x.eval env).defined⟩⟩
+
+def comma (parts : List (List String)) (trailing : Bool) : List String :=
+  List.flatten (List.intersperse [","] parts) ++ if trailing then [","] else []
+
+def Expr.list (xs : List (Expr Γ t)) : Expr Γ (.list t) :=
+  ⟨⟨["["] ++ comma (xs.map fun x => x.code.tokens) false ++ ["]"], 100,
+    xs.all fun x => x.code.valid⟩,
+    fun env => ⟨xs.map fun x => (x.eval env).value, xs.all fun x => (x.eval env).defined⟩⟩
+
+def Expr.set (xs : List (Expr Γ t)) : Expr Γ (.set t) :=
+  ⟨⟨["Set", "("] ++ comma (xs.map fun x => x.code.tokens) false ++ [")"], 100,
+    xs.all fun x => x.code.valid⟩,
+    fun env => ⟨xs.map fun x => (x.eval env).value, xs.all fun x => (x.eval env).defined⟩⟩
+
+inductive SetElem : Ty → Type where
+  | int : SetElem .int
+  | str : SetElem .str
+
+def SetElem.eq : SetElem t → t.Val → t.Val → Bool
+  | .int, x, y => x == y
+  | .str, x, y => x == y
+
+def Expr.contains (kind : SetElem t) (xs : Expr Γ (.set t)) (x : Expr Γ t) : Expr Γ .bool :=
+  ⟨⟨xs.code.tokens ++ [".", "contains", "("] ++ x.code.tokens ++ [")"], 90,
+    xs.code.admits 90 && x.code.valid⟩,
+    fun env => ⟨(xs.eval env).value.any fun y => kind.eq (x.eval env).value y,
+      (xs.eval env).defined && (x.eval env).defined⟩⟩
+
+def Expr.quant (universal : Bool) (name : String) (xs : Expr Γ (.set t))
+    (body : Expr ((name, t) :: Γ) .bool) : Expr Γ .bool :=
+  ⟨⟨xs.code.tokens ++ [".", if universal then "forall" else "exists", "(", name, "=>"] ++
+      body.code.tokens ++ [")"], 90,
+    xs.code.admits 90 && !(Γ.any fun b => b.1 == name) && body.code.valid⟩,
+    fun env =>
+      let values := (xs.eval env).value.map fun x => body.eval (.cons ⟨x, true⟩ env)
+      ⟨if universal then values.all (fun x => x.value) else values.any (fun x => x.value),
+        (xs.eval env).defined && values.all Eval.defined⟩⟩
+
+def Expr.length (xs : Expr Γ (.list t)) : Expr Γ .int :=
+  ⟨⟨xs.code.tokens ++ [".", "length", "(", ")"], 90, xs.code.admits 90⟩,
+    fun env => ⟨Int.ofNat (xs.eval env).value.length, (xs.eval env).defined⟩⟩
+
+def getAt (fallback : α) : List α → Nat → α
+  | [], _ => fallback
+  | x :: _, 0 => x
+  | _ :: xs, n + 1 => getAt fallback xs n
+
+def putAt (value : α) : List α → Nat → List α
+  | [], _ => []
+  | _ :: xs, 0 => value :: xs
+  | x :: xs, n + 1 => x :: putAt value xs n
+
+def inBounds (i : Int) (length : Nat) : Bool :=
+  decide (0 ≤ i) && decide (i < Int.ofNat length)
+
+def Expr.nth (xs : Expr Γ (.list t)) (index : Expr Γ .int) : Expr Γ t :=
+  ⟨⟨xs.code.tokens ++ [".", "nth", "("] ++ index.code.tokens ++ [")"], 90,
+    xs.code.admits 90 && index.code.valid⟩,
+    fun env =>
+      let seq := xs.eval env
+      let i := index.eval env
+      ⟨getAt t.fallback seq.value i.value.toNat,
+        seq.defined && i.defined && inBounds i.value seq.value.length⟩⟩
+
+def Expr.replaceAt (xs : Expr Γ (.list t)) (index : Expr Γ .int)
+    (x : Expr Γ t) : Expr Γ (.list t) :=
+  ⟨⟨xs.code.tokens ++ [".", "replaceAt", "("] ++ index.code.tokens ++ [","] ++
+    x.code.tokens ++ [")"], 90, xs.code.admits 90 && index.code.valid && x.code.valid⟩,
+    fun env =>
+      let seq := xs.eval env
+      let i := index.eval env
+      ⟨putAt (x.eval env).value seq.value i.value.toNat,
+        seq.defined && i.defined && (x.eval env).defined && inBounds i.value seq.value.length⟩⟩
+
+structure Field (r t : Ty) where
+  name : String
+  get : r.Val → t.Val
+  put : r.Val → t.Val → r.Val
+
+def Field.signature (f : Field r t) : String × Ty := (f.name, t)
+
+def Expr.field (f : Field r t) (x : Expr Γ r) : Expr Γ t :=
+  ⟨⟨x.code.tokens ++ [".", f.name], 90, x.code.admits 90⟩,
+    fun env => ⟨f.get (x.eval env).value, (x.eval env).defined⟩⟩
+
+structure Entry (Γ : Ctx) (r : Ty) where
+  name : String
+  code : Code
+  applyEntry : Env Γ → Eval r → Eval r
+
+def Entry.make (f : Field r t) (x : Expr Γ t) : Entry Γ r :=
+  ⟨f.name, ⟨[f.name, ":"] ++ x.code.tokens, 0, x.code.valid⟩,
+    fun env base => ⟨f.put base.value (x.eval env).value, base.defined && (x.eval env).defined⟩⟩
+
+def Expr.record (fields : List String) (base : Option (Expr Γ r))
+    (entries : List (Entry Γ r)) (trailing : Bool) : Expr Γ r :=
+  let names := entries.map Entry.name
+  let parts := (match base with
+    | none => []
+    | some b => [["..."] ++ b.code.tokens]) ++ entries.map fun e => e.code.tokens
+  ⟨⟨["{"] ++ comma parts trailing ++ ["}"], 100,
+    names.all (fun n => fields.contains n) && !names.any
+        (fun n => (names.filter (· == n)).length != 1) &&
+      (match base with
+       | none => fields.all (fun n => names.contains n)
+       | some b => b.code.valid) && entries.all (fun e => e.code.valid)⟩,
+    fun env =>
+      let start : Eval r := match base with
+        | none => ⟨r.fallback, true⟩
+        | some b => b.eval env
+      entries.foldl (fun acc e => e.applyEntry env acc) start⟩
+
+inductive Block (Γ : Ctx) (out : Ty) where
+  | body : Expr Γ out → Block Γ out
+  | bind (name : String) (rhs : Expr Γ t) (rest : Block ((name, t) :: Γ) out) : Block Γ out
+
+def Block.code : Block Γ t → Code
+  | .body x => x.code
+  | .bind n rhs rest =>
+    ⟨["val", n, "="] ++ rhs.code.tokens ++ rest.code.tokens, 0,
+      !(Γ.any fun b => b.1 == n) && rhs.code.valid && rest.code.valid⟩
+
+def Block.eval : Block Γ t → Env Γ → Eval t
+  | .body x, env => x.eval env
+  | .bind _ rhs rest, env =>
+    let x := rhs.eval env
+    let y := rest.eval (.cons x env)
+    ⟨y.value, x.defined && y.defined⟩
+
+def Expr.block (b : Block Γ t) : Expr Γ t :=
+  ⟨⟨["{"] ++ b.code.tokens ++ ["}"], 100, b.code.valid⟩, b.eval⟩
+
+def Expr.andBlock (xs : List (Expr Γ .bool)) (trailing : Bool) : Expr Γ .bool :=
+  ⟨⟨["and", "{"] ++ comma (xs.map fun x => x.code.tokens) trailing ++ ["}"], 100,
+    xs.all fun x => x.code.valid⟩,
+    fun env => ⟨xs.all fun x => (x.eval env).value, xs.all fun x => (x.eval env).defined⟩⟩
+
+def Expr.guard (x : Expr Γ .bool) : Expr Γ .action :=
+  ⟨x.code, fun env => ⟨fun _ => (x.eval env).value, (x.eval env).defined⟩⟩
+
+def Expr.assignState (x : Expr Γ .state) : Expr Γ .action :=
+  ⟨⟨["state", "'", "="] ++ x.code.tokens, 0, x.code.valid⟩,
+    fun env => ⟨fun post => decide (post.state = (x.eval env).value), (x.eval env).defined⟩⟩
+
+def Expr.assignInput (x : Expr Γ .input) : Expr Γ .action :=
+  ⟨⟨["input", "'", "="] ++ x.code.tokens, 0, x.code.valid⟩,
+    fun env => ⟨fun post => decide (post.input = (x.eval env).value), (x.eval env).defined⟩⟩
+
+def Expr.allBlock (xs : List (Expr Γ .action)) (trailing : Bool) : Expr Γ .action :=
+  ⟨⟨["all", "{"] ++ comma (xs.map fun x => x.code.tokens) trailing ++ ["}"], 100,
+    xs.all fun x => x.code.valid⟩,
+    fun env => ⟨fun post => xs.all fun x => (x.eval env).value post,
+      xs.all fun x => (x.eval env).defined⟩⟩
+
+inductive Args (Γ : Ctx) : Ctx → Type where
+  | nil : Args Γ []
+  | cons : Expr Γ b.2 → Args Γ bs → Args Γ (b :: bs)
+
+def Args.codes : Args Γ params → List Code
+  | .nil => []
+  | .cons x xs => x.code :: xs.codes
+
+def Args.eval : Args Γ params → Env Γ → Env ambient → Env (params ++ ambient)
+  | .nil, _, ambient => ambient
+  | .cons x xs, env, ambient => .cons (x.eval env) (xs.eval env ambient)
+
+def Args.defined : Args Γ params → Env Γ → Bool
+  | .nil, _ => true
+  | .cons x xs, env => (x.eval env).defined && xs.defined env
+
+inductive Kind where
+  | pureDef | pureVal | stateDef | stateVal | action
+
+def Kind.prefix : Kind → List String
+  | .pureDef => ["pure", "def"]
+  | .pureVal => ["pure", "val"]
+  | .stateDef => ["def"]
+  | .stateVal => ["val"]
+  | .action => ["action"]
+
+abbrev globals : Ctx := [("state", .state), ("input", .input)]
+
+def Kind.ambient : Kind → Ctx
+  | .pureDef | .pureVal => []
+  | _ => globals
+
+structure Decl (k : Kind) (params : Ctx) (t : Ty) where
+  name : String
+  body : Expr (params ++ k.ambient) t
+
+def Decl.code (d : Decl k params t) (parameters annotation : Bool) : Code :=
+  ⟨k.prefix ++ [d.name] ++
+    (if parameters then ["("] ++ comma (params.map fun p => [p.1, ":"] ++ p.2.tokens) false ++ [")"] else []) ++
+    (if annotation then [":"] ++ t.tokens else []) ++ ["="] ++ d.body.code.tokens,
+    0, d.body.code.valid && (parameters || params.isEmpty) &&
+      (params ++ k.ambient).all (fun b => ((params ++ k.ambient).filter (fun p => p.1 == b.1)).length == 1)⟩
+
+def Expr.call (d : Decl k params t) (ambient : Refs Γ k.ambient) (args : Args Γ params)
+    (parens : Bool) : Expr Γ t :=
+  ⟨⟨[d.name] ++ (if parens then ["("] ++ comma (args.codes.map Code.tokens) false ++ [")"] else []),
+    100, (parens || params.isEmpty) && args.codes.all Code.valid⟩,
+    fun env =>
+      let x := d.body.eval (args.eval env (ambient.select env))
+      ⟨x.value, args.defined env && x.defined⟩⟩
+
+def worldEnv (w : World) : Env globals :=
+  .cons ⟨w.state, true⟩ (.cons ⟨w.input, true⟩ .nil)
+
+def Decl.run (d : Decl .action params .action) (args : Args [] params) (pre : World) :
+    Eval .action :=
+  let x := d.body.eval (args.eval .nil (worldEnv pre))
+  ⟨x.value, args.defined .nil && x.defined⟩
+
+def Step (d : Decl .action params .action) (args : Args [] params)
+    (pre post : World) : Prop :=
+  let x := d.run args pre
+  (x.defined && x.value post) = true
+
+namespace Fields
+
+def result_category : Field .result .str :=
+  ⟨"category", fun x => x.category, fun x y => { x with category := y }⟩
+
+def result_phase : Field .result .int :=
+  ⟨"phase", fun x => x.phase, fun x y => { x with phase := y }⟩
+
+def result_durable : Field .result .bool :=
+  ⟨"durable", fun x => x.durable, fun x y => { x with durable := y }⟩
+
+def result_selected : Field .result .bool :=
+  ⟨"selected", fun x => x.selected, fun x y => { x with selected := y }⟩
+
+def result_names : List String := [result_category.name, result_phase.name, result_durable.name, result_selected.name]
+
+def result_types : List (String × Ty) := [result_category.signature, result_phase.signature, result_durable.signature, result_selected.signature]
+
+def caller_stage : Field .caller .str :=
+  ⟨"stage", fun x => x.stage, fun x y => { x with stage := y }⟩
+
+def caller_dir : Field .caller .int :=
+  ⟨"dir", fun x => x.dir, fun x y => { x with dir := y }⟩
+
+def caller_fd : Field .caller .int :=
+  ⟨"fd", fun x => x.fd, fun x y => { x with fd := y }⟩
+
+def caller_hold : Field .caller .str :=
+  ⟨"hold", fun x => x.hold, fun x y => { x with hold := y }⟩
+
+def caller_cause : Field .caller .str :=
+  ⟨"cause", fun x => x.cause, fun x y => { x with cause := y }⟩
+
+def caller_result : Field .caller .result :=
+  ⟨"result", fun x => x.result, fun x y => { x with result := y }⟩
+
+def caller_again : Field .caller .bool :=
+  ⟨"again", fun x => x.again, fun x y => { x with again := y }⟩
+
+def caller_names : List String := [caller_stage.name, caller_dir.name, caller_fd.name, caller_hold.name, caller_cause.name, caller_result.name, caller_again.name]
+
+def caller_types : List (String × Ty) := [caller_stage.signature, caller_dir.signature, caller_fd.signature, caller_hold.signature, caller_cause.signature, caller_result.signature, caller_again.signature]
+
+def state_callers : Field .state (.list .caller) :=
+  ⟨"callers", fun x => x.callers, fun x y => { x with callers := y }⟩
+
+def state_leaf : Field .state .str :=
+  ⟨"leaf", fun x => x.leaf, fun x y => { x with leaf := y }⟩
+
+def state_creator : Field .state .int :=
+  ⟨"creator", fun x => x.creator, fun x y => { x with creator := y }⟩
+
+def state_nestedParent : Field .state .int :=
+  ⟨"nestedParent", fun x => x.nestedParent, fun x y => { x with nestedParent := y }⟩
+
+def state_records : Field .state (.list .str) :=
+  ⟨"records", fun x => x.records, fun x y => { x with records := y }⟩
+
+def state_consumer : Field .state .int :=
+  ⟨"consumer", fun x => x.consumer, fun x y => { x with consumer := y }⟩
+
+def state_sender : Field .state .int :=
+  ⟨"sender", fun x => x.sender, fun x y => { x with sender := y }⟩
+
+def state_attempts : Field .state .int :=
+  ⟨"attempts", fun x => x.attempts, fun x y => { x with attempts := y }⟩
+
+def state_reply : Field .state .str :=
+  ⟨"reply", fun x => x.reply, fun x y => { x with reply := y }⟩
+
+def state_peer : Field .state .str :=
+  ⟨"peer", fun x => x.peer, fun x y => { x with peer := y }⟩
+
+def state_host : Field .state .bool :=
+  ⟨"host", fun x => x.host, fun x y => { x with host := y }⟩
+
+def state_hostPublished : Field .state .bool :=
+  ⟨"hostPublished", fun x => x.hostPublished, fun x y => { x with hostPublished := y }⟩
+
+def state_names : List String := [state_callers.name, state_leaf.name, state_creator.name, state_nestedParent.name, state_records.name, state_consumer.name, state_sender.name, state_attempts.name, state_reply.name, state_peer.name, state_host.name, state_hostPublished.name]
+
+def state_types : List (String × Ty) := [state_callers.signature, state_leaf.signature, state_creator.signature, state_nestedParent.signature, state_records.signature, state_consumer.signature, state_sender.signature, state_attempts.signature, state_reply.signature, state_peer.signature, state_host.signature, state_hostPublished.signature]
+
+def input_op : Field .input .str :=
+  ⟨"op", fun x => x.op, fun x y => { x with op := y }⟩
+
+def input_actor : Field .input .int :=
+  ⟨"actor", fun x => x.actor, fun x y => { x with actor := y }⟩
+
+def input_value : Field .input .str :=
+  ⟨"value", fun x => x.value, fun x y => { x with value := y }⟩
+
+def input_slot : Field .input .int :=
+  ⟨"slot", fun x => x.slot, fun x y => { x with slot := y }⟩
+
+def input_wall : Field .input .int :=
+  ⟨"wall", fun x => x.wall, fun x y => { x with wall := y }⟩
+
+def input_tick : Field .input .int :=
+  ⟨"tick", fun x => x.tick, fun x y => { x with tick := y }⟩
+
+def input_ok : Field .input .bool :=
+  ⟨"ok", fun x => x.ok, fun x y => { x with ok := y }⟩
+
+def input_names : List String := [input_op.name, input_actor.name, input_value.name, input_slot.name, input_wall.name, input_tick.name, input_ok.name]
+
+def input_types : List (String × Ty) := [input_op.signature, input_actor.signature, input_value.signature, input_slot.signature, input_wall.signature, input_tick.signature, input_ok.signature]
+
+end Fields
+
+end XAcquisition

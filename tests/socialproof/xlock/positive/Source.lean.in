@@ -1,0 +1,92 @@
+-- The selected chunks begin at a physical line boundary and end in LF.
+-- The local lexer accepts only the ASCII productions used by these spans.
+inductive ByteTree where
+  | leaf (bytes : String)
+  | join (left right : ByteTree)
+
+def ByteTree.payload : ByteTree → String
+  | .leaf bytes => bytes
+  | .join left right => left.payload ++ right.payload
+
+def asciiDigit (c : Char) : Bool :=
+  decide ('0' ≤ c ∧ c ≤ '9')
+
+def asciiName (c : Char) : Bool :=
+  c == '_' || decide ('a' ≤ c ∧ c ≤ 'z') || decide ('A' ≤ c ∧ c ≤ 'Z')
+
+def whitespace (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '\r' || c == '\n'
+
+def scanString (chars : List Char) : Option (List Char × List Char) :=
+  match chars with
+  | [] => none
+  | '"' :: rest => some (['"'], rest)
+  | c :: rest =>
+    if c == '\n' || c == '\r' || c == '\\' then none
+    else (scanString rest).map fun (body, next) => (c :: body, next)
+
+def lex (fuel : Nat) (chars : List Char) : Option (List String) :=
+  match fuel, chars with
+  | _, [] => some []
+  | 0, _ :: _ => none
+  | n + 1, c :: rest =>
+    let emit := fun (token : List Char) next => (lex n next).map (String.ofList token :: ·)
+    if whitespace c then lex n rest
+    else if asciiName c then
+      let ident := fun x => asciiName x || asciiDigit x
+      emit (c :: rest.takeWhile ident) (rest.dropWhile ident)
+    else if asciiDigit c then
+      emit (c :: rest.takeWhile asciiDigit) (rest.dropWhile asciiDigit)
+    else if c == '"' then
+      (scanString rest).bind fun (quoted, next) => emit (c :: quoted) next
+    else
+      match c, rest with
+      | '/', '/' :: tail => lex n (tail.dropWhile (· != '\n'))
+      | '.', '.' :: '.' :: tail => emit ['.', '.', '.'] tail
+      | '=', '>' :: tail => emit ['=', '>'] tail
+      | '=', '=' :: tail => emit ['=', '='] tail
+      | '!', '=' :: tail => emit ['!', '='] tail
+      | '<', '=' :: tail => emit ['<', '='] tail
+      | '>', '=' :: tail => emit ['>', '='] tail
+      | _, _ =>
+        if "{}()[]:,.=+-<>'".toList.contains c then emit [c] rest else none
+
+def localChunk (bytes : String) (tokens : List String) : Bool :=
+  decide (0 < bytes.length ∧ bytes.length ≤ 256) &&
+    bytes.toList.all (fun c => decide (c.toNat < 128)) &&
+    ((bytes.toList.reverse.head?) == some '\n') &&
+    (lex bytes.length bytes.toList == some tokens)
+
+def LocalLex (bytes : String) (tokens : List String) : Prop :=
+  localChunk bytes tokens = true
+
+instance (bytes : String) (tokens : List String) : Decidable (LocalLex bytes tokens) :=
+  inferInstanceAs (Decidable (localChunk bytes tokens = true))
+
+-- Every new chunk starts just after LF. LF terminates comments, and an
+-- unterminated string or unknown character fails the local lexer.
+inductive LexSpan : Nat → Nat → String → List String → Prop where
+  | one {start length : Nat} {bytes : String} {tokens : List String} :
+      LocalLex bytes tokens → bytes.length = length →
+      LexSpan start (start + length) bytes tokens
+  | join : LexSpan lo mid left lt → LexSpan mid hi right rt →
+      LexSpan lo hi (left ++ right) (lt ++ rt)
+
+structure Checked (code : Code) (lo hi : Nat) (raw : String) : Prop where
+  witnessed : ∃ tokens, LexSpan lo hi raw tokens ∧ code.tokens = tokens
+  wellFormed : code.valid = true
+
+def Checked.ofSpan {code : Code} {lo hi : Nat} {raw : String} (tokens : List String) (span : LexSpan lo hi raw tokens)
+    (parsed : code.tokens = tokens) (valid : code.valid = true) :
+    Checked code lo hi raw :=
+  ⟨⟨tokens, span, parsed⟩, valid⟩
+
+def recordHeader (name : String) (fields : List (String × Ty)) (trail : Bool) : Code :=
+  ⟨["type", name, "=", "{"] ++ comma (fields.map fun (n, t) => [n, ":"] ++ t.tokens) trail ++ ["}"],
+    0, true⟩
+
+def varHeader (name : String) (t : Ty) : Code :=
+  ⟨["var", name, ":"] ++ t.tokens, 0, true⟩
+
+def distinctNames (names : List String) : Bool :=
+  names.all fun n => (names.filter (· == n)).length == 1

@@ -1,0 +1,918 @@
+{
+  "bytes": 43628,
+  "chunks": 227,
+  "spans": {
+    "module": {
+      "lines": [
+        5,
+        5
+      ],
+      "bytes": [
+        322,
+        344
+      ],
+      "chunks": [
+        2
+      ],
+      "tokens": 3,
+      "references": [],
+      "judgment": "XAcquisition.checked_module"
+    },
+    "Result": {
+      "lines": [
+        6,
+        6
+      ],
+      "bytes": [
+        344,
+        419
+      ],
+      "chunks": [
+        3
+      ],
+      "tokens": 20,
+      "references": [],
+      "judgment": "XAcquisition.checked_Result"
+    },
+    "Caller": {
+      "lines": [
+        7,
+        9
+      ],
+      "bytes": [
+        419,
+        528
+      ],
+      "chunks": [
+        4
+      ],
+      "tokens": 33,
+      "references": [],
+      "judgment": "XAcquisition.checked_Caller"
+    },
+    "State": {
+      "lines": [
+        10,
+        14
+      ],
+      "bytes": [
+        528,
+        747
+      ],
+      "chunks": [
+        5
+      ],
+      "tokens": 59,
+      "references": [],
+      "judgment": "XAcquisition.checked_State"
+    },
+    "Input": {
+      "lines": [
+        15,
+        15
+      ],
+      "bytes": [
+        747,
+        839
+      ],
+      "chunks": [
+        6
+      ],
+      "tokens": 32,
+      "references": [],
+      "judgment": "XAcquisition.checked_Input"
+    },
+    "outcome": {
+      "lines": [
+        17,
+        18
+      ],
+      "bytes": [
+        840,
+        1004
+      ],
+      "chunks": [
+        8
+      ],
+      "tokens": 40,
+      "references": [],
+      "judgment": "XAcquisition.checked_outcome"
+    },
+    "u0": {
+      "lines": [
+        19,
+        19
+      ],
+      "bytes": [
+        1004,
+        1056
+      ],
+      "chunks": [
+        9
+      ],
+      "tokens": 14,
+      "references": [
+        "outcome"
+      ],
+      "judgment": "XAcquisition.checked_u0"
+    },
+    "u1": {
+      "lines": [
+        20,
+        20
+      ],
+      "bytes": [
+        1056,
+        1108
+      ],
+      "chunks": [
+        10
+      ],
+      "tokens": 14,
+      "references": [
+        "outcome"
+      ],
+      "judgment": "XAcquisition.checked_u1"
+    },
+    "d0": {
+      "lines": [
+        21,
+        21
+      ],
+      "bytes": [
+        1108,
+        1159
+      ],
+      "chunks": [
+        11
+      ],
+      "tokens": 14,
+      "references": [
+        "outcome"
+      ],
+      "judgment": "XAcquisition.checked_d0"
+    },
+    "unsent0": {
+      "lines": [
+        22,
+        22
+      ],
+      "bytes": [
+        1159,
+        1215
+      ],
+      "chunks": [
+        12
+      ],
+      "tokens": 14,
+      "references": [
+        "outcome"
+      ],
+      "judgment": "XAcquisition.checked_unsent0"
+    },
+    "idle": {
+      "lines": [
+        24,
+        26
+      ],
+      "bytes": [
+        1271,
+        1388
+      ],
+      "chunks": [
+        14
+      ],
+      "tokens": 36,
+      "references": [
+        "u0"
+      ],
+      "judgment": "XAcquisition.checked_idle"
+    },
+    "initial": {
+      "lines": [
+        27,
+        31
+      ],
+      "bytes": [
+        1388,
+        1662
+      ],
+      "chunks": [
+        15,
+        16
+      ],
+      "tokens": 70,
+      "references": [
+        "idle"
+      ],
+      "judgment": "XAcquisition.checked_initial"
+    },
+    "roles": {
+      "lines": [
+        32,
+        32
+      ],
+      "bytes": [
+        1662,
+        1691
+      ],
+      "chunks": [
+        17
+      ],
+      "tokens": 10,
+      "references": [],
+      "judgment": "XAcquisition.checked_roles"
+    },
+    "callers": {
+      "lines": [
+        33,
+        33
+      ],
+      "bytes": [
+        1691,
+        1725
+      ],
+      "chunks": [
+        18
+      ],
+      "tokens": 12,
+      "references": [],
+      "judgment": "XAcquisition.checked_callers"
+    },
+    "state": {
+      "lines": [
+        36,
+        36
+      ],
+      "bytes": [
+        1801,
+        1820
+      ],
+      "chunks": [
+        20
+      ],
+      "tokens": 4,
+      "references": [],
+      "judgment": "XAcquisition.checked_state"
+    },
+    "input": {
+      "lines": [
+        37,
+        37
+      ],
+      "bytes": [
+        1820,
+        1839
+      ],
+      "chunks": [
+        21
+      ],
+      "tokens": 4,
+      "references": [],
+      "judgment": "XAcquisition.checked_input"
+    },
+    "event": {
+      "lines": [
+        39,
+        40
+      ],
+      "bytes": [
+        1840,
+        1992
+      ],
+      "chunks": [
+        23
+      ],
+      "tokens": 52,
+      "references": [],
+      "judgment": "XAcquisition.checked_event"
+    },
+    "record": {
+      "lines": [
+        41,
+        45
+      ],
+      "bytes": [
+        1992,
+        2127
+      ],
+      "chunks": [
+        24
+      ],
+      "tokens": 36,
+      "references": [],
+      "judgment": "XAcquisition.checked_record"
+    },
+    "init": {
+      "lines": [
+        46,
+        46
+      ],
+      "bytes": [
+        2127,
+        2185
+      ],
+      "chunks": [
+        25
+      ],
+      "tokens": 19,
+      "references": [
+        "event",
+        "initial",
+        "record"
+      ],
+      "judgment": "XAcquisition.checked_init"
+    },
+    "caller": {
+      "lines": [
+        48,
+        49
+      ],
+      "bytes": [
+        2186,
+        2307
+      ],
+      "chunks": [
+        27
+      ],
+      "tokens": 43,
+      "references": [
+        "idle"
+      ],
+      "judgment": "XAcquisition.checked_caller"
+    },
+    "update": {
+      "lines": [
+        50,
+        51
+      ],
+      "bytes": [
+        2307,
+        2416
+      ],
+      "chunks": [
+        28
+      ],
+      "tokens": 38,
+      "references": [],
+      "judgment": "XAcquisition.checked_update"
+    },
+    "journal": {
+      "lines": [
+        52,
+        53
+      ],
+      "bytes": [
+        2416,
+        2527
+      ],
+      "chunks": [
+        29
+      ],
+      "tokens": 36,
+      "references": [],
+      "judgment": "XAcquisition.checked_journal"
+    },
+    "row": {
+      "lines": [
+        54,
+        55
+      ],
+      "bytes": [
+        2527,
+        2642
+      ],
+      "chunks": [
+        30
+      ],
+      "tokens": 41,
+      "references": [],
+      "judgment": "XAcquisition.checked_row"
+    },
+    "at": {
+      "lines": [
+        56,
+        56
+      ],
+      "bytes": [
+        2642,
+        2709
+      ],
+      "chunks": [
+        31
+      ],
+      "tokens": 24,
+      "references": [
+        "caller"
+      ],
+      "judgment": "XAcquisition.checked_at"
+    },
+    "advance": {
+      "lines": [
+        61,
+        62
+      ],
+      "bytes": [
+        2947,
+        3076
+      ],
+      "chunks": [
+        33
+      ],
+      "tokens": 43,
+      "references": [
+        "caller",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_advance"
+    },
+    "finish": {
+      "lines": [
+        63,
+        64
+      ],
+      "bytes": [
+        3076,
+        3257
+      ],
+      "chunks": [
+        34
+      ],
+      "tokens": 63,
+      "references": [
+        "caller",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_finish"
+    },
+    "openFd": {
+      "lines": [
+        67,
+        68
+      ],
+      "bytes": [
+        3415,
+        3551
+      ],
+      "chunks": [
+        36
+      ],
+      "tokens": 47,
+      "references": [
+        "caller",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_openFd"
+    },
+    "inode": {
+      "lines": [
+        69,
+        70
+      ],
+      "bytes": [
+        3551,
+        3697
+      ],
+      "chunks": [
+        37
+      ],
+      "tokens": 36,
+      "references": [],
+      "judgment": "XAcquisition.checked_inode"
+    },
+    "fixture": {
+      "lines": [
+        79,
+        82
+      ],
+      "bytes": [
+        4254,
+        4403
+      ],
+      "chunks": [
+        41
+      ],
+      "tokens": 43,
+      "references": [
+        "event",
+        "record"
+      ],
+      "judgment": "XAcquisition.checked_fixture"
+    },
+    "enterAt": {
+      "lines": [
+        85,
+        95
+      ],
+      "bytes": [
+        4562,
+        5123
+      ],
+      "chunks": [
+        43,
+        44,
+        45
+      ],
+      "tokens": 152,
+      "references": [
+        "caller",
+        "event",
+        "idle",
+        "record",
+        "roles",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_enterAt"
+    },
+    "enter": {
+      "lines": [
+        96,
+        96
+      ],
+      "bytes": [
+        5123,
+        5187
+      ],
+      "chunks": [
+        46
+      ],
+      "tokens": 22,
+      "references": [
+        "enterAt"
+      ],
+      "judgment": "XAcquisition.checked_enter"
+    },
+    "preview": {
+      "lines": [
+        104,
+        109
+      ],
+      "bytes": [
+        5518,
+        5907
+      ],
+      "chunks": [
+        49,
+        50
+      ],
+      "tokens": 101,
+      "references": [
+        "advance",
+        "at",
+        "d0",
+        "event",
+        "finish",
+        "record"
+      ],
+      "judgment": "XAcquisition.checked_preview"
+    },
+    "seen": {
+      "lines": [
+        118,
+        122
+      ],
+      "bytes": [
+        6321,
+        6517
+      ],
+      "chunks": [
+        53
+      ],
+      "tokens": 54,
+      "references": [
+        "row"
+      ],
+      "judgment": "XAcquisition.checked_seen"
+    },
+    "readSynced": {
+      "lines": [
+        123,
+        124
+      ],
+      "bytes": [
+        6517,
+        6645
+      ],
+      "chunks": [
+        54
+      ],
+      "tokens": 35,
+      "references": [
+        "journal"
+      ],
+      "judgment": "XAcquisition.checked_readSynced"
+    },
+    "read": {
+      "lines": [
+        125,
+        153
+      ],
+      "bytes": [
+        6645,
+        8436
+      ],
+      "chunks": [
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63
+      ],
+      "tokens": 381,
+      "references": [
+        "advance",
+        "at",
+        "caller",
+        "event",
+        "finish",
+        "outcome",
+        "readSynced",
+        "record",
+        "row",
+        "seen",
+        "u0",
+        "u1",
+        "unsent0",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_read"
+    },
+    "directory": {
+      "lines": [
+        172,
+        177
+      ],
+      "bytes": [
+        9253,
+        9554
+      ],
+      "chunks": [
+        68,
+        69
+      ],
+      "tokens": 85,
+      "references": [
+        "at",
+        "caller",
+        "event",
+        "finish",
+        "record",
+        "u0",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_directory"
+    },
+    "exclusive": {
+      "lines": [
+        178,
+        189
+      ],
+      "bytes": [
+        9554,
+        10149
+      ],
+      "chunks": [
+        70,
+        71,
+        72
+      ],
+      "tokens": 143,
+      "references": [
+        "advance",
+        "at",
+        "event",
+        "finish",
+        "openFd",
+        "record",
+        "u0"
+      ],
+      "judgment": "XAcquisition.checked_exclusive"
+    },
+    "lookup": {
+      "lines": [
+        198,
+        207
+      ],
+      "bytes": [
+        10612,
+        11072
+      ],
+      "chunks": [
+        75,
+        76
+      ],
+      "tokens": 128,
+      "references": [
+        "at",
+        "event",
+        "finish",
+        "inode",
+        "openFd",
+        "record",
+        "u0"
+      ],
+      "judgment": "XAcquisition.checked_lookup"
+    },
+    "cleanup": {
+      "lines": [
+        208,
+        209
+      ],
+      "bytes": [
+        11072,
+        11196
+      ],
+      "chunks": [
+        77
+      ],
+      "tokens": 43,
+      "references": [
+        "caller",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_cleanup"
+    },
+    "validate": {
+      "lines": [
+        210,
+        217
+      ],
+      "bytes": [
+        11196,
+        11520
+      ],
+      "chunks": [
+        78,
+        79
+      ],
+      "tokens": 85,
+      "references": [
+        "advance",
+        "at",
+        "cleanup",
+        "event",
+        "record"
+      ],
+      "judgment": "XAcquisition.checked_validate"
+    },
+    "opposing": {
+      "lines": [
+        218,
+        219
+      ],
+      "bytes": [
+        11520,
+        11676
+      ],
+      "chunks": [
+        80
+      ],
+      "tokens": 58,
+      "references": [
+        "caller",
+        "callers"
+      ],
+      "judgment": "XAcquisition.checked_opposing"
+    },
+    "flock": {
+      "lines": [
+        220,
+        229
+      ],
+      "bytes": [
+        11676,
+        12115
+      ],
+      "chunks": [
+        81,
+        82
+      ],
+      "tokens": 121,
+      "references": [
+        "at",
+        "caller",
+        "cleanup",
+        "event",
+        "opposing",
+        "record",
+        "update"
+      ],
+      "judgment": "XAcquisition.checked_flock"
+    },
+    "closeRejected": {
+      "lines": [
+        230,
+        238
+      ],
+      "bytes": [
+        12115,
+        12474
+      ],
+      "chunks": [
+        83,
+        84
+      ],
+      "tokens": 98,
+      "references": [
+        "at",
+        "caller",
+        "event",
+        "finish",
+        "record",
+        "u0"
+      ],
+      "judgment": "XAcquisition.checked_closeRejected"
+    },
+    "acquisition": {
+      "lines": [
+        456,
+        469
+      ],
+      "bytes": [
+        23261,
+        23809
+      ],
+      "chunks": [
+        134,
+        135,
+        136
+      ],
+      "tokens": 130,
+      "references": [
+        "at",
+        "caller",
+        "callers",
+        "opposing"
+      ],
+      "judgment": "XAcquisition.checked_acquisition"
+    }
+  },
+  "obligations": {
+    "init": "initial_acquisition",
+    "caller/update": [
+      "caller_slots",
+      "update_slots"
+    ],
+    "advance/validate": [
+      "advance_clears_cause",
+      "validate_edge",
+      "validate_clears_cause"
+    ],
+    "opposing/cleanup": [
+      "opposing_slots",
+      "cleanup_frame",
+      "cleanup_preserves_opposing"
+    ],
+    "flock": {
+      "actors": [
+        1,
+        2,
+        3
+      ],
+      "io": [
+        false,
+        true
+      ],
+      "theorems": [
+        "flock_edge",
+        "flock_event_acquisition",
+        "flock_event_conflict",
+        "flock_held_or_conflict",
+        "flock_acquisition"
+      ]
+    },
+    "acquisitionClauses": [
+      {
+        "lines": [
+          461,
+          462
+        ],
+        "control": "stepArbitraryFallback"
+      },
+      {
+        "lines": [
+          463,
+          464
+        ],
+        "controls": [
+          "stepIOAsBusy",
+          "stepBusyCloseIO"
+        ]
+      },
+      {
+        "lines": [
+          465,
+          466
+        ],
+        "theorem": "flock_event_acquisition",
+        "control": "stale_cause_rejected"
+      }
+    ]
+  },
+  "sourceSha256": "579ff9fb13d56b0bb446d62220c496de4549a25e278c88bf6cc5904d52165bb4",
+  "control": null
+}
