@@ -40,3 +40,42 @@ may hold the catalog observation lock while publishing. The clock must
 be bounded and must never acquire a catalog or host lock. On an invalid
 request do not revoke another selection. A trusted observation that the
 selected authority has been replaced invalidates that selection.
+
+## Operating and integration notes
+
+Use `known_vendor` to distinguish a recognized unsupported vendor from
+invalid syntax. `PROTOCOL_VERSION` and `HELP` provide the native leaf's
+version and help text for the CLI dispatcher.
+
+For example, a launcher that supplies a private grant on fd 3 for blue
+and a synthetic Muse fixture can invoke:
+
+```sh
+noko ai subscription-usage --profile-dir "$ROOT" --profile blue --vendor muse-acp --source allowance --quota-grant-fd 3
+```
+
+The bridge receives `quota-read muse allowance`. Given five-hour usage of
+40% and weekly usage of 75%, a fresh sample without resets is available with
+headroom 25000000/100000000. Zero is a measurement. Credit-only data has
+null headroom. A known reset at or before receipt makes the sample stale
+while retaining its measured values. Poll again explicitly to refresh.
+
+The isolated service factory owns its local grant and observes the catalog
+before selection, during supervision and again under the catalog lock
+for publication. A matching request never mounts configuration resources.
+At the final fence pass the earlier of the transport and poll deadlines.
+A consuming caller also compares the entire returned result with its
+staged candidate, enforces transport liveness through handoff and reports
+cleanup uncertainty independently of the primary failure.
+Use `mesh_headroom` only with a published result. It supplies a ratio for
+current fresh windows and omits an absent, failed or stale measurement.
+
+Run the importing tests against a private executable directory on Darwin.
+They create private fixtures beside the test binary, use only synthetic
+data and foreground children, and exercise the production process path.
+
+```sh
+odin check odin/quotaquery -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access -no-entry-point
+odin check odin/quotaquery/consumer -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access -no-entry-point
+odin test odin/quotaquery/consumer -vet -vet-nil-deref -vet-uninitialized -vet-atomic-access -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/quotaquery-consumer"
+```
