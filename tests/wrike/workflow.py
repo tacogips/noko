@@ -321,6 +321,8 @@ def correlated_loss(binary):
         j.preview("tasks.create", "edit", selected, expected=3)
         j.preview("tasks.create", "edit", selected, "--reader-account", "replacement",
                   "--reader-grant", "tasks.list", expected=3)
+        j.preview("tasks.create", "edit", selected, *reader, expected=(1, 3),
+                  env={"RH_FAIL_PROBE": "release_fail"})
         assert peer.count() == 0
         revoked = j.preview("tasks.create", "edit", selected, *reader)
         cli.wrike("auth", "logout", "--account", "read")

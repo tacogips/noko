@@ -147,4 +147,3 @@ build_effect :: proc(effect: Effect, account, reader_account: string, reader_gra
 	}
 	return {}, false
 }
-
