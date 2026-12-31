@@ -62,12 +62,12 @@ module Interrupt {
     leaseFenced: false, claimReleased: false}
   pure val none: Reply = {disposition: "", refusal: "", scan: noScan, applyResult: noApply,
     host: noHost, writer: noWriter, writerRefusal: ""}
-  pure def snapshot(s: World, next: World): Before = {
+  pure def snapshot(s: World, postState: World): Before = {
     expiry: s.expiry, ordinal: s.ordinal, anchorWall: s.anchorWall, anchorTick: s.anchorTick,
     pollWall: s.pollWall, pollTick: s.pollTick, polled: s.polled, wall: s.wall, tick: s.tick,
     elapsed: s.rawElapsed, idle: s.idle, wallSound: s.wallSound, tickSound: s.tickSound,
     version: s.version, fence: s.fence,
-    stage: s.stage, cancelled: s.cancelled, lost: s.lost, sameImage: s == next,
+    stage: s.stage, cancelled: s.cancelled, lost: s.lost, sameImage: s == postState,
     confirmedElapsed: s.confirmedElapsed, confirmedIdle: s.confirmedIdle, confirmedKnown: s.confirmedKnown
   }
   pure val noBefore = snapshot(initial, initial)
