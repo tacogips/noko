@@ -665,3 +665,39 @@ specifies separate checks for the observer, captures and cleanup
 passing controls. Check modes covered 1,588 commands in 1,142 files
 (`safety71e.log`, `modes71e.log`). The independent worker, full
 controlled journeys and live host checks remain open.
+
+## Passive image evidence and bounded reads on 2027-01-01
+
+At `94cca76fb` all 18 files matched seven independently reviewed
+revisions, including their modes. The dependencies of both packages
+remained unchanged (`ival72b.log`, `ideps72b.log`, `iloc72b.log`).
+
+* `07442339f` checks both rounds of nested file metadata observation.
+  Its 143 tests passed. Directory creation and checked tree walks remain
+  separate obligations.
+* `0ecd4c31e` distinguishes a lingering device from a replaced mount
+  point. All 137 tests passed after the fixture correction. These
+  comparisons use supplied facts and cannot establish live ownership.
+* `4a5400334` checks image component scans through the delivery progress
+  callback. The last review added a forced check at the 16 MiB boundary.
+  All 49 tests passed after correcting the fixture widths and the
+  boundary case. Delivery callers still need to propagate that callback.
+* `893a16f67`, `797c440fc` and `068a8b388` respectively cover the
+  snapshot and revision, parent chain and stage values. Their package
+  runs passed 152, 151 and 150 tests. These passive codecs confer no
+  release authority.
+* The synthetic child oracle at `92c74466b` passed. Its first log
+  parser expected the plural test summary and failed after a successful
+  run. Rechecking the original singular result required no rerun
+  (`imcustor1.log`, `imcustorparse1.log`). After integration the
+  changed overlay passed one test with its 65 inputs checked on both
+  sides (`icustor72b.log`). Native observation and host qualification
+  remain open.
+
+The integrated image and delivery packages passed 176 and 49 tests.
+The same counts passed under the address and thread sanitizers
+(`imjoin72b.log`, `ilocal72b.log`, `imasan72b.log`, `imtsan72b.log`,
+`ilasan72b.log`, `iltsan72b.log`). Safety found no issues in 3,881
+files and all seven controls passed. Mode checks covered 1,588 commands
+in 1,142 files (`safety72b.log`, `modes72b.log`). These results cover
+only the stated packages and fixtures.
