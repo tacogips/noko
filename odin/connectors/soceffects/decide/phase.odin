@@ -26,7 +26,7 @@ State :: struct {
 }
 
 Stage :: enum u8 {Invalid, Ready, Claimed, Observed, Published}
-Event :: enum u8 {Invalid, Durable_Claim, Wire_Observation, Durable_Receipt}
+Event :: enum u8 {Invalid, Start, Durable_Claim, Wire_Observation, Durable_Receipt}
 Decision :: enum u8 {Stop, Claim, Submit, Publish, Next}
 
 Observation :: struct {
@@ -41,6 +41,8 @@ advance :: proc(state: State, observation: Observation) -> (State, Decision) {
 	next := state
 	switch observation.event {
 	case .Invalid:
+	case .Start:
+		if state.stage == .Ready && observation.result == .Invalid {return state, .Claim}
 	case .Durable_Claim:
 		if state.stage == .Ready && observation.result == .Invalid {
 			next.stage = .Claimed
@@ -53,7 +55,8 @@ advance :: proc(state: State, observation: Observation) -> (State, Decision) {
 			return next, .Publish
 		}
 	case .Durable_Receipt:
-		if state.stage == .Observed && observation.result == state.result {
+		if state.stage == .Observed && observation.result == state.result &&
+		   state.result >= .Unsent && state.result <= .Unknown {
 			next.stage = .Published
 			return next, (.Next if state.result == .Complete else .Stop)
 		}

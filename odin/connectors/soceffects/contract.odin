@@ -6,6 +6,7 @@ import "core:sys/posix"
 import "core:time"
 import http "../../../vendor/odin-http-client/odin/http"
 import transport "../transport"
+import secret "../secret"
 import phase "decide"
 
 Digest :: phase.Digest
@@ -18,6 +19,8 @@ APPROVAL_SECONDS :: 300
 MAX_PHASES :: 65_536
 MAX_ID :: 512
 MAX_CURSOR :: 4096
+MAX_FILE_REFS :: 128
+MAX_CONTINUATION :: 8192
 MAX_TARGET :: 16 * 1024
 
 Access :: struct {
@@ -34,11 +37,14 @@ Point :: enum u8 {
 
 Authorization :: struct {
 	point: Point,
+	purpose: Point, // origin of a before-send or publication check
 	access: Access,
 	intent: Intent_ID,
 	phase: u32,
 	launch: Digest, // host's dispatch commitment; empty for standalone
-	http_authority: string,
+	http_authority, http_target, file_path: string,
+	method: Method,
+	wire: Digest,
 }
 
 Fault :: enum u8 {
@@ -57,6 +63,8 @@ Context :: struct {
 	live: proc(user: rawptr) -> bool,
 	authorize: proc(user: rawptr, request: Authorization) -> bool,
 	wall_seconds: proc(user: rawptr) -> i64,
+	anchor: Anchor, // required for Meta effect claims, publication and restart
+	test_transport: ^transport.Test_Setup, // offline fixtures only
 	fault: proc(user: rawptr, at: Fault, ordinal: u32) -> bool,
 }
 
@@ -71,29 +79,39 @@ Response :: transport.Response
 Wire :: struct {
 	method: Method,
 	authority, target: string,
+	sealed_target: secret.Secret, // optional protected full target; target holds only its path
+	correlation: string, // safe provider identifier expected by reconciliation
 	headers: []Field,
 	body: []u8,
 	file: ^Checked_File,
+	prefix, suffix: []u8, // optional bounded multipart framing around a file region
 	region: Region,
 	credential: Maybe(Credential),
+	developer_token: Maybe(Credential), // Ads only; secret stays outside wire commitment
 	limits: Wire_Limits,
+	streamed: bool, // body goes only to a bounded foreground stream callback
+	transient_attempts: u8, // reviewed per-family attempts, 0 selects 1
 }
 
 Mode :: enum u8 {Invalid, Exact, From_Predecessor}
 
 Phase :: struct {
 	mode: Mode,
+	inspect: bool, // separately authorized read-only phase
 	wire: Digest, // exact wire digest or a typed, immutable recipe digest
 	reply: Digest, // typed allowed reply and matching requirements
 }
 
 Plan :: struct {
 	access: Access,
+	resource: Digest, // resource shared by concurrent presentations
 	action: Digest, // stable effect identity on this owner/resource
 	operands: Digest, // committed typed operands, input files, prior state and assertions
 	preview: Digest, // saved catalog and step, zero for standalone
 	previous: Intent_ID, // prior attempt verified to have made no effect, if any
 	phases: []Phase, // one-based implicit predecessor chain
+	files: []File_Ref, // same canonical order at preview and apply
+	pinned: []^Checked_File, // apply borrows a verified handle per file
 	user: rawptr,
 	materialize: Materialize,
 	match: Match,
@@ -120,6 +138,9 @@ Outcome :: struct {
 	correlation_len: u16,
 	evidence: Digest,
 	acknowledged: u64,
+	continuation: [MAX_CONTINUATION]u8,
+	continuation_len: u16,
+	written: int, // bytes rendered in the caller's output buffer
 	durable: bool,
 }
 
@@ -150,11 +171,14 @@ Checked_File :: struct {
 	digest: Digest,
 	identity: Digest,
 	open: bool,
+	root: posix.FD,
+	path: string, // borrowed through file_close
 }
 
 Read_Bounds :: struct {
 	pages: int,
 	bytes: u64,
+	items: u64, // zero uses the row decoder's own item limit
 	cursor_bytes: int,
 }
 
@@ -170,3 +194,7 @@ Verified_Verdict :: enum u8 {Invalid, Pending, Effect, No_Effect}
 
 Reconcile_Match :: #type proc(user: rawptr, original: ^Outcome, response: ^Response,
 	allocator: mem.Allocator) -> (Verified_Verdict, Receipt)
+
+Anchor_Point :: enum u8 {Claim, Recover, Receipt, Reconcile}
+Anchor :: #type proc(user: rawptr, at: Anchor_Point, intent: Intent_ID,
+	phase: u32, plan, evidence: Digest) -> bool
