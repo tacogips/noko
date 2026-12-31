@@ -2,16 +2,20 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,6 +26,8 @@ import offline_launcher as launcher
 from launcher_session import bundle_roles
 
 REVIEW = "ab" * 32
+LEGACY_LOCK = ".noko/nokoapp/app.lock"
+PROFILE_LOCK = ".noko/nokoapp/run/app.lock"
 
 
 def exact(sock, length):
@@ -135,8 +141,8 @@ def launch(run, receipt):
     return launcher.control(run, {"launch": selection(receipt)})
 
 
-def reconcile(run, receipt):
-    return launcher.control(run, {"reconcile": {**selection(receipt), "incumbent_released": True}})
+def reconcile(run, receipt, released=True):
+    return launcher.control(run, {"reconcile": {**selection(receipt), "incumbent_released": released}})
 
 
 def refused(operation, *args):
@@ -353,6 +359,189 @@ def protocol_fault(run, receipt, mode):
     assert launch(run, receipt)["status"] == "joined"
 
 
+def private_lock(path):
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+
+
+def fixture_incumbent(paths):
+    with ExitStack() as stack:
+        for path in paths:
+            fd = private_lock(path)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print("ready", flush=True)
+        assert sys.stdin.buffer.read(1) == b""
+
+
+@contextmanager
+def incumbent(run, *paths):
+    home = run.path / "home"
+    with subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                           "--fixture-incumbent", *(str(home / path) for path in paths)],
+                          cwd=home, env={"HOME": str(home), "TMPDIR": str(run.path / "scratch")},
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            assert select.select([child.stdout], [], [], 10)[0], "incumbent never obtained its locks"
+            assert child.stdout.read(6) == b"ready\n"
+            parent, _, birth = launcher.darwin.process(child.pid)
+            assert parent == os.getpid() and birth > 0 and child.poll() is None
+            yield child
+        finally:
+            child.stdin.close()
+            try:
+                assert child.wait(timeout=10) == 0
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise
+
+
+def profile_paths(run):
+    app = run.path / "home/.noko/nokoapp"
+    app.parent.mkdir(mode=0o700)
+    app.mkdir(mode=0o700)
+    return app, app / "run"
+
+
+def blocked_release(run, receipt):
+    refused(launch, run, receipt)
+    refused(install, run, receipt, receipt["current"])
+    refused(run.put_input, "locked-input", b"blocked")
+    assert not (run.path / "workspace/locked-input").exists()
+
+
+def exact_release(run, receipt):
+    for confirmation in (False, 1):
+        try:
+            reconcile(run, receipt, confirmation)
+        except ValueError as exc:
+            assert str(exc) == "an independent incumbent observation is required"
+        else:
+            raise AssertionError("missing literal independent confirmation")
+        blocked_release(run, receipt)
+    refused(reconcile, run, dict(receipt, transaction="de" * 16))
+    blocked_release(run, receipt)
+    delivery_mode = run.path / "scratch/delivery-mode"
+    for mode in ("wrong-receipt", "cleanup"):
+        delivery_mode.write_text(mode)
+        try:
+            refused(reconcile, run, receipt)
+            blocked_release(run, receipt)
+        finally:
+            delivery_mode.unlink()
+    assert reconcile(run, receipt) == {"status": "reconciled"}
+    run.put_input("locked-input", b"released")
+    set_peer(run, "clean")
+    assert launch(run, receipt) == {"status": "joined", "exit": 0}
+
+
+def incumbent_contention(run, receipt, mode, held, other_free):
+    _, profile = profile_paths(run)
+    if held == PROFILE_LOCK or other_free:
+        profile.mkdir(mode=0o700)
+    if other_free:
+        free = PROFILE_LOCK if held == LEGACY_LOCK else LEGACY_LOCK
+        os.close(private_lock(run.path / "home" / free))
+    scratch = set_peer(run, mode)
+    with incumbent(run, held) as child:
+        status = "attached" if mode == "attach" else "fenced"
+        assert launch(run, receipt) == {"status": status, "exit": 0}
+        assert (scratch / "peer-ack").is_file() and child.poll() is None
+        blocked_release(run, receipt)
+        try:
+            reconcile(run, receipt)
+        except BlockingIOError as exc:
+            assert exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+            assert exc.strerror == f"profile lock is held: {held}"
+        else:
+            raise AssertionError("a joined product released a live incumbent's lock")
+        blocked_release(run, receipt)
+    exact_release(run, receipt)
+
+
+@contextmanager
+def profile_fault(profile, fault):
+    leaf = profile / "app.lock"
+    if fault == "unsafe-run":
+        profile.symlink_to(profile.parent, target_is_directory=True)
+        try:
+            yield "unsafe named object"
+        finally:
+            profile.unlink()
+        return
+    if fault == "unsafe-leaf":
+        other = profile / "other.lock"
+        leaf.hardlink_to(other)
+        try:
+            yield "unsafe named object"
+        finally:
+            leaf.unlink()
+        return
+
+    target = profile if fault == "replaced-run" else leaf
+    original = target.with_name(target.name + ".original")
+    lock_identity = leaf.stat().st_ino
+    flock = fcntl.flock
+
+    def replace_after_lock(fd, flags):
+        result = flock(fd, flags)
+        if os.fstat(fd).st_ino == lock_identity:
+            target.rename(original)
+            if target == profile:
+                target.mkdir(mode=0o700)
+            else:
+                os.close(private_lock(target))
+        return result
+
+    with patch.object(fcntl, "flock", replace_after_lock):
+        try:
+            yield "private directory changed" if target == profile else "named object lost continuity"
+        finally:
+            if original.exists():
+                if target == profile:
+                    target.rmdir()
+                else:
+                    target.unlink()
+                original.rename(target)
+
+
+def incumbent_unsafe(run, receipt, fault):
+    _, profile = profile_paths(run)
+    if fault != "unsafe-run":
+        profile.mkdir(mode=0o700)
+        os.close(private_lock(profile / ("other.lock" if fault == "unsafe-leaf" else "app.lock")))
+    set_peer(run, "clean")
+    with profile_fault(profile, fault):
+        assert launch(run, receipt) == {"status": "fenced", "exit": 0}
+    blocked_release(run, receipt)
+    with profile_fault(profile, fault) as diagnostic:
+        try:
+            reconcile(run, receipt)
+        except ValueError as exc:
+            assert str(exc) == diagnostic
+        else:
+            raise AssertionError("unsafe profile custody was reconciled")
+    blocked_release(run, receipt)
+    exact_release(run, receipt)
+
+
+def incumbent_cleanup(run, receipt):
+    pin = launcher.Product.pin
+
+    def failed_close():
+        raise OSError(errno.EIO, "fixture product close failed")
+
+    def pin_with_failed_close(product):
+        pin(product)
+        product.pins.callback(failed_close)
+
+    set_peer(run, "clean")
+    with patch.object(launcher.Product, "pin", pin_with_failed_close):
+        assert launch(run, receipt) == {"status": "fenced", "exit": 0}
+    blocked_release(run, receipt)
+    exact_release(run, receipt)
+
+
 def unjoined_descendant(run, receipt):
     scratch = set_peer(run, "hold")
     try:
@@ -541,9 +730,22 @@ def main():
             with launcher.OfflineRun(fixture, base) as run:
                 idle_fault(run, setup(run, options.peer), mode)
         print("Passed legacy sidecar, file mode and file flags launch refusals", flush=True)
+        for mode in ("clean", "attach"):
+            for held in (LEGACY_LOCK, PROFILE_LOCK):
+                for other_free in (False, True):
+                    with launcher.OfflineRun(fixture, base) as run:
+                        incumbent_contention(run, setup(run, options.peer), mode, held, other_free)
+        for fault in ("unsafe-run", "unsafe-leaf", "replaced-run", "replaced-leaf"):
+            with launcher.OfflineRun(fixture, base) as run:
+                incumbent_unsafe(run, setup(run, options.peer), fault)
+        with launcher.OfflineRun(fixture, base) as run:
+            incumbent_cleanup(run, setup(run, options.peer))
+        print("Passed 13 managed incumbent custody cases", flush=True)
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--fixture-delivery"]:
         sys.exit(fixture_delivery(sys.argv[2:]))
+    if sys.argv[1:2] == ["--fixture-incumbent"]:
+        sys.exit(fixture_incumbent(sys.argv[2:]))
     main()

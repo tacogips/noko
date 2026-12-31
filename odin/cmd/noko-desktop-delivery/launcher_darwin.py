@@ -207,21 +207,51 @@ def group_gone(pid):
 
 
 def profile_unlocked(home_fd):
-    """Observe the incumbent exclusion lock independently of the app's frame."""
+    """Probe both profile lock names under the caller's exclusive run custody."""
     with ExitStack() as stack:
         device = sample(home_fd).device
-        parent = home_fd
-        for leaf, mode in ((".noko", stat.S_IFDIR | 0o700), ("nokoapp", stat.S_IFDIR | 0o700),
-                           ("app.lock", stat.S_IFREG | 0o600)):
+        directory = stat.S_IFDIR | 0o700
+        lock = stat.S_IFREG | 0o600
+        directories, locks, absent = [], [], []
+
+        def observe(parent, leaf, mode, path):
+            try:
+                before = sample(parent, leaf)
+            except FileNotFoundError:
+                absent.append((parent, leaf, path))
+                return None
+            fd, held = open_node(stack, parent, leaf, mode, device)
+            if held.stable() != before.stable():
+                raise ValueError(f"profile object changed while opening: {path}")
+            if mode == directory:
+                directories.append((parent, leaf, fd, held.identity()))
+            else:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise BlockingIOError(exc.errno, f"profile lock is held: {path}") from exc
+                locks.append((parent, leaf, fd, held.stable()))
+            return fd
+
+        noko_fd = observe(home_fd, ".noko", directory, ".noko")
+        if noko_fd is not None:
+            app_fd = observe(noko_fd, "nokoapp", directory, ".noko/nokoapp")
+            if app_fd is not None:
+                observe(app_fd, "app.lock", lock, ".noko/nokoapp/app.lock")
+                run_fd = observe(app_fd, "run", directory, ".noko/nokoapp/run")
+                if run_fd is not None:
+                    observe(run_fd, "app.lock", lock, ".noko/nokoapp/run/app.lock")
+
+        for parent, leaf, fd, frozen in locks:
+            checked_node(parent, leaf, fd, lock, device, frozen)
+        for parent, leaf, path in absent:
             try:
                 sample(parent, leaf)
             except FileNotFoundError:
-                return
-            fd, _ = open_node(stack, parent, leaf, mode, device)
-            if stat.S_ISDIR(mode):
-                parent = fd
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        checked_node(parent, "app.lock", fd, stat.S_IFREG | 0o600, device)
+                continue
+            raise ValueError(f"profile object appeared during probe: {path}")
+        for parent, leaf, fd, expected in directories:
+            private_directory(parent, leaf, fd, device, expected)
 
 
 def spawn_product(session, path, env, mappings, cwd):

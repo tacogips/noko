@@ -444,6 +444,134 @@ generation_attached_release_requires_actual_incumbent_confirmation :: proc(t: ^t
 		{{640, 4901}, true}), .Refused, .Incumbent)
 	generation_expect(t, generation_reconcile(&g, status, status, status, &f.approval.review,
 		{incumbent, true}), .Reconciled)
+	for idle in ([2]bool{false, true}) {
+		generation_check_owned_incumbent(t, idle)
+	}
+}
+
+@(private = "file")
+generation_incumbent_reap :: proc(t: ^testing.T, pid: posix.pid_t, release: posix.FD) -> bool {
+	closed := posix.close(release)
+	status: i32
+	waited := posix.waitpid(pid, &status, {})
+	for waited < 0 && posix.errno() == .EINTR {
+		waited = posix.waitpid(pid, &status, {})
+	}
+	return testing.expect(t, closed == .OK && waited == pid && posix.WIFEXITED(status) &&
+		posix.WEXITSTATUS(status) == 0, "the owned incumbent fixture must close and reap cleanly")
+}
+
+@(private = "file")
+generation_incumbent_reconcile :: proc(g: ^Generation_Guard, f: ^Generation_Fixture, idle: bool,
+	review: ^Generation_Review, exit: Generation_Incumbent_Exit = {}, after_drift := false) -> Generation_Result {
+	baseline := &f.approval.pin
+	if idle {
+		before, after := generation_idle_sample(baseline), generation_idle_sample(baseline)
+		after.physical.status.cleanup_ok = !after_drift
+		return generation_reconcile_idle(g, baseline, &before, baseline, &after, review, exit)
+	}
+	after := baseline.status
+	after.cleanup_ok = !after_drift
+	return generation_reconcile(g, &baseline.status, &baseline.status, &after, review, exit)
+}
+
+@(private = "file")
+generation_incumbent_denied :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Generation_Fixture,
+	idle: bool, fault: Generation_Fault, review: ^Generation_Review, exit: Generation_Incumbent_Exit = {},
+	after_drift := false) {
+	frozen := generation_view(g)
+	result := generation_incumbent_reconcile(g, f, idle, review, exit, after_drift)
+	generation_expect(t, result, .Refused, fault)
+	testing.expect_value(t, generation_view(g), frozen)
+	pin: Generation_Pin
+	testing.expect(t, generation_pin(g, f.approval.session, &pin) && pin == f.approval.pin)
+}
+
+@(private = "file")
+generation_check_owned_incumbent :: proc(t: ^testing.T, idle: bool) {
+	ends: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&ends) == .OK) {return}
+	if posix.fcntl(ends[0], .SETFD, i32(posix.FD_CLOEXEC)) < 0 ||
+	   posix.fcntl(ends[1], .SETFD, i32(posix.FD_CLOEXEC)) < 0 {
+		for fd in ends {testing.expect(t, posix.close(fd) == .OK)}
+		testing.expect(t, false, "could not protect incumbent fixture descriptors")
+		return
+	}
+	uid := posix.geteuid()
+	pid := posix.fork()
+	if pid == 0 {
+		// Only POSIX calls in the forked child. The poll also bounds teardown
+		// if the parent or another process unexpectedly retains a writer.
+		if posix.close(ends[1]) != .OK || posix.geteuid() != uid {posix._exit(1)}
+		ready := posix.pollfd{fd = ends[0], events = {.IN}}
+		if posix.poll(&ready, 1, 10_000) != 1 || .HUP not_in ready.revents {posix._exit(2)}
+		posix._exit(0 if posix.close(ends[0]) == .OK else 3)
+	}
+	reader_closed := posix.close(ends[0])
+	if !testing.expect(t, pid > 1) {
+		testing.expect(t, posix.close(ends[1]) == .OK)
+		return
+	}
+	reaped := false
+	defer if !reaped {generation_incumbent_reap(t, pid, ends[1])}
+	if !testing.expect(t, reader_closed == .OK) {return}
+
+	// The fixture owns the sample given to the retained-guard API. The
+	// synthetic Attached result exercises the guard, without a rendezvous.
+	pair := Generation_Process{i32(pid), wh.desktop_birth(i32(pid))}
+	live := Generation_Incumbent_Exit{pair, wh.desktop_gone(pair.pid, pair.birth)}
+	if !testing.expect(t, pair.birth != 0 && !live.gone) {return}
+
+	f := generation_fixture()
+	session, review := f.approval.session, &f.approval.review
+	guards: [4]Generation_Guard
+	for &g, i in guards {
+		if !generation_to_election(t, &g, &f) {return}
+		result: Generation_Result
+		switch i {
+		case 0: result = generation_election(&g, session, &f.observed, .Attached)
+		case 1: result = generation_election(&g, session, &f.observed, .Attached, {})
+		case 2, 3: result = generation_election(&g, session, &f.observed, .Attached, pair)
+		}
+		if !generation_expect(t, result, .Attached) {return}
+		generation_incumbent_denied(t, &g, &f, idle, .Custody, review)
+		generation_incumbent_denied(t, &g, &f, idle, .Custody, review, live)
+		if !generation_expect(t, generation_join(&g, session, .Not_Stopped, &f.observed), .Not_Stopped) {return}
+		generation_incumbent_denied(t, &g, &f, idle, .Custody, review, live)
+		if i == 3 {continue} // Preserve one unresolved join through incumbent exit.
+		if !generation_expect(t, generation_join(&g, session, .Clean, &f.observed), .Reconcile_Required) {return}
+		generation_incumbent_denied(t, &g, &f, idle, .Incumbent, review)
+		generation_incumbent_denied(t, &g, &f, idle, .Incumbent, review, live)
+	}
+	reaped = true
+	if !generation_incumbent_reap(t, pid, ends[1]) {return}
+	gone := Generation_Incumbent_Exit{pair, wh.desktop_gone(pair.pid, pair.birth)}
+	if !testing.expect(t, gone.gone) {return}
+	for &g in guards[:2] {
+		// A subsequent genuine exit cannot backfill the missing election pair.
+		generation_incumbent_denied(t, &g, &f, idle, .Incumbent, review, gone)
+	}
+	g := &guards[2]
+	wrong_pid, wrong_birth := gone, gone
+	wrong_pid.observed.pid = wh.desktop_pid()
+	wrong_birth.observed.birth ^= 1
+	for exit in ([4]Generation_Incumbent_Exit{{{}, true}, wrong_pid, wrong_birth, gone}) {
+		generation_incumbent_denied(t, &guards[3], &f, idle, .Custody, review, exit)
+	}
+	generation_incumbent_denied(t, g, &f, idle, .Incumbent, review, {{}, true})
+	generation_incumbent_denied(t, g, &f, idle, .Incumbent, review, wrong_pid)
+	generation_incumbent_denied(t, g, &f, idle, .Incumbent, review, wrong_birth)
+	bad_review := review^
+	bad_review.retained.transaction[0] ^= 1
+	generation_incumbent_denied(t, g, &f, idle, .Recovery_Review, &bad_review, gone)
+	generation_incumbent_denied(t, g, &f, idle, .Cleanup, review, gone, true)
+	expected := generation_view(g)
+	expected.life, expected.reconciled = .Available, true
+	generation_expect(t, generation_incumbent_reconcile(g, &f, idle, review, gone), .Reconciled)
+	testing.expect_value(t, generation_view(g), expected)
+	pin: Generation_Pin
+	testing.expect(t, generation_pin(g, session, &pin) && pin == f.approval.pin)
+	generation_expect(t, generation_exec(g, session, &f.observed), .Refused, .Fence)
 }
 
 @(test)
