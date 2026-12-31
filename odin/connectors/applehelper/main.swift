@@ -77,6 +77,9 @@ func terminalFrame(_ request: Request, kind: UInt8, result: Data) throws {
 }
 
 do {
+    #if FIXTURE
+    try fixtureProcessEntry()
+    #endif
     _ = signal(SIGPIPE, SIG_IGN)
     try serve()
 } catch {

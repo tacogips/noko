@@ -1,6 +1,28 @@
 import Darwin
 import Foundation
 
+// The read-only launch tests opt in with a precreated file in the helper's
+// private working directory. Entry is observable before peer or frame checks.
+func fixtureProcessEntry() throws {
+    let fd = open("fixture/child.entry", O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    if fd < 0 && errno == ENOENT { return }
+    guard fd >= 0 else { throw Refusal.failed }
+    let bytes = Array("\(getpid())\n".utf8)
+    let count = bytes.withUnsafeBytes { buffer in
+        var offset = 0
+        guard let start = buffer.baseAddress else { return offset }
+        while offset < buffer.count {
+            let written = write(fd, start.advanced(by: offset), buffer.count - offset)
+            if written < 0 && errno == EINTR { continue }
+            if written <= 0 { break }
+            offset += written
+        }
+        return offset
+    }
+    let closed = close(fd)
+    guard count == bytes.count, closed == 0 else { throw Refusal.failed }
+}
+
 final class FixtureEndpoint: Endpoint {
     struct Store: Codable {
         var attachments: [Attachment]

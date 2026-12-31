@@ -75,7 +75,7 @@ effect_admitted :: proc(run: ^Effect_Run, policy: Policy) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private)
 effect_authorization :: proc(run: ^Effect_Run) -> Status {
 	if !effect_alive(run.child.started) {return .Timeout}
 	current, ok := load_policy(run.home, run.allocator)
@@ -91,7 +91,8 @@ effect_authorization :: proc(run: ^Effect_Run) -> Status {
 native_effect :: proc(ctx: rawptr, request: Effect_Request, allocator: mem.Allocator) -> ([]u8, Failure) {
 	run := Effect_Run {
 		req = request, home = (^Native)(ctx).home,
-		allocator = allocator, child = {send = -1, receive = -1, started = time.tick_now()},
+		allocator = allocator,
+		child = {send = -1, receive = -1, peer_in = -1, peer_out = -1, trace = -1, started = time.tick_now()},
 		stage = {parent = -1, dir = -1}, home_fd = -1, policy_fd = -1,
 	}
 	held, before: px.sigset_t
@@ -99,7 +100,11 @@ native_effect :: proc(ctx: rawptr, request: Effect_Request, allocator: mem.Alloc
 	   px.sigaddset(&held, .SIGINT) != .OK || px.sigaddset(&held, .SIGTERM) != .OK ||
 	   px.pthread_sigmask(.BLOCK, &held, &before) != .NONE {return nil, not_sent(failure(.Native))}
 	data, f := run_effect(&run)
-	reaped, streams_closed := helper_stop(&run.child)
+	reaped, streams_closed, signaled := helper_stop(&run.child)
+	when TEST_TRUST {
+		helper_trace(&run.child, "stop", 1 if reaped else 0, 1 if streams_closed else 0, 1 if signaled else 0)
+		if !effect_close(&run.child.trace) {streams_closed = false}
+	}
 	staging_closed := staging_close(&run.stage)
 	home_closed := effect_close(&run.home_fd)
 	policy_closed := effect_close(&run.policy_fd)
@@ -116,7 +121,8 @@ native_effect :: proc(ctx: rawptr, request: Effect_Request, allocator: mem.Alloc
 		}
 	}
 	restored := px.pthread_sigmask(.SETMASK, &before, nil) == .NONE
-	if f.status == .Ok && (!streams_closed || !staging_closed || !home_closed || !policy_closed || !restored || interrupted) {
+	if f.status == .Ok && (!reaped || !streams_closed || !signaled ||
+	   !staging_closed || !home_closed || !policy_closed || !restored || interrupted) {
 		f = effect_failure(.Native)
 	}
 	if f.status != .Ok {
@@ -180,9 +186,13 @@ run_effect :: proc(run: ^Effect_Run) -> ([]u8, Failure) {
 	}
 
 	when TEST_TRUST {
-		if !fixture_launch_barrier(run.home_fd, run.child.started) {return nil, effect_failure(.Timeout)}
+		run.child.trace = fixture_launch_trace(run.home_fd)
+		if run.child.trace >= 0 {run.child.fixture_fault = fixture_launch_fault(run.home_fd)}
+		if !fixture_launch_barrier(run.home_fd, run.child.started, "hold-launch", "before-launch", "release-launch") {
+			return nil, effect_failure(.Timeout)
+		}
 	}
-	start := helper_start(&run.child, path, work, policy.helper_cdhash)
+	start := helper_start(run, path, work)
 	if start != .Ok {return nil, effect_failure(start)}
 	if authorized := effect_authorization(run); authorized != .Ok {return nil, effect_failure(authorized)}
 	body: [dynamic]u8
@@ -202,7 +212,7 @@ run_effect :: proc(run: ^Effect_Run) -> ([]u8, Failure) {
 	head := wire_header(op, policy.generation)
 	head[2] = 1
 	if status := wire_send(&run.child, head, body[:]); status != .Ok {return nil, effect_failure(status)}
-	if !changes(op) && !effect_close(&run.child.send) {return nil, failure(.Native)}
+	if !changes(op) && !helper_close(&run.child, &run.child.send) {return nil, failure(.Native)}
 
 	kind, answer, status := wire_receive(&run.child, head, a)
 	if status != .Ok {return nil, effect_failure(status)}
@@ -226,7 +236,7 @@ run_effect :: proc(run: ^Effect_Run) -> ([]u8, Failure) {
 		// A partial or failed transfer might have delivered the commit.
 		run.committed = op != .Attachments_Export
 		if status = wire_send(&run.child, head, prepared); status != .Ok {return nil, effect_failure(status)}
-		if !effect_close(&run.child.send) {return nil, failure(.Native)}
+		if !helper_close(&run.child, &run.child.send) {return nil, failure(.Native)}
 		kind, answer, status = wire_receive(&run.child, head, a)
 		if status != .Ok {return nil, effect_failure(status)}
 	} else if changes(op) && kind != 5 {
@@ -342,22 +352,3 @@ finish_export :: proc(run: ^Effect_Run, length: int) -> ([]u8, Failure) {
 }
 
 
-// Only the signed synthetic consumer can hold the gap between preflight and
-// spawn so that the replacement-image test can exercise the live code check.
-when TEST_TRUST {
-	@(private = "file")
-	fixture_launch_barrier :: proc(home: px.FD, started: time.Tick) -> bool {
-		fixture := open_private_dir(home, "fixture")
-		if fixture < 0 {return true}
-		defer effect_close(&fixture)
-		info: px.stat_t
-		if px.fstatat(fixture, "hold-launch", &info, {.SYMLINK_NOFOLLOW}) != .OK {return true}
-		marker := px.openat(fixture, "before-launch", {.WRONLY, .CREAT, .EXCL, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
-		if marker < 0 || !effect_close(&marker) {return false}
-		for effect_alive(started) {
-			if px.fstatat(fixture, "release-launch", &info, {.SYMLINK_NOFOLLOW}) == .OK {return true}
-			time.sleep(time.Millisecond)
-		}
-		return false
-	}
-}

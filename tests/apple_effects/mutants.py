@@ -2,7 +2,8 @@
 import argparse
 from pathlib import Path
 
-from check import Case, HERE, ROOT, absolute_private, cdhash, cross_consent, require, revoked, signed_fixture
+from check import (Case, HERE, ROOT, absolute_private, cdhash, cross_consent, require, revoked, signed_fixture,
+                   suspended_cancel)
 
 
 def main():
@@ -18,7 +19,8 @@ def main():
         clean_pin = cdhash(clean.parent / "NokoAppleNotifier.app", folder)
     else:
         clean, clean_pin = signed_fixture(folder / "clean", package)
-    controls = {"apple_skip_final_grant": revoked, "apple_audio_call_grant": cross_consent}
+    controls = {"apple_skip_final_grant": revoked, "apple_audio_call_grant": cross_consent,
+                "apple_cleanup_resume": suspended_cancel}
     for name, case in controls.items():
         case(Case(folder / (name + "-clean"), clean, clean_pin))
         host, pin = signed_fixture(folder / name, package, mutant=name)

@@ -1,6 +1,7 @@
 """Offline Apple effects consumer with a signed fixture helper."""
 import argparse
 import base64
+import errno
 import fcntl
 import hmac
 import importlib.util
@@ -471,6 +472,175 @@ def loss_cases(c):
     require(29 <= time.monotonic() - started < 36, "stalled exchange exceeded its bounded deadline")
 
 
+def observe_launch(c):
+    provision(c.fixture / "child.calls", b"")
+    provision(c.fixture / "child.entry", b"")
+
+
+def check_launch(c, decision):
+    rows = [(name, *map(int, values)) for name, *values in
+            (row.split() for row in (c.fixture / "child.calls").read_text().splitlines())]
+    calls = iter(rows)
+
+    def take(event):
+        row = next(calls, None)
+        require(row is not None and row[0] == event and len(row) == 5,
+                f"expected {event} in launch transcript, got {row}; calls={rows}")
+        return list(row[1:])
+
+    def close_fd(fd):
+        require(take("close") == [fd, 0, 0, 0], f"expected one successful close of {fd}")
+
+    def signal_to(target, signum, results):
+        actual, sent, error, unused = take("signal")
+        require((actual, sent, unused) == (target, signum, 0) and error in results,
+                f"unexpected signal {(actual, sent, error)}")
+
+    pid, flags, error, group = take("spawn")
+    require(pid > 1 and (flags, error, group) == (0x408E, 0, pid), "expected a suspended private group spawn")
+    send, receive, peer_in, peer_out = take("streams")
+    require(len({send, receive, peer_in, peer_out}) == 4 and min(send, receive, peer_in, peer_out) > 2,
+            "expected four distinct pipe ends")
+    if decision == "peer-close":
+        require(take("close") == [peer_in, 1, 1, 0], "expected failure on the first peer close")
+    else:
+        close_fd(peer_in)
+        close_fd(peer_out)
+        require(take("setup") == [pid, errno.EBADF if decision == "setup" else 0, 0, 0],
+                "unexpected parent pipe setup verdict")
+    if decision not in ("peer-close", "setup"):
+        require(take("live") == [pid, int(decision != "live"), 0, 0], "unexpected live identity verdict")
+    resumed = decision in ("allow", "grace", "lost-wait")
+    if resumed or decision in ("binding", "authority", "resume"):
+        require(take("binding") == [pid, int(decision != "binding"), 0, 0], "unexpected path recheck verdict")
+    if resumed or decision in ("authority", "resume"):
+        require(take("authority") == [pid, int(decision != "authority"), 0, 0], "unexpected final grant verdict")
+
+    if resumed:
+        signal_to(pid, signal.SIGCONT, (0,))
+        require(take("write") == [send, 32, 0, 0], "wrong request header write")
+        req_fd, count, _, _ = take("write")
+        require(req_fd == send and count == 8 + len(os.fsencode(c.home)), "wrong request body write")
+        close_fd(send)
+        close_fd(receive)
+        if decision != "grace":
+            require(take("observe") == [pid, pid, 0, 0], "normal finish did not observe its exited leader")
+        else:
+            signal_to(-pid, signal.SIGTERM, (0,))
+            require(take("grace") == [300, 0, 0, 0], "resumed teardown omitted its TERM grace")
+        signal_to(-pid, signal.SIGKILL, (0, errno.ESRCH))
+    else:
+        resumes = [row for row in rows if row[:3] == ("signal", pid, signal.SIGCONT)]
+        if decision == "resume":
+            require(resumes == [("signal", pid, signal.SIGCONT, errno.EPERM, 1)] and
+                    take("signal") == [pid, signal.SIGCONT, errno.EPERM, 1], "expected a single failed resume")
+        else:
+            require(not resumes, "[apple_cleanup_resume] cleanup attempted SIGCONT on a rejected suspended leader")
+        signal_to(-pid, signal.SIGKILL, (0, errno.ESRCH))
+        signal_to(pid, signal.SIGKILL, (0, errno.ESRCH))
+        if decision == "peer-close":
+            close_fd(peer_out)
+        close_fd(send)
+        close_fd(receive)
+
+    if decision == "lost-wait":
+        require(take("fixture-consumed-wait") == [pid, pid, 0, 0], "fixture did not consume the terminal observation")
+    interrupted = 0
+    while True:
+        target, returned, status, error = take("wait")
+        require(target == pid, "wait used the wrong leader")
+        if returned == -1 and error == errno.EINTR:
+            interrupted += 1
+            continue
+        if decision == "lost-wait":
+            require(returned == -1 and error == errno.ECHILD, "expected ownership loss at wait")
+            break
+        require(returned == pid and error == 0, "wait did not collect its leader")
+        if decision == "allow":
+            require(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, "expected terminal exit zero")
+        else:
+            signals = (signal.SIGTERM, signal.SIGKILL) if resumed else (signal.SIGKILL,)
+            require(os.WIFSIGNALED(status) and os.WTERMSIG(status) in signals, "wrong terminal signal")
+        break
+
+    if decision == "interrupted-wait":
+        require(interrupted >= 1, "interrupted wait control did not reach cleanup")
+    require(take("stop") == [int(decision != "lost-wait"), int(decision != "peer-close"), 1, 0]
+            and next(calls, None) is None,
+            "unexpected cleanup outcome or repeated cleanup")
+    entries = (c.fixture / "child.entry").read_text().splitlines()
+    require(entries == ([str(pid)] if resumed else []), "unexpected helper process entry")
+    launches = [line for line in c.events() if line.startswith("launch ")]
+    require(launches == ([f"launch {pid}"] if resumed else []), "unexpected fixture endpoint entry")
+    require(gone(pid), "collected leader remains visible")
+
+
+def suspended_case(c, decision):
+    c.policy([grant("notifications_read")])
+    observe_launch(c)
+    if decision in ("peer-close", "setup", "resume", "interrupted-wait", "lost-wait"):
+        c.control(f"fault-{decision}")
+    if decision == "allow":
+        require(data(c.run("notifications", "settings")) == {"authorization": "authorized"},
+                "verified helper did not return the fixture setting")
+    elif decision == "grace":
+        c.control("stalled")
+        child = c.start("notifications", "settings")
+        c.stop_at(child, "stalled")
+        child.send_signal(signal.SIGTERM)
+        refused(c.finish(child), "TIMEOUT", 6)
+    elif decision in ("peer-close", "setup", "resume", "lost-wait"):
+        reply = c.run("notifications", "settings")
+        code, status = ("APP_UNAVAILABLE", 5) if decision == "resume" else ("NATIVE_FAILURE", 6)
+        refused(reply, code, status)
+        require(reply[1].get("process_exit") == ("unconfirmed" if decision == "lost-wait" else None),
+                "wrong reap diagnostic")
+    else:
+        c.control("hold-suspended")
+        child = c.start("notifications", "settings")
+        c.stop_at(child, "suspended-ready", marker=True)
+        bundle = c.host.parent / "NokoAppleNotifier.app"
+        moved = bundle.with_name("fixture-suspended.app")
+        try:
+            if decision == "authority":
+                c.policy(generation=2)
+            elif decision == "binding":
+                bundle.rename(moved)
+                shutil.copytree(moved, bundle)
+                (bundle / "Contents/Resources/fixture.txt").write_text("replacement after live verification")
+                build(["/usr/bin/codesign", "-f", "-s", "-", "-i", HELPER_ID, bundle], c.directory)
+                require(cdhash(bundle, c.directory) != c.hash, "replacement has identical CDHash")
+            elif decision in ("cancel", "interrupted-wait"):
+                child.send_signal(signal.SIGTERM)
+            if decision in ("authority", "binding"):
+                c.control("release-suspended")
+            code, status = {"authority": ("PERMISSION_DENIED", 4), "binding": ("APP_UNAVAILABLE", 5),
+                            "cancel": ("TIMEOUT", 6), "expiry": ("TIMEOUT", 6),
+                            "interrupted-wait": ("TIMEOUT", 6)}[decision]
+            reply = c.finish(child)
+            refused(reply, code, status)
+            require("process_exit" not in reply[1], "cleanup reported an unconfirmed reap")
+        finally:
+            if child.poll() is None:
+                child.send_signal(signal.SIGTERM)
+                c.finish(child)
+            if moved.exists():
+                if bundle.exists():
+                    shutil.rmtree(bundle)
+                moved.rename(bundle)
+    check_launch(c, decision)
+
+
+def suspended_cancel(c):
+    suspended_case(c, "cancel")
+
+
+def suspended_cases(c):
+    for decision in ("allow", "grace", "binding", "authority", "cancel", "expiry", "peer-close", "setup", "resume",
+                     "interrupted-wait", "lost-wait"):
+        suspended_case(Case(c.directory / decision, c.host, c.hash), decision)
+
+
 def dispatch_barriers(c):
     read = grant("notes_attachments", note_id=c.note)
     file = grant("file_export", note_id=c.note, attachment_id="item-1", leaf="chosen")
@@ -583,6 +753,7 @@ def identity_cases(c, shipped):
 
     # The test host checks the original bundle before crossing the barrier,
     # then starts the replacement suspended and rejects its live identity.
+    observe_launch(c)
     c.control("hold-launch")
     child = c.start("notifications", "list")
     c.stop_at(child, "before-launch", marker=True)
@@ -602,6 +773,9 @@ def identity_cases(c, shipped):
         moved.rename(bundle)
     (c.fixture / "hold-launch").unlink()
     require(not c.events(), "swapped executable reached its endpoint")
+    check_launch(c, "live")
+    (c.fixture / "child.calls").rename(c.directory / "swap-child.calls")
+    (c.fixture / "child.entry").rename(c.directory / "swap-child.entry")
 
     for mode, code, status in [("malformed", "NATIVE_FAILURE", 6), ("excess", "FILE_TOO_LARGE", 2)]:
         c.control(mode)
@@ -678,8 +852,10 @@ def main():
     def fixture(name, **kwargs):
         return Case(folder / name, host, hash_, **kwargs)
     cases = dict(policy=policy_cases, attachments=attachment_cases, notifications=notification_cases,
-                 revoked=revoked, consent=cross_consent, phone=phone_cases, loss=loss_cases, barriers=dispatch_barriers)
-    chosen = options.cases or ["units", "policy", "identity", "attachments", "notifications", "revoked", "consent", "phone", "loss", "barriers"]
+                 revoked=revoked, consent=cross_consent, phone=phone_cases, loss=loss_cases, barriers=dispatch_barriers,
+                 suspended=suspended_cases)
+    chosen = options.cases or ["units", "policy", "identity", "attachments", "notifications", "revoked", "consent",
+                              "phone", "loss", "barriers", "suspended"]
     if "units" in chosen:
         unit_cases(folder / "unit-tests")
     if "identity" in chosen:
