@@ -592,3 +592,42 @@ The [evidence transfer](desktop-image-evidence-binding.md) and
 [bounded read](desktop-image-bounded-reads.md) designs leave their
 approval and refinement obligations open. These checks provide no
 authority to invoke live tools, create a release or sign an image.
+
+## Tool acknowledgements and passive checks on 2027-01-01
+
+The passive read controls at `47fa739d4` passed 110 native tests.
+The private Darwin execution callback at `a7c156ca1` passed 104 and
+the nonterminal Profile 2 codec at `d46774b9d` passed 106
+(`imtick1.log`, `iminvoke1.log`, `improfile1.log`). The invocation
+copy at `812c76348` uses the supplied allocator and refuses a claim of
+no launch after argument mutation. Its 109 tests cover failed scratch
+and record allocations separately (`immut2.log`).
+
+The delivery inventory at `454382711` passed 43 local tests
+(`imbaseline1.log`). The [work directory design](desktop-image-work-cuts.md)
+specifies further proof and replay obligations. Fourteen source and
+design files matched independent reviews at `ad21937c8` (`ijoin70d.log`).
+
+The initial packaging fixture requested one byte beyond its array
+(`imscan1.log`). The corrected fixture passed 16 tests. Review then
+found a return sample after a local refusal. Stopping at the first
+refusal and checking the callback order passed 17 tests at `8f282c6a6`
+(`imscan2.log`, `imscan3.log`). At `9a50176ac` both reviewed files
+matched, both dependency closures stayed unchanged and all 43 local
+tests passed (`ijoin70e.log`, `ideps70.log`, `iloc70.log`, `ilocal70.log`).
+
+Combining the signal change with the callback tests exposed two stale
+expectations in one test (`imcombined70.log`). After clean transport
+the callback acknowledges complete evidence. Interpreting it must still
+fail with Bounds for overflow followed by a signal, Authority for grant
+loss followed by a signal, and IO for independent signal death. The
+test now checks both layers and distinguishes a conflicting deadline.
+Only the test changed. All 129 tests passed on `90f613cca`
+(`imack1.log`, `ijoin70f.log`). Safety found no issues in 3,862 files
+and all seven controls passed. Check modes covered 1,588 commands in
+1,140 files (`safety70f.log`, `modes70f.log`).
+
+The test counts describe distinct snapshots with overlapping coverage.
+No authority, live execution, signing, release or host acceptance follows
+from these tests. The approval model, work cuts, passive read integration
+and deployment gates remain open.
