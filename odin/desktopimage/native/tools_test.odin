@@ -1,3 +1,4 @@
+#+test
 package imagenative
 
 import dd "../../desktopdelivery"
