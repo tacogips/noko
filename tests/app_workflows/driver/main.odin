@@ -37,7 +37,13 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 && !(len(args) == 5 && (args[0] == "catalog-readback" || args[0] == "catalog-readback-refused")) {return fail("usage: driver pixels|real|busy|records|session|catalog-desktop|catalog-seed SCRATCH")}
+	if len(args) < 2 {return fail("expected a driver mode and scratch path")}
+	switch args[0] {
+	case "catalog-readback", "catalog-readback-refused", "catalog-readback-unconfirmed":
+		if len(args) != 5 {return fail("catalog readback requires a snapshot and both plan digests")}
+	case:
+		if len(args) != 2 {return fail("expected a driver mode and scratch path")}
+	}
 	home := string(posix.getenv("HOME"))
 	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
 		fmt.eprintfln("driver: HOME refused: %v", why)
@@ -51,6 +57,7 @@ run :: proc(args: []string) -> int {
 	case "catalog-seed": return catalog_desktop_seed(home)
 	case "catalog-readback": return catalog_desktop_readback(home, args[2], args[3], args[4], .Completed)
 	case "catalog-readback-refused": return catalog_desktop_readback(home, args[2], args[3], args[4], .None)
+	case "catalog-readback-unconfirmed": return catalog_desktop_readback(home, args[2], args[3], args[4], .Committed)
 	case "busy": return busy(home)
 	case "records": return records()
 	case "session": return kit.session_control({LIVE}, home, args[1])

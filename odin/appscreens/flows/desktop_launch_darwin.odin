@@ -18,7 +18,6 @@ import ms "../../modelswitch"
 import ph "../../planhost"
 import runhome "../../runhome"
 import rh "../../runhost"
-import sv "../../sessionview"
 import st "../../runstore"
 import sg "../../stepgrant"
 import reg "../../workflowregister"
@@ -303,7 +302,7 @@ catalog_run_observe :: proc(home: string, number: u64, choice: ^appmodel.Desktop
 	pin, pinned := fd_pin(i32(fd))
 	state := appmodel.Desktop_State.None
 	if pinned && (expected_root == {} || pin == expected_root) {
-		state = catalog_open_journal(home, number, i32(fd), choice, a)
+		state = catalog_open_journal(home, number, i32(fd), pin, choice, a)
 	}
 	closed := posix.close(fd) == .OK
 	reopened := posix.openat(posix.FD(runs), cstring(raw_data(num[:])), {.NOFOLLOW, .DIRECTORY, .CLOEXEC})
@@ -316,7 +315,7 @@ catalog_run_observe :: proc(home: string, number: u64, choice: ^appmodel.Desktop
 }
 
 @(private)
-catalog_open_journal :: proc(home: string, number: u64, fd: i32, choice: ^appmodel.Desktop_Catalog, a: mem.Allocator) -> appmodel.Desktop_State {
+catalog_open_journal :: proc(home: string, number: u64, fd: i32, root_pin: appmodel.Desktop_Pin, choice: ^appmodel.Desktop_Catalog, a: mem.Allocator) -> appmodel.Desktop_State {
 	binding: [rh.BINDING_BYTES]u8
 	snapshot: [rh.CATALOG_SNAPSHOT_MAX]u8
 	instance: [32]u8
@@ -341,9 +340,11 @@ catalog_open_journal :: proc(home: string, number: u64, fd: i32, choice: ^appmod
 	if summary.terminal.cause != .None {
 		path_buf: [approot.MAX_PATH]u8
 		if root, found := runhome.root(home, number, path_buf[:]); found {
-			receipt, observed := rh.session_view_read(root, number, sv.Grant.Family)
-			terminal_ok = observed == .Ok && receipt.id == number && receipt.revision == summary.revision &&
-				receipt.terminal == rh.session_status({terminal = summary.terminal}).cause
+			receipt, observed := rh.desktop_catalog_receipt(root, number, {
+				device = root_pin.device, inode = root_pin.inode, key = key,
+				plan = {revision = choice.digests.revision, instance = choice.digests.instance},
+			})
+			terminal_ok = observed && receipt.revision == summary.revision && receipt.cause == summary.terminal.cause
 		}
 	}
 	// A confirmed read must still name the same binding and snapshot after the

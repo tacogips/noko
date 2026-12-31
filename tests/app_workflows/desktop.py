@@ -19,7 +19,7 @@ def private(path):
     return path
 
 
-def invoke(env, exe, args, *, cwd, pass_fds=(), expected=0):
+def invoke(env, exe, args, *, cwd, pass_fds=(), expected=0, expected_stderr=None):
     timed_out = False
     with subprocess.Popen(
         [str(exe), *map(str, args)], env=env, cwd=cwd, pass_fds=pass_fds,
@@ -44,6 +44,8 @@ def invoke(env, exe, args, *, cwd, pass_fds=(), expected=0):
         diagnostic = stderr.decode(errors="replace").replace("one=two", "<input>")
         print(diagnostic, end="", file=sys.stderr, flush=True)
     require(not timed_out and status == expected, "unexpected native command exit")
+    if expected_stderr is not None:
+        require(stderr == expected_stderr, f"unexpected native command diagnostic, see {log}")
     return stdout
 
 
@@ -82,8 +84,8 @@ def run(driver, noko, scratch):
         try:
             catalog_env = dict(env, NOKO_CATALOG_CONFIG_FD=str(cfd), NOKO_CATALOG_STORE_FD=str(sfd))
 
-            def catalog_cli(*args, expected=0):
-                return invoke(catalog_env, noko, args, cwd=base, pass_fds=(cfd, sfd), expected=expected)
+            def catalog_cli(*args, **opts):
+                return invoke(catalog_env, noko, args, cwd=base, pass_fds=(cfd, sfd), **opts)
 
             def catalog_call(*args):
                 return catalog_cli("workflow", "catalog", *args)
@@ -100,7 +102,11 @@ def run(driver, noko, scratch):
             direct = private(runs / "7")
             param = ("--param", "p=one=two", "--allow-dependency", "offline")
             cli_run = ("workflow", "run", "--store", direct, "--run-id", "7", "--catalog-snapshot", bound)
-            catalog_cli(*cli_run, "--param", "p=", "--allow-dependency", "offline", expected=1)
+            malformed = catalog_cli(*cli_run, "--param", "p", "--allow-dependency", "offline", expected=2)
+            require(malformed == b"" and not list(direct.iterdir()), "malformed parameter produced output or run data")
+            empty = catalog_cli(*cli_run, "--param", "p=", "--allow-dependency", "offline",
+                                expected=1, expected_stderr=b"noko: workflow run: denied\n")
+            require(empty == b"", "empty value produced run output")
             require(not list(direct.iterdir()), "empty value created run data")
             result = json.loads(catalog_cli(*cli_run, *param))
             require(result["terminal"]["cause"] == "succeeded", "direct snapshot run did not finish")
@@ -156,6 +162,14 @@ def run(driver, noko, scratch):
                 invoke(env, driver, ("catalog-readback-refused", *expected), cwd=base)
             finally:
                 pin.write_bytes(original)
+            invoke(env, driver, ("catalog-readback", *expected), cwd=base)
+            receipt = pin.with_name("receipt")
+            original_receipt = receipt.read_bytes()
+            receipt.write_bytes(bytes([original_receipt[0] ^ 1]) + original_receipt[1:])
+            try:
+                invoke(env, driver, ("catalog-readback-unconfirmed", *expected), cwd=base)
+            finally:
+                receipt.write_bytes(original_receipt)
             invoke(env, driver, ("catalog-readback", *expected), cwd=base)
         finally:
             os.close(sfd)

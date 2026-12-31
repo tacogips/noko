@@ -59,6 +59,10 @@ immutable while a Source or screen is alive.
 
 Workflows passes `workflow run --store ROOT --run-id N --catalog-snapshot
 AUTHORITY/ID/SEQ` with repeated public input options followed by the grant.
+A `--param K=V` argument requires a name and an equals sign. A malformed
+argument exits 2. An explicit empty value reaches plan admission. If the
+plan requires nonempty text, the run exits 1 with `denied` before creating
+run data.
 `Desktop_Admission.args` borrows the complete tail through the call.
 The config and store descriptors are borrowed through launch. Process owns any
 copies, selects the companion, checks the actual exec environment and performs
@@ -86,8 +90,9 @@ The existing Workflows and catalog gates still apply. The coordinator can run
 its checked binaries. The driver uses a live Source and scripted Desk prompts
 in an offscreen shell. This covers picker cancellation, changed file refusal,
 file import, exact revision copy, activation at equal sequence and resupplying
-the parameter and dependency. The direct snapshot run checks durable readback
-and rejects a changed instance pin. All fixture paths and values are local.
+the parameter and dependency. The direct snapshot run checks durable readback,
+rejects a changed instance pin and requires a valid receipt to report terminal
+completion. All fixture paths and values are local.
 
 `catalog_desktop_live_launch` is the driver's additional callable journey for
 a coordinator-supplied production Process runtime. Seed the `bound` definition

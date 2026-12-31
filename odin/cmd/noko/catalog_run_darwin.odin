@@ -83,7 +83,9 @@ catalog_run_begin_as :: proc(
  }
  if status == .Ok {
   selection, se := catalog.select_durable(&st.owner, caller, st.expected, pair, st.inputs, a)
-  status = catalog_run_status(se)
+  // The coordinate was checked under this owner. Invalid_Input here is a
+  // refusal of the supplied plan inputs, after the request passed grammar.
+  status = .Denied if se == .Invalid_Input else catalog_run_status(se)
   if status == .Ok {
    st.selection = selection
    selection = {}

@@ -165,6 +165,14 @@ catalog_parse_accepts_only_the_designed_forms :: proc(t: ^testing.T) {
 	testing.expect(t, req.inputs.n_pairs == 2 && req.inputs.n_dependencies == 1)
 	testing.expect(t, req.inputs.pairs[0].name == "p" && req.inputs.pairs[0].value == "a=b é" && req.inputs.dependencies[0] == "db")
 	testing.expect(t, validate_request(req))
+	// An explicit empty value reaches plan admission as a supplied binding.
+	empty, empty_kind := parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3,
+		"--param", "p=", "--allow-dependency", "db"})
+	testing.expect_value(t, empty_kind, Parse_Kind.Ok)
+	testing.expect(t, empty.has_snapshot && validate_request(empty))
+	testing.expect_value(t, empty.inputs.n_pairs, 1)
+	testing.expect_value(t, empty.inputs.pairs[0].name, "p")
+	testing.expect_value(t, empty.inputs.pairs[0].value, "")
 	// The same grant grammar applies, with no FILE.
 	g, gkind := parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3,
 		"--authorize-launch", "--claude", "/bin/claude", "--workdir", "/tmp", "--home", "/tmp", "--model", "m-1"})
