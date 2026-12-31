@@ -512,8 +512,8 @@ note_setup_and_lock_controls :: proc(t: ^testing.T) {
 	sync.mutex_lock(&spec_matrix_note_lock)
 	prompt, ran = note_pipe_launch(&pipe, {fd = ends[1], waits = true, result = &stuck}, true, NOTE_HELD_WAIT)
 	testing.expect(t, ran && !prompt)
-	testing.expect_value(t, stuck.entered, u32(1))
-	testing.expect_value(t, stuck.done, u32(1))
+	testing.expect_value(t, sync.atomic_load(&stuck.entered), u32(1))
+	testing.expect_value(t, sync.atomic_load(&stuck.done), u32(1))
 	note_lock_is_free(t)
 
 	// No thread: the lock is given back too.
