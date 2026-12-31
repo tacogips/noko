@@ -494,8 +494,13 @@ native_tool_run :: proc(c: ^Native_Tool_Call, child: Native_Tool_Child) -> Engin
 	if primary == .None && engine_bad(c.stop) do primary = engine_normalize(c.stop).primary
 	if cleanup == .None do cleanup = c.stop.cleanup
 	if raw.lost_custody && primary == .None do primary = .Recovery_Required
-	if primary == .None && (e.state == .Signalled || (e.state == .Exited && e.exit_code != 0)) {
+	terminal_failure := e.state == .Signalled || (e.state == .Exited && e.exit_code != 0)
+	if terminal_failure && primary == .None {
 		primary, r.tool = .IO, .Failed
+	} else if e.state == .Exited && e.exit_code > 0 && raw.primary == .IO &&
+		raw.cleanup != .None && r.tool == .Invalid {
+		// Exact wait evidence remains available when transport teardown fails.
+		r.tool = .Failed
 	}
 	if !native_tool_invocation_equal(c.invocation, &p.expected) {
 		if primary == .None do primary = .Identity

@@ -274,6 +274,15 @@ native_tool_execute_exact_binding_and_child_failures :: proc(t: ^testing.T) {
 			result.primary == row.primary && result.cleanup == row.cleanup,
 			"%v returned state %v and outcome %v", row.fault, execution.state, result)
 		testing.expect_value(t, execution.invocation, inv.id)
+		if row.fault == .Writer_Close {
+			testing.expect_value(t, execution.exit_code, 7)
+			testing.expect_value(t, o.records[0].tool, .Failed)
+			testing.expect(t, !execution.cleanup_clean)
+		}
+		if row.fault == .Overflow_And_Lost {
+			testing.expect(t, execution.stdout_overflow && len(execution.stdout) == 0)
+			testing.expect_value(t, o.records[0].tool, .Bounds)
+		}
 		testing.expect_value(t, observed.submission.before, Named_Pin{})
 		testing.expect_value(t, test.calls, row.starts)
 		testing.expect_value(t, posix.fcntl(fd, .GETFD), -1)
