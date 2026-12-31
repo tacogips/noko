@@ -111,3 +111,36 @@ If draft delivery is uncertain, inspect the approval's status before taking
 any action on the message. Workflow resume never issues a second draft
 request for that started ticket. Stored launch requires the corresponding
 collector or draft handler to be installed in the local build.
+### Stored workflow collection
+
+Sign in to a named account with the exact `gmail:reader` service. Register a
+`noko-plan-2` definition with one native Gmail step. Its `native` object is
+`{"op":"gmail.collect","account":"reader","q":"in:inbox","first":2}`.
+The query and explicit account are required. `first` is the page size, from 1
+to 100, and defaults to 25. Use `noko workflow catalog show ID` to get the
+snapshot token.
+
+```sh
+noko workflow run --store "$ROOT" --run-id 1 --catalog-snapshot "$COLLECT_SNAPSHOT" --authorize-launch --connector-grant gmail.collect@reader
+noko workflow resume --store "$ROOT" --run-id 1 --authorize-launch --connector-grant gmail.collect@reader
+```
+
+The grant covers Gmail reads for collection and a private local checkpoint.
+The checkpoint is scoped to your local owner, account and original sign-in.
+A replacement sign-in cannot continue it. The report contains this invocation's
+committed page count, the total unique message count and `complete`. Mail
+contents and cursors stay out of the report.
+
+Workflow resume uses the saved snapshot and the original grant. It can recover
+a receipt or report an uncertain start. To continue the mailbox scan after a
+failed or uncertain run, register a separate definition with `gmail.resume`
+and the same account, query and page size. Launch it with a fresh run ID and
+its own snapshot and grant.
+
+```sh
+noko workflow run --store "$ROOT" --run-id 2 --catalog-snapshot "$RESUME_SNAPSHOT" --authorize-launch --connector-grant gmail.resume@reader
+```
+
+Only uncommitted reads may recur. A completed checkpoint returns zero new
+pages without a Gmail request or OAuth refresh. These workflow grants authorize
+no draft, send or mailbox change.

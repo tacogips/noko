@@ -42,10 +42,16 @@ Env :: struct {
 	// lifetime: owned by the host, which keeps it alive while env is used
 	user:         rawptr,
 	renewals:     int, // counts new bearers; written by renew
+	// Optional storage/job and current bearer fences for a stored workflow.
+	// Both borrow user. live may update the caller's clock state. lease_valid
+	// is read-only and can be called by the transport watchdog with a lease.
+	live:         proc(env: ^Env) -> bool,
+	lease_valid:  proc(env: ^Env) -> bool,
 	// lifetime: owned by the host, may be nil, set from a signal handler
 	cancel:       ^transport.Cancel,
 	invocation:   time.Duration, // 0: INVOCATION_LIMIT
 	request:      time.Duration, // 0: REQUEST_LIMIT
+	deadline:     time.Tick, // absolute workflow deadline, zero for direct callers
 	bind_mailbox: bool, // a collection checks the mailbox
 	http:         int, // status of the last answer, 0 if none
 	reason:       Reason, // why the last failure happened, if known
@@ -123,7 +129,9 @@ monotonic :: proc(env: ^Env) -> time.Duration {
 // A deadline of 0 is none.
 @(private)
 expired :: proc(env: ^Env, deadline: time.Duration) -> bool {
-	return deadline != 0 && monotonic(env) > deadline
+	if deadline == 0 {return false}
+	now := monotonic(env)
+	return now > deadline || (now == deadline && env.live != nil)
 }
 
 // Reads the body of a 200 while its response is alive. body and every slice of
@@ -157,6 +165,7 @@ fetch_with :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take
 	if !transport_present(env) {return .Unimplemented}
 	for attempt in 0 ..< 2 {
 		if expired(env, deadline) {return .Timeout}
+		if env.live != nil && !collection_live(env) {return .Cancelled}
 		if env.renew != nil {
 			if rst := env.renew(env, attempt == 1); rst != .Ok {return rst}
 			// A renewal is a request of its own and can take any time.
@@ -184,7 +193,7 @@ fetch_with :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take
 fetch_once :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take, exact: bool, ledger: ^Ledger, deadline: time.Duration) -> Status {
 	env.http = 0
 	env.reason = .None
-	if is_cancelled(env) {return .Cancelled}
+	if is_cancelled(env) || !collection_lease_live(env) {return .Cancelled}
 	client := env.client
 	// Read here and nowhere else, after any renewal.
 	bearer := env.bearer
@@ -224,13 +233,13 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take
 	idle: Ledger
 	budget := ledger if ledger != nil else &idle
 	// The durable reservation commits before the request leaves.
-	granted, rst := ledger_reserve(budget, limit, exact)
+	granted, rst := ledger_reserve(budget, limit, exact, env, deadline)
 	if rst != .Ok {return rst}
 	// The commit of the reservation takes time too. Nothing has left yet, so
 	// the reservation is cleared without counting a request.
-	if expired(env, deadline) {
+	if expired(env, deadline) || !collection_lease_live(env) {
 		if cst := ledger_release(budget); cst != .Ok {return cst}
-		return .Timeout
+		return .Timeout if expired(env, deadline) else .Cancelled
 	}
 	limit = granted
 	env.requests += 1
@@ -248,6 +257,17 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take
 		limits     = limits,
 		cancel     = env.cancel,
 		credential = transport.Credential{host = authority, header = "Authorization", prefix = "Bearer ", value = bearer},
+	}
+	if env.lease_valid != nil {
+		// With a workflow, the whole request also fits in the remaining
+		// invocation time. The transport checks the fence before send and in IO.
+		left := deadline - monotonic(env)
+		if left <= 0 {
+			if cst := ledger_release(budget); cst != .Ok {return cst}
+			return .Timeout
+		}
+		req.limits.total = min(wait, left)
+		req.admission = {env, proc(raw: rawptr) -> bool {return collection_lease_live((^Env)(raw))}}
 	}
 	env.limits = limits
 	resp, fail := transport.perform(client, req)
@@ -288,6 +308,7 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take
 	}
 	// Charged whether or not the bytes may be used.
 	env.bytes += len(resp.body)
+	if !collection_lease_live(env) {return .Cancelled}
 	// Checked here, while the bearer of this attempt is still alive.
 	found, scanned := echoed(resp.body, secret.expose(bearer))
 	if !scanned {return .Storage}
@@ -558,8 +579,8 @@ cancelled_at :: proc(env: ^Env, committed: int) -> bool {
 reconcile_commit :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, key: string, before: u64, after: ^Collection, deadline: time.Duration = 0) -> Status {
 	borrow := ledger^
 	ledger^ = {}
-	store_close(store)
-	fresh, ost := store_open(store_path(env), true)
+	if !store_close_checked(store) {return .Storage}
+	fresh, ost := store_open_collection(env, false, deadline)
 	if ost != .Ok {return .Storage}
 	store^ = fresh
 	st, unchanged := reconcile_head(store, key, before, after)
@@ -653,6 +674,7 @@ collect_page :: proc(rs: ^Run_State, c: ^Collection, key: string, page, read: ^m
 	pg := Page{gen = before, cursor = cursor, items = staged[:], next = next, attachments = staged_att[:]}
 	// The last reply can arrive after the deadline. Its page is not applied.
 	if expired(env, rs.deadline) {return .Timeout}
+	if !collection_lease_live(env) {return .Cancelled}
 	if cst := page_commit(c, pg, authority_of(env.ctx, req), cancelled_at(env, committed)); cst != .Ok {return cst}
 	if wst, uncertain := store_commit_page(rs.store, key, before, pg, c, env, rs.deadline); wst != .Ok {
 		if !uncertain {return wst}
@@ -783,7 +805,8 @@ bind_current :: proc(rs: ^Run_State) -> Status {
 	lower, lerr := strings.to_lower(p.address, context.temp_allocator)
 	if lerr != nil {return .Storage}
 	if st := refuse_echo(env, transmute([]u8)lower); st != .Ok {return st}
-	if st := store_bind_lower(rs.store, rs.req.account, lower); st != .Ok {
+	if !collection_lease_live(env) {return .Cancelled}
+	if st := collection_bind(rs.store, rs.req.account, lower, env, rs.deadline); st != .Ok {
 		if st == .Denied {env.reason = .Other_Mailbox}
 		return st
 	}
@@ -794,55 +817,9 @@ bind_current :: proc(rs: ^Run_State) -> Status {
 
 @(private)
 run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
-	store, sst := store_open(store_path(env), true)
-	if sst != .Ok {return sst}
-	defer store_close(&store)
-	key := collection_key(env.ctx.principal, req, context.temp_allocator)
-	if key == "" {return .Storage}
-	if req.op == .Collect {
-		if st := store_create(&store, key); st != .Ok {
-			if st == .Invalid {env.reason = .Already_Collected}
-			return st
-		}
-	}
-	c, found, lst := store_load(&store, key, context.allocator)
-	if lst != .Ok {return lst}
-	if !found {
-		env.reason = .Not_Collected
-		return .Invalid
-	}
-	defer collection_destroy(&c)
-	// Checked here and not by the load, so that replay can still load the history
-	// that a seeded cycle defect leaves. Nothing is charged or read before it.
-	if !history_sound(&c) {return .Storage}
-	// A call count that cannot grow is refused before recovery charges anything.
-	// page_admit is asked about a copy, so that nothing is counted, and every
-	// other answer of it is left to the loop.
-	probe := c
-	if c.gen < MAX_PAGES && page_admit(&probe, authority_of(env.ctx, req), cancelled_at(env, 0)) == .Storage {return .Storage}
-	// Budgets are durable. Recovery charges a reservation that a crash left.
-	// The ledger borrows store and key, so it lives and ends in this frame.
-	ledger: Ledger
-	if bst := ledger_begin(&ledger, &store, key, c.gen); bst != .Ok {return bst}
-	defer ledger = {}
-	rs := Run_State{env = env, store = &store, ledger = &ledger, req = req, deadline = monotonic(env) + invocation_limit(env), bound = -1}
-	// page holds what one page stages, read holds one answer and its parse.
-	// Neither holds the key, the ledger or the committed collection.
-	page, read: mem.Dynamic_Arena
-	scratch_init(env, &page)
-	defer mem.dynamic_arena_destroy(&page)
-	scratch_init(env, &read)
-	defer mem.dynamic_arena_destroy(&read)
-	committed := 0
-	for !c.done {
-		// Committed pages of the whole collection, so a restart cannot reset it.
-		if c.gen >= MAX_PAGES {return .Limit}
-		if expired(env, rs.deadline) {return .Timeout}
-		if st := page_admit(&c, authority_of(env.ctx, req), cancelled_at(env, committed)); st != .Ok {return st}
-		if pst := collect_page(&rs, &c, key, &page, &read, committed); pst != .Ok {return pst}
-		committed += 1
-	}
-	fmt.sbprintf(out, "{{\"ok\":true,\"data\":{{\"pages\":%d,\"messages\":%d,\"complete\":true}}}}", committed, len(c.rows))
+	report, st := collect_run(env, req)
+	if st != .Ok {return st}
+	fmt.sbprintf(out, "{{\"ok\":true,\"data\":{{\"pages\":%d,\"messages\":%d,\"complete\":true}}}}", report.pages, report.messages)
 	return .Ok
 }
 

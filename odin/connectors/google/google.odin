@@ -86,6 +86,8 @@ Env :: struct {
 	cancel: ^transport.Cancel, // may be nil
 	admission: transport.Live_Admission,
 	deadline: time.Tick,
+	// When set, a refresh may omit scope but may not change this exact set.
+	exact_refresh_scope: string,
 	now:    proc(ctx: rawptr) -> i64, // Unix seconds
 	open:   proc(ctx: rawptr, url: string) -> bool, // opens the browser; replaced by tests
 	say:    proc(ctx: rawptr, line: string), // one line for the user, without secrets
@@ -651,7 +653,8 @@ sign_in :: proc(env: ^Env, o: Sign_In_Options, out: ^Result) -> Status {
 refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth.Refresh_Result {
 	env := (^Env)(ctx)
 	env.detail, env.code = .Ok, .None
-	exact_scope := ""
+	exact_scope := env.exact_refresh_scope
+	if exact_scope != "" && exact_scope != g.scopes {return .Failed}
 	if strings.has_prefix(g.subject, "google-service:") {
 		if _, valid := profile_need(g.subject, g.scopes); !valid {
 			env.detail = .Bad_Response

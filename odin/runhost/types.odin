@@ -71,9 +71,10 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"         committed after its anchor, never to work already dispatched.\n"
 
 HELP_GMAIL_GRANT :: "GMAIL_GRANT: --authorize-launch --connector-grant gmail.collect@ACCOUNT or gmail.resume@ACCOUNT\n" +
+	"Reads require the exact gmail:reader sign-in and authorize a private checkpoint.\n" +
+	"To continue mail collection, start the saved gmail.resume step in a fresh run.\n" +
 	"Draft: --authorize-launch --connector-grant gmail.draft_create@ACCOUNT --connector-apply ID --connector-confirm DIGEST\n"
-HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n" +
-	"       noko workflow run --store ROOT --run-id ID --catalog-snapshot TOKEN [--max-steps N] [--deadline-ms N] GMAIL_GRANT\n" + HELP_GMAIL_GRANT
+HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"
 HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n" +

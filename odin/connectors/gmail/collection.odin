@@ -27,6 +27,20 @@ Item :: struct {
 	snippet: string,
 }
 
+// A receipt contains counts only. Pages counts this invocation, while
+// messages counts distinct durable IDs across the whole collection.
+Collection_Report :: struct {
+	pages, messages: int,
+	complete: bool,
+}
+
+@(private)
+collection_request_valid :: proc(req: Request) -> bool {
+	return writes_store(req.op) && valid_account(req.account) && req.has_q && valid_text(req.q) &&
+	       req.first >= 1 && req.first <= MAX_FIRST &&
+	       req.after == "" && req.id == "" && req.message == "" && req.save == ""
+}
+
 // Owner of every string it holds. rows stay sorted by bytewise id.
 Collection :: struct {
 	gen:     u64,

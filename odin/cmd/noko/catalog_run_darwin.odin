@@ -4,6 +4,7 @@ import catalog "../../catalog"
 import clispec "../../catalog/clispec"
 import ph "../../planhost"
 import runhost "../../runhost"
+import fr "../../flowrun"
 import pdfcli "../../pdfcli"
 import "core:sys/posix"
 import "core:mem"
@@ -177,6 +178,10 @@ catalog_run_roots_apart :: proc(root: catalog.Verified_Root, store: string) -> b
 // Entry for `noko workflow run --store ROOT --run-id N --catalog-snapshot ...`.
 // Parsing happens before any catalog or store access.
 catalog_workflow_run :: proc(tail: []string) -> int {
+ if len(tail) == 3 && tail[0] == "--store" && tail[1] == runhost.CATALOG_OPTION && tail[2] == "--help" {
+  fr.native_ignore_sigpipe()
+  return 0 if pdfcli.write_all(.Out, runhost.HELP_RUN_CATALOG) else 1
+ }
  req, kind := runhost.parse_request("run", tail)
  if kind != .Ok || !req.has_snapshot { return 2 }
  root, valid := catalog_read_root()

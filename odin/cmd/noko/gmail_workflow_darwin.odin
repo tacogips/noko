@@ -19,9 +19,7 @@ import rh "../../runhost"
 @(private)
 gmail_workflow_adapter :: proc() -> rh.Native_Gmail_Adapter {
 	adapter := rh.Native_Gmail_Adapter{accepts = gmail_workflow_accepts, binding = gmail_workflow_binding}
-	when #defined(gmail_workflow_collect) {
-		adapter.collect = gmail_workflow_collect
-	}
+	adapter.collect = gmail_workflow_collect
 	when #defined(gmail_workflow_draft_approval) && #defined(gmail_workflow_draft) {
 		adapter.approval = gmail_workflow_draft_approval
 		adapter.draft = gmail_workflow_draft
@@ -210,10 +208,16 @@ gmail_workflow_lease_at :: proc(home: string, work: ^rh.Native_Gmail_Work, clien
 	env := google.Env{
 		store = &store.credentials, client = client, now = gmail_workflow_now,
 		cancel = (^transport.Cancel)(work.cancel), deadline = work.deadline,
-		admission = {&policy, gmail_workflow_refresh_allowed},
+		admission = {&policy, gmail_workflow_refresh_allowed}, ctx = &policy,
+		exact_refresh_scope = rh.GMAIL_READER_SCOPE if work.view.operation != .Gmail_Draft_Create else "",
 	}
 	pick := google.acquisition(&env, work.view.account, rejected)
 	pick.bound = auth.Login(work.binding.login)
+	pick.cancelled = proc(ctx: rawptr) -> bool {
+		g := (^google.Env)(ctx)
+		p := (^Gmail_Workflow_Lease_Policy)(g.ctx)
+		return !p.work.active(p.work.live_ctx)
+	}
 	pick.allows_ctx = &policy
 	pick.allows = proc(ctx: rawptr, scopes: string) -> bool {
 		p := (^Gmail_Workflow_Lease_Policy)(ctx)

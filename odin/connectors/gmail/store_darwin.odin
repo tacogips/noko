@@ -59,6 +59,8 @@ OPEN_READWRITE :: 0x2
 @(private)
 OPEN_CREATE :: 0x4
 @(private)
+OPEN_NOFOLLOW :: 0x01000000
+@(private)
 SCHEMA_VERSION :: 1
 // The longest wait for a lock that another holder has.
 @(private)
@@ -85,28 +87,65 @@ store_present :: proc(path: string) -> (present, known: bool) {
 }
 
 // Open the database file. Read-only opens never create or repair anything.
-store_open :: proc(path: string, write: bool) -> (s: Store, st: Status) {
+store_open :: proc(path: string, write: bool) -> (Store, Status) {
+	return store_open_flags(path, OPEN_READWRITE | OPEN_CREATE if write else OPEN_READONLY, write)
+}
+
+@(private)
+store_open_collection :: proc(env: ^Env, initialize: bool, deadline: time.Duration) -> (Store, Status) {
+	path := store_path(env)
+	if env.live == nil {return store_open(path, true)}
+	if !collection_live(env) {return {}, .Cancelled}
+	// The host opens the namespace without symlinks and creates a private
+	// file only for Collect. Resume never creates a schema.
+	return store_open_flags(path, OPEN_READWRITE | OPEN_NOFOLLOW, initialize, env, deadline)
+}
+
+@(private)
+store_open_flags :: proc(path: string, flags: i32, initialize: bool, env: ^Env = nil, deadline: time.Duration = 0) -> (Store, Status) {
 	if len(path) == 0 || strings.contains_rune(path, 0) {return {}, .Storage}
-	// Without a copy of the name SQLite would open a private temporary database.
 	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
 	if cerr != nil || cpath == nil {return {}, .Storage}
-	flags := i32(OPEN_READONLY)
-	if write {flags = OPEN_READWRITE | OPEN_CREATE}
+	s: Store
 	if sqlite3_open_v2(cpath, &s.db, flags, nil) != SQLITE_OK {
-		if s.db != nil {sqlite3_close(s.db)}
-		return {}, .Storage
-	}
-	sqlite3_busy_timeout(s.db, i32(BUSY_WAIT / time.Millisecond))
-	if write && !exec(&s, SCHEMA) {
 		store_close(&s)
 		return {}, .Storage
+	}
+	if sqlite3_busy_timeout(s.db, i32(BUSY_WAIT / time.Millisecond)) != SQLITE_OK {
+		store_close(&s)
+		return {}, .Storage
+	}
+	if env != nil && commit_wait(&s, env, deadline) {
+		store_close(&s)
+		return {}, .Timeout
+	}
+	if initialize {
+		st := initialize_schema(&s, env, deadline)
+		if st != .Ok {
+			store_close(&s)
+			return {}, st
+		}
 	}
 	return s, .Ok
 }
 
-store_close :: proc(s: ^Store) {
-	if s.db != nil {sqlite3_close(s.db)}
+@(private)
+initialize_schema :: proc(s: ^Store, env: ^Env, deadline: time.Duration) -> Status {
+	if env == nil {return .Ok if exec(s, SCHEMA) else .Storage}
+	if st := collection_begin_write(s, env, deadline); st != .Ok {return st}
+	if !exec(s, SCHEMA) {return tx_finish(s, .Storage)}
+	return tx_finish(s, .Ok if collection_live(env) else .Cancelled)
+}
+
+@(private)
+store_close_checked :: proc(s: ^Store) -> bool {
+	if s.db != nil && sqlite3_close(s.db) != SQLITE_OK {return false}
 	s.db = nil
+	return true
+}
+
+store_close :: proc(s: ^Store) {
+	_ = store_close_checked(s)
 }
 
 @(private)
@@ -238,6 +277,40 @@ store_bind_lower :: proc(s: ^Store, account, lower: string) -> Status {
 		same = true
 	}
 	return .Ok if same else .Denied
+}
+
+// Check again after obtaining the write lock and before publishing a
+// workflow checkpoint. Direct callers keep the ordinary SQLite path.
+@(private)
+collection_bind :: proc(s: ^Store, account, lower: string, env: ^Env, deadline: time.Duration) -> Status {
+	if env.live == nil {return store_bind_lower(s, account, lower)}
+	if st := collection_begin_write(s, env, deadline, true); st != .Ok {return st}
+	st := store_bind_lower(s, account, lower)
+	if st == .Ok && !collection_lease_live(env) {st = .Cancelled}
+	return tx_finish(s, st)
+}
+
+@(private)
+collection_create :: proc(s: ^Store, key: string, env: ^Env, deadline: time.Duration) -> Status {
+	if env.live == nil {return store_create(s, key)}
+	if st := collection_begin_write(s, env, deadline); st != .Ok {return st}
+	st := store_create(s, key)
+	if st == .Ok && !collection_live(env) {st = .Cancelled}
+	return tx_finish(s, st)
+}
+
+@(private)
+collection_begin_write :: proc(s: ^Store, env: ^Env, deadline: time.Duration, lease := false) -> Status {
+	if env != nil && env.live != nil {
+		if commit_wait(s, env, deadline) {return .Timeout}
+		if !collection_live(env) || (lease && !collection_lease_live(env)) {return .Cancelled}
+	}
+	if !command(s, "BEGIN IMMEDIATE") {return .Storage}
+	if env != nil && env.live != nil &&
+	   (!collection_live(env) || (lease && !collection_lease_live(env))) {
+		return tx_finish(s, .Cancelled)
+	}
+	return .Ok
 }
 
 // store_create makes a fresh head. Returns Invalid when one already exists.
@@ -535,6 +608,7 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 	}
 	// The column is signed. A larger count would be stored as a negative one and
 	// the head could never be loaded again.
+	if env != nil && !collection_lease_live(env) {return fail(s, .Cancelled)}
 	if after.calls > u64(max(i64)) {return fail(s, .Storage)}
 	h, hok := prepare(s, "UPDATE heads SET gen=gen+1,cursor=?2,done=?3,calls=?4 WHERE key=?1 AND gen=?5 AND cursor=?6 AND done=0")
 	if !hok {return fail(s, .Storage)}
@@ -557,6 +631,7 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 	}
 	// The writes above and the wait to begin take time too.
 	if commit_wait(s, env, deadline) {return fail(s, .Timeout)}
+	if env != nil && !collection_lease_live(env) {return fail(s, .Cancelled)}
 	if !command(s, "COMMIT") {
 		command(s, "ROLLBACK")
 		return .Storage, true
@@ -571,7 +646,7 @@ commit_wait :: proc(s: ^Store, env: ^Env, deadline: time.Duration) -> (late: boo
 	wait := BUSY_WAIT
 	if env != nil && deadline != 0 {
 		left := deadline - monotonic(env)
-		if left < 0 {return true}
+		if left < 0 || (left == 0 && env.live != nil) {return true}
 		wait = min(left, BUSY_WAIT)
 	}
 	sqlite3_busy_timeout(s.db, i32(wait / time.Millisecond))
@@ -670,8 +745,7 @@ usage_read :: proc(s: ^Store, key: string) -> (u: Usage, st: Status) {
 @(private)
 tx_finish :: proc(s: ^Store, st: Status) -> Status {
 	if st != .Ok {
-		command(s, "ROLLBACK")
-		return st
+		return st if command(s, "ROLLBACK") else .Storage
 	}
 	if !command(s, "COMMIT") {
 		command(s, "ROLLBACK")
@@ -684,9 +758,9 @@ tx_finish :: proc(s: ^Store, st: Status) -> Status {
 // crashed run left open. gen is the generation just loaded. It must run on a
 // write handle before the first dispatch of the run. l borrows s and key only
 // after the commit succeeds. Every failure leaves l zero.
-ledger_begin :: proc(l: ^Ledger, s: ^Store, key: string, gen: u64) -> Status {
+ledger_begin :: proc(l: ^Ledger, s: ^Store, key: string, gen: u64, env: ^Env = nil, deadline: time.Duration = 0) -> Status {
 	l^ = {}
-	if !command(s, "BEGIN IMMEDIATE") {return .Storage}
+	if st := collection_begin_write(s, env, deadline); st != .Ok {return st}
 	_, ok := exec_bound(s, "INSERT OR IGNORE INTO budgets(key,requests,bytes,refs,epoch,pend_requests,pend_bytes) VALUES(?1,0,0,0,0,0,0)", key, nil)
 	if !ok {return tx_finish(s, .Storage)}
 	// The row is judged as it was found, before anything is added to it.
@@ -701,6 +775,7 @@ ledger_begin :: proc(l: ^Ledger, s: ^Store, key: string, gen: u64) -> Status {
 		if !charged || changes != 1 {return tx_finish(s, .Storage)}
 		epoch += 1
 	}
+	if env != nil && env.live != nil && !collection_live(env) {return tx_finish(s, .Cancelled)}
 	if st := tx_finish(s, .Ok); st != .Ok {return st}
 	l^ = Ledger{store = s, key = key, gen = gen, epoch = epoch, active = true}
 	return .Ok
@@ -712,11 +787,11 @@ ledger_begin :: proc(l: ^Ledger, s: ^Store, key: string, gen: u64) -> Status {
 // read may use. Refusals write nothing. An exact request is refused as Limit
 // when the remaining bytes cannot cover all of want, so a read that needs its
 // whole envelope never leaves with a shorter allowance.
-ledger_reserve :: proc(l: ^Ledger, want: int, exact := false) -> (granted: int, st: Status) {
+ledger_reserve :: proc(l: ^Ledger, want: int, exact := false, env: ^Env = nil, deadline: time.Duration = 0) -> (granted: int, st: Status) {
 	if !l.active {return want, .Ok}
 	if l.open || want <= 0 {return 0, .Storage}
 	s := l.store
-	if !command(s, "BEGIN IMMEDIATE") {return 0, .Storage}
+	if bst := collection_begin_write(s, env, deadline, true); bst != .Ok {return 0, bst}
 	g, gok := prepare(s, "SELECT gen,done FROM heads WHERE key=?1")
 	if !gok {return 0, tx_finish(s, .Storage)}
 	if !bind_text(g, 1, l.key) || sqlite3_step(g.h) != SQLITE_ROW {
@@ -739,6 +814,7 @@ ledger_reserve :: proc(l: ^Ledger, want: int, exact := false) -> (granted: int, 
 	changes, ok := exec_bound(s, "UPDATE budgets SET pend_requests=1,pend_bytes=?2 WHERE key=?1 AND epoch=?3 AND pend_requests=0", l.key, []u64{u64(granted), l.epoch})
 	if !ok {return 0, tx_finish(s, .Storage)}
 	if changes != 1 {return 0, tx_finish(s, .Stale)}
+	if env != nil && !collection_lease_live(env) {return 0, tx_finish(s, .Cancelled)}
 	if st = tx_finish(s, .Ok); st != .Ok {return 0, st}
 	l.held = granted
 	l.open = true

@@ -104,3 +104,14 @@ public catalog start, saved-run reopen, consumed ticket, bounded receipt
 and crash recovery. The stock CLI covers real catalog registration,
 export, stale head, help and local refusals. The driver does not stand
 in for D's mailbox protocol or E's authenticated durable intent tests.
+### Collection composition
+
+`gmail_workflow_effects()` installs `gmail_workflow_collect` for both stored
+launch and workflow resume. Keep its `collect` field when adding E's
+`approval` and `draft` callbacks. The callback calls
+`gmail.collect(^gmail.Env, gmail.Request) -> (gmail.Collection_Report, gmail.Status)`.
+The caller supplies the private directory and synchronous job and lease
+fences. The report is copied by value. All borrowed data ends at return.
+The adapter uses the frozen Gmail binding from admission for the first lease,
+refresh, transport and the local checkpoint. There is no origin or preparation
+change for D.
