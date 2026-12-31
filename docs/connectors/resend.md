@@ -180,15 +180,70 @@ tenant and endpoint. Verification records the event ID and original body
 digest before returning the event type and IDs. Reusing an event ID is
 refused across process restarts and signing-secret rotation.
 
-## Native workflow host integration
+## Saved workflows
 
-The Resend family exposes typed workflow operands and the same preview,
-binding check and dispatch executor used by the CLI. The workflow records
-the literal operation and version, account, file references, and SHA-256
-of local input files. The run host must supply exact grants and a verified
-catalog snapshot, then bind the authorized run and ticket on dispatch.
-Shared catalog registration and launch selectors are tracked in the
-integration handoff. Standalone operations above use the registered CLI.
+Use `noko connector resend --help --operations` to list the saved workflow
+operations. Use `noko connector resend emails.send --help --operation` for
+the catalog entry for one operation.
+
+In a `noko-plan-2` workflow, give the native node an ordinary step. This
+example's native object selects a single send. Supply the SHA-256 of the
+exact bytes of the private input file.
+
+```json
+{
+  "op": "resend.emails.send",
+  "version": 1,
+  "account": "mail-write",
+  "input": "/private/mail.json",
+  "inputSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Register the workflow and use its catalog snapshot token and step ID to
+preview a writer operation. Match the account, operation and any direct
+operands to the saved step. Use the returned intent and confirmation for
+the run.
+
+```sh
+noko connector resend emails.send --account mail-write --grant emails.send \
+  --input /private/mail.json --read-grant /private/mail.json --paid-send \
+  --plan --snapshot "$SNAPSHOT" --step send-mail
+noko workflow run --store "$RUN_STORE" --run-id 1 --catalog-snapshot "$SNAPSHOT" \
+  --authorize-launch --connector-grant resend.emails.send@mail-write \
+  --connector-read-grant /private/mail.json --connector-paid-send \
+  --connector-apply "$INTENT" --connector-confirm "$CONFIRMATION"
+noko workflow resume --store "$RUN_STORE" --run-id 1 \
+  --authorize-launch --connector-grant resend.emails.send@mail-write \
+  --connector-read-grant /private/mail.json --connector-paid-send \
+  --connector-apply "$INTENT" --connector-confirm "$CONFIRMATION"
+```
+
+- Send and batch use the same input fields and paid consent. If the preview
+  specifies `--idempotency-key`, repeat its value as
+  `--connector-idempotency-key` when running and resuming.
+- Update adds `id` to the saved operands. Preview takes the matching
+  `--id` and the distinct `--state-account` and `--state-grant emails.get`.
+  Run and resume use `--connector-state-account` and
+  `--connector-state-grant emails.get`. A changed schedule or reader
+  binding invalidates the approval. Update does not take paid consent.
+- Ordinary reads use the exact operation grant and account. Get operations
+  use `id`. Lists take optional `limit` (1–100) and one of `before`
+  or `after`. Attachment lists take the parent email ID as `id`.
+  Attachment get and download also take `attachmentId`. Download adds an
+  absolute `output` path, a direction-specific metadata get
+  `--connector-read-grant`, and a `--connector-create-grant` equal to
+  that output path.
+- Webhook verification takes absolute `headers` and `body` paths and
+  their `headersSha256` and `bodySha256` digests. Run and resume take
+  the matching `--connector-headers-grant` and `--connector-body-grant`.
+  The verifier records the event locally.
+
+Resume uses the original snapshot and committed run result. A consumed
+intent cannot launch another send. If the run loses its reply or cannot
+establish that it committed the result, use the family `--status` command
+to inspect available evidence. A Resend acceptance with message IDs does
+not establish delivery.
 
 Historical Resend DELETE routes, public webhook listeners, and unrelated
 provider operations are outside this connector slice.
