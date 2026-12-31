@@ -44,6 +44,36 @@ engine_pin :: proc(path: string, f: Engine_File) -> Named_Pin {
 }
 
 @(private)
+engine_tool_strings :: proc(inv: ^Tool_Invocation, boundary: ^Engine_Boundary) -> (fields: [15 + MAX_TOOL_WORDS]^string) {
+	nested := [?]^string{
+		&inv.authority.version, &inv.authority.signing_text, &inv.executable.path,
+		&inv.keychain.keychain_path, &inv.keychain.selector, &inv.keychain.profile, &inv.keychain.team,
+		&inv.subject.path, &inv.entitlements.path, &inv.mountpoint,
+		&inv.attachment.image.path, &inv.attachment.mountpoint, &inv.attachment.device,
+		&inv.attachment.volume_device, &boundary.grant.destination.leaf,
+	}
+	copy(fields[:], nested[:])
+	for &word, i in inv.words do fields[len(nested)+i] = &word
+	return
+}
+
+@(private)
+engine_tool_unchanged :: proc(original, argument: ^Tool_Invocation, boundary, supplied: ^Engine_Boundary,
+                              strings: [15 + MAX_TOOL_WORDS]string) -> bool {
+	for field, i in engine_tool_strings(argument, supplied) {
+		// Check the header before equality can read through a replaced pointer.
+		s := field^
+		if len(s) != len(strings[i]) || raw_data(s) != raw_data(strings[i]) do return false
+	}
+	// Full equality also checks enums, unused words and the tails of both
+	// inline buffers. Only a matching header may reach the argv accessor.
+	if argument^ != original^ || supplied^ != boundary^ do return false
+	expected, count := tool_argv(original)
+	actual, actual_count := tool_argv(argument)
+	return count >= 2 && count == actual_count && expected == actual
+}
+
+@(private)
 engine_tool :: proc(r: ^Engine_Run, action: Tool_Action, target: Tool_Target, mounted := false) -> Engine_Outcome {
 	if o := engine_current(r); engine_bad(o) do return o
 	paths := r.input.paths
@@ -89,6 +119,33 @@ engine_tool :: proc(r: ^Engine_Run, action: Tool_Action, target: Tool_Target, mo
 	pre.prior_app, pre.attachment, pre.verified_mount = r.result.submissions[0], request.attachment, request.verified_mount
 	inv, err := build_tool(r.input.policy, r.tool_authority, paths, intent, pre)
 	if err != .None do return engine_tool_error(r, err, false)
+	argument, boundary := inv, r.boundary
+	fields := engine_tool_strings(&argument, &boundary)
+	total := 0
+	for field in fields {
+		limit := dd.MAX_RECORD_BYTES if field == &argument.authority.signing_text else MAX_TOOL_PATH
+		if len(field^) < 0 || len(field^) > limit do return engine_tool_error(r, .Bounds, false)
+		total += len(field^)
+	}
+	// Execute borrows these bytes only for this synchronous call. Keep the
+	// scratch live through interpretation and retain evidence from inv.
+	allocator := context.allocator
+	storage, allocation := make([]u8, total, allocator)
+	if allocation != .None do return engine_refuse(.Allocation)
+	defer delete(storage, allocator)
+	headers: [len(fields)]string
+	offset := 0
+	for field, i in fields {
+		if len(field^) == 0 {
+			field^ = ""
+		} else {
+			end := offset + len(field^)
+			copy(storage[offset:end], field^)
+			field^ = string(storage[offset:end])
+			offset = end
+		}
+		headers[i] = field^
+	}
 	if o = engine_current(r); engine_bad(o) do return o
 	r.invocations[r.invocation_count] = inv.id
 	r.invocation_count += 1
@@ -99,7 +156,8 @@ engine_tool :: proc(r: ^Engine_Run, action: Tool_Action, target: Tool_Target, mo
 		file := r.image if target == .DMG else r.zip
 		r.result.submission_dispatches[index] = {inv.id, .DMG if target == .DMG else .App_Zip, engine_measurement(file)}
 	}
-	execution, observed, executed := r.fx.execute(r.fx.data, r.boundary, &inv)
+	execution, observed, executed := r.fx.execute(r.fx.data, boundary, &argument)
+	unchanged := engine_tool_unchanged(&inv, &argument, &r.boundary, &boundary, headers)
 	// Until the executor proves that nothing started, all unestablished
 	// submission and mount results need reconciliation.
 	critical := action == .Submit || action == .Attach || action == .Detach
@@ -110,9 +168,9 @@ engine_tool :: proc(r: ^Engine_Run, action: Tool_Action, target: Tool_Target, mo
 	started := !not_started
 	process_uncertain := started && (!bound || !execution.reaped || !execution.cleanup_clean ||
 		execution.state < .Exited || execution.state >= .Unknown)
-	uncertain := process_uncertain || (critical && started)
+	uncertain := process_uncertain || (started && (critical || !unchanged))
 	if action == .Attach && not_started do r.attach_invocation, r.attach_subject, r.mountpoint_id = {}, {}, {}
-	if action == .Submit && started && !execution.stdout_overflow {
+	if action == .Submit && started && bound && unchanged && !execution.stdout_overflow {
 		// An ID parsed here is only a diagnostic hint, even on denial.
 		reply, parsed := parse_notary_reply(execution.stdout)
 		if parsed == .None do r.result.notary_ids[index] = reply.id
@@ -123,6 +181,7 @@ engine_tool :: proc(r: ^Engine_Run, action: Tool_Action, target: Tool_Target, mo
 		}
 		return executed
 	}
+	if !unchanged do return engine_tool_error(r, .Identity, uncertain)
 	if execution.state == .Exited && execution.started < r.clock {
 		return engine_tool_error(r, .Identity, uncertain)
 	}
