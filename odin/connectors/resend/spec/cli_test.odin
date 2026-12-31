@@ -1,3 +1,5 @@
+#+test
+
 package resend_spec
 
 import "core:testing"

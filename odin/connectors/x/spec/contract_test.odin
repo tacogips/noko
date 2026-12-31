@@ -1,3 +1,5 @@
+#+test
+
 package x_spec
 
 import "core:testing"
