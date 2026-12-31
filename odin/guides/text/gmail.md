@@ -5,185 +5,145 @@ Read and manage mail in a connected account. The default account is `google-pers
 ## Commands
 
 ```text
-noko gmail message get --account NAME --id ID
-noko gmail messages list --account NAME [--first N] [--after CURSOR]
-noko gmail messages search --account NAME --q QUERY [--first N] [--after CURSOR]
-noko gmail collect --account NAME
-noko gmail resume --account NAME
-noko gmail digest --account NAME
-noko gmail profile --account NAME
-noko gmail labels --account NAME
-noko gmail thread get --account NAME --id ID
-noko gmail threads list --account NAME [--first N] [--after CURSOR]
-noko gmail attachment get --account NAME --message ID --id ID
+noko gmail profile [--account NAME]
+noko gmail labels [--account NAME]
+noko gmail message get --id ID
+noko gmail messages list [--q QUERY] [--first N] [--after CURSOR]
+noko gmail messages search --q QUERY [--first N] [--after CURSOR]
+noko gmail thread get --id ID
+noko gmail threads list [--q QUERY] [--first N] [--after CURSOR]
+noko gmail attachment get --message ID --id ID [--save PATH]
+noko gmail collect --q QUERY [--first N]
+noko gmail resume --q QUERY [--first N]
+noko gmail digest --q QUERY [--first N]
+noko gmail drafts list [--q QUERY] [--first N] [--after CURSOR]
+noko gmail draft get --id ID
+noko gmail draft delete --id ID
+noko gmail draft create --mail FILE [--thread ID] [--attach PATH]...
+noko gmail draft update --id ID --mail FILE [--thread ID] [--attach PATH]...
+noko gmail draft reply --message ID --mail FILE [--attach PATH]...
+noko gmail draft forward --message ID --mail FILE [--as-attachment] [--attach PATH]...
+noko gmail send message --mail FILE [--thread ID] [--attach PATH]... --allow-send
+noko gmail send reply --message ID --mail FILE [--attach PATH]... --allow-send
+noko gmail send forward --message ID --mail FILE [--as-attachment] [--attach PATH]... --allow-send
+noko gmail send draft --id ID --allow-send
+noko gmail mailbox OP [--account NAME] OPERANDS GRANT --confirm TARGET
 ```
 
 ## Examples
 
 ```sh
 noko gmail labels --account "$ACCOUNT"
+noko gmail collect --account "$ACCOUNT" --q 'in:inbox' --first 25
+noko gmail mailbox trash-thread --account "$ACCOUNT" --id "$THREAD" --allow-modify --confirm "$THREAD"
 ```
 
 ## Notes
 
-For account sign-in, see `noko help google`. For draft and send commands, see `noko gmail --help`.
+Select the account with `--account NAME` on sign-in and each Gmail command.
+Use `noko google auth login --account NAME --service ROLE` with `gmail:reader`
+for reads, `gmail:draft` for drafts or `gmail:sender` for sending. See
+`noko help google` and `noko gmail --help`.
 
-If a saved catalog workflow creates a Gmail draft and then reaches a literal
-step as its final output, use `noko session result N --store ROOT` after the
-run completes. It writes the saved workflow's literal bytes. Reading the
-result leaves Gmail and the run store untouched.
+### Reads, drafts and sends
+
+Use the returned `nextPageToken` as `--after` on the same list or search.
+With `--save`, attachment bytes go to a new private file. Without it, stdout
+reports identity and size. Keep mail output, attachments and cursors private.
+
+Collect saves finished pages locally. After interruption, use `resume` with
+the same account and query. Use `digest` for an offline summary, including
+when collection finished but its report was lost.
+
+For direct draft and send commands, use a mail JSON file or `--mail -` for
+stdin. Draft deletion is permanent. Sending requires `--allow-send`.
+If delivery is uncertain, check Drafts or Sent before trying again. If Gmail
+accepted a change but the receipt could not be read or printed, stop there.
 
 ### Mailbox changes
 
-Use `noko gmail mailbox OP [--account NAME] OPERANDS GRANT --confirm TARGET`.
-
 | Grant | Operations and operands |
 | --- | --- |
-| `--allow-modify` | `modify-message-labels` or `modify-thread-labels` with `--id ID`. `batch-modify-message-labels` with `--ids IDS`. Each supports `--add IDS` and `--remove IDS`. |
+| `--allow-modify` | `modify-message-labels` or `modify-thread-labels` with `--id ID`, or `batch-modify-message-labels` with `--ids IDS`. Each supports `--add IDS` and `--remove IDS`. |
 | `--allow-modify` | `trash-message`, `untrash-message`, `trash-thread` or `untrash-thread` with `--id ID`. |
-| `--allow-delete` | `delete-message` or `delete-thread` with `--id ID`. `batch-delete-messages` with `--ids IDS`. Deletion is permanent. |
+| `--allow-delete` | `delete-message` or `delete-thread` with `--id ID`, or `batch-delete-messages` with `--ids IDS`. Deletion is permanent. |
 | `--allow-labels` | `create-label --label JSON`, `update-label --id ID --label JSON` or `delete-label --id ID`. |
 
-Use one matching grant. Confirm the exact ID, the entire comma-separated batch in order, or the
-decoded name of a new label. Supply label definitions as a JSON object. Gmail assigns the ID
-on creation. System label definitions are protected. Membership changes can use system label IDs.
+Use one matching grant. Confirm the exact ID, entire comma-separated batch
+in order, or decoded name of the new label. Supply a JSON object for label
+definitions. Gmail assigns new IDs. System label definitions are protected.
+Membership changes can use system label IDs.
 
-`--allow-modify` and `--allow-labels` require the literal Gmail modify scope. Sign in with
-`noko google auth login --service gmail:threads`. `--allow-delete` requires the full-mail
-scope. Sign in with `noko google auth login --service gmail:message-box`. Use `--account NAME`
-on the sign-in and operation to select a named account. Read, draft, and send permissions
-alone cannot authorize mailbox changes.
+Sign in for `gmail:threads` (literal Gmail modify scope) for
+`--allow-modify` or `--allow-labels`. Sign in for `gmail:message-box`
+(full-mail scope) for `--allow-delete`. Read, draft and send grants cover
+their own operations.
 
-```sh
-noko gmail mailbox trash-thread --id "$THREAD" --allow-modify --confirm "$THREAD"
-noko gmail mailbox batch-delete-messages --ids "$IDS" --allow-delete --confirm "$IDS"
-noko gmail mailbox create-label --label '{"name":"Receipts"}' --allow-labels --confirm Receipts
-```
+For `outcome_unknown`, inspect the mailbox before retrying. If Gmail
+accepted the change but its receipt failed, do not repeat it. Mailbox exits
+are 0 for success, 2 for invalid arguments, 3 for refused permission or
+sign-in, 5 for provider, transport, receipt or storage failure, and 6 for
+cancellation before the request could be delivered.
 
-If the command reports `outcome_unknown`, inspect the mailbox before trying again. If Gmail
-accepted the change but the receipt could not be read or printed, do not repeat the command.
+### Stored workflows
 
-Mailbox exit codes include 0 for success, 2 for invalid arguments, 3 for refused permission
-or sign-in, 5 for provider, transport, receipt or storage failures, and 6 for cancellation
-before a request could be delivered.
+Register a `noko-plan-2` definition with `noko workflow register FILE`.
+Use one Gmail `native` step alongside literal, pass or fail steps. Copy the
+snapshot token from `noko workflow catalog show WORKFLOW` and inspect the
+saved source with `noko workflow catalog export WORKFLOW`. The local build
+needs the matching Gmail handler.
 
-### Stored workflow steps
-
-A local catalog workflow can store one native Gmail step alongside ordinary
-literal, pass and fail steps. Use `noko-plan-2` and place the Gmail operation
-under the step's native node. The version-1 operands are:
-
-```json
-{"op":"gmail.collect","account":"reader","q":"in:inbox","first":2}
-{"op":"gmail.resume","account":"reader","q":"in:inbox","first":2}
-{"op":"gmail.draft_create","account":"drafter","mailSha256":"abababababababababababababababababababababababababababababababab"}
-```
-
-Use an explicit Google account name. Read steps need a query of 1–4,096 UTF-8
-bytes without control bytes. `first` accepts 1–100 and defaults to 25. The
-collection operations require the exact `gmail:reader` scope set and permit
-writes to the private collection checkpoint for that account and sign-in.
-Draft approval uses the exact `gmail:draft` scope set and binds to the
-hash of the separately supplied message. This workflow path has no send
-operation.
-
-Register the file, then copy the snapshot token from
-`noko workflow catalog show WORKFLOW`. Use
-`noko workflow catalog export WORKFLOW` to inspect the stored source.
+- `gmail.collect` and `gmail.resume` need an explicit account signed in for
+  the exact `gmail:reader` scopes and `q` of 1-4,096 UTF-8 bytes without
+  control bytes. `first` is 1-100 (default 25).
+- `gmail.draft_create` needs an explicit account with the exact
+  `gmail:draft` scopes (readonly and compose) and `mailSha256`, the
+  lowercase SHA-256 of the exact mail JSON bytes.
 
 ```sh
-noko workflow register workflows/inbox.json
-noko workflow catalog show inbox
-noko workflow run --store "$RUNSTORE" --run-id 1 --catalog-snapshot "$SNAPSHOT" --authorize-launch --connector-grant gmail.collect@reader
-noko workflow resume --store "$RUNSTORE" --run-id 1 --authorize-launch --connector-grant gmail.collect@reader
+noko workflow run --store "$ROOT" --run-id 1 --catalog-snapshot "$SNAPSHOT" \
+  --authorize-launch --connector-grant "gmail.collect@$ACCOUNT"
+noko workflow status --store "$ROOT" --run-id 1
+noko workflow resume --store "$ROOT" --run-id 1 \
+  --authorize-launch --connector-grant "gmail.collect@$ACCOUNT"
 ```
 
-Workflow resume reopens the selected run's saved snapshot and requires the
-same authorization to continue. A changed catalog head does not change this
-run. Use `noko workflow status --store "$RUNSTORE" --run-id 1` to inspect
-the committed receipt after an interruption.
+Workflow resume uses the saved snapshot and original authorization. Check
+status for the committed receipt. To continue the mailbox scan after a
+failed or uncertain run, start a fresh run of a separately registered
+`gmail.resume` step with `gmail.resume@ACCOUNT` and the original account,
+query and page size. Its private checkpoint is scoped to the local owner,
+account and original sign-in. Replacement sign-ins cannot take it over.
+Reports give committed pages, total unique messages and `complete` and omit
+mail contents and cursors. A completed checkpoint returns zero new
+pages without calling Gmail or refreshing OAuth.
 
-After a failed or uncertain collection, launch a separately registered
-`gmail.resume` step in a fresh run with `--connector-grant gmail.resume@reader`
-and the original account, query and `first`. This continues the mailbox
-checkpoint. Reopening the original workflow never restarts a committed or
-uncertain Gmail dispatch. Signing in again under the same account name
-cannot take over the saved sign-in or its collection.
+### Reviewed workflow drafts
 
-A draft launch requires `--connector-grant gmail.draft_create@drafter`
-and the reviewed `--connector-apply ID --connector-confirm DIGEST` pair.
-If draft delivery is uncertain, inspect the approval's status before taking
-any action on the message. Workflow resume never issues a second draft
-request for that started ticket. Stored launch requires the corresponding
-collector or draft handler to be installed in the local build.
-### Stored workflow collection
-
-Sign in to a named account with the exact `gmail:reader` service. Register a
-`noko-plan-2` definition with one native Gmail step. Its `native` object is
-`{"op":"gmail.collect","account":"reader","q":"in:inbox","first":2}`.
-The query and explicit account are required. `first` is the page size, from 1
-to 100, and defaults to 25. Use `noko workflow catalog show ID` to get the
-snapshot token.
+Preview the draft with stdin JSON containing `from`, `to` (one recipient),
+`subject` and `text`. Review the mail and its hash against the preview.
+Apply the approval within five minutes using a fresh run ID.
 
 ```sh
-noko workflow run --store "$ROOT" --run-id 1 --catalog-snapshot "$COLLECT_SNAPSHOT" --authorize-launch --connector-grant gmail.collect@reader
-noko workflow resume --store "$ROOT" --run-id 1 --authorize-launch --connector-grant gmail.collect@reader
-```
-
-The grant covers Gmail reads for collection and a private local checkpoint.
-The checkpoint is scoped to your local owner, account and original sign-in.
-A replacement sign-in cannot continue it. The report contains this invocation's
-committed page count, the total unique message count and `complete`. Mail
-contents and cursors stay out of the report.
-
-Workflow resume uses the saved snapshot and the original grant. It can recover
-a receipt or report an uncertain start. To continue the mailbox scan after a
-failed or uncertain run, register a separate definition with `gmail.resume`
-and the same account, query and page size. Launch it with a fresh run ID and
-its own snapshot and grant.
-
-```sh
-noko workflow run --store "$ROOT" --run-id 2 --catalog-snapshot "$RESUME_SNAPSHOT" --authorize-launch --connector-grant gmail.resume@reader
-```
-
-Only uncommitted reads may recur. A completed checkpoint returns zero new
-pages without a Gmail request or OAuth refresh. These workflow grants authorize
-no draft, send or mailbox change.
-
-## Reviewed workflow drafts
-
-Use a Google account signed in for `gmail:draft` with exactly the Gmail
-readonly and compose scopes. A stored workflow's `gmail.draft_create` step
-names that account and the lowercase SHA-256 of the exact mail JSON bytes
-in `mailSha256`.
-
-Send the mail JSON to the preview on stdin. Its four fields are `from`,
-`to` (an array with one recipient), `subject` and `text`.
-
-```sh
-noko connector gmail draft_create --account drafter --grant draft_create \
-  --plan --snapshot "$SNAPSHOT" --step draft --mail - < mail.json
-```
-
-Review the supplied mail and confirm its hash against the preview. The
-preview returns an approval ID, confirmation digest, frozen request digest
-and expiry. Apply the approval within five minutes using a fresh run ID.
-
-```sh
-noko workflow run --store "$RUNS" --run-id 42 --catalog-snapshot "$SNAPSHOT" \
-  --authorize-launch --connector-grant gmail.draft_create@drafter \
+noko connector gmail draft_create --account "$ACCOUNT" --grant draft_create \
+  --plan --snapshot "$SNAPSHOT" --step draft --mail - < "$MAIL"
+noko workflow run --store "$ROOT" --run-id 2 --catalog-snapshot "$SNAPSHOT" \
+  --authorize-launch --connector-grant "gmail.draft_create@$ACCOUNT" \
   --connector-apply "$APPROVAL" --connector-confirm "$CONFIRMATION"
-```
-
-For the same run, use `workflow resume` with the same store, run ID and
-authorization options. Omit `--catalog-snapshot` on resume.
-
-```sh
-noko connector gmail draft_create --account drafter --grant draft_create \
+noko connector gmail draft_create --account "$ACCOUNT" --grant draft_create \
   --status "$APPROVAL"
 ```
 
-Status uses local evidence and reports `ready`, `expired`, `created`,
-`rejected` or `outcome_unknown`. Check Gmail Drafts before approving another
-creation after `outcome_unknown`. Each approval permits one draft creation.
-This workflow surface has no send operation.
+For the same run, use `workflow resume` with its store, run ID and
+authorization, omitting `--catalog-snapshot`. Each approval applies to one
+draft. After `outcome_unknown`, check local approval status and Gmail Drafts
+before approving another creation. Resume cannot dispatch that draft again.
+Stored Gmail workflows support reads and draft creation only.
+
+If a finished native catalog run ends with a literal step after drafting,
+`noko session result N --store ROOT` prints the saved literal bytes without
+changing Gmail or the run store.
+
+Keep OAuth tokens, mail JSON and draft approvals out of shared logs. Use only
+synthetic tokens and private fixture stores for offline tests. See the Noko
+repository's `docs/operations/gmail-workflows.md` for examples and recovery.
