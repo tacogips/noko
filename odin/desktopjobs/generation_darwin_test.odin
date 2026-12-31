@@ -438,3 +438,29 @@ generation_full_checks_keep_independent_receipt_tree_and_cleanup_evidence :: pro
 		testing.expect(t, view.fenced && view.startup == .Exec && view.receipt == f.approval.pin.status.receipt)
 	}
 }
+
+@(test)
+generation_catalog_observes_admitted_after_intent_and_job_stop_stays_local :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_ready(t, &g, &f) {return}
+	cancelled, first := generation_to_spawn(t, &g, &f, .Source, 71)
+	if !first {return}
+	tx := Generation_Send_Observation{names = f.observed.names, stamp = f.stamp, now = 501, stopping = true}
+	generation_expect(t, generation_queue(&g, cancelled, .Intent, &tx), .Refused)
+	if !testing.expect(t, generation_forget(&g, cancelled)) {return}
+	request, next := generation_to_spawn(t, &g, &f, .Catalog, 72)
+	if !next {return}
+	tx.stopping = false
+	writes := Generation_Write_Script{result = .Complete}
+	admitted := wh.Desktop_Frame{
+		phase = .Admitted, record = {ticket = 72, binding = {mode = u8(app.Desktop_Mode.Catalog_Run)}},
+	}
+	generation_expect(t, generation_observe_start(&g, request, &admitted), .Refused)
+	if !generation_expect(t, generation_queue(&g, request, .Intent, &tx), .Accepted) ||
+	   !generation_expect(t, generation_flush(&g, request, .Intent, &tx, generation_test_writer, &writes), .Accepted) {
+		return
+	}
+	generation_expect(t, generation_observe_start(&g, request, &admitted), .Started)
+	testing.expect(t, generation_view(&g).life == .Held)
+}

@@ -792,16 +792,16 @@ generation_send_fault :: proc(g: ^Generation_Guard, job: ^Generation_Job,
 
 generation_queue :: proc(g: ^Generation_Guard, request: Generation_Request, phase: wh.Desktop_Phase,
 	observed: ^Generation_Send_Observation) -> Generation_Result {
+	sync.mutex_lock(&g.mutex)
+	defer sync.mutex_unlock(&g.mutex)
+	job := generation_job(g, request)
 	cut, next: Generation_Cut
 	switch phase {
 	case .Intent: cut, next = .Queue_Intent, .Flush_Intent
 	case .Prepared_Ack: cut, next = .Queue_Prepared_Ack, .Flush_Prepared_Ack
 	case .Start_Ack: cut, next = .Queue_Start_Ack, .Flush_Start_Ack
-	case: return {.Refused, .Order}
+	case: return generation_denied(job, .Order)
 	}
-	sync.mutex_lock(&g.mutex)
-	defer sync.mutex_unlock(&g.mutex)
-	job := generation_job(g, request)
 	result := generation_job_check(g, job, request, cut)
 	if job != nil && job.view.next == cut && result.fault == .Custody {
 		generation_stopping_drift(g, .Custody, generation_send_fault(g, job, observed))
@@ -823,16 +823,16 @@ Generation_Writer :: proc(user: rawptr, phase: wh.Desktop_Phase, ticket: u64) ->
 
 generation_flush :: proc(g: ^Generation_Guard, request: Generation_Request, phase: wh.Desktop_Phase,
 	observed: ^Generation_Send_Observation, writer: Generation_Writer, user: rawptr) -> Generation_Result {
+	sync.mutex_lock(&g.mutex)
+	defer sync.mutex_unlock(&g.mutex)
+	job := generation_job(g, request)
 	cut, next: Generation_Cut
 	switch phase {
 	case .Intent: cut, next = .Flush_Intent, .Queue_Prepared_Ack
 	case .Prepared_Ack: cut, next = .Flush_Prepared_Ack, .Queue_Start_Ack
 	case .Start_Ack: cut, next = .Flush_Start_Ack, .Observe_Start
-	case: return {.Refused, .Order}
+	case: return generation_denied(job, .Order)
 	}
-	sync.mutex_lock(&g.mutex)
-	defer sync.mutex_unlock(&g.mutex)
-	job := generation_job(g, request)
 	result := generation_job_check(g, job, request, cut)
 	if job != nil && job.view.next == cut && result.fault == .Custody {
 		generation_stopping_drift(g, .Custody, generation_send_fault(g, job, observed))
