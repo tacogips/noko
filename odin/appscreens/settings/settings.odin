@@ -59,6 +59,7 @@ Data :: struct {
 	workers:  Workers_Part,
 	connections: Connection_View,
 	connections_stamp: u64,
+	local: Local_View,
 }
 
 VERB_USE :: u8(1) // key: screenfence key of a profile

@@ -65,6 +65,8 @@ Reader :: struct {
 	connections: ^Connections,
 	connections_last: Connection_View,
 	connections_stamp: u64,
+	local: Local_Settings,
+	local_last: Local_View,
 }
 
 reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, bool) {
@@ -230,7 +232,8 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	changed := !r.published || r.next_target != r.target || !part_equal(&r.next, &r.last)
 	readback := fresh && r.pending_create.ticket != 0
 	connections := connection_snapshot(r.connections, connection_profile(&r.next, &r.next_target))
-	if r.published && !changed && !readback && workers == r.workers && connections == r.connections_last {return .Unchanged}
+	local := read_local(r)
+	if r.published && !changed && !readback && workers == r.workers && connections == r.connections_last && local == r.local_last {return .Unchanged}
 	data, made := appmodel.draft_new(draft, Data)
 	if !made {
 		appmodel.problem_set(problem, "Not enough memory.")
@@ -249,6 +252,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	data.stamp = r.stamp
 	data.profiles = r.last
 	data.workers = workers
+	data.local, r.local_last = local, local
 	if r.connections_stamp == 0 && !r.published {
 		r.connections_stamp = 1
 	} else if connections != r.connections_last && r.connections_stamp != 0 {
@@ -367,7 +371,8 @@ change_workers :: proc(r: ^Reader, verb: u8, key: u64) -> Code {
 	return send(r, {verb = .Stop})
 }
 
-reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+reader_act :: proc(r: ^Reader, action: appmodel.Action, stop: ^appservice.Signal = nil) -> u8 {
+	if result, handled := reader_local_act(r, action, stop); handled {return result}
 	if action.verb == VERB_CONNECTION {
 		return u8(connection_dispatch(r.connections, action, r.connections_stamp, connection_profile(&r.last, &r.target)))
 	}

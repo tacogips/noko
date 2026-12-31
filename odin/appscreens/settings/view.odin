@@ -96,6 +96,9 @@ Screen_State :: struct {
 	// good read that ran after it: the buttons on screen are still the old ones.
 	workers_ticket:   u64, // 0 when none is open
 	workers_answered: bool, // it came back Done or Uncertain
+	local_ticket: u64,
+	local_verb: u8,
+	local_ref, local_open: Local_Open,
 	note:           [160]u8,
 	note_n:         int,
 }
@@ -291,7 +294,7 @@ top_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
 @(private)
 list_area :: proc(v: ^appshell.View) -> ui.Rect {
 	data, ok := data_of(v)
-	top := top_of(v, data, ok) + colors_height(v, data, ok) + FOLDERS + workers_height(v, data, ok) + TITLE
+	top := top_of(v, data, ok) + colors_height(v, data, ok) + FOLDERS + workers_height(v, data, ok) + local_height(data, ok) + TITLE
 	return {v.area.left, top, v.area.width, max(v.area.top + v.area.height - BAR - top, 0)}
 }
 
@@ -346,7 +349,14 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 	theme := v.theme
 	x := v.area.left + 24
 	text: [256]u8
-	appshell.frame_label(f, workers_line(part, text[:]), .Body, x, top + 22, v.area.width - 48, theme.ink)
+	status := workers_line(part, text[:])
+	if data, ok := data_of(v); ok && data.local.enabled {
+		stamped: [272]u8
+		appshell.frame_label(f, fmt.bprintf(stamped[:], "Serve workers · %s", status), .Body,
+			x, top + 22, v.area.width - 48, theme.ink)
+	} else {
+		appshell.frame_label(f, status, .Body, x, top + 22, v.area.width - 48, theme.ink)
+	}
 	// A used up stamp names no host.
 	if s.workers_ticket != 0 || part.stamp == 0 {return}
 	buttons := worker_buttons(part)
@@ -473,6 +483,8 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	top += FOLDERS
 	draw_workers(s, v, f, &data.workers, top)
 	top += workers_height(v, data, ok)
+	draw_local(s, v, f, data, top)
+	top += local_height(data, ok)
 	appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
 	list := list_area(v)
 	if s.creation.editor != 0 {
@@ -610,6 +622,8 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	case KIND_YES_CREATE:
 		return confirm_create(s, v, t.key)
 	case KIND_WORKERS, KIND_START, KIND_STOP:
+	case KIND_LOCAL_START, KIND_LOCAL_STOP, KIND_LOCAL_OPEN:
+		return local_click(s, v, t)
 	case:
 		if create_blocks_profiles(s) {return false}
 	}
@@ -755,7 +769,15 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		return true
 	case .Outcome:
 		ticket, code := e.outcome.ticket, e.outcome.code
-		if s.creation.ticket != 0 && ticket == s.creation.ticket {
+		if s.local_ticket != 0 && ticket == s.local_ticket {
+			if e.outcome.section != v.section {return false}
+			if code == u8(Code.Done) && s.local_verb == LOCAL_OPEN {
+				s.local_open = s.local_ref
+			} else if code != u8(Code.Done) {
+				outcome_note(s, s.local_verb, code, &s.write_name)
+			}
+			s.local_ticket, s.local_verb, s.local_ref = 0, 0, {}
+		} else if s.creation.ticket != 0 && ticket == s.creation.ticket {
 			if e.outcome.section != v.section || e.outcome.key != s.creation.key {return false}
 			step(s, {kind = .Outcome, ticket = ticket})
 			s.creation.answered, s.creation.code = true, code
