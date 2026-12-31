@@ -1,4 +1,5 @@
 #+build darwin
+#+test
 package runhost
 
 import "core:testing"
@@ -35,6 +36,8 @@ FP_BATCH :: "resend.emails.batch"
 FP_UPDATE :: "resend.emails.update"
 @(private)
 FP_OCR :: "google-document-ocr.processors.batchProcess"
+@(private = "file")
+FP_OCR_CLI :: "google-document-ocr.projects.locations.processors.batchProcess"
 @(private)
 FP_DRAFT :: "gmail.draft_create"
 @(private)
@@ -64,7 +67,7 @@ fp_cases := [?]FP_Case{
 	{FP_UPDATE, `{"op":"resend.emails.update","version":1,"account":"saved","id":"scheduled-id","input":"/private/flowproof-input.json","inputSha256":"` + FP_CONFIRM + `"}`,
 		{service = Resend_Grant{operation = .Emails_Update, grant = "emails.update", account = "saved", apply = FP_ID, confirm = FP_CONFIRM, read_grant = FP_INPUT_PATH, state_account = "reader", state_grant = "emails.get"}},
 		{"unexpected_paid", "wrong_reader_right", "other_reader_account", "reader_alias", "missing_reader", "other_read_path", "missing_read_path"}},
-	{FP_OCR, `{"op":"google-document-ocr.projects.locations.processors.batchProcess","account":"saved","version":"v1","project":"demo","location":"us","processor":"scanner","allowPaid":true,"gcsInput":"gs://input-bucket/report.pdf","gcsOutput":"gs://output-bucket/result/","inputGeneration":"19","storageAccount":"storage","readerAccount":"reader"}`,
+	{FP_OCR, `{"op":"` + FP_OCR_CLI + `","account":"saved","version":"v1","project":"demo","location":"us","processor":"scanner","allowPaid":true,"gcsInput":"gs://input-bucket/report.pdf","gcsOutput":"gs://output-bucket/result/","inputGeneration":"19","storageAccount":"storage","readerAccount":"reader"}`,
 		{service = DocumentOCR_Grant{operation = .Batch, version = .V1, account = "saved", apply = FP_ID, confirmation = FP_CONFIRM, paid = true, reader_account = "reader", reader_grant = "projects.locations.operations.get", storage_account = "storage", storage_grants = {"buckets.get", "objects.get", "objects.list"}}},
 		{"missing_paid", "missing_reader", "wrong_reader_right", "other_reader_account", "reader_alias", "storage_writer_alias", "storage_reader_alias", "missing_storage", "wrong_storage", "duplicate_storage"}},
 	{FP_DRAFT, `{"op":"gmail.draft_create","account":"saved","mailSha256":"` + FP_CONFIRM + `"}`, {gmail = .Gmail_Draft_Create, account = "saved", apply = FP_ID, confirm = FP_CONFIRM}, {}},
@@ -137,12 +140,18 @@ fp_add :: proc(args: ^FP_Argv, items: ..string) {
 }
 
 @(private)
-fp_args :: proc(args: ^FP_Argv, row, variant, store, snapshot: string) -> bool {
+fp_args :: proc(args: ^FP_Argv, row, variant, store, snapshot: string, deadline := "") -> bool {
 	if _, known := fp_case(row); !known {return false}
+	args.count = 0
 	fp_add(args, "--store", store, "--run-id", "98")
 	if snapshot != "" {fp_add(args, "--catalog-snapshot", snapshot)}
+	if deadline != "" {fp_add(args, "--deadline-ms", deadline)}
 	account := "other" if variant == "other_account" else "saved"
-	name := "gmail.send" if variant == "bare_gmail_send" else row
+	name := row
+	switch {
+	case row == FP_OCR: name = FP_OCR_CLI
+	case variant == "bare_gmail_send": name = "gmail.send"
+	}
 	selector := fmt.bprintf(args.connector[:], "%s@%s", name, account)
 	fp_add(args, "--authorize-launch", "--connector-grant", selector)
 	switch row {
@@ -295,7 +304,7 @@ fp_preview :: proc(ad: ^Admitted, coord: Catalog_Coord, index: fp.Step_Index) ->
 
 @(private = "file")
 fp_ocr_name :: proc(op: oc.ID) -> string {
-	return "google-document-ocr.processors.batchProcess" if oc.get(op).operation == "projects.locations.processors.batchProcess" else ""
+	return FP_OCR if oc.get(op).operation == "projects.locations.processors.batchProcess" else ""
 }
 
 @(private = "file")

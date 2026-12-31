@@ -1,4 +1,5 @@
 #+build darwin
+#+test
 package runhost
 
 import "core:fmt"
@@ -198,15 +199,15 @@ fp_prepare_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Adm
 	if !testing.expectf(t, err == nil, "%s Session allocation", label) {return false}
 	defer free(s)
 	s.req, s.platform, s.is_native, s.native_live = req, fp_host_platform(&f), true, true
-	s.identity = {run_id = 98, policy = {0 = 1}}
+	s.identity = {run_id = req.run_id, policy = {0 = 1}}
 	s.boot[0] = 1
 	s.host_fd = i32(fd)
 	// lifetime: synchronous admission and preparation borrow the caller's plan.
 	s.admitted.handle = plan.handle
 	s.admitted.has, s.admitted.natives = true, plan.natives
 	s.plan = admitted_plan(plan)
-	n, encoded := catalog_snapshot_encode(pin.snapshot, &s.cat_snap)
-	if !testing.expectf(t, encoded, "%s snapshot encoding", label) {return false}
+	n, encoded := catalog_snapshot_encode(req.snapshot, &s.cat_snap)
+	if !testing.expectf(t, encoded && req.has_snapshot && req.snapshot == pin.snapshot, "%s snapshot encoding", label) {return false}
 	s.cat_snap_n = n
 
 	out.binding = "Refused"
@@ -215,8 +216,8 @@ fp_prepare_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Adm
 	if !bound {return true}
 	out.binding = "Accepted"
 	s.header.start_ms = 1000
-	s.header.deadline_ms = 1 if inp.variant == "budget_one" else 600002 if inp.variant == "long_mail_budget" else 2
-	ticket := fr.Ticket{run_id = 99 if inp.variant == "foreign_run" else 98,
+	s.header.deadline_ms = req.deadline_ms
+	ticket := fr.Ticket{run_id = 99 if inp.variant == "foreign_run" else req.run_id,
 		step = 0 if inp.variant == "other_step" else 1, serial = 1}
 	_, prepared := native_prepare(s, 0, ticket)
 	out.preparation = "Prepared" if prepared else "Refused"
@@ -266,7 +267,7 @@ fp_catalog_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Adm
 	exit := execute_catalog(req, &host, platform, context.allocator, out)
 	entries^ = f.entries
 	if !testing.expectf(t, f.begins == 1 && f.releases == 1, "%s catalog selection/release %d/%d", label, f.begins, f.releases) {return false}
-	if inp.variant == "other_account" || inp.variant == "changed_confirmation" {
+	if inp.selector != inp.saved || inp.variant == "other_account" || inp.variant == "changed_confirmation" {
 		fresh := 1 if inp.variant == "changed_confirmation" else 0
 		return testing.expectf(t, exit == 1 && report_code(out) == "denied" && f.fresh == fresh && f.compare == 0 && f.entries == 0,
 			"%s denied exit/code/fresh/compare/entries = %d/%s/%d/%d/%d", label, exit, report_code(out), f.fresh, f.compare, f.entries)
@@ -315,6 +316,12 @@ flowproof_catalog_fresh_bind_and_receipt :: proc(t: ^testing.T) {
 		if !testing.expectf(t, diagnostic == "" && fp_source_identity(&ad, source), "%s admission/identity %s", name, diagnostic) {return}
 		_, _, pin, _, _, ready := fp_preview(&ad, coord, 1)
 		if !testing.expectf(t, ready && pin.step == "native", "%s pin", name) {return}
+		if name == FP_DRAFT || name == FP_SEND {
+			crossed := FP_SEND if name == FP_DRAFT else FP_DRAFT
+			label := fmt.tprintf("%s catalog with %s", name, crossed)
+			entries: int
+			if !fp_catalog_probe(t, label, {saved = name, selector = crossed, variant = "exact"}, &ad, pin, source, &entries) {return}
+		}
 		for variant in ([?]string{"other_account", "changed_confirmation", "exact"}) {
 			label := fmt.tprintf("%s catalog %s", name, variant)
 			entries: int

@@ -1,4 +1,5 @@
 #+build darwin
+#+test
 package runhost
 
 import "core:encoding/json"
@@ -154,7 +155,8 @@ fp_itf_inspect :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admit
 }
 
 @(private = "file")
-fp_itf_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitted, fd: posix.FD, out: ^FP_Trace_State) -> bool {
+fp_itf_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitted, fd: posix.FD,
+	args: ^FP_Argv, out: ^FP_Trace_State) -> bool {
 	if !testing.expectf(t, inp.saved == out.saved && out.preview.sequence != 0 &&
 		inp.sequence == out.preview.sequence && inp.location == "" && inp.coordinate == "" &&
 		inp.variant != "" && (inp.op == "selector" || inp.selector == inp.saved),
@@ -168,10 +170,16 @@ fp_itf_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitte
 	domain := fp_selector_variant(inp.saved, inp.selector, inp.variant) if inp.op == "selector" else
 		fp_host_variant(inp.saved, inp.variant, inp.sequence)
 	if !testing.expectf(t, domain, "%s %s variant %q", label, inp.op, inp.variant) {return false}
-	args: FP_Argv
-	if !testing.expectf(t, fp_args(&args, inp.selector, inp.variant, "/private/flowproof-unused", ""),
+	verb, snapshot, deadline := "resume", "", ""
+	if inp.op == "host" {
+		verb = "run"
+		snapshot = fmt.tprintf("01000000000000000000000000000000/saved/%d", inp.sequence)
+		deadline = "1" if inp.variant == "budget_one" else "600002" if inp.variant == "long_mail_budget" else "2"
+	}
+	// Selector projections borrow the caller's argv through the row comparison.
+	if !testing.expectf(t, fp_args(args, inp.selector, inp.variant, "/private/flowproof-unused", snapshot, deadline),
 		"%s selector inp %v", label, inp) {return false}
-	req, parsed := parse_request("resume", args.items[:args.count])
+	req, parsed := parse_request(verb, args.items[:args.count])
 	if !testing.expectf(t, fp_selector(req, parsed, plan, op, view, &out.observed), "%s private selector projection", label) {return false}
 	if inp.op == "selector" {return true}
 	if !testing.expectf(t, parsed == .Ok && out.observed.structural == "Matched" && (out.preview.service || inp.saved == FP_DRAFT),
@@ -180,7 +188,6 @@ fp_itf_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitte
 	source, allocated := fp_source(inp.saved, inp.variant)
 	if !testing.expectf(t, allocated, "%s host source", label) {return false}
 	defer delete(source)
-	req.op = .Run
 	if inp.variant != "changed_file" {return fp_prepare_probe(t, label, inp, plan, pin, pin, req, source, fd, &out.observed)}
 	changed, diagnostic := admit_catalog_source(transmute([]u8)source, {}, false, true, context.allocator)
 	defer admitted_release(&changed)
@@ -191,7 +198,8 @@ fp_itf_probe :: proc(t: ^testing.T, label: string, inp: FP_Input, plan: ^Admitte
 }
 
 @(private = "file")
-fp_itf_row :: proc(t: ^testing.T, label: string, row: json.Value, index: int, plan: ^Admitted, fd: posix.FD, state: ^FP_Trace_State, selection: ^FP_Input) -> bool {
+fp_itf_row :: proc(t: ^testing.T, label: string, row: json.Value, index: int, plan: ^Admitted, fd: posix.FD,
+	args: ^FP_Argv, state: ^FP_Trace_State, selection: ^FP_Input) -> bool {
 	obj, typed := row.(json.Object)
 	meta, indexed := obj["#meta"].(json.Object)
 	i, integer := meta["index"].(i64)
@@ -214,7 +222,7 @@ fp_itf_row :: proc(t: ^testing.T, label: string, row: json.Value, index: int, pl
 		state.draftBeforeSend = old.inp.op == "select" && old.saved == FP_DRAFT && old.preview.gmail &&
 			state.saved == FP_SEND && state.preview.service && old.preview.sequence == state.preview.sequence
 	case "selector", "guard", "host":
-		if !fp_itf_probe(t, label, inp, plan, fd, state) {return false}
+		if !fp_itf_probe(t, label, inp, plan, fd, args, state) {return false}
 		state.draftBeforeSend = old.draftBeforeSend && old.inp.op == "select" && inp.op == "selector" &&
 			inp.saved == FP_SEND && inp.selector == FP_DRAFT && inp.variant == "exact"
 		consecutive := old.inp.saved == inp.saved && old.inp.op == inp.op && old.inp.variant == "exact"
@@ -252,9 +260,10 @@ fp_itf_file :: proc(t: ^testing.T, path, witness: string, count: int, fd: posix.
 	state := FP_Trace_State{lowered = FP_EMPTY_LOWER, observed = FP_EMPTY_OBS}
 	crossed_reader, refused_reader := false, false
 	selection: FP_Input
+	args: FP_Argv
 	for row, i in rows {
 		label := fmt.tprintf("%s step %d", path, i)
-		if !fp_itf_row(t, label, row, i, &plan, fd, &state, &selection) {return false}
+		if !fp_itf_row(t, label, row, i, &plan, fd, &args, &state, &selection) {return false}
 		if state.inp.variant == "wrong_reader_right" && state.previousExact {refused_reader = true}
 		if state.inp.variant == "other_reader_account" && state.observed.structural == "Matched" {crossed_reader = true}
 	}
@@ -268,6 +277,55 @@ fp_itf_file :: proc(t: ^testing.T, path, witness: string, count: int, fd: posix.
 	case "": return true
 	}
 	return testing.expectf(t, false, "%s unknown witness %q", path, witness)
+}
+
+@(test)
+flowproof_ocr_exact_rights :: proc(t: ^testing.T) {
+	plan: Admitted
+	defer admitted_release(&plan)
+	state: FP_Trace_State
+	args: FP_Argv
+	if !fp_itf_select(t, FP_OCR, {op = "select", saved = FP_OCR, location = "native", coordinate = "saved", sequence = 1},
+		&plan, &state) {return}
+	for variant in ([?]string{"exact", "other_reader_account", "wrong_reader_right", "missing_storage", "wrong_storage", "duplicate_storage"}) {
+		label := fmt.tprintf("%s %s", FP_OCR, variant)
+		if !fp_itf_probe(t, label, {op = "selector", saved = FP_OCR, selector = FP_OCR, variant = variant, sequence = 1},
+			&plan, -1, &args, &state) {return}
+		want := FP_EMPTY_OBS
+		want.parseKind = "Usage"
+		if variant == "exact" || variant == "other_reader_account" {
+			want.parseKind = "Ok"
+			want.structural = "Matched" if variant == "exact" else "Mismatch"
+			want.grant = {arm = "DocumentOCR", operation = FP_OCR, account = "saved", payment = "ocr-paid",
+				readerAccount = "reader" if variant == "exact" else "other-reader", readerRight = "operations.get",
+				storageAccount = "storage", bucketRight = "buckets.get", objectRight = "objects.get", listRight = "objects.list",
+				approvalId = "approved", confirmation = "approved"}
+		}
+		if !testing.expectf(t, state.observed == want, "%s got %v want %v", label, state.observed, want) {return}
+	}
+}
+
+@(test)
+flowproof_gmail_scope_observation :: proc(t: ^testing.T) {
+	for saved in ([?]string{FP_DRAFT, FP_SEND}) {
+		plan: Admitted
+		defer admitted_release(&plan)
+		state: FP_Trace_State
+		args: FP_Argv
+		if !fp_itf_select(t, saved, {op = "select", saved = saved, location = "native", coordinate = "saved", sequence = 1},
+			&plan, &state) {return}
+		if !testing.expectf(t, state.preview.gmail == (saved == FP_DRAFT) && state.preview.service == (saved == FP_SEND) &&
+			!state.preview.google, "%s preview class %v", saved, state.preview) {return}
+		for selector in ([?]string{FP_DRAFT, FP_SEND}) {
+			label := fmt.tprintf("%s with %s", saved, selector)
+			if !fp_itf_probe(t, label, {op = "selector", saved = saved, selector = selector, variant = "exact", sequence = 1},
+				&plan, -1, &args, &state) {return}
+			want := FP_Observed{parseKind = "Ok", structural = "Matched" if saved == selector else "Mismatch",
+				grant = {arm = "Gmail" if selector == FP_DRAFT else "Gmail_Action", operation = selector, account = "saved",
+					payment = "Send" if selector == FP_SEND else "", approvalId = "approved", confirmation = "approved"}}
+			if !testing.expectf(t, state.observed == want, "%s got %v want %v", label, state.observed, want) {return}
+		}
+	}
 }
 
 @(test)
@@ -285,6 +343,7 @@ flowproof_preparation_matrix :: proc(t: ^testing.T) {
 			plan: Admitted
 			defer admitted_release(&plan)
 			state: FP_Trace_State
+			args: FP_Argv
 			if !fp_itf_select(t, saved, {op = "select", saved = saved, location = "native", coordinate = "saved", sequence = sequence},
 				&plan, &state) {return}
 			for example in ([?]struct{variant, bind, prepare: string, left, budget, entries: int}{
@@ -301,7 +360,7 @@ flowproof_preparation_matrix :: proc(t: ^testing.T) {
 				if !fp_host_variant(saved, example.variant, sequence) {continue}
 				label := fmt.tprintf("%s snapshot %d %s", saved, sequence, example.variant)
 				if !fp_itf_probe(t, label, {op = "host", saved = saved, selector = saved, variant = example.variant, sequence = sequence},
-					&plan, fd, &state) {return}
+					&plan, fd, &args, &state) {return}
 				seen := state.observed
 				bind, prepare, left, budget, entries := example.bind, example.prepare, example.left, example.budget, example.entries
 				if sequence == 2 {bind, prepare, left, budget, entries = "Refused", "", 0, 0, 0}
