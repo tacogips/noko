@@ -17,6 +17,7 @@ ENGINE_TEST_MACH :: [27]u32le{
 	1,
 }
 Engine_Test_Fault :: enum { None, Source, Copy_Drift, Reused_ID, Notary_Unknown, Wrong_Mount, Detach, Occupied, Lost_Move, Child }
+Engine_Test_Replaced :: enum { Parent, Root, Image, Checksum, Manifest }
 Engine_Test :: struct {
 	tools: Fixture,
 	input: Engine_Input,
@@ -28,6 +29,8 @@ Engine_Test :: struct {
 	step, cancel_at: di.Effect,
 	now: u64,
 	fault: Engine_Test_Fault,
+	replace_at: di.Effect,
+	replaced: Engine_Test_Replaced,
 	consumed: [Engine_Operation]bool,
 	produced: Engine_Produced,
 	verified: Engine_Verified,
@@ -310,9 +313,19 @@ engine_test_effects :: proc(f: ^Engine_Test) -> Engine_Effects {
 			part^ = {id, u64(len(bytes)), dd.digest_bytes(bytes)}
 			return engine_ok()
 		},
-		read_set = proc(d: rawptr, _: Engine_Boundary, at: Engine_Files_At) -> (Engine_Records, Engine_Outcome) {
+		read_set = proc(d: rawptr, b: Engine_Boundary, at: Engine_Files_At) -> (Engine_Records, Engine_Outcome) {
 			f := cast(^Engine_Test)d
 			set := f.candidate if at == .Candidate else f.copy
+			if b.step == f.replace_at {
+				// Return a distinct same-volume identity while preserving the file bytes.
+				switch f.replaced {
+				case .Parent:   set.parent.inode += 1000
+				case .Root:     set.root.inode += 1000
+				case .Image:    set.image.id.inode += 1000
+				case .Checksum: set.checksum.id.inode += 1000
+				case .Manifest: set.manifest.id.inode += 1000
+				}
+			}
 			return {set, f.checksum[:int(set.checksum.size)], f.manifest[:int(set.manifest.size)], f.cask[:int(set.cask.size)]}, engine_ok()
 		},
 		close_candidate = proc(d: rawptr, b: Engine_Boundary) -> Engine_Outcome {

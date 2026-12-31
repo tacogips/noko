@@ -7,11 +7,13 @@ import di ".."
 import "core:testing"
 import "core:mem"
 
-engine_test_next :: proc(f: ^Engine_Test, op: Engine_Operation) {
+engine_test_next :: proc(f: ^Engine_Test, op: Engine_Operation, scope: Tool_Scope) {
 	g := &f.input.grant
 	g.operation, g.nonce = op, {0 = u8(op)}
 	g.workspace, g.metadata_owner, g.network = {}, {}, {}
 	g.manifest = f.produced.set.manifest.digest
+	// Child evidence comes from the fixture owner, independently of the invocation.
+	f.tools.authority.scope = scope
 	if op == .Handoff {
 		g.parent, g.destination, g.review = {9, 212}, {{9, 212}, "handoff"}, {0 = 41}
 		f.approval = {
@@ -21,7 +23,7 @@ engine_test_next :: proc(f: ^Engine_Test, op: Engine_Operation) {
 	}
 }
 
-engine_test_verified :: proc(t: ^testing.T, f: ^Engine_Test, fx: ^Engine_Effects) -> bool {
+engine_test_produced :: proc(t: ^testing.T, f: ^Engine_Test, fx: ^Engine_Effects) -> bool {
 	p := engine_produce(&f.input, fx)
 	testing.expect_value(t, p.outcome.status, .Complete)
 	testing.expect_value(t, p.row.s.progress.last, .Candidate_Close)
@@ -30,9 +32,15 @@ engine_test_verified :: proc(t: ^testing.T, f: ^Engine_Test, fx: ^Engine_Effects
 	testing.expect(t, p.produced.set.image.digest != p.produced.submissions.image.input.digest)
 	if p.outcome.status != .Complete do return false
 	f.produced = p.produced
-	engine_test_next(f, .Verify)
+	return true
+}
+
+engine_test_verified :: proc(t: ^testing.T, f: ^Engine_Test, fx: ^Engine_Effects) -> bool {
+	if !engine_test_produced(t, f, fx) do return false
+	engine_test_next(f, .Verify, .Candidate)
 	v := engine_verify(&f.input, fx, f.produced)
-	testing.expect_value(t, v.outcome.status, .Complete)
+	testing.expectf(t, v.outcome.status == .Complete, "verify stopped at %v with outcome %v and tool error %v",
+		v.row.s.progress.stopped_at, v.outcome, v.tool)
 	testing.expect_value(t, v.row.s.progress.last, .Candidate_Reopen)
 	if v.outcome.status != .Complete do return false
 	f.verified = v.verified
@@ -55,7 +63,7 @@ native_engine_fixture_journey_and_single_receipt :: proc(t: ^testing.T) {
 		{.Sign, .DMG, false}, {.Verify_Signature, .DMG, false}, {.Submit, .DMG, false}, {.Staple, .DMG, false},
 	}
 	for expect, i in produce_order do testing.expect_value(t, f.trace[i], expect)
-	engine_test_next(&f, .Handoff)
+	engine_test_next(&f, .Handoff, .Copy)
 	h := engine_handoff(&f.input, &fx, f.verified, f.approval)
 	testing.expect_value(t, h.outcome.status, .Complete)
 	testing.expect_value(t, h.row.s.progress.last, .Durable_Reopen)
@@ -131,7 +139,7 @@ native_engine_approval_and_destination_fences :: proc(t: ^testing.T) {
 		engine_test_init(&f, context.allocator)
 		fx := engine_test_effects(&f)
 		if !engine_test_verified(t, &f, &fx) do return
-		engine_test_next(&f, .Handoff)
+		engine_test_next(&f, .Handoff, .Copy)
 		f.fault = fault
 		approval := f.approval
 		if fault == .None do approval.binding.manifest[0] ~= 1
@@ -164,7 +172,7 @@ native_engine_unclean_child_withholds_receipt :: proc(t: ^testing.T) {
 	engine_test_init(&f, context.allocator)
 	fx := engine_test_effects(&f)
 	if !engine_test_verified(t, &f, &fx) do return
-	engine_test_next(&f, .Handoff)
+	engine_test_next(&f, .Handoff, .Copy)
 	h := engine_handoff(&f.input, &fx, f.verified, f.approval)
 	testing.expect_value(t, h.outcome.status, .Complete)
 	if h.outcome.status != .Complete do return
@@ -182,11 +190,8 @@ native_engine_verify_rejects_unissued_and_changed_candidate :: proc(t: ^testing.
 	f: Engine_Test
 	engine_test_init(&f, context.allocator)
 	fx := engine_test_effects(&f)
-	p := engine_produce(&f.input, &fx)
-	testing.expect_value(t, p.outcome.status, .Complete)
-	if p.outcome.status != .Complete do return
-	f.produced = p.produced
-	engine_test_next(&f, .Verify)
+	if !engine_test_produced(t, &f, &fx) do return
+	engine_test_next(&f, .Verify, .Candidate)
 	trace_count := f.trace_count
 	unissued := f.produced
 	unissued.grant.caller[0] += 1
@@ -199,6 +204,56 @@ native_engine_verify_rejects_unissued_and_changed_candidate :: proc(t: ^testing.
 	testing.expect_value(t, r.outcome.status, .Refused)
 	testing.expect_value(t, r.verified, Engine_Verified{})
 	testing.expect_value(t, f.trace_count, trace_count)
+}
+
+@(test)
+native_engine_verify_rejects_production_child_scope :: proc(t: ^testing.T) {
+	f: Engine_Test
+	engine_test_init(&f, context.allocator)
+	fx := engine_test_effects(&f)
+	if !engine_test_produced(t, &f, &fx) do return
+	engine_test_next(&f, .Verify, .Production)
+	r := engine_verify(&f.input, &fx, f.produced)
+	testing.expect_value(t, r.row.s.progress.last, .Candidate_Records)
+	testing.expect_value(t, r.row.s.progress.stopped_at, .Candidate_Image)
+	testing.expect_value(t, r.tool, Tool_Error.Identity)
+	testing.expect_value(t, r.outcome.status, .Unknown)
+	testing.expect_value(t, r.verified, Engine_Verified{})
+	testing.expect(t, !f.mounted)
+}
+
+@(test)
+native_engine_reopen_rejects_replaced_identities :: proc(t: ^testing.T) {
+	reopens := [?]di.Effect{.Candidate_Reopen, .Copy_Reopen}
+	for replaced in Engine_Test_Replaced {
+		for reopen in reopens {
+			f: Engine_Test
+			engine_test_init(&f, context.allocator)
+			fx := engine_test_effects(&f)
+			f.replaced = replaced
+			r: Engine_Result
+			if reopen == .Candidate_Reopen {
+				if !engine_test_produced(t, &f, &fx) do return
+				engine_test_next(&f, .Verify, .Candidate)
+				f.replace_at = reopen
+				r = engine_verify(&f.input, &fx, f.produced)
+			} else {
+				if !engine_test_verified(t, &f, &fx) do return
+				engine_test_next(&f, .Handoff, .Copy)
+				f.replace_at = reopen
+				r = engine_handoff(&f.input, &fx, f.verified, f.approval)
+			}
+			testing.expectf(t, r.outcome == engine_refuse(.Stale) && r.row.s.progress.stopped_at == reopen,
+				"%v replacement at %v stopped at %v with outcome %v", replaced, reopen, r.row.s.progress.stopped_at, r.outcome)
+			last := di.Effect.Detach_Candidate if reopen == .Candidate_Reopen else di.Effect.Detach_Copy
+			testing.expect_value(t, r.row.s.progress.last, last)
+			testing.expect_value(t, r.verified, Engine_Verified{})
+			testing.expect_value(t, r.moved, Engine_Moved{})
+			testing.expect_value(t, r.receipt, Engine_Receipt{})
+			testing.expect_value(t, f.moves, 0)
+			testing.expect(t, !f.mounted)
+		}
+	}
 }
 
 engine_fail_alloc :: proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]u8, mem.Allocator_Error) {
@@ -219,7 +274,7 @@ native_engine_allocation_failures_fence_publication :: proc(t: ^testing.T) {
 	f = {}
 	engine_test_init(&f, context.allocator)
 	if !engine_test_verified(t, &f, &fx) do return
-	engine_test_next(&f, .Handoff)
+	engine_test_next(&f, .Handoff, .Copy)
 	f.input.allocator = {engine_fail_alloc, nil}
 	h := engine_handoff(&f.input, &fx, f.verified, f.approval)
 	testing.expect_value(t, h.outcome.primary, .Allocation)
