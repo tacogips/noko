@@ -7,7 +7,7 @@ The supplied binary is built with GC_AUTOMATIC_DRIVER, GCDELETE_FAULTS and
 RUNHOST_DRIVER enabled. Every finish runs in a fresh process. The test owns all
 SQLite rows, artifacts, config, cwd, subprocesses and the fixture clock.
 """
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import json
 import os
@@ -80,9 +80,9 @@ class Case(gc.Fixture):
         gc.put(path, data=json.dumps(plan).encode())
         return path
 
-    def agent_rule(self, action):
+    def agent_rule(self, action, **fields):
         gc.put(self.agent / "script.json", data=json.dumps(
-            {"rules": [], "default": {"action": action, "text": "offline"}}).encode())
+            {"rules": [], "default": {"action": action, "text": "offline", **fields}}).encode())
 
     def grant(self):
         return ("--authorize-launch", "--claude", self.launcher, "--home", self.agent,
@@ -95,17 +95,35 @@ class Case(gc.Fixture):
         env.update(extra or {})
         return env
 
-    def invoke(self, *args, seconds=None, extra=None, cwd=None, code=0):
-        r = gc.noko_children.bounded([str(self.binary), *map(str, args)], gc.BUDGET,
-                                     env=self.environment(seconds, extra), cwd=cwd or self.project)
+    def invoke(self, *args, seconds=None, extra=None, cwd=None, code=0, pass_fds=()):
+        def spawn():
+            return self.spawn(args, extra, pass_fds, seconds=seconds, cwd=cwd)
+
+        status, out, err = gc.noko_children.run_together([spawn], gc.BUDGET)[0]
+        r = subprocess.CompletedProcess(args, status, out, err)
         assert r.returncode == code, (args, r.returncode, r.stdout, r.stderr)
         return r
 
-    def spawn(self, args, extra=None, pass_fds=()):
+    def spawn(self, args, extra=None, pass_fds=(), *, seconds=None, cwd=None):
         argv = [str(self.binary), *map(str, args)]
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, pass_fds=pass_fds, cwd=self.project,
-                                env=self.environment(extra=extra))
+                                stderr=subprocess.PIPE, pass_fds=pass_fds, cwd=cwd or self.project,
+                                env=self.environment(seconds, extra))
+
+    @contextmanager
+    def catalog_descriptors(self):
+        # Registration owns creation of the default catalog. For an explicit
+        # durable start, lend its existing directory descriptors to one child.
+        with ExitStack() as stack:
+            binding = {}
+            fds = []
+            for role in ("config", "store"):
+                path = self.app / "catalog" / role
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                stack.callback(os.close, fd)
+                binding[f"NOKO_CATALOG_{role.upper()}_FD"] = str(fd)
+                fds.append(fd)
+            yield binding, tuple(fds)
 
     def arm(self, scope="user", *args, **kw):
         result = self.invoke("gc", "--scope", scope, "--arm-automatic", "--yes", *args, **kw)
@@ -261,6 +279,11 @@ def ownership_and_protections(root, binary):
     paths = [c.app / "logs/expired.log", c.project / ".noko/logs/expired.log"]
     for path in paths:
         gc.put(path, data=b"expired", days=100)
+    armed = gc.snapshot(c.work)
+    stderr = c.finish(extra={"NOKO_RETENTION_AUTOMATIC": "false"})
+    emitted(stderr, reason=b"disabled", attempts=0)
+    emitted(stderr, "project", reason=b"disabled", attempts=0)
+    assert gc.snapshot(c.work) == armed
     # The first target retains store custody, even when the user lock is busy.
     lock = c.state().with_suffix(".lock")
     with lock.open("rb") as held:
@@ -383,13 +406,36 @@ def routes(root, binary):
 
     c.insert("catalog")
     token = json.loads(c.invoke("workflow", "catalog", "show", "retain").stdout)["snapshot"]
-    catalog = c.invoke("workflow", "run", *c.base(3), "--catalog-snapshot", token, seconds=c.clock + 240)
-    assert json.loads(catalog.stdout)["terminal"]["cause"] == "succeeded"
+    snapshot = ("--catalog-snapshot", token)
+    start = ("workflow", "run", *c.base(3), *snapshot)
+    before = gc.snapshot(c.work)
+    missing = c.invoke(*start, code=1, seconds=c.clock + 240)
+    assert missing.stdout == b"" and missing.stderr == b"noko: catalog root unavailable\n"
+    with c.catalog_descriptors() as (binding, fds):
+        partial = c.invoke(*start, code=1, seconds=c.clock + 240,
+                           extra={"NOKO_CATALOG_CONFIG_FD": binding["NOKO_CATALOG_CONFIG_FD"]},
+                           pass_fds=fds[:1])
+        assert partial.stdout == b"" and partial.stderr == missing.stderr
+        overlap = c.invoke("workflow", "run", "--store", c.app / "catalog", "--run-id", 3, *snapshot,
+                           code=1, seconds=c.clock + 240, extra=binding, pass_fds=fds)
+        assert overlap.stdout == b"" and overlap.stderr == b"noko: store root overlaps the catalog or is unavailable\n"
+        assert gc.snapshot(c.work) == before and "catalog" in c.ids()
+        catalog = c.invoke(*start, seconds=c.clock + 240, extra=binding, pass_fds=fds)
+    durable = json.loads(catalog.stdout)
+    assert durable["terminal"]["cause"] == "succeeded" and durable["snapshot"] == token
     emitted(catalog.stderr)
+    assert "catalog" not in c.ids()
     c.insert("catalog-standalone")
+    frozen = c.invoke("workflow", "resume", *c.base(3), seconds=c.clock + 300)
+    reopened = json.loads(frozen.stdout)
+    for field in ("id", "snapshot", "revision", "digest", "terminal"):
+        assert reopened[field] == durable[field], (field, reopened, durable)
+    assert b"automatic retention" not in frozen.stderr
+    assert "catalog-standalone" in c.ids()
     selected = c.invoke("workflow", "catalog", "run", "retain", "--expected", token, seconds=c.clock + 300)
     assert selected.stdout == SINK
     emitted(selected.stderr)
+    assert "catalog-standalone" not in c.ids()
 
     c.insert("failed")
     failing = c.source("fail.json", agent_plan())
@@ -408,6 +454,14 @@ def routes(root, binary):
     waiting = c.invoke("workflow", "resume", *c.base(5), *c.grant(), seconds=c.clock + 420)
     assert json.loads(waiting.stdout)["pending_question"]["id"] == question["id"]
     assert b"automatic retention" not in waiting.stderr and "parked" in c.ids()
+    prior = c.state().read_bytes()
+    launches = (c.agent / "launches.log").read_bytes()
+    stale = c.invoke("workflow", "continue", *c.base(5), "--question-id", question["id"],
+                     "--if-revision", int(question["revision"]) + 1, "--answer", "true", *c.grant(),
+                     seconds=c.clock + 420, code=1)
+    assert stale.stdout == b"" and stale.stderr == b"noko: workflow continue: stale_question\n"
+    assert c.state().read_bytes() == prior and "parked" in c.ids()
+    assert (c.agent / "launches.log").read_bytes() == launches
     answered = c.invoke("workflow", "continue", *c.base(5), "--question-id", question["id"],
                         "--if-revision", question["revision"], "--answer", "true", *c.grant(),
                         seconds=c.clock + 420)
@@ -416,14 +470,14 @@ def routes(root, binary):
     assert "parked" not in c.ids()
 
     c.insert("cancelled")
-    c.agent_rule("stall")
+    c.agent_rule("stall", key="cancel")
     # Wait for the synthetic launch marker, then cancel the owning CLI and reap.
     (c.agent / "launches.log").unlink(missing_ok=True)
     child = c.spawn(("workflow", "run", *c.base(6), *c.grant(), failing),
                     {"NOKO_TEST_GC_SECONDS": str(c.clock + 480)})
     try:
         deadline = time.monotonic() + 20
-        while not list(c.agent.glob("launch-*")):
+        while not (c.agent / "launch-cancel").exists():
             assert child.poll() is None and time.monotonic() < deadline
             time.sleep(0.02)
         child.send_signal(signal.SIGINT)
@@ -439,9 +493,11 @@ def routes(root, binary):
     # the status and terminal reopen above.
     c.insert("resumed")
     c.agent_rule("reply")
+    prior = c.state().read_bytes()
     begun = c.durable(7, failing, *c.grant(), code=42, seconds=c.clock + 480,
                       extra={"RH_CRASH_POINT": "after_create"})
     assert b"automatic retention" not in begun.stderr
+    assert c.state().read_bytes() == prior and "resumed" in c.ids()
     resumed = c.invoke("workflow", "resume", *c.base(7), *c.grant(), seconds=c.clock + 480)
     assert json.loads(resumed.stdout)["terminal"]["cause"] == "succeeded"
     emitted(resumed.stderr)

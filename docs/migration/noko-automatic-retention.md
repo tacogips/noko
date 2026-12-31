@@ -45,6 +45,10 @@ Build the coordinator's offline CLI fixture with
 `GC_AUTOMATIC_DRIVER=true`, `GCDELETE_FAULTS=true` and `RUNHOST_DRIVER=true`.
 Then run `python3 -B tests/automatic_retention/check.py "$NOKO"` with a private
 `TMPDIR` and an absolute executable path. The fixture uses its own clock and
-barriers. The HTTP test injects a local worker into the actual HTTP execution
-path, including admission, scheduling and join. The public fixture never
-contacts a provider.
+barriers. It registers the workflow in the synthetic HOME's user catalog. The
+explicit durable snapshot start inherits that catalog's verified config and
+store directory descriptors. Named and standalone catalog commands use the
+user catalog directly, and the durable resume reads the journal's frozen
+snapshot with neither descriptor. The HTTP test injects a local worker into
+the actual HTTP execution path, including admission, scheduling and join. The
+public fixture never contacts a provider.
