@@ -26,6 +26,7 @@ Family :: struct {
 	any_host:                           bool, // public web reader: no fixed hosts and no credential
 	local:                              bool, // data on this Mac: no host and no credential
 	configured_host:                    bool, // the user's configuration names the one host
+	social:                             ^Social_Metadata,
 }
 
 MAX_FAMILIES :: 64
