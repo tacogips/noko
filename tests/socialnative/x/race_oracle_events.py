@@ -1,5 +1,8 @@
 """Strict decoder for race_events.md on Darwin arm64."""
 
+from __future__ import annotations
+
+from collections import Counter
 from dataclasses import dataclass
 from struct import Struct
 
@@ -30,10 +33,20 @@ ARGS = (
     # publication step and account lease. See race_events.md (37–45).
     (6, 0), (2, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (1, 0),
 )
-POINT_ONLY = {10, 20, 21, 33, 34, 35, 37, 38, 39, 44}
-SPAN_ONLY = set(range(1, 10)) | set(range(11, 20)) | {22, 23, 24, 32, 36, 40, 41, 42, 43, 45}
+POINT_ONLY = {10, 20, 21, 30, 33, 34, 35, 37, 38, 39, 44}
 ERRNO_CODES = {8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19}
-FD_CODES = {7, 9, 11, 13, 14, 15, 16, 17, 18}
+TRACKED = {7, 9, 11, 13, 14, 15, 16, 17, 18}
+OPEN_PARENTS = {1, 3, 4, 5}
+PARENTS = {
+    1: {40, 41, 42}, 2: {40}, 3: {0, 24}, 4: {2}, 5: {40},
+    6: {0, 5, 43}, 7: OPEN_PARENTS, 8: OPEN_PARENTS,
+    9: {6, 7}, 10: {6, 7}, 11: {6, 7}, 12: {6, 7},
+    13: {5}, 14: {4}, 15: {0, 4}, 16: {1, 3},
+    17: {1, 4}, 18: OPEN_PARENTS | {40}, 19: {1, 3, 4}, 20: {1},
+    37: {1, 2}, 38: {40}, 39: {0}, 40: {0}, 41: {0, 40}, 42: {41},
+    43: {1, 2, 40}, 44: {4}, 45: {40},
+}
+LIMITS = {1: 8, 2: 4, 4: 4, 5: 2, 24: 1, 32: 1, 44: 24}
 
 
 @dataclass(frozen=True)
@@ -92,6 +105,7 @@ class Stream:
     binding: Binding
     slots: tuple
     operations: tuple
+    directory_fd: int | None = None
 
     def all(self, code):
         return tuple(op for op in self.operations if op.code == code)
@@ -125,12 +139,11 @@ def decode_events(raw, binding):
     for index in range(1, count + 1):
         fields = SLOT.unpack_from(raw, HEADER.size + (index - 1) * SLOT.size)
         slot = Slot(*fields[:9], fields[9:15], fields[15])
-        require(slot.index == index and slot.ticket > 0 and slot.ticket not in tickets
+        require(slot.index == index and 0 < slot.ticket <= 2 * CAPACITY + 64 and slot.ticket not in tickets
                 and not any(fields[16]), "slot publication or duplicate ticket")
         code, stage = slot.code, slot.stage
-        require(0 < code < len(ARGS) and stage in (1, 2, 3)
-                and (stage == 3 or code not in POINT_ONLY)
-                and (stage != 3 or code not in SPAN_ONLY), "unknown event or stage")
+        require(0 < code < len(ARGS) and stage in ((3,) if code in POINT_ONLY else (1, 2)),
+                "unknown event or stage")
         require(not any(slot.args[ARGS[code][int(stage == 2)]:]), "reserved event values")
         committed = (code in {1, 2, 3, 4, 5, 8} and stage == 1) or code == 21
         require((slot.commitment != ZERO) == committed, "unexpected or missing commitment")
@@ -139,6 +152,8 @@ def decode_events(raw, binding):
                 "raw result or errno encoding")
         require(code != 21 or (1 <= slot.args[0] <= 14 and slot.result == 0),
                 "commitment domain")
+        require(code != 44 or (1 <= slot.args[0] <= 6 and slot.result in (-1, 0, 1)),
+                "create step encoding")
         table = tails if stage == 2 else heads
         require(slot.op not in table and (slot.op == index if stage != 2 else slot.op < index),
                 "duplicate or misplaced operation")
@@ -159,20 +174,52 @@ def decode_events(raw, binding):
             require(outer is not None and outer_end is not None
                     and outer.ticket < head.ticket <= tail.ticket < outer_end.ticket,
                     "operation outside enclosing scope")
+        parent_code = heads[head.scope].code if head.scope else 0
+        require(head.code not in PARENTS or parent_code in PARENTS[head.code], "event under wrong parent")
         operations[key] = Operation(head, tail)
     ordered = tuple(sorted(operations.values(), key=lambda op: op.begin.ticket))
+    counts = Counter(op.code for op in ordered)
+    require(all(counts[code] <= bound for code, bound in LIMITS.items()), "event count exceeds fixture bound")
+    for parent in (0, 24):
+        require(sum(op.code == 3 and (heads[op.begin.scope].code if op.begin.scope else 0) == parent
+                    for op in ordered) <= 1, "extra private read")
+    _synchronous_scopes(slots)
     stream = Stream(binding, tuple(slots), ordered)
-    _descriptors(stream)
+    stream.directory_fd = _descriptors(stream, operations)
     return stream
 
 
-def _descriptors(stream):
+def _synchronous_scopes(slots):
+    stack = []
+    for slot in sorted(slots, key=lambda item: item.ticket):
+        # Transport callbacks can be published from outside the invocation thread.
+        if slot.code in (34, 35) and slot.scope == 0:
+            continue
+        if slot.stage == 2:
+            require(stack and stack.pop() == slot.op, "overlapping synchronous scopes")
+        require(slot.scope == (stack[-1] if stack else 0), "not the nearest enclosing scope")
+        if slot.stage == 1:
+            stack.append(slot.op)
+
+
+def _descriptors(stream, operations):
+    directories = stream.all(6)
+    descriptors = {op.args[0] for op in directories}
+    require(len(descriptors) <= 1 and all(3 <= fd <= 0x7fffffff for fd in descriptors),
+            "inconsistent pinned directory descriptor")
+    directory_fd = next(iter(descriptors), None)
+    for directory in directories:
+        stats = stream.within(directory, code=9)
+        require(len(stats) == 1 and stats[0].result == 0
+                and stats[0].data[:2] == (stream.binding.device, stream.binding.inode),
+                "fstat on unpinned directory")
     opens = {}
     for op in stream.all(8):
         fd_id = op.begin.op if op.result >= 0 else 0
-        require(op.end.fd_id == fd_id and op.begin.fd_id in (0, fd_id),
+        require(op.end.fd_id == fd_id and op.begin.fd_id == 0 and op.args[0] == directory_fd,
                 "open descriptor lifetime")
-        require((op.result >= 0 and op.errno == 0) or (op.result == -1 and op.errno > 0),
+        require((3 <= op.result <= 0x7fffffff and op.result != directory_fd and op.errno == 0)
+                or (op.result == -1 and op.errno > 0),
                 "open return and errno")
         if fd_id:
             opens[fd_id] = op
@@ -181,16 +228,32 @@ def _descriptors(stream):
         if op.code == 8:
             continue
         fd_id = op.begin.fd_id
+        parent = operations.get(op.begin.scope)
+        borrowed_dir = op.code in (9, 11) and parent.code == 6
+        stdout = op.code == 15 and parent is None
         require(fd_id == op.end.fd_id, "descriptor lifetime changed")
+        if op.code == 19 or borrowed_dir:
+            require(fd_id == 0 and op.args[0] == directory_fd, "operation on wrong pinned directory")
+        elif stdout:
+            require(fd_id == 0 and op.args[0] == 1, "untracked write is not driver stdout")
+        else:
+            require(bool(fd_id) == (op.code in TRACKED), "unexpected or missing tracked descriptor")
         if fd_id:
             require(fd_id in opens, "foreign descriptor lifetime")
             opened = opens[fd_id]
-            require(opened.end.ticket < op.begin.ticket and
-                    (op.code not in FD_CODES or op.args[0] == opened.result),
+            owner = operations[opened.begin.scope]
+            # A successful lock's close is the sole use outside its open scope.
+            expected_parent = (owner.begin.scope if op.code == 18 and owner.code == 5 and owner.result >= 0
+                               else owner.begin.op)
+            if op.code in (9, 11):
+                require(parent.begin.fd_id == fd_id, "metadata lifetime differs from regular check")
+                actual_parent = parent.begin.scope
+            else:
+                actual_parent = op.begin.scope
+            require(opened.end.ticket < op.begin.ticket and op.args[0] == opened.result
+                    and actual_parent == expected_parent,
                     "operation on wrong descriptor")
             by_lifetime[fd_id].append(op)
-        if op.code in {7, 13, 14, 15, 16, 17, 18}:
-            require(fd_id != 0, "file operation lacks descriptor lifetime")
 
     lifetimes_by_fd = {}
     for fd_id, opened in opens.items():
@@ -204,4 +267,5 @@ def _descriptors(stream):
         lifetimes_by_fd.setdefault(opened.result, []).append((opened, close))
     for lifetimes in lifetimes_by_fd.values():
         for (_, previous_close), (opened, _) in zip(lifetimes, lifetimes[1:]):
-            require(previous_close.begin.ticket < opened.end.ticket, "overlapping fd reuse")
+            require(previous_close.end.ticket < opened.begin.ticket, "overlapping fd reuse")
+    return directory_fd
