@@ -209,8 +209,9 @@ Native_Tree_Test_Checks :: struct {
 	samples, polls, stop_at: int,
 	expire, deny_poll, free_fault_after_stop: bool,
 	backing: mem.Allocator,
-	allocs, live, fail_at, fail_free_size, failed_frees: int,
-	first_alloc_sample, last_fault_sample: int,
+	allocs, frees, live, fail_at, failed_frees: int,
+	fail_free_size: Maybe(int),
+	first_alloc_sample, first_unsized_free_sample, last_fault_sample, fault_free_index: int,
 }
 
 @(private = "file")
@@ -261,9 +262,16 @@ native_tree_test_allocator :: proc(
 	if err != nil do return bytes, err
 	if allocating do s.live += 1
 	if mode == .Free && old != nil {
+		s.frees += 1
 		s.live -= 1
-		if old_size == s.fail_free_size && (!s.free_fault_after_stop || engine_bad(s.latch)) {
+		// Pointer-only frees pass no size hint. Zero can be injected explicitly.
+		if old_size == 0 && s.first_unsized_free_sample == 0 {
+			s.first_unsized_free_sample = s.samples
+		}
+		if fault_size, armed := s.fail_free_size.?; armed && old_size == fault_size &&
+		   (!s.free_fault_after_stop || engine_bad(s.latch)) {
 			s.last_fault_sample = s.samples
+			s.fault_free_index = s.frees
 			s.failed_frees += 1
 			// Return a release error after freeing the private allocation exactly once.
 			return nil, .Invalid_Argument
@@ -431,6 +439,32 @@ read_native_tree_app_failure_and_cleanup_matrix :: proc(t: ^testing.T) {
 }
 
 @(test)
+read_native_tree_attribute_scratch_cleanup_is_opt_in :: proc(t: ^testing.T) {
+	f: Native_Tree_Fixture
+	defer native_tree_fixture_destroy(t, &f)
+	if !native_tree_fixture_init(t, &f, .Attribute) do return
+	s: Native_Tree_Test_Checks
+	c: Read_Checks
+	native_tree_test_checks(&s, &c)
+	tree, failure := native_tree_test_app(&f, &c, &s)
+	cut := s.first_unsized_free_sample
+	clean := testing.expect_value(t, failure, Held_Tree_Failure{})
+	testing.expect_value(t, s.failed_frees, 0)
+	testing.expect_value(t, held_tree_release(&tree), .None)
+	testing.expect_value(t, s.live, 0)
+	if !testing.expect(t, cut > 0 && cut < s.samples) || !clean do return
+
+	native_tree_test_checks(&s, &c)
+	s.fail_free_size = 0
+	s.stop_at = cut + 1
+	tree, failure = native_tree_test_app(&f, &c, &s)
+	native_tree_test_denied(t, &tree, failure, {cleanup = .IO})
+	testing.expect_value(t, s.latch, engine_ok())
+	testing.expect(t, !c.stopped && s.samples == cut && s.last_fault_sample == cut)
+	testing.expect(t, s.failed_frees == 1 && s.live == 0 && s.allocs == s.frees)
+}
+
+@(test)
 read_native_tree_app_publication_veto_merges_tree_release :: proc(t: ^testing.T) {
 	f: Native_Tree_Fixture
 	defer native_tree_fixture_destroy(t, &f)
@@ -440,7 +474,9 @@ read_native_tree_app_publication_veto_merges_tree_release :: proc(t: ^testing.T)
 	native_tree_test_checks(&s, &c)
 	tree, failure := native_tree_test_app(&f, &c, &s)
 	last := s.samples
+	before_release := s.frees
 	testing.expect_value(t, held_tree_release(&tree), .None)
+	testing.expect_value(t, s.frees - before_release, 4)
 	if !testing.expect(t, failure == {} && last > 1) do return
 
 	for prior_cleanup in ([?]dd.Error{.None, .Metadata}) {
@@ -453,6 +489,8 @@ read_native_tree_app_publication_veto_merges_tree_release :: proc(t: ^testing.T)
 		native_tree_test_denied(t, &tree, failure, {.Authority, cleanup})
 		testing.expect_value(t, s.latch, Engine_Outcome{.Unknown, .Authority, cleanup})
 		testing.expect(t, c.stopped && s.samples == last && s.failed_frees == 1 && s.live == 0)
+		testing.expect_value(t, s.fault_free_index, before_release + 1)
+		testing.expect_value(t, s.frees, before_release + 4)
 	}
 }
 
