@@ -385,12 +385,14 @@ def main():
                     COLLECTION_JOURNEYS[name](Journey(args.driver, root / name, cert, peer, driver_call))
                     print(f"X {name} assertions complete")
                     return
+                # Establish the confined driver first. A rejected setup must not
+                # start contenders or create an apparent race evidence file.
+                exercise(args.driver, session, cert, peer)
                 from race_harness import RaceCoordinator
                 report = nullcontext(sys.stdout) if args.race_report is None else args.race_report.open("x")
                 with report as evidence:
                     race = RaceCoordinator(evidence)
                     try:
-                        exercise(args.driver, session, cert, peer)
                         exercise_full(args.driver, root, cert, peer, driver_call, Reply, race)
                         if args.noko:
                             from cli_probe import exercise_cli
