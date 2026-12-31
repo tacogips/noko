@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """Exercise native X request selection and durable delivery with a TLS peer."""
 import argparse
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import pwd
 from pathlib import Path
 import socket
+from socketserver import ThreadingMixIn
 import ssl
 import subprocess
+import sys
 import tempfile
+from time import monotonic_ns
 from dataclasses import dataclass
-from threading import Lock, Thread
+from threading import BoundedSemaphore, Condition, Lock, Thread
 
 from journeys import COLLECTION_JOURNEYS, Journey, exercise_full
 
@@ -28,19 +32,64 @@ class Reply:
                 raise ValueError("scripted HTTP 204 requires an empty body")
 
 
-class TLS_Server(HTTPServer):
+class TLS_Server(ThreadingMixIn, HTTPServer):
     def __init__(self, tls):
         self.tls = tls
+        self.connections = Condition()
+        self.active = 0
+        self.slots = BoundedSemaphore(8)
+        self.race = None
         super().__init__(("127.0.0.1", 0), Peer)
 
-    def get_request(self):
-        connection, address = super().get_request()
-        connection.settimeout(10)
+    def process_request(self, connection, address):
+        with self.connections:
+            observation = self.race
+            if observation is not None:
+                observation.accept()
+            if not self.slots.acquire(blocking=False):
+                if observation is not None:
+                    observation.fail("connection limit")
+                self.shutdown_request(connection)
+                return
+            self.active += 1
         try:
-            return self.tls.wrap_socket(connection, server_side=True), address
-        except OSError:
-            connection.close()
+            super().process_request(connection, (address, observation))
+        except BaseException:
+            self.connection_finished()
             raise
+
+    def process_request_thread(self, connection, address_and_observation):
+        address, observation = address_and_observation
+        handshook = False
+        try:
+            with connection:
+                connection.settimeout(10)
+                with self.tls.wrap_socket(connection, server_side=True) as secured:
+                    handshook = True
+                    self.finish_request(secured, address)
+        except OSError:
+            if observation is not None:
+                observation.fail("connection or TLS I/O")
+            elif handshook:
+                self.handle_error(connection, address)
+        except Exception:
+            if observation is not None:
+                observation.fail("peer handler")
+            else:
+                self.handle_error(connection, address)
+        finally:
+            self.connection_finished()
+
+    def connection_finished(self):
+        with self.connections:
+            self.active -= 1
+            self.slots.release()
+            self.connections.notify_all()
+
+    def drain(self):
+        with self.connections:
+            if not self.connections.wait_for(lambda: self.active == 0, timeout=10):
+                raise RuntimeError("X peer did not drain")
 
 
 class Peer(BaseHTTPRequestHandler):
@@ -62,8 +111,8 @@ class Peer(BaseHTTPRequestHandler):
             return
         body = self.rfile.read(length)
         authorization = self.headers["Authorization"]
-        if authorization and authorization.startswith("OAuth "):
-            # An ambiguous OAuth field must not appear as a single valid capture.
+        if authorization:
+            # An ambiguous Authorization field must not appear as a valid capture.
             if len(self.headers.get_all("Authorization")) != 1:
                 authorization = ""
         with self.server.lock:
@@ -81,6 +130,11 @@ class Peer(BaseHTTPRequestHandler):
                     reply = Reply(500, {})
             elif self.server.pages is not None:
                 reply = self.server.pages.get(self.path.split("?")[0])
+            observation = self.server.race
+        if observation is not None:
+            from race_harness_io import peer_exchange
+            peer_exchange(self, observation, length, body, authorization, reply)
+            return
         if isinstance(reply, bytes):
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
@@ -137,7 +191,7 @@ def isolated_run(binary, args, root, port, *, data=None, flags=None, fds=()):
 
 
 def driver_call(driver, session, cert, peer, *args, data=None, now=None, fault=None,
-                digest_variant=None, closed=False, raw=False):
+                digest_variant=None, closed=False, raw=False, capability=None, terminal=False):
     flags = {}
     if data is not None:
         flags["NOKO_X_DRIVER_STDIN"] = "1"
@@ -149,8 +203,14 @@ def driver_call(driver, session, cert, peer, *args, data=None, now=None, fault=N
         flags["NOKO_X_DRIVER_DIGEST_VARIANT"] = digest_variant
     if closed:
         flags["NOKO_X_DRIVER_CLOSED_SINK"] = "1"
+    fds = ()
+    if capability is not None:
+        extra, fds = capability
+        flags.update(extra)
     got = isolated_run(driver, (session, cert, peer.server_port, *args), session, peer.server_port,
-                       data=data, flags=flags)
+                       data=data, flags=flags, fds=fds)
+    if terminal:
+        return got
     assert got.returncode == 0, ("driver process", args[0], got.returncode)
     assert not got.stderr, ("driver diagnostic", args[0])
     assert not any(secret in got.stdout for secret in
@@ -278,6 +338,8 @@ def main():
     cli.add_argument("--driver", required=True, type=lambda path: str(Path(path).resolve()))
     cli.add_argument("--noko", type=lambda path: str(Path(path).resolve()))
     cli.add_argument("--work-root", type=Path)
+    cli.add_argument("--race-report", type=Path,
+                     help="write flushed X race JSONL evidence to a new file (defaults to stdout)")
     cli.add_argument("--collection-journey", choices=COLLECTION_JOURNEYS,
                      help="run one collection journey independently")
     cli.add_argument("--openssl", default="/usr/bin/openssl",
@@ -309,11 +371,21 @@ def main():
                     COLLECTION_JOURNEYS[name](Journey(args.driver, root / name, cert, peer, driver_call))
                     print(f"X {name} assertions complete")
                     return
-                exercise(args.driver, session, cert, peer)
-                exercise_full(args.driver, root, cert, peer, driver_call, Reply)
-                if args.noko:
-                    from cli_probe import exercise_cli
-                    exercise_cli(args.noko, root, isolated_run, driver=args.driver, openssl=args.openssl)
+                from race_harness import RaceCoordinator
+                report = nullcontext(sys.stdout) if args.race_report is None else args.race_report.open("x")
+                with report as evidence:
+                    race = RaceCoordinator(evidence)
+                    try:
+                        exercise(args.driver, session, cert, peer)
+                        exercise_full(args.driver, root, cert, peer, driver_call, Reply, race)
+                        if args.noko:
+                            from cli_probe import exercise_cli
+                            exercise_cli(args.noko, root, isolated_run, driver=args.driver, openssl=args.openssl)
+                    finally:
+                        race.reset_peer(peer)
+                        race.controls(args.driver, root / "race-controls", cert, peer, driver_call)
+                    if race.failed:
+                        raise RuntimeError(f"X race acceptance failed in {len(race.failed)} checks")
                 print("X offline driver and TLS assertions complete")
             finally:
                 peer.shutdown()
