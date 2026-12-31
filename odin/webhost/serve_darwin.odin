@@ -297,7 +297,7 @@ gate_reply :: proc(status: int, body: string) -> lw.Reply {
 }
 
 @(private)
-refuse :: proc(c: ^Connection, reject: lw.Reject) {
+refusal_reply :: proc(reject: lw.Reject) -> lw.Reply {
 	status, _ := lw.reject_status(reject)
 	body := `{"error":"internal"}`
 	switch reject {
@@ -313,7 +313,12 @@ refuse :: proc(c: ^Connection, reject: lw.Reject) {
 	case .Invalid_Profile: body = `{"error":"invalid_profile"}`
 	case .Invalid_Bearer: body = `{"error":"invalid_bearer"}`
 	}
-	respond(c, gate_reply(status, body))
+	return gate_reply(status, body)
+}
+
+@(private)
+refuse :: proc(c: ^Connection, reject: lw.Reject) {
+	respond(c, refusal_reply(reject))
 }
 
 @(private)

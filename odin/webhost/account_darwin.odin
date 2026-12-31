@@ -4,7 +4,6 @@ package webhost
 import "core:mem"
 import "core:net"
 import "core:sys/posix"
-import "core:time"
 import "../../vendor/odin-graphql/graphql/transport"
 import lw "../localweb"
 import wl "../webauth/local"
@@ -88,7 +87,7 @@ account_start :: proc(host: ^Account_Host, mount: Account_Mount, token: ^[lw.TOK
 	if !account_control_close(&host.control) && result == .None {result = .Cleanup}
 	_ = lw.account_close_control(&host.guard)
 	if !account_withdraw(host) && result == .None {result = .Cleanup}
-	transport.close_listener(listener)
+	if !account_close_fd(i32(listener)) && result == .None {result = .Cleanup}
 	if lw.account_release(&host.guard) == .exit_1 && result == .None {result = .Cleanup}
 	return result
 }
@@ -112,7 +111,7 @@ account_elect_and_serve :: proc(host: ^Account_Host, listener: net.TCP_Socket,
 		_ = lw.account_elect(&host.guard, .refused)
 		return .Entropy
 	}
-	host.record = transmute([]u8)lw.render_record(record_buf, int(posix.getpid()), host.guard.port, string(token^[:]))
+	host.record = transmute([]u8)lw.render_record(record_buf, int(posix.getpid()), host.guard.port, string(token[:]))
 	if serve_stopping() || wl.account_preflight_revalidate(&host.auth, host.allocator) != .None ||
 	   !account_open_state(&host.custody, &host.auth) ||
 	   !control_open(&host.control, host.custody.state, "default", isolated = true) ||
@@ -174,20 +173,10 @@ account_observe_cut :: proc(host: ^Account_Host, observer: lw.Account_Observer, 
 	} else {
 		account_sample(host, lock == .checked)
 	}
-	if serve_stopping() {
+	if host.guard.pins == .match && serve_stopping() {
 		_ = lw.account_stop(&host.guard)
 		return .stopping
 	}
 	return lw.account_observe(&host.guard, observer, .busy if lock == .busy else .checked)
 }
 
-@(private)
-account_serve_loop :: proc(host: ^Account_Host, listener: net.TCP_Socket) -> Serve_Error {
-	for !serve_stopping() && host.guard.phase == .live {
-		lock := account_try_lock(host)
-		_ = account_observe_cut(host, .poll, lock)
-		if lock == .checked {account_unlock(host)}
-		if host.guard.phase == .live {time.sleep(BACKOFF)}
-	}
-	return .None
-}

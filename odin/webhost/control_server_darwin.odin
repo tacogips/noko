@@ -222,7 +222,7 @@ control_expired :: proc(slot: ^Control_Slot) -> bool {
 // One readable event. True when the connection is finished. An expired request
 // is dropped without an answer and never dispatched.
 @(private)
-control_advance :: proc(control: ^Control, slot: ^Control_Slot) -> bool {
+control_advance :: proc(control: ^Control, slot: ^Control_Slot, account: ^Account_Host = nil) -> bool {
 	if control_expired(slot) {return true}
 	room: int = len(slot.buf) - slot.used
 	got := posix.recv(posix.FD(slot.fd), raw_data(slot.buf[slot.used:]), uint(room), {})
@@ -233,12 +233,20 @@ control_advance :: proc(control: ^Control, slot: ^Control_Slot) -> bool {
 	if got > 0 {
 		slot.used += int(got)
 		if slot.used <= CONTROL_MAX {return false}
-		control_answer(slot, {code = .Bad_Request})
+		if account != nil {account_control_answer(account, slot, {code = .Bad_Request})}
+		else {control_answer(slot, {code = .Bad_Request})}
 		return true
 	}
 	// End of request. The read may itself have crossed the deadline.
 	if control_expired(slot) {return true}
-	control_answer(slot, control_dispatch(control, slot.buf[:slot.used]))
+	if account != nil {
+		request, ok := decode_request(slot.buf[:slot.used])
+		reply := Control_Reply{code = .Bad_Request}
+		if ok {reply.code = .Unconfigured if request.profile == control.profile else .Profile_Mismatch}
+		account_control_answer(account, slot, reply)
+	} else {
+		control_answer(slot, control_dispatch(control, slot.buf[:slot.used]))
+	}
 	return true
 }
 
@@ -273,7 +281,7 @@ control_poll_set :: proc(control: ^Control, fds: []posix.pollfd) -> int {
 }
 
 @(private)
-control_service :: proc(control: ^Control, polled: []posix.pollfd) {
+control_service :: proc(control: ^Control, polled: []posix.pollfd, account: ^Account_Host = nil) {
 	accepting := false
 	for entry in polled {
 		if entry.revents != {} && i32(entry.fd) == control.listener {accepting = true}
@@ -284,11 +292,40 @@ control_service :: proc(control: ^Control, polled: []posix.pollfd) {
 		for entry in polled {
 			if entry.revents != {} && i32(entry.fd) == slot.fd {ready = true}
 		}
-		done := ready && control_advance(control, &slot)
+		done := false
+		if ready {
+			if account != nil {done = account_control_advance(account, &slot)}
+			else {done = control_advance(control, &slot)}
+		}
 		if done || control_expired(&slot) {control_release(&slot)}
+		if account != nil && account.guard.phase != .live {return}
 	}
 	// Accept last, so a reused descriptor number cannot take an old event.
-	if accepting {control_accept(control)}
+	if accepting {
+		if account != nil {
+			lock := account_try_lock(account)
+			defer if lock == .checked {account_unlock(account)}
+			if account_observe_cut(account, .control, lock) == .current {control_accept(control)}
+		} else {
+			control_accept(control)
+		}
+	}
+}
+
+@(private)
+account_control_advance :: proc(host: ^Account_Host, slot: ^Control_Slot) -> bool {
+	lock := account_try_lock(host)
+	defer if lock == .checked {account_unlock(host)}
+	if account_observe_cut(host, .control, lock) != .current {return true}
+	return control_advance(&host.control, slot, host)
+}
+
+@(private)
+account_control_answer :: proc(host: ^Account_Host, slot: ^Control_Slot, reply: Control_Reply) {
+	out: [CONTROL_MAX]u8
+	n, ok := encode_reply(out[:], reply)
+	if !ok || account_observe_cut(host, .control, .checked) != .current || control_expired(slot) {return}
+	_ = posix.send(posix.FD(slot.fd), raw_data(out[:n]), uint(n), {.NOSIGNAL})
 }
 
 // Account drain suppresses every queued control reply, even on normal stop.

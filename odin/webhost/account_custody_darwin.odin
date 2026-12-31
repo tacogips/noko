@@ -346,7 +346,6 @@ account_withdraw :: proc(host: ^Account_Host) -> bool {
 		_ = lw.account_unpublish(&host.guard, .lock_error)
 		return false
 	}
-	defer account_unlock(host)
 	c := &host.custody
 	_ = lw.account_pins(&host.guard, account_cleanup_pins(c))
 	_ = lw.account_record_observed(&host.guard, account_record_current(host))
@@ -354,5 +353,7 @@ account_withdraw :: proc(host: ^Account_Host) -> bool {
 	if lw.account_unlink_allowed(host.guard) && posix.unlinkat(posix.FD(c.state), STATE_NAME, {}) != .OK {
 		outcome = .unlink_error
 	}
-	return lw.account_unpublish(&host.guard, outcome) != .cleanup_error
+	removed := lw.account_unpublish(&host.guard, outcome) != .cleanup_error
+	account_unlock(host)
+	return removed && !c.lock_broken
 }
