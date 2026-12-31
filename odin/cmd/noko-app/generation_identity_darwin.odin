@@ -62,13 +62,13 @@ Generation_Bsdinfo :: struct {
 #assert(offset_of(Generation_Bsdinfo, seconds) == 120)
 
 generation_process :: proc(pid: i32, parent: i32 = 0, product := false) -> jobs.Generation_Process {
-	if pid <= 1 do return {}
+	if pid <= 1 {return {}}
 	info: Generation_Bsdinfo
 	if generation_pidinfo(pid, 3, 0, &info, size_of(info)) != size_of(info) ||
 	   info.pid != u32(pid) || info.uid != u32(px.geteuid()) ||
 	   (product && (parent <= 1 || info.ppid != u32(parent) || info.pgid != u32(pid))) ||
 	   info.seconds == 0 || info.micros >= 1_000_000 ||
-	   info.seconds > (max(u64) - info.micros) / 1_000_000 do return {}
+	   info.seconds > (max(u64) - info.micros) / 1_000_000 {return {}}
 	return {pid, info.seconds * 1_000_000 + info.micros}
 }
 
@@ -79,7 +79,7 @@ generation_peer :: proc(fd := GENERATION_CHANNEL) -> jobs.Generation_Process {
 	gid: px.gid_t
 	if px.getsockopt(fd, 0, px.Sock_Option(2), &pid, &size) != .OK ||
 	   size != size_of(pid) || pid <= 1 || pid != px.getppid() ||
-	   generation_peer_eid(i32(fd), &uid, &gid) != 0 || uid != px.geteuid() do return {}
+	   generation_peer_eid(i32(fd), &uid, &gid) != 0 || uid != px.geteuid() {return {}}
 	return generation_process(i32(pid))
 }
 
@@ -92,7 +92,7 @@ generation_socket_prepare :: proc(fd := GENERATION_CHANNEL) -> bool {
 	if generation_peer_name(i32(fd), &address, &length) != 0 || length > len(address) ||
 	   length < 2 || address[1] != 1 ||
 	   px.getsockopt(fd, px.SOL_SOCKET, px.Sock_Option(0x1008), &kind, &size) != .OK ||
-	   size != size_of(kind) || kind != 1 do return false // SO_TYPE, SOCK_STREAM
+	   size != size_of(kind) || kind != 1 {return false} // SO_TYPE, SOCK_STREAM
 	on := i32(1)
 	flags := px.fcntl(fd, .GETFL)
 	return flags >= 0 && px.fcntl(fd, .SETFL, flags | transmute(i32)px.O_Flags{.NONBLOCK}) >= 0 &&
@@ -111,7 +111,7 @@ generation_process_path :: proc(pid: i32) -> (Generation_Path, bool) {
 	n := generation_pidpath(pid, &bytes, len(bytes))
 	path: Generation_Path
 	if n <= 1 || n >= len(path) || bytes[n] != 0 ||
-	   strings.index_byte(string(bytes[:n]), 0) >= 0 || bytes[0] != '/' do return {}, false
+	   strings.index_byte(string(bytes[:n]), 0) >= 0 || bytes[0] != '/' {return {}, false}
 	copy(path[:], bytes[:n])
 	return path, true
 }
@@ -119,7 +119,7 @@ generation_process_path :: proc(pid: i32) -> (Generation_Path, bool) {
 generation_executable :: proc() -> (Generation_Path, Generation_Path, bool) {
 	raw: Generation_Path
 	n := u32(len(raw))
-	if generation_exec_path(raw_data(raw[:]), &n) != 0 || generation_path_text(&raw) == "" do return {}, {}, false
+	if generation_exec_path(raw_data(raw[:]), &n) != 0 || generation_path_text(&raw) == "" {return {}, {}, false}
 	actual, ok := generation_process_path(i32(px.getpid()))
 	return raw, actual, ok
 }
@@ -129,29 +129,29 @@ generation_executable :: proc() -> (Generation_Path, Generation_Path, bool) {
 generation_loose_spelling :: proc(raw, actual: ^Generation_Path) -> bool {
 	canonical: Generation_Path
 	if generation_realpath(cstring(raw_data(actual[:])), raw_data(canonical[:])) == nil ||
-	   generation_path_text(&canonical) != generation_path_text(actual) do return false
+	   generation_path_text(&canonical) != generation_path_text(actual) {return false}
 	original := generation_path_text(raw)
-	if original == "" do return false
+	if original == "" {return false}
 	rest := original[1:]
 	path := generation_path_text(actual)
 	for part in strings.split_iterator(&rest, "/") {
-		if part == "." do continue
+		if part == "." {continue}
 		if part == "" || part == ".." || len(path) <= len(part) || path[0] != '/' ||
-		   path[1:1+len(part)] != part do return false
+		   path[1:1+len(part)] != part {return false}
 		path = path[1+len(part):]
 	}
 	return path == ""
 }
 
 generation_managed_path :: proc(path: string) -> bool {
-	if path == "" do return true
+	if path == "" {return true}
 	rest := path[1:]
 	run := false
 	for leaf in strings.split_iterator(&rest, "/") {
 		if strings.equal_fold(leaf, "Contents") || strings.equal_fold(leaf, "MacOS") ||
 		   (len(leaf) >= 4 && strings.equal_fold(leaf[len(leaf)-4:], ".app")) ||
 		   strings.has_prefix(leaf, ".delivery-") ||
-		   (run && (strings.equal_fold(leaf, "install") || strings.equal_fold(leaf, "workspace"))) do return true
+		   (run && (strings.equal_fold(leaf, "install") || strings.equal_fold(leaf, "workspace"))) {return true}
 		run = strings.has_prefix(leaf, "run.")
 	}
 	return false
@@ -160,24 +160,24 @@ generation_managed_path :: proc(path: string) -> bool {
 generation_inherited_shape :: proc(present: bit_set[3..=6]) -> bool {
 	// A missing channel cannot make an apparent launcher directory set loose.
 	// Ignore unrelated ordinary descriptors that have none of these names.
-	for row in [?]struct{i: int, leaf: string}{{3, "workspace"}, {4, "install"}} {
-		if row.i not_in present do continue
+	for row in ([?]struct{i: int, leaf: string}{{3, "workspace"}, {4, "install"}}) {
+		if row.i not_in present {continue}
 		path := generation_fd_path(px.FD(row.i))
 		text := generation_path_text(&path)
 		if generation_managed_path(text) && text != "" &&
-		   strings.has_suffix(text, row.leaf) do return true
+		   strings.has_suffix(text, row.leaf) {return true}
 	}
 	if 6 in present {
 		path := generation_fd_path(GENERATION_RUN)
 		text := generation_path_text(&path)
-		if text != "" && strings.has_prefix(text[strings.last_index_byte(text, '/')+1:], "run.") do return true
+		if text != "" && strings.has_prefix(text[strings.last_index_byte(text, '/')+1:], "run.") {return true}
 	}
 	return false
 }
 
 generation_fd_path :: proc(fd: px.FD) -> Generation_Path {
 	path: Generation_Path
-	if px.fcntl(fd, px.FCNTL_Cmd(50), raw_data(path[:])) != 0 do return {}
+	if px.fcntl(fd, px.FCNTL_Cmd(50), raw_data(path[:])) != 0 {return {}}
 	return path
 }
 
@@ -190,7 +190,7 @@ generation_host_id :: proc(id: dd.Root_ID) -> wh.Desktop_File {return {id.device
 
 generation_no_acl :: proc(fd: px.FD) -> bool {
 	acl := generation_acl_get(i32(fd), 0x100)
-	if acl == nil do return px.errno() == .ENOENT
+	if acl == nil {return px.errno() == .ENOENT}
 	entry: rawptr
 	rc := generation_acl_entry(acl, 0, &entry)
 	reason := px.errno()
@@ -217,13 +217,13 @@ generation_sample :: proc(parent, fd: px.FD, leaf: cstring, mode: u16, device: u
 	if px.fstat(fd, &held) != .OK ||
 	   px.fstatat(parent, leaf, &named, {.SYMLINK_NOFOLLOW}) != .OK ||
 	   !generation_no_acl(fd) ||
-	   px.fstatat(parent, leaf, &after, {.SYMLINK_NOFOLLOW}) != .OK do return {}, {}, false
+	   px.fstatat(parent, leaf, &after, {.SYMLINK_NOFOLLOW}) != .OK {return {}, {}, false}
 	a, b, c := generation_stat_file(held), generation_stat_file(named), generation_stat_file(after)
 	if !generation_private(a, mode, device) || !generation_private(b, mode, device) ||
-	   !generation_private(c, mode, device) || a.id != b.id || a.id != c.id do return {}, {}, false
+	   !generation_private(c, mode, device) || a.id != b.id || a.id != c.id {return {}, {}, false}
 	if stable {
 		if a != b || a != c || px.fstat(fd, &after) != .OK ||
-		   a != generation_stat_file(after) do return {}, {}, false
+		   a != generation_stat_file(after) {return {}, {}, false}
 	}
 	return a, b, true
 }
@@ -231,21 +231,21 @@ generation_sample :: proc(parent, fd: px.FD, leaf: cstring, mode: u16, device: u
 generation_open_node :: proc(parent: px.FD, leaf: cstring, mode: u16, device: u64,
 	stable := true) -> (px.FD, jobs.Generation_File, dd.Error) {
 	before: px.stat_t
-	if px.fstatat(parent, leaf, &before, {.SYMLINK_NOFOLLOW}) != .OK do return -1, {}, .IO
+	if px.fstatat(parent, leaf, &before, {.SYMLINK_NOFOLLOW}) != .OK {return -1, {}, .IO}
 	expected := generation_stat_file(before)
-	if !generation_private(expected, mode, device) do return -1, {}, .Identity
+	if !generation_private(expected, mode, device) {return -1, {}, .Identity}
 	flags: px.O_Flags = {.NOFOLLOW, .NONBLOCK, .CLOEXEC}
-	if mode & 0o170000 == 0o040000 do flags += {.DIRECTORY}
+	if mode & 0o170000 == 0o040000 {flags += {.DIRECTORY}}
 	fd := px.openat(parent, leaf, flags)
-	if fd < 0 do return -1, {}, .IO
+	if fd < 0 {return -1, {}, .IO}
 	held, _, ok := generation_sample(parent, fd, leaf, mode, device, stable)
-	if ok && held.id == expected.id && (!stable || held == expected) do return fd, held, .None
+	if ok && held.id == expected.id && (!stable || held == expected) {return fd, held, .None}
 	return -1, {}, .Identity if px.close(fd) == .OK else .IO
 }
 
 generation_lease :: proc(run: px.FD) -> bool {
 	probe := px.openat(run, ".", {.DIRECTORY, .NOFOLLOW, .NONBLOCK, .CLOEXEC})
-	if probe < 0 do return false
+	if probe < 0 {return false}
 	rc := generation_flock(i32(probe), 2 | 4) // LOCK_EX | LOCK_NB
 	reason := px.errno()
 	return px.close(probe) == .OK && rc != 0 && (reason == .EAGAIN || reason == .EWOULDBLOCK)
@@ -254,7 +254,7 @@ generation_lease :: proc(run: px.FD) -> bool {
 generation_child_path :: proc(run: ^Generation_Path, suffix: string) -> (Generation_Path, bool) {
 	base := generation_path_text(run)
 	path: Generation_Path
-	if base == "" || len(base) + len(suffix) >= len(path) do return {}, false
+	if base == "" || len(base) + len(suffix) >= len(path) {return {}, false}
 	copy(path[:], base)
 	copy(path[len(base):], suffix)
 	return path, true
@@ -262,12 +262,12 @@ generation_child_path :: proc(run: ^Generation_Path, suffix: string) -> (Generat
 
 generation_environment :: proc(h: ^Generation_Host, actual: ^Generation_Path) -> bool {
 	want, fits := generation_child_path(&h.run_path, GENERATION_APP_SUFFIX)
-	if !fits || actual^ != want || len(os.args) != 1 || os.args[0] != generation_path_text(&want) do return false
+	if !fits || actual^ != want || len(os.args) != 1 || os.args[0] != generation_path_text(&want) {return false}
 	env := generation_environ()
-	if env == nil || env^ == nil do return false
-	for i in 0..<10 {if env^[i] == nil do return false}
+	if env == nil || env^ == nil {return false}
+	for i in 0..<10 {if env^[i] == nil {return false}}
 	if env^[10] != nil || px.getenv("PATH") == nil || string(px.getenv("PATH")) != "" ||
-	   string(px.getenv("LC_ALL")) != "C" do return false
+	   string(px.getenv("LC_ALL")) != "C" {return false}
 	dirs := [?]struct{key: cstring, suffix: string}{
 		{"HOME", "/home"}, {"TMPDIR", "/scratch"}, {"TMP", "/scratch"}, {"TEMP", "/scratch"},
 		{"XDG_CONFIG_HOME", "/config"}, {"XDG_DATA_HOME", "/data"},
@@ -275,23 +275,23 @@ generation_environment :: proc(h: ^Generation_Host, actual: ^Generation_Path) ->
 	}
 	for dir in dirs {
 		path, ok := generation_child_path(&h.run_path, dir.suffix)
-		if !ok || string(px.getenv(dir.key)) != generation_path_text(&path) do return false
+		if !ok || string(px.getenv(dir.key)) != generation_path_text(&path) {return false}
 		fd, entry, err := generation_open_node(GENERATION_RUN, cstring(raw_data(path[len(generation_path_text(&h.run_path))+1:])),
 			0o40700, h.wire.roots.run.device, false)
-		if err != .None do return false
+		if err != .None {return false}
 		match := generation_fd_path(fd) == path
 		if dir.key == "TMPDIR" {
 			s: px.stat_t
 			match = match && px.lstat(".", &s) == .OK && generation_stat_id(s) == entry.id
 		}
-		if px.close(fd) != .OK || !match do return false
+		if px.close(fd) != .OK || !match {return false}
 	}
 	null: px.stat_t
-	if px.stat("/dev/null", &null) != .OK do return false
+	if px.stat("/dev/null", &null) != .OK {return false}
 	for i in 0..<3 {
 		st: px.stat_t
 		if px.fstat(px.FD(i), &st) != .OK || generation_stat_id(st) != generation_stat_id(null) ||
-		   st.st_mode != null.st_mode || st.st_rdev != null.st_rdev do return false
+		   st.st_mode != null.st_mode || st.st_rdev != null.st_rdev {return false}
 	}
 	return true
 }
@@ -300,16 +300,16 @@ generation_bind_names :: proc(h: ^Generation_Host, actual: ^Generation_Path) -> 
 	h.run_path = generation_fd_path(GENERATION_RUN)
 	path := generation_path_text(&h.run_path)
 	leaf := path[strings.last_index_byte(path, '/')+1:]
-	if len(leaf) <= len("run.") || !strings.has_prefix(leaf, "run.") do return false
-	if !generation_environment(h, actual) do return false
+	if len(leaf) <= len("run.") || !strings.has_prefix(leaf, "run.") {return false}
+	if !generation_environment(h, actual) {return false}
 	home, _, err := generation_open_node(GENERATION_RUN, "home", 0o40700, h.wire.roots.run.device, false)
-	if err != .None do return false
+	if err != .None {return false}
 	h.home = home
-	if _, ok := generation_roots(h); !ok do return false
+	if _, ok := generation_roots(h); !ok {return false}
 	parent := GENERATION_INSTALL
 	for leaf, i in GENERATION_LEAVES {
 		fd, held, opened := generation_open_node(parent, leaf, GENERATION_MODES[i], h.wire.roots.run.device)
-		if opened != .None do return false
+		if opened != .None {return false}
 		h.nodes[i] = fd
 		if i < 3 {
 			h.directories[i] = held
@@ -324,31 +324,31 @@ generation_roots :: proc(h: ^Generation_Host) -> (jobs.Generation_Names, bool) {
 	roots := h.wire.roots
 	for i in 3..=6 {
 		flags := px.fcntl(px.FD(i), .GETFD)
-		if flags < 0 || flags & 1 == 0 do return {}, false
+		if flags < 0 || flags & 1 == 0 {return {}, false}
 	}
-	if generation_fd_path(GENERATION_RUN) != h.run_path do return {}, false
+	if generation_fd_path(GENERATION_RUN) != h.run_path {return {}, false}
 	st: px.stat_t
 	if px.fstat(GENERATION_RUN, &st) != .OK ||
-	   !generation_private(generation_stat_file(st), 0o40700, roots.run.device) do return {}, false
+	   !generation_private(generation_stat_file(st), 0o40700, roots.run.device) {return {}, false}
 	n.opened.run = generation_stat_id(st)
 	// Public delivery constructor independently rewalks the kernel path
 	// without following ancestors or crossing into an aliased directory.
 	run, err := local.workspace_open(GENERATION_RUN, generation_delivery_id(roots.run))
-	if err != .None do return {}, false
+	if err != .None {return {}, false}
 	_, run_id, checked := local.workspace_descriptor(&run)
-	if local.workspace_close(&run) != .None || checked != .None do return {}, false
+	if local.workspace_close(&run) != .None || checked != .None {return {}, false}
 	n.named.run = generation_host_id(run_id)
 
 	opened: [3]wh.Desktop_File
 	named: [3]wh.Desktop_File
-	for leaf, i in [?]cstring{"workspace", "install", "home"} {
+	for leaf, i in ([?]cstring{"workspace", "install", "home"}) {
 		fds := [3]px.FD{GENERATION_WORKSPACE, GENERATION_INSTALL, h.home}
 		a, b, ok := generation_sample(GENERATION_RUN, fds[i], leaf, 0o40700, roots.run.device, false)
-		if !ok do return {}, false
+		if !ok {return {}, false}
 		paths := [3]string{"/workspace", "/install", "/home"}
 		path, fits := generation_child_path(&h.run_path, paths[i])
 		if !fits || generation_fd_path(fds[i]) != path ||
-		   (i == 2 && generation_path_text(&path) != string(px.getenv("HOME"))) do return {}, false
+		   (i == 2 && generation_path_text(&path) != string(px.getenv("HOME"))) {return {}, false}
 		opened[i], named[i] = a.id, b.id
 	}
 	n.opened.workspace, n.opened.install, n.opened.home = opened[0], opened[1], opened[2]
@@ -361,25 +361,25 @@ generation_roots :: proc(h: ^Generation_Host) -> (jobs.Generation_Names, bool) {
 // only the job's own deadlines and a possible terminal deadline apply.
 generation_transport_live :: proc(h: ^Generation_Host, allow_stop: bool) -> bool {
 	now := generation_now(h)
-	if now == 0 || h.bad do return false
+	if now == 0 || h.bad {return false}
 	startup := !h.acknowledged || jobs.generation_view(&h.guard).startup != .Ready
-	if startup && now >= h.startup_deadline && (!allow_stop || h.stop_deadline == 0) do return false
-	if h.stop_deadline != 0 && now >= h.stop_deadline do return false
+	if startup && now >= h.startup_deadline && (!allow_stop || h.stop_deadline == 0) {return false}
+	if h.stop_deadline != 0 && now >= h.stop_deadline {return false}
 	if generation_peer() != h.wire.owner.parent ||
-	   generation_process(h.spawned.pid, h.wire.owner.parent.pid, true) != h.spawned do return false
-	if !h.acknowledged do return generation_channel_idle()
+	   generation_process(h.spawned.pid, h.wire.owner.parent.pid, true) != h.spawned {return false}
+	if !h.acknowledged {return generation_channel_idle()}
 	if !generation_receive_control(h) {generation_fence(h); return false}
 	return h.control == .Live || (allow_stop && h.control == .Stop)
 }
 
 generation_names_locked :: proc(h: ^Generation_Host, allow_stop: bool) -> (jobs.Generation_Names, bool) {
-	if !generation_transport_live(h, allow_stop) do return {}, false
+	if !generation_transport_live(h, allow_stop) {return {}, false}
 	n, rooted := generation_roots(h)
-	if !rooted do return {}, false
+	if !rooted {return {}, false}
 	parent := GENERATION_INSTALL
 	for leaf, i in GENERATION_LEAVES {
 		held, named, ok := generation_sample(parent, h.nodes[i], leaf, GENERATION_MODES[i], h.wire.roots.run.device, true)
-		if !ok do return {}, false
+		if !ok {return {}, false}
 		switch i {
 		case 0: n.tree = held.id
 		case 1: n.contents = held.id
@@ -389,15 +389,15 @@ generation_names_locked :: proc(h: ^Generation_Host, allow_stop: bool) -> (jobs.
 		case:
 		}
 		if i < 3 {
-			if held.id != h.wire.tree[i] || held != h.directories[i] do return {}, false
+			if held.id != h.wire.tree[i] || held != h.directories[i] {return {}, false}
 			parent = h.nodes[i]
-		} else if held != h.wire.files[i-3] do return {}, false
+		} else if held != h.wire.files[i-3] {return {}, false}
 	}
 	app, aok := generation_child_path(&h.run_path, GENERATION_APP_SUFFIX)
 	cli, cok := generation_child_path(&h.run_path, "/install/Noko.app/Contents/MacOS/noko")
 	actual, resolved := generation_process_path(h.spawned.pid)
 	if !aok || !cok || !resolved || actual != app ||
-	   generation_fd_path(h.nodes[3]) != app || generation_fd_path(h.nodes[4]) != cli do return {}, false
+	   generation_fd_path(h.nodes[3]) != app || generation_fd_path(h.nodes[4]) != cli {return {}, false}
 	n.owner = h.wire.owner
 	n.channel_live = generation_transport_live(h, allow_stop)
 	return n, n.channel_live

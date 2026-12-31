@@ -21,15 +21,15 @@ Installed_Read :: struct {
 }
 
 installed_status :: proc(h: ^Generation_Host, allow_stop: bool) -> (jobs.Generation_Status, bool) {
-	if !installed_live(h, allow_stop) do return {}, false
+	if !installed_live(h, allow_stop) {return {}, false}
 	w := h.wire
 	run, err := local.workspace_open(GENERATION_RUN, generation_delivery_id(w.roots.run))
-	if err != .None do return {}, false
+	if err != .None {return {}, false}
 	read := Installed_Read{host = h, allow_stop = allow_stop}
 	root: local.Root
 	read.workspace, err = local.workspace_open(GENERATION_WORKSPACE, generation_delivery_id(w.roots.workspace))
-	if err == .None do err = local.workspace_bind_stage_metadata(&read.workspace, &run)
-	if err == .None do root, err = local.root_open(GENERATION_INSTALL, w.state.root, &read.workspace)
+	if err == .None {err = local.workspace_bind_stage_metadata(&read.workspace, &run)}
+	if err == .None {root, err = local.root_open(GENERATION_INSTALL, w.state.root, &read.workspace)}
 	if err == .None {
 		err = local.installer_bind(&root, {
 			user = &read, caller = w.owner.caller, run = w.owner.run_id,
@@ -39,17 +39,17 @@ installed_status :: proc(h: ^Generation_Host, allow_stop: bool) -> (jobs.Generat
 		})
 	}
 	out: dd.Outcome
-	if err == .None do out = local.apply(&root, &read.workspace, {verb = .Status}, nil)
+	if err == .None {out = local.apply(&root, &read.workspace, {verb = .Status}, nil)}
 	root_closed := local.root_close(&root)
 	workspace_closed := local.workspace_close(&read.workspace)
 	run_closed := local.workspace_close(&run)
 	if err != .None || root_closed != .None || workspace_closed != .None || run_closed != .None ||
 	   read.acquired || !installed_success(out, .Committed) ||
-	   !installed_live(h, allow_stop) do return {}, false
+	   !installed_live(h, allow_stop) {return {}, false}
 	occupied: bit_set[dd.Slot] = {.Current}
-	if w.state.previous != {} do occupied += {.Previous}
+	if w.state.previous != {} {occupied += {.Previous}}
 	if read.seen != occupied || out.remaining != occupied || out.state != w.state ||
-	   out.transaction != w.transaction do return {}, false
+	   out.transaction != w.transaction {return {}, false}
 	return {
 		result = .Clean, cleanup_ok = true, sidecars_ok = true,
 		receipt = {
@@ -67,7 +67,7 @@ installed_success :: proc(out: dd.Outcome, publication: dd.Publication) -> bool 
 }
 
 installed_live :: proc(h: ^Generation_Host, allow_stop: bool) -> bool {
-	if !generation_transport_live(h, allow_stop) do return false
+	if !generation_transport_live(h, allow_stop) {return false}
 	_, ok := generation_roots(h)
 	return ok
 }
@@ -86,14 +86,14 @@ installed_no_profile :: proc(_: rawptr, _: dd.Bundle_Pin, _: dd.Bundle_Pin) -> b
 
 installed_acquire :: proc(user: rawptr, root: dd.Root_ID) -> dd.Error {
 	s := (^Installed_Read)(user)
-	if s.acquired || root != s.host.wire.state.root || !installed_live(s.host, s.allow_stop) do return .Authority
+	if s.acquired || root != s.host.wire.state.root || !installed_live(s.host, s.allow_stop) {return .Authority}
 	s.acquired = true
 	return .None
 }
 
 installed_release :: proc(user: rawptr) -> dd.Error {
 	s := (^Installed_Read)(user)
-	if !s.acquired do return .Authority
+	if !s.acquired {return .Authority}
 	s.acquired = false
 	return .None if installed_live(s.host, s.allow_stop) else .Identity
 }
@@ -110,21 +110,21 @@ installed_refusal :: proc(err: dd.Error) -> dd.Outcome {
 installed_inspect :: proc(root: ^local.Root, slot: dd.Slot, pin: dd.Bundle_Pin,
 	a: mem.Allocator) -> (dd.Bundle, dd.Outcome) {
 	s := (^Installed_Read)(root.installer.user)
-	if (slot != .Current && slot != .Previous) || slot in s.seen || installed_cancelled(s) do return {}, installed_refusal(.Authority)
+	if (slot != .Current && slot != .Previous) || slot in s.seen || installed_cancelled(s) {return {}, installed_refusal(.Authority)}
 	expected := s.host.wire.state.current if slot == .Current else s.host.wire.state.previous
-	if expected == {} || pin != expected do return {}, installed_refusal(.Pin)
+	if expected == {} || pin != expected {return {}, installed_refusal(.Pin)}
 	parent, device, err := local.root_descriptor(root)
-	if err != .None do return {}, installed_refusal(err)
+	if err != .None {return {}, installed_refusal(err)}
 	workspace, _, opened := local.workspace_descriptor(&s.workspace)
-	if opened != .None do return {}, installed_refusal(opened)
+	if opened != .None {return {}, installed_refusal(opened)}
 	manifest, read := installed_manifest(workspace, device.device, pin, a)
-	if read != .None do return {}, installed_refusal(read)
+	if read != .None {return {}, installed_refusal(read)}
 	defer delete(manifest, a)
-	if installed_cancelled(s) do return {}, installed_refusal(.Cancelled)
+	if installed_cancelled(s) {return {}, installed_refusal(.Cancelled)}
 
 	leaf := local.slot_leaf(slot)
 	bundle, id, inspected := local.inspect_at(parent, leaf, manifest, pin, a)
-	if !installed_success(inspected, .Unchanged) do return {}, inspected
+	if !installed_success(inspected, .Unchanged) {return {}, inspected}
 	tree, observed := installed_tree(parent, leaf, device.device, id, &bundle)
 	if observed != .None || installed_cancelled(s) {
 		delete(bundle.version, a)
@@ -142,7 +142,7 @@ installed_inspect :: proc(root: ^local.Root, slot: dd.Slot, pin: dd.Bundle_Pin,
 // The command reads the stage sidecar without treating it as staged-source
 // authority. Native status independently checks the installed inventories.
 installed_manifest :: proc(workspace: px.FD, device: u64, pin: dd.Bundle_Pin, a: mem.Allocator) -> ([]u8, dd.Error) {
-	if pin.generation == {} || pin.digest == {} do return nil, .Pin
+	if pin.generation == {} || pin.digest == {} {return nil, .Pin}
 	leaf: [39]u8
 	copy(leaf[:], "stage-")
 	hex :: "0123456789abcdef"
@@ -151,13 +151,13 @@ installed_manifest :: proc(workspace: px.FD, device: u64, pin: dd.Bundle_Pin, a:
 	}
 	name := cstring(raw_data(leaf[:]))
 	box, started, err := generation_open_node(workspace, name, 0o40700, device)
-	if err != .None do return nil, err
+	if err != .None {return nil, err}
 	bytes, read := installed_read_manifest(box, device, a)
 	held, _, current := generation_sample(workspace, box, name, 0o40700, device, true)
 	closed := px.close(box)
-	if closed != .OK do read = .IO
-	if read == .None && (!current || held != started) do read = .Identity
-	if read == .None && dd.digest_bytes(bytes) != pin.digest do read = .Pin
+	if closed != .OK {read = .IO}
+	if read == .None && (!current || held != started) {read = .Identity}
+	if read == .None && dd.digest_bytes(bytes) != pin.digest {read = .Pin}
 	if read != .None {
 		delete(bytes, a)
 		return nil, read
@@ -167,7 +167,7 @@ installed_manifest :: proc(workspace: px.FD, device: u64, pin: dd.Bundle_Pin, a:
 
 installed_read_manifest :: proc(box: px.FD, device: u64, a: mem.Allocator) -> ([]u8, dd.Error) {
 	fd, before, err := generation_open_node(box, "bundle.record", 0o100600, device)
-	if err != .None do return nil, err
+	if err != .None {return nil, err}
 	bytes: []u8
 	read := dd.Error.Bounds
 	if before.metadata.size > 0 && before.metadata.size <= dd.MAX_RECORD_BYTES {
@@ -183,7 +183,7 @@ installed_read_manifest :: proc(box: px.FD, device: u64, a: mem.Allocator) -> ([
 			read = .Allocation
 		}
 	}
-	if px.close(fd) != .OK do read = .IO
+	if px.close(fd) != .OK {read = .IO}
 	if read != .None {
 		delete(bytes, a)
 		return nil, read
@@ -202,26 +202,26 @@ installed_tree :: proc(parent: px.FD, leaf: cstring, device: u64, expected: dd.R
 	for name, i in names {
 		fd, file, opened := generation_open_node(dir, name, 0o40755, device)
 		err = opened
-		if err != .None do break
+		if err != .None {break}
 		fds[i], ids[i], dir = fd, file.id, fd
 	}
 	for i := len(fds) - 1; i >= 0; i -= 1 {
-		if fds[i] >= 0 && px.close(fds[i]) != .OK do err = .IO
+		if fds[i] >= 0 && px.close(fds[i]) != .OK {err = .IO}
 	}
-	if err != .None do return {}, err
-	if ids[0] != generation_host_id(expected) do return {}, .Identity
+	if err != .None {return {}, err}
+	if ids[0] != generation_host_id(expected) {return {}, .Identity}
 	tree.file, tree.contents, tree.macos = ids[0], ids[1], ids[2]
 	// inspect_at verifies the native ordered names, kinds, executable roles,
 	// modes and lengths before these fixed-size member projections are copied.
-	for m, i in bundle.members do tree.members[i] = {jobs.Generation_Member_Kind(i+1), m.mode, m.length, m.digest}
+	for m, i in bundle.members {tree.members[i] = {jobs.Generation_Member_Kind(i+1), m.mode, m.length, m.digest}}
 	return tree, .None
 }
 
 generation_read_at :: proc(fd: px.FD, bytes: []u8, offset: i64) -> bool {
 	for at := 0; at < len(bytes); {
 		n := int(px.pread(fd, raw_data(bytes[at:]), uint(len(bytes)-at), px.off_t(offset+i64(at))))
-		if n < 0 && px.errno() == .EINTR do continue
-		if n <= 0 || n > len(bytes) - at do return false
+		if n < 0 && px.errno() == .EINTR {continue}
+		if n <= 0 || n > len(bytes) - at {return false}
 		at += n
 	}
 	return true
@@ -231,7 +231,7 @@ generation_file_eof :: proc(fd: px.FD, size: i64) -> bool {
 	byte: u8
 	for {
 		n := px.pread(fd, &byte, 1, px.off_t(size))
-		if n < 0 && px.errno() == .EINTR do continue
+		if n < 0 && px.errno() == .EINTR {continue}
 		return n == 0
 	}
 }
@@ -239,43 +239,43 @@ generation_file_eof :: proc(fd: px.FD, size: i64) -> bool {
 generation_hash_original :: proc(h: ^Generation_Host, role: int, allow_stop: bool) -> (wh.Image, bool) {
 	fd := h.nodes[3+role]
 	size := h.wire.files[role].metadata.size
-	if size <= 0 || size > dd.MAX_IMAGE_BYTES do return {}, false
+	if size <= 0 || size > dd.MAX_IMAGE_BYTES {return {}, false}
 	path := generation_fd_path(fd)
 	img := wh.Image{path = path, path_len = len(generation_path_text(&path))}
-	if img.path_len == 0 do return {}, false
+	if img.path_len == 0 {return {}, false}
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
 	chunk: [64 * 1024]u8
 	for offset := i64(0); offset < size; {
-		if !generation_transport_live(h, allow_stop) do return {}, false
+		if !generation_transport_live(h, allow_stop) {return {}, false}
 		n := int(min(size - offset, i64(len(chunk))))
-		if !generation_read_at(fd, chunk[:n], offset) do return {}, false
+		if !generation_read_at(fd, chunk[:n], offset) {return {}, false}
 		sha2.update(&hash, chunk[:n])
 		offset += i64(n)
 	}
-	if !generation_file_eof(fd, size) do return {}, false
+	if !generation_file_eof(fd, size) {return {}, false}
 	st: px.stat_t
-	if px.fstat(fd, &st) != .OK || generation_stat_file(st) != h.wire.files[role] do return {}, false
+	if px.fstat(fd, &st) != .OK || generation_stat_file(st) != h.wire.files[role] {return {}, false}
 	img.dev, img.ino = h.wire.files[role].id.device, h.wire.files[role].id.inode
 	sha2.final(&hash, img.sha[:])
 	return img, img.sha == h.wire.digests[role]
 }
 
 generation_full_locked :: proc(h: ^Generation_Host, allow_stop: bool) -> (jobs.Generation_Observation, bool) {
-	if _, ok := generation_names_locked(h, allow_stop); !ok do return {}, false
+	if _, ok := generation_names_locked(h, allow_stop); !ok {return {}, false}
 	status, inspected := installed_status(h, allow_stop)
-	if !inspected do return {}, false
+	if !inspected {return {}, false}
 	app, aok := generation_hash_original(h, 0, allow_stop)
-	if !aok do return {}, false
+	if !aok {return {}, false}
 	cli, cok := generation_hash_original(h, 1, allow_stop)
-	if !cok do return {}, false
+	if !cok {return {}, false}
 	names, ok := generation_names_locked(h, allow_stop)
-	if !ok do return {}, false
+	if !ok {return {}, false}
 	observation := jobs.Generation_Observation{status, names, app, cli}
 	if h.acknowledged {
 		pin: jobs.Generation_Pin
 		if !jobs.generation_pin(&h.guard, jobs.generation_view(&h.guard).session, &pin) ||
-		   jobs.generation_status_difference(&pin.status, &status) != .None do return {}, false
+		   jobs.generation_status_difference(&pin.status, &status) != .None {return {}, false}
 	}
 	return observation, true
 }

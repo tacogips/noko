@@ -47,7 +47,7 @@ generation_open :: proc(a: mem.Allocator) -> (^Generation_Host, Generation_Launc
 	for i in 3..=6 {
 		flags := px.fcntl(px.FD(i), .GETFD)
 		if flags < 0 {
-			if px.errno() != .EBADF do protected = false
+			if px.errno() != .EBADF {protected = false}
 			continue
 		}
 		present += {i}
@@ -55,7 +55,7 @@ generation_open :: proc(a: mem.Allocator) -> (^Generation_Host, Generation_Launc
 	managed := 5 in present || generation_inherited_shape(present)
 	if managed {
 		for i in 3..=6 {
-			if i in present && px.fcntl(px.FD(i), .SETFD, i32(1)) < 0 do protected = false
+			if i in present && px.fcntl(px.FD(i), .SETFD, i32(1)) < 0 {protected = false}
 		}
 	}
 	raw, actual, resolved := generation_executable()
@@ -66,7 +66,7 @@ generation_open :: proc(a: mem.Allocator) -> (^Generation_Host, Generation_Launc
 	   jobs.generation_entry(.Loose, false).decision == .Accepted {
 		return nil, .Loose, .None
 	}
-	if !managed do return nil, .Refused, .Classification
+	if !managed {return nil, .Refused, .Classification}
 	if !protected || !resolved || raw != actual || present != (bit_set[3..=6]{3, 4, 5, 6}) {
 		fault := .Handoff if generation_close_inherited(present) else jobs.Generation_Fault.Cleanup
 		return nil, .Refused, fault
@@ -80,7 +80,7 @@ generation_open :: proc(a: mem.Allocator) -> (^Generation_Host, Generation_Launc
 	host.home, host.nodes = -1, {-1, -1, -1, -1, -1}
 	fault := generation_handshake(host, &actual)
 	if fault != .None {
-		if !generation_close(&host) do fault = .Cleanup
+		if !generation_close(&host) {fault = .Cleanup}
 		return nil, .Refused, fault
 	}
 	return host, .Managed, .None
@@ -88,49 +88,49 @@ generation_open :: proc(a: mem.Allocator) -> (^Generation_Host, Generation_Launc
 
 generation_handshake :: proc(h: ^Generation_Host, actual: ^Generation_Path) -> jobs.Generation_Fault {
 	issued := generation_now(h)
-	if issued == 0 do return .Clock
+	if issued == 0 {return .Clock}
 	h.startup_deadline = issued + GENERATION_START_NS
-	if !generation_socket_prepare() do return .Channel
+	if !generation_socket_prepare() {return .Channel}
 	parent := generation_peer()
 	child := generation_process(i32(px.getpid()), parent.pid, true)
-	if parent.pid <= 1 || child.pid <= 1 do return .Parent
+	if parent.pid <= 1 || child.pid <= 1 {return .Parent}
 
 	message: Generation_Record
-	if !generation_read_record(h, .Launch, &message, h.startup_deadline) do return .Frame
+	if !generation_read_record(h, .Launch, &message, h.startup_deadline) {return .Frame}
 	wire, ok := generation_decode_launch(&message)
-	if !ok do return .Frame
-	if wire.owner.parent != parent || wire.owner.uid != u32(px.geteuid()) do return .Parent
-	if wire.child != child do return .Child
+	if !ok {return .Frame}
+	if wire.owner.parent != parent || wire.owner.uid != u32(px.geteuid()) {return .Parent}
+	if wire.child != child {return .Child}
 	now := generation_now(h)
-	if now == 0 || wire.deadline <= now || wire.deadline > h.startup_deadline do return .Deadline
+	if now == 0 || wire.deadline <= now || wire.deadline > h.startup_deadline {return .Deadline}
 	h.wire, h.spawned, h.startup_deadline = wire, child, wire.deadline
 	copy(h.binding[:16], wire.nonce[:])
 	digest := generation_frame_digest(&message)
 	copy(h.binding[16:48], digest[:])
-	if !generation_bind_names(h, actual) do return .Original_App
+	if !generation_bind_names(h, actual) {return .Original_App}
 	before, seen := generation_full_locked(h, false)
-	if !seen do return .Status
+	if !seen {return .Status}
 	pin, matched := generation_launch_pin(h, &before)
-	if !matched do return .Receipt
-	if !generation_channel_idle() do return .Channel
+	if !matched {return .Receipt}
+	if !generation_channel_idle() {return .Channel}
 
 	challenge: [80]u8
 	copy(challenge[:48], h.binding[:48])
 	generation_random(raw_data(challenge[48:]), 32)
-	if generation_all_zero(challenge[48:]) do return .Nonce
+	if generation_all_zero(challenge[48:]) {return .Nonce}
 	if !generation_send_record(h, .Challenge, challenge[:], h.startup_deadline) ||
-	   !generation_read_record(h, .Ack, &message, h.startup_deadline) do return .Channel
+	   !generation_read_record(h, .Ack, &message, h.startup_deadline) {return .Channel}
 	ack := message.bytes[GENERATION_HEADER:message.used]
 	if string(ack[:80]) != string(challenge[:]) || generation_all_zero(ack[80:]) ||
-	   !generation_channel_idle() do return .Nonce
+	   !generation_channel_idle() {return .Nonce}
 	copy(h.binding[48:], ack[80:])
 
 	after := before
 	names, current := generation_names_locked(h, false)
-	if !current do return .Channel
+	if !current {return .Channel}
 	after.names = names
 	now = generation_now(h)
-	if now == 0 || now >= h.startup_deadline || !generation_channel_idle() do return .Deadline
+	if now == 0 || now >= h.startup_deadline || !generation_channel_idle() {return .Deadline}
 	peer := generation_peer()
 	spawned := generation_process(h.wire.child.pid, peer.pid, true)
 	self := generation_process(i32(px.getpid()), i32(px.getppid()), true)
@@ -144,7 +144,7 @@ generation_handshake :: proc(h: ^Generation_Host, actual: ^Generation_Path) -> j
 		resolved_app = after.app, names = after.names, full = &after,
 	}
 	result := jobs.generation_accept_handoff(&h.guard, &handoff, &after, &proof)
-	if result.decision != .Accepted do return result.fault if result.fault != .None else .Handoff
+	if result.decision != .Accepted {return result.fault if result.fault != .None else .Handoff}
 	h.acknowledged = true
 	h.control = .Live
 	return .None
@@ -152,41 +152,41 @@ generation_handshake :: proc(h: ^Generation_Host, actual: ^Generation_Path) -> j
 
 // The worker receives the same guard and immutable session as the composition.
 generation_handle :: proc(h: ^Generation_Host) -> (^jobs.Generation_Guard, jobs.Generation_Session) {
-	if h == nil do return nil, {}
+	if h == nil {return nil, {}}
 	return &h.guard, jobs.generation_view(&h.guard).session
 }
 
 // Use a full observation before election/sibling and at the guard's full job
 // cuts. Partial Stop, loss or drift revokes admission before returning.
 generation_observe :: proc(h: ^Generation_Host) -> (jobs.Generation_Observation, bool) {
-	if h == nil do return {}, false
+	if h == nil {return {}, false}
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
-	if !h.acknowledged || h.terminal || h.bad do return {}, false
+	if !h.acknowledged || h.terminal || h.bad {return {}, false}
 	observation, ok := generation_full_locked(h, false)
-	if !ok && h.control != .Stop do generation_fence(h)
+	if !ok && h.control != .Stop {generation_fence(h)}
 	return observation, ok
 }
 
 // Use at the guard's fast queue and flush cuts. Stop makes the guard stop
 // even when the returned name evidence still matches the frozen pin.
 generation_observe_names :: proc(h: ^Generation_Host) -> (jobs.Generation_Names, bool) {
-	if h == nil do return {}, false
+	if h == nil {return {}, false}
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
-	if !h.acknowledged || h.terminal || h.bad do return {}, false
+	if !h.acknowledged || h.terminal || h.bad {return {}, false}
 	names, ok := generation_names_locked(h, false)
-	if !ok && h.control != .Stop do generation_fence(h)
+	if !ok && h.control != .Stop {generation_fence(h)}
 	return names, ok
 }
 
 // Poll from the existing app/service stop path without starting a new owner.
 generation_control :: proc(h: ^Generation_Host) -> Generation_Control {
-	if h == nil do return .Lost
+	if h == nil {return .Lost}
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
-	if !h.acknowledged || h.terminal || h.bad do return .Lost
-	if _, ok := generation_names_locked(h, true); !ok do generation_fence(h)
+	if !h.acknowledged || h.terminal || h.bad {return .Lost}
+	if _, ok := generation_names_locked(h, true); !ok {generation_fence(h)}
 	return h.control
 }
 
@@ -201,42 +201,43 @@ generation_fence :: proc(h: ^Generation_Host) {
 // and released the profile owner cleanly. Attached follows an actual Attached
 // election. A false result requires a failure exit. The caller closes next.
 generation_finish :: proc(h: ^Generation_Host, kind: Generation_Terminal) -> bool {
-	if h == nil do return false
+	if h == nil {return false}
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
-	if !h.acknowledged || h.terminal || h.bad || kind == .None do return false
+	if !h.acknowledged || h.terminal || h.bad || kind == .None {return false}
 	view := jobs.generation_view(&h.guard)
 	if kind == .Attached {
-		if !view.attached || view.life != .Stopping do return false
+		if !view.attached || view.life != .Stopping {return false}
 	} else {
-		if view.attached || view.fenced || view.lost do return false
-		if view.life == .Held && jobs.generation_drain(&h.guard, view.session).decision != .Stopping do return false
+		if view.attached || view.fenced || view.lost ||
+		   (view.startup != .Sibling && view.startup != .Ready) {return false}
+		if view.life == .Held && jobs.generation_drain(&h.guard, view.session).decision != .Stopping {return false}
 	}
 	now := generation_now(h)
-	if now == 0 do return false
+	if now == 0 {return false}
 	deadline := now + GENERATION_STOP_NS
 	h.stop_deadline = min(deadline, h.stop_deadline) if h.stop_deadline != 0 else deadline
 	observed, ok := generation_full_locked(h, true)
 	if !ok || !generation_complete_stop(h) {generation_fence(h); return false}
-	if kind == .Joined && jobs.generation_join(&h.guard, view.session, .Clean, &observed).decision != .Joined do return false
+	if kind == .Joined && jobs.generation_join(&h.guard, view.session, .Clean, &observed).decision != .Joined {return false}
 	h.terminal = true
 	sent := generation_send_record(h, .Joined if kind == .Joined else .Attached, h.binding[:], h.stop_deadline)
 	clean := sent && generation_complete_stop(h)
-	if !clean do generation_fence(h)
+	if !clean {generation_fence(h)}
 	return clean
 }
 
 // Also used on startup failure. A NOT_STOPPED supervisor retains the whole
 // owner and skips this call. Closing the channel supplies the terminal EOF.
 generation_close :: proc(host: ^^Generation_Host) -> bool {
-	if host == nil || host^ == nil do return true
+	if host == nil || host^ == nil {return true}
 	h := host^
 	ok := true
 	for i := len(h.nodes) - 1; i >= 0; i -= 1 {
-		if h.nodes[i] >= 0 && px.close(h.nodes[i]) != .OK do ok = false
+		if h.nodes[i] >= 0 && px.close(h.nodes[i]) != .OK {ok = false}
 	}
-	if h.home >= 0 && px.close(h.home) != .OK do ok = false
-	if !generation_close_inherited(h.inherited) do ok = false
+	if h.home >= 0 && px.close(h.home) != .OK {ok = false}
+	if !generation_close_inherited(h.inherited) {ok = false}
 	free(h, h.allocator)
 	host^ = nil
 	return ok
@@ -244,8 +245,8 @@ generation_close :: proc(host: ^^Generation_Host) -> bool {
 
 generation_close_inherited :: proc(present: bit_set[3..=6]) -> bool {
 	ok := true
-	for i in [?]int{4, 3, 6, 5} {
-		if i in present && px.close(px.FD(i)) != .OK do ok = false
+	for i in ([?]int{4, 3, 6, 5}) {
+		if i in present && px.close(px.FD(i)) != .OK {ok = false}
 	}
 	return ok
 }
