@@ -352,8 +352,15 @@ module instagram_upload {
     .then(act(fixture("peer_stop", 1, "settled"), "none")).then(go("receipt", 1))
     .then(go("expire", 1)).then(go("status", 1)).expect(cur.result == "Complete")
     .then(go("publish", 1)).expect(safe and cur.published and cur.attempts.get(1).proof == 0)
-  run byte_limits_run = boot(65536).then(go("preview", 1)).expect(safe and cur.result == "Approved")
-  run byte_limits_next_run = boot(65537).then(go("preview", 1)).expect(safe and cur.result == "Approved")
+  action largeWire(length: int): bool =
+    boot(length).then(go("preview", 1)).then(go("apply", 1)).then(go("action", 1))
+      .then(go("claim", 1)).then(go("anchor", 1)).then(go("post_claim", 1)).then(go("wire", 1))
+  run byte_limits_run = largeWire(65536).then(moveBytes("peer_bytes", 1, 65536))
+    .then(act(fixture("peer_stop", 1, "settled"), "none")).then(go("receipt", 1))
+    .expect(safe and cur.result == "Complete" and countSends(cur) == 1)
+  run byte_limits_next_run = largeWire(65537).then(moveBytes("peer_bytes", 1, 65536))
+    .then(moveBytes("peer_bytes", 1, 65537)).then(act(fixture("peer_stop", 1, "settled"), "none"))
+    .then(go("receipt", 1)).expect(safe and cur.result == "Complete" and countSends(cur) == 1)
   run ceiling_run = boot(limit).then(go("preview", 1)).expect(safe and cur.result == "Approved")
   run ceiling_plus_one_run = boot(limit + 1).then(go("preview", 1)).expect(safe and cur.result == "Refused")
 

@@ -531,4 +531,18 @@ module meta_reconcile {
     .then(go("restart")).then(go("install"))
     .then(act(fault("review", "launch"), none)).expect(cur.decisionStatus == "invalid")
     .then(go("review")).expect(safe and cur.decisionStatus == "effect" and cur.sends == 1)
+
+  run receiptPending = exported.then(go("wire"))
+    .then(act(decision("prepare_receipt", "Complete", 1), none))
+  run receipt_pending_sync_run = receiptPending.then(go("restart")).then(go("review"))
+    .expect(safe and cur.receiptAnchor == none and cur.report.category == "Unknown" and cur.sends == 1)
+  run receipt_cas_run = receiptPending.then(go("advance_anchor")).then(go("restart"))
+    .then(go("advance_anchor")).then(go("advance_anchor")).then(go("advance_anchor")).then(go("review"))
+    .expect(safe and cur.receiptAnchor == "Complete" and cur.report.category == "Unknown" and cur.lookups == 0)
+  run receipt_record_install_run = receiptPending.then(go("advance_anchor")).then(go("advance_anchor"))
+    .then(go("restart")).then(go("advance_anchor")).then(go("advance_anchor")).then(go("review"))
+    .expect(safe and cur.receiptAnchor == "Complete" and cur.report.category == "Unknown" and cur.lookups == 0)
+  run receipt_local_head_run = receiptPending.then(go("advance_anchor")).then(go("advance_anchor"))
+    .then(go("advance_anchor")).then(go("restart")).then(go("advance_anchor")).then(go("review"))
+    .expect(safe and cur.receiptAnchor == "Complete" and cur.report.category == "Unknown" and cur.lookups == 0)
 }
