@@ -322,7 +322,8 @@ signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
 		if st != .Absent {
 			if st != .Ok || sum.subject != s.profile || sum.policy == "" || sum.login == {} {return .Scope_Missing}
 			s.seen = {state = sum.state, generation = sum.generation, login = sum.login}
-			existing = sum.subject
+			// Use the static spelling after the summary's owned subject is released.
+			existing = s.profile
 		}
 		scope, _ := scopes_for(o.needs[0])
 		requested, err := strings.clone(scope[0])

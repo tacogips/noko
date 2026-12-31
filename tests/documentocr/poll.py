@@ -173,6 +173,14 @@ def test(f):
             "writerAccount": "writer", "readerAccount": "reader", "protectionSeconds": 600,
             "inputImmutable": True, "exclusiveOutput": True,
         }, "google-storage")
+        # The replacement must publish the exact role and invalidate the old
+        # prefix even while the writer still authorizes that prefix.
+        profile = f.run("google", "auth", "status", "--account", "store", "--service", "google-storage:reader")
+        assert profile["status"] == "ok" and profile["role"] == "google-storage:reader"
+        assert profile["services"] == ["google-storage:reader"] and profile["missing"] == []
+        before = len(f.api.requests), len(f.storage.requests)
+        f.command(op, "writer", *args, "--plan", expected=(3,))
+        assert before == (len(f.api.requests), len(f.storage.requests))
         f.login("writer", "writer", {op: limit()},
                 target(processor="scanner", input=src, output=dst, generation="19",
                        storageAccount="store", readerAccount="reader"))
