@@ -115,7 +115,8 @@ Key :: enum u8 {
  Video_Url,
 }
 
-KEYS :: [Key]string {
+@(rodata)
+KEYS := [Key]string {
 .Invalid = "",
  .After = "after",
  .Allowlisted_Country_Codes = "allowlisted-country-codes",
@@ -180,7 +181,8 @@ KEYS :: [Key]string {
  .Video_Url = "video-url",
 }
 
-LITERALS :: [Key]string {
+@(rodata)
+LITERALS := [Key]string {
 .Invalid = "",
  .After = "after",
  .Allowlisted_Country_Codes = "allowlistedCountryCodes",
@@ -266,7 +268,8 @@ Row :: struct {
  mode: Mode,
 }
 
-ROWS :: [ID]Row {
+@(rodata)
+ROWS := [ID]Row {
  .Invalid = {},
 
  .App_Token = {.App_Token, "app-token", .App, "/oauth/access_token", {.Client_Id}, {}, .None, .Private},
@@ -331,7 +334,7 @@ target :: proc "contextless" (id: ID, operands: Operands) -> string {
  case .Publish: return operands.values[.Creation_Id]
  case .Profile_Lookup, .Profile_Posts, .Intent_Follow: return operands.values[.Username]
  }
- for key in [?]Key{.User_Id, .Media_Id, .Reply_Id, .Container_Id, .Location_Id} {
+ for key in ([?]Key{.User_Id, .Media_Id, .Reply_Id, .Container_Id, .Location_Id}) {
   if value := operands.values[key]; value != "" {return value}
  }
  return ""
