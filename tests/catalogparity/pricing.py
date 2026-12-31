@@ -373,9 +373,12 @@ def journey(work, binary, timing, tls_client):
         wire_cases(j, server, script, tls_client)
         with socket.socket() as closed:
             closed.bind(("127.0.0.1", 0))
+            # A bound socket can silently drop the SYN on Darwin. Close an
+            # actual listener to exercise a refused connection, not a timeout.
+            closed.listen()
             dead_port = closed.getsockname()[1]
-            no_connection = j.args(with_port=False) + ["--test-loopback", str(dead_port)]
-            outcome(j.call(*no_connection, permitted=dead_port), 1, "connect")
+        no_connection = j.args(with_port=False) + ["--test-loopback", str(dead_port)]
+        outcome(j.call(*no_connection, permitted=dead_port), 1, "connect")
         before = j.state()
 
         release = threading.Event()
