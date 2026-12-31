@@ -124,6 +124,21 @@ def exercise(driver, ca, root, server):
     assert malformed == ("2 Invalid", None), malformed
     requests()
 
+    history_store = private("history")
+    history_path = "/v1beta/accounts/1:searchChangeHistoryEvents"
+    history = "ga_search_change_history_events"
+    server.replies.extend([
+        (200, {"changeHistoryEvents": [{"id": "first"}], "nextPageToken": "a+/="}),
+        (200, {"changeHistoryEvents": [{"id": "second"}]}),
+    ])
+    result = invoke(history_store, history, "--target-account", "accounts/1", "--request", '{"pageSize":1}')
+    assert result == ("0 Complete", {"changeHistoryEvents": [{"id": "first"}, {"id": "second"}],
+                                      "nextPageToken": None}), result
+    requests(
+        ("POST", ADMIN, history_path, b'{"pageSize":1}'),
+        ("POST", ADMIN, history_path, b'{"pageSize":1,"pageToken":"a+/="}'),
+    )
+
     for operation, account, parent, host, path, reply in (
         ("ga_create_audience", "aw", PROPERTY, ADMIN, "/v1alpha/properties/123/audiences", {"name": PROPERTY + "/audiences/10"}),
         ("gtm_create_tag", "tw", WORKSPACE, TAG_MANAGER, "/tagmanager/v2/" + WORKSPACE + "/tags", {"path": WORKSPACE + "/tags/10"}),

@@ -32,7 +32,7 @@ clock :: proc(user: rawptr) -> i64 {return (^Fixture)(user).wall}
 
 fixture_target :: proc(name: string) -> string {
 	switch name {
-	case "ga_account": return "accounts/1"
+	case "ga_account", "ga_search_change_history_events": return "accounts/1"
 	case "ga_metadata": return "properties/123/metadata"
 	case "gtm_tags", "gtm_create_tag": return "accounts/123/containers/456/workspaces/789"
 	case "ga_run_report", "ga_create_audience", "ga_delete_property": return "properties/123"

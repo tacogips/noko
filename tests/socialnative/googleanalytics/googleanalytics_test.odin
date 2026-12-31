@@ -121,3 +121,30 @@ googleanalytics_graphql_preflight :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(string(buffer[:reader_n]), "gaRunReport(property: String!, request: GAReportRequestInput!): GAReport"))
 	}
 }
+
+@(test)
+googleanalytics_every_discovery_example_is_a_typed_request :: proc(t: ^testing.T) {
+	family, found := registry.find("google-analytics")
+	if !testing.expect(t, found && family != nil) do return
+	if !testing.expect(t, family.social != nil) do return
+	for row in family.social.operations {
+		arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&arena)
+		defer mem.dynamic_arena_destroy(&arena)
+		a := mem.dynamic_arena_allocator(&arena)
+		// Family examples use single-quoted JSON with no unescaped spaces.
+		text := row.example
+		fields: [32]string
+		count := 0
+		for field in strings.split_iterator(&text, " ") {
+			if !testing.expect(t, count < len(fields), row.name) do return
+			fields[count] = strings.trim(field, "'")
+			count += 1
+		}
+		if !testing.expect(t, count >= 4, row.name) do continue
+		parsed, ok := ga.parse(fields[3:count], a)
+		if !testing.expect(t, ok, row.name) do continue
+		testing.expect(t, parsed.id == spec.resolve(row.name), row.name)
+		testing.expect(t, ga.preflight(parsed, a), row.name)
+	}
+}

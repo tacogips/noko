@@ -111,7 +111,7 @@ bind :: proc(w: ^Work, host: ^Host, cmd: Command, target: string, request_size: 
 		profile = profile(row.role), origin = origin(row.service), credential = .Bearer,
 		account = cmd.account, right = right, grant = right, target = target,
 		limits = {request_bytes = u64(request_size), response_bytes = spec.MAX_REPLY,
-			requests = REPORT_PAGES if supports_offset(row) else 1, seconds = 30},
+			requests = REPORT_PAGES if supports_offset(row) || row.field == "gaSearchChangeHistoryEvents" else 1, seconds = 30},
 	}
 	w.host, w.row, w.scratch = host, row, a
 	st: auth.Status

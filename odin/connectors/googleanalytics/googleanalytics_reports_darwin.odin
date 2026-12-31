@@ -13,7 +13,8 @@ REPORT_PAGES :: 100
 
 @(private)
 Report :: struct {
-	enabled, seen: bool,
+	enabled, seen, token_mode: bool,
+	initial, cursor: string,
 	remaining: u64,
 	offset, limit, count: u64,
 	request, first: strict.Node,
@@ -43,11 +44,22 @@ natural :: proc(node: strict.Node) -> (u64, bool) {
 
 @(private)
 setup_report :: proc(w: ^Work) -> bool {
-	if !supports_offset(w.row) do return true
+	token_mode := w.row.field == "gaSearchChangeHistoryEvents"
+	if !supports_offset(w.row) && !token_mode do return true
 	request, valid := effects.decode_json(string(w.wire.body), effects.json_bounds(spec.MAX_DOCUMENT), w.scratch)
 	if valid != .Valid || request.kind != .Object do return false
 	report := &w.report
-	report.enabled, report.remaining, report.request = true, spec.MAX_REPLY, request
+		report.enabled, report.token_mode, report.remaining, report.request = true, token_mode, spec.MAX_REPLY, request
+	if token_mode {
+		if initial, present := strict.member(request, "pageToken"); present && initial.kind != .Null {
+			if initial.kind != .String || !spec.safe_text(initial.text, effects.MAX_CURSOR) do return false
+			report.initial = initial.text
+		}
+		if page_size, present := strict.member(request, "pageSize"); present && page_size.kind != .Null {
+			n, parsed := natural(page_size)
+			if !parsed || n == 0 || n > 200 do return false
+		}
+	}
 	if offset, found := strict.member(request, "offset"); found && offset.kind != .Null {
 		value, parsed := natural(offset)
 		if !parsed do return false
@@ -67,9 +79,16 @@ setup_report :: proc(w: ^Work) -> bool {
 @(private)
 report_wire :: proc(w: ^Work, cursor: string, a: mem.Allocator) -> (effects.Wire, bool) {
 	report := &w.report
-	if cursor == "" do return w.wire, !report.seen
-	offset, parsed := strconv.parse_u64(cursor)
-	if !report.seen || !parsed || offset != report.offset do return {}, false
+	if !report.seen do return w.wire, cursor == report.initial
+	if cursor == "" do return {}, false
+	offset: u64
+	if report.token_mode {
+		if cursor != report.cursor do return {}, false
+	} else {
+		parsed: bool
+		offset, parsed = strconv.parse_u64(cursor)
+		if !parsed || offset != report.offset do return {}, false
+	}
 	// Allocate in the request arena because authorization checks borrow the
 	// exact current wire until the page is published.
 	_ = a
@@ -81,12 +100,17 @@ report_wire :: proc(w: ^Work, cursor: string, a: mem.Allocator) -> (effects.Wire
 	n := copy(keys, report.request.keys)
 	copy(items, report.request.items)
 	position := n
+	page_key := "pageToken" if report.token_mode else "offset"
 	for key, i in keys[:n] {
-		if key == "offset" do position = i
+		if key == page_key do position = i
 	}
 	if position == n do n += 1
-	keys[position] = "offset"
-	items[position] = {kind = .Number, text = strconv.write_uint(number, offset, 10)}
+	keys[position] = page_key
+	if report.token_mode {
+		items[position] = {kind = .String, text = report.cursor}
+	} else {
+		items[position] = {kind = .Number, text = strconv.write_uint(number, offset, 10)}
+	}
 	json := strict.Node{kind = .Object, keys = keys[:n], items = items[:n]}
 	writer := Writer{bytes = raw}
 	if !json_value(&writer, json, w.scratch) do return {}, false
@@ -103,6 +127,7 @@ report_page :: proc(w: ^Work, reply: ^effects.Response, a: mem.Allocator) -> (ef
 	// Keep all tree storage until the final projection has been staged.
 	root, valid := response_node(reply, w.scratch)
 	if !valid || !redact_node(&root, secret.expose(social.lease_secret(&w.lease)), w.scratch) do return {}, false
+	if r.token_mode do return change_history_page(w, root, a)
 	total, has_count := strict.member(root, "rowCount")
 	rows, has_rows := strict.member(root, "rows")
 	if !has_count && !has_rows && !r.seen {
@@ -145,7 +170,30 @@ report_page :: proc(w: ^Work, reply: ^effects.Response, a: mem.Allocator) -> (ef
 read_work :: proc(w: ^Work, allocator: mem.Allocator) -> effects.Outcome {
 	pages := 1
 	if w.report.enabled do pages = REPORT_PAGES
-	result, _ := effects.read_pages(&w.ctx, w.access, "", {pages, spec.MAX_REPLY, 0, effects.MAX_CURSOR},
+	result, _ := effects.read_pages(&w.ctx, w.access, w.report.initial, {pages, spec.MAX_REPLY, 0, effects.MAX_CURSOR},
 		read_wire, decode_page, allocator)
 	return result
+}
+
+@(private)
+change_history_page :: proc(w: ^Work, page: strict.Node, a: mem.Allocator) -> (effects.Page, bool) {
+	r := &w.report
+	items, has_items := strict.member(page, "changeHistoryEvents")
+	token, has_token := strict.member(page, "nextPageToken")
+	if has_items && items.kind != .Array do return {}, false
+	if has_token && token.kind != .Null && token.kind != .String do return {}, false
+	if token.text != "" && (!spec.safe_text(token.text, effects.MAX_CURSOR) || len(items.items) == 0) do return {}, false
+	if !r.seen {
+		r.first, r.seen = page, true
+	}
+	r.cursor = token.text
+	if n, err := append(&r.rows, ..items.items); err != nil || n != len(items.items) do return {}, false
+	if r.cursor != "" do return {next = r.cursor, items = u64(len(items.items))}, true
+	for key, i in r.first.keys {
+		switch key {
+		case "changeHistoryEvents": r.first.items[i] = {kind = .Array, items = r.rows[:]}
+		case "nextPageToken": r.first.items[i] = {}
+		}
+	}
+	return render_page(w, r.first, a)
 }
