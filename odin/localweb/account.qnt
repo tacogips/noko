@@ -80,8 +80,8 @@ module account {
     priorRecord' = "absent",
   }
 
-  action record(next: Launch, op: str, arg: str, host: str, outcome: str, emitted: str): bool = all {
-    s' = next,
+  action record(afterLaunch: Launch, op: str, arg: str, host: str, outcome: str, emitted: str): bool = all {
+    s' = afterLaunch,
     inp' = { op: op, arg: arg, host: host },
     result' = outcome,
     effect' = emitted,
@@ -290,8 +290,8 @@ module account {
       record(s.with("slot", "empty"), "send", arg, "none", arg, "none")
     else {
       val health = Set("send_health", "continue_health").contains(s.slot)
-      val next = if (arg == "partial") (if (health) "continue_health" else "continue_document") else "empty"
-      record(s.with("slot", next), "send", arg, "none", arg,
+      val afterSend = if (arg == "partial") (if (health) "continue_health" else "continue_document") else "empty"
+      record(s.with("slot", afterSend), "send", arg, "none", arg,
         if (health) "health_bytes" else "numeric_document_bytes")
     },
   }
