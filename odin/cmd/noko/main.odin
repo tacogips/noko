@@ -691,6 +691,9 @@ main :: proc() {
 		flowrun.native_ignore_sigpipe()
 		os.exit(container_storage_main(args[3:]))
 	}
+	if len(args) >= 4 && args[1] == "storage" && args[2] == "s3" && args[3] == "serve" {
+		os.exit(storage_s3_serve_main(args[4:]))
+	}
 	if len(args) >= 3 && args[1] == "storage" && args[2] == "s3" {
 		os.exit(storage_s3_main(args[3:]))
 	}

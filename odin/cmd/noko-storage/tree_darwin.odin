@@ -12,7 +12,7 @@ import objectfs "../../../vendor/soko/odin/objectfs"
 import storage "../../storage"
 
 // The fixed relative child below the trusted directory that holds the buckets.
-STORE_CHILD :: "store"
+STORE_CHILD :: storage.STORE_CHILD
 
 TREE_MAX_ENTRIES :: 4096
 TREE_MAX_BYTES :: u64(64 << 20)

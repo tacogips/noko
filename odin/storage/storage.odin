@@ -16,6 +16,8 @@ MAX_CONTENT :: 1 << 20
 MAX_NAME :: 1024
 MAX_COMPONENTS :: 64
 MAX_PAGE :: 100
+// Fixed relative child of the granted directory, shared with the worker preflight.
+STORE_CHILD :: "store"
 // Segments starting with this text are reserved for staging files.
 RESERVED_SEGMENT :: ".soko"
 

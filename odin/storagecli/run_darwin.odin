@@ -90,7 +90,6 @@ report :: proc(s: Streams, f: Failure) -> int {
 }
 
 // The grant channel is a pipe or socket. A regular file or terminal cannot be revoked.
-@(private)
 channel_ok :: proc(fd: posix.FD) -> bool {
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK {
@@ -102,7 +101,6 @@ channel_ok :: proc(fd: posix.FD) -> bool {
 
 // The inherited directory must be the private directory the grant names. The device
 // is widened from 32 bits exactly as the worker does.
-@(private)
 dir_matches :: proc(fd: posix.FD, gf: storage.Grant_Frame) -> bool {
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK || !posix.S_ISDIR(st.st_mode) || st.st_uid != posix.geteuid() {
@@ -115,7 +113,6 @@ dir_matches :: proc(fd: posix.FD, gf: storage.Grant_Frame) -> bool {
 }
 
 // Reads the one bounded grant frame. A closed channel before the header is a revocation.
-@(private)
 read_grant_frame :: proc(fd: posix.FD, d: Deadline) -> (frame: []u8, st: storage.Status) {
 	header: [storage.FRAME_HEADER]u8
 	switch io := read_exact(fd, header[:], d); io {
@@ -192,7 +189,6 @@ read_body :: proc(fd: posix.FD, caller: Channel, ceiling: int, d: Deadline) -> (
 }
 
 // The late gate. A result that arrives after revocation, expiry or cancellation is dropped.
-@(private)
 authority_lost :: proc(d: Deadline, caller: Channel) -> storage.Status {
 	if stop_requested() {
 		return .Cancelled
@@ -268,8 +264,52 @@ operate :: proc(a: Args, s: Streams) -> Failure {
 		cursor  = a.cursor,
 		payload = body,
 	}
+	streams := s
+	path: Path
+	return execute(&path, posix.FD(a.dir_fd), frame, gf, rf, dl, caller, stream_sink(&streams))
+}
+
+// The checked reply and its slices borrow the exchange until write returns.
+Reply_Sink :: struct {
+	user: rawptr,
+	write: proc(user: rawptr, verb: storage.Verb, rep: storage.Reply, dl: Deadline) -> Failure,
+}
+
+@(private = "file")
+stream_sink :: proc(streams: ^Streams) -> Reply_Sink {
+	return {user = streams, write = proc(user: rawptr, verb: storage.Verb, rep: storage.Reply, dl: Deadline) -> Failure {
+		return emit((cast(^Streams)user)^, verb, rep, dl)
+	}}
+}
+
+// The mount owns the grant channel probe and latches its result. Check it
+// before spawning, starting and publishing, and throughout the exchange.
+Lifetime :: struct {
+	user: rawptr,
+	check: proc(user: rawptr) -> storage.Status,
+}
+
+exchange_authority :: proc(dl: Deadline, caller: Channel, lifetime: Lifetime) -> storage.Status {
+	if lifetime.check == nil {
+		return authority_lost(dl, caller)
+	}
+	if st := lifetime.check(lifetime.user); st != .Ok {
+		return st
+	}
+	return .Timeout if left_ms(dl) == 0 else .Ok
+}
+
+// Borrows the checked launch descriptors, grant frame and request through the sink.
+execute :: proc(
+	path: ^Path, dir: posix.FD, frame: []u8, gf: storage.Grant_Frame,
+	rf: storage.Request_Frame, dl: Deadline, caller: Channel, sink: Reply_Sink,
+	lifetime := Lifetime{},
+) -> Failure {
+	if d := storage.admit(gf.grant, rf.req); d != .Allow {
+		return Failure{storage.status_for(d), .Ok}
+	}
 	if len(rf.cursor) != 0 {
-		if _, ok := storage.cursor_open(binding_for(gf, req), rf.cursor); !ok {
+		if _, ok := storage.cursor_open(binding_for(gf, rf.req), rf.cursor); !ok {
 			return Failure{.Invalid_Input, .Ok}
 		}
 	}
@@ -278,24 +318,23 @@ operate :: proc(a: Args, s: Streams) -> Failure {
 		return Failure{.Invalid_Input, .Ok}
 	}
 	defer delete(request)
-	start := storage.encode_start(storage.Start_Frame{attempt = a.attempt, go = true})
+	start := storage.encode_start(storage.Start_Frame{attempt = rf.attempt, go = true})
 	if start == nil {
 		return Failure{.Protocol, .Ok}
 	}
 	defer delete(start)
 
-	path: Path
-	if !sibling_path(&path) || !sibling_checked(path_cstring(&path)) {
+	if (path.text[0] == 0 && !sibling_path(path)) || !sibling_checked(path_cstring(path)) {
 		return Failure{.Unavailable, .Ok}
 	}
-	if st := authority_lost(dl, caller); st != .Ok {
+	if st := exchange_authority(dl, caller, lifetime); st != .Ok {
 		return Failure{st, .Ok}
 	}
-	ch, ok := spawn_worker(path_cstring(&path), posix.FD(a.dir_fd))
+	ch, ok := spawn_worker(path_cstring(path), dir)
 	if !ok {
 		return Failure{.Unavailable, .Ok}
 	}
-	return exchange(&ch, frame, request, start, gf, rf, dl, caller, s)
+	return exchange_reply(&ch, frame, request, start, gf, rf, dl, caller, sink, lifetime)
 }
 
 // Phase two. Owns the child until it is joined and output is written.
@@ -310,6 +349,15 @@ exchange :: proc(
 	dl: Deadline,
 	caller: Channel,
 	s: Streams,
+) -> Failure {
+	streams := s
+	return exchange_reply(ch, grant_frame, request, start, gf, rf, dl, caller, stream_sink(&streams), {})
+}
+
+@(private = "file")
+exchange_reply :: proc(
+	ch: ^Child, grant_frame, request, start: []u8, gf: storage.Grant_Frame,
+	rf: storage.Request_Frame, dl: Deadline, caller: Channel, sink: Reply_Sink, lifetime: Lifetime,
 ) -> Failure {
 	defer {
 		_ = child_kill_reap(ch)
@@ -337,19 +385,11 @@ exchange :: proc(
 		why = .Unavailable
 	}
 	for why == .Ok && !(out_eof && err_eof) {
-		if stop_requested() {
-			why = .Cancelled
+		why = exchange_authority(dl, caller, lifetime)
+		if why != .Ok {
 			break
 		}
 		left := left_ms(dl)
-		if left <= 0 {
-			why = .Timeout
-			break
-		}
-		if !channel_quiet(caller, dl) {
-			why = closed_reason(dl)
-			break
-		}
 		// The single start decision, after the request is delivered and authority was just seen live.
 		if in_open && sent == len(request) {
 			close_fd(&ch.in_fd)
@@ -446,11 +486,29 @@ exchange :: proc(
 	}
 
 	// Both pipes ended, so the worker is exiting. Reap it before trusting anything.
-	state, wait_status := child_wait(ch, STOP_GRACE)
+	state, wait_status: Reap, c.int
+	if lifetime.check == nil {
+		state, wait_status = child_wait(ch, STOP_GRACE)
+	} else {
+		drain := deadline_after(STOP_GRACE)
+		for {
+			if st := exchange_authority(dl, caller, lifetime); st != .Ok {
+				return settle(ch, lost(verb, started, st))
+			}
+			left := min(left_ms(drain), left_ms(dl), POLL_STEP_MS)
+			state, wait_status = child_wait(ch, time.Duration(left)*time.Millisecond)
+			if state != .Running || left == 0 {
+				break
+			}
+		}
+		if state == .Lost {
+			return Failure{.Cleanup_Failed, lost(verb, started, .Unavailable).status}
+		}
+	}
 	if state != .Exited {
 		return settle(ch, lost(verb, started, .Unavailable))
 	}
-	if late := authority_lost(dl, caller); late != .Ok {
+	if late := exchange_authority(dl, caller, lifetime); late != .Ok {
 		return settle(ch, lost(verb, started, late))
 	}
 
@@ -458,7 +516,11 @@ exchange :: proc(
 		// A known slug and a plain failure exit say which failure. It is bound to no
 		// request, so after start it cannot say whether a mutation ran.
 		if st, ok := slug_status(slug[:slug_n]); ok && !slug_over && exited_with(wait_status, 1) {
-			if st != .Cleanup_Failed && st != .Unknown_Mutation {
+			if st == .Cleanup_Failed || st == .Unknown_Mutation {
+				if lifetime.check != nil {
+					return Failure{st, .Unavailable}
+				}
+			} else {
 				return lost(verb, started, st)
 			}
 		}
@@ -487,7 +549,7 @@ exchange :: proc(
 	if !success_ok(start_written, len(start), exited_with(wait_status, 0), slug_n == 0, reply_ok(gf, rf, rep)) {
 		return lost(verb, started, .Protocol)
 	}
-	return emit(s, verb, rep, dl)
+	return sink.write(sink.user, verb, rep, dl)
 }
 
 // Joins the child and wraps a failed join around the primary failure.
