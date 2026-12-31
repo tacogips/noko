@@ -6,6 +6,12 @@ import tty "../../vendor/neko/tty"
 import host "../runhost"
 import input "../terminalinput"
 
+INSPECT_HELP :: `noko tui --inspect [--profile-dir ROOT] [--board DIR --topic topic:SLUG [--topics DIR --bot B]]
+                   [--quota-fd 3 --route ROUTE --source SOURCE]
+noko tui --inspect --help
+  Inspect local stores in a terminal. Up/Down or j/k move, Enter opens, b or Esc goes back.
+  / filters, r refreshes, q or Ctrl-C quits. Supply an inherited read pipe for quota.`
+
 HELP :: "noko tui\n  Lists your runs. Up/Down or j/k move   Enter open   b back   r refresh   / find   q quit\nnoko tui --topics [SEND]   noko tui --topic SLUG [SEND]\n  Enter open   m write   Tab next line   c cancel a turn   b back   SEND: options of noko send\nnoko tui --needs-you [GRANT]\n  Enter open   a yes   x no   b back   GRANT: grant of noko workflow continue\nnoko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel."
 
 PROMPT :: "Find> "
