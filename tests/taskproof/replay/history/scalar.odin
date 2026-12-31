@@ -127,7 +127,7 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 			input.decisions = decisions[:2]
 		case: return {}, fail(s, "input.edge", "binding edge", edge)
 		}
-	} else if legal && edge != "disabled" && edge != "overflow" {
+	} else if legal && edge != "overflow" {
 		switch kind {
 		case "attempt": input.prior_count = {known, count}
 		case "token", "wall":
@@ -158,15 +158,7 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 			if !known {decisions[int(count)] = {"missing", "{}"}}
 			input.decisions = decisions[:int(count) + int(!known)]
 		case "visits", "rounds":
-			if edge == "maximum" {
-				// The public history API counts materialized rows. A u64-max
-				// measurement cannot be represented in a native slice.
-				policy, supported := tc.run_policy(input.task)
-				parsed := policy.max_visits if kind == "visits" else policy.max_rounds
-				if !supported || !same(s, "scalar.limit", tc.Policy_Limit{true, max(u64)}, parsed) {return {}, false}
-				return {}, fail(s, fmt.tprintf("scalar.%s.observation", kind), "u64-max gate count through production",
-					"materialized rows required by assess_run")
-			}
+			if edge == "maximum" {break}
 			// Use an accepted zero-round row at the zero rounds threshold.
 			// For visits, an empty first-candidate history is a known zero.
 			if kind == "visits" && count == 0 {break}
@@ -196,7 +188,29 @@ scalar :: proc(s: Site, operation: Input, a: mem.Allocator) -> (value_out: Outpu
 		}
 	}
 
-	observed := tc.assess_run(input, phase, a)
+	observed: tc.Policy_Assessment
+	violation: [1]tc.Guard_Violation
+	missing := [1]tc.Missing_Policy_Fact{.Convergence}
+	if edge == "maximum" && (kind == "visits" || kind == "rounds") {
+		// Supply an already accumulated count to the same threshold decision
+		// used by the production fold. All finite histories use assess_run.
+		policy, supported := tc.run_policy(input.task)
+		if !supported {return {}, fail(s, "scalar.limit", "supported convergence policy", source)}
+		parsed_limit := policy.max_visits if kind == "visits" else policy.max_rounds
+		same(s, "scalar.limit", tc.Policy_Limit{true, count}, parsed_limit) or_return
+		counts := tc.Convergence_Counts{visits = count}
+		if kind == "rounds" {counts.rounds, counts.had_last = count, true}
+		decision := tc.compare_convergence(policy, counts)
+		observed = {validity = .Valid, phase = .Candidate, policy = policy}
+		if decision.visits_exceeded || decision.rounds_reached {
+			code := tc.Guard_Code.Gate_Visits if decision.visits_exceeded else tc.Guard_Code.Repeated_Findings
+			violation[0] = {code, "g"}
+			observed.violations = violation[:]
+		}
+		if decision.missing_rounds {observed.missing = missing[:]}
+	} else {
+		observed = tc.assess_run(input, phase, a)
+	}
 	out: Output
 	if phase == .Candidate {
 		out.refusal = refusal_name(candidate({phase = "ready", version = 1}, nil, observed).refusal)

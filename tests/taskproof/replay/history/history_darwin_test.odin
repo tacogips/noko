@@ -6,6 +6,17 @@ import "core:os"
 import "core:testing"
 import tc "../../../../odin/taskcommand"
 import local "../../../../odin/taskreconcile/local"
+import q "../../../../vendor/raven/quint-odin"
+
+@(test)
+taskproof_history_maximum_rounds_trace :: proc(t: ^testing.T) {
+	// Keep the init and first failing operation from the saved directed trace.
+	sample := #load("scalar_rounds_maximum.itf.json")
+	trace: q.Trace
+	if !testing.expect_value(t, q.parse_trace(&trace, sample, context.allocator), nil) {return}
+	defer q.destroy_trace(&trace)
+	testing.expect(t, check_trace("scalar_rounds_maximum.itf.json", &trace, context.allocator))
+}
 
 @(test)
 taskproof_history_first_and_reopened_report :: proc(t: ^testing.T) {
@@ -176,10 +187,20 @@ taskproof_history_scalar_fixture_boundaries :: proc(t: ^testing.T) {
 		{"wall", "overflow", "Guard_Unsupported", false, false},
 		{"proposal", "over", "Guard_Exhausted", true, false},
 		{"proposal", "maximum", "Guard_Exhausted", true, false},
+		{"visits", "disabled", "", false, false},
+		{"visits", "zero", "", false, false},
 		{"visits", "equal", "", false, false},
 		{"visits", "over", "Guard_Exhausted", true, false},
+		{"visits", "unknown", "Guard_Evidence_Unavailable", false, true},
+		{"visits", "maximum", "", false, false},
+		{"visits", "overflow", "Guard_Unsupported", false, false},
+		{"rounds", "disabled", "", false, false},
 		{"rounds", "zero", "Guard_Exhausted", true, false},
+		{"rounds", "below", "", false, false},
+		{"rounds", "equal", "Guard_Exhausted", true, false},
 		{"rounds", "unknown", "Guard_Exhausted", true, true},
+		{"rounds", "maximum", "Guard_Exhausted", true, false},
+		{"rounds", "overflow", "Guard_Unsupported", false, false},
 		{"stall", "maximum", "Guard_Exhausted", true, false},
 		{"monitor", "equal", "", false, false},
 		{"monitor", "over", "Guard_Unsupported", false, false},

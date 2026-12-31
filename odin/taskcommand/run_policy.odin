@@ -265,11 +265,33 @@ historical_gates :: proc(history: ^[dynamic]Gate, task, outcome: Json, allocator
 	return true
 }
 
+Convergence_Counts :: struct {
+	visits, rounds: u64,
+	had_last, incomplete: bool,
+}
+
+Convergence_Decision :: struct {
+	visits_exceeded, rounds_reached, missing_rounds: bool,
+}
+
+// Compare a single gate's accumulated counts. A zero visit count represents
+// no gate observations. History-level availability is checked by fold_run.
+compare_convergence :: proc(policy: Run_Policy, count: Convergence_Counts) -> Convergence_Decision {
+	if count.visits == 0 {return {}}
+	// Incomplete history can still contain a proven run of matching identities.
+	// An observed gate with a known zero round count meets a zero threshold.
+	return {
+		visits_exceeded = policy.max_visits.enabled && count.visits > policy.max_visits.limit,
+		rounds_reached = policy.max_rounds.enabled && (!count.incomplete || count.had_last) &&
+			count.rounds >= policy.max_rounds.limit,
+		missing_rounds = policy.max_rounds.enabled && count.incomplete,
+	}
+}
+
 @(private = "file")
 Gate_Counts :: struct {
-	visits, rounds: u64,
+	using count: Convergence_Counts,
 	last: string,
-	had_last, incomplete: bool,
 }
 
 @(private = "file")
@@ -330,16 +352,13 @@ measure :: proc(fold: ^Guard_Fold, limit: Policy_Limit, count: Count_Fact, code:
 fold_convergence :: proc(fold: ^Guard_Fold, policy: Run_Policy, history: []Gate, allocator: mem.Allocator) -> bool {
 	counts := rounds_of(history, allocator) or_return
 	for gate, count in counts {
-		if policy.max_visits.enabled && count.visits > policy.max_visits.limit {
+		decision := compare_convergence(policy, count.count)
+		if decision.visits_exceeded {
 			violation(fold, .Gate_Visits, gate) or_return
 		}
-		if policy.max_rounds.enabled {
-			if count.incomplete {fold.missing += {.Convergence}}
-			// Unknown identities cannot erase a proven run of matching known identities.
-			// Zero remains a threshold for any gate with a known round count.
-			if (!count.incomplete || count.had_last) && count.rounds >= policy.max_rounds.limit {
-				violation(fold, .Repeated_Findings, gate) or_return
-			}
+		if decision.missing_rounds {fold.missing += {.Convergence}}
+		if decision.rounds_reached {
+			violation(fold, .Repeated_Findings, gate) or_return
 		}
 	}
 	return true
