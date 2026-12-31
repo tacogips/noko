@@ -35,7 +35,7 @@
     "vendor/odin-http-client/odin/http/http_test.odin": "28acb9bbd8d64a20a19d01fb558cc319d8b6ba8cdcc3e441ecf3f89b9bb83791",
     "vendor/odin-http-client/odin/http/itf_test.odin": "96a87dace0a1ef3cc5f068fb6346618d293d5e3d1c2d2e98f599fb2576316395",
     "vendor/odin-http-client/odin/http/limits_test.odin": "4a7ad8804d97bb05fddcf75e36703ba2b68a25ee46aa0e804b06dda2ac9e44ec",
-    "vendor/odin-http-client/odin/http/loopback_test.odin": "c97a6438a9926c4733b7de1bc4bb422b174a6c53fbb95247f8627c7c291bd18f",
+    "vendor/odin-http-client/odin/http/loopback_test.odin": "012f1f57d4192cf2b8730d9067a2d3a48d61ef2549c23bf5d44aed5db5386a18",
     "vendor/odin-http-client/odin/http/metadata_overflow_test.odin": "e4cb2c72c9eff2df737de14e596c3f2c65550c43e418b1dc4d0008a4f18ae9b4",
     "vendor/odin-http-client/odin/http/model.odin": "52cd94b57b2e88e1361cf14f931bed3b5878af1c800f98db9cab884a688a338f",
     "vendor/odin-http-client/odin/http/net_dialer.odin": "4885bd57277ce822f0d850ab767baedc279c76341b547230935d1b41c90b70d7",
