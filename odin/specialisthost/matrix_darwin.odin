@@ -62,10 +62,10 @@ matrix_position_key :: proc(base, user, room: string) -> string {
 	return prefixed_hex("matrix:", deterministic_id({base, user, room}), DIGEST_HEX)
 }
 
-@(private = "file")
+@(private)
 status_text :: proc(store: ^Store, principal: string) -> (string, Status) {
 	lines, ok := query_texts(store.db,
-		"SELECT t.task_id || ': ' || t.state FROM specialist_tasks t JOIN specialist_intake_metadata m ON m.task_id=t.task_id WHERE t.principal=?1 AND m.route='work' ORDER BY t.created_at DESC,t.rowid DESC LIMIT " + MATRIX_STATUS_LIMIT,
+		"SELECT t.task_id || ': ' || t.state || COALESCE(' (' || a.phase || CASE WHEN a.reason='' THEN '' ELSE ': ' || a.reason END || ')','') FROM specialist_tasks t LEFT JOIN specialist_classifications a ON a.task_id=t.task_id JOIN specialist_intake_metadata m ON m.task_id=t.task_id WHERE t.principal=?1 AND m.route='work' ORDER BY t.created_at DESC,t.rowid DESC LIMIT " + MATRIX_STATUS_LIMIT,
 		principal)
 	if !ok {return "", .Store_Failed}
 	if len(lines) == 0 {return "No visible tasks.", .Ok}
@@ -99,7 +99,7 @@ cancel_text :: proc(store: ^Store, principal, body: string) -> (string, Status) 
 // One event of an accepted page, inside the page transaction. fresh is false
 // for a known event, which changes nothing.
 @(private = "file")
-accept_event :: proc(store: ^Store, scope: Matrix_Scope, event: Matrix_Event) -> (fresh: bool, status: Status) {
+accept_event :: proc(store: ^Store, scope: Matrix_Scope, event: Matrix_Event, classify: bool) -> (fresh: bool, status: Status) {
 	db := store.db
 	// An id that was not built is no id: a second one would pass for known.
 	if event.task_id == "" {return false, .Store_Failed}
@@ -127,7 +127,12 @@ accept_event :: proc(store: ^Store, scope: Matrix_Scope, event: Matrix_Event) ->
 	next, next_ok := execute(db, "INSERT INTO specialist_continuations(id,task_id,payload) VALUES(?1,?2,json_object('body',?3,'route',?4))",
 		event.id, event.task_id, event.body, route)
 	if !next_ok || next != 1 {return false, .Store_Failed}
-	if !control {return true, .Ok}
+	if !control {
+		if classify {
+			if marked := classifier_mark(db, event.task_id, event.id); marked != .Ok {return false, marked}
+		}
+		return true, .Ok
+	}
 	text: string
 	failed: Status
 	if event.route == .Status {
@@ -146,7 +151,7 @@ accept_event :: proc(store: ^Store, scope: Matrix_Scope, event: Matrix_Event) ->
 // moved since the request; nothing is written then. The ids of new events are
 // appended to accepted after the commit (temporary allocator texts). Room for
 // them is reserved before the commit: a committed job is always reported.
-matrix_accept :: proc(store: ^Store, scope: Matrix_Scope, page: Matrix_Page, accepted: ^[dynamic]string) -> Status {
+matrix_accept :: proc(store: ^Store, scope: Matrix_Scope, page: Matrix_Page, accepted: ^[dynamic]string, classify := false) -> Status {
 	db := store.db
 	if !begin(db) {return .Store_Failed}
 	stored, ok := query(db, "SELECT cursor FROM specialist_provider_cursors WHERE provider=?1", 1, page.key)
@@ -154,7 +159,7 @@ matrix_accept :: proc(store: ^Store, scope: Matrix_Scope, page: Matrix_Page, acc
 	if !sp.matrix_page_admit(stored.found, page.has_old, stored.texts[0] == page.old) {return finish(db, .Conflict)}
 	fresh := make([dynamic]string, context.temp_allocator)
 	for event in page.events {
-		added, status := accept_event(store, scope, event)
+		added, status := accept_event(store, scope, event, classify)
 		if status != .Ok {return finish(db, status)}
 		if !added {continue}
 		if _, failed := append(&fresh, event.id); failed != nil {return finish(db, .Store_Failed)}
@@ -176,7 +181,7 @@ matrix_route_waiting :: proc(store: ^Store, scope: Matrix_Scope, routing: string
 	db := store.db
 	if !begin(db) {return nil, .Store_Failed}
 	ids, ok := query_texts(db,
-		"SELECT c.id FROM specialist_continuations c JOIN specialist_tasks t ON t.task_id=c.task_id JOIN specialist_intake_metadata m ON m.task_id=t.task_id WHERE t.state='queued' AND m.route='work' AND m.account_id=?1 AND m.room_id=?2 AND CASE WHEN json_valid(c.payload) THEN COALESCE(json_extract(c.payload,'$.route')='work',0) ELSE 0 END ORDER BY c.id LIMIT 200",
+		"SELECT c.id FROM specialist_continuations c JOIN specialist_tasks t ON t.task_id=c.task_id JOIN specialist_intake_metadata m ON m.task_id=t.task_id WHERE t.state='queued' AND m.route='work' AND m.account_id=?1 AND m.room_id=?2 AND NOT EXISTS(SELECT 1 FROM specialist_classifications a WHERE a.task_id=t.task_id) AND CASE WHEN json_valid(c.payload) THEN COALESCE(json_extract(c.payload,'$.route')='work',0) ELSE 0 END ORDER BY c.id LIMIT 200",
 		scope.account, scope.room)
 	if !ok {return nil, finish(db, .Store_Failed)}
 	for id in ids {

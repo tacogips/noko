@@ -26,6 +26,7 @@ Settings :: struct {
 	config:         ^mx.Config,
 	root:           string, // job root
 	open_directory: proc(path: string) -> i32,
+	classify:       bool,
 	routing:        string, // canonical object, or "" without --workflow
 	position:       string, // --cursor, or ""
 	test:           ^transport.Test_Setup, // nil in every command
@@ -407,7 +408,7 @@ intake_step :: proc(l: ^Lanes, once: bool, state: ^Intake_State) -> bool {
 		return false
 	}
 	accepted := make([dynamic]string, context.temp_allocator)
-	status := host.matrix_accept(&lane.store, scope_of(l), {key, stored, has_stored, page.next, events}, &accepted)
+	status := host.matrix_accept(&lane.store, scope_of(l), {key, stored, has_stored, page.next, events}, &accepted, l.settings.classify)
 	#partial switch status {
 	case .Ok:
 	case .Conflict:

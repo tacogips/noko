@@ -18,7 +18,7 @@ import "core:sys/posix"
 import "core:time"
 import "core:unicode/utf8"
 
-@(private = "file")
+@(private)
 CONFIG_LIMIT :: 1024 * 1024
 
 @(private)
@@ -199,7 +199,7 @@ job_read_config :: proc(path: string) -> (string, bool) {
 	return text, true
 }
 
-@(private = "file")
+@(private)
 job_read_open :: proc(fd: posix.FD, scratch: mem.Allocator) -> (string, bool) {
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > CONFIG_LIMIT {return "", false}
@@ -232,6 +232,8 @@ ADMIT_WAIT :: 20 * time.Millisecond
 Job_Message :: struct {
 	text:    string,
 	refused: bool,
+	classifier: ^Classifier_Shape,
+	classifier_ids: []string,
 	// Test seam: when set, holds what the message is decoded into and filled
 	// with, in place of the temporary allocator. lifetime: the caller owns its
 	// data for the whole preflight.
@@ -526,17 +528,21 @@ job_admit_under :: proc(config_fd, store_fd: i32, workflow: string, wanted: bool
 	// the result is compiled again. It is never cut.
 	if message != nil && checked == .None && code == .None && wanted {
 		context.temp_allocator = message.memory if message.memory.procedure != nil else context.temp_allocator
-		text := strings.builder_make(context.temp_allocator)
-		filled, understood := cli.fill_message(string(selection.bytes), message.text, &text)
-		if filled || !understood {
-			flowrun.plan_release(&compiled)
-			// The source compiled, so only memory can fail the filling. A
-			// partial text is never compiled.
-			if !understood {
-				code = .Out_Of_Memory
-			} else {
-				compiled, code = flowrun.plan_compile(transmute([]u8)strings.to_string(text), plans)
-				message.refused = code != .None && code != .Out_Of_Memory
+		if message.classifier != nil {
+			code = classifier_fill_plan(&compiled, selection.bytes, message, plans)
+		} else {
+			text := strings.builder_make(context.temp_allocator)
+			filled, understood := cli.fill_message(string(selection.bytes), message.text, &text)
+			if filled || !understood {
+				flowrun.plan_release(&compiled)
+				// The source compiled, so only memory can fail the filling. A
+				// partial text is never compiled.
+				if !understood {
+					code = .Out_Of_Memory
+				} else {
+					compiled, code = flowrun.plan_compile(transmute([]u8)strings.to_string(text), plans)
+					message.refused = code != .None && code != .Out_Of_Memory
+				}
 			}
 		}
 	}
@@ -641,7 +647,7 @@ job_submit :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 }
 
 @(private = "file")
-job_task_reply :: proc(id: string, task: host.Task) -> int {
+job_task_reply :: proc(id: string, task: host.Task, classifier: host.Classifier_Selection) -> int {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"owner":`)
 	if task.has_owner {
@@ -653,7 +659,17 @@ job_task_reply :: proc(id: string, task: host.Task) -> int {
 	cli.write_string(&b, task.state)
 	strings.write_string(&b, `,"taskId":`)
 	cli.write_string(&b, id)
-	fmt.sbprintf(&b, ",\"version\":%d}}\n", task.version)
+	fmt.sbprintf(&b, ",\"version\":%d", task.version)
+	if classifier.phase != "" {
+		strings.write_string(&b, `,"classification":{"state":`)
+		cli.write_string(&b, classifier.phase)
+		if classifier.reason != "" {
+			strings.write_string(&b, `,"reason":`)
+			cli.write_string(&b, classifier.reason)
+		}
+		strings.write_byte(&b, '}')
+	}
+	strings.write_string(&b, "}\n")
 	return job_reply(strings.to_string(b))
 }
 
@@ -760,7 +776,12 @@ specialist_jobs_main :: proc(tail: []string) -> int {
 			task, status = host.cancel(&store, command.id)
 		}
 		if status != .Ok {return job_error(job_status_text(status))}
-		return job_task_reply(command.id, task)
+		classifier: host.Classifier_Selection
+		if command.leaf == .Status {
+			classifier, status = host.classifier_status(&store, command.id)
+			if status != .Ok {return job_error(job_status_text(status))}
+		}
+		return job_task_reply(command.id, task, classifier)
 	}
 	return 2
 }

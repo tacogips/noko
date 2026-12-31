@@ -31,7 +31,10 @@ spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease,
 	full_reported := false
 	settling := false // more unstarted cancels may be left
 	cursor: string // owned by context.allocator, the last task id of this pass
-	defer if len(cursor) > 0 {delete(cursor)}
+	defer classifier_reset(&cursor)
+	classify_cursor: string
+	defer classifier_reset(&classify_cursor)
+	classify_done, dispatch_done, restart_dispatch, dispatch_due := false, false, false, false
 	for {
 		// Frees every temporary text of this step. Nothing of it is kept.
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
@@ -51,26 +54,81 @@ spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease,
 			// A full batch goes back to the signal and lease checks first.
 			if settling {continue}
 		}
-		switch sp.service_step(&service, flowrun.darwin_now_ms(nil), mark) {
-		case .Wait:
-			flowrun.darwin_wait(nil, sp.SERVICE_TICK_MS)
+		if !dispatch_due {
+			switch sp.service_step(&service, flowrun.darwin_now_ms(nil), mark) {
+			case .Wait:
+				flowrun.darwin_wait(nil, sp.SERVICE_TICK_MS)
+				continue
+			case .Begin:
+				classifier_reset(&cursor)
+				classifier_reset(&classify_cursor)
+				classify_done, dispatch_done, restart_dispatch = false, false, false
+				if ctx.classifier != nil {
+					if reason := classifier_begin_pass(ctx); reason != "" {return reason}
+					if !spec_lease_renew(lease, true) {return job_status_text(.Lease_Held)}
+				}
+			case .Continue:
+			}
+			if ctx.classifier != nil && !classify_done {
+				found, selected, refusal, fatal := classifier_next_turn(ctx, store, lease, &classify_cursor)
+				if fatal != "" {return fatal}
+				classify_done = !found
+				if refusal != "" {
+					key := host.request_hash("classifier", classify_cursor)
+					if sp.holds_put(&holds, key, hash.fnv64a(transmute([]u8)refusal), service.pass) == .New {
+						spec_service_note(classify_cursor, "held", refusal)
+					}
+				}
+				if selected {
+					if classify_cursor <= cursor {
+						restart_dispatch = true
+					} else {
+						dispatch_done = false
+					}
+				}
+				if flowrun.darwin_cancelled(nil) {return ""}
+				if halt := matrix_lanes.halted(&m.lanes); halt != .None {return matrix_lanes.halt_text(halt)}
+				if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
+				// Read current changes for cancellation without replacing the
+				// mark at which service_step started these two scans.
+				latest, read := host.change_mark(store)
+				if read != .Ok {return job_status_text(read)}
+				if sp.service_settle_due(&service, latest) {
+					count, settled := host.settle_cancelled(store, SETTLE_BATCH)
+					if settled != .Ok {return job_status_text(settled)}
+					if count == SETTLE_BATCH {
+						settling, dispatch_due = true, true
+						continue
+					}
+				}
+			}
+		}
+		dispatch_due = false
+		if dispatch_done && restart_dispatch {
+			classifier_reset(&cursor)
+			dispatch_done, restart_dispatch = false, false
+		}
+		if dispatch_done {
+			if classify_done {
+				sp.holds_sweep(&holds, service.pass)
+				sp.service_pass_end(&service)
+			}
 			continue
-		case .Begin:
-			if len(cursor) > 0 {delete(cursor)}
-			cursor = ""
-		case .Continue:
 		}
 		job, found, looked := host.next_dispatchable(store, cursor)
 		if looked != .Ok {return job_status_text(looked)}
 		if !found {
-			sp.holds_sweep(&holds, service.pass)
-			sp.service_pass_end(&service)
+			dispatch_done = true
+			if restart_dispatch {
+				classifier_reset(&cursor)
+				dispatch_done, restart_dispatch = false, false
+			} else if ctx.classifier == nil || classify_done {
+				sp.holds_sweep(&holds, service.pass)
+				sp.service_pass_end(&service)
+			}
 			continue
 		}
-		moved, failed := strings.clone(job.task_id)
-		if failed != nil {return "out of memory"}
-		if len(cursor) > 0 {delete(cursor)}
-		cursor = moved
+		if !classifier_advance(&cursor, job.task_id) {return OUT_OF_MEMORY}
 		key := host.request_hash("held", job.dispatch_id)
 		if sp.holds_skip(&holds, key, service.pass, service.retrying) {continue}
 		reason, stop := spec_service_job(ctx, store, lease, job.dispatch_id)

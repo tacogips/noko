@@ -45,7 +45,6 @@ deterministic_id :: proc(parts: []string, allocator := context.temp_allocator) -
 DIGEST_HEX :: 2 * sha2.DIGEST_SIZE_256
 
 // Lowercase hex of digest, or "" when it could not be built whole.
-@(private)
 hex_text :: proc(digest: []u8, allocator := context.temp_allocator) -> string {
 	encoded, failed := hex.encode(digest, allocator)
 	if failed != nil || len(encoded) != 2 * len(digest) {return ""}
@@ -146,6 +145,7 @@ Dispatch_Start :: struct {
 	running_version:                 i64,
 	has_binding:                     bool,
 	binding:                         Binding,
+	classification:                  Classifier_Selection,
 }
 
 @(private)
@@ -207,6 +207,8 @@ dispatch_read :: proc(store: ^Store, dispatch_id: string) -> (out: Dispatch_Row,
 			instance    = instance.texts[0],
 		}
 	}
+	out.start.classification, status = classifier_status(store, out.start.task_id)
+	if status != .Ok {return {}, status}
 	return out, .Ok
 }
 
@@ -217,10 +219,11 @@ dispatch_preview :: proc(store: ^Store, dispatch_id: string) -> (Dispatch_Start,
 }
 
 @(private)
-start_locked :: proc(store: ^Store, dispatch_id: string) -> (Dispatch_Start, Status) {
+start_locked :: proc(store: ^Store, dispatch_id: string, lease: Lease_Claim, classifier: Classifier_Claim) -> (Dispatch_Start, Status) {
 	db := store.db
 	row, status := dispatch_read(store, dispatch_id)
 	if status != .Ok {return {}, status}
+	if permitted := classifier_claim_check(store, row.start, lease, classifier); permitted != .Ok {return {}, permitted}
 	if !sp.dispatch_claim_admit(row.facts) {return {}, .Invalid_Transition}
 	if row.phase < 0 || row.phase > i64(sp.launch_phase_rank(.Node_Started)) {return {}, .Invalid_Launch_Phase}
 	task := row.start.task_id
@@ -270,7 +273,7 @@ Lease_Claim :: struct {
 // Reserves, claims and starts one dispatch in a single transaction. A leased
 // claim reads the lease in that transaction, so a superseded service that was
 // paused after its last renewal takes nothing.
-start_dispatch :: proc(store: ^Store, dispatch_id: string, lease := Lease_Claim{}) -> (Dispatch_Start, Status) {
+start_dispatch :: proc(store: ^Store, dispatch_id: string, lease := Lease_Claim{}, classifier := Classifier_Claim{}) -> (Dispatch_Start, Status) {
 	db := store.db
 	if !begin(db) {return {}, .Store_Failed}
 	if lease.name != "" {
@@ -278,7 +281,7 @@ start_dispatch :: proc(store: ^Store, dispatch_id: string, lease := Lease_Claim{
 			return {}, finish(db, held)
 		}
 	}
-	started, status := start_locked(store, dispatch_id)
+	started, status := start_locked(store, dispatch_id, lease, classifier)
 	status = finish(db, status)
 	if status != .Ok {return {}, status}
 	return started, .Ok

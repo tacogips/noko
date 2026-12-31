@@ -212,6 +212,7 @@ spec_matrix_config :: proc(ctx: ^Spec_Context, m: ^Spec_Matrix) -> string {
 	text, read := job_read_config(spec_joined(ctx.cwd, ctx.command.values[.Transport_Config]))
 	if !read {return mx.config_error_text(.Unreadable)}
 	if failed := mx.config_parse(text, &m.config); failed != .None {return mx.config_error_text(failed)}
+	if .Classifier in ctx.command.present && !cli.classifier_matrix_only(text) {return "classifier requires a Matrix-only transport config"}
 	token, set := spec_matrix_token(m.config.token_environment)
 	if !set {return TOKEN_UNAVAILABLE}
 	spec_matrix_wipe(token)
@@ -225,19 +226,28 @@ spec_matrix_config :: proc(ctx: ^Spec_Context, m: ^Spec_Matrix) -> string {
 	return spec_matrix_routing(ctx, m)
 }
 
+// The offline CLI fixture owns this setup through lane shutdown.
+when ODIN_TEST {
+	@(private, thread_local)
+	spec_matrix_transport_test: ^transport.Test_Setup
+}
+
 // Opens the lanes. The store must exist. ctx and m must outlive them.
 @(private)
 spec_matrix_open :: proc(ctx: ^Spec_Context, m: ^Spec_Matrix) -> string {
 	token, set := spec_matrix_token(m.config.token_environment)
 	if !set {return TOKEN_UNAVAILABLE}
-	halt := matrix_lanes.open(&m.lanes, {
+	settings := matrix_lanes.Settings{
 		config = &m.config,
 		root = ctx.job_root,
 		open_directory = catalog_directory,
 		routing = m.routing,
+		classify = ctx.classifier != nil,
 		position = spec_matrix_cursor(ctx),
 		note = spec_matrix_note,
-	}, token)
+	}
+	when ODIN_TEST {settings.test = spec_matrix_transport_test}
+	halt := matrix_lanes.open(&m.lanes, settings, token)
 	spec_matrix_wipe(token)
 	if halt != .None {return matrix_lanes.halt_text(halt)}
 	m.active = true

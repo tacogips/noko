@@ -1,0 +1,192 @@
+#+test
+#+build darwin
+package specialisthost
+
+import sp "../specialist"
+import "core:fmt"
+import "core:mem"
+import "core:testing"
+
+@(private = "file")
+CLASSIFY_SCOPE :: Matrix_Scope{"desk", "!r:x"}
+@(private = "file")
+TEST_PIN :: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+
+@(private = "file")
+classifier_seed :: proc(store: ^Store, tasks: []Matrix_Event, classify := true, cursor := "n") -> Status {
+	last, found, status := get_cursor(store, "classify")
+	if status != .Ok {return status}
+	ids := make([dynamic]string, context.temp_allocator)
+	return matrix_accept(store, CLASSIFY_SCOPE, {"classify", last, found, cursor, tasks}, &ids, classify)
+}
+
+@(private = "file")
+classifier_work :: proc(t: ^testing.T, store: ^Store, id, body: string) -> (Classifier_Work, bool) {
+	work, found, status := classifier_next(store, CLASSIFY_SCOPE, "")
+	ok := testing.expect_value(t, status, Status.Ok) && testing.expect(t, found) && testing.expect_value(t, work.task, id)
+	work.body = body
+	return work, ok
+}
+
+@(test)
+classifier_claim_fences_selection_and_fixed_routing :: proc(t: ^testing.T) {
+	fixture, opened := fixture_open(t)
+	if !opened {return}
+	defer fixture_close(&fixture)
+	store := &fixture.store
+	body := "quotes \" and\na literal {{message}}"
+	events := []Matrix_Event{
+		{id = "$work", task_id = "chosen", actor = "@ann:x", body = body, route = .Work},
+		{id = "$status", task_id = "status", actor = "@ann:x", body = "/status", route = .Status},
+	}
+	testing.expect_value(t, classifier_seed(store, events), Status.Ok)
+	testing.expect_value(t, classifier_seed(store, events, cursor = "repeat"), Status.Ok)
+	_, other_scope, read := classifier_next(store, {"other", CLASSIFY_SCOPE.room}, "")
+	testing.expect(t, read == .Ok && !other_scope)
+	work, found := classifier_work(t, store, "chosen", body)
+	if !found {return}
+	ids, routed := matrix_route_waiting(store, CLASSIFY_SCOPE, `{"workflow":"bypass"}`)
+	testing.expect(t, routed == .Ok && len(ids) == 0)
+	lease, acquired := acquire_lease(store, "specialist", "first", 15)
+	if !testing.expect_value(t, acquired, Status.Ok) {return}
+	claim := Lease_Claim{"specialist", "first", lease.generation}
+	auth := Classifier_Authority{"policy", "catalog"}
+	testing.expect_value(t, classifier_bind(store, CLASSIFY_SCOPE, work, claim), Status.Ok)
+	stale := work
+	stale.version += 1
+	testing.expect_value(t, classifier_reserve(store, CLASSIFY_SCOPE, stale, claim, auth, "default/danger-full-access"), Status.Conflict)
+	scratch := context.temp_allocator
+	context.temp_allocator = mem.nil_allocator()
+	failed := classifier_reserve(store, CLASSIFY_SCOPE, work, claim, auth, "default/danger-full-access")
+	context.temp_allocator = scratch
+	testing.expect_value(t, failed, Status.Store_Failed)
+	testing.expect_value(t, classifier_reserve(store, CLASSIFY_SCOPE, work, claim, auth, "default/danger-full-access"), Status.Ok)
+	_, cancelled := cancel(store, work.task)
+	testing.expect_value(t, cancelled, Status.Ok)
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, claim, auth,
+		{outcome = .Selected, id = "help", workflow = "support", pin = TEST_PIN}), Status.Conflict)
+	count, settled := settle_cancelled(store, 64)
+	testing.expect(t, settled == .Ok && count == 1)
+}
+
+@(test)
+classifier_durable_selection_and_recovery :: proc(t: ^testing.T) {
+	fixture, opened := fixture_open(t)
+	if !opened {return}
+	defer fixture_close(&fixture)
+	store := &fixture.store
+	body := "first\nrequest"
+	events := []Matrix_Event{{id = "$one", task_id = "b", actor = "@ann:x", body = body, route = .Work}}
+	testing.expect_value(t, classifier_seed(store, events, classify = false), Status.Ok)
+	work, found := classifier_work(t, store, "b", body)
+	if !found {return}
+	active, leased := acquire_lease(store, "specialist", "first", 15)
+	if !testing.expect_value(t, leased, Status.Ok) {return}
+	claim := Lease_Claim{"specialist", "first", active.generation}
+	auth := Classifier_Authority{"policy", "catalog"}
+	mark, mark_status := change_mark(store)
+	testing.expect_value(t, mark_status, Status.Ok)
+	testing.expect_value(t, classifier_bind(store, CLASSIFY_SCOPE, work, claim), Status.Ok)
+	testing.expect_value(t, classifier_reserve(store, CLASSIFY_SCOPE, work, claim, auth, "stated/read-only"), Status.Ok)
+	testing.expect_value(t, classifier_reserve(store, CLASSIFY_SCOPE, work, claim, auth, "stated/read-only"), Status.Conflict)
+	_, dispatch_before, _ := next_dispatchable(store, "")
+	testing.expect(t, !dispatch_before)
+	result := Classifier_Result{outcome = .Selected, id = "help", workflow = "support", pin = TEST_PIN}
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, claim, {"other", "catalog"}, result), Status.Conflict)
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, claim, auth, result), Status.Ok)
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, claim, auth, result), Status.Conflict)
+	new_mark, read_mark := change_mark(store)
+	testing.expect(t, read_mark == .Ok && new_mark == mark)
+	queued, visible, _ := next_dispatchable(store, "")
+	testing.expect(t, visible && queued.task_id == "b")
+
+	preview, read := dispatch_preview(store, "b")
+	if !testing.expect_value(t, read, Status.Ok) {return}
+	testing.expect_value(t, preview.payload, `{"body":"first\nrequest","workflow":"support"}`)
+	_, explicit := start_dispatch(store, "b")
+	_, ordinary := start_dispatch(store, "b", claim)
+	testing.expect_value(t, explicit, Status.Conflict)
+	testing.expect_value(t, ordinary, Status.Conflict)
+
+	rival, rival_open := open_store(fixture.root, .Write, open_directory_fixture)
+	if !testing.expect_value(t, rival_open, Status.Ok) {return}
+	defer close_store(&rival)
+	lower := []Matrix_Event{{id = "$lower", task_id = "a", actor = "@ann:x", body = "new", route = .Work}}
+	testing.expect_value(t, classifier_seed(&rival, lower, cursor = "n2"), Status.Ok)
+	changed, _ := change_mark(store)
+	testing.expect(t, new_mark != changed)
+	_, past, _ := classifier_next(store, CLASSIFY_SCOPE, "b")
+	testing.expect(t, !past)
+	unsettled, lower_found := classifier_work(t, store, "a", "new")
+	if !lower_found {return}
+	testing.expect_value(t, classifier_reserve(store, CLASSIFY_SCOPE, unsettled, claim, auth, "default/danger-full-access"), Status.Ok)
+	testing.expect_value(t, release_lease(store, claim.name, claim.holder, claim.generation), Status.Ok)
+	successor, next := acquire_lease(store, claim.name, "second", 15)
+	testing.expect_value(t, next, Status.Ok)
+	current := Lease_Claim{claim.name, "second", successor.generation}
+	testing.expect_value(t, classifier_recover(store, CLASSIFY_SCOPE, current), Status.Ok)
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, unsettled, claim, auth, result), Status.Lease_Held)
+	held, held_read := classifier_status(store, "a")
+	testing.expect(t, held_read == .Ok && held.phase == "held" && held.reason == "classifier_attempt_indeterminate")
+	_, untried, _ := classifier_next(store, CLASSIFY_SCOPE, "")
+	testing.expect(t, !untried)
+	selection := Classifier_Claim{CLASSIFY_SCOPE, preview.classification, preview.payload}
+	_, obsolete := start_dispatch(store, "b", claim, selection)
+	testing.expect_value(t, obsolete, Status.Lease_Held)
+	started, okay := start_dispatch(store, "b", current, selection)
+	testing.expect(t, okay == .Ok && started.running_version == 2)
+}
+
+@(test)
+classifier_holds_are_excluded_before_limit :: proc(t: ^testing.T) {
+	fixture, opened := fixture_open(t)
+	if !opened {return}
+	defer fixture_close(&fixture)
+	store := &fixture.store
+	events: [202]Matrix_Event
+	for &event, i in events {
+		id := fmt.tprintf("%04d", i)
+		event = {id = id, task_id = id, actor = "@ann:x", body = "waiting", route = sp.Matrix_Route.Work}
+	}
+	testing.expect_value(t, classifier_seed(store, events[:]), Status.Ok)
+	_, held := execute(store.db, "UPDATE specialist_classifications SET phase='held' WHERE task_id < '0201'")
+	testing.expect(t, held)
+	work, found, status := classifier_next(store, CLASSIFY_SCOPE, "")
+	testing.expect(t, status == .Ok && found && work.task == "0201")
+}
+
+@(test)
+classifier_upgrade_and_result_reply_once :: proc(t: ^testing.T) {
+	fixture, opened := fixture_open(t)
+	if !opened {return}
+	defer fixture_close(&fixture)
+	store := &fixture.store
+	_, removed := execute(store.db, "DROP TABLE specialist_classifications")
+	if !testing.expect(t, removed) {return}
+	close_store(store)
+	reader, read := open_store(fixture.root, .Read, open_directory_fixture)
+	if !testing.expect_value(t, read, Status.Ok) {return}
+	selection, status := classifier_status(&reader, "previous")
+	testing.expect(t, status == .Ok && selection.phase == "")
+	close_store(&reader)
+	reopened, written := open_store(fixture.root, .Write, open_directory_fixture)
+	if !testing.expect_value(t, written, Status.Ok) {return}
+	store^ = reopened
+	events := []Matrix_Event{{id = "$question", task_id = "help", actor = "@ann:x", body = "question", route = .Work}}
+	testing.expect_value(t, classifier_seed(store, events), Status.Ok)
+	work, found := classifier_work(t, store, "help", "question")
+	if !found {return}
+	active, leased := acquire_lease(store, "specialist", "current", 15)
+	testing.expect_value(t, leased, Status.Ok)
+	claim := Lease_Claim{"specialist", "current", active.generation}
+	auth := Classifier_Authority{"policy", "catalog"}
+	testing.expect_value(t, classifier_reserve(store, CLASSIFY_SCOPE, work, claim, auth, "stated/workspace-write"), Status.Ok)
+	result := Classifier_Result{outcome = .Routing_Clarification}
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, claim, auth, result), Status.Ok)
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, claim, auth, result), Status.Conflict)
+	rows, listed := query_texts(store.db, "SELECT json_extract(payload,'$.message') FROM specialist_outbox WHERE operation='control' AND actor_id='@ann:x'")
+	testing.expect(t, listed && len(rows) == 1)
+	if len(rows) == 1 {testing.expect_value(t, rows[0], "Please clarify whether you want task status or new work.")}
+	_, found, status = classifier_next(store, CLASSIFY_SCOPE, "")
+	testing.expect(t, status == .Ok && !found)
+}

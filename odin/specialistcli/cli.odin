@@ -48,6 +48,7 @@ Option :: enum {
 	Mock_Scenario,
 	Mock_Workflow,
 	Transport_Config,
+	Classifier,
 	Claude,
 	Codex,
 	Antigravity,
@@ -85,6 +86,7 @@ OPTION_NAMES := [Option]string {
 	.Mock_Scenario       = "--mock-scenario",
 	.Mock_Workflow       = "--mock-workflow",
 	.Transport_Config    = "--transport-config",
+	.Classifier          = "--classifier",
 	.Claude              = "--claude",
 	.Codex               = "--codex",
 	.Antigravity         = "--antigravity",
@@ -172,7 +174,7 @@ LEAF_OPTIONS := [Leaf]bit_set[Option] {
 		.Evidence,
 	},
 	.Execute   = LAUNCH_OPTIONS,
-	.Serve     = LAUNCH_OPTIONS + {.Once, .Cursor, .Limit, .Mock_Scenario, .Mock_Workflow, .Transport_Config, .Workflow, .Specialist_Config, .Variables},
+	.Serve     = LAUNCH_OPTIONS + {.Once, .Cursor, .Limit, .Mock_Scenario, .Mock_Workflow, .Transport_Config, .Classifier, .Workflow, .Specialist_Config, .Variables},
 }
 
 // Values borrow argv. An empty id means the leaf takes none.
@@ -256,6 +258,10 @@ parse :: proc(tail: []string) -> (out: Command, ok: bool) {
 		if (.Workflow in out.present) != (.Specialist_Config in out.present) {return {}, false}
 		routing := out.present & {.Workflow, .Specialist_Config, .Variables}
 		if routing != {} && .Mock_Scenario in out.present {return {}, false}
+		if .Classifier in out.present {
+			if routing != {} || .Mock_Scenario in out.present ||
+			   .Transport_Config not_in out.present || out.route == .None || out.values[.Classifier] == "" {return {}, false}
+		}
 	}
 	return out, true
 }
@@ -311,4 +317,8 @@ usage :: proc(leaf: Leaf, b: ^strings.Builder) {
 		strings.write_string(b, OPTION_NAMES[option])
 	}
 	strings.write_byte(b, '\n')
+	if leaf == .Serve {
+		strings.write_string(b, "--classifier FILE routes unrouted Matrix work using a private policy and an explicit launch grant.\n")
+		strings.write_string(b, "Use it with --transport-config, optionally with --once. Fixed routing and mock transport are exclusive.\n")
+	}
 }

@@ -135,10 +135,12 @@ Sink :: struct {
 	want:            string,
 	at:              int,
 	differs, failed: bool,
+	has_nul:         bool,
 }
 
 @(private)
 sink_byte :: proc(k: ^Sink, c: u8) {
+	k.has_nul |= c == 0
 	if k.out != nil {
 		if !put_byte(k.out, c) {k.failed = true}
 		return

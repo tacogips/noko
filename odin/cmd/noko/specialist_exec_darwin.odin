@@ -16,7 +16,6 @@ import matrix_lanes "../../specialistmatrix"
 import "core:crypto/sha2"
 import "core:fmt"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -64,6 +63,7 @@ Spec_Context :: struct {
 	// lifetime: nil in the continuous service. A one shot pass owns the value
 	// and keeps it alive while a call that was given this context runs.
 	selections: ^Job_Selections,
+	classifier: ^Classifier_Config,
 }
 
 // Whether a signal, or the test that stands for one, asked the pass to stop.
@@ -99,6 +99,7 @@ Spec_Prepared :: struct {
 	// What was admitted, for a later preparation of the same job to equal.
 	pin:       [32]u8,
 	has_grant: bool,
+	classifier: host.Classifier_Claim,
 }
 
 @(private)
@@ -118,65 +119,6 @@ spec_lease_renew :: proc(lease: ^Spec_Lease, always := false) -> bool {
 	if host.renew_lease(lease.store, LEASE_NAME, lease.holder, lease.generation, LEASE_TTL_SECONDS) != .Ok {return false}
 	lease.renewed_ms = now
 	return true
-}
-
-// Coordinator state of one run. Workers touch only their own record.
-@(private = "file")
-Spec_Runner :: struct {
-	store:      ^host.Store,
-	lease:      ^Spec_Lease,
-	task_id:    string,
-	grant:      ^flowrun.Grant,
-	allocator:  mem.Allocator,
-	records:    [flowrun.MAX_CONCURRENCY]flowrun.Agent_Rec,
-	polled_ms:  u64,
-	stopped:    bool,
-	store_lost: bool,
-	// lifetime: what one poll reads, emptied after it; spec_run destroys it. A
-	// run polls for up to a day, so it cannot use the temporary allocator of the
-	// caller.
-	poll:       virtual.Arena,
-}
-
-@(private = "file")
-spec_start :: proc(ctx: rawptr, job: ^flowrun.Job) -> bool {
-	runner := (^Spec_Runner)(ctx)
-	for &record in runner.records {
-		if record.handle != nil {continue}
-		record = flowrun.Agent_Rec{job = job, effect = job.eff, grant = runner.grant, a = runner.allocator}
-		return flowrun.start_agent_worker(&record)
-	}
-	return false
-}
-
-@(private = "file")
-spec_join :: proc(ctx: rawptr, job: ^flowrun.Job) {
-	runner := (^Spec_Runner)(ctx)
-	for &record in runner.records {
-		if record.job == job {flowrun.join_agent_worker(&record)}
-	}
-}
-
-// Every store call stays on the coordinator thread.
-@(private = "file")
-spec_cancelled :: proc(ctx: rawptr) -> bool {
-	runner := (^Spec_Runner)(ctx)
-	if runner.stopped {return true}
-	if flowrun.darwin_cancelled(nil) {
-		runner.stopped = true
-		return true
-	}
-	now := flowrun.darwin_now_ms(nil)
-	if runner.polled_ms != 0 && now - runner.polled_ms < flowrun.POLL_MS {return false}
-	runner.polled_ms = now
-	// Only a boolean leaves this procedure.
-	context.temp_allocator = virtual.arena_allocator(&runner.poll)
-	defer virtual.arena_free_all(&runner.poll)
-	requested, status := host.is_cancel_requested(runner.store, runner.task_id)
-	if status != .Ok {runner.store_lost = true}
-	if runner.lease != nil && !spec_lease_renew(runner.lease) {runner.store_lost = true}
-	runner.stopped = requested || runner.store_lost
-	return runner.stopped
 }
 
 @(private = "file")
@@ -315,6 +257,9 @@ spec_payload_workflow :: proc(payload, fallback: string, memory := mem.Allocator
 // be checked, which says nothing about the job. The reason is then static.
 @(private)
 spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
+	if start.classification.phase != "" && (ctx.classifier == nil || start.classification.phase != "selected") {
+		return {}, "classifier selection required", false
+	}
 	config_root, store_root, workflow: string
 	if start.has_binding {
 		config_root, store_root, workflow = start.binding.config_root, start.binding.store_root, start.binding.workflow
@@ -367,6 +312,12 @@ spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: 
 		flowrun.plan_release(&out.plan)
 		return {}, reason, fatal
 	}
+	selection, why, broken := classifier_prepare_claim(ctx, start, admitted)
+	if why != "" {
+		flowrun.plan_release(&out.plan)
+		return {}, why, broken
+	}
+	out.classifier = selection
 	out.pin = spec_pin(start, admitted)
 	return out, "", false
 }
@@ -385,6 +336,13 @@ spec_pin :: proc(start: ^host.Dispatch_Start, admitted: host.Binding) -> (pin: [
 	put(&ctx, start.task_id)
 	put(&ctx, start.payload)
 	put(&ctx, "bound" if start.has_binding else "free")
+	if start.classification.phase != "" {
+		put(&ctx, start.classification.phase)
+		put(&ctx, start.classification.id)
+		put(&ctx, start.classification.pin)
+		put(&ctx, start.classification.authority.policy)
+		put(&ctx, start.classification.authority.catalog)
+	}
 	for binding in ([2]host.Binding{start.binding, admitted}) {
 		put(&ctx, binding.config_root)
 		put(&ctx, binding.store_root)
@@ -399,7 +357,7 @@ spec_pin :: proc(start: ^host.Dispatch_Start, admitted: host.Binding) -> (pin: [
 	return
 }
 
-@(private = "file")
+@(private)
 spec_authorize :: proc(ctx: ^Spec_Context, out: ^Spec_Prepared, config_root, store_root: string) -> (reason: string, fatal: bool) {
 	if ctx.command.route == .None {
 		return "" if out.plan.agents == 0 else "specialist workflow requires --authorize-launch", false
@@ -465,51 +423,35 @@ spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dis
 	if ctx.specialist_test_hooks != nil && ctx.specialist_test_hooks.before_claim != nil {ctx.specialist_test_hooks.before_claim(dispatch_id)}
 	// The last look before the claim, which is what a stop must not follow.
 	if guard_stop && spec_stopping(ctx.specialist_test_hooks) {return "", .Stopped, ""}
-	started, status := host.start_dispatch(store, dispatch_id, claim)
+	selection := prepared.classifier
+	if selection.selection.phase != "" {
+		if lease == nil {return "", .Refused, "classifier selection requires a service lease"}
+		preview, read := host.dispatch_preview(store, dispatch_id)
+		if read != .Ok {return "", .Broken if read == .Store_Failed else .Refused, job_status_text(read)}
+		fresh, why, fatal := spec_prepare(ctx, &preview, "")
+		defer flowrun.plan_release(&fresh.plan)
+		if why != "" {return "", .Broken if fatal else .Refused, why}
+		if fresh.pin != prepared.pin {return "", .Refused, CHANGED_SINCE_PREFLIGHT}
+		if spec_stopping(ctx.specialist_test_hooks) {return "", .Stopped, ""}
+		if !spec_lease_renew(lease, true) {return "", .Broken, job_status_text(.Lease_Held)}
+	}
+	started, status := host.start_dispatch(store, dispatch_id, claim, selection)
 	if status != .Ok {
 		lost := status == .Store_Failed || status == .Lease_Held
 		return "", .Broken if lost else .Refused, job_status_text(status)
 	}
 	task_id = started.task_id
 
-	runner := Spec_Runner {
-		store     = store,
-		lease     = lease,
-		task_id   = task_id,
-		allocator = context.allocator,
-	}
-	defer virtual.arena_destroy(&runner.poll)
-	if prepared.has_grant {runner.grant = &prepared.grant}
-	deadline_ms := u64(flowrun.DEFAULT_DEADLINE_MS)
-	if .Deadline_Ms in ctx.command.present {
-		parsed, _ := cli.parse_i64(ctx.command.values[.Deadline_Ms])
-		deadline_ms = u64(parsed)
-	}
-	config := flowrun.Run_Config {
-		run_id      = u64(time.to_unix_nanoseconds(time.now())),
-		max_steps   = flowrun.MAX_BUDGET,
-		deadline_ms = deadline_ms,
-		grant       = runner.grant,
-	}
-	callbacks := flowrun.Host {
-		ctx       = &runner,
-		start     = spec_start,
-		join      = spec_join,
-		wait      = flowrun.darwin_wait,
-		now_ms    = flowrun.darwin_now_ms,
-		cancelled = spec_cancelled,
-	}
-	// run joins every worker, so each child is reaped before the store settles.
-	result := flowrun.run(prepared.plan, config, callbacks, context.allocator)
+	result, store_lost := spec_joined_run(ctx, store, lease, task_id, prepared)
 	defer flowrun.run_result_release(&result)
 
-	succeeded := result.code == .None && !runner.store_lost
+	succeeded := result.code == .None && !store_lost
 	settled := host.Run_Result {
 		dispatch_id     = dispatch_id,
 		task_id         = task_id,
 		running_version = started.running_version,
 		succeeded       = succeeded,
-		store_lost      = runner.store_lost,
+		store_lost      = store_lost,
 		answer          = spec_answer(flowrun.result_bytes(&result)) if succeeded else "",
 	}
 	read: host.Cancel_Read = host.is_cancel_requested
@@ -809,8 +751,15 @@ spec_matrix_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Le
 	if _, settled := host.settle_cancelled(store); settled != .Ok {return job_status_text(settled)}
 	if opened := spec_matrix_open(ctx, m); opened != "" {return opened}
 	if intake := spec_matrix_run_lane(m, lease, .Intake); intake != "" {return intake}
+	refused := ""
+	if ctx.classifier != nil {
+		fatal: string
+		refused, fatal = classifier_once(ctx, store, lease)
+		if fatal != "" {return fatal}
+	}
 	delivery := Spec_Delivery{m, lease, report}
-	return spec_matrix_jobs(ctx, store, lease, work, report, &delivery, spec_matrix_deliver)
+	jobs := spec_matrix_jobs(ctx, store, lease, work, report, &delivery, spec_matrix_deliver)
+	return jobs if jobs != "" else refused
 }
 
 // The continuous form with both lanes.
@@ -885,7 +834,14 @@ spec_serve_hosted :: proc(data: rawptr, work: ^[dynamic]Spec_Work) -> int {
 		delivered     = make([dynamic]string, context.temp_allocator),
 	}
 	reason := ""
-	if _, recovered := host.recover_orphans(&store, serve.job_root); recovered != .Ok {
+	stranded: int
+	classifier_recovery := host.Status.Ok
+	if ctx.classifier != nil {
+		classifier_recovery = host.classifier_recover(&store, ctx.classifier.scope, classifier_lease_claim(&lease), &stranded)
+	}
+	if classifier_recovery != .Ok {
+		reason = job_status_text(classifier_recovery)
+	} else if _, recovered := host.recover_orphans(&store, serve.job_root); recovered != .Ok {
 		reason = job_status_text(recovered)
 	} else if !flowrun.darwin_arm(nil) {
 		reason = "cannot install signal handlers"
@@ -907,7 +863,10 @@ spec_serve_hosted :: proc(data: rawptr, work: ^[dynamic]Spec_Work) -> int {
 			}
 		}
 		// A signal is the normal end of the continuous form only.
-		if once && reason == "" && flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
+		if once && reason == "" {
+			if flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
+			else if stranded > 0 {reason = host.classifier_reason(.Indeterminate)}
+		}
 		// Joins the lanes while the lease is still held.
 		spec_matrix_close(matrix_state)
 		flowrun.darwin_disarm(nil)
@@ -946,9 +905,14 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	// before the lease is released.
 	matrix_state: Spec_Matrix
 	defer spec_matrix_close(&matrix_state)
+	classifier: Classifier_Config
 	if use_matrix {
 		// Before the store exists, so that a refusal writes nothing.
 		if reason := spec_matrix_config(&ctx, &matrix_state); reason != "" {return job_error(reason)}
+		if .Classifier in command.present {
+			if reason := classifier_configure(&ctx, &matrix_state, &classifier); reason != "" {return job_error(reason)}
+			ctx.classifier = &classifier
+		}
 	}
 
 	serve := Spec_Serve {
@@ -963,7 +927,7 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	if unmade != nil {return job_error(OUT_OF_MEMORY)}
 	// A one shot pass enumerates the catalog once for each workflow.
 	selections: Job_Selections
-	if once {
+	if once && ctx.classifier == nil {
 		selections.facts = make(map[string]Job_Fact, 16, context.temp_allocator)
 		serve.ctx.selections = &selections
 	}

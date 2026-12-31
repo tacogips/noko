@@ -153,6 +153,7 @@ Extension :: struct {
 
 @(private)
 EXTENSIONS := [?]Extension {
+	{CLASSIFIER_TABLE, "table", CLASSIFIER_DDL},
 	{"specialist_provider_cursors", "table", "CREATE TABLE specialist_provider_cursors (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL)"},
 	{"specialist_service_leases", "table", "CREATE TABLE specialist_service_leases (name TEXT PRIMARY KEY, holder TEXT, generation INTEGER NOT NULL, stale_after TEXT NOT NULL)"},
 	{"specialist_intake_metadata", "table", "CREATE TABLE specialist_intake_metadata (task_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, actor_id TEXT NOT NULL, room_id TEXT NOT NULL, thread_id TEXT NOT NULL, route TEXT NOT NULL, source_event_id TEXT NOT NULL)"},
@@ -194,7 +195,7 @@ extensions_missing :: proc(db: rawptr) -> (missing: Missing, status: Status) {
 			continue
 		}
 		if row.integers[0] != 1 || row.texts[1] != extension.kind {return {}, .Foreign_Store}
-		if extension.kind != "table" && row.texts[2] != string(extension.ddl) {return {}, .Foreign_Store}
+		if (extension.kind != "table" || extension.name == CLASSIFIER_TABLE) && row.texts[2] != string(extension.ddl) {return {}, .Foreign_Store}
 	}
 	return missing, .Ok
 }

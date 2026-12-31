@@ -53,6 +53,8 @@ settle_one :: proc(store: ^Store, task_id: string) -> (bool, Status) {
 	moved, moved_ok := execute(db, "UPDATE specialist_tasks SET state=?3,version=?4,event_at=?5 WHERE task_id=?1 AND version=?2",
 		task_id, task.version, sp.state_name(.Cancelled), next, stamp(time.now()))
 	if !released || !moved_ok || moved != 1 {return false, finish(db, .Store_Failed)}
+	_, classified := execute(db, "UPDATE specialist_classifications SET phase='cancelled',reason='' WHERE task_id=?1 AND phase IN ('pending','reserved')", task_id)
+	if !classified {return false, finish(db, .Store_Failed)}
 	status := finish(db, .Ok)
 	return status == .Ok, status
 }
