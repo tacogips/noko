@@ -50,6 +50,26 @@ def pair_mutations(run, *, event_files, bindings, fixture, peer, prediction, hel
     (writer_show,) = sender.all(33)
     change("no-complete-winner", winner, writer_show.begin, 7, 7)
 
+    (apply,) = sender.all(40)
+    (coordinates,) = sender.all(38)
+    change("wrong-apply-scope", winner, coordinates.begin, 3, 0)
+    change("wrong-approval-coordinate", winner, coordinates.begin, 9, coordinates.args[0] + 1)
+    authorization = next(event for event in sender.all(25) if event.begin.scope == apply.begin.op)
+    change("wrong-authorization-operation", winner, authorization.begin, 13, 21)
+    live = next(event for event in sender.all(27) if event.args == (2,))
+    change("inactive-liveness", winner, live.end, 7, 0)
+    (lease,) = sender.all(45)
+    change("rejected-account-lease", winner, lease.end, 7, 10)
+    fields = next(event for event in sender.all(37) if event.begin.scope == created.begin.op)
+    change("wrong-receipt-phase", winner, fields.begin, 10, 0)
+    for domain in (13, 14):
+        value = next(event for event in sender.all(21) if event.args == (domain,))
+        changed = bytes((value.begin.commitment[0] ^ 1,)) + value.begin.commitment[1:]
+        change(f"wrong-domain-{domain}", winner, value.begin, 15, changed)
+    freshness = sender.all(28)
+    locked, next_check = freshness[:2]
+    change("reversed-freshness-ticks", winner, next_check.end, 10, locked.data[1] - 1)
+
     receipt = fixture.records[RECEIPT]
     preview = fixture.records[PREVIEW]
     unrelated = (*receipt.commitments[:2], preview.commitments[2], *receipt.commitments[3:])
@@ -82,7 +102,8 @@ def pair_mutations(run, *, event_files, bindings, fixture, peer, prediction, hel
         (resolution,) = (event for event in reader.all(1) if event.args[0] == RESOLUTION)
         change("missing-resolution-read", observer, resolution.begin, 9, RECEIPT)
     if cause == "wrong-confirmation":
-        (opened,) = (event for event in reader.all(8) if event.args[1] == 0x01000104)
+        (clock,) = reader.all(24)
+        (opened,) = reader.within(clock, code=8, recursive=True)
         change("io-as-denial", observer, opened.end, 7, -1)
     if held_post_ack is not None:
         # Give the early reply an existing ticket and move the acknowledgement
