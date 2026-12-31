@@ -83,10 +83,12 @@ generation_to_election :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Generati
 @(private = "file")
 generation_to_ready :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Generation_Fixture) -> bool {
 	s := f.approval.session
+	selected := f.observed.cli
+	copy(selected.path[selected.path_len+1:], "app")
 	return generation_to_election(t, g, f) &&
 	       generation_expect(t, generation_election(g, s, &f.observed, .Elected), .Accepted) &&
 	       generation_expect(t, generation_startup_check(g, s, .Sibling, &f.observed), .Accepted) &&
-	       generation_expect(t, generation_sibling(g, s, &f.observed, &f.observed.cli, true), .Accepted)
+	       generation_expect(t, generation_sibling(g, s, &f.observed, &selected, true), .Accepted)
 }
 
 @(private = "file")

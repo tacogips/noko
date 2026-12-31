@@ -310,17 +310,22 @@ generation_status_difference :: proc(baseline, observed: ^Generation_Status) -> 
 @(private = "file")
 generation_path_valid :: proc(image: ^wh.Image) -> bool {
 	n := image.path_len
-	if n <= 1 || n >= len(image.path) || image.path[0] != '/' {return false}
-	for c, i in image.path {
-		if (i < n && c == 0) || (i >= n && c != 0) {return false}
+	if n <= 1 || n >= len(image.path) || image.path[0] != '/' || image.path[n] != 0 {return false}
+	for c in image.path[:n] {
+		if c == 0 {return false}
 	}
 	return true
 }
 
 @(private = "file")
 generation_image_fault :: proc(expected: ^Generation_Image, actual: ^wh.Image, cli: bool) -> Generation_Fault {
-	if !generation_path_valid(actual) || actual.path_len != expected.image.path_len ||
-	   actual.path != expected.image.path {return .CLI_Path if cli else .App_Path}
+	if !generation_path_valid(actual) || actual.path_len != expected.image.path_len {
+		return .CLI_Path if cli else .App_Path
+	}
+	// desktop_sibling shortens an existing app path in place. The bytes
+	// after its terminator are outside the resolved path.
+	n := actual.path_len
+	if string(actual.path[:n]) != string(expected.image.path[:n]) {return .CLI_Path if cli else .App_Path}
 	if actual.dev != expected.file.id.device || actual.ino != expected.file.id.inode {
 		return .CLI_Inode if cli else .App_Inode
 	}
