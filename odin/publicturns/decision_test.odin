@@ -213,7 +213,7 @@ fixture_response :: proc(model: string, dest: pt.Destination, scenario: Decision
  case .Error_Envelope:
   return fmt.tprintf(`{{"model":"%s","error":{{}},"answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  case .Reflection:
-  return fmt.tprintf(`{{"model":"%s","id":"\u006ffline-fixture-token","answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
+  return fmt.tprintf(`{{"model":"%s","id":"\u006fffline-fixture-token","answers":{{"answer":{{"type":"noul","noul":0.8}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  case .Refusal:
   return fmt.tprintf(`{{"model":"%s","answers":{{"answer":{{"type":"refusal"}}}},"usage":{{"input_tokens":10,"output_tokens":5}}}}`, model)
  case .No_Usage:
