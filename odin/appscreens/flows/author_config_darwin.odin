@@ -19,6 +19,7 @@ import mstore "../../modelconfig/store"
 import catalog "../../modelcatalog"
 import pv "../../providers"
 import store "../../providers/store"
+import wh "../../webhost"
 import da "../../webhost/draftagent"
 import we "../../webeditor"
 
@@ -89,7 +90,8 @@ author_config :: proc(home: string, profile: ^Author_Profile) -> (Author_Route, 
 	}
 	data: [8193]u8
 	st, after: posix.stat_t
-	admitted := posix.fstat(fd, &st) == .OK &&
+	admitted := wh.author_private_descriptor(root) && wh.author_private_descriptor(i32(fd)) &&
+		posix.fstat(fd, &st) == .OK &&
 		u32(transmute(posix._mode_t)st.st_mode) == 0o100600 &&
 		st.st_uid == posix.geteuid() && st.st_nlink == 1 && st.st_size > 0 && st.st_size < len(data)
 	total := 0

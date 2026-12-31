@@ -383,3 +383,8 @@ author_reopen_copy :: proc(s: ^Author_Session) -> we.Status {
 	   we.source_revision(e.grant.profile, source, c.record.base) != pin.source_revision {return .Conflict}
 	return .Ok
 }
+
+// The app uses the editor's ACL check for its independently owned route grant.
+author_private_descriptor :: proc(fd: i32) -> bool {
+	return fd >= 0 && no_grants(fd)
+}
