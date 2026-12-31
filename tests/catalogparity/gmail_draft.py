@@ -67,7 +67,11 @@ class Scenario(gmail.Case):
     def __init__(self, peers, binary, tester, name):
         super().__init__(peers, name)
         self.tester = tester
-        self.job = catalog.Job(self.dir, "gmail", str(binary), str(tester), name)
+        self.job = None
+        self.binary = binary
+
+    def prepare(self):
+        self.job = catalog.Job(self.dir, "gmail", str(self.binary), str(self.tester), self.name)
         self.home = Path(self.job.env["HOME"])
         base = self.home / ".noko"
         base.mkdir(mode=0o700)
@@ -85,7 +89,8 @@ class Scenario(gmail.Case):
         try:
             super().close()
         finally:
-            self.job.close()
+            if self.job is not None:
+                self.job.close()
 
     def seed(self, scopes=SCOPES, expiry=None):
         self.put(account=ACCOUNT, scopes=scopes, expires_at=expiry)
@@ -432,6 +437,7 @@ def main():
     for name, check in cases.items():
         case = Scenario(peers, binary, tester, name)
         try:
+            case.prepare()
             check(case)
             print(f"passed {name}", flush=True)
         finally:

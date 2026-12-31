@@ -161,6 +161,16 @@ gmail_draft_refresh_live :: proc(ctx: rawptr) -> bool {
 }
 
 @(private)
+gmail_draft_record_live :: proc(guard: ^Gmail_Draft_Guard) -> bool {
+	key: intent.Key
+	defer mem.zero_explicit(&key, size_of(key))
+	record: intent.Plan
+	return intent.linked(guard.store.app, guard.store.dir) && intent.key_at(guard.store.dir, false, &key) &&
+	       intent.equal(intent.Digest(key), intent.Digest(guard.key^)) &&
+	       intent.load(guard.store.dir, guard.plan.id, &key, &record) && record == guard.plan^
+}
+
+@(private)
 gmail_draft_send_live :: proc(ctx: rawptr) -> bool {
 	g := (^Gmail_Draft_Guard)(ctx)
 	return gmail_draft_current(g) && intent.dispatch_matches(g.store.dir, g.plan, g.key, g.physical) &&
@@ -223,11 +233,12 @@ gmail_draft_dispatch :: proc(work: ^rh.Native_Gmail_Work, tokens, mail: ^transpo
 	defer auth.lease_destroy(&lease)
 	guard.lease = &lease
 	if !gmail_workflow_lease_live(&bounded, &lease) {return {}, .Stopped}
+	if !gmail_draft_record_live(&guard) {return {}, .Refused}
 	if !intent.consume(store.dir, &plan, &key, physical, body, gmail_workflow_now(nil)) ||
 	   !gmail_draft_send_live(&guard) {return {}, .Lost}
 	env := gmail.Env{client = mail, cancel = (^transport.Cancel)(work.cancel), bearer = lease.access}
 	reply := gmailwrite.send_reviewed(&env, body, {work.deadline, {&guard, gmail_draft_send_live}})
-	if reply.outcome == .Uncertain || !intent.linked(store.app, store.dir) ||
+	if reply.outcome == .Uncertain || !gmail_draft_record_live(&guard) ||
 	   !gmail_workflow_lease_live(work, &lease) {return {}, .Lost}
 	status := intent.Status.Created if reply.outcome == .Created else intent.Status.Rejected
 	if !intent.finish(store.dir, &plan, &key, physical, status, string(reply.id[:reply.length])) ||
