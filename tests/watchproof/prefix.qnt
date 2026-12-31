@@ -8,8 +8,8 @@ module prefix {
 
   pure val noKey: Key = { serial: 0, item: -1, attempt: 0 }
   pure val sourceKey: Key = { serial: 1, item: -1, attempt: 1 }
-  pure def workerKey(item: int, attempt: int): Key =
-    { serial: item + 2, item: item, attempt: attempt }
+  pure def workerKey(ordinal: int, attempt: int): Key =
+    { serial: ordinal + 2, item: ordinal, attempt: attempt }
   pure def row(kind: str, key: Key, sample: int): Row =
     { kind: kind, key: key, issuedCount: 0, epoch: 0, engineId: 0,
       route: 0, sample: sample, session: 0, teardown: false, usageId: 0,

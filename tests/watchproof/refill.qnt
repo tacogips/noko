@@ -33,7 +33,7 @@ module refill {
       activeUnits: 0, retiredUnits: 0, overflow: false, suffix: Set() }
 
   action init = all { s' = fresh, inp' = blank("init", 0) }
-  action put(x: State, input: Input): bool = all { s' = x, inp' = input }
+  action publishStep(x: State, input: Input): bool = all { s' = x, inp' = input }
   pure def reserve(x: State, e: Row): State =
     { ...x, head: selectCandidate(x.head, e, "candidate", true), status: "Prepared", reason: "None" }
   pure def settleRow(kind: str, t: Slot, at: int, cost: str, units: int): Row =
@@ -53,10 +53,10 @@ module refill {
   pure def joinKey(x: State): Key = { serial: x.size + 2, item: -2, attempt: 1 }
   pure def nextSlot(x: State): int = if (x.slots[0].phase == "empty") 0 else 1
 
-  action configure(lane: str, mode: str, size: int, width: int, limit: int): bool = all {
+  action configure(lane: str, mode: str, rowCount: int, width: int, limit: int): bool = all {
     s.lane == "none",
-    put({ ...s, lane: lane, mode: mode, size: size, width: width, limit: limit },
-      { ...blank("configure", 0), mode: mode, lane: lane, width: width, size: size, limit: limit })
+    publishStep({ ...s, lane: lane, mode: mode, size: rowCount, width: width, limit: limit },
+      { ...blank("configure", 0), mode: mode, lane: lane, width: width, size: rowCount, limit: limit })
   }
 
   action source(op: str, at: int): bool = {
@@ -71,7 +71,7 @@ module refill {
       s.lane != "none", s.term == "None",
       (op == "Reserve" and s.source == "empty") or
         (op == "Dispatch" and s.source == "reserved") or (op == "Complete" and s.source == "dispatched"),
-      put(x, { ...blank(op, at), key: sourceKey })
+      publishStep(x, { ...blank(op, at), key: sourceKey })
     }
   }
 
@@ -96,7 +96,7 @@ module refill {
       }
     all {
       s.term == "None", s.source == "done", s.next < s.size,
-      put(x, { ...blank("Reserve", at), slot: idx, key: key })
+      publishStep(x, { ...blank("Reserve", at), slot: idx, key: key })
     }
   }
 
@@ -109,7 +109,7 @@ module refill {
     all {
       s.term == "None",
       (op == "Dispatch" and t.phase == "reserved") or (op == "Start" and t.phase == "dispatched"),
-      put({ ...q, slots: s.slots.replaceAt(idx, { ...t, epoch: epoch,
+      publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, epoch: epoch,
         phase: if (start) "started" else "dispatched", engineId: if (start) e.engineId else t.engineId }),
         launched: s.launched + (if (start) 1 else 0), pending: s.pending + (if (start) 1 else 0) },
         { ...blank(op, at), key: t.key, slot: idx })
@@ -158,7 +158,7 @@ module refill {
       s.term == "None",
       t.phase == "started",
       countKey(s.head, "Nudge", t.key) == countKey(s.head, "Nudge_Result", t.key),
-      put(x, { ...blank("Complete", at), slot: idx, key: t.key, value: units, cost: cost,
+      publishStep(x, { ...blank("Complete", at), slot: idx, key: t.key, value: units, cost: cost,
         route: e.route, session: e.session, teardown: e.teardown, engineId: e.engineId, tamper: tamper })
     }
   }
@@ -174,7 +174,7 @@ module refill {
       else stop(s, "Step_Limit", at)
     all {
       s.term == "None", s.head.n == 0, s.slots[idx].phase == "started",
-      put({ ...x, reason: verdict, slots: x.slots.replaceAt(idx,
+      publishStep({ ...x, reason: verdict, slots: x.slots.replaceAt(idx,
         { ...t, engineId: t.engineId + (if (verdict == "Applied") 1 else 0) }) },
         { ...blank("Tick", at), slot: idx, key: t.key, mode: "Nudge" })
     }
@@ -187,7 +187,7 @@ module refill {
     all {
       s.term == "None", s.slots[idx].phase == "started",
       countKey(s.head, "Nudge", t.key) == 1, countKey(s.head, "Nudge_Result", t.key) == 0,
-      put({ ...q, slots: s.slots.replaceAt(idx, { ...t, engineId: e.engineId }) },
+      publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, engineId: e.engineId }) },
         { ...blank("Nudge_Result", at), slot: idx, key: t.key, mode: "Delivered" })
     }
   }
@@ -198,7 +198,7 @@ module refill {
     all {
       s.term == "None", s.slots[idx].phase == "started",
       t.key.attempt == 1,
-      put({ ...q, slots: s.slots.replaceAt(idx, { ...t, phase: mode, engineId: t.engineId + 1 }) },
+      publishStep({ ...q, slots: s.slots.replaceAt(idx, { ...t, phase: mode, engineId: t.engineId + 1 }) },
         { ...blank("Tick", at), slot: idx, key: t.key, mode: mode })
     }
   }
@@ -218,7 +218,7 @@ module refill {
       s.term == "None",
       t.phase == "Rerun" or t.phase == "Handover", fits(t.lineUnits, unitsIn(e)),
       pairMatches(e, pairedUsage(e, "none")),
-      put({ ...x, reason: verdict },
+      publishStep({ ...x, reason: verdict },
         { ...blank("Stop_Confirmed", at), slot: idx, key: t.key, mode: t.phase, cost: cost, value: units,
           route: e.route, session: e.session, teardown: e.teardown, engineId: e.engineId })
     }
@@ -238,13 +238,13 @@ module refill {
       }
     all {
       s.source == "done", s.term == "None",
-      put(x, { ...blank("Join", at), key: key })
+      publishStep(x, { ...blank("Join", at), key: key })
     }
   }
 
   action cancel(at: int): bool = all {
     s.term == "None", s.source == "done",
-    put(stop(s, "Cancelled", at), blank("Cancel", at))
+    publishStep(stop(s, "Cancelled", at), blank("Cancel", at))
   }
 
   pure def historySum(h: Head): int = h.rows.foldl(0, (a, e) => a + unitsIn(e))
@@ -272,7 +272,7 @@ module refill {
     val q = replay(s)
     all {
       s.reopens < 2, live(s) == 0,
-      put({ ...q, reopens: s.reopens + 1, status: "Reopened", reason: "None" }, blank("Reopen", at))
+      publishStep({ ...q, reopens: s.reopens + 1, status: "Reopened", reason: "None" }, blank("Reopen", at))
     }
   }
 
@@ -284,11 +284,11 @@ module refill {
       else { ...s, status: "Conflict", reason: "Usage_Conflict" }
     all {
       countKey(s.head, "Start", key) == 1,
-      put(x, { ...blank(op, at), key: key, engineId: id, value: units, cost: "reported" })
+      publishStep(x, { ...blank(op, at), key: key, engineId: id, value: units, cost: "reported" })
     }
   }
 
-  action idle: bool = put(s, blank("Stutter", 0))
+  action idle: bool = publishStep(s, blank("Stutter", 0))
 
   def safe = and {
     account(s.head, s.limit, s.cap),
@@ -459,7 +459,7 @@ module refill {
     all {
       s.term == "Cancelled", t.phase == "started", s.dropped.contains(t.key.item),
       s.suffix.size() == 0 or s.suffix.contains(t.key),
-      put(x, { ...blank("Frozen_Usage", at), key: t.key, slot: idx, engineId: t.engineId + 2,
+      publishStep(x, { ...blank("Frozen_Usage", at), key: t.key, slot: idx, engineId: t.engineId + 2,
         route: 1, session: 1, teardown: true, cost: "reported", value: 7 })
     }
   }
@@ -483,8 +483,8 @@ module refill {
     all { s.lane != "none", idle },
   }
 
-  action begin(lane: str, mode: str, size: int, width: int, limit: int): bool =
-    init.expect(safe).then(configure(lane, mode, size, width, limit).expect(safe))
+  action begin(lane: str, mode: str, rowCount: int, width: int, limit: int): bool =
+    init.expect(safe).then(configure(lane, mode, rowCount, width, limit).expect(safe))
   action seed = source("Reserve", 1).expect(safe).then(source("Dispatch", 2).expect(safe))
     .then(source("Complete", 3).expect(safe))
   action first = issue(4).expect(safe).then(worker("Dispatch", 0, 5).expect(safe))

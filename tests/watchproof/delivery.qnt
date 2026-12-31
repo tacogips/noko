@@ -51,7 +51,7 @@ module delivery {
     nextMode: "None" }
 
   action init = all { s' = fresh, inp' = input("init", 0) }
-  action put(x: State, i: Input): bool = all { s' = x, inp' = i }
+  action publishStep(x: State, i: Input): bool = all { s' = x, inp' = i }
   pure def sample(x: State, now: int): State = { ...x, now: now,
     remainingRun: left(now, x.runEnd), remainingStep: left(now, x.stepEnd),
     status: "Idle", reason: "None", effect: "None" }
@@ -78,7 +78,7 @@ module delivery {
 
   action configure(lane: str, clipped: bool): bool = all {
     s.lane == "none",
-    put({ ...s, lane: lane, clipped: clipped },
+    publishStep({ ...s, lane: lane, clipped: clipped },
       { ...input("configure", 0), lane: lane, clipped: clipped })
   }
 
@@ -91,18 +91,18 @@ module delivery {
       s.lane != "none", s.term == "None",
       (op == "Reserve" and s.source == "empty") or
         (op == "Dispatch" and s.source == "reserved") or (op == "Complete" and s.source == "dispatched"),
-      put({ ...q, source: if (op == "Reserve") "reserved"
+      publishStep({ ...q, source: if (op == "Reserve") "reserved"
         else if (op == "Dispatch") "dispatched" else "done" },
         { ...input(op, at), key: sourceKey })
     }
   }
 
-  action reserveAgent(idx: int, item: int, at: int): bool = {
-    val key = workerKey(item, 1)
+  action reserveAgent(idx: int, ordinal: int, at: int): bool = {
+    val key = workerKey(ordinal, 1)
     val t = { ...emptySlot(idx), key: key, owner: s.owner, phase: "reserved" }
     all {
-      s.term == "None", s.source == "done", s.slots[idx].phase == "empty", s.head.i == item + 1,
-      put(putSlot(record(sample(s, at), reserveRow(key, at)), t),
+      s.term == "None", s.source == "done", s.slots[idx].phase == "empty", s.head.i == ordinal + 1,
+      publishStep(putSlot(record(sample(s, at), reserveRow(key, at)), t),
         { ...input("Reserve", at), slot: idx, key: key })
     }
   }
@@ -116,7 +116,7 @@ module delivery {
         { ...t, phase: "dispatched", epoch: epoch, claim: at })
     all {
       s.term == "None", t.phase == "reserved",
-      put(x, { ...bound("Dispatch", s, t, at), grant: grant })
+      publishStep(x, { ...bound("Dispatch", s, t, at), grant: grant })
     }
   }
 
@@ -134,7 +134,7 @@ module delivery {
     } else noAuthority(q, if (t.right == "spent") "Spent" else "Receipt")
     all {
       s.term == "None", t.phase == "dispatched",
-      put(x, { ...bound("Consume_Dispatch", s, t, at), outcome: mode })
+      publishStep(x, { ...bound("Consume_Dispatch", s, t, at), outcome: mode })
     }
   }
 
@@ -146,7 +146,7 @@ module delivery {
       { ...t, phase: "started", start: at, engineSeq: 1, progress: at, heartbeat: at })
     all {
       s.term == "None", t.phase == "dispatched", t.right == "spent",
-      put(if (idx == 0) { ...x, nextTick: addMs(at, checkMs), delay: checkMs } else x,
+      publishStep(if (idx == 0) { ...x, nextTick: addMs(at, checkMs), delay: checkMs } else x,
         bound("Start", s, t, at))
     }
   }
@@ -157,7 +157,7 @@ module delivery {
     val q = record(sample(s, at), row("Recover", key, at))
     all {
       s.term == "None", t.phase == "reserved", s.reopens == 0,
-      put(putSlot({ ...q, owner: s.owner + 1, grant: s.grant + 1, reopens: 1 },
+      publishStep(putSlot({ ...q, owner: s.owner + 1, grant: s.grant + 1, reopens: 1 },
         { ...t, key: key, owner: s.owner + 1, epoch: q.head.rev }), bound("Recover", s, t, at))
     }
   }
@@ -169,7 +169,7 @@ module delivery {
     val x = record(sample(s, at), e)
     all {
       s.term == "None", t.phase == "started", idx != 0 or s.pending == 0,
-      put(putSlot({ ...x, units: s.units + idx, oldA: if (idx == 0) t else s.oldA },
+      publishStep(putSlot({ ...x, units: s.units + idx, oldA: if (idx == 0) t else s.oldA },
         emptySlot(idx)), bound("Complete", s, t, at))
     }
   }
@@ -182,19 +182,19 @@ module delivery {
     else if (i.op == "Heartbeat") "Liveness"
     else "Progress"
 
-  action ingress(op: str, at: int, variant: str): bool = {
+  action ingress(op: str, at: int, messageKind: str): bool = {
     val t = s.slots[0]
     val base = { ...bound(op, s, t, at), seq: t.producer + 1 }
-    val i = if (variant == "old_stamp") { ...base, owner: s.oldA.owner, epoch: s.oldA.epoch,
+    val i = if (messageKind == "old_stamp") { ...base, owner: s.oldA.owner, epoch: s.oldA.epoch,
       key: s.oldA.key, binding: s.oldA.binding, token: s.oldA.token }
-      else if (variant == "old_key") { ...base, key: s.oldA.key }
-      else if (variant == "old_generation") { ...base, binding: s.oldA.binding }
-      else if (variant == "duplicate") { ...base, seq: t.producer }
-      else if (variant == "gap" or variant == "collection_gap") { ...base, seq: t.producer + 2 }
+      else if (messageKind == "old_key") { ...base, key: s.oldA.key }
+      else if (messageKind == "old_generation") { ...base, binding: s.oldA.binding }
+      else if (messageKind == "duplicate") { ...base, seq: t.producer }
+      else if (messageKind == "gap" or messageKind == "collection_gap") { ...base, seq: t.producer + 2 }
       else base
     val verdict = ingressDecision(t, i)
     val q = sample(s, at)
-    val x = if (variant == "collection_gap" and i.seq > t.collected + 1)
+    val x = if (messageKind == "collection_gap" and i.seq > t.collected + 1)
       freeze({ ...q, evidence: false }, "Ambiguous")
       else if (verdict == "Liveness") {
         val e = { ...row("Heartbeat", t.key, at), epoch: t.epoch, engineId: t.engineSeq + 1 }
@@ -206,7 +206,7 @@ module delivery {
       else { ...q, status: verdict }
     all {
       s.term == "None", t.phase == "started", at >= s.now,
-      put(x, { ...i, missing: variant })
+      publishStep(x, { ...i, missing: messageKind })
     }
   }
 
@@ -218,7 +218,7 @@ module delivery {
     all {
       s.term == "None", t.phase == "started", t.collected < t.producer, at > t.progress, at >= s.now,
       s.result == "None" or t.producer <= s.watermark,
-      put({ ...q, nudge: if (s.nudge == "None") "None" else "Answered",
+      publishStep({ ...q, nudge: if (s.nudge == "None") "None" else "Answered",
         nextTick: addMs(at, checkMs), delay: checkMs }, { ...bound("Progress", s, t, at), seq: t.producer })
     }
   }
@@ -258,7 +258,7 @@ module delivery {
     all {
       s.term == "None", t.phase == "started", s.cursor,
       at >= s.now or s.lane == "Clock",
-      put(tick(s, t, i), i)
+      publishStep(tick(s, t, i), i)
     }
   }
 
@@ -269,7 +269,7 @@ module delivery {
     val x = if (selectedCandidate) claimNudge(q, t) else q
     all {
       s.term == "None", s.provisional != "none", at >= s.now,
-      put({ ...x, cursor: ack and selectedCandidate, lostAck: not(ack), stagedDigest: digest,
+      publishStep({ ...x, cursor: ack and selectedCandidate, lostAck: not(ack), stagedDigest: digest,
         provisional: "none", effect: if (ack and selectedCandidate) "Send_Nudge" else "None",
         status: if (ack and selectedCandidate) "Applied" else "Unknown" },
         { ...bound("Select", s, t, at), digest: digest, outcome: if (ack) "ack" else "lost_ack" })
@@ -281,7 +281,7 @@ module delivery {
       (if (digest == "candidate") s.head.rev == s.stagedRev else s.head.rev + 1 == s.stagedRev)
     all {
       s.readCount < 2, s.stagedRev > 0,
-      put({ ...sample(s, at), readCount: if (same) s.readCount + 1 else 0,
+      publishStep({ ...sample(s, at), readCount: if (same) s.readCount + 1 else 0,
         status: if (same) "Observed" else "Unknown" },
         { ...input("Read_Head", at), digest: digest })
     }
@@ -301,7 +301,7 @@ module delivery {
       else q
     all {
       s.reopens < 2, not(s.lostAck) or s.readCount == 2,
-      put({ ...x, status: "Reopened" },
+      publishStep({ ...x, status: "Reopened" },
         { ...input("Reopen", at), lost: lost, cancelled: cancelled,
           digest: if (s.pending > 0) "candidate" else "previous" })
     }
@@ -317,7 +317,7 @@ module delivery {
       else { ...q, mailbox: "Published", status: "Applied", effect: "Publish" }
     all {
       s.term == "None", s.pending == 1, s.mailbox == "Empty", s.effect == "Send_Nudge",
-      put(x, { ...bound("Publish", s, t, at), outcome: mode, cancelled: mode == "cancel" })
+      publishStep(x, { ...bound("Publish", s, t, at), outcome: mode, cancelled: mode == "cancel" })
     }
   }
 
@@ -327,7 +327,7 @@ module delivery {
     val q = sample(s, at)
     all {
       s.term == "None", s.pending > 0, s.mailbox != "Empty", at >= s.now,
-      put(if (can) { ...q, mailbox: "Taken", takes: s.takes.union(Set(t.key)), takeCount: s.takeCount + 1,
+      publishStep(if (can) { ...q, mailbox: "Taken", takes: s.takes.union(Set(t.key)), takeCount: s.takeCount + 1,
         effect: "Take", status: "Applied" } else noAuthority(q, "Command"),
         { ...bound("Take", s, t, at), binding: if (mode == "matching") t.binding else 0 })
     }
@@ -343,7 +343,7 @@ module delivery {
         i.binding == t.binding and i.ordinal == s.pending)
       { ...q, result: outcome, watermark: i.seq, status: "Applied" }
       else noAuthority(q, "Callback")
-    all { s.term == "None", at >= s.now, put(x, i) }
+    all { s.term == "None", at >= s.now, publishStep(x, i) }
   }
 
   action result(at: int, timeout: bool): bool = {
@@ -363,7 +363,7 @@ module delivery {
     all {
       s.term == "None", at >= s.now, s.pending > 0, s.mailbox != "Empty", t.collected == t.producer,
       (timeout and at >= s.due) or (not(timeout) and s.result != "None" and t.collected >= s.watermark),
-      put(x, { ...bound("Nudge_Result", s, t, at), outcome: if (timeout) "timeout" else outcome })
+      publishStep(x, { ...bound("Nudge_Result", s, t, at), outcome: if (timeout) "timeout" else outcome })
     }
   }
 
@@ -416,13 +416,13 @@ module delivery {
         owner: s.owner, phase: "reserved" })
     all {
       s.term == "None", t.phase == "stopping", s.status != "Denied", selectedAt >= at,
-      put(x, { ...i, selectedAt: selectedAt, outcome: tamper })
+      publishStep(x, { ...i, selectedAt: selectedAt, outcome: tamper })
     }
   }
 
   action orphan(at: int): bool = all {
     s.term == "None", s.provisional == "candidate",
-    put({ ...noAuthority(sample(s, at), "Orphan"), provisional: "none" },
+    publishStep({ ...noAuthority(sample(s, at), "Orphan"), provisional: "none" },
       { ...input("Select", at), digest: "unrelated" })
   }
 
@@ -436,7 +436,7 @@ module delivery {
       else { ...q, suffix: s.suffix.union(Set(t.key)), units: s.units + 7, status: "Accounted" }
     all {
       s.term != "None", s.outstanding.contains(t.key),
-      put(x, { ...i, outcome: mode, costUnits: 7 })
+      publishStep(x, { ...i, outcome: mode, costUnits: 7 })
     }
   }
 
@@ -455,11 +455,11 @@ module delivery {
       else "Unknown"
     all {
       s.term == "None", s.slots[0].phase == "started",
-      put({ ...sample(s, at), status: mappedOutcome(i.outcome), reason: effects }, i)
+      publishStep({ ...sample(s, at), status: mappedOutcome(i.outcome), reason: effects }, i)
     }
   }
 
-  action idle = put(s, input("Stutter", 0))
+  action idle = publishStep(s, input("Stutter", 0))
   pure def hasAuthority(x: State, t: Slot): bool =
     x.head.rows.foldl(false, (ok, e) => ok or
       (e.kind == "Dispatch" and e.key == t.key and e.epoch == t.epoch)) and t.owner == x.owner
