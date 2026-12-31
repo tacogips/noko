@@ -690,7 +690,11 @@ derive_paths :: proc(s: ^Session) -> bool {
 	s.input = {
 		grant = s.projection.grant, authority = &s.projection.authority, stage = &s.inspected,
 		source = &s.expected, policy = &s.projection.policy, signing_text = s.projection.signing_text,
-		asset = s.projection.asset, paths = {paths[0], paths[1], paths[2], paths[3], paths[4], paths[5]},
+		asset = s.projection.asset,
+		paths = {
+			source = paths[0], app = paths[1], dmg = paths[2], zip = paths[3],
+			entitlements = paths[4], mountpoint = paths[5],
+		},
 		allocator = s.allocator,
 	}
 	return true
@@ -1642,6 +1646,23 @@ private_copy_wire_projection_parts :: proc(t: ^testing.T) {
 		_, err := n.approval_decode(n.Approval_Open, buf[:size])
 		testing.expect_value(t, err, .Bounds if size > 1048576 else .Record)
 	}
+
+	s: Session
+	s.roots[4].path = "/offline fixture/release parent"
+	s.attempt = {0 = 0x12, 15 = 0xab}
+	s.projection.grant.nonce = {0 = 0x34, 15 = 0xcd}
+	s.projection.asset = "noko-app-2.4.7-rc.3+offline-darwin-arm64.dmg"
+	s.inspected.members[0] = {name = "Contents/Info.plist", kind = .Plist, length = 32}
+	if !testing.expect(t, derive_paths(&s)) do return
+
+	candidate :: "/offline fixture/release parent/candidate-120000000000000000000000000000ab"
+	work :: "/offline fixture/release parent/work-340000000000000000000000000000cd"
+	testing.expect_value(t, s.input.paths.source, candidate + "/SOURCE")
+	testing.expect_value(t, s.input.paths.app, candidate + "/SOURCE/Noko.app")
+	testing.expect_value(t, s.input.paths.dmg, candidate + "/noko-app-2.4.7-rc.3+offline-darwin-arm64.dmg")
+	testing.expect_value(t, s.input.paths.zip, work + "/archive.zip")
+	testing.expect_value(t, s.input.paths.entitlements, work + "/empty.plist")
+	testing.expect_value(t, s.input.paths.mountpoint, work + "/mount")
 }
 
 @(test)
