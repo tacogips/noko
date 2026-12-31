@@ -20,6 +20,10 @@ TOKEN = "wrike-fixture-bearer"
 DROP = object()
 
 
+class OversizedBody(bytes):
+    """The client may refuse this response after reading Content-Length."""
+
+
 def private(path, data):
     path.write_bytes(data)
     path.chmod(0o600)
@@ -115,7 +119,12 @@ class Peer:
                     self.send_header("Content-Length", str(len(payload)))
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    self.wfile.write(payload)
+                    try:
+                        self.wfile.write(payload)
+                    except (BrokenPipeError, ConnectionResetError):
+                        if not isinstance(payload, OversizedBody):
+                            raise
+                        self.close_connection = True
                 except Exception as error:
                     with owner.lock:
                         owner.errors.append(error)

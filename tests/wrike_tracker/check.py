@@ -23,7 +23,7 @@ if sys.flags.optimize:
     raise SystemExit("Assertions are required for Wrike tracker acceptance")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "wrike"))
-from peer import DROP, HOST, TENANT, TOKEN, Peer, entry, fixture, private, row  # noqa: E402
+from peer import DROP, HOST, TENANT, TOKEN, OversizedBody, Peer, entry, fixture, private, row  # noqa: E402
 
 
 FOLDER = "tracking-folder"
@@ -80,7 +80,7 @@ class Wrike:
             elif self.read_mode == "ambiguous" and rows:
                 rows = [self.task, dict(self.task, id="other-remote")]
             elif self.read_mode == "oversize":
-                return 200, b" " * (1024 * 1024 + 1)
+                return 200, OversizedBody(b" " * (1024 * 1024 + 1))
             elif self.read_mode == "exact-cap":
                 data = json.dumps({"data": rows}).encode()
                 return 200, data + b" " * (1024 * 1024 - len(data))
