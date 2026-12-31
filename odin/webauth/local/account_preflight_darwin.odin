@@ -39,12 +39,11 @@ ACCOUNT_DEPTH_CAP :: 64 // including /
 @(private)
 ACCOUNT_ACL_EXTENDED :: 0x100
 
-@(private)
+// Webhost compares its pinned home walk with the account root walk.
 Account_Pin :: struct {
 	device, inode: u64,
 }
 
-@(private)
 Account_Chain :: struct {
 	count: int,
 	ids:   [ACCOUNT_DEPTH_CAP]Account_Pin,
