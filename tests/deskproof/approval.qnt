@@ -90,7 +90,8 @@ module approval {
     s.physical, s.outer, s.held,
     s' = s,
     dispatched' = true,
-    last' = event(kind, s.grant, "conflict", s.now, "Busy").with("actor", "Competitor"),
+    last' = event(kind, s.grant, "conflict", s.now, "Busy")
+      .with("actor", "Competitor").with("primary", "Busy"),
   }
 
   action outerRelease: bool = all {
@@ -188,7 +189,7 @@ module approval {
       dispatched' = true,
       last' = event("effect", g, fault, time, if (ok) "Applied" else result)
         .with("primary", if (ok) "None" else if (result == "Unauthorized") "Authority" else result)
-        .with("publication", if (ok) "In_Progress" else "Recovery_Required"),
+        .with("publication", "Recovery_Required"),
     }
   }
 

@@ -198,7 +198,7 @@ module overlap {
     all {
       c == base, frozen == 0,
       c' = c, frozen' = frozen, fullSeen' = fullSeen, raceSeen' = raceSeen,
-    lockedWriter' = lockedWriter, frozenAdmission' = frozenAdmission,
+      lockedWriter' = lockedWriter, frozenAdmission' = frozenAdmission,
       last' = ev("probe", k, precedence, ctx, query(ctx, "Run", mode, want, ctx.nextId, 0), false),
     }
   }
