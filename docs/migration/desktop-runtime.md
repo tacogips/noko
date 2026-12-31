@@ -401,9 +401,10 @@ caller. Keep ordinary callers on their current decision.
   session and both selected digests. Refuse foreign, retired or unjournaled
   targets. Coalesce repeated desktop clicks while pending. Retain the CLI
   Signal repair of an accepted marker, first reason and Settled refusal.
-  Requested is provisional. On reconnect compare pinned_observe and the
-  committed terminal receipt under the same target before settling an active
-  projection. A completed winner remains completed. Keep unknown results
+  Explicit desktop Stop acknowledges a checked marker while the run owner
+  holds the journal lock. Requested is provisional. On reconnect compare
+  pinned_observe and the committed terminal receipt under the same target
+  before settling an active projection. A completed winner remains completed. Keep unknown results
   indeterminate. A process that died before journal creation may leave a
   reservation. Release only with exclusive proof of its exited owner,
   exact reservation and definitive journal absence, otherwise retain and

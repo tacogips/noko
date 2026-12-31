@@ -46,7 +46,7 @@ Desktop_Fixture :: struct {
 	paths: [16][4096]u8,
 	path_count: int,
 	count, next: int,
-	refuse_panel: int,
+	refuse_panel, refuse_stop_panel: int,
 	bad: bool,
 	outcome: app.Outcome,
 }
@@ -81,7 +81,7 @@ desktop_prompt :: proc(f: ^Desktop_Fixture, kind: Prompt_Kind, title, text: stri
 		f.bad = true
 		return "", false
 	}
-	if kind == .Panel && f.next == f.refuse_panel {return "", false}
+	if kind == .Panel && (f.next == f.refuse_panel || f.next == f.refuse_stop_panel) {return "", false}
 	if kind == .Panel && title == "Configured agents and models" {
 		return desktop_model_answer(f, p.answer, text, a)
 	}
@@ -140,6 +140,9 @@ desktop_body :: proc(s: ^kit.Session, d: ^kit.Desktop_Session) -> int {
 	desk := shell.Desk{
 		user = f, config = config, pump = proc(_: rawptr, _: int) -> bool {return true},
 		author_panel = proc(user: rawptr, p: shell.Author_Panel, a: mem.Allocator) -> (string, bool) {
+			if p.title == "Stop this session" {
+				return desktop_prompt((^Desktop_Fixture)(user), .Panel, p.title, p.message, a)
+			}
 			return desktop_prompt((^Desktop_Fixture)(user), .Panel, p.title, p.text, a)
 		},
 		choose_file = proc(user: rawptr, purpose: shell.File_Purpose, a: mem.Allocator) -> (string, bool) {
@@ -294,7 +297,9 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 	desktop_add(f, {.Definition, "", "", definition})
 	desktop_add(f, {.Definition, "", "", definition})
 	desktop_agent_review(f, "c", "Run concurrently", false)
-	desktop_add(f, {.Panel, "Stop this session", "", ""})
+	desktop_add(f, {.Panel, "Stop this session", "Request stop for session 1?", ""})
+	f.refuse_stop_panel = f.count
+	desktop_add(f, {.Panel, "Stop this session", "Request stop for session 1?", ""})
 	if !desktop_withhold(sh, d, f) {return fail("Settings did not retire the declined instance offer")}
 	if !desktop_action(sh, f, "Run with agent", .Committed) {return fail("legacy instance preview refused")}
 	legacy := jobs.offer_snapshot(d.table, app.desktop_observe(&d.runtime))
@@ -368,7 +373,17 @@ desktop_overlap :: proc(sh: ^shell.Shell, d: ^kit.Desktop_Session, f: ^Desktop_F
 		return fail("all three exact running sessions were not published before stop")
 	}
 	if !desktop_click(sh, "Older") || !desktop_click(sh, "Older") ||
-	   !desktop_action(sh, f, "Stop this session", .Requested) || f.outcome.desktop.run != a.outcome.run {
+	   !desktop_click(sh, "Stop this session") || f.bad || f.next != f.refuse_stop_panel ||
+	   !desktop_sessions_held(d, {a, b, c}) {
+		return fail("declining the exact older session stop changed the running cohort")
+	}
+	if !desktop_action(sh, f, "Stop this session", .Requested) || f.outcome.desktop.run != a.outcome.run ||
+	   f.outcome.desktop.key.verb != instances_screen.DESKTOP_STOP_SESSION ||
+	   f.outcome.desktop.key.target != 3 || f.outcome.desktop.key.expected_revision != ar.binding.revision ||
+	   f.outcome.desktop.key.stamp != replacement.key.stamp ||
+	   f.outcome.desktop.key.section_generation <= replacement.key.section_generation ||
+	   !desktop_sessions_held(d, {b, c}) {
+		desktop_job_diagnostics(d)
 		return fail("exact older session stop refused")
 	}
 	for work in ([2]string{"b", "c"}) {

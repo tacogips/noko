@@ -28,7 +28,7 @@ Session_Guard :: struct {
 }
 
 @(private)
-Session_Op :: enum {Read, Stop, Reconcile, Recover}
+Session_Op :: enum {Read, Stop, Request_Stop, Reconcile, Recover}
 
 @(private)
 Session_Call :: struct {
@@ -134,19 +134,24 @@ visit_session :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 		call.state = .Settled if read_session(call, p, record) == .Ready else .Indeterminate
 		return {}
 	}
-	before := rh.pinned_terminal(call.path, record.session, record.selected.revision, record.selected.instance)
+	parent := rh.Instance_Root_Pin{pin.device, pin.inode}
+	before := rh.pinned_terminal(call.path, record.session, record.selected.revision, record.selected.instance, parent)
 	if call.op == .Recover && before.end == .Unstarted && record.phase != .Cancelling &&
 	   call.exited != nil && call.exited(call.user, call.run) &&
 	   recovery_absent(call, p) {
 		call.record, call.state = {}, .Settled
 		return {effect = .Release, record = record}
 	}
-	if call.op == .Stop {
+	stopping := call.op == .Stop || call.op == .Request_Stop
+	_, already_terminal := host.end_phase(before.end)
+	if stopping && !(call.op == .Request_Stop && already_terminal) {
 		request := x.Request{op = .Cancel, expected = record.revision, session = record.session,
-			journaled = rh.pinned_journaled(call.path, record.session)}
+			journaled = rh.pinned_journaled(call.path, record.session, parent)}
 		d := x.decide(c, request)
 		if d.reason != .None {call.state = .Indeterminate; return {}}
-		switch rh.pinned_cancel_checked(call.path, record.session, record.selected.revision, record.selected.instance, context.allocator) {
+		cancel := rh.pinned_cancel_checked
+		if call.op == .Request_Stop {cancel = rh.pinned_request_cancel}
+		switch cancel(call.path, record.session, record.selected.revision, record.selected.instance, context.allocator, parent) {
 		case .Requested:
 			if !ins.root_is(call.root, pin) {call.state = .Indeterminate; return {}}
 			call.state = .Requested
@@ -157,11 +162,11 @@ visit_session :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 			return {}
 		}
 	}
-	terminal := rh.pinned_terminal(call.path, record.session, record.selected.revision, record.selected.instance)
+	terminal := rh.pinned_terminal(call.path, record.session, record.selected.revision, record.selected.instance, parent)
 	phase, confirmed := host.end_phase(terminal.end)
-	if !confirmed || (call.op != .Stop && terminal != before) ||
+	if !confirmed || (!stopping && terminal != before) ||
 	   read_session(call, p, record) != .Ready || !ins.root_is(call.root, pin) ||
-	   terminal != rh.pinned_terminal(call.path, record.session, record.selected.revision, record.selected.instance) {
+	   terminal != rh.pinned_terminal(call.path, record.session, record.selected.revision, record.selected.instance, parent) {
 		call.state = .Indeterminate
 		return {}
 	}
@@ -219,6 +224,13 @@ visit_session_fence :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 
 stop_session :: proc(root: string, run: app.Instance_Run, allocator := context.allocator, guard := Session_Guard{}) -> Session_State {
 	call := Session_Call{run = run, root = root, op = .Stop, guard = guard}
+	return run_session_call(&call, allocator)
+}
+
+// Explicit desktop Stop reports a live request once its marker is published.
+// A run already settled keeps its confirmed terminal outcome.
+request_session_stop :: proc(root: string, run: app.Instance_Run, allocator := context.allocator, guard := Session_Guard{}) -> Session_State {
+	call := Session_Call{run = run, root = root, op = .Request_Stop, guard = guard}
 	return run_session_call(&call, allocator)
 }
 

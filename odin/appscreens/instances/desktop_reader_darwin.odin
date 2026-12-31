@@ -198,7 +198,7 @@ source_desktop_act :: proc(state: rawptr, action: app.Action, stopped: ^service.
 	root, ok := folder_path(buf[:], r.home, "")
 	if !ok {return {state = .Refused}}
 	if key.verb == DESKTOP_STOP_SESSION || key.verb == DESKTOP_OPEN_SESSION {
-		return desktop_session_action(r, action, root)
+		return desktop_session_action(r, action, root, stopped)
 	}
 	if key.expected_revision != shot.binding.revision {return {state = .Stale}}
 	target := local.Target{root = root, binding = shot.binding, home = r.home}
@@ -284,7 +284,7 @@ desktop_authorize :: proc(r: ^Reader, target: local.Target, action: app.Action, 
 }
 
 @(private)
-desktop_session_action :: proc(r: ^Reader, action: app.Action, root: string) -> app.Desktop_Outcome {
+desktop_session_action :: proc(r: ^Reader, action: app.Action, root: string, stopped: ^service.Signal) -> app.Desktop_Outcome {
 	key := action.desktop
 	ref, ok := session_reference(&r.desktop.published, key.target)
 	if !ok || key.expected_revision != ref.binding.revision {return {state = .Stale}}
@@ -300,9 +300,12 @@ desktop_session_action :: proc(r: ^Reader, action: app.Action, root: string) -> 
 		case: return {state = .Indeterminate}
 		}
 	}
+	rt := r.desktop.runtime
+	if rt.selection == nil {return {state = .Refused}}
 	r.valid = false
-	guard := Stop_Guard{r.desktop.runtime, key.stamp}
-	#partial switch local.stop_session(root, ref, arena, {user = &guard, current = stop_stamp_current}) {
+	call := Desktop_Stop_Call{root = root, run = ref, allocator = arena, stopped = stopped}
+	if !rt.selection(rt.owner, key.stamp, &call, request_desktop_stop) {return {state = .Stale}}
+	#partial switch call.state {
 	case .Requested: return {state = .Requested, run = run}
 	case .Settled: return {state = .Completed, run = run}
 	case .Stale: return {state = .Stale}
@@ -347,15 +350,20 @@ desktop_reconcile :: proc(r: ^Reader, stopped: ^service.Signal) {
 }
 
 @(private)
-Stop_Guard :: struct {
-	runtime: ^app.Desktop_Runtime,
-	stamp: app.Desktop_Stamp,
+Desktop_Stop_Call :: struct {
+	root: string, // lifetime: borrowed through the selection callback
+	run: app.Instance_Run,
+	allocator: mem.Allocator,
+	stopped: ^service.Signal,
+	state: local.Session_State,
 }
 
 @(private)
-stop_stamp_current :: proc(user: rawptr) -> bool {
-	guard := (^Stop_Guard)(user)
-	return app.desktop_observe(guard.runtime) == guard.stamp
+request_desktop_stop :: proc(user: rawptr) -> bool {
+	call := (^Desktop_Stop_Call)(user)
+	if call.stopped != nil && service.signal_stopped(call.stopped) {return false}
+	call.state = local.request_session_stop(call.root, call.run, call.allocator)
+	return true
 }
 
 @(private)

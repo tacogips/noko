@@ -227,13 +227,22 @@ pinned_cancel_checked :: proc(root: string, run_id: u64, revision, instance: [32
 	return cancel_request(root, run_id, Plan_Pin{revision, instance}, native_platform(), a, parent)
 }
 
+// Acknowledge the checked marker without waiting for the live owner to exit.
+// A free owner lock still takes the ordinary checked settlement path.
+pinned_request_cancel :: proc(root: string, run_id: u64, revision, instance: [32]u8, a: mem.Allocator, parent: Instance_Root_Pin) -> Pinned_Cancel {
+	if parent.inode == 0 {return .Unavailable}
+	return cancel_request(root, run_id, Plan_Pin{revision, instance}, native_platform(), a, parent, request_only = true)
+}
+
 @(private)
-cancel_request :: proc(root: string, run_id: u64, selected: Maybe(Plan_Pin), platform: Platform, a: mem.Allocator, parent: Instance_Root_Pin = {}) -> Pinned_Cancel {
+cancel_request :: proc(root: string, run_id: u64, selected: Maybe(Plan_Pin), platform: Platform, a: mem.Allocator,
+	parent: Instance_Root_Pin = {}, request_only := false) -> Pinned_Cancel {
 	exists, uncertain := pinned_journal(root, run_id, parent)
 	if uncertain || !exists { return .Unavailable }
 	req := Request{op = .Cancel, verb = operation_name(.Cancel), root = root, run_id = run_id, selected = selected}
 	out: Report
-	_ = execute_with_host(req, platform, nil, a, &out, nil, instance_parent = parent)
+	_ = execute_with_host(req, platform, nil, a, &out, nil, instance_parent = parent, request_cancel_only = request_only)
+	if request_only && out.cleanup_failed {return .Failed}
 	#partial switch out.kind {
 	case .Pending_Cancel: return .Requested
 	case .View_Report: return .Settled if out.view.has_terminal else .Failed

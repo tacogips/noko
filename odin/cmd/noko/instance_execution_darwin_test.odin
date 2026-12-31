@@ -781,6 +781,10 @@ instance_desktop_overlaps_reload_and_stops_an_older_session :: proc(t: ^testing.
 		testing.expect_value(t, state, il.Session_State.Ready)
 		testing.expect_value(t, read, record)
 		testing.expect_value(t, il.stop_session(f.target.root, ref), il.Session_State.Settled)
+		testing.expect_value(t, il.request_session_stop(f.target.root, ref), il.Session_State.Settled)
+		after, state_after := il.observe_session(f.target.root, ref, nil, nil)
+		testing.expect_value(t, state_after, il.Session_State.Ready)
+		testing.expect_value(t, after, record)
 	}
 }
 

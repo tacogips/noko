@@ -220,6 +220,59 @@ a_checked_cancel_after_completion_is_settled :: proc(t: ^testing.T) {
 	pe_expect_tree(t, before, f.root)
 }
 
+@(test)
+instance_stop_acknowledges_the_marker_before_waiting_for_the_owner :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [posix.PATH_MAX + 1]u8
+	f, ok := pin_fixture(t, &buf, "/rh-instance-stop-XXXXXX", true)
+	if !ok {return}
+	parent_path, err := strings.clone_to_cstring(f.root[:strings.last_index(f.root, "/")], context.temp_allocator)
+	if !testing.expect(t, err == nil) {return}
+	info: posix.stat_t
+	if !testing.expect(t, posix.lstat(parent_path, &info) == .OK) {return}
+	parent := Instance_Root_Pin{u64(u32(info.st_dev)), u64(info.st_ino)}
+	pin := Plan_Pin{f.revision, f.instance}
+	before, snapped := pe_tree(f.root)
+	if !testing.expect(t, snapped) {return}
+	foreign := parent
+	foreign.inode ~= 1
+	testing.expect_value(t, pinned_request_cancel(f.root, PIN_RUN, pin.revision, pin.instance,
+		context.allocator, foreign), Pinned_Cancel.Unavailable)
+	pe_expect_tree(t, before, f.root)
+
+	root_fd, device, inode, walked := walk_root(f.root)
+	if !testing.expect_value(t, walked, st.Reason.None) {return}
+	defer close_fd(root_fd)
+	owner: st.Owner
+	token, acquired := st.acquire_existing(&owner, root_fd, device, inode)
+	if !testing.expect_value(t, acquired.reason, st.Reason.None) {return}
+	swap := Pin_Swap{owner = &owner, token = token}
+	defer if !swap.done {_ = st.close(&owner, token)}
+	names := pe_names()
+	defer pe_names_release(&names)
+	marker := pe_cname(&names, pe_name(&names, f.root, PIN_HOST, "/cancel"))
+	if !testing.expect(t, names.ok) {return}
+	for wrong in other_pins(f) {
+		testing.expect_value(t, pinned_request_cancel(f.root, PIN_RUN, wrong.revision, wrong.instance,
+			context.allocator, parent), Pinned_Cancel.Failed)
+	}
+	testing.expect_value(t, pe_lookup(posix.AT_FDCWD, marker), Pe_Lookup.Absent)
+
+	// A wait would hand off the owner lock and let the cancel settle inline.
+	// The explicit desktop request must return while the lock is still held.
+	got := cancel_request(f.root, PIN_RUN, pin, pin_quiet(&swap, swap_on_wait),
+		context.allocator, parent, request_only = true)
+	testing.expect_value(t, got, Pinned_Cancel.Requested)
+	if !testing.expect(t, !swap.done, "desktop stop waited for the owner") {return}
+	testing.expect_value(t, pe_lookup(posix.AT_FDCWD, marker), Pe_Lookup.Present)
+	closed := st.close(&owner, token)
+	swap.done = true
+	if !testing.expect_value(t, closed.reason, st.Reason.None) {return}
+	testing.expect_value(t, pinned_request_cancel(f.root, PIN_RUN, pin.revision, pin.instance,
+		context.allocator, parent), Pinned_Cancel.Settled)
+	testing.expect_value(t, pinned_terminal(f.root, PIN_RUN, pin.revision, pin.instance, parent).end, Pinned_End.Cancelled)
+}
+
 // Each fixture takes all of its names before it moves, inspects or installs
 // anything. They are borrowed from n.
 @(private = "file")

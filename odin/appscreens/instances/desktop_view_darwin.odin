@@ -283,6 +283,8 @@ desktop_click :: proc(s: ^Screen_State, v: ^shell.View, data: ^Data, t: shell.Ta
 				v.shell.allocator)
 			delete(answer, v.shell.allocator)
 			if !accepted || !desktop_current(s, v, key, 0) {return false}
+			current, have := data_of(v)
+			if !have || selected_ordinal(&s.desktop, &current.desktop) != key.target {return false}
 		}
 		return desktop_post(s, v, key)
 	case DESK_AUTHORIZE, DESK_DISMISS:

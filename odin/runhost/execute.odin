@@ -55,6 +55,7 @@ Session :: struct {
 	token:       u64,
 	owner_live:  bool,
 	instance_parent: Instance_Root_Pin,
+	request_cancel_only: bool,
 	root_fd:     i32,
 	host_fd:     i32,
 	device:      u64,
@@ -328,6 +329,7 @@ execute_with_host :: proc(
 	call: ^Call_Frame = nil, effective: ^Effective_Launch = nil, mixed_launch: ^Launch_Run = nil,
 	instance_parent: Instance_Root_Pin = {},
 	desktop_cancel: ^Desktop_Catalog_Pin = nil,
+	request_cancel_only := false,
 ) -> int {
 	out^ = {}
 	out.kind = .None
@@ -356,6 +358,7 @@ execute_with_host :: proc(
 	s.effective_values = effective
 	s.mixed_launch = mixed_launch
 	s.instance_parent = instance_parent
+	s.request_cancel_only = request_cancel_only
 	if call != nil {s.calls = {tree = call.tree, frame = call}}
 	s.expected = expected
 	s.root_fd = -1
@@ -2088,6 +2091,10 @@ cancel_mark_and_wait :: proc(s: ^Session, out: ^Report, host_fd: i32) -> bool {
 	}
 	if r := place_cancel_marker(host_fd, s.device); r != .None {
 		set_store_error(out, r, .Stage)
+		return false
+	}
+	if s.request_cancel_only && s.req.selected != nil && s.instance_parent.inode != 0 {
+		out.kind = .Pending_Cancel
 		return false
 	}
 	// Retry acquisition up to 50 times at 20 ms intervals.
