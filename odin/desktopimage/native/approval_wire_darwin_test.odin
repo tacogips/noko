@@ -356,6 +356,12 @@ approval_wire_rejects_tags_lengths_and_effect_mismatches :: proc(t: ^testing.T) 
 		testing.expect_value(t, err, .Record)
 		buffer[offset] = old
 	}
+	reply, reply_error := approval_decode(Approval_Reply, transmute([]u8)string(approval_vector_reply))
+	testing.expect_value(t, reply_error, .None)
+	unknown_opcode := u8(134)
+	reply.opcode = Approval_Opcode(unknown_opcode)
+	_, reply_error = approval_encode(nil, reply)
+	testing.expect_value(t, reply_error, .Record)
 	copy(buffer[:], transmute([]u8)string(approval_vector_terminal))
 	for offset in ([?]int{61, 62, 63, 65, 66, 67, 68, 69}) {
 		old := buffer[offset]

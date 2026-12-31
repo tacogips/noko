@@ -332,6 +332,7 @@ approval_exchange_header :: proc(c: ^Approval_Cursor, opcode: ^Approval_Opcode,
                                  channel, child, nonce: ^dd.ID, sequence: ^u32, effect: ^di.Effect, reply: bool) {
 	approval_literal(c, "NOKOIMA1")
 	tag := u8(opcode^)
+	if !c.reading && tag >= 128 do c.bad = true
 	if reply do tag |= 128
 	tag = approval_uint(c, tag)
 	if (tag >= 128) != reply do c.bad = true
