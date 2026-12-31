@@ -124,7 +124,7 @@ check_draft_fixture :: proc(t: ^testing.T, app: string, plan: ^intent.Plan, phys
 	store, store_err := strings.concatenate({app, "/runs"}, a)
 	if !testing.expect(t, store_err == nil) do return
 	approval := draft_fixture_object(t, fmt.aprintf(
-		`{"draftApp":%q,"approval":{"id":%q,"confirmation":%q,"expiresAt":%d}}`,
+		`{{"draftApp":%q,"approval":{{"id":%q,"confirmation":%q,"expiresAt":%d}}}}`,
 		app, id, confirmation, i64(plan.expires), allocator = a), a)
 	state := draft_fixture_object(t, `{"family":"gmail.draft_create","claim":{"owner":"","seconds":0}}`, a)
 	trace: Draft_Trace
@@ -148,17 +148,17 @@ check_draft_fixture :: proc(t: ^testing.T, app: string, plan: ^intent.Plan, phys
 	at_dial := consumed && offset == 299
 	code := 42 if at_dial else (0 if consumed else 1)
 	input := draft_fixture_object(t, fmt.aprintf(
-		`{"contender":%q,"confirmation":"exact","seconds":{"#bigint":%q}}`,
+		`{{"contender":%q,"confirmation":"exact","seconds":{{"#bigint":%q}}}}`,
 		owner, fmt.aprintf("%d", offset, allocator = a), allocator = a), a)
-	answer := draft_fixture_object(t, fmt.aprintf(`{"exitCode":%d}`, code, allocator = a), a)
+	answer := draft_fixture_object(t, fmt.aprintf(`{{"exitCode":%d}}`, code, allocator = a), a)
 	cut := `{"GMAIL_DRAFT_CUT_AT_DIAL":"1"}` if at_dial else "{}"
 	raw := draft_fixture_object(t, fmt.aprintf(
-		`{"launch":{%q:{"argv":["/private/noko-test","-tests:main.gmail_draft_loopback_workflow"],
+		`{{"launch":{{%q:{{"argv":["/private/noko-test","-tests:main.gmail_draft_loopback_workflow"],
 		  "workflowArgs":["run","--store",%q,"--run-id",%q,"--catalog-snapshot",%q,
 		   "--authorize-launch","--connector-grant","gmail.draft_create@draft-review",
 		   "--connector-apply",%q,"--connector-confirm",%q],
-		  "clock":{"GMAIL_DRAFT_WORKFLOW_NOW":%q},"cut":%s,"passFds":[],"driver":{ }}},
-		  "invocation":{%q:{"exit":%d,"stdout":"","stderr":""}}}`,
+		  "clock":{{"GMAIL_DRAFT_WORKFLOW_NOW":%q}},"cut":%s,"passFds":[],"driver":{{}}}}}},
+		  "invocation":{{%q:{{"exit":%d,"stdout":"","stderr":""}}}}}}`,
 		owner, store, fmt.aprintf("%d", u64(physical.run), allocator = a), snapshot,
 		id, confirmation, fmt.aprintf("%d", now, allocator = a), cut, owner, code, allocator = a), a)
 	launches, _ := raw["launch"].(json.Object)
@@ -181,24 +181,24 @@ check_draft_fixture :: proc(t: ^testing.T, app: string, plan: ^intent.Plan, phys
 
 	if consumed {
 		claim := draft_fixture_object(t, fmt.aprintf(
-			`{"owner":%q,"seconds":%d,"exact":true,
-			  "key":{"owner":%q,"ordinal":1,"serial":"original-native","wave":0,"item":0}}`,
+			`{{"owner":%q,"seconds":%d,"exact":true,
+			  "key":{{"owner":%q,"ordinal":1,"serial":"original-native","wave":0,"item":0}}}}`,
 			owner, offset, owner, allocator = a), a)
 		state["claim"] = claim
 		journal_name := "journalA" if owner == "A" else "journalB"
 		key_field := "activeKey" if at_dial else "receiptKey"
 		state[journal_name] = draft_fixture_object(t, fmt.aprintf(
-			`{%q:{"owner":%q,"ordinal":1,"serial":"original-native","wave":0,"item":0}}`,
+			`{{%q:{{"owner":%q,"ordinal":1,"serial":"original-native","wave":0,"item":0}}}}`,
 			key_field, owner, allocator = a), a)
 		raw["gmailClaim"] = draft_fixture_object(t, fmt.aprintf(
-			`{"app":%q,"id":%q,"policy":%q,"device":"2","inode":"3","run":%q,
-			  "serial":2,"step":1,"wave":0,"item":0}`,
+			`{{"app":%q,"id":%q,"policy":%q,"device":"2","inode":"3","run":%q,
+			  "serial":2,"step":1,"wave":0,"item":0}}`,
 			app, id, policy, fmt.aprintf("%d", u64(physical.run), allocator = a), allocator = a), a)
 		active := `[{"phase":"dispatched","key":["2","1","0","0","2"]}]` if at_dial else "[]"
 		receipts := "[]" if at_dial else `[{"disposition":"success","key":["2","1","0","0","2"]}]`
 		raw["journal"] = draft_fixture_object(t, fmt.aprintf(
-			`{%q:{"physical":["definition",%q,2,3],"view":{"id":%q,"policy":%q,
-			  "definition":"definition","snapshot":%q,"active":%s,"receipts":%s}}}`,
+			`{{%q:{{"physical":["definition",%q,2,3],"view":{{"id":%q,"policy":%q,
+			  "definition":"definition","snapshot":%q,"active":%s,"receipts":%s}}}}}}`,
 			owner, policy, fmt.aprintf("%d", u64(physical.run), allocator = a), policy, snapshot,
 			active, receipts, allocator = a), a)
 	}
@@ -280,6 +280,6 @@ check_draft_fixture :: proc(t: ^testing.T, app: string, plan: ^intent.Plan, phys
 draft_fixture_object :: proc(t: ^testing.T, text: string, a: mem.Allocator) -> json.Object {
 	value, err := json.parse(transmute([]byte)text, .JSON, true, a)
 	object, ok := value.(json.Object)
-	if !testing.expect(t, err == nil && ok) do testing.fail_now(t)
+	if !testing.expectf(t, err == nil && ok, "invalid draft fixture (%v): %s", err, text) do testing.fail_now(t)
 	return object
 }
