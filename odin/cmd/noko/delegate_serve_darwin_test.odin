@@ -9,7 +9,6 @@ import "core:testing"
 import "core:os"
 import "base:intrinsics"
 import "core:thread"
-import delegateagent "../../delegate/agent"
 import delegate "../../delegate"
 import dstore "../../delegate/store"
 
@@ -227,8 +226,6 @@ discard_launch :: proc(slot: ^Slot) -> bool {
 		thread.destroy(slot.worker)
 		slot.worker = nil
 	}
-	// The worker ran with the default context, so its result is from that heap.
-	delegateagent.release(&slot.turn.result, runtime.default_allocator())
 	free_turn(&slot.turn)
 	dstore.lock_release(&slot.lock)
 	slot.used = false

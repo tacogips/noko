@@ -145,7 +145,9 @@ look :: proc(s: ^dstore.Store, h: Home, id: string) -> (dstore.Record, dstore.St
 
 @(private)
 work_turn :: proc(t: ^delegateagent.Turn) {
-	delegateagent.run(t, context.allocator)
+	// The polling thread releases the result after join. Its context allocator
+	// can differ from the worker's, including in an embedded or test caller.
+	delegateagent.run(t, runtime.heap_allocator())
 }
 
 // Settles with three tries; the row later becomes Unknown if all fail. True when
@@ -170,7 +172,8 @@ settle :: proc(
 
 @(private)
 free_turn :: proc(t: ^delegateagent.Turn) {
-	delegateagent.release(&t.result, context.allocator)
+	delegateagent.release(&t.result, runtime.heap_allocator())
+	// prepare_turn made the input copies in the polling thread.
 	for text in ([]string{t.id, t.text, t.executable, t.home, t.model, t.working_dir, t.scratch}) {
 		delete(text)
 	}
