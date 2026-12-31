@@ -19,10 +19,10 @@ for an operand-free reader in a held prefix or at settlement. Both return
 a Row, checked by verify_terminal. For audit_status, the inventory is the
 same independently inspected snapshot before and after the reader.
 
-Predicate sites with opaque operands enclose their code-21 points:
-plan digest (site 2, domains 2 and 3), confirmation (site 5, domain 4),
-response match (site 25, domain 8), and first-write match (site 27,
-domain 7). A point-only summary at these sites is insufficient.
+The native evidence binds operands at the call sites that own them:
+approval coordinates under shared apply, authority and wire under each
+authorization, and matched evidence under the authenticated receipt.
+The earlier offline witness format binds operands inside predicate spans.
 """
 
 from collections import defaultdict, deque
@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import json
 
 from race_oracle_events import AuditError, Binding, ZERO, decode_events, require
+from race_oracle_business import LEGACY_RECORD_SIZE, NATIVE_RECORD_SIZE, NativeEvidence
 from race_oracle_files import (
     ACTION, CLAIM, CONSUMED, PREVIEW, RECEIPT, RESOLUTION, RECORD_SIZE,
     FileAudit, commitment, fingerprint, only, ordered, record_evidence,
@@ -61,6 +62,8 @@ class Fixture:
     no outstanding descriptors from setup, replacement or other writers.
     ticket_count is the final atomic counter. barrier_tickets are independently
     observed parent-side ticket reservations, excluding peer tickets.
+    grant_absent is independent evidence from the isolated account fixture
+    that the current xw policy lacks create_post.
     """
     uid: int
     directory_fd: tuple
@@ -79,6 +82,7 @@ class Fixture:
     ticket_count: int
     barrier_tickets: tuple = ()
     fault_consumed: bytes = ZERO
+    grant_absent: bool = False
 
 
 @dataclass(frozen=True)
@@ -189,6 +193,9 @@ class _Process:
         self.s, self.f = stream, fixture
         self.files = FileAudit(stream, fixture)
         self.role = stream.binding.role
+        self.size = _record_size(fixture)
+        self.native = NativeEvidence(stream, fixture, self.files) if self.size == NATIVE_RECORD_SIZE else None
+        self.apply_scope = self.status_scope = self.reopen_scope = self.exchange = None
         self.reads, self.creates, self.locks = [], [], []
         self.decisive = None
 
@@ -196,15 +203,23 @@ class _Process:
         matches = tuple(op for op in self.s.all(code) if args is None or op.args == args)
         return self.files.take(only(matches, "missing or duplicated branch operation"))
 
-    def pred(self, site, result=1, ordinal=0, *, optional=False):
+    def _parent(self, op, scope):
+        if self.native:
+            require(op.begin.scope == (scope.begin.op if scope is not None else 0),
+                    "business operation in the wrong scope")
+        return op
+
+    def pred(self, site, result=1, ordinal=0, *, optional=False, scope=None):
+        if self.native:
+            return self.native.site(scope, 30, (site, ordinal), result)
         if optional and not any(op.args == (site, ordinal) for op in self.s.all(30)):
             return None
         op = self.one(30, (site, ordinal))
         require(op.result == result, "branch predicate disagrees with independently determined row")
         return op
 
-    def checks(self, *sites):
-        return tuple(self.pred(site) for site in sites)
+    def checks(self, *sites, ordinal=0, scope=None):
+        return tuple(self.pred(site, ordinal=ordinal, scope=scope) for site in sites)
 
     def _compared(self, op, *expected):
         actual = self.files.nested(op, 21)
@@ -221,38 +236,55 @@ class _Process:
         actual = sorted((op.args[0], op.begin.commitment) for op in comparisons)
         require(actual == list(zip(range(2, 13), expected)), "record commitments disagree with fixture")
 
-    def read(self, kind):
+    def read(self, kind, scope=None):
         seq = self.s.all(1)
         require(len(seq) > len(self.reads), "required journal read missing")
-        scope = seq[len(self.reads)]
+        scope = self._parent(seq[len(self.reads)], scope)
+        require(scope.args == (kind, self.size), "read leaf, kind or extent")
         if kind == RESOLUTION:
             leaf = self.f.resolution
         elif kind == CONSUMED and kind not in self.f.records:
             leaf = self.f.fault_consumed
         else:
             leaf = self.f.records[kind].leaf
+        ready = self.native.readiness(scope) if self.native else None
         access = self.files.read(scope, leaf, kind)
         self.reads.append((kind, access))
-        if kind in self.f.records:
+        if self.native:
+            ordered(ready, access.opened)
+            verified = access.state == "verified"
+            last = only(tuple(op for op in self.native.children(scope, 20) if op.args == (11, kind)),
+                        "verified read lacks directory sync check") if verified else ready
+            require(not verified or kind in self.f.records, "unexpected verified record")
+            self.native.record(scope, kind, verified, after=last)
+        elif kind in self.f.records:
             self.object_commitments(scope, kind, access.state == "verified")
         else:
             require(not self.files.nested(scope, 21), "unexpected resolution commitment")
         return access
 
     def lock(self, kind):
-        scope = self.one(5, (kind,))
+        scope = self._parent(self.one(5, (kind,)), self.apply_scope)
         # FileAudit owns consuming the scope along with its children.
         self.files.used.remove(scope.begin.op)
         access = self.files.locks(scope, self.f.submission if kind == 1 else self.f.resource)
+        if self.native:
+            directory = self.native.directory(scope)
+            ordered(directory, access.opened)
         self.locks.append(access)
         return access
 
     def create(self, kind):
         record = self.f.records[kind]
-        scope = self.one(2, (kind, int(kind in (CLAIM, RECEIPT)), RECORD_SIZE))
+        scope = self._parent(self.one(2, (kind, int(kind in (CLAIM, RECEIPT)), self.size)), self.apply_scope)
         self.files.used.remove(scope.begin.op)
+        ready = self.native.readiness(scope) if self.native else None
         access = self.files.publish(scope, record.leaf)
-        self.object_commitments(scope, kind, access.state == "durable")
+        if self.native:
+            payload = only(self.native.children(scope, 4), "publication payload scope")
+            self.native.record(scope, kind, True, after=ready, before=payload)
+        else:
+            self.object_commitments(scope, kind, access.state == "durable")
         self.creates.append((kind, access))
         return access
 
@@ -262,6 +294,7 @@ class _Process:
                 "missing or extra locked/send freshness check")
         for op in ops:
             self.files.take(op)
+            self._parent(op, self.exchange if op is ops[-1] and result == "winner" else self.apply_scope)
             now, tick, issued, expires, start, wall = op.data
             require((now, issued, expires, start, wall) ==
                     (self.f.now[self.role - 1], self.f.issued, self.f.expires, self.f.issued_tick, 1),
@@ -269,29 +302,51 @@ class _Process:
             fresh = start > 0 and 0 <= tick - start < 300_000_000_000 and issued <= now < expires
             require(op.result == int(fresh) and fresh == (result != "expired"), "freshness result")
         ordered(*ops)
+        require(all(a.data[1] <= b.data[1] for a, b in zip(ops, ops[1:])),
+                "freshness monotonic tick moved backwards")
         return ops
 
     def enter(self, missing_grant=False, *, verb=3):
-        admission = self.one(22, (verb, 18))
-        bind = self.one(23, (18, 18, 1, 1))
+        admission = self._parent(self.one(22, (verb, 18)), None)
+        bind = self._parent(self.one(23, (18, 18, 1, 1)), admission)
         require(admission.begin.ticket < bind.begin.ticket and bind.end.ticket < admission.end.ticket,
                 "account bind outside init_operation")
+        if self.native:
+            directory = self.native.directory(None)
+            key = self.native.key_read(self._identity)
+            if verb == 3:
+                ordered(directory, key, self.pred(1), admission)
+            else:
+                ordered(directory, key, admission)
         if missing_grant:
-            grant = self.pred(31, 0)
-            require(admission.result == DENIED and bind.result == 10
-                    and bind.begin.ticket < grant.begin.ticket < bind.end.ticket,
-                    "missing grant is not independently established")
+            if self.native:
+                require(self.f.grant_absent is True, "missing grant lacks independent account evidence")
+            else:
+                grant = self.pred(31, 0)
+                require(bind.begin.ticket < grant.begin.ticket < bind.end.ticket,
+                        "missing grant is not independently established")
+            require(admission.result == DENIED and bind.result == 10, "wrong current-grant refusal")
             return admission
         require(bind.result == 0 and admission.result == COMPLETE, "account bind or admission failed")
-        self.pred(31, optional=True)
+        if not self.native:
+            self.pred(31, optional=True)
         if verb == 4:
             return admission
-        plan = self.pred(30)
-        clock = only(self.s.all(24), "approval clock missing or duplicated")
+        plan = self.native.site(None, 39, result=COMPLETE) if self.native else self.pred(30)
+        clock = self._parent(only(self.s.all(24), "approval clock missing or duplicated"), None)
         read_clock = self.files.read(clock, self.f.clock)
         require(clock.data == (self.f.issued, self.f.expires), "approval clock differs from the fixture")
         ordered(admission, plan, clock)
         self._identity(read_clock, self.f.initial, self.f.clock)
+        if self.native:
+            intent, = self.native.commitments(clock, ((2, self.native.preview[0]),))
+            raw_clock = only(self.native.children(clock, 3), "approval clock payload scope")
+            ordered(intent, raw_clock, self.pred(28, scope=clock))
+            require(self.f.initial[self.f.clock].fingerprint ==
+                    fingerprint(b"".join(value.to_bytes(8, "little", signed=True) for value in clock.data)),
+                    "approval clock bytes differ from the independent inventory")
+            self.apply_scope = self.native.site(None, 40)
+            ordered(clock, self.apply_scope)
         return clock
 
     def _identity(self, access, inventory, leaf, *, short=False):
@@ -306,22 +361,34 @@ class _Process:
             require(actual == expected, "pinned inode or metadata mismatch")
 
     def _preview(self, initial, wrong_confirmation):
-        preview = self.read(PREVIEW)
+        scope = self.apply_scope
+        preview = self.read(PREVIEW, scope)
         require(preview.state == "verified", "preview unreadable")
         self._identity(preview, self.f.initial, self.f.records[PREVIEW].leaf)
         preview_input = self.f.records[PREVIEW].commitments[2]
         require((self.f.confirmation[self.role - 1] != preview_input) == wrong_confirmation,
                 "confirmation operand does not match scenario")
-        confirmation = self.pred(5, int(not wrong_confirmation))
-        checks = self.checks(3, 4)
-        launch, plan = self.checks(1, 2)
+        confirmation = self.pred(5, int(not wrong_confirmation), scope=scope)
+        checks = self.checks(3, 4, scope=scope)
+        launch, plan = self.checks(1, 2, scope=scope)
         expected = self.f.records[PREVIEW].commitments
-        self._compared(plan, (2, expected[0]), (3, expected[1]))
-        self._compared(confirmation, (4, self.f.confirmation[self.role - 1]))
-        ordered(initial, launch, plan, preview.scope, *checks, confirmation)
+        operand = self.f.confirmation[self.role - 1]
+        if self.native:
+            coordinates = self.native.site(scope, 38, (self.f.issued, self.f.expires))
+            host, intent, confirm, digest, launched = self.native.commitments(
+                scope, ((14, self.native.fixed_commitment(14, ZERO)), (2, expected[0]),
+                        (4, operand), (3, expected[1]), (9, expected[7])))
+            self.apply_host = host
+            self.apply_ready = self.native.readiness(scope)
+            ordered(initial, host, self.apply_ready, launch, plan, coordinates, intent, confirm, digest,
+                    launched, preview.scope, *checks, confirmation)
+        else:
+            self._compared(plan, (2, expected[0]), (3, expected[1]))
+            self._compared(confirmation, (4, operand))
+            ordered(initial, launch, plan, preview.scope, *checks, confirmation)
         if wrong_confirmation:
             return confirmation
-        issued, expires = self.checks(6, 7)
+        issued, expires = self.checks(6, 7, scope=scope)
         ordered(confirmation, issued, expires)
         return expires
 
@@ -332,7 +399,7 @@ class _Process:
         previous = self._preview(clock, wrong)
         if wrong:
             return Row("wrong-confirmation", D, 0)
-        consumed = self.read(CONSUMED)
+        consumed = self.read(CONSUMED, self.apply_scope)
         ordered(previous, consumed.scope)
         if consumed.state == "missing":
             return self._unused(consumed)
@@ -349,7 +416,7 @@ class _Process:
             self.decisive = lock
             return Row("busy", U, 0)
         require(lock.state == "held", "non-contention submission lock failure")
-        ready = self.pred(26)
+        ready = self.pred(26, scope=self.apply_scope)
         if not self.s.all(2):
             fresh, = self.elapsed("expired")
             ordered(lock.scope, ready, fresh, lock.close)
@@ -360,65 +427,94 @@ class _Process:
             ordered(lock.scope, ready, fresh, self.cut(0), result.scope, lock.close)
             self.decisive = result
             return Row("stale-missing", U, 0)
+        require(result.state == "durable", "winner Consumed is not durable")
+        self.exchange = self._parent(self.one(32, (1,)), self.apply_scope)
         first, phase, wire, send = self.elapsed("winner")
         action_lock = self.lock(2)
         action, claim, receipt = (self.create(kind) for kind in (ACTION, CLAIM, RECEIPT))
         require(action_lock.state == "held"
                 and all(access.state == "durable" for access in (action, claim, receipt)),
                 "winner lacks durable action, claim or receipt")
-        exchange = self.one(32, (1,))
+        exchange = self.exchange
         dial, write = self.one(34), self.one(35)
+        if self.native:
+            require(all(op.begin.scope in (0, exchange.begin.op) for op in (dial, write)),
+                    "transport callback in unrelated scope")
         require(exchange.result == 0 and exchange.data == (1, 200)
                 and exchange.begin.ticket < dial.begin.ticket < write.begin.ticket < exchange.end.ticket
                 and exchange.begin.ticket < send.begin.ticket <= send.end.ticket < write.begin.ticket,
                 "exchange, callback or first-send freshness evidence")
-        matched = self.pred(25, ordinal=1)
-        first_write = self.pred(27, ordinal=1)
-        self._compared(matched, (8, self.f.records[RECEIPT].commitments[6]))
-        self._compared(first_write, (7, self.f.records[CLAIM].commitments[5]))
+        matched = self.pred(25, ordinal=1, scope=self.apply_scope)
+        first_write = self.pred(27, ordinal=1, scope=exchange)
+        if self.native:
+            lease = self.native.site(self.apply_scope, 45, (1,))
+            digest, exact = self.checks(34, 35, ordinal=1, scope=self.apply_scope)
+            ordered(phase, lease, digest, exact, wire)
+            self.wire_equals_recipe = exact
+        else:
+            self._compared(matched, (8, self.f.records[RECEIPT].commitments[6]))
+            self._compared(first_write, (7, self.f.records[CLAIM].commitments[5]))
         ordered(lock.scope, ready, first, self.cut(0), result.scope, self.cut(1),
                 action_lock.scope, action.scope, action_lock.close, self.cut(2), phase, wire,
                 claim.scope, self.anchor(0, CLAIM, 1), self.cut(3, 1), self.cut(4, 1),
                 exchange, self.cut(5, 1), matched, self.cut(6, 1),
                 self.anchor(2, RECEIPT, 1), receipt.scope, self.cut(7, 1), lock.close)
-        ordered(send, first_write, self.pred(32, ordinal=1), write)
+        ordered(send, first_write, self.pred(32, ordinal=0 if self.native else 1, scope=exchange), write)
         return Row("winner", C, 1, selected=True)
 
     def cut(self, point, ordinal=0):
-        cut = self.one(31, (point, ordinal))
+        cut = self._parent(self.one(31, (point, ordinal)), self.apply_scope)
         require(cut.result == 1, "interrupting cut is not a clean hold")
         return cut
 
     def anchor(self, point, kind, ordinal=0):
-        anchor = self.one(29, (point, kind, ordinal))
+        anchor = self._parent(self.one(29, (point, kind, ordinal)),
+                              self.reopen_scope if point == 1 else self.apply_scope)
         require(anchor.result == 1, "failed journal anchor")
+        if self.native:
+            self.native.commitments(anchor, ((4, self.f.records[kind].commitments[2]),))
         return anchor
 
     def _reopen(self, consumed):
-        preview = self.read(PREVIEW)
-        ordered(consumed.scope, *self.checks(8, 9, 10), preview.scope)
-        previous = self._status_preview(preview)
-        repeated = self.read(CONSUMED)
+        checks = self.checks(8, 9, 10, scope=self.apply_scope)
+        if self.native:
+            self.status_scope = self.native.site(self.apply_scope, 41)
+            ordered(checks[-1], self.status_scope)
+        previous = self._status_preview()
+        ordered(consumed.scope, *checks, self.reads[-1][1].scope)
+        repeated = self.read(CONSUMED, self.reopen_scope)
         ordered(previous, repeated.scope)
         require(repeated.state == "verified", "verified Consumed regressed")
         return self._recover(repeated)
 
-    def _status_preview(self, preview):
+    def _status_preview(self):
+        preview = self.read(PREVIEW, self.status_scope)
         require(preview.state == "verified", "status preview unreadable")
         self._identity(preview, self.f.initial, self.f.records[PREVIEW].leaf)
-        checks = self.checks(11, 12)
+        checks = self.checks(11, 12, scope=self.status_scope)
         ordered(preview.scope, *checks)
+        if self.native:
+            self.reopen_scope = self.native.site(self.status_scope, 42)
+            ordered(checks[-1], self.reopen_scope)
+            tag, = self.native.commitments(self.reopen_scope, ((4, self.native.preview[2]),))
+            return tag
         return checks[-1]
 
-    def status(self):
+    def status(self, *, reapply=False):
+        if reapply:
+            row = self.apply()
+            require(row.cause == "verified-receipt", "settled reapply lacks a matching durable receipt")
+            return row
         admission = self.enter(verb=4)
-        preview = self.read(PREVIEW)
-        previous = self._status_preview(preview)
-        consumed = self.read(CONSUMED)
-        ordered(admission, preview.scope)
+        if self.native:
+            self.status_scope = self.native.site(None, 41)
+            ordered(admission, self.status_scope)
+        previous = self._status_preview()
+        consumed = self.read(CONSUMED, self.reopen_scope)
+        ordered(admission, self.reads[0][1].scope)
         ordered(previous, consumed.scope)
         if consumed.state == "missing":
-            action = self.read(ACTION)
+            action = self.read(ACTION, self.reopen_scope)
             ordered(consumed.scope, action.scope)
             require(action.state == "missing", "unused status is not isolated")
             return Row("status-before-consume", UNSENT, 0)
@@ -427,31 +523,38 @@ class _Process:
         return Row("status-" + row.cause, row.header, row.phase)
 
     def _recover(self, consumed):
-        action = self.read(ACTION)
-        ordered(consumed.scope, *self.checks(13, 14), self.anchor(1, CONSUMED), action.scope)
+        scope = self.reopen_scope
+        action = self.read(ACTION, scope)
+        ordered(consumed.scope, *self.checks(13, 14, scope=scope), self.anchor(1, CONSUMED), action.scope)
         self.decisive = action
         if action.state in ("missing", "short"):
             return Row(action.state + "-action", U, 0)
         require(action.state == "verified", "unreadable Action")
-        claim = self.read(CLAIM)
-        live = tuple(op for op in self.s.all(27) if op.args == (1,)
-                     and action.scope.end.ticket < op.begin.ticket < claim.scope.begin.ticket)
-        require(any(op.result == 1 for op in live), "phase advanced without live check")
-        ordered(action.scope, *self.checks(15, 16, 17, 18), claim.scope)
+        claim = self.read(CLAIM, scope)
+        checks = self.checks(15, 16, 17, 18, scope=scope)
+        if self.native:
+            ordered(action.scope, *checks, self.native.live(scope), claim.scope)
+        else:
+            live = tuple(op for op in self.s.all(27) if op.args == (1,)
+                         and action.scope.end.ticket < op.begin.ticket < claim.scope.begin.ticket)
+            phase_live = self.files.take(only(live, "phase lacks its live check"))
+            require(phase_live.result == 1, "phase advanced without live check")
+            ordered(action.scope, *checks, phase_live, claim.scope)
         self.decisive = claim
         if claim.state in ("missing", "short"):
             return Row(claim.state + "-claim", U, 1)
         require(claim.state == "verified", "unreadable Claim")
-        receipt = self.read(RECEIPT)
-        ordered(claim.scope, *self.checks(19, 20, 21, 22, 23), receipt.scope)
+        receipt = self.read(RECEIPT, scope)
+        ordered(claim.scope, *self.checks(19, 20, 21, 22, 23, ordinal=int(bool(self.native)), scope=scope),
+                receipt.scope)
         self.decisive = receipt
         if receipt.state == "short":
             return Row("short-receipt", U, 1)
         if receipt.state == "verified":
-            ordered(receipt.scope, self.pred(24, ordinal=1))
+            ordered(receipt.scope, self.pred(24, ordinal=1, scope=scope))
             return Row("verified-receipt", C, 1)
         require(receipt.state == "missing", "unreadable Receipt")
-        resolution = self.read(RESOLUTION)
+        resolution = self.read(RESOLUTION, scope)
         ordered(receipt.scope, resolution.scope)
         require(resolution.state == "missing", "unexpected Resolution")
         return Row("outstanding", U, 1)
@@ -459,47 +562,114 @@ class _Process:
     def finish(self, row):
         """Cross-check outputs of decision sites only after computing the row."""
         category = {C: COMPLETE, D: DENIED, U: UNKNOWN, UNSENT: 2}[row.header]
+        show = project = None
         if row.frame:
-            show = self.one(33, (row.phase, int(row.header == C), 0, int(row.header == C)))
+            show = self._parent(self.one(33, (row.phase, int(row.header == C), 0, int(row.header == C))),
+                                self.status_scope or self.apply_scope)
             require(show.result == category, "Show differs from causal prediction")
             for op in (*self.s.all(1), *self.s.all(2), *self.s.all(18)):
                 # Unrelated outer resource cleanup may follow Show.
                 if op.code != 18 or any(op is access.close for access in self.locks):
                     ordered(op, show)
-        project = None if row.cause.startswith("status-") else self.pred(29, int(row.selected), optional=not row.frame)
-        if project is not None and row.frame:
-            ordered(show, project)
-        self._authorization(row, show if row.frame else None, project)
-
-        for op in self.s.all(6):
-            if op.begin.op not in self.files.used:
-                self.files.take(op)
-                fd = self.files.directory(op)
-                require(fd == self.f.directory_fd[self.role - 1], "unexpected directory descriptor")
-        # The optional clock shape tap is redundant with load_clock's checked
-        # time fields. If emitted it must be true and occur inside that scope.
-        shape = self.pred(28, optional=True)
-        if shape:
-            clock = only(self.s.all(24), "clock-shape check without a clock read")
-            require(clock.begin.ticket < shape.begin.ticket < clock.end.ticket, "clock-shape check misplaced")
+        if self.native:
+            if self.apply_scope is not None:
+                project = self.pred(29, int(row.selected))
+                ordered(self.apply_scope, project)
+            self._native_authorization(row, show, project)
+        else:
+            if not row.cause.startswith("status-"):
+                project = self.pred(29, int(row.selected), optional=not row.frame)
+            if project is not None and row.frame:
+                ordered(show, project)
+            self._legacy_authorization(row, show, project)
+            for op in self.s.all(6):
+                if op.begin.op not in self.files.used:
+                    self.files.take(op)
+                    fd = self.files.directory(op)
+                    require(fd == self.f.directory_fd[self.role - 1], "unexpected directory descriptor")
+            shape = self.pred(28, optional=True)
+            if shape:
+                clock = only(self.s.all(24), "clock-shape check without a clock read")
+                require(clock.begin.ticket < shape.begin.ticket < clock.end.ticket, "clock-shape check misplaced")
         require(self.files.used == {op.begin.op for op in self.s.operations},
                 "unexpected operation, duplicate check or unfinished branch")
 
-    def _authorization(self, row, show, project):
+    def _native_authorization(self, row, show, project):
+        native = self.native
+        if row.cause == "missing-grant":
+            return
+
+        def sequence(scope, *expected, repeat=None):
+            checks = native.children(scope, 25)
+            if repeat is not None:
+                later = len(checks) - len(expected)
+                require(later >= 1, "later request write lacks authorization")
+                expected += (repeat,) * later
+            require(tuple(op.args for op in checks) == expected, "scoped authorization sequence")
+            for check in checks:
+                self.files.take(check)
+                require(check.result == 1, "shared authorization failure")
+                operands = native.authorization_operands(check)
+                live = native.live(check)
+                callback = native.site(check, 26, check.args, result=1)
+                ordered(*operands, live, callback)
+                self._native_x_auth(callback)
+            return checks
+
+        if self.status_scope is not None:
+            first, last = sequence(self.status_scope, _AUTH_STATUS, _AUTH_STATUS)
+            preview = self.reads[2 if self.apply_scope is not None else 0][1].scope
+            ordered(first, preview, self.reopen_scope, last, show)
+        if self.apply_scope is None:
+            return
+        if not row.selected:
+            first, = sequence(self.apply_scope, _AUTH_APPLY)
+            ordered(self.apply_host, first, self.apply_ready)
+            return
+
+        first, second, phase_auth, wire_auth, matched, publish, returned = sequence(
+            self.apply_scope, _AUTH_APPLY, _AUTH_APPLY, _AUTH_PHASE, _AUTH_WIRE, _AUTH_WIRE,
+            _AUTH_PUBLISH, _AUTH_PUBLISH)
+        ordered(self.apply_host, first, self.apply_ready)
+        cuts = {op.args: op for op in self.s.all(31)}
+        probes = {op.args: op for op in self.s.all(30)}
+        _, phase, wire, send = self.s.all(28)
+        resource_live = native.live(self.apply_scope)
+        ordered(cuts[(1, 0)], second, resource_live, self.locks[1].scope, cuts[(2, 0)],
+                phase_auth, phase, self.wire_equals_recipe, wire_auth, wire)
+        ordered(cuts[(5, 1)], matched, probes[(25, 1)], publish, cuts[(6, 1)])
+        ordered(cuts[(7, 1)], returned, self.locks[0].close, show)
+
+        # perform, the hop loop and dial each authorize before connecting.
+        # The first-write gate authorizes before freshness. The HTTP client
+        # writes the head and body separately and can retry short writes.
+        send_args = (5, 2, 1, 1, 18, 3)
+        exchange_auth, start, hop, connecting, first_write, *later_writes = sequence(
+            self.exchange, _AUTH_WIRE, send_args, send_args, send_args, send_args, repeat=send_args)
+        dial, = self.s.all(34)
+        write, = self.s.all(35)
+        ordered(exchange_auth, start, hop, connecting, dial, first_write, send)
+        ordered(write, *later_writes)
+        self.last_write_auth = later_writes[-1]
+        projection = native.site(None, 26, _AUTH_PROJECT, result=1)
+        ordered(project, projection)
+        self._native_x_auth(projection)
+
+    def _native_x_auth(self, check):
+        operands = self.native.authorization_operands(check)
+        current = self.native.site(check, 36, (1,))
+        ordered(*operands, current)
+
+    def _legacy_authorization(self, row, show, project):
         shared = self.s.all(25)
         x_checks = self.s.all(26)
         if row.cause == "missing-grant":
             require(not shared and not x_checks and not self.s.all(27) and not self.s.all(36),
                     "protected operation after admission refusal")
             return
-        for op in (*shared, *x_checks, *self.s.all(27), *self.s.all(36)):
+        for op in (*shared, *x_checks):
             self.files.take(op)
-            if op.code == 27:
-                require(op.args in ((1,), (2,)) and op.result == 1, "failed or unrelated liveness")
-            elif op.code == 36:
-                require(op.args == (1,) and op.result == 0, "main account revalidation failed")
-            else:
-                require(op.result == 1, "authorization failure")
+            require(op.result == 1, "authorization failure")
         # Each shared check must enclose exactly its own successful X check
         # and liveness. The callback also binds current account generation.
         covered = set()
@@ -530,8 +700,12 @@ class _Process:
             first, second, phase, materialized, matched, publish, returned = (
                 op for op in shared if op not in inside
             )
+            live = tuple(op for op in self.s.all(27) if op.args == (1,)
+                         and second.end.ticket < op.begin.ticket < self.locks[1].scope.begin.ticket)
+            action_live = self.files.take(only(live, "action claim lacks its live check"))
+            require(action_live.result == 1, "action claim advanced without live check")
             ordered(first, self.reads[0][1].scope, self.creates[0][1].scope,
-                    by_ticket[(1, 0)], second, self.locks[1].scope, by_ticket[(2, 0)],
+                    by_ticket[(1, 0)], second, action_live, self.locks[1].scope, by_ticket[(2, 0)],
                     phase, self.s.all(28)[1], materialized, self.s.all(28)[2],
                     exchange, by_ticket[(5, 1)], matched)
             ordered(matched, only(tuple(op for op in self.s.all(30) if op.args == (25, 1)), "match site"),
@@ -556,17 +730,32 @@ class _Process:
 
     def _live_and_account(self, shared, x_auth):
         account = only(self.files.nested(x_auth, 36), "authorization lacks main account revalidation")
-        require(account.args == (1,), "wrong revalidation role")
+        self.files.take(account)
+        require(account.args == (1,) and account.result == 0, "main account revalidation failed")
         if shared:
-            live = tuple(op for op in self.files.nested(shared, 27) if op.args == (1,))
-            ordered(only(live, "shared authorization lacks liveness"), x_auth)
+            live = self.files.take(only(self.files.nested(shared, 27, recursive=False),
+                                        "shared authorization lacks liveness"))
+            callback = self.files.take(only(self.files.nested(live, 27, recursive=False),
+                                            "shared liveness lacks its X callback"))
+            require(live.args == (1,) and callback.args == (2,)
+                    and live.result == callback.result == 1, "failed or unrelated liveness")
+            ordered(live, x_auth)
 
 
-def _validate_fixture(f, bindings, *, fault=None):
+def _record_size(fixture):
+    preview = fixture.records.get(PREVIEW)
+    entry = fixture.initial.get(preview.leaf) if preview is not None else None
+    require(entry is not None and entry.metadata.size in (LEGACY_RECORD_SIZE, NATIVE_RECORD_SIZE),
+            "missing or unrecognized independently pinned Preview extent")
+    return entry.metadata.size
+
+
+def _validate_fixture(f, bindings, *, fault=None, snapshot=False):
     require(len(f.directory_fd) == len(f.now) == len(f.confirmation) == len(bindings)
             and all(type(fd) is int and fd >= 3 for fd in f.directory_fd)
             and f.uid >= 0 and f.issued > 0 and f.expires - f.issued == 300
-            and f.issued_tick > 0, "invalid independent fixture coordinates")
+            and f.issued_tick > 0 and type(f.grant_absent) is bool
+            and (not f.grant_absent or fault == "missing-grant"), "invalid independent fixture coordinates")
     expected_kinds = {PREVIEW} if fault else set(_RECORDS)
     require(set(f.records) == expected_kinds, "independent journal record set")
     records = f.records
@@ -580,44 +769,62 @@ def _validate_fixture(f, bindings, *, fault=None):
         require(all(type(leaf) is bytes and len(leaf) == 32 and leaf != ZERO and
                     type(entry.fingerprint) is bytes and len(entry.fingerprint) == 32
                     for leaf, entry in inventory.items()), "inventory commitment shape")
-    require(all(record.leaf in f.final and f.final[record.leaf].fingerprint == record.fingerprint
+    size = _record_size(f)
+    require(all((snapshot and record.leaf not in f.final) or
+                (record.leaf in f.final and f.final[record.leaf].fingerprint == record.fingerprint)
                 for record in records.values()), "authenticated record differs from inventoried bytes")
-    if fault:
-        require(f.initial == f.final and f.fault_consumed != ZERO
-                and f.fault_consumed not in leaves | {f.clock, f.resource, f.submission, f.resolution},
-                "fault changed the pinned inventory or misbound Consumed")
-        return
     nonce = bindings[0].nonce
     preview = records[PREVIEW].commitments
-    require(f.now[0] == f.now[1] and any(value == preview[2] for value in f.confirmation)
+    require(all(now == f.now[0] for now in f.now)
             and all(type(value) is bytes and len(value) == 32 and value not in
                     (ZERO, commitment(nonce, 4, ZERO)) for value in f.confirmation),
-            "different wall clocks or invalid confirmation operands in the pair")
+            "different wall clocks or invalid confirmation operands")
     zero_launch = commitment(nonce, 9, ZERO)
     zero_previous = commitment(nonce, 12, bytes(16))
     require(all(record.commitments[7] == zero_launch and record.commitments[10] == zero_previous
                 and all(record.commitments[i] == preview[i] for i in (0, 1, 4, 8, 9))
                 for record in records.values()), "non-standalone or unrelated journal chain")
+    if size == NATIVE_RECORD_SIZE:
+        zero_wire = commitment(nonce, 7, ZERO)
+        zero_evidence = commitment(nonce, 8, ZERO)
+        require(all(record.commitments[5] == zero_wire for kind, record in records.items() if kind < CLAIM)
+                and all(record.commitments[6] == zero_evidence for kind, record in records.items()
+                        if kind != RECEIPT), "unexpected standalone wire or evidence")
+    if fault:
+        require(f.initial == f.final and f.fault_consumed != ZERO
+                and f.fault_consumed not in leaves | {f.clock, f.resource, f.submission, f.resolution}
+                and f.confirmation == (preview[2],), "fault changed the pinned inventory or misbound its operands")
+        return
     for child, parent in ((CONSUMED, PREVIEW), (ACTION, CONSUMED), (CLAIM, CONSUMED), (RECEIPT, CLAIM)):
         require(records[child].parent_as_tag == records[parent].commitments[2], "broken authenticated parent chain")
     claim, receipt = (records[k].commitments for k in (CLAIM, RECEIPT))
     require(claim[5] == receipt[5] != commitment(nonce, 7, ZERO)
             and receipt[6] != commitment(nonce, 8, ZERO), "wire or matched evidence absent")
     new = {records[kind].leaf for kind in _RECORDS[1:]}
-    require(not set(f.initial) & (new | {f.resolution, f.submission, f.resource})
-            and {records[PREVIEW].leaf, f.clock} <= f.initial.keys()
-            and set(f.final) == set(f.initial) | new | {f.submission, f.resource}
-            and all(f.final[leaf] == entry for leaf, entry in f.initial.items()),
-            "unexpected effect, replacement or changed prior evidence")
+    if snapshot:
+        require(f.initial == f.final and f.resolution not in f.initial
+                and records[PREVIEW].leaf in f.initial, "unexpected held snapshot")
+    else:
+        # The integrated journey may already hold the persistent resource
+        # lock inode from a prior submission. It must remain byte-identical.
+        forbidden = new | {f.resolution, f.submission}
+        if size == LEGACY_RECORD_SIZE:
+            forbidden.add(f.resource)
+        require(not set(f.initial) & forbidden and preview[2] in f.confirmation
+                and {records[PREVIEW].leaf, f.clock} <= f.initial.keys()
+                and set(f.final) == set(f.initial) | new | {f.submission, f.resource}
+                and all(f.final[leaf] == entry for leaf, entry in f.initial.items()),
+                "unexpected effect, replacement or changed prior evidence")
     device = bindings[0].device
-    for leaf in leaves | {f.clock, f.submission, f.resource}:
+    inspected = (leaves | {f.clock, f.submission, f.resource}) & f.final.keys()
+    for leaf in inspected:
         entry = f.final[leaf]
-        size = 16 if leaf == f.clock else RECORD_SIZE if leaf in leaves else 0
-        require(entry.metadata.scalars() == (device, entry.metadata.inode, 0o100600, f.uid, 1, size)
+        extent = 16 if leaf == f.clock else size if leaf in leaves else 0
+        require(entry.metadata.scalars() == (device, entry.metadata.inode, 0o100600, f.uid, 1, extent)
                 and entry.metadata.inode > 0 and not entry.metadata.extended_acl, "unsafe terminal inode or extent")
-        if size == 0:
+        if extent == 0:
             require(entry.fingerprint == fingerprint(b""), "persistent lock is not empty")
-    observed = [f.final[leaf].metadata.inode for leaf in leaves | {f.clock, f.submission, f.resource}]
+    observed = [f.final[leaf].metadata.inode for leaf in inspected]
     require(len(observed) == len(set(observed)), "distinct leaves share an inode")
 
 
@@ -654,9 +861,12 @@ def _unique_request(peer, winner, graph):
     require(dial.args == (peer.port,) and (dial.result, write.result) == (0, 0),
             "wrong dial endpoint or callback value")
     for a, b in ((dial.end.ticket, accept), (accept, request.head_ticket),
+                 (accept, write.begin.ticket),
                  (write.end.ticket, request.head_ticket), (request.head_ticket, request.reply_ticket),
                  (request.reply_ticket, exchange.end.ticket)):
         graph.edge(a, b)
+    if winner.native:
+        graph.edge(winner.last_write_auth.end.ticket, request.head_ticket)
     return request
 
 
@@ -773,12 +983,14 @@ def audit_fault(*, event_file, binding, fixture, peer, fault):
     elif fault == "unused-expiry":
         row = actor.apply()
         require(row.cause == fault, "expiry was not the actual refusal")
+        if actor.native:
+            actor._identity(actor.locks[0], fixture.initial, fixture.submission)
     else:
         clock = actor.enter()
         previous = actor._preview(clock, False)
         # Fault inventories represent the targeted initial Consumed/lock
         # independently of the record's normal end-state commitments.
-        consumed = actor.read(CONSUMED)
+        consumed = actor.read(CONSUMED, actor.apply_scope)
         ordered(previous, consumed.scope)
         if fault in ("lock-unsafe-mode", "lock-symlink"):
             require(consumed.state == "missing", "lock fault occurred after consumption")
@@ -805,22 +1017,24 @@ def audit_fault(*, event_file, binding, fixture, peer, fault):
     return row
 
 
-def audit_status(*, event_file, binding, fixture, peer):
+def audit_status(*, event_file, binding, fixture, peer, reapply=False):
     """Audit an isolated status reader on an independently held inventory.
 
     The expected record commitments can describe absent future records.
     Only records present in the snapshot may have successful reads. Missing
     here requires absence throughout the held snapshot, unlike a racing
     apply, whose Missing is adjudicated against the other actor's intervals.
+    Set reapply for the independently invoked +301 identical apply.
     """
     stream = decode_events(event_file, binding)
-    require(binding.role == 1 and len(fixture.directory_fd) == 1 and
-            set(fixture.records) == set(_RECORDS) and fixture.initial == fixture.final,
-            "status fixture snapshot or binding")
+    require(binding.role == 1, "status fixture binding")
+    _validate_fixture(fixture, (binding,), snapshot=True)
+    require(type(reapply) is bool and (not reapply or fixture.now == (fixture.issued + 301,)),
+            "settled reapply needs the separate +301 clock")
     _empty_peer(peer)
     _tickets(fixture, (stream,), ()).check()
     actor = _Process(stream, fixture)
-    row = actor.status()
+    row = actor.status(reapply=reapply)
     for kind, access in actor.reads:
         leaf = fixture.resolution if kind == RESOLUTION else fixture.records[kind].leaf
         if access.state == "verified":
