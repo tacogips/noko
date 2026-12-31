@@ -35,12 +35,26 @@ def audit_derivations(code, ledger):
     trusted_after = "\n\nend XAcquisition\n\n" + (HERE / "Proofs.lean.in").read_text() + "\n"
     if before != trusted_before or after != trusted_after:
         raise ValueError("certificate support or proof text differs from reviewed templates")
+    # Audit the factored action bodies under exactly the inline constructor rules.
+    parts = {}
+    for match in re.finditer(r"^def (part_\w+) : (?:Expr|Block) [^\n]+ :=\n  (.+)$",
+                             generated, re.MULTILINE):
+        part, body = match.groups()
+        if part in parts:
+            raise ValueError(f"duplicate action part {part}")
+        parts[part] = body
     previous = set()
     for match in re.finditer(r'^def q_(\w+) : Decl [^\n]+ :=\n  ⟨("(?:[^"\\]|\\.)*"), (.+)⟩$',
                              generated, re.MULTILINE):
         name, label, body = match.groups()
         if json.loads(label) != name or name in previous or name not in ledger["spans"]:
             raise ValueError(f"wrong declaration identity for {name}")
+        if name in {"flock", "validate"}:
+            for suffix in ("value", "rest"):
+                part = f"part_{name}_{suffix}"
+                if part not in parts or len(re.findall(rf"\b{part}\b", body)) != 1:
+                    raise ValueError(f"wrong action part binding for {name}")
+                body = re.sub(rf"\b{part}\b", lambda _: parts.pop(part), body)
         refs = set()
         at = 0
         while at < len(body):
@@ -62,11 +76,11 @@ def audit_derivations(code, ledger):
         previous.add(name)
     actual = set(re.findall(r"^def q_(\w+) :", generated, re.MULTILINE))
     expected = set(ledger["spans"]) - {"module", "Result", "Caller", "State", "Input", "state", "input"}
-    if previous != actual or previous != expected:
+    if parts or previous != actual or previous != expected:
         raise ValueError("missing typed derivation")
     # Only the reviewed definition and theorem forms may appear at this layer.
     top_level = (
-        r"(?:def (?:q_\w+|bytes_\d+|sourceBytes|tokens_\d+) "
+        r"(?:def (?:q_\w+|part_(?:flock|validate)_(?:value|rest)|bytes_\d+|sourceBytes|tokens_\d+) "
         r"|theorem (?:lex_\d+|span_\w+|checked_\w+|uniqueSelectedNames) "
         r"|#print axioms checked_\w+$)"
     )

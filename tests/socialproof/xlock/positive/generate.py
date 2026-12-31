@@ -417,11 +417,37 @@ class Elaborator:
             raise ValueError(f"unexpected declaration {name!r}, wanted {expected!r}")
         ambient = [] if kind.startswith("pure") else GLOBALS
         want = "action" if kind == "action" else annotation
-        ty, code = self.expr(node, params + ambient, want)
+        ctx = params + ambient
+        parts = []
+        if name in ("validate", "flock"):
+            # Give the proof a reduction boundary at the final source binding.
+            # Both terms still come from this declaration's parsed tokens.
+            if node[0] != "block" or not node[1] or node[1][-1][0] != "value":
+                raise ValueError(f"missing final value binding in {name}")
+            _, binds, body = node
+            prefix = []
+            for binder, rhs in binds[:-1]:
+                ty, term = self.expr(rhs, ctx)
+                prefix.append((binder, term))
+                ctx = [(binder, ty)] + ctx
+            value = f"part_{name}_value"
+            rest = f"part_{name}_rest"
+            _, rhs = self.expr(binds[-1][1], ctx, "str")
+            parts.append(f"def {value} : Expr {context(ctx)} .str :=\n  {rhs}")
+            ctx = [("value", "str")] + ctx
+            ty, term = self.expr(body, ctx, want)
+            parts.append(f"def {rest} : Block {context(ctx)} {lean_type(ty)} :=\n"
+                         f"  {ctor('Block.body', term)}")
+            block = ctor("Block.bind", quote("value"), value, rest)
+            for binder, term in reversed(prefix):
+                block = ctor("Block.bind", quote(binder), term, block)
+            code = ctor("Expr.block", block)
+        else:
+            ty, code = self.expr(node, ctx, want)
         self.decls[name] = ty, params, ambient
         signature = context(params)
         decl = f'def q_{name} : Decl .{kind} {signature} {lean_type(ty)} :=\n  ⟨{quote(name)}, {code}⟩'
-        return decl, f"(q_{name}.code {truth(parameters)} {truth(annotation is not None)})"
+        return "\n\n".join([*parts, decl]), f"(q_{name}.code {truth(parameters)} {truth(annotation is not None)})"
 
 
 def layout(lines):
@@ -517,7 +543,7 @@ def generate(raw, control):
                    f"  Checked.ofSpan _ span_{name} (by rfl) (by rfl)")
         rows[name] = {"lines": list(SPANS[name]), "bytes": [start, end],
                       "chunks": indices, "tokens": len(tokens),
-                      "references": sorted(set(re.findall(r"\bq_([a-zA-Z_0-9]+)\b", decl.split(":=", 1)[1]))
+                      "references": sorted(set(re.findall(r"\bq_([a-zA-Z_0-9]+)\b", decl)) - {name}
                                            if name in compiler.decls else []),
                       "judgment": f"XAcquisition.checked_{name}"}
     inventory = lean_list(quote(n) for n in rows if n != "module")

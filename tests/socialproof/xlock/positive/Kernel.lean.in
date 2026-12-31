@@ -107,6 +107,10 @@ structure Eval (t : Ty) where
   value : t.Val
   defined : Bool := true
 
+def Eval.select (test : Eval .bool) (yes no : Eval t) : Eval t :=
+  ⟨if test.value then yes.value else no.value,
+    test.defined && (if test.value then yes.defined else no.defined)⟩
+
 inductive Env : Ctx → Type where
   | nil : Env []
   | cons (value : Eval b.2) (rest : Env Γ) : Env (b :: Γ)
@@ -161,10 +165,7 @@ def Expr.group (x : Expr Γ t) : Expr Γ t :=
 def Expr.ite (c : Expr Γ .bool) (x y : Expr Γ t) : Expr Γ t :=
   ⟨⟨["if", "("] ++ c.code.tokens ++ [")"] ++ x.code.tokens ++ ["else"] ++ y.code.tokens,
     0, c.code.valid && x.code.valid && y.code.valid⟩,
-    fun env =>
-      let test := c.eval env
-      ⟨if test.value then (x.eval env).value else (y.eval env).value,
-        test.defined && (if test.value then (x.eval env).defined else (y.eval env).defined)⟩⟩
+    fun env => Eval.select (c.eval env) (x.eval env) (y.eval env)⟩
 
 inductive Bin : Ty → Ty → Ty → Type where
   | strEq : Bin .str .str .bool

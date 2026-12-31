@@ -25,11 +25,17 @@ constructors. Review the fixed interpretation in `Kernel.lean.in` and
 `Source.lean.in` against Quint.
 
 The symbolic proofs cover indices 1, 2 and 3 for three-caller states.
+Flock and validation each check the source-derived `value` binding before
+reducing the guard and both successor assignments. The byte audit checks
+the factored expressions with the same constructor and dependency rules as
+the inline bodies.
 Successful validation clears the cause. Flock preserves the empty cause
 on held, and an `EWOULDBLOCK` conflict preserves the acting fd and both
 opponents through cleanup. The acquisition theorem requires the acting
 caller's empty pre-cause. The certificate gives enabled examples for held
 and contention in both process orientations, plus a local child conflict.
+An unsafe-leaf validation witness checks that metadata I/O takes precedence
+and rejects a successor with the unsafe event substituted.
 The original close and exclusive clauses are exercised by ordinary positive
 steps and the three original mutant transitions. The fixture edge separately
 checks the call that passes its local `leaf` into the event's `value` parameter.
