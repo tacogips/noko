@@ -63,6 +63,7 @@ Install_Run :: struct {
 	attempted: bool,
 	uncertain: bit_set[dd.Slot],
 	cleanup_error: dd.Error,
+	transaction_hint: dd.ID,
 }
 
 @(private)
@@ -70,11 +71,12 @@ install_fail :: proc(run: ^Install_Run, err: dd.Error, decision := dd.Decision.R
 	out := dd.Outcome{decision = decision, primary = err, state = run.record.state,
 		publication = .Unchanged, transaction = run.record.journal.transaction, cleanup = run.cleanup_error}
 	if out.transaction == {} do out.transaction = run.record.preparing.transaction
+	if out.transaction == {} && run.attempted do out.transaction = run.transaction_hint
 	for slot in dd.Slot {
 		if run.snapshot.slots[slot] != {} do out.remaining += {slot}
 	}
 	if run.record.preparing != {} && run.record.preparing.candidate != {} do out.remaining += {.Candidate}
-	out.remaining += run.uncertain
+	if run.attempted do out.remaining += run.uncertain
 	if run.attempted || run.record.journal != {} || run.record.preparing != {} ||
 	   decision == .Recovery_Required {
 		out.publication = .Recovery_Required
@@ -102,7 +104,8 @@ install_roots :: proc(run: ^Install_Run) -> bool {
 	_, w, we := workspace_descriptor(run.workspace)
 	if re != .None || we != .None || r == w do return false
 	a, b := &run.root.directory, &run.workspace.directory
-	return disjoint(string(a.path[:a.length]), string(b.path[:b.length]))
+	return a.length + len("/.delivery-retired-previous/") + INSTALL_LONGEST_MEMBER < PATH_CAP &&
+		disjoint(string(a.path[:a.length]), string(b.path[:b.length]))
 }
 
 // The command can include this bounded text in its I/O-free help path.
@@ -268,9 +271,9 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 			if err != .None do return step, install_fail(run, err, .Unauthorized)
 			consumed = true
 			owned_transaction = step.transaction
+			run.transaction_hint = step.transaction
 		}
 		if step.transaction != owned_transaction do return step, install_fail(run, .Identity)
-		run.attempted = true
 		if step.change.source != .None do run.uncertain += {step.change.source}
 		if step.change.destination != .None do run.uncertain += {step.change.destination}
 		if step.change.effect == .Copy_Candidate do run.uncertain += {.Candidate}
@@ -372,12 +375,14 @@ move_installed :: proc(run: ^Install_Run, change: dd.Change) -> dd.Error {
 	}
 	if change.effect == .Swap {
 		if change.before_destination == {} do return .Identity
+		run.attempted = true
 		if install_rename(i32(run.fd), src, i32(run.fd), dst, 2) != 0 {
 			why := posix.errno()
 			return .Unsupported if why == .ENOTSUP || why == .ENOSYS else .IO
 		}
 	} else {
 		if change.before_destination != {} do return .Identity
+		run.attempted = true
 		if !renameexcl.rename(run.fd, src, run.fd, dst) do return .IO
 	}
 	if !install_sync(run.fd) do return .IO

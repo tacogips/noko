@@ -31,6 +31,9 @@ install_layout := [dd.BUNDLE_MEMBER_COUNT]Install_Layout{
 }
 
 @(private)
+INSTALL_LONGEST_MEMBER :: len("Contents/Resources/NokoAppIcon.icns")
+
+@(private)
 INSTALL_ALL_MEMBERS :: u16((1 << dd.BUNDLE_MEMBER_COUNT) - 1)
 
 @(private)
@@ -391,7 +394,7 @@ copy_from_stage :: proc(run: ^Install_Run, request: dd.Request, transaction: dd.
 	path: [PATH_CAP]u8
 	length := fd_path(source, &path)
 	w := &run.workspace.directory
-	if length <= w.length + 1 || path[w.length] != '/' || string(path[:w.length]) != string(w.path[:w.length]) ||
+	if length <= w.length + 1 || length + 1 + INSTALL_LONGEST_MEMBER >= PATH_CAP || path[w.length] != '/' || string(path[:w.length]) != string(w.path[:w.length]) ||
 	   !strings.has_suffix(string(path[:length]), "/Noko.app") ||
 	   !private_install_stat(source_stat, DIR_MODE | 0o755, device) || !no_acl(source) ||
 	   install_xattrs(i32(source), nil, 0, 0) != 0 ||

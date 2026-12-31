@@ -372,7 +372,15 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	_, stale := local.install_preview(&root, &ws, rollback)
 	testing.expect_value(t, stale.primary, .Stale)
 
-	remove := dd.Request{verb = .Uninstall, expect = rolled.state}
+	return_to_b := dd.Request{verb = .Rollback, expect = rolled.state, bundle = PIN_B}
+	back_grant := request_grant(t, &root, &ws, &return_to_b, 9)
+	returned := local.apply(&root, &ws, return_to_b, &back_grant)
+	testing.expect_value(t, returned.primary, .None)
+	testing.expect_value(t, returned.state.current, PIN_B)
+	testing.expect_value(t, file_inode(dst, "Noko.app"), b)
+	testing.expect_value(t, file_inode(dst, ".delivery-previous"), a)
+
+	remove := dd.Request{verb = .Uninstall, expect = returned.state}
 	g = request_grant(t, &root, &ws, &remove, 6)
 	// An unrelated directory substituted for a retained generation must
 	// survive, even when its name is the expected previous slot.
@@ -393,14 +401,17 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	testing.expect_value(t, injected.primary, .Membership)
 	testing.expect_value(t, injected.publication, .Recovery_Required)
 	testing.expect(t, !f.seen[6])
-	testing.expect_value(t, file_inode(dst, "Noko.app"), a)
+	testing.expect_value(t, file_inode(dst, "Noko.app"), b)
 	testing.expect(t, posix.unlinkat(app, "unknown", {}) == .OK)
 	removed := local.apply(&root, &ws, remove, &g)
 	testing.expect_value(t, removed.primary, .None)
 	testing.expect_value(t, removed.publication, .Committed)
 	testing.expect_value(t, removed.state.current, dd.Bundle_Pin{})
 	testing.expect_value(t, removed.state.previous, dd.Bundle_Pin{})
+	testing.expect_value(t, local.root_close(&root), .None)
+	root = fixture_root(t, dst, &ws, &f)
 	testing.expect_value(t, local.apply(&root, &ws, remove, &g).state.sequence, removed.state.sequence)
+	testing.expect_value(t, local.apply(&root, &ws, {verb = .Status}, nil).state, removed.state)
 	testing.expect_value(t, file_inode(dst, "Noko.app"), 0)
 	testing.expect_value(t, file_inode(dst, ".delivery-retired-current"), 0)
 	testing.expect_value(t, file_inode(dst, ".delivery-retired-previous"), 0)

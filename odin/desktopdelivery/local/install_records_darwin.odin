@@ -331,6 +331,7 @@ save_next :: proc(run: ^Install_Run, proposed: Install_Record) -> dd.Error {
 	next := proposed
 	if !install_roots(run) || !control_current(run) do return .Identity
 	if run.control < 0 {
+		run.attempted = true
 		if posix.mkdirat(run.fd, INSTALL_CONTROL, file_mode(0o700)) != .OK do return .IO
 		fd, st, err := open_install_node(run.fd, INSTALL_CONTROL, DIR_MODE | 0o700, run.root.directory.id.device)
 		if err != .None do return err
@@ -343,6 +344,7 @@ save_next :: proc(run: ^Install_Run, proposed: Install_Record) -> dd.Error {
 	bytes: [INSTALL_RECORD_CAP]u8
 	n, err := encode_install_record(next, bytes[:])
 	if err != .None do return err
+	run.attempted = true
 	fd := posix.openat(run.control, INSTALL_PENDING, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, file_mode(0o600))
 	if fd < 0 do return .IO
 	device := run.root.directory.id.device
