@@ -110,3 +110,81 @@ and terminal exits. Require a genuine violation for each negative,
 including simultaneous live holds for the replacement control. Replay
 the ordinary witnesses against the native consumer after the reviewed
 Odin change. Formal outcomes and replay are pending.
+
+## Fresh native primitive projections
+
+`submission_primitive.py` joins one committed ITF member to a fresh audited
+candidate lockprobe trial. It calls the reviewed `submission_witness.Trial`
+and preserves the original trial record, sealed event areas, shared counter,
+both pipe directions and empty child logs. The parent also records its
+inventory checkpoints and launch and reap boundaries. The trial runs in the
+existing private offline fixture. Keep the build and evidence directories in
+place, private, on the same Darwin host through verification.
+
+| ITF member stem | Native fixture and fixed mapping | Projected steps |
+| --- | --- | --- |
+| `reversed_creator_holder_run` | Absent, reverse. Native roles 1 and 2 map to ITF actors 1 and 2. | 0, 1, 5, 10–17 |
+| `disappearance_run` | Existing disposable inode. Native role 2 is ITF actor 2 and starts first. Role 1 is a companion control. | 0, 1, 5–8 |
+| `symlink_refusal_run` | Symlink to the synthetic sentinel. Native role 1 is ITF actor 1. Role 2 is a companion control. | 0, 1, 5–7 |
+| `unsafe_refusal_run` | Regular 0644 file in the private directory. Native role 1 is ITF actor 1. Role 2 is a companion control. | 0, 1, 5–9 |
+
+Both native roles must independently pass the approved reader and pair
+proof. Companion observations establish the physical control and remain
+outside the ITF actor map. The verifier reports projected lock observations
+with event, invocation, lifetime and interval references, and reports
+unmatched steps and fields as open. The primitive cannot observe X admission,
+Missing Consumed reads, protected X work, public result, peer or host
+publication. The reversed trial's peer directory check occurs after the
+creator gap. To compare the ITF ordering at steps 9–10 would require a
+separate pre-exclusive pause after the peer's successful code 6 and before its
+first code 8, with the peer paused before the creator's open. The successful
+peer directory validation is still required for the later projected open.
+The held prefix has the actual child return, held inventory and independent
+same-inode parent conflict. The checked primitive teardown is reported
+separately. Step 45 needs an X-scoped release after the missing X work and
+return authorization.
+
+From the checkout root, run the projection fixtures separately from the
+native capture.
+
+```sh
+python3 -B -m unittest discover -s tests/socialproof/xlock -p 'submission_primitive_test.py'
+```
+
+For each directed member use a new plan name, sample number and capture
+directory name. Use the approved ITF generation summary and its independently
+recorded digest. Set `private` to the canonical path of a private 0700
+coordinator-owned build and capture directory. It contains a private 0600
+`build.json` for the four approved helper configurations and the boundary
+hook. Use the independently recorded build digest and the checked consumer
+revision. Keep the existing primitive matrix and all its controls as a
+separate gate. The selective capture below adds one bound trial per member.
+
+```sh
+# Set name to the member stem from the table and itf_root to its original ITF root.
+args=(
+  --private "$private" --build build.json --build-sha256 "$build_sha"
+  --revision "$checked_consumer_revision"
+  --summary "$itf_summary" --summary-sha256 "$itf_summary_sha"
+  --name "named/$name.itf.json" --itf "$itf_root/named/$name.itf.json"
+  --sample "$sample" --plan "$name-$sample.plan.json" --trial "$name-$sample"
+)
+script=tests/socialproof/xlock/submission_primitive.py
+python3 -B "$script" "${args[@]}" prepare
+# Record the plan digest and complete foreground log before launching capture.
+python3 -B "$script" "${args[@]}" capture --plan-sha256 "$plan_sha"
+# Use the binding digest emitted before child launch and the evidence digest
+# emitted after cleanup, both from this capture's original foreground log.
+python3 -B "$script" "${args[@]}" verify --plan-sha256 "$plan_sha" \
+  --binding-sha256 "$binding_sha" --evidence-sha256 "$evidence_sha"
+```
+
+Record each command, complete foreground log path, terminal exit,
+commitment and original evidence bundle. Preserve any failed trial and its
+inputs. The private bundle contains exact synthetic exec operands and raw
+streams. Share the projection report and digests in the handoff. A verified
+projection reports `status: partial` and `accepted: false`. Exit zero records
+agreement on the listed projection. Any mismatch or missing retained
+evidence exits nonzero. Keep full ITF replay and the broader coordination
+gates open. The historical `xphys3` output has no pre-launch ITF binding
+and is ineligible for these commands.
