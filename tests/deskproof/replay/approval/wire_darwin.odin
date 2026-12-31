@@ -9,6 +9,8 @@ import "core:mem/virtual"
 import "core:os"
 import "core:reflect"
 import "core:strconv"
+import "core:sys/posix"
+import link "../../transport/link"
 import dd "../../../../odin/desktopdelivery"
 
 @(private)
@@ -306,6 +308,9 @@ decode_root :: proc(s: Site, v: json.Value, history: ^History) -> (decoded: json
 	return items, true
 }
 
+@(private)
+APPROVAL_BOUND :: #config(DESKPROOF_BOUND, false)
+
 // Validate all rows before allocating any native fixture. The coordinator owns argv.
 check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	s := Site{path, 0}
@@ -316,27 +321,100 @@ check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	defer virtual.arena_destroy(&scratch)
 	context.temp_allocator = virtual.arena_allocator(&scratch)
 	context.allocator = allocator
-	data, err := os.read_entire_file(path, allocator)
-	if err != nil {return fail(s, "trace.read", "readable ITF", err)}
-	defer delete(data, allocator)
-	return check_bytes(path, data, allocator)
+	when APPROVAL_BOUND {
+		if len(os.args) != 3 do return fail(s, "launch.argv", "exactly one approval history", len(os.args))
+		return check_bound_trace(path, allocator)
+	} else {
+		data, err := os.read_entire_file(path, allocator)
+		if err != nil {return fail(s, "trace.read", "readable ITF", err)}
+		defer delete(data, allocator)
+		return check_bytes(path, data, allocator)
+	}
 }
 
 @(private)
 check_bytes :: proc(path: string, data: []byte, allocator: mem.Allocator) -> bool {
+	rows, history, ok := decode_rows(path, data, allocator)
+	if !ok do return false
+	defer delete(rows, allocator)
+	return replay(path, rows, history)
+}
+
+@(private)
+decode_rows :: proc(path: string, data: []byte, allocator: mem.Allocator) -> (decoded: []Row, scheme: History, success: bool) {
 	s := Site{path, 0}
-	if bytes.index_byte(data, 0) >= 0 {return fail(s, "JSON", "no NUL bytes", "NUL byte")}
+	if bytes.index_byte(data, 0) >= 0 {return nil, {}, fail(s, "JSON", "no NUL bytes", "NUL byte")}
 	root, err := json.parse(data, .JSON, true, allocator)
-	if err != nil {return fail(s, "JSON", json.Error.None, err)}
+	if err != nil {return nil, {}, fail(s, "JSON", json.Error.None, err)}
 	defer json.destroy_value(root, allocator)
 	history: History
 	items := decode_root(s, root, &history) or_return
 	rows, alloc_err := make([]Row, len(items), allocator)
-	if alloc_err != nil {return fail(s, "states.allocate", "allocated rows", alloc_err)}
-	defer delete(rows, allocator)
+	if alloc_err != nil {return nil, {}, fail(s, "states.allocate", "allocated rows", alloc_err)}
 	for item, n in items {
 		s.step = n
-		rows[n] = decode_row(s, item, history) or_return
+		row, ok := decode_row(s, item, history)
+		if !ok {
+			delete(rows, allocator)
+			return nil, {}, false
+		}
+		rows[n] = row
 	}
-	return replay(path, rows, history)
+	return rows, history, true
+}
+
+@(private)
+read_bound_trace :: proc(path: string, allocator: mem.Allocator) -> ([]u8, link.Error) {
+	name: link.Path
+	if len(path) < 2 || len(path) >= len(name) || path[0] != '/' || bytes.index_byte(transmute([]u8)path, 0) >= 0 {
+		return nil, .Path
+	}
+	copy(name[:], path)
+	fd := posix.open(cstring(raw_data(name[:])), {.NOFOLLOW, .NONBLOCK, .CLOEXEC})
+	if fd < 0 do return nil, .Read
+	st: posix.stat_t
+	err := link.Error.None
+	if posix.fstat(fd, &st) != .OK || transmute(u16)st.st_mode != 0o100400 ||
+	   st.st_uid != posix.geteuid() || st.st_nlink != 1 || st.st_size <= 0 || st.st_size >= posix.off_t(max(int)) {
+		err = .Path
+	}
+	data: []u8
+	if err == .None {
+		alloc_err: mem.Allocator_Error
+		data, alloc_err = make([]u8, int(st.st_size), allocator)
+		if alloc_err != nil do err = .Allocate
+	}
+	if err == .None do err = read_trace_bytes(fd, cstring(raw_data(name[:])), st, data)
+	if posix.close(fd) != .OK {
+		if err == .None do err = .Close
+		_ = fail({path, 0}, "trace.close", POSIX_OK, posix.errno())
+	}
+	if err == .None do return data, err
+	delete(data, allocator)
+	return nil, err
+}
+
+@(private)
+read_trace_bytes :: proc(fd: posix.FD, name: cstring, st: posix.stat_t, data: []u8) -> link.Error {
+	for at := 0; at < len(data); {
+		n := posix.pread(fd, raw_data(data[at:]), uint(len(data))-uint(at), posix.off_t(at))
+		if n < 0 && posix.errno() == .EINTR do continue
+		if n <= 0 do return .Read
+		at += int(n)
+	}
+	extra: u8
+	for {
+		n := posix.pread(fd, &extra, 1, posix.off_t(len(data)))
+		if n < 0 && posix.errno() == .EINTR do continue
+		if n != 0 do return .Trailing
+		break
+	}
+	opened, named: posix.stat_t
+	if posix.fstat(fd, &opened) != .OK || posix.lstat(name, &named) != .OK do return .Path
+	for state in ([2]posix.stat_t{opened, named}) {
+		if state.st_dev != st.st_dev || state.st_ino != st.st_ino || state.st_mode != st.st_mode ||
+		   state.st_uid != st.st_uid || state.st_nlink != st.st_nlink || state.st_size != st.st_size ||
+		   state.st_mtim != st.st_mtim || state.st_ctim != st.st_ctim {return .Path}
+	}
+	return .None
 }

@@ -5,6 +5,8 @@ import "core:crypto/sha2"
 import "core:mem"
 import "core:os"
 import "core:sys/posix"
+import "core:time"
+import link "../../transport/link"
 import dd "../../../../odin/desktopdelivery"
 import local "../../../../odin/desktopdelivery/local"
 
@@ -35,6 +37,7 @@ Fixture :: struct {
 	attempt: ^Attempt,
 	consume_probe: proc(^Fixture, dd.Grant) -> dd.Error,
 	stop_from: dd.Root_ID,
+	clock_control: ^Clock_Control,
 }
 
 @(private)
@@ -119,6 +122,7 @@ bind_fixture :: proc(s: Site, f: ^Fixture, store_fd: posix.FD) -> bool {
 		decide = fixture_decide, inspect = fixture_inspect, source = source,
 		acquire = fixture_acquire, release = fixture_release, consume = fixture_consume,
 		profile_compatible = fixture_compatible, cancelled = fixture_cancelled,
+		created = fixture_created, clock_veto = fixture_clock_veto,
 	})
 	return same(s, "fixture.bind", dd.Error.None, err)
 }
@@ -145,6 +149,12 @@ fixture_decide :: proc(r: dd.Request, snapshot: dd.Snapshot, grant: dd.Grant) ->
 	// and local.install_preview, whose policy callbacks are synchronous.
 	f := (^Fixture)(context.user_ptr)
 	f.snapshot = snapshot
+	c := f.clock_control
+	if c != nil && c.effect_seen && !c.publication_seen && snapshot.receipt_transaction == c.grant.transaction {
+		c.publication_seen = true
+		image, ok := clock_effect_image(f, c)
+		c.published, c.failed = image, c.failed || !ok
+	}
 	return dd.decide(r, snapshot, grant)
 }
 
@@ -161,8 +171,14 @@ fixture_acquire :: proc(user: rawptr, root: dd.Root_ID) -> dd.Error {
 fixture_release :: proc(user: rawptr) -> dd.Error {
 	f := (^Fixture)(user)
 	if !f.lease {return .Authority}
+	c := f.clock_control
+	if c != nil && c.publication_seen {
+		image, ok := clock_effect_image(f, c)
+		c.released, c.failed = image, c.failed || !ok
+	}
 	f.lease = false
 	f.releases += 1
+	if c != nil do return c.release_error
 	return .None
 }
 
@@ -173,6 +189,7 @@ fixture_consume :: proc(user: rawptr, g: dd.Grant) -> dd.Error {
 	f.last_nonce = g.nonce
 	f.consumes += 1
 	if f.attempt != nil {return observe_consume(f.attempt, g)}
+	if f.clock_control != nil {return clock_consume(f, g)}
 	if f.consume_probe != nil {return f.consume_probe(f, g)}
 	if f.refuse_consume {return .Authority}
 	return .None
@@ -187,6 +204,23 @@ fixture_compatible :: proc(user: rawptr, from, to: dd.Bundle_Pin) -> bool {
 @(private)
 fixture_cancelled :: proc(user: rawptr) -> bool {
 	f := (^Fixture)(user)
+	a := f.attempt
+	if a != nil && a.effect && a.q.last.result == .Allow && !a.observed_effect {
+		image, observed := install_image(a.site, f)
+		install_locked, lock_seen := held(a.site, f.root_fd)
+		if !observed || !lock_seen || !install_locked || !f.lease || image == a.image {
+			a.failed = true
+			_ = fail(a.site, "effect.first", "first durable change under installer custody", "unavailable")
+			return true
+		}
+		a.first, a.observed_effect = image, true
+	}
+	c := f.clock_control
+	if c != nil && c.cuts == 3 && c.veto == .Invalid && !c.effect_seen {
+		c.effect_seen = true
+		image, ok := clock_effect_image(f, c)
+		c.first, c.failed = image, c.failed || !ok
+	}
 	return f.stop_from != {} && file_id(f.root_fd, "Noko.app") != f.stop_from
 }
 
@@ -339,4 +373,197 @@ seed_install :: proc(s: Site, f: ^Fixture, state: dd.State, p: dd.Bundle_Pin, se
 	return out, same(s, "seed.consumeCount", before+1, f.consumes) &&
 		same(s, "seed.cleanup", dd.Error.None, out.cleanup) &&
 		same(s, "seed.leaseBalance", f.acquires, f.releases)
+}
+
+@(private)
+Clock_Control :: struct {
+	owner: ^Fixture,
+	site: Site,
+	grant: dd.Grant,
+	before, first, published, released: Install_Image,
+	start, consume_at, consume_returned: u64,
+	samples: [3]u64,
+	veto: local.Install_Clock_Cut,
+	cuts, consume_calls, created: int,
+	expire, effect_seen, publication_seen, failed, substitute, substituted: bool,
+	consume_error, release_error: dd.Error,
+	competition: proc(^Fixture, ^Clock_Control, dd.Grant) -> bool,
+}
+
+@(private)
+fixture_created :: proc(user: rawptr, _: local.Install_Creation, _: posix.FD) {
+	f := (^Fixture)(user)
+	if f.clock_control != nil do f.clock_control.created += 1
+}
+
+@(private)
+clock_effect_image :: proc(f: ^Fixture, c: ^Clock_Control) -> (image: Install_Image, success: bool) {
+	root_locked := held(c.site, f.root_fd) or_return
+	outer_locked := held(c.site, f.parent_fd) or_return
+	if !same(c.site, "effect.installLock", true, root_locked) ||
+	   !same(c.site, "effect.outerLock", true, outer_locked) ||
+	   !same(c.site, "effect.adapterLease", true, f.lease) {return {}, false}
+	return install_image(c.site, f)
+}
+
+@(private)
+clock_checkpoint :: proc(f: ^Fixture, c: ^Clock_Control, g: dd.Grant) -> bool {
+	root_locked := held(c.site, f.root_fd) or_return
+	outer_locked := held(c.site, f.parent_fd) or_return
+	image := install_image(c.site, f) or_return
+	return same(c.site, "clock.user", c.owner, f) &&
+		same(c.site, "clock.grant", c.grant == g, true) &&
+		same(c.site, "clock.adapterLease", true, f.lease) &&
+		same(c.site, "clock.installLock", true, root_locked) &&
+		same(c.site, "clock.outerLock", true, outer_locked) &&
+		same(c.site, "clock.recordAndTreesUnchanged", true, image == c.before)
+}
+
+@(private)
+fixture_clock_veto :: proc(user: rawptr, cut: local.Install_Clock_Cut, g: dd.Grant, sample: u64) -> bool {
+	after := clock_ns(4)
+	f := (^Fixture)(user)
+	if f.attempt != nil do return attempt_clock_veto(f, cut, g, sample, after)
+	c := f.clock_control
+	if c == nil do return true
+	i := c.cuts
+	if i >= len(c.samples) || cut != local.Install_Clock_Cut(i+1) ||
+	   sample == 0 || sample < c.start || sample >= g.deadline || sample > after ||
+	   (i > 0 && sample < c.samples[i-1]) || !clock_checkpoint(f, c, g) ||
+	   (cut == .First_Enactment && (c.consume_calls != 1 || c.consume_returned == 0 || sample < c.consume_returned)) {
+		c.failed = true
+		return fail(c.site, "clock.cut", "ordered, live, lock-local sample", cut)
+	}
+	c.samples[i] = sample
+	c.cuts += 1
+	if c.competition != nil && (cut == .Snapshot || cut == .Grant) && !c.competition(f, c, g) {
+		c.failed = true
+		return false
+	}
+	if cut == .First_Enactment && c.substitute {
+		if posix.renameat(f.root_fd, "Noko.app", f.root_fd, "held-clock-app") != .OK {
+			c.failed = true
+			return false
+		}
+		c.substituted = true
+		fd := directory(f.root_fd, "Noko.app")
+		if fd < 0 || posix.close(fd) != .OK {
+			c.failed = true
+			return false
+		}
+	}
+	return cut != c.veto
+}
+
+@(private)
+clock_consume :: proc(f: ^Fixture, g: dd.Grant) -> dd.Error {
+	c := f.clock_control
+	c.consume_at = clock_ns(4)
+	c.consume_calls += 1
+	if c.cuts != 2 || c.consume_at < c.samples[1] || c.consume_at >= g.deadline || !clock_checkpoint(f, c, g) {
+		c.failed = true
+		return .Identity
+	}
+	if c.consume_error != .None do return c.consume_error
+	if c.expire {
+		for _ in 0..<3 {
+			now := clock_ns(4)
+			if now >= g.deadline do break
+			if now < c.consume_at || g.deadline - now > u64(time.Second) {
+				c.failed = true
+				return .IO
+			}
+			time.sleep(time.Duration(g.deadline - now))
+		}
+	}
+	c.consume_returned = clock_ns(4)
+	if c.consume_returned < c.consume_at || (c.expire && c.consume_returned < g.deadline) {
+		c.failed = true
+		return .IO
+	}
+	return .None
+}
+
+// The foreground checkout owns both names, its outer lease and the peer
+// endpoint. Only link's poller services the ticket, under the row deadline.
+@(private)
+Approval_Parent :: struct {
+	dirs: [3]posix.FD,
+	sockets: [2]posix.FD,
+	frame: [474]u8,
+	sent: int,
+}
+
+@(private)
+open_approval_parent :: proc(p: ^Approval_Parent, parent: ^link.Parent_Fds, root: ^link.Path) -> link.Error {
+	p.dirs[2] = posix.open(cstring(raw_data(root[:])), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if p.dirs[2] < 0 || flock(i32(p.dirs[2]), 2|4) != 0 do return .Parent
+	for leaf, i in ([2]cstring{"workspace", "install"}) {
+		p.dirs[i] = directory(p.dirs[2], leaf)
+		if p.dirs[i] < 0 do return .Parent
+	}
+	sockets: [2]posix.FD
+	if posix.socketpair(.UNIX, .STREAM, {}, &sockets) != .OK do return .Parent
+	p.sockets = sockets
+	for fd in p.sockets {
+		if posix.fcntl(fd, .SETFD, i32(1)) < 0 do return .Parent
+	}
+	cur := &link.Cursor{data = p.frame[:]}
+	link.put_bytes(cur, transmute([]u8)string("NOKODLV1"))
+	for fd in ([3]posix.FD{p.dirs[2], p.dirs[0], p.dirs[1]}) {
+		pin := file_id(fd)
+		if pin == {} do return .Parent
+		link.put_be(cur, pin.device)
+		link.put_be(cur, pin.inode)
+	}
+	// This valid status invocation carries neither a nonce nor a transaction.
+	caller, run := tag_id(1), tag_id(2)
+	link.put_bytes(cur, caller[:])
+	link.put_bytes(cur, run[:])
+	no_authority: [32]u8
+	link.put_bytes(cur, no_authority[:])
+	now := clock_ns(4)
+	window :: u64(30_000_000_000)
+	if now == 0 || now > max(u64)-window do return .Timeout
+	link.put_be(cur, now+window)
+	command := [7]u8{'s','t','a','t','u','s',0}
+	digest := link.digest(command[:])
+	link.put_bytes(cur, digest[:])
+	// Workspace metadata, build operands and both flags are absent for Status.
+	padding: [314]u8
+	link.put_bytes(cur, padding[:])
+	if !link.exact(cur) do return .Frame
+	parent.approval = {p.dirs[0], p.dirs[1], p.sockets[1], p.dirs[2], 0, 0}
+	parent.peer = p.sockets[0]
+	parent.interests, parent.service, parent.service_data = approval_parent_interest, service_approval_ticket, p
+	return .None
+}
+
+@(private)
+approval_parent_interest :: proc(data: rawptr) -> posix.Poll_Event {
+	p := (^Approval_Parent)(data)
+	return {.OUT} if p.sent < len(p.frame) else {}
+}
+
+@(private)
+service_approval_ticket :: proc(data: rawptr, events: posix.Poll_Event, end: u64) -> link.Error {
+	p := (^Approval_Parent)(data)
+	if events & {.ERR, .HUP, .NVAL} != {} || .OUT not_in events || p.sent >= len(p.frame) do return .Parent
+	now, err := link.now_ms()
+	if err != .None || now >= end do return .Timeout
+	n := posix.write(p.sockets[0], &p.frame[p.sent], uint(len(p.frame)-p.sent))
+	if n < 0 && (posix.errno() == .EINTR || posix.errno() == .EAGAIN) do return .None
+	if n <= 0 do return .Write
+	p.sent += int(n)
+	return .None
+}
+
+@(private)
+close_approval_fd :: proc(fd: ^posix.FD, cleanup: ^[6]link.Error, count: ^int) {
+	if fd^ < 0 do return
+	if posix.close(fd^) != .OK {
+		cleanup[count^] = .Close
+		count^ += 1
+	}
+	fd^ = -1
 }

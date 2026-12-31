@@ -4,6 +4,7 @@ package approval
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 import dd "../../../../odin/desktopdelivery"
 import local "../../../../odin/desktopdelivery/local"
@@ -263,4 +264,345 @@ approval_reviewed_repeated_consume_and_terminal_stutter :: proc(t: ^testing.T) {
 		testing.expect_value(t, check_bytes("reviewed repeated consume", transmute([]byte)itf, context.allocator),
 			!dispatch_stutter)
 	}
+}
+
+@(test)
+approval_live_cut_refusals_preserve_full_install_image :: proc(t: ^testing.T) {
+	s := Site{"approval live veto", 0}
+	f: Fixture
+	opened := fixture_open(s, &f)
+	defer testing.expect(t, fixture_close(s, &f))
+	if !testing.expect(t, opened) do return
+	context.user_ptr = &f
+	r, seeded := seed(s, &f, .Recover)
+	if !testing.expect(t, seeded) do return
+	step, _, previewed := native_preview(s, &f, r)
+	if !testing.expect(t, previewed) do return
+	r.review = step.review
+	if !testing.expect(t, flock(i32(f.parent_fd), 2|4) == 0) do return
+	before, observed := install_image(s, &f)
+	if !testing.expect(t, observed && before.state.node != {} && before.pending == {}) do return
+	receipt, decoded := receipt_from_image(s, &before)
+	if !testing.expect(t, decoded && receipt.state == r.expect && receipt.journal_transaction == r.transaction) do return
+	remaining := occupied(&before)
+	cases := [?]struct{cut: local.Install_Clock_Cut, expire: bool, reply, release: dd.Error}{
+		{.Snapshot, false, .None, .None},
+		{.Grant, false, .None, .None},
+		{.First_Enactment, false, .None, .None},
+		{.Invalid, true, .None, .None},
+		{.Invalid, false, .IO, .None},
+		{.First_Enactment, false, .None, .IO},
+	}
+	for control, n in cases {
+		s.step = n
+		grant := native_grant(r, r.transaction, tag_id(u64(n)+20))
+		c := Clock_Control{
+			owner = &f, site = s, grant = grant, before = before, veto = control.cut,
+			expire = control.expire, consume_error = control.reply, release_error = control.release,
+		}
+		c.start = clock_ns(4)
+		if control.expire {
+			if !testing.expect(t, c.start > 0 && c.start <= max(u64)-1_000_000_000) do return
+			grant.deadline = c.start+1_000_000_000
+			c.grant = grant
+		}
+		leases, attempts := f.acquires, f.consumes
+		// lifetime: apply returns before the control is cleared or its scope ends.
+		f.clock_control = &c
+		out := local.apply(&f.root, &f.workspace, r, &grant)
+		f.clock_control = nil
+		ncuts := int(control.cut) if control.cut != .Invalid else 2
+		nattempts := 1 if control.cut == .First_Enactment || control.cut == .Invalid else 0
+		testing.expect_value(t, out, dd.Outcome{
+			decision = .Unauthorized, primary = .Authority if control.reply == .None else control.reply,
+			cleanup = control.release, publication = .Recovery_Required, transaction = r.transaction,
+			state = r.expect, remaining = remaining,
+		})
+		testing.expect(t, !c.failed && !c.effect_seen && c.created == 0)
+		testing.expect_value(t, c.cuts, ncuts)
+		testing.expect_value(t, c.consume_calls, nattempts)
+		testing.expect_value(t, f.consumes, attempts+nattempts)
+		testing.expect_value(t, f.acquires, leases+1)
+		testing.expect_value(t, f.releases, f.acquires)
+		testing.expect(t, !f.lease)
+		locked, lock_observed := held(s, f.root_fd)
+		testing.expect(t, lock_observed && !locked)
+		after, read := install_image(s, &f)
+		testing.expect(t, read && after == before)
+	}
+}
+
+@(test)
+approval_live_first_effect_precedes_publication_and_complete :: proc(t: ^testing.T) {
+	s := Site{"approval first durable effect", 0}
+	f: Fixture
+	opened := fixture_open(s, &f)
+	defer testing.expect(t, fixture_close(s, &f))
+	if !testing.expect(t, opened) do return
+	context.user_ptr = &f
+	r, seeded := seed(s, &f, .Upgrade)
+	if !testing.expect(t, seeded) do return
+	step, _, previewed := native_preview(s, &f, r)
+	if !testing.expect(t, previewed) do return
+	r.review = step.review
+	if !testing.expect(t, flock(i32(f.parent_fd), 2|4) == 0) do return
+	before, read := install_image(s, &f)
+	if !testing.expect(t, read && before.state.node != {} && before.pending == {}) do return
+	grant := native_grant(r, tag_id(20), tag_id(20))
+	c := Clock_Control{owner = &f, site = s, grant = grant, before = before, start = clock_ns(4)}
+	// lifetime: synchronous callbacks borrow c only during each apply below.
+	f.clock_control = &c
+	attempts, leases := f.consumes, f.acquires
+	out := local.apply(&f.root, &f.workspace, r, &grant)
+	f.clock_control = nil
+	after, observed := install_image(s, &f)
+	if !testing.expect(t, observed) do return
+	testing.expect_value(t, out, dd.Outcome{
+		decision = .Allow, publication = .Committed, transaction = grant.transaction,
+		state = {f.root_id, r.expect.sequence+1, r.bundle, r.expect.current},
+		remaining = {.Current, .Previous},
+	})
+	testing.expect(t, !c.failed && c.effect_seen && c.cuts == 3 && c.consume_calls == 1 && c.created > 0)
+	testing.expect(t, c.first.state != before.state && c.first.state != after.state && c.first.pending == {})
+	testing.expect(t, c.first.slots == before.slots && c.first.members == before.members)
+	old, old_ok := receipt_from_image(s, &before)
+	intent, intent_ok := receipt_from_image(s, &c.first)
+	final, final_ok := receipt_from_image(s, &after)
+	published, published_ok := receipt_from_image(s, &c.published)
+	testing.expect(t, old_ok && intent_ok && final_ok && published_ok && c.publication_seen)
+	testing.expect(t, c.released == after && c.published != c.released)
+	testing.expect(t, published.state == out.state && published.receipt_transaction == grant.transaction &&
+		published.journal_transaction == grant.transaction && c.published.pending == {})
+	testing.expect_value(t, c.published.slots[.Retired_Previous].id, before.slots[.Previous].id)
+	testing.expect(t, old.journal_transaction == {} && intent.journal_transaction == grant.transaction &&
+		intent.state == old.state && intent.receipt_transaction == old.receipt_transaction && intent.receipt_review == old.receipt_review)
+	testing.expect(t, final.state == out.state && final.journal_transaction == {} &&
+		final.receipt_transaction == grant.transaction && final.receipt_review == r.review &&
+		final.current.id == after.slots[.Current].id && final.previous.id == after.slots[.Previous].id)
+	testing.expect(t, after.pending == {} && after.slots[.Current].id != before.slots[.Current].id &&
+		after.slots[.Previous].id == before.slots[.Current].id)
+	testing.expect_value(t, f.consumes, attempts+1)
+	testing.expect_value(t, f.acquires, leases+1)
+	testing.expect_value(t, f.releases, f.acquires)
+
+	c = {owner = &f, site = s, grant = grant, before = after, start = clock_ns(4)}
+	f.clock_control = &c
+	complete := local.apply(&f.root, &f.workspace, r, &grant)
+	f.clock_control = nil
+	testing.expect_value(t, complete, out)
+	testing.expect(t, !c.failed && !c.effect_seen && c.cuts == 2 && c.consume_calls == 0 && c.created == 0)
+	testing.expect_value(t, f.consumes, attempts+1)
+	testing.expect_value(t, f.acquires, leases+2)
+	testing.expect_value(t, f.releases, f.acquires)
+	status := local.apply(&f.root, &f.workspace, {verb = .Status}, nil)
+	testing.expect_value(t, status, complete)
+	last, last_read := install_image(s, &f)
+	testing.expect(t, last_read && last == after)
+}
+
+@(private)
+compete_before_send :: proc(f: ^Fixture, c: ^Clock_Control, g: dd.Grant) -> bool {
+	count, leases, releases := f.consumes, f.acquires, f.releases
+	r := dd.Request{verb = g.verb, expect = f.snapshot.state, bundle = g.desired}
+	out: dd.Outcome
+	if c.cuts == 1 {
+		_, out = local.install_preview(&f.root, &f.workspace, r)
+	} else {
+		r.review = g.review
+		candidate := g
+		out = local.apply(&f.root, &f.workspace, r, &candidate)
+	}
+	return same(c.site, "competitor.outcome", dd.Outcome{
+		decision = .Busy, primary = .Busy, publication = .Unchanged, state = {root = f.root_id},
+	}, out) && same(c.site, "competitor.attempts", count, f.consumes) &&
+		same(c.site, "competitor.acquisitions", leases, f.acquires) &&
+		same(c.site, "competitor.releases", releases, f.releases) &&
+		clock_checkpoint(f, c, g)
+}
+
+@(test)
+approval_actual_grant_faults_and_competition_precede_attempt :: proc(t: ^testing.T) {
+	s := Site{"approval pre-attempt bindings", 0}
+	f: Fixture
+	opened := fixture_open(s, &f)
+	defer testing.expect(t, fixture_close(s, &f))
+	if !testing.expect(t, opened) do return
+	context.user_ptr = &f
+	r, seeded := seed(s, &f, .Upgrade)
+	if !testing.expect(t, seeded) do return
+	step, _, previewed := native_preview(s, &f, r)
+	if !testing.expect(t, previewed) do return
+	r.review = step.review
+	g := native_grant(r, tag_id(20), tag_id(20))
+	if !testing.expect(t, flock(i32(f.parent_fd), 2|4) == 0) do return
+	before, read := install_image(s, &f)
+	if !testing.expect(t, read) do return
+	controls := [?]Fault{.caller, .run, .nonce, .unverified, .root, .verb,
+		.sequence, .source, .desired, .transaction, .review, .incompatible}
+	for fault, index in controls {
+		s.step = index
+		candidate := g
+		#partial switch fault {
+		case .caller: candidate.caller = tag_id(2)
+		case .run: candidate.run = tag_id(2)
+		case .nonce: candidate.nonce = {}
+		case .unverified: candidate.verified = false
+		case .root: candidate.root.inode ~= 1
+		case .verb: candidate.verb = .Rollback
+		case .sequence: candidate.sequence += 1
+		case .source: candidate.source = pin(2)
+		case .desired: candidate.desired = {}
+		case .transaction: candidate.transaction = f.snapshot.receipt_transaction
+		case .review: candidate.review[0] ~= 1
+		case .incompatible: f.incompatible = true
+		}
+		c := Clock_Control{owner = &f, site = s, grant = candidate, before = before, start = clock_ns(4)}
+		leases, count := f.acquires, f.consumes
+		// lifetime: the observer borrows c only through this apply.
+		f.clock_control = &c
+		out := local.apply(&f.root, &f.workspace, r, &candidate)
+		f.clock_control = nil
+		f.incompatible = false
+		testing.expect_value(t, out, dd.Outcome{
+			decision = .Unauthorized, primary = .Authority, publication = .Unchanged,
+			state = r.expect, remaining = occupied(&before),
+		})
+		testing.expect(t, !c.failed && c.cuts == 0 && c.consume_calls == 0 && c.created == 0)
+		testing.expect_value(t, f.consumes, count)
+		testing.expect_value(t, f.acquires, leases+1)
+		testing.expect_value(t, f.releases, f.acquires)
+		after, observed := install_image(s, &f)
+		testing.expect(t, observed && after == before)
+	}
+	c := Clock_Control{
+		owner = &f, site = s, grant = g, before = before, start = clock_ns(4),
+		competition = compete_before_send, veto = .Grant,
+	}
+	// lifetime: both competitor calls occur synchronously under this apply.
+	f.clock_control = &c
+	count, leases := f.consumes, f.acquires
+	result := local.apply(&f.root, &f.workspace, r, &g)
+	f.clock_control = nil
+	testing.expect_value(t, result, dd.Outcome{
+		decision = .Unauthorized, primary = .Authority, publication = .Unchanged,
+		state = r.expect, remaining = occupied(&before),
+	})
+	testing.expect(t, !c.failed && c.cuts == 2 && f.consumes == count && c.created == 0)
+	testing.expect_value(t, f.acquires, leases+1)
+	testing.expect_value(t, f.releases, f.acquires)
+	after, observed := install_image(s, &f)
+	testing.expect(t, observed && after == before)
+}
+
+@(test)
+approval_real_recovery_layout_refusals_leave_journal_intact :: proc(t: ^testing.T) {
+	s := Site{"approval recovery preimages", 0}
+	f: Fixture
+	opened := fixture_open(s, &f)
+	defer testing.expect(t, fixture_close(s, &f))
+	if !testing.expect(t, opened) do return
+	context.user_ptr = &f
+	r, seeded := seed(s, &f, .Recover)
+	if !testing.expect(t, seeded) do return
+	step, _, previewed := native_preview(s, &f, r)
+	if !testing.expect(t, previewed) do return
+	r.review = step.review
+	g := native_grant(r, r.transaction, tag_id(30))
+	if !testing.expect(t, flock(i32(f.parent_fd), 2|4) == 0) do return
+	for kind, n in ([3]Fault{.fenced, .aliased, .foreign_tree}) {
+		s.step = n
+		leaf := cstring(".delivery-retired-current")
+		primary := dd.Error.Identity
+		remove_flags: posix.AT_Flags
+		latest, read := install_image(s, &f)
+		if !testing.expect(t, read && latest.state.node != {}) do return
+		want := dd.Outcome{decision = .Recovery_Required, primary = primary, publication = .Recovery_Required,
+			state = r.expect, transaction = r.transaction, remaining = {.Current, .Candidate}}
+		#partial switch kind {
+		case .fenced:
+			leaf = ".delivery-control/.pending"
+			if !testing.expect(t, write_test_pending(f.root_fd, leaf)) do return
+			// The control listing refuses before decode or any slot observation.
+			want.primary, want.state, want.transaction, want.remaining = .Recovery_Required, {root = f.root_id}, {}, {}
+		case .aliased:
+			// Darwin disallows user directory hard links. A name that aliases
+			// the live tree via symlink must fail at the no-follow observation.
+			if !testing.expect(t, posix.symlinkat("Noko.app", f.root_fd, leaf) == POSIX_OK) do return
+		case .foreign_tree:
+			fd := directory(f.root_fd, leaf)
+			if !testing.expect(t, fd >= 0) do return
+			if !testing.expect(t, posix.close(fd) == POSIX_OK) do return
+			remove_flags = {.REMOVEDIR}
+		case: return
+		}
+		before, saved := install_image(s, &f)
+		if !testing.expect(t, saved) do return
+		leases, attempts := f.acquires, f.consumes
+		out := local.apply(&f.root, &f.workspace, r, &g)
+		after, observed := install_image(s, &f)
+		testing.expect_value(t, out, want)
+		testing.expect(t, observed && before == after && before.state == latest.state)
+		testing.expect_value(t, f.consumes, attempts)
+		testing.expect_value(t, f.acquires, leases+1)
+		testing.expect_value(t, f.releases, f.acquires)
+		if !testing.expect(t, posix.unlinkat(f.root_fd, leaf, remove_flags) == POSIX_OK) do return
+		preview_request := r
+		preview_request.review = {}
+		verified, _, ok := native_preview(s, &f, preview_request)
+		if !testing.expect(t, ok) do return
+		testing.expect_value(t, verified.review, r.review)
+	}
+}
+
+@(private)
+write_test_pending :: proc(root: posix.FD, leaf: cstring) -> bool {
+	fd := posix.openat(root, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC},
+		transmute(posix.mode_t)u16(0o600))
+	if fd < 0 do return false
+	value := u8(0x6e)
+	n := posix.write(fd, &value, 1)
+	for n < 0 && posix.errno() == .EINTR do n = posix.write(fd, &value, 1)
+	closed := posix.close(fd)
+	return n == 1 && closed == POSIX_OK
+}
+
+@(test)
+approval_final_veto_callback_cannot_authorize_substituted_name :: proc(t: ^testing.T) {
+	s := Site{"approval accepted callback with replaced tree", 0}
+	f: Fixture
+	opened := fixture_open(s, &f)
+	defer testing.expect(t, fixture_close(s, &f))
+	if !testing.expect(t, opened) do return
+	context.user_ptr = &f
+	r, seeded := seed(s, &f, .Upgrade)
+	if !testing.expect(t, seeded) do return
+	step, _, previewed := native_preview(s, &f, r)
+	if !testing.expect(t, previewed) do return
+	r.review = step.review
+	if !testing.expect(t, flock(i32(f.parent_fd), 2|4) == 0) do return
+	before, read := install_image(s, &f)
+	if !testing.expect(t, read) do return
+	g := native_grant(r, tag_id(20), tag_id(20))
+	c := Clock_Control{
+		owner = &f, site = s, grant = g, before = before, start = clock_ns(4),
+		substitute = true, release_error = .IO,
+	}
+	// lifetime: the callback borrows c synchronously for the apply below.
+	f.clock_control = &c
+	out := local.apply(&f.root, &f.workspace, r, &g)
+	f.clock_control = nil
+	testing.expect_value(t, out, dd.Outcome{
+		decision = .Recovery_Required, primary = .Identity, cleanup = .IO, publication = .Recovery_Required,
+		transaction = g.transaction, state = r.expect, remaining = occupied(&before),
+	})
+	testing.expect(t, c.cuts == 3 && c.consume_calls == 1 && c.substituted && !c.failed && !c.effect_seen && c.created == 0)
+	testing.expect_value(t, file_id(f.root_fd, "held-clock-app"), before.slots[.Current].id)
+	fresh := file_id(f.root_fd, "Noko.app")
+	if !testing.expect(t, fresh != {} && fresh != before.slots[.Current].id) do return
+	if !testing.expect(t, posix.unlinkat(f.root_fd, "Noko.app", {.REMOVEDIR}) == POSIX_OK) do return
+	if !testing.expect(t, posix.renameat(f.root_fd, "held-clock-app", f.root_fd, "Noko.app") == POSIX_OK) do return
+	after, observed := install_image(s, &f)
+	testing.expect(t, observed && after.state == before.state && after.pending == before.pending &&
+		after.slots == before.slots && after.members == before.members)
+	testing.expect(t, !f.lease && f.acquires == f.releases)
 }

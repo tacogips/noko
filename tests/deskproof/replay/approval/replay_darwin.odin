@@ -2,7 +2,10 @@
 package approval
 
 import "core:fmt"
+import "core:mem"
+import "core:strings"
 import "core:sys/posix"
+import link "../../transport/link"
 import dd "../../../../odin/desktopdelivery"
 import local "../../../../odin/desktopdelivery/local"
 
@@ -299,13 +302,14 @@ decide :: proc(s: Site, q: ^Session, i: Input, g: dd.Grant, argv: u64) -> (resul
 native_refusal :: proc(s: Site, q: ^Session, r: dd.Request, candidate: dd.Grant, decision: dd.Decision, i: Input) -> bool {
 	g := candidate
 	g.deadline = 1 if i.time >= candidate.deadline else live_deadline()
+	before := install_image(s, q.f) or_return
 	q.f.incompatible = i.fault == .incompatible
 	q.f.refuse_consume = true
-	before, count, leases := inventory(q.f), q.f.consumes, q.f.acquires
-	record := file_id(q.f.root_fd, ".delivery-control/state")
+	count, leases := q.f.consumes, q.f.acquires
 	out := local.apply(&q.f.root, &q.f.workspace, r, &g)
 	q.f.incompatible = false
 	q.f.refuse_consume = false
+	after := install_image(s, q.f) or_return
 	primary: dd.Error
 	switch decision {
 	case .Invalid, .Malformed: primary = .Invalid
@@ -324,8 +328,8 @@ native_refusal :: proc(s: Site, q: ^Session, r: dd.Request, candidate: dd.Grant,
 		same(s, "refusal.publication", publication, out.publication) &&
 		same(s, "refusal.receipt", q.request.expect, out.state) &&
 		same(s, "refusal.transaction", journal.transaction, out.transaction) &&
-		same(s, "refusal.recordIdentity", record, file_id(q.f.root_fd, ".delivery-control/state")) &&
-		same(s, "refusal.inventory", before, inventory(q.f)) &&
+		same(s, "refusal.remaining", occupied(&before), out.remaining) &&
+		same(s, "refusal.physicalImage", true, before == after) &&
 		same(s, "refusal.consumeCount", count, q.f.consumes) &&
 		same(s, "refusal.acquireCount", leases+1, q.f.acquires) &&
 		same(s, "refusal.releaseCount", q.f.acquires, q.f.releases)
@@ -397,9 +401,12 @@ Attempt :: struct {
 	next: int,
 	site: Site,
 	before: [dd.Slot]dd.Root_ID,
-	record: dd.Root_ID,
+	image, first: Install_Image,
 	grant: dd.Grant,
-	effect: bool,
+	samples: [3]u64,
+	started, consume_returned: u64,
+	cuts: int,
+	effect, observed_effect: bool,
 	failed: bool,
 }
 
@@ -408,7 +415,10 @@ observe_consume :: proc(a: ^Attempt, grant: dd.Grant) -> dd.Error {
 	q := a.q
 	s := a.site
 	install_held, inspected := held(s, q.f.root_fd)
-	if !inspected || !same(s, "consume.grant", a.grant, grant) ||
+	now := clock_ns(4)
+	if !inspected || !same(s, "consume.grant", true, a.grant == grant) ||
+	   !same(s, "consume.clockCuts", 2, a.cuts) ||
+	   !same(s, "consume.clock", true, a.samples[1] <= now && now < grant.deadline) ||
 	   !same(s, "consume.custody", true, q.f.lease) ||
 	   !same(s, "consume.installLock", true, install_held) {
 		a.failed = true
@@ -421,8 +431,8 @@ observe_consume :: proc(a: ^Attempt, grant: dd.Grant) -> dd.Error {
 	q.last.result = .Attempted
 	for {
 		s.step = a.next
-		if !same(s, "consume.pending.inventory", a.before, inventory(q.f)) ||
-		   !same(s, "consume.pending.recordIdentity", a.record, file_id(q.f.root_fd, ".delivery-control/state")) ||
+		image, observed := install_image(s, q.f)
+		if !observed || !same(s, "consume.pending.physicalImage", true, a.image == image) ||
 		   !compare_row(s, q, a.rows[a.next]) {
 			a.failed = true
 			return .Authority
@@ -437,13 +447,9 @@ observe_consume :: proc(a: ^Attempt, grant: dd.Grant) -> dd.Error {
 		}
 		if i.op == .effect {
 			a.effect = true
-			if q.history == .Reviewed {
-				a.failed = true
-				_ = fail(s, "effect.cut", "same-history first effect before receipt publication",
-					"local.apply cannot pause at that cut")
-				return .Authority
-			}
-			return .None if q.last.result == .Allow else .Authority
+			if q.last.result != .Allow do return .Authority
+			a.consume_returned = clock_ns(4)
+			return .None
 		}
 	}
 }
@@ -453,9 +459,10 @@ apply_attempt :: proc(site: Site, q: ^Session, rows: []Row, next: ^int) -> bool 
 	s := site
 	g := q.ticket
 	g.deadline = live_deadline()
+	image := install_image(s, q.f) or_return
 	a := Attempt{
-		q = q, rows = rows, next = s.step, site = s, before = inventory(q.f), grant = g,
-		record = file_id(q.f.root_fd, ".delivery-control/state"),
+		q = q, rows = rows, next = s.step, site = s, before = inventory(q.f),
+		grant = g, image = image, started = clock_ns(4),
 	}
 	// lifetime: apply calls consume synchronously while the attempt and rows
 	// are alive at fixed addresses. The fixture drops the borrow immediately.
@@ -465,25 +472,38 @@ apply_attempt :: proc(site: Site, q: ^Session, rows: []Row, next: ^int) -> bool 
 	q.f.attempt = nil
 	if !same(s, "consume.cleanup", dd.Error.None, out.cleanup) ||
 	   !same(s, "consume.count", count + 1, q.f.consumes) ||
-	   !same(s, "consume.nonce", g.nonce, q.f.last_nonce) ||
+	   !same(s, "consume.nonce", true, g.nonce == q.f.last_nonce) ||
 	   !same(s, "consume.acquireCount", leases + 1, q.f.acquires) ||
 	   !same(s, "consume.releaseCount", q.f.acquires, q.f.releases) {return false}
 	next^ = a.next
 	if a.effect {s.step = a.next}
 	after := inventory(q.f)
 	if a.failed || !a.effect || q.last.result != .Allow {
+		refused_image := install_image(s, q.f) or_return
 		if !same(s, "consume.refusal", dd.Error.Authority, out.primary) ||
-		   !same(s, "consume.refused.inventory", a.before, after) ||
-		   !same(s, "consume.refused.recordIdentity", a.record, file_id(q.f.root_fd, ".delivery-control/state")) ||
+		   !same(s, "consume.refused.physicalImage", true, a.image == refused_image) ||
+		   !same(s, "consume.refused.remaining", occupied(&a.image), out.remaining) ||
+		   !same(s, "consume.refused.transaction", q.snapshot.journal.transaction, out.transaction) ||
 		   !same(s, "consume.refused.publication", dd.Publication.Recovery_Required if q.snapshot.journal != {} else dd.Publication.Unchanged, out.publication) ||
 		   !same(s, "consume.refused.receipt", q.request.expect, out.state) ||
 		   !same(s, "consume.refused.decision", dd.Decision.Unauthorized, out.decision) {return false}
-		if a.failed {return false}
+		if a.failed || !same(s, "consume.refused.clockCuts", 2, a.cuts) {return false}
 		if a.effect {
 			return fail(s, "effect.revalidation", "native first-effect authorization in the attempted install",
 				"consume callback returned Authority before the installer reached that cut")
 		}
 		return true
+	}
+	if !same(s, "effect.observedWhileHeld", true, a.observed_effect) ||
+	   !same(s, "effect.clockCuts", 3, a.cuts) {return false}
+	if q.history == .Reviewed {
+		// The reviewed effect row increments its inode counter at the same
+		// cut as the durable intent. Compare the actual first effect here,
+		// before any later successful publication can be used as evidence.
+		changed := a.first.slots != a.image.slots
+		if !same(s, "effect.first.inodeChanges", rows[s.step].state.inode_changes, u64(changed)) do return false
+		return fail(s, "effect.first.projection", "complete first-effect row and ordered publication observations",
+			"no reviewed projection for the first native action of this recovery schedule")
 	}
 	before := a.before
 	if !same(s, "effect.primary", dd.Error.None, out.primary) ||
@@ -762,5 +782,136 @@ dispatch :: proc(s: Site, q: ^Session, i: Input) -> bool {
 		q.p.releases += 1
 	}
 	q.last = actual
+	return true
+}
+
+@(private)
+check_bound_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
+	s := Site{path, 0}
+	id, id_err := link.launch_identity()
+	result := false
+	if id_err == .None {
+		result = bound_history(s, id, allocator)
+	} else {
+		_ = fail(s, "launch.identity", link.Error.None, id_err)
+	}
+	return same(s, "launch.close", POSIX_OK, posix.close(link.RECORD_FD)) && result
+}
+
+@(private)
+bound_history :: proc(s: Site, selected: link.Identity, allocator: mem.Allocator) -> bool {
+	data, err := read_bound_trace(s.path, allocator)
+	if err != .None do return fail(s, "trace.read", link.Error.None, err)
+	defer delete(data, allocator)
+	rows, history, ok := decode_rows(s.path, data, allocator)
+	if !ok do return false
+	defer delete(rows, allocator)
+	if history != .Reviewed || u64(len(rows)) > u64(max(u32)) {
+		return fail(s, "trace.schema", History.Reviewed, history)
+	}
+	start := link.Start.Physical if rows[0].state.physical else link.Start.Init
+	init := Row{
+		last = {input = {op = .init}, grant = BASE, publication = .Unchanged},
+		state = {review = BASE, grant = BASE, physical = start == .Physical},
+		dispatched = true,
+	}
+	if !same(s, "trace.init", init, rows[0]) do return false
+	plan, bind_err := link.bind(s.path, data, .Approval, .Current, start, u32(len(rows)))
+	if bind_err != .None do return fail(s, "launch.bind", link.Error.None, bind_err)
+	id, private_route, root, _, info_err := link.launch_info(&plan)
+	if info_err != .None || id != selected do return fail(s, "launch.boundIdentity", true, false)
+	if !private_route do return replay(s.path, rows, history)
+	return run_bound_admission(s, &plan, id, &root, allocator)
+}
+
+@(private)
+run_bound_admission :: proc(s: Site, plan: ^link.Plan, id: link.Identity, root: ^link.Path, allocator: mem.Allocator) -> bool {
+	now, err := link.now_ms()
+	if err != .None {
+		_ = same(s, "launch.projectionClose", POSIX_OK, posix.close(link.PROJECTION_FD))
+		return fail(s, "launch.clock", link.Error.None, err)
+	}
+	output := s.path[:strings.last_index_byte(s.path, '/')]
+	logs: link.Diagnostic_Logs
+	parent, log_err := link.create_diagnostics(&logs, output, now+link.STEP_MS)
+	lease := Approval_Parent{dirs = {-1, -1, -1}, sockets = {-1, -1}}
+	client: link.Client
+	cut := link.First_Cut{row = 0, occurrence = 1, field = "launch.diagnostics"}
+	err = log_err
+	if err == .None {
+		cut.field = "launch.approvalParent"
+		err = open_approval_parent(&lease, &parent, root)
+	}
+	if err == .None {
+		cut.field = "launch.companion"
+		err = link.open(&client, plan, parent, allocator)
+	}
+	cleanup: [6]link.Error
+	count := 0
+	if !client.projection_consumed && posix.close(link.PROJECTION_FD) != .OK {
+		cleanup[count] = .Close
+		count += 1
+	}
+	close_approval_fd(&lease.sockets[1], &cleanup, &count)
+	if err == .None do err = exchange_admission(&client, &lease, &cut)
+	link.abort(&client)
+	close_approval_fd(&lease.sockets[0], &cleanup, &count)
+	for &fd in lease.dirs do close_approval_fd(&fd, &cleanup, &count)
+	end, clock_err := link.now_ms()
+	if clock_err != .None do return fail(s, cut.field, link.Error.None, err)
+	report := link.finish_diagnostics(&logs, &client, id, output, end+link.STEP_MS, err, &cut, cleanup[:count])
+	failure := fail(s, cut.field, "admitted production command session", cut.remoteError if err == .Remote else i64(err))
+	if report != .None do _ = fail(s, "launch.report", link.Error.None, report)
+	return failure
+}
+
+@(private)
+exchange_admission :: proc(client: ^link.Client, parent: ^Approval_Parent, cut: ^link.First_Cut) -> link.Error {
+	cut.field = "launch.admissionReply"
+	now, err := link.now_ms()
+	if err != .None do return err
+	initial := [3]u8{1, 0, 0}
+	reply, remote := link.exchange(client, 0, initial[:], now+link.STEP_MS)
+	if remote != .Remote do return .Identity if remote == .None else remote
+	if len(reply) != 50 do return .Frame
+	cur := link.Cursor{data = reply, offset = 36}
+	code := link.get_be(&cur, u16)
+	cut.remoteError = link.get_i64(&cur)
+	cleanup := link.get_be(&cur, u32)
+	if !link.exact(&cur) do return .Frame
+	switch code {
+	case 1: cut.field = "launch.ticketPredicates"
+	case 2: cut.field = "launch.commandArguments"
+	case 3: cut.field = "launch.readTicket"
+	case 4: cut.field = "launch.openSession.environment"
+	case 5: cut.field = "launch.initialObservation"
+	case: return .Frame
+	}
+	if cleanup != 0 {
+		fmt.eprintf("approval companion cleanup errors=%d\n", cleanup)
+	}
+	if parent.sent != len(parent.frame) {
+		fmt.eprintf("approval partial launcher ticket bytes=%d\n", parent.sent)
+	}
+	return .Remote
+}
+
+@(private)
+attempt_clock_veto :: proc(f: ^Fixture, cut: local.Install_Clock_Cut, g: dd.Grant, sample, after: u64) -> bool {
+	a := f.attempt
+	s := a.site
+	index := a.cuts
+	locked, verified := held(s, f.root_fd)
+	image, read := install_image(s, f)
+	if index >= len(a.samples) || cut != local.Install_Clock_Cut(index+1) ||
+	   !verified || !locked || !read || image != a.image || !f.lease || a.q.f != f || g != a.grant ||
+	   a.started == 0 || sample < a.started || sample > after || sample >= g.deadline ||
+	   (index > 0 && sample < a.samples[index-1]) ||
+	   (cut == .First_Enactment && (a.consume_returned == 0 || sample < a.consume_returned)) {
+		a.failed = true
+		return fail(s, "consume.clockObservation", "ordered live sample and unchanged custody", cut)
+	}
+	a.samples[index] = sample
+	a.cuts += 1
 	return true
 }
