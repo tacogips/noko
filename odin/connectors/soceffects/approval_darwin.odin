@@ -93,8 +93,21 @@ action_claim :: proc(ctx: ^Context, consumed: ^Record) -> bool {
 		   old.resource != consumed.resource || old.family != consumed.family || old.owner != consumed.owner || old.operation != consumed.operation {
 			return false
 		}
-		progress := reopen(ctx, &old)
-		if progress.out.category != .Unsent || !progress.resolved || progress.out.confirmed != 0 {return false}
+		if meta_plan_apply({family = old.family, operation = u16(old.operation)}) {
+			// Require the durable resolution's exact broker anchor before
+			// creating the same unique successor slot used by other families.
+			prior_lock := submission_lock(ctx, old.id)
+			if prior_lock < 0 {return false}
+			prior, intact := read_single_phase(ctx, &old)
+			verified := false
+			if intact && prior.resolution.tag != {} && prior.resolution.category == .Unsent && same_preview(ctx, &old) {
+				_, verified = check_review_chain(ctx, &old, &prior)
+			}
+			if posix.close(prior_lock) != .OK || !verified {return false}
+		} else {
+			progress := reopen(ctx, &old)
+			if progress.out.category != .Unsent || !progress.resolved || progress.out.confirmed != 0 {return false}
+		}
 	}
 	lock_name := resource_leaf(consumed)
 	lock := store.lock_private(ctx.dir, cstring(&lock_name[0]))
