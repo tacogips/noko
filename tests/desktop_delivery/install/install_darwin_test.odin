@@ -46,6 +46,7 @@ Fixture :: struct {
 	injected: dd.Root_ID,
 	alter_state, state_altered: bool,
 	old_state_byte: u8,
+	clock_control: ^Clock_Control,
 }
 
 mode :: proc(m: u16) -> posix.mode_t {return transmute(posix.mode_t)m}
