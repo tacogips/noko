@@ -674,6 +674,7 @@ write_messages :: proc(t: ^testing.T) {
 		.Start = {O, O, P, P, P, N, P},
 		.Part  = {O, O, P, O, P, N, P},
 		.Last  = {O, O, U, O, P, N, U},
+		.Probe = {O, O, P, O, P, N, P},
 	}
 	for row, kind in WANT {
 		for want, i in row {
