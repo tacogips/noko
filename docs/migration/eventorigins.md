@@ -39,7 +39,8 @@ manual intake, file watcher, agent reaping and stop/limit accounting responsive.
    opt-in. Same strict 1 MiB object with version and grants. Allow unchanged local
    rows alongside remote rows, eight total. A remote row has exactly source_id,
    adapter, config_sha256 (lowercase digest of exact events.json), account,
-   endpoint, operation and channels. No recording or path. Require one row per
+   endpoint, operation and channels, plus the three mandatory fields below
+   only for relay.verify. No recording or path. Require one row per
    source, normalized kind match, matching rules, no paused activation, no aliasing
    of cursor paths, credentials across different accounts or overlapping upstream
    readers. No wildcard. Use a distinct id for a changed physical binding.
@@ -239,11 +240,25 @@ operations, never downgrade on missing evidence.
   hook as a supervised native connector, not a generic plugin launcher.
 * Operation relay.verify requires a private pinned hookintake registration for
   this instance, source, scope, kind, profile and independent key. Add exactly
-  registration_sha256 and scope to this row and resolve a private fixed
-  registrations/<hex source digest> file under the owner root outside events.
-  Recheck like grants. For an actual signed feed use the existing raw
+  registration_sha256, scope and frame_authority to this v2 row. Resolve
+  registrations/<hex source digest> privately under the owner root outside events.
+  Keep eventschedulefile's fields and decode_registration's six strings unchanged.
+  Require frame_authority to be the original sender's exact numeric Host value,
+  e.g. `127.0.0.1:8443`. Before connecting, parse four decimal octets 0–255
+  and a decimal port 1–65535 separated by one colon, no padding, signs or
+  whitespace. Require hookintake.frame_config_valid on Frame_Config with that
+  string and body_limit 32768 (request.odin checks length 9–21, alphabet and
+  colon count only for the authority). Include the exact string after scope
+  in the length-framed relay identity for registration lookup, checkpoint,
+  replay binding and pending recovery. Keep the registration file hash as
+  a separate integrity check so its location never depends on its contents.
+  Recheck like grants. Pass this pinned config to every frame_read. Require
+  one matching Host as parsed by hookintake. Neither the incoming frame,
+  relay TLS endpoint nor serve's ephemeral listener chooses the authority.
+  This value grants no dial and adds no signature coverage.
+  For an actual signed feed use the existing raw
   `POST /hooks/v1 HTTP/1.1` frame as a JSON string payload, decoded once to
-  its original bytes, with the configured local frame authority. This is a
+  its original bytes, with the pinned frame_authority. This is a
   proposed use of the arbitrary payload for senders that forward signed
   requests intact, **not** a claim that the stock relay supplies those headers.
   No synthetic signature, reserialization or second network request.
@@ -343,21 +358,112 @@ to satisfy the pinned 1–128 ASCII alphanumeric/dot/underscore/hyphen check,
 with the exact local-owner exception for caller. Never manufacture a reply
 from a matching platform string. Recheck the immutable tuple at send.
 
-**Executable workflow.** Carry the actual tests/fixtures/chat/workflow/workflow.json
-shape through public registration, active catalog resolution and serve. It uses
-nodes with kind plugin, pluginId noko/chat-reply-worker, optional version "1",
-config containing only textTemplate, and steps referencing nodeId.
-events_dispatch_darwin.odin:134–185 currently calls ph.open_inputs on every
-complete file. flowplan/plugin.odin accepts a different plugin shape. Use the
-existing taskcommand/run_workflow.odin node and step reader with an explicit
-inbound-only policy and runhost session driver. Add the exact built-in to that
-policy and the corresponding catalog admission path. Keep default task, generic
-plugin, redispatch and agent routes denied. Select by validated definition
-before ordinary plan compilation, never on parse failure. Keep complete-source,
-scope, active-head, hash, template, dependency, role and step-budget checks,
-including unreachable nodes. Pin definition bytes and inputs. Support the
-single worker and existing admitted data steps feeding it. Only an executed
-worker can spend authority, never automatic echo on workflow success.
+### Registration, inspection and execution
+
+The pinned tests/fixtures/chat/workflow/workflow.json is a complete file
+with no format member. Its one node uses pluginId, whereas flowplan/schema.odin
+requires format and flowplan/plugin.odin expects a nested plugin object.
+Preserve catalog/design.md's immutable snapshot and receipt, exact export,
+head comparison, deletion fence and separation of definition from execution.
+Extend catalog definition admission only. Keep flowplan, planhost, their
+capability profiles and public compile_candidate_inputs plan-only.
+
+**Two writers, one decision.** workflow_register_darwin.odin reads the file
+or stdin, confines any ID rewrite with register_candidate, decides import
+or expected-head update, calls catalog.apply and renders catalog.detail at
+the receipt key. Independently publiccatalog/store.register uses rights,
+partition and overwrite checks then catalog.registry_publish. Preserve its
+activation rules and origin/sequence revision token. Both enter prepare_change
+under writer serialization. Keep existing request identity, authority, limits,
+batch atomicity, ownership, cancellation, head and activation checks. Validate
+the exact candidate after rename and bundle carry in compile_prepared, before
+any publication. No separate registration store or special CLI success path.
+
+**Closed definition.** Add a shared pure inbound parser in taskcommand
+alongside run_workflow.odin. Catalog imports only that pure package and its
+existing data validator transitively, never runhost, cmd or connectors.
+In catalog/candidate.odin add a private tagged definition result (invalid
+zero, ordinary plan, inbound worker). Discriminate structurally by decoded
+top-level keys within existing catalog bounds. Bundles and any format member
+stay on compile_content with unchanged diagnostics, summary, projection and
+content_digests. Only a complete single JSON file without format can enter
+the inbound parser. No retry across grammars. Reject malformed, duplicate
+decoded or unknown members, trailing data, mixed schemas, bindings or
+dependency permissions on this branch. A failed parse or allocation yields
+no result. Use json_parse_internal with object spans for data_config.
+Borrow source during parsing, release scratch on every path. For selection
+parse against the owned source in a slot-owned arena retained through drain.
+
+* Require id equal to the valid catalog ID, nodes and steps, optionally
+  transitions. Require 1–128 nodes and 1–128 steps within both taskcommand
+  and planhost.View limits. Check unique valid IDs per namespace and resolve
+  every reference. Validate even unused nodes and unreachable steps.
+* Inline nodes have only id, kind "plugin", pluginId, version and config.
+  Exactly one noko/chat-reply-worker with version absent or "1" and exactly
+  one string textTemplate in config. Validate template syntax before storage.
+  Other nodes use the existing version "1" json-compose payload or registered
+  Select, Batch and Transform validators and bounds in run_data.odin.
+  No nodeFile, roles, external dependencies, questions, agents or handovers.
+  Leave the default task parser's required version and plugin set unchanged.
+* Steps contain id and nodeId with optional local transitions. Use only
+  direct toStepId edges (also fromStepId in the root list), at most one
+  successor across both forms, no guards, loops, calls or cycles. Start at
+  step zero. Require one worker reference, reachable and terminal. Pass each
+  data output to its successor under the existing data and step budgets.
+
+**Identity and reads.** Keep snapshot tag 1 for exact single-file bytes,
+tag 2 exclusively for bundles and reject unknown tags. For the worker,
+revision = bundle_hash(exact stored bytes), the SHA-256 checked by
+read_snapshot and rendered in lowercase hex as workflow_sha256. Define
+instance = SHA-256(ASCII `noko/inbound-chat-reply/v1` || one zero byte ||
+32 raw revision bytes). This fixed definition profile has no parameters.
+Bind rendered event input separately in session admission. Store the same
+64-byte revision then instance pair as today. The domain fixes parser and
+execution semantics. A semantic change requires explicit migration.
+
+Use one definition loader beneath load_snapshot and detail_inputs/inspect_inputs.
+After read_snapshot, recompile with the same discriminator, ID and supplied
+inputs. Preserve error ordering and allocation errors. Reject extra worker
+inputs as Invalid_Input, malformed stored content or revision mismatch as
+Damaged_Snapshot and instance mismatch as Conflict. Publish nothing on error.
+For detail and inspect return a checked numeric host.View from the worker
+graph in declaration order, entry zero, max_issues equal to reachable steps,
+counts, step_node ordinals, per-node use counts, edges in source-step order
+and both digests. Preserve read/source rights, current/active facts and exact
+owned source export. No payload in the view. Keep ordinary host.project.
+Metadata lists remain metadata only. For registry_detail with source or
+complete-file access validate worker bytes and both digests in its transaction
+before transfer. Extend Registry_Detail with validated content kind and
+instance beside revision for source reads. Keep ordinary registry reads
+independent of run bindings. Use publiccatalog/store.origin_of's exact
+32 lowercase authority hex digits, slash and ID for catalog_origin.
+
+Restore in prepare_change must load the exact retained same-authority,
+same-ID non-delete target through that loader with item.inputs, including
+when no plan output is requested. Move verified bytes and digests unchanged
+into Prepared_Revision, set restore to the target sequence and append under
+the current expected head with a new sequence and receipt. Preserve tombstone,
+size and transaction rules. Equal content never revives a stale grant.
+Apply the same checks to content comparison and historical reads. A caller
+requesting an fp.Plan from load_snapshot gets Unsupported for a worker,
+including generic selection and durable starts. Never return a successful
+empty plan. Keep generic resolve_one's Refused mapping.
+
+**Serve only.** In events_dispatch_darwin.odin branch before ees_open_offered
+or ph.open_inputs using the validated complete-file kind. Require the live
+reader and exact reply grant above. Keep scope, template and input bounds.
+Use a separate catalog inbound selection following select_internal under
+serialization. Require read and source rights, current live active user head,
+matching authority, ID, sequence and both recomputed digests. Acquire its
+shared ordinal pin before releasing serialization. Return an owned exact
+source and checked worker graph in a separate serial-checked slot, never an
+fp.Plan. Close the catalog owner before execution. Route the tagged prepared
+worker around ees_plan_access and local.execute to the runhost session driver.
+Pin the rendered inputs and snapshot in durable custody before activation.
+Recheck the same head and grant at issue, reacquire and compare on recovery,
+and release the slot, graph, bytes and pin once after drain. An edit cannot
+redirect a pending send. Deny default task, generic plugin, redispatch and
+agent routes. Only an executed worker can spend authority.
 
 Render with input and inbox.latest.output.payload bound to the step input.
 For blank rendered text choose first nonblank string in replyText, text,
@@ -369,10 +475,41 @@ in when. Never publish this output as receipt diagnostics.
 
 ### Transaction and recovery cuts
 
-Use pinned Hako at verified BASE/sessions/runtime-message-log.sqlite, the same
-owner as events replies --local-root BASE. Verify BASE/events matches the
-opened event root. Reject mismatched owner, unsafe sidecars and incompatible
-schema. Add a writer-side initializer for fresh private roots and the migration from
+**One owner root.** Only with --chat-replies, after stable ees_locate and
+ees_load and before readiness, require config.root to be canonical absolute
+with final component exactly `events`. Strip exactly `/events` once to
+obtain BASE. Require localconfig.valid_root(BASE) and the same path and
+private-owner checks as eventhistory/fs_darwin.odin dirs_open. This yields
+`$HOME/.noko/nokoapp` for the default and `/private/example` for a configured
+`/private/example/events`. Reject another basename, root parent, trailing
+separator or alias. No serve --local-root, session environment override,
+grant path or second lookup in HOME. Other serve modes retain ees_locate.
+
+Walk from / without following links, retain the private BASE descriptor
+and open events relative to it. Compare device and inode with config.root_fd.
+Open reply grants there and sessions as a sibling under BASE. Only after
+explicit writable admission may the writer create missing sessions (0700)
+and its database (0600). Pin directory identities, rewalk and compare as in
+dirs_unchanged before and after database open, on recovery and at each
+authority check. Fence on replacement. Close descriptors after writer drain.
+Use this same BASE for events list and events replies --local-root BASE.
+
+**Journal contract.** Use pinned Hako at BASE/sessions/runtime-message-log.sqlite.
+Reject mismatched owner, unsafe sidecars and incompatible schema. Before
+writable open reject any -wal or -shm and existing WAL-format header, even
+if checkpointed. Never convert, unlink or checkpoint an operator database.
+For each inbound writer including recovery require SQLite rollback mode,
+set PRAGMA journal_mode=DELETE outside transactions and verify the returned
+mode is delete before migration or claims. Preserve open_writer's foreign
+keys, trusted_schema=OFF, synchronous=FULL and fullfsync. Fail closed on
+busy, failed setup or unexpected mode. Let SQLite alone recover a validated
+private hot rollback journal on writable reopen before inspecting claims.
+History stays read-only. A held exclusive lock or hot journal may prevent
+inspection until release or recovery. A live -wal always yields
+Unsupported_Journal. Only the existing reader may inspect a clean,
+checkpointed WAL-header image without -wal or nonempty rollback journal.
+
+Add a writer-side initializer for fresh private roots and the migration from
 crates/core/noko-store-sqlite/src/inbound_receipts.rs:6–105 in the writer.
 Keep workflow_inbound_receipts and workflow_inbound_receipt_state keyed by
 (origin, workflow, receipt), components 1–1024 bytes, session_id, created_at,
@@ -461,12 +598,13 @@ workflow execution. Keep eventsserve pure with core/base imports.
 | B. Chat readers | odin/connectors/eventchat/{client,telegram,discord,slack}.odin and odin/connectors/matrix/event_sync.odin. Independent provider files after client shape. Return bounded pages and implement matching one-shot writes for the trio. |
 | C. Relay | odin/connectors/transport/upgrade_darwin.odin, odin/connectors/webhooky/{stream,verify,supervise}.odin and odin/cmd/noko/events_relay_darwin.odin. Own framing, verification and durable replay handoff. Reuse hookintake and its policy unchanged where possible. |
 | D. Session owner | odin/runhost/inbound_{schema,session,receipt,recovery}_darwin.odin, session_recovery_darwin.odin and odin/taskreconcile/local/reconcile_darwin.odin. Own transactions, inspected history compatibility, retention and recovery. |
-| E. Worker integration | odin/taskcommand/{run_workflow,inbound_reply}.odin, odin/publiccatalog/store/store.odin, odin/cmd/noko/events_{dispatch,receipts,reply}_darwin.odin. Join registered built-in, exact grants, worker continuation and log repair. No widening of general plugin execution. |
+| E1. Worker definition | odin/taskcommand/{run_workflow,inbound_reply}.odin, odin/catalog/candidate.odin and odin/catalog/{prepare,snapshot,admission,detail,registry,selection,inbound}_darwin.odin. Own parser, tagged compilation, digest checks, projection, restore and inbound pin. Own integration at odin/cmd/noko/workflow_register_darwin.odin and odin/publiccatalog/store/store.odin through their existing catalog calls. |
+| E2. Worker execution | odin/cmd/noko/events_{dispatch,receipts,reply}_darwin.odin. Join E1 selection, exact grants, worker continuation and log repair. A supplies verified BASE and D owns writer journal checks. No widening of general plugin execution. |
 | F. Acceptance and guides | tests/events_emit_serve/{check,event_origins}.py, tests/events_agents/check.py, tests/event_reply_reads/check.py, package-local tests, odin/guides/text/events.md and ODIN-PACKAGES.md. A owns serve usage text. |
 
 B, C, D and the pure worker parser can proceed independently after A defines
 interfaces. F writes failing journey cases in parallel. Integrate A+B first
-through Telegram, then the other readers and A+C. Join D+E to A+B before
+through Telegram, then the other readers and A+C. Join D+E1+E2 to A+B before
 claiming replies. Keep focused production files under 1000 lines.
 
 The server owns stable reader slots, cancellation and secret storage. Use at
@@ -499,6 +637,28 @@ positive remote cases. Drain both output pipes concurrently, bound waits and
 join peers and children. Compare peer request bytes, dispatch counts, DB
 snapshots, log bytes, cursor and both public reads from a fresh process.
 
+* **Worker catalog** — in separate empty private catalogs feed the pinned
+  file below through `noko workflow register -` and store.register. Repeat
+  with a relative file, confined rename, omitted worker version and a
+  json-compose step with a direct edge to reply. Use synthetic HOME and
+  config directories and a private project throughout.
+
+  ```json
+  {"id":"chat-test","nodes":[{"id":"reply","kind":"plugin","pluginId":"noko/chat-reply-worker","version":"1","config":{"textTemplate":"Synthetic reply"}}],"steps":[{"id":"reply","nodeId":"reply"}]}
+  ```
+
+  Compute both expected hashes independently over the submitted bytes
+  (post-rename export for rename). Compare receipt key, detail, inspect
+  topology, exact export, registry source and stored digest pair after
+  reopen. Overwrite A with B, restore A and require equal A digests,
+  distinct sequences, target provenance and refusal of the old grant.
+  Exercise inactive heads, wrong authority, stale expected head, deletion
+  while pinned and after drain, tombstone target and generic run denial.
+  In isolated copies alter bytes, ID, revision and instance separately.
+  Require failed inspection, restore and selection without a new receipt
+  or send. Reject mixed format/pluginId, bundle, bad version, duplicate
+  worker, cycle, unreachable forbidden node, excess input and permission
+  in both preparation and reload. Keep ordinary plan and bundle controls.
 * **source_cursor_overlap** — run each provider through baseline, fresh batch,
   duplicate across disconnect and restart twice, two accounts, same IDs in
   different channels and two rules. Assert exact URL, auth and settled position.
@@ -519,6 +679,12 @@ snapshots, log bytes, cursor and both public reads from a fresh process.
   mid-frame and after settlement, overlap on resubscribe, force deadline then
   second attempt, assert one attempt on policy close, cancel with queued work
   and count zero later dispatches. Test unsigned stock stream separately.
+  Use a signed frame with Host matching frame_authority while the local
+  listener uses a different port. Omit or duplicate the field, try a DNS
+  name, octet 256, ports 0 and 65536 and a relay.stream row carrying it.
+  Expect zero connections. Change only Host with intact signed bytes and
+  require no replay insert or dispatch. Change only the grant authority
+  across restart and refuse the old pending binding before reconnect.
 * **chat_receipt_restart** — reproduce tests/integration/chat_end_to_end.rs:
   229–303 and crates/services/noko-server/tests/integration/builtin_host/
   chat_reply.rs:364–416,483–493,526ff. Register the actual worker fixture and
@@ -530,9 +696,22 @@ snapshots, log bytes, cursor and both public reads from a fresh process.
   uncertain fence, accepted POST with lost response and confirmation before
   terminal save. Assert no second POST, including after three reopens, prune,
   replay, manual spoof and changed authority. Inspect events list and events
-  replies --local-root BASE in rollback and WAL modes. Check exact summary,
+  replies --local-root BASE between DELETE transactions with the writer
+  open and after recovery. Check exact summary,
   log and counters, 65,535/65,536/full, 30-day boundary, both indexed plans,
   migration, no-effect, definite rejection, uncertain terminal and late result.
+  Exercise both private HOME default and custom BASE/events. Reject a
+  different basename, linked parent, wrong owner (inject a mismatched UID
+  in the private identity check without changing users) and directory replacement
+  between lookup and open without writing to a substituted sessions tree.
+  Assert DELETE on each writer. Repeat tests/event_reply_reads/check.py's
+  exclusive lock and spilled hot journal cuts, require unchanged inventory
+  on read refusal, then release or recover through writable reopen and read
+  again. Separately put a closed copy in WAL mode with a fixture connection,
+  commit and hold it open with a live -wal. Require reader refusal without
+  mutation, checkpoint fully and close the last connection, confirm -wal
+  absent and WAL header retained, then compare both public reads. Refuse
+  reply writer startup against either WAL fixture without conversion.
 * Across all three, omit each grant, change one identity field, swap roots,
   rotate or remove credentials during IO, stall one source while querying
   health, stop at limit and inject allocation/IO failure at each ownership cut.
