@@ -1,0 +1,225 @@
+#+build darwin
+package overlap
+
+import "core:os"
+import "core:sys/posix"
+import x "../../../../odin/instanceexecution"
+import host "../../../../odin/instancehost"
+import ins "../../../../odin/instances"
+
+@(private)
+IDENTITY :: "overlap"
+@(private)
+WORKFLOW :: "report"
+@(private)
+SOURCES :: [2]string{
+	`{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic A"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`,
+	`{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic B"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`,
+}
+@(private)
+FIXTURE_GRANTS :: [2]u64{21, 22}
+@(private)
+CANCEL_LABEL :: "requested"
+
+@(private)
+Store :: struct {
+	target: ins.Target,
+	pin: ins.Root_Pin,
+	plans: [2]x.Digests,
+	// The grant belongs to the runner's fit callback. The instance database
+	// persists the admitted digests and cancellation label, with no grant column.
+	grants: [4]u64,
+}
+
+@(private)
+open_fixture :: proc(s: Site, buf: ^[4096]u8) -> (root: string, success: bool) {
+	base := posix.getenv("TMPDIR")
+	if base == nil || len(string(base)) == 0 || string(base)[0] != '/' {
+		return "", fail(s, "fixture.TMPDIR", "absolute private scratch", "missing or relative")
+	}
+	resolved: [4096]u8
+	if posix.realpath(base, raw_data(resolved[:])) == nil {
+		return "", fail(s, "fixture.TMPDIR", "resolved directory", string(base))
+	}
+	path := string(cstring(raw_data(resolved[:])))
+	suffix :: "/desk-overlap.XXXXXX"
+	if len(path) + len(suffix) >= len(buf) {
+		return "", fail(s, "fixture.path", "path with room for private suffix", path)
+	}
+	n := copy(buf[:], path)
+	n += copy(buf[n:], suffix)
+	if posix.mkdtemp(raw_data(buf[:])) == nil {
+		return "", fail(s, "fixture.mkdtemp", "private directory", posix.errno())
+	}
+	// Borrows the caller's buffer for the duration of the replay.
+	return string(buf[:n]), true
+}
+
+@(private)
+close_fixture :: proc(s: Site, root: string) -> bool {
+	err := os.remove_all(root)
+	return err == nil || fail(s, "fixture.cleanup", "removed private directory", err)
+}
+
+@(private)
+selection :: proc(store: ^Store, id, rev: u64) -> x.Selection {
+	if id == 0 {return {}}
+	return {present = true, revision = rev, digests = store.plans[id - 1]}
+}
+
+@(private)
+init_store :: proc(s: Site, store: ^Store, root: string) -> bool {
+	store.target = {root, "local", .User}
+	for source, i in SOURCES {
+		binding, err := ins.admit_source(transmute([]byte)source, WORKFLOW)
+		if !same(s, "fixture.admit_source", ins.Error.None, err) {return false}
+		store.plans[i] = {binding.revision, binding.instance}
+	}
+	if store.plans[0].revision == store.plans[1].revision || store.plans[0].instance == store.plans[1].instance {
+		return fail(s, "fixture.plan_digests", "distinct revision and instance digests", store.plans)
+	}
+	admit :: proc(data: rawptr, workflow: string, _: ins.Workflow_Scope) -> (ins.Binding, ins.Error) {
+		return ins.admit_source(transmute([]byte)SOURCES[0], workflow)
+	}
+	created := ins.execute(store.target, {verb = .Create, identity = IDENTITY,
+		workflow = WORKFLOW, display_name = "Overlap replay", admit = admit})
+	defer ins.result_release(&created)
+	if !same(s, "fixture.create", ins.Error.None, created.error) {return false}
+	d := change(s, store, {op = .Reload, target = 1}) or_return
+	return same(s, "fixture.selection.effect", x.Effect.Select, d.effect)
+}
+
+@(private)
+digest_id :: proc(digest: [32]u8, plans: [2]x.Digests, plan_digest: bool) -> u64 {
+	if digest == {} {return 0}
+	for plan, i in plans {
+		if digest == (plan.revision if plan_digest else plan.instance) {
+			return u64(i) + (1 if plan_digest else 11)
+		}
+	}
+	return max(u64)
+}
+
+@(private)
+Observation :: struct {
+	store: ^Store,
+	view: Projection,
+	valid: bool,
+	problem: string,
+}
+
+@(private)
+observe_store :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
+	o := (^Observation)(data)
+	c, _ := host.decision_context(view, 0)
+	cohort := host.active_cohort(view)
+	p := &o.view
+	p^ = {authorized = c.authorized, live = c.live, row = c.row, next = c.next,
+		held = c.held.session, count = cohort.count, selected_rev = c.selection.revision}
+	if len(view.history) > len(p.rows) {
+		o.problem = "store.history.length"
+		return {}
+	}
+	if cohort.inconsistent {
+		o.problem = "store.cohort.inconsistent"
+		return {}
+	}
+	if c.selection.present {
+		sources := SOURCES
+		p.selected = digest_id(c.selection.digests.revision, o.store.plans, true)
+		if p.selected < 1 || p.selected > len(SOURCES) ||
+		   c.selection.digests.instance != o.store.plans[p.selected - 1].instance ||
+		   string(view.source) != sources[p.selected - 1] {
+			o.problem = "store.selection.digests_or_source"
+			return {}
+		}
+	}
+	p.length = len(view.history)
+	for &item, i in view.history {
+		record := item.record
+		if record.session == 0 || record.session > u64(len(o.store.grants)) {
+			o.problem = "store.history.session"
+			return {}
+		}
+		label := ins.text_string(&item.reason)
+		p.rows[i] = {
+			id = record.session, revision = record.revision, phase = record.phase, retired = item.retired,
+			plan = digest_id(record.selected.revision, o.store.plans, true),
+			instance = digest_id(record.selected.instance, o.store.plans, false),
+			grant = o.store.grants[record.session - 1],
+			label = 0 if label == "" else 1 if label == CANCEL_LABEL else max(u64),
+		}
+	}
+	o.valid = true
+	return {}
+}
+
+@(private)
+observe :: proc(s: Site, store: ^Store) -> (projection: Projection, success: bool) {
+	o := Observation{store = store}
+	err := ins.execution_transact(store.target, IDENTITY, false, &store.pin, &o, observe_store)
+	if !same(s, "store.read", ins.Error.None, err) {return {}, false}
+	if !o.valid {return {}, fail(s, o.problem, "valid persisted projection", o.view)}
+	return o.view, true
+}
+
+@(private)
+Change_Call :: struct {
+	store: ^Store,
+	input: Input,
+	decision: x.Decision,
+	ctx: x.Context,
+}
+
+@(private)
+visit_change :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
+	call := (^Change_Call)(data)
+	input := call.input
+	c, _ := host.decision_context(view, input.target)
+	call.ctx = c
+	if input.op == .Reload {
+		sources := SOURCES
+		idx := input.target - 1
+		digests := call.store.plans[idx]
+		call.decision = x.decide_overlap(c, {op = .Reload, expected = c.row,
+			candidate = digests, applied = digests}, .Future_Reload, host.active_cohort(view))
+		return {effect = call.decision.effect, selection = call.decision.selection,
+			source = transmute([]byte)sources[idx]}
+	}
+	r := x.Request{session = input.target, expected = c.row}
+	#partial switch input.op {
+	case .Start: r.op = .Start
+	case .Cancel: r.op, r.journaled = .Cancel, input.arg == 1
+	case .Settle:
+		r.op = .Settle
+		r.outcome = .Completed if input.arg == 1 else .Cancelled if input.arg == 2 else .Running
+	case: return {}
+	}
+	call.decision = x.decide(c, r)
+	d := call.decision
+	result := ins.Change{effect = d.effect, record = d.record, set_reason = d.first}
+	if d.first {result.reason, _ = ins.text_make(CANCEL_LABEL)}
+	return result
+}
+
+@(private)
+change :: proc(s: Site, store: ^Store, input: Input) -> (decision: x.Decision, success: bool) {
+	call := Change_Call{store = store, input = input}
+	err := ins.execution_transact(store.target, IDENTITY, true, &store.pin, &call, visit_change)
+	if !same(s, "store.change", ins.Error.None, err) {return {}, false}
+	d, c := call.decision, call.ctx
+	if input.op == .Reload && d.reason == .None {
+		want := selection(store, input.target, c.row)
+		if !same(s, "reload.selection", want, d.selection) {return {}, false}
+	}
+	// Signal and an equal-terminal retry return an exact record even though
+	// the store publishes nothing. Check the payload independently of the effect.
+	if d.effect == .Signal || (input.op == .Settle && d.reason == .None && d.effect == .None) {
+		if !same(s, "target.record", c.target, d.record) {return {}, false}
+	}
+	if d.reason != .None {
+		if !same(s, "refusal.record", x.Record{}, d.record) ||
+		   !same(s, "refusal.selection", x.Selection{}, d.selection) {return {}, false}
+	}
+	return d, true
+}
