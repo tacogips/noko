@@ -62,21 +62,26 @@ icon_fixture :: proc(damaged_pixels := false) -> [dynamic]u8 {
 	return out
 }
 
-BUILD_DEPS :: []delivery.Dependency{
+// The returned build borrows these arrays after fixture_build returns.
+@(rodata)
+BUILD_DEPS := [?]delivery.Dependency{
 	{"compiler-input", {0 = 1}},
 	{"soko", {0 = 2}},
 }
-BUILD_APP_ARGS :: []string{"build", "odin/cmd/noko-app"}
-BUILD_CLI_ARGS :: []string{"build", "odin/cmd/noko", "-define:NOKO_VERSION=1.2.3-beta.1+fixture"}
-BUILD_STORAGE_ARGS :: []string{"build", "odin/cmd/noko-storage"}
+@(rodata)
+BUILD_APP_ARGS := [?]string{"build", "odin/cmd/noko-app"}
+@(rodata)
+BUILD_CLI_ARGS := [?]string{"build", "odin/cmd/noko", "-define:NOKO_VERSION=1.2.3-beta.1+fixture"}
+@(rodata)
+BUILD_STORAGE_ARGS := [?]string{"build", "odin/cmd/noko-storage"}
 
 fixture_build :: proc() -> delivery.Build {
 	return {
 		version = "1.2.3-beta.1+fixture", build_number = 17,
 		revision = "0123456789012345678901234567890123456789",
 		source = {0 = 3}, compiler = {0 = 4}, mode = .Check, target = delivery.TARGET,
-		dependencies = BUILD_DEPS,
-		arguments = {.App = BUILD_APP_ARGS, .CLI = BUILD_CLI_ARGS, .Storage = BUILD_STORAGE_ARGS},
+		dependencies = BUILD_DEPS[:],
+		arguments = {.App = BUILD_APP_ARGS[:], .CLI = BUILD_CLI_ARGS[:], .Storage = BUILD_STORAGE_ARGS[:]},
 		members = {
 			.App = {"noko-app", .Executable, .App, 0o755, 111, {0 = 5}},
 			.CLI = {"noko", .Executable, .CLI, 0o755, 222, {0 = 6}},
