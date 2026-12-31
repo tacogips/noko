@@ -784,19 +784,19 @@ relay_replay_find :: proc(s: ^Ees_Relay_State, db: rawptr, key, signed, canonica
 	if step == RELAY_SQL_ROW {
 		x, xok := relay_text(stmt, 0, 64)
 		y, yok := relay_text(stmt, 1, 64)
-		canonical_matches := y == canonical
+		compared_canonical := canonical
 		when ODIN_TEST {
 			fault := &s.test.canonical
-			if xok && yok && x == signed && canonical_matches && fault.hits == 0 && fault.key == s.draft.key {
+			if xok && yok && x == signed && y == canonical && fault.hits == 0 && fault.key == s.draft.key {
 				copy(fault.retained_signed[:], x)
 				copy(fault.retained_canonical[:], y)
 				copy(fault.offered_signed[:], signed)
 				copy(fault.offered_canonical[:], canonical)
 				fault.hits += 1
-				canonical_matches = false
+				compared_canonical = "" // cannot equal the validated retained digest
 			}
 		}
-		same = xok && yok && x == signed && canonical_matches
+		same = xok && yok && x == signed && y == compared_canonical
 		found = true
 		step = relay_sql_step(stmt)
 	}
