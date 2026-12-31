@@ -297,4 +297,3 @@ draft_probe :: proc(d: ^Draft_Agent, id: string) -> (message: string, exit: int)
 	}
 	return DRAFT_UNAVAILABLE, 1
 }
-
