@@ -165,4 +165,3 @@ safe_path :: proc(path: string) -> bool {
 	}
 	return true
 }
-

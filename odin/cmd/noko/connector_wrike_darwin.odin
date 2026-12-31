@@ -19,6 +19,7 @@ import spec "../../connectors/wrike/spec"
 import writer "../../connectors/wrike/writer"
 import flowrun "../../flowrun"
 import guides "../../guides"
+import operator "../../operator"
 
 @(init, private = "file")
 register_wrike_cli :: proc "contextless" () {
@@ -27,7 +28,20 @@ register_wrike_cli :: proc "contextless" () {
 
 @(private = "file")
 connector_wrike_help :: proc(args: []string) -> (int, bool) {
-	if len(args) < 2 || args[0] != spec.FAMILY || args[len(args)-1] != "--help" {return 0, false}
+	if len(args) < 2 || args[0] != spec.FAMILY {return 0, false}
+	if len(args) == 3 && args[1] == "--help" && args[2] == "--operations" {
+		return wrike_operations_help(), true
+	}
+	if len(args) == 4 && args[2] == "--help" && args[3] == "--operation" {
+		op := spec.resolve_cli(args[1])
+		if op == .Invalid {return wrike_error("invalid operation"), true}
+		flowrun.native_ignore_sigpipe()
+		id := fmt.tprintf("noko.connector.wrike.%s", spec.get(op).name)
+		buffer: [8192]u8
+		page, ok := operator.render_service(id, buffer[:])
+		return (help_write(string(page)) if ok else 1), true
+	}
+	if args[len(args)-1] != "--help" {return 0, false}
 	op := spec.ID.Invalid
 	if len(args) == 3 {
 		op = spec.resolve_cli(args[1])
@@ -41,6 +55,25 @@ connector_wrike_help :: proc(args: []string) -> (int, bool) {
 	buffer: [8192]u8
 	guide, ok := guides.wrike_help(buffer[:], op)
 	return (help_write(guide) if ok else 1), true
+}
+
+@(private = "file")
+wrike_operations_help :: proc() -> int {
+	flowrun.native_ignore_sigpipe()
+	buffer: [8192]u8
+	used := 0
+	for i in 0..<spec.COUNT {
+		row, ok := operator.service_at(i)
+		if !ok || row.label != spec.get(spec.ID(i+1)).name ||
+		   !strings.has_prefix(row.id, "noko.connector.wrike.") {return 1}
+		for part in ([?]string{row.id, "  ", row.syntax, "\n"}) {
+			if len(part) > len(buffer) - used {return 1}
+			used += copy(buffer[used:], part)
+		}
+	}
+	if len(guides.WRIKE_WORKFLOW_HELP) > len(buffer) - used {return 1}
+	used += copy(buffer[used:], guides.WRIKE_WORKFLOW_HELP)
+	return help_write(string(buffer[:used]))
 }
 
 @(private)
@@ -75,6 +108,7 @@ wrike_open_host :: proc(h: ^Wrike_Host, home: string, create: bool, cancel: ^tra
 	         deadline = time.tick_add(time.tick_now(), lifetime), live_ctx = h, live = wrike_home_live}
 	when WRIKE_OFFLINE {
 		if test != nil {
+			h.env.fixture_cut = wrike_fixture_cut
 			if text, exposed := os.lookup_env("NOKO_WRIKE_TEST_NOW", context.temp_allocator); exposed {
 				now, ok := strconv.parse_i64(text, 10)
 				if !ok || now <= 0 {auth.close(&h.store); return false}
@@ -87,6 +121,13 @@ wrike_open_host :: proc(h: ^Wrike_Host, home: string, create: bool, cancel: ^tra
 	if !wrike.active(&h.env) {auth.close(&h.store); return false}
 	success = true
 	return true
+}
+
+@(private)
+wrike_fixture_cut :: proc(point: string) {
+	when WRIKE_OFFLINE {
+		if os.get_env("NOKO_WRIKE_TEST_CUT", context.temp_allocator) == point {posix._exit(42)}
+	}
 }
 
 @(private)
@@ -203,13 +244,14 @@ connector_wrike_run :: proc(args: []string) -> (int, bool) {
 		}
 	}
 
+	posix.signal(.SIGINT, wrike_stop)
+	posix.signal(.SIGTERM, wrike_stop)
+	if selection.seen[.Snapshot] {return wrike_snapshot_command(home, &selection), true}
+
 	offline: Wrike_Offline_Peer
 	test, fixture_ready := wrike_offline_open(&offline)
 	if !fixture_ready {return wrike_error("offline TLS fixture required", 1), true}
 	defer wrike_offline_close(&offline)
-	posix.signal(.SIGINT, wrike_stop)
-	posix.signal(.SIGTERM, wrike_stop)
-	if selection.seen[.Snapshot] {return wrike_snapshot_command(home, &selection, test), true}
 	host: Wrike_Host
 	lifetime := 180 * time.Second if selection.mode == .Login else 120 * time.Second
 	// Validate the login file against its owner before creating credentials.

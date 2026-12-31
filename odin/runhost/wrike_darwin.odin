@@ -3,6 +3,7 @@ package runhost
 import "core:mem"
 import "core:strconv"
 import "core:time"
+import fc "../flowcore"
 import wrike "../connectors/wrike"
 import reader "../connectors/wrike/reader"
 import spec "../connectors/wrike/spec"
@@ -10,15 +11,10 @@ import fpl "../flowplan"
 
 native_wrike_preview :: proc(plan: ^fpl.Plan, coord: Catalog_Coord, index: fpl.Step_Index) ->
 	(Native_Connector_Preview, fpl.Wrike_View, bool) {
-	sum, good := fpl.summary(plan)
-	step, found := fpl.step(plan, index)
-	if !good || !found || sum.id != coord.id || sum.natives != 1 ||
-	   !catalog_coord_valid(coord) || step.role != .Ordinary || step.route == .Fanout {
-		return {}, {}, false
-	}
-	view, valid := fpl.wrike_node(plan, step.node)
-	if !valid {return {}, {}, false}
-	return {coord, sum.revision, sum.instance, step.id}, view, true
+	preview, op, raw, found := native_service_preview(plan, coord, index)
+	view, typed := raw.(fpl.Wrike_View)
+	if !found || op != .Wrike || !typed {return {}, {}, false}
+	return preview, view, true
 }
 
 Wrike_Preview_Text :: struct {
@@ -73,11 +69,11 @@ native_wrike_read :: proc(env: ^wrike.Env, view: fpl.Wrike_View, grant: Native_W
 	document, vars, built := reader.direct(direct, selection.options[.Select], a)
 	if !built {return nil, .Refused}
 	opts := wrike.Query_Options{document = document, variables = vars, grants = selection.grants,
-		sink_grant = selection.options[.Sink_Grant], single = true}
+		sink_grant = grant.create_grant, single = true}
 	if !wrike.validate_query(opts) {return nil, .Refused}
 	binding, state, st := wrike.inspect(env, view.account, selection.options[.Host], a)
 	if st != .Ok || state != .Active {return nil, .Refused}
-	out, result := wrike.query(env, &binding, opts, a)
+	out, result := wrike.query(env, &binding, opts, a, fc.MAX_RESULT_BYTES)
 	switch result {
 	case .Ok: return out, .Ok
 	case .Publication_Unknown: return nil, .Lost
@@ -88,12 +84,14 @@ native_wrike_read :: proc(env: ^wrike.Env, view: fpl.Wrike_View, grant: Native_W
 
 native_wrike_apply :: proc(env: ^wrike.Env, view: fpl.Wrike_View, grant: Native_Wrike_Grant,
                            work: ^Native_Dispatch, a: mem.Allocator) -> (wrike.Receipt, Native_Result) {
-	if work == nil || work.cancel == nil || work.live == nil || !work.live(work.live_ctx) ||
-	   time.tick_diff(time.tick_now(), work.deadline) <= 0 {return {}, .Stopped}
+	if work == nil || work.cancel == nil || work.active == nil || work.live == nil ||
+	   work.op != .Wrike {return {}, .Refused}
+	if !work.active(work.live_ctx) || time.tick_diff(time.tick_now(), work.deadline) <= 0 {return {}, .Stopped}
+	if !work.live(work.live_ctx) {return {}, .Refused}
 	if !native_wrike_grant(grant, view) || spec.get(view.operation).role == .Reader {return {}, .Refused}
 	d := work.connector
 	t := d.ticket
-	if t.run_id == 0 || t.serial == 0 || t.wave != 0 || t.item != 0 || d.policy == {} {return {}, .Refused}
+	if !native_wrike_dispatch_valid(d) {return {}, .Refused}
 	text: Wrike_Preview_Text
 	p, encoded := native_wrike_context(d.preview, &text)
 	selection, ok := fpl.wrike_selection(view)
@@ -112,8 +110,18 @@ native_wrike_apply :: proc(env: ^wrike.Env, view: fpl.Wrike_View, grant: Native_
 	case .Completed, .Pending: return r, .Ok
 	case .Outcome_Unknown: return r, .Lost
 	case .Stopped: return r, .Stopped
+	case .Invalid, .Refused, .Expired, .Already_Consumed:
+		return r, .Refused if work.active(work.live_ctx) else .Stopped
 	}
 	return r, .Failed
+}
+
+native_wrike_dispatch_valid :: proc(d: Native_Connector_Dispatch) -> bool {
+	t := d.ticket
+	text: Wrike_Preview_Text
+	_, pinned := native_wrike_context(d.preview, &text)
+	return pinned && d.policy != {} && d.device != 0 && d.inode != 0 &&
+	       t.run_id != 0 && t.serial != 0 && t.wave == 0 && t.item == 0
 }
 
 native_wrike_identity :: proc(env: ^wrike.Env, view: fpl.Wrike_View, a: mem.Allocator) -> ([32]u8, bool) {

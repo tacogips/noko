@@ -1,6 +1,9 @@
 package flowplan
 
+import "core:mem"
 import "core:strings"
+import operands "../connectors/wrike/operands"
+import reader "../connectors/wrike/reader"
 import wrike "../connectors/wrike/spec"
 
 // The shared native table owns the tag and the union injection. All Wrike
@@ -43,20 +46,22 @@ wrike_operation :: proc(name: string) -> wrike.ID {
 schema_wrike :: proc(s: ^Schema, obj: u32) -> bool {
 	f: Fields
 	if !fields(s, obj, {"op", "version", "account", "operands"}, 4, &f) ||
-	   !positive(s, f.values[1], wrike.VERSION) || !literal_text(s, f.values[2], 64) ||
-	   !wrike.account_name(decoded(s, f.values[2])) {return false}
+	   !positive(s, f.values[1], wrike.VERSION) || !literal_text(s, f.values[2], 64) {return false}
+	if !wrike.account_name(decoded(s, f.values[2])) {return reject(s, f.values[2], .Invalid_Value)}
 	op := wrike_operation(decoded(s, f.values[0]))
 	if op == .Invalid {return reject(s, f.values[0], .Unsupported)}
 	token := f.values[3]
 	if s.tape[token].kind != .Object {return reject(s, token, .Wrong_Type)}
 	view := Wrike_View{version = wrike.VERSION, operation = op, account = decoded(s, f.values[2])}
+	prior: [wrike.Option]u32
 	for k := token + 1; k < s.tape[token].next; {
 		key := decoded(s, k)
 		arg := k + 1
 		set := false
 		for name, option in wrike_names {
 			if name == "" || name != key {continue}
-			if view.seen[option] {return reject(s, k, .Duplicate_Key)}
+			if view.seen[option] {return reject(s, k, .Duplicate_Key, prior[option])}
+			prior[option] = k
 			if option == .Description {
 				if s.tape[arg].kind != .Text || len(decoded(s, arg)) > MAX_COMMAND_TEXT {
 					return reject(s, arg, .Invalid_Text)
@@ -68,8 +73,7 @@ schema_wrike :: proc(s: ^Schema, obj: u32) -> bool {
 		if !set {return reject(s, k, .Unsupported)}
 		k = s.tape[arg].next
 	}
-	_, checked := wrike_selection(view)
-	return checked || reject(s, token, .Invalid_Value)
+	return wrike_view_valid(view) || reject(s, token, .Invalid_Value)
 }
 
 @(private)
@@ -106,8 +110,11 @@ wrike_selection :: proc(v: Wrike_View) -> (wrike.Selection, bool) {
 	args: [2 * len(wrike.Option) + 6]string
 	n := copy(args[:], []string{row.name, "--account", v.account, "--grant", row.name})
 	for present, option in v.seen {
-		if !present {continue}
-		if wrike_names[option] == "" || v.options[option] == "" && option != .Description {return {}, false}
+		if !present {
+			if v.options[option] != "" {return {}, false}
+			continue
+		}
+		if len(v.options[option]) > MAX_COMMAND_TEXT || wrike_names[option] == "" || v.options[option] == "" && option != .Description {return {}, false}
 		args[n], args[n+1] = wrike.FLAGS[int(option)], v.options[option]
 		n += 2
 	}
@@ -116,23 +123,52 @@ wrike_selection :: proc(v: Wrike_View) -> (wrike.Selection, bool) {
 	return selection, ok && wrike.operand_options_valid(&selection)
 }
 
-// Installed once by the native union owner during startup. The callback
-// extracts only the Wrike view from the authoritative compiled native node.
-Wrike_Project :: proc(Native_View) -> (Wrike_View, bool)
+// Validate untrusted source operands before any profile inspection. A stored
+// direct selection is a field list nested in the generated single operation.
+wrike_view_valid :: proc(view: Wrike_View) -> bool {
+	selection, ok := wrike_selection(view)
+	if !ok {return false}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	if selection.mode == .Read {
+		request, parsed := operands.direct_request(&selection)
+		fields := selection.options[.Select]
+		if !parsed || !wrike_fields_valid(fields) {return false}
+		document, variables, built := reader.direct(request, fields, a)
+		return built && reader.validate({
+			document = document, variables = variables, grants = selection.grants, single = true,
+		}, selection.options[.Sink_Grant], a)
+	}
+	effect, parsed := operands.effect_from(&selection, a)
+	if !parsed {return false}
+	grant := wrike.resolve(selection.options[.Reader_Grant])
+	if selection.seen[.Reader_Grant] && grant == .Invalid {return false}
+	_, built := operands.build_effect(effect, selection.account, selection.options[.Reader], grant, a)
+	return built
+}
 
 @(private)
-wrike_project: Wrike_Project
-
-install_wrike_project :: proc "contextless" (project: Wrike_Project) {
-	wrike_project = project
+wrike_fields_valid :: proc(fields: string) -> bool {
+	depth := 0
+	for byte in transmute([]u8)fields {
+		switch byte {
+		case '{': depth += 1
+		case '}':
+			if depth == 0 {return false}
+			depth -= 1
+		case ' ', '\t', '\n', '\r', ',', ':', '_', 'a'..='z', 'A'..='Z', '0'..='9':
+		case: return false
+		}
+	}
+	return depth == 0
 }
 
 wrike_node :: proc(plan: ^Plan, index: Node_Index) -> (Wrike_View, bool) {
-	if wrike_project == nil {return {}, false}
-	_, raw, typed := native(plan, index)
-	if !typed {return {}, false}
-	view, ok := wrike_project(raw)
-	if !ok {return {}, false}
-	_, valid := wrike_selection(view)
-	return view, valid
+	op, raw, typed := native(plan, index)
+	view, ok := raw.(Wrike_View)
+	if !typed || op != .Wrike || !ok {return {}, false}
+	if _, valid := wrike_selection(view); !valid {return {}, false}
+	return view, true
 }

@@ -45,3 +45,12 @@ wrike_help :: proc(output: []u8, selected := spec.ID.Invalid) -> (string, bool) 
 	}
 	return string(output[:used]), used > 0
 }
+
+// Only the additive operation index displays this section.
+WRIKE_WORKFLOW_HELP :: `
+Saved workflows use the catalog snapshot and exact step ID.
+Use --plan --snapshot TOKEN --step STEP to review a saved effect.
+A correlated effect requires its separate reader account and operation grant.
+Run and resume require the same explicit connector rights.
+See docs/connectors/wrike.md for saved workflow examples.
+`

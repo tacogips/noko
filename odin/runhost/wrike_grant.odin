@@ -22,7 +22,12 @@ native_wrike_selector :: proc(selector, apply, confirm: string) -> (Native_Wrike
 
 native_wrike_grant :: proc(g: Native_Wrike_Grant, v: fpl.Wrike_View) -> bool {
 	if g.operation != v.operation || g.account != v.account {return false}
-	_, checked := fpl.wrike_selection(v)
-	return checked && (g.apply == "" && g.confirm == "" if spec.get(g.operation).role == .Reader else
-	                  connector_hex(g.apply, 32) && connector_hex(g.confirm, 64))
+	selection, checked := fpl.wrike_selection(v)
+	if !checked {return false}
+	o := selection.options
+	if g.reader_account != o[.Reader] || g.reader_grant != o[.Reader_Grant] {return false}
+	if spec.get(g.operation).role == .Reader {
+		return g.apply == "" && g.confirm == "" && g.create_grant == o[.Sink_Grant]
+	}
+	return g.create_grant == "" && connector_hex(g.apply, 32) && connector_hex(g.confirm, 64)
 }

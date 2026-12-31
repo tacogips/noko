@@ -1,72 +1,101 @@
 package main
 
+import "core:crypto/hash"
 import "core:mem"
 import "core:os"
 import "core:time"
-import catalog "../../catalog"
 import transport "../../connectors/transport"
 import wrike "../../connectors/wrike"
 import spec "../../connectors/wrike/spec"
+import fc "../../flowcore"
 import fp "../../flowplan"
-import ph "../../planhost"
 import rh "../../runhost"
 
+WRIKE_WORKFLOW_LIMIT :: 120 * time.Second
+
 @(private)
-wrike_snapshot_command :: proc(home: string, selection: ^spec.Selection, test: ^transport.Test_Setup) -> int {
+wrike_snapshot_command :: proc(home: string, selection: ^spec.Selection) -> int {
 	if selection.mode != .Plan {return wrike_error("snapshot effects require workflow run with a reviewed plan")}
 	for seen, option in selection.seen {
 		#partial switch option {
-		case .Account, .Grant, .Snapshot, .Step, .Plan:
+		case .Account, .Grant, .Snapshot, .Step, .Plan, .Reader, .Reader_Grant:
 		case: if seen {return wrike_error("snapshot supplies all effect operands")}
 		}
 	}
-	coord, valid := rh.catalog_token_parse(selection.options[.Snapshot])
-	if !valid || !rh.catalog_id_valid(selection.options[.Step]) {return wrike_error("invalid snapshot or step")}
-	root, bound := catalog_read_root()
-	if !bound {return wrike_error("catalog root unavailable", 1)}
-	state := Catalog_Run_State{
-		root = root, expected = catalog.Snapshot{authority = coord.authority, id = coord.id, sequence = coord.sequence},
+	args := Wrike_Snapshot_Args{home, selection}
+	return with_service_step(selection.options[.Snapshot], selection.options[.Step], &args, wrike_snapshot_visit)
+}
+
+@(private)
+Wrike_Snapshot_Args :: struct {home: string, selection: ^spec.Selection}
+
+@(private)
+wrike_snapshot_visit :: proc(ctx: rawptr, pinned: rh.Native_Connector_Preview, op: fp.Native_Op, raw: fp.Native_View) -> int {
+	args := (^Wrike_Snapshot_Args)(ctx)
+	view, typed := raw.(fp.Wrike_View)
+	caller := args.selection
+	if !typed || op != .Wrike || view.operation != caller.op || view.account != caller.account {
+		return wrike_error("snapshot operation or account mismatch", 3)
 	}
-	root_open := true
-	defer if root_open && !state.retained {_ = catalog_close_root_checked(root)}
-	selected: rh.Catalog_Selected
-	if catalog_run_begin(&state, &selected) != .Ok {
-		if state.retained {_ = catalog_run_close_owner(&state)}
-		return wrike_error("snapshot unavailable", 3)
+	if view.options[.Reader] != caller.options[.Reader] || view.options[.Reader_Grant] != caller.options[.Reader_Grant] {
+		return wrike_error("snapshot reader grant mismatch", 3)
 	}
-	plan, diagnostic := ph.open_inputs(selected.source, {}, ph.stored_native_caps(), context.allocator)
-	defer fp.release(&plan)
-	released := catalog_run_release(&state)
-	if state.retained {_ = catalog_run_close_owner(&state)}
-	if !released || state.retained {return wrike_error("snapshot could not close", 1)}
-	root_open = false
-	if !catalog_close_root_checked(root) {return wrike_error("catalog root could not close", 1)}
-	if diagnostic.code != .None {return wrike_error("snapshot workflow refused", 3)}
-	sum, known := fp.summary(&plan)
-	if !known || sum.revision != selected.revision || sum.instance != selected.instance {return wrike_error("snapshot changed", 3)}
-	for index in 0..<sum.steps {
-		step, found := fp.step(&plan, fp.Step_Index(index))
-		if !found || step.id != selection.options[.Step] {continue}
-		pinned, view, admitted := rh.native_wrike_preview(&plan, coord, fp.Step_Index(index))
-		if !admitted || view.operation != selection.op || view.account != selection.account {
-			return wrike_error("snapshot operation or account mismatch", 3)
-		}
-		text: rh.Wrike_Preview_Text
-		preview, encoded := rh.native_wrike_context(pinned, &text)
-		stored, typed := fp.wrike_selection(view)
-		if !encoded || !typed {return wrike_error("snapshot operands refused", 3)}
-		request, built := wrike.mutation_from(&stored, context.temp_allocator, preview)
-		if !built {return wrike_error("snapshot operands refused", 3)}
-		host: Wrike_Host
-		if !wrike_open_host(&host, home, false, &wrike_cancel, test, 120 * time.Second) {
-			return wrike_error("account store unavailable", 3)
-		}
-		defer wrike_close_host(&host)
-		plan, result := wrike.preview(&host.env, &request)
-		if result != .Planned {return wrike_error("snapshot preview refused", 3)}
-		return wrike_print_preview(&plan, &request)
+	text: rh.Wrike_Preview_Text
+	preview, encoded := rh.native_wrike_context(pinned, &text)
+	stored, selected := fp.wrike_selection(view)
+	if !encoded || !selected {return wrike_error("snapshot operands refused", 3)}
+	request, built := wrike.mutation_from(&stored, context.temp_allocator, preview)
+	if !built {return wrike_error("snapshot operands refused", 3)}
+
+	offline: Wrike_Offline_Peer
+	test, ready := wrike_offline_open(&offline)
+	if !ready {return wrike_error("offline TLS fixture required", 1)}
+	defer wrike_offline_close(&offline)
+	host: Wrike_Host
+	if !wrike_open_host(&host, args.home, false, &wrike_cancel, test, WRIKE_WORKFLOW_LIMIT) {
+		return wrike_error("account store unavailable", 3)
 	}
-	return wrike_error("snapshot step unavailable", 3)
+	defer wrike_close_host(&host)
+	plan, result := wrike.preview(&host.env, &request)
+	if result != .Planned {return wrike_error("snapshot preview refused", 3)}
+	return wrike_print_preview(&plan, &request)
+}
+
+@(private)
+wrike_workflow_bind :: proc(view: fp.Wrike_View, grant: ^rh.Native_Wrike_Grant,
+                            preview: rh.Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
+	if grant == nil || !rh.native_wrike_grant(grant^, view) {return {}, false}
+	text: rh.Wrike_Preview_Text
+	if _, pinned := rh.native_wrike_context(preview, &text); !pinned {return {}, false}
+	scratch: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	a := mem.dynamic_arena_allocator(&scratch)
+	context.temp_allocator = a
+
+	offline: Wrike_Offline_Peer
+	test, ready := wrike_offline_open(&offline)
+	if !ready {return {}, false}
+	defer wrike_offline_close(&offline)
+	host: Wrike_Host
+	if !wrike_open_host(&host, os.get_env("HOME", a), false, nil, test, WRIKE_WORKFLOW_LIMIT) {return {}, false}
+	defer wrike_close_host(&host)
+	identity, bound := rh.native_wrike_identity(&host.env, view, a)
+	if !bound || identity == {} {return {}, false}
+	if spec.get(view.operation).role == .Reader {return identity, true}
+	approval, approved := rh.native_wrike_approval(&host.env, view, grant^, preview, fresh, a)
+	if !approved || approval == {} {return {}, false}
+	current, unchanged := rh.native_wrike_identity(&host.env, view, a)
+	if !unchanged || current != identity {return {}, false}
+	domain := "noko/wrike/workflow/approved/v1"
+	digest: hash.Context
+	hash.init(&digest, .SHA256)
+	hash.update(&digest, transmute([]u8)domain)
+	hash.update(&digest, identity[:])
+	hash.update(&digest, approval[:])
+	result: [32]u8
+	hash.final(&digest, result[:])
+	return result, result != {}
 }
 
 @(private)
@@ -82,65 +111,57 @@ wrike_worker_live :: proc(ctx: rawptr) -> bool {
 }
 
 @(private)
-wrike_workflow_approval :: proc(view: fp.Wrike_View, grant: rh.Native_Wrike_Grant,
-                                preview: rh.Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
-	scratch: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch)
-	defer mem.dynamic_arena_destroy(&scratch)
-	a := mem.dynamic_arena_allocator(&scratch)
-	context.temp_allocator = a
-	host: Wrike_Host
-	if !wrike_open_host(&host, os.get_env("HOME", a), false, nil, nil, 120 * time.Second) {return {}, false}
-	defer wrike_close_host(&host)
-	return rh.native_wrike_approval(&host.env, view, grant, preview, fresh, a)
+wrike_worker_locked_live :: proc(ctx: rawptr) -> bool {
+	w := (^Wrike_Worker_Live)(ctx)
+	return w.work.active(w.work.live_ctx) && wrike_home_live(w.host)
 }
 
 @(private)
-wrike_workflow_worker :: proc(view: fp.Wrike_View, grant: rh.Native_Wrike_Grant, job: ^rh.Native_Dispatch,
-                              output: []u8, allocator: mem.Allocator) -> (int, rh.Native_Result) {
-	if job == nil || job.live == nil || job.cancel == nil || !job.live(job.live_ctx) || len(output) == 0 {
-		return 0, .Stopped
-	}
+wrike_workflow_run :: proc(dispatch: ^rh.Native_Dispatch, out: []u8,
+                           allocator: mem.Allocator) -> (int, rh.Native_Result) {
+	if len(out) != 0 {mem.zero_explicit(raw_data(out), len(out))}
+	if dispatch == nil || dispatch.grant == nil || dispatch.cancel == nil || dispatch.active == nil ||
+	   dispatch.live == nil || dispatch.op != .Wrike || len(out) == 0 ||
+	   !rh.native_wrike_dispatch_valid(dispatch.connector) {return 0, .Refused}
+	view, typed := dispatch.view.(fp.Wrike_View)
+	grant, granted := dispatch.grant.service.(rh.Native_Wrike_Grant)
+	if !typed || !granted || !rh.native_wrike_grant(grant, view) {return 0, .Refused}
+	if !dispatch.active(dispatch.live_ctx) {return 0, .Stopped}
+	if !dispatch.live(dispatch.live_ctx) {return 0, .Refused}
+
 	scratch: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&scratch, block_allocator = allocator, array_allocator = allocator)
 	defer mem.dynamic_arena_destroy(&scratch)
 	a := mem.dynamic_arena_allocator(&scratch)
 	context.temp_allocator = a
-	home := os.get_env("HOME", a)
-	host: Wrike_Host
 	offline: Wrike_Offline_Peer
-	test, fixture_ready := wrike_offline_open(&offline)
-	if !fixture_ready {return 0, .Refused}
+	test, ready := wrike_offline_open(&offline)
+	if !ready {return 0, .Refused}
 	defer wrike_offline_close(&offline)
-	if !wrike_open_host(&host, home, false, (^transport.Cancel)(job.cancel), test,
-	                    min(120 * time.Second, time.tick_diff(time.tick_now(), job.deadline))) {
-		return 0, .Refused
-	}
-	defer wrike_close_host(&host)
-	live := Wrike_Worker_Live{&host, job}
-	host.env.live_ctx, host.env.live = &live, wrike_worker_live
-	if spec.get(view.operation).role == .Reader {
-		out, result := rh.native_wrike_read(&host.env, view, grant, a)
-		if result != .Ok {return 0, result}
-		if len(out) == 0 || len(out) > len(output) || !wrike.active(&host.env) {return 0, .Failed}
-		return copy(output, out), .Ok
-	}
-	receipt, result := rh.native_wrike_apply(&host.env, view, grant, job, a)
-	if result != .Ok {return 0, result}
-	out := wrike_receipt_text(&receipt)
-	if len(out) == 0 || len(out) > len(output) || !wrike.active(&host.env) {return 0, .Lost}
-	return copy(output, out), .Ok
-}
-
-@(private)
-wrike_workflow_identity :: proc(view: fp.Wrike_View) -> ([32]u8, bool) {
-	scratch: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&scratch)
-	defer mem.dynamic_arena_destroy(&scratch)
-	a := mem.dynamic_arena_allocator(&scratch)
-	context.temp_allocator = a
 	host: Wrike_Host
-	if !wrike_open_host(&host, os.get_env("HOME", a), false, nil, nil, 120 * time.Second) {return {}, false}
+	now := time.tick_now()
+	lifetime := min(WRIKE_WORKFLOW_LIMIT, time.tick_diff(now, dispatch.deadline))
+	if lifetime <= 0 {return 0, .Stopped}
+	if !wrike_open_host(&host, os.get_env("HOME", a), false, (^transport.Cancel)(dispatch.cancel), test, lifetime) {
+		return 0, .Refused if dispatch.active(dispatch.live_ctx) else .Stopped
+	}
 	defer wrike_close_host(&host)
-	return rh.native_wrike_identity(&host.env, view, a)
+	host.env.deadline = time.tick_add(now, lifetime)
+	live := Wrike_Worker_Live{&host, dispatch}
+	host.env.live_ctx, host.env.live, host.env.locked_live = &live, wrike_worker_live, wrike_worker_locked_live
+	limit := min(len(out), fc.MAX_RESULT_BYTES)
+	if spec.get(view.operation).role == .Reader {
+		data, result := rh.native_wrike_read(&host.env, view, grant, a)
+		defer if len(data) > 0 {mem.zero_explicit(raw_data(data), len(data))}
+		if result != .Ok {return 0, result}
+		if len(data) == 0 || len(data) > limit || !wrike.active(&host.env) {
+			return 0, .Lost if view.operation == .Attachments_Download else .Failed
+		}
+		return copy(out, data), .Ok
+	}
+	receipt, result := rh.native_wrike_apply(&host.env, view, grant, dispatch, a)
+	if result != .Ok {return 0, result}
+	data := wrike_receipt_text(&receipt)
+	if len(data) == 0 || len(data) > limit || !wrike.active(&host.env) {return 0, .Lost}
+	return copy(out, data), .Ok
 }
