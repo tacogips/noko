@@ -86,6 +86,9 @@ task_run_prepare_successor :: proc(host: ^Task_Run_Host, request: Task_Run_Succe
 	if task_error != nil || session_error != nil || handover_error != nil {return TASK_SUCCESSOR_DENIED}
 	source, failure := trl.run_successor_source(request.database, task, session, handover, arena)
 	if failure != "" {return failure}
+	if job.admission.store != {} &&
+	   (source.version != job.admission.version || source.fence != job.admission.fence) {return TASK_SUCCESSOR_DENIED}
+	if !task_run_admission_live(job) {return TASK_SUCCESSOR_DENIED}
 	supplied, parsed := tc.json_parse(source.task_payload, arena)
 	if !parsed {return TASK_SUCCESSOR_DENIED}
 	if failed := task_run_host_prepare(host, request.database, task, supplied, ticket, job, arena, successor = true); failed != "" {
@@ -148,6 +151,10 @@ task_run_enter_successor_commit :: proc(data: rawptr, proposal, grant: [32]u8) -
 	gate := cast(^Task_Run_Commit)data
 	host := gate.host
 	sync.mutex_lock(&host.admission)
+	if !task_run_admission_live(gate.job) {
+		sync.mutex_unlock(&host.admission)
+		return false
+	}
 	sync.mutex_lock(&host.state)
 	allowed := false
 	if !host.closing && tc.custody_can_commit(&host.custody, gate.ticket) {
@@ -172,5 +179,5 @@ task_run_enter_successor_commit :: proc(data: rawptr, proposal, grant: [32]u8) -
 @(private)
 task_run_successor_commit_live :: proc(data: rawptr) -> bool {
 	gate := cast(^Task_Run_Commit)data
-	return gate.held && !task_run_successor_expired(gate.job)
+	return gate.held && task_run_admission_live(gate.job) && !task_run_successor_expired(gate.job)
 }

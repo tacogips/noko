@@ -16,10 +16,10 @@ Invocation :: struct {
 
 // Execute and deliver one local invocation. The embedding owner keeps the
 // host, request and sink alive until this synchronous operation returns.
-invoke :: proc(work: ^Task_Run_Host, invocation: Invocation) -> bool {
+invoke :: proc(work: ^Task_Run_Host, invocation: Invocation, admission := Admission{}) -> bool {
 	if work == nil || work.mode != .Composed || invocation.request == nil || invocation.result == nil {return false}
 	allocator := context.allocator
-	job, refused := task_run_host_dispatch(work, invocation.request, allocator)
+	job, refused := task_run_host_dispatch(work, invocation.request, allocator, admission)
 	if job == nil {
 		invocation.result(invocation.data, task_run_failure(refused))
 	} else {
@@ -34,10 +34,10 @@ invoke :: proc(work: ^Task_Run_Host, invocation: Invocation) -> bool {
 
 // The same signed report operation is used during foreground execution.
 // Reopen supplies an existing source identity separately from the listener.
-recover :: proc(database, source: string, arena: mem.Allocator) -> (trl.Run_Receipt, bool, string) {
+recover :: proc(database, source: string, arena: mem.Allocator, admission := Admission{}, selected := trl.Work_Panel_Row{}) -> (trl.Run_Receipt, bool, string) {
 	since, delay := time.tick_now(), TASK_RUN_BUSY_BACKOFF
 	for {
-		receipt, state, message := trl.run_report_suspended(database, source, task_run_now, arena)
+		receipt, state, message := trl.run_report_suspended(database, source, task_run_now, arena, admission.store, admission.gate, selected)
 		if task_run_retry(message, since, TASK_RUN_BUSY_WINDOW, &delay, nil) {continue}
 		return receipt, state == .Published, message
 	}

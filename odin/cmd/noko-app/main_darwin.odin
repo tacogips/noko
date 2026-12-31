@@ -11,6 +11,7 @@ import "core:sys/posix"
 import appmodel "../../appmodel"
 import appservice "../../appservice"
 import appshell "../../appshell"
+import topics_screen "../../appscreens/topics"
 
 USAGE :: "usage: noko-app [--help]"
 STOP_MS :: 3000
@@ -52,11 +53,14 @@ run :: proc(args: []string) -> int {
 		if !released {fmt.eprintfln("noko-app: %s", LOG_UNCLOSED)}
 		return 1
 	}
+	work := topics_screen.local_work_open(string(posix.getenv("XDG_CONFIG_HOME")), context.allocator)
+	retain_work := false
+	defer {if !retain_work {topics_screen.local_work_free(work)}}
 	sources: [appshell.MAX_SCREENS]appmodel.Source
 	listed, fits := appshell.screen_sources(SCREENS[:], &sources)
 	hub: ^appmodel.Hub
 	made := false
-	if fits {hub, made = appmodel.hub_create({home = home}, listed, context.allocator)}
+	if fits {hub, made = appmodel.hub_create({home = home, local_work = work}, listed, context.allocator)}
 	if !made {
 		return undo(supervisor, nil, nil, home, "the screens could not be registered")
 	}
@@ -78,8 +82,9 @@ run :: proc(args: []string) -> int {
 		if result.diag_len > 0 {fmt.eprintfln("noko-app: %s", string(result.diag[:result.diag_len]))}
 	}
 	status := 1 if result.failure != .None || abandoned > 0 else 0
-	status, _ = leave(supervisor, shell, hub, home, status, STOP_MS)
-	return status
+	exit, said := leave(supervisor, shell, hub, home, status, STOP_MS)
+	retain_work = said == NOT_STOPPED
+	return exit
 }
 
 // Creation stopped half way. No worker runs, so there is nothing to join.

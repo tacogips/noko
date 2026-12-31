@@ -21,6 +21,7 @@ MAX_PERIOD_MS :: 3_600_000
 // home is borrowed and outlives the hub.
 Env :: struct {
 	home: string,
+	local_work: rawptr, // optional, owned by the native executable through source shutdown
 }
 
 Problem :: struct {

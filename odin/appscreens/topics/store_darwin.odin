@@ -517,6 +517,7 @@ production_store :: proc() -> Store {
 @(private)
 source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 	r, ok := reader_open(production_store(), env.home, a)
+	if ok {r.work = work_open((^Local_Work)(env.local_work), env.home, a)}
 	return r, ok
 }
 

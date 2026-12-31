@@ -42,7 +42,8 @@ Picked :: struct {
 
 @(private)
 Screen_State :: struct {
-	topics, lines: appshell.List,
+	topics, lines, work_list: appshell.List,
+	work_stamp, work_row, work_prompt, work_drawn, work_shown, work_ticket: u64,
 	focus:         Focus,
 	topic:         u64, // key; 0 before the first data
 	topic_index:   int, // -1 when absent; found again on each Data event
@@ -460,6 +461,7 @@ open_agent :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
 @(private)
 screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {
 	s := (^Screen_State)(state)
+	if handled, redraw := work_event(s, v, e); handled {return redraw}
 	switch e.kind {
 	case .Click:
 		return clicked(s, v, e.target)

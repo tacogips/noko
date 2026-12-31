@@ -18,6 +18,7 @@ RUN_HOST_FULL :: "task run host is full"
 Task_Run_Job :: struct {
 	storage: virtual.Arena,
 	request: trl.Run_Request,
+	admission: Admission,
 	run: Task_Run,
 	variables: tc.Variables,
 	credential, launch_token: [32]u8,
@@ -147,35 +148,18 @@ task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, suppli
 	refused := tc.run_refusal_message(.Not_Runnable)
 	task, copied := task_run_clone_json(supplied, arena)
 	if !copied {return refused}
-	plan_value, _ := tc.json_get(task, "plan")
-	workflow, _ := tc.json_get(plan_value, "workflow")
-	name, _ := tc.json_string(workflow, "name")
-	if name == "" {return refused}
-	version_value, _ := tc.json_get(task, "version")
-	version, numbered := tc.counter_of(version_value)
-	if !numbered {return refused}
-	policy, leasable := tc.lease_policy(task)
-	if !leasable {return BAD_LEASE_POLICY}
-	scope, scoped := tc.scope_of(workflow)
-	if !scoped {return "invalid workflow scope"}
-
-	plan, plan_error := make(Task_Run_Plan, 8, arena)
-	path, path_error := make([dynamic]string, arena)
-	if plan_error != nil || path_error != nil {return refused}
-	placement := task_run_local_placement(task)
-	if failure := task_run_preflight(database, name, scope, &plan, &path, arena, placement); failure != "" {return failure}
-	state, _ := tc.json_string(task, "state")
-	if state == "ready" && !tc.local_start_handover_edges_valid(plan[name].workflow) {return refused}
-	pins, pin_error := make(map[string]trl.Run_Workflow_Pin, len(plan), arena)
+	work, failure := task_run_definition(database, task, arena)
+	if failure != "" {return failure}
+	pins, pin_error := make(map[string]trl.Run_Workflow_Pin, len(work.plan), arena)
 	if pin_error != nil {return refused}
-	for key, flow in plan {
+	for key, flow in work.plan {
 		if _, err := map_insert(&pins, key, flow.pin); err != nil {return refused}
 	}
 
 	db_path, db_error := strings.clone(database, arena)
 	task_id, task_error := strings.clone(id, arena)
 	if db_error != nil || task_error != nil {return refused}
-	variables, initialized := tc.run_initial_variables(task, workflow, task_id, arena)
+	variables, initialized := tc.run_initial_variables(task, work.workflow, task_id, arena)
 	if !initialized {return refused}
 	session, a := task_run_fresh_id("session-", arena)
 	attempt, b := task_run_fresh_id("attempt-", arena)
@@ -188,17 +172,61 @@ task_run_host_prepare :: proc(host: ^Task_Run_Host, database, id: string, suppli
 		if !ed25519.private_key_generate(&job.signing) {return refused}
 	}
 	job.request = {
-		task = task_id, workflow = name, session = session, attempt = attempt, decision = decision,
+		task = task_id, workflow = work.name, session = session, attempt = attempt, decision = decision,
 		claim = claim, credential = string(job.credential[:]), launch_token = "" if successor else string(job.launch_token[:]),
-		expected_version = version, ttl_nanos = policy.ttl_nanos, heartbeat_nanos = policy.heartbeat_nanos,
+		expected_version = work.version, ttl_nanos = work.policy.ttl_nanos, heartbeat_nanos = work.policy.heartbeat_nanos,
 		prepared_task = task, workflows = pins,
 		ticket = ticket.id, slot = ticket.slot, mode = host.mode, clock = task_run_now,
 	}
 	if !successor {ed25519.private_key_public_bytes(&job.signing, job.request.report_key[:])}
 	job.variables = variables
-	job.run = {task_id = task_id, database = db_path, plan = plan, policy = policy, arena = arena, foreground = host.mode == .Foreground, signing = &job.signing, observer = host.observer, interrupted = host.interrupted}
+	job.run = {task_id = task_id, database = db_path, plan = work.plan, policy = work.policy, arena = arena, foreground = host.mode == .Foreground, signing = &job.signing, observer = host.observer, interrupted = host.interrupted}
 	task_run_notify(&job.run, "prepared")
 	return ""
+}
+
+@(private)
+Task_Run_Definition :: struct {
+	name: string,
+	workflow: tc.Json,
+	version: i64,
+	policy: tc.Lease_Policy,
+	plan: Task_Run_Plan,
+}
+
+@(private)
+task_run_definition :: proc(database: string, task: tc.Json, arena: mem.Allocator) -> (Task_Run_Definition, string) {
+	refused := tc.run_refusal_message(.Not_Runnable)
+	plan_value, _ := tc.json_get(task, "plan")
+	workflow, _ := tc.json_get(plan_value, "workflow")
+	name, _ := tc.json_string(workflow, "name")
+	if name == "" {return {}, refused}
+	version_value, _ := tc.json_get(task, "version")
+	version, numbered := tc.counter_of(version_value)
+	if !numbered {return {}, refused}
+	policy, leasable := tc.lease_policy(task)
+	if !leasable {return {}, BAD_LEASE_POLICY}
+	scope, scoped := tc.scope_of(workflow)
+	if !scoped {return {}, "invalid workflow scope"}
+	plan, plan_error := make(Task_Run_Plan, 8, arena)
+	path, path_error := make([dynamic]string, arena)
+	if plan_error != nil || path_error != nil {return {}, refused}
+	if failure := task_run_preflight(database, name, scope, &plan, &path, arena, task_run_local_placement(task)); failure != "" {
+		return {}, failure
+	}
+	state, _ := tc.json_string(task, "state")
+	if state == "ready" && !tc.local_start_handover_edges_valid(plan[name].workflow) {return {}, refused}
+	return {name, workflow, version, policy, plan}, ""
+}
+
+// Preflight the current selection without issuing any host ticket or secrets.
+start_ready :: proc(database: string, store: trl.Work_Store_Identity, row: trl.Work_Panel_Row, a: mem.Allocator) -> bool {
+	task, valid := trl.work_panel_start(database, store, row, a)
+	if !valid {return false}
+	work, failure := task_run_definition(database, task, a)
+	if failure != "" {return false}
+	_, initialized := tc.run_initial_variables(task, work.workflow, row.task, a)
+	return initialized
 }
 
 @(private)
@@ -240,6 +268,20 @@ task_run_job_destroy :: proc(job: ^Task_Run_Job, allocator: mem.Allocator) {
 	free(job, allocator)
 }
 
+// An optional native selection pin. The live callback borrows its owner for
+// the entire synchronous invocation and is called outside host state locks.
+Admission :: struct {
+	store: trl.Work_Store_Identity,
+	version, fence: i64,
+	gate: trl.Run_Commit_Gate,
+}
+
+@(private)
+task_run_admission_live :: proc(job: ^Task_Run_Job) -> bool {
+	gate := job.admission.gate
+	return gate.enter == nil || gate.enter(gate.data)
+}
+
 @(private)
 Task_Run_Commit :: struct {
 	host: ^Task_Run_Host,
@@ -253,6 +295,10 @@ task_run_enter_commit :: proc(data: rawptr) -> bool {
 	gate := cast(^Task_Run_Commit)data
 	host := gate.host
 	sync.mutex_lock(&host.admission)
+	if !task_run_admission_live(gate.job) {
+		sync.mutex_unlock(&host.admission)
+		return false
+	}
 	sync.mutex_lock(&host.state)
 	allowed := !host.closing && tc.custody_can_commit(&host.custody, gate.ticket)
 	sync.mutex_unlock(&host.state)
@@ -279,7 +325,7 @@ task_run_host_submit :: proc(host: ^Task_Run_Host, database, id: string, supplie
 	return task_run_host_dispatch(host, Task_Run_Start_Request{database, id, supplied}, allocator)
 }
 
-task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Request, allocator := context.allocator) -> (^Task_Run_Job, string) {
+task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Request, allocator := context.allocator, admission := Admission{}) -> (^Task_Run_Job, string) {
 	if request == nil {return nil, TASK_SUCCESSOR_DENIED}
 	sync.mutex_lock(&host.state)
 	if host.closing {
@@ -301,6 +347,7 @@ task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Req
 		return nil, "cannot allocate task run"
 	}
 
+	job.admission = admission
 	disposition := tc.Admission_Disposition.Rolled_Back
 	message: string
 	arena := virtual.arena_allocator(&job.storage)
@@ -309,6 +356,10 @@ task_run_host_dispatch :: proc(host: ^Task_Run_Host, request: Task_Run_Local_Req
 		message = task_run_host_prepare(host, input.database, input.task, input.supplied, ticket, job, arena)
 	case Task_Run_Successor_Request:
 		message = task_run_prepare_successor(host, input, ticket, job, arena)
+	}
+	if admission.store != {} {
+		if job.request.expected_version != admission.version {message = tc.run_refusal_message(.Not_Runnable)}
+		job.request.store, job.request.expected_fence = admission.store, admission.fence
 	}
 	gate := Task_Run_Commit{host = host, ticket = ticket, job = job}
 	if message == "" {

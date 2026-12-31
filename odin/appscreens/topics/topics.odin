@@ -109,6 +109,7 @@ Part :: enum u8 {
 
 // Everything in a Data lives in the arena of its snapshot.
 Data :: struct {
+	work:         Work_View,
 	topics:       []Topic_Row,
 	total_topics: int, // before the cap
 	tasks:        []Task_Row,

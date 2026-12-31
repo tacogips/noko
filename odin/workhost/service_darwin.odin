@@ -266,7 +266,7 @@ task_run_session :: proc(run: ^Task_Run, session, workflow: string, entry: int, 
 		uses[at] += 1
 		execution, named := task_run_name(run, session, ":", step.id, uses[at])
 		if !named {return .Broken, ""}
-		if run.owner.successor != nil && run.observer.entry != nil {
+		if run.observer.entry != nil {
 			run.observer.entry(run.observer.data, {
 				task = run.task_id, attempt = run.owner.attempt, session = session, execution = execution,
 				step = step.id, fence = run.owner.fence, ticket = run.owner.ticket, ordinal = ordinal,

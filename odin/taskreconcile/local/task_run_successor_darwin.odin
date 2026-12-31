@@ -118,7 +118,8 @@ admit_successor_transaction :: proc(w: ^Writer, database: string, request: Run_R
 	if !successor_deadline(p, now) {return {}, SUCCESSOR_GRANT_UNVERIFIED, false}
 	db := &w.db
 	s, verified := read_successor_source(db, w.located, p.source.task, p.source.session, p.source.handover)
-	if !verified || s != p.source {return {}, SUCCESSOR_SOURCE_UNVERIFIED, false}
+	if !verified || s != p.source || !work_store_matches(request.store, w.located) ||
+	   (request.store != {} && request.expected_fence != s.fence) {return {}, SUCCESSOR_SOURCE_UNVERIFIED, false}
 	if failure := validate_run_inputs(db, s.task_payload, request, now, false); failure != "" {return {}, failure, false}
 	manifest, pinned := pin_manifest(db, request.workflows)
 	if !pinned || manifest != s.manifest {return {}, SUCCESSOR_SOURCE_UNVERIFIED, false}
@@ -157,8 +158,9 @@ admit_successor_transaction :: proc(w: ^Writer, database: string, request: Run_R
 	if len(owner.digest) != 64 || len(owner.launch_digest) != 64 || len(frozen) != 64 {return {}, db_message(db), false}
 	if !write_successor_transfer(w, request, owner, advance, now, spend, nonce, frozen) {return {}, db_message(db), false}
 	task_run_durability_boundary("work-successor-transfer-before")
+	if !gate.live(gate.data) {return {}, SUCCESSOR_GRANT_UNVERIFIED, false}
 	current := request.clock()
-	if !gate.live(gate.data) || tr.before(current, now) || !successor_deadline(p, current) ||
+	if tr.before(current, now) || !successor_deadline(p, current) ||
 	   !tr.before(current, later(now, request.ttl_nanos)) {
 		return {}, SUCCESSOR_GRANT_UNVERIFIED, false
 	}

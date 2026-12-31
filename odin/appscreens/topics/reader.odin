@@ -60,6 +60,7 @@ Kept :: struct {
 // Allocated with new and never copied: an arena must not move.
 Reader :: struct {
 	store:     Store,
+	work:      ^Work_State,
 	home:      string, // lifetime: borrowed from Env, which outlives the hub
 	allocator: mem.Allocator,
 	scratch:   virtual.Arena, // reset before each assemble
@@ -94,6 +95,7 @@ reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, b
 // Also accepts nil and a half-started Reader.
 reader_close :: proc(r: ^Reader) {
 	if r == nil {return}
+	work_close(r.work)
 	for &part in r.parts {
 		for &arena in part.arenas {
 			virtual.arena_destroy(&arena)
@@ -183,7 +185,8 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 	if !ok {return false}
 	scratch := virtual.arena_allocator(&r.scratch)
 	virtual.arena_free_all(&r.scratch)
-	if !assemble(data, r.topics, r.tasks, r.agents, r.more, draft.allocator, scratch) {return false}
+	if !assemble(data, r.topics, r.tasks, r.agents, r.more, draft.allocator, scratch) ||
+	   !work_snapshot(r.work, &data.work, draft.allocator) {return false}
 	for part in Part {
 		k := &r.parts[part]
 		if k.loaded {data.known += {part}}
@@ -229,6 +232,7 @@ reader_read :: proc(
 		if need {read_part(r, part, now)}
 	}
 	if !probe_owners(r, stop) {return .Unchanged}
+	if work_read(r.work) {r.dirty = true}
 	if !r.dirty {return .Unchanged}
 	if !publish(r, draft) {
 		appmodel.problem_set(problem, "Not enough memory.")
@@ -264,6 +268,7 @@ find_topic :: proc(r: ^Reader, key: u64) -> (id: string, ok: bool) {
 }
 
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+	if action.verb >= u8(Work_Verb.Open) && action.verb <= u8(Work_Verb.Cancel) {return u8(work_action(r.work, action))}
 	switch action.verb {
 	case VERB_CANCEL, VERB_PAUSE, VERB_RESUME:
 	case:

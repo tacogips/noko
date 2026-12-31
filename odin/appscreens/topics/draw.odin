@@ -399,7 +399,8 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 @(private)
 screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	s := (^Screen_State)(state)
-	s.prompt_drawn = 0
+	s.prompt_drawn, s.work_drawn = 0, 0
+	if work_body(s, v, f) {return}
 	if appshell.frame_push_above_bar(f, v.area) {
 		draw_body(s, v, f)
 		appshell.frame_pop_clip(f)

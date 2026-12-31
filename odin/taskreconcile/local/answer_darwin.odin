@@ -37,7 +37,7 @@ Packet :: struct {
 }
 
 // The latest packet by creation time then id. There is no search backward.
-@(private = "file")
+@(private)
 latest_packet :: proc(db: ^Db, store: Located, task: string) -> (packet: Packet, message: string) {
 	present, ok := has_table(db, "work_handovers")
 	if !ok {return {}, db_message(db)}

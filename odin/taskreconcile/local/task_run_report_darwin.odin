@@ -290,7 +290,8 @@ Run_Report_Receipt_State :: enum u8 { Refused, Published, Observed }
 
 // Reopen by local store and exact predecessor session. Returning an observation
 // never authorizes a second message or execution.
-run_report_suspended :: proc(database, source: string, clock: proc() -> tr.Instant, allocator := context.allocator) ->
+run_report_suspended :: proc(database, source: string, clock: proc() -> tr.Instant, allocator := context.allocator,
+                            store: Work_Store_Identity = {}, gate: Run_Commit_Gate = {}, selected := Work_Panel_Row{}) ->
 	(receipt: Run_Receipt, state: Run_Report_Receipt_State, failure: string) {
 	if source == "" || clock == nil {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
 	w := Writer{db = {allocator = allocator}}
@@ -298,16 +299,21 @@ run_report_suspended :: proc(database, source: string, clock: proc() -> tr.Insta
 		_ = writer_end_checked(&w)
 		return {}, .Refused, failed
 	}
-	candidate, disposition, message := report_suspended_in_tx(&w, source, clock)
+	candidate, disposition, message := report_suspended_in_tx(&w, source, clock, store, gate, selected)
 	if !writer_end_checked(&w) {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
 	return candidate, disposition, message
 }
 
 @(private = "file")
-report_suspended_in_tx :: proc(w: ^Writer, source: string, clock: proc() -> tr.Instant) -> (Run_Receipt, Run_Report_Receipt_State, string) {
+report_suspended_in_tx :: proc(w: ^Writer, source: string, clock: proc() -> tr.Instant,
+                                store: Work_Store_Identity, gate: Run_Commit_Gate, selected: Work_Panel_Row) -> (Run_Receipt, Run_Report_Receipt_State, string) {
 	db := &w.db
 	inputs, loaded := report_inputs(db, w.located, source)
-	if !loaded {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
+	if !loaded || !work_store_matches(store, w.located) ||
+	   (selected.action != .None && (selected.action != .Recover_Report || selected.task != inputs.task ||
+	    selected.source != inputs.source || selected.version != inputs.version || selected.fence != inputs.fence)) {
+		return {}, .Refused, LOCAL_REPORT_UNVERIFIED
+	}
 	report, verified := verify_run_report(db, inputs)
 	if !verified {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
 	if inputs.phase == "reported" {
@@ -371,6 +377,11 @@ report_suspended_in_tx :: proc(w: ^Writer, source: string, clock: proc() -> tr.I
 			{source, inputs.task, inputs.attempt, report.handover, report.body}, 1)
 	if !written {return {}, .Refused, db_message(db)}
 	task_run_durability_boundary("work-report-before")
+	if gate.enter != nil && !gate.enter(gate.data) {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
+	current := clock()
+	live, observed := one_integer(db, "SELECT julianday(expires_at)>julianday(?2) FROM work_leases WHERE session_id=?1",
+		{source, stamp_of(db, current)})
+	if tr.before(current, now) || !observed || live != 1 {return {}, .Refused, LOCAL_REPORT_UNVERIFIED}
 	if failure := writer_commit(w); failure != "" {return {}, .Refused, failure}
 	task_run_durability_boundary("work-report-after")
 	return {status = .Suspended, task_state = "waiting", handover = report.handover}, .Published, ""

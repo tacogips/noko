@@ -39,6 +39,8 @@ Run_Request :: struct {
 	mode: tc.Run_Host_Mode,
 	clock: proc() -> tr.Instant,
 	report_key: [32]u8,
+	store: Work_Store_Identity, // optional pin from a native observation
+	expected_fence: i64,
 }
 
 // One update of a session. An empty payload records no execution. handover is
@@ -75,8 +77,8 @@ insert_session :: proc(db: ^Db, session, root, parent, workflow, stamp: string) 
 
 // The latest decision must be an applied human full rerun of this attempt whose
 // named evidence all exists.
-@(private = "file")
-rerun_authorized :: proc(db: ^Db, task: string, prior: ^Attempt_Row, version: i64) -> (authorized, ok: bool) {
+@(private)
+rerun_authorized :: proc(db: ^Db, task: string, prior: Attempt_Row, version: i64) -> (authorized, ok: bool) {
 	n := one_integer(db, "SELECT count(*) FROM (SELECT id,session_id,payload_json FROM work_decisions WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1) d JOIN work_decision_applications p ON p.decision_id=d.id WHERE json_extract(d.payload_json,'$.producer') IS 'human' AND json_extract(d.payload_json,'$.kind.kind') IS 'rerun' AND json_extract(d.payload_json,'$.kind.from_step_id') IS NULL AND json_extract(d.payload_json,'$.kind.fromStepId') IS NULL AND json_extract(d.payload_json,'$.attempt_id') IS ?2 AND d.session_id IS ?3 AND json_extract(p.payload_json,'$.toVersion') IS ?4 AND NOT EXISTS (SELECT 1 FROM json_each(d.payload_json,'$.caused_by') c WHERE NOT EXISTS (SELECT 1 FROM work_evidence e WHERE e.id=c.value AND e.task_id=?1 AND e.session_id=?3))",
 		{task, prior.id, prior.session, version}) or_return
 	return n == 1, true
@@ -115,19 +117,12 @@ run_clock :: proc(clock: proc() -> tr.Instant, fallback: tr.Instant) -> tr.Insta
 	return clock() if clock != nil else fallback
 }
 
-@(private = "file")
-admit_in_tx :: proc(w: ^Writer, request: Run_Request, now: tr.Instant, gate: Run_Commit_Gate) -> (owner: Run_Owner, message: string) {
-	db := &w.db
-
-	row, found, read := task_row(db, request.task)
-	if !read {return {}, db_message(db)}
-	if !found {return {}, tc.run_refusal_message(.Not_Runnable)}
-	prior, attempted, attempt_read := latest_attempt(db, request.task)
-	if !attempt_read {return {}, db_message(db)}
-
-	busy, a := one_integer(db, "SELECT (SELECT count(*) FROM work_attempts WHERE task_id=?1 AND state IN ('prepared','running')) + (SELECT count(*) FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active')", {request.task})
-	reserved, b := one_integer(db, "SELECT count(*) FROM work_pending_reservations WHERE task_id=?1 AND consumed=0", {request.task})
-	cancelling, c := one_integer(db, "SELECT count(*) FROM work_cancellations x JOIN work_attempts a ON a.session_id=x.session_id WHERE a.task_id=?1 AND (x.pending<>0 OR x.pending_handover<>0)", {request.task})
+@(private)
+run_admission_facts :: proc(db: ^Db, task: string, row: Task_Row, prior: Attempt_Row, attempted: bool,
+                            expected: i64, prepared: bool) -> (tc.Advance, string) {
+	busy, a := one_integer(db, "SELECT (SELECT count(*) FROM work_attempts WHERE task_id=?1 AND state IN ('prepared','running')) + (SELECT count(*) FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active')", {task})
+	reserved, b := one_integer(db, "SELECT count(*) FROM work_pending_reservations WHERE task_id=?1 AND consumed=0", {task})
+	cancelling, c := one_integer(db, "SELECT count(*) FROM work_cancellations x JOIN work_attempts a ON a.session_id=x.session_id WHERE a.task_id=?1 AND (x.pending<>0 OR x.pending_handover<>0)", {task})
 	unmet, d := one_integer(db, "SELECT count(*) FROM json_each(?1,'$.dependsOn') d WHERE NOT EXISTS (SELECT 1 FROM work_tasks t WHERE t.id=d.value AND t.state='succeeded')", {row.payload})
 	placed, e := one_integer(db, "SELECT json_extract(?1,'$.placement') IS NULL OR json_extract(?1,'$.placement.kind') IS 'local'", {row.payload})
 	guarded, f := one_integer(db, "SELECT json_extract(?1,'$.guard.budget') IS NULL AND json_extract(?1,'$.guard.convergence') IS NULL AND json_extract(?1,'$.guard.inactivity') IS NULL", {row.payload})
@@ -136,17 +131,17 @@ admit_in_tx :: proc(w: ^Writer, request: Run_Request, now: tr.Instant, gate: Run
 	authorized: bool
 	if attempted {
 		counted, allowed: bool
-		others, counted = one_integer(db, "SELECT count(*) FROM work_attempts WHERE task_id=?1 AND generation>=?2 AND attempt_id<>?3", {request.task, prior.generation, prior.id})
-		authorized, allowed = rerun_authorized(db, request.task, &prior, row.version)
+		others, counted = one_integer(db, "SELECT count(*) FROM work_attempts WHERE task_id=?1 AND generation>=?2 AND attempt_id<>?3", {task, prior.generation, prior.id})
+		authorized, allowed = rerun_authorized(db, task, prior, row.version)
 		if !counted || !allowed {return {}, db_message(db)}
 	}
 	advance := tc.admit({
-		preflighted = request.prepared_task.kind == .Object && len(request.workflows) != 0,
+		preflighted = prepared,
 		runnable_state = row.state == "ready" || row.state == "scheduled",
 		scheduled = row.state == "scheduled",
 		consistent = row.consistent,
 		version = row.version,
-		expected = request.expected_version,
+		expected = expected,
 		fence = row.fence,
 		busy = busy != 0,
 		reserved = reserved != 0,
@@ -161,6 +156,24 @@ admit_in_tx :: proc(w: ^Writer, request: Run_Request, now: tr.Instant, gate: Run
 		prior_superseded = prior.superseded_by_fence,
 		rerun_authorized = authorized,
 	})
+	return advance, ""
+}
+
+@(private = "file")
+admit_in_tx :: proc(w: ^Writer, request: Run_Request, now: tr.Instant, gate: Run_Commit_Gate) -> (owner: Run_Owner, message: string) {
+	db := &w.db
+
+	row, found, read := task_row(db, request.task)
+	if !read {return {}, db_message(db)}
+	if !found {return {}, tc.run_refusal_message(.Not_Runnable)}
+	prior, attempted, attempt_read := latest_attempt(db, request.task)
+	if !attempt_read {return {}, db_message(db)}
+
+	if !work_store_matches(request.store, w.located) ||
+	   (request.store != {} && request.expected_fence != row.fence) {return {}, tc.run_refusal_message(.Not_Runnable)}
+	advance, unread := run_admission_facts(db, request.task, row, prior, attempted, request.expected_version,
+		request.prepared_task.kind == .Object && len(request.workflows) != 0)
+	if unread != "" {return {}, unread}
 	if advance.refusal != .None {return {}, tc.run_refusal_message(advance.refusal)}
 
 	if !run_credentials_valid(request) || !run_report_key_valid(request.report_key) {return {}, "invalid task launch credentials"}
