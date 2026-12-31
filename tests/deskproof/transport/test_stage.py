@@ -604,6 +604,16 @@ class NativeRoundTrip(unittest.TestCase):
                                  ["PEER reply 0", "PEER reply 1", "PEER reply 2", "PEER closed 3"])
                 self.assertEqual(runner[-2:], ["CHECKOUT closed", "CHECKOUT completed"])
                 self.assertEqual(record["companionExitStatus"], 0)
+                report = json.loads((output / "companion.json").read_bytes())
+                self.assertEqual(report["launchSha"], launch)
+                for key in ("rawStatus", "exitStatus", "cleanupCount"):
+                    self.assertIs(type(report[key]), int)
+                    self.assertEqual(report[key], 0)
+                self.assertEqual(report["cleanupErrors"], [])
+                self.assertIsNone(report["firstError"])
+                self.assertIsNone(report["firstCut"])
+                self.assertEqual(stage.canonical(report["stdout"]), stage.canonical(record["companionLog"]))
+                self.assertEqual(stage.canonical(report["stderr"]), stage.canonical(record["companionStderrLog"]))
                 if lane == "approval":
                     self.assertIn("CHECKOUT approval service", runner)
                 if lane == "handoff":
@@ -697,7 +707,9 @@ class NativeRoundTrip(unittest.TestCase):
             self.assertEqual((output / "companion.stderr.log").read_bytes(), b"")
             report = json.loads((output / "companion.json").read_bytes())
             self.assertEqual(report["pid"], 0)
+            self.assertIsNone(report["rawStatus"])
             self.assertIsNone(report["exitStatus"])
+            self.assertEqual(report["firstError"], marker.split()[-1])
 
     def test_native_post_spawn_refusals(self):
         for scenario, lane, first in (
@@ -706,7 +718,8 @@ class NativeRoundTrip(unittest.TestCase):
             ("timeout", "owner", "Timeout"), ("unreviewed-wait", "handoff", "Timeout"),
             ("missing-log", "owner", None),
             ("alias-log", "owner", None), ("replaced-log", "owner", None),
-            ("incomplete-report", "owner", None), ("extra-state", "approval", None),
+            ("incomplete-report", "owner", None), ("malformed-report", "owner", None),
+            ("alias-report", "owner", None), ("extra-state", "approval", None),
         ):
             with self.subTest(scenario=scenario):
                 output, run = self.prepare(scenario, lane, scenario=scenario)
@@ -736,5 +749,14 @@ class NativeRoundTrip(unittest.TestCase):
                         self.assertTrue(report["closedFrame"] and report["readerEOF"])
                 else:
                     self.assertEqual(record["process"]["exitStatus"], 0)
-                    self.assertIn("companionProcess", record)
+                    if scenario == "alias-report":
+                        self.assertNotIn("companionProcess", record)
+                        self.assertTrue((output / "companion.json").samefile(output / "companion.original.json"))
+                        self.assertTrue(any("unexpected file mode, owner or link count" in error
+                                            for error in record["companionErrors"]))
+                    else:
+                        self.assertIn("companionProcess", record)
+                    if scenario == "malformed-report":
+                        self.assertEqual((output / "companion.json").read_bytes(), b'{"launchSha":')
+                        self.assertIn("companion report missing observations", record["companionErrors"])
                 print(f"DESKPROOF REFUSAL {scenario}", flush=True)

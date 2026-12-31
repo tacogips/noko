@@ -3,6 +3,7 @@ package link
 import "base:runtime"
 import "core:bytes"
 import "core:c"
+import "core:encoding/json"
 import "core:mem"
 import "core:os"
 import px "core:sys/posix"
@@ -103,6 +104,113 @@ absolute_deadline_arithmetic :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, .Timeout)
 	_, err = hard_end(1, 1, max(u64))
 	testing.expect_value(t, err, .Timeout)
+}
+
+@(test)
+diagnostic_report_persistence :: proc(t: ^testing.T) {
+	tmp := px.getenv("TMPDIR")
+	if !testing.expect(t, tmp != nil) do return
+	seed := control_path(string(tmp), "/run.report.XXXXXXXX")
+	name := px.mkdtemp(raw_data(seed[:]))
+	if !testing.expect(t, name != nil) do return
+	root := string(name)
+	defer testing.expect(t, os.remove_all(root) == nil)
+	now, err := now_ms()
+	if !testing.expect_value(t, err, .None) do return
+	end := now+STEP_MS
+	logs: Diagnostic_Logs
+	_, err = create_diagnostics(&logs, root, end)
+	defer for &fd in logs.fds do testing.expect_value(t, close_fd(&fd), .None)
+	if !testing.expect_value(t, err, .None) do return
+	client: Client
+	id := test_identity()
+	cut := First_Cut{row = 2, occurrence = 1, field = "quoted \"field\"\n", remoteError = -17}
+	cleanup := [?]Error{.Close}
+	err = finish_diagnostics(&logs, &client, id, root, end, .Remote, &cut, cleanup[:])
+	testing.expect_value(t, err, .Remote)
+	testing.expect_value(t, logs.fds, [2]px.FD{-1, -1})
+	testing.expect_value(t, finish_diagnostics(&logs, &client, id, root, end, .Remote), .State)
+
+	path := output_path(root, "companion.json")
+	fd, st, open_err := walk(path_text(&path), false, end)
+	if !testing.expect_value(t, open_err, .None) do return
+	defer testing.expect_value(t, close_fd(&fd), .None)
+	testing.expect(t, private_mode(st) && native_pin(st).mode == 0o100600 && st.st_nlink == 1)
+	buf: [4096]u8
+	if !testing.expect(t, st.st_size > 0 && st.st_size <= px.off_t(len(buf))) do return
+	data := buf[:int(st.st_size)]
+	if !testing.expect_value(t, read_fd_exact(fd, data, 0, end), .None) do return
+	if !testing.expect_value(t, file_end(fd, len(data), st, end), .None) do return
+	value, parse_err := json.parse(data, .JSON, parse_integers = true)
+	if !testing.expect_value(t, parse_err, .None) do return
+	defer json.destroy_value(value)
+	report, object := value.(json.Object)
+	if !testing.expect(t, object) do return
+	for key in ([?]string{"rawStatus", "exitStatus"}) {
+		field, present := report[key]
+		_, null := field.(json.Null)
+		testing.expect(t, present && null, key)
+	}
+	testing.expect_value(t, report["pid"].(json.Integer), 0)
+	testing.expect_value(t, report["firstError"].(json.String), "Remote")
+	testing.expect(t, report["logsComplete"].(json.Boolean))
+	testing.expect_value(t, report["cleanupCount"].(json.Integer), 1)
+	errors := report["cleanupErrors"].(json.Array)
+	if testing.expect_value(t, len(errors), 1) {
+		testing.expect_value(t, errors[0].(json.String), "Close")
+	}
+	first := report["firstCut"].(json.Object)
+	testing.expect_value(t, first["row"].(json.Integer), 2)
+	testing.expect_value(t, first["occurrence"].(json.Integer), 1)
+	testing.expect_value(t, first["field"].(json.String), cut.field)
+	testing.expect_value(t, first["remoteError"].(json.Integer), cut.remoteError)
+	empty_hash := digest_text(digest(nil))
+	for key, i in ([?]string{"stdout", "stderr"}) {
+		log := report[key].(json.Object)
+		testing.expect_value(t, log["path"].(json.String), path_text(&logs.paths[i]))
+		testing.expect_value(t, log["size"].(json.Integer), 0)
+		testing.expect_value(t, log["sha256"].(json.String), string(empty_hash[:]))
+	}
+}
+
+@(test)
+diagnostic_report_refuses_existing_names :: proc(t: ^testing.T) {
+	tmp := px.getenv("TMPDIR")
+	if !testing.expect(t, tmp != nil) do return
+	for alias in ([?]string{"regular", "symlink", "hardlink"}) {
+		seed := control_path(string(tmp), "/run.report.XXXXXXXX")
+		name := px.mkdtemp(raw_data(seed[:]))
+		if !testing.expect(t, name != nil) do return
+		root := string(name)
+		defer testing.expect(t, os.remove_all(root) == nil)
+		now, err := now_ms()
+		if !testing.expect_value(t, err, .None) do return
+		end := now+STEP_MS
+		logs: Diagnostic_Logs
+		_, err = create_diagnostics(&logs, root, end)
+		defer for &fd in logs.fds do testing.expect_value(t, close_fd(&fd), .None)
+		if !testing.expect_value(t, err, .None) do return
+		report := output_path(root, "companion.json")
+		target := output_path(root, "existing")
+		if alias == "regular" do target = report
+		sentinel := "{\"invalid\":"
+		if !testing.expect(t, control_file(&target, transmute([]u8)sentinel)) do return
+		switch alias {
+		case "symlink":
+			if !testing.expect(t, os.symlink(path_text(&target), path_text(&report)) == nil) do return
+		case "hardlink":
+			if !testing.expect(t, os.link(path_text(&target), path_text(&report)) == nil) do return
+		}
+		client: Client
+		// Complete process evidence isolates the failure to the report destination.
+		client.wire.evidence = {first = .None, pid = 2, closed_frame = true, eof = true, reaped = true}
+		err = finish_diagnostics(&logs, &client, test_identity(), root, end, .None)
+		testing.expect(t, err == .Write, alias)
+		remainder, read_err := os.read_entire_file(path_text(&target), context.allocator)
+		if !testing.expect(t, read_err == nil) do return
+		defer delete(remainder)
+		testing.expect(t, string(remainder) == sentinel, alias)
+	}
 }
 
 @(private)

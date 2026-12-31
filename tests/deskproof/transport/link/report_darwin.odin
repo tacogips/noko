@@ -2,6 +2,7 @@ package link
 
 import "core:crypto/sha2"
 import "core:encoding/json"
+import "core:strings"
 import px "core:sys/posix"
 
 Diagnostic_Logs :: struct {
@@ -24,16 +25,19 @@ First_Cut :: struct {
 	remoteError: i64,
 }
 
+// Optional values marshal as either their concrete JSON type or null.
+// The pinned encoder does not marshal ordinary pointer fields.
+@(private)
 Report :: struct {
 	launchSha: string,
 	pid: i64,
-	rawStatus, exitStatus: json.Value,
+	rawStatus, exitStatus: union { i64 },
 	closedFrame, readerEOF, reaped, forced, uncertain, logsComplete: bool,
-	firstError: json.Value,
-	firstCut: ^First_Cut,
+	firstError: union { string },
+	firstCut: union { First_Cut },
 	cleanupCount: u64,
 	cleanupErrors: []string,
-	stdout, stderr: ^File_Record,
+	stdout, stderr: union { File_Record },
 }
 
 digest_text :: proc(hash: Digest) -> (out: [64]u8) {
@@ -131,11 +135,19 @@ capture_log :: proc(fd: ^px.FD, path: ^Path, created: Pin, end: u64) -> (File_Re
 @(private)
 write_report :: proc(output: string, bytes: []u8, end: u64) -> Error {
 	if len(bytes) == 0 || len(bytes) > 65536 do return .Size
+	path := output_path(output, "companion.json")
+	if path == {} do return .Path
 	dir, st, err := walk(output, true, end)
 	if err != .None do return err
 	if !private_mode(st) || native_pin(st).mode != 0o40700 do return first_error(.Path, close_fd(&dir))
 	fd := px.openat(dir, "companion.json", {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(px.mode_t)u16(0o600))
 	if fd < 0 do return first_error(.Write, close_fd(&dir))
+	created: px.stat_t
+	if px.fstat(fd, &created) != {} || !private_mode(created) ||
+	   native_pin(created).mode != 0o100600 || created.st_nlink != 1 || created.st_size != 0 {
+		err = first_error(.Write, close_fd(&fd))
+		return first_error(err, close_fd(&dir))
+	}
 	for offset := 0; offset < len(bytes); {
 		if _, err = remaining(end); err != .None do break
 		n := px.write(fd, raw_data(bytes[offset:]), uint(len(bytes))-uint(offset))
@@ -146,17 +158,31 @@ write_report :: proc(output: string, bytes: []u8, end: u64) -> Error {
 		}
 		offset += int(n)
 	}
+	if err == .None do err = sync_report_fd(fd, end)
+	if err == .None do err = sync_report_fd(dir, end)
 	named: px.stat_t
-	if px.fsync(fd) != {} || px.fstat(fd, &st) != {} || !private_mode(st) ||
-	   native_pin(st).mode != 0o100600 || st.st_nlink != 1 ||
-	   px.fstatat(dir, "companion.json", &named, {.SYMLINK_NOFOLLOW}) != {} || !same_file(st, named) ||
-	   px.fsync(dir) != {} {
-		err = first_error(err, .Write)
+	if err == .None && (px.fstat(fd, &st) != {} || native_pin(st) != native_pin(created) ||
+	   st.st_nlink != 1 || st.st_size != px.off_t(len(bytes)) ||
+	   px.fstatat(dir, "companion.json", &named, {.SYMLINK_NOFOLLOW}) != {} || !same_file(st, named)) {
+		err = .Write
+	}
+	if err == .None {
+		actual, ok := fd_path(fd)
+		if !ok || actual != path do err = .Write
 	}
 	err = first_error(err, close_fd(&fd))
 	err = first_error(err, close_fd(&dir))
 	_, late := remaining(end)
 	return first_error(err, late)
+}
+
+@(private)
+sync_report_fd :: proc(fd: px.FD, end: u64) -> Error {
+	for {
+		if _, err := remaining(end); err != .None do return err
+		if px.fsync(fd) == {} do return .None
+		if px.errno() != .EINTR do return .Write
+	}
 }
 
 // Consume the log descriptors after caller resources are released. The
@@ -173,18 +199,19 @@ finish_diagnostics :: proc(logs: ^Diagnostic_Logs, client: ^Client, id: Identity
 		readerEOF = e.eof, reaped = e.reaped, forced = e.forced, uncertain = e.uncertain,
 	}
 	if e.reaped {
-		report.rawStatus = json.Integer(e.status)
-		if px.WIFEXITED(e.status) do report.exitStatus = json.Integer(px.WEXITSTATUS(e.status))
-		if px.WIFSIGNALED(e.status) do report.exitStatus = -json.Integer(px.WTERMSIG(e.status))
+		report.rawStatus = i64(e.status)
+		if px.WIFEXITED(e.status) do report.exitStatus = i64(px.WEXITSTATUS(e.status))
+		if px.WIFSIGNALED(e.status) do report.exitStatus = -i64(px.WTERMSIG(e.status))
 	}
 	initial := first_error(first, e.first) if e.first != .Invalid else first
-	report.firstCut = cut
-	return finish_log_report(logs, &report, e, output, end, initial, caller_cleanup)
+	if cut != nil do report.firstCut = cut^
+	return finish_log_report(logs, report, e, output, end, initial, caller_cleanup)
 }
 
 @(private)
-finish_log_report :: proc(logs: ^Diagnostic_Logs, report: ^Report, e: Evidence, output: string,
+finish_log_report :: proc(logs: ^Diagnostic_Logs, base_report: Report, e: Evidence, output: string,
                           end: u64, first: Error, caller_cleanup: []Error) -> Error {
+	report := base_report
 	records: [2]File_Record
 	hashes: [2][64]u8
 	failures: [2]Error
@@ -227,12 +254,14 @@ finish_log_report :: proc(logs: ^Diagnostic_Logs, report: ^Report, e: Evidence, 
 	}
 	report.cleanupErrors = errors[:count]
 	// The log records borrow the paths and hashes through serialization.
-	report.stdout = &records[0] if failures[0] == .None else nil
-	report.stderr = &records[1] if failures[1] == .None else nil
-	encoded, json_err := json.marshal(report^)
+	if failures[0] == .None do report.stdout = records[0]
+	if failures[1] == .None do report.stderr = records[1]
+	builder, alloc_err := strings.builder_make(context.allocator)
+	if alloc_err != nil do return first_error(err, .Write)
+	defer strings.builder_destroy(&builder)
+	json_err := json.marshal_to_builder(&builder, report, {spec = .JSON})
 	if json_err != nil do return first_error(err, .Write)
-	defer delete(encoded)
-	return first_error(err, write_report(output, encoded, end))
+	return first_error(err, write_report(output, builder.buf[:], end))
 }
 
 @(private)

@@ -196,7 +196,8 @@ private_control :: proc(plan: ^link.Plan, id: link.Identity, root: ^link.Path, o
 	                                      &cut if err != .None else nil, cleanup[:count])
 	if err != .None do return reject(cut.field, err)
 	if report_err != .None do return reject("report", report_err)
-	if scenario == "missing-log" || scenario == "alias-log" || scenario == "replaced-log" || scenario == "incomplete-report" {
+	if scenario == "missing-log" || scenario == "alias-log" || scenario == "replaced-log" ||
+	   scenario == "incomplete-report" || scenario == "malformed-report" || scenario == "alias-report" {
 		if !damage_evidence(output, scenario) do return reject("control mutation", .Write)
 	}
 	fmt.println("CHECKOUT completed")
@@ -267,6 +268,12 @@ damage_evidence :: proc(output, scenario: string) -> bool {
 	case "replaced-log": return os.remove(stderr) == nil && os.write_entire_file(stderr, "substituted", {.Read_User, .Write_User}) == nil
 	case "alias-log": return os.remove(stderr) == nil && os.link(stdout, stderr) == nil
 	case "incomplete-report": return os.remove(report) == nil && os.write_entire_file(report, "{}", {.Read_User, .Write_User}) == nil
+	case "malformed-report":
+		return os.remove(report) == nil && os.write_entire_file(report, "{\"launchSha\":", {.Read_User, .Write_User}) == nil
+	case "alias-report":
+		original := fmt.aprintf("%s/companion.original.json", output)
+		defer delete(original)
+		return os.rename(report, original) == nil && os.link(original, report) == nil
 	}
 	return false
 }
