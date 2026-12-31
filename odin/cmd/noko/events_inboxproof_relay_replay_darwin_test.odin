@@ -31,44 +31,35 @@ when NOKO_INBOXPROOF {
 	@(private)
 	INBOXPROOF_RELAY_BASE :: 2_000_000_000
 
-	@(private = "file")
-	relay_proof_reference :: proc(p: ^Relay_Proof, frame: string, seconds: i64) -> (id: Relay_Proof_Identity, stamp: i64, ok: bool) {
-		path, err := strings.concatenate({p.dir, "/", frame, ".json"}, p.a)
+	@(private)
+	relay_proof_reference :: proc(p: ^Relay_Proof, frame: string) -> (id: Relay_Proof_Identity, stamp: i64, ok: bool) {
+		path, err := strings.concatenate({p.dir, "/", frame, ".golden"}, p.a)
 		if err != nil do return
 		_, safe := inboxproof_path(path, p.a)
 		if !safe do return
 		wire, read := os.read_entire_file(path, p.a)
 		if read != nil do return
-		rec, parsed := relay.record_read(wire, nil, p.a)
-		if parsed != .Record do return
-		defer relay.record_destroy(&rec)
-		reg, decoded := hook.decode_registration(transmute([]u8)p.registration, {p.instance, "relay", "fixture-scope"}, p.a)
-		if decoded != .None do return
-		defer hook.registration_wipe(&reg)
-		out, token, evidence, verified := relay.verify(&rec, &reg, "127.0.0.1:8443", {seconds, true}, false, false,
-			{"fixture-api-key", "fixture-api-secret"}, p.a, p.a)
-		if verified != .Verified do return
-		key, key_err := strings.clone(hook.replay_key_view(&evidence.key), p.a)
-		signed := evs.digest_text(evidence.signed)
-		canonical := evs.digest_text(evidence.canonical)
-		x, x_err := strings.clone(string(signed[:]), p.a)
-		y, y_err := strings.clone(string(canonical[:]), p.a)
-		return {key, x, y, token, out}, evidence.stamp, key_err == nil && x_err == nil && y_err == nil
+		fields, split := strings.split(string(wire), "\n", p.a)
+		if split != nil || len(fields) != 6 || fields[0] == "" || fields[3] == "" || fields[4] == "" ||
+		   !evs.remote_digest_string(fields[1]) || !evs.remote_digest_string(fields[2]) {
+			return
+		}
+		stamp = evs.parse_integer(fields[5]) or_return
+		return {fields[0], fields[1], fields[2], fields[3], fields[4]}, stamp, true
 	}
 
-	@(private = "file")
+	@(private)
 	relay_proof_request :: proc(p: ^Relay_Proof, cp: ^Ees_Checkpoint) -> evs.Remote_Request {
 		p.reader.remote.attempt += 1
 		return ees_remote_request(&p.server.sources, p.reader, cp, p.a)
 	}
 
 	@(private = "file")
-	relay_proof_position :: proc(p: ^Relay_Proof, name: string, cp: Ees_Checkpoint) -> evs.Remote_Position {
+	relay_proof_position :: proc(p: ^Relay_Proof, name: string) -> evs.Remote_Position {
 		switch name {
 		case "Prior": return {}
 		case "Successor":
 			if p.original.token != "" do return {1, p.original.token}
-			if cp.remote_candidate.batch != 0 do return cp.remote_candidate
 			return {1, "relay:absent"}
 		}
 		return {2, "relay:wrong"}
@@ -79,32 +70,49 @@ when NOKO_INBOXPROOF {
 		return testing.expectf(p.t, false, "%s row %d op %s: %s", p.path, p.index, p.op, detail)
 	}
 
+	@(private)
+	relay_proof_transport :: proc(p: ^Relay_Proof, cp: ^Ees_Checkpoint) -> bool {
+		if p.history.needs_reopen || p.link != "Open" ||
+		   !ees_remote_recheck(&p.server.sources, p.reader, p.a) {
+			return false
+		}
+		if p.tls_active do return true
+		r := &p.reader.remote
+		request := relay_proof_request(p, cp)
+		hello := r.driver.exchange(r.driver.user, request)
+		read := ees_relay_test_readback(r.state)
+		p.tls_active = read.connected
+		if p.tls_active do p.peer_upgrades += 1
+		return read.connected && !read.terminal && hello.result == .Continue &&
+			hello.ticket == request.ticket && len(hello.events) == 0 && hello.token == "" &&
+			read.draft.key.len == 0 && relay_proof_peer_counts(p)
+	}
+
 	@(private = "file")
 	relay_proof_exchange :: proc(p: ^Relay_Proof, cp: ^Ees_Checkpoint, out: ^evs.Remote_Observation) -> bool {
 		frame := p.args[0]
-		if frame == "CanonicalConflict" {
-			return relay_proof_operand_error(p, "canonical-only conflict requires changing canonically verified bytes without changing their signed input")
-		}
 		p.seconds = relay_proof_clock(p.args[1])
-		if p.link == "Open" && !relay_proof_control(p, frame) do return false
+		if !relay_proof_transport(p, cp) || !relay_proof_control(p, frame) do return false
+		p.peer_frames += 1
 		r := &p.reader.remote
 		p.request = relay_proof_request(p, cp)
 		out^ = r.driver.exchange(r.driver.user, p.request)
-		if out.result == .Invalid || out.result == .Transient {
-			// The supervisor closes its socket on these outcomes. Acknowledge
-			// that shutdown while the peer still owns this exact connection.
-			return relay_proof_close(p)
+		if out.ticket != p.request.ticket do return false
+		read := ees_relay_test_readback(r.state)
+		if out.result == .Invalid {
+			notice := ees_relay_notice(r.state)
+			ok := !read.connected && read.terminal && read.notice == .Unsafe_Output && notice != "" &&
+				len(out.events) == 0 && out.token == "" && read.draft.key.len == 0
+			return relay_proof_close(p) && ok
 		}
-		if out.result != .Page do return true
-		id, stamp, valid := relay_proof_reference(p, frame, p.seconds)
-		if !valid || out.ticket != p.request.ticket || out.token != id.token || len(out.events) != 1 ||
-		   out.events[0].envelope != id.wire || out.events[0].route != {} {
-			return relay_proof_operand_error(p, "exchange differs from the independently verified signed frame")
-		}
-		if p.original.key == "" {
-			canonical_frame := "Room" if frame == "Room" else "Original"
-			p.original, _, valid = relay_proof_reference(p, canonical_frame, p.seconds if frame == "Room" else INBOXPROOF_RELAY_BASE)
-			if !valid do return false
+		if out.result != .Page do return false
+		id, stamp, valid := relay_proof_reference(p, frame)
+		signed, canonical := evs.digest_text(read.draft.signed), evs.digest_text(read.draft.canonical)
+		if !valid || out.token != id.token || len(out.events) != 1 ||
+		   out.events[0] != (evs.Remote_Event{envelope = id.wire}) ||
+		   hook.replay_key_view(&read.draft.key) != id.key || string(signed[:]) != id.signed ||
+		   string(canonical[:]) != id.canonical || read.draft.stamp != stamp {
+			return relay_proof_operand_error(p, "exchange differs from the independent signed-frame vector")
 		}
 		if frame == "BodyConflict" do p.alternate = id
 		p.draft, p.draft_frame, p.draft_stamp = out^, frame, stamp
@@ -112,50 +120,82 @@ when NOKO_INBOXPROOF {
 	}
 
 	@(private = "file")
-	relay_proof_prepare :: proc(p: ^Relay_Proof) -> (string, bool) {
+	relay_proof_publication_cut :: proc(label: string) -> Ees_Publication_Cut {
+		if label == "Old" do return .Old
+		if label == "New" do return .New
+		return .None
+	}
+
+	@(private = "file")
+	relay_proof_prepare :: proc(p: ^Relay_Proof) -> (result_text: string, ok: bool) {
+		host, reader := &p.server.sources, p.reader
 		req, obs := p.request, p.draft
-		if req.state != p.reader.remote.state || obs.result != .Page do return "", false
+		if req.state != reader.remote.state || obs.result != .Page do return "", false
 		p.seconds = relay_proof_clock(p.args[1])
+		before := ees_relay_test_readback(req.state)
+		current := ees_remote_owner_ticket(host, reader, req.ticket, obs.ticket)
+		had_pending := relay_proof_sqlite(p, "SELECT 1 FROM pending", nil, nil, optional = true) or_return
+		variant: [1]evs.Remote_Event
 		switch p.args[0] {
 		case "Exact":
-		case "Ticket": req.ticket.attempt += 1
+		case "Ticket": obs.ticket.attempt += 1
 		case "Predecessor":
 			req.ticket.predecessor = {2, "relay:wrong"}
 			obs.ticket = req.ticket
 		case "Digest":
 			changed, err := strings.concatenate({obs.events[0].envelope, " "}, p.a)
 			if err != nil do return "", false
-			events := [1]evs.Remote_Event{{envelope = changed}}
-			obs.events = events[:]
-			// The modified event is borrowed only by this synchronous call.
-			return fmt.tprintf("%v", ees_relay_prepare(req.state, req, obs)), true
+			variant[0] = {envelope = changed}
+			obs.events = variant[:]
 		case "Authority":
-			cancel := proc(_: rawptr) -> bool {return true}
-			req.cancelled = cancel
+			req.cancelled = proc(_: rawptr) -> bool {return true}
 		case "Registration":
-			base := posix.FD(p.server.sources.remote.base_fd)
-			if posix.renameat(base, "registrations", base, "withdrawn") != .OK do return "", false
-			// Withdraw the directory name without changing any registration inode.
-			restored := false
-			defer if !restored {
-				testing.expect(p.t, posix.renameat(base, "withdrawn", base, "registrations") == .OK)
+		}
+		owner_match := ees_remote_owner_ticket(host, reader, req.ticket, obs.ticket)
+		base := posix.FD(host.remote.base_fd)
+		withdrawn := p.args[0] == "Registration"
+		if withdrawn && posix.renameat(base, "registrations", base, "withdrawn") != .OK do return "", false
+		cut := relay_proof_publication_cut(p.args[2])
+		if cut != .None do ees_relay_test_arm_commit(req.state, .Prepare, before.draft.key, cut)
+		canonical_fault := p.draft_frame == "CanonicalConflict" && current && p.args[0] == "Exact" && !had_pending &&
+			(p.seconds == INBOXPROOF_RELAY_BASE + 599 || p.seconds == INBOXPROOF_RELAY_BASE + 600)
+		if canonical_fault do ees_relay_test_arm_canonical(req.state, before.draft.key)
+
+		result := ees_relay_prepare_owner(host, reader, req, obs)
+		if withdrawn && (posix.renameat(base, "withdrawn", base, "registrations") != .OK || !rd_sync(i32(base))) {
+			return "", false
+		}
+		after := ees_relay_test_readback(req.state)
+		fresh_check := current && p.args[0] == "Exact" && !had_pending
+		if after.test.prepare_clock_reads - before.test.prepare_clock_reads != (1 if fresh_check else 0) ||
+		   (fresh_check && after.test.prepare_seconds != p.seconds) ||
+		   (!owner_match && (result != .Denied || after.test.prepare_calls != before.test.prepare_calls)) ||
+		   (cut != .None && (after.test.commit.hits != 1 || result != .Unknown)) ||
+		   after.needs_reopen != (result == .Unknown) {
+			return "", relay_proof_operand_error(p, "prepare authority, clock, commit cut or reopen latch differs")
+		}
+		if canonical_fault {
+			fault := after.test.canonical
+			if result != .Denied || fault.hits != 1 ||
+			   fault.retained_signed != evs.digest_text(before.draft.signed) || fault.retained_signed != fault.offered_signed ||
+			   fault.retained_canonical != evs.digest_text(before.draft.canonical) ||
+			   fault.retained_canonical != fault.offered_canonical {
+				return "", relay_proof_operand_error(p, "canonical-only comparison did not hit the exact retained inputs")
 			}
-			result := ees_relay_prepare(req.state, req, obs)
-			restored = posix.renameat(base, "withdrawn", base, "registrations") == .OK
-			return fmt.tprintf("%v", result), restored
 		}
-		cut := Relay_Proof_Cut{saved_dir = -1, replacement = -1}
-		// lifetime: the SQLite trace borrows cut until the synchronous call
-		// returns and cut_end unregisters the extension.
-		if !relay_proof_cut_begin(p, rawptr(&cut), p.args[2]) do return "", false
-		result := ees_relay_prepare(req.state, req, obs)
-		if !relay_proof_cut_end(p, &cut) do return "", false
-		if result == .Publish do p.admitted = obs
-		if result == .Publish || result == .Duplicate {
-			p.draft, p.draft_frame, p.draft_stamp = {}, "", 0
+		consumed := result == .Publish || result == .Duplicate
+		if (consumed && after.draft.key.len != 0) ||
+		   (!consumed && (after.draft != before.draft || after.ticket != before.ticket || after.digest != before.digest)) {
+			return "", relay_proof_operand_error(p, "prepare changed ownership of the draft")
 		}
+		if (result == .Publish || (result == .Unknown && cut == .New)) && !had_pending {
+			id, _, valid := relay_proof_reference(p, p.draft_frame)
+			if !valid || p.original.key != "" do return "", false
+			p.original = id
+		}
+		if consumed do p.draft, p.draft_frame, p.draft_stamp = {}, "", 0
 		p.history.held |= result == .Hold
-		p.history.needs_reopen = result == .Unknown
+		p.history.needs_reopen = after.needs_reopen
 		return fmt.tprintf("%v", result), true
 	}
 
@@ -210,7 +250,7 @@ when NOKO_INBOXPROOF {
 			inboxproof_sql_exec(db, sql, nil, nil, nil) == 0
 	}
 
-	@(private = "file")
+	@(private)
 	relay_proof_read_checkpoint :: proc(p: ^Relay_Proof, snapshot: ^Ees_Reader, a: mem.Allocator) -> (checkpoint: Ees_Checkpoint, ok: bool) {
 		host := Ees_Sources{dir = p.server.sources.dir, read_only = true, allocator = a}
 		snapshot^ = {binding = p.reader.binding, mode = .Remote, store = {binding = p.reader.store.binding,
@@ -221,7 +261,7 @@ when NOKO_INBOXPROOF {
 		return cp, ees_checkpoint_shape(snapshot, &cp)
 	}
 
-	@(private = "file")
+	@(private)
 	relay_proof_receipt_read :: proc(p: ^Relay_Proof, token, wire: string, root: i32, a: mem.Allocator) -> (evs.Receipt, bool) {
 		if token == "" do return {}, true
 		guard: Ees_Guard
@@ -242,7 +282,7 @@ when NOKO_INBOXPROOF {
 		return {}, true
 	}
 
-	@(private = "file")
+	@(private)
 	relay_proof_witness_read :: proc(p: ^Relay_Proof, token, wire: string, evidence: string, a: mem.Allocator) ->
 		(receipt: evs.Receipt, seen, valid: bool) {
 		snapshot: Ees_Reader
@@ -280,7 +320,7 @@ when NOKO_INBOXPROOF {
 		return r, checked == .Ok && indexed, true
 	}
 
-	@(private = "file")
+	@(private)
 	relay_proof_armed_seen :: proc(p: ^Relay_Proof, snapshot: ^Ees_Reader, cp: ^Ees_Checkpoint) -> (found, valid: bool) {
 		if !cp.armed || cp.head >= len(cp.events) do return false, true
 		host := &p.server.sources
@@ -300,80 +340,88 @@ when NOKO_INBOXPROOF {
 	}
 
 	@(private = "file")
-	relay_proof_save :: proc(p: ^Relay_Proof, cp: Ees_Checkpoint, cut: string) -> (saved, executable: bool) {
-		host := &p.server.sources
-		if cut == "New" {
-			return false, relay_proof_operand_error(p, "the checkpoint path has no injectable failure after publication")
+	relay_proof_save :: proc(p: ^Relay_Proof, cp: Ees_Checkpoint, op: Ees_Publication_Op,
+		cut: Ees_Publication_Cut) -> (saved, executable: bool) {
+		store := &p.reader.store
+		key: [64]u8
+		copy(key[:], store.key[:64])
+		store.test_publication = {op = op, key = key, cut = cut}
+		saved = ees_source_save(&p.server.sources, p.reader, cp, p.a, op)
+		fault := store.test_publication
+		store.test_publication = {}
+		if cut != .None {
+			return saved, !saved && fault.hits == 1 && store.publication_failed && p.reader.disabled
 		}
-		allocator := host.allocator
-		defer host.allocator = allocator
-		if cut == "Old" do host.allocator = mem.nil_allocator()
-		return ees_checkpoint_save(host, &p.reader.store, cp, p.a), true
+		return saved, saved
 	}
 
 	@(private = "file")
-	relay_proof_candidate :: proc(p: ^Relay_Proof, cp: ^Ees_Checkpoint) -> (string, bool) {
-		host, reader := &p.server.sources, p.reader
-		request := relay_proof_request(p, cp)
-		recovered := reader.remote.driver.recover(reader.remote.state, request)
-		page := p.page if p.page.result == .Page else p.admitted
-		if page.result != .Page do page = recovered
-		ticket := page.ticket
-		if p.args[0] == "Ticket" do ticket.attempt += 1
-		if p.args[0] == "Candidate" do page.token = "relay:wrong"
-		event: [1]evs.Remote_Event
-		if p.args[0] == "Page" || p.args[0] == "Routes" {
-			if len(page.events) != 1 do return "", false
-			event[0] = page.events[0]
-			if p.args[0] == "Page" do event[0].envelope = "{}"
-			if p.args[0] == "Routes" do event[0].route = {"unexpected", "message"}
-			page.events = event[:]
+	relay_proof_change_page :: proc(page: ^evs.Remote_Observation, event: ^[1]evs.Remote_Event, evidence: string) -> bool {
+		if page.result != .Page || len(page.events) != 1 do return false
+		event[0] = page.events[0]
+		page.events = event[:]
+		switch evidence {
+		case "Exact":
+		case "Ticket": page.ticket.attempt += 1
+		case "Page": event[0].envelope = "{}"
+		case "Routes": event[0].route = {"unexpected", "message"}
+		case "Candidate": page.token = "relay:wrong"
+		case: return false
 		}
-		// Compare the real pending handoff with the owner's supplied inputs.
-		matches := ticket == page.ticket && recovered.ticket == request.ticket &&
-			recovered.result == .Page && recovered.token == page.token &&
-			len(recovered.events) == len(page.events) && len(page.events) > 0
-		if matches {
-			for item, i in recovered.events {
-				matches &= item == page.events[i]
+		return true
+	}
+
+	@(private = "file")
+	relay_proof_checkpoint_unchanged :: proc(p: ^Relay_Proof) -> bool {
+		snapshot: Ees_Reader
+		_, ok := relay_proof_read_checkpoint(p, &snapshot, p.a)
+		return ok && string(snapshot.store.data) == string(p.reader.store.data)
+	}
+
+	@(private = "file")
+	relay_proof_candidate :: proc(p: ^Relay_Proof, cp: ^Ees_Checkpoint) -> (result_text: string, ok: bool) {
+		host, reader := &p.server.sources, p.reader
+		request, page := p.page_request, p.page
+		if page.result != .Page {
+			// Recovery of a pending Page clears a raw handle's draft. Stage
+			// from a separate handle while the owner still holds the draft.
+			before := ees_relay_test_readback(reader.remote.state)
+			state, opened := relay_proof_open_state(p)
+			if !opened do return "", false
+			request = p.request if p.draft.result == .Page else relay_proof_request(p, cp)
+			request.state = state
+			page = ees_relay_recover_owner(host, reader, request)
+			if !reader.remote.driver.close(state) do return "", false
+			request.state = reader.remote.state
+			after := ees_relay_test_readback(request.state)
+			if after.draft != before.draft || after.ticket != before.ticket || after.digest != before.digest {
+				return "", relay_proof_operand_error(p, "staging recovery changed the exchange owner's draft")
 			}
 		}
-		if !matches || !ees_remote_recheck(host, reader, p.a) {
-			ees_source_disable(reader)
-			return "Suspended", relay_proof_close(p)
+		event: [1]evs.Remote_Event
+		if !relay_proof_change_page(&page, &event, p.args[0]) do return "", false
+		envelopes := [1]string{p.original.wire}
+		routes := [1]evs.Remote_Route{}
+		if !ees_remote_candidate_from_recovery(host, reader, cp, request, page, p.original.token, envelopes[:], routes[:], p.a) {
+			return "Suspended", reader.disabled && relay_proof_checkpoint_unchanged(p) && relay_proof_close(p)
 		}
-		if p.args[1] == "New" {
-			return "", relay_proof_operand_error(p, "the candidate save has no injected failure after publication")
-		}
-		allocator := host.allocator
-		defer host.allocator = allocator
-		if p.args[1] == "Old" do host.allocator = mem.nil_allocator()
-		reader.remote.recovered, reader.remote.wait = false, 0
-		ees_remote_pass(&p.server, reader, cp, p.a)
-		snapshot: Ees_Reader
-		saved, readable := relay_proof_read_checkpoint(p, &snapshot, p.a)
-		if !readable do return "", false
-		ok := saved.batch != "" && !reader.disabled
-		p.history.batch_checked, p.history.needs_reopen = ok, !ok
-		return "Ok" if ok else "Unknown", true
+		if ees_remote_check_page_log(&p.server, reader, cp, p.a) != .Ok do return "", false
+		cut := relay_proof_publication_cut(p.args[1])
+		saved := relay_proof_save(p, cp^, .Candidate, cut) or_return
+		p.history.batch_checked, p.history.needs_reopen = saved, !saved
+		return "Ok" if saved else "Unknown", true
 	}
 
 	@(private = "file")
-	relay_proof_batch :: proc(p: ^Relay_Proof, stored: Ees_Checkpoint) -> (string, bool) {
-		cp := stored
+	relay_proof_batch :: proc(p: ^Relay_Proof, _: Ees_Checkpoint) -> (result_text: string, ok: bool) {
 		reader := p.reader
-		binding := reader.store.binding
-		defer reader.store.binding = binding
-		switch p.args[0] {
-		case "Exact":
-		case "Ticket": reader.store.binding = evs.digest_fields({"other-source"})
-		case "Page": cp.events[0] = "{}" // locally decoded checkpoint, not the file
-		case "Routes": cp.routes[0] = {"unexpected", "message"}
-		case "Candidate": cp.remote_candidate.token = "relay:wrong"
-		}
+		cp := ees_checkpoint_disk(&reader.store, p.a) or_return
+		page := p.page
+		event: [1]evs.Remote_Event
+		if !relay_proof_change_page(&page, &event, p.args[0]) do return "", false
 		reader.remote.recovered = false
-		ees_remote_verify_recovery(&p.server.sources, reader, &cp, p.a)
-		if reader.disabled do return "Suspended", relay_proof_close(p)
+		ees_remote_verify_recovered(&p.server.sources, reader, &cp, p.page_request, page, p.a)
+		if reader.disabled do return "Suspended", relay_proof_checkpoint_unchanged(p) && relay_proof_close(p)
 		p.history.batch_checked = reader.remote.recovered
 		return "Ok" if reader.remote.recovered else "Unverified", true
 	}
@@ -428,20 +476,32 @@ when NOKO_INBOXPROOF {
 		r := relay_proof_receipt_read(p, head.event_id, cp.events[cp.head], p.config.root_fd, p.a) or_return
 		if p.args[0] == "Wrong" do r.receipt_id = "wrong"
 		items := [1]Ees_Item{{receipt = r}}
-		// The normal witness routine writes and syncs the leaf. Its index is
-		// committed with the drained head, without yet promoting the cursor.
-		result := ees_remote_witness(&p.server.sources, p.reader, cp, head, items[:],
-			mem.nil_allocator() if p.args[1] == "Old" else p.a)
+		reader, host := p.reader, &p.server.sources
 		if p.args[1] == "Old" {
-			p.history.needs_reopen, p.history.batch_checked = result != .Ok, result == .Ok
-			return "Unknown" if result != .Ok else "Ok", true
+			snapshot: Ees_Reader
+			disk := relay_proof_read_checkpoint(p, &snapshot, p.a) or_return
+			has_leaf := relay_proof_armed_seen(p, &snapshot, &disk) or_return
+			reader.store.test_publication = {
+				op = .Seen_Resync if has_leaf else .Seen_Leaf,
+				key = ees_remote_event_key(reader, head.event_id),
+				cut = .New if has_leaf else .Old,
+			}
+		}
+		// The production witness reopens and syncs the exact log and reuses
+		// the identical leaf if a prior index save was interrupted.
+		result := ees_remote_witness(host, reader, cp, head, items[:], p.a)
+		if p.args[1] == "Old" {
+			hits := reader.store.test_publication.hits
+			reader.store.test_publication = {}
+			p.history.needs_reopen, p.history.batch_checked = true, false
+			return "Unknown", result == .Uncertain && hits == 1 && reader.disabled && reader.store.publication_failed
 		}
 		if result != .Ok do return "Invalid", true
 		cp.armed = false
 		cp.head += 1
-		// At the committed-file cut, deny only the later checkpoint allocation.
-		cut := "Old" if p.args[1] == "New" else "Commit"
-		saved := relay_proof_save(p, cp^, cut) or_return
+		// The leaf has synced. The next cut is before publishing its index.
+		cut := Ees_Publication_Cut.Old if p.args[1] == "New" else .None
+		saved := relay_proof_save(p, cp^, .Seen_Index, cut) or_return
 		p.history.batch_checked, p.history.needs_reopen = saved, !saved
 		return "Ok" if saved else "Unknown", true
 	}
@@ -456,64 +516,123 @@ when NOKO_INBOXPROOF {
 		_, witnessed, readable := relay_proof_witness_read(p, token, p.original.wire, "Exact", p.a)
 		if !readable do return "", false
 		if !witnessed || !evs.source_commit_allowed(len(cp.events)-cp.head, cp.marker != "") ||
-		   !ees_remote_recheck(&p.server.sources, p.reader, p.a) {
+		   !ees_remote_recheck(&p.server.sources, p.reader, p.a) || !ees_remote_all_seen(p.reader, &cp, p.a) {
 			return "Invalid", true
 		}
 		successor := Ees_Checkpoint{remote_position = cp.remote_candidate, credentials = cp.credentials,
 			seen_key = cp.seen_key, seen_chain = cp.seen_chain, seen_count = cp.seen_count}
 		// Save only. The normal source advance combines this with settled.
-		ok = relay_proof_save(p, successor, p.args[1]) or_return
+		cut := relay_proof_publication_cut(p.args[1])
+		ok = relay_proof_save(p, successor, .Promotion, cut) or_return
 		p.history.needs_reopen, p.history.batch_checked = !ok, false
-		if ok do p.page = {}
+		disk: Ees_Reader
+		observed := relay_proof_read_checkpoint(p, &disk, p.a) or_return
+		if observed.remote_position == successor.remote_position do p.page, p.page_request = {}, {}
 		return "Ok" if ok else "Unknown", true
 	}
 
 	@(private = "file")
-	relay_proof_settle :: proc(p: ^Relay_Proof, cp: Ees_Checkpoint) -> (string, bool) {
+	relay_proof_settle :: proc(p: ^Relay_Proof, _: Ees_Checkpoint) -> (result_text: string, ok: bool) {
 		r := &p.reader.remote
-		position := relay_proof_position(p, p.args[0], cp)
-		if p.args[0] == "Successor" && position != cp.remote_position do return "False", true
+		before := ees_relay_test_readback(r.state)
+		position := relay_proof_position(p, p.args[0])
+		snapshot: Ees_Reader
+		cp := relay_proof_read_checkpoint(p, &snapshot, p.a) or_return
+		if p.args[0] == "Successor" && (position != cp.remote_position || cp.batch != "" || position.batch == 0) {
+			// A symbolic successor cannot authorize the raw driver when
+			// the independent checkpoint still belongs to the predecessor.
+			return "False", ees_relay_test_readback(r.state).test.settled_calls == before.test.settled_calls
+		}
+		if p.args[0] != "Successor" {
+			// Exercise the raw driver's wrong-position refusal on the real
+			// store. It cannot delete pending or set the reopen latch.
+			settled := r.driver.settled(r.state, position)
+			after := ees_relay_test_readback(r.state)
+			return "False", !settled && !after.needs_reopen && after.test.settled_calls == before.test.settled_calls + 1
+		}
 		_, witnessed, readable := relay_proof_witness_read(p, cp.remote_position.token, p.original.wire, p.args[1], p.a)
 		if !readable do return "", false
-		if position == cp.remote_position && position.batch != 0 && !witnessed {
-			return "Unwitnessed", true
+		if !witnessed {
+			return "Unwitnessed", ees_relay_test_readback(r.state).test.settled_calls == before.test.settled_calls
 		}
-		cut := Relay_Proof_Cut{saved_dir = -1, replacement = -1}
-		// lifetime: cut_end releases the SQLite trace borrow before return.
-		if !relay_proof_cut_begin(p, rawptr(&cut), p.args[2]) do return "", false
-		settled := r.driver.settled(r.state, position)
-		if !relay_proof_cut_end(p, &cut) do return "", false
-		if settled do return "True", true
-		if position == cp.remote_position && witnessed {
-			// The valid witnessed position still has an ambiguous durable
-			// outcome after the owner receives a failed settlement.
-			p.history.needs_reopen = true
-			return "Unknown", true
+		if !ees_remote_recheck(&p.server.sources, p.reader, p.a) do return "", false
+		cut := relay_proof_publication_cut(p.args[2])
+		if cut != .None {
+			key: hook.Replay_Key
+			if len(p.original.key) == 0 || len(p.original.key) > len(key.buf) do return "", false
+			key.len = u8(len(p.original.key))
+			copy(key.buf[:], p.original.key)
+			ees_relay_test_arm_commit(r.state, .Settled, key, cut)
 		}
-		return "False", true
+		settled := r.driver.settled(r.state, cp.remote_position)
+		after := ees_relay_test_readback(r.state)
+		if after.test.settled_calls != before.test.settled_calls + 1 ||
+		   (cut != .None && (after.test.commit.hits != 1 || settled || !after.needs_reopen)) ||
+		   (cut == .Old && after.recovered_promotion != before.recovered_promotion) ||
+		   (cut != .Old && after.recovered_promotion) {
+			return "", false
+		}
+		p.history.needs_reopen = after.needs_reopen
+		return "True" if settled else ("Unknown" if after.needs_reopen else "False"), true
 	}
 
-	@(private = "file")
+	@(private)
+	relay_proof_reopen :: proc(p: ^Relay_Proof, raw: bool, observation: ^evs.Remote_Observation) -> bool {
+		p.seconds = relay_proof_clock(p.args[1])
+		if p.history.needs_reopen {
+			// Release the actual relay handle before the stores it borrows.
+			// Preserve the logical link without doing a TLS upgrade.
+			link := p.link
+			if !relay_proof_close(p) || !relay_proof_reload_owner(p) || !relay_proof_open(p) do return false
+			p.reader.disabled = false
+			p.link = link
+		}
+		cp := ees_checkpoint_disk(&p.reader.store, p.a) or_return
+		request := relay_proof_request(p, &cp)
+		request.ticket.predecessor = relay_proof_position(p, p.args[0])
+		r := &p.reader.remote
+		observation^ = r.driver.recover(r.state, request) if raw else ees_relay_recover_owner(&p.server.sources, p.reader, request)
+		if observation.ticket != request.ticket do return false
+		if observation.result == .Page {
+			if len(observation.events) != 1 || observation.token != p.original.token ||
+			   observation.events[0] != (evs.Remote_Event{envelope = p.original.wire}) {
+				return false
+			}
+		} else if len(observation.events) != 0 || observation.token != "" {
+			return false
+		}
+		if !raw {
+			p.page, p.page_request = observation^, request
+			p.history.batch_checked = false
+			if observation.result == .Page || observation.result == .Idle do p.history.needs_reopen = false
+		}
+		return true
+	}
+
+	@(private)
 	relay_proof_step :: proc(p: ^Relay_Proof, observation: ^evs.Remote_Observation) -> (output: string, ok: bool) {
-		cp := ees_checkpoint(&p.reader.store, p.a) or_return
+		// A failed publication invalidates the cache. Reacquire first.
+		if p.op == "reopen" {
+			if !relay_proof_reopen(p, false, observation) do return "", false
+			return fmt.tprintf("%v", observation.result), true
+		}
 		r := &p.reader.remote
 		switch p.op {
 		case "init": return "", true
 		case "seedQuota": return "Ok", relay_proof_seed(p)
 		case "connect":
-			p.reader.disabled = false
 			if !relay_proof_reload_owner(p) || !relay_proof_open(p) do return "", false
-			request := relay_proof_request(p, &cp)
-			hello := r.driver.exchange(r.driver.user, request)
-			p.tls_active = hello.result == .Continue && hello.ticket == request.ticket && len(hello.events) == 0
-			if p.tls_active do p.link = "Open"
+			p.reader.disabled = false
+			p.link = "Open"
 			return p.link, true
 		case "disconnect":
 			return "Closed", relay_proof_close(p)
+		}
+		cp := ees_checkpoint(&p.reader.store, p.a) or_return
+		switch p.op {
 		case "fragment":
-			if !relay_proof_control(p, p.args[0]) do return "", false
-			// The peer has written precisely this incomplete prefix. The
-			// production reader's outcome is obtained by the subsequent lost.
+			if !relay_proof_transport(p, &cp) || !relay_proof_control(p, p.args[0]) do return "", false
+			p.peer_fragments += 1
 			p.link = p.args[0]
 			return "Partial", true
 		case "lost":
@@ -521,26 +640,16 @@ when NOKO_INBOXPROOF {
 			p.tls_active = false
 			request := relay_proof_request(p, &cp)
 			result := r.driver.exchange(r.driver.user, request)
-			if result.ticket != request.ticket || len(result.events) != 0 || result.token != "" {
-				return "", relay_proof_operand_error(p, "a truncated TLS frame returned data or a different ticket")
+			read := ees_relay_test_readback(r.state)
+			if result.ticket != request.ticket || len(result.events) != 0 || result.token != "" ||
+			   read.connected || read.draft.key.len != 0 || read.notice != .Disconnected || ees_relay_notice(r.state) == "" {
+				return "", relay_proof_operand_error(p, "a truncated TLS frame did not disconnect without data")
 			}
 			return fmt.tprintf("%v", result.result), relay_proof_close(p)
 		case "exchange":
 			if !relay_proof_exchange(p, &cp, observation) do return "", false
 			return fmt.tprintf("%v", observation.result), true
 		case "prepare": return relay_proof_prepare(p)
-		case "reopen":
-			p.seconds = relay_proof_clock(p.args[1])
-			if !relay_proof_reload_owner(p) do return "", false
-			cp = ees_checkpoint(&p.reader.store, p.a) or_return
-			request := relay_proof_request(p, &cp)
-			request.ticket.predecessor = relay_proof_position(p, p.args[0], cp)
-			observation^ = r.driver.recover(r.state, request)
-			if observation.ticket != request.ticket do return "", false
-			p.page = observation^
-			p.history.batch_checked = false
-			if observation.result == .Page || observation.result == .Idle do p.history.needs_reopen = false
-			return fmt.tprintf("%v", observation.result), true
 		case "saveCandidate": return relay_proof_candidate(p, &cp)
 		case "verifyBatch": return relay_proof_batch(p, cp)
 		case "receipt": return relay_proof_receipt(p, &cp)
@@ -579,11 +688,34 @@ when NOKO_INBOXPROOF {
 		return true
 	}
 
+	@(private)
+	relay_proof_draft_image :: proc(p: ^Relay_Proof) -> (frame, prior: string, stamp: i64, ok: bool) {
+		read := ees_relay_test_readback(p.reader.remote.state)
+		if read.draft.key.len == 0 do return "", "", 0, p.draft_frame == "" && p.draft.result != .Page
+		if p.draft_frame == "" || p.draft.result != .Page || len(p.draft.events) != 1 do return
+		req := p.request
+		ticket := req.ticket
+		ticket.predecessor.token = ""
+		digest := evs.digest_fields({req.ticket.predecessor.token, p.draft.token, p.draft.events[0].envelope})
+		if read.ticket != ticket || read.digest != digest || read.draft.stamp != p.draft_stamp do return
+		position := ""
+		if req.ticket.predecessor == {} do position = "Prior"
+		if p.original.token != "" && req.ticket.predecessor == (evs.Remote_Position{1, p.original.token}) do position = "Successor"
+		return p.draft_frame, position, read.draft.stamp, position != ""
+	}
+
 	@(private = "file")
 	relay_proof_observe :: proc(p: ^Relay_Proof, model, row: q.Record, result: string, out: evs.Remote_Observation, mutant: string) -> bool {
+		draft, draft_prior, stamp := relay_proof_draft_image(p) or_return
 		wire := out.events[0].envelope if len(out.events) == 1 else ""
-		if !relay_proof_compare(p, row, {{"result", result}, {"token", relay_proof_token(p, out.token)},
-			{"wire", relay_proof_wire(p, wire)}}, "row.") {
+		token_label, wire_label := relay_proof_token(p, out.token), relay_proof_wire(p, wire)
+		if p.op == "exchange" && out.result == .Page {
+			reference, _, valid := relay_proof_reference(p, "Original")
+			if !valid do return false
+			token_label = relay_proof_symbol(out.token, reference.token, "Token", "ChangedToken")
+			wire_label = relay_proof_symbol(wire, reference.wire, "Wire", "ChangedWire")
+		}
+		if !relay_proof_compare(p, row, {{"result", result}, {"token", token_label}, {"wire", wire_label}}, "row.") {
 			return false
 		}
 		replay_values: [3]string
@@ -684,12 +816,12 @@ when NOKO_INBOXPROOF {
 			return false
 		}
 		return relay_proof_compare(p, model, {
-			{"link", p.link}, {"draft", p.draft_frame}, {"stamp", q.Big_Int(fmt.tprintf("%d", p.draft_stamp))},
+			{"link", p.link}, {"draft", draft}, {"draftPrior", draft_prior}, {"stamp", q.Big_Int(fmt.tprintf("%d", stamp))},
 			{"needsReopen", h.needs_reopen}, {"page", p.page.result == .Page},
 			{"flagged", ees_relay_recovered_promotion(p.reader.remote.state)},
 			{"quotaRows", q.Big_Int(fmt.tprintf("%d", quota[0]))}, {"held", h.held},
 			{"candidate", cp.batch != ""}, {"batchChecked", h.batch_checked},
-			{"receipt", receipt.receipt_id != ""}, {"seen", indexed || unindexed}, {"cursor", cursor},
+			{"receipt", receipt.receipt_id != ""}, {"seen", indexed || unindexed}, {"indexed", indexed}, {"cursor", cursor},
 			{"cleaned", h.had_pending && !pending && advanced},
 			{"accepts", q.Big_Int(fmt.tprintf("%d", h.accepts))}, {"promotions", q.Big_Int(fmt.tprintf("%d", h.promotions))},
 			{"promotionProven", advanced && indexed},
@@ -710,7 +842,7 @@ when NOKO_INBOXPROOF {
 			}
 			out: evs.Remote_Observation
 			result, executed := relay_proof_step(p, &out)
-			if !executed {
+			if !executed || !relay_proof_peer_counts(p) {
 				return relay_proof_operand_error(p, "could not observe the requested production operation")
 			}
 			model := q.field_value(rec, "s").(q.Record)
@@ -728,137 +860,10 @@ when NOKO_INBOXPROOF {
 		return relay_proof_fixture(t, path, a, relay_proof_rows, tr, mutant)
 	}
 
-	@(private = "file")
-	relay_proof_commit_and_cleanup :: proc(p: ^Relay_Proof, _: ^q.Trace, _: string) -> bool {
-		steps := [?]struct {op: string, args: [3]string, result: string}{
-			{"connect", {}, "Open"},
-			{"exchange", {"Original", "Base", ""}, "Page"},
-			{"prepare", {"Exact", "Base", "Old"}, "Unknown"},
-			{"disconnect", {}, "Closed"},
-			{"connect", {}, "Open"},
-			{"reopen", {"Prior", "Base", ""}, "Idle"},
-			{"exchange", {"Original", "Base", ""}, "Page"},
-			{"prepare", {"Exact", "Base", "New"}, "Unknown"},
-			{"disconnect", {}, "Closed"},
-			{"connect", {}, "Open"},
-			{"reopen", {"Successor", "Base", ""}, "Idle"},
-			{"reopen", {"Prior", "Base", ""}, "Page"},
-			{"saveCandidate", {"Exact", "Commit", ""}, "Ok"},
-			{"reopen", {"Prior", "Base", ""}, "Page"},
-			{"verifyBatch", {"Exact", "", ""}, "Ok"},
-			{"receipt", {"Exact", "Commit", ""}, "Ok"},
-			{"seen", {"Exact", "Commit", ""}, "Ok"},
-			{"promote", {"Exact", "Commit", ""}, "Ok"},
-			{"disconnect", {}, "Closed"},
-			{"connect", {}, "Open"},
-			{"reopen", {"Successor", "Base", ""}, "Idle"},
-			{"settled", {"Wrong", "Exact", "Commit"}, "False"},
-			{"settled", {"Successor", "SeenIndex", "Commit"}, "Unwitnessed"},
-			{"settled", {"Successor", "Exact", "Old"}, "Unknown"},
-			{"reopen", {"Successor", "Base", ""}, "Idle"},
-			{"settled", {"Successor", "Exact", "Commit"}, "True"},
-			{"reopen", {"Successor", "Base", ""}, "Idle"},
-			{"exchange", {"Original", "AtExpiry", ""}, "Page"},
-			{"prepare", {"Exact", "AtExpiry", "Commit"}, "Duplicate"},
-			{"exchange", {"BodyConflict", "AtExpiry", ""}, "Page"},
-			{"prepare", {"Exact", "AtExpiry", "Commit"}, "Denied"},
-			{"disconnect", {}, "Closed"},
-			{"connect", {}, "Open"},
-			{"exchange", {"Original", "AfterExpiry", ""}, "Invalid"},
-		}
-		cleaned := false
-		for step, i in steps {
-			p.index, p.op, p.args = i, step.op, step.args
-			out: evs.Remote_Observation
-			got, ok := relay_proof_step(p, &out)
-			if !testing.expectf(p.t, ok && got == step.result, "%s row %d op %s field result expected %s actual %s",
-				p.path, i, step.op, step.result, got) {
-				return false
-			}
-			if step.op == "prepare" && step.args[2] == "Old" {
-				if !testing.expect(p.t, relay_proof_count(p, "SELECT count(*) FROM replay", 0) &&
-				   relay_proof_count(p, "SELECT count(*) FROM pending", 0)) {
-					return false
-				}
-			}
-			if step.op == "prepare" && step.args[2] == "New" {
-				if !testing.expect(p.t, relay_proof_count(p, "SELECT count(*) FROM replay WHERE expires=2000000600", 1) &&
-				   relay_proof_count(p, "SELECT count(*) FROM pending", 1)) {
-					return false
-				}
-			}
-			if step.op == "reopen" && step.args[0] == "Successor" {
-				// Recovery reports a successor match in the relay store. The
-				// owner still has to prove its actual checkpoint and witness.
-				if !testing.expect(p.t, ees_relay_recovered_promotion(p.reader.remote.state) == !cleaned &&
-				   relay_proof_count(p, "SELECT count(*) FROM pending", 0 if cleaned else 1)) {
-					return false
-				}
-			}
-			if step.op == "settled" {
-				cleaned = got == "True"
-				if !testing.expect(p.t, relay_proof_count(p, "SELECT count(*) FROM pending", 0 if cleaned else 1)) do return false
-			}
-			if step.op == "exchange" && step.args[0] == "BodyConflict" {
-				if !testing.expect(p.t, p.alternate.key == p.original.key && p.alternate.token != p.original.token &&
-				   p.alternate.wire != p.original.wire && p.alternate.signed != p.original.signed &&
-				   p.alternate.canonical != p.original.canonical) {
-					return false
-				}
-			}
-		}
-		return testing.expect(p.t, p.link == "Closed" && !p.tls_active &&
-			relay_proof_count(p, "SELECT count(*) FROM pending", 0) &&
-			relay_proof_count(p, "SELECT count(*) FROM replay WHERE expires=2000000600", 1))
-	}
-
-	@(private = "file")
+	@(private)
 	relay_proof_count :: proc(p: ^Relay_Proof, sql: cstring, expected: i64) -> bool {
 		n: [1]i64
 		_ = relay_proof_sqlite(p, sql, nil, n[:]) or_return
 		return n[0] == expected
-	}
-
-	@(test)
-	inboxproof_relay_commit_refusal_and_witnessed_cleanup :: proc(t: ^testing.T) {
-		arena: virtual.Arena
-		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
-		defer virtual.arena_destroy(&arena)
-		_ = relay_proof_fixture(t, "relay/commit-refusal-and-witnessed-cleanup", virtual.arena_allocator(&arena), relay_proof_commit_and_cleanup)
-	}
-
-	@(private = "file")
-	relay_proof_truncated_frames :: proc(p: ^Relay_Proof, _: ^q.Trace, _: string) -> bool {
-		parts := [?]string{"Header", "Length", "Payload"}
-		for part in parts {
-			steps := [?]struct {op, arg, result: string}{
-				{"connect", "", "Open"}, {"fragment", part, "Partial"},
-				{"lost", "", "Transient"}, {"connect", "", "Open"},
-				{"reopen", "Prior", "Idle"}, {"disconnect", "", "Closed"},
-			}
-			for step in steps {
-				p.index += 1
-				p.op, p.args = step.op, {step.arg, "Base", ""}
-				out: evs.Remote_Observation
-				got, ok := relay_proof_step(p, &out)
-				if !testing.expectf(p.t, ok && got == step.result, "%s row %d op %s field result expected %s actual %s",
-					p.path, p.index, p.op, step.result, got) {
-					return false
-				}
-			}
-			if !testing.expect(p.t, relay_proof_count(p, "SELECT count(*) FROM pending", 0) &&
-			   relay_proof_count(p, "SELECT count(*) FROM replay", 0)) {
-				return false
-			}
-		}
-		return true
-	}
-
-	@(test)
-	inboxproof_relay_truncated_frames_leave_no_handoff :: proc(t: ^testing.T) {
-		arena: virtual.Arena
-		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return
-		defer virtual.arena_destroy(&arena)
-		_ = relay_proof_fixture(t, "relay/truncated-frames", virtual.arena_allocator(&arena), relay_proof_truncated_frames)
 	}
 }

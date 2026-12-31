@@ -68,57 +68,101 @@ def run_connection(stream, support, nonces, connections, replay=None):
         stream.sendall(response + support["frame"](1, line))
         support["expect_shutdown"](stream)
     else:
-        stream.sendall(response)
         control, root, stop = replay
         owner = root / route
         instance = (owner / "instance").read_text(encoding="ascii")
         if not re.fullmatch(r"[0-9a-f]{64}", instance):
             raise ValueError("invalid replay instance")
-        messages = replay_messages(support, instance)
-        for name, wire in messages.items():
-            target = owner / (name + ".json")
+        profile = (owner / "profile").read_text(encoding="ascii")
+        if profile not in {"svix-v1", "timestamp-body-v1"}:
+            raise ValueError("unexpected signed profile")
+        messages, golden = replay_messages(support, instance, profile)
+        for name, wire in golden.items():
+            target = owner / (name + ".golden")
             if target.exists():
                 if target.read_bytes() != wire:
-                    raise ValueError("replay fixture frame changed across connection")
+                    raise ValueError("replay fixture identity changed across connection")
             else:
                 with target.open("xb") as product:
                     product.write(wire)
-        replay_connection(stream, support, route, control, messages, stop)
+        size = str(len(support["frame"](1, messages["Original"]))).encode()
+        target = owner / "frame-size"
+        if target.exists():
+            if target.read_bytes() != size:
+                raise ValueError("replay fixture frame length changed across connection")
+        else:
+            with target.open("xb") as product:
+                product.write(size)
+        record_peer_count(owner, 0)
+        stream.sendall(response)
+        replay_connection(stream, support, route, control, owner, messages, stop)
 
 
-def replay_messages(support, instance):
-    def signed(profile, stamp, delivery="signed-one"):
-        record = json.loads(support["signed_line"](profile, stamp, delivery=delivery))
+def record_peer_count(owner, column):
+    path = owner / "peer-counts"
+    counts = [int(value) for value in path.read_text(encoding="ascii").split()]
+    if len(counts) != 3 or min(counts) < 0:
+        raise ValueError("invalid peer counters")
+    counts[column] += 1
+    update = owner / "peer-counts.next"
+    with update.open("x", encoding="ascii") as out:
+        out.write(" ".join(str(value) for value in counts) + "\n")
+    update.replace(path)
+
+
+def replay_messages(support, instance, profile):
+    def compact(value, **options):
+        return json.dumps(value, separators=(",", ":"), **options)
+
+    def signed(stamp, delivery="signed-one", *, integer=9007199254740993,
+               extra="", host="127.0.0.1:8443"):
+        record = json.loads(support["signed_line"](profile, stamp, request_host=host, delivery=delivery))
         head, body = record["payload"].split("\r\n\r\n")
         body = body.replace('"instance":"fixture"', f'"instance":"{instance}"')
-        return resign(record, head, stamp, delivery, body)
-
-    def resign(record, head, stamp, delivery, body):
-        signature = hmac.digest(support["SECRET"], f"{delivery}.{stamp}.{body}".encode(), "sha256")
+        body = body.replace("9007199254740993", str(integer)) + extra
+        stamp_body = f"{stamp}.{body}".encode()
+        signed_input = delivery.encode() + b"." + stamp_body if profile == "svix-v1" else stamp_body
+        signature = hmac.digest(support["SECRET"], signed_input, "sha256")
         header = re.sub(r"Hook-Signature: v1,[^\r\n]*",
                         "Hook-Signature: v1," + base64.b64encode(signature).decode(), head)
         header = re.sub(r"Content-Length: [0-9]+", f"Content-Length: {len(body.encode())}", header)
-        return json.dumps(dict(record, payload=header + "\r\n\r\n" + body)).encode()
+        record["payload"] = header + "\r\n\r\n" + body
 
-    original = signed("svix-v1", BASE + 300)
-    record = json.loads(original)
-    head, body = record["payload"].split("\r\n\r\n")
-    incomplete = json.dumps(dict(record, payload=record["payload"][:-1])).encode()
-    changed_body = body.replace('"z":9007199254740993', '"z":9007199254740994')
+        # Build the golden values independently of the native verifier and
+        # keep the adjacent integers in their exact decimal representation.
+        payload = {"a": [True, None], "z": integer}
+        canonical = compact(payload, sort_keys=True)
+        event_id = "relay:" + hashlib.sha256(f"{canonical}.7".encode()).hexdigest()
+        envelope = compact({"event_id": event_id, "occurred_at": 7, "payload": payload, "source_id": "relay"})
+        key = delivery if profile == "svix-v1" else hashlib.sha256(stamp_body).hexdigest()
+        fields = [str(stamp).encode(), body.encode()]
+        signed_digest = hashlib.sha256(b"".join(len(field).to_bytes(8, "big") + field for field in fields)).hexdigest()
+        canonical_digest = hashlib.sha256(f"7.{canonical}".encode()).hexdigest()
+        reference = "\n".join([key, signed_digest, canonical_digest, event_id, envelope, str(stamp)])
+        return record, reference.encode()
 
-    return {
-        "Original": original,
-        "Early": signed("svix-v1", BASE - 300),
-        "TooEarly": signed("svix-v1", BASE - 301),
-        "TooLate": signed("svix-v1", BASE + 301),
-        "IncompleteFrame": incomplete,
-        "Room": signed("svix-v1", BASE + 600, delivery="inboxproof-room-replay"),
-        "SignedConflict": resign(record, head, BASE + 300, "signed-one", body + " "),
-        "BodyConflict": resign(record, head, BASE + 300, "signed-one", changed_body),
-    }
+    messages, golden = {}, {}
+    for name, stamp, delivery, changes in (
+        ("Original", BASE + 300, "signed-one", {}),
+        ("Early", BASE - 300, "signed-one", {}),
+        ("TooEarly", BASE - 301, "signed-one", {}),
+        ("TooLate", BASE + 301, "signed-one", {}),
+        ("Room", BASE + 600, "inboxproof-room-replay", {}),
+        ("SignedConflict", BASE + 300, "signed-one", {"extra": " "}),
+        ("BodyConflict", BASE + 300, "signed-one", {"integer": 9007199254740994}),
+        ("WrongHost", BASE + 300, "signed-one", {"host": "127.0.0.1:8444"}),
+    ):
+        record, golden[name] = signed(stamp, delivery, **changes)
+        messages[name] = compact(record).encode()
+    messages["CanonicalConflict"] = messages["Original"]
+    golden["CanonicalConflict"] = golden["Original"]
+    incomplete = json.loads(messages["Original"])
+    incomplete["payload"] = incomplete["payload"][:-1]
+    messages["IncompleteFrame"] = compact(incomplete).encode()
+    return messages, golden
 
 
-def replay_connection(stream, support, route, control, messages, stop):
+def replay_connection(stream, support, route, control, owner, messages, stop):
     frame = support["frame"](1, messages["Original"])
     fragments = {"Header": frame[:1], "Length": frame[:3], "Payload": frame[:-1]}
     while not stop.is_set():
@@ -140,13 +184,23 @@ def replay_connection(stream, support, route, control, messages, stop):
                 support["expect_shutdown"](stream)
             elif action == "Lost":
                 stream.shutdown(socket.SHUT_RDWR)
-            elif action in fragments:
-                stream.sendall(fragments[action])
+            elif action in fragments or action.startswith("Prefix "):
+                if action in fragments:
+                    piece = fragments[action]
+                else:
+                    offset = int(action.removeprefix("Prefix "))
+                    if not 0 < offset < len(frame):
+                        raise ValueError("invalid partial frame offset")
+                    piece = frame[:offset]
+                stream.sendall(piece)
+                record_peer_count(owner, 2)
             else:
                 stream.sendall(support["frame"](1, messages[action]))
+                record_peer_count(owner, 1)
             peer.sendall(b"K")
             if action in ("Finish", "Lost"):
                 return
+    raise EOFError("fixture stopped before replay connection shutdown")
 
 
 def serve(listener, tls, support, stop, connections, errors, replay=None):

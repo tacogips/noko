@@ -3,6 +3,7 @@
 package main
 
 @(require) import "core:crypto/cert_store"
+@(require) import "core:fmt"
 @(require) import "core:mem"
 @(require) import "core:mem/virtual"
 @(require) import "core:net"
@@ -23,7 +24,7 @@ when NOKO_INBOXPROOF {
 	Relay_Proof :: struct {
 		t: ^testing.T,
 		a: mem.Allocator,
-		dir, route, path, instance, registration: string,
+		dir, route, path, instance, registration, profile: string,
 		index: int,
 		op: string,
 		args: [3]string,
@@ -35,6 +36,7 @@ when NOKO_INBOXPROOF {
 		db: cstring,
 		seconds: i64,
 		reader: ^Ees_Reader,
+		peer_upgrades, peer_frames, peer_fragments: int,
 		tls_active: bool, // a fixture upgrade still needs Finish or Lost
 		link: string,
 		request: evs.Remote_Request,
@@ -42,7 +44,7 @@ when NOKO_INBOXPROOF {
 		draft_frame: string,
 		draft_stamp: i64,
 		page: evs.Remote_Observation, // last recovered page handed to the owner
-		admitted: evs.Remote_Observation, // exact page handed off by a successful prepare
+		page_request: evs.Remote_Request,
 		original, alternate: Relay_Proof_Identity,
 		history: Relay_Proof_History,
 	}
@@ -61,7 +63,7 @@ when NOKO_INBOXPROOF {
 		had_pending, held, needs_reopen, batch_checked: bool,
 	}
 
-	@(private = "file")
+	@(private)
 	relay_proof_write :: proc(dir: i32, name: cstring, text: string) -> bool {
 		fd := posix.openat(posix.FD(dir), name, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 		if fd < 0 do return false
@@ -76,7 +78,9 @@ when NOKO_INBOXPROOF {
 			path, err := strings.concatenate({root_dir, entry[1]}, a)
 			if err != nil || ees_env(entry[0]) != path do return false
 		}
-		if ees_env("NOKO_CATALOG_CONFIG_FD") != "" || ees_env("NOKO_CATALOG_STORE_FD") != "" do return false
+		for name in ([]string{"NOKO_CATALOG_CONFIG_FD", "NOKO_CATALOG_STORE_FD", "NOKO_CATALOG_PROJECT", "NOKO_CATALOG_PROJECT_FD"}) {
+			if ees_env(name) != "" do return false
+		}
 		root := catalog_read_root() or_return
 		defer catalog_close_root(root)
 		st: posix.stat_t
@@ -150,11 +154,15 @@ when NOKO_INBOXPROOF {
 		p.instance, err = strings.clone(string(instance[:]), a)
 		if err != nil do return false
 		p.registration, err = strings.concatenate({`{"instance":"`, p.instance,
-			`","source":"relay","scope":"fixture-scope","kind":"hook","profile":"svix-v1","key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}`}, a)
+			`","source":"relay","scope":"fixture-scope","kind":"hook","profile":"`, p.profile,
+			`","key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}`}, a)
 		if err != nil do return false
 		digest := evs.digest_text(evs.digest_bytes(transmute([]u8)p.registration))
 		r.descriptor.registration_sha256, err = strings.clone(string(digest[:]), a)
-		if err != nil || !relay_proof_write(fd, "instance", p.instance) do return false
+		if err != nil || !relay_proof_write(fd, "instance", p.instance) ||
+		   !relay_proof_write(fd, "profile", p.profile) || !relay_proof_write(fd, "peer-counts", "0 0 0\n") {
+			return false
+		}
 		if posix.mkdirat(posix.FD(fd), "registrations", {.IRUSR, .IWUSR, .IXUSR}) != .OK do return false
 		reg := posix.openat(posix.FD(fd), "registrations", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 		if reg < 0 do return false
@@ -201,9 +209,11 @@ when NOKO_INBOXPROOF {
 	relay_proof_reload_owner :: proc(p: ^Relay_Proof) -> bool {
 		host, reader := &p.server.sources, p.reader
 		store, r := &reader.store, &reader.remote
+		if r.opened do return false
 		if r.seen_open {
-			r.seen_open = false
-			if posix.close(posix.FD(r.seen_dir)) != .OK do return false
+			seen_dir := r.seen_dir
+			r.seen_open, r.seen_dir = false, -1
+			if posix.close(posix.FD(seen_dir)) != .OK do return false
 		}
 		delete(r.seen)
 		r.seen = nil
@@ -221,14 +231,22 @@ when NOKO_INBOXPROOF {
 	@(private)
 	relay_proof_open :: proc(p: ^Relay_Proof) -> bool {
 		r := &p.reader.remote
-		cp := ees_checkpoint(&p.reader.store, p.a) or_return
-		// lifetime: the fixture owns the reader, pinned setup and exact clock
-		// until relay_proof_close releases this synchronous driver.
+		if r.opened do return false
+		r.state, r.opened = relay_proof_open_state(p)
+		return r.opened && r.state != nil
+	}
+
+	@(private)
+	relay_proof_open_state :: proc(p: ^Relay_Proof) -> (rawptr, bool) {
+		r := &p.reader.remote
+		cp, ok := ees_checkpoint(&p.reader.store, p.a)
+		if !ok do return nil, false
+		// lifetime: both the main driver and any synchronous recovery probe
+		// close before the fixture releases its locked store or exact clock.
 		opts := Ees_Relay_Options{descriptor = r.descriptor, binding = p.reader.store.binding,
 			instance = p.instance, base_fd = p.server.sources.remote.base_fd, store = &p.reader.store,
 			existing_position = cp.remote_position.batch != 0 || cp.batch != "", test = p.setup, test_seconds = &p.seconds}
-		r.state, r.opened = ees_relay_open(opts, context.allocator)
-		return r.opened && r.state != nil
+		return ees_relay_open(opts, context.allocator)
 	}
 
 	@(private)
@@ -241,7 +259,7 @@ when NOKO_INBOXPROOF {
 			p.tls_active = false
 		}
 		p.link, p.draft_frame, p.draft_stamp = "Closed", "", 0
-		p.page, p.draft, p.admitted = {}, {}, {}
+		p.page, p.page_request, p.draft, p.request = {}, {}, {}, {}
 		p.history.batch_checked = false
 		return ok
 	}
@@ -250,7 +268,7 @@ when NOKO_INBOXPROOF {
 	relay_proof_control :: proc(p: ^Relay_Proof, action: string) -> bool {
 		sock, dial := net.dial_tcp_from_address_and_port(net.IP4_Loopback, p.control)
 		if dial != nil do return false
-		defer net.close(sock)
+		defer testing.expect(p.t, posix.close(posix.FD(sock)) == .OK)
 		if net.set_option(sock, .Receive_Timeout, time.Duration(8*time.Second)) != nil ||
 		   net.set_option(sock, .Send_Timeout, time.Duration(8*time.Second)) != nil {
 			return false
@@ -268,8 +286,20 @@ when NOKO_INBOXPROOF {
 	}
 
 	@(private)
+	relay_proof_peer_counts :: proc(p: ^Relay_Proof) -> bool {
+		path, err := strings.concatenate({p.dir, "/peer-counts"}, p.a)
+		if err != nil do return false
+		_, safe := inboxproof_path(path, p.a)
+		if !safe do return false
+		raw, read := os.read_entire_file(path, p.a)
+		want := fmt.tprintf("%d %d %d\n", p.peer_upgrades, p.peer_frames, p.peer_fragments)
+		return testing.expectf(p.t, read == nil && string(raw) == want,
+			"%s row %d op %s peer counts expected %q actual %q", p.path, p.index, p.op, want, string(raw))
+	}
+
+	@(private)
 	relay_proof_fixture :: proc(t: ^testing.T, relative: string, a: mem.Allocator,
-		run: proc(p: ^Relay_Proof, tr: ^q.Trace, mutant: string) -> bool, tr: ^q.Trace = nil, mutant := "") -> bool {
+		run: proc(p: ^Relay_Proof, tr: ^q.Trace, mutant: string) -> bool, tr: ^q.Trace = nil, mutant := "", profile := "svix-v1") -> bool {
 		root := ees_env("NOKO_INBOXPROOF_FIXTURE_ROOT")
 		port, valid := evs.parse_integer(ees_env("NOKO_INBOXPROOF_FIXTURE_PORT"))
 		control, controlled := evs.parse_integer(ees_env("NOKO_INBOXPROOF_RELAY_CONTROL_PORT"))
@@ -311,7 +341,7 @@ when NOKO_INBOXPROOF {
 		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) do return false
 		defer virtual.arena_destroy(&arena)
 		p := Relay_Proof{t = t, a = virtual.arena_allocator(&arena), dir = string(path), route = filepath.base(string(path)),
-			path = relative, seconds = INBOXPROOF_RELAY_BASE, setup = &setup, control = int(control), link = "Closed",
+			path = relative, profile = profile, seconds = INBOXPROOF_RELAY_BASE, setup = &setup, control = int(control), link = "Closed",
 			config = {root_fd = -1}}
 		p.server.sources = {dir = -1, allocator = context.allocator, remote = {base_fd = -1, account_dir = -1}}
 		defer {
