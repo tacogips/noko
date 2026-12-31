@@ -60,16 +60,22 @@ gate_evidence :: proc(rows: []tc.Json, arena: mem.Allocator) -> (value_out: []st
 
 @(private)
 roots_for :: proc(rows: []Judgment, arena: mem.Allocator) -> (value_out: []tc.Json, ok: bool) {
-	roots, err := make([dynamic]tc.Json, arena)
 	seen, seen_error := make(map[u64]bool, len(rows), arena)
-	if err != nil || seen_error != nil {return nil, false}
+	if seen_error != nil {return nil, false}
 	for row in rows {
 		if row.execution in seen {continue}
-		if _, fault := map_insert(&seen, row.execution, true); fault != nil {return nil, false}
-		root := root_json(row.execution, row.step, true, false, false, arena) or_return
-		if _, fault := append(&roots, root); fault != nil {return nil, false}
+		if _, fault := map_insert(&seen, row.execution, false); fault != nil {return nil, false}
 	}
-	return roots[:], true
+	roots, err := make([]tc.Json, len(seen), arena)
+	if err != nil {return nil, false}
+	i := 0
+	for row in rows {
+		if seen[row.execution] {continue}
+		seen[row.execution] = true
+		roots[i] = root_json(row.execution, row.step, true, false, false, arena) or_return
+		i += 1
+	}
+	return roots, true
 }
 
 @(private)
@@ -277,14 +283,18 @@ observe_rounds :: proc(f: History_Fixture, gate: u64, arena: mem.Allocator) -> (
 
 @(private)
 gate_only :: proc(rows: []Judgment, gate: u64, arena: mem.Allocator) -> (value_out: []Judgment, ok: bool) {
-	result, err := make([dynamic]Judgment, arena)
+	count := 0
+	for row in rows {if row.gate == gate {count += 1}}
+	result, err := make([]Judgment, count, arena)
 	if err != nil {return nil, false}
+	i := 0
 	for row in rows {
 		if row.gate == gate {
-			if _, fault := append(&result, row); fault != nil {return nil, false}
+			result[i] = row
+			i += 1
 		}
 	}
-	return result[:], true
+	return result, true
 }
 
 @(private)
