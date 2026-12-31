@@ -58,12 +58,12 @@ def chunkLength (total offset size : Nat) : Option Nat :=
   else none
 
 /-- Independent end-point oracle. Adjacent regions share exactly one boundary. -/
-def prefix (total size index : Nat) : Nat := min total (index * size)
+def regionPrefix (total size index : Nat) : Nat := min total (index * size)
 
 theorem region_partition (total size index : Nat) (positive : 0 < size)
     (inside : index * size < total) :
-    let offset := prefix total size index
-    let stop := prefix total size (index + 1)
+    let offset := regionPrefix total size index
+    let stop := regionPrefix total size (index + 1)
     offset = index * size ∧ offset < stop ∧ stop ≤ total ∧
     chunkLength total offset size = some (stop - offset) ∧
     regionEnd total offset (stop - offset) = some stop ∧
@@ -73,7 +73,7 @@ theorem region_partition (total size index : Nat) (positive : 0 < size)
   have align : start % size = 0 := Nat.mul_mod_left index size
   change start < total at inside
   have next : (index + 1) * size = start + size := by simp [start, Nat.add_mul]
-  dsimp only [prefix]
+  dsimp only [regionPrefix]
   rw [Nat.min_eq_right (Nat.le_of_lt inside), next]
   change start = index * size ∧ start < min total (start + size) ∧
     min total (start + size) ≤ total ∧
@@ -118,7 +118,7 @@ def segmentCeiling (legacyPost : Bool) (kind : Nat) : Nat :=
 
 theorem last_segment_ceiling (legacyPost : Bool) (kind total : Nat)
     (legal : legalLength kind total) :
-    prefix total (chunk legacyPost) (segmentCeiling legacyPost kind) = total := by
+    regionPrefix total (chunk legacyPost) (segmentCeiling legacyPost kind) = total := by
   rcases legal.2 with ⟨rfl, limit⟩ | ⟨rfl, limit⟩ | ⟨rfl, limit⟩ <;>
     cases legacyPost <;> apply Nat.min_eq_left <;>
     exact Nat.le_trans limit (by decide)
@@ -131,7 +131,8 @@ theorem admitted_segment_index (legacyPost : Bool) (kind total index : Nat)
     rw [← last]
     exact Nat.min_le_right _ _
   have indexBound : index < segmentCeiling legacyPost kind := by
-    by_contra h
+    apply Nat.lt_of_not_ge
+    intro h
     have monotone := Nat.mul_le_mul_right (chunk legacyPost)
       (show segmentCeiling legacyPost kind ≤ index by omega)
     omega
@@ -174,13 +175,13 @@ def acknowledge (total size offset reported : Nat) (matched : Bool) : Nat :=
 
 theorem acknowledged_prefix (total size index reported : Nat) (matched : Bool)
     (positive : 0 < size) (inside : index * size < total) :
-    let before := prefix total size index
-    let after := prefix total size (index + 1)
+    let before := regionPrefix total size index
+    let after := regionPrefix total size (index + 1)
     acknowledge total size before reported matched =
       if matched = true ∧ reported = after then after else before := by
   have ⟨_, lt, _, length, _, _⟩ := region_partition total size index positive inside
-  have sum : prefix total size index +
-      (prefix total size (index + 1) - prefix total size index) = prefix total size (index + 1) := by omega
+  have sum : regionPrefix total size index +
+      (regionPrefix total size (index + 1) - regionPrefix total size index) = regionPrefix total size (index + 1) := by omega
   simp only [acknowledge, length, sum]
   split <;> simp_all
 
@@ -190,20 +191,20 @@ def acknowledged : Nat → Nat → Nat → Nat
   | _, _, 0 => 0
   | total, size, index + 1 =>
     let offset := acknowledged total size index
-    acknowledge total size offset (prefix total size (index + 1)) true
+    acknowledge total size offset (regionPrefix total size (index + 1)) true
 
 theorem acknowledged_partition (total size : Nat) (positive : 0 < size) :
-    ∀ index, acknowledged total size index = prefix total size index := by
+    ∀ index, acknowledged total size index = regionPrefix total size index := by
   intro index
   induction index with
-  | zero => simp [acknowledged, prefix]
+  | zero => simp [acknowledged, regionPrefix]
   | succ index ih =>
     rw [acknowledged, ih]
     by_cases inside : index * size < total
-    · have accepted := acknowledged_prefix total size index (prefix total size (index + 1)) true positive inside
+    · have accepted := acknowledged_prefix total size index (regionPrefix total size (index + 1)) true positive inside
       simpa using accepted
-    · have before : prefix total size index = total := Nat.min_eq_left (by omega)
-      have after : prefix total size (index + 1) = total := by
+    · have before : regionPrefix total size index = total := Nat.min_eq_left (by omega)
+      have after : regionPrefix total size (index + 1) = total := by
         apply Nat.min_eq_left
         rw [Nat.add_mul]
         omega
