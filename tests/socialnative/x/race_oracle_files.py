@@ -7,7 +7,10 @@ import hmac
 from race_oracle_events import ZERO, require
 
 PREVIEW, CONSUMED, ACTION, CLAIM, RECEIPT, RESOLUTION = range(1, 7)
-RECORD_SIZE = 919
+RECORD_SIZE = 951
+CLOCK_SIZE, KEY_SIZE = 16, 32
+JOURNAL_KEY = b"x-journal-key"
+RECORD_DOMAINS = (2, 12, *range(3, 12), 13)
 ENOENT, EINTR, EIO, EEXIST, EWOULDBLOCK, ELOOP = 2, 4, 5, 17, 35, 62
 NOFOLLOW, CLOEXEC, NONBLOCK = 0x100, 0x1000000, 4
 READ_CLOCK = NOFOLLOW | CLOEXEC | NONBLOCK
@@ -19,10 +22,11 @@ CREATE = NOFOLLOW | CLOEXEC | 0x200 | 0x800 | 1
 def commitment(nonce, domain, data):
     """Fixture-side opaque comparison. Only the resulting digest enters slots."""
     require(type(nonce) is bytes and len(nonce) == 32 and nonce != ZERO
-            and type(data) is bytes and 1 <= domain <= 12
+            and type(data) is bytes and 1 <= domain <= 14
             and (domain == 1 and 0 < len(data) < 128 and b"\0" not in data
                  or domain in (2, 12) and len(data) == 16
-                 or 3 <= domain <= 11 and len(data) == 32), "commitment input bounds")
+                 or (3 <= domain <= 11 or domain == 14) and len(data) == 32
+                 or domain == 13 and len(data) <= 512), "commitment input bounds")
     return hmac.digest(nonce, bytes([domain]) + data, "sha256")
 
 
@@ -90,7 +94,7 @@ def fixture_leaves(preview_prefix):
 def record_evidence(*, nonce, leaf, expected_prefix, observed, key):
     """Compare packed record fields and authenticate the independently read leaf.
 
-    expected_prefix is the 887 canonical bytes before tag reconstructed from
+    expected_prefix is the 919 canonical bytes before tag reconstructed from
     fixture semantics. observed is the exact inspector read of the leaf.
     key is the isolated synthetic journal key, never serialized or returned.
     """
@@ -109,8 +113,9 @@ def record_evidence(*, nonce, leaf, expected_prefix, observed, key):
             int.from_bytes(observed[392:396], "little") == int(kind in (CLAIM, RECEIPT))
             and observed[396:404] == bytes(8) and observed[404] == (5 if kind == RECEIPT else 0)
             and int.from_bytes(observed[405:407], "little") <= 512, "one-phase record coordinates")
-    if kind == RECEIPT:
-        require(observed[405:409] == b"\x02\x0081", "receipt correlation differs from selected post")
+    correlation = b"81" if kind == RECEIPT else b""
+    require(observed[405:-32] == len(correlation).to_bytes(2, "little") + correlation.ljust(512, b"\0"),
+            "record correlation differs from selected post")
     require(leaf == fixture_leaves(expected_prefix)[kind], "authenticated record is on the wrong leaf")
     data = {
         2: observed[12:28], 3: observed[204:236], 4: tag,
@@ -168,7 +173,8 @@ class FileAudit:
         return self.stream.within(scope, code=code, recursive=recursive)
 
     def one(self, scope, code):
-        return self.take(only(self.nested(scope, code), "missing or duplicated scoped file operation"))
+        return self.take(only(self.nested(scope, code, recursive=False),
+                              "missing or duplicated scoped file operation"))
 
     def related_fd(self, opened, code):
         return tuple(op for op in self.stream.all(code) if op.begin.fd_id == opened.begin.op)
@@ -187,7 +193,8 @@ class FileAudit:
                 and uid >= 0 and mode >= 0 and links >= 0, "unexpected fstat identity")
         if directory:
             require(inode == self.stream.binding.inode, "fstat on unpinned directory")
-        checks = tuple(self.take(op) for op in self.nested(check_scope, 10))
+        require(directory or inode != self.stream.binding.inode, "regular file aliases pinned directory")
+        checks = tuple(self.take(op) for op in self.nested(check_scope, 10, recursive=False))
         expected = ((4, mode, 0o40700), (1, uid, self.fixture.uid)) if directory else (
             (1, uid, self.fixture.uid), (2, links, 1), (3, observed, size), (4, mode, 0o100600),
         )
@@ -199,8 +206,8 @@ class FileAudit:
         require(tuple(op.args for op in checks) == tuple(taken)
                 and all(op.result == int(op.args[1] == op.args[2]) for op in checks),
                 "metadata check order, values or result")
-        acl = self.nested(check_scope, 11)
-        frees = self.nested(check_scope, 12)
+        acl = self.nested(check_scope, 11, recursive=False)
+        frees = self.nested(check_scope, 12, recursive=False)
         failure = taken[-1][0] if taken[-1][1] != taken[-1][2] else 0
         if failure:
             require(not acl and not frees, "ACL after failed metadata")
@@ -224,21 +231,31 @@ class FileAudit:
         return check_scope, stat, failure
 
     def directory(self, scope):
-        require(scope.begin.fd_id == 0, "pinned directory lifetime encoding")
+        require(scope.code == 6 and scope.begin.fd_id == 0
+                and scope.args == (self.stream.directory_fd,), "pinned directory lifetime encoding")
         _, stat, failure = self.metadata(scope, scope, None, directory=True)
         require(not failure, "unsafe pinned directory")
+        self.complete(scope)
         return stat.args[0]
+
+    def ready(self, scope):
+        require(scope.code == 43 and scope.result == 1, "journal readiness failed")
+        self.directory(self.one(scope, 6))
+        self.complete(scope)
+        return scope
 
     def open(self, scope, leaf, flags, mode):
         opened = self.one(scope, 8)
-        require(opened.begin.commitment == leaf and opened.args == (self.fixture.directory_fd[self.stream.binding.role - 1],
-                                                                    flags, mode), "open leaf, flags or directory")
+        # The driver opens its own directory fd and checks it against the
+        # parent's inherited pin. The parent and child fd numbers may differ.
+        require(opened.begin.commitment == leaf and opened.args == (self.stream.directory_fd, flags, mode),
+                "open leaf, flags or directory")
         return opened
 
     def sync_dir(self, scope):
         synced = self.one(scope, 19)
         good(synced)
-        require(synced.args == (self.fixture.directory_fd[self.stream.binding.role - 1],),
+        require(synced.args == (self.stream.directory_fd,),
                 "sync on unpinned directory")
         return synced
 
@@ -266,11 +283,13 @@ class FileAudit:
         self.take(scope)
         opened = self.open(scope, leaf, OPEN_LOCK, 0o600)
         access = FileAccess(scope, opened)
-        directory = only(self.nested(scope, 6), "missing lock directory check")
+        directory = self.one(scope, 6)
+        self.directory(directory)
         ordered(directory, opened)
         if opened.result < 0:
             require(scope.result == -1, "failed lock open reported acquired")
             access.state = "lock-symlink" if opened.errno == ELOOP else "lock-open-io"
+            self.complete(scope)
             return access
         access.close = self.fd(opened, 18)
         regular, access.stat, failure = self.regular(scope, opened, 0)
@@ -279,6 +298,7 @@ class FileAudit:
             ordered(regular, access.close)
             require(scope.result == -1, "unsafe lock reported acquired")
             access.state = "lock-unsafe-mode" if failure == 4 else "lock-unsafe"
+            self.complete(scope)
             return access
         access.flock = self.fd(opened, 13)
         require(access.flock.args == (opened.result, 6), "flock is not exclusive nonblocking")
@@ -292,100 +312,200 @@ class FileAudit:
             require(access.flock.result == -1 and access.flock.errno > 0 and scope.result == -1
                     and access.close.end.ticket < scope.end.ticket, "failed flock return or cleanup")
             access.state = "busy" if access.flock.errno == EWOULDBLOCK else "flock-io"
+        self.complete(scope)
         return access
+
+    def complete(self, scope):
+        require(all(op.begin.op in self.used for op in self.stream.within(scope, recursive=True)),
+                "unaccounted scoped file evidence")
+
+    def record(self, scope, kind, *, active):
+        values = self.nested(scope, 21, recursive=False)
+        fields = self.nested(scope, 37, recursive=False)
+        if not active:
+            require(not values and not fields, "record fields after unsuccessful read")
+            return ()
+        expected = self.fixture.records.get(kind)
+        require(expected is not None and expected.leaf == scope.begin.commitment
+                and len(expected.commitments) == 11, "record lacks independent operands")
+        correlation = b"81" if kind == RECEIPT else b""
+        by_domain = dict(zip(range(2, 13), expected.commitments))
+        by_domain[13] = commitment(self.stream.binding.nonce, 13, correlation)
+        require(tuple((op.args[0], op.begin.commitment) for op in values) ==
+                tuple((domain, by_domain[domain]) for domain in RECORD_DOMAINS),
+                "record commitment order, count or operand")
+        field = only(fields, "missing or duplicated record fields")
+        require(field.args == (kind, int(kind in (CLAIM, RECEIPT)), 1, self.fixture.issued,
+                               self.fixture.expires, 0)
+                and field.result == (5 if kind == RECEIPT else 0), "record fields differ from fixture")
+        ordered(*values, field)
+        return tuple(self.take(op) for op in (*values, field))
 
     def publish(self, scope, leaf):
         self.take(scope)
+        kind = scope.args[0]
+        require(scope.code == 2 and kind in (CONSUMED, ACTION, CLAIM, RECEIPT)
+                and scope.args == (kind, int(kind in (CLAIM, RECEIPT)), RECORD_SIZE),
+                "journal create coordinates")
+        readiness = self.ready(self.one(scope, 43))
+        record = self.record(scope, kind, active=True)
         create = self.one(scope, 4)
         require(create.args == (RECORD_SIZE,) and create.begin.commitment == leaf
                 and scope.begin.commitment == leaf, "create extent or leaf")
+        ordered(readiness, *record, create)
         opened = self.open(create, leaf, CREATE, 0o600)
         access = FileAccess(scope, opened)
+        steps = tuple(self.take(op) for op in self.nested(create, 44, recursive=False))
+        require(tuple(op.args for op in steps) == tuple((n,) for n in range(1, 7)),
+                "create step order or count")
         if opened.result < 0:
-            require(opened.errno == EEXIST and create.result == scope.result == 1,
+            ordered(opened, *steps)
+            require(all(op.result == -1 for op in steps)
+                    and opened.errno == EEXIST and create.result == scope.result == 1,
                     "uncertain or misreported publication")
             access.state = "exists"
-            return access
-        chmod = self.fd(opened, 14)
-        require(chmod.args == (opened.result, 0o600), "publication chmod")
-        good(chmod)
-        access.io = self.chunks(opened, 15, RECORD_SIZE)
-        regular, access.stat, failure = self.regular(create, opened, RECORD_SIZE)
-        require(not failure, "unsafe publication")
-        synced = self.fd(opened, 17)
-        good(synced)
-        require(synced.args == (opened.result, 51), "publication full sync command")
-        access.close = self.fd(opened, 18)
-        access.directory_sync = self.sync_dir(create)
-        ordered(opened, chmod, *access.io, regular, synced, access.close, access.directory_sync)
-        require(create.result == scope.result == 2, "publication is not durable")
-        access.state = "durable"
+        else:
+            chmod = self.fd(opened, 14)
+            require(chmod.args == (opened.result, 0o600), "publication chmod")
+            good(chmod)
+            access.io = self.chunks(opened, 15, RECORD_SIZE)
+            regular, access.stat, failure = self.regular(create, opened, RECORD_SIZE)
+            require(not failure, "unsafe publication")
+            synced = self.fd(opened, 17)
+            good(synced)
+            require(synced.args == (opened.result, 51), "publication full sync command")
+            access.close = self.fd(opened, 18)
+            access.directory_sync = self.sync_dir(create)
+            chmod_done, write_done, regular_done, sync_done, close_done, dir_done = steps
+            ordered(opened, chmod, chmod_done, *access.io, write_done, regular, regular_done,
+                    synced, sync_done, access.close, close_done, access.directory_sync, dir_done)
+            require(all(op.result == 1 for op in steps) and create.result == scope.result == 2,
+                    "publication is not durable")
+            access.state = "durable"
+        self.complete(scope)
         return access
+
+    def private_read(self, scope, leaf, size):
+        require(scope.code == 3 and scope.begin.commitment == leaf and scope.args == (size,),
+                "private read leaf or extent")
+        opened = self.open(scope, leaf, READ_CLOCK, 0)
+        require(opened.result >= 0, "private read failed to open")
+        regular, stat, failure = self.regular(scope, opened, size)
+        require(not failure, "unsafe private read")
+        chunks = self.chunks(opened, 16, size)
+        close = self.fd(opened, 18)
+        sync = self.sync_dir(scope)
+        ordered(opened, regular, *chunks, close, sync)
+        require(scope.result == 1, "private read did not complete")
+        self.complete(scope)
+        return FileAccess(scope, opened, stat, close, chunks, state="verified", directory_sync=sync)
+
+    def read_key(self):
+        """Bind the driver's journal key read to the pinned setup inventory."""
+        scope = self.take(only(tuple(op for op in self.stream.all(3) if not op.begin.scope),
+                               "missing or extra journal key read"))
+        directory = self.take(only(tuple(op for op in self.stream.all(6) if not op.begin.scope),
+                                   "missing or extra journal key directory check"))
+        self.directory(directory)
+        leaf = commitment(self.stream.binding.nonce, 1, JOURNAL_KEY)
+        access = self.private_read(scope, leaf, KEY_SIZE)
+        key = self.fixture.initial.get(leaf)
+        require(key is not None and key == self.fixture.final.get(leaf)
+                and access.stat.data == key.metadata.scalars() and not key.metadata.extended_acl,
+                "journal key inode or metadata differs from pinned inventory")
+        ordered(directory, scope, *self.stream.all(22))
+        return access
+
+    def driver_output(self, *, required, expected_size=None):
+        """Account for writes made by fixture_write_output after the invocation."""
+        writes = tuple(self.take(op) for op in self.stream.all(15) if not op.begin.scope)
+        require(bool(writes) == required, "missing or unexpected driver stdout writes")
+        if not writes:
+            require(expected_size in (None, 0), "driver stdout extent")
+            return writes
+        size = writes[0].args[1]
+        require(0 < size <= 32768, "driver stdout extent")
+        offset = 0
+        trailer = False
+        for chunk in writes:
+            if offset == size:
+                require(not trailer and chunk.args == (1, 1, 0), "extra driver stdout write")
+                trailer = True
+                size, offset = 1, 0
+            require(chunk.args == (1, size - offset, offset), "driver stdout offset or remaining count")
+            if chunk.result == -1 and chunk.errno == EINTR:
+                continue
+            require(chunk.errno == 0 and 0 < chunk.result <= size - offset, "driver stdout write failed")
+            offset += chunk.result
+        total = sum(op.result for op in writes if op.result > 0)
+        require(offset == size and expected_size in (None, total), "incomplete driver stdout")
+        ordered(*writes)
+        write_ids = {op.begin.op for op in writes}
+        require(all(op.end.ticket < writes[0].begin.ticket for op in self.stream.operations
+                    if op.begin.op not in write_ids), "driver stdout precedes invocation cleanup")
+        return writes
 
     def read(self, scope, leaf, kind=None):
         self.take(scope)
-        size = 16 if kind is None else RECORD_SIZE
-        raw_scope = self.one(scope, 3) if kind is None else scope
-        require(raw_scope.begin.commitment == leaf and raw_scope.args ==
-                ((size,) if kind is None else (kind, size)), "read leaf, kind or extent")
-        opened = self.open(raw_scope, leaf, READ_CLOCK if kind is None else READ_RECORD, 0)
+        if kind is None:
+            require(scope.code == 24 and scope.result == 1
+                    and scope.data == (self.fixture.issued, self.fixture.expires),
+                    "unverified approval clock")
+            intent = self.take(only(self.nested(scope, 21, recursive=False), "clock intent missing or duplicated"))
+            preview = self.fixture.records[PREVIEW]
+            require(intent.args == (2,) and intent.begin.commitment == preview.commitments[0],
+                    "clock read for different intent")
+            raw_scope = self.one(scope, 3)
+            ordered(intent, raw_scope)
+            access = self.private_read(raw_scope, leaf, CLOCK_SIZE)
+            access.scope = scope
+            return access
+
+        require(scope.code == 1 and scope.begin.commitment == leaf and scope.args == (kind, RECORD_SIZE)
+                and PREVIEW <= kind <= RESOLUTION, "read leaf, kind or extent")
+        readiness = self.ready(self.one(scope, 43))
+        opened = self.open(scope, leaf, READ_RECORD, 0)
+        ordered(readiness, opened)
         access = FileAccess(scope, opened)
         if opened.result < 0:
             expected = int(opened.errno != ENOENT)
-            require(kind is not None and scope.result == expected, "read open incorrectly classified")
+            require(scope.result == expected, "read open incorrectly classified")
             access.state = "missing" if opened.errno == ENOENT else "read-open-io"
+            self.record(scope, kind, active=False)
+            self.complete(scope)
             return access
 
-        regular, access.stat, failure = self.regular(raw_scope, opened, size)
+        regular, access.stat, failure = self.regular(scope, opened, RECORD_SIZE)
         access.close = self.fd(opened, 18)
-        checks = tuple(self.take(op) for op in self.nested(scope, 20))
-        values = tuple((op.args[0], op.result) for op in checks)
-        require(all(op.args[1] == kind for op in checks), "record check kind")
+        checks = tuple(self.take(op) for op in self.nested(scope, 20, recursive=False))
+        require(tuple(op.args for op in checks) == tuple((i, kind) for i in (8, *range(1, 8), 9, 10, 11)),
+                "record check order, kind or count")
+        read_open, *shape, payload_sync, close, directory_sync = checks
         if not failure:
-            access.io = self.chunks(opened, 16, size)
-        ordered(opened, regular, *access.io, access.close)
-        if kind is None:
-            require(not failure and raw_scope.result == scope.result == 1 and not checks,
-                    "unverified approval clock")
-            access.directory_sync = self.sync_dir(raw_scope)
-            ordered(access.close, access.directory_sync)
-            access.state = "verified"
-            return access
-
-        # The read_open result follows the actual read. A failed shape/MAC
-        # check short-circuits later checks, whereas close always executes.
-        record_checks = tuple(op for op in checks if 1 <= op.args[0] <= 7)
-        read_open = only(tuple(op for op in checks if op.args[0] == 8), "read_open result missing")
-        ordered(access.io[-1] if access.io else regular, read_open, *record_checks, access.close)
+            access.io = self.chunks(opened, 16, RECORD_SIZE)
+        ordered(opened, regular, *access.io, read_open, *shape, payload_sync, access.close, close, directory_sync)
+        require(read_open.result == int(not failure) and close.result == 1, "record read or close check")
         if failure:
-            expected = ((8, 0), (9, -1), (10, 1), (11, -1))
-            access.state = "short" if failure == 3 and access.stat.data[5] < size else "bad-metadata"
-        elif any(op.result == 0 for op in record_checks):
-            failed = next(op.args[0] for op in record_checks if op.result == 0)
-            expected = ((8, 1),) + tuple((i, int(i != failed)) for i in range(1, failed + 1))
-            expected += ((9, -1), (10, 1), (11, -1))
-            access.state = "bad-mac" if failed == 7 else "bad-record"
+            expected = (-1,) * 7
+            access.state = "short" if failure == 3 and access.stat.data[5] < RECORD_SIZE else "bad-metadata"
+        elif any(op.result == 0 for op in shape):
+            failed = next(i for i, op in enumerate(shape) if op.result == 0)
+            expected = (1,) * failed + (0,) + (-1,) * (6 - failed)
+            access.state = "bad-mac" if failed == 6 else "bad-record"
         else:
-            expected = ((8, 1),) + tuple((i, 1) for i in range(1, 8))
-            expected += ((9, 1), (10, 1), (11, 1))
+            expected = (1,) * 7
+            access.state = "verified"
+        require(tuple(op.result for op in shape) == expected, "record shape check or skip")
+        verified = access.state == "verified"
+        require((payload_sync.result, directory_sync.result) == ((1, 1) if verified else (-1, -1))
+                and scope.result == (2 if verified else 1), "journal summary disagrees with raw read")
+        record = self.record(scope, kind, active=verified)
+        if verified:
             synced = self.fd(opened, 17)
             good(synced)
             require(synced.args == (opened.result, 51), "reader full sync command")
             access.directory_sync = self.sync_dir(scope)
-            ordered(record_checks[-1] if record_checks else read_open, synced, access.close, access.directory_sync)
-            access.state = "verified"
-        checks_by_site = {op.args[0]: op for op in checks}
-        if 9 in checks_by_site:
-            ordered(checks_by_site[9], access.close)
-        if 10 in checks_by_site:
-            ordered(access.close, checks_by_site[10])
-        if access.state == "verified" and {9, 10, 11} <= checks_by_site.keys():
-            ordered(synced, checks_by_site[9], access.close, checks_by_site[10],
-                    access.directory_sync, checks_by_site[11])
-        # Both ABI forms carry the same information: explicit skips or
-        # absence downstream of the observed short-circuit.
-        require(all(row in expected for row in values)
-                and tuple(row for row in expected if row[1] != -1 or row in values) == values,
-                "record validation, sync or cleanup checks")
-        require(scope.result == (2 if access.state == "verified" else 1), "journal summary disagrees with raw read")
+            ordered(shape[-1], synced, payload_sync)
+            ordered(close, access.directory_sync, directory_sync, *record)
+        self.complete(scope)
         return access
