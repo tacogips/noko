@@ -6,25 +6,26 @@ import "core:fmt"
 import "core:strings"
 import "core:testing"
 
+// The fixture fragments are fmt templates. Escape JSON braces exactly once.
 @(private)
-EMPTY_STAMP :: `{"owner":{"#bigint":"0"},"epoch":{"#bigint":"0"},"lock":{"#bigint":"0"},
-"generation":{"#bigint":"0"},"profile":{"#bigint":"0"},"challenge":{"#bigint":"0"}}`
+EMPTY_STAMP :: `{{"owner":{{"#bigint":"0"}},"epoch":{{"#bigint":"0"}},"lock":{{"#bigint":"0"}},
+"generation":{{"#bigint":"0"}},"profile":{{"#bigint":"0"}},"challenge":{{"#bigint":"0"}}}}`
 
 @(private)
-NO_REQUEST :: `{"stamp":` + EMPTY_STAMP + `,"nonce":{"#bigint":"0"},"chain":false,"materialized":false,"live":false}`
+NO_REQUEST :: `{{"stamp":` + EMPTY_STAMP + `,"nonce":{{"#bigint":"0"}},"chain":false,"materialized":false,"live":false}}`
 
 @(private)
-ITF_ROOT :: `{"#meta":{"format":"ITF","format-description":"trace format","source":"tests/deskproof/owner.qnt",
-"status":"ok","description":"decoder control","timestamp":1},"vars":["last","s"],"states":[%s]}`
+ITF_ROOT :: `{{"#meta":{{"format":"ITF","format-description":"trace format","source":"tests/deskproof/owner.qnt",
+"status":"ok","description":"decoder control","timestamp":1}},"vars":["last","s"],"states":[%s]}}`
 
 @(private)
-ITF_ROW :: `{"#meta":{"index":%d},"last":{"op":"%s","arg":%s,"result":"%s","input":` + NO_REQUEST +
-	`,"echoed":` + NO_REQUEST + `,"called":false},"s":{"stamp":` + EMPTY_STAMP +
+ITF_ROW :: `{{"#meta":{{"index":%d}},"last":{{"op":"%s","arg":%s,"result":"%s","input":` + NO_REQUEST +
+	`,"echoed":` + NO_REQUEST + `,"called":false}},"s":{{"stamp":` + EMPTY_STAMP +
 	`,"ready":` + EMPTY_STAMP + `,"readyBytes":` + EMPTY_STAMP + `,"frozen":` + NO_REQUEST +
 	`,"wire":` + NO_REQUEST + `,"claimed":` + NO_REQUEST + `,"pending":` + NO_REQUEST +
 	`,"accepted":` + NO_REQUEST + `,"reply":` + NO_REQUEST + `,"ack":` + NO_REQUEST +
-	`,"processBytes":` + NO_REQUEST + `,"hostAttached":false,"submittedAt":{"#bigint":"0"},"expired":false,
-	"accepting":true,"physical":%t,"fault":false,"retired":false,"decoded":false}}`
+	`,"processBytes":` + NO_REQUEST + `,"hostAttached":false,"submittedAt":{{"#bigint":"0"}},"expired":false,
+	"accepting":true,"physical":%t,"fault":false,"retired":false,"decoded":false}}}}`
 
 @(private)
 decode_control :: proc(data: string) -> bool {
@@ -39,7 +40,8 @@ decode_control :: proc(data: string) -> bool {
 
 @(test)
 deskproof_owner_malformed_itf :: proc(t: ^testing.T) {
-	buf: [5][4096]byte
+	// Two complete rows include all nested request snapshots.
+	buf: [5][8192]byte
 	init := fmt.bprintf(buf[0][:], ITF_ROW, 0, "init", `{"#bigint":"0"}`, "None", true)
 	suite := fmt.bprintf(buf[1][:], ITF_ROOT, init)
 	testing.expect(t, decode_control(suite))
