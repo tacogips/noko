@@ -124,8 +124,14 @@ report_page :: proc(w: ^Work, reply: ^effects.Response, a: mem.Allocator) -> (ef
 	r := &w.report
 	if u64(len(reply.body)) > r.remaining do return {}, false
 	r.remaining -= u64(len(reply.body))
-	// Keep all tree storage until the final projection has been staged.
-	root, valid := response_node(reply, w.scratch)
+	// Numeric nodes borrow their spelling from the input. Keep the bounded
+	// body and tree in the report arena because transport releases each page
+	// before the merged report is rendered.
+	body, body_error := make([]u8, len(reply.body), w.scratch)
+	if body_error != nil do return {}, false
+	copy(body, reply.body)
+	page := effects.Response{body = body}
+	root, valid := response_node(&page, w.scratch)
 	if !valid || !redact_node(&root, secret.expose(social.lease_secret(&w.lease)), w.scratch) do return {}, false
 	if r.token_mode do return change_history_page(w, root, a)
 	total, has_count := strict.member(root, "rowCount")

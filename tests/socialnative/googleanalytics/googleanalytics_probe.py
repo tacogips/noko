@@ -37,7 +37,10 @@ class Peer(BaseHTTPRequestHandler):
         fixture = self.server.replies.popleft() if self.server.replies else (500, {})
         status, reply = fixture[:2]
         extra_headers = fixture[2] if len(fixture) == 3 else {}
-        raw = json.dumps(reply, separators=(",", ":")).encode() if reply is not None else b""
+        if isinstance(reply, bytes):
+            raw = reply
+        else:
+            raw = json.dumps(reply, separators=(",", ":")).encode() if reply is not None else b""
         self.send_response(status)
         if status == 204:
             # HTTP/1.1 forbids response framing headers on a 204, even for length zero.
@@ -136,6 +139,31 @@ def exercise(driver, ca, root, server):
         ("POST", DATA, report_path, encoded({**input_data, "offset": 1})),
     )
     requests(*request_pair)
+
+    # The report keeps the first page's quota and merges rows from both pages.
+    first_quota = {"tokensPerDay": {"consumed": 42, "remaining": 199958}}
+    second_quota = {"tokensPerDay": {"consumed": 43, "remaining": 199957}}
+    server.replies.extend([
+        (200, {"rows": [first], "rowCount": 3, "propertyQuota": first_quota}),
+        (200, {"rows": [second], "rowCount": 3, "propertyQuota": second_quota}),
+    ])
+    offset_input = {**input_data, "offset": 1, "returnPropertyQuota": True}
+    result = invoke(report_store, operation, "--property", PROPERTY, "--request", json.dumps(offset_input))
+    assert result == ("0 Complete", {"rowCount": 3, "rows": [first, second], "propertyQuota": first_quota}), result
+    assert type(result[1]["rowCount"]) is int
+    requests(
+        ("POST", DATA, report_path, encoded(offset_input)),
+        ("POST", DATA, report_path, encoded({**offset_input, "offset": 2})),
+    )
+
+    server.replies.extend([
+        (200, {"rows": [first], "rowCount": 2}),
+        (200, encoded({"rows": [second], "rowCount": 2}) + b"\x00"),
+    ])
+    rejected_page = invoke(report_store, operation, "--property", PROPERTY, "--request", json.dumps(input_data))
+    assert rejected_page == ("1 Partial", None), rejected_page
+    requests(*request_pair)
+
     server.replies.extend([(200, {"rows": [first], "rowCount": 2}), (200, {"rows": [first], "rowCount": 2})])
     stalled = invoke(report_store, operation, "--property", PROPERTY, "--request", json.dumps(input_data))
     assert stalled == ("1 Partial", None), stalled
