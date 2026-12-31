@@ -1,15 +1,20 @@
 """Exercise the X shell dispatch with the real Python coordinator and Seatbelt."""
 from pathlib import Path
 from shlex import quote
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
 SUPPORT = "tests/native_completion/social"
 PROBE = "tests/socialnative/x/probe.py"
+sys.path.insert(0, str((ROOT / PROBE).parent))
+from probe import isolated_run
+
 SEATBELT = "/usr/bin/sandbox-exec"
 OFFLINE = "(version 1) (allow default) (deny network*)"
 RECIPE = (
@@ -27,11 +32,37 @@ class XSandbox(unittest.TestCase):
         (self.root / "cases").mkdir()
         (self.root / "logs").mkdir()
         self.outside = self.root / "outside-session"
+        denied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(denied.close)
+        denied.bind(("127.0.0.1", 0))
+        denied.listen()
+        self.denied_port = denied.getsockname()[1]
+        self.check_network = self.root / "check network.py"
+        self.check_network.write_text("""import socket
+import ssl
+import sys
+
+denied_port, *peer = sys.argv[1:]
+if peer:
+    certificate, peer_port = peer
+    context = ssl.create_default_context(cafile=certificate)
+    with socket.create_connection(("127.0.0.1", int(peer_port)), timeout=3) as conn:
+        with context.wrap_socket(conn, server_hostname="api.x.com"):
+            pass
+
+# The second port has a live listener, so a refusal must come from Seatbelt.
+try:
+    with socket.create_connection(("127.0.0.1", int(denied_port)), timeout=3):
+        raise AssertionError("Seatbelt admitted an ungranted loopback port")
+except PermissionError:
+    pass
+""")
         self.driver = self.root / "canonical X driver"
         self.executable(self.driver, f"""#!/bin/sh
 set -eu
 [ "$#" -eq 4 ] && [ "$4" = setup ] && [ -s "$2" ] || exit 41
 if (printf escaped >{quote(str(self.outside))}) 2>/dev/null; then exit 43; fi
+{quote(sys.executable)} -IB {quote(str(self.check_network))} {self.denied_port} "$2" "$3" || exit 44
 printf confined >"$1/inside-session"
 exit 42
 """)
@@ -66,18 +97,21 @@ exec {quote(sys.executable)} "$@"
                  "HTTPS_PROXY": "http://synthetic-invalid", "PYTHONOPTIMIZE": "2",
                  "PYTHONPATH": "/synthetic-import"},
             input=f"""
+set -f
 umask 077
 run=$1
 evidence=$run
 phase=$2
+support={SUPPORT}
 suite=tests/socialnative
 bin=$evidence/bin
 python={quote(str(self.python))}
-loopback={quote(OFFLINE)}
+offline={quote(OFFLINE)}
+loopback=$offline
 requested=' x-probe'
 registered=
 verdict=0
-. {SUPPORT}/runner.sh
+. "$support/runner.sh"
 build_plan() (
     action=$1
     shift
@@ -89,7 +123,7 @@ build_plan() (
     }} >"$evidence/recipe.$action" || return
     if [ "$action" = use ]; then printf '%s\\n' {quote(str(self.driver))}; fi
 )
-. {SUPPORT}/x.sh
+. "$support/x.sh"
 exit "$verdict"
 """,
         )
@@ -113,7 +147,7 @@ exit "$verdict"
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertEqual((self.root / "recipe.use").read_text(), RECIPE)
         log = self.receipt()
-        # Status 42 requires a real TLS certificate and a driver confined to its session.
+        # Status 42 requires the assigned TLS peer, denial of the other port, and file confinement.
         self.assertIn("AssertionError: ('driver process', 'setup', 42)", log)
         self.assertTrue(log.endswith("\nExit status: 1\n"), log)
 
@@ -125,6 +159,20 @@ exit "$verdict"
                               r"AssertionError: fixture TLS certificate generation failed")
         self.assertNotIn("driver process", log)
         self.assertTrue(log.endswith("\nExit status: 1\n"), log)
+
+    def test_missing_peer_port_keeps_network_denied(self):
+        result = isolated_run(
+            sys.executable, ("-IB", self.check_network, self.denied_port), self.root, None,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_invalid_peer_ports_are_rejected(self):
+        with patch("probe.subprocess.run") as launch:
+            for port in (0, -1, 65536, True, 1.5, str(self.denied_port), "*"):
+                with self.subTest(port=port):
+                    with self.assertRaisesRegex(ValueError, "X sandbox port"):
+                        isolated_run("/usr/bin/true", (), self.root, port)
+            launch.assert_not_called()
 
 
 if __name__ == "__main__":

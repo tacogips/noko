@@ -104,6 +104,8 @@ class Peer(BaseHTTPRequestHandler):
 
 def isolated_run(binary, args, root, port, *, data=None, flags=None, fds=()):
     """Always fail closed if the macOS sandbox cannot enforce loopback-only I/O."""
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+        raise ValueError("X sandbox port must be an integer from 1 to 65535")
     env = {"HOME": str(root), "TMPDIR": str(root), "TMP": str(root), "TEMP": str(root),
            "PATH": "/usr/bin:/bin", "LC_ALL": "C", **(flags or {})}
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
@@ -111,8 +113,9 @@ def isolated_run(binary, args, root, port, *, data=None, flags=None, fds=()):
              f"(allow file-write* (subpath {json.dumps(str(root))}))",
              '(deny mach-lookup (global-name "com.apple.securityd")'
              ' (global-name "com.apple.securityd.xpc") (global-name "com.apple.secd"))']
-    if port:
-        rules.append(f'(allow network-outbound (remote ip "127.0.0.1:{int(port)}"))')
+    if port is not None:
+        # Darwin Seatbelt requires "localhost" for loopback; the peer binds IPv4.
+        rules.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
     for path in (real_home / ".noko", real_home / "Library/Keychains", Path("/Library/Keychains")):
         rules.append(f"(deny file-read* (subpath {json.dumps(str(path))}))")
     command = ["/usr/bin/sandbox-exec", "-p", "\n".join(rules), binary, *map(str, args)]
