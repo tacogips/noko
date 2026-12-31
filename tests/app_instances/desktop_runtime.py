@@ -66,8 +66,10 @@ class Native(Case):
     def run_driver(self, name, *options):
         with self.driver_process(name, *options) as child:
             out = self.finish(child, 0, timeout=90).decode().splitlines()
-            require(out[-1] == "joined desktop services" or name == "desktop-configure",
-                    "desktop driver returned before joining")
+            if name == "desktop-configure":
+                require(not out, "configuration unexpectedly ran desktop services")
+            else:
+                require(out and out[-1] == "joined desktop services", "desktop driver returned before joining")
             return [json.loads(line) for line in out if line.startswith("{")]
 
     def install_agent(self, label):

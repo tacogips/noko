@@ -451,7 +451,7 @@ def instance(driver, noko, directory):
         return json.loads(reply.stdout)
 
     plan("default_step", "literal")
-    box.run(noko, "workflow", "register", str(definition))
+    box.run(noko, "workflow", "register", definition.name)
     box.run(noko, "run", "report")
     box.run(noko, "session", "show", "1")
     old_definition = plan("older_step", "literal")
