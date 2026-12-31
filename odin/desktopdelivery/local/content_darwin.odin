@@ -119,30 +119,7 @@ load_path :: proc(command: []u8, minimum: int) -> string {
 }
 
 @(private)
-PLIST_PREFIX :: `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleExecutable</key><string>noko-app</string>
-<key>CFBundleIdentifier</key><string>com.tacogips.noko.app</string>
-<key>CFBundleName</key><string>Noko</string>
-<key>CFBundleDisplayName</key><string>Noko</string>
-<key>CFBundleIconFile</key><string>NokoAppIcon</string>
-<key>CFBundleShortVersionString</key><string>%s</string>
-<key>CFBundleVersion</key><string>%d</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>LSUIElement</key><true/>
-<key>NSHighResolutionCapable</key><true/>
-<key>NSAppleEventsUsageDescription</key><string>Noko sends Apple events when you authorize a workflow to control another app.</string>
-<key>NSContactsUsageDescription</key><string>Noko reads contacts when you authorize a workflow to look up a person.</string>
-<key>NSCalendarsUsageDescription</key><string>Noko reads your calendar for calendar actions you authorize.</string>
-<key>NSCalendarsFullAccessUsageDescription</key><string>Noko changes calendar events when you authorize a workflow to manage them.</string>
-<key>NSRemindersUsageDescription</key><string>Noko reads your reminders for reminder actions you authorize.</string>
-<key>NSRemindersFullAccessUsageDescription</key><string>Noko manages reminders when you authorize a workflow to create or change them.</string>
-<key>NSMicrophoneUsageDescription</key><string>Noko uses your microphone for audio capture you start.</string>
-<key>NSSpeechRecognitionUsageDescription</key><string>Noko transcribes speech when you request a transcription.</string>
-</dict></plist>
-`
+PLIST_PREFIX :: #load("../../../packaging/desktop/stage-info.plist.in", string)
 
 @(private)
 render_plist :: proc(version: string, build_number: u64, buffer: []u8) -> string {

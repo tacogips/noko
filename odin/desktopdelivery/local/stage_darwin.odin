@@ -6,6 +6,12 @@ import "core:strings"
 import "core:sys/posix"
 import dd ".."
 
+// Usage lines for the offline launcher command's help output.
+BUILD_STAGE_USAGE :: `  build --version VERSION --build-number NUMBER
+  stage --build BUILD_PIN
+  inspect --bundle BUNDLE_PIN
+`
+
 @(private)
 BUILD_RECORD :: "build.record"
 @(private)
@@ -372,7 +378,9 @@ stage_from_build :: proc(workspace: ^Workspace, parent: posix.FD, source: Node, 
 	manifest_id: dd.Root_ID
 	pin := dd.Bundle_Pin{generation = id}
 	if err == .None && cleanup == .None do pin.digest, err = seal_stage(box.fd, id, &bundle, &manifest_id)
-	if err == .None && cleanup == .None do _, _, err = workspace_descriptor(workspace)
+	if err == .None && cleanup == .None {
+		if _, _, refreshed := workspace_descriptor(workspace); refreshed != .None do err = .Recovery_Required
+	}
 	if err == .None && cancelled(workspace) do err = .Cancelled
 	moved := false
 	if err == .None && cleanup == .None do moved, err = publish_generation(parent, pending, final, box)
@@ -422,10 +430,41 @@ cleanup_stage_dirs :: proc(box: Node, tree: ^Bundle_Files, manifest: dd.Root_ID)
 			break
 		}
 	}
+	if err == .None do err = validate_partial_stage(box, tree, manifest)
 	if err == .None do err = clean_partial_stage(box, tree, manifest)
 	#reverse for node, dir in tree.dirs {
 		if dir in tree.held do err = first_error(err, close_fd(node.fd))
 	}
 	tree.held = {}
 	return err
+}
+
+@(private)
+validate_partial_stage :: proc(box: Node, tree: ^Bundle_Files, manifest: dd.Root_ID) -> dd.Error {
+	generation := [?]Owned_Leaf{
+		{dd.BUNDLE_NAME, DIR_MODE, tree.made[.App]}, {BUNDLE_RECORD, FILE_MODE, manifest},
+	}
+	err := verify_owned_children(box.fd, generation[:])
+	if err != .None do return err
+	for node, dir in tree.dirs {
+		if dir not_in tree.held do continue
+		items: [3]Owned_Leaf
+		switch dir {
+		case .App: items[0] = {"Contents", DIR_MODE, tree.made[.Contents]}
+		case .Contents:
+			items = {
+				{"Info.plist", FILE_MODE, tree.members[1]}, {"MacOS", DIR_MODE, tree.made[.MacOS]},
+				{"Resources", DIR_MODE, tree.made[.Resources]},
+			}
+		case .MacOS:
+			items = {
+				{"noko", FILE_MODE, tree.members[3]}, {"noko-app", FILE_MODE, tree.members[4]},
+				{"noko-storage", FILE_MODE, tree.members[5]},
+			}
+		case .Resources: items[0] = {"NokoAppIcon.icns", FILE_MODE, tree.members[7]}
+		}
+		err = verify_owned_children(node.fd, items[:])
+		if err != .None do return err
+	}
+	return .None
 }

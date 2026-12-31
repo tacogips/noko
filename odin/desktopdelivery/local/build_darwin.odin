@@ -184,7 +184,9 @@ build_prepared :: proc(workspace: ^Workspace, parent: posix.FD, source, toolchai
 	names := BUILD_NAMES
 	if err == .None && cleanup == .None do err = exact_names(box.fd, names[:])
 	if err == .None && cleanup == .None do err = sync_fd(box.fd)
-	if err == .None && cleanup == .None do _, _, err = workspace_descriptor(workspace)
+	if err == .None && cleanup == .None {
+		if _, _, refreshed := workspace_descriptor(workspace); refreshed != .None do err = .Recovery_Required
+	}
 	if err == .None && cancelled(workspace) do err = .Cancelled
 	moved := false
 	if err == .None && cleanup == .None do moved, err = publish_generation(parent, pending, final, box)
@@ -307,11 +309,15 @@ seal_build_output :: proc(dir: posix.FD, leaf: cstring, role: dd.Role, owned: ^d
 @(private)
 cleanup_build :: proc(box: Node, owned: ^[dd.Role]dd.Root_ID, receipt: dd.Root_ID) -> dd.Error {
 	leaves := ROLE_LEAF
-	for id, role in owned^ {
+	items: [4]Owned_Leaf
+	for id, role in owned^ do items[int(role)] = {leaves[role], FILE_MODE, id}
+	items[3] = {BUILD_RECORD, FILE_MODE, receipt}
+	if err := verify_owned_children(box.fd, items[:]); err != .None do return err
+	for item in items {
 		buffer: [256]u8
-		if err := remove_known(box.fd, leaf_c(leaves[role], &buffer), FILE_MODE, id); err != .None do return err
+		if err := remove_known(box.fd, leaf_c(item.leaf, &buffer), item.kind, item.id); err != .None do return err
 	}
-	return remove_known(box.fd, BUILD_RECORD, FILE_MODE, receipt)
+	return .None
 }
 
 @(private)

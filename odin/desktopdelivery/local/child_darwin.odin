@@ -158,11 +158,15 @@ drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Durat
 	err := first
 	cleanup: dd.Error
 	start := time.tick_now()
+	lost_custody := false
 	for err == .None {
 		err = read_capture(&descriptors[0], capture.out[:], &capture.nout)
 		err = first_error(err, read_capture(&descriptors[1], capture.err[:], &capture.nerr))
 		done, observed := waitable(pid)
-		if observed != .None do err = observed
+		if observed != .None {
+			err = observed
+			lost_custody = true
+		}
 		if err != .None || (done && descriptors[0] < 0 && descriptors[1] < 0) do break
 		if cancelled(workspace) {
 			err = .Cancelled
@@ -175,7 +179,7 @@ drain_child :: proc(workspace: ^Workspace, pid: posix.pid_t, timeout: time.Durat
 	}
 	// A successful leader also must not leave a subprocess in its group.
 	// If waitid lost custody, do not signal a numeric ID.
-	if err != .Recovery_Required {
+	if !lost_custody {
 		cleanup = kill_group(pid)
 		if err != .None && posix.kill(pid, .SIGKILL) != .OK && posix.errno() != .ESRCH do cleanup = .Recovery_Required
 	}

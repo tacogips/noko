@@ -51,6 +51,10 @@ workspace_authorize :: proc(workspace: ^Workspace, authority: Workspace_Authorit
 	workspace.authority = authority
 	return .None
 }
+
+workspace_clear_authority :: proc(workspace: ^Workspace) {
+	if workspace != nil do workspace.authority = {}
+}
 Root :: struct {
 	directory: Directory,
 	installer: Install_Adapter,

@@ -17,7 +17,7 @@ Node :: struct {
 
 @(private)
 close_fd :: proc(fd: posix.FD) -> dd.Error {
-	return .None if fd < 0 || posix.close(fd) == .OK else .IO
+	return .None if fd < 0 || posix.close(fd) == .OK else .Recovery_Required
 }
 
 @(private)
@@ -159,7 +159,7 @@ write_all :: proc(fd: posix.FD, bytes: []u8) -> dd.Error {
 sync_fd :: proc(fd: posix.FD) -> dd.Error {
 	for {
 		if posix.fsync(fd) == .OK do return .None
-		if posix.errno() != .EINTR do return .IO
+		if posix.errno() != .EINTR do return .Recovery_Required
 	}
 }
 
@@ -189,7 +189,11 @@ write_leaf :: proc(parent: posix.FD, leaf: cstring, mode: u16, bytes: []u8, id: 
 		if err == .None do err = readback(fd, bytes)
 		if err == .None {
 			node := Node{fd, s}
-			if !node_still_named(parent, leaf, node, false) do err = .Identity
+			after: posix.stat_t
+			if posix.fstat(fd, &after) != .OK || after.st_size != posix.off_t(len(bytes)) ||
+				!safe_stat(after, FILE_MODE, mode) || !node_still_named(parent, leaf, node, false) {
+				err = .Recovery_Required
+			}
 		}
 	}
 	return first_error(close_fd(fd), err)
@@ -226,8 +230,10 @@ list_names :: proc(dir: posix.FD, limit: int, allocator: mem.Allocator) -> ([dyn
 			if posix.errno() != .NONE do err = .IO
 			break
 		}
-		end := strings.index_byte(string(item.d_name[:]), 0)
-		if end < 0 {
+		end := int(item.d_namelen)
+		if end <= 0 || end >= len(item.d_name) ||
+			int(item.d_reclen) <= int(offset_of(posix.dirent, d_name)) + end ||
+			item.d_name[end] != 0 {
 			err = .Membership
 			break
 		}
@@ -248,7 +254,7 @@ list_names :: proc(dir: posix.FD, limit: int, allocator: mem.Allocator) -> ([dyn
 			break
 		}
 	}
-	if posix.closedir(stream) != .OK do err = .IO
+	if posix.closedir(stream) != .OK do err = .Recovery_Required
 	if err != .None {
 		free_names(&names)
 		return {}, err
@@ -310,7 +316,7 @@ refusal :: proc(err: dd.Error) -> dd.Outcome {
 
 @(private)
 publish_generation :: proc(parent: posix.FD, pending, final: cstring, node: Node) -> (bool, dd.Error) {
-	if !node_still_named(parent, pending, node, false) do return false, .Identity
+	if !node_still_named(parent, pending, node, false) do return false, .Recovery_Required
 	if !renameexcl.rename(parent, pending, parent, final) do return false, .IO
 	if !node_still_named(parent, final, node, false) do return true, .Recovery_Required
 	return true, sync_fd(parent)
@@ -341,4 +347,43 @@ consume_workspace :: proc(workspace: ^Workspace, request: dd.Request) -> dd.Erro
 cancelled :: proc(workspace: ^Workspace) -> bool {
 	return workspace != nil && workspace.authority.cancelled != nil &&
 		workspace.authority.cancelled(workspace.authority.data)
+}
+
+@(private)
+Owned_Leaf :: struct {
+	leaf: string,
+	kind: u16,
+	id: dd.Root_ID,
+}
+
+// Immediate cleanup has no journal. Check its entire small write set before
+// removing anything. A caller-added entry or changed identity fences cleanup.
+@(private)
+verify_owned_children :: proc(parent: posix.FD, owned: []Owned_Leaf) -> dd.Error {
+	count := 0
+	for item in owned {
+		if item.id != {} do count += 1
+	}
+	names, listed := list_names(parent, count, context.allocator)
+	if listed != .None do return listed
+	defer free_names(&names)
+	if len(names) != count do return .Membership
+	for item in owned {
+		if item.id == {} do continue
+		found := false
+		for name in names {
+			if name == item.leaf {
+				found = true
+				break
+			}
+		}
+		if !found do return .Membership
+		buffer: [256]u8
+		leaf := leaf_c(item.leaf, &buffer)
+		node, opened := open_node(parent, leaf, item.kind, 0)
+		if opened != .None do return opened
+		check := dd.Error.None if identity(node.stat) == item.id else .Identity
+		if err := finish_node(parent, leaf, node, true, check); err != .None do return err
+	}
+	return .None
 }

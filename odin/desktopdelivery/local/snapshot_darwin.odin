@@ -138,12 +138,10 @@ open_input_path :: proc(root: ^Directory, relative: string, kind: u16) -> (Node,
 		buffer: [256]u8
 		leaf := leaf_c(part, &buffer)
 		expected_kind := kind if end < 0 else DIR_MODE
-		child, err := open_node(parent, leaf, expected_kind, 0)
-		if parent != root.fd do err = first_error(close_fd(parent), err)
-		if err != .None {
-			if child.fd > 0 do _ = close_fd(child.fd)
-			return {}, err
-		}
+		child, opened := open_node(parent, leaf, expected_kind, 0)
+		closed := close_fd(parent) if parent != root.fd else dd.Error.None
+		if opened != .None do return {}, first_error(closed, opened)
+		if closed != .None do return {}, first_error(close_fd(child.fd), closed)
 		node = child
 		parent = child.fd
 		if end < 0 do break
