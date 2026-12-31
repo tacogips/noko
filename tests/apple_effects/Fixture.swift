@@ -223,5 +223,16 @@ final class FixtureEndpoint: Endpoint {
             try mark("stalled")
             while true { usleep(1000) }
         }
+        if control("hold-notification-read") &&
+            (request.operation == .notifications || request.operation == .settings) {
+            // serve has accepted the request and encoded a successful result.
+            let parent = getppid()
+            try mark("notification read ready")
+            while !control("release-notification-read") {
+                guard parent > 1, getppid() == parent else { throw Refusal.failed }
+                usleep(1000)
+            }
+            try mark("notification read released")
+        }
     }
 }

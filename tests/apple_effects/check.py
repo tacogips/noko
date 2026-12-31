@@ -159,6 +159,10 @@ class Case:
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def finish(self, child, pcm=b"", timeout=40):
+        status, out = self.collect(child, pcm, timeout)
+        return status, decode_envelope(status, out)
+
+    def collect(self, child, pcm=b"", timeout=40):
         try:
             out, err = child.communicate(input=pcm, timeout=timeout)
         except BaseException:
@@ -175,11 +179,7 @@ class Case:
                 require(gone(int(line.split()[1])), "helper is still live")
         stages = {p.name for p in self.exports.iterdir() if p.name.startswith(".noko-export-")}
         require(stages == self.retained_stages, "staging leaked or a live stage was removed")
-        try:
-            data = json.loads(out)
-        except ValueError as error:
-            raise AssertionError(f"missing envelope, status {child.returncode}, stdout={out[:100]!r}") from error
-        return child.returncode, data
+        return child.returncode, out
 
     def run(self, *args, pcm=b"", host=None):
         return self.finish(self.start(*args, host=host), pcm)
@@ -196,6 +196,13 @@ class Case:
                 child.send_signal(signal.SIGTERM)
             child.communicate(timeout=10)
             raise
+
+
+def decode_envelope(status, out):
+    try:
+        return json.loads(out)
+    except ValueError as error:
+        raise AssertionError(f"missing envelope, status {status}, stdout={out[:100]!r}") from error
 
 
 def grant(scope, **selectors):
@@ -648,6 +655,81 @@ def suspended_cases(c):
         suspended_case(Case(c.directory / decision, c.host, c.hash), decision)
 
 
+READ_POLICY_CUTS = ("withdrawn", "generation", "pin")
+
+
+def notification_read_release(c, operation, decision):
+    read = grant("notifications_read")
+    c.policy([read])
+    if operation == "settings":
+        c.state["authorization"] = 1
+        c.save_state()
+        expected = {"authorization": "denied"}
+        event = "settings read"
+    else:
+        expected = [
+            {"id": "a", "title": "テスト", "body": "delivered"},
+            {"id": "b", "title": "own", "body": "keep"},
+        ]
+        event = "notifications read"
+    observe_launch(c)
+    c.control("hold-notification-read")
+    child = c.start("notifications", operation)
+    c.stop_at(child, "notification read ready")
+    try:
+        if decision == "withdrawn":
+            c.policy()
+        elif decision == "generation":
+            c.policy([read], generation=2)
+        elif decision == "pin":
+            # Change the enrolled pin only. The verified fixture bundle stays in place.
+            new_pin = ("2" if c.hash[0] == "1" else "1") + c.hash[1:]
+            c.policy([read], helper_cdhash=new_pin)
+        elif decision == "cancel":
+            child.send_signal(signal.SIGTERM)
+        if decision != "cancel":
+            c.control("release-notification-read")
+    except BaseException:
+        if child.poll() is None:
+            child.send_signal(signal.SIGTERM)
+        c.finish(child)
+        raise
+    # A missed cancellation would otherwise look like the normal 30-second timeout.
+    status, out = c.collect(child, timeout=12 if decision == "cancel" else 40)
+
+    # Cancellation keeps the result held until teardown. Every other cut must
+    # send the terminal frame and exit zero, even when disclosure is refused.
+    check_launch(c, "grace" if decision == "cancel" else "allow")
+    events = [line for line in c.events() if not line.startswith("launch ")]
+    expected_events = [event, "notification read ready"]
+    if decision != "cancel":
+        expected_events.append("notification read released")
+    require(events == expected_events, f"unexpected events for {operation}/{decision}: {events}")
+
+    if decision == "allow" or (decision in READ_POLICY_CUTS and status == 0):
+        require(data((status, decode_envelope(status, out))) == expected,
+                f"wrong successful notification result for {operation}/{decision}")
+        require(decision == "allow", f"[apple_skip_read_release] forbidden {operation} result after {decision}")
+        return
+    if decision == "cancel":
+        code, number = "TIMEOUT", 6
+        message = "The Apple effect was interrupted or exceeded its deadline."
+    else:
+        code, number = "PERMISSION_DENIED", 4
+        message = "The Apple effect lacks current permission or a matching private grant."
+    failure = json.dumps(dict(ok=False, code=code, message=message), separators=(",", ":")).encode() + b"\n"
+    require((status, out) == (number, failure),
+            f"wrong status or unsanitized output for {operation}/{decision} (exit {status})")
+
+
+def notification_read_release_cases(c):
+    for operation in ("list", "settings"):
+        for decision in ("allow", *READ_POLICY_CUTS, "cancel"):
+            name = f"{operation}-{decision}"
+            notification_read_release(Case(c.directory / name, c.host, c.hash), operation, decision)
+            print(f"PASS notification read release {name}", flush=True)
+
+
 def dispatch_barriers(c):
     read = grant("notes_attachments", note_id=c.note)
     file = grant("file_export", note_id=c.note, attachment_id="item-1", leaf="chosen")
@@ -861,8 +943,9 @@ def main():
     cases = dict(policy=policy_cases, attachments=attachment_cases, notifications=notification_cases,
                  revoked=revoked, consent=cross_consent, phone=phone_cases, loss=loss_cases, barriers=dispatch_barriers,
                  suspended=suspended_cases)
+    cases["read-release"] = notification_read_release_cases
     chosen = options.cases or ["units", "policy", "identity", "attachments", "notifications", "revoked", "consent",
-                              "phone", "loss", "barriers", "suspended"]
+                              "phone", "loss", "barriers", "suspended", "read-release"]
     if "units" in chosen:
         unit_cases(folder / "unit-tests")
     if "identity" in chosen:
