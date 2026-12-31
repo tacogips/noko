@@ -8,7 +8,7 @@ import spec "spec"
 @(private)
 Selection_Node :: struct {
 	field, key: string,
-	children: []Selection_Node,
+	children: [dynamic]Selection_Node,
 }
 
 @(private)
@@ -72,14 +72,29 @@ field_type :: proc(type_name, field: string) -> string {
 }
 
 @(private)
-selected :: proc(p: ^Selection_Parser, model: string, depth: int, braces: bool) -> ([]Selection_Node, bool) {
+destroy_selection :: proc(fields: ^[dynamic]Selection_Node) {
+	for &field in fields^ {
+		destroy_selection(&field.children)
+	}
+	delete(fields^)
+	fields^ = {}
+}
+
+// The caller owns the returned tree. Field and alias names borrow p.source.
+@(private)
+selected :: proc(p: ^Selection_Parser, model: string, depth: int, braces: bool) -> ([dynamic]Selection_Node, bool) {
 	if depth > spec.MAX_DEPTH do return nil, false
 	fields, err := make([dynamic]Selection_Node, 0, 0, p.a)
 	if err != nil do return nil, false
+	published := false
+	defer if !published do destroy_selection(&fields)
 	for {
 		space(p)
-		if braces && take(p, '}') do return fields[:], len(fields) != 0
-		if p.at == len(p.source) do return fields[:], !braces && len(fields) != 0
+		if braces && take(p, '}') do break
+		if p.at == len(p.source) {
+			if braces do return nil, false
+			break
+		}
 		key := name(p)
 		if key == "" || p.fields == 4096 do return nil, false
 		p.fields += 1
@@ -90,28 +105,36 @@ selected :: proc(p: ^Selection_Parser, model: string, depth: int, braces: bool) 
 		if take(p, ':') do field = name(p)
 		child_model := field_type(model, field)
 		if child_model == "" do return nil, false
-		item := Selection_Node{field = field, key = key}
 		has_nested := take(p, '{')
 		child_name := unwrapped(child_model)
 		is_object := len(spec.model_fields(child_name)) != 0 || strings.has_suffix(child_name, "Connection")
 		if has_nested != is_object do return nil, false
+		if _, append_error := append(&fields, Selection_Node{field = field, key = key}); append_error != nil do return nil, false
 		if has_nested {
 			child, ok := selected(p, child_model, depth+1, true)
 			if !ok do return nil, false
-			item.children = child
+			fields[len(fields)-1].children = child
 		}
-		if _, append_error := append(&fields, item); append_error != nil do return nil, false
 	}
+	if len(fields) == 0 do return nil, false
+	published = true
+	return fields, true
 }
 
+// The caller owns the returned tree. Names remain borrowed from text.
 @(private)
-selection :: proc(text: spec.Selection, row: spec.Row, a: mem.Allocator) -> ([]Selection_Node, bool) {
+selection :: proc(text: spec.Selection, row: spec.Row, a: mem.Allocator) -> ([dynamic]Selection_Node, bool) {
 	if text == "" do return nil, true
 	p := Selection_Parser{source = string(text), a = a}
 	braces := take(&p, '{')
 	nodes, ok := selected(&p, row.model, 2, braces)
+	if !ok do return nil, false
 	space(&p)
-	return nodes, ok && p.at == len(text)
+	if p.at != len(text) {
+		destroy_selection(&nodes)
+		return nil, false
+	}
+	return nodes, true
 }
 
 @(private)
@@ -133,7 +156,7 @@ project :: proc(w: ^Writer, node: strict.Node, fields: []Selection_Node, a: mem.
 		quoted(w, field.key)
 		byte(w, ':')
 		child, _ := strict.member(node, field.field)
-		if !project(w, child, field.children, a) do return false
+		if !project(w, child, field.children[:], a) do return false
 	}
 	byte(w, '}')
 	return !w.full

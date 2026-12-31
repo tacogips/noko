@@ -145,8 +145,9 @@ parse_document :: proc(text, variables: string, tier: spec.Role, a: mem.Allocato
 		object := len(spec.model_fields(kind)) != 0 || strings.has_suffix(kind, "Connection")
 		if take(&g.p, '{') {
 			if !object do return {}, .Invalid
-			_, parsed := selected(&g.p, row.model, 2, true)
+			fields, parsed := selected(&g.p, row.model, 2, true)
 			if !parsed do return {}, .Invalid
+			destroy_selection(&fields)
 			args.select = spec.Selection(text[start:g.p.at])
 		} else if object {
 			return {}, .Invalid
@@ -272,12 +273,16 @@ graph_value :: proc(g: ^Graph_Parser, depth: int, vars: bool) -> (strict.Node, b
 // Validate the whole batch before callers acquire grants or open any account.
 preflight :: proc(cmd: Command, a: mem.Allocator) -> bool {
 	body, body_error := make([]u8, spec.MAX_DOCUMENT, a)
+	if body_error != nil do return false
+	defer delete(body, a)
 	target, target_error := make([]u8, effects.MAX_TARGET, a)
-	if body_error != nil || target_error != nil do return false
+	if target_error != nil do return false
+	defer delete(target, a)
 	_, wire := build_wire(cmd.id, cmd.operands, target, body, a)
 	if !wire do return false
 	args, _ := spec.unpack(cmd.operands)
-	_, valid := selection(args.select, spec.get(cmd.id), a)
+	fields, valid := selection(args.select, spec.get(cmd.id), a)
+	destroy_selection(&fields)
 	return valid
 }
 

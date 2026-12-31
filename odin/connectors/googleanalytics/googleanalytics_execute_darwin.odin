@@ -58,7 +58,7 @@ Work :: struct {
 	access: effects.Access,
 	wire: effects.Wire,
 	phase: [1]effects.Phase,
-	selection: []Selection_Node,
+	selection: [dynamic]Selection_Node,
 	output: []u8,
 	written: int,
 	scratch: mem.Allocator,
@@ -136,6 +136,7 @@ bind :: proc(w: ^Work, host: ^Host, cmd: Command, target: string, request_size: 
 
 @(private)
 release :: proc(w: ^Work) {
+	destroy_selection(&w.selection)
 	social.lease_destroy(&w.lease)
 	social.binding_destroy(&w.binding)
 }
@@ -245,7 +246,7 @@ decode_page :: proc(user: rawptr, reply: ^effects.Response, a: mem.Allocator) ->
 @(private)
 render_page :: proc(w: ^Work, node: strict.Node, a: mem.Allocator) -> (effects.Page, bool) {
 	out := Writer{bytes = w.output}
-	if !project(&out, node, w.selection, a) do return {}, false
+	if !project(&out, node, w.selection[:], a) do return {}, false
 	byte(&out, '\n')
 	if out.full do return {}, false
 	w.written = out.n
@@ -298,8 +299,10 @@ prepare :: proc(w: ^Work, host: ^Host, cmd: Command, a: mem.Allocator) -> (effec
 	target := policy_target(row, args)
 	if row.field == "gtmLookupContainer" && strings.contains(wire.target, "?") do target = wire.target
 	fields, projected := selection(args.select, row, a)
-	if !projected || !bind(w, host, cmd, target, len(wire.body), a) do return {}, false
-	w.wire, w.selection = wire, fields
+	if !projected do return {}, false
+	w.selection = fields
+	if !bind(w, host, cmd, target, len(wire.body), a) do return {}, false
+	w.wire = wire
 	if row.effect == .Read do return {}, setup_report(w)
 	frame, ok := effects.wire_digest(&wire)
 	if !ok do return {}, false
