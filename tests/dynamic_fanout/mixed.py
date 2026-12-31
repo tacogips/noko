@@ -39,7 +39,7 @@ fi
 
 
 class Fixture:
-    def __init__(self, helper, binary, scratch):
+    def __init__(self, helper, binary, scratch, plugin_worker=PLUGIN_WORKER):
         self.df = helper
         self.home = helper.cs.Home(binary, scratch, "mixed")
         h = self.home
@@ -49,7 +49,7 @@ class Fixture:
         self.user = h.root / "home"
         self.worker = HERE / "mixed_worker.py"
         self.plugin_events = plugins.store_of(self.user) / "state" / "mixed-fixture"
-        plugins.install(self.user, "mixed-fixture", PLUGIN_WORKER)
+        plugins.install(self.user, "mixed-fixture", plugin_worker)
         record, = plugins.records_of(plugins.store_of(self.user))
         child = {
             "format": "noko-plan-2", "id": "offline", "entryStepId": "seed",
