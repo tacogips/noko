@@ -1,10 +1,12 @@
 """Launcher and evidence for synthetic direct Private_Copy Case 1."""
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import errno
 import fcntl
 import os
+import re
 from pathlib import Path
 import secrets
 import select
@@ -14,6 +16,7 @@ import stat
 import struct
 import sys
 import time
+from types import MappingProxyType
 
 import private_copy_oracle as oracle
 import test_offline_source_readers as seed
@@ -25,6 +28,7 @@ ReaderError = oracle.ReaderError
 digest = seed.digest
 blob = seed.text
 LOG_CAP = 16 << 20
+EXCHANGE_NS = 5_000_000_000
 TIMEOUT_NS = 120_000_000_000
 DELAY_SECONDS = 0.1
 SENTINELS = ((b"sentinel", b"keep"),)
@@ -34,9 +38,19 @@ COMPLETE = b"\x01\0\0"
 ERRORS = ("None", "Invalid", "Bounds", "Allocation", "Version", "Metadata", "Icon", "Image",
           "Record", "Pin", "Membership", "Identity", "Stale", "Busy", "Authority",
           "Recovery_Required", "Unsupported", "IO", "Cancelled", "Timeout")
-NATIVE_CALLS = ("owner_open", "read_build_argv", "read_source_recheck", "copy", "walk",
-                "contain", "owner_close")
-DIRECT_RETURNS = ("read_build_argv", "read_source_recheck", "copy", "walk")
+WORKER_CALLS = (
+    "", "Baseline_Decode", "Workspace_Open", "Store_Open", "Bind", "Build_Inventory",
+    "Release_Inventory", "Baseline_Equal", "Encode_Original", "Encode_Observed",
+    "Inventory_Bytes", "Inventory_Ack", "Inspect_Staged", "Workspace_Close", "Store_Close",
+    "Inspect_Ack", "Open_Decode", "Parse", "Decide", "Project", "Expected", "Bind_Projection",
+    "Walk_Open", "Consume", "Read", "Baseline_Matches", "Continuity", "Copy", "Walk",
+    "Contain", "Walk_Close", "Descriptor_Close", "Current", "Containment", "Direct_Current",
+    "Source_Observe", "Disk_Observe", "Files_Stable", "Walk_Observe",
+)
+STEP_NAMES = {0: None, **{value: name for name, value in STEPS.items()}}
+DECISION_CALLS = (5, 6, 12)
+DECISIONS = ("Allow", "Malformed", "Mismatch", "Stale", "Busy", "Unauthorized", "Recovery_Required")
+REPORT_RETURNS = ((22, 1), (24, 1), (24, 2), (27, 1), (28, 1), (29, 1), (30, 1))
 # Report bits attest separately to distinct immutable reads, continuity,
 # disjoint walk buffers, empty later evidence, and worker descriptor census.
 REPORT_FLAGS = 0x1f
@@ -135,6 +149,8 @@ class OwnedTree:
         self.parent_fd = parent_fd
         self.entries = []
         self.parents = {}
+        self.fenced = set()
+        self.fenced_branch = None
 
     def mkdir(self, parent, leaf, mode=0o700):
         os.mkdir(leaf, 0o700, dir_fd=parent)
@@ -165,10 +181,18 @@ class OwnedTree:
         finally:
             os.close(fd)
 
+    def fence(self, fd):
+        self.fenced_branch = fd
+        while fd != self.parent_fd:
+            self.fenced.add(fd)
+            fd = self.parents[fd][0]
+
     def cleanup(self):
         failures = []
         for parent, leaf, identity, directory, fd in reversed(self.entries):
             try:
+                if fd in self.fenced or parent == self.fenced_branch:
+                    continue
                 ancestor = parent
                 while ancestor != self.parent_fd:
                     owner, name, expected = self.parents[ancestor]
@@ -472,6 +496,14 @@ class Projection:
     def issue(self, inputs):
         # Only after the separately checked inventory and inspected rows.
         base = inputs.baseline
+        need(0 < len(self.request) <= 524288 and 0 < len(self.policy) <= 262144,
+             "request or policy cap")
+        roots = (*[anchor.root for anchor in base.roots], inputs.parent.anchor.root)
+        need(self.request[:9] == b"NOKOIMR1\x01"
+             and self.request[57:65] == struct.pack(">Q", self.request_deadline)
+             and self.request[65:] == _request_tail(inputs, roots, self.policy_pin)
+             and digest(self.request) == self.request_pin and digest(self.policy) == self.policy_pin,
+             "final request or policy binding")
         grant = (b"\x01\x01" + self.request[9:41] + self.nonce + self.request[41:57] + bytes(16)
                  + self.request_pin + self.policy_pin + bytes(32)
                  + _id(base.roots[0].root.id) + _id(base.roots[1].root.id)
@@ -482,7 +514,8 @@ class Projection:
                       + digest(b"".join(word + b"\0" for word in self.words))
                       + grant + blob(self.request) + blob(self.policy))
         body = blob(open_bytes) + self.request_pin + self.policy_pin + b"".join(map(blob, self.words))
-        need(len(open_bytes) <= 1048576 and len(body) == self.size <= oracle.PROJECTED_LIMIT,
+        need(0 < len(open_bytes) <= 1048576
+             and len(body) == self.size == len(open_bytes) + 385 <= 1048961,
              "projected input size")
         return grant, body
 
@@ -507,7 +540,7 @@ def _projection(inputs, attempt, private):
     grant_deadline = request_deadline - 1_000_000_000
     request = (b"NOKOIMR1\x01" + caller + run + attempt + struct.pack(">Q", request_deadline)
                + _request_tail(inputs, roots, policy_pin))
-    need(len(request) <= 524288, "request cap")
+    need(0 < len(request) <= 524288 and 0 < len(policy) <= 262144, "request or policy cap")
     request_pin = digest(request)
     pin_word = lambda pin: pin.generation.hex().encode() + b":" + pin.digest.hex().encode()
     words = (b"produce", b"--build", pin_word(base.build_pin), b"--bundle", pin_word(base.bundle_pin),
@@ -522,35 +555,104 @@ def _projection(inputs, attempt, private):
 
 
 @dataclass(frozen=True)
+class Record:
+    code: int
+    phase: int
+    step: int
+    ordinal: int
+
+
+@dataclass(frozen=True)
 class Exchange:
     kind: int
     call: str
     step: str | None = None
     view: int | None = None
     index: int | None = None
+    batch: tuple[Record, ...] = ()
+
+
+def _part_count(total):
+    need(type(total) is int and 0 < total <= 1048961, "projected total")
+    return (total + 262143) // 262144
+
+
+def _part_reply(body, offset, request):
+    need(request == struct.pack(">I", offset), "projected request offset")
+    _part_count(len(body))
+    need(0 <= offset < len(body) and offset % 262144 == 0, "projected reply offset")
+    return struct.pack(">II", len(body), offset) + body[offset:offset + 262144]
 
 
 def _plan(parts):
-    need(1 <= parts <= 5, "projected part count")
+    need(type(parts) is int and 1 <= parts <= 5, "projected part count")
     plan = [Exchange(1, "inspect_inputs"), Exchange(2, "inventory_compare"),
             Exchange(2, "inspect_staged_compare")]
     plan.extend([Exchange(3, "projected_inputs")] * parts)
-    plan.append(Exchange(4, "consume", "Produce_Grant"))
-    for view, step in ((1, "Build_Argv"), (2, "Source_Recheck")):
-        plan.extend([Exchange(5, "current", step)] * 6)
-        plan.append(Exchange(5, "direct_current", step))
-        plan.append(Exchange(6, "read_observation", step, view))
-        plan.extend(Exchange(7, "member_bytes", step, view, index) for index in FILE_SLOTS)
-    plan.extend([Exchange(5, "current", "Private_Copy")] * 152)
-    plan.append(Exchange(5, "direct_current", "Private_Copy"))
-    plan.append(Exchange(6, "disk_observation", "Private_Copy"))
-    plan.extend([Exchange(5, "current", "Private_Copy")] * 39)
-    plan.append(Exchange(5, "direct_current", "Private_Copy"))
-    plan.append(Exchange(6, "walk_observation", "Private_Copy", 3))
-    plan.extend(Exchange(7, "member_bytes", "Private_Copy", 3, index) for index in FILE_SLOTS)
-    plan.extend([Exchange(8, "containment_permission", "Private_Copy")] * 33)
-    plan.append(Exchange(9, "final_result"))
-    need(len(plan) == 249 + parts + 15, "case 1 plan pair count")
+    ordinals = [0] * len(WORKER_CALLS)
+    active = {}
+    batch = []
+
+    def enter(code, step):
+        ordinals[code] += 1
+        record = Record(code, 0, step, ordinals[code])
+        active[code] = record
+        batch.append(record)
+
+    def leave(code):
+        record = active.pop(code)
+        batch.append(Record(code, 1, record.step, record.ordinal))
+
+    def pair(code, step):
+        enter(code, step)
+        leave(code)
+
+    def exchange(kind, name, step):
+        plan.append(Exchange(kind, name, STEP_NAMES[step], batch=tuple(batch)))
+        batch.clear()
+
+    for code in range(1, 23):
+        pair(code, 0)
+    enter(23, 1)
+    exchange(4, "consume", 1)
+    leave(23)
+    for step, code, samples, view in ((2, 24, 6, 1), (7, 24, 6, 2),
+                                      (8, 27, 152, None), (8, 28, 39, 3)):
+        if code == 28:
+            pair(36, step)
+        enter(code, step)
+        for _ in range(samples):
+            enter(32, step)
+            exchange(5, "current", step)
+            leave(32)
+        leave(code)
+        enter(34, step)
+        exchange(5, "direct_current", step)
+        leave(34)
+        if view in (1, 2):
+            enter(35, step)
+            pair(25, step)
+            leave(35)
+            if view == 2:
+                pair(26, step)
+        name = {1: "read_observation", 2: "read_observation", None: "disk_observation",
+                3: "walk_observation"}[view]
+        plan.append(Exchange(6, name, STEP_NAMES[step], view))
+        if view is not None:
+            plan.extend(Exchange(7, "member_bytes", STEP_NAMES[step], view, i) for i in FILE_SLOTS)
+    pair(37, 8)
+    pair(38, 8)
+    enter(29, 8)
+    for _ in range(33):
+        enter(33, 8)
+        exchange(8, "containment_permission", 8)
+        leave(33)
+    leave(29)
+    pair(30, 8)
+    for _ in range(3):
+        pair(31, 8)
+    exchange(9, "final_result", 0)
+    need(not active and len(plan) == 264 + parts and sum(ordinals) == 280, "case 1 plan shape")
     return tuple(plan)
 
 
@@ -559,34 +661,76 @@ def _outcome(raw):
     status, primary, cleanup = raw
     need(1 <= status <= 4 and primary < len(ERRORS) and cleanup < len(ERRORS),
          "outcome enum")
-    need(status != 1 or primary == cleanup == 0, "complete outcome errors")
+    need((status == 1 and primary == cleanup == 0)
+         or (status in (2, 3) and primary != 0 and cleanup == 0)
+         or (status == 4 and (primary != 0 or cleanup != 0)), "inconsistent outcome errors")
     return dict(status=("Complete", "Refused", "Failed", "Unknown")[status - 1],
                 primary=ERRORS[primary], cleanup=ERRORS[cleanup])
+
+
+def _record_result(record, raw):
+    if not record.phase:
+        need(raw == bytes(3), "entry result")
+        return None
+    if record.code in DECISION_CALLS:
+        decision, primary, cleanup = raw
+        need(1 <= decision <= len(DECISIONS) and primary < len(ERRORS)
+             and cleanup < len(ERRORS), "decision enum")
+        return dict(status=DECISIONS[decision - 1], primary=ERRORS[primary], cleanup=ERRORS[cleanup])
+    return _outcome(raw)
 
 
 def _event(call, phase, step, ordinal, result=None):
     return dict(call=call, phase=phase, step=step, ordinal=ordinal, result=result)
 
 
+def _worker_event(record, result):
+    return _event(WORKER_CALLS[record.code], "return" if record.phase else "entry",
+                  STEP_NAMES[record.step], record.ordinal, result)
+
+
 def _planned_events(plan):
     events = []
-    direct = iter(DIRECT_RETURNS)
     for ordinal, exchange in enumerate(plan, 1):
+        for record in exchange.batch:
+            result = (_record_result(record, COMPLETE)
+                      if record.phase else None)
+            events.append(_worker_event(record, result))
         events.append(_event(exchange.call, "entry", exchange.step, ordinal))
-        if exchange.kind == 4:
-            events.extend(_result_events("owner_open", exchange.step, ordinal, _outcome(COMPLETE)))
-        if exchange.call == "direct_current":
-            events.extend(_result_events(next(direct), exchange.step, ordinal, _outcome(COMPLETE)))
-        if exchange.kind == 9:
-            for call in NATIVE_CALLS[-2:]:
-                events.extend(_result_events(call, None, ordinal, _outcome(COMPLETE)))
         result = _outcome(COMPLETE) if exchange.kind in (4, 5, 8, 9) else None
         events.append(_event(exchange.call, "return", exchange.step, ordinal, result))
     return tuple(events)
 
 
-def _result_events(call, step, ordinal, result):
-    return (_event(call, "entry", step, ordinal), _event(call, "return", step, ordinal, result))
+def _batch_record(body, offset):
+    need(len(body) - offset >= 11, "worker record width")
+    code, phase, step, ordinal, status, primary, cleanup, publication = struct.unpack_from(
+        ">BBBIBBBB", body, offset)
+    need(0 < code < len(WORKER_CALLS) and phase in (0, 1) and step in STEP_NAMES,
+         "worker record tag")
+    end = offset + 11
+    extension = None
+    if phase and code in (32, 34):
+        need(len(body) - end >= 19, "current return extension width")
+        after, now = struct.unpack_from(">QQ", body, end)
+        extension = (after, now, body[end + 16:end + 19])
+        end += 19
+    return end, Record(code, phase, step, ordinal), bytes((status, primary, cleanup)), publication, extension
+
+
+@dataclass
+class CurrentCut:
+    record: Record
+    sequence: int
+    grant: bytes
+    before: int
+    high_water: int
+    previous: int
+    sample: dict
+    now: int | None = None
+    second: int | None = None
+    owner_result: bytes | None = None
+    written: bool = False
 
 
 def _trace(prefix):
@@ -656,34 +800,58 @@ class Log:
     output: object
     size: int = 0
     overflow: bool = False
+    error: bool = False
 
     def drain(self):
         try:
             data = os.read(self.fd, 65536)
-        except BlockingIOError:
+        except (BlockingIOError, InterruptedError):
             return False
         if not data:
             return True
         available = LOG_CAP - self.size
         self.overflow |= len(data) > available
         kept = data[:available]
-        _write_all(self.output.fileno(), kept)
-        self.size += len(kept)
+        if not self.error:
+            try:
+                _write_all(self.output.fileno(), kept)
+                self.size += len(kept)
+            except (OSError, ReaderError):
+                self.error = True
         return False
+
+
+def _single_success(stdout, stderr, status):
+    need(status == 0, "driver exit status")
+    need(all(not stream or stream.endswith(b"\n") for stream in (stdout, stderr)),
+         "incomplete driver log line")
+    clean = re.sub(rb"\x1b\[[0-9;]*m", b"", stdout + b"\n" + stderr).replace(b"\r\n", b"\n")
+    duration = rb"(?:[0-9]+(?:\.[0-9]+)?(?:ns|\xc2\xb5s|ms|s|m|h))+"
+    report = rb"Finished 1 test in " + duration + rb"\. The test was successful\."
+    need(len(re.findall(rb"Finished [0-9]+ test", clean)) == 1
+         and any(re.fullmatch(report, line) for line in clean.splitlines()), "driver test selection or report")
+    need(not re.search(rb"Memory failure|\+\+\+ (?:leak|bad free)|\b[0-9]+ tests? failed\.|"
+                       rb"\bAll tests failed\.|\bThe test failed\.|"
+                       rb"\btests? (?:was|were) left undone|^ - (?:\w+\.)+\w+(?:[ \t]|$)",
+                       clean, re.M), "driver failure or bad memory report")
 
 
 class Driver:
     def __init__(self, endpoint, logs, deadline, command):
         self.endpoint = endpoint
         self.logs = {log.fd: log for log in logs}
-        self.deadline = deadline
+        self.deadline = self.cutoff = deadline
         self.command = command
         self.pid = None
         self.exit = None
+        self.stopping = False
+
+    def begin_exchange(self):
+        self.cutoff = min(self.deadline, clock_ns() + EXCHANGE_NS)
 
     def _io_ready(self, mask, deadline=None, *, strict=True):
         if deadline is None:
-            deadline = self.deadline
+            deadline = self.cutoff
         poll = select.poll()
         for fd in self.logs:
             poll.register(fd, select.POLLIN)
@@ -692,14 +860,18 @@ class Driver:
         while True:
             left = deadline - clock_ns()
             need(left > 0, "driver deadline")
-            ready = poll.poll(min((left + 999_999) // 1_000_000, 50))
+            try:
+                ready = poll.poll(min(left // 1_000_000, 20))
+            except InterruptedError:
+                continue
+            need(clock_ns() < deadline, "driver deadline")
             for fd, flags in ready:
                 if fd in self.logs:
                     log = self.logs[fd]
                     if log.drain():
                         del self.logs[fd]
                         poll.unregister(fd)
-                    need(not strict or not log.overflow, "driver log overflow")
+                    need(not strict or not (log.overflow or log.error), "driver log overflow or write failure")
                 elif fd == self.endpoint.fileno():
                     need(not flags & select.POLLNVAL, "driver socket descriptor")
             if not mask or any(fd == self.endpoint.fileno() for fd, _ in ready):
@@ -710,16 +882,17 @@ class Driver:
             self._io_ready(select.POLLIN)
             try:
                 data, ancillary, flags, _ = self.endpoint.recvmsg(size, socket.CMSG_SPACE(4 * 16))
-            except BlockingIOError:
+            except (BlockingIOError, InterruptedError):
                 continue
-            # Python gives custody of received rights to the receiver even on a bad frame.
-            for level, kind, control in ancillary:
-                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                    with ExitStack() as rights:
+            # Python has custody of received rights even on a bad frame.
+            with ExitStack() as rights:
+                for level, kind, control in ancillary:
+                    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                         for (fd,) in struct.iter_unpack("=i", control[:len(control) // 4 * 4]):
                             rights.callback(os.close, fd)
-            need(not ancillary and not flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC),
-                 "driver ancillary data or truncation")
+                need(not ancillary and not flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC),
+                     "driver ancillary data or truncation")
+            need(clock_ns() < self.cutoff, "driver read cutoff")
             return data
 
     def write(self, data):
@@ -728,14 +901,22 @@ class Driver:
             self._io_ready(select.POLLOUT)
             try:
                 count = self.endpoint.send(pending)
-            except BlockingIOError:
+            except (BlockingIOError, InterruptedError):
                 continue
             need(count > 0, "driver socket write progress")
             pending = pending[count:]
 
+    def check_cutoff(self):
+        need(clock_ns() < self.cutoff, "driver write cutoff")
+
     def _collect(self, options):
         if self.pid is not None:
-            pid, status = os.waitpid(self.pid, options)
+            while True:
+                try:
+                    pid, status = os.waitpid(self.pid, options)
+                    break
+                except InterruptedError:
+                    continue
             if pid:
                 self.pid = None
                 self.exit = os.waitstatus_to_exitcode(status)
@@ -745,23 +926,27 @@ class Driver:
         while self.pid is not None or self.logs:
             self._collect(os.WNOHANG)
             if self.pid is not None or self.logs:
-                self._io_ready(0)
+                self._io_ready(0, self.deadline)
 
     def stop(self):
-        if self.pid is not None:
-            try:
-                self.endpoint.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                os.kill(self.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            finally:
-                self._collect(0)
+        if self.stopping:
+            return
+        self.stopping = True
         until = clock_ns() + 2_000_000_000
-        while self.logs:
-            self._io_ready(0, until, strict=False)
+        try:
+            if self.pid is not None:
+                try:
+                    self.endpoint.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            while self.logs:
+                self._io_ready(0, until, strict=False)
+        finally:
+            self._collect(0)
 
 
 def _assert_no_inheritable():
@@ -778,7 +963,13 @@ def _assert_no_inheritable():
 
 
 @contextmanager
-def _driver(driver, driver_fd, inputs, deadline, command, base_fd, logs_leaf):
+def _driver(driver, driver_fd, inputs, deadline, command, base_fd, logs_leaf, evidence):
+    def emergency_stop(control):
+        try:
+            control.stop()
+        except (Exception, KeyboardInterrupt) as exc:
+            _append_failure(evidence, exc, "emergency child teardown")
+
     with ExitStack() as stack:
         log_dir = os.open(logs_leaf, oracle.OPEN_DIR, dir_fd=base_fd)
         stack.callback(os.close, log_dir)
@@ -790,9 +981,9 @@ def _driver(driver, driver_fd, inputs, deadline, command, base_fd, logs_leaf):
             endpoint.setblocking(False)
             endpoint.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_NOSIGPIPE", 0x1022), 1)
             for leaf in (b"stdout.log", b"stderr.log"):
-                logfd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                logfd = os.open(leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                                 0o600, dir_fd=log_dir)
-                output = stack.enter_context(os.fdopen(logfd, "wb", buffering=0))
+                output = stack.enter_context(os.fdopen(logfd, "r+b", buffering=0))
                 read_fd, write_fd = os.pipe()
                 stack.callback(os.close, read_fd)
                 spawn.callback(os.close, write_fd)
@@ -810,26 +1001,46 @@ def _driver(driver, driver_fd, inputs, deadline, command, base_fd, logs_leaf):
                 actions.append((os.POSIX_SPAWN_CLOSE, copy))
             control = Driver(endpoint, logs, deadline, command)
             # Register cleanup before spawn so even a failing post-spawn close reaps.
-            stack.callback(control.stop)
+            stack.callback(emergency_stop, control)
             _assert_no_inheritable()
             info = os.fstat(driver_fd)
             need(files.stable(driver.lstat()) == files.stable(info), "driver changed before spawn")
+            need(clock_ns() < deadline, "driver spawn deadline")
             control.pid = os.posix_spawn(str(driver), command["argv"], inputs.env, file_actions=actions)
         try:
             yield control
             need(control.pid is None and not control.logs, "driver wait and log EOF")
         finally:
+            emergency_stop(control)
+            complete = not control.logs and control.pid is None
+            for log in logs:
+                try:
+                    os.fsync(log.output.fileno())
+                    need(not (log.overflow or log.error), "incomplete driver log")
+                except (Exception, KeyboardInterrupt) as exc:
+                    complete = False
+                    _append_failure(evidence, exc, "driver log sync")
             try:
-                control.stop()
+                if complete and control.exit == 0:
+                    texts = []
+                    for log in logs:
+                        log.output.seek(0)
+                        texts.append(oracle.read_exact(log.output.read, log.size))
+                    _single_success(*texts, control.exit)
+            except (Exception, KeyboardInterrupt) as exc:
+                _append_failure(evidence, exc, "driver runner report")
             finally:
                 for log in logs:
-                    os.fsync(log.output.fileno())
-                    log.output.close()
-            command["complete"] = not control.logs and all(not log.overflow for log in logs)
+                    try:
+                        log.output.close()
+                    except (Exception, KeyboardInterrupt) as exc:
+                        complete = False
+                        _append_failure(evidence, exc, "driver log close")
+            command["complete"] = complete
 
 
 class Session:
-    def __init__(self, driver, inputs, projection, plan, attempt, evidence):
+    def __init__(self, driver, inputs, projection, plan, transcript, attempt, evidence):
         self.driver = driver
         self.inputs = inputs
         self.projection = projection
@@ -837,49 +1048,148 @@ class Session:
         self.attempt = attempt
         self.evidence = evidence
         self.actual = evidence["actual"]
-        self.transcript = oracle.Transcript(attempt, CASE_ONE.id, (entry.kind for entry in plan),
-                                            _planned_events(plan))
+        self.transcript = transcript
         self.binding = oracle.binding(attempt, CASE_ONE.id)
-        self.at = 0
-        self.previous = 0
+        self.at = self.previous = self.high_water = 0
+        self.control = self.data = self.parts = self.containment = 0
         self.grant = None
         self.first_copy = None
         self.copy_compared = False
-        self.native = []
+        self.spent = False
+        self.poisoned = False
+        self.returns = {}
+        self.records = []
+        self.cuts = []
+        self.pending_current = None
+        self.report = None
+        self.first_primary = self.first_cleanup = None
 
     def event(self, call, phase, step, result=None):
         actual = _event(call, phase, step, self.at + 1, result)
         self.actual["prefix"].append(actual)
         self.transcript.event(actual)
 
+    def _retain_return(self, record, raw, result):
+        key = record.code, record.ordinal
+        self.returns.setdefault(key, raw)
+        if self.first_primary is None and result["primary"] != "None":
+            self.first_primary = (key, result["primary"])
+        if self.first_cleanup is None and result["cleanup"] != "None":
+            self.first_cleanup = (key, result["cleanup"])
+        if key in REPORT_RETURNS:
+            if record.code in (28, 29, 30):
+                field = {28: "outcome", 29: "containment", 30: "close"}[record.code]
+                if self.actual[field] is None:
+                    self.actual[field] = dict(result)
+            if raw == COMPLETE and record.code in (24, 27, 28):
+                self.actual["last"] = STEP_NAMES[record.step]
+
+    def _delivery(self, record, raw, extension):
+        cut = self.pending_current
+        need(cut is not None and cut.written
+             and record == Record(cut.record.code, 1, cut.record.step, cut.record.ordinal)
+             and cut.sequence < self.at + 1, "current return without request")
+        after, echoed, owner_result = extension
+        sample = cut.sample
+        sample["after"] = str(after)
+        delivered = _outcome(raw)
+        sample["deliveredResult"] = delivered
+        if raw != COMPLETE:
+            # The worker contract validates empty grant and zero time on veto.
+            sample.update(deliveredGrant="", deliveredNow="0")
+        need(echoed == cut.now and owner_result == cut.owner_result,
+             "current owner echo")
+        oracle.check_current(cut.before, echoed, after, cut.previous,
+                             self.projection.grant_deadline, self.projection.request_deadline)
+        need(cut.high_water <= cut.before and cut.second <= after, "native after clock cut")
+        self.high_water = max(self.high_water, after)
+        if raw == COMPLETE:
+            # Compact success represents actual operands checked by the worker.
+            sample.update(deliveredGrant=digest(cut.grant).hex(), deliveredNow=str(echoed))
+        self.pending_current = None
+
+    def _batch(self, body, expected):
+        need(body and 1 <= body[0] <= 64, "worker batch count")
+        failure = None if body[0] == len(expected) else ReaderError("worker batch schedule count")
+        offset = 1
+        for index in range(body[0]):
+            try:
+                offset, record, raw, publication, extension = _batch_record(body, offset)
+            except ReaderError as exc:
+                failure = failure or exc
+                break
+            self.records.append((record, raw, publication, extension))
+            try:
+                result = _record_result(record, raw)
+                actual = _worker_event(record, result)
+                self.actual["prefix"].append(actual)
+                if record.phase:
+                    self._retain_return(record, raw, result)
+                if failure is not None:
+                    continue
+
+                if extension is not None and record == expected[index] and raw != COMPLETE:
+                    self._delivery(record, raw, extension)
+
+                def check_record():
+                    need(record == expected[index], "worker record schedule")
+                    if extension is not None:
+                        self._delivery(record, raw, extension)
+                    need(publication == int(record.phase and record.code in DECISION_CALLS),
+                         "worker publication")
+                    if record.phase:
+                        need(raw == COMPLETE, "worker return refused")
+
+                self.transcript.event(actual, prefix_check=check_record)
+            except ReaderError as exc:
+                if failure is None:
+                    failure = exc
+                    self.actual["guard"] = WORKER_CALLS[record.code]
+        if failure is not None:
+            self.actual["guard"] = self.actual["guard"] or "worker_batch"
+            raise failure
+        return body[offset:]
+
     def request(self, validate):
+        need(not self.poisoned, "failed fixture session")
         entry = self.plan[self.at]
 
         def received(body):
+            try:
+                if entry.batch:
+                    body = self._batch(body, entry.batch)
+            except ReaderError:
+                self.actual["prefix"].append(_event(entry.call, "entry", entry.step, self.at + 1))
+                raise
             self.event(entry.call, "entry", entry.step)
             validate(body)
 
-        self.transcript.request(self.driver.read, entry.kind, received)
-        return entry
+        try:
+            self.driver.begin_exchange()
+            self.control += entry.kind != 7
+            self.data += entry.kind == 7
+            self.transcript.request(self.driver.read, entry.kind, received)
+        except (Exception, KeyboardInterrupt):
+            self.poisoned = True
+            self.actual["guard"] = self.actual["guard"] or entry.call
+            raise
 
     def reply(self, payload=b"", result=None):
+        need(not self.poisoned, "failed fixture session")
         entry = self.plan[self.at]
         frame = oracle.Frame(self.at + 1, entry.kind, self.binding + payload)
-        self.transcript.reply(frame, lambda body: need(body == payload, "fixture reply body"))
-        self.driver.write(oracle.encode_frame(frame))
-        self.event(entry.call, "return", entry.step, result)
+        try:
+            self.transcript.reply(frame, lambda body: need(body == payload, "fixture reply body"))
+            self.driver.write(oracle.encode_frame(frame))
+            if entry.kind == 5:
+                self.pending_current.written = True
+            self.event(entry.call, "return", entry.step, result)
+            self.driver.check_cutoff()
+        except (Exception, KeyboardInterrupt):
+            self.poisoned = True
+            self.actual["guard"] = self.actual["guard"] or entry.call
+            raise
         self.at += 1
-
-    def native_result(self, raw, step):
-        result = _outcome(raw)
-        call = NATIVE_CALLS[len(self.native)]
-        self.native.append(result)
-        if result != _outcome(COMPLETE):
-            self.actual["guard"] = call
-            self.actual["outcome"] = result
-        for actual in _result_events(call, step, self.at + 1, result):
-            self.actual["prefix"].append(actual)
-            self.transcript.event(actual)
 
     @staticmethod
     def exact(expected):
@@ -911,49 +1221,83 @@ class Session:
             _original_nodes(self.evidence, label, baseline)
             _parent_nodes(self.evidence, label, parent)
 
-    def current(self, entry):
-        result = _outcome(COMPLETE)
-        sample = dict(event=None, owner="fixture", custody="unavailable",
-                      before=None, now=None, after=None, grant=None,
-                      grantDeadline=str(self.projection.grant_deadline),
-                      requestDeadline=str(self.projection.request_deadline),
-                      ownerResult=_outcome(b"\x02\x0e\0"), deliveredGrant=None,
-                      deliveredNow=None, deliveredResult=None)
+    def consume(self):
+        boundary = bytes([STEPS["Produce_Grant"]]) + self.projection.channel + self.projection.child + self.grant
 
+        def validate(raw):
+            self.exact(boundary)(raw)
+            need(self.returns.get((22, 1)) == COMPLETE, "consume before owner open return")
+            self.current_custody(deep=True)
+            oracle.check_contained(self.inputs.baseline, self.inputs.parent)
+            now = clock_ns()
+            need(0 < now < self.projection.grant_deadline <= self.projection.request_deadline
+                 and not self.spent, "consume custody or deadline")
+            self.high_water = now
+            self.spent = True
+            self.actual["consumed"] = 1
+
+        self.request(validate)
+        self.reply(boundary + COMPLETE, _outcome(COMPLETE))
+
+    def containment_permission(self):
+        boundary = bytes([STEPS["Private_Copy"]]) + self.grant
+
+        def validate(raw):
+            self.exact(boundary)(raw)
+            need(self.spent and self.pending_current is None, "containment without consumed boundary")
+            self.current_custody(label=f"containment:{self.at + 1}")
+            now = clock_ns()
+            need(0 < now and self.high_water <= now < self.projection.grant_deadline
+                 <= self.projection.request_deadline, "containment deadline or rollback")
+            self.high_water = now
+
+        self.request(validate)
+        self.reply(boundary + COMPLETE, _outcome(COMPLETE))
+        self.containment += 1
+
+    def current(self, entry):
         def validate(body):
-            sample["event"] = len(self.actual["prefix"]) - 1
+            boundary = bytes([STEPS[entry.step]]) + self.grant
+            need(len(body) == 264, "current body width")
+            record = entry.batch[-1]
+            before = struct.unpack_from(">Q", body, 256)[0]
+            observed_grant = body[1:256]
+            sample = dict(event=len(self.actual["prefix"]) - 2, owner="fixture", custody="unavailable",
+                          before=str(before), now=None, after=None, grant=digest(observed_grant).hex(),
+                          grantDeadline=str(self.projection.grant_deadline),
+                          requestDeadline=str(self.projection.request_deadline),
+                          ownerResult=_outcome(b"\x02\x0e\0"), deliveredGrant=None,
+                          deliveredNow=None, deliveredResult=None)
+            cut = CurrentCut(record, self.at + 1, observed_grant, before,
+                             self.high_water, self.previous, sample)
+            self.cuts.append(cut)
             self.evidence["samples"].append(sample)
-            direct = entry.call == "direct_current"
-            need(len(body) == 9 + GRANT_SIZE + 3 * direct and body[0] == STEPS[entry.step]
-                 and body[9:9 + GRANT_SIZE] == self.grant, "current boundary or grant")
-            if direct:
-                self.native_result(body[-3:], entry.step)
-            need(self.actual["consumed"] == 1, "current before consume")
-            sample["grant"] = digest(body[9:9 + GRANT_SIZE]).hex()
-            before = struct.unpack_from(">Q", body, 1)[0]
-            sample["before"] = str(before)
+            need(body[:256] == boundary, "current boundary or grant")
+            need(self.spent and self.pending_current is None, "current before consume or return")
+            self.pending_current = cut
             try:
-                self.current_custody(label=f"{entry.call}:{self.at + 1}")
+                self.current_custody(label=f"{entry.call}:{cut.sequence}")
             except (ReaderError, OSError):
                 sample["custody"] = "failed"
                 raise
             sample["custody"] = "matched"
-            now = clock_ns()
-            after = clock_ns()
-            sample.update(now=str(now), after=str(after))
-            try:
-                oracle.check_current(before, now, after, self.previous,
-                                     self.projection.grant_deadline, self.projection.request_deadline)
-            except ReaderError:
-                if after >= self.projection.grant_deadline:
-                    sample["ownerResult"] = _outcome(b"\x02\x13\0")
-                raise
-            self.previous = now
+            cut.now = clock_ns()
+            sample["now"] = str(cut.now)
+            cut.second = clock_ns()
+            self.high_water = max(self.high_water, cut.now, cut.second)
+            if cut.second >= self.projection.grant_deadline:
+                sample["ownerResult"] = _outcome(b"\x02\x13\0")
+            need(cut.high_water <= before, "native before clock rollback")
+            oracle.check_current(before, cut.now, cut.second, cut.previous,
+                                 self.projection.grant_deadline, self.projection.request_deadline)
+            self.previous = cut.now
+            cut.owner_result = COMPLETE
+            sample["ownerResult"] = _outcome(cut.owner_result)
 
         self.request(validate)
-        sample["ownerResult"] = result
-        self.reply(COMPLETE + struct.pack(">Q", self.previous) + self.grant, result)
-        sample.update(deliveredGrant=sample["grant"], deliveredNow=sample["now"], deliveredResult=result)
+        cut = self.pending_current
+        self.reply(bytes([cut.record.step]) + cut.grant + struct.pack(">Q", cut.now)
+                   + cut.owner_result, _outcome(cut.owner_result))
 
     def _chunks(self, view):
         base = self.inputs.baseline
@@ -997,10 +1341,12 @@ class Session:
             nonlocal observed
             if entry.view == 3:
                 need(self.first_copy is not None, "walk before disk-only observation")
+                need(len(body) == 569, "walk observation width")
                 observed = oracle.decode_walk_header(body, chunks)
                 need((observed.root, observed.members) ==
                      (self.first_copy.root, base.bundle.members), "walk observation header")
             else:
+                need(len(body) == 799, "source observation width")
                 observed = oracle.decode_source_header(body, entry.view, chunks)
                 need((observed.build, observed.bundle, observed.revision, observed.target,
                       observed.description) == (base.build_pin, base.bundle_pin, base.reviewed.revision,
@@ -1024,25 +1370,57 @@ class Session:
         self.reply()
 
     def final(self, body):
-        # Only bounded native outcomes and counters. No payload bytes in logs.
-        need(len(body) == 48, "final result width")
-        outcomes = tuple(_outcome(body[i:i+3]) for i in range(0, 21, 3))
+        need(len(body) == 68, "final result width")
+        raw = tuple(body[i:i + 3] for i in range(0, 21, 3))
         consumed, traps, last, flags, bad_memory, before, after, leaked = struct.unpack_from(
             ">IIBBBIIQ", body, 21)
-        self.actual.update(outcome=outcomes[4], containment=outcomes[5], close=outcomes[6],
-                           consumed=consumed, traps=traps, last="Private_Copy" if last == 8 else None,
-                           laterEvidenceEmpty=bool(flags & 8))
-        need(bad_memory <= 1, "bad memory flag")
+        control, data, parts, containment, latch = struct.unpack_from(">IIIIB", body, 51)
+        self.report = (raw, consumed, traps, last, flags, bad_memory, before, after, leaked,
+                       body[48:51], control, data, parts, containment, latch)
         self.evidence.update(handlesBefore=before, handlesAfter=after, leakedBytes=str(leaked),
-                             badMemory=bool(bad_memory))
-        need(tuple(self.native) == outcomes[:5], "terminal outcome changed after raw return")
-        for i in (15, 18):
-            self.native_result(body[i:i + 3], None)
-        need((consumed, traps, last, flags, bad_memory, leaked) == (1, 0, 8, REPORT_FLAGS, 0, 0)
-             and before == after and before > 0 and self.copy_compared, "terminal result or resource counts")
+                             badMemory=bool(bad_memory) if bad_memory in (0, 1) else None)
+        need(bad_memory in (0, 1) and latch in (0, 1) and last in STEP_NAMES, "terminal enum")
+        outcomes = tuple(map(_outcome, raw))
+        completion = _outcome(body[48:51])
+        need(tuple(self.returns.get(key) for key in REPORT_RETURNS) == raw,
+             "terminal outcome changed after raw return")
+        need(all(result == _outcome(COMPLETE) for result in (*outcomes, completion)),
+             "terminal outcome or completion")
+        need(consumed == self.actual["consumed"] == latch == int(self.spent) == 1,
+             "terminal consume count or latch")
+        planned = Counter(record.code for entry in self.plan for record in entry.batch if not record.phase)
+        entered = Counter(record.code for record, _, _, _ in self.records if not record.phase)
+        returned = Counter(record.code for record, _, _, _ in self.records if record.phase)
+        self.actual["traps"] = sum((entered - planned).values())
+        need(traps == self.actual["traps"] == 0 and entered == returned == planned
+             and len(self.records) == 560 and STEP_NAMES[last] == self.actual["last"] and last == 8,
+             "terminal forward inventory")
+        need(flags == REPORT_FLAGS and self.copy_compared, "terminal observation flags")
+        need((before, after, leaked, bad_memory) == (7, 7, 0, 0), "terminal resource counts")
+        expected_parts = _part_count(self.projection.size)
+        need(control == self.control == 249 + expected_parts and data == self.data == 15
+             and parts == self.parts == expected_parts and containment == self.containment == 33
+             and self.at + 1 == control + data, "terminal exchange counters")
+        need(self.pending_current is None and len(self.cuts) == 207
+             and all(cut.written and cut.sample["deliveredResult"] == _outcome(COMPLETE)
+                     for cut in self.cuts), "terminal current deliveries")
         oracle.check_contained(self.inputs.baseline, self.inputs.parent)
         self.actual["remaining"] = ["sentinel"]
         self.current_custody(deep=True)
+        self.actual["laterEvidenceEmpty"] = bool(flags & 8)
+
+    def finish(self):
+        need(not self.poisoned and self.at == len(self.plan), "fixture final reply missing")
+        try:
+            self.driver.begin_exchange()
+            self.driver.endpoint.shutdown(socket.SHUT_WR)
+            self.transcript.finish(self.driver.read)
+            self.driver.wait()
+            need(self.driver.exit == 0, "driver exit status")
+        except (Exception, KeyboardInterrupt):
+            self.poisoned = True
+            self.actual["guard"] = self.actual["guard"] or "driver_closure"
+            raise
 
     def exchange(self):
         base = self.inputs.baseline
@@ -1057,7 +1435,8 @@ class Session:
         self.reply()
 
         def inspect(raw):
-            need(oracle.decode_inspected(raw) == base.bundle, "native inspected rows")
+            need(len(raw) == 645 and oracle.decode_inspected(raw) == base.bundle,
+                 "native inspected rows")
             with _work_lock(self.inputs.descriptors[0]):
                 self.current_custody(deep=True)
                 need(_observe_source(base) == base.bundle, "independent staged inspection")
@@ -1067,21 +1446,18 @@ class Session:
         self.request(inspect)
         self.reply()
         self.grant, body = self.projection.issue(self.inputs)
-        for offset in range(0, len(body), oracle.CHUNK_SIZE):
-            self.empty(struct.pack(">II", len(body), offset) + body[offset:offset + oracle.CHUNK_SIZE])
+        for offset in range(0, len(body), 262144):
+            part = None
 
-        boundary = bytes([STEPS["Produce_Grant"]]) + self.grant
+            def project(raw):
+                nonlocal part
+                part = _part_reply(body, offset, raw)
 
-        def consume(raw):
-            need(len(raw) == len(boundary) + 3 and raw[:-3] == boundary, "consume boundary or grant")
-            self.native_result(raw[-3:], "Produce_Grant")
+            self.request(project)
+            self.reply(part)
+            self.parts += 1
 
-        self.request(consume)
-        self.current_custody(deep=True)
-        oracle.check_contained(base, self.inputs.parent)
-        need(clock_ns() < self.projection.grant_deadline and not self.actual["consumed"], "consume custody")
-        self.actual["consumed"] = 1
-        self.reply(COMPLETE, _outcome(COMPLETE))
+        self.consume()
         while self.at < len(self.plan):
             entry = self.plan[self.at]
             if entry.kind == 5:
@@ -1089,18 +1465,13 @@ class Session:
             elif entry.kind == 6:
                 self.observe(entry)
             elif entry.kind == 8:
-                self.request(self.exact(bytes([STEPS["Private_Copy"]]) + self.grant))
-                self.current_custody(label=f"containment:{self.at + 1}")
-                self.reply(COMPLETE, _outcome(COMPLETE))
+                self.containment_permission()
             elif entry.kind == 9:
                 self.request(self.final)
                 self.reply(result=_outcome(COMPLETE))
             else:
                 raise ReaderError("unhandled case 1 request")
-        self.driver.endpoint.shutdown(socket.SHUT_WR)
-        self.transcript.finish(self.driver.read)
-        self.driver.wait()
-        need(self.driver.exit == 0, "driver exit status")
+        self.finish()
 
 
 def _require_locked(fd):
@@ -1123,36 +1494,61 @@ def _root_snapshot(evidence, label, inputs):
     except (ReaderError, OSError):
         evidence["locksHeld"] = False
         raise
-    base.recheck(deep=True)
-    need(_observe_source(base) == base.bundle, "independent post-child source observation")
-    base.recheck(deep=True)
-    _check_build_cut(inputs.build_cut, base)
-    _original_nodes(evidence, label, base)
-    _original_members(evidence, label, base)
-    parent_leaves = tuple(os.fsdecode(leaf) for leaf in files.names(parent.anchor.fd, 32))
-    evidence["actual"]["remaining"] = list(parent_leaves)
-    evidence["actual"]["fenced"] = [leaf for leaf in parent_leaves if leaf != "sentinel"]
-    oracle.check_contained(base, parent)
-    _parent_nodes(evidence, label, parent)
+    failures = []
+    parent_matched = False
+    try:
+        oracle._current_root(parent.anchor, base._metadata)
+        parent_leaves = tuple(os.fsdecode(leaf) for leaf in files.names(parent.anchor.fd, 32))
+        evidence["actual"]["remaining"] = list(parent_leaves)
+        evidence["actual"]["fenced"] = [leaf for leaf in parent_leaves if leaf != "sentinel"]
+        oracle.check_contained(base, parent)
+        _parent_nodes(evidence, label, parent)
+        parent_matched = True
+    except (Exception, KeyboardInterrupt) as exc:
+        failures.append(exc)
+    try:
+        base.recheck(deep=True)
+        need(_observe_source(base) == base.bundle, "independent post-child source observation")
+        base.recheck(deep=True)
+        _check_build_cut(inputs.build_cut, base)
+        _original_nodes(evidence, label, base)
+        _original_members(evidence, label, base)
+    except (Exception, KeyboardInterrupt) as exc:
+        failures.append(exc)
+    for exc in failures:
+        _append_failure(evidence, exc, label)
+    return not failures, parent_matched
 
 
-def _append_failure(evidence, exc):
-    reason = str(exc) or type(exc).__name__
+def _append_failure(evidence, exc, cut=None):
+    if isinstance(exc, ReaderError):
+        reason = str(exc)[:256]
+    elif isinstance(exc, OSError):
+        reason = f"OS error {exc.errno}"
+    elif isinstance(exc, KeyboardInterrupt):
+        reason = "cancelled"
+    else:
+        reason = type(exc).__name__
+    if cut:
+        reason = f"{cut} ({reason})"
     existing = evidence["reason"]
-    evidence["reason"] = existing + " | " + reason if existing else reason
+    evidence["reason"] = (existing + " | " + reason if existing else reason)[:2048]
 
 
 def _capture_after_child(evidence, inputs):
-    successful = True
+    successful = parent_matched = True
     for label in ("post-child", "delayed"):
-        if label == "delayed":
-            time.sleep(DELAY_SECONDS)
         try:
-            _root_snapshot(evidence, label, inputs)
-        except (ReaderError, OSError, OverflowError) as exc:
+            if label == "delayed":
+                time.sleep(DELAY_SECONDS)
+            current_ok, parent_ok = _root_snapshot(evidence, label, inputs)
+            successful &= current_ok
+            parent_matched &= parent_ok
+        except (Exception, KeyboardInterrupt) as exc:
             _append_failure(evidence, exc)
-            successful = False
+            successful = parent_matched = False
     evidence["delayedComparison"] = "matched" if successful else "failed"
+    return parent_matched
 
 
 def _checked_path(path):
@@ -1188,6 +1584,9 @@ def run_synthetic_case(driver: Path, base: Path, case: Case) -> CaseEvidence:
             oracle.canonical_path(str(path))
         with ExitStack() as stack:
             base_fd = stack.enter_context(oracle._route(base_root, md))
+            base_info = os.fstat(base_fd)
+            need(stat.S_IMODE(base_info.st_mode) == 0o700 and base_info.st_uid == os.geteuid(),
+                 "private run base mode or owner")
             oracle._metadata(md, base_fd)
             fd = os.open(driver, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
             stack.callback(os.close, fd)
@@ -1203,9 +1602,13 @@ def run_synthetic_case(driver: Path, base: Path, case: Case) -> CaseEvidence:
             with ExitStack() as custody:
                 inputs = _prepare(custody, tree, fixture, private, md)
                 projection = _projection(inputs, attempt, os.fsencode(private))
-                count = (projection.size + oracle.CHUNK_SIZE - 1) // oracle.CHUNK_SIZE
-                plan = _plan(count)
-                evidence["expected"] = _trace(_planned_events(plan))
+                plan = _plan(_part_count(projection.size))
+                expected = _planned_events(plan)
+                frozen = (MappingProxyType({**event, "result": MappingProxyType(event["result"])
+                                            if event["result"] is not None else None})
+                          for event in expected)
+                transcript = oracle.Transcript(attempt, CASE_ONE.id, (entry.kind for entry in plan), frozen)
+                evidence["expected"] = _trace(expected)
                 evidence["expected"].update(last="Private_Copy", consumed=1, outcome=_outcome(COMPLETE),
                                             containment=_outcome(COMPLETE), close=_outcome(COMPLETE),
                                             laterEvidenceEmpty=True, remaining=["sentinel"])
@@ -1221,17 +1624,31 @@ def run_synthetic_case(driver: Path, base: Path, case: Case) -> CaseEvidence:
                 evidence["commands"].append(command)
                 try:
                     with _driver(driver, fd, inputs, projection.grant_deadline,
-                                 command, base_fd, logs_leaf) as running:
-                        Session(running, inputs, projection, plan, attempt, evidence).exchange()
+                                 command, base_fd, logs_leaf, evidence) as running:
+                        session = Session(running, inputs, projection, plan, transcript, attempt, evidence)
+                        try:
+                            session.exchange()
+                        except (Exception, KeyboardInterrupt) as exc:
+                            _append_failure(evidence, exc, "driver exchange")
+                            for label, error in (("first primary", session.first_primary),
+                                                 ("first cleanup", session.first_cleanup)):
+                                if error is not None:
+                                    (code, ordinal), name = error
+                                    _append_failure(evidence, ReaderError(
+                                        f"{WORKER_CALLS[code]} #{ordinal} {name}"), label)
+                            raise
                     need(command["complete"] and command["exit"] == 0, "complete driver command evidence")
-                except (ReaderError, OSError, OverflowError) as exc:
-                    _append_failure(evidence, exc)
+                except (Exception, KeyboardInterrupt) as exc:
+                    if not evidence["reason"]:
+                        _append_failure(evidence, exc, "driver")
                 finally:
-                    _capture_after_child(evidence, inputs)
+                    if not _capture_after_child(evidence, inputs):
+                        tree.fence(inputs.descriptors[1])
         if not evidence["reason"]:
-            need(evidence["actual"] == evidence["expected"]
-                 and evidence["delayedComparison"] == "matched", "incomplete Case 1 evidence")
+            need(evidence["actual"] == evidence["expected"] and evidence["locksHeld"]
+                 and evidence["isolated"] and evidence["delayedComparison"] == "matched",
+                 "incomplete Case 1 evidence")
             evidence.update(verdict="matched", reason="Case 1 transcript and custody matched")
-    except (ReaderError, OSError, OverflowError) as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         _append_failure(evidence, exc)
     return evidence
