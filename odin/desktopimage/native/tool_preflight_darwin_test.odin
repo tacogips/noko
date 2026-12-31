@@ -24,7 +24,10 @@ preflight_test_current :: proc(data: rawptr, check: Tool_Host_Check) -> (Tool_Ho
 
 @(test)
 native_tool_preflight_rejects_before_any_tool_start :: proc(t: ^testing.T) {
-	Fault :: enum { Bad_Install, Expired, No_Restriction, Wrong_Policy, Sibling_Prefix, Wrong_Digest, Wrong_Case, Alias, FIFO }
+	Fault :: enum {
+		Bad_Install, Wrong_Install_Root, Expired, No_Restriction, Wrong_Policy,
+		Sibling_Prefix, Wrong_Digest, Wrong_Case, Alias, FIFO,
+	}
 	for fault in Fault {
 		f: Preflight_Test_Files
 		ready := preflight_test_files_init(t, &f)
@@ -38,8 +41,16 @@ native_tool_preflight_rejects_before_any_tool_start :: proc(t: ^testing.T) {
 		// The production API never starts a process and no real tool is opened.
 		primary := dd.Error.Pin
 		calls := 1
+		// The four pins match the synthetic stapler path's component count.
+		// The zero slash pin yields Identity before any installation leaf opens.
+		install_edges: [4]dd.Root_ID
+		if fault == .Wrong_Install_Root || fault == .Wrong_Digest {
+			input.installation = {edges = install_edges[:], developer_root = {1, 1}, max_length = 4}
+		}
 		switch fault {
 		case .Bad_Install:
+		case .Wrong_Install_Root:
+			primary = .Identity
 		case .Expired:
 			f.engine.grant.deadline = 1
 			b.grant = f.engine.grant
@@ -57,16 +68,22 @@ native_tool_preflight_rejects_before_any_tool_start :: proc(t: ^testing.T) {
 			f.pins.nodes[.DMG].file.content.digest[0] ~= 1
 		case .Wrong_Case:
 			d := f.fd[.Set]
-			testing.expect_value(t, posix.renameat(d, PREFLIGHT_TEST_DMG, d, "old.dmg"), posix.result.OK)
-			testing.expect_value(t, posix.renameat(d, "old.dmg", d, "Noko-app-1.2.3-darwin-arm64.dmg"), posix.result.OK)
+			if !testing.expect_value(t, posix.renameat(d, PREFLIGHT_TEST_DMG, d, "old.dmg"), posix.result.OK) ||
+			   !testing.expect_value(t, posix.renameat(d, "old.dmg", d, "Noko-app-1.2.3-darwin-arm64.dmg"), posix.result.OK) {
+				return
+			}
 			primary = .Identity
 		case .Alias, .FIFO:
 			d := f.fd[.Set]
-			testing.expect_value(t, posix.renameat(d, PREFLIGHT_TEST_DMG, d, "old.dmg"), posix.result.OK)
+			if !testing.expect_value(t, posix.unlinkat(d, PREFLIGHT_TEST_DMG, {}), posix.result.OK) do return
 			if fault == .Alias {
-				testing.expect_value(t, posix.symlinkat("old.dmg", d, PREFLIGHT_TEST_DMG), posix.result.OK)
+				if !testing.expect_value(t, posix.symlinkat(PREFLIGHT_TEST_DMG + ".sha256", d, PREFLIGHT_TEST_DMG), posix.result.OK) {
+					return
+				}
 			} else {
-				testing.expect_value(t, posix.mkfifoat(d, PREFLIGHT_TEST_DMG, transmute(posix.mode_t)u16(0o600)), posix.result.OK)
+				if !testing.expect_value(t, posix.mkfifoat(d, PREFLIGHT_TEST_DMG, transmute(posix.mode_t)u16(0o600)), posix.result.OK) {
+					return
+				}
 			}
 			primary = .Identity
 		}
@@ -74,7 +91,7 @@ native_tool_preflight_rejects_before_any_tool_start :: proc(t: ^testing.T) {
 			// Keep the independent file pin. Advance only the fixture parent
 			// stamp so the named-edge guard sees the attempted substitution.
 			stamp, status := held_file_stat(f.fd[.Set])
-			testing.expect_value(t, status, .None)
+			if !testing.expect_value(t, status, .None) do return
 			f.pins.nodes[.Set].stat = stamp
 			device_is_case_sensitive := false
 			if fault == .Wrong_Case {
@@ -92,6 +109,35 @@ native_tool_preflight_rejects_before_any_tool_start :: proc(t: ^testing.T) {
 		testing.expect_value(t, cwd, posix.FD(-1))
 		testing.expect_value(t, destroy_tool_preparation(&p), .None)
 	}
+}
+
+@(test)
+native_tool_preflight_refuses_unexpected_work_output_with_current_parent_stamp :: proc(t: ^testing.T) {
+	f: Preflight_Test_Files
+	ready := preflight_test_files_init(t, &f)
+	defer preflight_test_files_destroy(t, &f)
+	if !ready do return
+	work := f.fd[.Work]
+	fd := posix.openat(work, "archive.zip", {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
+	if !testing.expect(t, fd >= 0) do return
+	if !testing.expect_value(t, posix.close(fd), posix.result.OK) do return
+	stamp, status := held_file_stat(work)
+	if !testing.expect_value(t, status, .None) do return
+	// Advance only the fixture's supplied directory revision. Its original
+	// creation evidence and the expected absence of the archive still apply.
+	f.pins.nodes[.Work].stat = stamp
+	input, b, r := preflight_test_inputs(&f)
+	host: Preflight_Test_Host
+	input.host = {&host, preflight_test_current}
+	p: Tool_Preparation
+	defer testing.expect_value(t, destroy_tool_preparation(&p), .None)
+	pre, outcome := prepare_native_tool(&p, input, b, r)
+	testing.expect_value(t, pre, Tool_Preflight{})
+	testing.expect_value(t, outcome, Engine_Outcome{.Refused, .Membership, .None})
+	testing.expect_value(t, host.calls, 1)
+	_, executable, cwd := native_prepared_tool(&p)
+	testing.expect_value(t, executable, posix.FD(-1))
+	testing.expect_value(t, cwd, posix.FD(-1))
 }
 
 @(test)

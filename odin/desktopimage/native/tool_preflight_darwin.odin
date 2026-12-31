@@ -205,6 +205,27 @@ tool_check_edge :: proc(parent, fd: posix.FD, leaf, path: string, stamp: Held_Fi
 }
 
 @(private)
+tool_check_route_edge :: proc(parent, fd: posix.FD, leaf, path: string, parent_stamp, stamp: Held_File_Stamp) -> Engine_Outcome {
+	// APFS firmlinks can expose the same st_dev on both sides. Only
+	// enumeration sees the covered inode. The no-follow named stats, held
+	// stat, canonical path and exact listing spelling still have to agree.
+	same_device := parent_stamp.id.device == stamp.id.device
+	same_filesystem := same_device
+	if same_device {
+		parent_fs, child_fs: posix.statvfs_t
+		for posix.fstatvfs(parent, &parent_fs) != .OK {
+			if posix.errno() != .EINTR do return tool_failure(.IO)
+		}
+		for posix.fstatvfs(fd, &child_fs) != .OK {
+			if posix.errno() != .EINTR do return tool_failure(.IO)
+		}
+		if parent_fs.f_fsid == 0 || child_fs.f_fsid == 0 do return tool_failure(.Identity)
+		same_filesystem = parent_fs.f_fsid == child_fs.f_fsid
+	}
+	return tool_check_edge(parent, fd, leaf, path, stamp, same_filesystem)
+}
+
+@(private)
 tool_install_mode :: proc(stamp: Held_File_Stamp, directory: bool) -> bool {
 	mode := transmute(u16)stamp.mode
 	if stamp.uid != 0 || stamp.links == 0 || mode & 0o7022 != 0 do return false
@@ -255,8 +276,7 @@ tool_install_open :: proc(route: ^Tool_Open_Route, pin: Named_Pin, developer: st
 			fd := tool_open_at(parent, name, directory)
 			if fd < 0 do return tool_failure(.IO)
 			route.fd[i], route.count = fd, i+1
-			if o := tool_check_edge(parent, fd, leaf, pin.path[:end], named,
-				named.id.device == route.stamp[i-1].id.device); engine_bad(o) {
+			if o := tool_check_route_edge(parent, fd, leaf, pin.path[:end], route.stamp[i-1], named); engine_bad(o) {
 				return o
 			}
 			route.stamp[i] = named
@@ -298,8 +318,7 @@ tool_install_edges :: proc(route: ^Tool_Open_Route) -> Engine_Outcome {
 		if i == 0 do continue
 		path := route.pin.path[:tool_component_end(route.pin.path, i)]
 		leaf := path[strings.last_index_byte(path, '/')+1:]
-		if o := tool_check_edge(route.fd[i-1], fd, leaf, path, stamp,
-			stamp.id.device == route.stamp[i-1].id.device); engine_bad(o) {
+		if o := tool_check_route_edge(route.fd[i-1], fd, leaf, path, route.stamp[i-1], stamp); engine_bad(o) {
 			return o
 		}
 	}

@@ -189,26 +189,29 @@ native_tool_operand_rechecks_reject_revision_and_membership_drift :: proc(t: ^te
 		fd := p.operands.nodes[.DMG].fd
 		cwd := p.operands.nodes[.Work].fd
 		testing.expect(t, fd >= 0 && cwd >= 0)
-		testing.expect_value(t, tool_operands_recheck(&p, {}, false), engine_ok())
+		if !testing.expect_value(t, tool_operands_recheck(&p, {}, false), engine_ok()) do return
 		switch fault {
 		case .Unchanged:
 			testing.expect_value(t, tool_operands_recheck(&p, {}, true), engine_ok())
 		case .In_Place:
 			bytes := [3]u8{'x', 'y', 'z'}
-			testing.expect_value(t, posix.pwrite(f.fd[.DMG], raw_data(bytes[:]), 3, 0), 3)
+			if !testing.expect_value(t, posix.pwrite(f.fd[.DMG], raw_data(bytes[:]), 3, 0), 3) do return
 		case .Same_Bytes_Replacement:
 			d := f.fd[.Set]
-			testing.expect_value(t, posix.renameat(d, PREFLIGHT_TEST_DMG, d, "old.dmg"), posix.result.OK)
+			if !testing.expect_value(t, posix.renameat(d, PREFLIGHT_TEST_DMG, d, "old.dmg"), posix.result.OK) do return
 			new := posix.openat(d, PREFLIGHT_TEST_DMG, {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
 			if !testing.expect(t, new >= 0) do return
 			bytes := [3]u8{'a', 'b', 'c'}
-			testing.expect_value(t, posix.write(new, raw_data(bytes[:]), 3), 3)
-			testing.expect_value(t, posix.close(new), posix.result.OK)
-			testing.expect_value(t, posix.unlinkat(d, "old.dmg", {}), posix.result.OK)
+			written := posix.write(new, raw_data(bytes[:]), 3)
+			closed := posix.close(new)
+			if !testing.expect_value(t, written, 3) || !testing.expect_value(t, closed, posix.result.OK) ||
+			   !testing.expect_value(t, posix.unlinkat(d, "old.dmg", {}), posix.result.OK) {
+				return
+			}
 		case .Output:
 			new := posix.openat(f.fd[.Work], "archive.zip", {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
 			if !testing.expect(t, new >= 0) do return
-			testing.expect_value(t, posix.close(new), posix.result.OK)
+			if !testing.expect_value(t, posix.close(new), posix.result.OK) do return
 		}
 		if fault != .Unchanged {
 			testing.expect(t, engine_bad(tool_operands_recheck(&p, {}, false)))

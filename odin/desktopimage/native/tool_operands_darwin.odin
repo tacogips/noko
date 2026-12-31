@@ -522,8 +522,7 @@ tool_operand_root_edges :: proc(held: ^Tool_Held_Operands) -> Engine_Outcome {
 		   stamp.gid != old.gid || stamp.flags != old.flags {
 		   return tool_failure(.Identity)
 		  }
-		if o := tool_check_edge(route.fd[i-1], route.fd[i], leaf, path, stamp,
-			stamp.id.device == route.stamp[i-1].id.device); engine_bad(o) {
+		if o := tool_check_route_edge(route.fd[i-1], route.fd[i], leaf, path, route.stamp[i-1], stamp); engine_bad(o) {
 			return o
 		}
 	}
