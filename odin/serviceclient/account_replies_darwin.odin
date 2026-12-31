@@ -165,7 +165,7 @@ decode_device_start :: proc(raw: string, port: u16, out: ^Device_Challenge) -> b
 @(private)
 decode_options :: proc(raw, origin: string, since: time.Tick, out: ^Passkey_Request, ceremony: ^[43]u8) -> bool {
 	if len(raw) > 2048 || !utf8.valid_string(raw) {return false}
-	t := json.make_tokenizer(raw, .JSON)
+	t := json.make_tokenizer(raw, .JSON, parse_integers = true)
 	if !expect_token(&t, .Open_Brace) {return false}
 	root: u32 = 3
 	for root != 0 {

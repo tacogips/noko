@@ -3,6 +3,8 @@ package serviceclient
 
 import "core:strings"
 import "core:testing"
+import "core:time"
+import "core:fmt"
 import lw "../localweb"
 
 @(test)
@@ -56,4 +58,23 @@ native_finish_body_accepts_exact_cap_and_refuses_before_writing_overflow :: proc
 	_, at_limit := account_header(probe[:512], .Finish, 65535, "https://accounts.example", "", lw.AUTH_BODY_MAX)
 	_, above_limit := account_header(probe[:512], .Finish, 65535, "https://accounts.example", "", lw.AUTH_BODY_MAX + 1)
 	testing.expect(t, at_limit && !above_limit)
+}
+
+@(test)
+native_passkey_options_accept_only_an_unexpired_integer_budget :: proc(t: ^testing.T) {
+	prefix :: `{"ceremonyID":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","publicKey":{"allowCredentials":[],"challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","rpId":"localhost","timeout":`
+	suffix :: `,"userVerification":"required"}}`
+	origin :: "http://localhost:8787"
+	token: [43]u8
+	req: Passkey_Request
+	raw := prefix + "300000" + suffix
+	since := time.tick_now()
+	if !testing.expect(t, decode_options(raw, origin, since, &req, &token)) {return}
+	testing.expect_value(t, time.tick_diff(since, req.deadline), 300 * time.Second)
+	expired := time.tick_add(since, -300 * time.Second)
+	testing.expect(t, !decode_options(raw, origin, expired, &req, &token))
+	for bad in ([?]string{"0", "-1", "300001", "3e5", "1.5", `"10"`, "null"}) {
+		input := fmt.tprintf("%s%s%s", prefix, bad, suffix)
+		testing.expect(t, !decode_options(input, origin, since, &req, &token))
+	}
 }
