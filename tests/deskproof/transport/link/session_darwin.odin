@@ -59,10 +59,10 @@ ordinary_end :: proc(start, limit: u64) -> (u64, Error) {
 }
 
 @(private)
-verify_open_image :: proc(image: ^Image, executable: bool, size: u64, end: u64) -> (px.FD, Error) {
+verify_open_image :: proc(image: ^Image, executable: bool, size: u64, end: u64, limit := u64(max(int))) -> (px.FD, Error) {
 	fd, st, err := walk(path_text(&image.path), false, end)
 	if err != .None do return -1, err
-	if executable && st.st_size > 1<<30 {
+	if st.st_size > 0 && u64(st.st_size) > limit {
 		return -1, first_error(.Size, close_fd(&fd))
 	}
 	err = check_image(fd, st, image, executable, size, end)
@@ -73,8 +73,8 @@ verify_open_image :: proc(image: ^Image, executable: bool, size: u64, end: u64) 
 }
 
 @(private)
-verify_image :: proc(image: ^Image, executable: bool, size, end: u64) -> Error {
-	fd, err := verify_open_image(image, executable, size, end)
+verify_image :: proc(image: ^Image, executable: bool, size, end: u64, limit := u64(max(int))) -> Error {
+	fd, err := verify_open_image(image, executable, size, end, limit)
 	if err != .None do return err
 	return close_fd(&fd)
 }
@@ -115,7 +115,8 @@ read_launch :: proc() -> (Plan, Error) {
 
 // The caller owns fd 9, the decoded ITF bytes and validation of the
 // inventory/row schema. A successful Plan is single-use.
-bind :: proc(path: string, bytes: []u8, lane: Lane, schema: Schema, start: Start, rows: u32) -> (Plan, Error) {
+bind :: proc(path: string, bytes: []u8, lane: Lane, schema: Schema, start: Start, rows: u32,
+             frozen_validator: Frozen_Validator = nil) -> (Plan, Error) {
 	now, err := now_ms()
 	if err != .None do return {}, err
 	end, limit_err := ordinary_end(now, max(u64))
@@ -133,6 +134,9 @@ bind :: proc(path: string, bytes: []u8, lane: Lane, schema: Schema, start: Start
 	if err = running_image(px.getpid(), &p.runner, end); err != .None do return {}, err
 	if err = verify_root(&proj.root, end); err != .None do return {}, err
 	if err = verify_image(&p.trace, false, p.trace_size, end); err != .None do return {}, err
+	if schema == .Frozen_Handoff {
+		if err = validate_frozen_entry(&p, bytes, frozen_validator, end); err != .None do return {}, err
+	}
 	return p, .None
 }
 
@@ -203,7 +207,7 @@ server_worker :: proc(server: ^Server) -> (Path, Pin, Digest, Error) {
 	ch := &server.wire
 	w := &server.p.worker
 	if ch.phase != .Reply || w^ == (Image{}) do return {}, {}, {}, failed(ch, .State)
-	if err := verify_image(w, true, 0, ch.step); err != .None do return {}, {}, {}, failed(ch, err)
+	if err := verify_image(w, true, 0, ch.step, 1<<30); err != .None do return {}, {}, {}, failed(ch, err)
 	return w.path, w.pin, w.sha, .None
 }
 
@@ -436,102 +440,6 @@ extend :: proc(ch: ^Channel, before, after, lifetime, original: u64) -> Error {
 Wait_Window :: struct { before, after, lifetime, original, generation: u64 }
 
 @(private)
-peek_child :: proc(client: ^Client, end: u64) -> (bool, Error) {
-	for {
-		if _, err := remaining(end); err != .None {
-			return false, err
-		}
-		info: px.siginfo_t
-		if px.waitid(.P_PID, px.id_t(client.pid), &info, {.EXITED, .NOHANG, .NOWAIT}) == 0 {
-			if info.si_pid == 0 {
-				return false, .None
-			}
-			if info.si_pid == client.pid {
-				return true, .None
-			}
-		} else if px.errno() == .EINTR {
-			continue
-		}
-		client.wire.evidence.uncertain = true
-		return false, .Wait
-	}
-}
-
-@(private)
-group_has_other :: proc(pid: px.pid_t) -> bool {
-	members: [16]px.pid_t
-	px.errno(.NONE)
-	n := list_pids(2, u32(pid), raw_data(members[:]), size_of(members))
-	if n < 0 || n >= size_of(members) || n % size_of(px.pid_t) != 0 ||
-	   (n == 0 && px.errno() != .NONE) {
-		return true
-	}
-	for member in members[:int(n)/size_of(px.pid_t)] {
-		if member != 0 && member != pid {
-			return true
-		}
-	}
-	return false
-}
-
-@(private)
-wait_child :: proc(client: ^Client, end: u64, contain: bool) -> Error {
-	ch := &client.wire
-	if client.pid <= 1 || ch.evidence.reaped || ch.evidence.uncertain do return .Wait
-	for {
-		ms, err := remaining(end)
-		if err != .None {
-			return err
-		}
-		ready, peek_err := peek_child(client, end)
-		if peek_err != .None {
-			return peek_err
-		}
-		if ready {
-			if group_has_other(client.pid) {
-				if !contain {
-					return .Group
-				}
-				cleanup(ch, .Group)
-				ch.evidence.forced = true
-				if px.getpgid(client.pid) != client.pid ||
-				   (px.killpg(client.pid, .SIGKILL) != {} && px.errno() != .ESRCH) {
-					cleanup(ch, .Group)
-				}
-			}
-			status: c.int
-			got := px.waitpid(client.pid, &status, {.NOHANG})
-			if got < 0 && px.errno() == .EINTR do continue
-			if got != client.pid {
-				ch.evidence.uncertain = true
-				return .Wait
-			}
-			ch.evidence.status = status
-			ch.evidence.reaped = true
-			_, err = remaining(end)
-			return err
-		}
-		if px.poll(nil, 0, min(ms, 5)) < 0 && px.errno() != .EINTR {
-			return .Wait
-		}
-	}
-}
-
-@(private)
-launch :: proc(client: ^Client, in_fd, out_fd: px.FD, end: u64) -> Error {
-	p := &client.plan.projection
-	a, attr: rawptr
-	if actions_init(&a) != 0 do return .Spawn
-	err := Error.Spawn
-	if attr_init(&attr) == 0 {
-		err = launch_actions(client, &a, &attr, in_fd, out_fd, p, end)
-		if attr_destroy(&attr) != 0 do cleanup(&client.wire, .Spawn)
-	}
-	if actions_destroy(&a) != 0 do cleanup(&client.wire, .Spawn)
-	return err
-}
-
-@(private)
 no_sigpipe :: proc(fd: px.FD) -> px.result {
 	on: c.int = 1
 	return px.setsockopt(fd, px.SOL_SOCKET, px.Sock_Option(0x1022), &on, size_of(on))
@@ -643,7 +551,7 @@ launch_actions :: proc(client: ^Client, a, attr: ^rawptr, in_fd, out_fd: px.FD, 
 	if p.id.lane == .Approval {
 		argv[1] = "-tests:deskproof_session"
 	}
-	env: [9]cstring
+	env: [10]cstring
 	storage: [8][MAX_PATH+32]u8
 	root := path_text(&p.root.path)
 	keys := [?]string{"HOME=", "TMPDIR=", "TMP=", "TEMP=", "XDG_CONFIG_HOME=", "XDG_DATA_HOME=", "XDG_STATE_HOME=", "XDG_CACHE_HOME="}
@@ -669,6 +577,7 @@ launch_actions :: proc(client: ^Client, a, attr: ^rawptr, in_fd, out_fd: px.FD, 
 		}
 		env[i] = cstring(raw_data(storage[i][:]))
 	}
+	env[8] = "OTEL_SDK_DISABLED=true"
 	st, named: px.stat_t
 	fd, opened, err := walk(path_text(&p.sibling.path), false, end)
 	if err != .None do return err
@@ -747,7 +656,7 @@ open_channels :: proc(client: ^Client, end: u64) -> Error {
 	err: Error
 	if err = verify_root(&p.root, end); err != .None do return err
 	if p.worker != (Image{}) {
-		if err = verify_image(&p.worker, true, 0, end); err != .None {
+		if err = verify_image(&p.worker, true, 0, end, 1<<30); err != .None {
 			return err
 		}
 	}
@@ -868,12 +777,12 @@ collect_closed :: proc(client: ^Client) -> Error {
 	ch.evidence.closed_frame = true
 	if err = eof(ch); err != .None do return err
 	if err = wait_child(client, ch.step, false); err != .None do return err
-	if px.killpg(client.pid, .NONE) == {} || px.errno() != .ESRCH do return .Group
+	if group_has_other(client.pid) do return .Group
 	if !px.WIFEXITED(ch.evidence.status) || px.WEXITSTATUS(ch.evidence.status) != 0 do return .Exit
 	p := &client.plan.projection
 	if err = verify_image(&p.sibling, true, 0, ch.step); err != .None do return err
 	if p.worker != (Image{}) {
-		if err = verify_image(&p.worker, true, 0, ch.step); err != .None {
+		if err = verify_image(&p.worker, true, 0, ch.step, 1<<30); err != .None {
 			return err
 		}
 	}
@@ -903,34 +812,6 @@ abort :: proc(client: ^Client) -> Evidence {
 	cleanup(ch, close_fd(&client.image))
 	ch.phase = .Done
 	return ch.evidence
-}
-
-@(private)
-stop_child :: proc(client: ^Client, now: u64) -> Error {
-	ch := &client.wire
-	// EOF first gives the companion a chance to release gates and reap. No
-	// other code may wait on this direct child or change its process group.
-	grace := min(ch.end-EXPIRY_TAIL_MS, now+min(EXPIRY_TAIL_MS, max(u64)-now))
-	if now < grace {
-		err := wait_child(client, grace, true)
-		if err != .Timeout {
-			return err
-		}
-	}
-	if ch.evidence.reaped || ch.evidence.uncertain do return .Wait
-	// The PID cannot be reused while this exclusive waiter still owns it.
-	if _, err := peek_child(client, ch.end); err != .None do return err
-	ch.evidence.forced = true
-	group := px.getpgid(client.pid)
-	if group != client.pid || px.killpg(client.pid, .SIGKILL) != {} {
-		cleanup(ch, .Group)
-		if px.kill(client.pid, .SIGKILL) != {} && px.errno() != .ESRCH do cleanup(ch, .Group)
-	}
-	err := wait_child(client, min(ch.end, now+min(STEP_MS, max(u64)-now)), true)
-	if err == .None && (px.killpg(client.pid, .NONE) == {} || px.errno() != .ESRCH) {
-		cleanup(ch, .Group)
-	}
-	return err
 }
 
 accept :: proc(server: ^Server, lane: Lane, allocator := context.allocator) -> Error {
@@ -970,7 +851,7 @@ accept_projection :: proc(server: ^Server, lane: Lane, allocator: mem.Allocator)
 	if err = running_image(px.getpid(), &p.sibling, end); err != .None do return err
 	if err = verify_root(&p.root, end); err != .None do return err
 	if p.worker != (Image{}) {
-		if err = verify_image(&p.worker, true, 0, end); err != .None {
+		if err = verify_image(&p.worker, true, 0, end, 1<<30); err != .None {
 			return err
 		}
 	}

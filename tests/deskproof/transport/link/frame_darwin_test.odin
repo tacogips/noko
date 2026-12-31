@@ -19,6 +19,7 @@ test_identity :: proc() -> Identity {
 
 @(test)
 frame_encoding_and_refusals :: proc(t: ^testing.T) {
+	check_selector_matrix(t)
 	id := test_identity()
 	body := [3]u8{1, 0, 0}
 	buf: [HEADER_SIZE+3+32+1]u8
@@ -66,6 +67,21 @@ frame_encoding_and_refusals :: proc(t: ^testing.T) {
 	scalar[0] = 2
 	cur.offset = 0
 	testing.expect(t, !get_bool(&cur) && cur.bad)
+}
+
+@(private)
+check_selector_matrix :: proc(t: ^testing.T) {
+	id := test_identity()
+	// Bits 0..3 are Init, Physical, Serial, and Independent.
+	expected := [4][3]u8{{0, 0, 3}, {1, 15, 15}, {0, 0, 3}, {0, 0, 3}}
+	for lane in 1..=4 {
+		for schema in 1..=3 {
+			for start in 1..=4 {
+				id.lane, id.schema, id.start = Lane(lane), Schema(schema), Start(start)
+				testing.expect_value(t, identity_valid(id), expected[lane-1][schema-1] & (1<<u8(start-1)) != 0)
+			}
+		}
+	}
 }
 
 @(test)

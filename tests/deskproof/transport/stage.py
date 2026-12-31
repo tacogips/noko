@@ -424,6 +424,23 @@ def _other_group_members(pid):
     return False
 
 
+@contextmanager
+def _open_log(path, cleanup):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        stream = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        yield stream
+    finally:
+        try:
+            stream.close()
+        except OSError as error:
+            cleanup.append(f"close diagnostic {path}: {error}")
+
+
 def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=None):
     """Own the runner group until the exact direct-child wait."""
     evidence.update(argv=list(map(str, argv)), stdout=str(out / "stdout.log"),
@@ -455,7 +472,11 @@ def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=Non
 
     def observe():
         try:
-            return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if info is not None and info.si_pid not in (0, proc.pid):
+                evidence["uncertain"] = True
+                raise Rejected("runner wait returned a different child")
+            return info
         except OSError:
             evidence["uncertain"] = True
             raise
@@ -463,9 +484,9 @@ def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=Non
     def reap(deadline, contain=False):
         while not (info := observe()) or not info.si_pid:
             time.sleep(min(0.005, remaining(deadline)))
-        require(info.si_pid == proc.pid, "runner wait returned a different child")
         others = _other_group_members(proc.pid)
         require(contain or not others, "runner group still has members")
+        remaining(deadline)
         try:
             pid, status = os.waitpid(proc.pid, os.WNOHANG)
         except OSError:
@@ -476,9 +497,12 @@ def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=Non
             raise Rejected("runner exact reap failed")
         proc.returncode = os.waitstatus_to_exitcode(status)
         evidence.update(reaped=True, rawStatus=status, exitStatus=proc.returncode)
+        require((info.si_code == os.CLD_EXITED and proc.returncode == info.si_status) or
+                (info.si_code in (os.CLD_KILLED, os.CLD_DUMPED) and proc.returncode == -info.si_status),
+                "runner wait status changed between observation and reap")
         require(not others, "forced runner group still has members")
 
-    with (out / "stdout.log").open("xb") as stdout, (out / "stderr.log").open("xb") as stderr:
+    with _open_log(out / "stdout.log", cleanup) as stdout, _open_log(out / "stderr.log", cleanup) as stderr:
         with selectors.DefaultSelector() as selector:
             try:
                 remaining(end)
@@ -504,7 +528,7 @@ def supervise(argv, cwd, env, end, out, evidence, records=None, *, abort_end=Non
                             os.killpg(proc.pid, signal.SIGKILL)
                         else:
                             cleanup.append("runner process group lost")
-                    except OSError as error:
+                    except (OSError, Rejected) as error:
                         cleanup.append(f"runner containment: {error}")
                     if not evidence["uncertain"]:
                         try:
@@ -1015,14 +1039,18 @@ def _invalid_constant(value):
 def _companion_evidence(output, history, record):
     """Preserve each diagnostic independently, even when another is missing."""
     items, data, errors = {}, {}, []
+    record["companionExitStatus"] = None
     for label, leaf in (("companionLog", "companion.log"),
                         ("companionStderrLog", "companion.stderr.log"),
                         ("companionProcess", "companion.json")):
         try:
-            content = io.BytesIO()
+            retain_bytes = label == "companionProcess" or history.lane == "approval"
+            content = io.BytesIO() if retain_bytes else None
             item = inspect_file(output / leaf, mode=0o600, output=content,
                                 limit=65536 if label == "companionProcess" else None)
-            items[label], data[label] = item, content.getvalue()
+            items[label] = item
+            if content is not None:
+                data[label] = content.getvalue()
             record[label] = item.record()
         except (OSError, ValueError, Rejected) as error:
             errors.append(str(error))
@@ -1041,23 +1069,42 @@ def _companion_evidence(output, history, record):
         except (OSError, Rejected) as error:
             errors.append(str(error))
     record["companionErrors"] = errors
+    if isinstance(status, dict):
+        launch = record.get("launch", {}).get("sha256")
+        if not launch or status.get("launchSha") != launch:
+            errors.append("companion report launch differs")
+        raw, exit_code = status.get("rawStatus"), status.get("exitStatus")
+        if status.get("reaped") is True:
+            try:
+                require(type(raw) is int and 0 <= raw <= 0xffff and type(exit_code) is int and
+                        os.waitstatus_to_exitcode(raw) == exit_code, "companion exit does not match exact wait")
+            except (ValueError, Rejected) as error:
+                errors.append(str(error))
+        elif "rawStatus" not in status or "exitStatus" not in status or raw is not None or exit_code is not None:
+            errors.append("companion exit claimed without a wait")
+        for label, key in (("companionLog", "stdout"), ("companionStderrLog", "stderr")):
+            if label in items and canonical(status.get(key)) != canonical(items[label].record()):
+                errors.append(f"companion {key} record differs")
+        if not (type(status.get("pid")) is int and status["pid"] > 1 and raw == 0 and exit_code == 0 and
+                all(status.get(key) is True for key in ("closedFrame", "readerEOF", "reaped", "logsComplete")) and
+                all(status.get(key) is False for key in ("forced", "uncertain")) and
+                "firstError" in status and status["firstError"] is None and
+                type(status.get("cleanupCount")) is int and status["cleanupCount"] == 0 and
+                status.get("cleanupErrors") == []):
+            errors.append("runner did not report clean companion completion")
+    elif "companionProcess" in data:
+        errors.append("companion report missing observations")
+    if "companionLog" in items and "companionStderrLog" in items:
+        if items["companionLog"].pin[:2] == items["companionStderrLog"].pin[:2]:
+            errors.append("companion diagnostic paths alias")
+    if (history.lane == "approval" and isinstance(status, dict) and status.get("logsComplete") is True and
+            type(status.get("exitStatus")) is int and all(key in data for key in ("companionLog", "companionStderrLog"))):
+        try:
+            transcript = data["companionLog"] + b"\n" + data["companionStderrLog"]
+            native_tests.exact([APPROVAL_TEST], status["exitStatus"], transcript.decode("utf-8"))
+        except (native_tests.Rejected, UnicodeError) as error:
+            errors.append(str(error))
     require(not errors, "companion evidence: " + "; ".join(errors))
-    require(status.get("launchSha") == record["launch"]["sha256"] and
-            type(status.get("pid")) is int and status["pid"] > 1 and
-            type(status.get("rawStatus")) is int and status["rawStatus"] == 0 and
-            type(status.get("exitStatus")) is int and status["exitStatus"] == 0 and
-            all(status.get(key) is True for key in ("closedFrame", "readerEOF", "reaped", "logsComplete")) and
-            all(status.get(key) is False for key in ("forced", "uncertain")) and
-            "firstError" in status and status["firstError"] is None and
-            type(status.get("cleanupCount")) is int and status["cleanupCount"] == 0 and
-            status.get("cleanupErrors") == [], "runner did not report clean companion completion")
-    stdout, stderr = items["companionLog"], items["companionStderrLog"]
-    require(stdout.pin[:2] != stderr.pin[:2] and
-            canonical(status.get("stdout")) == canonical(stdout.record()) and
-            canonical(status.get("stderr")) == canonical(stderr.record()), "companion diagnostic pins differ")
-    if history.lane == "approval":
-        transcript = data["companionLog"] + b"\n" + data["companionStderrLog"]
-        native_tests.exact([APPROVAL_TEST], status["exitStatus"], transcript.decode("utf-8"))
 
 
 @contextmanager
@@ -1068,7 +1115,7 @@ def history_workspace(build_root, process, private_route):
     try:
         yield path
     finally:
-        if ("pid" not in process or
+        if (("pid" not in process and not process.get("cleanupErrors")) or
                 (process.get("reaped") is True and not process.get("forced") and
                  not process.get("uncertain") and not process.get("cleanupErrors") and
                  (not private_route or process.get("companionComplete") is True))):
@@ -1155,6 +1202,8 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
                     require(private_dir(path) == mark, f"case directory replaced: {path}")
 
             def run(records):
+                wanted = set() if frozen else ({9, 12} if history.route == "private" else {9})
+                require(set(records) == wanted, "launch descriptor set differs from reviewed route")
                 runner.check()
                 if build:
                     build.check()
@@ -1199,11 +1248,14 @@ def run_history(inventory, identity, *, runner, output, build_root, build=None,
                 except (OSError, Rejected) as error:
                     process["cleanupErrors"] = [*process.get("cleanupErrors", []), str(error)]
             require(not process.get("cleanupErrors"), "post-run evidence or cleanup failed")
-            require(now_ms() < end, "completion evidence after deadline")
+            require(now_ms() < end - 8000, "completion evidence after deadline")
         record["result"] = "runner-completed"
     except BaseException as error:
         record["failure"] = str(error)
         raise
     finally:
-        write(output / "process.json", canonical(record))
+        try:
+            write(output / "process.json", canonical(record))
+        except (OSError, Rejected) as error:
+            raise Rejected(f"failed to seal process receipt at {output}: {error}") from error
     return record

@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import stage
 
+MAX_GENERATION = (1 << 64) - 1
+
 
 class StageTest(unittest.TestCase):
     def setUp(self):
@@ -202,6 +204,47 @@ class StageTest(unittest.TestCase):
             invalid.validate()
         replace(invalid, name=stage.INDEPENDENT).validate()
 
+    def test_admission_matrix_and_wait_boundaries(self):
+        from itertools import product
+
+        base = self.history()
+        for lane, schema, start, route in product(
+                (*stage.LANES, "install", "overlap"), range(5), range(6), ("private", "public")):
+            if lane == "handoff":
+                allowed = ((schema == 1 and start == 1) or
+                           (schema == 2 and 1 <= start <= 4 and route == "public") or
+                           (schema == 3 and 1 <= start <= 4))
+            elif lane in ("install", "overlap"):
+                allowed = route == "public" and schema == 3 and start in (
+                    (1,) if lane == "install" else (1, 2))
+            else:
+                allowed = schema == 3 and start in (1, 2)
+            case = replace(base, lane=lane, schema=schema, start=start, route=route,
+                           operands={2: (0, 0), 3: stage.SERIAL_START, 4: (0, 6)}.get(start, ())
+                           if lane == "handoff" else (),
+                           name=stage.INDEPENDENT if lane == "handoff" and start == 4 else base.name,
+                           negative=("12" * 32, "word", 0, "first") if schema == 2 else ())
+            with self.subTest(lane=lane, schema=schema, start=start, route=route):
+                if allowed:
+                    case.validate()
+                else:
+                    with self.assertRaises(stage.Rejected):
+                        case.validate()
+        for case in (replace(base, rows=True), replace(base, start=True),
+                     replace(base, schema=True), replace(base, waits=((1, 1),)),
+                     replace(base, lane="handoff", schema=2, route="public")):
+            with self.assertRaises(stage.Rejected):
+                case.validate()
+        for waits in (((True, 1),), ((1, True),), ((MAX_GENERATION + 1, 1),),
+                      ((1, 86_399_001),), ((1, 0),), ((1, 1), (2, 1))):
+            with self.assertRaises(stage.Rejected):
+                stage.wait_budget(1, waits)
+        self.assertEqual(stage.wait_budget(1, ((MAX_GENERATION, 86_399_000),)), 86_405_000)
+        for path in ("/", "//alias", "/dot/./x", "/dot/../x", "/empty//x", "/tail/", "/bad\0name",
+                     "/" + "x" * 1023):
+            with self.assertRaises(stage.Rejected):
+                stage._path_bytes(path)
+
     def test_launch_and_projection_golden_bytes_observed_by_dummy_peer(self):
         history = self.history()
         mark = (1, 2, 3, 0o500)
@@ -381,3 +424,280 @@ raise SystemExit(7)
         self.assertLess(evidence["exitStatus"], 0)
         self.assertTrue(Path(evidence["stdout"]).is_file())
         self.assertTrue(Path(evidence["stderr"]).is_file())
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Darwin descriptor ABI")
+class NativeRoundTrip(unittest.TestCase):
+    """One independently staged companion build set and real approved launches."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+
+        cls.root = Path(tempfile.mkdtemp(prefix="deskproof-native-control.")).resolve()
+        cls.checkout = cls.root / "checkout"
+        cls.checkout.mkdir(mode=0o700)
+        cls.output = cls.checkout / ".raven"
+        cls.output.mkdir(mode=0o700)
+        cls.work = cls.root / "work"
+        cls.work.mkdir(mode=0o700)
+        print(f"DESKPROOF CONTROL EVIDENCE {cls.output}", flush=True)
+        tool = shutil.which("odin")
+        if tool is None:
+            raise RuntimeError("the pinned Darwin Odin compiler is required")
+        cls.compiler = stage.inspect_file(Path(tool).resolve())
+        control = stage.HERE / "control"
+        staged = cls.root / "staged" / "transport"
+        staged_peer = staged / "control" / "peer"
+        staged_link = staged / "link"
+        staged_peer.mkdir(mode=0o700, parents=True)
+        staged_link.mkdir(mode=0o700)
+        peer_sources = {}
+        for source in [*sorted((stage.HERE / "link").glob("*_darwin.odin")),
+                       control / "peer/main_darwin.odin", control / "peer/entry_darwin_test.odin"]:
+            copied = stage.copy(stage.inspect_file(source),
+                                (staged_link if source.parent.name == "link" else staged_peer) / source.name)
+            peer_sources[copied.path] = copied
+        cls.runner = cls.compile(
+            "runner", control / "checkout", cls.output, ("-define:DESKPROOF_BOUND=true",),
+            {path: stage.inspect_file(path) for path in
+             [control / "checkout/main_darwin.odin", *sorted((stage.HERE / "link").glob("*_darwin.odin"))]})
+        cls.runner = stage.Runner(*cls.runner, True)
+        cls.builds = {}
+        for lane in ("owner", "handoff", "approval"):
+            parent = cls.output / f"build-{lane}"
+            parent.mkdir(mode=0o700)
+            worker = None
+            worker_receipt = None
+            flags = [f"-define:DESKPROOF_CONTROL_LANE={stage.LANES[lane]}"]
+            sources = {path: file for path, file in peer_sources.items() if not path.name.endswith("_test.odin")}
+            if lane == "handoff":
+                worker, worker_receipt = cls.compile("noko", staged_peer, parent,
+                                                      (*flags, "-define:DESKPROOF_CONTROL_WORKER=true"), sources)
+            if lane == "approval":
+                flags.extend(("-build-mode:test", "-define:ODIN_TEST_NAMES=main.deskproof_session",
+                              "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                              stage.native_tests.STATE_LOG))
+                sources = peer_sources
+            executable, compile_receipt = cls.compile("companion", staged_peer, parent, flags, sources)
+            receipt = stage.write(parent / "build.json", stage.canonical({
+                "result": "built", "lane": lane, "executable": executable.record(),
+                "compile": compile_receipt.record(),
+                "runner": {"executable": cls.runner.executable.record(), "receipt": cls.runner.receipt.record()},
+                "worker": {"executable": worker.record(), "receipt": worker_receipt.record()} if worker else None,
+            }))
+            cls.builds[lane] = stage.Build(lane, executable, receipt, cls.runner, worker)
+
+    @classmethod
+    def compile(cls, name, package, parent, flags, sources):
+        witness = parent / f"compile-{name}"
+        witness.mkdir(mode=0o700)
+        executable = parent / name
+        dependencies = witness / "dependencies.json"
+        argv = [cls.compiler.path, "build", package, *stage.VET, "-vet-nil-deref",
+                "-vet-uninitialized", "-vet-atomic-access", stage.check_modes.tool(), *flags,
+                f"-out:{executable}", "-export-dependencies:json", f"-export-dependencies-file:{dependencies}"]
+        process = {}
+        with stage.workspace(cls.work) as scratch:
+            env = stage.environment(scratch, build_tools=(cls.compiler.path.parent, "/usr/bin", "/bin"))
+            code = stage.supervise(argv, witness, env, stage.now_ms() + 180000, witness, process)
+        if code != 0:
+            raise RuntimeError(f"control build exited {code}: {witness}")
+        stage.verify(cls.compiler)
+        for file in sources.values():
+            stage.verify(file)
+        names = json.loads(dependencies.read_bytes(), object_pairs_hook=stage._unique_object)
+        observed = {Path(path).resolve() for path in names["source_files"]}
+        if not set(sources) <= observed:
+            raise AssertionError(f"compiler omitted pinned control sources: {set(sources) - observed}")
+        transport_members = {path for path in observed if path.is_relative_to(stage.HERE) or
+                             path.is_relative_to(cls.root)}
+        if transport_members != set(sources):
+            raise AssertionError(f"unexpected control sources: {transport_members - set(sources)}")
+        executable.chmod(0o500)
+        binary = stage.inspect_file(executable, mode=0o500)
+        receipt = stage.write(witness / "receipt.json", stage.canonical({
+            "exitStatus": code, "argv": process["argv"], "process": process, "executable": binary.record(),
+            "compiler": cls.compiler.record(), "sources": [file.record() for file in sources.values()],
+            "dependencies": stage.inspect_file(dependencies).record(),
+            "resolvedInputs": [stage.inspect_file(path).record() for path in sorted(observed)],
+        }))
+        return binary, receipt
+
+    def prepare(self, name, lane="owner", route="private", scenario="clean"):
+        inputs = self.output / f"input-{name}"
+        inputs.mkdir(mode=0o700)
+        model = stage.write(inputs / "control.model", b"deskproof native control v1
+")
+        trace = stage.write(inputs / "control.itf.json", stage.canonical({
+            "scenario": scenario, "states": ["init", "dispatch", "dispatch"],
+        }))
+        history = stage.History(name, lane, 3, 1, (), model, "1" * 40, (), trace, 3, "control",
+                                "transport", route, ("--seed=12345",), name=name,
+                                waits=((27, 5000 if scenario == "unreviewed-wait" else 1000),) if lane == "handoff" else ())
+        generation = stage.write(inputs / "generation.json", stage.canonical({
+            "history": history.record(), "runner": self.runner.receipt.record(),
+            "companion": self.builds[lane].receipt.record() if route == "private" else None,
+        }))
+        approved = stage.sha(stage.canonical(stage.Inventory.record([history], generation)))
+        inventory = stage.Inventory([history], approved, generation)
+        output = self.output / name
+        args = dict(runner=self.runner, output=output, checkout=self.checkout, build_root=self.work,
+                    build=self.builds[lane] if route == "private" else None)
+        return output, lambda: stage.run_history(inventory, name, **args)
+
+    @staticmethod
+    def observed(path):
+        return path.read_text().splitlines()
+
+    def test_native_records_and_order(self):
+        for lane, route in (("owner", "private"), ("approval", "private"), ("handoff", "private"),
+                            ("owner", "public")):
+            with self.subTest(lane=lane, route=route):
+                output, run = self.prepare(f"{lane}-{route}", lane, route)
+                record = run()
+                runner = self.observed(output / "stdout.log")
+                launch = stage.sha((output / "launch.bin").read_bytes())
+                self.assertEqual(launch, record["launch"]["sha256"])
+                self.assertIn(f"CHECKOUT launch {launch}", runner)
+                if route == "public":
+                    self.assertEqual(runner[-1], "CHECKOUT public")
+                    self.assertFalse((output / "projection.bin").exists())
+                    self.assertFalse((output / "companion.log").exists())
+                    continue
+                projection = stage.sha((output / "projection.bin").read_bytes())
+                self.assertEqual(projection, record["projection"]["sha256"])
+                self.assertIn(f"CHECKOUT projection {projection}", runner)
+                peer = self.observed(output / "companion.log")
+                peer_err = self.observed(output / "companion.stderr.log")
+                self.assertIn(f"PEER launch {launch}", peer)
+                self.assertIn(f"PEER projection {projection}", peer_err)
+                self.assertEqual([line for line in runner if line.startswith(
+                    ("CHECKOUT send ", "CHECKOUT compare ", "CHECKOUT checkpoint "))],
+                    [f"CHECKOUT {phase} {i}" for i in range(3) for phase in ("send", "compare", "checkpoint")])
+                self.assertEqual([line for line in peer if line.startswith("PEER request ")],
+                                 ["PEER request 0", "PEER request 1", "PEER request 2", "PEER request EOF 3"])
+                self.assertEqual([line for line in peer_err if line.startswith(("PEER reply ", "PEER closed "))],
+                                 ["PEER reply 0", "PEER reply 1", "PEER reply 2", "PEER closed 3"])
+                self.assertEqual(runner[-2:], ["CHECKOUT closed", "CHECKOUT completed"])
+                self.assertEqual(record["companionExitStatus"], 0)
+                if lane == "approval":
+                    self.assertIn("CHECKOUT approval service", runner)
+                if lane == "handoff":
+                    self.assertIn(f"PEER worker {self.builds[lane].worker.sha256}", peer_err)
+                    self.assertEqual(record["endMs"] - record["startMs"], 55_000)
+                    self.assertEqual(record["entryFile"]["sha256"], record["entry"])
+                print(f"DESKPROOF ROUNDTRIP {lane} {route}", flush=True)
+
+    def test_native_launch_refusals(self):
+        original = stage.launch_bytes
+
+        def change_byte(data, index, value=None):
+            byte = data[index] ^ 1 if value is None else value
+            return data[:index] + bytes([byte]) + data[index + 1:]
+
+        cases = (
+            ("old-layout", "owner", lambda raw, peer: (b"NDLR" + raw[4:], peer), "identity Record"),
+            ("trailing", "owner", lambda raw, peer: (raw + b"\0", peer), "identity Record"),
+            ("truncated", "owner", lambda raw, peer: (raw[:-1], peer), "identity Record"),
+            ("path-size", "owner", lambda raw, peer: (change_byte(raw, 205, 0xff), peer), "identity Record"),
+            ("selector", "owner", lambda raw, peer: (change_byte(raw, 7, 1), peer), "identity Record"),
+            ("nonce", "owner", lambda raw, peer: (raw[:13] + bytes(32) + raw[45:], peer), "identity Record"),
+            ("trace-pin", "owner", lambda raw, peer: (change_byte(raw, len(raw)-41), peer), "bind Path"),
+            ("budget", "owner", lambda raw, peer: (change_byte(raw, len(raw)-1), peer), "identity Record"),
+            ("old-projection", "owner", lambda raw, peer: (raw, b"NDPI" + peer[4:]), "open Record"),
+            ("projection-length", "owner", lambda raw, peer: (raw, peer + b"\0"), "open Record"),
+            ("projection-identity", "owner", lambda raw, peer: (raw, change_byte(peer, 46)), "open Identity"),
+            ("private-frozen", "handoff", lambda raw, peer: (change_byte(raw, 7, 2), peer), "identity Record"),
+            ("missing-worker", "handoff", None, "identity Record"),
+        )
+        for name, lane, mutation, marker in cases:
+            with self.subTest(name=name):
+                output, run = self.prepare(name, lane)
+
+                def mutated(history, **fields):
+                    raw, peer = original(history, **fields)
+                    if mutation is not None:
+                        return mutation(raw, peer)
+                    worker = fields["worker"]
+                    offset = 205 + sum(60 + len(os.fsencode(fields[key].path))
+                                       for key in ("runner", "companion"))
+                    return raw[:offset] + bytes(60) + raw[offset+60+len(os.fsencode(worker.path)):], peer
+
+                with patch.object(stage, "launch_bytes", mutated), self.assertRaises(stage.Rejected):
+                    run()
+                self.assert_refused(output, marker)
+                print(f"DESKPROOF PREFLIGHT REFUSAL {name}", flush=True)
+        spawn = stage._spawn
+        for name, marker in (("record-mode", "identity Record"), ("record-offset", "identity Record"),
+                             ("case-child", "open Path")):
+            with self.subTest(name=name):
+                output, run = self.prepare(name)
+
+                def fault(argv, cwd, env, records, cleanup):
+                    if name == "record-mode":
+                        os.fchmod(records[9], 0o600)
+                    elif name == "record-offset":
+                        os.lseek(records[9], 1, os.SEEK_SET)
+                    else:
+                        case, = Path(env["TMPDIR"]).glob("case")
+                        (case / "home").chmod(0o750)
+                    return spawn(argv, cwd, env, records, cleanup)
+
+                with patch.object(stage, "_spawn", fault), self.assertRaises(stage.Rejected):
+                    run()
+                self.assert_refused(output, marker)
+                print(f"DESKPROOF PREFLIGHT REFUSAL {name}", flush=True)
+
+    def assert_refused(self, output, marker):
+        error = (output / "stderr.log").read_text()
+        self.assertIn("CHECKOUT reject " + marker, error)
+        record = json.loads((output / "process.json").read_bytes())
+        self.assertEqual(record["result"], "failed")
+        self.assertEqual(record["process"]["exitStatus"], 1)
+        self.assertNotIn("CHECKOUT send", (output / "stdout.log").read_text())
+        if (output / "companion.log").exists():
+            self.assertEqual((output / "companion.log").read_bytes(), b"")
+            report = json.loads((output / "companion.json").read_bytes())
+            self.assertEqual(report["pid"], 0)
+            self.assertIsNone(report["exitStatus"])
+
+    def test_native_post_spawn_refusals(self):
+        for scenario, lane, first in (
+            ("bad-reply", "owner", "Digest"), ("comparison", "owner", "Identity"),
+            ("late-eof", "owner", "Timeout"), ("nonzero", "owner", "Exit"),
+            ("timeout", "owner", "Timeout"), ("unreviewed-wait", "handoff", "Timeout"),
+            ("missing-log", "owner", None),
+            ("alias-log", "owner", None), ("replaced-log", "owner", None),
+            ("incomplete-report", "owner", None), ("extra-state", "approval", None),
+        ):
+            with self.subTest(scenario=scenario):
+                output, run = self.prepare(scenario, lane, scenario=scenario)
+                with self.assertRaises(stage.Rejected):
+                    run()
+                record = json.loads((output / "process.json").read_bytes())
+                self.assertEqual(record["result"], "failed")
+                self.assertTrue((output / "companion.json").is_file())
+                if first:
+                    report = json.loads((output / "companion.json").read_bytes())
+                    self.assertEqual(report["firstError"], first)
+                    self.assertTrue(report["reaped"])
+                    self.assertFalse(report["uncertain"])
+                    self.assertTrue(report["logsComplete"])
+                    self.assertEqual(report["cleanupCount"], 0)
+                    self.assertEqual(report["cleanupErrors"], [])
+                    self.assertIn("companionLog", record)
+                    self.assertIn("companionStderrLog", record)
+                    if scenario in ("bad-reply", "comparison", "timeout", "unreviewed-wait"):
+                        self.assertEqual(report["firstCut"]["row"], 1)
+                        self.assertNotIn("CHECKOUT send 2", (output / "stdout.log").read_text())
+                        self.assertNotIn("PEER request 2", (output / "companion.log").read_text())
+                    if scenario == "unreviewed-wait":
+                        self.assertNotIn("PEER request 1", (output / "companion.log").read_text())
+                    if scenario == "nonzero":
+                        self.assertEqual(report["exitStatus"], 7)
+                        self.assertTrue(report["closedFrame"] and report["readerEOF"])
+                else:
+                    self.assertEqual(record["process"]["exitStatus"], 0)
+                    self.assertIn("companionProcess", record)
+                print(f"DESKPROOF REFUSAL {scenario}", flush=True)
