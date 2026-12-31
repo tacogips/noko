@@ -119,6 +119,40 @@ reexported-libraries: ['\/System\/Library\/Frameworks\/Example.framework\/Versio
             with self.assertRaisesRegex(export.ExportError, "vendor/soko gitlink"):
                 export.TrackedSource(self.root, head, {})
 
+    def test_emaki_gekko_uses_pinned_sources_without_copying_aliases(self):
+        alias, sub = export.EMAKI_GEKKO, export.GEKKO_SUBMODULE
+        link = self.root / alias
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../vendor/gekko")
+        member = "/window/widget.odin"
+        data = b"package window\n"
+        self.write(sub + member, data)
+        def blob(body):
+            return hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+
+        tree = export.TrackedSource.__new__(export.TrackedSource)
+        tree.root = self.root
+        tree.entries = {alias: export.GitEntry(b"120000", blob(b"../vendor/gekko")),
+                        sub: export.GitEntry(b"160000", "4" * 40),
+                        sub + member: export.GitEntry(b"100644", blob(data))}
+        tree.children = {sub + "/window": [sub + member]}
+        tree.revisions = {}
+        target = self.root / "out" / (alias + member)
+        with patch.object(tree, "add_repo") as checkout:
+            self.assertEqual(tree.files(alias + "/window"), [alias + member])
+            checkout.assert_called_once_with(sub, "4" * 40)
+            tree.revisions[sub] = "4" * 40
+            tree.export(alias + member, target)
+            self.assertEqual(target.resolve(), target)
+            self.assertEqual(target.read_bytes(), data)
+            del tree.entries[sub]
+            with self.assertRaisesRegex(export.ExportError, "gitlink"):
+                tree.files(alias + "/window")
+            link.unlink()
+            link.symlink_to("../../gekko")
+            with self.assertRaisesRegex(export.ExportError, "alias"):
+                tree.files(alias + "/window")
+
     def test_child_requires_reviewed_pins_and_absolute_argv(self):
         base = ["--revision", "1" * 40, "--odin-root", "/compiler", "--sdk", "/sdk",
                 "--stage-driver", "/driver", "--stage-driver-digest", "a" * 64]

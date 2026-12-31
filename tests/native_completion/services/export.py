@@ -37,6 +37,8 @@ SANDBOX = ("/usr/bin/sandbox-exec", "-p", "(version 1) (allow default) (deny net
 SOKO = "2596ef557673c1391ce557dfe8f5ee01d1c991be"
 HAKO = "vendor/hako/.raven/libhako_sqlite.a"
 TLS = "vendor/odin-http-client/.raven/tls"
+EMAKI_GEKKO = "vendor/emaki/odin/gekko"
+GEKKO_SUBMODULE = "vendor/emaki/vendor/gekko"
 ROLES = ("odin/cmd/noko-app", "odin/cmd/noko", "odin/cmd/noko-storage")
 DELIVERY = ROOT / "tests/native_completion/services/delivery.py"
 LIBRARIES = ("libs/libLLVM.dylib", "libs/libzstd.1.5.7.dylib")
@@ -226,12 +228,28 @@ class TrackedSource:
                 require(prefix != "vendor/raven", "delivery unexpectedly depends on Raven")
                 self.add_repo(prefix, entry.oid)
 
+    def source_path(self, relative):
+        """Materialize Emaki's one tracked package alias as regular files."""
+        if relative == EMAKI_GEKKO or relative.startswith(EMAKI_GEKKO + "/"):
+            self.populate("vendor/emaki")
+            link = self.root / EMAKI_GEKKO
+            expected = b"../vendor/gekko"
+            oid = hashlib.sha1(b"blob %d\0" % len(expected) + expected).hexdigest()
+            require(self.entries.get(EMAKI_GEKKO) == GitEntry(b"120000", oid)
+                    and link.is_symlink() and os.fsencode(os.readlink(link)) == expected,
+                    "unexpected Emaki Gekko alias")
+            target = self.entries.get(GEKKO_SUBMODULE)
+            require(target is not None and target.mode == b"160000", "missing Emaki Gekko gitlink")
+            relative = GEKKO_SUBMODULE + relative[len(EMAKI_GEKKO):]
+        self.populate(relative)
+        return relative
+
     def files(self, package):
-        self.populate(package)
-        return self.children[package]
+        actual = self.source_path(package)
+        return [posixpath.join(package, posixpath.basename(f)) for f in self.children[actual]]
 
     def export(self, relative, target):
-        self.populate(posixpath.dirname(relative))
+        relative = self.source_path(relative)
         entry = self.entries.get(relative)
         require(entry is not None and entry.mode in (b"100644", b"100755"),
                 f"missing tracked regular input: {relative}")
