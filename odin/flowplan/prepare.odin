@@ -143,6 +143,16 @@ bind_parameters :: proc(p: ^Preparation, bindings: []Binding, used: u32, effecti
 				i = s.tape[i+1].next
 				continue
 			}
+			if key == "native" && s.social_count != 0 {
+				social := false
+				for object in s.social_objects[:s.social_count] {
+					if object == i+1 {social = true; break}
+				}
+				if social {
+					i = s.tape[i+1].next
+					continue
+				}
+			}
 			if key == "param" {
 				// Schema enforces a single-key object, so i-1 is its open.
 				if err := bind_operand_reference(p,i-1,count); err.phase != .None {return err}
@@ -177,8 +187,12 @@ prepare :: proc(source: []u8, bindings: []Binding, a: mem.Allocator, diagnostic:
 	result := scan(s.source,s.pool,p.tokens[:])
 	if result.code != .None {return nil,{phase=.Syntax,syntax=result}}
 	s.tape = p.tokens[:result.count]
+	s.allocator = a
 	s.stdout_schema_scratch = &p.stdout_schema_scratch
-	if !schema_check(s) {return nil,{phase=.Schema,schema=s.err}}
+	if !schema_check(s) {
+		if s.allocation_failed {return nil,{phase=.Out_Of_Memory}}
+		return nil,{phase=.Schema,schema=s.err}
+	}
 	n, be := binding_size(bindings)
 	if be.code != .None {return nil,{phase=.Binding,binding=be}}
 	me := merge_layers(s.layers[:s.definitions],s.tape[0].end-1,&p.merged)

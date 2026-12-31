@@ -55,3 +55,43 @@ Never recover a host result from family status. For offline tests supply
 typed preview, bind and run hooks backed by the family's synthetic policy,
 clock, pinned files, journal, transport and fault callbacks. Keep them out
 of ambient configuration and the production CLI.
+
+## Literal cursor and dispatch commitments
+
+Use `social_literal_kind`, `social_literal_next` and
+`social_literal_member` to walk one checked JSON value. Use
+`social_literal_text`, `social_literal_uint` and `social_literal_bool` for
+typed scalars. `social_literal_raw` preserves ordered provider JSON when the
+family permits it. `social_literal_file` reads the exact object
+`{"path":"/private/input","length":12,"sha256":"…"}` with a lowercase
+64-digit digest and the row's checked byte ceiling. It does no file I/O.
+Values and raw strings borrow the saved source through execution and join.
+
+The compiler uses only family-local spec signatures and normalizes the
+row with `native_social_lookup`, `native_social_local_lookup` and
+`native_social_row`. An ID must round-trip to its canonical spelling.
+A family excludes schema-only or direct-only operations by returning a
+zero row. Its rights validator can still admit an explicitly named helper
+that is only valid as secondary authority.
+
+`social_workflow_preview(args, op)` returns `(exit_code, claimed)`.
+The presence of a snapshot or step option claims that syntax. The shared
+visitor verifies the exact stored operation, account and grant before
+calling the family because the argv can select a different step. The
+family remains responsible for redacted preview output, checking pin and
+content at apply, and consumption and status semantics in the shared effect
+store.
+
+Use `rh.native_social_preview_commitment` to bind the catalog authority,
+snapshot sequence, source, instance, step, owner and exact operand bytes.
+Use `rh.native_social_launch_commitment` to bind the reviewed preview and
+grant, live binding, host policy, run, store and ticket to the effect.
+Family previews are five-minute approvals as specified by the native
+effect store. The shared workflow delegate never opens provider sessions,
+leases, private payloads or broker sockets itself.
+
+An independent host can supply `rh.Social_Workflow_Adapters` and pass
+`rh.native_social_adapter(&hooks)` in its native platform. All typed hooks
+for the selected family must be present. The host borrows the table through
+physical join. The shared adapter checks the selected view, rights and
+binding before invoking a family's run callback.

@@ -3,10 +3,10 @@ package flowplan
 import ocr "../connectors/documentocr/spec"
 
 // Stable tags shared by the compiler and the explicitly installed host adapter.
-Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Home_State, Home_States, Home_Config, Home_Service, Google_Service, Gmail_Collect, Gmail_Resume, Gmail_Draft_Create, Wrike, Resend, DocumentOCR, Docs, Sheets, Drive, Calendar, Gmail_Action}
+Native_Op :: enum u8 {Invalid, Public_Search, Public_Page, Home_State, Home_States, Home_Config, Home_Service, Google_Service, Gmail_Collect, Gmail_Resume, Gmail_Draft_Create, Wrike, Resend, DocumentOCR, Docs, Sheets, Drive, Calendar, Gmail_Action, X, YouTube, Thread, Instagram, TikTok_Business, Google_Marketing, Google_Analytics, Meta_Marketing}
 PUBLIC_NATIVE_VERSION :: 1
 
-Native_View :: union {Public_Search_View, Public_Page_View, Home_View, Google_Service_View, Gmail_View, Wrike_View, Resend_View, DocumentOCR_View, Docs_View, Sheets_View, Drive_View, Calendar_View, Gmail_Action_View}
+Native_View :: union {Public_Search_View, Public_Page_View, Home_View, Google_Service_View, Gmail_View, Wrike_View, Resend_View, DocumentOCR_View, Docs_View, Sheets_View, Drive_View, Calendar_View, Gmail_Action_View, X_View, YouTube_View, Thread_View, Instagram_View, TikTok_Business_View, Google_Marketing_View, Google_Analytics_View, Meta_Marketing_View}
 
 @(private)
 Native_Record :: struct {
@@ -15,7 +15,7 @@ Native_Record :: struct {
 }
 
 @(private)
-Native_Operands :: union {Public_Record, Home_Record, Google_Service_Record, Gmail_Record, Wrike_Record, Resend_Record, DocumentOCR_Record, Docs_Record, Sheets_Record, Drive_Record, Calendar_Record, Gmail_Action_Record}
+Native_Operands :: union {Public_Record, Home_Record, Google_Service_Record, Gmail_Record, Wrike_Record, Resend_Record, DocumentOCR_Record, Docs_Record, Sheets_Record, Drive_Record, Calendar_Record, Gmail_Action_Record, ^X_Record, ^YouTube_Record, ^Thread_Record, ^Instagram_Record, ^TikTok_Business_Record, ^Google_Marketing_Record, ^Google_Analytics_Record, ^Meta_Marketing_Record}
 
 @(private)
 Native_Descriptor :: struct {
@@ -82,6 +82,12 @@ native_descriptor :: proc(name: string, op := Native_Op.Invalid) -> (Native_Desc
 	if op == .Gmail_Action || gmail_action_operation(name) != .Invalid {
 		return {"gmail", .Gmail_Action, schema_gmail_action, lower_native_gmail_action, native_gmail_action_view}, true
 	}
+	if family := native_social_family(name); native_social_operation(op) || family != .Invalid {
+		tag := op if native_social_operation(op) else family
+		if name == "" || native_social_lookup(name).id != 0 {
+			return {native_social_name(tag), tag, schema_social, nil, native_social_view}, true
+		}
+	}
 	return {}, false
 }
 
@@ -109,6 +115,9 @@ lower_native :: proc(p: ^Preparation, b: ^Backing, index: int, node: u32) -> Dia
 	obj := lookup_member(s, node, "native")
 	descriptor, ok := native_descriptor(decoded(s, lookup_member(s, obj, "op")))
 	if !ok {return {code = .Internal, phase = .Resolution, at = locate(s, s.tape[obj].start)}}
+	if native_social_operation(descriptor.op) {
+		return lower_native_social(p, b, index, obj, descriptor.op)
+	}
 	b.natives[index] = {descriptor.op, descriptor.lower(s, obj)}
 	return {}
 }
@@ -124,6 +133,9 @@ native :: proc(plan: ^Plan, index: Node_Index) -> (Native_Op, Native_View, bool)
 	if !ok {return .Invalid, nil, false}
 	view := descriptor.view(b, &record.operands)
 	if view == nil {return .Invalid, nil, false}
+	if native_social_operation(record.op) && !native_social_matches(record.op, view) {
+		return .Invalid, nil, false
+	}
 	if home, typed := view.(Home_View); typed && !native_home_matches(record.op, home.operation) {
 		return .Invalid, nil, false
 	}
@@ -135,14 +147,22 @@ native :: proc(plan: ^Plan, index: Node_Index) -> (Native_Op, Native_View, bool)
 check_native_graph :: proc(p: ^Preparation, b: ^Backing) -> Graph_Error {
 	g, s := &b.graph, &p.schema
 	declared: u32
-	service := false
+	service, social: bool
 	for n, i in g.nodes[:g.n_nodes] {
 		if n.kind == .Native {
 			declared += 1
 			service = service || native_service_operation(b.natives[i].op)
+			social = social || native_social_operation(b.natives[i].op)
 		}
 	}
 	if declared == 0 {return {}}
+	if social {
+		for node in g.nodes[:g.n_nodes] {
+			if node.kind != .Native && node.kind != .Literal && node.kind != .Pass && node.kind != .Fail {
+				return graph_fault(s, .Unsupported, 0)
+			}
+		}
+	}
 	if p.merged.depth != 1 || b.n_deps != 0 || b.n_params != 0 || g.question.present || g.mixed.present {
 		return graph_fault(s, .Unsupported, 0)
 	}
@@ -201,7 +221,7 @@ native_home_matches :: proc(op: Native_Op, operation: Home_Operation) -> bool {
 	case .Home_States: return operation == .States
 	case .Home_Config: return operation == .Config
 	case .Home_Service: return operation == .Service
-	case .Invalid, .Public_Search, .Public_Page, .Google_Service, .Gmail_Collect, .Gmail_Resume, .Gmail_Draft_Create, .Wrike, .Resend, .DocumentOCR, .Docs, .Sheets, .Drive, .Calendar, .Gmail_Action: return false
+	case: return false
 	}
 	return false
 }
