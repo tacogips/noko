@@ -234,10 +234,10 @@ instance_stop_acknowledges_the_marker_before_waiting_for_the_owner :: proc(t: ^t
 	pin := Plan_Pin{f.revision, f.instance}
 	before, snapped := pe_tree(f.root)
 	if !testing.expect(t, snapped) {return}
-	foreign := parent
-	foreign.inode ~= 1
+	wrong_parent := parent
+	wrong_parent.inode ~= 1
 	testing.expect_value(t, pinned_request_cancel(f.root, PIN_RUN, pin.revision, pin.instance,
-		context.allocator, foreign), Pinned_Cancel.Unavailable)
+		context.allocator, wrong_parent), Pinned_Cancel.Unavailable)
 	pe_expect_tree(t, before, f.root)
 
 	root_fd, device, inode, walked := walk_root(f.root)
