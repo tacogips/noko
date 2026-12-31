@@ -134,8 +134,8 @@ query_valid :: proc(id: ID, query: Query) -> bool {
 		for c in transmute([]u8)pair.value {
 			if c < 32 || c == 127 {return false}
 		}
-		for earlier in query.pairs[:i] {
-			if earlier.key == pair.key {return false}
+		for j in 0..<i {
+			if query.pairs[j].key == pair.key {return false}
 		}
 		if pair.key == "maxResults" {
 			if _, ok := bounded_decimal(pair.value, 50); !ok {return false}
@@ -143,7 +143,7 @@ query_valid :: proc(id: ID, query: Query) -> bool {
 		if id == .Videos && pair.key == "id" {
 			rest := pair.value
 			for count := 1; ; count += 1 {
-				item, suffix, more := strings.cut(rest, ",")
+				item, suffix, more := split_once(rest, ',')
 				if count > 50 || !video_id(item) {return false}
 				if !more {break}
 				rest = suffix
@@ -162,7 +162,7 @@ file_valid :: proc(file: FileRef, limit: u64) -> bool {
 	}
 	rest := file.path
 	for {
-		component, tail, more := strings.cut(rest, "/")
+		component, tail, more := split_once(rest, '/')
 		if component == "" || component == "." || component == ".." {return false}
 		if !more {return true}
 		rest = tail
@@ -170,7 +170,7 @@ file_valid :: proc(file: FileRef, limit: u64) -> bool {
 }
 
 media_type :: proc(value: string) -> bool {
-	a, b, found := strings.cut(value, "/")
+	a, b, found := split_once(value, '/')
 	if !found || a == "" || b == "" || len(value) > 127 {return false}
 	for c in transmute([]u8)value {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
@@ -209,4 +209,12 @@ validate :: proc(id: ID, value: Operands) -> Diagnostic {
 		   media_type(v.media_type) && file_valid(v.file, row.bounds.file) {return .OK}
 	}
 	return .Operand
+}
+
+@(private)
+split_once :: proc(value: string, separator: u8) -> (string, string, bool) {
+	for c, i in transmute([]u8)value {
+		if c == separator {return value[:i], value[i+1:], true}
+	}
+	return value, "", false
 }
