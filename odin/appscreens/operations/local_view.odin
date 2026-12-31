@@ -129,7 +129,9 @@ draw_run_events :: proc(s: ^Local_Screen, v: ^appshell.View, f: ^appshell.Frame,
 	}
 	key := fence.key_make(d.stamp, 0)
 	local_button(f, v, {area.left, top + 161, 65, 26}, u8(Local_Verb.First), key, "First")
-	local_button(f, v, {area.left + 144, top + 161, 95, 26},
+	// A frame admits a button only when its entire strong label fits.
+	// Reserve space for both the picker and its longer return action.
+	local_button(f, v, {area.left + 144, top + 161, min(area.width - 144, 145), 26},
 		u8(Local_Verb.Pages), key, "Back to events" if d.picking_page else "Choose page")
 	if d.picking_page {
 		if !appshell.frame_push_clip(f, area) {return}
