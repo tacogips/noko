@@ -374,3 +374,25 @@ At `951632e56` the safety scan found zero issues in 3,783 files and
 passed all seven controls. The check-mode audit covered 1,587 commands
 (`safety62c.log`, `modes62c.log`). This is an integration checkpoint,
 not a full test or release verdict.
+
+## Manifest and invocation controls on 2027-01-01
+
+The manifest and inventory implementation at `12e6faee3` passed all
+15 desktop image tests, including the earlier transition controls
+(`impdt2.log`). The Apple tool adapter at `69980ab43` passed six native
+argument and response tests with offline fixtures (`imvtest1.log`).
+Independent reviews covered the canonical records and the closed tool
+requests separately. Compiler dependency checks for the pure and native
+packages passed with test-only sources excluded (`ideps63a.log` and
+`ideps63b.log`). These checks do not exercise an Apple identity, a live
+submission, a mount or a distribution handoff.
+
+The revised [offscreen acceptance design](managed-offscreen-acceptance.md)
+separates the clean reference, test harness and test-only Desk revisions.
+It requires independent process observations before any installed run can
+earn credit. Neither acceptance revision is for distribution.
+
+At `42b45e8c4`, the integrated safety scan found no issues across 3,798
+files, all seven safety controls passed, and the check-mode audit covered
+1,587 commands (`safety63a.log`, `modes63a.log`). The complete pre-merge
+test and installed acceptance remain open.
