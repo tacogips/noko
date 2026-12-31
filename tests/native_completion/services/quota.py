@@ -57,29 +57,40 @@ def check_discovery(cli, baseline):
     print("Matched quota discovery, legacy catalogs, typed help additions and pipe controls.")
 
 
+def invoke_cli(world, root, grant, *extra, profile="blue"):
+    with service.inherited_pipe(grant) as fd:
+        args = ["ai", "subscription-usage", "--profile-dir", root, "--profile", profile,
+                "--vendor", "muse-acp", "--source", "allowance", "--quota-grant-fd", str(fd)]
+        return subprocess.run([world.binary, *args, *extra], stdin=subprocess.DEVNULL,
+                              capture_output=True, cwd=world.base, env=world.env,
+                              pass_fds=(fd,), timeout=15)
+
+
+def cli_frame(*data, **options):
+    return service.frame(*data, **options).replace(b"\tserve\t", b"\tcli\t", 1)
+
+
+def cli_refusal(reply, reason, cwd, count):
+    assert (reply.returncode, reply.stdout, reply.stderr) == (
+        1, b"", f"noko ai subscription-usage: {reason}\n".encode(),
+    ), reply
+    assert len(service.launches(cwd)) == count
+
+
 def check_cli(work, cli, catalog):
-    world, *data = service.fixture(work, cli, catalog, "legacy")
+    world, *data = service.fixture(work, cli, catalog, "legacy",
+                                   reply='exec /bin/cat ./sample.json\n')
     root, _, _, cwd, executable = data
     payload_path = cwd / "sample.json"
-    bridge = service.BRIDGE.rsplit("\n", 2)[0] + '\nexec /bin/cat "$PWD/sample.json"\n'
-    executable.write_text(bridge)
 
     def invoke(grant, *extra, profile="blue"):
-        with service.inherited_pipe(grant) as fd:
-            args = ["ai", "subscription-usage", "--profile-dir", root, "--profile", profile,
-                    "--vendor", "muse-acp", "--source", "allowance", "--quota-grant-fd", str(fd)]
-            return subprocess.run([cli, *args, *extra], stdin=subprocess.DEVNULL,
-                                  capture_output=True, cwd=world.base, env=world.env,
-                                  pass_fds=(fd,), timeout=15)
+        return invoke_cli(world, root, grant, *extra, profile=profile)
 
     def frame(**options):
-        return service.frame(*data, **options).replace(b"\tserve\t", b"\tcli\t", 1)
+        return cli_frame(*data, **options)
 
     def refusal(reply, reason, count):
-        assert (reply.returncode, reply.stdout, reply.stderr) == (
-            1, b"", f"noko ai subscription-usage: {reason}\n".encode(),
-        ), reply
-        assert len(service.launches(cwd)) == count
+        cli_refusal(reply, reason, cwd, count)
 
     refusal(invoke(service.frame(*data)), "denied", 0)
     refusal(invoke(frame(audience="other")), "denied", 0)
@@ -93,13 +104,13 @@ def check_cli(work, cli, catalog):
         # must retrieve the new window and headroom from the same account.
         reset = before - 1000 if count == 1 else before + 60_000
         weekly = 75 if count == 1 else 50
-        payload_path.write_text(json.dumps({
+        service.host.private_file(payload_path, json.dumps({
             "allowance": {"fiveHour": {"usedPercent": 40},
                           "weekly": {"usedPercent": weekly, "resetsAtMs": reset}},
         }))
         reply = invoke(frame(), "--executable", str(executable))
         after = time.time_ns() // 1_000_000
-        assert reply.returncode == 0 and reply.stderr == b"", reply
+        assert reply.returncode == 0 and reply.stderr == b"", (reply, service.launches(cwd))
         stamp = json.loads(reply.stdout)["sample"]["received_ms"]
         assert before <= stamp <= after
         want = service.expected_reply(stamp)["data"]["subscriptionUsage"]
@@ -123,12 +134,32 @@ def check_cli(work, cli, catalog):
     print("Matched two independent CLI polls, six refusals, and exactly three joined bridges.")
 
 
+def check_cli_unsuccessful_bridge(work, cli, catalog):
+    # A valid document from a failed process must never become a quota sample.
+    failing_reply = service.BRIDGE_REPLY + """[ "$?" -eq 0 ] || exit 95
+: > emitted || exit 95
+exit 42
+"""
+    world, *data = service.fixture(work, cli, catalog, "legacy",
+                                   reply=failing_reply)
+    root, _, _, cwd, _ = data
+    reply = invoke_cli(world, root, cli_frame(*data))
+    cli_refusal(reply, "temporary", cwd, 1)
+    assert (cwd / "emitted").is_file()
+    service.gone(service.launches(cwd)[0])
+    assert not list(world.home.iterdir())
+    assert not world.record.exists()
+    print("Matched temporary with no sample and one joined unsuccessful bridge.")
+
+
 def main():
     args = sys.argv[1:]
     if len(args) == 3 and args[0] == "discovery":
         check_discovery(*(Path(arg).resolve(strict=True) for arg in args[1:]))
     elif len(args) == 4 and args[0] == "cli":
-        check_cli(*(Path(arg).resolve(strict=True) for arg in args[1:]))
+        work, cli, catalog = (Path(arg).resolve(strict=True) for arg in args[1:])
+        check_cli(work, cli, catalog)
+        check_cli_unsuccessful_bridge(work, cli, catalog)
     else:
         raise SystemExit("usage: quota.py discovery CLI BASELINE | cli WORK CLI CATALOG")
 

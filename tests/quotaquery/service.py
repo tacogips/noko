@@ -33,10 +33,10 @@ ENV_GRANTS = (
     "NOKO_WORKERS_PROFILE", "NOKO_WORKERS_WRITE_PROFILE", "NOKO_SETTINGS_PROFILE",
     "NOKO_SETTINGS_WRITE_PROFILE", "NOKO_DEVICE_AUTH_ROOT",
 )
-BRIDGE = """#!/bin/sh
+BRIDGE_PREFIX = r"""#!/bin/sh
 [ "$#" -eq 3 ] && [ "$1" = quota-read ] && [ "$2" = muse ] && [ "$3" = allowance ] || exit 99
-[ "$HOME" = "$PWD" ] || exit 98
-if IFS= read -r forbidden; then exit 97; fi
+[ "$HOME" = "$PWD" ] && [ "$PATH" = /usr/bin:/bin ] && [ "${XDG_STATE_HOME+x}" = "" ] || exit 98
+if IFS= read -r forbidden || [ -n "$forbidden" ]; then exit 97; fi
 printf '%s\n' "$$" >> launches || exit 96
 printf '%s\n' 'PRIVATE_BRIDGE_STDERR_CANARY' >&2
 if [ -f stall ]; then exec /bin/sleep 60; fi
@@ -44,18 +44,19 @@ if [ -f malformed ]; then
     printf '%s\n' '{"allowance":{"window":{"usedPercent":40},"weekly":{"usedPercent":-1}}}'
     exit 0
 fi
-printf '%s\n' '{"allowance":{"fiveHour":{"usedPercent":40},"weekly":{"usedPercent":75}}}'
+"""
+BRIDGE_REPLY = r"""printf '%s\n' '{"allowance":{"fiveHour":{"usedPercent":40},"weekly":{"usedPercent":75}}}'
 """
 
 
-def fixture(work, binary, catalog_fixture, active):
+def fixture(work, binary, catalog_fixture, active, *, reply=BRIDGE_REPLY):
     world = host.World(work, binary, "quota-serve")
     root = host.private_dir(world.base / "catalog")
     result = catalog(catalog_fixture, world, "init", root, active)
     revision, generation, selected = result.split()
     assert selected == ("default" if active == "legacy" else active)
     cwd = host.private_dir(world.base / "bridge-cwd")
-    executable = host.private_file(world.base / "bridge", BRIDGE, mode=0o700)
+    executable = host.private_file(world.base / "bridge", BRIDGE_PREFIX + reply, mode=0o700)
     return world, root, revision, generation, cwd, executable
 
 
