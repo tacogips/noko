@@ -2,6 +2,7 @@
 package overlap
 
 import "core:os"
+import "core:bytes"
 import "core:sys/posix"
 import x "../../../../odin/instanceexecution"
 import host "../../../../odin/instancehost"
@@ -104,6 +105,8 @@ digest_id :: proc(digest: [32]u8, plans: [2]x.Digests, plan_digest: bool) -> u64
 Observation :: struct {
 	store: ^Store,
 	view: Projection,
+	locked: Locked,
+	image: ^Image, // optional owned capture under the writer lock
 	valid: bool,
 	problem: string,
 }
@@ -113,6 +116,7 @@ observe_store :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
 	o := (^Observation)(data)
 	c, _ := host.decision_context(view, 0)
 	cohort := host.active_cohort(view)
+	o.locked = {c, cohort}
 	p := &o.view
 	p^ = {authorized = c.authorized, live = c.live, row = c.row, next = c.next,
 		held = c.held.session, count = cohort.count, selected_rev = c.selection.revision}
@@ -150,6 +154,13 @@ observe_store :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
 			label = 0 if label == "" else 1 if label == CANCEL_LABEL else max(u64),
 		}
 	}
+	if o.image != nil {
+		o.image^ = capture_image(view)
+		if o.image.inode == 0 {
+			o.problem = "store.image"
+			return {}
+		}
+	}
 	o.valid = true
 	return {}
 }
@@ -161,6 +172,23 @@ observe :: proc(s: Site, store: ^Store) -> (projection: Projection, success: boo
 	if !same(s, "store.read", ins.Error.None, err) {return {}, false}
 	if !o.valid {return {}, fail(s, o.problem, "valid persisted projection", o.view)}
 	return o.view, true
+}
+
+// The caller owns image.bytes only on success.
+@(private)
+observe_preimage :: proc(s: Site, store: ^Store) -> (projection: Projection, current: Locked, image: Image, success: bool) {
+	before: Image
+	o := Observation{store = store, image = &before}
+	err := ins.execution_transact(store.target, IDENTITY, true, &store.pin, &o, observe_store)
+	if !same(s, "store.preimage", ins.Error.None, err) {
+		delete(before.bytes)
+		return {}, {}, {}, false
+	}
+	if !o.valid {
+		delete(before.bytes)
+		return {}, {}, {}, fail(s, o.problem, "valid locked preimage", o.view)
+	}
+	return o.view, o.locked, before, true
 }
 
 @(private)
@@ -222,4 +250,67 @@ change :: proc(s: Site, store: ^Store, input: Input) -> (decision: x.Decision, s
 		   !same(s, "refusal.selection", x.Selection{}, d.selection) {return {}, false}
 	}
 	return d, true
+}
+
+@(private)
+Image :: struct {
+	bytes: []byte,
+	inode: u64,
+}
+
+@(private)
+read_image :: proc(s: Site, store: ^Store) -> (image: Image, success: bool) {
+	// Observe the production publication under the same directory lock used
+	// by a writer. This callback publishes no Change.
+	got: Image
+	visit :: proc(data: rawptr, view: ^ins.Key_View) -> ins.Change {
+		((^Image)(data))^ = capture_image(view)
+		return {}
+	}
+	err := ins.execution_transact(store.target, IDENTITY, true, &store.pin, &got, visit)
+	if !same(s, "store.image.read", ins.Error.None, err) || got.inode == 0 || len(got.bytes) == 0 {
+		delete(got.bytes)
+		return {}, fail(s, "store.image", "nonempty locked image", got.inode)
+	}
+	return got, true
+}
+
+@(private)
+capture_image :: proc(view: ^ins.Key_View) -> Image {
+	fd := posix.openat(posix.FD(view.root_fd), "instances.img", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return {}}
+	content, inode := read_image_fd(fd)
+	if posix.close(fd) != .OK || inode == 0 {
+		delete(content)
+		return {}
+	}
+	return {content, inode}
+}
+
+@(private)
+read_image_fd :: proc(fd: posix.FD) -> ([]byte, u64) {
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) ||
+	   st.st_size <= 0 || st.st_size > 64 * 1024 * 1024 {return nil, 0}
+	data, err := make([]byte, int(st.st_size))
+	if err != nil {return nil, 0}
+	for at := 0; at < len(data); {
+		remaining := data[at:]
+		n := posix.read(fd, raw_data(remaining), uint(len(remaining)))
+		if n < 0 && posix.errno() == .EINTR {continue}
+		if n <= 0 {
+			delete(data)
+			return nil, 0
+		}
+		at += int(n)
+	}
+	return data, u64(st.st_ino)
+}
+
+@(private)
+unchanged_image :: proc(s: Site, store: ^Store, before: Image) -> bool {
+	after := read_image(s, store) or_return
+	defer delete(after.bytes)
+	return same(s, "store.image.inode", before.inode, after.inode) &&
+		(bytes.equal(before.bytes, after.bytes) || fail(s, "store.image.bytes", "unchanged image", "different bytes"))
 }

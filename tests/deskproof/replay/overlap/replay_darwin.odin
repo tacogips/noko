@@ -19,29 +19,65 @@ replay :: proc(path: string, states: []State) -> bool {
 }
 
 @(private)
+History :: struct {
+	path: string,
+	states: []State,
+	store: ^Store,
+	frozen: host.Desktop_Run,
+	frozen_admission: Frozen_Admission,
+	locked_writer, full_seen, race_seen: bool,
+	previous: Event,
+}
+
+@(private)
 replay_steps :: proc(path: string, states: []State, store: ^Store) -> bool {
-	frozen: host.Desktop_Run
-	full_seen, race_seen: bool
-	previous: Event
-	for want, i in states {
-		s := Site{path, i}
+	if len(states) == 0 {return false}
+	s := Site{path, 0}
+	base := freeze(s, store) or_return
+	h := History{path = path, states = states, store = store, locked_writer = states[0].locked_writer,
+		frozen_admission = project_admission(store, base)}
+	h.frozen_admission.next = 0
+	return walk(&h, 0)
+}
+
+@(private)
+project_admission :: proc(store: ^Store, guard: host.Desktop_Run) -> Frozen_Admission {
+	return {
+		row = guard.binding.row, selected = digest_id(guard.binding.selection.digests.revision, store.plans, true),
+		selected_rev = guard.binding.selection.revision, next = guard.next,
+		sessions = guard.sessions, count = guard.count,
+	}
+}
+
+@(private)
+walk :: proc(h: ^History, start: int) -> bool {
+	for i in start ..< len(h.states) {
+		s := Site{h.path, i}
+		want := h.states[i]
 		input := want.event.input
-		before := observe(s, store) or_return
+		store := h.store
+		before, current, image := observe_preimage(s, store) or_return
+		defer delete(image.bytes)
 		if input.op != .probe && !compare_projection(s, "last.before", want.event.before, before) {
 			return false
 		}
 		actual := Event{input = input, before = before}
 		d: x.Decision
+		mutated := false
 		switch input.op {
 		case .init:
 		case .freezeTwo:
 			if !same(s, "freeze.nextId", input.target, before.next) ||
-			   !same(s, "freeze.previous", u64(0), frozen.next) {return false}
-			frozen = freeze(s, store) or_return
+			   !same(s, "freeze.previous", u64(0), h.frozen.next) {return false}
+			h.frozen = admission(store.pin, current)
+			if !same(s, "freeze.root", store.pin, h.frozen.binding.root) ||
+			   !same(s, "freeze.birth", store.plans[0], h.frozen.binding.birth) ||
+			   !same(s, "freeze.selection", selection(store, before.selected, before.selected_rev),
+				h.frozen.binding.selection) {return false}
+			h.frozen_admission = project_admission(store, h.frozen)
 		case .probe:
 			actual.before, d = probe(s, store, input) or_return
 		case .slotProbe:
-			current := locked(s, store) or_return
 			c := current.ctx
 			d = x.decide_overlap(c, {op = .Run, expected = c.row}, .Concurrent_Run, current.cohort)
 			if d.effect == .Reserve {
@@ -51,31 +87,101 @@ replay_steps :: proc(path: string, states: []State, store: ^Store) -> bool {
 			}
 			actual.physical = physical_probe(s, int(input.target)) or_return
 		case .Run:
-			d = run(s, store, input, frozen) or_return
-			if d.reason == .Busy && before.length == 3 {
+			historical, policy := run_queries(current, input.target)
+			actual.reason, actual.effect, actual.first = historical.reason, historical.effect, historical.first
+			actual.run.policy = verdict(policy)
+			if historical.reason == .Busy && before.length == 3 {
 				a, b, c := before.rows[0], before.rows[1], before.rows[2]
-				full_seen = full_seen || (a.plan == 1 && b.plan == 1 && c.plan == 2 &&
+				h.full_seen = h.full_seen || (a.plan == 1 && b.plan == 1 && c.plan == 2 &&
 					a.phase == .Running && b.phase == .Running && c.phase == .Running)
+			}
+			pending := Run_Step{history = h, step = i, event = actual}
+			cut: Created_Cut
+			if h.locked_writer {cut = {&pending, replay_create}}
+			guard := h.frozen if input.arg == 1 else admission(store.pin, current)
+			writer := run_guarded(s, store, input, guard, cut) or_return
+			if pending.created {return true} // The pre-Start hook already checked the suffix.
+			actual.run.writer = verdict(writer)
+			mutated = writer.effect == .Reserve
+			if !h.locked_writer && historical.effect == .Reserve && !mutated {
+				if !unchanged_image(s, store, image) ||
+				   !compare_event(h, s, actual) {return false}
+				// The old abstract schedule cannot advance with this frozen
+				// authority. Report the unresolved native post-state.
+				return fail(s, "run.abstract_native_correspondence", verdict(historical), verdict(writer))
 			}
 		case .Reload, .Start, .Cancel, .Settle:
 			d = change(s, store, input) or_return
-			if input.op == .Reload && d.reason == .Busy && previous.input.op == .Run &&
-			   previous.input.arg == 1 && previous.reason == .Stale && before.length == 1 &&
-			   before.rows[0].id == frozen.next {race_seen = true}
+			actual.reason, actual.effect, actual.first = d.reason, d.effect, d.first
+			mutated = d.effect == .Select || d.effect == .Update
+			if input.op == .Reload && d.reason == .Busy && h.previous.input.op == .Run &&
+			   h.previous.input.arg == 1 && h.previous.reason == .Stale && before.length == 1 &&
+			   before.rows[0].id == h.frozen.next {h.race_seen = true}
 		}
-		actual.reason, actual.effect, actual.first = d.reason, d.effect, d.first
-		if !same(s, "last.reason", want.event.reason, actual.reason) ||
-		   !same(s, "last.effect", want.event.effect, actual.effect) ||
-		   !same(s, "last.first", want.event.first, actual.first) ||
-		   !same(s, "last.physical", want.event.physical, actual.physical) ||
-		   (input.op == .probe && !compare_projection(s, "last.before", want.event.before, actual.before)) ||
-		   !same(s, "frozen", want.frozen, frozen.next) ||
-		   !same(s, "fullSeen", want.full_seen, full_seen) ||
-		   !same(s, "raceSeen", want.race_seen, race_seen) {return false}
-		after := observe(s, store) or_return
-		if !compare_projection(s, "c", want.current, after) {return false}
-		previous = actual
+		if input.op == .probe || input.op == .slotProbe {
+			actual.reason, actual.effect, actual.first = d.reason, d.effect, d.first
+		}
+		if !mutated && !unchanged_image(s, store, image) {return false}
+		if !compare_step(h, s, actual) {return false}
 	}
+	return true
+}
+
+@(private)
+Run_Step :: struct {
+	history: ^History,
+	step: int,
+	event: Event,
+	created: bool,
+}
+
+@(private)
+replay_create :: proc(data: rawptr, observed: Run_Observation) -> bool {
+	pending := (^Run_Step)(data)
+	h := pending.history
+	s := Site{h.path, pending.step}
+	actual := pending.event
+	actual.run = observed
+	actual.run.policy = pending.event.run.policy
+	pending.created = true
+	return compare_step(h, s, actual) && walk(h, pending.step + 1)
+}
+
+@(private)
+compare_event :: proc(h: ^History, s: Site, actual: Event) -> bool {
+	want := h.states[s.step]
+	a, b := want.event.run, actual.run
+	f, g := want.frozen_admission, h.frozen_admission
+	if !same(s, "last.reason", want.event.reason, actual.reason) ||
+	   !same(s, "last.effect", want.event.effect, actual.effect) ||
+	   !same(s, "last.first", want.event.first, actual.first) ||
+	   !same(s, "last.physical", want.event.physical, actual.physical) ||
+	   !same(s, "last.policy", a.policy, b.policy) ||
+	   !same(s, "last.writer", a.writer, b.writer) ||
+	   !same(s, "last.fit", a.fit, b.fit) ||
+	   !same(s, "last.prepare", a.prepare, b.prepare) ||
+	   !same(s, "last.reserved", a.reserved, b.reserved) ||
+	   !same(s, "last.create", a.create, b.create) ||
+	   (actual.input.op == .probe && !compare_projection(s, "last.before", want.event.before, actual.before)) ||
+	   !same(s, "frozen", want.frozen, h.frozen.next) ||
+	   !same(s, "frozenAdmission.row", f.row, g.row) ||
+	   !same(s, "frozenAdmission.selected", f.selected, g.selected) ||
+	   !same(s, "frozenAdmission.selectedRev", f.selected_rev, g.selected_rev) ||
+	   !same(s, "frozenAdmission.nextId", f.next, g.next) ||
+	   !same(s, "frozenAdmission.count", f.count, g.count) ||
+	   !same(s, "frozenAdmission.sessions", f.sessions, g.sessions) ||
+	   !same(s, "lockedWriter", want.locked_writer, h.locked_writer) ||
+	   !same(s, "fullSeen", want.full_seen, h.full_seen) ||
+	   !same(s, "raceSeen", want.race_seen, h.race_seen) {return false}
+	return true
+}
+
+@(private)
+compare_step :: proc(h: ^History, s: Site, actual: Event) -> bool {
+	if !compare_event(h, s, actual) {return false}
+	after := observe(s, h.store) or_return
+	if !compare_projection(s, "c", h.states[s.step].current, after) {return false}
+	h.previous = actual
 	return true
 }
 
@@ -117,7 +223,7 @@ locked :: proc(s: Site, store: ^Store) -> (view_out: Locked, success: bool) {
 		out.cohort = host.active_cohort(view)
 		return {}
 	}
-	err := ins.execution_transact(store.target, IDENTITY, false, &store.pin, &result, visit)
+	err := ins.execution_transact(store.target, IDENTITY, true, &store.pin, &result, visit)
 	if !same(s, "read.locked", ins.Error.None, err) {return {}, false}
 	return result, true
 }

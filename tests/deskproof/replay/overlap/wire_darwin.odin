@@ -49,6 +49,22 @@ Op :: enum {init, Run, Reload, Start, Cancel, Settle, freezeTwo, probe, slotProb
 Input :: struct {op: Op, target, arg: u64}
 
 @(private)
+Verdict :: enum {None, Denied, Not_Found, Stale, Busy, Mismatch, Unselected, Exhausted, Settled, Unavailable, Invalid, Reserve}
+
+@(private)
+Run_Observation :: struct {
+	policy, writer: Verdict,
+	fit, prepare, reserved, create: bool,
+}
+
+@(private)
+Frozen_Admission :: struct {
+	row, selected, selected_rev, next: u64,
+	sessions: [x.MAX_CONCURRENT]u64,
+	count: int,
+}
+
+@(private)
 Event :: struct {
 	input: Input,
 	before: Projection,
@@ -56,6 +72,7 @@ Event :: struct {
 	effect: x.Effect,
 	first: bool,
 	physical: app.Desktop_State,
+	run: Run_Observation,
 }
 
 @(private)
@@ -63,7 +80,8 @@ State :: struct {
 	current: Projection,
 	event: Event,
 	frozen: u64,
-	full_seen, race_seen: bool,
+	full_seen, race_seen, locked_writer: bool,
+	frozen_admission: Frozen_Admission,
 }
 
 @(private)
@@ -92,6 +110,11 @@ bigint :: proc(s: Site, o: json.Object, key: string) -> (decimal: string, succes
 @(private)
 natural :: proc(s: Site, o: json.Object, key: string, limit: u64) -> (number: u64, success: bool) {
 	v := bigint(s, o, key) or_return
+	return decimal_natural(s, key, v, limit)
+}
+
+@(private)
+decimal_natural :: proc(s: Site, key, v: string, limit: u64) -> (number: u64, success: bool) {
 	n, ok := strconv.parse_u64(v, 10)
 	buf: [24]u8
 	if !ok || n > limit || v != fmt.bprintf(buf[:], "%d", n) {
@@ -146,12 +169,32 @@ decode_projection :: proc(s: Site, name: string, v: json.Value) -> (projection: 
 }
 
 @(private)
+decode_frozen :: proc(s: Site, value: json.Value) -> (admission: Frozen_Admission, success: bool) {
+	o := object(s, "frozenAdmission", value, 6) or_return
+	f := Frozen_Admission{
+		row = natural(s, o, "row", 1) or_return,
+		selected = natural(s, o, "selected", 2) or_return,
+		selected_rev = natural(s, o, "selectedRev", 1) or_return,
+		next = natural(s, o, "nextId", 1) or_return,
+		count = int(natural(s, o, "count", x.MAX_CONCURRENT) or_return),
+	}
+	sessions := field(s, o, "sessions", json.Array) or_return
+	if !same(s, "frozenAdmission.sessions.length", f.count, len(sessions)) {return {}, false}
+	for v, i in sessions {
+		entry := object(s, "frozenAdmission.sessions[]", v, 1) or_return
+		decimal := field(s, entry, "#bigint", json.String) or_return
+		f.sessions[i] = decimal_natural(s, "frozenAdmission.sessions[]", decimal, 4) or_return
+	}
+	return f, true
+}
+
+@(private)
 decode_state :: proc(s: Site, value: json.Value) -> (state: State, success: bool) {
-	o := object(s, "state", value, 6) or_return
+	o := object(s, "state", value, 8) or_return
 	meta := object(s, "state.#meta", o["#meta"], 1) or_return
 	index := field(s, meta, "index", json.Integer) or_return
 	if !same(s, "state.#meta.index", s.step, int(index)) {return {}, false}
-	v := object(s, "last", o["last"], 8) or_return
+	v := object(s, "last", o["last"], 14) or_return
 	input := Input{
 		op = enum_field(s, v, "op", Op) or_return,
 		target = natural(s, v, "target", 22) or_return,
@@ -185,8 +228,18 @@ decode_state :: proc(s: Site, value: json.Value) -> (state: State, success: bool
 			effect = enum_field(s, v, "effect", x.Effect) or_return,
 			first = bool(field(s, v, "first", json.Boolean) or_return),
 			physical = physical,
+			run = {
+				policy = enum_field(s, v, "policy", Verdict) or_return,
+				writer = enum_field(s, v, "writer", Verdict) or_return,
+				fit = bool(field(s, v, "fit", json.Boolean) or_return),
+				prepare = bool(field(s, v, "prepare", json.Boolean) or_return),
+				reserved = bool(field(s, v, "reserved", json.Boolean) or_return),
+				create = bool(field(s, v, "create", json.Boolean) or_return),
+			},
 		},
 		frozen = natural(s, o, "frozen", 1) or_return,
+		frozen_admission = decode_frozen(s, o["frozenAdmission"]) or_return,
+		locked_writer = bool(field(s, o, "lockedWriter", json.Boolean) or_return),
 		full_seen = bool(field(s, o, "fullSeen", json.Boolean) or_return),
 		race_seen = bool(field(s, o, "raceSeen", json.Boolean) or_return),
 	}, true
@@ -211,7 +264,7 @@ decode_root :: proc(s: Site, data: []byte, allocator: mem.Allocator) -> (root: j
 	   !same(s, "#meta.source", "tests/deskproof/overlap.qnt", string(source)) ||
 	   !same(s, "#meta.status", "ok", string(status)) {return nil, nil, false}
 	vars := field(s, o, "vars", json.Array) or_return
-	names := [?]string{"c", "frozen", "fullSeen", "last", "raceSeen"}
+	names := [?]string{"c", "frozen", "frozenAdmission", "fullSeen", "last", "lockedWriter", "raceSeen"}
 	if !same(s, "vars.length", len(names), len(vars)) {return nil, nil, false}
 	for name, i in names {
 		count := 0
@@ -253,6 +306,7 @@ check_trace :: proc(path: string, allocator: mem.Allocator) -> bool {
 	for item, i in items {
 		s.step = i
 		states[i] = decode_state(s, item) or_return
+		if !same(s, "lockedWriter", states[0].locked_writer, states[i].locked_writer) {return false}
 	}
 	return replay(path, states)
 }
