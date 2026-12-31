@@ -505,6 +505,7 @@ main :: proc() {
 		// Store-backed job leaves: submit, status, cancel, smoke, reconcile,
 		// execute and serve are handled here. Other words stay delegation.
 		if len(args) >= 3 && args[1] == "specialist" {
+			if args[2] == "tracker" {os.exit(specialist_tracker_main(args[3:]))}
 			if _, job := specialistcli.leaf_of(args[2]); job { os.exit(specialist_jobs_main(args[2:])) }
 		}
 		if args[1] == "drone" && delegate.drone_is_delegate(args[2:]) { os.exit(delegate_drone_main(args[2:])) }

@@ -53,6 +53,16 @@ TRACKER_KEEP_SOURCE :: Extension{"specialist_tracker_keep_source", "trigger", `C
 WHEN EXISTS(SELECT 1 FROM specialist_tracker_events WHERE seq=OLD.seq AND state<>'delivered')
 BEGIN SELECT RAISE(ABORT,'unresolved tracker evidence'); END`}
 
+@(private)
+TRACKER_FREEZE_EVENT :: Extension{"specialist_tracker_freeze_event", "trigger", `CREATE TRIGGER specialist_tracker_freeze_event
+BEFORE UPDATE OF seq,event_id,task_id,version,operation,lifecycle,payload ON specialist_tracker_events
+BEGIN SELECT RAISE(ABORT,'immutable tracker event'); END`}
+
+@(private)
+TRACKER_KEEP_APPROVAL :: Extension{"specialist_tracker_keep_approval", "trigger", `CREATE TRIGGER specialist_tracker_keep_approval
+BEFORE DELETE ON specialist_tracker_approvals
+BEGIN SELECT RAISE(ABORT,'tracker approval evidence'); END`}
+
 // All strings returned by this package's tracker reads borrow the temporary
 // allocator. Host code retains it through a synchronous request and settlement.
 Tracker_Scope :: struct {
@@ -75,6 +85,9 @@ Tracker_Approval :: struct {
 @(private)
 tracker_write_begin :: proc(store: ^Store, lease: Lease_Claim) -> Status {
 	db := store.db
+	// Tracker claims, approvals and mapping receipts survive a power cut.
+	if _, ok := execute(db, "PRAGMA synchronous=FULL"); !ok {return .Store_Failed}
+	if _, ok := execute(db, "PRAGMA fullfsync=ON"); !ok {return .Store_Failed}
 	if !begin(db) {return .Store_Failed}
 	if held := tracker_lease_status(store, lease); held != .Ok {return finish(db, held)}
 	return .Ok
@@ -90,8 +103,10 @@ tracker_lease_status :: proc(store: ^Store, lease: Lease_Claim) -> Status {
 	return .Ok if row.found && row.texts[0] >= string(now[:]) else .Lease_Held
 }
 
-tracker_enroll :: proc(store: ^Store, lease: Lease_Claim, s: Tracker_Scope, expected: i64) -> Status {
+tracker_enroll :: proc(store: ^Store, lease: Lease_Claim, s: Tracker_Scope, expected: i64,
+                        data: rawptr, verify_now: proc(rawptr) -> i64) -> Status {
 	if _, fits := sp.next_version(expected); !fits {return .Version_Conflict}
+	if verify_now == nil {return .Invalid_Transition}
 	if status := tracker_write_begin(store, lease); status != .Ok {return status}
 	db := store.db
 	task, read := query(db, `SELECT principal,version FROM specialist_tasks t
@@ -102,6 +117,7 @@ tracker_enroll :: proc(store: ^Store, lease: Lease_Claim, s: Tracker_Scope, expe
 	if !read {return finish(db, .Store_Failed)}
 	if !task.found || task.texts[0] != s.principal {return finish(db, .Conflict)}
 	if task.integers[1] != expected {return finish(db, .Version_Conflict)}
+	if verify_now(data) < 0 {return finish(db, .Delivery_Fence)}
 	n, ok := execute(db, `INSERT INTO specialist_tracker_enrollments
 		SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,COALESCE(max(seq),0) FROM specialist_outbox`,
 		s.task, s.principal, sp.RUNNER_OWNER, s.folder, s.host, s.account, s.tenant, s.policy, s.revision, expected)
@@ -122,8 +138,9 @@ tracker_scope_status :: proc(store: ^Store, s: Tracker_Scope) -> Status {
 tracker_status :: proc(store: ^Store, s: Tracker_Scope) -> ([dynamic]string, Status) {
 	if status := tracker_scope_status(store, s); status != .Ok {return nil, status}
 	rows, ok := query_texts(store.db, `SELECT json_object('eventId',e.event_id,'sequence',e.seq,'version',e.version,
-		'operation',e.operation,'state',e.state,'expires',a.expires,'receipt',e.receipt)
-		FROM specialist_tracker_events e LEFT JOIN specialist_tracker_approvals a ON a.intent=e.intent
+		'operation',e.operation,'state',e.state,'expires',a.expires,'approvalState',a.state,'receipt',e.receipt)
+		FROM specialist_tracker_events e LEFT JOIN specialist_tracker_approvals a ON a.intent=COALESCE(e.intent,(
+			SELECT intent FROM specialist_tracker_approvals WHERE seq=e.seq ORDER BY rowid DESC LIMIT 1))
 		WHERE e.task_id=?1 ORDER BY e.seq`, s.task)
 	return rows, .Ok if ok else .Store_Failed
 }
@@ -165,16 +182,19 @@ tracker_same_head :: proc(store: ^Store, scope: Tracker_Scope, expected: Tracker
 	return .Ok if current == expected && expected.seq > 0 else .Delivery_Fence
 }
 
-tracker_approve :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scope, expected: Tracker_Event, a: Tracker_Approval) -> Status {
+tracker_approve :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scope, expected: Tracker_Event, a: Tracker_Approval,
+                         data: rawptr, verify_now: proc(rawptr) -> i64) -> Status {
 	if expected.state != "pending" || a.intent == "" || a.confirmation == "" || a.fingerprint == "" ||
 	   a.issued < 0 || a.issued > max(i64)-sp.TRACKER_TTL || a.expires != a.issued+sp.TRACKER_TTL ||
-	   a.approved < a.issued || a.approved >= a.expires {return .Invalid_Transition}
+	   a.approved < a.issued || a.approved >= a.expires || verify_now == nil {return .Invalid_Transition}
 	if status := tracker_write_begin(store, lease); status != .Ok {return status}
 	db := store.db
 	if status := tracker_same_head(store, scope, expected); status != .Ok {return finish(db, status)}
+	now := verify_now(data)
+	if now < a.approved || now >= a.expires {return finish(db, .Delivery_Fence)}
 	n, ok := execute(db, `INSERT OR IGNORE INTO specialist_tracker_approvals
 		VALUES(?1,?2,?3,?4,?5,?6,?7,?7,'approved')`,
-		a.intent, expected.seq, a.confirmation, a.fingerprint, a.issued, a.expires, a.approved)
+		a.intent, expected.seq, a.confirmation, a.fingerprint, a.issued, a.expires, now)
 	if !ok || n != 1 {return finish(db, .Conflict)}
 	payload_digest := request_hash("wrike-tracker-payload", expected.payload)
 	changed, saved := execute(db, "UPDATE specialist_tracker_events SET state='approved',intent=?2,payload_digest=hex(?3) WHERE seq=?1",
@@ -244,9 +264,9 @@ tracker_failure :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scope,
 	case "pre_send_failure":
 		if e.state != "uncertain" && ((e.state != "claimed" && e.state != "delivering") || e.generation != lease.generation) {return .Delivery_Fence}
 	case "uncertain":
-		if e.state != "pending" && ((e.state != "delivering" && e.state != "claimed") || e.generation != lease.generation) {return .Delivery_Fence}
+		if e.state != "pending" && e.state != "approved" && ((e.state != "delivering" && e.state != "claimed") || e.generation != lease.generation) {return .Delivery_Fence}
 	case "permanent_failure":
-		if e.state != "pending" && (e.state != "delivering" || e.generation != lease.generation) {return .Delivery_Fence}
+		if e.state != "pending" && e.state != "approved" && e.state != "uncertain" && (e.state != "delivering" || e.generation != lease.generation) {return .Delivery_Fence}
 	case: return .Invalid_Transition
 	}
 	if status := tracker_write_begin(store, lease); status != .Ok {return status}
@@ -270,4 +290,30 @@ tracker_delivered :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scop
 	}
 	n, ok := execute(db, "UPDATE specialist_tracker_events SET receipt=?2 WHERE seq=?1", e.seq, id)
 	return finish(db, .Ok if ok && n == 1 else .Store_Failed)
+}
+
+// The control lease can retire only an unconsumed approval. A running serve
+// can claim it first, in which case the head comparison fences this operation.
+tracker_expire :: proc(store: ^Store, lease: Lease_Claim, scope: Tracker_Scope, e: Tracker_Event, now: i64) -> Status {
+	if e.state != "approved" || now < e.expires || now < e.observed {return .Invalid_Transition}
+	if status := tracker_write_begin(store, lease); status != .Ok {return status}
+	if status := tracker_same_head(store, scope, e); status != .Ok {return finish(store.db, status)}
+	return finish(store.db, tracker_move(store.db, e, "expired", true, e.generation, now))
+}
+
+tracker_dispatchable :: proc(store: ^Store, s: Tracker_Scope) -> (string, Status) {
+	if status := tracker_scope_status(store, s); status != .Ok {return "", status}
+	row, ok := query(store.db, `SELECT COALESCE(d.dispatch_id,t.task_id)
+		FROM specialist_tasks t LEFT JOIN specialist_dispatches d ON d.task_id=t.task_id
+		WHERE t.task_id=?1 AND t.principal=?2 AND t.state='queued' AND (t.owner IS NULL OR t.owner=?3)
+		AND (d.state IS NULL OR d.state='prepared') AND EXISTS(SELECT 1 FROM specialist_continuations c
+			WHERE c.task_id=t.task_id AND CASE WHEN json_valid(c.payload) THEN json_type(c.payload,'$.workflow')='text' ELSE 0 END)`,
+		1, s.task, s.principal, sp.RUNNER_OWNER)
+	return row.texts[0], .Ok if ok else .Store_Failed
+}
+
+tracker_settle_cancelled :: proc(store: ^Store, s: Tracker_Scope) -> Status {
+	if status := tracker_scope_status(store, s); status != .Ok {return status}
+	_, status := settle_one(store, s.task)
+	return status
 }

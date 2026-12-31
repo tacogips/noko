@@ -900,6 +900,11 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 			return job_error("cannot read specialist config")
 		}
 	}
+	if .Tracker_Policy in command.present {
+		if mock {return job_error("Wrike transport is not supported")}
+		if .Transport_Config not_in command.present {return job_error("tracker policy requires Wrike transport config")}
+		return specialist_tracker_serve(&ctx, once)
+	}
 	use_matrix := !mock && .Transport_Config in command.present
 	// Frees the configuration on an early return. The lanes are joined below,
 	// before the lease is released.

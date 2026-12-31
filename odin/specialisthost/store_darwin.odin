@@ -165,7 +165,7 @@ EXTENSIONS := [?]Extension {
 	{"specialist_continuations_task", "index", "CREATE INDEX specialist_continuations_task ON specialist_continuations(task_id,id)"},
 	{"specialist_dispatches_task", "index", "CREATE INDEX specialist_dispatches_task ON specialist_dispatches(task_id,state)"},
 	TRACKER_ENROLLMENTS, TRACKER_EVENTS, TRACKER_APPROVALS, TRACKER_MAPPINGS,
-	TRACKER_CAPTURE, TRACKER_KEEP_EVENT, TRACKER_KEEP_SOURCE,
+	TRACKER_CAPTURE, TRACKER_KEEP_EVENT, TRACKER_KEEP_SOURCE, TRACKER_FREEZE_EVENT, TRACKER_KEEP_APPROVAL,
 }
 
 @(private)

@@ -60,6 +60,7 @@ Option :: enum {
 	Model,
 	Grant_Model,
 	Node,
+	Tracker_Policy,
 }
 
 OPTION_NAMES := [Option]string {
@@ -98,6 +99,7 @@ OPTION_NAMES := [Option]string {
 	.Model               = "--model",
 	.Grant_Model         = "--grant-model",
 	.Node                = "--node",
+	.Tracker_Policy      = "--tracker-policy",
 }
 
 // Bare flags never consume the following word.

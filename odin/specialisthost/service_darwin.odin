@@ -33,7 +33,7 @@ settle_cancelled :: proc(store: ^Store, limit: i64 = -1) -> (settled: i64, statu
 // The row is read again under the write lock. One that another process moved
 // after the listing is left as it is, and that commit changes the mark. This is
 // not an error of the caller.
-@(private = "file")
+@(private)
 settle_one :: proc(store: ^Store, task_id: string) -> (bool, Status) {
 	db := store.db
 	if !begin(db) {return false, .Store_Failed}

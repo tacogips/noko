@@ -211,6 +211,7 @@ wrike_offline_close :: proc(peer: ^Wrike_Offline_Peer) {
 connector_wrike_run :: proc(args: []string) -> (int, bool) {
 	if len(args) == 0 || args[0] != spec.FAMILY {return 0, false}
 	if _, present := registry.find(spec.FAMILY); !present {return wrike_error("connector unavailable", 1), true}
+	if tracker_connector_selected(args[1:]) {return tracker_connector_main(args[1:]), true}
 	selection, parsed := spec.parse(args[1:])
 	if !parsed {return wrike_error("invalid arguments"), true}
 	arena: mem.Dynamic_Arena
