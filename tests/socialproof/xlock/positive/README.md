@@ -11,8 +11,10 @@ records declaration dependencies and the actor, outcome and clause coverage
 for the local proofs.
 
 The checked local scopes resolve references through type-indexed slots and
-calls through previously emitted declarations. The typed constructors
-evaluate integers, records, lists, sets, guards and lexical bindings. They
+calls through previously emitted declarations. Each use specifies its source
+slot independently of the destination argument name. Blocks compose the
+rendering and evaluator under an explicitly extended environment. The typed
+constructors evaluate integers, records, lists, sets, guards and lexical bindings. They
 carry definedness separately from values, check bounds on `nth` and
 `replaceAt`, and restrict `if` definedness to the selected branch. Local
 definitions and call arguments must be defined. The checked `record`
@@ -29,9 +31,12 @@ opponents through cleanup. The acquisition theorem requires the acting
 caller's empty pre-cause. The certificate gives enabled examples for held
 and contention in both process orientations, plus a local child conflict.
 The original close and exclusive clauses are exercised by ordinary positive
-steps and the three original mutant transitions. The Lean prefix witnesses
-use the selected action declarations along the choices exercised by the
-original step or mutant. This increment leaves closure over every
+steps and the three original mutant transitions. The fixture edge separately
+checks the call that passes its local `leaf` into the event's `value` parameter.
+Two fixtures alter one successor assignment each and require the source edge
+to reject both alterations. The Lean prefix witnesses use the selected action
+declarations along the choices exercised by the original step or mutant.
+This increment leaves closure over every
 `step` path and the full inductiveness of the cause and shape premises to
 the source-bound EOF milestone.
 

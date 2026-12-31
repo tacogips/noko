@@ -259,10 +259,18 @@ def ctor(name, *args):
     return "(" + " ".join([name, *args]) + ")"
 
 
-def ref(index):
-    if index == 0:
-        return ".here"
-    return ctor(".there", ref(index - 1))
+def binding(item):
+    name, kind = item
+    return f"({quote(name)}, {lean_type(kind)})"
+
+
+def context(items):
+    return lean_list(map(binding, items))
+
+
+def slot(constructor, ctx, index):
+    name, kind = ctx[index]
+    return ctor(constructor, context(ctx[:index]), quote(name), lean_type(kind), context(ctx[index + 1:]))
 
 
 def resolve(context, name):
@@ -305,7 +313,7 @@ class Elaborator:
             return kind, ctor("Expr.group", code)
         if op == "ref" and any(name == args[0] for name, _ in ctx):
             index, kind = resolve(ctx, args[0])
-            return kind, ctor("Expr.var", ref(index))
+            return kind, slot("Expr.slot", ctx, index)
         if op in ("call", "ref"):
             name, values, parens = args if op == "call" else (args[0], [], False)
             if name == "not" and len(values) == 1:
@@ -318,7 +326,7 @@ class Elaborator:
             if len(values) != len(params):
                 raise ValueError(f"wrong arity for {name}")
             actual = cons([lower(arg, ty) for arg, (_, ty) in zip(values, params)])
-            globals_ = cons([ref(resolve(ctx, n)[0]) for n, _ in ambient])
+            globals_ = cons([slot("Ref.slot", ctx, resolve(ctx, n)[0]) for n, _ in ambient])
             return out, ctor("Expr.call", f"q_{name}", globals_, actual, truth(parens))
         if op == "if":
             yes_type, yes = self.expr(args[1], ctx, want)
@@ -411,7 +419,7 @@ class Elaborator:
         want = "action" if kind == "action" else annotation
         ty, code = self.expr(node, params + ambient, want)
         self.decls[name] = ty, params, ambient
-        signature = lean_list([f"({quote(n)}, {lean_type(t)})" for n, t in params])
+        signature = context(params)
         decl = f'def q_{name} : Decl .{kind} {signature} {lean_type(ty)} :=\n  ⟨{quote(name)}, {code}⟩'
         return decl, f"(q_{name}.code {truth(parameters)} {truth(annotation is not None)})"
 

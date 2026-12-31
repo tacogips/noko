@@ -46,19 +46,20 @@ def closeArgs (a : Actor) (ok forceBusy : Bool) :
 
 instance (d : Decl .action params .action) (args : Args [] params) (pre post : World) :
     Decidable (Step d args pre post) :=
-  inferInstanceAs (Decidable (((d.run args pre).defined && (d.run args pre).value post) = true))
+  inferInstanceAs (Decidable (stepHolds d args pre post = true))
 
 def eventOf (op : String) (actor : Int) (value : String) (slot : Int := -1) : Input :=
   ⟨op, actor, value, slot, 0, 0, false⟩
 
-def HasAcquisition (w : World) : Prop :=
+def acquisitionHolds (w : World) : Bool :=
   let x := q_acquisition.body.eval (worldEnv w)
-  (x.defined && x.value) = true
+  x.defined && x.value
+
+def HasAcquisition (w : World) : Prop :=
+  acquisitionHolds w = true
 
 instance (w : World) : Decidable (HasAcquisition w) :=
-  inferInstanceAs (Decidable
-    (((q_acquisition.body.eval (worldEnv w)).defined &&
-      (q_acquisition.body.eval (worldEnv w)).value) = true))
+  inferInstanceAs (Decidable (acquisitionHolds w = true))
 
 def callerValue (s : State) (a : Int) : Eval .caller :=
   q_caller.body.eval (.cons ⟨s, true⟩ (.cons ⟨a, true⟩ .nil))
@@ -99,12 +100,19 @@ theorem opposing_slots (s : State) (xs : Triple) (a : Actor) (via : String) :
     q_opposing.body.eval
       (.cons ⟨shaped s xs, true⟩ (.cons ⟨a.id, true⟩ (.cons ⟨via, true⟩ .nil))) =
     ⟨opposingView xs a via, true⟩ := by
-  cases a <;>
-    simp [q_opposing, q_callers, q_caller, q_idle, q_u0, q_outcome, Expr.quant, Expr.set,
-      Expr.call, Args.eval, Args.defined, Refs.select, Expr.bin, Bin.apply, Expr.var, Ref.read,
-      Expr.field, Fields.state_callers, Fields.caller_hold, Fields.caller_fd, Expr.ite,
-      Expr.length, Expr.nth, Expr.int, Expr.str, getAt, inBounds, shaped, Triple.asList,
-      Actor.id, opposingView, matchesOpponent, List.any, List.all, List.map]
+  cases a with
+  | one =>
+    change (⟨matchesOpponent xs.one xs.two via ||
+      (matchesOpponent xs.one xs.child via || false), true⟩ : Eval .bool) = _
+    simp only [opposingView, Bool.or_false]
+  | two =>
+    change (⟨matchesOpponent xs.two xs.one via ||
+      (matchesOpponent xs.two xs.child via || false), true⟩ : Eval .bool) = _
+    simp only [opposingView, Bool.or_false]
+  | child =>
+    change (⟨matchesOpponent xs.child xs.one via ||
+      (matchesOpponent xs.child xs.two via || false), true⟩ : Eval .bool) = _
+    simp only [opposingView, Bool.or_false]
 
 def flockValue (xs : Triple) (a : Actor) (io : Bool) : String :=
   if io then "EIO"
@@ -125,25 +133,25 @@ theorem boolImp (p q : Bool) :
     (!p || q) = true ↔ (p = true → q = true) := by
   cases p <;> cases q <;> decide
 
--- Unfold only semantic rules and the declarations called in this fragment.
--- Tokens and source chunk proofs are independent of these reductions.
-macro "reduceAcquisition" : tactic =>
-  `(tactic| simp [
-      q_flock, q_validate, q_opposing, q_cleanup, q_advance, q_at, q_record, q_event,
-      q_update, q_caller, q_callers, q_idle, q_u0, q_outcome, q_acquisition,
-      Step, Decl.run, worldEnv, argInt, actorBool, HasAcquisition,
-      Expr.call, Args.eval, Args.defined, Refs.select, Expr.block, Block.eval,
-      Expr.bin, Bin.apply, Expr.var, Ref.read, Expr.quant, Expr.set, Expr.ite,
-      Expr.field, Expr.nth, Expr.length, Expr.replaceAt, Expr.record, Entry.make,
-      Expr.allBlock, Expr.andBlock, Expr.guard, Expr.assignState, Expr.assignInput,
-      Expr.group, Expr.str, Expr.int, Expr.bool, getAt, putAt, inBounds,
-      Fields.state_callers, Fields.caller_stage, Fields.caller_fd, Fields.caller_hold,
-      Fields.caller_cause, Fields.input_actor, Fields.input_op, Fields.input_value,
-      Fields.input_ok, Fields.input_slot, Fields.input_wall, Fields.input_tick,
-      Actor.id, shaped, withCallers, Triple.asList, Triple.pick, Triple.put,
-      eventOf, flockPost, flockTriple, flockValue, opposingView, matchesOpponent,
-      List.all, List.any, List.map, List.foldl, decide_eq_true_eq,
-      boolImp, beq_iff_eq, bne_iff_ne, Bool.and_eq_true] at *)
+-- Use one semantic rewrite set for the two action equivalences.
+-- Source chunk proofs and syntax validity never enter these reductions.
+section
+
+attribute [local simp]
+  q_opposing q_cleanup q_advance q_at q_record q_event q_update q_caller q_callers
+  q_idle q_u0 q_outcome Step stepHolds Decl.run worldEnv argInt actorBool
+  Expr.call Args.eval Args.defined Refs.select Expr.block Block.body Block.bind
+  Expr.bin Bin.apply Expr.slot Expr.var Ref.slot Ref.read Expr.quant Expr.set Expr.ite
+  Expr.field Expr.nth Expr.length Expr.replaceAt Expr.record Entry.make
+  Expr.allBlock Expr.guard Expr.assignState Expr.assignInput
+  Expr.group Expr.str Expr.int Expr.bool getAt putAt inBounds
+  Fields.state_callers Fields.caller_stage Fields.caller_fd Fields.caller_hold
+  Fields.caller_cause Fields.input_actor Fields.input_op Fields.input_value
+  Fields.input_ok Fields.input_slot Fields.input_wall Fields.input_tick
+  Actor.id shaped withCallers Triple.asList Triple.pick Triple.put eventOf
+  flockPost flockTriple flockValue opposingView matchesOpponent
+  List.all List.any List.map List.foldl decide_eq_true_eq beq_iff_eq
+  bne_iff_ne Bool.and_eq_true
 
 -- A source edge has both assignments, the original guard, and no additional
 -- premise about the old event. This equivalence also witnesses enabledness.
@@ -153,10 +161,11 @@ theorem flock_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) :
         post.state = (flockPost pre.state xs a io).state ∧
         post.input = (flockPost pre.state xs a io).input := by
   cases io
-  · cases live : opposingView xs a "live" <;>
-      cases uncertain : opposingView xs a "uncertain" <;>
-      cases a <;> reduceAcquisition <;> simp_all
-  · cases a <;> reduceAcquisition
+  · cases live : opposingView xs a "live"
+    · cases uncertain : opposingView xs a "uncertain" <;>
+        cases a <;> simp_all [q_flock]
+    · cases a <;> simp_all [q_flock]
+  · cases a <;> simp [q_flock]
 
 theorem validate_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) (value : String)
     (observed : value = (if io then "metadataIO" else if pre.state.leaf == "unsafe" then "unsafe" else "verified")) :
@@ -167,8 +176,31 @@ theorem validate_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) (
             else { xs.pick a with stage := "cleanup", cause := value })) ∧
         post.input = eventOf "validate" a.id value := by
   subst value
-  by_cases h : pre.state.leaf = "unsafe" <;>
-    cases a <;> cases io <;> reduceAcquisition <;> simp_all
+  cases io
+  · cases leaf : (pre.state.leaf == "unsafe") <;>
+      cases a <;> simp_all [q_validate]
+  · cases a <;> simp [q_validate]
+
+end
+
+-- The per-caller conjunction, caller quantifier and outer conjunction
+-- each end in true. Keep these tails at the reduction boundary.
+private theorem flockClause (who left right : Caller) :
+    ((((!(who.cause == "EWOULDBLOCK") ||
+      (matchesOpponent who left "live" || (matchesOpponent who right "live" || false))) &&
+      true) && true) && true) = true ↔
+    (who.cause = "EWOULDBLOCK" →
+      (matchesOpponent who left "live" || matchesOpponent who right "live") = true) := by
+  have trim (p : Bool) : (p && true) = p := by cases p <;> rfl
+  simp only [trim, Bool.or_false, boolImp, beq_iff_eq]
+
+theorem flock_event_acquisition (s : State) (xs : Triple) (a : Actor) (value : String) :
+    HasAcquisition ⟨shaped s xs, eventOf "flock" a.id value⟩ ↔
+      ((xs.pick a).cause = "EWOULDBLOCK" → opposingView xs a "live" = true) := by
+  cases a with
+  | one => exact flockClause xs.one xs.two xs.child
+  | two => exact flockClause xs.two xs.one xs.child
+  | child => exact flockClause xs.child xs.one xs.two
 
 theorem validate_clears_cause (pre post : World) (xs : Triple) (a : Actor)
     (safeMetadata : pre.state.leaf ≠ "unsafe")
@@ -177,15 +209,14 @@ theorem validate_clears_cause (pre post : World) (xs : Triple) (a : Actor)
       ⟨{ xs.pick a with stage := "flock", cause := "" }, true⟩ := by
   have observed : "verified" =
       (if false then "metadataIO" else if pre.state.leaf == "unsafe" then "unsafe" else "verified") := by
-    simp [safeMetadata]
+    have h : (pre.state.leaf == "unsafe") = false := by
+      cases e : (pre.state.leaf == "unsafe")
+      · rfl
+      · exact False.elim (safeMetadata (beq_iff_eq.mp e))
+    simp [h]
   have h := (validate_edge pre post xs a false "verified" observed).mp edge
   rw [h.2.1, caller_slots]
   cases a <;> rfl
-
-theorem flock_event_acquisition (s : State) (xs : Triple) (a : Actor) (value : String) :
-    HasAcquisition ⟨shaped s xs, eventOf "flock" a.id value⟩ ↔
-      ((xs.pick a).cause = "EWOULDBLOCK" → opposingView xs a "live" = true) := by
-  cases a <;> reduceAcquisition
 
 theorem cleanup_preserves_opposing (xs : Triple) (a : Actor) (why via : String) :
     opposingView (xs.put a { xs.pick a with stage := "cleanup", cause := why }) a via =
@@ -342,8 +373,22 @@ inductive Prefix : World → Prop where
       (args : Args [] params) : Prefix pre → Step d args pre post → Prefix post
 
 theorem initialized : Prefix initialWorld := .init (by decide)
+
+-- The fixture copies its local `leaf` into the event callee's `value` slot.
+-- Its edge checks the original guard as well as both complete assignments.
+theorem fixture_enabled :
+    Step q_fixture (.cons (Expr.str "absent") .nil) initialWorld start := by decide
+
+theorem fixture_wrong_event_rejected :
+    ¬ Step q_fixture (.cons (Expr.str "absent") .nil) initialWorld
+      { start with input := eventOf "fixture" 0 "safe" } := by decide
+
+theorem fixture_wrong_state_rejected :
+    ¬ Step q_fixture (.cons (Expr.str "absent") .nil) initialWorld
+      { start with state := initialWorld.state } := by decide
+
 theorem configured : Prefix start :=
-  .extend (d := q_fixture) (.cons (Expr.str "absent") .nil) initialized (by decide)
+  .extend (d := q_fixture) (.cons (Expr.str "absent") .nil) initialized fixture_enabled
 theorem one_entered : Prefix oneEntry :=
   .extend (d := q_enter) (enterArgs .one) configured (by decide)
 theorem one_previewed : Prefix onePreview :=
@@ -462,6 +507,9 @@ end Examples
 #print axioms flock_acquisition
 #print axioms flock_event_conflict
 #print axioms initial_acquisition
+#print axioms Examples.fixture_enabled
+#print axioms Examples.fixture_wrong_event_rejected
+#print axioms Examples.fixture_wrong_state_rejected
 #print axioms Examples.one_held_enabled
 #print axioms Examples.two_conflict_enabled
 #print axioms Examples.one_conflict_enabled

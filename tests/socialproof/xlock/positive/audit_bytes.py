@@ -9,13 +9,14 @@ import re
 
 HERE = Path(__file__).resolve().parent
 CONSTRUCTORS = {
-    "Expr.var", "Expr.str", "Expr.int", "Expr.bool", "Expr.group", "Expr.ite", "Expr.bin",
+    "Expr.slot", "Expr.str", "Expr.int", "Expr.bool", "Expr.group", "Expr.ite", "Expr.bin",
     "Expr.not", "Expr.list", "Expr.set", "Expr.contains", "Expr.quant", "Expr.length",
     "Expr.nth", "Expr.replaceAt", "Expr.field", "Expr.record", "Expr.block", "Expr.andBlock",
     "Expr.guard", "Expr.assignState", "Expr.assignInput", "Expr.allBlock", "Expr.call",
-    "Entry.make", "Block.body", "Block.bind", ".here", ".there", ".nil", ".cons",
+    "Entry.make", "Block.body", "Block.bind", "Ref.slot", ".nil", ".cons",
     ".strEq", ".strNe", ".intEq", ".intNe", ".boolEq", ".le", ".lt", ".ge", ".gt", ".sub",
-    ".conj", ".disj", ".implies", ".int", ".str", "none", "some", "true", "false",
+    ".conj", ".disj", ".implies", ".int", ".str", ".bool", ".result", ".caller",
+    ".state", ".input", ".action", ".list", ".set", "none", "some", "true", "false",
 }
 BODY_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[A-Za-z_.][A-Za-z_.0-9]*|-?\d+|[(),\[\]]|\s+')
 

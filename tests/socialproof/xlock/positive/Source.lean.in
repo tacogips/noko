@@ -76,7 +76,7 @@ structure Checked (code : Code) (lo hi : Nat) (raw : String) : Prop where
   witnessed : ∃ tokens, LexSpan lo hi raw tokens ∧ code.tokens = tokens
   wellFormed : code.valid = true
 
-def Checked.ofSpan {code : Code} {lo hi : Nat} {raw : String} (tokens : List String) (span : LexSpan lo hi raw tokens)
+theorem Checked.ofSpan {code : Code} {lo hi : Nat} {raw : String} (tokens : List String) (span : LexSpan lo hi raw tokens)
     (parsed : code.tokens = tokens) (valid : code.valid = true) :
     Checked code lo hi raw :=
   ⟨⟨tokens, span, parsed⟩, valid⟩

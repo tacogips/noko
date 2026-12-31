@@ -98,6 +98,11 @@ inductive Ref : Ctx → (String × Ty) → Type where
   | here : Ref (b :: Γ) b
   | there : Ref Γ b → Ref (other :: Γ) b
 
+def Ref.slot : (before : Ctx) → (name : String) → (t : Ty) → (after : Ctx) →
+    Ref (before ++ (name, t) :: after) (name, t)
+  | [], _, _, _ => .here
+  | _ :: rest, name, t, after => .there (slot rest name t after)
+
 structure Eval (t : Ty) where
   value : t.Val
   defined : Bool := true
@@ -132,6 +137,12 @@ structure Expr (Γ : Ctx) (t : Ty) where
 
 def Expr.var {b : String × Ty} (r : Ref Γ b) : Expr Γ b.2 :=
   ⟨⟨[b.1], 100, true⟩, r.read⟩
+
+-- Fix the source name before elaborating the result type. The destination
+-- of an argument can have the same type but a different parameter name.
+def Expr.slot (before : Ctx) (name : String) (t : Ty) (after : Ctx) :
+    Expr (before ++ (name, t) :: after) t :=
+  Expr.var (b := (name, t)) (Ref.slot before name t after)
 
 def Expr.str (x : String) : Expr Γ .str :=
   ⟨⟨["\"" ++ x ++ "\""], 100, !(x.toList.any fun c => c == '"' || c == '\\' || c == '\n')⟩,
@@ -319,22 +330,23 @@ def Expr.record (fields : List String) (base : Option (Expr Γ r))
         | some b => b.eval env
       entries.foldl (fun acc e => e.applyEntry env acc) start⟩
 
-inductive Block (Γ : Ctx) (out : Ty) where
-  | body : Expr Γ out → Block Γ out
-  | bind (name : String) (rhs : Expr Γ t) (rest : Block ((name, t) :: Γ) out) : Block Γ out
+-- Compose under a typed environment extension. The extended context is an
+-- argument to bind, so it need not occur in a recursive datatype parameter.
+structure Block (Γ : Ctx) (out : Ty) where
+  code : Code
+  eval : Env Γ → Eval out
 
-def Block.code : Block Γ t → Code
-  | .body x => x.code
-  | .bind n rhs rest =>
-    ⟨["val", n, "="] ++ rhs.code.tokens ++ rest.code.tokens, 0,
-      !(Γ.any fun b => b.1 == n) && rhs.code.valid && rest.code.valid⟩
+def Block.body (x : Expr Γ out) : Block Γ out :=
+  ⟨x.code, x.eval⟩
 
-def Block.eval : Block Γ t → Env Γ → Eval t
-  | .body x, env => x.eval env
-  | .bind _ rhs rest, env =>
-    let x := rhs.eval env
-    let y := rest.eval (.cons x env)
-    ⟨y.value, x.defined && y.defined⟩
+def Block.bind (name : String) (rhs : Expr Γ t) (rest : Block ((name, t) :: Γ) out) :
+    Block Γ out :=
+  ⟨⟨["val", name, "="] ++ rhs.code.tokens ++ rest.code.tokens, 0,
+      !(Γ.any fun b => b.1 == name) && rhs.code.valid && rest.code.valid⟩,
+    fun env =>
+      let x := rhs.eval env
+      let y := rest.eval (.cons x env)
+      ⟨y.value, x.defined && y.defined⟩⟩
 
 def Expr.block (b : Block Γ t) : Expr Γ t :=
   ⟨⟨["{"] ++ b.code.tokens ++ ["}"], 100, b.code.valid⟩, b.eval⟩
@@ -389,7 +401,7 @@ def Kind.prefix : Kind → List String
 
 abbrev globals : Ctx := [("state", .state), ("input", .input)]
 
-def Kind.ambient : Kind → Ctx
+abbrev Kind.ambient : Kind → Ctx
   | .pureDef | .pureVal => []
   | _ => globals
 
@@ -420,10 +432,14 @@ def Decl.run (d : Decl .action params .action) (args : Args [] params) (pre : Wo
   let x := d.body.eval (args.eval .nil (worldEnv pre))
   ⟨x.value, args.defined .nil && x.defined⟩
 
+def stepHolds (d : Decl .action params .action) (args : Args [] params)
+    (pre post : World) : Bool :=
+  let x := d.run args pre
+  x.defined && x.value post
+
 def Step (d : Decl .action params .action) (args : Args [] params)
     (pre post : World) : Prop :=
-  let x := d.run args pre
-  (x.defined && x.value post) = true
+  stepHolds d args pre post = true
 
 namespace Fields
 

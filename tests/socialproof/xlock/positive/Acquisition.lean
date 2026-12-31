@@ -98,6 +98,11 @@ inductive Ref : Ctx → (String × Ty) → Type where
   | here : Ref (b :: Γ) b
   | there : Ref Γ b → Ref (other :: Γ) b
 
+def Ref.slot : (before : Ctx) → (name : String) → (t : Ty) → (after : Ctx) →
+    Ref (before ++ (name, t) :: after) (name, t)
+  | [], _, _, _ => .here
+  | _ :: rest, name, t, after => .there (slot rest name t after)
+
 structure Eval (t : Ty) where
   value : t.Val
   defined : Bool := true
@@ -132,6 +137,12 @@ structure Expr (Γ : Ctx) (t : Ty) where
 
 def Expr.var {b : String × Ty} (r : Ref Γ b) : Expr Γ b.2 :=
   ⟨⟨[b.1], 100, true⟩, r.read⟩
+
+-- Fix the source name before elaborating the result type. The destination
+-- of an argument can have the same type but a different parameter name.
+def Expr.slot (before : Ctx) (name : String) (t : Ty) (after : Ctx) :
+    Expr (before ++ (name, t) :: after) t :=
+  Expr.var (b := (name, t)) (Ref.slot before name t after)
 
 def Expr.str (x : String) : Expr Γ .str :=
   ⟨⟨["\"" ++ x ++ "\""], 100, !(x.toList.any fun c => c == '"' || c == '\\' || c == '\n')⟩,
@@ -319,22 +330,23 @@ def Expr.record (fields : List String) (base : Option (Expr Γ r))
         | some b => b.eval env
       entries.foldl (fun acc e => e.applyEntry env acc) start⟩
 
-inductive Block (Γ : Ctx) (out : Ty) where
-  | body : Expr Γ out → Block Γ out
-  | bind (name : String) (rhs : Expr Γ t) (rest : Block ((name, t) :: Γ) out) : Block Γ out
+-- Compose under a typed environment extension. The extended context is an
+-- argument to bind, so it need not occur in a recursive datatype parameter.
+structure Block (Γ : Ctx) (out : Ty) where
+  code : Code
+  eval : Env Γ → Eval out
 
-def Block.code : Block Γ t → Code
-  | .body x => x.code
-  | .bind n rhs rest =>
-    ⟨["val", n, "="] ++ rhs.code.tokens ++ rest.code.tokens, 0,
-      !(Γ.any fun b => b.1 == n) && rhs.code.valid && rest.code.valid⟩
+def Block.body (x : Expr Γ out) : Block Γ out :=
+  ⟨x.code, x.eval⟩
 
-def Block.eval : Block Γ t → Env Γ → Eval t
-  | .body x, env => x.eval env
-  | .bind _ rhs rest, env =>
-    let x := rhs.eval env
-    let y := rest.eval (.cons x env)
-    ⟨y.value, x.defined && y.defined⟩
+def Block.bind (name : String) (rhs : Expr Γ t) (rest : Block ((name, t) :: Γ) out) :
+    Block Γ out :=
+  ⟨⟨["val", name, "="] ++ rhs.code.tokens ++ rest.code.tokens, 0,
+      !(Γ.any fun b => b.1 == name) && rhs.code.valid && rest.code.valid⟩,
+    fun env =>
+      let x := rhs.eval env
+      let y := rest.eval (.cons x env)
+      ⟨y.value, x.defined && y.defined⟩⟩
 
 def Expr.block (b : Block Γ t) : Expr Γ t :=
   ⟨⟨["{"] ++ b.code.tokens ++ ["}"], 100, b.code.valid⟩, b.eval⟩
@@ -389,7 +401,7 @@ def Kind.prefix : Kind → List String
 
 abbrev globals : Ctx := [("state", .state), ("input", .input)]
 
-def Kind.ambient : Kind → Ctx
+abbrev Kind.ambient : Kind → Ctx
   | .pureDef | .pureVal => []
   | _ => globals
 
@@ -420,10 +432,14 @@ def Decl.run (d : Decl .action params .action) (args : Args [] params) (pre : Wo
   let x := d.body.eval (args.eval .nil (worldEnv pre))
   ⟨x.value, args.defined .nil && x.defined⟩
 
+def stepHolds (d : Decl .action params .action) (args : Args [] params)
+    (pre post : World) : Bool :=
+  let x := d.run args pre
+  x.defined && x.value post
+
 def Step (d : Decl .action params .action) (args : Args [] params)
     (pre post : World) : Prop :=
-  let x := d.run args pre
-  (x.defined && x.value post) = true
+  stepHolds d args pre post = true
 
 namespace Fields
 
@@ -618,7 +634,7 @@ structure Checked (code : Code) (lo hi : Nat) (raw : String) : Prop where
   witnessed : ∃ tokens, LexSpan lo hi raw tokens ∧ code.tokens = tokens
   wellFormed : code.valid = true
 
-def Checked.ofSpan {code : Code} {lo hi : Nat} {raw : String} (tokens : List String) (span : LexSpan lo hi raw tokens)
+theorem Checked.ofSpan {code : Code} {lo hi : Nat} {raw : String} (tokens : List String) (span : LexSpan lo hi raw tokens)
     (parsed : code.tokens = tokens) (valid : code.valid = true) :
     Checked code lo hi raw :=
   ⟨⟨tokens, span, parsed⟩, valid⟩
@@ -1145,7 +1161,7 @@ theorem span_outcome : LexSpan 840 1004 (bytes_8) (tokens_8) :=
   (LexSpan.one (start := 840) lex_8 (show bytes_8.length = 164 from rfl))
 
 def q_outcome : Decl .pureDef [("category", .str), ("phase", .int), ("durable", .bool), ("selected", .bool)] .result :=
-  ⟨"outcome", (Expr.record Fields.result_names none [(Entry.make Fields.result_category (Expr.var .here)), (Entry.make Fields.result_phase (Expr.var (.there .here))), (Entry.make Fields.result_durable (Expr.var (.there (.there .here)))), (Entry.make Fields.result_selected (Expr.var (.there (.there (.there .here)))))] false)⟩
+  ⟨"outcome", (Expr.record Fields.result_names none [(Entry.make Fields.result_category (Expr.slot [] "category" .str [("phase", .int), ("durable", .bool), ("selected", .bool)])), (Entry.make Fields.result_phase (Expr.slot [("category", .str)] "phase" .int [("durable", .bool), ("selected", .bool)])), (Entry.make Fields.result_durable (Expr.slot [("category", .str), ("phase", .int)] "durable" .bool [("selected", .bool)])), (Entry.make Fields.result_selected (Expr.slot [("category", .str), ("phase", .int), ("durable", .bool)] "selected" .bool []))] false)⟩
 
 theorem checked_outcome : Checked (q_outcome.code true true) 840 1004 (bytes_8) :=
   Checked.ofSpan _ span_outcome (by rfl) (by rfl)
@@ -1274,7 +1290,7 @@ theorem span_event : LexSpan 1840 1992 (bytes_23) (tokens_23) :=
   (LexSpan.one (start := 1840) lex_23 (show bytes_23.length = 152 from rfl))
 
 def q_event : Decl .pureDef [("op", .str), ("actor", .int), ("value", .str), ("slot", .int)] .input :=
-  ⟨"event", (Expr.record Fields.input_names none [(Entry.make Fields.input_op (Expr.var .here)), (Entry.make Fields.input_actor (Expr.var (.there .here))), (Entry.make Fields.input_value (Expr.var (.there (.there .here)))), (Entry.make Fields.input_slot (Expr.var (.there (.there (.there .here))))), (Entry.make Fields.input_wall (Expr.int (0))), (Entry.make Fields.input_tick (Expr.int (0))), (Entry.make Fields.input_ok (Expr.bool (false)))] false)⟩
+  ⟨"event", (Expr.record Fields.input_names none [(Entry.make Fields.input_op (Expr.slot [] "op" .str [("actor", .int), ("value", .str), ("slot", .int)])), (Entry.make Fields.input_actor (Expr.slot [("op", .str)] "actor" .int [("value", .str), ("slot", .int)])), (Entry.make Fields.input_value (Expr.slot [("op", .str), ("actor", .int)] "value" .str [("slot", .int)])), (Entry.make Fields.input_slot (Expr.slot [("op", .str), ("actor", .int), ("value", .str)] "slot" .int [])), (Entry.make Fields.input_wall (Expr.int (0))), (Entry.make Fields.input_tick (Expr.int (0))), (Entry.make Fields.input_ok (Expr.bool (false)))] false)⟩
 
 theorem checked_event : Checked (q_event.code true true) 1840 1992 (bytes_23) :=
   Checked.ofSpan _ span_event (by rfl) (by rfl)
@@ -1286,7 +1302,7 @@ theorem span_record : LexSpan 1992 2127 (bytes_24) (tokens_24) :=
   (LexSpan.one (start := 1992) lex_24 (show bytes_24.length = 135 from rfl))
 
 def q_record : Decl .action [("s", .state), ("e", .input)] .action :=
-  ⟨"record", (Expr.block (Block.bind "after" (Expr.var .here) (Block.bind "observed" (Expr.var (.there (.there .here))) (Block.body (Expr.allBlock [(Expr.assignState (Expr.var (.there .here))), (Expr.assignInput (Expr.var .here))] false)))))⟩
+  ⟨"record", (Expr.block (Block.bind "after" (Expr.slot [] "s" .state [("e", .input), ("state", .state), ("input", .input)]) (Block.bind "observed" (Expr.slot [("after", .state), ("s", .state)] "e" .input [("state", .state), ("input", .input)]) (Block.body (Expr.allBlock [(Expr.assignState (Expr.slot [("observed", .input)] "after" .state [("s", .state), ("e", .input), ("state", .state), ("input", .input)])), (Expr.assignInput (Expr.slot [] "observed" .input [("after", .state), ("s", .state), ("e", .input), ("state", .state), ("input", .input)]))] false)))))⟩
 
 theorem checked_record : Checked (q_record.code true true) 1992 2127 (bytes_24) :=
   Checked.ofSpan _ span_record (by rfl) (by rfl)
@@ -1298,7 +1314,7 @@ theorem span_init : LexSpan 2127 2185 (bytes_25) (tokens_25) :=
   (LexSpan.one (start := 2127) lex_25 (show bytes_25.length = 58 from rfl))
 
 def q_init : Decl .action [] .action :=
-  ⟨"init", (Expr.call q_record (.cons .here (.cons (.there .here) .nil)) (.cons (Expr.call q_initial .nil .nil false) (.cons (Expr.call q_event .nil (.cons (Expr.str "init") (.cons (Expr.int (0)) (.cons (Expr.str "") (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)⟩
+  ⟨"init", (Expr.call q_record (.cons (Ref.slot [] "state" .state [("input", .input)]) (.cons (Ref.slot [("state", .state)] "input" .input []) .nil)) (.cons (Expr.call q_initial .nil .nil false) (.cons (Expr.call q_event .nil (.cons (Expr.str "init") (.cons (Expr.int (0)) (.cons (Expr.str "") (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)⟩
 
 theorem checked_init : Checked (q_init.code false false) 2127 2185 (bytes_25) :=
   Checked.ofSpan _ span_init (by rfl) (by rfl)
@@ -1310,7 +1326,7 @@ theorem span_caller : LexSpan 2186 2307 (bytes_27) (tokens_27) :=
   (LexSpan.one (start := 2186) lex_27 (show bytes_27.length = 121 from rfl))
 
 def q_caller : Decl .pureDef [("s", .state), ("a", .int)] .caller :=
-  ⟨"caller", (Expr.ite (Expr.bin .conj (Expr.bin .le (Expr.int (1)) (Expr.var (.there .here))) (Expr.bin .le (Expr.var (.there .here)) (Expr.length (Expr.field Fields.state_callers (Expr.var .here))))) (Expr.nth (Expr.field Fields.state_callers (Expr.var .here)) (Expr.bin .sub (Expr.var (.there .here)) (Expr.int (1)))) (Expr.call q_idle .nil .nil false))⟩
+  ⟨"caller", (Expr.ite (Expr.bin .conj (Expr.bin .le (Expr.int (1)) (Expr.slot [("s", .state)] "a" .int [])) (Expr.bin .le (Expr.slot [("s", .state)] "a" .int []) (Expr.length (Expr.field Fields.state_callers (Expr.slot [] "s" .state [("a", .int)]))))) (Expr.nth (Expr.field Fields.state_callers (Expr.slot [] "s" .state [("a", .int)])) (Expr.bin .sub (Expr.slot [("s", .state)] "a" .int []) (Expr.int (1)))) (Expr.call q_idle .nil .nil false))⟩
 
 theorem checked_caller : Checked (q_caller.code true true) 2186 2307 (bytes_27) :=
   Checked.ofSpan _ span_caller (by rfl) (by rfl)
@@ -1322,7 +1338,7 @@ theorem span_update : LexSpan 2307 2416 (bytes_28) (tokens_28) :=
   (LexSpan.one (start := 2307) lex_28 (show bytes_28.length = 109 from rfl))
 
 def q_update : Decl .pureDef [("s", .state), ("a", .int), ("c", .caller)] .state :=
-  ⟨"update", (Expr.record Fields.state_names (some (Expr.var .here)) [(Entry.make Fields.state_callers (Expr.replaceAt (Expr.field Fields.state_callers (Expr.var .here)) (Expr.bin .sub (Expr.var (.there .here)) (Expr.int (1))) (Expr.var (.there (.there .here)))))] false)⟩
+  ⟨"update", (Expr.record Fields.state_names (some (Expr.slot [] "s" .state [("a", .int), ("c", .caller)])) [(Entry.make Fields.state_callers (Expr.replaceAt (Expr.field Fields.state_callers (Expr.slot [] "s" .state [("a", .int), ("c", .caller)])) (Expr.bin .sub (Expr.slot [("s", .state)] "a" .int [("c", .caller)]) (Expr.int (1))) (Expr.slot [("s", .state), ("a", .int)] "c" .caller [])))] false)⟩
 
 theorem checked_update : Checked (q_update.code true true) 2307 2416 (bytes_28) :=
   Checked.ofSpan _ span_update (by rfl) (by rfl)
@@ -1334,7 +1350,7 @@ theorem span_journal : LexSpan 2416 2527 (bytes_29) (tokens_29) :=
   (LexSpan.one (start := 2416) lex_29 (show bytes_29.length = 111 from rfl))
 
 def q_journal : Decl .pureDef [("s", .state), ("i", .int), ("value", .str)] .state :=
-  ⟨"journal", (Expr.record Fields.state_names (some (Expr.var .here)) [(Entry.make Fields.state_records (Expr.replaceAt (Expr.field Fields.state_records (Expr.var .here)) (Expr.var (.there .here)) (Expr.var (.there (.there .here)))))] false)⟩
+  ⟨"journal", (Expr.record Fields.state_names (some (Expr.slot [] "s" .state [("i", .int), ("value", .str)])) [(Entry.make Fields.state_records (Expr.replaceAt (Expr.field Fields.state_records (Expr.slot [] "s" .state [("i", .int), ("value", .str)])) (Expr.slot [("s", .state)] "i" .int [("value", .str)]) (Expr.slot [("s", .state), ("i", .int)] "value" .str [])))] false)⟩
 
 theorem checked_journal : Checked (q_journal.code true true) 2416 2527 (bytes_29) :=
   Checked.ofSpan _ span_journal (by rfl) (by rfl)
@@ -1346,7 +1362,7 @@ theorem span_row : LexSpan 2527 2642 (bytes_30) (tokens_30) :=
   (LexSpan.one (start := 2527) lex_30 (show bytes_30.length = 115 from rfl))
 
 def q_row : Decl .pureDef [("s", .state), ("i", .int)] .str :=
-  ⟨"row", (Expr.ite (Expr.bin .conj (Expr.bin .le (Expr.int (0)) (Expr.var (.there .here))) (Expr.bin .lt (Expr.var (.there .here)) (Expr.length (Expr.field Fields.state_records (Expr.var .here))))) (Expr.nth (Expr.field Fields.state_records (Expr.var .here)) (Expr.var (.there .here))) (Expr.str "missing"))⟩
+  ⟨"row", (Expr.ite (Expr.bin .conj (Expr.bin .le (Expr.int (0)) (Expr.slot [("s", .state)] "i" .int [])) (Expr.bin .lt (Expr.slot [("s", .state)] "i" .int []) (Expr.length (Expr.field Fields.state_records (Expr.slot [] "s" .state [("i", .int)]))))) (Expr.nth (Expr.field Fields.state_records (Expr.slot [] "s" .state [("i", .int)])) (Expr.slot [("s", .state)] "i" .int [])) (Expr.str "missing"))⟩
 
 theorem checked_row : Checked (q_row.code true true) 2527 2642 (bytes_30) :=
   Checked.ofSpan _ span_row (by rfl) (by rfl)
@@ -1358,7 +1374,7 @@ theorem span_at : LexSpan 2642 2709 (bytes_31) (tokens_31) :=
   (LexSpan.one (start := 2642) lex_31 (show bytes_31.length = 67 from rfl))
 
 def q_at : Decl .stateDef [("a", .int), ("name", .str)] .bool :=
-  ⟨"at", (Expr.bin .strEq (Expr.field Fields.caller_stage (Expr.call q_caller .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) .nil)) true)) (Expr.var (.there .here)))⟩
+  ⟨"at", (Expr.bin .strEq (Expr.field Fields.caller_stage (Expr.call q_caller .nil (.cons (Expr.slot [("a", .int), ("name", .str)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("name", .str), ("state", .state), ("input", .input)]) .nil)) true)) (Expr.slot [("a", .int)] "name" .str [("state", .state), ("input", .input)]))⟩
 
 theorem checked_at : Checked (q_at.code true true) 2642 2709 (bytes_31) :=
   Checked.ofSpan _ span_at (by rfl) (by rfl)
@@ -1370,7 +1386,7 @@ theorem span_advance : LexSpan 2947 3076 (bytes_33) (tokens_33) :=
   (LexSpan.one (start := 2947) lex_33 (show bytes_33.length = 129 from rfl))
 
 def q_advance : Decl .pureDef [("s", .state), ("a", .int), ("nextStage", .str)] .state :=
-  ⟨"advance", (Expr.call q_update .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.var (.there (.there .here)))), (Entry.make Fields.caller_cause (Expr.str ""))] false) .nil))) true)⟩
+  ⟨"advance", (Expr.call q_update .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("nextStage", .str)]) (.cons (Expr.slot [("s", .state)] "a" .int [("nextStage", .str)]) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("nextStage", .str)]) (.cons (Expr.slot [("s", .state)] "a" .int [("nextStage", .str)]) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.slot [("s", .state), ("a", .int)] "nextStage" .str [])), (Entry.make Fields.caller_cause (Expr.str ""))] false) .nil))) true)⟩
 
 theorem checked_advance : Checked (q_advance.code true true) 2947 3076 (bytes_33) :=
   Checked.ofSpan _ span_advance (by rfl) (by rfl)
@@ -1382,7 +1398,7 @@ theorem span_finish : LexSpan 3076 3257 (bytes_34) (tokens_34) :=
   (LexSpan.one (start := 3076) lex_34 (show bytes_34.length = 181 from rfl))
 
 def q_finish : Decl .pureDef [("s", .state), ("a", .int), ("why", .str), ("result", .result)] .state :=
-  ⟨"finish", (Expr.call q_update .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "done")), (Entry.make Fields.caller_dir (Expr.int (0))), (Entry.make Fields.caller_fd (Expr.int (0))), (Entry.make Fields.caller_hold (Expr.str "none")), (Entry.make Fields.caller_cause (Expr.var (.there (.there .here)))), (Entry.make Fields.caller_result (Expr.var (.there (.there (.there .here)))))] false) .nil))) true)⟩
+  ⟨"finish", (Expr.call q_update .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("why", .str), ("result", .result)]) (.cons (Expr.slot [("s", .state)] "a" .int [("why", .str), ("result", .result)]) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("why", .str), ("result", .result)]) (.cons (Expr.slot [("s", .state)] "a" .int [("why", .str), ("result", .result)]) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "done")), (Entry.make Fields.caller_dir (Expr.int (0))), (Entry.make Fields.caller_fd (Expr.int (0))), (Entry.make Fields.caller_hold (Expr.str "none")), (Entry.make Fields.caller_cause (Expr.slot [("s", .state), ("a", .int)] "why" .str [("result", .result)])), (Entry.make Fields.caller_result (Expr.slot [("s", .state), ("a", .int), ("why", .str)] "result" .result []))] false) .nil))) true)⟩
 
 theorem checked_finish : Checked (q_finish.code true true) 3076 3257 (bytes_34) :=
   Checked.ofSpan _ span_finish (by rfl) (by rfl)
@@ -1394,7 +1410,7 @@ theorem span_openFd : LexSpan 3415 3551 (bytes_36) (tokens_36) :=
   (LexSpan.one (start := 3415) lex_36 (show bytes_36.length = 136 from rfl))
 
 def q_openFd : Decl .pureDef [("s", .state), ("a", .int), ("inode", .int)] .state :=
-  ⟨"openFd", (Expr.call q_update .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "validate")), (Entry.make Fields.caller_fd (Expr.var (.there (.there .here)))), (Entry.make Fields.caller_cause (Expr.str ""))] false) .nil))) true)⟩
+  ⟨"openFd", (Expr.call q_update .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("inode", .int)]) (.cons (Expr.slot [("s", .state)] "a" .int [("inode", .int)]) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("inode", .int)]) (.cons (Expr.slot [("s", .state)] "a" .int [("inode", .int)]) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "validate")), (Entry.make Fields.caller_fd (Expr.slot [("s", .state), ("a", .int)] "inode" .int [])), (Entry.make Fields.caller_cause (Expr.str ""))] false) .nil))) true)⟩
 
 theorem checked_openFd : Checked (q_openFd.code true true) 3415 3551 (bytes_36) :=
   Checked.ofSpan _ span_openFd (by rfl) (by rfl)
@@ -1406,7 +1422,7 @@ theorem span_inode : LexSpan 3551 3697 (bytes_37) (tokens_37) :=
   (LexSpan.one (start := 3551) lex_37 (show bytes_37.length = 146 from rfl))
 
 def q_inode : Decl .pureDef [("leaf", .str)] .int :=
-  ⟨"inode", (Expr.ite (Expr.bin .disj (Expr.bin .disj (Expr.bin .strEq (Expr.var .here) (Expr.str "safe")) (Expr.bin .strEq (Expr.var .here) (Expr.str "unsafe"))) (Expr.bin .strEq (Expr.var .here) (Expr.str "disposable"))) (Expr.int (1)) (Expr.ite (Expr.bin .strEq (Expr.var .here) (Expr.str "replacement")) (Expr.int (2)) (Expr.int (0))))⟩
+  ⟨"inode", (Expr.ite (Expr.bin .disj (Expr.bin .disj (Expr.bin .strEq (Expr.slot [] "leaf" .str []) (Expr.str "safe")) (Expr.bin .strEq (Expr.slot [] "leaf" .str []) (Expr.str "unsafe"))) (Expr.bin .strEq (Expr.slot [] "leaf" .str []) (Expr.str "disposable"))) (Expr.int (1)) (Expr.ite (Expr.bin .strEq (Expr.slot [] "leaf" .str []) (Expr.str "replacement")) (Expr.int (2)) (Expr.int (0))))⟩
 
 theorem checked_inode : Checked (q_inode.code true true) 3551 3697 (bytes_37) :=
   Checked.ofSpan _ span_inode (by rfl) (by rfl)
@@ -1418,7 +1434,7 @@ theorem span_fixture : LexSpan 4254 4403 (bytes_41) (tokens_41) :=
   (LexSpan.one (start := 4254) lex_41 (show bytes_41.length = 149 from rfl))
 
 def q_fixture : Decl .action [("leaf", .str)] .action :=
-  ⟨"fixture", (Expr.allBlock [(Expr.guard (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.var (.there .here))) (Expr.str "unconfigured"))), (Expr.call q_record (.cons (.there .here) (.cons (.there (.there .here)) .nil)) (.cons (Expr.record Fields.state_names (some (Expr.var (.there .here))) [(Entry.make Fields.state_leaf (Expr.var .here))] false) (.cons (Expr.call q_event .nil (.cons (Expr.str "fixture") (.cons (Expr.int (0)) (.cons (Expr.var .here) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)⟩
+  ⟨"fixture", (Expr.allBlock [(Expr.guard (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.slot [("leaf", .str)] "state" .state [("input", .input)])) (Expr.str "unconfigured"))), (Expr.call q_record (.cons (Ref.slot [("leaf", .str)] "state" .state [("input", .input)]) (.cons (Ref.slot [("leaf", .str), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.record Fields.state_names (some (Expr.slot [("leaf", .str)] "state" .state [("input", .input)])) [(Entry.make Fields.state_leaf (Expr.slot [] "leaf" .str [("state", .state), ("input", .input)]))] false) (.cons (Expr.call q_event .nil (.cons (Expr.str "fixture") (.cons (Expr.int (0)) (.cons (Expr.slot [] "leaf" .str [("state", .state), ("input", .input)]) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)⟩
 
 theorem checked_fixture : Checked (q_fixture.code true true) 4254 4403 (bytes_41) :=
   Checked.ofSpan _ span_fixture (by rfl) (by rfl)
@@ -1436,7 +1452,7 @@ theorem span_enterAt : LexSpan 4562 5123 ((bytes_43 ++ (bytes_44 ++ bytes_45))) 
   (LexSpan.join (LexSpan.one (start := 4562) lex_43 (show bytes_43.length = 249 from rfl)) (LexSpan.join (LexSpan.one (start := 4811) lex_44 (show bytes_44.length = 235 from rfl)) (LexSpan.one (start := 5046) lex_45 (show bytes_45.length = 77 from rfl))))
 
 def q_enterAt : Decl .action [("a", .int), ("kind", .str), ("age", .int)] .action :=
-  ⟨"enterAt", (Expr.block (Block.bind "who" (Expr.call q_caller .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var .here) .nil)) true) (Block.bind "nextStage" (Expr.ite (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "apply")) (Expr.str "applyPreview") (Expr.str "statusPreview")) (Block.body (Expr.allBlock [(Expr.guard (Expr.contains .int (Expr.call q_roles .nil .nil false) (Expr.var (.there (.there .here))))), (Expr.guard (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.var (.there (.there (.there (.there (.there .here))))))) (Expr.str "unconfigured"))), (Expr.guard (Expr.bin .strEq (Expr.field Fields.caller_hold (Expr.var (.there .here))) (Expr.str "none"))), (Expr.guard (Expr.bin .disj (Expr.bin .strNe (Expr.var (.there (.there (.there .here)))) (Expr.str "apply")) (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.var (.there (.there (.there (.there (.there .here))))))) (Expr.str "vanished")))), (Expr.guard (Expr.bin .disj (Expr.bin .strEq (Expr.field Fields.caller_stage (Expr.var (.there .here))) (Expr.str "idle")) (Expr.group (Expr.bin .conj (Expr.not (Expr.field Fields.caller_again (Expr.var (.there .here)))) (Expr.contains .str (Expr.set [(Expr.str "done"), (Expr.str "crashed")]) (Expr.field Fields.caller_stage (Expr.var (.there .here)))))))), (Expr.call q_record (.cons (.there (.there (.there (.there (.there .here))))) (.cons (.there (.there (.there (.there (.there (.there .here)))))) .nil)) (.cons (Expr.call q_update .nil (.cons (Expr.var (.there (.there (.there (.there (.there .here)))))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.record Fields.caller_names (some (Expr.call q_idle .nil .nil false)) [(Entry.make Fields.caller_stage (Expr.var .here)), (Entry.make Fields.caller_again (Expr.bin .strNe (Expr.field Fields.caller_stage (Expr.var (.there .here))) (Expr.str "idle")))] false) .nil))) true) (.cons (Expr.record Fields.input_names (some (Expr.call q_event .nil (.cons (Expr.str "enter") (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.int (-1)) .nil)))) true)) [(Entry.make Fields.input_wall (Expr.var (.there (.there (.there (.there .here)))))), (Entry.make Fields.input_tick (Expr.var (.there (.there (.there (.there .here))))))] false) .nil)) true)] true)))))⟩
+  ⟨"enterAt", (Expr.block (Block.bind "who" (Expr.call q_caller .nil (.cons (Expr.slot [("a", .int), ("kind", .str), ("age", .int)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("kind", .str), ("age", .int), ("state", .state), ("input", .input)]) .nil)) true) (Block.bind "nextStage" (Expr.ite (Expr.bin .strEq (Expr.slot [("who", .caller), ("a", .int)] "kind" .str [("age", .int), ("state", .state), ("input", .input)]) (Expr.str "apply")) (Expr.str "applyPreview") (Expr.str "statusPreview")) (Block.body (Expr.allBlock [(Expr.guard (Expr.contains .int (Expr.call q_roles .nil .nil false) (Expr.slot [("nextStage", .str), ("who", .caller)] "a" .int [("kind", .str), ("age", .int), ("state", .state), ("input", .input)]))), (Expr.guard (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.slot [("nextStage", .str), ("who", .caller), ("a", .int), ("kind", .str), ("age", .int)] "state" .state [("input", .input)])) (Expr.str "unconfigured"))), (Expr.guard (Expr.bin .strEq (Expr.field Fields.caller_hold (Expr.slot [("nextStage", .str)] "who" .caller [("a", .int), ("kind", .str), ("age", .int), ("state", .state), ("input", .input)])) (Expr.str "none"))), (Expr.guard (Expr.bin .disj (Expr.bin .strNe (Expr.slot [("nextStage", .str), ("who", .caller), ("a", .int)] "kind" .str [("age", .int), ("state", .state), ("input", .input)]) (Expr.str "apply")) (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.slot [("nextStage", .str), ("who", .caller), ("a", .int), ("kind", .str), ("age", .int)] "state" .state [("input", .input)])) (Expr.str "vanished")))), (Expr.guard (Expr.bin .disj (Expr.bin .strEq (Expr.field Fields.caller_stage (Expr.slot [("nextStage", .str)] "who" .caller [("a", .int), ("kind", .str), ("age", .int), ("state", .state), ("input", .input)])) (Expr.str "idle")) (Expr.group (Expr.bin .conj (Expr.not (Expr.field Fields.caller_again (Expr.slot [("nextStage", .str)] "who" .caller [("a", .int), ("kind", .str), ("age", .int), ("state", .state), ("input", .input)]))) (Expr.contains .str (Expr.set [(Expr.str "done"), (Expr.str "crashed")]) (Expr.field Fields.caller_stage (Expr.slot [("nextStage", .str)] "who" .caller [("a", .int), ("kind", .str), ("age", .int), ("state", .state), ("input", .input)]))))))), (Expr.call q_record (.cons (Ref.slot [("nextStage", .str), ("who", .caller), ("a", .int), ("kind", .str), ("age", .int)] "state" .state [("input", .input)]) (.cons (Ref.slot [("nextStage", .str), ("who", .caller), ("a", .int), ("kind", .str), ("age", .int), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.call q_update .nil (.cons (Expr.slot [("nextStage", .str), ("who", .caller), ("a", .int), ("kind", .str), ("age", .int)] "state" .state [("input", .input)]) (.cons (Expr.slot [("nextStage", .str), ("who", .caller)] "a" .int [("kind", .str), ("age", .int), ("state", .state), ("input", .input)]) (.cons (Expr.record Fields.caller_names (some (Expr.call q_idle .nil .nil false)) [(Entry.make Fields.caller_stage (Expr.slot [] "nextStage" .str [("who", .caller), ("a", .int), ("kind", .str), ("age", .int), ("state", .state), ("input", .input)])), (Entry.make Fields.caller_again (Expr.bin .strNe (Expr.field Fields.caller_stage (Expr.slot [("nextStage", .str)] "who" .caller [("a", .int), ("kind", .str), ("age", .int), ("state", .state), ("input", .input)])) (Expr.str "idle")))] false) .nil))) true) (.cons (Expr.record Fields.input_names (some (Expr.call q_event .nil (.cons (Expr.str "enter") (.cons (Expr.slot [("nextStage", .str), ("who", .caller)] "a" .int [("kind", .str), ("age", .int), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("nextStage", .str), ("who", .caller), ("a", .int)] "kind" .str [("age", .int), ("state", .state), ("input", .input)]) (.cons (Expr.int (-1)) .nil)))) true)) [(Entry.make Fields.input_wall (Expr.slot [("nextStage", .str), ("who", .caller), ("a", .int), ("kind", .str)] "age" .int [("state", .state), ("input", .input)])), (Entry.make Fields.input_tick (Expr.slot [("nextStage", .str), ("who", .caller), ("a", .int), ("kind", .str)] "age" .int [("state", .state), ("input", .input)]))] false) .nil)) true)] true)))))⟩
 
 theorem checked_enterAt : Checked (q_enterAt.code true true) 4562 5123 ((bytes_43 ++ (bytes_44 ++ bytes_45))) :=
   Checked.ofSpan _ span_enterAt (by rfl) (by rfl)
@@ -1448,7 +1464,7 @@ theorem span_enter : LexSpan 5123 5187 (bytes_46) (tokens_46) :=
   (LexSpan.one (start := 5123) lex_46 (show bytes_46.length = 64 from rfl))
 
 def q_enter : Decl .action [("a", .int), ("kind", .str)] .action :=
-  ⟨"enter", (Expr.call q_enterAt (.cons (.there (.there .here)) (.cons (.there (.there (.there .here))) .nil)) (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.int (299)) .nil))) true)⟩
+  ⟨"enter", (Expr.call q_enterAt (.cons (Ref.slot [("a", .int), ("kind", .str)] "state" .state [("input", .input)]) (.cons (Ref.slot [("a", .int), ("kind", .str), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [] "a" .int [("kind", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("a", .int)] "kind" .str [("state", .state), ("input", .input)]) (.cons (Expr.int (299)) .nil))) true)⟩
 
 theorem checked_enter : Checked (q_enter.code true true) 5123 5187 (bytes_46) :=
   Checked.ofSpan _ span_enter (by rfl) (by rfl)
@@ -1463,7 +1479,7 @@ theorem span_preview : LexSpan 5518 5907 ((bytes_49 ++ bytes_50)) ((tokens_49 ++
   (LexSpan.join (LexSpan.one (start := 5518) lex_49 (show bytes_49.length = 244 from rfl)) (LexSpan.one (start := 5762) lex_50 (show bytes_50.length = 145 from rfl)))
 
 def q_preview : Decl .action [("a", .int), ("kind", .str), ("admitted", .bool)] .action :=
-  ⟨"preview", (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there (.there .here))) (.cons (.there (.there (.there (.there .here)))) .nil)) (.cons (Expr.var .here) (.cons (Expr.ite (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "apply")) (Expr.str "applyPreview") (Expr.str "statusPreview")) .nil)) true)), (Expr.call q_record (.cons (.there (.there (.there .here))) (.cons (.there (.there (.there (.there .here)))) .nil)) (.cons (Expr.ite (Expr.not (Expr.var (.there (.there .here)))) (Expr.call q_finish .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var .here) (.cons (Expr.ite (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "apply")) (Expr.str "applyPreview") (Expr.str "statusPreview")) (.cons (Expr.call q_d0 .nil .nil false) .nil)))) true) (Expr.call q_advance .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var .here) (.cons (Expr.ite (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "apply")) (Expr.str "readApply") (Expr.str "readStatus")) .nil))) true)) (.cons (Expr.record Fields.input_names (some (Expr.call q_event .nil (.cons (Expr.str "preview") (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.int (-1)) .nil)))) true)) [(Entry.make Fields.input_ok (Expr.var (.there (.there .here))))] false) .nil)) true)] true)⟩
+  ⟨"preview", (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("a", .int), ("kind", .str), ("admitted", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("a", .int), ("kind", .str), ("admitted", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [] "a" .int [("kind", .str), ("admitted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.bin .strEq (Expr.slot [("a", .int)] "kind" .str [("admitted", .bool), ("state", .state), ("input", .input)]) (Expr.str "apply")) (Expr.str "applyPreview") (Expr.str "statusPreview")) .nil)) true)), (Expr.call q_record (.cons (Ref.slot [("a", .int), ("kind", .str), ("admitted", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("a", .int), ("kind", .str), ("admitted", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.ite (Expr.not (Expr.slot [("a", .int), ("kind", .str)] "admitted" .bool [("state", .state), ("input", .input)])) (Expr.call q_finish .nil (.cons (Expr.slot [("a", .int), ("kind", .str), ("admitted", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("kind", .str), ("admitted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.bin .strEq (Expr.slot [("a", .int)] "kind" .str [("admitted", .bool), ("state", .state), ("input", .input)]) (Expr.str "apply")) (Expr.str "applyPreview") (Expr.str "statusPreview")) (.cons (Expr.call q_d0 .nil .nil false) .nil)))) true) (Expr.call q_advance .nil (.cons (Expr.slot [("a", .int), ("kind", .str), ("admitted", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("kind", .str), ("admitted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.bin .strEq (Expr.slot [("a", .int)] "kind" .str [("admitted", .bool), ("state", .state), ("input", .input)]) (Expr.str "apply")) (Expr.str "readApply") (Expr.str "readStatus")) .nil))) true)) (.cons (Expr.record Fields.input_names (some (Expr.call q_event .nil (.cons (Expr.str "preview") (.cons (Expr.slot [] "a" .int [("kind", .str), ("admitted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("a", .int)] "kind" .str [("admitted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.int (-1)) .nil)))) true)) [(Entry.make Fields.input_ok (Expr.slot [("a", .int), ("kind", .str)] "admitted" .bool [("state", .state), ("input", .input)]))] false) .nil)) true)] true)⟩
 
 theorem checked_preview : Checked (q_preview.code true true) 5518 5907 ((bytes_49 ++ bytes_50)) :=
   Checked.ofSpan _ span_preview (by rfl) (by rfl)
@@ -1475,7 +1491,7 @@ theorem span_seen : LexSpan 6321 6517 (bytes_53) (tokens_53) :=
   (LexSpan.one (start := 6321) lex_53 (show bytes_53.length = 196 from rfl))
 
 def q_seen : Decl .pureDef [("s", .state), ("i", .int), ("probe", .str)] .str :=
-  ⟨"seen", (Expr.ite (Expr.bin .strNe (Expr.var (.there (.there .here))) (Expr.str "ok")) (Expr.var (.there (.there .here))) (Expr.ite (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) .nil)) true) (Expr.str "missing")) (Expr.str "missing") (Expr.ite (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) .nil)) true) (Expr.str "partial")) (Expr.str "invalid") (Expr.str "verified"))))⟩
+  ⟨"seen", (Expr.ite (Expr.bin .strNe (Expr.slot [("s", .state), ("i", .int)] "probe" .str []) (Expr.str "ok")) (Expr.slot [("s", .state), ("i", .int)] "probe" .str []) (Expr.ite (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.slot [] "s" .state [("i", .int), ("probe", .str)]) (.cons (Expr.slot [("s", .state)] "i" .int [("probe", .str)]) .nil)) true) (Expr.str "missing")) (Expr.str "missing") (Expr.ite (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.slot [] "s" .state [("i", .int), ("probe", .str)]) (.cons (Expr.slot [("s", .state)] "i" .int [("probe", .str)]) .nil)) true) (Expr.str "partial")) (Expr.str "invalid") (Expr.str "verified"))))⟩
 
 theorem checked_seen : Checked (q_seen.code true true) 6321 6517 (bytes_53) :=
   Checked.ofSpan _ span_seen (by rfl) (by rfl)
@@ -1487,7 +1503,7 @@ theorem span_readSynced : LexSpan 6517 6645 (bytes_54) (tokens_54) :=
   (LexSpan.one (start := 6517) lex_54 (show bytes_54.length = 128 from rfl))
 
 def q_readSynced : Decl .pureDef [("s", .state), ("i", .int), ("observed", .str)] .state :=
-  ⟨"readSynced", (Expr.ite (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "verified")) (Expr.call q_journal .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.str "durable") .nil))) true) (Expr.var .here))⟩
+  ⟨"readSynced", (Expr.ite (Expr.bin .strEq (Expr.slot [("s", .state), ("i", .int)] "observed" .str []) (Expr.str "verified")) (Expr.call q_journal .nil (.cons (Expr.slot [] "s" .state [("i", .int), ("observed", .str)]) (.cons (Expr.slot [("s", .state)] "i" .int [("observed", .str)]) (.cons (Expr.str "durable") .nil))) true) (Expr.slot [] "s" .state [("i", .int), ("observed", .str)]))⟩
 
 theorem checked_readSynced : Checked (q_readSynced.code true true) 6517 6645 (bytes_54) :=
   Checked.ofSpan _ span_readSynced (by rfl) (by rfl)
@@ -1523,7 +1539,7 @@ theorem span_read : LexSpan 6645 8436 ((((bytes_55 ++ bytes_56) ++ (bytes_57 ++ 
   (LexSpan.join (LexSpan.join (LexSpan.join (LexSpan.one (start := 6645) lex_55 (show bytes_55.length = 244 from rfl)) (LexSpan.one (start := 6889) lex_56 (show bytes_56.length = 238 from rfl))) (LexSpan.join (LexSpan.one (start := 7127) lex_57 (show bytes_57.length = 187 from rfl)) (LexSpan.one (start := 7314) lex_58 (show bytes_58.length = 180 from rfl)))) (LexSpan.join (LexSpan.join (LexSpan.one (start := 7494) lex_59 (show bytes_59.length = 255 from rfl)) (LexSpan.one (start := 7749) lex_60 (show bytes_60.length = 214 from rfl))) (LexSpan.join (LexSpan.one (start := 7963) lex_61 (show bytes_61.length = 195 from rfl)) (LexSpan.join (LexSpan.one (start := 8158) lex_62 (show bytes_62.length = 215 from rfl)) (LexSpan.one (start := 8373) lex_63 (show bytes_63.length = 63 from rfl))))))
 
 def q_read : Decl .action [("a", .int), ("site", .str), ("probe", .str)] .action :=
-  ⟨"read", (Expr.block (Block.bind "i" (Expr.ite (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "readReceipt")) (Expr.int (3)) (Expr.ite (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "readClaim")) (Expr.int (2)) (Expr.ite (Expr.bin .disj (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "readAction")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "readUnusedAction"))) (Expr.int (1)) (Expr.int (0))))) (Block.bind "seenNow" (Expr.call q_seen .nil (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) .nil))) true) (Block.bind "s" (Expr.call q_readSynced .nil (.cons (Expr.var (.there (.there (.there (.there (.there .here)))))) (.cons (Expr.var (.there .here)) (.cons (Expr.var .here) .nil))) true) (Block.bind "nextStage" (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readApply")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "missing"))) (Expr.call q_advance .nil (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.str "directory") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readApply")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.str "statusPreview") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readStatus")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "missing"))) (Expr.call q_advance .nil (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.str "readUnusedAction") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readStatus")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.str "readAction") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readAction")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.str "scanLive") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readClaim")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.str "readReceipt") .nil))) true) (Expr.ite (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readApply")) (Expr.call q_finish .nil (.cons (Expr.var .here) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.ite (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "invalid")) (Expr.str "consumed:invalid") (Expr.str "consumed:uncertain")) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true) (Expr.block (Block.bind "result" (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readReceipt")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "verified"))) (Expr.call q_outcome .nil (.cons (Expr.field Fields.state_reply (Expr.var .here)) (.cons (Expr.int (1)) (.cons (Expr.bool (true)) (.cons (Expr.bool (false)) .nil)))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there .here))))) (Expr.str "readUnusedAction")) (Expr.bin .strEq (Expr.var (.there .here)) (Expr.str "missing"))) (Expr.call q_unsent0 .nil .nil false) (Expr.ite (Expr.bin .ge (Expr.var (.there (.there .here))) (Expr.int (2))) (Expr.call q_u1 .nil .nil false) (Expr.call q_u0 .nil .nil false)))) (Block.bind "cause" (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there (.there .here)))))) (Expr.str "readReceipt")) (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "verified"))) (Expr.str "readReceipt:verified") (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there (.there .here)))))) (Expr.str "readReceipt")) (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "unrelated"))) (Expr.str "readReceipt:unrelated") (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.var (.there (.there (.there (.there (.there .here)))))) (Expr.str "readClaim")) (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "unrelated"))) (Expr.str "readClaim:unrelated") (Expr.var (.there (.there .here)))))) (Block.body (Expr.call q_update .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there (.there (.there (.there (.there .here)))))) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there (.there (.there (.there (.there .here)))))) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "readReturn")), (Entry.make Fields.caller_cause (Expr.var .here)), (Entry.make Fields.caller_result (Expr.var (.there .here)))] false) .nil))) true)))))))))))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there (.there (.there (.there (.there (.there .here))))))) (.cons (.there (.there (.there (.there (.there (.there (.there (.there .here)))))))) .nil)) (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there (.there (.there (.there (.there .here)))))) .nil)) true)), (Expr.guard (Expr.bin .disj (Expr.bin .disj (Expr.bin .strNe (Expr.var (.there (.there (.there (.there (.there (.there .here))))))) (Expr.str "unrelated")) (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.var (.there (.there (.there (.there (.there (.there (.there .here)))))))) (.cons (Expr.var (.there (.there (.there .here)))) .nil)) true) (Expr.str "full"))) (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.var (.there (.there (.there (.there (.there (.there (.there .here)))))))) (.cons (Expr.var (.there (.there (.there .here)))) .nil)) true) (Expr.str "durable")))), (Expr.call q_record (.cons (.there (.there (.there (.there (.there (.there (.there .here))))))) (.cons (.there (.there (.there (.there (.there (.there (.there (.there .here)))))))) .nil)) (.cons (Expr.var .here) (.cons (Expr.call q_event .nil (.cons (Expr.var (.there (.there (.there (.there (.there .here)))))) (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there (.there (.there .here)))) .nil)))) true) .nil)) true)] true)))))))⟩
+  ⟨"read", (Expr.block (Block.bind "i" (Expr.ite (Expr.bin .strEq (Expr.slot [("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readReceipt")) (Expr.int (3)) (Expr.ite (Expr.bin .strEq (Expr.slot [("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readClaim")) (Expr.int (2)) (Expr.ite (Expr.bin .disj (Expr.bin .strEq (Expr.slot [("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readAction")) (Expr.bin .strEq (Expr.slot [("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readUnusedAction"))) (Expr.int (1)) (Expr.int (0))))) (Block.bind "seenNow" (Expr.call q_seen .nil (.cons (Expr.slot [("i", .int), ("a", .int), ("site", .str), ("probe", .str)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "i" .int [("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("i", .int), ("a", .int), ("site", .str)] "probe" .str [("state", .state), ("input", .input)]) .nil))) true) (Block.bind "s" (Expr.call q_readSynced .nil (.cons (Expr.slot [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str)] "state" .state [("input", .input)]) (.cons (Expr.slot [("seenNow", .str)] "i" .int [("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) .nil))) true) (Block.bind "nextStage" (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readApply")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "missing"))) (Expr.call q_advance .nil (.cons (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.str "directory") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readApply")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.str "statusPreview") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readStatus")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "missing"))) (Expr.call q_advance .nil (.cons (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.str "readUnusedAction") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readStatus")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.str "readAction") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readAction")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.str "scanLive") .nil))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readClaim")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "verified"))) (Expr.call q_advance .nil (.cons (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.str "readReceipt") .nil))) true) (Expr.ite (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readApply")) (Expr.call q_finish .nil (.cons (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "invalid")) (Expr.str "consumed:invalid") (Expr.str "consumed:uncertain")) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true) (Expr.block (Block.bind "result" (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readReceipt")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "verified"))) (Expr.call q_outcome .nil (.cons (Expr.field Fields.state_reply (Expr.slot [] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)])) (.cons (Expr.int (1)) (.cons (Expr.bool (true)) (.cons (Expr.bool (false)) .nil)))) true) (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readUnusedAction")) (Expr.bin .strEq (Expr.slot [("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "missing"))) (Expr.call q_unsent0 .nil .nil false) (Expr.ite (Expr.bin .ge (Expr.slot [("s", .state), ("seenNow", .str)] "i" .int [("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.int (2))) (Expr.call q_u1 .nil .nil false) (Expr.call q_u0 .nil .nil false)))) (Block.bind "cause" (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("result", .result), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readReceipt")) (Expr.bin .strEq (Expr.slot [("result", .result), ("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "verified"))) (Expr.str "readReceipt:verified") (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("result", .result), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readReceipt")) (Expr.bin .strEq (Expr.slot [("result", .result), ("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "unrelated"))) (Expr.str "readReceipt:unrelated") (Expr.ite (Expr.bin .conj (Expr.bin .strEq (Expr.slot [("result", .result), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "readClaim")) (Expr.bin .strEq (Expr.slot [("result", .result), ("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (Expr.str "unrelated"))) (Expr.str "readClaim:unrelated") (Expr.slot [("result", .result), ("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)])))) (Block.body (Expr.call q_update .nil (.cons (Expr.slot [("cause", .str), ("result", .result)] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("cause", .str), ("result", .result), ("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.slot [("cause", .str), ("result", .result)] "s" .state [("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("cause", .str), ("result", .result), ("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "readReturn")), (Entry.make Fields.caller_cause (Expr.slot [] "cause" .str [("result", .result), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)])), (Entry.make Fields.caller_result (Expr.slot [("cause", .str)] "result" .result [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]))] false) .nil))) true)))))))))))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str)] "state" .state [("input", .input)]) (.cons (Ref.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) .nil)) true)), (Expr.guard (Expr.bin .disj (Expr.bin .disj (Expr.bin .strNe (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str)] "probe" .str [("state", .state), ("input", .input)]) (Expr.str "unrelated")) (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str)] "state" .state [("input", .input)]) (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str)] "i" .int [("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) .nil)) true) (Expr.str "full"))) (Expr.bin .strEq (Expr.call q_row .nil (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str)] "state" .state [("input", .input)]) (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str)] "i" .int [("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) .nil)) true) (Expr.str "durable")))), (Expr.call q_record (.cons (Ref.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str)] "state" .state [("input", .input)]) (.cons (Ref.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [] "nextStage" .state [("s", .state), ("seenNow", .str), ("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.call q_event .nil (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int), ("a", .int)] "site" .str [("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str), ("i", .int)] "a" .int [("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("nextStage", .state), ("s", .state)] "seenNow" .str [("i", .int), ("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("nextStage", .state), ("s", .state), ("seenNow", .str)] "i" .int [("a", .int), ("site", .str), ("probe", .str), ("state", .state), ("input", .input)]) .nil)))) true) .nil)) true)] true)))))))⟩
 
 theorem checked_read : Checked (q_read.code true true) 6645 8436 ((((bytes_55 ++ bytes_56) ++ (bytes_57 ++ bytes_58)) ++ ((bytes_59 ++ bytes_60) ++ (bytes_61 ++ (bytes_62 ++ bytes_63))))) :=
   Checked.ofSpan _ span_read (by rfl) (by rfl)
@@ -1538,7 +1554,7 @@ theorem span_directory : LexSpan 9253 9554 ((bytes_68 ++ bytes_69)) ((tokens_68 
   (LexSpan.join (LexSpan.one (start := 9253) lex_68 (show bytes_68.length = 226 from rfl)) (LexSpan.one (start := 9479) lex_69 (show bytes_69.length = 75 from rfl)))
 
 def q_directory : Decl .action [("a", .int), ("trusted", .bool)] .action :=
-  ⟨"directory", (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there .here)) (.cons (.there (.there (.there .here))) .nil)) (.cons (Expr.var .here) (.cons (Expr.str "directory") .nil)) true)), (Expr.call q_record (.cons (.there (.there .here)) (.cons (.there (.there (.there .here))) .nil)) (.cons (Expr.ite (Expr.var (.there .here)) (Expr.call q_update .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "exclusive")), (Entry.make Fields.caller_dir (Expr.int (1)))] false) .nil))) true) (Expr.call q_finish .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) (.cons (Expr.str "directoryUnsafe") (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "directory") (.cons (Expr.var .here) (.cons (Expr.ite (Expr.var (.there .here)) (Expr.str "pinned") (Expr.str "unsafe")) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)⟩
+  ⟨"directory", (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("a", .int), ("trusted", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("a", .int), ("trusted", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [] "a" .int [("trusted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "directory") .nil)) true)), (Expr.call q_record (.cons (Ref.slot [("a", .int), ("trusted", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("a", .int), ("trusted", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.ite (Expr.slot [("a", .int)] "trusted" .bool [("state", .state), ("input", .input)]) (Expr.call q_update .nil (.cons (Expr.slot [("a", .int), ("trusted", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("trusted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.slot [("a", .int), ("trusted", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("trusted", .bool), ("state", .state), ("input", .input)]) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "exclusive")), (Entry.make Fields.caller_dir (Expr.int (1)))] false) .nil))) true) (Expr.call q_finish .nil (.cons (Expr.slot [("a", .int), ("trusted", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("trusted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "directoryUnsafe") (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "directory") (.cons (Expr.slot [] "a" .int [("trusted", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.slot [("a", .int)] "trusted" .bool [("state", .state), ("input", .input)]) (Expr.str "pinned") (Expr.str "unsafe")) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)⟩
 
 theorem checked_directory : Checked (q_directory.code true true) 9253 9554 ((bytes_68 ++ bytes_69)) :=
   Checked.ofSpan _ span_directory (by rfl) (by rfl)
@@ -1556,7 +1572,7 @@ theorem span_exclusive : LexSpan 9554 10149 ((bytes_70 ++ (bytes_71 ++ bytes_72)
   (LexSpan.join (LexSpan.one (start := 9554) lex_70 (show bytes_70.length = 187 from rfl)) (LexSpan.join (LexSpan.one (start := 9741) lex_71 (show bytes_71.length = 209 from rfl)) (LexSpan.one (start := 9950) lex_72 (show bytes_72.length = 199 from rfl))))
 
 def q_exclusive : Decl .action [("a", .int), ("error", .str), ("badFallback", .bool)] .action :=
-  ⟨"exclusive", (Expr.block (Block.bind "created" (Expr.record Fields.state_names (some (Expr.var (.there (.there (.there .here))))) [(Entry.make Fields.state_leaf (Expr.str "safe")), (Entry.make Fields.state_creator (Expr.var .here))] false) (Block.bind "after" (Expr.ite (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "created")) (Expr.call q_openFd .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.int (1)) .nil))) true) (Expr.ite (Expr.bin .disj (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "EEXIST")) (Expr.var (.there (.there (.there .here))))) (Expr.call q_advance .nil (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there .here)) (.cons (Expr.str "lookup") .nil))) true) (Expr.call q_finish .nil (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there .here)) (.cons (Expr.ite (Expr.bin .strEq (Expr.var (.there (.there .here))) (Expr.str "ENOENT")) (Expr.str "exclusive:ENOENT") (Expr.str "exclusive:EIO")) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there (.there (.there (.there .here))))) (.cons (.there (.there (.there (.there (.there (.there .here)))))) .nil)) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.str "exclusive") .nil)) true)), (Expr.guard (Expr.bin .disj (Expr.bin .strNe (Expr.var (.there (.there (.there .here)))) (Expr.str "created")) (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.var (.there (.there (.there (.there (.there .here))))))) (Expr.str "absent")))), (Expr.guard (Expr.bin .disj (Expr.bin .strNe (Expr.var (.there (.there (.there .here)))) (Expr.str "EEXIST")) (Expr.group (Expr.bin .conj (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.var (.there (.there (.there (.there (.there .here))))))) (Expr.str "absent")) (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.var (.there (.there (.there (.there (.there .here))))))) (Expr.str "vanished")))))), (Expr.call q_record (.cons (.there (.there (.there (.there (.there .here))))) (.cons (.there (.there (.there (.there (.there (.there .here)))))) .nil)) (.cons (Expr.var .here) (.cons (Expr.call q_event .nil (.cons (Expr.str "exclusive") (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)))))⟩
+  ⟨"exclusive", (Expr.block (Block.bind "created" (Expr.record Fields.state_names (some (Expr.slot [("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)])) [(Entry.make Fields.state_leaf (Expr.str "safe")), (Entry.make Fields.state_creator (Expr.slot [] "a" .int [("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]))] false) (Block.bind "after" (Expr.ite (Expr.bin .strEq (Expr.slot [("created", .state), ("a", .int)] "error" .str [("badFallback", .bool), ("state", .state), ("input", .input)]) (Expr.str "created")) (Expr.call q_openFd .nil (.cons (Expr.slot [] "created" .state [("a", .int), ("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("created", .state)] "a" .int [("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.int (1)) .nil))) true) (Expr.ite (Expr.bin .disj (Expr.bin .strEq (Expr.slot [("created", .state), ("a", .int)] "error" .str [("badFallback", .bool), ("state", .state), ("input", .input)]) (Expr.str "EEXIST")) (Expr.slot [("created", .state), ("a", .int), ("error", .str)] "badFallback" .bool [("state", .state), ("input", .input)])) (Expr.call q_advance .nil (.cons (Expr.slot [("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("created", .state)] "a" .int [("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "lookup") .nil))) true) (Expr.call q_finish .nil (.cons (Expr.slot [("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("created", .state)] "a" .int [("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.bin .strEq (Expr.slot [("created", .state), ("a", .int)] "error" .str [("badFallback", .bool), ("state", .state), ("input", .input)]) (Expr.str "ENOENT")) (Expr.str "exclusive:ENOENT") (Expr.str "exclusive:EIO")) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("after", .state), ("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("after", .state), ("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [("after", .state), ("created", .state)] "a" .int [("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "exclusive") .nil)) true)), (Expr.guard (Expr.bin .disj (Expr.bin .strNe (Expr.slot [("after", .state), ("created", .state), ("a", .int)] "error" .str [("badFallback", .bool), ("state", .state), ("input", .input)]) (Expr.str "created")) (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.slot [("after", .state), ("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)])) (Expr.str "absent")))), (Expr.guard (Expr.bin .disj (Expr.bin .strNe (Expr.slot [("after", .state), ("created", .state), ("a", .int)] "error" .str [("badFallback", .bool), ("state", .state), ("input", .input)]) (Expr.str "EEXIST")) (Expr.group (Expr.bin .conj (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.slot [("after", .state), ("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)])) (Expr.str "absent")) (Expr.bin .strNe (Expr.field Fields.state_leaf (Expr.slot [("after", .state), ("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)])) (Expr.str "vanished")))))), (Expr.call q_record (.cons (Ref.slot [("after", .state), ("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("after", .state), ("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [] "after" .state [("created", .state), ("a", .int), ("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.call q_event .nil (.cons (Expr.str "exclusive") (.cons (Expr.slot [("after", .state), ("created", .state)] "a" .int [("error", .str), ("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("after", .state), ("created", .state), ("a", .int)] "error" .str [("badFallback", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)))))⟩
 
 theorem checked_exclusive : Checked (q_exclusive.code true true) 9554 10149 ((bytes_70 ++ (bytes_71 ++ bytes_72))) :=
   Checked.ofSpan _ span_exclusive (by rfl) (by rfl)
@@ -1571,7 +1587,7 @@ theorem span_lookup : LexSpan 10612 11072 ((bytes_75 ++ bytes_76)) ((tokens_75 +
   (LexSpan.join (LexSpan.one (start := 10612) lex_75 (show bytes_75.length = 252 from rfl)) (LexSpan.one (start := 10864) lex_76 (show bytes_76.length = 208 from rfl)))
 
 def q_lookup : Decl .action [("a", .int), ("io", .bool)] .action :=
-  ⟨"lookup", (Expr.block (Block.bind "id" (Expr.call q_inode .nil (.cons (Expr.field Fields.state_leaf (Expr.var (.there (.there .here)))) .nil) true) (Block.bind "cause" (Expr.ite (Expr.var (.there (.there .here))) (Expr.str "EIO") (Expr.ite (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.var (.there (.there (.there .here))))) (Expr.str "symlink")) (Expr.str "ELOOP") (Expr.str "ENOENT"))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there (.there (.there .here)))) (.cons (.there (.there (.there (.there (.there .here))))) .nil)) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.str "lookup") .nil)) true)), (Expr.call q_record (.cons (.there (.there (.there (.there .here)))) (.cons (.there (.there (.there (.there (.there .here))))) .nil)) (.cons (Expr.ite (Expr.bin .conj (Expr.not (Expr.var (.there (.there (.there .here))))) (Expr.bin .gt (Expr.var (.there .here)) (Expr.int (0)))) (Expr.call q_openFd .nil (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there .here)) .nil))) true) (Expr.call q_finish .nil (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.ite (Expr.var (.there (.there (.there .here)))) (Expr.str "lookup:EIO") (Expr.ite (Expr.bin .strEq (Expr.var .here) (Expr.str "ELOOP")) (Expr.str "lookup:ELOOP") (Expr.str "lookup:ENOENT"))) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "lookup") (.cons (Expr.var (.there (.there .here))) (.cons (Expr.ite (Expr.bin .conj (Expr.not (Expr.var (.there (.there (.there .here))))) (Expr.bin .gt (Expr.var (.there .here)) (Expr.int (0)))) (Expr.str "opened") (Expr.var .here)) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)))))⟩
+  ⟨"lookup", (Expr.block (Block.bind "id" (Expr.call q_inode .nil (.cons (Expr.field Fields.state_leaf (Expr.slot [("a", .int), ("io", .bool)] "state" .state [("input", .input)])) .nil) true) (Block.bind "cause" (Expr.ite (Expr.slot [("id", .int), ("a", .int)] "io" .bool [("state", .state), ("input", .input)]) (Expr.str "EIO") (Expr.ite (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.slot [("id", .int), ("a", .int), ("io", .bool)] "state" .state [("input", .input)])) (Expr.str "symlink")) (Expr.str "ELOOP") (Expr.str "ENOENT"))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("cause", .str), ("id", .int), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("cause", .str), ("id", .int), ("a", .int), ("io", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [("cause", .str), ("id", .int)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "lookup") .nil)) true)), (Expr.call q_record (.cons (Ref.slot [("cause", .str), ("id", .int), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("cause", .str), ("id", .int), ("a", .int), ("io", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.ite (Expr.bin .conj (Expr.not (Expr.slot [("cause", .str), ("id", .int), ("a", .int)] "io" .bool [("state", .state), ("input", .input)])) (Expr.bin .gt (Expr.slot [("cause", .str)] "id" .int [("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) (Expr.int (0)))) (Expr.call q_openFd .nil (.cons (Expr.slot [("cause", .str), ("id", .int), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("cause", .str), ("id", .int)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("cause", .str)] "id" .int [("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) .nil))) true) (Expr.call q_finish .nil (.cons (Expr.slot [("cause", .str), ("id", .int), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("cause", .str), ("id", .int)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.slot [("cause", .str), ("id", .int), ("a", .int)] "io" .bool [("state", .state), ("input", .input)]) (Expr.str "lookup:EIO") (Expr.ite (Expr.bin .strEq (Expr.slot [] "cause" .str [("id", .int), ("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) (Expr.str "ELOOP")) (Expr.str "lookup:ELOOP") (Expr.str "lookup:ENOENT"))) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "lookup") (.cons (Expr.slot [("cause", .str), ("id", .int)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.ite (Expr.bin .conj (Expr.not (Expr.slot [("cause", .str), ("id", .int), ("a", .int)] "io" .bool [("state", .state), ("input", .input)])) (Expr.bin .gt (Expr.slot [("cause", .str)] "id" .int [("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) (Expr.int (0)))) (Expr.str "opened") (Expr.slot [] "cause" .str [("id", .int), ("a", .int), ("io", .bool), ("state", .state), ("input", .input)])) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)))))⟩
 
 theorem checked_lookup : Checked (q_lookup.code true true) 10612 11072 ((bytes_75 ++ bytes_76)) :=
   Checked.ofSpan _ span_lookup (by rfl) (by rfl)
@@ -1583,7 +1599,7 @@ theorem span_cleanup : LexSpan 11072 11196 (bytes_77) (tokens_77) :=
   (LexSpan.one (start := 11072) lex_77 (show bytes_77.length = 124 from rfl))
 
 def q_cleanup : Decl .pureDef [("s", .state), ("a", .int), ("why", .str)] .state :=
-  ⟨"cleanup", (Expr.call q_update .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.var .here) (.cons (Expr.var (.there .here)) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "cleanup")), (Entry.make Fields.caller_cause (Expr.var (.there (.there .here))))] false) .nil))) true)⟩
+  ⟨"cleanup", (Expr.call q_update .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("why", .str)]) (.cons (Expr.slot [("s", .state)] "a" .int [("why", .str)]) (.cons (Expr.record Fields.caller_names (some (Expr.call q_caller .nil (.cons (Expr.slot [] "s" .state [("a", .int), ("why", .str)]) (.cons (Expr.slot [("s", .state)] "a" .int [("why", .str)]) .nil)) true)) [(Entry.make Fields.caller_stage (Expr.str "cleanup")), (Entry.make Fields.caller_cause (Expr.slot [("s", .state), ("a", .int)] "why" .str []))] false) .nil))) true)⟩
 
 theorem checked_cleanup : Checked (q_cleanup.code true true) 11072 11196 (bytes_77) :=
   Checked.ofSpan _ span_cleanup (by rfl) (by rfl)
@@ -1598,7 +1614,7 @@ theorem span_validate : LexSpan 11196 11520 ((bytes_78 ++ bytes_79)) ((tokens_78
   (LexSpan.join (LexSpan.one (start := 11196) lex_78 (show bytes_78.length = 176 from rfl)) (LexSpan.one (start := 11372) lex_79 (show bytes_79.length = 148 from rfl)))
 
 def q_validate : Decl .action [("a", .int), ("io", .bool)] .action :=
-  ⟨"validate", (Expr.block (Block.bind "value" (Expr.ite (Expr.var (.there .here)) (Expr.str "metadataIO") (Expr.ite (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.var (.there (.there .here)))) (Expr.str "unsafe")) (Expr.str "unsafe") (Expr.str "verified"))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there (.there .here))) (.cons (.there (.there (.there (.there .here)))) .nil)) (.cons (Expr.var (.there .here)) (.cons (Expr.str "validate") .nil)) true)), (Expr.call q_record (.cons (.there (.there (.there .here))) (.cons (.there (.there (.there (.there .here)))) .nil)) (.cons (Expr.ite (Expr.bin .strEq (Expr.var .here) (Expr.str "verified")) (Expr.call q_advance .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var (.there .here)) (.cons (Expr.str "flock") .nil))) true) (Expr.call q_cleanup .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var (.there .here)) (.cons (Expr.var .here) .nil))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "validate") (.cons (Expr.var (.there .here)) (.cons (Expr.var .here) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true))))⟩
+  ⟨"validate", (Expr.block (Block.bind "value" (Expr.ite (Expr.slot [("a", .int)] "io" .bool [("state", .state), ("input", .input)]) (Expr.str "metadataIO") (Expr.ite (Expr.bin .strEq (Expr.field Fields.state_leaf (Expr.slot [("a", .int), ("io", .bool)] "state" .state [("input", .input)])) (Expr.str "unsafe")) (Expr.str "unsafe") (Expr.str "verified"))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("value", .str), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("value", .str), ("a", .int), ("io", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [("value", .str)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "validate") .nil)) true)), (Expr.call q_record (.cons (Ref.slot [("value", .str), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("value", .str), ("a", .int), ("io", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.ite (Expr.bin .strEq (Expr.slot [] "value" .str [("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) (Expr.str "verified")) (Expr.call q_advance .nil (.cons (Expr.slot [("value", .str), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("value", .str)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "flock") .nil))) true) (Expr.call q_cleanup .nil (.cons (Expr.slot [("value", .str), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("value", .str)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [] "value" .str [("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) .nil))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "validate") (.cons (Expr.slot [("value", .str)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [] "value" .str [("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true))))⟩
 
 theorem checked_validate : Checked (q_validate.code true true) 11196 11520 ((bytes_78 ++ bytes_79)) :=
   Checked.ofSpan _ span_validate (by rfl) (by rfl)
@@ -1610,7 +1626,7 @@ theorem span_opposing : LexSpan 11520 11676 (bytes_80) (tokens_80) :=
   (LexSpan.one (start := 11520) lex_80 (show bytes_80.length = 156 from rfl))
 
 def q_opposing : Decl .pureDef [("s", .state), ("a", .int), ("via", .str)] .bool :=
-  ⟨"opposing", (Expr.quant false "b" (Expr.call q_callers .nil .nil false) (Expr.bin .conj (Expr.bin .conj (Expr.bin .intNe (Expr.var (.there (.there .here))) (Expr.var .here)) (Expr.bin .strEq (Expr.field Fields.caller_hold (Expr.call q_caller .nil (.cons (Expr.var (.there .here)) (.cons (Expr.var .here) .nil)) true)) (Expr.var (.there (.there (.there .here)))))) (Expr.bin .intEq (Expr.field Fields.caller_fd (Expr.call q_caller .nil (.cons (Expr.var (.there .here)) (.cons (Expr.var (.there (.there .here))) .nil)) true)) (Expr.field Fields.caller_fd (Expr.call q_caller .nil (.cons (Expr.var (.there .here)) (.cons (Expr.var .here) .nil)) true)))))⟩
+  ⟨"opposing", (Expr.quant false "b" (Expr.call q_callers .nil .nil false) (Expr.bin .conj (Expr.bin .conj (Expr.bin .intNe (Expr.slot [("b", .int), ("s", .state)] "a" .int [("via", .str)]) (Expr.slot [] "b" .int [("s", .state), ("a", .int), ("via", .str)])) (Expr.bin .strEq (Expr.field Fields.caller_hold (Expr.call q_caller .nil (.cons (Expr.slot [("b", .int)] "s" .state [("a", .int), ("via", .str)]) (.cons (Expr.slot [] "b" .int [("s", .state), ("a", .int), ("via", .str)]) .nil)) true)) (Expr.slot [("b", .int), ("s", .state), ("a", .int)] "via" .str []))) (Expr.bin .intEq (Expr.field Fields.caller_fd (Expr.call q_caller .nil (.cons (Expr.slot [("b", .int)] "s" .state [("a", .int), ("via", .str)]) (.cons (Expr.slot [("b", .int), ("s", .state)] "a" .int [("via", .str)]) .nil)) true)) (Expr.field Fields.caller_fd (Expr.call q_caller .nil (.cons (Expr.slot [("b", .int)] "s" .state [("a", .int), ("via", .str)]) (.cons (Expr.slot [] "b" .int [("s", .state), ("a", .int), ("via", .str)]) .nil)) true)))))⟩
 
 theorem checked_opposing : Checked (q_opposing.code true true) 11520 11676 (bytes_80) :=
   Checked.ofSpan _ span_opposing (by rfl) (by rfl)
@@ -1625,7 +1641,7 @@ theorem span_flock : LexSpan 11676 12115 ((bytes_81 ++ bytes_82)) ((tokens_81 ++
   (LexSpan.join (LexSpan.one (start := 11676) lex_81 (show bytes_81.length = 244 from rfl)) (LexSpan.one (start := 11920) lex_82 (show bytes_82.length = 195 from rfl)))
 
 def q_flock : Decl .action [("a", .int), ("io", .bool)] .action :=
-  ⟨"flock", (Expr.block (Block.bind "who" (Expr.call q_caller .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) .nil)) true) (Block.bind "value" (Expr.ite (Expr.var (.there (.there .here))) (Expr.str "EIO") (Expr.ite (Expr.call q_opposing .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var (.there .here)) (.cons (Expr.str "live") .nil))) true) (Expr.str "EWOULDBLOCK") (Expr.ite (Expr.call q_opposing .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var (.there .here)) (.cons (Expr.str "uncertain") .nil))) true) (Expr.str "unprovedConflict") (Expr.str "held")))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there (.there (.there .here)))) (.cons (.there (.there (.there (.there (.there .here))))) .nil)) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.str "flock") .nil)) true)), (Expr.call q_record (.cons (.there (.there (.there (.there .here)))) (.cons (.there (.there (.there (.there (.there .here))))) .nil)) (.cons (Expr.ite (Expr.bin .strEq (Expr.var .here) (Expr.str "held")) (Expr.call q_update .nil (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.record Fields.caller_names (some (Expr.var (.there .here))) [(Entry.make Fields.caller_stage (Expr.str "files")), (Entry.make Fields.caller_hold (Expr.str "live"))] false) .nil))) true) (Expr.call q_cleanup .nil (.cons (Expr.var (.there (.there (.there (.there .here))))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) .nil))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "flock") (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)))))⟩
+  ⟨"flock", (Expr.block (Block.bind "who" (Expr.call q_caller .nil (.cons (Expr.slot [("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) .nil)) true) (Block.bind "value" (Expr.ite (Expr.slot [("who", .caller), ("a", .int)] "io" .bool [("state", .state), ("input", .input)]) (Expr.str "EIO") (Expr.ite (Expr.call q_opposing .nil (.cons (Expr.slot [("who", .caller), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("who", .caller)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "live") .nil))) true) (Expr.str "EWOULDBLOCK") (Expr.ite (Expr.call q_opposing .nil (.cons (Expr.slot [("who", .caller), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("who", .caller)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "uncertain") .nil))) true) (Expr.str "unprovedConflict") (Expr.str "held")))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("value", .str), ("who", .caller), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("value", .str), ("who", .caller), ("a", .int), ("io", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [("value", .str), ("who", .caller)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "flock") .nil)) true)), (Expr.call q_record (.cons (Ref.slot [("value", .str), ("who", .caller), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("value", .str), ("who", .caller), ("a", .int), ("io", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.ite (Expr.bin .strEq (Expr.slot [] "value" .str [("who", .caller), ("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) (Expr.str "held")) (Expr.call q_update .nil (.cons (Expr.slot [("value", .str), ("who", .caller), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("value", .str), ("who", .caller)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.record Fields.caller_names (some (Expr.slot [("value", .str)] "who" .caller [("a", .int), ("io", .bool), ("state", .state), ("input", .input)])) [(Entry.make Fields.caller_stage (Expr.str "files")), (Entry.make Fields.caller_hold (Expr.str "live"))] false) .nil))) true) (Expr.call q_cleanup .nil (.cons (Expr.slot [("value", .str), ("who", .caller), ("a", .int), ("io", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("value", .str), ("who", .caller)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [] "value" .str [("who", .caller), ("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) .nil))) true)) (.cons (Expr.call q_event .nil (.cons (Expr.str "flock") (.cons (Expr.slot [("value", .str), ("who", .caller)] "a" .int [("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [] "value" .str [("who", .caller), ("a", .int), ("io", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.int (-1)) .nil)))) true) .nil)) true)] true)))))⟩
 
 theorem checked_flock : Checked (q_flock.code true true) 11676 12115 ((bytes_81 ++ bytes_82)) :=
   Checked.ofSpan _ span_flock (by rfl) (by rfl)
@@ -1640,7 +1656,7 @@ theorem span_closeRejected : LexSpan 12115 12474 ((bytes_83 ++ bytes_84)) ((toke
   (LexSpan.join (LexSpan.one (start := 12115) lex_83 (show bytes_83.length = 255 from rfl)) (LexSpan.one (start := 12370) lex_84 (show bytes_84.length = 104 from rfl)))
 
 def q_closeRejected : Decl .action [("a", .int), ("ok", .bool), ("forceBusy", .bool)] .action :=
-  ⟨"closeRejected", (Expr.block (Block.bind "why" (Expr.field Fields.caller_cause (Expr.call q_caller .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var .here) .nil)) true)) (Block.bind "value" (Expr.ite (Expr.bin .disj (Expr.var (.there (.there (.there .here)))) (Expr.group (Expr.bin .conj (Expr.var (.there (.there .here))) (Expr.bin .strEq (Expr.var .here) (Expr.str "EWOULDBLOCK"))))) (Expr.str "Busy") (Expr.ite (Expr.var (.there (.there .here))) (Expr.var .here) (Expr.str "cleanupCloseIO"))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (.there (.there (.there (.there (.there .here))))) (.cons (.there (.there (.there (.there (.there (.there .here)))))) .nil)) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.str "cleanup") .nil)) true)), (Expr.call q_record (.cons (.there (.there (.there (.there (.there .here))))) (.cons (.there (.there (.there (.there (.there (.there .here)))))) .nil)) (.cons (Expr.call q_finish .nil (.cons (Expr.var (.there (.there (.there (.there (.there .here)))))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var .here) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true) (.cons (Expr.record Fields.input_names (some (Expr.call q_event .nil (.cons (Expr.str "closeRejected") (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there .here)) (.cons (Expr.int (-1)) .nil)))) true)) [(Entry.make Fields.input_ok (Expr.var (.there (.there (.there .here)))))] false) .nil)) true)] true)))))⟩
+  ⟨"closeRejected", (Expr.block (Block.bind "why" (Expr.field Fields.caller_cause (Expr.call q_caller .nil (.cons (Expr.slot [("a", .int), ("ok", .bool), ("forceBusy", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [] "a" .int [("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) .nil)) true)) (Block.bind "value" (Expr.ite (Expr.bin .disj (Expr.slot [("why", .str), ("a", .int), ("ok", .bool)] "forceBusy" .bool [("state", .state), ("input", .input)]) (Expr.group (Expr.bin .conj (Expr.slot [("why", .str), ("a", .int)] "ok" .bool [("forceBusy", .bool), ("state", .state), ("input", .input)]) (Expr.bin .strEq (Expr.slot [] "why" .str [("a", .int), ("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) (Expr.str "EWOULDBLOCK"))))) (Expr.str "Busy") (Expr.ite (Expr.slot [("why", .str), ("a", .int)] "ok" .bool [("forceBusy", .bool), ("state", .state), ("input", .input)]) (Expr.slot [] "why" .str [("a", .int), ("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) (Expr.str "cleanupCloseIO"))) (Block.body (Expr.allBlock [(Expr.guard (Expr.call q_at (.cons (Ref.slot [("value", .str), ("why", .str), ("a", .int), ("ok", .bool), ("forceBusy", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("value", .str), ("why", .str), ("a", .int), ("ok", .bool), ("forceBusy", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [("value", .str), ("why", .str)] "a" .int [("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.str "cleanup") .nil)) true)), (Expr.call q_record (.cons (Ref.slot [("value", .str), ("why", .str), ("a", .int), ("ok", .bool), ("forceBusy", .bool)] "state" .state [("input", .input)]) (.cons (Ref.slot [("value", .str), ("why", .str), ("a", .int), ("ok", .bool), ("forceBusy", .bool), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.call q_finish .nil (.cons (Expr.slot [("value", .str), ("why", .str), ("a", .int), ("ok", .bool), ("forceBusy", .bool)] "state" .state [("input", .input)]) (.cons (Expr.slot [("value", .str), ("why", .str)] "a" .int [("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [] "value" .str [("why", .str), ("a", .int), ("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.call q_u0 .nil .nil false) .nil)))) true) (.cons (Expr.record Fields.input_names (some (Expr.call q_event .nil (.cons (Expr.str "closeRejected") (.cons (Expr.slot [("value", .str), ("why", .str)] "a" .int [("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.slot [("value", .str)] "why" .str [("a", .int), ("ok", .bool), ("forceBusy", .bool), ("state", .state), ("input", .input)]) (.cons (Expr.int (-1)) .nil)))) true)) [(Entry.make Fields.input_ok (Expr.slot [("value", .str), ("why", .str), ("a", .int)] "ok" .bool [("forceBusy", .bool), ("state", .state), ("input", .input)]))] false) .nil)) true)] true)))))⟩
 
 theorem checked_closeRejected : Checked (q_closeRejected.code true true) 12115 12474 ((bytes_83 ++ bytes_84)) :=
   Checked.ofSpan _ span_closeRejected (by rfl) (by rfl)
@@ -1658,7 +1674,7 @@ theorem span_acquisition : LexSpan 23261 23809 ((bytes_134 ++ (bytes_135 ++ byte
   (LexSpan.join (LexSpan.one (start := 23261) lex_134 (show bytes_134.length = 204 from rfl)) (LexSpan.join (LexSpan.one (start := 23465) lex_135 (show bytes_135.length = 207 from rfl)) (LexSpan.one (start := 23672) lex_136 (show bytes_136.length = 137 from rfl))))
 
 def q_acquisition : Decl .stateVal [] .bool :=
-  ⟨"acquisition", (Expr.andBlock [(Expr.quant true "a" (Expr.call q_callers .nil .nil false) (Expr.block (Block.bind "actor" (Expr.bin .intEq (Expr.field Fields.input_actor (Expr.var (.there (.there .here)))) (Expr.var .here)) (Block.bind "who" (Expr.call q_caller .nil (.cons (Expr.var (.there (.there .here))) (.cons (Expr.var (.there .here)) .nil)) true) (Block.body (Expr.andBlock [(Expr.bin .implies (Expr.group (Expr.bin .conj (Expr.bin .conj (Expr.var (.there .here)) (Expr.bin .strEq (Expr.field Fields.input_op (Expr.var (.there (.there (.there (.there .here)))))) (Expr.str "exclusive"))) (Expr.call q_at (.cons (.there (.there (.there .here))) (.cons (.there (.there (.there (.there .here)))) .nil)) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.str "lookup") .nil)) true))) (Expr.group (Expr.bin .conj (Expr.bin .strEq (Expr.field Fields.input_value (Expr.var (.there (.there (.there (.there .here)))))) (Expr.str "EEXIST")) (Expr.bin .intEq (Expr.field Fields.caller_fd (Expr.var .here)) (Expr.int (0)))))), (Expr.bin .implies (Expr.group (Expr.bin .conj (Expr.var (.there .here)) (Expr.bin .strEq (Expr.field Fields.input_op (Expr.var (.there (.there (.there (.there .here)))))) (Expr.str "closeRejected")))) (Expr.group (Expr.bin .conj (Expr.bin .intEq (Expr.field Fields.caller_fd (Expr.var .here)) (Expr.int (0))) (Expr.bin .boolEq (Expr.group (Expr.bin .strEq (Expr.field Fields.caller_cause (Expr.var .here)) (Expr.str "Busy"))) (Expr.group (Expr.bin .conj (Expr.bin .strEq (Expr.field Fields.input_value (Expr.var (.there (.there (.there (.there .here)))))) (Expr.str "EWOULDBLOCK")) (Expr.field Fields.input_ok (Expr.var (.there (.there (.there (.there .here)))))))))))), (Expr.bin .implies (Expr.group (Expr.bin .conj (Expr.bin .conj (Expr.var (.there .here)) (Expr.bin .strEq (Expr.field Fields.input_op (Expr.var (.there (.there (.there (.there .here)))))) (Expr.str "flock"))) (Expr.bin .strEq (Expr.field Fields.caller_cause (Expr.var .here)) (Expr.str "EWOULDBLOCK")))) (Expr.call q_opposing .nil (.cons (Expr.var (.there (.there (.there .here)))) (.cons (Expr.var (.there (.there .here))) (.cons (Expr.str "live") .nil))) true))] true))))))] true)⟩
+  ⟨"acquisition", (Expr.andBlock [(Expr.quant true "a" (Expr.call q_callers .nil .nil false) (Expr.block (Block.bind "actor" (Expr.bin .intEq (Expr.field Fields.input_actor (Expr.slot [("a", .int), ("state", .state)] "input" .input [])) (Expr.slot [] "a" .int [("state", .state), ("input", .input)])) (Block.bind "who" (Expr.call q_caller .nil (.cons (Expr.slot [("actor", .bool), ("a", .int)] "state" .state [("input", .input)]) (.cons (Expr.slot [("actor", .bool)] "a" .int [("state", .state), ("input", .input)]) .nil)) true) (Block.body (Expr.andBlock [(Expr.bin .implies (Expr.group (Expr.bin .conj (Expr.bin .conj (Expr.slot [("who", .caller)] "actor" .bool [("a", .int), ("state", .state), ("input", .input)]) (Expr.bin .strEq (Expr.field Fields.input_op (Expr.slot [("who", .caller), ("actor", .bool), ("a", .int), ("state", .state)] "input" .input [])) (Expr.str "exclusive"))) (Expr.call q_at (.cons (Ref.slot [("who", .caller), ("actor", .bool), ("a", .int)] "state" .state [("input", .input)]) (.cons (Ref.slot [("who", .caller), ("actor", .bool), ("a", .int), ("state", .state)] "input" .input []) .nil)) (.cons (Expr.slot [("who", .caller), ("actor", .bool)] "a" .int [("state", .state), ("input", .input)]) (.cons (Expr.str "lookup") .nil)) true))) (Expr.group (Expr.bin .conj (Expr.bin .strEq (Expr.field Fields.input_value (Expr.slot [("who", .caller), ("actor", .bool), ("a", .int), ("state", .state)] "input" .input [])) (Expr.str "EEXIST")) (Expr.bin .intEq (Expr.field Fields.caller_fd (Expr.slot [] "who" .caller [("actor", .bool), ("a", .int), ("state", .state), ("input", .input)])) (Expr.int (0)))))), (Expr.bin .implies (Expr.group (Expr.bin .conj (Expr.slot [("who", .caller)] "actor" .bool [("a", .int), ("state", .state), ("input", .input)]) (Expr.bin .strEq (Expr.field Fields.input_op (Expr.slot [("who", .caller), ("actor", .bool), ("a", .int), ("state", .state)] "input" .input [])) (Expr.str "closeRejected")))) (Expr.group (Expr.bin .conj (Expr.bin .intEq (Expr.field Fields.caller_fd (Expr.slot [] "who" .caller [("actor", .bool), ("a", .int), ("state", .state), ("input", .input)])) (Expr.int (0))) (Expr.bin .boolEq (Expr.group (Expr.bin .strEq (Expr.field Fields.caller_cause (Expr.slot [] "who" .caller [("actor", .bool), ("a", .int), ("state", .state), ("input", .input)])) (Expr.str "Busy"))) (Expr.group (Expr.bin .conj (Expr.bin .strEq (Expr.field Fields.input_value (Expr.slot [("who", .caller), ("actor", .bool), ("a", .int), ("state", .state)] "input" .input [])) (Expr.str "EWOULDBLOCK")) (Expr.field Fields.input_ok (Expr.slot [("who", .caller), ("actor", .bool), ("a", .int), ("state", .state)] "input" .input [])))))))), (Expr.bin .implies (Expr.group (Expr.bin .conj (Expr.bin .conj (Expr.slot [("who", .caller)] "actor" .bool [("a", .int), ("state", .state), ("input", .input)]) (Expr.bin .strEq (Expr.field Fields.input_op (Expr.slot [("who", .caller), ("actor", .bool), ("a", .int), ("state", .state)] "input" .input [])) (Expr.str "flock"))) (Expr.bin .strEq (Expr.field Fields.caller_cause (Expr.slot [] "who" .caller [("actor", .bool), ("a", .int), ("state", .state), ("input", .input)])) (Expr.str "EWOULDBLOCK")))) (Expr.call q_opposing .nil (.cons (Expr.slot [("who", .caller), ("actor", .bool), ("a", .int)] "state" .state [("input", .input)]) (.cons (Expr.slot [("who", .caller), ("actor", .bool)] "a" .int [("state", .state), ("input", .input)]) (.cons (Expr.str "live") .nil))) true))] true))))))] true)⟩
 
 theorem checked_acquisition : Checked (q_acquisition.code false false) 23261 23809 ((bytes_134 ++ (bytes_135 ++ bytes_136))) :=
   Checked.ofSpan _ span_acquisition (by rfl) (by rfl)
@@ -1805,19 +1821,20 @@ def closeArgs (a : Actor) (ok forceBusy : Bool) :
 
 instance (d : Decl .action params .action) (args : Args [] params) (pre post : World) :
     Decidable (Step d args pre post) :=
-  inferInstanceAs (Decidable (((d.run args pre).defined && (d.run args pre).value post) = true))
+  inferInstanceAs (Decidable (stepHolds d args pre post = true))
 
 def eventOf (op : String) (actor : Int) (value : String) (slot : Int := -1) : Input :=
   ⟨op, actor, value, slot, 0, 0, false⟩
 
-def HasAcquisition (w : World) : Prop :=
+def acquisitionHolds (w : World) : Bool :=
   let x := q_acquisition.body.eval (worldEnv w)
-  (x.defined && x.value) = true
+  x.defined && x.value
+
+def HasAcquisition (w : World) : Prop :=
+  acquisitionHolds w = true
 
 instance (w : World) : Decidable (HasAcquisition w) :=
-  inferInstanceAs (Decidable
-    (((q_acquisition.body.eval (worldEnv w)).defined &&
-      (q_acquisition.body.eval (worldEnv w)).value) = true))
+  inferInstanceAs (Decidable (acquisitionHolds w = true))
 
 def callerValue (s : State) (a : Int) : Eval .caller :=
   q_caller.body.eval (.cons ⟨s, true⟩ (.cons ⟨a, true⟩ .nil))
@@ -1858,12 +1875,19 @@ theorem opposing_slots (s : State) (xs : Triple) (a : Actor) (via : String) :
     q_opposing.body.eval
       (.cons ⟨shaped s xs, true⟩ (.cons ⟨a.id, true⟩ (.cons ⟨via, true⟩ .nil))) =
     ⟨opposingView xs a via, true⟩ := by
-  cases a <;>
-    simp [q_opposing, q_callers, q_caller, q_idle, q_u0, q_outcome, Expr.quant, Expr.set,
-      Expr.call, Args.eval, Args.defined, Refs.select, Expr.bin, Bin.apply, Expr.var, Ref.read,
-      Expr.field, Fields.state_callers, Fields.caller_hold, Fields.caller_fd, Expr.ite,
-      Expr.length, Expr.nth, Expr.int, Expr.str, getAt, inBounds, shaped, Triple.asList,
-      Actor.id, opposingView, matchesOpponent, List.any, List.all, List.map]
+  cases a with
+  | one =>
+    change (⟨matchesOpponent xs.one xs.two via ||
+      (matchesOpponent xs.one xs.child via || false), true⟩ : Eval .bool) = _
+    simp only [opposingView, Bool.or_false]
+  | two =>
+    change (⟨matchesOpponent xs.two xs.one via ||
+      (matchesOpponent xs.two xs.child via || false), true⟩ : Eval .bool) = _
+    simp only [opposingView, Bool.or_false]
+  | child =>
+    change (⟨matchesOpponent xs.child xs.one via ||
+      (matchesOpponent xs.child xs.two via || false), true⟩ : Eval .bool) = _
+    simp only [opposingView, Bool.or_false]
 
 def flockValue (xs : Triple) (a : Actor) (io : Bool) : String :=
   if io then "EIO"
@@ -1884,25 +1908,25 @@ theorem boolImp (p q : Bool) :
     (!p || q) = true ↔ (p = true → q = true) := by
   cases p <;> cases q <;> decide
 
--- Unfold only semantic rules and the declarations called in this fragment.
--- Tokens and source chunk proofs are independent of these reductions.
-macro "reduceAcquisition" : tactic =>
-  `(tactic| simp [
-      q_flock, q_validate, q_opposing, q_cleanup, q_advance, q_at, q_record, q_event,
-      q_update, q_caller, q_callers, q_idle, q_u0, q_outcome, q_acquisition,
-      Step, Decl.run, worldEnv, argInt, actorBool, HasAcquisition,
-      Expr.call, Args.eval, Args.defined, Refs.select, Expr.block, Block.eval,
-      Expr.bin, Bin.apply, Expr.var, Ref.read, Expr.quant, Expr.set, Expr.ite,
-      Expr.field, Expr.nth, Expr.length, Expr.replaceAt, Expr.record, Entry.make,
-      Expr.allBlock, Expr.andBlock, Expr.guard, Expr.assignState, Expr.assignInput,
-      Expr.group, Expr.str, Expr.int, Expr.bool, getAt, putAt, inBounds,
-      Fields.state_callers, Fields.caller_stage, Fields.caller_fd, Fields.caller_hold,
-      Fields.caller_cause, Fields.input_actor, Fields.input_op, Fields.input_value,
-      Fields.input_ok, Fields.input_slot, Fields.input_wall, Fields.input_tick,
-      Actor.id, shaped, withCallers, Triple.asList, Triple.pick, Triple.put,
-      eventOf, flockPost, flockTriple, flockValue, opposingView, matchesOpponent,
-      List.all, List.any, List.map, List.foldl, decide_eq_true_eq,
-      boolImp, beq_iff_eq, bne_iff_ne, Bool.and_eq_true] at *)
+-- Use one semantic rewrite set for the two action equivalences.
+-- Source chunk proofs and syntax validity never enter these reductions.
+section
+
+attribute [local simp]
+  q_opposing q_cleanup q_advance q_at q_record q_event q_update q_caller q_callers
+  q_idle q_u0 q_outcome Step stepHolds Decl.run worldEnv argInt actorBool
+  Expr.call Args.eval Args.defined Refs.select Expr.block Block.body Block.bind
+  Expr.bin Bin.apply Expr.slot Expr.var Ref.slot Ref.read Expr.quant Expr.set Expr.ite
+  Expr.field Expr.nth Expr.length Expr.replaceAt Expr.record Entry.make
+  Expr.allBlock Expr.guard Expr.assignState Expr.assignInput
+  Expr.group Expr.str Expr.int Expr.bool getAt putAt inBounds
+  Fields.state_callers Fields.caller_stage Fields.caller_fd Fields.caller_hold
+  Fields.caller_cause Fields.input_actor Fields.input_op Fields.input_value
+  Fields.input_ok Fields.input_slot Fields.input_wall Fields.input_tick
+  Actor.id shaped withCallers Triple.asList Triple.pick Triple.put eventOf
+  flockPost flockTriple flockValue opposingView matchesOpponent
+  List.all List.any List.map List.foldl decide_eq_true_eq beq_iff_eq
+  bne_iff_ne Bool.and_eq_true
 
 -- A source edge has both assignments, the original guard, and no additional
 -- premise about the old event. This equivalence also witnesses enabledness.
@@ -1912,10 +1936,11 @@ theorem flock_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) :
         post.state = (flockPost pre.state xs a io).state ∧
         post.input = (flockPost pre.state xs a io).input := by
   cases io
-  · cases live : opposingView xs a "live" <;>
-      cases uncertain : opposingView xs a "uncertain" <;>
-      cases a <;> reduceAcquisition <;> simp_all
-  · cases a <;> reduceAcquisition
+  · cases live : opposingView xs a "live"
+    · cases uncertain : opposingView xs a "uncertain" <;>
+        cases a <;> simp_all [q_flock]
+    · cases a <;> simp_all [q_flock]
+  · cases a <;> simp [q_flock]
 
 theorem validate_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) (value : String)
     (observed : value = (if io then "metadataIO" else if pre.state.leaf == "unsafe" then "unsafe" else "verified")) :
@@ -1926,8 +1951,31 @@ theorem validate_edge (pre post : World) (xs : Triple) (a : Actor) (io : Bool) (
             else { xs.pick a with stage := "cleanup", cause := value })) ∧
         post.input = eventOf "validate" a.id value := by
   subst value
-  by_cases h : pre.state.leaf = "unsafe" <;>
-    cases a <;> cases io <;> reduceAcquisition <;> simp_all
+  cases io
+  · cases leaf : (pre.state.leaf == "unsafe") <;>
+      cases a <;> simp_all [q_validate]
+  · cases a <;> simp [q_validate]
+
+end
+
+-- The per-caller conjunction, caller quantifier and outer conjunction
+-- each end in true. Keep these tails at the reduction boundary.
+private theorem flockClause (who left right : Caller) :
+    ((((!(who.cause == "EWOULDBLOCK") ||
+      (matchesOpponent who left "live" || (matchesOpponent who right "live" || false))) &&
+      true) && true) && true) = true ↔
+    (who.cause = "EWOULDBLOCK" →
+      (matchesOpponent who left "live" || matchesOpponent who right "live") = true) := by
+  have trim (p : Bool) : (p && true) = p := by cases p <;> rfl
+  simp only [trim, Bool.or_false, boolImp, beq_iff_eq]
+
+theorem flock_event_acquisition (s : State) (xs : Triple) (a : Actor) (value : String) :
+    HasAcquisition ⟨shaped s xs, eventOf "flock" a.id value⟩ ↔
+      ((xs.pick a).cause = "EWOULDBLOCK" → opposingView xs a "live" = true) := by
+  cases a with
+  | one => exact flockClause xs.one xs.two xs.child
+  | two => exact flockClause xs.two xs.one xs.child
+  | child => exact flockClause xs.child xs.one xs.two
 
 theorem validate_clears_cause (pre post : World) (xs : Triple) (a : Actor)
     (safeMetadata : pre.state.leaf ≠ "unsafe")
@@ -1936,15 +1984,14 @@ theorem validate_clears_cause (pre post : World) (xs : Triple) (a : Actor)
       ⟨{ xs.pick a with stage := "flock", cause := "" }, true⟩ := by
   have observed : "verified" =
       (if false then "metadataIO" else if pre.state.leaf == "unsafe" then "unsafe" else "verified") := by
-    simp [safeMetadata]
+    have h : (pre.state.leaf == "unsafe") = false := by
+      cases e : (pre.state.leaf == "unsafe")
+      · rfl
+      · exact False.elim (safeMetadata (beq_iff_eq.mp e))
+    simp [h]
   have h := (validate_edge pre post xs a false "verified" observed).mp edge
   rw [h.2.1, caller_slots]
   cases a <;> rfl
-
-theorem flock_event_acquisition (s : State) (xs : Triple) (a : Actor) (value : String) :
-    HasAcquisition ⟨shaped s xs, eventOf "flock" a.id value⟩ ↔
-      ((xs.pick a).cause = "EWOULDBLOCK" → opposingView xs a "live" = true) := by
-  cases a <;> reduceAcquisition
 
 theorem cleanup_preserves_opposing (xs : Triple) (a : Actor) (why via : String) :
     opposingView (xs.put a { xs.pick a with stage := "cleanup", cause := why }) a via =
@@ -2101,8 +2148,22 @@ inductive Prefix : World → Prop where
       (args : Args [] params) : Prefix pre → Step d args pre post → Prefix post
 
 theorem initialized : Prefix initialWorld := .init (by decide)
+
+-- The fixture copies its local `leaf` into the event callee's `value` slot.
+-- Its edge checks the original guard as well as both complete assignments.
+theorem fixture_enabled :
+    Step q_fixture (.cons (Expr.str "absent") .nil) initialWorld start := by decide
+
+theorem fixture_wrong_event_rejected :
+    ¬ Step q_fixture (.cons (Expr.str "absent") .nil) initialWorld
+      { start with input := eventOf "fixture" 0 "safe" } := by decide
+
+theorem fixture_wrong_state_rejected :
+    ¬ Step q_fixture (.cons (Expr.str "absent") .nil) initialWorld
+      { start with state := initialWorld.state } := by decide
+
 theorem configured : Prefix start :=
-  .extend (d := q_fixture) (.cons (Expr.str "absent") .nil) initialized (by decide)
+  .extend (d := q_fixture) (.cons (Expr.str "absent") .nil) initialized fixture_enabled
 theorem one_entered : Prefix oneEntry :=
   .extend (d := q_enter) (enterArgs .one) configured (by decide)
 theorem one_previewed : Prefix onePreview :=
@@ -2221,6 +2282,9 @@ end Examples
 #print axioms flock_acquisition
 #print axioms flock_event_conflict
 #print axioms initial_acquisition
+#print axioms Examples.fixture_enabled
+#print axioms Examples.fixture_wrong_event_rejected
+#print axioms Examples.fixture_wrong_state_rejected
 #print axioms Examples.one_held_enabled
 #print axioms Examples.two_conflict_enabled
 #print axioms Examples.one_conflict_enabled
