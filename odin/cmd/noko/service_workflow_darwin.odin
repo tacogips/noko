@@ -16,6 +16,16 @@ with_service_step :: proc(snapshot, step: string, ctx: rawptr,
 	if !valid || !rh.catalog_id_valid(step) || visit == nil {return 2}
 	root, bound := catalog_read_root()
 	if !bound {return service_error("noko: catalog root unavailable\n", 1)}
+	return with_service_step_at_root(root, coord, step, ctx, visit)
+}
+
+// Owns the opened root and passes only checked, plan-backed values to visit.
+@(private)
+with_service_step_at_root :: proc(root: catalog.Verified_Root, coord: rh.Catalog_Coord, step: string, ctx: rawptr,
+                                  visit: proc(rawptr, rh.Native_Connector_Preview, fp.Native_Op, fp.Native_View) -> int) -> int {
+	if !rh.catalog_coord_valid(coord) || !rh.catalog_id_valid(step) || visit == nil {
+		return 2 if catalog_close_root_checked(root) else 1
+	}
 	state := Catalog_Run_State{
 		root = root, expected = catalog.Snapshot{authority = coord.authority, id = coord.id, sequence = coord.sequence},
 	}
