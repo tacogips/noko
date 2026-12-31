@@ -65,11 +65,11 @@ release_open_node_impl :: proc(out: ^Release_Source_Node, parent: posix.FD, leaf
 	if !found || identity(before).device != device do return read_io_primary(io, checked, .Identity)
 	// private_install_stat includes geteuid. Reject the named result and
 	// its device before allowing the next attempt.
-	if !read_io_tick(io, checked, 0) ||
-	   !release_private_stat(before, mode, device, io, checked) ||
-	   !read_io_tick(io, checked, 1) {
-		return read_io_primary(io, checked)
+	if !read_io_tick(io, checked, 0) do return read_io_primary(io, checked)
+	if !release_private_stat(before, mode, device, io, checked) {
+		return read_io_primary(io, checked, .Identity)
 	}
+	if !read_io_tick(io, checked, 1) do return read_io_primary(io, checked)
 	flags: posix.O_Flags = {.NOFOLLOW, .CLOEXEC, .NONBLOCK}
 	if mode & TYPE_MASK == DIR_MODE do flags += {.DIRECTORY}
 	fd := posix.openat(parent, leaf, flags)

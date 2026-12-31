@@ -444,3 +444,63 @@ read_release_nodes_native_reopen_rejects_identical_replacement :: proc(t: ^testi
 	testing.expect_value(t, release_reopen_checked(&node, payload[:], &io), Read_IO_Failure{primary = .Identity})
 	testing.expect(t, node.held && trace.ticks == open_cuts - 1)
 }
+
+@(test)
+read_release_nodes_native_named_stat_refusal_precedes_open :: proc(t: ^testing.T) {
+	f: Release_Node_Fixture
+	defer release_node_fixture_close(t, &f)
+	if !release_node_fixture_open(t, &f) do return
+	payload := [?]u8{7}
+	fd := release_node_fixture_file(t, f.dir, "original", payload[:])
+	if fd < 0 do return
+	defer release_node_fixture_unlink(t, f.dir, "original")
+	defer testing.expect_value(t, posix.close(fd), posix.result.OK)
+	mode :: FILE_MODE | 0o600
+	for kind in ([?]enum{Hard_Link, Symlink, FIFO}{.Hard_Link, .Symlink, .FIFO}) {
+		switch kind {
+		case .Hard_Link:
+			if !testing.expect_value(t, posix.linkat(f.dir, "original", f.dir, "leaf", {}), posix.result.OK) do return
+		case .Symlink:
+			if !testing.expect_value(t, posix.symlinkat("original", f.dir, "leaf"), posix.result.OK) do return
+		case .FIFO:
+			path: [PATH_CAP]u8
+			base := string(cstring(raw_data(f.path[:])))
+			suffix :: "/leaf"
+			if !testing.expect(t, len(base) + len(suffix) < len(path)) do return
+			copy(path[:], base)
+			copy(path[len(base):], suffix)
+			if !testing.expect_value(t, posix.mkfifo(cstring(raw_data(path[:])), {.IRUSR, .IWUSR}), posix.result.OK) do return
+		}
+		defer release_node_fixture_unlink(t, f.dir, "leaf")
+
+		legacy: Release_Source_Node
+		cleanup: dd.Error
+		defer release_close_node(&legacy, &cleanup)
+		testing.expect_value(t, release_open_node(&legacy, f.dir, "leaf", mode, f.device, &cleanup), dd.Error.Identity)
+		testing.expect_value(t, legacy, Release_Source_Node{})
+		testing.expect_value(t, cleanup, dd.Error.None)
+
+		// stat attempt, stat return, uid attempt. A veto at any of
+		// these cuts stops validation. A rejected stat has no uid return tick.
+		for cut in 0..=4 {
+			trace := Release_Node_Trace{deny_at = cut}
+			progress := read_progress_begin({&trace, release_node_test_tick})
+			io := Read_IO_Check{progress = &progress}
+			node: Release_Source_Node
+			defer release_close_node_checked(&node, &io)
+			want := Read_IO_Failure{primary = .Identity}
+			ticks := 3
+			if cut > 0 && cut < 4 {
+				want.primary = .Timeout
+				ticks = cut
+			}
+			testing.expect_value(t, release_open_node_checked(&node, f.dir, "leaf", mode, f.device, &io), want)
+			testing.expect_value(t, node, Release_Source_Node{})
+			testing.expect_value(t, trace.ticks, ticks)
+			// The root rejection stays first across the same borrowed latch.
+			testing.expect_value(t, release_close_node_checked(&node, &io), want)
+			testing.expect_value(t, release_open_node_checked(&node, f.dir, "", mode, f.device, &io), want)
+			testing.expect_value(t, trace.ticks, ticks)
+		}
+	}
+}
