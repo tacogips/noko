@@ -119,11 +119,15 @@ private theorem open_pending_I {p : State} {i : Input} (hp : I p) (running : Run
       simpa [kinds, setOfList] using kind
     rcases hk with hk | hk <;> change i.kind ≠ "none" <;> rw [hk] <;> simp
   have target : pendingInvariant (putPending q i.ceremonyId c) i.ceremonyId := by
+    have incarnation : (putPending q i.ceremonyId c).incarnation = p.incarnation :=
+      put_pending_incarnation q i.ceremonyId c
+    have identity := pending_identity_frame incarnation i.ceremonyId
     simp only [pendingInvariant]
-    rw [pending_put_self q hid c, put_pending_incarnation, put_pending_started,
-      put_pending_consumed, pending_identity_frame (show q.incarnation = p.incarnation from rfl),
+    rw [pending_put_self q hid c, incarnation, put_pending_started, put_pending_consumed, identity,
       ite_eq_right kindPresent]
-    exact ⟨kind, current.1.1.1, Or.inr (by simp [setOfList]), unconsumed⟩
+    refine ⟨kind, current.1.1.1, ?_, unconsumed⟩
+    exact Iff.mpr (union_singleton p.started (identityOf p i.ceremonyId)
+      (identityOf p i.ceremonyId)) (Or.inr rfl)
   have put := put_pending_I (add_started_I hp i.ceremonyId) running hid target
   rcases ids_cases hid with ha | hb
   · simpa only [ha, putA_eq] using put
@@ -300,8 +304,9 @@ private theorem options_decision_good {p q : State} {i : Input} (hp : I q)
   have pendingStop : (putPending q i.ceremonyId
       { kind := i.kind, challenge := i.challenge, lease := i.lease }).stopped = p.stopped := by
     by_cases h : i.ceremonyId = "A" <;> simp [putPending, h, stop]
+  have result : "pending" ≠ "successor_eligible" ∧ "pending" ≠ "aborted_clean" := by simp
   exact ceremony_good (open_pending_I hp running hid kind current used) pendingStop
-    tag (Or.inr (Or.inl rfl)) (by simp) (Or.inr seen) ordinary
+    tag (Or.inr (Or.inl rfl)) result (Or.inr seen) ordinary
 
 private theorem options_cut {p : State} (hp : I p) {id kind : String}
     (hid : ids id) (hk : kinds kind) (carried : Lease) (clock locked : String) :
@@ -316,8 +321,9 @@ private theorem options_cut {p : State} (hp : I p) {id kind : String}
   -- Holds of the original guarded applyInput.
   apply finish_cut (c := optionsDecision (sampleInvitationTime p i) i)
   · rw [AccountBinding.decide, ite_eq_right notPin, ite_eq_right ordinary, ite_eq_left op]
-  · have stop : (sampleInvitationTime p i).stopped = p.stopped :=
-      congrArg State.stopped (sample_frame p i)
+  · have stop : (sampleInvitationTime p i).stopped = p.stopped := by
+      have frame := congrArg State.stopped (sample_frame p i)
+      exact frame
     exact options_decision_good (sample_I hp) stop op rfl hid hk ordinary
 
 private theorem taken_state_I {p q : State} {i : Input}
@@ -325,8 +331,11 @@ private theorem taken_state_I {p q : State} {i : Input}
     (kind : kinds (pending p i.ceremonyId).kind) (inc : i.lease.incarnation = q.incarnation)
     (used : q.consumed (identityOf q i.ceremonyId))
     (fresh : ¬ q.committed (identityOf q i.ceremonyId)) :
-    I { q with work := { noWork with phase := "taken", ceremonyId := i.ceremonyId,
-      ceremony := { (pending p i.ceremonyId) with lease := i.lease } } } := by
+    I { q with
+      work := { noWork with
+        phase := "taken"
+        ceremonyId := i.ceremonyId
+        ceremony := { (pending p i.ceremonyId) with lease := i.lease } } } := by
   apply install_work_I hq running
   simp only [workInvariant]
   rw [ite_eq_right (show "taken" ≠ "idle" by simp)]
@@ -385,8 +394,8 @@ private theorem take_decision_good {p : State} {i : Input}
   have removedI : I removed := by
     have h := record_take_I (drop_pending_I hp running hid) droppedRunning droppedIdle
       hid (pending_put_self p hid noCeremony) droppedStarted
-    change I { dropped with consumed := setUnion dropped.consumed
-      (setOfList [identityOf dropped i.ceremonyId]) } at h
+    change I { dropped with
+      consumed := setUnion dropped.consumed (setOfList [identityOf dropped i.ceremonyId]) } at h
     have consumedFrame : dropped.consumed = p.consumed :=
       put_pending_consumed p i.ceremonyId noCeremony
     rw [consumedFrame, idFrame] at h
@@ -395,8 +404,9 @@ private theorem take_decision_good {p : State} {i : Input}
   have consumedNow : removed.consumed (identityOf removed i.ceremonyId) := by
     change setUnion p.consumed (setOfList [identityOf p i.ceremonyId])
       (identityOf dropped i.ceremonyId)
-    rw [idFrame, union_singleton]
-    exact Or.inr rfl
+    rw [idFrame]
+    exact Iff.mpr (union_singleton p.consumed (identityOf p i.ceremonyId)
+      (identityOf p i.ceremonyId)) (Or.inr rfl)
   have committedStill : ¬ removed.committed (identityOf removed i.ceremonyId) := by
     change ¬ dropped.committed (identityOf dropped i.ceremonyId)
     rw [droppedFrame.2.2, idFrame]
@@ -409,20 +419,21 @@ private theorem take_decision_good {p : State} {i : Input}
     ceremony_good removedI removedStop tag (Or.inr (Or.inr rfl)) result (Or.inr seen) ordinary
   by_cases failure : i.ceremonyTime = "clock_failure"
   · rw [ite_eq_left failure, ite_eq_right (show "clock_failure" ≠ "taken" by simp)]
-    exact refused _ (by simp)
+    exact refused "clock_failure" (by simp)
   rw [ite_eq_right failure]
   by_cases late : i.ceremonyTime ≠ "before"
   · rw [ite_eq_left late, ite_eq_right (show "expired_ceremony" ≠ "taken" by simp)]
-    exact refused _ (by simp)
+    exact refused "expired_ceremony" (by simp)
   rw [ite_eq_right late]
   by_cases wrong : (pending p i.ceremonyId).kind ≠ i.kind
   · rw [ite_eq_left wrong, ite_eq_right (show "wrong_kind" ≠ "taken" by simp)]
-    exact refused _ (by simp)
+    exact refused "wrong_kind" (by simp)
   rw [ite_eq_right wrong, ite_eq_left (show "taken" = "taken" from rfl)]
+  have result : "taken" ≠ "successor_eligible" ∧ "taken" ≠ "aborted_clean" := by simp
   exact ceremony_good
-    (taken_state_I removedI droppedRunning
+    (taken_state_I (p := p) (i := i) removedI droppedRunning
       hid kind carriedInc consumedNow committedStill)
-    removedStop tag (Or.inr (Or.inr rfl)) (by simp) (Or.inr seen) ordinary
+    removedStop tag (Or.inr (Or.inr rfl)) result (Or.inr seen) ordinary
 
 private theorem take_cut {p : State} (hp : I p) (running : Running p)
     {id : String} (hid : ids id) (kind : String) (carried : Lease) (clock : String)
@@ -446,8 +457,11 @@ private theorem take_cut {p : State} (hp : I p) (running : Running p)
 
 private theorem checked_state_I {p : State} (hp : I p) (running : Running p)
     (taken : p.work.phase = "taken") (asserted : Int) :
-    I { p with work := { p.work with phase := "checked", snapshot := p.subject,
-      asserted := asserted } } := by
+    I { p with
+      work := { p.work with
+        phase := "checked"
+        snapshot := p.subject
+        asserted := asserted } } := by
   have work : workInvariant p := hp.2.2.2.2.2.2.1
   have active : p.work.phase ≠ "idle" := by rw [taken]; simp
   simp only [workInvariant] at work
@@ -486,7 +500,8 @@ private theorem verify_decision_good {p : State} {i : Input}
   · rw [ite_eq_left subject]
     exact refused _ (by simp)
   rw [ite_eq_right subject]
-  exact ceremony_unchanged (checked_state_I hp running taken i.counter) rfl tag (by simp) ordinary
+  have result : "verified" ≠ "successor_eligible" ∧ "verified" ≠ "aborted_clean" := by simp
+  exact ceremony_unchanged (checked_state_I hp running taken i.counter) rfl tag result ordinary
 
 private theorem verification_cut {p : State} (hp : I p) (running : Running p)
     (challenge raw : String) (asserted : Int) (taken : p.work.phase = "taken") :
