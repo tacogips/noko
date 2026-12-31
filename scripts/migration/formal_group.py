@@ -309,6 +309,43 @@ def selected_config(config, part):
     return settings
 
 
+def model_steps(raven, part, model, source):
+    """Describe the Rust-only model recipe checked by the project selector."""
+    steps = [[str(raven), "quint", "check", part.path]]
+    simulation = re.search(r"\bsimulate (\d+)x(\d+)\b", part.detail)
+    runs = re.search(r"\b(\d+) runs?\b", part.detail)
+    if simulation is None and runs is None and not model.get("runs"):
+        # Raven may discover a model whose only obligation is type checking.
+        return steps
+    modules = re.findall(r"(?m)^\s*module\s+(\w+)\s*\{", source.read_text())
+    main = model.get("main") or (modules[0] if len(modules) == 1 else None)
+    if not main:
+        raise ValueError(f"cannot reconcile the selected Quint main module: {part.label}")
+    seed = str(model.get("seed", 12345))
+    if simulation:
+        samples, steps_count = simulation.groups()
+        if int(samples) != model.get("samples", 1000) or int(steps_count) != model.get("steps", 60):
+            raise ValueError(f"unexpected Raven simulation bounds: {part.label}")
+        argv = ["quint", "run", part.path, "--main", main, "--init", model.get("init", "init"),
+                "--step", model.get("step", "step"), "--invariant", model.get("invariant", "safe"),
+                "--max-samples", samples, "--max-steps", steps_count, "--seed", seed,
+                "--backend", "rust", "--verbosity", "1"]
+        traces = model.get("traces")
+        if traces is not None:
+            argv.extend(["--n-traces", str(traces), "--out-itf", "<private>/random/{seq}.itf.json"])
+        steps.append(argv)
+    match = model.get("runs")
+    if runs and not match:
+        names = re.findall(r"(?m)^\s*run\s+(\w+)\s*=", source.read_text())
+        if len(names) != int(runs[1]):
+            raise ValueError(f"cannot reconcile named Quint runs: {part.label}")
+        match = "^(" + "|".join(names) + ")$"
+    if match:
+        steps.append(["quint", "test", part.path, "--main", main, "--match", match, "--backend",
+                      "rust", "--seed", seed, "--out-itf", "<private>/runs/{test}.itf.json"])
+    return steps
+
+
 def capture(formal, raven, owner, config, plan):
     root = formal.ROOT
     revision = formal.selected_revision(owner)
@@ -347,7 +384,7 @@ def capture(formal, raven, owner, config, plan):
         if kind == "model":
             config_slice["models"] = variants[label]
         files, tools, roots = {}, {}, {}
-        argv = [str(raven), "verify", f"<{kind}>", part.path]
+        argv = None
         prefixes = ()
         if kind in LEAN:
             source = config.get("bindings", {}).get(part.path, {}).get("lean", part.path)
@@ -378,8 +415,7 @@ def capture(formal, raven, owner, config, plan):
                 files.update(tree(path.parent, (".gen.odin",)))
                 files.update(tree(path))
             if kind == "model":
-                argv = [[str(raven), "quint", "check", part.path],
-                        ["quint", "run/test", part.path, part.detail]]
+                argv = model_steps(raven, part, variants[label], path)
             if kind == "codegen":
                 argv = [str(raven), "quint", "check-codegen", part.path]
             prefixes = ("QUINT_",)
@@ -404,7 +440,7 @@ def capture(formal, raven, owner, config, plan):
                 for directory in ("base", "core", "vendor"):
                     roots[f"odin {directory}"] = tree_key(odin_root / directory)
             prefixes = ("ODIN_", "RAVEN_ODIN_")
-            flags = ["-o:none", "<Raven IR attribute>", *words_without_modes(shlex.split(
+            flags = ["-o:none", "-custom-attribute:raven_checked,raven_wrap", *words_without_modes(shlex.split(
                 os.environ.get("RAVEN_ODIN_FLAGS", ""))), *config.get("odin_flags", []),
                 *config.get("replays", {}).get(part.path, {}).get("flags", [])]
             if kind == "build":

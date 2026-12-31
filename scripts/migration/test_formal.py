@@ -298,7 +298,7 @@ class GroupTests(unittest.TestCase):
     def test_lost_origin_repairs_path_with_every_variant_and_dependency(self):
         variants = [self.one, self.two]
         parts = [*variants, self.alpha, self.common]
-        self.config["models"] = {"M.qnt": [{"samples": 10}, {"samples": 20}]}
+        self.config["models"] = {"M.qnt": [{"samples": 10, "steps": 2}, {"samples": 20, "steps": 2}]}
         self.save_config()
         self.listing(["."], parts)
         self.execution(["."], parts)

@@ -40,7 +40,6 @@ def main():
     if not scratch_root:
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
     scratch_root = os.path.realpath(scratch_root)
-    raven = ROOT / ".raven/raven"
     (ROOT / ".raven").mkdir(exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix="topicpolicy-check.", dir=ROOT / ".raven"))
     work = Path(tempfile.mkdtemp(prefix="topicpolicy-bin.", dir=scratch_root))
@@ -97,8 +96,9 @@ def main():
     require(MUTANT_TEST in text, f"control did not fail {MUTANT_TEST}")
 
     model = TESTS / "model.qnt"
-    run("quint-check", [raven, "quint", "check", model])
-    witnesses = run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "_run$",
+    formal = (sys.executable, "-B", ROOT / "scripts/migration/formal.py", "--input", Path(__file__))
+    run("quint-check", [*formal, ".raven/raven", "quint", "check", model])
+    witnesses = run("quint-witnesses", [*formal, "quint", "test", model, "--backend", "rust", "--match", "_run$",
                                          "--out-itf", str(evidence / "{test}.itf.json")])
     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
     traces = sorted(evidence.glob("*_run*.itf.json"))
@@ -106,7 +106,7 @@ def main():
         require(any(t.name.startswith(name) for t in traces), f"missing witness trace {name}")
     for seed in (*range(1, SEEDS + 1), *EXTRA_SEEDS):
         target = evidence / f"seed-{seed}.itf.json"
-        run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+        run(f"quint-seed-{seed}", [*formal, "quint", "run", model, "--backend", "rust", "--invariant", "safe",
                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
                                     "--out-itf", str(target)])
         traces.append(target)

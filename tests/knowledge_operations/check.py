@@ -132,14 +132,15 @@ def main():
 
     # Quint model, named witnesses and fixed seeds.
     model = TESTS / "model.qnt"
-    run("quint-check", [ROOT / ".raven/raven", "quint", "check", model])
-    run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "_run$",
+    formal = (sys.executable, "-B", ROOT / "scripts/migration/formal.py", "--input", Path(__file__))
+    run("quint-check", [*formal, ".raven/raven", "quint", "check", model])
+    run("quint-witnesses", [*formal, "quint", "test", model, "--backend", "rust", "--match", "_run$",
                             "--out-itf", str(evidence / "{test}.itf.json")])
     traces = sorted(evidence.glob("*_run*.itf.json"))
     require(len(traces) >= WITNESSES, "expected a trace per named witness")
     for seed in range(1, SEEDS + 1):
         target = evidence / f"seed-{seed}.itf.json"
-        run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+        run(f"quint-seed-{seed}", [*formal, "quint", "run", model, "--backend", "rust", "--invariant", "safe",
                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
                                     "--out-itf", str(target)])
         traces.append(target)

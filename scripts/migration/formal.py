@@ -30,6 +30,8 @@ def label(path):
 
 def file_input(path):
     resolved = path.resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError(f"formal input is not a regular file: {path}")
     return {"resolved": label(resolved), "sha256": digest(resolved)}
 
 
@@ -334,10 +336,25 @@ def trace_files(target):
     return sorted(item for item in target.parent.glob("*.itf.json") if re.fullmatch(pattern, item.name))
 
 
-def trace_products(attempt, traces):
+def flag_values(argv, flag):
+    values = []
+    for index, argument in enumerate(argv):
+        if argument == flag:
+            if index + 1 == len(argv) or argv[index + 1].startswith("--"):
+                raise ValueError(f"missing value for {flag}")
+            values.append(argv[index + 1])
+        elif argument.startswith(flag + "="):
+            values.append(argument.partition("=")[2])
+    return values
+
+
+def trace_products(attempt, traces, command):
     items = trace_files(attempt / traces.name)
     if not items or set(items) != set(attempt.glob("*.itf.json")):
         raise ValueError("missing or unexpected ITF products")
+    counts = flag_values(command, "--n-traces")
+    if counts and (len(counts) != 1 or not counts[0].isdecimal() or len(items) != int(counts[0])):
+        raise ValueError("trace count differs from the original command")
     return [evidence.describe(item) for item in items]
 
 
@@ -482,7 +499,7 @@ def execute(folder, fingerprint_fn, argv, limit, reason="", prerequisite=None, t
             products = []
             if result == "passed" and traces is not None:
                 try:
-                    products = trace_products(attempt, traces)
+                    products = trace_products(attempt, traces, command)
                     if not restore(traces, products, attempt):
                         raise ValueError("could not restore traces")
                 except ValueError:
@@ -686,8 +703,7 @@ def main(argv=None):
             parser.error("replay keeps Raven's own streams, timeout and runner")
         return simulation_replay(raven, cmd)
     if raw:
-        if action[0] not in ("run", "test") or not ("--backend=rust" in cmd or
-                any(cmd[i:i+2] == ["--backend", "rust"] for i in range(len(cmd)))):
+        if action[0] not in ("run", "test") or flag_values(cmd, "--backend") != ["rust"]:
             parser.error("standalone Quint is for Rust simulation and named tests only")
     elif action not in (["lean", "prove"], ["quint", "check"], ["quint", "verify"], ["quint", "refute"]):
         parser.error("only individual, replay-independent proof and model commands are cacheable")
