@@ -221,3 +221,37 @@ accepted evidence key is
 `99488e0d120e31319a9566b4b2b9f5dc080151178960bedba68cb27fcde2930b`.
 The earlier run with changing verification inputs remains failed. This
 does not settle the arbitrary-state induction for the search index.
+
+## Search induction, browser bounds and suspended launch on 2027-01-01
+
+At `6fed77f85`, the search-index kernel audit covered 1,291 declarations
+and 548 theorems in `Anywhere.lean` (`idx-lean4.log`). This includes the
+arbitrary integer step, the constructive weak-frame witness and the
+projection from blank through eight steps. Source correspondence and a
+native witness are separate obligations. At `4d8fc2986`, the account
+bounds audit covered 104 declarations and 58 theorems (`bb-lean2.log`).
+The two audits reported only propext, Classical.choice and Quot.sound.
+The latter supports the reviewed [ceremony design](browser-ceremony-models.md).
+It cannot establish socket behavior, locking or user authentication.
+
+The launch model at `4aad0be3f` used Raven `9fb5bc05a`.
+`hlaunch2.log` recorded 56 directed runs and 1,000 simulated traces
+at depth 60. Veil reported that safe held over 40,705 states in
+`hlaunch-pos1.log`. All 14 expected violations were observed
+(`hlaunch-mut1.log`). The independent fixture oracle at `62a0a892c`
+passed ten tests (`hfixture-t3.log`). The separate
+[publication counterexample](companion-cleanup-counterexample.md)
+remains a failed gate.
+
+For the existing Apple effects helper at `a2328f55b`, Darwin denied a
+group kill with only an exited leader left in the original run. Cleanup
+of a rejected suspended leader must never resume it. The revised group
+path also requires the matching terminal wait and proof that the group
+is absent. The identity and suspended fixture groups passed in
+`haprun2.log`, and `hapmut1.log` detected all three injected faults.
+These local fixtures perform no live Apple operations. After a trailing
+whitespace cleanup, `hap-check5.log` recorded the package check.
+At `d33a56f13` the scanner found zero issues across 3,752 files and all
+seven safety tests passed. The check-mode gate covered 1,587 compile
+commands (`safety59b.log`, `modes59b.log`). The remaining package
+journeys, full integration and distribution gates are still open.
