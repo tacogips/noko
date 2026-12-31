@@ -1825,6 +1825,70 @@ _PUBLICATION_PARTNERS = (
      "IndependentCleanupComparisonOnly"),
 )
 
+# cases.json publication_matrix/expectations/12699 in dictionaryColumns order.
+# Open markers remain observations of the pinned table, with authority still owed.
+_PUBLICATION_OBSERVATION = {
+    "attemptReturn": "Complete",
+    "finalSettlement": "Complete",
+    "reason": "none",
+    "httpOrClose": ["target-frame", 0, 0, 0],
+    "acceptedInterval": ["start", "end"],
+    "cumulativePrefix": "end",
+    "independentReceiptAndRenderFlags": [
+        ["open", "receiptBranch"], ["open", "receiptBranch"], ["open", "receiptBranch"], 0,
+    ],
+    "counts": {
+        "accountLifecycle": 1,
+        "accountReadC": 0,
+        "accountWriteC": 0,
+        "completeDelivery": 1,
+        "counterCommit": 0,
+        "credentialEnroll": 0,
+        "freshResolution": 0,
+        "graphql": 0,
+        "healthyDistinctCaseControl": 1,
+        "healthyHealthFetch": 1,
+        "instanceDispatch": 0,
+        "invitationConsume": 0,
+        "neverPerformed": {
+            "CSpends": 0,
+            "CWriterAcquire": 0,
+            "adoptPriorProcessRow": 0,
+            "alterBystanderByTarget": 0,
+            "applyOfferedResultWhenPrevented": 0,
+            "pollWhileLocked": 0,
+            "protectedByteAfterWinningFence": 0,
+            "resumeOldFrameAfterInvalidation": 0,
+            "stagedBodyInRefusal": 0,
+        },
+        "nextActivation": 0,
+        "nextProtectedSendAfterWinningEvent": 0,
+        "ordinaryFallback": 0,
+        "preventedTarget": 0,
+        "priorSend": 0,
+        "promotion": 0,
+        "routeSessionDelete": 0,
+        "sessionInsert": 0,
+        "successfulCleanupDelete": 0,
+        "targetAcceptedProtectedBytes": ["exact-interval", "start", "end"],
+        "targetBarrierAfter": 0,
+        "targetBarrierBefore": 1,
+        "targetOutcome": "full",
+        "targetSend": 1,
+        "terminalAbort": 0,
+        "workerDispatch": 0,
+    },
+    "stagePriorTargetEventClocksNs": ["2000000000", "2500000000", "3000000000", "3000000000"],
+    "acquiredLocks": ["open", "absenceLocks"],
+    "reverseRelease": ["open", "absenceLocks"],
+    "release": "ok",
+    "freshResolution": [0, "none", 0],
+    "continuation": ["none", 0],
+    "partialRender": "noPartialRender",
+    "openItems": ["absenceLocks", "dom", "faultAnchors", "fixtureBytes",
+                  "projectionRows", "rawSyntax", "receiptBranch"],
+}
+
 
 def _partner(family, case, section, position, actor, cut, pointer, reason, target, join, relation):
     tag = "Index" if type(case.join) is int else "Id"
@@ -1875,11 +1939,13 @@ def _partners(cases, publication_index, history, use):
     _need(_same(pub["tables"]["steps"][23491][-1], 12699), "publicationPartnerExpectation",
           _PUBLICATION, 44503)
     result = pub["expectations"][12699]
-    _need(_same(result[:2], ["Complete", "Complete"]) and _same(result[12], "ok")
-          and all(_same(result[7][key], count) for key, count in (
-              ("priorSend", 0), ("targetSend", 1), ("preventedTarget", 0),
-              ("completeDelivery", 1), ("terminalAbort", 0),
-          )), "publicationObservation", _PUBLICATION, 44503)
+    columns = pub["dictionaryColumns"]["expectations"]
+    _need(_same(columns, list(_PUBLICATION_OBSERVATION)),
+          "publicationObservationColumns", _PUBLICATION, 44503)
+    _need(type(result) is list and len(result) == len(_PUBLICATION_OBSERVATION),
+          "publicationObservation", _PUBLICATION, 44503)
+    for value, (field, expected_value) in zip(result, _PUBLICATION_OBSERVATION.items()):
+        _need(_same(value, expected_value), "publicationObservation", _PUBLICATION, 44503, field=field)
     cuts = pub["tables"]["joinCuts"][1642]
     _need(len(cuts) == 17 and _same([cut[0] for cut in cuts[4:8]], ["H", "barrier", "inject", "barrier"])
           and _same([cut[2] for cut in cuts[4:8]], [0, 1, 2, 3]),

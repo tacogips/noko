@@ -414,6 +414,72 @@ class PinnedControls(Control):
         self.rejects("ledgerCut", census._ledger_cuts, altered, self.first, self.spans, self.directed,
                      position=13, field="gaps", use=self.first.use)
 
+    def test_pristine_public_inspection_reaches_incomplete_boundary(self):
+        self.assertEqual(census.inspect(_read_blobs(self.directory)),
+                         census.Invalid("independentComparisonIncomplete"))
+
+    def test_publication_observation_checks_all_sixteen_columns(self):
+        family = "publication_matrix"
+        publication = self.cases[family]
+        columns = publication["dictionaryColumns"]["expectations"]
+        rows = publication["expectations"]
+        row = rows[12699]
+        self.assertEqual(len(row), 16)
+        self.assertEqual(columns[11:13], ["release", "freshResolution"])
+        self.assertEqual(row[11:13], ["ok", [0, "none", 0]])
+        census._partners(self.cases, self.publication, self.history, self.first.use)
+
+        def reject(edited_row, field=None, edited_columns=columns, rule="publicationObservation"):
+            edited_rows = list(rows)
+            edited_rows[12699] = edited_row
+            altered = {**self.cases, family: {
+                **publication, "expectations": edited_rows,
+                "dictionaryColumns": {**publication["dictionaryColumns"], "expectations": edited_columns},
+            }}
+            report = self.rejects(rule, census._partners, altered, self.publication, self.history,
+                                  self.first.use, census_index=44503, field=field)
+            self.assertEqual(report.family, family)
+
+        for position, field in enumerate(columns):
+            with self.subTest(position=position, field=field):
+                edited = list(row)
+                edited[position] = None
+                reject(edited, field)
+        reject(row[:-1])
+        reject([*row, None])
+        swapped = [*row[:11], row[12], row[11], *row[13:]]
+        reject(swapped, "release")
+        reject([*row[:12], "ok", *row[13:]], "freshResolution")
+        swapped_columns = [*columns[:11], columns[12], columns[11], *columns[13:]]
+        reject(swapped, edited_columns=swapped_columns, rule="publicationObservationColumns")
+        for count, value in (("priorSend", 1), ("targetSend", True), ("preventedTarget", 1),
+                             ("completeDelivery", 0), ("terminalAbort", 1)):
+            with self.subTest(count=count):
+                reject([*row[:7], {**row[7], count: value}, *row[8:]], "counts")
+
+    def test_publication_receipt_and_cleanup_keep_separate_cut_positions(self):
+        family = "publication_matrix"
+        publication = self.cases[family]
+        tables = publication["tables"]
+        original = tables["joinCuts"][1642]
+        self.assertEqual(original[15:], [
+            ["V", "receipt", 1, "independent-browser-event"],
+            ["B", "cleanup", 0, "release-then-settlement-and-exact-cleanup"],
+        ])
+        for position, replacement in ((15, original[16]), (16, original[15])):
+            with self.subTest(position=position):
+                cuts = list(original)
+                cuts[position] = replacement
+                join_cuts = list(tables["joinCuts"])
+                join_cuts[1642] = cuts
+                altered = {**self.cases, family: {
+                    **publication, "tables": {**tables, "joinCuts": join_cuts},
+                }}
+                report = self.rejects("publicationPartnerCut", census._partners, altered,
+                                      self.publication, self.history, self.first.use,
+                                      position=position, census_index=44503)
+                self.assertEqual(report.family, family)
+
     def test_retry_and_release_findings_keep_distinct_producers_open(self):
         retry = self.worlds[1205 - 1130].segments[-1]
         self.assertEqual(retry.steps[19].local.cut, "continuationLoan")
@@ -447,7 +513,7 @@ class PinnedControls(Control):
 
     def test_gap_claim_cannot_change_site_or_authority(self):
         gaps = self.ledger["gaps"]
-        for i in (0, 9, 17, 22):
+        for i in (0, 9, 17, 22, 25):
             with self.subTest(gap=i):
                 gap = gaps[i]
                 altered = {**gap, "at": {**gap["at"], "path": "/"}}
