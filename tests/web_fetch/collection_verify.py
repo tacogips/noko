@@ -45,6 +45,22 @@ def build_replay(work, name, define=()):
 def check_collection(vectors, work):
     work = Path(work).resolve()
     work.mkdir(mode=0o700, parents=True)
+    run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve()
+    evidence = ROOT / ".raven" / "web-collection-evidence" / run_dir.name
+    evidence.mkdir(mode=0o700, parents=True)
+    try:
+        verify_collection(vectors, work, evidence)
+    finally:
+        for recorded in work.glob("*.log"):
+            with recorded.open("rb") as source, (evidence / recorded.name).open("xb") as target:
+                shutil.copyfileobj(source, target)
+        trace_dir = work / "traces"
+        if trace_dir.is_dir():
+            shutil.copytree(trace_dir, evidence / "traces")
+        print(f"collection evidence retained at {evidence}", flush=True)
+
+
+def verify_collection(vectors, work, evidence):
     deps = run(work, "dependencies", ["python", "-B", ROOT / ".agents/skills/odin-package-design/scripts/deps.py",
                                        "odin/connectors/webcollect"])
     if deps.splitlines() != ["odin/connectors/webcollect"]:
@@ -62,9 +78,8 @@ def check_collection(vectors, work):
         raise AssertionError(f"collection vectors differ or are incomplete, see {work}")
 
     run(work, "quint-check", [RAVEN, "quint", "check", MODEL])
-    print(f"collection quint-bounded {work / 'quint-bounded.attempts.json'}", flush=True)
-    # Use the shared solver budget for the depth-8 check on loaded runners.
-    verify_quint(MODEL, "safe", 8, "safe", work, work, "quint-bounded")
+    print(f"collection quint-bounded {evidence / 'quint-bounded.attempts.json'}", flush=True)
+    verify_quint(MODEL, "safe", 8, "safe", work, evidence, "quint-bounded", suite="web-fetch", module="collect")
     trace_dir = work / "traces"
     trace_dir.mkdir(mode=0o700)
     run(work, "quint-witnesses", ["quint", "test", MODEL, "--backend", "rust", "--match", "_run$", "--seed=12345",
@@ -107,13 +122,3 @@ def check_collection(vectors, work):
             expected = 16 if package == "web" else 2
             if f"Finished {expected} tests" not in output or "All tests were successful" not in output:
                 raise AssertionError(f"{package} {flag} did not run every native test")
-
-    # Raven removes successful scratch runs. Retain the checked logs, seeds and
-    # ITF inputs under the checkout's evidence directory.
-    run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve()
-    evidence = ROOT / ".raven" / "web-collection-evidence" / run_dir.name
-    evidence.mkdir(mode=0o700, parents=True)
-    for recorded in (*work.glob("*.log"), *work.glob("*.attempts.json")):
-        shutil.copyfile(recorded, evidence / recorded.name)
-    shutil.copytree(trace_dir, evidence / "traces")
-    print(f"collection evidence retained at {evidence}", flush=True)

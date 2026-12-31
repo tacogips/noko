@@ -6,6 +6,7 @@ from RAVEN_RUN_DIR; when unset the test re-executes itself under Raven's
 builds-run lifecycle or creates one private run directory under the active
 Raven home. `--cheap` runs only the deterministic cases (used by check.py);
 the real concurrent safe + reachability pair runs only in the default mode."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import local_quint as lq  # noqa: E402
 from migration import run_workflow as rw  # noqa: E402
+from test_native_quint_cases import FormalCaseHistory, NativeCases  # noqa: E402
 
 MODEL = ROOT / "odin/retrieval/model.qnt"
 FAKE = r'''
@@ -131,7 +133,7 @@ class Fixture(unittest.TestCase):
             return [sys.executable, "-B", str(fake), json.dumps(scenario), str(port)]
         kwargs = {"allocate": allocate} if allocate else {}
         try:
-            return lq.verify(MODEL, invariant, 8, expect, self.work, self.evidence, step, timeout=timeout,
+            return lq._verify_legacy_fixture(MODEL, invariant, 8, expect, self.work, self.evidence, step, timeout=timeout,
                              argv_builder=builder, **kwargs), calls
         except lq.LocalQuintError as error:
             return error, calls
@@ -358,7 +360,7 @@ class SupervisedAttempts(Fixture):
         self.assertTrue(error.records[0]["timeout"])
         self.assertEqual(error.records[0]["verdict"], "timeout")
         with self.assertRaises(lq.LocalQuintError) as caught:
-            lq.verify(MODEL, "safe", 8, "safe", self.work, self.evidence, "step",
+            lq._verify_legacy_fixture(MODEL, "safe", 8, "safe", self.work, self.evidence, "step",
                       argv_builder=lambda *a: [str(self.work / "missing-binary")])
         self.assertIn("launch failure", caught.exception.records[0]["verdict"])
 
@@ -440,7 +442,7 @@ class SupervisedAttempts(Fixture):
         fake = self.work / "fake.py"
         fake.write_text(FAKE)
         with self.assertRaises(lq.LocalQuintError):
-            lq.verify(MODEL, "neverReturn", 8, "reachable", self.work, self.evidence, "step", sink=sink,
+            lq._verify_legacy_fixture(MODEL, "neverReturn", 8, "reachable", self.work, self.evidence, "step", sink=sink,
                       argv_builder=lambda m, i, d, p: [sys.executable, "-B", str(fake), json.dumps(bind), str(p)])
         self.assertEqual(len(sink), 2)
 
@@ -635,7 +637,7 @@ class ManyConcurrentCallers(Fixture):
         def work(index):
             barrier.wait()
             try:
-                outcomes[index] = lq.verify(
+                outcomes[index] = lq._verify_legacy_fixture(
                     MODEL, "neverReturn", depth, "reachable", self.work, self.evidence, f"many{index}",
                     argv_builder=lambda m, i, d, p: [sys.executable, "-B", str(fake), json.dumps(scenario), str(p)])
             except Exception as error:  # reported below
@@ -684,47 +686,62 @@ class RealParallelVerification(Fixture):
     def test_concurrent_safe_and_reachability_checks_are_independent_and_genuine(self):
         watched = (ROOT / "_apalache-out", ROOT / ".raven/_apalache-out")
         before = snapshot(*watched)
-        barrier = threading.Barrier(2)
-        outcomes = {}
+        from local_quint_native import pair_reservations
+        from migration import run_checks
 
-        def work(key, invariant, expect):
-            barrier.wait()
+        barrier = threading.Barrier(2)
+        purpose = "overlap-" + secrets.token_hex(16)
+
+        def work(key, invariant, expect, reservation):
             try:
-                outcomes[key] = lq.verify(MODEL, invariant, 8, expect, self.work, self.evidence, key)
-            except Exception as error:  # reported by assertions below
-                outcomes[key] = error
-        threads = [threading.Thread(target=work, args=("safe", "safe", "safe")),
-                   threading.Thread(target=work, args=("reach", "neverReturn", "reachable"))]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        for key, outcome in outcomes.items():
-            self.assertIsInstance(outcome, list, f"{key}: {outcome}")
-            self.assertEqual(len(outcome), 1, f"{key} needed a retry: {outcome}")
-        safe, reach = outcomes["safe"][0], outcomes["reach"][0]
-        self.assertEqual((safe["exit"], reach["exit"]), (0, 1))
-        self.assertNotEqual(safe["endpoint"], reach["endpoint"])
+                return lq.verify(MODEL, invariant, 8, expect, self.work, self.evidence, key,
+                                 reservation=reservation, search_barrier=barrier, purpose=purpose)
+            except BaseException:
+                barrier.abort()
+                raise
+
+        with lq.stop_on_signal(), pair_reservations(run_checks) as (first, second):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                safe_job = pool.submit(work, "safe", "safe", "safe", first)
+                try:
+                    reach_job = pool.submit(work, "reach", "neverReturn", "reachable", second)
+                except BaseException:
+                    barrier.abort()
+                    raise
+                safe, reach = safe_job.result(), reach_job.result()
+        self.assertEqual((len(safe), len(reach)), (1, 1))
+        safe, reach = safe[0], reach[0]
+        self.assertEqual((safe["exit"], reach["exit"]), (0, 0))
+        for row in (safe, reach):
+            self.assertTrue(row["accepted"])
+            self.assertFalse(row["reuse"])
+            self.assertEqual(row["cleanup"], "complete")
+            self.assertIsNone(row["endpoint"])
+            self.assertGreater(row["pgid"], 0)
+            self.assertTrue(Path(row["logPath"]).is_file())
+        self.assertNotEqual(safe["pgid"], reach["pgid"])
         self.assertNotEqual(safe["cwd"], reach["cwd"])
+        self.assertNotEqual(safe["logPath"], reach["logPath"])
         self.assertLess(max(safe["started"], reach["started"]), min(safe["ended"], reach["ended"]),
-                        "the two checks did not overlap")
-        safe_text = (self.evidence / "safe-attempt1.log").read_text(errors="replace")
-        reach_text = (self.evidence / "reach-attempt1.log").read_text(errors="replace")
-        self.assertRegex(safe_text, r"\[ok\] No violation found \(\d+ms\)\.")
-        self.assertNotIn("[violation]", safe_text)
-        self.assertRegex(reach_text, r"\[violation\] Found an issue \(\d+ms\)\.")
-        self.assertIn("❌ neverReturn", reach_text)
-        self.assertIn("error: found a counterexample", reach_text)
-        for record in (safe, reach):
-            run_dirs = list((self.work / Path(record["cwd"]).name / "_apalache-out").iterdir())
-            self.assertTrue(run_dirs, "no fresh Apalache run in scratch")
+                        "the two searches did not overlap")
+        self.assertEqual(safe["engine"], "veil")
+        self.assertGreater(safe["state_count"], 0)
+        self.assertIn(reach["engine"], ("rust", "veil"))
+        self.assertGreaterEqual(reach["witness_depth"], 1)
+        self.assertLessEqual(reach["witness_depth"], 8)
+        safe_text = (self.evidence / "safe-attempt1.log").read_text()
+        reach_text = (self.evidence / "reach-attempt1.log").read_text()
+        self.assertRegex(safe_text, r"holds safe: veil, [1-9][0-9]* states")
+        self.assertNotIn("violated safe:", safe_text)
+        self.assertRegex(reach_text, r"violated neverReturn: (rust|veil)")
+        print(json.dumps({"purpose": purpose, "safe": safe, "reach": reach}), flush=True)
         self.assertEqual(snapshot(*watched), before, "project output grew")
 
 
 def suites(cheap):
     loader = unittest.TestLoader()
     classes = [ArgvAndAllocation, Classification, SupervisedAttempts, RunDirectoryResolution,
-               ManyConcurrentCallers, CheckWiring]
+               ManyConcurrentCallers, CheckWiring, NativeCases, FormalCaseHistory]
     if not cheap:
         classes.append(RealParallelVerification)
     suite = unittest.TestSuite()

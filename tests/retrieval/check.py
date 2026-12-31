@@ -276,15 +276,15 @@ def main():
     run("quint-helper-tests", [sys.executable, "-B", TESTS / "test_parallel_quint.py", "--cheap"])
     # Depth-eight exploration with two authorities, revisions, grants and competing attempts,
     # then reachability: each goal must be a genuine Quint counterexample to that invariant.
-    # Every call gets a fresh loopback endpoint and its own scratch directory (local_quint).
     quint_checks = [("quint-depth8", "safe", "safe"),
                     *(("quint-reach-" + goal, goal, "reachable") for goal in
                       ("neverPublish", "neverReturn", "neverRevoked", "neverInterrupted", "neverStale"))]
     for name, invariant, expect in quint_checks:
-        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name, sink=summary["quint_verify"])
+        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name,
+                     sink=summary["quint_verify"], suite="retrieval")
         print(name, "accepted", flush=True)
-    accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
-    require(len(accepted) == len(quint_checks), f"not all {len(quint_checks)} Quint checks were accepted")
+    accepted = sorted(r["step"] for r in summary["quint_verify"] if r["accepted"])
+    require(accepted == sorted(name for name, _, _ in quint_checks), f"not all {len(quint_checks)} Quint checks were accepted")
 
     # Replay through production lifecycle code; clean first, then each control.
     clean = work / "replay-clean"

@@ -1045,7 +1045,6 @@ run = "python -B vendor/hako/scripts/sqlite.py"
 [tasks."verify:retrieval"]
 description = "Verify R5 committed-workboard search: Hako SQLite, Lean, Quint replay, consumer, static linking and negative controls"
 depends = ["noko:raven", "verify:packages", "build:hako-sqlite"]
-tools = { java = "temurin-21.0.13.1+2.0.LTS" }
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -1055,7 +1054,6 @@ python -B tests/retrieval/check.py
 [tasks."verify:search-operator"]
 description = "Verify noko search: parse, single-index execution, fail-closed stores, Lean, Quint replay, CLI cases and negative controls"
 depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
-tools = { java = "temurin-21.0.13.1+2.0.LTS" }
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -2408,7 +2406,6 @@ python -B "$suite/write_mutants.py" "$d/mutants"
 [tasks."verify:web-fetch"]
 description = "Verify noko web: package boundaries, the Lean proof of the public address rule with production vectors, page, feed and charset tests, bounded fuzzing, TLS loopback fetches, the real command and mutation controls"
 depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
-tools = { java = "temurin-21.0.13.1+2.0.LTS" }
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -3574,7 +3571,6 @@ python -B tests/hook_intake/check.py
 [tasks."verify:search-index"]
 description = "Verify noko search-index: atomic generations, watermark, Lean, Quint replay, mutants, CLI debug and speed runs and eligible-corpus comparison"
 depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
-tools = { java = "temurin-21.0.13.1+2.0.LTS" }
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu

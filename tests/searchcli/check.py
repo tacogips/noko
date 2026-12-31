@@ -153,17 +153,15 @@ def main():
                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
                                     "--out-itf", str(target)])
         traces.append(target)
-    # Every call gets a fresh loopback endpoint, private scratch and its own attempt log
-    # (scripts/local_quint.py); the default shared Apalache server is never used. Only the
-    # helper's accepted verdict counts: safe at depth 8, a genuine counterexample per goal.
     goals = ("neverPublish", "neverBoth", "neverBusy", "neverDenied", "neverStale", "neverSource",
              "neverInterrupted")
     for name, invariant, expect in (("quint-depth8", "safe", "safe"),
                                     *(("quint-reach-" + goal, goal, "reachable") for goal in goals)):
-        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name, sink=summary["quint_verify"])
+        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name,
+                     sink=summary["quint_verify"], suite="search-operator")
         print(name, "accepted", flush=True)
-    accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
-    require(accepted == {"quint-depth8", *("quint-reach-" + goal for goal in goals)} and len(accepted) == 8,
+    accepted = sorted(r["step"] for r in summary["quint_verify"] if r["accepted"])
+    require(accepted == sorted(["quint-depth8", *("quint-reach-" + goal for goal in goals)]) and len(accepted) == 8,
             "not all eight Quint checks were accepted")
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])

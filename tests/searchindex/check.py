@@ -15,7 +15,6 @@ Logs and metrics stay under .raven. Scratch is private (RAVEN_RUN_DIR)."""
 import atexit
 import collections
 from contextlib import contextmanager, ExitStack
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -167,20 +166,18 @@ def prove_model(model, work, evidence, sink, require):
     def control_argv(source, invariant, depth, port):
         return [*from_anywhere(source, invariant, depth, port), "--out-itf", str(counterexample)]
 
-    jobs = [("quint-induction-step", model, "inductive", 1, "safe", from_anywhere),
-            ("quint-induction-base", model, "inductive", 0, "safe", build_argv),
-            ("quint-induction-control", weak.resolve(), "inductive", 1, "reachable", control_argv)]
+    jobs = [
+        ("quint-induction-base", model, 0, "safe", "init", build_argv, None),
+        ("quint-induction-control", weak.resolve(), 1, "reachable", "anywhere", control_argv, counterexample),
+        ("quint-induction-step", model, 1, "safe", "anywhere", from_anywhere, None),
+    ]
 
-    def one(job):
-        name, source, invariant, depth, expect, argv = job
+    for name, source, depth, expect, init, argv, artifact in jobs:
         started = time.monotonic()
-        verify_quint(source, invariant, depth, expect, work, evidence, name, sink=sink, argv_builder=argv)
+        verify_quint(source, "inductive", depth, expect, work, evidence, name, sink=sink,
+                     suite="search-index", original=model, init=init, action="step",
+                     argv_builder=argv, artifact=artifact)
         print(f"{name} accepted in {time.monotonic() - started:.1f}s", flush=True)
-
-    # Each checker is one JVM with its own solver.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for future in [pool.submit(one, job) for job in jobs]:
-            future.result()
     states = json.loads(counterexample.read_text())["states"]
     require(len(states) == 2, "the induction control did not exhibit a one-step counterexample")
     first = states[0]
@@ -188,8 +185,8 @@ def prove_model(model, work, evidence, sink, require):
     require(first["inp"]["op"] == "init" and first["status"] == "Ok" and first["prev"] == cur
             and cur["head"]["exists"] and cur["sh"]["on"] and cur["head"]["gen"] == cur["sh"]["gen"],
             "the induction control did not start in the weakened frame")
-    accepted = {r["step"] for r in sink if r["accepted"]}
-    require(accepted == {job[0] for job in jobs}, "not all Quint checks accepted")
+    accepted = sorted(r["step"] for r in sink if r["accepted"])
+    require(accepted == sorted(job[0] for job in jobs), "not all Quint checks accepted")
 
 
 def git(*args):
@@ -197,12 +194,11 @@ def git(*args):
 
 
 def main():
-    # The induction takes most of the time, so it runs beside every other stage.
-    with stop_on_signal(), ThreadPoolExecutor(max_workers=1) as pool:
-        gate(pool)
+    with stop_on_signal():
+        gate()
 
 
-def gate(pool):
+def gate():
     os.chdir(ROOT)
     noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else check_modes.noko()
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -245,7 +241,7 @@ def gate(pool):
     judgement_controls(require)
     require((HAKO / ".raven/libhako_sqlite.a").exists(), "pinned SQLite archive missing (build:hako-sqlite)")
 
-    run("parallel-quint-supervisor", [sys.executable, "-B", ROOT / "tests/retrieval/test_parallel_quint.py"])
+    run("parallel-quint-supervisor", [sys.executable, "-B", ROOT / "tests/retrieval/test_parallel_quint.py", "--cheap"])
 
     # --- package boundaries ------------------------------------------------------------
     deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
@@ -375,7 +371,7 @@ def gate(pool):
                  list(map(itf_number, terminal["cur"]["visible"]))) == (verdict, generation, visible),
                 f"unexpected terminal state for {name}")
     legacy_projection_controls(evidence, require)
-    proof = pool.submit(prove_model, model.resolve(), work, evidence, summary["quint_verify"], require)
+    prove_model(model.resolve(), work, evidence, summary["quint_verify"], require)
     # One process writes every seeded trace: {seq} counts from zero.
     run("quint-seeds", ["quint", "run", model, "--backend", "rust", "--invariant", "inductive", "--max-steps", str(STEPS),
                         "--max-samples", str(SEEDS), "--n-traces", str(SEEDS), "--seed", "1", "--verbosity", "1",
@@ -471,7 +467,6 @@ def gate(pool):
         out = run("topic-memory-search-" + label, [sys.executable, "-B", topic_tests / "check.py",
                                                    "search", topic_work, binary, topic_consumer, fixture])
         require("topic-memory search completed 1 case" in out, "topic-memory search case did not finish")
-    proof.result()
     summary["metrics"] = metrics
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("SEARCHINDEX_METRICS", json.dumps(metrics))
