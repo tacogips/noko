@@ -48,7 +48,7 @@ read_names :: proc(r: ^Reader, run: u64, definition: [32]u8) {
 	source, err := make([]u8, MAX_SOURCE, r.allocator)
 	if err != nil {return}
 	defer delete(source, r.allocator)
-	n, state := r.store.file(r.store.user, r.home, run, "source", source)
+	n, state := selection_file(r, run, "source", source)
 	if state != .Read || n <= 0 || n > len(source) {return}
 	// The digest first: nothing of another source is parsed.
 	digest: [32]u8

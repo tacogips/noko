@@ -8,11 +8,13 @@ import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
+import "core:sys/posix"
 
 import appmodel "../../appmodel"
 import appservice "../../appservice"
 import flowplan "../../flowplan"
 import fr "../../flowrun"
+import execution "../../instanceexecution"
 import knowledge "../../knowledge"
 import markdown "markdown"
 import runhost "../../runhost"
@@ -38,6 +40,7 @@ Slot :: struct {
 @(private)
 Published :: struct {
 	valid, recorded: bool,
+	instance:       appmodel.Instance_Run,
 	run, attempt:    u64,
 	stamp:           Stamp,
 	second, ticket:  u64,
@@ -46,6 +49,7 @@ Published :: struct {
 @(private)
 Output_Key :: struct {
 	valid, found, closed: bool,
+	instance:             appmodel.Instance_Run,
 	run, attempt:         u64,
 	phase:                runtrace.Phase,
 	result_key:           rs.Key,
@@ -54,6 +58,15 @@ Output_Key :: struct {
 
 Reader :: struct {
 	store:            Store,
+	hub:              ^appmodel.Hub, // borrowed through Source shutdown
+	desktop:          ^appmodel.Desktop_Runtime, // borrowed by the Source
+	instance:         appmodel.Instance_Run,
+	instance_stamp:   appmodel.Desktop_Stamp,
+	instance_fd:      posix.FD, // borrowed for one reader_read
+	instance_phase:   execution.Phase,
+	instance_attempt: u64,
+	evidence:         Instance_Evidence,
+	kept_evidence:    Instance_Evidence,
 	home:             string, // lifetime: borrowed from Env, which outlives the hub
 	allocator:        mem.Allocator,
 	scratch:          virtual.Arena, // emptied at the start of each read
@@ -139,10 +152,25 @@ reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 	if action.verb != VERB_SHOW {return appmodel.CODE_UNSUPPORTED}
 	was, _ := show_parts(r.key)
 	now, _ := show_parts(action.key)
+	if r.instance.session != 0 {
+		reset_instance(r, {}, {})
+	}
 	if now != was {r.races = 0}
 	if r.key != action.key {clear_output(r)}
 	r.key, r.output_ticket = action.key, action.ticket
 	return 0
+}
+
+// A new exact identity invalidates every cache, even at the same session
+// number and attempt. Attempt changes alone retain the verified journal.
+@(private)
+reset_instance :: proc(r: ^Reader, ref: appmodel.Instance_Run, stamp: appmodel.Desktop_Stamp) {
+	if r.instance == ref && r.instance_stamp == stamp {return}
+	r.instance, r.instance_stamp, r.key = ref, stamp, 0
+	r.instance_attempt, r.evidence = 0, {}
+	r.has, r.published.valid, r.races = false, false, 0
+	r.damaged_run, r.names_run = 0, 0
+	clear_output(r)
 }
 
 @(private)
@@ -190,11 +218,14 @@ publish_missing :: proc(r: ^Reader, run, attempt: u64, full: bool, draft: ^appmo
 	r.has = false
 	clear_output(r)
 	if r.damaged_run == run {r.damaged_run = 0}
-	if !full && r.published.valid && !r.published.recorded && r.published.run == run {return .Unchanged}
+	if !full && r.published.valid && !r.published.recorded && r.published.run == run &&
+	   r.published.instance == r.instance && (r.instance.session == 0 ||
+	   (r.published.attempt == attempt && r.published.ticket == r.output_ticket)) {return .Unchanged}
 	data, ok := appmodel.draft_new(draft, Data)
 	if !ok {return no_memory(problem)}
-	data^ = {run = run, attempt = attempt}
-	r.published = {valid = true, run = run, attempt = attempt}
+	data^ = {run = run, attempt = attempt, instance = r.instance, stamp = r.instance_stamp,
+	         output_ticket = r.output_ticket}
+	r.published = {valid = true, run = run, attempt = attempt, instance = r.instance, ticket = r.output_ticket}
 	r.announced = true
 	return .Published
 }
@@ -224,24 +255,34 @@ read_journal :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, races: int, fu
 	clear(&slot.events)
 	// The start is in the header, which arrives after the records.
 	runtrace.trace_begin(&slot.trace, 0)
-	header, reason := r.store.journal(r.store.user, r.home, run, observe, slot)
+	header: rs.Header
+	reason: runstore.Reason
+	if r.instance.session != 0 {
+		header, reason = instance_journal(r, slot)
+	} else {
+		header, reason = r.store.journal(r.store.user, r.home, run, observe, slot)
+	}
 	#partial switch reason {
 	case .None:
 	case .Ownership_Lost, .Stale, .Busy:
+		if r.instance.session != 0 {return selection_unreadable(r, problem, run), false}
 		r.races = min(races + 1, MAX_RACES)
 		if r.races < MAX_RACES {return .Unchanged, false}
 		return failed_run(problem, "Run %d changes too fast to read.", run), false
 	case .Missing:
 		return publish_missing(r, run, attempt, full, draft, problem), false
+	case .Bad_Result:
+		if r.instance.session != 0 {return journal_damaged(r, problem, run), false}
+		return cannot_read(problem, run), false
 	case .Corrupt, .Identity_Mismatch, .Incomplete:
 		r.damaged_run, r.damaged_stamp = run, stamp
-		return damaged(problem, run), false
+		return journal_damaged(r, problem, run), false
 	case:
-		return cannot_read(problem, run), false
+		return selection_unreadable(r, problem, run), false
 	}
 	if slot.trace.bad {
 		r.damaged_run, r.damaged_stamp = run, stamp
-		return damaged(problem, run), false
+		return journal_damaged(r, problem, run), false
 	}
 	runtrace.trace_rebase(&slot.trace, header.start_ms)
 	for &line in slot.events {
@@ -251,6 +292,7 @@ read_journal :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, races: int, fu
 	r.kept = 1 - r.kept
 	// stamp was taken before the read, so a change during it is seen next time.
 	r.has, r.kept_run, r.kept_stamp = true, run, stamp
+	r.kept_evidence = r.evidence
 	if r.damaged_run == run {r.damaged_run = 0}
 	return .Published, true
 }
@@ -331,7 +373,7 @@ load_output :: proc(r: ^Reader, run: u64, header: rs.Header, entry: runtrace.Att
 	// A receipt beyond the bound is refused before anything is read.
 	if u64(entry.output.size) > u64(limit) {return .Damaged}
 	defer mem.zero_explicit(raw_data(r.raw_output), limit + 1)
-	n, state := r.store.file(r.store.user, r.home, run, string(name[:]), r.raw_output[:limit + 1])
+	n, state := selection_file(r, run, string(name[:]), r.raw_output[:limit + 1])
 	switch state {
 	case .Missing: return .Damaged if known else .Not_Stored
 	case .Refused: return .Damaged
@@ -365,7 +407,7 @@ refresh_output :: proc(r: ^Reader, run, attempt: u64, full: bool) {
 			}
 		}
 	}
-	want := Output_Key{valid = true, found = found, closed = entry.closed, run = run, attempt = attempt, phase = entry.phase,
+	want := Output_Key{valid = true, found = found, closed = entry.closed, run = run, attempt = attempt, instance = r.instance, phase = entry.phase,
 		result_key = {identity = slot.header.identity, ticket = entry.ticket, attempt = entry.attempt}, output = entry.output}
 	if !full && r.output_key == want {return}
 	clear_output(r)
@@ -413,6 +455,8 @@ publish :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, draft: ^appmodel.Dr
 	now := now_of(r, slot)
 	data^ = {
 		run      = run,
+		instance = r.instance,
+		stamp    = r.instance_stamp,
 		attempt  = attempt,
 		recorded = true,
 		revision = trace.revision,
@@ -431,7 +475,7 @@ publish :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, draft: ^appmodel.Dr
 		output_key = r.output_key,
 	}
 	r.published = {
-		valid = true, recorded = true, run = run, attempt = attempt,
+		valid = true, recorded = true, run = run, attempt = attempt, instance = r.instance,
 		stamp = stamp, second = now / 1000, ticket = r.output_ticket,
 	}
 	r.announced = true
@@ -439,11 +483,17 @@ publish :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, draft: ^appmodel.Dr
 }
 
 reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
-	status := read_selection(r, full, stop, draft, problem)
+	status: appmodel.Read_Status
+	if r.instance.session != 0 {
+		status = read_instance(r, full, stop, draft, problem)
+	} else {
+		status = read_selection(r, full, stop, draft, problem)
+	}
 	if status == .Failed || status == .Damaged {
 		// The hub retains the previous snapshot on failure. A retained result
 		// must not be revealed by an Unchanged read after that failure.
-		if r.published.attempt != 0 {r.published.valid = false}
+		if r.published.attempt != 0 || r.instance.session != 0 {r.published.valid = false}
+		if r.instance.session != 0 {r.has = false}
 		clear_output(r)
 	}
 	return status
@@ -452,6 +502,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 @(private)
 read_selection :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
 	run, attempt := show_parts(r.key)
+	if r.instance.session != 0 {run, attempt = r.instance.session, r.instance_attempt}
 	// Only a race carries the count of races on: any other result ends it.
 	races := r.races
 	r.races = 0
@@ -467,10 +518,16 @@ read_selection :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: 
 	free_all(virtual.arena_allocator(&r.scratch))
 	if stopped(stop) {return .Unchanged}
 	// Before the read, so that a change during it is seen next time.
-	stamp, state := r.store.stamp(r.store.user, r.home, run)
+	stamp: Stamp
+	state: File_State
+	if r.instance.session != 0 {
+		stamp, state = instance_stamp(r)
+	} else {
+		stamp, state = r.store.stamp(r.store.user, r.home, run)
+	}
 	switch state {
 	case .Missing: return publish_missing(r, run, attempt, full, draft, problem)
-	case .Refused, .Failed: return cannot_read(problem, run)
+	case .Refused, .Failed: return selection_unreadable(r, problem, run)
 	case .Read:
 	}
 	reread := false
@@ -481,12 +538,13 @@ read_selection :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: 
 	// finish, by a race or a stop, is still owed to the next poll.
 	if full && r.damaged_run == run {r.damaged_run, r.has = 0, false}
 	// The same bytes cannot become good, so they are not read again.
-	if r.damaged_run == run && r.damaged_stamp == stamp {return damaged(problem, run)}
-	need := full || reread || !r.has || r.kept_run != run || r.kept_stamp != stamp
+	if r.instance.session == 0 && r.damaged_run == run && r.damaged_stamp == stamp {return damaged(problem, run)}
+	need := full || reread || !r.has || r.kept_run != run || r.kept_stamp != stamp ||
+	        r.kept_evidence != r.evidence
 	if !need {
 		same := r.published.valid && r.published.recorded && r.published.run == run &&
-		        r.published.attempt == attempt && r.published.stamp == stamp &&
-		        (attempt == 0 || r.published.ticket == r.output_ticket)
+		        r.published.instance == r.instance && r.published.attempt == attempt && r.published.stamp == stamp &&
+		        ((attempt == 0 && r.instance.session == 0) || r.published.ticket == r.output_ticket)
 		if same {
 			slot := r.slots[r.kept]
 			if !runtrace.trace_open(&slot.trace) {return .Unchanged}

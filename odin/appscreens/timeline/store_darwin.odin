@@ -234,6 +234,7 @@ native_store :: proc() -> Store {
 @(private)
 source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
 	r, ok := reader_open(native_store(), env.home, a)
+	if ok {r.desktop, r.hub = env.desktop, env.desktop_hub}
 	return r, ok
 }
 

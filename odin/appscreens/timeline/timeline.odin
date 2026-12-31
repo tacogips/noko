@@ -1,9 +1,10 @@
 #+build darwin
 // The Timeline screen of the Noko app: what one run did, step by step, read
-// from its journal without the owner lock and without writing anything below
-// runs/. docs/migration/noko-app-runs.md, sections 5.3, 6 and 7.
+// from its journal without the owner lock. It follows default runs and exact
+// instance sessions through their read-only stores.
 package timeline_screen
 
+import appmodel "../../appmodel"
 import appshell "../../appshell"
 import runs_screen "../runs"
 import runhost "../../runhost"
@@ -15,19 +16,19 @@ import markdown "markdown"
 // Test only. Empty in every shipped build.
 MUTANT :: #config(TIMELINE_SCREEN_MUTANT, "")
 
-@(private)
 ID :: "timeline"
 
 SCREEN :: appshell.Screen {
 	title = "Timeline",
 	source = {
-		id         = ID,
-		open       = source_open,
-		read       = source_read,
-		act        = source_act,
-		close      = source_close,
-		visible_ms = 1000,
-		hidden_ms  = 5000,
+		id          = ID,
+		open        = source_open,
+		read        = source_read,
+		act         = source_act,
+		desktop_act = source_desktop_act,
+		close       = source_close,
+		visible_ms  = 1000,
+		hidden_ms   = 5000,
 	},
 	create = screen_create,
 	destroy = screen_destroy,
@@ -37,6 +38,8 @@ SCREEN :: appshell.Screen {
 }
 
 VERB_SHOW :: u8(1)
+@(private)
+VERB_SHOW_INSTANCE :: u8(2)
 ATTEMPT_BITS :: 13 // attempt numbers are at most 2*(4096-1) = 8190
 MAX_RUN :: u64(1) << 43 - 1
 
@@ -77,6 +80,8 @@ Step_Row :: struct {
 
 // One immutable snapshot, all in the arena of the draft.
 Data :: struct {
+	instance: appmodel.Instance_Run, // zero for a default run
+	stamp: appmodel.Desktop_Stamp, // scope of an instance open
 	run:      u64, // 0: nothing is followed yet
 	attempt:  u64, // the step whose output this is
 	recorded: bool, // false: the run has no journal yet

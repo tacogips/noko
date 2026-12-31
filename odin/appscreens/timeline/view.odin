@@ -6,6 +6,7 @@ package timeline_screen
 import "core:fmt"
 import "core:mem"
 
+import appmodel "../../appmodel"
 import appshell "../../appshell"
 import runhome "../../runhome"
 import runhost "../../runhost"
@@ -69,6 +70,10 @@ Screen_State :: struct {
 	attempt_place:               runs_screen.Place, // of an attempt in the steps
 	visits:                      int, // rows drawn or compared, counted in tests
 	run, attempt:                u64, // 0: none
+	instance:                    appmodel.Instance_Run,
+	stamp:                       appmodel.Desktop_Stamp,
+	generation, posted_generation: u64,
+	instance_open_ticket:        u64,
 	tab:                         Tab,
 	focus:                       Focus,
 	follow:                      rundecide.Follow,
@@ -244,7 +249,7 @@ Shown_Time :: struct {
 @(private)
 shown_time :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> Shown_Time {
 	runs, ok := runs_screen.data_of(v)
-	if ok {
+	if ok && data.instance.session == 0 {
 		if i := run_at(s, v, runs, data.run); i >= 0 {
 			state := runs.rows[i].state
 			if runs_screen.live(state) && state != .Running {
@@ -263,11 +268,11 @@ draw_run_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, ar
 	visit(s)
 	r := appshell.list_row(&s.runs, area, RUN_ROW, index)
 	theme := v.theme
-	color := theme.subtle if row.number == s.run else ui.Color{}
+	color := theme.subtle if row.number == s.run && s.instance.session == 0 else ui.Color{}
 	// A number above the key limit is still drawn; the arrow keys reach it.
 	if row.number <= MAX_RUN {
 		appshell.frame_target(f, r, {KIND_RUN, row.number}, color)
-	} else if row.number == s.run {
+	} else if row.number == s.run && s.instance.session == 0 {
 		appshell.frame_rect(f, r, color)
 	}
 	baseline := r.top + 27
@@ -284,9 +289,9 @@ draw_run_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, ar
 // run column is its own then.
 @(private)
 detail_remains :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
-	if s.run == 0 || s.run > MAX_RUN {return false}
+	if s.run == 0 || (s.instance.session == 0 && s.run > MAX_RUN) {return false}
 	data, ok := timeline_of(v)
-	return ok && data.run == s.run && data.recorded
+	return ok && selection_current(s, v, data) && data.recorded
 }
 
 @(private)
@@ -331,7 +336,20 @@ draw_head :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data:
 	title: [256]u8
 	workflow: [160]u8
 	text := fmt.bprintf(title[:], "Run %d", data.run)
-	if runs, ok := runs_screen.data_of(v); ok {
+	if data.instance.session != 0 {
+		b := &data.instance.binding
+		scope := "user" if b.scope == .User else "project"
+		state := "In progress"
+		#partial switch data.ending {
+		case .Succeeded: state = "Completed"
+		case .Cancelled: state = "Cancelled"
+		case .None:
+		case: state = "Failed"
+		}
+		text = fmt.bprintf(title[:], "%s / %s / %s · session %d · %s",
+			appmodel.desktop_string(&b.profile), scope, appmodel.desktop_string(&b.identity), data.run, state)
+	}
+	if runs, ok := runs_screen.data_of(v); ok && data.instance.session == 0 {
 		if i := run_at(s, v, runs, data.run); i >= 0 {
 			row := &runs.rows[i]
 			name := ""
@@ -371,9 +389,9 @@ draw_step_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, a
 	r := appshell.list_row(&s.steps, area, STEP_ROW, index)
 	theme := v.theme
 	selected := row.attempt == s.attempt
-	// The run is part of the target, so that a press held while another run is
-	// chosen names nothing there. draw_steps runs only up to MAX_RUN.
-	if key, ok := show_key(data.run, row.attempt); ok {
+	// The shell drops captured targets when a typed Open changes selection.
+	// Numeric targets retain the run number packed into their key.
+	if key, ok := step_key(data, row.attempt); ok {
 		appshell.frame_target(f, r, {KIND_STEP, key}, theme.surface if selected else ui.Color{})
 	}
 	baseline := r.top + 19
@@ -417,7 +435,7 @@ pane_message :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> string
 
 @(private)
 output_current :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> bool {
-	if data.run != s.run || data.attempt != s.attempt || appshell.view_problem(v) != "" ||
+	if !selection_current(s, v, data) || data.attempt != s.attempt || appshell.view_problem(v) != "" ||
 	   (s.blocked_revision != 0 && s.blocked_revision == appshell.view_revision(v, ID)) {
 		return false
 	}
@@ -543,7 +561,7 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	draw_runs(s, v, f)
 	if s.run == 0 {return}
 	// Such a number fits no request and no target: nothing is asked for it.
-	if s.run > MAX_RUN {
+	if s.instance.session == 0 && s.run > MAX_RUN {
 		big: [96]u8
 		text := fmt.bprintf(big[:], "Run %d has a number too large to show its steps.", s.run)
 		appshell.frame_label(f, text, .Body, v.area.left + 256, v.area.top + 30, v.area.width - 272, theme.ink_secondary)
@@ -551,13 +569,21 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	}
 	data, ok := timeline_of(v)
 	note: [96]u8
-	if !ok || data.run != s.run {
-		text := fmt.bprintf(note[:], "Loading run %d…", s.run)
+	if s.instance.session != 0 && !view_instance_current(s, v) {
+		appshell.frame_label(f, "Open a session again from the active profile.", .Body,
+			v.area.left + 256, v.area.top + 30, v.area.width - 272, theme.ink_secondary)
+		return
+	}
+	if !ok || !selection_current(s, v, data) {
+		if s.instance.session != 0 && appshell.view_problem(v) != "" {return}
+		kind := "instance session" if s.instance.session != 0 else "run"
+		text := fmt.bprintf(note[:], "Loading %s %d…", kind, s.run)
 		appshell.frame_label(f, text, .Body, v.area.left + 256, v.area.top + 30, v.area.width - 272, theme.ink_secondary)
 		return
 	}
 	if !data.recorded {
-		appshell.frame_label(f, "This run has not written its first event yet.", .Body, v.area.left + 256, v.area.top + 30, v.area.width - 272, theme.ink_secondary)
+		text := "This instance session is waiting for its journal." if s.instance.session != 0 else "This run has not written its first event yet."
+		appshell.frame_label(f, text, .Body, v.area.left + 256, v.area.top + 30, v.area.width - 272, theme.ink_secondary)
 		return
 	}
 	time := shown_time(s, v, data)
@@ -577,6 +603,7 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 
 @(private)
 current_key :: proc(s: ^Screen_State) -> u64 {
+	if s.instance.session != 0 {return s.attempt + 1}
 	key, ok := show_key(s.run, s.attempt)
 	return key if ok else 0
 }
@@ -585,8 +612,19 @@ current_key :: proc(s: ^Screen_State) -> u64 {
 pump :: proc(s: ^Screen_State, v: ^appshell.View) {
 	key, due := rundecide.follow_due(&s.follow)
 	if !due {return}
-	if ticket, ok := appshell.view_post(v, VERB_SHOW, key); ok {
+	ticket: u64
+	ok: bool
+	if key != 0 && s.instance.session != 0 {
+		if !view_instance_current(s, v) {return}
+		ticket, ok = post_instance(v.shell.model.hub, v.section, s.stamp, s.instance, s.attempt, s.generation)
+		if !ok {v.shell.refused += {v.section}}
+		if ok && s.instance_open_ticket == 0 {s.instance_open_ticket = ticket}
+	} else {
+		ticket, ok = appshell.view_post(v, VERB_SHOW, key)
+	}
+	if ok {
 		rundecide.follow_posted(&s.follow, ticket)
+		s.posted_generation = s.generation
 		s.output_request, s.output_ticket = key, ticket
 	}
 }
@@ -600,10 +638,10 @@ follow_selection :: proc(s: ^Screen_State, v: ^appshell.View) {
 // Another run clears the step, the row lists and the output offset.
 @(private)
 select_run :: proc(s: ^Screen_State, number: u64) -> bool {
-	if number == s.run {return false}
-	s.run, s.attempt = number, 0
-	s.output_selected = false
-	s.steps, s.events, s.output = {}, {}, {}
+	if number == s.run && s.instance.session == 0 {return false}
+	if s.instance.session != 0 {reset_follow(s)}
+	s.instance, s.stamp = {}, {}
+	select_number(s, number)
 	return true
 }
 
@@ -628,8 +666,12 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 		// steps are shown: a step row stays in the scene until the next build.
 		if s.tab != .Steps {return false}
 		run, attempt := show_parts(t.key)
+		if s.instance.session != 0 {
+			if t.key == 0 || t.key > ATTEMPT_MASK {return false}
+			run, attempt = s.run, t.key
+		}
 		data, ok := timeline_of(v)
-		if !ok || run != s.run || data.run != run || attempt_at(s, v, data, attempt) < 0 {return false}
+		if !ok || run != s.run || !selection_current(s, v, data) || attempt_at(s, v, data, attempt) < 0 {return false}
 		changed = select_attempt(s, attempt) || s.focus != .Rows
 		s.focus = .Rows
 	case KIND_STEPS_TAB, KIND_EVENTS_TAB:
@@ -648,7 +690,7 @@ move_run :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event, modifie
 	data, ok := runs_screen.data_of(v)
 	if !ok {return false}
 	selected: Maybe(int)
-	if i := run_at(s, v, data, s.run); i >= 0 {selected = i}
+	if i := run_at(s, v, data, s.run); i >= 0 && s.instance.session == 0 {selected = i}
 	next, moved := appshell.list_step(selected, len(data.rows), e.key, modified)
 	if !moved {return false}
 	changed := select_run(s, data.rows[next].number)
@@ -661,7 +703,7 @@ move_run :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event, modifie
 @(private)
 move_row :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event, modified: bool) -> bool {
 	data, ok := timeline_of(v)
-	if !ok || data.run != s.run {return false}
+	if !ok || !selection_current(s, v, data) {return false}
 	if s.tab == .Events {
 		// Events have no selection: the keys scroll by one row.
 		if modified {return false}
@@ -706,7 +748,7 @@ scrolled :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		return appshell.list_scroll(&s.runs, runs_area(v), len(runs.rows), RUN_ROW, e)
 	}
 	data, ok := timeline_of(v)
-	if !ok || data.run != s.run {return false}
+	if !ok || !selection_current(s, v, data) {return false}
 	if s.tab == .Events {
 		return appshell.list_scroll(&s.events, events_area(v), len(data.events), EVENT_ROW, e)
 	}
@@ -735,7 +777,10 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		pump(s, v)
 		return true
 	case .Outcome:
-		rundecide.follow_outcome(&s.follow, e.outcome.ticket, e.outcome.code == 0)
+		worked := e.outcome.code == 0 || e.outcome.desktop.state == .Pending
+		if rundecide.follow_outcome(&s.follow, e.outcome.ticket, worked) && s.posted_generation != s.generation {
+			s.follow.known, s.follow.held = false, false
+		}
 		pump(s, v)
 		return true
 	case .Shown:
@@ -752,6 +797,9 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 		pump(s, v)
 		return false
 	case .Open_Key:
+		if e.outcome.desktop.run != nil {
+			return open_typed(s, v, e.outcome.desktop.run, e.outcome.desktop.key.stamp)
+		}
 		changed := select_run(s, e.open)
 		follow_selection(s, v)
 		return changed
