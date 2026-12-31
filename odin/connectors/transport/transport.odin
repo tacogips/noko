@@ -607,11 +607,9 @@ run :: proc(c: ^Client, r: Request, file: i32, signed: secret.Secret = nil) -> (
 			wire_uri := url
 			signed_copy: []u8
 			if signed != nil {
-				variant, err := make([]u8, len(url) - 1 + len(secret.expose(signed)), c.allocator)
-				if err != nil {return fail(failure, .Memory, sent)}
+				variant, ok := signed_uri_copy(c, url, signed)
+				if !ok {return fail(failure, .Memory, sent)}
 				signed_copy = variant
-				base := copy(variant, url[:len(url)-1])
-				copy(variant[base:], secret.expose(signed))
 				wire_uri = string(variant)
 			}
 			defer delete(signed_copy, c.allocator)

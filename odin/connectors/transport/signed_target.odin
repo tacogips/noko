@@ -4,6 +4,19 @@ import "core:strings"
 import "core:time"
 import secret "../secret"
 
+// signed_run has validated the origin and the bounded origin-form target.
+// Keep the full allocation for delete with the client's wiping allocator.
+@(private)
+signed_uri_copy :: proc(c: ^Client, url: string, signed: secret.Secret) -> ([]u8, bool) {
+	target := secret.expose(signed)
+	total := len(url) - 1 + len(target)
+	buf, err := make([]u8, total, c.allocator)
+	if err != nil || len(buf) != total {return nil, false}
+	base := copy(buf, url[:len(url)-1])
+	copy(buf[base:], target)
+	return buf, true
+}
+
 // GET an opaque origin-form target once. The caller provides a client pinned
 // to a single DNS host and the already checked public HTTPS origin. The
 // ordinary Request contains only the origin and slash. No caller headers,
