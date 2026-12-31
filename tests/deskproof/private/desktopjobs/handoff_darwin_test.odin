@@ -675,6 +675,18 @@ freeze_peer :: proc(f: ^Witness) -> bool {
 	}
 	copy(r.binding.id[:], app.desktop_string(&b.identity))
 	copy(r.binding.profile[:], app.desktop_string(&b.profile))
+	if f.cut == .spawn_peer_before_generation_run {
+		tail: [40]string
+		digits: [24]u8
+		args := local.command_tail(&f.target, .Instance_Run, {}, &tail, &digits)
+		review: local.Review
+		if !eq(f, "peer.preview", "", local.preview(f.target, .Instance_Run, {}, args, &review)) {return false}
+		ad := app.Desktop_Admission{key = f.key, ticket = r.ticket, choice = review.choice, args = args}
+		binding, _, valid := binding_of(&ad, f.home, {deadline_ms = f.duration})
+		if !eq(f, "peer.binding.valid", true, valid) {return false}
+		binding.lifetime = s.saved.lifetime
+		r.binding = binding
+	}
 	s.record = r
 	for phase in ([3]wh.Desktop_Slot_Phase{.Intent, .Prepared, .Confirmed}) {
 		n, prior := f.events_n, s.saved.phase
@@ -682,8 +694,48 @@ freeze_peer :: proc(f: ^Witness) -> bool {
 		   !check_sync(f, n, 1, phase, prior) || !check_disk(f, 1, phase, 1) {return false}
 	}
 	if f.cut == .peer_ack_run {s.ack = .Start_Ack}
-	if f.cut == .spawn_peer_before_generation_run {slot_block(f.table, 1)}
 	return true
+}
+
+@(private = "file")
+blocked_peer_cut :: proc(f: ^Witness) -> bool {
+	j := f.table
+	peer := &j.slots[1]
+	durable := peer.saved
+	// Recovery opens its own description and must find this exact lifetime held.
+	fd, _ := wh.desktop_slot_open(j.dir, 1, false)
+	if !eq(f, "peer.lifetime.open", true, fd >= 0) {return false}
+	defer eq(f, "peer.lifetime.close", posix.result.OK, posix.close(posix.FD(fd)))
+	name: [40]u8
+	pin, pinned := wh.desktop_file_at(j.dir, wh.desktop_slot_name(1, "lock", &name), fd)
+	if !eq(f, "peer.lifetime.pinned", true, pinned) || !eq(f, "peer.lifetime.pin", durable.lifetime, pin) ||
+	   !eq(f, "peer.lifetime.acquire", true, wh.desktop_lock(fd)) {return false}
+	probe, _ := wh.desktop_slot_open(j.dir, 1, false)
+	if !eq(f, "peer.lifetime.probe_open", true, probe >= 0) {return false}
+	contended := wh.desktop_lock_held(probe)
+	closed := posix.close(posix.FD(probe))
+	if !eq(f, "peer.lifetime.probe_close", posix.result.OK, closed) ||
+	   !eq(f, "peer.lifetime.contended", true, contended) {return false}
+	writes := f.events_n
+	slot_recover(j, 1, false)
+	view := snapshot(j, f.stamp)[1]
+	expected := Observation{outcome = {key = {stamp = f.stamp}, state = .Indeterminate},
+		recovered_key = (u64(1)<<55)|5, member_generation = f.stamp.member_generation,
+		mode = .Instance_Run, target = f.target.binding.identity, profile = f.target.binding.profile, blocked = true}
+	if !eq(f, "peer.recovered.target_nonempty", true, view.target.n > 0) ||
+	   !eq(f, "peer.recovered.view", expected, view) || !eq(f, "peer.recovered.binding", durable.binding, j.visible_binding[1]) ||
+	   !eq(f, "peer.recovered.no_failure", false, peer.failed) || !eq(f, "peer.recovered.no_write", writes, f.events_n) ||
+	   !check_disk(f, 1, .Confirmed, 1) || !enqueue(f, 1, .Instance_Concurrent, 1) {return false}
+	ad := &j.pending[0].admission
+	binding, _, valid := binding_of(ad, f.home, {deadline_ms = f.duration})
+	if !eq(f, "peer.candidate.valid", true, valid) ||
+	   !eq(f, "peer.candidate.same_target", true, same_target(binding, durable.binding)) ||
+	   !spawn_turn(f, 0, .Instance_Concurrent, .Busy, max(u64)) {return false}
+	after := snapshot(j, f.stamp)
+	return eq(f, "peer.rejection.busy", false, after[0].busy) &&
+		eq(f, "peer.after.view", expected, after[1]) &&
+		eq(f, "peer.after.binding", durable.binding, j.visible_binding[1]) && check_disk(f, 1, .Confirmed, 1) &&
+		check_store(f, 1, 0)
 }
 
 @(private = "file")
@@ -710,6 +762,7 @@ admission_cut :: proc(f: ^Witness) -> bool {
 		if !check_disk(f, 0, .Idle, generation) {return false}
 	}
 	if f.cut != .generation_run && !freeze_peer(f) {return false}
+	if f.cut == .spawn_peer_before_generation_run {return blocked_peer_cut(f)}
 	mode := app.Desktop_Mode.Instance_Concurrent
 	if f.cut == .generation_run || f.cut == .spawn_peer_mode_run {mode = .Instance_Run}
 	expect := app.Desktop_State.Indeterminate if f.cut == .generation_run else .Busy
@@ -753,10 +806,13 @@ orphan_cut :: proc(f: ^Witness, phase: wh.Desktop_Slot_Phase) -> bool {
 	   !eq(f, "external.birth_gone", true, wh.desktop_gone(pid, birth)) {return false}
 	if f.cut == .uncertain_run {
 		slot_wait(j, 0)
+		timer_observe(f, "lost-wait", pid, birth)
 		if !eq(f, "wait.uncertain", true, s.uncertain) ||
-		   !outcome(f, .Indeterminate, true, false, false) {return false}
-		s.stop_at = wh.now_ms() - min(wh.now_ms(), 3000)
+		   !outcome(f, .Indeterminate, true, false, false) ||
+		   !eq(f, "wait.stop_started", true, s.stop_at > 0) {return false}
+		for wh.now_ms() - s.stop_at < STOP_KILL_MS {wh.desktop_sleep()}
 		slot_turn(j, 0)
+		timer_observe(f, "lost-wait-after-kill-threshold", pid, birth)
 		return eq(f, "wait.no_TERM", false, s.term_sent) && eq(f, "wait.no_KILL", false, s.kill_sent) &&
 			check_disk(f, 0, phase, 1) && check_store(f, 2, 1) && no_dispatch(f)
 	}
@@ -995,23 +1051,92 @@ competing_cut :: proc(f: ^Witness) -> bool {
 }
 
 @(private = "file")
-timer_cut :: proc(f: ^Witness) -> bool {
-	if !enqueue(f, 1, .Instance_Run, 1) || !spawn_turn(f, 0, .Instance_Run, .Pending) || !pause_child(f) {return false}
+timer_peek :: proc(pid: i32) -> (wh.Desktop_Wait, posix.siginfo_t, posix.Errno) {
+	// WNOWAIT leaves the only reap to the production slot wait.
+	for {
+		info: posix.siginfo_t
+		if posix.waitid(.P_PID, posix.id_t(pid), &info, {.EXITED, .NOHANG, .NOWAIT}) == 0 {
+			return (.Running if info.si_pid == 0 else .Exited), info, .NONE
+		}
+		err := posix.errno()
+		if err != .EINTR {return .Uncertain, {}, err}
+	}
+}
+
+@(private = "file")
+timer_observe :: proc(f: ^Witness, cut: string, pid: i32, birth: u64) -> (wh.Desktop_Wait, posix.siginfo_t) {
 	s := &f.table.slots[0]
-	request_stop(f.table, s)
-	slot_wait(f.table, 0)
-	if !eq(f, "timer.initial.term", false, s.term_sent) ||
-	   !eq(f, "timer.initial.kill", false, s.kill_sent) {return false}
-	for wh.now_ms() - s.stop_at < 1000 {wh.desktop_sleep()}
+	state, info, err := timer_peek(pid)
+	elapsed := wh.now_ms() - s.stop_at if s.stop_at > 0 else 0
+	fmt.printfln("deskproof jobs wait case=%v step=%d cut=%s pid=%d birth=%d slot_pid=%d elapsed_ms=%d wait=%v wait_pid=%d wait_code=%v wait_status=%d errno=%v term=%v kill=%v reaped=%v reap_status=%d uncertain=%v",
+		f.cut, f.step, cut, pid, birth, s.pid, elapsed, state, info.si_pid, info.si_code.chld, info.si_status,
+		err, s.term_sent, s.kill_sent, s.last.reaped, s.last.wait_status, s.uncertain)
+	return state, info
+}
+
+@(private = "file")
+timer_poll :: proc(f: ^Witness, cut: string, min_ms, max_ms: u64, term, kill_signal: bool) -> bool {
 	f.step += 1
+	s := &f.table.slots[0]
+	pid, birth := s.record.child, s.record.child_birth
+	for wh.now_ms() - s.stop_at < min_ms {wh.desktop_sleep()}
+	state, _ := timer_observe(f, cut, pid, birth)
+	if !eq(f, "timer.before_poll.wait", wh.Desktop_Wait.Running, state) ||
+	   !eq(f, "timer.before_poll.pid", pid, s.pid) ||
+	   !eq(f, "timer.before_poll.birth", birth, wh.desktop_birth(pid)) {return false}
+	begin := wh.now_ms() - s.stop_at
+	if !testing.expectf(f.t, begin >= min_ms && begin < max_ms,
+		"timer cut %s missed before poll: elapsed_ms=%d required_ms=[%d,%d)", cut, begin, min_ms, max_ms) {return false}
 	slot_wait(f.table, 0)
-	if !eq(f, "timer.term", true, s.term_sent) ||
-	   !eq(f, "timer.term_before_kill", false, s.kill_sent) {return false}
-	for wh.now_ms() - s.stop_at < 1900 {wh.desktop_sleep()}
-	f.step += 1
-	slot_wait(f.table, 0)
-	return eq(f, "timer.kill", true, s.kill_sent) && reap(f, i32(posix.Signal.SIGKILL)) &&
-		outcome(f, .Refused, false, true, false) && check_store(f, 1, 0)
+	end := wh.now_ms() - s.stop_at
+	fmt.printfln("deskproof jobs timer cut=%s sample_ms=%d..%d required_ms=[%d,%d) term=%v kill=%v reaped=%v uncertain=%v",
+		cut, begin, end, min_ms, max_ms, s.term_sent, s.kill_sent, s.last.reaped, s.uncertain)
+	return eq(f, "timer.cut.after_ms_in_window", true, end >= begin && end < max_ms) &&
+		eq(f, "timer.poll.term", term, s.term_sent) && eq(f, "timer.poll.kill", kill_signal, s.kill_sent) &&
+		eq(f, "timer.poll.reaped", false, s.last.reaped) && eq(f, "timer.poll.uncertain", false, s.uncertain)
+}
+
+@(private = "file")
+timer_cut :: proc(f: ^Witness, ignore_term: bool) -> bool {
+	mode := "timer-ignore-term" if ignore_term else "timer-default-term"
+	if !arm(f, mode) || !enqueue(f, 1, .Instance_Run, 1) || !spawn_turn(f, 0, .Instance_Run, .Pending) ||
+	   !flush_intent(f) {return false}
+	s := &f.table.slots[0]
+	pid, birth := s.pid, s.record.child_birth
+	ready := wait_flag(f, "timer-ready")
+	state, _ := timer_observe(f, mode, pid, birth)
+	if !ready || !eq(f, "timer.ready.wait", wh.Desktop_Wait.Running, state) || !mark_stop(f) {return false}
+	slot_turn(f.table, 0)
+	if !eq(f, "timer.stop_at", true, s.stop_at > 0) || !eq(f, "timer.socket_closed", i32(-1), s.channel.fd) {return false}
+	// Bracket the clock read inside slot_wait. A scheduling overrun fails the
+	// witness instead of allowing a late poll to stand for the earlier cut.
+	window :: 50
+	if !timer_poll(f, "initial", 0, window, false, false) ||
+	   !timer_poll(f, "before-term", STOP_TERM_MS-window, STOP_TERM_MS, false, false) ||
+	   !timer_poll(f, "term", STOP_TERM_MS, STOP_TERM_MS+window, true, false) {return false}
+	signal := posix.Signal.SIGTERM
+	exit_limit := STOP_KILL_MS
+	if ignore_term {
+		if !timer_poll(f, "before-kill", STOP_KILL_MS-window, STOP_KILL_MS, true, false) ||
+		   !timer_poll(f, "kill", STOP_KILL_MS, STOP_KILL_MS+window, true, true) {return false}
+		signal = .SIGKILL
+		exit_limit = STOP_KILL_MS + 2000
+	}
+	for wh.now_ms() - s.stop_at < exit_limit {
+		state, _, _ = timer_peek(pid)
+		if state != .Running {break}
+		wh.desktop_sleep()
+	}
+	info: posix.siginfo_t
+	state, info = timer_observe(f, "before-reap", pid, birth)
+	if !eq(f, "timer.exit.within_window", true, wh.now_ms() - s.stop_at < exit_limit) ||
+	   !eq(f, "timer.exit.wait", wh.Desktop_Wait.Exited, state) || !eq(f, "timer.exit.pid", pid, i32(info.si_pid)) ||
+	   !eq(f, "timer.exit.code", posix.CLD_Code.KILLED, info.si_code.chld) ||
+	   !eq(f, "timer.exit.signal", i32(signal), info.si_status) || !reap(f, i32(signal)) {return false}
+	timer_observe(f, "after-reap", pid, birth)
+	return eq(f, "timer.final.term", true, s.term_sent) && eq(f, "timer.final.kill", ignore_term, s.kill_sent) &&
+		eq(f, "timer.final.uncertain", false, s.uncertain) && outcome(f, .Refused, false, true, false) &&
+		check_disk(f, 0, .Idle, 1) && check_store(f, 1, 0) && no_dispatch(f)
 }
 
 @(private = "file")
@@ -1115,7 +1240,7 @@ workerhost_cut :: proc(f: ^Witness) -> bool {
 }
 
 @(private = "file")
-run_cut :: proc(t: ^testing.T, cut: Cut) -> bool {
+run_cut :: proc(t: ^testing.T, cut: Cut, timer_ignore_term := true) -> bool {
 	arena: virtual.Arena
 	f := Witness{t = t, cut = cut}
 	if !eq(&f, "workspace.arena", true, virtual.arena_init_growing(&arena) == nil) {return false}
@@ -1130,7 +1255,7 @@ run_cut :: proc(t: ^testing.T, cut: Cut) -> bool {
 		.spawn_peer_mode_run, .spawn_peer_before_generation_run: return admission_cut(&f)
 	case .workerhost: return workerhost_cut(&f)
 	case .catalog_run: return catalog_cut(&f)
-	case .timer: return timer_cut(&f)
+	case .timer: return timer_cut(&f, timer_ignore_term)
 	case .duration: return duration_cut(&f)
 	case .reload_run: return reload_cut(&f)
 	case .competing_reserve_run: return competing_cut(&f)
@@ -1142,7 +1267,9 @@ run_cut :: proc(t: ^testing.T, cut: Cut) -> bool {
 @(test)
 deskproof_private_desktopjobs_handoff :: proc(t: ^testing.T) {
 	for cut in Cut.round_trip_run ..= .workerhost {
-		if run_cut(t, cut) {fmt.printfln("deskproof desktopjobs %v", cut)}
+		ok := run_cut(t, cut)
+		if cut == .timer {ok = run_cut(t, cut, timer_ignore_term = false) && ok}
+		if ok {fmt.printfln("deskproof desktopjobs %v", cut)}
 	}
 }
 

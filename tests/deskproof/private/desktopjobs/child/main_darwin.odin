@@ -3,6 +3,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:sys/posix"
 import app "../appmodel"
 import desk "../desktopjobs"
 import x "../instanceexecution"
@@ -24,6 +25,29 @@ mark :: proc(p: ^Probe, name: string) -> bool {
 		os.O_WRONLY | os.O_CREATE | os.O_EXCL, {.Read_User, .Write_User})
 	if err != nil {return false}
 	return os.close(file) == nil
+}
+
+held :: proc(p: ^Probe, name: string) -> bool {
+	path: [4096]u8
+	return os.exists(fmt.bprintf(path[:], "%s/hold-%s", p.child.home, name))
+}
+
+timer_child :: proc(p: ^Probe, ignore_term: bool) -> int {
+	action: posix.sigaction_t // A zero handler selects SIG_DFL for the TERM control.
+	if ignore_term {action.sa_handler = transmute(proc "c" (posix.Signal))(uintptr(posix.SIG_IGN))}
+	if posix.sigaction(.SIGTERM, &action, nil) != .OK {return 20}
+	mask: posix.sigset_t
+	if posix.sigemptyset(&mask) != 0 || posix.sigaddset(&mask, .SIGTERM) != .OK ||
+	   posix.pthread_sigmask(.UNBLOCK, &mask, nil) != .NONE {return 21}
+	if !mark(p, "timer-ready") {return 22}
+	// The handshake has finished. This child owns no run and never polls the
+	// channel again. The parent must stop it by signal even after closing the socket.
+	r := &p.child.record
+	begin := wh.now_ms()
+	for wh.now_ms() - begin < 8000 && wh.desktop_parent() == r.parent && wh.desktop_birth(r.parent) == r.parent_birth {
+		wh.desktop_sleep()
+	}
+	return 23
 }
 
 gate :: proc(p: ^Probe, name: string) -> bool {
@@ -78,6 +102,10 @@ execute_literal :: proc(user: rawptr, store_root, run_root: string, row: x.Recor
 
 run :: proc(child: ^desk.Child, args: []string) -> int {
 	p := Probe{child}
+	ignore_term := held(&p, "timer-ignore-term")
+	default_term := held(&p, "timer-default-term")
+	if ignore_term && default_term {return 24}
+	if ignore_term || default_term {return timer_child(&p, ignore_term)}
 	b := &child.record.binding
 	profile := desk.wire_text(b.profile[:])
 	identity := desk.wire_text(b.id[:])
