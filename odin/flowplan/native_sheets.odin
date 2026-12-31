@@ -1,5 +1,6 @@
 package flowplan
 
+import "base:runtime"
 import spec "../connectors/googledocs/spec"
 
 // All text borrows the compiled plan until release. Presence distinguishes
@@ -20,7 +21,8 @@ Sheets_Record :: struct {
 	present: bit_set[spec.Option],
 }
 
-sheets_operation :: proc(qualified: string) -> spec.ID {
+sheets_operation :: proc "contextless" (qualified: string) -> spec.ID {
+	context = runtime.default_context()
 	id := spec.lookup(qualified)
 	return id if spec.identity(id).product == .Sheets else .Invalid
 }

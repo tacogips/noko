@@ -12,8 +12,8 @@ Sheets_Row :: struct {
 	required, optional, one_of: bit_set[Option],
 }
 
-@(private)
-SHEETS_ROWS :: #partial [ID]Sheets_Row{
+@(private, rodata)
+SHEETS_ROWS := #partial [ID]Sheets_Row{
 	.Spreadsheet_Get = {.Spreadsheet_Get, {.Spreadsheet_Id}, {}, {}},
 	.Spreadsheet_Filter = {.Spreadsheet_Filter, {.Spreadsheet_Id, .Input_File}, {}, {}},
 	.Values_Get = {.Values_Get, {.Spreadsheet_Id, .Range}, {}, {}},
@@ -33,7 +33,8 @@ SHEETS_ROWS :: #partial [ID]Sheets_Row{
 	.Values_Filter_Update = {.Values_Filter_Update, {.Spreadsheet_Id, .Input_File}, {.Value_Input}, {}},
 }
 
-SHEETS_NAMES :: #partial [Option]string{
+@(rodata)
+SHEETS_NAMES := #partial [Option]string{
 	.Spreadsheet_Id = "spreadsheet-id",
 	.Metadata_Id = "metadata-id",
 	.Range = "range",
