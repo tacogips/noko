@@ -1,6 +1,7 @@
 #+test
 package modelfetch
 
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -56,7 +57,7 @@ wire_request :: proc() -> Quote_Request {
 
 @(test)
 pricing_quote_uses_one_fixed_keyless_request_and_checks_send :: proc(t: ^testing.T) {
-	response := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" + WIRE_BODY
+	response := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(WIRE_BODY), WIRE_BODY)
 	for local in ([2]bool{false, true}) {
 		p := Wire_Peer{response = response, tls = !local, port = 443}
 		r := wire_request()
