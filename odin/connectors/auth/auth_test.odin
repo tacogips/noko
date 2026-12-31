@@ -265,6 +265,7 @@ records_round_trip_and_refuse_damage :: proc(t: ^testing.T) {
 	small: [40]u8
 	_, fits := encode(small[:], "gmail", "work", 7, .Active, login, &g)
 	testing.expect(t, !fits)
+	bound_codec_roundtrip(t)
 }
 
 @(private = "file")
@@ -297,6 +298,7 @@ store_lifecycle :: proc(t: ^testing.T) {
 	if !testing.expect(t, ready) {return}
 	path := fixture.path
 	s := &fixture.store
+	bound_store_journeys(t, s, path)
 
 	g := Grant{subject = "me", access = token(t, "old-access"), refresh_key = token(t, "old-refresh"), expires_at = 10}
 	gen, st := put(s, "gmail", "work", g)
@@ -609,14 +611,14 @@ expect_nothing :: proc(t: ^testing.T, lease: Lease, sum: Summary, loc := #caller
 }
 
 // Refuses one allocation and passes every other one on.
-@(private = "file")
+@(private)
 Refused_At :: struct {
 	backing:  mem.Allocator,
 	at, seen: int,
 	hit:      bool,
 }
 
-@(private = "file")
+@(private)
 refused_at :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	r := (^Refused_At)(data)
 	#partial switch mode {

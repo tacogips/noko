@@ -17,7 +17,7 @@ put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = 
 	return 0, .Unsupported
 }
 
-inspect :: proc(s: ^Store, service, account: string, allocator := context.allocator) -> (Summary, Status) {
+inspect :: proc(s: ^Store, service, account: string, allocator := context.allocator, include_policy := false) -> (Summary, Status) {
 	return {}, .Unsupported
 }
 

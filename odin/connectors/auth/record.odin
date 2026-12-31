@@ -39,11 +39,19 @@ record_destroy :: proc(r: ^Record, allocator := context.allocator) {
 	delete(r.grant.subject, allocator)
 	delete(r.grant.scopes, allocator)
 	delete(r.grant.client_id, allocator)
-	delete(r.grant.policy, allocator)
+	policy_destroy(r.grant.policy, allocator)
 	secret.destroy(&r.grant.access)
 	secret.destroy(&r.grant.refresh_key)
 	secret.destroy(&r.grant.client_private)
 	r^ = {}
+}
+
+// Only an owned copy from decode or describe is passed here.
+@(private)
+policy_destroy :: proc(policy: string, allocator: mem.Allocator) {
+	if len(policy) == 0 {return}
+	mem.zero_explicit(raw_data(policy), len(policy))
+	delete(policy, allocator)
 }
 
 @(private)
@@ -58,7 +66,8 @@ text_ok :: proc(s: string) -> bool {
 // Empty is allowed; anything else must be printable ASCII without spaces.
 @(private)
 token_ok :: proc(s: secret.Secret) -> bool {
-	return secret.visible(secret.expose(s))
+	value := secret.expose(s)
+	return len(value) <= secret.MAX_BYTES && secret.visible(value)
 }
 
 @(private)
@@ -72,9 +81,7 @@ grant_ok :: proc(g: ^Grant) -> bool {
 @(private)
 encode :: proc(storage: []u8, service, account: string, generation: u64, state: State, login: Login, g: ^Grant) -> ([]u8, bool) {
 	buf := storage[:min(len(storage), MAX_RECORD)]
-	if g.policy != "" && (login == {} || !bound_service(service) || g.subject == "" || !text_ok(g.policy)) {
-		return nil, false
-	}
+	if !grant_ok(g) || (g.policy != "" && (login == {} || !bound_service(service))) {return nil, false}
 	n := 0
 	ok := true
 	put :: proc(buf: []u8, n: ^int, ok: ^bool, parts: ..string) {
