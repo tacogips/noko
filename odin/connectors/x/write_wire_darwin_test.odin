@@ -1,8 +1,7 @@
 package x
 
-import "core:fmt"
-
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import soc "../soceffects"
 import "spec"
@@ -228,8 +227,10 @@ x_writer_rules_wire_crosses_flag_presence_and_body_operands :: proc(t: ^testing.
 	}
 	for flag in flags {
 		for body in bodies {
-			raw := fmt.aprintf("{%s%s}", body.args, flag.args, allocator = a)
-			target := fmt.aprintf("/2/tweets/search/stream/rules%s", flag.suffix, allocator = a)
+			raw, err := strings.concatenate({"{", body.args, flag.args, "}"}, a)
+			if !testing.expect_value(t, err, mem.Allocator_Error.None) {continue}
+			target, target_err := strings.concatenate({"/2/tweets/search/stream/rules", flag.suffix}, a)
+			if !testing.expect_value(t, target_err, mem.Allocator_Error.None) {continue}
 			live := spec.Right{41, "update_stream_rules"}
 			read := spec.Right{76, "rules.validate"}
 			right := read if flag.validation else live
@@ -237,11 +238,11 @@ x_writer_rules_wire_crosses_flag_presence_and_body_operands :: proc(t: ^testing.
 			                  "--arguments", raw, "--select", "sent", "--plan"}
 			count := len(argv)-1 if flag.validation else len(argv)
 			cmd, parsed := parse_input(argv[:count], nil, a)
-			if !testing.expect(t, parsed, raw) {continue}
+			if !testing.expectf(t, parsed, "CLI rejected grant %s with arguments %s", right.name, raw) {continue}
 			testing.expect_value(t, cmd.verb, .Read if flag.validation else .Plan)
 			testing.expect_value(t, cmd.primary, right)
 			wire, built := operation_wire(&cmd, spec.ORIGIN, "", a)
-			if !testing.expect(t, built, raw) {continue}
+			if !testing.expectf(t, built, "Could not build wire for grant %s with arguments %s", right.name, raw) {continue}
 			testing.expect_value(t, wire.method, soc.Method.POST)
 			testing.expect_value(t, wire.target, target)
 			testing.expect_value(t, string(wire.body), body.body)
@@ -252,15 +253,15 @@ x_writer_rules_wire_crosses_flag_presence_and_body_operands :: proc(t: ^testing.
 			testing.expect(t, sealed)
 			argv[4] = live.name if flag.validation else read.name
 			_, swapped := parse_input(argv[:count], nil, a)
-			testing.expect(t, !swapped, raw)
+			testing.expectf(t, !swapped, "CLI accepted swapped grant %s with arguments %s", argv[4], raw)
 			if flag.validation {
 				_, can_write := build_wire(cmd.operands, spec.ORIGIN, "", a)
-				testing.expect(t, !can_write, raw)
+				testing.expectf(t, !can_write, "Write builder accepted validation arguments %s", raw)
 				testing.expect_value(t, wire.limits.body, u64(1_048_576))
 				testing.expect_value(t, wire.limits.error_body, u64(16_384))
 			} else {
 				_, can_validate := rule_validation_wire(cmd.operands, read, spec.ORIGIN, a)
-				testing.expect(t, !can_validate, raw)
+				testing.expectf(t, !can_validate, "Validation builder accepted live arguments %s", raw)
 			}
 		}
 	}

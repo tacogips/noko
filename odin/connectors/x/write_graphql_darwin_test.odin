@@ -3,6 +3,7 @@ package x
 import "core:fmt"
 
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import soc "../soceffects"
 
@@ -123,9 +124,9 @@ x_writer_rules_graphql_aliases_and_partial_in_both_modes :: proc(t: ^testing.T) 
 	mem.dynamic_arena_init(&scratch, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&scratch)
 	a := mem.dynamic_arena_allocator(&scratch)
-	query :: "mutation Check($dry:Boolean,$all:Boolean,$add:String,$delete:String) {" +
-	         " result:updateStreamRules(dryRun:$dry,deleteAll:$all,addJSON:$add,deleteJSON:$delete) { " +
-	         "%s } }"
+	query_start :: `{"query":"mutation Check($dry:Boolean,$all:Boolean,$add:String,$delete:String) {` +
+	               ` result:updateStreamRules(dryRun:$dry,deleteAll:$all,addJSON:$add,deleteJSON:$delete) { `
+	variables_end :: `,"add":"[{\"value\":\"cats\",\"tag\":\"t\"}]","delete":"{\"ids\":[\"1\"]}"}}`
 	full :: "when:sent rows:rules { key:id value tag } page:pageInfo { count:resultCount nextToken previousToken newestId oldestId } " +
 	        "counts:summary { created rejected:notCreated deleted notDeleted valid invalid } issues:errors { code:status detail title type }"
 	for selection in ([?]struct {fields, partial, clean: string}{
@@ -135,10 +136,13 @@ x_writer_rules_graphql_aliases_and_partial_in_both_modes :: proc(t: ^testing.T) 
 		{"counts:summary { created }", `{"result":{"counts":{"created":1}}}`, `{"result":{"counts":{"created":0}}}`},
 	}) {
 		for dry in ([?]bool{false, true}) {
-			document := fmt.aprintf(`{"query":"%s","variables":{"dry":%v,"all":%v,"add":"[{\"value\":\"cats\",\"tag\":\"t\"}]","delete":"{\"ids\":[\"1\"]}"}}`,
-				fmt.aprintf(query, selection.fields, allocator = a), dry, !dry, allocator = a)
-			o, valid := lower_write(document, a)
-			if !testing.expect(t, valid, document) {continue}
+			flags := `"dry":true,"all":false` if dry else `"dry":false,"all":true`
+			document, err := strings.concatenate({
+				query_start, selection.fields, ` } }","variables":{`, flags, variables_end,
+			}, a)
+			if !testing.expect_value(t, err, mem.Allocator_Error.None) {continue}
+			o, diagnostic := lower_write_input(document, {}, a)
+			if !testing.expectf(t, diagnostic == .Valid, "GraphQL lowering returned %v for %s", diagnostic, document) {continue}
 			right := spec.Right{76, "rules.validate"} if dry else spec.Right{41, "update_stream_rules"}
 			wire: soc.Wire
 			built: bool
@@ -147,7 +151,7 @@ x_writer_rules_graphql_aliases_and_partial_in_both_modes :: proc(t: ^testing.T) 
 			} else {
 				wire, built = build_wire(o, spec.ORIGIN, "", a)
 			}
-			if !testing.expect(t, built, document) {continue}
+			if !testing.expectf(t, built, "Could not build wire for %s", document) {continue}
 			target := "/2/tweets/search/stream/rules?dry_run=true&delete_all=false" if dry else
 			          "/2/tweets/search/stream/rules?dry_run=false&delete_all=true"
 			testing.expect_value(t, wire.method, soc.Method.POST)
