@@ -154,13 +154,20 @@ subscription_cli_help_and_usage_leave_the_grant_unread :: proc(t: ^testing.T) {
 
 @(test)
 subscription_cli_polls_only_its_authorized_binding :: proc(t: ^testing.T) {
-	binary, binary_err := os.get_executable_path(context.temp_allocator)
-	assert(testing.expect_value(t, binary_err, nil))
-	slash := strings.last_index_byte(binary, '/')
-	assert(testing.expect(t, slash > 0))
-	root, root_err := os.make_directory_temp(binary[:slash], "subscription.", context.temp_allocator)
-	assert(testing.expect_value(t, root_err, nil))
-	defer testing.expect_value(t, os.remove_all(root), nil)
+	// The quota path walk requires canonical spelling and a 0700 catalog root.
+	temporary := os.get_env("TMPDIR", context.temp_allocator)
+	suffix :: "/subscription.XXXXXX"
+	template, canonical: [posix.PATH_MAX + 1]u8
+	if !testing.expect(t, len(temporary) > 0 && len(temporary) < len(template) - len(suffix),
+		"use a private coordinator TMPDIR") {return}
+	copy(template[:], temporary)
+	copy(template[len(temporary):], suffix)
+	created := posix.mkdtemp(raw_data(template[:]))
+	if !testing.expect(t, created != nil, "create private subscription fixture") {return}
+	defer testing.expect_value(t, os.remove_all(string(created)), nil)
+	resolved_root := posix.realpath(created, raw_data(canonical[:]))
+	if !testing.expect(t, resolved_root != nil, "resolve private subscription fixture") {return}
+	root := string(resolved_root)
 	home := fmt.tprintf("%s/home", root)
 	assert(testing.expect_value(t, os.make_directory(home, {.Read_User, .Write_User, .Execute_User}), nil))
 

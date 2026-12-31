@@ -12,19 +12,23 @@ import rh "../../runhost"
 
 @(test)
 instagram_saved_adapter_projects_read_without_allowing_preview_io :: proc(t: ^testing.T) {
-	source := `{"format":"noko-plan-2","id":"media","entryStepId":"read","nodes":[{"id":"media","kind":"native","native":{"op":"instagram.media.list","version":1,"account":"ir","operands":{"login":"instagram","accountId":"123","limit":2}}}],"steps":[{"id":"read","nodeId":"media"}],"transitions":[]}`
+	source := `{"format":"noko-plan-2","id":"media","entryStepId":"start","nodes":[` +
+		`{"id":"start","kind":"literal","text":"read media"},` +
+		`{"id":"media","kind":"native","native":{"op":"instagram.media.list","version":1,"account":"ir","operands":{"login":"instagram","accountId":"123","limit":2}}}],` +
+		`"steps":[{"id":"start","nodeId":"start"},{"id":"read","nodeId":"media"}],` +
+		`"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"read"}}]}`
 	candidate, id, accepted := register_candidate(transmute([]u8)string(source), "")
 	defer delete(candidate)
 	defer delete(id)
 	if !testing.expect(t, accepted && id == "media" && string(candidate) == source) {return}
 	plan, note := fp.compile(candidate, nil, context.allocator)
 	defer fp.release(&plan)
-	if !testing.expect(t, note.code == .None) {return}
+	if !testing.expect_value(t, note.code, fp.Code.None) {return}
 	coord, valid := rh.catalog_token_parse("01010101010101010101010101010101/media/3")
 	if !testing.expect(t, valid) {return}
-	preview, op, native_view, found := rh.native_service_preview(&plan, coord, 0)
+	preview, op, native_view, found := rh.native_service_preview(&plan, coord, 1)
 	view, typed := native_view.(fp.Instagram_View)
-	if !testing.expect(t, found && typed && op == .Instagram) {return}
+	if !testing.expect(t, found && typed && op == .Instagram && preview.step == "read") {return}
 	grant := rh.Instagram_Grant{operation = .Media_List, account = "ir"}
 	command, admitted := instagram_saved_command(view, &grant, false)
 	operands, read := command.operands.(instagram.Read)
