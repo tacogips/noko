@@ -324,7 +324,7 @@ ees_remote_check_page_log :: proc(server: ^Ees_Server, reader: ^Ees_Reader, cp: 
 		}
 	}
 	if rules <= 0 || new_count > (EES_REMOTE_SEEN_MAX - cp.seen_count) / rules do return .Full
-	return .Ok
+	return .Ok if ees_log_close(&log) else .Uncertain
 }
 
 @(private = "file")
@@ -410,7 +410,7 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 		evs.put(&w, "]")
 	}
 	evs.put(&w, "]}")
-	if w.failed do return .Uncertain
+	if w.failed || !ees_log_close(&log) do return .Uncertain
 	hash := evs.digest_text(evs.digest_bytes(w.bytes[65:]))
 	copy(w.bytes[:64], hash[:])
 	key := ees_remote_event_key(reader, e.event_id)
@@ -433,7 +433,6 @@ ees_remote_witness :: proc(host: ^Ees_Sources, reader: ^Ees_Reader, cp: ^Ees_Che
 	cp.log_generation = ""
 	return .Ok
 }
-
 
 ees_remote_all_seen :: proc(reader: ^Ees_Reader, cp: ^Ees_Checkpoint, a: mem.Allocator) -> bool {
 	for text, i in cp.events {
