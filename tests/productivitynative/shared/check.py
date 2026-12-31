@@ -1,10 +1,16 @@
-"""Offline execution through the shared Office worker and Darwin stores."""
+"""Offline execution through the shared Office worker and Darwin stores.
+
+Pass an owned scratch parent with ACL-free canonical ancestry. On Darwin,
+an owned 0700 directory directly under /private/tmp meets that layout.
+"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from hashlib import sha256
 from itertools import count
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,9 +36,16 @@ SCOPES = {
 }
 
 
-def exact(actual, expected):
+def exact(actual, expected, check="fixture result or wire bytes"):
     if actual != expected:
-        raise AssertionError("unexpected fixture result or wire bytes")
+        raise AssertionError(f"unexpected {check}")
+
+
+def write_private(path, data):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+        os.fchmod(file.fileno(), 0o600)
+        file.write(data)
+    exact(stat.S_IMODE(path.stat().st_mode), 0o600, "private fixture file mode")
 
 
 def wire(request):
@@ -61,7 +74,7 @@ class Fixture:
 
     def call(self, config, action, **options):
         path = self.root / f"config-{next(self.next)}.json"
-        path.write_text(json.dumps(dict(config, action=action) | options))
+        write_private(path, json.dumps(dict(config, action=action) | options).encode())
         run = subprocess.run([self.driver, str(path)], cwd=self.root,
                              env={"HOME": str(self.root), "TMPDIR": str(self.root), "PATH": "/usr/bin:/bin"},
                              capture_output=True, timeout=25, check=False)
@@ -146,15 +159,18 @@ def input_identity(f):
     path = Path(config["app"]) / "batch.json"
     docs = f.answer(DOCS, reply(body=b'{"documentId":"doc_A"}'))
     malformed = b'{"requests":[{"insertText":{"text":"a","te\\u0078t":"b"}}]}'
-    path.write_bytes(malformed)
+    write_private(path, malformed)
     config.update(input=str(path), input_digest=sha256(malformed).hexdigest())
-    exact(f.call(config, "plan"), b"Invalid_Argument\n")
+    result = f.call(config, "plan")
+    if result == b"Admission_Denied\n":
+        raise AssertionError("fixture input custody failed before JSON validation; check scratch ancestry")
+    exact(result, b"Invalid_Argument\n", "escaped duplicate input status")
     original = b'{"requests":[{"insertText":{"text":"Fixture","endOfSegmentLocation":{}}}]}'
     path.write_bytes(original)
     config["input_digest"] = sha256(original).hexdigest()
     approval, _ = f.plan(config)
     alternate = path.with_name("same-bytes")
-    alternate.write_bytes(original)
+    write_private(alternate, original)
     alternate.replace(path)
     exact(f.call(config, "run", **approval), b"Admission_Denied\n")
     alternate.hardlink_to(path)
@@ -168,11 +184,54 @@ def input_identity(f):
     f.trace(DOCS, [("POST", "/v1/documents/doc_A:batchUpdate", original)])
 
 
+def input_custody(f):
+    config = f.case("input-custody", "docs.document_update")
+    parent = Path(config["app"]) / "inputs"
+    parent.mkdir(mode=0o700)
+    path = parent / "batch.json"
+    alternate = parent / "renamed.json"
+    body = b'{"requests":[{"insertText":{"text":"Custody","endOfSegmentLocation":{}}}]}'
+    write_private(path, body)
+    config.update(input=str(path), input_digest=sha256(body).hexdigest())
+    docs = f.answer(DOCS, reply(body=b'{"documentId":"doc_A"}'))
+
+    for mode in (0o660, 0o602):
+        path.chmod(mode)
+        exact(f.call(config, "plan"), b"Admission_Denied\n", f"input mode {mode:o} status")
+    path.chmod(0o600)
+    parent.chmod(0o770)
+    exact(f.call(config, "plan"), b"Admission_Denied\n", "group-writable input parent status")
+    parent.chmod(0o700)
+    subprocess.run(["/bin/chmod", "+a", "everyone allow search", str(parent)], check=True)
+    try:
+        exact(f.call(config, "plan"), b"Admission_Denied\n", "input parent ACL status")
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(parent)], check=True)
+
+    exact(f.call(config, "plan", read_grant=str(alternate)), b"Admission_Denied\n", "wrong read grant status")
+    exact(f.call(config, "plan", input_digest="0" * 64), b"Admission_Denied\n", "wrong input digest status")
+    exact(f.call(config, "plan", input_digest="A" * 64), b"Invalid_Argument\n", "invalid digest grammar status")
+    exact(f.call(config, "plan", input=f"{parent}/./batch.json"), b"Invalid_Argument\n", "dot component status")
+
+    approval, preview = f.plan(config)
+    exact(preview["bodySha256"], config["input_digest"], "reviewed input digest")
+    original_inode = path.stat().st_ino
+    path.rename(alternate)
+    exact(alternate.stat().st_ino, original_inode, "renamed input inode")
+    exact(f.call(config, "run", **approval, opened_input=str(alternate)),
+          b"Admission_Denied\n", "dispatch with a differently named input handle")
+    exact(docs.connections, 0)
+    exact(f.call(config, "status", **approval), b"Ready\n", "unconsumed approval status")
+    alternate.rename(path)
+    exact(f.call(config, "run", **approval), b'Ok\n{"documentId":"doc_A"}\n')
+    f.trace(DOCS, [("POST", "/v1/documents/doc_A:batchUpdate", body)])
+
+
 def read_and_scope(f):
     config = f.case("sheet-filter", "sheets.spreadsheet_filter")
     body = b'{"dataFilters":[{"a1Range":"A1"}]}\n'
     path = Path(config["app"]) / "filter.json"
-    path.write_bytes(body)
+    write_private(path, body)
     config.update(input=str(path), input_digest=sha256(body).hexdigest())
     sheets = f.answer(SHEETS, reply(body=b'{"spreadsheetId":"sheet_A"}'))
     binding = f.bind(config)
@@ -203,11 +262,18 @@ def sink(f):
     data = b"\x00\xfeend\r\n"
     for mode in ("exclusive", "overwrite", "unsynced"):
         config = f.case(mode, "drive.files_download")
-        output = Path(config["app"]) / "saved.bin"
+        parent = Path(config["app"]) / "outputs"
+        parent.mkdir(mode=0o700)
+        output = parent / "saved.bin"
         config.update(output=str(output), replace=(mode == "overwrite"))
         if mode == "overwrite":
-            output.write_bytes(b"original")
+            write_private(output, b"original")
         drive = f.answer(DRIVE, reply(body=data))
+        if mode == "exclusive":
+            parent.chmod(0o750)
+            exact(f.call(config, "bind"), b"Admission_Denied\n", "non-private sink parent status")
+            exact(drive.connections, 0)
+            parent.chmod(0o700)
         binding = f.bind(config)
         result = f.call(config, "run", **binding, unsynced=(mode == "unsynced"))
         exact(result, b"Outcome_Unknown\n" if mode == "unsynced" else b'Ok\n{"bytes":7}\n')
@@ -218,7 +284,7 @@ def sink(f):
             exact(len(drive.requests), 1)
         output.unlink()
         if config["replace"]:
-            output.write_bytes(b"new existing target")
+            write_private(output, b"new existing target")
         exact(f.call(config, "run", **binding, serial=3), b"Admission_Denied\n")
         exact(len(drive.requests), 1)
         exact(list(output.parent.glob("*.part")), [])
@@ -228,8 +294,8 @@ def overwrite_swap(f):
     config = f.case("overwrite-swap", "drive.files_download")
     app = Path(config["app"])
     output, swap = app / "target", app / "replacement"
-    output.write_bytes(b"old")
-    swap.write_bytes(b"unexpected replacement")
+    write_private(output, b"old")
+    write_private(swap, b"unexpected replacement")
     config.update(output=str(output), replace=True)
     drive = f.answer(DRIVE, reply(body=b"downloaded"))
     binding = f.bind(config)
@@ -243,7 +309,7 @@ def upload(f):
     data = b"s" * (4 * 1024 * 1024) + b"last"
     config = f.case("upload", "drive.files_upload")
     source = Path(config["app"]) / "data.bin"
-    source.write_bytes(data)
+    write_private(source, data)
     config.update(input=str(source), input_digest=sha256(data).hexdigest())
     session = "/upload/session-test"
     def handle(req):
@@ -300,7 +366,8 @@ def main(driver, private_parent):
         pki[host] = Pki.generate(folder, domain=host)
     with ExitStack() as stack:
         fixture = Fixture(driver, root, pki, stack)
-        for test in (approvals, expiry_and_login, input_identity, read_and_scope, paging, sink, overwrite_swap, upload, irreversible_failures):
+        for test in (approvals, expiry_and_login, input_identity, input_custody,
+                     read_and_scope, paging, sink, overwrite_swap, upload, irreversible_failures):
             test(fixture)
             print(test.__name__, "passed", flush=True)
         exact(fixture.servers[OAUTH].connections, 0)

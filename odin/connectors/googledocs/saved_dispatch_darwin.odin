@@ -147,8 +147,14 @@ execute_bound_saved :: proc(plan: ^Prepared, d: ^Office_Dispatch, out: ^strings.
 	if (plan.input != {}) != (d.input != nil) || (plan.sink.path != "") != (d.sink != nil) {
 		return {status = .Admission_Denied}
 	}
-	if d.input != nil && (d.input.identity != plan.input ||
-	   review.Digest(plan.input_digest) != review.digest(d.input.bytes)) {return {status = .Admission_Denied}}
+	if d.input != nil {
+		path := d.input.path.path
+		values := &plan.request.values
+		if (path != values[.Input_File] && path != values[.Json_File] && path != values[.Input]) ||
+		   d.input.identity != plan.input || review.Digest(plan.input_digest) != review.digest(d.input.bytes) {
+			return {status = .Admission_Denied}
+		}
+	}
 	subject, ok := saved_subject(plan, d.account, d.preview, d.rights)
 	if !ok {return {status = .Admission_Denied}}
 	run.subject = subject

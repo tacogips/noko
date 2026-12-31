@@ -21,6 +21,8 @@ Peer :: struct {host: string, port: u16}
 Config :: struct {
 	app, account, operation, action: string,
 	input, input_digest, output: string,
+	// Custody probes can vary the opened name and grant independently of the selection.
+	opened_input, read_grant: string,
 	apply, confirm, binding, scope: string,
 	expires, clock: i64,
 	swap: string,
@@ -169,7 +171,9 @@ run :: proc(config: ^Config) -> bool {
 	sink_ptr: ^office.Saved_Sink
 	inputs: office.Inputs
 	if paths.input != "" {
-		loaded, state := office.saved_input_open(paths.input, paths.input, paths.input_sha256,
+		path := config.opened_input if config.opened_input != "" else paths.input
+		grant := config.read_grant if config.read_grant != "" else path
+		loaded, state := office.saved_input_open(path, grant, paths.input_sha256,
 		                                         paths.input_limit, root, context.allocator)
 		if state != .Ok {fmt.println(state); return true}
 		input = loaded
