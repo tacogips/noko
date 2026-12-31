@@ -102,6 +102,69 @@ outcome. Preserve the matching private generation for recovery or launcher
 teardown. The builder and stager verify recorded ownership before removing
 known partial output.
 
+## Design addendum at b266b29d — Darwin link arguments
+
+The coordinator's private build linked but failed sealing with `.Image`.
+The December nightly emitted both `LC_RPATH @loader_path` and
+`LC_SOURCE_VERSION 0.0`. The isolated link with the pinned Apple tools
+omitted both with the two flags below. Real product acceptance remains open.
+Keep `packaging.inspect_image`, `valid_image` and every build, stage and
+installed inspection unchanged. Never edit linked bytes or retry with
+different flags.
+
+In `local/build_darwin.odin::compiler_invocations` insert two literal argv
+elements immediately after `-thread-count:1`. Insert the same pair at the
+same position in `local/records_darwin.odin::read_build_arguments`'s fixed
+sequence. Launch directly from the pinned source directory and record the
+very slice passed to `run_child`. Line breaks below separate arguments.
+
+```text
+EXE build ENTRY -target:darwin_arm64 -minimum-os-version:14.0 -thread-count:1
+-no-rpath -extra-linker-flags:-Wl,-no_source_version
+-vet -vet-nil-deref -vet-uninitialized -vet-atomic-access VET OPT -out:OUTPUT
+```
+
+| Role in record order | ENTRY | OUTPUT leaf | argc including EXE |
+| --- | --- | --- | --- |
+| App | odin/cmd/noko-app | noko-app | 15 |
+| CLI | odin/cmd/noko | noko | 16 |
+| Storage | odin/cmd/noko-storage | noko-storage | 15 |
+
+Append only for CLI one final `-define:NOKO_VERSION=V` with the full record
+version. EXE is the probed absolute toolchain `/odin`, OUTPUT the absolute
+private generation path to the indicated leaf. Preserve spaces within each
+argument. VET is the unchanged single `ROLE_VET[role]` literal at b266b29d.
+OPT is `-o:none` for Check or `-o:speed` for authorized Release. Preserve
+the version probe, environment, VERSION policy and all input bounds.
+
+Keep local `noko-desktop-build/v1` framing. Each role has a big-endian u32
+count, that many u32-length-prefixed byte strings, then its unchanged member.
+Require exact count, order and bytes with existing absolute path, leaf and
+version checks. Old 13/14/13 vectors fail with `.Record` even with a matching
+pin. Rebuild under fresh authority. Never rewrite receipts or accept a
+legacy fallback. Existing bundle inspection and portable codecs are unchanged.
+
+### Required independent controls
+
+* Capture actual child argv and independently decode records against literal
+  expectations for all six cases, including spaced paths and CLI tails.
+  Require exact matches and successful parse. For each role omit either
+  flag or both, duplicate, swap, split, alter or add an argument, and vary
+  count, mode, leaf and version independently. Require `.Pin` with the stale
+  digest and `.Record` with corrected framing and recomputed test pin for
+  invalid vectors. Require no stage publication.
+* Use otherwise valid independent Mach-O fixtures with each forbidden
+  command alone and together. Require `.Image` even with matching hashes,
+  no publication, and success for the clean control. Independently inspect
+  all real outputs for neither command, baseline Darwin arm64, macOS 14.0
+  `LC_BUILD_VERSION`, `LC_CODE_SIGNATURE`, dyld and system-only loads.
+* Retain all [compiler identity controls](desktopdelivery-compiler-identity.md),
+  custody and recovery fixtures and the coordinator checks below. Rebuild
+  and pin consumers, freshly observe and independently review the exact
+  revision, source and toolchain digests and Apple tools. Preserve separate
+  one-use grants, review digests, external pins, both relocated generations
+  and every platform, functional and formal gate. No model change.
+
 ## Coordinator checks
 
 The external [offline acceptance consumer](../../tests/desktop_delivery/build_stage/main_darwin.odin)
