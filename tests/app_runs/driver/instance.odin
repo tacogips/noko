@@ -141,7 +141,7 @@ instance_journey :: proc(app: ^kit.Session, user: rawptr) -> int {
 
 	appshell.shell_key(sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
 	if sh.active != TIMELINE {return fail("select Timeline")}
-	v := appshell.View{shell = sh, section = TIMELINE, theme = &sh.theme}
+	v := appshell.View{shell = sh, section = TIMELINE, theme = &sh.theme, selection = sh.selection}
 	acted: u64
 	prior_step: string
 	for c, i in j.cases {
