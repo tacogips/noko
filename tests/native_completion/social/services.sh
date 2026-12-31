@@ -8,7 +8,8 @@ run_case service-discovery logged service-discovery clean_env "$python" -B \
 service_workflow() {
     probe=$1
     shift
-    build_once service-fixture odin/cmd/noko -vet-packages:main \
+    # Only the fixture may inject the release failure and receipt crash cuts.
+    build_once service-fixture odin/cmd/noko -vet-packages:main -define:RUNHOST_DRIVER=true \
         -define:NOKO_WRIKE_OFFLINE=true -define:NOKO_RESEND_FIXTURE=true \
         -define:DOCUMENT_OCR_OFFLINE_FIXTURE=true &&
         logged "$case_name" fixture "$loopback" "$probe" "$bin/service-fixture" "$@"
