@@ -158,7 +158,7 @@ fixture_guard_case :: proc(t: ^testing.T, which: Guard_Case, stopped_ms: i64 = 0
 	database, directory := fixture_db(t)
 	defer fixture_cleanup(t, directory)
 	if database == "" {return}
-	guard := fmt.tprintf(`{"onViolation":"%s","lease":{"ttlMs":60000,"heartbeatMs":1000},%s}`, which.action, which.limits)
+	guard := fmt.tprintf(`{{"onViolation":"%s","lease":{{"ttlMs":60000,"heartbeatMs":1000}},%s}}`, which.action, which.limits)
 	if !fixture_task(t, database, guard, which.workflow, which.escalation) {return}
 	sync.atomic_store(&fixture_ms, 0)
 	host: Task_Run_Host

@@ -314,7 +314,7 @@ ees_relay_driver :: proc() -> Ees_Remote_Driver {
 		settled = ees_relay_settled, close = ees_relay_close}
 }
 
-foreign import relay_sql "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign import relay_sql "../../../vendor/hako/.raven/libhako_sqlite.a"
 foreign relay_sql {
 	@(private = "file", link_name = "sqlite3_open_v2")
 	relay_sql_open :: proc "c" (path: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---

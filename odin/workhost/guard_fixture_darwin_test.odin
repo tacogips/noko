@@ -137,12 +137,12 @@ fixture_task :: proc(t: ^testing.T, database, guard, workflow: string, escalatio
 		testing.expect(t, valid, string(sql))
 	}
 	row := fmt.tprintf(`INSERT INTO work_tasks VALUES('task-1','intent',1,0,'ready',
-	 '{"id":"task-1","intentId":"intent","dependsOn":[],"title":"fixture","instruction":"fixture",
-	 "plan":{"kind":"workflow","workflow":{"name":"%s"}},"guard":%s,"state":"ready","version":1,"fence":0,
-	 "completion":{"gates":[],"verification":[],"acceptance":[],"requiresHumanAccept":false},
-	 "director":{"deterministic":{"rerunOnAdapterFailure":true,"rerunOnNodeTimeout":true,"rerunOnInactivity":true,
-	 "recoverOnGateRejection":true,"handoverOnInactivity":false},"agentWorkflow":{"name":"chain"},
-	 "humanEscalation":{"escalateOnGuardViolation":%v}},"trigger":{"kind":"manual"}}')`, workflow, guard, escalation)
+	 '{{"id":"task-1","intentId":"intent","dependsOn":[],"title":"fixture","instruction":"fixture",
+	 "plan":{{"kind":"workflow","workflow":{{"name":"%s"}}}},"guard":%s,"state":"ready","version":1,"fence":0,
+	 "completion":{{"gates":[],"verification":[],"acceptance":[],"requiresHumanAccept":false}},
+	 "director":{{"deterministic":{{"rerunOnAdapterFailure":true,"rerunOnNodeTimeout":true,"rerunOnInactivity":true,
+	 "recoverOnGateRejection":true,"handoverOnInactivity":false}},"agentWorkflow":{{"name":"chain"}},
+	 "humanEscalation":{{"escalateOnGuardViolation":%v}}}},"trigger":{{"kind":"manual"}}}}')`, workflow, guard, escalation)
 	sql, err := strings.clone_to_cstring(row)
 	if !testing.expect(t, err == nil) {
 		_ = fixture_close_sqlite(handle)

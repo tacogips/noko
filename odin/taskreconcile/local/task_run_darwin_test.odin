@@ -224,6 +224,14 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, run_record(database, owner, final_record, NOW), "root result requires settlement")
 	testing.expect_value(t, run_record(database, owner,
 		{session = owner.session, status = .Failed, failure = tc.LOOP_NOT_CONVERGING}, NOW), "root result requires settlement")
+	// A live executor cannot publish its own final record. Verify that
+	// refusal separately before exercising the stopped writer's checks.
+	premature, rejected_live, _ := run_settle(database, owner, NOW, final_record = &final_record)
+	testing.expect_value(t, rejected_live, REGISTRATION_UNVERIFIED)
+	testing.expect_value(t, premature, Run_Receipt{})
+	testing.expect_value(t, settlement_rows(t, database), prefix)
+	testing.expect_value(t, run_mark_stopped(database, owner, NOW), "")
+	prefix = settlement_rows(t, database)
 	wrong_root := final_record
 	wrong_root.session = "session-other"
 	empty, rejected, _ := run_settle(database, owner, NOW, final_record = &wrong_root)
@@ -250,8 +258,6 @@ run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
 	testing.expect_value(t, settlement_rows(t, database), legacy)
 	execute_one(t, database, "UPDATE workflow_runtime_snapshots SET header_json=(SELECT header_json FROM checkpoint)")
 	testing.expect_value(t, settlement_rows(t, database), prefix)
-	testing.expect_value(t, run_mark_stopped(database, owner, NOW), "")
-	prefix = settlement_rows(t, database)
 
 	execute_one(t, database, "CREATE TRIGGER reject_outcome BEFORE INSERT ON work_evidence WHEN json_extract(NEW.payload_json,'$.kind')='sessionOutcome' BEGIN SELECT RAISE(ABORT,'outcome refused'); END")
 	empty, rejected, _ = run_settle(database, owner, NOW, final_record = &final_record)
