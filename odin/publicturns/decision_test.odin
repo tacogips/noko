@@ -88,7 +88,7 @@ decision_fixture_open :: proc(dest: pt.Destination, model: string, ctl: pt.Contr
  f := g_decision_fixture
  f.opens += 1
  f.dest = dest
- if model != "" || ctl.end_ms != i64(f.deadline) { return nil, .Invalid_Control }
+ if model != "" || ctl.end_ms != i64(f.deadline) || f.credential_closes != 1 { return nil, .Invalid_Control }
  return pt.Handle(rawptr(f)), .Ok
 }
 
@@ -425,7 +425,10 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  }
  if scenario == .Cancel_Read || scenario == .Cancel_Cleanup { testing.expect_value(t, report.stop, policy.Stop_Cause.Cancelled) }
  if scenario == .Revoke_Close { testing.expect_value(t, report.stop, policy.Stop_Cause.Revoked) }
- if scenario == .Inspection { testing.expect_value(t, f.supervises, 1) }
+ if scenario == .Inspection {
+  testing.expect_value(t, report.error, httpturns.Decision_Error.Cleanup)
+  testing.expect_value(t, f.supervises, 1)
+ }
  if scenario == .Refusal { testing.expect(t, report.error == .Refused && report.refusal_len == 0) }
  return alloc.seen
 }

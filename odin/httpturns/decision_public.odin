@@ -100,6 +100,8 @@ send_public_decision :: proc(ex: ^Exchange, req: http.Request) -> httpturn.Send_
  ex.counts.writes += end.writes
  ex.possible_write = ex.possible_write || end.possible_write || end.writes > 0
  if stop_check(ex) { return stop_result(ex) }
+ // The client can complete its parse while the adapter cannot prove cleanup.
+ x.close_failed = fail.err == .None && !end.clean
  if fail.err == .None &&
     (!end.clean || end.dials != 1 || end.writes <= 0 || !x.public_wrapped ||
      ex.counts.heads != 1 || !x.framed || !x.closed || !x.peer_eof || ex.latch != .None) {
