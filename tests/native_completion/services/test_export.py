@@ -331,9 +331,21 @@ reexported-libraries: ['\/System\/Library\/Frameworks\/Example.framework\/Versio
                 with self.subTest(output=output):
                     self.assertIs(export._has_pinned_version(output), expected)
 
+    def test_version_echo_requires_the_exact_absolute_executable_bytes(self):
+        exe = b"/staged compiler \xff/odin"
+        for tail in (b" version dev-2026-12:\x00\xff\r\t\n",
+                     b" version dev-2026-12-nightly:709b1cf\n"):
+            with self.subTest(tail=tail):
+                self.assertFalse(export._has_pinned_version(exe + tail))
+                self.assertTrue(export._has_invoked_compiler_version(exe + tail, exe))
+                for invalid in (b"./odin", b"/stage\0/odin", b"/stage\n/odin",
+                                b"/stage/ODIN", b"/stage/odin-extra"):
+                    self.assertFalse(export._has_invoked_compiler_version(invalid + tail, invalid))
+
     @contextmanager
-    def handoff_fixture(self, stdout, *, mutated=False, status=0, stderr=b"", observe=False):
-        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+    def handoff_fixture(self, stdout, *, mutated=False, status=0, stderr=b"", observe=False,
+                        run_prefix=None):
+        with tempfile.TemporaryDirectory(prefix=run_prefix, dir=self.root) as directory:
             run = Path(directory)
             prefix = run.relative_to(self.root)
             arm = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(24)
@@ -350,7 +362,12 @@ reexported-libraries: ['\/System\/Library\/Frameworks\/Example.framework\/Versio
                                    sdk=run, observe=observe, source_digest=None if observe else source_pin,
                                    toolchain_digest=None if observe else toolchain_pin,
                                    child=[] if observe else ["/usr/bin/true"])
-            version = MagicMock(return_value=CompletedProcess([], status, stdout, stderr))
+
+            def compiler_version(executable, verb, **kwargs):
+                output = stdout(os.fsencode(executable)) if callable(stdout) else stdout
+                return CompletedProcess([executable, verb], status, output, stderr)
+
+            version = MagicMock(side_effect=compiler_version)
 
             def probe(command, **kwargs):
                 self.assertEqual(command[:len(export.SANDBOX)], list(export.SANDBOX))
@@ -389,6 +406,55 @@ reexported-libraries: ['\/System\/Library\/Frameworks\/Example.framework\/Versio
                 self.assertEqual((argv, cwd, driver), (args.child, self.root, args.stage_driver))
                 self.assertEqual(env["NOKO_DELIVERY_SOURCE_DIGEST"], args.source_digest)
                 self.assertEqual(env["NOKO_DELIVERY_TOOLCHAIN_DIGEST"], args.toolchain_digest)
+
+    def test_handoff_accepts_the_sandboxed_compiler_argument_as_version_prefix(self):
+        for line in (b"odin version dev-2026-12 legacy\n", *NIGHTLY_VERSIONS):
+            with (self.subTest(line=line),
+                  self.handoff_fixture(lambda exe: exe + line[len(b"odin"):], run_prefix="staged run ")
+                  as (args, run, version, child, probes)):
+                exe = run / "toolchain/odin"
+                self.assertIn(b" ", os.fsencode(exe))
+                self.assertEqual(export.handoff(args, run, self.root), 0)
+                version.assert_called_once()
+                self.assertEqual(probes.call_args_list[2].args[0], [*export.SANDBOX, exe, "version"])
+                self.assertEqual(probes.call_count, 5)
+                child.assert_called_once()
+
+    def test_handoff_rejects_unbound_or_malformed_version_echoes(self):
+        tail = b" version dev-2026-12-nightly:709b1cf\n"
+        for name, response in (
+            ("relative", lambda exe: b"./odin" + tail),
+            ("alias", lambda exe: exe[:-len(b"odin")] + b"./odin" + tail),
+            ("inserted byte", lambda exe: exe + b"x" + tail),
+            ("missing byte", lambda exe: exe[:-1] + tail),
+            ("extra prefix", lambda exe: b"x" + exe + tail),
+            ("wrong separator", lambda exe: exe + b"\t" + tail[1:]),
+            ("malformed nightly", lambda exe: exe + b" version dev-2026-12-nightly:709b1c\n"),
+            ("extra line", lambda exe: exe + tail + b"extra\n"),
+        ):
+            with (self.subTest(name=name),
+                  self.handoff_fixture(response) as (args, run, version, child, _)):
+                with self.assertRaisesRegex(export.ExportError, "expected the pinned Odin"):
+                    export.handoff(args, run, self.root)
+                version.assert_called_once()
+                child.assert_not_called()
+
+    def test_handoff_rejects_an_echo_from_an_identical_compiler_in_another_staged_root(self):
+        tail = b" version dev-2026-12-nightly:709b1cf\n"
+        with self.handoff_fixture(lambda exe: exe + tail) as (first, first_run, _, first_child, _):
+            self.assertEqual(export.handoff(first, first_run, self.root), 0)
+            first_child.assert_called_once()
+            other = first_run / "toolchain/odin"
+            with self.handoff_fixture(os.fsencode(other) + tail) as (args, run, version, child, _):
+                exe = run / "toolchain/odin"
+                self.assertNotEqual(other, exe)
+                with self.assertRaisesRegex(export.ExportError, "expected the pinned Odin"):
+                    export.handoff(args, run, self.root)
+                self.assertEqual(other.read_bytes(), exe.read_bytes())
+                self.assertEqual(first.toolchain_digest, args.toolchain_digest)
+                version.assert_called_once()
+                self.assertEqual(version.call_args.args, (exe, "version"))
+                child.assert_not_called()
 
     def test_handoff_rejects_changed_compiler_bytes_before_same_version_can_be_probed(self):
         with self.handoff_fixture(NIGHTLY_VERSIONS[1], mutated=True) as (args, run, version, child, _):

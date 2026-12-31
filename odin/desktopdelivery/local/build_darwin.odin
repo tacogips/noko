@@ -78,6 +78,15 @@ has_pinned_version :: proc(output: string) -> bool {
 }
 
 @(private)
+has_invoked_compiler_version :: proc(output, executable: string) -> bool {
+	if has_pinned_version(output) do return true
+	if !strings.has_prefix(executable, "/") || !strings.has_suffix(executable, "/odin") ||
+		strings.index_byte(executable, 0) >= 0 || strings.index_byte(executable, '\n') >= 0 ||
+		!strings.has_prefix(output, executable) {return false}
+	return has_pinned_version(output[len(executable)-len("odin"):])
+}
+
+@(private)
 input_versions :: proc(source: ^Directory, request: dd.Build_Request, allow_test_version: bool) -> dd.Error {
 	bytes, err := read_leaf(source.fd, "VERSION", 0, dd.MAX_VERSION_BYTES+1, context.allocator)
 	if err != .None do return err
@@ -261,7 +270,8 @@ compiler_invocations :: proc(workspace: ^Workspace, source, toolchain: ^Director
 	version_args := [?]string{exe, "version"}
 	err, cleanup := run_child(workspace, exe, version_args[:], env[:], scratch, nil, PROBE_TIMEOUT, capture)
 	if err != .None || cleanup != .None do return nil, err, cleanup
-	if capture.code != 0 || capture.nerr != 0 || !has_pinned_version(string(capture.out[:capture.nout])) do return nil, .Unsupported, .None
+	if capture.code != 0 || capture.nerr != 0 ||
+		!has_invoked_compiler_version(string(capture.out[:capture.nout]), exe) {return nil, .Unsupported, .None}
 
 	leaves, entries, vet := ROLE_LEAF, ROLE_SOURCE, ROLE_VET
 	recorded := build^

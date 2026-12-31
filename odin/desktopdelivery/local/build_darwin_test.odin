@@ -54,6 +54,20 @@ pinned_compiler_version_matches_exact_bytes :: proc(t: ^testing.T) {
 	for output in rejected do testing.expectf(t, !has_pinned_version(output), "accepted %q", output)
 }
 
+@(test)
+compiler_version_echo_requires_exact_absolute_executable_bytes :: proc(t: ^testing.T) {
+	exe :: "/staged compiler \xff/odin"
+	for tail in ([?]string{" version dev-2026-12:\x00\xff\r\t\n", " version dev-2026-12-nightly:709b1cf\n"}) {
+		output := fmt.tprintf("%s%s", exe, tail)
+		testing.expect(t, !has_pinned_version(output))
+		testing.expect(t, has_invoked_compiler_version(output, exe))
+		for invalid in ([?]string{"./odin", "/stage\x00/odin", "/stage\n/odin", "/stage/ODIN", "/stage/odin-extra"}) {
+			testing.expectf(t, !has_invoked_compiler_version(fmt.tprintf("%s%s", invalid, tail), invalid),
+			                "accepted executable %q", invalid)
+		}
+	}
+}
+
 @(private = "file")
 Compiler_Test_Grant :: struct {
 	root: dd.Root_ID,
@@ -70,20 +84,19 @@ consume_compiler_test_grant :: proc(user: rawptr, root: dd.Root_ID, request: dd.
 }
 
 @(private = "file")
-check_compiler_probe :: proc(t: ^testing.T, response: string, role_allowed: bool) {
-	root, made := os.make_directory_temp("", "delivery-compiler-*", context.allocator)
+check_compiler_probe :: proc(t: ^testing.T, response: string, role_allowed: bool,
+                             root_pattern := "delivery-compiler-*", crossed_root := false) {
+	root, made := os.make_directory_temp("", root_pattern, context.allocator)
 	if !testing.expect_value(t, made, nil) do return
 	defer delete(root)
 	defer testing.expect_value(t, os.remove_all(root), nil)
 	private_mode := os.perm(0o700)
 	for relative in ([?]string{"workspace", "source/vendor/emaki", "source/vendor/hako/.raven",
-	                            "source/vendor/odin-http-client/.raven/tls", "source/vendor/soko",
-	                            "toolchain/base", "toolchain/core", "toolchain/sdk", "toolchain/bin"}) {
+	                            "source/vendor/odin-http-client/.raven/tls", "source/vendor/soko"}) {
 		if !testing.expect_value(t, os.make_directory_all(fmt.tprintf("%s/%s", root, relative), private_mode), nil) do return
 	}
 	if !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/source/VERSION", root), "1.2.3\n"), nil) do return
 	if !testing.expect_value(t, os.write_entire_file(fmt.tprintf("%s/source/vendor/hako/.raven/libhako_sqlite.a", root), "fixture"), nil) do return
-	compiler := fmt.tprintf("%s/toolchain/odin", root)
 	script := fmt.tprintf(`#!/bin/sh
 [ -n "$ODIN_ROOT" ] || exit 99
 if [ "$#" -eq 1 ] && [ "$1" = version ]; then
@@ -94,8 +107,17 @@ fi
 : > "$ODIN_ROOT/../role-started" || exit 99
 exit 19
 `, response)
-	if !testing.expect_value(t, os.write_entire_file(compiler, script), nil) ||
-	   !testing.expect_value(t, os.chmod(compiler, os.perm(0o755)), nil) {return}
+	toolchains := [?]string{"toolchain", "other toolchain"}
+	count := len(toolchains) if crossed_root else 1
+	for name in toolchains[:count] {
+		for support in ([?]string{"base", "core", "sdk", "bin"}) {
+			path := fmt.tprintf("%s/%s/%s", root, name, support)
+			if !testing.expect_value(t, os.make_directory_all(path, private_mode), nil) do return
+		}
+		compiler := fmt.tprintf("%s/%s/odin", root, name)
+		if !testing.expect_value(t, os.write_entire_file(compiler, script), nil) ||
+		   !testing.expect_value(t, os.chmod(compiler, os.perm(0o755)), nil) {return}
+	}
 
 	files: [3]^os.File
 	defer {
@@ -152,5 +174,31 @@ when ODIN_ARCH == .arm64 {
 		check_compiler_probe(t, `printf 'odin version dev-2026-12-nightly:709b1cf\000\n'`, false)
 		check_compiler_probe(t, `printf 'odin version dev-2026-12-nightly:709b1cf\n'; printf 'diagnostic\n' >&2`, false)
 		check_compiler_probe(t, `printf 'odin version dev-2026-12-nightly:709b1cf\n'; exit 7`, false)
+	}
+
+	@(test)
+	build_accepts_quoted_compiler_echo_from_a_spaced_path :: proc(t: ^testing.T) {
+		check_compiler_probe(t, `printf '%s version dev-2026-12 legacy\n' "$0"`, true, "delivery compiler-*")
+		check_compiler_probe(t, `printf '%s version dev-2026-12-nightly\n' "$0"`, true, "delivery compiler-*")
+		check_compiler_probe(t, `printf '%s version dev-2026-12-nightly:709b1cf\n' "$0"`, true, "delivery compiler-*")
+	}
+
+	@(test)
+	build_refuses_spoofed_or_malformed_compiler_echoes_before_roles :: proc(t: ^testing.T) {
+		for response in ([?]string{
+			`printf './odin version dev-2026-12-nightly:709b1cf\n'`,
+			`printf '%s/./odin version dev-2026-12-nightly:709b1cf\n' "$ODIN_ROOT"`,
+			`printf '%sx version dev-2026-12-nightly:709b1cf\n' "$0"`,
+			`printf '%s version dev-2026-12-nightly:709b1cf\n' "${0%?}"`,
+			`printf 'x%s version dev-2026-12-nightly:709b1cf\n' "$0"`,
+			`printf '%s\tversion dev-2026-12-nightly:709b1cf\n' "$0"`,
+			`printf '%s version dev-2026-12-nightly:709b1c\n' "$0"`,
+			`printf '%s version dev-2026-12-nightly:709b1cf\nextra\n' "$0"`,
+		}) {
+			check_compiler_probe(t, response, false, "delivery compiler-*")
+		}
+		// The two staged roots contain the same compiler script.
+		check_compiler_probe(t, `printf '%s/other toolchain/odin version dev-2026-12-nightly:709b1cf\n' "${ODIN_ROOT%/*}"`,
+		                     false, "delivery compiler-*", crossed_root = true)
 	}
 }
