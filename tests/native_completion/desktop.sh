@@ -59,7 +59,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 evidence=$(mktemp -d "$output/native-desktop.XXXXXXXX")
-mkdir "$run/home" "$run/tmp" "$run/owner-serve" "$run/markdown" "$run/topics" "$run/operations" "$evidence/bin"
+mkdir "$run/home" "$run/tmp" "$run/owner" "$run/owner-serve" "$run/markdown" "$run/topics" "$run/operations" "$evidence/bin"
 export HOME="$run/home" TMPDIR="$run/tmp" TMP="$run/tmp" TEMP="$run/tmp"
 bin="$evidence/bin"
 printf 'revision %s\nmode %s\nfixtures %s\n' "$revision" "$check_tool" "$run" > "$evidence/status.log"

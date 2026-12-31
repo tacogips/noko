@@ -90,8 +90,7 @@ def exercise(driver, root, ca, peer):
         return path
 
     def issue(directory, args, case="normal"):
-        category, payload = invoke(directory, case, *args, "--plan").split("
-", 1)
+        category, payload = invoke(directory, case, *args, "--plan").split("\n", 1)
         assert category == "Complete", payload
         preview = json.loads(payload)
         assert preview["operation"] == args[0]
@@ -101,8 +100,7 @@ def exercise(driver, root, ca, peer):
     def apply(directory, args, approval, confirm, case="normal"):
         result = invoke(directory, case, *args, "--apply", approval["intent"],
                         "--confirm", approval["confirm"], "--confirm-id", confirm)
-        return result.split("
-", 1)
+        return result.split("\n", 1)
 
     def requests(expected):
         actual = peer.seen[:]
@@ -118,8 +116,7 @@ def exercise(driver, root, ca, peer):
     submit = ("POST", "/v1.0/100/threads_publish", "Bearer fixture-writer", b"creation_id=200")
 
     path = reset("create-and-publish")
-    category, data = invoke(path, "normal", *read).split("
-", 1)
+    category, data = invoke(path, "normal", *read).split("\n", 1)
     assert category == "Complete" and json.loads(data) == {"id": "100", "username": "fixture"}, data
     requests([("GET", "/v1.0/me?fields=id%2Cusername", "Bearer fixture-reader", b"")])
     assert invoke(path, "normal", *read, "--fields", "id") == "Invalid"
@@ -139,8 +136,7 @@ def exercise(driver, root, ca, peer):
     category, receipt = apply(path, publish, prepared, "200")
     assert category == "Complete" and json.loads(receipt)["durable"]
     requests([check_container, submit])
-    category, status = invoke(path, "normal", *publish, "--status", prepared["intent"]).split("
-", 1)
+    category, status = invoke(path, "normal", *publish, "--status", prepared["intent"]).split("\n", 1)
     assert category == "Complete" and json.loads(status)["durable"]
     requests([])
 
@@ -177,8 +173,7 @@ def exercise(driver, root, ca, peer):
     assert category == "Unknown"
     requests([check_container])
     peer.published = True
-    category, status = invoke(path, "normal", *publish, "--status", prepared["intent"]).split("
-", 1)
+    category, status = invoke(path, "normal", *publish, "--status", prepared["intent"]).split("\n", 1)
     assert category == "Complete" and json.loads(status)["durable"]
     requests([check_container])
 

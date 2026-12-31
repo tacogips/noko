@@ -136,16 +136,6 @@ class Server(host.Server):
                 raise AssertionError("quota host failed to join after termination")
         super().kill()
 
-    def get(self, path):
-        client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        try:
-            client.request("GET", path)
-            response = client.getresponse()
-            assert response.status == 200
-            return json.loads(response.read())
-        finally:
-            client.close()
-
     def connect_poll(self):
         headers = self.headers() + [f"Content-Length: {len(POLL)}"]
         payload = "\r\n".join(["POST /graphql HTTP/1.1", *headers, "", ""]).encode() + POLL
@@ -339,8 +329,19 @@ def check_values(server, cwd):
         bad.unlink()
 
 
+def get_json(server, path):
+    client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    try:
+        client.request("GET", path)
+        response = client.getresponse()
+        assert response.status == 200
+        return json.loads(response.read())
+    finally:
+        client.close()
+
+
 def bootstrap(server, profile, desired=False):
-    boot = server.get("/api/v1/bootstrap")
+    boot = get_json(server, "/api/v1/bootstrap")
     expected = {
         "boundPort": server.port, "configuredPort": 43987 if desired else server.port,
         "isEnabled": not desired, "restartRequired": desired,
@@ -362,7 +363,7 @@ def cancellation(work, binary, fixture_binary, mode):
                 conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 conn.close()
                 # A queued health request must finish after supervision joins.
-                assert server.get("/healthz") == {"serviceName": "noko"}
+                assert get_json(server, "/healthz") == {"serviceName": "noko"}
             elif mode == "catalog":
                 catalog(fixture_binary, world, "switch", root, "blue")
                 chunks = []
