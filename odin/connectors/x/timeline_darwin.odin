@@ -15,7 +15,7 @@ Timeline_Step :: enum {Identity, Following, Posts}
 
 @(private)
 Timeline_Item :: struct {
-	row, includes: soc.JSON_Node,
+	row: soc.JSON_Node,
 	id: string,
 	when_ms: i64,
 	ordinal: int,
@@ -27,6 +27,7 @@ Timeline :: struct {
 	bytes, count, n_users, maximum, users_limit, per_user: int,
 	users: [100]string,
 	items: []Timeline_Item,
+	includes: Reader_Includes,
 	reached_limit: bool,
 }
 
@@ -89,10 +90,13 @@ timeline_decode :: proc(user: rawptr, response: ^soc.Response, allocator: mem.Al
 	if len(data.items) > t.per_user || len(data.items) > len(t.items) - t.count {return {}, false}
 	includes, _ := soc.json_member(root, "includes")
 	if includes.kind != .Null && includes.kind != .Object {return {}, false}
+	if !timeline_includes(t, includes) {return {}, false}
+	o := &op.command.operands
+	needs_text := len(o.projection.fields) == 0 || reader_needs(o).text
 	for row in data.items {
 		id, ok := member_kind(row, "id", .String)
 		_, text := member_kind(row, "text", .String)
-		if !ok || !spec.digits(id.text, 19) || !text {return {}, false}
+		if !ok || !spec.digits(id.text, 19) || (!text && needs_text) {return {}, false}
 		created, _ := soc.json_member(row, "created_at")
 		when_ms := min(i64)
 		if created.kind != .Null {
@@ -100,7 +104,10 @@ timeline_decode :: proc(user: rawptr, response: ^soc.Response, allocator: mem.Al
 			if created.kind != .String || len(created.text) > 64 || !checked {return {}, false}
 			when_ms = value
 		}
-		t.items[t.count] = {row, includes, id.text, when_ms, t.count}
+		if _, present := t.includes.tweets[id.text]; !present {
+			if _, inserted := map_insert(&t.includes.tweets, id.text, row); inserted != nil {return {}, false}
+		}
+		t.items[t.count] = {row, id.text, when_ms, t.count}
 		t.count += 1
 	}
 	return {items = u64(len(data.items))}, true
@@ -126,15 +133,13 @@ timeline_fetch :: proc(op: ^Operation, ctx: ^soc.Context, subject: string, step:
 		} else {
 			put(&path, "/tweets")
 			query_int(&path, &sep, "max_results", u64(t.per_user))
-			query_pair(&path, &sep, "tweet.fields", POST_FIELDS + ",promoted_metrics,organic_metrics")
-			query_pair(&path, &sep, "expansions", "author_id,attachments.media_keys,referenced_tweets.id,referenced_tweets.id.author_id")
-			query_pair(&path, &sep, "media.fields", "media_key,type,url,preview_image_url,alt_text,width,height,duration_ms")
-			query_pair(&path, &sep, "user.fields", USER_FIELDS)
+			reader_post_fields(&path, &sep, &op.command.operands)
 		}
 	}
 	if path.failed {return .Unsent}
 	op.wire = {authority = authority(op.env.origin), target = buffer_text(&path), method = .GET, limits = transport.default_limits()}
 	op.wire.limits.body = u64(remaining)
+	op.wire.limits.error_body = 16 * 1024
 	if !attach_credential(op, &op.wire) {return .Denied}
 	seal, sealed := soc.wire_digest(&op.wire)
 	if !sealed {return .Invalid}
@@ -145,7 +150,7 @@ timeline_fetch :: proc(op: ^Operation, ctx: ^soc.Context, subject: string, step:
 }
 
 @(private)
-timeline_run :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8) -> (int, soc.Outcome) {
+timeline_run :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8, pretty: bool = false) -> (int, soc.Outcome) {
 	o := &op.command.operands
 	t := Timeline{
 		maximum = int(param_number(o, "maxResults", 10)),
@@ -155,6 +160,9 @@ timeline_run :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8) -> (int, soc.
 	items, err := make([]Timeline_Item, t.users_limit * t.per_user, op.allocator)
 	if err != nil {return 1, {category = .Unsent}}
 	t.items = items
+	t.includes.users.allocator = op.allocator
+	t.includes.tweets.allocator = op.allocator
+	t.includes.media.allocator = op.allocator
 	op.timeline = &t
 	defer op.timeline = nil
 	if !live(op) {return 2, {category = .Denied}}
@@ -178,9 +186,8 @@ timeline_run :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8) -> (int, soc.
 		return a.when_ms > b.when_ms
 	})
 	includes_promoted, _ := spec.value(o, "includePromoted").(bool)
-	buf := buffer_start(len(out), op.allocator)
-	put(&buf, "{\"posts\":[")
 	seen: [100]string
+	rows: [100]soc.JSON_Node
 	accepted, emitted := 0, 0
 	for row in t.items[:t.count] {
 		if accepted == t.maximum {break}
@@ -188,19 +195,50 @@ timeline_run :: proc(op: ^Operation, ctx: ^soc.Context, out: []u8) -> (int, soc.
 		seen[accepted] = row.id
 		accepted += 1
 		if !includes_promoted && promotion(row.row) == "PROMOTED" {continue}
-		if emitted != 0 {put(&buf, ",")}
-		if !project_item(&buf, row.row, row.includes, o.select_fields.fields[:o.select_fields.count], false) {
-			return 1, {category = .Partial}
-		}
+		rows[emitted] = row.row
 		emitted += 1
 	}
-	put(&buf, "],\"pageInfo\":")
-	page_info(&buf, {}, accepted)
-	put(&buf, ",\"complete\":")
-	write_value(&buf, !t.reached_limit)
-	put(&buf, "}")
-	if buf.failed {return 1, {category = .Partial}}
-	if !authorize(op, {point = .Publish, purpose = .Read, access = op.main_access}) {return 2, {category = .Denied}}
+	buf := buffer_start(len(out), op.allocator)
+	if len(o.projection.fields) != 0 {
+		if !reader_project_tree(&buf, o, {}, {}, rows[:emitted], nil, &t.includes, accepted) {
+			return 1, {category = .Partial}
+		}
+	} else {
+		put(&buf, "{\"posts\":[")
+		for row, i in rows[:emitted] {
+			if i != 0 {put(&buf, ",")}
+			if !project_item(&buf, row, {}, o.select_fields.fields[:o.select_fields.count], false, &t.includes) {
+				return 1, {category = .Partial}
+			}
+		}
+		put(&buf, "],\"pageInfo\":")
+		page_info(&buf, {}, accepted)
+		put(&buf, ",\"complete\":")
+		write_value(&buf, !t.reached_limit)
+		put(&buf, "}")
+	}
+	text, rendered := reader_render(&buf, pretty, len(out), op.allocator)
+	if !rendered {return 1, {category = .Partial}}
+	if !reader_publish_live(op) {return 2, {category = .Denied}}
 	category: soc.Category = .Partial if t.reached_limit else .Complete
-	return exit_code(category), {category = category, written = copy(out, buffer_text(&buf))}
+	return exit_code(category), {category = category, written = copy(out, text)}
+}
+
+@(private)
+timeline_includes :: proc(t: ^Timeline, includes: soc.JSON_Node) -> bool {
+	for group in ([?]struct { name, key: string, by_id: ^map[string]soc.JSON_Node }{
+		{"users", "id", &t.includes.users},
+		{"tweets", "id", &t.includes.tweets},
+		{"media", "media_key", &t.includes.media},
+	}) {
+		rows, _ := soc.json_member(includes, group.name)
+		if rows.kind != .Null && rows.kind != .Array {return false}
+		for row in rows.items {
+			id, present := member_kind(row, group.key, .String)
+			if !present || !spec.clean(id.text, spec.MAX_ID_BYTES) {return false}
+			if _, exists := group.by_id^[id.text]; exists {continue}
+			if _, err := map_insert(group.by_id, id.text, row); err != nil {return false}
+		}
+	}
+	return true
 }

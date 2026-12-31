@@ -83,7 +83,7 @@ find_inclusion :: proc(includes: soc.JSON_Node, name, id_field, id: string) -> s
 }
 
 @(private)
-post_field :: proc(out: ^Buffer, data, includes: soc.JSON_Node, field: string) -> bool {
+post_field :: proc(out: ^Buffer, data, includes: soc.JSON_Node, field: string, merged: ^Reader_Includes = nil) -> bool {
 	key := field
 	switch field {
 	case "authorId": key = "author_id"
@@ -99,7 +99,7 @@ post_field :: proc(out: ^Buffer, data, includes: soc.JSON_Node, field: string) -
 		return metric_object(out, metrics, false)
 	case "author":
 		id, _ := member_kind(data, "author_id", .String)
-		author := find_inclusion(includes, "users", "id", id.text)
+		author := reader_inclusion(merged, "users", "id", id.text) if merged != nil else find_inclusion(includes, "users", "id", id.text)
 		if author.kind == .Null {put(out, "null"); return true}
 		return projection_fields(out, author, {{"id","id"},{"username","username"},{"name","name"}})
 	case "urls", "references", "media":
@@ -126,7 +126,7 @@ post_field :: proc(out: ^Buffer, data, includes: soc.JSON_Node, field: string) -
 			if i != 0 {put(out, ",")}
 			if field == "media" {
 				if item.kind != .String {return false}
-				node = find_inclusion(includes, "media", "media_key", item.text)
+				node = reader_inclusion(merged, "media", "media_key", item.text) if merged != nil else find_inclusion(includes, "media", "media_key", item.text)
 				if node.kind == .Null {put(out, "null"); continue}
 			}
 			if !projection_fields(out, node, fields) {return false}
@@ -141,7 +141,7 @@ post_field :: proc(out: ^Buffer, data, includes: soc.JSON_Node, field: string) -
 }
 
 @(private)
-project_item :: proc(out: ^Buffer, data, includes: soc.JSON_Node, fields: []string, author: bool) -> bool {
+project_item :: proc(out: ^Buffer, data, includes: soc.JSON_Node, fields: []string, author: bool, merged: ^Reader_Includes = nil) -> bool {
 	put(out, "{")
 	for field, i in fields {
 		if i != 0 {put(out, ",")}
@@ -149,7 +149,7 @@ project_item :: proc(out: ^Buffer, data, includes: soc.JSON_Node, fields: []stri
 		put(out, ":")
 		if author {
 			if !author_field(out, data, field) {return false}
-		} else if !post_field(out, data, includes, field) {return false}
+		} else if !post_field(out, data, includes, field, merged) {return false}
 	}
 	put(out, "}")
 	return !out.failed
