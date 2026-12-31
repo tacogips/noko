@@ -120,9 +120,12 @@ wire_digest :: proc(wire: ^Wire) -> (Digest, bool) {
 	   limits.body > body_limit || limits.error_body > 64 * 1024 ||
 	   limits.connect < 0 || limits.head < 0 || limits.idle < 0 ||
 	   limits.total < 0 || limits.total > transport.MAX_TOTAL {return {}, false}
+	if (wire.x_upload != .Invalid || wire.authority == X_LEGACY_UPLOAD_HOST) &&
+	   !x_legacy_upload_credential(wire) {return {}, false}
 	h: hash.Context
 	hash.init(&h, .SHA256)
-	text_frame(&h, "noko.social.wire.v1")
+	text_frame(&h, "noko.social.wire.v2.x-upload" if wire.x_upload != .Invalid else "noko.social.wire.v1")
+	if wire.x_upload != .Invalid {number_frame(&h, u64(wire.x_upload))}
 	number_frame(&h, u64(wire.method))
 	text_frame(&h, wire.authority)
 	text_frame(&h, wire.target)

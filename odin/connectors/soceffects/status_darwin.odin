@@ -9,8 +9,8 @@ import transport "../transport"
 @(private)
 Progress :: struct {
 	out: Outcome,
-	claim, receipt: Record,
-	resolved: bool,
+	consumed, claim, receipt: Record,
+	resolved, reconcilable: bool,
 }
 
 status :: proc(ctx: ^Context, access: Access, id: Intent_ID,
@@ -43,13 +43,18 @@ reopen :: proc(ctx: ^Context, preview: ^Record) -> Progress {
 	if action_state != .Verified || !related(&consumed, &action) || action.parent != consumed.tag ||
 	   action.launch != consumed.launch || preview.phases == 0 || preview.phases > MAX_PHASES {return progress}
 
+	progress.consumed = consumed
 	parent := consumed.tag
 	for ordinal in u32(1) ..= u32(preview.phases) {
-		if !live(ctx) {return progress}
+		if !live(ctx) {
+			if progress.out.category == .Complete {progress.out.category = .Partial}
+			return progress
+		}
 		progress.out.phase = ordinal
 		progress.out.category = .Unknown
 		progress.out.durable = false
 		progress.claim, progress.receipt = {}, {}
+		progress.resolved, progress.reconcilable = false, false
 		claim, claim_state := record_read(ctx, record_leaf(id, .Claim, ordinal), .Claim)
 		if claim_state == .Missing {
 			if ordinal > 1 {progress.out.category = .Partial}
@@ -63,7 +68,15 @@ reopen :: proc(ctx: ^Context, preview: ^Record) -> Progress {
 		receipt, receipt_state := record_read(ctx, record_leaf(id, .Receipt, ordinal), .Receipt)
 		if receipt_state == .Invalid {return progress}
 		if receipt_state == .Verified {
-			if !matches_child(&claim, &receipt, claim.tag) {return progress}
+			if !matches_child(&claim, &receipt, claim.tag) ||
+			   (processing_chain(&claim) &&
+			    (receipt.category == .Pending && (!x_media_id(correlation(&receipt)) ||
+			     u64(receipt.acknowledged) != progress.out.acknowledged) ||
+			     receipt.category == .Complete && u64(receipt.acknowledged) < progress.out.acknowledged)) {return progress}
+			if processing_chain(&claim) && receipt.category == .Complete {
+				_, duplicate := record_read(ctx, record_leaf(id, .Resolution, ordinal), .Resolution)
+				if duplicate != .Missing {return progress}
+			}
 			progress.receipt = receipt
 			progress.out = receipt_progress(&receipt, progress.out)
 			if receipt.category == .Complete {
@@ -75,11 +88,21 @@ reopen :: proc(ctx: ^Context, preview: ^Record) -> Progress {
 			}
 		}
 		resolution, resolution_state := record_read(ctx, record_leaf(id, .Resolution, ordinal), .Resolution)
-		if resolution_state == .Verified && matches_child(&claim, &resolution, claim.tag) &&
-		   (resolution.category == .Unsent || resolution.category == .Complete) && resolution.evidence != {} {
+		if resolution_state == .Missing {
+			progress.reconcilable = true
+			return progress
+		}
+		if resolution_state == .Verified && resolution_matches(&claim, &receipt, &resolution) {
 			progress.resolved = true
 			progress.out = receipt_progress(&resolution, progress.out)
+			if resolution.category == .Complete && resolution_parent(&claim, &receipt) == receipt.tag {
+				parent = resolution.tag
+				continue
+			}
 			if resolution.category == .Complete && ordinal < u32(preview.phases) {progress.out.category = .Partial}
+		} else if processing_chain(&claim) {
+			progress.out.category = .Unknown
+			progress.out.durable = false
 		}
 		return progress
 	}
@@ -126,20 +149,23 @@ reconcile_locked :: proc(ctx: ^Context, auth: Authorization, preview: ^Record, w
                          match: Reconcile_Match, allocator: mem.Allocator) -> Outcome {
 	auth := auth
 	progress := reopen(ctx, preview)
-	if progress.claim.tag == {} || progress.resolved || progress.out.correlation_len == 0 ||
+	if !progress.reconcilable || progress.claim.tag == {} || progress.resolved || progress.out.correlation_len == 0 ||
+	   (processing_chain(preview) && (progress.out.category == .Pending ||
+	    auth.access.rights != preview.rights || auth.access.generation != preview.generation ||
+	    wire.method != .GET || wire.x_upload != .Invalid)) ||
 	   (progress.out.category != .Pending && progress.out.category != .Unknown && progress.out.category != .Unsent) {
 		return progress.out
 	}
 	correlation := string(progress.out.correlation[:progress.out.correlation_len])
 	if wire.correlation != correlation {return {category = .Denied}}
 	auth.phase = progress.out.phase
-	digest, canonical := wire_digest(wire)
-	if !canonical {return {category = .Invalid}}
+	if _, canonical := wire_digest(wire); !canonical {return {category = .Invalid}}
 	client: Session
 	defer transport.client_close(&client.client)
-	reply, failure, _ := exchange(ctx, auth, wire, digest, allocator, &client)
+	reply: Response
 	defer transport.response_destroy(&reply)
-	if failure.code != .None || !allowed(ctx, auth) || reply.status < 200 || reply.status >= 300 {
+	checked, read := check_exchange(ctx, auth, wire, allocator, &client, &reply)
+	if !read {
 		return progress.out
 	}
 	arena: mem.Dynamic_Arena
@@ -149,17 +175,10 @@ reconcile_locked :: proc(ctx: ^Context, auth: Authorization, preview: ^Record, w
 	if (verdict != .Effect && verdict != .No_Effect) || matched.evidence == {} ||
 	   matched.correlation != correlation || !safe_id(matched.correlation) {return progress.out}
 	matched.category = .Complete if verdict == .Effect else .Unsent
-	auth.purpose, auth.point = auth.point, .Publish
-	if !allowed(ctx, auth) {return {category = .Denied}}
-	record := child(&progress.claim, .Resolution, progress.out.phase, progress.claim.tag)
-	record.wire = progress.claim.wire
-	put_receipt(&record, matched)
-	authenticate(ctx, &record)
-	if !anchor(ctx, .Reconcile, &record) ||
-	   record_create(ctx, record_leaf(auth.intent, .Resolution, progress.out.phase), &record) != .Durable {
-		return progress.out
-	}
-	if !allowed(ctx, auth) {return {category = .Denied}}
+	if !processing_chain(preview) {checked = auth}
+	_, saved := write_resolution(ctx, checked, &progress.claim, &progress.receipt, matched)
+	if saved == .Denied {return {category = .Denied}}
+	if saved != .Complete {return progress.out}
 	return reopen(ctx, preview).out
 }
 

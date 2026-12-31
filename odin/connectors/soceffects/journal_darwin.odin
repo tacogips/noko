@@ -25,7 +25,7 @@ Record :: struct #packed {
 }
 
 @(private)
-Kind :: enum u8 {Invalid, Preview, Consumed, Action, Claim, Receipt, Resolution, Submission_Lock}
+Kind :: enum u8 {Invalid, Preview, Consumed, Action, Claim, Receipt, Resolution, Submission_Lock, Processing_Poll}
 
 @(private)
 Read_Record :: enum u8 {Missing, Invalid, Verified}
@@ -109,7 +109,8 @@ record_read :: proc(ctx: ^Context, leaf: Leaf, kind: Kind) -> (Record, Read_Reco
 	if fd < 0 {return {}, (.Missing if posix.errno() == .ENOENT else .Invalid)}
 	record: Record
 	read := store.read_open(fd, (cast(^[size_of(Record)]u8)&record)[:])
-	verified := read && record.magic == {'N', 'O', 'K', 'O', 'S', 'O', 'C', VERSION} &&
+	verified := read && (record.magic == journal_magic(VERSION) ||
+		(record.family == .X && processing_chain(&record))) &&
 		record.kind == kind && record.id != {} && record.plan != {} &&
 		record.correlation_len <= MAX_ID && safe_id(correlation(&record)) &&
 		equal_digest(record.tag, mac(&record, ctx.key))
@@ -126,7 +127,7 @@ journal_ready :: proc(ctx: ^Context) -> bool {
 
 @(private)
 related :: proc(a, b: ^Record) -> bool {
-	return a.id == b.id && a.family == b.family && a.operation == b.operation &&
+	return a.magic == b.magic && a.id == b.id && a.family == b.family && a.operation == b.operation &&
 		a.owner == b.owner && a.rights == b.rights && a.generation == b.generation &&
 		a.resource == b.resource && a.action == b.action && a.plan == b.plan && a.phases == b.phases &&
 		a.previous == b.previous && a.issued == b.issued && a.expires == b.expires && a.issued_tick == b.issued_tick
@@ -145,7 +146,7 @@ correlation :: proc(record: ^Record) -> string {
 @(private)
 child :: proc(base: ^Record, kind: Kind, ordinal: u32, parent: Digest) -> Record {
 	return {
-		kind = kind, id = base.id, previous = base.previous, family = base.family, operation = base.operation,
+		magic = base.magic, kind = kind, id = base.id, previous = base.previous, family = base.family, operation = base.operation,
 		owner = base.owner, rights = base.rights, generation = base.generation, resource = base.resource, action = base.action,
 		plan = base.plan, issued = base.issued, expires = base.expires, issued_tick = base.issued_tick, phases = base.phases,
 		launch = base.launch, ordinal = u32le(ordinal), parent = parent,
@@ -184,7 +185,7 @@ resource_leaf :: proc(record: ^Record) -> Leaf {
 
 @(private)
 authenticate :: proc(ctx: ^Context, record: ^Record) {
-	record.magic = {'N', 'O', 'K', 'O', 'S', 'O', 'C', VERSION}
+	if record.magic == {} {record.magic = journal_magic(VERSION)}
 	record.tag = mac(record, ctx.key)
 }
 
@@ -207,4 +208,17 @@ instagram_upload :: proc(access: Access) -> bool {
 @(private)
 claim_projection_required :: proc(access: Access) -> bool {
 	return meta_plan_apply(access) || instagram_upload(access)
+}
+
+@(private)
+PROCESSING_VERSION :: 2
+
+@(private)
+journal_magic :: proc(version: u8) -> [8]u8 {
+	return {'N', 'O', 'K', 'O', 'S', 'O', 'C', version}
+}
+
+@(private)
+processing_chain :: proc(record: ^Record) -> bool {
+	return record.magic == journal_magic(PROCESSING_VERSION)
 }

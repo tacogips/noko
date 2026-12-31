@@ -11,10 +11,10 @@ import store "../intentstore"
 plan_digest :: proc(plan: ^Plan) -> (Digest, bool) {
 	if plan == nil || !valid_access(plan.access) || plan.resource == {} || plan.action == {} ||
 	   plan.operands == {} || len(plan.phases) < 1 || len(plan.phases) > MAX_PHASES || len(plan.files) > MAX_FILE_REFS ||
-	   plan.materialize == nil || plan.match == nil {return {}, false}
+	   plan.match == nil || !processing_plan_valid(plan) {return {}, false}
 	h: hash.Context
 	hash.init(&h, .SHA256)
-	text_frame(&h, "noko.social.plan.v1")
+	text_frame(&h, "noko.social.plan.v2" if len(plan.processing) != 0 else "noko.social.plan.v1")
 	number_frame(&h, u64(plan.access.family))
 	number_frame(&h, u64(plan.access.operation))
 	frame(&h, plan.access.owner[:])
@@ -48,6 +48,17 @@ plan_digest :: proc(plan: ^Plan) -> (Digest, bool) {
 		frame(&h, file.digest[:])
 		frame(&h, file.identity[:])
 	}
+	if len(plan.processing) != 0 {number_frame(&h, u64(plan.check_delay != nil))}
+	for &step in plan.processing {
+		number_frame(&h, u64(step.ordinal))
+		frame(&h, step.status.owner[:])
+		frame(&h, step.status.rights[:])
+		frame(&h, step.status.generation[:])
+		text_frame(&h, step.authority)
+		number_frame(&h, u64(step.polls))
+		number_frame(&h, u64(step.initial_delay))
+		number_frame(&h, u64(step.max_delay))
+	}
 	return finish(&h), true
 }
 
@@ -78,6 +89,7 @@ issue :: proc(ctx: ^Context, plan: ^Plan) -> (Approval, Category) {
 		generation = plan.access.generation, resource = plan.resource, action = plan.action, plan = digest,
 		issued = i64le(issued), expires = i64le(expiry), issued_tick = i64le(time.tick_now()._nsec), phases = u32le(len(plan.phases)),
 	}
+	if len(plan.processing) != 0 {record.magic = journal_magic(PROCESSING_VERSION)}
 	if record_create(ctx, record_leaf(id, .Preview), &record) != .Durable {return {}, .Unsent}
 	return {id, record.tag, issued, expiry}, .Complete
 }

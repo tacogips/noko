@@ -45,11 +45,12 @@ Authorization :: struct {
 	http_authority, http_target, file_path: string,
 	method: Method,
 	wire: Digest,
+	x_upload: X_Upload, // dedicated OAuth1 audience and phase
 }
 
 Fault :: enum u8 {
 	Before_Consume, After_Consume, After_Action_Claim, After_Phase_Claim, Before_Wire,
-	After_Wire, Before_Receipt, After_Receipt,
+	After_Wire, Before_Receipt, After_Receipt, Before_Resolution, After_Resolution,
 }
 
 // All callbacks are foreground and borrowed until the entry point returns.
@@ -93,6 +94,7 @@ Wire :: struct {
 	limits: Wire_Limits,
 	streamed: bool, // body goes only to a bounded foreground stream callback
 	transient_attempts: u8, // reviewed per-family attempts, 0 selects 1
+	x_upload: X_Upload, // zero for ordinary API wires
 }
 
 Mode :: enum u8 {Invalid, Exact, From_Predecessor}
@@ -117,6 +119,12 @@ Plan :: struct {
 	user: rawptr,
 	materialize: Materialize,
 	match: Match,
+	// X attached publication opts into the authenticated resolution chain.
+	materialize_prefix: Materialize_Prefix,
+	processing: []Processing_Step, // ordered by ordinal, one per attachment
+	build_check: Build_Processing,
+	match_check: Match_Processing,
+	check_delay: Check_Delay, // optional bounded delay from the first Pending reply
 }
 
 Approval :: struct {
@@ -142,6 +150,7 @@ Outcome :: struct {
 	acknowledged: u64,
 	continuation: [MAX_CONTINUATION]u8,
 	continuation_len: u16,
+	poll_after: time.Duration, // live Pending reply only
 	written: int, // bytes rendered in the caller's output buffer
 	durable: bool,
 }
@@ -151,6 +160,33 @@ Outcome :: struct {
 // plan and predecessor. Returned borrows last through the exchange.
 Materialize :: #type proc(user: rawptr, phase: u32, recipe: Phase, predecessor: ^Outcome,
 	allocator: mem.Allocator) -> (Wire, bool)
+
+// Compact, authenticated outcomes in original phase order. The slice and all
+// derived borrows expire with the synchronous materializer.
+Phase_Result :: struct {
+	correlation: [MAX_ID]u8,
+	correlation_len: u16,
+	evidence: Digest,
+	acknowledged: u64,
+}
+
+Materialize_Prefix :: #type proc(user: rawptr, phase: u32, recipe: Phase,
+	prefix: []Phase_Result, allocator: mem.Allocator) -> (Wire, bool)
+
+Processing_Step :: struct {
+	ordinal: u32,
+	status: Access, // separately bound media.status access with the same plan generation
+	authority: string,
+	polls: u8,
+	initial_delay, max_delay: time.Duration,
+}
+
+Check_Delay :: #type proc(user: rawptr, ordinal: u32, response: ^Response) -> time.Duration
+
+Build_Processing :: #type proc(user: rawptr, step: Processing_Step, media_id: string,
+	allocator: mem.Allocator) -> (Wire, bool)
+Match_Processing :: #type proc(user: rawptr, pending: ^Outcome, response: ^Response,
+	allocator: mem.Allocator) -> (Verified_Verdict, Receipt, time.Duration)
 
 // Decode success or documented rejection and independently match the allowed
 // reply, target, accepted prefix and correlation. No match means Unknown.

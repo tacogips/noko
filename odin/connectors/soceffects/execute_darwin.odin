@@ -23,6 +23,9 @@ execute :: proc(ctx: ^Context, plan: ^Plan, approval: Approval, launch: Digest,
 	defer delete(phases, allocator)
 	copy(phases, plan.phases)
 	staged.phases = phases
+	steps: [4]Processing_Step
+	if len(plan.processing) > len(steps) {return show(out, {category = .Invalid})}
+	staged.processing = steps[:copy(steps[:], plan.processing)]
 	refs: [MAX_FILE_REFS]File_Ref
 	pinned: [MAX_FILE_REFS]^Checked_File
 	staged.files = refs[:copy(refs[:], plan.files)]
@@ -58,6 +61,13 @@ submission_lock :: proc(ctx: ^Context, id: Intent_ID) -> posix.FD {
 execute_locked :: proc(ctx: ^Context, plan: ^Plan, preview: ^Record, auth: Authorization,
                        allocator: mem.Allocator) -> Outcome {
 	auth := auth
+	prior: []Phase_Result
+	if processing_chain(preview) {
+		results, err := make([]Phase_Result, len(plan.phases), allocator)
+		if err != nil {return {category = .Unsent, intent = preview.id}}
+		prior = results
+	}
+	defer delete(prior, allocator)
 	if !files_ready(ctx, plan, auth) || !fresh(ctx, preview) || !cut(ctx, .Before_Consume, 0) {return {category = .Unsent, intent = preview.id}}
 	consumed := child(preview, .Consumed, 0, preview.tag)
 	consumed.launch = auth.launch
@@ -75,9 +85,15 @@ execute_locked :: proc(ctx: ^Context, plan: ^Plan, preview: ^Record, auth: Autho
 			progress.category = .Unsent if index == 0 else .Partial
 			return progress
 		}
-		next, tag := execute_phase(ctx, plan, recipe, auth, &consumed, parent, &progress, allocator)
+		ordered: []Phase_Result
+		if prior != nil {ordered = prior[:index]}
+		next, tag := execute_phase(ctx, plan, recipe, auth, &consumed, parent, &progress, ordered, allocator)
 		progress = next
 		if progress.category != .Complete || !progress.durable {return progress}
+		if tag == {} {progress.category = .Unknown; return progress}
+		if prior != nil {
+			prior[index] = {progress.correlation, progress.correlation_len, progress.evidence, progress.acknowledged}
+		}
 		parent = tag
 	}
 	return progress
@@ -86,7 +102,7 @@ execute_locked :: proc(ctx: ^Context, plan: ^Plan, preview: ^Record, auth: Autho
 @(private)
 execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authorization,
                       consumed: ^Record, previous: Digest, prefix: ^Outcome,
-                      allocator: mem.Allocator) -> (Outcome, Digest) {
+                      ordered: []Phase_Result, allocator: mem.Allocator) -> (Outcome, Digest) {
 	progress := prefix^
 	progress.phase = auth.phase
 	progress.durable = false
@@ -96,8 +112,17 @@ execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authoriza
 	mem.dynamic_arena_init(&arena, allocator, allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	scratch := mem.dynamic_arena_allocator(&arena)
-	wire, built := plan.materialize(plan.user, auth.phase, recipe, prefix, scratch)
-	if !built || !host_allowed(auth.access.family, wire.authority) ||
+	wire: Wire
+	built: bool
+	if processing_chain(consumed) {
+		wire, built = plan.materialize_prefix(plan.user, auth.phase, recipe, ordered, scratch)
+	} else {
+		wire, built = plan.materialize(plan.user, auth.phase, recipe, prefix, scratch)
+	}
+	if !built || !wire_host_allowed(auth.access.family, &wire) ||
+	   (wire.x_upload != .Invalid && (!processing_chain(consumed) ||
+	    auth.access.operation < 18 || auth.access.operation > 20 || wire.x_upload == .Status ||
+	    auth.phase == u32(len(plan.phases)))) ||
 	   (recipe.inspect && (!read_method(wire.method) || wire.file != nil)) ||
 	   (!recipe.inspect && (wire.method == .GET || wire.method == .HEAD ||
 	    (wire.credential == nil && wire.sealed_target == nil))) {return progress, {}}
@@ -106,7 +131,7 @@ execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authoriza
 	   (wire.file != nil && !plan_file(plan, wire.file)) {return progress, {}}
 	auth := auth
 	auth.http_authority, auth.http_target = wire.authority, wire.target
-	auth.method, auth.wire = wire.method, wire_seal
+	auth.method, auth.wire, auth.x_upload = wire.method, wire_seal, wire.x_upload
 	if wire.file != nil {auth.file_path = wire.file.path}
 	if recipe.inspect {auth.point = .Read}
 	if !allowed(ctx, auth) || (auth.phase == 1 && !fresh(ctx, consumed)) {return progress, {}}
@@ -143,6 +168,16 @@ execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authoriza
 		matched := plan.match(plan.user, auth.phase, recipe, &wire, &reply, scratch)
 		if valid_match(matched, wire.correlation, reply.status) {result = matched}
 	}
+	if processing_chain(consumed) && result.category == .Pending {
+		step, opted := processing_step(plan, auth.phase)
+		if !opted || !x_media_id(result.correlation) || step.authority != wire.authority ||
+		   (wire.x_upload != .Invalid && wire.x_upload != .Finalize) ||
+		   result.acknowledged > prefix.acknowledged {
+			result = {category = .Unknown, correlation = wire.correlation}
+		} else {
+			result.acknowledged = prefix.acknowledged
+		}
+	}
 	if result.acknowledged < prefix.acknowledged && result.category == .Complete {
 		result = {category = .Unknown, correlation = wire.correlation}
 	}
@@ -165,6 +200,10 @@ execute_phase :: proc(ctx: ^Context, plan: ^Plan, recipe: Phase, auth: Authoriza
 	if progress.acknowledged < prefix.acknowledged {progress.acknowledged = prefix.acknowledged}
 	if !allowed(ctx, auth) {
 		return {category = .Denied, intent = progress.intent, phase = progress.phase}, {}
+	}
+	if processing_chain(consumed) && progress.category == .Pending && plan.access.operation != 54 {
+		if plan.check_delay != nil {progress.poll_after = plan.check_delay(plan.user, auth.phase, &reply)}
+		return processing_check(ctx, plan, auth.phase, consumed, &claim, &record, progress, allocator)
 	}
 	return progress, record.tag
 }

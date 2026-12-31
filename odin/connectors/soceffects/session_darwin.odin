@@ -32,18 +32,19 @@ Send_Gate :: struct {
 	digest: Digest,
 	entered: bool,
 	freshness: ^Record,
+	paired: ^Authorization,
 }
 
 @(private)
 ongoing :: proc(user: rawptr) -> bool {
 	g := cast(^Send_Gate)user
-	return allowed(g.ctx, g.auth)
+	return allowed(g.ctx, g.auth) && (g.paired == nil || allowed(g.ctx, g.paired^))
 }
 
 @(private)
 first_write :: proc(user: rawptr) -> bool {
 	g := cast(^Send_Gate)user
-	if g.entered || !allowed(g.ctx, g.auth) || (g.freshness != nil && !fresh(g.ctx, g.freshness)) {return false}
+	if g.entered || !ongoing(g) || (g.freshness != nil && !fresh(g.ctx, g.freshness)) {return false}
 	if g.wire.file != nil && !file_current(g.wire.file) {return false}
 	sealed, valid := wire_digest(g.wire)
 	if !valid || sealed != g.digest {return false}
@@ -59,14 +60,20 @@ Session :: struct {
 
 @(private)
 exchange :: proc(ctx: ^Context, auth: Authorization, wire: ^Wire, digest: Digest,
-                 allocator: mem.Allocator, session: ^Session, freshness: ^Record = nil, stream: http.Stream_Proc = nil, stream_user: rawptr = nil) -> (Response, transport.Failure, bool) {
+                 allocator: mem.Allocator, session: ^Session, freshness: ^Record = nil, stream: http.Stream_Proc = nil, stream_user: rawptr = nil,
+                 paired: ^Authorization = nil) -> (Response, transport.Failure, bool) {
 	if wire.streamed != (stream != nil) {return {}, {code = .Invalid_Request}, false}
-	if !host_allowed(auth.access.family, wire.authority) {return {}, {code = .Host_Refused}, false}
+	if !wire_host_allowed(auth.access.family, wire) ||
+	   (wire.x_upload == .Status && (auth.point != .Reconcile || auth.access.operation != 78)) ||
+	   (wire.x_upload != .Invalid && wire.x_upload != .Status &&
+	    (auth.point != .Apply || auth.access.operation < 18 || auth.access.operation > 20)) {
+		return {}, {code = .Host_Refused}, false
+	}
 	auth := auth
 	auth.http_authority, auth.http_target = wire.authority, wire.target
-	auth.method, auth.wire = wire.method, digest
+	auth.method, auth.wire, auth.x_upload = wire.method, digest, wire.x_upload
 	if wire.file != nil {auth.file_path = wire.file.path}
-	if !allowed(ctx, auth) {return {}, {code = .Cancelled}, false}
+	if !allowed(ctx, auth) || (paired != nil && !allowed(ctx, paired^)) {return {}, {code = .Cancelled}, false}
 	session.hosts[0] = wire.authority
 	if e := transport.client_open(&session.client, {hosts = session.hosts[:], test = ctx.test_transport}, allocator); e != .None {
 		return {}, {code = e}, false
@@ -103,7 +110,7 @@ exchange :: proc(ctx: ^Context, auth: Authorization, wire: ^Wire, digest: Digest
 	}
 	if limits.total == 0 {limits.total = transport.default_limits().total}
 	limits.total = min(limits.total, left)
-	gate := Send_Gate{ctx = ctx, auth = auth, wire = wire, digest = digest, freshness = freshness}
+	gate := Send_Gate{ctx = ctx, auth = auth, wire = wire, digest = digest, freshness = freshness, paired = paired}
 	gate.auth.purpose = auth.point
 	gate.auth.point = .Before_Send
 	request := transport.Request{
