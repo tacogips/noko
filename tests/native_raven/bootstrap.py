@@ -789,9 +789,15 @@ assert not (blocked / '.raven').is_symlink()
         env["RAVEN_TOOL_LEAN"] = str(lean)
         self.command("git", "init", "-q", env=env)
         (self.project / "Good.lean").write_text("theorem t : True := trivial\n")
+        # The private project starts with no store. Inspect the warm listing
+        # without executing the proof again, including in a fresh CI job.
+        listing_env = dict(env, RAVEN_VERIFY_FRESH="0")
         expected = ["proof        Good.lean", "raven verify: 1 part, 0 skipped, 0 unresolved"]
-        listed = self.command(installed, "verify", "--list", env=env, log=True)
-        self.assertEqual(listed.stdout.splitlines(), expected)
+        cold = ["would run    proof Good.lean: no stored pass for these inputs",
+                "raven verify: 1 would run, 0 would be reused"]
+        warm = ["would reuse  proof Good.lean", "raven verify: 0 would run, 1 would be reused"]
+        listed = self.command(installed, "verify", "--list", env=listing_env, log=True)
+        self.assertEqual(listed.stdout.splitlines(), expected + cold)
         for name in (".raven", "_apalache-out"):
             self.assertFalse(os.path.lexists(self.project / name))
         self.assertFalse(Path(env["RAVEN_BUILD_ROOT"]).exists())
@@ -803,15 +809,16 @@ assert not (blocked / '.raven').is_symlink()
 
         (self.project / "Lost.lean").write_text("import Nowhere\ntheorem t : True := trivial\n")
         unresolved = "unresolved   Lost.lean: no directory resolves all its imports"
-        listed = self.command(installed, "verify", "--list", env=env, code=1, log=True)
+        listed = self.command(installed, "verify", "--list", env=listing_env, code=1, log=True)
         self.assertEqual(listed.stdout.splitlines(), [
-            expected[0], unresolved, "raven verify: 1 part, 0 skipped, 1 unresolved",
+            expected[0], unresolved, "raven verify: 1 part, 0 skipped, 1 unresolved", *warm,
         ])
-        selected = self.command(installed, "verify", "--list", "Good.lean", env=env, log=True)
-        self.assertEqual(selected.stdout.splitlines(), expected)
+        selected = self.command(installed, "verify", "--list", "Good.lean", env=listing_env, log=True)
+        self.assertEqual(selected.stdout.splitlines(), expected + warm)
         refused = self.command(active, "verify", "--jobs", "1", "Lost.lean", env=env, code=1, log=True)
         self.assertEqual(refused.stdout.splitlines(), [
             unresolved, "raven verify: 0 parts, 0 skipped, 1 unresolved",
+            "raven verify: 0 ran, 0 reused",
         ])
         self.assertIn("nothing to verify under Lost.lean", refused.stderr)
 
@@ -850,16 +857,24 @@ assert not (blocked / '.raven').is_symlink()
             f"raven: raven.json: {trace}: traces names no replay program: {replay}",
         ])
 
-        config["replays"] = {replay: {"models": [model]}}
+        # The replay reads only its ITF argv. The inventory must account
+        # for both the generated traces and the checked-in example.
+        config["replays"] = {replay: {"models": [model], "inputs": []}}
         config_path.write_text(json.dumps(config))
         simulation_note = 'note: 1 model was simulated only; "verify" in raven.json adds a model checker'
-        listed = self.command(installed, "verify", "--list", trace, replay, env=env, log=True)
+        listed = self.command(installed, "verify", "--list", trace, replay,
+                              env=dict(env, RAVEN_VERIFY_FRESH="0"), log=True)
         self.assertEqual(listed.stdout.splitlines(), [
             f"build        {replay}",
             f"model        {model} (simulate 1000x40, 10 runs)",
             f"replay       {replay} ({model})",
             f"replay       {replay} (1 checked-in trace)",
             "raven verify: 4 parts, 0 skipped, 0 unresolved",
+            f"would run    build {replay}: no stored pass for these inputs",
+            f"would run    model {model}: no stored pass for these inputs",
+            f"would run    replay {replay} ({model}): no stored pass for these inputs",
+            f"would run    replay {replay} (1 checked-in trace): no stored pass for these inputs",
+            "raven verify: 4 would run, 0 would be reused",
             simulation_note,
         ])
         for path in (self.project / ".raven", self.project / "_apalache-out",
@@ -870,22 +885,29 @@ assert not (blocked / '.raven').is_symlink()
         for part in (f"build {replay}", f"model {model}", f"replay {replay} ({model})",
                      f"replay {replay} (1 checked-in trace)"):
             self.assertRegex(checked.stdout, rf"(?m)^ok +{re.escape(part)} \(\d+(?:\.\d+)? s\)$")
-        self.assertEqual(checked.stdout.splitlines()[-2:], [
+        self.assertEqual(checked.stdout.splitlines()[-3:], [
             "raven verify: 4 passed, 0 failed, 0 blocked, 0 unresolved, 0 skipped",
+            "raven verify: 4 ran, 0 reused",
             simulation_note,
         ])
 
     def test_noko_project_inventory_refuses_unresolved_sources(self):
-        self.assertFalse(os.path.lexists(ROOT / "raven.json"))
+        # Keep the four unconfigured failure cases even once the checkout
+        # has explicit routes. Use the original unresolved layout, including
+        # a Lean oracle outside its import root.
         env = dict(self.env)
         env.pop("NOKO_RAVEN_DIR", None)
-        placement = os.environ.get("RAVEN_BUILD_ROOT")
-        if placement is None:
-            env.pop("RAVEN_BUILD_ROOT")
-        else:
-            env["RAVEN_BUILD_ROOT"] = placement
-        listed = self.command(ROOT / ".raven/raven", "verify", "--list", cwd=ROOT, env=env,
-                              code=1, log=True)
+        self.command("git", "init", "-q", env=env)
+        for name in ("odin/eventquery/graphql_events.qnt", "odin/agentquota/tests/expiry.itf.json",
+                     "odin/agentquota/tests/Admission.lean"):
+            source = name.replace("tests/Admission.lean", "proofs/Vectors/Admission.lean")
+            target = self.project / name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(ROOT / source, target)
+        for name in ("odin/catalog/replay", "odin/agentquota/proofs"):
+            shutil.copytree(ROOT / name, self.project / name)
+        self.assertFalse(os.path.lexists(self.project / "raven.json"))
+        listed = self.command(ROOT / ".raven/raven", "verify", "--list", env=env, code=1, log=True)
         self.assertRegex(listed.stdout, r"(?m)^raven verify: [1-9]\d* parts?, \d+ skipped, [1-9]\d* unresolved$")
         for finding in (
             "odin/eventquery/graphql_events.qnt: has init and step but no invariant safe. "
