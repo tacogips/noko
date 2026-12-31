@@ -290,7 +290,7 @@ theorem modulo_choice_exact (i : Fin 3) :
     ((rawSource i).index : Int) = (i.val : Int) % 2 := by
   obtain ⟨n, hn⟩ := i
   have h : n = 0 ∨ n = 1 ∨ n = 2 := by omega
-  rcases h with rfl | rfl | rfl <;> exact ⟨rfl, rfl⟩
+  rcases h with rfl | rfl | rfl <;> simp [bit, rawSource, parity, Source.index] <;> decide
 
 def choose (r : Raw) : Input :=
   match r.selector.val with
@@ -827,8 +827,7 @@ private theorem cleanFrame {b : Book} (f : Frame true b) (off : b.sh.on = false)
 
 private theorem advance_ready (s : Snapshot) (a : Input) (ready : s.book.pending = false) :
     advance s a = readyAdvance s a := by
-  unfold advance
-  rw [ready]
+  simp only [advance, ready, Bool.false_eq_true, ite_false]
 
 private theorem query_unblocked (s : Snapshot) (pinned : Bool) (scope : Key)
     (openRead : ¬ (pinned && decide (s.book.pin = 0)) = true) :
@@ -837,14 +836,15 @@ private theorem query_unblocked (s : Snapshot) (pinned : Bool) (scope : Key)
       let verdict := readVerdict h s.w (wantOf scope)
       if verdict ≠ .allow then keep s verdict
       else ⟨⟨s, hits s.w h scope⟩, .ok⟩ := by
-  rw [doQuery, if_neg openRead]
+  simp only [doQuery, openRead, ite_false]
 
 private theorem query_book (s : Snapshot) (pinned : Bool) (scope : Key) :
     (doQuery s pinned scope).state.snap.book = s.book := by
   by_cases blocked : (pinned && decide (s.book.pin = 0)) = true
-  · rw [doQuery, if_pos blocked]
-  · simp only [query_unblocked s pinned scope blocked]
-    split <;> rfl
+  · simp only [doQuery, blocked, ite_true, keep]
+  · cases pinned <;>
+      simp only [query_unblocked s _ scope blocked, Bool.false_eq_true, ite_false, eq_self, ite_true] <;>
+      split <;> rfl
 
 theorem frame_advance (s : Snapshot) (a : Input) (f : Frame true s.book) :
     Frame true (advance s a).state.snap.book := by
@@ -854,7 +854,7 @@ theorem frame_advance (s : Snapshot) (a : Input) (f : Frame true s.book) :
     case rollback =>
       split <;> exact f
     case capture sync =>
-      unfold doCapture
+      simp only [doCapture]
       split
       · exact f
       · split
@@ -987,13 +987,15 @@ private theorem hits_eligible {w : World} {h : Head} {scope : Key} {id : Int}
 private theorem query_visible (s : Snapshot) (pinned : Bool) (scope : Key) :
     Visible (doQuery s pinned scope).state (.query pinned scope) (doQuery s pinned scope).status := by
   by_cases blocked : (pinned && decide (s.book.pin = 0)) = true
-  · rw [doQuery, if_pos blocked]
+  · simp only [doQuery, blocked, ite_true]
     exact visible_empty _ _ _ rfl
-  · simp only [query_unblocked s pinned scope blocked]
-    split
-    · exact visible_empty _ _ _ rfl
-    · exact ⟨fun h => False.elim (h rfl), fun _ => trivial, fun _ h => hits_eligible h,
-        fun _ h => by rcases h with h | h <;> cases h⟩
+  · cases pinned <;>
+      simp only [query_unblocked s _ scope blocked, Bool.false_eq_true, ite_false, eq_self, ite_true]
+    all_goals
+      split
+      · exact visible_empty _ _ _ rfl
+      · exact ⟨fun h => False.elim (h rfl), fun _ => trivial, fun _ h => hits_eligible h,
+          fun _ h => by rcases h with h | h <;> cases h⟩
 
 theorem visible_advance (s : Snapshot) (a : Input) :
     Visible (advance s a).state a (advance s a).status := by
