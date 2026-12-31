@@ -126,22 +126,25 @@ body_fields :: proc(out: ^Buffer, o: ^spec.Operands, fields: [][2]string) {
 }
 
 @(private)
-encode_body :: proc(out, target: ^Buffer, o: ^spec.Operands, allocator: mem.Allocator) -> bool {
+encode_body :: proc(out, target: ^Buffer, o: ^spec.Operands, media_ids: []string, allocator: mem.Allocator) -> bool {
 	#partial switch o.id {
-	case .create_post, .create_direct_message, .create_direct_message_in_conversation:
-		body_fields(out, o, {{ "text", "text" }})
-	case .reply_to_post, .quote_post:
-		put(out, "{\"text\":")
-		quoted(out, param_text(o, "text"))
+	case .create_post, .reply_to_post, .quote_post:
+		put(out, "{")
+		property(out, "text", spec.value(o, "text"))
 		if o.id == .reply_to_post {
 			put(out, ",\"reply\":{\"in_reply_to_tweet_id\":")
 			quoted(out, param_text(o, "replyToPostId"))
 			put(out, "}")
-		} else {
-			put(out, ",\"quote_tweet_id\":")
-			quoted(out, param_text(o, "quotedPostId"))
+		}
+		if o.id == .quote_post {property(out, "quote_tweet_id", spec.value(o, "quotedPostId"))}
+		if len(media_ids) != 0 {
+			put(out, ",\"media\":{\"media_ids\":")
+			write_value(out, media_ids)
+			put(out, "}")
 		}
 		put(out, "}")
+	case .create_direct_message, .create_direct_message_in_conversation:
+		dm_body(out, o, media_ids)
 	case .repost_post, .bookmark_post, .like_post:
 		body_fields(out, o, {{"postId", "tweet_id"}})
 	case .follow_user, .mute_user:
@@ -162,10 +165,7 @@ encode_body :: proc(out, target: ^Buffer, o: ^spec.Operands, allocator: mem.Allo
 		put(out, "{\"conversation_type\":\"Group\",\"participant_ids\":")
 		write_value(out, spec.value(o, "participantIds"))
 		put(out, ",\"message\":")
-		group := buffer_start(spec.MAX_DOCUMENT, allocator)
-		body_fields(&group, o, {{"text", "text"}})
-		if group.failed {return false}
-		put(out, buffer_text(&group))
+		dm_body(out, o, media_ids)
 		put(out, "}")
 	case .publish_article:
 		put(out, "{}")
@@ -213,12 +213,21 @@ encode_body :: proc(out, target: ^Buffer, o: ^spec.Operands, allocator: mem.Allo
 	return !out.failed && !target.failed
 }
 
-// Build one concrete request in a caller-owned arena. Media phases and
-// multi-request reads use their own preparers. No lease is retained here.
+// Build one concrete request in a caller-owned arena. Protected inputs
+// and the final phase of an attachment plan have dedicated preparers.
 build_wire :: proc(input: spec.Operands, authority, actor: string, allocator: mem.Allocator) -> (soc.Wire, bool) {
+	if spec.get(input.id).effect == .Write {
+		return publish_wire(input, authority, actor, nil, allocator)
+	}
+	if !spec.single_request(input.id) || spec.validate(input.id, input) != .Valid {return {}, false}
+	return build_exact_wire(input, authority, actor, nil, allocator)
+}
+
+@(private)
+build_exact_wire :: proc(input: spec.Operands, authority, actor: string, media_ids: []string,
+                         allocator: mem.Allocator) -> (soc.Wire, bool) {
 	row := spec.get(input.id)
-	if !spec.single_request(row.id) || spec.validate(row.id, input) != .Valid ||
-	   (authority != spec.ORIGIN && authority != spec.LEGACY_ORIGIN) ||
+	if (authority != spec.ORIGIN && authority != spec.LEGACY_ORIGIN) ||
 	   (spec.actor_required(row.id) && !spec.digits(actor, 19)) {return {}, false}
 	o := input
 	target := buffer_start(soc.MAX_TARGET, allocator)
@@ -232,11 +241,21 @@ build_wire :: proc(input: spec.Operands, authority, actor: string, allocator: me
 	case .DELETE: method = .DELETE
 	case .None: return {}, false
 	}
-	if row.effect == .Write && !encode_body(&body, &target, &o, allocator) {return {}, false}
+	if row.effect == .Write && !encode_body(&body, &target, &o, media_ids, allocator) {return {}, false}
 	if body.failed || target.failed {return {}, false}
 	wire := soc.Wire{method = method, authority = authority, target = buffer_text(&target),
 		body = transmute([]u8)buffer_text(&body), limits = transport.default_limits()}
 	if len(wire.body) != 0 {wire.headers = JSON_HEADERS[:]}
 	if o.id == .search_posts {wire.limits.body = 8 * 1024 * 1024; wire.limits.error_body = 16 * 1024}
+	if writer_openapi(o.id) {
+		bound: bool
+		wire.correlation, bound = write_wire_correlation(&o, allocator)
+		if !bound {return {}, false}
+	}
+	if writer_openapi(o.id) || writer_dm(o.id) ||
+	   row.effect == .Write && (o.projection.fields != nil || o.attachments != nil) {
+		wire.limits.body = WRITER_REPLY_BYTES
+		wire.limits.error_body = 16 * 1024
+	}
 	return wire, true
 }

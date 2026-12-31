@@ -1,6 +1,6 @@
 package x
 
-import "core:crypto/hash"
+import "core:strconv"
 import "core:mem"
 import soc "../soceffects"
 import "spec"
@@ -32,7 +32,6 @@ relationship :: proc(id: spec.ID) -> (output, provider, argument: string, desire
 	case .add_list_member, .remove_list_member: return "isMember", "is_member", "userId", id == .add_list_member, true
 	case .follow_list, .unfollow_list: return "following", "following", "listId", id == .follow_list, true
 	case .pin_list, .unpin_list: return "pinned", "pinned", "listId", id == .pin_list, true
-	case .delete_direct_message: return "deleted", "deleted", "eventId", true, true
 	}
 	return "", "", "", false, false
 }
@@ -138,18 +137,37 @@ rule_projection :: proc(out: ^Buffer, root: soc.JSON_Node, field: string) -> boo
 
 @(private)
 match_write :: proc(input: spec.Operands, response: ^soc.Response, allocator: mem.Allocator) -> (soc.Receipt, string) {
+	return match_write_reply(input, response, {}, allocator)
+}
+
+@(private)
+match_classic_write :: proc(input: spec.Operands, response: ^soc.Response, reply: Write_Reply_Context,
+                            allocator: mem.Allocator) -> (soc.Receipt, string) {
 	o := input
 	root, ok := reply_object(response, allocator)
-	if !ok {return {}, ""}
+	if !ok || len(reply.forbidden) != 0 && protected_echo(root, reply.forbidden) {return {}, ""}
 	data, _ := soc.json_member(root, "data")
 	rules := o.id == .update_stream_rules
 	if !rules && (provider_errors(root) || data.kind != .Object) {return {}, ""}
 	category: soc.Category = .Complete
 	correlation: string
 	operation_flag, provider_flag, arg, desired, expects_flag := relationship(o.id)
-	if expects_flag {
+	if o.id == .delete_direct_message {
+		valid: bool
+		correlation, valid = dm_delete(&o, data)
+		if !valid {return {}, ""}
+		operation_flag, desired = "deleted", true
+	} else if dm_result(o.id) {
+		valid: bool
+		correlation, valid = dm_create(&o, data, reply.actor)
+		if !valid {return {}, ""}
+	} else if expects_flag {
 		flag, exists := soc.json_member(data, provider_flag)
-		if !exists && provider_flag != operation_flag {flag, exists = soc.json_member(data, operation_flag)}
+		if provider_flag != operation_flag {
+			alias, has_alias := soc.json_member(data, operation_flag)
+			if has_alias && (alias.kind != .Bool || alias.flag != desired) {return {}, ""}
+			if !exists {flag, exists = alias, has_alias}
+		}
 		if !exists || flag.kind != .Bool || flag.flag != desired {return {}, ""}
 		correlation = param_text(&o, arg)
 		id, has_id := soc.json_member(data, "id")
@@ -158,7 +176,6 @@ match_write :: proc(input: spec.Operands, response: ^soc.Response, allocator: me
 		source := "id"
 		if o.id == .publish_article {source = "post_id"}
 		id, valid := member_kind(data, source, .String)
-		if !valid && dm_result(o.id) {id, valid = member_kind(data, "dm_event_id", .String)}
 		if !valid || !spec.path_component(id.text) {return {}, ""}
 		correlation = id.text
 		#partial switch o.id {
@@ -172,18 +189,22 @@ match_write :: proc(input: spec.Operands, response: ^soc.Response, allocator: me
 	} else {
 		meta, valid := member_kind(root, "meta", .Object)
 		_, has_summary := member_kind(meta, "summary", .Object)
-		if !valid || !has_summary {return {}, ""}
+		if !valid || !has_summary || !rule_result_valid(root, meta) {return {}, ""}
 		if provider_errors(root) {category = .Partial}
 	}
 	out := buffer_start(spec.MAX_JSON_BYTES, allocator)
-	put(&out, "{")
-	for field, i in o.select_fields.fields[:o.select_fields.count] {
+	write_graph_reply_start(&out, &o)
+	picks, count := write_picks(&o)
+	for pick, i in picks[:count] {
 		if i != 0 {put(&out, ",")}
-		quoted(&out, field)
+		field := pick.field
+		quoted(&out, pick.key)
 		put(&out, ":")
 		switch {
 		case rules:
-			if !rule_projection(&out, root, field) {return {}, ""}
+			if pick.index != 0 {
+				if !write_rule_selected(&out, root, field, o.projection, pick.index) {return {}, ""}
+			} else if !rule_projection(&out, root, field) {return {}, ""}
 		case dm_result(o.id):
 			if !dm_field(data, field, correlation, &out) {return {}, ""}
 		case field == operation_flag: write_value(&out, desired)
@@ -194,9 +215,31 @@ match_write :: proc(input: spec.Operands, response: ^soc.Response, allocator: me
 			write_node(&out, value)
 		}
 	}
-	put(&out, "}")
+	write_graph_reply_end(&out, &o)
 	if out.failed {return {}, ""}
-	evidence: soc.Digest
-	hash.hash_bytes_to_buffer(.SHA256, response.body, evidence[:])
+	evidence := writer_evidence(response.body)
 	return {category = category, correlation = correlation, evidence = evidence}, buffer_text(&out)
+}
+
+@(private)
+rule_result_valid :: proc(root, meta: soc.JSON_Node) -> bool {
+	rules, _ := soc.json_member(root, "data")
+	if rules.kind != .Null && rules.kind != .Array {return false}
+	for rule in rules.items {
+		id, has_id := member_kind(rule, "id", .String)
+		value, has_value := member_kind(rule, "value", .String)
+		tag, _ := soc.json_member(rule, "tag")
+		if !has_id || !spec.path_component(id.text) || !has_value || value.text == "" ||
+		   (tag.kind != .Null && tag.kind != .String) {return false}
+	}
+	summary, _ := soc.json_member(meta, "summary")
+	for key in ([?]string{"created", "deleted", "invalid", "not_created", "not_deleted", "valid"}) {
+		n, present := soc.json_member(summary, key)
+		if !present {continue}
+		read: int
+		_, ok := strconv.parse_u64(n.text, 10, &read)
+		if n.kind != .Number || !ok || read != len(n.text) {return false}
+	}
+	errors, present := soc.json_member(root, "errors")
+	return !present || errors.kind == .Array
 }

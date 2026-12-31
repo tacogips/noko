@@ -17,12 +17,12 @@ validate_ranges :: proc(array: soc.JSON_Node, length, entities: u64, entity: boo
 		if entry.kind != .Object {return false}
 		offset, offset_ok := member_kind(entry, "offset", .Number)
 		size, size_ok := member_kind(entry, "length", .Number)
-		at, at_ok := strconv.parse_u64(offset.text, 10)
-		n, n_ok := strconv.parse_u64(size.text, 10)
+		at, at_ok := article_range_number(offset.text)
+		n, n_ok := article_range_number(size.text)
 		if !offset_ok || !size_ok || !at_ok || !n_ok || n == 0 || at > length || n > length - at {return false}
 		if entity {
 			key, exists := member_kind(entry, "key", .Number)
-			index, numeric := strconv.parse_u64(key.text, 10)
+			index, numeric := article_range_number(key.text)
 			if !exists || !numeric || index >= entities {return false}
 		} else {
 			style, exists := member_kind(entry, "style", .String)
@@ -33,9 +33,15 @@ validate_ranges :: proc(array: soc.JSON_Node, length, entities: u64, entity: boo
 }
 
 @(private)
+article_range_number :: proc(text: string) -> (u64, bool) {
+	if !spec.digits(text, 20) {return 0, false}
+	return strconv.parse_u64(text, 10)
+}
+
+@(private)
 rich_article :: proc(out: ^Buffer, raw: string, allocator: mem.Allocator) -> bool {
-	state, result := soc.decode_json(raw, soc.json_bounds(spec.MAX_DOCUMENT), allocator)
-	if result != .Valid || state.kind != .Object {return false}
+	state, valid := decode_input_json(raw, allocator)
+	if !valid || state.kind != .Object {return false}
 	blocks, has_blocks := member_kind(state, "blocks", .Array)
 	entities, has_entities := soc.json_member(state, "entities")
 	if !has_blocks || len(blocks.items) == 0 || (has_entities && entities.kind != .Array) {return false}
@@ -95,8 +101,8 @@ rules_body :: proc(out, target: ^Buffer, operands: ^spec.Operands, allocator: me
 	for element in ([?][2]string{{"addJSON", "add"}, {"deleteJSON", "delete"}}) {
 		raw, supplied := spec.value(operands, element[0]).(spec.Raw_JSON)
 		if !supplied {continue}
-		node, result := soc.decode_json(string(raw), soc.json_bounds(spec.MAX_DOCUMENT), allocator)
-		if result != .Valid || (node.kind != .Object && node.kind != .Array) {return false}
+		node, valid := decode_input_json(string(raw), allocator)
+		if !valid || (node.kind != .Object && node.kind != .Array) {return false}
 		if buffer_text(out) != "{" {put(out, ",")}
 		quoted(out, element[1])
 		put(out, ":")
