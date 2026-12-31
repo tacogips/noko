@@ -56,7 +56,11 @@ service_workflow_adapter :: proc() -> rh.Native_Service_Adapter {
 service_workflow_bind :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View, grant: ^rh.Service_Grant,
                               preview: rh.Native_Connector_Preview, fresh: bool) -> ([32]u8, bool) {
 	if !rh.native_service_grant_matches(grant, op, view) {return {}, false}
-	switch scoped in view {
+	if fp.native_social_operation(op) {
+		hooks := social_workflow_hooks()
+		return rh.native_social_hooks_bind(&hooks, op, view, grant, preview, fresh)
+	}
+	#partial switch scoped in view {
 	case fp.Wrike_View:
 		return wrike_workflow_bind(scoped, &grant^.(rh.Native_Wrike_Grant), preview, fresh)
 	case fp.Resend_View:
@@ -83,6 +87,10 @@ service_workflow_bind :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_Vie
 service_workflow_run :: proc(ctx: rawptr, dispatch: ^rh.Native_Dispatch, out: []u8, a: mem.Allocator) -> (int, rh.Native_Result) {
 	if len(out) == 0 || !rh.native_service_dispatch_valid(dispatch) {return 0, .Refused}
 	if !dispatch.active(dispatch.live_ctx) {return 0, .Stopped}
+	if fp.native_social_operation(dispatch.op) {
+		hooks := social_workflow_hooks()
+		return rh.native_social_hooks_run(&hooks, dispatch, out, a)
+	}
 	#partial switch dispatch.op {
 	case .Wrike: return wrike_workflow_run(dispatch, out, a)
 	case .Resend: return resend_workflow_run(dispatch, out, a)

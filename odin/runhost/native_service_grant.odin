@@ -8,7 +8,7 @@ import fpl "../flowplan"
 
 // Values borrow argv through physical join. No field in a source document
 // can stand in for a runtime right in this union.
-Service_Grant :: union {Native_Wrike_Grant, Resend_Grant, DocumentOCR_Grant, Docs_Grant, Sheets_Grant, Drive_Grant, Calendar_Grant, Gmail_Action_Grant}
+Service_Grant :: union {Native_Wrike_Grant, Resend_Grant, DocumentOCR_Grant, Docs_Grant, Sheets_Grant, Drive_Grant, Calendar_Grant, Gmail_Action_Grant, X_Grant, YouTube_Grant, Thread_Grant, Instagram_Grant, TikTok_Business_Grant, Google_Marketing_Grant, Google_Analytics_Grant, Meta_Marketing_Grant}
 
 Resend_Grant :: struct {
 	operation: resend.ID,
@@ -50,6 +50,11 @@ native_approval_fields :: proc(effect: bool, apply, confirm: string) -> bool {
 
 @(private)
 native_service_selector :: proc(sel: Native_Selectors, name, account: string) -> (Service_Grant, bool) {
+	if fpl.native_social_family(name) != .Invalid {
+		if sel.services != {} {return nil, false}
+		return social_select_grant(name, account, sel.social, {sel.apply, sel.confirm, sel.assertions}, false)
+	}
+	if sel.social != {} || sel.assertions != {} {return nil, false}
 	rights := sel.services
 	family, _, operation := strings.partition(name, ".")
 	switch family {
@@ -231,7 +236,8 @@ ocr_workflow_rights :: proc(g: DocumentOCR_Grant) -> bool {
 // any adapter, even for an already typed grant.
 native_service_grant_matches :: proc(g: ^Service_Grant, op: fpl.Native_Op, view: fpl.Native_View) -> bool {
 	if g == nil {return false}
-	switch grant in g^ {
+	if fpl.native_social_operation(op) {return native_social_grant_matches(g, op, view, false)}
+	#partial switch grant in g^ {
 	case Native_Wrike_Grant:
 		v, ok := view.(fpl.Wrike_View)
 		if !ok || op != .Wrike || !wrike_workflow_rights(grant) || grant.operation != v.operation ||
@@ -305,5 +311,7 @@ native_service_dispatch_valid :: proc(d: ^Native_Dispatch) -> bool {
 	ticket := d.connector.ticket
 	return catalog_coord_valid(pinned.snapshot) && catalog_id_valid(pinned.step) && pinned.source != {} &&
 	       pinned.instance != {} && d.connector.policy != {} && d.connector.inode != 0 &&
-	       ticket.run_id != 0 && ticket.serial != 0 && ticket.wave == 0 && ticket.item == 0
+	       ticket.run_id != 0 && ticket.serial != 0 && ticket.wave == 0 && ticket.item == 0 &&
+	       (!fpl.native_social_operation(d.op) || d.binding != {} && pinned.operands != {} && d.connector.device != 0 && d.live_ctx != nil &&
+	        ticket.step == pinned.step_index)
 }

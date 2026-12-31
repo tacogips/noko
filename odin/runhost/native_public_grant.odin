@@ -38,6 +38,7 @@ Native_Dispatch :: struct {
 	cancel: ^Native_Cancel,
 	connector: Native_Connector_Dispatch,
 	service_binding: [32]u8, // read-only copy of the physical sample from the physical slot
+	binding: [32]u8, // current binding selected by the host for a saved social job
 }
 
 @(private)
@@ -120,7 +121,7 @@ native_config :: proc(s: ^Session, grant: ^Native_Grant, fresh := false, gmail: 
 				return {}, false
 			}
 		case fpl.Wrike_View, fpl.Resend_View, fpl.DocumentOCR_View,
-		     fpl.Docs_View, fpl.Sheets_View, fpl.Drive_View, fpl.Calendar_View, fpl.Gmail_Action_View:
+		     fpl.Docs_View, fpl.Sheets_View, fpl.Drive_View, fpl.Calendar_View, fpl.Gmail_Action_View, fpl.X_View, fpl.YouTube_View, fpl.Thread_View, fpl.Instagram_View, fpl.TikTok_Business_View, fpl.Google_Marketing_View, fpl.Google_Analytics_View, fpl.Meta_Marketing_View:
 			when ODIN_OS == .Darwin {
 				if count != 0 || sum.natives != 1 || !native_service_only(grant) ||
 				   adapter.services.bind == nil || adapter.services.run == nil ||

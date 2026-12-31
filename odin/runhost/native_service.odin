@@ -24,7 +24,7 @@ Service_Config :: struct {
 native_service_seal :: proc(s: ^Session, prior: [32]u8) -> [32]u8 {
 	h: sha2.Context_256
 	sha2.init_256(&h)
-	switch g in s.native_grant.service {
+	#partial switch g in s.native_grant.service {
 	case Native_Wrike_Grant:
 		catalog_launch_hash_text(&h, "noko-native-wrike-grant-1")
 		for field in ([7]string{wrike.get(g.operation).name, g.account, g.create_grant,
@@ -89,6 +89,10 @@ native_service_seal :: proc(s: ^Session, prior: [32]u8) -> [32]u8 {
 		catalog_launch_hash_number(&h, u64(g.allowance))
 	}
 	preview := s.native_service.preview
+	if social := social_grant_view(&s.native_grant.service); social.op != .Invalid {
+		social_hash_preview(&h, social.op, preview)
+		social_hash_grant(&h, social)
+	}
 	legacy := prior
 	for field in ([7]string{NATIVE_CATALOG_OWNER, preview.snapshot.id, preview.step,
 	                         transmute(string)preview.snapshot.authority[:], transmute(string)preview.source[:],

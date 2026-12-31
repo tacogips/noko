@@ -11,6 +11,8 @@ Native_Selectors :: struct {
 	connector, apply, confirm: string,
 	authorized: bool,
 	services: Service_Selectors,
+	social: Social_Rights,
+	assertions: Social_Assertions,
 }
 
 Native_Grant :: struct {
@@ -48,7 +50,7 @@ native_selectors :: proc(sel: Native_Selectors) -> (g: Native_Grant, ok: bool) {
 			return {service = service}, true
 		}
 	}
-	if sel.services != {} {return {}, false}
+	if sel.services != {} || sel.social != {} || sel.assertions != {} {return {}, false}
 	if sel.home != "" {
 		if sel.search != "" || sel.page != "" || sel.connector != "" ||
 		   sel.apply != "" || sel.confirm != "" || len(sel.home) != 64 {return {}, false}
