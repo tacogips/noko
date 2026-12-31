@@ -540,150 +540,305 @@ def model_steps(raven, part, model, source):
 
 def capture(formal, raven, owner, config, plan):
     root = formal.ROOT
-    revision = formal.selected_revision(owner)
-    code = formal.drivers(Path(__file__), Path(__file__).with_name("formal_gates.py"))
-    common = dict(version=1, cwd=str(root.resolve()), ravenRevision=revision, raven=formal.file_input(raven),
-                  stdin="devnull", stream="Raven stdout and stderr", settings=formal.raven_settings("verify", "lean"), driver=code)
+    common = dict(version=2, cwd=str(root.resolve()), ravenRevision=formal.selected_revision(owner),
+                  raven=formal.file_input(raven), stdin="devnull", stream="Raven stdout and stderr",
+                  settings=formal.raven_settings("verify", "lean"),
+                  driver=formal.drivers(Path(__file__), Path(__file__).with_name("formal_gates.py")))
     variants = model_settings(config, plan)
-    tool_inputs = {}
-    trees = {}
-    digests = {}
+    by_kind = {}
+    for part in plan.parts.values():
+        by_kind.setdefault(part.kind, {})[part.label] = part
+
+    files, trees, tools, sources = {}, {}, {}, {}
 
     def tool(name):
-        if name not in tool_inputs:
-            tool_inputs[name] = formal.tool_input(name)
-        return tool_inputs[name]
+        if name not in tools:
+            tools[name] = formal.tool_input(name)
+        return tools[name]
+
+    def file(path):
+        if path not in files:
+            files[path] = formal.file_input(path)
+        return files[path]
 
     def tree(path, suffixes=()):
-        key = (path, suffixes)
+        key = path, suffixes
         if key not in trees:
             trees[key] = formal.tree_inputs(path, suffixes)
         return trees[key]
 
-    def tree_key(path, suffixes=()):
-        key = path, suffixes
-        if key not in digests:
-            digests[key] = evidence.key(tree(path, suffixes))
-        return digests[key]
+    def quint(path):
+        if path not in sources:
+            inputs = {}
+            formal.sources(path, inputs)
+            sources[path] = inputs
+        return sources[path]
 
-    has_model = any(p.kind in {"model", "codegen", "tool"} for p in plan.parts.values())
-    evaluator = formal.evaluator_inputs() if has_model else {}
+    def relative(path):
+        return formal.label(path.absolute())
+
+    lean_modules = {}
+
+    def module_paths(path):
+        if path not in lean_modules:
+            source = path.read_text()
+            # Lean's header imports one module per command, with optional
+            # visibility and phase modifiers.
+            lean_modules[path] = [
+                Path(module.replace(".", "/") + ".lean") for module in re.findall(
+                    r"(?m)^\s*(?:(?:public|private|meta)\s+)*import\s+(?:all\s+)?([\w.]+)", source)]
+        return lean_modules[path]
+
+    def lean_inputs(source):
+        path = root / source
+        configured = config.get("lean", {}).get(source, {}).get("root")
+        if configured:
+            base = root / configured
+        else:
+            local = [module for module in module_paths(path)
+                     if module.parts[0].removesuffix(".lean") not in {"Init", "Std", "Lean", "Lake"}]
+            choices = (parent for parent in path.parents if parent.is_relative_to(root))
+            base = next((parent for parent in choices if all((parent / name).is_file() for name in local)),
+                        path.parent)
+        inputs, seen = {}, set()
+        pending = [path]
+        while pending:
+            operand = pending.pop()
+            if operand in seen:
+                continue
+            seen.add(operand)
+            inputs[relative(operand)] = file(operand) if operand.is_file() else None
+            if operand.is_file():
+                pending.extend(base / name for name in module_paths(operand))
+        if any(os.environ.get(name) for name in ("LEAN_PATH", "RAVEN_LEAN_SRC", "RAVEN_LEAN_OLEAN")):
+            inputs.update(formal.source_inputs(path, [base]))
+        return base, inputs
+
+    def trace_files():
+        """Collect candidate fixtures once, leaving unrelated checkouts alone."""
+        traces = config.get("traces", {})
+        if not any(checked_replay(part) for part in by_kind.get("replay", {}).values()):
+            return {}
+        directories = {part.path for part in by_kind["replay"].values()}
+        skipped = set(config.get("skip", {})) | set(plan.outside)
+        replay_targets = {}
+        for part in by_kind["replay"].values():
+            model = replay_model(part)
+            if model:
+                replay_targets.setdefault(model, set()).add(part.path)
+        assigned = {}
+        for base, dirs, names in os.walk(root):
+            base = Path(base)
+            dirs[:] = [name for name in dirs if not name.startswith(".")
+                       and not (base / name).is_symlink() and not (base / name / ".git").exists()
+                       and relative(base / name) not in skipped]
+            for name in names:
+                if not name.endswith(".itf.json") or name.startswith("."):
+                    continue
+                path = relative(base / name)
+                if any(under(path, exclusion) for exclusion in skipped):
+                    continue
+                mappings = [source for source in traces if under(path, source)]
+                if mappings:
+                    target = traces[max(mappings, key=len)]
+                else:
+                    targets = [directory for directory in directories if under(path, directory)]
+                    target = max(targets, key=len, default=None)
+                    if target is None:
+                        # A trace may name its model in the ITF metadata.
+                        source = evidence.read(root / path).get("#meta", {}).get("source")
+                        targets = replay_targets.get(source, ())
+                        target = next(iter(targets)) if len(targets) == 1 else None
+                if target in directories:
+                    assigned.setdefault(target, []).append(path)
+        return {target: sorted(paths) for target, paths in assigned.items()}
+
+    odin = tool("odin") if ODIN & by_kind.keys() else None
+    odin_root = Path(os.environ.get("ODIN_ROOT") or (root / odin["resolved"]).parent) if odin else None
+    packages = {}
+    odin_env = words_without_modes(shlex.split(os.environ.get("RAVEN_ODIN_FLAGS", "")))
+
+    def odin_inputs(path, flags):
+        collections = {}
+        if odin_root:
+            collections.update({name: odin_root / name for name in ("base", "core", "vendor", "shared")})
+        for flag in flags:
+            if flag.startswith("-collection:"):
+                name, sep, directory = flag[len("-collection:"):].partition("=")
+                if sep:
+                    collections[name] = root / directory
+        signature = tuple(sorted(collections.items()))
+        pending = [path]
+        result = {}
+        visited = set()
+        while pending:
+            operand = Path(os.path.normpath(pending.pop()))
+            if operand in visited:
+                continue
+            visited.add(operand)
+            cache_key = operand, signature
+            if cache_key not in packages:
+                dependencies, inputs = [], {}
+                members = [operand] if operand.is_file() else sorted(operand.glob("*.odin"))
+                for member in members:
+                    if member.name.endswith("_test.odin"):
+                        continue
+                    inputs[relative(member)] = file(member)
+                    for kind, name in odin_references(member.read_text()):
+                        collection, colon, tail = name.partition(":")
+                        if colon and collection not in collections:
+                            # Native capture decides whether the unknown collection is reusable.
+                            continue
+                        target = collections[collection] / tail if colon else member.parent / name
+                        if kind == "import":
+                            dependencies.append(target)
+                        elif kind == "load_directory":
+                            inputs.update(tree(target))
+                        elif target.is_file():
+                            inputs[relative(target)] = file(target)
+                        else:
+                            inputs[relative(target)] = None
+                packages[cache_key] = dependencies, inputs
+            dependencies, inputs = packages[cache_key]
+            result.update(inputs)
+            pending.extend(dependencies)
+        return result
+
+    quint_needed = bool({"model", "codegen", "tool"} & by_kind.keys())
+    evaluator = formal.evaluator_inputs() if quint_needed else {}
+    fixtures = trace_files()
+    replay_sections = config.get("replays", {})
     records = {}
+    imports = {}
+    lean_results = {}
     for label, part in sorted(plan.parts.items()):
         path = root / part.path
-        config_slice = selected_config(config, part)
+        options = selected_config(config, part)
         kind = part.kind
-        if kind == "model":
-            config_slice["models"] = variants[label]
-        files, tools, roots = {}, {}, {}
+        inputs, used_tools, roots = {}, {}, {}
         argv = None
         prefixes = ()
+        runtime = None
         if kind in LEAN:
-            source = config.get("bindings", {}).get(part.path, {}).get("lean", part.path)
-            source_root = config.get("lean", {}).get(source, {}).get("root")
-            bases = [root / source_root] if source_root else [root / Path(source).parent]
-            files.update(formal.source_inputs(root / source, bases))
-            if path.is_file():
-                files.update(tree(path))
+            source = part.path
+            if kind == "bindings":
+                match = re.fullmatch(r" \(from (.+)\)", part.detail)
+                source = config.get("bindings", {}).get(part.path, {}).get("lean") or (
+                    path_name(match[1]) if match else None)
+                if not source or (match and source != match[1]):
+                    raise ValueError(f"cannot reconcile binding source: {label}")
+            if source not in lean_results:
+                lean_results[source] = lean_inputs(source)
+            base, source_files = lean_results[source]
+            inputs.update(source_files)
+            inputs[part.path] = file(path)
+            options["root"] = relative(base)
+            options["localImports"] = sorted(relative(base / name) for name in module_paths(root / source)
+                                             if (base / name).is_file())
             action = {"proof": "prove", "definitions": "olean", "bindings": "bindings"}[kind]
             argv = [str(raven), "lean", action, *(["--check"] if kind == "bindings" else []), source]
             prefixes = ("LEAN_", "ELAN_", "RAVEN_LEAN_")
-            tools["lean"] = tool("lean")
-            if tools["lean"]:
-                binary = root / tools["lean"]["resolved"]
-                roots["lean modules"] = tree_key(binary.parents[1] / "lib/lean", formal.LEAN_INPUTS)
+            used_tools["lean"] = tool("lean")
+            if used_tools["lean"]:
+                directory = (root / used_tools["lean"]["resolved"]).parents[1] / "lib/lean"
+                if "lean modules" not in imports:
+                    imports["lean modules"] = evidence.key(tree(directory, formal.LEAN_INPUTS))
+                roots["lean modules"] = imports["lean modules"]
         if kind in {"model", "codegen", "tool"}:
             if kind == "model":
-                files.update(formal.source_inputs(path))
+                inputs.update(quint(path))
+                model = variants[label]
+                options["models"] = model
+                argv, recipe = model_recipe(raven, part, model, path)
+                options["recipe"] = recipe
             elif kind == "codegen":
                 manifest = evidence.read(path)
-                model = manifest.get("spec")
-                if not isinstance(model, str):
-                    raise ValueError(f"invalid decoder manifest: {path}")
-                spec = root / model
-                if not spec.is_file():
-                    spec = path.parent / model
-                files.update(formal.source_inputs(spec))
-                files.update(tree(path.parent, (".gen.odin",)))
-                files.update(tree(path))
-            if kind == "model":
-                argv = model_steps(raven, part, variants[label], path)
-            if kind == "codegen":
+                spec = path_name(manifest["spec"])
+                if part.detail and part.detail != f" ({spec})":
+                    # Native inventory reports the resolved manifest operand.
+                    resolved = path_name(part.detail[2:-1])
+                    if resolved != relative(path.parent / spec):
+                        raise ValueError(f"cannot reconcile codegen model: {label}")
+                    spec = resolved
+                inputs.update(quint(root / spec))
+                prefix = manifest.get("prefix", "")
+                for generated in sorted(path.parent.glob("*.gen.odin")):
+                    if generated.name.startswith(prefix):
+                        inputs[relative(generated)] = file(generated)
+                inputs[part.path] = file(path)
                 argv = [str(raven), "quint", "check-codegen", part.path]
             prefixes = ("QUINT_",)
-            tools.update(quint=tool("quint"), node=tool("node"), evaluator=evaluator)
-            if tools["quint"]:
-                binary = root / tools["quint"]["resolved"]
-                for parent in binary.parents:
-                    if (parent / "package.json").is_file():
-                        roots["quint distribution"] = tree_key(parent)
-                        break
+            used_tools.update(quint=tool("quint"), node=tool("node"), evaluator=evaluator)
+            if used_tools["quint"]:
+                if "quint distribution" not in imports:
+                    binary = root / used_tools["quint"]["resolved"]
+                    distribution = next((parent for parent in binary.parents
+                                         if (parent / "package.json").is_file()), None)
+                    imports["quint distribution"] = evidence.key(tree(distribution)) if distribution else None
+                roots["quint distribution"] = imports["quint distribution"]
         if kind in ODIN:
-            # Conservative over package imports and loads. Keep this separate
-            # from model/proof keys so an Odin change requires consumer work.
-            for directory in ("odin", "vendor"):
-                roots[directory] = tree_key(root / directory)
-            files.update(tree(path))
-            for name in ("odin", "cc", "clang"):
-                tools[name] = tool(name)
-            if tools["odin"]:
-                binary = root / tools["odin"]["resolved"]
-                odin_root = Path(os.environ.get("ODIN_ROOT") or binary.parent)
-                for directory in ("base", "core", "vendor"):
-                    roots[f"odin {directory}"] = tree_key(odin_root / directory)
+            used_tools.update({name: tool(name) for name in ("odin", "cc", "clang")})
             prefixes = ("ODIN_", "RAVEN_ODIN_")
-            flags = ["-o:none", "-custom-attribute:raven_checked,raven_wrap", *words_without_modes(shlex.split(
-                os.environ.get("RAVEN_ODIN_FLAGS", ""))), *config.get("odin_flags", []),
-                *config.get("replays", {}).get(part.path, {}).get("flags", [])]
-            if kind == "build":
-                argv = ["odin", "build", part.path, "-out:<private>/runner", *flags]
-            if kind == "replay":
-                for data in config["replays"][part.path]["inputs"]:
-                    files.update(tree(root / path_name(data)))
-                for source in config_slice["traces"]:
-                    files.update(tree(root / path_name(source), (".itf.json",)))
-                argv = ["<private>/runner", part.detail]
+            replay = replay_sections.get(part.path, {})
+            flags = ["-o:none", "-custom-attribute:raven_checked,raven_wrap", *odin_env,
+                     *config.get("odin_flags", []), *replay.get("flags", [])]
+            if kind in {"build", "replay"}:
+                # Store the build closure once. The consumer owns the native
+                # reuse decision and the replay record links to the build key.
+                if kind == "build":
+                    inputs.update(odin_inputs(path, flags))
+                    argv = ["odin", "build", part.path, "-out:<private>/runner", *flags]
+                else:
+                    runtime = "declared" if "inputs" in replay else "native-classification-required"
+                    for name in replay.get("inputs", []):
+                        operand = root / path_name(name)
+                        if not operand.exists():
+                            raise ValueError(f"missing replay runtime input: {name}")
+                        inputs.update(tree(operand))
+                    traces = fixtures.get(part.path, []) if checked_replay(part) else []
+                    if checked_replay(part) and len(traces) != checked_replay(part):
+                        raise ValueError(f"cannot reconcile checked-in replay traces: {label}")
+                    inputs.update({name: file(root / name) for name in traces})
+                    argv = ["<private>/runner", *(traces or ["<model trace products>", replay_model(part)])]
+            else:
+                inputs[part.path] = file(path)
+                # The native extraction/vector recipe and tool options are
+                # authoritative. The source path appears in its inventory.
+                operand = re.search(r"(?:from |source )([^,)]+)", part.detail)
+                if operand and (root / path_name(operand[1])).exists():
+                    inputs.update(odin_inputs(root / operand[1], flags))
         env = formal.environment(prefixes)
         env.pop("QUINT_HOME", None)
         env.update(LANG="C.UTF-8", LC_ALL="C.UTF-8", TZ="UTC")
-        records[label] = dict(common, part=label, argv=argv, options=config_slice,
-                              files=files, roots=roots, tools=tools, env=env)
+        records[label] = dict(common, part=label, argv=argv, options=options, files=inputs,
+                              roots=roots, tools=used_tools, env=env, runtime=runtime)
 
     resolved = {}
-    active = set()
+    kind_paths = {(p.kind, p.path): p.label for p in plan.parts.values() if p.kind != "model"}
+    first_models = {}
+    for p in by_kind.get("model", {}).values():
+        model = config.get("models", {}).get(p.path, {})
+        first = model[0] if isinstance(model, list) else model
+        if variants[p.label] == first:
+            first_models[p.path] = p.label
 
     def part_key(label):
-        if label in resolved:
-            return resolved[label][0]
-        if label in active:
-            raise ValueError(f"cyclic formal part dependency: {label}")
-        active.add(label)
-        part = plan.parts[label]
-        record = records[label]
-        needs = {}
-        for candidate in plan.parts.values():
-            if candidate.label == label:
-                continue
-            if candidate.kind == "tool" and candidate.path == "quint" and part.kind == "model":
-                needs[candidate.label] = part_key(candidate.label)
-            if candidate.kind in {"build", "model"} and part.kind == "replay":
-                if candidate.path == part.path or candidate.path in part.detail:
-                    needs[candidate.label] = part_key(candidate.label)
-            if candidate.kind in {"codegen", "bindings", "extract", "extraction"} and part.kind in {"build", "model"}:
-                if candidate.path in record["files"]:
-                    needs[candidate.label] = part_key(candidate.label)
-            if candidate.kind in LEAN and part.kind in LEAN and candidate.path != part.path:
-                # Imports are included conservatively in the file snapshot.
-                # An edge is recorded only for an explicit import of that module.
-                path = root / part.path
-                source = path.read_text() if path.suffix == ".lean" else ""
-                modules = re.findall(r"(?m)^\s*(?:public\s+)?import\s+([\w.]+)", source)
-                if any(candidate.path.endswith("/" + name.replace(".", "/") + ".lean")
-                       or candidate.path == name.replace(".", "/") + ".lean" for name in modules):
-                    needs[candidate.label] = part_key(candidate.label)
-        record["dependencies"] = needs
-        resolved[label] = evidence.key(record), record
-        active.remove(label)
+        if label not in resolved:
+            part = plan.parts[label]
+            record = records[label]
+            dependencies = []
+            if part.kind == "replay":
+                dependencies = [kind_paths.get(("build", part.path)), first_models.get(replay_model(part))]
+                if plan.native and (not dependencies[0] or (replay_model(part) and not dependencies[1])):
+                    raise ValueError(f"missing replay dependency: {label}")
+            elif part.kind == "model":
+                dependencies = [kind_paths.get(("tool", "quint"))]
+            elif part.kind == "build":
+                dependencies = [candidate.label for kind in ("bindings", "codegen")
+                                for candidate in by_kind.get(kind, {}).values()
+                                if str(Path(candidate.path).parent) == part.path]
+            record["dependencies"] = {name: part_key(name) for name in dependencies if name}
+            resolved[label] = evidence.key(record), record
         return resolved[label][0]
 
     for label in records:
@@ -691,32 +846,255 @@ def capture(formal, raven, owner, config, plan):
     return resolved
 
 
+def checked_replay(part):
+    match = re.fullmatch(r" \(([1-9]\d*) checked-in traces?\)", part.detail)
+    return int(match[1]) if match else 0
+
+
+def replay_model(part):
+    return path_name(part.detail[2:-1]) if part.detail and not checked_replay(part) else None
+
+
+def source_tokens(source):
+    # Keep quoted operands intact and ignore commented-out declarations.
+    return [match[0] for match in re.finditer(
+        r'//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|`[^`]*`|[A-Za-z_]\w*|#\w+|[^\s]', source)
+        if not match[0].startswith(("//", "/*"))]
+
+
+def odin_references(source):
+    tokens = source_tokens(source)
+    for index, token in enumerate(tokens):
+        if token not in {"import", "#load", "#load_directory"}:
+            continue
+        kind = token.removeprefix("#")
+        if index and tokens[index - 1] == "foreign":
+            kind = "foreign"
+        for operand in tokens[index + 1:index + 4]:
+            if operand.startswith(('"', "`")):
+                yield kind, operand[1:-1] if operand.startswith("`") else json.loads(operand)
+                break
+            if not (re.fullmatch(r"\w+", operand) or operand in {"(", "{"}):
+                break
+
+
+def model_recipe(raven, part, model, path):
+    tokens = source_tokens(path.read_text())
+    names = {}
+    depth = 0
+    active = None
+    for index, token in enumerate(tokens):
+        tail = tokens[index + 1:index + 3]
+        if depth == 0 and token == "module" and len(tail) == 2 and tail[1] == "{":
+            active = tail[0]
+            names[active] = []
+        if depth == 1 and token == "run" and tail and active in names:
+            names[active].append(tail[0])
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+    discovered = model.get("main") or (path.stem if path.stem in names else
+                                       next(iter(names)) if len(names) == 1 else None)
+    simulation = re.match(r" \(simulate (\d+)x(\d+)", part.detail)
+    runs = re.search(r"(?:\(|, )(\d+) runs?(?=,|\)$)", part.detail)
+    match = model.get("runs")
+    recipe = {"checkMain": next(reversed(names), None), "main": discovered}
+    argv = [[str(raven), "quint", "check", part.path]]
+    if not (simulation or runs or match):
+        return argv, recipe
+    if discovered not in names:
+        raise ValueError(f"cannot reconcile the selected Quint main module: {part.label}")
+    seed = str(model.get("seed") or 12345)
+    if simulation:
+        samples, steps = simulation.groups()
+        if (int(samples), int(steps)) != (model.get("samples") or 1000, model.get("steps") or 60):
+            raise ValueError(f"unexpected Raven simulation bounds: {part.label}")
+        job = ["quint", "run", part.path, "--main", discovered, "--init", model.get("init") or "init",
+               "--step", model.get("step") or "step", "--invariant", model.get("invariant") or "safe",
+               "--max-samples", samples, "--max-steps", steps, "--seed", seed, "--backend", "rust",
+               "--verbosity", "1"]
+        # Configured counts are inputs even in a model-only scope. Raven
+        # controls whether a particular selection needs the generated product.
+        traces = model.get("traces") or 100
+        recipe.update(samples=int(samples), steps=int(steps), traces=traces)
+        argv.append(job)
+    if runs and not match:
+        matched = names[discovered]
+        if len(matched) != int(runs[1]):
+            raise ValueError(f"cannot reconcile named Quint runs: {part.label}")
+        match = "^(" + "|".join(matched) + ")$"
+    if match:
+        recipe["namedRunTraces"] = -1 if model.get("runs") else int(runs[1])
+        argv.append(["quint", "test", part.path, "--main", discovered, "--match", match, "--backend",
+                     "rust", "--seed", seed, "--out-itf", "<private>/runs/{test}.itf.json"])
+    return argv, recipe
+
+
+def native_replay_refusals(log, plan, *, listing):
+    labels = transcript_labels(plan)
+    refusals = set()
+    for line in transcript_lines(log):
+        if listing and line.startswith("would run    ") and ": cannot be reused: " in line:
+            part, _ = labeled_reason(line[len("would run    "):], ": cannot be reused: ", labels)
+        elif not listing and line.startswith("note: ") and MISS_REASON in line:
+            part, _ = labeled_reason(line[len("note: "):], MISS_REASON, labels)
+        else:
+            continue
+        if part.kind == "replay":
+            refusals.add(part.label)
+    return refusals
+
+
+def historic_inputs(inputs):
+    # The pre-wrapper command could not have captured the wrapper's own hash.
+    return {name: value for name, value in inputs.items() if name != "driver"}
+
+
+def read_historic(receipt, log, snapshot):
+    """Read a coordinator-supplied, completed historical invocation as-is."""
+    if not all(evidence.regular(path) for path in (receipt, log, snapshot)):
+        raise ValueError("historical evidence needs private regular files")
+    old = evidence.read(receipt)
+    inputs = evidence.read(snapshot)
+    if (set(inputs) != {"receiptHash", "logHash", "parts"}
+            or inputs["receiptHash"] != evidence.digest(receipt) or inputs["logHash"] != old["logHash"]
+            or not isinstance(inputs["parts"], dict)):
+        raise ValueError("historical input snapshot does not identify the recorded invocation")
+    if (type(old["exit"]) is not int or old["exit"] != 0
+            or not 0 < old["started"] <= old["ended"]
+            or old["logHash"] != evidence.digest(log)):
+        raise ValueError("historical invocation has no intact successful verdict")
+    if old["cmd"][1:4] != ["verify", "--jobs", "1"] or not old["cmd"][4:]:
+        raise ValueError("unsupported historical verification options")
+    selectors = [path_name(path) for path in old["cmd"][4:]]
+    plan, _, _ = read_inventory(iter(transcript_lines(log)), legacy=False)
+    if any(not any(under(part.path, path) or part.path == path for part in plan.parts.values())
+           for path in selectors):
+        raise ValueError("historical selector is absent from its inventory")
+    _, _, ran = parse_run(log, plan, False)
+    if not inputs["parts"].keys() <= plan.parts.keys():
+        raise ValueError("historical input snapshot names parts outside the recorded invocation")
+    rows = {}
+    labels = transcript_labels(plan)
+    for line in transcript_lines(log):
+        if not line.startswith("ok ") or not TIME.search(line):
+            continue
+        part = labels[parse_part(TIME.sub("", line.split(maxsplit=1)[1])).label]
+        if part.label in ran:
+            rows[part.label] = line
+    return {**old, "originInputs": inputs["parts"]}, plan, rows
+
+
+def historic_matches(old, history, rows, label, inputs):
+    part = history.parts.get(label)
+    if part is None or label not in rows or old.get("originInputs", {}).get(label) != historic_inputs(inputs):
+        return False
+    entry = old["entries"].get(part.path)
+    if (entry is None or entry["opts"] != old["cmd"][1:4] or entry["source"] != part.path
+            or entry["raven"] != inputs["ravenRevision"] or entry["tool"] != inputs["raven"]["sha256"]
+            or entry["platform"] != os.uname().machine or rows[label] not in entry["verdict"]):
+        return False
+    for name, saved in entry["inputs"].items():
+        actual = inputs["files"].get(name)
+        if not isinstance(actual, dict) or (saved != actual and saved != actual["sha256"]):
+            return False
+    return bool(entry["inputs"])
+
+
+def historical_candidates(paths, keys, hits):
+    candidates = {}
+    for receipt in paths:
+        log = receipt.with_suffix(".log")
+        snapshot = receipt.with_suffix(".inputs.json")
+        try:
+            inputs = tuple(evidence.describe(path) for path in (receipt, log, snapshot))
+            old, history, rows = read_historic(receipt, log, snapshot)
+            for label in (hits & rows.keys()) - candidates.keys():
+                if historic_matches(old, history, rows, label, keys[label][1]):
+                    candidates[label] = inputs
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            print(f"formal historical evidence {receipt}: {error}", file=sys.stderr)
+    return candidates
+
+
+def check_streams(command, directory):
+    streams = command["streams"]
+    return (command["exit"] == 0 and command["cleanup"] == "complete"
+            and set(streams) == {"stdout", "stderr"}
+            and all(evidence.intact(entry, directory) for entry in streams.values()))
+
+
 def manifest_ok(index, folder, key, label, inputs, validated, cache):
     found = evidence.origin(index, folder, cache)
     if not found:
-        return False
+        return None
     row, attempt = found
     try:
-        record = row["parts"][label]
-        listing = row["listing"]
-        execution = row["execution"]
-        if (row["version"] != 1 or row["exit"] != 0 or record != {"key": key, "inputs": inputs}
-                or label not in row["executed"] or listing["exit"] != 0 or execution["exit"] != 0):
-            return False
+        if row["version"] != 2 or row["exit"] != 0 or row["parts"][label] != {"key": key, "inputs": inputs}:
+            return None
         if attempt not in validated:
-            for name, command in (("list", listing), ("run", execution)):
-                if set(command["streams"]) != {"stdout", "stderr"} or not all(
-                        evidence.intact(entry, attempt / name) for entry in command["streams"].values()):
-                    return False
+            listing, execution = row["listing"], row["execution"]
+            paths = row["paths"]
+            if (not check_streams(listing, attempt / "list") or not check_streams(execution, attempt / "run")
+                    or listing["argv"][1:] != ["verify", "--list", *paths]
+                    or execution["argv"][1:] != ["verify", *(["--fresh"] if row["fresh"] else []),
+                                                  "--jobs", "1", *paths]
+                    or listing["argv"][0] != execution["argv"][0]):
+                return None
             plan = parse_list(Path(listing["streams"]["stdout"]["path"]))
-            counts, _, executed = parse_run(Path(execution["streams"]["stdout"]["path"]), plan, row["fresh"])
+            counts, hits, executed = parse_run(Path(execution["streams"]["stdout"]["path"]), plan, row["fresh"])
+            refusals = native_replay_refusals(Path(execution["streams"]["stdout"]["path"]), plan, listing=False)
             if (plan.inventory() != row["inventory"] or sorted(executed) != row["executed"]
-                    or list(counts) != row["counts"]):
-                return False
-            validated.add(attempt)
-        return True
+                    or list(counts) != row["counts"] or not row["imports"].keys() <= hits
+                    or sorted(refusals) != row["nonreusableReplays"]):
+                return None
+            validated[attempt] = {}
+        if label in row["executed"] and label not in row["nonreusableReplays"]:
+            return evidence.read(index)["manifest"]
+        if label in row["imports"]:
+            metadata, stream, snapshot = row["imports"][label]
+            archive = Path(metadata["path"]).parent
+            histories = validated[attempt]
+            if archive not in histories:
+                if archive.parent != attempt or not all(evidence.intact(item, archive)
+                                                        for item in (metadata, stream, snapshot)):
+                    return None
+                histories[archive] = read_historic(*(Path(item["path"]) for item in (metadata, stream, snapshot)))
+            old, history, rows = histories[archive]
+            if historic_matches(old, history, rows, label, inputs):
+                return evidence.read(index)["manifest"]
     except (KeyError, TypeError, ValueError, OSError):
-        return False
+        return None
+    return None
+
+
+def archive_historical(attempt, candidates, reused, keys):
+    imports = {}
+    archives = {}
+    for label in sorted(reused & candidates.keys()):
+        pair = candidates[label]
+        metadata = pair[0]
+        if metadata["path"] not in archives:
+            directory = Path(tempfile.mkdtemp(prefix="historical.", dir=attempt))
+            copy = []
+            for item, name in zip(pair, ("receipt.json", "recorded.log", "inputs.json"), strict=True):
+                with Path(item["path"]).open("rb") as source, (directory / name).open("xb") as target:
+                    shutil.copyfileobj(source, target)
+                    target.flush()
+                    os.fsync(target.fileno())
+                entry = evidence.describe(directory / name)
+                if any(entry[field] != item[field] for field in ("length", "sha256")):
+                    raise ValueError("historical evidence changed during import")
+                copy.append(entry)
+            evidence.sync_dir(directory)
+            old, history, rows = read_historic(*(Path(item["path"]) for item in copy))
+            archives[metadata["path"]] = copy, old, history, rows
+        copy, old, history, rows = archives[metadata["path"]]
+        if not historic_matches(old, history, rows, label, keys[label][1]):
+            raise ValueError(f"historical replay of evidence no longer matches {label}")
+        imports[label] = copy
+    return imports
 
 
 def launch(formal, attempt, prefix, argv):
@@ -751,22 +1129,42 @@ def show(command):
 
 def repair_selectors(plan, keys, gaps):
     """One path selects all its variants and their required dependencies."""
-    depends = {label: set(inputs["dependencies"]) for label, (_, inputs) in keys.items()}
-    selected = set(gaps)
-    for path in sorted(gaps):
-        if path not in selected:
-            continue
-        labels = [label for label, part in plan.parts.items()
-                  if any(under(part.path, other) for other in selected - {path})]
+    lean = {}
+    if not plan.native:
+        for part in plan.parts.values():
+            if part.kind in {"proof", "definitions"}:
+                lean.setdefault(part.path, set()).add(part.label)
+    depends = {}
+    for label, (_, inputs) in keys.items():
+        needs = set(inputs["dependencies"])
+        for path in inputs["options"].get("localImports", ()):
+            needs.update(lean.get(path, ()))
+        depends[label] = needs
+
+    by_path = {path: set() for path in gaps}
+    for part in plan.parts.values():
+        path = Path(part.path)
+        for parent in (path, *path.parents):
+            selector = parent.as_posix()
+            if selector in by_path:
+                by_path[selector].add(part.label)
+    closures = {}
+    coverage = Counter()
+    for path, children in by_path.items():
         closure = set()
-        while labels:
-            label = labels.pop()
+        pending = list(children)
+        while pending:
+            label = pending.pop()
             if label not in closure:
                 closure.add(label)
-                labels.extend(depends[label])
-        children = {label for label, part in plan.parts.items() if under(part.path, path)}
-        if children and children <= closure:
+                pending.extend(depends[label] - closure)
+        closures[path] = closure
+        coverage.update(closure)
+    selected = set(gaps)
+    for path, children in sorted(by_path.items()):
+        if children and all(coverage[label] > 1 for label in children):
             selected.remove(path)
+            coverage.subtract(closures[path])
     return tuple(sorted(selected))
 
 
@@ -817,23 +1215,25 @@ def dispatch(formal, gate, groups=GROUPS):
 
             check_drift()
 
-            def origins(current):
-                known = {}
-                validated = set()
-                cache = {}
-                for label in current.parts:
+            # Only an explicit coordinator handoff enables historical intake.
+            # It must carry the independently recorded operation inputs.
+            historical_paths = tuple(Path(path).resolve() for path in
+                                     os.environ.get("NOKO_FORMAL_GROUP_HISTORY", "").split(os.pathsep) if path)
+            validated, cache, known = {}, {}, {}
+
+            def origins(labels):
+                for label in labels - known.keys():
                     key, inputs = keys[label]
                     index = folder / f"group-pass-{key}.json"
-                    if manifest_ok(index, folder, key, label, inputs, validated, cache):
-                        known[label] = evidence.read(index)["manifest"]
-                return known
+                    known[label] = manifest_ok(index, folder, key, label, inputs, validated, cache)
+                return {label: known[label] for label in labels if known[label]}
 
-            def execute(attempt, listed, current, paths, force, reason):
+            def execute(attempt, listed, current, paths, force, reason, candidates=None):
                 command, log = launch(formal, attempt, "run",
                                       [str(raven), "verify", *(["--fresh"] if force else []),
                                        "--jobs", "1", *paths])
                 show(command)
-                row = dict(version=1, gate=gate, paths=paths, inventory=current.inventory(), listing=listed,
+                row = dict(version=2, gate=gate, paths=paths, inventory=current.inventory(), listing=listed,
                            execution=command, exit=command["exit"], fresh=force, reason=reason, products=[],
                            parts={label: dict(key=keys[label][0], inputs=keys[label][1]) for label in current.parts})
                 manifest = attempt / "result.json"
@@ -842,59 +1242,85 @@ def dispatch(formal, gate, groups=GROUPS):
                     if command["exit"]:
                         return command["exit"]
                     counts, maybe_reused, executed = parse_run(log, current, force)
-                    known = origins(current) if maybe_reused else {}
-                    missing = maybe_reused - known.keys()
-                    row.update(counts=list(counts), executed=sorted(executed),
-                               origins={label: known[label] for label in sorted(maybe_reused - missing)})
+                    refusal = native_replay_refusals(log, current, listing=False) if current.native else set()
+                    listed_log = Path(listed["streams"]["stdout"]["path"])
+                    prior_refusal = native_replay_refusals(listed_log, current, listing=True) if current.native else set()
+                    if maybe_reused & prior_refusal:
+                        raise ValueError("Raven reused a replay whose inputs it could not classify")
+                    if not current.native and any(keys[label][1]["runtime"] == "native-classification-required"
+                                                  for label in maybe_reused):
+                        raise ValueError("replay lacks declared inputs and a native reuse verdict")
+                    # The invocation ran after preflight validation. Check
+                    # the durable artifacts again at the point of use.
+                    if maybe_reused:
+                        validated.clear()
+                        cache.clear()
+                        for label in maybe_reused:
+                            known.pop(label, None)
+                    matched = origins(maybe_reused)
+                    candidates = candidates or {}
+                    missing = maybe_reused - matched.keys() - candidates.keys()
+                    row.update(counts=list(counts), executed=sorted(executed), nonreusableReplays=sorted(refusal),
+                               origins={label: matched[label] for label in sorted(matched)})
                     if missing:
-                        evidence.write(gaps_file, {"paths": sorted({current.parts[label].path for label in missing})},
+                        evidence.write(gaps_file, {"keys": {label: keys[label][0] for label in sorted(missing)}},
                                        replace=True)
                         raise ValueError(f"Raven reused parts without executed origins: {', '.join(sorted(missing))}")
+                    row["imports"] = archive_historical(attempt, candidates, maybe_reused - matched.keys(), keys)
                 except (OSError, ValueError) as error:
                     row.update(exit=1, error=str(error))
                     raise ValueError(f"{error}; group log {log}") from error
                 finally:
                     evidence.write(manifest, row)
                 origin = evidence.describe(manifest)
-                for label in executed:
+                for label in (executed - refusal) | row["imports"].keys():
                     key, _ = keys[label]
                     evidence.write(folder / f"group-pass-{key}.json", {"manifest": origin}, replace=True)
+                    known[label] = origin
                 print(f"formal group {gate}: {counts[0]} ran, {counts[1]} reused, {log}", file=sys.stderr)
                 return 0
 
             old_gaps = evidence.read_index(gaps_file) or {}
-            known = origins(plan) if not fresh else {}
+            candidates = {}
             gaps = set()
             if not fresh:
-                missing = plan.parts.keys() - known.keys()
-                if plan.hits and missing:
-                    gaps.update(plan.parts[label].path for label in missing)
-                gaps.update(part.path for part in plan.parts.values()
-                            if part.path in old_gaps.get("paths", []) and part.label in missing)
+                predicted = set(plan.hits)
+                if not plan.native:
+                    # Old aggregate-only transcripts can leave an ambiguous
+                    # set. A native listing supplies fresh per-label decisions.
+                    previous = old_gaps.get("keys", {})
+                    if isinstance(previous, dict):
+                        predicted.update(label for label, (key, _) in keys.items() if previous.get(label) == key)
+                missing = predicted - origins(predicted).keys()
+                if plan.native and historical_paths:
+                    candidates = historical_candidates(historical_paths, keys, missing)
+                gaps = missing - candidates.keys()
             if gaps:
-                # Only a source path can select an individual native part.
-                # A setup part has no such path, so an ambiguous reused setup
-                # must be diagnosed rather than broadening the repair.
-                repair_paths = repair_selectors(plan, keys, gaps)
-                if any(not (root / path).exists() for path in repair_paths):
+                # A source selector also selects its siblings and its
+                # dependency closure. Let the validated native list show it.
+                gap_paths = {plan.parts[label].path for label in gaps}
+                repair_paths = repair_selectors(plan, keys, gap_paths)
+                if not repair_paths or any(not (root / path).exists() for path in repair_paths):
                     raise ValueError("no safe source selection for Raven repair")
                 repair, repair_list, repair_plan = listing(repair_paths, plan)
+                if not gaps <= repair_plan.parts.keys():
+                    raise ValueError("fresh repair omitted a part without an executed origin")
                 check_drift()
-                reason = "missing executed origin: " + ", ".join(repair_paths)
+                reason = "missing executed origin: " + ", ".join(sorted(gaps))
                 if same_plan(repair_plan, plan):
                     status = execute(attempt, listed, plan, selectors, True, reason)
                     if status == 0:
-                        evidence.write(gaps_file, {"paths": []}, replace=True)
+                        evidence.write(gaps_file, {"keys": {}}, replace=True)
                     return status
                 status = execute(repair, repair_list, repair_plan, repair_paths, True, reason)
                 if status:
                     return status
                 attempt, listed, relisted = listing(selectors)
-                if not same_plan(plan, relisted):
+                if not same_plan(plan, relisted) or plan.outside != relisted.outside:
                     raise ValueError("Raven original selection changed after repair")
                 plan = relisted
                 check_drift()
-            status = execute(attempt, listed, plan, selectors, fresh, "mandatory freshness" if fresh else "")
+            status = execute(attempt, listed, plan, selectors, fresh, "mandatory freshness" if fresh else "", candidates)
             if status == 0 and old_gaps:
-                evidence.write(gaps_file, {"paths": []}, replace=True)
+                evidence.write(gaps_file, {"keys": {}}, replace=True)
             return status
