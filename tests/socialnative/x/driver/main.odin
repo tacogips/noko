@@ -9,8 +9,10 @@ import "core:strconv"
 import "core:strings"
 import "core:slice"
 import "core:sys/posix"
+import "core:testing"
 import "core:time"
 import auth "../../../../odin/connectors/auth"
+import journal "../../../../odin/connectors/intentstore"
 import registry "../../../../odin/connectors/registry"
 import sa "../../../../odin/connectors/socialauth"
 import secret "../../../../odin/connectors/secret"
@@ -99,6 +101,13 @@ fixture_stream_sink :: proc(_: rawptr, selected: string) -> bool {
 	if fixture_closed_sink {return false}
 	fmt.println(selected)
 	return true
+}
+
+fixture_write_output :: proc(fd: posix.FD, payload: []u8) -> bool {
+	if len(payload) == 0 {return true}
+	if !journal.write_all(fd, payload) {return false}
+	// A terminal LF already delimits the payload. Preserve every supplied byte.
+	return payload[len(payload)-1] == '\n' || journal.write_all(fd, {'\n'})
 }
 
 fixture_input :: proc(limit: int, a: mem.Allocator) -> []u8 {
@@ -293,7 +302,41 @@ main :: proc() {
 		code, result = x.execute(&host, command, output[:], context.allocator)
 	}
 	fmt.println(code, result.category, result.confirmed, result.durable)
-	if result.written > 0 {
-		fmt.println(string(output[:result.written]))
+	if command.verb == .Read {
+		if result.written > 0 {fmt.println(string(output[:result.written]))}
+	} else if !fixture_write_output(posix.STDOUT_FILENO, output[:result.written]) {
+		fail("fixture stdout write")
 	}
+}
+
+@(test)
+x_fixture_write_output_preserves_frames :: proc(t: ^testing.T) {
+	cases := [?]struct{payload, expected: string}{
+		{"{\"intent\":1}\n", "{\"intent\":1}\n"},
+		{"{}", "{}\n"},
+		{"{\"intent\":1}\n{\"operation\":2}\n", "{\"intent\":1}\n{\"operation\":2}\n"},
+		{"{}\n\n{}", "{}\n\n{}\n"},
+		{"{}\n\n", "{}\n\n"},
+		{"", ""},
+	}
+	for example in cases {
+		reader, writer, opened := os.pipe()
+		if !testing.expect(t, opened == nil) {return}
+		defer testing.expect(t, os.close(reader) == nil)
+		written := fixture_write_output(posix.FD(os.fd(writer)), transmute([]u8)example.payload)
+		closed := os.close(writer)
+		if !testing.expect(t, written && closed == nil) {return}
+		observed: [64]u8
+		n, status := os.read_full(reader, observed[:])
+		testing.expect(t, status == .EOF)
+		testing.expect_value(t, string(observed[:n]), example.expected)
+	}
+}
+
+@(test)
+x_fixture_write_output_reports_failed_write :: proc(t: ^testing.T) {
+	// An invalid descriptor guarantees a write error without raising SIGPIPE.
+	testing.expect(t, !fixture_write_output(-1, {'{', '}'}))
+	testing.expect(t, !fixture_write_output(-1, {'{', '}', '\n'}))
+	testing.expect(t, fixture_write_output(-1, nil))
 }
