@@ -205,9 +205,11 @@ DECISION_KIND_FIELDS := [?]Field{{"kind", .Decision_Kind_Name, .Required}}
 
 @(private = "file")
 record :: proc(value: Json, fields: []Field, allocator: mem.Allocator) -> (out: Json, ok: bool) {
-	if value.kind != .Object {return}
-	keys := make([dynamic]string, allocator)
-	items := make([dynamic]Json, allocator)
+	if value.kind != .Object || len(value.keys) != len(value.items) {return}
+	keys, key_error := make([]string, len(fields), allocator)
+	items, item_error := make([]Json, len(fields), allocator)
+	if key_error != nil || item_error != nil {return}
+	used := 0
 	for field in fields {
 		item, found := json_get(value, field.name)
 		absent := !found || item.kind == .Null
@@ -218,24 +220,25 @@ record :: proc(value: Json, fields: []Field, allocator: mem.Allocator) -> (out: 
 			if absent {continue}
 		case .Nullable:
 			if absent {
-				append(&keys, field.name)
-				append(&items, Json{})
+				keys[used] = field.name
+				used += 1
 				continue
 			}
 		case .Defaulted:
 			if !found {continue}
 		}
-		typed := decode_record(item, field.type, allocator) or_return
-		append(&keys, field.name)
-		append(&items, typed)
+		items[used] = decode_record(item, field.type, allocator) or_return
+		keys[used] = field.name
+		used += 1
 	}
-	return {kind = .Object, keys = keys[:], items = items[:]}, true
+	return {kind = .Object, keys = keys[:used], items = items[:used]}, true
 }
 
 @(private = "file")
 list :: proc(value: Json, type: Record_Type, allocator: mem.Allocator) -> (out: Json, ok: bool) {
 	if value.kind != .Array {return}
-	items := make([]Json, len(value.items), allocator)
+	items, err := make([]Json, len(value.items), allocator)
+	if err != nil {return}
 	for item, i in value.items {
 		items[i] = decode_record(item, type, allocator) or_return
 	}
@@ -252,11 +255,55 @@ one_of :: proc(value: Json, names: ..string) -> (Json, bool) {
 }
 
 @(private = "file")
+decision_payload_valid :: proc(value: Json, name: string) -> bool {
+	switch name {
+	case "rerun", "recover":
+		keys := [2]string{"from_step_id", "fromStepId"} if name == "rerun" else [2]string{"from_gate_id", "fromGateId"}
+		for key in keys {
+			if item, found := json_get(value, key); found && item.kind != .Null && item.kind != .String {return false}
+		}
+	case "replan":
+		_, valid := json_string(value, "instruction")
+		return valid
+	case "wait":
+		wait, _ := json_get(value, "wait")
+		kind, _ := json_string(wait, "kind")
+		if kind == "human" {return true}
+		_, reason := json_string(wait, "reason")
+		return kind == "other" && reason
+	case "proposeWorkflowChange":
+		_, present := json_get(value, "proposal")
+		return present
+	case "reject":
+		_, valid := json_string(value, "reason")
+		return valid
+	case "stop":
+		_, valid := json_string(value, "violation")
+		return valid
+	case "handover":
+		_, valid := json_string(value, "handover_reason")
+		return valid
+	case "answer":
+		handover, _ := json_string(value, "handover_id")
+		_, question := json_string(value, "question_id")
+		_, answer := json_get(value, "answer")
+		return handover != "" && question && answer
+	case "takeover":
+		handover, _ := json_string(value, "handover_id")
+		placement, _ := json_get(value, "placement")
+		kind, _ := json_string(placement, "kind")
+		_, host := json_string(placement, "host_id")
+		return handover != "" && (kind == "local" || (kind == "worker" && host))
+	}
+	return true
+}
+
+@(private = "file")
 unsigned :: proc(value: Json) -> (Json, bool) {
 	if value.kind != .Number {return {}, false}
 	_, ok := version_of(value.text)
 	// The historical integer type takes neither a sign nor a fraction.
-	return value, ok && value.text[0] != '+' && value.text[0] != '-'
+	return value, ok && len(value.text) != 0 && value.text[0] != '+' && value.text[0] != '-'
 }
 
 // allocator should be an arena. ok is false for a missing required field, a
@@ -335,7 +382,11 @@ decode_record :: proc(value: Json, type: Record_Type, allocator := context.alloc
 	case .Residual_Risk: return record(value, RISK_FIELDS[:], allocator)
 	case .Residual_Risks: return list(value, .Residual_Risk, allocator)
 	case .Decision: return record(value, DECISION_FIELDS[:], allocator)
-	case .Decision_Kind: return record(value, DECISION_KIND_FIELDS[:], allocator)
+	case .Decision_Kind:
+		typed := record(value, DECISION_KIND_FIELDS[:], allocator) or_return
+		name, _ := json_string(typed, "kind")
+		if !decision_payload_valid(value, name) {return {}, false}
+		return typed, true
 	}
 	return
 }

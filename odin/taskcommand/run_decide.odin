@@ -22,6 +22,8 @@ Run_Refusal :: enum u8 {
 	Lease_Lost,
 	Not_Terminal,
 	Interrupted,
+	Guard_Exhausted,
+	Guard_Evidence_Unavailable,
 }
 
 // Admission and settlement each advance version and fence once.
@@ -56,6 +58,23 @@ Advance :: struct {
 }
 
 admit :: proc(f: Admit_Facts) -> Advance {
+	return admit_checked(f, .None if f.guard_supported else .Guard_Unsupported)
+}
+
+admit_with_policy :: proc(f: Admit_Facts, assessment: Policy_Assessment) -> Advance {
+	refusal := Run_Refusal.None
+	switch {
+	case assessment.phase != .Candidate: refusal = .Guard_Evidence_Unavailable
+	case assessment.validity == .Unsupported: refusal = .Guard_Unsupported
+	case assessment.validity != .Valid: refusal = .Guard_Evidence_Unavailable
+	case len(assessment.violations) != 0: refusal = .Guard_Exhausted
+	case len(assessment.missing) != 0: refusal = .Guard_Evidence_Unavailable
+	}
+	return admit_checked(f, refusal)
+}
+
+@(private = "file")
+admit_checked :: proc(f: Admit_Facts, guard_refusal: Run_Refusal) -> Advance {
 	r := Run_Refusal.None
 	switch {
 	case !f.preflighted || !f.runnable_state || !f.consistent: r = .Not_Runnable
@@ -66,7 +85,7 @@ admit :: proc(f: Admit_Facts) -> Advance {
 	case f.cancel_pending: r = .Cancellation_Pending
 	case !f.dependencies_met: r = .Dependency_Unmet
 	case !f.local_placement: r = .Placement_Unsupported
-	case !f.guard_supported: r = .Guard_Unsupported
+	case guard_refusal != .None: r = guard_refusal
 	case f.prior_attempt && !rerun_admissible(f): r = .Rerun_Required
 	}
 	if r != .None {return {refusal = r, version = f.version, fence = f.fence}}
@@ -162,8 +181,7 @@ close_attempt :: proc(state: string, version, fence: i64) -> Settlement {
 
 // An expired but still unfenced lease cannot settle.
 settle :: proc(f: Settle_Facts) -> Settlement {
-	stop := lease_stop(f.lease)
-	if !f.running {stop = .Lease_Lost}
+	stop := settlement_stop(f)
 	if stop != .None {return refused(stop, f.version, f.fence)}
 	state := ""
 	switch f.status {
@@ -174,6 +192,67 @@ settle :: proc(f: Settle_Facts) -> Settlement {
 		return refused(.Not_Terminal, f.version, f.fence)
 	}
 	return close_attempt(state, f.version, f.fence)
+}
+
+@(private = "file")
+settlement_stop :: proc(f: Settle_Facts) -> Run_Refusal {
+	if !f.running {return .Lease_Lost}
+	return lease_stop(f.lease)
+}
+
+Policy_Settlement :: struct {
+	settlement: Settlement,
+	stop: bool,
+	failure_kind: string,
+}
+
+@(private = "file")
+policy_refusal :: proc(f: Settle_Facts, refusal: Run_Refusal) -> Policy_Settlement {
+	return {settlement = refused(refusal, f.version, f.fence)}
+}
+
+settle_with_policy :: proc(f: Settle_Facts, assessment: Policy_Assessment) -> Policy_Settlement {
+	if stop := settlement_stop(f); stop != .None {return policy_refusal(f, stop)}
+	if f.status != .Completed && f.status != .Failed {return {settlement = settle(f)}}
+	if assessment.phase != .Report || assessment.validity != .Valid {
+		return policy_refusal(f, .Guard_Evidence_Unavailable)
+	}
+	if f.status != assessment.report_status {
+		return policy_refusal(f, .Not_Terminal)
+	}
+	stop := assessment.hard_limit || (len(assessment.violations) != 0 && assessment.policy.action == .Fail)
+	state := "needsDecision"
+	switch {
+	case stop: state = "failed"
+	case f.status == .Completed && guards_clear(assessment) &&
+	     completion_clear(assessment.completion) && !assessment.completion.human_required: state = "succeeded"
+	case f.status == .Failed && !assessment.policy.active && guards_clear(assessment): state = "failed"
+	}
+	closed := close_attempt(state, f.version, f.fence)
+	return {settlement = closed, stop = stop && closed.refusal == .None}
+}
+
+// Only a proved, revalidated live interrupt may settle a running prefix.
+settle_live_guard :: proc(f: Settle_Facts, assessment: Policy_Assessment) -> Policy_Settlement {
+	if stop := settlement_stop(f); stop != .None {return policy_refusal(f, stop)}
+	if f.status != .Running {return policy_refusal(f, .Not_Terminal)}
+	if assessment.phase != .Live || assessment.validity != .Valid {
+		return policy_refusal(f, .Guard_Evidence_Unavailable)
+	}
+	state, failure := "", ""
+	stop := false
+	if assessment.hard_limit {
+		state, failure, stop = "failed", "budgetExceeded", true
+	} else {
+		inactivity := false
+		for entry in assessment.violations {inactivity ||= entry.code == .Inactivity}
+		if !inactivity || assessment.policy.action == .Warn {return policy_refusal(f, .Not_Terminal)}
+		stop = assessment.policy.action == .Fail
+		state, failure = ("failed" if stop else "needsDecision"), "stalled"
+	}
+	closed := close_attempt(state, f.version, f.fence)
+	if closed.refusal != .None {return {settlement = closed}}
+	return {settlement = closed, stop = stop, failure_kind = failure}
 }
 
 // How an owner gives up an attempt that has not settled.
@@ -261,6 +340,8 @@ run_refusal_message :: proc(r: Run_Refusal) -> string {
 	case .Dependency_Unmet: return "task dependencies are not satisfied"
 	case .Placement_Unsupported: return "unsupported task placement"
 	case .Guard_Unsupported: return "unsupported task guard"
+	case .Guard_Exhausted: return "task guard exhausted"
+	case .Guard_Evidence_Unavailable: return "task guard evidence unavailable"
 	case .Rerun_Required: return "a prior attempt requires a full rerun decision"
 	case .Lease_Lost: return "task lease lost"
 	case .Not_Terminal: return "session has not finished"
