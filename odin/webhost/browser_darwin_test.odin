@@ -14,6 +14,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import lw "../localweb"
+import wg "../webgraphql"
 
 @(private = "file")
 DOC :: Browser_Document{
@@ -305,25 +306,28 @@ browser_transport_fails_before_publication_and_recovers :: proc(t: ^testing.T) {
 @(private = "file", thread_local)
 browser_tick: time.Tick
 @(private = "file", thread_local)
-browser_interrupts: int
+browser_send_attempts: int
+@(private = "file", thread_local)
+browser_send_blocked: bool
 
 @(private = "file")
 browser_test_tick :: proc() -> time.Tick {return browser_tick}
 
 @(private = "file")
-browser_interrupt_once :: proc(socket: net.TCP_Socket, remaining: []u8) -> int {
-	browser_interrupts += 1
-	// Send the first prefix on the socket, interrupt the next write, then
-	// let the real nonblocking socket apply backpressure on every retry.
-	if browser_interrupts == 1 {
-		prefix := remaining[:min(len(remaining), 256)]
-		return int(posix.send(posix.FD(socket), raw_data(prefix), uint(len(prefix)), {.NOSIGNAL}))
-	}
-	if browser_interrupts == 2 {
+browser_scheduled_send :: proc(socket: net.TCP_Socket, remaining: []u8) -> int {
+	browser_send_attempts += 1
+	if browser_send_attempts == 2 {
 		posix.set_errno(.EINTR)
 		return -1
 	}
-	return int(posix.send(posix.FD(socket), raw_data(remaining), uint(len(remaining)), {.NOSIGNAL}))
+	// SO_SNDBUF does not guarantee where an AF_UNIX write will stall. Schedule
+	// the would-block result after a real prefix, then resume real writes.
+	if browser_send_attempts > 2 && browser_send_blocked {
+		posix.set_errno(.EAGAIN)
+		return -1
+	}
+	piece := remaining[:min(len(remaining), 1024)]
+	return int(posix.send(posix.FD(socket), raw_data(piece), uint(len(piece)), {.NOSIGNAL}))
 }
 
 @(test)
@@ -332,6 +336,9 @@ browser_transport_resumes_partial_send_and_bounds_stalls :: proc(t: ^testing.T) 
 	for &b in payload {b = 'v'}
 	test_clock = browser_test_tick
 	defer test_clock = nil
+	saved_stop := intrinsics.atomic_load(&stop_requested)
+	intrinsics.atomic_store(&stop_requested, 0)
+	defer intrinsics.atomic_store(&stop_requested, saved_stop)
 	Outcome :: enum { Drain, Expire, Peer_Closed }
 	for outcome in ([?]Outcome{.Drain, .Expire, .Peer_Closed}) {
 		browser_tick = time.tick_now()
@@ -346,19 +353,24 @@ browser_transport_resumes_partial_send_and_bounds_stalls :: proc(t: ^testing.T) 
 		if !testing.expect(t, net.set_option(conn.socket, .Send_Buffer_Size, 2048) == nil) {return}
 		if !testing.expect(t, browser_send_all(peer, ROOT + NAV + "\r\n")) {return}
 		// A request completing near its read deadline gets an independent send
-		// budget. A kernel short write plus EINTR leaves the frame owned here.
+		// budget. A real prefix, EINTR and backpressure leave the frame owned here.
 		browser_tick = time.tick_add(conn.started, (lw.READ_LIMIT_MS - 1) * time.Millisecond)
-		browser_interrupts = 0
-		test_reply_send = browser_interrupt_once
+		browser_send_attempts = 0
+		browser_send_blocked = true
+		test_reply_send = browser_scheduled_send
 		defer test_reply_send = nil
 		if !testing.expect(t, !advance(&host, conn)) {return}
-		testing.expect(t, browser_interrupts >= 3)
+		testing.expect_value(t, browser_send_attempts, 3)
 		if !testing.expect(t, conn.phase == .Reply && conn.sent > 0 && conn.sent < conn.out_len) {return}
 		written := conn.sent
 		testing.expect_value(t, audit.allocations, 1)
 		testing.expect_value(t, audit.frees, 0)
-		browser_tick = time.tick_add(conn.staged, STAGED_SEND_LIMIT - time.Nanosecond)
+		WRITE_BUDGET :: 5 * time.Second
+		browser_tick = time.tick_add(conn.staged, WRITE_BUDGET - time.Nanosecond)
 		testing.expect(t, !connection_expired(conn))
+		testing.expect(t, !advance(&host, conn))
+		testing.expect_value(t, conn.sent, written)
+		browser_send_blocked = false
 		switch outcome {
 		case .Drain:
 			raw: [BROWSER_FRAME_MAX + 1]u8
@@ -372,7 +384,7 @@ browser_transport_resumes_partial_send_and_bounds_stalls :: proc(t: ^testing.T) 
 			n, eof := browser_receive(peer, raw[used:])
 			testing.expect(t, eof && string(raw[:used + n]) == expected_document(host.browser))
 		case .Expire:
-			browser_tick = time.tick_add(conn.staged, STAGED_SEND_LIMIT)
+			browser_tick = time.tick_add(conn.staged, WRITE_BUDGET)
 			testing.expect(t, connection_expired(conn))
 			// Make the peer writable again before the expiry check. A stale
 			// readiness event may not deliver the rest of an expired response.
@@ -432,7 +444,10 @@ Browser_Journey :: struct {
 	client: ^thread.Thread,
 	reply: [BROWSER_FRAME_MAX + 1]u8,
 	used: int,
-	eof, graph_ok: bool,
+	eof: bool,
+	graph_error: Probe_Error,
+	graph_status: int,
+	graph_body_matches: bool,
 }
 
 @(private = "file", thread_local)
@@ -454,7 +469,8 @@ browser_journey_client :: proc(job: ^Browser_Journey) {
 	if !job.interrupt && job.eof {
 		body, status, probe_err := probe(job.home, .Graphql)
 		defer delete(body)
-		job.graph_ok = probe_err == .None && status == 200 && len(body) > 0
+		job.graph_error, job.graph_status = probe_err, status
+		job.graph_body_matches = string(body) == browser_graph_body(job.port)
 	}
 }
 
@@ -474,10 +490,16 @@ browser_announce :: proc(line: string) -> bool {
 browser_graph_limit :: proc() -> int {return 1024}
 
 @(private = "file")
+browser_graph_body :: proc(port: u16) -> string {
+	return fmt.tprintf(`{"data":{"webProbe":{"port":%d,"instanceStore":false,"instances":null}}}`, port)
+}
+
+@(private = "file")
 browser_graph_answer :: proc(req: ^Graphql_Request, allocator: mem.Allocator) -> ([]u8, bool) {
-	if req.profile != "default" || len(req.body) == 0 {return nil, false}
 	(^int)(req.ctx)^ += 1
-	json := fmt.tprintf(`{"data":{"webProbe":{"port":%d,"instanceStore":false,"instances":null}}}`, req.port)
+	if req.profile != "default" || string(req.body) != wg.PROBE_REQUEST ||
+	   req.attempt.phase != .Dispatched || req.attempt.received != u64(len(wg.PROBE_REQUEST)) {return nil, false}
+	json := browser_graph_body(req.port)
 	body, err := make([]u8, len(json), allocator)
 	if err != nil {return nil, false}
 	copy(body, json)
@@ -531,7 +553,12 @@ browser_public_serve_mount_and_shutdown :: proc(t: ^testing.T) {
 			expect := expected_document(DOC)
 			testing.expect(t, len(raw) > 0 && len(raw) < len(expect) && strings.has_prefix(expect, raw))
 		}
-		if !job.interrupt {testing.expect(t, job.graph_ok && calls == 1)}
+		if !job.interrupt {
+			testing.expectf(t, job.graph_error == .None && job.graph_status == 200,
+				"mode %d: GraphQL probe %v, status %d, %d callbacks", mode, job.graph_error, job.graph_status, calls)
+			testing.expect_value(t, calls, 1)
+			testing.expect(t, job.graph_body_matches)
+		}
 		_, published := read_port(home)
 		testing.expect(t, !published)
 		socket, dial_err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = int(job.port)})
