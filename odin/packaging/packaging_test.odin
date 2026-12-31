@@ -773,7 +773,7 @@ trace_image :: proc(data: rawptr, units: u64, force: bool) -> bool {
 	if trace.calls < len(trace.cuts) do trace.cuts[trace.calls] = cut
 	trace.unexpected ||= cut == .Unexpected
 	trace.calls += 1
-	return trace.calls != trace.deny
+	return trace.deny == 0 || trace.calls < trace.deny
 }
 
 @(private = "file")
@@ -800,6 +800,16 @@ expect_image_veto :: proc(t: ^testing.T, bytes: []u8, deny: int) {
 	testing.expect_value(t, trace.calls, deny)
 }
 
+@(private = "file")
+expect_image_refusal :: proc(t: ^testing.T, bytes: []u8, want: Error, calls: int) {
+	trace := Image_Trace{deny = calls + 1}
+	version, err := inspect_image_differential(t, bytes, .Darwin_Arm64, &trace)
+	testing.expect_value(t, version, Os_Version{})
+	testing.expect_value(t, err, want)
+	testing.expect_value(t, trace.calls, calls)
+	expect_image_veto(t, bytes, calls)
+}
+
 @(test)
 checked_image_arguments_and_veto :: proc(t: ^testing.T) {
 	arena: virtual.Arena
@@ -816,8 +826,8 @@ checked_image_arguments_and_veto :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, trace.calls, 0)
 
-	// Exercise every callback on a successful scan and on late refusals
-	// after a version has already been decoded.
+	// Exercise every reachable callback on a successful scan, a late refusal
+	// after a version has been decoded, and a short header.
 	for sample in ([][]u8{bytes, bytes[:len(bytes) - 1], bytes[:31]}) {
 		trace = {}
 		inspect_image_differential(t, sample, .Darwin_Arm64, &trace)
@@ -825,6 +835,38 @@ checked_image_arguments_and_veto :: proc(t: ^testing.T) {
 			expect_image_veto(t, sample, deny)
 		}
 	}
+}
+
+@(test)
+checked_image_local_refusal_precedes_later_veto :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	spec := good_spec()
+	spec.libraries = {}
+	bytes := build_image(spec, a)
+	expect_image_refusal(t, bytes[:31], .Image_Format, 1)
+	expect_image_refusal(t, bytes[:len(bytes) - 1], .Image_Unsigned, 5)
+	// The successful control still samples both the final command return
+	// and the inspection return.
+	expect_image_veto(t, bytes, 6)
+	expect_image_veto(t, bytes, 7)
+	for patch in ([]struct{at: int, value: u32, want: Error, calls: int}{
+		{4, 0x0100_0007, .Image_Target, 1},
+		{36, 4, .Image_Format, 3},
+		{40, 2, .Image_System, 3},
+		{16, 1, .Image_Format, 3}, // Unconsumed command bytes take precedence over signature count.
+		{56, 0x19, .Image_Unsigned, 5}, // The last command is opaque, leaving no signature.
+		{32, 0x19, .Image_System, 5}, // The first command is opaque, leaving no build version.
+	}) {
+		patched := build_image(spec, a)
+		put_u32(patched, patch.at, patch.value)
+		expect_image_refusal(t, patched, patch.want, patch.calls)
+	}
+	spec.libraries = {"@rpath/lib.dylib"}
+	expect_library_trace(t, build_image(spec, a), .Image_Library, 1, 0)
+	spec.libraries = {"/usr/lib/.."}
+	expect_library_trace(t, build_image(spec, a), .Image_Library, 1, 1)
 }
 
 @(test)
@@ -857,46 +899,61 @@ checked_image_command_and_size_limits :: proc(t: ^testing.T) {
 		put_u32(bytes, at + 12, 1)
 		put_u32(bytes, 16, u32(count))
 		put_u32(bytes, 20, u32(at + 16 - 32))
+		if count > 4096 {
+			expect_image_refusal(t, bytes[:at + 17], .Image_Format, 1)
+			continue
+		}
 		trace: Image_Trace
 		version, err := inspect_image_differential(t, bytes[:at + 17], .Darwin_Arm64, &trace)
-		if count <= 4096 {
-			testing.expect_value(t, version, Os_Version{14, 2})
-			testing.expect_value(t, err, Error.None)
-			testing.expect_value(t, trace.calls, 2 * count + 3)
-			for deny in ([4]int{3, 4097, 2 * count + 1, 2 * count + 3}) {
-				expect_image_veto(t, bytes[:at + 17], deny)
-			}
-		} else {
-			testing.expect_value(t, err, Error.Image_Format)
-			testing.expect_value(t, trace.calls, 2)
+		testing.expect_value(t, version, Os_Version{14, 2})
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, trace.calls, 2 * count + 3)
+		for deny in ([4]int{3, 4097, 2 * count + 1, 2 * count + 3}) {
+			expect_image_veto(t, bytes[:at + 17], deny)
 		}
 	}
-	for delta in -1 ..= 1 {
+	for delta in -1 ..= 0 {
 		_, err := inspect_image_differential(t, bytes[:512 * 1024 * 1024 + delta], .Darwin_Arm64)
-		testing.expect_value(t, err, delta <= 0 ? Error.None : Error.Too_Large)
+		testing.expect_value(t, err, Error.None)
 	}
+	expect_image_refusal(t, bytes, .Too_Large, 1)
 }
 
 @(private = "file")
 expect_library_trace :: proc(t: ^testing.T, bytes: []u8, want: Error, nul_blocks, component_blocks: int,
 	nul_force := 0, component_force := 0) {
 	trace: Image_Trace
-	_, err := inspect_image_differential(t, bytes, .Darwin_Arm64, &trace)
+	nul_refused := want == .Image_Format
+	component_refused := want == .Image_Library && component_blocks > 0
+	if want != .None {
+		// An invalid prefix is refused before the first component block.
+		calls := 5 + 2 * (nul_blocks + component_blocks) - int(nul_refused || component_refused)
+		trace.deny = calls + 1
+	}
+	version, err := inspect_image_differential(t, bytes, .Darwin_Arm64, &trace)
 	testing.expect_value(t, err, want)
 	// Header, build command, then the beginning of the library command.
 	for cut, i in ([5]Image_Cut{.Before, .After, .Before, .After, .Before}) {
 		testing.expect_value(t, trace.cuts[i], cut)
 	}
 	cursor := 5
-	for pass in ([2]struct{blocks, force: int}{{nul_blocks, nul_force}, {component_blocks, component_force}}) {
+	for pass in ([2]struct{blocks, force: int, refused: bool}{
+		{nul_blocks, nul_force, nul_refused},
+		{component_blocks, component_force, component_refused},
+	}) {
 		for block in 1 ..= pass.blocks {
 			testing.expect_value(t, trace.cuts[cursor], Image_Cut.Before)
-			testing.expect_value(t, trace.cuts[cursor + 1], block == pass.force ? Image_Cut.Force : Image_Cut.After)
-			if block == 1 || block == pass.blocks / 2 || block == pass.blocks || block == pass.force {
-				expect_image_veto(t, bytes, cursor + 1)
-				expect_image_veto(t, bytes, cursor + 2)
+			cursor += 1
+			if pass.refused && block == pass.blocks {
+				expect_image_veto(t, bytes, cursor)
+				break
 			}
-			cursor += 2
+			testing.expect_value(t, trace.cuts[cursor], block == pass.force ? Image_Cut.Force : Image_Cut.After)
+			if block == 1 || block == pass.blocks / 2 || block == pass.blocks || block == pass.force {
+				expect_image_veto(t, bytes, cursor)
+				expect_image_veto(t, bytes, cursor + 1)
+			}
+			cursor += 1
 		}
 	}
 	if want == .None {
@@ -905,8 +962,7 @@ expect_library_trace :: proc(t: ^testing.T, bytes: []u8, want: Error, nul_blocks
 		}
 		cursor += 4
 	} else {
-		testing.expect_value(t, trace.cuts[cursor], Image_Cut.After)
-		cursor += 1
+		testing.expect_value(t, version, Os_Version{})
 	}
 	testing.expect_value(t, trace.calls, cursor)
 }
@@ -937,6 +993,10 @@ checked_image_large_library_and_padding :: proc(t: ^testing.T) {
 	for i in 0 ..< len(name) do name[i] = 'a'
 	copy(name, "/usr/lib/")
 	expect_library_trace(t, bytes, .Image_Format, 17, 0, 16)
+	// End the NUL-less name exactly at the forced poll boundary.
+	put_u32(bytes, 60, BODY_END - 56 - 8)
+	expect_library_trace(t, bytes, .Image_Format, 16, 0)
+	put_u32(bytes, 60, BODY_END - 56)
 	for boundary in ([2]int{MIB, 16 * MIB}) {
 		for delta in -1 ..= 1 {
 			length := boundary + delta
@@ -951,6 +1011,13 @@ checked_image_large_library_and_padding :: proc(t: ^testing.T) {
 	// Recognize a parent component split across two byte blocks.
 	copy(name[MIB - 2:], "/..\x00")
 	expect_library_trace(t, bytes, .Image_Library, 2, 2)
+	copy(name[MIB - 2:], "aaaa")
+	// A parent component ending at the forced poll boundary is a refusal
+	// whether it ends at the NUL or at a slash.
+	copy(name[16 * MIB - 3:], "/..\x00")
+	expect_library_trace(t, bytes, .Image_Library, 17, 16, 16)
+	copy(name[16 * MIB - 4:], "/../\x00")
+	expect_library_trace(t, bytes, .Image_Library, 17, 16, 16)
 	// A short name ignores arbitrary padding, even in a large command.
 	copy(name, "/usr/lib/\xff//./x\\\x00")
 	expect_library_trace(t, bytes, .None, 1, 1)

@@ -94,6 +94,9 @@ checked_name_end :: proc(name: string, check: ^Inspection) -> int {
 		if !inspection_tick(check, 1) do return -1
 		span := min(len(name) - at, SCAN_BYTES, until_poll)
 		end := strings.index_byte(name[at:at + span], 0)
+		if end < 0 && span == len(name) - at {
+			return -1
+		}
 		until_poll -= end < 0 ? span : end + 1
 		if !inspection_tick(check, 0, until_poll == 0) do return -1
 		if end >= 0 do return at + end
@@ -129,8 +132,9 @@ checked_system_library :: proc(path: string, check: ^Inspection) -> bool {
 		if at == len(path) && begin < at {
 			parent = parent || path[begin:at] == ".."
 		}
+		if parent do return false
 		until_poll -= at - start
-		if !inspection_tick(check, 0, until_poll == 0) || parent do return false
+		if !inspection_tick(check, 0, until_poll == 0) do return false
 		if until_poll == 0 do until_poll = POLL_BYTES
 	}
 	return true
@@ -144,8 +148,9 @@ inspect_image :: proc(image: []u8, t: Target) -> (min_os: Os_Version, err: Error
 
 // Inspects bytes borrowed for this call. The callback and its data are borrowed
 // synchronously. Keep the input stable through the final callback. Each work
-// block charges one unit on entry and zero on return. Force marks each 16 MiB
-// boundary within a byte pass. A false callback stops the inspection.
+// block charges one unit on entry and zero on successful return. Force marks
+// each 16 MiB boundary within a byte pass while the inspection remains valid.
+// A local refusal or a false callback ends sampling.
 inspect_image_checked :: proc(bytes: []u8, t: Target, data: rawptr,
 	proceed: proc(rawptr, u64, bool) -> bool) -> (Os_Version, Error, Inspection_State) {
 	if data == nil || proceed == nil {
@@ -154,7 +159,7 @@ inspect_image_checked :: proc(bytes: []u8, t: Target, data: rawptr,
 	check := Inspection{data = data, proceed = proceed}
 	if !inspection_tick(&check, 1) do return {}, .Image_Format, .Vetoed
 	version, err := inspect_image_impl(bytes, t, &check, true)
-	if check.stopped || !inspection_tick(&check, 0) {
+	if check.stopped || (err == .None && !inspection_tick(&check, 0)) {
 		return {}, .Image_Format, .Vetoed
 	}
 	return version, err, .Completed
@@ -187,7 +192,7 @@ inspect_image_impl :: proc(image: []u8, t: Target, check: ^Inspection, $checked:
 	}
 	rest := image[HEADER_BYTES:][:int(total)]
 	builds, signatures := 0, 0
-	for _ in 0 ..< count {
+	for remaining := count; remaining > 0; remaining -= 1 {
 		when checked {
 			if !inspection_tick(check, 1) do return {}, .Image_Format
 		}
@@ -244,9 +249,11 @@ inspect_image_impl :: proc(image: []u8, t: Target, check: ^Inspection, $checked:
 			signatures += 1
 		}
 		when checked {
-			if !inspection_tick(check, 0) do return {}, .Image_Format
+			if remaining > 1 && !inspection_tick(check, 0) do return {}, .Image_Format
 		}
 	}
+	// The last command also determines whether the command table is valid.
+	// Classify those refusals before sampling its successful return.
 	if len(rest) != 0 {
 		return {}, .Image_Format
 	}
@@ -255,6 +262,9 @@ inspect_image_impl :: proc(image: []u8, t: Target, check: ^Inspection, $checked:
 	}
 	if builds != 1 {
 		return {}, .Image_System
+	}
+	when checked {
+		if !inspection_tick(check, 0) do return {}, .Image_Format
 	}
 	return min_os, .None
 }
