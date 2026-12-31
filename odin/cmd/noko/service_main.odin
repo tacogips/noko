@@ -10,6 +10,7 @@ import "core:strings"
 // availability. It reads nothing from disk, executes nothing and writes nothing.
 // Exit 2 is usage, exit 1 is refusal. Argument errors precede any catalog work.
 service_main :: proc(args: []string) -> int {
+	if len(args) > 0 && args[0] == "child" {return service_child_main(args[1:])}
 	if len(args) > 0 && args[0] == "serve" {return service_serve_main(args[1:])}
 	// Managed loopback grants. Its own exact parser owns every later word.
 	if len(args) > 0 && args[0] == "key" {return service_key_main(args[1:])}

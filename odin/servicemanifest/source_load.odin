@@ -10,6 +10,7 @@ package servicemanifest
 
 import catalog "../connectors/catalog"
 import "core:mem"
+import "core:strings"
 
 @(private)
 CONTENT_VERSION :: 1
@@ -620,4 +621,87 @@ preflight :: proc(
 	case .Unavailable: return .Unavailable
 	}
 	return .Internal
+}
+
+// A read-only view into one compiled external row. All slices and metadata
+// borrow the Service until close_service. The view grants no execution rights.
+Selected_Entry :: struct {
+	source: ^Source,
+	operation: ^Manifest_Op,
+	bytes: []byte,
+}
+
+@(private)
+frame_number :: proc(rest: ^[]byte) -> (value: u64, ok: bool) {
+	if len(rest^) < 8 {return 0, false}
+	for i in 0 ..< 8 {value |= u64(rest^[i]) << (8 * uint(i))}
+	rest^ = rest^[8:]
+	return value, true
+}
+
+@(private)
+frame_bytes :: proc(rest: ^[]byte, limit: int) -> ([]byte, bool) {
+	size, ok := frame_number(rest)
+	if !ok || size > u64(min(limit, len(rest^))) {return nil, false}
+	out := rest^[:int(size)]
+	rest^ = rest^[int(size):]
+	return out, true
+}
+
+// Walk only bounded, fully framed data and match the complete declared path.
+// Source and operation positions are checked against both parallel tables.
+selected_entry :: proc(svc: ^Service, row_index: int) -> (Selected_Entry, bool) {
+	if svc == nil || row_index < 0 || row_index >= len(svc.catalog.rows) {return {}, false}
+	row := svc.catalog.rows[row_index]
+	loaded := &svc.loaded
+	if row.origin != .External || len(loaded.sources) > MAX_SOURCES ||
+	   len(loaded.meta) != len(loaded.sources) {return {}, false}
+	first := strings.index_byte(row.id, '/')
+	if first <= 0 {return {}, false}
+	tail := row.id[first+1:]
+	second := strings.index_byte(tail, '/')
+	if second <= 0 {return {}, false}
+	source_id, kind_name, name := row.id[:first], tail[:second], tail[second+1:]
+	for &source, si in loaded.sources {
+		if source.id != source_id {continue}
+		if len(source.ops) > MAX_OPERATIONS || len(loaded.meta[si]) != len(source.ops) {return {}, false}
+		for op, oi in source.ops {
+			if op.name != name || op_kind_name(op.kind) != kind_name {continue}
+			meta := &loaded.meta[si][oi]
+			if meta.name != op.name || meta.kind != op.kind || meta.entrypoint == "" ||
+			   op.input != row.input || op.output != row.output || op.scopes != row.required {
+				return {}, false
+			}
+			digest, hashed := source_digest_of(loaded.sources, source.key)
+			if !hashed || digest != row.origin_digest {return {}, false}
+			data, framed := entry_frame(source.content, meta.entrypoint)
+			if !framed {return {}, false}
+			return {&source, meta, data}, true
+		}
+	}
+	return {}, false
+}
+
+@(private)
+entry_frame :: proc(content: []byte, path: string) -> ([]byte, bool) {
+	if len(content) > MAX_TOTAL_BYTES {return nil, false}
+	rest := content
+	version, ok := frame_number(&rest)
+	if !ok || version != CONTENT_VERSION {return nil, false}
+	if _, valid := frame_bytes(&rest, MAX_DOC_BYTES); !valid {return nil, false}
+	count, counted := frame_number(&rest)
+	if !counted || count > MAX_OPERATIONS {return nil, false}
+	data: []byte
+	found := false
+	for _ in 0 ..< int(count) {
+		name, named := frame_bytes(&rest, MAX_REL_PATH)
+		entry, read := frame_bytes(&rest, MAX_TOTAL_BYTES)
+		if !named || !read || !safe_rel(string(name)) {return nil, false}
+		if string(name) == path {
+			if found {return nil, false}
+			data, found = entry, true
+		}
+	}
+	if !found || len(rest) != 0 {return nil, false}
+	return data, true
 }

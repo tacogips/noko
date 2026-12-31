@@ -269,6 +269,9 @@ main :: proc() {
 	if handled, code := publicturns.enter(); handled { os.exit(code) }
 	args := os.args
 	if len(args) == 2 && args[1] == commandrun.GUARD_VERB {os.exit(commandrun.guard_main())}
+	when ODIN_OS == .Darwin {
+		if len(args) >= 2 && args[1] == SERVICE_CHILD_SUPERVISOR {os.exit(service_child_owner(args[2:]))}
+	}
 	// The helper of a container step is this same program too.
 	if len(args) >= 2 && args[1] == containerrun.CLIENT_VERB {os.exit(containerrun.client_main(args[2:]))}
 	if len(args) == 2 && args[1] == pluginrun.GUARD_VERB {os.exit(pluginrun.guard_main())}
