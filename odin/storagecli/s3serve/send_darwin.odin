@@ -92,6 +92,9 @@ send_reply :: proc(user: rawptr, verb: storage.Verb, rep: storage.Reply, _: cli.
 		if size > u64(storage.content_cap(x.mount.grant.grant)) {
 			return cli.Failure{.Limit, .Ok}
 		}
+		// HEAD describes the stored object. A PUT reply has an ETag and
+		// an empty response body, even for a nonempty uploaded object.
+		if verb == .Put {size = 0}
 	case .Get:
 		body, size, kind = rep.data, u64(len(rep.data)), "application/octet-stream"
 	case .Delete:
