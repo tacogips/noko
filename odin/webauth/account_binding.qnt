@@ -165,7 +165,8 @@ module account_binding {
     if (field == "uuid") baseline.with("uuid", "V")
     else if (field == "credential") baseline.with("credential", "L")
     else if (field == "algorithm") baseline.with("algorithm", "Ed25519")
-    else if (field == "key_bytes") baseline.with("keyBytes", "L")
+    // The sampled key differs from the durable key even after a commit stores L.
+    else if (field == "key_bytes") baseline.with("keyBytes", if (baseline.keyBytes == "L") "K" else "L")
     else if (field == "key_length") baseline.with("keyLength", "different")
     else if (field == "backup") baseline.with("backup", "ineligible")
     else if (field == "disabled") baseline.with("enabled", false)
@@ -1073,13 +1074,22 @@ module account_binding {
     .then(takeOK("B", "login")).expect(result == "taken" and safe)
 
   run changedKey_run = checkedAssertion.then(sampleSubject("key_bytes"))
-    .expect(s.work.snapshot.keyBytes == "K" and s.subject.keyBytes == "L" and safe)
-    .then(commitOK("none")).expect(result == "subject_changed" and s.committed == Set() and safe)
+    .expect(s.stored.keyBytes == "K" and s.work.snapshot == s.stored and
+      s.subject == s.stored.with("keyBytes", "L") and safe)
+    .then(commitOK("none"))
+    .expect(result == "subject_changed" and effect == "none" and s.work == noWork and
+      s.committed == Set() and s.rowA == "absent" and s.rowB == "absent" and s.slot == noSlot and safe)
     .then(committedFinish("B", "login", 0))
+    .expect(effect == "counter_committed" and s.committed == Set("B1") and s.stored.keyBytes == "L" and
+      s.work.snapshot == s.stored and s.subject == s.stored and safe)
     .then(reserveSlot("hashA", "none")).expect(result == "reserved" and safe)
-    .then(sampleSubject("exact")).expect(s.work.snapshot.keyBytes == "L" and s.subject.keyBytes == "K" and safe)
+    .then(sampleSubject("key_bytes"))
+    .expect(inp.op == "subjectChanged" and inp.rawClass == "key_bytes" and
+      s.stored.keyBytes == "L" and s.work.snapshot == s.stored and
+      s.subject == s.stored.with("keyBytes", "K") and safe)
     .then(insertOK)
-    .expect(result == "subject_changed" and effect == "none" and s.rowA == "absent" and s.slot == noSlot and safe)
+    .expect(result == "subject_changed" and effect == "none" and s.work == noWork and
+      s.committed == Set("B1") and s.rowA == "absent" and s.rowB == "absent" and s.slot == noSlot and safe)
 
   run zeroCounter_run = checkedAssertion.then(commitOK("none"))
     .expect(effect == "counter_committed" and observed.liveSubject.counter == 0 and s.subject.counter == 0 and safe)
