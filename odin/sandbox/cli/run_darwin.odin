@@ -5,6 +5,7 @@ import "core:strings"
 import "core:sys/posix"
 import sandbox ".."
 import approot "../../approot"
+import helpout "../../helpout"
 
 // Set by the handler of SIGINT, SIGTERM and, unless it was ignored, SIGHUP.
 // Lives for the process.
@@ -219,8 +220,7 @@ process_main :: proc(args: []string) -> int {
 		return 2
 	}
 	if o.help {
-		fmt.println(USAGE)
-		return 0
+		return helpout.write_help(USAGE + "\n")
 	}
 	if message := refusal_before_start(&o); message != "" {return fail(message)}
 	return execute(&o)

@@ -12,6 +12,7 @@ import appservice "../../appservice"
 import appshell "../../appshell"
 import desktopapp "../../desktopapp"
 import jobs "../../desktopjobs"
+import helpout "../../helpout"
 import topics_screen "../../appscreens/topics"
 import settings_screen "../../appscreens/settings"
 
@@ -29,8 +30,7 @@ main :: proc() {
 // Arguments are checked before anything starts.
 run :: proc(args: []string) -> int {
 	if len(args) == 1 && args[0] == "--help" {
-		fmt.println(USAGE)
-		return 0
+		return helpout.write_help(USAGE + "\n", "noko-app: error: writing the result failed\n")
 	}
 	if len(args) != 0 {
 		fmt.eprintln(USAGE)

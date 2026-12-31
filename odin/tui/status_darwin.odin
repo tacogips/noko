@@ -3,6 +3,7 @@ package tui
 import "core:fmt"
 import ui "../../vendor/neko"
 import tty "../../vendor/neko/tty"
+import helpout "../helpout"
 import host "../runhost"
 import input "../terminalinput"
 
@@ -97,8 +98,7 @@ paint_footer :: proc(s: ^ui.Screen, footer: ui.Rect, state: ^input.State, hints 
 
 process_main :: proc(tail: []string) -> int {
 	if len(tail) == 1 && tail[0] == "--help" {
-		fmt.println(HELP)
-		return 0
+		return helpout.write_help(HELP + "\n")
 	}
 	// The explicit control form and its private worker never reach the snapshot.
 	if len(tail) > 0 && tail[0] == WORKER_ARG {return worker_main(tail[1:])}

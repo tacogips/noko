@@ -7,6 +7,7 @@ import "core:sys/posix"
 import q "../../agentquota"
 import ca "../../configadmin"
 import fr "../../flowrun"
+import helpout "../../helpout"
 import quota "../../quotacli"
 import tui "../../tui"
 import tc "../../tuicontrol"
@@ -106,8 +107,7 @@ inspect_main :: proc(tail: []string) -> int {
 		return 2
 	}
 	if cfg.help {
-		fmt.println(tui.INSPECT_HELP)
-		return 0
+		return helpout.write_help(tui.INSPECT_HELP + "\n")
 	}
 	if !tui.inspect_available() {
 		fmt.eprintln("noko tui: inspection requires terminal input and output")
