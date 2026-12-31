@@ -93,9 +93,9 @@ module x_collect_author {
       input' = i, s' = updatedState,
       noPremature' = (updatedState.identity == s.identity and updatedState.sinceId != s.sinceId
         implies sealed(s, i)),
-      atomicPage' = (i.op != "open" and not(regular(s, i)) implies history(s) == history(updatedState))
+      atomicPage' = ((i.op != "open" and not(regular(s, i)) implies history(s) == history(updatedState))
         and (i.op == "page" and updatedState.attempted > s.attempted and not(regular(s, i))
-          implies updatedState.posts == s.posts and updatedState.authorDeltas == s.authorDeltas)
+          implies updatedState.posts == s.posts and updatedState.authorDeltas == s.authorDeltas))
     }
   }
 
