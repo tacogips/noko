@@ -148,13 +148,15 @@ class Local:
         return ["/usr/bin/sandbox-exec", "-p", self.profile(serve, old, document, home),
                 str(self.binary), *map(str, args)]
 
-    def cli(self, *args, rc=0, document=False, home=None):
+    def cli(self, *args, rc=0, document=False, home=None, expected_error=None):
         env = {**self.env, "HOME": str(home)} if home is not None else self.env
         p = subprocess.run(self.argv(args, document=document, home=home), cwd=self.cwd, env=env, input=b"",
                            capture_output=True, timeout=10)
         equal(p.returncode, rc, f"{args} exit, stderr {p.stderr!r}")
         if rc:
             equal(p.stdout, b"", f"{args} refused without stdout")
+            if expected_error is not None:
+                equal(p.stderr, expected_error, f"{args} usage")
             require(p.stderr.startswith((b"usage:", b"noko:")) or p.stderr == b"", f"{args} unexpected error")
         else:
             equal(p.stderr, b"", f"{args} stderr")
@@ -323,8 +325,14 @@ def serve_comparison(lab, reader):
 def local_cli(lab):
     root = lab.cli("--help").decode()
     require("noko service discover" in root or "noko service key --help" in root, "top-level service help")
+    usage = (b"usage: noko service discover [--root DIR] --profile inspect|reader "
+             b"[--scope discover|read ...] [--id ID] [--executable-only]\n"
+             b"usage: noko service serve --once --root DIR --profile inspect|reader\n")
+    for flag in ("--help", "-h"):
+        lab.cli("service", flag, rc=2, expected_error=usage)
     for args, needle in (
-        (("service", "--help"), b"noko service effects"),
+        (("service", "--help", "--effects"), b"noko service effects"),
+        (("service", "-h", "--effects"), b"noko service effects"),
         (("service", "effects", "--help"), b"Scopes only narrow visibility"),
         (("service", "serve", "--effects", "--help"), b"--effects"),
         (("help", "service"), b"connectorEffects"),

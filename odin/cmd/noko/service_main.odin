@@ -15,7 +15,10 @@ service_main :: proc(args: []string) -> int {
 	// Managed loopback grants. Its own exact parser owns every later word.
 	if len(args) > 0 && args[0] == "key" {return service_key_main(args[1:])}
 	if len(args) > 0 && args[0] == "effects" {return service_effects_main(args[1:])}
-	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {return service_effects_root_help()}
+	// Bare --help has the frozen discover/serve usage contract on stderr.
+	if len(args) == 2 && (args[0] == "--help" || args[0] == "-h") && args[1] == "--effects" {
+		return service_effects_root_help()
+	}
 	if len(args) == 0 || args[0] != "discover" {return service_usage()}
 	profile := ""
 	id := ""

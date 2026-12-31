@@ -5,6 +5,7 @@ Discover the services and connector effects of this build and issue short access
 ## Commands
 
 ```text
+noko service --help --effects
 noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]
 noko service effects --profile inspect|reader [--scope discover|read ...] [--id ID]
 noko service serve --once --root DIR --profile inspect|reader
