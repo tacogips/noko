@@ -16,7 +16,6 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-@(private = "file")
 foreign import source_fixture_libc "system:c"
 foreign source_fixture_libc {
 	@(private = "file", link_name = "flock")
@@ -149,16 +148,17 @@ source_fixture_id :: proc(s: posix.stat_t) -> dd.Root_ID {
 }
 
 @(private = "file")
-source_fixture_dir :: proc(parent: posix.FD, leaf: cstring, mode: posix.mode_t) -> posix.FD {
-	if posix.mkdirat(parent, leaf, mode) != .OK do return -1
+source_fixture_dir :: proc(parent: posix.FD, leaf: cstring, mode: u16) -> posix.FD {
+	if posix.mkdirat(parent, leaf, transmute(posix.mode_t)mode) != .OK do return -1
 	return posix.openat(parent, leaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 }
 
 @(private = "file")
-source_fixture_write :: proc(t: ^testing.T, parent: posix.FD, leaf: cstring, mode: posix.mode_t, bytes: []u8) -> bool {
-	fd := posix.openat(parent, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, mode)
+source_fixture_write :: proc(t: ^testing.T, parent: posix.FD, leaf: cstring, mode: u16, bytes: []u8) -> bool {
+	permissions := transmute(posix.mode_t)mode
+	fd := posix.openat(parent, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, permissions)
 	if !testing.expect(t, fd >= 0) do return false
-	ok := posix.fchmod(fd, mode) == .OK
+	ok := posix.fchmod(fd, permissions) == .OK
 	remaining := bytes
 	for ok && len(remaining) > 0 {
 		n := posix.write(fd, raw_data(remaining), uint(len(remaining)))
@@ -189,7 +189,13 @@ source_fixture_roots :: proc(t: ^testing.T, f: ^Source_Fixture, r: ^Approval_Req
 	tmp, made := os.make_directory_temp("", "noko source continuity-*", context.allocator)
 	if !testing.expect_value(t, made, nil) do return false
 	f.tmp = tmp
-	dirs := [Source_Fixture_Root]string{"run owner/workspace", "run owner", "reviewed export", "reviewed tools", "release parent"}
+	dirs := [Source_Fixture_Root]string{
+		.Workspace = "run owner/workspace",
+		.Run = "run owner",
+		.Export = "reviewed export",
+		.Toolchain = "reviewed tools",
+		.Parent = "release parent",
+	}
 	if !testing.expect_value(t, os.make_directory(fmt.tprintf("%s/run owner", tmp), os.perm(0o700)), nil) do return false
 	roots: [Source_Fixture_Root]local.Release_Source_Root
 	for dir, i in dirs {
@@ -202,7 +208,9 @@ source_fixture_roots :: proc(t: ^testing.T, f: ^Source_Fixture, r: ^Approval_Req
 		st: posix.stat_t
 		path := &f.canonical[i]
 		if !testing.expect(t, posix.fstat(fd, &st) == .OK &&
-		                      posix.fcntl(fd, posix.FCNTL_Cmd(50), raw_data(path[:])) >= 0) do return false
+		                      posix.fcntl(fd, posix.FCNTL_Cmd(50), raw_data(path[:])) >= 0) {
+			return false
+		}
 		n := strings.index_byte(string(path[:]), 0)
 		if !testing.expect(t, n > 0) do return false
 		roots[i] = {source_fixture_id(st), string(path[:n])}
@@ -219,12 +227,12 @@ source_fixture_build :: proc(t: ^testing.T, f: ^Source_Fixture, r: ^Approval_Req
 	ws := posix.FD(os.fd(f.roots[.Workspace]))
 	f.build = source_fixture_dir(ws, SOURCE_BUILD_LEAF, 0o700)
 	if !testing.expect(t, f.build >= 0) do return false
-	leaves := [dd.Role]cstring{"noko-app", "noko", "noko-storage"}
-	entries := [dd.Role]string{"odin/cmd/noko-app", "odin/cmd/noko", "odin/cmd/noko-storage"}
+	leaves := [dd.Role]cstring{.App = "noko-app", .CLI = "noko", .Storage = "noko-storage"}
+	entries := [dd.Role]string{.App = "odin/cmd/noko-app", .CLI = "odin/cmd/noko", .Storage = "odin/cmd/noko-storage"}
 	vets := [dd.Role]string{
-		"-vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen",
-		"-vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview,quotacli,storagecli",
-		"-vet-packages:main,storage",
+		.App = "-vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen",
+		.CLI = "-vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview,quotacli,storagecli",
+		.Storage = "-vet-packages:main,storage",
 	}
 	w: Source_Fixture_Wire
 	source_fixture_text(&w, "noko-desktop-build/v1")
@@ -336,11 +344,13 @@ source_fixture_stage :: proc(t: ^testing.T, f: ^Source_Fixture, r: ^Approval_Req
 	short, version_err := dd.short_version(r.stage.version)
 	if !testing.expect_value(t, version_err, dd.Error.None) do return false
 	plist := fmt.tprintf(SOURCE_FIXTURE_PLIST, short, r.stage.build_number)
-	for entry, i in ENGINE_SIGNED_LAYOUT[1:dd.BUNDLE_MEMBER_COUNT+1] {
+	layout := ENGINE_SIGNED_LAYOUT
+	parents, leaves := SOURCE_FIXTURE_PARENTS, SOURCE_FIXTURE_LEAVES
+	for entry, i in layout[1:dd.BUNDLE_MEMBER_COUNT+1] {
 		m := &r.stage.members[i]
 		m.name, m.role, m.mode = entry.path, entry.role, entry.mode
-		parent := dirs[SOURCE_FIXTURE_PARENTS[i]]
-		leaf := SOURCE_FIXTURE_LEAVES[i]
+		parent := dirs[parents[i]]
+		leaf := leaves[i]
 		if entry.kind == .Directory {
 			m.kind = .Directory
 			dirs[i+1] = source_fixture_dir(parent, leaf, 0o755)
@@ -357,10 +367,11 @@ source_fixture_stage :: proc(t: ^testing.T, f: ^Source_Fixture, r: ^Approval_Req
 			m.kind, bytes = .Icon, f.icon[:icon_size]
 		}
 		m.length, m.digest = u64(len(bytes)), dd.digest_bytes(bytes)
-		if !source_fixture_write(t, parent, leaf, posix.mode_t(m.mode), bytes) do return false
+		if !source_fixture_write(t, parent, leaf, m.mode, bytes) do return false
 	}
+	perms: u16 = 0o755
 	for fd in dirs {
-		if fd >= 0 && !testing.expect_value(t, posix.fchmod(fd, 0o755), .OK) do return false
+		if fd >= 0 && !testing.expect_value(t, posix.fchmod(fd, transmute(posix.mode_t)perms), .OK) do return false
 	}
 	r.icon = dd.digest_bytes(f.icon[:icon_size])
 	w: Source_Fixture_Wire
@@ -639,7 +650,9 @@ source_read_checks_authority_clock_cleanup_and_lock_release :: proc(t: ^testing.
 	defer testing.expect_value(t, source_read_close(&owner), engine_ok())
 
 	if !testing.expect_value(t, source_read_open(&owner, ws, ws, &f.projection, &f.input, &f, source_fixture_current),
-	                         engine_refuse(.Identity)) do return
+	                         engine_refuse(.Identity)) {
+		return
+	}
 	for fault in 0..<6 {
 		if !testing.expect_value(t, source_fixture_open(&f, &owner), engine_ok()) do return
 		f.clock = 2

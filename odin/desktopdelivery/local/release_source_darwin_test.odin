@@ -685,12 +685,16 @@ release_source_continuity_detects_equal_byte_replacements :: proc(t: ^testing.T)
 		case 2: // A different staged app with independently valid new creation evidence.
 			stage := cstring(raw_data(f.stage_leaf[:]))
 			if !testing.expect(t, posix.renameat(ws.directory.fd, stage, ws.directory.fd, "prior-stage") == .OK &&
-			                      posix.renameat(store.directory.fd, evidence, store.directory.fd, "prior-evidence") == .OK) do return
+			                      posix.renameat(store.directory.fd, evidence, store.directory.fd, "prior-evidence") == .OK) {
+				return
+			}
 			stage_closed := posix.close(f.stage_fd)
 			macos_closed := posix.close(f.macos_fd)
 			f.stage_fd, f.macos_fd = -1, -1
 			if !testing.expect(t, stage_closed == .OK && macos_closed == .OK &&
-			                      posix.mkdirat(ws.directory.fd, stage, file_mode(0o700)) == .OK) do return
+			                      posix.mkdirat(ws.directory.fd, stage, file_mode(0o700)) == .OK) {
+				return
+			}
 			f.stage_fd = posix.openat(ws.directory.fd, stage, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 			if !testing.expect(t, f.stage_fd >= 0) do return
 			f.creation = {}
@@ -700,7 +704,9 @@ release_source_continuity_detects_equal_byte_replacements :: proc(t: ^testing.T)
 		replaced, read := read_release_source(ws, f.expected, lease, context.allocator)
 		defer release_source_destroy(&replaced)
 		if !testing.expect(t, read == refusal(.None) && first.description == replaced.description &&
-		                      first.build == replaced.build && first.bundle == replaced.bundle) do return
+		                      first.build == replaced.build && first.bundle == replaced.bundle) {
+			return
+		}
 		for bytes, i in first.files do testing.expect(t, slice.equal(bytes, replaced.files[i]))
 		testing.expect(t, !release_source_same_continuity(&first, &replaced))
 		testing.expect(t, release_source_same_continuity(&first, &second))
