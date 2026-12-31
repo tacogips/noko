@@ -854,7 +854,12 @@ class Session:
 
     def request(self, validate):
         entry = self.plan[self.at]
-        self.transcript.request(self.driver.read, entry.kind, validate)
+
+        def received(body):
+            self.event(entry.call, "entry", entry.step)
+            validate(body)
+
+        self.transcript.request(self.driver.read, entry.kind, received)
         return entry
 
     def reply(self, payload=b"", result=None):
@@ -864,9 +869,6 @@ class Session:
         self.driver.write(oracle.encode_frame(frame))
         self.event(entry.call, "return", entry.step, result)
         self.at += 1
-
-    def begin(self, entry):
-        self.event(entry.call, "entry", entry.step)
 
     def native_result(self, raw, step):
         result = _outcome(raw)
@@ -911,7 +913,7 @@ class Session:
 
     def current(self, entry):
         result = _outcome(COMPLETE)
-        sample = dict(event=len(self.actual["prefix"]) - 1, owner="fixture", custody="unavailable",
+        sample = dict(event=None, owner="fixture", custody="unavailable",
                       before=None, now=None, after=None, grant=None,
                       grantDeadline=str(self.projection.grant_deadline),
                       requestDeadline=str(self.projection.request_deadline),
@@ -919,6 +921,8 @@ class Session:
                       deliveredNow=None, deliveredResult=None)
 
         def validate(body):
+            sample["event"] = len(self.actual["prefix"]) - 1
+            self.evidence["samples"].append(sample)
             direct = entry.call == "direct_current"
             need(len(body) == 9 + GRANT_SIZE + 3 * direct and body[0] == STEPS[entry.step]
                  and body[9:9 + GRANT_SIZE] == self.grant, "current boundary or grant")
@@ -946,7 +950,6 @@ class Session:
                 raise
             self.previous = now
 
-        self.evidence["samples"].append(sample)
         self.request(validate)
         sample["ownerResult"] = result
         self.reply(COMPLETE + struct.pack(">Q", self.previous) + self.grant, result)
@@ -957,7 +960,6 @@ class Session:
         for index in FILE_SLOTS:
             entry = self.plan[self.at]
             need((entry.kind, entry.view, entry.index) == (7, view, index), "chunk plan")
-            self.begin(entry)
             chunk = None
 
             def validate(body):
@@ -1044,9 +1046,7 @@ class Session:
 
     def exchange(self):
         base = self.inputs.baseline
-        self.begin(self.plan[self.at])
         self.empty(self.projection.inspect)
-        self.begin(self.plan[self.at])
 
         def inventory(raw):
             self.exact(self.inputs.inventory)(raw)
@@ -1055,23 +1055,21 @@ class Session:
 
         self.request(inventory)
         self.reply()
-        self.begin(self.plan[self.at])
 
         def inspect(raw):
             need(oracle.decode_inspected(raw) == base.bundle, "native inspected rows")
-            self.current_custody(deep=True)
-            need(_observe_source(base) == base.bundle, "independent staged inspection")
-            _check_build_cut(self.inputs.build_cut, base)
-            _original_nodes(self.evidence, "inspection-agreement", base)
+            with _work_lock(self.inputs.descriptors[0]):
+                self.current_custody(deep=True)
+                need(_observe_source(base) == base.bundle, "independent staged inspection")
+                _check_build_cut(self.inputs.build_cut, base)
+                _original_nodes(self.evidence, "inspection-agreement", base)
 
         self.request(inspect)
         self.reply()
         self.grant, body = self.projection.issue(self.inputs)
         for offset in range(0, len(body), oracle.CHUNK_SIZE):
-            self.begin(self.plan[self.at])
             self.empty(struct.pack(">II", len(body), offset) + body[offset:offset + oracle.CHUNK_SIZE])
 
-        self.begin(self.plan[self.at])
         boundary = bytes([STEPS["Produce_Grant"]]) + self.grant
 
         def consume(raw):
@@ -1086,7 +1084,6 @@ class Session:
         self.reply(COMPLETE, _outcome(COMPLETE))
         while self.at < len(self.plan):
             entry = self.plan[self.at]
-            self.begin(entry)
             if entry.kind == 5:
                 self.current(entry)
             elif entry.kind == 6:
