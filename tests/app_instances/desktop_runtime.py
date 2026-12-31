@@ -123,7 +123,7 @@ def overlap(base, noko, driver):
     child_exits = c.run_driver("desktop-overlap", c.model)
     require([entry["session"] for entry in child_exits] == [1, 2, 3], "reaps for exact A/B/C")
     require(len({entry["ticket"] for entry in child_exits}) == 3, "separate one-use tickets")
-    for label in "abc":
+    for session, label in enumerate("abc", 1):
         path = c.base / label / "claude.obs"
         observed = [json.loads(line) for line in path.read_text().splitlines()]
         launches = [row for row in observed if "argv" in row]
@@ -131,8 +131,15 @@ def overlap(base, noko, driver):
                 f"{label}: expected one fixture dispatch")
         argv = launches[0]["argv"]
         require(argv[argv.index("--model") + 1] == c.model, "model was replaced at dispatch")
-        require(launches[0]["home"] == str(c.base / label / "private"), "wrong per-grant home")
+        # The ordinary Claude grant uses its own home directly. Concurrent
+        # grants isolate the dispatch using the complete flowrun ticket.
+        expected = c.base / label / "private"
+        if session != 1:
+            expected /= f"c-{session}-1-2-0-0"
+        require(launches[0]["home"] == str(expected), f"{label}: wrong per-grant home")
         require(gone(launches[0]["pid"]), "offline fixture child was not reaped")
+        if session != 1:
+            require(not os.path.lexists(expected), f"{label}: dispatch home survived reap")
     reopened = c.executions()
     require({session: row["status"] for session, row in reopened.items()} ==
             {1: "cancelled", 2: "completed", 3: "completed"}, "independent durable winners")

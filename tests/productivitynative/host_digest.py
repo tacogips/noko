@@ -40,13 +40,14 @@ def register_digest(journey, name, *, first=2, replace=False):
     plan = {
         "format": "noko-plan-2",
         "id": name,
-        "entryStepId": "effect",
-        "nodes": [{"id": "digest", "kind": "native", "native": {
+        "entryStepId": "start",
+        "nodes": [{"id": "seed", "kind": "literal", "text": "start"},
+                  {"id": "digest", "kind": "native", "native": {
             "op": "gmail.digest", "version": 1, "account": "reader",
             "operands": {"q": Q, "first": first},
         }}],
-        "steps": [{"id": "effect", "nodeId": "digest"}],
-        "transitions": [],
+        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "effect", "nodeId": "digest"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "effect"}}],
     }
     source = json.dumps(plan, separators=(",", ":")).encode() + b"\n"
     filename = name + ("-replacement" if replace else "") + ".json"
