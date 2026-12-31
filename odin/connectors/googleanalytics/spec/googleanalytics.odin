@@ -45,7 +45,7 @@ Texts :: distinct string // JSON array
 JSON :: distinct string
 Page :: struct {size: u16, token: string}
 Input :: struct {name: string, value: Value}
-Arguments :: struct {args: [6]Input, count: u8, select: Selection}
+Arguments :: struct {operation: ID, args: [6]Input, count: u8, select: Selection}
 Read :: distinct Arguments
 Write :: distinct Arguments
 Delete :: distinct Arguments
@@ -96,8 +96,10 @@ prefix :: proc(service: Service) -> string {
 	return ""
 }
 
-pack :: proc(effect: Effect, args: Arguments) -> Operands {
-	switch effect {
+pack :: proc(id: ID, fields: Arguments) -> Operands {
+	args := fields
+	args.operation = id
+	switch get(id).effect {
 	case .Read: return Read(args)
 	case .Write: return Write(args)
 	case .Delete: return Delete(args)
@@ -162,7 +164,7 @@ validate :: proc(id: ID, operands: Operands) -> Diagnostic {
 	row := get(id)
 	if !row.supported do return .Unsupported
 	args, effect := unpack(operands)
-	if row.effect != effect || int(args.count) > len(args.args) do return .Invalid
+	if args.operation != id || row.effect != effect || int(args.count) > len(args.args) do return .Invalid
 	for arg, i in args.args {
 		if i >= int(args.count) {
 			if arg.name != "" || arg.value != nil do return .Surplus
@@ -217,8 +219,8 @@ report_input :: proc(field: string) -> string {
 	return ""
 }
 
-models :: proc() -> [4][]Model {
-	return {MODEL_DATA_0[:], MODEL_DATA_1[:], MODEL_DATA_2[:], MODEL_DATA_3[:]}
+models :: proc() -> [5][]Model {
+	return {BASE_MODELS[:], MODEL_DATA_0[:], MODEL_DATA_1[:], MODEL_DATA_2[:], MODEL_DATA_3[:]}
 }
 
 model_fields :: proc(name: string) -> []Field {

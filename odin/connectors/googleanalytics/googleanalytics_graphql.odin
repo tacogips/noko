@@ -26,7 +26,7 @@ Document_Error :: enum u8 {Invalid, Unsupported, Tier, Ok}
 Variable :: struct {
 	name, type_name: string,
 	value: strict.Node,
-	used: bool,
+	used, nonnull_default: bool,
 }
 
 @(private)
@@ -70,13 +70,15 @@ parse_document :: proc(text, variables: string, tier: spec.Role, a: mem.Allocato
 				if !graphql_type(&g.p, 0) do return {}, .Invalid
 				type_name := text[start:g.p.at]
 				variable, present := strict.member(supplied, key)
+				nonnull_default := false
 				if take(&g.p, '=') {
 					fallback, ok := graph_value(&g, 0, false)
 					if !ok || !input_valid(fallback, type_name) do return {}, .Invalid
 					if !present do variable = fallback
+					nonnull_default = fallback.kind != .Null
 				}
 				if !input_valid(variable, type_name) do return {}, .Invalid
-				g.variables[g.count] = {key, type_name, variable, false}
+				g.variables[g.count] = {key, type_name, variable, false, nonnull_default}
 				g.count += 1
 			}
 		}
@@ -96,7 +98,7 @@ parse_document :: proc(text, variables: string, tier: spec.Role, a: mem.Allocato
 		if take(&g.p, ':') do field = name(&g.p)
 		row := spec.field_row(field)
 		if row.id == 0 do return {}, .Invalid
-		if row.role > tier || (row.effect != .Read) != doc.mutation do return {}, .Tier
+		if !schema_allowed(row, tier) || (row.effect != .Read) != doc.mutation do return {}, .Tier
 		if !row.supported do return {}, .Unsupported
 		for prior in doc.roots[:doc.count] {
 			if prior.key == key do return {}, .Invalid
@@ -107,6 +109,15 @@ parse_document :: proc(text, variables: string, tier: spec.Role, a: mem.Allocato
 			for !take(&g.p, ')') {
 				arg_name := name(&g.p)
 				if arg_name == "" || !take(&g.p, ':') do return {}, .Invalid
+				desc: spec.Argument
+				if arg_name == "confirm" && row.effect == .Delete {
+					desc = {name = "confirm", kind = .Text, required = true}
+				} else {
+					for argument in row.arguments {
+						if argument.name == arg_name do desc = argument
+					}
+				}
+				if desc.name == "" || !argument_syntax(&g, row, desc) do return {}, .Invalid
 				node, ok := graph_value(&g, 0, true)
 				if !ok do return {}, .Invalid
 				if arg_name == "confirm" && row.effect == .Delete {
@@ -140,7 +151,7 @@ parse_document :: proc(text, variables: string, tier: spec.Role, a: mem.Allocato
 		} else if object {
 			return {}, .Invalid
 		}
-		operands := spec.pack(row.effect, args)
+		operands := spec.pack(row.id, args)
 		if spec.validate(row.id, operands) != .Ok do return {}, .Invalid
 		if confirmation != "" && confirmation != spec.resource(args, row) do return {}, .Invalid
 		doc.roots[doc.count] = {key, row.id, operands, confirmation}
@@ -273,27 +284,18 @@ preflight :: proc(cmd: Command, a: mem.Allocator) -> bool {
 schema :: proc(role: spec.Role, out: []u8) -> (int, bool) {
 	if role == .Invalid do return 0, false
 	w := Writer{bytes = out}
-	put(&w, "scalar JSON\n\ntype PageInfo {\n  nextPageToken: String\n}\n\n")
-	put(&w, "input GAPageInput {\n  pageSize: Int\n  nextPageToken: String\n}\n\n")
-	put(&w, "input GTMPageInput {\n  nextPageToken: String\n}\n\n")
-	for groups in spec.models() {
-		for model in groups do schema_type(&w, "type", model)
+	put(&w, "scalar JSON\n\n")
+	for group, i in spec.models() {
+		if role != .Reader && i != 0 do break
+		for model in group do schema_type(&w, "type", model)
 	}
-	for model in spec.INPUT_DATA do schema_type(&w, "input", model)
-	for model in spec.INPUT_ENUMS do schema_type(&w, "enum", model)
-	for i in 1..=spec.ROW_COUNT {
-		row := spec.get(spec.ID(i))
-		if !strings.has_suffix(row.model, "Connection") do continue
-		first := true
-		for j in 1..<i {
-			if spec.get(spec.ID(j)).model == row.model do first = false
-		}
-		if !first do continue
-		put(&w, "type ")
-		put(&w, row.model)
-		put(&w, " {\n  nodes: [")
-		put(&w, row.model[:len(row.model)-len("Connection")])
-		put(&w, "!]!\n  pageInfo: PageInfo!\n}\n\n")
+	if role == .Reader {
+		put(&w, "type PageInfo {\n  nextPageToken: String\n}\n\n")
+		put(&w, "input PageInput {\n  pageSize: Int\n  nextPageToken: String\n}\n\n")
+		put(&w, "input GtmPageInput {\n  nextPageToken: String\n}\n\n")
+		for model in spec.INPUT_DATA do schema_type(&w, "input", model)
+		for model in spec.INPUT_ENUMS do schema_type(&w, "enum", model)
+		schema_connections(&w)
 	}
 	put(&w, "type Query {\n")
 	schema_roots(&w, role, false)
@@ -304,6 +306,24 @@ schema :: proc(role: spec.Role, out: []u8) -> (int, bool) {
 		put(&w, "}\n")
 	}
 	return w.n if !w.full else 0, !w.full
+}
+
+@(private)
+schema_connections :: proc(w: ^Writer) {
+	for i in 1..=spec.ROW_COUNT {
+		row := spec.get(spec.ID(i))
+		if !strings.has_suffix(row.model, "Connection") do continue
+		first := true
+		for j in 1..<i {
+			if spec.get(spec.ID(j)).model == row.model do first = false
+		}
+		if !first do continue
+		put(w, "type ")
+		put(w, row.model)
+		put(w, " {\n  nodes: [")
+		put(w, row.model[:len(row.model)-len("Connection")])
+		put(w, "!]!\n  pageInfo: PageInfo!\n}\n\n")
+	}
 }
 
 @(private)
@@ -328,7 +348,7 @@ schema_type :: proc(w: ^Writer, kind: string, model: spec.Model) {
 schema_roots :: proc(w: ^Writer, role: spec.Role, mutations: bool) {
 	for i in 1..=spec.ROW_COUNT {
 		row := spec.get(spec.ID(i))
-		if row.role > role || (row.effect != .Read) != mutations do continue
+		if !schema_allowed(row, role) || (row.effect != .Read) != mutations do continue
 		put(w, "  ")
 		put(w, row.field)
 		has_confirm := row.effect == .Delete
@@ -344,7 +364,7 @@ schema_roots :: proc(w: ^Writer, role: spec.Role, mutations: bool) {
 				input := spec.report_input(row.field)
 				put(w, "JSON" if input == "" else input)
 			case .Texts: put(w, "[String!]")
-			case .Page: put(w, "GTMPageInput" if row.service == .Tag_Manager else "GAPageInput")
+			case .Page: put(w, "GtmPageInput" if row.service == .Tag_Manager else "PageInput")
 			}
 			if argument.required do byte(w, '!')
 		}
@@ -358,4 +378,41 @@ schema_roots :: proc(w: ^Writer, role: spec.Role, mutations: bool) {
 		if !row.supported do put(w, " @deprecated(reason: \"Unsupported provider operation\")")
 		byte(w, '\n')
 	}
+}
+
+@(private)
+schema_allowed :: proc(row: spec.Row, tier: spec.Role) -> bool {
+	if row.role > tier do return false
+	if tier == .Reader || row.role != .Reader do return true
+	return row.field == "gaAccount" || row.field == "gaDataSharingSettings"
+}
+
+@(private)
+argument_syntax :: proc(g: ^Graph_Parser, row: spec.Row, desc: spec.Argument) -> bool {
+	p := g.p
+	space(&p)
+	if p.at == len(p.source) do return false
+	if !take(&p, '$') {
+		if desc.kind == .Resource || desc.kind == .Text do return p.source[p.at] == '"'
+		return true
+	}
+	key := name(&p)
+	expected: string
+	switch desc.kind {
+	case .Resource, .Text: expected = "String"
+	case .Flag: expected = "Boolean"
+	case .Texts: expected = "[String!]"
+	case .Json:
+		expected = spec.report_input(row.field)
+		if expected == "" do expected = "JSON"
+	case .Page: expected = "GtmPageInput" if row.service == .Tag_Manager else "PageInput"
+	}
+	for variable in g.variables[:g.count] {
+		if variable.name != key do continue
+		is_nonnull := strings.has_suffix(variable.type_name, "!")
+		variable_type := variable.type_name
+		if is_nonnull do variable_type = variable_type[:len(variable_type)-1]
+		return expected == variable_type && (!desc.required || is_nonnull || variable.nonnull_default)
+	}
+	return false
 }

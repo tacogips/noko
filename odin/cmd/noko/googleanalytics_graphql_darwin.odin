@@ -105,7 +105,7 @@ googleanalytics_parse_graphql :: proc(args: []string) -> (Google_Analytics_Docum
 		} else {
 			if r.read_count != 2 || r.source == r.variables do return {}, false
 			if !((r.reads[0] == r.source && r.reads[1] == r.variables) ||
-			     (r.reads[1] == r.source && r.reads[0] == r.variables)) do return {}, false
+			     (r.reads[1] == r.source && r.reads[0] == r.variables)) {return {}, false}
 		}
 	}
 	return r, true

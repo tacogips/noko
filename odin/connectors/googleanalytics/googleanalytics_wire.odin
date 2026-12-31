@@ -214,6 +214,18 @@ input_valid :: proc(node: strict.Node, type_name: string) -> bool {
 	case "JSON": return true
 	case "String": return node.kind == .String && spec.safe_text(node.text, spec.MAX_DOCUMENT)
 	case "Boolean": return node.kind == .Bool
+	case "PageInput", "GtmPageInput":
+		if node.kind != .Object do return false
+		for key, i in node.keys {
+			switch key {
+			case "pageSize":
+				if type_name == "GtmPageInput" || !input_valid(node.items[i], "Int") do return false
+			case "nextPageToken":
+				if !input_valid(node.items[i], "String") do return false
+			case: return false
+			}
+		}
+		return true
 	case "Int":
 		if node.kind != .Number do return false
 		n, ok := strconv.parse_i64(node.text)

@@ -68,7 +68,7 @@ googleanalytics_workflow_decode_with :: proc(id: ga.ID, value: Social_Literal, a
 		}
 		if !found do return nil, false
 	}
-	operands := ga.pack(row.effect, args)
+	operands := ga.pack(id, args)
 	if ga.validate(id, operands) != .Ok do return nil, false
 	return operands, true
 }

@@ -59,7 +59,7 @@ Google_Analytics_Host :: struct {
 	key: effects.Digest,
 	owner: [96]u8,
 	env: social.Env,
-	google: google.Env,
+	google_env: google.Env,
 	oauth: transport.Client,
 	peer: google.Social_Provider,
 	host: ga.Host,
@@ -133,7 +133,7 @@ googleanalytics_open :: proc(h: ^Google_Analytics_Host, a: mem.Allocator, creden
 	if journal_needed {
 		if journal_create {
 			if created := posix.mkdirat(h.app, "googleanalytics", transmute(posix.mode_t)u16(0o700));
-			   created != .OK && created != .EEXIST {return false}
+			   created != .OK && posix.errno() != .EEXIST {return false}
 			if posix.fsync(h.app) != .OK do return false
 		}
 		h.journal = posix.openat(h.app, "googleanalytics", {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
@@ -154,8 +154,8 @@ googleanalytics_open :: proc(h: ^Google_Analytics_Host, a: mem.Allocator, creden
 		gate = {h, googleanalytics_alive, googleanalytics_active, deadline},
 	}
 	if transport.client_open(&h.oauth, {hosts = googleanalytics_oauth_hosts[:]}, context.allocator) != .None do return false
-	h.google = {store = &h.credentials, client = &h.oauth, cancel = &googleanalytics_cancel, now = googleanalytics_now}
-	h.peer = {&h.google, &h.env.gate}
+	h.google_env = {store = &h.credentials, client = &h.oauth, cancel = &googleanalytics_cancel, now = googleanalytics_now}
+	h.peer = {&h.google_env, &h.env.gate}
 	h.env.provider = google.social_provider(&h.peer)
 	h.host = {
 		auth = &h.env, execution = {user = h, dir = h.journal, key = &h.key, cancel = &googleanalytics_cancel,
@@ -201,11 +201,11 @@ googleanalytics_login :: proc(ctx: rawptr, profile: social.Profile, account: str
 	defer google.client_destroy(&config)
 	if google.client_parse(raw_client, &config) != .None do return .Invalid
 	if h.import_credential do return googleanalytics_import(h, policy, &config, root, owner, a)
-	h.google.say = proc(_: rawptr, line: string) {
+	h.google_env.say = proc(_: rawptr, line: string) {
 		_ = service_error(line, 0)
 		_ = service_error("\n", 0)
 	}
-	if google.social_sign_in(&h.google, &h.env, policy, &config) != .Ok do return .Login_Required
+	if google.social_sign_in(&h.google_env, &h.env, policy, &config) != .Ok do return .Login_Required
 	return .Ok
 }
 

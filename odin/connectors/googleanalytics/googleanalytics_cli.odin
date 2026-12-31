@@ -105,7 +105,7 @@ parse :: proc(argv: []string, scratch: mem.Allocator) -> (Command, bool) {
 		cmd.mode = .Status
 		return cmd, true
 	}
-	cmd.operands = spec.pack(row.effect, args)
+	cmd.operands = spec.pack(id, args)
 	if spec.validate(id, cmd.operands) != .Ok do return {}, false
 	switch row.effect {
 	case .Read:
