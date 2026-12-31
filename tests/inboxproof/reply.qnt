@@ -9,8 +9,9 @@ module reply {
     open: bool, blocked: str, armed: bool, witness: str,
     claim: str, session: int, generation: int, owner: int,
     log: str, logId: int, attempt: int, attemptGeneration: int,
-    // proof tracks custody of a fenced attempt through terminal release.
-    // journalSettled is the independent workflow_attempt_proofs.settled bit.
+    // proof tracks custody of a fenced attempt visible through the live slot.
+    // journalSettled reads workflow_attempt_proofs.settled by admittedId.
+    // Receipt pruning preserves that journal and clears the live slot fields.
     outcome: str, proof: str, journalSettled: bool, terminalSnapshot: bool, issuePhase: str,
     seen: str, seenChecked: bool, cursor: str, otherReceipt: bool,
     admittedId: int, projections: int, callbacks: int, posts: int,
@@ -29,11 +30,22 @@ module reply {
   pure val conflict = "Conflict"
   pure val absent = "Absent"
 
+  // The distinguished receipt cannot be readmitted over its old projection.
+  // Its admission identity and effect history survive removal of the slot.
+  val pruned = s.claim == absent and s.admittedId != 0
+  val knownOutcome = Set("Delivered", "Rejected").contains(s.outcome)
+
   // Custody, effect and cursor history are checked independently of retained
   // database rows, including after deletion. Counters saturate at two.
   val safe = and {
-    s.journalSettled iff Set("Delivered", "Rejected").contains(s.outcome),
-    s.journalSettled implies s.claim == "Released" and s.proof == "Settled" and s.attempt != 0,
+    // Of the prunable outcomes, only Delivered and Rejected have a POST.
+    s.journalSettled iff (knownOutcome or (pruned and s.posts == 1)),
+    (s.journalSettled and not(pruned)) implies
+      s.claim == "Released" and s.proof == "Settled" and s.attempt != 0,
+    pruned implies s.otherReceipt and s.owner == 0 and s.session == 0 and s.generation == 0
+      and s.attempt == 0 and s.attemptGeneration == 0 and s.outcome == absent
+      and s.proof == absent and not(s.terminalSnapshot)
+      and s.log == "Durable" and s.logId == s.admittedId,
     s.outcome == "Uncertain" implies not(s.journalSettled) and s.attempt == s.session and s.attempt != 0,
     s.projections <= 1,
     s.callbacks <= 1,
@@ -83,6 +95,8 @@ module reply {
   val ready = s.open and s.blocked == ""
   val armedHead = s.armed and s.cursor == "Prior"
   val projected = s.log == "Durable" and s.logId == s.session and s.session != 0
+  // This predicate is for the current receipt slot. A retained journal bit
+  // cannot satisfy it after prune, even when the exact log still exists.
   val terminal = s.claim == "Released" and s.terminalSnapshot
     and (if (s.outcome == "No_Effect") s.attempt == 0 and s.proof == absent
          else s.attempt == s.session and s.proof == "Settled")
@@ -384,7 +398,7 @@ module reply {
         0,
         if (committed and eligible) {
           ...s, otherReceipt: true, claim: absent, session: 0, generation: 0,
-          attempt: 0, attemptGeneration: 0, outcome: absent, proof: absent, journalSettled: false, terminalSnapshot: false,
+          attempt: 0, attemptGeneration: 0, outcome: absent, proof: absent, terminalSnapshot: false,
           blocked: if (write == "Commit") "" else "Storage"
         } else {
           ...s, otherReceipt: committed,
@@ -526,7 +540,8 @@ module reply {
     .then(recover(exact, "Commit")).expect(row.result == "Ok" and s.outcome == "Uncertain" and not(s.journalSettled))
     .then(crash("Keep")).then(reopen)
     .then(prune("Equal", "Room", "Commit"))
-    .expect(safe and not(noLost) and s.session == 1 and s.posts == 1)
+    .expect(safe and not(noLost) and s.session == 1 and s.attempt == 1
+      and s.proof == "Settled" and not(s.journalSettled) and s.otherReceipt and s.posts == 1)
 
   run prefix_run = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
     .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
@@ -543,9 +558,22 @@ module reply {
   run prune_run = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
     .then(project("Sync")).then(activate(exact, "Commit")).then(fence("Valid", "Commit"))
     .then(issue("Current")).then(transport("Current")).then(settle("Confirmed", exact, "Commit"))
-    .then(prune("Below", "Full", "Commit")).expect(row.result == "Full" and terminal)
-    .then(prune("Equal", "Full", "Commit")).expect(row.result == "Committed" and s.claim == absent)
-    .then(crash("Keep")).then(reopen).expect(not(noPrunedHead))
+    .then(prune("Below", "Full", "Commit"))
+    .expect(row.result == "Full" and terminal and s.journalSettled and not(s.otherReceipt))
+    .then(prune("Equal", "Full", "Commit"))
+    .expect(safe and row.result == "Committed" and pruned and s.journalSettled and not(terminal))
+    .then(crash("Keep")).then(reopen)
+    .expect(safe and not(noPrunedHead) and s.journalSettled and not(terminal))
     .then(reserve("B", exact, "Commit"))
-    .expect(safe and row.result == "Unrecorded" and s.posts == 1 and s.projections == 1)
+    .expect(safe and row.result == "Unrecorded" and row.id == 0 and pruned and s.journalSettled
+      and s.cursor == "Prior" and s.promotions == 0 and s.posts == 1 and s.projections == 1)
+
+  // A model-only control leaves the six exported named traces unchanged.
+  run no_effect_retention_test = init.then(arm).then(witness(exact)).then(reserve("A", exact, "Commit"))
+    .then(project("Sync")).then(abandon(exact, "Commit"))
+    .expect(safe and terminal and s.outcome == "No_Effect" and not(s.journalSettled))
+    .then(prune("Equal", "Full", "Commit"))
+    .expect(safe and row.result == "Committed" and pruned and not(terminal) and not(s.journalSettled))
+    .then(crash("Keep")).then(reopen)
+    .expect(safe and row.result == "Unrecorded" and not(s.journalSettled))
 }
