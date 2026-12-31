@@ -72,13 +72,16 @@ register_productivity_connector_cli :: proc "contextless" () {
 
 @(private)
 connector_family_help :: proc(args: []string) -> (int, bool) {
-	if len(args) == 0 || connector_cli_invalid {return 0, false}
-	for family in connector_cli_families[:connector_cli_count] {
-		if args[0] != family.id {continue}
-		if code, handled := connector_service_help(args); handled {return code, true}
-		return family.help(args)
+	if len(args) == 0 {return 0, false}
+	if !connector_cli_invalid {
+		for family in connector_cli_families[:connector_cli_count] {
+			if args[0] != family.id {continue}
+			if code, handled := connector_productivity_help(args, true); handled {return code, true}
+			if code, handled := connector_service_help(args); handled {return code, true}
+			return family.help(args)
+		}
 	}
-	return 0, false
+	return connector_productivity_help(args, false)
 }
 
 @(private)

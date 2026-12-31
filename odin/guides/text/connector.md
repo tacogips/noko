@@ -117,3 +117,27 @@ with `noko workflow catalog show ID`. Launch authority is supplied separately
 with the exact `--connector-grant FAMILY.OP@ACCOUNT` and the reviewed rights
 for that operation. See `docs/connectors/service-workflow-discovery.md` for
 example definitions and catalog commands.
+
+## Saved Google productivity
+
+Use the offline operation lists for Docs, Sheets, Drive, Calendar and Gmail.
+The detail page shows the account role, exact saved fields, launch grant and
+an example `native` object with synthetic values.
+
+```sh
+noko connector docs --help --operations
+noko connector sheets values_update --help --operation
+noko connector drive files_export --help --operation
+noko connector calendar free_busy --help --operation
+noko connector gmail digest --help --operation
+```
+
+Put one native node in an ordinary step of a `noko-plan-2` workflow.
+Register it, then take the snapshot from `noko workflow catalog show ID`.
+Use `--connector-grant FAMILY.OP@ACCOUNT` on run and resume. For a remote
+change, review the exact snapshot and step with `--plan --snapshot TOKEN
+--step STEP`, then pass the preview ID and digest with `--connector-apply`
+and `--connector-confirm`. Repeat applicable secondary rights on resume.
+Use `noko gdocs --help`, `noko calendar --help` and `noko gmail --help` for
+direct commands. See `docs/connectors/saved-google-productivity.md` for
+definitions, secondary rights and recovery examples.
