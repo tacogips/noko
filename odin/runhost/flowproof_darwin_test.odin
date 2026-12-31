@@ -276,11 +276,11 @@ fp_preview :: proc(ad: ^Admitted, coord: Catalog_Coord, index: fp.Step_Index) ->
 	if typed {
 		#partial switch v in view {
 		case fp.Wrike_View: lower = {"Wrike", "Wrike_View", fmt.tprintf("wrike.%s", wr.get(v.operation).name), v.account}
-		case fp.Resend_View: lower = {"Resend", "Resend_View", re.get(v.operation).qualified, v.account}
+		case fp.Resend_View: lower = {"Resend", "Resend_View", fmt.tprintf("resend.%s", re.get(v.operation).name), v.account}
 		case fp.DocumentOCR_View: lower = {"DocumentOCR", "DocumentOCR_View", fp_ocr_name(v.selection.id), v.selection.account}
 		case fp.Gmail_View: lower = {fmt.tprintf("%v", op), "Gmail_View", fp.native_op_name(v.operation), v.account}
 		case fp.Gmail_Action_View: lower = {"Gmail_Action", "Gmail_Action_View", fp_gmail_action_name(v.operation), v.account}
-		case fp.Google_Service_View: lower = {"Google_Service", "Google_Service_View", gs.get(v.operation).qualified, v.account}
+		case fp.Google_Service_View: lower = {"Google_Service", "Google_Service_View", fmt.tprintf("google-service.%s", gs.get(v.operation).suffix), v.account}
 		case: return {}, {}, {}, .Invalid, nil, false
 		}
 	}
@@ -329,7 +329,7 @@ fp_project :: proc(grant: Native_Grant) -> FP_Grant {
 	case Native_Wrike_Grant:
 		g = {arm = "Wrike", operation = fmt.tprintf("wrike.%s", wr.get(v.operation).name), account = v.account, readerAccount = v.reader_account, readerRight = v.reader_grant, approvalId = v.apply, confirmation = v.confirm}
 	case Resend_Grant:
-		g = {arm = "Resend", operation = re.get(v.operation).qualified, account = v.account, readerAccount = v.state_account, readerRight = v.state_grant,
+		g = {arm = "Resend", operation = fmt.tprintf("resend.%s", re.get(v.operation).name), account = v.account, readerAccount = v.state_account, readerRight = v.state_grant,
 			readPath = fp_token(v.read_grant, FP_INPUT_PATH, "/private/flowproof-other.json", "input", "other-input"), approvalId = v.apply, confirmation = v.confirm}
 		if v.paid {g.payment = "paid-send"}
 	case DocumentOCR_Grant:
@@ -344,7 +344,7 @@ fp_project :: proc(grant: Native_Grant) -> FP_Grant {
 		if grant.gmail != .Invalid {
 			g = {arm = "Gmail", operation = fp.native_op_name(grant.gmail), account = grant.account, approvalId = grant.apply, confirmation = grant.confirm}
 		} else if grant.connector != .Invalid {
-			g = {arm = "Google_Service", operation = gs.get(grant.connector).qualified, account = grant.account, approvalId = grant.apply, confirmation = grant.confirm}
+			g = {arm = "Google_Service", operation = fmt.tprintf("google-service.%s", gs.get(grant.connector).suffix), account = grant.account, approvalId = grant.apply, confirmation = grant.confirm}
 		}
 	}
 	g.approvalId = fp_token(g.approvalId, FP_ID, "unused", "approved", "unexpected")
