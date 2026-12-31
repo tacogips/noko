@@ -76,7 +76,7 @@ hash_executable :: proc(path: string) -> (digest: [32]u8, ok: bool) {
 	buf: [posix.PATH_MAX]u8
 	copy(buf[:], path)
 	name := cstring(raw_data(buf[:]))
-	fd := posix.open(name, {.CLOEXEC, .NOFOLLOW})
+	fd := posix.open(name, {.CLOEXEC, .NOFOLLOW, .NONBLOCK})
 	if fd < 0 {
 		return {}, false
 	}

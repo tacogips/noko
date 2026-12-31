@@ -460,14 +460,13 @@ usage_capture :: proc(job: ^Job, g: ^Grant, ticket: Ticket, o: ^adapter.Step_Out
 	if job == nil {
 		return
 	}
-	job.usage = {}
+	job.usage, job.watch_usage = {}, {}
 	if g == nil || o == nil || ticket != job.eff.ticket || o.unknown_outcome {
 		return
 	}
-	if map_outcome(o) != .Ok {
-		return
-	}
-	job.usage = Usage_Snapshot{valid = true, ticket = ticket, route = g.route, usage = o.usage}
+	snapshot := Usage_Snapshot{valid = true, ticket = ticket, route = g.route, usage = o.usage}
+	if job.scalars.turn_completed {job.watch_usage = snapshot}
+	if map_outcome(o) == .Ok {job.usage = snapshot}
 }
 
 // One authorized dispatch. The sole caller of the adapter.

@@ -248,7 +248,7 @@ window_check :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) ->
 	// cursor must still agree with the active entries in window_propose.
 	watch_keyed := s.header.watch == .Window && (c.op == .Watch_Meta || c.op == .Replace_Reserve)
 	if (!watch_keyed && u8(c.op) > u8(Operation.Recover)) || u8(c.outcome) > u8(Outcome.Lost) ||
-	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
+	   (u8(c.reason) > u8(Stop_Reason.Exhausted) && (s.header.watch == .Off || c.reason != .Watch_Budget)) {return 0, .Invalid}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
 	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION - 1)) {return 0, .Invalid}
 	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete || watch_keyed {
@@ -496,6 +496,7 @@ window_propose :: proc(
 			case .Internal: window_freeze(s, sc, &r, .Internal)
 			case .Out_Of_Memory: window_freeze(s, sc, &r, .Out_Of_Memory)
 			case .Exhausted: window_freeze(s, sc, &r, .Exhausted)
+			case .Watch_Budget: window_freeze(s, sc, &r, .Step_Limit)
 			case .None, .Cancel, .Clock_Lost: return {}
 			}
 		case .Poll: return {status = .Idle}

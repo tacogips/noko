@@ -34,7 +34,7 @@ committed :: proc(root: i32, id: u64, final_check: Cancel_Check = nil, ctx: rawp
 }
 
 @(private)
-committed_releasing :: proc(root: i32, id: u64, final_check: Cancel_Check, ctx: rawptr, observe: Observer, observe_ctx: rawptr, durable: bool, release: Release, release_ctx: rawptr) -> (header: rs.Header, summary: Summary, status: Status) {
+committed_releasing :: proc(root: i32, id: u64, final_check: Cancel_Check, ctx: rawptr, observe: Observer, observe_ctx: rawptr, durable: bool, release: Release, release_ctx: rawptr, watch: ^Committed_Watch = nil) -> (header: rs.Header, summary: Summary, status: Status) {
  status.phase = .Read
  name, valid := run_name(id)
  if root < 0 || !valid {status.reason = .Invalid; return}
@@ -66,7 +66,7 @@ committed_releasing :: proc(root: i32, id: u64, final_check: Cancel_Check, ctx: 
  dir := sys_openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if dir < 0 {status.reason = checked_open_error(io_errno()^, true); return}
  image: i32 = -1
- h, s, read := committed_selected(root, id, i32(dir), path, meta, before_name, uid, &image, final_check, ctx, observe, observe_ctx, durable)
+ h, s, read := committed_selected(root, id, i32(dir), path, meta, before_name, uid, &image, final_check, ctx, observe, observe_ctx, durable, watch)
  status = settle_read(read, image, i32(dir), release, release_ctx)
  if status.reason != .None {return}
  header, summary = h, s
@@ -77,14 +77,15 @@ committed_releasing :: proc(root: i32, id: u64, final_check: Cancel_Check, ctx: 
 // The read below the opened run directory. It opens the image into image^,
 // which the caller closes, and closes neither descriptor itself.
 @(private)
-committed_selected :: proc(root: i32, id: u64, dir: i32, path: cstring, meta, before_name: Metadata, uid: u32, image: ^i32, final_check: Cancel_Check, ctx: rawptr, observe: Observer, observe_ctx: rawptr, durable: bool) -> (header: rs.Header, summary: Summary, status: Status) {
+committed_selected :: proc(root: i32, id: u64, dir: i32, path: cstring, meta, before_name: Metadata, uid: u32, image: ^i32, final_check: Cancel_Check, ctx: rawptr, observe: Observer, observe_ctx: rawptr, durable: bool, watch: ^Committed_Watch = nil) -> (header: rs.Header, summary: Summary, status: Status) {
  status.phase = .Read
  opened, opened_ok := fd_metadata(dir)
  if !opened_ok {status.reason = .IO; return}
  if !same_inode(before_name, opened) {status.reason = .Ownership_Lost; return}
  reason := named_binding_reason(root, dir, path, .Directory, meta.device, uid)
  if reason != .None {status.reason = reason; return}
- fd, image_reason := open_selected_image(dir, meta.device, uid)
+ kind := Entry_Kind.Watch_Image if watch != nil else Entry_Kind.Image
+ fd, image_reason := open_selected_image(dir, meta.device, uid, kind)
  if image_reason != .None {status.reason = image_reason; return}
  image^ = fd
  before, found := fd_metadata(fd)
@@ -96,7 +97,18 @@ committed_selected :: proc(root: i32, id: u64, dir: i32, path: cstring, meta, be
   if r := sync_selected(fd, dir); r != .None {status.reason = r; return}
  }
  status.phase = .Validate
- h, s, read_reason := validate_stream_prefixes_checked(fd, before.size, 0, {}, 0, nil, 0, nil, native_transfer, nil, nil, observe, observe_ctx)
+ h: rs.Header
+ s: Summary
+ read_reason: Reason
+ if watch != nil {
+  head: Stamp
+  head, read_reason = fold_watch_image_from(before.size, watch.header, read_watch_descriptor, &fd, watch.visit, watch.ctx)
+  h = watch.header
+  s = {identity = head.identity, revision = head.revision, digest = head.digest,
+       mode = .Window if h.watch == .Window else Image_Mode.Normal}
+ } else {
+  h, s, read_reason = validate_stream_prefixes_checked(fd, before.size, 0, {}, 0, nil, 0, nil, native_transfer, nil, nil, observe, observe_ctx)
+ }
  if read_reason != .None {status.reason = read_reason; return}
  if h.identity.run_id != id {status.reason = .Identity_Mismatch; return}
  after, still_found := fd_metadata(fd)
@@ -107,7 +119,27 @@ committed_selected :: proc(root: i32, id: u64, dir: i32, path: cstring, meta, be
  if !root_final_found || !same_inode(meta, root_final) || !private_metadata(root_final, .Directory, meta.device, uid, fd_acl_private(root)) {status.reason = .Ownership_Lost; return}
  final_meta, final_found := fd_metadata(fd)
  if !final_found || !same_inode(before, final_meta) || final_meta.size != before.size || !private_named_binding(root, dir, path, .Directory, meta.device, uid) {status.reason = .Ownership_Lost; return}
- if !private_named_binding_size(dir, fd, "journal", .Image, meta.device, uid, before.size) {status.reason = .Ownership_Lost; return}
+ if !private_named_binding_size(dir, fd, "journal", kind, meta.device, uid, before.size) {status.reason = .Ownership_Lost; return}
  header, summary = h, s
  return
+}
+
+@(private)
+Committed_Watch :: struct {
+ header: rs.Header,
+ visit: Watch_Image_Visit,
+ ctx: rawptr,
+}
+
+// Read-only watch counterpart of committed. The caller verifies the
+// enclosing binding and manifests, then supplies its selected-row visitor.
+committed_watch :: proc(root: i32, expected: rs.Header, visit: Watch_Image_Visit, visit_ctx: rawptr,
+                        final_check: Cancel_Check = nil, check_ctx: rawptr = nil) -> (Summary, Status) {
+ if expected.watch == .Off || !rs.header_valid(expected) || visit == nil {
+  return {}, {reason = .Invalid, phase = .Validate}
+ }
+ watch := Committed_Watch{expected, visit, visit_ctx}
+ _, summary, status := committed_releasing(root, expected.identity.run_id, final_check, check_ctx,
+                                           nil, nil, false, native_release, nil, &watch)
+ return summary, status
 }

@@ -51,6 +51,7 @@ Report_Attempt :: struct {
 	outcome:             rs.Outcome,
 	completed, replaced: bool,
 	rejected:            bool, // a committed Prompt_Reject names this attempt
+	recent:              sr.Recent, // watch projection from selected deltas only
 }
 
 @(private)
@@ -234,7 +235,7 @@ report_disposition :: proc(head: ^rs.Workspace, at: Report_Attempt) -> (d: sr.Di
 }
 
 @(private)
-report_project :: proc(run: ^Report_Run, id: u64, workflow: string, plan: ^fr.Plan, head: ^rs.Workspace, revision: u64, col: ^Report_Collector, a: runtime.Allocator) -> Report_Reason {
+report_project :: proc(run: ^Report_Run, id: u64, workflow: string, plan: ^fr.Plan, head: ^rs.Workspace, revision: u64, col: ^Report_Collector, a: runtime.Allocator, watch_logs := false) -> Report_Reason {
 	cause := report_cause(head.terminal.cause)
 	run.id = id
 	run.status = sr.session_status(cause, revision == 1, head.wait.phase == .Pending)
@@ -254,7 +255,11 @@ report_project :: proc(run: ^Report_Run, id: u64, workflow: string, plan: ^fr.Pl
 		step, serr := strings.clone(fr.plan_step_id(plan, at.ticket.step), a)
 		if serr != nil {return .Limit}
 		run.executions[i] = {step_id = step, status = status}
-		if col.events != nil {
+		if watch_logs && at.recent.n > 0 {
+			text, copied := report_events_text(at.recent, a)
+			if !copied {return .Limit}
+			run.executions[i].events, run.executions[i].has_events = text, true
+		} else if col.events != nil {
 			if joined := events_attempt(&col.events.join, at.ticket, at.attempt); joined != nil && joined.recent.n > 0 {
 				text, copied := report_events_text(joined.recent, a)
 				if !copied {return .Limit}
@@ -357,6 +362,10 @@ report_read_into :: proc(run: ^Report_Run, stamp: ^Report_Stamp, root_fd: i32, d
 	rfd, er := session_open_file(host, "receipt", device, check.receipt_bytes[:])
 	if er != .None {reason = report_reason_of(er); return}
 	check.receipt = rfd
+	if watch_binding_mode(check.binding_bytes[:]) != .Off {
+		read := Watch_Readback{check = &check, run = run, stamp = stamp, logs = logs}
+		return report_reason_of(watch_read_projection(&read, id, a))
+	}
 	receipt, info, pr := session_pair_verified(host, device, &check, id)
 	if pr != .None {reason = report_reason_of(pr); return}
 	defer session_check_release(&check)

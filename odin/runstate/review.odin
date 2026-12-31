@@ -564,6 +564,7 @@ review_propose :: proc(
 			case .Internal: review_freeze(s, &r, .Internal)
 			case .Out_Of_Memory: review_freeze(s, &r, .Out_Of_Memory)
 			case .Exhausted: review_freeze(s, &r, .Exhausted)
+			case .Watch_Budget: return {} // refused by review command validation
 			case .None, .Cancel, .Clock_Lost: return {}
 			}
 		case .Poll: return {status = .Idle}

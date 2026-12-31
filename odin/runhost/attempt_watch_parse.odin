@@ -159,7 +159,7 @@ watch_request_valid :: proc(req: Request) -> bool {
 	   req.pause_uncertain || req.prompt != {} || req.profile_mode || req.allow_model != "" ||
 	   req.has_snapshot || req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 ||
 	   req.commands || req.containers || req.state || req.git != {} || req.plugins ||
-	   req.workflows || req.native != {} {
+	   req.workflows || req.native != {} || req.media_grant != "" {
 		return false
 	}
 	if req.watch_grant {

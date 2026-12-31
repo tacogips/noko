@@ -41,8 +41,10 @@ build_watch_binding :: proc(h: rs.Header, boot: [16]u8, manifest: st.Digest) -> 
 	return binding_envelope(magic, bytes, boot, manifest), true
 }
 
+// Structural decode is suitable for receipt framing only. An execution
+// open also verifies the private manifest, source and prompt.
 @(private)
-open_watch_binding :: proc(data, manifest_bytes: []u8, prompt: string) -> (rs.Header, st.Watch_Manifest, rc.Policy, bool) {
+watch_binding_header :: proc(data: []u8) -> (rs.Header, [16]u8, st.Digest, bool) {
 	mode := watch_binding_mode(data)
 	if mode == .Off {return {}, {}, {}, false}
 	sum := sha256(data[:200])
@@ -53,9 +55,16 @@ open_watch_binding :: proc(data, manifest_bytes: []u8, prompt: string) -> (rs.He
 	manifest: st.Digest
 	copy(boot[:], data[152:168])
 	copy(manifest[:], data[168:200])
-	if h.identity.policy != watch_binding_policy(h, boot, manifest) {return {}, {}, {}, false}
+	if manifest == {} || h.identity.policy != watch_binding_policy(h, boot, manifest) {return {}, {}, {}, false}
+	return h, boot, manifest, true
+}
+
+@(private)
+open_watch_binding :: proc(data, manifest_bytes: []u8, prompt: string) -> (rs.Header, st.Watch_Manifest, rc.Policy, bool) {
+	h, _, manifest, ok := watch_binding_header(data)
+	if !ok {return {}, {}, {}, false}
 	pin, valid := st.watch_manifest_decode(manifest_bytes, manifest)
-	if !valid || pin.mode != mode || pin.run_id != h.identity.run_id ||
+	if !valid || pin.mode != h.watch || pin.run_id != h.identity.run_id ||
 	   pin.source != h.identity.definition || pin.root_limit != h.limit ||
 	   pin.start_ms != h.start_ms || pin.deadline_ms != h.deadline_ms || pin.stall_ms != h.stall_ms {
 		return {}, {}, {}, false

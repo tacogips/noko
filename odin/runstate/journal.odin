@@ -58,7 +58,7 @@ Operation :: enum u8 {
 	Watch_Meta = 15,
 }
 Outcome :: enum u8 {None, Success, Failed, Internal, Out_Of_Memory, Cancelled, Timeout, Lost}
-Stop_Reason :: enum u8 {None, Cancel, Clock_Lost, Internal, Out_Of_Memory, Exhausted}
+Stop_Reason :: enum u8 {None, Cancel, Clock_Lost, Internal, Out_Of_Memory, Exhausted, Watch_Budget}
 
 // Exhausted is an internal journal tag only. Zero values in unused fields
 // keep records canonical. The payload never becomes part of the record.

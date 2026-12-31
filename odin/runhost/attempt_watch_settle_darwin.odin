@@ -1,0 +1,126 @@
+package runhost
+
+import fr "../flowrun"
+import rc "../recovery"
+import rp "../runprogress"
+import rs "../runstate"
+
+@(private)
+watch_joined_cost :: proc(s: ^Session, job: ^fr.Job, key: rs.Key, mapped: rp.Mapped, verified: bool) -> (rc.Cost, Monitor_Verdict) {
+	snap, copied := fr.watch_job_usage_copy(job, key.ticket)
+	if copied && snap.route != s.grant.route {return {}, .Bad_Cost}
+	return monitor_usage_decide({
+		snapshot = copied, required = verified && !fr.job_stop_requested(job),
+		definite = mapped.effects == .None_Outstanding, usage = snap.usage,
+	})
+}
+
+@(private)
+watch_pair_usage :: proc(p: ^Watch_Proposal, result: rc.Result, cost: rc.Cost, verdict: Monitor_Verdict) {
+	if verdict == .Settle {
+		p.usage = p.input
+		p.usage.request = {id = result.revision + 1, op = .Usage, key = p.input.request.key, cost = cost}
+	}
+}
+
+@(private)
+watch_settle :: proc(s: ^Session, job: ^fr.Job) -> bool {
+	i := -1
+	for slot, idx in s.slots {
+		if slot.in_use && slot.job == job {i = idx; break}
+	}
+	if i < 0 || !watch_slot_matches(s, i) {report_error(s.out, "internal_validate"); return false}
+	// The pump has stopped producing. Observe its last binding/delivery
+	// before retirement, while the token is still live.
+	if !watch_poll_slot(s, i) {return false}
+	if is_terminal(s) {return true}
+	live := &s.watch.live[i]
+	// A ready result can arrive in the same batch as an acknowledgement
+	// and output. Commit both first, in producer order, before retiring
+	// the token. The next round still services the sibling.
+	if !live.fenced && (live.nudge != 0 || watch_output_pending(live)) {return true}
+	key := s.slots[i].env.key
+	fr.effect_pool_join(s.pool, job)
+	when RUNHOST_DRIVER {cut_point("watch_after_join", "-", key.attempt, s.head.revision)}
+	s.slots[i] = {}
+	sample, lost := current_sample(s)
+	if stop_wins(s, sample, lost) {
+		return watch_ok(watch_advance(s, sample, {event = {op = .Poll}}, lost))
+	}
+	mapped := rp.map_job(job.scalars)
+	verified := job.n > 0 && job.n <= fr.MAX_TEXT_BYTES && fr.job_verified(job) && fr.text_valid(job.out[:job.n])
+	cost, verdict := watch_joined_cost(s, job, key, mapped, verified && !live.fenced)
+	if verdict == .Bad_Cost || verdict == .Missing_Report {
+		report_error(s.out, "internal_validate")
+		return false
+	}
+	w := s.watch
+	line := watch_line(w.current, key.ticket)
+	if line == nil || line.key != key {report_error(s.out, "internal_validate"); return false}
+	in_ := rc.Watch_Replay_Input{sample = sample, route = w.current.route}
+	in_.request = {id = line.engine.revision + 1, key = key}
+	if live.fenced {
+		in_.teardown = {key = key, exited = true, joined = true, retired = true, effects = mapped.effects}
+		if live.nudge != 0 {in_.teardown.effects = .Unknown}
+		in_.request.op = .Stop_Confirmed
+		return watch_confirm_stop(s, line, in_, cost, verdict)
+	}
+	outcome := mon_outcome(mapped, verified)
+	command := rs.Command{event = {op = .Complete, key = key, outcome = outcome}}
+	if outcome == .Lost || live.nudge != 0 {
+		command.event.outcome = .Lost
+		return watch_ok(watch_advance(s, sample, command, false))
+	}
+	if !live.started {
+		// No activation was observed. A locally refused job never earns a
+		// replacement or usage receipt. Otherwise retain the uncertainty.
+		command.event.outcome = .Internal if job.nonlaunch else .Lost
+		return watch_ok(watch_advance(s, sample, command, false))
+	}
+	a := mon_attempt(&line.engine, key)
+	if a < 0 {report_error(s.out, "internal_validate"); return false}
+	in_.request.op, in_.request.seq = .Complete, line.engine.attempts[a].last_seq + 1
+	in_.request.outcome = mapped.outcome
+	if outcome == .Success {command.payload = job.out[:job.n]}
+	result := rc.replay_watch_input(&line.engine, &w.current.next, s.head, in_)
+	if !result.committed || result.status != .Applied {report_error(s.out, "internal_validate"); return false}
+	p := Watch_Proposal{input = in_}
+	watch_pair_usage(&p, result, cost, verdict)
+	return watch_ok(watch_advance(s, sample, command, false, p))
+}
+
+@(private)
+watch_confirm_stop :: proc(s: ^Session, line: ^Watch_Lineage, in_: rc.Watch_Replay_Input, cost: rc.Cost, verdict: Monitor_Verdict) -> bool {
+	f := s.watch.current
+	sample, key := in_.sample, in_.request.key
+	result := rc.replay_watch_input(&line.engine, &f.next, s.head, in_)
+	if !result.committed || (result.status != .Applied && result.status != .Denied) {
+		return watch_ok(watch_advance(s, sample, {event = {op = .Complete, key = key, outcome = .Lost}}, false))
+	}
+	debit := rp.Watch_Debit.Handover if f.next.next == .Handover else rp.Watch_Debit.Rerun
+	_, budget := rp.watch_debit(f.budget, debit, 1)
+	denial := rp.replacement_allowed({
+		stop_confirmed = result.status == .Applied,
+		effects_safe = in_.teardown.effects == .None_Outstanding || in_.teardown.effects == .Reconciled,
+		latched = f.next.cause != .None, next_eligible = f.next.next == .Rerun || f.next.next == .Handover,
+		old_attempt = f.next.attempt_n, attempt_bound = rc.MAX_ATTEMPTS,
+		allowance_used = f.next.allowance_used, max_replacements = f.policy.max_replacements,
+		root_used = f.budget.issued + f.budget.nudges + f.budget.replacements, root_limit = f.budget.limit,
+	})
+	p := Watch_Proposal{input = in_}
+	watch_pair_usage(&p, result, cost, verdict)
+	cmd := rs.Command{event = {op = .Watch_Meta, key = key}}
+	if budget == .Applied && denial == .None && watch_grant_matches(s) {
+		cmd.event.op = .Replace_Reserve
+		return watch_ok(watch_advance(s, sample, cmd, false, p))
+	}
+	definite := result.status == .Applied && result.cause != .Uncertain
+	if !watch_ok(watch_advance(s, sample, cmd, false, p)) {return false}
+	if is_terminal(s) {return true}
+	next, lost := current_sample(s)
+	if definite && (budget == .Root_Limit || denial == .Root_Limit) {
+		return watch_run_stop(s, next, lost, .Watch_Budget)
+	}
+	outcome := rs.Outcome.Timeout if definite else rs.Outcome.Lost
+	return watch_ok(watch_advance(s, next, {event = {op = .Complete, key = key, outcome = outcome}}, lost))
+}

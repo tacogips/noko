@@ -212,7 +212,7 @@ read_record_body :: proc "contextless" (src: []u8, contract := Contract.V1, watc
 	                      (watch && tag == u8(rs.Operation.Watch_Meta))))
 	if len(src) != 1042 || !known ||
 
-	   src[201] > u8(rs.Outcome.Lost) || src[202] > u8(rs.Stop_Reason.Exhausted) ||
+	   src[201] > u8(rs.Outcome.Lost) || (src[202] > u8(rs.Stop_Reason.Exhausted) && (!watch || src[202] != u8(rs.Stop_Reason.Watch_Budget))) ||
 	   get_le(src[411:415]) > 2 || get_le(src[571:575]) > 2 ||
 	   src[575] > 1 || src[576] > u8(fc.Route_Kind.Fanout) {return {}, false}
 	v.identity = read_identity(src[:72])

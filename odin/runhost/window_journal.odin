@@ -142,8 +142,8 @@ journal_pairs :: proc(j: ^Window_Journal) -> (hc, sc: ^rs.Window_Cache, ok: bool
 // matching Success closure, or the decisive Failure closure of a canonical
 // overflow. Structure only. The window fold proves kind, phase and excess.
 @(private)
-journal_evidence :: proc(j: ^Window_Journal, record: rs.Record) -> (r: rs.Receipt, ok: bool) {
-	if at, overflow := st.window_overflow_closure(record, j.s.header, record.revision, journal_pin(j)); overflow {
+journal_evidence :: proc(j: ^Window_Journal, record: rs.Record, current: ^rs.Workspace = nil) -> (r: rs.Receipt, ok: bool) {
+	if at, overflow := st.window_overflow_closure(record, j.s.header, record.revision, journal_pin(j, current)); overflow {
 		return record.closed[at], true
 	}
 	r = record.closed[0]
@@ -154,8 +154,8 @@ journal_evidence :: proc(j: ^Window_Journal, record: rs.Record) -> (r: rs.Receip
 // The pin of the record's wave, read from the confirmed head cache. A record
 // that is not a worker of that wave has no overflow, so a zero pin is returned.
 @(private)
-journal_pin :: proc(j: ^Window_Journal) -> st.Window_Pin {
-	c := journal_cache(j, j.s.head)
+journal_pin :: proc(j: ^Window_Journal, current: ^rs.Workspace = nil) -> st.Window_Pin {
+	c := journal_cache(j, current if current != nil else j.s.head)
 	if c == nil || !c.opened {return {}}
 	w := &c.cursor.window
 	return {window = true, pinned = true, wave = w.id, source = c.source_step, worker = w.worker, join = w.join, n = w.n, c = w.c}
@@ -167,12 +167,12 @@ journal_pin :: proc(j: ^Window_Journal) -> st.Window_Pin {
 // checked by the reader and the hash and text once more here. The bytes live in
 // the journal buffer until the next call.
 @(private)
-journal_payload :: proc(j: ^Window_Journal, record: rs.Record) -> (payload: []u8, reason: st.Reason) {
+journal_payload :: proc(j: ^Window_Journal, record: rs.Record, current: ^rs.Workspace = nil) -> (payload: []u8, reason: st.Reason) {
 	e := record.event
 	if e.op != .Complete || e.outcome != .Success || fr.plan_node_kind(j.env.plan, e.key.ticket.step) != .Agent {
 		return nil, .None
 	}
-	r, found := journal_evidence(j, record)
+	r, found := journal_evidence(j, record, current)
 	if !found || r.output.size == 0 || int(r.output.size) > len(j.buf) {
 		return nil, .Corrupt
 	}
@@ -222,12 +222,17 @@ journal_validate :: proc(ctx: rawptr, current: ^rs.Workspace, record: rs.Record,
 	if j == nil || !j.ready || j.s == nil || current != j.s.head || scratch != j.s.scratch {
 		return .Invalid
 	}
+	return journal_validate_pair(j, current, scratch, record)
+}
+
+@(private)
+journal_validate_pair :: proc(j: ^Window_Journal, current, scratch: ^rs.Workspace, record: rs.Record) -> st.Reason {
 	cc, sc := journal_cache(j, current), journal_cache(j, scratch)
 	if cc == nil || sc == nil || cc == sc {
 		return .Invalid
 	}
 	defer mem.zero_explicit(raw_data(j.buf), len(j.buf))
-	payload, reason := journal_payload(j, record)
+	payload, reason := journal_payload(j, record, current)
 	if reason != .None {
 		rs.window_cache_clear(sc)
 		return reason

@@ -65,3 +65,14 @@ job_usage_copy :: proc(job: ^Job, ticket: Ticket) -> (snap: Usage_Snapshot, ok: 
 	}
 	return job.usage, true
 }
+
+// Watches can account a joined, fenced turn when the protocol definitively
+// settled the whole request. The caller also validates the owner envelope,
+// route, cost and its own selected terminal/teardown evidence.
+watch_job_usage_copy :: proc(job: ^Job, ticket: Ticket) -> (Usage_Snapshot, bool) {
+	if job == nil || job.used || intrinsics.atomic_load_explicit(&job.done, .Acquire) != 1 ||
+	   !job.scalars.valid || !job.scalars.turn_completed || job.scalars.unknown_outcome ||
+	   job.scalars.tools_ran || !job.watch_usage.valid || job.watch_usage.ticket != ticket ||
+	   job.eff.ticket != ticket {return {}, false}
+	return job.watch_usage, true
+}

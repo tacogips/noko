@@ -188,7 +188,9 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  }
  // Cancellation is sampled until publication starts; once renameat is
  // attempted the commit outcome must be determined, never abandoned.
- if cancel != nil && cancel(cancel_ctx) {result.status.phase = .Select; result.status.reason = .Cancelled; return}
+ if (cancel != nil && cancel(cancel_ctx)) || (watch.before_select != nil && watch.before_select(watch.select_ctx)) {
+  result.status.phase = .Select; result.status.reason = .Cancelled; return
+ }
  when RUNSTORE_CUT_PAUSE {cut_pause("staged", summary.revision)}
  result.status.phase = .Select
  if select_fn != nil {

@@ -143,6 +143,11 @@ progress_view_read :: proc(root: string, id: u64, absent: ^bool = nil) -> (view:
 	rfd, er := session_open_file(host, "receipt", device, check.receipt_bytes[:])
 	if er != .None {return {}, view_code(er)}
 	check.receipt = rfd
+	if watch_binding_mode(check.binding_bytes[:]) != .Off {
+		read := Watch_Readback{check = &check}
+		reason := watch_read_projection(&read, id, context.allocator)
+		return read.view, view_code(reason)
+	}
 	receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
 	if pair_reason != .None {return {}, view_code(pair_reason)}
 	defer session_check_release(&check)

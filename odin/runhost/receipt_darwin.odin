@@ -82,6 +82,7 @@ receipt_view :: proc(s: ^Session) -> (run_id: u64, terminal: rs.Terminal, ok: bo
 // are checked alike.
 @(private)
 receipt_recheck_binding :: proc(s: ^Session) -> bool {
+	if watch_binding_mode(s.binding_bytes[:]) != .Off {return watch_recheck_binding(s)}
 	if s.review == nil && !binding_is_window(s.binding_bytes[:]) {return recheck_binding(s)}
 	if s.host_fd < 0 || s.root_fd < 0 {return false}
 	idname := id_hex(s.identity.run_id)
@@ -115,6 +116,7 @@ receipt_inspect_appended :: proc(s: ^Session, predecessor: st.Stamp) -> (summary
 @(private)
 receipt_inspect :: proc(s: ^Session, revision: u64, chain: st.Digest) -> (summary: st.Summary, status: st.Status) {
 	s.receipt_inspects += 1
+	if watch_binding_mode(s.binding_bytes[:]) != .Off {return watch_receipt_inspect(s, revision, chain)}
 	if s.review != nil {
 		found, checked := st.review_inspect_at(&s.owner, s.token, s.identity.run_id, revision, chain)
 		return {identity = found.identity, revision = found.revision, digest = found.digest, terminal = found.terminal}, checked
@@ -412,6 +414,7 @@ encode_receipt :: proc(v: Receipt_Data) -> (out: [RECEIPT_BYTES]u8, ok: bool) {
  chain := v.chain
  // Plain, plan, derived, monitored and window magics first.
  h, _, _, _, valid := decode_binding_any(binding[:])
+ if !valid && watch_binding_mode(binding[:]) != .Off {h, _, _, valid = watch_binding_header(binding[:])}
  if !valid {
   // Catalog magics decode only here.
   h, _, _, valid = decode_binding_catalog(binding[:])

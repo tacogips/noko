@@ -178,7 +178,7 @@ effect_pool_begin_monitored :: proc(pool: ^Effect_Pool, eff: Effect, grant: ^Gra
 // adapter's empty event sink.
 effect_pool_begin_evidence :: proc(
 	pool: ^Effect_Pool, eff: Effect, grant: ^Grant, sink: Start_Sink, evidence: Evidence_Sink, turn_ms: u64 = 0,
-	steer: Codex_Steer = {},
+	steer: Codex_Steer = {}, watch_epoch: u64 = 0,
 ) -> (^Job, bool) {
 	if pool == nil || pool.rn == nil || !grant_valid(grant) || pool.last_token == max(u64) {
 		return nil, false
@@ -215,12 +215,12 @@ effect_pool_begin_evidence :: proc(
 		job.n = 0
 		job.status = .Internal
 		job.verified = false
-		job.usage = {}
+		job.usage, job.watch_usage = {}, {}
 		job.recovery = false
 		job.eff = eff2
 		job_reset_monitor(job, pool.last_token + 1, sink)
 		job.evidence = evidence
-		job.steer = steer
+		job.steer, job.watch_epoch = steer, watch_epoch
 		job.turn_ms = turn_ms
 		job.step_timeout_ms = pool.default_step_ms
 		if eff.ticket.step < len(pool.step_timeouts_ms) && pool.step_timeouts_ms[eff.ticket.step] != 0 {
@@ -247,7 +247,7 @@ effect_pool_take_ready :: proc(pool: ^Effect_Pool) -> ^Job {
 	best: ^Job
 	for k in 0 ..< len(pool.rn.jobs) {
 		j := &pool.rn.jobs[k]
-		if !j.used || intrinsics.atomic_load_explicit(&j.done, .Acquire) != 1 {
+		if !effect_job_ready(j) {
 			continue
 		}
 		if best == nil || j.eff.ticket.item < best.eff.ticket.item {
@@ -303,6 +303,11 @@ effect_pool_drain :: proc(pool: ^Effect_Pool) {
 			job_retire_monitor(j)
 			j.used = false
 		}
-		j.usage = {}
+		j.usage, j.watch_usage = {}, {}
 	}
+}
+
+// The scheduler's owner may observe ready without retiring the token.
+effect_job_ready :: proc(job: ^Job) -> bool {
+	return job != nil && job.used && intrinsics.atomic_load_explicit(&job.done, .Acquire) == 1
 }

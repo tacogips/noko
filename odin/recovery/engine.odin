@@ -513,6 +513,25 @@ nudge_result :: proc(s: ^Engine, _: ^View, req: Request, now: u64, r0: Result) -
 	}
 	n := &s.nudges[i][req.ordinal - 1]
 	if n.state != .Claimed {
+		if s.header.watch != .Off && n.state == .Answered {
+			// Output can answer a claim before the transport has resolved.
+			// A watch still owes exactly one delivery receipt for that claim.
+			for j in 0 ..< s.receipt_n {
+				intent := s.receipts[j].intent
+				if intent.op == .Nudge_Result && intent.key == req.key && intent.ordinal == req.ordinal {
+					r.status, r.reason = .Superseded, .None
+					return r
+				}
+			}
+			if !settle_room(s) {return capacity_result(r)}
+			r.status, r.reason = .Superseded, .None
+			if req.nudge == .Unknown {
+				r.effect = latch(s, .Uncertain, .Uncertain)
+				r.status, r.reason, r.cause = .Latched, .Uncertain, s.cause
+			}
+			seal(s, req, &r, i)
+			return r
+		}
 		r.status, r.reason = .Superseded, .None
 		return r
 	}

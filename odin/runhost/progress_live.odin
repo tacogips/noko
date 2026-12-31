@@ -36,6 +36,7 @@ Ring_Entry :: struct {
 	key:        rs.Key,
 	seq:        u64,
 	text_len:   u64,
+	watch_stamp: rp.Watch_Ingress_Stamp,
 	at:         sv.Event_Time, // local UTC receipt of the backend callback
 }
 

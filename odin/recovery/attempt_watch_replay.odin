@@ -2,8 +2,8 @@ package recovery
 
 import rs "../runstate"
 
-WATCH_REPLAY_MAGIC :: u64(0x3157524743523352)
-WATCH_REPLAY_BYTES :: 8 * (1 + 64 + 2 + 2 + 19 + 1 + 1)
+WATCH_REPLAY_MAGIC :: u64(0x3257524743523352)
+WATCH_REPLAY_BYTES :: 8 * (1 + 64 + 2 + 2 + 19 + 1 + 1 + 5 + 2)
 
 // Scalars needed to replay one decision at the selected scheduler prefix.
 // The selected Workspace supplies the scheduler and active keys separately.
@@ -15,6 +15,9 @@ Watch_Replay_Input :: struct {
 	teardown: Teardown,
 	route: u32,
 	retry_delay_ms: u64,
+	assembly: rs.Ref,
+	observed: bool,
+	observed_ms: u64,
 }
 
 @(private)
@@ -24,6 +27,11 @@ watch_replay_input_valid :: proc(input: Watch_Replay_Input) -> bool {
 	   u8(input.teardown.effects) > u8(Effects_State.Reconciled) {
 		return false
 	}
+	if input.assembly != {} && (input.request.op != .Claim || input.assembly.hash == {} ||
+	   u64(input.assembly.size) != input.request.final_bytes) {return false}
+	if input.observed {
+		if input.request.op != .Progress || input.observed_ms > u64(max(i64)) {return false}
+	} else if input.observed_ms != 0 {return false}
 	return (input.session.state == .Live_Conversational) == (input.session.bound != 0)
 }
 
@@ -44,6 +52,10 @@ c_watch_replay_input :: proc(c: ^Cursor, input: ^Watch_Replay_Input) {
 	c_enum(c, &input.teardown.effects, u8(Effects_State.Reconciled))
 	c_u32(c, &input.route)
 	c_u64(c, &input.retry_delay_ms)
+	c_u32(c, &input.assembly.size)
+	c_hash(c, &input.assembly.hash)
+	c_bool(c, &input.observed)
+	c_u64(c, &input.observed_ms)
 }
 
 encode_watch_input :: proc(value: Watch_Replay_Input) -> (out: [WATCH_REPLAY_BYTES]u8, ok: bool) {

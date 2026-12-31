@@ -123,7 +123,7 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 	case .Replace_Reserve:
 		// Only a monitored version one header admits it. One old key and one
 		// fresh successor of the same logical ticket with a higher attempt.
-		if contract != .V1 || !header.monitored || !canonical_key(e.key, header, revision) || record.issued_count != 1 ||
+		if contract != .V1 || !header.monitored || !canonical_key(e.key, header, revision, pin) || record.issued_count != 1 ||
 		   record.issued[0].ticket != e.key.ticket || record.issued[0].attempt <= e.key.attempt {return false}
 	case .Prompt_Reject, .Prompt_Retry:
 		return false // only the prompt history admits these, through its own check

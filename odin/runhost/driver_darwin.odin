@@ -236,6 +236,7 @@ when RUNHOST_DRIVER {
 			return {}, .Invalid
 		}
 		h, _, _, _, ok := decode_binding_any(data)
+		if !ok && watch_binding_mode(data) != .Off {h, _, _, ok = watch_binding_header(data)}
 		if !ok || h.identity.run_id != id {
 			return {}, .Invalid
 		}

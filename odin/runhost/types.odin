@@ -260,6 +260,9 @@ Slot :: struct {
 }
 
 View :: struct {
+	watch_on: bool,
+	watch_nudges, watch_restarts: u32,
+	watch_usage: Monitor_Usage,
 	identity:        rs.Identity,
 	revision:        u64,
 	digest:          st.Digest,

@@ -216,7 +216,7 @@ operation_known :: proc "contextless" (op: Operation, watch := false) -> bool {
 @(private)
 check_command :: proc(s: ^Workspace, plan: ^fc.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
 	if !operation_known(c.op, s.header.watch == .Normal) || u8(c.outcome) > u8(Outcome.Lost) ||
-	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
+	   (u8(c.reason) > u8(Stop_Reason.Exhausted) && (s.header.watch == .Off || c.reason != .Watch_Budget)) {return 0, .Invalid}
 	// Monitored (tag 12) and version two (tags 10, 11) never mix.
 	if s.pause_uncertain && (s.header.monitored || c.op == .Replace_Reserve) {return 0, .Invalid}
 	if c.op == .Reconcile {return check_reconcile(s, c)}
@@ -398,6 +398,7 @@ propose :: proc(
 			case .Internal: freeze(s, &r, .Internal)
 			case .Out_Of_Memory: freeze(s, &r, .Out_Of_Memory)
 			case .Exhausted: freeze(s, &r, .Exhausted)
+			case .Watch_Budget: freeze(s, &r, .Step_Limit)
 			case .None, .Cancel, .Clock_Lost: return {}
 			}
 		case .Reconcile: freeze(s, &r, .Failed, command.key)

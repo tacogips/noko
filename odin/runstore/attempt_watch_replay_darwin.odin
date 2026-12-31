@@ -111,3 +111,29 @@ rebuild_watch :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: B
 	owner.paused_uncertain = false
 	return head, stamp, status
 }
+
+// Verify a watch snapshot with no owner, sync, append or recovery. The
+// last name check in committed_watch happens after semantic replay.
+committed_watch_replay :: proc(root: i32, expected: rs.Header, binding: Binding,
+                               a, b: ^rs.Workspace, reader: Result_Reader, reader_ctx: rawptr,
+                               visit: Watch_Replay_Visit, visit_ctx: rawptr,
+                               final_check: Cancel_Check, check_ctx: rawptr,
+                               window: Window_Validate = nil, window_ctx: rawptr = nil) -> (^rs.Workspace, Summary, Status) {
+	if !watch_binding_matches(expected, binding) || (binding.mode == .Window) != (window != nil) ||
+	   visit == nil || a == nil || b == nil || a == b || !rs.create(a, binding.plan, expected) {
+		return nil, {}, {reason = .Invalid, phase = .Validate}
+	}
+	ctx := Watch_Replay_State{
+		current = a, scratch = b, plan = binding.plan, read = reader, read_ctx = reader_ctx,
+		visit = visit, visit_ctx = visit_ctx, window = window, window_ctx = window_ctx,
+	}
+	selected, status := committed_watch(root, expected, watch_replay_record, &ctx, final_check, check_ctx)
+	if status.reason != .None {
+		mem.zero_explicit(a, size_of(rs.Workspace))
+		mem.zero_explicit(b, size_of(rs.Workspace))
+		if status.reason == .Corrupt && ctx.reason != .None {status.reason = ctx.reason}
+		return nil, {}, status
+	}
+	selected.terminal = ctx.current.terminal
+	return ctx.current, selected, status
+}

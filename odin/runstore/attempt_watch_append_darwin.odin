@@ -10,6 +10,8 @@ Watch_Append :: struct {
 	evidence: Digest,
 	visit: Watch_Image_Visit,
 	ctx: rawptr,
+	before_select: Cancel_Check,
+	select_ctx: rawptr,
 }
 
 append_watch :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, binding: Binding,
@@ -35,14 +37,14 @@ watch_binding_matches :: proc(h: rs.Header, binding: Binding) -> bool {
 window_append_watch :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace,
                             binding: Binding, request: rs.Event, record: rs.Record,
                             validate: Window_Validate, validate_ctx: rawptr, scratch: ^rs.Workspace,
-                            watch: Watch_Append) -> (Commit_Result, Stamp) {
+                            watch: Watch_Append, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (Commit_Result, Stamp) {
 	if current == nil || current.header.watch != .Window || validate == nil ||
 	   watch.evidence == {} || watch.visit == nil || request.op == .Recover ||
 	   request.op == .Reconcile || request.reason == .Exhausted {
 		return {status = {reason = .Invalid, phase = .Validate}}, {}
 	}
 	return append_internal(owner, token, stamp, current, binding, {}, {event = request}, record,
-	                       nil, nil, scratch, false, window = validate, window_ctx = validate_ctx, watch = watch)
+	                       nil, nil, scratch, false, cancel, cancel_ctx, window = validate, window_ctx = validate_ctx, watch = watch)
 }
 
 // Release a rebuilt cursor's takeover fence only on a selected recovery
@@ -79,7 +81,9 @@ recover_watch :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Work
 	   watch.evidence == {} || watch.visit == nil {
 		return {status = {reason = .Invalid, phase = .Validate}}, {}
 	}
-	result, successor := append_internal(owner, token, stamp, current, binding, sample, {event = {op = .Recover}},
+	event := rs.Event{op = .Recover}
+	if record.event.op == .Stop && record.event.reason == .Clock_Lost {event = record.event}
+	result, successor := append_internal(owner, token, stamp, current, binding, sample, {event = event},
 	                                    record, nil, nil, scratch, true, window = validate, window_ctx = validate_ctx, watch = watch)
 	if result.status.reason == .None {owner.recovery_required = false}
 	return result, successor

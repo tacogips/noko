@@ -19,6 +19,9 @@ import "core:sync"
 Session :: struct {
 	a:           mem.Allocator,
 	platform:    Platform,
+	watch:       ^Watch_Runtime,
+	watch_read:  bool,
+	watch_totals: rc.Totals,
 	media:       Media_Session,
 	req:         Request,
 	out:         ^Report,
@@ -196,9 +199,7 @@ validate_request :: proc(req: Request) -> bool {
 		return false
 	}
 	if !workflows_request_ok(req) || !media_request_ok(req) {return false}
-	// The typed and CLI seams must fail closed until a watch binding can be
-	// selected. A watch request never falls through to the unmonitored host.
-	if !watch_request_valid(req) || req.watch != {} || req.watch_grant {
+	if !watch_request_valid(req) {
 		return false
 	}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
@@ -611,6 +612,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		}
 		s.source = snap.bytes
 		s.source_backing = snap.backing
+		if req.watch != {} {
+			watch_create(s)
+			return
+		}
 		if req.durable_window {
 			// Own pin, binding and driver. Never the legacy compile or create.
 			// The window path has no typed manifest check, so typed input stops here.
@@ -1269,6 +1274,14 @@ execute_reopen :: proc(s: ^Session, out: ^Report, existing_only := false) {
 	}
 	if binding_is_review(binding_buf[:]) {
 		report_error(out, REVIEW_BINDING_REJECTED)
+		return
+	}
+	if watch_binding_mode(binding_buf[:]) != .Off {
+		watch_reopen(s, binding_buf)
+		return
+	}
+	if req.watch_grant {
+		report_error(out, "denied")
 		return
 	}
 	if req.media_grant != "" {
@@ -1955,6 +1968,13 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 	if binding_is_review(binding_buf[:]) {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return false
+	}
+	if watch_binding_mode(binding_buf[:]) != .Off {
+		if s.typed != nil || s.guard != nil || !watch_cancel_binding(s, binding_buf[:]) {
+			set_store_error(out, .Policy, .Validate)
+			return false
+		}
+		return cancel_mark_and_wait(s, out, host_fd)
 	}
 	// The prompt repair version verifies one stable committed snapshot, with its
 	// source and images, before the marker is placed.

@@ -293,16 +293,25 @@ monitor_usage_totals :: proc(s: ^Session, out: ^Report) -> (totals: Monitor_Usag
 	if out.kind != .View_Report {
 		return {}, .Corrupt
 	}
-	if !s.progress_on {
+	t: rc.Totals
+	if s.watch_read {
+		t = s.watch_totals
+	} else if s.progress_on {
+		t = rc.inspect(&s.mon.cur).totals
+	} else {
 		return {}, .Unsupported
 	}
-	t := rc.inspect(&s.mon.cur).totals
 	if t.overflow {
 		return {}, .Corrupt
 	}
-	return Monitor_Usage {
+	return monitor_usage_project(t), .Ok
+}
+
+@(private)
+monitor_usage_project :: proc(t: rc.Totals) -> Monitor_Usage {
+	return {
 		launched = t.launches, pending = t.pending_n, unreported = t.unreported_n,
 		reported = t.reported_n, zero = t.zero_n, units_nano = t.units,
 		complete = t.launches > 0 && t.reported_n == t.launches,
-	}, .Ok
+	}
 }

@@ -114,6 +114,8 @@ Job :: struct {
 	n:      int,
 	verified: bool, // durable evidence: set only by job_complete on Ok within bounds
 	usage:  Usage_Snapshot, // written by the worker before job_complete, read after join
+	watch_usage: Usage_Snapshot,
+	watch_epoch: u64, // selected dispatch epoch or zero for legacy calls
 	nonlaunch: bool, // set only when no child was created; a proven nonlaunch is never a loss
 	recovery: bool, // set only by a successful recovery substitution
 	out:    [MAX_RESULT_BYTES]u8,

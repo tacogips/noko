@@ -34,8 +34,9 @@ append_decimal :: proc(buf: []u8, n: ^int, v: u64) {
 }
 
 // child path = root + "/c-<run>-<step>-<serial>-<wave>-<item>"
-child_path :: proc(buf: []u8, root: string, t: Ticket) -> (path: string, ok: bool) {
-	if len(root) == 0 || len(buf) < len(root) + MAX_CHILD_NAME + 1 {
+child_path :: proc(buf: []u8, root: string, t: Ticket, watch_epoch: u64 = 0) -> (path: string, ok: bool) {
+	extra := 23 if watch_epoch != 0 else 0
+	if len(root) == 0 || len(root) > len(buf) || len(buf) - len(root) < MAX_CHILD_NAME + 1 + extra {
 		return "", false
 	}
 	n := copy(buf, root)
@@ -53,6 +54,10 @@ child_path :: proc(buf: []u8, root: string, t: Ticket) -> (path: string, ok: boo
 	buf[n] = '-'
 	n += 1
 	append_decimal(buf, &n, u64(t.item))
+	if watch_epoch != 0 {
+		n += copy(buf[n:], "-w-")
+		append_decimal(buf, &n, watch_epoch)
+	}
 	return string(buf[:n]), true
 }
 
@@ -273,16 +278,14 @@ run_grant_step :: proc(
 	cbuf: [posix.PATH_MAX]u8
 	created := false
 	if g.child_per_dispatch {
-		p, pok := child_path(cbuf[:], g.home, eff.ticket)
+		p, pok := child_path(cbuf[:], g.home, eff.ticket, job.watch_epoch)
 		if !pok || !create_child(p) {
 			return {}, false
 		}
 		created = true
 		home = p
 	}
-	defer if created {
-		remove_child(home)
-	}
+	defer if created { _ = remove_child(home) }
 	step := adapter.Step {
 		identity   = identity,
 		route      = route,
@@ -344,7 +347,15 @@ run_grant_step :: proc(
 		if job.steer.observe != nil {
 			control = {&bind, steer_observed, steer_command, steer_result}
 		}
-		return adapter.run_codex_step(step, &auth, launch, limits, events, cancel, a, control), true
+		out := adapter.run_codex_step(step, &auth, launch, limits, events, cancel, a, control)
+		if job.watch_epoch != 0 && created {
+			if !remove_child(home) {
+				out.cleanup = .Failed
+				out.unknown_outcome = true
+			}
+			created = false
+		}
+		return out, true
 	case .Antigravity:
 		if g.standalone.active && !standalone_agy_paths_ok(g.executable, g.working_dir, home) {
 			return {}, false
