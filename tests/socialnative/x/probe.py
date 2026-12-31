@@ -61,10 +61,15 @@ class Peer(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         body = self.rfile.read(length)
+        authorization = self.headers["Authorization"]
+        if authorization and authorization.startswith("OAuth "):
+            # An ambiguous OAuth field must not appear as a single valid capture.
+            if len(self.headers.get_all("Authorization")) != 1:
+                authorization = ""
         with self.server.lock:
             self.server.requests.append(
                 (self.command, self.headers["Host"], self.path, body,
-                 self.headers["Authorization"])
+                 authorization)
             )
             self.server.content_types.append(self.headers.get("Content-Type", ""))
             reply = self.server.reply

@@ -7,6 +7,7 @@ import json
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from oauth1_oracle import check_reference_vector, verify_fixture_header
 from writer_vectors import (
     RULES_FALSE, RULES_OMITTED, RULES_SENT, RULES_SENT_BOOLEAN_MUTATION,
     VECTORS, compact, framed, old,
@@ -39,7 +40,7 @@ class Journey:
             assert not self.peer.requests and not self.peer.unexpected and not self.peer.script
             self.peer.script = list(replies)
 
-    def take(self, *, authority="api.x.com", oauth=False):
+    def take(self, *, authority="api.x.com", oauth_nonces=None):
         with self.peer.lock:
             assert not self.peer.unexpected, "unplanned provider request"
             assert not self.peer.script, "expected provider request missing"
@@ -47,12 +48,16 @@ class Journey:
             self.peer.requests.clear()
             self.peer.content_types.clear()
         hosts = [authority] * len(requests) if isinstance(authority, str) else authority
-        for (_, host, _, _, token), expected in zip(requests, hosts, strict=True):
+        for (method, host, path, body, token), expected, content_type in zip(
+            requests, hosts, content, strict=True
+        ):
             assert host == expected, "incorrectly bound provider authority"
-            if oauth:
+            if oauth_nonces is not None:
+                assert token, "expected one OAuth Authorization field"
                 assert token.startswith("OAuth ") and 'oauth_consumer_key="fixture"' in token
                 assert 'oauth_token="synthetic-user-token"' in token and 'oauth_signature="' in token
                 assert "synthetic-consumer-secret" not in token and "synthetic-user-secret" not in token
+                verify_fixture_header(method, host, path, body, content_type, token, oauth_nonces)
             else:
                 assert token == "Bearer synthetic-x", "incorrectly bound provider credential"
         return [(method, path, body, header)
@@ -266,7 +271,7 @@ def serious_outcomes(j, reply):
     write_wire(request, case)
 
 
-def rule_validation(j, reply):
+def rule_validation(j, reply, oauth_nonces):
     name = RULES_OMITTED.name
     a = RULES_OMITTED.arguments | {"dryRun": True, "deleteAll": True}
     case = old(41, name, a, "POST", "tweets/search/stream/rules?dry_run=true&delete_all=true",
@@ -357,7 +362,7 @@ def rule_validation(j, reply):
     outcome(j.invoke(*RULES_FALSE.argv(account="xo"), "--plan"), 2, "Denied", phases=0, durable=False)
     j.empty()
     check_live_rule(j, RULES_FALSE, "rules-false-oauth1", zeroes, 0, "Complete",
-                    [RULES_FALSE.selected], account="xo", credential="oauth1")
+                    [RULES_FALSE.selected], account="xo", credential="oauth1", oauth_nonces=oauth_nonces)
     j.provision("xal", "application", [(41, name)])
     outcome(j.invoke(*RULES_FALSE.argv(account="xal"), "--plan"), 2, "Denied", phases=0, durable=False)
     j.empty()
@@ -408,7 +413,8 @@ def check_rule_read(j, argv, case, provider, code, category, expected):
 
 
 def check_live_rule(j, case, correlation, provider, code, category, expected, *,
-                    account="xb", credential=None, document=None, check_substitutions=False, cut=None):
+                    account="xb", credential=None, document=None, check_substitutions=False, cut=None,
+                    oauth_nonces=None):
     flags = case.argv(account=account)
     selector = ("--credential", credential) if credential else ()
     action = (*flags, *selector, "--correlation", correlation)
@@ -456,7 +462,8 @@ def check_live_rule(j, case, correlation, provider, code, category, expected, *,
     if before_wire:
         j.empty()
     else:
-        sent, = j.take(oauth=credential == "oauth1")
+        assert (credential == "oauth1") == (oauth_nonces is not None)
+        sent, = j.take(oauth_nonces=oauth_nonces)
         write_wire(sent, case)
     journal = rule_journal(j)
     for suffix in ("2", "400000001"):
@@ -792,7 +799,8 @@ def attached(j, reply):
         j.empty()
 
 
-def attached_oauth1(j, reply):
+def attached_oauth1(j, reply, oauth_nonces):
+    check_reference_vector()
     chunk = 1024 * 1024
     data = (bytes(range(251)) * ((chunk + 97) // 251 + 1))[:chunk + 97]
     path = j.session / "fixture.png"
@@ -821,7 +829,7 @@ def attached_oauth1(j, reply):
     done = outcome(j.invoke(*args, *pair), 0, "Complete", phases=5, durable=True)
     assert done[-1] == {"id": "81"}
     init, first, tail, finalize, publish = j.take(
-        authority=["upload.twitter.com"] * 4 + ["api.x.com"], oauth=True)
+        authority=["upload.twitter.com"] * 4 + ["api.x.com"], oauth_nonces=oauth_nonces)
     endpoint = "/1.1/media/upload.json"
     assert init[:2] == ("POST", endpoint)
     assert parse_qs(init[2].decode(), strict_parsing=True) == {
@@ -832,7 +840,9 @@ def attached_oauth1(j, reply):
         multipart(segment, endpoint, [("command", "APPEND"), ("media_id", "123"),
                   ("segment_index", str(index))], data[index * chunk:(index + 1) * chunk], "media")
     assert finalize[:3] == ("POST", endpoint, b"command=FINALIZE&media_id=123")
+    assert init[3] == finalize[3] == "application/x-www-form-urlencoded"
     assert publish[:2] == ("POST", "/2/tweets")
+    assert publish[3] == "application/json"
     assert json.loads(publish[2]) == {"text": "hello", "media": {"media_ids": ["123"]}}
 
 
@@ -966,7 +976,7 @@ def saved_peer(j):
     j.empty()
 
 
-def saved_oauth_and_stream(j):
+def saved_oauth_and_stream(j, oauth_nonces):
     case = next(case for case in VECTORS if case.id == 48)
     j.provision("xt", "writer-twitter", [(48, "hide_reply")], ("", case.target))
     j.provision("xr", "reader", [(16, "stream.sample")])
@@ -987,7 +997,7 @@ def saved_oauth_and_stream(j):
     j.script(case.provider)
     done = j.invoke("saved", "fresh", *base, pair[1], pair[3], *choices)
     assert done[0] == "saved Ok" and json.loads(done[-1]) == {"ok": True}
-    request, = j.take(authority="api.twitter.com", oauth=True)
+    request, = j.take(authority="api.twitter.com", oauth_nonces=oauth_nonces)
     write_wire(request, case)
     assert j.invoke("saved", "resume", *base, pair[1], pair[3], *choices) == ["saved Lost"]
     j.empty()
@@ -1006,15 +1016,17 @@ def saved_oauth_and_stream(j):
 
 
 def exercise_full(driver, root, cert, peer, call, reply):
+    oauth_nonces = set()
     for name, use in (
         ("writer-matrix", writer_matrix), ("writer-graphql", writer_graphql),
         ("irreversible", lambda j: serious_outcomes(j, reply)),
-        ("rules", lambda j: rule_validation(j, reply)), ("read-local", read_and_local),
+        ("rules", lambda j: rule_validation(j, reply, oauth_nonces)), ("read-local", read_and_local),
         ("legacy-reader", lambda j: legacy_reader(j, reply)), ("author", author_checkpoint),
         ("stream", lambda j: stream_controls(j, reply)), ("multipart", uploads),
-        ("attached", lambda j: attached(j, reply)), ("attached-oauth1", lambda j: attached_oauth1(j, reply)),
+        ("attached", lambda j: attached(j, reply)),
+        ("attached-oauth1", lambda j: attached_oauth1(j, reply, oauth_nonces)),
         ("digest-backends", digest_backends),
-        ("saved", saved_peer), ("saved-selectors-stream", saved_oauth_and_stream),
+        ("saved", saved_peer), ("saved-selectors-stream", lambda j: saved_oauth_and_stream(j, oauth_nonces)),
     ):
         journey = Journey(driver, root / name, cert, peer, call)
         use(journey)
