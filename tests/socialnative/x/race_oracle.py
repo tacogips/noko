@@ -794,6 +794,11 @@ def _validate_fixture(f, bindings, *, fault=None, snapshot=False):
         require(f.initial == f.final and f.fault_consumed != ZERO
                 and f.fault_consumed not in leaves | {f.clock, f.resource, f.submission, f.resolution}
                 and f.confirmation == (preview[2],), "fault changed the pinned inventory or misbound its operands")
+        damaged = fault in ("truncated-consumed", "bad-consumed-mac")
+        require((f.fault_consumed in f.initial) == damaged and f.resolution not in f.initial,
+                "fault inventory has the wrong Consumed or Resolution leaf")
+        if fault == "unused-expiry":
+            require(f.now == (f.issued + 301,), "unused-expiry fixture clock is not +301")
         return
     for child, parent in ((CONSUMED, PREVIEW), (ACTION, CONSUMED), (CLAIM, CONSUMED), (RECEIPT, CLAIM)):
         require(records[child].parent_as_tag == records[parent].commitments[2], "broken authenticated parent chain")
