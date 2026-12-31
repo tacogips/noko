@@ -15,6 +15,7 @@ import approot "../../approot"
 import appservice "../../appservice"
 import delegate "../../delegate"
 import drones "../../delegate/store"
+import evs "../../eventsserve"
 import lc "../../localconfig"
 import jobs "../../topicjobs"
 import jobstore "../../topicjobs/store"
@@ -432,15 +433,22 @@ history_row :: proc(c: ^Detail_Read, image: ^jobs.Image, subject: jobs.Subject, 
 	   !detail_row(c, fmt.bprintf(buf[:], "Scheduled %d, fired %d (Unix seconds)", o.second, o.fired_at)) ||
 	   !detail_row(c, fmt.bprintf(buf[:], "%v, outcome %v, attempt %d", entry.stage, entry.outcome, entry.attempt)) {return false}
 	if entry.event_receipt != "" {
-		if len(entry.event_receipt) > 64 {return false}
-		for ch in transmute([]u8)entry.event_receipt {
-			if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch == '-') {return false}
-		}
+		if !event_receipt_valid(entry.event_receipt) {return false}
 		if !detail_row(c, fmt.bprintf(buf[:], "Event receipt  %s", entry.event_receipt)) {return false}
 	}
 	if entry.run_number != 0 && !detail_row(c, fmt.bprintf(buf[:], "Run  %d", entry.run_number)) {return false}
 	if entry.stage == .Claimed && o.stage == .Claimed && o.offer_started {return detail_row(c, "Publication unknown")}
 	if entry.stage == .Dispatched && o.stage == .Dispatched {return detail_row(c, "Terminal result unconfirmed")}
+	return true
+}
+
+// Scheduled jobs persist the ID returned by eventsserve.receipt_id.
+@(private)
+event_receipt_valid :: proc(id: string) -> bool {
+	if len(id) != evs.RECEIPT_ID_BYTES || !strings.has_prefix(id, evs.RECEIPT_PREFIX) {return false}
+	for ch in transmute([]u8)id[len(evs.RECEIPT_PREFIX):] {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {return false}
+	}
 	return true
 }
 

@@ -37,6 +37,9 @@ MESSAGE = "disclosure-fixture-message-private"
 ANSWER = "answer-of-claude"
 RAW_TOKEN = "sk-abcdefgh123456"
 MEMORY = "retained-note [REDACTED]"
+NEIGHBOR_MEMORY = "Only the neighbor memory has this row"
+# The detail view wraps ASCII after 32 columns. Keep both pieces exact.
+NEIGHBOR_LINES = (NEIGHBOR_MEMORY[:32], NEIGHBOR_MEMORY[32:])
 UNAVAILABLE = "Detail unavailable. Select the topic or agent task again."
 BUSY = "The detail store is busy. Select again to retry."
 RECEIPT, HISTORY, SUGGEST, MEMORY_TAB, NEXT, BACK, LOOK_HISTORY, LOOK_SUGGEST = range(32, 40)
@@ -169,7 +172,8 @@ def set_up(world):
     upkeep = [world.jobs("run", request=i)["id"] for i in (11, 12)]
     look = world.jobs("run", kind="look-around", request=13)["id"]
     with serve(world, boundary - 9, rights="history,fire") as server:
-        world.finished(2)
+        finished = world.finished(2)
+        require({row["occurrence"] for row in finished} == set(upkeep), "unexpected completed upkeep occurrence")
         require(server.process.poll() is None, "the upkeep clock ended before shutdown")
     evidence(world.box.logs.parent, "upkeep-clock", exit=server.process.returncode, log=str(server.log.resolve()),
              argv=[str(world.driver), "events", "serve", *map(str, world.scope(service=True)),
@@ -316,8 +320,17 @@ def receipt(session, drone, cli):
     record = cli["record"]
     state = record["state"]
     expected_state = state + " (unfinished)" if state in ("Queued", "Starting", "Running") else state
-    frame = session.wait(expected_state)
-    labels(frame, f"Topic  {record['topic']}", f"Drone  {drone}", "Placement  local",
+    drone_label = f"Drone  {drone}"
+
+    def selected_receipt(frame):
+        shown = frame["labels"]
+        return drone_label in shown and any(
+            title == "Agent task receipt" and heading == expected_state
+            for title, heading in zip(shown, shown[1:])
+        )
+
+    frame = session.until(selected_receipt, f"receipt missing for {drone} in state {expected_state}")
+    labels(frame, f"Topic  {record['topic']}", drone_label, "Placement  local",
            "Cancel requested" if record["cancel_requested"] else "Cancel not requested",
            f"Answer  {record['answer_bytes']} of {record['answer_total_bytes']} bytes")
     if cli["latest_progress"] is not None:
@@ -326,9 +339,10 @@ def receipt(session, drone, cli):
     return frame
 
 
-def history_rows(session, world, kind, tab):
+def history_rows(session, world, kind, tab, *, hold_first_next=False):
     session.choose(tab, key(SIDE))
     cursor, pages = None, 0
+    references = set()
     while True:
         page = world.jobs("history", "--limit", PAGE, *("--cursor", cursor) if cursor else (), kind=kind)
         rows = page["items"]
@@ -343,12 +357,17 @@ def history_rows(session, world, kind, tab):
         expected_heads = {f"Sequence {row['sequence']}, occurrence {row['occurrence']}" for row in rows}
         require({label for label in seen if label.startswith("Sequence ")} == expected_heads,
                 "history contained another subject or page", kind, seen)
+        expected_receipts = {f"Event receipt  {row['receipt']}" for row in rows if row["receipt"]}
+        require({label for label in seen if label.startswith("Event receipt  ")} == expected_receipts,
+                "history displayed a different set of event references", kind, expected_receipts, sorted(seen))
         for row in rows:
             expected = [f"Sequence {row['sequence']}, occurrence {row['occurrence']}",
                         f"Scheduled {row['scheduledAt']}, fired {row['firedAt']} (Unix seconds)",
                         f"{row['stage']}, outcome {row['outcome']}, attempt {row['attempt']}"]
             if row["receipt"]:
+                require(re.fullmatch(r"evt-[0-9a-f]{32}", row["receipt"]), "unexpected event receipt format")
                 expected.append(f"Event receipt  {row['receipt']}")
+                references.add(row["receipt"])
             if row["run"]:
                 expected.append(f"Run  {row['run']}")
             if row.get("publication") == "unknown":
@@ -360,9 +379,19 @@ def history_rows(session, world, kind, tab):
         pages += 1
         if cursor is None:
             require(all(t["kind"] != NEXT for t in session.frame["targets"]), "last page offers Next")
+            published = {row["receipt_id"] for row in world.box.receipts()}
+            require(len(references) == (2 if kind == "upkeep" else 1) and references <= published,
+                    "history references differ from the durable event receipts", kind, references)
             return pages
         require(pages < 10, "native cursor did not reach the end")
-        session.choose(NEXT)
+        if hold_first_next and pages == 1:
+            # Keep a reread of the current page in flight while Next replaces it.
+            session.command("hold")
+            session.command("held")
+            cleared(session.choose(NEXT), "Sequence ", "Event receipt  ", pending=True)
+            session.command("release")
+        else:
+            session.choose(NEXT)
 
 
 def suggestions(session, world, kind, tab):
@@ -447,18 +476,22 @@ def normal(root, driver, world, drone, memory_show):
         frame = session.wait(MEMORY)
         labels(frame, f"Revision {memory_show['revision']}, version {memory_show['head']}",
                "Instructions", "Preferences", "Notes")
-        require("Only the neighbor memory has this row" not in frame["labels"], "memory crossed topic")
+        require(NEIGHBOR_MEMORY not in frame["labels"] and NEIGHBOR_LINES[0] not in frame["labels"],
+                "memory crossed topic")
         for _ in range(7):
             session.command("scroll -450")
         labels(session.frame, "History", "Last retained history entry")
         session.topic(NEIGHBOR)
         cleared(session.frame, MEMORY, "Last retained history entry")
         session.choose(MEMORY_TAB, key(NEIGHBOR))
-        session.wait("Only the neighbor memory has this row")
+        frame = session.wait(NEIGHBOR_LINES[0])
+        start = frame["labels"].index(NEIGHBOR_LINES[0])
+        require(frame["labels"][start - 1:start + 2] == ["neighbor", *NEIGHBOR_LINES],
+                "neighbor memory lost or changed wrapped text")
         session.command("close")
-        cleared(session.frame, "Only the neighbor memory has this row")
+        cleared(session.frame, NEIGHBOR_MEMORY, NEIGHBOR_LINES[0])
         session.command("open")
-        cleared(session.frame, "Only the neighbor memory has this row")
+        cleared(session.frame, NEIGHBOR_MEMORY, NEIGHBOR_LINES[0])
         no_write(root, world, "normal-no-writes", before)
         session.topic(SIDE)
         suggestions(session, world, "upkeep", SUGGEST)
@@ -557,6 +590,8 @@ def probes(root, driver, world, drone):
             wait_until("private job image lock", acquire, seconds=6)
             cleared(session.wait(BUSY), "Sequence ")
         cleared(session.command(), "Sequence ")
+        require(history_rows(session, world, "upkeep", HISTORY, hold_first_next=True) >= 2,
+                "history did not recover and advance after explicit selection")
     no_write(root, world, "injection-no-writes", before)
 
     image = world.topics / "topic-jobs" / "image"

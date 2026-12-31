@@ -63,23 +63,29 @@ detail_back :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 
 @(private)
 detail_open :: proc(s: ^Screen_State, v: ^appshell.View, request: disclosure.Request, verb: Detail_Verb) {
-	detail_clear(s, v)
 	if request.subject.tab == .None || !detail_healthy(v) {
+		detail_clear(s, v)
 		s.disclosed.note = DETAIL_UNAVAILABLE
 		return
 	}
 	host := detail_host_of(v)
+	old := s.disclosed.want
+	s.disclosed = {}
 	if host == nil {return}
-	// The worker can take the action immediately. Publish its full subject to
-	// the mailbox before letting it check the ticket. No IO under this mutex.
+	// Replace the old request under one lock. A worker between reads must see
+	// either the prior page or its successor so it can still validate Next.
+	// The worker can take the action immediately but cannot see a partial request.
 	sync.mutex_lock(&host.mutex)
 	defer sync.mutex_unlock(&host.mutex)
-	if host.generation >= appshell.MAX_TARGET_KEY || detail_failures(v) == max(u64) {
+	if host.generation >= appshell.MAX_TARGET_KEY || detail_failures(v) == max(u64) ||
+	   (verb == .Next && host.want != old) {
+		if host.want == old {host.want = {}}
 		s.disclosed.note = DETAIL_UNAVAILABLE
 		return
 	}
 	ticket, posted := appshell.view_post(v, u8(verb), request.row)
 	if !posted {
+		if host.want == old {host.want = {}}
 		s.disclosed.note = REFUSED_POST
 		return
 	}

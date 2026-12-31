@@ -804,6 +804,8 @@ native_store_case :: proc(user: rawptr, home: string) {
 	if !testing.expect(t, refused.data != nil) {return}
 	testing.expect_value(t, refused.data.problems[.Topics], "Topics: the folder or file is not private to you.")
 	testing.expect_value(t, len(refused.data.agents), 2)
+
+	history_page_keeps_exact_event_receipt_and_run(t)
 }
 
 @(test)
