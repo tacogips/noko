@@ -271,6 +271,13 @@ def platform_file(name, data):
     return True
 
 
+def intrinsic_declarations(tree, member, data):
+    # The pinned Odin compiler provides this package internally. Its one
+    # on-disk file documents the declarations and deliberately targets no OS.
+    return (tree == "compiler" and member == "base/intrinsics/intrinsics.odin"
+            and re.search(rb"(?m)^#\+build ignore\s*\npackage intrinsics\s*$", data) is not None)
+
+
 def tokens(text):
     at = 0
     while match := TOKEN.search(text, at):
@@ -374,6 +381,7 @@ class CompilerInputs:
                 continue
             visited.add((tree, relative))
             active = 0
+            intrinsic = False
             for member in self.package_files(tree, relative):
                 name = posixpath.basename(member)
                 if not name.endswith(".odin") or not platform_file(name, b""):
@@ -382,6 +390,10 @@ class CompilerInputs:
                 staged = self.put(tree, member)
                 data = staged.read_bytes()
                 if not platform_file(name, data):
+                    if intrinsic_declarations(tree, member, data):
+                        # Keep this input in the reviewed toolchain digest.
+                        intrinsic = True
+                        continue
                     if not was_copied:
                         staged.unlink()
                         self.copied.remove((tree, member))
@@ -389,7 +401,7 @@ class CompilerInputs:
                 active += 1
                 for kind, value in references(data):
                     self.follow(packages, tree, relative, kind, value)
-            require(active, f"no Darwin arm64 sources for package: {relative}")
+            require(active or intrinsic, f"no Darwin arm64 sources for package: {relative}")
         for directory in ("vendor/emaki", "vendor/soko"):
             require((self.roots["source"] / directory).is_dir(), f"missing required delivery input: {directory}")
 

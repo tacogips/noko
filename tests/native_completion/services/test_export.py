@@ -56,6 +56,16 @@ asset :: #load("assets/hello world.txt", string)
                 self.assertFalse(export.platform_file(name, b""))
         self.assertFalse(export.platform_file("start.odin", b"#+build !darwin\n"))
 
+    def test_only_compiler_intrinsics_can_be_documentation_only(self):
+        path = "base/intrinsics/intrinsics.odin"
+        body = b"// Documentation\n#+build ignore\npackage intrinsics\n"
+        self.assertFalse(export.platform_file("intrinsics.odin", body))
+        self.assertTrue(export.intrinsic_declarations("compiler", path, body))
+        self.assertFalse(export.intrinsic_declarations("source", path, body))
+        self.assertFalse(export.intrinsic_declarations("compiler", "base/runtime/runtime.odin", body))
+        for bad in (b"", body.replace(b"ignore", b"linux"), body.replace(b"intrinsics", b"other")):
+            self.assertFalse(export.intrinsic_declarations("compiler", path, bad))
+
     def test_copy_verifies_blob_and_materializes_regular_file(self):
         data = b"prepared"
         origin = self.write("origin", data)
