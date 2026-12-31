@@ -29,7 +29,7 @@ POINTS = {
     "tab": (1042, 30), "open": (270, 100), "project": (272, 138),
     "grant": (432, 138), "revise": (432, 237), "source": (582, 237),
     "node": (728, 237), "load": (865, 237), "copy missing": (265, 305),
-    "next": (385, 354), "approve": (530, 354), "describe": (269, 450),
+    "previous": (270, 354), "next": (385, 354), "approve": (530, 354), "describe": (269, 450),
     "generate": (430, 450), "edit": (266, 553), "save": (600, 550),
     "inspect": (268, 551), "copy saved": (475, 551), "discard": (785, 553),
 }
@@ -193,6 +193,8 @@ class Fixture:
         first = driver.click("next")
         second = driver.click("next")
         assert first["selected"] == 0 and second["selected"] == 1 and second["models"] == 2
+        assert driver.click("previous")["selected"] == 0
+        assert driver.click("next")["selected"] == 1
         assert driver.click("approve")["approved"]
 
     def revision(self, driver):

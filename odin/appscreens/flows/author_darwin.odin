@@ -27,6 +27,7 @@ Author_Op :: enum u8 {
 	Copy,
 	Describe,
 	Model,
+	Previous_Model,
 	Approve,
 	Generate,
 	Document,
@@ -290,7 +291,7 @@ author_operate :: proc(a: ^Author, op: Author_Op, index: int, text: string) -> w
 		}
 		return status
 	case .Describe: return author_text(a, &v.description, text, we.DESCRIPTION_MAX)
-	case .Model:
+	case .Model, .Previous_Model:
 		if index >= v.model_count {return .Conflict}
 		author_reset_draft(a)
 		v.model, v.approved = index, false

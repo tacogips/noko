@@ -75,8 +75,9 @@ author_build :: proc(v: ^appshell.View, f: ^appshell.Frame, d: ^Author_View) {
 		author_button(f, v, d, 24, 292, 200, "Create editable copy", .Copy, enabled = can_change && d.writable)
 	}
 	next := (d.model + 1) % d.model_count if d.model_count > 0 else 0
+	// With two models both directions select the same index. Keep the frame targets distinct.
 	prev := (d.model + d.model_count - 1) % d.model_count if d.model_count > 1 && d.model >= 0 else 0
-	author_button(f, v, d, 24, 339, 118, "Previous model", .Model, prev, can_change && d.model_count > 1 && d.model >= 0)
+	author_button(f, v, d, 24, 339, 118, "Previous model", .Previous_Model, prev, can_change && d.model_count > 1 && d.model >= 0)
 	author_button(f, v, d, 150, 339, 110, "Next model", .Model, next, can_change && d.model_count > 0)
 	author_button(f, v, d, 268, 339, 178, "Approve executable", .Approve, enabled = can_change && d.writable && d.model >= 0 && !d.approved)
 	author_label(f, v, 396, author_selection_text(d, f.allocator) if d.model_count > 0 else "Configure a permitted local drafting executable and model.")
@@ -158,7 +159,7 @@ author_dialog :: proc(v: ^appshell.View, d: ^Author_View, op: Author_Op) -> (str
 		return appshell.view_author_panel(v, {accept, message, accept, d.proposal.document, we.DRAFT_MAX, false}, a)
 	case .Copy:
 		return appshell.view_author_panel(v, {title = "Create editable copy", message = "Create the editable copy for this source revision?", accept = "Create copy"}, a)
-	case .Open, .New, .Revise, .Load, .Model, .Choice, .Inspect, .Discard, .Close:
+	case .Open, .New, .Revise, .Load, .Model, .Previous_Model, .Choice, .Inspect, .Discard, .Close:
 		return "", true
 	}
 	return "", false
