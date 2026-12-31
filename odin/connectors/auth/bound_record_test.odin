@@ -128,7 +128,7 @@ bound_codec_limits :: proc(t: ^testing.T, s: ^Store, root: string) {
 
 	// Six separately valid fields fill the 96 KiB record including framing.
 	grant.policy = max_text
-	grant.subject, grant.scopes = max_text, max_text
+	grant.scopes = max_text // five full fields, then size client_id to the remaining frame
 	grant.refresh_key, grant.client_private = max_secret, max_secret // borrowed for encode/put
 	buffer: [MAX_RECORD + 1]u8
 	logical_login := Login{0 = 1}

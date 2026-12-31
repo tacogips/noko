@@ -270,6 +270,13 @@ connection_test_save_use :: proc(t: ^testing.T, rig: ^Connection_Test_Rig) -> bo
 	return used && testing.expect(t, chosen.error == .None && chosen.detail.entries[0].selected)
 }
 
+@(private)
+connection_test_disable_user :: proc(t: ^testing.T, account_root, user: string) -> bool {
+	store, admitted := users.open(account_root, CONNECTION_TEST_ORIGIN)
+	return testing.expect_value(t, admitted, users.Error.None) &&
+	       testing.expect_value(t, users.revoke_user(&store, user), users.Error.None)
+}
+
 when CONNECTION_TEST_NOKO != "" {
 	@(test)
 	native_connections_mounted_journey :: proc(t: ^testing.T) {
@@ -344,9 +351,7 @@ when CONNECTION_TEST_NOKO != "" {
 		pending, waiting = connection_test_wait(t, &rig, .Device)
 		if !waiting {return}
 		if _, approved := connection_test_approve(t, device_root, host.port, pending.code, "lin"); !approved {return}
-		users_store, admitted := users.open(account_root, CONNECTION_TEST_ORIGIN)
-		if !testing.expect_value(t, admitted, users.Error.None) ||
-		   !testing.expect_value(t, users.revoke_user(&users_store, "lin"), users.Error.None) {return}
+		if !connection_test_disable_user(t, account_root, "lin") {return}
 		disabled, refused := connection_test_wait(t, &rig, .Done)
 		if !refused || !testing.expect(t, disabled.error == .Denied && !os.exists(session_a)) {return}
 
