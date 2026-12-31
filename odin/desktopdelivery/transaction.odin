@@ -37,7 +37,7 @@ valid_tree :: proc(tree: Tree, root: Root_ID) -> bool {
 @(private)
 valid_state :: proc(state: State) -> bool {
 	return valid_root(state.root) && valid_pin(state.current) && valid_pin(state.previous) &&
-	       (state.previous == {} || (state.current != {} && state.current != state.previous)) &&
+	       (state.previous == {} || (state.current != {} && state.current.generation != state.previous.generation)) &&
 	       (state.sequence != 0 || state.current == {})
 }
 
@@ -241,7 +241,8 @@ journal_valid :: proc(j: ^Journal) -> bool {
 	#partial switch j.verb {
 	case .Install:
 		if j.candidate.pin == {} || !valid_pin(j.candidate.pin) ||
-		   j.candidate.pin == j.before.current || j.candidate.pin == j.before.previous ||
+		   j.candidate.pin.generation == j.before.current.generation ||
+		   j.candidate.pin.generation == j.before.previous.generation ||
 		   (j.old_current != {} && !j.profile_compatible) ||
 		   .Retired_Current in j.cleanup_started {
 			return false
@@ -318,7 +319,9 @@ begin_operation :: proc(r: ^Request, s: ^Snapshot, g: Grant) -> (Step, Decision)
 	}
 	#partial switch r.verb {
 	case .Install:
-		if r.bundle == s.state.current || r.bundle == s.state.previous do return {}, .Mismatch
+		if r.bundle.generation == s.state.current.generation || r.bundle.generation == s.state.previous.generation {
+			return {}, .Mismatch
+		}
 		if j.old_current != {} && !s.profile_compatible do return {}, .Unauthorized
 		j.profile_compatible = j.old_current != {}
 		j.candidate.pin = r.bundle

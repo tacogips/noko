@@ -25,9 +25,13 @@ fixture_snapshot :: proc(current, previous: delivery.Tree) -> (snapshot: deliver
 
 fixture_grant :: proc(r: delivery.Request, s: delivery.Snapshot, transaction: delivery.ID) -> delivery.Grant {
 	desired := r.bundle
-	if r.verb == .Recover do desired = s.state.current
+	nonce := delivery.ID{0 = 10}
+	if r.verb == .Recover {
+		desired = s.state.current
+		nonce[0] = 11
+	}
 	return {
-		caller = s.caller, run = s.run, nonce = {0 = 10}, root = s.state.root,
+		caller = s.caller, run = s.run, nonce = nonce, root = s.state.root,
 		verb = r.verb, sequence = r.expect.sequence, source = r.expect.current, desired = desired,
 		transaction = transaction, review = r.review, deadline = 20, verified = true,
 	}

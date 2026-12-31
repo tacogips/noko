@@ -595,6 +595,9 @@ validate_icon :: proc(metadata: Metadata, scratch: mem.Allocator) -> Error {
 }
 
 @(private)
+PNG_Metadata :: enum { Color_Space, Gamma, Chromaticity, Density }
+
+@(private)
 validate_icon_png :: proc(data: []u8, pixels: int, allocator: mem.Allocator) -> Error {
 	signature := [8]u8{137, 80, 78, 71, 13, 10, 26, 10}
 	if len(data) < 8 || mem.compare(data[:8], signature[:]) != 0 do return .Icon
@@ -602,6 +605,7 @@ validate_icon_png :: proc(data: []u8, pixels: int, allocator: mem.Allocator) -> 
 	// any input to the decompressor. Revisit only the validated IDAT range.
 	r := Reader{rest = data[8:]}
 	idat_offset, idat_end, idat_size, channels := 0, 0, 0, 0
+	metadata_seen: bit_set[PNG_Metadata]
 	for len(r.rest) > 0 {
 		offset := len(data) - len(r.rest)
 		size := read_uint(&r, u32)
@@ -635,13 +639,24 @@ validate_icon_png :: proc(data: []u8, pixels: int, allocator: mem.Allocator) -> 
 			// Permit inert color/physical metadata in normal PNG exports,
 			// never alternate pixel formats, animation or compressed profiles.
 			if channels == 0 || idat_offset != 0 do return .Icon
+			field: PNG_Metadata
 			switch string(chunk[:4]) {
-			case "sRGB": if size != 1 || payload[0] > 3 do return .Icon
-			case "gAMA": if size != 4 do return .Icon
-			case "cHRM": if size != 32 do return .Icon
-			case "pHYs": if size != 9 || payload[8] > 1 do return .Icon
+			case "sRGB":
+				field = .Color_Space
+				if size != 1 || payload[0] > 3 do return .Icon
+			case "gAMA":
+				field = .Gamma
+				if size != 4 do return .Icon
+			case "cHRM":
+				field = .Chromaticity
+				if size != 32 do return .Icon
+			case "pHYs":
+				field = .Density
+				if size != 9 || payload[8] > 1 do return .Icon
 			case: return .Icon
 			}
+			if field in metadata_seen do return .Icon
+			metadata_seen += {field}
 		}
 	}
 	return .Icon
