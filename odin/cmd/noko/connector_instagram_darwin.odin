@@ -1,0 +1,88 @@
+package main
+
+import "core:mem"
+import ig "../../connectors/instagram/spec"
+import host "../../connectors/instagram/host"
+import sa "../../connectors/socialauth"
+import rh "../../runhost"
+
+@(init, private = "file")
+register_instagram_cli :: proc "contextless" () {
+ connector_cli_add({"instagram", instagram_family_help, instagram_family_run})
+}
+
+// The application host opens independently trusted stores and private input
+// channels. This callback is installed at application composition time.
+Instagram_Open_Host :: proc(dispatch: ^rh.Native_Dispatch, binding: bool, env: ^host.Environment,
+                            allocator: mem.Allocator) -> bool
+Instagram_Close_Host :: proc(env: ^host.Environment) -> bool
+
+@(private)
+instagram_open_host: Instagram_Open_Host = instagram_local_open
+@(private)
+instagram_close_host: Instagram_Close_Host = instagram_local_close
+
+@(private)
+instagram_family_help :: proc(args: []string) -> (int, bool) {
+ if len(args) < 3 || args[0] != "instagram" {return 0, false}
+ if args[1] == "auth" {return help_write(sa.Auth_Help), true}
+ if args[1] == "config" {return help_write("noko connector instagram config validate\n"), true}
+ if args[1] == "doctor" {return help_write("noko connector instagram doctor --offline\n"), true}
+ return 2, true
+}
+
+@(private)
+instagram_family_run :: proc(args: []string) -> (int, bool) {
+ if len(args) == 0 || args[0] != "instagram" {return 0, false}
+ if len(args) < 2 {return 2, true}
+ if args[1] == "auth" {
+  command, parsed := sa.parse_auth(.Instagram, args[2:])
+  if !parsed {return 2, true}
+  if command.verb == .Help {return help_write(sa.Auth_Help), true}
+  env: host.Environment
+  if !instagram_open(&env, nil, false, context.allocator) {return instagram_unavailable(), true}
+  buffer: [128]u8
+  code, n := sa.run_auth(env.auth_env, .Instagram, args[2:], buffer[:], env.private_login, env.user)
+  if !instagram_close_host(&env) {return instagram_unavailable(), true}
+  if n > 0 && help_write(string(buffer[:n])) != 0 {return 1, true}
+  return code, true
+ }
+ command, parsed := ig.parse(args[1:])
+ if !parsed {return service_error("noko: instagram: invalid arguments or exact rights\n", 2), true}
+ switch command.mode {
+ case .Config, .Doctor:
+  return help_write("{\"valid\":true,\"check\":\"local operation catalog\"}\n"), true
+ case .Snapshot: return instagram_snapshot_preview(&command), true
+ case .Read, .Verify, .Preview, .Apply, .Status:
+  return instagram_execute_cli(command, {}), true
+ case .Invalid: return 2, true
+ }
+ return 2, true
+}
+
+@(private)
+instagram_unavailable :: proc() -> int {
+ return service_error("noko: instagram: private host unavailable\n", 1)
+}
+
+@(private)
+instagram_open :: proc(env: ^host.Environment, work: ^rh.Native_Dispatch, binding: bool, a: mem.Allocator) -> bool {
+ return instagram_open_host != nil && instagram_close_host != nil && instagram_open_host(work, binding, env, a)
+}
+
+@(private)
+instagram_execute_cli :: proc(command: ig.Command, preview: [32]u8) -> int {
+ arena: mem.Dynamic_Arena
+ mem.dynamic_arena_init(&arena)
+ defer mem.dynamic_arena_destroy(&arena)
+ a := mem.dynamic_arena_allocator(&arena)
+ out, err := make([]u8, ig.REPLY_LIMIT, a)
+ if err != nil {return 1}
+ env: host.Environment
+ if !instagram_open(&env, nil, false, a) {return instagram_unavailable()}
+ reply := host.execute(&env, command, preview, {}, out, a)
+ if !instagram_close_host(&env) {return instagram_unavailable()}
+ if reply.written > 0 && help_write(string(out[:reply.written])) != 0 {return 1}
+ if reply.code != 0 && reply.written == 0 {return service_error("noko: instagram: operation refused or incomplete\n", reply.code)}
+ return reply.code
+}

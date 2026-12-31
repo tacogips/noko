@@ -1,5 +1,6 @@
 package instagram_spec
 
+import "core:net"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
@@ -121,17 +122,13 @@ https_url :: proc(value: string, protect_query := false) -> bool {
  host := value[8:]
  i := strings.index_any(host, "/?")
  if i >= 0 {host = host[:i]}
- if host == "" || strings.contains_any(host, "@%") {return false}
- for c in transmute([]u8)host {
-  if !alnum(c) && c != '.' && c != '-' && c != ':' && c != '[' && c != ']' {return false}
- }
+ if !https_authority(host) {return false}
  if protect_query {
   _, query, more := split_once(value, "?")
   for more {
    item, rest, next := split_once(query, "&")
    key, _, _ := split_once(item, "=")
-   // Refuse escaped keys before interpretation by the downstream parser.
-   if strings.contains_any(key, "%;") || token_key(key) {return false}
+   if token_key(key) {return false}
    query, more = rest, next
   }
  }
@@ -168,7 +165,7 @@ validate :: proc(id: ID, operands: Operands) -> Diagnostic {
   case .Uri: _, good = upload_path(v)
   case .Input: good = relative_path(v)
   case .Predecessor: good = hex_text(v, 32)
-  case .Signature: good = strings.has_prefix(v, "sha256=") && hex_text(v[7:], 64)
+  case .Signature: good = signature_ok(v)
   case .Metric, .Period, .Query:
    good = len(v) <= 4096 && strings.trim_space(v) != "" && utf8.valid_string(v)
    for c in transmute([]u8)v {if c < 32 || c == 127 {good = false}}
@@ -212,16 +209,81 @@ split_once :: proc(s, sep: string) -> (string, string, bool) {
  return s[:i], s[i+len(sep):], true
 }
 
+
+// Reject any ASCII case of token in query keys after a single URL decode.
 @(private)
 token_key :: proc "contextless" (key: string) -> bool {
  needle := "token"
- for i in 0..<max(0, len(key)-len(needle)+1) {
-  matched := true
-  for j in 0..<len(needle) {
-   c := key[i+j]
-   if c != needle[j] && c != needle[j]-32 {matched = false; break}
+ matched := 0
+ for i := 0; i < len(key); i += 1 {
+  c := key[i]
+  if c == '%' && len(key)-i >= 3 {
+   hi := unhex(key[i+1])
+   lo := unhex(key[i+2])
+   if hi >= 0 && lo >= 0 {
+    c = u8(16*hi+lo)
+    i += 2
+   }
   }
-  if matched {return true}
+  if 'A' <= c && c <= 'Z' {c += 32}
+  if c == needle[matched] {
+   matched += 1
+   if matched == len(needle) {return true}
+  } else {
+   matched = 1 if c == 't' else 0
+  }
  }
  return false
+}
+
+@(private)
+unhex :: proc "contextless" (c: u8) -> int {
+ if '0' <= c && c <= '9' {return int(c-'0')}
+ if 'a' <= c && c <= 'f' {return int(c-'a'+10)}
+ if 'A' <= c && c <= 'F' {return int(c-'A'+10)}
+ return -1
+}
+
+@(private)
+https_authority :: proc(host: string) -> bool {
+ host := host
+ if host == "" || strings.contains_any(host, "@%") {return false}
+ if host[0] == '[' {
+  end := strings.index_byte(host, ']')
+  if end < 0 {return false}
+  _, ok := net.parse_ip6_address(host[1:end])
+  if !ok {return false}
+  if end+1 == len(host) {return true}
+  if host[end+1] != ':' {return false}
+  port, valid := decimal(host[end+2:])
+  return valid && port <= 65535
+ }
+ name, remainder, has_port := split_once(host, ":")
+ if has_port {
+  port, valid := decimal(remainder)
+  if !valid || port > 65535 {return false}
+ }
+ if len(name) == 0 || len(name) > 253 {return false}
+ for c in transmute([]u8)name {
+  if !alnum(c) && c != '.' && c != '-' {return false}
+ }
+ return name[0] != '.' && name[0] != '-' && name[len(name)-1] != '-'
+}
+
+// Exact store alias grammar. Provider IDs have a separate validator.
+account_alias :: proc "contextless" (value: string) -> bool {
+ if len(value) == 0 || len(value) > 64 {return false}
+ for c, i in transmute([]u8)value {
+  if ('0' <= c && c <= '9') || ('a' <= c && c <= 'z') {continue}
+  if i > 0 && (c == '_' || c == '-') {continue}
+  return false
+ }
+ return true
+}
+
+@(private)
+signature_ok :: proc "contextless" (value: string) -> bool {
+ if len(value) != 71 || value[:7] != "sha256=" {return false}
+ for c in transmute([]u8)value[7:] {if unhex(c) < 0 {return false}}
+ return true
 }
