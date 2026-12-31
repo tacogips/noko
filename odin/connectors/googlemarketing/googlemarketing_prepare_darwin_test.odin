@@ -87,7 +87,8 @@ PREPARE_BEARER :: "9223372036854775807\nsynthetic-access\nsynthetic-refresh\nsyn
 PREPARE_DEVELOPER :: "0\nsynthetic-developer\n\n\n"
 
 @(private = "file")
-PREPARE_APPROVAL :: `{"version":1,"approved":true,"owner":"local","account":"mr","role":"%s","mode":"%s","issuer":"https://accounts.google.com","subject":"synthetic-subject","client":"synthetic-client","scopes":"%s","rights":[%s],"targets":[%s],"roots":[""],"limits":{"requestBytes":262144,"responseBytes":8388608,"fileBytes":0,"requests":%d,"seconds":120}}`
+// fmt treats braces as format syntax. Escape both JSON objects in the template.
+PREPARE_APPROVAL :: `{{"version":1,"approved":true,"owner":"local","account":"mr","role":"%s","mode":"%s","issuer":"https://accounts.google.com","subject":"synthetic-subject","client":"synthetic-client","scopes":"%s","rights":[%s],"targets":[%s],"roots":[""],"limits":{{"requestBytes":262144,"responseBytes":8388608,"fileBytes":0,"requests":%d,"seconds":120}}}}`
 
 @(private = "file")
 prepare_ads_approval :: proc(out: []u8, mode, scopes: string) -> string {
@@ -202,6 +203,8 @@ prepare_login_rejects_unapproved_decisions :: proc(t: ^testing.T) {
 	approval: [1024]u8
 	valid := prepare_ads_approval(approval[:], "bearer-import", PREPARE_ADS_SCOPE)
 	testing.expect(t, prepare_fixture_write(fixture.dir, "credential", PREPARE_BEARER))
+	testing.expect(t, prepare_fixture_write(fixture.dir, "approval.json", valid))
+	if !testing.expect(t, prepare_fixture_call(&fixture, true) == .Ok, "unmodified approval fixture") {return}
 	for change in ([?][2]string{
 		{`"version":1`, `"version":1.0`}, {`"version":1`, `"version":01`},
 		{`"approved":true`, `"approved":false`}, {`"approved":true`, `"approved":"true"`},
@@ -222,7 +225,7 @@ prepare_login_rejects_unapproved_decisions :: proc(t: ^testing.T) {
 		{`"seconds":120}}`, `"seconds":120}}{}`}, {"synthetic-subject", "\xff"},
 	}) {
 		mutated, replaced := strings.replace_all(valid, change[0], change[1])
-		if !replaced {testing.fail_now(t, "could not mutate fixture")}
+		if !testing.expectf(t, replaced, "could not mutate approval field %q", change[0]) {return}
 		defer delete(mutated)
 		testing.expect(t, mutated != valid && prepare_fixture_write(fixture.dir, "approval.json", mutated))
 		testing.expectf(t, prepare_fixture_call(&fixture, false) == .Failed, "decision accepted for mutation %q", change[0])
@@ -237,6 +240,8 @@ prepare_login_rejects_bad_credentials :: proc(t: ^testing.T) {
 	defer prepare_drop_fixture(t, &fixture)
 	approval: [1024]u8
 	testing.expect(t, prepare_fixture_write(fixture.dir, "approval.json", prepare_ads_approval(approval[:], "pkce", PREPARE_ADS_SCOPE)))
+	testing.expect(t, prepare_fixture_write(fixture.dir, "credential", PREPARE_WEB))
+	if !testing.expect(t, prepare_fixture_call(&fixture, true) == .Ok, "unmodified web client fixture") {return}
 	for change in ([?][2]string{
 		{"synthetic-client", "different-client"},
 		{`"client_id":"synthetic-client"`, `"client_id":"different","client_id":"synthetic-client"`},
@@ -253,6 +258,8 @@ prepare_login_rejects_bad_credentials :: proc(t: ^testing.T) {
 		testing.expect(t, prepare_fixture_call(&fixture, true) == .Failed, "PKCE refusal")
 	}
 	testing.expect(t, prepare_fixture_write(fixture.dir, "approval.json", prepare_ads_approval(approval[:], "bearer-import", PREPARE_ADS_SCOPE)))
+	testing.expect(t, prepare_fixture_write(fixture.dir, "credential", PREPARE_BEARER))
+	if !testing.expect(t, prepare_fixture_call(&fixture, true) == .Ok, "unmodified bearer fixture") {return}
 	for text in ([?]string{
 		PREPARE_DEVELOPER, "01\naccess\n\n\n", "-1\naccess\n\n\n", "9223372036854775808\naccess\n\n\n",
 		"9223372036854775807\n\n\n\n", "9223372036854775807\nwith space\n\n\n",
@@ -263,11 +270,44 @@ prepare_login_rejects_bad_credentials :: proc(t: ^testing.T) {
 		testing.expect(t, prepare_fixture_call(&fixture, true) == .Failed, "bearer import refusal")
 	}
 	testing.expect(t, prepare_fixture_write(fixture.dir, "approval.json", prepare_ads_approval(approval[:], "developer-import", "")))
+	testing.expect(t, prepare_fixture_write(fixture.dir, "credential", PREPARE_DEVELOPER))
+	if !testing.expect(t, prepare_fixture_call(&fixture, true) == .Ok, "unmodified developer fixture") {return}
 	for text in ([?]string{PREPARE_BEARER, "0\nsynthetic-developer\nrefresh\n\n", "0\nsynthetic-developer\n\nprivate\n"}) {
 		testing.expect(t, prepare_fixture_write(fixture.dir, "credential", text))
 		testing.expect(t, prepare_fixture_call(&fixture, true) == .Failed, "developer import refusal")
 	}
 	prepare_no_output(t, &fixture)
+}
+
+@(test)
+prepare_login_credential_kind_and_scopes :: proc(t: ^testing.T) {
+	fixture: Prepare_Fixture
+	prepare_fixture(t, &fixture)
+	defer prepare_drop_fixture(t, &fixture)
+	admob_readonly :: "https://www.googleapis.com/auth/admob.readonly"
+	admob_report :: "https://www.googleapis.com/auth/admob.report"
+	Case :: struct {
+		role, mode, scopes, right, credential: string,
+		want: Prepare_Result,
+	}
+	for row, i in ([?]Case{
+		{"admob:reader", "bearer-import", admob_readonly + " " + admob_report, `"admob.accounts"`, PREPARE_BEARER, .Ok},
+		{"admob:reader", "bearer-import", admob_readonly, `"admob.accounts"`, PREPARE_BEARER, .Failed},
+		{"admob:reader", "bearer-import", admob_report + " " + admob_readonly, `"admob.accounts"`, PREPARE_BEARER, .Failed},
+		{"admob:reader", "developer-import", "", `"admob.accounts"`, PREPARE_DEVELOPER, .Failed},
+		{"google-ads:writer", "bearer-import", PREPARE_ADS_SCOPE, `"google-ads.campaigns.create"`, PREPARE_BEARER, .Ok},
+		{"google-ads:writer", "developer-import", "", `"google-ads.campaigns.create"`, PREPARE_DEVELOPER, .Failed},
+		{"google-ads:reader", "developer-import", "", `"google-ads.accessible-customers"`, PREPARE_DEVELOPER, .Ok},
+		{"google-ads:reader", "developer-import", PREPARE_ADS_SCOPE, `"google-ads.accessible-customers"`, PREPARE_DEVELOPER, .Failed},
+		{"google-ads:reader", "import", "", `"google-ads.accessible-customers"`, PREPARE_DEVELOPER, .Failed},
+	}) {
+		approval: [1024]u8
+		text := fmt.bprintf(approval[:], PREPARE_APPROVAL, row.role, row.mode, row.scopes, row.right, `""`, 1)
+		if !testing.expect(t, prepare_fixture_write(fixture.dir, "approval.json", text)) ||
+		   !testing.expect(t, prepare_fixture_write(fixture.dir, "credential", row.credential)) {return}
+		testing.expectf(t, prepare_fixture_call(&fixture, true) == row.want, "credential kind and scopes case %d", i)
+		prepare_no_output(t, &fixture)
+	}
 }
 
 @(test)
@@ -446,7 +486,8 @@ prepare_login_allocation_failures_and_publication_races :: proc(t: ^testing.T) {
 	testing.expect(t, prepare_fixture_write(fixture.dir, "approval.json", prepare_ads_approval(approval[:], "pkce", PREPARE_ADS_SCOPE)))
 	testing.expect(t, prepare_fixture_write(fixture.dir, "credential", PREPARE_WEB))
 	a := Prepare_Test_Allocator{backing = context.allocator, fail_at = -1, dir = fixture.dir}
-	testing.expect(t, prepare_fixture_call(&fixture, true, {prepare_test_allocator, &a}) == .Ok)
+	if !testing.expect(t, prepare_fixture_call(&fixture, true, {prepare_test_allocator, &a}) == .Ok,
+	                   "unmodified allocation fixture") {return}
 	count := a.attempts
 	for i in 0..<count {
 		a.attempts, a.fail_at = 0, i
