@@ -221,3 +221,36 @@ reproduction, mount and relocated installed acceptance. Preserve native
 and importer checks, safety and sanitizers, package and ledger checks,
 default and release gates and independent reviews. Full suite only at
 final integration. This design ran no verification and closes no gate.
+
+## Inventory and arithmetic observations on 2027-01-01
+
+At `f8675518f2bc272bb87e70d775973a7c18b7901f`, all 137 binding
+field paths agreed with the comparison order in the reviewed model
+inventory. The 45 directed binding recordings matched 495 literal rows.
+The first differing row and ordered differing fields matched for each
+of the twelve pairs (`bcbw1.log`, `bc65chk1.log`). The separate
+five-model check matched the 133 ordinary names, ten intended refusals,
+46 mutant names, expected directed file identities and 25 step log
+hashes (`bcmod2.log`). Selector uses the completed bcs-nom2 ledger.
+The failed bcs-nom1 attempt remains recorded. At `754fd57cd` only two
+historical log path prefixes were removed (`bc65refchk.log`).
+Resolve historical log names against the original private evidence
+bundle. No checkout or review packet is an authority at runtime.
+
+The original AccountBounds proof receipt was reused with its unchanged
+inputs. The companion includes the 15,703 original proof bytes followed
+by 1,202 named guards. Its first attempt failed on nine split function
+applications. The correction kept the complete operand sequence.
+The coordinator checked both original logs, all three local Lean
+source hashes for each invocation, the distribution, tool and Raven pin.
+
+| Commit | Input key | Log | Result |
+| --- | --- | --- | --- |
+| `4d8fc2986` | `6d184de3f03fa6d551cb0515d99d7a78e47820ebb501f5d4f542a65d6015f21f` | `bb-lean2.log` | Original passed, 104 declarations and 58 theorems |
+| `7471bfa12` | `10012b5f1b752df382caf3ded621f3cf3d9049e507f24876ce36a1071ae76a42` | `bcglean1.log` | Companion failed with exit 1 |
+| `51ce0adc2` | `2333f47bcdef43a2f90ec69f2e111f233a0da5e39822dd0cfacdb04b6b8c6c18` | `bcglean2.log` | Companion passed with exit 0, 113 declarations and 58 theorems |
+
+Both successful audits reported only propext, Classical.choice and
+Quot.sound. The original binding Veil attempt still has **no verdict**.
+Native comparisons, packed replay, the remaining inventories and
+installed acceptance retain all their independent obligations.
