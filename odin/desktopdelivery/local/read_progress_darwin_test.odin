@@ -180,34 +180,56 @@ read_progress_image_padding_cut :: proc(t: ^testing.T) {
 
 @(test)
 read_progress_image_component_cut_and_path_parity :: proc(t: ^testing.T) {
+	PREFIX :: "/usr/lib"
+	PREFIX_COMPONENTS :: 2
+	SUFFIX_COMPONENT :: "/x"
+	COMPONENT_CUT :: 256
+	LAST_COUNT :: COMPONENT_CUT + 1
 	out: [1132]u8
-	name: [519]u8
-	at := copy(name[:], "/usr/lib")
-	for _ in 0..<255 do at += copy(name[at:], "/x")
-	if !testing.expect_value(t, at, 519) do return
+	// The longest path is 8 prefix bytes plus 255 two-byte components.
+	// The zeroed command body supplies the NUL after these 518 path bytes.
+	name: [len(PREFIX) + (LAST_COUNT - PREFIX_COMPONENTS)*len(SUFFIX_COMPONENT)]u8
+	copy(name[:len(PREFIX)], PREFIX)
+	for at := len(PREFIX); at < len(name); at += len(SUFFIX_COMPONENT) {
+		copy(name[at:at+len(SUFFIX_COMPONENT)], SUFFIX_COMPONENT)
+	}
 
-	// At 256 and 257 components, the packaging pass uses two component
-	// blocks in both cases. Delivery's stricter pass adds its second block
-	// only at 257 because it starts after the leading slash.
+	// Packaging counts slash bytes, including the leading slash, and
+	// needs another block for the last leaf at 256. Delivery counts
+	// actual components and needs its second block at 257.
+	Component_Case :: struct {
+		components, path_bytes, ticks: int,
+	}
 	trace: Progress_Trace
-	bytes := progress_test_library_image(t, out[:], string(name[:at-2]), 1024)
-	if !testing.expect_value(t, len(bytes), 1132) do return
-	ok, err := release_valid_image_checked(bytes, progress_test_binding(&trace))
-	testing.expect(t, ok && err == .None && release_valid_image(bytes))
-	testing.expect_value(t, trace.count, 33)
-	out = {}
-	bytes = progress_test_library_image(t, out[:], string(name[:at]), 1024)
-	if !testing.expect_value(t, len(bytes), 1132) do return
-	trace = {}
-	ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
-	testing.expect(t, ok && err == .None && release_valid_image(bytes))
-	if !testing.expect_value(t, trace.count, 35) do return
-	second_block :: 31
-	trace = {deny_at = second_block, deny = .Timeout}
-	ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
-	testing.expect(t, !ok && err == .Timeout)
-	testing.expect_value(t, trace.count, second_block)
-	testing.expect_value(t, trace.events[second_block-1], Progress_Event{1, false})
+	for test in ([?]Component_Case{
+		{COMPONENT_CUT - 1, 514, 31},
+		{COMPONENT_CUT, 516, 33},
+		{LAST_COUNT, 518, 35},
+	}) {
+		path_end := len(PREFIX) + (test.components - PREFIX_COMPONENTS)*len(SUFFIX_COMPONENT)
+		if !testing.expect_value(t, path_end, test.path_bytes) do return
+		out = {}
+		bytes := progress_test_library_image(t, out[:], string(name[:path_end]), 1024)
+		if !testing.expect_value(t, len(bytes), 1132) do return
+		testing.expect_value(t, bytes[112+path_end], u8(0))
+		trace = {}
+		ok, err := release_valid_image_checked(bytes, progress_test_binding(&trace))
+		testing.expect(t, ok && err == .None && release_valid_image(bytes))
+		if !testing.expect_value(t, trace.count, test.ticks) do return
+		if test.components == LAST_COUNT {
+			// Delivery's first component block returns immediately before
+			// the second block enters. A veto there prevents its return.
+			second_block :: 31
+			testing.expect_value(t, trace.events[second_block-2], Progress_Event{0, false})
+			testing.expect_value(t, trace.events[second_block-1], Progress_Event{1, false})
+			testing.expect_value(t, trace.events[second_block], Progress_Event{0, false})
+			trace = {deny_at = second_block, deny = .Timeout}
+			ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
+			testing.expect(t, !ok && err == .Timeout)
+			testing.expect_value(t, trace.count, second_block)
+			testing.expect_value(t, trace.events[second_block-1], Progress_Event{1, false})
+		}
+	}
 
 	Path_Case :: struct {
 		path: string,
@@ -219,10 +241,10 @@ read_progress_image_component_cut_and_path_parity :: proc(t: ^testing.T) {
 		{"/usr/lib/x y", false}, {"/usr/lib/x\\y", false}, {"/elsewhere/x", false},
 	}) {
 		out = {}
-		bytes = progress_test_library_image(t, out[:], test.path, 1024)
+		bytes := progress_test_library_image(t, out[:], test.path, 1024)
 		if !testing.expect_value(t, len(bytes), 1132) do return
 		trace = {}
-		ok, err = release_valid_image_checked(bytes, progress_test_binding(&trace))
+		ok, err := release_valid_image_checked(bytes, progress_test_binding(&trace))
 		testing.expect_value(t, ok, test.valid)
 		testing.expect_value(t, ok, release_valid_image(bytes))
 		testing.expect_value(t, err, ok ? dd.Error.None : dd.Error.Image)
