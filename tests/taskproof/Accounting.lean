@@ -441,7 +441,8 @@ theorem convergence_unvisited (phase : Phase) (priorCount : Nat) (prior current 
     convergence phase priorCount true prior current gate visits rounds = (false, false, false) := by
   have emptyLedger : ledgerFold gate (convergenceRows phase prior current) = emptyRounds := by
     simp [history_exact, empty]
-  cases visits <;> cases rounds <;> simp [convergence, available, emptyLedger, emptyRounds]
+  simp only [convergence, available, emptyLedger]
+  cases visits <;> cases rounds <;> simp [emptyRounds]
 
 theorem convergence_round_violation (phase : Phase) (priorCount : Nat) (sound : Bool)
     (prior current : List Judgment) (gate : Nat) (visits rounds : Option Nat)
