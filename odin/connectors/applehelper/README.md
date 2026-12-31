@@ -7,14 +7,29 @@ must be installed under a root-owned path whose directories are writable only
 by their owner. Command Line Tools under `/Library/Developer/CommandLineTools`
 are one option.
 
-The staging script uses the project's Python 3.13.18 from the operator
-account's default mise installation
-(`~/.local/share/mise/installs/python/3.13.18`). It locates that account's home
-in the system account database and uses the interpreter directly in isolated
-mode with site initialization disabled. Provision a private, trusted copy of the
-pinned runtime at that location. Keep its executable, shared library and
-standard library free of group or other write permission, even if the original
-Python distribution shipped those modes.
+The two-argument staging command selects Python 3.13.18 at
+`.local/share/mise/installs/python/3.13.18` under the home recorded for the
+operator in the system account database. Use `--python-root` to select a
+separately provisioned offline copy of the pinned runtime. Each command uses
+only its selected interpreter, with a cleared environment except for `LC_ALL=C`
+and with `-I -B -S`.
+
+For the offline form, obtain a complete, relocatable CPython 3.13.18 tree for
+this Mac from independently trusted local media. Use fresh private directories
+and independent regular files. Before running any part of the copy, verify its
+inventory and bytes against an independently approved offline manifest,
+including native dependencies and extension modules. Confirm that the copy
+loads only its own runtime and system libraries. A version string or bytes
+copied from a writable install do not establish provenance. If trusted
+material is unavailable, stop before attempting offline installation.
+
+Pass the literal canonical absolute prefix ending in `/3.13.18`. The prefix
+must be owned by the operator and have mode `0700`. Use a real local path with
+root- or operator-owned ancestors and no symlinks or group or other write
+permission. The script checks the offline tree before starting Python and
+refuses symlinks, multiply linked files, special nodes, unsafe ownership or
+modes, traversal errors and Python startup redirects. The operator provisions
+and verifies the tree before invoking the script.
 
 Prepare a dedicated, owner-controlled standalone bin directory containing the
 finished `noko` and its usual storage sibling. Use its absolute path with no
@@ -25,6 +40,12 @@ on the same Apple team must be available to the operator's signing tools.
 
 ```sh
 sh odin/connectors/applehelper/stage.sh "$bin_dir" "$identity"
+```
+
+For a verified offline Python tree, use the explicit form.
+
+```sh
+/bin/sh odin/connectors/applehelper/stage.sh --python-root "$prefix" "$bin_dir" "$identity"
 ```
 
 Success installs `NokoAppleNotifier.app` and prints the selected architecture
