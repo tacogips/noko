@@ -860,11 +860,12 @@ instance_desktop_previews_grants_and_runs_offline_agent :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, providers.mutate(&loc, "local", &add, {}, store), pv.Reason.None) {return}
 
 	executable := fmt.tprintf("%s/claude", home)
+	// Double the JSON braces for fmt so the child emits literal stream-json.
 	program := fmt.tprintf(`#!/bin/sh
 IFS= read -r input || exit 1
 printf 'invoked\n' >> "$0.calls"
-printf '%%s\n' '{"type":"system","subtype":"init","session_id":"fixture","model":"%s","permissionMode":"bypassPermissions"}'
-printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fixture","result":"offline","total_cost_usd":0.5,"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}'
+printf '%%s\n' '{{"type":"system","subtype":"init","session_id":"fixture","model":"%s","permissionMode":"bypassPermissions"}}'
+printf '%%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"fixture","result":"offline","total_cost_usd":0.5,"stop_reason":"end_turn","usage":{{"input_tokens":3,"output_tokens":2}}}}'
 `, model)
 	exec_definition(t, executable, program)
 	ck := strings.clone_to_cstring(executable, context.temp_allocator)
@@ -901,7 +902,16 @@ printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"session_i
 			if !testing.expect_value(t, il.preview(target, .Instance_Run, operands, args, &review), "") {return}
 		}
 		out := desktop_fixture_run(&probe, review.choice, operands)
-		testing.expect(t, out.owned && out.record.phase == .Completed && out.record.session == u64(i+1), out.failure)
+		expected := u64(i + 1)
+		if !out.owned || out.record.phase != .Completed || out.record.session != expected {
+			grant := "direct" if i == 0 else "profile"
+			root := fmt.tprintf("%s/run-%d", f.target.root, expected)
+			digests := target.binding.digests
+			terminal := rh.pinned_terminal(root, expected, digests.revision, digests.instance)
+			testing.expectf(t, false,
+				"%s grant expected completed session %d, got owned=%v session=%d phase=%v failure=%q journal=%v cause=%v revision=%d",
+				grant, expected, out.owned, out.record.session, out.record.phase, out.failure, terminal.end, terminal.cause, terminal.revision)
+		}
 		ref := desktop_ref(f, out.record)
 		record, state := il.observe_session(f.target.root, ref, nil, nil)
 		testing.expect_value(t, state, il.Session_State.Ready)
