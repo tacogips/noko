@@ -14,7 +14,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from prepare_fixture import (
-    ACCESS, CLIENT, CLIENT_PRIVATE, CODE, ISSUER, NEXT_REFRESH, REFRESH, ROLE,
+    ACCESS, CLIENT as OAUTH_CLIENT_ID, CLIENT_PRIVATE, CODE, ISSUER, NEXT_REFRESH, REFRESH, ROLE,
     ROTATED, SCOPE, SUBJECT, assert_private_output, client_file, decision,
     import_file, legacy_packet, write_private,
 )
@@ -118,7 +118,7 @@ def auth_journey(driver, root, ca, server):
         return reply({"access_token": access, "refresh_token": refresh, "expires_in": 120, "scope": SCOPE})
 
     def identity(**overrides):
-        return reply(dict({"sub": SUBJECT, "aud": CLIENT, "scope": SCOPE,
+        return reply(dict({"sub": SUBJECT, "aud": OAUTH_CLIENT_ID, "scope": SCOPE,
                            "iss": ISSUER, "exp": "9900"}, **overrides))
 
     def run(verb, *, status, exchanges=(), packet=None, fault="none", account="pkce-reader",
@@ -145,6 +145,7 @@ def auth_journey(driver, root, ca, server):
         assert proc.stdout == expected, "unexpected offline auth exit, presentation or public status"
         assert len(server.seen) == len(exchanges) and not server.replies, "unexpected OAuth exchange count"
         for observed, (target, expected_form, _) in zip(server.seen, exchanges, strict=True):
+            form_name = expected_form.get("grant_type", "tokeninfo")
             method, host, path, body, authorization, developer, customer = observed
             assert (method, host, path, authorization, developer, customer) == (
                 "POST", OAUTH, target, None, None, None,
@@ -162,19 +163,21 @@ def auth_journey(driver, root, ca, server):
                         "unexpected PKCE verifier"
                     )
             except (KeyError, ValueError):
-                raise AssertionError("invalid OAuth request form") from None
-            assert form == {key: [value] for key, value in expected_form.items()}, "unexpected OAuth request form"
+                raise AssertionError(f"invalid OAuth {form_name} request form") from None
+            assert form == {key: [value] for key, value in expected_form.items()}, (
+                f"unexpected OAuth {form_name} request form"
+            )
         server.seen.clear()
 
     exchange_code = {"grant_type": "authorization_code", "code": CODE,
-                     "client_id": CLIENT, "client_secret": CLIENT_PRIVATE}
+                     "client_id": OAUTH_CLIENT_ID, "client_secret": CLIENT_PRIVATE}
     def sign_in(observed_identity):
         return (("/token", exchange_code, token(ACCESS, REFRESH)),
                 ("/tokeninfo", {"access_token": ACCESS}, observed_identity))
 
     def rotate(key, access, next_key):
         form = {"grant_type": "refresh_token", "refresh_token": key,
-                "client_id": CLIENT, "client_secret": CLIENT_PRIVATE}
+                "client_id": OAUTH_CLIENT_ID, "client_secret": CLIENT_PRIVATE}
         return (("/token", form, token(access, next_key)),
                 ("/tokeninfo", {"access_token": access}, identity()))
 
@@ -195,6 +198,9 @@ def auth_journey(driver, root, ca, server):
     run("status", status=b"active\n")
     run("logout", status=b"ok\n")
     run("status", status=b"revoked\n")
+    run("login", packet=imported, account="import-reader", code=1, status=b"conflict\n",
+        exchanges=(("/tokeninfo", {"access_token": ACCESS}, identity(aud="foreign-client")),))
+    run("status", account="import-reader", code=1, status=b"absent\n")
     run("login", packet=imported, account="import-reader", status=b"ok\n",
         exchanges=(("/tokeninfo", {"access_token": ACCESS}, identity()),))
     run("status", account="import-reader", status=b"active\n")
