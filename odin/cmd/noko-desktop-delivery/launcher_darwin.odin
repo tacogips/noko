@@ -203,11 +203,12 @@ open_session :: proc(s: ^Session, args: []string) -> dd.Error {
 	if r.review != {} {
 		if ticket.nonce == {} || ticket.transaction == {} ||
 		   (r.verb == .Recover && ticket.transaction != r.transaction) {
-					return .Authority
-				}
+			return .Authority
+		}
+		desired := r.expect.current if r.verb == .Recover else r.bundle
 		s.grant = {
 			caller = ticket.caller, run = ticket.run, nonce = ticket.nonce, root = ticket.install_root,
-			verb = r.verb, sequence = r.expect.sequence, source = r.expect.current, desired = r.bundle,
+			verb = r.verb, sequence = r.expect.sequence, source = r.expect.current, desired = desired,
 			transaction = ticket.transaction, review = r.review, deadline = ticket.deadline, verified = true,
 		}
 	}
