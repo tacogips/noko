@@ -280,10 +280,16 @@ held_observer_refuses_same_byte_descriptor_substitution :: proc(t: ^testing.T) {
 	f: Bridge_Test_Fixture
 	defer bridge_test_destroy(t, &f)
 	if !bridge_test_init(t, &f, {ticket = .Separate_File}) do return
+	original, original_err := bridge_test_walk(&f)
+	digest := original.final_digest
+	held_tree_destroy(&original)
+	if !testing.expect(t, original_err == {} && digest != {}) do return
+
 	spec := held_tree_spec(.Seal)
 	pin := f.pins.members[.Seal]
-	parent := f.fds[.Signature]
-	parent_id := f.pins.members[.Signature].identity.id
+	parent_slot := spec.parent
+	parent := f.fds[parent_slot]
+	parent_id := f.pins.members[parent_slot].identity.id
 	request := Held_Tree_File_Request{
 		parent = parent, leaf = spec.leaf, id = pin.identity.id, identity = pin.identity,
 		kind = spec.kind, role = spec.role, mode = spec.mode, max_bytes = dd.MAX_RECORD_BYTES,
@@ -304,17 +310,29 @@ held_observer_refuses_same_byte_descriptor_substitution :: proc(t: ^testing.T) {
 	testing.expect(t, rejected.bytes == nil && working.retained.bytes == nil)
 	testing.expect_value(t, posix.lseek(parent, 0, .CUR), 0)
 
+	// Keep the original inode held. Exclusive creation requires a private
+	// parent, so restore its final mode before either observer sees the swap.
 	if !testing.expect_value(t, posix.unlinkat(parent, spec.leaf, {}), .OK) do return
+	if !testing.expect_value(t, posix.fchmod(parent, transmute(posix.mode_t)u16(0o700)), .OK) do return
 	fd, replacement := bridge_test_create(t, &f.pins, parent, parent_id, request.scope.slot, .File)
-	if fd < 0 do return
-	defer testing.expect_value(t, posix.close(fd), .OK)
+	defer if fd >= 0 do testing.expect_value(t, posix.close(fd), .OK)
+	parent_mode := transmute(posix.mode_t)held_tree_spec(parent_slot).mode
+	if !testing.expect_value(t, posix.fchmod(parent, parent_mode), .OK) || fd < 0 do return
 	if !testing.expect(t, bridge_test_fill(fd, spec.mode, transmute([]u8)string(BRIDGE_TEST_SEAL))) do return
-	testing.expect(t, replacement.identity.id != request.id)
+	if !testing.expect(t, replacement.identity.id != request.id) do return
 	new_file, new_err := held_observer_file(&working, request)
 	testing.expect_value(t, new_err, Held_Tree_Failure{primary = .Identity})
-	testing.expect(t, new_file.bytes == nil)
+	testing.expect(t, new_file.bytes == nil && working.retained.bytes == nil)
 	walk, walk_err := bridge_test_walk(&f)
 	bridge_test_denied(t, &walk, walk_err, {primary = .Pin})
+
+	// Admit the independently created inode with its own pin and the original
+	// content pin. The public walk must produce the same content subject.
+	f.pins.members[.Seal] = {pin.policy, replacement.identity, replacement, pin.content}
+	fresh, fresh_err := bridge_test_walk(&f)
+	defer held_tree_destroy(&fresh)
+	testing.expect_value(t, fresh_err, Held_Tree_Failure{})
+	testing.expect_value(t, fresh.final_digest, digest)
 }
 
 @(private = "file")
@@ -337,9 +355,11 @@ bridge_test_allocator :: proc(
 	bytes, err := state.backing.procedure(state.backing.data, mode, size, alignment, old, old_size, location)
 	if err != .None do return bytes, err
 	if allocating do state.live += 1
-	if mode == .Free {
+	if mode == .Free && old != nil {
 		state.live -= 1
-		if old_size == state.fail_free_size {
+		// Odin's typed free reports an unknown size as zero. Zero also
+		// disables injection, but these releases still drop a live allocation.
+		if state.fail_free_size > 0 && old_size == state.fail_free_size {
 			// Free with the backing allocator exactly once, then report uncertainty.
 			state.free_failures += 1
 			return nil, .Invalid_Argument
@@ -392,12 +412,14 @@ held_observer_reports_cleanup_and_releases_partial_owners :: proc(t: ^testing.T)
 	out, failure := bridge_test_walk(&f, allocator = allocator)
 	held_tree_destroy(&out)
 	if !testing.expect(t, failure == {} && state.calls > 10 && state.live == 0) do return
+	testing.expect_value(t, state.free_failures, 0)
 	baseline := state.calls
 	for i in 1..=baseline {
 		state.calls, state.fail_at = 0, i
 		refused, why := bridge_test_walk(&f, allocator = allocator)
 		bridge_test_denied(t, &refused, why, {primary = .Allocation})
 		testing.expect_value(t, state.live, 0)
+		testing.expect_value(t, state.free_failures, 0)
 	}
 	state.fail_at, state.fail_free_size = 0, len(BRIDGE_TEST_SEAL)
 	refused, why := bridge_test_walk(&f, allocator = allocator)
@@ -417,6 +439,6 @@ held_observer_reports_cleanup_and_releases_partial_owners :: proc(t: ^testing.T)
 	state.fail_free_size = size_of(Held_Metadata_Scratch)
 	scratch, scratch_err := bridge_test_walk(&f, allocator = allocator)
 	bridge_test_denied(t, &scratch, scratch_err, {cleanup = .IO})
-	testing.expect(t, state.free_failures >= 3)
+	testing.expect_value(t, state.free_failures, 3)
 	testing.expect_value(t, state.live, 0)
 }
