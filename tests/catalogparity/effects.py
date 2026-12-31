@@ -21,7 +21,8 @@ import sys
 import tempfile
 
 TESTS = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(TESTS / "service_manifest"), str(TESTS / "web_fetch")]
+# Both fixture folders contain check.py. The web driver registers web_fetch_check.
+sys.path[:0] = [str(TESTS / "web_fetch"), str(TESTS / "service_manifest")]
 import process_check as manifest
 import check as web_fixture
 import collection

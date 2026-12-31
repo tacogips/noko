@@ -306,8 +306,8 @@ service_child_publish :: proc(view: ^Service_Child_View, result: string) -> int 
 	scopes := "\"read\"" if view.row.required == {.Read} else
 		("\"discover\"" if view.row.required == {.Discover} else "\"discover\",\"read\"")
 	head := fmt.bprintf(line[:],
-		"{\"id\":\"%s\",\"version\":\"%s\",\"input\":\"%s\",\"output\":\"%s\"," +
-		"\"package_parent\":{\"key\":\"%s\",\"origin\":\"%s\"},\"local_parent\":{\"key\":\"%s\",\"origin\":\"%s\"}," +
+		"{{\"id\":\"%s\",\"version\":\"%s\",\"input\":\"%s\",\"output\":\"%s\"," +
+		"\"package_parent\":{{\"key\":\"%s\",\"origin\":\"%s\"}},\"local_parent\":{{\"key\":\"%s\",\"origin\":\"%s\"}}," +
 		"\"child_origin\":\"%s\",\"entry_sha256\":\"%s\",\"revision\":\"%s\",\"required_scopes\":[%s]," +
 		"\"available\":%v,\"selection\":\"%s\"",
 		view.row.id, view.entry.source.version, view.row.input, view.row.output,
