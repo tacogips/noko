@@ -321,7 +321,7 @@ a_successful_turn_opens_the_gate_before_the_first_request_byte :: proc(t: ^testi
 	testing.expect(t, s.writes > 0)
 	testing.expect_value(t, s.holder_first_write, u64(0))
 	testing.expect(t, s.end.clean && !s.end.possible_write)
-	testing.expect_value(t, g_rig.supervises, 0)
+	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 0)
 	free_gate(t, &g)
 }
 
@@ -338,8 +338,8 @@ every_refused_open_or_reservation_frees_the_gate_without_a_dial :: proc(t: ^test
 		turn(&g, &s)
 		want := http.Error.Timeout if st == .Time else (http.Error.Allocation if st == .Allocation else http.Error.Policy_Denied)
 		testing.expectf(t, s.fail.err == want && s.fail.phase == .Dial, "open %v gave %v", st, s.fail)
-		testing.expect_value(t, s.dials, u32(0))
-		testing.expect_value(t, s.releases, u32(0))
+		testing.expect_value(t, sync.atomic_load(&s.dials), u32(0))
+		testing.expect_value(t, sync.atomic_load(&s.releases), u32(0))
 		testing.expect_value(t, s.writes, 0)
 		free_gate(t, &g)
 	}
@@ -359,8 +359,8 @@ every_refused_open_or_reservation_frees_the_gate_without_a_dial :: proc(t: ^test
 		case .Allocation:          want = .Allocation
 		}
 		testing.expectf(t, s.fail.err == want && s.fail.phase == .Dial, "reserve %v gave %v", st, s.fail)
-		testing.expect_value(t, s.dials, u32(0))
-		testing.expect_value(t, s.releases, u32(1))
+		testing.expect_value(t, sync.atomic_load(&s.dials), u32(0))
+		testing.expect_value(t, sync.atomic_load(&s.releases), u32(1))
 		testing.expect_value(t, s.writes, 0)
 		free_gate(t, &g)
 	}
@@ -376,8 +376,8 @@ a_failed_dial_keeps_the_gate_until_release_and_supervise :: proc(t: ^testing.T) 
 	turn(&g, &s)
 	testing.expect_value(t, s.fail.err, http.Error.Connect)
 	testing.expect(t, s.holder_release != 0)
-	testing.expect_value(t, g_rig.supervises, 1)
-	testing.expect_value(t, g_rig.holder_supervise, s.holder_release)
+	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 1)
+	testing.expect_value(t, sync.atomic_load(&g_rig.holder_supervise), s.holder_release)
 	testing.expect_value(t, s.writes, 0)
 	testing.expect(t, !s.end.clean)
 	free_gate(t, &g)
@@ -444,10 +444,10 @@ a_waiting_turn_reserves_only_after_a_failed_turn_released :: proc(t: ^testing.T)
 		return
 	}
 	testing.expect(t, a.blocked, "B was not made to wait for the gate")
-	testing.expect_value(t, b.refused_slot, u32(0))
+	testing.expect_value(t, sync.atomic_load(&b.refused_slot), u32(0))
 	testing.expect_value(t, b.fail.err, http.Error.None)
 	testing.expect(t, b.reserve_order > a.release_order)
-	testing.expect_value(t, g_rig.supervises, 1)
+	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 1)
 	free_gate(t, &g)
 }
 
@@ -460,10 +460,10 @@ two_turns_never_share_the_trust_slot :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect(t, a.blocked, "B was not made to wait for the gate")
-	testing.expect_value(t, a.refused_slot + b.refused_slot, u32(0))
+	testing.expect_value(t, sync.atomic_load(&a.refused_slot) + sync.atomic_load(&b.refused_slot), u32(0))
 	testing.expect_value(t, a.fail.err, http.Error.None)
 	testing.expect_value(t, b.fail.err, http.Error.None)
-	testing.expect_value(t, a.dials + b.dials, u32(2))
+	testing.expect_value(t, sync.atomic_load(&a.dials) + sync.atomic_load(&b.dials), u32(2))
 	free_gate(t, &g)
 }
 
@@ -476,7 +476,7 @@ a_late_second_turn_fails_the_setup :: proc(t: ^testing.T) {
 	a.meet_steps = 20
 	testing.expect(t, !two_turns(&a, &b, &g, late = true), "turns that never met were accepted")
 	testing.expect(t, !a.blocked)
-	testing.expect_value(t, b.refused_slot, u32(0))
+	testing.expect_value(t, sync.atomic_load(&b.refused_slot), u32(0))
 	free_gate(t, &g)
 }
 
@@ -490,7 +490,7 @@ a_failed_drain_still_frees_the_gate :: proc(t: ^testing.T) {
 	s.result.fault = .Connect
 	turn(&g, &s)
 	testing.expect(t, !s.end.clean)
-	testing.expect_value(t, g_rig.supervises, 1)
+	testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 1)
 	free_gate(t, &g)
 }
 
@@ -506,8 +506,8 @@ a_request_refused_before_the_dial_releases_once :: proc(t: ^testing.T) {
 		http.response_destroy(&resp)
 	}
 	testing.expect_value(t, fail.phase, http.Phase.Validate)
-	testing.expect_value(t, s.dials, u32(0))
-	testing.expect_value(t, s.releases, u32(1))
+	testing.expect_value(t, sync.atomic_load(&s.dials), u32(0))
+	testing.expect_value(t, sync.atomic_load(&s.releases), u32(1))
 	free_gate(t, &g)
 }
 
@@ -526,13 +526,13 @@ a_reservation_never_dialed_is_dropped_before_inspect :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, fail.phase, http.Phase.Validate)
 		testing.expect_value(t, string(s.steps[:s.step_count]), "oruiR")
-		testing.expect(t, s.dials == 0 && s.writes == 0 && s.drops == 1 && s.releases == 1)
+		testing.expect(t, sync.atomic_load(&s.dials) == 0 && s.writes == 0 && sync.atomic_load(&s.drops) == 1 && sync.atomic_load(&s.releases) == 1)
 		testing.expect_value(t, end.clean, !miss)
 		testing.expect(t, !end.possible_write)
-		testing.expect_value(t, g_rig.supervises, 1 if miss else 0)
+		testing.expect_value(t, sync.atomic_load(&g_rig.supervises), 1 if miss else 0)
 		if miss {
 			testing.expect(t, s.holder_drop != 0)
-			testing.expect_value(t, g_rig.holder_supervise, s.holder_drop)
+			testing.expect_value(t, sync.atomic_load(&g_rig.holder_supervise), s.holder_drop)
 		}
 		testing.expect_value(t, sync.atomic_load(&g_rig.slot), u32(0))
 		free_gate(t, &g)
@@ -549,8 +549,8 @@ a_dialed_reservation_is_never_dropped :: proc(t: ^testing.T) {
 		s.dial_error = dial_error
 		s.result.fault = .Connect if dial_error != .None else .None
 		turn(&g, &s)
-		testing.expect_value(t, s.drops, u32(0))
-		testing.expect_value(t, s.dials, u32(1))
+		testing.expect_value(t, sync.atomic_load(&s.drops), u32(0))
+		testing.expect_value(t, sync.atomic_load(&s.dials), u32(1))
 		free_gate(t, &g)
 	}
 }
@@ -561,7 +561,8 @@ unclean_turn :: proc(t: ^testing.T, s: ^Side, label: string) {
 	rig_reset(&g)
 	turn(&g, s)
 	testing.expectf(t, !s.end.clean, "%s: reported clean", label)
-	testing.expectf(t, g_rig.supervises == 1, "%s: supervise %d", label, g_rig.supervises)
+	supervises := sync.atomic_load(&g_rig.supervises)
+	testing.expectf(t, supervises == 1, "%s: supervise %d", label, supervises)
 }
 
 @(test)
@@ -613,19 +614,23 @@ a_stopped_turn_never_opens_a_session_behind_a_held_gate :: proc(t: ^testing.T) {
 		g: Gate
 		rig_reset(&g)
 		f := side_new(2)
-		f.cancel, f.revoke, f.now = row.cancel, row.revoke, row.now
+		sync.atomic_store(&f.cancel, row.cancel)
+		sync.atomic_store(&f.revoke, row.revoke)
+		f.now = row.now
 		turn(&g, &f)
 		testing.expect_value(t, f.fail.err, row.want)
-		testing.expect_value(t, f.opens, u32(0))
+		testing.expect_value(t, sync.atomic_load(&f.opens), u32(0))
 		testing.expect_value(t, sync.atomic_load(&g.holder), u64(0)) // a free gate stays free
 		testing.expect(t, gate_try(&g, 99))
 		rig_reset(&g)
 		s := side_new(1)
-		s.cancel, s.revoke, s.now = row.cancel, row.revoke, row.now
+		sync.atomic_store(&s.cancel, row.cancel)
+		sync.atomic_store(&s.revoke, row.revoke)
+		s.now = row.now
 		turn(&g, &s)
 		testing.expect_value(t, s.fail.err, row.want)
 		testing.expect_value(t, s.fail.phase, http.Phase.Dial)
-		testing.expect_value(t, s.opens, u32(0))
+		testing.expect_value(t, sync.atomic_load(&s.opens), u32(0))
 		testing.expect_value(t, sync.atomic_load(&g.holder), u64(99))
 	}
 }
@@ -652,7 +657,7 @@ a_deadline_past_the_signed_range_is_refused_before_open :: proc(t: ^testing.T) {
 	s.deadline = u64(max(i64)) + 1
 	turn(&g, &s)
 	testing.expect_value(t, s.fail.err, http.Error.Policy_Denied)
-	testing.expect_value(t, s.opens, u32(0))
+	testing.expect_value(t, sync.atomic_load(&s.opens), u32(0))
 }
 
 // --- replay of the witnesses of tests/http_models/Gate.qnt ---------------------
@@ -817,15 +822,15 @@ replay_witnesses :: proc(t: ^testing.T) {
 				for source in Stop_Source {
 					s := side_new(u32(step.id))
 					switch source {
-					case .Cancel:   s.cancel = 1
-					case .Revoke:   s.revoke = 1
+					case .Cancel:   sync.atomic_store(&s.cancel, u32(1))
+					case .Revoke:   sync.atomic_store(&s.revoke, u32(1))
 					case .Deadline: s.now = s.deadline
 					}
 					rig_reset(&g)
 					waited, w := gate_wait(&g, control_of(&s))
 					testing.expectf(t, waited == 0 && w == STOPPED_AS[source], "%s step %d %v: %d %v", name, i, source, waited, w)
 					turn(&g, &s)
-					testing.expectf(t, s.opens == 0, "%s step %d %v: a stopped turn opened", name, i, source)
+					testing.expectf(t, sync.atomic_load(&s.opens) == 0, "%s step %d %v: a stopped turn opened", name, i, source)
 				}
 				got = false
 			case .Try:

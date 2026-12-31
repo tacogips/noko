@@ -9,6 +9,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import mx "../connectors/matrix"
@@ -423,7 +424,7 @@ an_incomplete_page_identity_takes_nothing :: proc(t: ^testing.T) {
 	saved := context.temp_allocator
 	refused := 0
 	for position in 1 ..= 500 {
-		f.lanes.halt = 0
+		sync.atomic_store(&f.lanes.halt, u32(0))
 		polls := two_polls
 		state: Intake_State
 		refusing := Refusing{backing = saved, fail_at = position}
@@ -534,7 +535,7 @@ a_failed_capture_is_not_a_send :: proc(t: ^testing.T) {
 		testing.expect_value(t, row.receipt, "")
 
 		testing.expect(t, host.test_retries_due(&f.other))
-		f.lanes.halt = 0
+		sync.atomic_store(&f.lanes.halt, u32(0))
 		sends = {answers = {sent, sent}}
 		testing.expect(t, delivery_step(&f.lanes, true, &state))
 		testing.expect(t, !sends.failed)
@@ -573,7 +574,7 @@ a_message_that_was_not_encoded_is_sent_again_unchanged :: proc(t: ^testing.T) {
 	testing.expect_value(t, row.generation, i64(1))
 
 	testing.expect(t, host.test_retries_due(&f.other))
-	f.lanes.halt = 0
+	sync.atomic_store(&f.lanes.halt, u32(0))
 	testing.expect(t, delivery_step(&f.lanes, true, &state))
 	testing.expect(t, !sends.failed)
 	testing.expect_value(t, sends.calls, 2)
@@ -666,7 +667,7 @@ a_refused_continuation_saves_nothing :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, status, host.Status.Ok) {return}
 	f.lanes.lanes[.Intake].store = reopened
 	f.lanes.cancel = {}
-	f.lanes.halt = u32(Halt.None)
+	sync.atomic_store(&f.lanes.halt, u32(Halt.None))
 	refuse_next, refused_polls = false, 0
 	state: Intake_State
 	testing.expect(t, !intake_step(&f.lanes, true, &state))
