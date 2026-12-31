@@ -107,15 +107,15 @@ module publication {
     val a = attempt(who)
     val accepted = admission != "unresolved"
     val started = { ...a, build: build, admission: admission }
-    val next = if (not(accepted)) a
+    val advancedAttempt = if (not(accepted)) a
                else if (source == "authenticated") { ...started, phase: "copy" }
                else finish(started, "refused")
     all {
       a.phase == "new",
-      record(who, next, disk, if (accepted) "clear" else recovery, {
+      record(who, advancedAttempt, disk, if (accepted) "clear" else recovery, {
         ...note("begin", who, source,
                 if (not(accepted)) "recovery_required"
-                else if (next.phase == "done") next.outcome else "admitted"),
+                else if (advancedAttempt.phase == "done") advancedAttempt.outcome else "admitted"),
         build: build,
       }),
     }
@@ -174,7 +174,7 @@ module publication {
                       else if (binding == "scratch") "foreign"
                       else a.scratch
     val observed = { ...a, scratch: nextScratch, moved: moved }
-    val next = if (unknown) finish(observed, "uncertain")
+    val advancedAttempt = if (unknown) finish(observed, "uncertain")
                else if (moved) { ...observed, phase: "sync" }
                else if (binding == "current" and occupied) finish(observed, "conflict")
                else finish(observed, "refused")
@@ -193,9 +193,9 @@ module publication {
       // at an occupied name is the exclusive syscall's conflict result.
       canRename or result == "blocked",
       not(canRename) or result != "blocked",
-      record(who, next, fs, if (unknown) "required" else recovery, {
+      record(who, advancedAttempt, fs, if (unknown) "required" else recovery, {
         ...note(if (control == "normal") "rename" else control, who, result,
-                if (next.phase == "sync") "renamed" else next.outcome),
+                if (advancedAttempt.phase == "sync") "renamed" else advancedAttempt.outcome),
         binding: binding,
       }),
     }
@@ -235,11 +235,11 @@ module publication {
   action receiptAs(who: int, output: str): bool = {
     val a = attempt(who)
     val delivered = output == "complete"
-    val next = finish({ ...a, delivered: delivered }, if (delivered) "installed" else "uncertain")
+    val advancedAttempt = finish({ ...a, delivered: delivered }, if (delivered) "installed" else "uncertain")
     all {
       a.phase == "receipt",
-      record(who, next, disk, if (delivered) recovery else "required",
-             note("receipt", who, output, next.outcome)),
+      record(who, advancedAttempt, disk, if (delivered) recovery else "required",
+             note("receipt", who, output, advancedAttempt.outcome)),
     }
   }
 
@@ -413,7 +413,7 @@ module publication {
     all {
       a.phase == "sync",
       advance(who, finish(a, "installed"), note("early_success", who, "premature", "installed")),
-    },
+    }
   }
 
   action stepEarlySuccess = any {
