@@ -1,6 +1,7 @@
 """Independent TLS peers and private homes for the actual noko executable."""
 
 import contextlib
+import errno
 import http.server
 import json
 import os
@@ -72,7 +73,12 @@ class Peer:
                 answer = peer.reply(request)
                 if answer.drop:
                     self.close_connection = True
-                    self.connection.shutdown(socket.SHUT_RDWR)
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError as error:
+                        # A cancelled client may already have closed its end.
+                        if error.errno != errno.ENOTCONN:
+                            raise
                     return
                 self.send_response(answer.status)
                 self.send_header("Content-Length", str(len(answer.body)))

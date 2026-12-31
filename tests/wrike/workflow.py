@@ -530,7 +530,14 @@ def result_bounds(binary):
         j.workflow("run", 1, *right, snapshot=exact)
         j.workflow("run", 2, *right, snapshot=over, expected=1)
         assert j.results(1) == [{"data": {"task": {"description": text}}}]
-        assert not j.results(2) and peer.count() == 2
+        # A failed step stores the shared failure marker, never a prefix of
+        # the oversized body or a receipt pointing at a successful payload.
+        assert j.results(2) == [{"reason": "service_workflow_failed"}] and peer.count() == 2
+        status = j.workflow("status", 2, result=True)
+        literal, failed = status["receipts"]
+        assert literal["disposition"] == "success" and failed["disposition"] == "failure"
+        assert failed["failure"] == "failed" and failed["output"] is None
+        assert status["terminal"]["cause"] == "failed"
 
 
 def main(binary):
