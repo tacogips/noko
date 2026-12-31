@@ -1,0 +1,440 @@
+#+build darwin
+package desktopjobs
+
+import "core:crypto/sha2"
+import "core:fmt"
+import "core:sys/posix"
+import "core:testing"
+import app "../appmodel"
+import wh "../workerhost"
+
+@(private = "file")
+Generation_Fixture :: struct {
+	approval: Generation_Approval,
+	observed: Generation_Observation,
+	challenge: Generation_Challenge,
+	stamp: app.Desktop_Stamp,
+}
+
+@(private = "file")
+generation_fixture :: proc() -> Generation_Fixture {
+	f: Generation_Fixture
+	a := &f.approval
+	a.owner = {{125, 4300}, {1}, {2}, u32(posix.geteuid())}
+	a.session, a.issued, a.deadline = {9}, 100, 300
+	p := &a.pin
+	p.roots = {{1, 10}, {1, 11}, {1, 12}, {1, 13}}
+	p.status = {
+		result = .Clean, cleanup_ok = true, sidecars_ok = true,
+		receipt = {root = p.roots.install, sequence = 1, current = {{1}, {2}}, transaction = {3}},
+		current = {file = {1, 14}, contents = {1, 15}, macos = {1, 16}, digest = {4}},
+	}
+	for &member, i in p.status.current.members {
+		member = {kind = Generation_Member_Kind(i + 1), mode = 0o755}
+	}
+	for member in ([3]int{1, 5, 7}) {
+		p.status.current.members[member].digest = {u8(member)}
+		p.status.current.members[member].length = 20
+	}
+	p.status.current.members[1].mode = 0o644
+	p.status.current.members[7].mode = 0o644
+	p.app.file = {{1, 17}, {size = 20, mode = 0o100755, uid = a.owner.uid}}
+	p.cli.file = {{1, 18}, {size = 20, mode = 0o100755, uid = a.owner.uid}}
+	p.app.image.path_len = copy(p.app.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko-app")
+	p.cli.image.path_len = copy(p.cli.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko")
+	p.app.image.dev, p.app.image.ino, p.app.image.sha = 1, 17, {10}
+	p.cli.image.dev, p.cli.image.ino, p.cli.image.sha = 1, 18, {11}
+	p.status.current.members[4].length, p.status.current.members[4].digest = 20, p.app.image.sha
+	p.status.current.members[3].length, p.status.current.members[3].digest = 20, p.cli.image.sha
+	a.review = {p.status.receipt, p.status.receipt, {8}}
+	f.observed = {
+		status = p.status, app = p.app.image, cli = p.cli.image,
+		names = {
+			opened = p.roots, named = p.roots, tree = p.status.current.file,
+			contents = p.status.current.contents, macos = p.status.current.macos,
+			app_named = p.app.file, app_held = p.app.file, cli_named = p.cli.file, cli_held = p.cli.file,
+			owner = a.owner, lease_contended = true, channel_live = true,
+		},
+	}
+	f.challenge = {
+		entry = .Managed, handoff = true, exact_frame = true, frame_session = a.session, reply_session = a.session,
+		frame_owner = a.owner, peer = a.owner, frame_child = {126, 4400}, spawned = {126, 4400}, self = {126, 4400},
+		frame_issued = a.issued, frame_deadline = a.deadline, now = 110, resolved_app = p.app.image,
+		names = f.observed.names,
+	}
+	f.stamp = {owner = {1}, root = {1, 19}, profile = {'p'}, profile_n = 1, selection_generation = 1}
+	return f
+}
+
+@(private = "file")
+generation_expect :: proc(t: ^testing.T, result: Generation_Result,
+	decision: Generation_Decision, fault: Generation_Fault = .None) -> bool {
+	return testing.expect_value(t, result, Generation_Result{decision, fault})
+}
+
+@(private = "file")
+generation_to_election :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Generation_Fixture) -> bool {
+	s := f.approval.session
+	return generation_expect(t, generation_approve(g, &f.approval, &f.observed), .Approved) &&
+	       generation_expect(t, generation_exec(g, s, &f.observed), .Accepted) &&
+	       generation_expect(t, generation_challenge(g, s, &f.challenge), .Accepted)
+}
+
+@(private = "file")
+generation_to_ready :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Generation_Fixture) -> bool {
+	s := f.approval.session
+	return generation_to_election(t, g, f) &&
+	       generation_expect(t, generation_election(g, s, &f.observed, .Elected), .Accepted) &&
+	       generation_expect(t, generation_startup_check(g, s, .Sibling, &f.observed), .Accepted) &&
+	       generation_expect(t, generation_sibling(g, s, &f.observed, &f.observed.cli, true), .Accepted)
+}
+
+@(private = "file")
+generation_to_spawn :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Generation_Fixture,
+	route: Generation_Route, ticket: u64) -> (Generation_Request, bool) {
+	request, result := generation_select(g, f.approval.session, route, f.stamp, &f.observed)
+	if !generation_expect(t, result, .Accepted) {return {}, false}
+	if route == .Catalog {
+		if !generation_expect(t, generation_job_check_full(g, request, .Catalog_Before_Reserve,
+			&f.observed, f.stamp, 0, 0, false), .Accepted) {return {}, false}
+	}
+	ok := generation_expect(t, generation_enqueue(g, request, f.stamp, ticket), .Accepted) &&
+	      generation_expect(t, generation_job_check_full(g, request, .Before_Slot,
+	             &f.observed, f.stamp, 0, 0, false), .Accepted) &&
+	      generation_expect(t, generation_job_check_full(g, request, .Before_Spawn,
+	             &f.observed, f.stamp, 500, 800, false), .Accepted)
+	return request, ok
+}
+
+@(test)
+generation_instance_frames_use_the_real_channel_and_preserve_start_after_loss :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_ready(t, &g, &f) {return}
+	request, ready := generation_to_spawn(t, &g, &f, .Source, 27)
+	if !ready {return}
+	other, overlap := generation_to_spawn(t, &g, &f, .Catalog, 28)
+	if !overlap {return}
+	generation_expect(t, generation_enqueue(&g, request, f.stamp, 29), .Refused, .Order)
+	fds, opened := wh.desktop_socket_pair()
+	if !testing.expect(t, opened) {return}
+	from, to := wh.Desktop_Channel{fd = fds[0]}, wh.Desktop_Channel{fd = fds[1]}
+	defer testing.expect(t, wh.desktop_channel_close(&from))
+	defer testing.expect(t, wh.desktop_channel_close(&to))
+	send := Generation_Send_Observation{names = f.observed.names, stamp = f.stamp, now = 501}
+	for phase in ([3]wh.Desktop_Phase{.Intent, .Prepared_Ack, .Start_Ack}) {
+		if !generation_expect(t, generation_queue(&g, request, phase, &send), .Accepted) {return}
+		frame := wh.Desktop_Frame{record = {ticket = 27}, phase = phase}
+		if !testing.expect(t, wh.desktop_queue(&from, frame)) {return}
+		if !generation_expect(t, generation_flush(&g, request, phase, &send, generation_write_channel, &from), .Accepted) {
+			return
+		}
+		got, state := wh.desktop_receive(&to)
+		if !testing.expect(t, state == .Ready && got == frame) {return}
+		send.now += 1
+	}
+	generation_expect(t, generation_lose_owner(&g, f.approval.session), .Fenced, .Channel)
+	generation_expect(t, generation_queue(&g, other, .Intent, &send), .Refused, .Channel)
+	generation_expect(t, generation_observe_start(&g, request), .Started)
+	generation_expect(t, generation_observe_start(&g, request), .Refused, .Order)
+	view, found := generation_request_view(&g, request)
+	testing.expect(t, found && view.started && view.ticket == 27 && view.next == .Observe_Start)
+}
+
+@(test)
+generation_rejects_independent_startup_and_first_sibling_observations :: proc(t: ^testing.T) {
+	for want in ([7]Generation_Fault{.Handoff, .Nonce, .Clock, .Original_App, .CLI_Path, .Seal, .Original_CLI}) {
+		f := generation_fixture()
+		g: Generation_Guard
+		s := f.approval.session
+		if !generation_expect(t, generation_approve(&g, &f.approval, &f.observed), .Approved) ||
+		   !generation_expect(t, generation_exec(&g, s, &f.observed), .Accepted) {return}
+		switch want {
+		case .Handoff: f.challenge.handoff = false
+		case .Nonce: f.challenge.reply_session[0] += 1
+		case .Clock: f.challenge.now = f.approval.issued - 1
+		case .Original_App: f.challenge.names.app_held.id.inode += 1
+		case:
+		}
+		res := generation_challenge(&g, s, &f.challenge)
+		if want == .Handoff || want == .Nonce || want == .Clock || want == .Original_App {
+			generation_expect(t, res, .Refused, want)
+			testing.expect_value(t, generation_view(&g).startup, Generation_Startup.Challenge)
+			continue
+		}
+		if !generation_expect(t, res, .Accepted) ||
+		   !generation_expect(t, generation_election(&g, s, &f.observed, .Elected), .Accepted) {return}
+		selected := f.observed.cli
+		if want == .CLI_Path {selected.path[1] = 'x'}
+		if want == .Original_CLI {f.observed.names.cli_held.id.inode += 1}
+		generation_expect(t, generation_sibling(&g, s, &f.observed, &selected, want != .Seal), .Refused, want)
+		testing.expect_value(t, generation_view(&g).startup, Generation_Startup.Sibling)
+	}
+}
+
+@(test)
+generation_app_accepts_only_the_same_authenticated_handoff_and_loose_entry_stays_available :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g, denied: Generation_Guard
+	a := f.approval
+	h := Generation_Handoff{a.pin, a.owner, a.session, a.issued, a.deadline}
+	generation_expect(t, generation_entry(.Loose, false), .Accepted)
+	generation_expect(t, generation_entry(.Ambiguous, false), .Refused, .Handoff)
+	generation_expect(t, generation_entry(.Loose, true), .Refused, .Classification)
+	bad := f.observed
+	bad.status.receipt.transaction[0] += 1
+	generation_expect(t, generation_accept_handoff(&denied, &h, &bad, &f.challenge), .Refused, .Receipt)
+	testing.expect_value(t, generation_view(&denied), Generation_View{})
+	if !generation_expect(t, generation_accept_handoff(&g, &h, &f.observed, &f.challenge), .Accepted) {return}
+	generation_expect(t, generation_accept_handoff(&g, &h, &f.observed, &f.challenge), .Refused, .Custody)
+	generation_expect(t, generation_election(&g, a.session, &f.observed, .Elected), .Accepted)
+}
+
+@(test)
+generation_enqueue_uses_only_the_matching_live_request_and_slot_revalidates :: proc(t: ^testing.T) {
+	for lost in ([2]bool{false, true}) {
+		f := generation_fixture()
+		g: Generation_Guard
+		if !generation_to_ready(t, &g, &f) {return}
+		s := f.approval.session
+		request, selected := generation_select(&g, s, .Catalog, f.stamp, &f.observed)
+		if !generation_expect(t, selected, .Accepted) {return}
+		generation_expect(t, generation_enqueue(&g, request, f.stamp, 13), .Refused, .Order)
+		if !generation_expect(t, generation_job_check_full(&g, request, .Catalog_Before_Reserve,
+			&f.observed, f.stamp, 0, 0, false), .Accepted) {return}
+		f.observed.names.cli_named.id.inode += 1
+		if lost {
+			generation_expect(t, generation_lose_owner(&g, s), .Fenced, .Channel)
+			generation_expect(t, generation_enqueue(&g, request, f.stamp, 13), .Refused, .Channel)
+			view, found := generation_request_view(&g, request)
+			testing.expect(t, found && view.ticket == 0 && view.next == .Enqueue)
+		} else {
+			generation_expect(t, generation_enqueue(&g, request, f.stamp, 13), .Accepted)
+			generation_expect(t, generation_job_check_full(&g, request, .Before_Slot,
+				&f.observed, f.stamp, 0, 0, false), .Refused, .CLI_Inode)
+			view, found := generation_request_view(&g, request)
+			testing.expect(t, found && view.ticket == 13 && view.next == .Before_Slot)
+		}
+	}
+}
+
+@(private = "file")
+Generation_Write_Script :: struct {result: Generation_Write, calls: int}
+@(private = "file")
+generation_test_writer :: proc(user: rawptr, phase: wh.Desktop_Phase, ticket: u64) -> Generation_Write {
+	script := (^Generation_Write_Script)(user)
+	if phase == .Empty || ticket == 0 {return .Failed}
+	script.calls += 1
+	return script.result
+}
+
+@(private = "file")
+generation_to_partial_start :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Generation_Fixture,
+	tx: ^Generation_Send_Observation, writes: ^Generation_Write_Script) -> (Generation_Request, bool) {
+	request, ready := generation_to_spawn(t, g, f, .Source, 90)
+	if !ready {return {}, false}
+	tx^ = {names = f.observed.names, stamp = f.stamp, now = 501}
+	writes.result = .Complete
+	for phase in ([2]wh.Desktop_Phase{.Intent, .Prepared_Ack}) {
+		if !generation_expect(t, generation_queue(g, request, phase, tx), .Accepted) ||
+		   !generation_expect(t, generation_flush(g, request, phase, tx, generation_test_writer, writes), .Accepted) {
+			return {}, false
+		}
+	}
+	if !generation_expect(t, generation_queue(g, request, .Start_Ack, tx), .Accepted) {return {}, false}
+	writes.result = .Would_Block
+	if !generation_expect(t, generation_flush(g, request, .Start_Ack, tx, generation_test_writer, writes), .Would_Block) {
+		return {}, false
+	}
+	writes.result = .Partial
+	ok := generation_expect(t, generation_flush(g, request, .Start_Ack, tx, generation_test_writer, writes), .Partial)
+	return request, ok
+}
+
+@(test)
+generation_partial_start_does_not_flush_after_loss_or_deadline :: proc(t: ^testing.T) {
+	for lost in ([2]bool{false, true}) {
+		f := generation_fixture()
+		g: Generation_Guard
+		if !generation_to_ready(t, &g, &f) {return}
+		tx: Generation_Send_Observation
+		writes: Generation_Write_Script
+		request, partial := generation_to_partial_start(t, &g, &f, &tx, &writes)
+		if !partial {return}
+		if lost {generation_expect(t, generation_lose_owner(&g, f.approval.session), .Fenced, .Channel)}
+		tx.now = 800
+		before := writes.calls
+		writes.result = .Complete
+		generation_expect(t, generation_flush(&g, request, .Start_Ack, &tx, generation_test_writer, &writes),
+			.Indeterminate, .Channel if lost else .Job_Time)
+		testing.expect_value(t, writes.calls, before)
+		generation_expect(t, generation_observe_start(&g, request), .Refused)
+		view, found := generation_request_view(&g, request)
+		testing.expect(t, found && view.partial && !view.started && view.next == .Flush_Start_Ack)
+	}
+}
+
+@(private = "file")
+generation_fixture_image :: proc(dir: posix.FD, leaf: cstring) -> posix.FD {
+	fd := posix.openat(dir, leaf, {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o755))
+	if fd < 0 {return fd}
+	bytes := [4]u8{1, 2, 3, 4}
+	if posix.write(fd, raw_data(bytes[:]), uint(len(bytes))) != len(bytes) ||
+	   posix.fchmod(fd, transmute(posix.mode_t)u16(0o755)) != .OK {
+		_ = posix.close(fd)
+		_ = posix.unlinkat(dir, leaf, {})
+		return -1
+	}
+	return fd
+}
+
+@(test)
+generation_pending_flush_denies_same_bytes_darwin_name_replacement :: proc(t: ^testing.T) {
+	tmp := posix.getenv("TMPDIR")
+	if !testing.expect(t, tmp != nil) {return}
+	path: [1024]u8
+	n := len(fmt.bprintf(path[:len(path)-1], "%s/generation-guard.XXXXXXXX", string(tmp)))
+	if !testing.expect(t, n < len(path)-1 && posix.mkdtemp(raw_data(path[:])) != nil) {return}
+	dir_path := cstring(raw_data(path[:]))
+	defer testing.expect(t, posix.rmdir(dir_path) == .OK)
+	dir := posix.open(dir_path, {.DIRECTORY, .CLOEXEC, .NOFOLLOW})
+	if !testing.expect(t, dir >= 0) {return}
+	defer testing.expect(t, posix.close(dir) == .OK)
+	for cli in ([2]bool{false, true}) {
+		leaf: cstring = "noko" if cli else "noko-app"
+		original := generation_fixture_image(dir, leaf)
+		if !testing.expect(t, original >= 0) {return}
+		defer testing.expect(t, posix.close(original) == .OK)
+		defer testing.expect(t, posix.unlinkat(dir, leaf, {}) == .OK)
+		replacement := generation_fixture_image(dir, "replacement")
+		if !testing.expect(t, replacement >= 0) {return}
+		defer testing.expect(t, posix.close(replacement) == .OK)
+		defer {
+			status := posix.unlinkat(dir, "replacement", {})
+			testing.expect(t, status == .OK || posix.errno() == .ENOENT)
+		}
+		named, held := generation_named_file(dir, original, leaf)
+		if !testing.expect(t, named.id.inode != 0 && named == held) {return}
+		f := generation_fixture()
+		image := &f.approval.pin.cli if cli else &f.approval.pin.app
+		image.file = held
+		image.image.dev, image.image.ino = held.id.device, held.id.inode
+		bytes := [4]u8{1, 2, 3, 4}
+		hash: sha2.Context_256
+		sha2.init_256(&hash)
+		sha2.update(&hash, bytes[:])
+		sha2.final(&hash, image.image.sha[:])
+		i := 3 if cli else 4
+		f.approval.pin.status.current.members[i].length = u64(len(bytes))
+		f.approval.pin.status.current.members[i].digest = image.image.sha
+		f.observed.status = f.approval.pin.status
+		if cli {
+			f.observed.cli = image.image
+			f.observed.names.cli_named, f.observed.names.cli_held = named, held
+		} else {
+			f.observed.app, f.challenge.resolved_app = image.image, image.image
+			f.observed.names.app_named, f.observed.names.app_held = named, held
+		}
+		f.challenge.names = f.observed.names
+		g: Generation_Guard
+		if !generation_to_ready(t, &g, &f) {return}
+		tx: Generation_Send_Observation
+		writes: Generation_Write_Script
+		request, partial := generation_to_partial_start(t, &g, &f, &tx, &writes)
+		if !partial {return}
+		if !testing.expect(t, posix.renameat(dir, "replacement", dir, leaf) == .OK) {return}
+		named, held = generation_named_file(dir, original, leaf)
+		if !testing.expect(t, named.id.inode != 0 && held.id.inode != 0 && named.id != held.id &&
+		   named.metadata.size == held.metadata.size) {return}
+		if cli {tx.names.cli_named, tx.names.cli_held = named, held}
+		else {tx.names.app_named, tx.names.app_held = named, held}
+		before := writes.calls
+		writes.result = .Complete
+		generation_expect(t, generation_flush(&g, request, .Start_Ack, &tx, generation_test_writer, &writes),
+			.Indeterminate, .CLI_Inode if cli else .App_Inode)
+		testing.expect_value(t, writes.calls, before)
+		testing.expect(t, generation_view(&g).fenced)
+		pin: Generation_Pin
+		testing.expect(t, generation_pin(&g, f.approval.session, &pin) && pin == f.approval.pin)
+	}
+}
+
+@(test)
+generation_keeps_custody_until_join_and_independent_reconciliation :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_ready(t, &g, &f) {return}
+	s := f.approval.session
+	generation_expect(t, generation_drain(&g, s), .Stopping)
+	generation_expect(t, generation_join(&g, s, .Not_Stopped, &f.observed), .Not_Stopped)
+	status := &f.observed.status
+	review := &f.approval.review
+	generation_expect(t, generation_reconcile(&g, status, status, status, review), .Refused, .Custody)
+	generation_expect(t, generation_delivery(&g, status, status), .Refused, .Custody)
+	generation_expect(t, generation_join(&g, s, .Clean, &f.observed), .Reconcile_Required)
+	generation_expect(t, generation_delivery(&g, status, status), .Refused, .Fence)
+	generation_expect(t, generation_reconcile(&g, status, status, status, review), .Reconciled)
+	view := generation_view(&g)
+	testing.expect(t, view.reconciled && view.fenced && view.session == s)
+	generation_expect(t, generation_exec(&g, s, &f.observed), .Refused, .Fence)
+	fresh := f
+	fresh.approval.session[0] += 1
+	fresh.approval.owner.parent.birth += 1
+	fresh.observed.names.owner = fresh.approval.owner
+	fresh.observed.status.receipt.sequence += 2
+	fresh.observed.status.receipt.transaction[0] += 1
+	generation_expect(t, generation_approve(&g, &fresh.approval, &fresh.observed), .Refused, .State)
+	fresh.approval.pin.status = fresh.observed.status
+	fresh.approval.review.selected, fresh.approval.review.retained = fresh.observed.status.receipt, fresh.observed.status.receipt
+	if !generation_expect(t, generation_approve(&g, &fresh.approval, &fresh.observed), .Approved) {return}
+	view = generation_view(&g)
+	testing.expect(t, view.fresh && !view.fenced && view.receipt == fresh.observed.status.receipt)
+	generation_expect(t, generation_lose_owner(&g, s), .Refused, .Nonce)
+}
+
+@(test)
+generation_attached_release_requires_actual_incumbent_confirmation :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_election(t, &g, &f) {return}
+	s := f.approval.session
+	incumbent := Generation_Process{640, 4900}
+	generation_expect(t, generation_election(&g, s, &f.observed, .Attached, incumbent), .Attached)
+	generation_expect(t, generation_join(&g, s, .Clean, &f.observed), .Reconcile_Required)
+	status := &f.observed.status
+	generation_expect(t, generation_reconcile(&g, status, status, status, &f.approval.review,
+		{{640, 4901}, true}), .Refused, .Incumbent)
+	generation_expect(t, generation_reconcile(&g, status, status, status, &f.approval.review,
+		{incumbent, true}), .Reconciled)
+}
+
+@(test)
+generation_full_checks_keep_independent_receipt_tree_and_cleanup_evidence :: proc(t: ^testing.T) {
+	faults := [12]Generation_Fault{
+		.Status, .Current, .Previous, .State, .Receipt, .Workspace,
+		.Tree, .Storage, .Icon, .Plist, .Sidecar, .Cleanup,
+	}
+	for want in faults {
+		f := generation_fixture()
+		g: Generation_Guard
+		if !generation_expect(t, generation_approve(&g, &f.approval, &f.observed), .Approved) {return}
+		o := &f.observed
+		#partial switch want {
+		case .Status: o.status.result = .Interrupted
+		case .Current: o.status.receipt.current.digest[0] += 1
+		case .Previous: o.status.receipt.previous = {{2}, {7}}
+		case .State: o.status.receipt.sequence += 2
+		case .Receipt: o.status.receipt.transaction[0] += 1
+		case .Workspace: o.names.named.workspace.inode += 1
+		case .Tree: o.status.current.file.inode += 1
+		case .Storage: o.status.current.members[5].digest[0] += 1
+		case .Icon: o.status.current.members[7].length += 1
+		case .Plist: o.status.current.members[1].mode = 0o666
+		case .Sidecar: o.status.sidecars_ok = false
+		case .Cleanup: o.status.cleanup_ok = false
+		}
+		generation_expect(t, generation_exec(&g, f.approval.session, o), .Refused, want)
+		view := generation_view(&g)
+		testing.expect(t, view.fenced && view.startup == .Exec && view.receipt == f.approval.pin.status.receipt)
+	}
+}
