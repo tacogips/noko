@@ -20,20 +20,20 @@ Generation_Fixture :: struct {
 generation_fixture :: proc() -> Generation_Fixture {
 	f: Generation_Fixture
 	a := &f.approval
-	a.owner = {{125, 4300}, {1}, {2}, u32(posix.geteuid())}
-	a.session, a.issued, a.deadline = {9}, 100, 300
+	a.owner = {{125, 4300}, {0 = 1}, {0 = 2}, u32(posix.geteuid())}
+	a.session, a.issued, a.deadline = {0 = 9}, 100, 300
 	p := &a.pin
 	p.roots = {{1, 10}, {1, 11}, {1, 12}, {1, 13}}
 	p.status = {
 		result = .Clean, cleanup_ok = true, sidecars_ok = true,
-		receipt = {root = p.roots.install, sequence = 1, current = {{1}, {2}}, transaction = {3}},
-		current = {file = {1, 14}, contents = {1, 15}, macos = {1, 16}, digest = {4}},
+		receipt = {root = p.roots.install, sequence = 1, current = {{0 = 1}, {0 = 2}}, transaction = {0 = 3}},
+		current = {file = {1, 14}, contents = {1, 15}, macos = {1, 16}, digest = {0 = 4}},
 	}
 	for &member, i in p.status.current.members {
 		member = {kind = Generation_Member_Kind(i + 1), mode = 0o755}
 	}
 	for member in ([3]int{1, 5, 7}) {
-		p.status.current.members[member].digest = {u8(member)}
+		p.status.current.members[member].digest = {0 = u8(member)}
 		p.status.current.members[member].length = 20
 	}
 	p.status.current.members[1].mode = 0o644
@@ -42,11 +42,11 @@ generation_fixture :: proc() -> Generation_Fixture {
 	p.cli.file = {{1, 18}, {size = 20, mode = 0o100755, uid = a.owner.uid}}
 	p.app.image.path_len = copy(p.app.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko-app")
 	p.cli.image.path_len = copy(p.cli.image.path[:], "/private/managed/Noko.app/Contents/MacOS/noko")
-	p.app.image.dev, p.app.image.ino, p.app.image.sha = 1, 17, {10}
-	p.cli.image.dev, p.cli.image.ino, p.cli.image.sha = 1, 18, {11}
+	p.app.image.dev, p.app.image.ino, p.app.image.sha = 1, 17, {0 = 10}
+	p.cli.image.dev, p.cli.image.ino, p.cli.image.sha = 1, 18, {0 = 11}
 	p.status.current.members[4].length, p.status.current.members[4].digest = 20, p.app.image.sha
 	p.status.current.members[3].length, p.status.current.members[3].digest = 20, p.cli.image.sha
-	a.review = {p.status.receipt, p.status.receipt, {8}}
+	a.review = {p.status.receipt, p.status.receipt, {0 = 8}}
 	f.observed = {
 		status = p.status, app = p.app.image, cli = p.cli.image,
 		names = {
@@ -62,7 +62,7 @@ generation_fixture :: proc() -> Generation_Fixture {
 		frame_issued = a.issued, frame_deadline = a.deadline, now = 110, resolved_app = p.app.image,
 		names = f.observed.names,
 	}
-	f.stamp = {owner = {1}, root = {1, 19}, profile = {'p'}, profile_n = 1, selection_generation = 1}
+	f.stamp = {owner = {0 = 1}, root = {1, 19}, profile = {0 = 'p'}, profile_n = 1, selection_generation = 1}
 	return f
 }
 
@@ -156,7 +156,16 @@ generation_rejects_independent_startup_and_first_sibling_observations :: proc(t:
 		case .Nonce: f.challenge.reply_session[0] += 1
 		case .Clock: f.challenge.now = f.approval.issued - 1
 		case .Original_App: f.challenge.names.app_held.id.inode += 1
-		case:
+		case .CLI_Path, .Seal, .Original_CLI:
+			// These faults are introduced at the sibling check.
+		case .None, .History, .Status, .Current, .Previous, .State, .Receipt, .Run, .Workspace,
+		     .Install, .Home, .Caller, .Parent, .Child, .Frame, .Deadline, .Lease, .Channel, .Tree,
+		     .Contents, .MacOS, .App_Inode, .App_Bytes, .App_Metadata, .CLI_Inode, .CLI_Bytes,
+		     .CLI_Metadata, .Members, .Cleanup, .App_Path, .Stamp, .Job_Time, .Classification,
+		     .Sidecar, .Storage, .Icon, .Plist, .Custody, .Fence, .Recovery_Review, .Incumbent,
+		     .Recovery_Needed, .Order:
+			testing.expect(t, false, "unexpected startup fault fixture")
+			return
 		}
 		res := generation_challenge(&g, s, &f.challenge)
 		if want == .Handoff || want == .Nonce || want == .Clock || want == .Original_App {
@@ -251,6 +260,33 @@ generation_to_partial_start :: proc(t: ^testing.T, g: ^Generation_Guard, f: ^Gen
 	writes.result = .Partial
 	ok := generation_expect(t, generation_flush(g, request, .Start_Ack, tx, generation_test_writer, writes), .Partial)
 	return request, ok
+}
+
+@(test)
+generation_wrong_cut_and_phase_preserve_partial_delivery :: proc(t: ^testing.T) {
+	f := generation_fixture()
+	g: Generation_Guard
+	if !generation_to_ready(t, &g, &f) {return}
+	tx: Generation_Send_Observation
+	writes: Generation_Write_Script
+	request, partial := generation_to_partial_start(t, &g, &f, &tx, &writes)
+	if !partial {return}
+	before, found := generation_request_view(&g, request)
+	if !testing.expect(t, found && before.partial && before.next == .Flush_Start_Ack) {return}
+	calls := writes.calls
+	writes.result = .Complete
+	generation_expect(t, generation_job_check_full(&g, request, .Flush_Start_Ack,
+		&f.observed, f.stamp, tx.now, 800, false), .Indeterminate, .Order)
+	for phase in ([6]wh.Desktop_Phase{.Empty, .Prepare, .Reserved, .Admitted, .Finished, .Refused}) {
+		generation_expect(t, generation_queue(&g, request, phase, &tx), .Indeterminate, .Order)
+		generation_expect(t, generation_flush(&g, request, phase, &tx, generation_test_writer, &writes),
+			.Indeterminate, .Order)
+	}
+	after, retained := generation_request_view(&g, request)
+	testing.expect(t, retained && after == before)
+	testing.expect_value(t, writes.calls, calls)
+	generation_expect(t, generation_flush(&g, request, .Start_Ack, &tx, generation_test_writer, &writes), .Accepted)
+	testing.expect_value(t, writes.calls, calls + 1)
 }
 
 @(test)
@@ -421,10 +457,10 @@ generation_full_checks_keep_independent_receipt_tree_and_cleanup_evidence :: pro
 		g: Generation_Guard
 		if !generation_expect(t, generation_approve(&g, &f.approval, &f.observed), .Approved) {return}
 		o := &f.observed
-		#partial switch want {
+		switch want {
 		case .Status: o.status.result = .Interrupted
 		case .Current: o.status.receipt.current.digest[0] += 1
-		case .Previous: o.status.receipt.previous = {{2}, {7}}
+		case .Previous: o.status.receipt.previous = {{0 = 2}, {0 = 7}}
 		case .State: o.status.receipt.sequence += 2
 		case .Receipt: o.status.receipt.transaction[0] += 1
 		case .Workspace: o.names.named.workspace.inode += 1
@@ -434,6 +470,13 @@ generation_full_checks_keep_independent_receipt_tree_and_cleanup_evidence :: pro
 		case .Plist: o.status.current.members[1].mode = 0o666
 		case .Sidecar: o.status.sidecars_ok = false
 		case .Cleanup: o.status.cleanup_ok = false
+		case .None, .History, .Run, .Install, .Home, .Caller, .Parent, .Child, .Frame, .Nonce,
+		     .Deadline, .Clock, .Lease, .Channel, .Contents, .MacOS, .App_Inode, .App_Bytes,
+		     .App_Metadata, .CLI_Inode, .CLI_Bytes, .CLI_Metadata, .Members, .App_Path, .CLI_Path,
+		     .Seal, .Original_App, .Stamp, .Job_Time, .Original_CLI, .Classification, .Handoff,
+		     .Custody, .Fence, .Recovery_Review, .Incumbent, .Recovery_Needed, .Order:
+			testing.expect(t, false, "unexpected full-check fault fixture")
+			return
 		}
 		generation_expect(t, generation_exec(&g, f.approval.session, o), .Refused, want)
 		view := generation_view(&g)

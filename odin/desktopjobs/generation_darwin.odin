@@ -268,7 +268,7 @@ generation_tree_fault :: proc(expected, actual: ^Generation_Tree) -> Generation_
 			case .Storage: return .Storage
 			case .Icon: return .Icon
 			case .Plist: return .Plist
-			case: return .Members
+			case .Invalid, .CLI, .App, .Resources: return .Members
 			}
 		}
 	}
@@ -745,7 +745,8 @@ generation_job_check_full :: proc(g: ^Generation_Guard, request: Generation_Requ
 		if now == 0 || deadline <= now {return generation_job_fault(g, job, .Job_Time)}
 		job.last_now, job.deadline = now, deadline
 		job.view.next = .Queue_Intent
-	case:
+	case .None, .Enqueue, .Queue_Intent, .Flush_Intent, .Queue_Prepared_Ack, .Flush_Prepared_Ack,
+	     .Queue_Start_Ack, .Flush_Start_Ack, .Observe_Start:
 		return generation_denied(job, .Order)
 	}
 	return result
@@ -805,6 +806,7 @@ generation_queue :: proc(g: ^Generation_Guard, request: Generation_Request, phas
 	case .Intent: cut, next = .Queue_Intent, .Flush_Intent
 	case .Prepared_Ack: cut, next = .Queue_Prepared_Ack, .Flush_Prepared_Ack
 	case .Start_Ack: cut, next = .Queue_Start_Ack, .Flush_Start_Ack
+	case .Empty, .Prepare, .Reserved, .Admitted, .Finished, .Refused: return generation_denied(job, .Order)
 	case: return generation_denied(job, .Order)
 	}
 	result := generation_job_check(g, job, request, cut)
@@ -836,6 +838,7 @@ generation_flush :: proc(g: ^Generation_Guard, request: Generation_Request, phas
 	case .Intent: cut, next = .Flush_Intent, .Queue_Prepared_Ack
 	case .Prepared_Ack: cut, next = .Flush_Prepared_Ack, .Queue_Start_Ack
 	case .Start_Ack: cut, next = .Flush_Start_Ack, .Observe_Start
+	case .Empty, .Prepare, .Reserved, .Admitted, .Finished, .Refused: return generation_denied(job, .Order)
 	case: return generation_denied(job, .Order)
 	}
 	result := generation_job_check(g, job, request, cut)
