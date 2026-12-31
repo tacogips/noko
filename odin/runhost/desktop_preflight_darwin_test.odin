@@ -5,7 +5,7 @@ import "core:testing"
 
 @(test)
 desktop_catalog_review_has_no_run_number_or_store_dependency :: proc(t: ^testing.T) {
-	source := transmute([]u8)string(`{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"fixture"}],"steps":[{"id":"s","nodeId":"n"}]}`)
+	source := transmute([]u8)string(`{"format":"noko-local-v1","id":"test","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"fixture"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`)
 	constraint := "01010101010101010101010101010101/test/1"
 	req, kind := parse_request("run", {"--store", "/preview", "--run-id", "1", CATALOG_OPTION, constraint})
 	if !testing.expect_value(t, kind, Parse_Kind.Ok) {return}
