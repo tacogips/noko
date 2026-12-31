@@ -9,9 +9,13 @@ from pathlib import Path
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "odin" / "catalog"))
+from fixture_fds import fd_env, fixture_fds
 
 HOST = "business-api.tiktok.com"
 PREFIX = "/open_api/v1.3/"
@@ -269,10 +273,19 @@ def cli_probe(noko, root, invoke, seen, reply):
     family = app / "tiktok-business"
     family.mkdir(mode=0o700)
     env = {"HOME": str(home), "PATH": os.defpath, "TMPDIR": str(root)}
+    for child in ("config", "store", "project"):
+        (home / child).mkdir(mode=0o700)
 
     def cli(*argv, good=True):
-        result = subprocess.run([str(noko), *argv], cwd=root, env=env, text=True,
-                                capture_output=True, timeout=15)
+        command_env = env.copy()
+        if argv[0] == "workflow" or "--snapshot" in argv:
+            with fixture_fds(home) as fds:
+                fd_env(command_env, fds)
+                result = subprocess.run([str(noko), *argv], cwd=home, env=command_env,
+                                        pass_fds=fds, text=True, capture_output=True, timeout=15)
+        else:
+            result = subprocess.run([str(noko), *argv], cwd=root, env=command_env, text=True,
+                                    capture_output=True, timeout=15)
         assert (result.returncode == 0) == good, result
         return result.stdout
 
@@ -293,17 +306,20 @@ def cli_probe(noko, root, invoke, seen, reply):
     reply(LIST)
     assert not invoke("seed", "-", folder=app, now=int(datetime.datetime.now(datetime.timezone.utc).timestamp()))
     assert len(seen()) == 3
-    definition = root / "saved-tiktok.json"
+    definition = home / "project" / "saved-tiktok.json"
     definition.write_text(json.dumps({
-        "format": "noko-plan-2", "id": "tiktok-status-only", "entryStepId": "change",
-        "nodes": [{"id": "pause", "kind": "native", "native": {
+        "format": "noko-plan-2", "id": "tiktok-status-only", "entryStepId": "start",
+        "nodes": [{"id": "begin", "kind": "literal", "text": "starting"},
+                  {"id": "pause", "kind": "native", "native": {
             "op": "tiktok-business.campaigns.status.update", "version": 1, "account": "bw",
             "operands": {"advertiserId": "123", "resourceId": "456",
                          "resourceFamily": "MANUAL", "status": "DISABLE"},
         }}],
-        "steps": [{"id": "change", "nodeId": "pause"}], "transitions": [],
+        "steps": [{"id": "start", "nodeId": "begin"}, {"id": "change", "nodeId": "pause"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "local", "toStepId": "change"}}],
     }))
-    # Registration resolves components beneath the command's working directory.
+    # Registration resolves components beneath the granted project directory.
+    cli("workflow", "catalog", "init")
     cli("workflow", "register", definition.name, "--output", "json")
     token = json.loads(cli("workflow", "catalog", "show", "tiktok-status-only"))["snapshot"]
     command = ("connector", "tiktok-business", "campaigns", "status", "update",
