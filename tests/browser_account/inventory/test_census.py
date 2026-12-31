@@ -1797,6 +1797,296 @@ class PinnedControls(Control):
                          segment.parent, segment.use, use=segment.use, census_index=n)
         self.rejects("dispatch", census._check_dispatch_table, swapped, position=110, field=marker)
 
+    def test_1196_rejects_missing_options_preparation(self):
+        c = self.coordinates[1196]
+        segment = self.worlds[1196 - 1130].segments[-1]
+        tables = self.section["tables"]
+        sequences = list(tables["setupSequences"])
+        sequence = sequences[1]
+        self.assertEqual(sequence[4], "loginOptions")
+        sequences[1] = [*sequence[:4], *sequence[5:]]
+        edited = {**self.section, "tables": {**tables, "setupSequences": sequences}}
+        self.assertEqual(self.rejects("setupSequence", census._segment, edited, c,
+                                     segment.parent, segment.use, census_index=1196, use=segment.use),
+                         census.Invalid("setupSequence", "ceremony_matrix", 1196, segment.use))
+
+    def test_named_scenario_obligations_keep_their_local_authority(self):
+        # Exact annotations for cuts whose operational producers are still absent.
+        def directed(model, run, rows):
+            return tuple(census.Site(census._ADVERSARIAL, f"/{model}/vectors/{run}_run/{i - 1}")
+                         for i in rows)
+
+        options_receipt = census._case_site(
+            "/joins/join~1ceremony_matrix~1loginOptions~1ES256~1login~1new~1complete/cutRefs/13"
+        )
+        offset = census._case_site("/inputs/entries/1040/variant/offset")
+        controls = (
+            (1196, 1, "missing options", "Unresolved", "validatedOptionsPromptCallbackAndNewFinishRequest",
+             (143, 152), (census._case_site("/cases/1188"), options_receipt)),
+            (1196, 9, "swapped commit", "OutsideProjection", "partitionEffectReleaseAndBindingConsumption",
+             (334, 342), directed("P", "loginDelivery", (6, 7))),
+            (1196, 13, "swapped insert", "OutsideProjection", "partitionEffectReleaseAndBindingConsumption",
+             (334, 342), directed("P", "loginDelivery", (13, 14))),
+            (1196, 15, "seeded stage", "Unresolved", "stageOnlyAfterConfirmedInsertAndRelease",
+             (334, 342), directed("P", "loginDelivery", (15,))),
+            (1205, 19, "stale loan", "OutsideProjection", "freshLoanTicketWithUnchangedRequestAndFiveSecondOrigin",
+             (281, 296), directed("H", "writableReturn", range(5, 11))),
+            (1205, 20, "reset prefix", "Unspecified", "wireIntervalAndAcceptedPrefixAtAttempt",
+             (344, 356), (offset,)),
+            (1205, 23, "wrong hash", "MissingHook", "separateDeleteProposal", (298, 304), ()),
+            (1205, 26, "bystander removal", "Unresolved", "oneExactRemovalBystanderUnchangedNoCredentialRollback",
+             (359, 377), ()),
+            (1205, 27, "missing consumption", "Unresolved", "consumeRetryResultOnceAndConfirmDebtEmpty",
+             (359, 377), ()),
+            (1203, 18, "false activation", "Unresolved", "noSecondEffectAndNoPromotionOnAbortOrPending",
+             (302, 312), ()),
+        )
+        for root, position, mutation, kind, name, bounds, related in controls:
+            with self.subTest(census=root, position=position, mutation=mutation):
+                segment = self.worlds[root - 1130].segments[-1]
+                at = census._case_site(f"/tables/stepRows/entries/{root}/{position}")
+                expected = census.GapAt(segment.use, at, position, kind, name,
+                                        census.Span(census._PLAN, *bounds), related)
+                self.assertEqual(tuple(gap for gap in segment.steps[position].obligations
+                                       if gap.obligation == name), (expected,))
+                self.assertEqual(tuple(gap for gap in segment.gaps if gap.position == position
+                                       and gap.obligation == name), (expected,))
+
+    def test_1196_rejects_a_seeded_stage_observation(self):
+        n, position = 1196, 15
+        segment = self.worlds[n - 1130].segments[-1]
+        table = self.section["tables"]["stepRows"]
+        steps = list(table["entries"][n])
+        stage = steps[position]
+        self.assertEqual(stage[7:], ["ownedFrame", {"open": "reachability"}])
+        steps[position] = [*stage[:8], {"ownedFrame": True}]
+        refs = self.section["joins"][segment.case.join]["cutRefs"]
+        report = self.rejects("offerField", census._check_offers, self.coordinates[n], steps, refs,
+                              segment.use, n, segment.steps[0].input, segment.steps[-1].expectation,
+                              position=position, field="expectationRef", use=segment.use, census_index=n)
+        self.assertEqual(report.family, "ceremony_matrix")
+
+    def test_1205_rejects_prefix_reset_and_bystander_removal_in_static_observations(self):
+        n = 1205
+        segment = self.worlds[n - 1130].segments[-1]
+        args = (self.coordinates[n], segment.parent, segment.use)
+        expectations = self.section["expectations"]
+        entries = list(expectations["entries"])
+        observation = entries[114]
+        self.assertEqual(observation["prefix"], {"acceptedEnd": 1, "extent": "unchangedHeaderPrefix"})
+        entries[114] = {**observation, "prefix": {**observation["prefix"], "acceptedEnd": 0}}
+        edited = {**self.section, "expectations": {**expectations, "entries": entries}}
+        self.rejects("expectationPrefix", census._segment, edited, *args,
+                     use=segment.use, census_index=n)
+
+        tables = self.section["tables"]
+        snapshots = tables["snapshots"]
+        entries = list(snapshots["entries"])
+        pair = entries[18]
+        after = pair["after"]
+        self.assertEqual(after["tracked"]["bystander"], "VUnchanged")
+        entries[18] = {**pair, "after": {**after, "tracked": {**after["tracked"], "bystander": "removed"}}}
+        edited = {**self.section, "tables": {**tables, "snapshots": {**snapshots, "entries": entries}}}
+        self.rejects("retrySnapshot", census._segment, edited, *args, use=segment.use, census_index=n)
+
+    def test_1205_rejects_a_substituted_hash_in_both_tuple_copies(self):
+        n = 1205
+        segment = self.worlds[n - 1130].segments[-1]
+        inputs = self.section["inputs"]
+        entries = list(inputs["entries"])
+        original = entries[1040]
+        self.assertEqual(original["variant"]["hash"], "hashA")
+        variant = {**original["variant"], "hash": "hashOld"}
+        entries[1040] = {**original, "variant": variant}
+        joins = self.section["joins"]
+        key = segment.case.join
+        edited = {**self.section, "inputs": {**inputs, "entries": entries},
+                  "joins": {**joins, key: {**joins[key], "tuple": variant}}}
+        self.rejects("tupleField", census._segment, edited, self.coordinates[n], segment.parent,
+                     segment.use, field="hash", use=segment.use, census_index=n)
+
+    def test_1205_rejects_stale_loan_and_omitted_consumption_cut_annotations(self):
+        n = 1205
+        segment = self.worlds[n - 1130].segments[-1]
+        steps = self.section["tables"]["stepRows"]["entries"][n]
+        refs = self.section["joins"][segment.case.join]["cutRefs"]
+        self.assertEqual(refs[4][:3], ["H", "loan", 4])
+        self.assertEqual(refs[19][:3], ["H", "continuationLoan", 19])
+        self.assertEqual(refs[27][:3], ["B", "consumeCleanupResult", 27])
+        stale = [*refs[:19], [*refs[19][:3], refs[4][3]], *refs[20:]]
+        omitted = [*refs[:27], *refs[28:]]
+        for position, edited in ((19, stale), (27, omitted)):
+            with self.subTest(census=n, position=position):
+                report = self.rejects("cutRef", census._check_offers, self.coordinates[n], steps, edited,
+                                      segment.use, n, segment.steps[0].input, segment.steps[-1].expectation,
+                                      position=position, use=segment.use, census_index=n)
+                self.assertEqual(report.family, "ceremony_matrix")
+
+    def test_1203_rejects_counting_client_acceptance_as_server_activation(self):
+        n = 1203
+        segment = self.worlds[n - 1130].segments[-1]
+        table = self.section["expectations"]
+        entries = list(table["entries"])
+        observation = entries[112]
+        dispatch = observation["dispatch"]
+        self.assertEqual(dispatch["clientNextAcceptances"], 1)
+        false_activation = {**dispatch, "serverNextActivations": dispatch["clientNextAcceptances"]}
+        entries[112] = {**observation, "dispatch": false_activation}
+        edited = {**self.section, "expectations": {**table, "entries": entries}}
+        self.rejects("dispatch", census._segment, edited, self.coordinates[n], segment.parent,
+                     segment.use, field="serverNextActivations", use=segment.use, census_index=n)
+
+    def test_all_ledger_negative_descriptions_reject_changed_claims_and_receiving_sites(self):
+        negatives = self.ledger["negatives"]
+        positions = (3, 6, 6, 8, 2, 4, 10, 4, 7, 8, 8, 9, 13)
+        use = self.first.use
+        census._ledger_negatives(self.cases, self.ledger, use)
+        for i, (negative, position) in enumerate(zip(negatives, positions, strict=True)):
+            neighbor = negatives[(i + 1) % len(positions)]
+            for field, value in (
+                ("id", neighbor["id"]), ("change", neighbor["change"]),
+                ("reason", "NoDivergence"),
+                ("at", {**negative["at"], "sequence": (position + 1) % 14}),
+                ("first", {**negative["first"], "sequence": (position + 1) % 14}),
+                ("field", {**negative["field"], "path": "/ceremony_matrix/cases/1222"}),
+            ):
+                with self.subTest(negative=negative["id"], receiving=position, field=field):
+                    self.assertNotEqual(negative[field], value)
+                    edited = [*negatives[:i], {**negative, field: value}, *negatives[i+1:]]
+                    self.rejects("negative", census._ledger_negatives, self.cases,
+                                 {**self.ledger, "negatives": edited}, use,
+                                 position=position, use=use, census_index=1222)
+
+    def test_all_ledger_gap_claims_reject_false_resolution_and_removal(self):
+        gaps = self.ledger["gaps"]
+        use = self.first.use
+        self.assertEqual(len(gaps), 27)
+        census._ledger_gaps(self.cases, self.ledger, self.spans, self.directed, use)
+        for i, gap in enumerate(gaps):
+            dropped = [*gaps[:i], *gaps[i+1:]]
+            replacements = (
+                ("false resolution", [*gaps[:i], {**gap, "missing": "Resolved"}, *gaps[i+1:]]),
+                ("no evidence needed", [*gaps[:i], {**gap, "needed": "None"}, *gaps[i+1:]]),
+                ("drop and replace", [*dropped[:i], gaps[(i + 1) % 27], *dropped[i:]]),
+            )
+            for mutation, edited in replacements:
+                with self.subTest(gap=gap["id"], mutation=mutation):
+                    self.rejects("ledgerGap", census._ledger_gaps, self.cases,
+                                 {**self.ledger, "gaps": edited}, self.spans, self.directed, use,
+                                 position=i, use=use, census_index=1222)
+            with self.subTest(gap=gap["id"], mutation="drop"):
+                self.rejects("ledgerGapCount", census._ledger_gaps, self.cases,
+                             {**self.ledger, "gaps": dropped}, self.spans, self.directed, use,
+                             use=use, census_index=1222)
+
+    def test_ledger_cut_gap_links_cannot_disappear_at_the_receiving_cut(self):
+        cuts = self.history["cuts"]
+        use = self.first.use
+        for i, cut in enumerate(cuts):
+            gaps = cut["gaps"]
+            for j, gap in enumerate(gaps):
+                if (i, gap) == (13, "receiptInput"):
+                    continue  # Already removed at this site in the partner and anchor control.
+                with self.subTest(cut=i, gap=gap):
+                    edited = {**cut, "gaps": [*gaps[:j], *gaps[j+1:]]}
+                    self.rejects("ledgerCut", census._ledger_cuts,
+                                 {**self.history, "cuts": [*cuts[:i], edited, *cuts[i+1:]]},
+                                 self.first, self.spans, self.directed,
+                                 position=i, field="gaps", use=use, census_index=1222)
+
+    def test_ledger_directed_rows_and_incompatible_labels_reject_independent_changes(self):
+        cuts = self.history["cuts"]
+        use = self.first.use
+        incompatible = []
+        for i, cut in enumerate(cuts):
+            groups = cut["anchors"]
+            for j, group in enumerate(groups):
+                refs = group["refs"]
+                for k, ref in enumerate(refs):
+                    if "Directed" not in ref:
+                        continue
+                    directed = ref["Directed"]
+                    row = directed["row"]
+                    mutations = [("row", {**directed, "row": {**row, "index": row["index"] + 1}})]
+                    if directed["relation"] == "Incompatible":
+                        incompatible.append((i, group["model"], row["index"]))
+                        if i != 7:  # The receiving-cut matrix already claims Exact at 7.
+                            mutations.append(("relation", {**directed, "relation": "Exact"}))
+                    for field, edited_ref in mutations:
+                        with self.subTest(cut=i, model=group["model"], row=row["index"], field=field):
+                            edited_group = {**group, "refs": [*refs[:k], {"Directed": edited_ref}, *refs[k+1:]]}
+                            edited_cut = {**cut, "anchors": [*groups[:j], edited_group, *groups[j+1:]]}
+                            self.rejects("ledgerCut", census._ledger_cuts,
+                                         {**self.history, "cuts": [*cuts[:i], edited_cut, *cuts[i+1:]]},
+                                         self.first, self.spans, self.directed,
+                                         position=i, field="anchors", use=use, census_index=1222)
+        self.assertEqual(incompatible, [(4, "H", 3), (4, "H", 4), (7, "P", 1), (8, "P", 7),
+                                        (9, "P", 8), (11, "H", 8), (11, "H", 9),
+                                        (13, "V", 8), (13, "V", 9)])
+
+    def test_ledger_source_only_operands_reject_independent_changes(self):
+        cuts = self.history["cuts"]
+        cut = cuts[6]
+        groups = cut["anchors"]
+        refs = groups[2]["refs"]
+        for i in (0, 1):
+            source = refs[i]["SourceOnly"]
+            operands = source["operands"]
+            for field, operand in operands.items():
+                if (i, field) in ((0, "counter"), (1, "hostLock")):
+                    continue  # Already edited separately in the group matrix.
+                edits = ((field, False),) if field != "lease" else tuple(
+                    (f"lease.{name}", {**operand, name: 1 if name != "ticket" else "ticketA"})
+                    for name in ("generation", "incarnation", "slotId", "ticket")
+                )
+                for path, value in edits:
+                    with self.subTest(source=i, operand=path):
+                        edited_source = {**source, "operands": {**operands, field: value}}
+                        group = {**groups[2], "refs": [*refs[:i], {"SourceOnly": edited_source}, *refs[i+1:]]}
+                        edited_cut = {**cut, "anchors": [*groups[:2], group, *groups[3:]]}
+                        self.rejects("ledgerCut", census._ledger_cuts,
+                                     {**self.history, "cuts": [*cuts[:6], edited_cut, *cuts[7:]]},
+                                     self.first, self.spans, self.directed,
+                                     position=6, field="anchors", use=self.first.use, census_index=1222)
+
+    def test_ledger_partners_keep_receiving_sequence_and_incompatible_relation(self):
+        partners = self.history["partners"]
+        use = self.first.use
+        self.assertEqual([i for i, p in enumerate(partners) if p["relation"] == "Incompatible"], [16, 17, 18])
+        for i, partner in enumerate(partners):
+            target = partner["target"]
+            moved = {**target, "sequence": (target["sequence"] + 1) % 14}
+            mutations = [("target sequence", {**partner, "target": moved})]
+            if i in (16, 17, 18):
+                mutations.append(("relation", {**partner, "relation": "Exact"}))
+            for field, edited in mutations:
+                with self.subTest(partner=i, field=field):
+                    self.rejects("partner", census._partners, self.cases, self.publication,
+                                 {**self.history, "partners": [*partners[:i], edited, *partners[i+1:]]},
+                                 use, position=i, use=use, census_index=1222)
+
+    def test_layout_rejects_an_escaped_duplicate_timing_key(self):
+        member = b'"verificationElapsedSeconds": 180.885,'
+        self.assertEqual(self.layout_raw.count(member), 1)
+        duplicate = br'"verificationElapsed\u0053econds": 180.886,'
+        self.rejects("duplicateKey", census._decode_layout, self.layout_raw.replace(member, member + duplicate))
+
+    def test_nonjoined_dispatch_preserves_typed_open_and_two_counts(self):
+        table = self.section["expectations"]
+        field = "browserOptionsRequests"
+        for n, entry, expected in ((4, 2, census._BaselineOpen()),
+                                   (686, 48, census._Count(2)), (688, 49, census._Count(2))):
+            with self.subTest(census=n, entry=entry):
+                self.assertNotIn(n, self.coordinates)
+                self.assertEqual(table["indexByCase"][n], entry)
+                at = census._case_site(f"/expectations/entries/{entry}/dispatch")
+                actual = table["entries"][entry]["dispatch"]
+                typed = dict(census._check_dispatch(entry, at, actual, None, None))
+                self.assertIs(type(typed[field]), type(expected))
+                self.assertEqual(typed.pop(field), expected)
+                self.assertEqual(len(typed), 20)
+                self.assertTrue(all(value == census._Count(0) for value in typed.values()))
+
     def test_worked_authority_requires_obligations_at_each_position(self):
         steps = self.first.steps
         for i, step in enumerate(steps):
