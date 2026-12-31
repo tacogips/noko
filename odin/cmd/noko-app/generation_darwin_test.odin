@@ -87,7 +87,7 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 			if bad_token do payload[79] = 13
 			bytes: [91]u8
 			if !testing.expect(t, generation_pack_record(.Stop, payload[:], bytes[:]) &&
-			   managed_launch_test_write(pair[1], bytes[:4])) do return
+			   managed_launch_test_write(pair[1], bytes[:4])) {return}
 			testing.expect(t, generation_receive_control(&h, pair[0]))
 			testing.expect_value(t, h.control, Generation_Control.Stop)
 			testing.expect(t, !h.stop_received && h.stop_at == 4 && h.stop_deadline > 0)
