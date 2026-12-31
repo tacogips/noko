@@ -433,13 +433,15 @@ def run(cli, tester, driver, root):
             case = Journey(peers, tester, op)
             try:
                 if cli_help is None:
-                    cli_help = case.cli(["connector", "drive", "--help", "--operations"]).decode().splitlines()
+                    listing = case.cli(["connector", "drive", "--help", "--operations"]).decode()
+                    cli_help = re.findall(r"^  noko\.connector\.drive\.(\S+)  ", listing, re.MULTILINE)
                 help_text = case.cli(["connector", "drive", op, "--help", "--operation"])
-                require(f"drive.{op}".encode() in help_text, "actual operation help uses exact ID")
+                require(re.findall(rb"^  (noko\.\S+)  ", help_text, re.MULTILINE)
+                        == [f"noko.connector.drive.{op}".encode()], "actual operation help uses exact ID")
                 visit(case, words, options, host, method, target, *body)
             finally:
                 case.close()
-    require(len(seen) == 35 and {line.split()[0] for line in cli_help} == seen | {"files_upload"},
+    require(len(seen) == 35 and len(cli_help) == 36 and set(cli_help) == seen | {"files_upload"},
             "all 36 saved operations exposed exactly once")
     for name, scenario, opts in [
         ("media", media, {}), ("overwrite", media, {"overwrite": True}), ("sink-link", media, {"alias": True}),
