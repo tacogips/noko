@@ -286,7 +286,7 @@ class Trial:
                 peer.grant("start")
             elif self.schedule == "reverse":
                 fd, error, device, inode = actor.observe("gap")
-                require(fd >= 3 and (error, device, inode) == (0, 0), "creator checkpoint")
+                require(fd >= 3 and (error, device, inode) == (0, 0, 0), "creator checkpoint")
                 self.pin()
                 self.record["checkpoint"] = self.snapshot()
                 self.safe_file(self.record["checkpoint"])

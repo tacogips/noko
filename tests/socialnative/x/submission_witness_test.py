@@ -1,10 +1,13 @@
-"""Primitive grammar and causal sensitivity controls. No Darwin coverage is implied."""
+"""Primitive reader and parent harness controls without native child execution."""
 
 from copy import deepcopy
 from dataclasses import replace
 import hmac
+import os
 import unittest
+from unittest.mock import Mock, call, patch
 
+from submission_witness import Trial
 from submission_witness_reader import (
     AuditError, BASELINE, Binding, EXCLUSIVE, FILE_SIZE, HEADER, LOOKUP, SLOT,
     prove_pair, prove_refusal, read,
@@ -137,6 +140,62 @@ def causal_pair(holder):
     parent("reacquire", (30, 6), 0)
     parent("inspect-close", (30,), 0)
     return {role: stream.decode() for role, stream in streams.items()}, protocol, calls, ticket
+
+
+class ParentCheckpointTest(unittest.TestCase):
+    def reverse_trial(self, role, gap):
+        trial = Trial(None, {(2, True): Mock(digest=b"d" * 32)}, None, None,
+                      (2, True, "absent", "reverse", role))
+        trial.record["initial"] = {}
+        info = (*FILE[:3], os.geteuid(), *FILE[4:])
+        created = {trial.leaf: {"stat": info, "bytes": ""}}
+        trial.snapshot = Mock(side_effect=({}, created, created))
+        trial.pin = Mock()
+        trial.open_inspector = Mock()
+        trial.flock = Mock()
+        trial.inspect_inode = Mock()
+        actor = Mock(role=role, result=None)
+        peer = Mock(role=3 - role, result=None)
+
+        def observe_actor(stage):
+            if stage == "gap":
+                return gap
+            if stage == "outcome":
+                actor.result = (-1, 0, 0, 0)
+
+        def observe_peer(stage):
+            if stage == "outcome":
+                peer.result = (16, 0, *info[:2])
+
+        actor.observe.side_effect = observe_actor
+        peer.observe.side_effect = observe_peer
+        trial.children = {role: actor, 3 - role: peer}
+        return trial, actor, peer, created
+
+    @patch("submission_witness.expect_eof")
+    def test_reversed_creator_checkpoint_accepts_valid_descriptors(self, _expect_eof):
+        for role in (1, 2):
+            for fd in (3, 16):
+                with self.subTest(role=role, fd=fd):
+                    trial, actor, peer, created = self.reverse_trial(role, (fd, 0, 0, 0))
+                    trial.run_pair()
+                    self.assertEqual(trial.record["checkpoint"], created)
+                    self.assertEqual(trial.record["errors"], [])
+                    self.assertEqual(actor.grant.call_args_list,
+                                     [call("start"), call("resume"), call("finish")])
+                    self.assertEqual(peer.grant.call_args_list, [call("start"), call("finish")])
+
+    def test_reversed_creator_checkpoint_rejects_each_invalid_field(self):
+        for role in (1, 2):
+            for field, gap in (("fd", (2, 0, 0, 0)), ("error", (3, 5, 0, 0)),
+                               ("device", (3, 0, 1, 0)), ("inode", (3, 0, 0, 1))):
+                with self.subTest(role=role, field=field):
+                    trial, actor, peer, _created = self.reverse_trial(role, gap)
+                    with self.assertRaisesRegex(AuditError, "^creator checkpoint$"):
+                        trial.run_pair()
+                    actor.grant.assert_called_once_with("start")
+                    peer.grant.assert_not_called()
+                    self.assertNotIn("checkpoint", trial.record)
 
 
 class PrimitiveWitnessTest(unittest.TestCase):
