@@ -20,7 +20,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/browser_account"
-MANIFEST_SHA256 = "a5712854f8a192db3b481cdb526e97e7f48e91802c3737f378c880b55db315d5"
+MANIFEST_SHA256 = "783777ce97be92bd023e6cc52455e4eb60a1c7bce45d9f9e0ec2129120c232c7"
 PYTHON = (sys.executable, "-IB")
 MODEL = "odin/localweb/account.qnt"
 PROOF = "odin/localweb/proofs/AccountPort.lean"
@@ -223,8 +223,7 @@ def odin_collection(root, path, name):
 
 
 def odin_graph(root, entry, target, test):
-    top = local_path(root, entry)
-    queue = [top]
+    queue = [local_path(root, entry)]
     visited = set()
     files = {}
     while queue:
@@ -237,7 +236,8 @@ def odin_graph(root, entry, target, test):
         for path in sorted(folder.glob("*.odin")):
             regular(path)
             source = path.read_text()
-            if not selected_file(path, source, target, test and folder == top):
+            # Odin's test build mode also selects tagged files in imported packages.
+            if not selected_file(path, source, target, test):
                 continue
             edge = odin_edges(source)
             files[path.relative_to(root).as_posix()] = edge

@@ -45,6 +45,19 @@ class GateControls(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "single-link"):
             gate.check_sources(self.root, rows)
 
+        self.file("entry/main.odin", b'package main\nimport "../dep"\n')
+        self.file("dep/dep.odin", b"package dep\n")
+        self.file("dep/dep_test.odin", b'#+test\npackage dep\nimport "../helper"\n')
+        self.file("helper/helper.odin", b"package helper\n")
+        self.file("helper/helper_test.odin", b"#+test\npackage helper\n")
+        production = {"entry/main.odin", "dep/dep.odin"}
+        self.assertEqual(set(gate.odin_graph(self.root, "entry", "arm64", False)), production)
+        test_graph = gate.odin_graph(self.root, "entry", "arm64", True)
+        self.assertEqual(set(test_graph), production | {
+            "dep/dep_test.odin", "helper/helper.odin", "helper/helper_test.odin",
+        })
+        self.assertEqual(test_graph["dep/dep_test.odin"]["imports"], ["../helper"])
+
         dependency = "vendor/fixture"
         digest = "0123456789abcdef0123456789abcdef01234567"
         tree = f"160000 commit {digest}\t{dependency}\n"
