@@ -20,6 +20,7 @@ ROLES = ("noko-app", "noko", "noko-storage")
 class DeliverySidecarTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "workspace").mkdir(mode=0o700)
         image = root / "app-image"
         image.write_bytes(b"synthetic app image")
         pin, app = fixture.write_record(SimpleNamespace(path=root), 1, image)
