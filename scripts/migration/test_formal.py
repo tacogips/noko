@@ -20,6 +20,9 @@ from formal_gates import PYTHON_GROUPS
 import run_checks
 
 
+MODE_CASES = json.loads(Path(__file__).with_name("formal_mode_cases.json").read_text())
+
+
 class EvidenceTests(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -717,7 +720,7 @@ class GroupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
             self.invoke("test")
         self.save_config()
-        with patch.dict(os.environ, RAVEN_ODIN_FLAGS="-vet -o:speed"):
+        with patch.dict(os.environ, RAVEN_ODIN_FLAGS="-vet " + MODE_CASES["duplicate"]):
             with self.assertRaisesRegex(ValueError, "already supply"):
                 self.invoke("test")
         self.assertEqual(self.calls, [])
@@ -752,9 +755,7 @@ class CallSiteTests(unittest.TestCase):
         import check_modes
 
         script = '. scripts/check-modes.sh; printf "%s|%s|%s" "$check_modes" "-o:$check_tool" "$check_plain"'
-        for value, expected in (
-                (None, "none|-o:none|-o:none"), ("", "none|-o:none|-o:none"),
-                ("1", "none speed|-o:speed|"), ("speed", None)):
+        for value, expected in MODE_CASES["expectations"]:
             environment = dict(os.environ)
             environment.pop("ODIN_CHECK_RELEASE", None)
             if value is not None:
