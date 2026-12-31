@@ -90,7 +90,7 @@ class CLI:
         self.home = home
         self.fds = fds
 
-    def call(self, *argv, codes=(0,), closed_output=False, silence_failure=False):
+    def call(self, *argv, codes=(0,), closed_output=False, silence_failure=False, expected_stderr=None):
         env = {
             "HOME": str(self.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C",
             "TMPDIR": str(self.home), "TMP": str(self.home), "TEMP": str(self.home),
@@ -124,6 +124,8 @@ class CLI:
             assert not proc.stderr, (argv, proc.stderr)
         else:
             assert not proc.stdout and (proc.stderr or silence_failure), (argv, proc.stdout, proc.stderr)
+        if expected_stderr is not None:
+            assert proc.stderr == expected_stderr, (argv, proc.stderr, expected_stderr)
         return proc.stdout
 
 
@@ -329,10 +331,16 @@ def check_workflow(binary, home):
             plan["nodes"].append({"id": "unused", "kind": "native", "native": foreign})
             register(f"unused-{index}", native, ok=False, plan=plan)
             launch = ("workflow", "run", "--store", str(home / "runs"), "--run-id", str(index),
-                      "--catalog-snapshot", snapshot, "--authorize-launch")
-            cli.call(*launch, codes=(1,), silence_failure=True)
-            cli.call(*launch, "--connector-grant", foreign["op"] + "@" + native["account"],
-                     codes=(1,), silence_failure=True)
+                      "--catalog-snapshot", snapshot)
+            foreign_grant = ("--connector-grant", foreign["op"] + "@" + native["account"])
+            # Runhost rejects incomplete grants during parsing. The denial
+            # probes below must pass parsing and reach launch admission.
+            cli.call(*launch, "--authorize-launch", codes=(2,), silence_failure=True)
+            cli.call(*launch, *foreign_grant, codes=(2,), silence_failure=True)
+            denied = b"noko: workflow run: denied\n"
+            cli.call(*launch, codes=(1,), expected_stderr=denied)
+            cli.call(*launch, "--authorize-launch", *foreign_grant, codes=(1,), expected_stderr=denied)
+            assert not any((home / "runs").iterdir()), native["op"]
             if native is TIKTOK_CHANGE:
                 preview = ("connector", "tiktok-business", "campaigns.status.update", "--plan",
                            "--snapshot", snapshot, "--step", "effect", "--account", "bw")
