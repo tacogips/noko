@@ -4,6 +4,7 @@
 Usage: python3 -B tests/app_instances/desktop_runtime.py NOKO DRIVER PRIVATE_SCRATCH [ADMISSION_FIXTURE_NOKO]
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,10 @@ import tempfile
 import time
 
 from desktop_jobs import Case, available, gone, require, until
+
+
+RUN_REVISION = ("--if-revision", "1")
+BIRTH_TEXT = "before reload"
 
 
 def private_file(path, data, mode=0o600):
@@ -46,16 +51,41 @@ class Native(Case):
         self.model = "offline-" + secrets.token_hex(6)
         self.run_driver("desktop-configure", self.model)
         self.store.mkdir(mode=0o700)
-        path = private_file(self.base / "birth.json", definition("before reload", agent))
+        path = private_file(self.base / "birth.json", definition(BIRTH_TEXT, agent))
         private_file(self.base / "reload.json", definition("after reload", agent))
         self.cli("workflow", "register", path.name)
         self.instance("create", "--workflow", "nightly-flow", "--definition", path,
                       "--display-name", "Nightly", "--if-revision", "0")
-        self.instance("reload", "--if-revision", "1", "--definition", path)
+        selection = json.loads(self.instance("reload", *RUN_REVISION, "--definition", path))
+        self.selected = selection["planInstance"]
+
+    def instance_args(self, verb, *args):
+        return ("instance", verb, "--store", self.store, "--profile", "default",
+                "--scope", "user", "--identity", "nightly", *args)
 
     def instance(self, verb, *args, code=0):
-        return self.cli("instance", verb, "--store", self.store, "--profile", "default",
-                        "--scope", "user", "--identity", "nightly", *args, code=code)
+        return self.cli(*self.instance_args(verb, *args), code=code)
+
+    def refusal(self, verb, reason, *args):
+        require(self.instance(verb, *args, code=1) == f"noko: instance: {reason}\n".encode(),
+                f"{verb}: expected {reason}")
+
+    def compute_run(self, session, *, wait=True):
+        tail = ("--wait",) if wait else ()
+        result = json.loads(self.instance("run", *RUN_REVISION, *tail))
+        require(result == {"sessionId": str(session), "revision": "1",
+                           "planInstance": self.selected, "status": "completed"},
+                f"foreground run did not complete exact session {session}")
+
+    def completed_compute(self, session):
+        status = self.status(session)
+        require(status["planInstance"] == self.selected and status["terminal"]["cause"] == "succeeded" and
+                status["terminal"]["sink"]["hash"] == hashlib.sha256(BIRTH_TEXT.encode()).hexdigest() and
+                len(status["receipts"]) == 1, f"session {session}: wrong selected plan or durable terminal")
+        return status
+
+    def image(self):
+        return (self.store / "instances.img").read_bytes()
 
     def executions(self):
         return {int(row["sessionId"]): row for row in
@@ -209,10 +239,32 @@ def dispatched_loss(base, noko, driver):
     require(sum("argv" in json.loads(line) for line in lines) == 1, "orphan recovery relaunched agent")
 
 
+def foreground_cli(base, noko, driver):
+    c = Native(base, "foreground-cli", noko, driver)
+    before = c.image()
+    for tail in (("--wait", *RUN_REVISION), (*RUN_REVISION, "--wait", "--wait")):
+        output = c.instance("run", *tail, code=2)
+        require(output.startswith(b"usage: noko instance "), "malformed Run missed usage")
+    c.cli("__desktop-job", *c.instance_args("run", *RUN_REVISION, "--wait"), code=2)
+    c.refusal("run", "Stale", "--if-revision", "0", "--wait")
+    require(c.image() == before and not list(c.store.glob("run-*")) and not c.executions(),
+            "malformed, stale or unauthenticated invocation had effects")
+    for session, wait in ((1, True), (2, False)):
+        c.compute_run(session, wait=wait)
+        c.completed_compute(session)
+    require(set(c.executions()) == {1, 2}, "unexpected session after foreground runs")
+
+    agent = Native(base, "foreground-agent-without-grant", noko, driver, agent=True)
+    before = agent.image()
+    agent.refusal("run", "LaunchNotAuthorized", *RUN_REVISION, "--wait")
+    require(agent.image() == before and not list(agent.store.glob("run-*")) and not agent.executions(),
+            "ungranted Run reserved or started a session")
+
+
 def cut_case(base, noko, driver, cut, phase, *, child_only=False, competitor=False, damaged=False):
     suffix = "-damaged" if damaged else ("-child" if child_only else "-parent")
     c = Native(base, cut + suffix, noko, driver)
-    before = (c.store / "instances.img").read_bytes()
+    before = c.image()
     held_pid = None
     slot = None
     try:
@@ -224,10 +276,14 @@ def cut_case(base, noko, driver, cut, phase, *, child_only=False, competitor=Fal
             require(actual == phase and held_pid > 1 and held_pid != parent.pid, "unexpected durable predecessor")
             require(not available(c.lock(slot)), "child lost lifetime lock at the barrier")
             require(not (c.store / "run-1").exists(), "session directory created before StartAck")
-            if cut.startswith("Prepared"):
-                require((c.store / "instances.img").read_bytes() == before, "Reserve preceded PreparedAck")
+            reserved = not cut.startswith("Prepared")
+            cut_image = c.image()
+            if reserved:
+                require(cut_image != before, "Reserved preceded publication")
             else:
-                require((c.store / "instances.img").read_bytes() != before, "Reserved preceded publication")
+                require(cut_image == before, "Reserve preceded PreparedAck")
+            record = c.lock(slot).with_suffix(".record")
+            cut_record = record.read_bytes()
             if child_only:
                 os.kill(held_pid, signal.SIGKILL)
                 private_file(c.base / "release", "release")
@@ -241,25 +297,49 @@ def cut_case(base, noko, driver, cut, phase, *, child_only=False, competitor=Fal
                 c.finish(parent, -signal.SIGKILL)
                 until(lambda: gone(held_pid) and available(c.lock(slot)), "orphan exit and lock release")
         if competitor:
-            result = json.loads(c.instance("run", "--wait", "--if-revision", "1"))
-            require(result["sessionId"] == "1", "independent public writer did not win the same S")
+            c.compute_run(1)
+            completed = c.completed_compute(1)
+            history = c.executions()
+            require(history == {1: {"sessionId": "1", "status": "completed", "exitCode": 0, "reason": None}},
+                    "independent winner did not publish its execution row")
+            image = c.image()
             journal = c.journal(1).read_bytes()
         if damaged:
             c.journal(1).parent.mkdir(mode=0o700, parents=True)
             c.journal(1).parent.parent.chmod(0o700)
             private_file(c.journal(1), "invalid journal fixture")
-            image = (c.store / "instances.img").read_bytes()
+        blocked = phase == 3 or damaged
         if not child_only:
             recovered = c.run_driver("desktop-recover")
-            require(recovered == [{"slot": slot, "blocked": phase == 3 or damaged, "orphan_exited": True, "reaped": False}],
+            require(recovered == [{"slot": slot, "blocked": blocked, "orphan_exited": True, "reaped": False}],
                     "replacement confused exact exit, Prepared, Confirmed or reap authority")
+        require(available(c.lock(slot)), "recovery left the lifetime lock held")
+        if blocked:
+            require(record.read_bytes() == cut_record, "recovery rewrote the unresolved slot")
+        else:
+            require(c.slot_state(slot) == (1, 0), "recovery did not retire the exact slot")
         if competitor:
+            require(c.image() == image and c.executions() == history and c.completed_compute(1) == completed,
+                    "Prepared-only recovery changed the independent winner's row or terminal")
             require(c.journal(1).read_bytes() == journal, "Prepared-only recovery touched independent winner")
         elif damaged:
-            require((c.store / "instances.img").read_bytes() == image and
+            c.refusal("executions", "Corrupt", "--limit", "100")
+            c.refusal("run", "Busy", *RUN_REVISION, "--wait")
+            require(c.image() == cut_image and
                     c.journal(1).read_text() == "invalid journal fixture", "ambiguous journal evidence was modified")
         else:
             require(not c.journal(1).exists() and not c.executions(), "cut fabricated a dispatched execution")
+            if phase == 4:
+                require(c.image() != cut_image, "recovery did not remove the confirmed reservation")
+                c.refusal("cancel", "NotFound", *RUN_REVISION, "--session", "1")
+                c.compute_run(2)
+                c.completed_compute(2)
+                require(set(c.executions()) == {2} and not (c.store / "run-1").exists(),
+                        "recovery reused the abandoned session or created its directory")
+            else:
+                if reserved:
+                    c.refusal("run", "Busy", *RUN_REVISION, "--wait")
+                require(c.image() == cut_image, "unconfirmed recovery changed the instance image")
     finally:
         if held_pid is not None:
             until(lambda: gone(held_pid), "bounded fixture exit")
@@ -269,7 +349,7 @@ def child_boundary(base, fixture_noko, driver, point, phase):
     c = Native(base, "child-boundary-" + point, fixture_noko, driver)
     c.slot.mkdir(mode=0o700)
     private_file(c.slot / f"desktop-test-{point}", "")
-    baseline = (c.store / "instances.img").read_bytes()
+    baseline = c.image()
     with c.driver_process("desktop-cut", "child-observer") as parent:
         until((c.slot / f"desktop-observed-{point}").exists, f"real child {point} boundary")
         actual, child = c.slot_state(0)
@@ -277,21 +357,35 @@ def child_boundary(base, fixture_noko, driver, point, phase):
                 "wrong child or durable phase at its private boundary")
         has_dir = (c.store / "run-1").exists()
         require(has_dir == (point in ("mkdir", "start", "terminal")), "mkdir crossed the wrong barrier")
-        same = (c.store / "instances.img").read_bytes() == baseline
+        at_cut = c.image()
+        same = at_cut == baseline
         require(same == (point == "prepare"), "Reserve crossed the wrong barrier")
         require(c.journal(1).exists() == (point == "terminal"), "journal crossed the wrong barrier")
+        journal = c.journal(1).read_bytes() if point == "terminal" else None
+        record = c.lock(0).with_suffix(".record")
+        at_cut_record = record.read_bytes()
         os.kill(child, signal.SIGKILL)
         out = c.finish(parent, 0)
         rows = [json.loads(line) for line in out.splitlines() if line.startswith(b"{")]
         require(rows == [{"wait_status": signal.SIGKILL, "reaped": True, "blocked": phase == 3}],
                 "wrong wait or recovery classification after independent child cut")
     require(gone(child) and available(c.lock(0)), "child survived a reported exact wait")
+    if phase == 3:
+        if point == "reserve":
+            c.refusal("run", "Busy", *RUN_REVISION, "--wait")
+        require(c.image() == at_cut and record.read_bytes() == at_cut_record,
+                "Prepared child exit changed the instance image or unresolved slot")
+    else:
+        require(c.slot_state(0) == (1, 0) and c.image() != at_cut,
+                "Confirmed child exit did not retire the slot and resolve the reservation")
     if point == "terminal":
-        require(c.executions()[1]["status"] == "completed" and
-                c.status(1)["terminal"]["cause"] == "succeeded",
+        c.completed_compute(1)
+        require(c.executions()[1]["status"] == "completed" and c.journal(1).read_bytes() == journal,
                 "child exit rewrote the committed winner after terminal publication")
     else:
         require(not c.journal(1).exists() and not c.executions(), "cut created a journal")
+        if phase == 4:
+            c.refusal("cancel", "NotFound", *RUN_REVISION, "--session", "1")
 
 
 def main():
@@ -303,6 +397,7 @@ def main():
     overlap(base, noko, driver)
     catalog_stop(base, noko, driver)
     dispatched_loss(base, noko, driver)
+    foreground_cli(base, noko, driver)
     cuts = {
         "Prepared-Before_File_Sync": 2,
         "Prepared-After_File_Sync": 2,
