@@ -10,6 +10,12 @@ foreign libc {
 	acl_get :: proc "c" (fd: posix.FD, kind: i32) -> rawptr ---
 	@(private, link_name = "acl_free")
 	acl_free :: proc "c" (acl: rawptr) -> i32 ---
+	@(private, link_name = "acl_get_entry")
+	acl_entry :: proc "c" (acl: rawptr, which: i32, entry: ^rawptr) -> i32 ---
+	@(private, link_name = "acl_get_tag_type")
+	acl_tag :: proc "c" (entry: rawptr, tag: ^i32) -> i32 ---
+	@(private, link_name = "acl_valid")
+	acl_valid :: proc "c" (acl: rawptr) -> i32 ---
 }
 
 @(private)
@@ -46,6 +52,22 @@ owned_mode :: proc(st: ^posix.stat_t, kind: Path_Kind) -> bool {
 	return false
 }
 
+// Darwin home directories can carry a deny-delete ACL. Deny entries do
+// not grant an untrusted principal access. A leaf still requires no ACL.
+@(private)
+deny_only_acl :: proc(acl: rawptr) -> bool {
+	if acl_valid(acl) != 0 {return false}
+	which: i32 = 0 // ACL_FIRST_ENTRY
+	for _ in 0 ..= 128 {
+		entry: rawptr
+		if acl_entry(acl, which, &entry) != 0 {return posix.errno() == .EINVAL}
+		tag: i32
+		if acl_tag(entry, &tag) != 0 || tag != 2 {return false} // ACL_EXTENDED_DENY
+		which = -1 // ACL_NEXT_ENTRY
+	}
+	return false
+}
+
 @(private)
 verify_fd :: proc(fd: posix.FD, path: string, kind: Path_Kind) -> (Identity, q.Code) {
 	st: posix.stat_t
@@ -53,10 +75,12 @@ verify_fd :: proc(fd: posix.FD, path: string, kind: Path_Kind) -> (Identity, q.C
 	if !owned_mode(&st, kind) {return {}, .Denied}
 	acl := acl_get(fd, 0x100) // ACL_TYPE_EXTENDED
 	if acl != nil {
+		admitted := kind == .Ancestor && deny_only_acl(acl)
 		if acl_free(acl) != 0 {return {}, .Cleanup_Failed}
-		return {}, .Denied
+		if !admitted {return {}, .Denied}
+	} else if posix.errno() != .ENOENT {
+		return {}, .Temporary
 	}
-	if posix.errno() != .ENOENT {return {}, .Temporary}
 	kernel_path: [1024]u8
 	if posix.fcntl(fd, transmute(posix.FCNTL_Cmd)i32(50), &kernel_path) != 0 { // F_GETPATH
 		return {}, .Temporary

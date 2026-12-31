@@ -53,6 +53,7 @@ Row :: struct {
 // table and join every caller before closing or releasing the storage.
 Table :: struct {
 	mutex: sync.Mutex,
+	mode: Mode,
 	owner: qq.Owner,
 	root: q.Path,
 	root_pin: Pin,
@@ -60,6 +61,11 @@ Table :: struct {
 	count: int,
 	rows: [MAX_ROWS]Row,
 	latest: qq.Poll,
+	latest_attempt: Attempt,
+	cleanup_uncertain: bool,
 	invalid: q.Code,
 	stopped: bool,
 }
+
+// Suitable for either adapter's launch-option help.
+GRANT_HELP :: "Supply one private inherited quota grant pipe per invocation. See odin/quotaquery/local/README.md for the launch frame."
