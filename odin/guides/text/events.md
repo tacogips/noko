@@ -1,6 +1,6 @@
 # noko events
 
-Receive, replay and serve local events in a private event ledger. Everything is offline.
+Receive, replay and serve events with a private local ledger. Builds with remote source adapters can also poll admitted sources.
 
 ## Commands
 
@@ -17,7 +17,7 @@ noko events schedules inspect|cancel ID [--output json|jsonl|text|table]
 noko events validate [--scope user|project|auto|all] [--output json|jsonl|text|table]
 noko events emit SOURCE_ID --event-file PATH [--file PATH] [--dry-run|--read-only] [OPTIONS]
 noko events emit SOURCE_ID --scope project|user --redispatch RECEIPT_ID --retry-key KEY [OPTIONS]
-noko events serve [--limit N] [--dry-run|--read-only] [--source-grants] [OPTIONS]
+noko events serve [--limit N] [--dry-run|--read-only] [--source-grants [--remote-sources [--chat-replies]]] [OPTIONS]
 noko events list --local-root BASE [OPTIONS]
 noko events list --local-root BASE --receipt-id ID [--read-only] [--output json]
 noko events replies --local-root BASE [OPTIONS]
@@ -70,6 +70,23 @@ directory with `receipts.jsonl` during maintenance. Append to recordings without
 rewriting their consumed bytes. If a possible local start lacks a receipt, keep the
 pending state for reconciliation. A changed grant or configuration requires fresh
 admission. Both read-only options keep source progress in memory.
+
+## Replies from live chat
+
+Enable replies with `--source-grants --remote-sources --chat-replies
+--runtime-environment-channel stdin`. A supported live Telegram, Discord or
+Slack reader supplies the original channel and message. Select a registered
+`noko/chat-reply-worker` workflow in the event rule and install a private
+`reply-grants.json` beside `events.json`. Each grant pins the independent
+source grant, account, channel, rule and exact active catalog revision. Send
+the reader credential in the initial runtime frame.
+
+The event root ends in `/events`. Use its parent as `BASE` in
+`noko events list --local-root BASE` and `noko events replies --local-root BASE`.
+The list shows which session was dispatched. Replies shows whether the
+platform confirmed the send. After an interrupted send, `dispatch_started`
+can persist. Check the original conversation before taking manual action.
+The reply worker can spend authority only while serving its live source.
 
 ## Notes
 
