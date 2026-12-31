@@ -9,7 +9,7 @@ import signal
 import sys
 
 from archive import decode, Failure, integer, inventory, RECORDINGS, regular, require, U16, U32, validate
-from diagnostics import HEADER, Mismatch, mismatch
+from diagnostics import HEADER, Mismatch, mismatch, strict_fit_refusal
 from native import (BINDINGS, EXTRACTED, GATE, GATE_FILES, HELPER, PROOF, RATE, RATE_FILES,
                     ROOT, Run, digest, write_json)
 
@@ -55,7 +55,9 @@ def plain_mode():
 
 
 def codegen(run, label, cwd, package):
-    run.command(f"{label}-codegen", [run.raven, "quint", "check-codegen", f"{package}/raven.model.json"], cwd)
+    return run.recorded(f"{label}-codegen",
+                        [run.raven, "quint", "check-codegen", f"{package}/raven.model.json"], cwd,
+                        kind="codegen", inputs=run.staged[cwd])
 
 
 def gate_build(run, label, cwd):
@@ -68,12 +70,14 @@ def gate_build(run, label, cwd):
 
 
 def clean_replay(run, label, binary, *traces):
+    shrink_inputs(run, binary)
     result = run.command(label, [binary, *traces], binary.parent)
     require(not any(HEADER.fullmatch(line) for line in result.text().splitlines()),
             f"{label}: success contains a failure; logs at {result.directory}")
 
 
 def native_mismatch(run, label, binary, trace, expected):
+    shrink_inputs(run, binary)
     result = run.command(label, [binary, trace], binary.parent, expect=1)
     try:
         mismatch(result.status, result.stdout.decode(), result.stderr.decode(), trace, expected)
@@ -93,21 +97,29 @@ def replace_once(path, old, new):
     return hashlib.sha256(after).hexdigest()
 
 
-def lean_build(run, label, cwd, proof):
+def lean_build(run, label, cwd, proof, init):
     out = cwd / "out"
     out.mkdir()
     binary = out / "verify"
-    run.command(f"{label}-build", [run.raven, "lean", "build", proof, RATE], cwd, {
-        "RAVEN_LEAN_OUT": "out", "RAVEN_LEAN_LIB": "raven_rl", "RAVEN_LEAN_PACKAGE": "main",
-        "RAVEN_LEAN_BINDINGS": BINDINGS, "RAVEN_LEAN_BIN": "out/verify",
-        "RAVEN_LEAN_OLEAN": str(out / "olean"),
-    })
-    require(binary.is_file() and os.access(binary, os.X_OK), f"{label}: missing linked verify executable")
     names = ("libraven_rl.dylib", "libraven_rl.so")
-    libraries = [out / name for name in names if (out / name).exists()]
-    require(len(libraries) == 1, f"{label}: expected one compiled raven_rl library")
-    library = libraries[0]
-    require(library.resolve(strict=True) == library and library.is_file(), f"{label}: unsafe library path")
+    selected = names[0] if sys.platform == "darwin" else names[1]
+    library = out / selected
+
+    def check_products(result):
+        require(binary.is_file() and binary.resolve(strict=True) == binary and os.access(binary, os.X_OK),
+                f"{label}: missing linked verify executable; logs at {result.directory}")
+        libraries = [out / name for name in names if os.path.lexists(out / name)]
+        require(libraries == [library] and library.resolve(strict=True) == library and library.is_file(),
+                f"{label}: expected one local compiled raven_rl library; logs at {result.directory}")
+        library_probe(run, label, binary, init, library)
+
+    run.recorded(f"{label}-build", [run.raven, "lean", "build", proof, RATE], cwd,
+                 kind="lean-build", inputs=(*run.staged[cwd], cwd / proof),
+                 outputs={"verify": binary, selected: library}, validate=check_products, extra={
+                     "RAVEN_LEAN_OUT": "out", "RAVEN_LEAN_LIB": "raven_rl", "RAVEN_LEAN_PACKAGE": "main",
+                     "RAVEN_LEAN_BINDINGS": BINDINGS, "RAVEN_LEAN_BIN": "out/verify",
+                     "RAVEN_LEAN_OLEAN": str(out / "olean"),
+                 })
     return binary, library
 
 
@@ -122,12 +134,25 @@ def library_probe(run, label, binary, trace, library):
         pattern = r"^\s*\d+:\s+calling init:\s+(.*/libraven_rl\.so)\s*$"
     else:
         raise Failure(f"unsupported dynamic loader for {sys.platform}")
+    before = (run.inputs.file(binary), run.inputs.file(library))
     result = run.command(f"{label}-loader", [binary, trace], binary.parent, extra)
     loaded = re.findall(pattern, result.stderr.decode(), re.M)
-    require(len(loaded) == 1 and Path(loaded[0]).resolve(strict=True) == library,
+    require(len(loaded) == 1 and Path(loaded[0]).resolve() == library,
             f"{label}: loaded a different raven_rl library; logs at {result.directory}")
+    require(before == (run.inputs.file(binary), run.inputs.file(library)),
+            f"{label}: runner or library changed during loader probe; logs at {result.directory}")
+    run.libraries[binary] = library, before
     write_json(result.directory / "library.json",
                {"path": str(library), "sha256": digest(library), "runner_sha256": digest(binary)})
+
+
+def shrink_inputs(run, binary):
+    if binary not in run.libraries:
+        return (binary,)
+    library, inspected = run.libraries[binary]
+    require(inspected == (run.inputs.file(binary), run.inputs.file(library)),
+            f"runner or library changed after loader probe: {binary}")
+    return binary, library
 
 
 def same_json(left, right):
@@ -155,13 +180,19 @@ def witness(run, target, binary, clean, doc, traces):
         write_json(shorter, prefix(doc, count))
         clean_replay(run, f"{target}-prefix-{count}", binary, shorter)
     short = traces / f"{target}.shrunk.itf.json"
-    require(not os.path.lexists(short), f"shrink destination already exists: {short}")
-    shrink = run.command(f"{target}-shrink", [run.raven, "quint", "shrink", trace, short, "--runner", binary])
-    reduced = decode(regular(short))
-    validate(reduced, RECORDINGS[target])
-    # Shrink must give the same prefix, including its metadata and exact ITF
-    # value representations. The saved corrupt row must reach the clean oracle.
-    require(same_json(reduced, prefix(doc, expected.step + 1)), f"{target}: shrink changed the minimal original prefix")
+    # Stable command paths preserve path-sensitive shrink output and logs.
+    # Replay the byte-checked result using this invocation's retained witness.
+    destination = run.work / short.name
+
+    def check_prefix(result):
+        reduced = decode(regular(destination))
+        validate(reduced, RECORDINGS[target])
+        require(same_json(reduced, prefix(doc, expected.step + 1)),
+                f"{target}: shrink changed the minimal original prefix; logs at {result.directory}")
+
+    shrink = shrink_command(run, f"{target}-shrink", trace, destination, binary, check_prefix)
+    with short.open("xb") as output:
+        output.write(regular(destination))
     replay_log = native_mismatch(run, f"{target}-witness", binary, short, expected)
     if target != "rate_limiter.quint":
         clean_replay(run, f"{target}-clean-witness", clean, short)
@@ -236,13 +267,13 @@ def limiter_matrix(run, documents, traces):
 
     cwd = run.tree("rate-clean", RATE_FILES)
     codegen(run, "rate-clean", cwd, RATE)
-    clean, clean_lib = lean_build(run, "rate-clean", cwd, PROOF)
+    clean_cwd = cwd
+    clean, clean_lib = lean_build(run, "rate-clean", cwd, PROOF, init)
     inputs = [ROOT / RECORDINGS[key].path for key in ("rate_limiter.odin", "rate_limiter.lean")]
     for trace in inputs:
         clean_replay(run, f"rate-clean-{trace.stem}", clean, trace)
     clean_replay(run, "rate-clean-batch", clean, *sorted(inputs))
     clean_replay(run, "rate-quint-intact-prefix", clean, intact)
-    library_probe(run, "rate-clean", clean, init, clean_lib)
 
     odin_cwd = run.tree("rate-odin", RATE_FILES)
     binary = odin_cwd / "out/verify"
@@ -263,19 +294,19 @@ def limiter_matrix(run, documents, traces):
     require(marker and head.count(old) == 1 and new not in head, "Lean semantic edit anchor differs")
     want = head.replace(old, new, 1) + "\ntheorem mutant_placeholder : True := trivial\n"
     require(regular(lean_cwd / mutant) == want.encode(), "Lean semantics-only control differs from Stage 5")
-    capture_proof_control(run, lean_cwd, proof, old, new)
-    mutated, mutant_lib = lean_build(run, "rate-lean", lean_cwd, mutant)
+    proof_control(run, clean_cwd, proof, old, new)
+    mutated, mutant_lib = lean_build(run, "rate-lean", lean_cwd, mutant, init)
     require(digest(clean_lib) != digest(mutant_lib), "compiled Lean mutant library did not change")
-    library_probe(run, "rate-lean", mutated, init, mutant_lib)
     witness(run, "rate_limiter.lean", mutated, clean, documents["rate_limiter.lean"], traces)
     witness(run, "rate_limiter.quint", clean, clean, documents["rate_limiter.quint"], traces)
     return clean
 
 
-def capture_proof_control(run, cwd, proof, old, new):
-    # The coordinator judges the full proof mutant separately. Its proofs
-    # remain intact and this source never enters the executable build.
+def proof_control(run, clean_cwd, proof, old, new):
+    # This mutant keeps all the original proofs and never enters the executable build.
     relative = "rl/MutantFull.lean"
+    cwd = run.tree("rate-lean-proof", RATE_FILES)
+    (cwd / "rl").mkdir()
     run.command("rate-lean-proof-mutate", [run.python, "-B", HELPER, "lean-full", relative], cwd)
     mutated = regular(cwd / relative)
     require(mutated == proof.replace(old, new, 1).encode(), "Lean full mutant changed more than the fit condition")
@@ -284,6 +315,22 @@ def capture_proof_control(run, cwd, proof, old, new):
     (captured / "RateLimiter.lean").write_bytes(proof.encode())
     (captured / "MutantFull.lean").write_bytes(mutated)
     write_json(captured / "inputs.json", {path.name: digest(path) for path in captured.glob("*.lean")})
+    clean = clean_cwd / PROOF
+    require(regular(clean) == proof.encode(), "clean proof differs from the authenticated mutation input")
+
+    def refuse(result):
+        strict_fit_refusal(result, cwd, relative, mutated.decode())
+
+    for label, tree, source, expect, judge in (
+        ("rate-lean-proof-clean", clean_cwd, PROOF, 0, None),
+        ("rate-lean-proof-mutant", cwd, relative, 1, refuse),
+    ):
+        path = tree / source
+        run.recorded(label, [run.raven, "lean", "prove", source], tree, kind="lean-proof",
+                     inputs=(path, *run.staged[tree]), expect=expect, validate=judge, extra={
+                         "RAVEN_LEAN_SRC": str(path.parent),
+                         "RAVEN_LEAN_OLEAN": str(tree / "proof-olean"),
+                     })
 
 
 def malformed_controls(run, gate_clean, rate_clean, docs, traces):
@@ -316,7 +363,16 @@ def malformed_controls(run, gate_clean, rate_clean, docs, traces):
                     Mismatch(1, "Step", "STATE_MISMATCH", (("", "prev_faults", "1", "0"),)))
 
 
-def shrink_refusals(run, clean, traces):
+def shrink_command(run, label, source, output, runner, validate, *, refusal=False, missing=False):
+    inputs = (source,) if missing else (source, *shrink_inputs(run, runner))
+    return run.recorded(label, [run.raven, "quint", "shrink", source, output, "--runner", runner], run.work,
+                        kind="shrink", inputs=inputs, missing_inputs=(runner,) if missing else (),
+                        outputs={} if refusal else {"witness.itf.json": output},
+                        absent=(output,) if refusal else (), expect=None if refusal else 0,
+                        validate=validate)
+
+
+def shrink_refusals(run, clean):
     source = ROOT / RECORDINGS["gate.open_above_threshold"].path
     crash = run.work / "exit7"
     crash.write_text("#!/bin/sh\nexit 7\n")
@@ -326,17 +382,19 @@ def shrink_refusals(run, clean, traces):
         ("exit7", crash, "crashed or failed without a step diagnostic"),
         ("missing", run.work / "missing-runner", None),
     ):
-        output = traces / f"refused-{label}.itf.json"
-        require(not os.path.lexists(output), f"destination already exists: {output}")
-        result = run.command(f"shrink-refuses-{label}",
-                             [run.raven, "quint", "shrink", source, output, "--runner", runner], expect=None)
-        require(result.status > 0 and not os.path.lexists(output),
-                f"shrink {label} runner was not refused; logs at {result.directory}")
-        require(result.text().strip() and (diagnostic is None or diagnostic in result.text()),
-                f"shrink {label} refusal lacks its diagnostic; logs at {result.directory}")
+        output = run.work / f"refused-{label}.itf.json"
+
+        def check_refusal(result):
+            require(result.status > 0, f"shrink {label} runner was not refused; logs at {result.directory}")
+            require(result.text().strip() and (diagnostic is None or diagnostic in result.text()),
+                    f"shrink {label} refusal lacks its diagnostic; logs at {result.directory}")
+
+        shrink_command(run, f"shrink-refuses-{label}", source, output, runner, check_refusal,
+                       refusal=True, missing=label == "missing")
 
 
 def rejected(run, label, binary, trace, diagnostic, step=None):
+    shrink_inputs(run, binary)
     result = run.command(label, [binary, trace], binary.parent, expect=1)
     output = result.text()
     require(diagnostic in output and "STATE_MISMATCH" not in output and "CONTRACT_DIVERGENCE" not in output,
@@ -353,6 +411,7 @@ def main():
     run = None
     try:
         run = Run(build_dir(ROOT))
+        run.prepare()
         documents = inventory(ROOT)
         run.configure()
         checkout = run.command("noko-head", [run.git, "rev-parse", "HEAD"], ROOT)
@@ -370,7 +429,7 @@ def main():
         gate_clean = gate_matrix(run, documents, traces)
         rate_clean = limiter_matrix(run, documents, traces)
         malformed_controls(run, gate_clean, rate_clean, documents, traces)
-        shrink_refusals(run, gate_clean, traces)
+        shrink_refusals(run, gate_clean)
         require([item["id"] for item in run.verdicts] == list(MISMATCHES), "incomplete or repeated archive verdict")
         status = 0
     except (Failure, OSError, ValueError) as error:

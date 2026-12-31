@@ -10,7 +10,7 @@ from archive import (decode, Failure, inventory, RECORDINGS, regular, ROUTES, SK
                      check_routes, validate)
 from check import MISMATCHES, same_json
 from diagnostics import mismatch
-
+from evidence_test import EvidenceTest  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
 

@@ -72,3 +72,57 @@ def mismatch(status, stdout, stderr, trace, wanted):
         actual.append((active_pair, name, expected_value, actual_value))
     require(tuple(blocks) == wanted.pairs, f"{trace}: oracle field block order differs")
     require(tuple(actual) == wanted.fields, f"{trace}: field differences differ: {actual!r}")
+
+
+LEAN_MESSAGE = re.compile(r"^(.+?\.lean):(\d+):(\d+): (error|warning|info)(?:\([\w.]+\))?:\s*(.*)$")
+FIT_OBLIGATIONS = (
+    ("consume_inv", "have hc' := UInt32.le_iff_toNat_le.1 hc", "hc",
+     r"cost < s\.tokens", r"(?:cost|\?m\.\d+) ≤ (?:s\.tokens|\?m\.\d+)", r"(?:UInt32\.le_iff_toNat_le\.(?:1|mp)|Iff\.mp UInt32\.le_iff_toNat_le) hc"),
+    ("consume_accepts", "rename_i hn; exact absurd h hn", "hn",
+     r"¬\s*cost < s\.tokens", r"¬\s*cost ≤ s\.tokens", r"absurd h hn"),
+    ("consume_rejects", "rename_i hc; exact absurd hc h", "h",
+     r"¬\s*cost ≤ s\.tokens", r"¬\s*cost < s\.tokens", r"absurd hc h"),
+)
+
+
+def strict_fit_refusal(result, cwd, relative, source):
+    """Require precisely the three strict-fit type errors in the original theorems."""
+    log = f"logs at {result.directory}"
+    require(result.status == 1, f"full Lean mutant must exit 1; {log}")
+    expected = {}
+    theorem = None
+    for number, line in enumerate(source.splitlines(), 1):
+        declaration = re.match(r"theorem (\w+)", line)
+        if declaration:
+            theorem = declaration[1]
+        for name, anchor, term, given, wanted, application in FIT_OBLIGATIONS:
+            if theorem == name and anchor in line:
+                expected[number] = re.compile(
+                    rf"Application type mismatch: The argument {term} has type {given} "
+                    rf"but is expected to have type {wanted} in the application "
+                    + application
+                )
+    require(len(expected) == len(FIT_OBLIGATIONS), f"strict-fit proof anchors drifted; {log}")
+
+    messages = []
+    filenames = {relative, f"./{relative}", str(cwd / relative)}
+    for stream in (result.stdout, result.stderr):
+        require(not stream or stream.endswith(b"\n"), f"incomplete Lean diagnostic; {log}")
+        active = None
+        for line in stream.decode().splitlines():
+            header = LEAN_MESSAGE.fullmatch(line)
+            if header:
+                path, row, _, severity, body = header.groups()
+                require(path in filenames and severity == "error" and int(row) in expected,
+                        f"unrelated Lean diagnostic; {log}")
+                active = [int(row), body]
+                messages.append(active)
+            elif line.strip():
+                require(active is not None and not re.search(r"\b(?:error|warning|fatal):", line, re.I),
+                        f"unlocated Lean diagnostic; {log}")
+                active.append(line)
+    require(sorted(message[0] for message in messages) == sorted(expected),
+            f"missing or duplicate strict-fit diagnostic; {log}")
+    for row, *body in messages:
+        require(expected[row].fullmatch(" ".join(" ".join(body).split())),
+                f"unexpected strict-fit diagnostic at line {row}; {log}")
