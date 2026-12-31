@@ -40,6 +40,35 @@ run :: proc(args: []string) -> int {
 		fmt.eprintln("noko-app: not enough memory")
 		return 1
 	}
+	owner, election := appservice.desktop_owner_open(home, context.allocator)
+	switch election {
+	case .Refused:
+		delete(home)
+		fmt.eprintln("noko-app: desktop ownership or activation could not be confirmed")
+		return 1
+	case .Attached:
+		delete(home)
+		return 0
+	case .Elected:
+	}
+	runtime, runtime_err := new(appmodel.Desktop_Runtime)
+	if runtime_err != nil {
+		_ = appservice.desktop_owner_close(owner)
+		delete(home)
+		fmt.eprintln("noko-app: not enough memory")
+		return 1
+	}
+	runtime^ = {
+		owner = owner, observe = appservice.desktop_owner_observe,
+		selection = appservice.desktop_owner_select, change = appservice.desktop_owner_change_raw,
+	}
+	retain_owner := false
+	defer {
+		if !retain_owner {
+			free(runtime)
+			_ = appservice.desktop_owner_close(owner)
+		}
+	}
 	logs, why, unreleased := open_logs(home)
 	if logs < 0 {
 		// The app still runs; every log event then counts as a failure.
@@ -66,7 +95,15 @@ run :: proc(args: []string) -> int {
 	hub: ^appmodel.Hub
 	made := false
 	connections := settings_screen.connections_open(home, context.allocator)
-	if fits {hub, made = appmodel.hub_create({home = home, local_work = work, workflow_authoring = true, connections = connections, topic_disclosure = topic_detail}, listed, context.allocator)}
+	if fits {
+		for &source in listed {
+			if source.id == settings_screen.SCREEN.source.id {source = settings_screen.native_desktop_source(source)}
+		}
+		hub, made = appmodel.hub_create({
+			home = home, local_work = work, workflow_authoring = true, connections = connections,
+			topic_disclosure = topic_detail, desktop = runtime,
+		}, listed, context.allocator)
+	}
 	settings_screen.connections_bind(connections, hub)
 	if !made {
 		return undo(supervisor, nil, nil, home, "the screens could not be registered", connections)
@@ -75,10 +112,19 @@ run :: proc(args: []string) -> int {
 	if !created {
 		return undo(supervisor, nil, hub, home, "the window could not be prepared", connections)
 	}
+	appshell.shell_bind_owner(shell, owner)
+	if appservice.spawn(supervisor, appservice.desktop_owner_service(owner)) != .None {
+		return undo(supervisor, shell, hub, home, "desktop activation could not start", connections)
+	}
 	if appservice.spawn(supervisor, appmodel.hub_service(hub)) != .None {
-		return undo(supervisor, shell, hub, home, "the reader could not start", connections)
+		appservice.desktop_owner_stop(owner)
+		exit, said := leave(supervisor, shell, hub, home, 1, STOP_MS, connections)
+		retain_owner, retain_work = said == NOT_STOPPED, said == NOT_STOPPED
+		fmt.eprintln("noko-app: the reader could not start")
+		return exit
 	}
 	result := appshell.shell_run(shell)
+	appservice.desktop_owner_stop(owner)
 	// Nothing queued starts from here on; a running action may still finish.
 	abandoned := appmodel.hub_stop(hub)
 	if abandoned > 0 {
@@ -90,7 +136,15 @@ run :: proc(args: []string) -> int {
 	}
 	status := 1 if result.failure != .None || abandoned > 0 else 0
 	exit, said := leave(supervisor, shell, hub, home, status, STOP_MS, connections)
-	retain_work = said == NOT_STOPPED
+	retain_owner, retain_work = said == NOT_STOPPED, said == NOT_STOPPED
+	if !retain_owner {
+		retain_owner = true
+		free(runtime)
+		if !appservice.desktop_owner_close(owner) {
+			fmt.eprintln("noko-app: desktop ownership could not be released cleanly")
+			return 1
+		}
+	}
 	return exit
 }
 

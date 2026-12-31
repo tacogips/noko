@@ -44,13 +44,16 @@ View :: struct {
 	section: int,
 	area:    ui.Rect,
 	theme:   ^Theme,
+	selection: appmodel.Desktop_Stamp,
+	generation: u64,
 }
 
 // What the screen last built is on screen: no rebuild, resize or failed build
 // is pending. A confirmation is answered only then.
 view_presented :: proc(v: ^View) -> bool {
 	sh := v.shell
-	return sh.content_valid && !sh.dirty && !sh.shown_pending
+	return sh.content_valid && !sh.dirty && !sh.shown_pending && shell_current(sh) &&
+		(appmodel.hub_env(sh.model.hub).desktop == nil || (v.selection == sh.selection && v.generation == sh.generation))
 }
 
 // Refuse content input until a fresh frame is committed.
@@ -62,6 +65,7 @@ view_invalidate :: proc(v: ^View) {
 
 // Borrowed until the next model update.
 view_data :: proc(v: ^View, id: string, $T: typeid) -> (^T, bool) {
+	if !shell_current(v.shell) || v.selection != v.shell.selection || v.selection != v.shell.model.selection {return nil, false}
 	return appmodel.model_data(&v.shell.model, id, T)
 }
 
@@ -103,6 +107,7 @@ view_acted :: proc(v: ^View) -> u64 {
 // A refusal is remembered: once an outcome frees room while this screen is
 // active, the shell draws one more frame, whose Shown lets the screen ask again.
 view_post :: proc(v: ^View, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
+	if !view_current(v) {return 0, false}
 	ticket, ok = appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
 	if !ok {v.shell.refused += {v.section}}
 	return
@@ -129,6 +134,7 @@ Event :: struct {
 	modifiers: window.Modifiers,
 	repeat:    bool,
 	outcome:   appmodel.Outcome, // Outcome
+	run:       appmodel.Run_Reference, // Open_Key: tagged local reference
 	open:      u64, // Open_Key: chosen in the status menu
 }
 

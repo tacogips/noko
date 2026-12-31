@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 
 import appmodel "../appmodel"
+import appservice "../appservice"
 import decide "decide"
 import paint "../../vendor/emaki/odin/gekko/scene_paint"
 import status_item "../../vendor/emaki/odin/gekko/status_item"
@@ -25,6 +26,7 @@ MAX_MENU_EVENTS :: 64
 // What the shell needs from the desktop. Production binds native_desk; checks
 // use their own.
 Desk :: struct {
+	choose_file: proc(user: rawptr, purpose: File_Purpose, a: mem.Allocator) -> (string, bool),
 	connection_input: proc(rawptr, ^window.Window, []Connection_Field) -> bool,
 	passkey: Passkey_Desk,
 	user:   rawptr,
@@ -68,6 +70,8 @@ Shell :: struct {
 	theme:         Theme,
 	active:        int,
 	win:           ^window.Window, // lifetime: set by on_init, cleared by on_close
+	owner:          ^appservice.Desktop_Owner, // lifetime: host owns through shutdown
+	selection:      appmodel.Desktop_Stamp,
 	passkey_ticket: u64, // owned by the active screen, main thread only
 	painter:       paint.Painter,
 	host:          paint.Host, // lifetime: lives in the shell from Open until Ended
@@ -163,6 +167,8 @@ view_of :: proc(sh: ^Shell, section: int) -> View {
 		section = section,
 		area    = {SIDEBAR, 0, max(f32(sh.width) - SIDEBAR, 0), max(f32(sh.height), 0)},
 		theme   = &sh.theme,
+		selection = sh.selection,
+		generation = sh.generation,
 	}
 }
 
@@ -294,6 +300,7 @@ paint_scene :: proc(sh: ^Shell, width, height, scale: f64) -> paint.Scene {
 @(private)
 on_draw :: proc(host: ^paint.Host, w: ^window.Window, frame: window.Frame) -> bool {
 	sh := (^Shell)(host.user)
+	_ = shell_selection(sh)
 	m := frame.metrics
 	shell_build(sh, m.width, m.height)
 	if paint.draw(host.painter, frame, paint_scene(sh, m.width, m.height, m.scale)) != .None {return false}
@@ -435,9 +442,11 @@ shell_run :: proc(sh: ^Shell) -> window.Result {
 	handle, ok := sh.desk.attach(sh.desk.user, spec)
 	if !ok {return {failure = .Init_Rejected}}
 	sh.handle, sh.attached = handle, true
+	appservice.desktop_owner_attached(sh.owner, true)
 	sh.published = sh.candidate
 	sh.menu_stale, sh.menu_unsent = false, false
 	result := sh.desk.run(sh.desk.user, shell_turn, sh)
+	appservice.desktop_owner_attached(sh.owner, false)
 	hide_passkey(sh)
 	sh.desk.detach(sh.desk.user, handle)
 	sh.attached = false
@@ -494,6 +503,7 @@ open_request :: proc(sh: ^Shell) -> window.Resident_Request {
 shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Resident_Request {
 	sh := (^Shell)(user)
 	phase := decide_phase(event.phase)
+	_ = shell_selection(sh)
 	if phase == .Ended {
 		hide_passkey(sh)
 		sh.last_result = event.result
@@ -520,12 +530,14 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 			sh.intents.quit = true
 		}
 	}
+	_ = shell_selection(sh)
 	if sh.attached {
 		for _ in 0 ..< MAX_MENU_EVENTS {
 			id, ok := sh.desk.poll(sh.desk.user, sh.handle)
 			if !ok {break}
 			menu_choose(sh, id)
 		}
+		appservice.desktop_owner_deliver(sh.owner, sh, accept_open)
 	}
 	changed := appmodel.model_take(&sh.model)
 	for i in 0 ..< sh.count {
@@ -540,7 +552,8 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		outcome, ok := appmodel.model_outcome(&sh.model)
 		if !ok {break}
 		freed = true
-		if outcome.section >= 0 && outcome.section < sh.count {
+		if outcome.section >= 0 && outcome.section < sh.count &&
+		   (outcome.desktop.key == {} || outcome.selection == sh.selection && shell_current(sh)) {
 			send_event(sh, outcome.section, {kind = .Outcome, outcome = outcome})
 			if outcome.section == sh.active {sh.dirty = true}
 		}

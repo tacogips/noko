@@ -41,7 +41,7 @@ hub_post_authoring :: proc(h: ^Hub, section: int, verb: u8, key: u64, text: stri
 		copy(data, text)
 		h.next_ticket += 1
 		ticket = h.next_ticket
-		action := Action{ticket = ticket, section = section, verb = verb, key = key, value_n = 16}
+		action := Action{ticket = ticket, section = section, verb = verb, key = key, value_n = 16, selection = desktop_observe(h.env.desktop)}
 		crypto.rand_bytes(action.value[:action.value_n])
 		h.author_input = {data, action}
 		h.queue[(h.queue_first + h.queued) % MAX_ACTIONS] = action

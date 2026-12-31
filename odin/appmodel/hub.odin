@@ -20,8 +20,10 @@ Hub :: struct {
 	// Everything below is guarded by mutex.
 	desktop_input: Desktop_Input,
 	desktop_running: u64,
+	worker_selection: Desktop_Stamp, // feed thread only
 	pending:      [MAX_SECTIONS]^Snapshot,
 	health:       [MAX_SECTIONS]Health,
+	read_selection: [MAX_SECTIONS]Desktop_Stamp,
 	health_dirty: Sections,
 	finished:     [MAX_SECTIONS]u64, // ticket of the last action that ran
 	queue:        [MAX_ACTIONS]Action,
@@ -117,6 +119,7 @@ hub_publish :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft) {
 	sync.mutex_lock(&h.mutex)
 	h.revision += 1
 	snapshot.revision = h.revision
+	snapshot.selection = h.worker_selection
 	when MUTANT == "revision_skew" {
 		snapshot.revision = h.revision + 1
 	}
@@ -137,7 +140,8 @@ set_health :: proc(h: ^Hub, section: int, health: Health) {
 	health.acted = h.finished[section]
 	health.failures = h.health[section].failures
 	if health.failed && !h.health[section].failed && health.failures < max(u64) {health.failures += 1}
-	if h.health[section] == health {return}
+	if h.health[section] == health && h.read_selection[section] == h.worker_selection {return}
+	h.read_selection[section] = h.worker_selection
 	h.health[section] = health
 	h.health_dirty += {section}
 	sync.atomic_store_explicit(&h.fresh, true, .Release)
@@ -172,7 +176,9 @@ hub_stop :: proc(h: ^Hub) -> (abandoned: int) {
 push_outcome :: proc(h: ^Hub, action: Action, code: u8, desktop := Desktop_Outcome{}) {
 	desktop := desktop
 	if action.desktop != {} {
+		if desktop.key != {} && desktop.key != action.desktop {desktop = {state = .Stale}}
 		desktop.key = action.desktop
+		if desktop.run != nil && !run_reference_valid(desktop.run) {desktop = {key = action.desktop, state = .Indeterminate}}
 		if desktop.state == .None {desktop.state = .Refused}
 	}
 	h.outcomes[(h.outcome_first + h.outcome_count) % MAX_ACTIONS] = {
@@ -180,6 +186,7 @@ push_outcome :: proc(h: ^Hub, action: Action, code: u8, desktop := Desktop_Outco
 		section = action.section,
 		code    = code,
 		desktop = desktop,
+		selection = action.selection,
 		key     = action.key,
 	}
 	h.outcome_count += 1
@@ -201,7 +208,7 @@ hub_post :: proc(h: ^Hub, section: int, verb: u8, key: u64) -> (ticket: u64, ok:
 		if used >= h.room || h.queued >= MAX_ACTIONS {return 0, false}
 		h.next_ticket += 1
 		ticket = h.next_ticket
-		h.queue[(h.queue_first + h.queued) % MAX_ACTIONS] = {ticket = ticket, section = section, verb = verb, key = key}
+		h.queue[(h.queue_first + h.queued) % MAX_ACTIONS] = {ticket = ticket, section = section, verb = verb, key = key, selection = desktop_observe(h.env.desktop)}
 		h.queued += 1
 	}
 	appservice.signal_notify(&h.signal)
@@ -227,6 +234,7 @@ hub_finish_action :: proc(h: ^Hub, action: Action, code: u8, desktop := Desktop_
 	h.running -= 1
 	if h.desktop_running == action.ticket {h.desktop_running = 0}
 	if h.desktop_input.action.ticket == action.ticket {desktop_input_clear(h)}
+	if h.author_input.action.ticket == action.ticket {author_input_clear(h)}
 	if action.section >= 0 && action.section < MAX_SECTIONS {h.finished[action.section] = action.ticket}
 	// hub_post keeps room for this; the test only matters for a broken caller.
 	if h.outcome_count >= MAX_ACTIONS {return}
@@ -267,6 +275,7 @@ hub_set_visible :: proc(h: ^Hub, visible: bool) {
 Model :: struct {
 	hub:     ^Hub, // lifetime: the hub outlives the model
 	current: [MAX_SECTIONS]^Snapshot,
+	selection: Desktop_Stamp,
 	health:  [MAX_SECTIONS]Health,
 }
 
@@ -284,17 +293,24 @@ nothing_left :: proc(h: ^Hub) -> bool {
 // other data or health than before; every earlier borrow of theirs is over.
 model_take :: proc(m: ^Model) -> (changed: Sections) {
 	h := m.hub
-	if !sync.atomic_load_explicit(&h.fresh, .Acquire) {return {}}
-	old: [MAX_SECTIONS]^Snapshot
+	stamp := desktop_observe(h.env.desktop)
+	selection_changed := stamp != m.selection
+	if !selection_changed && !sync.atomic_load_explicit(&h.fresh, .Acquire) {return {}}
+	m.selection = stamp
+	old, stale: [MAX_SECTIONS]^Snapshot
 	sync.mutex_lock(&h.mutex)
 	for i in 0 ..< h.count {
-		if h.pending[i] != nil {
+		if h.pending[i] != nil && h.pending[i].selection != stamp {
+			stale[i], h.pending[i] = h.pending[i], nil
+		}
+		if h.pending[i] != nil || selection_changed {
 			old[i] = m.current[i]
 			m.current[i] = h.pending[i]
 			h.pending[i] = nil
 			changed += {i}
 		}
-		if i in h.health_dirty && m.health[i] != h.health[i] {
+		if selection_changed {m.health[i] = {}}
+		if i in h.health_dirty && h.read_selection[i] == stamp && m.health[i] != h.health[i] {
 			m.health[i] = h.health[i]
 			changed += {i}
 		}
@@ -305,6 +321,7 @@ model_take :: proc(m: ^Model) -> (changed: Sections) {
 	for snapshot in old {
 		snapshot_free(snapshot, h.allocator)
 	}
+	for snapshot in stale {snapshot_free(snapshot, h.allocator)}
 	return
 }
 

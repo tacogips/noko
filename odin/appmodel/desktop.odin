@@ -49,7 +49,7 @@ Run_Reference :: union {Default_Run, Instance_Run}
 run_reference_valid :: proc(ref: Run_Reference) -> bool {
 	switch r in ref {
 	case Default_Run:
-		return r.number > 0 && r.number <= u64(max(i64))
+		return r.number > 0
 	case Instance_Run:
 		b := r.binding
 		return r.session > 0 && r.session <= u64(max(i64)) && b.root.inode != 0 &&
@@ -109,11 +109,12 @@ Desktop_Stop :: proc(user: rawptr, ticket: u64, key: Desktop_Key) -> Desktop_Out
 
 // Selection serializes Source-side admission with local profile writes.
 // The callback must be short and cannot call Selection again or wait for UI.
-Desktop_Commit :: proc(user: rawptr) -> bool
+Desktop_Commit :: appservice.Desktop_Commit
 Desktop_Runtime :: struct {
 	owner, jobs: rawptr,
 	observe: proc(owner: rawptr) -> Desktop_Stamp, // cached, thread safe, no I/O
 	selection: proc(owner: rawptr, stamp: Desktop_Stamp, user: rawptr, commit: Desktop_Commit) -> bool,
+	change: proc(owner, user: rawptr, change: Desktop_Commit) -> bool,
 	launch: Desktop_Launch,
 	stop: Desktop_Stop,
 }
@@ -145,7 +146,7 @@ hub_post_desktop :: proc(h: ^Hub, section: int, key: Desktop_Key, value: []u8 = 
 		if h.stopped || h.next_ticket == max(u64) ||
 		   h.queued + h.running + h.outcome_count >= h.room ||
 		   (len(input) != 0 && h.desktop_input.data != nil) {return 0, false}
-		action := Action{ticket = h.next_ticket + 1, section = section, verb = key.verb, key = key.target, desktop = key}
+		action := Action{ticket = h.next_ticket + 1, section = section, verb = key.verb, key = key.target, desktop = key, selection = key.stamp}
 		action.value_n = u8(copy(action.value[:], value))
 		if len(input) != 0 {
 			data, err := make([]u8, len(input), h.allocator)

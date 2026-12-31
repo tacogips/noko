@@ -143,6 +143,88 @@ source_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Sig
 	return reader_act((^Reader)(state), action)
 }
 
+// Compose the native wrapper when a desktop owner is present. Reader and
+// Store stay available to the ordinary offscreen and serve-only fixtures.
+native_desktop_source :: proc(source: appmodel.Source) -> appmodel.Source {
+	source := source
+	source.open = desktop_settings_open
+	source.read = desktop_settings_read
+	source.act = desktop_settings_act
+	source.close = desktop_settings_close
+	source.selection_changed = native_selection_changed
+	return source
+}
+
+@(private = "file")
+Desktop_Settings :: struct {
+	reader: ^Reader,
+	runtime: ^appmodel.Desktop_Runtime,
+}
+
+@(private = "file")
+desktop_settings_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
+	r, ok := source_open(env, a)
+	if !ok {return nil, false}
+	settings, err := new(Desktop_Settings, a)
+	if err != nil {
+		source_close(r)
+		return nil, false
+	}
+	settings^ = {(^Reader)(r), env.desktop}
+	return settings, true
+}
+
+@(private = "file")
+desktop_settings_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	return source_read((^Desktop_Settings)(state).reader, full, stop, draft, problem)
+}
+
+@(private = "file")
+desktop_settings_close :: proc(state: rawptr) {
+	settings := (^Desktop_Settings)(state)
+	a := settings.reader.allocator
+	source_close(settings.reader)
+	free(settings, a)
+}
+
+@(private = "file")
+desktop_settings_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Signal) -> u8 {
+	settings := (^Desktop_Settings)(state)
+	r, runtime := settings.reader, settings.runtime
+	if runtime == nil || runtime.change == nil {return reader_act(r, action)}
+	switch action.verb {
+	case VERB_USE, VERB_REMOVE, VERB_CREATE:
+		call := Profile_Action{reader = r, runtime = runtime, action = action, code = u8(Code.Stale)}
+		_ = runtime.change(runtime.owner, &call, profile_action)
+		if appmodel.desktop_observe(runtime) != action.selection {native_selection_changed(settings)}
+		return call.code
+	case:
+		return reader_act(r, action)
+	}
+}
+
+@(private = "file")
+Profile_Action :: struct {reader: ^Reader, runtime: ^appmodel.Desktop_Runtime, action: appmodel.Action, code: u8}
+
+@(private = "file")
+profile_action :: proc(data: rawptr) -> bool {
+	call := (^Profile_Action)(data)
+	if appmodel.desktop_observe(call.runtime) != call.action.selection {return false}
+	call.code = reader_act(call.reader, call.action)
+	return true
+}
+
+// The native composition calls this on the feed thread when the selection
+// generation changes. Keep the profile-create readback and fence counters.
+@(private = "file")
+native_selection_changed :: proc(state: rawptr) {
+	r := (^Desktop_Settings)(state).reader
+	connection_cancel(r.connections, true)
+	r.target = {}
+	r.last.catalog_revision = -1 // force a publication with a fresh reader fence
+}
+
+
 @(private)
 source_close :: proc(state: rawptr) {
 	reader_close((^Reader)(state))

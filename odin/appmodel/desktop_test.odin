@@ -1,3 +1,4 @@
+#+test
 package appmodel
 
 import "core:testing"

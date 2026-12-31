@@ -74,6 +74,10 @@ read_section :: proc(w: ^Worker, h: ^Hub, i: int, signal: ^appservice.Signal) {
 	w.full -= {i}
 	problem: Problem
 	status := source.read(w.states[i], full, signal, &draft, &problem)
+	if desktop_observe(h.env.desktop) != h.worker_selection {
+		snapshot_free(snapshot, h.allocator)
+		return
+	}
 	read_complete(h, i, snapshot, draft, status, problem)
 	#partial switch status {
 	case .More: w.soon += {i}
@@ -103,6 +107,10 @@ read_complete :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft, 
 act_on :: proc(w: ^Worker, h: ^Hub, action: Action, signal: ^appservice.Signal) {
 	code := CODE_UNSUPPORTED
 	i := action.section
+	if h.env.desktop != nil && (action.selection == {} || action.selection != desktop_observe(h.env.desktop)) {
+		hub_finish_action(h, action, CODE_STOPPED, {state = .Stale} if action.desktop != {} else Desktop_Outcome{})
+		return
+	}
 	if action.desktop != {} {
 		out := Desktop_Outcome{state = .Stale}
 		if action.desktop.stamp == desktop_observe(h.env.desktop) {
@@ -130,6 +138,23 @@ hub_run :: proc(data: rawptr, signal: ^appservice.Signal) -> string {
 		w.soon += {i}
 	}
 	for !appservice.signal_stopped(signal) {
+		stamp := desktop_observe(h.env.desktop)
+		if stamp != h.worker_selection {
+			h.worker_selection = stamp
+			for i in 0 ..< h.count {
+				if i in w.open {
+					if reset := h.sources[i].selection_changed; reset != nil {
+						reset(w.states[i])
+					} else {
+						h.sources[i].close(w.states[i])
+						w.states[i] = nil
+						w.open -= {i}
+					}
+				}
+				w.soon += {i}
+				w.full += {i}
+			}
+		}
 		flags := take_flags(h)
 		w.soon += flags.refresh
 		w.full += flags.refresh
@@ -137,10 +162,11 @@ hub_run :: proc(data: rawptr, signal: ^appservice.Signal) -> string {
 			act_on(&w, h, action, signal)
 		} else {
 			section, wait := next_read(&w, h, flags.visible)
-			if section >= 0 && wait <= 0 {
+			if section >= 0 && wait <= 0 && (h.env.desktop == nil || stamp != {}) {
 				read_section(&w, h, section, signal)
 			} else {
 				ms := int((wait + time.Millisecond - 1) / time.Millisecond)
+				if h.env.desktop != nil {ms = max(1, min(50, ms))}
 				appservice.signal_wait(signal, ms)
 				continue
 			}

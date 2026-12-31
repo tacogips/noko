@@ -31,6 +31,7 @@ click :: proc(sh: ^Shell, id: ui.ID, point: ui.Point) {
 }
 
 shell_pointer :: proc(sh: ^Shell, e: window.Pointer) {
+	_ = shell_selection(sh)
 	p, ok := point_of(e.x, e.y)
 	if !ok {return}
 	#partial switch e.kind {
@@ -67,8 +68,9 @@ shell_pointer :: proc(sh: ^Shell, e: window.Pointer) {
 }
 
 shell_scroll :: proc(sh: ^Shell, e: window.Scroll) {
+	_ = shell_selection(sh)
 	p, ok := point_of(e.x, e.y)
-	if !ok || p.x < SIDEBAR {return}
+	if !ok || !shell_current(sh) || p.x < SIDEBAR {return}
 	send_event(sh, sh.active, {kind = .Scroll, point = p, dy = e.dy, precise = e.precise})
 	request_redraw(sh)
 }
@@ -87,6 +89,7 @@ digit_of :: proc "contextless" (code: u16) -> int {
 
 // True when the key was used.
 shell_key :: proc(sh: ^Shell, e: window.Key) -> bool {
+	_ = shell_selection(sh)
 	if e.kind != .Down {return false}
 	command := .Command in e.modifiers && .Control not_in e.modifiers && .Option not_in e.modifiers
 	if command {
@@ -107,6 +110,7 @@ shell_key :: proc(sh: ^Shell, e: window.Key) -> bool {
 			return true
 		}
 	}
+	if !shell_current(sh) {return false}
 	used := send_event(sh, sh.active, {kind = .Key, key = e.key_code, modifiers = e.modifiers, repeat = e.is_repeat})
 	request_redraw(sh)
 	return used

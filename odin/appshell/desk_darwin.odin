@@ -73,6 +73,7 @@ native_desk :: proc() -> Desk {
 		pump = pump,
 		pump_error = pump_error,
 		run = run,
+		choose_file = choose_file,
 		author_folder = author_folder,
 		author_panel = author_panel,
 		config = {title = "Noko", width = 1380, height = 840, activate = true},
@@ -96,12 +97,24 @@ desk_string :: proc(text: string) -> Desk_Obj {
 
 @(private = "file")
 author_folder :: proc(user: rawptr, a: mem.Allocator) -> (string, bool) {
+	return choose_path(false, a)
+}
+
+@(private = "file")
+choose_file :: proc(user: rawptr, purpose: File_Purpose, a: mem.Allocator) -> (string, bool) {
+	if purpose != .Definition && purpose != .Agent_Executable {return "", false}
+	return choose_path(true, a)
+}
+
+@(private = "file")
+choose_path :: proc(file: bool, a: mem.Allocator) -> (string, bool) {
 	pool := NS.AutoreleasePool.alloc()->init()
 	defer pool->drain()
 	panel := intrinsics.objc_send(Desk_Obj, desk_class("NSOpenPanel"), "openPanel")
 	if panel == nil {return "", false}
-	intrinsics.objc_send(nil, panel, "setCanChooseFiles:", bool(false))
-	intrinsics.objc_send(nil, panel, "setCanChooseDirectories:", bool(true))
+	intrinsics.objc_send(nil, panel, "setCanChooseFiles:", file)
+	intrinsics.objc_send(nil, panel, "setCanChooseDirectories:", bool(!file))
+	intrinsics.objc_send(nil, panel, "setResolvesAliases:", bool(false))
 	intrinsics.objc_send(nil, panel, "setAllowsMultipleSelection:", bool(false))
 	intrinsics.objc_send(nil, panel, "setCanCreateDirectories:", bool(false))
 	intrinsics.objc_send(nil, panel, "setTreatsFilePackagesAsDirectories:", bool(false))

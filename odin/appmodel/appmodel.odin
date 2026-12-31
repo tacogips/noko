@@ -53,6 +53,7 @@ Action :: struct {
 	value:   [ACTION_VALUE_MAX]u8,
 	value_n: u8,
 	desktop: Desktop_Key,
+	selection: Desktop_Stamp, // fences ordinary queued mutations as well as desktop actions
 }
 
 // Posts a bounded value with the action under the same queue lock as hub_post.
@@ -69,7 +70,7 @@ hub_post_value :: proc(h: ^Hub, section: int, verb: u8, key: u64, value: []u8) -
 		if used >= h.room || h.queued >= MAX_ACTIONS {return 0, false}
 		h.next_ticket += 1
 		ticket = h.next_ticket
-		action := Action{ticket = ticket, section = section, verb = verb, key = key}
+		action := Action{ticket = ticket, section = section, verb = verb, key = key, selection = desktop_observe(h.env.desktop)}
 		action.value_n = u8(copy(action.value[:], value))
 		h.queue[(h.queue_first + h.queued) % MAX_ACTIONS] = action
 		h.queued += 1
@@ -83,6 +84,7 @@ Outcome :: struct {
 	section: int,
 	code:    u8,
 	desktop: Desktop_Outcome,
+	selection: Desktop_Stamp,
 	key:     u64,
 }
 
@@ -117,6 +119,7 @@ Source :: struct {
 	open:                  proc(env: Env, a: mem.Allocator) -> (state: rawptr, ok: bool),
 	read:                  proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^Draft, problem: ^Problem) -> Read_Status,
 	act:                   proc(state: rawptr, action: Action, stop: ^appservice.Signal) -> (code: u8), // may be nil
+	selection_changed:     proc(state: rawptr), // optional reset in place on profile change
 	desktop_act:           proc(state: rawptr, action: Action, stop: ^appservice.Signal) -> Desktop_Outcome,
 	close:                 proc(state: rawptr),
 	visible_ms, hidden_ms: int, // MIN_PERIOD_MS to MAX_PERIOD_MS
@@ -146,4 +149,5 @@ Snapshot :: struct {
 	data:     rawptr,
 	type:     typeid,
 	revision: u64,
+	selection: Desktop_Stamp,
 }
