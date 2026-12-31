@@ -293,103 +293,6 @@ release_custody_impl :: proc(workspace: ^Workspace, store: ^Directory, e: ^Relea
 }
 
 @(private = "file")
-Release_Source_Node :: struct {
-	held: bool,
-	parent, fd: posix.FD,
-	leaf: [64]u8,
-	mode: u16,
-	node: Install_Node,
-}
-
-@(private = "file")
-release_node_leaf :: proc(node: ^Release_Source_Node) -> cstring {
-	return cstring(raw_data(node.leaf[:]))
-}
-
-@(private = "file")
-release_open_node :: proc(out: ^Release_Source_Node, parent: posix.FD, leaf: cstring, mode: u16,
-                          device: u64, cleanup: ^dd.Error) -> dd.Error {
-	name := string(leaf)
-	if len(name) == 0 || len(name) >= len(out.leaf) do return .Bounds
-	before, found, err := named_install(parent, leaf)
-	if err != .None do return err
-	if !found || !private_install_stat(before, mode, device) do return .Identity
-	flags: posix.O_Flags = {.NOFOLLOW, .CLOEXEC, .NONBLOCK}
-	if mode & TYPE_MASK == DIR_MODE do flags += {.DIRECTORY}
-	fd := posix.openat(parent, leaf, flags)
-	if fd < 0 {
-		why := posix.errno()
-		return .Identity if why == .ENOENT || why == .ELOOP || why == .ENOTDIR else .IO
-	}
-	node, ok := verify_install_node(parent, leaf, fd, mode, device)
-	if !ok || !stable(before, node.stat) {
-		if posix.close(fd) != .OK do cleanup^ = .IO
-		return .Identity
-	}
-	out^ = {held = true, parent = parent, fd = fd, mode = mode, node = node}
-	copy(out.leaf[:], name)
-	return .None
-}
-
-@(private = "file")
-release_node_current :: proc(n: ^Release_Source_Node) -> bool {
-	node, ok := verify_install_node(n.parent, release_node_leaf(n), n.fd, n.mode, identity(n.node.stat).device)
-	return ok && same_node(node, n.node)
-}
-
-@(private = "file")
-release_close_node :: proc(n: ^Release_Source_Node, cleanup: ^dd.Error) {
-	if !n.held do return
-	if posix.close(n.fd) != .OK do cleanup^ = .IO
-	n^ = {}
-}
-
-@(private = "file")
-release_read :: proc(n: ^Release_Source_Node, cap: int, allocator: mem.Allocator) -> ([]u8, dd.Error) {
-	bytes, err := read_node({n.fd, n.node.stat}, cap, allocator)
-	if err != .None do return nil, err
-	if len(bytes) != int(n.node.stat.st_size) {
-		if bytes != nil do delete(bytes, allocator)
-		return nil, .Allocation
-	}
-	if !release_node_current(n) {
-		delete(bytes, allocator)
-		return nil, .Identity
-	}
-	return bytes, .None
-}
-
-@(private = "file")
-release_readback :: proc(node: ^Release_Source_Node, bytes: []u8) -> dd.Error {
-	if node.node.stat.st_size != posix.off_t(len(bytes)) do return .Pin
-	if err := readback(node.fd, bytes); err != .None do return err
-	return .None if release_node_current(node) else .Identity
-}
-
-@(private = "file")
-release_reopen :: proc(original: ^Release_Source_Node, bytes: []u8, cleanup: ^dd.Error) -> dd.Error {
-	reopened: Release_Source_Node
-	err := release_open_node(&reopened, original.parent, release_node_leaf(original), original.mode,
-	                         identity(original.node.stat).device, cleanup)
-	if err != .None do return err
-	if !same_node(original.node, reopened.node) || !release_node_current(original) {
-		err = .Identity
-	} else {
-		err = release_readback(&reopened, bytes)
-	}
-	release_close_node(&reopened, cleanup)
-	return err
-}
-
-@(private = "file")
-Release_Source_Read :: struct {
-	build_box, stage_box, build_record, bundle_record, evidence: Release_Source_Node,
-	images: [dd.Role]Release_Source_Node,
-	app: [dd.BUNDLE_MEMBER_COUNT+1]Release_Source_Node,
-	cleanup: dd.Error,
-}
-
-@(private = "file")
 release_witness_node :: proc(node: Install_Node) -> Release_Source_Node_Witness {
 	// Keep exactly the stat fields used by same_node and the metadata stamp.
 	s := node.stat
@@ -403,10 +306,10 @@ release_witness_node :: proc(node: Install_Node) -> Release_Source_Node_Witness 
 	}
 }
 
-@(private = "file")
+@(private)
 release_capture_continuity :: proc(w: ^Release_Source_Continuity, r: ^Release_Source_Read,
-                                  roots: Release_Baseline_Roots, build: dd.Build_Pin, bundle: dd.Bundle_Pin,
-                                  creation: ^Stage_Creation, evidence: ^[STAGE_METADATA_SIZE]u8) {
+                                   roots: Release_Baseline_Roots, build: dd.Build_Pin, bundle: dd.Bundle_Pin,
+                                   creation: ^Stage_Creation, evidence: ^[STAGE_METADATA_SIZE]u8) {
 	for root, i in roots {
 		w.roots[i].id = root.id
 		copy(w.roots[i].path[:], root.path)
@@ -422,34 +325,32 @@ release_capture_continuity :: proc(w: ^Release_Source_Continuity, r: ^Release_So
 	for &node, i in r.app do w.app[i] = release_witness_node(node.node)
 }
 
-@(private = "file")
-release_close_read :: proc(r: ^Release_Source_Read) {
-	#reverse for &node in r.app do release_close_node(&node, &r.cleanup)
-	for &node in r.images do release_close_node(&node, &r.cleanup)
-	release_close_node(&r.evidence, &r.cleanup)
-	release_close_node(&r.bundle_record, &r.cleanup)
-	release_close_node(&r.build_record, &r.cleanup)
-	release_close_node(&r.stage_box, &r.cleanup)
-	release_close_node(&r.build_box, &r.cleanup)
-}
-
-@(private = "file")
-release_exact_names :: proc(fd: posix.FD, names: []cstring, cleanup: ^dd.Error) -> dd.Error {
-	mask, err := list_install(fd, names, cleanup)
-	if err != .None do return err
-	return .None if mask == member_bit(len(names)) - 1 else .Membership
-}
-
-@(private = "file")
-RELEASE_BUILD_NAMES :: [?]cstring{BUILD_RECORD, "noko", "noko-app", "noko-storage"}
-@(private = "file")
-RELEASE_STAGE_NAMES :: [?]cstring{dd.BUNDLE_NAME, BUNDLE_RECORD}
-
-@(private = "file")
-release_box_names :: proc(r: ^Release_Source_Read) -> dd.Error {
-	build_names, stage_names := RELEASE_BUILD_NAMES, RELEASE_STAGE_NAMES
-	if err := release_exact_names(r.build_box.fd, build_names[:], &r.cleanup); err != .None || r.cleanup != .None do return err
-	return release_exact_names(r.stage_box.fd, stage_names[:], &r.cleanup)
+// Fixed-size capture is one memory unit. Keep the whole witness private
+// until the final return tick accepts it. Capture does no revalidation.
+@(private)
+release_capture_continuity_checked :: proc(w: ^Release_Source_Continuity, r: ^Release_Source_Read,
+                                           roots: Release_Baseline_Roots, build: dd.Build_Pin, bundle: dd.Bundle_Pin,
+                                           creation: ^Stage_Creation, evidence: ^[STAGE_METADATA_SIZE]u8,
+                                           io: ^Read_IO_Check) -> Read_IO_Failure {
+	if !read_io_ready(io, true) do return read_io_failure(io)
+	if w == nil || r == nil || creation == nil || evidence == nil {
+		read_io_primary(io, true, .Invalid)
+	} else {
+		read_io_cleanup(io, true, r.cleanup)
+		if !read_io_ready(io, true) do return read_io_failure(io)
+		for root in roots {
+			if len(root.path) >= PATH_CAP {
+				read_io_primary(io, true, .Bounds)
+				break
+			}
+		}
+	}
+	if read_io_tick(io, true, 1) {
+		pending: Release_Source_Continuity
+		release_capture_continuity(&pending, r, roots, build, bundle, creation, evidence)
+		if read_io_tick(io, true, 0) do w^ = pending
+	}
+	return read_io_failure(io)
 }
 
 @(private = "file")
