@@ -603,7 +603,7 @@ handoff_transport_bound_frozen_rejects_launch_hash_drift :: proc(t: ^testing.T) 
 		entry_buf: [4096]byte
 		hash := link.digest_text(link.digest([]byte{1}))
 		entry := fmt.bprintf(entry_buf[:],
-			`{"model":{"path":%q,"sha256":"%s"},"generator_options":[%q],"negative":[0,0,0,0],"route":"public","lane":"handoff","rows":12,"schema":2,"start":%d}`,
+			`{{"model":{{"path":%q,"sha256":"%s"}},"generator_options":[%q],"negative":[0,0,0,0],"route":"public","lane":"handoff","rows":12,"schema":2,"start":%d}}`,
 			source, string(hash[:]), source, u8(start))
 		f: Fixture_Launch
 		if !make_launch_fixture(t, &f, root, transmute([]byte)word, transmute([]byte)entry,
