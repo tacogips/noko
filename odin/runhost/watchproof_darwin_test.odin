@@ -915,6 +915,44 @@ watchproof_refill_recovery_freezes_dispatched_case :: proc(t: ^testing.T) {
 	_ = wp_replay(t, f)
 }
 
+@(private = "file")
+watchproof_refill_regressed_reserve_freezes_case :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	root := wp_root(t, &buf)
+	if root == "" {return}
+	defer testing.expect(t, os.remove_all(root) == nil)
+	f, err := new(Watchproof_Fixture)
+	if !testing.expect(t, err == nil) {return}
+	defer wp_close(t, f)
+	if !wp_open(t, f, root, 3, 2, 5, true) {return}
+	first, ok := wp_seed_started(t, f)
+	if !ok {return}
+	f.now = 7
+	if !testing.expect_value(t, wp_advance(f, {event = {op = .Reserve}}), Adv.Committed) {return}
+	second := f.keys[2]
+	f.now = 8
+	if !testing.expect_value(t, wp_claim(f, second), Adv.Committed) {return}
+	f.now = 9
+	if !testing.expect_value(t, wp_keyed(f, second, .Start), Adv.Committed) {return}
+	f.now = 10
+	if !testing.expect_value(t, wp_keyed(f, first, .Heartbeat), Adv.Committed) {return}
+	f.now = 2006
+	if !testing.expect_value(t, wp_tick(f, first), Adv.Committed) {return}
+	s := f.s
+	before := s.stamp
+	f.now = 11
+	decision := watch_scheduler_prepare(s, {now_ms = f.now}, {event = {op = .Reserve}})
+	if !testing.expect(t, decision.status == .Prepared && decision.record.event == (rs.Event{op = .Poll}) &&
+	                   decision.record.issued_count == 0 && decision.record.now_ms == 11,
+	                   "scheduler gives clock regression priority over capacity") ||
+	   !testing.expect_value(t, wp_advance(f, {event = {op = .Reserve}}), Adv.Committed) {return}
+	testing.expect(t, s.stamp.revision == before.revision + 1 && s.head.last_ms == 2006 &&
+	                  s.head.terminal.cause == .Timeout && s.head.terminal.uncertain_count == 2 &&
+	                  s.watch.current.budget.issued == 3 && s.watch.current.budget.nudges == 1 &&
+	                  s.watch.current.reader.last.count == 0 && f.keys[3] == {})
+	_ = wp_replay(t, f)
+}
+
 when #config(NOKO_WATCHPROOF_REPLAY, false) {
 	@(test)
 	watchproof_window_join_uses_selected_nudge_room :: proc(t: ^testing.T) {
@@ -946,5 +984,9 @@ when #config(NOKO_WATCHPROOF_REPLAY, false) {
 	@(test)
 	watchproof_refill_recovery_freezes_dispatched :: proc(t: ^testing.T) {
 		watchproof_refill_recovery_freezes_dispatched_case(t)
+	}
+	@(test)
+	watchproof_refill_regressed_reserve_freezes :: proc(t: ^testing.T) {
+		watchproof_refill_regressed_reserve_freezes_case(t)
 	}
 }
