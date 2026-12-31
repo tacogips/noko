@@ -981,3 +981,42 @@ reviewed designs only (`ival80b.log`). They cover the [approval inventory](../..
 [static channel comparisons](desktop-image-channel.md) and
 [first native W measurement](../../tests/desktop_image/work-measure.md).
 They do not activate checked writes, grant authority or close a replay.
+
+## Offline command, approval bindings and Q inventory on 2027-01-01
+
+At `35a90255f` the 18 added files match their independent reviews
+(`ival81q.log`, `ival81b.log`, `ival81c.log`). The Darwin image command
+parses argv before accessing its environment or writing stdout. It
+supports help and denies direct operations without an authenticated
+external owner. Output failures include 16 interrupted writes for the
+same payload, even with progress between interruptions. All eight command
+tests passed at `3652157a9` (`imcmd80b.log`). An independent process
+harness checked 67 invocations of the actual executable, including empty
+dry flags, malformed input, held descriptors 3–6 and broken or missing
+stdout (`icmd81bin.log`, `earlyentry81.log`). It did not attempt a
+live grant, signing, launch of a payload or distribution.
+
+Four private bindings compare Open, Call and Reply, time and Terminal2
+against independent inputs. The isolated checks are `it800b.log`,
+`it801b.log`, `it802.log` and `it803b.log`. Prior failures in the
+Open, terminal reply and slot tests remain in the corresponding initial
+logs. All 295 native tests passed on the combined changes in plain,
+address and thread modes (`imjoin81c.log`, `im81caddress.log`,
+`im81cthread.log`). The overlay, dependency, safety and mode checks
+passed (`icustor81c.log`, `ideps81c.log`, `safety81c.log`,
+`modes81c.log`).
+
+The standalone approval inventory has manifest and row checks, plus
+a test-only independent table for the 13-row Consume example and 208
+single-field controls. All 19 tests passed at `ef3281826`
+(`iqfields81a.log`). The checked command and inventory sources and
+imports were unchanged in the combined tree (`ireuse81.log`).
+The external inventory digest is
+`ff55b75568841e9b64caf5bdfdc4d9bf60015174c1565be794d235453556fdac`.
+After the first comparison reused a working set as its original directory
+listing and failed, the corrected coordinator check preserved the
+original listing. It compared 2,244 pairs of distinct held files across
+both locations, rechecked metadata, streams, exits and cleanup
+(`aqfreeze80.log`, `aqbind81b.log`). Full frame ingestion and actual
+consumer replay remain separate. These comparisons create no authority,
+perform no exchange and cannot close an operator or release gate.
