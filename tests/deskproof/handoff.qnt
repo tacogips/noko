@@ -1,0 +1,440 @@
+// A distinguished desktop slot, one same-target competitor, and one other
+// ticket. Record visibility, durability and socket receipt are separate.
+module handoff {
+  type Binding = { session: int, plan: int, instance: int, grant: int, stamp: int,
+                   access: int, bytes: int, route: int, level: int, consent: bool }
+  type Event = { op: str, arg: str, key: int, input: Binding, result: str }
+  type Slot = { phase: str, child: str, disk: str, durable: str, pending: str,
+                ack: str, visible: bool, committed: bool, offer: int, serial: int,
+                ticket: int, generation: int, nextSession: int, mode: str,
+                frozen: Binding, actual: Binding, reviewed: bool, owner: bool,
+                live: bool, stop: bool, exited: bool, locked: bool, uncertain: bool,
+                blocked: bool, retryable: bool, reaped: bool, orphan: bool, peer: str,
+                reserved: bool, abandoned: bool, mkdir: bool, started: bool,
+                issued: int, winner: str, loss: str, status: str }
+  pure val MAX = 18446744073709551615
+  pure val SERIAL_MAX = 72057594037927935
+  pure val A: Binding = { session: 1, plan: 1, instance: 11, grant: 21, stamp: 1,
+                          access: 1, bytes: 1, route: 1, level: 1, consent: true }
+  pure val B: Binding = A.with("plan", 2).with("instance", 12).with("grant", 22)
+  pure def event(op: str, arg: str, key: int, input: Binding, result: str): Event =
+    { op: op, arg: arg, key: key, input: input, result: result }
+
+  var s: Slot
+  var last: Event
+  pure val initial: Slot = {
+    phase: "Idle", child: "None", disk: "Idle", durable: "Idle", pending: "None",
+    ack: "None", visible: false, committed: false, offer: 0, serial: 0, ticket: 0,
+    generation: 0, nextSession: 1, mode: "Instance", frozen: A, actual: A,
+    reviewed: false, owner: true, live: true, stop: false, exited: false, locked: false,
+    uncertain: false, blocked: false, retryable: false, reaped: false, orphan: false, peer: "None",
+    reserved: false, abandoned: false, mkdir: false, started: false, issued: 0,
+    winner: "None", loss: "None", status: "Idle",
+  }
+  action init = all { s' = initial, last' = event("init", "", 0, A, "Idle") }
+
+  pure def canSend(x: Slot): bool = x.owner and x.live and not(x.stop) and not(x.exited)
+  pure def dispatchInput(b: Binding, fault: str): Binding =
+    if (fault == "rows") b.with("access", 2)
+    else if (fault == "bytes") b.with("bytes", 2)
+    else if (fault == "route") b.with("route", 2)
+    else if (fault == "level") b.with("level", 2)
+    else if (fault == "grant") b.with("grant", 99)
+    else if (fault == "stamp") b.with("stamp", 2)
+    else if (fault == "consent") b.with("consent", false)
+    else b
+
+  action publish(key: int): bool = {
+    val ok = key > s.serial and key <= SERIAL_MAX
+    all {
+      s.phase == "Idle", s.ticket == 0,
+      s' = if (ok) s.with("offer", key).with("serial", key) else s,
+      last' = event("offerPublish", "", key, A, if (ok) "Published" else "Refused"),
+    }
+  }
+
+  action invalidate(key: int): bool = all {
+    key != 0, s.ticket == 0,
+    s' = if (key == s.offer) s.with("offer", 0) else s,
+    last' = event("offerInvalidate", "", key, A, if (key == s.offer) "Invalidated" else "Stale"),
+  }
+
+  action take(key: int): bool = {
+    val ok = key == s.offer and key != 0
+    all {
+      s.serial != 0, s.phase == "Idle",
+      s' = if (ok) s.with("offer", 0).with("ticket", key) else s,
+      last' = event("offerTake", "", key, A, if (ok) "Taken" else "Refused"),
+    }
+  }
+
+  action review(input: Binding, mode: str): bool = all {
+    s.phase == "Idle", s.status == "Idle", s.ticket != 0, not(s.reviewed),
+    s' = s.with("frozen", input).with("actual", input).with("mode", mode).with("reviewed", input.consent),
+    last' = event("review", mode, s.ticket, input, if (input.consent) "Affirmative" else "Refused"),
+  }
+
+  action peer(state: str): bool = all {
+    (s.phase == "Idle" and s.status == "Idle" and s.peer == "None")
+      or (s.phase == "Exited" and s.peer == "Confirmed" and state == "Settled"),
+    s' = s.with("peer", state),
+    last' = event("peer", state, 2, B, state),
+  }
+
+  action launch(key: int, mode: str): bool = {
+    val overlap = Set("Concurrent", "Reload").contains(mode)
+    val compatible = s.peer == "None" or s.peer == "Confirmed" and overlap
+    val result = if (key != s.ticket or key == 0 or not(s.reviewed) or mode != s.mode) "Refused"
+      else if (s.peer == "Full" or not(compatible)) "Busy"
+      else if (s.generation == MAX) "Indeterminate" else "Pending"
+    all {
+      s.phase == "Idle", s.status == "Idle",
+      s' = if (result == "Pending") s.with("phase", "Launch").with("status", "Pending")
+        else if (result == "Indeterminate") s.with("phase", "Blocked").with("status", result).with("blocked", true)
+        else s,
+      last' = event("launch", mode, key, s.frozen, result),
+    }
+  }
+
+  action boundary: bool = all {
+    s.phase == "Idle", s.generation == 0,
+    s' = s.with("generation", MAX),
+    last' = event("generationBoundary", "", 0, A, "Max"),
+  }
+
+  action intent: bool = all {
+    s.phase == "Launch", s.durable == "Idle", canSend(s),
+    s' = s.with("phase", "Active").with("child", "Intent").with("disk", "Intent")
+      .with("durable", "Intent").with("generation", s.generation + 1),
+    last' = event("intent", "", s.ticket, s.frozen, "Intent"),
+  }
+
+  val instanceMode = s.mode == "Instance" or s.mode == "Concurrent"
+
+  action frame(kind: str, key: int): bool = {
+    val prep = kind == "Prepare"
+    val isReserved = kind == "Reserved"
+    val phaseOk = if (prep) instanceMode and s.durable == "Intent" and s.child == "Intent" and canSend(s)
+      else if (isReserved) instanceMode and s.durable == "Prepared" and s.child == "Reserved" and s.owner and s.live
+      else not(instanceMode) and s.durable == "Intent" and s.child == "Intent" and canSend(s)
+    val result = if (key == s.ticket and phaseOk)
+      (if (prep) "Prepared" else if (isReserved) "Confirmed" else "Acknowledged") else "Refused"
+    all {
+      s.phase == "Active", s.pending == "None", not(s.exited),
+      (prep and s.child == "Intent") or (isReserved and s.child == "Reserved") or (kind == "Admitted" and not(instanceMode)),
+      s' = if (result == "Refused") s else s.with("pending", result).with("visible", false),
+      last' = event("frame", kind, key, s.actual, result),
+    }
+  }
+
+  action write(cut: str): bool = {
+    val p = s.pending
+    val before = if (p == "Confirmed") "Prepared" else "Intent"
+    val failure = if (p == "Prepared") "AdmissionInterrupted" else "Indeterminate"
+    all {
+      s.phase == "Active", p != "None", s.durable == before, not(s.exited),
+      if (cut == "rename") not(s.visible) else if (cut == "directorySync") s.visible else true,
+      s' = if (cut == "rename") s.with("disk", p).with("visible", true)
+        else if (cut == "directorySync") s.with("durable", p).with("pending", "None").with("visible", false)
+          .with("committed", p == "Acknowledged").with("status", if (p == "Acknowledged") "Committed" else s.status)
+        else s.with("pending", "None").with("stop", true).with("blocked", p != "Prepared" or s.visible)
+          .with("status", failure),
+      last' = event("persist", cut, s.ticket, s.actual, if (cut == "broken") failure else p),
+    }
+  }
+
+  action queue(kind: str, bypass: bool): bool = {
+    val first = kind == "Prepared_Ack"
+    val received = if (first) s.child == "Intent" else s.child == "Reserved"
+    val exact = if (first) s.durable == "Prepared" else s.durable == "Confirmed"
+    all {
+      s.phase == "Active", instanceMode, received, s.ack == "None", canSend(s),
+      exact or (bypass and s.pending == (if (first) "Prepared" else "Confirmed")),
+      s' = s.with("ack", if (first) "PreparedQueued" else "StartQueued"),
+      last' = event("queue", kind, s.ticket, s.actual, "Queued"),
+    }
+  }
+
+  action flush: bool = {
+    val first = s.ack == "PreparedQueued"
+    all {
+      s.phase == "Active", canSend(s), first or s.ack == "StartQueued",
+      s' = s.with("ack", if (first) "PreparedFlushed" else "StartFlushed")
+        .with("committed", not(first)).with("status", if (first) s.status else "Committed"),
+      last' = event("flush", s.ack, s.ticket, s.actual, "Flushed"),
+    }
+  }
+
+  action receive(key: int): bool = {
+    val first = s.ack == "PreparedFlushed"
+    val ok = key == s.ticket and canSend(s)
+    all {
+      s.phase == "Active", first or s.ack == "StartFlushed",
+      s' = s.with("ack", "None").with("child", if (ok) (if (first) "PreparedReceived" else "StartReceived") else s.child)
+        .with("stop", not(ok) or s.stop),
+      last' = event("receive", s.ack, key, s.actual, if (ok) "Received" else "Refused"),
+    }
+  }
+
+  action reserve: bool = {
+    val exact = s.frozen.session == s.nextSession
+    all {
+      s.phase == "Active", s.child == "PreparedReceived", canSend(s), not(s.reserved),
+      s' = if (exact) s.with("child", "Reserved").with("reserved", true).with("nextSession", s.nextSession + 1)
+        else s.with("stop", true).with("status", "Stale"),
+      last' = event("reserve", "", s.ticket, s.frozen, if (exact) "Reserve" else "Stale"),
+    }
+  }
+
+  action competingReserve: bool = {
+    val peerKey = if (s.ticket == 1) 2 else 1
+    val wins = s.nextSession == s.frozen.session
+    all {
+      s.phase == "Active", s.peer == "Confirmed", s.mode == "Concurrent",
+      s' = if (wins) s.with("nextSession", s.nextSession + 1).with("peer", "Won") else s,
+      last' = event("competingReserve", "", peerKey, s.frozen, if (wins) "Reserve" else "Stale"),
+    }
+  }
+
+  action rejectWrite: bool = all {
+    s.phase == "Active", s.pending != "None",
+    s' = s,
+    last' = event("persist", "wrongPredecessor", s.ticket, s.actual, "Refused"),
+  }
+
+  action start(op: str): bool = {
+    val mkdir = op == "mkdir"
+    all {
+      s.phase == "Active", canSend(s), s.child == (if (mkdir) "StartReceived" else "Directory"),
+      s' = s.with("child", if (mkdir) "Directory" else "Started")
+        .with("mkdir", true).with("started", not(mkdir)),
+      last' = event(op, "", s.ticket, s.frozen, if (mkdir) "Created" else "Start"),
+    }
+  }
+
+  action issue(fault: str, bypass: bool): bool = {
+    val actual = dispatchInput(s.frozen, fault)
+    val ok = s.reviewed and (actual == s.frozen or (bypass and Set("route", "level").contains(fault)))
+    all {
+      s.phase == "Active", canSend(s), s.issued == 0,
+      if (instanceMode) s.started else s.durable == "Acknowledged",
+      s' = if (ok) s.with("issued", 1).with("actual", actual)
+        else s.with("stop", true).with("status", "Refused"),
+      last' = event("issue", fault, s.ticket, actual, if (ok) "Issued" else "Refused"),
+    }
+  }
+
+  action finish(winner: str, key: int): bool = {
+    val ok = key == s.ticket and s.issued == 1 and s.phase == "Active" and s.winner == "None"
+    all {
+      s.issued == 1,
+      s' = if (ok) s.with("winner", winner) else s,
+      last' = event("finish", winner, key, s.actual, if (ok) winner else "Ignored"),
+    }
+  }
+
+  action stop(key: int): bool = {
+    val ok = key == s.ticket and s.winner == "None" and not(s.exited) and not(s.uncertain)
+    all {
+      s.phase == "Active",
+      s' = if (ok) s.with("stop", true).with("status", "Requested") else s,
+      last' = event("stop", "", key, s.actual, if (ok) "Requested" else "Stale"),
+    }
+  }
+
+  action loss(kind: str): bool = {
+    val first = s.ack == "PreparedFlushed" or s.ack == "PreparedQueued"
+    all {
+      s.phase == "Active", not(s.stop),
+      kind != "socket" or (s.ack != "None"),
+      s' = s.with("owner", s.owner and kind != "owner").with("live", s.live and kind != "expiry")
+        .with("stop", true).with("ack", "None")
+        .with("loss", if (kind == "socket") (if (first) "Prepared" else "Start") else kind)
+        .with("status", if (kind == "socket" and first) "AdmissionInterrupted" else "Indeterminate"),
+      last' = event("loss", kind, s.ticket, s.actual, if (first) "PreparedLost" else "Interrupted"),
+    }
+  }
+
+  action exit(proof: str): bool = {
+    val exact = proof == "wait" or proof == "orphan"
+    all {
+      s.phase == "Active", s.pending == "None",
+      s' = s.with("phase", "Exited").with("exited", exact).with("reaped", proof == "wait")
+        .with("orphan", proof == "orphan").with("uncertain", not(exact)).with("stop", true)
+        .with("ack", "None").with("blocked", not(exact) or s.blocked),
+      last' = event("exit", proof, s.ticket, s.actual, if (exact) "Exited" else "Indeterminate"),
+    }
+  }
+
+  action reconcile(evidence: str): bool = {
+    val pinned = evidence == "exact" or evidence == "absent" or evidence == "settled"
+    val intentOnly = s.durable == "Intent" and instanceMode and s.disk == "Intent"
+    val confirmed = s.durable == "Confirmed" and s.disk == "Confirmed"
+    val absence = confirmed and evidence == "absent" and not(s.started) and s.issued == 0
+    val settled = (confirmed or s.durable == "Acknowledged") and evidence == "settled" and s.winner != "None"
+    val recoverable = s.exited and not(s.uncertain) and (not(s.blocked) or s.retryable)
+    val ok = recoverable and pinned and (intentOnly or settled or absence)
+    val result = if (ok) (if (settled) s.winner else "Refused") else "Indeterminate"
+    all {
+      s.phase == "Exited",
+      s' = s.with("phase", if (ok) "Reconciled" else "Exited").with("locked", pinned and s.exited)
+        .with("abandoned", ok and absence and s.reserved).with("blocked", not(ok))
+        .with("retryable", recoverable and evidence == "busy").with("status", result),
+      last' = event("reconcile", evidence, s.ticket, s.actual, result),
+    }
+  }
+
+  action retire: bool = all {
+    s.phase == "Reconciled", s.locked, s.exited,
+    s' = s.with("phase", "Retired").with("disk", "Idle").with("durable", "Idle").with("ack", "None"),
+    last' = event("retire", "", s.ticket, s.frozen, "Idle"),
+  }
+
+  action signal: bool = {
+    val ok = s.phase == "Active" and s.stop and not(s.uncertain) and not(s.exited)
+    all {
+      s.stop,
+      s' = s,
+      last' = event("signal", "", s.ticket, s.actual, if (ok) "Signalled" else "Suppressed"),
+    }
+  }
+
+  action step = any {
+    publish(1), publish(2), publish(SERIAL_MAX), publish(SERIAL_MAX + 1),
+    invalidate(1), invalidate(2), take(1), take(2), take(SERIAL_MAX), boundary,
+    review(A, "Instance"), review(B, "Concurrent"), review(B, "Reload"), review(A, "Catalog"),
+    review(A.with("consent", false), "Instance"),
+    {
+      nondet p = Set("Full", "Confirmed", "Prepared", "AckPending", "Blocked", "Settled").oneOf()
+      peer(p)
+    },
+    launch(s.ticket, s.mode), launch(0, s.mode), intent,
+    frame("Prepare", s.ticket), frame("Reserved", s.ticket), frame("Admitted", s.ticket),
+    frame("Prepare", 0), frame("Reserved", 0),
+    write("rename"), write("directorySync"), write("broken"), rejectWrite,
+    queue("Prepared_Ack", false), queue("Start_Ack", false), flush, receive(s.ticket), receive(0), receive(if (s.ticket == 1) 2 else 1), reserve, competingReserve,
+    start("mkdir"), start("start"),
+    {
+      nondet f = Set("exact", "rows", "bytes", "route", "level", "grant", "stamp", "consent").oneOf()
+      issue(f, false)
+    },
+    finish("Completed", s.ticket), finish("Cancelled", s.ticket), finish("Failed", 0),
+    stop(s.ticket), stop(0), loss("socket"), loss("owner"), loss("expiry"),
+    exit("wait"), exit("orphan"), exit("uncertain"),
+    {
+      nondet proof = Set("exact", "absent", "settled", "damaged", "busy", "wrongBirth", "wrongPin").oneOf()
+      reconcile(proof)
+    },
+    retire, signal,
+    all { s.phase == "Retired" or s.phase == "Blocked", s' = s, last' = last },
+  }
+
+  action skipPrepared = any { step, queue("Prepared_Ack", true) }
+  action skipConfirmed = any { step, queue("Start_Ack", true) }
+  action replaceRoute = any { step, issue("route", true) }
+  action replaceLevel = any { step, issue("level", true) }
+
+  val safe = and {
+    s.issued >= 0 and s.issued <= 1,
+    s.issued > 0 implies (s.actual == s.frozen and s.reviewed and (not(instanceMode) or s.started)),
+    s.reserved implies s.nextSession == s.frozen.session + 1,
+    s.peer == "Won" implies (not(s.reserved) and s.nextSession == s.frozen.session + 1),
+    s.mkdir implies s.reserved,
+    s.started implies s.mkdir,
+    Set("PreparedQueued", "PreparedFlushed").contains(s.ack) implies s.durable == "Prepared",
+    Set("StartQueued", "StartFlushed").contains(s.ack) implies s.durable == "Confirmed",
+    (last.op == "queue" or last.op == "flush") implies canSend(s),
+    s.durable == "Confirmed" implies s.reserved,
+    s.winner != "None" implies s.issued == 1,
+    not(s.reaped and s.orphan),
+    s.phase == "Retired" implies (s.exited and s.locked and not(s.blocked) and s.generation != 0),
+    s.abandoned implies (s.reserved and s.exited and s.locked and not(s.started) and s.issued == 0),
+    s.uncertain implies (s.blocked and not(s.retryable) and last.result != "Signalled"),
+    s.retryable implies (s.blocked and s.exited and not(s.locked)),
+    s.generation <= MAX,
+  }
+
+  val noPreparedLoss = not(s.loss == "Prepared" and s.blocked and not(s.reserved) and s.peer == "Settled")
+  val noStartLoss = not(s.loss == "Start" and s.abandoned and s.phase == "Retired" and s.durable == "Idle")
+  val noBlocked = not(s.uncertain and s.blocked and last.result == "Suppressed")
+
+  action taken = init.then(publish(1)).then(take(1))
+  action liveInstance = taken.then(review(A, "Instance")).then(launch(1, "Instance")).then(intent)
+  action prepared = liveInstance.then(frame("Prepare", 1)).then(write("rename")).then(write("directorySync"))
+  action reserved = prepared.then(queue("Prepared_Ack", false)).then(flush).then(receive(1)).then(reserve)
+  action confirmed = reserved.then(frame("Reserved", 1)).then(write("rename")).then(write("directorySync"))
+  action started = confirmed.then(queue("Start_Ack", false)).then(flush)
+    .expect(s.committed and not(s.mkdir)).then(receive(1)).then(start("mkdir")).then(start("start"))
+  run round_trip_run = started.then(issue("exact", false)).then(stop(1)).then(finish("Completed", 1))
+    .then(finish("Cancelled", 1)).expect(last.result == "Ignored" and s.winner == "Completed")
+    .then(stop(1)).expect(last.result == "Stale" and s.issued == 1)
+    .then(exit("wait")).then(reconcile("settled")).then(retire).expect(safe and s.reaped and s.issued == 1)
+  run prepared_loss_run = taken.then(peer("Confirmed")).then(review(B, "Concurrent"))
+    .then(launch(1, "Concurrent")).then(intent).then(frame("Prepare", 1)).then(write("rename"))
+    .then(write("directorySync")).then(queue("Prepared_Ack", false)).then(flush).then(loss("socket"))
+    .then(exit("wait")).then(reconcile("exact")).then(peer("Settled")).expect(safe and not(noPreparedLoss))
+  run competing_reserve_run = taken.then(peer("Confirmed")).then(review(B, "Concurrent"))
+    .then(launch(1, "Concurrent")).then(intent).then(frame("Prepare", 1)).then(rejectWrite)
+    .expect(last.result == "Refused" and s.durable == "Intent")
+    .then(write("rename")).then(write("directorySync")).then(queue("Prepared_Ack", false))
+    .then(flush).then(receive(1)).then(competingReserve).expect(last.result == "Reserve")
+    .then(reserve).expect(safe and last.result == "Stale" and not(s.reserved) and s.issued == 0)
+  run start_loss_run = confirmed.then(queue("Start_Ack", false)).then(flush).then(loss("socket"))
+    .then(exit("wait")).then(reconcile("absent")).then(retire)
+    .expect(safe and not(noStartLoss) and s.generation == 1 and s.nextSession == 2 and not(s.mkdir))
+  run uncertain_run = confirmed.then(exit("uncertain")).then(reconcile("absent")).then(signal)
+    .expect(safe and not(noBlocked))
+  run stopped_buffer_run = reserved.then(stop(1)).then(frame("Reserved", 1)).then(write("rename"))
+    .then(write("directorySync")).expect(safe and s.durable == "Confirmed" and s.ack == "None")
+    .then(exit("wait")).then(reconcile("absent")).then(retire).expect(safe and s.abandoned)
+  run intent_only_run = liveInstance.then(exit("orphan")).then(reconcile("exact")).then(retire)
+    .expect(safe and s.orphan and not(s.reaped) and s.status == "Refused")
+  run broken_prepare_run = liveInstance.then(frame("Prepare", 1)).then(write("broken"))
+    .expect(safe and s.status == "AdmissionInterrupted")
+  run broken_reserved_run = reserved.then(frame("Reserved", 1)).then(write("rename")).then(write("broken"))
+    .expect(safe and s.disk == "Confirmed" and s.durable == "Prepared" and s.status == "Indeterminate")
+  run prepared_rename_cut_run = liveInstance.then(frame("Prepare", 1)).then(write("rename"))
+    .expect(safe and s.disk == "Prepared" and s.durable == "Intent" and s.ack == "None")
+    .then(write("directorySync")).then(queue("Prepared_Ack", false)).expect(safe and s.ack == "PreparedQueued")
+  run confirmed_rename_cut_run = reserved.then(frame("Reserved", 1)).then(write("rename"))
+    .expect(safe and s.disk == "Confirmed" and s.durable == "Prepared" and s.ack == "None")
+    .then(write("directorySync")).then(queue("Start_Ack", false)).expect(safe and s.ack == "StartQueued")
+  run owner_loss_run = confirmed.then(queue("Start_Ack", false)).then(flush).then(loss("owner"))
+    .then(exit("wait")).then(reconcile("absent")).then(retire).expect(safe and s.issued == 0)
+  run expiry_run = confirmed.then(queue("Start_Ack", false)).then(flush).then(loss("expiry"))
+    .expect(safe and not(s.live) and not(s.mkdir))
+  run stale_receipt_run = confirmed.then(queue("Start_Ack", false)).then(flush).then(receive(2))
+    .expect(safe and last.result == "Refused" and not(s.mkdir))
+  run offer_run = init.then(publish(1)).then(publish(2)).then(invalidate(1)).expect(s.offer == 2)
+    .then(take(2)).then(take(2)).expect(last.result == "Refused").then(review(A, "Instance"))
+    .then(launch(1, "Instance")).expect(last.result == "Refused").then(launch(2, "Instance"))
+    .then(intent).then(stop(1)).expect(last.result == "Stale").then(stop(2)).expect(safe and last.result == "Requested")
+  run full_run = taken.then(peer("Full")).then(review(B, "Concurrent")).then(launch(1, "Concurrent"))
+    .expect(safe and last.result == "Busy")
+  run peer_ack_run = taken.then(peer("AckPending")).then(review(B, "Concurrent")).then(launch(1, "Concurrent"))
+    .expect(safe and last.result == "Busy")
+  run generation_run = taken.then(boundary).then(review(A, "Instance")).then(launch(1, "Instance"))
+    .expect(safe and s.blocked and s.status == "Indeterminate")
+  run serial_run = init.then(publish(SERIAL_MAX)).then(publish(SERIAL_MAX + 1))
+    .expect(safe and s.offer == SERIAL_MAX and last.result == "Refused")
+  run reload_run = taken.then(peer("Confirmed")).then(review(B, "Reload")).then(launch(1, "Reload"))
+    .then(intent).then(frame("Admitted", 1)).then(write("rename")).then(write("directorySync"))
+    .then(issue("exact", false)).then(finish("Completed", 1)).then(exit("wait")).then(reconcile("settled")).then(retire)
+    .expect(safe and not(s.reserved) and not(s.mkdir))
+  run catalog_run = taken.then(review(A, "Catalog")).then(launch(1, "Catalog"))
+    .then(intent).then(frame("Admitted", 1)).then(write("rename")).then(write("directorySync"))
+    .expect(safe and s.committed and s.durable == "Acknowledged" and s.ack == "None")
+  run wrong_birth_run = confirmed.then(exit("orphan")).then(reconcile("wrongBirth")).expect(safe and s.blocked)
+  run wrong_pin_run = confirmed.then(exit("orphan")).then(reconcile("wrongPin")).expect(safe and s.blocked)
+  run damaged_run = confirmed.then(exit("orphan")).then(reconcile("damaged")).expect(safe and s.blocked)
+  run busy_lifetime_run = confirmed.then(exit("orphan")).then(reconcile("busy"))
+    .expect(safe and s.blocked and not(s.locked)).then(reconcile("absent")).then(retire)
+    .expect(safe and s.abandoned and s.orphan)
+  run rows_run = started.then(issue("rows", false)).expect(safe and s.issued == 0)
+  run bytes_run = started.then(issue("bytes", false)).expect(safe and s.issued == 0)
+  run route_run = started.then(issue("route", false)).expect(safe and s.issued == 0)
+  run level_run = started.then(issue("level", false)).expect(safe and s.issued == 0)
+  run grant_run = started.then(issue("grant", false)).expect(safe and s.issued == 0)
+  run stamp_run = started.then(issue("stamp", false)).expect(safe and s.issued == 0)
+  run consent_run = started.then(issue("consent", false)).expect(safe and s.issued == 0)
+}
