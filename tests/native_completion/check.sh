@@ -36,7 +36,8 @@ odin build odin/cmd/noko -vet -vet-packages:main,runhost,flowrun -o:"$check_tool
 python3 -B tests/gather_service/check.py "$cli" "$out/gather/noko" "$run/gather"
 
 odin build odin/runhost/tests/driver -vet -vet-packages:main,runhost,flowplan,recovery,flowrun,runstore -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -define:RUNHOST_DRIVER=true -out:"$out/watch"
-python3 -B tests/attempt_watch/native.py "$cli" "$out/watch" "$run/watch"
+odin build odin/cmd/noko -vet -vet-packages:main,runhost,flowrun,adapter -o:"$check_tool" -define:NOKO_USAGE_CLOSE_FAULT=true -out:"$out/close-fault"
+python3 -B tests/attempt_watch/native.py "$cli" "$out/watch" "$run/watch" --close-fault-cli "$out/close-fault"
 
 odin build tests/catalog_lifecycle/native_work -vet -vet-nil-deref -vet-atomic-access -vet-uninitialized -o:"$check_tool" -define:NOKO_CATALOG_DURABILITY_PROBE=true -out:"$out/work/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,catalog,taskcommand,workhost -o:"$check_tool" -define:NOKO_CATALOG_DURABILITY_PROBE=true -out:"$out/work/noko"

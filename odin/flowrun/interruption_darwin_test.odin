@@ -67,7 +67,7 @@ joined_watch_interruption_checks_the_real_pool_worker_and_retired_identity :: pr
 	sibling := eff.ticket
 	sibling.item += 1
 	retired_token: u64
-	for watched in [2]bool{true, false} {
+	for watched in ([2]bool{true, false}) {
 		epoch: u64 = 8 if watched else 0
 		control := hooks if watched else Codex_Steer{}
 		job, ok := effect_pool_begin_evidence(pool, eff, &g, start, events, 10000, control, epoch)
