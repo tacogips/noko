@@ -25,7 +25,7 @@ when NOKO_INBOXPROOF {
 		custody: ^rh.Inbound_Custody,
 		binding: rh.Inbound_Binding,
 		effect: rh.Inbound_Effect,
-		current, write, wrote, stale, authorized, fault: bool,
+		current, write, wrote, stale, authorized, fault, park: bool,
 		checks: int,
 		callbacks: i64,
 		observation: rh.Inbound_Observation,
@@ -51,7 +51,7 @@ when NOKO_INBOXPROOF {
 		if s.checks == 3 {
 			s.authorized = inboxproof_reply_check_fence(&s.r.probe, false)
 			s.fault = !s.authorized
-			inboxproof_reply_pause(s, .Fenced)
+			if s.park do inboxproof_reply_pause(s, .Fenced)
 			if !s.authorized do return false
 		}
 		if !s.current do return false
@@ -94,12 +94,12 @@ when NOKO_INBOXPROOF {
 			ticket.generation == 1 && ticket.binding == s.binding && ticket.text == s.effect.text &&
 			inboxproof_reply_check_fence(&s.r.probe, false) && inboxproof_reply_send_projection(s, ticket.binding)
 		s.fault = !s.authorized
-		inboxproof_reply_pause(s, .Entered)
-		if s.write && s.authorized {
+		if s.park do inboxproof_reply_pause(s, .Entered)
+		if s.write {
 			s.wrote = inboxproof_reply_post(s.r.cfg.root_fd, ticket.session)
-			s.fault = !s.wrote
+			s.fault = s.fault || !s.wrote
 		}
-		inboxproof_reply_pause(s, .Transport)
+		if s.park do inboxproof_reply_pause(s, .Transport)
 		completion := rh.Inbound_Completion{ticket.session, ticket.attempt, ticket.generation, s.observation}
 		if s.stale do completion.generation += 1
 		return completion
@@ -168,7 +168,7 @@ when NOKO_INBOXPROOF {
 		return inboxproof_reply_unhold(r) && ok && s.status == .Busy && !s.fault
 	}
 
-	@(private = "file")
+	@(private)
 	inboxproof_reply_parse_steps :: proc(count: int, r: ^Inboxproof_Reply_Replay) -> task.Inbound_Parse {
 		wire := evs.writer(r.a, task.INBOUND_MAX_SOURCE_BYTES)
 		evs.put(&wire, `{"id":"chat-test","nodes":[{"id":"data","kind":"plugin","pluginId":"noko/json-compose","version":"1","config":{"payload":{"enabled":true}}},{"id":"reply","kind":"plugin","pluginId":"noko/chat-reply-worker","version":"1","config":{"textTemplate":"synthetic reply"}}],"steps":[`)
@@ -188,39 +188,65 @@ when NOKO_INBOXPROOF {
 		boundary := inboxproof_reply_parse_steps(task.INBOUND_MAX_STEPS, r)
 		rejected := inboxproof_reply_parse_steps(task.INBOUND_MAX_STEPS+1, r)
 		if boundary != .Worker || rejected != .Invalid do return {}, false
-		return {inboxproof_reply_cli_status(.Denied), id}, true
+		return {"Stopped", id}, true
 	}
 
 	@(private)
-	inboxproof_reply_start_send :: proc(r: ^Inboxproof_Reply_Replay, custody: ^rh.Inbound_Custody, input: string, old: bool) -> bool {
-		s := &r.send
-		s.r, s.custody, s.binding = r, custody, r.b
-		s.checks, s.fault, s.current, s.write, s.wrote, s.stale = 0, false, input != "Stale", false, false, false
-		s.effect = {"reply", "reply", r.b.input, "synthetic reply"}
+	inboxproof_reply_padded_value :: proc(size: int, r: ^Inboxproof_Reply_Replay) -> (string, bool) {
+		prefix :: `{"padding":"`
+		suffix :: `"}`
+		value, err := make([]u8, size, r.a)
+		if err != nil do return "", false
+		copy(value, prefix)
+		for &byte in value[len(prefix):len(value)-len(suffix)] do byte = 'x'
+		copy(value[len(value)-len(suffix):], suffix)
+		return string(value), true
+	}
+
+	@(private)
+	inboxproof_reply_effect :: proc(r: ^Inboxproof_Reply_Replay, input: string) -> (out: rh.Inbound_Effect, ok: bool) {
+		effect := rh.Inbound_Effect{r.b.worker_step, r.b.worker_node, r.b.input, "synthetic reply"}
 		switch input {
 		case "TextOver":
-			text, err := strings.repeat("x", 4097, r.a)
-			if err != nil do return false
-			s.effect.text = text
+			text, err := strings.repeat("€", 1365, r.a)
+			if err != nil do return {}, false
+			whole, alloc_err := strings.concatenate({text, "xx"}, r.a)
+			if alloc_err != nil do return {}, false
+			effect.text = whole
 		case "ValueOver":
-			value, err := strings.repeat("x", rh.INBOUND_VALUE_LIMIT + 1, r.a)
-			if err != nil do return false
-			s.effect.input = value
+			effect.input = inboxproof_reply_padded_value(rh.INBOUND_VALUE_LIMIT + 1, r) or_return
 		case "DiscordOver":
-			text, err := strings.repeat("x", 2001, r.a)
-			if err != nil do return false
-			s.effect.text = text
-			if s.binding.platform != .Discord do return false
+			text, err := strings.repeat("é", 2001, r.a)
+			if err != nil do return {}, false
+			effect.text = text
+			if r.b.platform != .Discord do return {}, false
 		}
-		if old && !inboxproof_reply_hold(r, false) do return false
+		return effect, true
+	}
+
+	@(private)
+	inboxproof_reply_repeat_send :: proc(r: ^Inboxproof_Reply_Replay, custody: ^rh.Inbound_Custody,
+		input: string) -> (status: rh.Inbound_Status, ok: bool) {
+		effect := inboxproof_reply_effect(r, input) or_return
+		s := Inboxproof_Reply_Send{r = r, custody = custody, binding = r.b, effect = effect,
+			current = input != "Stale", write = true, observation = .Confirmed}
+		actual := rh.inbound_send(custody, s.binding, effect,
+			{&s, inboxproof_reply_send_current, inboxproof_reply_send_once, inboxproof_reply_send_clock}, r.at)
+		r.send.callbacks += s.callbacks
+		return actual, s.callbacks == 0 && !s.wrote && !s.fault
+	}
+
+	@(private)
+	inboxproof_reply_start_send :: proc(r: ^Inboxproof_Reply_Replay, custody: ^rh.Inbound_Custody,
+		effect: rh.Inbound_Effect, current: bool) -> bool {
+		s := &r.send
+		s^ = {r = r, custody = custody, binding = r.b, effect = effect,
+			current = current, park = true, callbacks = s.callbacks}
 		// lifetime: r owns the stable send field and joins the worker before
 		// closing any stores or destroying the trace fixture.
 		s.worker = thread.create_and_start_with_poly_data(s, inboxproof_reply_send_worker)
-		if s.worker == nil {
-			_ = inboxproof_reply_unhold(r)
-			return false
-		}
+		if s.worker == nil do return false
 		inboxproof_reply_send_wait(s)
-		return inboxproof_reply_unhold(r) && !s.fault
+		return !s.fault
 	}
 }

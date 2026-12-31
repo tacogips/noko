@@ -30,7 +30,7 @@ when NOKO_INBOXPROOF {
 	@(private = "file")
 	inboxproof_reply_new_reader :: proc(r: ^Inboxproof_Reply_Replay, reader: ^Ees_Reader, host: ^Ees_Sources, a: mem.Allocator) -> bool {
 		reader.binding, reader.mode = r.reader.binding, .Remote
-		reader.store = {lock = -1, binding = r.binding, remote = true, operation = .Telegram_Updates}
+		reader.store = {lock = -1, binding = r.binding, remote = true, operation = r.reader.store.operation}
 		reader.remote.seen_dir = -1
 		host.dir, host.config, host.read_only, host.allocator = r.server.sources.dir, &r.cfg, true, a
 		return ees_checkpoint_open(host, reader, a)
@@ -110,7 +110,7 @@ when NOKO_INBOXPROOF {
 		return id, true
 	}
 
-	@(private = "file")
+	@(private)
 	inboxproof_reply_observe_log :: proc(r: ^Inboxproof_Reply_Replay, image: ^Inboxproof_Reply_Actual, a: mem.Allocator) -> bool {
 		guard: Ees_Guard
 		_ = ees_guard_init(&guard, a)
@@ -192,6 +192,42 @@ when NOKO_INBOXPROOF {
 		image.terminal_snapshot = inboxproof_sql_int(stmt, 8) == 1
 		image.other_receipt = inboxproof_sql_int(stmt, 9) == 1
 		return inboxproof_sql_step(stmt) == 101
+	}
+
+	// Compare the exact stored binding, journal and history across refusals
+	// and prune. The caller keeps the independent probe connection open.
+	@(private)
+	inboxproof_reply_journal_image :: proc(r: ^Inboxproof_Reply_Replay, include_slots := true) -> (digest: evs.Digest, ok: bool) {
+		id := rh.inbound_session_id(&r.admitted) if r.admitted != {} else ""
+		sql, err := strings.clone_to_cstring(fmt.tprintf(`
+			WITH target(id) AS (VALUES ('%s'))
+			SELECT json_array(
+				CASE WHEN %d THEN (SELECT json_group_array(json_array(origin,workflow,receipt))
+					FROM (SELECT * FROM workflow_inbound_receipts ORDER BY origin,workflow,receipt)) END,
+				CASE WHEN %d THEN (SELECT json_group_array(json_array(outcome,session_id,created_at,terminal_at,delivered_at))
+					FROM (SELECT * FROM workflow_inbound_receipt_state ORDER BY origin,workflow,receipt)) END,
+				(SELECT json_array(binding,source,input,witness) FROM workflow_inbound_bindings, target WHERE session_id=id),
+				(SELECT json_array(phase,generation,owner,execution_id) FROM workflow_session_claims, target WHERE session_id=id),
+				(SELECT json_array(result,attempt,generation,ordinal,step,node,text,input,output,issued_at)
+					FROM workflow_inbound_attempts, target WHERE session_id=id),
+				(SELECT json_array(attempt_id,owner,settled) FROM workflow_attempt_proofs, target WHERE session_id=id),
+				(SELECT header_json FROM workflow_runtime_snapshots, target WHERE session_id=id),
+				(SELECT json_group_array(json_array(ordinal,payload_sha256)) FROM
+					(SELECT ordinal,payload_sha256 FROM workflow_runtime_executions, target WHERE session_id=id ORDER BY ordinal)),
+				(SELECT json_group_array(json_array(sha256,CAST(payload AS TEXT))) FROM
+					(SELECT sha256,payload FROM workflow_runtime_payloads, target WHERE root_session_id=id ORDER BY sha256)))
+			`, id, int(include_slots), int(include_slots)), r.a)
+		if err != nil do return
+		stmt: rawptr
+		if inboxproof_sql_prepare(r.probe.db, sql, -1, &stmt, nil) != 0 do return
+		read := inboxproof_sql_step(stmt) == 100
+		if read {
+			text := cstring(inboxproof_sql_text(stmt, 0))
+			read = text != nil
+			if read do digest = evs.digest_bytes(transmute([]u8)string(text))
+			read = inboxproof_sql_step(stmt) == 101 && read
+		}
+		return digest, inboxproof_sql_finalize(stmt) == 0 && read
 	}
 
 	@(private = "file")
