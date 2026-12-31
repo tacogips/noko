@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -330,6 +331,51 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(self.invoke("test"), 0)
         self.assertEqual(self.script, [])
 
+    def test_public_direct_search_does_not_relaunch_under_another_alias(self):
+        model = self.root / "M.qnt"
+        commands = []
+
+        def run(argv, seconds, log, **options):
+            commands.append((argv, seconds))
+            log.write_text("native search exceeded its limit\n")
+            return 124
+
+        arguments = ["quint", "verify", str(model), "--invariant", "safe"]
+        with contextlib.chdir(self.root), patch.object(formal, "run", run), \
+                patch.object(formal, "ensure_ready", lambda _: None), \
+                patch.object(formal, "report", lambda row, **_: row["exit"]):
+            self.assertEqual(formal.main([".raven/raven", *arguments]), 124)
+            with patch.dict(os.environ, RAVEN_VERIFY_FRESH="1"):
+                self.assertEqual(formal.main(["bin/raven", *arguments]), 124)
+        self.assertEqual(commands, [([str(self.raven), *arguments], 180)])
+
+    def test_public_direct_trace_producer_preserves_the_template_and_restores_bytes(self):
+        model = self.root / "M.qnt"
+        folder = self.root / "traces"
+        folder.mkdir()
+        template = folder / "seed-{seq}.itf.json"
+        commands = []
+
+        def run(argv, seconds, log, **options):
+            self.assertEqual(argv[:-1], ["quint", "run", str(model), "--backend", "rust",
+                                         "--n-traces=1", "--seed=17", "--out-itf"])
+            commands.append(argv)
+            Path(argv[-1].replace("{seq}", "0")).write_bytes(b'{"states": []}\n')
+            log.write_text("simulation transcript\n")
+            return 0
+
+        arguments = ["quint", "run", str(model), "--backend", "rust", "--n-traces=1",
+                     "--seed=17", "--out-itf", str(template)]
+        with contextlib.chdir(self.root), patch.object(formal, "run", run), \
+                patch.object(formal, "report", lambda row, **_: row["exit"]):
+            self.assertEqual(formal.main(arguments), 0)
+            product = folder / "seed-0.itf.json"
+            self.assertEqual(product.read_bytes(), b'{"states": []}\n')
+            product.unlink()
+            self.assertEqual(formal.main(arguments), 0)
+            self.assertEqual(product.read_bytes(), b'{"states": []}\n')
+        self.assertEqual(len(commands), 1)
+
     def test_reversed_overlapping_gates_in_private_homes(self):
         for root in (self.root / "first", self.root / "second"):
             root.mkdir()
@@ -449,6 +495,30 @@ class CallSiteTests(unittest.TestCase):
         for name, task in table.items():
             if name != "test":
                 self.assertNotIn("formal.py group test\n", task.get("run", ""))
+
+    def test_direct_mode_helpers_match_in_checked_release_and_invalid_modes(self):
+        import check_modes
+
+        script = '. scripts/check-modes.sh; printf "%s|%s|%s" "$check_modes" "-o:$check_tool" "$check_plain"'
+        for value, expected in (
+                (None, "none|-o:none|-o:none"), ("", "none|-o:none|-o:none"),
+                ("1", "none speed|-o:speed|"), ("speed", None)):
+            environment = dict(os.environ)
+            environment.pop("ODIN_CHECK_RELEASE", None)
+            if value is not None:
+                environment["ODIN_CHECK_RELEASE"] = value
+            with self.subTest(value=value), patch.dict(os.environ, environment, clear=True):
+                shell = subprocess.run(["/bin/sh", "-c", script], cwd=formal.ROOT, capture_output=True,
+                                       text=True, check=False, env=environment)
+                if expected is None:
+                    self.assertEqual(shell.returncode, 2)
+                    with self.assertRaises(SystemExit):
+                        check_modes.tool()
+                else:
+                    self.assertEqual(shell.returncode, 0, shell.stderr)
+                    self.assertEqual(shell.stdout, expected)
+                    modes = " ".join(check_modes.select(("none", "speed")))
+                    self.assertEqual("|".join((modes, check_modes.tool(), " ".join(check_modes.plain()))), expected)
 
     def test_scoped_requests_at_their_own_call_sites(self):
         table = tomllib.loads((formal.ROOT / "mise.toml").read_text())["tasks"]
