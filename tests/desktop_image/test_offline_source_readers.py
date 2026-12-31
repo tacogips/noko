@@ -1,9 +1,13 @@
 """Synthetic byte and filesystem fixtures for the independent source reader."""
 
+from contextlib import ExitStack
+import ctypes
 from dataclasses import replace
+import errno
 from hashlib import sha256
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import sys
@@ -21,6 +25,7 @@ REVISION = b"0123456789abcdef0123456789abcdef01234567"
 SOKO = b"2596ef557673c1391ce557dfe8f5ee01d1c991be"
 LEAVES = ("noko-app", "noko", "noko-storage")
 CREATION_MAGIC = b"NOKO-STAGE-METADATA\0\x01"
+PROVENANCE_NAME = b"com.apple.provenance"
 
 # Literal fixture schema, independent of the observer's declarations.
 STAGE_ROWS = (
@@ -177,8 +182,79 @@ class SyntheticMetadata:
         return self.values.get((st.st_dev & 0xffffffff, st.st_ino))
 
 
-class OfflineSourceReaderTests(unittest.TestCase):
-    def setUp(self):
+class DarwinCreationMetadata:
+    """Fixture-owner measurement taken before any node contents or mode changes."""
+
+    def __init__(self, test):
+        self.test = test
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.list_names = libc.flistxattr
+        self.list_names.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        self.list_names.restype = ctypes.c_ssize_t
+        self.get_value = libc.fgetxattr
+        self.get_value.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p,
+                                   ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int)
+        self.get_value.restype = ctypes.c_ssize_t
+        self.get_acl = libc.acl_get_fd_np
+        self.get_acl.argtypes = (ctypes.c_int, ctypes.c_int)
+        self.get_acl.restype = ctypes.c_void_p
+        self.get_entry = libc.acl_get_entry
+        self.get_entry.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        self.free_acl = libc.acl_free
+        self.free_acl.argtypes = (ctypes.c_void_p,)
+
+    def assert_no_acl(self, fd):
+        acl = self.get_acl(fd, 0x100)  # ACL_TYPE_EXTENDED
+        if acl is None:
+            self.test.assertEqual(ctypes.get_errno(), errno.ENOENT)
+            return
+        entry = ctypes.c_void_p()
+        status = self.get_entry(acl, 0, ctypes.byref(entry))  # ACL_FIRST_ENTRY
+        error = ctypes.get_errno()
+        released = self.free_acl(acl)
+        self.test.assertEqual((status, error, entry.value, released), (-1, errno.EINVAL, None, 0))
+
+    def read_provenance(self, fd):
+        views = []
+        expected = PROVENANCE_NAME + b"\0"
+        for flags in (0, 0x0020):  # XATTR_SHOWCOMPRESSION
+            size = self.list_names(fd, None, 0, flags)
+            self.test.assertIn(size, (0, len(expected)))
+            names = ctypes.create_string_buffer(len(expected))
+            self.test.assertEqual(self.list_names(fd, names, len(names), flags), size)
+            view = names.raw[:size]
+            self.test.assertIn(view, (b"", expected))
+            views.append(view)
+        self.test.assertEqual(views[0], views[1])
+
+        size = self.get_value(fd, PROVENANCE_NAME, None, 0, 0, 0)
+        error = ctypes.get_errno()
+        if not views[0]:
+            self.test.assertEqual((size, error), (-1, 93))  # ENOATTR
+            return None
+        self.test.assertTrue(1 <= size <= 4096)
+        value = ctypes.create_string_buffer(size)
+        self.test.assertEqual(self.get_value(fd, PROVENANCE_NAME, value, size, 0, 0), size)
+        self.test.assertEqual(self.get_value(fd, PROVENANCE_NAME, None, 0, 0, 0), size)
+        return value.raw
+
+
+def creation_stat(info):
+    birth = getattr(info, "st_birthtime_ns", info.st_birthtime)
+    return (info.st_dev, info.st_ino, getattr(info, "st_gen", 0), birth, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_uid, info.st_gid, info.st_mode, info.st_nlink,
+            info.st_flags, info.st_size)
+
+
+def creation_row(device, inode, provenance):
+    if provenance is None:
+        return struct.pack(">QQB", device, inode, 1) + bytes(32)
+    stamp = digest(b"NOKO-PROVENANCE\0" + struct.pack("<I", len(provenance)) + provenance)
+    return struct.pack(">QQB", device, inode, 2) + stamp
+
+
+class OfflineSourceFixture(unittest.TestCase):
+    def prepare_fixture(self, *, host=False):
         scratch = self.enterContext(TemporaryDirectory(prefix="noko-image-reader "))
         self.base = Path(scratch).resolve()
         self.store = self.base / "run owner"
@@ -192,8 +268,8 @@ class OfflineSourceReaderTests(unittest.TestCase):
         for path in (self.store, self.workspace, self.build, self.stage, self.source, self.tools):
             path.mkdir(mode=0o700)
             path.chmod(0o700)
-        self.app.mkdir()
-        self.app.chmod(0o755)
+        self.store_root = self.root(self.store)
+        self.workspace_root = self.root(self.workspace)
         for root, files in ((self.source, SOURCE_FILES), (self.tools, TOOL_FILES)):
             for leaf, data in files.items():
                 write(root / leaf, data, 0o644)
@@ -218,18 +294,83 @@ class OfflineSourceReaderTests(unittest.TestCase):
         self.build_pin = wire_pin(BUILD_ID, self.build_wire_bytes)
         write(self.build / "build.record", self.build_wire_bytes, 0o600)
         self.rows = tuple((*layout, self.asset(layout[1], layout[2])) for layout in STAGE_ROWS)
-        for path, kind, _, mode, data in self.rows:
-            if kind == 1:
-                (self.app / path).mkdir()
-                (self.app / path).chmod(mode)
-            else:
-                write(self.app / path, data, mode)
+        if host:
+            creation_rows = self.create_host_stage()
+        else:
+            self.app.mkdir()
+            self.app.chmod(0o755)
+            for path, kind, _, mode, data in self.rows:
+                if kind == 1:
+                    (self.app / path).mkdir()
+                    (self.app / path).chmod(mode)
+                else:
+                    write(self.app / path, data, mode)
         self.tree = self.fixture_tree()
         self.stage_wire_bytes = self.stage_wire()
         self.stage_pin = wire_pin(STAGE_ID, self.stage_wire_bytes)
         write(self.stage / "bundle.record", self.stage_wire_bytes, 0o600)
-        self.metadata = SyntheticMetadata()
-        self.seal()
+        if host:
+            self.seal_creation(creation_rows)
+        else:
+            self.metadata = SyntheticMetadata()
+            self.seal()
+
+    def create_host_stage(self):
+        metadata = DarwinCreationMetadata(self)
+        flags = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        open_directory = flags | os.O_RDONLY | os.O_DIRECTORY
+        workspace = self.workspace.stat()
+        plan = [("Noko.app", 1, 0o755, b"")]
+        plan.extend(("Noko.app/" + path, kind, mode, data) for path, kind, _, mode, data in self.rows)
+        captured = []
+        with ExitStack() as stack:
+            stage_named = self.stage.lstat()
+            stage = os.open(self.stage, open_directory)
+            stack.callback(os.close, stage)
+            self.assertEqual(creation_stat(os.fstat(stage)), creation_stat(stage_named))
+            self.assertEqual((stage_named.st_dev, stage_named.st_uid, stage_named.st_mode, stage_named.st_flags),
+                             (workspace.st_dev, os.geteuid(), stat.S_IFDIR | 0o700, 0))
+            self.assertEqual(os.listdir(stage), [])
+            directories = {"": stage}
+            for path, kind, mode, data in plan:
+                parent_path, _, leaf = path.rpartition("/")
+                parent = directories[parent_path]
+                directory = kind == 1
+                if directory:
+                    os.mkdir(leaf, 0o700, dir_fd=parent)
+                    named = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                    fd = os.open(leaf, open_directory, dir_fd=parent)
+                else:
+                    fd = os.open(leaf, flags | os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                                 0o600, dir_fd=parent)
+                stack.callback(os.close, fd)
+                if not directory:
+                    named = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                initial = creation_stat(named)
+                self.assertEqual(creation_stat(os.fstat(fd)), initial, path)
+                self.assertEqual((named.st_dev, named.st_uid, named.st_flags),
+                                 (workspace.st_dev, os.geteuid(), 0), path)
+                self.assertNotEqual(named.st_ino, 0, path)
+                if directory:
+                    self.assertEqual(named.st_mode, stat.S_IFDIR | 0o700, path)
+                    self.assertEqual(os.listdir(fd), [], path)
+                else:
+                    self.assertEqual((named.st_mode, named.st_size, named.st_nlink),
+                                     (stat.S_IFREG | 0o600, 0, 1), path)
+                metadata.assert_no_acl(fd)
+                raw = metadata.read_provenance(fd)
+                self.assertTrue(metadata.read_provenance(fd) == raw, path)
+                self.assertEqual(creation_stat(os.fstat(fd)), initial, path)
+                self.assertEqual(creation_stat(os.stat(leaf, dir_fd=parent, follow_symlinks=False)),
+                                 initial, path)
+                captured.append(creation_row(named.st_dev & 0xffffffff, named.st_ino, raw))
+
+                if directory:
+                    directories[path] = fd
+                else:
+                    self.assertEqual(os.write(fd, data), len(data), path)
+                os.fchmod(fd, mode)
+        return tuple(captured)
 
     def root(self, path):
         return reader.Root(str(path), disk_id(path))
@@ -264,18 +405,21 @@ class OfflineSourceReaderTests(unittest.TestCase):
                 + (self.tree if tree is None else tree))
 
     def seal(self, provenance=None):
-        device, inode = disk_id(self.workspace)
-        head = CREATION_MAGIC + struct.pack(">QQ", device, inode) + STAGE_ID + self.stage_pin.digest
-        self.creation_rows = []
+        rows = []
         for path in [self.app] + [self.app / row[0] for row in self.rows]:
             dev, ino = disk_id(path)
-            tag, stamp = 1, bytes(32)
+            raw = None
             if provenance and path == self.app / provenance[0]:
                 raw = provenance[1]
                 self.metadata.values[(dev, ino)] = raw
-                tag, stamp = 2, digest(b"NOKO-PROVENANCE\0" + struct.pack("<I", len(raw)) + raw)
-            self.creation_rows.append(struct.pack(">QQB", dev, ino, tag) + stamp)
-        self.creation_payload = head + b"".join(self.creation_rows)
+            rows.append(creation_row(dev, ino, raw))
+        self.seal_creation(rows)
+
+    def seal_creation(self, rows):
+        self.creation_header = (CREATION_MAGIC + struct.pack(">QQ", *self.workspace_root.id)
+                                + STAGE_ID + self.stage_pin.digest)
+        self.creation_rows = tuple(rows)
+        self.creation_payload = self.creation_header + b"".join(self.creation_rows)
         self.write_creation(self.creation_payload)
 
     def write_creation(self, payload):
@@ -283,8 +427,13 @@ class OfflineSourceReaderTests(unittest.TestCase):
             self.evidence.chmod(0o600)
         write(self.evidence, payload + digest(payload), 0o400)
 
+
+class OfflineSourceReaderTests(OfflineSourceFixture):
+    def setUp(self):
+        self.prepare_fixture()
+
     def observe(self, *, review=None, build_pin=None, stage_pin=None):
-        return reader._observe_source(self.root(self.workspace), self.root(self.store),
+        return reader._observe_source(self.workspace_root, self.store_root,
                                       build_pin or self.build_pin, stage_pin or self.stage_pin,
                                       self.tree, review or self.review, self.metadata)
 
@@ -296,12 +445,6 @@ class OfflineSourceReaderTests(unittest.TestCase):
                          tuple(digest(data) if data else bytes(32) for *_, data in self.rows))
         self.seal(("Contents/Info.plist", b"synthetic provenance"))
         self.assertEqual(self.observe(), observed)
-
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin descriptor metadata")
-    def test_darwin_host_observer_on_private_fixture(self):
-        self.assertEqual(reader.observe_source(self.root(self.workspace), self.root(self.store),
-                                               self.build_pin, self.stage_pin, self.tree, self.review).tree,
-                         self.tree)
 
     def test_portable_wire_and_both_target_aliases(self):
         portable_build = self.build_wire(portable=True, target=b"darwin-arm64")
@@ -495,3 +638,33 @@ class OfflineSourceReaderTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 with self.assertRaisesRegex(reader.ReaderError, reason):
                     reader.inspect_macho(data)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Darwin descriptor metadata")
+class DarwinOfflineSourceReaderTests(OfflineSourceFixture):
+    def setUp(self):
+        self.prepare_fixture(host=True)
+
+    def observe_host(self):
+        return reader.observe_source(self.workspace_root, self.store_root,
+                                     self.build_pin, self.stage_pin, self.tree, self.review)
+
+    def test_darwin_host_observer_on_private_fixture(self):
+        self.assertEqual(self.observe_host().tree, self.tree)
+
+    def test_darwin_host_rejects_wrong_creation_stamp_at_each_slot(self):
+        self.assertEqual(self.observe_host().tree, self.tree)
+        paths = [b"Noko.app"] + [b"Noko.app/" + path.encode() for path, *_ in self.rows]
+        for index, (path, row) in enumerate(zip(paths, self.creation_rows, strict=True)):
+            with self.subTest(path=path):
+                if row[16] == 1:
+                    wrong = b"\x02" + digest(b"wrong fixture stamp")
+                else:
+                    # Keep the presence tag and change only the expected digest.
+                    wrong = b"\x02" + bytes([2 if row[17] == 1 else 1]) + row[18:]
+                altered = list(self.creation_rows)
+                altered[index] = row[:16] + wrong
+                self.write_creation(self.creation_header + b"".join(altered))
+                reason = re.escape(f"creation observation: {path!r}")
+                with self.assertRaisesRegex(reader.ReaderError, f"^{reason}$"):
+                    self.observe_host()
