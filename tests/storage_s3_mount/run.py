@@ -326,8 +326,10 @@ def tier_one(binary, env, new_tree):
         listing(page, [("a/y", len(y), etag(y))], False)
         m.request("DELETE", "/bkt/a/x", 204)
         m.request("DELETE", "/bkt/a/x", 204, content_type="application/octet-stream")
-        m.request("GET", "/bkt/a/x", 404)
-        m.request("HEAD", "/bkt/a/x", 404)
+        # The earlier reads can occur in this same second. Sign fresh
+        # requests so the lookup reaches the deleted object.
+        for verb in ("GET", "HEAD"):
+            m.request(verb, "/bkt/a/x", 404, content_type="application/octet-stream")
         m.request("PUT", "/bkt/a/empty", 200)
         check(m.request("GET", "/bkt/a/empty", 200)[1] == b"", "empty object round trip")
         m.finish(0)
