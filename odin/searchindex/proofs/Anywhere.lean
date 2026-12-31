@@ -290,7 +290,7 @@ theorem modulo_choice_exact (i : Fin 3) :
     ((rawSource i).index : Int) = (i.val : Int) % 2 := by
   obtain ⟨n, hn⟩ := i
   have h : n = 0 ∨ n = 1 ∨ n = 2 := by omega
-  rcases h with rfl | rfl | rfl <;> decide
+  rcases h with rfl | rfl | rfl <;> exact ⟨rfl, rfl⟩
 
 def choose (r : Raw) : Input :=
   match r.selector.val with
@@ -350,7 +350,7 @@ theorem choose_exact (r : Raw) :
   have h : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 ∨ k = 8 ∨ k = 9 ∨ k = 10 ∨ k = 11 ∨ k = 12 ∨ k = 13 ∨ k = 14 ∨ k = 15 ∨ k = 16 ∨ k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 ∨ k = 21 := by omega
   rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     simp [choose, chooseFields, Input.fields, key_choice_exact, (modulo_choice_exact a).1,
-      (modulo_choice_exact a).2, (modulo_choice_exact b).1]
+      (modulo_choice_exact a).2, (modulo_choice_exact b).1] <;> rfl
 
 def absent : Src := ⟨0, 0, false⟩
 def none3 : Three Bool := ⟨false, false, false⟩
@@ -513,8 +513,9 @@ def readyAdvance (s : Snapshot) (a : Input) : Out :=
   match a with
   | .principal i => keep { s with w := { s.w with principal := (i.index : Int) + 1 } } .ok
   | .source i available =>
-    keep { s with w := { s.w with sources := s.w.sources.put i
-      { s.w.sources.get i with available := available } } } .ok
+    let old := s.w.sources.get i
+    let sources := s.w.sources.put i { old with available := available }
+    keep { s with w := { s.w with sources := sources } } .ok
   | .add k => keep { s with w := bump s.w k true } .ok
   | .edit k => keep { s with w := bump s.w k (s.w.present.get k) } .ok
   | .remove k => keep { s with w := bump s.w k false } .ok
@@ -524,8 +525,9 @@ def readyAdvance (s : Snapshot) (a : Input) : Out :=
   | .rollback i =>
     let old := s.w.sources.get i
     if old.ver = 0 then keep s .unavailable
-    else keep { s with w := { s.w with sources := s.w.sources.put i
-      { old with ver := old.ver - 1, img := old.img + 1 } } } .ok
+    else
+      let sources := s.w.sources.put i { old with ver := old.ver - 1, img := old.img + 1 }
+      keep { s with w := { s.w with sources := sources } } .ok
   | .revoke => keep { s with w := { s.w with active := false, epoch := s.w.epoch + 1 } } .ok
   | .restore => keep { s with w := { s.w with active := true, epoch := s.w.epoch + 1 } } .ok
   | .regrant i grant =>
@@ -686,8 +688,19 @@ theorem install_iff_guard (s : Snapshot) :
       pubVerdict l w v p g b = .publish ↔
       l = true ∧ w = true ∧ v = true ∧ p = true ∧ g = true ∧ b = true := by
     cases l <;> cases w <;> cases v <;> cases p <;> cases g <;> cases b <;> decide
-  cases hl : s.book.sh.litdone <;> cases hw : s.book.sh.worddone <;>
-    simp [installAllowed, guard, pv, hl, hw, eq_comm, and_assoc, and_left_comm, and_comm]
+  simp only [installAllowed, guard, pv]
+  constructor
+  · rintro ⟨pending, on, lit, word, litKeys, wordKeys, sources, active, principal, epoch, base⟩
+    exact ⟨pending, on, lit, word, by simp [litKeys, wordKeys],
+      by simp [sources.symm], by simp [principal.symm, epoch.symm, active], by simp [base]⟩
+  · rintro ⟨pending, on, lit, word, verified, sources, grant, base⟩
+    have keys : s.book.sh.lit = s.book.sh.target.keys ∧ s.book.sh.word = s.book.sh.target.keys := by
+      simpa [lit, word] using verified
+    have granted : (s.book.sh.target.principal = s.w.principal ∧
+        s.book.sh.target.epoch = s.w.epoch) ∧ s.w.active = true := by
+      simpa only [Bool.and_eq_true, decide_eq_true_eq] using grant
+    exact ⟨pending, on, lit, word, keys.1, keys.2, (of_decide_eq_true sources).symm,
+      granted.2, granted.1.1.symm, granted.1.2.symm, of_decide_eq_true base⟩
 
 private theorem fresh (b : Book) (h : Ledger b) (g : Int) (hg : g ∈ b.gens) :
     g ≠ b.nextgen := by
@@ -744,10 +757,10 @@ private theorem discardFrame {b : Book} (f : Frame true b) (on : b.sh.on = true)
   obtain ⟨_, _, _, sep, distinct⟩ := shadow on
   refine ⟨⟨ledger.1, fun g m => ledger.2 g (List.mem_filter.mp m).1⟩, pin, ?_, ?_, ?_, ?_⟩
   · intro e
-    exact List.mem_filter.mpr ⟨head e, by simp [distinct rfl e]⟩
+    exact List.mem_filter.mpr ⟨head e, decide_eq_true (distinct rfl e)⟩
   · intro nz
     obtain ⟨mem, hasHead, id⟩ := pinned nz
-    exact ⟨List.mem_filter.mpr ⟨mem, by simp [Ne.symm sep]⟩, hasHead, id⟩
+    exact ⟨List.mem_filter.mpr ⟨mem, decide_eq_true (Ne.symm sep)⟩, hasHead, id⟩
   · simp [Pending, discardBook, ready]
   · simp [ShadowKept, discardBook, noshadow]
 
@@ -784,7 +797,8 @@ private theorem interruptFrame {b : Book} (f : Frame true b)
 private theorem pinFrame {b : Book} (f : Frame true b) (e : b.head.hasHead = true) :
     Frame true { b with pin := b.head.gen, pinv := b.head } := by
   obtain ⟨ledger, _, head, _, pending, shadow⟩ := f
-  exact ⟨ledger, by have := (ledger.2 _ (head e)).1; omega, head, fun _ => ⟨head e, e, rfl⟩,
+  have positive : 1 ≤ b.head.gen := (ledger.2 _ (head e)).1
+  exact ⟨ledger, by change 0 ≤ b.head.gen; omega, head, fun _ => ⟨head e, e, rfl⟩,
     pending, fun on => by
       obtain ⟨hasHead, gen, mem, _, separate⟩ := shadow on
       exact ⟨hasHead, gen, mem, Ne.symm (separate rfl e), separate⟩⟩
@@ -795,25 +809,47 @@ private theorem releaseFrame {b : Book} (f : Frame true b) :
   refine ⟨ledger, (by decide : (0 : Int) ≤ 0), head, by simp [PinKept], pending, ?_⟩
   intro on
   obtain ⟨hasHead, gen, mem, _, separate⟩ := shadow on
-  exact ⟨hasHead, gen, mem, by have := (ledger.2 _ mem).1; omega, separate⟩
+  have positive : 1 ≤ b.sh.gen := (ledger.2 _ mem).1
+  exact ⟨hasHead, gen, mem, by change b.sh.gen ≠ 0; omega, separate⟩
 
 private theorem cleanFrame {b : Book} (f : Frame true b) (off : b.sh.on = false)
     (ready : b.pending = false) : Frame true (cleanBook b) := by
   obtain ⟨ledger, pin, head, pinned, _, _⟩ := f
   refine ⟨⟨ledger.1, fun g m => ledger.2 g (List.mem_filter.mp m).1⟩, pin, ?_, ?_, ?_, ?_⟩
   · intro e
-    exact List.mem_filter.mpr ⟨head e, by simp [retain, e]⟩
+    change b.head.hasHead = true at e
+    exact List.mem_filter.mpr ⟨head e, show retain b b.head.gen = true by simp [retain, e]⟩
   · intro nz
     obtain ⟨mem, hasHead, id⟩ := pinned nz
-    exact ⟨List.mem_filter.mpr ⟨mem, by simp [retain]⟩, hasHead, id⟩
+    exact ⟨List.mem_filter.mpr ⟨mem, show retain b b.pin = true by simp [retain]⟩, hasHead, id⟩
   · simp [Pending, cleanBook, ready]
   · simp [ShadowKept, cleanBook, off]
+
+private theorem advance_ready (s : Snapshot) (a : Input) (ready : s.book.pending = false) :
+    advance s a = readyAdvance s a := by
+  unfold advance
+  rw [ready]
+
+private theorem query_unblocked (s : Snapshot) (pinned : Bool) (scope : Key)
+    (openRead : ¬ (pinned && decide (s.book.pin = 0)) = true) :
+    doQuery s pinned scope =
+      let h := if pinned then s.book.pinv else s.book.head
+      let verdict := readVerdict h s.w (wantOf scope)
+      if verdict ≠ .allow then keep s verdict
+      else ⟨⟨s, hits s.w h scope⟩, .ok⟩ := by
+  rw [doQuery, if_neg openRead]
+
+private theorem query_book (s : Snapshot) (pinned : Bool) (scope : Key) :
+    (doQuery s pinned scope).state.snap.book = s.book := by
+  by_cases blocked : (pinned && decide (s.book.pin = 0)) = true
+  · rw [doQuery, if_pos blocked]
+  · simp only [query_unblocked s pinned scope blocked]
+    split <;> rfl
 
 theorem frame_advance (s : Snapshot) (a : Input) (f : Frame true s.book) :
     Frame true (advance s a).state.snap.book := by
   cases hp : s.book.pending
-  · rw [advance, hp]
-    change Frame true (readyAdvance s a).state.snap.book
+  · rw [advance_ready s a hp]
     cases a <;> simp only [readyAdvance]
     case rollback =>
       split <;> exact f
@@ -835,7 +871,7 @@ theorem frame_advance (s : Snapshot) (a : Input) (f : Frame true s.book) :
     case publish fault =>
       cases on : s.book.sh.on
       · simpa [doPublish, on, keep] using f
-      · simp only [doPublish, on, Bool.not_true, Bool.false_eq_true, if_false]
+      · simp only [doPublish, on, Bool.not_true, Bool.false_eq_true, ite_false]
         split
         · exact discardFrame f on hp
         · exact installFrame f on hp fault
@@ -850,18 +886,16 @@ theorem frame_advance (s : Snapshot) (a : Input) (f : Frame true s.book) :
       split
       · exact f
       · exact releaseFrame f
-    case query =>
-      unfold doQuery
-      split
-      · exact f
-      · split <;> exact f
+    case query pinned scope =>
+      rw [query_book s pinned scope]
+      exact f
     case cleanup =>
       cases on : s.book.sh.on
       · simpa [on, keep] using cleanFrame f on hp
       · simpa [on, keep] using f
     all_goals exact f
-  · rw [advance, hp]
-    cases a <;> first | exact f | exact recoverFrame f hp _ _
+  · cases a <;> (unfold advance; rw [hp])
+    all_goals first | exact f | exact recoverFrame f hp _ _
 
 private theorem guard_status (s : Snapshot) : guard s ≠ .ok ∧ guard s ≠ .uncertain := by
   have verdict (l w v p g b : Bool) :
@@ -884,18 +918,10 @@ private theorem publish_history (s : Snapshot) (fault : Bool) (hp : s.book.pendi
       simp [doPublish, on, ok, keep, discardBook, History, PublishRule, RecoveryRule,
         hp, no, status.1, status.2]
 
-private theorem query_book (s : Snapshot) (pinned : Bool) (scope : Key) :
-    (doQuery s pinned scope).state.snap.book = s.book := by
-  unfold doQuery
-  split
-  · rfl
-  · split <;> rfl
-
 theorem history_advance (s : Snapshot) (a : Input) :
     History s (advance s a).state.snap.book a (advance s a).status := by
   cases hp : s.book.pending
-  · rw [advance, hp]
-    change History s (readyAdvance s a).state.snap.book a (readyAdvance s a).status
+  · rw [advance_ready s a hp]
     cases a
     case publish fault => exact publish_history s fault hp
     case query pinned scope =>
@@ -909,7 +935,9 @@ theorem history_advance (s : Snapshot) (a : Input) :
       · simp [keep, History, PublishRule, RecoveryRule, hp]
       · split
         · simp [keep, History, PublishRule, RecoveryRule, hp]
-        · split <;> simp [captureBook, keep, History, PublishRule, RecoveryRule, hp]
+        · split
+          · simp [keep, History, PublishRule, RecoveryRule, hp]
+          · simp [captureBook, keep, History, PublishRule, RecoveryRule, hp]
     case pin =>
       cases he : s.book.head.hasHead
       · simp [readyAdvance, he, keep, History, PublishRule, RecoveryRule, hp]
@@ -936,8 +964,7 @@ theorem history_advance (s : Snapshot) (a : Input) :
       split <;> simp [cleanBook, keep, History, PublishRule, RecoveryRule, hp]
     all_goals
       simp [readyAdvance, rivalBook, keep, History, HeadChange, PublishRule, RecoveryRule, hp]
-  · rw [advance, hp]
-    cases a
+  · cases a <;> (unfold advance; rw [hp])
     case recover restart choice =>
       cases restart <;> cases choice <;>
         simp [recover, recoverBook, keep, History, HeadChange, PublishRule, RecoveryRule, hp]
@@ -959,20 +986,19 @@ private theorem hits_eligible {w : World} {h : Head} {scope : Key} {id : Int}
 
 private theorem query_visible (s : Snapshot) (pinned : Bool) (scope : Key) :
     Visible (doQuery s pinned scope).state (.query pinned scope) (doQuery s pinned scope).status := by
-  unfold doQuery
-  split
-  · exact visible_empty _ _ _ rfl
-  · split
+  by_cases blocked : (pinned && decide (s.book.pin = 0)) = true
+  · rw [doQuery, if_pos blocked]
+    exact visible_empty _ _ _ rfl
+  · simp only [query_unblocked s pinned scope blocked]
+    split
     · exact visible_empty _ _ _ rfl
-    · simp only [Visible, IsQuery]
-      exact ⟨fun h => False.elim (h rfl), fun _ => trivial, fun _ h => hits_eligible h,
-        fun _ h => by rcases h with h | h <;> contradiction⟩
+    · exact ⟨fun h => False.elim (h rfl), fun _ => trivial, fun _ h => hits_eligible h,
+        fun _ h => by rcases h with h | h <;> cases h⟩
 
 theorem visible_advance (s : Snapshot) (a : Input) :
     Visible (advance s a).state a (advance s a).status := by
   cases hp : s.book.pending
-  · rw [advance, hp]
-    change Visible (readyAdvance s a).state a (readyAdvance s a).status
+  · rw [advance_ready s a hp]
     cases a
     case query pinned scope => exact query_visible s pinned scope
     case capture =>
@@ -990,8 +1016,8 @@ theorem visible_advance (s : Snapshot) (a : Input) :
     all_goals
       simp only [readyAdvance]
       first | exact visible_empty _ _ _ rfl | split <;> exact visible_empty _ _ _ rfl
-  · rw [advance, hp]
-    cases a <;> exact visible_empty _ _ _ rfl
+  · cases a <;> (unfold advance; rw [hp])
+    all_goals exact visible_empty _ _ _ rfl
 
 private theorem safe_of (r : Row) {strong : Bool} (f : Frame strong r.cur.snap.book)
     (history : History r.prev.snap r.cur.snap.book r.inp r.status)
@@ -1214,7 +1240,7 @@ theorem decompose_assemble (t : Tuples) : decompose (assemble t).snap = t := by
   have eq : Kept.ofPredicate (fun g => decide (g ∈ t.kept.selected)) = t.kept := by
     calc
       _ = Kept.ofPredicate t.kept.bit := by
-        unfold Kept.ofPredicate
+        dsimp only [Kept.ofPredicate]
         rw [mem 1 (by decide) (by decide), mem 2 (by decide) (by decide),
           mem 3 (by decide) (by decide), mem 4 (by decide) (by decide),
           mem 5 (by decide) (by decide), mem 6 (by decide) (by decide),
@@ -1302,7 +1328,7 @@ theorem keys_fold (w : World) :
 theorem hits_fold (w : World) (h : Head) (scope : Key) :
     ([Key.task, .first, .second].filter (queryMatch w h scope)).foldl
       (fun out k => out ++ [keyId k]) [] = hits w h scope := by
-  simp [fold_append_map, hits]
+  exact fold_append_map keyId _ []
 
 -- These are Lean bounds for the hand interpretation of the three other use
 -- sites. A source correspondence check must still compare the actual guards.
@@ -1357,7 +1383,7 @@ theorem bounded_depth_one (strong : Bool) (r u : Bounded) :
   · rintro ⟨⟨t, f, rfl⟩, _, raw, eq⟩
     exact ⟨t, raw, f, rfl, eq⟩
   · rintro ⟨t, raw, f, rfl, rfl⟩
-    exact ⟨⟨t, f, rfl⟩, by decide, raw, rfl⟩
+    exact ⟨⟨t, f, rfl⟩, by change 0 < 1; decide, raw, rfl⟩
 
 theorem no_step_at_bound {r t : Bounded} (h : 1 ≤ r.used) : ¬ BoundedStep r t :=
   fun step => Nat.not_lt_of_ge h step.1
@@ -1467,8 +1493,9 @@ theorem weak_witness :
     ¬ Safe weakEnd.row ∧ ¬ Frame false weakEnd.row.cur.snap.book ∧
     ¬ AnywhereInit true weakStart := by
   have rules := anywhere_rule false weakTuple weakRaw weak_frame
-  have noHead : ¬ HeadKept weakEnd.row.cur.snap.book :=
-    fun h => List.not_mem_nil (h rfl)
+  have noHead : ¬ HeadKept weakEnd.row.cur.snap.book := by
+    rw [weak_end_exact]
+    exact fun h => List.not_mem_nil (h rfl)
   refine ⟨⟨⟨weakTuple, weak_frame, rfl⟩, by decide, weakRaw, rfl⟩,
     rules.1, rules.2.1, rules.2.2.1, fun h => noHead h.1, fun h => noHead h.2.2.1, ?_⟩
   rintro ⟨t, f, eq⟩
@@ -1486,9 +1513,7 @@ theorem generation_delta (s : Snapshot) (a : Input) :
     let b := (advance s a).state.snap.book
     GenerationDelta s.book b.nextgen b.gens := by
   cases hp : s.book.pending
-  · rw [advance, hp]
-    change GenerationDelta s.book (readyAdvance s a).state.snap.book.nextgen
-      (readyAdvance s a).state.snap.book.gens
+  · rw [advance_ready s a hp]
     cases a
     case capture =>
       simp only [readyAdvance, doCapture]
@@ -1520,8 +1545,7 @@ theorem generation_delta (s : Snapshot) (a : Input) :
     all_goals
       simp only [readyAdvance]
       first | exact .same | split <;> exact .same
-  · rw [advance, hp]
-    cases a
+  · cases a <;> (unfold advance; rw [hp])
     case recover restart choice =>
       cases restart <;> cases choice <;> exact .same
     all_goals exact .same
@@ -1612,6 +1636,8 @@ theorem generation_subsequence {r : Row} {depth count : Nat}
       intro g hg
       obtain ⟨j, hj, eq⟩ := List.mem_map.mp hg
       have := List.mem_range.mp hj
+      change (j : Int) + 1 = g at eq
+      change g < (n : Int) + 1
       omega
   apply sorted_same_members _ _ facts.2.2 (List.Pairwise.filter _ (prefix_ordered count))
   intro g
