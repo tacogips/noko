@@ -73,6 +73,7 @@ Step_Kind :: enum u8 {
 	Workflow,
 	Git,
 	Native,
+	Media,
 }
 
 Step_Part :: enum u8 {

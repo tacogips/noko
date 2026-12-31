@@ -4802,10 +4802,14 @@ each_stored_kind_has_a_title :: proc(t: ^testing.T) {
 	testing.expect_value(t, fetch, Step{name = "fetch", kind = .Native, part = .Plain, place = {layer = 1, row = 0, x = 312, y = 40}})
 	testing.expect_value(t, kind_title(start.kind), "Text")
 	testing.expect_value(t, kind_title(fetch.kind), "Native")
+	media := step_kind({kind = .Media})
+	testing.expect_value(t, media, Step_Kind.Media)
+	testing.expect_value(t, kind_title(media), "Media")
 	for dark in ([2]bool{false, true}) {
 		theme := appshell.theme_for(dark)
 		testing.expect_value(t, kind_color(&theme, start.kind), theme.emerald)
 		testing.expect_value(t, kind_color(&theme, fetch.kind), theme.amber)
+		testing.expect_value(t, kind_color(&theme, media), theme.amber)
 	}
 }
 
