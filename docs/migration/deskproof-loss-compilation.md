@@ -333,3 +333,22 @@ The counterexamples establish the expected first violation for the
 specified changed steps. Both original Veil attempts remain **no verdict**.
 The independent two-word join, native observation and integration gates
 remain open.
+
+## Historical expiry join on 2027-01-01
+
+At `ec9507ae16a6f7e7d01ad86980257599e2a0c1ca` the independent reader
+passed twelve controls (`hjoin1.log`). Reading the two original logical
+words and eight directed executions (`hjoin2.log`, exit 0) gave four
+matches per logical word and exactly one match per physical execution.
+All 96 cuts matched. The audit retained 24 logical rows and 1,064 physical
+rows, including 968 hidden transitions. The independent count and index
+check in `hjoin3.log` verified the complete retained JSON, SHA-256
+`a7144ed85207d63079f138535290c0bfff59cba0b07d2d0d2bfe65a7d119f9b9`.
+The report remains local because its row index includes checkout paths.
+
+A separate census of four seeded corpora checked the original file hashes.
+For each of two starts, all 1,000 short histories matched the first 61
+rows of the 141-row histories at the same index. Each short history had
+seven dispatched cuts. The longer histories had twelve. This census
+establishes neither their correspondence to the logical words nor native
+replay. No model was rerun. Both exhaustive searches still have no verdict.
