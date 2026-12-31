@@ -915,3 +915,46 @@ the evidence and dependency boundaries across these revisions. See
 `ideps78a.log`, `iloc78a.log`, `safety78b.log` and `modes78b.log`.
 The remaining higher level consumers, active session, physical checks
 and final integration require separate evidence.
+
+## Approval model and passive Consume inventory on 2027-01-01
+
+At `0051e279e` the four files in this increment match their reviewed
+versions (`ival79q.log`). The [model](../../specs/desktopimageapproval.qnt)
+at `70305988e` has SHA-256
+`ee03d7c4c1a7827beb266ac384b6be58180f797d04f1ac42ccea50bb317724f3`.
+The existing Raven pin is `9fb5bc05a`. Coordinator receipts are local.
+The original inventory, results and logs are indexed by `aprecord78.json`
+(SHA-256 `210eb5ed306ea0fc121a3b33f0b2203029335fdbebe0b63c10d0606f05961b92`).
+The byte check covered all 2,244 original ITFs and 129 supporting records.
+Reuse these results only with their exact inputs, options and intact logs.
+
+* `apready1.log`, `apmodel4.json` and the typed inventory logs cover
+  readiness, checking, 1,184 directed tests and 60 separate continuations.
+  The first simulation had no verdict at 180 seconds. The reviewed
+  900-second budget used isolated stream handling. The Rust run
+  (`apsim5.json`, seed 12345, 1,000 traces at 1,024 steps) completed
+  in 298 seconds. `apraw74.log` compares the data with the retained ITFs.
+* The first 180-second Veil search had no verdict. After review of the
+  compile cost, the 3,600-second run finished in 332 seconds with
+  `holds safe` and 2,216,671 states (`appos2.summary.json`).
+  All 75 Rust-first negative controls produced the required violations
+  (`apneg1exec.log`, `apneg2exec.log`). The separate lowering comparison
+  (`apcmp75b.log`) checked initial values and ordinary successors across
+  1,195,627 observed rows. It establishes inclusion for these samples only.
+* The [witness audit](../../tests/desktop_image/approval-witness-audit.md)
+  first timed out at 360 seconds with no verdict. At the separately
+  reviewed 720-second budget it finished in 498 seconds (`awexecute77.log`).
+  The 150 additional directed tests covered 16,230 rows in 75 pairs,
+  including the 11 different prefixes. Each pair reached its intended
+  first difference (`awassessment77.log`). Independent post-run review
+  accepted this formal scope at `0e3b01315`.
+
+The [link inventory](desktop-image-link.md) has one passive Consume
+family. `alinkproof77.log` compares its 13 Q rows and linked audit values
+against the retained witness. Five Odin cases cover the static comparison.
+All 248 native tests passed in plain, address and thread runs
+(`imjoin79q.log`, `im79qaddress.log`, `im79qthread.log`).
+The release-boundary overlay, dependency comparison, safety and check
+modes passed (`icustor79q.log`, `ideps79q.log`, `safety79q.log`,
+`modes79q.log`). This leaves the other link families, current-consumer
+replays, authenticated host and real release evidence open.
