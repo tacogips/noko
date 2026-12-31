@@ -1,7 +1,6 @@
 #+build darwin
 package imagenative
 
-import "core:crypto/sha2"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
@@ -176,51 +175,7 @@ source_copy_set_layout :: proc(o: ^Source_Copy_Owner, layout: image.Inventory_La
 
 @(private)
 source_copy_source_valid :: proc(o: ^Source_Copy_Owner, r: Source_Copy_Request, source: ^local.Release_Source) -> Engine_Outcome {
-	if source == nil || r.stage == nil || source.description != r.stage^ ||
-	   r.build.generation == {} || r.build.digest == {} || r.bundle.generation == {} || r.bundle.digest == {} ||
-	   source.build != r.build || source.bundle != r.bundle || r.stage.build_digest != r.build.digest ||
-	   r.stage.tree_digest == {} || source.target != local.RELEASE_SOURCE_TARGET ||
-	   len(r.revision) != len(source.revision) || string(source.revision[:]) != r.revision {
-		return engine_refuse(.Pin)
-	}
-	for slot in Source_Copy_Slot {
-		if slot <= .App do continue
-		i := int(slot) - int(Source_Copy_Slot.App) - 1
-		m, bytes := r.stage.members[i], source.files[i]
-		spec := held_tree_spec(source_copy_tree_slot(slot))
-		kind: dd.Member_Kind
-		switch spec.kind {
-		case .Directory: kind = .Directory
-		case .Plist: kind = .Plist
-		case .Icon: kind = .Icon
-		case .Executable: kind = .Executable
-		case .Invalid, .Seal, .Ticket: return engine_refuse(.Membership)
-		}
-		if m.name != spec.path || m.kind != kind || m.role != spec.role || m.mode != spec.mode {
-			return engine_refuse(.Membership)
-		}
-		if m.kind == .Directory {
-			if bytes != nil || m.length != 0 || m.digest != {} do return engine_refuse(.Membership)
-			continue
-		}
-		if m.length == 0 || m.length > held_tree_limit(spec.kind) || u64(len(bytes)) != m.length {
-			return engine_refuse(.Bounds)
-		}
-		if m.digest == {} do return engine_refuse(.Pin)
-		h: sha2.Context_256
-		sha2.init_256(&h)
-		for offset := 0; offset < len(bytes); {
-			if now := source_copy_current(o, .Forward); engine_bad(now) do return now
-			end := offset + min(SOURCE_COPY_COMPARE_CHUNK, len(bytes) - offset)
-			sha2.update(&h, bytes[offset:end])
-			offset = end
-		}
-		digest: dd.Digest
-		sha2.final(&h, digest[:])
-		if digest != m.digest do return engine_refuse(.Stale)
-		if m.kind == .Executable && !local.release_valid_image(bytes) do return engine_refuse(.Image)
-	}
-	return engine_ok()
+	return source_copy_source_valid_impl(o, r, source, false, nil)
 }
 
 @(private)
