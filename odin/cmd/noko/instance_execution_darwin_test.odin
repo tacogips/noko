@@ -32,6 +32,7 @@ EXEC_SECOND :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes
 @(private = "file")
 Exec_Fixture :: struct {
 	target:     ins.Target,
+	home:       string,
 	definition: string,
 }
 
@@ -55,7 +56,11 @@ exec_fixture :: proc(t: ^testing.T, initial := EXEC_FIRST) -> Exec_Fixture {
 	n := copy(buf[:len(buf) - 1], fmt.tprintf("%s/execution.XXXXXX", string(cstring(raw_data(resolved[:])))))
 	if posix.mkdtemp(raw_data(buf[:])) == nil { testing.fail_now(t, "cannot create the private directory") }
 	dir := strings.clone(string(buf[:n]), context.temp_allocator)
-	f := Exec_Fixture{{fmt.tprintf("%s/store", dir), "local", .User}, fmt.tprintf("%s/plan.json", dir)}
+	f := Exec_Fixture{
+		target = {fmt.tprintf("%s/store", dir), "local", .User},
+		home = dir,
+		definition = fmt.tprintf("%s/plan.json", dir),
+	}
 	root := strings.clone_to_cstring(f.target.root, context.temp_allocator)
 	testing.expect(t, posix.mkdir(root, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
 	exec_definition(t, f.definition, initial)
@@ -791,15 +796,55 @@ instance_desktop_overlaps_reload_and_stops_an_older_session :: proc(t: ^testing.
 @(private = "file")
 DESKTOP_AGENT_PLAN :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"},{"id":"a","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"},{"id":"t","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}`
 
+@(private = "file")
+desktop_fixture_profiles :: proc(t: ^testing.T, home: string, buf: ^[roots.MAX_PATH]u8) -> (string, bool) {
+	if !testing.expect_value(t, roots.admit(home, .Profiles, true), roots.Status.Ready) {return "", false}
+	path, located := roots.locate(home, .Profiles, buf[:])
+	return path, testing.expect(t, located, "could not locate the admitted profiles root")
+}
+
+@(private = "file")
+desktop_fixture_init_default :: proc(t: ^testing.T, profiles: string) -> bool {
+	// At catalog revision zero the implicit default must already have settings.
+	loc, resolved := lc.resolve(profiles, lc.CATALOG_DEFAULT_PROFILE)
+	if !testing.expect_value(t, resolved, lc.Reason.None) {return false}
+	_, initialized := lc.init(&loc)
+	return testing.expect_value(t, initialized, lc.Reason.None)
+}
+
+@(test)
+instance_desktop_catalog_requires_initialized_default :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	profiles_buf: [roots.MAX_PATH]u8
+	profiles, located := desktop_fixture_profiles(t, f.home, &profiles_buf)
+	if !located {return}
+	create := lc.Catalog_Input{.Create, 0, lc.CATALOG_DEFAULT_PROFILE, f.target.profile}
+	catalog: lc.Catalog
+	testing.expect_value(t, lc.catalog_change(profiles, create, &catalog), lc.Catalog_Reason.IO)
+	if !desktop_fixture_init_default(t, profiles) {return}
+	if !testing.expect_value(t, lc.catalog_observe(profiles, &catalog), lc.Catalog_Reason.None) {return}
+	testing.expect_value(t, catalog.revision, i64(0))
+	testing.expect_value(t, lc.name_string(&catalog.active), lc.CATALOG_DEFAULT_PROFILE)
+	testing.expect_value(t, catalog.count, 1)
+	if !testing.expect_value(t, lc.catalog_change(profiles, create, &catalog), lc.Catalog_Reason.None) {return}
+	testing.expect_value(t, catalog.revision, i64(1))
+	testing.expect_value(t, lc.name_string(&catalog.active), lc.CATALOG_DEFAULT_PROFILE)
+	member, found := lc.catalog_locator(profiles, f.target.profile)
+	if !testing.expect_value(t, found, lc.Catalog_Reason.None) {return}
+	settings, inspected := lc.inspect(&member)
+	testing.expect_value(t, inspected, lc.Reason.None)
+	testing.expect_value(t, settings.revision, u64(1))
+}
+
 @(test)
 instance_desktop_previews_grants_and_runs_offline_agent :: proc(t: ^testing.T) {
 	f := exec_fixture(t, DESKTOP_AGENT_PLAN)
 	_, why, _ := exec_reload(f)
 	if !testing.expect_value(t, why, "") {return}
-	home := f.definition[:len(f.definition) - len("/plan.json")]
-	if !testing.expect_value(t, roots.admit(home, .Profiles, true), roots.Status.Ready) {return}
+	home := f.home
 	profiles_buf: [roots.MAX_PATH]u8
-	profiles, _ := roots.locate(home, .Profiles, profiles_buf[:])
+	profiles, located := desktop_fixture_profiles(t, home, &profiles_buf)
+	if !located || !desktop_fixture_init_default(t, profiles) {return}
 	catalog: lc.Catalog
 	if !testing.expect_value(t, lc.catalog_change(profiles, {.Create, 0, "default", "local"}, &catalog), lc.Catalog_Reason.None) {return}
 	loc, found := lc.catalog_locator(profiles, "local")
@@ -857,6 +902,10 @@ printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"session_i
 		}
 		out := desktop_fixture_run(&probe, review.choice, operands)
 		testing.expect(t, out.owned && out.record.phase == .Completed && out.record.session == u64(i+1), out.failure)
+		ref := desktop_ref(f, out.record)
+		record, state := il.observe_session(f.target.root, ref, nil, nil)
+		testing.expect_value(t, state, il.Session_State.Ready)
+		testing.expect_value(t, record, out.record)
 	}
 	calls := fmt.tprintf("%s.calls", executable)
 	data, read_err := os.read_entire_file(calls, context.allocator)
