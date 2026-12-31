@@ -183,31 +183,12 @@ source_read_locked :: proc(owner: ^Source_Read_Owner) -> (local.Release_Source, 
 
 @(private = "file")
 source_read_matches_stage :: proc(owner: ^Source_Read_Owner, source: ^local.Release_Source) -> dd.Error {
-	e := &owner._expected
-	if source.build != e.build || source.bundle != e.bundle || source.target != e.target ||
-	   string(source.revision[:]) != e.revision || source.description != owner._stage {
-		return .Pin
-	}
-	if !local.release_source_same_continuity(source, source) do return .Identity
-	for member, i in owner._stage.members {
-		bytes := source.files[i]
-		if member.kind == .Directory {
-			if bytes != nil do return .Membership
-		} else if u64(len(bytes)) != member.length || dd.digest_bytes(bytes) != member.digest ||
-		          (member.kind == .Executable && !local.release_valid_image(bytes)) {
-			return .Identity
-		}
-	}
-	return .None
+	return source_read_matches_stage_impl(owner, source, false, nil)
 }
 
 @(private = "file")
 source_read_compare :: proc(first, next: ^local.Release_Source) -> dd.Error {
-	if !local.release_source_same_continuity(first, next) do return .Identity
-	for bytes, i in first.files {
-		if !slice.equal(bytes, next.files[i]) do return .Stale
-	}
-	return .None
+	return source_read_compare_impl(first, next, false, nil)
 }
 
 // Engine_Effects.read_source entry. A later read always compares against the
@@ -257,19 +238,13 @@ source_read_copy_gate :: proc(owner: ^Source_Read_Owner, boundary: Engine_Bounda
                               source: ^local.Release_Source) -> Engine_Outcome {
 	if owner == nil || owner._address != owner do return engine_refuse(.Authority)
 	if engine_bad(owner._failure) do return owner._failure
-	if owner._active || boundary.grant != owner._grant || boundary.step != .Private_Copy ||
-	   owner._second.allocator.procedure == nil || source != &owner._second {
+	if !source_read_copy_operands(owner, boundary, source) {
 		return source_read_fence(owner, engine_refuse(.Authority))
 	}
 	owner._active, owner._boundary = true, boundary
 	defer owner._active = false
 	if source_read_live(owner) != .None do return owner._failure
-	for item in ([?]^local.Release_Source{&owner._first, source}) {
-		if err := source_read_matches_stage(owner, item); err != .None {
-			return source_read_fence(owner, engine_refuse(err))
-		}
-	}
-	if err := source_read_compare(&owner._first, source); err != .None {
+	if err := source_read_compare_stored_impl(owner, source, false, nil); err != .None {
 		return source_read_fence(owner, engine_refuse(err))
 	}
 	if source_read_live(owner) != .None do return owner._failure
