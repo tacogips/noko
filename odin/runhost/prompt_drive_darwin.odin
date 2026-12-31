@@ -129,6 +129,7 @@ prompt_do_append :: proc(s: ^Session, sample: rs.Sample, command: rs.Command, re
 	p := s.prompt
 	facts := p.facts
 	p.facts = {}
+	before := s.head.terminal.cause
 	out := prompt_host_step(p.host, command, sample.now_ms, sample.cancel, facts)
 	prompt_sync(s)
 	if out.reason != .None {
@@ -142,6 +143,7 @@ prompt_do_append :: proc(s: ^Session, sample: rs.Sample, command: rs.Command, re
 		report_error(s.out, "denied")
 		return .Error, {}
 	}
+	note_terminal_commit(s, before, out.record.event.op)
 	trace_record(s, out.record)
 	#partial switch out.record.event.op {
 	case .Reserve: hit_barrier(s, .After_Reserve)

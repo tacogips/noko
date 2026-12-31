@@ -159,6 +159,7 @@ watch_append :: proc(s: ^Session, sample: rs.Sample, command: rs.Command, decisi
 	}
 	if decision.status == .Idle {return .Idle}
 	if !selection.visited {return fail_store(s, .Corrupt, .Acknowledge)}
+	before := s.head.terminal.cause
 	s.head, s.scratch, s.stamp = s.scratch, s.head, stamp
 	w.current, w.provisional = w.provisional, w.current
 	trace_record(s, decision.record)
@@ -166,6 +167,7 @@ watch_append :: proc(s: ^Session, sample: rs.Sample, command: rs.Command, decisi
 	when RUNHOST_DRIVER {cut_point("cut_before_receipt", cut.op, cut.attempt, cut.revision)}
 	if reason := publish_receipt(s, previous); reason != .None {return fail_store(s, reason, .Acknowledge)}
 	when RUNHOST_DRIVER {cut_point("cut_after_receipt", cut.op, cut.attempt, cut.revision)}
+	note_terminal_commit(s, before, decision.record.event.op)
 	#partial switch decision.record.event.op {
 	case .Reserve: hit_barrier(s, .After_Reserve)
 	case .Dispatch: hit_barrier(s, .After_Dispatch)

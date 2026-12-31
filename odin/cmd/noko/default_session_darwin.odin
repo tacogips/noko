@@ -366,7 +366,7 @@ session_show :: proc(home: string, n: u64, text: string, o: ^Session_Options) ->
 }
 
 @(private = "file")
-session_resume :: proc(home: string, n: u64, args: []string) -> int {
+session_resume :: proc(home: string, n: u64, args: []string, completed: ^bool = nil) -> int {
 	facts, code := session_entry(home, n, args[1])
 	if code != 0 {return code}
 	if !facts.journal {
@@ -384,26 +384,26 @@ session_resume :: proc(home: string, n: u64, args: []string) -> int {
 	defer delete(request)
 	request[0], request[1], request[2], request[3] = "--store", path, "--run-id", args[1]
 	copy(request[4:], args[2:])
-	return runhost.process_main("resume", request)
+	return runhost.process_main("resume", request, completed = completed)
 }
 
 // args is argv after `session`, admitted by default_session_routed.
-default_session_main :: proc(args: []string) -> int {
+default_session_main :: proc(args: []string, completed: ^bool = nil) -> int {
 	home := process_home()
 	if home == "" {
 		default_no_home_say(SESSION_PREFIX)
 		return 2
 	}
-	return default_session_at(home, args)
+	return default_session_at(home, args, completed = completed)
 }
 
 // The same over a named home folder, which the tests make private.
-default_session_at :: proc(home: string, args: []string, io := Session_IO{}) -> int {
+default_session_at :: proc(home: string, args: []string, io := Session_IO{}, completed: ^bool = nil) -> int {
 	verb := args[0]
 	if verb == "resume" {
 		n, ok := runhome.number_of(args[1])
 		if !ok {return session_usage()}
-		return session_resume(home, n, args)
+		return session_resume(home, n, args, completed)
 	}
 	if verb == "show" {
 		if len(args) < 2 {return session_usage()}

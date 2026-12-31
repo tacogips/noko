@@ -156,7 +156,7 @@ named_storage_apart :: proc(st: ^Named_Run_State, path: string) -> bool {
 	return db == "" || !catalog_run_nested(resolved, db)
 }
 
-named_combined_start :: proc(st: ^Named_Run_State, req: ^runhost.Request) -> int {
+named_combined_start :: proc(st: ^Named_Run_State, req: ^runhost.Request, completed: ^bool = nil) -> int {
 	if !named_storage_apart(st, req.root) {return named_failure(1, "store root refused")}
 	st.catalog_state = {
 		root = st.access.root,
@@ -164,7 +164,7 @@ named_combined_start :: proc(st: ^Named_Run_State, req: ^runhost.Request) -> int
 		inputs = ph.input_view(&req.inputs),
 	}
 	host := runhost.Catalog_Host{ctx = st, begin = named_combined_begin, revalidate = named_combined_revalidate, release = named_combined_release}
-	code := runhost.catalog_main(req^, &host)
+	code := runhost.catalog_main(req^, &host, completed = completed)
 	if !named_combined_release(st) && code == 0 {code = 1}
 	if st.catalog_state.retained {_ = catalog_run_close_owner(&st.catalog_state)}
 	return code

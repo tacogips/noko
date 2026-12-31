@@ -405,6 +405,7 @@ journal_install :: proc(j: ^Window_Journal, successor: st.Stamp, op: rs.Operatio
 		journal_stop(j, reason, .Acknowledge)
 		return .Error
 	}
+	note_terminal_commit(s, old.terminal.cause, op)
 	switch op {
 	case .Reserve: hit_barrier(s, .After_Reserve)
 	case .Dispatch: hit_barrier(s, .After_Dispatch)

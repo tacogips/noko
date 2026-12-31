@@ -147,7 +147,7 @@ load_launch_options :: proc(o: ^dr.Run_Options, req: rh.Request, variables, patc
 }
 
 @(private)
-direct_effective_run :: proc(o: ^dr.Run_Options, tail: []string) -> int {
+direct_effective_run :: proc(o: ^dr.Run_Options, tail: []string, completed: ^bool = nil) -> int {
 	req, kind := rh.parse_request(RUN_COMMAND, tail)
 	if kind != .Ok {return fail_direct(2, RUN_COMMAND, "invalid arguments")}
 	a := context.allocator
@@ -160,5 +160,5 @@ direct_effective_run :: proc(o: ^dr.Run_Options, tail: []string) -> int {
 	defer rh.effective_release(&frozen)
 	intent, error := rh.launch_prepare_effective(req, options, &frozen, false, a)
 	if error != "" {return fail_direct(1, RUN_COMMAND, error)}
-	return rh.effective_main(&intent, a)
+	return rh.effective_main(&intent, a, completed)
 }

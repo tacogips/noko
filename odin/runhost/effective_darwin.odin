@@ -408,7 +408,7 @@ effective_confirm :: proc(intent: ^Launch_Intent, view: ^View, receipt: ^Receipt
 	return effective_record_matches_at(host, device, intent.bound_values, intent.bound_values.allocator)
 }
 
-effective_main :: proc(intent: ^Launch_Intent, a: mem.Allocator) -> int {
+effective_main :: proc(intent: ^Launch_Intent, a: mem.Allocator, completed: ^bool = nil) -> int {
 	if intent == nil || intent.bound_values == nil {return 2}
 	fr.native_ignore_sigpipe()
 	run := Launch_Run{intent = intent, a = a}
@@ -421,6 +421,7 @@ effective_main :: proc(intent: ^Launch_Intent, a: mem.Allocator) -> int {
 	code := render_report(&out, platform, a)
 	when RUNHOST_DRIVER {driver_evidence_end()}
 	trace_close(&trace, &out, platform)
+	publish_completion(completed, &out)
 	return code
 }
 

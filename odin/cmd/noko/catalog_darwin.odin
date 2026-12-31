@@ -59,7 +59,7 @@ catalog_directory :: proc(path: string) -> i32 {
 // Dispatch is by the verb the shared descriptor table selects. Each handler
 // parses with exactly that verb's grant, so no verb can reach another's
 // rights. An unknown verb or an empty tail is a usage error (2).
-catalog_dispatch :: proc(tail: []string) -> int {
+catalog_dispatch :: proc(tail: []string, completed: ^bool = nil) -> int {
  if len(tail) == 0 { return 2 }
  d, found := catalog.cli_descriptor(tail[0])
  if !found { return 2 }
@@ -72,7 +72,7 @@ catalog_dispatch :: proc(tail: []string) -> int {
  case .Compare: return catalog_compare(tail)
  case .Receipt: return catalog_receipt(tail)
  case .Inspect, .Validate: return catalog_admission(tail)
- case .Run: return catalog_run(tail)
+ case .Run: return catalog_run(tail, completed)
  }
  return 2
 }
@@ -202,7 +202,7 @@ catalog_admission :: proc(args: []string) -> int {
 }
 
 
-catalog_run :: proc(args: []string) -> int {
+catalog_run :: proc(args: []string, completed: ^bool = nil) -> int {
  parsed, ok := catalog.cli_parse(args, {.Run})
  if !ok || parsed.descriptor.verb != .Run { return 2 }
  // The permissions come only from this command line and live until return.
@@ -228,7 +228,7 @@ catalog_run :: proc(args: []string) -> int {
  }
  cfg := fr.Run_Config{run_id = 1, max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
  if result, handled := catalog_probe_run(&selection, runtime, cfg); handled { return result }
- return phcli.run_admitted_main(&selection.plan, runtime, cfg)
+ return phcli.run_admitted_main(&selection.plan, runtime, cfg, completed)
 }
 
 catalog_descriptor :: proc(value: string) -> i32 {

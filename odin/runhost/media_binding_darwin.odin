@@ -254,7 +254,7 @@ media_execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^
 }
 
 // The local CLI enters here only for a selected durable FILE invocation.
-media_main :: proc(verb: string, tail: []string, adapter: Media_Adapter) -> int {
+media_main :: proc(verb: string, tail: []string, adapter: Media_Adapter, completed: ^bool = nil) -> int {
 	fr.native_ignore_sigpipe()
 	req, parsed := parse_request(verb, tail)
 	platform := native_platform()
@@ -273,5 +273,6 @@ media_main :: proc(verb: string, tail: []string, adapter: Media_Adapter) -> int 
 	code := render_report(&out, platform, context.allocator)
 	when RUNHOST_DRIVER {driver_evidence_end()}
 	trace_close(&trace, &out, platform)
+	publish_completion(completed, &out)
 	return code
 }

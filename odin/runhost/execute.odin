@@ -17,6 +17,7 @@ import "core:sync"
 
 @(private)
 Session :: struct {
+	fresh_terminal: bool, // set only by an acknowledged live terminal transition
 	a:           mem.Allocator,
 	platform:    Platform,
 	watch:       ^Watch_Runtime,
@@ -360,7 +361,10 @@ execute_with_host :: proc(
 	s.clock_ctx = {platform = platform}
 	execute_session(s, out)
 	// Joins the workers first. The exit is decided only after every release.
+	fresh := s.fresh_terminal && (req.op == .Run || req.op == .Resume || req.op == .Continue) &&
+	         out.kind == .View_Report && !out.has_unknown
 	if !cleanup_session(s) {out.cleanup_failed = true}
+	out.fresh_terminal = fresh && !out.cleanup_failed
 	return exit_for_report(out)
 }
 

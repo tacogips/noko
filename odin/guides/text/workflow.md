@@ -103,3 +103,7 @@ scanned one level deep, and --base takes the same forms to supply parents only. 
 only reports; with --dir it writes the converted definitions into that directory, which must be
 outside every source folder. It opens no catalog and starts no agent.
 Exit 0 success, 1 failure, 2 usage. See `noko help run`, `noko help session`, `noko help package`.
+
+On macOS, a newly finished workflow can run due storage retention after its
+normal report when you have enabled standing consent for the user or project
+scope. See `noko help gc` for the consent commands and interval settings.

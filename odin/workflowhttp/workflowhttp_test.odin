@@ -126,6 +126,8 @@ Fake :: struct {
 	verdict:     httpturns.Verdict,
 	use_real_check: bool,
 	arms, secrets, runs: int,
+	retention_joins: int,
+	retention_status: fr.Status,
 	offers:      int, // of the last bound run
 	offers_ok:   bool,
 	ids:         [256]u8, // its offered node ids, each followed by a comma
@@ -815,4 +817,46 @@ the_broker_lends_the_key_at_most_sixty_four_times :: proc(t: ^testing.T) {
 	empty := Broker{nodes = 1}
 	testing.expect(t, !broker_redeem(&empty, handle_of(0), use_key, &log))
 	testing.expect(t, !broker_redeem(&b, handle_of(1), use_key, &log))
+}
+
+
+@(private = "file")
+retention_run_bound :: proc(ctx: rawptr, plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, g: Grant,
+                            credential: string, _revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result {
+	f := (^Fake)(ctx)
+	f.runs += 1
+	scheduler := fr.Host {
+		ctx = f,
+		now_ms = h_now,
+		cancelled = h_stopped,
+		start = proc(ctx: rawptr, job: ^fr.Job) -> bool {
+			fr.job_complete(job, (^Fake)(ctx).retention_status, transmute([]u8)string("joined"))
+			return true
+		},
+		join = proc(ctx: rawptr, _job: ^fr.Job) {
+			(^Fake)(ctx).retention_joins += 1
+		},
+	}
+	return run_bound(plan, bound, cfg, scheduler, g, credential, {revoked = never}, a)
+}
+
+@(test)
+http_cli_publishes_only_a_new_joined_terminal_result :: proc(t: ^testing.T) {
+	for status in ([2]fr.Status{.Ok, .Failed}) {
+		f := fake_new(ONE)
+		f.retention_status = status
+		h := Host{&f, h_snapshot, h_write, h_check, h_fd_open, h_arm, h_disarm, h_secret, h_stopped, h_now, h_run}
+		completed := false
+		code := execute_with(GOOD[:], h, retention_run_bound, context.allocator, &completed)
+		testing.expect(t, completed)
+		testing.expect_value(t, f.retention_joins, 1)
+		testing.expect_value(t, code, 0 if status == .Ok else 1)
+	}
+	f := fake_new(ONE)
+	f.stopped = true
+	h := Host{&f, h_snapshot, h_write, h_check, h_fd_open, h_arm, h_disarm, h_secret, h_stopped, h_now, h_run}
+	completed := false
+	_ = execute_with(GOOD[:], h, retention_run_bound, context.allocator, &completed)
+	testing.expect(t, !completed)
+	testing.expect_value(t, f.runs, 0)
 }

@@ -22,14 +22,18 @@ import "core:time"
 GC_USAGE :: "noko gc [--scope user|project|all] [--working-dir PATH] [--yes] [--dry-run] [--output text|json]\n" +
 	"       [--results-max-age-days N] [--results-max-total-bytes N]\n" +
 	"       [--messages-max-age-days N] [--messages-max-total-bytes N]\n" +
-	"       [--logs-max-age-days N] [--logs-max-total-bytes N]"
+	"       [--logs-max-age-days N] [--logs-max-total-bytes N]" +
+	"\nnoko gc --scope user|project (--arm-automatic --yes | --disarm-automatic) [--dry-run] [--output text|json]"
 
 // Fault control for the gate only: deletion without `--yes`.
 GC_DEFAULT_APPLY :: #config(GC_MUTANT_DEFAULT_APPLY, false)
 
-@(private = "file")
+Gc_Action :: enum {Sweep, Arm, Disarm}
+
 Gc_Options :: struct {
 	scope:       gs.Scope,
+	action:      Gc_Action,
+	dry:         bool,
 	mode:        gs.Mode,
 	json:        bool,
 	help:        bool,
@@ -54,11 +58,17 @@ gc_parse :: proc(args: []string) -> (opts: Gc_Options, ok: bool) {
 	}
 	values: [Flag]string
 	given: bit_set[Flag]
-	yes, dry := GC_DEFAULT_APPLY, false
+	duplicate := false
+	yes, dry := false, false
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "--help" || arg == "-h" {
 			opts.help = true
+			continue
+		}
+		if arg == "--arm-automatic" || arg == "--disarm-automatic" {
+			if opts.action != .Sweep {return opts, false}
+			opts.action = .Arm if arg == "--arm-automatic" else .Disarm
 			continue
 		}
 		if arg == "--yes" {
@@ -84,10 +94,12 @@ gc_parse :: proc(args: []string) -> (opts: Gc_Options, ok: bool) {
 			value = args[i]
 		}
 		if len(value) == 0 {return opts, false}
+		duplicate = duplicate || flag in given
 		values[flag] = value
 		given += {flag}
 	}
-	opts.mode = .Apply if yes && !dry else .Preview
+	opts.mode = .Apply if (yes || GC_DEFAULT_APPLY) && !dry else .Preview
+	opts.dry = dry
 	if opts.help {return opts, true}
 	if .Scope in given {
 		switch values[.Scope] {
@@ -103,6 +115,11 @@ gc_parse :: proc(args: []string) -> (opts: Gc_Options, ok: bool) {
 		case "text": opts.json = false
 		case: return opts, false
 		}
+	}
+	if opts.action != .Sweep {
+		if duplicate || .Scope not_in given || opts.scope == .All ||
+		   (.Working_Dir in given) || (given - {.Scope, .Output}) != {} ||
+		   (opts.action == .Arm) != yes {return opts, false}
 	}
 	opts.working_dir = values[.Working_Dir]
 	Limit_Flags :: struct {
@@ -125,7 +142,6 @@ gc_parse :: proc(args: []string) -> (opts: Gc_Options, ok: bool) {
 }
 
 // False only when the entry is provably missing.
-@(private = "file")
 gc_exists :: proc(path: string, allocator: mem.Allocator) -> bool {
 	name, err := strings.clone_to_cstring(path, allocator)
 	if err != nil {return true}
@@ -133,14 +149,12 @@ gc_exists :: proc(path: string, allocator: mem.Allocator) -> bool {
 	return posix.lstat(name, &s) == .OK || posix.errno() != .ENOENT
 }
 
-@(private = "file")
 gc_env :: proc(name: cstring) -> (string, bool) {
 	value := posix.getenv(name)
 	if value == nil {return "", false}
 	return string(value), true
 }
 
-@(private = "file")
 gc_fail :: proc(code: int, why: string) -> int {
 	_ = write_stderr("noko: error: gc: ")
 	_ = write_stderr(why)
@@ -157,7 +171,6 @@ gc_within :: proc(path, base: string) -> bool {
 
 // A linked `.noko` is never read. It is admitted only when its own target is
 // selected, which then reports the unsafe root and fails.
-@(private = "file")
 gc_config :: proc(
 	base: string,
 	root_selected: bool,
@@ -190,7 +203,9 @@ gc_main :: proc(args: []string) -> int {
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil {return gc_fail(1, "out of memory")}
 	defer virtual.arena_destroy(&arena)
-	return gc_run(opts, virtual.arena_allocator(&arena))
+	allocator := virtual.arena_allocator(&arena)
+	if opts.action != .Sweep {return gc_automatic_command(opts, allocator)}
+	return gc_run(opts, allocator)
 }
 
 @(private = "file")
@@ -250,34 +265,13 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 	bound := false
 	mode := opts.mode
 	paths: ct.Runtime_Paths
-	location, located := ct.resolve_config_path(xdg, home, allocator)
-	if located == .None {
-		admission := ct.admit_config(location, home, allocator)
-		if admission.state != .Invalid {
-			bound, paths = true, admission.config.paths
-		}
-	}
+	paths, bound = gc_runtime(xdg, home, allocator)
 	if !bound {mode = .Preview}
 	database_present := bound && gc_exists(paths.database, allocator)
 
-	Selected :: struct {
-		kind:        gs.Kind,
-		base, root:  string,
-	}
-	selected: [gs.MAX_TARGETS]Selected
-	count := 0
-	if opts.scope != .Project {
-		if gsl.entry_present(home, {".noko"}) || gsl.entry_present(home, {".noko", "nokoapp"}) || database_present || !bound {
-			root := strings.concatenate({home, "/.noko"}, allocator)
-			selected[count] = {.User, home, root}
-			count += 1
-		}
-	}
-	if opts.scope != .User && project != home && gsl.entry_present(project, {".noko"}) {
-		root := strings.concatenate({project, "/.noko"}, allocator)
-		selected[count] = {.Project, project, root}
-		count += 1
-	}
+	selected, count, selected_ok := gc_targets(opts.scope, home, project, database_present, bound, allocator)
+	if !selected_ok {return gc_fail(1, "out of memory")}
+
 
 	inputs: [gs.MAX_TARGETS]gs.Target_Input
 	for s, i in selected[:count] {
@@ -338,38 +332,16 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 	store := gs.Store{bound = bound}
 	if bound {store.database_path = paths.database}
 	if count > 0 && !inputs[0].unsafe_root && bound && gs.pruning_requested(inputs[:count]) {
-		policy := inputs[0].policy
-		// Without the defaults the layout is not known to be the default one.
-		defaults, known := ct.default_runtime_paths(home, allocator)
-		request := gsr.Store_Request {
-			database       = paths.database,
-			artifact_root  = paths.artifact_root,
-			default_layout = known && paths.database == defaults.database && paths.artifact_root == defaults.artifact_root,
-			mode           = mode,
-			results        = policy.limits[.Results],
-			messages       = policy.limits[.Messages],
-			independent    = policy.independent,
-			kept           = kept[:],
-			now            = tr.from_unix_nanos(i64(now)),
-		}
-		store.run = gsr.run_store(request, allocator)
+		store.run = gc_store(home, paths, inputs[0].policy, kept[:], now, mode, nil, allocator)
 	}
 	if mode == .Apply {
 		for s, i in selected[:count] {
 			input := &inputs[i]
 			if input.logs != .Listed {continue}
 			parts := log_parts[i]
-			removal, removed := gsr.remove_logs(
-				{
-					base = s.base,
-					parts = parts[:log_depth[i]],
-					kind = s.kind,
-					entries = input.entries,
-					limits = input.policy.limits[.Logs],
-					now_ns = now,
-					mode = mode,
-				},
-				allocator,
+			removal, removed := gc_logs(
+				s.base, parts[:log_depth[i]], s.kind, input.entries,
+				input.policy, now, nil, allocator,
 			)
 			input.removal, input.removal_failed = removal, !removed
 		}
@@ -386,4 +358,66 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 		}
 	}
 	return 1 if gs.report_failed(&report) else 0
+}
+
+gc_runtime :: proc(xdg, home: string, allocator: mem.Allocator) -> (ct.Runtime_Paths, bool) {
+	location, located := ct.resolve_config_path(xdg, home, allocator)
+	if located == .None {
+		admission := ct.admit_config(location, home, allocator)
+		if admission.state != .Invalid {
+			return admission.config.paths, true
+		}
+	}
+	return {}, false
+}
+
+
+// Both entry points use the same store and log removal requests.
+gc_store :: proc(home: string, paths: ct.Runtime_Paths, policy: gs.Policy, kept: []string,
+                 now: i128, mode: gs.Mode, stop: gsr.Stop, allocator: mem.Allocator, parent: Maybe(gsr.Store_Parent) = nil) -> gs.Store_Run {
+	defaults, known := ct.default_runtime_paths(home, allocator)
+	return gsr.run_store({
+		database = paths.database,
+		artifact_root = paths.artifact_root,
+		default_layout = known && paths.database == defaults.database && paths.artifact_root == defaults.artifact_root,
+		mode = mode,
+		results = policy.limits[.Results],
+		messages = policy.limits[.Messages],
+		independent = policy.independent,
+		kept = kept,
+		now = tr.from_unix_nanos(i64(now)),
+		stop = stop,
+		parent = parent,
+	}, allocator)
+}
+
+gc_logs :: proc(base: string, parts: []string, kind: gs.Kind, entries: []gs.Log_Entry,
+                policy: gs.Policy, now: i128, stop: gsr.Stop, allocator: mem.Allocator) -> (gs.Log_Removal, bool) {
+	return gsr.remove_logs({
+		base = base, parts = parts, kind = kind, entries = entries,
+		limits = policy.limits[.Logs], now_ns = now, mode = .Apply, stop = stop,
+	}, allocator)
+}
+
+
+Gc_Target :: struct {
+	kind: gs.Kind,
+	base, root: string,
+}
+
+gc_targets :: proc(scope: gs.Scope, home, project: string, database_present, bound: bool,
+                   allocator: mem.Allocator) -> (targets: [gs.MAX_TARGETS]Gc_Target, count: int, ok: bool) {
+	if scope != .Project && (gsl.entry_present(home, {".noko"}) || database_present || !bound) {
+		root, err := strings.concatenate({home, "/.noko"}, allocator)
+		if err != nil {return {}, 0, false}
+		targets[count] = {.User, home, root}
+		count += 1
+	}
+	if scope != .User && project != home && gsl.entry_present(project, {".noko"}) {
+		root, err := strings.concatenate({project, "/.noko"}, allocator)
+		if err != nil {return {}, 0, false}
+		targets[count] = {.Project, project, root}
+		count += 1
+	}
+	return targets, count, true
 }

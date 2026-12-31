@@ -99,7 +99,7 @@ named_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Cata
 
 // Everything that can refuse happens before a number is taken. The selection
 // is released before the number is reserved, so no catalog lock is held.
-named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
+named_run_main :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bool = nil) -> int {
 	name := o.positional[0]
 	variables, variables_err := new(Direct_Variables)
 	if variables_err != nil {return direct_memory_failure()}
@@ -272,7 +272,7 @@ named_run_main :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 		access = access, root_open = root_open, catalog_present = catalog_present,
 		visible = &visible, preflight = selected, instance = instance,
 	}
-	code := named_combined_start(&state, &req)
+	code := named_combined_start(&state, &req, completed)
 	if code != 0 {
 		facts, inspected := runhome.inspect(home, n)
 		switch {

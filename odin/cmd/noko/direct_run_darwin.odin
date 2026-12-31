@@ -183,7 +183,7 @@ direct_add_inputs :: proc(o: ^directrun.Run_Options, variables: ^Direct_Variable
 
 // Starts one parsed catalog request over an open root. begin takes the catalog
 // writer and is catalog_run_begin or a wrapper that waits for it.
-direct_catalog_start :: proc(root: catalog.Verified_Root, req: ^runhost.Request, begin: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status) -> int {
+direct_catalog_start :: proc(root: catalog.Verified_Root, req: ^runhost.Request, begin: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status, completed: ^bool = nil) -> int {
 	if !catalog_run_roots_apart(root, req.root) {return fail_direct(1, RUN_COMMAND, "store root refused")}
 	state := Catalog_Run_State{
 		root     = root,
@@ -191,7 +191,7 @@ direct_catalog_start :: proc(root: catalog.Verified_Root, req: ^runhost.Request,
 		inputs   = ph.input_view(&req.inputs),
 	}
 	host := runhost.Catalog_Host{ctx = &state, begin = begin, revalidate = catalog_run_revalidate, release = catalog_run_release}
-	code := runhost.catalog_main(req^, &host)
+	code := runhost.catalog_main(req^, &host, completed = completed)
 	// The host releases after publication. An early return leaves the abort here.
 	if state.opened && !catalog_run_release(&state) && code == 0 {code = 1}
 	return code
@@ -200,7 +200,7 @@ direct_catalog_start :: proc(root: catalog.Verified_Root, req: ^runhost.Request,
 // The durable catalog route. The grant and keys are judged by the runner's own
 // parser before any variable file, catalog or store is opened.
 @(private = "file")
-direct_catalog_run :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
+direct_catalog_run :: proc(o: ^directrun.Run_Options, tail: []string, completed: ^bool = nil) -> int {
 	req, kind := runhost.parse_request("run", tail)
 	if kind != .Ok || !req.has_snapshot {return fail_direct(2, RUN_COMMAND, "invalid arguments")}
 
@@ -215,10 +215,10 @@ direct_catalog_run :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 	if found == .Absent {return fail_direct(1, RUN_COMMAND, "catalog unavailable", NO_WORKFLOW_TEXT)}
 	if found != .Ready {return 1 if access.fallback else fail_direct(1, RUN_COMMAND, "catalog unavailable")}
 	defer catalog_close_root(access.root)
-	return direct_catalog_start(access.root, &req, catalog_run_begin)
+	return direct_catalog_start(access.root, &req, catalog_run_begin, completed)
 }
 
-direct_run_main :: proc(args: []string) -> int {
+direct_run_main :: proc(args: []string, completed: ^bool = nil) -> int {
 	options, refusal := directrun.parse_run(args)
 	if refusal.code != .None {return fail_direct(2, RUN_COMMAND, directrun.refusal_text(refusal.code), refusal.name)}
 	if options.help {
@@ -229,12 +229,12 @@ direct_run_main :: proc(args: []string) -> int {
 	buf: [directrun.MAX_DELEGATED]string
 	tail := directrun.delegated_tail(&options, &buf)
 	switch options.route {
-	case .Standalone: return phcli.run_main(tail)
+	case .Standalone: return phcli.run_main(tail, completed)
 	case .Durable:
-		if options.present & directrun.EFFECTIVE_OPTIONS != {} {return direct_effective_run(&options, tail)}
-		return runhost.process_main(RUN_COMMAND, tail)
-	case .Catalog: return direct_catalog_run(&options, tail)
-	case .Named: return named_run_main(&options, tail)
+		if options.present & directrun.EFFECTIVE_OPTIONS != {} {return direct_effective_run(&options, tail, completed)}
+		return runhost.process_main(RUN_COMMAND, tail, completed = completed)
+	case .Catalog: return direct_catalog_run(&options, tail, completed)
+	case .Named: return named_run_main(&options, tail, completed)
 	case .Submit: return 2
 	}
 	return 2

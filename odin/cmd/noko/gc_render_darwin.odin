@@ -7,7 +7,6 @@ package main
 import gs "../../gcsweep"
 import "core:strings"
 
-@(private = "file")
 gc_text :: proc(b: ^strings.Builder, s: string) {
 	strings.write_byte(b, '"')
 	for i in 0 ..< len(s) {

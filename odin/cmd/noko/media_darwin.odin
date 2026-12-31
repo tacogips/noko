@@ -30,10 +30,10 @@ Media_Selection :: struct {
 }
 
 @(private)
-media_process_main :: proc(verb: string, tail: []string) -> int {
+media_process_main :: proc(verb: string, tail: []string, completed: ^bool = nil) -> int {
 	// lifetime: the CLI composition outlives all physically joined workers.
 	adapter := media_native_cli()
-	return rh.media_main(verb, tail, media_cli_adapter(&adapter))
+	return rh.media_main(verb, tail, media_cli_adapter(&adapter), completed)
 }
 
 @(private)

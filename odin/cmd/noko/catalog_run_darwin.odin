@@ -185,7 +185,7 @@ catalog_run_roots_apart :: proc(root: catalog.Verified_Root, store: string) -> b
 
 // Entry for `noko workflow run --store ROOT --run-id N --catalog-snapshot ...`.
 // Parsing happens before any catalog or store access.
-catalog_workflow_run :: proc(tail: []string) -> int {
+catalog_workflow_run :: proc(tail: []string, completed: ^bool = nil) -> int {
  if len(tail) == 3 && tail[0] == "--store" && tail[1] == runhost.CATALOG_OPTION && tail[2] == "--help" {
   fr.native_ignore_sigpipe()
   return 0 if pdfcli.write_all(.Out, runhost.HELP_RUN_CATALOG) else 1
@@ -219,7 +219,7 @@ catalog_workflow_run_checked :: proc(req: runhost.Request, pair: Maybe(catalog.D
  cfg: Public_Workflow_Config
  adapter := public_workflow_adapter(&cfg)
  defer public_workflow_config_release(&cfg)
- code := runhost.catalog_main(req, &host, adapter)
+ code := runhost.catalog_main(req, &host, adapter, completed)
  // The host releases after publication. An early return leaves the abort here.
  if state.opened { _ = catalog_run_release(&state) }
  if state.retained { _ = catalog_run_close_owner(&state) }

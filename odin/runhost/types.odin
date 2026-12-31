@@ -372,6 +372,8 @@ Report_Kind :: enum u8 {
 }
 
 Report :: struct {
+	// In-process evidence only. A reopened or ambiguous result never sets it.
+	fresh_terminal: bool,
 	kind:       Report_Kind,
 	code:       [80]u8,
 	code_len:   int,

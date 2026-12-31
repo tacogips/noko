@@ -142,10 +142,10 @@ darwin_host :: proc(d: ^Darwin_Ctx) -> Host {
 }
 
 // Entry for `noko workflow run ...`; `tail` is argv after `workflow run`.
-run_main :: proc(tail: []string) -> int {
+run_main :: proc(tail: []string, completed: ^bool = nil) -> int {
 	ignore_sigpipe()
 	dctx := Darwin_Ctx{a = context.allocator}
-	return execute_run_windows(darwin_host(&dctx), tail, context.allocator)
+	return execute_run_windows(darwin_host(&dctx), tail, context.allocator, completed)
 }
 
 // Entry for `noko workflow validate ...`; `tail` is argv after
@@ -157,8 +157,8 @@ validate_main :: proc(tail: []string) -> int {
 }
 
 // Execute the caller-owned admitted plan synchronously through the normal host.
-run_admitted_main :: proc(plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config) -> int {
+run_admitted_main :: proc(plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, completed: ^bool = nil) -> int {
  ignore_sigpipe()
  dctx := Darwin_Ctx{a = context.allocator}
- return execute_admitted(darwin_host(&dctx), plan, caps, cfg, false, context.allocator)
+ return execute_admitted(darwin_host(&dctx), plan, caps, cfg, false, context.allocator, completed)
 }

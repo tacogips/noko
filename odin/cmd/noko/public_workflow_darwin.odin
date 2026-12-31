@@ -176,10 +176,10 @@ public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a:
 }
 
 @(private)
-public_workflow_process_main :: proc(verb: string, tail: []string) -> int {
+public_workflow_process_main :: proc(verb: string, tail: []string, completed: ^bool = nil) -> int {
 	// lifetime: cfg outlives every worker through process_main's pool join.
 	cfg: Public_Workflow_Config
 	adapter := public_workflow_adapter(&cfg)
 	defer public_workflow_config_release(&cfg)
-	return rh.process_main(verb, tail, state_route_link(), adapter)
+	return rh.process_main(verb, tail, state_route_link(), adapter, completed)
 }

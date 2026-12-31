@@ -49,7 +49,7 @@ execute :: proc(tail: []string, h: Host, a: mem.Allocator) -> int {
 
 // execute. A non-nil bound_run is called in place of h.run.
 @(private)
-execute_with :: proc(tail: []string, h: Host, bound_run: Bound_Run, a: mem.Allocator) -> int {
+execute_with :: proc(tail: []string, h: Host, bound_run: Bound_Run, a: mem.Allocator, completed: ^bool = nil) -> int {
 	req, ok := decide(tail)
 	if !ok {
 		return refuse(h, .Usage)
@@ -112,6 +112,7 @@ execute_with :: proc(tail: []string, h: Host, bound_run: Bound_Run, a: mem.Alloc
 
 	res, rcode := run_armed(h, bound_run, req, plan, &bound, collector, a)
 	defer fr.run_result_release(&res)
+	fr.note_joined_completion(completed, &res)
 	if rcode != .None {
 		return refuse(h, rcode)
 	}
@@ -277,9 +278,9 @@ native_host :: proc(n: ^Native) -> Host {
 }
 
 // `tail` is argv after `workflow run`.
-process_main :: proc(tail: []string) -> int {
+process_main :: proc(tail: []string, completed: ^bool = nil) -> int {
 	fr.native_ignore_sigpipe()
 	native := native_claim(tail)
 	defer native_release(&native)
-	return execute_with(tail, native_host(&native), host_run_bound, context.allocator)
+	return execute_with(tail, native_host(&native), host_run_bound, context.allocator, completed)
 }

@@ -241,6 +241,7 @@ do_append :: proc(
 			}
 			cut_point("cut_after_receipt", cut.op, cut.attempt, cut.revision)
 		}
+		note_terminal_commit(s, old_head.terminal.cause, record.event.op)
 		switch record.event.op {
 		case .Reserve: hit_barrier(s, .After_Reserve)
 		case .Dispatch: hit_barrier(s, .After_Dispatch)

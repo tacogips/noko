@@ -157,12 +157,12 @@ execute_run :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
 
 // Additive explicit opt in for the standalone run path. Same pipeline as
 // execute_run with the checked window compile and the window execute entry.
-execute_run_windows :: proc(h: Host, full_tail: []string, a: mem.Allocator) -> int {
-	return run_body(h, full_tail, a, true)
+execute_run_windows :: proc(h: Host, full_tail: []string, a: mem.Allocator, completed: ^bool = nil) -> int {
+	return run_body(h, full_tail, a, true, completed)
 }
 
 @(private)
-run_body :: proc(h: Host, full_tail: []string, a: mem.Allocator, windows: bool) -> int {
+run_body :: proc(h: Host, full_tail: []string, a: mem.Allocator, windows: bool, completed: ^bool = nil) -> int {
 	usage_args: [MAX_STANDALONE_USAGE_TAIL]string
 	tail, want_usage, usage_ok := strip_usage(full_tail, usage_args[:])
 	if !usage_ok { return report_run_code(h, .Usage) }
@@ -229,7 +229,7 @@ run_body :: proc(h: Host, full_tail: []string, a: mem.Allocator, windows: bool) 
 		if h.check_grant == nil || !h.check_grant(h.ctx, gp) { return report_run_code(h, .Denied) }
 	}
 	cfg := fr.Run_Config{run_id = 1, max_steps = req.max_steps, deadline_ms = req.deadline_ms, grant = gp, usage = collector}
-	return admitted_body(h, &plan, caps, cfg, strict, a, windows)
+	return admitted_body(h, &plan, caps, cfg, strict, a, windows, completed)
 }
 
 // The one place that picks the compile mode. A grant never selects it.
@@ -241,8 +241,8 @@ open_for :: proc(source: []u8, caps: fp.Capabilities, a: mem.Allocator, windows:
 
 // The caller retains ownership of plan and keeps it alive through execution.
 // Closed to tagged window plans, which local.execute refuses.
-execute_admitted :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator) -> int {
-	return admitted_body(h, plan, caps, cfg, strict, a, false)
+execute_admitted :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator, completed: ^bool = nil) -> int {
+	return admitted_body(h, plan, caps, cfg, strict, a, false, completed)
 }
 
 // Additive entry for a plan opened with planhost.open_checked.
@@ -251,7 +251,7 @@ execute_admitted_windows :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities,
 }
 
 @(private)
-admitted_body :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator, windows: bool) -> int {
+admitted_body :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator, windows: bool, completed: ^bool = nil) -> int {
 	// Refused before the driver, the signals or any child exist, in one line
 	// for both the strict and the plain form.
 	if cfg.grant != nil {
@@ -269,6 +269,7 @@ admitted_body :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Ru
 	}
 	h.disarm(h.ctx)
 	if ediag.code != .None { return diag_fail_run(h, ediag, strict) }
+	fr.note_joined_completion(completed, &res)
 
 	if res.code != .None {
 		c := res.code

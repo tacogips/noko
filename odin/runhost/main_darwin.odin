@@ -96,7 +96,7 @@ review_write_error :: proc(out: ^Report, platform: Platform) -> bool {
 }
 
 // verb is one of run/status/cancel/resume; tail is argv after the verb.
-process_main :: proc(verb: string, tail: []string, links := statestephost.Route_Link{}, public_native := Native_Adapter{}) -> int {
+process_main :: proc(verb: string, tail: []string, links := statestephost.Route_Link{}, public_native := Native_Adapter{}, completed: ^bool = nil) -> int {
 	fr.native_ignore_sigpipe()
 	req, kind := parse_request(verb, tail)
 	platform := native_platform()
@@ -127,6 +127,7 @@ process_main :: proc(verb: string, tail: []string, links := statestephost.Route_
 	code := render_report(&out, platform, context.allocator)
 	when RUNHOST_DRIVER {driver_evidence_end()}
 	trace_close(&trace, &out, platform)
+	publish_completion(completed, &out)
 	return code
 }
 
@@ -134,7 +135,7 @@ process_main :: proc(verb: string, tail: []string, links := statestephost.Route_
 // typed caller, and host is the authorized adapter. Both are borrowed for the
 // call. Without a snapshot or a complete adapter this is a usage error that
 // touches no store. The report is rendered like any other durable run.
-catalog_main :: proc(req: Request, host: ^Catalog_Host, public_native := Native_Adapter{}) -> int {
+catalog_main :: proc(req: Request, host: ^Catalog_Host, public_native := Native_Adapter{}, completed: ^bool = nil) -> int {
 	fr.native_ignore_sigpipe()
 	platform := native_platform()
 	trace: Trace
@@ -144,6 +145,7 @@ catalog_main :: proc(req: Request, host: ^Catalog_Host, public_native := Native_
 	_ = execute_catalog(req, host, platform, context.allocator, &out)
 	code := render_report(&out, platform, context.allocator)
 	trace_close(&trace, &out, platform)
+	publish_completion(completed, &out)
 	return code
 }
 

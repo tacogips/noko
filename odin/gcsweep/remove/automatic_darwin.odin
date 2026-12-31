@@ -169,6 +169,11 @@ AUTO_BYTES :: len(AUTO_MAGIC) + 32 + 32 + 8 + 1 + 24
 // A fixed format rejects partial, oversized, and unknown-version records.
 automatic_read :: proc(l: ^Automatic_Lock, seen: ^gsl.Stat) -> (Automatic_Record, Automatic_Record_State) {
 	if !automatic_bound(l) {return {}, .Invalid}
+	return auto_read_record(l, seen)
+}
+
+@(private)
+auto_read_record :: proc(l: ^Automatic_Lock, seen: ^gsl.Stat) -> (Automatic_Record, Automatic_Record_State) {
 	name := auto_cstr(&l.record_name)
 	initial, code := gsl.stat_at(l.directory, string(name))
 	if code == ENOENT {return {}, .Missing}
@@ -265,15 +270,23 @@ automatic_write :: proc(l: ^Automatic_Lock, r: Automatic_Record, prior: gsl.Stat
 	       installed.size == AUTO_BYTES && automatic_bound(l)
 }
 
-automatic_record_present :: proc(base, namespace: string) -> bool {
-	name: gsl.Cname
-	if !auto_name(&name, namespace, ".state") {return false}
+// The unlocked lookup is only for diagnostics when the lock is busy or
+// unsafe. Its result cannot authorize a pass or publish a reservation.
+automatic_consent_visible :: proc(base, namespace: string, owner: [32]u8) -> bool {
+	l: Automatic_Lock
+	if !auto_name(&l.record_name, namespace, ".state") || !auto_name(&l.lock_name, namespace, ".lock") {return false}
 	fd, _, state := binding_directory(base)
 	if state != .Read {return false}
-	_, code := gsl.stat_at(fd, string(auto_cstr(&name)))
-	return posix.close(posix.FD(fd)) == .OK && code != ENOENT
+	l.directory = fd
+	dir, dir_ok := gsl.stat_fd(fd)
+	lock, code := gsl.stat_at(fd, string(auto_cstr(&l.lock_name)))
+	l.dir_stat, l.lock_stat = dir, lock
+	seen: gsl.Stat
+	r, read := auto_read_record(&l, &seen)
+	if posix.close(posix.FD(fd)) != .OK || !dir_ok {return false}
+	if read == .Read {return code == 0 && r.owner == owner && r.policy != {}}
+	return read == .Invalid
 }
-
 
 @(private)
 auto_encode_identity :: proc(l: ^Automatic_Lock, dst: []u8) {

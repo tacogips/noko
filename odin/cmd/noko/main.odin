@@ -265,6 +265,7 @@ rerun_mode_mixed :: proc(tail: []string) -> bool {
 }
 
 main :: proc() {
+	completed: bool
 	// The private trust helper of the public HTTP transport, then its install.
 	if handled, code := publicturns.enter(); handled { os.exit(code) }
 	args := os.args
@@ -431,7 +432,7 @@ main :: proc() {
 	}
 	// The default run store: session commands that name no store.
 	if len(args) >= 3 && args[1] == "session" && default_session_routed(args[2:]) {
-		os.exit(default_session_main(args[2:]))
+		os.exit(run_retention_exit(default_session_main(args[2:], &completed), &completed))
 	}
 	// The five exact history and recovery verbs, before the other session forms.
 	if len(args) >= 3 && args[1] == "session" {
@@ -567,7 +568,7 @@ main :: proc() {
 	}
 	if len(args) >= 4 && args[1] == "workflow" && (args[2] == "run" || args[2] == "resume") &&
 	   args[3] == "--store" && runhost.media_selected(args[4:]) {
-		os.exit(media_process_main(args[2], args[3:]))
+		os.exit(run_retention_exit(media_process_main(args[2], args[3:], &completed), &completed))
 	}
 	// Durable verbs branch before the workflow fallback: status/cancel/
 	// resume always, and run only with a leading --store. Every other
@@ -575,7 +576,7 @@ main :: proc() {
 	// tails) stays on the existing standalone runner below.
 	if len(args) >= 3 && args[1] == "workflow" &&
 	   (args[2] == "status" || args[2] == "cancel" || args[2] == "resume" || args[2] == "continue" || args[2] == "reconcile") {
-		os.exit(public_workflow_process_main(args[2], args[3:]))
+		os.exit(run_retention_exit(public_workflow_process_main(args[2], args[3:], &completed), &completed))
 	}
 	// Local child reservations: one parent call of one child under one journal.
 	if len(args) >= 3 && args[1] == "workflow" &&
@@ -594,20 +595,20 @@ main :: proc() {
 		// Any --catalog-snapshot selects the authorized catalog adapter. Its
 		// invalid forms exit 2 there and never reach a file start.
 		for arg in args[4:] {
-			if arg == runhost.CATALOG_OPTION { os.exit(catalog_workflow_run(args[3:])) }
+			if arg == runhost.CATALOG_OPTION { os.exit(run_retention_exit(catalog_workflow_run(args[3:], &completed), &completed)) }
 		}
-		os.exit(runhost.process_main(args[2], args[3:], state_route_link()))
+		os.exit(run_retention_exit(runhost.process_main(args[2], args[3:], state_route_link(), completed = &completed), &completed))
 	}
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "review-run" {
 		os.exit(phcli.review_main(args[3:]))
 	}
 	// Standalone runs whose agent steps are HTTP provider turns: exact `--http`.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" && workflowhttp.claims(args[3:]) {
-		os.exit(workflowhttp.process_main(args[3:]))
+		os.exit(run_retention_exit(workflowhttp.process_main(args[3:], &completed), &completed))
 	}
 	// Standalone runs use the same planhost admission as validate.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {
-		os.exit(phcli.run_main(args[3:]))
+		os.exit(run_retention_exit(phcli.run_main(args[3:], &completed), &completed))
 	}
 	// Definition validation and the legacy file digest forms.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "validate" {
@@ -630,7 +631,7 @@ main :: proc() {
 			}
 			os.exit(0)
 		}
-		os.exit(catalog_dispatch(tail))
+		os.exit(run_retention_exit(catalog_dispatch(tail, &completed), &completed))
 	}
 	// Shared catalog lifecycle: activate, deactivate, consolidate and definition
 	// edits by exact words only.
@@ -756,7 +757,7 @@ main :: proc() {
 	// Direct workflow execution and cross-workflow calls: exact `run` and
 	// `workflow-call` only. Neither falls through to agent routing.
 	if len(args) >= 2 && args[1] == "run" {
-		os.exit(direct_run_main(args[2:]))
+		os.exit(run_retention_exit(direct_run_main(args[2:], &completed), &completed))
 	}
 	if len(args) >= 2 && args[1] == "workflow-call" {
 		os.exit(workflow_call_main(args[2:]))
