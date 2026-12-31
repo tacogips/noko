@@ -89,11 +89,14 @@ module x_upload_once {
     if (s.generation != 1) base("denied")
     else if (not(s.consumed)) base("unsent")
     else if (not(s.actionHeld)) base("unknown")
-    else s.rows.indices().fold(base("unknown"), (p, i) => scanRow(s, p, i))
+    else range(0, s.rows.length()).foldl(base("unknown"), (p, i) => scanRow(s, p, i))
 
-  action record(s: State, op: str, actor: int, i: int, value: str): bool = all {
-    state' = s, input' = {op: op, actor: actor, phase: i + 1, value: value},
-    status' = reopen(s),
+  action record(s: State, op: str, actor: int, i: int, value: str): bool = {
+    // Evaluate the entire transition in the pre-state before assigning any field.
+    val after = s
+    val event = {op: op, actor: actor, phase: i + 1, value: value}
+    val recovered = reopen(after)
+    all { state' = after, input' = event, status' = recovered }
   }
   action init = record(initial, "init", 0, -1, "")
   action preview(fixture: str): bool = all {
