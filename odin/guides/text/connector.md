@@ -1,12 +1,13 @@
 # noko connector
 
-Install and call versioned local connectors. The host is read-only, local and offline: it serves
+Use local connectors or opt into Google Service. The local host is read-only and offline. It serves
 the document detect and convert operations and PDF info. Results are untrusted data.
 
 ## Commands
 
 ```text
 noko connector list
+noko connector google-service --help
 noko connector create --store ABS
 noko connector install --store ABS --store-id HEX --operation ID --release N --generation G --pin HEX
 noko connector inspect --store ABS --store-id HEX --operation ID
@@ -23,11 +24,50 @@ noko connector upgrade --store ABS --store-id HEX --operation ID --generation G 
 ```sh
 noko connector list
 noko connector create --store "$STORE"
+noko connector google-service projects.list --account cloud-read --grant projects.list
+noko connector google-service projects.get --account cloud-read --grant projects.get --project demo-project
+noko connector google-service services.list --account cloud-read --grant services.list --project 123456789
 ```
 
 ## Notes
 
-Only `activate` takes `--authorize-read`: it grants one file read until TIME, written as
+For local connectors, `activate --authorize-read` grants one file read until TIME, written as
 YYYY-MM-DDTHH:MM:SSZ. Each call prints one JSON object. See `noko connector --help`.
 Exit 0 ok, 1 failure, 2 usage or refusal, 3 stale generation or existing store, 4 unknown write,
 130 cancelled. See also `noko help document`.
+
+Google Service uses the network and requires an explicit account and exact operation grant.
+Choose one role per account. Pass the operation name unchanged as `--grant`.
+
+| Role | Operations |
+| --- | --- |
+| reader | `projects.list`, `projects.get`, `services.list`, `services.get`, `keys.list`, `keys.get`, `iam.test`, `quotas.list`, `overrides.list` |
+| writer | `services.enable`, `overrides.create`, `overrides.update`, `keys.create`, `keys.restrict` |
+| deleter | `projects.delete`, `projects.restore`, `keys.delete`, `keys.restore`, `overrides.delete` |
+| admin | `billing.get`, `billing.link`, `billing.unlink` |
+
+Sign in with the role you need. For example, use one of these commands.
+
+```sh
+noko google auth login --account cloud-read --service google-service:reader --no-browser --timeout 300
+noko google auth login --account cloud-write --service google-service:writer --no-browser --timeout 300
+```
+
+Finish in the running command. If it expires, rerun login and use the fresh sign-in link.
+Never paste a callback URL.
+
+`services.list` lists enabled services only, using a project number. Use independently
+granted `projects.get` to find the number in `projects/N`. Use `services.get` to check a
+named service, including disabled state. A missing list entry does not prove it is disabled.
+
+Preview each change with `--plan`. Review the target and effect before confirming it.
+
+```sh
+noko connector google-service services.enable --account cloud-write --grant services.enable --project 123456789 --service api.example --plan
+noko connector google-service services.enable --account cloud-write --grant services.enable --project 123456789 --service api.example --apply "$ID" --confirm "$DIGEST"
+noko connector google-service services.enable --account cloud-write --grant services.enable --status "$ID"
+noko connector google-service keys.create --account cloud-write --grant keys.create --project 123456789 --service api.example --plan
+```
+
+Use the ID and digest from the reviewed preview and keep the same account and target.
+Status takes the ID and uses the saved target. Workflow planning uses `--plan --snapshot SNAPSHOT --step STEP`.

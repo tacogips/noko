@@ -39,6 +39,11 @@ USAGE :: `usage:
 
 SERVICE: gmail, docs, sheets, drive, calendar.
 ACCESS: reader (default), writer, draft, sender, threads, message-box.
+Google Service setup: pass an explicit --account and --no-browser with one
+--service google-service:reader, :writer, :deleter, or :admin.
+Complete sign-in in the running command. The default is 300 seconds
+(--timeout accepts 1-600). If it expires, rerun login and use the fresh link.
+Never paste a callback URL.
 `
 
 @(private)
@@ -138,6 +143,11 @@ cli_parse :: proc(args: []string) -> (r: Request, ok: bool) {
 		case .No_Browser:
 		}
 	}
+	for need in r.needs[:r.need_count] {
+		if need.service == .Google_Service && (.Account not_in seen || r.need_count != 1 || !r.no_browser) {
+			return r, false
+		}
+	}
 	if r.verb == .Revoke && (.Account not_in seen || confirm != r.account) {return r, false}
 	return r, true
 }
@@ -226,7 +236,8 @@ write_needs_list :: proc(out: ^strings.Builder, needs: []Need) -> bool {
 
 // Every pair that the scopes allow, in order.
 @(private)
-write_services :: proc(out: ^strings.Builder, scopes: string) -> bool {
+write_services :: proc(out: ^strings.Builder, scopes: string, subject := "") -> bool {
+	if need, ok := profile_need(subject, scopes); ok {return write_needs_list(out, {need})}
 	held: [len(ALL_NEEDS)]Need
 	n := 0
 	for need in ALL_NEEDS {
@@ -246,21 +257,21 @@ write_number :: proc(out: ^strings.Builder, v: i64) -> bool {
 
 // One whole line, or out as it was.
 @(private)
-write_account :: proc(out: ^strings.Builder, status, account, scopes: string, missing: []Need, expires_at: i64) -> (ok: bool) {
+write_account :: proc(out: ^strings.Builder, status, account, scopes: string, missing: []Need, expires_at: i64, subject := "") -> (ok: bool) {
 	start := len(out.buf)
-	ok = account_line(out, status, account, scopes, missing, expires_at)
+	ok = account_line(out, status, account, scopes, missing, expires_at, subject)
 	if !ok {resize(&out.buf, start)}
 	return
 }
 
 @(private)
-account_line :: proc(out: ^strings.Builder, status, account, scopes: string, missing: []Need, expires_at: i64) -> bool {
+account_line :: proc(out: ^strings.Builder, status, account, scopes: string, missing: []Need, expires_at: i64, subject := "") -> bool {
 	append_text(out, `{"status":`) or_return
 	write_json_string(out, status) or_return
 	append_text(out, `,"account":`) or_return
 	write_json_string(out, account) or_return
 	append_text(out, `,"services":`) or_return
-	write_services(out, scopes) or_return
+	write_services(out, scopes, subject) or_return
 	append_text(out, `,"missing":`) or_return
 	write_needs_list(out, missing) or_return
 	append_text(out, `,"expiresAt":`) or_return
@@ -329,7 +340,7 @@ accounts_line :: proc(env: ^Env, out: ^strings.Builder, names: []string) -> bool
 		append_text(out, `,"state":`) or_return
 		write_json_string(out, state) or_return
 		append_text(out, `,"services":`) or_return
-		write_services(out, state == "ready" || state == "expired" || state == "sign_in_again" ? sum.scopes : "") or_return
+		write_services(out, state == "ready" || state == "expired" || state == "sign_in_again" ? sum.scopes : "", sum.subject) or_return
 		append_text(out, `,"expiresAt":`) or_return
 		write_number(out, st == .Ok ? sum.expires_at : 0) or_return
 		append_text(out, "}") or_return
@@ -353,7 +364,7 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 		defer result_destroy(&result)
 		st := sign_in(env, {account = r.account, needs = needs, config = config, no_browser = r.no_browser, timeout = time.Duration(r.timeout) * time.Second}, &result)
 		if st != .Ok && st != .Partial {return report(err, st, r.account, needs, env.unidentified)}
-		written := write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at)
+		written := write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at, profile_subject(r.needs[0].access) if r.need_count == 1 && r.needs[0].service == .Google_Service else "")
 		if st == .Partial {
 			text := strings.builder_make(context.temp_allocator)
 			message(&text, st, r.account, result.missing)
@@ -367,7 +378,7 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 		sum, st := obtain(env, r.account, r.verb == .Refresh)
 		defer auth.summary_destroy(&sum)
 		if st != .Ok {return report(err, st, r.account, nil)}
-		if !write_account(out, "ok", r.account, sum.scopes, nil, sum.expires_at) {return lost(err)}
+		if !write_account(out, "ok", r.account, sum.scopes, nil, sum.expires_at, sum.subject) {return lost(err)}
 		return 0
 	case .Logout:
 		st := logout(env, r.account)

@@ -84,6 +84,8 @@ Env :: struct {
 	store:  ^auth.Store,
 	client: ^transport.Client,
 	cancel: ^transport.Cancel, // may be nil
+	admission: transport.Live_Admission,
+	deadline: time.Tick,
 	now:    proc(ctx: rawptr) -> i64, // Unix seconds
 	open:   proc(ctx: rawptr, url: string) -> bool, // opens the browser; replaced by tests
 	say:    proc(ctx: rawptr, line: string), // one line for the user, without secrets
@@ -134,6 +136,7 @@ Sign_In :: struct {
 	phase:          Phase,
 	seen:           Seen, // scopes owned
 	requested:      string, // owned
+	profile:        string, // static role spelling
 	expected:       [len(ALL_NEEDS)]Need,
 	expected_count: int,
 	listener:       Listener,
@@ -172,9 +175,15 @@ post_transport :: proc(env: ^Env, url: string, form: []u8) -> Post_Result {
 	limits.body = TOKEN_LIMIT
 	limits.error_body = TOKEN_LIMIT
 	limits.total = 30 * time.Second
+	if env.deadline != {} {
+		left := time.tick_diff(time.tick_now(), env.deadline)
+		if left <= 0 {return {failed = .Cancelled}}
+		limits.total = min(limits.total, left)
+	}
 	resp, f := transport.perform(
 		env.client,
 		{
+			admission = env.admission,
 			method = .POST,
 			url = url,
 			headers = {{"Content-Type", "application/x-www-form-urlencoded"}, {"Accept", "application/json"}},
@@ -238,10 +247,15 @@ plan_request :: proc(s: ^Sign_In, given: []Need) -> bool {
 }
 
 @(private)
-read_seen :: proc(env: ^Env, account: string) -> (Seen, bool) {
+read_seen :: proc(env: ^Env, account: string, profile: ^string = nil) -> (Seen, bool) {
 	sum, st := auth.inspect(env.store, SERVICE, account)
 	if st == .Absent {return {}, true}
 	if st != .Ok {return {}, false}
+	if profile != nil {
+		if n, valid := profile_need(sum.subject, sum.scopes); valid && sum.login != {} {
+			profile^ = profile_subject(n.access)
+		}
+	}
 	delete(sum.subject)
 	return {state = sum.state, generation = sum.generation, login = sum.login, scopes = sum.scopes}, true
 }
@@ -285,8 +299,17 @@ signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
 	if env.store == nil || !env.store.open {return .Store_Failed}
 	if o.config == nil {return .No_Client}
 	read: bool
-	s.seen, read = read_seen(env, o.account)
+	existing: string
+	s.seen, read = read_seen(env, o.account, &existing)
 	if !read {return .Store_Failed}
+	for n in o.needs {
+		if n.service != .Google_Service {continue}
+		s.profile = profile_subject(n.access)
+		if len(o.needs) != 1 || !o.no_browser || s.profile == "" || !auth.valid_name(o.account) {
+			return .Scope_Missing
+		}
+	}
+	if s.seen.state != .Absent && s.profile != existing {return .Scope_Missing}
 	if !plan_request(s, o.needs) {return .Memory}
 
 	bound, listening := listener_open(&s.listener, o.config.port)
@@ -313,6 +336,10 @@ signin_begin :: proc(s: ^Sign_In, env: ^Env, o: Sign_In_Options) -> Status {
 	s.phase = .Waiting
 	if o.no_browser {
 		if env.say == nil {return .Browser_Failed}
+		if s.profile != "" {
+			tell(env, "Finish sign-in in this command within ", port_text(u16(timeout / time.Second), digits[:]),
+			     " seconds. If it expires, rerun login and use the fresh link. Never paste a callback URL.")
+		}
 		env.say(env.ctx, "Open this address in a browser to sign in:")
 		env.say(env.ctx, url)
 	} else if env.open == nil || !env.open(env.ctx, url) {
@@ -459,7 +486,7 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 		tokens_destroy(&s.tokens)
 		return .Unsaved
 	}
-	if !any_granted(s.requested, s.tokens.scopes) {
+	if (s.profile != "" && s.requested != s.tokens.scopes) || !any_granted(s.requested, s.tokens.scopes) {
 		tokens_destroy(&s.tokens)
 		return .Nothing_Granted
 	}
@@ -497,7 +524,7 @@ prepare_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> bool {
 	count := 0
 	for n in ALL_NEEDS {
 		for e in s.expected[:s.expected_count] {
-			if e == n && !allows(granted, n) {
+			if e == n && !allows(granted, n) && (s.profile == "" || granted != s.requested) {
 				refused[count] = n
 				count += 1
 			}
@@ -543,6 +570,7 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 		scopes = s.requested
 	}
 	grant := auth.Grant {
+		subject        = s.profile,
 		scopes         = scopes,
 		client_id      = config.client_id,
 		access         = s.tokens.access,
@@ -562,9 +590,16 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 		when MUTANT == "store_blind" {
 			observed = nil
 		}
-		_, st := auth.put(env.store, SERVICE, s.account, grant, observed = observed)
+		generation, st := auth.put(env.store, SERVICE, s.account, grant, observed = observed)
 		#partial switch st {
 		case .Ok:
+			if s.profile != "" {
+				profile: string
+				current, read := read_seen(env, s.account, &profile)
+				defer delete(current.scopes)
+				if !read || current.state != .Active || current.generation != generation ||
+				   current.login == {} || profile != s.profile {return .Changed}
+			}
 			out^ = prepared
 			published = true
 			return len(out.missing) > 0 ? .Partial : .Ok
@@ -616,6 +651,14 @@ sign_in :: proc(env: ^Env, o: Sign_In_Options, out: ^Result) -> Status {
 refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth.Refresh_Result {
 	env := (^Env)(ctx)
 	env.detail, env.code = .Ok, .None
+	exact_scope := ""
+	if strings.has_prefix(g.subject, "google-service:") {
+		if _, valid := profile_need(g.subject, g.scopes); !valid {
+			env.detail = .Bad_Response
+			return .Failed
+		}
+		exact_scope = g.scopes
+	}
 	buffer, err := make([]u8, FORM_LIMIT)
 	if err != nil {
 		env.detail = .Memory
@@ -646,7 +689,7 @@ refresh_grant :: proc(ctx: rawptr, g: ^auth.Grant, out: ^auth.Refreshed) -> auth
 	}
 	tokens: Tokens
 	defer tokens_destroy(&tokens)
-	env.detail = token_parse(answer.status, answer.body, false, &tokens)
+	env.detail = token_parse(answer.status, answer.body, false, &tokens, exact_refresh_scope = exact_scope)
 	#partial switch env.detail {
 	case .Ok:
 	case .Grant_Refused:

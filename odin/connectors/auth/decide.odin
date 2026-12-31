@@ -129,6 +129,7 @@ Acquire :: struct {
 	wait:             i64, // nanoseconds to wait for the lock; 0 selects 30 s
 	// When set, only this sign-in is used or refreshed: .Conflict otherwise.
 	bound:            Maybe(Login),
+	indexed_subject:  string, // exact role required by the nonsecret index, or empty
 	// May be nil. Asked about the scopes of the record that is about to be used
 	// or refreshed, also after the lock: .Conflict when it says no.
 	allows:           proc(ctx: rawptr, scopes: string) -> bool,

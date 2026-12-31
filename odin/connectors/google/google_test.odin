@@ -39,6 +39,10 @@ scopes_match_the_rust_table :: proc(t: ^testing.T) {
 		{"drive:reader", P + "drive.readonly"},
 		{"drive:writer", P + "drive.file"},
 		{"calendar:reader", P + "calendar.events.readonly " + P + "calendar.calendarlist.readonly " + P + "calendar.freebusy"},
+		{"google-service:reader", P + "cloud-platform.read-only"},
+		{"google-service:writer", P + "cloud-platform"},
+		{"google-service:deleter", P + "cloud-platform"},
+		{"google-service:admin", P + "cloud-platform"},
 		{"calendar:writer", P + "calendar.events " + P + "calendar.calendarlist.readonly " + P + "calendar.freebusy"},
 	}
 	for row in rows {
@@ -58,8 +62,8 @@ scopes_match_the_rust_table :: proc(t: ^testing.T) {
 			if _, ok := scopes_for({service, access}); ok {valid += 1}
 		}
 	}
-	testing.expect_value(t, valid, 13)
-	for bad in ([]string{"docs:draft", "gmail:writer", "calendar:owner", "youtube", "", "gmail:", ":reader", "Gmail"}) {
+	testing.expect_value(t, valid, 17)
+	for bad in ([]string{"google-service", "google-service:draft", "docs:draft", "gmail:writer", "calendar:owner", "youtube", "", "gmail:", ":reader", "Gmail"}) {
 		_, ok := need_parse(bad)
 		testing.expectf(t, !ok, "%q", bad)
 	}
@@ -315,6 +319,23 @@ token_answers :: proc(t: ^testing.T) {
 		}
 		tokens_destroy(&tokens)
 	}
+	for row in ([?]struct {body: string, want: Token_Result}{
+		{`{"access_token":"a","expires_in":10}`, .Ok},
+		{`{"access_token":"a","expires_in":10,"scope":"` + P + `cloud-platform"}`, .Ok},
+		{`{"access_token":"a","expires_in":10,"scope":""}`, .Bad_Response},
+		{`{"access_token":"a","expires_in":10,"scope":false}`, .Bad_Response},
+		{`{"access_token":"a","expires_in":10,"scope":"` + P + `cloud-platform.read-only"}`, .Bad_Response},
+		{`{"access_token":"a","expires_in":10,"scope":"` + P + `cloud-platform extra"}`, .Bad_Response},
+	}) {
+		tokens: Tokens
+		testing.expect_value(t, token_parse(200, transmute([]u8)row.body, false, &tokens,
+			exact_refresh_scope = P + "cloud-platform"), row.want)
+		tokens_destroy(&tokens)
+	}
+	writer := Need{.Google_Service, .Writer}
+	got, identified := profile_need("google-service:writer", P + "cloud-platform")
+	testing.expect(t, identified && got == writer)
+	testing.expect(t, !allows(P + "cloud-platform", Need{.Google_Service, .Admin}))
 	an_expiry_fits_a_record(t)
 }
 

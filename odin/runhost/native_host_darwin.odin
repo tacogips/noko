@@ -124,9 +124,8 @@ native_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		fr.job_command_done(job, dst[:n], false)
 		return
 	}
-	if slot.grant.home != {} {
-		fr.job_command_done(job, transmute([]u8)string(`{"reason":"home_assistant_failed"}`), true)
-		return
-	}
-	fr.job_command_done(job, transmute([]u8)string(`{"reason":"public_workflow_failed"}`), true)
+	message := `{"reason":"public_workflow_failed"}`
+	if slot.op == .Google_Service {message = `{"reason":"google_service_failed"}`}
+	if slot.grant.home != {} {message = `{"reason":"home_assistant_failed"}`}
+	fr.job_command_done(job, transmute([]u8)message, true)
 }

@@ -283,6 +283,11 @@ main :: proc() {
 	if len(args) >= 2 && (args[1] == "help" || args[len(args) - 1] == "--skill") {
 		if code, handled := guide_main(args[1:]); handled { os.exit(code) }
 	}
+	when ODIN_OS == .Darwin {
+		if len(args) >= 2 && args[1] == "connector" {
+			if code, handled := connector_family_help(args[2:]); handled {os.exit(code)}
+		}
+	}
 	// Launch commands that leave the model unnamed get the configured one here,
 	// so parsers, grants and drivers see one explicit model.
 	when ODIN_OS == .Darwin {
@@ -717,6 +722,9 @@ main :: proc() {
 	}
 	// Versioned local connector host; parsing and refusals precede any store or path.
 	if len(args) >= 2 && args[1] == "connector" {
+		when ODIN_OS == .Darwin {
+			if code, handled := connector_family_run(args[2:]); handled {os.exit(code)}
+		}
 		os.exit(connectorhost.process_main(args[2:]))
 	}
 	// Read-only service catalog discovery. It never falls through to agent routing.

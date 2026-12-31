@@ -4,6 +4,7 @@ package connector_google
 
 import "core:slice"
 import "core:strings"
+import service_policy "../googleservice/policy"
 
 Service :: enum u8 {
 	Gmail,
@@ -11,6 +12,7 @@ Service :: enum u8 {
 	Sheets,
 	Drive,
 	Calendar,
+	Google_Service,
 }
 
 Access :: enum u8 {
@@ -20,6 +22,8 @@ Access :: enum u8 {
 	Sender,
 	Threads,
 	Message_Box,
+	Deleter,
+	Admin,
 }
 
 Need :: struct {
@@ -97,6 +101,7 @@ SERVICE_NAMES := [Service]string {
 	.Sheets   = "sheets",
 	.Drive    = "drive",
 	.Calendar = "calendar",
+	.Google_Service = "google-service",
 }
 
 @(private)
@@ -107,7 +112,14 @@ ACCESS_NAMES := [Access]string {
 	.Sender      = "sender",
 	.Threads     = "threads",
 	.Message_Box = "message-box",
+	.Deleter = "deleter",
+	.Admin = "admin",
 }
+
+@(private)
+cloud_reader := [?]string{service_policy.READ_SCOPE}
+@(private)
+cloud_effect := [?]string{service_policy.WRITE_SCOPE}
 
 // The scopes that Google is asked for. False for a pair without a row.
 scopes_for :: proc(n: Need) -> ([]string, bool) {
@@ -135,6 +147,11 @@ scopes_for :: proc(n: Need) -> ([]string, bool) {
 		case .Reader: return drive_reader[:], true
 		case .Writer: return drive_writer[:], true
 		}
+	case .Google_Service:
+		#partial switch n.access {
+		case .Reader: return cloud_reader[:], true
+		case .Writer, .Deleter, .Admin: return cloud_effect[:], true
+		}
 	case .Calendar:
 		#partial switch n.access {
 		case .Reader: return calendar_reader[:], true
@@ -150,6 +167,7 @@ need_parse :: proc(text: string) -> (Need, bool) {
 	if colon := strings.index_byte(text, ':'); colon >= 0 {name, role = text[:colon], text[colon + 1:]}
 	for service_name, service in SERVICE_NAMES {
 		if service_name != name {continue}
+		if service == .Google_Service && strings.index_byte(text, ':') < 0 {return {}, false}
 		for access_name, access in ACCESS_NAMES {
 			if access_name != role {continue}
 			n := Need{service, access}
@@ -231,6 +249,7 @@ all_held :: proc(held, wanted: []string) -> bool {
 // What a token with these scopes can do. Permission to write stays the
 // connector's own check.
 allows :: proc(granted: string, n: Need) -> bool {
+	if n.service == .Google_Service {return false}
 	wanted, ok := scopes_for(n)
 	if !ok {return false}
 	for scope in wanted {
@@ -286,7 +305,7 @@ union_scopes :: proc(held: string, needs: []Need, allocator := context.allocator
 
 // Every pair, in the order of their texts.
 @(private)
-ALL_NEEDS := [13]Need {
+ALL_NEEDS := [17]Need {
 	{.Calendar, .Reader},
 	{.Calendar, .Writer},
 	{.Docs, .Reader},
@@ -298,6 +317,10 @@ ALL_NEEDS := [13]Need {
 	{.Gmail, .Reader},
 	{.Gmail, .Sender},
 	{.Gmail, .Threads},
+	{.Google_Service, .Admin},
+	{.Google_Service, .Deleter},
+	{.Google_Service, .Reader},
+	{.Google_Service, .Writer},
 	{.Sheets, .Reader},
 	{.Sheets, .Writer},
 }

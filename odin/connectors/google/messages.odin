@@ -115,6 +115,12 @@ message :: proc(b: ^strings.Builder, st: Status, account: string, needs: []Need)
 		w(b, "Google sent an answer that noko does not understand. Nothing was changed.")
 	case .Timed_Out:
 		w(b, "No answer arrived from the browser in time.")
+		for need in needs {
+			if need.service == .Google_Service {
+				w(b, " Rerun login with --no-browser and use the fresh link. Never paste a callback URL.")
+				break
+			}
+		}
 	case .Busy:
 		w(b, "Another noko process is using this account. Try again.")
 	case .Too_Many_Answers:

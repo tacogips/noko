@@ -49,6 +49,10 @@ public_workflow_config_release :: proc(cfg: ^Public_Workflow_Config) {
 
 @(private)
 public_workflow_identity :: proc(ctx: rawptr, op: fp.Native_Op, view: fp.Native_View) -> (id: [32]u8, ok: bool) {
+	if connector, typed := view.(fp.Google_Service_View); typed {
+		if op != .Google_Service {return {}, false}
+		return connector_native_identity(connector)
+	}
 	cfg := (^Public_Workflow_Config)(ctx)
 	if cfg == nil {return {}, false}
 	if home, typed := view.(fp.Home_View); typed {
@@ -120,6 +124,7 @@ public_workflow_run :: proc(ctx: rawptr, job: ^rh.Native_Dispatch, out: []u8, a:
 	n: int
 	code: public.Result
 	switch view in job.view {
+	case fp.Google_Service_View: return connector_native_run(ctx, job, out, a)
 	case fp.Public_Search_View:
 		if job.op != .Public_Search {return 0, .Refused}
 		n, code = public.search(view, job.grant.providers, rights, {cfg, public_workflow_secret, cfg.model, cfg.approved}, out, a)

@@ -78,7 +78,7 @@ unpin :: proc(p: ^Pinned) {
 // pin, when set, must be empty; a record read with .Ok leaves its file there,
 // open, for the caller to unpin.
 @(private)
-load :: proc(dir: i32, service, account: string, allocator: mem.Allocator, pin: ^Pinned = nil) -> (r: Record, st: Status) {
+load :: proc(dir: i32, service, account: string, allocator: mem.Allocator, pin: ^Pinned = nil, index := Role_Index{}) -> (r: Record, st: Status) {
 	name: Name
 	if !name_of(&name, account, ".cred") {return {}, .Invalid}
 	fd := i32(posix.openat(posix.FD(dir), cstr(&name), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
@@ -87,6 +87,7 @@ load :: proc(dir: i32, service, account: string, allocator: mem.Allocator, pin: 
 	defer if !kept {posix.close(posix.FD(fd))}
 	info, ok := private_file(fd)
 	if !ok {return {}, .Unsafe}
+	if index.login != {} && (index.dev != info.st_dev || index.ino != info.st_ino) {return {}, .Conflict}
 	if info.st_size > MAX_RECORD {return {}, .Too_Large}
 	buf, err := make([]u8, MAX_RECORD + 1, allocator)
 	if err != nil {return {}, .Memory}
@@ -105,6 +106,10 @@ load :: proc(dir: i32, service, account: string, allocator: mem.Allocator, pin: 
 	}
 	if n > MAX_RECORD {return {}, .Too_Large}
 	r, st = decode(buf[:n], service, account, allocator)
+	if st == .Ok && index.login != {} && (r.login != index.login || r.grant.subject != indexed_subject(index.role)) {
+		record_destroy(&r)
+		return {}, .Conflict
+	}
 	if pin != nil && st == .Ok {
 		pin^ = {held = true, fd = fd, dev = info.st_dev, ino = info.st_ino}
 		kept = true
@@ -194,6 +199,19 @@ store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: 
 	}
 	data, fits := encode(buf, service, account, generation, state, login, g)
 	if !fits {return .Too_Large}
+	// A replacement can never inherit an index belonging to the old inode.
+	if service == "google" && !invalidate_role(dir, account) {return .IO}
+	st := account_write(s, dir, service, account, ".cred", data)
+	if st != .Ok {return st}
+	if service == "google" && state == .Active {
+		role := indexed_role(g.subject)
+		if role != 0 && !publish_role(s, dir, service, account, role, login) {return .Ambiguous}
+	}
+	return .Ok
+}
+
+@(private)
+account_write :: proc(s: ^Store, dir: i32, service, account, suffix: string, data: []u8) -> Status {
 	if !sweep(dir, account) {return .IO}
 	random: [8]u8
 	crypto.rand_bytes(random[:])
@@ -203,7 +221,7 @@ store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: 
 		hex[2 * i], hex[2 * i + 1] = digits[b >> 4], digits[b & 15]
 	}
 	temporary, final: Name
-	if !name_of(&temporary, ".", account, ".", string(hex[:]), ".tmp") || !name_of(&final, account, ".cred") {
+	if !name_of(&temporary, ".", account, ".", string(hex[:]), ".tmp") || !name_of(&final, account, suffix) {
 		return .Invalid
 	}
 	fd := i32(posix.openat(posix.FD(dir), cstr(&temporary), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR}))
@@ -213,7 +231,7 @@ store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: 
 	ok := posix.fchmod(posix.FD(fd), {.IRUSR, .IWUSR}) == .OK && write_all(fd, data) && full_sync(fd)
 	// Once, also after a failure: the descriptor is gone whatever close says. A
 	// write that it reports late means that the file is not the record.
-	closed := record_close != nil ? record_close(posix.FD(fd)) : posix.close(posix.FD(fd))
+	closed := record_close != nil && suffix == ".cred" ? record_close(posix.FD(fd)) : posix.close(posix.FD(fd))
 	if !ok || closed != .OK {return .IO}
 	if !same_dir(s, service, dir) {return .Unsafe}
 	if auth_renameat(dir, cstr(&temporary), dir, cstr(&final)) != 0 {return .IO}
@@ -411,6 +429,7 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 	if lst == .Absent || lst == .Unsafe || lst == .IO || lst == .Memory {return lst}
 	name: Name
 	if !name_of(&name, account, ".cred") || !sweep(h.dir, account) {return .IO}
+	if service == "google" && !invalidate_role(h.dir, account) {return .IO}
 	if posix.unlinkat(posix.FD(h.dir), cstr(&name), {}) != .OK {return .IO}
 	return posix.fsync(posix.FD(h.dir)) == .OK ? .Ok : .Ambiguous
 }
@@ -528,7 +547,9 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = ni
 	}
 	t.held.dir, st = service_dir(s, a.service, false)
 	if st != .Ok {return .Absent, {}, st}
-	t.before, st = load(t.held.dir, a.service, a.account, context.allocator, a.force ? &t.seen : nil)
+	index, present := acquire_index(t.held.dir, a)
+	if !present {return .Absent, {}, .Conflict}
+	t.before, st = load(t.held.dir, a.service, a.account, context.allocator, a.force ? &t.seen : nil, index)
 	if st != .Ok {return .Absent, {}, st}
 	if a.force {
 		// From one read, so that nothing can come between what is refused and
@@ -575,7 +596,9 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	} else {
 		now_file: Pinned
 		defer unpin(&now_file)
-		current, st = load(t.held.dir, a.service, a.account, context.allocator, t.seen.held ? &now_file : nil)
+		index, present := acquire_index(t.held.dir, a)
+		if !present {return {}, .Conflict}
+		current, st = load(t.held.dir, a.service, a.account, context.allocator, t.seen.held ? &now_file : nil, index)
 		if st != .Ok {return {}, st}
 		// Without a login only the file itself says that nothing took its place.
 		if t.seen.held && (now_file.dev != t.seen.dev || now_file.ino != t.seen.ino) {return {}, .Conflict}
