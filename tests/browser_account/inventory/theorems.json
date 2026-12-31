@@ -1,0 +1,590 @@
+{
+  "purpose": "Review input for the future ceremony.json AccountBounds proof section.",
+  "design": {
+    "allocation": "tests/browser_account/proofs/binding/remaining.md",
+    "normativeTable": "docs/migration/browser-ceremony-models.md#proof-evidence-and-native-correspondence",
+    "sessionContract": "docs/migration/browser-account-session.md",
+    "reviewedInventoryDesignCommit": "113fba8da8248c3c766fede6f257483d5799243d"
+  },
+  "AccountBounds": {
+    "path": "odin/webauth/proofs/AccountBounds.lean",
+    "sha256": "044102967a09ee261ccbe96913865f770e39b5e6e7ef83a2251a85e22f55d952",
+    "namespace": "AccountBounds",
+    "directImports": [
+      "Std"
+    ],
+    "importClosure": {
+      "Std": {
+        "distribution": "Lean installed lib/lean",
+        "format": 1,
+        "sha256": "47167e3bd295314356a378715b5dd9cd627e79ce8d810bebefd10c22f098756f",
+        "scope": "Distribution digest binds Std and its transitive imports. This is the receipt's installed-tree digest, not a separate per-module digest."
+      }
+    },
+    "command": [
+      "python3",
+      "-B",
+      "scripts/migration/formal.py",
+      ".raven/raven",
+      "lean",
+      "prove",
+      "odin/webauth/proofs/AccountBounds.lean"
+    ],
+    "vectors": {
+      "path": "tests/browser_account/inventory/vectors.json",
+      "sha256": "dbf8aaf8c866064fb46e3bac0e3a5a934d62419ce06a873e35f280cd61f9a717"
+    },
+    "proofReceipt": {
+      "receiptBasename": "bbaudit1.json",
+      "receiptSha256": "66da7ed64b4d2ba96c18a5c701fddbe96b2afd2c784d9b99ad1261803c320d48",
+      "evidenceKey": "6d184de3f03fa6d551cb0515d99d7a78e47820ebb501f5d4f542a65d6015f21f",
+      "checkedCommit": "4d8fc2986636dd9c10a6eae5f19d9fa713d0523b",
+      "matchedCommit": "113fba8da8248c3c766fede6f257483d5799243d",
+      "indexSha256": "5efa71499c13673f0741740ebad7651f9a5db2ef70e3872ba9f56f88fc65943d",
+      "recordSha256": "a26ea282c3dfec0361b8ac9901a4850969d5fc5ab87c78444b52f6ce632e7ac7",
+      "result": "passed",
+      "exit": 0,
+      "processExit": 0,
+      "cleanup": "complete",
+      "completeLog": {
+        "length": 129,
+        "sha256": "d644744c9b8d3525ed61191af0c2eac30edaec5a4d8fa0f1f2bd02107f34e2a5",
+        "pathResolution": "Coordinator resolves the original complete log path by evidenceKey in the retained ledger."
+      },
+      "axiomAudit": {
+        "declarations": 104,
+        "theorems": 58,
+        "allowed": [
+          "propext",
+          "Classical.choice",
+          "Quot.sound"
+        ]
+      },
+      "inputsWithoutHostPaths": {
+        "argv": [
+          "lean",
+          "prove",
+          "odin/webauth/proofs/AccountBounds.lean"
+        ],
+        "raven": "9fb5bc05a5e8e5299daec843e15e59b1f72c0258",
+        "files": {
+          "odin/webauth/proofs/AccountAuth.lean": {
+            "resolved": "odin/webauth/proofs/AccountAuth.lean",
+            "sha256": "2ff2c12c7687f981e21552cde733dfccc568ebe7de6f3d17d5f4132b1e162ea0"
+          },
+          "odin/webauth/proofs/AccountBounds.lean": {
+            "resolved": "odin/webauth/proofs/AccountBounds.lean",
+            "sha256": "044102967a09ee261ccbe96913865f770e39b5e6e7ef83a2251a85e22f55d952"
+          }
+        },
+        "seconds": 180,
+        "executable": {
+          "sha256": "6dfcb23778358a2fa3c8edbe7ee96b3638016df957f896de544fe1acbafffbd9"
+        },
+        "distributions": {
+          "lean": {
+            "format": 1,
+            "sha256": "47167e3bd295314356a378715b5dd9cd627e79ce8d810bebefd10c22f098756f"
+          }
+        },
+        "drivers": {
+          "formal.py": "c5cd11c608680a24197db6fcac58b567ca8030ee073b627877c37e4da45318f1",
+          "formal_evidence.py": "4c0cb948242ae2e3409add6e5ea904b633ffa84252f92bd0fc50fee8d3aaaed2",
+          "formal_toolhash.py": "34806574147625e533bb623e858cf7f5ab4579271ff21869547b6d08c7fba074",
+          "formal_transcripts.py": "9126a19a1cf4c7d1d9870584bd8815896fe5a05b6075b9053a98871e0f2ed333"
+        }
+      },
+      "portableInputsSha256": "263876b09cc72229e2e6963a3c7938598cc6728d26d3695eca7ec04a345a1c55",
+      "portableDigestDefinition": "SHA-256 of the compact, key-sorted UTF-8 JSON of inputsWithoutHostPaths. Only the executable's resolved host path was removed from receipt inputs. Use the original evidence key to locate the complete input record.",
+      "scope": "Historical coordinator receipt for AccountBounds only. No verification was executed for these inventory sections."
+    },
+    "groups": [
+      {
+        "id": "append",
+        "definitions": {
+          "checkedAppend": "Return some (used + requested) when used ≤ cap, cap ≤ maximum and requested ≤ cap - used, else none."
+        },
+        "native": [
+          {
+            "owner": "webhost",
+            "procedures": [
+              "stage_account_reply"
+            ],
+            "status": "planned"
+          }
+        ],
+        "test": "account_bounds_append_vectors",
+        "fixtures": [
+          "append"
+        ],
+        "theorems": [
+          {
+            "name": "AccountBounds.append_succeeds_iff",
+            "statement": "checkedAppend used cap requested maximum = some (used + requested) ↔ used ≤ cap ∧ cap ≤ maximum ∧ requested ≤ cap - used",
+            "hypotheses": [],
+            "vectors": [
+              "append"
+            ]
+          },
+          {
+            "name": "AccountBounds.append_sum_fits_iff",
+            "statement": "checkedAppend used cap requested maximum = some (used + requested) ↔ used + requested ≤ cap ∧ cap ≤ maximum",
+            "hypotheses": [],
+            "vectors": [
+              "append"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "encoding",
+        "definitions": {
+          "base64urlLength": "(4 * bytes + 2) / 3 in Nat"
+        },
+        "native": [
+          {
+            "owner": "webauth",
+            "procedures": [
+              "base64url_length",
+              "base64url_encode",
+              "base64url_decode"
+            ],
+            "status": "present"
+          }
+        ],
+        "test": "account_bounds_encoding_vectors",
+        "fixtures": [
+          "encoding",
+          "encodingBytes"
+        ],
+        "theorems": [
+          {
+            "name": "AccountBounds.base64url_stream_length",
+            "statement": "sextets + (if remaining = 0 then 0 else 1) = base64urlLength bytes",
+            "hypotheses": [
+              "6 * sextets + remaining = 8 * bytes",
+              "remaining < 6"
+            ],
+            "vectors": [
+              "encoding.0000…encoding.1023"
+            ]
+          },
+          {
+            "name": "AccountBounds.base64url_capacity_iff",
+            "statement": "base64urlLength bytes ≤ digits ↔ 8 * bytes ≤ 6 * digits",
+            "hypotheses": [],
+            "vectors": [
+              "encoding.0000…encoding.1023"
+            ]
+          },
+          {
+            "name": "AccountBounds.base64url_auth_bounds",
+            "statement": "4 * bytes + 2 ≤ maximum ∧ base64urlLength bytes ≤ 1364",
+            "hypotheses": [
+              "bytes ≤ 1023",
+              "4094 ≤ maximum"
+            ],
+            "vectors": [
+              "encoding.0000…encoding.1023"
+            ]
+          },
+          {
+            "name": "AccountBounds.base64url_auth_field_widths",
+            "statement": "base64urlLength 16 = 22 ∧ base64urlLength 32 = 43 ∧ base64urlLength 1023 = 1364",
+            "hypotheses": [],
+            "vectors": [
+              "encoding.0016",
+              "encoding.0032",
+              "encoding.1023"
+            ]
+          }
+        ],
+        "nativeOnly": "Mixed byte fixture, decoder padding and spare-bit controls, and out-of-bound credential length."
+      },
+      {
+        "id": "time",
+        "definitions": {
+          "expiredAtCommit": "decide (deadline ≤ freshUnderLock)",
+          "checkedDeadline": "Return some (now + ttl) when now ≤ i64Max - ttl, else none."
+        },
+        "native": [
+          {
+            "owner": "authusers/local",
+            "procedures": [
+              "account_enroll_locked",
+              "account_count_locked"
+            ],
+            "status": "planned"
+          },
+          {
+            "owner": "webauth/local",
+            "procedures": [
+              "account_issue_locked"
+            ],
+            "status": "planned"
+          },
+          {
+            "owner": "webhost",
+            "procedures": [
+              "account_try_publish"
+            ],
+            "status": "planned"
+          }
+        ],
+        "test": "account_bounds_time_vectors",
+        "fixtures": [
+          "expiry",
+          "deadline",
+          "clockAndPolicy"
+        ],
+        "theorems": [
+          {
+            "name": "AccountBounds.expiry_iff",
+            "statement": "expiredAtCommit freshUnderLock deadline = true ↔ deadline ≤ freshUnderLock",
+            "hypotheses": [],
+            "vectors": [
+              "expiry"
+            ]
+          },
+          {
+            "name": "AccountBounds.live_iff",
+            "statement": "expiredAtCommit freshUnderLock deadline = false ↔ freshUnderLock < deadline",
+            "hypotheses": [],
+            "vectors": [
+              "expiry"
+            ]
+          },
+          {
+            "name": "AccountBounds.ttl_succeeds_iff",
+            "statement": "(i64Min ≤ i64Max - ttl ∧ i64Max - ttl ≤ i64Max) ∧ (checkedDeadline now ttl = some (now + ttl) ↔ now < now + ttl ∧ i64Min ≤ now + ttl ∧ now + ttl ≤ i64Max)",
+            "hypotheses": [
+              "i64Min ≤ now",
+              "0 < ttl",
+              "ttl ≤ i64Max"
+            ],
+            "vectors": [
+              "deadline"
+            ]
+          }
+        ],
+        "nativeOnly": "Clock read failure and invalid TTL policy. The model's checkedDeadline is defined on Int and does not itself validate the policy."
+      },
+      {
+        "id": "identity",
+        "definitions": {
+          "checkedIdentity": "Return some (last + 1) when last < maximum, else none."
+        },
+        "native": [
+          {
+            "owner": "webauth",
+            "procedures": [
+              "account_binding_step"
+            ],
+            "status": "planned"
+          }
+        ],
+        "test": "account_bounds_identity_vectors",
+        "fixtures": [
+          "identity"
+        ],
+        "theorems": [
+          {
+            "name": "AccountBounds.identity_successor_iff",
+            "statement": "checkedIdentity last maximum = some issued ↔ issued = last + 1 ∧ 0 < issued ∧ issued ≤ maximum",
+            "hypotheses": [],
+            "vectors": [
+              "identity"
+            ]
+          },
+          {
+            "name": "AccountBounds.issued_identity_is_new",
+            "statement": "earlier < issued",
+            "hypotheses": [
+              "earlier ≤ last",
+              "checkedIdentity last maximum = some issued"
+            ],
+            "vectors": [
+              "identity.reuse",
+              "identity.last"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "sizing",
+        "definitions": {
+          "cookieValueBytes": "Byte count of cookie name, optional 43-digit token, fixed attributes, max age and optional Secure suffix.",
+          "authHeadBytes": "Fixed CRLF wire bytes plus reason bytes, length digit bytes, optional no-store line, optional cookie line and optional 64-byte successor line.",
+          "stageAuthFrame": "Use checkedAppend to append head into an empty frame and then append body in the same capacity.",
+          "registrationOptionsBytes": "Fixed JSON bytes plus two 43-digit fields, one 22-digit field, decimal timeout, twice the escaped name, both quoted ID copies per credential, descriptor punctuation and both comma lists.",
+          "authBodyLimit": "128 * 1024 bytes"
+        },
+        "native": [
+          {
+            "owner": "localweb",
+            "procedures": [
+              "format_set_cookie"
+            ],
+            "status": "present"
+          },
+          {
+            "owner": "webhost",
+            "procedures": [
+              "render_account_response",
+              "stage_account_reply"
+            ],
+            "status": "planned"
+          },
+          {
+            "owner": "webhost",
+            "procedures": [
+              "register_options_route"
+            ],
+            "status": "present",
+            "note": "Reconcile capacity and the 32-ID serializer fixture before native correspondence."
+          }
+        ],
+        "test": "account_bounds_sizing_vectors",
+        "fixtures": [
+          "cookies",
+          "heads",
+          "frames",
+          "registration",
+          "registrationPolicy"
+        ],
+        "theorems": [
+          {
+            "name": "AccountBounds.cookie_value_fits_scratch",
+            "statement": "cookieValueBytes clear secure ≤ 256",
+            "hypotheses": [],
+            "vectors": [
+              "cookie.setHttp",
+              "cookie.setHttps",
+              "cookie.clearHttp",
+              "cookie.clearHttps"
+            ]
+          },
+          {
+            "name": "AccountBounds.auth_head_fits_reserve",
+            "statement": "authHeadBytes reason lengthDigits noStore (cookie.map (fun flags => cookieValueBytes flags.1 flags.2)) hasNext ≤ 512",
+            "hypotheses": [
+              "reason ≤ 32",
+              "lengthDigits ≤ 6",
+              "cookie : Option (Bool × Bool)"
+            ],
+            "vectors": [
+              "head.absent.00",
+              "head.absent.01",
+              "head.absent.10",
+              "head.absent.11",
+              "head.setHttp.00",
+              "head.setHttp.01",
+              "head.setHttp.10",
+              "head.setHttp.11",
+              "head.setHttps.00",
+              "head.setHttps.01",
+              "head.setHttps.10",
+              "head.setHttps.11",
+              "head.clearHttp.00",
+              "head.clearHttp.01",
+              "head.clearHttp.10",
+              "head.clearHttp.11",
+              "head.clearHttps.00",
+              "head.clearHttps.01",
+              "head.clearHttps.10",
+              "head.clearHttps.11",
+              "head.length0",
+              "head.length9",
+              "head.length10",
+              "head.length99",
+              "head.length100",
+              "head.length999",
+              "head.length1000",
+              "head.length9999",
+              "head.length10000",
+              "head.length99999",
+              "head.length100000",
+              "head.length131072",
+              "head.length131073",
+              "head.length999999",
+              "head.reserve",
+              "head.twoByteBody"
+            ]
+          },
+          {
+            "name": "AccountBounds.auth_frame_fit_iff",
+            "statement": "stageAuthFrame maximum cap head body = some (head + body) ↔ head + body ≤ cap ∧ cap ≤ maximum",
+            "hypotheses": [],
+            "vectors": [
+              "frames"
+            ]
+          },
+          {
+            "name": "AccountBounds.auth_frame_fits_reserve",
+            "statement": "With head = authHeadBytes reason lengthDigits noStore (cookie.map (fun flags => cookieValueBytes flags.1 flags.2)) hasNext, stageAuthFrame maximum (body + 512) head body = some (head + body)",
+            "hypotheses": [
+              "body ≤ authBodyLimit",
+              "reason ≤ 32",
+              "lengthDigits ≤ 6",
+              "authBodyLimit + 512 ≤ maximum",
+              "cookie : Option (Bool × Bool)"
+            ],
+            "vectors": [
+              "frame.reserveMax"
+            ]
+          },
+          {
+            "name": "AccountBounds.registration_options_fit",
+            "statement": "registrationOptionsBytes widths escapedName timeoutDigits ≤ authBodyLimit",
+            "hypotheses": [
+              "widths.length ≤ 32",
+              "∀ width ∈ widths, width ≤ 1364",
+              "escapedName ≤ 200",
+              "timeoutDigits ≤ 19"
+            ],
+            "vectors": [
+              "registration.empty",
+              "registration.oneMin",
+              "registration.oneMax",
+              "registration.lastAdmitted",
+              "registration.full",
+              "registration.fullMaxMillis",
+              "registration.proofMax"
+            ]
+          }
+        ],
+        "nativeOnly": "Actual bytes, cookie buffer outcomes, absent cookie, HTTP semantics and route/client policy. A synthetic head or JSON width is independent of whether the corresponding route can emit it."
+      },
+      {
+        "id": "tickets",
+        "definitions": {
+          "completeTicket": "For staged = some attempt and true currentFence, matchedLength and released, return (true, none); otherwise return (false, staged). Ticket equality compares incarnation, generation, slot and request."
+        },
+        "native": [
+          {
+            "owner": "webauth",
+            "procedures": [
+              "account_publication_step"
+            ],
+            "status": "planned"
+          },
+          {
+            "owner": "webhost",
+            "procedures": [
+              "account_try_publish",
+              "account_abort"
+            ],
+            "status": "planned"
+          }
+        ],
+        "test": "account_bounds_ticket_vectors",
+        "fixtures": [
+          "ticketCompletion",
+          "ticketSequences"
+        ],
+        "theorems": [
+          {
+            "name": "AccountBounds.ticket_completion_iff",
+            "statement": "(completeTicket staged attempt currentFence matchedLength released).1 = true ↔ staged = some attempt ∧ currentFence = true ∧ matchedLength = true ∧ released = true",
+            "hypotheses": [],
+            "vectors": [
+              "ticketCompletion"
+            ]
+          },
+          {
+            "name": "AccountBounds.completion_spends_ticket",
+            "statement": "(completeTicket staged attempt currentFence matchedLength released).2 = none",
+            "hypotheses": [
+              "(completeTicket staged attempt currentFence matchedLength released).1 = true"
+            ],
+            "vectors": [
+              "ticket.match.111",
+              "ticket.restagedNew.111"
+            ]
+          },
+          {
+            "name": "AccountBounds.retired_ticket_excluded",
+            "statement": "(completeTicket next retired currentFence matchedLength released).1 = false",
+            "hypotheses": [
+              "next ≠ some retired"
+            ],
+            "vectors": [
+              "ticket.repeat.000…ticket.repeat.111",
+              "ticket.restagedOld.000…ticket.restagedOld.111"
+            ]
+          },
+          {
+            "name": "AccountBounds.ticket_single_use",
+            "statement": "(completeTicket (completeTicket staged attempt currentFence matchedLength released).2 attempt nextFence nextLength nextRelease).1 = false",
+            "hypotheses": [
+              "(completeTicket staged attempt currentFence matchedLength released).1 = true"
+            ],
+            "vectors": [
+              "ticket.consumeThenRepeat",
+              "ticket.repeat.000…ticket.repeat.111"
+            ]
+          }
+        ],
+        "nativeOnly": "Abort retirement, cleanup and prohibition on owner restaging a retired ticket. The proof does not model these owner duties."
+      }
+    ]
+  },
+  "AccountBoundsVectors": {
+    "path": "odin/webauth/proofs/AccountBoundsVectors.lean",
+    "status": "future, pending independent review",
+    "requiredPrefixSha256": "044102967a09ee261ccbe96913865f770e39b5e6e7ef83a2251a85e22f55d952",
+    "inputVectorsSha256": "dbf8aaf8c866064fb46e3bac0e3a5a934d62419ce06a873e35f280cd61f9a717",
+    "command": [
+      "python3",
+      "-B",
+      "scripts/migration/formal.py",
+      ".raven/raven",
+      "lean",
+      "prove",
+      "odin/webauth/proofs/AccountBoundsVectors.lean"
+    ],
+    "evidence": null
+  },
+  "separateProofs": {
+    "AccountPort": {
+      "path": "odin/localweb/proofs/AccountPort.lean",
+      "namespace": "LocalWebAccountPort",
+      "sha256": "858b17389382a5809bec11593f956f9db2cb86dd346ab4bd4737d8209b01e205"
+    },
+    "AccountAuth": {
+      "path": "odin/webauth/proofs/AccountAuth.lean",
+      "namespace": "AccountAuth",
+      "sha256": "2ff2c12c7687f981e21552cde733dfccc568ebe7de6f3d17d5f4132b1e162ea0",
+      "relationship": "Captured sibling source input in the original wrapper key. The AccountBounds source directly imports Std."
+    },
+    "bindingAssembly": {
+      "source": "tests/browser_account/proofs/binding/Join.lean",
+      "evidence": "tests/browser_account/proofs/binding/preservation.md#recorded-evidence",
+      "reviewedBase": "d086f586c"
+    }
+  },
+  "reviewItems": [
+    {
+      "id": "registration-capacity",
+      "detail": "The design requests 32 IDs in correspondence. Existing register_options_route reaches read_invited_user, which returns Capacity at count ≥ 32 before building options or creating a ceremony. Keep the public 429 refusal and the independent 32-ID serialization and proof vectors. Review how to demonstrate serializer correspondence without bypassing admission."
+    },
+    {
+      "id": "timeout-width",
+      "detail": "The proof permits 19 decimal timeout digits. The existing route divides the signed i64 nanosecond TTL by 1000000 and can emit at most 13 positive digits. Preserve the 19-digit proof-only row, 13-digit size fixture and default 300000 ms native rows."
+    },
+    {
+      "id": "successor-line-order",
+      "detail": "The design fixes successor line spelling and size but does not order it relative to existing optional headers. The fixtures pin line bytes and head counts. Exact full-header position needs review before freezing native wire expectations."
+    },
+    {
+      "id": "historical-proof-path",
+      "detail": "The ceremony design refers to a future tracked target from incoming AccountBounds.lean. The reviewed proof is already tracked and the incoming packet here includes its keyed receipt. Checked and matched source bytes agree."
+    },
+    {
+      "id": "audit-scope",
+      "detail": "The review table lists 20 public AccountBounds names. The source has two private helper theorems and the historical 104-declaration/58-theorem axiom count is a different scope. Keep the exact review list and complete audit separately."
+    }
+  ],
+  "status": "Inventory transcription only. Test names are proposed. The coordinator owns keyed receipt resolution, sealing and execution. Native correspondence, vector proof and existing model obligations remain open.",
+  "vectorReferences": "A fixture table name selects that entire ordered table. An inclusive ellipsis range selects IDs in table order between its exact endpoints. A single ID selects just that row. Native-only controls in the group fixtures remain separate from theorem hypotheses."
+}
