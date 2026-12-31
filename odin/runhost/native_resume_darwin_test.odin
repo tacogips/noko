@@ -5,6 +5,7 @@ package runhost
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -19,14 +20,26 @@ RESUME_ISSUED :: 1000
 Resume_Cut :: enum {None, Literal, Reserved, Dispatched, Staged, Committed}
 
 @(private = "file")
+Resume_Approval_Decision :: enum {Accepted, Foreign_Preview, Foreign_Approval, Too_Early, Expired, Consumed, Revoked, Changed_Binding}
+
+@(private = "file")
+Resume_Approval_Sample :: struct {
+	fresh: bool,
+	reserves, dispatches: int,
+	decision: Resume_Approval_Decision,
+}
+
+@(private = "file")
 Resume_Fixture :: struct {
 	selected: Catalog_Selected,
 	pin: Native_Connector_Preview,
 	family, store, journal, held, receipt, host_dir: string,
 	run_ms: u64,
 	approval_now: int,
-	clock_lost, cancelled, consumed, drift, revoke_at_prepare, stale_update: bool,
+	clock_lost, cancelled, consumed, drift, drift_at_compare, revoke_at_prepare, stale_update: bool,
 	fresh, compare, workers, reads, claims, mutations, writes, releases: int,
+	samples: [16]Resume_Approval_Sample,
+	sample_count: int,
 	cut: Resume_Cut,
 	receipts, reserves, dispatches: int,
 	moved: bool,
@@ -38,10 +51,52 @@ Resume_Fixture :: struct {
 @(private = "file")
 resume_approval :: proc(f: ^Resume_Fixture, pin: Native_Connector_Preview, id, confirmation: string, fresh: bool) -> ([32]u8, bool) {
 	if fresh {f.fresh += 1} else {f.compare += 1}
-	if pin != f.pin || id != FP_ID || confirmation != FP_CONFIRM {return {}, false}
-	if fresh && (f.consumed || f.approval_now < RESUME_ISSUED || f.approval_now >= RESUME_ISSUED + 300 ||
-	   f.revoke_at_prepare && f.fresh == 2) {return {}, false}
-	return [32]u8{0 = 2 if fresh && f.drift else 1}, true
+	decision := Resume_Approval_Decision.Accepted
+	switch {
+	case pin != f.pin: decision = .Foreign_Preview
+	case id != FP_ID || confirmation != FP_CONFIRM: decision = .Foreign_Approval
+	case fresh && f.approval_now < RESUME_ISSUED: decision = .Too_Early
+	case fresh && f.approval_now >= RESUME_ISSUED + 300: decision = .Expired
+	case fresh && f.consumed: decision = .Consumed
+	case fresh && f.revoke_at_prepare && f.dispatches > 0: decision = .Revoked
+	case fresh && f.drift || !fresh && f.drift_at_compare: decision = .Changed_Binding
+	}
+	if f.sample_count < len(f.samples) {
+		f.samples[f.sample_count] = {fresh, f.reserves, f.dispatches, decision}
+	}
+	f.sample_count += 1
+	switch decision {
+	case .Accepted: return [32]u8{0 = 1}, true
+	case .Changed_Binding: return [32]u8{0 = 2}, true
+	case .Foreign_Preview, .Foreign_Approval, .Too_Early, .Expired, .Consumed, .Revoked:
+		return {}, false
+	}
+	return {}, false
+}
+
+@(private = "file")
+resume_samples :: proc(f: ^Resume_Fixture) -> []Resume_Approval_Sample {
+	return f.samples[:min(f.sample_count, len(f.samples))]
+}
+
+// Compare fresh samples against actual operation barriers. For a reopened
+// journal the counters start at zero, including when it already has a Reserve.
+@(private = "file")
+resume_expect_launch_samples :: proc(t: ^testing.T, f: ^Resume_Fixture, cut: Resume_Cut, prepare: Resume_Approval_Decision) {
+	fresh: [2]Resume_Approval_Sample
+	n := 0
+	samples := resume_samples(f)
+	for sample in samples {
+		if !sample.fresh {continue}
+		if n < len(fresh) {fresh[n] = sample}
+		n += 1
+	}
+	reserves := 0 if cut == .Reserved else 1
+	testing.expectf(t, f.sample_count <= len(f.samples) && len(samples) >= 2 &&
+		samples[0] == (Resume_Approval_Sample{false, 0, 0, .Accepted}) && n == len(fresh) &&
+		samples[1] == (Resume_Approval_Sample{true, 0, 0, .Accepted}) &&
+		fresh[1] == (Resume_Approval_Sample{true, reserves, 1, prepare}),
+		"%s first launch approval samples (fresh, reserves, dispatches, decision): %v", f.family, samples)
 }
 
 @(private = "file")
@@ -60,9 +115,10 @@ resume_worker :: proc(f: ^Resume_Fixture, ticket: fr.Ticket, active: bool) -> Na
 @(private = "file")
 resume_platform :: proc(f: ^Resume_Fixture) -> Platform {
 	// lifetime: these callbacks borrow the fixture through execute's join. Bind
-	// counters are touched by the coordinator before launch and after joining,
-	// and by the only worker during execution. The clock reads only run_ms and
-	// clock_lost, which the test changes between invocations.
+	// samples are recorded by the coordinator before launch and after joining,
+	// and by the only worker during execution. A worker sees the Reserve and
+	// Dispatch counters published before it started. The clock reads only
+	// run_ms and clock_lost, which the test changes between invocations.
 	return {
 		ctx = f,
 		write = proc(ctx: rawptr, _: fr.Stream, _: string) -> bool {
@@ -175,6 +231,9 @@ resume_seed :: proc(t: ^testing.T, f: ^Resume_Fixture, store, family: string, cu
 	if !testing.expect(t, decoded) {return false}
 	_, _, pin, _, _, ready := fp_preview(&admitted, coord, 2 if successor else 1)
 	if !testing.expect(t, ready && pin.step == "native") {return false}
+	// The parsed coordinate borrows FP_Coord_Token. The step originally
+	// borrows admitted, which is released before the first reopen.
+	pin.step = "native"
 	f.pin = pin
 	f.selected = {coord, transmute([]u8)plan_text, admitted.revision, admitted.instance}
 	host := Catalog_Host{
@@ -195,13 +254,15 @@ resume_seed :: proc(t: ^testing.T, f: ^Resume_Fixture, store, family: string, cu
 	f.selected = {}
 	f.cut = .None
 	if !testing.expectf(t, f.moved && f.move_error == nil && exit == 1 && f.releases == 1,
-		"%s cut %v, exit %d, code %s, move %v", family, cut, exit, report_code(out), f.move_error) {return false}
+		"%s cut %v, exit %d, code %s, move %v, samples %v",
+		family, cut, exit, report_code(out), f.move_error, resume_samples(f)) {return false}
 	if !testing.expect_value(t, os.rename(f.held, f.journal), os.Error(nil)) {return false}
 	return true
 }
 
 @(private = "file")
 resume_reopen :: proc(t: ^testing.T, f: ^Resume_Fixture, out: ^Report, verb := "resume", variant := "exact") -> int {
+	f.sample_count, f.reserves, f.dispatches, f.receipts = 0, 0, 0, 0
 	args: FP_Argv
 	if verb != "resume" || variant == "missing" {
 		copy(args.items[:], []string{"--store", f.store, "--run-id", "98"})
@@ -249,7 +310,8 @@ native_resume_checks_first_launch_without_changing_the_head :: proc(t: ^testing.
 			successor := family == FP_WR && cut == .Reserved
 			if !resume_seed(t, &f, store, family, cut, &out, successor = successor) {return}
 			if !testing.expect(t, resume_reopen(t, &f, &out, "status") == 0 && out.kind == .View_Report &&
-			   !out.view.has_terminal && out.view.receipt_count == 1 && f.fresh == 1 && f.workers == 0) {return}
+			   !out.view.has_terminal && out.view.receipt_count == 1 && f.fresh == 1 &&
+			   f.sample_count == 0 && f.workers == 0) {return}
 			head := out.view
 			key := head.active[0].key
 			if !testing.expect(t, head.active_count == (1 if cut == .Reserved else 0) &&
@@ -257,16 +319,31 @@ native_resume_checks_first_launch_without_changing_the_head :: proc(t: ^testing.
 			before, read := resume_bytes(t, &f)
 			if !testing.expect(t, read && before.blobs == 0) {return}
 			writes := f.writes
-			for denial in ([?]string{"early", "expired", "used", "binding", "changed_confirmation", "missing"}) {
-				f.approval_now = RESUME_ISSUED + (-1 if denial == "early" else 300 if denial == "expired" else 0)
-				f.consumed, f.drift = denial == "used", denial == "binding"
+			Denial :: struct {variant: string, seconds: int, decision: Resume_Approval_Decision}
+			for row in ([?]Denial{
+				{"exact", -1, .Too_Early}, {"exact", 300, .Expired}, {"exact", 0, .Consumed},
+				{"exact", 0, .Changed_Binding}, {"changed_confirmation", 0, .Foreign_Approval}, {"missing", 0, .Accepted},
+			}) {
+				f.approval_now = RESUME_ISSUED + row.seconds
+				f.consumed, f.drift = row.decision == .Consumed, row.decision == .Changed_Binding
 				fresh, compare := f.fresh, f.compare
-				variant := denial if denial == "changed_confirmation" || denial == "missing" else "exact"
-				exit := resume_reopen(t, &f, &out, variant = variant)
-				if !testing.expectf(t, exit == 1 && report_code(&out) == "denied" && !out.cleanup_failed,
-				   "%s %v %s exit %d code %s", family, cut, denial, exit, report_code(&out)) {return}
-				testing.expect(t, f.fresh == fresh + (1 if variant == "exact" else 0) &&
-					f.compare == compare + (0 if variant == "missing" else 1))
+				exit := resume_reopen(t, &f, &out, variant = row.variant)
+				expected: [2]Resume_Approval_Sample
+				n := 0
+				switch row.variant {
+				case "exact":
+					expected, n = {{false, 0, 0, .Accepted}, {true, 0, 0, row.decision}}, 2
+				case "changed_confirmation":
+					expected[0], n = {false, 0, 0, .Foreign_Approval}, 1
+				}
+				samples := resume_samples(&f)
+				testing.expectf(t, exit == 1 && report_code(&out) == "denied" && !out.cleanup_failed &&
+					f.fresh == fresh + (1 if row.variant == "exact" else 0) &&
+					f.compare == compare + (0 if row.variant == "missing" else 1) &&
+					f.sample_count == n && slice.equal(samples, expected[:n]) &&
+					f.reserves == 0 && f.dispatches == 0,
+					"%s %v %s/%v exit %d code %s approval samples %v want %v",
+					family, cut, row.variant, row.decision, exit, report_code(&out), samples, expected[:n])
 				testing.expect(t, f.workers == 0 && f.reads == 0 && f.claims == 0 && f.mutations == 0 && f.writes == writes)
 				after, measured := resume_bytes(t, &f)
 				if !testing.expect(t, measured && after == before) {return}
@@ -276,9 +353,12 @@ native_resume_checks_first_launch_without_changing_the_head :: proc(t: ^testing.
 
 			f.approval_now = RESUME_ISSUED + (299 if cut == .Reserved else 0)
 			fresh := f.fresh
-			if !testing.expectf(t, resume_reopen(t, &f, &out) == 0 && out.kind == .View_Report &&
+			exit := resume_reopen(t, &f, &out)
+			if !testing.expectf(t, exit == 0 && out.kind == .View_Report && out.view.has_terminal &&
 			   out.view.terminal.cause == .Succeeded && out.view.receipt_count == (3 if successor else 2),
-			   "%s %v valid reopen: %s", family, cut, report_code(&out)) {return}
+			   "%s %v valid reopen exit %d code %s cause %v approval samples %v",
+			   family, cut, exit, report_code(&out), out.view.terminal.cause, resume_samples(&f)) {return}
+			resume_expect_launch_samples(t, &f, cut, .Accepted)
 			closed := out.view.receipts[1]
 			testing.expect(t, f.fresh == fresh + 2 && f.workers == 1 && f.claims == 1 && f.mutations == 1 &&
 				f.reads == (1 if family == FP_UPDATE else 0) && closed.ticket == f.worker_key &&
@@ -292,7 +372,10 @@ native_resume_checks_first_launch_without_changing_the_head :: proc(t: ^testing.
 			if cut == .Reserved {testing.expect(t, closed.ticket == key.ticket && closed.attempt > key.attempt)}
 			if !testing.expect(t, out.view.revision > head.revision && out.view.digest != head.digest) {return}
 			after, measured := resume_bytes(t, &f)
-			testing.expect(t, measured && after.blobs == 1 && after.output != "")
+			expected_output := `{"ok":true,"data":{"id":"synthetic","status":"created"}}` if family == FP_DRAFT else FP_Output
+			testing.expectf(t, measured && after.blobs == 1 && after.output == expected_output &&
+				closed.output == ref_of(transmute([]u8)expected_output),
+				"%s %v committed blob count %d and bytes %q", family, cut, after.blobs, after.output)
 		}
 	}
 }
@@ -320,11 +403,13 @@ native_resume_preserves_dispatched_and_committed_identity :: proc(t: ^testing.T)
 		if !testing.expect(t, read && before.blobs == (0 if cut == .Dispatched else 1) &&
 		   (cut == .Dispatched || before.output == FP_Output)) {return}
 		f.approval_now = RESUME_ISSUED + 300
-		fresh, workers, claims := f.fresh, f.workers, f.claims
+		fresh, workers, claims, mutations := f.fresh, f.workers, f.claims, f.mutations
+		testing.expect(t, workers == (0 if cut == .Dispatched else 1) && claims == workers && mutations == workers)
 		exit := resume_reopen(t, &f, &out)
 		if !testing.expectf(t, out.kind == .View_Report && out.view.has_terminal &&
-		   f.fresh == fresh && f.workers == workers && f.claims == claims,
-		   "%v recovery: exit %d %s", cut, exit, report_code(&out)) {return}
+		   f.fresh == fresh && f.workers == workers && f.claims == claims && f.mutations == mutations &&
+		   f.sample_count == 1 && f.samples[0] == (Resume_Approval_Sample{false, 0, 0, .Accepted}),
+		   "%v recovery: exit %d %s approval samples %v", cut, exit, report_code(&out), resume_samples(&f)) {return}
 		if cut == .Committed {
 			testing.expect(t, exit == 0 && out.view.terminal.cause == .Succeeded &&
 				out.view.receipt_count == 3 && out.view.receipts[1] == head.receipts[1] &&
@@ -360,18 +445,19 @@ native_resume_keeps_prepare_revalidation_and_live_update_refusal :: proc(t: ^tes
 		f: Resume_Fixture
 		out: Report
 		if !resume_seed(t, &f, store, FP_UPDATE, .Literal, &out) {return}
-		f.fresh = 0
+		fresh := f.fresh
 		f.revoke_at_prepare, f.stale_update = late == .Revoke, late == .Stale
 		if late == .Failed {f.result = .Failed}
 		cause := rs.Cause.Failed if late == .Failed else .Internal
 		exit := resume_reopen(t, &f, &out)
 		if !testing.expectf(t, exit == 1 && out.kind == .View_Report && out.view.has_terminal &&
 		   out.view.terminal.cause == cause && out.view.receipt_count == 2,
-		   "%v exit %d code %s", late, exit, report_code(&out)) {return}
+		   "%v exit %d code %s cause %v approval samples %v", late, exit, report_code(&out), out.view.terminal.cause, resume_samples(&f)) {return}
+		resume_expect_launch_samples(t, &f, .Literal, .Revoked if late == .Revoke else .Accepted)
 		closed := out.view.receipts[1]
 		worker_count := 0 if late == .Revoke else 1
 		claim_count := 1 if late == .Failed else 0
-		testing.expect(t, f.fresh == 2 && f.reads == worker_count && f.workers == worker_count &&
+		testing.expect(t, f.fresh == fresh + 2 && f.reads == worker_count && f.workers == worker_count &&
 			f.claims == claim_count && f.mutations == claim_count &&
 			closed.disposition == .Failure && closed.failure == cause && out.view.terminal.sink == {})
 		if worker_count == 1 {testing.expect(t, closed.ticket == f.worker_key)}
@@ -385,10 +471,50 @@ native_resume_keeps_prepare_revalidation_and_live_update_refusal :: proc(t: ^tes
 		}
 		f.approval_now = RESUME_ISSUED + 300
 		testing.expect(t, resume_reopen(t, &f, &out) == 1 && out.kind == .View_Report &&
-			out.view == terminal && f.fresh == 2 && f.claims == claim_count && f.workers == worker_count)
+			out.view == terminal && f.fresh == fresh + 2 && f.claims == claim_count && f.workers == worker_count)
 		after, measured := resume_bytes(t, &f)
 		testing.expect(t, measured && after == before)
 	}
+}
+
+@(test)
+native_resume_rejects_changed_nonfresh_binding_before_recovery :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	store := fp_store(t, &buf)
+	if store == "" {return}
+	defer testing.expect_value(t, os.remove_all(store), os.Error(nil))
+	f: Resume_Fixture
+	out: Report
+	if !resume_seed(t, &f, store, FP_BATCH, .Dispatched, &out) {return}
+	if !testing.expect(t, resume_reopen(t, &f, &out, "status") == 0 && out.kind == .View_Report &&
+	   !out.view.has_terminal && out.view.active_count == 1 && out.view.active[0].phase == .Dispatched) {return}
+	head := out.view
+	key := head.active[0].key
+	before, read := resume_bytes(t, &f)
+	if !testing.expect(t, read && before.blobs == 0) {return}
+
+	f.approval_now = RESUME_ISSUED + 300
+	f.drift_at_compare = true
+	exit := resume_reopen(t, &f, &out)
+	testing.expectf(t, exit == 1 && report_code(&out) == "denied" && !out.cleanup_failed &&
+		f.sample_count == 1 && f.samples[0] == (Resume_Approval_Sample{false, 0, 0, .Changed_Binding}) &&
+		f.reserves == 0 && f.dispatches == 0,
+		"changed binding exit %d code %s approval samples %v", exit, report_code(&out), resume_samples(&f))
+	after, measured := resume_bytes(t, &f)
+	testing.expect(t, measured && after == before)
+	testing.expect(t, resume_reopen(t, &f, &out, "status") == 0 && out.kind == .View_Report && out.view == head)
+
+	f.drift_at_compare = false
+	exit = resume_reopen(t, &f, &out)
+	if !testing.expectf(t, exit == 1 && out.kind == .View_Report && out.view.has_terminal &&
+	   out.view.terminal.cause == .Ambiguous && out.view.terminal.uncertain_count == 1 &&
+	   out.view.terminal.uncertain[0] == key && out.view.terminal.sink == {} && out.view.receipt_count == 2 &&
+	   f.sample_count == 1 && f.samples[0] == (Resume_Approval_Sample{false, 0, 0, .Accepted}),
+	   "exact recovery exit %d code %s approval samples %v", exit, report_code(&out), resume_samples(&f)) {return}
+	closed := out.view.receipts[1]
+	testing.expect(t, closed.ticket == key.ticket && closed.attempt == key.attempt &&
+		closed.disposition == .Uncertain && closed.output == {} &&
+		f.workers == 0 && f.claims == 0 && f.mutations == 0 && f.dispatches == 0)
 }
 
 @(test)
@@ -403,7 +529,8 @@ native_resume_leaves_stop_and_step_limit_in_charge :: proc(t: ^testing.T) {
 		out: Report
 		cut := Resume_Cut.Literal if stop == .Step_Limit else .Reserved
 		if !resume_seed(t, &f, store, FP_WR, cut, &out, budget = 1 if stop == .Step_Limit else 3) {return}
-		if !testing.expect(t, resume_reopen(t, &f, &out, "status") == 0 && out.kind == .View_Report) {return}
+		if !testing.expect(t, resume_reopen(t, &f, &out, "status") == 0 && out.kind == .View_Report &&
+		   !out.view.has_terminal && out.view.active_count == (1 if cut == .Reserved else 0)) {return}
 		head := out.view
 		key := head.active[0].key
 		f.approval_now = RESUME_ISSUED + 300
@@ -424,8 +551,10 @@ native_resume_leaves_stop_and_step_limit_in_charge :: proc(t: ^testing.T) {
 		}
 		if !testing.expectf(t, exit == want && out.kind == .View_Report && out.view.has_terminal &&
 		   out.view.terminal.cause == cause && out.view.active_count == 0 && out.view.terminal.sink == {} &&
-		   f.fresh == fresh && f.workers == 0 && f.reads == 0 && f.claims == 0 && f.mutations == 0,
-		   "%v exit %d code %s cause %v", stop, exit, report_code(&out), out.view.terminal.cause) {return}
+		   f.fresh == fresh && f.workers == 0 && f.reads == 0 && f.claims == 0 && f.mutations == 0 &&
+		   f.dispatches == 0 && f.sample_count == (1 if verb == "resume" && variant == "exact" else 0) &&
+		   (f.sample_count == 0 || f.samples[0] == (Resume_Approval_Sample{false, 0, 0, .Accepted})),
+		   "%v exit %d code %s cause %v approval samples %v", stop, exit, report_code(&out), out.view.terminal.cause, resume_samples(&f)) {return}
 		if cut == .Reserved {
 			r := out.view.receipts[1]
 			testing.expect(t, out.view.receipt_count == 2 && r.ticket == key.ticket &&
