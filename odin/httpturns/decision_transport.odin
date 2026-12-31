@@ -103,11 +103,14 @@ send_typed :: proc(ex: ^Exchange, target, media_type: string, body: []u8, contro
   wipe_secrets(ex)
  }
  if stop_check(ex) { return stop_result(ex) }
- if ex.mode == .Public && !read_public_decision_credential(x) { return stop_result(ex) }
- if stop_check(ex) || !policy.decision_send(x.run, x.grant, x.route, now_ms(ex), decision_external_stop(x.controls)) {
-  return stop_result(ex)
+ if ex.mode == .Public {
+  if !read_public_decision_credential(x) { return stop_result(ex) }
+ } else {
+  if stop_check(ex) || !policy.decision_send(x.run, x.grant, x.route, now_ms(ex), decision_external_stop(x.controls)) {
+   return stop_result(ex)
+  }
+  ex.counts.sends += 1
  }
- ex.counts.sends += 1
  sent := perform_exchange(ex, target, media_type, "", body, .Bearer)
  x.transport_eof = sent.end == .Eof
  return sent

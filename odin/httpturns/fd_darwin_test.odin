@@ -162,3 +162,19 @@ test_credential_read_bounds_size_time_and_cancel :: proc(t: ^testing.T) {
 	_, ok = read_credential(-1, buf[:], &clock, never_cancelled, clock_now, 10_000)
 	testing.expect(t, !ok)
 }
+
+@(test)
+test_credential_eof_at_absolute_expiry_discards_the_token :: proc(t: ^testing.T) {
+	fds: [2]c.int
+	if !testing.expect_value(t, t_pipe(&fds), c.int(0)) { return }
+	reader := Fd_Probe{fd = fds[0]}
+	writer := Fd_Probe{fd = fds[1]}
+	defer fd_close(&reader)
+	feed(fds[1], "fixture")
+	fd_close(&writer)
+	buf: [MAX_CREDENTIAL_BYTES + 1]u8
+	clock := Clock_Probe{step = 1}
+	n, ok := read_credential(fds[0], buf[:], &clock, never_cancelled, clock_now, 6)
+	testing.expect(t, !ok && n == 0 && clock.now == 6)
+	testing.expect_value(t, buf, [MAX_CREDENTIAL_BYTES + 1]u8{})
+}

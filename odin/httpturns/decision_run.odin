@@ -2,6 +2,7 @@ package httpturns
 
 import "core:mem"
 import "core:strings"
+import "core:time"
 import "../adapter"
 import policy "../agentpolicy"
 import agent "../../vendor/miko/agent"
@@ -177,6 +178,10 @@ decision_run_checked :: proc(
  report: Decision_Report
  facts: policy.Decision_Facts
  if public {
+  // The session represents the host expiry in signed nanoseconds.
+  if b.expiry_ms > u64(max(i64) / i64(time.Millisecond)) {
+   _ = policy.decision_stop(run, grant, b.ticket, .Timeout)
+  }
   if stop_check(&ex) {
    report.error = .Stopped
   } else {

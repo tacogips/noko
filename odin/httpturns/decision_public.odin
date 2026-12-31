@@ -89,7 +89,10 @@ read_public_decision_credential :: proc(x: ^Decision_Exchange) -> bool {
 @(private)
 send_public_decision :: proc(ex: ^Exchange, req: http.Request) -> httpturn.Send_Result {
  x := ex.typed
- if stop_check(ex) { return stop_result(ex) }
+ if stop_check(ex) || !policy.decision_send(x.run, x.grant, x.route, now_ms(ex), decision_external_stop(x.controls)) {
+  return stop_result(ex)
+ }
+ ex.counts.sends += 1
  resp, fail, end := g_public_decision.perform(x.route.request.binding.destination,
   decision_public_control(ex), req, {ctx = x, wrap = monitor_public_decision}, ex.alloc)
  http.response_destroy(&resp)
