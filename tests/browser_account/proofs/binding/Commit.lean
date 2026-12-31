@@ -112,20 +112,20 @@ private theorem commit_after_I {q : State} {ceremonyId : String} (reg : Prop) (u
       (if reg then q.redemptions + 1 else q.redemptions) ≤ 1
     by_cases r : reg
     · simp [r, red r]
-    · simpa only [if_neg r] using And.intro redLo redHi
+    · simpa only [r, ite_false] using And.intro redLo redHi
   refine ⟨inc, started, ?_, consumed, pendingA, pendingB, ?_, bounds.1, bounds.2,
     waterLo, waterHi, slot, fun h => (running h).elim⟩
   · intro x hx
-    rcases (union_singleton q.committed (identityOf q q.work.ceremonyId) x).mp hx with old | new
+    rcases Iff.mp (union_singleton q.committed (identityOf q q.work.ceremonyId) x) hx with old | new
     · exact commits x old
     · rw [new]
       exact used
   · have notIdle : ("committed" : String) ≠ "idle" := by simp
     have notReserved : ("committed" : String) ≠ "reserved" := by simp
     have added : (commitAfter q q.work.ceremonyId reg updated).committed (identityOf q q.work.ceremonyId) :=
-      (union_singleton q.committed _ _).mpr (Or.inr rfl)
+      Iff.mpr (union_singleton q.committed _ _) (Or.inr rfl)
     simp only [workInvariant, commitAfter, notIdle, ite_false]
-    exact ⟨id, kind, current, used, Or.inr ⟨Or.inl rfl, added⟩,
+    exact ⟨id, kind, current, used, Or.inr ⟨Or.inl (by simp), added⟩,
       fun h => (notReserved h).elim⟩
 
 private def commitSuccess (q : State) (i : Input) : Change :=
@@ -169,7 +169,7 @@ private theorem commit_success_ok {p q : State} {i : Input}
     change q.consumed (identityOf q i.ceremonyId)
     rw [id]
     exact phaseInvariant.2.2.2.1
-  have seen : observesOwner i := (commit_observes op).mpr ⟨host, store⟩
+  have seen : observesOwner i := Iff.mpr (commit_observes op) ⟨host, store⟩
   have exactOwner : w.observed.owner = "exact" :=
     (post_owner_ordinary (p := p) (c := commitSuccess q i) seen (by simp [op])).trans
       (sameOwner.symm.trans authority.1.1)
@@ -181,13 +181,18 @@ private theorem commit_success_ok {p q : State} {i : Input}
     by_cases reg : i.kind = "register" <;> simp [reg]
   have enrollIsRegister : w.effect = "enrolled" → i.kind = "register" := by
     intro h
-    by_contra reg
-    change (if i.kind = "register" then "enrolled" else "counter_committed") = "enrolled" at h
-    simp [reg] at h
+    by_cases reg : i.kind = "register"
+    · exact reg
+    · change (if i.kind = "register" then "enrolled" else "counter_committed") = "enrolled" at h
+      rw [ite_eq_right reg] at h
+      have distinct : ("counter_committed" : String) ≠ "enrolled" := by simp
+      exact (distinct h).elim
   have counterIsLogin : w.effect = "counter_committed" → i.kind ≠ "register" := by
     intro h reg
     change (if i.kind = "register" then "enrolled" else "counter_committed") = "counter_committed" at h
-    simp [reg] at h
+    rw [ite_eq_left reg] at h
+    have distinct : ("enrolled" : String) ≠ "counter_committed" := by simp
+    exact distinct h
   have result : w.result ≠ "aborted_clean" ∧ w.result ≠ "successor_eligible" := by
     change ("committed" : String) ≠ "aborted_clean" ∧ "committed" ≠ "successor_eligible"
     simp
@@ -239,16 +244,16 @@ private theorem commit_decision_ok {p q : State} {i : Input}
   have noChangedSubject : ("none" : String) ≠ "changedSubject" := by simp
   have noStaleCount : ("none" : String) ≠ "staleCount" := by simp
   have notFalse : (¬ False) = True := propext ⟨fun _ => trivial, fun _ h => h⟩
-  -- Unfold only the local decision and the disabled mutation arms.
-  simp only [commitDecision, noEqualDeadline, noEqualInvitation, noDoubleRedeem,
-    noChangedSubject, noStaleCount, and_false, notFalse, and_true]
+  -- Simplify the two equality-based time exceptions. Keep the other
+  -- mutation guards in their generated form for the branch proofs below.
+  simp only [commitDecision, noEqualDeadline, noEqualInvitation, and_false, notFalse, and_true]
   by_cases prior : q.committed (identityOf q i.ceremonyId)
   · have nonzero : (1 : Int) ≠ 0 ∧ ("none" : String) ≠ "repeatCeremony" := by simp
-    rw [if_pos prior, if_pos nonzero]
+    rw [ite_eq_left prior, ite_eq_left nonzero]
     exact unchangedOk "already_committed" (by simp)
   have zero : ¬ ((0 : Int) ≠ 0 ∧ ("none" : String) ≠ "repeatCeremony") := by simp
-  rw [if_neg prior, if_neg zero, if_neg (show ¬ ¬ setOfList ["checked", "committed"] q.work.phase
-    from fun absent => absent phase)]
+  have verified : ¬ ¬ setOfList ["checked", "committed"] q.work.phase := fun absent => absent phase
+  rw [ite_eq_right prior, ite_eq_right zero, ite_eq_right verified]
   have checked : q.work.phase = "checked" := by
     rcases (show q.work.phase = "checked" ∨ q.work.phase = "committed" from by
       simpa [setOfList] using phase) with h | retry
@@ -257,51 +262,54 @@ private theorem commit_decision_ok {p q : State} {i : Input}
       exact (prior (by rw [id]; exact recorded)).elim
   have active : q.work.phase ≠ "idle" := by simp [checked]
   by_cases badStore : i.storeLock ≠ "acquired"
-  · rw [if_pos badStore]
+  · rw [ite_eq_left badStore]
     exact refuseOk "store_unavailable" (by simp)
-  rw [if_neg badStore]
+  rw [ite_eq_right badStore]
   by_cases badHost : i.hostLock ≠ "acquired"
-  · rw [if_pos badHost]
+  · rw [ite_eq_left badHost]
     exact refuseOk "host_unavailable" (by simp)
-  rw [if_neg badHost]
+  rw [ite_eq_right badHost]
   by_cases badAuthority : ¬ (ownerCurrent q ∧ requestCurrent q i.lease)
-  · rw [if_pos badAuthority]
+  · rw [ite_eq_left badAuthority]
     exact refuseOk "authority_lost" (by simp)
-  rw [if_neg badAuthority]
+  rw [ite_eq_right badAuthority]
   by_cases badClock : i.ceremonyTime = "clock_failure" ∨ i.inviteTime = "clock_failure"
-  · rw [if_pos badClock]
+  · rw [ite_eq_left badClock]
     exact refuseOk "clock_failure" (by simp)
-  rw [if_neg badClock]
+  rw [ite_eq_right badClock]
   by_cases expired : i.ceremonyTime ≠ "before"
-  · rw [if_pos expired]
+  · rw [ite_eq_left expired]
     exact refuseOk "expired_ceremony" (by simp)
-  rw [if_neg expired]
+  rw [ite_eq_right expired]
   by_cases inviteExpired : i.kind = "register" ∧ i.inviteTime ≠ "before"
-  · rw [if_pos inviteExpired]
+  · rw [ite_eq_left inviteExpired]
     exact refuseOk "expired_invitation" (by simp)
-  rw [if_neg inviteExpired]
+  rw [ite_eq_right inviteExpired]
   by_cases badInvite : i.kind = "register" ∧
-      (((q.invite ≠ "exact" ∨ q.subject.uuid ≠ "U") ∨ ¬ q.subject.enabled) ∨ q.redemptions ≠ 0)
-  · rw [if_pos badInvite]
+      (((q.invite ≠ "exact" ∨ q.subject.uuid ≠ "U") ∨ ¬ q.subject.enabled) ∨
+        (q.redemptions ≠ 0 ∧ ("none" : String) ≠ "doubleRedeem"))
+  · rw [ite_eq_left badInvite]
     exact refuseOk "invite_refused" (by simp)
-  rw [if_neg badInvite]
+  rw [ite_eq_right badInvite]
   by_cases existing : i.kind = "register" ∧ q.registered
-  · rw [if_pos existing]
+  · rw [ite_eq_left existing]
     exact refuseOk "credential_exists" (by simp)
-  rw [if_neg existing]
+  rw [ite_eq_right existing]
   by_cases full : i.kind = "register" ∧ i.population = "full"
-  · rw [if_pos full]
+  · rw [ite_eq_left full]
     exact refuseOk "key_capacity" (by simp)
-  rw [if_neg full]
-  by_cases changedKey : i.kind ≠ "register" ∧ ¬ sameKey q.work.snapshot q.subject
-  · rw [if_pos changedKey]
+  rw [ite_eq_right full]
+  by_cases changedKey : (i.kind ≠ "register" ∧ ¬ sameKey q.work.snapshot q.subject) ∧
+      ("none" : String) ≠ "changedSubject"
+  · rw [ite_eq_left changedKey]
     exact refuseOk "subject_changed" (by simp)
-  rw [if_neg changedKey]
-  by_cases changedCount : i.kind ≠ "register" ∧
-      (q.subject.counter ≠ q.work.snapshot.counter ∨ ¬ countAllowed q.subject.counter q.work.asserted)
-  · rw [if_pos changedCount]
+  rw [ite_eq_right changedKey]
+  by_cases changedCount : (i.kind ≠ "register" ∧
+      (q.subject.counter ≠ q.work.snapshot.counter ∨ ¬ countAllowed q.subject.counter q.work.asserted)) ∧
+      ("none" : String) ≠ "staleCount"
+  · rw [ite_eq_left changedCount]
     exact refuseOk "counter_changed" (by simp)
-  rw [if_neg changedCount]
+  rw [ite_eq_right changedCount]
   change Good (post p i (commitSuccess q i))
   refine commit_success_ok hq preRunning running sameOwner op id active
     (not_not.mp badAuthority) (not_not.mp badStore) (not_not.mp badHost)
@@ -312,14 +320,14 @@ private theorem commit_decision_ok {p q : State} {i : Input}
     exact ⟨not_not.mp (fun h => badInvite ⟨reg, Or.inl (Or.inl (Or.inl h))⟩),
       not_not.mp (fun h => badInvite ⟨reg, Or.inl (Or.inl (Or.inr h))⟩),
       not_not.mp (fun h => badInvite ⟨reg, Or.inl (Or.inr h)⟩),
-      not_not.mp (fun h => badInvite ⟨reg, Or.inr h⟩)⟩
+      not_not.mp (fun h => badInvite ⟨reg, Or.inr ⟨h, noDoubleRedeem⟩⟩)⟩
   · intro reg population
     exact full ⟨reg, population⟩
   · intro login
-    exact not_not.mp (fun h => changedKey ⟨login, h⟩)
+    exact not_not.mp (fun h => changedKey ⟨⟨login, h⟩, noChangedSubject⟩)
   · intro login
-    exact ⟨not_not.mp (fun h => changedCount ⟨login, Or.inl h⟩),
-      not_not.mp (fun h => changedCount ⟨login, Or.inr h⟩)⟩
+    exact ⟨not_not.mp (fun h => changedCount ⟨⟨login, Or.inl h⟩, noStaleCount⟩),
+      not_not.mp (fun h => changedCount ⟨⟨login, Or.inr h⟩, noStaleCount⟩)⟩
 
 private theorem commit_cut {p : State} {i : Input}
     (hp : I p) (running : Running p)
@@ -334,7 +342,7 @@ private theorem commit_cut {p : State} {i : Input}
   let q := sampleInvitationTime p i
   apply finish_cut (c := commitDecision q i "none")
   · simp only [AccountBinding.decide, ite_eq_right notPin, ite_eq_right noLoss,
-      ite_eq_right notOptions, ite_eq_right notTake, ite_eq_right notVerify, ite_eq_left op]
+      ite_eq_right notOptions, ite_eq_right notTake, ite_eq_right notVerify, ite_eq_left op] <;> rfl
   · have workFrame : q.work = p.work := by
       change (sampleInvitationTime p i).work = p.work
       rw [sample_frame p i]
