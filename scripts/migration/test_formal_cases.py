@@ -10,10 +10,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import formal
 import local_quint
 import local_quint_fallback as fallback
 import local_quint_native as native
+from migration import formal
 
 
 class FormalCases(unittest.TestCase):
@@ -308,8 +308,10 @@ class FormalCases(unittest.TestCase):
 
         self.search = bind_then_hold
         first, attempts, _ = self.execute(self.fallback_fixture(fixture, parent, 4321))
-        self.assertEqual(first["result"], "bind conflict")
+        self.assertEqual(first["result"], "bind conflict", first["verdict"])
         self.assertEqual([a["attempt"] for a in attempts], [2])
+        self.assertIn("veil", parent["inputs"]["execution"]["tools"])
+        self.assertNotIn("veil", first["inputs"]["execution"]["tools"])
         second, attempts, _ = self.execute(self.fallback_fixture(fixture, parent, 4322))
         self.assertEqual(first["key"], second["key"])
         self.assertTrue(second["accepted"])
@@ -323,6 +325,67 @@ class FormalCases(unittest.TestCase):
         exhausted, _, _ = self.execute(self.fallback_fixture(self.case(instant=True), parent, 4324))
         self.assertFalse(exhausted["accepted"])
         self.assertEqual(len(self.calls), 3)
+
+    def test_missing_bind_stream_cannot_authorize_endpoint_retry(self):
+        self.response = (3, False, "", "engine veil: search exhausted\n")
+        fixture = self.case(instant=True)
+        parent, _, _ = self.execute(fixture)
+        self.response = (1, False, "", "java.net.BindException: Address already in use\n")
+        first, _, _ = self.execute(self.fallback_fixture(fixture, parent, 4321))
+        self.assertEqual(first["result"], "bind conflict", first["verdict"])
+        Path(first["stderr"]).unlink()
+
+        retry, _, _ = self.execute(self.fallback_fixture(self.case(instant=True), parent, 4322))
+        self.assertFalse(retry["accepted"])
+        self.assertFalse(retry["logComplete"])
+        self.assertIn("intact bind conflict evidence", retry["verdict"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_public_verify_retries_java_only_on_a_distinct_endpoint(self):
+        self.response = (3, False, "", "engine veil: search exhausted\n")
+
+        def verify():
+            _, work, output = self.case()
+            return local_quint.verify(self.source, "safe", 0, "safe", work, output,
+                                      "obligation", suite="fixture")
+
+        with mock.patch.object(local_quint, "CHECKOUT", self.root), \
+             mock.patch.object(native, "supervise", self.runner), \
+             mock.patch.object(fallback, "supervise", self.runner), \
+             mock.patch.object(local_quint, "allocate_endpoint", side_effect=[4321, 4322, 4323]) as allocate:
+            with self.assertRaisesRegex(local_quint.LocalQuintError, "no verdict") as failed:
+                verify()
+            parent, = failed.exception.records
+            self.assertEqual(len(self.calls), 4)
+            allocate.assert_not_called()
+            self.fallback_fixture(self.case(), parent, 4321)
+
+            def search(argv, cwd, env):
+                self.assertEqual(argv[:3], [str(self.quint), "verify", str(self.source)])
+                endpoint = argv[argv.index("--server-endpoint") + 1]
+                self.assertEqual(Path(env["QUINT_HOME"]), cwd / "home/.quint")
+                if endpoint == "127.0.0.1:4321":
+                    return 1, False, "", "java.net.BindException: Address already in use\n"
+                (cwd / "_apalache-out").mkdir()
+                (cwd / "_apalache-out" / "report").write_text("checked by fixture\n")
+                return (0, False, f"Launching local Apalache server on {endpoint}\nApalache child pid 5432\n"
+                        "[ok] No violation found (100ms).\n", "")
+
+            self.search = search
+            attempts = verify()
+            self.assertEqual([row["result"] for row in attempts], ["no verdict", "bind conflict", "passed"])
+            self.assertEqual([row["endpoint"] for row in attempts], [None, "127.0.0.1:4321", "127.0.0.1:4322"])
+            self.assertEqual(allocate.call_count, 2)
+            for row in attempts[1:]:
+                self.assertEqual(row["cleanup"], "complete")
+                self.assertFalse((Path(row["cwd"]) / "home").exists())
+                self.assertFalse((Path(row["cwd"]) / "tmp").exists())
+                self.assertTrue(Path(row["logPath"]).is_file())
+            reused = verify()[-1]
+            self.assertTrue(reused["reuse"])
+            self.assertEqual(reused["endpoint"], "127.0.0.1:4322")
+            self.assertEqual(allocate.call_count, 3)
+            self.assertEqual(len(self.calls), 6)
 
     def test_illegal_fallback_with_forged_parent_never_dispatches(self):
         fixture = self.case(instant=True)

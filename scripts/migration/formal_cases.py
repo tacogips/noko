@@ -72,7 +72,9 @@ def inputs(formal, case):
             or any(path.resolve() != path for path in expected_sources)):
         raise ValueError("staged Quint source membership changed")
     spec = case.staged.source if case.purpose == "fallback" else case.staged.harness
-    action = argv[1:] if not raw else ["quint", *argv[1:]]
+    # A direct Java fallback starts with "verify". Prefixing "quint" would
+    # classify it as a Raven Veil search. Keep the Rust artifact fingerprint.
+    action = ["quint", *argv[1:]] if case.purpose == "control-artifact" else argv[1:]
     _, common = formal.fingerprint(action, spec, case.seconds, raven, formal.selected_revision(owner),
                                    stream="separate", actual=actual)
     # The staged closure is already recorded by logical filename and bytes.
@@ -84,12 +86,12 @@ def inputs(formal, case):
     common["cwd"] = "<private-attempt>"
     common["drivers"] = formal.drivers(Path(__file__))
     common["env"].pop("QUINT_HOME", None)
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
-    settings = tomllib.loads(config.read_text()) if config.is_file() else {}
-    veil = os.environ.get("RAVEN_VEIL_HOME") or settings.get("veil", {}).get("home")
-    if not veil:
-        veil = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "raven/veil"
     if not raw:
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "raven/config.toml"
+        settings = tomllib.loads(config.read_text()) if config.is_file() else {}
+        veil = os.environ.get("RAVEN_VEIL_HOME") or settings.get("veil", {}).get("home")
+        if not veil:
+            veil = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "raven/veil"
         common["tools"]["veil"] = formal.tool_input("veil")
         common["veil"] = formal.tree_inputs(Path(veil).expanduser())
     if case.purpose == "fallback":
@@ -691,6 +693,17 @@ def result_for(formal, case, root, work, record, key, history, publication):
                         case.purpose == "fallback" and row["result"] == "bind conflict"):
                     row = row | failure("formal search or endpoint retry remains exhausted")
                 terminal = directory, row
+            if terminal is None and case.purpose == "fallback":
+                # With no terminal result, the only prior search allowed by
+                # blocked() is the first bind conflict on a different port.
+                first_bind = next(((directory, row) for directory, row in rows if row["searchStarted"]), None)
+                if first_bind:
+                    directory, row = first_bind
+                    index = receipt_path(root, directory, row["key"])
+                    if (row["inputs"] != record or store.origin(index, history) != (row, directory)
+                            or not rejudge(case, row, directory, work)):
+                        terminal = directory, historical(row, directory) | failure(
+                            "endpoint retry requires intact bind conflict evidence for the same inputs")
             killed = next(((directory, row) for directory, row in reversed(rows)
                            if row["result"] == "killed"), None)
             requires_retry = bool(killed and not any(row["retry"] for _, row in rows))
