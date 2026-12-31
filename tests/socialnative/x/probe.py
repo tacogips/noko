@@ -23,6 +23,19 @@ class Peer(BaseHTTPRequestHandler):
                  self.headers["Authorization"])
             )
             reply = self.server.reply
+            if self.server.pages is not None:
+                reply = self.server.pages.get(self.path.split("?")[0])
+        if isinstance(reply, bytes):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for byte in reply:
+                    self.wfile.write(b"1\r\n" + bytes([byte]) + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                pass
+            return
         if reply is None:
             self.connection.shutdown(socket.SHUT_RDWR)
             self.close_connection = True
@@ -109,6 +122,46 @@ def exercise(driver, session, cert, peer):
     assert invoke(*related, "--reader-grant", "account_me", "--plan")[0].startswith("0 Complete ")
     assert wire() == [("GET", "/2/users/me?user.fields=id", b"")]
 
+    with peer.lock:
+        peer.pages = {
+            "/2/users/me": {"data": {"id": "9"}},
+            "/2/users/9/following": {"data": [{"id": "7"}, {"id": "8"}]},
+            "/2/users/7/tweets": {"data": [
+                {"id": "56", "text": "promoted", "created_at": "2026-06-23T03:15:00Z",
+                 "promoted_metrics": {"impression_count": 5}},
+                {"id": "58", "text": "hidden", "created_at": "2026-06-23T03:14:00Z",
+                 "public_metrics": {"impression_count": 0}, "rawFixture": "provider-only"},
+            ]},
+            "/2/users/8/tweets": {"data": [
+                {"id": "58", "text": "duplicate", "created_at": "2026-06-23T03:14:00Z"},
+            ]},
+        }
+    timeline = invoke(
+        "following_timeline", "--account", "xr", "--grant", "following_timeline",
+        "--arguments", '{"maxUsers":2,"maxResults":2,"maxResultsPerUser":5}',
+        "--select", "id,promotionStatus,metrics",
+    )
+    assert timeline[0].startswith("0 Complete "), timeline
+    selected = json.loads(timeline[1])
+    assert len(selected["posts"]) == 1 and selected["posts"][0]["id"] == "58", selected
+    metrics = selected["posts"][0]["metrics"]
+    assert metrics["impressionCount"] == 0 and metrics["repostCount"] is None, selected
+    assert "provider-only" not in timeline[1] and "hidden" not in timeline[1]
+    assert [(m, path.split("?")[0]) for m, path, _ in wire()] == [
+        ("GET", "/2/users/me"), ("GET", "/2/users/9/following"),
+        ("GET", "/2/users/7/tweets"), ("GET", "/2/users/8/tweets"),
+    ]
+    with peer.lock:
+        peer.pages = None
+    reply(b"\r\n" + '{"data":{"id":"42","text":"à","privateFixture":"hidden"}}'.encode() + b"\r\n")
+    streamed = invoke("stream.sample", "--account", "xr", "--grant", "stream.sample",
+                      "--arguments", '{"maxEvents":1}', "--select", "id,text")
+    assert json.loads(streamed[0]) == {"id": "42", "text": "à"}
+    assert streamed[1] == "0 1 Exhausted", streamed
+    assert [(m, path.split("?")[0]) for m, path, _ in wire()] == [
+        ("GET", "/2/tweets/sample/stream")
+    ]
+
 
 def main():
     cli = argparse.ArgumentParser()
@@ -129,7 +182,7 @@ def main():
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(certfile=cert, keyfile=key)
             peer.socket = tls.wrap_socket(peer.socket, server_side=True)
-            peer.lock, peer.requests, peer.reply = Lock(), [], {}
+            peer.lock, peer.requests, peer.reply, peer.pages = Lock(), [], {}, None
             runner = Thread(target=peer.serve_forever)
             runner.start()
             try:

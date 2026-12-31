@@ -41,7 +41,7 @@ setup_account :: proc(env: ^sa.Env, account: string, role: sa.Profile, rights: [
 	policy := sa.Policy{version = 1, profile = role, origin = .X, credential = .Bearer,
 		account = account, owner = "local", issuer = "https://api.x.com", subject = "9", client = "fixture",
 		scopes = scopes, rights = rights, targets = targets[:], roots = {""},
-		limits = {request_bytes = spec.MAX_DOCUMENT, response_bytes = spec.MAX_JSON_BYTES, requests = 1, seconds = 30}}
+		limits = {request_bytes = spec.MAX_DOCUMENT, response_bytes = 1024 * 1024 * 1024, requests = 5005, seconds = 86400}}
 	_, status := sa.login(env, policy, {subject = "9", scopes = scopes, client_id = "fixture",
 		access = token, expires_at = 2000}, {})
 	if status != .Ok {fail("install fixture login")}
@@ -87,7 +87,8 @@ main :: proc() {
 			if row.name == "account_me" && row.id != "noko.connector.x.account_me" {fail("X discovery ID")}
 			if row.name == "lists.get" {fail("unapproved list read advertised")}
 		}
-		setup_account(&env, "xr", .X_Reader, {{sa.Operation(spec.ID.account_me), "account_me"}})
+		setup_account(&env, "xr", .X_Reader, {{sa.Operation(spec.ID.account_me), "account_me"},
+			{sa.Operation(spec.ID.following_timeline), "following_timeline"}, {sa.Operation(spec.ID.stream_sample), "stream.sample"}})
 		setup_account(&env, "xw", .X_Writer, {{sa.Operation(spec.ID.create_post), "create_post"},
 			{sa.Operation(spec.ID.delete_list), "delete_list"}, {sa.Operation(spec.ID.follow_list), "follow_list"}})
 		return
@@ -106,6 +107,14 @@ main :: proc() {
 	if command.verb != .Read && !x.open_key(dir, command.verb == .Plan, &key) {fail("fixture journal key")}
 	host := x.Environment{account = &env, origin = command.origin, credential = command.credential,
 		effects = {dir = dir, key = &key, test_transport = &setup, deadline = deadline, live = live, wall_seconds = now}}
+	if spec.get(command.id).effect == .Stream {
+		code, result := x.stream(&host, command, nil, proc(_: rawptr, selected: string) -> bool {
+			fmt.println(selected)
+			return true
+		}, context.allocator)
+		fmt.println(code, result.count, result.reason)
+		return
+	}
 	output: [32768]u8
 	code, result := x.execute(&host, command, output[:], context.allocator)
 	fmt.println(code, result.category, result.confirmed, result.durable)

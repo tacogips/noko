@@ -17,6 +17,7 @@ python3 -B tests/socialnative/x/probe.py --driver "$X_DRIVER"
 Place `X_DRIVER` in the coordinator's private verification output directory.
 The fixture covers a selected account read, invalid duplicate-key input,
 changed operands after preview, exactly one post request, reopened receipt,
-an escaped list ID, lost response and fresh-preview refusal, and an
-independent actor grant. The fixture does not supply other families or
+an escaped list ID, lost response and fresh-preview refusal, an independent
+actor grant, timeline order and promotion filtering with zero and null
+metrics, and a stream split at every byte across UTF-8 and CRLF. The fixture does not supply other families or
 replace the registered saved-workflow journeys required for acceptance.
