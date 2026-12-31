@@ -103,7 +103,7 @@ module x_collect_author {
     apply({ ...initialInput, op: kind, variant: detail }, false)
   action page(detail: str, token: int, id: int): bool =
     apply({ op: "page", variant: detail, cursor: token, post: id }, false)
-  action head(detail: str): bool =
+  action checkHead(detail: str): bool =
     apply({ op: "head", variant: detail, cursor: 0, post: 43 }, false)
   action sample(detail: str): bool =
     apply({ op: "sample", variant: detail, cursor: 0, post: 43 }, false)
@@ -116,8 +116,8 @@ module x_collect_author {
     page("valid", 1, 42), page("valid", 2, 42), page("valid", 0, 42),
     page("invalid_late_row", 0, 43), page("provider_failure", 0, 0),
     page("body_budget", 0, 43),
-    head("valid"), head("failure"), head("reuse"), head("open_window"),
-    head("stale_signature"), sample("valid"), sample("failure")
+    checkHead("valid"), checkHead("failure"), checkHead("reuse"), checkHead("open_window"),
+    checkHead("stale_signature"), sample("valid"), sample("failure")
   }
 
   val safe = all {
@@ -152,17 +152,17 @@ module x_collect_author {
     .expect(safe and s.token == 2 and s.usage == 3 and s.authorDeltas == 2)
   run fresh_head_run = init.then(turn("open", "original")).then(page("valid", 1, 42))
     .then(turn("stop", "page-budget")).then(turn("open", "growth"))
-    .then(head("failure")).expect(safe and not(s.freshHead) and s.token == 1)
-    .then(head("valid")).then(turn("stop", "page-budget")).then(turn("open", "growth"))
-    .then(head("reuse"))
+    .then(checkHead("failure")).expect(safe and not(s.freshHead) and s.token == 1)
+    .then(checkHead("valid")).then(turn("stop", "page-budget")).then(turn("open", "growth"))
+    .then(checkHead("reuse"))
     .expect(safe and s.freshHead and s.token == 1 and s.sinceId == 9 and s.usage == 3)
   run open_head_run = init.then(turn("open", "original")).then(page("valid", 1, 42))
     .then(turn("stop", "page-budget")).then(turn("open", "growth"))
-    .then(head("open_window")).expect(safe and not(s.freshHead) and s.token == 1 and s.usage == 2)
+    .then(checkHead("open_window")).expect(safe and not(s.freshHead) and s.token == 1 and s.usage == 2)
   run stale_head_signature_run = init.then(turn("open", "original")).then(page("valid", 1, 42))
     .then(turn("stop", "page-budget")).then(turn("open", "growth"))
-    .then(head("valid")).then(turn("stop", "page-budget")).then(turn("open", "growth"))
-    .then(head("stale_signature")).expect(safe and s.freshHead and s.token == 1 and s.usage == 3)
+    .then(checkHead("valid")).then(turn("stop", "page-budget")).then(turn("open", "growth"))
+    .then(checkHead("stale_signature")).expect(safe and s.freshHead and s.token == 1 and s.usage == 3)
   run sampled_run = init.then(turn("open", "original")).then(sample("failure")).then(sample("valid"))
     .expect(safe and s.sinceId == 9 and s.token == 0 and s.posts == Set(43) and s.usage == 2)
   run owner_change_run = init.then(turn("open", "original")).then(page("valid", 1, 42))

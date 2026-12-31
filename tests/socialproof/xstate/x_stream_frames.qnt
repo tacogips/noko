@@ -40,8 +40,8 @@ module x_stream_frames {
     else if (token == 6) frameLimit
     else if (token == 7) frameLimit + 1
     else 1
-  pure def widthOf(tail: List[Piece]): int =
-    tail.foldl(0, (total, part) => total + width(part.token))
+  pure def widthOf(pieces: List[Piece]): int =
+    pieces.foldl(0, (total, part) => total + width(part.token))
   pure def balanced(x: State): bool =
     x.received == x.lines + x.discarded + widthOf(x.tail)
 
