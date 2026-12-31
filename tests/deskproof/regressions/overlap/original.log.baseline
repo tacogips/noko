@@ -1,0 +1,2 @@
+overlap trace=101.itf.json step=15 field=last.reason expected=Busy actual=Stale
+deskproof overlap: failed trace 0 at 101.itf.json

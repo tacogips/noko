@@ -6,7 +6,9 @@ module overlap {
   type Context = { rows: List[Row], count: int, held: int, row: int, nextId: int,
                    selected: int, selectedRev: int, authorized: bool, live: bool }
   type Event = { op: str, target: int, arg: int, before: Context, reason: str,
-                 effect: str, first: bool, physical: str }
+                 effect: str, first: bool, physical: str, policy: str, writer: str, fit: bool,
+                 prepare: bool, reserved: bool, create: bool }
+  type Frozen = { row: int, selected: int, selectedRev: int, nextId: int, sessions: List[int], count: int }
   pure val LIMIT = 9223372036854775807
   pure val empty: Row = { id: 0, revision: 0, plan: 0, instance: 0, grant: 0,
                          phase: "None", retired: false, label: 0 }
@@ -57,31 +59,48 @@ module overlap {
     else if (c.nextId != frozenNext) "Stale"
     else "Reserve"
   }
+  pure def admission(c: Context): Frozen =
+    { row: c.row, selected: c.selected, selectedRev: c.selectedRev, nextId: c.nextId,
+      sessions: liveRows(c).map(r => r.id), count: c.count }
+  pure val noAdmission = admission(base).with("nextId", 0)
   pure def ev(op: str, target: int, arg: int, before: Context, decision: str, first: bool): Event = {
     val effect = Set("Select", "Reserve", "Update", "Signal", "Release").contains(decision)
     { op: op, target: target, arg: arg, before: before, reason: if (effect) "None" else decision,
-      effect: if (effect) decision else "None", first: first, physical: "None" }
+      effect: if (effect) decision else "None", first: first, physical: "None",
+      policy: "None", writer: "None", fit: false, prepare: false, reserved: false, create: false }
   }
 
   var c: Context
   var last: Event
   var frozen: int
+  var frozenAdmission: Frozen
   var fullSeen: bool
   var raceSeen: bool
 
   action init = all {
     c' = base, last' = ev("init", 0, 0, base, "None", false),
+    frozenAdmission' = noAdmission,
     frozen' = 0, fullSeen' = false, raceSeen' = false,
   }
 
   action reserve(useFrozen: bool): bool = {
     val input = if (useFrozen) frozen else c.nextId
+    // Preserve the historical query with its original input. The live
+    // policy and pre-policy locked writer guard are separate observations.
     val decision = query(c, "Run", "Concurrent_Run", c.row, input, 0)
+    val policy = query(c, "Run", "Concurrent_Run", c.row, c.nextId, 0)
+    val consistent = not(useFrozen) or frozenAdmission == admission(c)
+    val writer = if (consistent) policy else "Stale"
+    val authorized = writer == "Reserve"
+    val outcome = ev("Run", input, if (useFrozen) 1 else 0, c, decision, false)
+    val observed = outcome.with("policy", policy).with("writer", writer)
+      .with("fit", authorized).with("prepare", authorized).with("reserved", authorized).with("create", authorized)
     all {
       not(useFrozen) or frozen != 0,
-      c' = if (decision == "Reserve") refresh(c.with("rows", c.rows.append(entry(c.nextId, c.row, c.selected, "Starting")))
+      c' = if (authorized) refresh(c.with("rows", c.rows.append(entry(c.nextId, c.row, c.selected, "Starting")))
         .with("nextId", c.nextId + 1)) else c,
-      last' = ev("Run", input, if (useFrozen) 1 else 0, c, decision, false),
+      last' = observed,
+      frozenAdmission' = frozenAdmission,
       frozen' = frozen,
       fullSeen' = (fullSeen or (decision == "Busy" and c.rows.length() == 3
         and c.rows[0].plan == 1 and c.rows[1].plan == 1 and c.rows[2].plan == 2
@@ -93,6 +112,7 @@ module overlap {
   action freeze: bool = all {
     frozen == 0, c.nextId == 1,
     c' = c, last' = ev("freezeTwo", c.nextId, 0, c, "None", false),
+    frozenAdmission' = admission(c),
     frozen' = c.nextId, fullSeen' = fullSeen, raceSeen' = raceSeen,
   }
 
@@ -101,6 +121,7 @@ module overlap {
     all {
       c' = if (decision == "Select") c.with("selected", selection).with("selectedRev", c.row) else c,
       last' = ev("Reload", selection, 0, c, decision, false),
+      frozenAdmission' = frozenAdmission,
       frozen' = frozen, fullSeen' = fullSeen,
       raceSeen' = (raceSeen or (decision == "Busy" and last.op == "Run" and last.arg == 1
         and last.reason == "Stale" and c.rows.length() == 1 and c.rows[0].id == frozen)),
@@ -126,6 +147,7 @@ module overlap {
       c' = if (decision == "Update") refresh(c.with("rows",
         c.rows.foldl([], (rs, rowItem) => rs.append(if (rowItem.id == id) replacement else rowItem)))) else c,
       last' = ev(op, id, arg, c, decision, op == "Cancel" and decision == "Update"),
+      frozenAdmission' = frozenAdmission,
       frozen' = frozen, fullSeen' = fullSeen, raceSeen' = raceSeen,
     }
   }
@@ -199,6 +221,14 @@ module overlap {
     validProjection(c), c.nextId >= 1 and c.nextId <= 4,
     c.rows.indices().forall(i => c.rows[i].id == i + 1),
     c.rows.indices().forall(i => c.rows[i].instance == c.rows[i].plan + 10 and c.rows[i].grant == c.rows[i].plan + 20),
+    frozenAdmission.nextId == frozen,
+    last.op == "Run" implies and {
+      last.policy == query(last.before, "Run", "Concurrent_Run", last.before.row, last.before.nextId, 0),
+      last.writer == (if (last.arg == 1 and frozenAdmission != admission(last.before)) "Stale" else last.policy),
+      last.fit == (last.writer == "Reserve"), last.prepare == last.fit,
+      last.reserved == last.fit, last.create == last.fit,
+      if (last.reserved) c.nextId == last.before.nextId + 1 else c == last.before,
+    },
     last.reason != "None" implies last.effect == "None",
     last.op == "probe" implies c == base,
     last.op == "probe" and last.arg == 0 and last.target <= 14 implies
@@ -224,6 +254,18 @@ module overlap {
     .then(reload(1)).expect(safe and last.reason == "None" and last.effect == "None")
   run race_run = init.then(freeze).then(reserve(true)).then(reserve(true))
     .expect(last.reason == "Stale").then(reload(2)).expect(safe and not(noRace))
+  run frozen_full_writer_run = init.then(freeze).then(reserve(false)).then(reserve(false)).then(reserve(false))
+    .then(reserve(true)).expect(safe and last.reason == "Busy" and last.policy == "Busy"
+      and last.writer == "Stale" and c == last.before)
+  run frozen_selection_writer_run = init.then(freeze).then(reload(2)).then(reserve(true))
+    .expect(safe and last.effect == "Reserve" and last.policy == "Reserve" and last.writer == "Stale"
+      and c == last.before and c.nextId == frozen and c.count == 0)
+  run frozen_101_writer_run = init.then(freeze).then(reload(1))
+    .then(reserve(true)).then(reserve(true)).then(reserve(true)).then(target("Settle", 1, 0))
+    .then(reload(2)).then(target("Cancel", 1, 1)).then(reload(1))
+    .then(reserve(true)).then(reserve(true)).then(reserve(true)).then(reserve(false)).then(reserve(false))
+    .then(reserve(true)).expect(safe and last.reason == "Busy" and last.policy == "Busy"
+      and last.writer == "Stale" and c == last.before and c.count == 3)
   run cancel_run = twoRunning.then(target("Cancel", 4, 1)).expect(last.reason == "Not_Found")
     .then(target("Cancel", 1, 0)).expect(last.reason == "Unavailable")
     .then(target("Cancel", 1, 1)).expect(last.effect == "Update" and last.first)
