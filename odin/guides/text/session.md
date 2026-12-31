@@ -35,9 +35,17 @@ noko session prune --profile-dir ROOT --profile NAME [--dry-run] [--retention-ho
 noko session list
 noko session status 1 --store "$ROOT" --output json
 noko session events 1 --store "$ROOT" --after 0 --limit 50
+noko session result 1 --store "$ROOT" > result.txt
 ```
 
 ## Notes
+
+`session result` writes the exact confirmed root output, including any trailing
+whitespace. It adds no newline. For a native catalog run that ends at a literal
+step, it verifies the saved definition, instance, journal and recorded results.
+The catalog may have advanced or become unavailable. The read requires no
+connector grant and runs no steps. If the result cannot be confirmed, the
+command exits 1 with empty stdout.
 
 N is a positive decimal run id. With `--store`, `--store ROOT` comes first and STATE is
 nonterminal, completed, cancelled or failed; the default store also knows not_recorded, running,

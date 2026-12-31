@@ -28,6 +28,11 @@ noko gmail labels --account "$ACCOUNT"
 
 For account sign-in, see `noko help google`. For draft and send commands, see `noko gmail --help`.
 
+If a saved catalog workflow creates a Gmail draft and then reaches a literal
+step as its final output, use `noko session result N --store ROOT` after the
+run completes. It writes the saved workflow's literal bytes. Reading the
+result leaves Gmail and the run store untouched.
+
 ### Mailbox changes
 
 Use `noko gmail mailbox OP [--account NAME] OPERANDS GRANT --confirm TARGET`.

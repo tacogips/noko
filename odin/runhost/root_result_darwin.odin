@@ -62,14 +62,14 @@ Result_Trace :: struct {
 	pins:      [fr.MAX_BUDGET]i32, // only pins[:n] are descriptors
 }
 
-// Test seam: counts the result reads and pins of one export and refuses the pin
-// numbered deny_at.
+// Test seam: counts result reads and descriptor pins for one export. Native
+// literal exports pin the catalog snapshot before pinning any result files.
 Result_Probe :: struct {
 	deny_at:                       int, // 0 refuses none
 	reads, pinned, released, peak: int,
 }
 
-// The test seams of one export. Both production entries pass the zero value.
+// The test seams of one export. Production entries pass the zero value.
 // lifetime: ctx and probe are the caller's and outlive the export.
 Result_Hooks :: struct {
 	// Runs after staging and before the final checks, so a test can replace a
@@ -180,7 +180,7 @@ wipe_staged :: proc(s: ^Staged_Result, a: mem.Allocator) {
 // revision and terminal, and every later check is made against the files of
 // this read.
 @(private)
-root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Receipt_Data = nil, hooks := Result_Hooks{}) -> (staged: Staged_Result, reason: st.Reason) {
+root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Receipt_Data = nil, hooks := Result_Hooks{}, allow_native_literal := false) -> (staged: Staged_Result, reason: st.Reason) {
 	if id == 0 {return {}, .Invalid}
 	root_fd, device, _, rr_reason := walk_root(root)
 	if rr_reason != .None {return {}, rr_reason}
@@ -201,18 +201,41 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 	rfd, er := session_open_file(host, "receipt", device, bytes[:])
 	if er != .None {return {}, er}
 	defer close_fd(rfd)
+	native_literal := allow_native_literal && catalog_native_binding(binding[:])
+	// Pin the token before the shared pair check. Its separate read must
+	// describe this same token, and the named file must survive both replays.
+	snapshot: [CATALOG_SNAPSHOT_MAX]u8
+	snapshot_fd := i32(-1)
+	snapshot_n: int
+	defer {
+		result_snapshot_close(&snapshot_fd, hooks.probe)
+		mem.zero_slice(snapshot[:])
+	}
+	if native_literal {
+		fd, n, sr := open_private_file(host, SNAPSHOT_FILE_NAME, snapshot[:], 0, device)
+		if sr != .None {return {}, sr}
+		if !result_pin_allowed(hooks.probe) {
+			close_fd(fd)
+			return {}, .IO
+		}
+		snapshot_fd, snapshot_n = fd, n
+	}
 	// The pair check picks exactly one family from the magic: the shared derived
 	// hook with its pinned manifest, or verify_binding with the plan pin. Both are
 	// held in `check` and rechecked by every final check.
 	check := Session_Read_Check{root = root_fd, host = host, binding = bfd, receipt = rfd, device = device, root_path = root, host_name = host_name, binding_size = u64(len(binding)), receipt_size = u64(len(bytes)), binding_bytes = binding, receipt_bytes = bytes, pin_fd = -1}
-	receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
-	if pair_reason != .None {return {}, pair_reason}
 	defer session_check_release(&check)
+	defer if native_literal {mem.zero_slice(check.catalog_snapshot[:])}
+	receipt, info, pair_reason := session_pair_verified(host, device, &check, id, native_literal)
+	if pair_reason != .None {return {}, pair_reason}
 	if expected != nil && receipt != expected^ {return {}, .Stale}
 	header := info.header
 	value := check.value
 	contract := check.contract
 	if receipt.terminal.cause != .Succeeded {return {}, .Bad_Result}
+	if native_literal && (check.catalog_n <= 0 || check.catalog_n != snapshot_n ||
+		check.catalog_snapshot != snapshot || !check.has_pin || info.version != .Plan_1 ||
+		!header.commands || contract != .V1 || header.watch != .Off) {return {}, .Bad_Result}
 
 	// The frozen source, never the original file, supplies the plan.
 	source, serr := make([]u8, fr.MAX_INPUT_BYTES, a)
@@ -226,10 +249,22 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 	if sreason != .None {return {}, sreason}
 	defer close_fd(sfd)
 	if sha256(source[:sn]) != header.identity.definition {return {}, .Corrupt}
-	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version, info.header.commands)
-	if len(acode) != 0 {return {}, .Bad_Result}
+	admitted: Admitted
+	qplan: ^fr.Plan
+	acode: string
 	defer admitted_release(&admitted)
 	defer question_release(&qplan)
+	if native_literal {
+		admitted, acode = admit_catalog_source(source[:sn], {}, false, true, a)
+		coord, valid := catalog_snapshot_decode(check.catalog_snapshot[:check.catalog_n])
+		if acode != "" || !valid || admitted.natives == 0 || header.limit > admitted.max_issues ||
+			!catalog_admission_matches(&admitted, coord.id, source[:sn], header.identity.definition, check.pin_bytes) {
+			return {}, .Bad_Result
+		}
+	} else {
+		admitted, qplan, acode = admit_or_question(source[:sn], true, a, info.version, header.commands)
+		if acode != "" {return {}, .Bad_Result}
+	}
 	if qplan != nil && info.version != .Legacy {return {}, .Corrupt}
 	pin: Maybe([32]u8)
 	if check.has_pin {pin = check.pin_bytes}
@@ -278,7 +313,8 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 	if status.reason != .None {return {}, status.reason}
 	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal || summary.contract != contract || summary.mode != .Normal {return {}, .Bad_Result}
 	terminal, text, ok := rs.terminal_result(head)
-	if !ok || terminal != receipt.terminal || trace.overflow {return {}, .Bad_Result}
+	if !ok || terminal != receipt.terminal || trace.overflow ||
+		(native_literal && !root_result_literal(head, header, plan, terminal, text)) {return {}, .Bad_Result}
 
 	staged.evidence = rr.Evidence {
 		confirmed = true,
@@ -297,8 +333,44 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 	if hooks.after_stage != nil {hooks.after_stage(hooks.ctx)}
 	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, sfd, source[:sn]) &&
 		root_result_seed_unchanged(&check, root_fd, plan, derived, a) &&
-		root_result_rereplay(&check, root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, staged.data, seed)
+		root_result_rereplay(&check, root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, staged.data, seed, native_literal)
+	if native_literal {
+		final_ok := staged.evidence.final_ok &&
+			private_file_unchanged(host, "source", sfd, device, source[:sn], header.identity.definition) &&
+			private_file_unchanged(host, SNAPSHOT_FILE_NAME, snapshot_fd, device, snapshot[:snapshot_n],
+				sha256(check.catalog_snapshot[:check.catalog_n])) && snapshot == check.catalog_snapshot
+		closed := result_snapshot_close(&snapshot_fd, hooks.probe)
+		if !final_ok || !closed {
+			wipe_staged(&staged, a)
+			return {}, .Bad_Result
+		}
+	}
 	return staged, .None
+}
+
+@(private = "file")
+result_snapshot_close :: proc(fd: ^i32, probe: ^Result_Probe) -> bool {
+	if fd^ < 0 {return true}
+	closed := posix.close(posix.FD(fd^)) == .OK
+	fd^ = -1
+	if probe != nil {probe.released += 1}
+	return closed
+}
+
+// The decisive ticket identifies the executed sink. Other closures and
+// declarations can contain the very same text without authorizing publication.
+@(private = "file")
+root_result_literal :: proc(head: ^rs.Workspace, header: rs.Header, plan: ^fr.Plan, terminal: rs.Terminal, text: string) -> bool {
+	key := terminal.decisive
+	ticket := key.ticket
+	if terminal.cause != .Succeeded || terminal.identity != header.identity || key.identity != header.identity ||
+		ticket.run_id != header.identity.run_id || ticket.wave != 0 || int(ticket.step) >= plan.n_steps {
+		return false
+	}
+	closure, found := rs.receipt(head, ticket)
+	return found && closure.disposition == .Success && closure.attempt == key.attempt &&
+		closure.revision == terminal.revision && closure.output == terminal.sink &&
+		fr.plan_node_kind(plan, ticket.step) == .Literal && text == fr.plan_literal(plan, ticket.step)
 }
 
 // Recheck the source against its verified content, then the pinned store
@@ -332,7 +404,7 @@ root_result_seed_unchanged :: proc(check: ^Session_Read_Check, root_fd: i32, pla
 // root bytes, so a late swap, corruption or unlink of the journal or of a
 // result denies the export.
 @(private)
-root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data, contract: st.Contract, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace, want: []u8, seed: ^rs.Seed) -> bool {
+root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data, contract: st.Contract, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace, want: []u8, seed: ^rs.Seed, native_literal: bool) -> bool {
 	mem.zero_explicit(ws_a, size_of(rs.Workspace))
 	mem.zero_explicit(ws_b, size_of(rs.Workspace))
 	trace.inner = {host_fd = check.host, device = check.device, identity = header.identity}
@@ -342,6 +414,7 @@ root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: r
 	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal || summary.contract != contract || summary.mode != .Normal {return false}
 	terminal, text, ok := rs.terminal_result(head)
 	if !ok || terminal != receipt.terminal || !result_trace_complete(trace) || len(text) != len(want) {return false}
+	if native_literal && !root_result_literal(head, header, plan, terminal, text) {return false}
 	return mem.compare(transmute([]u8)text, want) == 0
 }
 
@@ -370,8 +443,8 @@ when ODIN_TEST {
 }
 
 @(private)
-root_result_emit :: proc(root: string, id: u64, expected: ^Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator, hooks := Result_Hooks{}) -> Result_Outcome {
-	staged, reason := root_result_stage(root, id, a, expected, hooks)
+root_result_emit :: proc(root: string, id: u64, expected: ^Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator, hooks := Result_Hooks{}, allow_native_literal := false) -> Result_Outcome {
+	staged, reason := root_result_stage(root, id, a, expected, hooks, allow_native_literal)
 	if reason != .None {return .Unavailable}
 	defer wipe_staged(&staged, a)
 	emitted, _ := rr.emit(staged.evidence, staged.data, write, wctx)
@@ -404,7 +477,7 @@ session_result_main :: proc(args: []string) -> int {
 		_ = fr.native_write(.Err, "noko session: error: usage\n")
 		return 2
 	}
-	switch root_result_export(args[2], id, native_result_write, nil, runtime.heap_allocator()) {
+	switch root_result_emit(args[2], id, nil, native_result_write, nil, runtime.heap_allocator(), allow_native_literal = true) {
 	case .Written, .Empty:
 		return 0
 	case .Write_Failed:
