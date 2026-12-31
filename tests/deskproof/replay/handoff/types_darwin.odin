@@ -29,6 +29,8 @@ Op :: enum {
 	init, offerPublish, offerInvalidate, offerTake, review, peer, launch, generationBoundary, spawn,
 	frame, persist, queue, flush, receive, reserve, competingReserve, mkdir, start, issue, finish, stop,
 	loss, exit, reconcile, retire, signal,
+	offerSuccessor, offerTakeExact, offerInvalidateExact, allocateTicket, enterKey, beforeQueue,
+	queueFailed, childFailure, sampleRunningWait,
 }
 
 @(private)
@@ -88,6 +90,7 @@ Result :: enum {
 	Prepared, AckPending, Blocked, Settled, Pending, Indeterminate, Busy, Max, Acknowledged,
 	AdmissionInterrupted, Queued, Flushed, Received, Reserve, Created, Start, Issued, Completed,
 	Cancelled, Failed, Ignored, Requested, PreparedLost, Interrupted, Exited, Signalled, Suppressed,
+	Allocated, Observed, Locked, None, TERM, KILL,
 }
 
 @(private)
@@ -144,6 +147,16 @@ Projection :: struct {
 	winner: Winner,
 	loss: Loss,
 	status: Status,
+	physical: bool,
+	takenSerial, takenKey, offerKey, hubCounter: u64,
+	keyHeld: bool,
+	sendCut: Send_Cut,
+	fileSynced: bool,
+	childFailure, childResult: Failure,
+	pid, birth: u64,
+	waited: Wait,
+	elapsed: u64,
+	termSent, killSent: bool,
 }
 
 @(private)
@@ -154,11 +167,39 @@ Argument :: enum {
 	Prepared_Ack, Start_Ack, PreparedQueued, StartQueued, PreparedFlushed, StartFlushed,
 	exact, rows, bytes, route, level, grant, stamp, consent,
 	Completed, Cancelled, Failed, socket, owner, expiry, wait, orphan, uncertain,
-	absent, settled, damaged, busy, wrongBirth, wrongPin,
+	absent, settled, damaged, busy, wrongBirth, wrongPin, physical, fileSync,
 }
 
 @(private)
-Stimulus :: struct {op: Op, arg: string, key: u64, review: Binding}
+Stimulus :: struct {op: Op, arg: string, key: u64, review: Binding, offer_key: u64}
+
+@(private)
+Schema :: enum {Legacy, Frozen, Current}
+
+@(private)
+Start :: struct {
+	physical: bool,
+	serial_before, hub_before: u64,
+}
+
+@(private)
+Failure :: enum {None, AdmissionInterrupted, Indeterminate}
+
+@(private)
+Exchange :: enum {None, Prepare, Reserved}
+
+@(private)
+Send_Cut :: enum {None, Prepared_Ack, Start_Ack}
+
+@(private)
+Wait :: enum {None, Running, Exited, Uncertain}
+
+@(private)
+History :: struct {
+	prevFailure, prevResult: Failure,
+	exchange: Exchange,
+	expected: Failure,
+}
 
 @(private)
 Event :: struct {
@@ -170,7 +211,12 @@ Event :: struct {
 }
 
 @(private)
-Row :: struct {event: Event, after: Projection}
+Row :: struct {
+	event: Event,
+	after: Projection,
+	dispatched: bool,
+	history: History,
+}
 
 // Stable fixture names for the two synthetic bindings in the reviewed model.
 @(private)

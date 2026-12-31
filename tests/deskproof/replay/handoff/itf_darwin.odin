@@ -4,6 +4,7 @@ package handoff
 import "core:bytes"
 import "core:encoding/json"
 import "core:fmt"
+import "core:path/filepath"
 import "core:mem"
 import "core:os"
 import "core:reflect"
@@ -63,9 +64,9 @@ decode_binding :: proc(s: Site, name: string, value: json.Value) -> (decoded: Bi
 }
 
 @(private)
-decode_projection :: proc(s: Site, name: string, value: json.Value) -> (decoded: Projection, success: bool) {
-	o := object(s, name, value, 38) or_return
-	return {
+decode_projection :: proc(s: Site, name: string, value: json.Value, schema: Schema) -> (decoded: Projection, success: bool) {
+	o := object(s, name, value, 38 if schema == .Legacy else 54) or_return
+	p := Projection{
 		phase = tag(s, o, "phase", Phase) or_return,
 		child = tag(s, o, "child", Child) or_return,
 		disk = tag(s, o, "disk", Disk) or_return,
@@ -77,8 +78,8 @@ decode_projection :: proc(s: Site, name: string, value: json.Value) -> (decoded:
 		committed = bool(member(s, o, "committed", json.Boolean) or_return),
 		offer = natural(s, o, "offer", SERIAL_MAX) or_return,
 		serial = natural(s, o, "serial", SERIAL_MAX) or_return,
-		ticket = natural(s, o, "ticket", SERIAL_MAX) or_return,
-		lastTicket = natural(s, o, "lastTicket", SERIAL_MAX) or_return,
+		ticket = natural(s, o, "ticket", SERIAL_MAX if schema == .Legacy else max(u64)) or_return,
+		lastTicket = natural(s, o, "lastTicket", SERIAL_MAX if schema == .Legacy else max(u64)) or_return,
 		generation = natural(s, o, "generation", max(u64)) or_return,
 		nextSession = natural(s, o, "nextSession", 2) or_return,
 		mode = tag(s, o, "mode", Mode) or_return,
@@ -104,11 +105,30 @@ decode_projection :: proc(s: Site, name: string, value: json.Value) -> (decoded:
 		winner = tag(s, o, "winner", Winner) or_return,
 		loss = tag(s, o, "loss", Loss) or_return,
 		status = tag(s, o, "status", Status) or_return,
-	}, true
+	}
+	if schema != .Legacy {
+		p.physical = bool(member(s, o, "physical", json.Boolean) or_return)
+		p.takenSerial = natural(s, o, "takenSerial", SERIAL_MAX) or_return
+		p.takenKey = natural(s, o, "takenKey", 2) or_return
+		p.offerKey = natural(s, o, "offerKey", 2) or_return
+		p.hubCounter = natural(s, o, "hubCounter", max(u64)) or_return
+		p.keyHeld = bool(member(s, o, "keyHeld", json.Boolean) or_return)
+		p.sendCut = tag(s, o, "sendCut", Send_Cut) or_return
+		p.fileSynced = bool(member(s, o, "fileSynced", json.Boolean) or_return)
+		p.childFailure = tag(s, o, "childFailure", Failure) or_return
+		p.childResult = tag(s, o, "childResult", Failure) or_return
+		p.pid = natural(s, o, "pid", 1) or_return
+		p.birth = natural(s, o, "birth", 1) or_return
+		p.waited = tag(s, o, "waited", Wait) or_return
+		p.elapsed = natural(s, o, "elapsed", 1900) or_return
+		p.termSent = bool(member(s, o, "termSent", json.Boolean) or_return)
+		p.killSent = bool(member(s, o, "killSent", json.Boolean) or_return)
+	}
+	return p, true
 }
 
 @(private)
-decode_event :: proc(s: Site, v: json.Value) -> (decoded: Event, success: bool) {
+decode_event :: proc(s: Site, v: json.Value, schema: Schema) -> (decoded: Event, success: bool) {
 	o := object(s, "last", v, 5) or_return
 	raw := member(s, o, "arg", json.String) or_return
 	arg := ""
@@ -117,50 +137,117 @@ decode_event :: proc(s: Site, v: json.Value) -> (decoded: Event, success: bool) 
 		if !known {return {}, fail(s, "last.arg", "recognized handoff operand", raw)}
 		arg, _ = reflect.enum_name_from_value(token)
 	}
-	e := Event{
+	return Event{
 		op = tag(s, o, "op", Op) or_return,
 		arg = arg,
-		key = natural(s, o, "key", SERIAL_MAX + 1) or_return,
+		key = natural(s, o, "key", SERIAL_MAX + 1 if schema == .Legacy else max(u64)) or_return,
 		input = decode_binding(s, "last.input", o["input"]) or_return,
 		result = tag(s, o, "result", Result) or_return,
-	}
-	if !operands_valid(e) {return {}, fail(s, "last.operands", "handoff action operands", e)}
-	return e, true
+	}, true
 }
 
 @(private)
-operands_valid :: proc(e: Event) -> bool {
+ordinary_binding :: proc(b: Binding) -> bool {
+	without_consent := PLAN_A
+	without_consent.consent = false
+	return b == PLAN_A || b == PLAN_B || b == without_consent
+}
+
+@(private)
+event_binding_valid :: proc(e: Event) -> bool {
+	#partial switch e.op {
+	case .offerTakeExact, .offerInvalidateExact:
+		// These two exact operations encode the offer key in the stamp field.
+		return true
+	case .issue:
+		base := e.input
+		switch e.arg {
+		case "rows":
+			if base.access != 2 {return false}
+			base.access = 1
+		case "bytes":
+			if base.bytes != 2 {return false}
+			base.bytes = 1
+		case "route":
+			if base.route != 2 {return false}
+			base.route = 1
+		case "level":
+			if base.level != 2 {return false}
+			base.level = 1
+		case "grant":
+			if base.grant != 99 {return false}
+			base.grant = 21 if base.plan == 1 else 22
+		case "stamp":
+			if base.stamp != 2 {return false}
+			base.stamp = 1
+		case "consent":
+			if base.consent {return false}
+			base.consent = true
+		case "exact":
+		case: return false
+		}
+		return ordinary_binding(base)
+	}
+	// Route/level mutants can retain the substituted issue binding in later
+	// events. Keep that typed value decodable for their separate evidence.
+	base := e.input
+	base.route, base.level = 1, 1
+	return e.input.route != 0 && e.input.level != 0 && ordinary_binding(base)
+}
+
+@(private)
+operands_valid :: proc(e: Event, physical := false) -> bool {
 	key := e.key
-	ticket := key == 1 || key == 2 || key == SERIAL_MAX
+	ticket := (key == 1 || key == 7) if physical else (key == 1 || key == 2 || key == SERIAL_MAX)
 	a := e.arg
 	switch e.op {
-	case .init, .generationBoundary:
-		return key == 0 && a == ""
+	case .init:
+		return e.input == PLAN_A && e.result == .Idle &&
+			(a == "physical" && (key == 0 || key == SERIAL_MAX - 1) if physical else key == 0 && a == "")
+	case .generationBoundary:
+		return key == 0 && a == "" && e.input == PLAN_A
+		case .offerSuccessor:
+		return physical && (key == 1 || key == 2) && a == "" && e.input == PLAN_A &&
+			(e.result == .Published || e.result == .Refused)
+	case .allocateTicket:
+		return physical && (key == 1 || key == 2) && a == "" && e.input == PLAN_A && e.result == .Allocated
+	case .offerTakeExact, .offerInvalidateExact:
+		base := e.input
+		base.stamp = PLAN_A.stamp
+		return physical && (key == 0 && e.op == .offerTakeExact || key == 1 || key == 2 || key == SERIAL_MAX) &&
+			a == "" && (e.input.stamp == 1 || e.input.stamp == 2) && base == PLAN_A
+	case .enterKey:
+		return physical && ticket && a == "" && (e.result == .Locked || e.result == .Stale)
+	case .childFailure:
+		return physical && ticket && a == "" && (e.result == .AdmissionInterrupted || e.result == .Indeterminate)
+	case .beforeQueue, .queueFailed:
+		return physical && ticket && (a == "Prepared_Ack" || a == "Start_Ack") &&
+			e.result == (.Observed if e.op == .beforeQueue else .Requested)
+	case .sampleRunningWait:
+		return physical && a == "" && (key == 999 || key == 1000 || key == 1899 || key == 1900) &&
+			(e.result == .None || e.result == .TERM || e.result == .KILL)
 	case .offerPublish:
-		return (ticket || key == SERIAL_MAX + 1) && a == ""
+		return !physical && (ticket || key == SERIAL_MAX + 1) && a == "" && e.input == PLAN_A
 	case .offerInvalidate:
-		return (key == 1 || key == 2) && a == ""
+		return !physical && (key == 1 || key == 2) && a == "" && e.input == PLAN_A
 	case .offerTake:
-		return ticket && a == ""
+		return !physical && ticket && a == "" && e.input == PLAN_A
 	case .review, .launch, .spawn:
 		_, mode := reflect.enum_from_name(Mode, a)
-		valid_binding := e.input == PLAN_A || e.input == PLAN_B ||
-			e.input == (Binding{session = 1, plan = 1, instance = 11, grant = 21, stamp = 1,
-				access = 1, bytes = 1, route = 1, level = 1})
-		return mode && (ticket || (e.op == .launch && key == 0)) && (e.op != .review || valid_binding)
+		return mode && (ticket || (e.op == .launch && key == 0)) && ordinary_binding(e.input)
 	case .peer:
 		peer, ok := reflect.enum_from_name(Peer, a)
-		return key == 2 && ok && peer != .None && peer != .Won
+		return key == 2 && ok && peer != .None && peer != .Won && e.input == PLAN_B
 	case .frame:
 		return (ticket || key == 0) && (a == "Prepare" || a == "Reserved" || a == "Admitted")
 	case .persist:
-		return ticket && (a == "rename" || a == "directorySync" || a == "broken" || a == "wrongPredecessor")
+		return ticket && (a == "rename" || a == "directorySync" || a == "broken" || a == "wrongPredecessor" || physical && a == "fileSync")
 	case .queue:
 		return ticket && (a == "Prepared_Ack" || a == "Start_Ack")
 	case .flush:
 		return ticket && (a == "PreparedQueued" || a == "StartQueued")
 	case .receive:
-		return (ticket || key == 0) && (a == "PreparedFlushed" || a == "StartFlushed")
+		return (ticket || key == 0 || physical && key == 2) && (a == "PreparedFlushed" || a == "StartFlushed")
 	case .reserve, .mkdir, .start, .retire, .signal:
 		return ticket && a == ""
 	case .competingReserve:
@@ -184,19 +271,36 @@ operands_valid :: proc(e: Event) -> bool {
 }
 
 @(private)
-decode_row :: proc(s: Site, v: json.Value) -> (decoded: Row, success: bool) {
-	o := object(s, "state", v, 3) or_return
-	meta := object(s, "state.#meta", o["#meta"], 1) or_return
-	index := member(s, meta, "index", json.Integer) or_return
-	if !same(s, "state.#meta.index", json.Integer(s.step), index) {return {}, false}
-	e := decode_event(s, o["last"]) or_return
-	if !same(s, "state.init", s.step == 0, e.op == .init) {return {}, false}
-	p := decode_projection(s, "s", o["s"]) or_return
-	return {e, p}, true
+decode_history :: proc(s: Site, v: json.Value) -> (decoded: History, success: bool) {
+	o := object(s, "history", v, 4) or_return
+	return {
+		prevFailure = tag(s, o, "prevFailure", Failure) or_return,
+		prevResult = tag(s, o, "prevResult", Failure) or_return,
+		exchange = tag(s, o, "exchange", Exchange) or_return,
+		expected = tag(s, o, "expected", Failure) or_return,
+	}, true
 }
 
 @(private)
-decode_trace :: proc(s: Site, data: []byte, allocator: mem.Allocator) -> (decoded: []Row, success: bool) {
+decode_row :: proc(s: Site, v: json.Value, schema: Schema) -> (decoded: Row, success: bool) {
+	count := 3 + int(schema != .Legacy) + int(schema == .Current)
+	o := object(s, "state", v, count) or_return
+	meta := object(s, "state.#meta", o["#meta"], 1) or_return
+	index := member(s, meta, "index", json.Integer) or_return
+	if !same(s, "state.#meta.index", json.Integer(s.step), index) {return {}, false}
+	row := Row{dispatched = true}
+	row.event = decode_event(s, o["last"], schema) or_return
+	if !same(s, "state.init", s.step == 0, row.event.op == .init) {return {}, false}
+	row.after = decode_projection(s, "s", o["s"], schema) or_return
+	if schema != .Legacy {
+		row.dispatched = bool(member(s, o, "dispatched", json.Boolean) or_return)
+	}
+	if schema == .Current {row.history = decode_history(s, o["history"]) or_return}
+	return row, true
+}
+
+@(private)
+decode_trace :: proc(s: Site, data: []byte, allocator: mem.Allocator, historical_source := "", historical_status := "", start_out: ^Start = nil) -> (decoded: []Row, success: bool) {
 	if bytes.index_byte(data, 0) >= 0 {return nil, fail(s, "JSON", "no NUL bytes", "NUL byte")}
 	value, err := json.parse(data, .JSON, true, allocator)
 	if err != .None {return nil, fail(s, "JSON", json.Error.None, err)}
@@ -209,29 +313,131 @@ decode_trace :: proc(s: Site, data: []byte, allocator: mem.Allocator) -> (decode
 	_ = member(s, meta, "format-description", json.String) or_return
 	_ = member(s, meta, "description", json.String) or_return
 	_ = member(s, meta, "timestamp", json.Integer) or_return
+	// A historical inventory must be supplied by the coordinator with its
+	// exact source and verdict. The normal runner accepts positive traces only.
+	historical := historical_source != ""
 	if !same(s, "#meta.format", "ITF", string(format)) ||
-	   !same(s, "#meta.source", MODEL, string(source)) ||
-	   !same(s, "#meta.status", "ok", string(status)) {return nil, false}
+	   !same(s, "#meta.source", historical_source if historical else MODEL, string(source)) ||
+	   !same(s, "#meta.status", historical_status if historical else "ok", string(status)) {return nil, false}
 	vars := member(s, o, "vars", json.Array) or_return
-	if len(vars) != 2 {return nil, fail(s, "vars", "last and s", vars)}
-	first, first_ok := vars[0].(json.String)
-	second, second_ok := vars[1].(json.String)
-	if !first_ok || !second_ok || !((first == "s" && second == "last") || (first == "last" && second == "s")) {
-		return nil, fail(s, "vars", "last and s", vars)
-	}
+	schema := trace_schema(s, vars, historical) or_return
 	items := member(s, o, "states", json.Array) or_return
 	if len(items) == 0 {return nil, fail(s, "states.length", "at least one state", 0)}
 	rows, allocation := make([]Row, len(items), allocator)
 	if allocation != nil {return nil, fail(s, "states.allocate", nil, allocation)}
 	owned := false
 	defer if !owned {delete(rows, allocator)}
+	rows[0] = decode_row(s, items[0], schema) or_return
+	start := trace_start(s, rows[0].event, schema) or_return
 	for item, i in items {
 		at := Site{s.path, i}
-		rows[i] = decode_row(at, item) or_return
+		if i != 0 {rows[i] = decode_row(at, item, schema) or_return}
+		if !event_binding_valid(rows[i].event) || !operands_valid(rows[i].event, start.physical) {
+			return nil, fail(at, "last.operands", "handoff action operands", rows[i].event)
+		}
+		if !same(at, "s.physical", start.physical, rows[i].after.physical) ||
+		   !validate_edge(at, rows[:i+1], schema, start) {return nil, false}
 	}
+	if start_out != nil {start_out^ = start}
 	owned = true
 	// Argument strings refer to enum metadata and survive JSON cleanup.
 	return rows, true
+}
+
+@(private)
+trace_schema :: proc(s: Site, vars: json.Array, historical: bool) -> (Schema, bool) {
+	seen: bit_set[enum {State, Event, Dispatch, History}]
+	for value in vars {
+		name, string_ := value.(json.String)
+		if !string_ {return {}, fail(s, "vars", "ITF variable name", value)}
+		switch name {
+		case "s": seen += {.State}
+		case "last": seen += {.Event}
+		case "dispatched": seen += {.Dispatch}
+		case "history": seen += {.History}
+		case: return {}, fail(s, "vars", "handoff ITF variable name", name)
+		}
+	}
+	schema: Schema
+	switch {
+	case len(vars) == 2 && seen == {.State, .Event} && !historical: schema = .Legacy
+	case len(vars) == 3 && seen == {.State, .Event, .Dispatch} && historical: schema = .Frozen
+	case len(vars) == 4 && seen == {.State, .Event, .Dispatch, .History} && !historical: schema = .Current
+	case: return {}, fail(s, "vars", "exact schema for the selected trace source", vars)
+	}
+	return schema, true
+}
+
+@(private)
+trace_start :: proc(s: Site, event: Event, schema: Schema) -> (Start, bool) {
+	if schema == .Legacy || event.arg == "" {return {}, true}
+	if event.arg != "physical" || (event.key != 0 && event.key != SERIAL_MAX - 1) {
+		return {}, fail(s, "init.operands", "physical start with a legal serial preimage", event)
+	}
+	start := Start{physical = true, serial_before = event.key}
+	if filepath.base(s.path) == "physical_independent_ticket_run.itf.json" {
+		if event.key != 0 {return {}, fail(s, "init.serial", u64(0), event.key)}
+		start.hub_before = 6
+	}
+	return start, true
+}
+
+@(private)
+validate_edge :: proc(s: Site, prefix: []Row, schema: Schema, start: Start) -> bool {
+	row := prefix[len(prefix)-1]
+	if len(prefix) == 1 {
+		return same(s, "init.dispatched", true, row.dispatched) &&
+			same(s, "init.history", History{}, row.history) &&
+			same(s, "init.serial", start.serial_before, row.after.serial) &&
+			same(s, "init.hubCounter", start.hub_before, row.after.hubCounter) &&
+			same(s, "init.childFailure", Failure.None, row.after.childFailure) &&
+			same(s, "init.childResult", Failure.None, row.after.childResult)
+	}
+	prior := prefix[len(prefix)-2]
+	if !row.dispatched {
+		if prior.after.phase != .Retired && prior.after.phase != .Blocked && prior.after.phase != .Rejected {
+			return fail(s, "dispatched", "terminal stutter", prior.after.phase)
+		}
+		if !compare_event(s, "stutter.last", prior.event, row.event) ||
+		   !compare_projection(s, "stutter.s", prior.after, row.after) {return false}
+	}
+	if schema != .Current {return true}
+	h: History
+	if start.physical {
+		h = prior.history
+		h.prevFailure, h.prevResult = prior.after.childFailure, prior.after.childResult
+		if row.dispatched {
+			e := row.event
+			if h.expected == .None && (e.op == .loss || e.op == .queueFailed || e.op == .persist && e.arg == "broken") {
+				h.expected = .AdmissionInterrupted if h.exchange == .Prepare else .Indeterminate
+			}
+			#partial switch e.op {
+			case .frame:
+				if e.arg == "Prepare" && e.result == .Prepared {h.exchange = .Prepare}
+				if e.arg == "Reserved" && e.result == .Confirmed {h.exchange = .Reserved}
+			case .receive:
+				if e.result == .Received && (e.arg == "PreparedFlushed" && h.exchange == .Prepare ||
+				   e.arg == "StartFlushed" && h.exchange == .Reserved) {h.exchange = .None}
+			case:
+			}
+		}
+	}
+	return same(s, "history.prevFailure", h.prevFailure, row.history.prevFailure) &&
+		same(s, "history.prevResult", h.prevResult, row.history.prevResult) &&
+		same(s, "history.exchange", h.exchange, row.history.exchange) &&
+		same(s, "history.expected", h.expected, row.history.expected) &&
+		same(s, "model.childFailure", h.expected, row.after.childFailure) &&
+		same(s, "model.childResult", h.expected if row.dispatched && row.event.op == .childFailure else h.prevResult,
+			row.after.childResult)
+}
+
+// Read-only admission for the frozen evidence lane. Historical status and
+// source come from its verified inventory, never from the trace body.
+validate_frozen_trace :: proc(path: string, data: []byte, allocator: mem.Allocator, source, status: string) -> bool {
+	if source == "" || status == "" {return false}
+	rows := decode_trace(Site{path, 0}, data, allocator, source, status) or_return
+	delete(rows, allocator)
+	return true
 }
 
 @(private)

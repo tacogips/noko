@@ -58,6 +58,22 @@ compare_projection :: proc(s: Site, name: string, want, got: Projection) -> bool
 	if !same(s, fmt.tprintf("%s.winner", name), want.winner, got.winner) {return false}
 	if !same(s, fmt.tprintf("%s.loss", name), want.loss, got.loss) {return false}
 	if !same(s, fmt.tprintf("%s.status", name), want.status, got.status) {return false}
+	if !same(s, fmt.tprintf("%s.physical", name), want.physical, got.physical) {return false}
+	if !same(s, fmt.tprintf("%s.takenSerial", name), want.takenSerial, got.takenSerial) {return false}
+	if !same(s, fmt.tprintf("%s.takenKey", name), want.takenKey, got.takenKey) {return false}
+	if !same(s, fmt.tprintf("%s.offerKey", name), want.offerKey, got.offerKey) {return false}
+	if !same(s, fmt.tprintf("%s.hubCounter", name), want.hubCounter, got.hubCounter) {return false}
+	if !same(s, fmt.tprintf("%s.keyHeld", name), want.keyHeld, got.keyHeld) {return false}
+	if !same(s, fmt.tprintf("%s.sendCut", name), want.sendCut, got.sendCut) {return false}
+	if !same(s, fmt.tprintf("%s.fileSynced", name), want.fileSynced, got.fileSynced) {return false}
+	if !same(s, fmt.tprintf("%s.childFailure", name), want.childFailure, got.childFailure) {return false}
+	if !same(s, fmt.tprintf("%s.childResult", name), want.childResult, got.childResult) {return false}
+	if !same(s, fmt.tprintf("%s.pid", name), want.pid, got.pid) {return false}
+	if !same(s, fmt.tprintf("%s.birth", name), want.birth, got.birth) {return false}
+	if !same(s, fmt.tprintf("%s.waited", name), want.waited, got.waited) {return false}
+	if !same(s, fmt.tprintf("%s.elapsed", name), want.elapsed, got.elapsed) {return false}
+	if !same(s, fmt.tprintf("%s.termSent", name), want.termSent, got.termSent) {return false}
+	if !same(s, fmt.tprintf("%s.killSent", name), want.killSent, got.killSent) {return false}
 	return true
 }
 
