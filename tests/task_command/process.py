@@ -1642,16 +1642,16 @@ def run_rows(store):
     return store.dump() | {table: store.sql(f"SELECT * FROM {table} ORDER BY rowid") for table in tables}
 
 
-def run_attempt(store, state, phase, superseded):
+def run_attempt(store, state, phase, superseded, task_id=None):
     rows = store.sql("SELECT attempt_id,session_id,generation,state,launch_phase,superseded_by_fence,payload_json "
-                     "FROM work_attempts")
+                     "FROM work_attempts WHERE ? IS NULL OR task_id=?", (task_id, task_id))
     need(len(rows) == 1, f"attempt count {rows}")
     attempt, session, generation, actual_state, actual_phase, fence, payload = rows[0]
     record = json.loads(payload)
     expected = (1, state, phase, superseded)
     need((generation, actual_state, actual_phase, fence) == expected, f"attempt {rows}")
     need((record["generation"], record["state"], record["launch"]["phase"], record["supersededByFence"]) == expected
-         and (record["id"], record["taskId"], record["sessionId"]) == (attempt, "task-1", session),
+         and (record["id"], record["taskId"], record["sessionId"]) == (attempt, task_id or "task-1", session),
          f"attempt payload {record}")
     return record
 
@@ -1907,9 +1907,13 @@ def main():
                       check_retained_gates, check_decisions, check_competing, check_run, check_execution, check_nested, check_handovers,
                       check_local_continuation, check_loops, check_failures, check_interruptions, check_race, check_projection):
             check(binary.resolve())
+        from enforcement import check as check_enforcement
+        check_enforcement(binary.resolve(), BASE / "enforcement-evidence")
         BASE = root
         print(f"task command process checks passed: {binary.name}")
 
 
 if __name__ == "__main__":
+    # Keep the enforcement consumer on the same private fixture root.
+    sys.modules["process"] = sys.modules[__name__]
     main()
