@@ -36,7 +36,8 @@ module custody {
   pure def layout(rootStamp: Stamp): Inventory =
     { control: { inode: 20, stamp: absent }, state: { inode: 21, stamp: absent },
       root: node.with("stamp", rootStamp), sibling: sibling,
-      members: [1, 2, 3, 4, 5, 6, 7, 8].map(i => { inode: 30 + i, stamp: absent }) }
+      members: [1, 2, 3, 4, 5, 6, 7, 8].foldl([], (pins, i) =>
+        pins.append({ inode: 30 + i, stamp: absent })) }
   pure def allAbsent(inv: Inventory): bool = and {
     inv.control.stamp == absent, inv.state.stamp == absent, inv.root.stamp == absent,
     inv.sibling.stamp == absent, inv.members.length() == 8,

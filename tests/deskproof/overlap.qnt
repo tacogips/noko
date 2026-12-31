@@ -61,7 +61,7 @@ module overlap {
   }
   pure def admission(c: Context): Frozen =
     { row: c.row, selected: c.selected, selectedRev: c.selectedRev, nextId: c.nextId,
-      sessions: liveRows(c).map(r => r.id), count: c.count }
+      sessions: liveRows(c).foldl([], (ids, r) => ids.append(r.id)), count: c.count }
   pure val noAdmission = admission(base).with("nextId", 0)
   pure def ev(op: str, target: int, arg: int, before: Context, decision: str, first: bool): Event = {
     val effect = Set("Select", "Reserve", "Update", "Signal", "Release").contains(decision)
