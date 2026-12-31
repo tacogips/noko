@@ -37,7 +37,10 @@ DURABLE :: `WITH
 			AND json_extract(CAST(p.payload AS TEXT),'$.status')='completed'
 			AND json_extract(CAST(p.payload AS TEXT),'$.acceptedOutput.value')=1),
 		'pin',json(coalesce((SELECT json_extract(p,'$.policyInterrupt') FROM reg),'{}')),
-		'warning',(SELECT count(*) FROM work_evidence WHERE json_extract(payload_json,'$.code')='inactivity'),
+		'warning',(SELECT count(*) FROM work_evidence e JOIN work_attempts a USING(task_id,session_id)
+			WHERE json_extract(e.payload_json,'$.kind')='guardViolation'
+			AND json_extract(e.payload_json,'$.attemptId')=a.attempt_id
+			AND json_extract(e.payload_json,'$.code')='inactivity'),
 		'pendingCancel',(SELECT count(*) FROM work_cancellations WHERE pending=1),
 		'ownerLoss',(SELECT count(*) FROM owner_loss),
 		'publications',(SELECT count(*) FROM published),
@@ -131,10 +134,17 @@ project :: proc(f: ^Fixture, json: tc.Json) -> (out: Observed, ok: bool) {
 		w.pin.idle = num(pin, "idleBits") or_return
 		w.pin.at = offset_of(tc.json_string(pin, "at") or_return) or_return
 		w.pin.cause = f.captured_cause
+		wall_known := num(pin, "wallKnown") or_return
+		idle_known := num(pin, "idleKnown") or_return
 		if !f.checkpoint.interrupt ||
+		   instant(w.pin.at) != f.checkpoint.observed_at ||
 		   w.pin.ordinal != i64(f.checkpoint.measurement.ordinal) ||
 		   w.pin.wall != i64(f.checkpoint.measurement.wall_ms.value) ||
-		   w.pin.idle != i64(f.checkpoint.measurement.idle_ms.value) {return}
+		   w.pin.idle != i64(f.checkpoint.measurement.idle_ms.value) ||
+		   wall_known != i64(f.checkpoint.measurement.wall_ms.known) ||
+		   idle_known != i64(f.checkpoint.measurement.idle_ms.known) {return}
+	} else if f.checkpoint.interrupt {
+		return
 	}
 	if w.ordinal != executions || executions != prefix_rows || stops != bound_stops {return}
 	switch out.registration {
@@ -171,7 +181,8 @@ project :: proc(f: ^Fixture, json: tc.Json) -> (out: Observed, ok: bool) {
 		status_check, failure_check, read_error := local.run_session_state(string(f.database), f.owner.session)
 		if read_error != "" {return {}, false}
 		stored_status, _ := tc.session_status_of(status)
-		if status_check != stored_status || (out.registration != "cancelled" && failure_check != failure) {return}
+		native_failure := "cancelled" if out.registration == "cancelled" else failure
+		if status_check != stored_status || failure_check != native_failure {return}
 	}
 	return out, true
 }
@@ -202,10 +213,14 @@ durable_image :: proc(f: ^Fixture) -> (string, string) {
 		(SELECT json_group_array(json_array(session_id,generation,owner,phase,execution_id)) FROM workflow_session_claims ORDER BY session_id),
 		(SELECT json_group_array(json_array(id,task_id,session_id,payload_json)) FROM work_evidence ORDER BY rowid),
 		(SELECT json_group_array(json_array(id,task_id,session_id,payload_json)) FROM work_decisions ORDER BY rowid),
+		(SELECT json_group_array(json_array(decision_id,payload_json)) FROM work_decision_applications ORDER BY decision_id),
+		(SELECT json_group_array(json_array(id,task_id,session_id,payload_json)) FROM work_findings ORDER BY id),
 		(SELECT json_group_array(json_array(session_id,pending,pending_handover,cancellation_kind)) FROM work_cancellations ORDER BY session_id),
 		(SELECT json_group_array(json_array(session_id,root_session_id,parent_session_id,header_json)) FROM workflow_runtime_snapshots ORDER BY rowid),
 		(SELECT json_group_array(json_array(session_id,ordinal,root_session_id,payload_sha256)) FROM workflow_runtime_executions ORDER BY rowid),
 		(SELECT json_group_array(json_array(root_session_id,sha256,hex(payload))) FROM workflow_runtime_payloads ORDER BY rowid),
+		(SELECT json_group_array(json_array(root_session_id,parent_sha256,child_sha256)) FROM workflow_runtime_payload_refs ORDER BY rowid),
+		(SELECT json_group_array(json_array(invocation_key,root_session_id,payload_sha256,role)) FROM workflow_nested_invocation_refs ORDER BY rowid),
 		(SELECT json_group_array(json_array(id,consumed,payload_json)) FROM work_pending_reservations ORDER BY id),
 		(SELECT json_group_array(json_array(id,digest,status,payload_json)) FROM work_handovers ORDER BY id))`)
 }

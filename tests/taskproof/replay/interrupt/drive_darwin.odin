@@ -3,6 +3,7 @@ package interrupt
 
 import "core:fmt"
 import tc "../../../../odin/taskcommand"
+import tr "../../../../odin/taskreconcile"
 import local "../../../../odin/taskreconcile/local"
 
 @(private = "file")
@@ -93,6 +94,11 @@ drive :: proc(f: ^Fixture, input: Input) -> (Reply, string) {
 		if len(ids) != 1 || ids[0] != owner.session {return {}, "expired owner was not independently discovered"}
 		failure = local.apply(db, ids, recovery_at)
 		if failure == "" {f.active = false}
+		for code in tr.Refusal {
+			if code != .None && failure == tr.refusal_message(code) {
+				return {"Refused", fmt.tprintf("%v", code)}, ""
+			}
+		}
 		return native_reply("Fenced", failure)
 	case "settle":
 		return settle(f, owner, input)
@@ -211,6 +217,11 @@ checkpoint :: proc(f: ^Fixture, input: Input, owner: local.Run_Owner) -> (Reply,
 	}
 	got, failure, refusal := local.run_guard_checkpoint(db, owner, sample, at, record = write)
 	if failure != "" {return native_reply("", failure, refusal)}
+	if got.session != owner.session || got.attempt != owner.attempt || got.fence != owner.fence ||
+	   got.progress.created != owner.created || got.progress.last_progress != instant(f.last.world.anchorWall) ||
+	   got.progress.ordinal != sample.ordinal || got.measurement != sample || got.observed_at != at {
+		return {}, "guard checkpoint returned a different owner, prefix or sample"
+	}
 	f.clock.wall, f.clock.tick = input.wall, input.tick
 	f.clock.polled, f.clock.poll_wall, f.clock.poll_tick = true, input.wall, input.tick
 	f.clock.wall_ms, f.clock.idle_ms = got.measurement.wall_ms, got.measurement.idle_ms
