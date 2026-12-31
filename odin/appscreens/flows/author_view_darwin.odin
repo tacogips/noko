@@ -167,7 +167,8 @@ author_dialog :: proc(v: ^appshell.View, d: ^Author_View, op: Author_Op) -> (str
 @(private)
 author_click :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool {
 	data, present := data_of(v)
-	if !present || !appshell.view_presented(v) || s.author_pending != 0 || s.author_modal {return false}
+	if !present || !appshell.view_presented(v) || appshell.view_problem(v) != "" ||
+	   s.author_pending != 0 || s.author_modal {return false}
 	d := &data.author
 	s.author_modal = true
 	defer s.author_modal = false

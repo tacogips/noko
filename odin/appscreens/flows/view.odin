@@ -563,6 +563,10 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 			"Author", theme.subtle if s.authoring else theme.surface, theme.ink)
 	}
 	if s.authoring {
+		if problem := appshell.view_problem(v); problem != "" {
+			author_label(f, v, 72, problem)
+			return
+		}
 		if ok {author_build(v, f, &data.author)}
 		if s.full {author_label(f, v, 762, "The action queue is busy.")}
 		return

@@ -78,11 +78,11 @@ native_authoring_publication_cuts_and_stale_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, author_edit(&s, d.revision, doc), we.Status.Ok)
 	ready := author_view(&s)
 	testing.expect_value(t, author_save(&s, d.revision), we.Status.Conflict)
-	s.editor.fault = .Stop_Staged
+	author_owner(&s).editor.fault = .Stop_Staged
 	testing.expect_value(t, author_save(&s, ready.revision), we.Status.Unavailable)
 	_, absent := author_head(&s, "new", "")
 	testing.expect_value(t, absent, we.Status.Missing)
-	s.editor.fault = .Stop_Published
+	author_owner(&s).editor.fault = .Stop_Published
 	testing.expect_value(t, author_save(&s, ready.revision), we.Status.Uncertain)
 	testing.expect_value(t, author_save(&s, ready.revision), we.Status.Uncertain)
 	testing.expect_value(t, author_reopen(&s), we.Status.Ok)
@@ -124,12 +124,12 @@ native_authoring_copy_conflicts_and_join :: proc(t: ^testing.T) {
 	testing.expect_value(t, author_start(&other, "demo", "change it independently", "fixture-selected", head), we.Status.Accepted)
 	g.answer, g.reply = "right", true
 	winner := author_poll(&other)
-	other.editor.fault = .Stop_Staged
+	author_owner(&other).editor.fault = .Stop_Staged
 	testing.expect_value(t, author_save(&other, winner.revision, head), we.Status.Unavailable)
 	disk, still := author_head(&s, "demo", "pick")
 	testing.expect_value(t, still, we.Status.Ok)
 	testing.expect_value(t, disk, head)
-	other.editor.fault = .Stop_Published
+	author_owner(&other).editor.fault = .Stop_Published
 	testing.expect_value(t, author_save(&other, winner.revision, head), we.Status.Uncertain)
 	testing.expect_value(t, author_reopen(&other), we.Status.Ok)
 	testing.expect_value(t, author_save(&s, d.revision, head), we.Status.Conflict)

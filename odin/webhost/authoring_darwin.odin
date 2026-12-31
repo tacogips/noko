@@ -14,7 +14,10 @@ Author_Admission :: struct {
 	check: proc(user: rawptr) -> bool,
 }
 
-Author_Session :: struct {
+Author_Session :: distinct rawptr
+
+@(private)
+Author_Owner :: struct {
 	editor: ^Editor,
 	slot: int,
 	base: Author_Head,
@@ -45,17 +48,33 @@ Author_Draft :: struct {
 
 author_open :: proc(grant: Editor_Grant, profile: string, generation: u64, a: mem.Allocator) -> (Author_Session, we.Status) {
 	e, opened := editor_open(grant, profile, generation, a)
-	if !opened {return {}, .Unavailable}
-	return Author_Session{editor = e, slot = -1, choice = -1}, .Ok
+	if !opened {return nil, .Unavailable}
+	s, err := new(Author_Owner, a)
+	if err != nil {
+		editor_close(e)
+		return nil, .Unavailable
+	}
+	s^ = {editor = e, slot = -1, choice = -1}
+	return Author_Session(s), .Ok
 }
 
-author_close :: proc(s: ^Author_Session) {
+@(private)
+author_owner :: proc(session: ^Author_Session) -> ^Author_Owner {
+	return (^Author_Owner)(session^) if session != nil else nil
+}
+
+author_close :: proc(session: ^Author_Session) {
+	s := author_owner(session)
+	if s == nil {return}
+	a := s.editor.allocator
 	editor_close(s.editor)
-	s^ = {}
+	free(s, a)
+	session^ = nil
 }
 
-author_check :: proc(s: ^Author_Session) -> we.Status {
-	if s.editor == nil {return .Unavailable}
+author_check :: proc(session: ^Author_Session) -> we.Status {
+	s := author_owner(session)
+	if s == nil {return .Unavailable}
 	e := s.editor
 	project := open_project(e.root, e.grant.profile)
 	if project < 0 {return .Unavailable}
@@ -64,28 +83,30 @@ author_check :: proc(s: ^Author_Session) -> we.Status {
 	return .Ok if ok && closed && device == e.device && inode == e.inode else .Unavailable
 }
 
-author_drafter :: proc(s: ^Author_Session, d: Drafter, gate: Author_Admission) -> bool {
-	if s.editor == nil || s.slot >= 0 || s.editor.drafts.agent.start != nil {return false}
+author_drafter :: proc(session: ^Author_Session, d: Drafter, gate: Author_Admission) -> bool {
+	s := author_owner(session)
+	if s == nil || s.slot >= 0 || s.editor.drafts.agent.start != nil {return false}
 	if d.start == nil || d.poll == nil || d.cancel == nil || d.stop == nil || gate.check == nil {return false}
 	s.editor.drafts.agent, s.admission = d, gate
 	return true
 }
 
 @(private)
-author_allowed :: proc(s: ^Author_Session) -> bool {
+author_allowed :: proc(s: ^Author_Owner) -> bool {
 	return s.admission.check != nil && s.admission.check(s.admission.user)
 }
 
 @(private)
-author_locked :: proc(s: ^Author_Session, writes: bool) -> (i32, we.Status) {
-	if s.editor == nil {return -1, .Unavailable}
+author_locked :: proc(s: ^Author_Owner, writes: bool) -> (i32, we.Status) {
+	if s == nil {return -1, .Unavailable}
 	if writes && !s.editor.grant.writable {return -1, .Denied}
 	return editor_lock(s.editor)
 }
 
 // Reads a source or a specific editable copy. A missing copy returns the
 // source head, so creating the copy still requires a fresh explicit action.
-author_head :: proc(s: ^Author_Session, source, node: string) -> (Author_Head, we.Status) {
+author_head :: proc(session: ^Author_Session, source, node: string) -> (Author_Head, we.Status) {
+	s := author_owner(session)
 	if !we.draft_source_ok(source) || (node != "" && !we.public_id(node)) {return {}, .Invalid}
 	project, locked := author_locked(s, false)
 	if locked != .Ok {return {}, locked}
@@ -125,7 +146,8 @@ author_copy_head :: proc(e: ^Editor, c: ^Copy, source, node: string) -> (Author_
 	}, .Ok
 }
 
-author_copy :: proc(s: ^Author_Session, source: string, using_expected: we.Revision) -> we.Status {
+author_copy :: proc(session: ^Author_Session, source: string, using_expected: we.Revision) -> we.Status {
+	s := author_owner(session)
 	expected := using_expected
 	if !we.draft_source_ok(source) {return .Invalid}
 	project, locked := author_locked(s, true)
@@ -141,7 +163,8 @@ author_copy :: proc(s: ^Author_Session, source: string, using_expected: we.Revis
 	return status
 }
 
-author_start :: proc(s: ^Author_Session, source, description, model: string, supplied := Author_Head{}) -> we.Status {
+author_start :: proc(session: ^Author_Session, source, description, model: string, supplied := Author_Head{}) -> we.Status {
+	s := author_owner(session)
 	head := supplied
 	if !we.draft_source_ok(source) || description == "" || len(description) > we.DESCRIPTION_MAX ||
 	   !we.document_text_ok(description) || !we.model_text_ok(model) {return .Invalid}
@@ -218,7 +241,7 @@ author_candidate :: proc(e: ^Editor, c: ^Copy, seen: Author_Head, choice: int) -
 
 @(private)
 author_answer :: proc(e: ^Editor, slot: int, answer: string, user: rawptr) -> we.Checked {
-	s := (^Author_Session)(user)
+	s := (^Author_Owner)(user)
 	if slot != s.slot {return {state = .Failed, reason = "selection_changed"}}
 	project, locked := editor_lock(e)
 	if locked != .Ok {return {state = .Failed, reason = "project_changed"}}
@@ -245,20 +268,23 @@ author_answer :: proc(e: ^Editor, slot: int, answer: string, user: rawptr) -> we
 	return draft_rejected("The answer must be a single permitted choice that changes the copy.")
 }
 
-author_poll :: proc(s: ^Author_Session) -> Author_Draft {
-	if s.editor == nil || s.slot < 0 {return {}}
+author_poll :: proc(session: ^Author_Session) -> Author_Draft {
+	s := author_owner(session)
+	if s == nil || s.slot < 0 {return {}}
 	drafts_advance(s.editor, author_answer, s)
-	return author_view(s)
+	return author_view(session)
 }
 
-author_view :: proc(s: ^Author_Session) -> Author_Draft {
-	if s.editor == nil || s.slot < 0 {return {}}
+author_view :: proc(session: ^Author_Session) -> Author_Draft {
+	s := author_owner(session)
+	if s == nil || s.slot < 0 {return {}}
 	d := &s.editor.drafts.store.drafts[s.slot]
 	return {d.id, d.state, d.revision, string(d.document), d.issue, d.editable, s.choice, s.uncertain}
 }
 
-author_discard :: proc(s: ^Author_Session) {
-	if s.editor == nil || s.slot < 0 || s.uncertain {return}
+author_discard :: proc(session: ^Author_Session) {
+	s := author_owner(session)
+	if s == nil || s.slot < 0 || s.uncertain {return}
 	d := &s.editor.drafts
 	if d.store.drafts[s.slot].live {
 		d.agent.cancel(d.agent.user, s.slot)
@@ -269,9 +295,10 @@ author_discard :: proc(s: ^Author_Session) {
 	s.slot, s.choice, s.base = -1, -1, {}
 }
 
-author_edit :: proc(s: ^Author_Session, using_expected: we.Revision, document: string, choice := -1) -> we.Status {
+author_edit :: proc(session: ^Author_Session, using_expected: we.Revision, document: string, choice := -1) -> we.Status {
+	s := author_owner(session)
 	expected := using_expected
-	if s.editor == nil || s.slot < 0 || s.uncertain {return .Conflict}
+	if s == nil || s.slot < 0 || s.uncertain {return .Conflict}
 	if s.base.node.n == 0 {
 		if document == "" {return .Invalid}
 		if len(document) > we.DRAFT_MAX {return .Too_Large}
@@ -298,10 +325,11 @@ author_edit :: proc(s: ^Author_Session, using_expected: we.Revision, document: s
 	return status
 }
 
-author_save :: proc(s: ^Author_Session, using_expected: we.Revision, supplied := Author_Head{}) -> we.Status {
+author_save :: proc(session: ^Author_Session, using_expected: we.Revision, supplied := Author_Head{}) -> we.Status {
+	s := author_owner(session)
 	expected := using_expected
 	head := supplied
-	if s.editor == nil || s.slot < 0 || s.base != head {return .Conflict}
+	if s == nil || s.slot < 0 || s.base != head {return .Conflict}
 	if s.uncertain {return .Uncertain}
 	e := s.editor
 	if status := we.draft_save_check(&e.drafts.store, s.slot, string(expected[:])); status != .Ok {return status}
@@ -331,8 +359,9 @@ author_save :: proc(s: ^Author_Session, using_expected: we.Revision, supplied :=
 
 // Inspection after publication compares exact bytes and the expected identity.
 // Uncertainty continues to forbid writes for this session.
-author_reopen :: proc(s: ^Author_Session) -> we.Status {
-	d := author_view(s)
+author_reopen :: proc(session: ^Author_Session) -> we.Status {
+	s := author_owner(session)
+	d := author_view(session)
 	if d.state != .Saved {return .Conflict}
 	e := s.editor
 	source := we.text(&e.drafts.store.drafts[s.slot].source)
@@ -355,20 +384,24 @@ author_reopen :: proc(s: ^Author_Session) -> we.Status {
 }
 
 // A separate operator confirmation upgrades the already pinned project.
-author_grant_write :: proc(s: ^Author_Session) -> we.Status {
-	status := author_check(s)
+author_grant_write :: proc(session: ^Author_Session) -> we.Status {
+	s := author_owner(session)
+	status := author_check(session)
 	if status == .Ok {s.editor.grant.writable = true}
 	return status
 }
 
-author_detach_drafter :: proc(s: ^Author_Session) {
-	if s.editor == nil {return}
+author_detach_drafter :: proc(session: ^Author_Session) {
+	s := author_owner(session)
+	if s == nil {return}
 	if d := &s.editor.drafts.agent; d.stop != nil {d.stop(d.user)}
 	s.editor.drafts.agent = {}
 	s.admission = {}
 }
 
-author_reopen_copy :: proc(s: ^Author_Session) -> we.Status {
+author_reopen_copy :: proc(session: ^Author_Session) -> we.Status {
+	s := author_owner(session)
+	if s == nil {return .Unavailable}
 	pin := &s.copy_publication
 	if pin.source.n == 0 {return .Conflict}
 	project, locked := author_locked(s, false)
