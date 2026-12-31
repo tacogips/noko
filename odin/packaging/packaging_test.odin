@@ -964,20 +964,25 @@ checked_image_large_library_and_padding :: proc(t: ^testing.T) {
 
 @(test)
 checked_image_component_limit :: proc(t: ^testing.T) {
+	PREFIX :: "/usr/lib/"
+	PARENT :: ".."
+	LAST_COUNT :: 257
+	FIXED_COMPONENTS :: 4 // Three delimiters in PREFIX and one final component.
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
-	for count in 255 ..= 257 {
-		name: [262]u8
-		copy(name[:], "/usr/lib/")
-		for i in 9 ..< count + 5 do name[i] = '/'
-		// There are count-1 delimiters and one final component.
-		copy(name[count + 5:], "..")
+	for count in 255 ..= LAST_COUNT {
+		name: [len(PREFIX) + LAST_COUNT - FIXED_COMPONENTS + len(PARENT)]u8
+		copy(name[:], PREFIX)
+		tail_start := len(PREFIX) + count - FIXED_COMPONENTS
+		for i in len(PREFIX) ..< tail_start do name[i] = '/'
+		tail := name[tail_start:tail_start + len(PARENT)]
+		copy(tail, PARENT)
 		spec := good_spec()
-		spec.libraries = {string(name[:count + 7])}
+		spec.libraries = {string(name[:tail_start + len(tail)])}
 		blocks := count <= 256 ? 1 : 2
 		expect_library_trace(t, build_image(spec, a), .Image_Library, 1, blocks)
-		name[count + 6] = 'x'
+		tail[1] = 'x'
 		expect_library_trace(t, build_image(spec, a), .None, 1, blocks)
 	}
 }
