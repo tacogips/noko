@@ -17,9 +17,9 @@ import lw "../localweb"
 
 @(private = "file")
 DOC :: Browser_Document{
-	"<!doctype html>\n<title>Console fixture · local</title>\n<style></style><script></script>\n",
+	"<!doctype html>\n<title>Console fixture · local</title>\n<style>body{color:green}</style><script></script>\n",
 	"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
-	"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+	"sha256-N0UkUL/Sf88/FQj7pihopUaI2rfuaJAoRYFutBQygRk=",
 }
 @(private = "file")
 NAV :: "Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Site: none\r\n"
