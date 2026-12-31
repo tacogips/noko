@@ -27,7 +27,7 @@ publish :: proc(dir: i32, temporary, name: cstring, data: []u8) -> bool {
 	if fd < 0 {return false}
 	at := 0
 	for at < len(data) {
-		n := posix.write(fd, raw_data(data[at:]), uint(len(data)-at))
+		n := posix.write(fd, raw_data(data[at:]), uint(len(data[at:])))
 		if n < 0 && posix.errno() == .EINTR {continue}
 		if n <= 0 {break}
 		at += int(n)

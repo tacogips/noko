@@ -1446,7 +1446,7 @@ find_temporary :: proc(p: ^Physical_Write) -> bool {
 	for entry in p.names.names[:p.names.count] {
 		if !has_name(&now, entry) {return false}
 	}
-	for entry in now.names[:now.count] {
+	for &entry in now.names[:now.count] {
 		if has_name(&p.names, entry) {continue}
 		name := string(cstring(&entry[0]))
 		if len(name) != 33 || name[:9] != ".desktop-" {return false}
@@ -1474,7 +1474,7 @@ read_exact :: proc(dir: i32, name: cstring, output: []u8) -> (wh.Desktop_File, b
 	pin, bound := wh.desktop_file_at(dir, name, i32(fd))
 	at := 0
 	for bound && at < len(output) {
-		n := posix.read(fd, raw_data(output[at:]), uint(len(output)-at))
+		n := posix.read(fd, raw_data(output[at:]), uint(len(output[at:])))
 		if n < 0 && posix.errno() == .EINTR {continue}
 		if n <= 0 {break}
 		at += int(n)
@@ -1495,10 +1495,10 @@ read_exact :: proc(dir: i32, name: cstring, output: []u8) -> (wh.Desktop_File, b
 }
 
 @(private = "file")
-check_image :: proc(dir: i32, name: cstring, expected: wh.Desktop_Slot_Record) -> (wh.Desktop_File, bool) {
+check_image :: proc(dir: i32, name: cstring, expected: ^wh.Desktop_Slot_Record) -> (wh.Desktop_File, bool) {
 	raw: [size_of(wh.Desktop_Slot_Record)]u8
 	pin, ok := read_exact(dir, name, raw[:])
-	return pin, ok && bytes.equal(raw[:], (cast(^[size_of(expected)]u8)&expected)[:])
+	return pin, ok && bytes.equal(raw[:], (cast(^[size_of(wh.Desktop_Slot_Record)]u8)expected)[:])
 }
 
 @(private = "file")
@@ -1622,7 +1622,7 @@ physical_sync :: proc(f: ^Witness, slot: u8, phase: wh.Desktop_Slot_Phase, stage
 	p := f.physical
 	if stage == .After_File_Sync && p.installed && !p.restored && p.fault != .Directory {
 		restore_description(p, p.candidate)
-		pin, complete := check_image(p.run, cstring(&p.temporary[0]), p.next)
+		pin, complete := check_image(p.run, cstring(&p.temporary[0]), &p.next)
 		if !complete || pin != p.temp_pin || !writer_matches(f, p, p.candidate) {p.error = "restored writer"}
 	}
 	if stage == .After_Directory_Sync && p.installed && !p.restored && p.fault == .Directory {
@@ -1643,7 +1643,7 @@ physical_sync :: proc(f: ^Witness, slot: u8, phase: wh.Desktop_Slot_Phase, stage
 			p.error = "live hook or unique temporary"
 			return
 		}
-		pin, complete := check_image(p.run, cstring(&p.temporary[0]), p.next)
+		pin, complete := check_image(p.run, cstring(&p.temporary[0]), &p.next)
 		p.temp_pin = pin
 		if !complete || !writer_matches(f, p, p.candidate) {
 			p.error = "writer identity before child observation"
@@ -1654,7 +1654,7 @@ physical_sync :: proc(f: ^Witness, slot: u8, phase: wh.Desktop_Slot_Phase, stage
 			return
 		}
 		if !observe_finished(f, p) {p.error = "child completion before persistence"; return}
-		after, unchanged := check_image(p.run, cstring(&p.temporary[0]), p.next)
+		after, unchanged := check_image(p.run, cstring(&p.temporary[0]), &p.next)
 		if !unchanged || after != pin || !writer_matches(f, p, p.candidate) {
 			p.error = "writer identity after child observation"
 			return
@@ -1685,7 +1685,7 @@ physical_sync :: proc(f: ^Witness, slot: u8, phase: wh.Desktop_Slot_Phase, stage
 			name: [40]u8
 			leaf := wh.desktop_slot_name(0, "record", &name)
 			p.predecessor_moved = fs.rename_exclusive(p.run, leaf, p.run, ".held-predecessor")
-			moved, exact := check_image(p.run, ".held-predecessor", p.intent)
+			moved, exact := check_image(p.run, ".held-predecessor", &p.intent)
 			if !p.predecessor_moved || !exact || moved != p.intent_pin || !named_absent(p.run, leaf) {
 				p.error = "move exact predecessor"
 			}
@@ -1843,7 +1843,7 @@ receive_physical :: proc(f: ^Witness, p: ^Physical_Write) -> bool {
 	name: [40]u8
 	leaf := wh.desktop_slot_name(0, "record", &name)
 	intact: bool
-	p.intent_pin, intact = check_image(p.run, leaf, p.intent)
+	p.intent_pin, intact = check_image(p.run, leaf, &p.intent)
 	if !eq(f, "physical.predecessor.bytes", true, intact) ||
 	   !eq(f, "physical.run.inventory", true, dir_names(p.run, &p.names)) ||
 	   !eq(f, "physical.pipe", posix.result.OK, posix.pipe(&p.ends)) {return false}
@@ -1897,8 +1897,8 @@ receive_physical :: proc(f: ^Witness, p: ^Physical_Write) -> bool {
 	if !eq(f, "physical.failed", broken, s.failed) ||
 	   !eq(f, "physical.ack.count", a + (0 if broken else 1), f.acks_n) {return false}
 	if p.fault == .Pipe || p.fault == .Later {
-		pin, valid := check_image(p.run, cstring(&p.temporary[0]), p.next)
-		predecessor, prior_valid := check_image(p.run, leaf, p.intent)
+		pin, valid := check_image(p.run, cstring(&p.temporary[0]), &p.next)
+		predecessor, prior_valid := check_image(p.run, leaf, &p.intent)
 		return eq(f, "physical.file_callbacks", n+2, f.events_n) &&
 			eq(f, "physical.before_file", Sync_Event{0, phase, .Before_File_Sync, .Valid, p.intent.phase, p.intent.phase}, f.events[n]) &&
 			eq(f, "physical.after_file", Sync_Event{0, phase, .After_File_Sync, .Valid, p.intent.phase, p.intent.phase}, f.events[n+1]) &&
@@ -1912,7 +1912,7 @@ receive_physical :: proc(f: ^Witness, p: ^Physical_Write) -> bool {
 	if !check_sync(f, n, 0, phase, p.intent.phase) ||
 	   !eq(f, "physical.no_file_error", i32(0), p.file_errno) ||
 	   !eq(f, "physical.temporary.renamed", true, named_absent(p.run, cstring(&p.temporary[0]))) {return false}
-	visible_pin, renamed := check_image(p.run, leaf, p.next)
+	visible_pin, renamed := check_image(p.run, leaf, &p.next)
 	if !eq(f, "physical.named.visible", true, renamed && visible_pin == p.temp_pin) ||
 	   !eq(f, "physical.saved", p.intent if broken else p.next, s.saved) {return false}
 	if p.fault == .Directory {
