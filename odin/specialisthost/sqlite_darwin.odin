@@ -3,8 +3,6 @@ package specialisthost
 // Bound statements over Hako's pinned amalgamation archive. Signatures match
 // the other users of the same archive.
 
-import "core:strings"
-
 foreign import sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
 foreign sqlite {
 	@(private)
@@ -137,8 +135,11 @@ column_copy :: proc(stmt: rawptr, column: i32) -> (text: string, ok: bool) {
 	if data == nil {return "", false}
 	size := int(sqlite3_column_bytes(stmt, column))
 	if size == 0 {return "", true}
-	copied, failed := strings.clone(string(data[:size]), context.temp_allocator)
-	return copied, failed == nil
+	copied, failed := non_zero_make([]u8, size, context.temp_allocator)
+	// Odin allocators can return nil data with a nil error.
+	if failed != nil || raw_data(copied) == nil {return "", false}
+	copy(copied, data[:size])
+	return string(copied), true
 }
 
 // The first column of every row, as temporary copies. The whole list or

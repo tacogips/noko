@@ -70,7 +70,8 @@ status_text :: proc(store: ^Store, principal: string) -> (string, Status) {
 	if !ok {return "", .Store_Failed}
 	if len(lines) == 0 {return "No visible tasks.", .Ok}
 	text, unmade := strings.join(lines[:], "\n", context.temp_allocator)
-	if unmade != nil {return "", .Store_Failed}
+	// Each row includes a state, so an empty join means it lacked storage.
+	if unmade != nil || text == "" {return "", .Store_Failed}
 	return text, .Ok
 }
 

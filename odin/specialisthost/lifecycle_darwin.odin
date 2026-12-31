@@ -5,7 +5,6 @@ package specialisthost
 
 import sp "../specialist"
 import "core:crypto/sha2"
-import "core:encoding/hex"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -46,8 +45,14 @@ DIGEST_HEX :: 2 * sha2.DIGEST_SIZE_256
 
 // Lowercase hex of digest, or "" when it could not be built whole.
 hex_text :: proc(digest: []u8, allocator := context.temp_allocator) -> string {
-	encoded, failed := hex.encode(digest, allocator)
-	if failed != nil || len(encoded) != 2 * len(digest) {return ""}
+	if len(digest) == 0 || len(digest) > max(int) / 2 {return ""}
+	encoded, failed := make([]u8, 2 * len(digest), allocator)
+	if failed != nil || raw_data(encoded) == nil {return ""}
+	digits := "0123456789abcdef"
+	for value, i in digest {
+		encoded[2 * i] = digits[value >> 4]
+		encoded[2 * i + 1] = digits[value & 0xf]
+	}
 	return string(encoded)
 }
 

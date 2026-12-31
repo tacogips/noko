@@ -69,6 +69,84 @@ classifier_claim_fences_selection_and_fixed_routing :: proc(t: ^testing.T) {
 	testing.expect(t, settled == .Ok && count == 1)
 }
 
+@(private = "file")
+classifier_silent_refusal :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	failure := (^Failing_Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 {
+			failure.calls += 1
+			if failure.calls == failure.fail_at {return nil, nil}
+		}
+	}
+	backing := failure.backing
+	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+classifier_allocation_refusals_preserve_durable_work :: proc(t: ^testing.T) {
+	fixture, opened := fixture_open(t)
+	if !opened {return}
+	defer fixture_close(&fixture)
+	store := &fixture.store
+	events := []Matrix_Event{{id = "$memory", task_id = "memory-work", actor = "@ann:x", body = "question", route = .Work}}
+	if !testing.expect_value(t, classifier_seed(store, events, classify = false), Status.Ok) {return}
+	work, found := classifier_work(t, store, "memory-work", "question")
+	if !found {return}
+	active, leased := acquire_lease(store, "specialist", "owner", 15)
+	if !testing.expect_value(t, leased, Status.Ok) {return}
+	lease := Lease_Claim{"specialist", "owner", active.generation}
+	auth := Classifier_Authority{"policy", "catalog"}
+	result := Classifier_Result{outcome = .Status}
+
+	reader, read := open_store(fixture.root, .Read, open_directory_fixture)
+	if !testing.expect_value(t, read, Status.Ok) {return}
+	defer close_store(&reader)
+	REPLIES :: "SELECT json_extract(payload,'$.message') FROM specialist_outbox WHERE task_id=?1 AND operation='control'"
+	phases := [?]string{"", "pending", "reserved", "status"}
+	scratch := context.temp_allocator
+	for phase, i in phases[:len(phases) - 1] {
+		before, read_before := classifier_status(&reader, work.task)
+		if !testing.expect(t, read_before == .Ok && before.phase == phase) {return}
+		completed := false
+		for fail_at in 1 ..= 32 {
+			memory := Failing_Allocator{backing = scratch, fail_at = fail_at}
+			context.temp_allocator = {classifier_silent_refusal, &memory}
+			status: Status
+			switch phase {
+			case "": status = classifier_bind(store, CLASSIFY_SCOPE, work, lease)
+			case "pending": status = classifier_reserve(store, CLASSIFY_SCOPE, work, lease, auth, "stated/read-only")
+			case "reserved": status = classifier_finish(store, CLASSIFY_SCOPE, work, lease, auth, result)
+			}
+			context.temp_allocator = scratch
+			if memory.calls < fail_at {
+				if !testing.expect_value(t, status, Status.Ok) {return}
+				completed = true
+				break
+			}
+			if !testing.expectf(t, status == .Store_Failed, "phase %q, allocation %d returned %v", phase, fail_at, status) {return}
+			after, read_after := classifier_status(&reader, work.task)
+			if !testing.expect(t, read_after == .Ok && after == before) {return}
+			reply, read_reply := query(reader.db, REPLIES, 1, work.task)
+			if !testing.expect(t, read_reply && !reply.found) {return}
+		}
+		if !testing.expect(t, completed, "retry did not reach the end of the allocation boundaries") {return}
+		after, read_after := classifier_status(&reader, work.task)
+		if !testing.expect(t, read_after == .Ok && after.phase == phases[i + 1]) {return}
+	}
+	testing.expect_value(t, classifier_finish(store, CLASSIFY_SCOPE, work, lease, auth, result), Status.Conflict)
+	replies, listed := query_texts(reader.db, REPLIES, work.task)
+	if !testing.expect(t, listed && len(replies) == 1) {return}
+	testing.expect_value(t, replies[0], "memory-work: queued (reserved)")
+}
+
+@(test)
+classifier_principal_encoding_survives_silent_allocation_refusal :: proc(t: ^testing.T) {
+	parts := []string{"acc", "@u:x", CLASSIFY_SCOPE.room, ""}
+	testing.expect_value(t, deterministic_id(parts, mem.nil_allocator()), "")
+	testing.expect_value(t, deterministic_id(parts), "9ebdf85a9461276fcd53cd6944d9984e822b54845c07eb59b46de34df833574b")
+}
+
 @(test)
 classifier_durable_selection_and_recovery :: proc(t: ^testing.T) {
 	fixture, opened := fixture_open(t)
