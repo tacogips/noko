@@ -35,6 +35,7 @@ Desktop_Reader :: struct {
 	offer: u64,
 	offer_key: app.Desktop_Key,
 	models: [32]u8,
+	requested_mode: app.Desktop_Mode,
 	review: local.Review,
 	problem: app.Problem,
 	payload: []u8, // private owned input, wiped after confirmation or invalidation
@@ -57,7 +58,7 @@ desktop_review_clear :: proc(d: ^Desktop_Reader, allocator: mem.Allocator) {
 		delete(d.payload, allocator)
 	}
 	d.payload = nil
-	d.review, d.preview_id = {}, 0
+	d.requested_mode, d.review, d.preview_id = .None, {}, 0
 }
 
 @(private)
@@ -249,7 +250,7 @@ desktop_preview :: proc(r: ^Reader, target: local.Target, mode: app.Desktop_Mode
 	if err != nil {return {state = .Refused}}
 	copy(kept, input)
 	d.sequence += 1
-	d.preview_id, d.review, d.payload = d.sequence, review, kept
+	d.preview_id, d.requested_mode, d.review, d.payload = d.sequence, mode, review, kept
 	instance_offer(r, target.binding.identity)
 	return {state = .Committed}
 }
@@ -271,6 +272,12 @@ desktop_authorize :: proc(r: ^Reader, target: local.Target, action: app.Action, 
 	if why := local.preview(t, mode, operands, tail, &checked); why != "" {
 		app.problem_set(&d.problem, why)
 		return {state = desktop_refusal(why)}
+	}
+	// A candidate mode must validate on its own. Consent still belongs to
+	// the original request, even when two modes produce the same argv.
+	if mode != d.requested_mode {
+		tail = local.command_tail(&t, d.requested_mode, operands, &args, &revision)
+		if local.preview(t, d.requested_mode, operands, tail, &checked) != "" {return {state = .Stale}}
 	}
 	if checked != d.review {return {state = .Stale}}
 	call := Desktop_Launch_Call{

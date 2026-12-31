@@ -2,6 +2,7 @@
 package instances_screen
 
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:sys/posix"
 import "core:testing"
@@ -18,6 +19,9 @@ WITNESS :: "tests/deskproof/private/instances/review_authorize_darwin_test.odin"
 
 @(private = "file")
 PLAN :: `{"format":"noko-local-v1","id":"daily","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private = "file")
+CHANGED_PLAN :: `{"format":"noko-local-v1","id":"daily","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"changed"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 
 @(private = "file")
 observe_field :: proc(t: ^testing.T, scenario: string, step: int, field: string, actual, expected: $T) -> bool {
@@ -122,6 +126,7 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 	d.published = {stamp = stamp, generation = 1, binding = target.binding}
 	defer desktop_review_clear(d, reader.allocator)
 	observe_field(t, name, 0, "preview_id", d.preview_id, u64(0))
+	observe_field(t, name, 0, "requested_mode", d.requested_mode, app.Desktop_Mode.None)
 	observe_field(t, name, 0, "review.empty", d.review == {}, true)
 	observe_field(t, name, 0, "payload.nil", d.payload == nil, true)
 	observe_field(t, name, 0, "offer.registry", jobs.offer_snapshot(&registry, stamp), jobs.Offer_View{})
@@ -140,6 +145,7 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 	observe_field(t, name, 1, "preview_id", d.preview_id, u64(2))
 	observe_field(t, name, 1, "sequence", d.sequence, u64(2))
 	observe_field(t, name, 1, "preview.mode", d.review.choice.mode, mode)
+	observe_field(t, name, 1, "requested_mode", d.requested_mode, mode)
 	observe_field(t, name, 1, "preview.binding", d.review.choice.instance, target.binding)
 	if !observe_field(t, name, 1, "payload.bytes", string(d.payload), string(payload)) {return}
 	observe_field(t, name, 1, "selection.calls", probe.selections, 0)
@@ -160,7 +166,7 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 		observe_field(t, name, 1, "offer.registry", offer, jobs.Offer_View{})
 	}
 
-	original := d.review
+	original, original_mode := d.review, mode
 	expected_state := app.Desktop_State.Stale
 	expected_problem, preview_problem := "", ""
 	expected_selections, expected_launches := 0, 0
@@ -171,8 +177,6 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 	case .Selection_Denied:
 		expected_selections = 1
 	case .Choice_Mode:
-		// Mode feeds the recomputation and the frozen comparison. Keep the
-		// required rejection visible if the recomputed review follows the edit.
 		d.review.choice.mode = .Instance_Concurrent
 	case .Choice_Catalog: d.review.choice.catalog.sequence = 1
 	case .Choice_Instance: d.review.choice.instance.revision += 1
@@ -217,8 +221,7 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 		expected_state = .Refused
 	}
 
-	// Independently observe the real recomputed preview with the authorization
-	// inputs. In particular Concurrent must still preview successfully.
+	// Validate the candidate independently from the original request.
 	tokens: [local.GRANT_TOKENS]string
 	operands, decoded := decode_operands(d.payload, &tokens)
 	if !observe_field(t, name, 2, "payload.decoded", decoded, scenario != .Unterminated_Payload) {return}
@@ -234,9 +237,15 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 		why := local.preview(target, d.review.choice.mode, operands, tail, &recomputed)
 		if !observe_field(t, name, 2, "preview.recomputed.problem", why, preview_problem) {return}
 		if why == "" {
-			want := original
-			if scenario == .Choice_Mode {want.choice.mode = .Instance_Concurrent}
-			observe_field(t, name, 2, "preview.recomputed", recomputed, want)
+			if scenario == .Choice_Mode {
+				want := original
+				want.choice.mode = .Instance_Concurrent
+				observe_field(t, name, 2, "candidate.concurrent", recomputed, want)
+				tail = local.command_tail(&input_target, original_mode, operands, &args, &digits)
+				why = local.preview(target, original_mode, operands, tail, &recomputed)
+				if !observe_field(t, name, 2, "original.recomputed.problem", why, "") {return}
+			}
+			observe_field(t, name, 2, "preview.recomputed", recomputed, original)
 			mismatch := scenario >= .Choice_Mode && scenario <= .Profile_Mode
 			observe_field(t, name, 2, "review.mismatch", recomputed != d.review, mismatch)
 		}
@@ -257,6 +266,7 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 	observe_field(t, name, 3, "launch.calls", probe.launches, expected_launches)
 	observe_field(t, name, 3, "reader.valid", reader.valid, expected_launches == 0)
 	observe_field(t, name, 3, "problem", app.problem_text(&d.problem), expected_problem)
+	observe_field(t, name, 3, "requested_mode", d.requested_mode, app.Desktop_Mode.None)
 	observe_field(t, name, 3, "review.empty", d.review == {}, true)
 	observe_field(t, name, 3, "payload.nil", d.payload == nil, true)
 	observe_field(t, name, 3, "preview_id", d.preview_id, u64(0))
@@ -269,6 +279,12 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 	observe_field(t, name, 3, "published.generation", d.published.generation, u64(1))
 	observe_field(t, name, 3, "published.binding", d.published.binding, target.binding)
 
+	observe_store_unchanged(t, name, target)
+	fmt.printf("%s/%s observed through step=4\n", WITNESS, name)
+}
+
+@(private = "file")
+observe_store_unchanged :: proc(t: ^testing.T, name: string, target: local.Target) {
 	store: Store_View
 	pin := instances.Root_Pin{target.binding.root.device, target.binding.root.inode}
 	why := instances.execution_transact(instances.Target{target.root, "default", .User}, "nightly", false, &pin, &store, read_store)
@@ -281,7 +297,204 @@ review_case :: proc(t: ^testing.T, scenario: Case, target: local.Target, stamp: 
 		present = true, revision = b.selection_revision, digests = {b.digests.revision, b.digests.instance}})
 	observe_field(t, name, 4, "store.next", store.next, u64(1))
 	observe_field(t, name, 4, "store.history_count", store.history_count, 0)
-	fmt.printf("%s/%s observed through step=4\n", WITNESS, name)
+}
+
+@(private = "file")
+Public_Case :: enum {
+	Direct_Concurrent, Offered_Concurrent, Edited_Direct, Edited_Offered,
+	Stale_Offer, Dismissed, Replaced, Changed_Definition,
+}
+
+@(private = "file")
+Payload_Release :: struct {
+	backing: mem.Allocator,
+	frees, bytes: int,
+	nonzero: bool,
+}
+
+@(private = "file")
+observe_payload_release :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	release := (^Payload_Release)(data)
+	if mode == .Free && old != nil && old_size > 0 {
+		release.frees += 1
+		release.bytes += old_size
+		for byte in (cast([^]u8)old)[:old_size] {
+			release.nonzero = release.nonzero || byte != 0
+		}
+	}
+	return release.backing.procedure(release.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private = "file")
+source_turn :: proc(probe: ^Probe, reader: ^Reader, key: app.Desktop_Key, stop: ^service.Signal,
+	input: []u8 = nil) -> app.Desktop_Outcome {
+	hub := reader.desktop.hub
+	ticket, posted := app.hub_post_desktop(hub, 0, key, input = input)
+	if !observe_field(probe.t, probe.scenario, 2, "hub.posted", posted, true) {return {}}
+	action, running := app.hub_begin_action(hub)
+	if !observe_field(probe.t, probe.scenario, 2, "hub.running", running, true) {return {}}
+	observe_field(probe.t, probe.scenario, 2, "hub.ticket", action.ticket, ticket)
+	observe_field(probe.t, probe.scenario, 2, "hub.key", action.desktop, key)
+	if key.verb == DESKTOP_AUTHORIZE {probe.ticket = ticket}
+	out := SCREEN.source.desktop_act(reader, action, stop)
+	app.hub_finish_action(hub, action, app.CODE_UNSUPPORTED, out)
+	return out
+}
+
+@(private = "file")
+public_review_case :: proc(t: ^testing.T, scenario: Public_Case, target: local.Target,
+	stamp: app.Desktop_Stamp, definition: string) {
+	label: [64]u8
+	name := fmt.bprintf(label[:], "%v", scenario)
+	probe := Probe{t = t, scenario = name, stamp = stamp}
+	// lifetime: the synchronous Source and offer callbacks borrow probe, runtime
+	// and reader only while the review and hub are alive.
+	registry := jobs.Jobs{ready = true, authority = {user = &probe, observe = observe_stamp}}
+	runtime := app.Desktop_Runtime{owner = &probe, jobs = &registry, observe = observe_stamp,
+		selection = select_for_test, launch = count_launch}
+	hub, created := app.hub_create({home = target.home, desktop = &runtime}, {SCREEN.source}, context.allocator)
+	if !observe_field(t, name, 0, "hub.created", created, true) {return}
+	defer app.hub_destroy(hub)
+	reader, allocated := new(Reader)
+	if !observe_field(t, name, 0, "reader.allocate", allocated, nil) {return}
+	defer free(reader)
+	release := Payload_Release{backing = context.allocator}
+	reader.allocator = {observe_payload_release, &release}
+	reader.valid, reader.home = true, target.home
+	identity, valid_identity := instances.text_make("nightly")
+	if !observe_field(t, name, 0, "identity.valid", valid_identity, true) {return}
+	reader.want = {set = true, scope = .User, identity = identity}
+	d := &reader.desktop
+	d.runtime, d.hub, d.sequence = &runtime, hub, 1
+	d.published = {stamp = stamp, generation = 1, binding = target.binding}
+	defer desktop_review_clear(d, reader.allocator)
+
+	affirmative := scenario == .Direct_Concurrent || scenario == .Offered_Concurrent
+	mode := app.Desktop_Mode.Instance_Run
+	verb := DESKTOP_PREVIEW_RUN
+	input: [posix.PATH_MAX + 1]u8
+	payload: []u8
+	if affirmative {
+		mode, verb = .Instance_Concurrent, DESKTOP_PREVIEW_CONCURRENT
+	}
+	if scenario >= .Dismissed {
+		mode, verb = .Instance_Reload, DESKTOP_PREVIEW_RELOAD
+		n := copy(input[:len(input)-1], definition)
+		payload = input[:n+1]
+	}
+	key := app.Desktop_Key{stamp = stamp, section_generation = 1, verb = verb,
+		target = 1, expected_revision = target.binding.revision}
+	stopped: service.Signal
+	preview := source_turn(&probe, reader, key, &stopped, payload)
+	if !observe_field(t, name, 1, "preview.state", preview.state, app.Desktop_State.Committed) {return}
+	observe_field(t, name, 1, "requested_mode", d.requested_mode, mode)
+	observe_field(t, name, 1, "preview.mode", d.review.choice.mode, mode)
+	observe_field(t, name, 1, "payload.bytes", string(d.payload), string(payload))
+	d.published.preview_id, d.published.review = d.preview_id, d.review
+	key.target, key.verb = 2, DESKTOP_AUTHORIZE
+	observe_field(t, name, 1, "preview_id", d.preview_id, key.target)
+	offer := jobs.offer_snapshot(&registry, stamp)
+	if mode == .Instance_Reload {
+		observe_field(t, name, 1, "offer.registry", offer, jobs.Offer_View{})
+	} else {
+		observe_field(t, name, 1, "offer.registry", offer, jobs.Offer_View{
+			serial = 1, key = key, mode = mode, source = ID, target = target.binding.identity,
+			max_steps = d.review.steps, deadline_ms = d.review.deadline_ms,
+		})
+	}
+	observe_field(t, name, 1, "selection.calls", probe.selections, 0)
+	observe_field(t, name, 1, "launch.calls", probe.launches, 0)
+	run_args := [?]string{"instance", "run", "--store", target.root, "--profile", "default",
+		"--scope", "user", "--identity", "nightly", "--if-revision", "1", "--wait"}
+	probe.key, probe.choice, probe.signal, probe.args = key, d.review.choice, &stopped, run_args[:]
+
+	if scenario == .Edited_Direct || scenario == .Edited_Offered {
+		d.review.choice.mode = .Instance_Concurrent
+	}
+	if scenario == .Stale_Offer {jobs.offer_invalidate(&registry, offer.serial, offer.key)}
+	if scenario == .Changed_Definition {
+		// Change the live definition after preview, with a still-valid Reload
+		// and the same selection, key, payload, and review.
+		if !observe_field(t, name, 2, "definition.write", os.write_entire_file(definition, CHANGED_PLAN, {.Read_User, .Write_User}), nil) {return}
+		args: [40]string
+		digits: [24]u8
+		input_target := target
+		tail := local.command_tail(&input_target, mode, {definition}, &args, &digits)
+		rebuilt: local.Review
+		if !observe_field(t, name, 2, "live.preview", local.preview(target, mode, {definition}, tail, &rebuilt), "") {return}
+		observe_field(t, name, 2, "live.review_mismatch", rebuilt != d.review, true)
+	}
+
+	expected := app.Desktop_State.Completed if affirmative else app.Desktop_State.Stale
+	out: app.Desktop_Outcome
+	switch scenario {
+	case .Offered_Concurrent, .Edited_Offered:
+		taken, ok := jobs.offer_take(&registry, offer.serial, offer.key)
+		if !observe_field(t, name, 2, "offer.taken", ok, true) {return}
+		observe_field(t, name, 2, "offer.consumed", jobs.offer_snapshot(&registry, stamp), jobs.Offer_View{})
+		probe.ticket = 41
+		out = taken.start(taken.user, probe.ticket, taken.view.key, &stopped)
+		observe_field(t, name, 3, "offer.start_again", taken.start(taken.user, 42, taken.view.key, &stopped),
+			app.Desktop_Outcome{state = .Stale})
+	case .Dismissed:
+		key.verb = DESKTOP_DISMISS
+		expected = .Completed
+		out = source_turn(&probe, reader, key, &stopped)
+	case .Replaced:
+		replace := key
+		replace.verb, replace.target = DESKTOP_PREVIEW_CONCURRENT, 1
+		if !observe_field(t, name, 2, "replacement.preview", source_turn(&probe, reader, replace, &stopped).state,
+			app.Desktop_State.Committed) {return}
+		observe_field(t, name, 2, "replacement.released_payload", release.frees, 1)
+		observe_field(t, name, 2, "replacement.requested_mode", d.requested_mode, app.Desktop_Mode.Instance_Concurrent)
+		observe_field(t, name, 2, "replacement.preview_id", d.preview_id, u64(3))
+		observe_field(t, name, 2, "replacement.payload.empty", len(d.payload), 0)
+		replacement := d.review
+		d.published.preview_id, d.published.review = d.preview_id, replacement
+		new_offer := jobs.offer_snapshot(&registry, stamp)
+		new_key := key
+		new_key.target = 3
+		observe_field(t, name, 2, "replacement.offer", new_offer, jobs.Offer_View{
+			serial = 1, key = new_key, mode = .Instance_Concurrent, source = ID, target = target.binding.identity,
+			max_steps = replacement.steps, deadline_ms = replacement.deadline_ms,
+		})
+		out = source_turn(&probe, reader, key, &stopped)
+		stale_dismiss := key
+		stale_dismiss.verb = DESKTOP_DISMISS
+		observe_field(t, name, 2, "replacement.stale_dismiss", source_turn(&probe, reader, stale_dismiss, &stopped),
+			app.Desktop_Outcome{state = .Stale})
+		observe_field(t, name, 2, "replacement.review_retained", d.review, replacement)
+		observe_field(t, name, 2, "replacement.offer_retained", jobs.offer_snapshot(&registry, stamp), new_offer)
+		new_key.verb = DESKTOP_DISMISS
+		observe_field(t, name, 2, "replacement.dismiss", source_turn(&probe, reader, new_key, &stopped),
+			app.Desktop_Outcome{state = .Completed})
+	case .Direct_Concurrent, .Edited_Direct, .Stale_Offer, .Changed_Definition:
+		out = source_turn(&probe, reader, key, &stopped)
+	}
+	observe_field(t, name, 3, "outcome", out, app.Desktop_Outcome{state = expected})
+	calls := 1 if affirmative else 0
+	observe_field(t, name, 3, "selection.calls", probe.selections, calls)
+	observe_field(t, name, 3, "selection.stamp", probe.selected_stamp, stamp if affirmative else app.Desktop_Stamp{})
+	observe_field(t, name, 3, "launch.calls", probe.launches, calls)
+	observe_field(t, name, 3, "reader.valid", reader.valid, !affirmative)
+	observe_field(t, name, 3, "problem", app.problem_text(&d.problem), "")
+	observe_field(t, name, 3, "requested_mode", d.requested_mode, app.Desktop_Mode.None)
+	observe_field(t, name, 3, "review.empty", d.review == {}, true)
+	observe_field(t, name, 3, "preview_id", d.preview_id, u64(0))
+	observe_field(t, name, 3, "payload.nil", d.payload == nil, true)
+	observe_field(t, name, 3, "payload.release.calls", release.frees, 1 if len(payload) > 0 else 0)
+	observe_field(t, name, 3, "payload.release.bytes", release.bytes, len(payload))
+	observe_field(t, name, 3, "payload.release.nonzero", release.nonzero, false)
+	observe_field(t, name, 3, "offer.serial", d.offer, u64(0))
+	observe_field(t, name, 3, "offer.key", d.offer_key, app.Desktop_Key{})
+	observe_field(t, name, 3, "offer.registry", jobs.offer_snapshot(&registry, stamp), jobs.Offer_View{})
+	observe_field(t, name, 3, "stamp", app.desktop_observe(&runtime), stamp)
+	observe_field(t, name, 3, "published.stamp", d.published.stamp, stamp)
+	observe_field(t, name, 3, "published.generation", d.published.generation, u64(1))
+	observe_field(t, name, 3, "published.binding", d.published.binding, target.binding)
+	observe_store_unchanged(t, name, target)
+	fmt.printf("deskproof instances public %s\n", name)
 }
 
 @(test)
@@ -350,4 +563,5 @@ deskproof_instance_review_authorization :: proc(t: ^testing.T) {
 	copy(stamp.profile[:], "default")
 
 	for scenario in Case {review_case(t, scenario, target, stamp, definition)}
+	for scenario in Public_Case {public_review_case(t, scenario, target, stamp, definition)}
 }
