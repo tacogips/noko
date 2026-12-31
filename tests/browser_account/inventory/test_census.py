@@ -1,15 +1,16 @@
 """Standard library controls for the offline static comparison.
 
 With --blobs DIR, the coordinator supplies immutable numbered blobs in
-the order printed by --list-pins. With --pristine DIR, run the public
-boundary alone.
+the order printed by --list-pins. With --pristine DIR, report the public
+census summary.
 The harness never locates or exports Git objects.
 """
 
 from collections import Counter
 import argparse
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, fields, replace
 import hashlib
+import io
 import json
 import os
 import re
@@ -26,14 +27,48 @@ def _read_blobs(directory):
     try:
         for i, (version, size, _) in enumerate(census._PINS):
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(f"{i:02}.blob", flags, dir_fd=fd), "rb") as file:
+            try:
+                blob_fd = os.open(f"{i:02}.blob", flags, dir_fd=fd)
+            except FileNotFoundError:
+                raise census._Mismatch(census.Invalid("missingBlob", position=i)) from None
+            with os.fdopen(blob_fd, "rb") as file:
                 info = os.fstat(file.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size != size:
-                    raise ValueError(f"Invalid fixture blob {i:02}")
+                    raise census._Mismatch(census.Invalid("blobSize", position=i))
                 blobs[version] = file.read(size + 1)
     finally:
         os.close(fd)
     return blobs
+
+
+def _pristine(directory):
+    """Report the public census totals and references in one JSON object."""
+    try:
+        result = census.inspect(_read_blobs(directory))
+    except census._Mismatch as failure:
+        result = failure.diagnostic
+    except OSError:
+        result = census.Invalid("blobMap")
+    except MemoryError:
+        result = census.Invalid("exhausted")
+    if isinstance(result, census.Invalid):
+        report = {"result": "Invalid", "rule": result.rule, "family": result.family,
+                  "census": result.census, "position": result.position, "field": result.field}
+        status = 1
+    else:
+        report = {
+            "result": "Open",
+            "worlds": len(result.worlds),
+            "idsByFamily": result.idsByFamily,
+            "local": result.local,
+            "direct": result.direct,
+            "expanded": result.expanded,
+            "firstLedger": {"path": result.firstLedger.path, "revision": result.firstLedger.revision},
+            "outstanding": result.outstanding,
+        }
+        status = 0
+    print(json.dumps(report, sort_keys=True))
+    return status
 
 
 class Control(unittest.TestCase):
@@ -123,6 +158,18 @@ class Boundary(Control):
         self.assertEqual(census.inspect(blobs), census.Invalid("missingBlob", position=0))
         blobs[census._PLAN] = b""
         self.assertEqual(census.inspect(blobs), census.Invalid("blobMembership"))
+
+    def test_public_inspection_handles_decoder_exception_and_interruption(self):
+        raw = b"{}\n"
+        pin = (census._CASES, len(raw), hashlib.sha256(raw).hexdigest())
+        blobs = {census._CASES: raw}
+        with patch.object(census, "_PINS", (pin,)):
+            with patch.object(census, "_decode", side_effect=RuntimeError("private detail")) as decode:
+                self.assertEqual(census.inspect(blobs), census.Invalid("schema"))
+                decode.assert_called_once_with(raw)
+            with patch.object(census, "_decode", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    census.inspect(blobs)
 
     def test_public_inspect_rejects_malformed_blob_pin_identifiers(self):
         version = census.Version("synthetic", "a" * 40)
@@ -1200,9 +1247,162 @@ class PinnedControls(Control):
         self.rejects("ledgerCut", census._ledger_cuts, altered, self.first, self.spans, self.directed,
                      position=13, field="gaps", use=self.first.use)
 
-    def test_pristine_public_inspection_reaches_incomplete_boundary(self):
-        self.assertEqual(census.inspect(_read_blobs(self.directory)),
-                         census.Invalid("independentComparisonIncomplete"))
+    def test_pristine_public_inspection_publishes_the_complete_open_boundary(self):
+        blobs = _read_blobs(self.directory)
+        decode = census._decode
+        inspect = census.inspect
+        scratch = []
+        inspections = []
+
+        def capture_candidates(raw):
+            candidate = decode(raw)
+            if raw is blobs[census._CASES]:
+                scratch.append(candidate[census._CEREMONY]["cases"][1222])
+            elif raw is blobs[census._JOINS]:
+                scratch.append(candidate["gaps"][0])
+            return candidate
+
+        def capture_inspection(candidate):
+            result = inspect(candidate)
+            inspections.append(result)
+            return result
+
+        with (
+            patch(f"{__name__}._read_blobs", return_value=blobs),
+            patch.object(census, "inspect", new=capture_inspection),
+            patch.object(census, "_decode", side_effect=capture_candidates) as decoder,
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(_pristine(self.directory), 0)
+        result, = inspections
+        self.assertEqual(decoder.call_count, 2)
+        self.assertEqual(len(scratch), 2)
+        blobs.clear()
+        for candidate in scratch:
+            candidate.clear()
+        self.assertIs(type(result), census.Open)
+        self.assertEqual(tuple(field.name for field in fields(result)), (
+            "worlds", "idsByFamily", "local", "direct", "expanded", "firstLedger", "outstanding",
+        ))
+        self.assertEqual(result.idsByFamily, (1476, 4331, 4462, 850, 49094))
+        self.assertEqual((result.local, result.direct, result.expanded), (3900, 104, 6764))
+        self.assertEqual(result.firstLedger, census.Version(
+            "tests/browser_account/inventory/joins.json", "356139ad0b34d6d576c69df296697aaa40feac07",
+        ))
+        self.assertEqual(tuple(world.root.census for world in result.worlds), tuple(range(1130, 1362)))
+        self.assertEqual(result.worlds, self.worlds)
+        segments = [segment for world in result.worlds for segment in world.segments]
+        self.assertEqual(len(segments), 400)
+        self.assertEqual(len({id(segment) for segment in segments}), 400)
+        self.assertEqual(len({id(segment.use) for segment in segments}), 400)
+        self.assertEqual(len({id(offer) for segment in segments for offer in segment.steps}), 6764)
+        first, = result.worlds[1222 - 1130].segments
+        self.assertEqual((first.case.census, len(first.steps), len(first.deficits)), (1222, 14, 7))
+        mapped = result.worlds[1206 - 1130]
+        self.assertEqual(tuple(segment.case.census for segment in mapped.segments), (1188, 1196, 1206))
+        for segment in mapped.segments[:-1]:
+            local = result.worlds[segment.case.census - 1130].segments[-1]
+            self.assertIsNot(segment, local)
+            self.assertIsNot(segment.use, local.use)
+            self.assertIsNot(segment.steps[0], local.steps[0])
+            self.assertIsNot(segment.steps[0].obligations[0], local.steps[0].obligations[0])
+            self.assertEqual(segment.use.root, mapped.root.join)
+        conflicts = [
+            world.root.census for world in result.worlds for gap in world.segments[-1].gaps
+            if gap.kind == "Chronology"
+        ]
+        self.assertEqual(conflicts, [base + i for base in (1206, 1230, 1322, 1346) for i in range(8)])
+        self.assertEqual(result.outstanding[:30], (
+            "sourcePinReview", "productionAnchors", "reachability", "joinedProjections", "wireAndDom",
+            "launchWitness", "documentDelivery", "beforeSnapshot", "afterSnapshot", "selectorSequence",
+            "physicalHandoff", "loanIdentity", "consumeLoan", "statusAuthority", "stageAuthority",
+            "stageAndSendClocks", "sendProposal", "absenceLocks", "releaseEvidence", "consumePublication",
+            "collection", "finalSettlement", "receiptInput", "healthyFollowup", "headReconciliation",
+            "publicationReconciliation", "installedIdentity", "syntheticOperands", "baselineCounts", "branch",
+        ))
+        self.assertEqual(len(result.outstanding), len(set(result.outstanding)))
+        self.assertLessEqual({
+            gap.obligation for world in result.worlds for segment in world.segments for gap in segment.gaps
+        }, set(result.outstanding))
+        gates = (
+            "independentCensusReview", "remainingCaseLedgers", "crossFamilyRefinement",
+            "nativeCeremonyHooksAndFixtures", "operationalMutationsAndFirstDivergences",
+            "bindingExhaustiveVeilNoVerdict", "webSafeTimeout", "bindingTranslation",
+            "proofClosureAndAudits", "accountBoundsAndGuards", "accountPort", "accountAuth",
+            "nativeVectors", "formalSimulations", "exhaustiveVerification", "rustFirstNamedRefutations",
+            "disabledAttempts", "independentAFixtureLaunchLedgerAndReplay", "currentTypedReplayFromInit",
+            "nativeJoins", "packedJavaScriptCoreV", "offlineHeadlessV", "assetReproduction",
+            "relocatedInstallation", "exactInventories", "packageAndImporterChecks",
+            "fatalBadMemory", "addressSanitizer", "threadSanitizer", "safety",
+            "packageBoundaries", "checkModes", "migrationLedger", "defaultWebGate",
+            "releaseWebGate", "independentIntegrationReview", "finalIntegration",
+        )
+        self.assertEqual(result.outstanding[-len(gates):], gates)
+
+        record_types = {census.Open, census.World, census.Segment, census.Case, census.Use,
+                        census.Offer, census.Local, census.GapAt, census.Site, census.Span, census.Version}
+        seen = set()
+        checked_types = set()
+
+        def assert_immutable(value):
+            if id(value) in seen:
+                return
+            seen.add(id(value))
+            kind = type(value)
+            if kind in {str, int, type(None)}:
+                return
+            if kind is tuple:
+                for child in value:
+                    assert_immutable(child)
+                return
+            self.assertIn(kind, record_types)
+            self.assertFalse(hasattr(value, "__dict__"))
+            members = fields(value)
+            if kind not in checked_types:
+                with self.assertRaises(FrozenInstanceError):
+                    setattr(value, members[0].name, None)
+                checked_types.add(kind)
+            for member in members:
+                assert_immutable(getattr(value, member.name))
+
+        assert_immutable(result)
+        self.assertEqual(checked_types, record_types)
+        with self.assertRaises(TypeError):
+            result.worlds[0] = first
+
+        self.assertEqual(json.loads(output.getvalue()), {
+            "result": "Open", "worlds": 232, "idsByFamily": [1476, 4331, 4462, 850, 49094],
+            "local": 3900, "direct": 104, "expanded": 6764,
+            "firstLedger": {"path": "tests/browser_account/inventory/joins.json",
+                            "revision": "356139ad0b34d6d576c69df296697aaa40feac07"},
+            "outstanding": list(result.outstanding),
+        })
+
+    def test_public_inspection_fails_closed_on_exhaustion_at_publication(self):
+        blobs = _read_blobs(self.directory)
+        with patch.object(census, "Open", side_effect=MemoryError) as publish:
+            self.assertEqual(census.inspect(blobs), census.Invalid("exhausted"))
+            publish.assert_called_once()
+
+    def test_pristine_cli_reports_only_invalid_when_the_final_ledger_check_fails(self):
+        compare_negatives = census._ledger_negatives
+
+        def change_last_negative(cases, ledger, use):
+            negatives = ledger["negatives"]
+            altered = [*negatives[:-1], {**negatives[-1], "reason": "NoDivergence"}]
+            compare_negatives(cases, {**ledger, "negatives": altered}, use)
+
+        with (
+            patch.object(census, "_ledger_negatives", side_effect=change_last_negative),
+            patch.object(census, "Open", wraps=census.Open) as publish,
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(_pristine(self.directory), 1)
+            publish.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {
+            "result": "Invalid", "rule": "negative", "family": "ceremony_matrix",
+            "census": 1222, "position": 13, "field": None,
+        })
 
     def test_parent_inventory_rejects_compensating_ordered_id_edits(self):
         family = census._CEREMONY
@@ -2419,10 +2619,6 @@ if __name__ == "__main__":
         ], sort_keys=True))
         raise SystemExit(0)
     if args.pristine is not None:
-        result = census.inspect(_read_blobs(args.pristine))
-        print(json.dumps({"result": "Invalid", "rule": result.rule, "family": result.family,
-                          "census": result.census, "position": result.position, "field": result.field},
-                         sort_keys=True))
-        raise SystemExit(1)
+        raise SystemExit(_pristine(args.pristine))
     PinnedControls.directory = args.blobs
     unittest.main(argv=[__file__, *options])

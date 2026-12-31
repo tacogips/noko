@@ -2,7 +2,7 @@
 
 The coordinate and offer transcriptions come from join-plan.md and
 census-plan.md. Blob digests establish literal preservation only.
-The incomplete independent comparison cannot publish an Open result.
+Open describes the reviewed inventory and its outstanding obligations.
 """
 
 from collections import Counter
@@ -146,6 +146,17 @@ class Segment:
 class World:
     root: Case
     segments: tuple[Segment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Open:
+    worlds: tuple[World, ...]
+    idsByFamily: tuple[int, ...]
+    local: int
+    direct: int
+    expanded: int
+    firstLedger: Version
+    outstanding: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -4209,7 +4220,25 @@ def _worked_case_facts(cases, segment):
           "workedDeficits", _CEREMONY, _FIRST, use=use)
 
 
-def _compare_pinned(raw):
+# Gate IDs from census-plan.md (Later acceptance and controls) and join-plan.md.
+# sourcePinReview is separately retained from _GAPS. join-evidence.md cites
+# bcjoinfirst71.log, an incoming coordinator log without a pinned Git blob.
+_OPEN_GATES = (
+    "independentCensusReview", "remainingCaseLedgers", "crossFamilyRefinement",
+    "nativeCeremonyHooksAndFixtures", "operationalMutationsAndFirstDivergences",
+    "bindingExhaustiveVeilNoVerdict", "webSafeTimeout", "bindingTranslation",
+    "proofClosureAndAudits", "accountBoundsAndGuards", "accountPort", "accountAuth",
+    "nativeVectors", "formalSimulations", "exhaustiveVerification", "rustFirstNamedRefutations",
+    "disabledAttempts", "independentAFixtureLaunchLedgerAndReplay", "currentTypedReplayFromInit",
+    "nativeJoins", "packedJavaScriptCoreV", "offlineHeadlessV", "assetReproduction",
+    "relocatedInstallation", "exactInventories", "packageAndImporterChecks",
+    "fatalBadMemory", "addressSanitizer", "threadSanitizer", "safety",
+    "packageBoundaries", "checkModes", "migrationLedger", "defaultWebGate",
+    "releaseWebGate", "independentIntegrationReview", "finalIntegration",
+)
+
+
+def _compare_pinned(raw) -> Open:
     cases = _decode(raw[_CASES])
     _canonical_cases(cases, raw[_CASES])
     ledger = _decode(raw[_JOINS])
@@ -4222,16 +4251,30 @@ def _compare_pinned(raw):
     layout = _decode_layout(raw[_MODEL_LAYOUT])
     _first_ledger(cases, ledger, spans, directed.tree, layout.tree, publication_index,
                   worlds[_FIRST - 1130].segments[-1])
+    # The segment records already own their immutable sites, uses, and gaps.
+    # Index obligation IDs in first-occurrence order without copying the worlds.
+    obligations = dict.fromkeys(gap[0] for gap in _GAPS)
+    obligations.update(dict.fromkeys(("syntheticOperands", "baselineCounts", "branch")))
+    local = direct = expanded = 0
+    for world in worlds:
+        local += len(world.segments[-1].steps)
+        direct += int(world.segments[-1].parent is not None)
+        for segment in world.segments:
+            expanded += len(segment.steps)
+            for gap in segment.gaps:
+                obligations.setdefault(gap.obligation)
+    obligations.update(dict.fromkeys(_OPEN_GATES))
+    return Open(worlds, tuple(size for _, size, _, _, _ in _FAMILIES),
+                local, direct, expanded, _JOINS, tuple(obligations))
 
 
-def inspect(blobs: Mapping[Version, bytes]) -> Invalid:
-    """Check supplied pinned blobs. The remaining independent gates leave this increment closed."""
+def inspect(blobs: Mapping[Version, bytes]) -> Open | Invalid:
+    """Return the complete open census or a fixed diagnostic."""
     try:
-        _compare_pinned(_read_pins(blobs))
+        return _compare_pinned(_read_pins(blobs))
     except _Mismatch as failure:
         return failure.diagnostic
-    except (IndexError, KeyError, TypeError, ValueError, OverflowError, RecursionError, AttributeError):
-        return Invalid("schema")
     except MemoryError:
         return Invalid("exhausted")
-    return Invalid("independentComparisonIncomplete")
+    except Exception:
+        return Invalid("schema")
