@@ -174,8 +174,29 @@ private_store :: proc(buf: ^[posix.PATH_MAX + 1]byte) -> string {
 }
 
 @(private)
-host_probe :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
+Host_Gaps :: enum {None, Clock, Preparation}
+
+@(private)
+host_probe :: proc(c: Trace_Context, d: ^Driver, input: Input, gaps: ^Host_Gaps) -> bool {
 	if !host_variant_valid(input) {return failure(c, "inp.variant", "invalid host action %v", input)}
+	if gaps != nil {
+		switch input.variant {
+		case "foreign_run", "other_step", "budget_one":
+			args: Host_Argv
+			deadline: u64 = 1 if input.variant == "budget_one" else 2
+			_, _, ok := host_request(c, d, input, "/private/flowproof/unused", deadline, &args)
+			if !ok || !host_matched(c, d.state.observed) {return false}
+			// catalog_main issues a fresh valid ticket. Its outcome cannot
+			// observe the injected ticket or the private 1 ms boundary.
+			gaps^ = .Preparation
+			return true
+		}
+		if !run_host_fixture(c, d, input) || !host_matched(c, d.state.observed) {return false}
+		if input.variant == "exact" && input.sequence == 1 || input.variant == "long_mail_budget" {
+			gaps^ = .Clock
+		}
+		return true
+	}
 	if input.variant == "foreign_run" || input.variant == "other_step" {
 		return failure(c, "observed.preparation", "%s requires supplying a ticket to private native_prepare; the public host owns ticket generation", input.variant)
 	}
@@ -200,20 +221,49 @@ run_host_fixture :: proc(c: Trace_Context, d: ^Driver, input: Input, resume_cont
 }
 
 @(private)
+Host_Argv :: struct {
+	name, token: [128]byte,
+	deadline: [20]byte,
+	tail: [48]string,
+	items: [64]string,
+}
+
+// Request and grant borrow argv, including its fixed buffers, through catalog
+// execution. parse_probe retains its normalized projection in the driver.
+@(private)
+host_request :: proc(c: Trace_Context, d: ^Driver, input: Input, store: string, deadline: u64,
+                     args: ^Host_Argv) -> (rh.Request, rh.Native_Grant, bool) {
+	coord_token := fmt.bprintf(args.token[:], "%s/saved/%d", AUTHORITY, input.sequence)
+	deadline_text := fmt.bprintf(args.deadline[:], "%d", deadline)
+	n := copy(args.items[:], []string{"--store", store, "--run-id", "1", "--catalog-snapshot", coord_token, "--deadline-ms", deadline_text})
+	count := selector_args(input.saved, input.variant, &args.name, &args.tail)
+	n += copy(args.items[n:], args.tail[:count])
+	req, grant, ok := parse_probe(c, d, args.items[:n], "run")
+	if ok && d.state.observed.parseKind == "Ok" {
+		if !req.has_snapshot || req.snapshot != d.pinned.snapshot {
+			return {}, {}, failure(c, "fixture.snapshot", "parsed snapshot does not match the selected preview")
+		}
+		if req.deadline_ms != deadline {
+			return {}, {}, failure(c, "fixture.deadline", "parsed deadline %d does not match %d", req.deadline_ms, deadline)
+		}
+	}
+	return req, grant, ok
+}
+
+@(private)
+host_matched :: proc(c: Trace_Context, observed: Observation) -> bool {
+	if observed.parseKind != "Ok" {return failure(c, "observed.parseKind", "expected Ok, got %s", observed.parseKind)}
+	if observed.structural != "Matched" {return failure(c, "observed.structural", "expected Matched, got %s", observed.structural)}
+	return true
+}
+
+@(private)
 host_in_store :: proc(c: Trace_Context, d: ^Driver, input: Input, store: string, resume_control: bool) -> bool {
-	name: [128]byte
-	tail: [48]string
-	token: [128]byte
-	args: [64]string
+	args: Host_Argv
 	variant := input.variant
-	deadline := "5000"
-	if variant == "long_mail_budget" {deadline = "600002"}
-	coord_token := fmt.bprintf(token[:], "%s/saved/%d", AUTHORITY, input.sequence)
+	deadline: u64 = 600002 if variant == "long_mail_budget" else 5000
 	// Parse the request once before constructing the independently approved grant.
-	n := copy(args[:], []string{"--store", store, "--run-id", "1", "--catalog-snapshot", coord_token, "--deadline-ms", deadline})
-	count := selector_args(input.saved, variant, &name, &tail)
-	n += copy(args[n:], tail[:count])
-	req, parsed_grant, ok := parse_probe(c, d, args[:n], "run")
+	req, parsed_grant, ok := host_request(c, d, input, store, deadline, &args)
 	if !ok {return false}
 	out := &d.state.observed
 	if out.parseKind != "Ok" || out.structural != "Matched" {return true}

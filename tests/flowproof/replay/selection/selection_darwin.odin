@@ -2,6 +2,7 @@ package selection
 
 import "core:crypto/sha2"
 import "core:fmt"
+import "core:reflect"
 import fp "../../../../odin/flowplan"
 import ph "../../../../odin/planhost"
 import rh "../../../../odin/runhost"
@@ -218,7 +219,7 @@ mail_equal :: proc(view: fp.Native_View, mail: fp.Gmail_View) -> bool {
 empty_observation :: proc() -> Observation {return {grant = {arm = "None"}}}
 
 @(private)
-apply :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
+apply :: proc(c: Trace_Context, d: ^Driver, input: Input, gaps: ^Host_Gaps = nil) -> bool {
 	prior := d.state
 	d.state.inp = input
 	d.state.observed = empty_observation()
@@ -253,7 +254,7 @@ apply :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
 		switch input.op {
 		case "selector": if !selector_probe(c, d, input) {return false}
 		case "guard": if !guard_probe(c, d, input) {return false}
-		case "host": if !host_probe(c, d, input) {return false}
+		case "host": if !host_probe(c, d, input, gaps) {return false}
 		}
 		d.state.draftBeforeSend = prior.draftBeforeSend && prior.inp.op == "select" &&
 			input.op == "selector" && input.saved == SEND && input.selector == DRAFT && input.variant == "exact"
@@ -266,6 +267,69 @@ apply :: proc(c: Trace_Context, d: ^Driver, input: Input) -> bool {
 		return failure(c, "inp.op", "unexpected action %q", input.op)
 	}
 	return true
+}
+
+@(private)
+apply_paired :: proc(c: Trace_Context, d: ^Driver, input: Input, actual: State) -> bool {
+	gaps: Host_Gaps
+	if !apply(c, d, input, &gaps) {return false}
+	out := &d.state.observed
+	private_obs := actual.observed
+
+	// Compare all overlap before supplying any private-only field. Start
+	// from private actual and mask only the fields this public action cannot
+	// measure, using the initialized public values for those positions.
+	overlap := actual
+	if gaps == .Preparation {
+		overlap.observed.binding = out.binding
+		overlap.observed.preparation = out.preparation
+		overlap.observed.workerEntries = out.workerEntries
+	}
+	if gaps != .None {
+		overlap.observed.remainingMs = out.remainingMs
+		overlap.observed.budgetMs = out.budgetMs
+		overlap.observed.anchoredBeforeSample = out.anchoredBeforeSample
+	}
+	if d.state != overlap && !compare_actual(c, "", d.state, overlap) {return false}
+
+	if gaps == .Preparation {
+		if private_obs.workerEntries != 0 {
+			return failure(c, "observed.workerEntries", "private refusal entered %d workers", private_obs.workerEntries)
+		}
+		out.binding = private_obs.binding
+		out.preparation = private_obs.preparation
+		out.workerEntries = private_obs.workerEntries
+	}
+	if gaps != .None {
+		out.remainingMs = private_obs.remainingMs
+		out.budgetMs = private_obs.budgetMs
+		out.anchoredBeforeSample = private_obs.anchoredBeforeSample
+	}
+	return d.state == actual || compare_actual(c, "", d.state, actual)
+}
+
+// Both sides are typed and have the same schema. Recurse in declaration
+// order to identify the first field where public and private actual disagree.
+@(private)
+compare_actual :: proc(c: Trace_Context, path: string, public, private_actual: any) -> bool {
+	switch left in public {
+	case string:
+		if left == private_actual.(string) {return true}
+	case bool:
+		if left == private_actual.(bool) {return true}
+	case int:
+		if left == private_actual.(int) {return true}
+	case:
+		for i in 0..<reflect.struct_field_count(public.id) {
+			field := reflect.struct_field_at(public.id, i)
+			buf: [256]byte
+			name := field.name if path == "" else fmt.bprintf(buf[:], "%s.%s", path, field.name)
+			if !compare_actual(c, name, reflect.struct_field_value(public, field),
+				reflect.struct_field_value(private_actual, field)) {return false}
+		}
+		return true
+	}
+	return failure(c, path, "public observed %v, private observed %v", public, private_actual)
 }
 
 @(private)

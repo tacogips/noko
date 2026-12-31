@@ -81,16 +81,20 @@ failure :: proc(c: Trace_Context, field, format: string, args: ..any) -> bool {
 // The caller owns the trace file. The decoder, fixtures and all borrows are
 // confined to the call. Each trace begins with a fresh, empty driver.
 check_trace :: proc(path: string, a: mem.Allocator) -> bool {
-	c := Trace_Context{path, -1, a}
-	file, open_err := os.open(path, {.Read, .Non_Blocking})
+	return check_trace_file(Trace_Context{path, -1, a}, nil)
+}
+
+@(private)
+check_trace_file :: proc(c: Trace_Context, pair: ^Paired_Trace) -> bool {
+	file, open_err := os.open(c.path, {.Read, .Non_Blocking})
 	if open_err != nil {return failure(c, "file", "%v", open_err)}
-	ok := check_file(c, file)
+	ok := check_file(c, file, pair)
 	if close_err := os.close(file); close_err != nil {return failure(c, "file.close", "%v", close_err)}
 	return ok
 }
 
 @(private)
-check_file :: proc(c: Trace_Context, file: ^os.File) -> bool {
+check_file :: proc(c: Trace_Context, file: ^os.File, pair: ^Paired_Trace) -> bool {
 	info, stat_err := os.fstat(file, c.a)
 	if stat_err != nil {return failure(c, "file", "%v", stat_err)}
 	defer os.file_info_delete(info, c.a)
@@ -105,18 +109,20 @@ check_file :: proc(c: Trace_Context, file: ^os.File) -> bool {
 	extra: [1]byte
 	extra_n, extra_err := os.read(file, extra[:])
 	if extra_n != 0 || extra_err != .EOF {return failure(c, "file", "changed length or trailing read failed: %v", extra_err)}
-	return check_bytes(c, data)
+	return check_bytes(c, data, pair)
 }
 
 @(private)
-check_bytes :: proc(c: Trace_Context, data: []byte) -> bool {
+check_bytes :: proc(c: Trace_Context, data: []byte, pair: ^Paired_Trace = nil) -> bool {
 	if len(data) > MAX_TRACE_BYTES || !utf8.valid_string(string(data)) || strings.index_byte(string(data), 0) >= 0 {
 		return failure(c, "file", "invalid JSON bytes")
 	}
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, c.a, c.a)
 	defer mem.dynamic_arena_destroy(&arena)
-	value, parse_err := json.parse(data, .JSON, true, mem.dynamic_arena_allocator(&arena))
+	a := mem.dynamic_arena_allocator(&arena)
+	if pair != nil && !pair_header(c, pair, data, a) {return false}
+	value, parse_err := json.parse(data, .JSON, true, a)
 	if parse_err != nil {return failure(c, "JSON", "%v", parse_err)}
 
 	doc, doc_ok := value.(json.Object)
@@ -147,6 +153,8 @@ check_bytes :: proc(c: Trace_Context, data: []byte) -> bool {
 	rows, rows_ok := doc["states"].(json.Array)
 	if !rows_ok || len(rows) == 0 || len(rows) > MAX_STATES {return failure(c, "states", "invalid state count")}
 
+	if pair != nil && len(rows) != pair.count {return failure(c, "states", "expected %d states, got %d", pair.count, len(rows))}
+
 	driver: Driver
 	defer fp.release(&driver.plan)
 	for entry, index in rows {
@@ -160,7 +168,13 @@ check_bytes :: proc(c: Trace_Context, data: []byte) -> bool {
 		}
 		input: Input
 		if !decode_record(row_ctx, "inp", row["inp"], any{&input, typeid_of(Input)}, true) {return false}
-		if !apply(row_ctx, &driver, input) {return false}
+		if pair == nil {
+			if !apply(row_ctx, &driver, input) {return false}
+		} else {
+			actual: State
+			if !pair_row(row_ctx, pair, input, &actual, a) ||
+			   !apply_paired(row_ctx, &driver, input, actual) {return false}
+		}
 		// The expected observations are read only after the action has run.
 		for i in 0..<len(seen) {
 			field := reflect.struct_field_at(State, i)
@@ -168,6 +182,10 @@ check_bytes :: proc(c: Trace_Context, data: []byte) -> bool {
 				return false
 			}
 		}
+		if pair != nil {pair.receipt.count += 1}
+	}
+	if pair != nil && len(pair.remaining) != 0 {
+		return failure(c, "pair", "trailing bytes after %d rows", pair.receipt.count)
 	}
 	return true
 }
@@ -177,9 +195,15 @@ itf_integer :: proc(value: json.Value) -> (int, bool) {
 	tag, tagged := value.(json.Object)
 	if !tagged {return 0, false}
 	digits, typed := tag["#bigint"].(json.String)
-	if !typed || len(tag) != 1 || len(digits) == 0 || len(digits) > 1 && digits[0] == '0' {return 0, false}
+	if !typed || len(tag) != 1 {return 0, false}
+	return nonnegative_integer(string(digits))
+}
+
+@(private)
+nonnegative_integer :: proc(digits: string) -> (int, bool) {
+	if len(digits) == 0 || len(digits) > 1 && digits[0] == '0' {return 0, false}
 	number := 0
-	for digit in transmute([]byte)string(digits) {
+	for digit in transmute([]byte)digits {
 		if digit < '0' || digit > '9' {return 0, false}
 		n := int(digit - '0')
 		if number > (max(int) - n) / 10 {return 0, false}
