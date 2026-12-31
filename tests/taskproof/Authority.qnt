@@ -245,12 +245,16 @@ module Authority {
   pure val rootSubstitutions = Set("attempt", "session", "evidence", "toVersion", "generation",
     "fence", "unreconciled", "not_latest", "not_applied", "machine", "successor")
   action humanDecision(binding: str): bool = {
-    val allowed = binding == "human"
+    // The original human decision was issued against needsDecision 3/2.
+    // Its expected version stays pinned across a completed rerun.
+    val matchesVersion = db.version == 3
+    val allowed = binding == "human" and matchesVersion
     all {host.mode == "human" and db.phase == "needsDecision",
       apply({ ...in0, op: "human_decision", binding: binding },
-        if (allowed) { ...db, phase: "scheduled", version: 4 } else db,
-        { ...host, humanAuthority: allowed },
-        if (allowed) response("Applied") else denied("Rerun_Required"))}
+        if (allowed) { ...db, phase: "scheduled", version: db.version + 1 } else db,
+        if (allowed) { ...host, humanAuthority: true } else host,
+        if (not(matchesVersion)) denied("Version_Conflict")
+        else if (allowed) response("Applied") else denied("Rerun_Required"))}
   }
   action humanStart(binding: str): bool = {
     val allowed = host.mode == "human" and host.humanAuthority and not(host.usedHuman) and
@@ -501,6 +505,12 @@ module Authority {
   run cross_run = init.then(configure("gate")).then(nominate(1)).then(humanStart("successor")).expect(not(noCross) and safe)
   run cross_reverse_run = init.then(configure("human")).then(humanDecision("human")).then(crossBoundary)
     .expect(reply.decision == "Grant" and host.entries == 0 and safe)
+  // Minimized seed 12345 counterexample. Reapplying the old decision
+  // must not rewind a completed rerun from version 6 to 4.
+  run stale_decision_run = init.then(configure("human")).then(humanDecision("human"))
+    .then(humanStart("human")).then(humanFinish).then(humanDecision("human"))
+    .expect(reply.refusal == "Version_Conflict" and db.phase == "needsDecision" and
+      db.version == 6 and db.fence == 4 and host.entries == 1 and db.humanResult == 1 and safe)
   run root_run = init.then(configure("human")).then(humanDecision("machine"))
     .expect(reply.refusal == "Rerun_Required").then(humanDecision("human"))
     .then(humanStart("attempt")).then(humanStart("session")).then(humanStart("evidence")).then(humanStart("toVersion"))
