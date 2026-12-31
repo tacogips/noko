@@ -1387,7 +1387,7 @@ module desktopimageapproval {
       .union(keysIf(st.lane == base and plusInitial(st.pc) != 0, Set(cleanAt(stayOffer))))
       .union(keysIf(openChannel(st) and noPending, Set(cleanAt(earlyTerminal))))
   }
-  pure def finalKeys(): Set[int] =
+  pure val finalKeys: Set[int] =
     1.to(23).fold(Set(), (soFar, cellIndex) => soFar.union(Set(
       cleanAt(finalOfferAt(cellIndex, finalPropose)), cleanAt(finalOfferAt(cellIndex, finalCommit)),
       cleanAt(finalOfferAt(cellIndex, finalConfirm)), cleanAt(finalOfferAt(cellIndex, finalInterrupt)),
@@ -1397,7 +1397,7 @@ module desktopimageapproval {
       at(finalOfferAt(cellIndex, finalCommit), crashed),
       at(finalOfferAt(cellIndex, finalConfirm), lostSample))))
   pure def finalKeysAt(st: Cursor): Set[int] =
-    finalKeys().union(Set(cleanAt(lateOffer), at(lateOffer, physicalOld), at(lateOffer, physicalNew),
+    finalKeys.union(Set(cleanAt(lateOffer), at(lateOffer, physicalOld), at(lateOffer, physicalNew),
       at(lateOffer, occupied), at(lateOffer, unknownOld), at(lateOffer, unknownNew),
       cleanAt(containOffer), at(containOffer, failedSample), at(containOffer, cleanupUnknown)))
       .union(keysIf(st.pc == abandoning,
@@ -1959,7 +1959,7 @@ module desktopimageapproval {
       cellArm(observed, cellLost, 0, 0, loss)
     else cellArm(refused, priorStage, 0, 0, keep)
 
-  pure def pointwiseLaw(): bool = all {
+  pure val pointwiseLaw: bool = all {
     0.to(6).forall(priorStage => 0.to(3).forall(phase => Set(clean, failedSample,
       ambiguousOld, ambiguousNew, lostSample, crashed, disconnected).forall(sampledCut => all {
       finalArm(false, priorStage, phase, sampledCut) == cellArm(refused, priorStage, 0, 0, keep),
@@ -1992,7 +1992,7 @@ module desktopimageapproval {
     val specified = expectedRow(audit, pick(edge.offer, edge.sample))
     specified.after == cursor and specified.event == edge
       and (if (edge.disposition == 8)
-        pointwiseLaw() and (not(isFinalOperation(edge.offer)) or (between(finalSlot(edge.offer), 1, 23)
+        pointwiseLaw and (not(isFinalOperation(edge.offer)) or (between(finalSlot(edge.offer), 1, 23)
           and between(finalPhase(edge.offer), 0, 3)))
         else true)
   }
