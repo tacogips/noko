@@ -82,10 +82,9 @@ def ingest(j, operation):
     j.peers[GMAIL].script = [response({"id": "Mnew", "threadId": "T", "labelIds": ["Label_A", "Label_B"]})]
     j.run(1, op + "@box", right, *approved, token=token)
     result = j.reopen(1, op + "@box", right, *approved)
-    target = BASE + "messages/" + operation + "?internalDateSource=dateHeader"
+    target = BASE + "messages/" + operation + "?internalDateSource=dateHeader&deleted=false"
     if operation == "import":
         target += "&neverMarkSpam=false&processForCalendar=true"
-    target += "&deleted=false"
     body = b'{"labelIds":["Label_A","Label_B"],"raw":"' + raw + b'","threadId":"T"}'
     j.wire(GMAIL, traffic, [("POST", target, body)])
     assert json.loads(result)["data"]["id"] == "Mnew"

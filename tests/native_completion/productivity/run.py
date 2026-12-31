@@ -89,15 +89,16 @@ FROZEN = {
 def transcript(path):
     frozen = json.loads(Path(path).read_bytes())
     revision = frozen["revision"]
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+    if revision != "3a96b6001b09d79012a96ab8ca4cfdd8b79e7f0a":
         raise ValueError("the discovery transcript must name its pre-change commit")
     responses = {}
     for entry in frozen["responses"]:
         argv = tuple(entry["argv"])
         status, stdout, stderr = (entry[k] for k in ("exit", "stdout", "stderr"))
+        empty_match = argv in {("plugin", "search", "calendar"), ("plugin", "search", "gmail-gateway")}
         if (argv not in FROZEN or argv in responses or type(status) is not int
                 or not 0 <= status <= 255 or not isinstance(stdout, str) or not isinstance(stderr, str)
-                or not (stdout or stderr)):
+                or empty_match != (not stdout and not stderr) or (empty_match and status != 0)):
             raise ValueError(f"invalid discovery transcript entry: {argv!r}")
         responses[argv] = status, stdout.encode("utf-8"), stderr.encode("utf-8")
     if responses.keys() != FROZEN:

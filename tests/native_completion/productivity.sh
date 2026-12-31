@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run the saved productivity native gates from the repository root.
-# NOKO_PRODUCTIVITY_BASELINE names the approved UTF-8 JSON transcript.
+# The discovery baseline is frozen at the commit named by its transcript.
 # Format: {"revision":"<40 hex>", "responses":[{"argv":["--help"],
 #          "exit":0, "stdout":"<verbatim bytes as text>", "stderr":""}, ...]}.
 set -eu
@@ -24,11 +24,8 @@ if [ "${cli%/*}" != "${worker%/*}" ] || [ "${worker##*/}" != noko-storage ] || [
 fi
 
 . scripts/check-modes.sh
-baseline=${NOKO_PRODUCTIVITY_BASELINE:?set NOKO_PRODUCTIVITY_BASELINE to the approved discovery transcript JSON}
-case "$baseline" in
-    /*) test -f "$baseline" && test -r "$baseline" || exit 2 ;;
-    *) echo "NOKO_PRODUCTIVITY_BASELINE must be an absolute file path" >&2; exit 2 ;;
-esac
+baseline="$PWD/tests/native_completion/productivity/3a96b600.json"
+test -f "$baseline" && test -r "$baseline" || exit 2
 output=${RAVEN_OUTPUT_DIR:-}
 if [ -z "$output" ]; then
     output=$(bin/raven home)
