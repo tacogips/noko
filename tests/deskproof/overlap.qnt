@@ -83,9 +83,9 @@ module overlap {
         .with("nextId", c.nextId + 1)) else c,
       last' = ev("Run", input, if (useFrozen) 1 else 0, c, decision, false),
       frozen' = frozen,
-      fullSeen' = fullSeen or (decision == "Busy" and c.rows.length() == 3
+      fullSeen' = (fullSeen or (decision == "Busy" and c.rows.length() == 3
         and c.rows[0].plan == 1 and c.rows[1].plan == 1 and c.rows[2].plan == 2
-        and c.rows.select(r => r.phase != "Running").length() == 0),
+        and c.rows.select(r => r.phase != "Running").length() == 0)),
       raceSeen' = raceSeen,
     }
   }
@@ -102,8 +102,8 @@ module overlap {
       c' = if (decision == "Select") c.with("selected", selection).with("selectedRev", c.row) else c,
       last' = ev("Reload", selection, 0, c, decision, false),
       frozen' = frozen, fullSeen' = fullSeen,
-      raceSeen' = raceSeen or (decision == "Busy" and last.op == "Run" and last.arg == 1
-        and last.reason == "Stale" and c.rows.length() == 1 and c.rows[0].id == frozen),
+      raceSeen' = (raceSeen or (decision == "Busy" and last.op == "Run" and last.arg == 1
+        and last.reason == "Stale" and c.rows.length() == 1 and c.rows[0].id == frozen)),
     }
   }
 

@@ -75,7 +75,7 @@ theorem meter_rows (rows : List Cost) : meter rows = clipped (rawMeter rows) := 
       · have uncovered : later c.id cs = false := by
           cases h : later c.id cs <;> simp_all
         simp [meter, nonempty, uncovered, finalRows, rawMeter, sound_cons, rawRows, ih,
-          clipped, plus, raw, cap_add, Bool.and_left_comm, Bool.and_assoc, Bool.and_comm]
+          clipped, plus, raw, cap_add, Bool.and_left_comm, Bool.and_comm]
 
 inductive OutcomeStatus where
   | completed | failed | cancelled | suspended | unavailable

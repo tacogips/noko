@@ -190,10 +190,10 @@ module History {
   }
   action appendRow: bool = {
     val n = rows.length()
-    if (phase == "append" and n < source(fixture).length()) {
-      val j = source(fixture).nth(n)
-      apply({ ...initialInput, op: "append", row: j }, fixture, rows.append(j), phase, result, durable, baseline)
-    } else false
+    all { phase == "append", n < source(fixture).length(),
+      { val j = source(fixture).nth(n)
+        apply({ ...initialInput, op: "append", row: j }, fixture, rows.append(j), phase, result, durable, baseline) }
+    }
   }
   action assessRows: bool = all {
     phase == "append", rows == source(fixture),
