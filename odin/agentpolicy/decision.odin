@@ -23,6 +23,15 @@ Decision_Source :: struct {
  cleanup_ctx: rawptr,
  cleanup: proc(rawptr) -> bool,
 }
+
+// The trusted host keeps reader_identity stable through settlement. Policy
+// compares this opaque identity and never dereferences it or reads credentials.
+Public_Decision_Authority :: struct {
+ consent: bool,
+ credential_source_id, generation: u64,
+ reader_identity: rawptr,
+}
+
 Decision_Binding :: struct {
  destination: Decision_Destination,
  ticket: Ticket,
@@ -31,6 +40,7 @@ Decision_Binding :: struct {
  control: ^Control,
  source: ^Decision_Source,
  digest: [32]u8,
+ public_authority: Public_Decision_Authority,
 }
 Decision_Request :: struct {
  binding: Decision_Binding,
@@ -106,6 +116,7 @@ decision_permits :: proc(p: Decision_Permission, r: Decision_Request, limits: Li
         issued.start_ms == requested.start_ms && issued.expiry_ms == requested.expiry_ms &&
         issued.control == requested.control && issued.source == requested.source &&
         issued.digest == requested.digest &&
+        issued.public_authority == requested.public_authority &&
         p.exact_size == r.size &&
         p.operations == {.Decision} && valid_limits(p.ceilings) && within(limits, p.ceilings)
 }
@@ -113,11 +124,20 @@ decision_permits :: proc(p: Decision_Permission, r: Decision_Request, limits: Li
 decision_model_valid :: proc(model: string) -> bool { return valid_model(model) }
 
 resolve_decision :: proc(r: Decision_Request, p: Decision_Policy, l: Decision_Launcher, w: Decision_Workspace, limits: Limits) -> (Decision_Route, Decision_Reason) {
+ return resolve_decision_bound(r, p, l, w, limits, .Loopback, {})
+}
+
+resolve_public_decision :: proc(r: Decision_Request, p: Decision_Policy, l: Decision_Launcher, w: Decision_Workspace, limits: Limits, authority: Public_Decision_Authority) -> (Decision_Route, Decision_Reason) {
+ return resolve_decision_bound(r, p, l, w, limits, .Public, authority)
+}
+
+@(private)
+resolve_decision_bound :: proc(r: Decision_Request, p: Decision_Policy, l: Decision_Launcher, w: Decision_Workspace, limits: Limits, mode: Decision_Mode, authority: Public_Decision_Authority) -> (Decision_Route, Decision_Reason) {
  b := r.binding
  d := b.destination
  if d.engine != .OpenRouter && d.engine != .TypeSafe { return {}, .Unknown_Provider }
  path, suffix := decision_paths(d.engine, d.operation)
- if suffix == "" || d.mode != .Loopback || d.family > .TypeSafeJev ||
+ if suffix == "" || d.mode != mode || d.family > .TypeSafeJev ||
     (d.family != .Other && (d.engine != .OpenRouter || d.operation != .Decisions)) {
   return {}, .Unsupported
  }
@@ -132,6 +152,15 @@ resolve_decision :: proc(r: Decision_Request, p: Decision_Policy, l: Decision_La
     d.target[:len(d.base)] != d.base || d.target[len(d.base):] != suffix {
   return {}, .Invalid
  }
+ if mode == .Public {
+  base := "https://openrouter.ai/api" if d.engine == .OpenRouter else "https://api.typesafe.ai/v1"
+  if d.base != base || limits.deadline_ms > 60000 { return {}, .Invalid }
+  if !authority.consent || authority.credential_source_id == 0 || authority.reader_identity == nil ||
+     authority.generation != b.ticket.attempt.generation {
+   return {}, .Denied
+  }
+ }
+ if b.public_authority != authority { return {}, .Denied }
  if !p.consent || p.revision == 0 || l.id == 0 || l.revision == 0 || w.revision == 0 ||
     p.launcher_id != l.id || p.launcher_revision != l.revision || p.workspace_revision != w.revision ||
     w.launcher_id != l.id || w.id != b.workspace_id ||

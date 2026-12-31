@@ -31,6 +31,7 @@ Decision_Grant :: struct {
  state: Grant_State,
  issuer: ^Decision_Grant,
  route: Decision_Route,
+ public_authority: Public_Decision_Authority,
 }
 Decision_Run :: struct {
  phase: Phase,
@@ -45,20 +46,33 @@ Decision_Run :: struct {
 
 // Single writer, stable addresses, immutable borrowed strings through finish.
 decision_issue :: proc(g: ^Decision_Grant, route: Decision_Route) -> Grant_Result {
+ return decision_issue_bound(g, route, .Loopback, {})
+}
+
+decision_issue_public :: proc(g: ^Decision_Grant, route: Decision_Route, authority: Public_Decision_Authority) -> Grant_Result {
+ return decision_issue_bound(g, route, .Public, authority)
+}
+
+@(private)
+decision_issue_bound :: proc(g: ^Decision_Grant, route: Decision_Route, mode: Decision_Mode, authority: Public_Decision_Authority) -> Grant_Result {
  if g == nil { return .Invalid }
  if g.state != .Invalid { return .Duplicate }
- checked, reason := resolve_decision(route.request, route.policy, route.launcher, route.workspace, route.limits)
+ checked, reason := resolve_decision_bound(route.request, route.policy, route.launcher, route.workspace, route.limits, mode, authority)
  if reason != .None { return .Invalid }
  b := checked.request.binding
  if b.control.ticket != b.ticket { return .Stale }
- g^ = {state = .Fresh, issuer = g, route = checked}
+ g^ = {state = .Fresh, issuer = g, route = checked, public_authority = authority}
  return .Ok
 }
 
 decision_begin :: proc(g: ^Decision_Grant, run: ^Decision_Run, route: Decision_Route) -> Grant_Result {
  if g == nil || run == nil || g.issuer != g { return .Invalid }
  if g.state != .Fresh || run.phase != .Idle { return .Duplicate }
- checked, reason := resolve_decision(route.request, route.policy, route.launcher, route.workspace, route.limits)
+ // The issuer's seal selects the resolver even if the candidate claims a
+ // different mode. Loopback issuance always leaves the seal zero.
+ authority := g.public_authority
+ mode := .Loopback if authority == (Public_Decision_Authority{}) else Decision_Mode.Public
+ checked, reason := resolve_decision_bound(route.request, route.policy, route.launcher, route.workspace, route.limits, mode, authority)
  if reason != .None || checked != g.route { return .Stale }
  b := checked.request.binding
  if b.control.ticket != b.ticket { return .Stale }
@@ -152,5 +166,6 @@ decision_finish :: proc(run: ^Decision_Run, g: ^Decision_Grant, ticket: Ticket, 
  g.state = .Spent
  g.issuer = nil
  g.route = {}
+ g.public_authority = {}
  return true
 }
