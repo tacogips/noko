@@ -44,6 +44,7 @@ read_single_phase :: proc(ctx: ^Context, preview: ^Record) -> (Single_Phase, boo
 	}
 	if resolution_state == .Verified &&
 	   (!matches_child(&claim, &resolution, claim.tag) || resolution.evidence == {} ||
+	    correlation(&resolution) != correlation(&claim) ||
 	    (receipt_state != .Missing && receipt.category != .Unknown) ||
 	    (resolution.category != .Complete && resolution.category != .Unsent)) {return {}, false}
 
@@ -83,7 +84,7 @@ inspect_upload_locked :: proc(ctx: ^Context, auth: Authorization, user: rawptr,
 	if state != .Verified || preview.id != auth.intent || !belongs(&preview, auth.access) {return false}
 	phase, intact := read_single_phase(ctx, &preview)
 	if !intact || !unresolved_claim(&phase) || phase.claim.correlation_len == 0 {return false}
-	auth.phase, auth.launch, auth.wire = 1, phase.claim.launch, phase.claim.wire
+	auth.phase = 1
 	if !allowed(ctx, auth) ||
 	   !inspect(user, attempt_of(&phase.claim), correlation(&phase.claim), allocator) {return false}
 	current, consistent := read_single_phase(ctx, &preview)

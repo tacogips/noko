@@ -290,7 +290,8 @@ attempt_decode :: proc(encoded: []u8) -> (Attempt, bool) {
 		n: u64le
 		copy((cast(^[8]u8)&n)[:], encoded[at:at+8])
 		if n != u64le(len(field)) {return {}, false}
-		at += 8 + copy(field, encoded[at+8:at+8+len(field)])
+		at += 8
+		at += copy(field, encoded[at:at+len(field)])
 	}
 	if string(domain[:]) != ATTEMPT_DOMAIN || family > u64le(Family.Meta_Marketing) ||
 	   operation > u64le(max(u16)) || ordinal > MAX_PHASES {return {}, false}

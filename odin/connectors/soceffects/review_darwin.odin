@@ -52,8 +52,8 @@ review_locked :: proc(ctx: ^Context, auth: Authorization, proof: Proof_Source) -
 	if !allowed(ctx, auth) || !proof.bind(proof.user, original, preview.id, preview.plan, preview.previous) ||
 	   !allowed(ctx, auth) {return denied}
 	anchored, trusted := check_review_chain(ctx, &preview, &phase)
-	if !trusted {return unknown}
 	if !allowed(ctx, auth) {return denied}
+	if !trusted {return unknown}
 
 	if !unresolved_claim(&phase) {return review_result(&preview, &phase)}
 
@@ -81,16 +81,16 @@ review_locked :: proc(ctx: ^Context, auth: Authorization, proof: Proof_Source) -
 	if !allowed(ctx, auth) {return denied}
 	if anchored == {} && !anchor(ctx, .Reconcile, &record) {return unknown}
 	verified, proven := check_review_chain(ctx, &preview, &phase)
-	if !proven || verified != record.tag {return unknown}
 	if !allowed(ctx, auth) {return denied}
+	if !proven || verified != record.tag {return unknown}
 	if record_create(ctx, record_leaf(auth.intent, .Resolution, 1), &record) != .Durable {return unknown}
 
 	phase.resolution = record
 	reopened, complete := read_single_phase(ctx, &preview)
 	if !complete || reopened != phase || !same_preview(ctx, &preview) {return unknown}
 	_, durable := check_review_chain(ctx, &preview, &reopened)
-	if !durable {return unknown}
 	if !allowed(ctx, auth) {return denied}
+	if !durable {return unknown}
 	return review_result(&preview, &reopened)
 }
 
