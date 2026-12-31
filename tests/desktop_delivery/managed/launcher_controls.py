@@ -10,6 +10,7 @@ from pathlib import Path
 import shlex
 import shutil
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "odin/cmd/noko-desktop-delivery"))
 import offline_launcher as launcher
+from launcher_session import bundle_roles
 
 REVIEW = "ab" * 32
 
@@ -145,34 +147,43 @@ def refused(operation, *args):
     raise AssertionError("operation unexpectedly reached authority")
 
 
-def write_record(run, generation, source):
-    app = source.read_bytes()
-    cli = b"fixture sibling bytes " + bytes([generation])
-    members = (
+def field(raw):
+    return struct.pack(">I", len(raw)) + raw
+
+
+def digest(raw):
+    return hashlib.sha256(raw).digest()
+
+
+def fixture_members(app, generation):
+    return (
         (b"Contents", 1, 0, 0o755, b""),
         (b"Contents/Info.plist", 3, 0, 0o644, b"fixture plist"),
         (b"Contents/MacOS", 1, 0, 0o755, b""),
-        (b"Contents/MacOS/noko", 2, 1, 0o755, cli),
+        (b"Contents/MacOS/noko", 2, 1, 0o755, b"fixture sibling bytes " + bytes([generation])),
         (b"Contents/MacOS/noko-app", 2, 0, 0o755, app),
         (b"Contents/MacOS/noko-storage", 2, 2, 0o755, b"fixture storage"),
         (b"Contents/Resources", 1, 0, 0o755, b""),
         (b"Contents/Resources/NokoAppIcon.icns", 4, 0, 0o644, b"fixture icon"),
     )
 
-    def field(raw):
-        return struct.pack(">I", len(raw)) + raw
 
-    def digest(raw):
-        return hashlib.sha256(raw).digest()
+def member_record(name, kind, role, mode, data, *, facts=">IIIQ"):
+    return field(name) + struct.pack(facts, kind, role, mode, len(data)) + (
+        digest(data) if data else bytes(32))
 
-    records = b"".join(field(name) + struct.pack(">BBHQ", kind, role, mode, len(data)) +
-                       (digest(data) if data else bytes(32))
-                       for name, kind, role, mode, data in members)
-    tree = struct.pack(">I", len(members)) + records
-    record = (field(b"noko.desktop.bundle.v1") + digest(b"build") + field(b"1.0.0") +
-              struct.pack(">Q", generation) + tree + digest(field(b"noko.desktop.tree.v1") + tree))
-    gen = bytes([generation]).hex() * 16
-    stage = run.path / "workspace" / ("stage-" + gen)
+
+def tree_record(tree):
+    return tree + digest(field(b"noko-desktop-tree/v1") + tree)
+
+
+def write_record(run, generation, source):
+    members = fixture_members(source.read_bytes(), generation)
+    gen = bytes([generation]) * 16
+    tree = struct.pack(">I", len(members)) + b"".join(member_record(*member) for member in members)
+    record = (field(b"noko-desktop-bundle/v1") + gen + digest(b"build") + field(b"1.0.0") +
+              struct.pack(">Q", generation) + tree_record(tree))
+    stage = run.path / "workspace" / ("stage-" + gen.hex())
     stage.mkdir(mode=0o700)
     sidecar = stage / "bundle.record"
     sidecar.write_bytes(record)
@@ -187,7 +198,84 @@ def write_record(run, generation, source):
             path.write_bytes(data)
         path.chmod(mode)
     bundle.chmod(0o755)
-    return gen + ":" + digest(record).hex(), bundle
+    return gen.hex() + ":" + digest(record).hex(), bundle
+
+
+def legacy_tree(members):
+    return struct.pack(">I", len(members)) + b"".join(
+        member_record(*member, facts=">BBHQ") for member in members)
+
+
+def legacy_record(members):
+    tree = legacy_tree(members)
+    return (field(b"noko.desktop.bundle.v1") + digest(b"build") + field(b"1.0.0") +
+            struct.pack(">Q", 1) + tree + digest(field(b"noko.desktop.tree.v1") + tree))
+
+
+def bundle_record_controls(run, peer):
+    pin, bundle = write_record(run, 1, peer)
+    record = (bundle.parent / "bundle.record").read_bytes()
+    gen = bytes.fromhex(pin.split(":")[0])
+    members = fixture_members(peer.read_bytes(), 1)
+    expected_roles = {
+        role: (len(data), digest(data)) for _, kind, role, _, data in members if kind == 2
+    }
+    assert bundle_roles(record, pin) == expected_roles
+    header = field(b"noko-desktop-bundle/v1") + gen
+    version_start = len(header) + 32
+    version_end = version_start + len(field(b"1.0.0"))
+    tree_start = version_end + 8
+    tree = record[tree_start:-32]
+    member_bytes = [member_record(*member) for member in members]
+
+    def change_member(index, offset, value):
+        entries = member_bytes.copy()
+        entry = entries[index]
+        at = len(field(members[index][0])) + offset
+        entries[index] = entry[:at] + value + entry[at + len(value):]
+        return record[:tree_start] + tree_record(tree[:4] + b"".join(entries))
+
+    valid_version = field(b"1.2.3-rc.0+001")
+    qualified = record[:version_start] + valid_version + record[version_end:]
+    assert bundle_roles(qualified, gen.hex() + ":" + digest(qualified).hex()) == expected_roles
+    variants = {
+        "legacy format": legacy_record(members),
+        "missing generation": record[:len(header) - 16] + record[len(header):],
+        "wrong generation": record[:len(header) - 16] + bytes([2]) * 16 + record[len(header):],
+        "zero generation": record[:len(header) - 16] + bytes(16) + record[len(header):],
+        "compact member fields": record[:tree_start] + tree_record(legacy_tree(members)),
+        "zero build digest": header + bytes(32) + record[version_start:],
+        "zero build number": record[:version_end] + bytes(8) + record[tree_start:],
+        "wrong member count": record[:tree_start] + tree_record(struct.pack(">I", 7) + tree[4:]),
+        "reordered members": record[:tree_start] + tree_record(
+            tree[:4] + member_bytes[1] + member_bytes[0] + b"".join(member_bytes[2:])),
+        "wrong kind": change_member(3, 0, struct.pack(">I", 3)),
+        "wrong role": change_member(3, 4, struct.pack(">I", 0)),
+        "mode with extra bits": change_member(3, 8, struct.pack(">I", 0o4755)),
+        "directory length": change_member(0, 12, struct.pack(">Q", 1)),
+        "directory digest": change_member(0, 20, digest(b"directory")),
+        "empty app length": change_member(4, 12, bytes(8)),
+        "oversized storage length": change_member(5, 12, struct.pack(">Q", 512 * 1024 * 1024 + 1)),
+        "oversized plist length": change_member(1, 12, struct.pack(">Q", 256 * 1024 + 1)),
+        "oversized icon length": change_member(7, 12, struct.pack(">Q", 16 * 1024 * 1024 + 1)),
+        "zero file digest": change_member(7, 20, bytes(32)),
+        "wrong tree digest": record[:-32] + digest(field(b"noko.desktop.tree.v1") + tree),
+        "zero tree digest": record[:-32] + bytes(32),
+        "truncated digest": record[:-1],
+        "trailing byte": record + b"\0",
+        "oversized record": record.ljust(256 * 1024 + 1, b"\0"),
+    }
+    for version in (b"", b"1.00.0", b"1.2.3-00", b"1.2.3+bad\0", b"1.2.3+" + b"x" * 123):
+        variants[f"invalid version {version!r}"] = record[:version_start] + field(version) + record[version_end:]
+    for label, changed in variants.items():
+        # Re-pin each malformed record so the outer digest alone cannot reject it.
+        try:
+            bundle_roles(changed, gen.hex() + ":" + digest(changed).hex())
+        except ValueError:
+            continue
+        raise AssertionError("accepted " + label)
+    refused(bundle_roles, qualified, pin)
+    print(f"Passed {len(variants) + 1} bundle record refusal controls", flush=True)
 
 
 def install(run, old, pin, *, code=0):
@@ -345,9 +433,14 @@ def idle_fault(run, receipt, mode):
         original = home.with_name("prior home")
         home.rename(original)
         home.mkdir(mode=0o700)
-    elif mode == "sidecar":
+    elif mode in ("sidecar", "sidecar-mode", "sidecar-flags"):
         path = run.path / "workspace" / ("stage-" + receipt["current"][:32]) / "bundle.record"
-        path.unlink()
+        if mode == "sidecar":
+            path.unlink()
+        elif mode == "sidecar-mode":
+            path.chmod(0o644)
+        else:
+            os.chflags(path, stat.UF_NODUMP)
     elif mode == "mixed":
         cli = run.path / "install/Noko.app/Contents/MacOS/noko"
         cli.write_bytes(b"same role name, different generation")
@@ -363,6 +456,19 @@ def idle_fault(run, receipt, mode):
         if original is not None:
             home.rmdir()
             original.rename(home)
+
+
+def legacy_sidecar_refused(run, peer):
+    pin, bundle = write_record(run, 1, peer)
+    record = legacy_record(fixture_members(peer.read_bytes(), 1))
+    (bundle.parent / "bundle.record").write_bytes(record)
+    legacy_pin = pin.split(":")[0] + ":" + digest(record).hex()
+    receipt = install(run, output(request(run, ["status"])), legacy_pin)
+    shutil.copytree(bundle, run.path / "install/Noko.app")
+    scratch = set_peer(run, "clean")
+    assert launch(run, receipt) == {"status": "refused"}
+    assert not (scratch / "peer-exec").exists()
+    refused(launch, run, receipt)
 
 
 def supersession_and_recovery(run, first, peer, stage):
@@ -426,7 +532,15 @@ def main():
             with launcher.OfflineRun(fixture, base) as run:
                 receipt = setup(run, options.peer)
                 case(run, receipt)
-    print(f"Passed {len(cases) + 1} managed launcher cases", flush=True)
+        print(f"Passed {len(cases) + 1} managed launcher cases", flush=True)
+        with launcher.OfflineRun(fixture, base) as run:
+            bundle_record_controls(run, options.peer)
+        with launcher.OfflineRun(fixture, base) as run:
+            legacy_sidecar_refused(run, options.peer)
+        for mode in ("sidecar-mode", "sidecar-flags"):
+            with launcher.OfflineRun(fixture, base) as run:
+                idle_fault(run, setup(run, options.peer), mode)
+        print("Passed legacy sidecar, file mode and file flags launch refusals", flush=True)
 
 
 if __name__ == "__main__":

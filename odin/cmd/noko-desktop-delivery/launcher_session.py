@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 import hashlib
 import os
+import re
 import secrets
 import select
 import socket
@@ -23,6 +24,19 @@ MAX_PAYLOAD = 593
 DIRECTORY = stat.S_IFDIR | 0o755
 IMAGE = stat.S_IFREG | 0o755
 NODES = ("Noko.app", "Contents", "MacOS", "noko-app", "noko")
+# Wire contract of desktopdelivery/local/records_darwin.odin.
+BUNDLE_FORMAT = b"noko-desktop-bundle/v1"
+TREE_FORMAT = b"noko-desktop-tree/v1"
+TREE_PREFIX = struct.pack(">I", len(TREE_FORMAT)) + TREE_FORMAT
+MEMBER_FACTS = struct.Struct(">IIIQ32s")
+MAX_VERSION = 128
+MEMBER_LIMITS = {2: darwin.MAX_IMAGE, 3: MAX_RECORD, 4: 16 * 1024 * 1024}
+VERSION_NUMBER = rb"(?:0|[1-9][0-9]{0,8})"
+VERSION_IDENTIFIERS = rb"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+VERSION = re.compile(
+    rb"\.".join((VERSION_NUMBER,) * 3) +
+    rb"(?:-(" + VERSION_IDENTIFIERS + rb"))?(?:\+" + VERSION_IDENTIFIERS + rb")?"
+)
 LAYOUT = (
     (b"Contents", 1, 0, 0o755),
     (b"Contents/Info.plist", 3, 0, 0o644),
@@ -131,7 +145,10 @@ class Channel:
 
 def bundle_roles(record, pin):
     """Extract the exact ordered role evidence from a native-validated sidecar."""
-    if hashlib.sha256(record).digest() != pin_bytes(pin)[16:]:
+    selected = pin_bytes(pin)
+    if not 0 < len(record) <= MAX_RECORD:
+        raise ValueError("invalid bundle record size")
+    if hashlib.sha256(record).digest() != selected[16:]:
         raise ValueError("bundle record digest changed")
     at = 0
 
@@ -149,20 +166,40 @@ def bundle_roles(record, pin):
             raise ValueError("invalid bundle record field size")
         return take(size)
 
-    if field(22) != b"noko.desktop.bundle.v1" or not any(take(32)):
+    if field(32) != BUNDLE_FORMAT:
         raise ValueError("invalid bundle format")
-    field(128)
-    if not any(take(8)) or take(4) != b"\0\0\0\x08":
+    if take(16) != selected[:16]:
+        raise ValueError("bundle generation differs from selected pin")
+    if not any(take(32)):
+        raise ValueError("invalid bundle build digest")
+    version = VERSION.fullmatch(field(MAX_VERSION))
+    if version is None:
+        raise ValueError("invalid bundle version")
+    prerelease = version.group(1) or b""
+    if any(len(part) > 1 and part.startswith(b"0") and part.isdigit()
+           for part in prerelease.split(b".")):
+        raise ValueError("invalid bundle prerelease")
+    if not any(take(8)):
+        raise ValueError("invalid bundle build number")
+    tree_start = at
+    if int.from_bytes(take(4), "big") != len(LAYOUT):
         raise ValueError("invalid bundle inventory")
     roles = {}
     for leaf, kind, role, mode in LAYOUT:
         name = field(255)
-        facts = struct.unpack(">BBHQ32s", take(44))
-        if name != leaf or facts[:3] != (kind, role, mode):
+        actual_kind, actual_role, actual_mode, length, digest = MEMBER_FACTS.unpack(take(MEMBER_FACTS.size))
+        if (name, actual_kind, actual_role, actual_mode) != (leaf, kind, role, mode):
             raise ValueError("invalid bundle member")
+        if kind == 1:
+            if length or any(digest):
+                raise ValueError("invalid bundle directory facts")
+        elif not 0 < length <= MEMBER_LIMITS[kind] or not any(digest):
+            raise ValueError("invalid bundle file facts")
         if kind == 2:
-            roles[role] = facts[3:]
-    if not any(take(32)) or at != len(record):
+            roles[role] = (length, digest)
+    expected_tree = hashlib.sha256(TREE_PREFIX + record[tree_start:at]).digest()
+    tree_digest = take(32)
+    if not any(tree_digest) or tree_digest != expected_tree or at != len(record):
         raise ValueError("invalid bundle tail")
     return roles
 

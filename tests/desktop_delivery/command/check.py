@@ -21,6 +21,7 @@ import zlib
 REPO = Path(__file__).resolve().parents[3]
 COMMAND = REPO / "odin/cmd/noko-desktop-delivery"
 sys.path.insert(0, str(COMMAND))
+from launcher_session import bundle_roles  # noqa: E402
 from offline_launcher import OfflineRun  # noqa: E402
 
 ACTIONS = (
@@ -129,7 +130,14 @@ def stage(run, version, number, icon):
     assert plist["CFBundleIdentifier"] == "com.tacogips.noko.app"
     assert plist["LSMinimumSystemVersion"] == "14.0"
     assert not (app / "bundle.record").exists()
-    assert hashlib.sha256((box / "bundle.record").read_bytes()).hexdigest() == pin.split(":")[1]
+    record = (box / "bundle.record").read_bytes()
+    assert hashlib.sha256(record).hexdigest() == pin.split(":")[1]
+    # Feed the untouched native stage record and pin into the managed pre-exec decoder.
+    expected_roles = {}
+    for role, leaf in enumerate(("noko-app", "noko", "noko-storage")):
+        relative = "Contents/MacOS/" + leaf
+        expected_roles[role] = ((app / relative).stat().st_size, bytes.fromhex(members[relative][1]))
+    assert bundle_roles(record, pin) == expected_roles
     for leaf in ("noko", "noko-app", "noko-storage"):
         with (app / "Contents/MacOS" / leaf).open("rb") as image:
             assert struct.unpack("<III", image.read(12)) == (0xFEEDFACF, 0x0100000C, 0)
@@ -242,6 +250,7 @@ def full_run(run, setup):
         tree = case.tree()
         a, a_app, a_members = stage(run, "1.0.0", 1, icon)
         b, b_app, b_members = stage(run, "1.1.0", 2, icon)
+        print("Accepted two untouched native stage sidecars in the managed launcher decoder", flush=True)
         package(run, a)
         for pin, app, expected in ((a, a_app, a_members), (b, b_app, b_members)):
             unexpected = app / "Contents/extra"
