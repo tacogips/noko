@@ -26,6 +26,25 @@ decision_target_valid :: proc(d: policy.Decision_Destination) -> bool {
         d.target[:len(d.base)] == d.base && d.target[len(d.base):] == suffix
 }
 
+// Exact public rows. Keep the loopback validator separate.
+decision_public_target_valid :: proc(d: policy.Decision_Destination) -> bool {
+ if d.mode != .Public { return false }
+ switch d.engine {
+ case .OpenRouter:
+  if d.base != "https://openrouter.ai/api" { return false }
+  switch d.operation {
+  case .Decisions: return d.target == "https://openrouter.ai/api/alpha/decisions"
+  case .Extractions: return d.target == "https://openrouter.ai/api/alpha/extractions"
+  case .Invalid:
+  }
+ case .TypeSafe:
+  return d.operation == .Decisions && d.base == "https://api.typesafe.ai/v1" &&
+         d.target == "https://api.typesafe.ai/v1/systemone"
+ case .Unspecified:
+ }
+ return false
+}
+
 @(private)
 Decision_Schema :: struct {
  root, entries: wire.Json,
