@@ -191,6 +191,7 @@ open_session :: proc(s: ^Session, args: []string) -> dd.Error {
 	s.root, err = local.root_open(INSTALL_FD, ticket.install_root, &s.workspace)
 	if err != .None do return err
 	if !session_current(s) do return .Authority
+	if err = local.workspace_bind_stage_metadata(&s.workspace, &s.run); err != .None do return err
 
 	r := s.request
 	if r.verb == .Build {

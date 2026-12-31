@@ -24,7 +24,12 @@ Install_Adapter :: struct {
 	consume: proc(rawptr, dd.Grant) -> dd.Error,
 	profile_compatible: proc(rawptr, dd.Bundle_Pin, dd.Bundle_Pin) -> bool,
 	cancelled: proc(rawptr) -> bool,
+	// Optional synchronous observer of exclusively created empty nodes.
+	// The descriptor is borrowed and is revalidated after the observer returns.
+	created: proc(rawptr, Install_Creation, posix.FD),
 }
+
+Install_Creation :: enum { Control, Pending, Candidate, Member }
 
 // Call from trusted launcher composition after opening the pinned owners.
 installer_bind :: proc(root: ^Root, adapter: Install_Adapter) -> dd.Error {
@@ -48,8 +53,6 @@ foreign install_libc {
 	install_errno :: proc() -> ^i32 ---
 	@(private, link_name = "clock_gettime_nsec_np")
 	install_clock :: proc(clock: i32) -> u64 ---
-	@(private, link_name = "flistxattr")
-	install_xattrs :: proc(fd: i32, buffer: rawptr, size: uint, flags: i32) -> int ---
 }
 
 @(private)
@@ -58,8 +61,10 @@ Install_Run :: struct {
 	workspace: ^Workspace,
 	fd, control: posix.FD,
 	record: Install_Record,
-	record_id: dd.Root_ID,
+	record_node: Install_Node,
+	record_hash: dd.Digest,
 	snapshot: dd.Snapshot,
+	slot_nodes: [dd.Slot]Inventory_Nodes,
 	attempted: bool,
 	uncertain: bit_set[dd.Slot],
 	cleanup_error: dd.Error,
@@ -165,9 +170,13 @@ install_run :: proc(root: ^Root, workspace: ^Workspace, request: dd.Request, gra
 		err := adapter.acquire(adapter.user, root.directory.id)
 		if err == .None {
 			step, out = install_locked(&run, request, grant)
-			if run.control >= 0 && posix.close(run.control) != .OK do out.cleanup = .IO
 			released := adapter.release(adapter.user)
 			if released != .None && out.cleanup == .None do out.cleanup = released
+			if out.primary == .None && out.cleanup == .None && out.decision == .Allow &&
+			   !install_snapshot_current(&run) {
+				step, out = {}, install_fail(&run, .Identity)
+			}
+			if run.control >= 0 && posix.close(run.control) != .OK && out.cleanup == .None do out.cleanup = .IO
 		} else {
 			out = install_fail(&run, err, .Busy)
 		}
@@ -190,7 +199,12 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 	// Every iteration either observes a durable change or returns. The bound
 	// covers all members of three trees plus publication and inverse moves.
 	for _ in 0..<64 {
-		if adapter.cancelled(adapter.user) do return {}, install_fail(run, .Cancelled, .Unauthorized)
+		if adapter.cancelled(adapter.user) {
+			if !install_roots(run) || !install_record_current(run) do return {}, install_fail(run, .Identity)
+			err = observe_install(run, true, false)
+			if err != .None do return {}, install_fail(run, err)
+			return {}, install_fail(run, .Cancelled, .Unauthorized)
+		}
 		if !install_roots(run) || !install_record_current(run) do return {}, install_fail(run, .Identity)
 		err = observe_install(run, request.verb == .Recover)
 		if err != .None do return {}, install_fail(run, err)
@@ -203,6 +217,7 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 		if request.verb == .Install && run.record.state.current != {} && run.record.journal == {} {
 			run.snapshot.profile_compatible = adapter.profile_compatible(adapter.user, run.record.state.current, request.bundle)
 		}
+		if !install_snapshot_current(run) do return {}, install_fail(run, .Identity)
 		if request.verb == .Status {
 			if run.record.journal != {} do return {}, install_fail(run, .Recovery_Required)
 			out := install_fail(run, .None, .Allow)
@@ -211,6 +226,7 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 			return {change = {effect = .Complete}, transaction = out.transaction}, out
 		}
 		step, decision := adapter.decide(request, run.snapshot, authority)
+		if !install_snapshot_current(run) do return step, install_fail(run, .Identity)
 		if decision != .Allow {
 			return step, install_fail(run, install_error(decision), decision)
 		}
@@ -259,6 +275,7 @@ install_locked :: proc(run: ^Install_Run, request: dd.Request, grant: ^dd.Grant)
 			err = adapter.consume(adapter.user, authority)
 			if err != .None do return step, install_fail(run, err, .Unauthorized)
 			consumed = true
+			run.attempted = true
 			owned_transaction = step.transaction
 			run.transaction_hint = step.transaction
 			if request.verb == .Recover {
@@ -297,7 +314,7 @@ install_grant_matches :: proc(run: ^Install_Run, request: dd.Request, grant: dd.
 @(private)
 enact_install :: proc(run: ^Install_Run, request: dd.Request, step: dd.Step) -> dd.Error {
 	change := step.change
-	if !install_roots(run) || !install_record_current(run) do return .Identity
+	if !install_snapshot_current(run) do return .Identity
 	switch change.effect {
 	case .Copy_Candidate:
 		if change.source != .None || change.destination != .Candidate ||
@@ -391,8 +408,9 @@ move_installed :: proc(run: ^Install_Run, change: dd.Change) -> dd.Error {
 		return .Identity
 	}
 	src, dst := slot_leaf(change.source), slot_leaf(change.destination)
-	if !slot_matches(run, change.source, change.before_source) ||
-	   !slot_matches(run, change.destination, change.before_destination) {
+	source, destination: Inventory_Nodes
+	if !pin_move_tree(run, change.source, change.before_source, &source) ||
+	   !pin_move_tree(run, change.destination, change.before_destination, &destination) {
 		return .Identity
 	}
 	if change.effect == .Swap {
@@ -408,11 +426,29 @@ move_installed :: proc(run: ^Install_Run, change: dd.Change) -> dd.Error {
 		if !renameexcl.rename(run.fd, src, run.fd, dst) do return .IO
 	}
 	if !install_sync(run.fd) do return .IO
-	if !slot_matches(run, change.source, change.before_destination) ||
-	   !slot_matches(run, change.destination, change.before_source) {
+	at_source, at_destination: Inventory_Nodes
+	if !pin_move_tree(run, change.source, change.before_destination, &at_source) ||
+	   !pin_move_tree(run, change.destination, change.before_source, &at_destination) ||
+	   !moved_tree_matches(destination, at_source) || !moved_tree_matches(source, at_destination) {
 		return .Identity
 	}
 	return .None
+}
+
+@(private)
+pin_move_tree :: proc(run: ^Install_Run, slot: dd.Slot, tree: dd.Tree, pins: ^Inventory_Nodes) -> bool {
+	if tree == {} do return install_missing(run.fd, slot_leaf(slot))
+	inv := inventory_by_id(&run.record, tree.id)
+	return inv != nil && inv.tree == tree && verify_inventory(run, slot, inv, pins) == .None
+}
+
+@(private)
+moved_tree_matches :: proc(before, after: Inventory_Nodes) -> bool {
+	if !renamed_node_matches(before[0], after[0]) do return false
+	for i in 1..<len(before) {
+		if !same_node(before[i], after[i]) do return false
+	}
+	return true
 }
 
 @(private)
@@ -424,8 +460,8 @@ inspect_installed :: proc(run: ^Install_Run, slot: dd.Slot, inv: ^Install_Invent
 		run.cleanup_error = result.cleanup
 		if result.primary == .None do return result.cleanup
 	}
+	if !install_roots(run) || !install_record_current(run) || !slot_snapshot_current(run, slot) do return .Identity
 	if result.primary != .None do return result.primary
 	if result.decision != .Allow || !bundle_matches_inventory(&b, inv) do return .Pin
-	if !slot_matches(run, slot, inv.tree) do return .Identity
 	return .None
 }

@@ -35,6 +35,7 @@ Workspace :: struct {
 	directory: Directory,
 	authority: Workspace_Authority,
 	inputs: Build_Inputs,
+	metadata_store: ^Directory,
 }
 
 // The trusted launcher supplies these callbacks for one synchronous operation.
@@ -80,12 +81,13 @@ identity :: proc(s: posix.stat_t) -> dd.Root_ID {
 	return {u64(u32(s.st_dev)), u64(s.st_ino)}
 }
 
+// Access time can change during the reads this comparison brackets.
 @(private)
 stable :: proc(a, b: posix.stat_t) -> bool {
 	return identity(a) == identity(b) && a.st_mode == b.st_mode &&
 		a.st_uid == b.st_uid && a.st_gid == b.st_gid && a.st_size == b.st_size &&
 		a.st_nlink == b.st_nlink && a.st_mtim == b.st_mtim &&
-		a.st_ctim == b.st_ctim && a.st_flags == b.st_flags && a.st_gen == b.st_gen
+		a.st_ctim == b.st_ctim && a.st_birthtimespec == b.st_birthtimespec && a.st_flags == b.st_flags && a.st_gen == b.st_gen
 }
 
 @(private)
@@ -209,6 +211,7 @@ workspace_open :: proc(fd: posix.FD, expected: dd.Root_ID) -> (Workspace, dd.Err
 
 workspace_close :: proc(workspace: ^Workspace) -> dd.Error {
 	if workspace == nil do return .None
+	workspace.metadata_store = nil
 	return directory_close(&workspace.directory)
 }
 

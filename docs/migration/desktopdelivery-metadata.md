@@ -1,8 +1,7 @@
 # Darwin installer metadata custody
 
-Proposed amendment to [private delivery](desktopdelivery.md) and the
-[installer integration](desktopdelivery-install.md). Independent review is
-pending. The incoming diagnostic reports OS-created `com.apple.provenance`
+Reviewed amendment to [private delivery](desktopdelivery.md) and the
+[installer integration](desktopdelivery-install.md). The incoming diagnostic reports OS-created `com.apple.provenance`
 on fresh private files and directories on both test volumes. The zero-length
 list tests in `verify_install_node` and `copy_from_stage` therefore reject even
 an otherwise valid first run, starting with `.delivery-control`. Replace both

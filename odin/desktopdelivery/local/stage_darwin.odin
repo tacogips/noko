@@ -46,10 +46,12 @@ Bundle_Files :: struct {
 	held: bit_set[Bundle_Dir],
 	made: [Bundle_Dir]dd.Root_ID,
 	members: [dd.BUNDLE_MEMBER_COUNT]dd.Root_ID,
+	creation: Stage_Creation,
+	cleanup: dd.Error,
 }
 
 @(private)
-bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, create: bool) -> dd.Error {
+bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, create: bool, device := u64(0)) -> dd.Error {
 	names, parents := BUNDLE_DIR_NAMES, BUNDLE_DIR_PARENTS
 	for dir in Bundle_Dir {
 		old := parent if dir == .App else tree.dirs[parents[dir]].fd
@@ -58,7 +60,15 @@ bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, create:
 		node: Node
 		err: dd.Error
 		if create {
-			node, err = create_dir(old, leaf, &tree.made[dir])
+			index := stage_directory_index(dir)
+			node.fd, err = stage_create_directory(old, leaf, device, &tree.creation, index, &tree.cleanup)
+			if err == .None {
+				tree.made[dir] = tree.creation.nodes[index].id
+				if posix.fstat(node.fd, &node.stat) != .OK {
+					tree.cleanup = first_error(tree.cleanup, close_fd(node.fd))
+					return .Identity
+				}
+			}
 		} else {
 			node, err = open_node(old, leaf, DIR_MODE, 0o755)
 		}
@@ -67,6 +77,12 @@ bundle_dirs :: proc(tree: ^Bundle_Files, parent: posix.FD, app: cstring, create:
 		tree.held += {dir}
 	}
 	return .None
+}
+
+@(private)
+stage_directory_index :: proc(dir: Bundle_Dir) -> int {
+	indices := [Bundle_Dir]int{.App = 0, .Contents = 1, .MacOS = 3, .Resources = 7}
+	return indices[dir]
 }
 
 @(private)
@@ -198,13 +214,22 @@ open_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem.Al
 		err = parsed
 		if err == .None do _, err = inspect_tree(box.fd, dd.BUNDLE_NAME, &bundle)
 	}
+	cleanup: dd.Error
+	if err == .None && workspace.metadata_store != nil {
+		creation, loaded := load_stage_metadata(workspace, pin, &cleanup)
+		err = loaded
+		if err == .None do err = verify_stage_tree(box.fd, dd.BUNDLE_NAME, identity(box.stat).device, &creation, &cleanup)
+	}
 	if err == .None && !node_still_named(fd, leaf, box, true) do err = .Identity
 	if err == .None do _, _, err = workspace_descriptor(workspace)
-	if err != .None {
+	if err != .None || cleanup != .None {
 		delete(manifest, allocator)
 		closed := close_fd(box.fd)
 		outcome := refusal(err)
-		outcome.cleanup = closed
+		outcome.cleanup = first_error(cleanup, closed)
+		if err == .Identity || outcome.cleanup != .None {
+			outcome.decision, outcome.publication = .Recovery_Required, .Recovery_Required
+		}
 		return -1, nil, outcome
 	}
 	return box.fd, manifest, refusal(.None)
@@ -212,7 +237,7 @@ open_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem.Al
 
 inspect_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem.Allocator) -> (dd.Bundle, dd.Outcome) {
 	fd, bytes, outcome := open_staged(workspace, pin, context.allocator)
-	if outcome.primary != .None do return {}, outcome
+	if outcome.primary != .None || outcome.cleanup != .None do return {}, outcome
 	bundle, err := parse_bundle_record(bytes, pin)
 	closed := close_fd(fd)
 	if err != .None || closed != .None {
@@ -230,7 +255,7 @@ inspect_staged :: proc(workspace: ^Workspace, pin: dd.Bundle_Pin, allocator: mem
 }
 
 @(private)
-copy_member :: proc(source, target: posix.FD, m: dd.Member, dest: cstring, id: ^dd.Root_ID) -> dd.Error {
+copy_member :: proc(source, target: posix.FD, m: dd.Member, dest: cstring, device: u64, tree: ^Bundle_Files, index: int) -> dd.Error {
 	buffer: [256]u8
 	leaf := leaf_c(m.name, &buffer)
 	bytes, err := read_leaf(source, leaf, 0o755, dd.MAX_IMAGE_BYTES, context.allocator)
@@ -238,12 +263,13 @@ copy_member :: proc(source, target: posix.FD, m: dd.Member, dest: cstring, id: ^
 	defer delete(bytes)
 	if u64(len(bytes)) != m.length || hash_bytes(bytes) != m.digest do return .Pin
 	if !valid_image(bytes) do return .Image
-	return write_leaf(target, dest, 0o755, bytes, id)
+	return stage_write_member(target, dest, device, 0o755, bytes, &tree.creation, index+1, &tree.cleanup)
 }
 
 @(private)
 populate_stage :: proc(workspace: ^Workspace, box, source: Node, build: ^dd.Build, icon: []u8, bundle: ^dd.Bundle, tree: ^Bundle_Files) -> dd.Error {
-	err := bundle_dirs(tree, box.fd, dd.BUNDLE_NAME, true)
+	device := identity(box.stat).device
+	err := bundle_dirs(tree, box.fd, dd.BUNDLE_NAME, true, device)
 	if err != .None do return err
 	bundle.members = BUNDLE_LAYOUT
 	plist_buffer: [4096]u8
@@ -260,17 +286,27 @@ populate_stage :: proc(workspace: ^Workspace, box, source: Node, build: ^dd.Buil
 		case .Executable:
 			recorded := build.members[m.role]
 			m.length, m.digest = recorded.length, recorded.digest
-			err = copy_member(source.fd, dir, recorded, leaf, &tree.members[i])
+			err = copy_member(source.fd, dir, recorded, leaf, device, tree, i)
 		case .Plist, .Icon:
 			bytes := plist if m.kind == .Plist else icon
 			m.length, m.digest = u64(len(bytes)), hash_bytes(bytes)
-			err = write_leaf(dir, leaf, m.mode, bytes, &tree.members[i])
+			err = stage_write_member(dir, leaf, device, m.mode, bytes, &tree.creation, i+1, &tree.cleanup)
 		}
+		tree.members[i] = tree.creation.nodes[i+1].id
 		if err != .None do return err
 	}
-	#reverse for dir in tree.dirs {
-		err = chmod_dir_sync(dir, 0o755)
-		if err != .None do return err
+	names, ancestors := BUNDLE_DIR_NAMES, BUNDLE_DIR_PARENTS
+	#reverse for dir, kind in tree.dirs {
+		parent := box.fd if kind == .App else tree.dirs[ancestors[kind]].fd
+		buffer: [256]u8
+		leaf := leaf_c(names[kind], &buffer)
+		before, named := verify_install_node(parent, leaf, dir.fd, DIR_MODE | 0o700, device)
+		if !named || !stage_metadata_matches(before, tree.creation.nodes[stage_directory_index(kind)]) do return .Identity
+		after, changed := chmod_install_node(parent, leaf, dir.fd, before, DIR_MODE | 0o755)
+		if changed != .None do return changed
+		if !install_sync(dir.fd) do return .IO
+		last, current := verify_install_node(parent, leaf, dir.fd, DIR_MODE | 0o755, device)
+		if !current || !same_node(after, last) do return .Identity
 	}
 	bundle.tree_digest = tree_digest(bundle)
 	return .None
@@ -286,14 +322,27 @@ clean_partial_stage :: proc(box: Node, tree: ^Bundle_Files, manifest: dd.Root_ID
 		if id == {} do continue
 		dir := member_parents[i]
 		buffer: [256]u8
-		if err := remove_known(tree.dirs[dir].fd, member_leaf(m.name, &buffer), FILE_MODE, id); err != .None do return err
+		parent := tree.dirs[dir].fd
+		leaf := member_leaf(m.name, &buffer)
+		s, exists, err := named_install(parent, leaf)
+		if err != .None || !exists do return .Identity
+		mode := mode_of(s)
+		if mode != FILE_MODE | 0o600 && mode != FILE_MODE | m.mode do return .Identity
+		err = remove_owned(parent, leaf, mode, tree.creation.nodes[i+1], &tree.cleanup)
+		if err != .None do return err
 	}
 	names, parents := BUNDLE_DIR_NAMES, BUNDLE_DIR_PARENTS
 	#reverse for _, dir in tree.dirs {
 		if tree.made[dir] == {} do continue
 		old := box.fd if dir == .App else tree.dirs[parents[dir]].fd
 		buffer: [256]u8
-		if err := remove_known(old, leaf_c(names[dir], &buffer), DIR_MODE, tree.made[dir]); err != .None do return err
+		leaf := leaf_c(names[dir], &buffer)
+		s, exists, err := named_install(old, leaf)
+		if err != .None || !exists do return .Identity
+		mode := mode_of(s)
+		if mode != DIR_MODE | 0o700 && mode != DIR_MODE | 0o755 do return .Identity
+		err = remove_owned(old, leaf, mode, tree.creation.nodes[stage_directory_index(dir)], &tree.cleanup)
+		if err != .None do return err
 	}
 	return remove_known(box.fd, BUNDLE_RECORD, FILE_MODE, manifest)
 }
@@ -368,11 +417,18 @@ stage_from_build :: proc(workspace: ^Workspace, parent: posix.FD, source: Node, 
 	err := populate_stage(workspace, box, source, &build, icon, &bundle, &tree)
 	if err == .None && !node_still_named(parent, source_leaf, source, true) do err = .Stale
 	closed := close_bundle_dirs(&tree, box.fd, dd.BUNDLE_NAME, false)
-	if closed != .None do err = .Recovery_Required
-	if err == .None do _, err = inspect_tree(box.fd, dd.BUNDLE_NAME, &bundle)
-	cleanup: dd.Error
-	if err == .None do err, cleanup = probe_bundle(workspace, box.fd, id, bundle.version)
+	cleanup := tree.cleanup
+	if closed == .Identity {
+		err = first_error(err, closed)
+	} else {
+		cleanup = first_error(cleanup, closed)
+	}
+	device := identity(box.stat).device
+	if err == .None && cleanup == .None do err = verify_stage_tree(box.fd, dd.BUNDLE_NAME, device, &tree.creation, &cleanup)
 	if err == .None && cleanup == .None do _, err = inspect_tree(box.fd, dd.BUNDLE_NAME, &bundle)
+	if err == .None && cleanup == .None do err, cleanup = probe_bundle(workspace, box.fd, id, bundle.version)
+	if err == .None && cleanup == .None do _, err = inspect_tree(box.fd, dd.BUNDLE_NAME, &bundle)
+	if err == .None && cleanup == .None do err = verify_stage_tree(box.fd, dd.BUNDLE_NAME, device, &tree.creation, &cleanup)
 	if err == .None && !node_still_named(parent, source_leaf, source, true) do err = .Stale
 
 	manifest_id: dd.Root_ID
@@ -382,17 +438,32 @@ stage_from_build :: proc(workspace: ^Workspace, parent: posix.FD, source: Node, 
 		if _, _, refreshed := workspace_descriptor(workspace); refreshed != .None do err = .Recovery_Required
 	}
 	if err == .None && cancelled(workspace) do err = .Cancelled
+	evidence_attempted := err == .None && cleanup == .None
+	if evidence_attempted do err = stage_seal_metadata(workspace, box.fd, dd.BUNDLE_NAME, pin, tree.creation, &cleanup)
 	moved := false
 	if err == .None && cleanup == .None do moved, err = publish_generation(parent, pending, final, box)
-	if !moved && err != .Recovery_Required && cleanup == .None {
+	if moved && err == .None {
+		if !node_still_named(parent, final, box, false) {
+			err = .Identity
+		} else {
+			err = verify_stage_tree(box.fd, dd.BUNDLE_NAME, device, &tree.creation, &cleanup)
+		}
+	}
+	can_clean := !moved && !evidence_attempted && err != .Recovery_Required && err != .Identity
+	if can_clean && cleanup == .None {
 		// Reopen only the same captured directory identities for partial cleanup.
 		cleanup = cleanup_stage_dirs(box, &tree, manifest_id)
+		cleanup = first_error(cleanup, tree.cleanup)
 	}
 	cleanup = first_error(cleanup, close_fd(box.fd))
-	if !moved && err != .Recovery_Required && cleanup == .None {
+	if can_clean && cleanup == .None {
 		cleanup = remove_known(parent, pending, DIR_MODE, box_id)
 	}
 	outcome := operation_outcome(id, err, cleanup, moved)
+	if err == .Identity || (!moved && evidence_attempted) {
+		outcome.decision, outcome.publication, outcome.transaction = .Recovery_Required, .Recovery_Required, id
+		outcome.remaining = {.Candidate}
+	}
 	if outcome.publication != .Committed do return {}, outcome
 	return pin, outcome
 }

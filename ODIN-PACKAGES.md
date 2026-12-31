@@ -149,6 +149,18 @@ command; `noko` imports neither. `mise run release:cli` builds a release into
 `.raven/dist` and `mise run verify:cli-package` checks it with a fake brew
 (`docs/migration/noko-cli-package.md`).
 
+## Darwin desktop delivery
+
+`odin/desktopdelivery` owns the portable bundle and transaction contract.
+The Darwin `deliverylocal` package in `odin/desktopdelivery/local` owns
+descriptor custody, metadata and the private receipt. Import it as `local`
+in consumers. The Darwin launcher binds an independently pinned run owner
+as the metadata store. That owner outlives its workspace binding. Staging
+seals observations there before publishing the app generation, and the
+installer checks the same evidence after opening the staged app. The v3
+installer receipt keeps separate observations for objects the installer
+creates and moves. [Darwin installer integration](docs/migration/desktopdelivery-install.md)
+
 ## Run traces
 
 `odin/telemetry` reads configuration values supplied by the host, records

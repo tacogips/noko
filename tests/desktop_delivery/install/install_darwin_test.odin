@@ -36,6 +36,16 @@ Fixture :: struct {
 	seen: [256]bool,
 	watch_fd: posix.FD,
 	stop_after_swap_from, before_receipt: u64,
+	t: ^testing.T,
+	staged: [2][dd.BUNDLE_MEMBER_COUNT+1]Raw_Metadata,
+	created: []Raw_Metadata,
+	created_count: int,
+	inject_creation: bool,
+	inject_kind: local.Install_Creation,
+	inject_file: bool,
+	injected: dd.Root_ID,
+	alter_state, state_altered: bool,
+	old_state_byte: u8,
 }
 
 mode :: proc(m: u16) -> posix.mode_t {return transmute(posix.mode_t)m}
@@ -66,27 +76,46 @@ artifact :: proc(parent: posix.FD, name: cstring, b: u8, m: u16) -> bool {
 
 fixture_byte :: proc(pin: dd.Bundle_Pin, i: int) -> u8 {return pin.generation[0] + u8(i)}
 
-fixture_stage :: proc(t: ^testing.T, workspace: posix.FD, pin: dd.Bundle_Pin, generation: cstring) {
+fixture_stage :: proc(t: ^testing.T, ws: ^local.Workspace, workspace: posix.FD, pin: dd.Bundle_Pin, generation: cstring, baseline: ^[dd.BUNDLE_MEMBER_COUNT+1]Raw_Metadata, publish_evidence := true) {
 	gen := directory(workspace, generation, 0o700)
 	if !testing.expect(t, gen >= 0) do return
 	defer testing.expect(t, posix.close(gen) == .OK)
-	app := directory(gen, "Noko.app", 0o755)
-	if !testing.expect(t, app >= 0) do return
-	defer testing.expect(t, posix.close(app) == .OK)
-	contents := directory(app, "Contents", 0o755)
-	if !testing.expect(t, contents >= 0) do return
-	defer testing.expect(t, posix.close(contents) == .OK)
-	macos := directory(contents, "MacOS", 0o755)
-	if !testing.expect(t, macos >= 0) do return
-	defer testing.expect(t, posix.close(macos) == .OK)
-	res := directory(contents, "Resources", 0o755)
-	if !testing.expect(t, res >= 0) do return
-	defer testing.expect(t, posix.close(res) == .OK)
-	testing.expect(t, artifact(contents, "Info.plist", fixture_byte(pin, 1), 0o644))
-	testing.expect(t, artifact(macos, "noko", fixture_byte(pin, 3), 0o755))
-	testing.expect(t, artifact(macos, "noko-app", fixture_byte(pin, 4), 0o755))
-	testing.expect(t, artifact(macos, "noko-storage", fixture_byte(pin, 5), 0o755))
-	testing.expect(t, artifact(res, "NokoAppIcon.icns", fixture_byte(pin, 7), 0o644))
+	creation: local.Stage_Creation
+	cleanup: dd.Error
+	fds: [dd.BUNDLE_MEMBER_COUNT+1]posix.FD
+	for &fd in fds do fd = -1
+	defer {
+		for fd in fds {
+			if fd >= 0 do testing.expect(t, posix.close(fd) == .OK)
+		}
+	}
+	parents := [9]int{-1, 0, 1, 1, 3, 3, 3, 1, 7}
+	leaves := [9]cstring{"Noko.app", "Contents", "Info.plist", "MacOS", "noko", "noko-app", "noko-storage", "Resources", "NokoAppIcon.icns"}
+	b := fixture_bundle(pin)
+	device := id(gen).device
+	for leaf, i in leaves {
+		parent := gen if i == 0 else fds[parents[i]]
+		if i == 0 || b.members[i-1].kind == .Directory {
+			fd, err := local.stage_create_directory(parent, leaf, device, &creation, i, &cleanup)
+			if !testing.expect_value(t, err, .None) do return
+			fds[i] = fd
+			baseline[i] = fixture_raw_metadata(t, fd)
+			if !testing.expect(t, posix.fchmod(fd, mode(0o755)) == .OK) do return
+			testing.expect(t, fixture_raw_metadata(t, fd) == baseline[i], "Stage directory metadata changed across chmod")
+		} else {
+			bytes := [1]u8{fixture_byte(pin, i-1)}
+			err := local.stage_write_member(parent, leaf, device, b.members[i-1].mode, bytes[:], &creation, i, &cleanup)
+			if !testing.expect_value(t, err, .None) do return
+			fd := posix.openat(parent, leaf, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+			if !testing.expect(t, fd >= 0) do return
+			fds[i] = fd
+			baseline[i] = fixture_raw_metadata(t, fd)
+		}
+	}
+	if publish_evidence {
+		testing.expect_value(t, local.stage_seal_metadata(ws, gen, "Noko.app", pin, creation, &cleanup), .None)
+	}
+	testing.expect_value(t, cleanup, .None)
 }
 
 fixture_bundle :: proc(pin: dd.Bundle_Pin) -> dd.Bundle {
@@ -132,6 +161,15 @@ fixture_inspect :: proc(root: ^local.Root, slot: dd.Slot, pin: dd.Bundle_Pin, _:
 	if err != .None do return {}, {primary = err}
 	st: posix.stat_t
 	if posix.fstatat(fd, local.slot_leaf(slot), &st, {.SYMLINK_NOFOLLOW}) != .OK do return {}, {primary = .IO}
+	f := (^Fixture)(root.installer.user)
+	if f.alter_state && !f.state_altered {
+		state := posix.openat(fd, ".delivery-control/state", {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+		if state < 0 do return {}, {primary = .IO}
+		read := posix.pread(state, &f.old_state_byte, 1, STATE_CUSTODY_OFFSET)
+		byte := f.old_state_byte ~ 1
+		f.state_altered = read == 1 && posix.pwrite(state, &byte, 1, STATE_CUSTODY_OFFSET) == 1
+		if posix.close(state) != .OK || !f.state_altered do return {}, {primary = .IO}
+	}
 	return fixture_bundle(pin), {decision = .Allow, publication = .Unchanged}
 }
 
@@ -189,7 +227,7 @@ fixture_root :: proc(t: ^testing.T, fd: posix.FD, ws: ^local.Workspace, f: ^Fixt
 		user = f, caller = CALLER, run = RUN,
 		decide = dd.decide, inspect = fixture_inspect, source = fixture_source,
 		acquire = fixture_acquire, release = fixture_release, consume = fixture_consume,
-		profile_compatible = fixture_profile, cancelled = fixture_cancel,
+		profile_compatible = fixture_profile, cancelled = fixture_cancel, created = fixture_created,
 	})
 	testing.expect_value(t, err, .None)
 	return root
@@ -294,9 +332,17 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	ws, err := local.workspace_open(wsfd, id(wsfd))
 	if !testing.expect_value(t, err, .None) do return
 	defer testing.expect_value(t, local.workspace_close(&ws), .None)
-	fixture_stage(t, wsfd, PIN_A, "gen a")
-	fixture_stage(t, wsfd, PIN_B, "gen b")
-	f := Fixture{compatible = true, watch_fd = dst}
+	store, store_error := local.workspace_open(run, id(run))
+	if !testing.expect_value(t, store_error, .None) do return
+	defer testing.expect_value(t, local.workspace_close(&store), .None)
+	// lifetime: store stays pinned throughout staging, apply and reopen.
+	if !testing.expect_value(t, local.workspace_bind_stage_metadata(&ws, &store), .None) do return
+	observations, allocation := make([]Raw_Metadata, 512)
+	if !testing.expect_value(t, allocation, nil) do return
+	defer delete(observations)
+	f := Fixture{compatible = true, watch_fd = dst, t = t, created = observations}
+	fixture_stage(t, &ws, wsfd, PIN_A, "gen a", &f.staged[0])
+	fixture_stage(t, &ws, wsfd, PIN_B, "gen b", &f.staged[1])
 	root := fixture_root(t, dst, &ws, &f)
 	defer testing.expect_value(t, local.root_close(&root), .None)
 	empty := dd.State{root = id(dst)}
@@ -339,6 +385,8 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	candidate := posix.openat(dst, ".delivery-candidate", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if !testing.expect(t, candidate >= 0) do return
 	testing.expect_value(t, file_inode(candidate, "Contents"), 0)
+	fixture_expect_created(&f, candidate)
+	fixture_expect_published(&f, dst)
 	testing.expect(t, posix.close(candidate) == .OK)
 	testing.expect_value(t, file_inode(dst, "Noko.app"), 0)
 	f.cancel_on_copy = false
@@ -355,6 +403,8 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	testing.expect_value(t, installed.primary, .None)
 	testing.expect_value(t, installed.publication, .Committed)
 	a := file_inode(dst, "Noko.app")
+	fixture_expect_tree(&f, dst, "Noko.app")
+	fixture_expect_published(&f, dst)
 	source_a := file_inode(wsfd, "gen a/Noko.app")
 	testing.expect(t, a != 0 && source_a != 0 && a != source_a)
 	testing.expect_value(t, entry_mode(dst, ".delivery-control"), u16(0o700))
@@ -381,6 +431,9 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 	testing.expect_value(t, switched.state, status.state)
 	testing.expect_value(t, file_inode(dst, ".delivery-candidate"), a)
 	testing.expect(t, file_inode(dst, "Noko.app") != a)
+	fixture_expect_tree(&f, dst, "Noko.app")
+	fixture_expect_tree(&f, dst, ".delivery-candidate")
+	fixture_expect_published(&f, dst)
 	f.stop_after_swap_from = 0
 	testing.expect_value(t, local.root_close(&root), .None)
 	root = fixture_root(t, dst, &ws, &f)
@@ -466,6 +519,7 @@ native_installer_reopen_swap_rollback_uninstall_and_refusals :: proc(t: ^testing
 
 	native_refuse_changed_source_mode(t, wsfd, dst, &ws, &root, &f, removed.state)
 	native_refuse_staged_xattr(t, wsfd, dst, &ws, &root, &f, removed.state)
+	native_metadata_refusals(t, run, wsfd, &ws, &f)
 	native_recover_committed_retirement(t, dst, &ws, &root, &f, removed.state)
 	testing.expect_value(t, file_inode(profile, "private"), sentinel)
 	testing.expect_value(t, file_byte(profile, "private"), 77)
@@ -521,12 +575,12 @@ native_refuse_staged_xattr :: proc(
 	app := posix.openat(gen, "Noko.app", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
 	if !testing.expect(t, app >= 0) do return
 	defer testing.expect(t, posix.close(app) == .OK)
-	if !testing.expect_value(t, fixture_list_xattrs(i32(app), nil, 0, 0), 0) do return
-	attribute :: "local.noko.fixture"
-	value: u8 = 1
-	if !testing.expect_value(t, fixture_set_xattr(i32(app), attribute, &value, 1, 0, 2), 0) do return // XATTR_CREATE
+	baseline := f.staged[0][0]
+	if !testing.expect(t, fixture_raw_metadata(t, app) == baseline, "Staged root metadata differs from its creation baseline") do return
+	if !fixture_add_attribute(t, app, baseline) do return
 	rejected := local.apply(root, ws, request, &grant)
-	testing.expect_value(t, fixture_remove_xattr(i32(app), attribute, 0), 0)
+	testing.expect_value(t, fixture_remove_xattr(i32(app), FIXTURE_ATTR, 0), 0)
+	testing.expect(t, fixture_raw_metadata(t, app) == baseline, "Staged root metadata differs from its creation baseline")
 	testing.expect_value(t, rejected.primary, .Identity)
 	testing.expect_value(t, rejected.publication, .Recovery_Required)
 	testing.expect_value(t, rejected.transaction, grant.transaction)

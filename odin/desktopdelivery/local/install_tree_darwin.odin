@@ -59,9 +59,9 @@ named_install :: proc(dir: posix.FD, name: cstring) -> (posix.stat_t, bool, dd.E
 }
 
 @(private)
-named_id :: proc(dir: posix.FD, name: cstring, id: dd.Root_ID) -> bool {
-	st, found, err := named_install(dir, name)
-	return err == .None && ((!found && id == {}) || (found && identity(st) == id))
+install_missing :: proc(dir: posix.FD, name: cstring) -> bool {
+	_, found, err := named_install(dir, name)
+	return err == .None && !found
 }
 
 @(private)
@@ -71,43 +71,88 @@ private_install_stat :: proc(st: posix.stat_t, mode: u16, device: u64) -> bool {
 }
 
 @(private)
-verify_install_node :: proc(parent: posix.FD, name: cstring, fd: posix.FD, mode: u16, device: u64) -> (posix.stat_t, bool) {
-	held: posix.stat_t
+verify_install_node :: proc(parent: posix.FD, name: cstring, fd: posix.FD, mode: u16, device: u64) -> (Install_Node, bool) {
+	held, last: posix.stat_t
 	named, found, err := named_install(parent, name)
-	ok := err == .None && found && posix.fstat(fd, &held) == .OK && stable(held, named) &&
-		private_install_stat(held, mode, device) && no_acl(fd) && install_xattrs(i32(fd), nil, 0, 0) == 0
-	return held, ok
+	if err != .None || !found || posix.fstat(fd, &held) != .OK ||
+	   !stable(held, named) || !private_install_stat(held, mode, device) {
+		return {}, false
+	}
+	stamp := observe_metadata(fd)
+	if stamp == {} || posix.fstat(fd, &last) != .OK || !stable(held, last) do return {}, false
+	after, still_named, checked := named_install(parent, name)
+	if checked != .None || !still_named || !stable(last, after) {
+		return {}, false
+	}
+	return {held, stamp}, true
 }
 
 @(private)
-open_install_node :: proc(parent: posix.FD, name: cstring, mode: u16, device: u64) -> (posix.FD, posix.stat_t, dd.Error) {
+open_install_node :: proc(parent: posix.FD, name: cstring, mode: u16, device: u64, cleanup: ^dd.Error) -> (posix.FD, Install_Node, dd.Error) {
 	before, found, err := named_install(parent, name)
 	if err != .None do return -1, {}, err
 	if !found || !private_install_stat(before, mode, device) do return -1, {}, .Identity
 	flags := posix.O_Flags{.NOFOLLOW, .CLOEXEC, .NONBLOCK}
 	if mode & TYPE_MASK == DIR_MODE do flags += {.DIRECTORY}
 	fd := posix.openat(parent, name, flags)
-	if fd < 0 do return -1, {}, .IO
-	st, ok := verify_install_node(parent, name, fd, mode, device)
-	if !ok || !stable(st, before) {
-		if posix.close(fd) != .OK do return -1, {}, .IO
+	if fd < 0 do return -1, {}, .Identity
+	node, ok := verify_install_node(parent, name, fd, mode, device)
+	if !ok || !stable(node.stat, before) {
+		if posix.close(fd) != .OK do cleanup^ = .IO
 		return -1, {}, .Identity
 	}
-	return fd, st, .None
+	return fd, node, .None
 }
 
 @(private)
-create_tree_directory :: proc(parent: posix.FD, name: cstring, device: u64) -> (posix.FD, posix.stat_t, dd.Error) {
-	if posix.mkdirat(parent, name, file_mode(0o700)) != .OK do return -1, {}, .IO
-	fd, before, err := open_install_node(parent, name, DIR_MODE | 0o700, device)
+fresh_directory :: proc(parent: posix.FD, name: cstring, device: u64, cleanup: ^dd.Error) -> (posix.FD, Install_Node, dd.Error) {
+	if posix.mkdirat(parent, name, file_mode(0o700)) != .OK {
+		why := posix.errno()
+		return -1, {}, .Identity if why == .EEXIST else .IO
+	}
+	fd, node, err := open_install_node(parent, name, DIR_MODE | 0o700, device, cleanup)
 	if err != .None do return -1, {}, err
-	ok := posix.fchmod(fd, file_mode(0o755)) == .OK
-	after, named := verify_install_node(parent, name, fd, DIR_MODE | 0o755, device)
-	if !ok || !named || identity(before) != identity(after) {
-		if posix.close(fd) != .OK do return -1, {}, .IO
+	_, listed := list_install(fd, nil, cleanup)
+	last, ok := verify_install_node(parent, name, fd, DIR_MODE | 0o700, device)
+	if listed != .None || !ok || !same_node(node, last) {
+		if posix.close(fd) != .OK do cleanup^ = .IO
 		return -1, {}, .Identity
 	}
-	return fd, after, .None
+	return fd, node, .None
+}
+
+@(private)
+fresh_file :: proc(parent: posix.FD, name: cstring, device: u64, cleanup: ^dd.Error) -> (posix.FD, Install_Node, dd.Error) {
+	fd := posix.openat(parent, name, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, file_mode(0o600))
+	if fd < 0 {
+		why := posix.errno()
+		return -1, {}, .Identity if why == .EEXIST else .IO
+	}
+	node, ok := verify_install_node(parent, name, fd, FILE_MODE | 0o600, device)
+	if !ok || node.stat.st_size != 0 {
+		if posix.close(fd) != .OK do cleanup^ = .IO
+		return -1, {}, .Identity
+	}
+	return fd, node, .None
+}
+
+@(private)
+created_current :: proc(run: ^Install_Run, kind: Install_Creation, parent: posix.FD, name: cstring, fd: posix.FD, pin: Install_Node) -> bool {
+	adapter := &run.root.installer
+	if adapter.created != nil do adapter.created(adapter.user, kind, fd)
+	node, ok := verify_install_node(parent, name, fd, mode_of(pin.stat), identity(pin.stat).device)
+	return ok && same_node(pin, node)
+}
+
+@(private)
+chmod_install_node :: proc(parent: posix.FD, name: cstring, fd: posix.FD, before: Install_Node, mode: u16) -> (Install_Node, dd.Error) {
+	device := identity(before.stat).device
+	current, ok := verify_install_node(parent, name, fd, mode_of(before.stat), device)
+	if !ok || !same_node(current, before) do return {}, .Identity
+	if posix.fchmod(fd, file_mode(mode & 0o777)) != .OK do return {}, .IO
+	after, named := verify_install_node(parent, name, fd, mode, device)
+	if !named || !node_changed_as_expected(before, after, true, false) do return {}, .Identity
+	return after, .None
 }
 
 @(private)
@@ -163,12 +208,12 @@ write_install :: proc(fd: posix.FD, bytes: []u8) -> bool {
 // Names borrow only during this call. A new open description gives each
 // enumeration an independent directory offset.
 @(private)
-list_install :: proc(fd: posix.FD, permitted: []cstring) -> (u16, dd.Error) {
+list_install :: proc(fd: posix.FD, permitted: []cstring, cleanup: ^dd.Error) -> (u16, dd.Error) {
 	list_fd := posix.openat(fd, ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if list_fd < 0 do return 0, .IO
 	handle := posix.fdopendir(list_fd)
 	if handle == nil {
-		_ = posix.close(list_fd)
+		if posix.close(list_fd) != .OK do cleanup^ = .IO
 		return 0, .IO
 	}
 	mask: u16
@@ -195,7 +240,10 @@ list_install :: proc(fd: posix.FD, permitted: []cstring) -> (u16, dd.Error) {
 		}
 		mask |= member_bit(i)
 	}
-	if posix.closedir(handle) != .OK do err = .IO
+	if posix.closedir(handle) != .OK {
+		cleanup^ = .IO
+		if err == .None do err = .IO
+	}
 	return mask, err
 }
 
@@ -242,15 +290,48 @@ bundle_matches_inventory :: proc(bundle: ^dd.Bundle, inv: ^Install_Inventory) ->
 @(private)
 slot_matches :: proc(run: ^Install_Run, slot: dd.Slot, tree: dd.Tree) -> bool {
 	if slot == .None do return false
-	leaf := slot_leaf(slot)
-	if tree == {} do return named_id(run.fd, leaf, {})
-	fd, st, err := open_install_node(run.fd, leaf, DIR_MODE | 0o755, run.root.directory.id.device)
-	if err != .None do return false
-	return posix.close(fd) == .OK && identity(st) == tree.id
+	if tree == {} do return install_missing(run.fd, slot_leaf(slot))
+	if run.record.remove_slot == slot && run.record.removing == dd.BUNDLE_MEMBER_COUNT + 1 &&
+	   recorded_removal_tree(run, slot) == tree && install_missing(run.fd, slot_leaf(slot)) {
+		return true
+	}
+	inv := inventory_by_id(&run.record, tree.id)
+	return inv != nil && inv.tree == tree && verify_inventory(run, slot, inv) == .None
 }
 
 @(private)
-observe_install :: proc(run: ^Install_Run, recovery: bool) -> dd.Error {
+install_snapshot_current :: proc(run: ^Install_Run) -> bool {
+	if !install_roots(run) || !install_record_current(run) do return false
+	for slot in dd.Slot {
+		if slot != .None && !slot_snapshot_current(run, slot) do return false
+	}
+	return true
+}
+
+// A callback may invalidate the observations. Rewalk every name and compare
+// the stable stats and stamps that bracketed the earlier content verification.
+@(private)
+slot_snapshot_current :: proc(run: ^Install_Run, slot: dd.Slot) -> bool {
+	tree := run.snapshot.slots[slot]
+	if tree == {} do return install_missing(run.fd, slot_leaf(slot))
+	pins := &run.slot_nodes[slot]
+	if pins[0] == {} {
+		return run.record.remove_slot == slot && run.record.removing == dd.BUNDLE_MEMBER_COUNT + 1 &&
+			recorded_removal_tree(run, slot) == tree && install_missing(run.fd, slot_leaf(slot))
+	}
+	inv := inventory_by_id(&run.record, tree.id)
+	if inv == nil || inv.tree != tree do return false
+	current: Inventory_Nodes
+	if verify_inventory(run, slot, inv, &current, false) != .None do return false
+	for node, i in current {
+		if !same_node(node, pins[i]) do return false
+	}
+	return true
+}
+
+@(private)
+observe_install :: proc(run: ^Install_Run, recovery: bool, inspect := true) -> dd.Error {
+	run.slot_nodes = {}
 	run.snapshot = {
 		state = run.record.state, receipt_transaction = run.record.receipt_transaction,
 		receipt_current = run.record.current.id, receipt_previous = run.record.previous.id,
@@ -286,19 +367,19 @@ observe_install :: proc(run: ^Install_Run, recovery: bool) -> dd.Error {
 		}
 		run.snapshot.slots[slot] = inv.tree
 		incomplete := inv.ready != INSTALL_ALL_MEMBERS
-		if incomplete {
-			if !recovery || slot != .Candidate || run.record.journal.candidate != inv.tree {
-				return .Recovery_Required
-			}
+		if incomplete && recovery && slot == .Candidate && run.record.journal.candidate == inv.tree {
 			run.snapshot.incomplete_candidate = true
 		}
 		retiring := slot in run.record.journal.cleanup_started
 		partial := inv.removed != 0 || run.record.remove_slot == slot
 		if partial && !retiring do return .Recovery_Required
 		if partial do run.snapshot.partial_cleanup += {slot}
-		err = verify_inventory(run, slot, inv)
+		err = verify_inventory(run, slot, inv, &run.slot_nodes[slot])
 		if err != .None do return err
-		if !partial && !incomplete {
+		if incomplete && (!recovery || slot != .Candidate || run.record.journal.candidate != inv.tree) {
+			return .Recovery_Required
+		}
+		if inspect && !partial && !incomplete {
 			err = inspect_installed(run, slot, inv)
 			if err != .None do return err
 		}
@@ -313,26 +394,30 @@ observe_install :: proc(run: ^Install_Run, recovery: bool) -> dd.Error {
 }
 
 @(private)
-verify_inventory :: proc(run: ^Install_Run, slot: dd.Slot, inv: ^Install_Inventory) -> dd.Error {
-	fd, st, err := open_install_node(run.fd, slot_leaf(slot), DIR_MODE | 0o755, inv.tree.id.device)
+Inventory_Nodes :: [dd.BUNDLE_MEMBER_COUNT+1]Install_Node
+
+@(private)
+verify_inventory :: proc(run: ^Install_Run, slot: dd.Slot, inv: ^Install_Inventory, pins: ^Inventory_Nodes = nil, check_content := true) -> dd.Error {
+	fd, st, err := open_install_node(run.fd, slot_leaf(slot), DIR_MODE | 0o755, inv.tree.id.device, &run.cleanup_error)
 	if err != .None do return err
-	if identity(st) != inv.tree.id {
+	if identity(st.stat) != inv.tree.id || st.stamp != inv.stamp {
 		err = .Identity
 	} else {
-		err = verify_inventory_directory(run, slot, inv, fd, -1)
+		err = verify_inventory_directory(run, slot, inv, fd, -1, pins, check_content)
+		if pins != nil do pins[0] = st
 		last, ok := verify_install_node(run.fd, slot_leaf(slot), fd, DIR_MODE | 0o755, inv.tree.id.device)
-		if !ok || !stable(last, st) do err = .Identity
+		if !ok || !same_node(last, st) do err = .Identity
 	}
 	return close_install(run, fd, err)
 }
 
 @(private)
-verify_inventory_directory :: proc(run: ^Install_Run, slot: dd.Slot, inv: ^Install_Inventory, fd: posix.FD, parent: int) -> dd.Error {
+verify_inventory_directory :: proc(run: ^Install_Run, slot: dd.Slot, inv: ^Install_Inventory, fd: posix.FD, parent: int, pins: ^Inventory_Nodes, check_content: bool) -> dd.Error {
 	names: [dd.BUNDLE_MEMBER_COUNT]cstring
 	for part, i in install_layout {
 		if part.parent == parent do names[i] = part.name
 	}
-	listed, err := list_install(fd, names[:])
+	listed, err := list_install(fd, names[:], &run.cleanup_error)
 	if err != .None do return err
 	for part, i in install_layout {
 		if part.parent != parent do continue
@@ -341,21 +426,30 @@ verify_inventory_directory :: proc(run: ^Install_Run, slot: dd.Slot, inv: ^Insta
 		expected := m.id != {} && (inv.removed & bit) == 0
 		seen := (listed & bit) != 0
 		pending := run.record.remove_slot == slot && run.record.removing == u8(i+1)
-		if expected != seen && !(expected && pending && !seen) do return .Membership
-		if !seen do continue
-		child, st, e := open_install_node(fd, part.name, part.mode, inv.tree.id.device)
+		if expected && !seen && !pending do return .Identity
+		if !expected && seen do return .Identity
+		if !seen {
+			if !install_missing(fd, part.name) do return .Identity
+			continue
+		}
+		child, st, e := open_install_node(fd, part.name, part.mode, inv.tree.id.device, &run.cleanup_error)
 		if e != .None do return e
-		if identity(st) != m.id {
+		if identity(st.stat) != m.id || st.stamp != m.stamp {
 			e = .Identity
 		} else if part.kind == .Directory {
-			e = verify_inventory_directory(run, slot, inv, child, i)
+			e = verify_inventory_directory(run, slot, inv, child, i, pins, check_content)
 		} else if (inv.ready & bit) != 0 {
-			e = stream_member(run, child, -1, st, m)
-		} else if u64(st.st_size) > m.length {
+			if u64(st.stat.st_size) != m.length {
+				e = .Membership
+			} else if check_content {
+				e = verify_member_data(child, st.stat, m)
+			}
+		} else if u64(st.stat.st_size) > m.length {
 			e = .Bounds
 		}
 		last, ok := verify_install_node(fd, part.name, child, part.mode, inv.tree.id.device)
-		if !ok || !stable(last, st) do e = .Identity
+		if !ok || !same_node(last, st) do e = .Identity
+		if pins != nil do pins[i+1] = st
 		e = close_install(run, child, e)
 		if e != .None do return e
 	}
@@ -363,17 +457,15 @@ verify_inventory_directory :: proc(run: ^Install_Run, slot: dd.Slot, inv: ^Insta
 }
 
 @(private)
-stream_member :: proc(run: ^Install_Run, source, destination: posix.FD, st: posix.stat_t, m: Install_Member) -> dd.Error {
+verify_member_data :: proc(source: posix.FD, st: posix.stat_t, m: Install_Member) -> dd.Error {
 	if st.st_size < 0 || u64(st.st_size) != m.length do return .Membership
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	buffer: [32768]u8
 	for offset := u64(0); offset < m.length; {
-		if run.root.installer.cancelled(run.root.installer.user) do return .Cancelled
 		n := int(min(u64(len(buffer)), m.length - offset))
 		if !read_install(source, buffer[:n], offset) do return .IO
 		sha2.update(&ctx, buffer[:n])
-		if destination >= 0 && !write_install(destination, buffer[:n]) do return .IO
 		offset += u64(n)
 	}
 	sum: dd.Digest
@@ -394,48 +486,51 @@ copy_candidate :: proc(run: ^Install_Run, request: dd.Request, transaction: dd.I
 	source, bundle, err := run.root.installer.source(run.workspace, request.bundle, virtual.arena_allocator(&arena))
 	if err != .None do return err
 	if source < 0 do return .Identity
-	err = copy_from_stage(run, request.bundle, source, &bundle)
+	err = .Identity
+	if install_snapshot_current(run) do err = copy_from_stage(run, request.bundle, source, &bundle)
 	return close_install(run, source, err)
 }
 
 // The kernel pathname selects an entry to re-open from the pinned workspace.
 // Compare the opened and transferred descriptors before using either identity.
 @(private)
-stage_source_current :: proc(w: ^Directory, relative: string, expected: posix.stat_t) -> bool {
-	current := w.fd
-	owned := false
-	rest := relative
-	ok := true
-	for part in strings.split_iterator(&rest, "/") {
-		buffer: [256]u8
-		name := leaf_c(part, &buffer)
-		if name == nil {
-			ok = false
-			break
-		}
-		before, found, err := named_install(current, name)
-		if err != .None || !found || mode_of(before) & TYPE_MASK != DIR_MODE ||
-		   identity(before).device != w.id.device {
-			ok = false
-			break
-		}
-		next := posix.openat(current, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-		if next < 0 {
-			ok = false
-			break
-		}
-		held: posix.stat_t
-		after, still_named, checked := named_install(current, name)
-		ok = checked == .None && still_named && posix.fstat(next, &held) == .OK &&
-			stable(held, before) && stable(held, after)
-		if owned && posix.close(current) != .OK do ok = false
-		current, owned = next, true
-		if !ok do break
-	}
-	last: posix.stat_t
-	ok = ok && owned && posix.fstat(current, &last) == .OK && stable(last, expected) &&
+stage_source_current :: proc(w: ^Directory, relative: string, expected: Install_Node, creation: ^Stage_Creation, cleanup: ^dd.Error) -> bool {
+	return directory_current(w) && stage_source_walk(w.fd, relative, expected, creation, cleanup) &&
 		directory_current(w)
-	if owned && posix.close(current) != .OK do return false
+}
+
+@(private)
+stage_source_walk :: proc(parent: posix.FD, relative: string, expected: Install_Node, creation: ^Stage_Creation, cleanup: ^dd.Error) -> bool {
+	rest := relative
+	part, found := strings.split_iterator(&rest, "/")
+	buffer: [256]u8
+	name := leaf_c(part, &buffer)
+	if !found || name == nil do return false
+	device := identity(expected.stat).device
+	before, named, err := named_install(parent, name)
+	if err != .None || !named || mode_of(before) & TYPE_MASK != DIR_MODE || identity(before).device != device {
+		return false
+	}
+	fd := posix.openat(parent, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 do return false
+	held: posix.stat_t
+	after, still_named, checked := named_install(parent, name)
+	ok := checked == .None && still_named && posix.fstat(fd, &held) == .OK &&
+		stable(held, before) && stable(held, after)
+	if ok && rest != "" {
+		ok = stage_source_walk(fd, rest, expected, creation, cleanup)
+	} else if ok {
+		node, current := verify_install_node(parent, name, fd, DIR_MODE | 0o755, device)
+		ok = current && same_node(node, expected) &&
+			verify_stage_tree(parent, name, device, creation, cleanup) == .None
+	}
+	after, still_named, checked = named_install(parent, name)
+	ok = ok && checked == .None && still_named && posix.fstat(fd, &held) == .OK &&
+		stable(held, before) && stable(held, after)
+	if posix.close(fd) != .OK {
+		cleanup^ = .IO
+		return false
+	}
 	return ok
 }
 
@@ -450,16 +545,19 @@ copy_from_stage :: proc(run: ^Install_Run, pin: dd.Bundle_Pin, source: posix.FD,
 	if length <= w.length + 1 || length + 1 + INSTALL_LONGEST_MEMBER >= PATH_CAP ||
 	   path[w.length] != '/' || string(path[:w.length]) != string(w.path[:w.length]) ||
 	   !strings.has_suffix(string(path[:length]), "/Noko.app") ||
-	   !private_install_stat(source_stat, DIR_MODE | 0o755, device) || !no_acl(source) ||
-	   install_xattrs(i32(source), nil, 0, 0) != 0 {
-		return .Identity
-	}
-	relative := string(path[w.length+1:length])
-	if !stage_source_current(w, relative, source_stat) {
+	   !private_install_stat(source_stat, DIR_MODE | 0o755, device) {
 		return .Identity
 	}
 	fdf := posix.fcntl(source, .GETFD)
 	if fdf < 0 || (fdf & posix.FD_CLOEXEC) == 0 do return .Identity
+	creation, observed := load_stage_metadata(run.workspace, pin, &run.cleanup_error)
+	if observed != .None do return observed
+	relative := string(path[w.length+1:length])
+	source_node := Install_Node{source_stat, observe_metadata(source)}
+	if !valid_stamp(source_node.stamp, true) || !stage_metadata_matches(source_node, creation.nodes[0]) ||
+	   !stage_source_current(w, relative, source_node, &creation, &run.cleanup_error) {
+		return .Identity
+	}
 	inv, err := bundle_inventory(bundle, pin)
 	if err != .None do return err
 	index := -1
@@ -471,28 +569,76 @@ copy_from_stage :: proc(run: ^Install_Run, pin: dd.Bundle_Pin, source: posix.FD,
 	}
 	if index < 0 do return .Recovery_Required
 	name := slot_leaf(.Candidate)
-	destination, st, e := create_tree_directory(run.fd, name, run.root.directory.id.device)
+	run.attempted = true
+	destination, initial, e := fresh_directory(run.fd, name, run.root.directory.id.device, &run.cleanup_error)
 	if e != .None do return e
+	if !created_current(run, .Candidate, run.fd, name, destination, initial) || !install_record_current(run) {
+		return close_install(run, destination, .Identity)
+	}
+	node, changed := chmod_install_node(run.fd, name, destination, initial, DIR_MODE | 0o755)
+	if changed != .None do return close_install(run, destination, changed)
 	if !install_sync(destination) || !install_sync(run.fd) do return close_install(run, destination, .IO)
-	inv.tree.id = identity(st)
+	last, current := verify_install_node(run.fd, name, destination, DIR_MODE | 0o755, run.root.directory.id.device)
+	if !current || !same_node(node, last) do return close_install(run, destination, .Identity)
+	inv.tree.id, inv.stamp = identity(node.stat), node.stamp
 	next := run.record
 	next.journal.candidate = inv.tree
 	next.inventory[index] = inv
-	err = save_next(run, next)
-	if err == .None {
-		err = copy_directory(run, source, destination, device, index, -1)
-	}
-	if err == .None && (!install_sync(run.fd) || !install_roots(run)) do err = .IO
-	last, ok := verify_install_node(run.fd, name, destination, DIR_MODE | 0o755, inv.tree.id.device)
-	if !ok || identity(last) != inv.tree.id || posix.fstat(source, &last) != .OK ||
-	   !stable(source_stat, last) || !stage_source_current(w, relative, source_stat) {
+	custody := Copy_Custody{run = run, creation = &creation, relative = relative, source = source_node,
+		source_fd = source, index = index}
+	err = save_next(run, next, &custody)
+	if err == .None do err = copy_directory(&custody, source, destination, -1)
+	if err != .None do return close_install(run, destination, err)
+	if !install_sync(run.fd) do return close_install(run, destination, .IO)
+	reloaded, checked := load_stage_metadata(run.workspace, pin, &run.cleanup_error)
+	if checked != .None || reloaded != creation || !install_roots(run) ||
+	   !copy_source_current(&custody) || !slot_matches(run, .Candidate, inv.tree) {
 		err = .Identity
 	}
 	return close_install(run, destination, err)
 }
 
 @(private)
-copy_directory :: proc(run: ^Install_Run, source, destination: posix.FD, source_device: u64, index, parent: int) -> dd.Error {
+Copy_Custody :: struct {
+	run: ^Install_Run,
+	creation: ^Stage_Creation,
+	relative: string,
+	source: Install_Node,
+	source_fd: posix.FD,
+	index: int,
+}
+
+@(private)
+copy_source_current :: proc(copying: ^Copy_Custody) -> bool {
+	run := copying.run
+	held: posix.stat_t
+	return posix.fstat(copying.source_fd, &held) == .OK && stable(held, copying.source.stat) &&
+		stage_source_current(&run.workspace.directory, copying.relative, copying.source, copying.creation, &run.cleanup_error) &&
+		posix.fstat(copying.source_fd, &held) == .OK && stable(held, copying.source.stat)
+}
+
+@(private)
+copy_current :: proc(copying: ^Copy_Custody, check_content := true) -> bool {
+	run := copying.run
+	if !install_roots(run) || !install_record_current(run) || !copy_source_current(copying) {
+		return false
+	}
+	for slot in dd.Slot {
+		if slot == .None do continue
+		if slot == .Candidate {
+			inv := &run.record.inventory[copying.index]
+			if verify_inventory(run, slot, inv, nil, check_content) != .None do return false
+		} else if !slot_snapshot_current(run, slot) {
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+copy_directory :: proc(copying: ^Copy_Custody, source, destination: posix.FD, parent: int) -> dd.Error {
+	run := copying.run
+	source_device := identity(copying.source.stat).device
 	names: [dd.BUNDLE_MEMBER_COUNT]cstring
 	expected: u16
 	for part, i in install_layout {
@@ -501,21 +647,27 @@ copy_directory :: proc(run: ^Install_Run, source, destination: posix.FD, source_
 			expected |= member_bit(i)
 		}
 	}
-	listed, err := list_install(source, names[:])
+	listed, err := list_install(source, names[:], &run.cleanup_error)
 	if err != .None do return err
 	if listed != expected do return .Membership
 	for part, i in install_layout {
 		if part.parent != parent do continue
-		if run.root.installer.cancelled(run.root.installer.user) do return .Cancelled
-		rfd, st, e := open_install_node(source, part.name, part.mode, source_device)
+		cancelled := run.root.installer.cancelled(run.root.installer.user)
+		if !copy_current(copying) do return .Identity
+		if cancelled do return .Cancelled
+		rfd, node, e := open_install_node(source, part.name, part.mode, source_device, &run.cleanup_error)
 		if e != .None do return e
-		e = install_copy_member(run, destination, rfd, st, source_device, index, i)
+		if !stage_metadata_matches(node, copying.creation.nodes[i+1]) {
+			e = .Identity
+		} else {
+			e = install_copy_member(copying, destination, source, rfd, node, i)
+		}
 		last, ok := verify_install_node(source, part.name, rfd, part.mode, source_device)
-		if !ok || !stable(st, last) do e = .Identity
+		if !ok || !same_node(node, last) do e = .Identity
 		e = close_install(run, rfd, e)
 		if e != .None do return e
 	}
-	names_found, e := list_install(destination, names[:])
+	names_found, e := list_install(destination, names[:], &run.cleanup_error)
 	if e != .None do return e
 	if names_found != expected do return .Membership
 	if !install_sync(destination) do return .IO
@@ -523,67 +675,95 @@ copy_directory :: proc(run: ^Install_Run, source, destination: posix.FD, source_
 }
 
 @(private)
-install_copy_member :: proc(run: ^Install_Run, parent, source: posix.FD, source_stat: posix.stat_t, source_device: u64, index, i: int) -> dd.Error {
+install_copy_member :: proc(copying: ^Copy_Custody, parent, source_parent, source: posix.FD, source_node: Install_Node, i: int) -> dd.Error {
+	run := copying.run
 	part := install_layout[i]
 	device := run.root.directory.id.device
 	fd: posix.FD
-	st: posix.stat_t
+	initial: Install_Node
 	err: dd.Error
 	if part.kind == .Directory {
-		fd, st, err = create_tree_directory(parent, part.name, device)
-		if err != .None do return err
+		fd, initial, err = fresh_directory(parent, part.name, device, &run.cleanup_error)
 	} else {
-		fd = posix.openat(parent, part.name, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, file_mode(0o600))
-		if fd < 0 do return .IO
-		ok: bool
-		st, ok = verify_install_node(parent, part.name, fd, FILE_MODE | 0o600, device)
-		if !ok || posix.fchmod(fd, file_mode(part.mode & 0o777)) != .OK {
-			err = .Identity
-		} else {
-			after, pinned := verify_install_node(parent, part.name, fd, part.mode, device)
-			if !pinned || identity(after) != identity(st) do err = .Identity
-		}
+		fd, initial, err = fresh_file(parent, part.name, device, &run.cleanup_error)
 	}
-	if err == .None && !install_sync(parent) do err = .IO
-	if err == .None {
-		next := run.record
-		next.inventory[index].members[i].id = identity(st)
-		err = save_next(run, next)
-	}
-	if err == .None {
-		if part.kind == .Directory {
-			err = copy_directory(run, source, fd, source_device, index, i)
-		} else {
-			m := run.record.inventory[index].members[i]
-			err = stream_member(run, source, fd, source_stat, m)
-			if err == .None && !install_sync(fd) do err = .IO
-			if err == .None do err = compare_copy(run, source, fd, m.length)
-		}
-	}
-	last, ok := verify_install_node(parent, part.name, fd, part.mode, device)
-	if !ok || identity(st) != identity(last) do err = .Identity
-	if part.kind != .Directory && u64(last.st_size) != run.record.inventory[index].members[i].length && err == .None {
-		err = .Membership
-	}
-	err = close_install(run, fd, err)
 	if err != .None do return err
-	if !install_sync(parent) do return .IO
+	if !created_current(run, .Member, parent, part.name, fd, initial) || !install_record_current(run) {
+		return close_install(run, fd, .Identity)
+	}
+	node, status := chmod_install_node(parent, part.name, fd, initial, part.mode)
+	if status != .None do return close_install(run, fd, status)
+	if !install_sync(parent) do return close_install(run, fd, .IO)
+	last, named := verify_install_node(parent, part.name, fd, part.mode, device)
+	if !named || !same_node(node, last) do return close_install(run, fd, .Identity)
 	next := run.record
-	next.inventory[index].ready |= member_bit(i)
-	return save_next(run, next)
+	member := &next.inventory[copying.index].members[i]
+	member.id, member.stamp = identity(node.stat), node.stamp
+	err = save_next(run, next, copying)
+	if err == .None {
+		if !copy_current(copying) {
+			err = .Identity
+		} else if part.kind == .Directory {
+			err = copy_directory(copying, source, fd, i)
+		} else {
+			err = copy_file(copying, parent, fd, node, source_parent, source, source_node, i)
+		}
+	}
+	if err != .None do return close_install(run, fd, err)
+	if !install_sync(parent) do return close_install(run, fd, .IO)
+	last, named = verify_install_node(parent, part.name, fd, part.mode, device)
+	if !named || !node_changed_as_expected(node, last, false, true) ||
+	   (part.kind != .Directory && u64(last.stat.st_size) != member.length) {
+		return close_install(run, fd, .Identity)
+	}
+	err = close_install(run, fd, .None)
+	if err != .None do return err
+	if !copy_current(copying) do return .Identity
+	next = run.record
+	next.inventory[copying.index].ready |= member_bit(i)
+	return save_next(run, next, copying)
 }
 
 @(private)
-compare_copy :: proc(run: ^Install_Run, source, destination: posix.FD, length: u64) -> dd.Error {
+copy_file :: proc(copying: ^Copy_Custody, parent, destination: posix.FD, node: Install_Node,
+                  source_parent, source: posix.FD, source_node: Install_Node, i: int) -> dd.Error {
+	run := copying.run
+	part := install_layout[i]
+	m := run.record.inventory[copying.index].members[i]
+	if source_node.stat.st_size < 0 || u64(source_node.stat.st_size) != m.length do return .Membership
 	a, b: [32768]u8
-	for offset := u64(0); offset < length; {
-		if run.root.installer.cancelled(run.root.installer.user) do return .Cancelled
-		n := int(min(u64(len(a)), length - offset))
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	current := node
+	for offset := u64(0); offset < m.length; {
+		cancelled := run.root.installer.cancelled(run.root.installer.user)
+		input, source_named := verify_install_node(source_parent, part.name, source, part.mode, identity(source_node.stat).device)
+		output, dest_named := verify_install_node(parent, part.name, destination, part.mode, m.id.device)
+		if !source_named || !dest_named || !same_node(input, source_node) ||
+		   !same_node(current, output) || !copy_current(copying, false) {
+			return .Identity
+		}
+		if cancelled do return .Cancelled
+		n := int(min(u64(len(a)), m.length - offset))
+		if !read_install(source, a[:n], offset) || !write_install(destination, a[:n]) do return .IO
+		sha2.update(&ctx, a[:n])
+		offset += u64(n)
+		after, named := verify_install_node(parent, part.name, destination, part.mode, m.id.device)
+		if !named || !node_changed_as_expected(current, after, false, true) || u64(after.stat.st_size) != offset do return .Identity
+		current = after
+	}
+	sum: dd.Digest
+	sha2.final(&ctx, sum[:])
+	if sum != m.digest do return .Pin
+	if !install_sync(destination) do return .IO
+	for offset := u64(0); offset < m.length; {
+		n := int(min(u64(len(a)), m.length - offset))
 		if !read_install(source, a[:n], offset) || !read_install(destination, b[:n], offset) do return .IO
 		if string(a[:n]) != string(b[:n]) do return .Pin
 		offset += u64(n)
 	}
-	return .None
+	last, named := verify_install_node(parent, part.name, destination, part.mode, m.id.device)
+	return .None if named && same_node(current, last) else .Identity
 }
 
 @(private)
@@ -642,17 +822,23 @@ finish_unlink :: proc(run: ^Install_Run, slot: dd.Slot, tree: dd.Tree) -> dd.Err
 	if i < 0 || i > dd.BUNDLE_MEMBER_COUNT do return .Record
 	inv := find_inventory(&run.record, tree)
 	if inv == nil do return .Identity
+	if !install_record_current(run) || !slot_matches(run, slot, tree) do return .Identity
 	err: dd.Error
 	if i == dd.BUNDLE_MEMBER_COUNT {
-		err = remove_owned(run.fd, slot_leaf(slot), DIR_MODE | 0o755, tree.id)
+		err = remove_owned(run.fd, slot_leaf(slot), DIR_MODE | 0o755, {tree.id, inv.stamp}, &run.cleanup_error)
 	} else {
-		fd, st, e := open_install_node(run.fd, slot_leaf(slot), DIR_MODE | 0o755, tree.id.device)
+		fd, st, e := open_install_node(run.fd, slot_leaf(slot), DIR_MODE | 0o755, tree.id.device, &run.cleanup_error)
 		if e != .None do return e
 		err = .Identity
-		if identity(st) == tree.id do err = remove_inventory_member(fd, inv, i, -1)
+		if metadata_pin(st) == (Metadata_Pin{tree.id, inv.stamp}) {
+			err = remove_inventory_member(run, fd, inv, i, -1)
+			last, named := verify_install_node(run.fd, slot_leaf(slot), fd, DIR_MODE | 0o755, tree.id.device)
+			if !named || !node_changed_as_expected(st, last, false, install_layout[i].parent == -1) do err = .Identity
+		}
 		err = close_install(run, fd, err)
 	}
 	if err != .None do return err
+	if !slot_matches(run, slot, tree) do return .Identity
 	next := run.record
 	if i != dd.BUNDLE_MEMBER_COUNT do find_inventory(&next, tree).removed |= member_bit(i)
 	next.removing = 0
@@ -662,11 +848,11 @@ finish_unlink :: proc(run: ^Install_Run, slot: dd.Slot, tree: dd.Tree) -> dd.Err
 }
 
 @(private)
-remove_inventory_member :: proc(fd: posix.FD, inv: ^Install_Inventory, i, ancestor: int) -> dd.Error {
+remove_inventory_member :: proc(run: ^Install_Run, fd: posix.FD, inv: ^Install_Inventory, i, ancestor: int) -> dd.Error {
 	parent := install_layout[i].parent
 	if parent == ancestor {
 		part := install_layout[i]
-		return remove_owned(fd, part.name, part.mode, inv.members[i].id)
+		return remove_owned(fd, part.name, part.mode, {inv.members[i].id, inv.members[i].stamp}, &run.cleanup_error)
 	}
 	// Walk from the slot through the outermost remaining ancestor.
 	next := parent
@@ -674,38 +860,44 @@ remove_inventory_member :: proc(fd: posix.FD, inv: ^Install_Inventory, i, ancest
 		next = install_layout[next].parent
 	}
 	part := install_layout[next]
-	child, st, err := open_install_node(fd, part.name, part.mode, inv.tree.id.device)
+	child, st, err := open_install_node(fd, part.name, part.mode, inv.tree.id.device, &run.cleanup_error)
 	if err != .None do return err
-	if identity(st) == inv.members[next].id {
-		err = remove_inventory_member(child, inv, i, next)
+	if metadata_pin(st) == (Metadata_Pin{inv.members[next].id, inv.members[next].stamp}) {
+		err = remove_inventory_member(run, child, inv, i, next)
+		last, named := verify_install_node(fd, part.name, child, part.mode, inv.tree.id.device)
+		if !named || !node_changed_as_expected(st, last, false, install_layout[i].parent == next) do err = .Identity
 	} else {
 		err = .Identity
 	}
-	if posix.close(child) != .OK do return .IO
-	return err
+	return close_install(run, child, err)
 }
 
 @(private)
-remove_owned :: proc(parent: posix.FD, name: cstring, mode: u16, id: dd.Root_ID) -> dd.Error {
-	if id == {} do return .Identity
+remove_owned :: proc(parent: posix.FD, name: cstring, mode: u16, pin: Metadata_Pin, cleanup: ^dd.Error) -> dd.Error {
+	if pin.id == {} do return .Identity
 	_, exists, err := named_install(parent, name)
 	if err != .None do return err
 	if exists {
-		fd, st, why := open_install_node(parent, name, mode, id.device)
+		fd, st, why := open_install_node(parent, name, mode, pin.id.device, cleanup)
 		if why != .None do return why
-		ok := identity(st) == id
+		ok := metadata_pin(st) == pin
 		flags: posix.AT_Flags
 		if mode & TYPE_MASK == DIR_MODE {
 			flags = {.REMOVEDIR}
-			_, why = list_install(fd, nil)
+			_, why = list_install(fd, nil, cleanup)
 			ok = ok && why == .None
 		}
-		last, named := verify_install_node(parent, name, fd, mode, id.device)
-		ok = ok && named && stable(st, last)
-		if posix.close(fd) != .OK do return .IO
-		if !ok || !named_id(parent, name, id) do return .Identity
+		last, named := verify_install_node(parent, name, fd, mode, pin.id.device)
+		ok = ok && named && same_node(st, last)
+		closed := posix.close(fd)
+		if closed != .OK do cleanup^ = .IO
+		if !ok do return .Identity
+		if closed != .OK do return .IO
+		final, still_named, stat_error := named_install(parent, name)
+		if stat_error != .None || !still_named || !stable(last.stat, final) do return .Identity
 		if posix.unlinkat(parent, name, flags) != .OK do return .IO
 	}
-	if !install_sync(parent) || !named_id(parent, name, {}) do return .IO
+	if !install_sync(parent) do return .IO
+	if !install_missing(parent, name) do return .Identity
 	return .None
 }
