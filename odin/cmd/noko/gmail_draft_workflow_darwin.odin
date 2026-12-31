@@ -98,9 +98,38 @@ gmail_draft_wipe :: proc(data: []u8) {
 }
 
 @(private)
+Gmail_Draft_Clock :: struct {
+	sample: Maybe(i64),
+	witness_consume: proc(now: i64) -> bool,
+}
+
+@(private)
+gmail_draft_now :: proc(clock: Gmail_Draft_Clock) -> i64 {
+	if now, fixed := clock.sample.?; fixed {return now}
+	return gmail_workflow_now(nil)
+}
+
+@(private)
+gmail_draft_cleanup :: proc(store: ^Gmail_Draft_Store, plan: ^intent.Plan, key: ^intent.Key,
+                            now: i64, clock: Gmail_Draft_Clock) {
+	// For a hypothetical sample, allow only consumed cleanup. Using the
+	// authenticated issue time also protects an unused body if status
+	// observes different marker state than the preceding eligibility check.
+	cleanup_now := i64(plan.issued) if clock.sample != nil else now
+	_, _ = intent.status(store.dir, plan, key, cleanup_now)
+}
+
+@(private)
 gmail_workflow_draft_approval :: proc(_: rawptr, view: fp.Gmail_View, binding: rh.Native_Gmail_Binding,
                                      preview: rh.Native_Connector_Preview, apply, confirm: string,
                                      fresh: bool) -> ([32]u8, bool) {
+	return gmail_draft_approval(view, binding, preview, apply, confirm, fresh, {})
+}
+
+@(private)
+gmail_draft_approval :: proc(view: fp.Gmail_View, binding: rh.Native_Gmail_Binding,
+                             preview: rh.Native_Connector_Preview, apply, confirm: string,
+                             fresh: bool, clock: Gmail_Draft_Clock) -> ([32]u8, bool) {
 	subject, valid := gmail_draft_subject(view, binding, preview)
 	if !valid {return {}, false}
 	bound := binding
@@ -111,20 +140,20 @@ gmail_workflow_draft_approval :: proc(_: rawptr, view: fp.Gmail_View, binding: r
 	defer mem.zero_explicit(&key, size_of(key))
 	plan: intent.Plan
 	if !gmail_draft_load(&store, apply, confirm, subject, &key, &plan) {return {}, false}
-	now := gmail_workflow_now(nil)
+	now := gmail_draft_now(clock)
 	if fresh {
 		if !intent.current(&plan, now) || !intent.unused(store.dir, &plan) {
-			_, _ = intent.status(store.dir, &plan, &key, now)
+			gmail_draft_cleanup(&store, &plan, &key, now, clock)
 			return {}, false
 		}
 		body, intact := gmail_draft_read_body(&store, &plan)
 		if !intact {return {}, false}
 		gmail_draft_wipe(body)
-		if !intent.unused(store.dir, &plan) || !intent.current(&plan, gmail_workflow_now(nil)) {return {}, false}
+		if !intent.unused(store.dir, &plan) || !intent.current(&plan, gmail_draft_now(clock)) {return {}, false}
 	} else if !intent.current(&plan, now) || !intent.unused(store.dir, &plan) {
 		// Verify the same commitment after consumption/expiry. Disk cleanup
 		// cannot turn an authenticated recovery into a new dispatch.
-		_, _ = intent.status(store.dir, &plan, &key, now)
+		gmail_draft_cleanup(&store, &plan, &key, now, clock)
 	}
 	linked := intent.linked(store.app, store.dir)
 	if !gmail_draft_close(&store) || !linked {return {}, false}
@@ -139,13 +168,14 @@ Gmail_Draft_Guard :: struct {
 	key: ^intent.Key,
 	physical: intent.Physical,
 	lease: ^auth.Lease,
+	clock: Gmail_Draft_Clock,
 }
 
 @(private)
 gmail_draft_current :: proc(guard: ^Gmail_Draft_Guard) -> bool {
 	return !transport.cancelled((^transport.Cancel)(guard.work.cancel)) &&
 	       time.tick_diff(time.tick_now(), guard.work.deadline) > 0 &&
-	       intent.current(guard.plan, gmail_workflow_now(nil)) && intent.linked(guard.store.app, guard.store.dir)
+	       intent.current(guard.plan, gmail_draft_now(guard.clock)) && intent.linked(guard.store.app, guard.store.dir)
 }
 
 @(private)
@@ -195,7 +225,8 @@ gmail_workflow_draft :: proc(_: rawptr, work: ^rh.Native_Gmail_Work) -> (rh.Nati
 // Clients are already restricted by the host. Tests can use the transport's
 // in-process loopback grant without adding a shipping CLI fixture switch.
 @(private)
-gmail_draft_dispatch :: proc(work: ^rh.Native_Gmail_Work, tokens, mail: ^transport.Client) -> (rh.Native_Gmail_Draft, rh.Native_Result) {
+gmail_draft_dispatch :: proc(work: ^rh.Native_Gmail_Work, tokens, mail: ^transport.Client,
+                            clock: Gmail_Draft_Clock = {}) -> (rh.Native_Gmail_Draft, rh.Native_Result) {
 	subject, valid := gmail_draft_subject(work.view, work.binding, work.dispatch.preview)
 	ticket := work.dispatch.ticket
 	if !valid || work.approval == {} || work.dispatch.policy == {} || work.dispatch.inode == 0 ||
@@ -209,9 +240,9 @@ gmail_draft_dispatch :: proc(work: ^rh.Native_Gmail_Work, tokens, mail: ^transpo
 	if !gmail_draft_load(&store, work.apply, work.confirm, subject, &key, &plan) ||
 	   !intent.equal(plan.confirmation, intent.Digest(work.approval)) {return {}, .Refused}
 	if !intent.unused(store.dir, &plan) {return {}, .Lost}
-	now := gmail_workflow_now(nil)
+	now := gmail_draft_now(clock)
 	if !intent.current(&plan, now) {
-		_, _ = intent.status(store.dir, &plan, &key, now)
+		gmail_draft_cleanup(&store, &plan, &key, now, clock)
 		return {}, .Refused
 	}
 	body, loaded := gmail_draft_read_body(&store, &plan)
@@ -225,7 +256,7 @@ gmail_draft_dispatch :: proc(work: ^rh.Native_Gmail_Work, tokens, mail: ^transpo
 		step = u32be(ticket.step), wave = u32be(ticket.wave), item = u32be(ticket.item)}
 	// lifetime: all referenced values are owned by this synchronous call or
 	// borrowed from the joined native worker.
-	guard := Gmail_Draft_Guard{work = work, store = &store, plan = &plan, key = &key, physical = physical}
+	guard := Gmail_Draft_Guard{work = work, store = &store, plan = &plan, key = &key, physical = physical, clock = clock}
 	bounded := work^
 	bounded.live_ctx, bounded.live, bounded.active = &guard, gmail_draft_refresh_live, gmail_draft_refresh_active
 	lease, acquired := gmail_workflow_lease(&bounded, tokens)
@@ -234,7 +265,9 @@ gmail_draft_dispatch :: proc(work: ^rh.Native_Gmail_Work, tokens, mail: ^transpo
 	guard.lease = &lease
 	if !gmail_workflow_lease_live(&bounded, &lease) {return {}, .Stopped}
 	if !gmail_draft_record_live(&guard) {return {}, .Refused}
-	if !intent.consume(store.dir, &plan, &key, physical, body, gmail_workflow_now(nil)) ||
+	consume_now := gmail_draft_now(clock)
+	if clock.witness_consume != nil && !clock.witness_consume(consume_now) {return {}, .Failed}
+	if !intent.consume(store.dir, &plan, &key, physical, body, consume_now) ||
 	   !gmail_draft_send_live(&guard) {return {}, .Lost}
 	env := gmail.Env{client = mail, cancel = (^transport.Cancel)(work.cancel), bearer = lease.access}
 	reply := gmailwrite.send_reviewed(&env, body, {work.deadline, {&guard, gmail_draft_send_live}})
