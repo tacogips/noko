@@ -44,7 +44,7 @@ source_read_expected_equal :: proc(a, b: ^local.Release_Source_Expected) -> bool
 	return true
 }
 
-@(private = "file")
+@(private)
 source_read_failure :: proc(primary, cleanup: dd.Error) -> Engine_Outcome {
 	if cleanup != .None || primary == .Recovery_Required do return {.Unknown, primary, cleanup}
 	if primary == .IO || primary == .Allocation do return {.Failed, primary, .None}
@@ -125,60 +125,17 @@ source_read_close :: proc(owner: ^Source_Read_Owner) -> Engine_Outcome {
 
 @(private = "file")
 source_read_fence :: proc(owner: ^Source_Read_Owner, failure: Engine_Outcome) -> Engine_Outcome {
-	if !engine_bad(owner._failure) do owner._failure = failure
-	return owner._failure
+	return source_read_fence_impl(owner, failure, false, nil)
 }
 
-@(private = "file")
+@(private)
 source_read_live :: proc(data: rawptr) -> dd.Error {
-	owner := (^Source_Read_Owner)(data)
-	if !engine_bad(owner._failure) {
-		grant, now, checked := owner._current(owner._data, owner._boundary)
-		if !engine_bad(checked) {
-			if grant != owner._grant || now == 0 || now < owner._clock {
-				checked = engine_refuse(.Authority)
-			} else if now >= grant.deadline || now >= owner._deadline {
-				checked = engine_refuse(.Timeout)
-			} else {
-				owner._clock = now
-			}
-		}
-		if engine_bad(checked) do source_read_fence(owner, checked)
-	}
-	if !engine_bad(owner._failure) do return .None
-	return engine_normalize(owner._failure).primary
+	return source_read_live_impl((^Source_Read_Owner)(data), false, nil)
 }
 
 @(private = "file")
 source_read_locked :: proc(owner: ^Source_Read_Owner) -> (local.Release_Source, Engine_Outcome) {
-	if source_read_live(owner) != .None do return {}, owner._failure
-	// lifetime: deliverylocal calls this lease synchronously and retains no callback data.
-	next, read := local.read_release_source(&owner._workspace, owner._expected,
-	                                       {data = owner, current = source_read_live}, owner._allocator)
-	if engine_bad(owner._failure) {
-		local.release_source_destroy(&next)
-		if owner._failure.cleanup == .None do owner._failure.cleanup = read.cleanup
-		if owner._failure.cleanup != .None do owner._failure.status = .Unknown
-		return {}, owner._failure
-	}
-	if read.decision != .Allow || read.publication != .Unchanged || read.primary != .None || read.cleanup != .None {
-		local.release_source_destroy(&next)
-		if read.decision == .Recovery_Required || read.publication == .Recovery_Required {
-			return {}, {.Unknown, read.primary, read.cleanup}
-		}
-		primary := read.primary
-		if primary == .None && read.cleanup == .None do primary = .Recovery_Required
-		return {}, source_read_failure(primary, read.cleanup)
-	}
-	if source_read_live(owner) != .None {
-		local.release_source_destroy(&next)
-		return {}, owner._failure
-	}
-	if !local.baseline_matches(owner._baseline, &next) {
-		local.release_source_destroy(&next)
-		return {}, engine_refuse(.Identity)
-	}
-	return next, engine_ok()
+	return source_read_locked_impl(owner, false, nil)
 }
 
 @(private = "file")

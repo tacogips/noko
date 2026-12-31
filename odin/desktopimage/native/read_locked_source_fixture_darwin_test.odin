@@ -1,0 +1,449 @@
+#+test
+
+#+build darwin
+package imagenative
+
+import di ".."
+import dd "../../desktopdelivery"
+import local "../../desktopdelivery/local"
+import "core:compress/deflate"
+import "core:fmt"
+import "core:hash"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+
+// The published tree uses the existing source-walk fixture wire layout.
+// Its setup is file-private. Reuse the shared independent baseline inspector
+// and synthetic vectors while keeping this tree constructor in the test cut.
+foreign import locked_source_fixture_libc "system:c"
+foreign locked_source_fixture_libc {
+	@(private, link_name = "flock")
+	locked_source_fixture_flock :: proc "c"(fd, operation: i32) -> i32 ---
+}
+
+@(private = "file")
+LOCKED_SOURCE_BUILD_LEAF :: "build-2f000000000000000000000000000000"
+@(private = "file")
+LOCKED_SOURCE_STAGE_LEAF :: "stage-00000000000000000000000000000053"
+@(private = "file")
+LOCKED_SOURCE_EVIDENCE_LEAF :: "stage-metadata-00000000000000000000000000000053"
+@(private = "file")
+LOCKED_SOURCE_FIXTURE_PLIST :: #load("../../../packaging/desktop/stage-info.plist.in", string)
+
+@(private = "file")
+Locked_Source_Fixture_Wire :: struct {
+	bytes: [8192]u8,
+	at: int,
+}
+
+@(private = "file")
+locked_source_fixture_raw :: proc(w: ^Locked_Source_Fixture_Wire, bytes: []u8) {
+	copy(w.bytes[w.at:w.at+len(bytes)], bytes)
+	w.at += len(bytes)
+}
+
+@(private = "file")
+locked_source_fixture_u32 :: proc(w: ^Locked_Source_Fixture_Wire, n: u32) {
+	v := [1]u32be{u32be(n)}
+	locked_source_fixture_raw(w, mem.slice_to_bytes(v[:]))
+}
+
+@(private = "file")
+locked_source_fixture_u64 :: proc(w: ^Locked_Source_Fixture_Wire, n: u64) {
+	v := [1]u64be{u64be(n)}
+	locked_source_fixture_raw(w, mem.slice_to_bytes(v[:]))
+}
+
+@(private = "file")
+locked_source_fixture_text :: proc(w: ^Locked_Source_Fixture_Wire, s: string) {
+	locked_source_fixture_u32(w, u32(len(s)))
+	locked_source_fixture_raw(w, transmute([]u8)s)
+}
+
+@(private = "file")
+locked_source_fixture_member :: proc(w: ^Locked_Source_Fixture_Wire, m: dd.Member) {
+	d := m.digest
+	locked_source_fixture_text(w, m.name)
+	locked_source_fixture_u32(w, u32(m.kind))
+	locked_source_fixture_u32(w, u32(m.role))
+	locked_source_fixture_u32(w, u32(m.mode))
+	locked_source_fixture_u64(w, m.length)
+	locked_source_fixture_raw(w, d[:])
+}
+
+@(private = "file")
+locked_source_fixture_be32 :: proc(out: []u8, n: u32) {
+	v := [1]u32be{u32be(n)}
+	copy(out, mem.slice_to_bytes(v[:]))
+}
+
+@(private = "file")
+locked_source_fixture_png_chunk :: proc(out: []u8, name: string, payload: []u8) -> int {
+	end := 8 + len(payload)
+	locked_source_fixture_be32(out[0:4], u32(len(payload)))
+	copy(out[4:], name)
+	copy(out[8:], payload)
+	locked_source_fixture_be32(out[end:end+4], hash.crc32(out[4:end]))
+	return end+4
+}
+
+@(private = "file")
+locked_source_fixture_icon :: proc(out: []u8) -> (int, bool) {
+	tags := [?]string{"icp4", "icp5", "ic07", "ic08", "ic09", "ic10", "ic11", "ic12", "ic13", "ic14"}
+	sizes := [?]int{16, 32, 128, 256, 512, 1024, 32, 64, 256, 512}
+	at := 8
+	for tag, i in tags {
+		start := at
+		side := sizes[i]
+		rows, allocated := make([]u8, side*(side+1))
+		if allocated != nil do return 0, false
+		defer delete(rows)
+		compressed: [dynamic]u8
+		defer delete(compressed)
+		if deflate.compress_zlib(&compressed, rows) != nil || len(out)-at < 65+len(compressed) do return 0, false
+		copy(out[at:], tag)
+		copy(out[at+8:], "\x89PNG\r\n\x1a\n")
+		at += 16
+		header: [13]u8
+		locked_source_fixture_be32(header[0:4], u32(side))
+		locked_source_fixture_be32(header[4:8], u32(side))
+		header[8] = 8
+		at += locked_source_fixture_png_chunk(out[at:], "IHDR", header[:])
+		at += locked_source_fixture_png_chunk(out[at:], "IDAT", compressed[:])
+		at += locked_source_fixture_png_chunk(out[at:], "IEND", nil)
+		locked_source_fixture_be32(out[start+4:start+8], u32(at-start))
+	}
+	copy(out, "icns")
+	locked_source_fixture_be32(out[4:8], u32(at))
+	return at, true
+}
+
+@(private)
+Locked_Source_Fixture_Root :: enum { Workspace, Run, Export, Toolchain, Parent }
+
+@(private)
+Locked_Source_Fixture :: struct {
+	tmp: string,
+	roots: [Locked_Source_Fixture_Root]^os.File,
+	canonical: [Locked_Source_Fixture_Root][1024]u8,
+	build, stage, app: posix.FD,
+	images: [dd.Role][27]u32le,
+	icon: [64*1024]u8,
+	evidence: Locked_Source_Fixture_Wire,
+	projection: Approval_Projection,
+	expected: local.Release_Source_Expected,
+	baseline: local.Release_Baseline,
+	input: Engine_Input,
+	request_wire: [8192]u8,
+}
+
+@(private = "file")
+locked_source_fixture_id :: proc(s: posix.stat_t) -> dd.Root_ID {
+	return {u64(u32(s.st_dev)), u64(s.st_ino)}
+}
+
+@(private = "file")
+locked_source_fixture_dir :: proc(parent: posix.FD, leaf: cstring, mode: u16) -> posix.FD {
+	if posix.mkdirat(parent, leaf, transmute(posix.mode_t)mode) != .OK do return -1
+	return posix.openat(parent, leaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+}
+
+@(private = "file")
+locked_source_fixture_write :: proc(t: ^testing.T, parent: posix.FD, leaf: cstring, mode: u16, bytes: []u8) -> bool {
+	permissions := transmute(posix.mode_t)mode
+	fd := posix.openat(parent, leaf, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, permissions)
+	if !testing.expect(t, fd >= 0) do return false
+	ok := posix.fchmod(fd, permissions) == .OK
+	remaining := bytes
+	for ok && len(remaining) > 0 {
+		n := posix.write(fd, raw_data(remaining), uint(len(remaining)))
+		if n < 0 && posix.errno() == .EINTR do continue
+		ok = n > 0 && n <= len(remaining)
+		if ok do remaining = remaining[n:]
+	}
+	closed := posix.close(fd)
+	return testing.expect(t, ok && closed == .OK)
+}
+
+@(private)
+locked_source_fixture_close :: proc(t: ^testing.T, f: ^Locked_Source_Fixture) {
+	for fd in ([?]posix.FD{f.app, f.stage, f.build}) {
+		if fd >= 0 do testing.expect_value(t, posix.close(fd), .OK)
+	}
+	for file in f.roots {
+		if file != nil do testing.expect_value(t, os.close(file), nil)
+	}
+	if f.tmp != "" {
+		testing.expect_value(t, os.remove_all(f.tmp), nil)
+		delete(f.tmp)
+	}
+}
+
+@(private = "file")
+locked_source_fixture_roots :: proc(t: ^testing.T, f: ^Locked_Source_Fixture, r: ^Approval_Request) -> bool {
+	tmpdir := posix.getenv("TMPDIR")
+	if !testing.expect(t, tmpdir != nil, "Use the coordinator's private TMPDIR") do return false
+	tmp, made := os.make_directory_temp(string(tmpdir), "noko source locked-*", context.allocator)
+	if !testing.expect_value(t, made, nil) do return false
+	f.tmp = tmp
+	dirs := [Locked_Source_Fixture_Root]string{
+		.Workspace = "run owner/workspace",
+		.Run = "run owner",
+		.Export = "reviewed export",
+		.Toolchain = "reviewed tools",
+		.Parent = "release parent",
+	}
+	if !testing.expect_value(t, os.make_directory(fmt.tprintf("%s/run owner", tmp), os.perm(0o700)), nil) do return false
+	roots: [Locked_Source_Fixture_Root]local.Release_Source_Root
+	for dir, i in dirs {
+		name := fmt.tprintf("%s/%s", tmp, dir)
+		if i != .Run && !testing.expect_value(t, os.make_directory(name, os.perm(0o700)), nil) do return false
+		file, opened := os.open(name)
+		if !testing.expect_value(t, opened, nil) do return false
+		f.roots[i] = file
+		fd := posix.FD(os.fd(file))
+		st: posix.stat_t
+		path := &f.canonical[i]
+		if !testing.expect(t, posix.fstat(fd, &st) == .OK &&
+		                      posix.fcntl(fd, posix.FCNTL_Cmd(50), raw_data(path[:])) >= 0) {
+			return false
+		}
+		n := strings.index_byte(string(path[:]), 0)
+		if !testing.expect(t, n > 0) do return false
+		roots[i] = {locked_source_fixture_id(st), string(path[:n])}
+	}
+	r.workspace, r.metadata_owner = roots[.Workspace], roots[.Run]
+	r.source, r.toolchain, r.parent = roots[.Export], roots[.Toolchain], roots[.Parent]
+	return testing.expect(t, locked_source_fixture_flock(i32(os.fd(f.roots[.Run])), 2 | 4) == 0)
+}
+
+@(private = "file")
+locked_source_fixture_build :: proc(t: ^testing.T, f: ^Locked_Source_Fixture, r: ^Approval_Request) -> bool {
+	r.build.generation = {0 = 0x2f}
+	r.bundle.generation = {15 = 0x53}
+	ws := posix.FD(os.fd(f.roots[.Workspace]))
+	f.build = locked_source_fixture_dir(ws, LOCKED_SOURCE_BUILD_LEAF, 0o700)
+	if !testing.expect(t, f.build >= 0) do return false
+	leaves := [dd.Role]cstring{.App = "noko-app", .CLI = "noko", .Storage = "noko-storage"}
+	entries := [dd.Role]string{.App = "odin/cmd/noko-app", .CLI = "odin/cmd/noko", .Storage = "odin/cmd/noko-storage"}
+	vets := [dd.Role]string{
+		.App = "-vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen",
+		.CLI = "-vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,searchcli,workcli,workplan,workview,quotacli,storagecli",
+		.Storage = "-vet-packages:main,storage",
+	}
+	w: Locked_Source_Fixture_Wire
+	locked_source_fixture_text(&w, "noko-desktop-build/v1")
+	locked_source_fixture_raw(&w, r.build.generation[:])
+	locked_source_fixture_text(&w, r.stage.version)
+	locked_source_fixture_u64(&w, r.stage.build_number)
+	locked_source_fixture_text(&w, r.revision)
+	locked_source_fixture_raw(&w, r.source_snapshot[:])
+	locked_source_fixture_raw(&w, r.toolchain_snapshot[:])
+	locked_source_fixture_u32(&w, u32(dd.Build_Mode.Release))
+	locked_source_fixture_text(&w, "darwin_arm64")
+	locked_source_fixture_u32(&w, u32(len(r.dependencies)))
+	for dependency in r.dependencies {
+		digest := dependency.identity
+		locked_source_fixture_text(&w, dependency.name)
+		locked_source_fixture_raw(&w, digest[:])
+	}
+	for role in dd.Role {
+		leaf := string(leaves[role])
+		output := fmt.tprintf("-out:%s/.build-2f000000000000000000000000000000/%s", r.workspace.path, leaf)
+		words := [?]string{
+			fmt.tprintf("%s/odin", r.toolchain.path), "build", entries[role], "-target:darwin_arm64",
+			"-minimum-os-version:14.0", "-thread-count:1", "-no-rpath", "-extra-linker-flags:-Wl,-no_source_version",
+			"-vet", "-vet-nil-deref", "-vet-uninitialized", "-vet-atomic-access", vets[role], "-o:speed", output,
+			fmt.tprintf("-define:NOKO_VERSION=%s", r.stage.version),
+		}
+		count := len(words) if role == .CLI else len(words)-1
+		r.arguments[role].count = u32(count)
+		copy(r.arguments[role].words[:], words[:count])
+		locked_source_fixture_u32(&w, u32(count))
+		for word in words[:count] do locked_source_fixture_text(&w, word)
+
+		f.images[role] = ENGINE_TEST_MACH
+		f.images[role][26] = u32le(1+u32(role))
+		bytes := mem.slice_to_bytes(f.images[role][:])
+		if !locked_source_fixture_write(t, f.build, leaves[role], 0o755, bytes) do return false
+		locked_source_fixture_member(&w, {leaf, .Executable, role, 0o755, u64(len(bytes)), dd.digest_bytes(bytes)})
+	}
+	bytes := w.bytes[:w.at]
+	r.build.digest = dd.digest_bytes(bytes)
+	r.stage.build_digest = r.build.digest
+	return locked_source_fixture_write(t, f.build, "build.record", 0o600, bytes)
+}
+
+@(private = "file")
+LOCKED_SOURCE_FIXTURE_LEAVES :: [?]cstring{"Contents", "Info.plist", "MacOS", "noko", "noko-app", "noko-storage", "Resources", "NokoAppIcon.icns"}
+@(private = "file")
+LOCKED_SOURCE_FIXTURE_PARENTS :: [?]int{0, 1, 1, 3, 3, 3, 1, 7}
+
+@(private = "file")
+locked_source_fixture_app_pin :: proc(t: ^testing.T, fd: posix.FD, r: ^Approval_Request, w: ^Locked_Source_Fixture_Wire,
+                              slot: string, kind: Held_Metadata_Kind) -> bool {
+	scope := Held_Metadata_Scope{r.run, r.attempt, {0 = 1}, r.workspace.id, r.workspace.id, slot, kind}
+	pin, seen := held_metadata_reobserve(fd, scope, {mode = .No_Ticket}, nil)
+	if !testing.expect_value(t, seen, Held_Metadata_Failure{}) do return false
+	locked_source_fixture_u64(w, pin.identity.id.device)
+	locked_source_fixture_u64(w, pin.identity.id.inode)
+	digest := pin.stamp.digest
+	locked_source_fixture_raw(w, []u8{pin.stamp.tag})
+	locked_source_fixture_raw(w, digest[:])
+	return true
+}
+
+@(private = "file")
+locked_source_fixture_evidence :: proc(t: ^testing.T, f: ^Locked_Source_Fixture, r: ^Approval_Request, leaf: cstring) -> bool {
+	w := &f.evidence
+	w^ = {}
+	locked_source_fixture_raw(w, transmute([]u8)string("NOKO-STAGE-METADATA\x00\x01"))
+	locked_source_fixture_u64(w, r.workspace.id.device)
+	locked_source_fixture_u64(w, r.workspace.id.inode)
+	locked_source_fixture_raw(w, r.bundle.generation[:])
+	locked_source_fixture_raw(w, r.bundle.digest[:])
+	if !locked_source_fixture_app_pin(t, f.app, r, w, dd.BUNDLE_NAME, .Directory) do return false
+	for m in r.stage.members {
+		path: [256]u8
+		copy(path[:], m.name)
+		flags: posix.O_Flags = {.NOFOLLOW, .NONBLOCK, .CLOEXEC}
+		kind := Held_Metadata_Kind.File
+		if m.kind == .Directory {
+			flags += {.DIRECTORY}
+			kind = .Directory
+		}
+		fd := posix.openat(f.app, cstring(raw_data(path[:])), flags)
+		if !testing.expect(t, fd >= 0) do return false
+		ok := locked_source_fixture_app_pin(t, fd, r, w, m.name, kind)
+		closed := posix.close(fd)
+		if !testing.expect(t, ok && closed == .OK) do return false
+	}
+	sum := dd.digest_bytes(w.bytes[:w.at])
+	locked_source_fixture_raw(w, sum[:])
+	return locked_source_fixture_write(t, posix.FD(os.fd(f.roots[.Run])), leaf, 0o400, w.bytes[:w.at])
+}
+
+@(private = "file")
+locked_source_fixture_stage :: proc(t: ^testing.T, f: ^Locked_Source_Fixture, r: ^Approval_Request) -> bool {
+	ws := posix.FD(os.fd(f.roots[.Workspace]))
+	f.stage = locked_source_fixture_dir(ws, LOCKED_SOURCE_STAGE_LEAF, 0o700)
+	if !testing.expect(t, f.stage >= 0) do return false
+	f.app = locked_source_fixture_dir(f.stage, dd.BUNDLE_NAME, 0o755)
+	if !testing.expect(t, f.app >= 0) do return false
+	dirs: [dd.BUNDLE_MEMBER_COUNT+1]posix.FD
+	for &fd in dirs do fd = -1
+	defer for fd in dirs[1:] {
+		if fd >= 0 do testing.expect_value(t, posix.close(fd), .OK)
+	}
+	dirs[0] = f.app
+	icon_size, icon_ok := locked_source_fixture_icon(f.icon[:])
+	if !testing.expect(t, icon_ok) do return false
+	short, version_err := dd.short_version(r.stage.version)
+	if !testing.expect_value(t, version_err, dd.Error.None) do return false
+	plist := fmt.tprintf(LOCKED_SOURCE_FIXTURE_PLIST, short, r.stage.build_number)
+	layout := [dd.BUNDLE_MEMBER_COUNT]dd.Member{
+		{name = "Contents", kind = .Directory, mode = 0o755},
+		{name = "Contents/Info.plist", kind = .Plist, mode = 0o644},
+		{name = "Contents/MacOS", kind = .Directory, mode = 0o755},
+		{name = "Contents/MacOS/noko", kind = .Executable, role = .CLI, mode = 0o755},
+		{name = "Contents/MacOS/noko-app", kind = .Executable, role = .App, mode = 0o755},
+		{name = "Contents/MacOS/noko-storage", kind = .Executable, role = .Storage, mode = 0o755},
+		{name = "Contents/Resources", kind = .Directory, mode = 0o755},
+		{name = "Contents/Resources/NokoAppIcon.icns", kind = .Icon, mode = 0o644},
+	}
+	parents, leaves := LOCKED_SOURCE_FIXTURE_PARENTS, LOCKED_SOURCE_FIXTURE_LEAVES
+	for &m, i in r.stage.members {
+		m = layout[i]
+		parent, leaf := dirs[parents[i]], leaves[i]
+		if m.kind == .Directory {
+			dirs[i+1] = locked_source_fixture_dir(parent, leaf, m.mode)
+			if !testing.expect(t, dirs[i+1] >= 0) do return false
+			continue
+		}
+		bytes: []u8
+		#partial switch m.kind {
+		case .Executable: bytes = mem.slice_to_bytes(f.images[m.role][:])
+		case .Plist: bytes = transmute([]u8)plist
+		case .Icon: bytes = f.icon[:icon_size]
+		}
+		m.length, m.digest = u64(len(bytes)), dd.digest_bytes(bytes)
+		if !locked_source_fixture_write(t, parent, leaf, m.mode, bytes) do return false
+	}
+	perms: u16 = 0o755
+	for fd in dirs {
+		if fd >= 0 && !testing.expect_value(t, posix.fchmod(fd, transmute(posix.mode_t)perms), .OK) do return false
+	}
+	r.icon = dd.digest_bytes(f.icon[:icon_size])
+	w: Locked_Source_Fixture_Wire
+	locked_source_fixture_text(&w, "noko-desktop-tree/v1")
+	locked_source_fixture_u32(&w, dd.BUNDLE_MEMBER_COUNT)
+	for m in r.stage.members do locked_source_fixture_member(&w, m)
+	r.stage.tree_digest = dd.digest_bytes(w.bytes[:w.at])
+	w.at = 0
+	locked_source_fixture_text(&w, "noko-desktop-bundle/v1")
+	locked_source_fixture_raw(&w, r.bundle.generation[:])
+	locked_source_fixture_raw(&w, r.stage.build_digest[:])
+	locked_source_fixture_text(&w, r.stage.version)
+	locked_source_fixture_u64(&w, r.stage.build_number)
+	locked_source_fixture_u32(&w, dd.BUNDLE_MEMBER_COUNT)
+	for m in r.stage.members do locked_source_fixture_member(&w, m)
+	locked_source_fixture_raw(&w, r.stage.tree_digest[:])
+	r.bundle.digest = dd.digest_bytes(w.bytes[:w.at])
+	return locked_source_fixture_write(t, f.stage, "bundle.record", 0o600, w.bytes[:w.at]) &&
+	       locked_source_fixture_evidence(t, f, r, LOCKED_SOURCE_EVIDENCE_LEAF)
+}
+
+@(private = "file")
+locked_source_fixture_hex :: proc(id: dd.ID) -> string {
+	out: [32]u8
+	for b, i in id {
+		copy(out[2*i:2*i+2], fmt.tprintf("%02x", b))
+	}
+	return fmt.tprintf("%s", string(out[:]))
+}
+
+@(private)
+locked_source_fixture_make :: proc(t: ^testing.T, f: ^Locked_Source_Fixture) -> bool {
+	f.build, f.stage, f.app = -1, -1, -1
+	r, re := approval_decode(Approval_Request, transmute([]u8)string(approval_vector_request))
+	o, oe := approval_decode(Approval_Open, transmute([]u8)string(approval_vector_open_produce))
+	if !testing.expect(t, re == .None && oe == .None) do return false
+	if !locked_source_fixture_roots(t, f, &r) || !locked_source_fixture_build(t, f, &r) || !locked_source_fixture_stage(t, f, &r) do return false
+	g := &o.grant
+	g.workspace, g.metadata_owner, g.parent = r.workspace.id, r.metadata_owner.id, r.parent.id
+	n, encoded := approval_encode(f.request_wire[:], r)
+	if !testing.expect_value(t, encoded, dd.Error.None) do return false
+	o.request_bytes = f.request_wire[:n]
+	g.request = dd.digest_bytes(o.request_bytes)
+	cmd := di.Image_Command{.Produce, r.build, r.bundle, di.Command_Request_Digest(g.request), {}}
+	projected, err := approval_project(&o, g.request, g.policy, &r.stage, cmd, .Read_Authority)
+	if !testing.expect_value(t, err, dd.Error.None) do return false
+	f.projection = projected
+	f.expected, err = approval_source_expected(&f.projection)
+	if !testing.expect_value(t, err, dd.Error.None) do return false
+	p := &f.projection
+	candidate := fmt.tprintf("%s/candidate-%s", r.parent.path, locked_source_fixture_hex(g.attempt))
+	work := fmt.tprintf("%s/work-%s", r.parent.path, locked_source_fixture_hex(g.nonce))
+	f.input = {
+		grant = p.grant, authority = &p.authority, stage = &p.stage, policy = &p.policy,
+		source = &f.expected, signing_text = p.signing_text, asset = p.asset, allocator = context.allocator,
+		paths = {
+			source = fmt.tprintf("%s/SOURCE", candidate), app = fmt.tprintf("%s/SOURCE/Noko.app", candidate),
+			dmg = fmt.tprintf("%s/%s", candidate, p.asset), zip = fmt.tprintf("%s/archive.zip", work),
+			entitlements = fmt.tprintf("%s/empty.plist", work), mountpoint = fmt.tprintf("%s/mount", work),
+		},
+	}
+	baseline, inspected := source_fixture_inspect_baseline(t, locked_source_fixture_fd(f, .Workspace), locked_source_fixture_fd(f, .Run),
+	                                                       &f.expected)
+	if !inspected do return false
+	f.baseline = baseline
+	return true
+}
+
+@(private)
+locked_source_fixture_fd :: proc(f: ^Locked_Source_Fixture, root: Locked_Source_Fixture_Root) -> posix.FD {
+	return posix.FD(os.fd(f.roots[root]))
+}
