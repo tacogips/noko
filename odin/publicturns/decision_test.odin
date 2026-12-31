@@ -182,7 +182,7 @@ perform_decision_fixture :: proc(d: policy.Decision_Destination, ctl: httpturns.
 
 @(private = "file")
 Decision_Case :: enum {
- Unavailable, Success, No_Usage, Empty_Extraction, Reader_Mismatch, Grant_Copy, Body_Digest, Invalid_Schema,
+ Unavailable, Success, No_Usage, Empty_Extraction, Reader_Mismatch, Loopback_Entry, Grant_Copy, Body_Digest, Invalid_Schema,
  Credential_Empty, Credential_Colon, Credential_Large, Credential_Max, Credential_Close, Credential_Revoked,
  Encoded_Limit, Response_Limit, Result_Limit,
  Status_201, Status_302, Status_401, Status_402, Status_429, Status_503,
@@ -322,7 +322,8 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  status := fixture_status(scenario)
  response_body := fixture_response(model, expected_destination, scenario)
  response_size := len(response_body) if scenario != .Response_Limit else 1024 * 1024 + 1
- f.response = fmt.tprintf("HTTP/1.1 %d Fixture\r\nContent-Length: %d\r\n\r\n%s", status, response_size, response_body)
+ location := "Location: https://unapproved.invalid/second\r\n" if scenario == .Status_302 else ""
+ f.response = fmt.tprintf("HTTP/1.1 %d Fixture\r\nContent-Length: %d\r\n%s\r\n%s", status, response_size, location, response_body)
  #partial switch scenario {
  case .Interim: f.response = fmt.tprintf("HTTP/1.1 100 Continue\r\n\r\n%s", f.response)
  case .Chunked: f.response = fmt.tprintf("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(response_body), response_body)
@@ -353,7 +354,13 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
  if scenario == .Body_Digest { bytes = transmute([]u8)fmt.tprintf("%s ", input[1:]) }
  g_decision_fixture = &f
  defer g_decision_fixture = nil
- result, report := httpturns.decision_run_public(supplied_grant, &run, route, bytes, authority, reader, a)
+ result: httpturns.Decision_Result
+ report: httpturns.Decision_Report
+ if scenario == .Loopback_Entry {
+  result, report = httpturns.decision_run(supplied_grant, &run, route, bytes, a)
+ } else {
+  result, report = httpturns.decision_run_public(supplied_grant, &run, route, bytes, authority, reader, a)
+ }
  defer httpturns.decision_result_destroy(&result)
  label := fmt.tprintf("%v/%v", expected_destination, scenario)
  released := f.releases == 1 && f.closes == 1 && f.cleanups == 1 && f.credential_closes == 1
@@ -365,7 +372,7 @@ run_public_case :: proc(t: ^testing.T, expected_destination: pt.Destination, sce
   return alloc.seen
  }
  #partial switch scenario {
- case .Unavailable, .Reader_Mismatch, .Grant_Copy:
+ case .Unavailable, .Reader_Mismatch, .Loopback_Entry, .Grant_Copy:
   testing.expectf(t, result.line == nil && grant.state == .Fresh && run.phase == .Idle && f.credential_reads == 0 && f.opens == 0, "%s: %v", label, report)
   return alloc.seen
  case .Body_Digest, .Invalid_Schema, .Credential_Revoked:

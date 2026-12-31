@@ -53,7 +53,8 @@ decision_request_valid :: proc(d: policy.Decision_Destination, req: http.Request
 perform_decision_ops :: proc(ops: Ops, gate: ^Gate, d: policy.Decision_Destination, ctl: httpturns.Public_Control,
  req: http.Request, wrapper: httpturns.Decision_Connection_Wrapper, a: mem.Allocator) -> (http.Response, http.Failure, httpturns.Public_End) {
  dest := decision_destination(d)
- if dest == .None || !decision_request_valid(d, req) || wrapper.ctx == nil || wrapper.wrap == nil ||
+ if dest == .None || !pt.typed_uri_allowed(dest, req.uri) || !decision_request_valid(d, req) ||
+    wrapper.ctx == nil || wrapper.wrap == nil ||
     ctl.deadline_ms > u64(max(i64) / pt.MS_TO_NS) {
   return {}, before_dial(.Policy_Denied), {}
  }
