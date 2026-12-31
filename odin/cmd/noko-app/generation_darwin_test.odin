@@ -127,9 +127,9 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 	// Canonical state is produced by the public delivery encoder.
 	managed_launch_test_record :: proc(previous: bool) -> (Generation_Record, bool) {
 		state := dd.State{
-			root = {1, 12}, sequence = 9, current = {{1}, {2}},
+			root = {1, 12}, sequence = 9, current = {{0 = 1}, {0 = 2}},
 		}
-		if previous do state.previous = {{3}, {4}}
+		if previous do state.previous = {{0 = 3}, {0 = 4}}
 		state_bytes, err := dd.encode_state(state, context.allocator)
 		if err != .None do return {}, false
 		defer delete(state_bytes)
@@ -174,7 +174,7 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 
 	managed_launch_test_write :: proc(fd: px.FD, bytes: []u8) -> bool {
 		for at := 0; at < len(bytes); {
-			n := int(px.write(fd, raw_data(bytes[at:]), uint(len(bytes)-at)))
+			n := int(px.write(fd, raw_data(bytes[at:]), uint(len(bytes[at:]))))
 			if n < 0 && px.errno() == .EINTR do continue
 			if n <= 0 || n > len(bytes)-at do return false
 			at += n

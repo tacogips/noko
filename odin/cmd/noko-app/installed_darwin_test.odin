@@ -33,7 +33,7 @@ when #config(NOKO_MANAGED_LAUNCH_TESTS, false) {
 		defer testing.expect(t, px.unlinkat(box, "bundle.record", {}) == .OK)
 		defer testing.expect(t, px.close(manifest) == .OK)
 
-		pin := dd.Bundle_Pin{{1}, dd.digest_bytes(data)}
+		pin := dd.Bundle_Pin{{0 = 1}, dd.digest_bytes(data)}
 		bytes, read := installed_manifest(fd, device, pin, context.allocator)
 		testing.expect_value(t, read, dd.Error.None)
 		testing.expect_value(t, string(bytes), string(data))

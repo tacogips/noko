@@ -48,7 +48,7 @@ is_open :: proc(fd: posix.FD) -> bool {
 }
 
 // A new private folder under TMPDIR, canonical as approot asks.
-@(private = "file")
+@(private)
 private_home :: proc(t: ^testing.T) -> (string, bool) {
 	base := posix.getenv("TMPDIR")
 	resolved: [posix.PATH_MAX]u8
