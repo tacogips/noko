@@ -59,6 +59,7 @@ Grant :: struct {
 	subject, scopes, client_id:          string, // not secret
 	access, refresh_key, client_private: secret.Secret,
 	expires_at:                          i64, // Unix seconds, 0 never expires
+	policy:                              string, // canonical bytes from the family codec
 }
 
 State :: enum u8 {
@@ -94,13 +95,30 @@ same_sign_in :: proc "contextless" (seen, now: Observed) -> bool {
 	return same_login(seen.login, now.login)
 }
 
-// No secret.
+// Private inspection data. The strings belong to the caller.
 Summary :: struct {
 	state:           State,
 	generation:      u64,
 	login:           Login,
 	expires_at:      i64,
 	subject, scopes: string,
+	policy:          string,
+}
+
+// The family borrows the validated subject and canonical policy for one call.
+// Generation is the exact observed generation, including for a forced refresh.
+Policy_Binding :: struct {
+	subject, policy: string,
+	login:           Login,
+	generation:      u64,
+}
+
+// True only for the exact active snapshot authorized for dispatch.
+matches_policy_binding :: proc "contextless" (binding: Policy_Binding, summary: Summary) -> bool {
+	return summary.state == .Active && same_login(binding.login, summary.login) &&
+	       binding.generation != 0 && binding.generation == summary.generation &&
+	       binding.subject != "" && binding.subject == summary.subject &&
+	       binding.policy != "" && binding.policy == summary.policy
 }
 
 // The store takes ownership; a nil refresh_key keeps the old one.
@@ -140,6 +158,9 @@ Acquire :: struct {
 	// until the locked read, which must find that same file: .Conflict
 	// otherwise, before anything is used, sent or written.
 	force:            bool,
+	// Required for a policy-bound record. For a Google profile, also supply
+	// indexed_subject. This binding supplies the login for the index check.
+	policy_binding:   Maybe(Policy_Binding),
 }
 
 Lease :: struct {

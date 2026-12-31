@@ -33,7 +33,7 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 	return .Unsupported
 }
 
-revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil) -> Status {
+revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil, policy_binding: Maybe(Policy_Binding) = nil) -> Status {
 	return .Unsupported
 }
 

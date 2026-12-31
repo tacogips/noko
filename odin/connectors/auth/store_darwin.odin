@@ -107,7 +107,7 @@ load :: proc(dir: i32, service, account: string, allocator: mem.Allocator, pin: 
 	if n > MAX_RECORD {return {}, .Too_Large}
 	r, st = decode(buf[:n], service, account, allocator)
 	if st == .Ok && index.login != {} && (r.login != index.login || r.grant.subject != indexed_subject(index.role)) {
-		record_destroy(&r)
+		record_destroy(&r, allocator)
 		return {}, .Conflict
 	}
 	if pin != nil && st == .Ok {
@@ -149,6 +149,10 @@ dir_calls: Dir_Calls
 // system.
 @(private, thread_local)
 record_close: proc "c" (fd: posix.FD) -> posix.result
+
+// Directory sync after record rename, replaceable by synthetic fault tests.
+@(private, thread_local)
+record_dir_sync: proc "c" (fd: posix.FD) -> posix.result
 
 // The names live in temporary memory. A scan that did not reach its end, or
 // could not be closed, gives no names: nobody acts on a part of a directory.
@@ -200,9 +204,13 @@ store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: 
 	data, fits := encode(buf, service, account, generation, state, login, g)
 	if !fits {return .Too_Large}
 	// A replacement can never inherit an index belonging to the old inode.
-	if service == "google" && !invalidate_role(dir, account) {return .IO}
+	// For bound profiles the old index remains valid until the record rename.
+	if service == "google" && g.policy == "" && !invalidate_role(dir, account) {return .IO}
 	st := account_write(s, dir, service, account, ".cred", data)
 	if st != .Ok {return st}
+	if service == "google" && g.policy != "" && state != .Active && !invalidate_role(dir, account) {
+		return .Ambiguous
+	}
 	if service == "google" && state == .Active {
 		role := indexed_role(g.subject)
 		if role != 0 && !publish_role(s, dir, service, account, role, login) {return .Ambiguous}
@@ -236,7 +244,8 @@ account_write :: proc(s: ^Store, dir: i32, service, account, suffix: string, dat
 	if !same_dir(s, service, dir) {return .Unsafe}
 	if auth_renameat(dir, cstr(&temporary), dir, cstr(&final)) != 0 {return .IO}
 	renamed = true
-	if posix.fsync(posix.FD(dir)) != .OK {return .Ambiguous}
+	synced := record_dir_sync != nil && suffix == ".cred" ? record_dir_sync(posix.FD(dir)) : posix.fsync(posix.FD(dir))
+	if synced != .OK {return .Ambiguous}
 	return .Ok
 }
 
@@ -329,11 +338,21 @@ release :: proc(h: ^Held) {
 put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil, observed: Maybe(Observed) = nil) -> (generation: u64, st: Status) {
 	grant := g
 	if !valid_name(service) || !valid_name(account) || !grant_ok(&grant) || grant.access == nil {return 0, .Invalid}
+	if grant.policy != "" {
+		if !bound_service(service) || observed == nil {return 0, .Invalid}
+		if service == "google" && indexed_role(grant.subject) <= 4 {return 0, .Invalid}
+	} else if service == "google" && indexed_role(grant.subject) > 4 {
+		return 0, .Invalid
+	}
 	h := hold(s, service, account, true) or_return
 	defer release(&h)
 	current, lst := load(h.dir, service, account, context.allocator)
 	defer record_destroy(&current)
 	if lst != .Ok && lst != .Absent {return 0, lst}
+	if current.grant.policy != "" && grant.policy == "" {return current.generation, .Conflict}
+	if service == "google" && current.grant.policy != "" && current.grant.subject != grant.subject {
+		return current.generation, .Conflict
+	}
 	if want, has := expect.?; has && want != current.generation {return current.generation, .Conflict}
 	// A missing record is left as the zero record: .Absent, 0, no login.
 	if want, has := observed.?; has {
@@ -366,19 +385,25 @@ inspect :: proc(s: ^Store, service, account: string, allocator := context.alloca
 // The summary of one record, its strings owned by the caller. Whole or empty.
 @(private)
 describe :: proc(r: ^Record, allocator: mem.Allocator) -> (Summary, Status) {
-	subject, serr := strings.clone(r.grant.subject, allocator)
-	scopes, cerr := strings.clone(r.grant.scopes, allocator)
-	if serr != nil || cerr != nil {
-		delete(subject, allocator)
-		delete(scopes, allocator)
-		return {}, .Memory
+	built := Summary{state = r.state, generation = r.generation, login = r.login, expires_at = r.grant.expires_at}
+	published := false
+	defer if !published {summary_destroy(&built, allocator)}
+	targets := [?]^string{&built.subject, &built.scopes, &built.policy}
+	sources := [?]string{r.grant.subject, r.grant.scopes, r.grant.policy}
+	for target, i in targets {
+		if sources[i] == "" {continue}
+		copied, err := strings.clone(sources[i], allocator)
+		if err != nil {return {}, .Memory}
+		target^ = copied
 	}
-	return {state = r.state, generation = r.generation, login = r.login, expires_at = r.grant.expires_at, subject = subject, scopes = scopes}, .Ok
+	published = true
+	return built, .Ok
 }
 
 summary_destroy :: proc(s: ^Summary, allocator := context.allocator) {
 	delete(s.subject, allocator)
 	delete(s.scopes, allocator)
+	delete(s.policy, allocator)
 	s^ = {}
 }
 
@@ -444,16 +469,29 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 // in another state, is .Conflict and untouched, without a call of remote or
 // rejected_notice. The generation may differ: a refresh of the same sign-in moves
 // it. rejected_notice, when set, is called with ctx, under the lock and before
-// the write, when the record to be revoked is .Rejected.
-revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil) -> Status {
+// the write, when the record to be revoked is .Rejected. Policy-bound records
+// additionally require an exact policy_binding, including generation.
+revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil, policy_binding: Maybe(Policy_Binding) = nil) -> Status {
 	// The seeded defect revokes beside a running refresh, which then writes
 	// its tokens over the revoked record.
 	h, st := hold(s, service, account, false, MUTANT != "revoke_lost")
 	if st != .Ok {return st}
 	defer release(&h)
-	r, lst := load(h.dir, service, account, context.allocator)
+	pin: Pinned
+	defer unpin(&pin)
+	r, lst := load(h.dir, service, account, context.allocator, policy_binding != nil ? &pin : nil)
 	defer record_destroy(&r)
 	if lst != .Ok {return lst}
+	if st = admit_policy(policy_binding, &r); st != .Ok {return st}
+	if policy_binding != nil {
+		if service == "google" && r.state == .Active {
+			index, indexed := read_role(h.dir, account, r.grant.subject)
+			if !indexed || index.login != r.login || index.dev != pin.dev || index.ino != pin.ino {
+				return .Conflict
+			}
+		}
+		if st = confirm_bound_record(s, h.dir, service, account, &pin); st != .Ok {return st}
+	}
 	if want, has := observed.?; has {
 		if !same_sign_in(want, {r.state, r.generation, r.login}) || want.state != r.state {return .Conflict}
 	}
@@ -465,7 +503,7 @@ revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: ra
 	}
 	if failed && keep_on_failure {return .Remote_Revoke_Failed}
 	if r.state == .Rejected && rejected_notice != nil {rejected_notice(ctx)}
-	kept := Grant{subject = r.grant.subject, scopes = r.grant.scopes, client_id = r.grant.client_id}
+	kept := Grant{subject = r.grant.subject, scopes = r.grant.scopes, client_id = r.grant.client_id, policy = r.grant.policy}
 	store_record(s, h.dir, service, account, r.generation + 1, .Revoked, r.login, &kept) or_return
 	return failed ? .Remote_Revoke_Failed : .Ok
 }
@@ -517,6 +555,28 @@ supply :: proc(t: ^Attempt, r: ^Record) -> (Lease, Status) {
 	return lease, .Ok
 }
 
+// A pre-rename failure leaves the prior snapshot. A post-rename failure
+// returns no authorization. A later attempt must sync the directory and
+// confirm that the pinned snapshot is still named before using its token.
+@(private)
+confirm_bound_record :: proc(s: ^Store, dir: i32, service, account: string, pin: ^Pinned) -> Status {
+	if posix.fsync(posix.FD(dir)) != .OK {return .Ambiguous}
+	named: posix.stat_t
+	if !pin.held || !same_dir(s, service, dir) || !record_stat(dir, account, &named) ||
+	   named.st_dev != pin.dev || named.st_ino != pin.ino {return .Conflict}
+	return .Ok
+}
+
+@(private)
+admit_policy :: proc(expected: Maybe(Policy_Binding), r: ^Record) -> Status {
+	binding, bound := expected.?
+	if !bound {return r.grant.policy == "" ? .Ok : .Conflict}
+	if binding.policy == "" || binding.policy != r.grant.policy ||
+	   binding.subject != r.grant.subject || binding.generation != r.generation ||
+	   !same_login(binding.login, r.login) {return .Conflict}
+	return .Ok
+}
+
 // Whether the record that is about to be used or refreshed is one the caller
 // asked for.
 @(private)
@@ -542,15 +602,35 @@ terminal :: proc(n: Next) -> Status {
 // filled together with a returned lease; its strings come from allocator.
 attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = nil, allocator := context.allocator) -> (next: Next, lease: Lease, st: Status) {
 	t^ = {store = s, a = a, held = {-1, -1}, summary = summary, allocator = allocator}
-	if !valid_name(a.service) || !valid_name(a.account) || a.now == nil || a.refresh == nil {
+	if !valid_name(a.service) || !valid_name(a.account) || a.now == nil ||
+	   (a.refresh == nil && a.policy_binding == nil) {
 		return .Absent, {}, .Invalid
+	}
+	if binding, bound := a.policy_binding.?; bound {
+		if summary == nil {return .Absent, {}, .Invalid}
+		if !bound_service(a.service) || binding.subject == "" || !text_ok(binding.subject) ||
+		   binding.policy == "" || !text_ok(binding.policy) || binding.login == {} ||
+		   binding.generation == 0 || binding.generation > MAX_GENERATION {
+			return .Absent, {}, .Invalid
+		}
+		if a.service == "google" && (a.indexed_subject != binding.subject || indexed_role(binding.subject) <= 4) {
+			return .Absent, {}, .Conflict
+		}
+		if login, has := a.bound.?; has && !same_login(login, binding.login) {return .Absent, {}, .Conflict}
+		t.a.bound = binding.login
+		if bound_cancelled(t.a) {return .Absent, {}, .Cancelled}
 	}
 	t.held.dir, st = service_dir(s, a.service, false)
 	if st != .Ok {return .Absent, {}, st}
-	index, present := acquire_index(t.held.dir, a)
+	index, present := acquire_index(t.held.dir, t.a)
 	if !present {return .Absent, {}, .Conflict}
-	t.before, st = load(t.held.dir, a.service, a.account, context.allocator, a.force ? &t.seen : nil, index)
+	pin: Pinned
+	defer unpin(&pin)
+	watch := a.force ? &t.seen : nil
+	if a.policy_binding != nil {watch = &pin}
+	t.before, st = load(t.held.dir, a.service, a.account, context.allocator, watch, index)
 	if st != .Ok {return .Absent, {}, st}
+	if st = admit_policy(a.policy_binding, &t.before); st != .Ok {return .Absent, {}, st}
 	if a.force {
 		// From one read, so that nothing can come between what is refused and
 		// what is bound.
@@ -567,8 +647,13 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = ni
 	}
 	switch next {
 	case .Use:
+		if a.policy_binding != nil {
+			if st = confirm_bound_record(s, t.held.dir, a.service, a.account, &pin); st != .Ok {return next, {}, st}
+			if bound_cancelled(t.a) {return next, {}, .Cancelled}
+		}
 		lease, st = supply(t, &t.before)
 	case .Lock:
+		if a.refresh == nil {return next, {}, .Login_Required}
 		t.held.lock, st = open_lock(t.held.dir, a.account)
 	case .Refresh, .Absent, .Login_Required, .Revoked:
 		st = terminal(next)
@@ -591,24 +676,30 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	a := t.a
 	current: Record
 	defer record_destroy(&current)
+	now_file: Pinned
+	defer unpin(&now_file)
 	when MUTANT == "no_reread" {
 		current, t.before = t.before, current
 	} else {
-		now_file: Pinned
-		defer unpin(&now_file)
 		index, present := acquire_index(t.held.dir, a)
 		if !present {return {}, .Conflict}
-		current, st = load(t.held.dir, a.service, a.account, context.allocator, t.seen.held ? &now_file : nil, index)
+		current, st = load(t.held.dir, a.service, a.account, context.allocator, t.seen.held || a.policy_binding != nil ? &now_file : nil, index)
 		if st != .Ok {return {}, st}
 		// Without a login only the file itself says that nothing took its place.
 		if t.seen.held && (now_file.dev != t.seen.dev || now_file.ino != t.seen.ino) {return {}, .Conflict}
 	}
+	if st = admit_policy(a.policy_binding, &current); st != .Ok {return {}, st}
 	next := decide(view_of(&current), a.now(a.ctx), a.rejected, true)
 	if next == .Use || next == .Refresh {
 		if ast := admit(a, &current); ast != .Ok {return {}, ast}
 	}
+	if next != .Use && next != .Refresh {return {}, terminal(next)}
+	if a.policy_binding != nil {
+		if st = confirm_bound_record(t.store, t.held.dir, a.service, a.account, &now_file); st != .Ok {return {}, st}
+		if bound_cancelled(a) {return {}, .Cancelled}
+	}
 	if next == .Use {return supply(t, &current)}
-	if next != .Refresh {return {}, terminal(next)}
+	if a.refresh == nil {return {}, .Login_Required}
 	// Before the service is asked: its answer could not be stored.
 	if current.generation >= MAX_GENERATION {return {}, .Too_Large}
 
@@ -620,6 +711,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 		if summary, st = describe(&current, t.allocator); st != .Ok {return {}, st}
 	}
 
+	if bound_cancelled(a) {return {}, .Cancelled}
 	view := current.grant
 	out: Refreshed
 	result := a.refresh(a.ctx, &view, &out)
@@ -627,6 +719,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 		secret.destroy(&out.access)
 		secret.destroy(&out.refresh_key)
 	}
+	if bound_cancelled(a) {return {}, .Cancelled}
 	switch result {
 	case .Failed:
 		return {}, .Refresh_Failed
@@ -639,6 +732,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 			scopes         = current.grant.scopes,
 			client_id      = current.grant.client_id,
 			client_private = current.grant.client_private,
+			policy         = current.grant.policy,
 		}
 		st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Rejected, current.login, &kept)
 		return {}, st == .Ok ? .Login_Required : st
@@ -651,6 +745,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	if fresh.access == nil || !grant_ok(&fresh) {return {}, .Refresh_Failed}
 	st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Active, current.login, &fresh)
 	if st != .Ok {return {}, st}
+	if bound_cancelled(a) {return {}, .Cancelled}
 	access, ok := secret.make_secret(secret.expose(fresh.access))
 	if !ok {return {}, .Memory}
 	if t.summary != nil {
@@ -661,6 +756,11 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	return {access = access, generation = current.generation + 1, expires_at = fresh.expires_at, login = current.login}, .Ok
 }
 
+@(private)
+bound_cancelled :: proc(a: Acquire) -> bool {
+	return a.policy_binding != nil && a.cancelled != nil && a.cancelled(a.ctx)
+}
+
 // Releases everything the attempt holds. Safe at any step and twice.
 attempt_abandon :: proc(t: ^Attempt) {
 	record_destroy(&t.before)
@@ -669,13 +769,14 @@ attempt_abandon :: proc(t: ^Attempt) {
 	t.locked = false
 }
 
-// A usable access token, refreshed by one process at a time.
+// A usable access token, refreshed by one process at a time. Policy-bound
+// callers use acquire_with_summary to check the returned generation.
 acquire :: proc(s: ^Store, a: Acquire) -> (Lease, Status) {
 	return acquire_into(s, a, nil, {})
 }
 
 // acquire that also describes the record that supplied the token: subject,
-// scopes, login, generation and expiry belong to that token, also after a wait
+// scopes, policy, login, generation and expiry belong to that token, also after a wait
 // for the lock or a refresh. No second read can pair them with another record.
 // The caller owns both (lease_destroy, and summary_destroy with allocator).
 // Both are empty on every status but Ok.
