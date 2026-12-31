@@ -37,6 +37,11 @@ class Refusal:
     kind: str
     details: tuple[str, ...] = ()
     fields: tuple[str, ...] = ()
+    printed_action: str | None = None
+
+    @property
+    def diagnostic_action(self):
+        return self.printed_action or self.operation
 
     @property
     def key(self):
@@ -49,13 +54,14 @@ class Refusal:
 
 REFUSALS = (
     Refusal("aicli", "invalid/marker", "0a664afe206b8883519d208cbf59dfa9a8fb568bfcf86515cba2142b87d9b53f",
-            0, "init", Decode, ("state: Type_Mismatch: unknown expected phase",)),
+            0, "init", Decode, ("state: Type_Mismatch: unknown expected phase",), printed_action="Init"),
     Refusal("pdfcli", "invalid/marker", "d1883fa115217b664816ae59b304730561ff9e7cf62d4368c9b9af265891a968",
-            0, "init", Decode, ("state: Type_Mismatch: unknown expected phase",)),
+            0, "init", Decode, ("state: Type_Mismatch: unknown expected phase",), printed_action="Init"),
     Refusal("flowgraph", "invalid/marker", "fff19a2390b890f421da4ecf303791a22dae2ec621a8644c9da5510793827eaf",
             0, "init", Decode, ("state: Type_Mismatch: unknown phase",)),
     Refusal("cliargs", "invalid/marker", "4ded9817c308b20743dd9a5b031bda7ac20d013a1ee6919881172591d7c30cc9",
-            1, "push", Decode, ("action: Type_Mismatch: push argument is outside the model alphabet",)),
+            1, "push", Decode, ("action: Type_Mismatch: push argument is outside the model alphabet",),
+            printed_action="?"),
     Refusal("cliargs", "invalid/argv", "e661a99bad0966c62282fd992457f61107353c379ec2f25ca08fa3caa22483f9",
             0, "init", Mismatch, fields=("argv_len: expected 1 actual 0", "argv_equal: expected true actual false")),
     Refusal("flowgraph", "invalid/edges", "d4046ccc459529821b3a71a0d361ac802e1e5367294e6d90f89f51cbacb2f7c6",
@@ -93,8 +99,7 @@ def verdict(case, path, status, output):
         return None
     match = HEADER.fullmatch(faults[0])
     step, action, kind = match.groups()
-    actions = {case.operation, "?", "-"} if case.kind == Decode else {case.operation}
-    if (step != str(case.step) or action not in actions or kind != case.kind
+    if (step != str(case.step) or action != case.diagnostic_action or kind != case.kind
             or faults[0] != f"{path} step {step} action {action} kind {kind}"):
         return None
     details = [line.strip()[len("detail: "):] for line in lines[1:] if line.strip().startswith("detail: ")]
@@ -117,8 +122,7 @@ def stream_text(value):
 def safe_stream(case, path, output):
     # The runner can fail outside its normal reporting path. Keep every line
     # position, but retain only known-safe lines and never write raw operands.
-    allowed = {f"{path} step {case.step} action {action} kind {case.kind}"
-               for action in (case.operation, "?", "-")}
+    allowed = {f"{path} step {case.step} action {case.diagnostic_action} kind {case.kind}"}
     allowed.update(f"field {field}" for field in case.fields)
     for detail in case.details:
         allowed.update((f"detail: {detail}", f"detail: {detail} (offset 0)"))

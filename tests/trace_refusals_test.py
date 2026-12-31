@@ -14,7 +14,8 @@ import trace_refusals as gate  # noqa: E402
 
 
 def transcript(case, path):
-    action = "?" if case.kind == gate.Decode else case.operation
+    action = {"aicli-marker": "Init", "pdfcli-marker": "Init", "cliargs-marker": "?"}.get(
+        case.id, case.operation)
     header = f"{path} step {case.step} action {action} kind {case.kind}\n"
     details = "".join(f"  detail: {detail} (offset 0)\n" for detail in case.details)
     fields = "".join(f"  field {field}\n" for field in case.fields)
@@ -32,6 +33,9 @@ class TraceRefusals(unittest.TestCase):
                 valid = transcript(case, path)
                 fault = gate.verdict(case, path, 1, valid)
                 self.assertEqual(fault["action"], case.operation)
+                for wrong in {"-", "?", "Init", "init"} - {fault["reportedAction"]}:
+                    bad = valid.replace(f' action {fault["reportedAction"]} ', f' action {wrong} ', 1)
+                    self.assertIsNone(gate.verdict(case, path, 1, bad))
                 for code, text in (
                     (0, valid), (2, valid), (-11, valid), (124, valid),
                     (1, valid.replace(f"step {case.step} ", f"step {case.step + 1} ", 1)),
